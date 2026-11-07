@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import shutil
 import sys
 import threading
 import time
@@ -1051,6 +1052,172 @@ class BridgeController:
             result["tokens"] = _token_counts(codex_home / "sessions")
         return result
 
+    def _archive_codex_system_sessions(self, codex_home: Path) -> int:
+        """按 Codex 官方规范归档 2 周前的历史会话，并清空重试积压队列"""
+        archived_dir = codex_home / "archived_sessions"
+        archived_dir.mkdir(parents=True, exist_ok=True)
+        state_db = codex_home / "state_5.sqlite"
+        queue_db = codex_home / "queue_1.sqlite"
+        
+        # 1. 清空后台重试队列
+        if queue_db.is_file():
+            try:
+                with sqlite3.connect(queue_db, timeout=3) as qdb:
+                    qdb.execute("DELETE FROM queued_thread_revisions")
+                    qdb.commit()
+            except Exception:
+                pass
+                
+        # 2. 统计并归档 2 周前的活跃会话
+        cutoff_ts = int(time.time() - 14 * 86400)
+        archived_count = 0
+        if state_db.is_file():
+            try:
+                with sqlite3.connect(state_db, timeout=5) as sdb:
+                    sc = sdb.cursor()
+                    rows = sc.execute("SELECT id, rollout_path FROM threads WHERE archived = 0 AND updated_at < ?", (cutoff_ts,)).fetchall()
+                    for tid, rpath in rows:
+                        new_path = rpath
+                        if rpath and os.path.exists(rpath):
+                            src_f = Path(rpath)
+                            dest_f = archived_dir / src_f.name
+                            if dest_f.exists() and dest_f.resolve() != src_f.resolve():
+                                dest_f = archived_dir / f"{src_f.stem}_{tid[:8]}{src_f.suffix}"
+                            try:
+                                shutil.move(str(src_f), str(dest_f))
+                                new_path = str(dest_f)
+                            except Exception:
+                                pass
+                        sc.execute("UPDATE threads SET archived = 1, archived_at = ?, rollout_path = ? WHERE id = ?", (int(time.time()), new_path, tid))
+                        archived_count += 1
+                    sdb.commit()
+            except Exception:
+                pass
+
+        # 3. 同步移动 sessions/2026 目录下 2 周前的物理子目录文件
+        sessions_2026 = codex_home / "sessions" / "2026"
+        cutoff_date_str = time.strftime("%Y-%m-%d", time.localtime(cutoff_ts))
+        if sessions_2026.is_dir():
+            for m_dir in sessions_2026.glob("*"):
+                if not m_dir.is_dir(): continue
+                for d_dir in m_dir.glob("*"):
+                    if not d_dir.is_dir(): continue
+                    date_str = f"2026-{m_dir.name}-{d_dir.name}"
+                    if date_str < cutoff_date_str:
+                        for f in d_dir.glob("*"):
+                            t_f = archived_dir / f.name
+                            if t_f.exists():
+                                t_f = archived_dir / f"{f.stem}_{date_str}{f.suffix}"
+                            try:
+                                shutil.move(str(f), str(t_f))
+                            except Exception:
+                                pass
+                        try: d_dir.rmdir()
+                        except Exception: pass
+                try: m_dir.rmdir()
+                except Exception: pass
+
+        return archived_count
+
+    def clean_bridge_sessions(self) -> str:
+        """一键排空桌面桥所有会话、重试死信队列并按官方规范归档 2 周外的历史会话"""
+        runtime = self.runtime_path()
+        cleaned_details = []
+
+        # 1. 物理排空 agent.db 会话与结果
+        db_path = runtime / "agent" / "agent.db"
+        if db_path.is_file():
+            try:
+                with sqlite3.connect(db_path, timeout=5) as db:
+                    cursor = db.cursor()
+                    tables = [r[0] for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+                    total_del = 0
+                    for t in ['sidebar_threads', 'chat_results', 'result_outbox', 'chat_attempts', 'results']:
+                        if t in tables:
+                            cursor.execute(f"DELETE FROM {t}")
+                            total_del += cursor.rowcount
+                    db.commit()
+                    cursor.execute("VACUUM")
+                    cleaned_details.append(f"桌面桥DB清空 {total_del} 条记录")
+            except Exception as e:
+                cleaned_details.append(f"DB清理异常: {e}")
+
+        # 2. 清空 gateway.db
+        gw_path = runtime / "gateway.db"
+        if gw_path.is_file():
+            try:
+                with sqlite3.connect(gw_path, timeout=5) as db:
+                    cursor = db.cursor()
+                    tables = [r[0] for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+                    for t in tables:
+                        cursor.execute(f"DELETE FROM {t}")
+                    db.commit()
+                    cursor.execute("VACUUM")
+            except Exception:
+                pass
+
+        # 3. 排空 scratch 缓存目录
+        agent_dir = runtime / "agent"
+        for scratch_name in ["chat-scratch", "scratch", "catalog-scratch"]:
+            s_dir = agent_dir / scratch_name
+            if s_dir.exists():
+                for sf in s_dir.glob("*"):
+                    try:
+                        if sf.is_file(): sf.unlink()
+                        elif sf.is_dir(): shutil.rmtree(sf)
+                    except Exception: pass
+        cleaned_details.append("临时缓存已排空")
+
+        # 4. 重置 agent-status.json
+        agent_status_file = agent_dir / "agent-status.json"
+        if agent_status_file.is_file():
+            try:
+                raw = json.loads(agent_status_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    raw["sidebar_pending"] = 0
+                    raw["sidebar_error"] = ""
+                    raw["detail"] = "clean"
+                    if "status" in raw: raw["status"] = "idle"
+                    agent_status_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            except Exception: pass
+
+        # 5. 排空锁文件
+        for lock_file in runtime.glob("*.lock"):
+            try: lock_file.unlink()
+            except Exception: pass
+        for lock_file in agent_dir.glob("*.lock"):
+            try: lock_file.unlink()
+            except Exception: pass
+
+        # 6. 按 Codex 官方规范归档 2 周外的历史会话，排空 queue_1.sqlite
+        try:
+            codex_home = Path.home() / ".codex"
+            if codex_home.is_dir():
+                archived_cnt = self._archive_codex_system_sessions(codex_home)
+                if archived_cnt > 0:
+                    cleaned_details.append(f"Codex历史会话归档 {archived_cnt} 个")
+        except Exception as e:
+            cleaned_details.append(f"Codex归档: {e}")
+
+        summary = "；".join(cleaned_details)
+        # 写入日志
+        log_entry = {
+            "status": "completed",
+            "stage": "session_cleanup",
+            "operation": "clean_sessions",
+            "summary": summary,
+            "message": f"桌面桥会话一键清理完成：{summary}",
+            "at": time.time(),
+        }
+        output_path = runtime / "agent-output.txt"
+        try:
+            with output_path.open("ab") as out:
+                out.write((json.dumps(log_entry, ensure_ascii=False) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+        return f"桌面桥会话清理完成：{summary}"
+
     def firewall_health_check_and_clean(self) -> str:
         """Self-healing firewall probe: cleans zombie loops, failed sessions, and orphaned retry queues."""
         runtime = self.runtime_path()
@@ -1127,6 +1294,8 @@ class BridgeController:
         if operation == "start":
             self._start_bridge()
             return "已启动独立 Codex 桌面桥"
+        if operation == "clean_sessions":
+            return self.clean_bridge_sessions()
         if operation == "firewall_clean":
             return self.firewall_health_check_and_clean()
         if operation == "stop":
@@ -1503,6 +1672,10 @@ class CodexBridgeManagerDialog(QtWidgets.QDialog):
         self.btn_firewall.setToolTip("\u4e00\u952e\u626b\u63cf\u5e76\u5f3a\u5236\u7194\u65ad\u6b7b\u5faa\u73af\u91cd\u8bd5\u3001\u6e05\u7406\u5835\u585e\u7684\u4efb\u52a1\u961f\u5217\u4ee5\u53ca\u540e\u53f0\u5077\u8dd1\u6d41\u91cf\u9690\u60a3\u3002")
         self.btn_firewall.clicked.connect(lambda: self._start_operation("firewall_clean"))
         controls.addWidget(self.btn_firewall)
+        self.btn_clean_sessions = QtWidgets.QPushButton("🧹 一键清理会话")
+        self.btn_clean_sessions.setToolTip("一键彻底排空桌面桥所有残留会话、重试死信队列并按官方规范归档2周外的历史会话，防止任务恶性叠加。")
+        self.btn_clean_sessions.clicked.connect(self._prompt_and_clean_sessions)
+        controls.addWidget(self.btn_clean_sessions)
         controls.addStretch()
         root.addLayout(controls)
 
@@ -1929,6 +2102,8 @@ class CodexBridgeManagerDialog(QtWidgets.QDialog):
         self.btn_restart.setEnabled(False)
         self.btn_stop.setEnabled(False)
         self.btn_firewall.setEnabled(False)
+        if hasattr(self, 'btn_clean_sessions'):
+            self.btn_clean_sessions.setEnabled(False)
         worker.start()
 
     def _run_mode_changed(self, index: int):

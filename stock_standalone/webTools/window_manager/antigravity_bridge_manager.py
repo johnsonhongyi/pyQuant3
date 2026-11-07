@@ -14,6 +14,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import shutil
 import sys
 import threading
 import time
@@ -750,6 +751,95 @@ class AntigravityBridgeController:
             raise RuntimeError(f"AGV 桥接进程启动后立即退出，退出码 {process.returncode}，状态 {error_code}；查看日志：{output_path}")
         return "started"
 
+    def clean_bridge_sessions(self) -> str:
+        """彻底排空 AGV 桌面桥所有残留会话、死信队列及临时缓存"""
+        runtime = self.runtime_path()
+        cleaned_details = []
+
+        # 1. 清理 agent.db
+        db_path = runtime / "agent" / "agent.db"
+        if db_path.is_file():
+            try:
+                with sqlite3.connect(db_path, timeout=5) as db:
+                    cursor = db.cursor()
+                    tables = [r[0] for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+                    total_del = 0
+                    for t in ['chat_results', 'result_outbox', 'results']:
+                        if t in tables:
+                            cursor.execute(f"DELETE FROM {t}")
+                            total_del += cursor.rowcount
+                    db.commit()
+                    cursor.execute("VACUUM")
+                    cleaned_details.append(f"AGV数据库清空 {total_del} 条记录")
+            except Exception as e:
+                cleaned_details.append(f"AGV DB异常: {e}")
+
+        # 2. 清理 gateway.db
+        gw_path = runtime / "gateway.db"
+        if gw_path.is_file():
+            try:
+                with sqlite3.connect(gw_path, timeout=5) as db:
+                    cursor = db.cursor()
+                    tables = [r[0] for r in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+                    for t in tables:
+                        cursor.execute(f"DELETE FROM {t}")
+                    db.commit()
+                    cursor.execute("VACUUM")
+            except Exception:
+                pass
+
+        # 3. 清空 scratch 目录
+        agent_dir = runtime / "agent"
+        for scratch_name in ["chat-scratch", "strategy-scratch"]:
+            s_dir = agent_dir / scratch_name
+            if s_dir.exists():
+                for sf in s_dir.glob("*"):
+                    try:
+                        if sf.is_file(): sf.unlink()
+                        elif sf.is_dir(): shutil.rmtree(sf)
+                    except Exception: pass
+        cleaned_details.append("临时缓存已排空")
+
+        # 4. 重置 agent-status.json
+        agent_status_file = agent_dir / "agent-status.json"
+        if agent_status_file.is_file():
+            try:
+                reset_status = {
+                    "online": True,
+                    "status": "idle",
+                    "updated_at": int(time.time()),
+                    "cleaned_at": time.strftime("%Y-%m-%d %H:%M:%S")
+                }
+                agent_status_file.write_text(json.dumps(reset_status, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+        # 5. 清理锁文件
+        for lock_file in runtime.glob("*.lock"):
+            try: lock_file.unlink()
+            except Exception: pass
+        for lock_file in agent_dir.glob("*.lock"):
+            try: lock_file.unlink()
+            except Exception: pass
+
+        summary = "；".join(cleaned_details)
+        try:
+            output_path = runtime / "agent-output.txt"
+            with output_path.open("ab") as out:
+                log_entry = {
+                    "status": "completed",
+                    "stage": "agv_session_cleanup",
+                    "operation": "clean_sessions",
+                    "summary": summary,
+                    "message": f"AGV桌面桥会话一键清理完成：{summary}",
+                    "at": time.time(),
+                }
+                out.write((json.dumps(log_entry, ensure_ascii=False) + "\n").encode("utf-8"))
+        except Exception:
+            pass
+
+        return f"AGV桌面桥会话清理完成：{summary}"
+
     def perform(self, operation: str, enabled: bool = False, run_mode: str | None = None) -> str:
         if operation == "autostart":
             self.set_autostart_enabled(enabled)
@@ -765,6 +855,8 @@ class AntigravityBridgeController:
         if operation == "stop":
             self._request_bridge_stop(str(time.time()))
             return "stop_requested"
+        if operation == "clean_sessions":
+            return self.clean_bridge_sessions()
         if operation == "restart":
             return self.restart_bridge()
         raise ValueError(f"unknown operation: {operation}")
@@ -1066,6 +1158,10 @@ class AntigravityBridgeManagerDialog(QtWidgets.QDialog):
         self.btn_probe.setToolTip("强制执行一次 HMAC 只读名录请求，核验后台连通、双桥登记及心跳；不会调用 AGY CLI 或模型。")
         self.btn_probe.clicked.connect(self._run_health_probe)
         controls.addWidget(self.btn_probe)
+        self.btn_clean_sessions = QtWidgets.QPushButton("🧹 一键清理会话")
+        self.btn_clean_sessions.setToolTip("一键彻底排空 AGV 桌面桥所有残留会话、结果队列及临时缓存，重置通信状态，杜绝死锁与积压。")
+        self.btn_clean_sessions.clicked.connect(self._prompt_and_clean_sessions)
+        controls.addWidget(self.btn_clean_sessions)
         controls.addStretch()
         root.addLayout(controls)
 
