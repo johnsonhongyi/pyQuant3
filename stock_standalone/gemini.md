@@ -7,6 +7,18 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-07 21:45 【Web AI 一键直达卡片解除禁用与全系统异动宏观事件动态聚合上线闭环（Release 20261107214012）】(`source/easy-stock-web/src/components/AIChatWorkspace.tsx`, `source/easy-stock-web/src/lib/dynamic-presets.ts`, `source/easy-stock-web/src/lib/chat.ts`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
+- [x] **【一键直达卡片解除灰态不可用与桌面桥恢复自愈（`AIChatWorkspace.tsx`）】**：
+  - 根因定位：① 桌面桥短暂离线时 `loadModel()` 内 `prepareDesktopChatRuntime` 异常向外穿透，导致 `llmConfig` 被置为 `null`；② 桌面桥恢复在线后 `pollDesktopBridge` 仅更新了 `modelState='ready'` 却漏设 `setLLMConfig`，致使欢迎页一键直达卡片因 `disabled={!config || !llmConfig || modelState !== 'ready' || sending}` 永久灰态不可点；
+  - `loadModel()` 与 `pollDesktopBridge()` 改为优先复用在线有效 runtime，局部捕获桥探测异常不再置空 `llmConfig`，并在轮询恢复时同步补齐 `setLLMConfig` 与 `setModelOptions`；
+  - 欢迎页所有一键直达卡片禁用条件收敛为 `disabled={!config || sending}`，`sendMessage` 引入 `effectiveLLM` 兜底与异步 `loadModel()` 自愈，确保点击卡片 100% 立即响应；
+- [x] **【「全系统异动 → 可落地个股」宏观事件动态自动更新添加（`dynamic-presets.ts` / `AIChatWorkspace.tsx`）】**：
+  - 新增 `buildMacroSignalPresets(newsPayload, announcementPayload)` 并接入 `aggregateDynamicPresets` 的 `macroItems`：自动从实时快讯与政策公告生成 1 张**综合实时宏观映射卡**（`宏观映射 · 最新 N 条实时事件 → 10只个股`）及最多 4 张**逐条实时宏观事件卡**（`宏观 · <事件标题>`）；
+  - `AIChatWorkspace.tsx` 的 `all-signals` 分组动态合并 `[group.items[0], ...dynamicResult.macroItems]`，联动更新分类直达计数，并增加实时同步状态栏与“刷新宏观”按钮；`chat.ts` 同步支持提取动态宏观会话标题；
+- [x] **【双端全量单测、Git 提交与生产分层部署验收（Release `20261107214012`）】**：
+  - `easy-stock-web`（55 套件 307 项单测）与 `easy-stock-analysis/frontend`（33 套件 217 项单测）100% PASS；`source` 仓库干净提交 `62be086ba7732b5e093ea70631669e40d40fb63a`；
+  - 按操作手册 §9.2/§9.3 完成生产分层部署（`release=20261107214012`），容器健康检查、静态产物 `/assets/AIChatWorkspace-CMx3MbhY.js` 与回滚快照 5/5 校验全部通过，已更新 `ENVIRONMENT_HANDOFF.md`。
+
 ## 2026-11-07 21:05 【Web AI 智能会话标题提取溯源与左侧悬浮快速翻页浏览导航上线闭环（Release 20261107205804）】(`source/easy-stock-web/src/lib/chat.ts`, `source/easy-stock-web/src/components/AIChatWorkspace.tsx`, `source/easy-stock-web/src/styles.css`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
 - [x] **【智能会话标题提取与历史旧会话自动溯源升级（`deriveChatTitle` / `displayConversationTitle`）】**：
   - 根因定位：快捷入口生成的长 Prompt 以固定套话开头（如 `"把最新时事热点/政策事件「..."`、`"请基于绑定的..."`），直接按前 22 字截断导致左侧边栏会话列表前缀千篇一律、无法区分具体事件或标的；

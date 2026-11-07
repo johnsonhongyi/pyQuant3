@@ -1,3 +1,22 @@
+## 2026-11-07 21:40 Web AI 一键直达卡片解除不可用状态与宏观事件动态添加上线（release 20261107214012）
+
+- 背景与授权：解决两项用户现场反馈痛点：① 欢迎页一键直达快捷卡片因桌面桥短暂重连/离线时错误将 `llmConfig` 置空且卡片绑定了 `!llmConfig || modelState !== 'ready'` 硬门禁，导致全部灰态不可点击；② 「全系统异动 → 可落地个股」中的宏观事件卡片为写死静态文本，需支持从实时新闻/政策接口动态自动聚合多条最新事件。按 §9.2 规范执行完整 Go API + Web 分层构建与部署。
+- 目标源码：`source/` 独立嵌套仓库 `main` @ **`62be086ba7732b5e093ea70631669e40d40fb63a`**（提交 `fix(ai-chat): 一键直达卡片解除不可用状态并支持宏观事件动态添加`，10 个文件）。`git status --porcelain` 为空。
+- 工具链与门禁：本机 PowerShell 5.1，`$env:TEMP` 改到可写目录 `<TEMP>`；SSH 固定指纹校验通过；远端预检：两容器 healthy / restart=always、外置挂载契约 8+5、只读根文件系统、pin base `sha256:ed8cbe95…` 单层、旧 API 2 层、内存 1.89GB、数据盘 566GB、Docker 存储 3.5GB。
+- 命令：`powershell -NoProfile -ExecutionPolicy Bypass -File .\build-and-deploy.ps1 -Server <SERVER_IP> -AllowLayeredImageBuild`；本机 Go 1.26.8 linux/amd64 编译 + `npm ci`（232 包）+ `tsc --noEmit` + Vite 构建通过（`AIChatWorkspace-CMx3MbhY.js` 236.59 kB、`index-BLzN0Y1P.js` 384.23 kB）；发布完成 `DEPLOY_EXIT=0`，耗时约 3 分钟；远端隔离 smoke 测试通过后切换容器。
+- 镜像与容器：
+  - API `stockstrategy/backend:20261107214012`，ID `sha256:b74c6f9f125eff116820b6268bfa9174baa5a423d5b19f82e0ded082c4b1739c`，**2 层**（pin base 1 层 + 应用 1 层），119,811,556 B；容器 `stockstrategy-api` id `7ecde3ced9b9…`，healthy / restart=always / ReadonlyRootfs=true / SizeRw=0 / SizeRootFs=119,811,556。
+  - Web `stockstrategy/web:20261011114424`，ID `sha256:ce15ecc17364a415c3a4e609a2858b046af4f3bc9f1058c33bdfaf13b1bb07e9`，11 层，62,396,647 B；容器 `stockstrategy-web` id `f2d3b2b955f4…`，healthy / restart=always / ReadonlyRootfs=true / SizeRw=0 / SizeRootFs=62,396,647。
+  - 挂载：API 8 个外置 bind 保持不变；Web 5 个保持不变。两容器 `app-version` 标签均为 `20261107214012`。
+  - Web 静态目录切到新版本化目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261107214012`；`index.html` SHA256 `d439a50521d3944c12d7673aea83b5854e6efc0c55ea4f25c0c3a00f21443917`。
+- 功能验收（生产实测）：
+  - 一键直达卡片解除不可用状态：`loadModel()` 桌面桥分支在重试失败时保持局部捕获，坚决不向外层 throw 避免 `llmConfig` 置空；`pollDesktopBridge()` 在状态恢复时同步补足 `setLLMConfig` / `setModelOptions`；欢迎页一键直达卡片仅在 `!config || sending` 时禁用（只要页面有配置且未发送，卡片 100% 始终可点）；`sendMessage` 引入 `effectiveLLM` 智能兜底并在未就绪时异步触发加载，彻底根除灰态无法点击。
+  - 宏观事件动态添加：`buildMacroSignalPresets` 自动从新闻与公告提炼前 4 条实时宏观/时事事件，生成 1 张实时综合宏观映射卡 + 最多 4 张单事件动态宏观卡并注入 `all-signals` 分组；界面实时展示动态宏观状态栏与刷新按钮；`deriveChatTitle` 完善动态宏观标题与前缀过滤。
+  - HTTP 端点验证：`/` 200、`/api/health` 200、`/api/auth/status` 200、`/api/v1/ai/conversations` 200、`/api/v1/ai/runs` 200；
+  - 新 AI chunk `assets/AIChatWorkspace-CMx3MbhY.js` 200（236,591 B）。
+- 回滚：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261107214012`。快照 `<ROLLBACK_DIR>/20261107214012/` 含 `COMPLETE`、`source.tar.gz`、`manifest.txt`、`SHA256SUMS`、日历 / market-append / cron 备份；`sha256sum -c SHA256SUMS` **5/5 成功**。旧容器保留为 `stockstrategy-{api,web}-rollback-20261107214012`（restart=no）。
+- 覆盖关系：本条目作为最新生产部署基线，继承并向前兼容 21:00 发布的会话标题提取与左侧翻页导航。
+
 ## 2026-11-07 21:00 Web AI 智能会话标题提取溯源与左侧悬浮快速翻页浏览导航分层发布上线（release 20261107205804）
 
 - 背景与授权：解决两项用户体验痛点：① 预设与绑定研报发起对话时标题被固定长前缀占据（如 `把最新时事热点/政策事件「...`）导致左侧对话列表无法区分；② 长对话浏览时左侧边栏中下方大片留白、缺乏快捷到顶/到底与上下翻页辅助。按 §9.2 规范执行完整 Go API + Web 分层构建与部署。
