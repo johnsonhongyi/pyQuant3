@@ -1038,7 +1038,8 @@ class BridgeController:
         if task.get("running") and age is not None and age <= 90 and agent.get("status"):
             parent = {**parent, "status": agent["status"], "agent_pid": parent.get("agent_pid") or task.get("status", {}).get("agent_pid"),
                       "port": parent.get("port") or 26776}
-        desktop = (agent.get("detail") or {}).get("desktop_runtime") or {}
+        agent_detail = agent.get("detail")
+        desktop = agent_detail.get("desktop_runtime") or {} if isinstance(agent_detail, dict) else {}
         db_path = runtime / "agent" / "agent.db"
         result = {
             "task": task, "runtime": str(runtime), "parent": parent, "agent": agent,
@@ -1176,9 +1177,12 @@ class BridgeController:
                 if isinstance(raw, dict):
                     raw["sidebar_pending"] = 0
                     raw["sidebar_error"] = ""
-                    raw["detail"] = "clean"
+                    if not isinstance(raw.get("detail"), dict):
+                        raw["detail"] = {}
+                    raw["detail"]["sidebar_pending"] = 0
+                    raw["detail"]["sidebar_error"] = ""
                     if "status" in raw: raw["status"] = "idle"
-                    agent_status_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+                    agent_status_file.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
             except Exception: pass
 
         # 5. 排空锁文件
