@@ -233,6 +233,8 @@ def get_sina_Market_json_src(market='all', showtime=True, num='100', retry_count
         if 'ratio' in df.columns:
             df['ratio']=df['ratio'].apply(lambda x:round(float(x),2))
         df['percent']=df['percent'].apply(lambda x:round(float(x),2))
+        if 'amount' in df.columns:
+            df['amount'] = pd.to_numeric(df['amount'], errors='coerce').fillna(0.0)
 
     if df is not None and len(df) > 0:
         if 'code' in df.columns:
@@ -1683,6 +1685,8 @@ def _refresh_sina_Market_json(market='all', showtime=True, num='100', retry_coun
             df['ratio'] = df['ratio'].astype(float).round(2)
         if 'percent' in df.columns:
             df['percent'] = df['percent'].astype(float).round(2)
+        if 'amount' in df.columns:
+            df['amount'] = pd.to_numeric(df['amount'], errors='coerce').fillna(0.0)
         df = df.drop_duplicates('code').set_index('code')
         df['timel'] = int(time.time())  # 🚀 [FIX] 刷新更新 timel 时间戳为当前最新时刻，确保写入 HDF 后后续读取时 l_time < limit_time 精准命中 cache
 

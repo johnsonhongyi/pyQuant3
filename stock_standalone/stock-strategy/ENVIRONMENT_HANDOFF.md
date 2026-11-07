@@ -1,3 +1,48 @@
+## 2026-11-07 11:07 API/Web 完整分层发布：AI 会话按账号服务端同步正式上线（release 20261107110723）
+
+- 背景与授权：10:30 的静态资源发布只让「链接去重」和前端同步逻辑生效，`GET/PUT /api/v1/ai/conversations` 线上仍 404，跨设备同步实际处于「同步服务未就绪」离线态。用户明确选择「授权执行 §9.2 完整发布」后，按 `source/docs/02-部署文档.md` §9.2/§9.3 执行完整 Go API + Web 分层发布。
+- 目标源码：`source/` 独立嵌套仓库 `main` @ **`445b5fc3f1793b2567ac6bebd3d75694582ad06d`**（提交 `feat(ai-chat): AI 会话链接去重与按账号服务端同步对话记录`，19 个文件）。隔离发布副本 `<TEMP>/stockstrategy-publish-445b5fc`（`git clone` 后 `--detach` 到该 SHA，`git status --porcelain` 为空，`easy-stock-web/src` 与工作树仅 CRLF/LF 差异、内容一致）；本机 3 个与本会话无关的已暂存文件（LimitUpWorkspace / PortfolioInspectionWorkspace / theme.css）**未纳入本次发布**，原 `source` 工作树保持原状、HEAD 仍为该 SHA。
+- 工具链与门禁：本机 PowerShell 7.6.9 便携版（PATH 只有 5.1），`$env:TEMP` 改到可写目录 `<TEMP>`，以目录联接复用 `.build-cache` 的 Go 1.26.8 / npm / Go 缓存；SSH 固定指纹校验通过；远端预检：两容器 healthy / restart=always、外置挂载契约 8+5、只读根文件系统、pin base `sha256:ed8cbe95…` 单层、旧 API 2 层、内存 1.76GB、数据盘 562GB、Docker 存储 3.5GB；日历 / market-append 脚本 / cron（CRLF→LF 后）与线上持久配置逐项一致。
+- 命令：在隔离副本根目录 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build-and-deploy.ps1 -Server <SERVER_IP> -AllowLayeredImageBuild`；本机 Go linux/amd64 编译 + `npm ci`（232 包）+ `tsc --noEmit` + Vite 2024 模块构建通过；耗时 4m36s，`DEPLOY_EXIT=0`；日志 `<TEMP>/deploy-445b5fc.log`。远端隔离 smoke（无网络、无生产库）通过后切换容器。
+- 镜像与容器：
+  - API `stockstrategy/backend:20261107110723`，ID `sha256:fc21a4d749095885fe38f981679e919f7d288bf443faf91502fa68cf484c8efb`（本机 commit 镜像，无 registry digest，以 Image ID 为准），**2 层**（pin base 1 层 + 应用 1 层），119,721,444 B；容器 `stockstrategy-api` id `dbc81cf3b4ef…`，healthy / restart=always / ReadonlyRootfs=true / SizeRw=0 / SizeRootFs=119,721,444。
+  - Web 继续用既有 `stockstrategy/web:20261011114424`，ID `sha256:ce15ecc17364a415c3a4e609a2858b046af4f3bc9f1058c33bdfaf13b1bb07e9`，11 层，62,396,647 B；容器 `stockstrategy-web` id `6a75a33ab1df…`，healthy / restart=always / ReadonlyRootfs=true / SizeRw=0 / SizeRootFs=62,396,647。
+  - 挂载：API 8 个外置 bind（data、logs/backend、logs/service:ro、cron:ro、calendar:ro、runtime/20261107110723/api/{tmp,run}、forwardp:ro）；Web 5 个（web-dist、logs/web、runtime/20261107110723/web/{tmp,run,cache}）。两容器 app-version 标签均为 `20261107110723`。
+  - Web 静态目录切到新版本化目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261107110723`（50 个文件）；`index.html` SHA256 `ec3d06a7…b87e6f`，与 10:30 静态发布及隔离副本本次构建产物**完全一致**，说明按干净 SHA 重建没有回退任何已上线前端功能。旧目录 `20261102194533` 保留但不再挂载。
+- 功能验收（生产实测）：
+  - `/` 200、`/api/health` 200、`/api/auth/status` 200、`/api/v1/ai/conversations` **200**（发布前为 404）；未登录 LAN 请求返回 `{"data":{"scope":"lan","revision":0,"conversations":[],"updated_at":""}}`。
+  - 持久库 `/mnt/4TB/dockerf/stockstrategy/data/easy-stock/web-users.db` 已自动建表 `ai_conversation_books`（与 `web_users`、`web_sessions` 并存）；发布完成瞬间已有 `scope=user:1, revision=1, payload 6688 B` 的记录（某个登录浏览器把 10:30 之后的离线缓存自动上传），**证明离线兜底 → 服务端按账号同步的迁移真实生效**。只读取元数据，未输出任何对话内容。
+  - 容器 `api health ok`、`web→api health ok`；新 AI chunk `AIChatWorkspace-CwTKVr3u.js` 200；index 仍引用 `index-DmTgz5X5.js` / `index-DvVAsPUw.css`。功能 1「名称+代码只保留一个 URL 链接」继续生效；桌面 `网页联动伴侣*.js` 仍未被改动。
+- 回滚：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261107110723`。快照 `<ROLLBACK_DIR>/20261107110723/` 含 `COMPLETE`、`source.tar.gz`、`manifest.txt`、`SHA256SUMS`、日历 / market-append / cron 备份；`sha256sum -c SHA256SUMS` **5/5 成功**。旧容器保留为 `stockstrategy-{api,web}-rollback-20261107110723`（restart=no）。10:30 静态发布的回滚脚本 `.../rollback/web-ai-conv-20261107103016/rollback.sh` 仍保留，但当前 Web 已挂载新目录，回滚旧静态资源不再影响现网。
+- 覆盖关系：本条目**取代** 10:30 条目中「服务端未上线 / 线上仍 404 / 需另行发布 API 镜像」的状态；`source/docs/tasks/2026-10-16_桌面桥Web闭环与会话恢复.md` 的「发布状态（10:30）」作为历史记录保留，为避免改动已发布 SHA 未回写。
+- 后续任务：① 用户在手机与主机分别用同一账号登录并强刷（Ctrl+F5），确认 `对话记录` 一致、新建会话另一端 20s 内可见，再用另一账号确认隔离；② `docker/deploy-prebuilt.sh` 内 `RELEASE_NOTE` 仍是旧的通用文案（镜像 label 显示 "Desktop Codex chat runtime, SBC theme…"），建议下次发布前改成与本次功能相符的说明；③ 若需清理旧镜像，只按 §9.3 精确清单删除无人使用且非回滚依赖的镜像，禁止全局 prune；④ 本机 3 个无关已暂存文件仍待用户自行决定提交或撤销。
+
+## 2026-11-07 10:30 Web AI 对话链接去重 + 会话同步前端上线（静态资源发布 web-ai-conv-20261107103016）
+
+- 背景：用户反馈 AI 回答里「股票名称 + 股票代码」被两个 URL 链接重叠覆盖（浙文影业/601599.SH、大东方/600327.SH），以及手机与主机同账号登录时 `AI 对话 / 对话记录` 不一致。用户明确「网页联动伴侣是跟桌面互动不用任何变动」，桌面 Tampermonkey 脚本一律未改。
+- 发布方式：**仅静态资源原子替换**，沿用 2026-11-06 00:52 与 10-31 23:50 先例。未运行 `build-and-deploy.ps1`，**未构建/替换 Docker 镜像、未重建容器、未改数据库、未重启服务**（与用户 2026-11-05「不发布 Docker 镜像」决定一致）。目标目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261102194533`，web 容器只读挂载到 `/usr/share/nginx/html`，与 SMB `T:\dockerf\stockstrategy\app\web-dist\20261102194533` 是同一份文件。
+- 前置门禁：线上 index SHA256 = `fd2fcfaacab37bf78db1ff8ebed62974ff7799d564e99dbf8d80a35874928b5d`；web/api 容器 healthy（web `stockstrategy/web:20261011114424`、api `stockstrategy/backend:20261102194533`）；web 挂载源路径一致；磁盘剩余 537G。
+- 变更：新增 35 个内容哈希资源（117 个旧资源全部保留，目录共 152 个文件）；`index.html` 由 `index-D_Nzu5tw.js` 切为 `index-DmTgz5X5.js`（CSS `index-DvVAsPUw.css` 不变），新 SHA256 `ec3d06a7…b87e6f`。
+- 功能 1（**已生效**）：`remarkSingleStockLink` 注册在 `MarkdownContent`，一个「名称 + 代码」对只保留代码链接，名称降级为纯文本但文字不删（桌面脚本仍可提取）；单个同时覆盖两者的链接会拆成纯文本 + 一个代码链接。两个前端各补 6 个渲染测试。
+- 功能 2（**前端已上线，服务端未上线**）：后端 `GET/PUT /api/v1/ai/conversations` 与 `ai_conversation_books` 表仍只在 source 工作树，线上仍返回 **404**。因此线上进入「同步服务未就绪：暂用本机记录」离线态。为避免回归，前端补了未确认 scope 时的 offline 缓存持久化、刷新恢复与 mount 阶段不覆写缓存的保护；服务端就绪后旧浏览器历史会自动上传。真正的跨设备/跨账号同步需另行发布 API 镜像（`build-and-deploy.ps1 -AllowLayeredImageBuild`，需用户明确授权）。
+- 验证：`go test ./internal/httpapi` 与 `go build ./...` 通过；easy-stock-web 54 文件 292 测试、easy-stock-analysis/frontend 32 文件 196 测试通过；两端 `tsc --noEmit` 通过；Vite 生产构建通过。线上 `/` 200 且返回新 index；4 个新资源 200；3 个旧资源仍 200；`/api/health`、`/api/auth/status` 200；线上 AI chunk 含 `SH|SZ|BJ`、`api/v1/ai/conversations` 与新离线文案。
+- 回滚：`bash <ROLLBACK_DIR>/web-ai-conv-20261107103016/rollback.sh`（含备份 `index.html`、`index.sha256`、`new-assets.txt`、`COMPLETE`）；本地备份 `<TEMP>/web-rollback-20261107103016/`。旧资源全在，只需还原 index.html 即回到发布前页面。
+- 容器状态未变：web/api healthy、只读根文件系统，app-version 仍 `20261102194533`。
+- 源码状态：`source/` 独立嵌套仓库 `main` @ `7c3e9e6`，本次改动**仍未提交**；父仓库证据层改动仍为已暂存未提交。
+
+## 2026-11-06 00:52 Web 新会话一键策略预设上线（静态资源发布 web-presets-20261106005222）
+
+- 背景：用户反馈 `http://<SERVER_IP>:20073/#ai` 新会话仍显示 4 条模糊提示（大拐点/锚定物/复盘清单）。源码里 8 条双端策略预设已改好，但只构建到临时目录，**从未发布到生产 Web**，所以线上毫无变化。
+- 发布方式：**仅静态资源原子替换**，沿用 2026-10-31 23:50 先例。未运行 `build-and-deploy.ps1`，**未构建/替换 Docker 镜像、未重建容器、未改数据库、未重启服务**（与用户 2026-11-05「不发布 Docker 镜像」的决定一致）。目标目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261102194533`，web 容器只读挂载到 `/usr/share/nginx/html`，与 SMB `T:\dockerf\stockstrategy\app\web-dist\20261102194533` 是同一份文件。
+- 前置门禁：线上 index SHA256 与预期 `03785b5e…eb1d` 一致；web/api 容器 healthy；web 挂载源路径一致；磁盘剩余 540G。
+- 变更：新增 36 个内容哈希资源（45 个旧资源全部保留，目录共 81 个文件）；`index.html` 由 `index-Bf5C6oSd.js / index-Bz9T1NxV.css` 切为 `index-BJeu8eTM.js / index-L_LpRcfo.css`，新 SHA256 `50173b29…bf03`。8 条预设位于 `AIChatWorkspace-BTir0qEJ.js`，点击直接发送；覆盖本机 TK/ATS 异动、VWAP、结构信号、连板天梯、趋势剔除、stale 剔除、双端一致性、跟单/持仓巡检。
+- 回滚：`bash <ROLLBACK_DIR>/web-presets-20261106005222/rollback.sh`（目录含备份 `index.html`、`index.sha256`、`new-assets.txt`、`COMPLETE`）。旧资源全在，只需还原 index.html 即回到发布前页面。
+- 线上验收：`/` 200 且返回新 index；新 3 个资源 200（384223 / 424389 / 195115 字节）；旧 3 个资源仍 200；`/api/health` 200；新 AI chunk 含「全系统异动/双端联动/VWAP×5/TK/ATS×8」，旧「大拐点/锚定物」计数 0。index 已 `touch` 到发布时间刷新 ETag/Last-Modified。
+- 容器状态未变：web `stockstrategy/web:20261011114424`、api `stockstrategy/backend:20261102194533`，两者 healthy，app-version 仍 `20261102194533`。
+- 本机管理器：`<INSTALL_DIR>\instockMonitorTK\manage_window_layout.exe` 23:40 已由用户手动重打包，23:40:54~23:41:01 重启；同目录 `chat_evidence.ini`（23:17）已是 `request_timeout_seconds=20 / prefetch_max_bytes=48000 / codex_prefetch_max_bytes=24000`，语义压缩修复已在现场生效，Web 预设点选后应能拿到完整板块数据。
+- 源码状态：`source/` 是独立嵌套仓库，在 `main`（ahead 5），本轮 13 个改动/新增文件**仍未提交**；父仓库 4 个证据层文件仍为已暂存未提交。发布产物 tar SHA256 `5435476d…f4d`。
+- 待验收：刷新 Web（Ctrl+F5）后点击第一条预设发一轮真实提问，检查 `evidence_bundle_bytes > 0`、`evidence_config_source`、`evidence_audit`，确认回答给出代码/证据日期/当日核验而非权限边界套话。
+
 ## 2026-11-02 19:50 AI复盘面板显示生成时间并告警陈旧结果（API/Web 20261102194533）
 
 - 背景：复盘停在 2026-10-21 长达 12 天无人发现，面板只有正文里模型自述的日期，没有独立时间戳。
@@ -74,7 +119,7 @@
 
 ## 2026-10-23 00:55 用户管理加固与普通用户Safari刷屏死循环根除部署上线
 
-- 按 `build-and-deploy.ps1 -AllowLayeredImageBuild` 发布 Web/API，发布号 `20261023005301`；部署状态 `Deployment healthy: release=20261023005301, url=http://192.168.50.60:20073`。回滚命令：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261023005301`。
+- 按 `build-and-deploy.ps1 -AllowLayeredImageBuild` 发布 Web/API，发布号 `20261023005301`；部署状态 `Deployment healthy: release=20261023005301, url=http://<SERVER_IP>:20073`。回滚命令：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261023005301`。
 - 根因分析与功能闭环：
   1. **普通用户登录后 Safari 疯狂刷屏闪烁根除**：
      - 普通用户登录后，页面组件拉取只读联动信息 `GET /api/v1/linkage/targets`；原后端误将该只读接口限制为必须管理员（`u.Admin == true`），返回 401 Unauthorized；
@@ -90,7 +135,7 @@
 
 ## 2026-10-23 00:40 用户管理全功能修复(CRUD)+密码可见性与登录容错加固部署上线
 
-- 按 `build-and-deploy.ps1 -AllowLayeredImageBuild` 发布 Web/API，发布号 `20261023003714`；部署状态 `Deployment healthy: release=20261023003714, url=http://192.168.50.60:20073`。回滚命令：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261023003714`。
+- 按 `build-and-deploy.ps1 -AllowLayeredImageBuild` 发布 Web/API，发布号 `20261023003714`；部署状态 `Deployment healthy: release=20261023003714, url=http://<SERVER_IP>:20073`。回滚命令：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261023003714`。
 - 根因分析与功能闭环：
   1. **用户增删改查（CRUD）与密码管理全功能闭环**：
      - 后端 `web_auth.go` 放行并实现完整用户管理能力：`GET`（查询）、`POST`（新增）、`PUT`（角色调整：管理员/普通用户）、`DELETE`（删除用户）；
@@ -110,7 +155,7 @@
 
 ## 2026-10-23 00:12 持仓AI巡检交易风格自动继承与新交易日走势审核更新复检闭环部署上线
 
-- 按 `build-and-deploy.ps1 -AllowLayeredImageBuild` 发布 Web/API，发布号 `20261023000838`；部署状态 `Deployment healthy: release=20261023000838, url=http://192.168.50.60:20073`。回滚命令：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261023000838`。
+- 按 `build-and-deploy.ps1 -AllowLayeredImageBuild` 发布 Web/API，发布号 `20261023000838`；部署状态 `Deployment healthy: release=20261023000838, url=http://<SERVER_IP>:20073`。回滚命令：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261023000838`。
 - 根因分析与功能闭环：
   1. **巡检交易风格与持仓配置自动继承（告别重复添加与重复选择）**：
      - 在 `PortfolioInspectionWorkspace.tsx` 加载时自动从历史最近成功记录继承 `trader_profile` 与持仓标的，无需用户从头重新点选风格与手动逐只搜索个股；
@@ -259,7 +304,7 @@
 
 ## 2026-10-18 02:10 Web 20073 按 inStock 方式发布
 
-- 用户明确授权把 20073 调整为与 inStock 相同的全 IPv4 地址发布；已由 `192.168.50.60:20073 → 80/tcp` 改为 `0.0.0.0:20073 → 80/tcp`。Windows 访问 `http://192.168.1.60:20073/`、`http://192.168.50.60:20073/` 均为 200；LXC 内两个地址的根页内容 SHA256 一致，`/api/health` 均 200。
+- 用户明确授权把 20073 调整为与 inStock 相同的全 IPv4 地址发布；已由 `<SERVER_IP>:20073 → 80/tcp` 改为 `0.0.0.0:20073 → 80/tcp`。Windows 访问 `http://<LAN_IP>:20073/`、`http://<SERVER_IP>:20073/` 均为 200；LXC 内两个地址的根页内容 SHA256 一致，`/api/health` 均 200。
 - 通过 PVE `pct exec 102`，持有既有 `/run/lock/stockstrategy-deploy.lock`，仅重建 stockstrategy-web 的端口发布。新容器 a486650a6107；原 image ID `sha256:ce15ecc17364a415c3a4e609a2858b046af4f3bc9f1058c33bdfaf13b1bb07e9`、应用版本 20261017034210、全部 Config、5 个挂载、只读根文件系统、SizeRw=0、always 重启策略及资源/网络配置保持；stockstrategy-api 身份和健康保持。
 - 本地 `docker/install.sh`、`docker/deploy-prebuilt.sh` 与 LXC 安装模板已改为 `-p 20073:80`；未构建或更新镜像、未修改数据或交易行为。
 - 旧容器 `stockstrategy-web-before-dual20073-20261018-020949` 保留为停止状态、restart=no。LXC 回滚：`sh <BACKUP_DIR>/dual-web-bindings-20261018-020949/rollback.sh`，恢复旧容器与安装模板，因此也会恢复旧的单地址绑定。报告只记录端口/镜像/挂载等元数据，不保存完整环境变量。
@@ -299,7 +344,7 @@
 
 ## 2026-10-16 13:28 桥名录与管理器对齐 UI 已部署
 
-- Go/Web 发布号 20261016132815，隔离发布源码 SHA 7568387bcfe50206dd4efbc4f4af15ea4c03d3d2。部署脚本返回 Deployment healthy；API 地址 http://192.168.50.60:20073，回滚命令：bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261016132815。
+- Go/Web 发布号 20261016132815，隔离发布源码 SHA 7568387bcfe50206dd4efbc4f4af15ea4c03d3d2。部署脚本返回 Deployment healthy；API 地址 http://<SERVER_IP>:20073，回滚命令：bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261016132815。
 - 后端只读桥名录允许已登记桥使用无查询参数、无请求体的 HMAC GET；列出全部后台桥、90 秒心跳状态、Web 对话目标、策略研究目标和默认联动节点。其他读写权限未变。Web 桥选择项统一为 Codex · 节点短 ID / 工作区短 ID。
 - 部署后只读 HMAC 核验返回 3 个后台桥。当前 Web 对话为 codex-411ad92c / ws-b33bb748（在线、ready）；策略研究为 codex-bf952db5 / ws-c1f09cc3（在线、ready）；默认联动为 <DESKTOP_NODE> / tk-eac80a9a / ws-b33bb748（名录中无心跳）。本机打包桥身份与 Web 对话目标一致。
 - API health、Web 根路径及 SettingsDrawer、AutoFollowWorkspace 静态资源均 HTTP 200。TypeScript 检查、Vite 生产构建和部署脚本隔离 API smoke 通过；未运行真实 Codex 对话或策略任务。
@@ -455,7 +500,7 @@
 
 ## 2026-10-09 SBC Go 原生版本部署
 
-- 按 `docs/02-部署文档.md` 第 9 节执行 `build-and-deploy.ps1`，发布号 `20261009233755`，入口 `http://192.168.50.60:20073`。
+- 按 `docs/02-部署文档.md` 第 9 节执行 `build-and-deploy.ps1`，发布号 `20261009233755`，入口 `http://<SERVER_IP>:20073`。
 - 部署前核验 SSH 固定指纹、实际旧版本 `20261008200333`、容器健康和挂载；可用内存 1,345,816 KiB，数据盘 584,013,692 KiB，Docker 存储 4,878,640 KiB。
 - 发布脚本补充非阻塞 `flock` 部署锁；复用线上运行时镜像，本机编译 Go/Web，没有增加 Python 或其他后端运行环境。
 - 新 API/Web 镜像均为 `20261009233755`，容器 `healthy`、重启策略 `always`；隔离预检查、Web 到 API 健康检查通过。
@@ -463,7 +508,7 @@
 - 持久化数据 `/mnt/4TB/dockerf/stockstrategy/data` 与日志挂载保留；本次未执行手动回补或实盘交易，未核验市场数据完整性及浏览器交互效果。
 ## 2026-10-10 SBC 图表交互与异常恢复部署
 
-- 按部署手册第 9 节发布 `20261010002726`，入口 `http://192.168.50.60:20073`；API/Web 镜像版本一致，均为 `healthy`、重启策略 `always`。
+- 按部署手册第 9 节发布 `20261010002726`，入口 `http://<SERVER_IP>:20073`；API/Web 镜像版本一致，均为 `healthy`、重启策略 `always`。
 - 发布前可用内存 1,364,896 KiB、数据盘剩余 584,004,992 KiB、Docker 存储剩余 4,863,968 KiB；SSH 固定指纹、部署锁、隔离检查及 Web 到 API 检查通过。
 - 保留 `/mnt/4TB/dockerf/stockstrategy/data:/data` 和原后端/服务/Web 日志挂载；复用后端运行时，没有增加 Python 环境。
 - 第一次本机构建因开发服务占用 esbuild.exe 而中止，线上未变更；关闭开发服务后完整重跑成功。
@@ -493,7 +538,7 @@
 
 ## 2026-10-10 TDX 原生 Go 与分钟关系最终部署
 
-- 按部署手册第 9 节发布 `20261010013310`，入口 `http://192.168.50.60:20073`；API/Web 镜像版本一致，均为 healthy、重启策略 always。实现提交 `f4ea4b0`，五日图格式化器与页脚补充提交 `711843f`。
+- 按部署手册第 9 节发布 `20261010013310`，入口 `http://<SERVER_IP>:20073`；API/Web 镜像版本一致，均为 healthy、重启策略 always。实现提交 `f4ea4b0`，五日图格式化器与页脚补充提交 `711843f`。
 - 发布前可用内存 1,387,340 KiB，数据盘 583,977,808 KiB，Docker 盘 4,766,932 KiB；保留固定 SSH 身份、部署锁、隔离健康检查及回滚。后端原有运行环境保持一致，未增加 Python。
 - 最终线上只读核验 600733.SH 的分钟、5 分钟、日线、2D 均使用 TDX，最新 2026-10-09 15:00，stale=false；四只证券批量分钟请求各 240 根。
 - 原生五日接口返回 1200 根，9 月 28/29/30 日及 10 月 8/9 日各 240 根；连续窗口 VWAP=4.904210478014583，与累计成交额/成交股数一致，未标为估算。
@@ -540,7 +585,7 @@
 
 ## 2026-10-11 stock-strategy 全只读发布与 nginx 缓存外置
 
-- 按部署手册由 Windows 本地编译并发布 `20261011114424`；API/Web 均通过健康检查，入口 `http://192.168.50.60:20073`。回滚命令：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261011114424`。
+- 按部署手册由 Windows 本地编译并发布 `20261011114424`；API/Web 均通过健康检查，入口 `http://<SERVER_IP>:20073`。回滚命令：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261011114424`。
 - API 基于固定 1 层 `flatbase-20261010171545` 构建，发布镜像校验为 2 层；API/Web 根文件系统均只读，API 8 个、Web 5 个外置 bind mount 契约校验通过。
 - Web 整个 `/var/cache` 绑定到 `/mnt/4TB/dockerf/stockstrategy/runtime/20261011114424/web/cache`，nginx 缓存位于外置目录 `nginx/` 子目录；API/Web 的 `/tmp`、`/run` 也使用同版本隔离 runtime 外置目录。
 - 新容器严格 `docker diff` 核验通过，`/var`、`/var/cache` 及其他应用运行时路径没有留在容器可写层；生产复核显示 API 镜像为 2 层，UID 101 对外置缓存中的 `/var/cache/nginx` 有写权限。旧 Web 仅保留在停止的回滚容器中；该容器原有的 `/var`、`/var/cache` 父目录记录按旧版兼容规则保留。runtime 目录须随该版回滚快照留存。
@@ -604,7 +649,7 @@
 - Web复用stockstrategy/web:20261011114424，ID=sha256:ce15ecc17364a415c3a4e609a2858b046af4f3bc9f1058c33bdfaf13b1bb07e9，11层、62396647字节。两个镜像RepoDigests均为空。API/Web app-version均为20261013144813，healthy、always、ReadonlyRootfs=true、SizeRw=0，SizeRootFs分别119406052/62396647。
 - API8个/Web5个bind挂载，保留既有数据、日志、只读InStock行情、日历及cron路径；runtime及Web静态目录切换至本release，资源index-B9egOyWT.js。API健康、Web代理健康、容器Web→API健康、nginx -t通过。
 - 新增认证库/data/easy-stock/web-users.db，外置路径/mnt/4TB/dockerf/stockstrategy/data/easy-stock/web-users.db，权限600、20480字节。默认管理员 admin按用户提供密码首次初始化；未添加测试用户、未修改已有密码、未触发交易。
-- 当前Windows网络通过真实域名http://<DDNS_DOMAIN>:<PORT>验收：匿名lan=false、业务接口401；登录200、管理员用户列表200、业务接口200；退出后业务接口401。内网http://192.168.50.60:20073匿名lan=true、业务接口200。Cookie核验HttpOnly、SameSite=Strict。
+- 当前Windows网络通过真实域名http://<DDNS_DOMAIN>:<PORT>验收：匿名lan=false、业务接口401；登录200、管理员用户列表200、业务接口200；退出后业务接口401。内网http://<SERVER_IP>:20073匿名lan=true、业务接口200。Cookie核验HttpOnly、SameSite=Strict。
 - 外网共享Token不再绕过登录，Web启动/发布脚本不再注入VITE_A_STOCK_TOKEN；线上没有非空A_STOCK_TOKEN，无当前令牌需轮换。HMAC桌面协议独立保留。
 - 回滚快照<ROLLBACK_DIR>/20261013144813：COMPLETE存在，全部SHA256SUMS通过。回滚：bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261013144813。恢复原API20261012003209及旧Web运行配置，保留外置数据库；回滚到旧版会恢复旧版外网访问策略，应先限制公网入口。
 - 首次20261013144422在切换容器前被发布说明标签门禁拦截；旧容器一直健康，源码自动恢复、快照校验通过。统一镜像标签写入使用RELEASE_NOTE后，从同一SHA完整重跑成功。
@@ -617,7 +662,7 @@
 - 代码 `/mnt/4TB/dockerf/stockstrategy/auto-follow/releases/20261015000500`，current 链接指向该版；包 SHA256 `033d4235c22faae8fd23341d680ad3439c0855c653deb6bcf74a07cbb745ccbd`，9 项文件 SHA256 校验通过，COMPLETE 存在。线上 source 不含 Git 元数据，本次不宣称核验到应用 Git SHA。
 - 独立账本 `/mnt/4TB/dockerf/stockstrategy/data/auto-follow/account.db`（SQLite integrity_check=ok，paper，50 万现金，持仓/平仓 0），HTTP 缓存同目录 http-cache.db，日志为外置 logs/service/auto-follow.log；不覆盖 Muse 原账本或共享行情库。
 - LXC Python 3.9.2 未装 PyYAML；采用本地 v1.9 无密钥参数快照和必要标准库模块，不升级环境。盘中情绪走 Go emotion-history 原生状态/风险门，不将其伪装为 Muse 分数；行情仍需 P8/P25 确认。共享交易日日历读取原外置 config。
-- 内网 API 经 `http://192.168.50.60:20073`；端口只绑定该 LAN 地址，127.0.0.1 不可达。健康、情绪与报价字段只读探针通过；已验证行情有 trade_time/source/stale 等字段，盘中新鲜度与成交须交易时段继续验收。
+- 内网 API 经 `http://<SERVER_IP>:20073`；端口只绑定该 LAN 地址，127.0.0.1 不可达。健康、情绪与报价字段只读探针通过；已验证行情有 trade_time/source/stale 等字段，盘中新鲜度与成交须交易时段继续验收。
 - 本地及线上 13 项隔离测试通过。API 仍为 backend:20261013144813、Web 为 web:20261011114424，均 healthy、根文件系统只读；没有新建镜像、重启原容器或修改 cron。发布文件权限已收紧为 0644，账户目录 0700。
 - 首版停用/回撤：`systemctl disable --now stockstrategy-auto-follow.service`，保留独立账户与原生产数据。后续更新使用 deploy-auto-follow.sh 的部署锁、SHA256、隔离测试、健康检查与失败恢复，不回滚账本。
 - 实施与限制见 [任务记录](docs/tasks/2026-10-14_2355_自动跟单模拟盘规划与实施.md)；最新版 Muse 来源手册保留，本地差异见 [审核记录](docs/engineering/muse-2026-10-14-local-audit.md)。
@@ -625,7 +670,7 @@
 ## 2026-10-15 自动跟单控制台完整发布
 
 - 用户明确授权部署及本次镜像例外。按 build-and-deploy.ps1 -AllowLayeredImageBuild 发布 `20261015013333`，API 从已核验固定 flat base 构建，2 层、119426532 字节，ID `sha256:3004cb440dd5b0285a7741a93ead8ad9c581824f201289fd3aba18f0fafd2100`；Web 复用 web:20261011114424。API/Web healthy、ReadonlyRootfs=true，8/5 个原 bind mounts 保持。
-- 新增侧栏“自动跟单”，入口 `http://192.168.50.60:20073/#auto-follow`；状态 API 与控制队列经过原鉴权，支持跟随范围、强势股原因、模拟持仓/成交、日志、暂停/恢复及回执。worker 更新为 `20261015012500` / paper-follow-console-v2，active、NRestarts=0。
+- 新增侧栏“自动跟单”，入口 `http://<SERVER_IP>:20073/#auto-follow`；状态 API 与控制队列经过原鉴权，支持跟随范围、强势股原因、模拟持仓/成交、日志、暂停/恢复及回执。worker 更新为 `20261015012500` / paper-follow-console-v2，active、NRestarts=0。
 - 独立账户目录 root:10001、2770，account.db/control.db 等 0660；Go 只写独立控制库，worker 单写账户。模拟现金 500000、持仓/平仓 0、enabled=true、kill=false，两库 integrity_check=ok；备份 `/mnt/4TB/dockerf/stockstrategy/auto-follow/backups/20261015013214/account.db`。没有接实盘、覆盖 Muse 原账本或改变行情/风控参数。
 - 线上 17 项 worker 隔离测试通过；本地 API/原鉴权回归与前端测试通过。真实浏览器验收发现并修复 HTTP crypto.randomUUID 不可用问题，补测后前端共 8 项通过。Web 修补 `20261015014500` 使用原有外置静态挂载、部署锁与原子入口切换，无二次镜像构建或容器重启，旧资源保留。
 - 最终 Edge 无头浏览器实际点击五个视图、暂停→回执→恢复通过，820px 宽度检查通过，捕获运行异常 0。API 幂等、非法指令 400、跨源拒绝和匿名公网来源 401 通过；现金/持仓未变。IAB/Chrome 工具内核仍有 EISDIR，改用独立临时 Edge 配置完成验收，不读取个人浏览器资料。

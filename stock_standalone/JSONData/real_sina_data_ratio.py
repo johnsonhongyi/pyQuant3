@@ -476,6 +476,8 @@ def get_sina_Market_json(market='all', showtime=True, num='100', batch_size=50, 
         df['ratio'] = df['ratio'].astype(float).round(1)
     if 'percent' in df.columns:
         df['percent'] = df['percent'].astype(float).round(2)
+    if 'amount' in df.columns:
+        df['amount'] = pd.to_numeric(df['amount'], errors='coerce').fillna(0.0)
     df = df.drop_duplicates('code').set_index('code')
 
     h5a.write_hdf_db(h5_fname, df, table=h5_table, append=False)

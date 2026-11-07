@@ -1205,7 +1205,7 @@ class FusionShadow:
             # 2. 构造快照字典与实盘观察证据链 (包含逐股行情时间戳与真实量价门禁)
             quotes_map = {}
             obs_evidence_map = {}
-            idx_list = df_all_data.index
+            idx_list = df_all_data.index.drop_duplicates()
             c_px = df_all_data["trade"] if "trade" in df_all_data.columns else (df_all_data["price"] if "price" in df_all_data.columns else df_all_data.get("close"))
             c_pct = df_all_data.get("percent") if "percent" in df_all_data.columns else df_all_data.get("pct")
             c_vw = df_all_data.get("vwap")
@@ -1226,11 +1226,29 @@ class FusionShadow:
                 logger.warning("[FusionShadow] 热榜缺少报价时间或成交额/VWAP: time=%s vwap=%s amount=%s",
                                c_ts is not None, c_vw is not None, c_amount is not None)
 
+            def _to_float_scalar(series_or_val: Any, idx: Any, default: float = 0.0) -> float:
+                if series_or_val is None:
+                    return default
+                try:
+                    val = series_or_val.loc[idx] if hasattr(series_or_val, "loc") else series_or_val
+                    if hasattr(val, "iloc"):
+                        if len(val) == 0:
+                            return default
+                        val = val.iloc[0]
+                    f = float(val)
+                    return f if np.isfinite(f) else default
+                except Exception:
+                    return default
+
             def _parse_signal_val(series_obj: Any, idx: Any) -> int:
                 if series_obj is None:
                     return 0
                 try:
                     val = series_obj.loc[idx]
+                    if hasattr(val, "iloc"):
+                        if len(val) == 0:
+                            return 0
+                        val = val.iloc[0]
                     if val is None or (isinstance(val, float) and pd.isna(val)):
                         return 0
                     if isinstance(val, (int, float, np.integer, np.floating)):
@@ -1244,39 +1262,31 @@ class FusionShadow:
             for idx_c in idx_list:
                 c6 = str(idx_c).split(".")[0].zfill(6)
                 try:
-                    px = float(c_px.loc[idx_c]) if c_px is not None else 0.0
-                    if not np.isfinite(px) or px <= 0.0:
+                    px = _to_float_scalar(c_px, idx_c, 0.0)
+                    if px <= 0.0:
                         continue
-                    pct_val = float(c_pct.loc[idx_c]) if c_pct is not None else 0.0
-                    if not np.isfinite(pct_val):
-                        continue
-                    # 真实 VWAP 与真实量比检查，缺失时严禁伪装为现价或 1.0
-                    vol_val = float(c_vol.loc[idx_c]) if c_vol is not None else 0.0
-                    raw_vw = float(c_vw.loc[idx_c]) if c_vw is not None else 0.0
-                    low_val = float(df_all_data.at[idx_c, "low"]) if "low" in df_all_data.columns else px
-                    high_val = float(df_all_data.at[idx_c, "high"]) if "high" in df_all_data.columns else px
-                    if (not np.isfinite(raw_vw) or raw_vw <= 0.0) and c_amount is not None and np.isfinite(vol_val) and vol_val > 0.0:
-                        try:
-                            amt_raw = c_amount.loc[idx_c]
-                            if hasattr(amt_raw, 'iloc'):
-                                amt_raw = amt_raw.iloc[0]
-                            amt_val = float(amt_raw)
-                            if np.isfinite(amt_val) and amt_val > 0.0:
-                                cand_vw = amt_val / vol_val
-                                # 如果 vol 是手，则 cand_vw 会是正常股价的 100 倍；做自适应校验
-                                if low_val > 0.0 and low_val * 0.95 <= cand_vw <= high_val * 1.05:
-                                    raw_vw = cand_vw
-                                elif low_val > 0.0 and low_val * 0.95 <= (cand_vw / 100.0) <= high_val * 1.05:
-                                    raw_vw = cand_vw / 100.0
-                        except Exception:
-                            pass
+                    pct_val = _to_float_scalar(c_pct, idx_c, 0.0)
+                    vol_val = _to_float_scalar(c_vol, idx_c, 0.0)
+                    raw_vw = _to_float_scalar(c_vw, idx_c, 0.0)
+                    low_val = _to_float_scalar(df_all_data["low"] if "low" in df_all_data.columns else px, idx_c, px)
+                    high_val = _to_float_scalar(df_all_data["high"] if "high" in df_all_data.columns else px, idx_c, px)
+                    if (raw_vw <= 0.0) and c_amount is not None and vol_val > 0.0:
+                        amt_val = _to_float_scalar(c_amount, idx_c, 0.0)
+                        if amt_val > 0.0:
+                            cand_vw = amt_val / vol_val
+                            # 如果 vol 是手，则 cand_vw 会是正常股价的 100 倍；做自适应校验
+                            if low_val > 0.0 and low_val * 0.95 <= cand_vw <= high_val * 1.05:
+                                raw_vw = cand_vw
+                            elif low_val > 0.0 and low_val * 0.95 <= (cand_vw / 100.0) <= high_val * 1.05:
+                                raw_vw = cand_vw / 100.0
                     vw_val = raw_vw if low_val > 0.0 and low_val * 0.95 <= raw_vw <= high_val * 1.05 else 0.0
-                    raw_r = float(c_ratio.loc[idx_c]) if c_ratio is not None else 0.0
-                    r_val = raw_r if raw_r > 0.0 else 0.0
-                    op_val = float(c_open.loc[idx_c]) if c_open is not None else px
+                    r_val = _to_float_scalar(c_ratio, idx_c, 0.0)
+                    op_val = _to_float_scalar(c_open, idx_c, px)
 
                     # 使用报价自带的时间戳；若是时分秒字符串则结合当前交易日对齐完整绝对时刻
                     raw_ts = c_ts.loc[idx_c] if c_ts is not None else None
+                    if hasattr(raw_ts, "iloc"):
+                        raw_ts = raw_ts.iloc[0] if len(raw_ts) > 0 else None
                     ts_val = 0.0
                     if raw_ts is not None and pd.notna(raw_ts):
                         try:
@@ -1295,6 +1305,8 @@ class FusionShadow:
                     if ts_val <= 0.0 and "timel" in df_all_data.columns:
                         try:
                             raw_tl = df_all_data.at[idx_c, "timel"]
+                            if hasattr(raw_tl, "iloc"):
+                                raw_tl = raw_tl.iloc[0] if len(raw_tl) > 0 else None
                             if pd.notna(raw_tl):
                                 tl_f = float(raw_tl)
                                 if tl_f > 1e12:

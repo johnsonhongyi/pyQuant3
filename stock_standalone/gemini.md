@@ -7,16 +7,15 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
-## 2026-11-07 11:10 【SINA_Market_COLUMNS真实成交额(amount)核验、时分秒ticktime与日内时间戳对齐与全业务闭环】(`JohnsonUtil/johnson_cons.py`, `ats/fusion/shadow.py`, `ats/fusion/hot_pool.py`, `tests/test_hot_pool_step3_step4.py`)
-- [x] **【实证新浪原生行情字段与真实成交额(amount)存在性】**：
-  - **网络与缓存实证**：真实探测新浪行情接口（`Market_Center.getHQNodeData`）与本地真实缓存（`get_sina_all_ratio`），证实返回 keys 均包含原生 `'amount'`（单位：元）与 `'volume'`（单位：股）；
-  - **VWAP 验证**：实测样本 `amount / volume`（如 `188398544 / 16092312 = 11.707`）严格落在 `[low, high]` 区间，证实真实成交额可百分之百精确还原分时 VWAP，`SINA_Market_COLUMNS` 新增 `'amount'` 正确且必要；
-- [x] **【排查并根治新浪纯时分秒(ticktime)被误判为无效时间戳(0.0)的严重Bug】**：
-  - **深层隐患定位**：新浪行情原生时间戳为时分秒格式（如 `'15:34:59'`），原时间戳提取逻辑要求包含年份数字且长度 `>=10`，导致新浪数据被误判为 `0.0`，进而触发 `hot_pool.py` 中 `q_ts <= 0.0` 拦截门禁造成全盘误杀；
-  - **自适应日期时间对齐**：`shadow.py` 升级时间戳提取：若是时分秒格式字符串（`":" in s_ts and len(s_ts) <= 8`），自动结合当前交易日 `day` 拼接对齐为当天的绝对 Unix 时间戳；并支持从 HDF5 `timel` 字段回退，彻底解决新浪数据源在实盘下的新鲜度门禁误杀问题；
-  - **Series 标量提取与防崩溃防御**：`c_amount.loc[idx_c]` 增加标量提取防御（若遇到重复索引则取 `.iloc[0]`）并包裹异常降级（`raw_vw = 0.0`），坚决避免异常导致整行股票被丢弃；
+## 2026-11-07 11:40 【审核问题全面修复：Sina接口amount类型归一化、时分秒ticktime与日内时间戳对齐、全量标量Series解包防御闭环】(`JSONData/real_sina_data_ratio.py`, `JSONData/realdatajson.py`, `ats/fusion/shadow.py`, `ats/fusion/hot_pool.py`, `tests/test_hot_pool_step3_step4.py`)
+- [x] **【新浪行情接口 amount 字段严格数值化与空值防御】**：
+  - 在 `JSONData/real_sina_data_ratio.py` 与 `JSONData/realdatajson.py`（两处入口）中均增加 `df['amount'] = pd.to_numeric(df['amount'], errors='coerce').fillna(0.0)`，彻底消除新浪原始字符串/空值在写入 HDF5 时引发的 PyTables 类型冲突隐患；
+- [x] **【时分秒 ticktime 结合当天交易日自动补全 Unix 绝对时间戳】**：
+  - 新浪行情原生时间戳为纯时分秒格式（如 `'15:34:59'`），`shadow.py` 升级时间戳提取：若是时分秒格式（`":" in s_ts and len(s_ts) <= 8`），自动结合当前交易日 `day` 拼接对齐为当天的绝对 Unix 时间戳；并支持从 HDF5 `timel` 字段回退，彻底解决新浪数据源在实盘下的新鲜度门禁（`q_ts <= 0.0`）误杀问题；
+- [x] **【全量标量 Series 解包与重复索引坚决防御】**：
+  - `shadow.py` 在遍历前对索引去重（`idx_list = df_all_data.index.drop_duplicates()`），并引入通用标量安全提取器 `_to_float_scalar`，全面防护 `c_px`, `c_pct`, `c_vol`, `c_vw`, `c_amount`, `low`, `high`, `c_ratio`, `c_open`，遇到重复索引或返回 Series 时安全提取 `.iloc[0]`，彻底消除 `float(Series)` 抛出 `TypeError` 导致整只股票被跳过的隐藏缺陷；
 - [x] **【全量专项与 6 大回归套件 32 项自动化测试 100% 全部 PASS】**：
-  - `tests/test_hot_pool_step3_step4.py` 新增 `test_shadow_sina_market_columns_amount_and_ticktime_alignment` 专项测试，联合运行 6 大套件（32 项单测）全部通过（64.18s）。
+  - `tests/test_hot_pool_step3_step4.py` 新增 `test_shadow_sina_market_columns_amount_and_ticktime_alignment` 专项测试，联合运行 6 大套件（32 项单测）全部通过（51.98s）。
 
 ## 2026-11-07 09:55 【生产真实量价数据流与VWAP修复、根除现价伪装均价、通知单例隔离与热榜测试全绿闭环】(`ats/fusion/shadow.py`, `ats/fusion/hot_pool.py`, `ats/alert_notifier.py`, `stock_live_strategy.py`, `tests/test_ats_alert_notifier_hot_pool_closed_loop.py`, `tests/test_hot_pool_toast_voice_locate_fix.py`, `tests/test_hot_pool_step3_step4.py`)
 - [x] **【真实成交量/成交额提取与自适应分时均价 (VWAP) 计算】**：
