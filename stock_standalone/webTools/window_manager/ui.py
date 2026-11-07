@@ -2853,9 +2853,9 @@ class ManagerHotkeyThread(threading.Thread):
         self._running = False
 
 
-***REMOVED***
+# ============================================================================
 # 🚀 Antigravity 账户极速管理与 AI 配额监控对话框 (Qt 弹窗)
-***REMOVED***
+# ============================================================================
 
 class QuotaFetchWorker(QtCore.QThread):
     """后台异步探针线程：极速拉取配额；每次请求携带 generation 与目标端。"""

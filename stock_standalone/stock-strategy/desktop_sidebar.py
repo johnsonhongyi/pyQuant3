@@ -26,7 +26,7 @@ def installed_runtime():
 def pipe_candidates(hint=None):
     values=[os.environ.get('CODEX_APP_TOOLS_PIPE_PATH'),hint]
     if os.name=='nt':
-        values+=['\\\\.\\pipe\\'+p for p in os.listdir('\\\\.\\pipe\\') if p.startswith('codex-browser-use-')]
+        values+=['\\\\.\\pipe\\'+p for p in os.listdir('\\\\.\\pipe\\') if p.startswith(('codex-browser-use-', 'codex-browser-use\\'))]
     return list(dict.fromkeys(v for v in values if v))
 
 
@@ -142,7 +142,12 @@ class SidebarOrganizer:
             self.db.execute("UPDATE sidebar_threads SET status='grouped',error='',section_id=?,updated_at=? WHERE thread_id=?",(target['sectionId'],self.clock(),thread_id))
         except (OSError,ValueError,KeyError,TypeError,TimeoutError,StopIteration) as exc:
             self.pipe=None;self.probe_cursor+=1
-            self.db.execute("UPDATE sidebar_threads SET error=?,attempts=attempts+1,next_retry=?,updated_at=? WHERE thread_id=?",(str(exc) if str(exc).startswith('APP_TOOLS_') else type(exc).__name__,self.clock()+min(300,10*2**min(attempts,5)),self.clock(),thread_id))
+            err_str = str(exc) if str(exc).startswith('APP_TOOLS_') else type(exc).__name__
+            next_attempts = attempts + 1
+            if next_attempts >= 10:
+                self.db.execute("UPDATE sidebar_threads SET status='failed',error=?,attempts=?,next_retry=0,updated_at=? WHERE thread_id=?",(f"{err_str}:CIRCUIT_BREAKER_FUSED",next_attempts,self.clock(),thread_id))
+            else:
+                self.db.execute("UPDATE sidebar_threads SET error=?,attempts=?,next_retry=?,updated_at=? WHERE thread_id=?",(err_str,next_attempts,self.clock()+min(300,10*2**min(attempts,5)),self.clock(),thread_id))
         finally:
             if client:client.close()
             self.db.commit()

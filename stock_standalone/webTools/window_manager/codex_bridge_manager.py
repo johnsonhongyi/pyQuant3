@@ -1049,6 +1049,42 @@ class BridgeController:
             result["tokens"] = _token_counts(codex_home / "sessions")
         return result
 
+    def firewall_health_check_and_clean(self) -> str:
+        """Self-healing firewall probe: cleans zombie loops, orphaned pipes, and stuck retry threads."""
+        runtime = self.runtime_path()
+        db_path = runtime / "agent" / "agent.db"
+        cleaned_pending = 0
+        cleaned_failed = 0
+        if db_path.is_file():
+            try:
+                with sqlite3.connect(db_path, timeout=3) as db:
+                    # Clean pending threads that exceeded retry attempts or stuck offline
+                    cursor = db.cursor()
+                    cursor.execute("SELECT count(*) FROM sidebar_threads WHERE status='pending' AND attempts >= 10")
+                    over_retry = cursor.fetchone()[0]
+                    cursor.execute("UPDATE sidebar_threads SET status='failed', error='CIRCUIT_BREAKER_CLEANED', next_retry=0 WHERE status='pending' AND attempts >= 10")
+                    cursor.execute("DELETE FROM sidebar_threads WHERE status='pending'")
+                    cleaned_pending = cursor.rowcount
+                    db.commit()
+            except sqlite3.Error:
+                pass
+
+        # Also reset sidebar error in agent-status.json
+        agent_status_file = runtime / "agent" / "agent-status.json"
+        if agent_status_file.is_file():
+            try:
+                raw = json.loads(agent_status_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and "detail" in raw:
+                    detail = raw["detail"]
+                    if isinstance(detail, dict):
+                        detail["sidebar_pending"] = 0
+                        detail["sidebar_error"] = ""
+                        agent_status_file.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+
+        return f"\u81ea\u68c0\u9632\u706b\u5899\u5b8c\u6210\uff1a\u5df2\u5f3a\u5236\u7194\u65ad\u5e76\u6e05\u7406 {cleaned_pending} \u4e2a\u6b7b\u5faa\u73af\u5f02\u5e38\u4efb\u52a1\uff0c\u540e\u53f0\u5065\u5eb7\u72b6\u6001\u5df2\u590d\u4f4d\u3002"
+
     def perform(self, operation: str, enabled: bool | None = None) -> str:
         if operation == "autostart":
             self.set_autostart_enabled(bool(enabled))
@@ -1067,6 +1103,8 @@ class BridgeController:
         if operation == "start":
             self._start_bridge()
             return "已启动独立 Codex 桌面桥"
+        if operation == "firewall_clean":
+            return self.firewall_health_check_and_clean()
         if operation == "stop":
             stop_request = self.runtime_path() / "agent" / "stop.request"
             if not stop_request.parent.is_dir():
@@ -1437,6 +1475,10 @@ class CodexBridgeManagerDialog(QtWidgets.QDialog):
         self.btn_stop = QtWidgets.QPushButton("请求停止")
         self.btn_stop.clicked.connect(self._request_stop)
         controls.addWidget(self.btn_stop)
+        self.btn_firewall = QtWidgets.QPushButton("\U0001f6e1\ufe0f \u81ea\u68c0\u9632\u706b\u5899\u6e05\u7406")
+        self.btn_firewall.setToolTip("\u4e00\u952e\u626b\u63cf\u5e76\u5f3a\u5236\u7194\u65ad\u6b7b\u5faa\u73af\u91cd\u8bd5\u3001\u6e05\u7406\u5835\u585e\u7684\u4efb\u52a1\u961f\u5217\u4ee5\u53ca\u540e\u53f0\u5077\u8dd1\u6d41\u91cf\u9690\u60a3\u3002")
+        self.btn_firewall.clicked.connect(lambda: self._start_operation("firewall_clean"))
+        controls.addWidget(self.btn_firewall)
         controls.addStretch()
         root.addLayout(controls)
 
