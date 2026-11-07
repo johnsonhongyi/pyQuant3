@@ -81,5 +81,23 @@ class SidebarTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'APP_TOOLS_NOT_ALLOWED'):
             AppTools.__new__(AppTools).call('send_message_to_thread',{})
 
+    def test_circuit_breaker_auto_cleans_invalid_thread_after_ten_attempts(self):
+        self.organizer.discover = lambda hint: []
+        self.organizer.enqueue(THREAD, 'job')
+        for i in range(10):
+            # Advance clock so backoff condition next_retry <= clock() is always satisfied
+            self.now += 400
+            self.organizer.drain()
+        # 验证达到 10 次上限后，已自动物理清除无效会话，pending 归 0，数据库无死坏块残留
+        self.assertEqual(self.organizer.status()['sidebar_pending'], 0)
+        self.assertIsNone(self.db.execute('SELECT thread_id FROM sidebar_threads WHERE thread_id=?', (THREAD,)).fetchone())
+
+    def test_auto_clean_invalid_threads_purges_stale_failed_records(self):
+        self.db.execute("INSERT INTO sidebar_threads VALUES('stale-fail-thread','job','failed','TEST_ERR:CIRCUIT_BREAKER_FUSED',10,0,'',100)")
+        self.db.commit()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM sidebar_threads").fetchone()[0], 1)
+        self.organizer.auto_clean_invalid_threads()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM sidebar_threads").fetchone()[0], 0)
+
 
 if __name__=='__main__':unittest.main()

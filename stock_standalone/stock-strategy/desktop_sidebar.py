@@ -116,7 +116,13 @@ class SidebarOrganizer:
         uuid.UUID(thread_id)
         self.db.execute("INSERT OR IGNORE INTO sidebar_threads VALUES(?,?,'pending','',0,0,'',?)",(thread_id,job_id,self.clock()));self.db.commit()
 
+    def auto_clean_invalid_threads(self):
+        # 自动守护：物理清理所有标记为已熔断、重试超限或死循环的无效会话
+        self.db.execute("DELETE FROM sidebar_threads WHERE status='failed' OR attempts>=10 OR error LIKE '%FUSED%'")
+        self.db.commit()
+
     def drain(self):
+        self.auto_clean_invalid_threads()
         row=self.db.execute("SELECT thread_id,attempts FROM sidebar_threads WHERE status='pending' AND next_retry<=? ORDER BY updated_at LIMIT 1",(self.clock(),)).fetchone()
         if not row:return
         thread_id,attempts=row;client=None
@@ -145,7 +151,8 @@ class SidebarOrganizer:
             err_str = str(exc) if str(exc).startswith('APP_TOOLS_') else type(exc).__name__
             next_attempts = attempts + 1
             if next_attempts >= 10:
-                self.db.execute("UPDATE sidebar_threads SET status='failed',error=?,attempts=?,next_retry=0,updated_at=? WHERE thread_id=?",(f"{err_str}:CIRCUIT_BREAKER_FUSED",next_attempts,self.clock(),thread_id))
+                # 达到 10 次硬上限：就地熔断并物理清理无效会话，彻底切断重试循环
+                self.db.execute("DELETE FROM sidebar_threads WHERE thread_id=?", (thread_id,))
             else:
                 self.db.execute("UPDATE sidebar_threads SET error=?,attempts=?,next_retry=?,updated_at=? WHERE thread_id=?",(err_str,next_attempts,self.clock()+min(300,10*2**min(attempts,5)),self.clock(),thread_id))
         finally:
