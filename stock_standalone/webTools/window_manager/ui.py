@@ -5518,6 +5518,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                     dlg.show()
                     dlg.raise_()
                     dlg.activateWindow()
+                    dlg.fetch_data(force_remote=True, trigger_collect=True)
                     return
                 except Exception:
                     self._clash_traffic_dialog = None
