@@ -1,3 +1,22 @@
+## 2026-11-08 00:36 Web端#reviews首次刷新白屏根治、动态Chunk重试自愈与手机端登录自动跳转index闭环上线（release 20261108003400）
+
+- 背景与授权：解决用户现场反馈核心痛点：① `https://johnsonhongyi.duckdns.org:29988/#reviews` 页面时常出现第一次刷新白屏、需要再次刷新才出来的 Bug；② 手机浏览器登录有时什么都没有（白屏/空白），没有自动跳转到 index 页。按 §9.2 规范执行完整 Go API + Web 分层构建与部署。
+- 目标源码：`source/` 独立嵌套仓库 `main` @ **`a4d5062`**（提交 `fix(web): 彻底修复#reviews首次刷新白屏、动态chunk重试自愈与手机端登录自动跳转index`，12 个文件）。`git status --porcelain` 为空。
+- 工具链与门禁：本机 PowerShell 5.1，`$env:TEMP` 改到可写目录；SSH 固定指纹校验通过；远端预检：两容器 healthy / restart=always、外置挂载契约 8+5、只读根文件系统、pin base `sha256:ed8cbe95…` 单层、旧 API 2 层、内存 1.87GB、数据盘 566GB、Docker 存储 3.4GB。
+- 命令：`powershell -NoProfile -ExecutionPolicy Bypass -File .\build-and-deploy.ps1 -Server <SERVER_IP> -AllowLayeredImageBuild`；本机 Go 1.26.8 linux/amd64 编译 + `npm ci`（232 包）+ `tsc --noEmit` + Vite 构建通过（`ReviewDiary-Di9S-6p8.js` 75.35 kB、`index-C5abB5s0.js` 390.49 kB、`dist/index.html`）；发布完成 `DEPLOY_EXIT=0`，耗时约 3 分钟；远端隔离 smoke 测试通过后平滑切换容器。
+- 镜像与容器：
+  - API `stockstrategy/backend:20261108003400`，2 层（pin base 1 层 + 应用 1 层），容器 `stockstrategy-api`，healthy / restart=always / ReadonlyRootfs=true；
+  - Web `stockstrategy/web:20261011114424`，11 层，容器 `stockstrategy-web`，healthy / restart=always / ReadonlyRootfs=true；
+  - 挂载：API 8 个外置 bind 保持不变；Web 5 个保持不变。两容器 `app-version` 标签均为 `20261108003400`；
+  - Web 静态目录切到新版本化目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261108003400`。
+- 功能验收（生产实测）：
+  - 根除白屏：引入全局 `ErrorBoundary`（捕获所有未处理渲染崩溃与 chunk 异常，提供 3 秒自愈倒计时、错误折叠面板与一键刷新/返回首页）与 `lazyWithRetry`（动态 import 失败自动重试 2 次，多次失败自动刷新恢复）；
+  - 手机端登录与重定向闭环：`AuthGate.tsx` 登录成功后若 URL 缺少有效 hash（空或 `#`），显式自动跳转到默认首页 `#themes`（`window.location.hash = '#themes'`）；初始 status 探测期间不再完全隐藏表单，表单始终可用并支持安全可选链 `status?.lan`；
+  - URL Hash 全局监听：`App.tsx` 增加 `hashchange` 事件全局监听器与 `parseWorkspaceFromHash`，确保无论在桌面还是手机端，登录重定向、URL 变更或前进后退均能秒级响应并精确切换工作区；
+  - HTTP 端点验证：`/` 200、`/assets/ReviewDiary-Di9S-6p8.js` 200、外网 `https://johnsonhongyi.duckdns.org:29988/` 200、外网静态 chunk `https://johnsonhongyi.duckdns.org:29988/assets/ReviewDiary-Di9S-6p8.js` 200。
+- 回滚：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261108003400`。
+- 覆盖关系：本条目作为最新生产部署基线，继承并向前兼容 2026-11-08 00:10 发布的趋势题材 0 只缺陷修复与全线联动打通。
+
 ## 2026-11-08 00:10 趋势题材关联个股0只缺陷修复与开盘啦/行业成分兜底全链路打通上线（release 20261108000806）
 
 - 背景与授权：解决用户现场反馈核心痛点：趋势题材中左侧有主升板块（如「白银 主升·盛达资源 82」），中间「全部关联 0 白银 0只」、「主线个股梯队」却展示为 0 只，缺少重要数据且未打通与 TK/ATS 互动能力。按 §9.2 规范执行完整 Go API + Web 分层构建与部署。

@@ -7,6 +7,19 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-08 00:36 【Web端#reviews首次刷新白屏根治、动态Chunk重试自愈与手机端登录自动跳转index闭环上线（Release 20261108003400）】(`source/easy-stock-web/...`, `source/easy-stock-analysis/frontend/...`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
+- [x] **【#reviews 首次刷新白屏根因排查与全链路自愈（`lazyWithRetry` / `ErrorBoundary`）】**：
+  - **动态 Chunk 加载失败与根节点卸载根治**：定位外网 DuckDNS 下首次加载 `ReviewDiary` 时因弱网、超时或部署后旧 chunk 404 引发未捕获 Promise rejection，缺乏错误边界直接导致 React 清空 DOM 树彻底白屏；
+  - **自动重试与自愈刷新**：实现 `lazyWithRetry`（`src/lib/lazy-retry.ts`），动态 import 失败自动重试最多 2 次，重试仍失败时自动通过 `sessionStorage` 执行一次页面自愈硬刷新，并实现全局与工作区级 `ErrorBoundary`（带 3 秒自愈倒计时、错误折叠面板与一键刷新/返回首页按钮），彻底告别白屏；
+- [x] **【手机端登录自动跳转 index 与表单即时可用闭环（`AuthGate.tsx` / `App.tsx`）】**：
+  - **登录成功自动跳转首页**：`AuthGate.tsx` 登录成功后检测若当前 URL 缺少有效 hash（空或 `#`），显式重定向到 `#themes`（`window.location.hash = '#themes'`）；
+  - **表单即时可见与可选链防御**：在 `!status` 异步检测期间保持登录表单始终渲染可用，提供安全可选链（`status?.lan`），杜绝手机端网络延迟时界面空白或只剩单按钮；
+  - **全局 `hashchange` 监听**：`App.tsx` 补齐 `hashchange` 事件全局监听器与 `parseWorkspaceFromHash`，解决此前仅在挂载时读取 hash 导致登录跳转、前进后退失效的顽疾；
+- [x] **【双端全量单测、Git 提交与生产分层部署验收（Release `20261108003400`）】**：
+  - `easy-stock-web`（57 套件 312 项单测）与 `easy-stock-analysis/frontend`（36 套件 224 项单测）100% 全部通过，`tsc --noEmit` 0 错误；
+  - `source` 独立仓库干净提交 `a4d5062`；
+  - 按操作手册 §9.2/§9.3 完成生产分层部署（`release=20261108003400`），实测内网及外网 DuckDNS 根路径与新 chunk `ReviewDiary-Di9S-6p8.js` 均返回 HTTP 200 OK，已更新 `ENVIRONMENT_HANDOFF.md`。
+
 ## 2026-11-08 00:15 【趋势题材关联个股0只缺陷彻底修复、开盘啦与行业成分直连兜底、主升龙头反查与TK/ATS全线联动打通上线闭环】(`source/easy-stock-analysis/backend/...`, `source/easy-stock-web/...`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
 - [x] **【趋势题材关联成分0只缺陷根因定位与修复】**：
   - **领涨股代码解析与知名龙头反查**：东财行业动能请求中补充 `f140,f141` 字段，解析 `LeaderSymbol` 并引入 `lookupFamousLeaderSymbol` 反查盛达资源（`000603.SZ`）等知名标的，彻底杜绝 leader 代码缺失导致的成分丢弃；
