@@ -394,6 +394,8 @@ def _format_bridge_log_entry(raw_line: str) -> tuple[str, str, str]:
             for field, label in (("job_id", "任务"), ("thread_id", "会话")):
                 if payload.get(field):
                     message += f"；{label} {str(payload[field])[:64]}"
+        elif payload.get("message"):
+            message = str(payload["message"]).strip()
         else:
             message = _status_label(status)
             details = []
@@ -1050,26 +1052,30 @@ class BridgeController:
         return result
 
     def firewall_health_check_and_clean(self) -> str:
-        """Self-healing firewall probe: cleans zombie loops, orphaned pipes, and stuck retry threads."""
+        """Self-healing firewall probe: cleans zombie loops, failed sessions, and orphaned retry queues."""
         runtime = self.runtime_path()
         db_path = runtime / "agent" / "agent.db"
         cleaned_pending = 0
         cleaned_failed = 0
+        cleaned_outbox = 0
         if db_path.is_file():
             try:
                 with sqlite3.connect(db_path, timeout=3) as db:
-                    # Clean pending threads that exceeded retry attempts or stuck offline
                     cursor = db.cursor()
-                    cursor.execute("SELECT count(*) FROM sidebar_threads WHERE status='pending' AND attempts >= 10")
-                    over_retry = cursor.fetchone()[0]
-                    cursor.execute("UPDATE sidebar_threads SET status='failed', error='CIRCUIT_BREAKER_CLEANED', next_retry=0 WHERE status='pending' AND attempts >= 10")
+                    # 1. Clean pending & over-retry threads
                     cursor.execute("DELETE FROM sidebar_threads WHERE status='pending'")
                     cleaned_pending = cursor.rowcount
+                    # 2. Clean failed / circuit-breaker fused threads
+                    cursor.execute("DELETE FROM sidebar_threads WHERE status='failed' OR error LIKE '%FUSED%' OR error LIKE '%CLEANED%'")
+                    cleaned_failed = cursor.rowcount
+                    # 3. Clean failed or 404 dead attempts from result_outbox
+                    cursor.execute("DELETE FROM result_outbox WHERE status LIKE '%404%' OR status LIKE '%error%' OR attempts >= 10")
+                    cleaned_outbox = cursor.rowcount
                     db.commit()
             except sqlite3.Error:
                 pass
 
-        # Also reset sidebar error in agent-status.json
+        # Reset sidebar status in agent-status.json
         agent_status_file = runtime / "agent" / "agent-status.json"
         if agent_status_file.is_file():
             try:
@@ -1083,7 +1089,25 @@ class BridgeController:
             except (OSError, ValueError):
                 pass
 
-        return f"\u81ea\u68c0\u9632\u706b\u5899\u5b8c\u6210\uff1a\u5df2\u5f3a\u5236\u7194\u65ad\u5e76\u6e05\u7406 {cleaned_pending} \u4e2a\u6b7b\u5faa\u73af\u5f02\u5e38\u4efb\u52a1\uff0c\u540e\u53f0\u5065\u5eb7\u72b6\u6001\u5df2\u590d\u4f4d\u3002"
+        # Write firewall audit record into agent-output.txt log
+        log_entry = {
+            "status": "completed",
+            "stage": "firewall_auto_heal",
+            "operation": "firewall_clean",
+            "cleaned_pending": cleaned_pending,
+            "cleaned_failed": cleaned_failed,
+            "cleaned_outbox": cleaned_outbox,
+            "message": f"自检防火墙清理完成：排空 {cleaned_pending} 个卡滞会话、{cleaned_failed} 个熔断坏块、{cleaned_outbox} 个异常回传，后台状态已恢复正常",
+            "at": time.time(),
+        }
+        output_path = runtime / "agent-output.txt"
+        try:
+            with output_path.open("ab") as out:
+                out.write((json.dumps(log_entry, ensure_ascii=False) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+        return f"自检防火墙执行成功：已清理 {cleaned_pending} 个排队/卡死会话、{cleaned_failed} 个熔断坏块，并已实时写入日志系统。"
 
     def perform(self, operation: str, enabled: bool | None = None) -> str:
         if operation == "autostart":
@@ -1669,6 +1693,7 @@ class CodexBridgeManagerDialog(QtWidgets.QDialog):
         self.btn_start.setEnabled(exists and not running and self._operation_worker is None)
         self.btn_restart.setEnabled(exists and self._operation_worker is None)
         self.btn_stop.setEnabled(exists and running and self._operation_worker is None)
+        self.btn_firewall.setEnabled(self._operation_worker is None)
 
         config = snapshot.get("config") or {}
         agent = snapshot.get("agent") or {}
@@ -1903,6 +1928,7 @@ class CodexBridgeManagerDialog(QtWidgets.QDialog):
         self.btn_start.setEnabled(False)
         self.btn_restart.setEnabled(False)
         self.btn_stop.setEnabled(False)
+        self.btn_firewall.setEnabled(False)
         worker.start()
 
     def _run_mode_changed(self, index: int):
