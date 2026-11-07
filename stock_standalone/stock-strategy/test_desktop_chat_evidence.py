@@ -1874,6 +1874,70 @@ class MultiDayEvidenceTests(unittest.TestCase):
             self.assertIn("10日", text)
         self.assertIn("source=history", instructions("codex"))
 
+    def test_classify_gap_helper_structures_and_rules(self):
+        # 1. TimeoutError
+        gap_timeout = evidence._classify_gap("server", "quotes", TimeoutError("Read timeout"), window_days=0)
+        self.assertEqual(gap_timeout["source"], "server")
+        self.assertEqual(gap_timeout["endpoint"], "quotes")
+        self.assertEqual(gap_timeout["reason"], "timeout")
+        self.assertEqual(gap_timeout["missing_date_range"], "当日")
+        self.assertTrue(gap_timeout["retryable"])
+        self.assertIn("稍后重试", gap_timeout["suggested_action"])
+
+        # 2. sqlite3.Error
+        gap_db = evidence._classify_gap("local", "local_signals", sqlite3.OperationalError("database is locked"), window_days=5)
+        self.assertEqual(gap_db["source"], "local")
+        self.assertEqual(gap_db["endpoint"], "local_signals")
+        self.assertEqual(gap_db["reason"], "db_error")
+        self.assertEqual(gap_db["missing_date_range"], "最近5日")
+        self.assertTrue(gap_db["retryable"])
+
+        # 3. OSError
+        gap_io = evidence._classify_gap("local", "local_history", OSError("file not found"), window_days=10)
+        self.assertEqual(gap_io["source"], "local")
+        self.assertEqual(gap_io["reason"], "io_error")
+        self.assertEqual(gap_io["missing_date_range"], "最近10日")
+        self.assertFalse(gap_io["retryable"])
+
+        # 4. String reason
+        gap_str = evidence._classify_gap("server", "limit_up", "missing_data", window_days=2)
+        self.assertEqual(gap_str["reason"], "missing_data")
+        self.assertEqual(gap_str["missing_date_range"], "最近2日")
+        self.assertFalse(gap_str["retryable"])
+
+    def test_prefetch_bundle_includes_gaps_and_coverage(self):
+        prompt = "【数据集：最近5日】在系统的所有异动信号中找到可以落地的实际个股"
+        raw = self.session.prefetch(prompt, max_bytes=48000)
+        bundle = json.loads(raw)
+        self.assertIn("gaps", bundle)
+        self.assertEqual(bundle["gaps"], [])
+        self.assertIn("coverage", bundle)
+        cov = bundle["coverage"]
+        self.assertEqual(cov["dataset_days"], 5)
+        self.assertTrue(cov["local_loaded"])
+        self.assertTrue(cov["history_loaded"])
+        self.assertIn("limit_up", cov["sections_loaded"])
+        self.assertIn("config_source", cov)
+
+    def test_prefetch_records_gaps_on_section_error_and_preserves_on_shedding(self):
+        orig_section = self.session._section
+        def failing_section(name, *args, **kwargs):
+            if name == "market":
+                raise TimeoutError("Simulated market endpoint timeout")
+            return orig_section(name, *args, **kwargs)
+
+        with patch.object(self.session, "_section", side_effect=failing_section):
+            prompt = "在系统的所有异动信号中找到可以落地的实际个股，使用个股分析及短线连板的数据"
+            raw = self.session.prefetch(prompt, max_bytes=10000)
+            bundle = json.loads(raw)
+            self.assertIn("gaps", bundle)
+            market_gaps = [g for g in bundle["gaps"] if g["endpoint"] == "market"]
+            self.assertEqual(len(market_gaps), 1)
+            self.assertEqual(market_gaps[0]["reason"], "timeout")
+            self.assertTrue(market_gaps[0]["retryable"])
+            self.assertIn("coverage", bundle)
+            self.assertNotIn("market", bundle["coverage"]["sections_loaded"])
+
 
 if __name__ == "__main__":
     unittest.main()

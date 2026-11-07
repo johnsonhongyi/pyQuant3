@@ -860,6 +860,51 @@ def slim(value, max_bytes, string_limit=900, min_bytes=1024):
     return fallback, True
 
 
+def _classify_gap(source, endpoint, exc_or_reason, window_days=0):
+    """Classify a data gap into a structured diagnostic record."""
+    if isinstance(exc_or_reason, Exception):
+        exc_name = type(exc_or_reason).__name__
+        msg = str(exc_or_reason).lower()
+        if isinstance(exc_or_reason, TimeoutError) or "timeout" in msg:
+            reason_code = "timeout"
+            retryable = True
+            suggested_action = "网络读取超时，可稍后重试或通过单端点按需读取"
+        elif isinstance(exc_or_reason, sqlite3.Error):
+            reason_code = "db_error"
+            retryable = True
+            suggested_action = "本地数据库忙或锁定，稍后重试"
+        elif isinstance(exc_or_reason, OSError):
+            reason_code = "io_error"
+            retryable = False
+            suggested_action = "核验本地数据文件路径与读权限，或由服务端数据兜底"
+        else:
+            reason_code = f"error_{exc_name.lower()}"
+            retryable = False
+            suggested_action = "核验接口数据结构或使用默认字段"
+    else:
+        reason_code = str(exc_or_reason or "unknown_gap")
+        low = reason_code.lower()
+        if "timeout" in low or "retry" in low or "busy" in low:
+            retryable = True
+            suggested_action = "读取超时或暂忙，可稍后重试"
+        elif "missing" in low or "empty" in low or "not_found" in low:
+            retryable = False
+            suggested_action = "数据尚未生成或未落盘，以服务端最新数据为准"
+        else:
+            retryable = False
+            suggested_action = "核验数据源配置与参数"
+
+    date_range = f"最近{window_days}日" if window_days else "当日"
+    return {
+        "source": str(source),
+        "endpoint": str(endpoint),
+        "reason": reason_code,
+        "missing_date_range": date_range,
+        "retryable": retryable,
+        "suggested_action": suggested_action,
+    }
+
+
 def finish_payload(value, truncated, max_bytes, string_limit=900, min_bytes=1024):
     """Add the truncated marker before trimming, keeping it inside the byte cap."""
     max_bytes = max(int(min_bytes), int(max_bytes))
@@ -1871,7 +1916,7 @@ class EvidenceSession:
                   "dataset_window": {"days": window, "label": window_label,
                                      "dataset_note": ("【数据集：%s】= %d 个交易日；档位固定为 当日/最近2日/最近5日/10日，"
                                                       "默认最近2日，不能超出。") % (window_label, window)},
-                  "sections": {}, "errors": []}
+                  "sections": {}, "errors": [], "gaps": []}
         local_payload, history_payload = None, None
         if want_local:
             try:
@@ -1883,12 +1928,14 @@ class EvidenceSession:
                 bundle["local_signals"] = local_payload
             except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, TimeoutError) as exc:
                 bundle["errors"].append({"local_signals": type(exc).__name__})
+                bundle["gaps"].append(_classify_gap("local", "local_signals", exc, window_days=window))
         if want_history:
             try:
                 history_payload = self._history(window, history_budget)
                 bundle["local_history"] = history_payload
             except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, TimeoutError) as exc:
                 bundle["errors"].append({"local_history": type(exc).__name__})
+                bundle["gaps"].append(_classify_gap("local", "local_history", exc, window_days=window))
         if want_local:
             bundle["local_signals_state"] = (
                 "本机 TK/ATS 信号见 local_signals 节点（持久化历史记录，须用当日服务端数据交叉核验）。")
@@ -1923,6 +1970,7 @@ class EvidenceSession:
                     section, section_args, section_budget, compact=True)
             except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, TimeoutError) as exc:
                 bundle["errors"].append({"section": section, "error": type(exc).__name__})
+                bundle["gaps"].append(_classify_gap("server", section, exc, window_days=window))
         if auto_quotes and "quotes" not in sections and quote_symbols:
             try:
                 bundle["sections"]["quotes"] = self._section(
@@ -1934,6 +1982,7 @@ class EvidenceSession:
                     % min(12, len(quote_codes)))
             except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, TimeoutError) as exc:
                 bundle["errors"].append({"quotes": type(exc).__name__})
+                bundle["gaps"].append(_classify_gap("server", "quotes", exc, window_days=0))
         elif auto_quotes:
             bundle["quote_cross_check_note"] = (
                 "本机候选未生成可自动核验的 fresh 股票代码；缺少当日实时报价时不得判定为可落地。")
@@ -1945,6 +1994,7 @@ class EvidenceSession:
                         kline_budget, compact=True)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error, TimeoutError) as exc:
                     bundle["errors"].append({"kline": type(exc).__name__})
+                    bundle["gaps"].append(_classify_gap("server", "kline", exc, window_days=window))
             if "kline" in bundle["sections"]:
                 bundle["kline_note"] = (
                     "批量日K按多日涨停池/回踩候选前 %d 只补入，"
@@ -1960,6 +2010,17 @@ class EvidenceSession:
                   if isinstance(item, dict)]
         nested_truncated = any(item.get("truncated") for item in nested)
         bundle["truncated"] = bool(nested_truncated)
+        bundle["coverage"] = {
+            "fetched_at": bundle.get("as_of"),
+            "dataset_days": window,
+            "sections_loaded": sorted(bundle["sections"].keys()),
+            "local_loaded": bool(bundle.get("local_signals")),
+            "history_loaded": bool(bundle.get("local_history")),
+            "quotes_loaded": "quotes" in bundle["sections"],
+            "kline_loaded": "kline" in bundle["sections"],
+            "truncated": bool(nested_truncated),
+            "config_source": limits.config_source,
+        }
         # Prefer a string-only squeeze: it keeps every compacted stock/board row
         # intact. Generic structural pruning is only a last resort, because a
         # second prune pass is what used to turn rich endpoints into items:[].
@@ -1984,6 +2045,8 @@ class EvidenceSession:
                 remaining.pop(name)
                 trial = dict(bundle)
                 trial["sections"] = dict(remaining)
+                trial["coverage"] = dict(bundle["coverage"])
+                trial["coverage"]["sections_loaded"] = sorted(remaining.keys())
                 for string_limit in (limits.string_max_chars, 300, 120, 60, 30):
                     candidate, _ = _truncate_strings(trial, string_limit)
                     if _json_size(candidate) <= budget:
@@ -1995,7 +2058,13 @@ class EvidenceSession:
                 payload = finish_payload(bundle, nested_truncated, budget,
                                          limits.string_max_chars)
         if isinstance(payload, dict):
+            if "gaps" not in payload and "gaps" in bundle:
+                payload["gaps"] = bundle["gaps"]
+            if "coverage" not in payload and "coverage" in bundle:
+                payload["coverage"] = bundle["coverage"]
             payload["truncated"] = bool(nested_truncated or payload.get("truncated"))
+            if "coverage" in payload and isinstance(payload["coverage"], dict):
+                payload["coverage"]["truncated"] = payload["truncated"]
         text = _dump(payload)
         self.audit.append({"tool": "prefetch", "as_of": _utc_now(),
                            "bytes": len(text.encode("utf-8")),

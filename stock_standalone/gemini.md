@@ -7,6 +7,18 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-07 21:05 【Web AI 智能会话标题提取溯源与左侧悬浮快速翻页浏览导航上线闭环（Release 20261107205804）】(`source/easy-stock-web/src/lib/chat.ts`, `source/easy-stock-web/src/components/AIChatWorkspace.tsx`, `source/easy-stock-web/src/styles.css`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
+- [x] **【智能会话标题提取与历史旧会话自动溯源升级（`deriveChatTitle` / `displayConversationTitle`）】**：
+  - 根因定位：快捷入口生成的长 Prompt 以固定套话开头（如 `"把最新时事热点/政策事件「..."`、`"请基于绑定的..."`），直接按前 22 字截断导致左侧边栏会话列表前缀千篇一律、无法区分具体事件或标的；
+  - `deriveChatTitle` 自动剥离前置 `【数据集：…】` 标记，针对时事热点/政策事件、公告解读、题材动能、联动异动、绑定个股研报、个股推演/策略研判、游资心法及 12 项策略预设优先提取核心主题（如 `伊朗革命卫队称已解除导弹射程限制`、`亨通光电（600487.SH） · 研报深问`）；
+  - 新增 `displayConversationTitle` 并接入 `parseStoredConversations` 与 `AIChatWorkspace.tsx` 侧边栏/标题栏（附完整 `title` 悬停提示），使已持久化的历史旧会话在加载或渲染时自动无感升级为重点标题；
+- [x] **【左侧悬浮快速滚动与上下翻页导航栏（`.ai-scroll-nav`）】**：
+  - 在 `AIChatWorkspace.tsx` 的左侧会话栏（`.ai-thread-rail`）底部新增悬浮导航 `<nav className="ai-scroll-nav">`，提供 **到顶部**、**上翻页**、**下翻页**、**到底部** 4 个快捷按钮，同时驱动内部消息容器与窗口平滑滚动；
+  - 将 `.ai-chat-workspace` 的 `overflow: hidden` 升级为 `overflow: clip`，解除父级对 `position: sticky` 的限制，使导航栏在浏览长篇 AI 分析表格时始终悬浮停留在左侧空白区；
+- [x] **【双端全量单测与生产分层部署验收（Release `20261107205804`）】**：
+  - `easy-stock-web`（55 套件 306 项单测）与 `easy-stock-analysis/frontend`（33 套件 216 项单测）100% PASS；`source` 仓库干净提交 `c89a2583ad197ef7f163645796495ba4d2c7d7cc`；
+  - 按操作手册 §9.2/§9.3 完成生产分层部署（`release=20261107205804`），容器健康检查、静态产物 `/assets/AIChatWorkspace-BYdbwZ3t.js` 与回滚快照 5/5 校验全部通过，已更新 `ENVIRONMENT_HANDOFF.md`。
+
 ## 2026-11-07 21:00 【窗口布局管理器右下角托盘图标防误触退出冷却锁定与二次确认提示闭环】(`webTools/window_manager/ui.py`, `tests/test_manager_tray_quit_guard.py`)
 - [x] **【托盘右键弹出防误触冷却锁定（1.2s 禁按保护）】**：
   - 根因定位：托盘右键菜单最底项为“❌ 完全退出”，在右下角状态栏贴底弹出时该项紧贴鼠标光标，右键释放抖动或二次点击极易直接触发 `force_quit` 导致无提示秒退；

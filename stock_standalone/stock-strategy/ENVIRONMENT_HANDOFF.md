@@ -1,3 +1,41 @@
+## 2026-11-07 21:00 Web AI 智能会话标题提取溯源与左侧悬浮快速翻页浏览导航分层发布上线（release 20261107205804）
+
+- 背景与授权：解决两项用户体验痛点：① 预设与绑定研报发起对话时标题被固定长前缀占据（如 `把最新时事热点/政策事件「...`）导致左侧对话列表无法区分；② 长对话浏览时左侧边栏中下方大片留白、缺乏快捷到顶/到底与上下翻页辅助。按 §9.2 规范执行完整 Go API + Web 分层构建与部署。
+- 目标源码：`source/` 独立嵌套仓库 `main` @ **`c89a2583ad197ef7f163645796495ba4d2c7d7cc`**（提交 `feat(ai-chat): 智能会话标题提取溯源与左侧悬浮快速翻页浏览导航`，8 个文件）。`git status --porcelain` 为空。
+- 工具链与门禁：本机 PowerShell 5.1，`$env:TEMP` 改到可写目录 `<TEMP>`；SSH 固定指纹校验通过；远端预检：两容器 healthy / restart=always、外置挂载契约 8+5、只读根文件系统、pin base `sha256:ed8cbe95…` 单层、旧 API 2 层、内存 1.90GB、数据盘 566GB、Docker 存储 3.5GB。
+- 命令：`powershell -NoProfile -ExecutionPolicy Bypass -File .\build-and-deploy.ps1 -Server <SERVER_IP> -AllowLayeredImageBuild`；本机 Go 1.26.8 linux/amd64 编译 + `npm ci`（232 包）+ `tsc --noEmit` + Vite 构建通过（`AIChatWorkspace-BYdbwZ3t.js` 232.46 kB、`index-D-PzOTcp.js` 384.23 kB）；发布完成 `DEPLOY_EXIT=0`，耗时约 3 分钟；远端隔离 smoke 测试通过后切换容器。
+- 镜像与容器：
+  - API `stockstrategy/backend:20261107205804`，ID `sha256:4d807155c8ca1ef9ed8c882f5ed1b0aba2bb86a43b1de034bad88a68f5272eaa`，**2 层**（pin base 1 层 + 应用 1 层），119,811,556 B；容器 `stockstrategy-api` id `74c558e0556e…`，healthy / restart=always / ReadonlyRootfs=true / SizeRw=0 / SizeRootFs=119,811,556。
+  - Web `stockstrategy/web:20261011114424`，ID `sha256:ce15ecc17364a415c3a4e609a2858b046af4f3bc9f1058c33bdfaf13b1bb07e9`，11 层，62,396,647 B；容器 `stockstrategy-web` id `59902723cf09…`，healthy / restart=always / ReadonlyRootfs=true / SizeRw=0 / SizeRootFs=62,396,647。
+  - 挂载：API 8 个外置 bind 保持不变；Web 5 个保持不变。两容器 `app-version` 标签均为 `20261107205804`。
+  - Web 静态目录切到新版本化目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261107205804`；`index.html` SHA256 `9d991f09e04ad8baffe34addcc023b9a49fd85fe064b86f0adedbdbb559238ad`。
+- 功能验收（生产实测）：
+  - 智能会话标题提取：`deriveChatTitle` 智能提取热点事件、公告政策、题材动能、联动异动、研报深问、推演分析、个股/策略研判、游资心法及 12 大策略预设核心重点；`displayConversationTitle` 与 `parseStoredConversations` 实现历史会话溯源升级并展示完整 title tooltip。
+  - 左侧悬浮翻页导航：`.ai-scroll-nav` 使用 `position: sticky; top: 140px; bottom: 20px;` 在长会话滚动时悬浮伴随，支持「到顶部 / 上翻页 / 下翻页 / 到底部」平滑滚动（兼顾 stage 与 window），小屏响应式自适应。
+  - HTTP 端点验证：`/` 200、`/api/health` 200、`/api/auth/status` 200、`/api/v1/ai/conversations` 200、`/api/v1/ai/runs` 200；
+  - 新 AI chunk `assets/AIChatWorkspace-BYdbwZ3t.js` 200（232,461 B）。
+- 回滚：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261107205804`。快照 `<ROLLBACK_DIR>/20261107205804/` 含 `COMPLETE`、`source.tar.gz`、`manifest.txt`、`SHA256SUMS`、日历 / market-append / cron 备份；`sha256sum -c SHA256SUMS` **5/5 成功**。旧容器保留为 `stockstrategy-{api,web}-rollback-20261107205804`（restart=no）。
+- 覆盖关系：本条目作为最新生产部署基线，继承并向前兼容 19:40 发布的 AI 断点续跑与服务端运行注册表。
+
+## 2026-11-07 19:40 API/Web 完整分层发布：AI 会话断点续跑、全局运行单例与证据缺口闭环正式上线（release 20261107193758）
+
+- 背景与授权：依据 `source/docs/tasks/2026-11-07_AI会话断点续跑与证据缺口修复方案.md`，执行 Task 4 生产发布。实现前端 `ai-run-store` 全局单例、页面切换/整页刷新在途任务免中断与自动重挂、服务端 `/api/v1/ai/runs` 运行注册表与状态持久化写回对话本，以及 Python 证据层 `_classify_gap` 与 `coverage` 诊断结构。
+- 目标源码：`source/` 独立嵌套仓库 `main` @ **`e8ecef8df4081e696f097b596d2ab38be39c34dd`**（提交 `feat(ai-chat): AI会话断点续跑、ai-run-store单例与服务端运行注册表闭环`，29 个文件）。`git status --porcelain` 为空。
+- 工具链与门禁：本机 PowerShell 5.1，`$env:TEMP` 改到可写目录 `<TEMP>`；SSH 固定指纹校验通过；远端预检：两容器 healthy / restart=always、外置挂载契约 8+5、只读根文件系统、pin base `sha256:ed8cbe95…` 单层、旧 API 2 层、内存 1.90GB、数据盘 562GB、Docker 存储 3.5GB。
+- 命令：`powershell -NoProfile -ExecutionPolicy Bypass -File .\build-and-deploy.ps1 -Server <SERVER_IP> -AllowLayeredImageBuild`；本机 Go 1.26.8 linux/amd64 编译 + `npm ci`（232 包）+ `tsc --noEmit` + Vite 构建通过（`AIChatWorkspace-D1GH_ljL.js` 226.73 kB、`index-CSz9P4L7.js` 384.23 kB）；发布完成 `DEPLOY_EXIT=0`，耗时约 3 分钟；远端隔离 smoke 测试通过后切换容器。
+- 镜像与容器：
+  - API `stockstrategy/backend:20261107193758`，ID `sha256:b5dd9bf8722dc5368a58c036562d3af31f729ba48b7a35f1af81d80a6b9443b5`，**2 层**（pin base 1 层 + 应用 1 层），119,811,556 B；容器 `stockstrategy-api` id `d86f96fbdf7d…`，healthy / restart=always / ReadonlyRootfs=true / SizeRw=0 / SizeRootFs=119,811,556。
+  - Web `stockstrategy/web:20261011114424`，ID `sha256:ce15ecc17364a415c3a4e609a2858b046af4f3bc9f1058c33bdfaf13b1bb07e9`，11 层，62,396,647 B；容器 `stockstrategy-web` id `ce3b6af6f369…`，healthy / restart=always / ReadonlyRootfs=true / SizeRw=0 / SizeRootFs=62,396,647。
+  - 挂载：API 8 个外置 bind 保持不变；Web 5 个保持不变。两容器 `app-version` 标签均为 `20261107193758`。
+  - Web 静态目录切到新版本化目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261107193758`；`index.html` SHA256 `c2e54080704264d58e44c280fe60e11e33203469279426ef75a11c8f1cb1abe4`。
+- 功能验收（生产实测）：
+  - `/` 200、`/api/health` 200、`/api/auth/status` 200、`/api/v1/ai/conversations` 200；
+  - `/api/v1/ai/runs` 200（未登录局域网请求返回 `{"data":{"runs":[]}}`）；
+  - 持久库 `/mnt/4TB/dockerf/stockstrategy/data/easy-stock/web-users.db` 已自动建表 `ai_chat_runs`（与 `ai_conversation_books` 并存）；
+  - 新 AI chunk `assets/AIChatWorkspace-D1GH_ljL.js` 200（226,728 B）；
+- 回滚：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261107193758`。快照 `<ROLLBACK_DIR>/20261107193758/` 含 `COMPLETE`、`source.tar.gz`、`manifest.txt`、`SHA256SUMS`、日历 / market-append / cron 备份；`sha256sum -c SHA256SUMS` **5/5 成功**。旧容器保留为 `stockstrategy-{api,web}-rollback-20261107193758`（restart=no）。
+- 覆盖关系：本条目作为最新生产部署基线，继承并向前兼容 11:07 发布的账号会话同步协议。
+
 ## 2026-11-07 11:07 API/Web 完整分层发布：AI 会话按账号服务端同步正式上线（release 20261107110723）
 
 - 背景与授权：10:30 的静态资源发布只让「链接去重」和前端同步逻辑生效，`GET/PUT /api/v1/ai/conversations` 线上仍 404，跨设备同步实际处于「同步服务未就绪」离线态。用户明确选择「授权执行 §9.2 完整发布」后，按 `source/docs/02-部署文档.md` §9.2/§9.3 执行完整 Go API + Web 分层发布。
