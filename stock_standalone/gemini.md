@@ -7,6 +7,53 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-07 21:00 【窗口布局管理器右下角托盘图标防误触退出冷却锁定与二次确认提示闭环】(`webTools/window_manager/ui.py`, `tests/test_manager_tray_quit_guard.py`)
+- [x] **【托盘右键弹出防误触冷却锁定（1.2s 禁按保护）】**：
+  - 根因定位：托盘右键菜单最底项为“❌ 完全退出”，在右下角状态栏贴底弹出时该项紧贴鼠标光标，右键释放抖动或二次点击极易直接触发 `force_quit` 导致无提示秒退；
+  - 在 `setup_tray_icon` 中为 `tray_menu` 绑定 `aboutToShow` 与 `aboutToHide` 信号：每次右键打开菜单时立即将 `tray_quit_action` 置为 `setEnabled(False)`（文案切换为 `"⏳ 完全退出 (防误触冷却中...)"`），经 1200ms 单次定时器结束后才解锁恢复为 `"❌ 完全退出"`；
+- [x] **【完全退出二次确认弹窗与防重入保护（`confirm_and_force_quit`）】**：
+  - 新增 `confirm_and_force_quit(source)` 方法，同时接管托盘菜单“❌ 完全退出”与主界面底栏“❌退出”按钮；
+  - 弹出置顶确认对话框（`WindowStaysOnTopHint`），默认焦点按钮设为“取消”（`QMessageBox.StandardButton.No`），内置 `_quit_confirm_open` 防重入锁，仅在用户显式点击“确认退出”后才调用 `force_quit()`；
+- [x] **【专项单元测试 100% PASS】**：
+  - 新增 `tests/test_manager_tray_quit_guard.py`，验证托盘菜单弹出冷却锁定、超时/收起解锁恢复、以及退出确认框取消/确认分支，2 项测试全部通过。
+
+## 2026-11-07 19:45 【AI会话断点续跑全业务闭环与生产分层部署上线：/api/v1/ai/runs注册表对接、证据缺口结构化与Release 20261107193758】(`source/easy-stock-web/src/lib/ai-run-store.ts`, `source/easy-stock-analysis/backend/internal/httpapi/ai_chat_runs_test.go`, `stock-strategy/desktop_chat_evidence.py`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
+- [x] **【P1 前后端 `/api/v1/ai/runs` 运行注册表全链路闭环】**：
+  - `ai-run-store.ts` 的 `startChatRun` 异步非阻塞注册服务端运行记录（`POST /api/v1/ai/runs`），`applyRunPatch` 在在途阶段以 500ms 节流同步进度（`PUT /api/v1/ai/runs/{id}`），在终态（`patch.pending === false`）传入 `immediate = true` 触发 `queueBookSync` 立即刷盘并调用 `POST /api/v1/ai/runs/{id}/finish` 驱动服务端幂等写回 `ai_conversation_books`；
+  - `abortRun` / `abortRunForConversation` / `abortAllRuns` 联动 `POST /api/v1/ai/runs/{id}/cancel`；`reconcileAndReattachRuns` 支持按 `summary.runId` 自动重挂轮询服务端状态，并在 `waiting_input` 态恢复 `approvalRequest` / `clarifyRequest`（联动 `POST /api/v1/ai/runs/{id}/respond`）；
+  - 新增 Go 后端集成单测 `ai_chat_runs_test.go`（`TestAIChatRunsLifecycleAndBookWriteback`、`TestAIChatRunsScopeIsolationAndCancel`），验证生命周期、幂等写回、跨账号隔离与显式取消 100% 通过；
+- [x] **【P2 Python 证据层结构化缺口 `_classify_gap` 与覆盖度 `coverage` 闭环】**：
+  - `desktop_chat_evidence.py` 新增 `_classify_gap`（输出 `source, endpoint, reason, missing_date_range, retryable, suggested_action`），并在 `prefetch` 证据包中注入 `bundle["gaps"]` 与 `bundle["coverage"]`（裁剪与降级时完整保留）；`stock-strategy` 全量 285 项 Python 单测 100% PASS；
+- [x] **【P3 按操作手册 §9.2/§9.3 完成生产分层部署与验收（release `20261107193758`）】**：
+  - `source` 仓库提交干净 SHA `e8ecef8df4081e696f097b596d2ab38be39c34dd`（`git status --porcelain` 为空），执行 `build-and-deploy.ps1 -AllowLayeredImageBuild` 完成 2 层 API 镜像构建与版本化静态资源发布；
+  - 生产实测 `/`、`/api/health`、`/api/auth/status`、`/api/v1/ai/conversations`、`/api/v1/ai/runs` 均返回 HTTP 200，`web-users.db` 已自动建表 `ai_chat_runs`，回滚快照 `SHA256SUMS` 5/5 校验通过，已更新 `ENVIRONMENT_HANDOFF.md`。
+
+## 2026-11-07 18:15 【AI会话断点续跑与流式状态解耦闭环：ai-run-store单例、切页免中断、刷新自动重挂与双端同步】(`source/easy-stock-web/src/lib/chat.ts`, `source/easy-stock-web/src/lib/ai-conversation-sync.ts`, `source/easy-stock-web/src/lib/ai-run-store.ts`, `source/easy-stock-web/src/lib/desktop-chat.ts`, `source/easy-stock-web/src/lib/hermes.ts`, `source/easy-stock-web/src/components/AIChatWorkspace.tsx`, `source/easy-stock-analysis/frontend/src/...`)
+- [x] **【停止加载时将 pending 强改写为 error（`chat.ts`）】**：
+  - `ChatMessage` 新增 `interrupted?: boolean` 字段；`parseStoredConversations` 保真恢复 `pending: true` 与 `interrupted: true` 消息，不再追加“（页面切换或重启时中断，未完成生成）”或把 `error` 强制置为 `true`；
+- [x] **【脱离组件生命周期的持久化增量写入与防抖同步（`ai-conversation-sync.ts`）】**：
+  - 新增纯函数 `patchMessageInList` 与跨组件持久化的 `patchConversationMessage`（兼容离线 `scope === ''` 缓存回退）及 `queueBookSync`（1.2s 合并同步，支持 `immediate` 终态立即刷盘），彻底解决流式 delta 重置防抖导致的同步饿死问题；
+- [x] **【全局单例 `ai-run-store.ts` 托管在途任务与刷新重挂】**：
+  - 实现模块级 `ActiveRun` 注册表与 `localStorage` 持久化（`startChatRun`、`reconcileAndReattachRuns`、`updateRunHandles`、`abortRun`、`abortRunForConversation`）；
+  - 切页卸载 `AIChatWorkspace` 时流式任务在后台继续消费并实时写回对话本；整页刷新后通过 `reconcileAndReattachRuns` 自动重连服务端 `/api/v1/ai/runs/{id}` 或桌面桥 `resumeDesktopChatJob(jobId)`，仅在服务端/桥任务确已终止时才将残留 `pending` 收敛为 `interrupted: true`；
+- [x] **【桌面桥与 Hermes 任务句柄暴露及显式取消守卫（`desktop-chat.ts` / `hermes.ts`）】**：
+  - `streamDesktopChat` 抽离 `waitForDesktopJob`、暴露 `onJob(job.id, job.session_id)` 并新增 `resumeDesktopChatJob`；仅当 `request.signal?.aborted` 显式置位时才调用 `DELETE /api/v1/ai/desktop/jobs/{id}`；
+  - `hermes.ts` 支持 `runID` 与 `onJob` 回调，`buildHermesWebSocketURL` 在携带 `runID` 时直连 `/api/v1/ai/runs/ws?run_id=...` 持久化流；
+- [x] **【`AIChatWorkspace.tsx` 卸载免中断与双前端树完全同步】**：
+  - 移除组件卸载、新建对话、`initialPrompt` 注入时的隐式 `abort()`；删除会话仅精准中止该会话在途任务（`abortRunForConversation`）；`interrupted` 状态以中性提示展示而非报错红框；
+  - 完整同步 `source/easy-stock-web` 与 `source/easy-stock-analysis/frontend` 双端源码及测试，5 个测试套件共 51 项单测 100% PASS，`tsc --noEmit` 零错误通过。
+
+## 2026-11-07 17:40 【梯度热榜全链路终审与收尾闭环：淘汰原因全中文映射、跨日继承领先时差消歧、同/跨进程双模式Toast感知】(`ats/fusion/hot_pool.py`, `ats/ui/fusion_ladder_dialog.py`, `tests/test_hot_pool_dialog_fix.py`)
+- [x] **【补齐淘汰原因字典与热榜表格全中文展示】**：
+  - `hot_pool.py` 的 `REASON_CN_MAP` 补齐 `"bottom_break_and_pulse_decay"`（跌破基座且板块退潮）、`"trend_capacity_exceeded_eviction"`（趋势席位超额末位淘汰）、`"bottom_capacity_exceeded_eviction"`（底部席位超额末位淘汰）；
+  - `fusion_ladder_dialog.py` 的 `refresh_hot_pool` 将第 3 列板块确认状态（`CONFIRM_DISPLAY`）、第 14 列激活来源（`SOURCE_DISPLAY`：盘前种子/脉冲激活/跨日继承）与第 17 列退榜/状态原因全面接入中文转译，消除 UI 表格中的英文下划线显示；
+- [x] **【UI 领先时差跨日继承消歧（消除 `+86400s` 跨日时差错显）】**：
+  - 区分当日首次观察时间 `first_observed_ts_today` 与历史首次观察时间 `first_observed_ts`；对于跨日继承（`source == "carry"`）或时差超过 8 小时（`> 28800s`）的标的，在 UI 第 6 列统一显示为 `"跨日先手"`；
+- [x] **【同进程 SSOT 与跨进程磁盘双模式 Toast 增量感知闭环】**：
+  - `refresh_hot_pool` 显式追踪是否命中当前进程内存单例（`used_in_process_ssot`）；同进程模式下维持后台 `_emit_alert` 单次权威播报（0 重复）；跨进程磁盘模式下（TK 进程写盘 + ATS 独立进程读盘）自动感知 90s 内增量新鲜告警并触发 `AlertNotifier.notify_special_signal` 补发桌面 Toast；
+- [x] **【全量 6 大热榜回归套件 34 项自动化测试 100% PASS】**：
+  - `tests/test_hot_pool_dialog_fix.py` 新增 `test_hot_pool_reason_cn_and_cross_day_lead_and_cross_process_toast`，联合运行 6 大热榜套件共 34 项测试全部通过（44.05s）。
+
 ## 2026-11-07 11:40 【审核问题全面修复：Sina接口amount类型归一化、时分秒ticktime与日内时间戳对齐、全量标量Series解包防御闭环】(`JSONData/real_sina_data_ratio.py`, `JSONData/realdatajson.py`, `ats/fusion/shadow.py`, `ats/fusion/hot_pool.py`, `tests/test_hot_pool_step3_step4.py`)
 - [x] **【新浪行情接口 amount 字段严格数值化与空值防御】**：
   - 在 `JSONData/real_sina_data_ratio.py` 与 `JSONData/realdatajson.py`（两处入口）中均增加 `df['amount'] = pd.to_numeric(df['amount'], errors='coerce').fillna(0.0)`，彻底消除新浪原始字符串/空值在写入 HDF5 时引发的 PyTables 类型冲突隐患；

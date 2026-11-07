@@ -4104,14 +4104,46 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.tray_menu.addSeparator()
         bridge_action = self.tray_menu.addAction("🧩 桌面桥启动管理...")
         bridge_action.triggered.connect(self.open_bridge_startup_manager)
+        self.tray_menu.addSeparator()
+        clash_traffic_action = self.tray_menu.addAction("🌐 路由器与 Clash 流量穿透分析...")
+        clash_traffic_action.triggered.connect(self.open_clash_traffic_analyzer)
 
         self.tray_menu.addSeparator()
-        quit_action = self.tray_menu.addAction("❌ 完全退出")
-        quit_action.triggered.connect(self.force_quit)
+        self.tray_quit_action = self.tray_menu.addAction("❌ 完全退出")
+        self.tray_quit_action.triggered.connect(lambda _=False: self.confirm_and_force_quit(source="tray"))
+        self._tray_quit_cooldown_ms = 1200
+        self._tray_quit_cooldown_timer = QtCore.QTimer(self)
+        self._tray_quit_cooldown_timer.setSingleShot(True)
+        self._tray_quit_cooldown_timer.timeout.connect(self._unlock_tray_quit_action)
+        self.tray_menu.aboutToShow.connect(self._on_tray_menu_about_to_show)
+        self.tray_menu.aboutToHide.connect(self._on_tray_menu_about_to_hide)
         
         self.tray_icon.setContextMenu(self.tray_menu)
         self.tray_icon.show()
         self.tray_icon.activated.connect(self.on_tray_activated)
+
+    def _on_tray_menu_about_to_show(self):
+        """右键打开托盘菜单时锁定退出项冷却，防止贴底弹出时右键释放/连击误触立即退出"""
+        if not hasattr(self, "tray_quit_action") or self.tray_quit_action is None:
+            return
+        self.tray_quit_action.setEnabled(False)
+        self.tray_quit_action.setText("⏳ 完全退出 (防误触冷却中...)")
+        if hasattr(self, "_tray_quit_cooldown_timer") and self._tray_quit_cooldown_timer is not None:
+            self._tray_quit_cooldown_timer.start(int(getattr(self, "_tray_quit_cooldown_ms", 1200)))
+
+    def _unlock_tray_quit_action(self):
+        """冷却计时结束后解锁托盘菜单的完全退出项"""
+        if hasattr(self, "tray_quit_action") and self.tray_quit_action is not None:
+            self.tray_quit_action.setEnabled(True)
+            self.tray_quit_action.setText("❌ 完全退出")
+
+    def _on_tray_menu_about_to_hide(self):
+        """托盘菜单收起时停止冷却计时并恢复默认文案"""
+        if hasattr(self, "_tray_quit_cooldown_timer") and self._tray_quit_cooldown_timer is not None:
+            self._tray_quit_cooldown_timer.stop()
+        if hasattr(self, "tray_quit_action") and self.tray_quit_action is not None:
+            self.tray_quit_action.setEnabled(True)
+            self.tray_quit_action.setText("❌ 完全退出")
 
     def _update_tray_layout_submenu(self):
         """动态构建系统托盘右键中的‘切换并应用方案’子菜单"""
@@ -4192,6 +4224,49 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                 if worker is not None:
                     workers.append(worker)
         return any(worker.isRunning() for worker in workers if hasattr(worker, "isRunning"))
+
+    def confirm_and_force_quit(self, source: str = "tray") -> bool:
+        """弹出退出确认提示框（带防重入锁），用户明确确认后才执行彻底退出"""
+        if getattr(self, "_quit_confirm_open", False):
+            return False
+        if self._bridge_lifecycle_operation_running():
+            self.log("桌面桥正在重启；请等待重启完成后再完全退出管理器。")
+            QMessageBox.information(self, "桌面桥重启中", "桥接重启尚未完成，请等待完成后再退出管理器。")
+            return False
+
+        self._quit_confirm_open = True
+        try:
+            parent_widget = self if self.isVisible() else None
+            msg_box = QMessageBox(parent_widget)
+            msg_box.setIcon(QMessageBox.Icon.Question)
+            msg_box.setWindowTitle("确认退出管理器")
+            msg_box.setText("确定要完全退出【ATS 交易窗口与多屏协同布局管理器】吗？")
+            msg_box.setInformativeText(
+                "完全退出后将停止全局快捷键监听、多屏拓扑自适应巡检及后台自动同步任务。"
+            )
+            msg_box.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            msg_box.setDefaultButton(QMessageBox.StandardButton.No)
+            msg_box.setWindowFlags(
+                msg_box.windowFlags() | QtCore.Qt.WindowType.WindowStaysOnTopHint
+            )
+            btn_yes = msg_box.button(QMessageBox.StandardButton.Yes)
+            if btn_yes is not None:
+                btn_yes.setText("确认退出")
+            btn_no = msg_box.button(QMessageBox.StandardButton.No)
+            if btn_no is not None:
+                btn_no.setText("取消")
+
+            reply = msg_box.exec()
+        finally:
+            self._quit_confirm_open = False
+
+        if reply == QMessageBox.StandardButton.Yes:
+            self.force_quit()
+            return True
+        self.log("已取消退出管理器操作。")
+        return False
 
     def force_quit(self):
         """彻底安全退出管理器，释放所有资源并完全终止进程"""
@@ -5313,6 +5388,12 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.btn_bridge_manager.setToolTip("统一管理 Codex 与 Antigravity 桌面桥启动、退出和详细状态")
         self.btn_bridge_manager.clicked.connect(self.open_bridge_startup_manager)
 
+        self.btn_clash_traffic = QPushButton("🌐 Clash流量")
+        self.btn_clash_traffic.setObjectName("btnClashTraffic")
+        self.btn_clash_traffic.setStyleSheet("background-color: #1e3a8a; color: #93c5fd; font-weight: bold; padding: 3px 8px; font-size: 12px; min-height: 24px; max-height: 25px;")
+        self.btn_clash_traffic.setToolTip("路由器与 Clash 流量穿透分析及异常雷达")
+        self.btn_clash_traffic.clicked.connect(self.open_clash_traffic_analyzer)
+
         # 平铺模式专属【⇋ 收纳】按钮 (平铺时显示，点击瞬间切回收纳下拉菜单，并持久化状态)
         self.btn_collapse_tools = QPushButton("⇋ 收纳")
         self.btn_collapse_tools.setObjectName("btnCollapseTools")
@@ -5362,6 +5443,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         act_route.triggered.connect(self.open_route_settings)
         act_perf = self.tools_menu.addAction("📐 显示器与窗口布局性能分析...")
         act_perf.triggered.connect(self.open_performance_analyzer)
+        act_clash = self.tools_menu.addAction("🌐 路由器与 Clash 流量穿透分析...")
+        act_clash.triggered.connect(self.open_clash_traffic_analyzer)
         
         self.tools_menu.addSeparator()
         self.act_tools_mode = self.tools_menu.addAction("⇋ 切换底栏平铺/收纳模式")
@@ -5370,7 +5453,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         bottom_bar.addWidget(self.btn_tools_menu)
 
         # 把平铺模式的 8 个按钮（7工具+1收纳）加入 bottom_bar
-        for b in [self.btn_open_perf, self.btn_route_settings, self.btn_acer_perf, self.btn_ramdisk_sync, self.btn_ag_manager, self.btn_agent_hub, self.btn_bridge_manager, self.btn_collapse_tools]:
+        for b in [self.btn_open_perf, self.btn_route_settings, self.btn_acer_perf, self.btn_ramdisk_sync, self.btn_ag_manager, self.btn_agent_hub, self.btn_bridge_manager, self.btn_clash_traffic, self.btn_collapse_tools]:
             bottom_bar.addWidget(b)
 
         # 核心主操作按钮 (紧凑高颜值，常驻显眼)
@@ -5386,7 +5469,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         
         self.btn_full_exit = QPushButton("❌退出")
         self.btn_full_exit.setObjectName("btnDeleteRes") # 复用红色的删除按钮样式
-        self.btn_full_exit.clicked.connect(self.force_quit)
+        self.btn_full_exit.clicked.connect(lambda _=False: self.confirm_and_force_quit(source="button"))
         bottom_bar.addWidget(self.btn_full_exit)
         
         main_layout.addLayout(bottom_bar)
@@ -5420,9 +5503,33 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.btn_tools_menu.setVisible(not expanded)
         if hasattr(self, 'btn_collapse_tools'):
             self.btn_collapse_tools.setVisible(expanded)
-        for b in [self.btn_open_perf, self.btn_route_settings, getattr(self, 'btn_acer_perf', None), self.btn_ramdisk_sync, self.btn_ag_manager, getattr(self, 'btn_agent_hub', None), getattr(self, 'btn_bridge_manager', None)]:
+        for b in [self.btn_open_perf, self.btn_route_settings, getattr(self, 'btn_acer_perf', None), self.btn_ramdisk_sync, self.btn_ag_manager, getattr(self, 'btn_agent_hub', None), getattr(self, 'btn_bridge_manager', None), getattr(self, 'btn_clash_traffic', None)]:
             if b is not None:
                 b.setVisible(expanded)
+
+    def open_clash_traffic_analyzer(self):
+        """打开路由器与 Clash 流量穿透分析及异常雷达弹窗 (单实例守护，杜绝重复弹窗堆叠)"""
+        try:
+            if hasattr(self, '_clash_traffic_dialog') and self._clash_traffic_dialog is not None:
+                try:
+                    dlg = self._clash_traffic_dialog
+                    if dlg.isMinimized():
+                        dlg.showNormal()
+                    dlg.show()
+                    dlg.raise_()
+                    dlg.activateWindow()
+                    return
+                except Exception:
+                    self._clash_traffic_dialog = None
+
+            from .clash_traffic_analyzer import ClashTrafficAnalyzerDialog
+            self._clash_traffic_dialog = ClashTrafficAnalyzerDialog(self)
+            self._clash_traffic_dialog.show()
+            self._clash_traffic_dialog.raise_()
+            self._clash_traffic_dialog.activateWindow()
+        except Exception as e:
+            logger.error(f"打开 Clash 流量分析弹窗失败: {e}", exc_info=True)
+            self.log(f"❌ 打开 Clash 流量分析失败: {e}")
 
     def toggle_tools_expand_mode(self):
         """切换底栏工具按钮的展开平铺模式与下拉收纳模式，并自动持久化跨会话记忆"""
@@ -7209,6 +7316,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             self._launch_as_admin(exe_path, title, None)
         elif open_dir_action and action == open_dir_action:
             self.open_program_dir(exe_path)
+        elif 'clash_traffic_action' in locals() and clash_traffic_action and action == clash_traffic_action:
+            self.open_clash_traffic_analyzer()
         elif apply_shortcut_action and action == apply_shortcut_action:
             status, msg = self.apply_window_layout_by_title(title)
             if status == "not_found":
@@ -7492,6 +7601,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         center_action = menu.addAction("📺 居中显示于程序所在屏幕")
         edit_action = menu.addAction("✏️ 编辑该单元格")
         edit_path_action = menu.addAction("⚙️ 编辑程序启动路径")
+        menu.addSeparator()
+        clash_traffic_action = menu.addAction("🌐 路由器与 Clash 流量穿透分析...")
         action = menu.exec(self.table_widget.mapToGlobal(pos))
         
         if start_action and action == start_action:
