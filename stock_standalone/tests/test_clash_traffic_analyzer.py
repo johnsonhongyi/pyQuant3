@@ -167,6 +167,24 @@ class TestClashTrafficAnalyzerSyncAndTimestamps(unittest.TestCase):
                     self.assertEqual(dlg.table_category.item(1, 0).text(), "Google Cloud Code & Antigravity")
                     dlg.close()
 
+    def test_dialog_has_minimize_maximize_and_independent_taskbar_entry(self):
+        """验证异常雷达弹窗具备最小化/最大化按钮及独立任务栏窗口属性 (parentWidget 为 None)"""
+        with patch.object(ClashTrafficEngine, "check_clash_api_status", return_value={"online": True, "version": "test"}):
+            with patch.object(ClashTrafficEngine, "get_available_dates", return_value=["2026-11-08"]):
+                with patch.object(ClashTrafficAnalyzerDialog, "fetch_data"):
+                    dummy_owner = MagicMock()
+                    dlg = ClashTrafficAnalyzerDialog(parent=dummy_owner)
+                    # OS 级 parentWidget 必须为 None，确保当主界面隐藏在托盘时异常雷达仍在任务栏独立显示图标
+                    self.assertIsNone(dlg.parentWidget())
+                    self.assertIs(dlg._owner_window, dummy_owner)
+
+                    flags = dlg.windowFlags()
+                    self.assertTrue(bool(flags & Qt.WindowType.WindowMinimizeButtonHint))
+                    self.assertTrue(bool(flags & Qt.WindowType.WindowMaximizeButtonHint))
+                    self.assertTrue(bool(flags & Qt.WindowType.WindowCloseButtonHint))
+                    self.assertTrue(hasattr(dlg, "btn_minimize"))
+                    dlg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

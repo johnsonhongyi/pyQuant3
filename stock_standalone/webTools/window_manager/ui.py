@@ -4292,6 +4292,13 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             # 关闭 IPC 本地服务
             if hasattr(self, 'single_instance_server') and self.single_instance_server:
                 self.single_instance_server.close()
+            # 关闭已打开的独立子窗口
+            if hasattr(self, '_clash_traffic_dialog') and self._clash_traffic_dialog is not None:
+                try:
+                    self._clash_traffic_dialog.close()
+                except Exception:
+                    pass
+                self._clash_traffic_dialog = None
             # 隐藏托盘图标
             if hasattr(self, 'tray_icon') and self.tray_icon:
                 self.tray_icon.hide()

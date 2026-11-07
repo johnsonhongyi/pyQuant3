@@ -7,6 +7,16 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-08 02:00 【异常雷达新增最小化/最大化功能与独立Windows任务栏图标快速切换闭环】(`webTools/window_manager/clash_traffic_analyzer.py`, `webTools/window_manager/ui.py`, `tests/test_clash_traffic_analyzer.py`)
+- [x] **【根除无最小化按钮与任务栏无独立图标无法切换的根因】**：
+  - **根因 1（QDialog 默认缺少最小化/最大化按钮）**：原 `ClashTrafficAnalyzerDialog` 仅设置了 `Qt.WindowType.Window`，标题栏右上角只有 `×` 关闭按钮，无法最小化；
+  - **根因 2（传入主界面 `parent` 导致在主界面隐藏至托盘时任务栏图标消失）**：Qt/Windows 对挂载了 OS 父窗口句柄的子窗口默认复用父窗口任务栏分组，当窗口管理器主界面隐藏在右下角托盘时，异常雷达在底部任务栏与 `Alt+Tab` 中没有独立入口；
+- [x] **【修复与功能增强】**：
+  - `ClashTrafficAnalyzerDialog.__init__` 改为 `super().__init__(None)` 脱离 OS 父窗口句柄束缚（保留 `self._owner_window = parent` 并在 `ui.py:force_quit` 退出时联动关闭），使异常雷达在 Windows 底部任务栏与 `Alt+Tab` 中始终拥有**独立任务栏图标**；
+  - 显式启用 `WindowMinimizeButtonHint | WindowMaximizeButtonHint | WindowCloseButtonHint | WindowSystemMenuHint`，标题栏右上角同时提供 **最小化 (`-`)、最大化 (`□`)、关闭 (`×`)** 标准按钮，并在顶部工具栏右侧增加 `🗕 最小化` 快捷按钮（`btn_minimize`）；
+- [x] **【专项单元测试 100% PASS】**：
+  - `tests/test_clash_traffic_analyzer.py` 新增 `test_dialog_has_minimize_maximize_and_independent_taskbar_entry`，联合运行 8 项单测全部通过。
+
 ## 2026-11-08 00:36 【Web端#reviews首次刷新白屏根治、动态Chunk重试自愈与手机端登录自动跳转index闭环上线（Release 20261108003400）】(`source/easy-stock-web/...`, `source/easy-stock-analysis/frontend/...`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
 - [x] **【#reviews 首次刷新白屏根因排查与全链路自愈（`lazyWithRetry` / `ErrorBoundary`）】**：
   - **动态 Chunk 加载失败与根节点卸载根治**：定位外网 DuckDNS 下首次加载 `ReviewDiary` 时因弱网、超时或部署后旧 chunk 404 引发未捕获 Promise rejection，缺乏错误边界直接导致 React 清空 DOM 树彻底白屏；

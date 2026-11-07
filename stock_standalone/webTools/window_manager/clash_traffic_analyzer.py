@@ -480,11 +480,27 @@ class ClashTrafficAnalyzerDialog(QDialog):
     """路由器与 Clash 流量穿透分析及异常捕捉大屏"""
 
     def __init__(self, parent=None):
-        super().__init__(parent)
+        # 顶层独立窗口使用 None 作为 OS 父窗口句柄，确保在 Windows 任务栏拥有独立图标与 Alt+Tab 缩略图以便快速切换
+        super().__init__(None)
+        self._owner_window = parent
         self.setWindowTitle("🌐 路由器与 Clash 流量穿透分析及异常雷达")
         self.resize(1180, 800)
         self.setMinimumSize(980, 660)
-        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        try:
+            if parent is not None and hasattr(parent, "windowIcon") and not parent.windowIcon().isNull():
+                self.setWindowIcon(parent.windowIcon())
+            else:
+                self.setWindowIcon(self.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_DriveNetIcon))
+        except Exception:
+            pass
 
         self._worker = None
         self._current_result = None
@@ -547,6 +563,12 @@ class ClashTrafficAnalyzerDialog(QDialog):
         btn_open_yacd.setToolTip("打开 Clash 实时连接、节点测速与策略切换看板")
         btn_open_yacd.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(ClashTrafficEngine.CLASH_YACD_URL)))
         top_bar.addWidget(btn_open_yacd)
+
+        self.btn_minimize = QPushButton("🗕 最小化")
+        self.btn_minimize.setStyleSheet("background-color: #1e293b; color: #cbd5e1; padding: 5px 10px;")
+        self.btn_minimize.setToolTip("最小化异常雷达窗口至任务栏，方便随时快速切换")
+        self.btn_minimize.clicked.connect(self.showMinimized)
+        top_bar.addWidget(self.btn_minimize)
 
         main_layout.addLayout(top_bar)
 
