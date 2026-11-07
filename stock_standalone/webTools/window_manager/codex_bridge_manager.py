@@ -2088,6 +2088,17 @@ class CodexBridgeManagerDialog(QtWidgets.QDialog):
         if answer == QtWidgets.QMessageBox.StandardButton.Yes:
             self._start_operation("stop")
 
+    def _prompt_and_clean_sessions(self):
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "确认清理桌面桥会话",
+            "是否确认一键排空桌面桥所有残留会话、重试死信队列，并将2周外的历史会话按官方规范归档？\n\n此操作不会影响最近2周的正常会话，可有效根治卡顿与后台重试风暴。",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.Yes,
+        )
+        if reply == QtWidgets.QMessageBox.StandardButton.Yes:
+            self._start_operation("clean_sessions")
+
     def _start_operation(self, operation: str, enabled: bool | None = None):
         if self._operation_worker and self._operation_worker.isRunning():
             return

@@ -1319,6 +1319,22 @@ class AntigravityBridgeManagerDialog(QtWidgets.QDialog):
         QtWidgets.QMessageBox.information(self, "停止", "停止请求已下发。")
         self.refresh_data()
 
+    def _prompt_and_clean_sessions(self):
+        reply = QtWidgets.QMessageBox.question(
+            self,
+            "确认清理 AGV 桌面桥会话",
+            "是否确认一键排空 Antigravity 桌面桥所有残留会话、死信队列及临时缓存？\n\n此操作可重置通信链路，杜绝任务积压与死锁。",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.Yes,
+        )
+        if reply == QtWidgets.QMessageBox.StandardButton.Yes:
+            try:
+                res = self.controller.perform("clean_sessions")
+                QtWidgets.QMessageBox.information(self, "会话清理成功", res)
+            except Exception as e:
+                QtWidgets.QMessageBox.warning(self, "清理失败", f"清理会话失败：{e}")
+            self.refresh_data()
+
     def _run_health_probe(self):
         if self._inventory_worker and self._inventory_worker.isRunning():
             self._force_inventory_refresh = True
