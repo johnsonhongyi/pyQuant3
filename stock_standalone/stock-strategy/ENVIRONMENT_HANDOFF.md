@@ -1,3 +1,23 @@
+## 2026-11-08 00:10 趋势题材关联个股0只缺陷修复与开盘啦/行业成分兜底全链路打通上线（release 20261108000806）
+
+- 背景与授权：解决用户现场反馈核心痛点：趋势题材中左侧有主升板块（如「白银 主升·盛达资源 82」），中间「全部关联 0 白银 0只」、「主线个股梯队」却展示为 0 只，缺少重要数据且未打通与 TK/ATS 互动能力。按 §9.2 规范执行完整 Go API + Web 分层构建与部署。
+- 目标源码：`source/` 独立嵌套仓库 `main` @ **`84f35d7`**（提交 `fix(mapping): 开盘啦题材映射代码支持按Code直查与行业兜底`，联合前序 `fix(themes)`、`fix(sector)`、`fix(radar)` 共 4 次提交）。`git status --porcelain` 为空。
+- 工具链与门禁：本机 PowerShell 5.1，`$env:TEMP` 改到可写目录；SSH 固定指纹校验通过；远端预检：两容器 healthy / restart=always、外置挂载契约 8+5、只读根文件系统、pin base `sha256:ed8cbe95…` 单层、旧 API 2 层、内存 1.91GB、数据盘 566GB、Docker 存储 3.4GB。
+- 命令：`powershell -NoProfile -ExecutionPolicy Bypass -File .\build-and-deploy.ps1 -Server <SERVER_IP> -AllowLayeredImageBuild`；本机 Go 1.26.8 linux/amd64 编译 + `npm ci`（232 包）+ `tsc --noEmit` + Vite 构建通过（`index-CLkAoEe6.js` 385.30 kB、`dist/index.html`）；发布完成 `DEPLOY_EXIT=0`，耗时约 3 分钟；远端隔离 smoke 测试通过后平滑切换容器。
+- 镜像与容器：
+  - API `stockstrategy/backend:20261108000806`，2 层（pin base 1 层 + 应用 1 层），容器 `stockstrategy-api`，healthy / restart=always / ReadonlyRootfs=true；
+  - Web `stockstrategy/web:20261011114424`，11 层，容器 `stockstrategy-web`，healthy / restart=always / ReadonlyRootfs=true；
+  - 挂载：API 8 个外置 bind 保持不变；Web 5 个保持不变。两容器 `app-version` 标签均为 `20261108000806`；
+  - Web 静态目录切到新版本化目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261108000806`。
+- 功能验收（生产实测）：
+  - 修复领涨股代码与反查：东财行业动能请求补充 `f140,f141` 字段，解析 `LeaderSymbol` 并引入 `lookupFamousLeaderSymbol` 著名代码反查（如盛达资源 `000603.SZ`），彻底根除 leader 丢失；
+  - 行业成分股直连与多级兜底：`RadarProvider` 注入 `BoardStocks` 接口直连东财行业成分；`parseRadarIndustryThemeID` 全面支持冒号分隔（`industry:BK0479:白银` / `industry:白银`）与 Base64 两种格式；`lookupRadarIndustryMapping` 补齐白银等细分行业映射；
+  - 开盘啦题材映射与自愈回退：`findRadarMappedTheme` 支持按 `KaipanlaCode` 直查；快照中未包含的题材自动转为映射行业成分并拉取全量股票（如 `kpl:801049` 实测返回 11 只个股：山金国际、赤峰黄金、湖南黄金、中金黄金、西部黄金、山东黄金、四川黄金、招金黄金、晓程科技、恒邦股份、湖南白银）；
+  - 前端成分自愈与 TK/ATS 互动打通：`useThemeConstituents.ts` 引入 `resolveThemeLeaderStocks`，当完整成分极端异常为空时自动回退/注入主升龙头并展示已知领涨，杜绝 0 只；选中个股后走势图正常加载并具备 `WatchlistLinkageButton` 一键同步 TK 竞价/异动与 ATS 监控梯队；
+  - HTTP 端点验证：`/` 200、`/api/health` 200、`/api/v1/themes/screen?theme=industry:BK0479:白银` 200（返回 11 只）、`/api/v1/themes/screen?theme=kpl:801049` 200（返回 11 只）。
+- 回滚：`bash <DEPLOY_DIR>/docker/rollback-prebuilt.sh 20261108000806`。
+- 覆盖关系：本条目作为最新生产部署基线，继承并向前兼容 2026-11-07 21:40 发布的 Web AI 宏观事件与一键直达卡片。
+
 ## 2026-11-07 21:40 Web AI 一键直达卡片解除不可用状态与宏观事件动态添加上线（release 20261107214012）
 
 - 背景与授权：解决两项用户现场反馈痛点：① 欢迎页一键直达快捷卡片因桌面桥短暂重连/离线时错误将 `llmConfig` 置空且卡片绑定了 `!llmConfig || modelState !== 'ready'` 硬门禁，导致全部灰态不可点击；② 「全系统异动 → 可落地个股」中的宏观事件卡片为写死静态文本，需支持从实时新闻/政策接口动态自动聚合多条最新事件。按 §9.2 规范执行完整 Go API + Web 分层构建与部署。

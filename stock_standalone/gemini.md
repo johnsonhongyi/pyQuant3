@@ -7,6 +7,37 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-08 00:15 【趋势题材关联个股0只缺陷彻底修复、开盘啦与行业成分直连兜底、主升龙头反查与TK/ATS全线联动打通上线闭环】(`source/easy-stock-analysis/backend/...`, `source/easy-stock-web/...`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
+- [x] **【趋势题材关联成分0只缺陷根因定位与修复】**：
+  - **领涨股代码解析与知名龙头反查**：东财行业动能请求中补充 `f140,f141` 字段，解析 `LeaderSymbol` 并引入 `lookupFamousLeaderSymbol` 反查盛达资源（`000603.SZ`）等知名标的，彻底杜绝 leader 代码缺失导致的成分丢弃；
+  - **行业成分直连与多级兜底**：`RadarProvider` 注入 `BoardStocks` 接口直连东财行业成分；`parseRadarIndustryThemeID` 兼容支持冒号分隔（`industry:BK0479:白银` / `industry:白银`）与 Base64 两种格式；`lookupRadarIndustryMapping` 补齐白银等细分行业映射；
+  - **开盘啦题材动态映射与行业自愈回退**：`findRadarMappedTheme` 升级支持按 `KaipanlaCode` 直查；开盘啦快照中缺失的题材自动转为映射行业成分并拉取全量股票（如 `kpl:801049` 实测返回 11 只个股）；
+- [x] **【前端主升龙头兜底与 TK/ATS 互动全线打通】**：
+  - **主升龙头兜底**：前端 `useThemeConstituents.ts` 接入 `resolveThemeLeaderStocks`，当完整成分极端异常为空时自动回退/注入主升龙头并展示已知领涨，杜绝 0 只；
+  - **TK/ATS 互动全线打通**：个股梯队正常显示后，右侧走势图自动加载选中股票，并集成 `WatchlistLinkageButton` 一键同步推送本机的 TK 竞价/异动与 ATS 监控梯队；
+- [x] **【双端全量单测、Git 提交与生产分层部署验收（Release `20261108000806`）】**：
+  - Go 后端（`sector`、`providers/eastmoney`、`httpapi`）单测 100% 通过；前端 `theme-constituents.test.ts` 3/3 通过；
+  - `source` 独立仓库干净提交 `84f35d7`；
+  - 生产环境实测：`GET /api/v1/themes/screen?theme=industry:BK0479:白银` 与 `GET /api/v1/themes/screen?theme=kpl:801049` 均返回 200，并成功拉取 11 只成分股；已更新 `ENVIRONMENT_HANDOFF.md`。
+
+## 2026-11-08 00:19 【异常雷达跨零点自动切日、全表精确数值/时间排序、路由器3MB自动回转归档与存储守护全闭环】(`webTools/window_manager/clash_traffic_analyzer.py`, `webTools/window_manager/ui.py`, `tests/test_clash_traffic_analyzer.py`)
+- [x] **【跨零点自动切换审计日期（解决跨 00:00 后停留在昨日日志的 Bug）】**：
+  - 根因定位：弹窗在 `23:59` 前打开时下拉框锁定为 `2026-11-07`，跨过 `00:00` 进入 `2026-11-08` 后点击「强制从路由同步」未重新刷新日期下拉框，导致一直请求昨日已归档封板的 `2026-11-07`（止于 `23:59:41`）；且路由器实测 `00:00` 已准时生成 `traffic-20261108.tsv` 并将 `traffic-20261107.tsv.gz` 自动压缩归档；
+  - 新增 `_sync_date_combo_with_rollover()` 与 `on_manual_sync_clicked()`：当检测到系统跨零点或下拉框缺少今日最新日期时，自动刷新可用日期列表并切换选中今日（`2026-11-08`）；若用户主动查看历史日期，顶部横幅显式提示 `⚠️ 当前正在查看历史审计日期 (YYYY-MM-DD)`；
+- [x] **【全表支持按流量/连接数/最新时间精确排序 (`NumericSortTableWidgetItem`)】**：
+  - 新增 `NumericSortTableWidgetItem`，重写 `__lt__` 按底层真实字节数、连接数、占比、ISO 时间戳比较（彻底杜绝 `"56.14 MB" > "10.37 GB"` 的字符串字典序错乱）；
+  - 为全部 5 个标签页表格开启点击表头升/降序排序（`setSortingEnabled(True)` + 排序箭头指示），并在「业务分类透视」、「最近实时流量流水」、「全量域名透视」顶部增加 `⬇️ 按总流量排序`、`⬇️ 按连接数排序`、`⬇️ 按最新时间排序` 一键排序按钮；
+- [x] **【路由器 3MB 自动回转、Gzip 自动归档、外置存储守护与内部闪存/RAM 定时清理】**：
+  - **活跃日志 3MB 自动回转 (`MAX_BYTES=3145728`)**：将 `/jffs/scripts/merlinclash-traffic-monitor.sh` 单文件上限从 1MB 调优为 **3MB**；当当日日志达到 3MB 时，自动通过 `rotate_active_log()` 压缩归档为 `archive/traffic-YYYYMMDD.1.tsv.gz`（最多保留 4 个分片）并清空原文件继续采集，彻底解决晚间封顶停写问题且杜绝单文件膨胀；
+  - **历史跨日日志自动压缩归档（体积缩减 88%）**：非当日的历史 `.tsv` 自动压缩至 `archive/traffic-YYYYMMDD.tsv.gz`（实测 `11-07` 跨零点后已自动归档为 `147KB` 的 `traffic-20261107.tsv.gz`，整个 `clash-traffic` 目录总占用仅 **1.6MB**）；
+  - **外置存储挂载钉死与总配额守护 (`MAX_DIR_KB=51200`)**：严格校验 `/dev/sd*` 物理块设备挂载点与 `fdinfo` `mnt_id` 钉死（防掉盘写入路由器内存），保留 7 天原始、30 天归档，且目录总占用硬上限锁死 50MB；
+  - **内部存储 (`/jffs` 与 `/tmp`) 自动定时清理与空间保护**：升级 `/jffs/scripts/merlinclash-jffs-guard.sh`（每 15 分钟 `cru` 定时巡检），新增 `cleanup_internal_logs()`，对 `/tmp/*.log`、`/tmp/upload/*.log` 及 `/jffs/*.log` 超过 256KB 的日志自动截断保留末尾 64KB（实测当场将 1.67MB 的 `/tmp/merlinclash-cidr-acl-autopatch.log` 回收至 64KB），并严防任何流量日志落入 `/jffs`；
+- [x] **【客户端启动自动同步、分片归档无缝拼接、同步时间与最新实时流量流水展示】**：
+  - `ClashTrafficEngine.get_available_dates()` 与 `fetch_log_content()` 全面支持读取路由器 `archive/traffic-*.tsv.gz` 及日内 3MB 回转分片（`zcat` 自动按序拼接分片与活跃文件）；
+  - 顶部状态胶囊展示 `⏱️ 同步时间 | 📡 最新流量时间`，首页横幅展示最近 5 笔活跃连接，新增 `⏱️ 最近实时流量流水` 专页，全表新增 `最新流量时间` 列；
+- [x] **【专项单元测试 100% PASS】**：
+  - `tests/test_clash_traffic_analyzer.py` 扩展至 5 项单测（含跨零点自动切日与数值排序单测），联合 `tests/test_manager_tray_quit_guard.py` 共 7 项测试全部通过。
+
 ## 2026-11-07 21:45 【Web AI 一键直达卡片解除禁用与全系统异动宏观事件动态聚合上线闭环（Release 20261107214012）】(`source/easy-stock-web/src/components/AIChatWorkspace.tsx`, `source/easy-stock-web/src/lib/dynamic-presets.ts`, `source/easy-stock-web/src/lib/chat.ts`, `stock-strategy/ENVIRONMENT_HANDOFF.md`)
 - [x] **【一键直达卡片解除灰态不可用与桌面桥恢复自愈（`AIChatWorkspace.tsx`）】**：
   - 根因定位：① 桌面桥短暂离线时 `loadModel()` 内 `prepareDesktopChatRuntime` 异常向外穿透，导致 `llmConfig` 被置为 `null`；② 桌面桥恢复在线后 `pollDesktopBridge` 仅更新了 `modelState='ready'` 却漏设 `setLLMConfig`，致使欢迎页一键直达卡片因 `disabled={!config || !llmConfig || modelState !== 'ready' || sending}` 永久灰态不可点；
