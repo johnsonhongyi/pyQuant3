@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$Server = '192.168.50.60', [switch]$AllowLayeredImageBuild)
+param([string]$Server = '<SERVER_IP>', [switch]$AllowLayeredImageBuild)
 
 $ErrorActionPreference = 'Stop'
 if (-not $AllowLayeredImageBuild) {
@@ -12,10 +12,10 @@ $webRoot = Join-Path $sourceRoot 'easy-stock-web'
 $deployHelper = Join-Path $projectRoot 'docker\deploy-prebuilt.sh'
 $rollbackHelper = Join-Path $projectRoot 'docker\rollback-prebuilt.sh'
 $runtimeDockerfile = Join-Path $projectRoot 'docker\backend-runtime.Dockerfile'
-$expectedFingerprint = 'SHA256:***_KEY_FINGERPRINT_SANITIZED_***'
+$expectedFingerprint = '<EXPECTED_SSH_FINGERPRINT>'
 $releaseId = Get-Date -Format 'yyyyMMddHHmmss'
 $target = "root@$Server"
-$remoteStage = "/root/johnson/stock-strategy/.build-staging/$releaseId"
+$remoteStage = "<REMOTE_PROJECT_DIR>/.build-staging/$releaseId"
 $cacheRoot = Join-Path $projectRoot '.build-cache'
 $work = Join-Path $env:TEMP ("stockstrategy-build-$releaseId-" + [Guid]::NewGuid().ToString('N'))
 $payload = Join-Path $work 'payload'
@@ -119,7 +119,7 @@ try {
     Write-Host 'Checking server health and available storage...'
     $preflight = @(
         'set -eu',
-        'PROJECT=/root/johnson/stock-strategy',
+        'PROJECT=<REMOTE_PROJECT_DIR>',
         'DATA_ROOT=/mnt/4TB/dockerf/stockstrategy',
         'test -f "$PROJECT/.stockstrategy-managed"',
         'test -f "$DATA_ROOT/.stockstrategy-managed"',
@@ -241,7 +241,7 @@ try {
     Write-Host "Completed: http://$($Server):20073 (release $releaseId)."
 } finally {
     foreach ($name in $envNames) { [Environment]::SetEnvironmentVariable($name,$oldEnv[$name],'Process') }
-    if ($remoteStageCreated -and $remoteStage.StartsWith('/root/johnson/stock-strategy/.build-staging/',[StringComparison]::Ordinal)) {
+    if ($remoteStageCreated -and $remoteStage.StartsWith('<REMOTE_PROJECT_DIR>/.build-staging/',[StringComparison]::Ordinal)) {
         & $ssh @sshOptions $target "rm -rf -- '$remoteStage'" 2>$null | Out-Null
     }
     $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'

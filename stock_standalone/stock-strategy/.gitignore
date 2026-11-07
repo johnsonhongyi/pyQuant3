@@ -19,3 +19,7 @@ push_config.json
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+
+# 本地部署与私有运维脚本
+build-and-deploy.ps1
+
