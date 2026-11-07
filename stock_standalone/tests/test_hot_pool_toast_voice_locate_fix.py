@@ -119,7 +119,7 @@ def test_production_voice_branch_cancels_english_and_broadcasts_pure_chinese(mon
     assert "600000" in dyn_reason_2 and "000001" in dyn_reason_2 and "_" not in dyn_reason_2
 
 
-def test_locate_stock_in_table_clears_seat_pulse_and_search_filters(monkeypatch):
+def test_locate_stock_in_table_clears_seat_pulse_and_search_filters(monkeypatch, hot_pool_refresh):
     """验证阻断项 4：Toast 点击直达定位在存在席位筛选、板块脉冲筛选与搜索框限制时，能全维度清除阻碍精准定位。"""
     app = QApplication.instance() or QApplication(sys.argv)
     from ats.ui.fusion_ladder_dialog import FusionLadderDialog
@@ -148,7 +148,7 @@ def test_locate_stock_in_table_clears_seat_pulse_and_search_filters(monkeypatch)
     # 1. 初始状态：席位设置为“核心领涨”，板块筛选设置为“全部板块脉冲”
     dlg.cb_hp_seat.setCurrentText("核心领涨")
     dlg.cb_hp_pulse.setCurrentIndex(0)
-    dlg.refresh_hot_pool()
+    hot_pool_refresh(dlg)
 
     # 此时表格中只有 000001，而 600000 因处于 EVICTED 被席位过滤隐藏！
     codes_in_tbl = [tbl.item(r, 1).text() for r in range(tbl.rowCount()) if tbl.item(r, 1)]
@@ -185,7 +185,7 @@ def test_pytest_environment_strictly_isolates_physical_g_disk(tmp_path):
     # 1. 测试在指定 log_dir 时优先使用该目录，且绝不包含 G 盘
     custom_dir = str(tmp_path / "custom_logs")
     os.makedirs(custom_dir, exist_ok=True)
-    _write_hot_pool_payload("2026-11-05", "{}", log_dir=custom_dir)
+    _write_hot_pool_payload("2026-11-05", '{"current_trade_date":"2026-11-05"}', log_dir=custom_dir)
     assert os.path.exists(os.path.join(custom_dir, "hot_pool_2026-11-05.json"))
 
     # 2. 测试 load_hot_pool_state 在 pytest 环境下不访问 G 盘

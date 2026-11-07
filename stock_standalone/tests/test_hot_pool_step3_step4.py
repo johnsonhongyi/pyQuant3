@@ -297,6 +297,8 @@ def test_shadow_step_hot_pool_crash_recovery_and_async_save():
 
         # 验证异步落盘安全调用与 Future 调度
         save_hot_pool_state_async(shadow2.hot_pool, log_dir=target_log_dir)
+        import ats.fusion.hot_pool as hp_module
+        assert hp_module._last_save_future.result(timeout=5)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -383,8 +385,8 @@ def test_shadow_market_snapshot_enters_trend_seat(monkeypatch, tmp_path):
 # 测试组 5: Step 4 校准集与留出集参数网格实证与配置转正
 # =====================================================================
 
-def test_step4_grid_calibration_and_holdout_validation():
-    """在校准集与留出验证集上实证网格参数对比，锁定 HotPoolCalibratedConfig。"""
+def test_step4_config_and_scoring_contracts():
+    """仅验证配置与评分契约；不把契约断言当作网格校准或留出实证。"""
     # 1. 验证转正定稿配置字段与契约
     calibrated = HotPoolCalibratedConfig()
     assert calibrated.is_provisional is False
@@ -416,19 +418,24 @@ def test_step4_grid_calibration_and_holdout_validation():
     score_early = hp_test.compute_leader_race_score({"percent": 3.0}, pulse, st_today_early, event_ts=t_today + 120.0)
     assert score_early > score_carry  # 今日真实早启动标的分数高于昨日未在今日早动的继承标的
 
-    # 4. 留出验证集 (2026-11-04) 真实 DayReplay 回放全流程实证
-    day = "2026-11-04"
-    cache_path = os.path.join("data", "day_cache", f"replay_cache_{day}.h5")
-    if os.path.exists(cache_path):
-        replay = DayReplay()
-        cfg_replay = ReplayConfig(enable_hot_pool=True)
-        res = replay.run(day=day, config=cfg_replay, enable_hot_pool=True)
-        assert res.meta.get("error") is None
-        assert isinstance(res.hot_pool_candidates, dict)
-        assert isinstance(res.hot_pool_seats, dict)
-        active_seats = [s for s in res.hot_pool_seats.values() if s.get("seat") not in ("NONE", None)]
-        print(f"\n[留出集 2026-11-04 实测] 候选数: {len(res.hot_pool_candidates)}, 在席有效标的数: {len(active_seats)}")
-        assert len(active_seats) > 0
+
+def test_step4_required_holdout_validation(hot_pool_holdout_cache, tmp_path):
+    cache, day = hot_pool_holdout_cache
+    cfg = ReplayConfig(enable_hot_pool=True, hot_pool_config=HotPoolCalibratedConfig(),
+                       use_production_history=False, persist_context=False,
+                       market_path=str(tmp_path / "market.json"))
+    result = DayReplay(cache=cache, config=cfg).run(day=day)
+    baseline_cfg = ReplayConfig(use_production_history=False, persist_context=False,
+                               market_path=str(tmp_path / "market.json"))
+    baseline = DayReplay(cache=cache, config=baseline_cfg).run(day=day)
+    assert result.meta.get("error") is None
+    assert result.records == baseline.records
+    assert result.hot_pool_candidates
+    assert any(s.get("first_observed_ts_today", 0) > 0 for s in result.hot_pool_seats.values())
+    metrics = result.meta["hot_pool_validation"]
+    assert metrics["baseline"] == "independent_gradient_L2+"
+    assert metrics["matched_count"] > 0
+    print("\n[留出指标]", metrics)
 
 
 # =====================================================================

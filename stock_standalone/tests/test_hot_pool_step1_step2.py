@@ -385,7 +385,7 @@ def test_hot_pool_four_seats_transitions_and_time_stamps():
 # 测试组 4: Step 2 DayReplay 纯候选覆盖验证与实证核验
 # =====================================================================
 
-def test_day_replay_pure_candidate_coverage_mode():
+def test_day_replay_pure_candidate_coverage_mode(hot_pool_holdout_cache):
     """验证 DayReplay 纯候选覆盖模式（关闭人工焦点、关闭继承、关闭历史注入）。"""
     cfg = ReplayConfig(
         top_n=200,
@@ -394,9 +394,9 @@ def test_day_replay_pure_candidate_coverage_mode():
         use_production_history=False, # 关闭生产历史梯度注入
         enable_hot_pool=True,         # 开启热榜追踪
     )
-    dr = DayReplay(config=cfg)
+    cache, day = hot_pool_holdout_cache
+    dr = DayReplay(cache=cache, config=cfg)
     # 取一个缓存中存在的有效交易日
-    day = "2026-11-04"
 
     # 执行纯候选覆盖回放（focus 为空，carry_codes 为空）
     res = dr.run(

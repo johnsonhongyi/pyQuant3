@@ -130,7 +130,9 @@ def _process_write(directory, ready):
     writer = module.ShadowWriter(directory, DAY)
     ready.wait(10)
     for index in range(80):
-        writer.write(json.dumps({**row(index), "writer_pid": os.getpid()}) + "\n")
+        # 两个进程的独立观测必须有不同 source；相同语义键按契约应去重。
+        writer.write(json.dumps({**row(index), "writer_pid": os.getpid(),
+                                 "source": f"worker-{os.getpid()}"}) + "\n")
     writer.close()
 
 

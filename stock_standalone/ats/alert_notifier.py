@@ -1002,12 +1002,23 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             source: 报警来源模块标记 (如: "龙头突击", "每日天梯", "赛道热榜", "通达信实盘" 等)
         """
         if getattr(self, '_is_shutdown', False):
-            return
+            return False
         if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not is_force:
             return
         now = time.time()
         code_str = str(code).strip().zfill(6)
         reason_str = str(reason).strip()
+        # 观察层通知不得触碰业务信号的冷却、账本或交易入口。
+        if alert_only:
+            item = dict(code=code_str, name=name, reason=reason_str, score=score,
+                        win_rate=win_rate, parent=parent, source=source, ts=now,
+                        alert_only=True)
+            if HAS_PYQT and QApplication.instance():
+                from PyQt6.QtCore import QThread
+                if QThread.currentThread() != QApplication.instance().thread():
+                    self.sig_notify_request.emit(item)
+                    return True
+            return self._enqueue_notification_item(item)
         # 真正的高优先级信号豁免 (👑双加速顶级信号/🔥主动扫买先手信号/通达信实盘信号/实盘演示/强制测试/评分>=95.0)
         is_priority_signal = is_force or ("双加速" in reason_str) or ("主动扫买" in reason_str) or ("通达信" in reason_str) or ("实盘演示" in reason_str) or (score >= 95.0)
 
@@ -1050,7 +1061,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                         return
 
             # 1. 队列积压保护：如果当前串行轮播队列已积压超过 6 条，低优先级普通信号静默跳过，避免堆积
-            if len(self._notify_queue) >= 6 and not is_priority_signal and not has_new_mutation and not score_boost:
+            if sum(not q.get('alert_only', False) for q in self._notify_queue) >= 6 and not is_priority_signal and not has_new_mutation and not score_boost:
                 logger.debug(f"🔇 [ALERT_NOTIFY] 通知队列已积压 ({len(self._notify_queue)} 条)，低优先级信号跳过排队")
                 return
 
@@ -1132,7 +1143,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
     def _enqueue_notification_item(self, item: dict):
         """在 Qt 主线程中安全压入通知队列并启动串行轮播处理 (带队列内单股防重复保护)"""
         if getattr(self, '_shutting_down', False):
-            return
+            return False
         if item.get('type') in ('market_volume', 'info'):
             self._notify_queue.append(item)
             self._process_queue()
@@ -1140,12 +1151,21 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
         code_to_add = str(item.get('code', '')).zfill(6)
         # 队列去重：若当前排队队列中已有这只股票在等待播报，避免重复排队积压
-        if any(str(q.get('code', '')).zfill(6) == code_to_add for q in self._notify_queue):
+        if any(str(q.get('code', '')).zfill(6) == code_to_add
+               and bool(q.get('alert_only')) == bool(item.get('alert_only'))
+               and (not item.get('alert_only') or q.get('reason') == item.get('reason'))
+               for q in self._notify_queue):
             logger.debug(f"🔇 [ALERT_QUEUE] 标的 [{code_to_add}] 已在通知队列中等待，跳过重复排队")
-            return
+            return True
 
-        self._notify_queue.append(item)
+        if item.get('alert_only'):
+            self._notify_queue.append(item)
+        else:
+            first_observer = next((i for i, queued in enumerate(self._notify_queue)
+                                   if queued.get('alert_only')), len(self._notify_queue))
+            self._notify_queue.insert(first_observer, item)
         self._process_queue()
+        return True
 
     def _process_queue(self):
         """串行轮播队列处理：前一个信号弹窗+语音播报完毕后再弹出下一个"""

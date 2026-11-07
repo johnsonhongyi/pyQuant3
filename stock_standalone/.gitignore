@@ -1,5 +1,7 @@
 .pytest_temp/
 .pytest_cache/
+!tests/conftest.py
+!tests/test_hot_pool_review_regressions.py
 .pytest_tmp/
 !tests/test_hdf_lock_deadline.py
 !tests/test_trade_visualizer_performance.py

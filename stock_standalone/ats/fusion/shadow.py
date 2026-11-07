@@ -108,12 +108,8 @@ def _pick_float(*values: Any, default: float = 0.0) -> float:
 
 
 def _app_root() -> str:
-    try:
-        from sys_utils import get_app_root  # type: ignore
-
-        return get_app_root()
-    except Exception:
-        return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from sys_utils import get_app_root
+    return get_app_root()
 
 
 class FusionShadow:
@@ -1179,28 +1175,30 @@ class FusionShadow:
             day = today_str(now)
             # 1. 跨日重置与盘前种子初始化 (闭合同日崩溃恢复)
             if self._hot_pool_seeded_day != day:
-                self._hot_pool_seeded_day = day
                 from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig, load_hot_pool_state, load_previous_day_carry_states
-                recovered = load_hot_pool_state(day, self._log_dir)
-                if (recovered is not None and getattr(recovered, "current_trade_date", "") == day
-                        and (recovered.candidates or recovered.seats)):
-                    self.hot_pool = recovered
-                    if self.alert_callback is not None:
-                        self.hot_pool.alert_callback = self.alert_callback
-                    logger.info("[FusionShadow] 成功从本地恢复当日热榜快照: %s, 席位数: %d, 候选数: %d",
-                                day, len([s for s in recovered.seats.values() if s.seat != "NONE"]), len(recovered.candidates))
-                else:
-                    self.hot_pool = HotPoolState(config=HotPoolCalibratedConfig())
-                    if self.alert_callback is not None:
-                        self.hot_pool.alert_callback = self.alert_callback
-                    prev_carry = load_previous_day_carry_states(day, self._log_dir)
-                    if prev_carry:
-                        self.hot_pool.carry_from_previous_day(day, prev_carry, carry_ts=now)
+                if getattr(self, "_hot_pool_prepared_day", "") != day:
+                    recovered = load_hot_pool_state(day, self._log_dir)
+                    if (recovered is not None and recovered.current_trade_date == day
+                            and (recovered.candidates or recovered.seats)):
+                        self.hot_pool = recovered
+                        if recovered.premarket_seed_completed:
+                            self._hot_pool_seeded_day = day
+                        logger.info("[FusionShadow] 已恢复当日热榜: %s, 候选数=%d", day, len(recovered.candidates))
+                    else:
+                        self.hot_pool = HotPoolState(config=HotPoolCalibratedConfig())
+                        previous = load_previous_day_carry_states(day, self._log_dir)
+                        if previous:
+                            self.hot_pool.carry_from_previous_day(day, previous, carry_ts=now)
+                    self.hot_pool.alert_callback = self.alert_callback
+                    self._hot_pool_prepared_day = day
+                if self._hot_pool_seeded_day != day:
                     from ats.fusion.context import get_daily_context
                     d_ctx = get_daily_context()
                     if d_ctx and getattr(d_ctx, "ok", False):
-                        all_cds = [str(c).split(".")[0].zfill(6) for c in df_all_data.index]
-                        self.hot_pool.seed_from_daily_context(day, all_cds, lambda c, d: d_ctx.asof(c, d), seed_ts=now)
+                        codes = [str(c).split(".")[0].zfill(6) for c in df_all_data.index]
+                        self.hot_pool.seed_from_daily_context(day, codes, lambda c, d: d_ctx.asof(c, d), seed_ts=now)
+                        self.hot_pool.premarket_seed_completed = True
+                        self._hot_pool_seeded_day = day
 
             # 2. 构造快照字典与实盘观察证据链 (包含逐股行情时间戳与真实量价门禁)
             quotes_map = {}
@@ -1216,7 +1214,7 @@ class FusionShadow:
             c_open = df_all_data.get("open")
             # 真实成交额：优先取新浪原生的 'turnover' (元)，若无则尝试 'amount'
             c_amount = df_all_data.get("turnover") if "turnover" in df_all_data.columns else df_all_data.get("amount")
-            c_ts = next((df_all_data[k] for k in ("ticktime", "server_ts", "timestamp", "time", "timel") if k in df_all_data.columns), None)
+            c_ts = next((df_all_data[k] for k in ("server_ts", "timestamp", "timel", "ticktime", "time") if k in df_all_data.columns), None)
             c_sig_bot = df_all_data.get("sig_bottom")
             c_sig_launch = df_all_data.get("sig_launch")
             c_sig_start = df_all_data.get("sig_start")
@@ -1265,7 +1263,9 @@ class FusionShadow:
                     px = _to_float_scalar(c_px, idx_c, 0.0)
                     if px <= 0.0:
                         continue
-                    pct_val = _to_float_scalar(c_pct, idx_c, 0.0)
+                    pct_val = _to_float_scalar(c_pct, idx_c, float("nan"))
+                    if not np.isfinite(pct_val):
+                        continue
                     vol_val = _to_float_scalar(c_vol, idx_c, 0.0)
                     raw_vw = _to_float_scalar(c_vw, idx_c, 0.0)
                     low_val = _to_float_scalar(df_all_data["low"] if "low" in df_all_data.columns else px, idx_c, px)
@@ -1369,7 +1369,14 @@ class FusionShadow:
             from ats.fusion.context import get_daily_context
             d_ctx = get_daily_context()
             # 市场涨幅中位数 (与实盘统一)
-            mkt_pct = float(c_pct.median()) if (c_pct is not None and hasattr(c_pct, "median")) else 0.0
+            from ats.fusion.hot_pool import quote_is_fresh
+            fresh_pcts = [q["percent"] for q in quotes_map.values() if quote_is_fresh(q, now)]
+            mkt_pct = float(np.median(fresh_pcts)) if len(fresh_pcts) >= self.hot_pool.config.min_valid_members else None
+            self.hot_pool.market_evidence = {
+                "freshness": "same_day" if mkt_pct is not None else "unavailable",
+                "source": "live_snapshot", "trade_date": day, "sample_count": len(fresh_pcts),
+                "market_pct": mkt_pct,
+            }
 
             self.hot_pool.step_frame(
                 trade_date=day,

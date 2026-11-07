@@ -20,6 +20,10 @@ import logging
 import math
 import os
 import time
+import copy
+import tempfile
+import threading
+from functools import wraps
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -27,11 +31,31 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from ats.fusion.sector import SectorMap, ThemeMap, get_sector_map, get_theme_map
 
 def _app_root() -> str:
+    from sys_utils import get_app_root
+    return get_app_root()
+
+
+def _finite(value: Any, default: float = 0.0) -> float:
     try:
-        from sys_utils import get_app_root
-        return get_app_root()
-    except Exception:
-        return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def quote_is_fresh(q: Dict[str, Any], event_ts: float) -> bool:
+    ts = _finite(q.get("ts") or q.get("timestamp"))
+    px = _finite(q.get("price") or q.get("trade") or q.get("close"))
+    pct = _finite(q.get("percent", q.get("pct")), float("nan"))
+    return px > 0 and math.isfinite(pct) and ts > 0 and abs(event_ts - ts) <= 60.0
+
+
+def _state_locked(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._state_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 try:
@@ -62,7 +86,10 @@ TRANSITION_CN = {
 REASON_CN_MAP = {
     "core_capacity_exceeded_demotion": "核心席位超额顺延降级",
     "trend_capacity_exceeded_demotion": "趋势席位超额末位淘汰",
+    "trend_capacity_exceeded_eviction": "趋势席位超额末位淘汰",
     "bottom_capacity_exceeded_demotion": "底部席位超额末位淘汰",
+    "bottom_capacity_exceeded_eviction": "底部席位超额末位淘汰",
+    "bottom_break_and_pulse_decay": "跌破基座且板块退潮",
     "new_leader_outperformed": "新领头羊赛马分反超",
     "break_10v_and_momentum_weak": "失守10V且分时走弱",
     "max_drawdown_exceeded": "冲高回撤超阈值",
@@ -138,7 +165,7 @@ class HotPoolProvisionalConfig:
     underwater_low_lift_pct: float = -1.5 # 昨低相对 10 日最低点下移容差 (%)，止跌企稳
 
     # 路径 2: 盘中板块激活与预算
-    intraday_activation_budget: int = 100 # 单轮重计算预算上限
+    intraday_activation_budget: int = 100 # 单帧新增候选上限
     intraday_min_bias_vwap: float = 0.00  # 盘中相对分时 VWAP 容差 (%)，至少站稳分时 VWAP
     intraday_min_delta_pct: float = 0.50  # 盘中正向增量涨幅 (%)
     intraday_min_vol_ratio: float = 0.80  # 量比承接初筛
@@ -151,7 +178,7 @@ class HotPoolProvisionalConfig:
     max_core_leaders: int = 15      # 核心领涨席容量上限 (Top 15)
     max_trend_watch: int = 60       # 10V 趋势观察席容量上限 (Top 60)
     max_bottom_watch: int = 60      # 底部潜伏观察席容量上限 (Top 60)
-    global_intraday_budget: int = 150 # 全局盘中激活预算上限
+    global_intraday_budget: int = 150 # 当日累计首次盘中激活数，淘汰不返还
 
 
 # =====================================================================
@@ -160,7 +187,7 @@ class HotPoolProvisionalConfig:
 
 @dataclass
 class HotPoolCalibratedConfig(HotPoolProvisionalConfig):
-    """Step 4 经过校准集与留出验证集网格实证后的转正定稿配置。"""
+    """兼容现有生产参数；效果验证状态以独立留出报告为准。"""
     is_provisional: bool = False
     premarket_seed_budget: int = 400
     max_core_leaders: int = 15
@@ -201,13 +228,13 @@ def evaluate_10v_quality(
     res = Dual10VQuality(asof_date=trade_date, evaluated_at=now_ts)
 
     daily = daily_ctx or {}
-    v10 = float(daily.get("vwap10") or 0.0)
+    v10 = _finite(daily.get("vwap10"))
     res.static_10v = v10
 
     # 检查前 9 日量价键
     v9_val = daily.get("vwap_prev9_value")
     v9_vol = daily.get("vwap_prev9_volume")
-    has_prev9 = (v9_val is not None and v9_vol is not None and float(v9_val) > 0 and float(v9_vol) > 0)
+    has_prev9 = (_finite(v9_val) > 0 and _finite(v9_vol) > 0)
     res.prev9_keys_present = has_prev9
 
     if v10 <= 0.0:
@@ -239,12 +266,15 @@ def evaluate_10v_quality(
     dyn_10 = incl.get("10")
     if dyn_10 is not None:
         try:
-            res.dynamic_10v = float(dyn_10)
+            value = _finite(dyn_10, float("nan"))
+            res.dynamic_10v = value if math.isfinite(value) else None
         except (ValueError, TypeError):
             res.dynamic_10v = None
 
     # 硬性门禁核验
-    if obs_fresh != "same_day":
+    if obs_evidence.get("trade_date", trade_date) != trade_date:
+        res.unusable_reason = "obs_trade_date_mismatch"
+    elif obs_fresh != "same_day":
         res.dynamic_10v_usable = False
         res.unusable_reason = f"obs_freshness_not_same_day({obs_fresh})"
     elif timing_fresh != "same_day":
@@ -253,16 +283,14 @@ def evaluate_10v_quality(
     elif not has_prev9:
         res.dynamic_10v_usable = False
         res.unusable_reason = "missing_prev9_value_volume_keys"
-    elif today_vwap > 0.0 and today_volume > 0.0:
+    elif _finite(today_vwap) > 0.0 and _finite(today_volume) > 0.0:
         val_total = float(v9_val) + today_vwap * today_volume
         vol_total = float(v9_vol) + today_volume
         calc_dyn10 = val_total / vol_total if vol_total > 0 else 0.0
         res.dynamic_10v = round(calc_dyn10, 4)
-        res.dynamic_10v_usable = (res.dynamic_10v > 0.0)
+        res.dynamic_10v_usable = (math.isfinite(res.dynamic_10v) and res.dynamic_10v > 0.0)
         if not res.dynamic_10v_usable:
             res.unusable_reason = "calc_dynamic_10v_non_positive"
-    elif res.dynamic_10v is not None and res.dynamic_10v > 0.0:
-        res.dynamic_10v_usable = True
     else:
         res.dynamic_10v_usable = False
         res.unusable_reason = "missing_valid_today_vwap_or_volume"
@@ -334,7 +362,7 @@ class SectorPulse:
     @property
     def is_confirmed(self) -> bool:
         """是否处于已确认的群起共振状态。"""
-        return self.state in ("NEW_IMPULSE", "SUSTAINED", "REACTIVATED")
+        return self.freshness == "same_day" and self.state in ("NEW_IMPULSE", "SUSTAINED", "REACTIVATED")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -375,12 +403,14 @@ class SectorPulseEngine:
 
         # 保证成员分母为全市场固定权威分母，不因首帧行情残缺而缩水
         cand_codes = set(all_codes)
+        cand_codes.update(getattr(self.sector_map, "code2sector", {}))
+        cand_codes.update(getattr(self.theme_map, "code2tags", {}))
         if self.sector_map and hasattr(self.sector_map, "keys"):
             cand_codes.update(self.sector_map.keys())
         if self.theme_map and hasattr(self.theme_map, "keys"):
             cand_codes.update(self.theme_map.keys())
 
-        for raw_code in cand_codes:
+        for raw_code in sorted(cand_codes, key=str):
             code = str(raw_code).zfill(6)
             # 1. 二级行业
             sec = self.sector_map.get(code) if self.sector_map else "未分类"
@@ -398,12 +428,14 @@ class SectorPulseEngine:
                         self._sector_members_cache.setdefault(k_thm, set()).add(code)
 
         self._cache_initialized = True
+        self._membership_codes = {str(c).zfill(6) for c in cand_codes}
 
     def _init_sector_membership(self, all_codes: Iterable[str]) -> None:
         """懒加载初始化全市场成员与各行业/概念的从属映射。"""
-        if self._cache_initialized and self._sector_members_cache:
+        codes = set(all_codes)
+        if self._cache_initialized and codes.issubset(getattr(self, "_membership_codes", set())):
             return
-        self.init_membership(all_codes)
+        self.init_membership(codes | getattr(self, "_membership_codes", set()))
 
     def get_stock_sectors(self, code: str) -> List[Tuple[str, str, str]]:
         """获取单个股票的所有所属板块: List[(sector_key, sector_type, sector_name)]。"""
@@ -439,13 +471,13 @@ class SectorPulseEngine:
         # 1. 更新各股滚动窗口，计算短窗增量 delta_pct
         deltas: Dict[str, float] = {}
         for code, q in quotes_map.items():
-            px = float(q.get("price") or q.get("trade") or q.get("close") or 0.0)
-            pct = float(q.get("percent") or q.get("pct") or 0.0)
+            px = _finite(q.get("price") or q.get("trade") or q.get("close"))
+            pct = _finite(q.get("percent", q.get("pct")))
             if px <= 0.0:
                 continue
             # 价格窗口更新前必须先执行逐股时间戳新鲜度校验，过期陈旧数据绝不进入价格窗口
-            q_ts = float(q.get("ts") or q.get("timestamp") or 0.0)
-            if q_ts <= 0.0 or (event_ts - q_ts > 60.0 or q_ts - event_ts > 120.0):
+            q_ts = _finite(q.get("ts") or q.get("timestamp"))
+            if not quote_is_fresh(q, event_ts):
                 continue
             hist = self._price_windows.setdefault(code, [])
             hist.append((event_ts, px, pct))
@@ -491,14 +523,14 @@ class SectorPulseEngine:
                 q = quotes_map.get(c)
                 if not q:
                     continue
-                px = float(q.get("price") or q.get("trade") or q.get("close") or 0.0)
+                px = _finite(q.get("price") or q.get("trade") or q.get("close"))
                 if px <= 0.0:
                     continue
                 # 逐股行情新鲜度门禁：过滤陈旧或跨日延迟数据，防止虚假抬高覆盖率
-                q_ts = float(q.get("ts") or q.get("timestamp") or 0.0)
-                if q_ts <= 0.0 or (event_ts - q_ts > 60.0 or q_ts - event_ts > 120.0):
+                q_ts = _finite(q.get("ts") or q.get("timestamp"))
+                if not quote_is_fresh(q, event_ts):
                     continue
-                pct = float(q.get("percent") or q.get("pct") or 0.0)
+                pct = _finite(q.get("percent", q.get("pct")))
                 valid_members.append(c)
                 valid_pct_sum += pct
 
@@ -526,16 +558,21 @@ class SectorPulseEngine:
             pulse.active_members = active_list
 
             sec_avg_pct = (valid_pct_sum / n_valid) if n_valid > 0 else 0.0
-            sec_alpha = sec_avg_pct - market_pct
+            market_available = market_pct is not None and math.isfinite(market_pct)
+            sec_alpha = sec_avg_pct - market_pct if market_available else 0.0
             pulse.sector_alpha_pct = round(sec_alpha, 2)
 
             # 状态滞回与硬门禁
             # 硬门禁：覆盖率必须 >= min_coverage_ratio 且 n_valid >= min_valid_members
             is_coverage_ok = (cov_ratio >= self.config.min_coverage_ratio and n_valid >= self.config.min_valid_members)
+            pulse.freshness = "same_day" if market_available and is_coverage_ok else "unavailable"
+            if pulse.freshness != "same_day":
+                continue  # 数据缺失不能解释为板块退潮。
 
             # 群起条件
             is_impulse_trigger = (
                 is_coverage_ok
+                and market_available
                 and n_active >= self.config.min_pulse_active_count
                 and act_ratio >= self.config.min_pulse_active_ratio
                 and sec_alpha >= self.config.min_sector_alpha_pct
@@ -670,7 +707,8 @@ class HotPoolState:
         config: Optional[HotPoolProvisionalConfig] = None,
         sector_engine: Optional[SectorPulseEngine] = None,
     ):
-        # 生产默认使用经过校准与留出集验证的定稿配置 (HotPoolCalibratedConfig)
+        # 保留现有生产参数；配置名称和标志不代表已取得留出实证。
+        self._state_lock = threading.RLock()
         self.config = config or HotPoolCalibratedConfig()
         self.sector_engine = sector_engine or SectorPulseEngine(config=self.config)
 
@@ -701,10 +739,18 @@ class HotPoolState:
 
         # 统一系统报警回调机制 (与主系统 instock_MonitorTK._safe_on_voice_alert 对齐)
         self.alert_callback: Optional[Callable[[str, str, str], None]] = None
+        self.notifications_enabled = True
+        self.market_evidence: Dict[str, Any] = {}
+        self.premarket_seed_completed = False
+        self._intraday_activated_codes: Set[str] = set()
+        self._recovery_warmup_until = 0.0
+        self._recovery_needs_warmup = False
+        self._frame_alerts = None
 
     # -----------------------------------------------------------------
     # 路径 1: 盘前日线种子 (premarket_seed) — 精确收敛至 ~150–450 只
     # -----------------------------------------------------------------
+    @_state_locked
     def seed_from_daily_context(
         self,
         trade_date: str,
@@ -727,7 +773,9 @@ class HotPoolState:
 
         for raw_code in all_codes:
             code = str(raw_code).zfill(6)
-            daily = daily_ctx_getter(code, trade_date)
+            if code in self.candidates:
+                continue
+            daily = daily_ctx_getter(code, trade_date) or {}
             if not daily:
                 continue
 
@@ -776,7 +824,7 @@ class HotPoolState:
                 dist_v10 = (c_pre / v10 - 1.0) * 100.0
                 is_underwater = (self.config.underwater_min_depth <= dist_v10 < 0.0)
                 is_amp_tight = (amp_6 <= self.config.underwater_max_amp)
-                is_low_lift = (
+                is_low_lift = lo_10 > 0.0 and lo_pre > 0.0 and (
                     lo_pre > lo_10 * 1.005
                     or (c_pre >= lo_10 * 1.02 and float(daily.get("prev_close_pos") or 0.0) >= 0.50)
                 )
@@ -807,11 +855,13 @@ class HotPoolState:
             self.candidates[code] = act
             count += 1
 
+        self.premarket_seed_completed = True
         return count
 
     # -----------------------------------------------------------------
     # 路径 2: 盘中板块激活 (intraday_sector_pulse)
     # -----------------------------------------------------------------
+    @_state_locked
     def activate_from_sector_pulse(
         self,
         trade_date: str,
@@ -831,20 +881,22 @@ class HotPoolState:
         activated_codes = []
         members = self.sector_engine._sector_members_cache.get(sector_pulse.sector_key, set())
 
-        for c in members:
+        for c in sorted(members):
             if c in self.candidates:
                 continue
 
             q = quotes_map.get(c)
             if not q:
                 continue
-            px = float(q.get("price") or q.get("trade") or q.get("close") or 0.0)
+            if not quote_is_fresh(q, event_ts):
+                continue
+            px = _finite(q.get("price") or q.get("trade") or q.get("close"))
             if px <= 0.0:
                 continue
 
             daily = daily_ctx_getter(c, trade_date)
             v10 = float(daily.get("vwap10") or 0.0) if daily else 0.0
-            dist_v10 = ((px / v10 - 1.0) * 100.0) if v10 > 0 else 0.0
+            dist_v10 = ((px / v10 - 1.0) * 100.0) if v10 > 0 else float("nan")
 
             # 只要在脉冲中有正向增量，或属于水下基座/迫近 10V
             is_active_member = any(m["code"] == c for m in sector_pulse.active_members)
@@ -852,7 +904,8 @@ class HotPoolState:
 
             if is_active_member or is_near_10v:
                 # 检查全局盘中激活预算控制
-                if self.intraday_activated_count >= self.config.global_intraday_budget:
+                if (self.intraday_activated_count >= self.config.global_intraday_budget
+                        or getattr(self, "_frame_activation_remaining", self.config.intraday_activation_budget) <= 0):
                     if c not in self.budget_delayed_queue:
                         self.budget_delayed_queue.append(c)
                         self.budget_delayed_count += 1
@@ -871,12 +924,15 @@ class HotPoolState:
                 self.candidates[c] = act
                 activated_codes.append(c)
                 self.intraday_activated_count += 1
+                self._intraday_activated_codes.add(c)
+                self._frame_activation_remaining = getattr(self, "_frame_activation_remaining", self.config.intraday_activation_budget) - 1
 
         return activated_codes
 
     # -----------------------------------------------------------------
     # 路径 3: 跨日继承 (cross_day_carry)
     # -----------------------------------------------------------------
+    @_state_locked
     def carry_from_previous_day(
         self,
         trade_date: str,
@@ -911,6 +967,7 @@ class HotPoolState:
                     first_observed_ts_today=0.0, # 跨日继承重置当日首次观察时点，今日必须产生当日有效异动才计早涨
                     first_10v_reclaim_ts=old_st.first_10v_reclaim_ts,
                     seat_enter_ts=ts,
+                    evidence={"freshness": "awaiting_quote", "source": "cross_day_carry", "trade_date": trade_date},
                 )
                 self.seats[code] = st
                 count += 1
@@ -998,6 +1055,7 @@ class HotPoolState:
     # -----------------------------------------------------------------
     # 主驱动入口: step_frame (原子批处理，严格时序)
     # -----------------------------------------------------------------
+    @_state_locked
     def step_frame(
         self,
         trade_date: str,
@@ -1017,6 +1075,22 @@ class HotPoolState:
         对重复帧幂等；迟到帧只记入审计日志。
         """
         obs_map = obs_evidence_map or {}
+        if self.current_trade_date and trade_date < self.current_trade_date:
+            self.late_frame_audit_log.append(dict(trade_date=trade_date, event_ts=event_ts,
+                                                 reason="past_trade_date_ignored"))
+            return self.seats
+        if self.current_trade_date and trade_date > self.current_trade_date:
+            previous = dict(self.seats)
+            engine = SectorPulseEngine(config=self.config, sector_map=self.sector_engine.sector_map,
+                                       theme_map=self.sector_engine.theme_map)
+            fresh = HotPoolState(config=self.config, sector_engine=engine)
+            fresh.alert_callback = self.alert_callback
+            fresh.notifications_enabled = self.notifications_enabled
+            self.__dict__.update({key: value for key, value in fresh.__dict__.items() if key != "_state_lock"})
+            self.carry_from_previous_day(trade_date, previous, event_ts)
+        market_pct = _finite(market_pct, float("nan"))
+        if not math.isfinite(market_pct):
+            market_pct = None
 
         # 1. 迟到帧与重复帧幂等拦截
         if event_ts < self.last_valid_ts:
@@ -1034,6 +1108,16 @@ class HotPoolState:
 
         self.last_valid_ts = event_ts
         self.current_trade_date = trade_date
+        self._frame_activation_remaining = self.config.intraday_activation_budget
+        self._frame_alerts = []
+        if self._recovery_needs_warmup:
+            self._recovery_warmup_until = event_ts + self.config.pulse_window_sec
+            self._recovery_needs_warmup = False
+
+        # 陈旧席位保留履历，但不得参与今日排名、换龙头或占用有效席位容量。
+        for code, st in self.seats.items():
+            if not quote_is_fresh(quotes_map.get(code) or {}, event_ts):
+                st.evidence["freshness"] = "stale"
 
         # Step 1: 先更新全市场板块脉冲
         pulses = self.sector_engine.step_frame(
@@ -1056,26 +1140,26 @@ class HotPoolState:
                 )
 
         # Step 3: 按快照依次更新候选池中各 code 的席位状态
-        for code in list(self.candidates.keys()):
+        for code in sorted(self.candidates):
             q = quotes_map.get(code)
             if not q:
                 continue
 
-            px = float(q.get("price") or q.get("trade") or q.get("close") or 0.0)
+            px = _finite(q.get("price") or q.get("trade") or q.get("close"))
             if px <= 0.0:
                 continue
 
             # 逐股行情时间戳门禁：陈旧/延迟行情坚决跳过席位评估，绝不放行不可靠数据
-            q_ts = float(q.get("ts") or q.get("timestamp") or 0.0)
-            if q_ts <= 0.0 or (event_ts - q_ts > 60.0 or q_ts - event_ts > 120.0):
+            q_ts = _finite(q.get("ts") or q.get("timestamp"))
+            if not quote_is_fresh(q, event_ts):
                 continue
 
-            daily = daily_ctx_getter(code, trade_date)
+            daily = daily_ctx_getter(code, trade_date) or {}
             obs_ev = obs_map.get(code)
             today_vw = float(q.get("vwap") or 0.0)
             today_vol = float(q.get("volume") or q.get("vol") or 0.0)
             open_px = float(q.get("open") or px)
-            pct = float(q.get("percent") or q.get("pct") or 0.0)
+            pct = _finite(q.get("percent", q.get("pct")))
 
             # 评估 10V 双轨质量
             dual_10v = evaluate_10v_quality(
@@ -1094,7 +1178,7 @@ class HotPoolState:
 
             for s_key, _, _ in stock_secs:
                 p = pulses.get(s_key)
-                if p and (best_pulse is None or p.active_count > best_pulse.active_count):
+                if p and (best_pulse is None or (p.is_confirmed, p.active_count) > (best_pulse.is_confirmed, best_pulse.active_count)):
                     best_pulse = p
                     pri_sec = s_key
 
@@ -1132,7 +1216,7 @@ class HotPoolState:
                     st.max_drawdown_pct = round(dd, 2)
 
             # 计算个股对所属板块的超额
-            sec_pct = best_pulse.sector_alpha_pct + market_pct if best_pulse else 0.0
+            sec_pct = best_pulse.sector_alpha_pct + market_pct if best_pulse and market_pct is not None else pct
             st.alpha_vs_sector = round(pct - sec_pct, 2)
 
             # 当日新鲜个股量价承接与正向增量异动动能（真实量价门禁，严禁缺 VWAP 或缺量比伪装通过）
@@ -1148,6 +1232,7 @@ class HotPoolState:
             has_intraday_support = (above_vwap and has_momentum and vol_valid)
             has_strategy_obs = (
                 isinstance(obs_ev, dict)
+                and obs_ev.get("trade_date", trade_date) == trade_date
                 and obs_ev.get("freshness") == "same_day"
                 and any(
                     isinstance(obs_ev.get("early_signals", {}).get(k), dict)
@@ -1171,11 +1256,27 @@ class HotPoolState:
             is_break_10v = (ref_10v > 0.0 and px < ref_10v * self.config.vwap10_tolerance_break)
             st.is_above_10v = bool(is_above_10v)
             st.ref_10v = round(ref_10v, 3)
+            st.evidence.update(freshness="same_day", source=source, trade_date=trade_date,
+                               dual_10v=asdict(dual_10v),
+                               sector_freshness=best_pulse.freshness if best_pulse else "unavailable")
+            st.evidence["seat_scores"] = {
+                "BOTTOM_WATCH": self.compute_base_watch_score(q, daily, best_pulse),
+                "TREND_WATCH": self.compute_trend_watch_score(q, daily, best_pulse, dual_10v),
+                "CORE_LEADER": self.compute_leader_race_score(q, best_pulse, st, event_ts),
+            }
+            if st.seat in st.evidence["seat_scores"]:
+                st.watch_score = st.evidence["seat_scores"][st.seat]
+            if (st.first_observed_ts_today == 0.0 and has_self_evidence
+                    and st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")):
+                st.first_observed_ts_today = event_ts
 
             # -------------------------------------------------------------
             # 四席位状态转移逻辑 (准入、晋级、降级、淘汰)
             # -------------------------------------------------------------
             current_seat = st.seat
+            if event_ts < self._recovery_warmup_until:
+                st.evidence["freshness"] = "warming_up"
+                continue
 
             # 1. 未入席 (NONE) -> 准入判定
             if current_seat == "NONE":
@@ -1194,11 +1295,11 @@ class HotPoolState:
                     c_pre = float(daily.get("close_pre1") or 0.0)
                     lo_pre = float(daily.get("lo_pre1") or 0.0)
                     lo_10 = float(daily.get("lo_10d") or 0.0)
-                    dist_v10 = ((c_pre / ref_10v - 1.0) * 100.0) if ref_10v > 0 else -5.0
+                    dist_v10 = ((c_pre / ref_10v - 1.0) * 100.0) if ref_10v > 0 else float("nan")
 
                     is_underwater = (self.config.underwater_min_depth <= dist_v10 < 0.0)
                     is_amp_tight = (amp_6d <= self.config.underwater_max_amp)
-                    is_low_lift = (
+                    is_low_lift = c_pre > 0.0 and lo_pre > 0.0 and lo_10 > 0.0 and (
                         lo_pre > lo_10 * 1.005
                         or (c_pre >= lo_10 * 1.02 and float(daily.get("prev_close_pos") or 0.0) >= 0.50)
                     )
@@ -1241,6 +1342,8 @@ class HotPoolState:
 
             # 4. 核心领涨席 (CORE_LEADER)
             elif current_seat == "CORE_LEADER":
+                if market_pct is None or best_pulse is None or best_pulse.freshness != "same_day":
+                    continue
                 st.sustained_bars += 1
                 st.watch_score = self.compute_leader_race_score(q, best_pulse, st, event_ts=event_ts)
 
@@ -1270,6 +1373,19 @@ class HotPoolState:
 
         # Step 6: 消费盘中延时队列
         self._consume_delayed_budget(trade_date, event_ts, quotes_map, daily_ctx_getter)
+        pending, self._frame_alerts = self._frame_alerts, None
+        for alert, st in pending:
+            if st.seat == alert["seat"]:
+                self._deliver_alert(alert, st)
+            else:
+                alert["notification_suppressed"] = "not_final_seat"
+        if self.notifications_enabled and not _is_running_pytest():
+            for alert in self.alerts_log[-50:]:
+                if (alert.get("notification_delivered") is False
+                        and event_ts >= alert.get("notification_retry_after", 0)):
+                    st = self.seats.get(alert["code"])
+                    if st is not None and st.seat == alert["seat"]:
+                        self._deliver_alert(alert, st)
 
         return self.seats
 
@@ -1278,7 +1394,7 @@ class HotPoolState:
         # 按板块汇总处于 CORE_LEADER 的标的
         sec_leaders: Dict[str, List[StockSeatState]] = {}
         for st in self.seats.values():
-            if st.seat == "CORE_LEADER" and st.primary_sector:
+            if st.seat == "CORE_LEADER" and st.primary_sector and self._seat_is_current(st, event_ts):
                 sec_leaders.setdefault(st.primary_sector, []).append(st)
 
         for sec, leaders in sec_leaders.items():
@@ -1330,6 +1446,9 @@ class HotPoolState:
         st.seat = to_seat
         st.seat_enter_ts = event_ts
         st.sustained_bars = 1
+        st.watch_score = st.evidence.get("seat_scores", {}).get(to_seat, st.watch_score)
+        if old_seat == "EVICTED":
+            st.eviction_reason = ""
 
         if st.first_observed_ts == 0.0 and to_seat in ("BOTTOM_WATCH", "TREND_WATCH"):
             st.first_observed_ts = event_ts
@@ -1351,7 +1470,7 @@ class HotPoolState:
             "first_alert_ts": st.first_alert_ts,
         }
         self.events_log.append(evt)
-        if len(self.events_log) > 1000:
+        if self.notifications_enabled and len(self.events_log) > 1000:
             del self.events_log[:200]
 
         # 触发去重提示 (含二次脉冲轮次后缀)
@@ -1371,14 +1490,6 @@ class HotPoolState:
             trans_name = "REARMED"
 
         if trans_name:
-            # 入席时若打分为 0，设置符合席位梯度的预估置信分，防止通知通道低分过滤
-            if st.watch_score <= 0.0:
-                if to_seat == "CORE_LEADER":
-                    st.watch_score = 100.0
-                elif to_seat == "TREND_WATCH":
-                    st.watch_score = 88.0
-                elif to_seat == "BOTTOM_WATCH":
-                    st.watch_score = 82.0
             self._emit_alert(trans_name, st, event_ts, reason, price, pulse_id=p_id)
 
     def _evict_stock(
@@ -1398,9 +1509,7 @@ class HotPoolState:
         st.eviction_price = price
         st.eviction_count += 1
         st.seat_enter_ts = event_ts
-        # 席位淘汰时释放日内激活配额，使延迟队列候选标的有机会被消费
-        if self.intraday_activated_count > 0:
-            self.intraday_activated_count = max(0, self.intraday_activated_count - 1)
+        # 预算统计当日累计首次激活数，任何来源的淘汰均不返还。
         st.sustained_bars = 0
 
         record = {
@@ -1466,12 +1575,22 @@ class HotPoolState:
             "first_alert_ts": st.first_alert_ts,
         }
         self.alerts_log.append(alert)
-        if len(self.alerts_log) > 500:
+        if self.notifications_enabled and len(self.alerts_log) > 500:
             del self.alerts_log[:100]
 
         # 🛡️ 席位容量超额挤出属于常规容量维护，仅记录日志，绝不进行高频突发报警打扰
         if transition == "EVICTED" and "capacity_exceeded" in str(reason):
             return
+        if not self.notifications_enabled:
+            return
+        if self._frame_alerts is not None:
+            self._frame_alerts.append((alert, st))
+            return
+        self._deliver_alert(alert, st)
+
+    def _deliver_alert(self, alert, st):
+        transition, reason = alert["transition"], alert["reason"]
+        delivered = False
 
         # 1. 提取真实中文股票名 (sys_utils.resolve_stock_name 与 ats.fusion.names.name_of)
         stock_name = ""
@@ -1502,8 +1621,9 @@ class HotPoolState:
         if getattr(self, 'alert_callback', None) is not None:
             try:
                 self.alert_callback(st.code, stock_name, alert_reason)
+                delivered = True
             except Exception:
-                pass
+                logger.warning("[HotPool] 系统通知回调失败: %s", st.code, exc_info=True)
 
         # 4. 接入 Qt/ATS 实盘全局通知通道 (具备单测沙箱静音防护)
         try:
@@ -1513,24 +1633,32 @@ class HotPoolState:
                 from ats.alert_notifier import get_alert_notifier
                 notifier = get_alert_notifier()
                 if notifier is not None:
-                    alert_score = max(float(st.watch_score or 0.0), 88.0)
-                    notifier.notify_special_signal(
+                    result = notifier.notify_special_signal(
                         code=st.code,
                         name=stock_name,
                         reason=alert_reason,
-                        score=alert_score,
+                        score=float(alert.get("watch_score") or 0.0),
                         is_force=True,
                         source="梯度热榜",
                         alert_only=True,
                     )
+                    delivered = delivered or result is not False
         except Exception:
-            pass
+            logger.warning("[HotPool] Qt 通知投递失败，将重试: %s", st.code, exc_info=True)
+        alert["name"] = stock_name
+        alert["notification_delivered"] = delivered
+        alert["notification_retry_after"] = time.time() + 5.0
 
+
+    def _seat_is_current(self, st: StockSeatState, event_ts: float) -> bool:
+        return (st.evidence.get("freshness") not in ("stale", "awaiting_quote", "warming_up")
+                and not (st.seat == "CORE_LEADER" and st.evidence.get("sector_freshness") == "unavailable")
+                and (st.last_valid_ts <= 0.0 or abs(event_ts - st.last_valid_ts) <= 60.0))
 
     def _enforce_seat_capacities(self, event_ts: float) -> None:
         """强制执行四席位容量上限（去弱留强动态换血）。"""
         # 1. 核心领涨席容量控制
-        core_seats = [s for s in self.seats.values() if s.seat == "CORE_LEADER"]
+        core_seats = [s for s in self.seats.values() if s.seat == "CORE_LEADER" and self._seat_is_current(s, event_ts)]
         if len(core_seats) > self.config.max_core_leaders:
             core_seats.sort(key=lambda s: s.watch_score, reverse=True)
             for demoted in core_seats[self.config.max_core_leaders:]:
@@ -1543,7 +1671,7 @@ class HotPoolState:
                 )
 
         # 2. 10V 趋势观察席容量控制
-        trend_seats = [s for s in self.seats.values() if s.seat == "TREND_WATCH"]
+        trend_seats = [s for s in self.seats.values() if s.seat == "TREND_WATCH" and self._seat_is_current(s, event_ts)]
         if len(trend_seats) > self.config.max_trend_watch:
             trend_seats.sort(key=lambda s: s.watch_score, reverse=True)
             for demoted in trend_seats[self.config.max_trend_watch:]:
@@ -1555,7 +1683,7 @@ class HotPoolState:
                 )
 
         # 3. 底部潜伏观察席容量控制
-        bottom_seats = [s for s in self.seats.values() if s.seat == "BOTTOM_WATCH"]
+        bottom_seats = [s for s in self.seats.values() if s.seat == "BOTTOM_WATCH" and self._seat_is_current(s, event_ts)]
         if len(bottom_seats) > self.config.max_bottom_watch:
             bottom_seats.sort(key=lambda s: s.watch_score, reverse=True)
             for demoted in bottom_seats[self.config.max_bottom_watch:]:
@@ -1574,18 +1702,29 @@ class HotPoolState:
         daily_ctx_getter: Callable[[str, str], Dict[str, Any]],
     ) -> None:
         """当全局激活预算存在空额时，消费延时队列中等待的候选股票。"""
+        self.budget_delayed_queue = [c for c in self.budget_delayed_queue if c not in self.candidates]
         if not self.budget_delayed_queue or self.intraday_activated_count >= self.config.global_intraday_budget:
             return
 
-        avail = self.config.global_intraday_budget - self.intraday_activated_count
-        to_activate = self.budget_delayed_queue[:avail]
-        self.budget_delayed_queue = self.budget_delayed_queue[avail:]
-
-        for c in to_activate:
+        pending = []
+        for c in self.budget_delayed_queue:
             if c in self.candidates:
                 continue
             q = quotes_map.get(c)
-            if not q or float(q.get("price") or q.get("trade") or 0.0) <= 0:
+            if (not q or not quote_is_fresh(q, event_ts)
+                    or self.intraday_activated_count >= self.config.global_intraday_budget
+                    or getattr(self, "_frame_activation_remaining", self.config.intraday_activation_budget) <= 0):
+                pending.append(c)
+                continue
+            sectors = self.sector_engine.get_stock_sectors(c)
+            pulses = [self.sector_engine.pulses.get(s[0]) for s in sectors]
+            pulse = next((p for p in pulses if p is not None and p.is_confirmed), None)
+            daily = daily_ctx_getter(c, trade_date) or {}
+            v10 = _finite(daily.get("vwap10"))
+            dist = (_finite(q.get("price") or q.get("trade") or q.get("close")) / v10 - 1) * 100 if v10 > 0 else float("nan")
+            if pulse is None or not (any(m["code"] == c for m in pulse.active_members)
+                                     or self.config.underwater_min_depth <= dist <= self.config.underwater_max_depth):
+                pending.append(c)
                 continue
             act = CandidateActivation(
                 code=c,
@@ -1593,31 +1732,43 @@ class HotPoolState:
                 ts=event_ts,
                 source="delayed_budget_activation",
                 reason="delayed_budget_consumed",
-                sector="",
+                sector=pulse.sector_key,
                 evidence_ids={"delayed": True},
                 candidate_activated_ts=event_ts,
             )
             self.candidates[c] = act
             self.intraday_activated_count += 1
+            self._intraday_activated_codes.add(c)
+            self._frame_activation_remaining = getattr(self, "_frame_activation_remaining", self.config.intraday_activation_budget) - 1
+        self.budget_delayed_queue = pending
 
     # -----------------------------------------------------------------
     # 序列化与反序列化
     # -----------------------------------------------------------------
+    @_state_locked
     def to_dict(self) -> Dict[str, Any]:
         """导出全量状态为字典（全量深解耦拷贝，防止异步落盘线程与主线程数据竞争）。"""
         return {
             "current_trade_date": self.current_trade_date,
             "last_valid_ts": self.last_valid_ts,
             "intraday_activated_count": self.intraday_activated_count,
+            "intraday_activated_codes": sorted(self._intraday_activated_codes),
+            "budget_semantics": "daily_unique_activations",
             "budget_delayed_queue": list(self.budget_delayed_queue),
             "budget_delayed_count": self.budget_delayed_count,
             "candidates": {c: ca.to_dict() for c, ca in self.candidates.items()},
             "seats": {c: st.to_dict() for c, st in self.seats.items()},
-            "evicted_history": {k: list(v) for k, v in self.evicted_history.items()},
-            "events_log": list(self.events_log),
-            "alerts_log": list(self.alerts_log),
+            "evicted_history": copy.deepcopy(self.evicted_history),
+            "events_log": copy.deepcopy(self.events_log),
+            "alerts_log": copy.deepcopy(self.alerts_log),
+            "emitted_alert_keys": sorted(self._emitted_alert_keys),
             "prime_leader_by_sector": dict(self.prime_leader_by_sector),
             "pulses": {k: p.to_dict() for k, p in self.sector_engine.pulses.items()},
+            "price_windows": copy.deepcopy(self.sector_engine._price_windows),
+            "market_evidence": copy.deepcopy(self.market_evidence),
+            "premarket_seed_completed": self.premarket_seed_completed,
+            "recovery_warmup_until": self._recovery_warmup_until,
+            "recovery_needs_warmup": self._recovery_needs_warmup,
             "config": asdict(self.config),
         }
 
@@ -1630,6 +1781,10 @@ class HotPoolState:
         instance.current_trade_date = data.get("current_trade_date", "")
         instance.last_valid_ts = data.get("last_valid_ts", 0.0)
         instance.intraday_activated_count = int(data.get("intraday_activated_count", 0))
+        sources = {"intraday_sector_pulse", "delayed_budget_activation"}
+        instance._intraday_activated_codes = set(data.get("intraday_activated_codes") or [
+            c for c, ca in (data.get("candidates") or {}).items() if ca.get("source") in sources])
+        instance.intraday_activated_count = max(instance.intraday_activated_count, len(instance._intraday_activated_codes))
         instance.budget_delayed_queue = list(data.get("budget_delayed_queue") or [])
         instance.budget_delayed_count = int(data.get("budget_delayed_count", 0))
 
@@ -1641,6 +1796,16 @@ class HotPoolState:
         instance.events_log = data.get("events_log") or []
         instance.alerts_log = data.get("alerts_log") or []
         instance.prime_leader_by_sector = data.get("prime_leader_by_sector") or {}
+        instance.market_evidence = data.get("market_evidence") or {}
+        instance.premarket_seed_completed = bool(data.get("premarket_seed_completed", any(
+            ca.source == "premarket_seed" for ca in instance.candidates.values())))
+        instance.sector_engine._price_windows = copy.deepcopy(data.get("price_windows") or {})
+        instance._recovery_warmup_until = float(data.get("recovery_warmup_until") or 0.0)
+        instance._recovery_needs_warmup = bool(data.get("recovery_needs_warmup", False))
+        if "price_windows" not in data:
+            instance._recovery_warmup_until = instance.last_valid_ts + instance.config.pulse_window_sec
+            instance._recovery_needs_warmup = True
+        instance._emitted_alert_keys.update(tuple(k) for k in data.get("emitted_alert_keys", []))
 
         # 恢复已发提示 key（保留原始 pulse_id，闭环去重幂等）
         for al in instance.alerts_log:
@@ -1675,13 +1840,24 @@ def save_hot_pool_state_async(
     """在独立后台单 Worker 线程执行原子写盘，绝不阻塞主循环，并具备异常反馈机制。"""
     global _last_save_future
     try:
-        if _last_save_future is not None and _last_save_future.done():
+        if _last_save_future is not None and _last_save_future.done() and not _last_save_future.cancelled():
             exc = _last_save_future.exception()
             if exc:
                 logger.warning("[HotPool] 上次后台写盘异常: %s", exc)
+        elif _last_save_future is not None:
+            _last_save_future.cancel()  # 仅合并尚未开始的旧快照；正在写入者不被中断。
         # 主线程获取深解耦快照字典
         snapshot_dict = state.to_dict()
         _last_save_future = _hot_pool_writer_executor.submit(_do_save_hot_pool_state, snapshot_dict, log_dir, ramdisk_dir)
+        def report_save(future):
+            if future.cancelled():
+                return
+            try:
+                if not future.result():
+                    logger.warning("[HotPool] 后台快照未持久化，等待下一次重试")
+            except Exception:
+                logger.exception("[HotPool] 后台快照写入失败")
+        _last_save_future.add_done_callback(report_save)
     except Exception as exc:
         logger.debug("[HotPool] save_hot_pool_state_async dispatch failed: %s", exc)
 
@@ -1709,174 +1885,126 @@ def save_hot_pool_state(
     return _write_hot_pool_payload(day, payload, log_dir, ramdisk_dir)
 
 
+_test_state_dir: Optional[str] = None
+_pytest_state_root: Optional[str] = None
+
+
 def _is_running_pytest() -> bool:
-    return "PYTEST_CURRENT_TEST" in os.environ
+    import sys
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
 
 
-def _write_hot_pool_payload(
-    day: str,
-    payload: str,
-    log_dir: Optional[str] = None,
-    ramdisk_dir: Optional[str] = None,
-) -> bool:
+def hot_pool_state_dir(log_dir: Optional[str] = None, ramdisk_dir: Optional[str] = None) -> Optional[str]:
+    """唯一权威目录；测试的所有显式入口只能落在临时沙箱。"""
+    global _test_state_dir
+    if _is_running_pytest():
+        allowed = [os.path.abspath(tempfile.gettempdir()), os.path.realpath(tempfile.gettempdir())]
+        if _pytest_state_root:
+            allowed.extend([os.path.abspath(_pytest_state_root), os.path.realpath(_pytest_state_root)])
+        for path in (log_dir, ramdisk_dir):
+            if path:
+                if os.path.splitdrive(os.path.abspath(path))[0].casefold() == "g:":
+                    logger.warning("[HotPool] 拒绝测试访问生产 G 盘: %s", path)
+                    return None
+                def within_allowed(resolved):
+                    for root in allowed:
+                        try:
+                            if os.path.commonpath([resolved, root]).casefold() == root.casefold():
+                                return True
+                        except ValueError:
+                            continue  # Windows 不同盘符不共享 commonpath。
+                    return False
+                safe = within_allowed(os.path.abspath(path))
+                if safe:
+                    safe = within_allowed(os.path.realpath(path))
+                if not safe:
+                    logger.warning("[HotPool] 拒绝测试访问非沙箱目录: %s", path)
+                    return None
+        if not log_dir and not ramdisk_dir:
+            if _test_state_dir is None:
+                _test_state_dir = tempfile.mkdtemp(prefix="ats_hot_pool_", dir=_pytest_state_root)
+            return _test_state_dir
+    return os.path.abspath(log_dir or ramdisk_dir or os.path.join(_app_root(), "logs", "fusion_shadow"))
 
-    dirs = []
-    # 明确指定的 log_dir 具有最高物理优先级
-    if log_dir and log_dir not in dirs:
-        dirs.append(log_dir)
 
-    # 单元测试运行时严格禁止默认污染宿主物理盘 G:\fusion_shadow
-    if not _is_running_pytest():
-        if ramdisk_dir and os.path.exists(ramdisk_dir) and ramdisk_dir not in dirs:
-            dirs.append(ramdisk_dir)
-        elif os.path.exists(r"G:\fusion_shadow") and r"G:\fusion_shadow" not in dirs:
-            dirs.append(r"G:\fusion_shadow")
-    else:
-        if ramdisk_dir and os.path.exists(ramdisk_dir) and ramdisk_dir not in dirs:
-            dirs.append(ramdisk_dir)
-    if not dirs:
-        dirs.append(os.path.join(_app_root(), "logs", "fusion_shadow"))
-
-    success = False
-    for target_dir in dirs:
-        try:
-            os.makedirs(target_dir, exist_ok=True)
-            final_path = os.path.join(target_dir, f"hot_pool_{day}.json")
-            tmp_path = os.path.join(target_dir, f"hot_pool_{day}.json.tmp_{int(time.time()*1000)}")
-
-            with open(tmp_path, "w", encoding="utf-8") as f:
+def _write_hot_pool_payload(day: str, payload: str, log_dir: Optional[str] = None, ramdisk_dir: Optional[str] = None) -> bool:
+    target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
+    if target_dir is None:
+        return False
+    tmp_path = None
+    try:
+        data = json.loads(payload)
+        data["environment"] = "test" if _is_running_pytest() else "production"
+        data["schema_version"] = 2
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        os.makedirs(target_dir, exist_ok=True)
+        final_path = os.path.join(target_dir, f"hot_pool_{day}.json")
+        if not _HAS_PERSIST_LOCK:
+            logger.error("[HotPool] 缺少持久化锁，拒绝非原子降级写入")
+            return False
+        with directory_write_lock(target_dir):
+            if os.path.exists(final_path):
+                try:
+                    with open(final_path, "r", encoding="utf-8") as f:
+                        previous = json.load(f)
+                    if _finite(previous.get("last_valid_ts")) > _finite(data.get("last_valid_ts")):
+                        return False
+                except (OSError, ValueError):
+                    logger.warning("[HotPool] 将以完整快照替换损坏状态: %s", final_path)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target_dir,
+                                             prefix=f"hot_pool_{day}.", suffix=".tmp", delete=False) as f:
+                tmp_path = f.name
                 f.write(payload)
-
-            if _HAS_PERSIST_LOCK:
-                with directory_write_lock(target_dir):
-                    replace_with_retry(tmp_path, final_path)
-            else:
-                if os.path.exists(final_path):
-                    try:
-                        os.remove(final_path)
-                    except Exception:
-                        pass
-                os.replace(tmp_path, final_path)
-            success = True
-        except Exception as exc:
-            logger.warning("[HotPool] 保存状态失败 %s: %s", target_dir, exc)
-
-    return success
-
-
-def load_hot_pool_state(
-    day: str,
-    log_dir: Optional[str] = None,
-    ramdisk_dir: Optional[str] = None,
-) -> Optional[HotPoolState]:
-    """加载指定交易日的热榜状态。"""
-    dirs = []
-    # 明确指定的 log_dir 具有最高物理优先级
-    if log_dir and os.path.exists(log_dir) and log_dir not in dirs:
-        dirs.append(log_dir)
-
-    # 单元测试运行时严格禁止读取宿主物理盘 G:\fusion_shadow
-    if not _is_running_pytest():
-        if ramdisk_dir and os.path.exists(ramdisk_dir) and ramdisk_dir not in dirs:
-            dirs.append(ramdisk_dir)
-        elif os.path.exists(r"G:\fusion_shadow") and r"G:\fusion_shadow" not in dirs:
-            dirs.append(r"G:\fusion_shadow")
-    else:
-        if ramdisk_dir and os.path.exists(ramdisk_dir) and ramdisk_dir not in dirs:
-            dirs.append(ramdisk_dir)
-
-    try:
-        from ats.ui.fusion_ladder_dialog import _shadow_dir_candidates
-        for cd in _shadow_dir_candidates():
-            if _is_running_pytest() and ("g:" in str(cd).lower() or ("fusion_shadow" in str(cd).lower() and "temp" not in str(cd).lower())):
-                continue
-            if cd and os.path.exists(cd) and cd not in dirs:
-                dirs.append(cd)
-    except Exception:
-        pass
-
-    fallback_dir = os.path.join(_app_root(), "logs", "fusion_shadow")
-    if os.path.exists(fallback_dir) and fallback_dir not in dirs:
-        dirs.append(fallback_dir)
-
-    for target_dir in dirs:
-        p = os.path.join(target_dir, f"hot_pool_{day}.json")
-        if os.path.exists(p):
+                f.flush()
+                os.fsync(f.fileno())
+            replace_with_retry(tmp_path, final_path)
+            tmp_path = None
+        return True
+    except Exception as exc:
+        logger.warning("[HotPool] 保存状态失败 %s: %s", target_dir, exc)
+        return False
+    finally:
+        if tmp_path is not None:
             try:
-                with open(p, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                # 防污染自愈校验：如果位于全局目录 (非测试沙箱) 且包含测试用例残留，则跳过并回退
-                if not _is_running_pytest() and "temp" not in str(target_dir).lower():
-                    cands = data.get("candidates", {})
-                    if len(cands) <= 1 and cands:
-                        first_cand = next(iter(cands.values()), {})
-                        if first_cand.get("reason") in ("test", "__test_mock__"):
-                            logger.warning("[HotPool] 自动跳过含有测试残留标记的脏数据文件: %s", p)
-                            continue
-                return HotPoolState.from_dict(data)
-            except Exception as exc:
-                logger.warning("[HotPool] 读取状态异常 %s: %s", p, exc)
-    return None
+                os.unlink(tmp_path)
+            except OSError:
+                logger.warning("[HotPool] 临时快照清理失败: %s", tmp_path)
 
 
-def load_previous_day_carry_states(
-    current_day: str,
-    log_dir: Optional[str] = None,
-    ramdisk_dir: Optional[str] = None,
-) -> Dict[str, StockSeatState]:
-    """开盘自动寻找上一有效交易日的 hot_pool 档案，提取昨日收盘处于在席状态的标的。"""
-    dirs = []
-    # 明确指定的 log_dir 具有最高物理优先级
-    if log_dir and os.path.exists(log_dir) and log_dir not in dirs:
-        dirs.append(log_dir)
-
-    # 单元测试运行时严格禁止读取宿主物理盘 G:\fusion_shadow
-    if not _is_running_pytest():
-        if ramdisk_dir and os.path.exists(ramdisk_dir) and ramdisk_dir not in dirs:
-            dirs.append(ramdisk_dir)
-        elif os.path.exists(r"G:\fusion_shadow") and r"G:\fusion_shadow" not in dirs:
-            dirs.append(r"G:\fusion_shadow")
-    else:
-        if ramdisk_dir and os.path.exists(ramdisk_dir) and ramdisk_dir not in dirs:
-            dirs.append(ramdisk_dir)
-
+def load_hot_pool_state(day: str, log_dir: Optional[str] = None, ramdisk_dir: Optional[str] = None) -> Optional[HotPoolState]:
+    target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
+    if target_dir is None:
+        return None
+    p = os.path.join(target_dir, f"hot_pool_{day}.json")
+    if not os.path.exists(p):
+        return None
     try:
-        from ats.ui.fusion_ladder_dialog import _shadow_dir_candidates
-        for cd in _shadow_dir_candidates():
-            if _is_running_pytest() and ("g:" in str(cd).lower() or ("fusion_shadow" in str(cd).lower() and "temp" not in str(cd).lower())):
-                continue
-            if cd and os.path.exists(cd) and cd not in dirs:
-                dirs.append(cd)
-    except Exception:
-        pass
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("current_trade_date") != day:
+            raise ValueError("snapshot trade_date mismatch")
+        if not _is_running_pytest() and data.get("environment") == "test":
+            raise ValueError("test snapshot in production directory")
+        for collection in ("candidates", "seats"):
+            for code, item in (data.get(collection) or {}).items():
+                if not (str(code).isdigit() and len(str(code)) == 6 and item.get("trade_date") == day):
+                    raise ValueError("invalid snapshot code/trade_date")
+        return HotPoolState.from_dict(data)
+    except Exception as exc:
+        logger.warning("[HotPool] 读取状态异常 %s: %s", p, exc)
+        return None
 
-    fallback_dir = os.path.join(_app_root(), "logs", "fusion_shadow")
-    if os.path.exists(fallback_dir) and fallback_dir not in dirs:
-        dirs.append(fallback_dir)
 
-    all_files = []
-    for d in dirs:
-        if os.path.exists(d):
-            all_files.extend(glob.glob(os.path.join(d, "hot_pool_*.json")))
-
-    prev_days = []
-    for f in all_files:
-        base = os.path.basename(f)
-        # hot_pool_2026-11-04.json
-        parts = base.replace("hot_pool_", "").replace(".json", "")
-        if parts < current_day:
-            prev_days.append(parts)
-
-    if not prev_days:
+def load_previous_day_carry_states(current_day: str, log_dir: Optional[str] = None, ramdisk_dir: Optional[str] = None) -> Dict[str, StockSeatState]:
+    target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
+    if target_dir is None:
         return {}
-
-    latest_prev_day = sorted(set(prev_days))[-1]
-    prev_state = load_hot_pool_state(latest_prev_day, log_dir, ramdisk_dir)
-    if not prev_state:
-        return {}
-
-    carry = {}
-    for code, st in prev_state.seats.items():
-        if st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER"):
-            carry[code] = st
-    return carry
+    days = sorted({os.path.basename(p)[9:-5]
+                   for p in glob.glob(os.path.join(target_dir, "hot_pool_????-??-??.json"))
+                   if os.path.basename(p)[9:-5] < current_day}, reverse=True)
+    for day in days:
+        previous = load_hot_pool_state(day, log_dir, ramdisk_dir)
+        if previous is not None:
+            return {code: st for code, st in previous.seats.items()
+                    if st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")}
+    return {}

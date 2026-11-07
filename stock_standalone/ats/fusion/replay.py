@@ -109,12 +109,8 @@ from math import isfinite as _isfinite, isnan as _isnan  # noqa: E402
 # 数据加载
 # ---------------------------------------------------------------------------
 def _app_root() -> str:
-    try:
-        from sys_utils import get_app_root  # type: ignore
-
-        return get_app_root()
-    except Exception:
-        return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from sys_utils import get_app_root
+    return get_app_root()
 
 
 def default_cache_path() -> str:
@@ -285,6 +281,58 @@ def cross_section_cuts(
 # ---------------------------------------------------------------------------
 # 回放主体
 # ---------------------------------------------------------------------------
+def hot_pool_validation(events, seats, baseline_records, codes, clock, prices, false_kill_mfe_pct=3.0, valid_bars=None):
+    """只比较独立原梯度 L2+；误杀定义为淘汰后至收盘 MFE 达到阈值。"""
+    baseline = {}
+    for row in baseline_records:
+        if row.get("tier", 0) >= 2 and not row.get("veto_reason"):
+            code = row["code"]
+            baseline[code] = min(baseline.get(code, float("inf")), row["ts"])
+    leads = []
+    unmatched = []
+    for code, seat in seats.items():
+        observed = seat.get("first_observed_ts_today", 0.0)
+        if observed <= 0:
+            continue
+        if code in baseline:
+            leads.append(dict(code=code, observed_ts=observed, baseline_ts=baseline[code],
+                              lead_seconds=baseline[code] - observed))
+        else:
+            unmatched.append(code)
+    row_of = {code: i for i, code in enumerate(codes)}
+    evictions = []
+    transitions = {}
+    for event in events:
+        key = event.get("to_seat", event.get("type", "unknown"))
+        transitions[key] = transitions.get(key, 0) + 1
+        if event.get("type") != "SEAT_EVICTION":
+            continue
+        idx = row_of.get(event["code"])
+        px = float(event.get("price") or 0)
+        future = np.asarray(clock) > event["ts"]
+        if idx is not None and valid_bars is not None:
+            future &= valid_bars[idx]
+        if idx is None or px <= 0 or not future.any():
+            evictions.append(dict(code=event["code"], ts=event["ts"], mfe_pct=None, mae_pct=None))
+            continue
+        high = np.asarray(prices["high"][idx])[future]
+        low = np.asarray(prices["low"][idx])[future]
+        high = high[np.isfinite(high) & (high > 0)]
+        low = low[np.isfinite(low) & (low > 0)]
+        mfe = (float(high.max()) / px - 1) * 100 if len(high) else None
+        mae = (float(low.min()) / px - 1) * 100 if len(low) else None
+        evictions.append(dict(code=event["code"], ts=event["ts"], mfe_pct=mfe, mae_pct=mae))
+    measured = [e for e in evictions if e["mfe_pct"] is not None and e["mae_pct"] is not None]
+    return dict(baseline="independent_gradient_L2+", lead_samples=leads,
+                matched_count=len(leads), unmatched_codes=unmatched,
+                lead_seconds_median=float(np.median([s["lead_seconds"] for s in leads])) if leads else None,
+                transition_counts=transitions, evictions=evictions,
+                eviction_measured_count=len(measured), eviction_unmeasured_count=len(evictions) - len(measured),
+                false_kill_mfe_threshold_pct=false_kill_mfe_pct,
+                false_kill_rate=sum(e["mfe_pct"] >= false_kill_mfe_pct for e in measured) / len(measured) if measured else None,
+                evaluation_horizon="strictly_after_eviction_until_close")
+
+
 class DayReplay:
     """把一个交易日的 3 分钟线重放成融合决策流。"""
 
@@ -653,9 +701,10 @@ class DayReplay:
         hot_pool: Optional[Any] = None
         _use_hot_pool = enable_hot_pool if enable_hot_pool is not None else self.cfg.enable_hot_pool
         if _use_hot_pool:
-            from ats.fusion.hot_pool import HotPoolState, HotPoolProvisionalConfig
-            hp_cfg = self.cfg.hot_pool_config or HotPoolProvisionalConfig()
+            from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig
+            hp_cfg = self.cfg.hot_pool_config or HotPoolCalibratedConfig()
             hot_pool = HotPoolState(config=hp_cfg)
+            hot_pool.notifications_enabled = False
             hot_pool.seed_from_daily_context(
                 trade_date=day,
                 all_codes=codes,
@@ -668,10 +717,6 @@ class DayReplay:
                     carried_states=hot_pool_carry_states,
                     carry_ts=float(clock[0]) if len(clock) else 0.0,
                 )
-            for s_cd in hot_pool.candidates:
-                if s_cd in row_of:
-                    candidate_mask[row_of[s_cd]] = True
-                    candidate_activation.setdefault(s_cd, float(clock[0]))
         self.last_hot_pool = hot_pool
 
         launch_idx = np.full(n_code, -1, dtype="int64")
@@ -778,7 +823,10 @@ class DayReplay:
                             },
                         }
                 # 实盘与回放严格对齐：全市场涨幅中位数 (median)
-                cur_mkt_pct = float(np.median(pct[v])) if v.any() else 0.0
+                cur_mkt_pct = float(np.median(pct[v])) if v.sum() >= hot_pool.config.min_valid_members else None
+                hot_pool.market_evidence = dict(freshness="same_day" if cur_mkt_pct is not None else "unavailable",
+                                                source="replay_bar", trade_date=day,
+                                                sample_count=int(v.sum()), market_pct=cur_mkt_pct)
                 hot_pool.step_frame(
                     trade_date=day,
                     event_ts=float(clock[t]),
@@ -788,10 +836,6 @@ class DayReplay:
                     market_pct=cur_mkt_pct,
                     source="replay_bar",
                 )
-                for act_cd in hot_pool.candidates:
-                    if act_cd in row_of and not candidate_mask[row_of[act_cd]]:
-                        candidate_mask[row_of[act_cd]] = True
-                        candidate_activation.setdefault(act_cd, float(clock[t]))
 
             if t % max(1, self.cfg.step) != 0:
                 continue
@@ -1780,6 +1824,9 @@ class DayReplay:
         hp_candidates = {c: ca.to_dict() for c, ca in hot_pool.candidates.items()} if hot_pool is not None else {}
         meta["hot_pool_alerts"] = hp_alerts
         meta["hot_pool_pulses"] = {k: p.to_dict() for k, p in hot_pool.sector_engine.pulses.items()} if hot_pool is not None else {}
+        if hot_pool is not None:
+            meta["hot_pool_validation"] = hot_pool_validation(
+                hp_events, hp_seats, records, codes, clock, mat, valid_bars=new_bar)
         return ReplayResult(
             day=day, records=records, regime_series=regime_series,
             tier_stats=stats, meta=meta, orders=orders, trades=trades, trade_stats=trade_stats,

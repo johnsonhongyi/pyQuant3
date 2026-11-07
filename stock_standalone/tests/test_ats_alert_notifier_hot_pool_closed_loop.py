@@ -139,7 +139,7 @@ def test_capacity_exceeded_eviction_no_alert_spam():
     assert any(e.get("to_seat") == "EVICTED" for e in hp.events_log)
 
 
-def test_ssot_memory_first_ladder_refresh(qapp):
+def test_ssot_memory_first_ladder_refresh(qapp, hot_pool_refresh):
     """验证测试 4：SSOT 内存优先架构，前台 refresh_hot_pool 优先直连 FusionShadow 活跃内存实例。"""
     from ats.ui.fusion_ladder_dialog import FusionLadderDialog
     
@@ -155,13 +155,14 @@ def test_ssot_memory_first_ladder_refresh(qapp):
     # 2. 实例化 FusionLadderDialog 并触发刷新
     dlg = FusionLadderDialog()
     dlg.cmb_day.setCurrentText("2026-11-05")
-    dlg.refresh_hot_pool()
+    hot_pool_refresh(dlg)
     
     # 断言：前台表格必须从内存实例中读取到 600137，绝不会因为磁盘无文件而显示暂无记录！
     found_codes = [dlg.tbl_hot_pool.item(r, 1).text().strip() for r in range(dlg.tbl_hot_pool.rowCount()) if dlg.tbl_hot_pool.item(r, 1)]
     assert "600137" in found_codes, f"前台表格未能从活跃内存实例中读取到标的，表格内容: {found_codes}"
     # 清理单例引用，避免污染后续测试
     FusionShadow._ACTIVE_INSTANCE = None
+    dlg.close()
 
 
 def test_toast_click_direct_locate_fusion_ladder(qapp, monkeypatch):

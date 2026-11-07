@@ -1157,7 +1157,7 @@ def _shadow_dir_candidates() -> List[str]:
     """所有可能存放影子日志的目录，按"当前运行根优先"排序。
 
     为什么需要多根：换构建/换部署目录后 app_root 会变，当日流水还留在旧目录，
-    旧实现只读当前根 → 新版本一启动就是白板。读取时多根取最新，写入仍只写当前根。
+    只接受显式配置根和 get_app_root，避免工作目录或解包目录混入持久化入口。
     """
     selected_root = str(load_config_node("fusion_trade_center_root", "") or "").strip()
     if selected_root:
@@ -1170,19 +1170,6 @@ def _shadow_dir_candidates() -> List[str]:
         from sys_utils import get_app_root  # type: ignore
 
         roots.append(get_app_root())
-    except Exception:
-        pass
-    roots.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    try:
-        import sys as _sys
-
-        exe_dir = os.path.dirname(os.path.abspath(_sys.executable or ""))
-        if exe_dir:
-            roots.append(exe_dir)
-    except Exception:
-        pass
-    try:
-        roots.append(os.getcwd())
     except Exception:
         pass
 
@@ -1280,12 +1267,8 @@ def _resolve_shadow_file(day: str) -> Tuple[Optional[str], str]:
 def _shadow_storage_paths(day: str = "") -> Tuple[str, Optional[str]]:
     """返回 (本地主落盘路径, Ramdisk高速快照路径) 双通道元组"""
     d_str = day or today_str()
-    try:
-        from sys_utils import get_app_root  # type: ignore
-
-        root = get_app_root()
-    except Exception:
-        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from sys_utils import get_app_root
+    root = get_app_root()
     primary_path = os.path.join(root, "logs", "fusion_shadow", "{}.jsonl".format(d_str))
 
     ramdisk_dir = _detect_ramdisk_dir()
@@ -1832,14 +1815,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
             root = str(load_config_node("fusion_trade_center_root", "") or "").strip()
         if root:
             return os.path.join(root, "logs", "fusion_shadow")
-        cands = _shadow_dir_candidates()
-        if cands:
-            return cands[0]
-        try:
-            from sys_utils import get_app_root
-            return os.path.join(get_app_root(), "logs", "fusion_shadow")
-        except Exception:
-            return os.path.join(os.getcwd(), "logs", "fusion_shadow")
+        from sys_utils import get_app_root
+        return os.path.join(get_app_root(), "logs", "fusion_shadow")
 
     def __init__(self, parent=None):
         # [🚀 独立顶层解耦] 必须传 None，彻底切断 Win32 HWND Owner 从属关系，成为系统级独立窗口
@@ -1945,6 +1922,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
         # 梯度热榜（Tab 1）专属 5 秒高频巡检定时器，保障实时盯盘体验
         self._hot_pool_timer = QTimer(self)
+        self._hot_pool_notification_started_ts = time.time()
         self._hot_pool_timer.timeout.connect(self._refresh_hot_pool_if_visible)
         self._hot_pool_timer.start(5000)
 
@@ -3658,6 +3636,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._is_closing = False
+        if hasattr(self, "_hot_pool_timer") and not self._hot_pool_timer.isActive():
+            self._hot_pool_timer.start(5000)
         if getattr(self, "_live_render_suspended", False):
             self._live_render_suspended = False
             QTimer.singleShot(0, lambda: self._queue_shadow_refresh(self.tabs.currentIndex()))
@@ -3821,33 +3802,26 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def refresh_hot_pool(self) -> None:
         """刷新梯度热榜表格与统计信息。"""
         try:
-            from ats.fusion.hot_pool import load_hot_pool_state
+            from ats.fusion.hot_pool import load_hot_pool_state, translate_reason_to_cn, TRANSITION_CN
             day = self.cmb_day.currentText().strip() or today_str()
             log_dir = getattr(self, "log_dir", "")
 
-            # 🛡️ SSOT 内存优先架构：实盘运行中优先直连当前进程活跃的 FusionShadow.hot_pool 实例，保证前台与后台 100% 实时同源对齐
-            hp_state = None
-            try:
-                from ats.fusion.shadow import FusionShadow
-                shadow_inst = FusionShadow.get_active_instance()
-                if shadow_inst is not None and getattr(shadow_inst, "hot_pool", None) is not None:
-                    mem_hp = shadow_inst.hot_pool
-                    if mem_hp.seats and (not day or mem_hp.current_trade_date == day or not mem_hp.current_trade_date):
-                        hp_state = mem_hp
-            except Exception:
-                pass
-
-            # 离线分析或历史日期回退读取磁盘持久化切片
-            if hp_state is None:
-                hp_state = load_hot_pool_state(day, log_dir)
+            # 快照由后台线程读取；UI 只消费已完成的内存结果。
+            cached = getattr(self, "_hot_pool_loaded_snapshot", None)
+            if cached is None or cached[:2] != (day, log_dir):
+                self._start_hot_pool_poll(day)
+                return
+            hp_state, used_in_process_ssot = cached[2:]
             if hp_state is None and getattr(self, "_last_replay_res", None) is not None:
                 res = self._last_replay_res
-                if getattr(res, "hot_pool_seats", None):
-                    from ats.fusion.hot_pool import HotPoolState, StockSeatState, SectorPulse
+                if getattr(res, "day", "") == day and getattr(res, "hot_pool_seats", None):
+                    from ats.fusion.hot_pool import HotPoolState, StockSeatState, SectorPulse, CandidateActivation
                     hp_state = HotPoolState()
                     hp_state.current_trade_date = day
                     for c, st_d in res.hot_pool_seats.items():
                         hp_state.seats[c] = StockSeatState.from_dict(st_d)
+                    for c, ca_d in getattr(res, "hot_pool_candidates", {}).items():
+                        hp_state.candidates[c] = CandidateActivation.from_dict(ca_d)
                     if getattr(res, "meta", {}).get("hot_pool_pulses"):
                         for pk, pd_val in res.meta["hot_pool_pulses"].items():
                             hp_state.sector_engine.pulses[pk] = SectorPulse.from_dict(pd_val)
@@ -3913,31 +3887,75 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 "BOTTOM_WATCH": "🌱 底部潜伏",
                 "EVICTED": "📉 降级/淘汰",
             }
+            CONFIRM_DISPLAY = {
+                "SECTOR_CONFIRMED": "✅ 已确认",
+                "CONFIRMED": "✅ 已确认",
+                "PENDING_SECTOR": "⏳ 待板块确认",
+                "DECAY_WATCH": "⚠️ 脉冲衰减",
+                "UNCONFIRMED": "⏳ 待确认",
+            }
+            SOURCE_DISPLAY = {
+                "premarket_seed": "盘前种子",
+                "intraday_sector_pulse": "脉冲激活",
+                "cross_day_carry": "跨日继承",
+                "delayed_budget_activation": "预算延迟激活",
+                "seed": "盘前种子",
+                "pulse_activate": "脉冲激活",
+                "carry": "跨日继承",
+            }
 
             for row_idx, st in enumerate(target_seats):
                 s_disp = SEAT_DISPLAY.get(st.seat, st.seat)
+                stale_quote = st.evidence.get("freshness") in ("stale", "awaiting_quote", "warming_up")
+                if stale_quote:
+                    s_disp += "（待更新）"
                 nm = name_of(st.code)
                 pulse = hp_state.sector_engine.pulses.get(st.primary_sector)
                 sec_disp = pulse.sector_name if pulse else (st.primary_sector.split(":", 1)[-1] if ":" in st.primary_sector else st.primary_sector)
 
+                obs_today = float(getattr(st, "first_observed_ts_today", 0.0) or 0.0)
+                obs_any = float(getattr(st, "first_observed_ts", 0.0) or 0.0)
+                cand = hp_state.candidates.get(st.code) if hp_state and hp_state.candidates else None
+                source_raw = cand.source if cand else "seed"
+
                 lead_sec_str = "--"
-                if pulse and pulse.first_pulse_ts > 0 and st.first_observed_ts > 0:
-                    diff_s = int(st.first_observed_ts - pulse.first_pulse_ts)
-                    if diff_s <= 0:
-                        lead_sec_str = f"率先+{abs(diff_s)}s"
-                    else:
-                        lead_sec_str = f"跟风+{diff_s}s"
+                if pulse and pulse.first_pulse_ts > 0:
+                    if obs_today > 0:
+                        diff_s = int(obs_today - pulse.first_pulse_ts)
+                        if abs(diff_s) > 28800 or (source_raw in ("carry", "cross_day_carry") and diff_s < -3600):
+                            lead_sec_str = "跨日先手"
+                        elif diff_s <= 0:
+                            lead_sec_str = f"率先+{abs(diff_s)}s"
+                        else:
+                            lead_sec_str = f"跟风+{diff_s}s"
+                    elif obs_any > 0:
+                        if source_raw in ("carry", "cross_day_carry") or (pulse.first_pulse_ts - obs_any) > 28800:
+                            lead_sec_str = "跨日先手"
+                        else:
+                            diff_s = int(obs_any - pulse.first_pulse_ts)
+                            if diff_s <= 0:
+                                lead_sec_str = f"率先+{abs(diff_s)}s"
+                            else:
+                                lead_sec_str = f"跟风+{diff_s}s"
+
+                confirm_disp = CONFIRM_DISPLAY.get(st.sector_confirm_state, st.sector_confirm_state)
+                source_str = SOURCE_DISPLAY.get(source_raw, source_raw)
+
+                if st.eviction_reason:
+                    reason_disp = translate_reason_to_cn(st.eviction_reason)
+                else:
+                    reason_disp = "观察中" if st.seat != "EVICTED" else "破位淘汰"
 
                 t_obs = time.strftime("%H:%M:%S", time.localtime(st.first_observed_ts)) if st.first_observed_ts > 0 else "--:--:--"
                 t_alr = time.strftime("%H:%M:%S", time.localtime(st.first_alert_ts)) if st.first_alert_ts > 0 else "--:--:--"
-                cand = hp_state.candidates.get(st.code)
-                source_str = cand.source if cand else "seed"
 
                 cur_px = getattr(st, "price", 0.0) or st.peak_price
                 cur_pct = getattr(st, "pct", 0.0)
                 # 10V 状态显式区分当前是否仍在线上 (线上 vs 失守/水下)
                 is_above = getattr(st, "is_above_10v", False)
-                if is_above:
+                if st.ref_10v <= 0:
+                    v10_disp = "基准不可用"
+                elif is_above:
                     v10_disp = "线上"
                 elif st.first_10v_reclaim_ts > 0:
                     v10_disp = "失守(线下)"
@@ -3945,12 +3963,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     v10_disp = "水下"
 
                 vals = [
-                    s_disp, st.code, nm, st.sector_confirm_state, sec_disp,
+                    s_disp, st.code, nm, confirm_disp, sec_disp,
                     st.watch_score, lead_sec_str, cur_px, f"{cur_pct:+.2f}%",
                     f"{st.alpha_vs_sector:+.2f}%", v10_disp,
                     "稳固" if st.sustained_bars > 0 else "失守", t_obs, t_alr, source_str,
-                    st.sustained_bars, f"{st.max_drawdown_pct:.1f}%", st.eviction_reason or ("观察中" if st.seat != "EVICTED" else "破位淘汰")
+                    st.sustained_bars, f"{st.max_drawdown_pct:.1f}%", reason_disp
                 ]
+                if stale_quote:
+                    for col in (5, 7, 8, 9, 10, 11):
+                        vals[col] = "--"
 
                 for col_idx, val in enumerate(vals):
                     item = FusionSortItem(str(val))
@@ -3970,18 +3991,112 @@ class FusionLadderDialog(QWidget, WindowMixin):
             self.tbl_hot_pool.setSortingEnabled(True)
             self.lbl_status.setText(f"状态: 热榜已刷新 ({len(target_seats)}只在席)")
 
-            # 前台仅维护增量告警标记，通知已由后台 HotPoolState._emit_alert 权威即时单次发出，杜绝重复播报
-            seen_keys = getattr(self, "_seen_hot_pool_alert_keys", None)
-            if seen_keys is None:
-                seen_keys = self._seen_hot_pool_alert_keys = set()
-
-            if hp_state and hp_state.alerts_log:
-                for alr in hp_state.alerts_log:
-                    a_key = (alr.get("trade_date"), alr.get("code"), alr.get("transition"), alr.get("pulse_id"))
-                    seen_keys.add(a_key)
-            self._hot_pool_initialized = True
+            self._consume_hot_pool_alerts(hp_state, used_in_process_ssot, day)
         except Exception as exc:
             logger.warning("[UI] refresh_hot_pool 异常: %s", exc)
+
+    def _consume_hot_pool_alerts(self, hp_state, used_in_process_ssot, day):
+        """主线程投递；失败不确认，后台轮询与当前页签、显示状态无关。"""
+        from ats.fusion.hot_pool import translate_reason_to_cn, TRANSITION_CN
+        import sys
+        if hp_state is None or day != today_str():
+            return
+        seen = getattr(self, "_seen_hot_pool_alert_keys", None)
+        if seen is None:
+            seen = self._seen_hot_pool_alert_keys = set()
+        started = getattr(self, "_hot_pool_notification_started_ts", time.time())
+        initialized = getattr(self, "_hot_pool_initialized", False)
+        for alr in hp_state.alerts_log:
+            key = (alr.get("trade_date"), alr.get("code"), alr.get("transition"), alr.get("pulse_id"))
+            if key in seen:
+                continue
+            if alr.get("trade_date") != day:
+                continue
+            reason = str(alr.get("reason", ""))
+            ts = float(alr.get("ts") or 0)
+            if ((used_in_process_ssot and alr.get("notification_delivered", True))
+                    or alr.get("notification_suppressed") or (not initialized and ts < started)
+                    or (alr.get("transition") == "EVICTED" and "capacity_exceeded" in reason)):
+                seen.add(key)
+                continue
+            if ts <= 0 or ts > time.time() + 60:
+                continue
+            if (os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not getattr(self, "_enable_cross_process_toast", False):
+                continue
+            try:
+                from ats.alert_notifier import get_alert_notifier
+                notifier = get_alert_notifier()
+                if notifier is None:
+                    continue
+                code = str(alr.get("code", "")).strip()
+                name = alr.get("name") or name_of(code)
+                text = alr.get("alert_reason") or "【梯度热榜】{} {}：{}".format(
+                    name, TRANSITION_CN.get(alr.get("transition"), alr.get("transition", "")),
+                    translate_reason_to_cn(reason))
+                result = notifier.notify_special_signal(code=code, name=name, reason=text,
+                    score=float(alr.get("watch_score") or 0), is_force=True,
+                    source="梯度热榜", alert_only=True)
+                if result is not False:
+                    seen.add(key)
+            except Exception:
+                logger.warning("[UI] 热榜告警投递失败，将重试: %s", key, exc_info=True)
+        self._hot_pool_initialized = True
+
+    def _start_hot_pool_poll(self, day=None):
+        if getattr(self, "_is_closing", False):
+            return
+        day = day or today_str()
+        log_dir = self.log_dir
+        current = getattr(self, "_hot_pool_poll_thread", None)
+        if current is not None and current.is_alive():
+            self._hot_pool_poll_pending = (day, log_dir)
+            return
+        if current is not None:
+            self._finish_hot_pool_poll()
+        self._hot_pool_poll_pending = None
+        result = {}
+        def read_snapshot():
+            try:
+                from ats.fusion.hot_pool import HotPoolState, load_hot_pool_state
+                from ats.fusion.shadow import FusionShadow
+                shadow = FusionShadow.get_active_instance()
+                state = getattr(shadow, "hot_pool", None)
+                same_process = state is not None and state.current_trade_date == day
+                snapshot = HotPoolState.from_dict(state.to_dict()) if same_process else load_hot_pool_state(day, log_dir)
+                result["snapshot"] = (day, log_dir, snapshot, same_process)
+            except Exception as exc:
+                result["error"] = str(exc)
+        if not hasattr(self, "_hot_pool_result_timer"):
+            self._hot_pool_result_timer = QTimer(self)
+            self._hot_pool_result_timer.setInterval(100)
+            self._hot_pool_result_timer.timeout.connect(self._finish_hot_pool_poll)
+        self._hot_pool_poll_result = result
+        self._hot_pool_poll_thread = threading.Thread(target=read_snapshot, name="HotPoolPoll", daemon=True)
+        self._hot_pool_poll_thread.start()
+        self._hot_pool_result_timer.start()
+
+    def _finish_hot_pool_poll(self):
+        thread = getattr(self, "_hot_pool_poll_thread", None)
+        if thread is None or thread.is_alive():
+            return
+        self._hot_pool_result_timer.stop()
+        self._hot_pool_poll_thread = None
+        if getattr(self, "_is_closing", False):
+            return
+        result = self._hot_pool_poll_result
+        if "error" in result:
+            logger.warning("[UI] 热榜后台读取失败: %s", result["error"])
+            return
+        day, log_dir, state, same_process = result["snapshot"]
+        self._hot_pool_loaded_snapshot = (day, log_dir, state, same_process)
+        self._consume_hot_pool_alerts(state, same_process, day)
+        if (self.isVisible() and not self.isMinimized() and not getattr(self, "is_hidden_state", False)
+                and self.tabs.currentIndex() == 1 and self.cmb_day.currentText().strip() == day):
+            self.refresh_hot_pool()
+        pending = getattr(self, "_hot_pool_poll_pending", None)
+        self._hot_pool_poll_pending = None
+        if pending is not None and pending != (day, log_dir):
+            QTimer.singleShot(0, lambda: self._start_hot_pool_poll(pending[0]))
 
     def locate_stock_in_table(self, code: str, auto_popup: bool = True, reason: str = "") -> bool:
         """实现 AlertNotifier 通信协议：在当前对话框中高亮定位指定标的并联动。"""
@@ -4216,11 +4331,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
             self._ui_probe_samples.clear()
 
     def _refresh_hot_pool_if_visible(self) -> None:
-        """当用户切到梯度热榜（Tab 1）且窗口可见时，执行高频静默刷新。"""
-        if (getattr(self, "_is_closing", False) or not self.isVisible() or self.isMinimized()
-                or getattr(self, "is_hidden_state", False)):
-            return
-        if self.tabs.currentIndex() == 1:
+        """后台轻量轮询独立于窗口与页签；只有渲染受可见状态约束。"""
+        self._start_hot_pool_poll(today_str())
+        selected_day = self.cmb_day.currentText().strip()
+        if self.tabs.currentIndex() == 1 and selected_day != today_str() and self.isVisible():
             self.refresh_hot_pool()
 
     def _auto_refresh_live(self) -> None:
@@ -5725,6 +5839,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
             if not calendar_worker.wait(2000):
                 event.ignore()
                 return
+        self._is_closing = True
+        for name in ("_hot_pool_timer", "_hot_pool_result_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.stop()
         if hasattr(self, "_tooltip_filter") and self._tooltip_filter is not None:
             try:
                 self._tooltip_filter._hide_card()

@@ -5,10 +5,21 @@ import os
 import pytest
 import numpy as np
 import pandas as pd
+import time
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+def _finish_live_render(app, dialog):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if not (getattr(dialog, "_live_render_active", False)
+                or getattr(dialog, "_live_render_dispatch_scheduled", False)):
+            return
+    pytest.fail("实时表格异步渲染超时")
 
 
 @pytest.fixture(scope="module")
@@ -192,14 +203,18 @@ def test_live_focus_is_red_and_pinned_when_sorting_numeric_columns(qapp, monkeyp
             dict(base, code="600809", name="重点", pct=2, patterns=["逆势收复启动"],
                  reclaim_detail={"vwap3": 10, "vwap5": 10, "hold_ratio": .8})]
     monkeypatch.setattr(module, "load_live_rows", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(module.FusionLadderDialog, "_init_days", lambda self: self.cmb_day.addItem("2026-10-29"))
+    monkeypatch.setattr(module.FusionLadderDialog, "refresh_live", lambda self: None)
     dlg = module.FusionLadderDialog()
     try:
         monkeypatch.setattr(dlg, "_resolve_ats_strategy_df", lambda: None)
+        monkeypatch.setattr(dlg, "isVisible", lambda: True)
         dlg.cmb_day.addItem("2026-10-29")
         dlg.cmb_day.setCurrentText("2026-10-29")
         dlg.chk_hit_only.setChecked(False)
         dlg.chk_structure_only.setChecked(False)
         dlg._render_live(force=True)
+        _finish_live_render(qapp, dlg)
         table = dlg.tbl_live
         for column in (1, 2, 4, 5):
             for order in (Qt.SortOrder.AscendingOrder, Qt.SortOrder.DescendingOrder):
@@ -218,14 +233,18 @@ def test_live_focus_reports_missing_production_evidence(qapp, monkeypatch):
     rows = [{"ts": ts, "trade_date": "2026-10-29", "schema": 2, "code": "600809", "name": "山西汾酒",
              "price": 10, "pct": 1, "vwap": 10, "fusion": {"tier": 1, "rar": 50}, "patterns": []}]
     monkeypatch.setattr(module, "load_live_rows", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(module.FusionLadderDialog, "_init_days", lambda self: self.cmb_day.addItem("2026-10-29"))
+    monkeypatch.setattr(module.FusionLadderDialog, "refresh_live", lambda self: None)
     dlg = module.FusionLadderDialog()
     try:
         monkeypatch.setattr(dlg, "_resolve_ats_strategy_df", lambda: None)
+        monkeypatch.setattr(dlg, "isVisible", lambda: True)
         dlg.cmb_day.addItem("2026-10-29")
         dlg.cmb_day.setCurrentText("2026-10-29")
         dlg.chk_hit_only.setChecked(False)
         dlg.chk_structure_only.setChecked(False)
         dlg._render_live(force=True)
+        _finish_live_render(qapp, dlg)
         assert "来源记录缺少重点所需证据" in dlg.status_details.text()
         assert "#ffa64d" in dlg.lbl_status.styleSheet()
     finally:
