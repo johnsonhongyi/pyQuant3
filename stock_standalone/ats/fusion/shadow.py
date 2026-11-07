@@ -24,6 +24,9 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
+import numpy as np
+import pandas as pd
+
 from ats.fusion.adapter import LaunchTracker, build_event, in_trading_session, is_today, today_str
 from ats.fusion.anomaly import PATTERN_BOX10_VWAP_HOVER, PATTERN_COUNTER_HOLD, PATTERN_COUNTER_RECLAIM, PATTERN_LATENT_BREAK, PATTERN_STRUCTURE_CONFIRM, counter_reclaim, detect_patterns, pattern_score, rolling_vwaps
 from ats.fusion.config import engine_params, load_config
@@ -1179,7 +1182,8 @@ class FusionShadow:
                 self._hot_pool_seeded_day = day
                 from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig, load_hot_pool_state, load_previous_day_carry_states
                 recovered = load_hot_pool_state(day, self._log_dir)
-                if recovered is not None and getattr(recovered, "current_trade_date", "") == day:
+                if (recovered is not None and getattr(recovered, "current_trade_date", "") == day
+                        and (recovered.candidates or recovered.seats)):
                     self.hot_pool = recovered
                     if self.alert_callback is not None:
                         self.hot_pool.alert_callback = self.alert_callback
@@ -1205,14 +1209,22 @@ class FusionShadow:
             c_px = df_all_data["trade"] if "trade" in df_all_data.columns else (df_all_data["price"] if "price" in df_all_data.columns else df_all_data.get("close"))
             c_pct = df_all_data.get("percent") if "percent" in df_all_data.columns else df_all_data.get("pct")
             c_vw = df_all_data.get("vwap")
-            c_vol = df_all_data.get("volume")
-            c_ratio = df_all_data.get("ratio")
+            # 真实成交量与成交额提取：
+            # 在全市场数据管道中，df_all 的 'vol' 列保存真实成交量，而 'volume' 可能已被转为虚拟量比
+            c_vol = df_all_data.get("vol") if "vol" in df_all_data.columns else df_all_data.get("volume")
+            c_ratio = df_all_data.get("ratio") if "ratio" in df_all_data.columns else df_all_data.get("vol_ratio")
             c_open = df_all_data.get("open")
-            c_ts = df_all_data.get("time") if "time" in df_all_data.columns else (df_all_data.get("timestamp") if "timestamp" in df_all_data.columns else df_all_data.get("server_ts"))
+            # 真实成交额：优先取新浪原生的 'turnover' (元)，若无则尝试 'amount'
+            c_amount = df_all_data.get("turnover") if "turnover" in df_all_data.columns else df_all_data.get("amount")
+            c_ts = next((df_all_data[k] for k in ("ticktime", "server_ts", "timestamp", "time", "timel") if k in df_all_data.columns), None)
             c_sig_bot = df_all_data.get("sig_bottom")
             c_sig_launch = df_all_data.get("sig_launch")
             c_sig_start = df_all_data.get("sig_start")
             c_base = df_all_data.get("has_bottom_base")
+            if (c_ts is None or (c_vw is None and c_amount is None)) and getattr(self, "_hot_pool_source_warned_day", "") != day:
+                self._hot_pool_source_warned_day = day
+                logger.warning("[FusionShadow] 热榜缺少报价时间或成交额/VWAP: time=%s vwap=%s amount=%s",
+                               c_ts is not None, c_vw is not None, c_amount is not None)
 
             def _parse_signal_val(series_obj: Any, idx: Any) -> int:
                 if series_obj is None:
@@ -1228,29 +1240,71 @@ class FusionShadow:
                 except Exception:
                     return 0
 
+            row_errors = 0
             for idx_c in idx_list:
                 c6 = str(idx_c).split(".")[0].zfill(6)
                 try:
                     px = float(c_px.loc[idx_c]) if c_px is not None else 0.0
-                    if px <= 0.0:
+                    if not np.isfinite(px) or px <= 0.0:
                         continue
                     pct_val = float(c_pct.loc[idx_c]) if c_pct is not None else 0.0
+                    if not np.isfinite(pct_val):
+                        continue
                     # 真实 VWAP 与真实量比检查，缺失时严禁伪装为现价或 1.0
-                    raw_vw = float(c_vw.loc[idx_c]) if c_vw is not None else 0.0
-                    vw_val = raw_vw if raw_vw > 0.0 else 0.0
                     vol_val = float(c_vol.loc[idx_c]) if c_vol is not None else 0.0
+                    raw_vw = float(c_vw.loc[idx_c]) if c_vw is not None else 0.0
+                    low_val = float(df_all_data.at[idx_c, "low"]) if "low" in df_all_data.columns else px
+                    high_val = float(df_all_data.at[idx_c, "high"]) if "high" in df_all_data.columns else px
+                    if (not np.isfinite(raw_vw) or raw_vw <= 0.0) and c_amount is not None and np.isfinite(vol_val) and vol_val > 0.0:
+                        try:
+                            amt_raw = c_amount.loc[idx_c]
+                            if hasattr(amt_raw, 'iloc'):
+                                amt_raw = amt_raw.iloc[0]
+                            amt_val = float(amt_raw)
+                            if np.isfinite(amt_val) and amt_val > 0.0:
+                                cand_vw = amt_val / vol_val
+                                # 如果 vol 是手，则 cand_vw 会是正常股价的 100 倍；做自适应校验
+                                if low_val > 0.0 and low_val * 0.95 <= cand_vw <= high_val * 1.05:
+                                    raw_vw = cand_vw
+                                elif low_val > 0.0 and low_val * 0.95 <= (cand_vw / 100.0) <= high_val * 1.05:
+                                    raw_vw = cand_vw / 100.0
+                        except Exception:
+                            pass
+                    vw_val = raw_vw if low_val > 0.0 and low_val * 0.95 <= raw_vw <= high_val * 1.05 else 0.0
                     raw_r = float(c_ratio.loc[idx_c]) if c_ratio is not None else 0.0
                     r_val = raw_r if raw_r > 0.0 else 0.0
                     op_val = float(c_open.loc[idx_c]) if c_open is not None else px
 
-                    # 提取真实时间戳，严禁缺失时默认填入 now
+                    # 使用报价自带的时间戳；若是时分秒字符串则结合当前交易日对齐完整绝对时刻
                     raw_ts = c_ts.loc[idx_c] if c_ts is not None else None
                     ts_val = 0.0
                     if raw_ts is not None and pd.notna(raw_ts):
                         try:
-                            ts_val = float(raw_ts)
-                        except (ValueError, TypeError):
+                            if isinstance(raw_ts, (int, float, np.integer, np.floating)):
+                                ts_val = float(raw_ts)
+                                if ts_val > 1e12:
+                                    ts_val /= 1000.0
+                            else:
+                                s_ts = str(raw_ts).strip()
+                                if s_ts[:4].isdigit() and len(s_ts) >= 10:
+                                    ts_val = pd.Timestamp(s_ts).to_pydatetime().timestamp()
+                                elif ":" in s_ts and len(s_ts) <= 8 and day:
+                                    ts_val = pd.Timestamp(f"{day} {s_ts}").to_pydatetime().timestamp()
+                        except (ValueError, TypeError, OverflowError):
                             ts_val = 0.0
+                    if ts_val <= 0.0 and "timel" in df_all_data.columns:
+                        try:
+                            raw_tl = df_all_data.at[idx_c, "timel"]
+                            if pd.notna(raw_tl):
+                                tl_f = float(raw_tl)
+                                if tl_f > 1e12:
+                                    tl_f /= 1000.0
+                                if tl_f > 0.0:
+                                    ts_val = tl_f
+                        except (ValueError, TypeError, OverflowError):
+                            pass
+                    if not np.isfinite(ts_val):
+                        ts_val = 0.0
 
                     quotes_map[c6] = {
                         "price": px,
@@ -1291,7 +1345,11 @@ class FusionShadow:
                         },
                     }
                 except Exception:
+                    row_errors += 1
                     continue
+
+            if row_errors:
+                logger.warning("[FusionShadow] 热榜快照逐股转换失败 %d/%d 条", row_errors, len(idx_list))
 
             if not quotes_map:
                 return
@@ -1308,7 +1366,7 @@ class FusionShadow:
                 daily_ctx_getter=lambda c, d: d_ctx.asof(c, d) if (d_ctx and d_ctx.ok) else {},
                 obs_evidence_map=obs_evidence_map,
                 market_pct=mkt_pct,
-                source=source,
+                source="live_snapshot",
             )
 
             # 3. 按间隔（每 5 秒）异步安全持久化 (后台 Worker 落盘，彻底消除主循环阻塞风险)
@@ -1317,4 +1375,9 @@ class FusionShadow:
                 from ats.fusion.hot_pool import save_hot_pool_state_async
                 save_hot_pool_state_async(self.hot_pool, self._log_dir)
         except Exception as exc:
-            logger.debug("[FusionShadow] step_hot_pool exception: %s", exc)
+            err_cnt = getattr(self, "_step_hot_pool_err_cnt", 0) + 1
+            self._step_hot_pool_err_cnt = err_cnt
+            if err_cnt <= 3 or err_cnt % 50 == 0:
+                logger.warning("[FusionShadow] step_hot_pool exception (count=%d): %s", err_cnt, exc, exc_info=True)
+            else:
+                logger.debug("[FusionShadow] step_hot_pool exception (count=%d): %s", err_cnt, exc)

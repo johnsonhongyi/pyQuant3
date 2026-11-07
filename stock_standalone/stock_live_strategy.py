@@ -1468,6 +1468,10 @@ class StockLiveStrategy:
         # 改为延迟到扫描和策略逻辑内。
         df_internal = df_all # Alias
         self.df = df_internal # Alias for back-filling
+
+        # 热榜是全市场观察层，不能依赖受监控股票列表是否非空。
+        if is_trading_active:
+            self._fusion_update_cross_section(df_internal, now)
         
         # 🔍 [DIAGNOSTIC] 深层数据结构探针
         tc_sample = list(self._monitored_stocks.keys())[:5]
@@ -2744,8 +2748,6 @@ class StockLiveStrategy:
                         if hasattr(self.realtime_service, 'get_batch_minute_klines'):
                             all_klines = self.realtime_service.get_batch_minute_klines(fetch_list, n=60)
 
-                    # --- [FUSION] 零网络开销：基于内存 df_all_data 刷新全市场横截面（领涨/板块共振/宽度）---
-                    self._fusion_update_cross_section(df_all_data, now)
                     # --- [FUSION] 预热相对强度缓存（并发任务分发前就绪，彻底避免子线程并发读 HDF5）---
                     self._fusion_ensure_rs_map()
                             
@@ -2974,6 +2976,11 @@ class StockLiveStrategy:
 
     def _fusion_update_cross_section(self, df_all_data: pd.DataFrame, now: Optional[float] = None) -> None:
         """每 10s 基于内存 df_all_data 向量化计算全市场领涨、板块共振与真实涨跌宽度（零网络/零磁盘 IO）。"""
+        if not hasattr(self, "_fusion_cross_lock"):
+            import threading
+            self._fusion_cross_lock = threading.Lock()
+        if not self._fusion_cross_lock.acquire(blocking=False):
+            return
         try:
             now_ts = float(now if now is not None else time.time())
             if now_ts - float(getattr(self, "_fusion_cross_ts", 0.0) or 0.0) < self._FUSION_DEPTH_INTERVAL:
@@ -3108,6 +3115,8 @@ class StockLiveStrategy:
             self._fusion_cross_map = cross_map
         except Exception as e:
             logger.debug(f"[FUSION] 横截面刷新失败: {e}")
+        finally:
+            self._fusion_cross_lock.release()
 
     def _fusion_refresh_depth(self, fetch_list) -> None:
         """兼容保留旧签名：不再发起 TDX 批量 TCP 快照请求，五档直接取自 df_all_data 内存行。"""

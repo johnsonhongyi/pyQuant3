@@ -74,6 +74,9 @@ def test_production_voice_branch_cancels_english_and_broadcasts_pure_chinese(mon
     """验证阻断项 4：生产语音分支彻底取消英文播报，100% 消除下划线与英文，实现地道中文播报。"""
     notifier = get_alert_notifier()
     assert notifier is not None
+    notifier._is_shutdown = False
+    notifier._shutting_down = False
+    notifier._voice_stop_event.clear()
 
     spoken_texts = []
     def mock_speak(text):

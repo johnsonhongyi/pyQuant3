@@ -8806,7 +8806,7 @@ class ATSMainWindow(QMainWindow):
             return
         try:
             from ats.ui.fusion_ladder_dialog import open_fusion_ladder_dialog
-            open_fusion_ladder_dialog(parent_window=self)
+            return open_fusion_ladder_dialog(parent_window=self)
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning(f"融合梯度监视器打开失败: {exc}")

@@ -928,7 +928,7 @@ class HotPoolState:
     ) -> float:
         """底部潜伏观察席打分：低点抬升、振幅收敛、分时承接稳固。"""
         px = float(quote.get("price") or quote.get("trade") or quote.get("close") or 0.0)
-        vw = float(quote.get("vwap") or px)
+        vw = float(quote.get("vwap") or 0.0)
         bias_vwap = ((px / vw - 1.0) * 100.0) if vw > 0 else 0.0
         vol_r = float(quote.get("ratio") or quote.get("vol_ratio") or 1.0)
         amp_6d = float(daily.get("amp_6d") or daily.get("amp_10d") or 15.0)
@@ -947,7 +947,7 @@ class HotPoolState:
     ) -> float:
         """10V 趋势观察席打分：10V 站稳程度、前9日量价完整度、分时双线上方。"""
         px = float(quote.get("price") or quote.get("trade") or quote.get("close") or 0.0)
-        vw = float(quote.get("vwap") or px)
+        vw = float(quote.get("vwap") or 0.0)
         pct = float(quote.get("percent") or quote.get("pct") or 0.0)
 
         ref_10v = dual_10v.dynamic_10v if dual_10v.dynamic_10v_usable else dual_10v.static_10v
@@ -1072,7 +1072,7 @@ class HotPoolState:
 
             daily = daily_ctx_getter(code, trade_date)
             obs_ev = obs_map.get(code)
-            today_vw = float(q.get("vwap") or px)
+            today_vw = float(q.get("vwap") or 0.0)
             today_vol = float(q.get("volume") or q.get("vol") or 0.0)
             open_px = float(q.get("open") or px)
             pct = float(q.get("percent") or q.get("pct") or 0.0)
@@ -1138,7 +1138,7 @@ class HotPoolState:
             # 当日新鲜个股量价承接与正向增量异动动能（真实量价门禁，严禁缺 VWAP 或缺量比伪装通过）
             # 必须满足：1. 具备真实分时 VWAP 且现价站稳；2. 具备正向短窗增量或拉升动能；3. 具备真实且有效的量比承接
             vol_r = float(q.get("ratio") or q.get("vol_ratio") or 0.0)
-            has_real_vw = bool(q.get("vwap") is not None and float(q.get("vwap") or 0.0) > 0.0)
+            has_real_vw = bool(today_vw > 0.0)
             above_vwap = (has_real_vw and px >= today_vw * (1.0 + self.config.intraday_min_bias_vwap / 100.0))
             pw = self.sector_engine._price_windows.get(code) or []
             delta_p = (pct - pw[0][2]) if len(pw) > 1 else (pct if px >= open_px else 0.0)
@@ -1211,13 +1211,13 @@ class HotPoolState:
                 st.watch_score = self.compute_base_watch_score(q, daily, best_pulse)
 
                 # 晋级条件：收复 10V（且双 10V 有效核验通过）且分时 VWAP 承接稳固 -> 晋级 TREND_WATCH
-                if is_above_10v and px >= today_vw:
+                if is_above_10v and (today_vw > 0.0 and px >= today_vw):
                     self._transition_seat(st, "TREND_WATCH", event_ts, "reclaim_10v_and_vwap", px, best_pulse)
                     if st.first_10v_reclaim_ts == 0.0:
                         st.first_10v_reclaim_ts = event_ts
 
                 # 降级/淘汰条件：跌破基座止损位或分时持续失守且板块退潮
-                elif px < today_vw * 0.97 and (best_pulse is None or best_pulse.state in ("DECAY_WATCH", "EXPIRED")):
+                elif (today_vw > 0.0 and px < today_vw * 0.97) and (best_pulse is None or best_pulse.state in ("DECAY_WATCH", "EXPIRED")):
                     self._evict_stock(st, event_ts, "bottom_break_and_pulse_decay", px, best_pulse)
 
             # 3. 10V 趋势观察席 (TREND_WATCH)
@@ -1228,7 +1228,7 @@ class HotPoolState:
                 # 晋级条件：在 10V 与当日 VWAP 双线上方，板块已确认，且超额扩张 -> 晋级 CORE_LEADER
                 if (
                     is_above_10v
-                    and px >= today_vw
+                    and (today_vw > 0.0 and px >= today_vw)
                     and is_sector_confirmed
                     and st.alpha_vs_sector >= 1.0
                     and st.max_drawdown_pct <= 2.5
@@ -1236,7 +1236,7 @@ class HotPoolState:
                     self._transition_seat(st, "CORE_LEADER", event_ts, "lead_race_breakout", px, best_pulse)
 
                 # 降级/淘汰条件：连续失守 10V 且失去分时 VWAP 承接
-                elif is_break_10v and px < today_vw:
+                elif is_break_10v and (today_vw > 0.0 and px < today_vw):
                     self._evict_stock(st, event_ts, "break_10v_and_vwap_support", px, best_pulse)
 
             # 4. 核心领涨席 (CORE_LEADER)
@@ -1521,6 +1521,7 @@ class HotPoolState:
                         score=alert_score,
                         is_force=True,
                         source="梯度热榜",
+                        alert_only=True,
                     )
         except Exception:
             pass

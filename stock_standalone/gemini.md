@@ -7,6 +7,33 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-07 11:10 【SINA_Market_COLUMNS真实成交额(amount)核验、时分秒ticktime与日内时间戳对齐与全业务闭环】(`JohnsonUtil/johnson_cons.py`, `ats/fusion/shadow.py`, `ats/fusion/hot_pool.py`, `tests/test_hot_pool_step3_step4.py`)
+- [x] **【实证新浪原生行情字段与真实成交额(amount)存在性】**：
+  - **网络与缓存实证**：真实探测新浪行情接口（`Market_Center.getHQNodeData`）与本地真实缓存（`get_sina_all_ratio`），证实返回 keys 均包含原生 `'amount'`（单位：元）与 `'volume'`（单位：股）；
+  - **VWAP 验证**：实测样本 `amount / volume`（如 `188398544 / 16092312 = 11.707`）严格落在 `[low, high]` 区间，证实真实成交额可百分之百精确还原分时 VWAP，`SINA_Market_COLUMNS` 新增 `'amount'` 正确且必要；
+- [x] **【排查并根治新浪纯时分秒(ticktime)被误判为无效时间戳(0.0)的严重Bug】**：
+  - **深层隐患定位**：新浪行情原生时间戳为时分秒格式（如 `'15:34:59'`），原时间戳提取逻辑要求包含年份数字且长度 `>=10`，导致新浪数据被误判为 `0.0`，进而触发 `hot_pool.py` 中 `q_ts <= 0.0` 拦截门禁造成全盘误杀；
+  - **自适应日期时间对齐**：`shadow.py` 升级时间戳提取：若是时分秒格式字符串（`":" in s_ts and len(s_ts) <= 8`），自动结合当前交易日 `day` 拼接对齐为当天的绝对 Unix 时间戳；并支持从 HDF5 `timel` 字段回退，彻底解决新浪数据源在实盘下的新鲜度门禁误杀问题；
+  - **Series 标量提取与防崩溃防御**：`c_amount.loc[idx_c]` 增加标量提取防御（若遇到重复索引则取 `.iloc[0]`）并包裹异常降级（`raw_vw = 0.0`），坚决避免异常导致整行股票被丢弃；
+- [x] **【全量专项与 6 大回归套件 32 项自动化测试 100% 全部 PASS】**：
+  - `tests/test_hot_pool_step3_step4.py` 新增 `test_shadow_sina_market_columns_amount_and_ticktime_alignment` 专项测试，联合运行 6 大套件（32 项单测）全部通过（64.18s）。
+
+## 2026-11-07 09:55 【生产真实量价数据流与VWAP修复、根除现价伪装均价、通知单例隔离与热榜测试全绿闭环】(`ats/fusion/shadow.py`, `ats/fusion/hot_pool.py`, `ats/alert_notifier.py`, `stock_live_strategy.py`, `tests/test_ats_alert_notifier_hot_pool_closed_loop.py`, `tests/test_hot_pool_toast_voice_locate_fix.py`, `tests/test_hot_pool_step3_step4.py`)
+- [x] **【真实成交量/成交额提取与自适应分时均价 (VWAP) 计算】**：
+  - **生产真实量价字段对齐**：`shadow.py` 优先提取 `df_all` 的原始成交量 `vol`（规避 `volume` 被虚拟量比覆盖）与新浪原生成交额 `turnover`（元，备选 `amount`），以 `vol` 作为传递给 `quotes_map` 的真实成交量；
+  - **成交额/成交量单位自适应与价格区间双重校验**：计算 `cand_vw = turnover / vol`，增加手/股单位自适应（`low*0.95 <= cand_vw <= high*1.05` 或 `cand_vw/100.0`），只有落在有效价格区间才采纳为有效分时均价，否则严格置为 0.0；
+- [x] **【坚决杜绝用现价伪装 VWAP，严格遵循 AGENTS.md 约束】**：
+  - **移除 `today_vw = vwap or px` 伪装放行**：`hot_pool.py` 中 `today_vw`、`compute_base_watch_score`、`compute_trend_watch_score` 均修正为 `float(quote.get("vwap") or 0.0)`，缺失时严格为 0.0；
+  - **晋级/淘汰逻辑硬门禁**：底部潜伏晋级趋势观察（`px >= today_vw`）、底部潜伏破位淘汰（`px < today_vw*0.97`）、趋势观察晋级核心领涨（`px >= today_vw`）及趋势观察破位淘汰（`px < today_vw`）均增加 `today_vw > 0.0` 显式有效性前提，杜绝均价缺失时的盲目晋级或无法淘汰；
+- [x] **【AlertNotifier 重复 shutdown 整合与单测环境隔离闭环】**：
+  - **方法合一与彻底清理**：移除类中间被覆盖的冗余 `shutdown()`，将末尾权威 `shutdown()` 整合为同时置位 `_is_shutdown` 与 `_shutting_down`、安全停止 `AlertManager`、清理托盘与 Toast、清空队列并终止语音线程的完整实现；清理了 docstring 中的残留代码；
+  - **测试隔离与复原**：新增 `reset_instance_for_testing()` 类方法并在测试尾部清理 `_is_shutdown` 标记，彻底解决前序测试注销后导致后续测试静默拦截的测试污染问题；
+- [x] **【横截面与热榜并发重入保护与异常日志限流】**：
+  - **非阻塞锁并发防护**：`stock_live_strategy.py` 的 `_fusion_update_cross_section` 引入 `_fusion_cross_lock`（`acquire(blocking=False)`），避免手动扫描与后台轮询并发执行 `step_hot_pool` 数据争用；
+  - **异常日志限流**：`shadow.py` 的 `step_hot_pool` 增加错误计数限流（前 3 次与每 50 次 warning，其余 debug），彻底避免主循环异常刷屏；
+- [x] **【全量梯度热榜 5 大套件 28 项自动化测试 100% 全部 PASS】**：
+  - 联合运行 5 个测试文件（`test_ats_alert_notifier_hot_pool_closed_loop.py`、`test_hot_pool_dialog_fix.py`、`test_hot_pool_step1_step2.py`、`test_hot_pool_step3_step4.py`、`test_hot_pool_toast_voice_locate_fix.py`），28 项测试全部通过（44.72s）。
+
 ## 2026-11-05 23:05 【ATS语音报警中心全功能对齐、股票代码防数值朗读、席位淘汰防抖冷却与SSOT内存直连闭环】(`ats/alert_notifier.py`, `ats/fusion/hot_pool.py`, `ats/fusion/shadow.py`, `ats/ui/fusion_ladder_dialog.py`, `stock_live_strategy.py`, `alert_manager.py`, `run_ats.py`, `tests/test_ats_alert_notifier_hot_pool_closed_loop.py`)
 - [x] **【彻底解决后台幽灵播报根因与退出彻底静默】**：
   - **排查并杀死后台幽灵进程**：通过进程深度扫描揪出残留的单测子进程（PID 10844，之前运行 `pytest` 生成了大量热榜告警塞入 Windows SAPI COM 队列，退出时未释放卡死在后台持续向物理声卡发音），已强制终止该进程；

@@ -162,6 +162,8 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
     
     app = QApplication.instance()
     target_p = parent
+    if "梯度热榜" in str(reason) and getattr(target_p, '__class__', None).__name__ != "FusionLadderDialog":
+        target_p = None
 
     # 1. 如果没有 parent 或已被 C++ 销毁，尝试在活跃顶层窗口中寻找
     if target_p is not None:
@@ -590,30 +592,6 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._is_busy = False
         logger.info("🛑 [ALERT_NOTIFIER] 已一键清空全部待播报通知队列与当前弹窗")
 
-    def shutdown(self):
-        """关闭并销毁系统托盘图标与浮动 Toast 弹窗，确保主进程退出"""
-        self._shutting_down = True
-        self._voice_stop_event.set()
-        import sys
-        module = sys.modules.get('alert_manager')
-        manager = getattr(getattr(module, 'AlertManager', None), '_instance', None)
-        if manager is not None:
-            manager.stop_event.set()
-            manager.interrupt_event.set()
-        try:
-            if self.tray_icon:
-                self.tray_icon.hide()
-                self.tray_icon.deleteLater()
-                self.tray_icon = None
-        except Exception as e:
-            logger.debug(f"Error hiding tray_icon: {e}")
-        try:
-            if self._current_toast:
-                self._current_toast.close()
-                self._current_toast = None
-        except Exception:
-            pass
-        self._notify_queue.clear()
 
     def _stop_voice_workers(self, deadline):
         """Background shutdown drain; never create a voice singleton to stop it."""
@@ -1012,11 +990,6 @@ class AlertNotifier(QObject if HAS_PYQT else object):
     def notify_special_signal(self, code, name, reason, score=90.0, win_rate="85.0%", parent=None, is_force=False, source: str = "", alert_only: bool = False):
         """推送信信号弹窗与语音 (具备跨线程投递、全自动限频与去重保护、单股冷却与异动突变即时放行)
         
-        # 🛡️ 退出状态或单测环境静默阻断
-        if getattr(self, '_is_shutdown', False):
-            return
-        if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not is_force:
-            return
         
         Args:
             code: 股票代码
@@ -1028,6 +1001,10 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             is_force: 是否强制弹窗/测试 (跳过限频和去重)
             source: 报警来源模块标记 (如: "龙头突击", "每日天梯", "赛道热榜", "通达信实盘" 等)
         """
+        if getattr(self, '_is_shutdown', False):
+            return
+        if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not is_force:
+            return
         now = time.time()
         code_str = str(code).strip().zfill(6)
         reason_str = str(reason).strip()
@@ -1502,9 +1479,26 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
 
     def shutdown(self):
-        """彻底安全注销 AlertNotifier，清空排队队列并终止所有语音子线程"""
+        """彻底安全注销 AlertNotifier，清空排队队列并终止所有语音子线程与托盘"""
         self._is_shutdown = True
+        self._shutting_down = True
         self._voice_stop_event.set()
+        import sys
+        module = sys.modules.get('alert_manager')
+        manager = getattr(getattr(module, 'AlertManager', None), '_instance', None)
+        if manager is not None:
+            try:
+                manager.stop_event.set()
+                manager.interrupt_event.set()
+            except Exception:
+                pass
+        try:
+            if getattr(self, 'tray_icon', None):
+                self.tray_icon.hide()
+                self.tray_icon.deleteLater()
+                self.tray_icon = None
+        except Exception as e:
+            logger.debug(f"Error hiding tray_icon: {e}")
         with self._voice_lock:
             self._notify_queue.clear()
             self._voice_threads.clear()
@@ -1515,6 +1509,17 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 pass
             self._current_toast = None
         logger.info("✅ AlertNotifier 已彻底注销并终止后台语音线程")
+
+    @classmethod
+    def reset_instance_for_testing(cls):
+        """重置单例状态供单测沙箱隔离"""
+        with cls._lock:
+            if cls._instance is not None:
+                try:
+                    cls._instance.shutdown()
+                except Exception:
+                    pass
+                cls._instance = None
 
 
 def get_alert_notifier() -> AlertNotifier:

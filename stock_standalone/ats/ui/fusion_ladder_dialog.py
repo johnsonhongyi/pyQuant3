@@ -3868,8 +3868,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self.cb_hp_pulse.blockSignals(False)
 
             if hp_state is None or not hp_state.seats:
-                self._fill_table_hint(self.tbl_hot_pool, f"{day} 暂无热榜记录 (待生成)")
-                self.lbl_hp_stats.setText(f"{day} 暂无热榜数据")
+                hint = "历史热榜无记录；刷新只重新读取已保存状态" if day != today_str() else "暂无在席记录；等待有效实时行情与入席条件"
+                self._fill_table_hint(self.tbl_hot_pool, f"{day} {hint}")
+                self.lbl_hp_stats.setText(f"{day} {hint}")
                 return
 
             seat_filter = self.cb_hp_seat.currentText()
@@ -3903,6 +3904,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
             self.lbl_hp_stats.setText(f"👑核心:{n_core} | 📈趋势:{n_trend} | 🌱底部:{n_bottom} | 📉淘汰:{n_evicted} | 共筛选:{len(target_seats)}只")
 
             self.tbl_hot_pool.setSortingEnabled(False)
+            self.tbl_hot_pool.clearSpans()
             self.tbl_hot_pool.setRowCount(len(target_seats))
 
             SEAT_DISPLAY = {

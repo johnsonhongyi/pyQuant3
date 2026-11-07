@@ -55,5 +55,43 @@ def test_state_publish_failure_closes_auction_candidate_path():
     with patch("market_pulse_db.save_current_sentiment_state", return_value=False):
         assert engine.generate_signals(bidding) == []
 
+
     assert engine.last_state is SentimentState.REVERSAL
     assert engine.last_published_state is SentimentState.COOLDOWN
+
+
+def test_save_market_sentiment_snapshot_imports_sina_data():
+    from unittest.mock import MagicMock
+    import pandas as pd
+    from instock_MonitorTK import StockMonitorApp
+
+    app = MagicMock(spec=StockMonitorApp)
+    app._cached_sina_instance = None
+    app.sector_bidding_panel = None
+    
+    detector = MagicMock()
+    detector._tick_series = {f"{i}": i for i in range(100)}
+    app.racing_detector = detector
+    
+    app.df_all = pd.DataFrame({"code": [f"{i}" for i in range(100)]})
+    
+    # 验证在未预热 _cached_sina_instance 的情况下，不会发生 NameError: name 'sina_data' is not defined
+    with patch("instock_MonitorTK.cct.get_trade_date_status", return_value=True), \
+         patch("JSONData.sina_data.Sina") as mock_sina_cls, \
+         patch("market_sentiment_fsm.MarketSentimentFSM") as mock_fsm_cls:
+        
+        mock_sina_inst = MagicMock()
+        mock_sina_cls.return_value = mock_sina_inst
+        mock_sina_inst.get_stock_list_data.return_value = pd.DataFrame(
+            {"llastp": [3000.0], "now": [3030.0]}, index=["000001"]
+        )
+        
+        mock_fsm = MagicMock()
+        mock_fsm_cls.return_value = mock_fsm
+        mock_fsm.save_daily_snapshot.return_value = MagicMock()
+        
+        # 调用未绑定的真实函数
+        res = StockMonitorApp._save_market_sentiment_snapshot(app, "2026-11-05")
+        assert res is True
+        assert app._cached_sina_instance is not None
+

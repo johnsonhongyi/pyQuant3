@@ -301,6 +301,84 @@ def test_shadow_step_hot_pool_crash_recovery_and_async_save():
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def test_shadow_accepts_real_market_ticktime_and_amount(monkeypatch, tmp_path):
+    """生产快照的 ticktime/amount 必须进入热榜，昨日报价不得标为新鲜。"""
+    from ats.fusion.shadow import FusionShadow
+    import ats.fusion.context as context
+
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    shadow = FusionShadow(root=str(tmp_path))
+    shadow._hot_pool_seeded_day = day
+    shadow._last_hot_pool_save_ts = now
+    captured = {}
+    monkeypatch.setattr(shadow.hot_pool, "step_frame", lambda **kwargs: captured.update(kwargs))
+    monkeypatch.setattr(context, "get_daily_context", lambda: type("Ctx", (), {"ok": True, "asof": lambda self, code, date: {}})())
+    # 同时验证 vol (真实成交量) 与 turnover (原生成交额) 字段
+    frame = pd.DataFrame({
+        "trade": [10.0, 10.0], "percent": [2.0, 2.0],
+        "vol": [1000.0, 1000.0], "turnover": [9900.0, 9900.0],
+        "volume": [1.5, 1.5], "amount": [9900.0, 9900.0],
+        "low": [9.5, 9.5], "high": [10.2, 10.2], "ratio": [2.0, 2.0],
+        "ticktime": [pd.Timestamp.fromtimestamp(now), pd.Timestamp.fromtimestamp(now - 86400)],
+    }, index=["600000", "600001"])
+
+    shadow.step_hot_pool(frame, now)
+
+    assert captured["quotes_map"]["600000"]["vwap"] == 9.9
+    assert captured["quotes_map"]["600000"]["volume"] == 1000.0
+    assert abs(captured["quotes_map"]["600000"]["ts"] - now) < 1.0
+    assert captured["obs_evidence_map"]["600000"]["freshness"] == "same_day"
+    assert captured["obs_evidence_map"]["600001"]["freshness"] == "stale"
+
+
+def test_shadow_reseeds_empty_recovered_pool(monkeypatch, tmp_path):
+    from ats.fusion.shadow import FusionShadow
+    import ats.fusion.context as context
+    import ats.fusion.hot_pool as hot_pool
+
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    empty = HotPoolState()
+    empty.current_trade_date = day
+    monkeypatch.setattr(hot_pool, "load_hot_pool_state", lambda *args: empty)
+    monkeypatch.setattr(hot_pool, "load_previous_day_carry_states", lambda *args: [])
+    monkeypatch.setattr(context, "get_daily_context", lambda: type("Ctx", (), {"ok": True, "asof": lambda self, code, date: {}})())
+    seeded = []
+    monkeypatch.setattr(HotPoolState, "seed_from_daily_context", lambda self, *args, **kwargs: seeded.append(args[0]))
+    shadow = FusionShadow(root=str(tmp_path))
+    shadow._last_hot_pool_save_ts = now
+    frame = pd.DataFrame({"trade": [10.0], "percent": [2.0], "ticktime": [pd.Timestamp.fromtimestamp(now)]}, index=["600000"])
+
+    shadow.step_hot_pool(frame, now)
+
+    assert seeded == [day]
+
+
+def test_shadow_market_snapshot_enters_trend_seat(monkeypatch, tmp_path):
+    from ats.fusion.shadow import FusionShadow
+    import ats.fusion.context as context
+
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    daily = {"vwap10": 9.5, "vwap_prev9_value": 9500.0,
+             "vwap_prev9_volume": 1000.0, "close_pre1": 9.6,
+             "is_structure_prejudged": 1.0, "amp_6d": 12.0}
+    monkeypatch.setattr(context, "get_daily_context", lambda: type("Ctx", (), {"ok": True, "asof": lambda self, code, date: daily})())
+    shadow = FusionShadow(root=str(tmp_path))
+    shadow._hot_pool_seeded_day = day
+    shadow._last_hot_pool_save_ts = now
+    shadow.hot_pool.seed_from_daily_context(day, ["600000"], lambda code, date: daily, seed_ts=now)
+    frame = pd.DataFrame({"trade": [10.0], "percent": [2.0], "volume": [1000.0],
+                          "amount": [9800.0], "low": [9.5], "high": [10.2],
+                          "open": [9.8], "ratio": [2.0],
+                          "ticktime": [pd.Timestamp.fromtimestamp(now)]}, index=["600000"])
+
+    shadow.step_hot_pool(frame, now)
+
+    assert shadow.hot_pool.seats["600000"].seat == "TREND_WATCH"
+
+
 # =====================================================================
 # 测试组 5: Step 4 校准集与留出集参数网格实证与配置转正
 # =====================================================================
@@ -375,3 +453,56 @@ def test_kernel_zero_regression():
     rec_mock = {"rar": 55.0, "tier": 1, "tier_name": "L1", "axes": {}}
     recomputed = recompute_record_l1a(rec_mock, override_cuts=((68.0, 4), (60.0, 3), (52.0, 2), (45.0, 1)))
     assert recomputed is not None
+
+
+def test_shadow_sina_market_columns_amount_and_ticktime_alignment(tmp_path):
+    """验证 SINA_Market_COLUMNS 中 amount 真实存在，且新浪格式量价与时分秒在 step_hot_pool 中全闭环。"""
+    import JohnsonUtil.johnson_cons as ct
+    from ats.fusion.adapter import today_str
+    from ats.fusion.shadow import FusionShadow
+    from ats.fusion.hot_pool import CandidateActivation
+    assert "amount" in ct.SINA_Market_COLUMNS
+
+    day = today_str()
+    # 构造当前时刻
+    import datetime
+    now_dt = datetime.datetime.now()
+    now_ts = now_dt.timestamp()
+    tick_str = now_dt.strftime("%H:%M:%S")
+
+    # 构造标准新浪行情切片
+    df_sina = pd.DataFrame({
+        "code": ["600000"],
+        "name": ["浦发银行"],
+        "trade": [10.50],
+        "percent": [2.5],
+        "open": [10.20],
+        "high": [10.80],
+        "low": [10.10],
+        "volume": [1000000],        # 100万股
+        "amount": [10500000.0],     # 1050万元，均价 10.50
+        "ticktime": [tick_str],     # 真实新浪时分秒
+        "ratio": [1.5],
+    }).set_index("code")
+
+    shadow = FusionShadow(root=str(tmp_path))
+    shadow.hot_pool.config.premarket_seed_budget = 10
+    shadow.hot_pool.candidates["600000"] = CandidateActivation(
+        code="600000",
+        trade_date=day,
+        ts=now_ts - 30.0,
+        source="premarket_seed",
+        reason="seed_test",
+        sector="bank",
+    )
+
+    # 驱动 step_hot_pool
+    shadow.step_hot_pool(df_sina, now_ts)
+
+    # 验证 600000 成功入席且时间戳被正确转换对齐，未被误杀
+    st = shadow.hot_pool.seats.get("600000")
+    assert st is not None
+    assert st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
+    # 验证提取出的时间戳与 now_ts 极其接近（在 5 秒内）
+    assert abs(st.seat_enter_ts - now_ts) < 5.0
+

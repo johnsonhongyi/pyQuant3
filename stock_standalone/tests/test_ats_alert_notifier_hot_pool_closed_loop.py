@@ -164,11 +164,12 @@ def test_ssot_memory_first_ladder_refresh(qapp):
     FusionShadow._ACTIVE_INSTANCE = None
 
 
-def test_toast_click_direct_locate_fusion_ladder(qapp):
+def test_toast_click_direct_locate_fusion_ladder(qapp, monkeypatch):
     """验证测试 5：点击 Toast 直达定向唤醒 FusionLadderDialog 并自动切换到 Tab 1 (🔥 梯度热榜)。"""
     from ats.ui.fusion_ladder_dialog import FusionLadderDialog
     
     dlg = FusionLadderDialog()
+    monkeypatch.setattr(dlg, "refresh_hot_pool", lambda: None)
     # 初始处于 Tab 0 (实时梯度)
     dlg.tabs.setCurrentIndex(0)
     assert dlg.tabs.currentIndex() == 0
@@ -178,7 +179,10 @@ def test_toast_click_direct_locate_fusion_ladder(qapp):
     dlg.tbl_hot_pool.setItem(0, 1, QTableWidgetItem("600137"))
     
     # 模拟点击 Toast 触发 activate_and_locate_target_window
-    activate_and_locate_target_window(dlg, "600137", "【梯度热榜】浪潮软件 晋级核心领涨")
+    parent = QWidget()
+    parent.show()
+    monkeypatch.setattr(QApplication, "topLevelWidgets", staticmethod(lambda: [dlg, parent]))
+    activate_and_locate_target_window(parent, "600137", "【梯度热榜】浪潮软件 晋级核心领涨")
     
     # 断言：必须自动切换到 Tab 1 (🔥 梯度热榜)！
     assert dlg.tabs.currentIndex() == 1, f"未能自动切换至 Tab 1，当前为: {dlg.tabs.currentIndex()}"
@@ -187,6 +191,8 @@ def test_toast_click_direct_locate_fusion_ladder(qapp):
     assert len(selected_items) > 0, "未能精准高亮选中标的行！"
     sel_code = dlg.tbl_hot_pool.item(selected_items[0].row(), 1).text().strip()
     assert sel_code == "600137", f"选中的股票代码不匹配: {sel_code}"
+    parent.close()
+    dlg.close()
 
 
 def test_alert_notifier_shutdown_and_sandbox_mute():
@@ -205,3 +211,8 @@ def test_alert_notifier_shutdown_and_sandbox_mute():
     # 在已注销状态下尝试推送新信号，必须静默拦截
     notifier.notify_special_signal("600000", "浦发银行", "测试", is_force=True)
     assert len(notifier._notify_queue) == 0
+
+    # 恢复单例状态，确保测试隔离不污染后续测试用例
+    notifier._is_shutdown = False
+    notifier._shutting_down = False
+    notifier._voice_stop_event.clear()

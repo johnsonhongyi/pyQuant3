@@ -702,7 +702,7 @@ JSON_Market_Center_CountURL = "https://vip.stock.finance.sina.com.cn/quotes_serv
 SINA_Market_KEY = {'sh': 'sh_a', 'sz': 'sz_a', 'cyb': 'cyb','kcb':'kcb','bj':'hs_bjs'}
 # https://vip.stock.finance.sina.com.cn/mkt/#bjs_root web开发者工具
 SINA_Market_COLUMNS = ['code', 'name', 'trade', 'buy', 'percent',
-                       'open', 'high', 'low', 'volume', 'ticktime', 'ratio']
+                       'open', 'high', 'low', 'volume', 'ticktime', 'ratio', 'amount']
 # SINA_Total_Columns_Clean = ['code', 'name', 'trade', 'buy','bid1','bid1_volume','ask1',
 # 'ask1_volume', 'percent', 'open', 'close', 'high', 'low', 'volume',
 # 'ratio']
