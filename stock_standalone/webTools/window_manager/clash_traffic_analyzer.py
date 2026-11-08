@@ -7,13 +7,13 @@
    - 启动、唤醒及点击「强制从路由同步」时，若检测到系统已跨零点进入新的一天（如从 2026-11-07 跨入 2026-11-08），
      自动刷新日期下拉框并切换至今日最新日期；
 2. 探测路由器与 Clash 核心 REST API 状态及华硕 TrafficAnalyzer 联动；
-3. 全表支持点击表头按【总流量、占比、请求次数、最新流量时间】数值/时间精准排序（NumericSortTableWidgetItem）；
+3. 全表支持点击表头按【总流量、占比、采样记录数、最新流量时间】数值/时间精准排序（NumericSortTableWidgetItem）；
 4. 全景分类透视：OpenAI (ChatGPT主接口与前端沙盒)、Google Cloud Code & Antigravity、
    Google 基础服务、社交浏览、开发工具依赖、未分类杂项，并展示每类的最新流量时间；
 5. 微软与 Office 365 生态专项合规审计：核查是否 100% 直连 DIRECT，杜绝代理偷跑；
-6. 实时与最近流量流水透视：精确展示最新一条流量时间戳、同步时间、以及最近发生的流量请求明细；
+6. 实时与最近流量流水透视：精确展示最新一条流量时间戳、同步时间、以及最近发生的流量采样明细；
 7. 异常流量主动捕捉与雷达告警：
-   - 高频死循环重试风暴告警 (请求数 >= 300 次)
+   - 末尾5分钟采样大流量提示（>= 50 MiB；不推断重试）
    - 未批准的代理流量告警 (微软/Office 或未经允许的大流量走代理)
    - 突发激增流量告警 (单域名占比超 20% 且 > 500MB)
 """
@@ -223,6 +223,7 @@ class ClashTrafficEngine:
         total_up = 0
         total_direct = 0
         total_proxy = 0
+        proxy_domain_bytes = defaultdict(int)
 
         first_record_ts = ""
         latest_record_ts = ""
@@ -248,6 +249,10 @@ class ClashTrafficEngine:
         ms_audit_map = defaultdict(lambda: [0, 0, set(), set(), False, ""])
         # 最近流量流水记录 (按日志顺序收集，末尾即最新)
         flow_events = []
+        # TSV rows are thresholded byte samples, not requests or unique connections.
+        # Keep the legacy `conns` fields for existing callers.
+        timed_samples = []
+        hourly_samples = defaultdict(lambda: [0, 0, 0])
 
         lines = content.splitlines()
         for line in lines:
@@ -277,12 +282,27 @@ class ClashTrafficEngine:
                 latest_flow_ts = ts
 
             b = down + up
+            try:
+                # Python 3.9 fromisoformat requires a colon in the UTC offset.
+                normalized_ts = re.sub(r'([+-]\d{2})(\d{2})$', r'\1:\2', ts)
+                parsed_ts = datetime.datetime.fromisoformat(normalized_ts)
+                sample_time = parsed_ts.timestamp()
+            except (ValueError, OverflowError, OSError):
+                sample_time = None
+            if sample_time is not None:
+                timed_samples.append((sample_time, src_ip, domain, b, ts))
+                hour = parsed_ts.strftime('%Y-%m-%d %H:00')
+                bucket = hourly_samples[(hour, src_ip, domain, chain)]
+                bucket[0] += down
+                bucket[1] += up
+                bucket[2] += 1
             total_down += down
             total_up += up
 
             is_proxy = (chain != "DIRECT" and not chain.endswith(">DIRECT") and chain != "-")
             if is_proxy:
                 total_proxy += b
+                proxy_domain_bytes[domain] += b
             else:
                 total_direct += b
 
@@ -365,57 +385,66 @@ class ClashTrafficEngine:
         # -------------------------------------------------------------
         anomalies = []
 
-        # 1. 死循环重试风暴检测 (如旧版 Codex 桌面桥偷跑特征)
-        for dom, item in domain_map.items():
-            b, down, up, cnt, chains, ips, is_px, last_ts = item
-            if is_px and cnt >= 300:
-                is_cg = "chatgpt.com" in dom.lower()
+        # 1. Evidence is sampled bytes within a fixed time window, never retry count.
+        # Anchor to the latest valid sample in the selected data, including history.
+        if timed_samples:
+            window_end = max(row[0] for row in timed_samples)
+            window_samples = defaultdict(lambda: [0, 0, ""])
+            for sample_time, src_ip, dom, b, ts in timed_samples:
+                if window_end - 300 < sample_time <= window_end:
+                    window_samples[(src_ip, dom)][0] += b
+                    window_samples[(src_ip, dom)][1] += 1
+                    window_samples[(src_ip, dom)][2] = max(window_samples[(src_ip, dom)][2], ts)
+            for (src_ip, dom), (b, cnt, last_ts) in window_samples.items():
+                if b < 50 * (1024 ** 2):
+                    continue
                 anomalies.append({
-                    "level": "CRITICAL" if cnt >= 1000 else "HIGH",
+                    "level": "MEDIUM",
                     "domain": dom,
-                    "type": "高频死循环重试风暴",
+                    "type": "数据末尾5分钟大流量（待核实）",
                     "traffic_mb": b / (1024 ** 2),
                     "conns": cnt,
                     "last_ts": last_ts,
-                    "ips": list(ips),
-                    "desc": f"单日连接高达 {cnt} 次！疑似后台离线重试或循环拉取。" + (" (Codex桌面桥已于今天下午部署熔断根治)" if is_cg else ""),
-                    "action": "建议检查相关客户端或开启自检防火墙排空会话"
+                    "ips": [src_ip],
+                    "desc": f"设备 {src_ip} 在所选数据末尾5分钟内记录 {b / (1024 ** 2):.2f} MiB、{cnt} 条采样；无法推断 HTTP 请求次数或重试。",
+                    "action": "按同一时间段匹配本机进程字节计数及连接；核实下载用途"
                 })
 
-        # 2. 微软/Office 走代理违规检测
+        # 2. 微软/Office 代理命中（策略核对）检测
         ms_violations = [item for item in ms_audit_map.items() if item[1][4]]
         if ms_violations:
             for dom, item in ms_violations:
                 b, cnt, chains, ips, is_violation, last_ts = item
                 anomalies.append({
-                    "level": "HIGH",
+                    "level": "MEDIUM",
                     "domain": dom,
-                    "type": "微软/Office 走代理违规",
+                    "type": "微软/Office 代理命中（策略核对）",
                     "traffic_mb": b / (1024 ** 2),
                     "conns": cnt,
                     "last_ts": last_ts,
                     "ips": list(ips),
-                    "desc": f"微软/Office 域名命中代理策略组 [{', '.join(list(chains)[:2])}]，违背国内直连策略！",
-                    "action": "需在路由器 merlinclash-ai-rules.sh 添加 DOMAIN-SUFFIX 直连规则"
+                    "desc": f"微软/Office 域名命中代理策略组 [{', '.join(list(chains)[:2])}]；需核对该域名的直连要求，不代表安全事件。",
+                    "action": "核对域名策略与源设备；确认后再调整规则"
                 })
 
-        # 3. 突发大流量突增检测 (非流媒体且流量 > 500MB，占比代理 > 20%)
+        # 3. 累计高占比流量提示，不据此推断瞬时突增或重试。
         if total_proxy > 0:
             for dom, item in domain_map.items():
                 b, down, up, cnt, chains, ips, is_px, last_ts = item
-                pct = (b / total_proxy) * 100
+                proxy_bytes = proxy_domain_bytes[dom]
+                pct = (proxy_bytes / total_proxy) * 100
                 is_media = any(k in dom.lower() for k in ["video", "youtube", "googlevideo", "twimg", "storage.googleapis.com"])
-                if is_px and b > 500 * (1024 ** 2) and pct >= 20.0 and not is_media:
+                if is_px and proxy_bytes > 500 * (1024 ** 2) and pct >= 20.0 and not is_media:
                     if not any(a["domain"] == dom for a in anomalies):
                         anomalies.append({
                             "level": "MEDIUM",
                             "domain": dom,
-                            "type": "突发高占比大流量",
-                            "traffic_mb": b / (1024 ** 2),
+                            "type": "累计高占比代理流量（待核实）",
+                            "traffic_mb": proxy_bytes / (1024 ** 2),
                             "conns": cnt,
                             "last_ts": last_ts,
                             "ips": list(ips),
-                            "desc": f"单域名消耗 {(b/(1024**3)):.2f} GB，占当日 Clash 总代理流量的 {pct:.1f}%",
+                            "desc": f"所选数据累计代理流量 {(proxy_bytes/(1024**3)):.2f} GiB，占已采样代理流量 {pct:.1f}%；域名源设备 {', '.join(sorted(ips))}。累计值不代表当前速度或重试。",
                             "action": "确认是否为正常模型传输或开发依赖批量拉取"
                         })
 
@@ -433,6 +462,7 @@ class ClashTrafficEngine:
             "latest_record_ts": latest_record_ts,
             "latest_flow_ts": latest_flow_ts or latest_record_ts,
             "total_flow_records": len(flow_events),
+            "hourly_samples": dict(hourly_samples),
             "recent_events": recent_events,
             "categories": categories,
             "domain_map": domain_map,
@@ -589,7 +619,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
         self.card_total = self._create_card("📊 全天总流量", "-- GB", "下行: -- | 上行: --", "#38bdf8")
         self.card_direct = self._create_card("🟢 国内直连 (DIRECT)", "-- GB", "占比: --% (物理免翻墙直出)", "#4ade80")
         self.card_proxy = self._create_card("🔵 Clash 代理 (PROXY)", "-- GB", "消耗境外机场节点配额", "#818cf8")
-        self.card_anomalies = self._create_card("🛡️ 异常与风暴雷达", "-- 个", "未检测到离线死循环", "#fbbf24")
+        self.card_anomalies = self._create_card("🛡️ 异常与风暴雷达", "-- 个", "采样数据待分析", "#fbbf24")
 
         cards_layout.addWidget(self.card_total)
         cards_layout.addWidget(self.card_direct)
@@ -627,12 +657,77 @@ class ClashTrafficAnalyzerDialog(QDialog):
         self.tab_ms_audit = self._build_ms_audit_tab()
         self.tab_widget.addTab(self.tab_ms_audit, "🛡️ 微软/Office 专项直连审计")
 
+        self.tab_hourly = self._build_hourly_tab()
+        self.tab_widget.addTab(self.tab_hourly, "🕒 小时流量定位")
+
         main_layout.addWidget(self.tab_widget)
 
         # 底部状态
         self.lbl_footer = QLabel("就绪")
         self.lbl_footer.setStyleSheet("color: #94a3b8; font-size: 12px;")
         main_layout.addWidget(self.lbl_footer)
+
+    def _build_hourly_tab(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        hint = QLabel("按选定日期的采样时间分小时；选择小时并输入设备 IP 或域名筛选。字节为采样增量，可能遗漏短连接；不包含进程、请求路径或请求次数。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("小时"))
+        self.hour_filter = QComboBox()
+        self.hour_filter.addItem("全部小时", "")
+        self.hour_filter.currentIndexChanged.connect(self._refresh_hourly)
+        controls.addWidget(self.hour_filter)
+        self.hour_search = QLineEdit()
+        self.hour_search.setPlaceholderText("筛选设备 IP 或域名")
+        self.hour_search.textChanged.connect(self._refresh_hourly)
+        controls.addWidget(self.hour_search)
+        layout.addLayout(controls)
+        self.hour_summary = QLabel("等待采样数据")
+        layout.addWidget(self.hour_summary)
+        self.table_hourly = QTableWidget()
+        self.table_hourly.setColumnCount(8)
+        self.table_hourly.setHorizontalHeaderLabels(["小时", "源设备 IP", "目标域名", "下载 MiB", "上传 MiB", "合计 MiB", "采样记录数", "策略链"])
+        self.table_hourly.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table_hourly.horizontalHeader().setStretchLastSection(True)
+        self.table_hourly.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table_hourly.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._enable_table_sorting(self.table_hourly)
+        layout.addWidget(self.table_hourly)
+        return w
+
+    def _refresh_hourly(self, *_):
+        if not hasattr(self, 'table_hourly'):
+            return
+        buckets = (self._current_result or {}).get('hourly_samples', {})
+        selected = self.hour_filter.currentData() or ''
+        query = self.hour_search.text().strip().lower()
+        rows = [(key, value) for key, value in buckets.items()
+                if (not selected or key[0] == selected)
+                and (not query or query in key[1].lower() or query in key[2].lower())]
+        self.table_hourly.setSortingEnabled(False)
+        self.table_hourly.setRowCount(len(rows))
+        for i, ((hour, ip, domain, chain), (down, up, count)) in enumerate(sorted(rows, key=lambda row: row[1][0] + row[1][1], reverse=True)):
+            for col, value in enumerate((hour, ip, domain, down, up, down + up, count, chain)):
+                shown = f'{value / (1024 ** 2):.2f}' if col in (3, 4, 5) else str(value)
+                self.table_hourly.setItem(i, col, NumericSortTableWidgetItem(shown, value))
+        self.table_hourly.setSortingEnabled(True)
+        down = sum(value[0] for _, value in rows)
+        up = sum(value[1] for _, value in rows)
+        self.hour_summary.setText(f'当前筛选：下载 {down / (1024 ** 2):.2f} MiB，上传 {up / (1024 ** 2):.2f} MiB；{len(rows)} 组。')
+
+    def _populate_hourly(self, result):
+        selected = self.hour_filter.currentData() or ''
+        hours = sorted({key[0] for key in result.get('hourly_samples', {})}, reverse=True)
+        self.hour_filter.blockSignals(True)
+        self.hour_filter.clear()
+        self.hour_filter.addItem('全部小时', '')
+        for hour in hours:
+            self.hour_filter.addItem(hour, hour)
+        self.hour_filter.setCurrentIndex(max(0, self.hour_filter.findData(selected)))
+        self.hour_filter.blockSignals(False)
+        self._refresh_hourly()
 
     def _enable_table_sorting(self, table: QTableWidget):
         """开启表格点击表头排序与排序指示箭头"""
@@ -701,7 +796,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
         layout.addWidget(self.lbl_latest_flows_banner)
 
         sort_bar = QHBoxLayout()
-        lbl_sort_hint = QLabel("💡 提示: 点击下方任意表头列（如【总流量】、【请求连接数】、【最新流量时间】）可直接升序/降序排列")
+        lbl_sort_hint = QLabel("💡 提示: 点击下方任意表头列（如【总流量】、【采样记录数】、【最新流量时间】）可直接升序/降序排列")
         lbl_sort_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
         sort_bar.addWidget(lbl_sort_hint)
         sort_bar.addStretch()
@@ -711,7 +806,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
         btn_sort_traffic.clicked.connect(lambda: self.table_category.sortItems(1, Qt.SortOrder.DescendingOrder))
         sort_bar.addWidget(btn_sort_traffic)
 
-        btn_sort_conns = QPushButton("⬇️ 按连接数排序")
+        btn_sort_conns = QPushButton("⬇️ 按采样数排序")
         btn_sort_conns.setStyleSheet("padding: 3px 10px;")
         btn_sort_conns.clicked.connect(lambda: self.table_category.sortItems(3, Qt.SortOrder.DescendingOrder))
         sort_bar.addWidget(btn_sort_conns)
@@ -725,7 +820,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
         self.table_category = QTableWidget()
         self.table_category.setColumnCount(7)
         self.table_category.setHorizontalHeaderLabels([
-            "业务分类与生态", "总流量 (MB/GB)", "在代理中占比", "请求连接数", "最新流量时间", "主要特征域名", "合规/状态"
+            "业务分类与生态", "总流量 (MB/GB)", "在代理中占比", "采样记录数", "最新流量时间", "主要特征域名", "合规/状态"
         ])
         self.table_category.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table_category.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -816,7 +911,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
         self.table_anomalies = QTableWidget()
         self.table_anomalies.setColumnCount(7)
         self.table_anomalies.setHorizontalHeaderLabels([
-            "风险等级", "异常类型", "目标域名", "单日流量", "请求次数", "最后活跃时间", "诊断说明与处置建议"
+            "风险等级", "异常类型", "目标域名", "统计流量", "采样记录数", "最后活跃时间", "诊断说明与处置建议"
         ])
         self.table_anomalies.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         self.table_anomalies.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -852,7 +947,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
         btn_dom_sort_traffic.clicked.connect(lambda: self.table_domains.sortItems(2, Qt.SortOrder.DescendingOrder))
         filter_bar.addWidget(btn_dom_sort_traffic)
 
-        btn_dom_sort_conns = QPushButton("⬇️ 按请求次数")
+        btn_dom_sort_conns = QPushButton("⬇️ 按采样记录数")
         btn_dom_sort_conns.setStyleSheet("padding: 4px 8px;")
         btn_dom_sort_conns.clicked.connect(lambda: self.table_domains.sortItems(5, Qt.SortOrder.DescendingOrder))
         filter_bar.addWidget(btn_dom_sort_conns)
@@ -874,7 +969,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
         self.table_domains = QTableWidget()
         self.table_domains.setColumnCount(8)
         self.table_domains.setHorizontalHeaderLabels([
-            "域名", "走代理", "总流量 (MB)", "下行 (MB)", "上行 (MB)", "请求次数", "最新流量时间", "命中策略链"
+            "域名", "走代理", "总流量 (MB)", "下行 (MB)", "上行 (MB)", "采样记录数", "最新流量时间", "命中策略链"
         ])
         self.table_domains.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table_domains.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -906,7 +1001,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
         self.table_ms = QTableWidget()
         self.table_ms.setColumnCount(7)
         self.table_ms.setHorizontalHeaderLabels([
-            "微软/Office 目标域名", "合规状态", "实际流量 (MB)", "连接数", "最新流量时间", "命中策略链", "发起设备源 IP"
+            "微软/Office 目标域名", "合规状态", "实际流量 (MB)", "采样记录数", "最新流量时间", "命中策略链", "发起设备源 IP"
         ])
         self.table_ms.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table_ms.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -1095,7 +1190,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
 
         anom_cnt = len(result["anomalies"])
         if anom_cnt == 0:
-            self._update_card(self.card_anomalies, "0 个告警", "全网流量健康，无异常死循环", "#4ade80")
+            self._update_card(self.card_anomalies, "0 个告警", "未达到告警阈值；采样不能判定请求或重试", "#4ade80")
         else:
             crit_cnt = sum(1 for a in result["anomalies"] if a["level"] in ["CRITICAL", "HIGH"])
             color = "#ef4444" if crit_cnt > 0 else "#fbbf24"
@@ -1108,11 +1203,12 @@ class ClashTrafficAnalyzerDialog(QDialog):
         self._populate_anomalies_table(result)
         self._populate_domains_table(result)
         self._populate_ms_audit_table(result)
+        self._populate_hourly(result)
 
         self.lbl_footer.setText(
             f"审计完成 · 数据来源: {result['source_desc']} · "
             f"同步时间: {sync_time_str} · 最新流量记录时间: {latest_flow_full} "
-            f"(共 {result.get('total_flow_records', 0)} 条连接流水)"
+            f"(共 {result.get('total_flow_records', 0)} 条流量采样)"
         )
 
     def _on_data_error(self, err_msg: str):
@@ -1153,7 +1249,7 @@ class ClashTrafficAnalyzerDialog(QDialog):
 
         joined = " &nbsp;│&nbsp; ".join(snippets)
         self.lbl_latest_flows_banner.setText(
-            f"{hist_prefix}📡 <b>最新流量时刻 ({latest_ts}) 最近 5 笔活跃连接</b> (点击【⏱️ 最近实时流量流水】标签查看全部):<br/>{joined}"
+            f"{hist_prefix}📡 <b>最新流量时刻 ({latest_ts}) 最近 5 条流量采样</b> (点击【⏱️ 最近实时流量流水】标签查看全部):<br/>{joined}"
         )
 
     # -------------------------------------------------------------
@@ -1328,13 +1424,13 @@ class ClashTrafficAnalyzerDialog(QDialog):
         self.table_anomalies.setRowCount(0)
 
         if not anomalies:
-            self.lbl_radar_summary.setText("🛡️ <b>雷达智能诊断</b>: 当前审计日期未发现高频死循环重试风暴或非批准代理违规，微软与 Office 遥测 100% 直连合规，全网流量健康。")
+            self.lbl_radar_summary.setText("🛡️ <b>雷达智能诊断</b>: 所选采样未达到已配置告警条件；采样不能覆盖全部流量，也不能判定请求次数或重试。")
             self.lbl_radar_summary.setStyleSheet("background: #14532d; border: 1px solid #16a34a; padding: 10px; border-radius: 6px; font-size: 13px; color: #bbf7d0;")
             self.table_anomalies.setSortingEnabled(True)
             return
 
         crit_cnt = sum(1 for a in anomalies if a["level"] in ["CRITICAL", "HIGH"])
-        summary_text = f"🚨 <b>雷达智能诊断</b>: 共捕捉到 <b>{len(anomalies)}</b> 起异常流量事件（其中 <b>{crit_cnt}</b> 起高危/严重），详见下方处置建议："
+        summary_text = f"🚨 <b>雷达智能诊断</b>: 共捕捉到 <b>{len(anomalies)}</b> 项流量与策略提示（其中 <b>{crit_cnt}</b> 起高危/严重），详见下方处置建议："
         self.lbl_radar_summary.setText(summary_text)
         self.lbl_radar_summary.setStyleSheet("background: #450a0a; border: 1px solid #dc2626; padding: 10px; border-radius: 6px; font-size: 13px; color: #fecaca;")
 

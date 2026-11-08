@@ -27,13 +27,14 @@ class EngineCatalogTests(unittest.TestCase):
         self.assertTrue(self.catalog.refresh_idle(self.now))
         self.assertFalse(self.catalog.refresh_idle(self.now+61))
         self.models=self.models+[{'id':'new-family','efforts':['high'],'default_effort':'high'}]
-        self.assertTrue(self.catalog.refresh_idle(self.now+301))
-        self.assertEqual(len(self.catalog.models),2)
+        self.assertFalse(self.catalog.refresh_idle(self.now+301))
+        self.assertEqual(len(self.catalog.models),1)
+        self.assertEqual(self.calls,['old'])
         restarted=self.make()
         self.assertTrue(restarted.status()['catalog_stale'])
         self.assertTrue(restarted.refresh_idle(self.now+302))
         self.assertFalse(restarted.status()['catalog_stale'])
-        self.assertEqual(self.calls,['old','old','old'])
+        self.assertEqual(self.calls,['old','old'])
 
     def test_midnight_is_hong_kong_not_utc(self):
         self.catalog.refresh_idle(self.now)
@@ -58,7 +59,7 @@ class EngineCatalogTests(unittest.TestCase):
         self.assertFalse(self.catalog.refresh_idle(self.now+122))
         self.assertEqual(self.calls,['old','new'])
         self.broken=False
-        self.assertTrue(self.catalog.refresh_idle(self.now+362))
+        self.assertTrue(self.catalog.refresh_idle(self.now+3662))
         self.assertEqual(self.catalog.engine,'new')
 
     def test_same_path_replacement_is_detected_and_empty_catalog_rejected(self):

@@ -314,11 +314,6 @@ def sync_ai(db, state, now):
         # can name the real reason instead of always blaming the desktop.
         state["auto_research_admission"] = gate
     db.execute("UPDATE ai_jobs SET status='expired' WHERE status IN ('queued','running') AND expires_at<=?", (now.isoformat(),))
-    try:
-        db.execute("UPDATE automatic_research_runs SET usage_known=1, total_tokens=COALESCE(total_tokens, 0) WHERE usage_known=0 AND job_id IN (SELECT id FROM ai_jobs WHERE status IN ('expired','failed','cancelled','completed'))")
-    except sqlite3.OperationalError as exc:
-        if 'no such table' not in str(exc):
-            raise
     runtime_row = db.execute('SELECT body FROM desktop_chat_config WHERE id=1').fetchone()
     policy = json.loads(runtime_row[0]) if runtime_row else {}
     rows = db.execute("SELECT id,status,question,created_at,finished_at,result,evidence_hash,trade_date,context,lease_token FROM ai_jobs ORDER BY created_at DESC LIMIT 20").fetchall()

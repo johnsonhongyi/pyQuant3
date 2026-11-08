@@ -40,7 +40,7 @@ APP_PROFILE_VERIFIED_KEY = "__app_live_verified"
 
 # 2. 编辑器集成环境 Antigravity IDE
 IDE_DB_PATH = os.path.expandvars(r"%APPDATA%\Antigravity IDE\User\globalStorage\state.vscdb")
-IDE_EXE_PATH = r"<INSTALL_DIR>\AntigravityIDE\Antigravity IDE.exe"
+IDE_EXE_PATH = r"D:\JohnsonProgram\AntigravityIDE\Antigravity IDE.exe"
 IDE_NAME = "Antigravity IDE"
 IDE_TITLE = "💻 Antigravity IDE (开发环境)"
 

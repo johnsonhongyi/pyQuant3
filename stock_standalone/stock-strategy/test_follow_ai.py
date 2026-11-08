@@ -173,6 +173,15 @@ class AIFollowTests(unittest.TestCase):
         self.assertIsNone(ai.enqueue(self.db, self.state, NOW, force=True))
         self.assertEqual(self.state['auto_research_status'], 'usage_unsettled')
 
+    def test_terminal_unknown_usage_remains_unsettled_after_sync(self):
+        job = ai.enqueue(self.db, self.state, NOW)
+        self._runs([(NOW.date().isoformat(), None, 0)])
+        self.db.execute("UPDATE automatic_research_runs SET job_id=?", (job,))
+        self.db.execute("UPDATE ai_jobs SET status='failed' WHERE id=?", (job,))
+        ai.sync_ai(self.db, self.state, NOW)
+        self.assertEqual(self.db.execute("SELECT total_tokens,usage_known FROM automatic_research_runs").fetchone(), (None, 0))
+        self.assertEqual(ai.admission(self.db, NOW)['status'], 'usage_unsettled')
+
     def test_cleared_usage_stops_counting_against_the_daily_limit(self):
         self._runs([(NOW.date().isoformat(), 1000, 1)] * 3)
         self.db.execute('ALTER TABLE automatic_research_runs ADD COLUMN cleared INTEGER NOT NULL DEFAULT 0')

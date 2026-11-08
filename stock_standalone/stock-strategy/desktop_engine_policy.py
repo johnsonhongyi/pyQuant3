@@ -37,7 +37,7 @@ class EngineCatalog:
             candidate=self.discover() or self.engine
             fingerprint=self.identity(candidate)
             changed=fingerprint!=self.fingerprint
-            if not force and self.validated and self.models and not changed and day==self.day and now-self.fetched_at<300:return False
+            if not force and self.validated and self.models and not changed and day==self.day:return False
             if not force and now<self.retry_at:return False
             models=self.probe(candidate)
             if not models:raise ValueError('empty model catalog')
@@ -51,10 +51,10 @@ class EngineCatalog:
             self.retry_at=0
             return True
         except (OSError,ValueError,KeyError,TypeError,TimeoutError,queue.Empty,sqlite3.Error) as exc:
-            self.last_error=type(exc).__name__;self.retry_at=now+300
+            self.last_error=type(exc).__name__;self.retry_at=now+3600
             return False
 
     def status(self):
-        return {'catalog_refresh':'startup_and_300s_idle','engine_switch':'idle_validated',
+        return {'catalog_refresh':'startup_daily_or_engine_change','engine_switch':'idle_validated',
                 'engine_update_error':self.last_error,'catalog_day':self.day,
                 'catalog_stale':not self.validated or self.last_error is not None}
