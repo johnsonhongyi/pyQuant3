@@ -76,10 +76,10 @@ echo.
 set "NEED_CLEAN=0"
 
 for %%P in (
-    <USER_HOME>\anaconda3\Library\usr\bin
-    <USER_HOME>\anaconda3\Library\mingw-w64\bin
+    "%USERPROFILE%\anaconda3\Library\usr\bin"
+    "%USERPROFILE%\anaconda3\Library\mingw-w64\bin"
     "C:\Program Files\Git\cmd"
-    <USER_HOME>\scoop\shims
+    "%USERPROFILE%\scoop\shims"
 ) do (
     echo !PATH! | findstr /I "%%~P" >nul
     if not errorlevel 1 (
@@ -90,10 +90,10 @@ for %%P in (
 
 if "%NEED_CLEAN%"=="1" (
     echo [INFO] Cleaning conflicting paths...
-    set "PATH=%PATH:<USER_HOME>\anaconda3\Library\usr\bin;=%"
-    set "PATH=%PATH:<USER_HOME>\anaconda3\Library\mingw-w64\bin;=%"
+    set "PATH=%PATH:"%USERPROFILE%\anaconda3\Library\usr\bin";=%"
+    set "PATH=%PATH:"%USERPROFILE%\anaconda3\Library\mingw-w64\bin";=%"
     set "PATH=%PATH:C:\Program Files\Git\cmd;=%"
-    set "PATH=%PATH:<USER_HOME>\scoop\shims;=%"
+    set "PATH=!PATH:%USERPROFILE%\scoop\shims;=!" & set "PATH=!PATH:%USERPROFILE%\scoop\shims=!"
 ) else (
     echo [SUCCESS] No conflicting paths detected.
 )
@@ -103,7 +103,7 @@ echo Configuring sccache...
 set SCCACHE_DIR=D:\sccache
 set SCCACHE_CACHE_SIZE=50G
 
-set "PATH=<USER_HOME>\scoop\apps\sccache\current;%PATH%"
+set "PATH=%USERPROFILE%\scoop\apps\sccache\current;%PATH%"
 
 echo [INFO] Compiler set to sccache gcc
 set CC=sccache gcc
@@ -133,7 +133,7 @@ if not errorlevel 1 (
     for /f "delims=" %%S in ('where sh') do (
         echo [WARNING] sh.exe detected from: %%S
         echo [WARNING] Temporarily removing scoop sh to avoid interfering with Nuitka.
-        set "PATH=%PATH:<USER_HOME>\scoop\shims;=%"
+        set "PATH=!PATH:%USERPROFILE%\scoop\shims;=!" & set "PATH=!PATH:%USERPROFILE%\scoop\shims=!"
     )
 )
 echo.

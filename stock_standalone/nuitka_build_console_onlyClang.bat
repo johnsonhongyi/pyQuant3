@@ -105,24 +105,22 @@ echo.
 set "NEED_CLEAN=0"
 
 for %%P in (
-    <USER_HOME>\anaconda3\Library\usr\bin
-    <USER_HOME>\anaconda3\Library\mingw-w64\bin
+    "%USERPROFILE%\anaconda3\Library\usr\bin"
+    "%USERPROFILE%\anaconda3\Library\mingw-w64\bin"
     "C:\Program Files\Git\cmd"
-    <USER_HOME>\scoop\shims
+    "%USERPROFILE%\scoop\shims"
 ) do (
-    echo !PATH! | findstr /I "%%~P" >nul
+    echo !PATH! | findstr /I /C:"%%~P" >nul
     if not errorlevel 1 (
         echo [WARNING] Conflicting path detected: %%~P
         set "NEED_CLEAN=1"
+        set "PATH=!PATH:%%~P;=!"
+        set "PATH=!PATH:%%~P=!"
     )
 )
 
-if "%NEED_CLEAN%"=="1" (
-    echo [INFO] Cleaning conflicting paths...
-    set "PATH=%PATH:<USER_HOME>\anaconda3\Library\usr\bin;=%"
-    set "PATH=%PATH:<USER_HOME>\anaconda3\Library\mingw-w64\bin;=%"
-    set "PATH=%PATH:C:\Program Files\Git\cmd;=%"
-    set "PATH=%PATH:<USER_HOME>\scoop\shims;=%"
+if "!NEED_CLEAN!"=="1" (
+    echo [INFO] Conflicting paths cleaned from PATH.
 ) else (
     echo [SUCCESS] No conflicting paths detected.
 )
@@ -136,7 +134,7 @@ echo Configuring STRICT LLVM Clang mode...
 set SCCACHE_DIR=D:\sccache
 set SCCACHE_CACHE_SIZE=50G
 
-set "PATH=<USER_HOME>\scoop\apps\sccache\current;%PATH%"
+set "PATH=%USERPROFILE%\scoop\apps\sccache\current;%PATH%"
 where sccache >nul 2>&1
 if not errorlevel 1 (
     sccache --start-server >nul 2>&1
@@ -151,8 +149,8 @@ set "CLANG_EXE="
 set "USE_CLANG=0"
 
 :: ===== ONLY ACCEPT CLANG =====
-if exist "<USER_HOME>\scoop\apps\llvm\current\bin\clang.exe" (
-    set "CLANG_EXE=<USER_HOME>\scoop\apps\llvm\current\bin\clang.exe"
+if exist "%USERPROFILE%\scoop\apps\llvm\current\bin\clang.exe" (
+    set "CLANG_EXE=%USERPROFILE%\scoop\apps\llvm\current\bin\clang.exe"
     set "USE_CLANG=1"
 )
 
@@ -229,7 +227,7 @@ if not errorlevel 1 (
     for /f "delims=" %%S in ('where sh') do (
         echo [WARNING] sh.exe detected from: %%S
         echo [WARNING] Temporarily removing scoop sh to avoid interfering with Nuitka.
-        set "PATH=%PATH:<USER_HOME>\scoop\shims;=%"
+        set "PATH=!PATH:%USERPROFILE%\scoop\shims;=!" & set "PATH=!PATH:%USERPROFILE%\scoop\shims=!"
     )
 )
 echo.

@@ -29,8 +29,8 @@ set "CMD_BASE_DIR=%~dp0"
 if not exist "!CMD_BASE_DIR!\nuitka_build_ats_console_onlyClang.bat" (
     if exist "%ROOT_DIR%\nuitka_build_ats_console_onlyClang.bat" (
         set "CMD_BASE_DIR=%ROOT_DIR%"
-    ) else if exist "<USER_HOME>\nuitka_build_ats_console_onlyClang.bat" (
-        set "CMD_BASE_DIR=<USER_HOME>"
+    ) else if exist "%USERPROFILE%\nuitka_build_ats_console_onlyClang.bat" (
+        set "CMD_BASE_DIR=%USERPROFILE%"
     )
 )
 
@@ -403,7 +403,7 @@ echo          【手动清理模式】Nuitka 编译缓存与运行时解包目�
 echo ================================================================================
 set "CLEAN_SCRIPT=!CMD_BASE_DIR!\clean_nuitka_cache.bat"
 if not exist "!CLEAN_SCRIPT!" set "CLEAN_SCRIPT=%ROOT_DIR%\clean_nuitka_cache.bat"
-if not exist "!CLEAN_SCRIPT!" set "CLEAN_SCRIPT=<USER_HOME>\clean_nuitka_cache.bat"
+if not exist "!CLEAN_SCRIPT!" set "CLEAN_SCRIPT=%USERPROFILE%\clean_nuitka_cache.bat"
 
 if not exist "!CLEAN_SCRIPT!" (
     echo [错误] 找不到清理脚本 clean_nuitka_cache.bat
@@ -470,7 +470,7 @@ def generate():
     crlf_content = CMD_CONTENT.replace("\r\n", "\n").replace("\n", "\r\n")
     targets = [
         Path("instock-nuitka-batch.cmd"),
-        Path("<USER_HOME>/instock-nuitka-batch.cmd"),
+        Path.home() / "instock-nuitka-batch.cmd",
     ]
     for t in targets:
         try:

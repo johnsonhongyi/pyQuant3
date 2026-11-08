@@ -20,10 +20,10 @@ echo.
 set "NEED_CLEAN=0"
 
 for %%P in (
-    <USER_HOME>\anaconda3\Library\usr\bin
-    <USER_HOME>\anaconda3\Library\mingw-w64\bin
+    "%USERPROFILE%\anaconda3\Library\usr\bin"
+    "%USERPROFILE%\anaconda3\Library\mingw-w64\bin"
     "C:\Program Files\Git\cmd"
-    <USER_HOME>\scoop\shims
+    "%USERPROFILE%\scoop\shims"
 ) do (
     echo !PATH! | findstr /I "%%~P" >nul
     if not errorlevel 1 (
@@ -34,10 +34,10 @@ for %%P in (
 
 if "%NEED_CLEAN%"=="1" (
     echo 🚿 正在清理干扰路径...
-    set "PATH=%PATH:<USER_HOME>\anaconda3\Library\usr\bin;=%"
-    set "PATH=%PATH:<USER_HOME>\anaconda3\Library\mingw-w64\bin;=%"
+    set "PATH=%PATH:"%USERPROFILE%\anaconda3\Library\usr\bin";=%"
+    set "PATH=%PATH:"%USERPROFILE%\anaconda3\Library\mingw-w64\bin";=%"
     set "PATH=%PATH:C:\Program Files\Git\cmd;=%"
-    set "PATH=%PATH:<USER_HOME>\scoop\shims;=%"
+    set "PATH=!PATH:%USERPROFILE%\scoop\shims;=!" & set "PATH=!PATH:%USERPROFILE%\scoop\shims=!"
 ) else (
     echo ✅ 未检测到冲突路径。
 )
@@ -68,7 +68,7 @@ if not errorlevel 1 (
     for /f "delims=" %%S in ('where sh') do (
         echo ⚠️ 检测到 sh.exe 来自：%%S
         echo 🚫 暂时移除 scoop 的 sh，防止干扰 Nuitka。
-        set "PATH=%PATH:<USER_HOME>\scoop\shims;=%"
+        set "PATH=!PATH:%USERPROFILE%\scoop\shims;=!" & set "PATH=!PATH:%USERPROFILE%\scoop\shims=!"
     )
 )
 echo.

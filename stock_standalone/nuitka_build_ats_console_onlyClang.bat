@@ -9,9 +9,9 @@ if defined ATS_PYTHON_EXEC (
     set "PYTHON_EXEC=%ATS_PYTHON_EXEC%"
 ) else if defined VIRTUAL_ENV (
     set "PYTHON_EXEC=%VIRTUAL_ENV%\Scripts\python.exe"
-) else if exist "<USER_HOME>\anaconda3\envs\tk_nuitka_env\python.exe" (
-    echo [SUCCESS] Dedicated Nuitka environment detected: <USER_HOME>\anaconda3\envs\tk_nuitka_env
-    set "PYTHON_EXEC=<USER_HOME>\anaconda3\envs\tk_nuitka_env\python.exe"
+) else if exist "%USERPROFILE%\anaconda3\envs\tk_nuitka_env\python.exe" (
+    echo [SUCCESS] Dedicated Nuitka environment detected: %USERPROFILE%\anaconda3\envs\tk_nuitka_env
+    set "PYTHON_EXEC=%USERPROFILE%\anaconda3\envs\tk_nuitka_env\python.exe"
 ) else (
     set "PYTHON_EXEC=python"
 )
@@ -81,23 +81,21 @@ if exist "%VS_VARS%" (
 )
 
 for %%P in (
-    <USER_HOME>\anaconda3\Library\usr\bin
-    <USER_HOME>\anaconda3\Library\mingw-w64\bin
+    "%USERPROFILE%\anaconda3\Library\usr\bin"
+    "%USERPROFILE%\anaconda3\Library\mingw-w64\bin"
     "C:\Program Files\Git\cmd"
-    <USER_HOME>\scoop\shims
+    "%USERPROFILE%\scoop\shims"
 ) do (
-    echo !PATH! | findstr /I "%%~P" >nul
+    echo !PATH! | findstr /I /C:"%%~P" >nul
     if not errorlevel 1 (
-        set "PATH=!PATH:<USER_HOME>\anaconda3\Library\usr\bin;=!"
-        set "PATH=!PATH:<USER_HOME>\anaconda3\Library\mingw-w64\bin;=!"
-        set "PATH=!PATH:C:\Program Files\Git\cmd;=!"
-        set "PATH=!PATH:<USER_HOME>\scoop\shims;=!"
+        set "PATH=!PATH:%%~P;=!"
+        set "PATH=!PATH:%%~P=!"
     )
 )
 
 set "SCCACHE_DIR=%~dp0.nuitka_cache\ats_sccache"
 set "SCCACHE_CACHE_SIZE=50G"
-set "PATH=<USER_HOME>\scoop\apps\sccache\current;%PATH%"
+set "PATH=%USERPROFILE%\scoop\apps\sccache\current;%PATH%"
 where sccache >nul 2>&1
 if not errorlevel 1 (
     sccache --start-server >nul 2>&1
@@ -109,8 +107,8 @@ if defined LOCALAPPDATA (
 echo [INFO] Nuitka compiler cache: clcache enabled (Windows Clang-cl native)
 
 set "CLANG_EXE="
-if exist "<USER_HOME>\scoop\apps\llvm\current\bin\clang.exe" (
-    set "CLANG_EXE=<USER_HOME>\scoop\apps\llvm\current\bin\clang.exe"
+if exist "%USERPROFILE%\scoop\apps\llvm\current\bin\clang.exe" (
+    set "CLANG_EXE=%USERPROFILE%\scoop\apps\llvm\current\bin\clang.exe"
 ) else if exist "C:\Program Files\LLVM\bin\clang.exe" (
     set "CLANG_EXE=C:\Program Files\LLVM\bin\clang.exe"
 ) else (

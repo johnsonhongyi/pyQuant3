@@ -84,11 +84,11 @@ if "!BUILD_RESULT!"=="0" (
             set /A "size_mb=%%~zF / 1048576"
             echo Target Exe: %%~fF [!size_mb! MB]
         )
-        if exist "<USER_HOME>\Documents\TDX\55188" (
-            echo [DEPLOY] Syncing 异动联动_Nuitka.exe to <USER_HOME>\Documents\TDX\55188...
-            copy /y "build\异动联动_Nuitka.exe" "<USER_HOME>\Documents\TDX\55188\异动联动_Nuitka.exe" >nul 2>&1
-            if exist "<USER_HOME>\Documents\TDX\55188\异动联动_Nuitka.exe" (
-                echo [SUCCESS] Auto-deployed to <USER_HOME>\Documents\TDX\55188\异动联动_Nuitka.exe
+        if exist "%USERPROFILE%\Documents\TDX\55188" (
+            echo [DEPLOY] Syncing 异动联动_Nuitka.exe to %USERPROFILE%\Documents\TDX\55188...
+            copy /y "build\异动联动_Nuitka.exe" "%USERPROFILE%\Documents\TDX\55188\异动联动_Nuitka.exe" >nul 2>&1
+            if exist "%USERPROFILE%\Documents\TDX\55188\异动联动_Nuitka.exe" (
+                echo [SUCCESS] Auto-deployed to %USERPROFILE%\Documents\TDX\55188\异动联动_Nuitka.exe
             )
         )
     )

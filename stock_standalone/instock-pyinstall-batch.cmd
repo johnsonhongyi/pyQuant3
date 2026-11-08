@@ -19,8 +19,8 @@ set "DIST_DIR=%ROOT_DIR%\dist"
 :: 自动定位各个子批处理所在目录
 set "CMD_BASE_DIR=%~dp0"
 if not exist "!CMD_BASE_DIR!\instock-pyinstall-ats-exe.cmd" (
-    if exist "<USER_HOME>\instock-pyinstall-ats-exe.cmd" (
-        set "CMD_BASE_DIR=<USER_HOME>"
+    if exist "%USERPROFILE%\instock-pyinstall-ats-exe.cmd" (
+        set "CMD_BASE_DIR=%USERPROFILE%"
     ) else if exist "%ROOT_DIR%\instock-pyinstall-ats-exe.cmd" (
         set "CMD_BASE_DIR=%ROOT_DIR%"
     )
