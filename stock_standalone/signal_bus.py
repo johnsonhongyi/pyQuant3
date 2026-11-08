@@ -209,10 +209,9 @@ def get_signal_bus() -> SignalBus:
     return _bus_instance
 
 
-***REMOVED***
+# =========================================================================
 # 统一发布接口
-***REMOVED***
-
+# =========================================================================
 def publish_standard_signal(signal: 'StandardSignal') -> BusEvent:
     """发布标准化信号"""
     return get_signal_bus().publish(

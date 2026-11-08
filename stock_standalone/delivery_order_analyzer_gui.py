@@ -32,9 +32,9 @@ except ImportError:
     from PyQt5.QtCore import Qt
 
 
-***REMOVED***
+# =========================================================================
 # 核心数据分析引擎 (DeliveryOrderEngine - 纯原生无三方重型库依赖)
-***REMOVED***
+# =========================================================================
 class DeliveryOrderEngine:
     """交割单数据解析与费率核算引擎 (极简原生高性能架构)"""
 
@@ -311,9 +311,9 @@ class DeliveryOrderEngine:
         self.report_markdown = md.strip()
 
 
-***REMOVED***
+# =========================================================================
 # 自定义高精度数值排序表格项 (NumericTableWidgetItem)
-***REMOVED***
+# =========================================================================
 class NumericTableWidgetItem(QtWidgets.QTableWidgetItem):
     """支持真实数值大小正逆序排序的表格单元格项"""
     def __init__(self, display_text: str, raw_val: float):
@@ -326,9 +326,9 @@ class NumericTableWidgetItem(QtWidgets.QTableWidgetItem):
         return super().__lt__(other)
 
 
-***REMOVED***
+# =========================================================================
 # GUI 主窗口组件 (DeliveryOrderAnalyzerWindow)
-***REMOVED***
+# =========================================================================
 class DeliveryOrderAnalyzerWindow(QtWidgets.QMainWindow):
     """交割单费率穿透分析统计主窗口"""
 
@@ -915,9 +915,9 @@ class DeliveryOrderAnalyzerWindow(QtWidgets.QMainWindow):
         self.table_repo.resizeColumnsToContents()
 
 
-***REMOVED***
+# =========================================================================
 # 启动入口函数
-***REMOVED***
+# =========================================================================
 def main():
     parser = argparse.ArgumentParser(description="交割单全佣金费率穿透分析工具")
     parser.add_argument("file_path", nargs="?", default=r"<USER_HOME>\Documents\20260909_交割单查询.txt", help="交割单文件路径")

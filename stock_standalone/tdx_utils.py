@@ -201,9 +201,9 @@ def isDigit(x):
     except ValueError:
         return False
 
-***REMOVED***
+# =========================================================================
 # 🐭 [NEW] Mouse Hook Trigger Integration
-***REMOVED***
+# =========================================================================
 class MouseClickState:
     __slots__ = ("last_click", "clicks", "double_flag")
     def __init__(self):

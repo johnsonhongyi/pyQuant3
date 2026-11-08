@@ -28,10 +28,9 @@ from JohnsonUtil import LoggerFactory
 logger = LoggerFactory.getLogger("ChannelSecondaryBuy")
 
 
-***REMOVED***
+# =========================================================================
 # 1. 结构状态机与分级枚举规范
-***REMOVED***
-
+# =========================================================================
 class SecondaryBuyStage:
     """次级买点 6 阶状态机"""
     DESCENDING_CHANNEL = "DESCENDING_CHANNEL"  # 1. 长期通道压制/下行寻底
@@ -49,10 +48,9 @@ TAG_IPO_VWAP_STABLE         = "IPO_VWAP_STABLE"
 TAG_IPO_BID_SURGE           = "IPO_BID_SURGE"
 
 
-***REMOVED***
+# =========================================================================
 # 2. 标准不可变交易计划 (IPOTradePlan) 数据容器
-***REMOVED***
-
+# =========================================================================
 @dataclass
 class IPOTradePlan:
     """标准不可变交易计划容器 (实盘买卖点绑定与全生命周期保护基石)"""
@@ -242,10 +240,9 @@ def calculate_rr_now(price: Any, plan: Any) -> Optional[float]:
         return None
 
 
-***REMOVED***
+# =========================================================================
 # 3. 极速纯 NumPy 辅助计算
-***REMOVED***
-
+# =========================================================================
 def _calc_slope_deg(y_arr: np.ndarray) -> float:
     """纯 NumPy 点积极速一维线性回归斜率角度 (-60° ~ +60°)，单次耗时 < 0.01ms"""
     m = len(y_arr)
@@ -264,10 +261,9 @@ def _calc_slope_deg(y_arr: np.ndarray) -> float:
     return float(math.atan(slope_pct * 1.5) * 180.0 / math.pi)
 
 
-***REMOVED***
+# =========================================================================
 # 4. 核心纯函数：evaluate_channel_secondary_buy
-***REMOVED***
-
+# =========================================================================
 def evaluate_channel_secondary_buy(
     df_60m: pd.DataFrame,
     df_day: Optional[pd.DataFrame] = None,

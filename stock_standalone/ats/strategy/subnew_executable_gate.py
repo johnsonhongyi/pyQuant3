@@ -37,10 +37,9 @@ from ats.strategy.subnew_trading_clock import (
 
 logger = LoggerFactory.getLogger("SubnewExecutableGate")
 
-***REMOVED***
+# =========================================================================
 # 稳定拒绝代码常量定义 (Stable Reject Codes)
-***REMOVED***
-
+# =========================================================================
 REJECT_MARKET_BLOCKED = "MARKET_BLOCKED"
 REJECT_PLAN_NONE = "PLAN_NONE"
 REJECT_INVALID_STRATEGY = "INVALID_STRATEGY_TAG"

@@ -441,10 +441,9 @@ class EnhancedTableWidget(QTableWidget):
             return code
         return None
 
-***REMOVED***
+# =========================================================================
 # 自定义委派与弹窗 (UI 强化)
-***REMOVED***
-
+# =========================================================================
 class TrendDelegate(QStyledItemDelegate):
     """自定义委派：在单元格内绘制图形化分时走势和均价线"""
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index):
@@ -654,10 +653,9 @@ class DetailedChartDialog(QDialog, WindowMixin):
         except: pass
         super().closeEvent(event)
 
-***REMOVED***
+# =========================================================================
 # 通用 UI 辅助方法
-***REMOVED***
-
+# =========================================================================
 def save_table_header_state(table: QTableWidget, key: str, config_file: str):
     """保存表格列状态到配置文件"""
     try:

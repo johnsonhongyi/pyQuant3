@@ -24,10 +24,9 @@ from tk_gui_modules.window_mixin import WindowMixin
 from JohnsonUtil import LoggerFactory
 logger = LoggerFactory.getLogger(name=__name__, level=LoggerFactory.WARNING)
 
-***REMOVED***
+# =========================================================================
 # [🚀 架构级优化] 高性能数据模型与视图
-***REMOVED***
-
+# =========================================================================
 class FastRacingModel(QAbstractTableModel):
     """
     极致性能模型 - 零 Object 创建，直接驱动视图。

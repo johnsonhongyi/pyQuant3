@@ -7,6 +7,33 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-08 10:05 【根除全代码库非法语法***REMOVED***导致Nuitka与PyInstaller打包编译崩溃及丢失模块连环Bug】(`tdx_utils.py`, `tk_gui_modules/qt_table_utils.py`, `ats/strategy/...`, `sys_performance_analyzer.py` 等 12 个核心文件)
+- [x] **【连环事故根因彻底定位】**：
+  - **SyntaxError: invalid syntax 根因**：`tdx_utils.py` (L204)、`tk_gui_modules/qt_table_utils.py` (L444) 以及 `ats/strategy` 等 12 个核心文件中，标题装饰线被写入了裸 `***REMOVED***`。在 Python 语法中，连续三个 `*` 运算符后接未定义标识符直接触发语法解析器 `SyntaxError: invalid syntax` 致命崩溃；
+  - **Nuitka / PyInstaller 打包连环失效**：
+    1. **Nuitka 编译崩溃**：在 AST 编译阶段直接抛出 `SyntaxError: invalid syntax` 终止构建或在运行时加载对应字节码时暴毙（`ATS_Terminal_Nuitka.exe` 与 `instock_MonitorTK_Nuita.exe` 崩溃）；
+    2. **PyInstaller 丢模块**：PyInstaller 使用 `modulegraph` 分析语法树，在解析 `tdx_utils.py` 等文件时触发 `SyntaxError`，静默放弃将该模块打包入 exe，导致 `instock_MonitorTK.exe` 启动时直接抛出 `ModuleNotFoundError: No module named 'tdx_utils'`；
+- [x] **【全库扫描与规范化安全修复】**：
+  - 全库扫描所有 git 追踪的 Python 源码，精准定位 12 个核心文件中 71 处 `***REMOVED***` 语法异常；
+  - 自动保留前导缩进将其规范化为符合 Python 标准注释规范的 `# =========================================================================` 装饰线；
+- [x] **【全量编译与导入验证通过】**：
+  - 12 个核心模块全部通过 `py_compile.compile` 语法校验（100% OK）；
+  - Python 环境实测成功导入 `tdx_utils`、`tk_gui_modules.qt_table_utils`、`ats.strategy.channel_secondary_buy_strategy`、`ats.strategy.subnew_executable_gate`、`intraday_decision_engine`、`ipc_sync_manager`、`signal_bus`、`sys_performance_analyzer`，0 异常；
+  - 单元测试套件全部 PASS。
+
+
+## 2026-11-08 02:30 【Nuitka打包脚本< was unexpected at this time语法崩溃根治与%USERPROFILE%全链路闭环】(`nuitka_build_console_onlyClang.bat`, `nuitka_build_ats_console_onlyClang.bat`, `nuitka_build_multi_period_dialog_onlyClang.bat`, `instock-nuitka-batch.cmd`, `tools/generate_nuitka_batch.py` 等)
+- [x] **【`< was unexpected at this time.` 根因彻底查明】**：
+  - 核心根因：`nuitka_build_console_onlyClang.bat` 等编译脚本在清洗 PATH 冲突路径的 `for %%P in (...)` 循环中遗留了脱敏占位符 `<USER_HOME>`，未加双引号包裹。Windows `cmd.exe` 在解析复合命令块时将裸 `<` 判定为非法文件重定向操作符，直接报错 `< was unexpected at this time.` 异常终止退出；
+  - 级联缺陷：由于占位符错误，后续的 Python 环境探测、Clang 编译器定位（`scoop\apps\llvm`）及 sccache 启动均被阻断，`instock-nuitka-batch.cmd` 调用第 1 模块 TK 时立即中断；
+- [x] **【全量批处理规范化修复与安全闭环】**：
+  - 全面将所有 `.bat`、`.cmd` 及生成器中的 `<USER_HOME>` 替换为 Windows 原生标准环境变量 `%USERPROFILE%`，并在 `for %%P in ("%USERPROFILE%\...")` 列表中严格使用双引号安全包裹；
+  - 重构冲突路径剥离逻辑：通过 `findstr /I /C:"%%~P"` 精准匹配，并在循环内使用 `!PATH:%%~P;=!` 动态移除，彻底杜绝路径带引号导致的字符串替换失效与变量展开滞后问题；
+  - 同步更新 `tools/generate_nuitka_batch.py` 与 `tools/generate_pyinstall_batch.py`，重新生成工作区与用户目录下的 `instock-nuitka-batch.cmd` / `instock-pyinstall-batch.cmd` 副本，保持一致性；
+- [x] **【实测验证通过】**：
+  - `instock-nuitka-batch.cmd --dry-run 4` 调度测试 100% 顺利走通；
+  - `nuitka_build_console_onlyClang.bat` 与 `nuitka_build_ats_console_onlyClang.bat` 启动与预检阶段实测通过：4 项冲突路径（usr/bin, mingw-w64, git, shims）精准检测并剥离，GCC 屏蔽断言顺利通过，LLVM Clang 100% 成功识别并接管。
+
 ## 2026-11-08 02:00 【异常雷达新增最小化/最大化功能与独立Windows任务栏图标快速切换闭环】(`webTools/window_manager/clash_traffic_analyzer.py`, `webTools/window_manager/ui.py`, `tests/test_clash_traffic_analyzer.py`)
 - [x] **【根除无最小化按钮与任务栏无独立图标无法切换的根因】**：
   - **根因 1（QDialog 默认缺少最小化/最大化按钮）**：原 `ClashTrafficAnalyzerDialog` 仅设置了 `Qt.WindowType.Window`，标题栏右上角只有 `×` 关闭按钮，无法最小化；

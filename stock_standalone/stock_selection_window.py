@@ -2406,10 +2406,9 @@ class StockSelectionWindow(tk.Toplevel, WindowMixin, TreeviewMixin):
         self._history_track_win = HistoricalSelectionTrackerDialog(self, self.selector)
         self._history_track_win.focus_set()
 
-***REMOVED***
+# =========================================================================
 # --- 选股多日追踪对比专用类 ---
-***REMOVED***
-
+# =========================================================================
 class HistoricalSelectionTrackerWorker(threading.Thread):
     """异步选股追踪工作线程：聚合历史选股结论并分析当前的 ROI 与连贯性"""
     def __init__(self, days, selector, main_window, callback_queue):

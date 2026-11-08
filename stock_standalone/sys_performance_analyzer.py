@@ -35,9 +35,9 @@ try:
 except Exception:
     pass
 
-***REMOVED***
+# =========================================================================
 # UI 样式与配色常量 (Premium Dark Theme System)
-***REMOVED***
+# =========================================================================
 COLOR_BG = "#1E2226"          # 极佳的温润护眼暗灰底盘（消减了强对比刺眼感）
 COLOR_CARD = "#252A2F"        # 卡片/容器背景（温暖饱满的中性灰）
 COLOR_HEADER = "#2D3338"      # 标题栏/头部/表头背景
@@ -49,9 +49,9 @@ COLOR_DANGER = "#E57373"      # 柔雅的莫兰迪珊瑚红（危险/核心警�
 COLOR_HIGHLIGHT = "#64B5F6"   # 柔雅的莫兰迪天空蓝（高亮/选定，高辨识度且柔和）
 COLOR_BORDER = "#333A40"      # 极淡雅的边框分割线
 
-***REMOVED***
+# =========================================================================
 # 性能核心监控与分析引擎
-***REMOVED***
+# =========================================================================
 class PerformanceEngine:
     # 物理缓存以支持极限性能优化
     _STATIC_INFO_CACHE = {}  # pid -> (name, exe_path, p_obj)
@@ -622,9 +622,9 @@ class PerformanceEngine:
         return success_count, fail_count
 
 
-***REMOVED***
+# =========================================================================
 # Windows 自启动项目优化管理器 (Windows Startup Manager)
-***REMOVED***
+# =========================================================================
 class AutostartManager:
     REG_RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
     REG_RUN_DISABLED_PATH = r"Software\Microsoft\Windows\CurrentVersion\RunDisabled_Backup"
@@ -1260,9 +1260,9 @@ class AutostartManager:
         return ""
 
 
-***REMOVED***
+# =========================================================================
 # Autostart / Task Detail & Edit Dialog
-***REMOVED***
+# =========================================================================
 class AutostartItemDetailDialog(tk.Toplevel):
     def __init__(self, parent, item_info: dict, refresh_callback):
         super().__init__(parent)
@@ -1397,9 +1397,9 @@ class AutostartItemDetailDialog(tk.Toplevel):
             messagebox.showerror("❌ 保存失败", msg)
 
 
-***REMOVED***
+# =========================================================================
 # Process Detail Dialog
-***REMOVED***
+# =========================================================================
 class ProcessItemDetailDialog(tk.Toplevel):
     def __init__(self, parent, proc_info: dict, kill_callback):
         super().__init__(parent)
@@ -1553,9 +1553,9 @@ class ProcessItemDetailDialog(tk.Toplevel):
                 messagebox.showerror("❌ 结束失败", msg)
 
 
-***REMOVED***
+# =========================================================================
 # Process Group Detail Dialog
-***REMOVED***
+# =========================================================================
 class ProcessGroupDetailDialog(tk.Toplevel):
     def __init__(self, parent, group_info: dict, kill_callback):
         super().__init__(parent)
@@ -1711,9 +1711,9 @@ class ProcessGroupDetailDialog(tk.Toplevel):
             self.destroy()
 
 
-***REMOVED***
+# =========================================================================
 # Orphaned Process Selection & Cleanup Dialog
-***REMOVED***
+# =========================================================================
 class OrphanedProcessCleanupDialog(tk.Toplevel):
     def __init__(self, parent, orphaned_list: List[Dict[str, Any]], refresh_callback):
         super().__init__(parent)
@@ -1925,9 +1925,9 @@ class OrphanedProcessCleanupDialog(tk.Toplevel):
         self.refresh_callback()
 
 
-***REMOVED***
+# =========================================================================
 # UI 核心视图类 (GUI Desktop Dashboard)
-***REMOVED***
+# =========================================================================
 class SystemPerformanceAnalyzerGUI(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -3864,9 +3864,9 @@ class SystemPerformanceAnalyzerGUI(tk.Tk):
         except Exception as e:
             messagebox.showerror("❌ 报告生成失败", f"无法写入诊断文件: {e}")
 
-***REMOVED***
+# =========================================================================
 # 应用程序物理入口点 (App Main Entry)
-***REMOVED***
+# =========================================================================
 def launch_analyzer():
     """独立的子进程性能分析器启动入口 (支持多进程反序列化)"""
     import platform

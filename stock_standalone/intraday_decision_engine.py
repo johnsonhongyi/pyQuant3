@@ -126,10 +126,10 @@ class IntradayDecisionEngine:
         debug["structure"] = structure
         debug["trend_strength"] = trend_strength
 
-        ***REMOVED***
+        # =========================================================================
         # 💥 [CRITICAL] P0 风控优先级：止损/止盈信号必须优先于所有其他逻辑
         # Fix: 在涨跌停过滤之前检查止损，避免 "跌停Hold" 覆盖 "止损EXIT" 的矛盾
-        ***REMOVED***
+        # =========================================================================
         # T+1 限制统一判断
         today_str = dt.datetime.now().strftime('%Y-%m-%d')
         buy_date = snapshot.get('buy_date', '')
@@ -169,9 +169,9 @@ class IntradayDecisionEngine:
         red = int(rv4_val) if not pd.isna(rv4_val) else 0
         is_main_wave = win >= 3 or red >= 5
         
-        ***REMOVED***
+        # =========================================================================
         # 💥 [NEW] P0.9 主升浪持仓保护与顶部信号拦截 (High Priority)
-        ***REMOVED***
+        # =========================================================================
         cost_price = float(snapshot.get("cost_price", 0))
         if cost_price > 0:
             hold_decision = self._main_wave_hold_check(row, snapshot, debug, top_info=top_info, 
@@ -685,10 +685,10 @@ class IntradayDecisionEngine:
                     else:
                         debug["加仓信号"] = "符合条件"
 
-                ***REMOVED***
+                # =========================================================================
                 # 💥 最终门槛大幅提高 (根据回测，得分 < 0.3 胜率极低)
                 # MIN_BUY_SCORE 从隐性 ~0.3 提升至显性 0.40
-                ***REMOVED***
+                # =========================================================================
                 debug["实时买入分"] = round(base_pos, 2)
                 
                 if base_pos < self.buy_threshold:  # Hard Threshold
