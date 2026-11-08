@@ -335,7 +335,7 @@ class DeliveryOrderAnalyzerWindow(QtWidgets.QMainWindow):
     def __init__(self, default_file_path: Optional[str] = None):
         super().__init__()
         self.engine = DeliveryOrderEngine()
-        self.default_file_path = default_file_path or r'<USER_HOME>\Documents\20260909_交割单查询.txt'
+        self.default_file_path = default_file_path or os.path.join(os.path.expanduser("~"), "Documents", "20260909_交割单查询.txt")
         self.setWindowTitle("📊 股票交割单全佣金费率穿透分析与统计工具 (GUI)")
         self.resize(1320, 860)
         self._init_ui()
@@ -920,7 +920,7 @@ class DeliveryOrderAnalyzerWindow(QtWidgets.QMainWindow):
 # =========================================================================
 def main():
     parser = argparse.ArgumentParser(description="交割单全佣金费率穿透分析工具")
-    parser.add_argument("file_path", nargs="?", default=r"<USER_HOME>\Documents\20260909_交割单查询.txt", help="交割单文件路径")
+    parser.add_argument("file_path", nargs="?", default=os.path.join(os.path.expanduser("~"), "Documents", "20260909_交割单查询.txt"), help="交割单文件路径")
     parser.add_argument("--cli", action="store_true", help="纯命令行输出报告，不启动GUI")
     args = parser.parse_args()
 

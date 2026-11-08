@@ -125,7 +125,12 @@ def audit(labels, daily, cache, production_root, replay_run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--labels", default="artifacts/fusion_research/2026-10-30_用户周涨跌榜.json")
-    parser.add_argument("--production-root", default=r"<INSTALL_DIR>\instockMonitorTK")
+    try:
+        from sys_utils import get_app_root
+        default_prod_root = get_app_root()
+    except Exception:
+        default_prod_root = os.environ.get("INSTOCK_APP_ROOT", ".")
+    parser.add_argument("--production-root", default=default_prod_root)
     parser.add_argument("--replay-run", required=True)
     parser.add_argument("--output", required=True)
     args = parser.parse_args()

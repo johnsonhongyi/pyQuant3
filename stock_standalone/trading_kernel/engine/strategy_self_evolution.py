@@ -19,7 +19,20 @@ from logger_utils import LoggerFactory
 
 logger = LoggerFactory.getLogger("StrategySelfEvolution")
 
-DEFAULT_DB_PATH = Path(r"<INSTALL_DIR>\instockMonitorTK\trading_signals.db")
+def get_default_db_path() -> Path:
+    """自适应获取 trading_signals.db 路径，完美兼容 Nuitka 打包与源码开发环境"""
+    try:
+        from sys_utils import get_app_root
+        return Path(get_app_root()) / "trading_signals.db"
+    except Exception:
+        app_root = os.environ.get("INSTOCK_APP_ROOT")
+        if app_root:
+            return Path(app_root) / "trading_signals.db"
+        return Path(__file__).resolve().parent.parent.parent / "trading_signals.db"
+
+DEFAULT_DB_PATH = get_default_db_path()
+
+
 
 
 class StrategySelfEvolution:

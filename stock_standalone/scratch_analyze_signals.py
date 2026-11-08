@@ -3,7 +3,11 @@
 import json, os, sys
 sys.stdout.reconfigure(encoding='utf-8')
 
-DB_DIR = r'<INSTALL_DIR>\instockMonitorTK'
+try:
+    from sys_utils import get_app_root
+    DB_DIR = get_app_root()
+except Exception:
+    DB_DIR = os.environ.get("INSTOCK_APP_ROOT", ".")
 
 # Paper account positions analysis
 paper_path = os.path.join(DB_DIR, 'logs', 'paper_account_state.json')

@@ -34,7 +34,7 @@ def test_get_conf_path_signature_compatibility():
 
 def test_sina_data_field_extraction_and_active_detection():
     """验证从真实 sina_data.h5 (只有 close, llastp, turnover 列) 能正确计算价格、涨幅与量"""
-    alerts_file = "<USER_HOME>/Documents/TDX/55188/alerts.json"
+    alerts_file = os.path.join(os.path.expanduser("~"), "Documents/TDX/55188/alerts.json")
     if not os.path.exists(alerts_file):
         alerts_file = os.path.join(TDXGUI_DIR, "alerts.json")
     assert os.path.exists(alerts_file), "alerts.json 文件必须存在"
