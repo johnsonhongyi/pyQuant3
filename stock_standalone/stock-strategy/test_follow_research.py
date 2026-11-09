@@ -29,6 +29,25 @@ class ResearchTests(unittest.TestCase):
         self.assertNotIn('intraday_vwap', p['metrics'])
         self.assertEqual(before, af.json.dumps(state))
 
+    def test_post_close_bars_are_reference_not_live_trading_data(self):
+        from datetime import datetime
+        now = datetime(2026, 10, 14, 15, 50, tzinfo=af.BJ)
+        q = quote()
+        q['trade_time'] = now.replace(hour=15, minute=0).isoformat()
+        q['meta']['fetched_at'] = now.isoformat()
+        minute = [{'time': (now.replace(hour=15, minute=0) - timedelta(minutes=15 - i * 5)).isoformat(),
+                   'close': 10, 'amount': 10000, 'volume': 1000,
+                   'meta': {'source': 'tdx', 'stale': False, 'fetched_at': now.isoformat()}}
+                  for i in range(4)]
+        p = stock_plan({'symbol': '600001.SH'}, q, minute, [], CFG, now, '2026-10-13', af.initial())
+        self.assertFalse(p['fresh_quote'])
+        self.assertFalse(p['structure_ready'])
+        self.assertEqual(p['market_phase'], 'post_close')
+        self.assertEqual(p['intraday_reference']['last_bar_time'], minute[-1]['time'])
+        self.assertEqual(p['intraday_reference']['source'], 'tdx')
+        self.assertIn('intraday bars expired for current decision', p['errors'])
+        self.assertTrue(all(item['status'] == 'unknown' for item in p['checks']))
+
     def test_local_daily_shares_contract_and_mixed_units(self):
         bar = {'amount': 10000, 'volume': 1000, 'low': 9.9, 'high': 10.1,
                'meta': {'source': 'instock-tdx-daily'}}

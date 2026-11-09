@@ -27,9 +27,23 @@ def stock_plan(stock, quote, minute, daily, cfg, now, previous_day, state):
         plan["errors"].append(str(exc))
     today = sorted((b for b in minute if str(b["time"])[:10] == now.date().isoformat()
                     and af.stamp(b["time"]) <= now), key=lambda b: b["time"])
+    plan["market_phase"] = "post_close" if now.strftime("%H:%M") >= "15:00" else "other"
+    if today:
+        latest = today[-1]
+        plan["intraday_reference"] = {
+            "status": "post_close_reference" if plan["market_phase"] == "post_close" else "intraday_reference",
+            "trade_date": now.date().isoformat(),
+            "last_bar_time": latest["time"],
+            "bar_count": len(today),
+            "source": (latest.get("meta") or {}).get("source"),
+            "source_stale": (latest.get("meta") or {}).get("stale"),
+            "fetched_at": (latest.get("meta") or {}).get("fetched_at"),
+        }
     try:
-        if len(today) < 4 or (now - af.stamp(today[-1]["time"])).total_seconds() > 360:
+        if len(today) < 4:
             raise ValueError("intraday bars unavailable")
+        if (now - af.stamp(today[-1]["time"])).total_seconds() > 360:
+            raise ValueError("intraday bars expired for current decision")
         for b in today:
             af.fresh(b["meta"], now, 600)
         m["intraday_vwap"] = af.exact_vwap(today)

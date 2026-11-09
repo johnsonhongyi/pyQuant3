@@ -31,6 +31,17 @@ class AIFollowTests(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    def test_evidence_retains_post_close_reference_provenance(self):
+        self.state['candidates'][0]['plan'] = {
+            'market_phase': 'post_close', 'fresh_quote': False,
+            'intraday_reference': {'status': 'post_close_reference', 'trade_date': '2026-10-14',
+                                   'last_bar_time': '2026-10-14T15:00:00+08:00', 'source': 'tdx'},
+        }
+        analysis = ai.evidence_context(self.state, NOW)['stocks'][0]['analysis']
+        self.assertEqual(analysis['market_phase'], 'post_close')
+        self.assertEqual(analysis['intraday_reference']['source'], 'tdx')
+        self.assertFalse(analysis['fresh_quote'])
+
     def test_disabled_default_does_not_enqueue(self):
         self.state.pop("ai_settings")
         self.db.execute('DELETE FROM automatic_research_policy')

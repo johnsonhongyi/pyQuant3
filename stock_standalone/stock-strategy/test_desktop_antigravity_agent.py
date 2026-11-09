@@ -302,13 +302,15 @@ class AntigravityChatTests(unittest.TestCase):
         def run(command, **kwargs):
             payload = kwargs['stdin_bytes']
             self.assertLessEqual(len(payload), 64 * 1024)
-            self.assertIn('ATS evidence omitted: CLI input size limit', payload.decode('utf-8'))
+            self.assertIn('ATS fields reduced for CLI input size limit', payload.decode('utf-8'))
+            self.assertIn('600001', payload.decode('utf-8'))
+            self.assertIn('2026-11-09', payload.decode('utf-8'))
             event = {"event": "result", "result": {"status": "SUCCESS", "response": json.dumps(proposal)}}
             kwargs['stdout_callback'](json.dumps(event).encode() + b'\n')
             return SimpleNamespace(returncode=0, stdout=b'')
         with tempfile.TemporaryDirectory() as directory, sqlite3.connect(':memory:') as ledger:
             with patch.object(agent, 'ProgressPublisher'), patch.object(agent, '_emit_log'), \
-                 patch.object(agent, 'ats_evidence', return_value={'data': '测' * 30000}), \
+                 patch.object(agent, 'ats_evidence', return_value={'source': 'ATS IPC', 'status': 'reference_evidence', 'signals': [{'date': '2026-11-09', 'code': '600001'}], 'shared_context': {'trade_date': '2026-11-09', 'evidence': '测' * 30000}}), \
                  patch.object(agent, 'run_bounded_cli', side_effect=run):
                 agent.run_antigravity_strategy(peer, job, 'agy', Path(directory), models, ledger, Mock())
 

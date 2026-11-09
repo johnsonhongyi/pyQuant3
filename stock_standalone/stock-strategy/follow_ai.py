@@ -8,7 +8,7 @@ from datetime import timedelta
 
 DEFAULT_AI = {"enabled": False, "mode": "shadow", "node_id": "", "workspace_id": "", "interval_seconds": 900, "model": "gpt-6-luna", "reasoning_effort": "medium"}
 POLICY_DEFAULT = {"enabled": False, "interval_seconds": 900, "daily_max_runs": 3, "daily_token_budget": 300000}
-REVIEW_QUESTION = "盘后闭环复盘：核对当日市场状态、漏斗拦截、AI提案与实际成交/退出，指出最大的闭环瓶颈与下一交易日观察重点；不直接修改参数。"
+REVIEW_QUESTION = "盘后闭环复盘：核对当日市场状态、漏斗拦截、AI提案与实际成交/退出，指出最大的闭环瓶颈与下一交易日观察重点；不直接修改参数。盘后报价或分钟线超过实时有效期是时效限制，不等于盘中行情管道故障；结合取证时间和分钟线参考状态说明，缺少盘中证据时不得推断盘中持续缺失。"
 REVIEW_STAGES = ("post_close_review", "execution_review")
 REVIEW_MAX_ATTEMPTS = 3
 AI_JOB_DETAIL = 5
@@ -126,7 +126,7 @@ def evidence_context(state, now):
         plan = stock.get("plan", {})
         stocks.append({k: stock[k] for k in ("symbol", "name", "theme", "route", "streak") if k in stock} |
                       {"analysis": {k: plan[k] for k in ("checked_at", "trade_time", "daily_trade_date", "source",
-                          "fresh_quote", "metrics", "checks", "blocker", "errors") if k in plan}})
+                          "fresh_quote", "market_phase", "intraday_reference", "metrics", "checks", "blocker", "errors") if k in plan}})
     rotation = {}
     for dim in ("industry", "theme"):
         snap = state.get("research", {}).get(dim, {})

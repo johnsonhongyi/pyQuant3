@@ -690,7 +690,28 @@ def run_antigravity_strategy(peer: DesktopPeer, job: dict, cli: str, runtime: Pa
 
     prompt_event = prompt_event_for(evidence)
     if len(prompt_event.encode('utf-8')) > 64 * 1024:
-        prompt_event = prompt_event_for({'status': 'missing', 'error': 'ATS evidence omitted: CLI input size limit'})
+        # Preserve dated signals and provenance first; mark every reduction.
+        compact = {k: evidence[k] for k in ('source', 'status', 'signals', 'shared_context', 'errors')
+                   if k in evidence} if isinstance(evidence, dict) else {}
+        compact['omitted_evidence'] = ['ATS fields reduced for CLI input size limit']
+        shared = compact.get('shared_context')
+        if isinstance(shared, dict):
+            compact['shared_context'] = {k: shared[k] for k in ('trade_date', 'as_of', 'snapshot_id', 'sources') if k in shared}
+            compact['omitted_evidence'].append('shared_context.evidence')
+        prompt_event = prompt_event_for(compact)
+        if len(prompt_event.encode('utf-8')) > 64 * 1024 and compact.get('shared_context'):
+            compact['shared_context'] = None
+            compact['omitted_evidence'].append('shared_context')
+            prompt_event = prompt_event_for(compact)
+        signals = compact.get('signals')
+        if isinstance(signals, list):
+            compact['signals'] = list(signals)
+            while len(prompt_event.encode('utf-8')) > 64 * 1024 and compact['signals']:
+                compact['signals'].pop()
+                compact['omitted_signal_count'] = len(signals) - len(compact['signals'])
+                prompt_event = prompt_event_for(compact)
+        if len(prompt_event.encode('utf-8')) > 64 * 1024:
+            prompt_event = prompt_event_for({'status': 'missing', 'error': 'ATS evidence omitted: CLI input size limit'})
     if len(prompt_event.encode('utf-8')) > 64 * 1024:
         raise BoundedCLIError('CLI_INPUT_TOO_LARGE')
 
