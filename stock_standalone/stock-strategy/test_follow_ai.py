@@ -79,6 +79,20 @@ class AIFollowTests(unittest.TestCase):
         self.assertEqual(context['stocks'][0]['symbol'], '600001.SH')
         self.assertEqual(ai.digest(context), evidence_hash)
 
+    def test_large_stock_evidence_omits_tail_and_preserves_hash(self):
+        self.state['candidates'] = [
+            {'symbol': f'{i:06d}.SH', 'plan': {'metrics': {'detail': '测' * 800}}}
+            for i in range(25)
+        ]
+        job = ai.enqueue(self.db, self.state, NOW)
+        raw, evidence_hash = self.db.execute('SELECT context,evidence_hash FROM ai_jobs WHERE id=?', (job,)).fetchone()
+        context = json.loads(raw)
+        self.assertGreater(context['omitted_stock_count'], 0)
+        self.assertEqual(len(context['stocks']) + context['omitted_stock_count'], 25)
+        self.assertEqual(context['stocks'][0]['symbol'], '000000.SH')
+        self.assertEqual(ai.digest(context), evidence_hash)
+        self.assertLessEqual(len(json.dumps({'context': context, 'question': '', 'evidence_hash': '0' * 64}, ensure_ascii=False).encode('utf-8')), 24000)
+
     def test_follow_requires_known_stock_evidence_and_valid_range(self):
         ai.validate_result(self.proposal, self.context)
         for change in ({"symbol": "600002.SH"}, {"evidence_refs": ["invented"]},

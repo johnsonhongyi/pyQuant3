@@ -220,6 +220,10 @@ def enqueue(db, state, now, question="", force=False, stage=None):
         omitted.append('attribution,optimizer.history')
     if omitted:
         context['omitted_evidence'] = omitted
+    original_stock_count = len(context['stocks'])
+    while input_size() > 24000 and len(context['stocks']) > 1:
+        context['stocks'].pop()
+        context['omitted_stock_count'] = original_stock_count - len(context['stocks'])
     if input_size() > 24000:
         raise ValueError('AI_EVIDENCE_TOO_LARGE')
     if not force and phase != "intraday" and state.get("ai_phase_requested") == phase + ":" + context["trade_date"]:
