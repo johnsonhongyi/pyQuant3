@@ -10,6 +10,7 @@ import time
 import json
 import threading
 import logging
+import re
 from typing import Optional, Tuple, Dict, List, Any
 
 logger = logging.getLogger("ats.alert_notifier")
@@ -1027,7 +1028,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             return
 
         # 提取用于去重和异动识别的核心形态特征 (剥离高频波动的秒级分时压强/均线偏离/涨幅微小变动)
-        import re
+        
         norm_reason = re.sub(r'\(买盘压强\s*\d+%\)', '', reason_str)
         norm_reason = re.sub(r'站稳均线\([^)]+\)', '', norm_reason)
         norm_reason = re.sub(r'涨幅[+-]?\d+\.?\d*%', '', norm_reason)
@@ -1360,7 +1361,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             voice_text = f"缺口加速买点，{name}，跳空高开未补缺"
         elif "梯度热榜" in reason or source == "梯度热榜":
             # 专有梯度热榜自然语音播报：彻底消除下划线与英文，实现 100% 自然纯中文播报
-            import re
+  
             try:
                 from ats.fusion.hot_pool import translate_reason_to_cn, TRANSITION_CN
             except Exception:
@@ -1385,7 +1386,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             clean_r = ' '.join(clean_r.split())[:35]
             voice_text = f"梯度热榜，{name}，{clean_r}"
         else:
-            import re
+            
             clean_reason = str(reason).replace("_", " ")
             clean_reason = re.sub(r'[^\w\s\u4e00-\u9fa5，。！、]', ' ', clean_reason)
             clean_reason = ' '.join(clean_reason.split())[:20]

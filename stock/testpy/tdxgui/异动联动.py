@@ -3566,9 +3566,8 @@ def get_bottom_taskbar_height():
     logger.info(f"⚠ taskbar_height: {taskbar_height} screen_height:{screen_height} rect.bottom:{rect.bottom}")
     return max(taskbar_height, 0)
 
-***REMOVED***
 # 🪟 重排策略与过滤规则管理 (支持自定义、右键配置与自动持久化)
-***REMOVED***
+
 DEFAULT_REARRANGE_POLICY = {
     "filter_expr": "close > high4",
     "filter_enabled": True,
@@ -5307,7 +5306,7 @@ def open_rearrange_policy_dialog(parent_win=None):
     frame_popup = ttk.Frame(lbl_group)
     frame_popup.pack(fill=tk.X, pady=(0, 5))
     var_auto_popup = tk.BooleanVar(value=policy.get("auto_popup_enabled", True))
-    chk_auto_popup = ttk.Checkbutton(frame_popup, text="🔔 盘中命中时自动弹出新监控小窗口 (限额10只，收盘归档)", variable=var_auto_popup)
+    chk_auto_popup = ttk.Checkbutton(frame_popup, text="🔔 盘中命中时自动弹出新监控小窗口 (限额可在 Luck 右键设置，收盘归档)", variable=var_auto_popup)
     chk_auto_popup.pack(side=tk.LEFT)
 
     def on_click_test_popup():
@@ -13448,7 +13447,7 @@ def check_monitor_break_high4(monitor_windows: dict, df: pd.DataFrame, logger,
     def worker():
         try:
             policy = load_rearrange_policy()
-            limit = min(10, max(0, int(policy.get("auto_popup_limit", 10))))
+            limit = max(0, int(policy.get("auto_popup_limit", 10)))
             expr = policy.get("filter_expr", "close > high4")
             if not policy.get("filter_enabled", True) or not expr or not expr.strip():
                 results.put(([], [], limit, None))
@@ -15101,6 +15100,30 @@ if __name__ == "__main__":
             m = tk.Menu(root, tearoff=0)
             m.add_command(label="🎯 立即执行 Luck 挖掘弹出", 
                           command=lambda: test_realtime_popup_scan(root, trigger_btn=btn_luck, is_async=True))
+            m.add_separator()
+            policy = load_rearrange_policy()
+            auto_popup_var = tk.BooleanVar(master=root, value=policy.get("auto_popup_enabled", True))
+
+            def toggle_auto_popup():
+                current = load_rearrange_policy()
+                current["auto_popup_enabled"] = auto_popup_var.get()
+                if not save_rearrange_policy(current):
+                    toast_message(root, "自动弹出设置保存失败")
+
+            def set_popup_limit():
+                from tkinter import simpledialog
+                current = load_rearrange_policy()
+                limit = simpledialog.askinteger(
+                    "每日自动弹出限额", "请输入当日同时存活的自动弹窗上限（0 为不弹出）：",
+                    parent=root, initialvalue=current.get("auto_popup_limit", 10), minvalue=0, maxvalue=999)
+                if limit is not None:
+                    current = load_rearrange_policy()
+                    current["auto_popup_limit"] = limit
+                    if not save_rearrange_policy(current):
+                        toast_message(root, "自动弹出限额保存失败")
+
+            m.add_checkbutton(label="🔔 盘中自动弹出", variable=auto_popup_var, command=toggle_auto_popup)
+            m.add_command(label=f"🔢 每日弹出限额：{policy.get('auto_popup_limit', 10)} 只...", command=set_popup_limit)
             m.add_separator()
             m.add_command(label="⚙️ 配置重排与挖掘策略...", command=lambda: open_rearrange_policy_dialog(root))
             m.add_command(label="🚫 管理自动弹出黑名单...", command=lambda: open_blacklist_manager_dialog(root))

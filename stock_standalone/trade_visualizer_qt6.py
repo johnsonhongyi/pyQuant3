@@ -3044,6 +3044,10 @@ class GlobalInputFilter(QtCore.QObject):
             elif key == Qt.Key.Key_Space:
                 self.main_window.show_comprehensive_briefing()
                 return True
+            elif key == Qt.Key.Key_F:
+                if self.main_window.current_code:
+                    self.main_window.sender.send(self.main_window.current_code)
+                return True
             elif key == Qt.Key.Key_R:
                 self.main_window._reset_kline_view()
                 self.main_window._reset_tick_view() # ⭐ [NEW] R 键联动重置分时图
@@ -4910,6 +4914,7 @@ class MainWindow(QMainWindow, WindowMixin):
             ("Alt+G", "一键执行 Re-entry 历史回测", self._on_shortcut_reentry_backtest),
             ("Ctrl+/", "显示快捷键帮助 (此弹窗)", self.show_shortcut_help),
             ("H", "添加当前股票到热点自选", self._add_to_hotlist),
+            ("F", "按联动设置发送当前股票", None),
             # [NEW] 转发到 MonitorTK 的宏命令快捷键 (Local QShortcut)
             ("Alt+V", "触发信号扫描/策略执行", lambda: self._send_macro("RUN_STRATEGY")),
             ("Alt+K", "打开每日复盘面板", lambda: self._send_macro("SHOW_MARKET_PULSE")),

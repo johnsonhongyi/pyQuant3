@@ -13,7 +13,7 @@ D:
 
 
 REM cd "D:\MacTools\WorkFile\WorkSpace\pyQuant3\stock_standalone\dist"
-cd  "<INSTALL_DIR>\instockMonitorTK"
+cd  "D:\JohnsonProgram\instockMonitorTK"
 set WORKDIRTK=%CD%
 echo 当前目录: %WORKDIRTK%
 
