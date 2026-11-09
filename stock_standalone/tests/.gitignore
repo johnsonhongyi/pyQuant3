@@ -1,0 +1,6 @@
+!.gitignore
+!test_hot_pool_structure_strength.py
+!test_hot_pool_replay_binding.py
+!test_hot_pool_audit.py
+!test_hot_pool_rank_quality.py
+!test_hot_pool_quote_contract.py

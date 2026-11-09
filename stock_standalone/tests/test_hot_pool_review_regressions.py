@@ -337,9 +337,12 @@ def test_capacity_pruned_admission_is_not_notified(state):
     state.config.max_trend_watch = 0
     candidate(state)
     state.step_frame(DAY, TS, {"000001": quote()}, lambda *_: DAILY)
-    assert state.seats["000001"].seat == "EVICTED"
+    assert state.seats["000001"].seat == "NONE"
+    assert state.seats["000001"].first_observed_ts == 0
+    assert state.seats["000001"].first_observed_ts_today == 0
     state.alert_callback.assert_not_called()
-    assert any(a.get("notification_suppressed") == "not_final_seat" for a in state.alerts_log)
+    assert not state.alerts_log
+    assert not state.events_log
 
 
 def test_per_frame_and_daily_activation_budgets_are_both_enforced(state):

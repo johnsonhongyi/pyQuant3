@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from collections import deque
@@ -97,6 +98,15 @@ from global_favorites import GlobalFavoriteManager
 from tk_gui_modules.window_mixin import WINDOW_CONFIG_FILE, WindowMixin
 
 logger = logging.getLogger(__name__)
+
+
+def _hot_pool_log(level, message, *args, exc_info=False):
+    """手动刷新同时进入模块日志和已初始化的主程序异步日志队列。"""
+    logger.log(level, message, *args, exc_info=exc_info)
+    factory = sys.modules.get("JohnsonUtil.LoggerFactory")
+    app_logger = getattr(factory, "_GLOBAL_LOGGER", None)
+    if app_logger is not None and app_logger is not logger and not logger.name.startswith(app_logger.name + "."):
+        app_logger.log(level, message, *args, exc_info=exc_info)
 
 
 def _change_color(value):
@@ -1656,6 +1666,25 @@ def load_live_rows(day: str = "", max_lines: int = 5000, allow_fallback: bool = 
     return rows
 
 
+def _replay_hot_pool_state(result):
+    """将隔离回放结果投影到热榜；不读取或写入生产状态。"""
+    if result is None or not (getattr(result, "meta", {}).get("hot_pool_enabled")
+                              or getattr(result, "hot_pool_seats", None)
+                              or getattr(result, "hot_pool_candidates", None)):
+        return None
+    from ats.fusion.hot_pool import HotPoolState, StockSeatState, SectorPulse, CandidateActivation
+    state = HotPoolState()
+    state.notifications_enabled = False
+    state.current_trade_date = result.day
+    state.seats = {c: StockSeatState.from_dict(d) for c, d in result.hot_pool_seats.items()}
+    state.candidates = {c: CandidateActivation.from_dict(d)
+                        for c, d in getattr(result, "hot_pool_candidates", {}).items()}
+    state.sector_engine.pulses = {k: SectorPulse.from_dict(d)
+        for k, d in result.meta.get("hot_pool_pulses", {}).items()}
+    state.frame_diagnostics = result.meta.get("hot_pool_diagnostics", {})
+    return state
+
+
 class _ReplayCancelled(Exception):
     """用户/退出流程取消回放时，用于从进度回调里快速退出。"""
 
@@ -1704,6 +1733,7 @@ class ReplayWorker(QThread):
                 focus_codes=tuple(self.focus), cuts_mode=self.cuts_mode,
                 persist_context=False, market_path=os.devnull, max_records=100000,
                 history_root=self.history_root, use_production_history=False,
+                enable_hot_pool=True,
             ))
             if not rp.cache:
                 self.failed.emit("找不到分钟线缓存（cct ramdisk: minute_kline_cache.pkl）")
@@ -2094,11 +2124,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
         self.cb_hp_seat = QComboBox()
         self.cb_hp_seat.addItems([
-            "全部在池 (核心+趋势+底部)",
+            "全部在池 (核心+趋势+底部+候补跟踪)",
             "全部席位 (含淘汰)",
             "👑 核心领涨席",
             "📈 10V 趋势观察席",
             "🌱 底部潜伏观察席",
+            "🔎 候补持续跟踪",
             "📉 降级/淘汰记录席",
         ])
         self.cb_hp_seat.currentIndexChanged.connect(self.refresh_hot_pool)
@@ -2117,7 +2148,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         row_hp.addStretch(1)
 
         btn_hp_ref = QPushButton("🔄 刷新热榜")
-        btn_hp_ref.clicked.connect(self.refresh_hot_pool)
+        btn_hp_ref.clicked.connect(self._manual_refresh_hot_pool)
         row_hp.addWidget(btn_hp_ref)
         v_hp.addLayout(row_hp)
 
@@ -2980,6 +3011,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def _on_day_changed(self, text: str) -> None:
         day = text.strip()
         if day:
+            self._hot_pool_selection_generation = getattr(self, "_hot_pool_selection_generation", 0) + 1
+            self._hot_pool_manual_request_id = None
             self._live_sig = None
             self._tab_signatures.clear()
             index = self.tabs.currentIndex()
@@ -3799,6 +3832,132 @@ class FusionLadderDialog(QWidget, WindowMixin):
     # ------------------------------------------------------------------
     # 实时与回补数据展示
     # ------------------------------------------------------------------
+    def _manual_refresh_hot_pool(self) -> None:
+        """用户手动强制刷新热榜；回放态只重新展示已有结果，不重新计算。"""
+        request_id = int(getattr(self, "_hot_pool_request_sequence", 0)) + 1
+        self._hot_pool_request_sequence = request_id
+        self._hot_pool_manual_request_id = None
+        day = self.cmb_day.currentText().strip() or today_str()
+        result = getattr(self, "_result", None)
+        replay_meta = getattr(result, "meta", {}) if result is not None else {}
+        replay_seats = getattr(result, "hot_pool_seats", {}) if result is not None else {}
+        replay_candidates = getattr(result, "hot_pool_candidates", {}) if result is not None else {}
+        replay_has_hot_pool = bool((replay_meta or {}).get("hot_pool_enabled")
+                                   or replay_seats or replay_candidates)
+        replay_mode = (getattr(self, "_hot_pool_use_replay", True) and replay_has_hot_pool
+                       and getattr(result, "day", "") == day)
+        if replay_mode:
+            started = time.perf_counter()
+            _hot_pool_log(logging.INFO, "[HotPoolManual] request=%s day=%s source=replay_existing action=display start",
+                        request_id, day)
+            try:
+                replay_state = _replay_hot_pool_state(result)
+                self.refresh_hot_pool()
+                if "热榜展示失败" in self.lbl_status.text():
+                    self.lbl_hp_stats.setText(f"手动刷新#{request_id} {day} 回放展示失败")
+                    self.lbl_status.setText(f"状态：热榜刷新失败 #{request_id}")
+                    return
+                metrics = self._hot_pool_manual_metrics(replay_state)
+                elapsed = time.perf_counter() - started
+                message = (f"手动刷新#{request_id} {day} 回放已重新展示（未重算） | 来源:{metrics['source']}"
+                           f" | 快照报价:{metrics['quotes']}/快照新鲜:{metrics['fresh']} | 候选:{metrics['candidates']}"
+                           f" | 主榜:{metrics['main']} | 候补:{metrics['reserve']} | 淘汰:{metrics['evicted']}"
+                           f" | 筛选:{metrics['filtered']}" + (" | 空榜" if metrics["empty"] else ""))
+                self.lbl_hp_stats.setText(message)
+                self.lbl_hp_stats.setToolTip(message + f"\nframe_diagnostics={metrics['diagnostics']}")
+                self.lbl_status.setText(f"状态：刷新#{request_id} {day} 回放已展示 | {elapsed:.2f}s")
+                self.lbl_status.setToolTip(message)
+                _hot_pool_log(logging.INFO, "[HotPoolManual] request=%s day=%s source=replay_existing completed elapsed=%.3fs quotes=%d fresh_snapshot=%d candidates=%d main=%d reserve=%d evicted=%d filtered=%d frame_source=%s empty=%s",
+                            request_id, day, elapsed, metrics["quotes"], metrics["fresh"], metrics["candidates"],
+                            metrics["main"], metrics["reserve"], metrics["evicted"], metrics["filtered"],
+                            metrics["source"], metrics["empty"])
+                _hot_pool_log(logging.INFO, "[HotPoolManual] request=%s rejection_counts=%s quote_contract=%s",
+                            request_id, metrics["diagnostics"].get("rejection_counts", {}),
+                            metrics["diagnostics"].get("quote_contract", {}))
+            except Exception:
+                _hot_pool_log(logging.ERROR, "[HotPoolManual] request=%s day=%s source=replay_existing failed",
+                              request_id, day, exc_info=True)
+                self.lbl_hp_stats.setText(f"手动刷新#{request_id} {day} 回放展示失败")
+                self.lbl_status.setText(f"状态：热榜刷新失败 #{request_id}")
+            return
+
+        self._hot_pool_manual_request_id = request_id
+        generation = getattr(self, "_hot_pool_selection_generation", 0)
+        started = time.perf_counter()
+        message = f"手动刷新#{request_id} {day} 实盘观察：请求已提交，后台读取中…"
+        self.lbl_hp_stats.setText(message)
+        self.lbl_hp_stats.setToolTip(message)
+        self.lbl_status.setText(f"状态：{message}")
+        _hot_pool_log(logging.INFO, "[HotPoolManual] request=%s day=%s source=live_poll start", request_id, day)
+        try:
+            self._start_hot_pool_poll(day, force=True, request_id=request_id,
+                                      request_generation=generation, manual_started=started)
+        except Exception:
+            _hot_pool_log(logging.ERROR, "[HotPoolManual] request=%s day=%s source=live_poll dispatch failed",
+                          request_id, day, exc_info=True)
+            self.lbl_hp_stats.setText(f"手动刷新#{request_id} {day} 请求失败")
+            self.lbl_status.setText(f"状态：热榜刷新失败 #{request_id}")
+
+    def _hot_pool_request_is_current(self, request) -> bool:
+        request_id = request.get("request_id")
+        if request_id is None:
+            return True
+        selected_day = self.cmb_day.currentText().strip() or today_str()
+        return (request_id == getattr(self, "_hot_pool_manual_request_id", None)
+                and request.get("request_generation") == getattr(self, "_hot_pool_selection_generation", 0)
+                and request.get("day") == selected_day
+                and request.get("log_dir", self.log_dir) == self.log_dir)
+
+    def _hot_pool_filtered_count(self, hp_state) -> int:
+        if hp_state is None:
+            return 0
+        seat_filter = self.cb_hp_seat.currentText()
+        pulse_filter = self.cb_hp_pulse.currentData()
+        count = 0
+        for st in hp_state.seats.values():
+            reserve = bool(st.evidence.get("tracking_reserve"))
+            if ("全部在池" in seat_filter
+                    and st.seat not in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH") and not reserve):
+                continue
+            if "核心领涨" in seat_filter and st.seat != "CORE_LEADER":
+                continue
+            if "趋势观察" in seat_filter and st.seat != "TREND_WATCH":
+                continue
+            if "底部潜伏" in seat_filter and st.seat != "BOTTOM_WATCH":
+                continue
+            if "候补持续" in seat_filter and not reserve:
+                continue
+            if "降级/淘汰" in seat_filter and st.seat != "EVICTED":
+                continue
+            if pulse_filter and st.primary_sector != pulse_filter:
+                continue
+            count += 1
+        return count
+
+    def _hot_pool_manual_metrics(self, hp_state) -> dict:
+        diagnostics = getattr(hp_state, "frame_diagnostics", {}) if hp_state is not None else {}
+        seats = hp_state.seats.values() if hp_state is not None else ()
+        n_core = n_trend = n_bottom = n_reserve = n_evicted = 0
+        for st in seats:
+            n_core += st.seat == "CORE_LEADER"
+            n_trend += st.seat == "TREND_WATCH"
+            n_bottom += st.seat == "BOTTOM_WATCH"
+            reserve = bool(st.evidence.get("tracking_reserve"))
+            n_reserve += reserve
+            n_evicted += st.seat == "EVICTED" and not reserve
+        return {
+            "source": diagnostics.get("source") or "unknown",
+            "quotes": int(diagnostics.get("quote_count", 0) or 0),
+            "fresh": int(diagnostics.get("fresh_quote_count", 0) or 0),
+            "candidates": len(hp_state.candidates) if hp_state is not None else 0,
+            "main": n_core + n_trend + n_bottom,
+            "reserve": n_reserve,
+            "evicted": n_evicted,
+            "filtered": self._hot_pool_filtered_count(hp_state),
+            "empty": hp_state is None or (not hp_state.candidates and not hp_state.seats),
+            "diagnostics": diagnostics,
+        }
+
     def refresh_hot_pool(self) -> None:
         """刷新梯度热榜表格与统计信息。"""
         try:
@@ -3806,25 +3965,34 @@ class FusionLadderDialog(QWidget, WindowMixin):
             day = self.cmb_day.currentText().strip() or today_str()
             log_dir = getattr(self, "log_dir", "")
 
+            # 明确展示刚完成的同日回放，不能被生产空快照覆盖。
+            res = getattr(self, "_result", None)
+            is_replay = False
+            hp_state = None
+            if (getattr(self, "_hot_pool_use_replay", True) and res is not None
+                    and getattr(res, "day", "") == day):
+                if getattr(self, "_hot_pool_replay_result", None) is not res:
+                    self._hot_pool_replay_state = _replay_hot_pool_state(res)
+                    self._hot_pool_replay_result = res
+                hp_state = self._hot_pool_replay_state
+                is_replay = hp_state is not None
+
             # 快照由后台线程读取；UI 只消费已完成的内存结果。
             cached = getattr(self, "_hot_pool_loaded_snapshot", None)
-            if cached is None or cached[:2] != (day, log_dir):
-                self._start_hot_pool_poll(day)
-                return
-            hp_state, used_in_process_ssot = cached[2:]
-            if hp_state is None and getattr(self, "_last_replay_res", None) is not None:
-                res = self._last_replay_res
-                if getattr(res, "day", "") == day and getattr(res, "hot_pool_seats", None):
-                    from ats.fusion.hot_pool import HotPoolState, StockSeatState, SectorPulse, CandidateActivation
-                    hp_state = HotPoolState()
-                    hp_state.current_trade_date = day
-                    for c, st_d in res.hot_pool_seats.items():
-                        hp_state.seats[c] = StockSeatState.from_dict(st_d)
-                    for c, ca_d in getattr(res, "hot_pool_candidates", {}).items():
-                        hp_state.candidates[c] = CandidateActivation.from_dict(ca_d)
-                    if getattr(res, "meta", {}).get("hot_pool_pulses"):
-                        for pk, pd_val in res.meta["hot_pool_pulses"].items():
-                            hp_state.sector_engine.pulses[pk] = SectorPulse.from_dict(pd_val)
+            if not is_replay:
+                if cached is None or cached[:2] != (day, log_dir):
+                    self._start_hot_pool_poll(day)
+                    return
+                hp_state = cached[2]
+            source_label = "回放·分钟量价代理" if is_replay else "实盘观察"
+            diag = hp_state.frame_diagnostics if hp_state is not None else {}
+            diagnostic_text = (f"报价{diag.get('quote_count', 0)} / 新鲜{diag.get('fresh_quote_count', 0)}"
+                               f" / 候选{len(hp_state.candidates) if hp_state else 0}"
+                               f" / 结构合格{diag.get('structure_qualified', 0)}"
+                               f" / 配额待评{diag.get('structure_deferred', 0)}")
+            self.lbl_hp_stats.setToolTip(f"{source_label} | {diagnostic_text}\n"
+                f"结构扫描拒绝计数: {diag.get('rejection_counts', {})}\n"
+                "结构力度为量价观察证据，不能据此确认主力资金身份。")
 
             # 更新脉冲下拉列表
             if hp_state is not None:
@@ -3842,7 +4010,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self.cb_hp_pulse.blockSignals(False)
 
             if hp_state is None or not hp_state.seats:
-                hint = "历史热榜无记录；刷新只重新读取已保存状态" if day != today_str() else "暂无在席记录；等待有效实时行情与入席条件"
+                hint = (f"{source_label}暂无席位；{diagnostic_text}" if hp_state is not None else
+                        "未读取到当日热榜状态；可运行按日回放重算观察榜")
                 self._fill_table_hint(self.tbl_hot_pool, f"{day} {hint}")
                 self.lbl_hp_stats.setText(f"{day} {hint}")
                 return
@@ -3852,7 +4021,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
             target_seats = []
             for code, st in hp_state.seats.items():
-                if "全部在池" in seat_filter and st.seat not in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
+                reserve = bool(st.evidence.get("tracking_reserve"))
+                if ("全部在池" in seat_filter and st.seat not in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH")
+                        and not reserve):
                     continue
                 elif "全部席位" in seat_filter:
                     pass
@@ -3861,6 +4032,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 elif "趋势观察" in seat_filter and st.seat != "TREND_WATCH":
                     continue
                 elif "底部潜伏" in seat_filter and st.seat != "BOTTOM_WATCH":
+                    continue
+                elif "候补持续" in seat_filter and not reserve:
                     continue
                 elif "降级/淘汰" in seat_filter and st.seat != "EVICTED":
                     continue
@@ -3874,8 +4047,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
             n_core = sum(1 for s in hp_state.seats.values() if s.seat == "CORE_LEADER")
             n_trend = sum(1 for s in hp_state.seats.values() if s.seat == "TREND_WATCH")
             n_bottom = sum(1 for s in hp_state.seats.values() if s.seat == "BOTTOM_WATCH")
-            n_evicted = sum(1 for s in hp_state.seats.values() if s.seat == "EVICTED")
-            self.lbl_hp_stats.setText(f"👑核心:{n_core} | 📈趋势:{n_trend} | 🌱底部:{n_bottom} | 📉淘汰:{n_evicted} | 共筛选:{len(target_seats)}只")
+            n_reserve = sum(bool(s.evidence.get("tracking_reserve")) for s in hp_state.seats.values())
+            n_evicted = sum(1 for s in hp_state.seats.values() if s.seat == "EVICTED" and not s.evidence.get("tracking_reserve"))
+            self.lbl_hp_stats.setText(f"{source_label} | 👑核心:{n_core} | 📈趋势:{n_trend} | 🌱底部:{n_bottom} | 🔎候补:{n_reserve} | 📉淘汰:{n_evicted} | 共筛选:{len(target_seats)}只")
+            if not target_seats:
+                self._fill_table_hint(self.tbl_hot_pool, f"{source_label}：当前筛选无在席标的；{diagnostic_text}；详见统计提示")
+                return
 
             self.tbl_hot_pool.setSortingEnabled(False)
             self.tbl_hot_pool.clearSpans()
@@ -3897,6 +4074,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
             SOURCE_DISPLAY = {
                 "premarket_seed": "盘前种子",
                 "intraday_sector_pulse": "脉冲激活",
+                "intraday_structure": "独立结构发现",
                 "cross_day_carry": "跨日继承",
                 "delayed_budget_activation": "预算延迟激活",
                 "seed": "盘前种子",
@@ -3906,9 +4084,16 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
             for row_idx, st in enumerate(target_seats):
                 s_disp = SEAT_DISPLAY.get(st.seat, st.seat)
-                stale_quote = st.evidence.get("freshness") in ("stale", "awaiting_quote", "warming_up")
+                tracking_reserve = bool(st.evidence.get("tracking_reserve"))
+                if tracking_reserve:
+                    s_disp = "🔎 候补持续跟踪"
+                quote_status = st.evidence.get("freshness")
+                replay_retained = is_replay and quote_status == "stale"
+                stale_quote = quote_status in ("stale", "awaiting_quote", "warming_up") and not replay_retained
                 if stale_quote:
                     s_disp += "（待更新）"
+                elif replay_retained:
+                    s_disp += "（末次有效观察）"
                 nm = name_of(st.code)
                 pulse = hp_state.sector_engine.pulses.get(st.primary_sector)
                 sec_disp = pulse.sector_name if pulse else (st.primary_sector.split(":", 1)[-1] if ":" in st.primary_sector else st.primary_sector)
@@ -3940,8 +4125,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
                 confirm_disp = CONFIRM_DISPLAY.get(st.sector_confirm_state, st.sector_confirm_state)
                 source_str = SOURCE_DISPLAY.get(source_raw, source_raw)
+                strength = st.evidence.get("structure_strength") or {}
+                stage_name = {"BREAKOUT": "结构突破", "TREND_HOLD": "趋势承接",
+                              "TREND_RETEST": "趋势回测", "RECLAIM": "结构收复"}.get(strength.get("stage"), "")
+                if stage_name:
+                    source_str += f"·{stage_name}"
 
-                if st.eviction_reason:
+                if tracking_reserve:
+                    reason_disp = "主榜让位，结构仍受跟踪"
+                elif st.eviction_reason:
                     reason_disp = translate_reason_to_cn(st.eviction_reason)
                 else:
                     reason_disp = "观察中" if st.seat != "EVICTED" else "破位淘汰"
@@ -3964,19 +4156,31 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
                 vals = [
                     s_disp, st.code, nm, confirm_disp, sec_disp,
-                    st.watch_score, lead_sec_str, cur_px, f"{cur_pct:+.2f}%",
+                    st.evidence.get("tracking_score", st.watch_score) if tracking_reserve else st.watch_score,
+                    lead_sec_str, cur_px, f"{cur_pct:+.2f}%",
                     f"{st.alpha_vs_sector:+.2f}%", v10_disp,
-                    "稳固" if st.sustained_bars > 0 else "失守", t_obs, t_alr, source_str,
-                    st.sustained_bars, f"{st.max_drawdown_pct:.1f}%", reason_disp
+                    "承接" if st.evidence.get("intraday_supported") or strength.get("vwap_supported") else "待确认", t_obs, t_alr, source_str,
+                    st.evidence.get("tracking_reserve_bars", 0) if tracking_reserve else st.sustained_bars,
+                    f"{st.max_drawdown_pct:.1f}%", reason_disp
                 ]
+                if st.evidence.get("sector_freshness") == "unavailable":
+                    vals[9] = "--"
                 if stale_quote:
                     for col in (5, 7, 8, 9, 10, 11):
                         vals[col] = "--"
 
+                quote_time = _fmt_hms(st.evidence.get("last_quote_ts", 0))
                 for col_idx, val in enumerate(vals):
                     item = FusionSortItem(str(val))
+                    item.setToolTip(f"{source_label} | {stage_name or '原有观察路径'}\n"
+                                    f"结构分: {strength.get('score', '--')} | 证据: {strength.get('reason', '--')}\n"
+                                    f"末次有效报价: {quote_time} | 状态: {'回放留存' if replay_retained else quote_status or '未知'}")
+                    if tracking_reserve:
+                        item.setToolTip(item.toolTip() + "\n容量候补继续更新有效报价；不占主榜席位，非破位淘汰。")
                     if col_idx == 0:
-                        if st.seat == "CORE_LEADER":
+                        if tracking_reserve:
+                            item.setForeground(QColor("#69bfff"))
+                        elif st.seat == "CORE_LEADER":
                             item.setForeground(QColor("#ff3344"))
                         elif st.seat == "TREND_WATCH":
                             item.setForeground(QColor("#ffaa00"))
@@ -3991,9 +4195,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
             self.tbl_hot_pool.setSortingEnabled(True)
             self.lbl_status.setText(f"状态: 热榜已刷新 ({len(target_seats)}只在席)")
 
-            self._consume_hot_pool_alerts(hp_state, used_in_process_ssot, day)
-        except Exception as exc:
-            logger.warning("[UI] refresh_hot_pool 异常: %s", exc)
+            if not is_replay:
+                self._consume_hot_pool_alerts(hp_state, bool(cached[3]), day)
+        except Exception:
+            logger.exception("[UI] refresh_hot_pool 异常")
+            try:
+                self.lbl_hp_stats.setText("热榜展示失败")
+                self.lbl_status.setText("状态：热榜展示失败")
+            except Exception:
+                pass
 
     def _consume_hot_pool_alerts(self, hp_state, used_in_process_ssot, day):
         """主线程投递；失败不确认，后台轮询与当前页签、显示状态无关。"""
@@ -4042,14 +4252,24 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 logger.warning("[UI] 热榜告警投递失败，将重试: %s", key, exc_info=True)
         self._hot_pool_initialized = True
 
-    def _start_hot_pool_poll(self, day=None):
+    def _start_hot_pool_poll(self, day=None, force=False, request_id=None,
+                             request_generation=None, manual_started=None):
         if getattr(self, "_is_closing", False):
             return
         day = day or today_str()
         log_dir = self.log_dir
+        request = dict(day=day, log_dir=log_dir, force=bool(force), request_id=request_id,
+                       request_generation=request_generation, manual_started=manual_started)
         current = getattr(self, "_hot_pool_poll_thread", None)
         if current is not None and current.is_alive():
-            self._hot_pool_poll_pending = (day, log_dir)
+            pending = getattr(self, "_hot_pool_poll_pending", None)
+            preserve_manual = (pending is not None and pending.get("request_id") is not None
+                               and self._hot_pool_request_is_current(pending)
+                               and request_id is None)
+            if not preserve_manual:
+                self._hot_pool_poll_pending = request
+            _hot_pool_log(logging.INFO, "[HotPoolPoll] request=%s day=%s pending merged=%s force=%s",
+                        request_id or "auto", day, not preserve_manual, bool(force))
             return
         if current is not None:
             self._finish_hot_pool_poll()
@@ -4064,8 +4284,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 same_process = state is not None and state.current_trade_date == day
                 snapshot = HotPoolState.from_dict(state.to_dict()) if same_process else load_hot_pool_state(day, log_dir)
                 result["snapshot"] = (day, log_dir, snapshot, same_process)
+                result["source"] = "same_process" if same_process else "snapshot_file"
             except Exception as exc:
                 result["error"] = str(exc)
+                _hot_pool_log(logging.ERROR, "[HotPoolPoll] request=%s day=%s async read failed",
+                              request_id or "auto", day, exc_info=True)
+            result["request"] = request
         if not hasattr(self, "_hot_pool_result_timer"):
             self._hot_pool_result_timer = QTimer(self)
             self._hot_pool_result_timer.setInterval(100)
@@ -4084,19 +4308,94 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if getattr(self, "_is_closing", False):
             return
         result = self._hot_pool_poll_result
-        if "error" in result:
-            logger.warning("[UI] 热榜后台读取失败: %s", result["error"])
-            return
-        day, log_dir, state, same_process = result["snapshot"]
-        self._hot_pool_loaded_snapshot = (day, log_dir, state, same_process)
-        self._consume_hot_pool_alerts(state, same_process, day)
-        if (self.isVisible() and not self.isMinimized() and not getattr(self, "is_hidden_state", False)
-                and self.tabs.currentIndex() == 1 and self.cmb_day.currentText().strip() == day):
-            self.refresh_hot_pool()
+        request = result.get("request") or {}
+        request_id = request.get("request_id")
+        manual_current = request_id is not None and self._hot_pool_request_is_current(request)
+        stale_manual = request_id is not None and not manual_current
+        if stale_manual:
+            _hot_pool_log(logging.INFO, "[HotPoolPoll] request=%s day=%s discarded stale result", request_id, request.get("day"))
+        elif "error" in result:
+            _hot_pool_log(logging.ERROR, "[HotPoolPoll] request=%s day=%s failed: %s",
+                         request_id or "auto", request.get("day", ""), result["error"])
+            if manual_current:
+                self.lbl_hp_stats.setText(f"手动刷新#{request_id} {request.get('day')} 读取失败")
+                self.lbl_status.setText(f"状态：热榜刷新失败 #{request_id}")
+        elif "snapshot" in result:
+            day, log_dir, state, same_process = result["snapshot"]
+            self._hot_pool_loaded_snapshot = (day, log_dir, state, same_process)
+            self._consume_hot_pool_alerts(state, same_process, day)
+            pending = getattr(self, "_hot_pool_poll_pending", None)
+            pending_manual = (pending is not None and pending.get("request_id") is not None
+                              and self._hot_pool_request_is_current(pending))
+            suppress_auto_render = request_id is None and pending_manual
+            if (self.isVisible() and not self.isMinimized() and not getattr(self, "is_hidden_state", False)
+                    and self.tabs.currentIndex() == 1 and self.cmb_day.currentText().strip() == day
+                    and log_dir == self.log_dir and not suppress_auto_render):
+                self.refresh_hot_pool()
+            if manual_current:
+                if "热榜展示失败" in self.lbl_status.text():
+                    self.lbl_hp_stats.setText(f"手动刷新#{request_id} {day} 数据已读取，展示失败")
+                    self.lbl_status.setText(f"状态：热榜展示失败 #{request_id}")
+                    _hot_pool_log(logging.ERROR, "[HotPoolManual] request=%s day=%s read completed but render failed",
+                                 request_id, day)
+                    pending = getattr(self, "_hot_pool_poll_pending", None)
+                    self._hot_pool_poll_pending = None
+                    if pending is not None and (pending.get("request_id") is None
+                            or self._hot_pool_request_is_current(pending)):
+                        QTimer.singleShot(0, lambda p=pending: self._start_hot_pool_poll(
+                            p["day"], force=p["force"], request_id=p["request_id"],
+                            request_generation=p["request_generation"], manual_started=p["manual_started"]))
+                    return
+                metrics = self._hot_pool_manual_metrics(state)
+                source = "进程实时状态" if same_process else "快照文件"
+                frame_ts = float((state.last_valid_ts if state is not None else 0.0)
+                                 or metrics["diagnostics"].get("event_ts") or 0.0)
+                age = max(0.0, time.time() - frame_ts) if frame_ts > 0 else None
+                frame_key = (day, log_dir)
+                previous_frames = getattr(self, "_hot_pool_manual_frame_times", {})
+                previous_ts = previous_frames.get(frame_key)
+                if frame_ts <= 0:
+                    frame_change = "帧时间未知"
+                elif previous_ts is None:
+                    frame_change = "首次读取"
+                elif frame_ts > previous_ts:
+                    frame_change = "有新帧"
+                elif frame_ts == previous_ts:
+                    frame_change = "与上次相同（无新帧）"
+                else:
+                    frame_change = "帧时间回退"
+                if frame_ts > 0:
+                    previous_frames[frame_key] = frame_ts
+                    self._hot_pool_manual_frame_times = previous_frames
+                age_text = f"{age:.0f}s" if age is not None else "未知"
+                diag_source = metrics["source"]
+                log_dir_text = str(log_dir)
+                started = request.get("manual_started") or time.perf_counter()
+                elapsed = max(0.0, time.perf_counter() - started)
+                summary = (f"手动刷新#{request_id} {day} {source} | {frame_change} @{frame_ts or '未知'} age:{age_text}"
+                           f" | 快照报价:{metrics['quotes']}/快照新鲜:{metrics['fresh']} | 候选:{metrics['candidates']}"
+                           f" | 主榜:{metrics['main']} | 候补:{metrics['reserve']} | 淘汰:{metrics['evicted']}"
+                           f" | 筛选:{metrics['filtered']} | log_dir={log_dir_text}"
+                           + (" | 空数据" if metrics["empty"] else ""))
+                self.lbl_hp_stats.setText(summary)
+                self.lbl_hp_stats.setToolTip(summary + f"\nframe_source={diag_source}\nframe_diagnostics={metrics['diagnostics']}")
+                self.lbl_status.setText(f"状态：刷新#{request_id} {day} {frame_change} age:{age_text} | {elapsed:.2f}s")
+                self.lbl_status.setToolTip(summary)
+                _hot_pool_log(logging.INFO, "[HotPoolManual] request=%s day=%s source=%s completed log_dir=%s last_valid_ts=%.3f age_seconds=%s frame_change=%s frame_source=%s elapsed=%.3fs quote_count=%d fresh_snapshot=%d candidates=%d main=%d reserve=%d evicted=%d filtered=%d empty=%s",
+                            request_id, day, source, log_dir_text, frame_ts, age_text, frame_change, diag_source,
+                            elapsed, metrics["quotes"], metrics["fresh"], metrics["candidates"], metrics["main"],
+                            metrics["reserve"], metrics["evicted"], metrics["filtered"], metrics["empty"])
+                _hot_pool_log(logging.INFO, "[HotPoolManual] request=%s rejection_counts=%s quote_contract=%s",
+                            request_id, metrics["diagnostics"].get("rejection_counts", {}),
+                            metrics["diagnostics"].get("quote_contract", {}))
         pending = getattr(self, "_hot_pool_poll_pending", None)
         self._hot_pool_poll_pending = None
-        if pending is not None and pending != (day, log_dir):
-            QTimer.singleShot(0, lambda: self._start_hot_pool_poll(pending[0]))
+        if pending is not None:
+            if pending.get("request_id") is not None and not self._hot_pool_request_is_current(pending):
+                return
+            QTimer.singleShot(0, lambda p=pending: self._start_hot_pool_poll(
+                p["day"], force=p["force"], request_id=p["request_id"],
+                request_generation=p["request_generation"], manual_started=p["manual_started"]))
 
     def locate_stock_in_table(self, code: str, auto_popup: bool = True, reason: str = "") -> bool:
         """实现 AlertNotifier 通信协议：在当前对话框中高亮定位指定标的并联动。"""
@@ -4177,6 +4476,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         return False
 
     def refresh_live(self) -> None:
+        self._hot_pool_use_replay = False
         # 🛡️ 开盘时段智能对齐：若盘前启动遗留且已到 09:15 开盘时段，手动刷新时自动切入今日
         try:
             if getattr(self, "_pre_market_pending_rollover", False):
@@ -5448,6 +5748,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
     def _on_replay_done(self, result) -> None:
         self._result = result
+        self._hot_pool_use_replay = True
+        self.refresh_hot_pool()
         run_dir = result.meta.get("iteration_dir") or ""
         if run_dir and run_dir != self._replay_follow_dir:
             self._replay_follow_dir = run_dir

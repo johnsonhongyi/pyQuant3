@@ -6,7 +6,7 @@
 - 板块联动是入池证据，不是涨幅排名的别名；
 - 双 10V 口径与前 9 日量价完整性校验硬门禁；
 - 预登记试验参数（Provisional Config），标记 is_provisional = True；
-- 三路候选输入（盘前日线种子、盘中板块激活、跨日继承），一条盘中状态链；
+- 四路候选输入（盘前日线种子、个股独立结构、盘中板块激活、跨日继承），一条盘中状态链；
 - 单写者 HotPoolState，按 (trade_date, event_ts, code) 顺序推进，先更新全市场 SectorPulse，再评估个股；
 - 四席位独立评分，三类时间戳（candidate_seeded/activated_ts, first_observed_ts, first_alert_ts）严格分离；
 - 跨进程原子持久化（ats.persistence_lock）与 (day, code, transition, pulse_id) 幂等提示输出。
@@ -29,6 +29,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ats.fusion.sector import SectorMap, ThemeMap, get_sector_map, get_theme_map
+from ats.fusion.structure_strength import build_structure_strength
 
 def _app_root() -> str:
     from sys_utils import get_app_root
@@ -47,7 +48,9 @@ def quote_is_fresh(q: Dict[str, Any], event_ts: float) -> bool:
     ts = _finite(q.get("ts") or q.get("timestamp"))
     px = _finite(q.get("price") or q.get("trade") or q.get("close"))
     pct = _finite(q.get("percent", q.get("pct")), float("nan"))
-    return px > 0 and math.isfinite(pct) and ts > 0 and abs(event_ts - ts) <= 60.0
+    day = q.get("trade_date")
+    day_matches = not day or str(day) == time.strftime("%Y-%m-%d", time.localtime(event_ts))
+    return day_matches and px > 0 and math.isfinite(pct) and ts > 0 and abs(event_ts - ts) <= 60.0
 
 
 def _state_locked(method):
@@ -106,6 +109,7 @@ REASON_CN_MAP = {
     "delayed_budget_consumed": "激活配额顺延入席",
     "bottom_support_break": "跌破底部基座支撑",
     "drawdown_eviction": "冲高回撤超阈值淘汰",
+    "independent_structure": "个股量价结构独立确认",
 }
 
 
@@ -179,6 +183,9 @@ class HotPoolProvisionalConfig:
     max_trend_watch: int = 60       # 10V 趋势观察席容量上限 (Top 60)
     max_bottom_watch: int = 60      # 底部潜伏观察席容量上限 (Top 60)
     global_intraday_budget: int = 150 # 当日累计首次盘中激活数，淘汰不返还
+    structure_candidate_budget: int = 150 # 每帧按质量排序的新结构候选，已有履历不占发现配额
+    seat_switch_margin: float = 0.0     # 默认按分竞争；正值仅用于隔离对照，未证明能改善覆盖
+    max_tracking_reserve: int = 150     # 已真正发现但让出主榜的强结构候补，独立于排名容量
 
 
 # =====================================================================
@@ -480,7 +487,8 @@ class SectorPulseEngine:
             if not quote_is_fresh(q, event_ts):
                 continue
             hist = self._price_windows.setdefault(code, [])
-            hist.append((event_ts, px, pct))
+            if not hist or q_ts > hist[-1][0]:
+                hist.append((q_ts, px, pct))
             # 修剪超出窗口的历史
             cutoff = event_ts - w_sec
             while len(hist) > 1 and hist[0][0] < cutoff:
@@ -741,6 +749,7 @@ class HotPoolState:
         self.alert_callback: Optional[Callable[[str, str, str], None]] = None
         self.notifications_enabled = True
         self.market_evidence: Dict[str, Any] = {}
+        self.frame_diagnostics: Dict[str, Any] = {}
         self.premarket_seed_completed = False
         self._intraday_activated_codes: Set[str] = set()
         self._recovery_warmup_until = 0.0
@@ -930,6 +939,55 @@ class HotPoolState:
         return activated_codes
 
     # -----------------------------------------------------------------
+    # 独立结构发现：板块未群起也可以观察，不提升核心领涨确认级别。
+    # -----------------------------------------------------------------
+    def _activate_from_structure(self, trade_date, event_ts, quotes_map, daily_ctx_getter, obs_map):
+        structures = {}
+        ranked = []
+        rejected: Dict[str, int] = {}
+        fresh_count = 0
+        for code, q in quotes_map.items():
+            if not quote_is_fresh(q, event_ts):
+                rejected["stale_quote"] = rejected.get("stale_quote", 0) + 1
+                continue
+            fresh_count += 1
+            daily = daily_ctx_getter(code, trade_date) or {}
+            dual = evaluate_10v_quality(daily, obs_map.get(code), trade_date,
+                today_vwap=_finite(q.get("vwap")),
+                today_volume=_finite(q.get("volume") or q.get("vol")), evaluated_at=event_ts)
+            ref = (dual.dynamic_10v if dual.dynamic_10v_usable else
+                   dual.static_10v if dual.static_quality == "verified_amt_vol" else 0.0)
+            evidence = build_structure_strength(q, daily, ref)
+            evidence.update(freshness="same_day", source=q.get("source", "quote"), trade_date=trade_date)
+            if evidence["qualified"] or code in self.candidates:
+                structures[code] = evidence
+            if evidence["qualified"] and code not in self.candidates:
+                ranked.append((evidence["score"], code))
+            elif not evidence["qualified"]:
+                reason = evidence["reason"]
+                rejected[reason] = rejected.get(reason, 0) + 1
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+        deferred = sum(code not in self.candidates for _, code in ranked[self.config.structure_candidate_budget:])
+        for _, code in ranked[:self.config.structure_candidate_budget]:
+            if code in self.candidates:
+                continue
+            if self._frame_activation_remaining <= 0:
+                deferred += 1
+                continue
+            sectors = self.sector_engine.get_stock_sectors(code)
+            sector = sectors[0][0] if sectors else "industry:未分类"
+            self.candidates[code] = CandidateActivation(
+                code, trade_date, event_ts, "intraday_structure", "independent_structure", sector,
+                evidence_ids={"structure_strength": structures[code]}, candidate_activated_ts=event_ts)
+            self._frame_activation_remaining -= 1
+        self.frame_diagnostics = dict(trade_date=trade_date, event_ts=event_ts,
+            quote_count=len(quotes_map), fresh_quote_count=fresh_count,
+            structure_qualified=sum(e["qualified"] for e in structures.values()),
+            structure_deferred=deferred, rejection_counts=rejected,
+            structure_budget_semantics="new_candidates_ranked_each_frame")
+        return structures
+
+    # -----------------------------------------------------------------
     # 路径 3: 跨日继承 (cross_day_carry)
     # -----------------------------------------------------------------
     @_state_locked
@@ -945,7 +1003,8 @@ class HotPoolState:
         count = 0
 
         for code, old_st in carried_states.items():
-            if old_st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER"):
+            if (old_st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
+                    or old_st.evidence.get("tracking_reserve")):
                 act = CandidateActivation(
                     code=code,
                     trade_date=trade_date,
@@ -967,7 +1026,10 @@ class HotPoolState:
                     first_observed_ts_today=0.0, # 跨日继承重置当日首次观察时点，今日必须产生当日有效异动才计早涨
                     first_10v_reclaim_ts=old_st.first_10v_reclaim_ts,
                     seat_enter_ts=ts,
-                    evidence={"freshness": "awaiting_quote", "source": "cross_day_carry", "trade_date": trade_date},
+                    eviction_reason=old_st.eviction_reason,
+                    evidence={"freshness": "awaiting_quote", "source": "cross_day_carry", "trade_date": trade_date,
+                              "ever_ranked": bool(old_st.evidence.get("ever_ranked")),
+                              "tracking_reserve": bool(old_st.evidence.get("tracking_reserve"))},
                 )
                 self.seats[code] = st
                 count += 1
@@ -1128,6 +1190,11 @@ class HotPoolState:
             source=source,
         )
 
+        # 结构候选先按质量竞争预算，避免代码顺序/大板块先占满名额。
+        structures = self._activate_from_structure(
+            trade_date, event_ts, quotes_map, daily_ctx_getter, obs_map)
+        self.frame_diagnostics["source"] = source
+
         # Step 2: 盘中板块群起激活候选
         for pulse in pulses.values():
             if pulse.is_confirmed:
@@ -1139,6 +1206,8 @@ class HotPoolState:
                     daily_ctx_getter=daily_ctx_getter,
                 )
 
+        # 先评估准入，再统一分配容量；未取得席位不能留下虚假的首次观察/提示。
+        admissions = {"TREND_WATCH": [], "BOTTOM_WATCH": []}
         # Step 3: 按快照依次更新候选池中各 code 的席位状态
         for code in sorted(self.candidates):
             q = quotes_map.get(code)
@@ -1152,6 +1221,9 @@ class HotPoolState:
             # 逐股行情时间戳门禁：陈旧/延迟行情坚决跳过席位评估，绝不放行不可靠数据
             q_ts = _finite(q.get("ts") or q.get("timestamp"))
             if not quote_is_fresh(q, event_ts):
+                continue
+            previous_state = self.seats.get(code)
+            if previous_state and q_ts <= previous_state.evidence.get("last_quote_ts", 0.0):
                 continue
 
             daily = daily_ctx_getter(code, trade_date) or {}
@@ -1240,7 +1312,8 @@ class HotPoolState:
                     for k in ("sig_bottom", "sig_launch", "sig_start", "has_bottom_base")
                 )
             )
-            has_self_evidence = (has_intraday_support or has_strategy_obs)
+            strength = structures.get(code) or {}
+            has_self_evidence = (has_intraday_support or has_strategy_obs or strength.get("qualified", False))
 
             # 有效 10V 支撑与站上（严格质量门禁：拒绝不可靠数据放行）
             # 若动态 10V 可用，使用动态 10V；若不可用，仅在静态质量为 verified_amt_vol 时才允许作为趋势基准
@@ -1258,17 +1331,21 @@ class HotPoolState:
             st.ref_10v = round(ref_10v, 3)
             st.evidence.update(freshness="same_day", source=source, trade_date=trade_date,
                                dual_10v=asdict(dual_10v),
+                               last_quote_ts=q_ts, structure_strength=strength,
+                               intraday_supported=bool(above_vwap and vol_valid),
                                sector_freshness=best_pulse.freshness if best_pulse else "unavailable")
             st.evidence["seat_scores"] = {
                 "BOTTOM_WATCH": self.compute_base_watch_score(q, daily, best_pulse),
                 "TREND_WATCH": self.compute_trend_watch_score(q, daily, best_pulse, dual_10v),
                 "CORE_LEADER": self.compute_leader_race_score(q, best_pulse, st, event_ts),
             }
+            if strength:
+                # 同一趋势席位内优先保留完整结构，避免涨幅偏离越大反而排得越高。
+                st.evidence["seat_scores"]["TREND_WATCH"] = round(
+                    st.evidence["seat_scores"]["TREND_WATCH"] * .5 + strength["score"] * .5, 2)
             if st.seat in st.evidence["seat_scores"]:
                 st.watch_score = st.evidence["seat_scores"][st.seat]
-            if (st.first_observed_ts_today == 0.0 and has_self_evidence
-                    and st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")):
-                st.first_observed_ts_today = event_ts
+            st.evidence["today_self_evidence"] = bool(has_self_evidence)
 
             # -------------------------------------------------------------
             # 四席位状态转移逻辑 (准入、晋级、降级、淘汰)
@@ -1283,9 +1360,8 @@ class HotPoolState:
                 # 准入 10V 趋势观察席 (TREND_WATCH)
                 # 必须：有效 10V 结构 + 当日自身新鲜量价承接/异动
                 if is_above_10v and has_self_evidence:
-                    self._transition_seat(st, "TREND_WATCH", event_ts, "10v_structure_reclaim", px, best_pulse)
-                    if st.first_10v_reclaim_ts == 0.0:
-                        st.first_10v_reclaim_ts = event_ts
+                    reason = "independent_structure" if strength.get("qualified") else "10v_structure_reclaim"
+                    admissions["TREND_WATCH"].append((st, reason, px, best_pulse))
 
                 # 准入底部潜伏观察席 (BOTTOM_WATCH)
                 # 必须同时具备：① 昨日水下低点止跌/收敛的底部证据；② 当日自身新鲜量价承接/异动
@@ -1304,7 +1380,7 @@ class HotPoolState:
                         or (c_pre >= lo_10 * 1.02 and float(daily.get("prev_close_pos") or 0.0) >= 0.50)
                     )
                     if is_underwater and is_amp_tight and is_low_lift:
-                        self._transition_seat(st, "BOTTOM_WATCH", event_ts, "bottom_base_and_intraday_support", px, best_pulse)
+                        admissions["BOTTOM_WATCH"].append((st, "bottom_base_and_intraday_support", px, best_pulse))
 
             # 2. 底部潜伏观察席 (BOTTOM_WATCH)
             elif current_seat == "BOTTOM_WATCH":
@@ -1324,7 +1400,7 @@ class HotPoolState:
             # 3. 10V 趋势观察席 (TREND_WATCH)
             elif current_seat == "TREND_WATCH":
                 st.sustained_bars += 1
-                st.watch_score = self.compute_trend_watch_score(q, daily, best_pulse, dual_10v)
+                st.watch_score = st.evidence["seat_scores"]["TREND_WATCH"]
 
                 # 晋级条件：在 10V 与当日 VWAP 双线上方，板块已确认，且超额扩张 -> 晋级 CORE_LEADER
                 if (
@@ -1333,6 +1409,7 @@ class HotPoolState:
                     and is_sector_confirmed
                     and st.alpha_vs_sector >= 1.0
                     and st.max_drawdown_pct <= 2.5
+                    and strength.get("stage") != "TREND_RETEST"
                 ):
                     self._transition_seat(st, "CORE_LEADER", event_ts, "lead_race_breakout", px, best_pulse)
 
@@ -1362,17 +1439,32 @@ class HotPoolState:
                 if (event_ts - st.evicted_ts) < 300.0:
                     continue
                 # 重新站回结构且再次确认个股自身承接与板块共振才允许恢复 (rearm)
-                if is_above_10v and has_self_evidence and is_sector_confirmed:
-                    self._transition_seat(st, "TREND_WATCH", event_ts, "rearmed_structure_reclaim", px, best_pulse)
+                if is_above_10v and has_self_evidence and (is_sector_confirmed or strength.get("qualified")):
+                    admissions["TREND_WATCH"].append((st, "rearmed_structure_reclaim", px, best_pulse))
 
         # Step 4: 检查板块内换龙头 (LEADER_SWITCH 并腾出旧席位)
         self._check_leader_switches(event_ts)
 
         # Step 5: 执行席位容量上限 (Top-N 强制修剪与动态换血)
-        self._enforce_seat_capacities(event_ts)
+        self._enforce_seat_capacities(event_ts, admissions)
+        for st in self.seats.values():
+            if st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER") and self._seat_is_current(st, event_ts):
+                st.evidence["ever_ranked"] = True
+        self._update_tracking_reserve(event_ts)
+        for st in self.seats.values():
+            if (not st.first_observed_ts_today and st.evidence.get("today_self_evidence")
+                    and (st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
+                         or st.evidence.get("tracking_reserve"))
+                    and self._seat_is_current(st, event_ts)):
+                st.first_observed_ts_today = event_ts
 
         # Step 6: 消费盘中延时队列
         self._consume_delayed_budget(trade_date, event_ts, quotes_map, daily_ctx_getter)
+        self.frame_diagnostics.update(candidate_count=len(self.candidates),
+            tracking_reserve_count=sum(bool(s.evidence.get("tracking_reserve"))
+                and self._seat_is_current(s, event_ts) for s in self.seats.values()),
+            active_seat_count=sum(s.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
+                                  and self._seat_is_current(s, event_ts) for s in self.seats.values()))
         pending, self._frame_alerts = self._frame_alerts, None
         for alert, st in pending:
             if st.seat == alert["seat"]:
@@ -1444,6 +1536,7 @@ class HotPoolState:
         """执行席位状态转移，记录时间戳与审计事件，并发出去重后的提示。"""
         old_seat = st.seat
         st.seat = to_seat
+        st.evidence["tracking_reserve"] = False
         st.seat_enter_ts = event_ts
         st.sustained_bars = 1
         st.watch_score = st.evidence.get("seat_scores", {}).get(to_seat, st.watch_score)
@@ -1452,7 +1545,8 @@ class HotPoolState:
 
         if st.first_observed_ts == 0.0 and to_seat in ("BOTTOM_WATCH", "TREND_WATCH"):
             st.first_observed_ts = event_ts
-        if st.first_observed_ts_today == 0.0 and to_seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER"):
+        if (st.first_observed_ts_today == 0.0 and self._frame_alerts is None
+                and to_seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")):
             st.first_observed_ts_today = event_ts
         if to_seat in ("TREND_WATCH", "CORE_LEADER") and old_seat in ("BOTTOM_WATCH", "TREND_WATCH"):
             st.promoted_ts = event_ts
@@ -1504,6 +1598,9 @@ class HotPoolState:
         from_seat = st.seat
         st.from_seat = from_seat
         st.seat = "EVICTED"
+        st.evidence["tracking_reserve"] = False
+        st.evidence["tracking_reserve_bars"] = 0
+        st.evidence["reserve_counted_quote_ts"] = 0.0
         st.evicted_ts = event_ts
         st.eviction_reason = reason
         st.eviction_price = price
@@ -1655,7 +1752,60 @@ class HotPoolState:
                 and not (st.seat == "CORE_LEADER" and st.evidence.get("sector_freshness") == "unavailable")
                 and (st.last_valid_ts <= 0.0 or abs(event_ts - st.last_valid_ts) <= 60.0))
 
-    def _enforce_seat_capacities(self, event_ts: float) -> None:
+    def _allocate_seat(self, seat, capacity, event_ts, contenders):
+        incumbents = [s for s in self.seats.values() if s.seat == seat and self._seat_is_current(s, event_ts)]
+        existing = {s.code for s in incumbents}
+        requests = {s.code: (s, reason, px, pulse) for s, reason, px, pulse in contenders}
+        ranked = incumbents + [item[0] for code, item in requests.items() if code not in existing]
+        def rank(st):
+            score = st.evidence.get("seat_scores", {}).get(seat, st.watch_score)
+            return (score + (self.config.seat_switch_margin if st.code in existing else 0),
+                    st.code in existing, st.code)
+        ranked.sort(key=rank, reverse=True)
+        selected = {s.code for s in ranked[:max(0, capacity)]}
+        reason = "trend_capacity_exceeded_eviction" if seat == "TREND_WATCH" else "bottom_capacity_exceeded_eviction"
+        for st in incumbents:
+            if st.code not in selected:
+                self._evict_stock(st, event_ts, reason, st.price or st.peak_price)
+        for code, (st, entry_reason, px, pulse) in requests.items():
+            if code in selected:
+                self._transition_seat(st, seat, event_ts, entry_reason, px, pulse)
+                st.evidence["admission_status"] = "admitted"
+                if seat == "TREND_WATCH" and not st.first_10v_reclaim_ts:
+                    st.first_10v_reclaim_ts = event_ts
+            else:
+                st.evidence["admission_status"] = "capacity_wait"
+
+    def _update_tracking_reserve(self, event_ts):
+        """排名让位不等于结构失效；候补只延续已真实发现、仍有新鲜承接的历史。"""
+        eligible = []
+        day = time.strftime("%Y-%m-%d", time.localtime(event_ts))
+        for st in self.seats.values():
+            if not self._seat_is_current(st, event_ts):
+                continue  # 陈旧留存不占今日有效候补名额，UI明确标记待更新。
+            st.evidence["tracking_reserve"] = False
+            quote_ts = _finite(st.evidence.get("last_quote_ts"))
+            if (st.evidence.get("freshness") != "same_day" or st.trade_date != day
+                    or quote_ts <= 0 or abs(event_ts - quote_ts) > 60):
+                continue
+            strength = st.evidence.get("structure_strength") or {}
+            supported = strength.get("qualified") or (
+                strength.get("stage") == "TREND_RETEST"
+                and strength.get("reason") == "retest_observation_only")
+            if (st.seat == "EVICTED" and "capacity_exceeded" in st.eviction_reason
+                    and st.first_observed_ts > 0 and st.evidence.get("ever_ranked") and supported):
+                eligible.append(st)
+        eligible.sort(key=lambda st: ((st.evidence.get("structure_strength") or {}).get("score", 0),
+                                      st.first_observed_ts, st.code), reverse=True)
+        for st in eligible[:max(0, self.config.max_tracking_reserve)]:
+            st.evidence["tracking_reserve"] = True
+            st.evidence["tracking_score"] = st.evidence.get("seat_scores", {}).get("TREND_WATCH", st.watch_score)
+            quote_ts = st.evidence.get("last_quote_ts", 0)
+            if quote_ts > st.evidence.get("reserve_counted_quote_ts", 0):
+                st.evidence["tracking_reserve_bars"] = st.evidence.get("tracking_reserve_bars", 0) + 1
+                st.evidence["reserve_counted_quote_ts"] = quote_ts
+
+    def _enforce_seat_capacities(self, event_ts: float, admissions=None) -> None:
         """强制执行四席位容量上限（去弱留强动态换血）。"""
         # 1. 核心领涨席容量控制
         core_seats = [s for s in self.seats.values() if s.seat == "CORE_LEADER" and self._seat_is_current(s, event_ts)]
@@ -1670,29 +1820,9 @@ class HotPoolState:
                     demoted.price or demoted.peak_price,
                 )
 
-        # 2. 10V 趋势观察席容量控制
-        trend_seats = [s for s in self.seats.values() if s.seat == "TREND_WATCH" and self._seat_is_current(s, event_ts)]
-        if len(trend_seats) > self.config.max_trend_watch:
-            trend_seats.sort(key=lambda s: s.watch_score, reverse=True)
-            for demoted in trend_seats[self.config.max_trend_watch:]:
-                self._evict_stock(
-                    demoted,
-                    event_ts,
-                    "trend_capacity_exceeded_eviction",
-                    demoted.price or demoted.peak_price,
-                )
-
-        # 3. 底部潜伏观察席容量控制
-        bottom_seats = [s for s in self.seats.values() if s.seat == "BOTTOM_WATCH" and self._seat_is_current(s, event_ts)]
-        if len(bottom_seats) > self.config.max_bottom_watch:
-            bottom_seats.sort(key=lambda s: s.watch_score, reverse=True)
-            for demoted in bottom_seats[self.config.max_bottom_watch:]:
-                self._evict_stock(
-                    demoted,
-                    event_ts,
-                    "bottom_capacity_exceeded_eviction",
-                    demoted.price or demoted.peak_price,
-                )
+        admissions = admissions or {}
+        self._allocate_seat("TREND_WATCH", self.config.max_trend_watch, event_ts, admissions.get("TREND_WATCH", []))
+        self._allocate_seat("BOTTOM_WATCH", self.config.max_bottom_watch, event_ts, admissions.get("BOTTOM_WATCH", []))
 
     def _consume_delayed_budget(
         self,
@@ -1766,6 +1896,7 @@ class HotPoolState:
             "pulses": {k: p.to_dict() for k, p in self.sector_engine.pulses.items()},
             "price_windows": copy.deepcopy(self.sector_engine._price_windows),
             "market_evidence": copy.deepcopy(self.market_evidence),
+            "frame_diagnostics": copy.deepcopy(self.frame_diagnostics),
             "premarket_seed_completed": self.premarket_seed_completed,
             "recovery_warmup_until": self._recovery_warmup_until,
             "recovery_needs_warmup": self._recovery_needs_warmup,
@@ -1797,6 +1928,7 @@ class HotPoolState:
         instance.alerts_log = data.get("alerts_log") or []
         instance.prime_leader_by_sector = data.get("prime_leader_by_sector") or {}
         instance.market_evidence = data.get("market_evidence") or {}
+        instance.frame_diagnostics = data.get("frame_diagnostics") or {}
         instance.premarket_seed_completed = bool(data.get("premarket_seed_completed", any(
             ca.source == "premarket_seed" for ca in instance.candidates.values())))
         instance.sector_engine._price_windows = copy.deepcopy(data.get("price_windows") or {})
@@ -2006,5 +2138,6 @@ def load_previous_day_carry_states(current_day: str, log_dir: Optional[str] = No
         previous = load_hot_pool_state(day, log_dir, ramdisk_dir)
         if previous is not None:
             return {code: st for code, st in previous.seats.items()
-                    if st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")}
+                    if st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
+                    or st.evidence.get("tracking_reserve")}
     return {}

@@ -357,7 +357,12 @@ def test_shadow_reseeds_empty_recovered_pool(monkeypatch, tmp_path):
     assert seeded == [day]
 
 
-def test_shadow_market_snapshot_enters_trend_seat(monkeypatch, tmp_path):
+@pytest.mark.parametrize("quantity_columns,expected_seat", [
+    ({"volume": [1000.0], "ratio": [2.0], "vol_ratio": [2.0]}, "TREND_WATCH"),
+    ({"vol": [1000.0], "volume": [2.0], "ratio": [0.05]}, "TREND_WATCH"),
+    ({"vol": [1000.0], "ratio": [5.0]}, "NONE"),
+], ids=["explicit-volume-ratio", "legacy-low-turnover-valid-ratio", "turnover-alone-is-not-volume-ratio"])
+def test_shadow_market_snapshot_enters_trend_seat(monkeypatch, tmp_path, quantity_columns, expected_seat):
     from ats.fusion.shadow import FusionShadow
     import ats.fusion.context as context
 
@@ -371,14 +376,16 @@ def test_shadow_market_snapshot_enters_trend_seat(monkeypatch, tmp_path):
     shadow._hot_pool_seeded_day = day
     shadow._last_hot_pool_save_ts = now
     shadow.hot_pool.seed_from_daily_context(day, ["600000"], lambda code, date: daily, seed_ts=now)
-    frame = pd.DataFrame({"trade": [10.0], "percent": [2.0], "volume": [1000.0],
+    frame = pd.DataFrame({"trade": [10.0], "percent": [2.0], **quantity_columns,
                           "amount": [9800.0], "low": [9.5], "high": [10.2],
-                          "open": [9.8], "ratio": [2.0],
+                          "open": [9.8],
                           "ticktime": [pd.Timestamp.fromtimestamp(now)]}, index=["600000"])
 
     shadow.step_hot_pool(frame, now)
 
-    assert shadow.hot_pool.seats["600000"].seat == "TREND_WATCH"
+    assert shadow.hot_pool.seats["600000"].seat == expected_seat
+    contract = shadow.hot_pool.frame_diagnostics["quote_contract"]
+    assert contract["missing_volume_ratio"] == (expected_seat == "NONE")
 
 
 # =====================================================================
@@ -489,7 +496,8 @@ def test_shadow_sina_market_columns_amount_and_ticktime_alignment(tmp_path):
         "volume": [1000000],        # 100万股
         "amount": [10500000.0],     # 1050万元，均价 10.50
         "ticktime": [tick_str],     # 真实新浪时分秒
-        "ratio": [1.5],
+        "ratio": [1.5],             # 换手率，不再作为量比使用
+        "vol_ratio": [1.5],         # 明确提供量比，和换手列分离
     }).set_index("code")
 
     shadow = FusionShadow(root=str(tmp_path))

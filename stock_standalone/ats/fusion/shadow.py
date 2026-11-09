@@ -22,6 +22,7 @@ import os
 import sys
 import threading
 import time
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
@@ -1207,10 +1208,15 @@ class FusionShadow:
             c_px = df_all_data["trade"] if "trade" in df_all_data.columns else (df_all_data["price"] if "price" in df_all_data.columns else df_all_data.get("close"))
             c_pct = df_all_data.get("percent") if "percent" in df_all_data.columns else df_all_data.get("pct")
             c_vw = df_all_data.get("vwap")
-            # 真实成交量与成交额提取：
-            # 在全市场数据管道中，df_all 的 'vol' 列保存真实成交量，而 'volume' 可能已被转为虚拟量比
-            c_vol = df_all_data.get("vol") if "vol" in df_all_data.columns else df_all_data.get("volume")
-            c_ratio = df_all_data.get("ratio") if "ratio" in df_all_data.columns else df_all_data.get("vol_ratio")
+            c_vol = df_all_data.get("vol")
+            c_volume = df_all_data.get("volume")
+            ratio_semantics = str(df_all_data.attrs.get("ratio_semantics") or "").strip().lower()
+            volume_unit = str(df_all_data.attrs.get("volume_unit") or "").strip().lower()
+            vol_unit = str(df_all_data.attrs.get("vol_unit") or
+                           (volume_unit if c_volume is None else "")).strip().lower()
+            c_ratio_columns = [(name, df_all_data.get(name)) for name in ("vol_ratio", "volume_ratio")
+                               if name in df_all_data.columns]
+            c_legacy_ratio = df_all_data.get("ratio") if "ratio" in df_all_data.columns else None
             c_open = df_all_data.get("open")
             # 真实成交额：优先取新浪原生的 'turnover' (元)，若无则尝试 'amount'
             c_amount = df_all_data.get("turnover") if "turnover" in df_all_data.columns else df_all_data.get("amount")
@@ -1266,21 +1272,65 @@ class FusionShadow:
                     pct_val = _to_float_scalar(c_pct, idx_c, float("nan"))
                     if not np.isfinite(pct_val):
                         continue
-                    vol_val = _to_float_scalar(c_vol, idx_c, 0.0)
+                    raw_vol = _to_float_scalar(c_vol, idx_c, 0.0)
+                    raw_volume = _to_float_scalar(c_volume, idx_c, 0.0)
+                    amt_val = _to_float_scalar(c_amount, idx_c, 0.0)
                     raw_vw = _to_float_scalar(c_vw, idx_c, 0.0)
                     low_val = _to_float_scalar(df_all_data["low"] if "low" in df_all_data.columns else px, idx_c, px)
                     high_val = _to_float_scalar(df_all_data["high"] if "high" in df_all_data.columns else px, idx_c, px)
-                    if (raw_vw <= 0.0) and c_amount is not None and vol_val > 0.0:
-                        amt_val = _to_float_scalar(c_amount, idx_c, 0.0)
-                        if amt_val > 0.0:
-                            cand_vw = amt_val / vol_val
-                            # 如果 vol 是手，则 cand_vw 会是正常股价的 100 倍；做自适应校验
-                            if low_val > 0.0 and low_val * 0.95 <= cand_vw <= high_val * 1.05:
-                                raw_vw = cand_vw
-                            elif low_val > 0.0 and low_val * 0.95 <= (cand_vw / 100.0) <= high_val * 1.05:
-                                raw_vw = cand_vw / 100.0
-                    vw_val = raw_vw if low_val > 0.0 and low_val * 0.95 <= raw_vw <= high_val * 1.05 else 0.0
-                    r_val = _to_float_scalar(c_ratio, idx_c, 0.0)
+                    def _price_in_range(value: float) -> bool:
+                        return low_val > 0.0 and low_val * 0.95 <= value <= high_val * 1.05
+
+                    vol_val = 0.0
+                    volume_source = "unavailable"
+                    amount_vwap = 0.0
+                    if raw_vol > 0.0:
+                        vol_val, volume_source = raw_vol, "vol"
+                        if vol_unit == "lots":
+                            vol_val, volume_source = raw_vol * 100.0, "vol_lots_normalized"
+                        elif vol_unit != "shares" and amt_val > 0.0 and not _price_in_range(amt_val / raw_vol):
+                            if _price_in_range(amt_val / (raw_vol * 100.0)):
+                                vol_val, volume_source = raw_vol * 100.0, "vol_lots_inferred_normalized"
+                        if amt_val > 0.0 and vol_val > 0.0:
+                            amount_vwap = amt_val / vol_val
+                    elif c_vol is None and raw_volume > 0.0:
+                        if volume_unit in ("shares", "lots"):
+                            multiplier = 100.0 if volume_unit == "lots" else 1.0
+                            vol_val = raw_volume * multiplier
+                            volume_source = "volume_unit_{}_{}".format(volume_unit,
+                                "normalized" if multiplier == 100.0 else "accepted")
+                        # 旧管线的小数值volume可能是虚拟量比，不能凭金额巧合推断成真实量。
+                        elif raw_volume > 500.0 and amt_val > 0.0 and _price_in_range(amt_val / raw_volume):
+                            vol_val, volume_source = raw_volume, "volume_amount_vwap_shares"
+                        elif raw_volume > 500.0 and amt_val > 0.0 and _price_in_range(amt_val / (raw_volume * 100.0)):
+                            vol_val, volume_source = raw_volume * 100.0, "volume_amount_vwap_lots_normalized"
+                        if amt_val > 0.0 and vol_val > 0.0:
+                            amount_vwap = amt_val / vol_val
+                    if not _price_in_range(raw_vw):
+                        raw_vw = amount_vwap if _price_in_range(amount_vwap) else 0.0
+                    vw_val = raw_vw
+
+                    r_val, ratio_source = 0.0, "unavailable"
+                    for ratio_name, ratio_series in c_ratio_columns:
+                        candidate = _to_float_scalar(ratio_series, idx_c, float("nan"))
+                        if np.isfinite(candidate) and candidate >= 0.0:
+                            r_val, ratio_source = candidate, ratio_name
+                            break
+                    if ratio_source == "unavailable" and ratio_semantics == "volume_ratio":
+                        candidate = _to_float_scalar(c_legacy_ratio, idx_c, float("nan"))
+                        if np.isfinite(candidate) and candidate >= 0.0:
+                            r_val, ratio_source = candidate, "ratio_attr_volume_ratio"
+                    if (ratio_source == "unavailable" and c_vol is not None and c_volume is not None
+                            and raw_volume > 0.0 and raw_volume <= 500.0 and raw_vol > 500.0
+                            and not np.isclose(raw_volume, raw_vol)):
+                        r_val, ratio_source = raw_volume, "legacy_virtual_volume_ratio"
+                    turnover_pct = None
+                    if c_legacy_ratio is not None and ratio_semantics != "volume_ratio":
+                        candidate = _to_float_scalar(c_legacy_ratio, idx_c, float("nan"))
+                        if np.isfinite(candidate):
+                            turnover_pct = candidate
+                            if ratio_source == "unavailable":
+                                ratio_source = "turnover_pct_unusable_for_volume_ratio"
                     op_val = _to_float_scalar(c_open, idx_c, px)
 
                     # 使用报价自带的时间戳；若是时分秒字符串则结合当前交易日对齐完整绝对时刻
@@ -1322,11 +1372,17 @@ class FusionShadow:
                         "price": px,
                         "percent": pct_val,
                         "volume": vol_val,
+                        "volume_source": volume_source,
                         "vwap": vw_val,
                         "ratio": r_val,
+                        "ratio_source": ratio_source,
+                        "turnover_pct": turnover_pct,
                         "open": op_val,
+                        "high": high_val,
+                        "low": low_val,
                         "trade": px,
                         "ts": ts_val,
+                        "source": "live_snapshot",
                     }
 
                     # 健壮解析早期信号（全面兼容 float 1.0、bool True、字符串 "1" 等 Pandas 常见格式）
@@ -1339,9 +1395,6 @@ class FusionShadow:
                     is_ts_fresh = (ts_val > 0.0 and abs(now - ts_val) <= 60.0)
                     freshness_label = "same_day" if is_ts_fresh else ("missing_ts" if ts_val == 0.0 else "stale")
 
-                    # 动态 10V 仅在成交量与分时 VWAP 均真实有效且行情新鲜时才提供，严禁缺失量时伪装放行
-                    has_dyn_vwap = (vw_val > 0.0 and vol_val > 0.0 and is_ts_fresh)
-
                     obs_evidence_map[c6] = {
                         "freshness": freshness_label,
                         "trade_date": day,
@@ -1353,7 +1406,7 @@ class FusionShadow:
                         },
                         "vwap": {
                             "timing": {"freshness": freshness_label},
-                            "including_current": {"10": vw_val} if has_dyn_vwap else {},
+                            "including_current": {},  # 由热榜合成动态10V，分时VWAP不能冒充10V
                         },
                     }
                 except Exception:
@@ -1387,6 +1440,15 @@ class FusionShadow:
                 market_pct=mkt_pct,
                 source="live_snapshot",
             )
+            diagnostics = getattr(self.hot_pool, "frame_diagnostics", None)
+            if isinstance(diagnostics, dict):
+                diagnostics["quote_contract"] = {
+                    "volume_sources": dict(Counter(q.get("volume_source", "unavailable") for q in quotes_map.values())),
+                    "ratio_sources": dict(Counter(q.get("ratio_source", "unavailable") for q in quotes_map.values())),
+                    "missing_volume": sum(q["volume"] <= 0 for q in quotes_map.values()),
+                    "missing_volume_ratio": sum(q.get("ratio_source") in
+                        ("unavailable", "turnover_pct_unusable_for_volume_ratio") for q in quotes_map.values()),
+                }
 
             # 3. 按间隔（每 5 秒）异步安全持久化 (后台 Worker 落盘，彻底消除主循环阻塞风险)
             if now - self._last_hot_pool_save_ts >= 5.0:

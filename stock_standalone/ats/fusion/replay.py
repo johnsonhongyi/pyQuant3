@@ -167,6 +167,19 @@ def day_bounds(day: str) -> Tuple[int, int]:
     return start, start + 86400
 
 
+def native_bar_volume_ratio(volumes, window=20):
+    """量比只用此前真实bar；市场并集时间轴的前值补齐不能变成额外成交。"""
+    values = np.asarray(volumes, dtype="float64")
+    values = np.where(np.isfinite(values) & (values > 0), values, 0.0)
+    prefix = np.r_[0.0, np.cumsum(values)]
+    positions = np.arange(len(values))
+    counts = np.minimum(positions, window)
+    previous = prefix[positions] - prefix[np.maximum(0, positions - window)]
+    means = np.divide(previous, counts, out=np.zeros_like(values), where=counts > 0)
+    ratios = np.divide(values, means, out=np.ones_like(values), where=means > 0)
+    return np.where(values > 0, ratios, 0.0)
+
+
 def _is_growth_board(code: str) -> bool:
     return code.startswith(("300", "301", "688", "689"))
 
@@ -512,6 +525,8 @@ class DayReplay:
         prev_high = np.zeros(n_code, dtype="float64")
         ref = np.array(clock, dtype="int64")
         new_bar = np.zeros((n_code, n_t), dtype=bool)
+        quote_ts = np.zeros((n_code, n_t), dtype="int64")
+        hp_volume_ratio = np.zeros((n_code, n_t), dtype="float64")
 
         for i, code in enumerate(codes):
             s = slices[code]
@@ -521,6 +536,8 @@ class DayReplay:
                 continue
             pos = idx[valid]
             new_bar[i, valid] = s["ts"][pos] == ref[valid]
+            quote_ts[i, valid] = s["ts"][pos]
+            hp_volume_ratio[i, valid] = native_bar_volume_ratio(s["volume"])[pos]
             for key in mat:
                 mat[key][i, valid] = s[key][pos]
             prev_close[i] = self._prev_close(code, day)
@@ -531,6 +548,8 @@ class DayReplay:
             "clock": ref,
             "mat": mat,
             "new_bar": new_bar,
+            "quote_ts": quote_ts,
+            "hp_volume_ratio": hp_volume_ratio,
             "prev_close": prev_close,
             "prev_high": prev_high,
             "limit_pct": np.array([_LIMIT_GROWTH if _is_growth_board(c) else _LIMIT_MAIN for c in codes]),
@@ -572,6 +591,8 @@ class DayReplay:
         candidate_mask = np.array([c in candidates for c in codes], dtype=bool)
         mat = aligned["mat"]
         new_bar = aligned["new_bar"]
+        quote_ts = aligned["quote_ts"]
+        hp_volume_ratio = aligned["hp_volume_ratio"]
         prev_close = aligned["prev_close"]
         prev_high = aligned["prev_high"]
         limit_pct = aligned["limit_pct"]
@@ -702,6 +723,13 @@ class DayReplay:
         _use_hot_pool = enable_hot_pool if enable_hot_pool is not None else self.cfg.enable_hot_pool
         if _use_hot_pool:
             from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig
+            previous_pool = getattr(self, "last_hot_pool", None)
+            carry_states = hot_pool_carry_states
+            if carry_states is None and previous_pool is not None and previous_pool.current_trade_date < day:
+                available_days = self.days()
+                day_index = available_days.index(day) if day in available_days else -1
+                if day_index > 0 and available_days[day_index - 1] == previous_pool.current_trade_date:
+                    carry_states = previous_pool.seats
             hp_cfg = self.cfg.hot_pool_config or HotPoolCalibratedConfig()
             hot_pool = HotPoolState(config=hp_cfg)
             hot_pool.notifications_enabled = False
@@ -711,10 +739,10 @@ class DayReplay:
                 daily_ctx_getter=lambda c, d: daily_ctx.get(c) or {},
                 seed_ts=float(clock[0]) if len(clock) else 0.0,
             )
-            if hot_pool_carry_states:
+            if carry_states:
                 hot_pool.carry_from_previous_day(
                     trade_date=day,
-                    carried_states=hot_pool_carry_states,
+                    carried_states=carry_states,
                     carry_ts=float(clock[0]) if len(clock) else 0.0,
                 )
         self.last_hot_pool = hot_pool
@@ -724,8 +752,8 @@ class DayReplay:
         day_low = np.full(n_code, np.nan)
 
         prev_day_vol: Optional[np.ndarray] = None
-        # 计算截至各 bar 的当日累计成交量矩阵 (严格对齐动态 10V 的累计量口径)
-        cum_volume_mat = np.cumsum(np.nan_to_num(mat.get("volume", np.zeros_like(mat["close"]))), axis=1)
+        # _align 会前值填充缺失 bar，累计量必须直接取原始累计列，禁止再次累加补齐行。
+        cum_volume_mat = mat["cum_vol"]
 
         for t in range(n_t):
             close = mat["close"][:, t]
@@ -798,9 +826,8 @@ class DayReplay:
                 hp_quotes = {}
                 hp_obs_map = {}
                 for idx_c, cd in enumerate(codes):
-                    if valid[idx_c]:
-                        _v_m20 = vol_mean20[idx_c, t] if vol_mean20 is not None else 0.0
-                        _ratio_est = float(vol[idx_c] / _v_m20) if _v_m20 > 0 else 1.0
+                    if valid[idx_c] and prev_close[idx_c] > 0 and 0 <= clock[t] - quote_ts[idx_c, t] <= 60:
+                        _ratio_est = float(hp_volume_ratio[idx_c, t])
                         _open_px = float(day_open_map.get(cd) or close[idx_c])
                         # 传入截至当前 bar 的累计成交量（严格匹配动态 10V 口径）
                         cum_vol_val = float(cum_volume_mat[idx_c, t])
@@ -811,22 +838,26 @@ class DayReplay:
                             "vwap": float(vwap[idx_c]),
                             "trade": float(close[idx_c]),
                             "open": _open_px,
+                            "high": float(day_high[idx_c]),
+                            "low": float(day_low[idx_c]),
                             "ratio": _ratio_est,
-                            "ts": float(clock[t]),
+                            "ts": float(quote_ts[idx_c, t]),
+                            "source": "replay_minute_proxy",
                         }
                         hp_obs_map[cd] = {
                             "freshness": "same_day",
                             "trade_date": day,
                             "vwap": {
                                 "timing": {"freshness": "same_day"},
-                                "including_current": {"10": float(vwap[idx_c])},
+                                "including_current": {},  # 动态10V由真实前9日与当日累计量合成
                             },
                         }
                 # 实盘与回放严格对齐：全市场涨幅中位数 (median)
-                cur_mkt_pct = float(np.median(pct[v])) if v.sum() >= hot_pool.config.min_valid_members else None
+                fresh_pcts = [q["percent"] for q in hp_quotes.values()]
+                cur_mkt_pct = float(np.median(fresh_pcts)) if len(fresh_pcts) >= hot_pool.config.min_valid_members else None
                 hot_pool.market_evidence = dict(freshness="same_day" if cur_mkt_pct is not None else "unavailable",
                                                 source="replay_bar", trade_date=day,
-                                                sample_count=int(v.sum()), market_pct=cur_mkt_pct)
+                                                sample_count=len(fresh_pcts), market_pct=cur_mkt_pct)
                 hot_pool.step_frame(
                     trade_date=day,
                     event_ts=float(clock[t]),
@@ -836,6 +867,9 @@ class DayReplay:
                     market_pct=cur_mkt_pct,
                     source="replay_bar",
                 )
+                audit_hook = getattr(self, "_hot_pool_frame_hook", None)
+                if audit_hook is not None:
+                    audit_hook(hot_pool, float(clock[t]), hp_quotes)
 
             if t % max(1, self.cfg.step) != 0:
                 continue
@@ -1823,6 +1857,8 @@ class DayReplay:
         hp_seats = {c: st.to_dict() for c, st in hot_pool.seats.items()} if hot_pool is not None else {}
         hp_candidates = {c: ca.to_dict() for c, ca in hot_pool.candidates.items()} if hot_pool is not None else {}
         meta["hot_pool_alerts"] = hp_alerts
+        meta["hot_pool_enabled"] = hot_pool is not None
+        meta["hot_pool_diagnostics"] = hot_pool.frame_diagnostics if hot_pool is not None else {}
         meta["hot_pool_pulses"] = {k: p.to_dict() for k, p in hot_pool.sector_engine.pulses.items()} if hot_pool is not None else {}
         if hot_pool is not None:
             meta["hot_pool_validation"] = hot_pool_validation(
