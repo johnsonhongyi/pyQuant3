@@ -516,6 +516,9 @@ def main(argv=None):
     parser.add_argument("--compare", nargs=2, metavar=("BASELINE", "CANDIDATE"), help="比较两次完整且输入相同的审计")
     parser.add_argument("--relabel", help="只重算已完成轨迹的未来标签，需指定--inputs")
     parser.add_argument("--observer-only", action="store_true", help="跳过无关的梯度个股评分，仍逐帧审计全市场热榜")
+    parser.add_argument("--no-continuity", action="store_true", help="对照组关闭历史结构接续")
+    parser.add_argument("--native-volume-ratio", action="store_true", help="旧口径对照：使用当日此前bar量比")
+    parser.add_argument("--same-clock-volume-ratio", action="store_true", help="实验：历史累计量替代短窗准入量比")
     parser.add_argument("--attribution", help="只读归因目标JSON，不改变全市场候选、评分或分母")
     args = parser.parse_args(argv)
     output = Path(args.output).resolve()
@@ -548,7 +551,9 @@ def main(argv=None):
     config = ReplayConfig(top_n=1 if args.observer_only else 300,
         structure_seed_n=0 if args.observer_only else 100,
         step=100000 if args.observer_only else 5, enable_hot_pool=True, track=False,
-        persist_context=False, use_production_history=False, market_path=os.devnull)
+        persist_context=False, use_production_history=False, market_path=os.devnull,
+        hot_pool_continuity=not args.no_continuity,
+        hot_pool_same_clock_volume=args.same_clock_volume_ratio and not args.native_volume_ratio)
     replay = DayReplay(cache_path=str(inputs / "minute_kline_cache.pkl"), config=config)
     available = replay.days()
     days = args.days or available
@@ -557,7 +562,7 @@ def main(argv=None):
     from sys_utils import get_app_root
     root = Path(get_app_root())
     from ats.fusion.hot_pool import HotPoolCalibratedConfig
-    code_paths = ("ats/fusion/structure_strength.py", "ats/fusion/hot_pool.py",
+    code_paths = ("ats/fusion/structure_strength.py", "ats/fusion/hot_pool.py", "ats/fusion/hot_pool_history.py", "ats/fusion/hot_pool_feed.py",
                   "ats/fusion/replay.py", "ats/fusion/hot_pool_audit.py")
     manifest = dict(created_at=datetime.now().isoformat(), input_directory=str(inputs),
         input_sha256=input_hashes, config=asdict(config), days=days,
@@ -588,6 +593,15 @@ def main(argv=None):
         replay._hot_pool_frame_hook = audit.frame
         result = replay.run_day(day)
         summary, rows = audit.finish(result)
+        pool = replay.last_hot_pool
+        snapshot = pool.to_dict()
+        from ats.fusion.hot_pool import HotPoolState
+        restored = HotPoolState.from_dict(snapshot)
+        summary["continuity"] = dict(history_codes=len(pool.observation_history),
+            multiday_codes=sum(len(records) > 1 for records in pool.observation_history.values()),
+            history_diagnostics=pool.history_diagnostics,
+            restart_history_equal=restored.observation_history == pool.observation_history,
+            restart_seats_equal={c: s.to_dict() for c, s in restored.seats.items()} == snapshot["seats"])
         summary["elapsed_seconds"] = round(time.perf_counter() - started, 2)
         summaries.append(summary)
         write_json(output / (day + ".json"), dict(summary=summary, rows=rows))

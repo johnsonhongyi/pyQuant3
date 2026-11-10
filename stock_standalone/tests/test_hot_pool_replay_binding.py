@@ -94,6 +94,60 @@ def test_legacy_live_snapshot_reports_missing_diagnostics_instead_of_zero(dialog
     assert "写入进程" in dialog.lbl_hp_stats.text()
 
 
+def test_continuous_history_is_visible_without_fabricating_realtime_price(dialog):
+    from ats.fusion.hot_pool_history import record_strength
+    import time
+    state = HotPoolState()
+    state.current_trade_date = DAY
+    previous = time.mktime(time.strptime("2026-11-06 14:50:00", "%Y-%m-%d %H:%M:%S"))
+    history = {}
+    record_strength(history, "000001", "2026-11-06", previous, 10.5,
+                    dict(stage="TREND_HOLD", score=85, qualified=True, vwap_supported=True), "minute_proxy")
+    state.merge_observation_history(history, DAY, previous + 3 * 86400)
+    dialog._hot_pool_loaded_snapshot = (DAY, "isolated", state, False)
+
+    ui.FusionLadderDialog.refresh_hot_pool(dialog)
+
+    assert "连续观察" in dialog.tbl_hot_pool.item(0, 0).text()
+    assert dialog.tbl_hot_pool.item(0, 5).text() == "历史85.0"
+    assert dialog.tbl_hot_pool.item(0, 7).text() == "--"
+    assert dialog.tbl_hot_pool.item(0, 8).text() == "--"
+    assert "历史11-06" in dialog.tbl_hot_pool.item(0, 12).text()
+    assert "连续强弱轨迹" in dialog.tbl_hot_pool.item(0, 14).toolTip()
+
+
+def test_stopped_live_writer_cannot_leave_prices_or_counts_visually_fresh(dialog):
+    import time
+    state = HotPoolState()
+    old = time.time() - 120
+    state.seats["000001"] = StockSeatState("000001", DAY, seat="TREND_WATCH", price=10.5,
+        pct=3, last_valid_ts=old, evidence={"freshness": "same_day", "last_quote_ts": old})
+    dialog._hot_pool_loaded_snapshot = (DAY, "isolated", state, False)
+    ui.FusionLadderDialog.refresh_hot_pool(dialog)
+    assert "待更新" in dialog.tbl_hot_pool.item(0, 0).text()
+    assert dialog.tbl_hot_pool.item(0, 7).text() == "--"
+    assert "趋势:0" in dialog.lbl_hp_stats.text()
+    assert ui.FusionLadderDialog._hot_pool_manual_metrics(dialog, state)["main"] == 0
+
+
+def test_replay_projection_keeps_detached_continuous_history(dialog):
+    replay = result()
+    replay.meta["hot_pool_history"] = {"000001": [dict(trade_date=DAY, score=85)]}
+    state = ui._replay_hot_pool_state(replay)
+    replay.meta["hot_pool_history"]["000001"][0]["score"] = 0
+    assert state.observation_history["000001"][0]["score"] == 85
+
+
+def test_cross_day_history_flag_does_not_keep_broken_stock_in_default_pool(dialog):
+    state = HotPoolState()
+    state.seats["000001"] = StockSeatState("000001", DAY, seat="EVICTED",
+        evidence={"historical_observation": True, "freshness": "stale"})
+    dialog._hot_pool_loaded_snapshot = (DAY, "isolated", state, False)
+    ui.FusionLadderDialog.refresh_hot_pool(dialog)
+    assert "筛选无在席" in dialog.tbl_hot_pool.item(0, 0).text()
+    assert ui.FusionLadderDialog._hot_pool_filtered_count(dialog, state) == 0
+
+
 def test_manual_shadow_source_can_replace_replay(dialog):
     dialog._result = result()
     dialog._hot_pool_use_replay = False
@@ -500,7 +554,8 @@ def test_manual_poll_completion_reports_funnel_and_discards_old_day_result(dialo
     state.frame_diagnostics = {"quote_count": 13, "fresh_quote_count": 12,
                                "event_ts": time.time() - 5, "source": "live_snapshot"}
     state.candidates["601188"] = object()
-    state.seats["601188"] = StockSeatState("601188", DAY, seat="TREND_WATCH")
+    state.seats["601188"] = StockSeatState("601188", DAY, seat="TREND_WATCH",
+        last_valid_ts=time.time() - 5, evidence={"last_quote_ts": time.time() - 5})
     dialog._hot_pool_poll_result = {
         "request": {"day": DAY, "request_id": 3, "request_generation": 0,
                     "manual_started": 0.0},

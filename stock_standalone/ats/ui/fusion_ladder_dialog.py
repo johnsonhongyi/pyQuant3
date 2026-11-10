@@ -1682,6 +1682,10 @@ def _replay_hot_pool_state(result):
     state.sector_engine.pulses = {k: SectorPulse.from_dict(d)
         for k, d in result.meta.get("hot_pool_pulses", {}).items()}
     state.frame_diagnostics = result.meta.get("hot_pool_diagnostics", {})
+    import copy
+    state.observation_history = copy.deepcopy(result.meta.get("hot_pool_history", {}))
+    state.history_diagnostics = copy.deepcopy(result.meta.get("hot_pool_history_diagnostics", {}))
+    state._is_replay_projection = True
     return state
 
 
@@ -3917,7 +3921,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         for st in hp_state.seats.values():
             reserve = bool(st.evidence.get("tracking_reserve"))
             if ("全部在池" in seat_filter
-                    and st.seat not in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH") and not reserve):
+                    and st.seat not in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH") and not reserve
+                    and not (st.seat == "NONE" and st.evidence.get("historical_observation"))):
                 continue
             if "核心领涨" in seat_filter and st.seat != "CORE_LEADER":
                 continue
@@ -3939,11 +3944,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
         seats = hp_state.seats.values() if hp_state is not None else ()
         n_core = n_trend = n_bottom = n_reserve = n_evicted = 0
         for st in seats:
-            n_core += st.seat == "CORE_LEADER"
-            n_trend += st.seat == "TREND_WATCH"
-            n_bottom += st.seat == "BOTTOM_WATCH"
+            quote_ts = float(st.evidence.get("last_quote_ts") or st.last_valid_ts or 0)
+            current = (getattr(hp_state, "_is_replay_projection", False)
+                       or (quote_ts > 0 and abs(time.time() - quote_ts) <= 60
+                           and hp_state._seat_is_current(st, time.time())))
+            n_core += current and st.seat == "CORE_LEADER"
+            n_trend += current and st.seat == "TREND_WATCH"
+            n_bottom += current and st.seat == "BOTTOM_WATCH"
             reserve = bool(st.evidence.get("tracking_reserve"))
-            n_reserve += reserve
+            n_reserve += current and reserve
             n_evicted += st.seat == "EVICTED" and not reserve
         return {
             "source": diagnostics.get("source") or "unknown",
@@ -3990,11 +3999,17 @@ class FusionLadderDialog(QWidget, WindowMixin):
                                f" / 候选{len(hp_state.candidates) if hp_state else 0}"
                                f" / 结构合格{diag.get('structure_qualified', 0)}"
                                f" / 配额待评{diag.get('structure_deferred', 0)}")
+            if hp_state is not None:
+                diagnostic_text += (f" / 历史轨迹{len(hp_state.observation_history)}"
+                                    f"（{hp_state.history_diagnostics.get('status', 'not_loaded')}）")
             if hp_state is not None and not is_replay and not diag:
                 diagnostic_text = (f"行情诊断缺失（未知，不代表报价为0） / 候选{len(hp_state.candidates)}"
                                    "；请核对行情写入进程是否已更新并重启")
             elif diag.get("quote_count", 0) and not diag.get("fresh_quote_count", 0):
                 diagnostic_text += "；全部报价时间缺失或过期（60秒门禁）"
+            warmup = (diag.get("quote_contract") or {}).get("volume_warmup_count", 0)
+            if warmup:
+                diagnostic_text += f"；短窗量能积累{warmup}只"
             self.lbl_hp_stats.setToolTip(f"{source_label} | {diagnostic_text}\n"
                 f"结构扫描拒绝计数: {diag.get('rejection_counts', {})}\n"
                 f"行情字段诊断: {diag.get('quote_contract', {})}\n"
@@ -4029,7 +4044,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
             for code, st in hp_state.seats.items():
                 reserve = bool(st.evidence.get("tracking_reserve"))
                 if ("全部在池" in seat_filter and st.seat not in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH")
-                        and not reserve):
+                        and not reserve and not (st.seat == "NONE" and st.evidence.get("historical_observation"))):
                     continue
                 elif "全部席位" in seat_filter:
                     pass
@@ -4050,12 +4065,16 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 target_seats.append(st)
 
             # 统计
-            n_core = sum(1 for s in hp_state.seats.values() if s.seat == "CORE_LEADER")
-            n_trend = sum(1 for s in hp_state.seats.values() if s.seat == "TREND_WATCH")
-            n_bottom = sum(1 for s in hp_state.seats.values() if s.seat == "BOTTOM_WATCH")
-            n_reserve = sum(bool(s.evidence.get("tracking_reserve")) for s in hp_state.seats.values())
+            current_rows = [s for s in hp_state.seats.values() if is_replay or (
+                float(s.evidence.get("last_quote_ts") or s.last_valid_ts or 0) > 0
+                and abs(time.time() - float(s.evidence.get("last_quote_ts") or s.last_valid_ts)) <= 60
+                and hp_state._seat_is_current(s, time.time()))]
+            n_core = sum(1 for s in current_rows if s.seat == "CORE_LEADER")
+            n_trend = sum(1 for s in current_rows if s.seat == "TREND_WATCH")
+            n_bottom = sum(1 for s in current_rows if s.seat == "BOTTOM_WATCH")
+            n_reserve = sum(bool(s.evidence.get("tracking_reserve")) for s in current_rows)
             n_evicted = sum(1 for s in hp_state.seats.values() if s.seat == "EVICTED" and not s.evidence.get("tracking_reserve"))
-            self.lbl_hp_stats.setText(f"{source_label} | 👑核心:{n_core} | 📈趋势:{n_trend} | 🌱底部:{n_bottom} | 🔎候补:{n_reserve} | 📉淘汰:{n_evicted} | 共筛选:{len(target_seats)}只")
+            self.lbl_hp_stats.setText(f"{source_label} | 👑核心:{n_core} | 📈趋势:{n_trend} | 🌱底部:{n_bottom} | 🔎候补:{n_reserve} | 📉淘汰:{n_evicted} | 历史轨迹:{len(hp_state.observation_history)} | 共筛选:{len(target_seats)}只")
             if not target_seats:
                 self._fill_table_hint(self.tbl_hot_pool, f"{source_label}：当前筛选无在席标的；{diagnostic_text}；详见统计提示")
                 return
@@ -4081,6 +4100,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 "premarket_seed": "盘前种子",
                 "intraday_sector_pulse": "脉冲激活",
                 "intraday_structure": "独立结构发现",
+                "historical_strength": "历史结构接续",
+                "fused_signal": "融合梯度接续",
                 "cross_day_carry": "跨日继承",
                 "delayed_budget_activation": "预算延迟激活",
                 "seed": "盘前种子",
@@ -4090,12 +4111,19 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
             for row_idx, st in enumerate(target_seats):
                 s_disp = SEAT_DISPLAY.get(st.seat, st.seat)
+                history = hp_state.observation_history.get(st.code, [])
+                historical_only = st.seat == "NONE" and st.evidence.get("historical_observation")
+                if historical_only:
+                    s_disp = "📚 连续观察"
                 tracking_reserve = bool(st.evidence.get("tracking_reserve"))
                 if tracking_reserve:
                     s_disp = "🔎 候补持续跟踪"
                 quote_status = st.evidence.get("freshness")
                 replay_retained = is_replay and quote_status == "stale"
                 stale_quote = quote_status in ("stale", "awaiting_quote", "warming_up") and not replay_retained
+                quote_ts = float(st.evidence.get("last_quote_ts") or st.last_valid_ts or 0)
+                if not is_replay and not (quote_ts > 0 and abs(time.time() - quote_ts) <= 60):
+                    stale_quote = True
                 if stale_quote:
                     s_disp += "（待更新）"
                 elif replay_retained:
@@ -4106,6 +4134,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
                 obs_today = float(getattr(st, "first_observed_ts_today", 0.0) or 0.0)
                 obs_any = float(getattr(st, "first_observed_ts", 0.0) or 0.0)
+                actual_times = [r.get("first_observed_ts", 0) for r in history if r.get("first_observed_ts", 0) > 0]
+                if actual_times:
+                    obs_any = min(actual_times + ([obs_any] if obs_any > 0 else []))
                 cand = hp_state.candidates.get(st.code) if hp_state and hp_state.candidates else None
                 source_raw = cand.source if cand else "seed"
 
@@ -4131,6 +4162,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
                 confirm_disp = CONFIRM_DISPLAY.get(st.sector_confirm_state, st.sector_confirm_state)
                 source_str = SOURCE_DISPLAY.get(source_raw, source_raw)
+                if history:
+                    source_str += f"·{len(history)}日轨迹"
+                    if len(history) > 1:
+                        delta = (history[-1].get("score", 0) or 0) - (history[-2].get("score", 0) or 0)
+                        source_str += "·增强" if delta > 0 else "·减弱" if delta < 0 else "·持平"
                 strength = st.evidence.get("structure_strength") or {}
                 stage_name = {"BREAKOUT": "结构突破", "TREND_HOLD": "趋势承接",
                               "TREND_RETEST": "趋势回测", "RECLAIM": "结构收复"}.get(strength.get("stage"), "")
@@ -4144,7 +4180,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 else:
                     reason_disp = "观察中" if st.seat != "EVICTED" else "破位淘汰"
 
-                t_obs = time.strftime("%H:%M:%S", time.localtime(st.first_observed_ts)) if st.first_observed_ts > 0 else "--:--:--"
+                t_obs = (time.strftime("%H:%M:%S" if today_str(obs_any) == day else "%m-%d %H:%M",
+                                       time.localtime(obs_any)) if obs_any > 0 else "--:--:--")
                 t_alr = time.strftime("%H:%M:%S", time.localtime(st.first_alert_ts)) if st.first_alert_ts > 0 else "--:--:--"
 
                 cur_px = getattr(st, "price", 0.0) or st.peak_price
@@ -4174,13 +4211,36 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 if stale_quote:
                     for col in (5, 7, 8, 9, 10, 11):
                         vals[col] = "--"
+                    if history:
+                        vals[5] = f"历史{history[-1].get('score', '--')}"
+                if history and not obs_any:
+                    first_history = next((r.get("first_qualified_ts") for r in history if r.get("first_qualified_ts")), None)
+                    if first_history:
+                        vals[12] = "历史" + time.strftime("%m-%d %H:%M", time.localtime(first_history))
+                if historical_only:
+                    vals[15] = sum(r.get("supported_bars", 0) for r in history)
+                    vals[17] = "历史结构待今日确认" if stale_quote else "今日结构待确认"
 
                 quote_time = _fmt_hms(st.evidence.get("last_quote_ts", 0))
+                history_text = "\n".join(
+                    f"{r['trade_date']} {r.get('stage', '信号留存')} "
+                    f"强度{r.get('score', '--')} / 峰值{r.get('peak_score', '--')} "
+                    f"承接{r.get('supported_bars', 0)}根 / 来源{r.get('source', 'unknown')}"
+                    + (" / 阶段:" + "→".join(c['stage'] for c in r.get('changes', [])) if r.get('changes') else "")
+                    + (" / 梯度信号:" + ",".join(r['signals']) if r.get('signals') else "")
+                    for r in history[-5:])
                 for col_idx, val in enumerate(vals):
                     item = FusionSortItem(str(val))
                     item.setToolTip(f"{source_label} | {stage_name or '原有观察路径'}\n"
                                     f"结构分: {strength.get('score', '--')} | 证据: {strength.get('reason', '--')}\n"
-                                    f"末次有效报价: {quote_time} | 状态: {'回放留存' if replay_retained else quote_status or '未知'}")
+                                    f"末次有效报价: {quote_time} | 状态: {'回放留存' if replay_retained else 'stale' if stale_quote else quote_status or '未知'}")
+                    if history_text:
+                        item.setToolTip(item.toolTip() + "\n连续强弱轨迹（历史不等于今日实时资格）:\n" + history_text)
+                    cost_bias = (st.price / st.ref_10v - 1) * 100 if st.ref_10v > 0 and not stale_quote else None
+                    bias_text = f"{cost_bias:+.2f}%" if cost_bias is not None else "待有效报价"
+                    item.setToolTip(item.toolTip() + f"\n位置：距核验10V {bias_text}；分时VWAP偏离 {strength.get('vwap_bias_pct', '--')}%"
+                                    "\n承接为量价代理，不能确认真实资金净流入；催化事件与流通盘数据尚未接入筛选。")
+                    item.setToolTip(item.toolTip() + f"\n历史同钟量能（辅助证据）: {strength.get('history_volume_ratio', '--')}")
                     if tracking_reserve:
                         item.setToolTip(item.toolTip() + "\n容量候补继续更新有效报价；不占主榜席位，非破位淘汰。")
                     if col_idx == 0:

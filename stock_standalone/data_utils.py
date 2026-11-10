@@ -3131,7 +3131,8 @@ def _run_main_pipeline(
     else:
         with timed_ctx("get_append combine_dataFrame", warn_ms=1000):
             if resample != 'd':
-                core_cols = ['open', 'high', 'low', 'close', 'vol', 'volume', 'amount', 'name']
+                core_cols = ['open', 'high', 'low', 'close', 'vol', 'volume', 'amount', 'name',
+                             'server_ts', 'timestamp', 'timel', 'ticktime', 'time', 'dt', 'trade_date', 'date']
                 top_now_filtered = top_now[[c for c in core_cols if c in top_now.columns]].copy()
             else:
                 top_now_filtered = top_now
@@ -3739,7 +3740,8 @@ def fetch_and_process(
             else:
                 with timed_ctx("get_append combine_dataFrame", warn_ms=1000):
                     if resample != 'd':
-                        core_cols = ['open', 'high', 'low', 'close', 'vol', 'volume', 'amount', 'name']
+                        core_cols = ['open', 'high', 'low', 'close', 'vol', 'volume', 'amount', 'name',
+                                     'server_ts', 'timestamp', 'timel', 'ticktime', 'time', 'dt', 'trade_date', 'date']
                         top_now_filtered = top_now[[c for c in core_cols if c in top_now.columns]].copy()
                     else:
                         top_now_filtered = top_now
@@ -3802,7 +3804,8 @@ def fetch_and_process(
                 else:
                     with timed_ctx("get_append combine_dataFrame", warn_ms=1000):
                         if resample_res != 'd':
-                            core_cols = ['open', 'high', 'low', 'close', 'vol', 'volume', 'amount', 'name']
+                            core_cols = ['open', 'high', 'low', 'close', 'vol', 'volume', 'amount', 'name',
+                                         'server_ts', 'timestamp', 'timel', 'ticktime', 'time', 'dt', 'trade_date', 'date']
                             top_now_filtered = top_now[[c for c in core_cols if c in top_now.columns]].copy()
                         else:
                             top_now_filtered = top_now

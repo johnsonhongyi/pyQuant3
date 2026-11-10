@@ -429,7 +429,8 @@ class Sina:
     def _cache_breadth_snapshot(self, df, cache_key):
         """缓存市场宽度所需列；在 _LOAD_LOCK 内调用，返回独立副本。"""
         columns = ['name', 'open', 'high', 'low', 'close', 'llastp', 'percent',
-                   'volume', 'now', 'buy', 'sell', 'b1_v', 'a1_v', 'dt', 'ticktime']
+                   'volume', 'now', 'buy', 'sell', 'b1_v', 'a1_v', 'dt', 'ticktime',
+                   'trade', 'vol', 'turnover', 'amount']
         snapshot = df.loc[:, [c for c in columns if c in df.columns]].copy()
         self._MEM_CACHE[cache_key] = {
             'df': snapshot, 'time': time.time(), 'date': cct.get_today(),

@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from queue import SimpleQueue, Empty
 from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
@@ -254,6 +255,10 @@ class FusionShadow:
         self.hot_pool = HotPoolState(config=HotPoolCalibratedConfig())
         self._last_hot_pool_save_ts = 0.0
         self._hot_pool_seeded_day = ""
+        self._hot_pool_signal_queue = SimpleQueue()
+        self._hot_pool_step_lock = threading.Lock()
+        self._hot_pool_observer_guard = threading.Lock()
+        self._hot_pool_observer_stop = threading.Event()
         self.alert_callback: Optional[Callable[[str, str, str], None]] = None
         FusionShadow._ACTIVE_INSTANCE = self
 
@@ -844,6 +849,10 @@ class FusionShadow:
                     track_dict = {}
 
             legacy_action = str((decision or {}).get("action") or "")
+            if (is_hygiene_ok and event.trade_date == day and fusion.tier >= 2
+                    and not fusion.veto_reason and self._tracks_source(source)):
+                # observe持有影子锁：只投递证据，不能在此反向获取热榜状态锁。
+                self._hot_pool_signal_queue.put((code, day, now, fusion.tier, fusion.rar, list(patterns)))
             legacy_buy = legacy_action in _BUY_ACTIONS
             fusion_buy = fusion.tier >= 2
 
@@ -1050,6 +1059,7 @@ class FusionShadow:
             self._save_tracker_locked(force=True)
 
     def close(self) -> None:
+        self.stop_hot_pool_observer()
         try:
             self.write_checkpoint("EOF_CHECKPOINT")
         except Exception:
@@ -1168,12 +1178,125 @@ class FusionShadow:
     def top(self, n: int = 10) -> List[Dict[str, Any]]:
         return [d.to_dict() for d in self.bus.top(n)]
 
+    def start_hot_pool_observer(self) -> None:
+        from ats.fusion.hot_pool import _is_running_pytest
+        if _is_running_pytest() or not self.cfg.get("hot_pool_observer_enabled", True):
+            return
+        with self._hot_pool_observer_guard:
+            current = getattr(self, "_hot_pool_observer_thread", None)
+            if self._hot_pool_observer_stop.is_set() or (current is not None and current.is_alive()):
+                return
+            from ats.fusion.hot_pool_feed import run_observer
+            self._hot_pool_observer_thread = threading.Thread(target=run_observer,
+                args=(self, self._hot_pool_observer_stop), name="HotPoolQuotes", daemon=True)
+            self._hot_pool_observer_thread.start()
+
+    def stop_hot_pool_observer(self) -> None:
+        event = getattr(self, "_hot_pool_observer_stop", None)
+        if event is not None:
+            event.set()  # 不在UI或影子锁中等待网络线程退出。
+
+    def _poll_hot_pool_history(self, day: str, now: float) -> None:
+        """后台只构造历史；状态合并留在热榜写入线程，避免并发换日/覆盖新帧。"""
+        from ats.fusion.hot_pool import _is_running_pytest
+        if _is_running_pytest() or not self.cfg.get("hot_pool_history_enabled", True):
+            return
+        job = getattr(self, "_hot_pool_history_job", None)
+        if job is not None:
+            thread, result, requested_day = job
+            if thread.is_alive():
+                return
+            self._hot_pool_history_job = None
+            if requested_day == day:
+                history, diagnostics = result.get("value", ({}, {"status": "failed"}))
+                self.hot_pool.merge_observation_history(history, day, now, diagnostics)
+                if diagnostics.get("status") == "complete":
+                    self._hot_pool_history_loaded_day = day
+                logger.info("[HotPoolHistory] day=%s diagnostics=%s", day, diagnostics)
+        if (getattr(self, "_hot_pool_history_loaded_day", "") == day
+                or now - getattr(self, "_hot_pool_history_attempt_ts", 0.0) < 60.0):
+            return
+        self._hot_pool_history_attempt_ts = now
+        self.hot_pool.history_diagnostics = dict(status="loading", asof_ts=now)
+        result = {}
+
+        def load_history():
+            try:
+                from ats.fusion.context import get_daily_context
+                from ats.fusion.hot_pool_history import build_history
+                from ats.fusion.replay import DayReplay, default_cache_path
+                from ats.fusion.hot_pool import load_hot_pool_state
+                import glob
+                context = get_daily_context()
+                path = default_cache_path()
+                history = {}
+                diagnostics = dict(status="unavailable", error="minute_cache_or_daily_missing")
+                if path and context.ok:
+                    replay = DayReplay(cache_path=path)
+                    if replay.cache:
+                        history, diagnostics = build_history(replay, context, now, self._root)
+                    else:
+                        diagnostics["error"] = "minute_cache_unreadable"
+                diagnostics["cache_path"] = path
+                # 接续旧热榜实际观察轨迹；分钟代理与实盘首次发现保持区分。
+                from ats.fusion.hot_pool_history import merge_day
+                paths = sorted(glob.glob(os.path.join(self._log_dir, "hot_pool_????-??-??.json")))
+                paths = [p for p in paths if os.path.basename(p)[9:-5] <= day][-10:]
+                for saved_path in paths:
+                    saved = load_hot_pool_state(os.path.basename(saved_path)[9:-5], self._log_dir)
+                    if saved is None:
+                        continue
+                    for code, rows in saved.observation_history.items():
+                        by_day = {r["trade_date"]: r for r in history.get(code, [])}
+                        for row in rows:
+                            if row.get("last_ts", 0) <= now:
+                                old = by_day.get(row["trade_date"])
+                                by_day[row["trade_date"]] = merge_day(old, row) if old else row
+                        history[code] = sorted(by_day.values(), key=lambda r: r["trade_date"])[-10:]
+                diagnostics["codes"] = len(history)
+                if history and diagnostics["status"] == "unavailable":
+                    diagnostics["status"] = "archived_only"
+                result["value"] = (history, diagnostics)
+            except Exception as exc:
+                result["value"] = ({}, dict(status="failed", error=str(exc)))
+                logger.warning("[HotPoolHistory] history recovery failed day=%s", day, exc_info=True)
+
+        thread = threading.Thread(target=load_history, name="HotPoolHistory", daemon=True)
+        self._hot_pool_history_job = (thread, result, day)
+        thread.start()
+
     def step_hot_pool(self, df_all_data: Any, now: float) -> None:
+        """快报价与慢扫描共用单写者锁；新快报价不能被旧扫描快照遮盖。"""
+        stop_event = getattr(self, "_hot_pool_observer_stop", None)
+        if stop_event is not None and stop_event.is_set():
+            return
+        source = getattr(df_all_data, "attrs", {}).get("quote_source")
+        if (source != "sina_observer_readonly"
+                and 0 <= now - getattr(self, "_hot_pool_observer_last_success", 0.0) < 30):
+            return
+        lock = getattr(self, "_hot_pool_step_lock", None)
+        if lock is None:
+            lock = self._hot_pool_step_lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            errors_before = getattr(self, "_step_hot_pool_err_cnt", 0)
+            self._step_hot_pool_frame(df_all_data, now)
+            if (source == "sina_observer_readonly"
+                    and getattr(self.hot_pool, "last_valid_ts", 0) == now
+                    and getattr(self, "_step_hot_pool_err_cnt", 0) == errors_before
+                    and getattr(self.hot_pool, "frame_diagnostics", {}).get("fresh_quote_count", 0)):
+                self._hot_pool_observer_last_success = now
+        finally:
+            lock.release()
+
+    def _step_hot_pool_frame(self, df_all_data: Any, now: float) -> None:
         """驱动梯度热榜持续跟踪（独立观察层，绝不下单，不改既有决策与执行）。"""
         if df_all_data is None or (hasattr(df_all_data, "empty") and df_all_data.empty):
             return
         try:
             day = today_str(now)
+            quote_source = df_all_data.attrs.get("quote_source") or "live_snapshot"
             # 1. 跨日重置与盘前种子初始化 (闭合同日崩溃恢复)
             if self._hot_pool_seeded_day != day:
                 from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig, load_hot_pool_state, load_previous_day_carry_states
@@ -1200,6 +1323,22 @@ class FusionShadow:
                         self.hot_pool.seed_from_daily_context(day, codes, lambda c, d: d_ctx.asof(c, d), seed_ts=now)
                         self.hot_pool.premarket_seed_completed = True
                         self._hot_pool_seeded_day = day
+
+            self._poll_hot_pool_history(day, now)
+            pending_signals = getattr(self, "_hot_pool_signal_queue", None)
+            deferred_signals = []
+            if pending_signals is not None:
+                for _ in range(4096):
+                    try:
+                        signal = pending_signals.get_nowait()
+                    except Empty:
+                        break
+                    if signal[2] > now:
+                        deferred_signals.append(signal)
+                    else:
+                        self.hot_pool.record_gradient_observation(*signal)
+                for signal in deferred_signals:
+                    pending_signals.put(signal)
 
             # 2. 构造快照字典与实盘观察证据链 (包含逐股行情时间戳与真实量价门禁)
             quotes_map = {}
@@ -1317,7 +1456,7 @@ class FusionShadow:
                     for ratio_name, ratio_series in c_ratio_columns:
                         candidate = _to_float_scalar(ratio_series, idx_c, float("nan"))
                         if np.isfinite(candidate) and candidate >= 0.0:
-                            r_val, ratio_source = candidate, ratio_name
+                            r_val, ratio_source = candidate, df_all_data.attrs.get("volume_ratio_source") or ratio_name
                             break
                     if ratio_source == "unavailable" and ratio_semantics == "volume_ratio":
                         candidate = _to_float_scalar(c_legacy_ratio, idx_c, float("nan"))
@@ -1388,8 +1527,12 @@ class FusionShadow:
                         "trade": px,
                         "ts": ts_val,
                         "timestamp_source": timestamp_source,
-                        "source": "live_snapshot",
+                        "history_volume_ratio": None,
+                        "source": quote_source,
                     }
+                    history_ratio = _to_float_scalar(df_all_data.get("history_volume_ratio"), idx_c, float("nan"))
+                    if np.isfinite(history_ratio) and history_ratio >= 0:
+                        quotes_map[c6]["history_volume_ratio"] = history_ratio
 
                     # 健壮解析早期信号（全面兼容 float 1.0、bool True、字符串 "1" 等 Pandas 常见格式）
                     s_bot = _parse_signal_val(c_sig_bot, idx_c)
@@ -1433,7 +1576,7 @@ class FusionShadow:
             mkt_pct = float(np.median(fresh_pcts)) if len(fresh_pcts) >= self.hot_pool.config.min_valid_members else None
             self.hot_pool.market_evidence = {
                 "freshness": "same_day" if mkt_pct is not None else "unavailable",
-                "source": "live_snapshot", "trade_date": day, "sample_count": len(fresh_pcts),
+                "source": quote_source, "trade_date": day, "sample_count": len(fresh_pcts),
                 "market_pct": mkt_pct,
             }
 
@@ -1444,14 +1587,20 @@ class FusionShadow:
                 daily_ctx_getter=lambda c, d: d_ctx.asof(c, d) if (d_ctx and d_ctx.ok) else {},
                 obs_evidence_map=obs_evidence_map,
                 market_pct=mkt_pct,
-                source="live_snapshot",
+                source=quote_source,
             )
             diagnostics = getattr(self.hot_pool, "frame_diagnostics", None)
             if isinstance(diagnostics, dict):
                 diagnostics["quote_contract"] = {
+                    "volume_warmup_count": int(df_all_data.attrs.get("volume_warmup_count", 0)),
+                    "volume_reference_days": list(df_all_data.attrs.get("volume_reference_days") or []),
                     "timestamp_columns": [name for name, _ in timestamp_columns],
+                    "raw_timestamp_samples": {name: series.head(3).astype(str).tolist()
+                                              for name, series in timestamp_columns},
                     "timestamp_sources": dict(Counter(q["timestamp_source"] for q in quotes_map.values())),
                     "missing_timestamp": sum(q["ts"] <= 0 for q in quotes_map.values()),
+                    "stale_timestamp": sum(0 < q["ts"] < now - 60 for q in quotes_map.values()),
+                    "future_timestamp": sum(q["ts"] > now + 60 for q in quotes_map.values()),
                     "oldest_timestamp": min((q["ts"] for q in quotes_map.values() if q["ts"] > 0), default=None),
                     "newest_timestamp": max((q["ts"] for q in quotes_map.values() if q["ts"] > 0), default=None),
                     "volume_sources": dict(Counter(q.get("volume_source", "unavailable") for q in quotes_map.values())),
@@ -1460,6 +1609,17 @@ class FusionShadow:
                     "missing_volume_ratio": sum(q.get("ratio_source") in
                         ("unavailable", "turnover_pct_unusable_for_volume_ratio") for q in quotes_map.values()),
                 }
+
+            if "native_volume_samples" in df_all_data.attrs:
+                windows = {code: list(points) for code, points in df_all_data.attrs["native_volume_samples"].items()}
+                references = {}
+                for code, (times, quantities) in df_all_data.attrs.get("native_volume_references", {}).items():
+                    end = int(np.searchsorted(times, now, side="right"))
+                    if end:
+                        references[code] = [times[max(0, end - 20):end].tolist(), quantities[max(0, end - 20):end].tolist()]
+                with self.hot_pool._state_lock:
+                    self.hot_pool.quote_volume_windows = windows
+                    self.hot_pool.quote_volume_references = references
 
             # 3. 按间隔（每 5 秒）异步安全持久化 (后台 Worker 落盘，彻底消除主循环阻塞风险)
             if now - self._last_hot_pool_save_ts >= 5.0:

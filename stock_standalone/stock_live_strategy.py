@@ -716,6 +716,9 @@ class StockLiveStrategy:
              return
         self._is_stopping = True
         logger.info("Stopping StockLiveStrategy...")
+        fusion = getattr(self, "_fusion_shadow", None)
+        if fusion is not None and hasattr(fusion, "stop_hot_pool_observer"):
+            fusion.stop_hot_pool_observer()
         
         # 1. 停止语音播报 (彻底关闭后台进程)
         if hasattr(self, "_voice") and self._voice:
@@ -3008,6 +3011,8 @@ class StockLiveStrategy:
                 if getattr(self, "alert_callback", None) and hasattr(_fusion, "set_alert_callback"):
                     _fusion.set_alert_callback(self.alert_callback)
                 self._fusion_shadow = _fusion
+            if hasattr(_fusion, "start_hot_pool_observer"):
+                _fusion.start_hot_pool_observer()
             _fusion.update_market_breadth(
                 up_ratio=up_ratio,
                 limit_up=limit_up,

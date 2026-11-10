@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import logging
 import os
 import pickle
@@ -214,6 +215,8 @@ class ReplayConfig:
     use_production_history: bool = True
     history_root: str = ""
     enable_hot_pool: bool = False    # 热榜持续跟踪开关
+    hot_pool_continuity: bool = True  # 接续截至开盘前可见的历史分钟结构与观察轨迹
+    hot_pool_same_clock_volume: bool = False  # 仅供实验；默认保留原生短窗量比准入
     hot_pool_config: Optional[Any] = None  # 热榜试验参数集 (HotPoolProvisionalConfig)
 
 
@@ -745,6 +748,15 @@ class DayReplay:
                     carried_states=carry_states,
                     carry_ts=float(clock[0]) if len(clock) else 0.0,
                 )
+            if self.cfg.hot_pool_continuity and len(clock):
+                from ats.fusion.hot_pool_history import build_history
+                historical, diagnostics = build_history(self, get_daily_context(),
+                    day_bounds(day)[0] - 1, limit=5 if previous_pool is None else 1,
+                    root=(self.cfg.history_root or _app_root()) if self.cfg.use_production_history else None)
+                if previous_pool is not None and previous_pool.current_trade_date < day:
+                    hot_pool.merge_observation_history(previous_pool.observation_history,
+                        day, float(clock[0]), previous_pool.history_diagnostics)
+                hot_pool.merge_observation_history(historical, day, float(clock[0]), diagnostics)
         self.last_hot_pool = hot_pool
 
         launch_idx = np.full(n_code, -1, dtype="int64")
@@ -754,6 +766,17 @@ class DayReplay:
         prev_day_vol: Optional[np.ndarray] = None
         # _align 会前值填充缺失 bar，累计量必须直接取原始累计列，禁止再次累加补齐行。
         cum_volume_mat = mat["cum_vol"]
+        historical_volume_ratio = None
+        if hot_pool is not None and self.cfg.hot_pool_continuity:
+            from ats.fusion.hot_pool_feed import volume_profiles, same_clock_ratios, verified_daily_mean
+            profiles, reference_days = volume_profiles(self, day)
+            historical_volume_ratio = np.full_like(cum_volume_mat, np.nan)
+            for index, code in enumerate(codes):
+                historical_volume_ratio[index] = same_clock_ratios(profiles, code, quote_ts[index], cum_volume_mat[index],
+                    daily_mean=verified_daily_mean(daily_ctx.get(code) or {}))
+            if self.cfg.hot_pool_same_clock_volume:
+                hp_volume_ratio = historical_volume_ratio
+            hot_pool.history_diagnostics["volume_reference_days"] = reference_days
 
         for t in range(n_t):
             close = mat["close"][:, t]
@@ -841,6 +864,8 @@ class DayReplay:
                             "high": float(day_high[idx_c]),
                             "low": float(day_low[idx_c]),
                             "ratio": _ratio_est,
+                            "history_volume_ratio": (float(historical_volume_ratio[idx_c, t])
+                                if historical_volume_ratio is not None and np.isfinite(historical_volume_ratio[idx_c, t]) else None),
                             "ts": float(quote_ts[idx_c, t]),
                             "source": "replay_minute_proxy",
                         }
@@ -1859,6 +1884,8 @@ class DayReplay:
         meta["hot_pool_alerts"] = hp_alerts
         meta["hot_pool_enabled"] = hot_pool is not None
         meta["hot_pool_diagnostics"] = hot_pool.frame_diagnostics if hot_pool is not None else {}
+        meta["hot_pool_history"] = copy.deepcopy(hot_pool.observation_history) if hot_pool is not None else {}
+        meta["hot_pool_history_diagnostics"] = copy.deepcopy(hot_pool.history_diagnostics) if hot_pool is not None else {}
         meta["hot_pool_pulses"] = {k: p.to_dict() for k, p in hot_pool.sector_engine.pulses.items()} if hot_pool is not None else {}
         if hot_pool is not None:
             meta["hot_pool_validation"] = hot_pool_validation(

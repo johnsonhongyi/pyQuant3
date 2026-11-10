@@ -750,6 +750,10 @@ class HotPoolState:
         self.notifications_enabled = True
         self.market_evidence: Dict[str, Any] = {}
         self.frame_diagnostics: Dict[str, Any] = {}
+        self.observation_history: Dict[str, List[Dict[str, Any]]] = {}
+        self.history_diagnostics: Dict[str, Any] = {}
+        self.quote_volume_windows: Dict[str, Any] = {}
+        self.quote_volume_references: Dict[str, Any] = {}
         self.premarket_seed_completed = False
         self._intraday_activated_codes: Set[str] = set()
         self._recovery_warmup_until = 0.0
@@ -759,6 +763,58 @@ class HotPoolState:
     # -----------------------------------------------------------------
     # 路径 1: 盘前日线种子 (premarket_seed) — 精确收敛至 ~150–450 只
     # -----------------------------------------------------------------
+    @_state_locked
+    def record_gradient_observation(self, code, day, ts, tier, rar, patterns):
+        """复用既有融合信号作为观察证据；不能替代当前结构与报价准入门禁。"""
+        if day != self.current_trade_date or tier < 2:
+            return
+        rows = self.observation_history.setdefault(code, [])
+        row = next((r for r in rows if r["trade_date"] == day), None)
+        if row is None:
+            row = dict(trade_date=day, first_ts=ts, last_ts=ts,
+                       source="live_gradient", first_qualified_ts=0.0,
+                       supported_bars=0, peak_score=0.0, changes=[])
+            rows.append(row)
+            del rows[:-10]
+        signal = row.setdefault("signals", {}).setdefault("gradient", dict(first_ts=ts))
+        if ts >= signal.get("last_ts", 0):
+            signal.update(last_ts=ts, evidence=dict(tier=tier, rar=rar, patterns=list(patterns)))
+        if code not in self.candidates:
+            sectors = self.sector_engine.get_stock_sectors(code)
+            sector = sectors[0][0] if sectors else "industry:未分类"
+            self.candidates[code] = CandidateActivation(code, day, ts, "fused_signal",
+                "independent_structure", sector,
+                evidence_ids={"awaiting_structure_activation": True}, candidate_seeded_ts=ts)
+
+    @_state_locked
+    def merge_observation_history(self, history, trade_date, asof_ts, diagnostics=None):
+        """合并后台历史；仅恢复观察身份，不回填实盘首次发现或放行今日席位。"""
+        from ats.fusion.hot_pool_history import merge_day
+        for code, rows in history.items():
+            by_day = {row["trade_date"]: copy.deepcopy(row) for row in rows
+                      if row.get("last_ts", 0) <= asof_ts and row["trade_date"] <= trade_date}
+            for row in self.observation_history.get(code, []):
+                old = by_day.get(row["trade_date"])
+                by_day[row["trade_date"]] = merge_day(old, row) if old else copy.deepcopy(row)
+            ordered = sorted(by_day.values(), key=lambda row: row["trade_date"])[-10:]
+            if not ordered:
+                continue
+            self.observation_history[code] = ordered
+            latest = ordered[-1]
+            if code in self.seats or not (latest.get("qualified") or latest.get("signals")):
+                continue
+            sectors = self.sector_engine.get_stock_sectors(code)
+            sector = sectors[0][0] if sectors else "industry:未分类"
+            if code not in self.candidates:
+                self.candidates[code] = CandidateActivation(code, trade_date, asof_ts,
+                    "historical_strength", "independent_structure", sector,
+                    evidence_ids={"history_first_ts": ordered[0]["first_ts"], "awaiting_structure_activation": True},
+                    candidate_seeded_ts=asof_ts)
+            self.seats[code] = StockSeatState(code=code, trade_date=trade_date, seat="NONE",
+                primary_sector=sector, evidence=dict(freshness="awaiting_quote",
+                source="historical_strength", trade_date=trade_date, historical_observation=True))
+        self.history_diagnostics = copy.deepcopy(diagnostics or self.history_diagnostics)
+
     @_state_locked
     def seed_from_daily_context(
         self,
@@ -958,21 +1014,30 @@ class HotPoolState:
             ref = (dual.dynamic_10v if dual.dynamic_10v_usable else
                    dual.static_10v if dual.static_quality == "verified_amt_vol" else 0.0)
             evidence = build_structure_strength(q, daily, ref)
+            history_ratio = _finite(q.get("history_volume_ratio"), float("nan"))
+            evidence["history_volume_ratio"] = history_ratio if math.isfinite(history_ratio) else None
             evidence.update(freshness="same_day", source=q.get("source", "quote"), trade_date=trade_date)
             if evidence["qualified"] or code in self.candidates:
                 structures[code] = evidence
-            if evidence["qualified"] and code not in self.candidates:
+            pending_history = (code in self.candidates
+                and self.candidates[code].evidence_ids.get("awaiting_structure_activation"))
+            if evidence["qualified"] and (code not in self.candidates or pending_history):
                 ranked.append((self._structure_rank_score(code, evidence, independent_discovery=True), code))
             elif not evidence["qualified"]:
                 reason = evidence["reason"]
                 rejected[reason] = rejected.get(reason, 0) + 1
         ranked.sort(key=lambda item: (-item[0], item[1]))
-        deferred = sum(code not in self.candidates for _, code in ranked[self.config.structure_candidate_budget:])
+        deferred = len(ranked[self.config.structure_candidate_budget:])
         for _, code in ranked[:self.config.structure_candidate_budget]:
-            if code in self.candidates:
-                continue
             if self._frame_activation_remaining <= 0:
                 deferred += 1
+                continue
+            if code in self.candidates:
+                self.candidates[code].evidence_ids["awaiting_structure_activation"] = False
+                self.candidates[code].candidate_activated_ts = event_ts
+                if code in self.seats:
+                    self.seats[code].candidate_activated_ts = event_ts
+                self._frame_activation_remaining -= 1
                 continue
             sectors = self.sector_engine.get_stock_sectors(code)
             sector = sectors[0][0] if sectors else "industry:未分类"
@@ -1028,6 +1093,12 @@ class HotPoolState:
                     seat_enter_ts=ts,
                     eviction_reason=old_st.eviction_reason,
                     evidence={"freshness": "awaiting_quote", "source": "cross_day_carry", "trade_date": trade_date,
+                              "historical_observation": True,
+                              "previous_session": {"trade_date": old_st.trade_date,
+                                  "sustained_bars": old_st.sustained_bars,
+                                  "max_drawdown_pct": old_st.max_drawdown_pct,
+                                  "peak_price": old_st.peak_price, "watch_score": old_st.watch_score,
+                                  "structure_strength": copy.deepcopy(old_st.evidence.get("structure_strength", {}))},
                               "ever_ranked": bool(old_st.evidence.get("ever_ranked")),
                               "tracking_reserve": bool(old_st.evidence.get("tracking_reserve"))},
                 )
@@ -1082,7 +1153,7 @@ class HotPoolState:
 
     def _is_independent_structure_candidate(self, code: str) -> bool:
         candidate = self.candidates.get(code)
-        return bool(candidate and candidate.source == "intraday_structure"
+        return bool(candidate and candidate.source in ("intraday_structure", "historical_strength", "fused_signal")
                     and candidate.reason == "independent_structure")
 
     def _structure_rank_score(self, code: str, strength: Dict[str, Any], independent_discovery: bool = False) -> float:
@@ -1154,6 +1225,8 @@ class HotPoolState:
             return self.seats
         if self.current_trade_date and trade_date > self.current_trade_date:
             previous = dict(self.seats)
+            history = copy.deepcopy(self.observation_history)
+            history_diagnostics = copy.deepcopy(self.history_diagnostics)
             engine = SectorPulseEngine(config=self.config, sector_map=self.sector_engine.sector_map,
                                        theme_map=self.sector_engine.theme_map)
             fresh = HotPoolState(config=self.config, sector_engine=engine)
@@ -1161,6 +1234,7 @@ class HotPoolState:
             fresh.notifications_enabled = self.notifications_enabled
             self.__dict__.update({key: value for key, value in fresh.__dict__.items() if key != "_state_lock"})
             self.carry_from_previous_day(trade_date, previous, event_ts)
+            self.merge_observation_history(history, trade_date, event_ts, history_diagnostics)
         market_pct = _finite(market_pct, float("nan"))
         if not math.isfinite(market_pct):
             market_pct = None
@@ -1234,7 +1308,11 @@ class HotPoolState:
             if not quote_is_fresh(q, event_ts):
                 continue
             previous_state = self.seats.get(code)
-            if previous_state and q_ts <= previous_state.evidence.get("last_quote_ts", 0.0):
+            newly_admitted_candidate = (self.candidates[code].candidate_activated_ts == event_ts
+                and previous_state is not None and previous_state.seat == "NONE"
+                and previous_state.evidence.get("admission_status") == "history_activation_budget_wait")
+            if (previous_state and q_ts <= previous_state.evidence.get("last_quote_ts", 0.0)
+                    and not newly_admitted_candidate):
                 continue
 
             daily = daily_ctx_getter(code, trade_date) or {}
@@ -1291,7 +1369,10 @@ class HotPoolState:
             st.pct = pct
 
             # 更新最高价与回撤
-            if px > st.peak_price:
+            pending_history = self.candidates[code].evidence_ids.get("awaiting_structure_activation")
+            if pending_history:
+                pass  # 观察轨迹另存；未通过激活预算的历史候选不提前改变准入后的回撤评分。
+            elif px > st.peak_price:
                 st.peak_price = px
             elif st.peak_price > 0.0:
                 dd = (st.peak_price - px) / st.peak_price * 100.0
@@ -1363,6 +1444,9 @@ class HotPoolState:
             # 四席位状态转移逻辑 (准入、晋级、降级、淘汰)
             # -------------------------------------------------------------
             current_seat = st.seat
+            if self.candidates[code].evidence_ids.get("awaiting_structure_activation"):
+                st.evidence["admission_status"] = "history_activation_budget_wait"
+                continue
             if event_ts < self._recovery_warmup_until:
                 st.evidence["freshness"] = "warming_up"
                 continue
@@ -1477,7 +1561,22 @@ class HotPoolState:
 
         # Step 6: 消费盘中延时队列
         self._consume_delayed_budget(trade_date, event_ts, quotes_map, daily_ctx_getter)
+        from ats.fusion.hot_pool_history import record_strength
+        for code, st in self.seats.items():
+            if st.last_valid_ts != event_ts:
+                continue
+            strength = st.evidence.get("structure_strength") or {}
+            if not (strength.get("qualified") or st.first_observed_ts or code in self.observation_history):
+                continue
+            record_strength(self.observation_history, code, trade_date,
+                            st.evidence.get("last_quote_ts", event_ts), st.price, strength, source)
+            rows = self.observation_history[code]
+            rows[-1].update(seat=st.seat, sustained_bars=st.sustained_bars,
+                            max_drawdown_pct=st.max_drawdown_pct,
+                            first_observed_ts=st.first_observed_ts,
+                            first_observed_ts_today=st.first_observed_ts_today)
         self.frame_diagnostics.update(candidate_count=len(self.candidates),
+            history_codes=len(self.observation_history), history_status=self.history_diagnostics.get("status", "not_loaded"),
             tracking_reserve_count=sum(bool(s.evidence.get("tracking_reserve"))
                 and self._seat_is_current(s, event_ts) for s in self.seats.values()),
             active_seat_count=sum(s.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
@@ -1914,6 +2013,10 @@ class HotPoolState:
             "price_windows": copy.deepcopy(self.sector_engine._price_windows),
             "market_evidence": copy.deepcopy(self.market_evidence),
             "frame_diagnostics": copy.deepcopy(self.frame_diagnostics),
+            "observation_history": copy.deepcopy(self.observation_history),
+            "history_diagnostics": copy.deepcopy(self.history_diagnostics),
+            "quote_volume_windows": copy.deepcopy(self.quote_volume_windows),
+            "quote_volume_references": copy.deepcopy(self.quote_volume_references),
             "premarket_seed_completed": self.premarket_seed_completed,
             "recovery_warmup_until": self._recovery_warmup_until,
             "recovery_needs_warmup": self._recovery_needs_warmup,
@@ -1946,6 +2049,11 @@ class HotPoolState:
         instance.prime_leader_by_sector = data.get("prime_leader_by_sector") or {}
         instance.market_evidence = data.get("market_evidence") or {}
         instance.frame_diagnostics = data.get("frame_diagnostics") or {}
+        instance.observation_history = copy.deepcopy(data.get("observation_history") or {})
+        instance.history_diagnostics = copy.deepcopy(data.get("history_diagnostics") or {})
+        instance.quote_volume_windows = {code: [tuple(p) for p in rows]
+            for code, rows in (data.get("quote_volume_windows") or {}).items()}
+        instance.quote_volume_references = copy.deepcopy(data.get("quote_volume_references") or {})
         instance.premarket_seed_completed = bool(data.get("premarket_seed_completed", any(
             ca.source == "premarket_seed" for ca in instance.candidates.values())))
         instance.sector_engine._price_windows = copy.deepcopy(data.get("price_windows") or {})
