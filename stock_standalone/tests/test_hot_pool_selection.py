@@ -14,6 +14,106 @@ from ats.ui.hot_pool_presenter import presentation, project
 STAMP = time.mktime(time.strptime("2026-11-09 10:00:00", "%Y-%m-%d %H:%M:%S"))
 
 
+def test_equal_or_older_retained_quote_fills_amount_without_replacing_newer_price():
+    from ats.ui.hot_pool_retained import overlay
+    pool = HotPoolState()
+    stock = StockSeatState("000001", "2026-11-09", seat="TREND_WATCH", price=11, last_valid_ts=STAMP+200,
+                           evidence=dict(last_quote_ts=STAMP+200))
+    pool.seats[stock.code] = stock
+    quote = dict(ts=STAMP+100, price=10.5, percent=1, amount_yuan=2e8,
+                 source="sina_readonly_retained", trade_date=stock.trade_date)
+    view = overlay(pool, {stock.code:quote})
+    info = presentation(view.seats[stock.code], [], STAMP+3600)
+    assert info["last_price"] == 11 and not info["fresh"]
+    assert info["evidence"]["liquidity_amount_yuan"] == 2e8
+    assert info["evidence"]["liquidity_asof_ts"] == STAMP+100
+    assert "selection_evidence" not in stock.evidence
+    assert overlay(view, {stock.code:quote}) is view
+    updated = overlay(view, {stock.code:dict(quote, amount_yuan=3e8)})
+    assert updated.seats[stock.code].evidence["selection_evidence"]["liquidity_amount_yuan"] == 3e8
+
+
+def test_expired_funds_do_not_erase_independent_actual_turnover():
+    stock=StockSeatState("000001","2026-11-09",price=10,last_valid_ts=STAMP,
+        evidence=dict(last_quote_ts=STAMP,selection_evidence=dict(status="valid",source_ts=STAMP,
+            net_amount_yuan=100,liquidity_amount_yuan=2e8,liquidity_source="sina_readonly_retained",liquid=True)))
+    info=presentation(stock,[],STAMP+3600)
+    assert info["evidence"]["status"] == "stale"
+    assert info["evidence"]["net_amount_yuan"] is None
+    assert info["evidence"]["liquidity_amount_yuan"] == 2e8
+
+
+def test_legacy_enrichment_restores_series_evidence_and_keeps_causal_cutoff(monkeypatch):
+    import numpy as np
+    from ats.ui.hot_pool_enrichment import LegacyEnricher
+    series = dict(ts=np.array([STAMP,STAMP+180,STAMP+360,STAMP+900]),
+        close=np.array([10,11,10.5,99]), open=np.array([10,11,10.5,99]),
+        volume=np.array([100,200,300,10000]), cum_vol=np.array([100,300,600,10600]))
+    replay = SimpleNamespace(_slice_day=Mock(return_value=series))
+    context = SimpleNamespace(ok=True, asof=lambda *_:dict(daily_turnover_evidence=dict(asof_date="2026-11-06", measured_sessions=5)))
+    pool = HotPoolState()
+    pool.seats["000001"] = StockSeatState("000001","2026-11-09",price=10.5,last_valid_ts=STAMP+600,
+        evidence=dict(last_quote_ts=STAMP+600, historical_observation=True,
+                      structure_strength=dict(stage="TREND_HOLD",score=70)))
+    pool.observation_history["000001"] = [dict(trade_date="2026-11-06",score=60,last_ts=STAMP-86400,last_price=10),
+        dict(trade_date="2026-11-09",score=70,last_ts=STAMP+600,last_price=10.5,stage="TREND_HOLD",strength=dict(stage="TREND_HOLD",score=70))]
+    worker = LegacyEnricher()
+    view = worker.enrich(pool,STAMP+1000,replay,context)
+    info = presentation(view.seats["000001"],view.observation_history["000001"],STAMP+1000)
+    assert info["local"]["direction_volume"] == -100
+    assert info["local"]["estimated_direction_amount_yuan"] == -950
+    assert info["local"]["direction_amount_yuan"] is None
+    assert info["delta"] == 10 and "11-06:60.0" in info["sequence"]
+    assert info["drawdown"] > 4 and info["label"].startswith("H1")
+    assert "local_turnover" not in pool.seats["000001"].evidence
+    worker.enrich(pool,STAMP+1000,replay,context)
+    assert replay._slice_day.call_count == 1
+    slot = view.seats["000001"]
+    slot.seat = "TREND_WATCH"
+    assert presentation(slot,view.observation_history["000001"],STAMP+1000)["label"].startswith("R ")
+    from PyQt6.QtWidgets import QApplication,QComboBox,QTableWidget,QLabel
+    import ats.ui.fusion_ladder_dialog as ui
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui.time, "time", lambda:STAMP+1000)
+    monkeypatch.setattr(ui,"name_of",lambda _:"隔离样例")
+    day,seat,pulse=QComboBox(),QComboBox(),QComboBox()
+    day.addItem("2026-11-09");seat.addItem("全部在池")
+    owner=SimpleNamespace(cmb_day=day,cb_hp_seat=seat,cb_hp_pulse=pulse,
+        tbl_hot_pool=QTableWidget(0,29),lbl_hp_stats=QLabel(),lbl_status=QLabel(),log_dir="isolated",
+        _hot_pool_loaded_snapshot=("2026-11-09","isolated",view,False),
+        _start_hot_pool_poll=Mock(),_consume_hot_pool_alerts=Mock())
+    ui.FusionLadderDialog.refresh_hot_pool(owner)
+    assert owner.tbl_hot_pool.item(0,7).text() == "留存10.50"
+    assert owner.tbl_hot_pool.item(0,18).text().startswith("R ")
+    assert owner.tbl_hot_pool.item(0,21).text().startswith("估-")
+    assert owner.tbl_hot_pool.item(0,25).text() == "60.0→70.0"
+    assert owner.tbl_hot_pool.item(0,26).text() == "+10.00"
+    assert owner.tbl_hot_pool.item(0,16).text() == "4.55%"
+
+
+def test_filters_share_responsive_row_and_clear_all_constraints():
+    from PyQt6.QtWidgets import QApplication,QWidget,QVBoxLayout,QComboBox,QLineEdit
+    from ats.ui.responsive_flow import ResponsiveFlow
+    from ats.ui.hot_pool_controls import install
+    app = QApplication.instance() or QApplication([])
+    owner = QWidget()
+    owner.cb_hp_seat, owner.cb_hp_pulse = QComboBox(), QComboBox()
+    owner.cb_hp_seat.addItems(["全部在池","全部席位"])
+    owner.cb_hp_pulse.addItem("全部板块")
+    owner.ed_search = QLineEdit("000001")
+    owner.refresh_hot_pool = Mock()
+    layout=QVBoxLayout(owner);flow=ResponsiveFlow();layout.addLayout(flow)
+    flow.addWidget(owner.cb_hp_seat);flow.addWidget(owner.cb_hp_pulse)
+    install(owner,layout,lambda *_:dict(cap_only=True,query="old",min_score=90),Mock(),flow=flow)
+    assert layout.count() == 1
+    assert flow.heightForWidth(180) > flow.heightForWidth(2400)
+    owner._reset_hot_pool_filters()
+    assert owner._hp_options["quality"] == "all" and owner._hp_options["limit"] == 0
+    assert owner._hp_options["min_score"] == 0 and not owner._hp_options["cap_only"]
+    assert not owner._hp_options["exclude_chasing"] and owner.ed_search.text() == ""
+    owner._hp_options_timer.stop();owner.close()
+
+
 def test_local_amount_increment_duplicate_reset_and_gap():
     quote = dict(price=10, volume=100, amount=1000, ts=STAMP, ratio=2, source="sina_observer_readonly")
     first = advance({}, quote, STAMP)
@@ -106,7 +206,7 @@ def test_projection_local_priority_unknown_cap_and_strict_filters():
     stock.price, stock.last_valid_ts, stock.watch_score = 10, STAMP, 80
     stock.evidence = dict(last_quote_ts=STAMP, freshness="same_day",
         structure_strength=dict(stage="RECLAIM", qualified=True, score=80, vwap_extension_penalty=0),
-        local_turnover=dict(continuous_positive=True, expanding=True, direction_volume=100))
+        local_turnover=dict(last_ts=STAMP, continuous_positive=True, expanding=True, direction_volume=100))
     info = presentation(stock, [], STAMP)
     assert info["preferred"] and info["priority"] == 0
     assert not info["evidence"].get("sustained_inflow")
@@ -115,6 +215,8 @@ def test_projection_local_priority_unknown_cap_and_strict_filters():
     rows, count = project([stock], {}, STAMP, dict(quality="preferred", liquid_only=True))
     assert count == 0
     assert presentation(stock, [], STAMP+61)["preferred"] is False
+    stock.evidence["local_turnover"]["last_ts"] = STAMP-300
+    assert presentation(stock, [], STAMP)["preferred"] is False  # 报价新鲜不能把旧分钟证据升级为当前确认。
 
 
 def test_table_refresh_preserves_current_column_selection_scroll_and_signals():

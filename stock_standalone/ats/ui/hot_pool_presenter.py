@@ -52,7 +52,8 @@ def presentation(stock, history, now, replay=False):
     evidence = dict(stock.evidence.get("selection_evidence") or {})
     stamp = finite(evidence.get("source_ts"))
     if evidence.get("status") == "valid" and (stamp is None or now - stamp > 300):
-        evidence = dict(status="stale")
+        evidence.update(status="stale", funds_status="unknown", net_amount_yuan=None,
+                        net_ratio_pct=None, sustained_inflow=None, preferred_cap=None)
     if fresh:
         from ats.fusion.finance_evidence import merge_cap
         evidence = merge_cap(evidence, stock.code, stock.price, quote_ts, now,
@@ -61,16 +62,34 @@ def presentation(stock, history, now, replay=False):
     repaired = stage in ("RECLAIM", "TREND_HOLD", "TREND_RETEST")
     chasing = (finite(strength.get("vwap_extension_penalty")) or 0) > 0
     supported_structure = repaired or (stage == "BREAKOUT" and strength.get("qualified") is True)
-    preferred = (fresh and supported_structure and not chasing and local.get("continuous_positive") is True
+    local_ts = finite(local.get("last_ts"))
+    local_current = local_ts is not None and 0 <= now - local_ts <= 60
+    preferred = (fresh and local_current and supported_structure and not chasing and local.get("continuous_positive") is True
                  and local.get("expanding") is True)
     priority = 0 if preferred else 1 if fresh and supported_structure and not chasing else 2 if repaired and not chasing else 3
     labels = ["P1 连续承接确认", "P2 结构初动", "P3 历史修复", "观察待确认"]
     label = labels[priority] + ("·舵手参考" if evidence.get("large_cap_guide") is True else "")
-    drawdown = finite(stock.max_drawdown_pct) if stock.last_valid_ts > 0 else finite(
-        latest.get("observed_max_drawdown_pct", latest.get("max_drawdown_pct")))
+    scores = [(row["trade_date"], finite(row.get("score"))) for row in history if finite(row.get("score")) is not None]
+    delta = scores[-1][1] - scores[-2][1] if len(scores) > 1 else None
+    sequence = " → ".join(f"{day[5:]}:{value:.1f}" for day,value in scores[-5:])
+    sequence_compact = "→".join(f"{value:.1f}" for _,value in scores[-5:])
+    changes = latest.get("changes") or []
+    changed_ts = finite(changes[-1].get("ts")) if changes else None
+    historical_grade = ("趋势增强" if delta is not None and delta > 0 else "趋势回落" if delta is not None and delta < 0 else "趋势延续") if stage == "TREND_HOLD" else STAGES.get(stage, "结构待核")
+    if not fresh:
+        if stock.last_valid_ts > 0 and stock.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
+            priority, label = 2, {"CORE_LEADER":"R 核心席留存", "TREND_WATCH":"R 趋势席留存", "BOTTOM_WATCH":"R 底部席留存"}[stock.seat]
+        else:
+            grade = 1 if stage == "BREAKOUT" or (stage == "TREND_HOLD" and delta is not None and delta > 0) else 2 if stage in ("RECLAIM", "TREND_HOLD") else 3 if stage == "TREND_RETEST" else 4
+            priority, label = 2 + grade, f"H{grade} {historical_grade}"
+    recorded_dd = finite(latest.get("observed_max_drawdown_pct", latest.get("max_drawdown_pct")))
+    current_dd = finite(stock.max_drawdown_pct) if stock.last_valid_ts > 0 else None
+    drawdown = max(v for v in (current_dd, recorded_dd) if v is not None) if any(v is not None for v in (current_dd,recorded_dd)) else None
     return dict(fresh=fresh, score=score, stage=stage, repaired=repaired, chasing=chasing,
         preferred=preferred, priority=priority, label=label, last_price=observed_price,
-        observed_ts=observed_ts, observed_date=observed_date, drawdown=drawdown, evidence=evidence, local=local)
+        observed_ts=observed_ts, observed_date=observed_date, drawdown=drawdown, evidence=evidence, local=local,
+        strength=strength, delta=delta, sequence=sequence, sequence_compact=sequence_compact,
+        changed_ts=changed_ts, historical_grade=historical_grade)
 
 
 def matches(info, options, stock, name):
@@ -106,7 +125,8 @@ def project(stocks, histories, now, options, names=None, replay=False):
         if matches(info, options, stock, (names or {}).get(stock.code, "")):
             rows.append((stock, info))
     sort = options.get("sort", "priority")
-    rows.sort(key=lambda pair: ((-(pair[1]["observed_ts"] or 0)) if sort == "newest"
+    rows.sort(key=lambda pair: (-(pair[1]["delta"] if pair[1]["delta"] is not None else -1e9) if sort == "delta"
+        else -(pair[1]["changed_ts"] or 0) if sort == "evolution" else (-(pair[1]["observed_ts"] or 0)) if sort == "newest"
         else -(pair[1]["score"] or 0) if sort == "score" else pair[1]["priority"],
         not (pair[1]["fresh"] and pair[1]["evidence"].get("preferred_cap") is True),
         -(pair[1]["score"] or 0), pair[0].code))
@@ -133,7 +153,7 @@ def details(stock, history, info, all_history=False):
     def fmt(value):
         value = finite(value)
         return f"{value:.2f}" if value is not None else "未知"
-    strength = stock.evidence.get("structure_strength") or (history[-1].get("strength", {}) if history else {})
+    strength = info.get("strength") or stock.evidence.get("structure_strength") or (history[-1].get("strength", {}) if history else {})
     rows = [("观察层级", info["label"]), ("数据时间", info["observed_date"]),
             ("实时状态", info.get("status_label") or ("有效报价" if info["fresh"] else "历史留存，当前待更新")),
             ("结构强度", fmt(info["score"]) + " / " + STAGES.get(info["stage"], "未确认")),
@@ -145,16 +165,27 @@ def details(stock, history, info, all_history=False):
                  ("成交额", fmt((external.get("liquidity_amount_yuan") or 0) / 1e8) + "亿" if external.get("liquidity_amount_yuan") else "未知"),
                  ("历史同钟量能", fmt(strength.get("history_volume_ratio")))])
     local = info.get("local") or {}
-    rows.extend([("方向成交估算", fmt(local.get("direction_amount_yuan")) + "元"),
+    direction_amount = local.get("direction_amount_yuan")
+    estimate = direction_amount is None and local.get("estimated_direction_amount_yuan") is not None
+    if estimate:
+        direction_amount = local["estimated_direction_amount_yuan"]
+    rows.extend([("方向成交估算", ("估算" if estimate else "") + fmt(direction_amount) + "元"),
                  ("连续成交承接", "近三窗正向" if local.get("continuous_positive") else "待确认"),
                  ("估算边界", "按涨跌方向分配成交额/量，平价不归属，不代表逐笔主动资金或主力身份")])
     daily = strength.get("daily_turnover") or {}
     if all_history:
-        rows.extend([("方向成交量", fmt(local.get("direction_volume"))),
+        rows.extend([("逐日强度", info.get("sequence") or "无历史强度"),
+                     ("回撤口径", "当日已发布分时采样的观测最大回撤，非逐笔完整极值或成交损益"),
+                     ("较前日变化", fmt(info.get("delta"))),
+                     ("成交证据时间", time.strftime("%m-%d %H:%M", time.localtime(local["last_ts"])) if local.get("last_ts") else "未知"),
+                     ("估算方法", local.get("estimate_method") or local.get("definition") or "未采集"),
+                     ("方向成交量", fmt(local.get("direction_volume"))),
                      ("上行量占比", fmt(local.get("positive_volume_share") * 100) + "%" if local.get("positive_volume_share") is not None else "未知"),
                      ("历史方向额", fmt(daily.get("direction_amount_yuan")) + "元"),
                      ("日线证据日期", daily.get("asof_date", "未知")),
                      ("股本来源日期", (external.get("native_finance") or {}).get("updated_date", "未知"))])
+        if external.get("liquidity_asof_ts"):
+            rows.append(("实际成交额时点", time.strftime("%m-%d %H:%M", time.localtime(external["liquidity_asof_ts"]))))
         posthoc = external.get("posthoc") or {}
         if posthoc:
             rows.extend([("55188后验题材", posthoc.get("theme_name") or posthoc.get("hot_tag") or "未知"),

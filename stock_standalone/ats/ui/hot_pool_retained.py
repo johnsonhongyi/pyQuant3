@@ -78,7 +78,8 @@ def overlay(state, rows):
         quote = rows.get(code)
         old = stock.evidence.get("retained_quote") or {}
         if (quote and quote.get("trade_date") == stock.trade_date and quote.get("source") == "sina_readonly_retained"
-                and quote["ts"] > max(float(old.get("ts", 0)), float(stock.evidence.get("last_quote_ts") or 0))):
+                and quote["ts"] >= float(old.get("ts", 0))
+                and (not old or any(old.get(k) != quote.get(k) for k in ("ts", "price", "percent", "amount_yuan")))):
             updates[code] = quote
     if not updates:
         return state
@@ -89,7 +90,7 @@ def overlay(state, rows):
         if quote.get("amount_yuan") is not None:
             external = dict(result.seats[code].evidence.get("selection_evidence") or {"status": "unknown"})
             external.update(liquidity_amount_yuan=quote["amount_yuan"], liquid=quote["amount_yuan"] >= 1e8,
-                            liquidity_source="sina_readonly_retained")
+                            liquidity_source="sina_readonly_retained", liquidity_asof_ts=quote["ts"])
             result.seats[code].evidence["selection_evidence"] = external
     result.frame_diagnostics["retained_quote_count"] = len(updates)
     return result

@@ -58,6 +58,23 @@ def result(seats=None):
             "source": "replay_bar"}})
 
 
+def test_empty_filter_then_cancel_restores_same_snapshot(dialog):
+    state = HotPoolState()
+    state.current_trade_date = DAY
+    state.seats["000001"] = StockSeatState("000001", DAY, seat="TREND_WATCH", price=10,
+        evidence={"structure_strength": {"stage":"TREND_HOLD", "score":80}})
+    dialog._hot_pool_loaded_snapshot = (DAY, "isolated", state, False)
+    dialog._hp_options = dict(quality="all", limit=60, cap_only=False)
+    ui.FusionLadderDialog.refresh_hot_pool(dialog)
+    assert dialog.tbl_hot_pool.item(0, 1).text() == "000001"
+    dialog._hp_options["cap_only"] = True
+    ui.FusionLadderDialog.refresh_hot_pool(dialog)
+    assert "清空筛选" in dialog.tbl_hot_pool.item(0, 0).text()
+    dialog._hp_options["cap_only"] = False
+    ui.FusionLadderDialog.refresh_hot_pool(dialog)
+    assert dialog.tbl_hot_pool.item(0, 1).text() == "000001"
+
+
 def test_replay_overrides_empty_production_snapshot_and_stays_silent(dialog):
     dialog._hot_pool_loaded_snapshot = (DAY, "isolated", HotPoolState(), False)
     stock = StockSeatState("601188", DAY, seat="TREND_WATCH", price=4.19, pct=9.97,

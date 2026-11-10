@@ -1119,8 +1119,9 @@ _TRACK_BASE_HEADERS = [
 _HOT_POOL_HEADERS = [
     "席位", "代码", "名称", "板块确认", "所属板块/脉冲", "席位分", "领先时差",
     "现价", "涨幅%", "板块超额%", "10V状态", "分时承接", "首次观察",
-    "首次提示", "入池来源", "持续根数", "最大回撤%", "状态/退榜原因",
+    "首次提示", "入池来源", "持续根数", "分时观测回撤%", "状态/退榜原因",
     "优先级", "末次有效价", "数据更新于", "方向成交额估算(万)", "真实资金核验", "流通市值(亿)", "成交额(亿)",
+    "近5次强度(时序)", "较前日Δ", "最近结构变化", "历史结构梯度",
 ]
 
 # 各表默认列宽（仅在从未保存过布局时使用；用户调整后由 ATS 表头持久化接管）
@@ -1130,7 +1131,7 @@ _DEFAULT_COL_WIDTHS: Dict[str, List[int]] = {
     "tbl_trades": [74, 104, 64, 76, 60, 64, 76, 72, 78, 78, 200],
     "tbl_track": [74, 104, 60, 76, 84, 76, 88, 72, 64, 60, 220, 74, 64, 64],
     "tbl_hot_pool": [112, 74, 94, 88, 110, 76, 76, 74, 74, 78, 100, 110, 100, 80, 100, 64, 74, 120,
-                     130, 90, 122, 132, 100, 112, 112],
+                     130, 90, 122, 132, 100, 112, 112, 250, 78, 130, 110],
 }
 
 
@@ -2127,7 +2128,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         page_hot_pool = QWidget()
         v_hp = QVBoxLayout(page_hot_pool)
         v_hp.setContentsMargins(4, 4, 4, 4)
-        row_hp = QHBoxLayout()
+        from ats.ui.responsive_flow import ResponsiveFlow
+        row_hp = ResponsiveFlow(spacing=5)
 
         self.cb_hp_seat = QComboBox()
         self.cb_hp_seat.addItems([
@@ -2149,12 +2151,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
         self.lbl_hp_stats = QLabel("热榜就绪")
         self.lbl_hp_stats.setStyleSheet("color:#ffaa00; font-weight:bold; margin-left:10px;")
-        self.lbl_hp_stats.setWordWrap(True)
-        row_hp.addStretch(1)
+        self.lbl_hp_stats.setWordWrap(False)
+        self.lbl_hp_stats.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
         btn_hp_ref = QPushButton("🔄 刷新热榜")
         btn_hp_ref.clicked.connect(self._manual_refresh_hot_pool)
-        row_hp.addWidget(btn_hp_ref)
         v_hp.addLayout(row_hp)
 
         self.tbl_hot_pool = self._create_interactive_table(self._HOT_POOL_HEADERS, "tbl_hot_pool")
@@ -2166,7 +2167,17 @@ class FusionLadderDialog(QWidget, WindowMixin):
             header.moveSection(header.visualIndex(20), header.visualIndex(19) + 1)
             save_config_node_async("fusion_hot_pool_evidence_columns_v1", True)
         from ats.ui.hot_pool_controls import install
-        install(self, v_hp, load_config_node, save_config_node_async)
+        self.cb_hp_seat.setMaximumWidth(245)
+        self.cb_hp_pulse.setMaximumWidth(150)
+        install(self, v_hp, load_config_node, save_config_node_async, flow=row_hp)
+        row_hp.addWidget(btn_hp_ref)
+        if not load_config_node("fusion_hot_pool_gradient_columns_v2", False):
+            def show_gradient_columns():
+                header = self.tbl_hot_pool.horizontalHeader()
+                for visual, logical in enumerate((18, 1, 2, 0, 5, 26, 25, 7, 20, 28)):
+                    header.moveSection(header.visualIndex(logical), visual)
+                save_config_node_async("fusion_hot_pool_gradient_columns_v2", True)
+            QTimer.singleShot(0, show_gradient_columns)
         v_hp.addWidget(self.lbl_hp_stats)
         v_hp.addWidget(self.tbl_hot_pool, 1)
 
@@ -3866,6 +3877,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
     # ------------------------------------------------------------------
     def _manual_refresh_hot_pool(self) -> None:
         """用户手动强制刷新热榜；回放态只重新展示已有结果，不重新计算。"""
+        flush_options = getattr(self, "_flush_hot_pool_options", None)
+        if flush_options is not None:
+            flush_options()
+        self._hp_render_signature = None
         request_id = int(getattr(self, "_hot_pool_request_sequence", 0)) + 1
         self._hot_pool_request_sequence = request_id
         self._hot_pool_manual_request_id = None
@@ -4077,7 +4092,22 @@ class FusionLadderDialog(QWidget, WindowMixin):
                      f" | 数据:{updated} | 读取:{read_time}"
                      f" | 留存报价:{diag.get('retained_quote_count', 0)}"
                      f" | 资金核验有效:{diag.get('real_flow_valid', 0)}（缺失未知） | {diagnostic_text}")
-            self.lbl_hp_stats.setText(stats)
+            retained_seats = sum(s.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH") and s.last_valid_ts > 0
+                                 for s in hp_state.seats.values())
+            opts = options(self)
+            active_filters = [name for key,name in (("exclude_chasing","排除延伸"),("equity_only","个股"),("cap_only","50–100亿"),("liquid_only","额≥1亿")) if opts.get(key)]
+            if opts.get("quality", "all") != "all":
+                active_filters.append({"repair":"连续修复","fresh":"当前有效","preferred":"承接优选","history":"历史观察"}.get(opts["quality"],"类别筛选"))
+            if opts.get("min_score", 0):
+                active_filters.append(f"分≥{opts['min_score']}")
+            if opts.get("query") or (hasattr(self, "ed_search") and self.ed_search.text().strip()):
+                active_filters.append("搜索")
+            if self.cb_hp_pulse.currentData():
+                active_filters.append("板块")
+            self.lbl_hp_stats.setText(f"{source_label} · 当前席位{n_core+n_trend+n_bottom} · 留存席位{retained_seats} · 历史{len(hp_state.observation_history)}"
+                f" · 筛选{filtered_count}/展示{len(target_seats)} · 数据{updated} · 读取{read_time}"
+                f" · 条件:{'/'.join(active_filters) or '无'}"
+                + (f" · 旧写端已补齐{diag['legacy_enriched']}只" if diag.get("legacy_enriched") else ""))
             FusionLadderDialog._set_status(self, stats, f"热榜 当前{n_core+n_trend+n_bottom} / 展示{len(target_seats)}")
             signature = (day, is_replay, hp_state.last_valid_ts, n_core, n_trend, n_bottom, n_reserve,
                          repr(options(self)), tuple((st.code, st.last_valid_ts, st.watch_score, st.price,
@@ -4085,12 +4115,18 @@ class FusionLadderDialog(QWidget, WindowMixin):
                              abs(time.time() - float(st.evidence.get("last_quote_ts") or st.last_valid_ts or 0)) <= 60,
                              abs(time.time() - float((st.evidence.get("selection_evidence") or {}).get("source_ts") or 0)) <= 300,
                              (st.evidence.get("retained_quote") or {}).get("ts"),
-                             (st.evidence.get("retained_quote") or {}).get("price"))
+                             (st.evidence.get("retained_quote") or {}).get("price"),
+                             (st.evidence.get("retained_quote") or {}).get("amount_yuan"),
+                             (st.evidence.get("local_turnover") or {}).get("last_ts"),
+                             (st.evidence.get("selection_evidence") or {}).get("liquidity_amount_yuan"),
+                             (hp_state.observation_history.get(st.code) or [{}])[-1].get("observed_max_drawdown_pct"),
+                             tuple((r["trade_date"],r.get("score"),r.get("stage")) for r in hp_state.observation_history.get(st.code, [])))
                              for st in target_seats))
             if signature == getattr(self, "_hp_render_signature", None):
                 return
             if not target_seats:
-                self._fill_table_hint(self.tbl_hot_pool, f"{source_label}：当前筛选无在席标的；{diagnostic_text}；详见统计提示")
+                self._fill_table_hint(self.tbl_hot_pool, f"{source_label}：当前条件无匹配；点击“清空筛选”恢复全部。{diagnostic_text}")
+                self._hp_render_signature = signature
                 return
 
             with preserve_table(self.tbl_hot_pool):
@@ -4129,7 +4165,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     history = hp_state.observation_history.get(st.code, [])
                     historical_only = st.seat == "NONE" and st.evidence.get("historical_observation")
                     if historical_only:
-                        s_disp = "📚 连续观察"
+                        from ats.ui.hot_pool_presenter import presentation
+                        s_disp = "历史·" + presentation(st, history, time.time(), is_replay)["historical_grade"]
                     tracking_reserve = bool(st.evidence.get("tracking_reserve"))
                     if tracking_reserve:
                         s_disp = "🔎 候补持续跟踪"
@@ -4140,7 +4177,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     if not is_replay and not (quote_ts > 0 and abs(time.time() - quote_ts) <= 60):
                         stale_quote = True
                     if stale_quote:
-                        s_disp += "（待更新）"
+                        s_disp += "（留存）"
                     elif replay_retained:
                         s_disp += "（末次有效观察）"
                     nm = self._hp_names.get(st.code) or name_of(st.code)
@@ -4251,13 +4288,21 @@ class FusionLadderDialog(QWidget, WindowMixin):
                             from ats.ui.hot_pool_presenter import finite
                             numeric = finite(value)
                             return f"{numeric / scale:.2f}" if numeric is not None else "未知"
+                        direction = local.get("direction_amount_yuan")
+                        direction_text = amount_text(direction, 1e4)
+                        if direction is None and local.get("estimated_direction_amount_yuan") is not None:
+                            direction_text = "估" + amount_text(local["estimated_direction_amount_yuan"], 1e4)
                         vals += [info["label"], amount_text(info["last_price"], 1), info["observed_date"],
-                                 amount_text(local.get("direction_amount_yuan"), 1e4),
+                                 direction_text,
                                  "有效" if external.get("funds_status") == "valid" else "未知/过期",
                                  amount_text(external.get("float_cap_yuan"), 1e8),
                                  amount_text(external.get("liquidity_amount_yuan"), 1e8)]
+                        if self.tbl_hot_pool.columnCount() > 25:
+                            vals += [info["sequence_compact"] or "无历史强度", f"{info['delta']:+.2f}" if info["delta"] is not None else "--",
+                                     time.strftime("%m-%d %H:%M", time.localtime(info["changed_ts"])) if info["changed_ts"] else "--", info["historical_grade"]]
                     retained = st.evidence.get("retained_quote") or {}
-                    if stale_quote and retained.get("percent") is not None:
+                    retained_matches_price = retained.get("price") == info["last_price"]
+                    if stale_quote and retained.get("percent") is not None and retained_matches_price:
                         vals[8] = f"留存{retained['percent']:+.2f}%"
                     if stale_quote and history and self.tbl_hot_pool.columnCount() > 18:
                         past_strength = history[-1].get("strength") or {}
@@ -4270,8 +4315,16 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         vals[11] = "历史承接" if past_strength.get("vwap_supported") else "历史待修复"
                         if info["local"].get("continuous_positive"):
                             vals[11] += "·连续正向"
-                    if historical_only:
+                    if stale_quote:
                         vals[16] = f"{info['drawdown']:.2f}%" if info["drawdown"] is not None else "--"
+                        if info["observed_ts"] and time.strftime("%Y-%m-%d", time.localtime(info["observed_ts"])) == day:
+                            vals[7] = f"留存{info['last_price']:.2f}"
+                        if (retained.get("percent") is None or not retained_matches_price) and st.last_valid_ts > 0 and quote_ts > 0 and time.strftime("%Y-%m-%d", time.localtime(quote_ts)) == day:
+                            vals[8] = f"留存{st.pct:+.2f}%"
+                    if vals[6] == "--":
+                        vals[6] = "无共振基准"
+                    if vals[13] == "--:--:--":
+                        vals[13] = "未提示"
                     for col_idx, val in enumerate(vals):
                         item = self.tbl_hot_pool.item(row_idx, col_idx)
                         if item is None:
@@ -4283,9 +4336,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         item.setToolTip("")
                         item.setData(Qt.ItemDataRole.UserRole + 101, None)
                         item.setForeground(QColor("#c8ced9"))
-                        if col_idx in (5, 18, 19, 20) and hasattr(item, "set_raw_value"):
-                            raw = {5: info["score"], 18: info["priority"], 19: info["last_price"], 20: info["observed_ts"]}[col_idx]
-                            if col_idx == 20 and raw is not None:
+                        if col_idx in (5, 7, 18, 19, 20, 26, 27) and hasattr(item, "set_raw_value"):
+                            raw = {5: info["score"], 7: info["last_price"], 18: info["priority"], 19: info["last_price"], 20: info["observed_ts"], 26: info["delta"], 27: info["changed_ts"]}[col_idx]
+                            if col_idx in (20,27) and raw is not None:
                                 raw /= 60  # 复用通用排序器的数值范围，保留分钟时间顺序。
                             item.set_raw_value(raw)
                         if col_idx == 14:
@@ -4414,6 +4467,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 finally:
                     if acquired:
                         state._state_lock.release()
+                from ats.ui.hot_pool_enrichment import LegacyEnricher
+                if not hasattr(self, "_hp_legacy_enricher"):
+                    self._hp_legacy_enricher = LegacyEnricher()
+                snapshot = self._hp_legacy_enricher.enrich(snapshot, time.time())
                 if day == today_str() and not FusionLadderDialog._is_trading_window(self):
                     from ats.ui.hot_pool_retained import load_retained, overlay
                     snapshot = overlay(snapshot, load_retained(day, time.time(), force=bool(request_id and force)))
@@ -5794,6 +5851,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
     def _fill_table_hint(self, tbl: QTableWidget, text: str) -> None:
         """空表占位：写清"为什么没有数据"，不留白板。"""
+        if tbl is getattr(self, "tbl_hot_pool", None):
+            self._hp_render_signature = None
         tbl.clearSpans()
         tbl.setRowCount(0)
         tbl.insertRow(0)
