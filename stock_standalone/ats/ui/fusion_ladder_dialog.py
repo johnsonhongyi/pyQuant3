@@ -2525,6 +2525,20 @@ class FusionLadderDialog(QWidget, WindowMixin):
         tbl = item.tableWidget()
         if not tbl:
             return
+        if tbl is getattr(self, "tbl_hot_pool", None) and item.column() == 14:
+            payload = item.data(Qt.ItemDataRole.UserRole + 101)
+            if payload:
+                from ats.ui.hot_pool_presenter import details
+                stock, history, info = payload
+                dialog = QDialog(self)
+                dialog.setWindowTitle(f"{stock.code} 连续观察详情")
+                dialog.resize(560, 640)
+                layout = QVBoxLayout(dialog)
+                browser = QTextBrowser(dialog)
+                browser.setHtml(details(stock, history, info, all_history=True))
+                layout.addWidget(browser)
+                dialog.exec()
+                return
         code, name = self._get_row_code_name(tbl, item.row())
         if code:
             self.open_sbc_chart(code, name)
@@ -4221,28 +4235,17 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     vals[15] = sum(r.get("supported_bars", 0) for r in history)
                     vals[17] = "历史结构待今日确认" if stale_quote else "今日结构待确认"
 
-                quote_time = _fmt_hms(st.evidence.get("last_quote_ts", 0))
-                history_text = "\n".join(
-                    f"{r['trade_date']} {r.get('stage', '信号留存')} "
-                    f"强度{r.get('score', '--')} / 峰值{r.get('peak_score', '--')} "
-                    f"承接{r.get('supported_bars', 0)}根 / 来源{r.get('source', 'unknown')}"
-                    + (" / 阶段:" + "→".join(c['stage'] for c in r.get('changes', [])) if r.get('changes') else "")
-                    + (" / 梯度信号:" + ",".join(r['signals']) if r.get('signals') else "")
-                    for r in history[-5:])
+                from ats.ui.hot_pool_presenter import details, presentation
+                info = presentation(st, history, time.time(), replay=is_replay)
+                info["fresh"] = not stale_quote
+                if replay_retained:
+                    info["status_label"] = "回放留存（末次有效观察）"
+                source_tip = details(st, history, info)
                 for col_idx, val in enumerate(vals):
                     item = FusionSortItem(str(val))
-                    item.setToolTip(f"{source_label} | {stage_name or '原有观察路径'}\n"
-                                    f"结构分: {strength.get('score', '--')} | 证据: {strength.get('reason', '--')}\n"
-                                    f"末次有效报价: {quote_time} | 状态: {'回放留存' if replay_retained else 'stale' if stale_quote else quote_status or '未知'}")
-                    if history_text:
-                        item.setToolTip(item.toolTip() + "\n连续强弱轨迹（历史不等于今日实时资格）:\n" + history_text)
-                    cost_bias = (st.price / st.ref_10v - 1) * 100 if st.ref_10v > 0 and not stale_quote else None
-                    bias_text = f"{cost_bias:+.2f}%" if cost_bias is not None else "待有效报价"
-                    item.setToolTip(item.toolTip() + f"\n位置：距核验10V {bias_text}；分时VWAP偏离 {strength.get('vwap_bias_pct', '--')}%"
-                                    "\n承接为量价代理，不能确认真实资金净流入；催化事件与流通盘数据尚未接入筛选。")
-                    item.setToolTip(item.toolTip() + f"\n历史同钟量能（辅助证据）: {strength.get('history_volume_ratio', '--')}")
-                    if tracking_reserve:
-                        item.setToolTip(item.toolTip() + "\n容量候补继续更新有效报价；不占主榜席位，非破位淘汰。")
+                    if col_idx == 14:
+                        item.setToolTip(source_tip)
+                        item.setData(Qt.ItemDataRole.UserRole + 101, (st, history, info))
                     if col_idx == 0:
                         if tracking_reserve:
                             item.setForeground(QColor("#69bfff"))
@@ -4328,13 +4331,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
                        request_generation=request_generation, manual_started=manual_started)
         current = getattr(self, "_hot_pool_poll_thread", None)
         if current is not None and current.is_alive():
+            if request_id is None and not force:
+                return  # 自动轮询不排队，不将同一在途读取循环刷入主日志。
             pending = getattr(self, "_hot_pool_poll_pending", None)
             preserve_manual = (pending is not None and pending.get("request_id") is not None
                                and self._hot_pool_request_is_current(pending)
                                and request_id is None)
             if not preserve_manual:
                 self._hot_pool_poll_pending = request
-            _hot_pool_log(logging.INFO, "[HotPoolPoll] request=%s day=%s pending merged=%s force=%s",
+            _hot_pool_log(logging.INFO if request_id is not None else logging.DEBUG, "[HotPoolPoll] request=%s day=%s pending merged=%s force=%s",
                         request_id or "auto", day, not preserve_manual, bool(force))
             return
         if current is not None:
@@ -4348,7 +4353,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 shadow = FusionShadow.get_active_instance()
                 state = getattr(shadow, "hot_pool", None)
                 same_process = state is not None and state.current_trade_date == day
-                snapshot = HotPoolState.from_dict(state.to_dict()) if same_process else load_hot_pool_state(day, log_dir)
+                acquired = same_process and state._state_lock.acquire(timeout=0.2)
+                try:
+                    snapshot = HotPoolState.from_dict(state.to_dict()) if acquired else load_hot_pool_state(day, log_dir)
+                    same_process = bool(acquired)
+                finally:
+                    if acquired:
+                        state._state_lock.release()
                 result["snapshot"] = (day, log_dir, snapshot, same_process)
                 result["source"] = "same_process" if same_process else "snapshot_file"
             except Exception as exc:
@@ -4701,6 +4712,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
     def _refresh_hot_pool_if_visible(self) -> None:
         """后台轻量轮询独立于窗口与页签；只有渲染受可见状态约束。"""
+        trading = FusionLadderDialog._is_trading_window(self)
+        interval = 5000 if trading else 60000
+        timer = getattr(self, "_hot_pool_timer", None)
+        if timer is not None and timer.interval() != interval:
+            timer.setInterval(interval)
+        now = time.monotonic()
+        if now - getattr(self, "_hot_pool_last_auto_poll", -1e9) < interval / 1000:
+            return
+        self._hot_pool_last_auto_poll = now
         self._start_hot_pool_poll(today_str())
         selected_day = self.cmb_day.currentText().strip()
         if self.tabs.currentIndex() == 1 and selected_day != today_str() and self.isVisible():
@@ -4713,6 +4733,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
             return
         idx = self.tabs.currentIndex()
         if idx == 1:
+            interval = 5 if self._is_trading_window() else 60
+            now = time.monotonic()
+            if now - getattr(self, "_hot_pool_last_auto_render", -1e9) < interval:
+                return
+            self._hot_pool_last_auto_render = now
             self.refresh_hot_pool()
             return
         if idx not in (0, 4):

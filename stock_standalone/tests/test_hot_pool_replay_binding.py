@@ -114,6 +114,12 @@ def test_continuous_history_is_visible_without_fabricating_realtime_price(dialog
     assert dialog.tbl_hot_pool.item(0, 8).text() == "--"
     assert "历史11-06" in dialog.tbl_hot_pool.item(0, 12).text()
     assert "连续强弱轨迹" in dialog.tbl_hot_pool.item(0, 14).toolTip()
+    assert 'width="420"' in dialog.tbl_hot_pool.item(0, 14).toolTip()
+    assert "85.00" in dialog.tbl_hot_pool.item(0, 14).toolTip()
+    assert all(not dialog.tbl_hot_pool.item(0, col).toolTip()
+               for col in range(18) if col != 14)
+    assert dialog.tbl_hot_pool.item(0, 14).data(ui.Qt.ItemDataRole.UserRole + 101)
+
 
 
 def test_stopped_live_writer_cannot_leave_prices_or_counts_visually_fresh(dialog):
@@ -167,7 +173,7 @@ def test_replay_retains_last_valid_price_with_explicit_label(dialog):
     ui.FusionLadderDialog.refresh_hot_pool(dialog)
     assert "末次有效观察" in dialog.tbl_hot_pool.item(0, 0).text()
     assert dialog.tbl_hot_pool.item(0, 7).text() == "4.19"
-    assert "回放留存" in dialog.tbl_hot_pool.item(0, 7).toolTip()
+    assert "回放留存" in dialog.tbl_hot_pool.item(0, 14).toolTip()
     dialog._consume_hot_pool_alerts.assert_not_called()
 
 
@@ -368,7 +374,7 @@ def test_manual_poll_pending_merge_preserves_latest_live_request(dialog, caplog)
         ui.FusionLadderDialog._start_hot_pool_poll(dialog, DAY)
 
     assert dialog._hot_pool_poll_pending["request_id"] == 7
-    assert "pending merged=False" in caplog.text
+    assert "HotPoolPoll" not in caplog.text
 
 
 def test_repeated_manual_clicks_coalesce_to_latest_request(dialog):
