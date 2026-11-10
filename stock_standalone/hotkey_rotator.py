@@ -635,7 +635,29 @@ class HotkeyRotatorApp(QtCore.QObject):
         self.hotkey_listener.start()
         
         QTimer.singleShot(500, self.update_fallback_status)
-        
+
+        # 🛡️ [ParentProcessWatchdog] 监控父进程存活，父进程死亡时自动退出子进程，防止孤儿残留
+        self._parent_pid = os.getppid()
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setInterval(2000)
+        self._watchdog_timer.timeout.connect(self._check_parent_alive)
+        self._watchdog_timer.start()
+
+    def _check_parent_alive(self):
+        try:
+            from sys_utils import is_process_alive
+            if self._parent_pid and self._parent_pid > 1 and not is_process_alive(self._parent_pid):
+                logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={self._parent_pid}) 已退出，HotkeyRotatorApp 自动关闭退出...")
+                if hasattr(self, 'hotkey_listener'):
+                    self.hotkey_listener.stop_event.set()
+                if hasattr(self, 'sync_server'):
+                    self.sync_server.stop()
+                app = QApplication.instance()
+                if app:
+                    app.quit()
+        except Exception:
+            pass
+
     def update_fallback_status(self):
         self.fallback_active = self.hotkey_listener.fallback_active
 

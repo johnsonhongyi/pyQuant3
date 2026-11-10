@@ -1690,6 +1690,35 @@ def start_stock_name_server():
     t.start()
 
 
+def is_process_alive(pid: int) -> bool:
+    """检查指定 PID 的进程是否存活且不是僵尸进程 (跨平台/Windows 原生双重校验)"""
+    if pid is None or pid <= 0:
+        return False
+    try:
+        import psutil
+        if not psutil.pid_exists(pid):
+            return False
+        p = psutil.Process(pid)
+        return p.is_running() and p.status() != psutil.STATUS_ZOMBIE
+    except Exception:
+        pass
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            if not handle:
+                return False
+            WAIT_TIMEOUT = 258
+            ret = kernel32.WaitForSingleObject(handle, 0)
+            kernel32.CloseHandle(handle)
+            return ret == WAIT_TIMEOUT
+        except Exception:
+            pass
+    return False
+
+
 
 
 

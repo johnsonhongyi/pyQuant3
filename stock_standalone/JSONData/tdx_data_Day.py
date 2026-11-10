@@ -5182,48 +5182,71 @@ def getSinaAlldf(market='kcb', vol=ct.json_countVol, vtype=ct.json_countType, fi
 
     if not market_all and market != 'index':
         dm = sina_data.Sina().get_stock_list_data(codelist)
+        if (dm is None or dm.empty or 'close' not in dm.columns) and isinstance(df, pd.DataFrame) and not df.empty and 'close' in df.columns:
+            log.warning("get_stock_list_data returned empty or invalid, fallback to get_sina_Market_json baseline (rows=%d)" % len(df))
+            dm = df
     else:
         dm = df
 
-    # if cct.get_work_time() or (cct.get_now_time_int() > 915) :
-    # dm['percent'] = map(lambda x, y: round((x - y) / y * 100, 2), dm.close.values, dm.llastp.values)
-    dm['percent'] = ((dm['close'] - dm['llastp']) / dm['llastp'] * 100).round(2)
-    log.debug("dm percent:%s" % (dm[:1]))
-    # dm['volume'] = map(lambda x: round(x / 100, 1), dm.volume.values)
-    # dm['trade'] = dm['close'] if dm['b1'] ==0 else dm['b1']
-    
-    dm['trade'] = np.where(dm['now'] > 0, dm['now'], dm['b1'])
+    if dm is None or not isinstance(dm, pd.DataFrame) or dm.empty:
+        log.error("getSinaAlldf: neither sina network nor fallback df available")
+        empty_res = pd.DataFrame()
+        empty_res.attrs['__error__'] = {
+            "code": "SINA_MARKET_EMPTY",
+            "exc_type": "KeyError",
+            "exc_msg": "Both Sina quote list and fallback df are empty",
+        }
+        return empty_res
 
+    # 确保关键列存在，防止 KeyError 异常
+    if 'close' not in dm.columns:
+        if 'trade' in dm.columns:
+            dm['close'] = dm['trade']
+        elif 'now' in dm.columns:
+            dm['close'] = dm['now']
+        else:
+            log.error("dm lacks close/trade/now column: %s", dm.columns.tolist()[:10])
+            empty_res = pd.DataFrame()
+            empty_res.attrs['__error__'] = {
+                "code": "SINA_DATA_CORRUPT",
+                "exc_type": "KeyError",
+                "exc_msg": "Column 'close' not found in Sina quote dataframe",
+            }
+            return empty_res
+
+    if 'llastp' not in dm.columns:
+        dm['llastp'] = dm['close']
+
+    valid_llastp = np.where(dm['llastp'] > 0, dm['llastp'], np.nan)
+    dm['percent'] = ((dm['close'] - dm['llastp']) / valid_llastp * 100).round(2)
+    dm['percent'] = dm['percent'].fillna(0.0)
+    log.debug("dm percent:%s" % (dm[:1]))
+
+    now_val = dm['now'] if 'now' in dm.columns else dm['close']
+    b1_val = dm['b1'] if 'b1' in dm.columns else dm['close']
+    dm['trade'] = np.where(now_val > 0, now_val, b1_val)
     dm['buy'] = dm['trade']
-    
-    # stop_code = dm[~((dm.b1 > 0) | (dm.a1 > 0) | (dm.buy >0) | (dm.sell >0))].loc[:,['name']].T
+
+    if 'volume' not in dm.columns:
+        dm['volume'] = 0
 
     if market != 'index':
         now_time_int = cct.get_now_time_int()
         if now_time_int > 920 and now_time_int < 926:
-            # print dm[dm.code=='000001'].b1
-            # print dm[dm.code=='000001'].a1
-            # print dm[dm.code=='000001'].a1_v
-            # print dm[dm.code=='000001'].b1_v
-            dm['volume'] = dm['b1_v'].values + dm['b2_v'].values
-            # dm = dm[(dm.b1 > 0) | (dm.a1 > 0)]
-            dm[((dm.b1 > 0) | (dm.a1 > 0) | (dm.buy >0) | (dm.sell >0))]
-            dm['b1_v'] = ((dm['b1_v'] + dm['b2_v']) / 1000000.0).round(1) + 0.01
-
-        elif 926 < now_time_int < 1502 :
-            # dm = dm[dm.open > 0]
-            # dm = dm[(dm.b1 > 0) | (dm.a1 > 0)]
-            dm[((dm.b1 > 0) | (dm.a1 > 0) | (dm.buy >0) | (dm.sell >0))]
-            dm['b1_v'] = (dm['b1_v'] / dm['volume'] * 100).round(1)
-
-            # dm['b1_v'] = map(lambda x, y: round(x / y * 100, 1), dm['b1_v'], dm['volume'])
-
+            if 'b1_v' in dm.columns and 'b2_v' in dm.columns:
+                dm['volume'] = dm['b1_v'].values + dm['b2_v'].values
+                dm['b1_v'] = ((dm['b1_v'] + dm['b2_v']) / 1000000.0).round(1) + 0.01
+        elif 926 < now_time_int < 1502:
+            if 'b1_v' in dm.columns and 'volume' in dm.columns:
+                valid_vol = np.where(dm['volume'] > 0, dm['volume'], np.nan)
+                dm['b1_v'] = (dm['b1_v'] / valid_vol * 100).round(1)
+                dm['b1_v'] = dm['b1_v'].fillna(0.0)
         else:
-            # dm = dm[(dm.buy > 0) | (dm.b1 > 0) | (dm.a1 > 0)]
-            dm['b1_v'] = (dm['b1_v'] / dm['volume'] * 100).round(1)
+            if 'b1_v' in dm.columns and 'volume' in dm.columns:
+                valid_vol = np.where(dm['volume'] > 0, dm['volume'], np.nan)
+                dm['b1_v'] = (dm['b1_v'] / valid_vol * 100).round(1)
+                dm['b1_v'] = dm['b1_v'].fillna(0.0)
 
-    # print 'ratio' in dm.columns
-    # print time.time()-time_s
     dm['nvol'] = dm['volume']
 
     if (cct.get_now_time_int() < 830 or cct.get_now_time_int() > 932) and market not in ['sh', 'sz', 'cyb']:

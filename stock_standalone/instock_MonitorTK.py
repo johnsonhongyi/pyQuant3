@@ -564,8 +564,16 @@ def emergency_cleanup_subprocesses():
     time.sleep(0.3)
     print("✅ [Emergency] 子进程紧急回收完成。")
 
+import atexit
+atexit.register(emergency_cleanup_subprocesses)
+
 
 class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
+    def report_callback_exception(self, exc, val, tb):
+        """接管 Tkinter 内部回调异常，防止静默抛出或主窗口事件循环错乱"""
+        err_msg = "".join(traceback.format_exception(exc, val, tb))
+        logger.error(f"❌ [Tkinter-Callback-Exception] 回调未捕获异常:\n{err_msg}")
+
     def __init__(self):
         global _global_app_instance
         _global_app_instance = self
@@ -26517,3 +26525,7 @@ if __name__ == "__main__":
                 else:
                     app.ask_exit()
                     _exit_ctrl_c_count = 0
+            except Exception as e_main:
+                logger.critical(f"❌ [MainLoop-Fatal] 主事件循环异常退出: {e_main}\n{traceback.format_exc()}")
+                emergency_cleanup_subprocesses()
+                break

@@ -4,3 +4,4 @@
 !test_hot_pool_audit.py
 !test_hot_pool_rank_quality.py
 !test_hot_pool_quote_contract.py
+!test_sina_alldf_and_orphan_guard.py

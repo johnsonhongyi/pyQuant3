@@ -3394,8 +3394,13 @@ def fetch_and_process(
     last_market_source_audit = None
     last_market_source_audit_at = 0.0
     last_queue_backpressure_log = 0.0
+    parent_pid = os.getppid()
+    from sys_utils import is_process_alive
     while True:
         loop_counter += 1
+        if parent_pid and parent_pid > 1 and not is_process_alive(parent_pid):
+            logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={parent_pid}) 已退出，子进程 fetch_and_process 优雅终止。")
+            break
         try:
             time_s = time.time()
             now_int = cct.get_now_time_int()
@@ -4006,6 +4011,9 @@ def fetch_and_process(
 
                 if any(cond() for cond in stop_conditions):
                     break
+                if parent_pid and parent_pid > 1 and not is_process_alive(parent_pid):
+                    logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={parent_pid}) 已在休眠期间退出，子进程立即终止。")
+                    return df_all
                 time.sleep(sleep_step)
                 sleep_elapsed += sleep_step
                 # 每 heartbeat_interval 秒输出一次心跳

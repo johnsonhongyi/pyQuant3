@@ -7,6 +7,30 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-10 14:50 【修复新浪网络失败KeyError close崩溃闪退与子进程孤儿看护守护闭环】(`JSONData/tdx_data_Day.py`, `data_utils.py`, `hotkey_rotator.py`, `sys_utils.py`, `instock_MonitorTK.py`, `tests/test_sina_alldf_and_orphan_guard.py`)
+- [x] **【KeyError close 导致数据轮询中断根治】**：
+  - 根因：新浪行情 3 次重试失败返回空 DataFrame 时，`tdx_data_Day.py:5190` 未做存在性防御硬取 `dm['close']` 抛出 `KeyError: 'close'`；
+  - 修复：优先自动优雅回退到基线行情 `df`（`rl.get_sina_Market_json`）；若极端情况下无基线，返回符合规约的带 `__error__` 的 DataFrame，补齐 `close`/`trade`/`llastp`/`now`/`b1`/`volume` 等关键列安全容错；
+- [x] **【子进程孤儿常驻后台占用内存根治】**：
+  - 根因：`fetch_and_process` 与 `hotkey_rotator` 作为非 daemon 子进程派生，缺乏对父进程生命周期的看护，父进程闪退后子进程沦为孤儿在后台持续死循环与占用数百 MB 内存；
+  - 修复：在 `sys_utils.py` 实现 `is_process_alive(pid)`（psutil + Win32 API 双校验）；在 `data_utils.py` 主循环与休眠等待中增加父进程存活看护，1 秒内自动响应父进程死亡并自愈退出；在 `hotkey_rotator.py` 增加 `QTimer` 父进程存活看护；
+- [x] **【TK 主窗口异常兜底与退出清理增强】**：
+  - `instock_MonitorTK.py` 注册 `atexit.register(emergency_cleanup_subprocesses)`，接管 `report_callback_exception` 追踪回调异常，并在 `app.mainloop()` 崩溃时紧急回收所有子进程；
+- [x] **【单元测试全部 PASS】**：
+  - 新增 `tests/test_sina_alldf_and_orphan_guard.py`，3 项测试全部通过（100% OK）。
+
+## 2026-11-10 12:50 【TK与ATS退出卡进程及SBC_drain_failed根因彻底查明与状态暂存】(`run_sbc.py`, `ats/ui/sbc_launcher.py`, `ats/ui/main_window.py`, `global_favorites.py`, `instock_MonitorTK.py`, `docs/tasks/2026-11-10_1250_TK与ATS退出卡进程及SBC_drain_failed根因分析与暂存.md`)
+- [ ] **【TK退出卡进程与残留22线程彻底定位】**：
+  - `FavoriteStoreWriter_0` 根因：`global_favorites._favorite_write_executor` 永不 shutdown；
+  - 残留 22 守护线程根因：`wait_all_threads` 粗暴跳过所有 daemon 线程，未做协作式通知与等待，后台系统调用导致 `ExitProcess` 死锁卡进程；
+  - PyInstaller `Failed to remove temporary directory` 根因：22 个未停守护线程与子进程仍持有 `_MEI...` 临时目录中 DLL 句柄；
+- [ ] **【ATS退出SBC全部关闭仍报drain failed彻底定位】**：
+  - `run_sbc.py:204` 根因：窗口全关时 `len(active_list) == 0`，集中退出请求被误判为 `return False`，拒绝写入 `ATS_SBC_SAVED_PATH` 且以状态码 1 退出；
+  - `ats/ui/sbc_launcher.py:628` 根因：父进程因子进程未写 receipt 判为非安全退出，向 `_close_failures` 追加失败；
+  - `ats/ui/main_window.py:7755` 根因：`wait_for_child_cleanup` 只要 `failures` 有残留就返回 False，导致 `ShutdownDrain` 将其包装为 `subprocess cleanup: drain failed`，并执行 `event.ignore()` 强制拦截 ATS 退出；
+- [ ] **【状态已完整归档暂存】**：
+  - 详见 `docs/tasks/2026-11-10_1250_TK与ATS退出卡进程及SBC_drain_failed根因分析与暂存.md`，待电脑重启后立即执行代码修复与回归验证。
+
 ## 2026-11-08 10:05 【根除全代码库非法语法***REMOVED***导致Nuitka与PyInstaller打包编译崩溃及丢失模块连环Bug】(`tdx_utils.py`, `tk_gui_modules/qt_table_utils.py`, `ats/strategy/...`, `sys_performance_analyzer.py` 等 12 个核心文件)
 - [x] **【连环事故根因彻底定位】**：
   - **SyntaxError: invalid syntax 根因**：`tdx_utils.py` (L204)、`tk_gui_modules/qt_table_utils.py` (L444) 以及 `ats/strategy` 等 12 个核心文件中，标题装饰线被写入了裸 `***REMOVED***`。在 Python 语法中，连续三个 `*` 运算符后接未定义标识符直接触发语法解析器 `SyntaxError: invalid syntax` 致命崩溃；
