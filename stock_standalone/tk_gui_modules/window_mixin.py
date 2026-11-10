@@ -762,10 +762,10 @@ class WindowMixin:
                     data = json.load(f)
                 if window_name in data:
                     pos = data[window_name]
-                    width = int(pos.get("width", default_width) * scale)
-                    height = int(pos.get("height", default_height) * scale)
-                    x = int(pos.get("x", 0) * scale)
-                    y = int(pos.get("y", 0) * scale)
+                    width = int(pos.get("width", default_width))
+                    height = int(pos.get("height", default_height))
+                    x = int(pos.get("x", 0))
+                    y = int(pos.get("y", 0))
 
                     x, y = clamp_window_to_screens(x, y, width, height)
                     logger.debug(f"[load_window_position_qt] 加载 {config_file_path} {window_name}: {width}x{height} {x}+{y}")
@@ -837,11 +837,11 @@ class WindowMixin:
             scale = self._get_dpi_scale_factor()
 
             geom = win.geometry()
-            width = max(130, int(geom.width() / scale))
-            height = max(150, int(geom.height() / scale))
+            width = max(130, int(geom.width()))
+            height = max(150, int(geom.height()))
             pos = {
-                "x": int(geom.x() / scale),
-                "y": int(geom.y() / scale),
+                "x": int(geom.x()),
+                "y": int(geom.y()),
                 "width": width,
                 "height": height
             }
@@ -915,11 +915,11 @@ class WindowMixin:
             geom = win.geometry()
             # width = max(130, min(int(geom.width() / scale), 500))
             # height = max(150, min(int(geom.height() / scale), 450))
-            width = int(geom.width() / scale)
-            height = int(geom.height() / scale)
+            width = int(geom.width())
+            height = int(geom.height())
             pos = {
-                "x": int(geom.x() / scale),
-                "y": int(geom.y() / scale),
+                "x": int(geom.x()),
+                "y": int(geom.y()),
                 "width": width,
                 "height": height
             }

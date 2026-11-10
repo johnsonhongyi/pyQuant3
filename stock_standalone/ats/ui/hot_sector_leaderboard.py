@@ -1064,11 +1064,10 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
 
         if restore_state:
             try:
-                scale = self._get_dpi_scale_factor()
-                rx = int(restore_state.get("x", 120) * scale)
-                ry = int(restore_state.get("y", 120) * scale)
-                rw = int(restore_state.get("width", 1080) * scale)
-                rh = int(restore_state.get("height", 560) * scale)
+                rx = int(restore_state.get("x", 120))
+                ry = int(restore_state.get("y", 120))
+                rw = int(restore_state.get("width", 1080))
+                rh = int(restore_state.get("height", 560))
                 from gui_utils import clamp_window_to_screens
                 rx, ry = clamp_window_to_screens(rx, ry, rw, rh)
                 self.normal_geometry = QRect(rx, ry, rw, rh)
@@ -1686,12 +1685,11 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
 
     def _save_window_states(self, is_open=None) -> None:
         try:
-            scale = self._get_dpi_scale_factor()
             geom = self.normal_geometry if (self.is_hidden_state and self.normal_geometry) else self.geometry()
-            width = max(200, int(geom.width() / scale))
-            height = max(100, int(geom.height() / scale))
-            x = int(geom.x() / scale)
-            y = int(geom.y() / scale)
+            width = max(200, int(geom.width()))
+            height = max(100, int(geom.height()))
+            x = int(geom.x())
+            y = int(geom.y())
 
             if is_open is None:
                 is_open = self.isVisible() or getattr(self, 'is_hidden_state', False)

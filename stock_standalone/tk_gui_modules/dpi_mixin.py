@@ -139,8 +139,11 @@ class DPIMixin:
             self.after(1500, self._check_dpi_change)
 
     def _dpi_poll_once(self) -> None:
-        scale = get_window_dpi_scale(self)  # type: ignore
         last = getattr(self, 'last_dpi_scale', 1.0) or 1.0
+        scale = get_window_dpi_scale(self, fallback=None)  # type: ignore
+        if scale is None or not 0.5 <= scale <= 4.0:
+            logger.debug('[DPI] 窗口 DPI 不可用，保留上次有效缩放')
+            return
         try:
             state = self.state()  # type: ignore
         except Exception:
@@ -153,7 +156,13 @@ class DPIMixin:
             logger.info(f"[DPI变化检测] 从 {last:.2f} → {scale:.2f} screen={sig}")
             log_dpi_awareness(" on_change", self)
             base_wh = getattr(self, '_dpi_last_wh', None) or (w, h)
-            self._apply_scale_dpi_change(scale, base_wh)
+            # Windows/Tk may already have resized windows for WM_DPICHANGED.
+            # Never multiply those geometries again during a live transition.
+            self._dpi_preserve_live_geometry = True
+            try:
+                self._apply_scale_dpi_change(scale, base_wh)
+            finally:
+                self._dpi_preserve_live_geometry = False
             self.on_dpi_changed_qt(scale)
             self.last_dpi_scale = scale
             self._dpi_last_wh = None
@@ -311,7 +320,7 @@ class DPIMixin:
                 # 或者窗口显式声明需要未缩放基准几何初始化时才缩放自身几何
                 needs_init = getattr(window, "_needs_dpi_initial_scale", False)
                 should_scale_geom = (applied is not None and abs(ratio - 1.0) >= 0.01) or (old_scale is not None and abs(ratio - 1.0) >= 0.01) or (needs_init and abs(scale_factor - 1.0) >= 0.01)
-                if should_scale_geom:
+                if should_scale_geom and not getattr(self, '_dpi_preserve_live_geometry', False):
                     geom_ratio = ratio if (applied is not None or old_scale is not None) else scale_factor
                     window.geometry(f"{max(120, int(w * geom_ratio))}x{max(80, int(h * geom_ratio))}+{x}+{y}")
                 window.update_idletasks()
@@ -369,7 +378,7 @@ class DPIMixin:
                 if self.state() == 'normal':  # type: ignore
                     bw, bh = base_wh or (self.winfo_width(), self.winfo_height())
                     x, y = self.winfo_x(), self.winfo_y()
-                    if abs(ratio - 1.0) >= 0.01:
+                    if abs(ratio - 1.0) >= 0.01 and not getattr(self, '_dpi_preserve_live_geometry', False):
                         self.geometry(f"{int(bw * ratio)}x{int(bh * ratio)}+{x}+{y}")
                     self.update_idletasks()
                     self._clamp_window_to_screen(self)

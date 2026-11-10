@@ -344,7 +344,8 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         self._current_screen = target_screen
 
         # ── 2. 根据目标显示器的 DPI 与分辨率动态自适应尺寸与字号 ──
-        scale = get_screen_dpi_scale(target_screen)
+        # Qt widget geometry and CSS pixels are already device-independent.
+        scale = 1.0
         self._current_scale = scale
 
         line_count = str(message).count('\n') + 1
@@ -409,7 +410,7 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         if not new_screen or new_screen == self._current_screen:
             return
         self._current_screen = new_screen
-        scale = get_screen_dpi_scale(new_screen)
+        scale = 1.0
         if abs(scale - self._current_scale) < 0.05:
             return
         

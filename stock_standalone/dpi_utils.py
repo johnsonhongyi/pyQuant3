@@ -88,25 +88,28 @@ def monitor_rdp_and_scale(win, interval_ms=3000, scale_factor=1.0):
     """[DEPRECATED] 历史遗留 RDP 监控函数，已由 DPIMixin 统一动态接管。"""
     pass
 
-def get_window_dpi_scale(window):
+def get_window_dpi_scale(window, fallback=1.0):
     """获取指定窗口的 DPI 缩放比例"""
     try:
         user32 = ctypes.windll.user32
         hwnd = window.winfo_id()
         # Tk 的 winfo_id 是客户区子窗口，取顶层窗口更准确
         top = user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
-        dpi = user32.GetDpiForWindow(top)
+        try:
+            dpi = user32.GetDpiForWindow(top)
+        except Exception:
+            dpi = 0
         try:
             # 优先取窗口所在显示器的有效 DPI（RDP/多屏切换时更及时）
             mon = user32.MonitorFromWindow(top, 2)  # MONITOR_DEFAULTTONEAREST
             dx, dy = ctypes.c_uint(0), ctypes.c_uint(0)
-            if mon and ctypes.windll.shcore.GetDpiForMonitor(mon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value:
+            if not dpi and mon and ctypes.windll.shcore.GetDpiForMonitor(mon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value:
                 dpi = dx.value
         except Exception:
             pass
-        return (dpi or 96) / 96.0
+        return dpi / 96.0 if dpi else fallback
     except Exception:
-        return 1.0
+        return fallback
 
 def get_current_window_scale(tk_obj):
     """获取当前 Tk 窗口的 DPI 和缩放因子"""
