@@ -1242,10 +1242,13 @@ class FusionShadow:
                 from ats.fusion.hot_pool_history import merge_day
                 paths = sorted(glob.glob(os.path.join(self._log_dir, "hot_pool_????-??-??.json")))
                 paths = [p for p in paths if os.path.basename(p)[9:-5] <= day][-10:]
+                archived_days = []
                 for saved_path in paths:
-                    saved = load_hot_pool_state(os.path.basename(saved_path)[9:-5], self._log_dir)
+                    saved_day = os.path.basename(saved_path)[9:-5]
+                    saved = load_hot_pool_state(saved_day, self._log_dir)
                     if saved is None:
                         continue
+                    archived_days.append(saved_day)
                     for code, rows in saved.observation_history.items():
                         by_day = {r["trade_date"]: r for r in history.get(code, [])}
                         for row in rows:
@@ -1253,6 +1256,7 @@ class FusionShadow:
                                 old = by_day.get(row["trade_date"])
                                 by_day[row["trade_date"]] = merge_day(old, row) if old else row
                         history[code] = sorted(by_day.values(), key=lambda r: r["trade_date"])[-10:]
+                diagnostics["days"] = sorted(set(diagnostics.get("days") or []) | set(archived_days))[-10:]
                 diagnostics["codes"] = len(history)
                 if history and diagnostics["status"] == "unavailable":
                     diagnostics["status"] = "archived_only"

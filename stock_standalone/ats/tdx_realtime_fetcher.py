@@ -425,6 +425,29 @@ def normalize_quote_unit(q: Dict[str, Any]) -> Dict[str, Any]:
     return q
 
 
+class SourceTimedQuote(dict):
+    """保留报价实际取得时点，作为dict子类不增加会泄漏到DataFrame的字段。"""
+
+    def __init__(self, values, source_ts):
+        super().__init__(values)
+        self.source_ts = float(source_ts or 0.0)
+
+
+def _quote_source_ts(quote, fallback_ts):
+    for key in ("quote_ts", "server_ts", "quote_timestamp", "timestamp", "ts"):
+        try:
+            stamp = float(quote.get(key) or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if stamp > 1e14:
+            stamp /= 1e6
+        elif stamp > 1e12:
+            stamp /= 1e3
+        if math.isfinite(stamp) and stamp > 1e9:
+            return stamp
+    return fallback_ts
+
+
 def is_tdx_trading_allowed(now_dt: Optional[datetime] = None) -> Tuple[bool, str, Dict[str, Any]]:
     """
     针对使用 TDX API 方式获取数据的专属交易时间放行策略 (SSOT):
@@ -3612,9 +3635,12 @@ class TDXRealtimeFetcher:
                 t_start = time.time()
                 try:
                     quotes = self.api.get_security_quotes(req_params)
+                    quote_received_ts = time.time()
                     cost_ms = (time.time() - t_start) * 1000.0
                     host_info = f"{self.current_host[0]}" if self.current_host else "TDX"
                     if quotes:
+                        quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)),
+                            _quote_source_ts(q, quote_received_ts)) for q in quotes if isinstance(q, dict)]
                         self._consecutive_empty_batches = 0
                         self._record_request_feedback(cost_ms, is_error=False)
                         returned_codes = set()
@@ -3650,6 +3676,10 @@ class TDXRealtimeFetcher:
                             retry_batch = [(get_market_code(c_m), c_m) for c_m in missing_in_chunk[:12]]
                             try:
                                 retry_quotes = self.api.get_security_quotes(retry_batch) or []
+                                retry_received_ts = time.time()
+                                retry_quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)),
+                                    _quote_source_ts(q, retry_received_ts))
+                                    for q in retry_quotes if isinstance(q, dict)]
                                 for retry_quote in retry_quotes:
                                     retry_quote = normalize_quote_unit(retry_quote)
                                     retry_code = str(retry_quote.get("code", "")).strip().zfill(6)
@@ -5721,6 +5751,7 @@ class TDXRealtimeFetcher:
 
             parsed_items.append({
                 "code": code_str,
+                "quote_ts": getattr(q, "source_ts", None),
                 "name": name_map.get(code_str, q.get("name", code_str)),
                 "sector": sector_map.get(code_str, "重点关注"),
                 "price": price,

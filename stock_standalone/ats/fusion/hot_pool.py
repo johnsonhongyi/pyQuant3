@@ -1588,10 +1588,14 @@ class HotPoolState:
             record_strength(self.observation_history, code, trade_date,
                             st.evidence.get("last_quote_ts", event_ts), st.price, strength, source)
             rows = self.observation_history[code]
+            listed_now = (st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
+                          or st.evidence.get("tracking_reserve")) and self._seat_is_current(st, event_ts)
             rows[-1].update(seat=st.seat, sustained_bars=st.sustained_bars,
                             max_drawdown_pct=st.max_drawdown_pct,
                             first_observed_ts=st.first_observed_ts,
-                            first_observed_ts_today=st.first_observed_ts_today)
+                            first_observed_ts_today=st.first_observed_ts_today,
+                            listed=bool(rows[-1].get("listed") or listed_now or st.first_observed_ts_today),
+                            tracking_reserve=bool(st.evidence.get("tracking_reserve")))
         self.frame_diagnostics.update(candidate_count=len(self.candidates),
             history_codes=len(self.observation_history), history_status=self.history_diagnostics.get("status", "not_loaded"),
             tracking_reserve_count=sum(bool(s.evidence.get("tracking_reserve"))

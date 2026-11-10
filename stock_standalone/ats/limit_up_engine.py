@@ -95,6 +95,71 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def _frame_quote_source_ts(frame: pd.DataFrame) -> float:
+    """仅接受明确的 epoch 行情时间或 ATS 队列接收时间；扫描时刻不冒充行情时刻。"""
+    attrs = getattr(frame, "attrs", {}) or {}
+    for key in ("quote_asof_ts", "server_ts", "quote_timestamp", "timestamp", "ts"):
+        stamp = _safe_float(attrs.get(key), 0.0)
+        if stamp > 1e14:
+            stamp /= 1e6
+        elif stamp > 1e12:
+            stamp /= 1e3
+        if stamp > 1e9:
+            return stamp
+    for key in ("server_ts", "quote_timestamp", "timestamp", "ts"):
+        if key not in frame.columns:
+            continue
+        try:
+            values = pd.to_numeric(frame[key], errors="coerce").dropna()
+            values = values.where(values < 1e14, values / 1e6)
+            values = values.where(values < 1e12, values / 1e3)
+            values = values[(values > 1e9) & (values < time.time() + 300)]
+            if len(frame) and len(values) >= max(1, int(len(frame) * 0.95)):
+                stamp = float(values.min())
+                if stamp > 1e14:
+                    stamp /= 1e6
+                elif stamp > 1e12:
+                    stamp /= 1e3
+                if stamp > 1e9:
+                    return stamp
+        except (TypeError, ValueError, KeyError):
+            continue
+    queued_ns = _safe_float(attrs.get("_ats_queued_ns"), 0.0)
+    if queued_ns > 1e12:
+        age = (time.monotonic_ns() - int(queued_ns)) / 1e9
+        if 0 <= age <= 86400:
+            return time.time() - age
+    return 0.0
+
+
+def _frame_scan_codes(frame: pd.DataFrame) -> Set[str]:
+    values = frame["code"].tolist() if "code" in frame.columns else frame.index.tolist()
+    codes = set()
+    for value in values:
+        raw = str(value).strip().split(".", 1)[0]
+        lower = raw.lower()
+        if lower.startswith(("sh000001", "sz399001", "sz399006")):
+            continue
+        if lower.startswith(("sh", "sz", "bj")):
+            raw = raw[2:]
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if len(digits) == 6:
+            codes.add(digits)
+    return codes
+
+
+def _row_quote_source_ts(row: Dict[str, Any], fallback: float) -> float:
+    for key in ("quote_asof_ts", "server_ts", "quote_timestamp", "timestamp", "ts"):
+        stamp = _safe_float(row.get(key), 0.0)
+        if stamp > 1e14:
+            stamp /= 1e6
+        elif stamp > 1e12:
+            stamp /= 1e3
+        if stamp > 1e9:
+            return stamp
+    return fallback
+
+
 def get_limit_up_ratio_threshold(code: str, name: str = "") -> float:
     """
     获取不同板块个股的理论涨停涨幅阈值 (%):
@@ -320,6 +385,8 @@ class LimitUpEngine:
         # 内存中当前实时计算出的涨停标的列表
         self._current_live_records: List[Dict[str, Any]] = []
         self._last_scan_time: float = 0.0
+        self._last_scan_input_ts: float = 0.0
+        self._current_live_scan_codes: Set[str] = set()
 
         # 确保数据目录存在
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -525,6 +592,8 @@ class LimitUpEngine:
         extra_cols = extra_cols or get_ats_custom_extra_cols()
         records = []
         target_codes_for_l2 = []
+        source_quote_ts = _frame_quote_source_ts(current_df)
+        scan_codes = _frame_scan_codes(current_df)
 
         # 0. 同步全网表微秒级快照
         try:
@@ -564,6 +633,7 @@ class LimitUpEngine:
                     name = c_clean
 
             price_raw = _safe_float(row.get('trade', row.get('close', row.get('price', 0.0))))
+            quote_ts = _row_quote_source_ts(row, source_quote_ts)
             b1_p = _safe_float(row.get('buy', row.get('bid1', row.get('buy1', row.get('b1_p', row.get('b1', 0.0))))))
             a1_p = _safe_float(row.get('sell', row.get('ask1', row.get('sell1', row.get('a1_p', row.get('a1', 0.0))))))
             open_p_raw = _safe_float(row.get('open', 0.0))
@@ -639,6 +709,7 @@ class LimitUpEngine:
 
             records.append({
                 "code": c_clean,
+                "quote_ts": quote_ts or None,
                 "name": name,
                 "price": price,
                 "pct": pct,
@@ -1282,6 +1353,8 @@ class LimitUpEngine:
         with self._cache_lock:
             self._current_live_records = records
             self._last_scan_time = time.time()
+            self._last_scan_input_ts = source_quote_ts
+            self._current_live_scan_codes = scan_codes
 
         return records
 

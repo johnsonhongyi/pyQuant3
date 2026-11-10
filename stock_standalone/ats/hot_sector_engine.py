@@ -107,6 +107,7 @@ class HotSectorEngine:
         self.code_to_sector: Dict[str, str] = {}
         self.tracked_codes: List[str] = []
         self._last_alpha_results: List[Dict[str, Any]] = []
+        self._last_alpha_results_ts: float = 0.0
         self._results_lock = threading.RLock()
         self.worker: Optional['HotSectorAlphaWorker'] = None
 
@@ -342,6 +343,10 @@ class HotSectorEngine:
             top_sector_names, current_df, manual_watchlist
         )
         if not codes:
+            with self._results_lock:
+                self._last_alpha_results = []
+                self.tracked_codes = []
+                self._last_alpha_results_ts = time.time()
             return []
 
         results = self.fetcher.fetch_multi_stock_alpha_quotes(
@@ -355,12 +360,19 @@ class HotSectorEngine:
         with self._results_lock:
             self._last_alpha_results = results
             self.tracked_codes = codes
+            self._last_alpha_results_ts = time.time()
 
         return results
 
     def get_latest_results(self) -> List[Dict[str, Any]]:
         with self._results_lock:
             return list(self._last_alpha_results)
+
+    def get_latest_results_snapshot(self) -> Tuple[List[Dict[str, Any]], float, List[str]]:
+        """返回只读结果、计算时间和实际扫描范围，供跨看板校验行情时效与覆盖范围。"""
+        with self._results_lock:
+            return ([dict(row) for row in self._last_alpha_results], self._last_alpha_results_ts,
+                    list(self.tracked_codes))
 
     def start_polling_worker(
         self,

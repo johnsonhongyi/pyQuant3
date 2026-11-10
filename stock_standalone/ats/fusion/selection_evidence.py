@@ -184,6 +184,7 @@ class SelectionEvidence:
         if status != "valid" or len(samples) < 3:
             sustained = None
         posthoc = [r for r in self.rows.get((code, "posthoc"), []) if r["available_ts"] <= ts]
+        posthoc_record = posthoc[-1] if posthoc else None
         return dict(status=status, funds_status="valid" if status == "valid" and net is not None else "unknown",
             source=row.get("source") if row else None,
             available_ts=row.get("available_ts") if row else None, source_ts=row.get("source_ts") if row else None,
@@ -193,7 +194,8 @@ class SelectionEvidence:
             liquidity_amount_yuan=amount, liquidity_source=amount_source,
             liquid=(amount >= 1e8) if amount is not None else None,
             large_cap_guide=(cap > 1e10) if cap is not None else None,
-            posthoc=(posthoc[-1].get("payload") if posthoc else None),
+            posthoc=(posthoc_record.get("payload") if posthoc_record else None),
+            posthoc_available_ts=(posthoc_record.get("available_ts") if posthoc_record else None),
             capital_definition="供应商主力净流入口径，不代表已识别机构身份")
 
 

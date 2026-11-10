@@ -60,6 +60,7 @@ def test_cross_day_and_restart_preserve_trajectory_without_reusing_today_discove
     state.merge_observation_history(history(TS - 180), DAY, TS)
     state.step_frame(DAY, TS, {"000001": quote(TS)}, lambda *_: DAILY)
     assert state.seats["000001"].seat == "TREND_WATCH"
+    assert state.observation_history["000001"][0]["listed"] is True
     first = state.seats["000001"].first_observed_ts
     state.step_frame("2026-11-10", TS + 86400, {}, lambda *_: DAILY)
     stock = state.seats["000001"]
@@ -334,6 +335,7 @@ def test_background_recovery_can_use_saved_history_without_minute_cache(monkeypa
     assert not thread.is_alive()
     shadow._poll_hot_pool_history(DAY, TS + 181)
     assert shadow.hot_pool.history_diagnostics["status"] == "archived_only"
+    assert shadow.hot_pool.history_diagnostics["days"] == [DAY]
     assert shadow.hot_pool.observation_history == history()
 
 

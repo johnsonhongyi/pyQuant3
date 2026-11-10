@@ -125,7 +125,7 @@ def test_continuous_history_is_visible_without_fabricating_realtime_price(dialog
 
     ui.FusionLadderDialog.refresh_hot_pool(dialog)
 
-    assert "连续观察" in dialog.tbl_hot_pool.item(0, 0).text()
+    assert "历史轨迹" in dialog.tbl_hot_pool.item(0, 0).text()
     assert dialog.tbl_hot_pool.item(0, 5).text() == "历史85.00"
     assert dialog.tbl_hot_pool.item(0, 7).text() == "--"
     assert dialog.tbl_hot_pool.item(0, 8).text() == "--"

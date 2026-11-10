@@ -1,6 +1,8 @@
 """热榜展示：历史/实时分层、确定性优先级及有界详情，不产生交易指令。"""
 from html import escape
+import logging
 import math
+import sys
 import unicodedata
 import time
 
@@ -13,6 +15,8 @@ REASONS = {"no_price_structure": "结构尚未修复", "below_intraday_vwap": "�
            "insufficient_volume_ratio": "短窗量能不足", "missing_volume": "成交量缺失",
            "unverified_10v": "10V尚未核验", "qualified": "结构已确认",
            "retest_observation_only": "回测观察中"}
+
+logger = logging.getLogger(__name__)
 
 
 def finite(value):
@@ -29,7 +33,269 @@ def equity(code):
         ("000", "001", "002", "003", "300", "301", "600", "601", "603", "605", "688", "689", "43", "83", "87", "920"))
 
 
-def presentation(stock, history, now, replay=False):
+def _listed_on_day(row, trade_date):
+    if row.get("listed") is True or row.get("qualified") is True:
+        return True
+    if row.get("seat") in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
+        return True
+    if row.get("tracking_reserve"):
+        return True
+    for key in ("first_observed_ts_today", "first_observed_ts"):
+        stamp = finite(row.get(key))
+        if (stamp is not None and stamp > 0
+                and time.strftime("%Y-%m-%d", time.localtime(stamp)) == trade_date):
+            return True
+    return bool(row.get("signals"))
+
+
+def listing_days(history, session_days, current_day="", current_listed=False, window=10):
+    """统计回看周期内上榜日期数，允许中间缺席；不把未上榜日当成连续性中断。"""
+    rows = {str(row.get("trade_date"))[:10]: row for row in history if row.get("trade_date")}
+    sessions = sorted({str(day)[:10] for day in (session_days or [])
+                       if len(str(day)[:10]) == 10 and (not current_day or str(day)[:10] <= current_day)})
+    period_known = bool(sessions)
+    if not period_known:
+        sessions = sorted(day for day in rows if not current_day or day <= current_day)
+    if current_day and current_listed and current_day not in sessions:
+        sessions.append(current_day)
+    sessions = sorted(set(sessions))[-max(1, int(window)):]
+    if not sessions:
+        return dict(count=None, days=[], window_days=0, period_known=False, status="unknown")
+
+    listed = [day for day in sessions if _listed_on_day(rows.get(day, {}), day)
+              or (day == current_day and current_listed)]
+    return dict(count=len(listed), days=listed, window_days=len(sessions),
+                period_known=period_known, status="available" if period_known else "partial")
+
+
+def _listing_label(summary):
+    count = summary.get("count")
+    if count is None:
+        return "未知"
+    if summary.get("period_known"):
+        return f"{count}/{summary['window_days']}日"
+    return f"{count}日·周期未知"
+
+
+def _same_day_fresh(ts, now, max_age):
+    stamp = finite(ts)
+    if stamp is None or stamp <= 0:
+        return False
+    age = now - stamp
+    return (0 <= age <= max_age
+            and time.strftime("%Y-%m-%d", time.localtime(stamp)) == time.strftime("%Y-%m-%d", time.localtime(now)))
+
+
+def _tdx_quote_session_active():
+    module = sys.modules.get("ats.tdx_realtime_fetcher")
+    check = getattr(module, "is_tdx_trading_allowed", None) if module else None
+    try:
+        return bool(check()[0]) if callable(check) else False
+    except Exception:
+        logger.debug("判断 TDX 行情时段失败", exc_info=True)
+        return False
+
+
+def ats_linkage_snapshot(now, day, replay=False):
+    """只读已经运行的 ATS 缓存，不创建引擎、不发起额外行情请求。"""
+    alpha = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 龙头突击")
+    ladder = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 涨停天梯")
+    if replay or day != time.strftime("%Y-%m-%d", time.localtime(now)):
+        alpha["status"] = ladder["status"] = "historical"
+        return dict(alpha=alpha, ladder=ladder, signature=("historical", day))
+
+    quote_session_active = _tdx_quote_session_active()
+
+    try:
+        module = sys.modules.get("ats.hot_sector_engine")
+        engine_type = getattr(module, "HotSectorEngine", None) if module else None
+        engine = getattr(engine_type, "_instance", None) if engine_type else None
+        if engine is not None:
+            if hasattr(engine, "get_latest_results_snapshot"):
+                snapshot = engine.get_latest_results_snapshot()
+                rows, stamp = snapshot[:2]
+                expected_codes = snapshot[2] if len(snapshot) > 2 else getattr(engine, "tracked_codes", [])
+            else:
+                rows, stamp = engine.get_latest_results(), getattr(engine, "_last_alpha_results_ts", 0.0)
+                expected_codes = getattr(engine, "tracked_codes", [])
+            expected_codes = {str(code).split(".")[0].zfill(6) for code in expected_codes or []}
+            if not expected_codes and rows:
+                expected_codes = {str(row.get("code", "")).split(".")[0].zfill(6) for row in rows}
+            alpha["expected_codes"] = expected_codes
+            alpha["stale_codes"] = set()
+            alpha.update(status=("empty" if not expected_codes else
+                "fresh" if quote_session_active and _same_day_fresh(stamp, now, 120) else "stale"), ts=stamp)
+            for rank, row in enumerate(rows, 1):
+                code = str(row.get("code", "")).split(".")[0].zfill(6)
+                if len(code) != 6 or not code.isdigit():
+                    continue
+                alpha["rows"][code] = row
+                quote_ts = finite(row.get("quote_ts"))
+                if (not quote_session_active or not _same_day_fresh(quote_ts, now, 120)):
+                    alpha["stale_codes"].add(code)
+                alpha["details"][code] = (f"ATS 龙头突击第{rank}位；板块 {escape(str(row.get('sector') or '未知'))}；"
+                    f"买点 {escape(str(row.get('buy_type') or '未知'))}；Alpha {escape(str(row.get('alpha_score', '未知')))}；"
+                    f"行情于 {time.strftime('%H:%M:%S', time.localtime(quote_ts)) if quote_ts else '未知'}；"
+                    f"计算于 {time.strftime('%H:%M:%S', time.localtime(stamp)) if stamp else '未知'}")
+    except Exception:
+        logger.debug("读取 ATS 龙头突击缓存失败", exc_info=True)
+        alpha["status"] = "stale"
+
+    try:
+        module = sys.modules.get("ats.limit_up_engine")
+        engine_type = getattr(module, "LimitUpEngine", None) if module else None
+        engine = getattr(engine_type, "_instance", None) if engine_type else None
+        if engine is not None:
+            with engine._cache_lock:
+                stamp = float(getattr(engine, "_last_scan_time", 0.0) or 0.0)
+                input_ts = float(getattr(engine, "_last_scan_input_ts", 0.0) or 0.0)
+                rows = list(getattr(engine, "_current_live_records", []))
+                scanned_codes = set(getattr(engine, "_current_live_scan_codes", set()))
+            ladder["scanned_codes"] = scanned_codes
+            ladder["stale_codes"] = set()
+            ladder.update(status=("fresh" if quote_session_active and _same_day_fresh(stamp, now, 90)
+                                  and _same_day_fresh(input_ts, now, 90) else "stale"), ts=stamp)
+            for row in rows:
+                code = str(row.get("code", "")).split(".")[0].zfill(6)
+                if len(code) != 6 or not code.isdigit():
+                    continue
+                ladder["rows"][code] = row
+                quote_ts = finite(row.get("quote_ts"))
+                if (not quote_session_active or not _same_day_fresh(quote_ts, now, 90)):
+                    ladder["stale_codes"].add(code)
+                boards = int(finite(row.get("consecutive_boards")) or finite(row.get("max_consecutive")) or 0)
+                state = f"{boards}板" if boards > 1 else ("首板" if row.get("is_limit_up") else "强势观察")
+                ladder["details"][code] = (f"ATS 天梯 {state}；{escape(str(row.get('tier_tag') or '未分级'))}；"
+                    f"动能 {escape(str(row.get('momentum_score', row.get('strong_score', '未知'))))}；"
+                    f"行情于 {time.strftime('%H:%M:%S', time.localtime(quote_ts)) if quote_ts else '未知'}；"
+                    f"扫描于 {time.strftime('%H:%M:%S', time.localtime(stamp)) if stamp else '未知'}")
+    except Exception:
+        logger.debug("读取 ATS 涨停天梯缓存失败", exc_info=True)
+        ladder["status"] = "stale"
+
+    return dict(alpha=alpha, ladder=ladder,
+                signature=(alpha["status"], alpha["ts"], len(alpha["rows"]),
+                           tuple(sorted(alpha.get("expected_codes", set()))),
+                           tuple(sorted(alpha.get("stale_codes", set()))),
+                           ladder["status"], ladder["ts"], len(ladder["rows"]),
+                           tuple(sorted(ladder.get("scanned_codes", set()))),
+                           tuple(sorted(ladder.get("stale_codes", set())))))
+
+
+def linkage_cell(snapshot, kind, code):
+    source = snapshot[kind]
+    clean_code = str(code).zfill(6)
+    row = source["rows"].get(clean_code)
+    if source["status"] == "historical":
+        value = "历史日期未关联"
+    elif source["status"] == "empty":
+        value = "无有效榜单"
+    elif source["status"] != "fresh":
+        value = "未接入" if source["status"] == "unavailable" else "未知/过期"
+    elif kind == "alpha" and clean_code not in source.get("expected_codes", set()):
+        value = "未纳入突击扫描"
+    elif kind == "ladder" and clean_code not in source.get("scanned_codes", set()):
+        value = "未纳入天梯扫描"
+    elif clean_code in source.get("stale_codes", set()):
+        value = "未知/过期"
+    elif row is None:
+        value = "未知/过期" if kind == "alpha" else "未入当日榜"
+    elif kind == "alpha":
+        rank = list(source["rows"]).index(str(code).zfill(6)) + 1
+        buy_type = str(row.get("buy_type") or "突击").replace("\n", " ")[:14]
+        value = f"第{rank}位·{buy_type}"
+    else:
+        boards = int(finite(row.get("consecutive_boards")) or finite(row.get("max_consecutive")) or 0)
+        value = f"{boards}板·封板" if boards > 1 and row.get("is_limit_up") else (
+            "首板·封板" if row.get("is_limit_up") else f"强势·{row.get('tier_tag') or '观察'}")
+    if source["status"] == "historical":
+        detail = f"{source['label']}：当前仅接入当日内存快照；所选历史日期没有对应 ATS 历史档案。"
+    elif source["status"] == "empty":
+        detail = f"{source['label']}：本次没有可比扫描对象，不能据此判断该股未上榜。"
+    elif source["status"] != "fresh":
+        detail = f"{source['label']}：状态未知/过期；扫描时间或行情来源时间未通过新鲜度门禁。"
+    elif kind == "alpha" and clean_code not in source.get("expected_codes", set()):
+        detail = f"{source['label']}：该股不在本次板块/自选扫描范围内。"
+    elif kind == "ladder" and clean_code not in source.get("scanned_codes", set()):
+        detail = f"{source['label']}：该股不在本次全市场行情快照范围内。"
+    elif clean_code in source.get("stale_codes", set()):
+        detail = f"{source['label']}：该股行情时间缺失或已过期，不作上榜/未上榜判断。"
+    elif row is None and kind == "alpha":
+        detail = f"{source['label']}：该股本次应扫描但没有有效报价，状态未知。"
+    else:
+        detail = source["details"].get(clean_code,
+            f"{source['label']}：{value}；仅显示当前 ATS 缓存，不参与梯度席位或排序。")
+    return value, detail
+
+
+def market_route_overview(state, now, names=None, replay=False):
+    """从已确认板块脉冲与新鲜席位汇总主线，明确量价代理和过期状态。"""
+    names = names or {}
+    day = str(getattr(state, "current_trade_date", "") or "")
+    base_ts = float(getattr(state, "last_valid_ts", 0.0) or 0.0) if replay else now
+    pulses = [p for p in getattr(getattr(state, "sector_engine", None), "pulses", {}).values()
+              if p.trade_date == day and p.last_pulse_ts > 0]
+    fresh_pulses = [p for p in pulses if p.is_confirmed and p.freshness == "same_day"
+                    and 0 <= base_ts - p.asof_ts <= 60]
+    fresh_current_seats = []
+    for stock in getattr(state, "seats", {}).values():
+        quote_ts = finite(stock.evidence.get("last_quote_ts") or stock.last_valid_ts)
+        freshness = stock.evidence.get("freshness")
+        if (stock.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH")
+                and quote_ts is not None and 0 <= base_ts - quote_ts <= 60
+                and freshness not in ("stale", "awaiting_quote", "warming_up")):
+            fresh_current_seats.append(stock)
+    fresh_seats = [s for s in fresh_current_seats if s.seat in ("CORE_LEADER", "TREND_WATCH")]
+    fresh_pulses.sort(key=lambda p: (p.active_count, p.sector_alpha_pct, p.coverage_ratio), reverse=True)
+    lines = []
+    for pulse in fresh_pulses[:3]:
+        leaders = []
+        sector_engine = getattr(state, "sector_engine", None)
+        for stock in fresh_seats:
+            stock_sectors = {stock.primary_sector}
+            if sector_engine is not None and hasattr(sector_engine, "get_stock_sectors"):
+                try:
+                    stock_sectors.update(key for key, _kind, _name in sector_engine.get_stock_sectors(stock.code))
+                except Exception:
+                    logger.debug("读取热榜成员板块映射失败: %s", stock.code, exc_info=True)
+            if pulse.sector_key in stock_sectors:
+                leaders.append(stock)
+        leaders.sort(key=lambda s: (s.seat == "CORE_LEADER", s.watch_score), reverse=True)
+        leader_names = ",".join(escape(str(names.get(s.code) or s.code)) for s in leaders[:2]) or "龙头未确认"
+        lines.append(f"{escape(str(pulse.sector_name))} 群起{pulse.active_count}/{pulse.valid_count}"
+                     f" 覆盖{pulse.coverage_ratio:.0%} 超额{pulse.sector_alpha_pct:+.2f}% 龙头:{leader_names}")
+    valid_flow = 0
+    for stock in fresh_current_seats:
+        flow = stock.evidence.get("selection_evidence") or {}
+        flow_ts = finite(flow.get("source_ts"))
+        if (flow.get("status") == "valid" and flow.get("funds_status") == "valid" and flow_ts is not None
+                and 0 <= base_ts - flow_ts <= 300
+                and time.strftime("%Y-%m-%d", time.localtime(flow_ts)) == day):
+            valid_flow += 1
+    if lines:
+        prefix = "回放量价主线" if replay else "量价脉冲主线"
+        text = f"{prefix}（非真实资金净额）: " + " | ".join(lines)
+    else:
+        stale = sorted(pulses, key=lambda p: p.last_pulse_ts, reverse=True)
+        if stale:
+            p = stale[0]
+            ts = time.strftime("%H:%M", time.localtime(p.last_pulse_ts))
+            text = f"量价主线：暂无60秒内有效脉冲；最近 {p.sector_name} {ts}（已过期）"
+        else:
+            text = "量价主线：暂无覆盖率确认的脉冲；不能据此推断无真实资金流入"
+    text += f"  | 新鲜席位真实资金核验 {valid_flow}/{len(fresh_current_seats)}（抽样）"
+    tooltip = (text + "\n板块方向来自同一时窗内新鲜成员报价的群起、覆盖率和相对市场超额，属于量价观察代理。"
+        "真实供应商净流入只按逐股有效状态显示，缺失或过期保持未知；不可从脉冲推断主力身份。")
+    if pulses:
+        tooltip += "\n" + "\n".join(
+            f"{p.sector_name}: {p.state}; {p.active_count}/{p.valid_count}; 覆盖{p.coverage_ratio:.0%}; "
+            f"超额{p.sector_alpha_pct:+.2f}%; 更新{time.strftime('%m-%d %H:%M:%S', time.localtime(p.asof_ts))}; "
+            f"新鲜度={p.freshness}; 来源={p.source}"
+            for p in sorted(pulses, key=lambda p: p.last_pulse_ts, reverse=True)[:8])
+    return text, tooltip
+
+
+def presentation(stock, history, now, replay=False, session_days=None, current_day="", listing_window=10):
     quote_ts = finite(stock.evidence.get("last_quote_ts") or stock.last_valid_ts)
     fresh = replay or (quote_ts is not None and quote_ts > 0 and abs(now - quote_ts) <= 60
                        and stock.evidence.get("freshness") not in ("stale", "awaiting_quote", "warming_up"))
@@ -76,6 +342,10 @@ def presentation(stock, history, now, replay=False):
     changes = latest.get("changes") or []
     changed_ts = finite(changes[-1].get("ts")) if changes else None
     historical_grade = ("趋势增强" if delta is not None and delta > 0 else "趋势回落" if delta is not None and delta < 0 else "趋势延续") if stage == "TREND_HOLD" else STAGES.get(stage, "结构待核")
+    listed_today = fresh and (stock.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH")
+                              or stock.evidence.get("tracking_reserve") is True)
+    listing = listing_days(history, session_days, current_day or stock.trade_date,
+                           current_listed=listed_today, window=listing_window)
     if not fresh:
         if stock.last_valid_ts > 0 and stock.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
             priority, label = 2, {"CORE_LEADER":"R 核心席留存", "TREND_WATCH":"R 趋势席留存", "BOTTOM_WATCH":"R 底部席留存"}[stock.seat]
@@ -89,7 +359,8 @@ def presentation(stock, history, now, replay=False):
         preferred=preferred, priority=priority, label=label, last_price=observed_price,
         observed_ts=observed_ts, observed_date=observed_date, drawdown=drawdown, evidence=evidence, local=local,
         strength=strength, delta=delta, sequence=sequence, sequence_compact=sequence_compact,
-        changed_ts=changed_ts, historical_grade=historical_grade)
+        changed_ts=changed_ts, historical_grade=historical_grade, listing_days=listing,
+        listing_days_label=_listing_label(listing))
 
 
 def matches(info, options, stock, name):
@@ -186,13 +457,16 @@ def details(stock, history, info, all_history=False):
                      ("股本来源日期", (external.get("native_finance") or {}).get("updated_date", "未知"))])
         if external.get("liquidity_asof_ts"):
             rows.append(("实际成交额时点", time.strftime("%m-%d %H:%M", time.localtime(external["liquidity_asof_ts"]))))
-        posthoc = external.get("posthoc") or {}
-        if posthoc:
-            rows.extend([("55188后验题材", posthoc.get("theme_name") or posthoc.get("hot_tag") or "未知"),
-                         ("后验原因", posthoc.get("hot_reason") or posthoc.get("theme_logic") or "未知"),
-                         ("后验边界", "用于事后对照，不能证明信号出现前已有催化或主力流入")])
+    posthoc = external.get("posthoc") or {}
+    if posthoc:
+        available_ts = finite(external.get("posthoc_available_ts"))
+        rows.extend([("55188后验题材", posthoc.get("theme_name") or posthoc.get("hot_tag") or "未知"),
+                     ("后验原因", posthoc.get("hot_reason") or posthoc.get("theme_logic") or "未知"),
+                     ("后验可见", time.strftime("%m-%d %H:%M", time.localtime(available_ts)) if available_ts else "未知"),
+                     ("后验边界", "只用于事后对照，不能证明信号出现前已有催化或主力流入")])
     else:
-        wanted = {"观察层级", "数据时间", "实时状态", "结构强度", "当前证据", "真实资金", "流通市值", "连续成交承接"}
+        wanted = {"观察层级", "数据时间", "实时状态", "结构强度", "当前证据", "真实资金", "流通市值",
+                  "连续成交承接", "55188后验题材", "后验原因", "后验可见", "后验边界"}
         rows = [(key, value) for key, value in rows if key in wanted]
     selected = history if all_history else history[-3:]
     for row in selected:

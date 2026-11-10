@@ -463,6 +463,10 @@ HEADER_TOOLTIPS: Dict[str, str] = {
     "证据数": _tip("🧾 证据数", "盘中累积确认的结构性量价证据笔数。", "证据越多结论越可靠，通常 ≥3 条才算成立。"),
     "证据链": _tip("🧾 证据链", "突破形态、放量特征、板块带头等连续判断的证据明细。", "可逐条回溯，用于复盘为什么给/不给这个级别。"),
     "之后MFE%": _tip("🚀 入局后 MFE%", "入局后全天达到的最高浮动收益。", "≥5% 说明入局点选得好；接近 0 说明入局即高点。"),
+    "近10日上榜": _tip("📅 近10日上榜天数", "统计最近可用交易日内进入过梯度热榜的日期数，允许中间缺席后再次上榜。", "日期来自逐日热榜留痕、当日席位、结构合格或有效梯度事件；悬浮可查看命中日期和档案范围。"),
+    "龙头突击联动": _tip("🚀 ATS 龙头突击联动", "匹配已运行龙头突击榜的最近内存结果。", "报价时段、计算时间和逐股行情时间均有效时才显示名次；未纳入扫描、缺报价、过期与历史日期分别标记。"),
+    "涨停天梯联动": _tip("👑 ATS 涨停天梯联动", "匹配已运行涨停天梯的最近内存扫描。", "仅在行情时段内且扫描时间、输入帧时间和逐股行情时间均有效时展示；未纳入、过期与历史日期分开标记。"),
+    "55188后验题材": _tip("🧭 55188 后验题材", "展示本地55188快照中已记录的题材标签和可见时间。", "仅用于事后对照，不作为盘中催化、梯度准入或真实资金净流入证据。"),
 }
 
 
@@ -1122,6 +1126,7 @@ _HOT_POOL_HEADERS = [
     "首次提示", "入池来源", "持续根数", "分时观测回撤%", "状态/退榜原因",
     "优先级", "末次有效价", "数据更新于", "方向成交额估算(万)", "真实资金核验", "流通市值(亿)", "成交额(亿)",
     "近5次强度(时序)", "较前日Δ", "最近结构变化", "历史结构梯度",
+    "近10日上榜", "龙头突击联动", "涨停天梯联动", "55188后验题材",
 ]
 
 # 各表默认列宽（仅在从未保存过布局时使用；用户调整后由 ATS 表头持久化接管）
@@ -1131,7 +1136,7 @@ _DEFAULT_COL_WIDTHS: Dict[str, List[int]] = {
     "tbl_trades": [74, 104, 64, 76, 60, 64, 76, 72, 78, 78, 200],
     "tbl_track": [74, 104, 60, 76, 84, 76, 88, 72, 64, 60, 220, 74, 64, 64],
     "tbl_hot_pool": [112, 74, 94, 88, 110, 76, 76, 74, 74, 78, 100, 110, 100, 80, 100, 64, 74, 120,
-                     130, 90, 122, 132, 100, 112, 112, 250, 78, 130, 110],
+                     130, 90, 122, 132, 100, 112, 112, 250, 78, 130, 110, 112, 145, 135, 170],
 }
 
 
@@ -2171,13 +2176,26 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self.cb_hp_pulse.setMaximumWidth(150)
         install(self, v_hp, load_config_node, save_config_node_async, flow=row_hp)
         row_hp.addWidget(btn_hp_ref)
-        if not load_config_node("fusion_hot_pool_gradient_columns_v2", False):
+        btn_hp_alpha = QPushButton("🚀 龙头突击")
+        btn_hp_alpha.setToolTip("打开 ATS 龙头突击板块跟单榜；行内联动只读其已刷新缓存")
+        btn_hp_alpha.clicked.connect(self._on_click_hot_sector)
+        row_hp.addWidget(btn_hp_alpha)
+        btn_hp_ladder = QPushButton("👑 连板天梯")
+        btn_hp_ladder.setToolTip("打开 ATS 每日涨停与强势股天梯；行内联动只读其已刷新缓存")
+        btn_hp_ladder.clicked.connect(self._on_click_limit_up)
+        row_hp.addWidget(btn_hp_ladder)
+        if not load_config_node("fusion_hot_pool_gradient_columns_v3", False):
             def show_gradient_columns():
                 header = self.tbl_hot_pool.horizontalHeader()
-                for visual, logical in enumerate((18, 1, 2, 0, 5, 26, 25, 7, 20, 28)):
+                for visual, logical in enumerate((18, 1, 2, 0, 4, 29, 30, 31, 32, 5, 7, 20)):
                     header.moveSection(header.visualIndex(logical), visual)
-                save_config_node_async("fusion_hot_pool_gradient_columns_v2", True)
+                save_config_node_async("fusion_hot_pool_gradient_columns_v3", True)
             QTimer.singleShot(0, show_gradient_columns)
+        self.lbl_hp_overview = QLabel("量价主线：等待热榜数据")
+        self.lbl_hp_overview.setStyleSheet("color:#e5c07b; font-weight:bold; margin:2px 4px;")
+        self.lbl_hp_overview.setWordWrap(True)
+        self.lbl_hp_overview.setToolTip("主线来自热榜板块量价脉冲；真实资金净额缺失或过期时保持未知。")
+        v_hp.addWidget(self.lbl_hp_overview)
         v_hp.addWidget(self.lbl_hp_stats)
         v_hp.addWidget(self.tbl_hot_pool, 1)
 
@@ -4025,6 +4043,18 @@ class FusionLadderDialog(QWidget, WindowMixin):
             if hp_state is not None:
                 diagnostic_text += (f" / 历史轨迹{len(hp_state.observation_history)}"
                                     f"（{hp_state.history_diagnostics.get('status', 'not_loaded')}）")
+                old_names = getattr(self, "_hp_names", {})
+                self._hp_names = {code: old_names.get(code) or name_of(code) for code in hp_state.seats}
+                from ats.ui.hot_pool_presenter import market_route_overview
+                route_text, route_tip = market_route_overview(
+                    hp_state, time.time(), self._hp_names, replay=is_replay)
+            else:
+                route_text = "量价主线：未知（尚未读取热榜状态）"
+                route_tip = "状态快照尚未载入；当前没有可核验的板块脉冲或资金证据。"
+            overview_label = getattr(self, "lbl_hp_overview", None)
+            if overview_label is not None:
+                overview_label.setText(route_text)
+                overview_label.setToolTip(route_tip)
             if hp_state is not None and not is_replay and "quote_count" not in diag:
                 diagnostic_text = (f"行情诊断缺失（未知，不代表报价为0） / 候选{len(hp_state.candidates)}"
                                    "；请核对行情写入进程是否已更新并重启")
@@ -4063,9 +4093,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 return
 
             from ats.ui.hot_pool_controls import select_rows, options, preserve_table
-            old_names = getattr(self, "_hp_names", {})
-            self._hp_names = {code: old_names.get(code) or name_of(code) for code in hp_state.seats}
             target_seats, filtered_count = select_rows(self, hp_state, time.time(), is_replay)
+            from ats.ui.hot_pool_presenter import ats_linkage_snapshot
+            linkage = ats_linkage_snapshot(time.time(), day, replay=is_replay)
+            session_days = hp_state.history_diagnostics.get("days") or []
 
             # 统计
             current_rows = [s for s in hp_state.seats.values() if is_replay or (
@@ -4104,12 +4135,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 active_filters.append("搜索")
             if self.cb_hp_pulse.currentData():
                 active_filters.append("板块")
-            self.lbl_hp_stats.setText(f"{source_label} · 当前席位{n_core+n_trend+n_bottom} · 留存席位{retained_seats} · 历史{len(hp_state.observation_history)}"
+            self.lbl_hp_stats.setText(f"{source_label} · 当前席位{n_core+n_trend+n_bottom} · 趋势:{n_trend} · 候补:{n_reserve} · 留存席位{retained_seats} · 历史{len(hp_state.observation_history)}"
                 f" · 筛选{filtered_count}/展示{len(target_seats)} · 数据{updated} · 读取{read_time}"
                 f" · 条件:{'/'.join(active_filters) or '无'}"
                 + (f" · 旧写端已补齐{diag['legacy_enriched']}只" if diag.get("legacy_enriched") else ""))
             FusionLadderDialog._set_status(self, stats, f"热榜 当前{n_core+n_trend+n_bottom} / 展示{len(target_seats)}")
             signature = (day, is_replay, hp_state.last_valid_ts, n_core, n_trend, n_bottom, n_reserve,
+                         route_text, linkage["signature"], tuple(session_days),
                          repr(options(self)), tuple((st.code, st.last_valid_ts, st.watch_score, st.price,
                              (hp_state.observation_history.get(st.code) or [{}])[-1].get("last_ts"),
                              abs(time.time() - float(st.evidence.get("last_quote_ts") or st.last_valid_ts or 0)) <= 60,
@@ -4120,12 +4152,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
                              (st.evidence.get("local_turnover") or {}).get("last_ts"),
                              (st.evidence.get("selection_evidence") or {}).get("liquidity_amount_yuan"),
                              (hp_state.observation_history.get(st.code) or [{}])[-1].get("observed_max_drawdown_pct"),
-                             tuple((r["trade_date"],r.get("score"),r.get("stage")) for r in hp_state.observation_history.get(st.code, [])))
+                             tuple((r["trade_date"],r.get("score"),r.get("stage"),r.get("qualified")) for r in hp_state.observation_history.get(st.code, [])),
+                             repr((st.evidence.get("selection_evidence") or {}).get("posthoc")),
+                             (st.evidence.get("selection_evidence") or {}).get("posthoc_available_ts"))
                              for st in target_seats))
             if signature == getattr(self, "_hp_render_signature", None):
                 return
             if not target_seats:
-                self._fill_table_hint(self.tbl_hot_pool, f"{source_label}：当前条件无匹配；点击“清空筛选”恢复全部。{diagnostic_text}")
+                self._fill_table_hint(self.tbl_hot_pool, f"{source_label}：筛选无在席（当前条件无匹配）；点击“清空筛选”恢复全部。{diagnostic_text}")
                 self._hp_render_signature = signature
                 return
 
@@ -4166,7 +4200,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     historical_only = st.seat == "NONE" and st.evidence.get("historical_observation")
                     if historical_only:
                         from ats.ui.hot_pool_presenter import presentation
-                        s_disp = "历史·" + presentation(st, history, time.time(), is_replay)["historical_grade"]
+                        s_disp = "历史轨迹·" + presentation(st, history, time.time(), is_replay)["historical_grade"]
                     tracking_reserve = bool(st.evidence.get("tracking_reserve"))
                     if tracking_reserve:
                         s_disp = "🔎 候补持续跟踪"
@@ -4177,7 +4211,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     if not is_replay and not (quote_ts > 0 and abs(time.time() - quote_ts) <= 60):
                         stale_quote = True
                     if stale_quote:
-                        s_disp += "（留存）"
+                        s_disp += "（留存·已过期/待更新）"
                     elif replay_retained:
                         s_disp += "（末次有效观察）"
                     nm = self._hp_names.get(st.code) or name_of(st.code)
@@ -4273,8 +4307,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         vals[15] = sum(r.get("supported_bars", 0) for r in history)
                         vals[17] = "历史结构待今日确认" if stale_quote else "今日结构待确认"
 
-                    from ats.ui.hot_pool_presenter import details, presentation
-                    info = presentation(st, history, time.time(), replay=is_replay)
+                    from ats.ui.hot_pool_presenter import details, presentation, linkage_cell, finite
+                    info = presentation(st, history, time.time(), replay=is_replay,
+                        session_days=session_days, current_day=day)
                     info["fresh"] = not stale_quote
                     if stale_quote and history:
                         vals[5] = f"历史{info['score']:.2f}" if info["score"] is not None else "--"
@@ -4300,6 +4335,21 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         if self.tbl_hot_pool.columnCount() > 25:
                             vals += [info["sequence_compact"] or "无历史强度", f"{info['delta']:+.2f}" if info["delta"] is not None else "--",
                                      time.strftime("%m-%d %H:%M", time.localtime(info["changed_ts"])) if info["changed_ts"] else "--", info["historical_grade"]]
+                        if self.tbl_hot_pool.columnCount() > 29:
+                            alpha_value, alpha_tip = linkage_cell(linkage, "alpha", st.code)
+                            ladder_value, ladder_tip = linkage_cell(linkage, "ladder", st.code)
+                            posthoc = external.get("posthoc") or {}
+                            theme = posthoc.get("theme_name") or posthoc.get("hot_tag")
+                            reason = posthoc.get("hot_reason") or posthoc.get("theme_logic")
+                            posthoc_value = ("55188·" + str(theme).replace("\n", " ")[:24]
+                                             if theme else "无可用本地记录")
+                            available_ts = finite(external.get("posthoc_available_ts"))
+                            posthoc_tip = ((f"55188 后验题材：{escape(str(theme or '无题材名'))}；原因：{escape(str(reason or '未记录'))}；"
+                                f"可见时间：{time.strftime('%m-%d %H:%M:%S', time.localtime(available_ts)) if available_ts else '未知'}。"
+                                "仅作事后对照，不表示信号前已有催化或真实资金流入。") if posthoc else
+                                "55188：当前本地证据中无可用匹配；这不表示题材或催化不存在。")
+                            vals += [info["listing_days_label"], alpha_value, ladder_value, posthoc_value][:
+                                max(0, self.tbl_hot_pool.columnCount() - len(vals))]
                     retained = st.evidence.get("retained_quote") or {}
                     retained_matches_price = retained.get("price") == info["last_price"]
                     if stale_quote and retained.get("percent") is not None and retained_matches_price:
@@ -4344,6 +4394,18 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         if col_idx == 14:
                             item.setToolTip(source_tip)
                             item.setData(Qt.ItemDataRole.UserRole + 101, (st, history, info))
+                        elif col_idx == 29:
+                            listed = info["listing_days"]
+                            hit_dates = "、".join(day[5:] for day in listed.get("days", [])) or "无"
+                            period = f"最近{listed.get('window_days', 0)}个可用交易日" if listed.get("period_known") else "可用历史行（交易日范围未知）"
+                            item.setToolTip(f"{period}内上榜 {listed.get('count') if listed.get('count') is not None else '未知'}日；"
+                                f"命中日期：{hit_dates}。日期允许间隔；历史档案不完整时请结合数据状态判断。")
+                        elif col_idx == 30:
+                            item.setToolTip(alpha_tip)
+                        elif col_idx == 31:
+                            item.setToolTip(ladder_tip)
+                        elif col_idx == 32:
+                            item.setToolTip(posthoc_tip)
                         if col_idx == 0:
                             if tracking_reserve:
                                 item.setForeground(QColor("#69bfff"))

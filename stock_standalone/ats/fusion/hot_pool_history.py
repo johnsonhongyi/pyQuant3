@@ -73,6 +73,8 @@ def merge_day(old, new):
     for key in ("first_observed_ts", "first_observed_ts_today", "sustained_bars", "max_drawdown_pct", "seat"):
         if key in new:
             merged[key] = new[key]
+    merged["listed"] = bool(old.get("listed") or new.get("listed"))
+    merged["tracking_reserve"] = bool(old.get("tracking_reserve") or new.get("tracking_reserve"))
     return merged
 
 

@@ -8,7 +8,8 @@ import pytest
 from ats.fusion.local_turnover import advance
 from ats.fusion.selection_evidence import SelectionEvidence, market_records, validate_market_flow, write_snapshot
 from ats.fusion.hot_pool import HotPoolState, StockSeatState
-from ats.ui.hot_pool_presenter import presentation, project
+from ats.ui.hot_pool_presenter import (presentation, project, listing_days,
+                                       linkage_cell, market_route_overview)
 
 
 STAMP = time.mktime(time.strptime("2026-11-09 10:00:00", "%Y-%m-%d %H:%M:%S"))
@@ -407,6 +408,7 @@ def test_55188_cache_is_posthoc_only_and_never_backdated(tmp_path):
     reader.refresh(tmp_path / "evidence", now)
     view = reader.view("000001", now)
     assert view["posthoc"]["theme_name"] == "后验题材"
+    assert view["posthoc_available_ts"] == now
     assert view["net_amount_yuan"] is None and view["float_cap_yuan"] is None
     assert "net_ratio" not in view["posthoc"]
     assert reader.view("000001", now-1)["posthoc"] is None
@@ -471,12 +473,13 @@ def test_real_refresh_retains_stock_focus_and_skips_unchanged_rows(monkeypatch):
     day, seat, pulse = QComboBox(), QComboBox(), QComboBox()
     day.addItem("2026-11-09")
     seat.addItem("全部在池")
-    table = QTableWidget(0, 25)
+    table = QTableWidget(0, 33)
     table.setSortingEnabled(True)
     table.sortItems(5, Qt.SortOrder.DescendingOrder)
     state = HotPoolState()
     state.current_trade_date = "2026-11-09"
     state.last_valid_ts = STAMP
+    state.history_diagnostics = dict(status="complete", days=["2026-11-09"])
     for code, score in (("000001", 80), ("000002", 70)):
         stock = StockSeatState(code=code, trade_date=state.current_trade_date, seat="TREND_WATCH")
         stock.price, stock.last_valid_ts, stock.watch_score = 10, STAMP, score
@@ -507,4 +510,129 @@ def test_real_refresh_retains_stock_focus_and_skips_unchanged_rows(monkeypatch):
     assert "数据:" in owner.status_details.text()
     assert table.item(table.currentRow(), 19).text() == "10.00"
     assert table.item(table.currentRow(), 22).text() == "未知/过期"
+    assert table.item(table.currentRow(), 29).text() == "1/1日"
+    assert table.item(table.currentRow(), 32).text() == "无可用本地记录"
     table.close()
+
+
+def test_listing_days_count_nonconsecutive_appearances_and_date_range():
+    from ats.fusion.hot_pool_history import merge_day
+    days = [f"2026-11-0{n}" for n in range(3, 8)]
+    history = [dict(trade_date=days[0], listed=True), dict(trade_date=days[1], qualified=False),
+               dict(trade_date=days[2], signals={"gradient": {"first_ts": 1}}),
+               dict(trade_date=days[3], qualified=False)]
+    summary = listing_days(history, days, days[4])
+    assert summary["count"] == 2
+    assert summary["days"] == [days[0], days[2]]
+    assert summary["window_days"] == 5 and summary["period_known"] is True
+    assert listing_days([], days, days[4], current_listed=True)["count"] == 1
+    assert listing_days([], [], days[4])["count"] is None
+    prior_first_seen = time.mktime(time.strptime("2026-11-06 10:00:00", "%Y-%m-%d %H:%M:%S"))
+    stale_first_seen = [dict(trade_date=days[4], first_observed_ts=prior_first_seen)]
+    assert listing_days(stale_first_seen, [days[4]], days[4])["count"] == 0
+    same_day_first_seen = time.mktime(time.strptime(days[4] + " 10:00:00", "%Y-%m-%d %H:%M:%S"))
+    assert listing_days([dict(trade_date=days[4], first_observed_ts=same_day_first_seen)],
+                        [days[4]], days[4])["count"] == 1
+
+    base = dict(trade_date=days[0], first_ts=1, last_ts=1, source="test", peak_score=1,
+                supported_buckets=[], supported_bars=0, changes=[], sources=["test"], signals={},
+                first_qualified_ts=0, listed=True)
+    merged = merge_day(base, dict(base, last_ts=2, listed=False))
+    assert merged["listed"] is True
+
+
+def test_ats_linkage_distinguishes_no_hit_from_stale_snapshot():
+    fresh = dict(alpha=dict(status="fresh", expected_codes={"000001"}, stale_codes=set(),
+                            rows={}, details={}, label="龙头突击"),
+                 ladder=dict(status="fresh", scanned_codes={"000001"}, stale_codes=set(),
+                             rows={}, details={}, label="天梯"))
+    stale = dict(alpha=dict(status="stale", rows={}, details={}, label="龙头突击"),
+                 ladder=dict(status="unavailable", rows={}, details={}, label="天梯"))
+    assert linkage_cell(fresh, "alpha", "000001")[0] == "未知/过期"
+    assert linkage_cell(fresh, "ladder", "000001")[0] == "未入当日榜"
+    assert linkage_cell(stale, "alpha", "000001")[0] == "未知/过期"
+    assert linkage_cell(stale, "ladder", "000001")[0] == "未接入"
+    not_scanned = dict(alpha=dict(status="fresh", expected_codes={"000002"}, stale_codes=set(),
+                                  rows={}, details={}, label="龙头突击"))
+    assert linkage_cell(not_scanned, "alpha", "000001")[0] == "未纳入突击扫描"
+
+
+def test_ladder_source_time_comes_from_input_frame_not_scan_time():
+    import pandas as pd
+    from ats.limit_up_engine import _frame_quote_source_ts, _frame_scan_codes
+
+    frame = pd.DataFrame({"percent": [1.0, 2.0]}, index=["000001", "600000"])
+    frame.attrs["_ats_queued_ns"] = time.monotonic_ns()
+    source_ts = _frame_quote_source_ts(frame)
+    assert 0 <= time.time() - source_ts < 2
+    assert _frame_scan_codes(frame) == {"000001", "600000"}
+
+
+def test_tdx_cached_quote_retains_original_source_time_without_new_mapping_key():
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, _quote_source_ts
+
+    observed = time.time() - 300
+    quote = SourceTimedQuote(dict(code="000001", price=10.0), observed)
+    assert quote.source_ts == observed
+    assert _quote_source_ts({"server_ts": observed}, time.time()) == observed
+    assert "source_ts" not in quote and "_quote_observed_ts" not in quote
+
+
+def test_ats_linkage_reads_fresh_engine_caches_and_rejects_expired(monkeypatch):
+    import sys
+    import threading
+    now = time.mktime(time.strptime("2026-11-10 10:00:00", "%Y-%m-%d %H:%M:%S"))
+    alpha_engine = SimpleNamespace(
+        get_latest_results_snapshot=lambda: ([dict(code="000001", sector="测试板块",
+            buy_type="领涨突破", alpha_score=92, quote_ts=now-10)], now-10, ["000001"]))
+    ladder_engine = SimpleNamespace(_cache_lock=threading.Lock(), _last_scan_time=now-10,
+        _last_scan_input_ts=now-10, _current_live_scan_codes={"000001"},
+        _current_live_records=[dict(code="000001", consecutive_boards=2, is_limit_up=True, quote_ts=now-10)])
+    monkeypatch.setitem(sys.modules, "ats.hot_sector_engine",
+        SimpleNamespace(HotSectorEngine=SimpleNamespace(_instance=alpha_engine)))
+    monkeypatch.setitem(sys.modules, "ats.limit_up_engine",
+        SimpleNamespace(LimitUpEngine=SimpleNamespace(_instance=ladder_engine)))
+    monkeypatch.setitem(sys.modules, "ats.tdx_realtime_fetcher",
+        SimpleNamespace(is_tdx_trading_allowed=lambda: (True, "测试时段", {})))
+
+    from ats.ui.hot_pool_presenter import ats_linkage_snapshot
+    snapshot = ats_linkage_snapshot(now, "2026-11-10")
+    assert linkage_cell(snapshot, "alpha", "000001")[0] == "第1位·领涨突破"
+    assert linkage_cell(snapshot, "ladder", "000001")[0] == "2板·封板"
+
+    alpha_engine.get_latest_results_snapshot = lambda: (
+        [dict(code="000001", sector="测试板块", buy_type="领涨突破", alpha_score=92, quote_ts=now-121)],
+        now-10, ["000001"])
+    stale_quotes = ats_linkage_snapshot(now, "2026-11-10")
+    assert linkage_cell(stale_quotes, "alpha", "000001")[0] == "未知/过期"
+
+    monkeypatch.setitem(sys.modules, "ats.tdx_realtime_fetcher",
+        SimpleNamespace(is_tdx_trading_allowed=lambda: (False, "盘后", {})))
+    closed_session = ats_linkage_snapshot(now, "2026-11-10")
+    assert linkage_cell(closed_session, "alpha", "000001")[0] == "未知/过期"
+
+    historical = ats_linkage_snapshot(now, "2026-11-09")
+    assert linkage_cell(historical, "alpha", "000001")[0] == "历史日期未关联"
+
+
+def test_market_route_summary_names_confirmed_sector_and_fresh_leader():
+    from ats.fusion.hot_pool import SectorPulse
+
+    now = time.mktime(time.strptime("2026-11-10 10:00:00", "%Y-%m-%d %H:%M:%S"))
+    key = "industry:测试板块"
+    pulse = SectorPulse(sector_key=key, sector_type="industry", sector_name="测试板块",
+        first_pulse_ts=now-30, last_pulse_ts=now, total_member_count=10, valid_count=8,
+        active_count=4, coverage_ratio=0.8, sector_alpha_pct=1.2, state="SUSTAINED",
+        asof_ts=now, trade_date="2026-11-10", freshness="same_day")
+    leader = SimpleNamespace(code="000001", seat="CORE_LEADER", primary_sector=key, watch_score=90,
+        last_valid_ts=now, evidence=dict(last_quote_ts=now, freshness="same_day",
+                                         selection_evidence={"funds_status":"unknown"}))
+    state = SimpleNamespace(current_trade_date="2026-11-10", last_valid_ts=now,
+        sector_engine=SimpleNamespace(pulses={key:pulse}), seats={leader.code:leader})
+
+    text, tip = market_route_overview(state, now, {leader.code:"测试龙头"})
+    assert "测试板块" in text and "测试龙头" in text and "非真实资金净额" in text
+    assert "覆盖率" in tip and "真实供应商净流入" in tip
+
+    stale_text, _ = market_route_overview(state, now+61, {leader.code:"测试龙头"})
+    assert "已过期" in stale_text and "测试板块" in stale_text
