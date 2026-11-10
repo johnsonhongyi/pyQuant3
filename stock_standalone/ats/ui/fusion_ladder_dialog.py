@@ -3990,8 +3990,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
                                f" / 候选{len(hp_state.candidates) if hp_state else 0}"
                                f" / 结构合格{diag.get('structure_qualified', 0)}"
                                f" / 配额待评{diag.get('structure_deferred', 0)}")
+            if hp_state is not None and not is_replay and not diag:
+                diagnostic_text = (f"行情诊断缺失（未知，不代表报价为0） / 候选{len(hp_state.candidates)}"
+                                   "；请核对行情写入进程是否已更新并重启")
+            elif diag.get("quote_count", 0) and not diag.get("fresh_quote_count", 0):
+                diagnostic_text += "；全部报价时间缺失或过期（60秒门禁）"
             self.lbl_hp_stats.setToolTip(f"{source_label} | {diagnostic_text}\n"
                 f"结构扫描拒绝计数: {diag.get('rejection_counts', {})}\n"
+                f"行情字段诊断: {diag.get('quote_contract', {})}\n"
                 "结构力度为量价观察证据，不能据此确认主力资金身份。")
 
             # 更新脉冲下拉列表
@@ -4377,6 +4383,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
                            f" | 主榜:{metrics['main']} | 候补:{metrics['reserve']} | 淘汰:{metrics['evicted']}"
                            f" | 筛选:{metrics['filtered']} | log_dir={log_dir_text}"
                            + (" | 空数据" if metrics["empty"] else ""))
+                if state is not None and not metrics["diagnostics"]:
+                    summary = summary.replace("快照报价:0/快照新鲜:0", "快照报价:未知/快照新鲜:未知")
+                    summary += " | 行情诊断缺失：请核对行情写入进程是否已更新并重启"
                 self.lbl_hp_stats.setText(summary)
                 self.lbl_hp_stats.setToolTip(summary + f"\nframe_source={diag_source}\nframe_diagnostics={metrics['diagnostics']}")
                 self.lbl_status.setText(f"状态：刷新#{request_id} {day} {frame_change} age:{age_text} | {elapsed:.2f}s")

@@ -42,10 +42,12 @@ def build_structure_strength(quote: Dict[str, Any], daily: Dict[str, Any],
     qualified = stage not in ("NONE", "TREND_RETEST") and supported and volume_supported
     high_today = _number(quote.get("high"))
     pullback = max(0.0, (high_today - px) / high_today * 100) if high_today > 0 else None
-    # 结构完整度、突破、承接和回落决定排序；不按当日涨幅排名。
+    vwap_bias = (px / vw - 1) * 100 if vw > 0 else None
+    # 高于分时 VWAP 的过度延伸与新增结构的走坏率相关，降权但不改变资格。
+    extension_penalty = min(20.0, max(0.0, ((vwap_bias or 0.0) - 0.5) * 10.0))
+    # 结构完整度、突破、承接、过度延伸和回落决定排序；不按当日涨幅排名。
     cost_lift = max(0.0, (v3 / v10 - 1) * 100) if v10 > 0 and v3 > 0 else 0.0
     historical_strength = max(0.0, _number(daily.get("ret20d")))
-    vwap_bias = (px / vw - 1) * 100 if vw > 0 else None
     score = (35.0 * above_cost + 15.0 * aligned + min(10.0, hold_days * 2)
              + (35.0 if breakout else 15.0 if trend_hold else 8.0 if trend_retest else 10.0 if reclaim else 0.0)
              + min(20.0, cost_lift) + min(10.0, historical_strength / 5)
@@ -59,6 +61,7 @@ def build_structure_strength(quote: Dict[str, Any], daily: Dict[str, Any],
                 reason=reason, cost_aligned=aligned, hold_days=hold_days,
                 cost_lift_pct=round(cost_lift, 2), historical_strength_pct=historical_strength,
                 vwap_bias_pct=round(vwap_bias, 3) if vwap_bias is not None else None,
+                vwap_extension_penalty=round(extension_penalty, 2),
                 breakout_level=high or None, ref_10v=verified_10v or None,
                 vwap_supported=supported, volume_ratio=ratio or None,
                 pullback_pct=round(pullback, 2) if pullback is not None else None)

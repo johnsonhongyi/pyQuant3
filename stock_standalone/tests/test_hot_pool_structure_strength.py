@@ -135,7 +135,7 @@ def test_high_pct_without_historical_structure_does_not_activate(state):
     assert "601188" not in state.candidates
 
 
-def test_structure_score_orders_candidates_before_intraday_budget(state):
+def test_overextended_structure_yields_candidate_budget_to_lower_vwap_bias(state):
     state.config.global_intraday_budget = 1
     state.config.intraday_activation_budget = 1
     state.config.structure_candidate_budget = 1
@@ -146,8 +146,8 @@ def test_structure_score_orders_candidates_before_intraday_budget(state):
     }
     state.step_frame(DAY, TS, quotes, lambda code, _day: daily_by_code[code])
 
-    assert "601188" in state.candidates
-    assert "000001" not in state.candidates
+    assert "000001" in state.candidates
+    assert "601188" not in state.candidates
 
 
 def test_repeated_quote_timestamp_does_not_advance_seat_or_duplicate_event(state):

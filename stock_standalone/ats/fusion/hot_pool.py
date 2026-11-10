@@ -962,7 +962,7 @@ class HotPoolState:
             if evidence["qualified"] or code in self.candidates:
                 structures[code] = evidence
             if evidence["qualified"] and code not in self.candidates:
-                ranked.append((evidence["score"], code))
+                ranked.append((self._structure_rank_score(code, evidence, independent_discovery=True), code))
             elif not evidence["qualified"]:
                 reason = evidence["reason"]
                 rejected[reason] = rejected.get(reason, 0) + 1
@@ -1078,6 +1078,17 @@ class HotPoolState:
             score += 10.0
         if pulse and pulse.is_confirmed:
             score += 15.0
+        return round(score, 2)
+
+    def _is_independent_structure_candidate(self, code: str) -> bool:
+        candidate = self.candidates.get(code)
+        return bool(candidate and candidate.source == "intraday_structure"
+                    and candidate.reason == "independent_structure")
+
+    def _structure_rank_score(self, code: str, strength: Dict[str, Any], independent_discovery: bool = False) -> float:
+        score = _finite(strength.get("score"))
+        if independent_discovery or self._is_independent_structure_candidate(code):
+            score -= _finite(strength.get("vwap_extension_penalty"))
         return round(score, 2)
 
     def compute_leader_race_score(
@@ -1340,9 +1351,10 @@ class HotPoolState:
                 "CORE_LEADER": self.compute_leader_race_score(q, best_pulse, st, event_ts),
             }
             if strength:
-                # 同一趋势席位内优先保留完整结构，避免涨幅偏离越大反而排得越高。
+                # 独立结构来源对过度高于分时 VWAP 的候选降权，资格门禁保持不变。
                 st.evidence["seat_scores"]["TREND_WATCH"] = round(
-                    st.evidence["seat_scores"]["TREND_WATCH"] * .5 + strength["score"] * .5, 2)
+                    st.evidence["seat_scores"]["TREND_WATCH"] * .5
+                    + self._structure_rank_score(code, strength) * .5, 2)
             if st.seat in st.evidence["seat_scores"]:
                 st.watch_score = st.evidence["seat_scores"][st.seat]
             st.evidence["today_self_evidence"] = bool(has_self_evidence)
@@ -1360,8 +1372,12 @@ class HotPoolState:
                 # 准入 10V 趋势观察席 (TREND_WATCH)
                 # 必须：有效 10V 结构 + 当日自身新鲜量价承接/异动
                 if is_above_10v and has_self_evidence:
-                    reason = "independent_structure" if strength.get("qualified") else "10v_structure_reclaim"
-                    admissions["TREND_WATCH"].append((st, reason, px, best_pulse))
+                    if (not self._is_independent_structure_candidate(code)
+                            or strength.get("qualified")):
+                        reason = "independent_structure" if strength.get("qualified") else "10v_structure_reclaim"
+                        admissions["TREND_WATCH"].append((st, reason, px, best_pulse))
+                    else:
+                        st.evidence["admission_status"] = "independent_structure_wait"
 
                 # 准入底部潜伏观察席 (BOTTOM_WATCH)
                 # 必须同时具备：① 昨日水下低点止跌/收敛的底部证据；② 当日自身新鲜量价承接/异动
@@ -1434,9 +1450,10 @@ class HotPoolState:
 
             # 5. 降级/淘汰记录席 (EVICTED)
             elif current_seat == "EVICTED":
-                # 🛡️ 防抖防震荡冷却门禁 (Anti-Chattering Gate)：
-                # 被淘汰后强制执行 300 秒（5分钟）冷冻期，冷却期未过严禁重新准入，彻底杜绝容量挤出与重新准入的高频反复死循环震荡
                 if (event_ts - st.evicted_ts) < 300.0:
+                    continue
+                if (self._is_independent_structure_candidate(code) and not strength.get("qualified")
+                        and strength.get("reason") != "retest_observation_only"):
                     continue
                 # 重新站回结构且再次确认个股自身承接与板块共振才允许恢复 (rearm)
                 if is_above_10v and has_self_evidence and (is_sector_confirmed or strength.get("qualified")):

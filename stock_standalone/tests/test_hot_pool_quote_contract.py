@@ -41,6 +41,34 @@ def _base_frame(now, **columns):
     return pd.DataFrame(values, index=["000001"])
 
 
+@pytest.mark.parametrize("metadata", [{"timel": [1.0]}, {"server_ts": [float("nan")]},
+                                      {"timestamp": [1.0]}])
+def test_exchange_ticktime_is_not_hidden_by_cache_or_missing_metadata(monkeypatch, tmp_path, metadata):
+    now = 1794277412.0
+    frame = _base_frame(now, ticktime=[pd.Timestamp.fromtimestamp(now)], **metadata)
+    quote = _drive(frame, monkeypatch, tmp_path, now)
+    assert quote["ts"] == now
+    assert quote["timestamp_source"] == "ticktime"
+
+
+def test_old_exchange_tick_cannot_be_freshened_by_cache_time(monkeypatch, tmp_path):
+    now = 1794277412.0
+    frame = _base_frame(now, ticktime=[pd.Timestamp.fromtimestamp(now - 86400)], timel=[now])
+    quote = _drive(frame, monkeypatch, tmp_path, now)
+    from ats.fusion.hot_pool import quote_is_fresh
+    assert quote["ts"] == now - 86400
+    assert not quote_is_fresh(quote, now)
+
+
+def test_short_ticktime_preserves_source_trade_date(monkeypatch, tmp_path):
+    now = 1794277412.0
+    previous = pd.Timestamp.fromtimestamp(now - 86400)
+    frame = _base_frame(now, ticktime=[previous.strftime("%H:%M:%S")],
+                        dt=[previous.strftime("%Y-%m-%d")])
+    quote = _drive(frame, monkeypatch, tmp_path, now)
+    assert quote["ts"] == now - 86400
+
+
 def test_ratio_turnover_is_not_used_as_volume_ratio(monkeypatch, tmp_path):
     now = 1794200000.0
     quote = _drive(_base_frame(now, vol=[100000], ratio=[4.2]), monkeypatch, tmp_path, now)

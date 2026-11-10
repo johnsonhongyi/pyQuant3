@@ -161,9 +161,21 @@ class DayAudit:
                     seat=stock.seat, stage=stock.evidence.get("structure_strength", {}).get("stage"),
                     source=state.candidates[code].source))
             if rank_visible:
+                strength = stock.evidence.get("structure_strength") or {}
                 self.first_rank_visible.setdefault(code, dict(ts=timestamp, price=quote["price"],
-                    source=state.candidates[code].source, stage=stock.evidence.get("structure_strength", {}).get("stage"),
-                    score=stock.watch_score))
+                    source=state.candidates[code].source, stage=strength.get("stage"),
+                    score=stock.watch_score,
+                    structure_reason=strength.get("reason"),
+                    structure_qualified=bool(strength.get("qualified")),
+                    structure_score=strength.get("score"),
+                    vwap_extension_penalty=strength.get("vwap_extension_penalty"),
+                    volume_ratio=strength.get("volume_ratio"),
+                    vwap_bias_pct=strength.get("vwap_bias_pct"),
+                    pullback_pct=strength.get("pullback_pct"),
+                    cost_aligned=strength.get("cost_aligned"),
+                    hold_days=strength.get("hold_days"),
+                    cost_lift_pct=strength.get("cost_lift_pct"),
+                    historical_strength_pct=strength.get("historical_strength_pct")))
             series = self.series[code]
             index = int(np.searchsorted(series["ts"], quote["ts"]))
             if (index < len(series["ts"]) and series["ts"][index] == quote["ts"]

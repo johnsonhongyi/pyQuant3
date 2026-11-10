@@ -371,9 +371,9 @@ if __name__ == '__main__':
     #     time.sleep(2)
     
     if not (find_window_by_title_background('异动联动.exe') or find_window_by_title_background('异动联动_Nuitka.exe') or find_window_by_title_background('异动联动')): 
-        target_yd = r'<USER_HOME>\Documents\TDX\55188\异动联动_Nuitka.exe'
+        target_yd = r'C:\Users\Johnson\Documents\TDX\55188\异动联动_Nuitka.exe'
         if not os.path.exists(target_yd):
-            target_yd = r'<USER_HOME>\Documents\TDX\55188\异动联动.exe'
+            target_yd = r'C:\Users\Johnson\Documents\TDX\55188\异动联动.exe'
         run_system_fpath(target_yd)
         time.sleep(2)
     

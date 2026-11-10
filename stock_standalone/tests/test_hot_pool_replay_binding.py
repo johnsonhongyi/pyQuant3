@@ -79,6 +79,21 @@ def test_empty_replay_reports_data_funnel_without_production_poll(dialog):
     dialog._start_hot_pool_poll.assert_not_called()
 
 
+def test_legacy_live_snapshot_reports_missing_diagnostics_instead_of_zero(dialog):
+    state = HotPoolState()
+    state.current_trade_date = DAY
+    state.candidates["000001"] = object()
+    dialog._hot_pool_loaded_snapshot = (DAY, "isolated", state, False)
+
+    ui.FusionLadderDialog.refresh_hot_pool(dialog)
+
+    text = dialog.tbl_hot_pool.item(0, 0).text()
+    assert "行情诊断缺失" in text
+    assert "候选1" in text
+    assert "报价0" not in text
+    assert "写入进程" in dialog.lbl_hp_stats.text()
+
+
 def test_manual_shadow_source_can_replace_replay(dialog):
     dialog._result = result()
     dialog._hot_pool_use_replay = False

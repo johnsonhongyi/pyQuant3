@@ -56,6 +56,25 @@ def test_structure_extension_is_diagnostic_without_revoking_qualification():
     assert extended["qualified"] is True
     assert extended["vwap_bias_pct"] > near["vwap_bias_pct"]
     assert extended["score"] == near["score"]
+    assert extended["vwap_extension_penalty"] > near["vwap_extension_penalty"]
+
+
+def test_vwap_extension_penalty_only_changes_independent_structure_rank():
+    state = hp.HotPoolState()
+    strength = {"score": 100.0, "vwap_extension_penalty": 15.0}
+    assert state._structure_rank_score("000001", strength, independent_discovery=True) == 85.0
+
+    code = "000001"
+    state.candidates[code] = hp.CandidateActivation(
+        code, DAY, 900.0, "intraday_structure", "independent_structure", "industry:test",
+    )
+    assert state._structure_rank_score(code, strength) == 85.0
+
+    sector_code = "000002"
+    state.candidates[sector_code] = hp.CandidateActivation(
+        sector_code, DAY, 900.0, "intraday_sector_pulse", "sector_confirmed", "industry:test",
+    )
+    assert state._structure_rank_score(sector_code, strength) == 100.0
 
 
 def test_audit_reserve_is_not_rank_visible_until_trend_seat_admission():
@@ -106,7 +125,7 @@ def test_audit_reserve_is_not_rank_visible_until_trend_seat_admission():
 
 
 def test_historical_candidate_tag_cannot_replace_current_admission_evidence():
-    config = hp.HotPoolProvisionalConfig(intraday_min_bias_vwap=0.5)
+    config = hp.HotPoolProvisionalConfig(intraday_min_bias_vwap=0.0)
     sector_map = SimpleNamespace(code2sector={}, get=lambda code: "未分类", keys=lambda: [])
     theme_map = SimpleNamespace(code2tags={}, get=lambda code: [], keys=lambda: [])
     engine = hp.SectorPulseEngine(config=config, sector_map=sector_map, theme_map=theme_map)
@@ -122,7 +141,7 @@ def test_historical_candidate_tag_cannot_replace_current_admission_evidence():
         "hi_pre1": 0.0, "hi_10d": 0.0,
     }
     quote = {
-        "price": 10.01, "percent": 1.0, "volume": 1000.0,
+        "price": 10.3, "percent": 2.0, "volume": 1000.0,
         "vwap": 10.0, "ratio": 2.0, "open": 9.8, "ts": 1000.0,
     }
 
@@ -130,3 +149,5 @@ def test_historical_candidate_tag_cannot_replace_current_admission_evidence():
 
     assert state.seats[code].seat == "NONE"
     assert state.seats[code].evidence["structure_strength"]["qualified"] is False
+    assert state.seats[code].evidence["today_self_evidence"] is True
+    assert state.seats[code].evidence["admission_status"] == "independent_structure_wait"

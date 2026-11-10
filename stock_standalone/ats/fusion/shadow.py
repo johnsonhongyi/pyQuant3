@@ -1220,7 +1220,10 @@ class FusionShadow:
             c_open = df_all_data.get("open")
             # 真实成交额：优先取新浪原生的 'turnover' (元)，若无则尝试 'amount'
             c_amount = df_all_data.get("turnover") if "turnover" in df_all_data.columns else df_all_data.get("amount")
-            c_ts = next((df_all_data[k] for k in ("server_ts", "timestamp", "timel", "ticktime", "time") if k in df_all_data.columns), None)
+            timestamp_columns = [(k, df_all_data[k]) for k in
+                                 ("server_ts", "ticktime", "timestamp", "time", "timel")
+                                 if k in df_all_data.columns]
+            c_ts = timestamp_columns[0][1] if timestamp_columns else None
             c_sig_bot = df_all_data.get("sig_bottom")
             c_sig_launch = df_all_data.get("sig_launch")
             c_sig_start = df_all_data.get("sig_start")
@@ -1334,11 +1337,14 @@ class FusionShadow:
                     op_val = _to_float_scalar(c_open, idx_c, px)
 
                     # 使用报价自带的时间戳；若是时分秒字符串则结合当前交易日对齐完整绝对时刻
-                    raw_ts = c_ts.loc[idx_c] if c_ts is not None else None
-                    if hasattr(raw_ts, "iloc"):
-                        raw_ts = raw_ts.iloc[0] if len(raw_ts) > 0 else None
                     ts_val = 0.0
-                    if raw_ts is not None and pd.notna(raw_ts):
+                    timestamp_source = "unavailable"
+                    for ts_name, ts_series in timestamp_columns:
+                        raw_ts = ts_series.loc[idx_c]
+                        if hasattr(raw_ts, "iloc"):
+                            raw_ts = raw_ts.iloc[0] if len(raw_ts) > 0 else None
+                        if raw_ts is None or pd.isna(raw_ts):
+                            continue
                         try:
                             if isinstance(raw_ts, (int, float, np.integer, np.floating)):
                                 ts_val = float(raw_ts)
@@ -1349,22 +1355,21 @@ class FusionShadow:
                                 if s_ts[:4].isdigit() and len(s_ts) >= 10:
                                     ts_val = pd.Timestamp(s_ts).to_pydatetime().timestamp()
                                 elif ":" in s_ts and len(s_ts) <= 8 and day:
-                                    ts_val = pd.Timestamp(f"{day} {s_ts}").to_pydatetime().timestamp()
+                                    quote_day = day
+                                    for date_name in ("dt", "trade_date", "date"):
+                                        if date_name in df_all_data.columns:
+                                            raw_day = df_all_data.loc[idx_c, date_name]
+                                            if hasattr(raw_day, "iloc"):
+                                                raw_day = raw_day.iloc[0]
+                                            if pd.notna(raw_day) and str(raw_day).strip():
+                                                quote_day = str(raw_day)[:10]
+                                                break
+                                    ts_val = pd.Timestamp(f"{quote_day} {s_ts}").to_pydatetime().timestamp()
                         except (ValueError, TypeError, OverflowError):
                             ts_val = 0.0
-                    if ts_val <= 0.0 and "timel" in df_all_data.columns:
-                        try:
-                            raw_tl = df_all_data.at[idx_c, "timel"]
-                            if hasattr(raw_tl, "iloc"):
-                                raw_tl = raw_tl.iloc[0] if len(raw_tl) > 0 else None
-                            if pd.notna(raw_tl):
-                                tl_f = float(raw_tl)
-                                if tl_f > 1e12:
-                                    tl_f /= 1000.0
-                                if tl_f > 0.0:
-                                    ts_val = tl_f
-                        except (ValueError, TypeError, OverflowError):
-                            pass
+                        if np.isfinite(ts_val) and ts_val > 0.0:
+                            timestamp_source = ts_name
+                            break
                     if not np.isfinite(ts_val):
                         ts_val = 0.0
 
@@ -1382,6 +1387,7 @@ class FusionShadow:
                         "low": low_val,
                         "trade": px,
                         "ts": ts_val,
+                        "timestamp_source": timestamp_source,
                         "source": "live_snapshot",
                     }
 
@@ -1443,6 +1449,11 @@ class FusionShadow:
             diagnostics = getattr(self.hot_pool, "frame_diagnostics", None)
             if isinstance(diagnostics, dict):
                 diagnostics["quote_contract"] = {
+                    "timestamp_columns": [name for name, _ in timestamp_columns],
+                    "timestamp_sources": dict(Counter(q["timestamp_source"] for q in quotes_map.values())),
+                    "missing_timestamp": sum(q["ts"] <= 0 for q in quotes_map.values()),
+                    "oldest_timestamp": min((q["ts"] for q in quotes_map.values() if q["ts"] > 0), default=None),
+                    "newest_timestamp": max((q["ts"] for q in quotes_map.values() if q["ts"] > 0), default=None),
                     "volume_sources": dict(Counter(q.get("volume_source", "unavailable") for q in quotes_map.values())),
                     "ratio_sources": dict(Counter(q.get("ratio_source", "unavailable") for q in quotes_map.values())),
                     "missing_volume": sum(q["volume"] <= 0 for q in quotes_map.values()),
