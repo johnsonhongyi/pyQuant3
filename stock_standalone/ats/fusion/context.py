@@ -197,6 +197,20 @@ class DailyContext:
 
         # 10 日 / 5 日 / 3 日累计均价（VWAP）与 10 日箱体标量 (V2 规范：量纲自校准 + 标量预计算)
         amt = v["amount"][: idx + 1]
+        # 真实日线成交额按收盘方向归属；只接受原始元/股口径，不用价格乘量补额。
+        checked = []
+        for k in range(max(1, n - 5), n):
+            a, quantity = float(amt[k]), float(vol[k])
+            if (np.isfinite(a) and a > 0 and quantity > 0
+                    and v["low"][k] * .95 <= a / quantity <= h[k] * 1.05):
+                direction = 1 if c[k] > c[k - 1] else -1 if c[k] < c[k - 1] else 0
+                checked.append((k, a, direction))
+        out["daily_turnover_evidence"] = dict(
+            source="daily_archive", asof_date=str(np.datetime64(v["dates"][idx], "D")),
+            measured_sessions=len(checked), positive_sessions=sum(sign > 0 for _, _, sign in checked),
+            direction_amount_yuan=sum(a * sign for _, a, sign in checked) if checked else None,
+            last_amount_yuan=next((a for k, a, _ in checked if k == idx), None),
+            definition="历史收盘方向成交额估算，不是主力净流入")
         out["vwap_observed_days"] = float(sum(
             1 for a, volume in zip(amt[-5:], vol[-5:]) if a > 0 and volume > 0
         ))

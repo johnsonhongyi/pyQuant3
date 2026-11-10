@@ -103,6 +103,7 @@ def build_history(replay, context, asof_ts, root=None, limit=5):
             observation = dict(freshness="same_day", trade_date=trade_day,
                                vwap={"timing": {"freshness": "same_day"}})
             high, low = 0.0, float("inf")
+            local = {}
             for i, ts in enumerate(series["ts"]):
                 if ts > asof_ts:
                     break
@@ -118,8 +119,12 @@ def build_history(replay, context, asof_ts, root=None, limit=5):
                 ref = (quality.dynamic_10v if quality.dynamic_10v_usable else
                        quality.static_10v if quality.static_quality == "verified_amt_vol" else 0)
                 quote = dict(price=px, vwap=vw, volume=volume, ratio=float(ratios[i]),
-                             high=high, low=low)
+                             high=high, low=low, ts=float(ts), source="minute_cache_published_proxy",
+                             bar_open=float(series["open"][i]), bar_volume=float(series["volume"][i]))
+                from ats.fusion.local_turnover import advance
+                local = advance(local, quote, float(ts))
                 strength = build_structure_strength(quote, daily, ref)
+                strength["local_turnover"] = {k: v for k, v in local.items() if k != "points"}
                 diagnostics["bars"] += 1
                 # 从首次真实结构证据开始记录；失效后的轨迹也保留。
                 if strength["qualified"] or code in history:

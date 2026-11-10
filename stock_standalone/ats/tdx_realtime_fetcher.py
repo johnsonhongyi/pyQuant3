@@ -2623,6 +2623,8 @@ class TDXRealtimeFetcher:
                 if self._is_connected and self.api:
                     mkt = get_market_code(c_clean)
                     fin = self.api.get_finance_info(mkt, c_clean)
+                    from ats.fusion.finance_evidence import publish_native_finance
+                    publish_native_finance(c_clean, fin)
                     if fin and "liutongguben" in fin:
                         shares = float(fin["liutongguben"] or 0.0)
                         if shares > 0:
@@ -2668,6 +2670,8 @@ class TDXRealtimeFetcher:
                 if self._is_connected and self.api:
                     mkt = get_market_code(c_clean)
                     fin = self.api.get_finance_info(mkt, c_clean)
+                    from ats.fusion.finance_evidence import publish_native_finance
+                    publish_native_finance(c_clean, fin)
                     if fin and "zongguben" in fin:
                         zg = float(fin["zongguben"] or 0.0)
                         if zg > 0:
@@ -2734,6 +2738,8 @@ class TDXRealtimeFetcher:
                         try:
                             mkt = get_market_code(c_clean)
                             fin = self.api.get_finance_info(mkt, c_clean)
+                            from ats.fusion.finance_evidence import publish_native_finance
+                            publish_native_finance(c_clean, fin)
                             lt = float(fin.get("liutongguben") or 0.0) if fin else 0.0
                             zg = float(fin.get("zongguben") or 0.0) if fin else 0.0
                             if lt > 0:

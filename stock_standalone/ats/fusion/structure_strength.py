@@ -59,6 +59,7 @@ def build_structure_strength(quote: Dict[str, Any], daily: Dict[str, Any],
               else "retest_observation_only" if stage == "TREND_RETEST" else "qualified")
     return dict(stage=stage, score=round(max(0.0, score), 2), qualified=qualified,
                 reason=reason, cost_aligned=aligned, hold_days=hold_days,
+                daily_turnover=daily.get("daily_turnover_evidence") or {},
                 cost_lift_pct=round(cost_lift, 2), historical_strength_pct=historical_strength,
                 vwap_bias_pct=round(vwap_bias, 3) if vwap_bias is not None else None,
                 vwap_extension_penalty=round(extension_penalty, 2),

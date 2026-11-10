@@ -218,6 +218,7 @@ class ReplayConfig:
     hot_pool_continuity: bool = True  # 接续截至开盘前可见的历史分钟结构与观察轨迹
     hot_pool_same_clock_volume: bool = False  # 仅供实验；默认保留原生短窗量比准入
     hot_pool_config: Optional[Any] = None  # 热榜试验参数集 (HotPoolProvisionalConfig)
+    selection_evidence_root: str = ""  # 可选、带采集时间的归档；禁止回填未来快照。
 
 
 @dataclass
@@ -361,6 +362,8 @@ class DayReplay:
     ):
         self.cache = cache if cache is not None else load_minute_cache(cache_path)
         self.cfg = config or ReplayConfig()
+        from ats.fusion.selection_evidence import SelectionEvidence
+        self.selection_evidence = SelectionEvidence()
         self.engine = engine or FusionEngine(params={"struct_floor": bool(self.cfg.struct_floor)})
         self._base_cuts = self.engine.cuts
         self._day_cache: Dict[Tuple[str, str], Dict[str, np.ndarray]] = {}
@@ -411,6 +414,16 @@ class DayReplay:
         low = sub["low"].astype("float64")
         tp = (high + low + close) / 3.0
         cum_v = np.cumsum(v)
+        # 原始缓存未保存成交额时保持未知，不能以典型价乘成交量冒充实际成交额。
+        names = sub.dtype.names or ()
+        field = "amount_yuan" if "amount_yuan" in names else "amount" if "amount" in names else None
+        amounts = sub[field].astype("float64") if field else np.full(len(sub), np.nan)
+        valid_amount = np.isfinite(amounts) & (amounts >= 0)
+        if field == "amount":
+            unit_price = np.divide(amounts, np.maximum(v, 1e-9))
+            valid_amount &= ((v == 0) & (amounts == 0)) | ((v > 0) & (unit_price >= low * .95) & (unit_price <= high * 1.05))
+        amounts = np.where(valid_amount, amounts, np.nan)
+        cumulative_amount = np.cumsum(amounts)
         vwap = np.divide(np.cumsum(tp * v), np.maximum(cum_v, 1e-9))
         # --- 盘口代理：3 分钟线能推出来的两个量 ---
         # 外盘占比：用**滚动 10 根**而不是全天累计。
@@ -434,6 +447,8 @@ class DayReplay:
             "close": close,
             "volume": v,
             "cum_vol": cum_v,
+            "bar_amount": amounts,
+            "cum_amount": cumulative_amount,
             "vwap": vwap,
             "taker": taker,
             "bid": bid,
@@ -522,7 +537,7 @@ class DayReplay:
 
         mat = {
             k: np.full((n_code, n_t), np.nan, dtype="float64")
-            for k in ("open", "close", "high", "low", "vwap", "volume", "cum_vol", "taker", "bid", "above_vwap", "minutes_above_vwap")
+            for k in ("open", "close", "high", "low", "vwap", "volume", "cum_vol", "bar_amount", "cum_amount", "taker", "bid", "above_vwap", "minutes_above_vwap")
         }
         prev_close = np.zeros(n_code, dtype="float64")
         prev_high = np.zeros(n_code, dtype="float64")
@@ -542,7 +557,7 @@ class DayReplay:
             quote_ts[i, valid] = s["ts"][pos]
             hp_volume_ratio[i, valid] = native_bar_volume_ratio(s["volume"])[pos]
             for key in mat:
-                mat[key][i, valid] = s[key][pos]
+                mat[key][i, valid] = s.get(key, np.full(len(s["close"]), np.nan))[pos]
             prev_close[i] = self._prev_close(code, day)
             prev_high[i] = self._prev_high(code, day)
 
@@ -847,6 +862,8 @@ class DayReplay:
 
             if hot_pool is not None:
                 hp_quotes = {}
+                if self.cfg.selection_evidence_root:
+                    self.selection_evidence.refresh(self.cfg.selection_evidence_root, float(clock[t]))
                 hp_obs_map = {}
                 for idx_c, cd in enumerate(codes):
                     if valid[idx_c] and prev_close[idx_c] > 0 and 0 <= clock[t] - quote_ts[idx_c, t] <= 60:
@@ -868,6 +885,11 @@ class DayReplay:
                                 if historical_volume_ratio is not None and np.isfinite(historical_volume_ratio[idx_c, t]) else None),
                             "ts": float(quote_ts[idx_c, t]),
                             "source": "replay_minute_proxy",
+                            "bar_open": float(mat["open"][idx_c, t]),
+                            "bar_volume": float(mat["volume"][idx_c, t]),
+                            "bar_amount": float(mat["bar_amount"][idx_c, t]),
+                            "amount": float(mat["cum_amount"][idx_c, t]),
+                            "selection_evidence": self.selection_evidence.view(cd, float(clock[t])),
                         }
                         hp_obs_map[cd] = {
                             "freshness": "same_day",

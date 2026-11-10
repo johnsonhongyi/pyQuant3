@@ -143,12 +143,38 @@ class DayAudit:
         self.reference_pool_missing = 0
         self.targets = set(targets or ())
         self.reference_probes = {}
+        self.first_filtered_visible = {}
+        self.first_default_visible = {}
+        self.first_local_priority = {}
+        self.evidence_counts = Counter()
 
     def frame(self, state, timestamp, quotes):
+        from ats.ui.hot_pool_presenter import project
+        visible_stocks = [s for s in state.seats.values() if s.seat in ACTIVE
+            or s.evidence.get("tracking_reserve")
+            or (s.seat == "NONE" and s.evidence.get("historical_observation"))]
+        projected, _ = project(visible_stocks, state.observation_history, timestamp,
+            dict(quality="repair", exclude_chasing=True, equity_only=True, limit=60, sort="priority"))
+        filtered = {s.code for s, info in projected if info["fresh"]}
+        defaults, _ = project(visible_stocks, state.observation_history, timestamp,
+            dict(quality="all", exclude_chasing=True, equity_only=True, limit=60, sort="priority"))
+        default_codes = {s.code for s, info in defaults if info["fresh"]}
+        preferred = {s.code for s, info in defaults if info["fresh"] and info["preferred"]}
         for code, quote in quotes.items():
             if code not in self.series or quote["ts"] <= self.last_quote.get(code, 0):
                 continue
             self.last_quote[code] = quote["ts"]
+            if code in default_codes:
+                self.first_default_visible.setdefault(code, dict(ts=timestamp, price=quote["price"]))
+            if code in filtered:
+                self.first_filtered_visible.setdefault(code, dict(ts=timestamp, price=quote["price"]))
+            if code in preferred:
+                self.first_local_priority.setdefault(code, dict(ts=timestamp, price=quote["price"]))
+            local = state.local_turnover_state.get(code) or {}
+            self.evidence_counts["quotes"] += 1
+            self.evidence_counts["local_amount_known"] += local.get("direction_amount_yuan") is not None
+            self.evidence_counts["local_volume_known"] += local.get("direction_volume") is not None
+            self.evidence_counts["provider_flow_valid"] += (quote.get("selection_evidence") or {}).get("funds_status") == "valid"
             stock = state.seats.get(code)
             current = stock is not None and state._seat_is_current(stock, timestamp)
             rank_visible = current and stock.seat in ACTIVE
@@ -241,6 +267,9 @@ class DayAudit:
             outcome = forward_outcome(series, found["ts"], found["price"]) if found else None
             rank_found = self.first_rank_visible.get(code)
             rows.append(dict(code=code, reference_ts=first, first_visible=found,
+                first_filtered_visible=self.first_filtered_visible.get(code),
+                first_default_visible=self.first_default_visible.get(code),
+                first_local_priority=self.first_local_priority.get(code),
                 first_rank_visible=self.first_rank_visible.get(code), reference_probe=self.reference_probes.get(code),
                 rank_outcome=forward_outcome(series, rank_found["ts"], rank_found["price"]) if rank_found else None,
                 outcome=outcome, reference_outcome=status, supported_samples=self.support_samples[code],
@@ -297,6 +326,19 @@ class DayAudit:
         summary["reference_pool_gap"] = round(self.reference_pool_missing / self.reference_samples, 4) if self.reference_samples else None
         rank_outcomes = Counter(forward_outcome(self.series[c], f["ts"], f["price"])["status"] for c, f in self.first_rank_visible.items())
         summary["rank_outcomes"] = dict(rank_outcomes)
+        summary["selection_evidence_coverage"] = dict(self.evidence_counts)
+        for label, found_rows in (("default", self.first_default_visible), ("filtered", self.first_filtered_visible), ("local_priority", self.first_local_priority)):
+            outcomes = Counter(forward_outcome(self.series[c], f["ts"], f["price"])["status"]
+                               for c, f in found_rows.items())
+            measured = sum(outcomes[k] for k in ("adverse_first", "follow_through", "stalled"))
+            early_count = sum(c in found_rows and found_rows[c]["ts"] <= self.reference[c]["first_ts"] + 360
+                              for c in opportunities)
+            summary[label] = dict(visible=len(found_rows), early=early_count, opportunities=len(opportunities),
+                missed=sum(c not in found_rows for c in opportunities),
+                early_recall=early_count / len(opportunities) if opportunities else None,
+                positive_early=sum(c in found_rows and found_rows[c]["ts"] <= self.reference[c]["first_ts"] + 360 for c in positive),
+                positive_opportunities=len(positive), outcomes=dict(outcomes), outcome_known=measured,
+                adverse_first_rate=outcomes["adverse_first"] / measured if measured else None)
         return summary, rows
 
 
@@ -331,6 +373,16 @@ def aggregate(summaries):
         known = sum(rank_outcomes[k] for k in ("adverse_first", "follow_through", "stalled"))
         output["rank_outcomes"] = dict(rank_outcomes)
         output["rank_adverse_first_rate"] = round(rank_outcomes["adverse_first"] / known, 4) if known else None
+    for label in ("default", "filtered", "local_priority"):
+        if summaries and all(label in s for s in summaries):
+            combined = Counter()
+            outcomes = Counter()
+            for summary in summaries:
+                combined.update({k: v for k, v in summary[label].items() if isinstance(v, int)})
+                outcomes.update(summary[label]["outcomes"])
+            output[label] = dict(combined, outcomes=dict(outcomes),
+                early_recall=combined["early"] / combined["opportunities"] if combined["opportunities"] else None,
+                adverse_first_rate=outcomes["adverse_first"] / combined["outcome_known"] if combined["outcome_known"] else None)
     return output
 
 
@@ -520,6 +572,7 @@ def main(argv=None):
     parser.add_argument("--native-volume-ratio", action="store_true", help="旧口径对照：使用当日此前bar量比")
     parser.add_argument("--same-clock-volume-ratio", action="store_true", help="实验：历史累计量替代短窗准入量比")
     parser.add_argument("--attribution", help="只读归因目标JSON，不改变全市场候选、评分或分母")
+    parser.add_argument("--evidence-root", help="可选真实资金时间归档；先复制冻结，不能用最新快照回填旧日")
     args = parser.parse_args(argv)
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -545,6 +598,21 @@ def main(argv=None):
             if fingerprint(inputs / name) != before or fingerprint(source) != before:
                 raise RuntimeError("冻结时输入发生变化，拒绝使用混合快照")
     input_hashes = {name: fingerprint(inputs / name) for name in ("minute_kline_cache.pkl", "daily.h5")}
+    frozen_evidence = ""
+    evidence_hashes = {}
+    if args.evidence_root:
+        source = Path(args.evidence_root).resolve()
+        if not source.is_dir():
+            raise ValueError("资金归档目录不存在")
+        frozen_evidence = str(output / "evidence_inputs")
+        for path in sorted(source.glob("????-??-??/*.json")):
+            before = fingerprint(path)
+            target = Path(frozen_evidence) / path.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            if fingerprint(path) != before or fingerprint(target) != before:
+                raise RuntimeError("冻结资金归档时发生变化")
+            evidence_hashes[str(path.relative_to(source))] = before
     context._CTX = context.DailyContext(str(inputs / "daily.h5"))
     if not context._CTX.ok:
         raise RuntimeError("冻结日线不可读")
@@ -553,6 +621,7 @@ def main(argv=None):
         step=100000 if args.observer_only else 5, enable_hot_pool=True, track=False,
         persist_context=False, use_production_history=False, market_path=os.devnull,
         hot_pool_continuity=not args.no_continuity,
+        selection_evidence_root=frozen_evidence,
         hot_pool_same_clock_volume=args.same_clock_volume_ratio and not args.native_volume_ratio)
     replay = DayReplay(cache_path=str(inputs / "minute_kline_cache.pkl"), config=config)
     available = replay.days()
@@ -563,9 +632,15 @@ def main(argv=None):
     root = Path(get_app_root())
     from ats.fusion.hot_pool import HotPoolCalibratedConfig
     code_paths = ("ats/fusion/structure_strength.py", "ats/fusion/hot_pool.py", "ats/fusion/hot_pool_history.py", "ats/fusion/hot_pool_feed.py",
-                  "ats/fusion/replay.py", "ats/fusion/hot_pool_audit.py")
+                  "ats/fusion/replay.py", "ats/fusion/hot_pool_audit.py", "ats/fusion/local_turnover.py",
+                  "ats/fusion/selection_evidence.py", "ats/fusion/context.py", "ats/ui/hot_pool_presenter.py",
+                  "ats/fusion/finance_evidence.py", "ats/fusion/posthoc_evidence.py", "ats/fusion/shadow.py",
+                  "ats/tdx_realtime_fetcher.py", "ats/ui/hot_pool_controls.py", "ats/ui/fusion_ladder_dialog.py")
     manifest = dict(created_at=datetime.now().isoformat(), input_directory=str(inputs),
         input_sha256=input_hashes, config=asdict(config), days=days,
+        evidence_sha256=evidence_hashes,
+        filtered_view=dict(quality="repair", exclude_chasing=True, equity_only=True, limit=60, sort="priority"),
+        default_view=dict(quality="all", exclude_chasing=True, equity_only=True, limit=60, sort="priority"),
         hot_pool_parameters=asdict(config.hot_pool_config or HotPoolCalibratedConfig()),
         mapping_sources=mapping_provenance(),
         code_sha256={name: fingerprint(root / name) for name in code_paths},
@@ -578,6 +653,8 @@ def main(argv=None):
         limitations=["缓存首日/缺失时段单列覆盖，缺失不填成有效实时行情", "价格标签不包含交易费用、T+1或可成交性，不代表交易收益",
                      "行业/概念使用当前静态成员映射，无按日历史生效快照；板块共振不是严格历史还原",
                      "参考为独立MA/前高量价代理，不是资金身份标签；不代表全A真实完整样本"], status="running")
+    if not evidence_hashes:
+        manifest["limitations"].append("无带采集时间的真实资金/流通盘归档；此回放资金保持未知，仅验证本地成交量方向与连续结构")
     write_json(output / "manifest.json", manifest)
     summaries = []
     for name, digest in manifest["code_sha256"].items():
@@ -601,6 +678,7 @@ def main(argv=None):
             multiday_codes=sum(len(records) > 1 for records in pool.observation_history.values()),
             history_diagnostics=pool.history_diagnostics,
             restart_history_equal=restored.observation_history == pool.observation_history,
+            restart_local_turnover_equal=restored.local_turnover_state == pool.local_turnover_state,
             restart_seats_equal={c: s.to_dict() for c, s in restored.seats.items()} == snapshot["seats"])
         summary["elapsed_seconds"] = round(time.perf_counter() - started, 2)
         summaries.append(summary)

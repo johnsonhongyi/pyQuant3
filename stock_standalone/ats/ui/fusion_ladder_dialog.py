@@ -1120,6 +1120,7 @@ _HOT_POOL_HEADERS = [
     "席位", "代码", "名称", "板块确认", "所属板块/脉冲", "席位分", "领先时差",
     "现价", "涨幅%", "板块超额%", "10V状态", "分时承接", "首次观察",
     "首次提示", "入池来源", "持续根数", "最大回撤%", "状态/退榜原因",
+    "优先级", "末次有效价", "数据更新于", "方向成交额估算(万)", "真实资金核验", "流通市值(亿)", "成交额(亿)",
 ]
 
 # 各表默认列宽（仅在从未保存过布局时使用；用户调整后由 ATS 表头持久化接管）
@@ -1128,7 +1129,8 @@ _DEFAULT_COL_WIDTHS: Dict[str, List[int]] = {
     "tbl_replay": [70, 74, 104, 76, 78, 78, 56, 64, 64, 64, 64, 64, 62, 82, 76, 100],
     "tbl_trades": [74, 104, 64, 76, 60, 64, 76, 72, 78, 78, 200],
     "tbl_track": [74, 104, 60, 76, 84, 76, 88, 72, 64, 60, 220, 74, 64, 64],
-    "tbl_hot_pool": [88, 74, 94, 88, 110, 68, 76, 74, 74, 78, 68, 68, 80, 80, 78, 64, 74, 120],
+    "tbl_hot_pool": [112, 74, 94, 88, 110, 76, 76, 74, 74, 78, 100, 110, 100, 80, 100, 64, 74, 120,
+                     130, 90, 122, 132, 100, 112, 112],
 }
 
 
@@ -1954,11 +1956,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._follow_timer.timeout.connect(self._refresh_cross_day_if_visible)
         self._follow_timer.start(30000)
 
-        # 梯度热榜（Tab 1）专属 5 秒高频巡检定时器，保障实时盯盘体验
+        # 热榜轻量巡检周期受TK更新间隔约束；无新数据不重建表格
         self._hot_pool_timer = QTimer(self)
         self._hot_pool_notification_started_ts = time.time()
         self._hot_pool_timer.timeout.connect(self._refresh_hot_pool_if_visible)
-        self._hot_pool_timer.start(5000)
+        from ats.fusion.hot_pool_feed import refresh_interval
+        self._hot_pool_timer.start(max(1, int(refresh_interval() * 1000)))
 
     def _init_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -2136,19 +2139,17 @@ class FusionLadderDialog(QWidget, WindowMixin):
             "🔎 候补持续跟踪",
             "📉 降级/淘汰记录席",
         ])
-        self.cb_hp_seat.currentIndexChanged.connect(self.refresh_hot_pool)
         row_hp.addWidget(QLabel("席位筛选:"))
         row_hp.addWidget(self.cb_hp_seat)
 
         self.cb_hp_pulse = QComboBox()
         self.cb_hp_pulse.addItem("全部板块脉冲")
-        self.cb_hp_pulse.currentIndexChanged.connect(self.refresh_hot_pool)
         row_hp.addWidget(QLabel("板块脉冲:"))
         row_hp.addWidget(self.cb_hp_pulse)
 
         self.lbl_hp_stats = QLabel("热榜就绪")
         self.lbl_hp_stats.setStyleSheet("color:#ffaa00; font-weight:bold; margin-left:10px;")
-        row_hp.addWidget(self.lbl_hp_stats)
+        self.lbl_hp_stats.setWordWrap(True)
         row_hp.addStretch(1)
 
         btn_hp_ref = QPushButton("🔄 刷新热榜")
@@ -2157,7 +2158,16 @@ class FusionLadderDialog(QWidget, WindowMixin):
         v_hp.addLayout(row_hp)
 
         self.tbl_hot_pool = self._create_interactive_table(self._HOT_POOL_HEADERS, "tbl_hot_pool")
-        self.tbl_hot_pool.sortItems(5, Qt.SortOrder.DescendingOrder)
+        self.tbl_hot_pool.sortItems(18, Qt.SortOrder.AscendingOrder)
+        if not load_config_node("fusion_hot_pool_evidence_columns_v1", False):
+            header = self.tbl_hot_pool.horizontalHeader()
+            header.moveSection(header.visualIndex(18), 0)
+            header.moveSection(header.visualIndex(19), header.visualIndex(7) + 1)
+            header.moveSection(header.visualIndex(20), header.visualIndex(19) + 1)
+            save_config_node_async("fusion_hot_pool_evidence_columns_v1", True)
+        from ats.ui.hot_pool_controls import install
+        install(self, v_hp, load_config_node, save_config_node_async)
+        v_hp.addWidget(self.lbl_hp_stats)
         v_hp.addWidget(self.tbl_hot_pool, 1)
 
         self.tabs.addTab(page_hot_pool, "🔥 梯度热榜（去弱留强）")
@@ -2481,6 +2491,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
     def _on_search_text_changed(self, text: str) -> None:
         """输入框内容变化实时响应过滤。"""
+        if self.tabs.currentIndex() == 1:
+            self.refresh_hot_pool()  # 先查询全部热榜，再截取展示上限，避免查不到第61只。
+            return
         self._apply_search_filter()
 
     def _on_search_return_pressed(self) -> None:
@@ -3689,7 +3702,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         super().showEvent(event)
         self._is_closing = False
         if hasattr(self, "_hot_pool_timer") and not self._hot_pool_timer.isActive():
-            self._hot_pool_timer.start(5000)
+            from ats.fusion.hot_pool_feed import refresh_interval
+            self._hot_pool_timer.start(max(1, int(refresh_interval() * 1000)))
         if getattr(self, "_live_render_suspended", False):
             self._live_render_suspended = False
             QTimer.singleShot(0, lambda: self._queue_shadow_refresh(self.tabs.currentIndex()))
@@ -3929,28 +3943,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def _hot_pool_filtered_count(self, hp_state) -> int:
         if hp_state is None:
             return 0
-        seat_filter = self.cb_hp_seat.currentText()
-        pulse_filter = self.cb_hp_pulse.currentData()
-        count = 0
-        for st in hp_state.seats.values():
-            reserve = bool(st.evidence.get("tracking_reserve"))
-            if ("全部在池" in seat_filter
-                    and st.seat not in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH") and not reserve
-                    and not (st.seat == "NONE" and st.evidence.get("historical_observation"))):
-                continue
-            if "核心领涨" in seat_filter and st.seat != "CORE_LEADER":
-                continue
-            if "趋势观察" in seat_filter and st.seat != "TREND_WATCH":
-                continue
-            if "底部潜伏" in seat_filter and st.seat != "BOTTOM_WATCH":
-                continue
-            if "候补持续" in seat_filter and not reserve:
-                continue
-            if "降级/淘汰" in seat_filter and st.seat != "EVICTED":
-                continue
-            if pulse_filter and st.primary_sector != pulse_filter:
-                continue
-            count += 1
+        from ats.ui.hot_pool_controls import select_rows
+        _, count = select_rows(self, hp_state, time.time(), getattr(hp_state, "_is_replay_projection", False))
         return count
 
     def _hot_pool_manual_metrics(self, hp_state) -> dict:
@@ -4009,14 +4003,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 hp_state = cached[2]
             source_label = "回放·分钟量价代理" if is_replay else "实盘观察"
             diag = hp_state.frame_diagnostics if hp_state is not None else {}
-            diagnostic_text = (f"报价{diag.get('quote_count', 0)} / 新鲜{diag.get('fresh_quote_count', 0)}"
+            diagnostic_text = (f"帧报价{diag.get('quote_count', 0)} / 帧内新鲜{diag.get('fresh_quote_count', 0)}"
                                f" / 候选{len(hp_state.candidates) if hp_state else 0}"
                                f" / 结构合格{diag.get('structure_qualified', 0)}"
                                f" / 配额待评{diag.get('structure_deferred', 0)}")
             if hp_state is not None:
                 diagnostic_text += (f" / 历史轨迹{len(hp_state.observation_history)}"
                                     f"（{hp_state.history_diagnostics.get('status', 'not_loaded')}）")
-            if hp_state is not None and not is_replay and not diag:
+            if hp_state is not None and not is_replay and "quote_count" not in diag:
                 diagnostic_text = (f"行情诊断缺失（未知，不代表报价为0） / 候选{len(hp_state.candidates)}"
                                    "；请核对行情写入进程是否已更新并重启")
             elif diag.get("quote_count", 0) and not diag.get("fresh_quote_count", 0):
@@ -4039,7 +4033,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 for cp in confirmed_pulses:
                     t_str = time.strftime("%H:%M", time.localtime(cp.first_pulse_ts)) if cp.first_pulse_ts > 0 else "--:--"
                     self.cb_hp_pulse.addItem(f"{cp.sector_name} (群起{cp.active_count}/{cp.valid_count} 覆盖{int(cp.coverage_ratio*100)}% 始于{t_str})", cp.sector_key)
-                idx = self.cb_hp_pulse.findText(curr_sel)
+                saved_pulse = getattr(self, "_hp_options", {}).get("pulse")
+                idx = self.cb_hp_pulse.findData(saved_pulse) if saved_pulse else self.cb_hp_pulse.findText(curr_sel)
                 if idx >= 0:
                     self.cb_hp_pulse.setCurrentIndex(idx)
                 self.cb_hp_pulse.blockSignals(False)
@@ -4049,34 +4044,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         "未读取到当日热榜状态；可运行按日回放重算观察榜")
                 self._fill_table_hint(self.tbl_hot_pool, f"{day} {hint}")
                 self.lbl_hp_stats.setText(f"{day} {hint}")
+                FusionLadderDialog._set_status(self, f"{day} {hint}")
                 return
 
-            seat_filter = self.cb_hp_seat.currentText()
-            pulse_filter_data = self.cb_hp_pulse.currentData()
-
-            target_seats = []
-            for code, st in hp_state.seats.items():
-                reserve = bool(st.evidence.get("tracking_reserve"))
-                if ("全部在池" in seat_filter and st.seat not in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH")
-                        and not reserve and not (st.seat == "NONE" and st.evidence.get("historical_observation"))):
-                    continue
-                elif "全部席位" in seat_filter:
-                    pass
-                elif "核心领涨" in seat_filter and st.seat != "CORE_LEADER":
-                    continue
-                elif "趋势观察" in seat_filter and st.seat != "TREND_WATCH":
-                    continue
-                elif "底部潜伏" in seat_filter and st.seat != "BOTTOM_WATCH":
-                    continue
-                elif "候补持续" in seat_filter and not reserve:
-                    continue
-                elif "降级/淘汰" in seat_filter and st.seat != "EVICTED":
-                    continue
-
-                if pulse_filter_data and st.primary_sector != pulse_filter_data:
-                    continue
-
-                target_seats.append(st)
+            from ats.ui.hot_pool_controls import select_rows, options, preserve_table
+            old_names = getattr(self, "_hp_names", {})
+            self._hp_names = {code: old_names.get(code) or name_of(code) for code in hp_state.seats}
+            target_seats, filtered_count = select_rows(self, hp_state, time.time(), is_replay)
 
             # 统计
             current_rows = [s for s in hp_state.seats.values() if is_replay or (
@@ -4088,182 +4062,256 @@ class FusionLadderDialog(QWidget, WindowMixin):
             n_bottom = sum(1 for s in current_rows if s.seat == "BOTTOM_WATCH")
             n_reserve = sum(bool(s.evidence.get("tracking_reserve")) for s in current_rows)
             n_evicted = sum(1 for s in hp_state.seats.values() if s.seat == "EVICTED" and not s.evidence.get("tracking_reserve"))
-            self.lbl_hp_stats.setText(f"{source_label} | 👑核心:{n_core} | 📈趋势:{n_trend} | 🌱底部:{n_bottom} | 🔎候补:{n_reserve} | 📉淘汰:{n_evicted} | 历史轨迹:{len(hp_state.observation_history)} | 共筛选:{len(target_seats)}只")
+            newest = max((float(s.evidence.get("last_quote_ts") or s.last_valid_ts or 0)
+                          for s in hp_state.seats.values()), default=0)
+            newest = max(newest, max((float((s.evidence.get("retained_quote") or {}).get("ts", 0))
+                                      for s in hp_state.seats.values()), default=0))
+            history_newest = max((float(r.get("last_ts", 0)) for rows in hp_state.observation_history.values()
+                                  for r in rows), default=0)
+            stamp = newest or history_newest
+            updated = time.strftime("%m-%d %H:%M:%S", time.localtime(stamp)) if stamp else "未知"
+            read_time = time.strftime("%H:%M:%S")
+            stats = (f"{source_label} | 核心:{n_core} | 趋势:{n_trend} | 底部:{n_bottom} | 候补:{n_reserve}"
+                     f" | 淘汰:{n_evicted} | 历史轨迹:{len(hp_state.observation_history)}"
+                     f" | 筛选:{filtered_count} / 展示:{len(target_seats)}"
+                     f" | 数据:{updated} | 读取:{read_time}"
+                     f" | 留存报价:{diag.get('retained_quote_count', 0)}"
+                     f" | 资金核验有效:{diag.get('real_flow_valid', 0)}（缺失未知） | {diagnostic_text}")
+            self.lbl_hp_stats.setText(stats)
+            FusionLadderDialog._set_status(self, stats, f"热榜 当前{n_core+n_trend+n_bottom} / 展示{len(target_seats)}")
+            signature = (day, is_replay, hp_state.last_valid_ts, n_core, n_trend, n_bottom, n_reserve,
+                         repr(options(self)), tuple((st.code, st.last_valid_ts, st.watch_score, st.price,
+                             (hp_state.observation_history.get(st.code) or [{}])[-1].get("last_ts"),
+                             abs(time.time() - float(st.evidence.get("last_quote_ts") or st.last_valid_ts or 0)) <= 60,
+                             abs(time.time() - float((st.evidence.get("selection_evidence") or {}).get("source_ts") or 0)) <= 300,
+                             (st.evidence.get("retained_quote") or {}).get("ts"),
+                             (st.evidence.get("retained_quote") or {}).get("price"))
+                             for st in target_seats))
+            if signature == getattr(self, "_hp_render_signature", None):
+                return
             if not target_seats:
                 self._fill_table_hint(self.tbl_hot_pool, f"{source_label}：当前筛选无在席标的；{diagnostic_text}；详见统计提示")
                 return
 
-            self.tbl_hot_pool.setSortingEnabled(False)
-            self.tbl_hot_pool.clearSpans()
-            self.tbl_hot_pool.setRowCount(len(target_seats))
+            with preserve_table(self.tbl_hot_pool):
+                self.tbl_hot_pool.setSortingEnabled(False)
+                self.tbl_hot_pool.clearSpans()
+                self.tbl_hot_pool.setRowCount(len(target_seats))
 
-            SEAT_DISPLAY = {
-                "CORE_LEADER": "👑 核心领涨",
-                "TREND_WATCH": "📈 趋势观察",
-                "BOTTOM_WATCH": "🌱 底部潜伏",
-                "EVICTED": "📉 降级/淘汰",
-            }
-            CONFIRM_DISPLAY = {
-                "SECTOR_CONFIRMED": "✅ 已确认",
-                "CONFIRMED": "✅ 已确认",
-                "PENDING_SECTOR": "⏳ 待板块确认",
-                "DECAY_WATCH": "⚠️ 脉冲衰减",
-                "UNCONFIRMED": "⏳ 待确认",
-            }
-            SOURCE_DISPLAY = {
-                "premarket_seed": "盘前种子",
-                "intraday_sector_pulse": "脉冲激活",
-                "intraday_structure": "独立结构发现",
-                "historical_strength": "历史结构接续",
-                "fused_signal": "融合梯度接续",
-                "cross_day_carry": "跨日继承",
-                "delayed_budget_activation": "预算延迟激活",
-                "seed": "盘前种子",
-                "pulse_activate": "脉冲激活",
-                "carry": "跨日继承",
-            }
+                SEAT_DISPLAY = {
+                    "CORE_LEADER": "👑 核心领涨",
+                    "TREND_WATCH": "📈 趋势观察",
+                    "BOTTOM_WATCH": "🌱 底部潜伏",
+                    "EVICTED": "📉 降级/淘汰",
+                }
+                CONFIRM_DISPLAY = {
+                    "SECTOR_CONFIRMED": "✅ 已确认",
+                    "CONFIRMED": "✅ 已确认",
+                    "PENDING_SECTOR": "⏳ 待板块确认",
+                    "DECAY_WATCH": "⚠️ 脉冲衰减",
+                    "UNCONFIRMED": "⏳ 待确认",
+                }
+                SOURCE_DISPLAY = {
+                    "premarket_seed": "盘前种子",
+                    "intraday_sector_pulse": "脉冲激活",
+                    "intraday_structure": "独立结构发现",
+                    "historical_strength": "历史结构接续",
+                    "fused_signal": "融合梯度接续",
+                    "cross_day_carry": "跨日继承",
+                    "delayed_budget_activation": "预算延迟激活",
+                    "seed": "盘前种子",
+                    "pulse_activate": "脉冲激活",
+                    "carry": "跨日继承",
+                }
 
-            for row_idx, st in enumerate(target_seats):
-                s_disp = SEAT_DISPLAY.get(st.seat, st.seat)
-                history = hp_state.observation_history.get(st.code, [])
-                historical_only = st.seat == "NONE" and st.evidence.get("historical_observation")
-                if historical_only:
-                    s_disp = "📚 连续观察"
-                tracking_reserve = bool(st.evidence.get("tracking_reserve"))
-                if tracking_reserve:
-                    s_disp = "🔎 候补持续跟踪"
-                quote_status = st.evidence.get("freshness")
-                replay_retained = is_replay and quote_status == "stale"
-                stale_quote = quote_status in ("stale", "awaiting_quote", "warming_up") and not replay_retained
-                quote_ts = float(st.evidence.get("last_quote_ts") or st.last_valid_ts or 0)
-                if not is_replay and not (quote_ts > 0 and abs(time.time() - quote_ts) <= 60):
-                    stale_quote = True
-                if stale_quote:
-                    s_disp += "（待更新）"
-                elif replay_retained:
-                    s_disp += "（末次有效观察）"
-                nm = name_of(st.code)
-                pulse = hp_state.sector_engine.pulses.get(st.primary_sector)
-                sec_disp = pulse.sector_name if pulse else (st.primary_sector.split(":", 1)[-1] if ":" in st.primary_sector else st.primary_sector)
+                for row_idx, st in enumerate(target_seats):
+                    s_disp = SEAT_DISPLAY.get(st.seat, st.seat)
+                    history = hp_state.observation_history.get(st.code, [])
+                    historical_only = st.seat == "NONE" and st.evidence.get("historical_observation")
+                    if historical_only:
+                        s_disp = "📚 连续观察"
+                    tracking_reserve = bool(st.evidence.get("tracking_reserve"))
+                    if tracking_reserve:
+                        s_disp = "🔎 候补持续跟踪"
+                    quote_status = st.evidence.get("freshness")
+                    replay_retained = is_replay and quote_status == "stale"
+                    stale_quote = quote_status in ("stale", "awaiting_quote", "warming_up") and not replay_retained
+                    quote_ts = float(st.evidence.get("last_quote_ts") or st.last_valid_ts or 0)
+                    if not is_replay and not (quote_ts > 0 and abs(time.time() - quote_ts) <= 60):
+                        stale_quote = True
+                    if stale_quote:
+                        s_disp += "（待更新）"
+                    elif replay_retained:
+                        s_disp += "（末次有效观察）"
+                    nm = self._hp_names.get(st.code) or name_of(st.code)
+                    pulse = hp_state.sector_engine.pulses.get(st.primary_sector)
+                    sec_disp = pulse.sector_name if pulse else (st.primary_sector.split(":", 1)[-1] if ":" in st.primary_sector else st.primary_sector)
 
-                obs_today = float(getattr(st, "first_observed_ts_today", 0.0) or 0.0)
-                obs_any = float(getattr(st, "first_observed_ts", 0.0) or 0.0)
-                actual_times = [r.get("first_observed_ts", 0) for r in history if r.get("first_observed_ts", 0) > 0]
-                if actual_times:
-                    obs_any = min(actual_times + ([obs_any] if obs_any > 0 else []))
-                cand = hp_state.candidates.get(st.code) if hp_state and hp_state.candidates else None
-                source_raw = cand.source if cand else "seed"
+                    obs_today = float(getattr(st, "first_observed_ts_today", 0.0) or 0.0)
+                    obs_any = float(getattr(st, "first_observed_ts", 0.0) or 0.0)
+                    actual_times = [r.get("first_observed_ts", 0) for r in history if r.get("first_observed_ts", 0) > 0]
+                    if actual_times:
+                        obs_any = min(actual_times + ([obs_any] if obs_any > 0 else []))
+                    cand = hp_state.candidates.get(st.code) if hp_state and hp_state.candidates else None
+                    source_raw = cand.source if cand else "seed"
 
-                lead_sec_str = "--"
-                if pulse and pulse.first_pulse_ts > 0:
-                    if obs_today > 0:
-                        diff_s = int(obs_today - pulse.first_pulse_ts)
-                        if abs(diff_s) > 28800 or (source_raw in ("carry", "cross_day_carry") and diff_s < -3600):
-                            lead_sec_str = "跨日先手"
-                        elif diff_s <= 0:
-                            lead_sec_str = f"率先+{abs(diff_s)}s"
-                        else:
-                            lead_sec_str = f"跟风+{diff_s}s"
-                    elif obs_any > 0:
-                        if source_raw in ("carry", "cross_day_carry") or (pulse.first_pulse_ts - obs_any) > 28800:
-                            lead_sec_str = "跨日先手"
-                        else:
-                            diff_s = int(obs_any - pulse.first_pulse_ts)
-                            if diff_s <= 0:
+                    lead_sec_str = "--"
+                    if pulse and pulse.first_pulse_ts > 0:
+                        if obs_today > 0:
+                            diff_s = int(obs_today - pulse.first_pulse_ts)
+                            if abs(diff_s) > 28800 or (source_raw in ("carry", "cross_day_carry") and diff_s < -3600):
+                                lead_sec_str = "跨日先手"
+                            elif diff_s <= 0:
                                 lead_sec_str = f"率先+{abs(diff_s)}s"
                             else:
                                 lead_sec_str = f"跟风+{diff_s}s"
+                        elif obs_any > 0:
+                            if source_raw in ("carry", "cross_day_carry") or (pulse.first_pulse_ts - obs_any) > 28800:
+                                lead_sec_str = "跨日先手"
+                            else:
+                                diff_s = int(obs_any - pulse.first_pulse_ts)
+                                if diff_s <= 0:
+                                    lead_sec_str = f"率先+{abs(diff_s)}s"
+                                else:
+                                    lead_sec_str = f"跟风+{diff_s}s"
 
-                confirm_disp = CONFIRM_DISPLAY.get(st.sector_confirm_state, st.sector_confirm_state)
-                source_str = SOURCE_DISPLAY.get(source_raw, source_raw)
-                if history:
-                    source_str += f"·{len(history)}日轨迹"
-                    if len(history) > 1:
-                        delta = (history[-1].get("score", 0) or 0) - (history[-2].get("score", 0) or 0)
-                        source_str += "·增强" if delta > 0 else "·减弱" if delta < 0 else "·持平"
-                strength = st.evidence.get("structure_strength") or {}
-                stage_name = {"BREAKOUT": "结构突破", "TREND_HOLD": "趋势承接",
-                              "TREND_RETEST": "趋势回测", "RECLAIM": "结构收复"}.get(strength.get("stage"), "")
-                if stage_name:
-                    source_str += f"·{stage_name}"
-
-                if tracking_reserve:
-                    reason_disp = "主榜让位，结构仍受跟踪"
-                elif st.eviction_reason:
-                    reason_disp = translate_reason_to_cn(st.eviction_reason)
-                else:
-                    reason_disp = "观察中" if st.seat != "EVICTED" else "破位淘汰"
-
-                t_obs = (time.strftime("%H:%M:%S" if today_str(obs_any) == day else "%m-%d %H:%M",
-                                       time.localtime(obs_any)) if obs_any > 0 else "--:--:--")
-                t_alr = time.strftime("%H:%M:%S", time.localtime(st.first_alert_ts)) if st.first_alert_ts > 0 else "--:--:--"
-
-                cur_px = getattr(st, "price", 0.0) or st.peak_price
-                cur_pct = getattr(st, "pct", 0.0)
-                # 10V 状态显式区分当前是否仍在线上 (线上 vs 失守/水下)
-                is_above = getattr(st, "is_above_10v", False)
-                if st.ref_10v <= 0:
-                    v10_disp = "基准不可用"
-                elif is_above:
-                    v10_disp = "线上"
-                elif st.first_10v_reclaim_ts > 0:
-                    v10_disp = "失守(线下)"
-                else:
-                    v10_disp = "水下"
-
-                vals = [
-                    s_disp, st.code, nm, confirm_disp, sec_disp,
-                    st.evidence.get("tracking_score", st.watch_score) if tracking_reserve else st.watch_score,
-                    lead_sec_str, cur_px, f"{cur_pct:+.2f}%",
-                    f"{st.alpha_vs_sector:+.2f}%", v10_disp,
-                    "承接" if st.evidence.get("intraday_supported") or strength.get("vwap_supported") else "待确认", t_obs, t_alr, source_str,
-                    st.evidence.get("tracking_reserve_bars", 0) if tracking_reserve else st.sustained_bars,
-                    f"{st.max_drawdown_pct:.1f}%", reason_disp
-                ]
-                if st.evidence.get("sector_freshness") == "unavailable":
-                    vals[9] = "--"
-                if stale_quote:
-                    for col in (5, 7, 8, 9, 10, 11):
-                        vals[col] = "--"
+                    confirm_disp = CONFIRM_DISPLAY.get(st.sector_confirm_state, st.sector_confirm_state)
+                    source_str = SOURCE_DISPLAY.get(source_raw, source_raw)
                     if history:
-                        vals[5] = f"历史{history[-1].get('score', '--')}"
-                if history and not obs_any:
-                    first_history = next((r.get("first_qualified_ts") for r in history if r.get("first_qualified_ts")), None)
-                    if first_history:
-                        vals[12] = "历史" + time.strftime("%m-%d %H:%M", time.localtime(first_history))
-                if historical_only:
-                    vals[15] = sum(r.get("supported_bars", 0) for r in history)
-                    vals[17] = "历史结构待今日确认" if stale_quote else "今日结构待确认"
+                        source_str += f"·{len(history)}日轨迹"
+                        if len(history) > 1:
+                            delta = (history[-1].get("score", 0) or 0) - (history[-2].get("score", 0) or 0)
+                            source_str += "·增强" if delta > 0 else "·减弱" if delta < 0 else "·持平"
+                    strength = st.evidence.get("structure_strength") or {}
+                    stage_name = {"BREAKOUT": "结构突破", "TREND_HOLD": "趋势承接",
+                                  "TREND_RETEST": "趋势回测", "RECLAIM": "结构收复"}.get(strength.get("stage"), "")
+                    if stage_name:
+                        source_str += f"·{stage_name}"
 
-                from ats.ui.hot_pool_presenter import details, presentation
-                info = presentation(st, history, time.time(), replay=is_replay)
-                info["fresh"] = not stale_quote
-                if replay_retained:
-                    info["status_label"] = "回放留存（末次有效观察）"
-                source_tip = details(st, history, info)
-                for col_idx, val in enumerate(vals):
-                    item = FusionSortItem(str(val))
-                    if col_idx == 14:
-                        item.setToolTip(source_tip)
-                        item.setData(Qt.ItemDataRole.UserRole + 101, (st, history, info))
-                    if col_idx == 0:
-                        if tracking_reserve:
-                            item.setForeground(QColor("#69bfff"))
-                        elif st.seat == "CORE_LEADER":
-                            item.setForeground(QColor("#ff3344"))
-                        elif st.seat == "TREND_WATCH":
-                            item.setForeground(QColor("#ffaa00"))
-                        elif st.seat == "BOTTOM_WATCH":
-                            item.setForeground(QColor("#00e676"))
-                        elif st.seat == "EVICTED":
-                            item.setForeground(QColor("#888888"))
-                    elif col_idx in (8, 9):
-                        item.setForeground(QColor("#ff5c5c" if "+" in str(val) else "#00ff88"))
-                    self.tbl_hot_pool.setItem(row_idx, col_idx, item)
+                    if tracking_reserve:
+                        reason_disp = "主榜让位，结构仍受跟踪"
+                    elif st.eviction_reason:
+                        reason_disp = translate_reason_to_cn(st.eviction_reason)
+                    else:
+                        reason_disp = "观察中" if st.seat != "EVICTED" else "破位淘汰"
 
-            self.tbl_hot_pool.setSortingEnabled(True)
-            self.lbl_status.setText(f"状态: 热榜已刷新 ({len(target_seats)}只在席)")
+                    t_obs = (time.strftime("%H:%M:%S" if today_str(obs_any) == day else "%m-%d %H:%M",
+                                           time.localtime(obs_any)) if obs_any > 0 else "--:--:--")
+                    t_alr = time.strftime("%H:%M:%S", time.localtime(st.first_alert_ts)) if st.first_alert_ts > 0 else "--:--:--"
 
+                    cur_px = getattr(st, "price", 0.0) or st.peak_price
+                    cur_pct = getattr(st, "pct", 0.0)
+                    # 10V 状态显式区分当前是否仍在线上 (线上 vs 失守/水下)
+                    is_above = getattr(st, "is_above_10v", False)
+                    if st.ref_10v <= 0:
+                        v10_disp = "基准不可用"
+                    elif is_above:
+                        v10_disp = "线上"
+                    elif st.first_10v_reclaim_ts > 0:
+                        v10_disp = "失守(线下)"
+                    else:
+                        v10_disp = "水下"
+
+                    vals = [
+                        s_disp, st.code, nm, confirm_disp, sec_disp,
+                        st.evidence.get("tracking_score", st.watch_score) if tracking_reserve else st.watch_score,
+                        lead_sec_str, cur_px, f"{cur_pct:+.2f}%",
+                        f"{st.alpha_vs_sector:+.2f}%", v10_disp,
+                        "承接" if st.evidence.get("intraday_supported") or strength.get("vwap_supported") else "待确认", t_obs, t_alr, source_str,
+                        st.evidence.get("tracking_reserve_bars", 0) if tracking_reserve else st.sustained_bars,
+                        f"{st.max_drawdown_pct:.1f}%", reason_disp
+                    ]
+                    if st.evidence.get("sector_freshness") == "unavailable":
+                        vals[9] = "--"
+                    if stale_quote:
+                        for col in (5, 7, 8, 9, 10, 11):
+                            vals[col] = "--"
+                        if history:
+                            vals[5] = f"历史{history[-1].get('score', '--')}"
+                    if history and not obs_any:
+                        first_history = next((r.get("first_qualified_ts") for r in history if r.get("first_qualified_ts")), None)
+                        if first_history:
+                            vals[12] = "历史" + time.strftime("%m-%d %H:%M", time.localtime(first_history))
+                    if historical_only:
+                        vals[15] = sum(r.get("supported_bars", 0) for r in history)
+                        vals[17] = "历史结构待今日确认" if stale_quote else "今日结构待确认"
+
+                    from ats.ui.hot_pool_presenter import details, presentation
+                    info = presentation(st, history, time.time(), replay=is_replay)
+                    info["fresh"] = not stale_quote
+                    if stale_quote and history:
+                        vals[5] = f"历史{info['score']:.2f}" if info["score"] is not None else "--"
+                    if replay_retained:
+                        info["status_label"] = "回放留存（末次有效观察）"
+                    source_tip = details(st, history, info)
+                    if self.tbl_hot_pool.columnCount() > 18:
+                        external = info["evidence"]
+                        local = info["local"]
+                        def amount_text(value, scale):
+                            from ats.ui.hot_pool_presenter import finite
+                            numeric = finite(value)
+                            return f"{numeric / scale:.2f}" if numeric is not None else "未知"
+                        vals += [info["label"], amount_text(info["last_price"], 1), info["observed_date"],
+                                 amount_text(local.get("direction_amount_yuan"), 1e4),
+                                 "有效" if external.get("funds_status") == "valid" else "未知/过期",
+                                 amount_text(external.get("float_cap_yuan"), 1e8),
+                                 amount_text(external.get("liquidity_amount_yuan"), 1e8)]
+                    retained = st.evidence.get("retained_quote") or {}
+                    if stale_quote and retained.get("percent") is not None:
+                        vals[8] = f"留存{retained['percent']:+.2f}%"
+                    if stale_quote and history and self.tbl_hot_pool.columnCount() > 18:
+                        past_strength = history[-1].get("strength") or {}
+                        past_ref = past_strength.get("ref_10v")
+                        past_price = history[-1].get("last_price")
+                        if past_ref and past_price:
+                            vals[10] = "历史线上" if past_price >= past_ref else "历史线下"
+                        else:
+                            vals[10] = "历史未核验"
+                        vals[11] = "历史承接" if past_strength.get("vwap_supported") else "历史待修复"
+                        if info["local"].get("continuous_positive"):
+                            vals[11] += "·连续正向"
+                    if historical_only:
+                        vals[16] = f"{info['drawdown']:.2f}%" if info["drawdown"] is not None else "--"
+                    for col_idx, val in enumerate(vals):
+                        item = self.tbl_hot_pool.item(row_idx, col_idx)
+                        if item is None:
+                            item = FusionSortItem(str(val))
+                        else:
+                            item.setText(str(val))
+                        if hasattr(item, "set_raw_value"):
+                            item.set_raw_value(val)
+                        item.setToolTip("")
+                        item.setData(Qt.ItemDataRole.UserRole + 101, None)
+                        item.setForeground(QColor("#c8ced9"))
+                        if col_idx in (5, 18, 19, 20) and hasattr(item, "set_raw_value"):
+                            raw = {5: info["score"], 18: info["priority"], 19: info["last_price"], 20: info["observed_ts"]}[col_idx]
+                            if col_idx == 20 and raw is not None:
+                                raw /= 60  # 复用通用排序器的数值范围，保留分钟时间顺序。
+                            item.set_raw_value(raw)
+                        if col_idx == 14:
+                            item.setToolTip(source_tip)
+                            item.setData(Qt.ItemDataRole.UserRole + 101, (st, history, info))
+                        if col_idx == 0:
+                            if tracking_reserve:
+                                item.setForeground(QColor("#69bfff"))
+                            elif st.seat == "CORE_LEADER":
+                                item.setForeground(QColor("#ff3344"))
+                            elif st.seat == "TREND_WATCH":
+                                item.setForeground(QColor("#ffaa00"))
+                            elif st.seat == "BOTTOM_WATCH":
+                                item.setForeground(QColor("#00e676"))
+                            elif st.seat == "EVICTED":
+                                item.setForeground(QColor("#888888"))
+                        elif col_idx in (8, 9):
+                            item.setForeground(QColor("#ff5c5c" if "+" in str(val) else "#00ff88"))
+                        if self.tbl_hot_pool.item(row_idx, col_idx) is not item:
+                            self.tbl_hot_pool.setItem(row_idx, col_idx, item)
+
+                self.tbl_hot_pool.setSortingEnabled(True)
+                if hasattr(self, "_apply_search_filter"):
+                    self._apply_search_filter(self.tbl_hot_pool)
+
+            self._hp_render_signature = signature
             if not is_replay:
                 self._consume_hot_pool_alerts(hp_state, bool(cached[3]), day)
         except Exception:
@@ -4355,11 +4403,20 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 same_process = state is not None and state.current_trade_date == day
                 acquired = same_process and state._state_lock.acquire(timeout=0.2)
                 try:
-                    snapshot = HotPoolState.from_dict(state.to_dict()) if acquired else load_hot_pool_state(day, log_dir)
+                    cached = getattr(self, "_hot_pool_loaded_snapshot", None)
+                    old = cached[2] if cached and cached[:2] == (day, log_dir) else None
+                    unchanged = (acquired and old is not None and old.last_valid_ts == state.last_valid_ts
+                                 and old.history_diagnostics == state.history_diagnostics
+                                 and len(old.observation_history) == len(state.observation_history)
+                                 and len(old.seats) == len(state.seats) and len(old.candidates) == len(state.candidates))
+                    snapshot = old if unchanged else HotPoolState.from_dict(state.to_dict()) if acquired else load_hot_pool_state(day, log_dir)
                     same_process = bool(acquired)
                 finally:
                     if acquired:
                         state._state_lock.release()
+                if day == today_str() and not FusionLadderDialog._is_trading_window(self):
+                    from ats.ui.hot_pool_retained import load_retained, overlay
+                    snapshot = overlay(snapshot, load_retained(day, time.time(), force=bool(request_id and force)))
                 result["snapshot"] = (day, log_dir, snapshot, same_process)
                 result["source"] = "same_process" if same_process else "snapshot_file"
             except Exception as exc:
@@ -4454,13 +4511,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
                            f" | 主榜:{metrics['main']} | 候补:{metrics['reserve']} | 淘汰:{metrics['evicted']}"
                            f" | 筛选:{metrics['filtered']} | log_dir={log_dir_text}"
                            + (" | 空数据" if metrics["empty"] else ""))
-                if state is not None and not metrics["diagnostics"]:
+                if state is not None and "quote_count" not in metrics["diagnostics"]:
                     summary = summary.replace("快照报价:0/快照新鲜:0", "快照报价:未知/快照新鲜:未知")
                     summary += " | 行情诊断缺失：请核对行情写入进程是否已更新并重启"
                 self.lbl_hp_stats.setText(summary)
                 self.lbl_hp_stats.setToolTip(summary + f"\nframe_source={diag_source}\nframe_diagnostics={metrics['diagnostics']}")
                 self.lbl_status.setText(f"状态：刷新#{request_id} {day} {frame_change} age:{age_text} | {elapsed:.2f}s")
-                self.lbl_status.setToolTip(summary)
+                FusionLadderDialog._set_status(self, summary)
                 _hot_pool_log(logging.INFO, "[HotPoolManual] request=%s day=%s source=%s completed log_dir=%s last_valid_ts=%.3f age_seconds=%s frame_change=%s frame_source=%s elapsed=%.3fs quote_count=%d fresh_snapshot=%d candidates=%d main=%d reserve=%d evicted=%d filtered=%d empty=%s",
                             request_id, day, source, log_dir_text, frame_ts, age_text, frame_change, diag_source,
                             elapsed, metrics["quotes"], metrics["fresh"], metrics["candidates"], metrics["main"],
@@ -4713,7 +4770,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def _refresh_hot_pool_if_visible(self) -> None:
         """后台轻量轮询独立于窗口与页签；只有渲染受可见状态约束。"""
         trading = FusionLadderDialog._is_trading_window(self)
-        interval = 5000 if trading else 60000
+        from ats.fusion.hot_pool_feed import refresh_interval
+        interval = max(1, int(refresh_interval(trading) * 1000))
         timer = getattr(self, "_hot_pool_timer", None)
         if timer is not None and timer.interval() != interval:
             timer.setInterval(interval)
@@ -4733,7 +4791,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
             return
         idx = self.tabs.currentIndex()
         if idx == 1:
-            interval = 5 if self._is_trading_window() else 60
+            from ats.fusion.hot_pool_feed import refresh_interval
+            interval = refresh_interval(self._is_trading_window())
             now = time.monotonic()
             if now - getattr(self, "_hot_pool_last_auto_render", -1e9) < interval:
                 return
@@ -6236,6 +6295,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 event.ignore()
                 return
         self._is_closing = True
+        flush_options = getattr(self, "_flush_hot_pool_options", None)
+        if flush_options is not None:
+            flush_options()
         for name in ("_hot_pool_timer", "_hot_pool_result_timer"):
             timer = getattr(self, name, None)
             if timer is not None:

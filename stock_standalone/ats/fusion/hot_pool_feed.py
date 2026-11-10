@@ -6,6 +6,17 @@ import pandas as pd
 from collections import deque
 
 
+def refresh_interval(trading=True):
+    from JohnsonUtil import commonTips as cct
+    try:
+        base = float(cct.duration_sleep_time)
+        if not np.isfinite(base) or base <= 0:
+            raise ValueError("invalid TK interval")
+        return max(.1, min(10.0 if trading else 60.0, base))
+    except (TypeError, ValueError, AttributeError):
+        return 10.0 if trading else 60.0
+
+
 def verified_daily_mean(daily):
     value = daily.get("vol_ma5")
     return value if daily.get("vwap_prev9_volume", 0) > 0 and value and np.isfinite(value) and value > 0 else None
@@ -166,18 +177,23 @@ def run_observer(shadow, stop_event, interval=10.0):
     from ats.fusion.adapter import today_str
     from ats.fusion.replay import DayReplay
     from ats.fusion.context import get_daily_context
+    from ats.fusion.selection_evidence import SelectionEvidence, evidence_directory
 
     logger = logging.getLogger(__name__)
     collector = None
+    selection = SelectionEvidence()
+    from ats.fusion.posthoc_evidence import PosthocCache
+    posthoc = PosthocCache()
     profiles, profile_day, days, daily_means, references, samples = {}, "", [], {}, {}, {}
     last_error = 0.0
+    last_signature = None
     while not stop_event.is_set():
         try:
             if cct.get_trade_date_status() and cct.get_work_time_duration():
                 if collector is None:
                     collector = Sina(readonly=True)
                     collector._snapshot_only = True
-                    collector.sina_limit_time = interval
+                collector.sina_limit_time = min(interval, refresh_interval(True))
                 day = today_str()
                 if day != profile_day:
                     replay = DayReplay()
@@ -193,12 +209,25 @@ def run_observer(shadow, stop_event, interval=10.0):
                         profile_day = day
                     del replay
                 raw = collector.all
+                if raw is not None and not raw.empty:
+                    columns = [k for k in ("ticktime", "trade", "close", "volume", "turnover", "amount") if k in raw]
+                    signature = (day, len(raw), int(pd.util.hash_pandas_object(raw[columns], index=True).sum()))
+                    if signature == last_signature:
+                        raw = None
+                    else:
+                        last_signature = signature
                 if raw is not None and not raw.empty and not stop_event.is_set():
                     frame = prepare_frame(raw, profiles, daily_means, references, samples)
                     frame.attrs["volume_reference_days"] = days
-                    shadow.step_hot_pool(frame, time.time())
+                    now = time.time()
+                    posthoc.refresh(evidence_directory(), now)
+                    selection.refresh(evidence_directory(), now)
+                    frame.attrs["selection_evidence"] = {str(code): selection.view(str(code), now)
+                                                         for code in frame.index}
+                    frame.attrs["selection_diagnostics"] = dict(selection.diagnostics)
+                    shadow.step_hot_pool(frame, now)
         except Exception:
             if time.monotonic() - last_error >= 60:
                 logger.warning("[HotPoolFeed] 独立观察报价读取失败，保留历史并等待重试", exc_info=True)
                 last_error = time.monotonic()
-        stop_event.wait(interval)
+        stop_event.wait(min(interval, refresh_interval(cct.get_work_time_duration())))

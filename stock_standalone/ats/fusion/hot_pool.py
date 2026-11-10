@@ -753,6 +753,7 @@ class HotPoolState:
         self.observation_history: Dict[str, List[Dict[str, Any]]] = {}
         self.history_diagnostics: Dict[str, Any] = {}
         self.quote_volume_windows: Dict[str, Any] = {}
+        self.local_turnover_state: Dict[str, Any] = {}
         self.quote_volume_references: Dict[str, Any] = {}
         self.premarket_seed_completed = False
         self._intraday_activated_codes: Set[str] = set()
@@ -1007,6 +1008,9 @@ class HotPoolState:
                 rejected["stale_quote"] = rejected.get("stale_quote", 0) + 1
                 continue
             fresh_count += 1
+            from ats.fusion.local_turnover import advance
+            local = advance(self.local_turnover_state.get(code), q, event_ts)
+            self.local_turnover_state[code] = local
             daily = daily_ctx_getter(code, trade_date) or {}
             dual = evaluate_10v_quality(daily, obs_map.get(code), trade_date,
                 today_vwap=_finite(q.get("vwap")),
@@ -1017,6 +1021,7 @@ class HotPoolState:
             history_ratio = _finite(q.get("history_volume_ratio"), float("nan"))
             evidence["history_volume_ratio"] = history_ratio if math.isfinite(history_ratio) else None
             evidence.update(freshness="same_day", source=q.get("source", "quote"), trade_date=trade_date)
+            evidence["local_turnover"] = {k: v for k, v in local.items() if k != "points"}
             if evidence["qualified"] or code in self.candidates:
                 structures[code] = evidence
             pending_history = (code in self.candidates
@@ -1094,6 +1099,8 @@ class HotPoolState:
                     eviction_reason=old_st.eviction_reason,
                     evidence={"freshness": "awaiting_quote", "source": "cross_day_carry", "trade_date": trade_date,
                               "historical_observation": True,
+                              "selection_evidence": {"status": "unknown", "native_finance": copy.deepcopy(
+                                  (old_st.evidence.get("selection_evidence") or {}).get("native_finance"))},
                               "previous_session": {"trade_date": old_st.trade_date,
                                   "sustained_bars": old_st.sustained_bars,
                                   "max_drawdown_pct": old_st.max_drawdown_pct,
@@ -1426,6 +1433,16 @@ class HotPoolState:
                                last_quote_ts=q_ts, structure_strength=strength,
                                intraday_supported=bool(above_vwap and vol_valid),
                                sector_freshness=best_pulse.freshness if best_pulse else "unavailable")
+            from ats.fusion.finance_evidence import merge_cap
+            selection = copy.deepcopy(q.get("selection_evidence") or {"status": "unknown"})
+            actual_amount = _finite(q.get("amount"), float("nan"))
+            if q.get("source") == "sina_observer_readonly" and math.isfinite(actual_amount) and actual_amount > 0:
+                selection.update(liquidity_amount_yuan=actual_amount, liquidity_source=q["source"],
+                                 liquid=actual_amount >= 1e8)
+            prior_finance = (st.evidence.get("selection_evidence") or {}).get("native_finance")
+            selection = merge_cap(selection, code, px, q_ts, event_ts, retained=prior_finance)
+            st.evidence["selection_evidence"] = selection
+            st.evidence["local_turnover"] = strength.get("local_turnover") or {}
             st.evidence["seat_scores"] = {
                 "BOTTOM_WATCH": self.compute_base_watch_score(q, daily, best_pulse),
                 "TREND_WATCH": self.compute_trend_watch_score(q, daily, best_pulse, dual_10v),
@@ -2016,6 +2033,7 @@ class HotPoolState:
             "observation_history": copy.deepcopy(self.observation_history),
             "history_diagnostics": copy.deepcopy(self.history_diagnostics),
             "quote_volume_windows": copy.deepcopy(self.quote_volume_windows),
+            "local_turnover_state": copy.deepcopy(self.local_turnover_state),
             "quote_volume_references": copy.deepcopy(self.quote_volume_references),
             "premarket_seed_completed": self.premarket_seed_completed,
             "recovery_warmup_until": self._recovery_warmup_until,
@@ -2050,6 +2068,7 @@ class HotPoolState:
         instance.market_evidence = data.get("market_evidence") or {}
         instance.frame_diagnostics = data.get("frame_diagnostics") or {}
         instance.observation_history = copy.deepcopy(data.get("observation_history") or {})
+        instance.local_turnover_state = copy.deepcopy(data.get("local_turnover_state") or {})
         instance.history_diagnostics = copy.deepcopy(data.get("history_diagnostics") or {})
         instance.quote_volume_windows = {code: [tuple(p) for p in rows]
             for code, rows in (data.get("quote_volume_windows") or {}).items()}

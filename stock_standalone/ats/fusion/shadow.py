@@ -1530,6 +1530,11 @@ class FusionShadow:
                         "history_volume_ratio": None,
                         "source": quote_source,
                     }
+                    selection = (df_all_data.attrs.get("selection_evidence") or {}).get(c6)
+                    if selection is not None:
+                        quotes_map[c6]["selection_evidence"] = selection
+                    if quote_source == "sina_observer_readonly" and np.isfinite(amt_val) and amt_val > 0:
+                        quotes_map[c6]["amount"] = amt_val
                     history_ratio = _to_float_scalar(df_all_data.get("history_volume_ratio"), idx_c, float("nan"))
                     if np.isfinite(history_ratio) and history_ratio >= 0:
                         quotes_map[c6]["history_volume_ratio"] = history_ratio
@@ -1591,6 +1596,11 @@ class FusionShadow:
             )
             diagnostics = getattr(self.hot_pool, "frame_diagnostics", None)
             if isinstance(diagnostics, dict):
+                diagnostics["selection_evidence"] = dict(df_all_data.attrs.get("selection_diagnostics") or {})
+                diagnostics["real_flow_valid"] = sum((q.get("selection_evidence") or {}).get("funds_status") == "valid"
+                                                     for q in quotes_map.values())
+                diagnostics["real_flow_sustained"] = sum((q.get("selection_evidence") or {}).get("sustained_inflow") is True
+                                                         for q in quotes_map.values())
                 diagnostics["quote_contract"] = {
                     "volume_warmup_count": int(df_all_data.attrs.get("volume_warmup_count", 0)),
                     "volume_reference_days": list(df_all_data.attrs.get("volume_reference_days") or []),

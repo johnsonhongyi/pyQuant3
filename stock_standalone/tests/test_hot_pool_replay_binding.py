@@ -74,7 +74,7 @@ def test_replay_overrides_empty_production_snapshot_and_stays_silent(dialog):
 def test_empty_replay_reports_data_funnel_without_production_poll(dialog):
     dialog._result = result()
     ui.FusionLadderDialog.refresh_hot_pool(dialog)
-    assert "报价5 / 新鲜3" in dialog.tbl_hot_pool.item(0, 0).text()
+    assert "帧报价5 / 帧内新鲜3" in dialog.tbl_hot_pool.item(0, 0).text()
     assert "回放" in dialog.lbl_hp_stats.text()
     dialog._start_hot_pool_poll.assert_not_called()
 
@@ -109,7 +109,7 @@ def test_continuous_history_is_visible_without_fabricating_realtime_price(dialog
     ui.FusionLadderDialog.refresh_hot_pool(dialog)
 
     assert "连续观察" in dialog.tbl_hot_pool.item(0, 0).text()
-    assert dialog.tbl_hot_pool.item(0, 5).text() == "历史85.0"
+    assert dialog.tbl_hot_pool.item(0, 5).text() == "历史85.00"
     assert dialog.tbl_hot_pool.item(0, 7).text() == "--"
     assert dialog.tbl_hot_pool.item(0, 8).text() == "--"
     assert "历史11-06" in dialog.tbl_hot_pool.item(0, 12).text()

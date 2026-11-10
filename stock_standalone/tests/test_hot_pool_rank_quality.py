@@ -97,12 +97,18 @@ def test_audit_reserve_is_not_rank_visible_until_trend_seat_admission():
     audit.reference_pool_missing = 0
     audit.targets = set()
     audit.reference_probes = {}
+    audit.first_filtered_visible = {}
+    audit.first_default_visible = {}
+    audit.first_local_priority = {}
+    audit.evidence_counts = Counter()
 
     stock = SimpleNamespace(
+        code="000001", price=10.0, max_drawdown_pct=0.0, primary_sector="",
         seat="NONE", evidence={"freshness": "same_day", "tracking_reserve": True},
         last_valid_ts=1060.0, watch_score=0.0,
     )
     state = SimpleNamespace(
+        observation_history={}, local_turnover_state={},
         seats={"000001": stock},
         candidates={"000001": SimpleNamespace(source="intraday_structure")},
         _seat_is_current=lambda st, ts: True,
