@@ -200,14 +200,14 @@ def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = Fals
         # 💡 铁壁防冲洗守卫 (P0)：若 active_list 为空，但历史已有有效记录，且未显式允许清空，严禁覆盖写入 0 个！
         if len(active_list) == 0:
             request_path = os.environ.get('ATS_SBC_SHUTDOWN_PATH')
-            if request_path and os.path.isfile(request_path):
-                print('[SBC Launcher] ATS 集中退出时窗口列表为空，未确认本次布局保存。')
-                return False
             if old_data.get("sbc_holdings_windows") or old_data.get("recent_history_snapshots"):
-                print(f"[SBC Launcher] 🛡 保护机制触发: 退出或落盘探测窗口数为 0，保留现有有效配置，严禁覆盖写 0！")
-                return
+                print(f"[SBC Launcher] 🛡 保护机制触发: 探测到窗口数为 0，保留现有有效配置，严禁覆盖写 0！")
+                return True
+            if request_path and os.path.isfile(request_path):
+                print('[SBC Launcher] ATS 集中退出时窗口列表为空且无历史配置，确认安全退出。')
+                return True
             if not allow_empty:
-                return
+                return True
 
         # 💡 内容指纹比对：若待保存内容与上次一致且文件已存在，且非强制退出流程，跳过无意义的重复落盘与控制台打印
         current_fingerprint = json.dumps(active_list, sort_keys=True)

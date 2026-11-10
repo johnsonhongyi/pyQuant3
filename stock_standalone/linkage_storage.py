@@ -383,6 +383,11 @@ def persist_registered_runtime(timeout=20.0):
             executor.submit(lambda: None).result(timeout=min(4.0, max(0.0, deadline - time.monotonic())))
         except Exception as exc:
             failures['favorite_write_queue'] = str(exc)
+        if hasattr(favorites, 'shutdown_favorite_writer'):
+            try:
+                favorites.shutdown_favorite_writer(timeout=min(2.0, max(0.0, deadline - time.monotonic())))
+            except Exception:
+                pass
     handlers = set(logging.getLogger().handlers)
     for item in list(logging.Logger.manager.loggerDict.values()):
         if isinstance(item, logging.Logger):

@@ -33,18 +33,50 @@ _stock_code_catalog_lock = threading.RLock()
 _stock_code_catalog_cache = None
 _favorite_write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FavoriteStoreWriter")
 _favorite_write_slots = threading.BoundedSemaphore(64)
+_favorite_executor_lock = threading.Lock()
+
+
+def _get_favorite_write_executor():
+    """按需懒加载获取自选股后台写线程池"""
+    global _favorite_write_executor
+    if _favorite_write_executor is None:
+        with _favorite_executor_lock:
+            if _favorite_write_executor is None:
+                _favorite_write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FavoriteStoreWriter")
+    return _favorite_write_executor
+
+
+def shutdown_favorite_writer(timeout=2.0):
+    """Gracefully shutdown the FavoriteStoreWriter executor and join its worker thread."""
+    global _favorite_write_executor
+    with _favorite_executor_lock:
+        if _favorite_write_executor is not None:
+            executor = _favorite_write_executor
+            _favorite_write_executor = None
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            except (TypeError, Exception):
+                try:
+                    executor.shutdown(wait=False)
+                except Exception:
+                    pass
+
+
+import atexit
+atexit.register(shutdown_favorite_writer)
 
 
 def submit_favorite_write(function, *args, **kwargs):
     """Queue one serialized favorite-store mutation without blocking a UI thread."""
     if not callable(function):
         raise TypeError("favorite_write_callable_required")
+    executor = _get_favorite_write_executor()
     if not _favorite_write_slots.acquire(blocking=False):
         future = Future()
         future.set_exception(RuntimeError("favorite_write_queue_full"))
         return future
     try:
-        future = _favorite_write_executor.submit(function, *args, **kwargs)
+        future = executor.submit(function, *args, **kwargs)
     except Exception:
         _favorite_write_slots.release()
         raise

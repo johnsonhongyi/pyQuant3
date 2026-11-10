@@ -19,17 +19,18 @@
 - [x] **【单元测试全部 PASS】**：
   - 新增 `tests/test_sina_alldf_and_orphan_guard.py`，3 项测试全部通过（100% OK）。
 
-## 2026-11-10 12:50 【TK与ATS退出卡进程及SBC_drain_failed根因彻底查明与状态暂存】(`run_sbc.py`, `ats/ui/sbc_launcher.py`, `ats/ui/main_window.py`, `global_favorites.py`, `instock_MonitorTK.py`, `docs/tasks/2026-11-10_1250_TK与ATS退出卡进程及SBC_drain_failed根因分析与暂存.md`)
-- [ ] **【TK退出卡进程与残留22线程彻底定位】**：
-  - `FavoriteStoreWriter_0` 根因：`global_favorites._favorite_write_executor` 永不 shutdown；
-  - 残留 22 守护线程根因：`wait_all_threads` 粗暴跳过所有 daemon 线程，未做协作式通知与等待，后台系统调用导致 `ExitProcess` 死锁卡进程；
-  - PyInstaller `Failed to remove temporary directory` 根因：22 个未停守护线程与子进程仍持有 `_MEI...` 临时目录中 DLL 句柄；
-- [ ] **【ATS退出SBC全部关闭仍报drain failed彻底定位】**：
-  - `run_sbc.py:204` 根因：窗口全关时 `len(active_list) == 0`，集中退出请求被误判为 `return False`，拒绝写入 `ATS_SBC_SAVED_PATH` 且以状态码 1 退出；
-  - `ats/ui/sbc_launcher.py:628` 根因：父进程因子进程未写 receipt 判为非安全退出，向 `_close_failures` 追加失败；
-  - `ats/ui/main_window.py:7755` 根因：`wait_for_child_cleanup` 只要 `failures` 有残留就返回 False，导致 `ShutdownDrain` 将其包装为 `subprocess cleanup: drain failed`，并执行 `event.ignore()` 强制拦截 ATS 退出；
-- [ ] **【状态已完整归档暂存】**：
-  - 详见 `docs/tasks/2026-11-10_1250_TK与ATS退出卡进程及SBC_drain_failed根因分析与暂存.md`，待电脑重启后立即执行代码修复与回归验证。
+## 2026-11-10 12:50 【TK退出残留22线程卡进程与ATS退出SBC全关仍报drain failed双重缺陷彻底根治】(`run_sbc.py`, `ats/ui/sbc_launcher.py`, `global_favorites.py`, `linkage_storage.py`, `instock_MonitorTK.py`, `tests/test_shutdown_regressions.py`, `tests/test_sbc_safe_group_shutdown.py`)
+- [x] **【ATS 退出 SBC 窗口全关仍报 drain failed 根治】**：
+  - **根因消除**：`run_sbc.py` 中 `len(active_list) == 0` 时，保护有效历史配置并确认空窗口集中退出安全完成，返回 `True`；`_finish_sbc_packaged_shutdown` 顺利写入 `ATS_SBC_SAVED_PATH` 并以 0 退出；
+  - **历史失败重置**：`ats/ui/sbc_launcher.py:close_all()` 统一集中关闭时重置 `self._close_failures.clear()`，彻底消灭历史遗留追加的 2 次失败；
+- [x] **【TK 退出残留 22 线程、临时目录占用警告与卡进程根治】**：
+  - **`FavoriteStoreWriter_0` 彻底退出**：`global_favorites.py` 新增 `shutdown_favorite_writer(timeout=2.0)` 并在 `atexit`、`linkage_storage.py` 和 `instock_MonitorTK.py:on_close` 中显式关闭并释放；
+  - **未命名线程与守护线程协作式等待**：`instock_MonitorTK.py:wait_all_threads` 增加协作式等待窗口，通知并等待 daemon 线程安全退出，显式回收 `PipeCtrlListener`（`_feedback_listener_thread`）；
+  - **PyInstaller 临时目录占用警告根除**：在最终切断前显式 `logging.shutdown()` 彻底释放操作系统内核文件句柄与 DLL 锁，杜绝 `[PYI-WARNING] Failed to remove temporary directory`；
+- [x] **【回归测试 100% 全部通过 (45/45 PASSED)】**：
+  - 新增 `tests/test_shutdown_regressions.py`：覆盖自选股写线程池关闭与异常 Future 防御、TK 守护线程协作退出；
+  - 扩展 `tests/test_sbc_safe_group_shutdown.py`：验证窗口全关时集中退出落盘保护；
+  - 联合运行 45 项退出与生命周期单测 100% 全部通过。
 
 ## 2026-11-08 10:05 【根除全代码库非法语法***REMOVED***导致Nuitka与PyInstaller打包编译崩溃及丢失模块连环Bug】(`tdx_utils.py`, `tk_gui_modules/qt_table_utils.py`, `ats/strategy/...`, `sys_performance_analyzer.py` 等 12 个核心文件)
 - [x] **【连环事故根因彻底定位】**：

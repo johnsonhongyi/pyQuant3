@@ -481,3 +481,41 @@ def test_save_launcher_holdings_windows_handles_missing_normal_geometry_and_conc
     assert not errors
     assert win_cfg.exists()
     assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_sbc_all_windows_closed_confirms_safe_group_shutdown(monkeypatch, tmp_path):
+    """验证当操盘手已手动关闭所有 SBC 窗口时，集中退出流程不会误判为保存失败并允许安全退出。"""
+    import json
+    import run_sbc
+    from types import SimpleNamespace
+
+    cfg_path = tmp_path / 'sbc_launcher_holdings_layout.json'
+    old_data = {
+        'sbc_holdings_windows': [{'code': '600000', 'x': 100, 'y': 100, 'width': 640, 'height': 420}],
+        'recent_history_snapshots': [{'codes': ['600000'], 'time': '2026-11-10 12:00:00'}],
+        'initialized': True,
+    }
+    cfg_path.write_text(json.dumps(old_data, ensure_ascii=False), encoding='utf-8')
+    monkeypatch.setattr(run_sbc, '_get_launcher_layout_cfg_path', lambda: str(cfg_path))
+    monkeypatch.setattr(run_sbc, '_is_restoring_holdings', False)
+
+    # 模拟所有窗口已被关闭（无顶级窗口）
+    app = SimpleNamespace(
+        property=lambda key: True if key == 'is_app_exiting' else None,
+        topLevelWidgets=lambda: [],
+    )
+    monkeypatch.setattr(run_sbc, 'QApplication', SimpleNamespace(
+        instance=lambda: app,
+        topLevelWidgets=lambda: [],
+    ))
+
+    # 集中退出请求路径
+    request_file = tmp_path / 'sbc_shutdown.request'
+    request_file.write_text('save-and-close', encoding='utf-8')
+    monkeypatch.setenv('ATS_SBC_SHUTDOWN_PATH', str(request_file))
+
+    # 窗口全关时必须确认成功并返回 True，且保留现有有效配置，严禁覆盖清零
+    assert run_sbc.save_launcher_holdings_windows(force=True) is True
+    persisted = json.loads(cfg_path.read_text(encoding='utf-8'))
+    assert persisted['sbc_holdings_windows'][0]['code'] == '600000'
+

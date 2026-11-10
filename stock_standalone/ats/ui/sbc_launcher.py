@@ -803,6 +803,7 @@ class SBCProcessManager:
         """GUI 提交整批关闭；atexit 仍同步回收尚未提交的进程。"""
         self._shutdown_requested = True
         self._pending_holdings_launch = None
+        self._close_failures.clear()
         self._close_in_process_holdings()
         self.cleanup_dead_processes()
         procs, self._procs = self._procs, {}

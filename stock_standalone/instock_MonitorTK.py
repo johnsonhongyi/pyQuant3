@@ -4431,6 +4431,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         current = threading.current_thread()
         main = threading.main_thread()
         deadline = time.monotonic() + timeout
+        # 1. 优先等待所有 non-daemon 线程
         for t in threading.enumerate():
             # ❗ 跳过当前主线程以及所有守护线程 (daemon=True)
             # 守护线程会在 os._exit(0) 时被系统自动回收，无需显式等待
@@ -4444,9 +4445,24 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            t.join(remaining)
+            t.join(max(0.01, remaining))
             if t.is_alive():
                 logger.error(f"[STILL ALIVE] {t.name}")
+
+        # 2. 协作式等待活跃的 daemon 线程退出（在 _app_exiting 已置位的条件下，给予短暂收尾窗口）
+        daemon_deadline = time.monotonic() + min(0.3, max(0.05, timeout / 2))
+        for t in threading.enumerate():
+            if t is current or t is main or not t.daemon:
+                continue
+            if isinstance(t, threading._DummyThread):
+                continue
+            remaining = daemon_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                t.join(min(0.05, max(0.005, remaining)))
+            except Exception:
+                pass
 
     # --- DPI and Window management moved to Mixins ---
     @with_log_level(LoggerFactory.INFO)
@@ -4599,6 +4615,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     except Exception as e:
                         logger.debug(f"{pool_name} shutdown error: {e}")
 
+            # 停止自选股持久化后台写线程池 FavoriteStoreWriter
+            try:
+                from global_favorites import shutdown_favorite_writer
+                shutdown_favorite_writer(timeout=1.0)
+            except Exception:
+                pass
+
             # ---------------------------------------------------------
             # 2.3 停止策略引擎 / 发送器 / 探测器 / 报警系统
             # ---------------------------------------------------------
@@ -4670,6 +4693,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 print("正在停止行情总线监听线程 (BusWorkerThread)...")
                 self._bus_worker_thread.join(timeout=0.3)
                 self._bus_worker_thread = None
+
+            if hasattr(self, '_feedback_listener_thread') and self._feedback_listener_thread and self._feedback_listener_thread.is_alive():
+                print("正在停止反馈监听线程 (PipeCtrlListener)...")
+                if hasattr(self, '_app_exiting'):
+                    self._app_exiting.set()
+                self._feedback_listener_thread.join(timeout=0.3)
+                self._feedback_listener_thread = None
 
             # =========================================================
             # ⭐ STEP 2.6: 数据持久化（必须在 Manager 关闭前）
@@ -5045,6 +5075,19 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     sys.stdout.flush()
                     stopLogger()
                     time.sleep(0.1)
+                except Exception:
+                    pass
+
+                # 💡 [FIX] 彻底关闭所有 logging handlers 与后台自选股写线程，释放文件锁与 DLL 句柄
+                try:
+                    import logging
+                    logging.shutdown()
+                except Exception:
+                    pass
+
+                try:
+                    from global_favorites import shutdown_favorite_writer
+                    shutdown_favorite_writer(timeout=0.2)
                 except Exception:
                     pass
 
