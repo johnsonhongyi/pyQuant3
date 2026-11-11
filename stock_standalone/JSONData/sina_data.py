@@ -354,13 +354,19 @@ class Sina:
             else:
                 log.error("stock_code_path is not set or file does not exist in load_stock_codes")
         
-        # 统一内存级别剔除停牌股
-        excluded_codes = cct.GlobalValues().getkey('suspended_codes') or []
+        # 统一内存级别剔除停牌股 (集合加速 O(1) + 每日只显示一次日志，极度节省计算资源)
+        excluded_codes = cct.GlobalValues().getkey('suspended_codes')
         if excluded_codes:
+            excluded_set = set(excluded_codes)
             original_len = len(self.stock_codes)
-            self.stock_codes = [c for c in self.stock_codes if c not in excluded_codes]
-            if len(self.stock_codes) < original_len:
-                log.info(f"Session过滤停牌/无效股: {original_len - len(self.stock_codes)} 只")
+            self.stock_codes = [c for c in self.stock_codes if c not in excluded_set]
+            filtered_cnt = original_len - len(self.stock_codes)
+            if filtered_cnt > 0:
+                today = cct.get_today()
+                curr_info = f"{today}:{filtered_cnt}"
+                if cct.GlobalValues().getkey('sina.suspended_log_info') != curr_info:
+                    cct.GlobalValues().setkey('sina.suspended_log_info', curr_info)
+                    log.info(f"Session过滤停牌/无效股: {filtered_cnt} 只")
 
         # if self.market_type == 'all' and len(self.stock_codes) > 5000:
         #     code_index = self.set_stock_codes_index_init(['999999','399001','399006'], index=True,append_stock_codes=True)

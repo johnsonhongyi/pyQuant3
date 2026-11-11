@@ -22,6 +22,15 @@
   - 新增 `tests/test_hot_pool_notification_switch_and_focus_fix.py` 覆盖开关持久化、拦截门禁、异步防失焦、强制联动与保底注入 6 项测试；
   - 联合运行 19 项热榜通知、直达定位与鲁棒性测试 100% 全部通过。
 
+## 2026-11-11 12:15 【新浪数据停牌过滤节流、O(1)集合加速与刷屏根除全闭环】(`JSONData/sina_data.py`, `tests/test_sina_alldf_and_orphan_guard.py`)
+- [x] **【Session 过滤停牌股高频刷屏根除与每日只显示一次】**：
+  - 根因：`JSONData/sina_data.py:load_stock_codes` 每次行情拉取轮询（每 10 秒）均对停牌股票进行列表线性遍历（$O(N \times M)$），并在每次过滤后无条件执行 `log.info(f"Session过滤停牌/无效股: ...")`，导致数十分钟内持续无休止刷屏数十至上百行日志；
+  - 修复：
+    1. 引入 `curr_info = f"{today}:{filtered_cnt}"` 状态缓存守卫，每日仅在首次检测到停牌股票或数量变动时打印 1 次 `log.info`，日常高频轮询完全静默（不生成日志对象、不调用格式化字符串），彻底节省计算、I/O 与 CPU 资源；
+    2. 将 `excluded_codes` 转换为 `set` 集合操作，把全市场 5000+ 个股过滤从 $O(N \times M)$ 线性查找降至 $O(N)$ 极速哈希比对；
+- [x] **【自动化单元测试全量 PASS (103/103 PASSED)】**：
+  - 在 `tests/test_sina_alldf_and_orphan_guard.py` 新增 `test_load_stock_codes_suspended_log_throttling` 覆盖首次记录、高频静默与变动刷新三种状态，全套 103 项回归单测 100% 全部通过。
+
 ## 2026-11-11 11:10 【根除Linkage网关SQLite锁争用卡顿、HTTP请求超时WinError 10053与心跳TimeoutError全链路闭环】(`system_linkage_gateway.py`, `system_linkage_context.py`, `instock_MonitorTK.py`, `tests/test_system_linkage_gateway.py`)
 - [x] **【HTTP鉴权解耦SQLite强依赖与内存原子防重放（根治 WinError 10053 客户端超时断开）】**：
   - 根因：`system_linkage_gateway.py:_auth` 每次接收 HTTP 请求都同步竞争 SQLite 独占写锁并写入 `linkage_nonces`；当后台 `LinkageContextPoller` 占锁时，HTTP 请求被卡住 2.4s ~ 4s，客户端判定超时主动关闭连接（`WinError 10053`）；

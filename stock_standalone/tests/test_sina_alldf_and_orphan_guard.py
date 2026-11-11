@@ -159,6 +159,30 @@ class TestSinaAlldfAndOrphanGuard(unittest.TestCase):
         finally:
             current_p.name = orig_name
 
+    def test_load_stock_codes_suspended_log_throttling(self):
+        """测试 Session 过滤停牌股日志节流，每日相同数量只输出一次 INFO，避免高频刷屏"""
+        from unittest.mock import patch
+        from JSONData import sina_data
+        import JohnsonUtil.commonTips as cct
 
-if __name__ == '__main__':
-    unittest.main()
+        # 设置测试排除停牌列表
+        cct.GlobalValues().setkey('suspended_codes', ['600000', '000001', '000002'])
+        cct.GlobalValues().setkey('sina.suspended_log_info', None)
+
+        sina_obj = sina_data.Sina()
+
+        with patch.object(sina_data.log, 'info') as mock_info:
+            # 1. 首次过滤，应当输出一条 INFO
+            sina_obj.load_stock_codes(['600000', '000001', '000002', '600519'])
+            self.assertEqual(mock_info.call_count, 1)
+            self.assertIn("Session过滤停牌/无效股: 3 只", mock_info.call_args[0][0])
+
+            # 2. 紧接着多次高频调用，数量和日期均未变，调用次数必须保持为 1（完全零刷屏、零重复格式化）
+            for _ in range(10):
+                sina_obj.load_stock_codes(['600000', '000001', '000002', '600519'])
+            self.assertEqual(mock_info.call_count, 1)
+
+            # 3. 当停牌数量发生变化时（如从 3 变 2），应再次输出 INFO 提示
+            sina_obj.load_stock_codes(['600000', '000001', '600519'])
+            self.assertEqual(mock_info.call_count, 2)
+            self.assertIn("Session过滤停牌/无效股: 2 只", mock_info.call_args[0][0])
