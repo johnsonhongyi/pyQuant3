@@ -1293,8 +1293,8 @@ def generate_simple_vect_features(df):
     
 
 
-def send_code_via_pipe(code: Union[str, Dict[str, Any]], logger: Any, pipe_name: str = PIPE_NAME, max_retries: int = 2) -> bool:
-    """通过命名管道发送股票代码 (带 busy/not_found 快速判决与低时延重试)"""
+def send_code_via_pipe(code: Union[str, Dict[str, Any]], logger: Any, pipe_name: str = PIPE_NAME, max_retries: int = 5) -> bool:
+    """通过命名管道发送股票代码 (带 busy/not_found 快速判决与鲁棒重试，杜绝早泄式中断)"""
     import win32file
     import win32pipe
     import winerror
@@ -1315,16 +1315,16 @@ def send_code_via_pipe(code: Union[str, Dict[str, Any]], logger: Any, pipe_name:
             return True
         except pywintypes.error as e:
             if e.winerror == winerror.ERROR_FILE_NOT_FOUND:
-                # 管道尚未创建或在重建微小时间窗内，微量等待 20ms 重试
-                time.sleep(0.02)
+                # 管道尚未创建或在重建微小时间窗内，微量等待 50ms 重试
+                time.sleep(0.05)
                 continue
             elif e.winerror == winerror.ERROR_PIPE_BUSY:
                 try:
-                    # 管道正忙时微量等待 100ms 快速判决，避免长时间占用
-                    win32pipe.WaitNamedPipe(pipe_name, 100)
-                    continue
+                    # 管道正忙时等待最多 1000ms 快速放行
+                    win32pipe.WaitNamedPipe(pipe_name, 1000)
                 except Exception:
-                    pass
+                    time.sleep(0.05)
+                continue
             if logger and hasattr(logger, "debug"):
                 logger.debug(f"发送数据到管道失败 (尝试 {attempt+1}/{max_retries}): {e}")
             break

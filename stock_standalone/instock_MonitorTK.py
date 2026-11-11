@@ -3580,9 +3580,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                         else:
                                             self._stream_subscribers[target_port]["name"] = client_name
                                             self._stream_subscribers[target_port]["subscribed"] = True
+                                            self._stream_subscribers[target_port]["fail_count"] = 0
                                         setattr(self, f'_force_sync_{target_port}', True)
                                         setattr(self, f'_force_sync_blocked_{target_port}', False)
                                         setattr(self, f'_awaiting_full_ack_{target_port}', None)
+                                        setattr(self, f'_last_full_try_{target_port}', 0.0)
                                     else:
                                         # 单次拉取的临时动态端口
                                         if not hasattr(self, '_temp_dynamic_ports'):
@@ -3595,9 +3597,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 else:
                                     for p in (26670, 26671, 26675):
                                         self._stream_subscribers[p]["subscribed"] = True
+                                        self._stream_subscribers[p]["fail_count"] = 0
                                         setattr(self, f'_force_sync_{p}', True)
                                         setattr(self, f'_force_sync_blocked_{p}', False)
                                         setattr(self, f'_awaiting_full_ack_{p}', None)
+                                        setattr(self, f'_last_full_try_{p}', 0.0)
 
                                 if global_sync_request or visualizer_sync_request:
                                     self._force_full_sync_pending = True
@@ -10962,10 +10966,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
                                         should_send = False
                                         if is_forced_port:
-                                            should_send = (
-                                                not getattr(self, f'_force_sync_blocked_{port}', False)
-                                                and now_ipc - getattr(self, f'_last_full_try_{port}', 0.0) >= 10.0
-                                            )
+                                            should_send = not getattr(self, f'_force_sync_blocked_{port}', False)
                                         elif msg_type_daily == 'UPDATE_DF_ALL':
                                             # 🛡️【全量回退高优先通行】：若当前帧触发了全量回退 (非空变空等)，
                                             # 仅在交易时段向常态订阅者发送；盘后仅响应端口级显式全量请求。
@@ -10975,7 +10976,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                                 if now_ipc - last_try >= dynamic_interval:
                                                     if has_daily_update or is_forced:
                                                         should_send = True
-                                            elif (now_ipc - last_try > 60.0):
+                                            else:
+                                                # 🚀 未激活的新订阅端（冷启动首刷），立即放行全量基线同步，绝不傻等 60 秒
                                                 should_send = True
 
                                         if should_send:

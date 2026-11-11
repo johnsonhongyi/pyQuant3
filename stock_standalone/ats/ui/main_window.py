@@ -4201,10 +4201,11 @@ class ATSMainWindow(QMainWindow):
             except Exception as exc:
                 logger.warning('[IPC订阅保活] 交易时段判定失败，暂停本次请求: %s', type(exc).__name__)
                 return
-        stale_after = 600.0 if has_frame else 60.0
+        stale_after = 600.0 if has_frame else 5.0
+        min_sync_interval = 60.0 if has_frame else 5.0
         if now - getattr(self, '_last_recv_t', 0) < stale_after:
             return
-        if now - getattr(self, '_last_pipe_sync_t', 0) < 60.0:
+        if now - getattr(self, '_last_pipe_sync_t', 0) < min_sync_interval:
             return
         self._last_pipe_sync_t = now
         try:
