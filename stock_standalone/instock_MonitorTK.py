@@ -20897,6 +20897,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         # 鼠标点击统一处理
         # -------------------
         def select_row_by_item(item):
+            if getattr(win, "_suppress_linkage", False) or getattr(tree, "_suppress_linkage", False) or getattr(win, "is_refreshing", False):
+                return
             children = list(tree.get_children())
             if item not in children:
                 return
@@ -20914,7 +20916,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._highlight_tree_selection(tree, item)
 
         def on_click(event):
-            if win.is_refreshing:
+            if getattr(win, "is_refreshing", False) or getattr(win, "_suppress_linkage", False) or getattr(tree, "_suppress_linkage", False):
                 return
             sel = tree.selection()
             if sel:
@@ -21298,6 +21300,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         # 鼠标点击统一处理
         # -------------------
         def select_row_by_item(item):
+            if getattr(win, "_suppress_linkage", False) or getattr(tree, "_suppress_linkage", False) or getattr(win, "is_refreshing", False):
+                return
             children = list(tree.get_children())
             if item not in children:
                 return
@@ -21315,7 +21319,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._highlight_tree_selection(tree, item)
 
         def on_click(event):
-            if win.is_refreshing:
+            if getattr(win, "is_refreshing", False) or getattr(win, "_suppress_linkage", False) or getattr(tree, "_suppress_linkage", False):
                 return
             sel = tree.selection()
             if sel:
@@ -21560,6 +21564,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if getattr(win, '_top10_refresh_busy', False):
             return
         win._top10_refresh_busy = True
+        win.is_refreshing = True
+        win._suppress_linkage = True
+        tree._suppress_linkage = True
         win._top10_pending_request = None
         # 排序状态获取
         self._init_tree_sort_state(tree)
@@ -21760,6 +21767,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         def finish():
             win._top10_refresh_busy = False
+            # 延时 150ms 解除静默防联动，确保异步分片渲染与 TreeviewSelect 彻底被过滤
+            if win.winfo_exists():
+                win.after(150, lambda: (setattr(win, 'is_refreshing', False), setattr(win, '_suppress_linkage', False), setattr(tree, '_suppress_linkage', False)))
             pending = getattr(win, '_top10_pending_request', None)
             win._top10_pending_request = None
             if pending is not None and win.winfo_exists() and not getattr(self, '_is_closing', False):
@@ -21955,10 +21965,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         # 7. 移交至核心动态渲染流，彻底终结硬编码列名缺陷
         limit = getattr(tree, "_display_limit", 50)
+        win._suppress_linkage = True
+        tree._suppress_linkage = True
         self._fill_concept_top10_content(win, win._concept_name, df_concept=df_snapshot, limit=limit)
         
         # 8. 滚回顶部
         tree.yview_moveto(0)
+        if win and hasattr(win, 'after'):
+            win.after(150, lambda: (setattr(win, '_suppress_linkage', False), setattr(tree, '_suppress_linkage', False)))
 
 
 

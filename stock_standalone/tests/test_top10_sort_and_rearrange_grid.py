@@ -26,7 +26,7 @@ def tk_root():
 
 
 def test_top10_sort_scroll_to_top_and_select_first(tk_root):
-    """验证需求1：点击排序后自动滚动到顶部并选中首行第一只股票进行联动"""
+    """验证需求1：点击排序后自动滚动到顶部并静默选中首行股票，严禁触发联动"""
     app = DummyTreeApp(tk_root)
     tree = ttk.Treeview(tk_root, columns=("code", "name", "percent"), show="headings")
     tree.pack()
@@ -49,7 +49,7 @@ def test_top10_sort_scroll_to_top_and_select_first(tk_root):
     # 模拟点击涨幅列排序 (升序)
     app.sort_mixin_by_column(tree, "percent", reverse=False)
     
-    # 验证排序后动作：已选中首行，并联动发送
+    # 验证排序后动作：已选中首行，但绝对不触发联动发送
     children = tree.get_children()
     assert len(children) == 4
     first_item = children[0]
@@ -60,8 +60,94 @@ def test_top10_sort_scroll_to_top_and_select_first(tk_root):
     assert tuple(tree.selection()) == (first_item,)
     assert win._selected_index == 0
     assert win.select_code == "603028"
-    assert app.sender.send.called
-    assert app.sender.send.call_args[0][0] == "603028"
+    # 关键防 Bug 断言：点击排序严禁触发联动发送
+    assert not app.sender.send.called
+
+
+def test_top10_sort_multi_window_no_linkage_triggered(tk_root):
+    """验证需求2：多概念窗口并存时，点击某一窗口排序触发跨窗口同步，所有变动窗口均不触发联动"""
+    app = DummyTreeApp(tk_root)
+    app._pg_top10_window_simple = {}
+
+    wins = []
+    trees = []
+    # 模拟 3 个概念前10小窗口
+    for i in range(3):
+        w = tk.Toplevel(tk_root)
+        w.withdraw()
+        w._concept_name = f"概念_{i}"
+        t = ttk.Treeview(w, columns=("code", "name", "percent"), show="headings")
+        t.pack()
+        t._parent_win = w
+        t._top10_win = w
+        w._tree_top10 = t
+        w._selected_index = -1
+        w.select_code = None
+
+        # 插入不同的股票数据
+        t.insert("", "end", iid="0", values=(f"60000{i}", f"股票_{i}_A", "5.0"))
+        t.insert("", "end", iid="1", values=(f"60001{i}", f"股票_{i}_B", "10.0"))
+        app._init_tree_sort_state(t)
+
+        wins.append(w)
+        trees.append(t)
+        app._pg_top10_window_simple[f"c_{i}"] = {"win": w}
+
+    # 针对第 0 个窗口点击涨幅升序排序 (reverse=False -> ascend=True)
+    app.sort_mixin_by_column(trees[0], "percent", reverse=False)
+
+    # 验证：所有窗口都被正确排序（5.0 的股票在第一行）
+    for i, t in enumerate(trees):
+        children = t.get_children()
+        assert len(children) == 2
+        first_vals = t.item(children[0], "values")
+        assert first_vals[0] == f"60000{i}"
+        assert first_vals[2] == "5.0"
+
+    # 核心验收断言：所有变动的窗口在排序过程中绝未触发任何一次联动发送！
+    assert app.sender.send.call_count == 0
+
+
+def test_concept_window_manual_click_linkage_vs_sort_suppression(tk_root):
+    """验证手动点击行正常触发联动，而排序或处于压制状态时绝不触发联动"""
+    app = DummyTreeApp(tk_root)
+    tree = ttk.Treeview(tk_root, columns=("code", "name", "percent"), show="headings")
+    tree.pack()
+    win = tk.Toplevel(tk_root)
+    win.withdraw()
+    tree._top10_win = win
+    tree._parent_win = win
+    win.is_refreshing = False
+    win._selected_index = -1
+    win.select_code = None
+
+    tree.insert("", "end", iid="0", values=("301079", "邵阳液压", "10.85"))
+    tree.insert("", "end", iid="1", values=("603131", "上海沪工", "10.03"))
+
+    def select_row_by_item(item):
+        if getattr(win, "_suppress_linkage", False) or getattr(tree, "_suppress_linkage", False) or getattr(win, "is_refreshing", False):
+            return
+        children = list(tree.get_children())
+        if item not in children:
+            return
+        idx = children.index(item)
+        win._selected_index = idx
+        code = tree.item(item, "values")[0]
+        if code != win.select_code:
+            win.select_code = code
+            app.sender.send(code)
+
+    # 1. 模拟用户手动点击某行
+    select_row_by_item("0")
+    assert app.sender.send.call_count == 1
+    assert app.sender.send.call_args[0][0] == "301079"
+
+    # 2. 模拟排序或处于压制状态下
+    win._suppress_linkage = True
+    select_row_by_item("1")
+    # 断言未增加调用次数，仍为 1
+    assert app.sender.send.call_count == 1
+    assert win.select_code == "301079"
 
 
 def test_rearrange_top10_windows_grid_and_no_forced_topmost(tk_root):

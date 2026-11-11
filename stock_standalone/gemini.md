@@ -7,6 +7,17 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-11 12:55 【概念前10点击排序联动误触发与多变动窗口连环触发Bug彻底根除】(`tk_gui_modules/treeview_mixin.py`, `instock_MonitorTK.py`, `tests/test_top10_sort_and_rearrange_grid.py`)
+- [x] **【根除排序后置动作强行发包联动 (`_on_mixin_sort_post_action`)】**：
+  - **根因消除**：`tk_gui_modules/treeview_mixin.py:_on_mixin_sort_post_action` 原有逻辑在排序完成后，无条件提取首行代码并调用 `self.sender.send(code)` 强行发送联动；导致用户在任意一个概念窗口点击排序，甚至只是想看一眼排行，就直接改变了外部盯盘软件的代码；
+  - **跨窗口同步连环触发根除**：在 `_save_mixin_ui_states` 同步多级排序至所有存活概念小窗口（如用户截图中的 8 个概念前10平铺窗口）时，循环遍历调用 `_on_mixin_sort_post_action(t)`，导致所有小窗口在同一毫秒内疯狂抢占发送各自的第一行股票联动，外部软件剧烈跳帧切股；现已彻底移除 `_on_mixin_sort_post_action` 中的 `self.sender.send(code)` 发包；
+- [x] **【全链路防联动压制门禁与 `<<TreeviewSelect>>` 事件静默吸收】**：
+  - 在 `show_concept_top10_window_simple`、`show_concept_top10_window` 的 `on_click` 与 `select_row_by_item` 中引入 `_suppress_linkage`、`is_refreshing` 状态门禁，杜绝因 `selection_set` 或异步事件派发导致的联动误判；
+  - 排序动作（单列排序、多级排序、跨窗口同步广播及数据分片填充）执行期间全程处于 `_suppress_linkage = True` 保护之下，在排序完成后 150ms 延时平滑复位，完美实现用户手动点击股票才触发联动，排序与展示变动绝不触发联动；
+- [x] **【全量专项与回归单测 100% 全部通过 (22/22 PASSED)】**：
+  - 更新并扩展 `tests/test_top10_sort_and_rearrange_grid.py`，新增单窗口排序无联动、多概念窗口跨屏同步排序 0 次联动、手动点击联动对比共 5 项测试；
+  - 联合运行 22 项排序、鲁棒性与联动网关测试 100% 全部通过。
+
 ## 2026-11-11 11:30 【梯度热榜Toast弹窗点击失焦与卡顿彻底根除、定位联动失效修复及信号通知开关自动持久化】(`ats/alert_notifier.py`, `ats/ui/fusion_ladder_dialog.py`, `ats/fusion/hot_pool.py`, `tests/test_hot_pool_notification_switch_and_focus_fix.py`)
 - [x] **【Toast 单击失焦与卡顿根除（Windows 焦点竞争与异步调度解耦）】**：
   - **失焦根因消除**：Toast 为独立顶层 Tool 浮窗，单击唤醒目标窗口后若同步调用 `self.close()`，Windows 焦点管理器会向桌面或其他进程抢夺焦点导致目标窗口失焦。改造为单击后立即 `self.hide()` 并 `self.close()` 释放 Tool 窗口输入捕获与焦点栈，再通过 `QTimer.singleShot(20, ...)` 异步调度唤醒与定位，配合 Windows 原生 `SetForegroundWindow` 与 `AttachThreadInput` 强保前台焦点，100% 杜绝失焦与卡死；

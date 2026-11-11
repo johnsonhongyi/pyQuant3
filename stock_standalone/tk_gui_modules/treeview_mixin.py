@@ -258,6 +258,10 @@ class TreeviewMixin:
                         t.sort_level3_asc = sort_level3_asc
                         t.multi_sort_click_count = multi_sort_click_count
                         try:
+                            t._suppress_linkage = True
+                            w = getattr(t, "_parent_win", None) or t.winfo_toplevel()
+                            if w:
+                                w._suppress_linkage = True
                             self.update_mixin_tree_headers(t)
                             self.trigger_mixin_multi_level_sort(t, scroll_to_top=True)
                             self._on_mixin_sort_post_action(t)
@@ -285,27 +289,58 @@ class TreeviewMixin:
         return clean_text.strip()
 
     def _on_mixin_sort_post_action(self, tree: ttk.Treeview) -> None:
-        """排序完成后联动：自动滚动至顶部，并选中高亮首行第一只股票"""
+        """排序完成后处理：自动滚动至顶部，静默高亮，严禁触发外部联动"""
         try:
             tree.yview_moveto(0)
             children = tree.get_children('')
             if children:
-                first_item = children[0]
-                tree.selection_set(first_item)
-                tree.focus(first_item)
-                tree.see(first_item)
-                # 寻找拥有该 tree 的父级/顶级窗口
-                win = getattr(tree, "_parent_win", None) or tree.winfo_toplevel()
+                win = getattr(tree, "_parent_win", None) or getattr(tree, "_top10_win", None)
+                if not win:
+                    try:
+                        win = tree.winfo_toplevel()
+                    except Exception:
+                        win = None
+
+                # 寻找当前选中的项，若之前选中项仍在列表则优先保持，否则取首项
+                target_item = children[0]
+                cur_code = getattr(win, "select_code", None) if win else None
+                if cur_code:
+                    for ch in children:
+                        vals = tree.item(ch, "values")
+                        if vals and (str(vals[0]).zfill(6) == str(cur_code).zfill(6)):
+                            target_item = ch
+                            break
+
+                # 🛡️ 压制防联动标记：排序仅调整视觉次序，绝不触发外部联动 (self.sender.send)
                 if win:
-                    win._selected_index = 0
-                    vals = tree.item(first_item, "values")
-                    if vals:
-                        code = str(vals[0]).zfill(6) if str(vals[0]).isdigit() else str(vals[0])
-                        win.select_code = code
-                        if hasattr(self, 'sender') and hasattr(self.sender, 'send'):
-                            self.sender.send(code)
-                if hasattr(self, '_highlight_tree_selection'):
-                    self._highlight_tree_selection(tree, first_item)
+                    win._suppress_linkage = True
+                tree._suppress_linkage = True
+                try:
+                    tree.selection_set(target_item)
+                    tree.focus(target_item)
+                    tree.see(target_item)
+                    if win:
+                        try:
+                            win._selected_index = children.index(target_item)
+                        except Exception:
+                            win._selected_index = 0
+                        vals = tree.item(target_item, "values")
+                        if vals:
+                            win.select_code = str(vals[0]).zfill(6) if str(vals[0]).isdigit() else str(vals[0])
+                    if hasattr(self, '_highlight_tree_selection'):
+                        self._highlight_tree_selection(tree, target_item)
+                finally:
+                    # 延时 150ms 复位防联动标记，彻底吸收 Tkinter 异步派发的 <<TreeviewSelect>> 事件
+                    if win and hasattr(win, 'after'):
+                        try:
+                            win.after(150, lambda w=win: setattr(w, '_suppress_linkage', False))
+                        except Exception:
+                            pass
+                    if hasattr(tree, 'after'):
+                        try:
+                            tree.after(150, lambda t=tree: setattr(t, '_suppress_linkage', False))
+                        except Exception:
+                            pass
         except Exception as e:
             logger.debug(f"[_on_mixin_sort_post_action] error: {e}")
 
