@@ -159,12 +159,18 @@ class IPCTesterGUI(QMainWindow):
         search_box = QHBoxLayout()
         search_box.setSpacing(6)
 
-        # 1.1 代码/名称过滤
+        # 1.1 代码/名称过滤 (回车立即触发，或延迟 6 秒无输入自动过滤)
         search_box.addWidget(QLabel("🔍 代码/名称:"))
         self.txt_search = QLineEdit()
-        self.txt_search.setPlaceholderText("代码/名称...")
-        self.txt_search.setFixedWidth(130)
-        self.txt_search.textChanged.connect(self._apply_combined_filter)
+        self.txt_search.setPlaceholderText("代码/名称(回车/延时6s)...")
+        self.txt_search.setFixedWidth(145)
+        
+        self._search_debounce_timer = QTimer(self)
+        self._search_debounce_timer.setSingleShot(True)
+        self._search_debounce_timer.timeout.connect(self._apply_combined_filter)
+        
+        self.txt_search.returnPressed.connect(self._on_search_enter_pressed)
+        self.txt_search.textChanged.connect(self._on_search_text_changed)
         search_box.addWidget(self.txt_search)
 
         search_box.addSpacing(10)
@@ -213,6 +219,7 @@ class IPCTesterGUI(QMainWindow):
 
         self.tbl_all = QTableWidget()
         self.tbl_all.setAlternatingRowColors(True)
+        self.tbl_all.cellDoubleClicked.connect(self._on_table_cell_double_clicked)
         l1.addWidget(self.tbl_all)
         self.tabs.addTab(tab1, "🌐 全量 IPC 实时行情表 (5000+ 行)")
 
@@ -242,6 +249,7 @@ class IPCTesterGUI(QMainWindow):
         splitter.setSizes([500, 750])
         l2.addWidget(splitter)
         self.tabs.addTab(tab2, "🎯 300058 专属精细诊断")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         # Tab 3: 通信与异常日志
         tab3 = QWidget()
@@ -365,6 +373,19 @@ class IPCTesterGUI(QMainWindow):
         self.lbl_status.setStyleSheet("color: #198754; font-weight: bold;")
         self.lbl_meta.setText(f"数据: {len(df)} 行 | {len(df.columns)} 列 | 最新更新: {ts}")
         self.log(f"✅ 成功从 IPC Socket 接收解包: rows={len(df)}, cols={len(df.columns)}")
+        self._apply_combined_filter()
+        self._diagnose_300058(df)
+
+    def _on_tab_changed(self, index):
+        if index == 1:
+            self._diagnose_300058()
+
+    def _on_table_cell_double_clicked(self, row, col):
+        code_item = self.tbl_all.item(row, 0)
+        if code_item:
+            code = code_item.text().strip()
+            self._diagnose_300058(target_code=code)
+            self.tabs.setCurrentIndex(1)
 
     def _on_preset_query_changed(self, idx):
         if idx <= 0:
@@ -378,12 +399,25 @@ class IPCTesterGUI(QMainWindow):
         self._apply_combined_filter()
 
     def _reset_all_filters(self):
+        self.txt_search.blockSignals(True)
         self.txt_search.clear()
+        self.txt_search.blockSignals(False)
+        if hasattr(self, '_search_debounce_timer') and self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
         self.txt_query.clear()
         self.txt_col_search.clear()
         self.cmb_preset_query.setCurrentIndex(0)
         if self.current_df is not None:
             self._populate_all_table(self.current_df)
+
+    def _on_search_enter_pressed(self):
+        if hasattr(self, '_search_debounce_timer') and self._search_debounce_timer.isActive():
+            self._search_debounce_timer.stop()
+        self._apply_combined_filter()
+
+    def _on_search_text_changed(self, text):
+        if hasattr(self, '_search_debounce_timer'):
+            self._search_debounce_timer.start(6000)
 
     def _apply_combined_filter(self):
         if self.current_df is None or self.current_df.empty:
@@ -475,46 +509,74 @@ class IPCTesterGUI(QMainWindow):
                     item.setBackground(QColor("#fff3cd"))
                 self.tbl_all.setItem(r_idx, c_idx + col_offset, item)
 
-    def _diagnose_300058(self, df):
-        if 'code' in df.columns:
-            row_df = df[df['code'].astype(str).str.zfill(6) == '300058']
-        elif '300058' in df.index:
-            row_df = df.loc[['300058']]
-        else:
-            row_df = pd.DataFrame()
-
-        if row_df.empty:
-            self.lbl_300058_title.setText("📌 300058 (未在当前 IPC 数据集中找到！)")
+    def _diagnose_300058(self, df=None, target_code=None):
+        if df is None:
+            df = self.current_df
+        if df is None or df.empty:
+            self.lbl_300058_title.setText("📌 暂未收到 IPC 全量行情数据包，请先点击顶部 [🔄 全量同步]")
             return
 
-        enriched_df = self.engine.ensure_strategy_ipc_columns(row_df.copy(), force_refresh=True)
-        r = enriched_df.iloc[0]
+        if target_code is not None:
+            self._current_diagnose_code = str(target_code).strip()
+        target_code = getattr(self, '_current_diagnose_code', '300058')
+        t_code = str(target_code).zfill(6)
 
-        cols = list(enriched_df.columns)
+        row_df = pd.DataFrame()
+        if 'code' in df.columns:
+            m = df['code'].astype(str).str.strip().str.zfill(6) == t_code
+            if m.any():
+                row_df = df[m].iloc[[0]]
+        if row_df.empty:
+            idx_series = df.index.astype(str).str.strip().str.zfill(6)
+            m = idx_series == t_code
+            if m.any():
+                row_df = df[m].iloc[[0]]
+        if row_df.empty:
+            idx_contains = df.index.astype(str).str.contains(t_code)
+            if idx_contains.any():
+                row_df = df[idx_contains].iloc[[0]]
+
+        if row_df.empty:
+            self.lbl_300058_title.setText(f"📌 {t_code} (未在当前全量行情 {len(df)} 只标的中找到！)")
+            self.tbl_300058_cols.setRowCount(0)
+            self.txt_cond1_eval.setHtml(f"<p style='color:red;'>标的 <b>{t_code}</b> 未在当前 IPC 快照中找到。</p>")
+            return
+
+        stock_name = str(row_df.iloc[0].get('name', '个股'))
+        self.lbl_300058_title.setText(f"📌 {t_code} ({stock_name}) 真实 IPC 衍生指标与 [条件1] 判定面板")
+
+        try:
+            enriched_df = self.engine.ensure_strategy_ipc_columns(row_df.copy(), force_refresh=True)
+            r = enriched_df.iloc[0]
+        except Exception as e:
+            r = row_df.iloc[0]
+            self.log(f"⚠️ ensure_strategy_ipc_columns 异常: {e}")
+
+        cols = list(r.index if hasattr(r, 'index') else r.keys())
         self.tbl_300058_cols.setRowCount(len(cols))
         for idx, col in enumerate(cols):
-            self.tbl_300058_cols.setItem(idx, 0, QTableWidgetItem(col))
+            self.tbl_300058_cols.setItem(idx, 0, QTableWidgetItem(str(col)))
             val = r[col]
             val_str = f"{val:.4f}" if isinstance(val, float) else str(val)
             self.tbl_300058_cols.setItem(idx, 1, QTableWidgetItem(val_str))
 
-        nclose = r.get('nclose', 0.0)
-        vwap_2d = r.get('vwap_cum_2d', 0.0)
-        vwap_3d = r.get('vwap_cum_3d', 0.0)
-        vwap_4d = r.get('vwap_cum_4d', 0.0)
-        l_vwap_2d = r.get('last_vwap_cum_2d', 0.0)
-        l_vwap_3d = r.get('last_vwap_cum_3d', 0.0)
-        close_val = r.get('close', 0.0)
+        nclose = float(r.get('nclose') or 0.0)
+        vwap_2d = float(r.get('vwap_cum_2d') or 0.0)
+        vwap_3d = float(r.get('vwap_cum_3d') or 0.0)
+        vwap_4d = float(r.get('vwap_cum_4d') or 0.0)
+        l_vwap_2d = float(r.get('last_vwap_cum_2d') or 0.0)
+        l_vwap_3d = float(r.get('last_vwap_cum_3d') or 0.0)
+        close_val = float(r.get('close') or 0.0)
 
-        c1 = nclose >= 1.005 * vwap_2d
-        c2 = vwap_2d >= vwap_3d
-        c3 = vwap_3d >= vwap_4d
-        c4 = vwap_2d > l_vwap_2d
-        c5 = vwap_3d > l_vwap_3d
-        c6 = close_val > nclose
+        c1 = nclose >= 1.005 * vwap_2d if vwap_2d > 0 else False
+        c2 = vwap_2d >= vwap_3d if (vwap_2d > 0 and vwap_3d > 0) else False
+        c3 = vwap_3d >= vwap_4d if (vwap_3d > 0 and vwap_4d > 0) else False
+        c4 = vwap_2d > l_vwap_2d if (vwap_2d > 0 and l_vwap_2d > 0) else False
+        c5 = vwap_3d > l_vwap_3d if (vwap_3d > 0 and l_vwap_3d > 0) else False
+        c6 = close_val > nclose if (close_val > 0 and nclose > 0) else False
 
         html = f"""
-        <h3>📊 300058 真实 IPC 行情 [条件 1] 评估报告</h3>
+        <h3>📊 {t_code} ({stock_name}) 真实 IPC 行情 [条件 1] 评估报告</h3>
         <p><b>提取时间:</b> {time.strftime('%H:%M:%S')}</p>
         <hr>
         <table border='1' cellspacing='0' cellpadding='5' width='100%'>
