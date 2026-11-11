@@ -15,7 +15,7 @@ try:
 except ImportError:
     WindowMixin = None
 
-from query_engine_util import query_engine
+from query_engine_util import query_engine, PandasQueryEngine
 
 # 获取或创建日志记录器
 logger: logging.Logger = LoggerFactory.getLogger("instock_TK.StockLogic")
@@ -899,7 +899,7 @@ def check_code(
         details_win.lift()
         details_win.focus_force()
         row_dict = df.loc[code].to_dict()
-        from query_engine_util import query_engine
+        from query_engine_util import query_engine, PandasQueryEngine
         ctx = query_engine._prepare_context(df)
         full_row_dict = dict(row_dict)
         for k, v in ctx.items():

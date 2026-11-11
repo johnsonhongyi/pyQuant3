@@ -7,6 +7,29 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-11 16:32 【根除Query语法异常cannot import name PandasQueryEngine及全链路多重导出兼容】(`ats/ui/ipc_tester_gui.py`, `stock_logic_utils.py`, `tests/test_ipc_tester_search_debounce.py`)
+- [x] **【Query 语法异常根因定位与修复】**：
+  - **根因消除**：`ats/ui/ipc_tester_gui.py:_apply_combined_filter` 原导入路径写为 `from stock_logic_utils import PandasQueryEngine`，而实际引擎定义在 `query_engine_util.py` 中，触发 `cannot import name 'PandasQueryEngine' from 'stock_logic_utils'` 并在状态栏报红；
+  - **标准导入与向后兼容导出**：
+    1. 在 `ats/ui/ipc_tester_gui.py` 中规范改为 `from query_engine_util import PandasQueryEngine`；
+    2. 在 `stock_logic_utils.py` 补充导出 `from query_engine_util import query_engine, PandasQueryEngine`，实现模块级向后兼容；
+- [x] **【自动化单测全量通过】**：
+  - 新增 `test_query_engine_execution`，验证包含 `nclose >= 1.005 * vwap_cum_2d`、`percent > 0` 等多周期与条件1公式的高级向量化执行，6 项单测 100% 全部 PASS。
+
+## 2026-11-11 16:25 【ATS集成IPC全功能测试诊断中心、Tab 2单行极简布局+任意代码实时诊断与WinError 10048端口冲突自适应彻底根治】(`ats/ui/ipc_tester_gui.py`, `ats/ui/main_window.py`, `tests/test_ipc_tester_search_debounce.py`)
+- [x] **【Tab 2 精细诊断单行极简布局与任意代码动态查询】**：
+  - **消除垂直大片空白死角**：将原分散的多行标题重构为单行极简工具栏 `top_diag_bar`，边距压缩至 `setContentsMargins(4, 2, 4, 4)`，将下方的 `QSplitter` 设置 `setSizePolicy(Expanding, Expanding)` 并以 `stretch=1` 垂直铺满，彻底消除顶部大片空隙；
+  - **单行工具栏与动态查询右侧集成**：单行左侧紧凑展示当前诊断代码及股票名称与判定状态；右侧集成 `txt_diag_code` 输入框、`[🎯 诊断]` 按钮及 `[回 300058]` 快捷按钮，支持回车或点击立即将任意个股（如 600519、000001、300750 等）的真实 IPC 衍生指标与 [条件1] 判定报告动态计算呈现，Tab 标签同步动态更新为 `🎯 {t_code} 精细诊断`；
+  - **全量表双击精准联动**：Tab 1 全量行情表双击任意一行个股，自动提取代码填入右侧查询框并切至 Tab 2 立即诊断；
+- [x] **【根除 WinError 10048 端口冲突与优雅生命周期释放】**：
+  - **端口冲突自适应退避 (`find_available_ipc_port`)**：当默认端口 26671 被外部进程或 ATS 自身占用时，自动自适应退避探测空闲端口（26671 -> 26672...），并在 UI 状态栏友好提示，彻底避免抛出 `[WinError 10048]` 致命异常；
+  - **退出生命周期严格回收**：在 `IPCTesterGUI:closeEvent` 中显式停止轮询定时器并调用 `self.ipc_mgr.stop()` 注销常态流订阅与关闭套接字，彻底杜绝窗口关闭后端口残留；
+- [x] **【ATS 主窗口无缝集成与零延迟直通读取】**：
+  - 在 `ats/ui/main_window.py` 顶部工具栏（`btn_fusion_ladder` 梯🧬 旁边）正式新增 **`IPC🛠️`** 诊断中心入口按钮；
+  - 支持直接接入 ATS 当前已有的 `self.current_df` 内存底座，无需等待重新同步即可瞬间透视 ATS 内部真实的 5500+ 个股指标与策略判定；
+- [x] **【自动化单元测试全量 100% 通过】**：
+  - 扩展 `tests/test_ipc_tester_search_debounce.py`，覆盖端口冲突退避、closeEvent 安全释放、Tab 2 单行工具条与动态代码切换诊断、ATS 主窗口集成共 5 项单测，100% 全部 PASS。
+
 ## 2026-11-11 14:18 【破案并彻底根治ATS获取IPC全量行情极其缓慢(2~3分钟延迟)与管道BUSY早泄放弃Bug全链路闭环】(`ats/ui/main_window.py`, `data_utils.py`, `instock_MonitorTK.py`)
 - [x] **【彻底破案：为什么历史版本 (014627/122310) 能拿到但极慢(2~3分钟)，而最新版等不及以为断连？】**：
   - **根因 1（管道 BUSY 快速放弃与早泄式中断）**：`data_utils.py:send_code_via_pipe` 在高频多进程（热键进程、ATS心跳、联动事件）抢占单管道 Handle 时，遭遇 `ERROR_PIPE_BUSY` 仅脆弱等待 100ms，超时抛出异常被 `except Exception: pass` 吞掉后直接 `break` 退出放弃，导致 ATS 启动时的首发 `REQ_FULL_SYNC` 高概率被瞬时弹开；

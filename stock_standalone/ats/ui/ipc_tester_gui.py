@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTableWidget, QTableWidgetItem, QHeaderView,
     QTabWidget, QTextEdit, QLineEdit, QGroupBox, QSplitter, QSpinBox,
-    QComboBox, QMessageBox
+    QComboBox, QMessageBox, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread
 from PyQt6.QtGui import QColor, QFont
@@ -27,8 +27,20 @@ from ipc_sync_manager import IPCSyncManager
 from multi_period_strategy_engine import MultiPeriodStrategyEngine
 
 
+def find_available_ipc_port(start_port=26671, max_search=20):
+    """探测从 start_port 开始的可用 TCP 端口，避免 WinError 10048 冲突"""
+    for p in range(start_port, start_port + max_search):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(('127.0.0.1', p))
+                return p
+        except OSError:
+            continue
+    return start_port
+
+
 class IPCTesterGUI(QMainWindow):
-    def __init__(self):
+    def __init__(self, initial_df=None, default_port=26671):
         super().__init__()
         self.setWindowTitle("⚡ IPC 数据流与多周期策略全功能图形化测试诊断中心")
         self.setMinimumSize(800, 500)
@@ -36,11 +48,26 @@ class IPCTesterGUI(QMainWindow):
         self.config_key = "ipc_tester_gui_state"
         self.current_df = None
         self.ipc_mgr = None
-        self.current_port = 26671
+        self._current_diagnose_code = '300058'
+
+        # 端口自适应：若默认端口被占用则退避到空闲端口
+        avail_port = find_available_ipc_port(default_port)
+        self.current_port = avail_port
 
         self.engine = MultiPeriodStrategyEngine()
         self._init_ui()
         self._restore_window_state()
+
+        if avail_port != default_port:
+            self.log(f"⚠️ 默认端口 {default_port} 被占用，已自适应切换至空闲端口: {avail_port}")
+            self.lbl_status.setText(f"状态: 端口冲突自适应 -> {avail_port}")
+            self.lbl_status.setStyleSheet("color: #ff9900; font-weight: bold;")
+
+        # 若外部直接传入已有行情快照，立即呈现
+        if initial_df is not None and not initial_df.empty:
+            self.log(f"📥 成功接入外部传入的即时行情底座 (共 {len(initial_df)} 只标的)")
+            self._update_ui_with_df(initial_df)
+
         self._rebind_ipc_port(self.current_port)
 
     def _restore_window_state(self):
@@ -60,6 +87,14 @@ class IPCTesterGUI(QMainWindow):
 
     def closeEvent(self, event):
         self._save_window_state()
+        if hasattr(self, 'timer') and self.timer and self.timer.isActive():
+            self.timer.stop()
+        if hasattr(self, 'ipc_mgr') and self.ipc_mgr:
+            try:
+                self.ipc_mgr.stop()
+            except Exception:
+                pass
+            self.ipc_mgr = None
         super().closeEvent(event)
 
     def resizeEvent(self, event):
@@ -223,15 +258,46 @@ class IPCTesterGUI(QMainWindow):
         l1.addWidget(self.tbl_all)
         self.tabs.addTab(tab1, "🌐 全量 IPC 实时行情表 (5000+ 行)")
 
-        # Tab 2: 300058 精细诊断抽屉
+        # Tab 2: 精细诊断抽屉 (单行极简工具栏 + 右侧代码查询)
         tab2 = QWidget()
         l2 = QVBoxLayout(tab2)
+        l2.setContentsMargins(4, 2, 4, 4)
+        l2.setSpacing(4)
+
+        top_diag_bar = QHBoxLayout()
+        top_diag_bar.setContentsMargins(0, 0, 0, 0)
+        top_diag_bar.setSpacing(6)
 
         self.lbl_300058_title = QLabel("📌 300058 (蓝色光标) 真实 IPC 衍生指标与 [条件1] 判定面板")
-        self.lbl_300058_title.setFont(QFont("Microsoft YaHei", 11, QFont.Weight.Bold))
-        l2.addWidget(self.lbl_300058_title)
+        self.lbl_300058_title.setFont(QFont("Microsoft YaHei", 10, QFont.Weight.Bold))
+        self.lbl_300058_title.setStyleSheet("color: #0d6efd; padding: 2px 4px;")
+        top_diag_bar.addWidget(self.lbl_300058_title)
+
+        top_diag_bar.addStretch()
+
+        top_diag_bar.addWidget(QLabel("🔍 标的代码:"))
+        self.txt_diag_code = QLineEdit()
+        self.txt_diag_code.setText("300058")
+        self.txt_diag_code.setPlaceholderText("如 300058, 600519...")
+        self.txt_diag_code.setFixedWidth(100)
+        self.txt_diag_code.returnPressed.connect(self._on_diag_query_triggered)
+        top_diag_bar.addWidget(self.txt_diag_code)
+
+        self.btn_diag_query = QPushButton("🎯 诊断")
+        self.btn_diag_query.setStyleSheet("background-color: #0d6efd; color: white; font-weight: bold; padding: 2px 10px;")
+        self.btn_diag_query.clicked.connect(self._on_diag_query_triggered)
+        top_diag_bar.addWidget(self.btn_diag_query)
+
+        self.btn_diag_quick_300058 = QPushButton("回 300058")
+        self.btn_diag_quick_300058.setToolTip("一键快速切回 300058 (蓝色光标)")
+        self.btn_diag_quick_300058.setStyleSheet("background-color: #6c757d; color: white; padding: 2px 6px;")
+        self.btn_diag_quick_300058.clicked.connect(lambda: self._quick_diagnose_code("300058"))
+        top_diag_bar.addWidget(self.btn_diag_quick_300058)
+
+        l2.addLayout(top_diag_bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         # 左侧：IPC 衍生列明细
         self.tbl_300058_cols = QTableWidget()
@@ -247,7 +313,7 @@ class IPCTesterGUI(QMainWindow):
         splitter.addWidget(self.txt_cond1_eval)
 
         splitter.setSizes([500, 750])
-        l2.addWidget(splitter)
+        l2.addWidget(splitter, 1)
         self.tabs.addTab(tab2, "🎯 300058 专属精细诊断")
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
@@ -368,23 +434,33 @@ class IPCTesterGUI(QMainWindow):
                 self._update_ui_with_df(df)
 
     def _update_ui_with_df(self, df):
-        ts = time.strftime("%H:%M:%S", time.localtime(self.ipc_mgr.last_recv_t))
+        recv_t = getattr(self.ipc_mgr, 'last_recv_t', None) if self.ipc_mgr else None
+        ts = time.strftime("%H:%M:%S", time.localtime(recv_t)) if recv_t else time.strftime("%H:%M:%S")
         self.lbl_status.setText("状态: ✅ 成功接收行情数据包！")
         self.lbl_status.setStyleSheet("color: #198754; font-weight: bold;")
         self.lbl_meta.setText(f"数据: {len(df)} 行 | {len(df.columns)} 列 | 最新更新: {ts}")
         self.log(f"✅ 成功从 IPC Socket 接收解包: rows={len(df)}, cols={len(df.columns)}")
         self._apply_combined_filter()
-        self._diagnose_300058(df)
+        self._diagnose_stock(df)
 
     def _on_tab_changed(self, index):
         if index == 1:
-            self._diagnose_300058()
+            self._diagnose_stock()
+
+    def _on_diag_query_triggered(self):
+        code = self.txt_diag_code.text().strip()
+        if code:
+            self._diagnose_stock(target_code=code)
+
+    def _quick_diagnose_code(self, code):
+        self.txt_diag_code.setText(str(code).strip())
+        self._diagnose_stock(target_code=code)
 
     def _on_table_cell_double_clicked(self, row, col):
         code_item = self.tbl_all.item(row, 0)
         if code_item:
             code = code_item.text().strip()
-            self._diagnose_300058(target_code=code)
+            self._diagnose_stock(target_code=code)
             self.tabs.setCurrentIndex(1)
 
     def _on_preset_query_changed(self, idx):
@@ -429,10 +505,10 @@ class IPCTesterGUI(QMainWindow):
         query_expr = self.txt_query.text().strip()
         if query_expr:
             try:
-                from stock_logic_utils import PandasQueryEngine
+                from query_engine_util import PandasQueryEngine
                 engine = PandasQueryEngine()
                 target_df = engine.execute(target_df, query_expr)
-                self.lbl_status.setText(f" Query 命中: {len(target_df)} 只标的")
+                self.lbl_status.setText(f"Query 命中: {len(target_df)} 只标的")
                 self.lbl_status.setStyleSheet("color: #00ff88; font-weight: bold;")
             except Exception as e:
                 self.lbl_status.setText(f"❌ Query 语法异常: {e}")
@@ -510,6 +586,9 @@ class IPCTesterGUI(QMainWindow):
                 self.tbl_all.setItem(r_idx, c_idx + col_offset, item)
 
     def _diagnose_300058(self, df=None, target_code=None):
+        return self._diagnose_stock(df=df, target_code=target_code)
+
+    def _diagnose_stock(self, df=None, target_code=None):
         if df is None:
             df = self.current_df
         if df is None or df.empty:
@@ -520,6 +599,8 @@ class IPCTesterGUI(QMainWindow):
             self._current_diagnose_code = str(target_code).strip()
         target_code = getattr(self, '_current_diagnose_code', '300058')
         t_code = str(target_code).zfill(6)
+        if hasattr(self, 'txt_diag_code') and self.txt_diag_code.text().strip() != t_code:
+            self.txt_diag_code.setText(t_code)
 
         row_df = pd.DataFrame()
         if 'code' in df.columns:
@@ -544,6 +625,7 @@ class IPCTesterGUI(QMainWindow):
 
         stock_name = str(row_df.iloc[0].get('name', '个股'))
         self.lbl_300058_title.setText(f"📌 {t_code} ({stock_name}) 真实 IPC 衍生指标与 [条件1] 判定面板")
+        self.tabs.setTabText(1, f"🎯 {t_code} 精细诊断")
 
         try:
             enriched_df = self.engine.ensure_strategy_ipc_columns(row_df.copy(), force_refresh=True)

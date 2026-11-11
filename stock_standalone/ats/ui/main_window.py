@@ -2458,6 +2458,12 @@ class ATSMainWindow(QMainWindow):
         self.btn_fusion_ladder.setStyleSheet("QPushButton { background-color: #2a1e3a; color: #c8a2ff; font-weight: bold; border: 1px solid #a97bff; border-radius: 3px; padding: 1px 3px; font-size: 8.5pt; } QPushButton:hover { background-color: #a97bff; color: #000; }")
         self.btn_fusion_ladder.clicked.connect(self.open_fusion_ladder)
         toolbar.addWidget(self.btn_fusion_ladder)
+
+        self.btn_ipc_tester = QPushButton("IPC🛠️")
+        self.btn_ipc_tester.setToolTip("打开 IPC 数据流与指标全功能图形化测试诊断中心 (可测试全量同步/信令/衍生指标/条件1评估)")
+        self.btn_ipc_tester.setStyleSheet("QPushButton { background-color: #1a2a3a; color: #5bc0de; font-weight: bold; border: 1px solid #46b8da; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #46b8da; color: #000; }")
+        self.btn_ipc_tester.clicked.connect(self.open_ipc_tester_dialog)
+        toolbar.addWidget(self.btn_ipc_tester)
         
         toolbar.addSeparator()
 
@@ -8811,6 +8817,26 @@ class ATSMainWindow(QMainWindow):
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning(f"融合梯度监视器打开失败: {exc}")
+
+    def open_ipc_tester_dialog(self):
+        """[NEW] 打开 IPC 数据流与指标全功能图形化测试诊断中心 (集成测试工具)"""
+        if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return
+        try:
+            from ats.ui.ipc_tester_gui import IPCTesterGUI
+            if not hasattr(self, '_ipc_tester_win') or self._ipc_tester_win is None or not self._ipc_tester_win.isVisible():
+                initial_df = getattr(self, 'current_df', None)
+                self._ipc_tester_win = IPCTesterGUI(initial_df=initial_df)
+            else:
+                if getattr(self, 'current_df', None) is not None:
+                    self._ipc_tester_win._update_ui_with_df(self.current_df)
+            self._ipc_tester_win.show()
+            self._ipc_tester_win.raise_()
+            self._ipc_tester_win.activateWindow()
+            return self._ipc_tester_win
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning(f"IPC 测试诊断中心打开失败: {exc}")
 
     def open_global_market_dialog(self):
         """打开/激活【🌐 全球外盘与热点情绪看板】独立自适应窗口 (不影响主界面原有布局)"""
