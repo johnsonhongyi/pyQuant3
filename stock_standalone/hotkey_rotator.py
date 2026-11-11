@@ -486,14 +486,35 @@ class WindowSyncServer(threading.Thread):
     def __init__(self, data_signal):
         super().__init__(name="WindowSyncServerThread", daemon=True)
         self.data_signal = data_signal
+        self._stop_event = threading.Event()
+        self._server_socket = None
+
+    def stop(self):
+        self._stop_event.set()
+        server_socket = self._server_socket
+        if server_socket is not None:
+            try:
+                server_socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                server_socket.close()
+            except OSError:
+                pass
         
     def run(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server_socket = s
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.settimeout(0.5)
         
         # 尝试多次绑定端口，防止旧进程刚退出时操作系统尚未释放端口
         bound = False
         for attempt in range(5):
+            if self._stop_event.is_set():
+                s.close()
+                self._server_socket = None
+                return
             try:
                 s.bind(('127.0.0.1', 26669))
                 bound = True
@@ -510,8 +531,15 @@ class WindowSyncServer(threading.Thread):
         try:
             s.listen(5)
             logger.warning("[SyncServer] Listening on 127.0.0.1:26669")
-            while True:
-                conn, addr = s.accept()
+            while not self._stop_event.is_set():
+                try:
+                    conn, addr = s.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if self._stop_event.is_set():
+                        break
+                    raise
                 try:
                     data_chunks = []
                     while True:
@@ -530,9 +558,11 @@ class WindowSyncServer(threading.Thread):
                 finally:
                     conn.close()
         except Exception as e:
-            logger.error(f"[SyncServer] Server crashed: {e}")
+            if not self._stop_event.is_set():
+                logger.error(f"[SyncServer] Server crashed: {e}")
         finally:
             s.close()
+            self._server_socket = None
 
 
 
@@ -638,6 +668,7 @@ class HotkeyRotatorApp(QtCore.QObject):
 
         # 🛡️ [ParentProcessWatchdog] 监控父进程存活，父进程死亡时自动退出子进程，防止孤儿残留
         self._parent_pid = os.getppid()
+        self._orphan_shutdown_started = False
         self._watchdog_timer = QTimer(self)
         self._watchdog_timer.setInterval(2000)
         self._watchdog_timer.timeout.connect(self._check_parent_alive)
@@ -646,17 +677,26 @@ class HotkeyRotatorApp(QtCore.QObject):
     def _check_parent_alive(self):
         try:
             from sys_utils import is_process_alive
-            if self._parent_pid and self._parent_pid > 1 and not is_process_alive(self._parent_pid):
-                logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={self._parent_pid}) 已退出，HotkeyRotatorApp 自动关闭退出...")
-                if hasattr(self, 'hotkey_listener'):
-                    self.hotkey_listener.stop_event.set()
-                if hasattr(self, 'sync_server'):
-                    self.sync_server.stop()
-                app = QApplication.instance()
-                if app:
-                    app.quit()
+            parent_exited = self._parent_pid and self._parent_pid > 1 and not is_process_alive(self._parent_pid)
+        except Exception:
+            return
+        if not parent_exited or self._orphan_shutdown_started:
+            return
+
+        self._orphan_shutdown_started = True
+        self._watchdog_timer.stop()
+        logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={self._parent_pid}) 已退出，HotkeyRotatorApp 自动关闭退出...")
+        try:
+            self.hotkey_listener.stop_event.set()
         except Exception:
             pass
+        try:
+            self.sync_server.stop()
+        except Exception as error:
+            logger.debug("[OrphanGuard] WindowSyncServer stop failed: %s", error)
+        app = QApplication.instance()
+        if app:
+            app.quit()
 
     def update_fallback_status(self):
         self.fallback_active = self.hotkey_listener.fallback_active

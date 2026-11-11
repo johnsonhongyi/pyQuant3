@@ -5215,11 +5215,11 @@ def getSinaAlldf(market='kcb', vol=ct.json_countVol, vtype=ct.json_countType, fi
             return empty_res
 
     if 'llastp' not in dm.columns:
-        dm['llastp'] = dm['close']
+        # Previous close is a required input for percent; do not invent a flat 0% move.
+        dm['llastp'] = np.nan
 
     valid_llastp = np.where(dm['llastp'] > 0, dm['llastp'], np.nan)
     dm['percent'] = ((dm['close'] - dm['llastp']) / valid_llastp * 100).round(2)
-    dm['percent'] = dm['percent'].fillna(0.0)
     log.debug("dm percent:%s" % (dm[:1]))
 
     now_val = dm['now'] if 'now' in dm.columns else dm['close']
@@ -5228,7 +5228,7 @@ def getSinaAlldf(market='kcb', vol=ct.json_countVol, vtype=ct.json_countType, fi
     dm['buy'] = dm['trade']
 
     if 'volume' not in dm.columns:
-        dm['volume'] = 0
+        dm['volume'] = np.nan
 
     if market != 'index':
         now_time_int = cct.get_now_time_int()
@@ -5240,12 +5240,10 @@ def getSinaAlldf(market='kcb', vol=ct.json_countVol, vtype=ct.json_countType, fi
             if 'b1_v' in dm.columns and 'volume' in dm.columns:
                 valid_vol = np.where(dm['volume'] > 0, dm['volume'], np.nan)
                 dm['b1_v'] = (dm['b1_v'] / valid_vol * 100).round(1)
-                dm['b1_v'] = dm['b1_v'].fillna(0.0)
         else:
             if 'b1_v' in dm.columns and 'volume' in dm.columns:
                 valid_vol = np.where(dm['volume'] > 0, dm['volume'], np.nan)
                 dm['b1_v'] = (dm['b1_v'] / valid_vol * 100).round(1)
-                dm['b1_v'] = dm['b1_v'].fillna(0.0)
 
     dm['nvol'] = dm['volume']
 

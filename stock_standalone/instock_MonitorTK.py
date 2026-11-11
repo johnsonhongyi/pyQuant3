@@ -502,13 +502,21 @@ def send_with_visualizer(func):
 
 
 _global_app_instance = None
+_emergency_cleanup_lock = threading.Lock()
+_emergency_cleanup_started = False
 
 def emergency_cleanup_subprocesses():
     """紧急回收所有子进程，用于 os._exit 强退前的最后清理"""
+    global _global_app_instance, _emergency_cleanup_started
+    if mp.current_process().name != "MainProcess":
+        return
+    with _emergency_cleanup_lock:
+        if _emergency_cleanup_started:
+            return
+        _emergency_cleanup_started = True
     print("\n⏳ [Emergency] 正在紧急回收所有子进程与资源...")
     
     # 1. 尝试通过全局实例进行精确清理
-    global _global_app_instance
     if _global_app_instance:
         # 可视化进程
         qt_proc = getattr(_global_app_instance, 'qt_process', None)
@@ -545,7 +553,6 @@ def emergency_cleanup_subprocesses():
 
     # 2. 通过 multiprocessing.active_children() 强力扫尾，防止任何孤儿进程残留
     try:
-        import multiprocessing as mp
         active = mp.active_children()
         if active:
             print(f"正在强行终止 {len(active)} 个遗留子进程...")
@@ -563,10 +570,6 @@ def emergency_cleanup_subprocesses():
     # 3. 稍加物理延迟，给操作系统时间释放文件句柄与管道资源
     time.sleep(0.3)
     print("✅ [Emergency] 子进程紧急回收完成。")
-
-import atexit
-atexit.register(emergency_cleanup_subprocesses)
-
 
 class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     def report_callback_exception(self, exc, val, tb):
@@ -3418,20 +3421,31 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         win32pipe.PIPE_ACCESS_DUPLEX,
                         win32pipe.PIPE_TYPE_MESSAGE |
                         win32pipe.PIPE_READMODE_MESSAGE |
-                        win32pipe.PIPE_WAIT,
+                        win32pipe.PIPE_NOWAIT,
                         win32pipe.PIPE_UNLIMITED_INSTANCES,
                         65536, 65536,
                         0,
                         None
                     )
 
-                    try:
-                        win32pipe.ConnectNamedPipe(pipe, None)
-                    except pywintypes.error as e:
-                        # ⛔ 正常退出场景（应用关闭 / 对端消失）
-                        if app_exiting and app_exiting.is_set():
+                    connected = False
+                    while not (app_exiting and app_exiting.is_set()):
+                        try:
+                            win32pipe.ConnectNamedPipe(pipe, None)
+                            connected = True
                             break
-                        raise
+                        except pywintypes.error as e:
+                            if e.winerror == getattr(winerror, "ERROR_PIPE_CONNECTED", 535):
+                                connected = True
+                                break
+                            if e.winerror == getattr(winerror, "ERROR_PIPE_LISTENING", 536):
+                                time.sleep(0.05)
+                                continue
+                            if app_exiting and app_exiting.is_set():
+                                break
+                            raise
+                    if not connected:
+                        break
 
                     # ====== 已建立连接，开始读取 ======
                     while True:
@@ -3442,6 +3456,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             res, data = win32file.ReadFile(pipe, 65536)
                         except pywintypes.error as e:
                             # Windows 管道正常断开（不要当异常刷日志）
+                            if e.winerror == winerror.ERROR_NO_DATA and not (app_exiting and app_exiting.is_set()):
+                                time.sleep(0.02)
+                                continue
                             if e.winerror in (winerror.ERROR_BROKEN_PIPE,
                                               winerror.ERROR_NO_DATA,
                                               winerror.ERROR_INVALID_HANDLE):
@@ -4615,13 +4632,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     except Exception as e:
                         logger.debug(f"{pool_name} shutdown error: {e}")
 
-            # 停止自选股持久化后台写线程池 FavoriteStoreWriter
-            try:
-                from global_favorites import shutdown_favorite_writer
-                shutdown_favorite_writer(timeout=1.0)
-            except Exception:
-                pass
-
             # ---------------------------------------------------------
             # 2.3 停止策略引擎 / 发送器 / 探测器 / 报警系统
             # ---------------------------------------------------------
@@ -4699,7 +4709,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 if hasattr(self, '_app_exiting'):
                     self._app_exiting.set()
                 self._feedback_listener_thread.join(timeout=0.3)
-                self._feedback_listener_thread = None
+                if not self._feedback_listener_thread.is_alive():
+                    self._feedback_listener_thread = None
+                else:
+                    logger.warning("[STILL ALIVE] PipeCtrlListener after shutdown signal")
 
             # =========================================================
             # ⭐ STEP 2.6: 数据持久化（必须在 Manager 关闭前）
@@ -5069,6 +5082,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
                 # Only descendants belong to this instance; retain independent comparison instances.
 
+                # 停止 FavoriteStoreWriter 后再关闭其可能使用的日志设施。
+                try:
+                    from global_favorites import shutdown_favorite_writer
+                    shutdown_favorite_writer(timeout=0.2)
+                except Exception:
+                    pass
+
                 try:
                     from JohnsonUtil.LoggerFactory import stopLogger
                     print("程序运行结束，Bye.")
@@ -5078,16 +5098,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 except Exception:
                     pass
 
-                # 💡 [FIX] 彻底关闭所有 logging handlers 与后台自选股写线程，释放文件锁与 DLL 句柄
                 try:
                     import logging
                     logging.shutdown()
-                except Exception:
-                    pass
-
-                try:
-                    from global_favorites import shutdown_favorite_writer
-                    shutdown_favorite_writer(timeout=0.2)
                 except Exception:
                     pass
 
@@ -6882,9 +6895,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     try:
                         work_time = cct.get_work_time()
                         init_done = self.global_values.getkey("tdx.init.done")
+                        init_status = self.global_values.getkey("tdx.init.status")
+                        init_error = self.global_values.getkey("tdx.init.error")
                         proc_alive = self.proc.is_alive() if hasattr(self, 'proc') and self.proc else False
                         ref_enabled = self.refresh_enabled
-                        diag_str = f"work_time={work_time}, tdx.init={init_done}, proc_alive={proc_alive}, refresh={ref_enabled}"
+                        diag_str = (f"work_time={work_time}, tdx.init={init_done}, init_status={init_status}, "
+                                    f"init_error={init_error}, proc_alive={proc_alive}, refresh={ref_enabled}")
                         if not hasattr(self, '_last_diag_str') or self._last_diag_str != diag_str:
                             self._last_diag_str = diag_str
                             logger.debug(f"📊 [Diag] {diag_str}")
@@ -23582,7 +23598,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         # 2. 使用已有的 mp (multiprocessing) 引擎安全拉起
         try:
-            import multiprocessing as mp
             # 确保在打包环境下的多进程初始化安全
             mp.freeze_support()
             
@@ -26201,6 +26216,10 @@ if __name__ == "__main__":
         # 'spawn' 是默认的，但显式设置有助于确保一致性。
         # 另一种方法是尝试使用 'forkserver' (如果可用)
         # mp.freeze_support()  # <-- 必须
+
+    if mp.current_process().name == "MainProcess":
+        import atexit
+        atexit.register(emergency_cleanup_subprocesses)
 
     if mp.current_process().name != "MainProcess" and mp.parent_process() is not None:
         # 子进程只需正常导入模块以执行后台任务，绝不可在顶级模块加载阶段自杀

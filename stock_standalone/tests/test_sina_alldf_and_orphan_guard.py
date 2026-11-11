@@ -72,6 +72,93 @@ class TestSinaAlldfAndOrphanGuard(unittest.TestCase):
             sina_data.Sina.get_stock_list_data = orig_get_stock_list_data
             rl.get_sina_Market_json = orig_get_sina_Market_json
 
+    def test_get_sina_alldf_nan_percent_invariant(self):
+        """测试数据安全不变量：当 llastp 缺失或非正时，percent 保留 NaN 而非静默填充 0.0"""
+        import numpy as np
+        import JSONData.sina_data as sina_data
+        import JSONData.realdatajson as rl
+
+        orig_get_stock_list_data = sina_data.Sina.get_stock_list_data
+        orig_get_sina_Market_json = rl.get_sina_Market_json
+        orig_get_market_price = rl.get_market_price_sina_dd_realTime
+
+        mock_raw = pd.DataFrame({
+            'code': ['600000', '000001'],
+            'name': ['浦发银行', '平安银行'],
+            'open': [10.5, 12.0],
+            'close': [10.5, 12.0],
+            'llastp': [0.0, -1.0],  # 无效或缺失前收盘价
+            'now': [10.5, 12.0],
+            'volume': [1000, 2000],
+        }).set_index('code')
+
+        try:
+            sina_data.Sina.get_stock_list_data = lambda self, *args, **kwargs: mock_raw.copy()
+            rl.get_sina_Market_json = lambda market='all', *args, **kwargs: pd.DataFrame()
+            rl.get_market_price_sina_dd_realTime = lambda dm, *args, **kwargs: dm
+            res = tdd.getSinaAlldf(market=['600000', '000001'])
+            self.assertIsInstance(res, pd.DataFrame)
+            self.assertIn('percent', res.columns)
+            # percent 必须为 NaN，不能被静默伪装成 0.0
+            self.assertTrue(np.isnan(res.loc['600000', 'percent']))
+            self.assertTrue(np.isnan(res.loc['000001', 'percent']))
+        finally:
+            sina_data.Sina.get_stock_list_data = orig_get_stock_list_data
+            rl.get_sina_Market_json = orig_get_sina_Market_json
+            rl.get_market_price_sina_dd_realTime = orig_get_market_price
+
+    def test_tdx_init_attempted_today_guard(self):
+        """测试盘前 TDX 全量初始化的单日单次守卫及孤儿进程异常恢复"""
+        from data_utils import _tdx_init_attempted_today
+
+        class MockGValues:
+            def __init__(self):
+                self._data = {}
+            def getkey(self, k):
+                return self._data.get(k)
+            def setkey(self, k, v):
+                self._data[k] = v
+
+        gv = MockGValues()
+        today = "2026-11-11"
+
+        # 1. 跨交易日（未尝试）
+        gv.setkey("tdx.init.attempt.date", "2026-11-10")
+        self.assertFalse(_tdx_init_attempted_today(gv, today, os.getpid(), is_process_alive))
+
+        # 2. 今日已完成
+        gv.setkey("tdx.init.attempt.date", today)
+        gv.setkey("tdx.init.status", "done")
+        self.assertTrue(_tdx_init_attempted_today(gv, today, os.getpid(), is_process_alive))
+
+        # 3. 今日状态为 running，但 attempt_pid 已死亡 -> 自动降级为 failed，并返回 True 抑制重试
+        gv.setkey("tdx.init.status", "running")
+        gv.setkey("tdx.init.attempt.pid", 99999999)
+        self.assertTrue(_tdx_init_attempted_today(gv, today, os.getpid(), is_process_alive))
+        self.assertEqual(gv.getkey("tdx.init.status"), "failed")
+        self.assertFalse(gv.getkey("tdx.init.done"))
+        self.assertIn("exited before completion", gv.getkey("tdx.init.error"))
+
+        # 4. 今日状态为 running，attempt_pid 为当前存活进程 -> 维持 running，返回 True
+        gv.setkey("tdx.init.status", "running")
+        gv.setkey("tdx.init.attempt.pid", os.getpid())
+        self.assertTrue(_tdx_init_attempted_today(gv, today, os.getpid(), is_process_alive))
+        self.assertEqual(gv.getkey("tdx.init.status"), "running")
+
+    def test_emergency_cleanup_non_main_process_guard(self):
+        """测试 emergency_cleanup_subprocesses 在非 MainProcess 下安全守卫"""
+        import multiprocessing as mp
+        from instock_MonitorTK import emergency_cleanup_subprocesses
+
+        current_p = mp.current_process()
+        orig_name = current_p.name
+        try:
+            current_p.name = "SubProcess_Worker_1"
+            # 如果没有守卫，会尝试执行子进程回收打印与清理，有了守卫直接安全 return
+            emergency_cleanup_subprocesses()
+        finally:
+            current_p.name = orig_name
+
 
 if __name__ == '__main__':
     unittest.main()

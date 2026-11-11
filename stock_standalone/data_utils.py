@@ -3312,6 +3312,22 @@ def get_status(status_callback):
 #                       flag: Any = None, log_level: Any = None, detect_calc_support_var: Any = None,
 #                       marketInit: str = "all", marketblk: str = "boll",
 #                       duration_sleep_time: int = 120, ramdisk_dir: str = cct.get_ramdisk_dir()) -> None:
+def _tdx_init_attempted_today(g_values, trade_date, current_pid, is_process_alive):
+    """Limit full static initialization to one attempt per trade date."""
+    if g_values.getkey("tdx.init.attempt.date") != trade_date:
+        return False
+    if g_values.getkey("tdx.init.status") == "running":
+        try:
+            attempt_pid = int(g_values.getkey("tdx.init.attempt.pid") or 0)
+        except (TypeError, ValueError):
+            attempt_pid = 0
+        if not attempt_pid or (attempt_pid != current_pid and not is_process_alive(attempt_pid)):
+            g_values.setkey("tdx.init.done", False)
+            g_values.setkey("tdx.init.status", "failed")
+            g_values.setkey("tdx.init.error", "previous initialization process exited before completion")
+    return True
+
+
 def fetch_and_process(
     shared_dict: Dict[str, Any],
     queue: Any,
@@ -3396,6 +3412,7 @@ def fetch_and_process(
     last_queue_backpressure_log = 0.0
     parent_pid = os.getppid()
     from sys_utils import is_process_alive
+
     while True:
         loop_counter += 1
         if parent_pid and parent_pid > 1 and not is_process_alive(parent_pid):
@@ -3411,13 +3428,24 @@ def fetch_and_process(
                 g_values.getkey("tdx.init.done") is True
                 and g_values.getkey("tdx.init.date") == today
             )
+            init_status_before = g_values.getkey("tdx.init.status")
+            init_attempted_today = _tdx_init_attempted_today(
+                g_values, today, os.getpid(), is_process_alive)
+            if (init_status_before == "running"
+                    and g_values.getkey("tdx.init.status") == "failed"):
+                logger.error(
+                    "[INIT-STOP-RETRY] %s; automatic full initialization suppressed for %s",
+                    g_values.getkey("tdx.init.error"), today,
+                )
 
             # --- [INIT CHECK] 诊断日志 ---
             if loop_counter % 20 == 0:
                 logger.debug(
                     f"[INIT CHECK] now={now_int} START_INIT={START_INIT} "
                     f"done={g_values.getkey('tdx.init.done')} "
-                    f"date={g_values.getkey('tdx.init.date')}"
+                    f"date={g_values.getkey('tdx.init.date')} "
+                    f"attempted_today={init_attempted_today} "
+                    f"status={g_values.getkey('tdx.init.status')}"
                 )
 
             # ⭐ [Cut 1] force_init 触发器 (确保不被前面的 elif 吞掉)
@@ -3427,6 +3455,7 @@ def fetch_and_process(
                 and START_INIT > 0
                 and cct.start_init_tdx_time <= now_int <= 900
                 and not init_done
+                and not init_attempted_today
             ):
                 logger.info(f"[INIT-FORCE] 兜底触发 init now={now_int}")
                 force_init = True
@@ -3468,6 +3497,7 @@ def fetch_and_process(
                     and cct.start_init_tdx_time <= cct.get_now_time_int() <= 900
                 ))
                 and not init_done
+                and not init_attempted_today
             ):
                 # 🚀 [消费语义] 立即释放锁存信号，确保边沿触发
                 force_init_latch = False 
@@ -3504,6 +3534,10 @@ def fetch_and_process(
                 # 3️⃣ 正式 init（只会执行一次）
                 time_init = time.time()
                 START_INIT = 0
+                g_values.setkey("tdx.init.attempt.date", today)
+                g_values.setkey("tdx.init.attempt.pid", os.getpid())
+                g_values.setkey("tdx.init.status", "running")
+                g_values.setkey("tdx.init.error", "")
 
                 top_now = tdd.getSinaAlldf(
                     market=market,
@@ -3527,6 +3561,8 @@ def fetch_and_process(
                 resamples = [x for x in base_resamples if x != init_res_m]
                 resamples.append(init_res_m)
 
+                failed_resample = None
+                failure_reason = None
                 for res_m in resamples:
                     time_init_m = time.time()
                     # if res_m != g_values.getkey("resample"):
@@ -3534,19 +3570,30 @@ def fetch_and_process(
                     if now_time <= 905:
                         init_res_m = resample
                         logger.info(f"start init_tdx resample: {res_m}")
-                        tdd.get_append_lastp_to_df(
-                            top_now,
-                            dl=ct.Resample_LABELS_Days[res_m],
-                            resample=res_m)
-                        table = f"low_{res_m}_{ct.Resample_LABELS_Days[res_m]}_y_all"
-                        persisted = tdd.h5a.load_hdf_db(
-                            'tdx_last_df', table=table, timelimit=False)
-                        if persisted is None or persisted.empty:
+                        try:
+                            tdd.get_append_lastp_to_df(
+                                top_now,
+                                dl=ct.Resample_LABELS_Days[res_m],
+                                resample=res_m)
+                            table = f"low_{res_m}_{ct.Resample_LABELS_Days[res_m]}_y_all"
+                            persisted = tdd.h5a.load_hdf_db(
+                                'tdx_last_df', table=table, timelimit=False)
+                            if persisted is None or persisted.empty:
+                                init_persisted = False
+                                failed_resample = res_m
+                                failure_reason = f"persisted table missing: {table}"
+                                logger.error(f"[INIT-PERSIST-FAILED] {res_m} 表 {table} 未落盘")
+                                break
+                        except Exception as init_error:
                             init_persisted = False
-                            logger.error(f"[INIT-PERSIST-FAILED] {res_m} 表 {table} 未落盘，等待重试")
+                            failed_resample = res_m
+                            failure_reason = f"{type(init_error).__name__}: {init_error}"
+                            logger.exception("[INIT-PERSIST-FAILED] %s resample initialization failed", res_m)
                             break
                     else:
                         init_persisted = False
+                        failed_resample = res_m
+                        failure_reason = f"initialization deadline exceeded at {now_time}"
                         init_res_m = resample
                         logger.info(f'resample:{res_m} now_time:{now_time} > 905 终止初始化 init_tdx 用时:{time.time()-time_init_m:.2f}')
                         break
@@ -3557,8 +3604,15 @@ def fetch_and_process(
                 g_values.setkey("tdx.init.done", init_persisted)
                 if init_persisted:
                     g_values.setkey("tdx.init.date", today)
-                START_INIT = 0 if init_persisted else 1
-                force_init_latch = not init_persisted
+                    g_values.setkey("tdx.init.status", "done")
+                    g_values.setkey("tdx.init.error", "")
+                else:
+                    failure = f"{failed_resample or 'unknown'}: {failure_reason or 'initialization incomplete'}"
+                    g_values.setkey("tdx.init.status", "failed")
+                    g_values.setkey("tdx.init.error", failure)
+                    logger.error("[INIT-STOP-RETRY] %s; automatic full initialization suppressed for %s", failure, today)
+                START_INIT = 0
+                force_init_latch = False
                 top_all = pd.DataFrame()
                 lastpTDX_DF = pd.DataFrame()
                 df_allDF.clear()
@@ -3979,7 +4033,7 @@ def fetch_and_process(
             # 周期性心跳日志 - 每 10 秒输出一次状态
             heartbeat_interval = 10  # 秒
             sleep_elapsed = 0
-            START_INIT = 1
+            START_INIT = 0 if (init_done or init_attempted_today) else 1
 
             if logger.level <= LoggerFactory.INFO:
                 logger.debug(f'sort_cols : {sort_cols[:3]} sort_keys : {sort_keys[:3]}  st_key_sort : {st_key_sort[:3]}')
@@ -4021,10 +4075,32 @@ def fetch_and_process(
                     print("*", end=' ')
                     logger.debug(f"[心跳] resample={resample} 等待中... {sleep_elapsed}/{int(loop_sleep_time)}s flag={flag.value}")
         except KeyboardInterrupt:
+            if (
+                g_values.getkey("tdx.init.status") == "running"
+                and g_values.getkey("tdx.init.attempt.pid") == os.getpid()
+            ):
+                failure = "KeyboardInterrupt during premarket initialization"
+                g_values.setkey("tdx.init.done", False)
+                g_values.setkey("tdx.init.status", "failed")
+                g_values.setkey("tdx.init.error", failure)
+                START_INIT = 0
+                force_init_latch = False
+                logger.error("[INIT-STOP-RETRY] automatic full initialization suppressed: %s", failure)
             logger.info("⚡ [Subprocess] KeyboardInterrupt 信号已被子进程成功捕获，在没有卡死时优雅忽略，保持正常轮询工作...")
             time.sleep(1)
             continue
         except Exception as e:
+            if (
+                g_values.getkey("tdx.init.status") == "running"
+                and g_values.getkey("tdx.init.attempt.pid") == os.getpid()
+            ):
+                failure = f"{type(e).__name__}: {e}"
+                g_values.setkey("tdx.init.done", False)
+                g_values.setkey("tdx.init.status", "failed")
+                g_values.setkey("tdx.init.error", failure)
+                START_INIT = 0
+                force_init_latch = False
+                logger.error("[INIT-STOP-RETRY] automatic full initialization suppressed: %s", failure)
             logger.error(f"[fetch_and_process:main_loop] resample={resample} 主循环异常: {type(e).__name__}: {e}")
             logger.exception(f"完整堆栈:\n{traceback.format_exc()}")
             time.sleep(duration_sleep_time)

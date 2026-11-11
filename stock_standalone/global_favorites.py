@@ -31,35 +31,70 @@ FAVORITE_STOCKS_FILE = _get_fav_config_path("favorite_stocks.json")
 logger = logging.getLogger("instock_TK.GlobalFavoriteManager")
 _stock_code_catalog_lock = threading.RLock()
 _stock_code_catalog_cache = None
-_favorite_write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FavoriteStoreWriter")
+_favorite_write_executor = None
 _favorite_write_slots = threading.BoundedSemaphore(64)
 _favorite_executor_lock = threading.Lock()
+_favorite_executor_stopping = False
 
 
 def _get_favorite_write_executor():
     """按需懒加载获取自选股后台写线程池"""
-    global _favorite_write_executor
-    if _favorite_write_executor is None:
-        with _favorite_executor_lock:
-            if _favorite_write_executor is None:
-                _favorite_write_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FavoriteStoreWriter")
-    return _favorite_write_executor
+    global _favorite_write_executor, _favorite_executor_stopping
+    with _favorite_executor_lock:
+        executor = _favorite_write_executor
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FavoriteStoreWriter")
+            _favorite_write_executor = executor
+            _favorite_executor_stopping = False
+        elif _favorite_executor_stopping:
+            threads = tuple(getattr(executor, "_threads", ()))
+            if any(thread.is_alive() for thread in threads):
+                return None
+            executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="FavoriteStoreWriter")
+            _favorite_write_executor = executor
+            _favorite_executor_stopping = False
+        return executor
 
 
 def shutdown_favorite_writer(timeout=2.0):
     """Gracefully shutdown the FavoriteStoreWriter executor and join its worker thread."""
-    global _favorite_write_executor
+    global _favorite_write_executor, _favorite_executor_stopping
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+    except (TypeError, ValueError):
+        deadline = time.monotonic() + 2.0
     with _favorite_executor_lock:
-        if _favorite_write_executor is not None:
-            executor = _favorite_write_executor
-            _favorite_write_executor = None
+        executor = _favorite_write_executor
+        if executor is None:
+            return
+        _favorite_executor_stopping = True
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
             try:
-                executor.shutdown(wait=True, cancel_futures=True)
-            except (TypeError, Exception):
-                try:
-                    executor.shutdown(wait=False)
-                except Exception:
-                    pass
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        threads = tuple(getattr(executor, "_threads", ()))
+
+    current = threading.current_thread()
+    for thread in threads:
+        if thread is current:
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            thread.join(timeout=remaining)
+        except RuntimeError:
+            pass
+
+    with _favorite_executor_lock:
+        if _favorite_write_executor is executor and not any(thread.is_alive() for thread in threads):
+            _favorite_write_executor = None
+            _favorite_executor_stopping = False
 
 
 import atexit
@@ -71,6 +106,10 @@ def submit_favorite_write(function, *args, **kwargs):
     if not callable(function):
         raise TypeError("favorite_write_callable_required")
     executor = _get_favorite_write_executor()
+    if executor is None:
+        future = Future()
+        future.set_exception(RuntimeError("favorite_write_shutdown_in_progress"))
+        return future
     if not _favorite_write_slots.acquire(blocking=False):
         future = Future()
         future.set_exception(RuntimeError("favorite_write_queue_full"))

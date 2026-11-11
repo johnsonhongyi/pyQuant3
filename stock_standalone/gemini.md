@@ -7,17 +7,21 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
-## 2026-11-10 14:50 【修复新浪网络失败KeyError close崩溃闪退与子进程孤儿看护守护闭环】(`JSONData/tdx_data_Day.py`, `data_utils.py`, `hotkey_rotator.py`, `sys_utils.py`, `instock_MonitorTK.py`, `tests/test_sina_alldf_and_orphan_guard.py`)
-- [x] **【KeyError close 导致数据轮询中断根治】**：
-  - 根因：新浪行情 3 次重试失败返回空 DataFrame 时，`tdx_data_Day.py:5190` 未做存在性防御硬取 `dm['close']` 抛出 `KeyError: 'close'`；
-  - 修复：优先自动优雅回退到基线行情 `df`（`rl.get_sina_Market_json`）；若极端情况下无基线，返回符合规约的带 `__error__` 的 DataFrame，补齐 `close`/`trade`/`llastp`/`now`/`b1`/`volume` 等关键列安全容错；
-- [x] **【子进程孤儿常驻后台占用内存根治】**：
-  - 根因：`fetch_and_process` 与 `hotkey_rotator` 作为非 daemon 子进程派生，缺乏对父进程生命周期的看护，父进程闪退后子进程沦为孤儿在后台持续死循环与占用数百 MB 内存；
-  - 修复：在 `sys_utils.py` 实现 `is_process_alive(pid)`（psutil + Win32 API 双校验）；在 `data_utils.py` 主循环与休眠等待中增加父进程存活看护，1 秒内自动响应父进程死亡并自愈退出；在 `hotkey_rotator.py` 增加 `QTimer` 父进程存活看护；
-- [x] **【TK 主窗口异常兜底与退出清理增强】**：
-  - `instock_MonitorTK.py` 注册 `atexit.register(emergency_cleanup_subprocesses)`，接管 `report_callback_exception` 追踪回调异常，并在 `app.mainloop()` 崩溃时紧急回收所有子进程；
-- [x] **【单元测试全部 PASS】**：
-  - 新增 `tests/test_sina_alldf_and_orphan_guard.py`，3 项测试全部通过（100% OK）。
+## 2026-11-11 10:45 【新浪空数据防御、初始化防死循环重试、TK命名管道非阻塞退出与子进程孤儿守护全链路闭环】(`JSONData/tdx_data_Day.py`, `data_utils.py`, `hotkey_rotator.py`, `global_favorites.py`, `instock_MonitorTK.py`, `tests/test_sina_alldf_and_orphan_guard.py`)
+- [x] **【KeyError close 导致数据轮询中断根治与数据真实性不变量守护】**：
+  - 新浪行情 3 次重试失败返回空 DataFrame 时，`tdx_data_Day.py:5190` 优先自动回退基线行情 `df`（`rl.get_sina_Market_json`）；若极端无基线，返回规范带 `__error__` 的 DataFrame，补齐关键列安全容错；
+  - 缺失 `llastp` 时保留 `np.nan`，杜绝伪造 0% 涨跌幅；
+- [x] **【盘前全量初始化防死循环与孤儿僵死自愈】**：
+  - `data_utils.py` 新增 `_tdx_init_attempted_today` 状态机守卫，限制全量初始化每日仅尝试 1 次；若检测到历史尝试 PID 死亡，自动降级为 `failed` 解除僵死；失败后设置 `START_INIT=0` 杜绝盘前反复卡顿；
+- [x] **【TK 命名管道非阻塞改造与紧急清理 UnboundLocalError 根除】**：
+  - `PipeCtrlListener` 改用 `win32pipe.PIPE_NOWAIT` 配合 50ms 轮询检测退出信号，根除旧版阻塞在 `ConnectNamedPipe` 导致退出卡死的缺陷；
+  - 根除 `instock_MonitorTK.py` 中 `emergency_cleanup_subprocesses()` 因局部 `import multiprocessing as mp` 触发的 `UnboundLocalError`，增加 `MainProcess` 主进程守卫与防重入锁；
+  - `on_close` 中将 `shutdown_favorite_writer` 调整至 `logging.shutdown` 之前，确保退出过程异常日志不丢失；
+- [x] **【子进程孤儿看护与 WindowSyncServer 非阻塞释放】**：
+  - `hotkey_rotator.py` 的 `WindowSyncServer` 设置 `s.settimeout(0.5)` 并新增 `stop()` 方法，在退出时显式关闭套接字，消除 Windows 子进程卡在 `accept()` 系统调用的顽疾；
+  - `HotkeyRotatorApp` 父进程看护增加 `_orphan_shutdown_started` 防重入，检测到父进程死亡 2 秒内安全自愈退出；
+- [x] **【自动化单元测试全量 PASS】**：
+  - `tests/test_sina_alldf_and_orphan_guard.py` 扩展至 6 项测试，联合退出与鲁棒性套件 39 项测试 100% 全部通过。
 
 ## 2026-11-10 12:50 【TK退出残留22线程卡进程与ATS退出SBC全关仍报drain failed双重缺陷彻底根治】(`run_sbc.py`, `ats/ui/sbc_launcher.py`, `global_favorites.py`, `linkage_storage.py`, `instock_MonitorTK.py`, `tests/test_shutdown_regressions.py`, `tests/test_sbc_safe_group_shutdown.py`)
 - [x] **【ATS 退出 SBC 窗口全关仍报 drain failed 根治】**：
