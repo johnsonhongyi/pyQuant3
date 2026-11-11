@@ -469,6 +469,10 @@ if "%BUILD_MODE%"=="standalone" (
         echo.
         echo [SUCCESS] Standalone compilation completed successfully!
         echo [SUCCESS] Output directory: %OUTPUT_DIR%\instock_MonitorTK.dist
+        where editbin >nul 2>&1 && (
+            editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\instock_MonitorTK.dist\%OUTPUT_NAME%" >nul 2>&1
+            echo [SUCCESS] Stack size enlarged to 8MB via editbin.
+        )
     ) else (
         echo [ERROR] Standalone compilation failed. Please check the error logs.
     )
@@ -477,6 +481,10 @@ if "%BUILD_MODE%"=="standalone" (
         echo.
         echo [SUCCESS] Onefile compilation completed successfully!
         echo [SUCCESS] Output executable: %OUTPUT_DIR%\%OUTPUT_NAME%
+        where editbin >nul 2>&1 && (
+            editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\%OUTPUT_NAME%" >nul 2>&1
+            echo [SUCCESS] Stack size enlarged to 8MB via editbin.
+        )
     ) else (
         echo [ERROR] Onefile compilation failed. Please check the error logs.
     )

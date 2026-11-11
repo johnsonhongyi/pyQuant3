@@ -1315,8 +1315,9 @@ def send_code_via_pipe(code: Union[str, Dict[str, Any]], logger: Any, pipe_name:
             return True
         except pywintypes.error as e:
             if e.winerror == winerror.ERROR_FILE_NOT_FOUND:
-                # 管道尚未创建或服务端未启动，立即快速退出，绝不 sleep 阻塞主流程
-                break
+                # 管道尚未创建或在重建微小时间窗内，微量等待 20ms 重试
+                time.sleep(0.02)
+                continue
             elif e.winerror == winerror.ERROR_PIPE_BUSY:
                 try:
                     # 管道正忙时微量等待 100ms 快速判决，避免长时间占用

@@ -400,12 +400,18 @@ if "%BUILD_MODE%"=="standalone" (
         goto :fail
     )
     echo [SUCCESS] ATS standalone output: %OUTPUT_DIR%\ATS_Terminal.dist
+    where editbin >nul 2>&1 && (
+        if exist "%OUTPUT_DIR%\ATS_Terminal_Nuitka.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\ATS_Terminal_Nuitka.dist\%OUTPUT_NAME%" >nul 2>&1
+        if exist "%OUTPUT_DIR%\ATS_Terminal.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\ATS_Terminal.dist\%OUTPUT_NAME%" >nul 2>&1
+        if exist "%OUTPUT_DIR%\run_ats.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\run_ats.dist\%OUTPUT_NAME%" >nul 2>&1
+    )
 ) else (
     if not exist "%OUTPUT_DIR%\%OUTPUT_NAME%" (
         echo [ERROR] ATS onefile output not found.
         goto :fail
     )
     echo [SUCCESS] ATS executable: %OUTPUT_DIR%\%OUTPUT_NAME%
+    where editbin >nul 2>&1 && editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\%OUTPUT_NAME%" >nul 2>&1
 )
 
 "%PYTHON_EXEC%" -c "import time; print(time.time())" > "%CAPTURE_FILE%"

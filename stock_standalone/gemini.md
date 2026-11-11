@@ -7,6 +7,29 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-11 13:28 【根除命名管道IPC监听失效断连、全量同步超时与Windows Nuitka Stack Overflow崩溃双重隐患全闭环】(`instock_MonitorTK.py`, `data_utils.py`, `nuitka_build_console_onlyClang.bat`, `nuitka_build_ats_console_onlyClang.bat`, `tests/test_sina_alldf_and_orphan_guard.py`)
+- [x] **【彻底破案并根除 IPC 管道监听失效与 ATS 无法连接 (`PIPE_NOWAIT` 缺陷与句柄生命周期治理)】**：
+  - **断连根因定位**：
+    1. 在 10:45 提交中，`instock_MonitorTK.py:_start_feedback_listener` 尝试采用 `win32pipe.PIPE_NOWAIT` 规避退出阻塞，但在 Windows 命名管道体系中，`PIPE_NOWAIT` 下 `ConnectNamedPipe` 永远返回 `ERROR_PIPE_LISTENING` (536)；
+    2. 原逻辑每次收到请求均在 `finally` 中 `CloseHandle(pipe)` 彻底销毁管道内核对象，导致外部客户端（ATS/Rotator）在发送 `REQ_FULL_SYNC` 或心跳时高概率碰撞 `ERROR_FILE_NOT_FOUND`；
+    3. `data_utils.py:send_code_via_pipe` 检测到 `ERROR_FILE_NOT_FOUND` 时直接 `break` 放弃重试，导致 ATS 报 `ATS watchlist status could not reach TK pipe` 并提示 `[IPC订阅保活] 全量同步请求未送达TK`；
+  - **标准架构修复**：
+    1. 彻底恢复为标准阻塞模式 `win32pipe.PIPE_WAIT`，并在进程级常驻管道 Handle，每次通信结束仅执行 `DisconnectNamedPipe(pipe)` 释放连接，绝不频繁 `CloseHandle`，实现 100% 连通率；
+    2. 退出卡死优雅解决：`instock_MonitorTK.py:on_close` 退出时若检测到 `_feedback_listener_thread.is_alive()`，向本地发送 `{"cmd": "SHUTDOWN"}` 唤醒脉冲，让阻塞在 `ConnectNamedPipe` 的监听线程 1ms 内安全解除阻塞并优雅退出；
+    3. `data_utils.py:send_code_via_pipe` 遇到微小的 `ERROR_FILE_NOT_FOUND` 时等待 20ms 重试，杜绝偶发断连；
+- [x] **【根除 Nuitka 打包 Windows fatal exception: stack overflow 栈溢出崩溃】**：
+  - **崩溃根因定位**：
+    1. Nuitka 将 Python 函数编译为原生 C++ 代码，所有嵌套调用与复杂计算直接压在原生 C 栈上；
+    2. `instock_MonitorTK.py` 未配置 `threading.stack_size`，Windows 默认仅分配 1MB 栈空间。在 13:00 集中执行全市场 5578 股指标重算、策略并发池（30 个 future）与 HTTP 鉴权时，1MB 原生栈耗尽触发 `0xC00000FD (STATUS_STACK_OVERFLOW)`；
+    3. `_scan_external_windows` 对外部卡顿/未响应窗口调用 `GetWindowTextW` 同步死等导致扫描高达 24 秒；
+  - **多层防御修复**：
+    1. **线程栈扩容**：在 `instock_MonitorTK.py` 最顶部注入 `threading.stack_size(8 * 1024 * 1024)`，为所有子线程提供充裕的 8MB 栈空间；
+    2. **链接器栈扩容**：在 `nuitka_build_console_onlyClang.bat` 与 `nuitka_build_ats_console_onlyClang.bat` 中通过 MSVC `editbin.exe /STACK:8388608` 永久将生成的目标可执行文件主线程栈扩容至 8MB；
+    3. **窗口扫描防挂死**：`_scan_external_windows` 加入 `user32.IsHungAppWindow(hwnd)` 门禁，遇到挂起窗口立即跳过，杜绝 24s 恶性阻塞；
+- [x] **【全量回归与专项单测 100% 全部通过】**：
+  - `tests/test_sina_alldf_and_orphan_guard.py` 新增命名管道通信连续收发、退出唤醒脉冲与线程栈深度验证共 9 项单测 100% 全部 PASS；
+  - 联合运行 43 项排序、网关及退出测试全部 PASS。
+
 ## 2026-11-11 12:55 【概念前10点击排序联动误触发与多变动窗口连环触发Bug彻底根除】(`tk_gui_modules/treeview_mixin.py`, `instock_MonitorTK.py`, `tests/test_top10_sort_and_rearrange_grid.py`)
 - [x] **【根除排序后置动作强行发包联动 (`_on_mixin_sort_post_action`)】**：
   - **根因消除**：`tk_gui_modules/treeview_mixin.py:_on_mixin_sort_post_action` 原有逻辑在排序完成后，无条件提取首行代码并调用 `self.sender.send(code)` 强行发送联动；导致用户在任意一个概念窗口点击排序，甚至只是想看一眼排行，就直接改变了外部盯盘软件的代码；

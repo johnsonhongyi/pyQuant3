@@ -186,3 +186,111 @@ class TestSinaAlldfAndOrphanGuard(unittest.TestCase):
             sina_obj.load_stock_codes(['600000', '000001', '600519'])
             self.assertEqual(mock_info.call_count, 2)
             self.assertIn("Session过滤停牌/无效股: 2 只", mock_info.call_args[0][0])
+
+    def test_tk_named_pipe_communication_and_safe_shutdown(self):
+        """测试命名管道标准阻塞收发与退出唤醒脉冲机制"""
+        import threading
+        import time
+        import json
+        import win32pipe
+        import win32file
+        import winerror
+        import pywintypes
+        from data_utils import send_code_via_pipe
+
+        test_pipe_name = r'\\.\pipe\test_tk_pipe_' + str(os.getpid())
+        received_messages = []
+        app_exiting = threading.Event()
+        pipe_ready = threading.Event()
+
+        pipe = win32pipe.CreateNamedPipe(
+            test_pipe_name,
+            win32pipe.PIPE_ACCESS_DUPLEX,
+            win32pipe.PIPE_TYPE_MESSAGE |
+            win32pipe.PIPE_READMODE_MESSAGE |
+            win32pipe.PIPE_WAIT,
+            win32pipe.PIPE_UNLIMITED_INSTANCES,
+            65536, 65536, 0, None
+        )
+        pipe_ready.set()
+
+        def server():
+            try:
+                while not app_exiting.is_set():
+                    try:
+                        win32pipe.ConnectNamedPipe(pipe, None)
+                    except pywintypes.error as e:
+                        if e.winerror == getattr(winerror, "ERROR_PIPE_CONNECTED", 535):
+                            pass
+                        elif app_exiting.is_set():
+                            break
+                        else:
+                            raise
+
+                    if app_exiting.is_set():
+                        break
+
+                    while True:
+                        if app_exiting.is_set():
+                            break
+                        try:
+                            res, data = win32file.ReadFile(pipe, 65536)
+                        except pywintypes.error:
+                            break
+                        if res != 0 or not data:
+                            break
+                        msg = data.decode("utf-8", errors="ignore")
+                        try:
+                            obj = json.loads(msg)
+                        except Exception:
+                            obj = None
+                        if obj and obj.get("cmd") == "SHUTDOWN":
+                            break
+                        received_messages.append(obj)
+                    try:
+                        win32pipe.DisconnectNamedPipe(pipe)
+                    except Exception:
+                        pass
+            finally:
+                try:
+                    win32file.CloseHandle(pipe)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=server, daemon=True)
+        t.start()
+        pipe_ready.wait(timeout=2.0)
+        time.sleep(0.05)
+
+        # 1. 模拟 ATS 发送全量同步请求
+        req_sync = {"cmd": "REQ_FULL_SYNC", "port": 26670, "subscribe": True, "client_name": "ATS_Terminal"}
+        delivered = send_code_via_pipe(req_sync, None, pipe_name=test_pipe_name, max_retries=2)
+        self.assertTrue(delivered, "ATS REQ_FULL_SYNC should be delivered to TK pipe")
+
+        # 2. 模拟 ATS 发送自选股同步心跳
+        req_heartbeat = {"cmd": "WATCHLIST_HEARTBEAT", "consumer": "ATS", "favorites_revision": 10, "quote_status": "ok"}
+        delivered2 = send_code_via_pipe(req_heartbeat, None, pipe_name=test_pipe_name, max_retries=2)
+        self.assertTrue(delivered2, "ATS WATCHLIST_HEARTBEAT should be delivered to TK pipe")
+
+        time.sleep(0.1)
+        self.assertEqual(len(received_messages), 2)
+        self.assertEqual(received_messages[0]["cmd"], "REQ_FULL_SYNC")
+        self.assertEqual(received_messages[1]["cmd"], "WATCHLIST_HEARTBEAT")
+
+        # 3. 模拟退出流程：设置退出标志并发送 SHUTDOWN 唤醒脉冲
+        app_exiting.set()
+        send_code_via_pipe({"cmd": "SHUTDOWN"}, None, pipe_name=test_pipe_name, max_retries=1)
+        t.join(timeout=1.0)
+        self.assertFalse(t.is_alive(), "Server thread should cleanly and swiftly exit on SHUTDOWN signal")
+
+    def test_thread_stack_size_configured(self):
+        """测试 instock_MonitorTK 模块已配置充裕的线程栈深度 (>= 4MB)"""
+        import threading
+        import instock_MonitorTK
+        curr_stack = threading.stack_size()
+        # 验证当前线程栈深度已扩容 (>= 4MB)
+        self.assertGreaterEqual(curr_stack, 4 * 1024 * 1024, f"Thread stack size ({curr_stack}) should be at least 4MB")
+
+
+if __name__ == '__main__':
+    unittest.main()

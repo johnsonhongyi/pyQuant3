@@ -21,6 +21,10 @@ import argparse
 import shutil
 import traceback
 import threading
+try:
+    threading.stack_size(8 * 1024 * 1024)  # 8MB 安全栈深度，根除 Windows/Nuitka 下高并发子线程 Stack Overflow
+except Exception:
+    pass
 import uuid
 import multiprocessing as mp
 import math
@@ -3409,42 +3413,52 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             # ⚠️ 退出闸门（如果外部没定义，就兜底一个）
             app_exiting = getattr(self, "_app_exiting", None)
 
+            pipe = None
+            def ensure_pipe():
+                nonlocal pipe
+                if pipe:
+                    try:
+                        win32file.CloseHandle(pipe)
+                    except Exception:
+                        pass
+                pipe = win32pipe.CreateNamedPipe(
+                    PIPE_NAME_TK,
+                    win32pipe.PIPE_ACCESS_DUPLEX,
+                    win32pipe.PIPE_TYPE_MESSAGE |
+                    win32pipe.PIPE_READMODE_MESSAGE |
+                    win32pipe.PIPE_WAIT,
+                    win32pipe.PIPE_UNLIMITED_INSTANCES,
+                    65536, 65536,
+                    0,
+                    None
+                )
+
+            try:
+                ensure_pipe()
+            except Exception as e:
+                logger.error(f"[Pipe] Failed to create named pipe {PIPE_NAME_TK}: {e}")
+                return
+
             while True:
                 # ====== 全局退出判断 ======
                 if app_exiting and app_exiting.is_set():
                     break
 
-                pipe = None
                 try:
-                    pipe = win32pipe.CreateNamedPipe(
-                        PIPE_NAME_TK,
-                        win32pipe.PIPE_ACCESS_DUPLEX,
-                        win32pipe.PIPE_TYPE_MESSAGE |
-                        win32pipe.PIPE_READMODE_MESSAGE |
-                        win32pipe.PIPE_NOWAIT,
-                        win32pipe.PIPE_UNLIMITED_INSTANCES,
-                        65536, 65536,
-                        0,
-                        None
-                    )
-
-                    connected = False
-                    while not (app_exiting and app_exiting.is_set()):
-                        try:
-                            win32pipe.ConnectNamedPipe(pipe, None)
-                            connected = True
+                    try:
+                        win32pipe.ConnectNamedPipe(pipe, None)
+                    except pywintypes.error as e:
+                        if e.winerror == getattr(winerror, "ERROR_PIPE_CONNECTED", 535):
+                            pass
+                        elif e.winerror == winerror.ERROR_INVALID_HANDLE:
+                            ensure_pipe()
+                            continue
+                        elif app_exiting and app_exiting.is_set():
                             break
-                        except pywintypes.error as e:
-                            if e.winerror == getattr(winerror, "ERROR_PIPE_CONNECTED", 535):
-                                connected = True
-                                break
-                            if e.winerror == getattr(winerror, "ERROR_PIPE_LISTENING", 536):
-                                time.sleep(0.05)
-                                continue
-                            if app_exiting and app_exiting.is_set():
-                                break
+                        else:
                             raise
-                    if not connected:
+
+                    if app_exiting and app_exiting.is_set():
                         break
 
                     # ====== 已建立连接，开始读取 ======
@@ -3456,9 +3470,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             res, data = win32file.ReadFile(pipe, 65536)
                         except pywintypes.error as e:
                             # Windows 管道正常断开（不要当异常刷日志）
-                            if e.winerror == winerror.ERROR_NO_DATA and not (app_exiting and app_exiting.is_set()):
-                                time.sleep(0.02)
-                                continue
                             if e.winerror in (winerror.ERROR_BROKEN_PIPE,
                                               winerror.ERROR_NO_DATA,
                                               winerror.ERROR_INVALID_HANDLE):
@@ -3475,6 +3486,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             obj = json.loads(msg)
                         except Exception:
                             obj = None
+
+                        if obj and obj.get("cmd") == "SHUTDOWN":
+                            break
 
                         # ================== 独立热键进程指令解析 ==================
                         if obj and obj.get("cmd") == "HOTKEY_TRIGGERED":
@@ -3709,10 +3723,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             win32pipe.DisconnectNamedPipe(pipe)
                         except Exception:
                             pass
-                        try:
-                            win32file.CloseHandle(pipe)
-                        except Exception:
-                            pass
+
+            if pipe:
+                try:
+                    win32file.CloseHandle(pipe)
+                except Exception:
+                    pass
 
             logger.info("[Pipe] Feedback listener exited cleanly")
 
@@ -4708,6 +4724,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 print("正在停止反馈监听线程 (PipeCtrlListener)...")
                 if hasattr(self, '_app_exiting'):
                     self._app_exiting.set()
+                try:
+                    from data_utils import send_code_via_pipe, PIPE_NAME_TK
+                    send_code_via_pipe({"cmd": "SHUTDOWN"}, None, pipe_name=PIPE_NAME_TK, max_retries=1)
+                except Exception:
+                    pass
                 self._feedback_listener_thread.join(timeout=0.3)
                 if not self._feedback_listener_thread.is_alive():
                     self._feedback_listener_thread = None
@@ -17107,8 +17128,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         buf = ctypes.create_unicode_buffer(512)
         def enum_callback(hwnd, lParam):
             try:
-                # 🚀 极速过滤：非可见窗口直接短路跳过，过滤 95% 无关系统句柄
-                if not user32.IsWindowVisible(hwnd):
+                # 🚀 极速过滤：非可见窗口或未响应挂起窗口直接短路跳过，彻底杜绝 GetWindowTextW 死等卡顿
+                if not user32.IsWindowVisible(hwnd) or user32.IsHungAppWindow(hwnd):
                     return True
 
                 if not user32.GetWindowTextW(hwnd, buf, len(buf)):
