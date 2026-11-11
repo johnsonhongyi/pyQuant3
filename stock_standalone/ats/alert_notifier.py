@@ -231,6 +231,23 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
             target_p.show()
             target_p.raise_()
             target_p.activateWindow()
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    hwnd = int(target_p.winId())
+                    user32 = ctypes.windll.user32
+                    fore_hwnd = user32.GetForegroundWindow()
+                    fore_thread = user32.GetWindowThreadProcessId(fore_hwnd, None)
+                    curr_thread = ctypes.windll.kernel32.GetCurrentThreadId()
+                    if fore_thread != curr_thread:
+                        user32.AttachThreadInput(curr_thread, fore_thread, True)
+                        user32.SetForegroundWindow(hwnd)
+                        user32.SetFocus(hwnd)
+                        user32.AttachThreadInput(curr_thread, fore_thread, False)
+                    else:
+                        user32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
         except Exception as e_w:
             logger.debug(f"Activate target window error: {e_w}")
 
@@ -241,8 +258,8 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
         logger.info(f"🎯 [TOAST_LINK] 直达唤醒来源窗口 [{p_name}] 并高亮定位标的: {code_str}")
 
         if target_p is not None:
-            # 若目标为天梯热榜对话框，确保切换到 Tab 1 (🔥 梯度热榜)
-            if getattr(target_p, '__class__', None).__name__ == "FusionLadderDialog":
+            # 若目标为天梯热榜对话框且无 locate_stock_in_table 时兜底切换 Tab 1
+            if getattr(target_p, '__class__', None).__name__ == "FusionLadderDialog" and not hasattr(target_p, 'locate_stock_in_table'):
                 if hasattr(target_p, "tabs") and hasattr(target_p.tabs, "setCurrentIndex"):
                     target_p.tabs.setCurrentIndex(1)
             # 优先 locate_stock_in_table (DailyLimitUpDialog, HotSectorLeaderboard, MultiPeriodDialog, FusionLadderDialog)
@@ -291,6 +308,7 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         self.title_text = title
         self.message_text = message
         self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         
         # 拖拽状态与当前屏幕
@@ -477,8 +495,27 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
             self._press_pos = None
 
             parent = getattr(self, 'target_parent', None) or self.parent()
-            activate_and_locate_target_window(parent, self.code, getattr(self, 'message_text', ''))
-            self.close()
+            code = self.code
+            reason = getattr(self, 'message_text', '')
+
+            # 🛡️ 先隐藏自身并关闭释放 Windows 焦点栈，杜绝关闭 Tool 浮窗时的操作系统焦点竞争与失焦卡顿
+            try:
+                self.hide()
+                self.close()
+            except Exception:
+                pass
+
+            # 释放通知器繁忙状态，允许后续信号顺畅接续
+            notifier = AlertNotifier.get_instance() if hasattr(AlertNotifier, 'get_instance') else None
+            if notifier is not None and getattr(notifier, '_current_toast', None) is self:
+                notifier._current_toast = None
+                notifier._is_busy = False
+
+            # 异步调度 20ms：待 Toast 完全退出 Windows 焦点栈后，激活目标窗口并定位联动
+            if HAS_PYQT:
+                QTimer.singleShot(20, lambda: activate_and_locate_target_window(parent, code, reason))
+            else:
+                activate_and_locate_target_window(parent, code, reason)
         super().mouseReleaseEvent(event)
 
 
@@ -1005,11 +1042,23 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         """
         if getattr(self, '_is_shutdown', False):
             return False
+
+        code_str = str(code).strip().zfill(6)
+        reason_str = str(reason).strip()
+
+        # 🔔 梯度热榜通知开关门禁：若用户在梯度热榜关闭了信号通知，直接静音不弹窗
+        if source == "梯度热榜" or "梯度热榜" in reason_str:
+            try:
+                from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
+                if not is_hot_pool_notification_enabled():
+                    return False
+            except Exception:
+                pass
+
         if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not is_force:
             return
         now = time.time()
-        code_str = str(code).strip().zfill(6)
-        reason_str = str(reason).strip()
+
         # 观察层通知不得触碰业务信号的冷却、账本或交易入口。
         if alert_only:
             item = dict(code=code_str, name=name, reason=reason_str, score=score,

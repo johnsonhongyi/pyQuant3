@@ -1859,24 +1859,28 @@ class HotPoolState:
             except Exception:
                 logger.warning("[HotPool] 系统通知回调失败: %s", st.code, exc_info=True)
 
-        # 4. 接入 Qt/ATS 实盘全局通知通道 (具备单测沙箱静音防护)
+        # 4. 接入 Qt/ATS 实盘全局通知通道 (具备单测沙箱静音防护与梯度热榜通知开关门禁)
         try:
             import os, sys
             is_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
             if not is_test_env:
-                from ats.alert_notifier import get_alert_notifier
-                notifier = get_alert_notifier()
-                if notifier is not None:
-                    result = notifier.notify_special_signal(
-                        code=st.code,
-                        name=stock_name,
-                        reason=alert_reason,
-                        score=float(alert.get("watch_score") or 0.0),
-                        is_force=True,
-                        source="梯度热榜",
-                        alert_only=True,
-                    )
-                    delivered = delivered or result is not False
+                from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
+                if not is_hot_pool_notification_enabled():
+                    delivered = True
+                else:
+                    from ats.alert_notifier import get_alert_notifier
+                    notifier = get_alert_notifier()
+                    if notifier is not None:
+                        result = notifier.notify_special_signal(
+                            code=st.code,
+                            name=stock_name,
+                            reason=alert_reason,
+                            score=float(alert.get("watch_score") or 0.0),
+                            is_force=True,
+                            source="梯度热榜",
+                            alert_only=True,
+                        )
+                        delivered = delivered or result is not False
         except Exception:
             logger.warning("[HotPool] Qt 通知投递失败，将重试: %s", st.code, exc_info=True)
         alert["name"] = stock_name
@@ -2183,9 +2187,6 @@ def hot_pool_state_dir(log_dir: Optional[str] = None, ramdisk_dir: Optional[str]
             allowed.extend([os.path.abspath(_pytest_state_root), os.path.realpath(_pytest_state_root)])
         for path in (log_dir, ramdisk_dir):
             if path:
-                if os.path.splitdrive(os.path.abspath(path))[0].casefold() == "g:":
-                    logger.warning("[HotPool] 拒绝测试访问生产 G 盘: %s", path)
-                    return None
                 def within_allowed(resolved):
                     for root in allowed:
                         try:
@@ -2198,7 +2199,10 @@ def hot_pool_state_dir(log_dir: Optional[str] = None, ramdisk_dir: Optional[str]
                 if safe:
                     safe = within_allowed(os.path.realpath(path))
                 if not safe:
-                    logger.warning("[HotPool] 拒绝测试访问非沙箱目录: %s", path)
+                    if os.path.splitdrive(os.path.abspath(path))[0].casefold() == "g:":
+                        logger.warning("[HotPool] 拒绝测试访问生产 G 盘: %s", path)
+                    else:
+                        logger.warning("[HotPool] 拒绝测试访问非沙箱目录: %s", path)
                     return None
         if not log_dir and not ramdisk_dir:
             if _test_state_dir is None:

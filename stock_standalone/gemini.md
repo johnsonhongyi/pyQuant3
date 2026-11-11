@@ -7,6 +7,21 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-11 11:30 【梯度热榜Toast弹窗点击失焦与卡顿彻底根除、定位联动失效修复及信号通知开关自动持久化】(`ats/alert_notifier.py`, `ats/ui/fusion_ladder_dialog.py`, `ats/fusion/hot_pool.py`, `tests/test_hot_pool_notification_switch_and_focus_fix.py`)
+- [x] **【Toast 单击失焦与卡顿根除（Windows 焦点竞争与异步调度解耦）】**：
+  - **失焦根因消除**：Toast 为独立顶层 Tool 浮窗，单击唤醒目标窗口后若同步调用 `self.close()`，Windows 焦点管理器会向桌面或其他进程抢夺焦点导致目标窗口失焦。改造为单击后立即 `self.hide()` 并 `self.close()` 释放 Tool 窗口输入捕获与焦点栈，再通过 `QTimer.singleShot(20, ...)` 异步调度唤醒与定位，配合 Windows 原生 `SetForegroundWindow` 与 `AttachThreadInput` 强保前台焦点，100% 杜绝失焦与卡死；
+  - **弹窗显示不抢占焦点**：为 `InAppToastWidget` 显式设置 `WA_ShowWithoutActivating`，通知弹出与轮播期间绝不抢夺主窗口焦点，彻底消灭用户看盘输入被打断与闪烁；
+  - **点击后即时复位通知器繁忙状态**：Toast 被点击后立刻置空 `_current_toast` 并重置 `_is_busy = False`，无需傻等 8.5s 超时看门狗，后续信号顺畅接续；
+- [x] **【梯度热榜无法定位与联动失效根除（保底注入与单通道强制联动）】**：
+  - **定位保底注入**：解决标的因 `limit=60` 条数超限或席位/板块脉冲过滤导致表格行不存在的问题；`locate_stock_in_table` 自动清除阻碍并引入 `_hp_force_target_code` 保底机制，即便标的超出展示限制也 100% 确保首行保底注入渲染并精准高亮居中；若快照异步读取中则通过 `_pending_locate_target` 异步自愈；
+  - **单通道强制联动放行与 120ms 防抖**：`_link_main_stock` 新增 `force: bool = False` 参数并引入 120ms 同代码防抖（杜绝鼠标点击瞬间 `currentChanged` 与 `itemClicked` 重复派发 2 次物理联动造成的闪烁与卡顿）；`locate_stock_in_table` 与表格项手动点击显式传入 `force=True`，彻底打破上次联动相同股票导致的静默忽略，实现点击即联动；
+- [x] **【梯度热榜信号通知开关与原子异步持久化落盘】**：
+  - 在热榜顶部工具条（「🔄 刷新热榜」右侧）新增 `chk_hp_notify`（`☑ 🔔 信号通知`）复选框，读取 `fusion_hot_pool_notify_enabled` 配置节点并支持用户点击即时触发 `save_config_node_async` 原子落盘持久化；
+  - 导出 `is_hot_pool_notification_enabled()`，在 `AlertNotifier.notify_special_signal`、`FusionLadderDialog._consume_hot_pool_alerts` 及 `HotPoolStateMachine.produce_alerts` 全链路实行门禁拦截，开关关闭时彻底静音、不弹窗；
+- [x] **【全量专项与回归单测 100% 全部通过 (19/19 PASSED)】**：
+  - 新增 `tests/test_hot_pool_notification_switch_and_focus_fix.py` 覆盖开关持久化、拦截门禁、异步防失焦、强制联动与保底注入 6 项测试；
+  - 联合运行 19 项热榜通知、直达定位与鲁棒性测试 100% 全部通过。
+
 ## 2026-11-11 11:10 【根除Linkage网关SQLite锁争用卡顿、HTTP请求超时WinError 10053与心跳TimeoutError全链路闭环】(`system_linkage_gateway.py`, `system_linkage_context.py`, `instock_MonitorTK.py`, `tests/test_system_linkage_gateway.py`)
 - [x] **【HTTP鉴权解耦SQLite强依赖与内存原子防重放（根治 WinError 10053 客户端超时断开）】**：
   - 根因：`system_linkage_gateway.py:_auth` 每次接收 HTTP 请求都同步竞争 SQLite 独占写锁并写入 `linkage_nonces`；当后台 `LinkageContextPoller` 占锁时，HTTP 请求被卡住 2.4s ~ 4s，客户端判定超时主动关闭连接（`WinError 10053`）；

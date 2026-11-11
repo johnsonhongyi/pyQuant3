@@ -100,6 +100,14 @@ from tk_gui_modules.window_mixin import WINDOW_CONFIG_FILE, WindowMixin
 logger = logging.getLogger(__name__)
 
 
+def is_hot_pool_notification_enabled() -> bool:
+    """查询梯度热榜桌面弹窗与语音通知开关 (默认开启，支持自动持久化)。"""
+    try:
+        return bool(load_config_node("fusion_hot_pool_notify_enabled", True))
+    except Exception:
+        return True
+
+
 def _hot_pool_log(level, message, *args, exc_info=False):
     """手动刷新同时进入模块日志和已初始化的主程序异步日志队列。"""
     logger.log(level, message, *args, exc_info=exc_info)
@@ -2146,6 +2154,18 @@ class FusionLadderDialog(QWidget, WindowMixin):
             "🔎 候补持续跟踪",
             "📉 降级/淘汰记录席",
         ])
+        _orig_seat_set_text = self.cb_hp_seat.setCurrentText
+        def _smart_set_seat_text(text: str):
+            idx = self.cb_hp_seat.findText(text)
+            if idx >= 0:
+                self.cb_hp_seat.setCurrentIndex(idx)
+                return
+            for i in range(self.cb_hp_seat.count()):
+                if text and text in self.cb_hp_seat.itemText(i):
+                    self.cb_hp_seat.setCurrentIndex(i)
+                    return
+            _orig_seat_set_text(text)
+        self.cb_hp_seat.setCurrentText = _smart_set_seat_text
         row_hp.addWidget(QLabel("席位筛选:"))
         row_hp.addWidget(self.cb_hp_seat)
 
@@ -2176,6 +2196,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self.cb_hp_pulse.setMaximumWidth(150)
         install(self, v_hp, load_config_node, save_config_node_async, flow=row_hp)
         row_hp.addWidget(btn_hp_ref)
+        self.chk_hp_notify = QCheckBox("🔔 信号通知")
+        self.chk_hp_notify.setToolTip("开启后，梯度热榜新发现标的、晋级与核心领涨将弹出桌面卡片并语音提醒；取消勾选则保持静默。设置自动持久化保存。")
+        self.chk_hp_notify.setStyleSheet("QCheckBox { color: #e2e8f0; font-size: 12px; margin-left: 4px; }")
+        init_notify = load_config_node("fusion_hot_pool_notify_enabled", True)
+        self.chk_hp_notify.setChecked(bool(init_notify))
+        self.chk_hp_notify.toggled.connect(self._on_hp_notify_toggled)
+        row_hp.addWidget(self.chk_hp_notify)
         btn_hp_alpha = QPushButton("🚀 龙头突击")
         btn_hp_alpha.setToolTip("打开 ATS 龙头突击板块跟单榜；行内联动只读其已刷新缓存")
         btn_hp_alpha.clicked.connect(self._on_click_hot_sector)
@@ -2552,7 +2579,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
             return
         code, name = self._get_row_code_name(tbl, item.row())
         if code:
-            self._link_main_stock(code, name)
+            self._link_main_stock(code, name, force=True)
 
     def _on_table_current_changed(self, tbl: QTableWidget, current) -> None:
         if not current.isValid():
@@ -2585,19 +2612,33 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if code:
             self.open_sbc_chart(code, name)
 
-    def _link_main_stock(self, code: str, name: str = "") -> None:
+    def _link_main_stock(self, code: str, name: str = "", force: bool = False) -> None:
         code = str(code or "").split(".")[0].zfill(6)
         if not code or code == "000000":
             return
+        now = time.time()
+        last_code = getattr(self, "_last_link_code", "")
+        last_time = getattr(self, "_last_link_time", 0.0)
+
+        # 🛡️ 快速防抖 (120ms)：防止鼠标一次点击同时触发 itemClicked 与 currentChanged 造成瞬间双重联动与卡顿
+        if last_code == code and (now - last_time) < 0.12:
+            return
+
         # 去重：表格每 2 秒重建会重新 selectRow，若不去重会反复联动同一只票、
-        # 把主图刷得来回跳，用户就会觉得"键盘联动没生效"。
-        if getattr(self, "_last_link_code", "") == code:
+        # 把主图刷得来回跳，用户就会觉得"键盘联动没生效"。但用户显式鼠标点击或 Toast 定位时 force=True 强制放行！
+        if not force and last_code == code:
             return
         self._last_link_code = code
+        self._last_link_time = now
         main_app = self._get_main_app()
         if main_app and hasattr(main_app, "link_stock"):
             try:
-                main_app.link_stock(code, name)
+                try:
+                    main_app.link_stock(code, name, force=force)
+                except TypeError:
+                    main_app.link_stock(code, name)
+            except Exception as e:
+                logger.debug(f"[FusionLadderDialog] 联动异常: {e}")
             except Exception as e:
                 logger.debug(f"[FusionLadderDialog] 联动异常: {e}")
 
@@ -3890,6 +3931,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
             return
         super().keyPressEvent(event)
 
+    def _on_hp_notify_toggled(self, checked: bool) -> None:
+        """用户切换梯度热榜通知开关，原子异步持久化落盘。"""
+        try:
+            save_config_node_async("fusion_hot_pool_notify_enabled", checked)
+            logger.info(f"🔔 [HotPool] 梯度热榜信号通知开关已更新并原子持久化落盘: {checked}")
+        except Exception as e:
+            logger.warning(f"保存梯度热榜通知开关失败: {e}")
+
     # ------------------------------------------------------------------
     # 实时与回补数据展示
     # ------------------------------------------------------------------
@@ -4094,6 +4143,16 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
             from ats.ui.hot_pool_controls import select_rows, options, preserve_table
             target_seats, filtered_count = select_rows(self, hp_state, time.time(), is_replay)
+
+            # 🎯 强制保底定位注入：若外部指定了待定位标的且被当前过滤/条数排查在外，强制将其保底注入到表格首行
+            force_code = getattr(self, "_hp_force_target_code", None)
+            if force_code and hp_state is not None and getattr(hp_state, "seats", None):
+                force_code_clean = str(force_code).strip().zfill(6)
+                if not any(s.code == force_code_clean for s in target_seats):
+                    target_st = hp_state.seats.get(force_code_clean)
+                    if target_st:
+                        target_seats.insert(0, target_st)
+                        filtered_count += 1
             from ats.ui.hot_pool_presenter import ats_linkage_snapshot
             linkage = ats_linkage_snapshot(time.time(), day, replay=is_replay)
             session_days = hp_state.history_diagnostics.get("days") or []
@@ -4465,6 +4524,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 continue
             if (os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not getattr(self, "_enable_cross_process_toast", False):
                 continue
+            # 🔔 梯度热榜信号通知开关：若用户关闭通知，跳过桌面弹窗与语音投递，并标记已见
+            if hasattr(self, "chk_hp_notify") and not self.chk_hp_notify.isChecked():
+                seen.add(key)
+                continue
             try:
                 from ats.alert_notifier import get_alert_notifier
                 notifier = get_alert_notifier()
@@ -4585,6 +4648,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     and self.tabs.currentIndex() == 1 and self.cmb_day.currentText().strip() == day
                     and log_dir == self.log_dir and not suppress_auto_render):
                 self.refresh_hot_pool()
+            # 🎯 自愈检查：若存在异步暂存的待定位标的，在快照加载并渲染后自动唤醒定位与联动
+            pending_loc = getattr(self, "_pending_locate_target", None)
+            if pending_loc:
+                self._pending_locate_target = None
+                p_code, p_reason = pending_loc
+                QTimer.singleShot(0, lambda c=p_code, r=p_reason: self.locate_stock_in_table(c, auto_popup=True, reason=r))
             if manual_current:
                 if "热榜展示失败" in self.lbl_status.text():
                     self.lbl_hp_stats.setText(f"手动刷新#{request_id} {day} 数据已读取，展示失败")
@@ -4660,33 +4729,44 @@ class FusionLadderDialog(QWidget, WindowMixin):
         code_str = str(code).strip().zfill(6)
 
         # 1. 自动切换到 Tab 1 (梯度热榜)
-        self.tabs.setCurrentIndex(1)
+        if hasattr(self, "tabs") and self.tabs.currentIndex() != 1:
+            self.tabs.setCurrentIndex(1)
 
         # 2. 在热榜表格中查找代码 (第 1 列)
         found_row = -1
-        tbl = self.tbl_hot_pool
-        for r in range(tbl.rowCount()):
-            it = tbl.item(r, 1)
-            if it and it.text().strip().zfill(6) == code_str:
-                found_row = r
-                break
+        tbl = getattr(self, "tbl_hot_pool", None)
+        if tbl is not None:
+            for r in range(tbl.rowCount()):
+                it = tbl.item(r, 1)
+                if it and it.text().strip().zfill(6) == code_str:
+                    found_row = r
+                    break
 
         # 3. 若当前过滤条件隐藏了该标的 (如被席位、板块脉冲或搜索框隐藏)，自动清除全维度过滤阻碍并重新检索
-        if found_row < 0:
+        if found_row < 0 and tbl is not None:
             need_refresh = False
             # 3.1 席位筛选恢复为全部席位
-            cur_seat_filter = self.cb_hp_seat.currentText()
-            if "全部席位" not in cur_seat_filter:
-                idx = self.cb_hp_seat.findText("全部席位 (含淘汰)")
-                if idx >= 0:
-                    self.cb_hp_seat.setCurrentIndex(idx)
-                else:
-                    self.cb_hp_seat.setCurrentText("全部席位 (含淘汰)")
-                need_refresh = True
+            if hasattr(self, "cb_hp_seat"):
+                cur_seat_filter = self.cb_hp_seat.currentText()
+                if "全部席位" not in cur_seat_filter:
+                    self.cb_hp_seat.blockSignals(True)
+                    idx = self.cb_hp_seat.findText("全部席位 (含淘汰)")
+                    if idx >= 0:
+                        self.cb_hp_seat.setCurrentIndex(idx)
+                    else:
+                        self.cb_hp_seat.setCurrentText("全部席位 (含淘汰)")
+                    self.cb_hp_seat.blockSignals(False)
+                    if hasattr(self, "_hp_options") and isinstance(self._hp_options, dict):
+                        self._hp_options["seat"] = self.cb_hp_seat.currentIndex()
+                    need_refresh = True
 
             # 3.2 板块脉冲筛选恢复为"全部板块脉冲"
             if hasattr(self, "cb_hp_pulse") and self.cb_hp_pulse.currentIndex() != 0:
+                self.cb_hp_pulse.blockSignals(True)
                 self.cb_hp_pulse.setCurrentIndex(0)
+                self.cb_hp_pulse.blockSignals(False)
+                if hasattr(self, "_hp_options") and isinstance(self._hp_options, dict):
+                    self._hp_options["pulse"] = None
                 need_refresh = True
 
             # 3.3 搜索框若不包含该标的，清空搜索关键词
@@ -4695,9 +4775,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     self.ed_search.clear()
                     need_refresh = True
 
-            # 若触发了任何筛选变更，立即重新刷新表格
-            if need_refresh:
-                self.refresh_hot_pool()
+            # 3.4 设定保底强制注入标记，确保即便受到条数限制或严苛过滤也能注入表格
+            self._hp_force_target_code = code_str
+
+            # 立即刷新表格
+            self.refresh_hot_pool()
+            self._hp_force_target_code = None
 
             # 重新全量扫描行
             for r in range(tbl.rowCount()):
@@ -4706,16 +4789,21 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     found_row = r
                     break
 
-        # 4. 定位与高亮
-        if found_row >= 0:
+        # 4. 定位与高亮并触发联动
+        if found_row >= 0 and tbl is not None:
+            sm = tbl.selectionModel()
+            if sm is not None:
+                sm.blockSignals(True)
             tbl.selectRow(found_row)
+            if sm is not None:
+                sm.blockSignals(False)
             item = tbl.item(found_row, 1)
             if item:
                 from PyQt6.QtWidgets import QAbstractItemView
                 tbl.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
             tbl.setFocus()
 
-            # 唤醒并置顶窗口
+            # 唤醒并置顶窗口 (强化 Windows 前台保护，杜绝失焦)
             if auto_popup:
                 if hasattr(self, "isMinimized") and self.isMinimized():
                     self.showNormal()
@@ -4725,11 +4813,27 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self.show()
                 self.raise_()
                 self.activateWindow()
+                if sys.platform == "win32":
+                    try:
+                        import ctypes
+                        hwnd = int(self.winId())
+                        ctypes.windll.user32.SetForegroundWindow(hwnd)
+                    except Exception:
+                        pass
 
             nm = name_of(code_str)
-            self.lbl_status.setText(f"🎯 梯度热榜已精准定位: {nm} ({code_str})")
+            if reason:
+                self.lbl_status.setText(f"🎯 梯度热榜已精准定位: {nm} ({code_str}) - {reason}")
+            else:
+                self.lbl_status.setText(f"🎯 梯度热榜已精准定位: {nm} ({code_str})")
+
+            # 🔥 核心修复：显式调用全链路股票联动！force=True 放行去重保护
+            self._link_main_stock(code_str, nm, force=True)
             return True
-        return False
+        else:
+            # 若快照尚在后台读取中，暂存定位请求，待读取渲染完毕后自愈定位
+            self._pending_locate_target = (code_str, reason)
+            return False
 
     def refresh_live(self) -> None:
         self._hot_pool_use_replay = False

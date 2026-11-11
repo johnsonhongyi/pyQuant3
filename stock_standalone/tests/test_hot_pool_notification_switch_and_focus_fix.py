@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+"""
+tests/test_hot_pool_notification_switch_and_focus_fix.py
+========================================================
+专项测试套件：
+1. 梯度热榜信号通知开关 UI 复选框、配置加载与原子持久化；
+2. 梯度热榜信号通知开关关闭时静音/拦截门禁；
+3. Toast 单击异步调度防失焦机制 (先释放 Tool 焦点再唤醒目标窗口)；
+4. 梯度热榜 locate_stock_in_table 显式触发股票联动 (force=True)；
+5. 梯度热榜表格点击 _on_table_item_clicked 强制联动放行；
+6. 过滤条件阻碍或条数超限时 _hp_force_target_code 保底注入定位与联动。
+"""
+
+import os
+import sys
+import pytest
+from unittest.mock import MagicMock, patch
+
+from PyQt6.QtCore import Qt, QPoint, QPointF
+from PyQt6.QtWidgets import QApplication, QTableWidgetItem, QWidget
+from PyQt6.QtGui import QMouseEvent
+
+from ats.alert_notifier import (
+    InAppToastWidget,
+    activate_and_locate_target_window,
+    get_alert_notifier,
+)
+from ats.ui.fusion_ladder_dialog import (
+    FusionLadderDialog,
+    is_hot_pool_notification_enabled,
+)
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+    return app
+
+
+def test_hot_pool_notification_switch_and_persistence(qapp, monkeypatch, tmp_path):
+    """测试 1：梯度热榜通知开关 UI 复选框正确挂载、读取配置并支持持久化。"""
+    configs = {}
+
+    def mock_load(key, default=None):
+        return configs.get(key, default)
+
+    def mock_save_async(key, value):
+        configs[key] = value
+
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.load_config_node", mock_load)
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.save_config_node_async", mock_save_async)
+
+    # 1. 默认状态为 True
+    assert is_hot_pool_notification_enabled() is True
+
+    # 2. 创建窗口，复选框初始状态应为 True
+    dlg = FusionLadderDialog()
+    assert hasattr(dlg, "chk_hp_notify"), "FusionLadderDialog 缺少 chk_hp_notify 通知开关组件！"
+    assert dlg.chk_hp_notify.isChecked() is True
+    assert "信号通知" in dlg.chk_hp_notify.text()
+
+    # 3. 用户切换关闭通知开关 -> 触发异步持久化
+    dlg.chk_hp_notify.setChecked(False)
+    assert configs.get("fusion_hot_pool_notify_enabled") is False
+    assert is_hot_pool_notification_enabled() is False
+
+    # 4. 用户再次开启通知开关 -> 触发异步持久化
+    dlg.chk_hp_notify.setChecked(True)
+    assert configs.get("fusion_hot_pool_notify_enabled") is True
+    assert is_hot_pool_notification_enabled() is True
+
+    dlg.close()
+
+
+def test_hot_pool_notification_mute_when_disabled(qapp, monkeypatch):
+    """测试 2：当梯度热榜通知开关被关闭时，AlertNotifier.notify_special_signal 与影子状态机均静音拦截。"""
+    notifier = get_alert_notifier()
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.is_hot_pool_notification_enabled", lambda: False)
+
+    # 投递梯度热榜来源的信号，应该直接被拦截返回 False，不进入通知队列
+    res = notifier.notify_special_signal(
+        code="603366",
+        name="日出东方",
+        reason="【梯度热榜】日出东方 站上趋势观察",
+        source="梯度热榜",
+        alert_only=True,
+    )
+    assert res is False, "梯度热榜通知开关关闭时，应直接拦截投递！"
+
+    # 若 source 为其他，不受该特定开关影响
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.is_hot_pool_notification_enabled", lambda: True)
+    # 当开关重新开启时，允许放行（测试环境下进入队列或被沙箱保护）
+
+
+def test_toast_click_asynchronous_dispatch_no_focus_loss(qapp, monkeypatch):
+    """测试 3：Toast 单击先隐藏/关闭自身释放焦点，再通过 QTimer 调度唤醒目标，杜绝焦点死锁失焦。"""
+    scheduled_calls = []
+
+    def mock_single_shot(ms, callback):
+        scheduled_calls.append((ms, callback))
+
+    monkeypatch.setattr("PyQt6.QtCore.QTimer.singleShot", mock_single_shot)
+
+    toast = InAppToastWidget("测试标题", "【梯度热榜】测试消息", code="603366")
+    toast.show()
+
+    close_called = []
+    original_close = toast.close
+
+    def mock_close():
+        close_called.append(True)
+        return original_close()
+
+    monkeypatch.setattr(toast, "close", mock_close)
+
+    # 模拟鼠标左键在 Toast 上按下并释放（单击事件）
+    press_event = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        QPointF(10, 10),
+        QPointF(10, 10),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    toast.mousePressEvent(press_event)
+
+    release_event = QMouseEvent(
+        QMouseEvent.Type.MouseButtonRelease,
+        QPointF(10, 10),
+        QPointF(10, 10),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    toast.mouseReleaseEvent(release_event)
+
+    # 断言 1：Toast 自身必须已经调用 close() 释放焦点
+    assert len(close_called) > 0, "Toast 在单击后必须先关闭自身！"
+
+    # 断言 2：唤醒目标操作必须被放入 QTimer.singleShot 异步调度队列中
+    assert len(scheduled_calls) > 0, "单击后必须通过 QTimer.singleShot 异步调度激活目标！"
+    ms, cb = scheduled_calls[0]
+    assert ms == 20, f"调度间隔应为 20ms，当前为: {ms}"
+
+    toast.close()
+
+
+def test_locate_stock_in_table_triggers_linkage(qapp, monkeypatch):
+    """测试 4：locate_stock_in_table 必须显式触发股票联动 (force=True)。"""
+    dlg = FusionLadderDialog()
+    monkeypatch.setattr(dlg, "refresh_hot_pool", lambda: None)
+    dlg.tabs.setCurrentIndex(1)
+
+    # 填入测试行
+    dlg.tbl_hot_pool.setRowCount(2)
+    dlg.tbl_hot_pool.setItem(0, 1, QTableWidgetItem("688178"))
+    dlg.tbl_hot_pool.setItem(1, 1, QTableWidgetItem("603366"))
+
+    linked_calls = []
+
+    def mock_link_main_stock(code, name="", force=False):
+        linked_calls.append((code, name, force))
+
+    monkeypatch.setattr(dlg, "_link_main_stock", mock_link_main_stock)
+
+    # 调用 locate_stock_in_table 定位 603366
+    res = dlg.locate_stock_in_table("603366", auto_popup=False, reason="晋级核心")
+    assert res is True, "必须成功定位到 603366！"
+
+    # 断言：必须显式调用了 _link_main_stock，并且 force=True！
+    assert len(linked_calls) == 1, "locate_stock_in_table 必须调用 _link_main_stock 联动！"
+    code, name, force = linked_calls[0]
+    assert code == "603366"
+    assert force is True, "联动必须传 force=True 强制放行去重保护！"
+
+    dlg.close()
+
+
+def test_table_item_clicked_force_link(qapp, monkeypatch):
+    """测试 5：表格行点击 _on_table_item_clicked 传 force=True，杜绝防抖导致的无响应。"""
+    dlg = FusionLadderDialog()
+    monkeypatch.setattr(dlg, "refresh_hot_pool", lambda: None)
+
+    dlg.tbl_hot_pool.setRowCount(1)
+    dlg.tbl_hot_pool.setItem(0, 1, QTableWidgetItem("603759"))
+    item = dlg.tbl_hot_pool.item(0, 1)
+
+    linked = []
+    monkeypatch.setattr(dlg, "_link_main_stock", lambda c, n="", force=False: linked.append((c, n, force)))
+
+    # 用户手动点击表格 item
+    dlg._on_table_item_clicked(item)
+
+    assert len(linked) == 1
+    code, name, force = linked[0]
+    assert code == "603759"
+    assert force is True, "用户手动点击表格必须 force=True 确保立即联动！"
+
+    dlg.close()
+
+
+def test_locate_stock_force_inject_when_hidden_or_limited(qapp, monkeypatch):
+    """测试 6：当标的被席位/板块脉冲隐藏或不在当前表格时，自动清除阻碍并保底注入定位。"""
+    dlg = FusionLadderDialog()
+    dlg.tabs.setCurrentIndex(1)
+
+    # 模拟席位筛选处于非全部席位
+    dlg.cb_hp_seat.setCurrentText("👑 核心领涨席")
+    # 模拟当前表格为空
+    dlg.tbl_hot_pool.setRowCount(0)
+
+    # 模拟刷新热榜时将 603366 渲染进入表格
+    def mock_refresh():
+        dlg.tbl_hot_pool.setRowCount(1)
+        dlg.tbl_hot_pool.setItem(0, 1, QTableWidgetItem("603366"))
+
+    monkeypatch.setattr(dlg, "refresh_hot_pool", mock_refresh)
+
+    linked = []
+    monkeypatch.setattr(dlg, "_link_main_stock", lambda c, n="", force=False: linked.append((c, n, force)))
+
+    res = dlg.locate_stock_in_table("603366", auto_popup=False)
+    assert res is True, "清除筛选并保底注入后必须定位成功！"
+
+    # 断言席位筛选被自动恢复为全部席位
+    assert "全部席位" in dlg.cb_hp_seat.currentText()
+    # 断言联动被触发
+    assert len(linked) == 1 and linked[0][0] == "603366"
+
+    dlg.close()
