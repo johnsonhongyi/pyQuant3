@@ -799,3 +799,59 @@ def test_finish_and_notification_preserve_early_consumer_ack(tmp_path):
     with gateway._db() as connection:
         row = connection.execute("SELECT favorites_revision,quote_status FROM linkage_consumer_health WHERE consumer='ATS'").fetchone()
     assert tuple(row) == (2, "market_closed")
+
+
+def test_auth_memory_nonce_cache_and_db_busy_resilience(tmp_path):
+    key = b"k" * 32
+    key_path = tmp_path / "peer.key"
+    key_path.write_bytes(key)
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    config = SimpleNamespace(
+        linkage_enabled=True, ipc_node_id="tk-resilience", ipc_workspace_id="desk",
+        ipc_peer_allowlist=["127.0.0.1"], ipc_linkage_port=port,
+        ipc_bind_host="127.0.0.1", ipc_advertise_host="127.0.0.1",
+        ipc_key_file=str(key_path),
+    )
+    gateway = SystemLinkageGateway(config, database_path=str(tmp_path / "resilience.sqlite3"))
+    gateway.start()
+    try:
+        req_path = "/bridge/v1/operations/test-op"
+        timestamp = str(int(time.time()))
+        nonce = "nonce-test-1234567890abcdef"
+        canonical = "\n".join(("GET", req_path, hashlib.sha256(b"").hexdigest(), timestamp,
+                                nonce, "tk-resilience", "desk")).encode("utf-8")
+        signature = hmac.new(key, canonical, hashlib.sha256).hexdigest()
+
+        # 首次 GET 鉴权通过并记录到内存 nonce 缓存（返回 404 因为 operation 不存在，但已通过鉴权）
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn.request("GET", req_path, headers={
+            "X-Linkage-Node-ID": "tk-resilience", "X-Linkage-Workspace-ID": "desk",
+            "X-Linkage-Timestamp": timestamp, "X-Linkage-Nonce": nonce,
+            "X-Linkage-Signature": signature,
+        })
+        res = conn.getresponse()
+        first_status = res.status
+        conn.close()
+
+        assert first_status == 404  # 鉴权通过，操作未找到
+        # 内存中已记录该 Nonce
+        assert "tk-resilience:desk:" + nonce in gateway._nonce_cache
+
+        # 立即重发相同 Nonce -> 内存原子拦截，返回 401 Unauthorized
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn2.request("GET", req_path, headers={
+            "X-Linkage-Node-ID": "tk-resilience", "X-Linkage-Workspace-ID": "desk",
+            "X-Linkage-Timestamp": timestamp, "X-Linkage-Nonce": nonce,
+            "X-Linkage-Signature": signature,
+        })
+        res2 = conn2.getresponse()
+        replay_status = res2.status
+        conn2.close()
+
+        assert replay_status == 401
+    finally:
+        gateway.stop()

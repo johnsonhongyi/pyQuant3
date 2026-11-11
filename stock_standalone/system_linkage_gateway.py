@@ -389,6 +389,9 @@ class SystemLinkageGateway:
         self._consumer_heartbeat_lock = threading.Lock()
         self._consumer_recovery_pending = set()
         self._consumer_recovery_retry_after = {}
+        self._nonce_cache = {}
+        self._nonce_cache_lock = threading.Lock()
+        self._last_nonce_cache_clean = 0.0
         self._init_database()
 
     def _connect(self, read_only=False):
@@ -402,9 +405,9 @@ class SystemLinkageGateway:
         return connection
 
     @contextlib.contextmanager
-    def _db(self, read_only=False):
+    def _db(self, read_only=False, timeout=4.0):
         operation = 'gateway.' + sys._getframe(2).f_code.co_name
-        with database_access(self.database_path, operation, read_only=read_only):
+        with database_access(self.database_path, operation, timeout=timeout, read_only=read_only):
             connection = self._connect(read_only=read_only)
             try:
                 yield connection
@@ -535,14 +538,17 @@ class SystemLinkageGateway:
                 logger.info("linkage peer=%s %s", self.client_address[0], format_string % args)
 
             def _reply(self, status, value):
-                content = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(content)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Linkage-Schema-Version", "1")
-                self.end_headers()
-                self.wfile.write(content)
+                try:
+                    content = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(content)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Linkage-Schema-Version", "1")
+                    self.end_headers()
+                    self.wfile.write(content)
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError) as e:
+                    logger.debug("linkage peer disconnected before reply sent: %s (%s)", self.client_address[0], e)
 
             def _body(self):
                 try:
@@ -585,14 +591,28 @@ class SystemLinkageGateway:
                     if not hmac.compare_digest(expected, signature.lower()):
                         return False
                     nonce_key = f"{node}:{workspace}:{nonce}"
-                    with gateway._db() as connection:
-                        now_ts = int(time.time())
-                        last_clean = getattr(gateway, "_last_nonce_cleanup", 0)
-                        if now_ts - last_clean >= 300:
-                            gateway._last_nonce_cleanup = now_ts
-                            connection.execute("DELETE FROM linkage_nonces WHERE timestamp < ?", (now_ts - 600,))
-                        connection.execute("INSERT INTO linkage_nonces(nonce_key,timestamp) VALUES(?,?)",
-                                           (nonce_key, timestamp))
+                    now_ts = int(time.time())
+                    with gateway._nonce_cache_lock:
+                        if nonce_key in gateway._nonce_cache:
+                            return False
+                        if now_ts - gateway._last_nonce_cache_clean >= 60:
+                            gateway._last_nonce_cache_clean = now_ts
+                            cutoff = now_ts - (_SIGNATURE_WINDOW_SEC * 2)
+                            gateway._nonce_cache = {k: v for k, v in gateway._nonce_cache.items() if v >= cutoff}
+                        gateway._nonce_cache[nonce_key] = timestamp
+
+                    try:
+                        with gateway._db(timeout=0.2) as connection:
+                            last_clean = getattr(gateway, "_last_nonce_cleanup", 0)
+                            if now_ts - last_clean >= 300:
+                                gateway._last_nonce_cleanup = now_ts
+                                connection.execute("DELETE FROM linkage_nonces WHERE timestamp < ?", (now_ts - 600,))
+                            connection.execute("INSERT INTO linkage_nonces(nonce_key,timestamp) VALUES(?,?)",
+                                               (nonce_key, timestamp))
+                    except sqlite3.IntegrityError:
+                        return False
+                    except TimeoutError:
+                        pass
                     return True
                 except sqlite3.IntegrityError:
                     return False

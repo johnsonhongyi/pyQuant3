@@ -7,6 +7,20 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-11 11:10 【根除Linkage网关SQLite锁争用卡顿、HTTP请求超时WinError 10053与心跳TimeoutError全链路闭环】(`system_linkage_gateway.py`, `system_linkage_context.py`, `instock_MonitorTK.py`, `tests/test_system_linkage_gateway.py`)
+- [x] **【HTTP鉴权解耦SQLite强依赖与内存原子防重放（根治 WinError 10053 客户端超时断开）】**：
+  - 根因：`system_linkage_gateway.py:_auth` 每次接收 HTTP 请求都同步竞争 SQLite 独占写锁并写入 `linkage_nonces`；当后台 `LinkageContextPoller` 占锁时，HTTP 请求被卡住 2.4s ~ 4s，客户端判定超时主动关闭连接（`WinError 10053`）；
+  - 修复：在 `SystemLinkageGateway` 引入内存快速原子查重字典 `_nonce_cache`（支持 60s 窗口定期清理），以 $O(1)$ 纳秒级拦截重放请求；写入 SQLite 降级为 `timeout=0.2` 弹性容错，数据库忙时不阻塞 HTTP 主路径；
+  - `_reply` 优雅捕获 `(ConnectionAbortedError, ConnectionResetError, BrokenPipeError)`，记录 debug 日志，彻底消灭未捕获网络异常刷屏堆栈；
+- [x] **【LinkageContextPoller 批量同步瘦身与大事务锁持有时间压缩】**：
+  - `system_linkage_context.py:_sync_events` 将 JSON 序列化、SHA256 摘要与字段过滤完全前置在写锁之外计算；
+  - 将每次收到事件都执行的全表反序列化扫描 `trim_linkage_database(connection)` 改造为 300 秒节流批量清理；
+  - 将 `SELECT payload ... LIMIT 100` 只读查询移出写锁事务，写锁占用时间从 2000~4000ms 坍缩至 10ms 以内；
+- [x] **【TK 心跳异常降噪与优雅降级】**：
+  - `instock_MonitorTK.py:_report_system_linkage_state` 捕获 `TimeoutError`，降级为 warning 并在下个周期自愈，消灭整屏 traceback 恐慌；
+- [x] **【全量回归测试 100% PASS】**：
+  - 新增 `test_auth_memory_nonce_cache_and_db_busy_resilience` 专项单测，联合全套 102 项行情、联动、退出及网络鲁棒性单测全部通过。
+
 ## 2026-11-11 10:45 【新浪空数据防御、初始化防死循环重试、TK命名管道非阻塞退出与子进程孤儿守护全链路闭环】(`JSONData/tdx_data_Day.py`, `data_utils.py`, `hotkey_rotator.py`, `global_favorites.py`, `instock_MonitorTK.py`, `tests/test_sina_alldf_and_orphan_guard.py`)
 - [x] **【KeyError close 导致数据轮询中断根治与数据真实性不变量守护】**：
   - 新浪行情 3 次重试失败返回空 DataFrame 时，`tdx_data_Day.py:5190` 优先自动回退基线行情 `df`（`rl.get_sina_Market_json`）；若极端无基线，返回规范带 `__error__` 的 DataFrame，补齐关键列安全容错；

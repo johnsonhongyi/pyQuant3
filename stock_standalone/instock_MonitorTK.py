@@ -8262,6 +8262,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 'unknown',
             )
             gateway.report_consumer_heartbeat('TK', revision, overall_status)
+        except TimeoutError as te:
+            logger.warning('System-linkage TK heartbeat delayed due to database busy: %s', te)
         except Exception:
             logger.exception('System-linkage TK heartbeat failed')
         finally:

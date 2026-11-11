@@ -872,21 +872,28 @@ class SystemLinkageContextClient:
             raise ValueError("invalid_linkage_events")
         if not events:
             return
+        # ⚡ 1. [锁外预处理] 在获取写锁前完成 CPU 密集型计算（JSON dumps、SHA256、过滤）
+        prepared_events = []
+        for event in events[:200]:
+            if (not isinstance(event, dict) or not event.get("event_id")
+                    or not event.get('event_type') or not event.get('occurred_at')):
+                continue
+            payload = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if len(payload) > 64 * 1024:
+                logger.warning('Oversized linkage event skipped: %s', event.get('event_type'))
+                continue
+            significant = {key: value for key, value in event.items()
+                           if key not in ('event_id', 'occurred_at', 'received_at', 'as_of')}
+            digest = hashlib.sha256(json.dumps(significant, ensure_ascii=False, sort_keys=True,
+                                               separators=(',', ':')).encode('utf-8')).hexdigest()
+            dedup_id = 'content:' + digest
+            prepared_events.append((dedup_id, event, payload))
+
+        # ⚡ 2. [极速写事务] 仅在短时间内持有写锁
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        now_ts = time.time()
         with self._connection() as connection:
-            cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-            for event in events[:200]:
-                if (not isinstance(event, dict) or not event.get("event_id")
-                        or not event.get('event_type') or not event.get('occurred_at')):
-                    continue
-                payload = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                if len(payload) > 64 * 1024:
-                    logger.warning('Oversized linkage event skipped: %s', event.get('event_type'))
-                    continue
-                significant = {key: value for key, value in event.items()
-                               if key not in ('event_id', 'occurred_at', 'received_at', 'as_of')}
-                digest = hashlib.sha256(json.dumps(significant, ensure_ascii=False, sort_keys=True,
-                                                   separators=(',', ':')).encode('utf-8')).hexdigest()
-                dedup_id = 'content:' + digest
+            for dedup_id, event, payload in prepared_events:
                 previous = connection.execute("SELECT payload FROM linkage_context_events WHERE event_id=?", (dedup_id,)).fetchone()
                 if previous:
                     retained = json.loads(bytes(previous['payload']).decode('utf-8'))
@@ -906,7 +913,14 @@ class SystemLinkageContextClient:
                 connection.execute("INSERT INTO linkage_context_cursor(cursor_key,cursor_value) VALUES('events',?) ON CONFLICT(cursor_key) DO UPDATE SET cursor_value=excluded.cursor_value",
                                    (cursor,))
             connection.execute("DELETE FROM linkage_context_events WHERE occurred_at < ?", (cutoff,))
-            trim_linkage_database(connection)
+            # 🚀 [节流修剪] trim_linkage_database 全表扫描至少间隔 300 秒执行一次，不再每次循环都跑
+            last_trim = getattr(self, "_last_events_trim", 0.0)
+            if now_ts - last_trim >= 300:
+                self._last_events_trim = now_ts
+                trim_linkage_database(connection)
+
+        # ⚡ 3. [只读查询移至写锁外] 避免霸占独占写锁读取 100 行
+        with self._connection(read_only=True) as connection:
             rows = connection.execute("SELECT payload FROM linkage_context_events ORDER BY occurred_at DESC,event_id DESC LIMIT 100").fetchall()
         events_cache = []
         for row in rows:
