@@ -13,7 +13,7 @@ except ImportError:
     PYQT5_AVAILABLE = False
 
 from monitor_utils import save_monitor_list, load_monitor_list
-from gui_utils import clamp_window_to_screens
+from gui_utils import clamp_window_to_screens, ensure_window_restored_and_visible
 from dpi_utils import get_windows_dpi_scale_factor
 from .gui_config import WINDOW_CONFIG_FILE, MONITOR_LIST_FILE
 from JohnsonUtil import LoggerFactory
@@ -147,9 +147,9 @@ class WindowMixin:
                                 x += offset_step
                                 y += offset_step
 
-                # 限制在屏幕范围内
+                # 限制在屏幕范围内并强力破除最小化/Ghost死锁
                 x, y = clamp_window_to_screens(x, y, width, height)
-                win.geometry(f"{width}x{height}+{x}+{y}")
+                ensure_window_restored_and_visible(win, width, height, x, y)
                 try:
                     setattr(win, '_persisted_window_name', window_name)
                     setattr(win, '_dpi_applied', scale)
@@ -624,9 +624,7 @@ class WindowMixin:
                 x = int(pos.get("x", 100) * scale)
                 y = int(pos.get("y", 100) * scale)
                 x, y = clamp_window_to_screens(x, y, w, h)
-                main_win.geometry(f"{w}x{h}+{x}+{y}")
-                if hasattr(main_win, 'update_idletasks'):
-                    main_win.update_idletasks()
+                ensure_window_restored_and_visible(main_win, w, h, x, y)
                 restored_names.append("main_window")
                 logger.debug(f"[restore_all_windows_snapshot] 主窗口已恢复: {w}x{h}+{x}+{y}")
             except Exception as e:
@@ -652,13 +650,11 @@ class WindowMixin:
                     x = int(pos.get("x", 100) * scale)
                     y = int(pos.get("y", 100) * scale)
 
-                    # 防止换屏越界
+                    # 防止换屏越界并破除最小化/Ghost死锁
                     x, y = clamp_window_to_screens(x, y, w, h)
 
                     if hasattr(win, 'winfo_geometry') or (hasattr(win, 'geometry') and not hasattr(win, 'windowHandle')):
-                        win.geometry(f"{w}x{h}+{x}+{y}")
-                        if hasattr(win, 'update_idletasks'):
-                            win.update_idletasks()
+                        ensure_window_restored_and_visible(win, w, h, x, y)
                     elif hasattr(win, 'setGeometry'):
                         if hasattr(win, 'anchor_edge') and hasattr(win, 'normal_geometry'):
                             hover_timer = getattr(win, 'hover_timer', None)

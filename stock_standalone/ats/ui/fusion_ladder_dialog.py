@@ -100,12 +100,65 @@ from tk_gui_modules.window_mixin import WINDOW_CONFIG_FILE, WindowMixin
 logger = logging.getLogger(__name__)
 
 
+_HOT_POOL_NOTIFY_ENABLED: Optional[bool] = None
+
+
 def is_hot_pool_notification_enabled() -> bool:
-    """查询梯度热榜桌面弹窗与语音通知开关 (默认开启，支持自动持久化)。"""
+    """查询梯度热榜桌面弹窗与语音通知开关 (优先存活UI控件，其次内存状态，兜底磁盘持久化，默认开启)。"""
+    global _HOT_POOL_NOTIFY_ENABLED
     try:
-        return bool(load_config_node("fusion_hot_pool_notify_enabled", True))
+        from PyQt6.sip import isdeleted
+        if _INSTANCE is not None and not isdeleted(_INSTANCE) and hasattr(_INSTANCE, "chk_hp_notify"):
+            val = bool(_INSTANCE.chk_hp_notify.isChecked())
+            _HOT_POOL_NOTIFY_ENABLED = val
+            return val
+    except Exception:
+        pass
+
+    if _HOT_POOL_NOTIFY_ENABLED is not None:
+        return _HOT_POOL_NOTIFY_ENABLED
+
+    try:
+        loaded = load_config_node("fusion_hot_pool_notify_enabled", True)
+        val = bool(loaded) if loaded is not None else True
+        _HOT_POOL_NOTIFY_ENABLED = val
+        return val
     except Exception:
         return True
+
+
+def set_hot_pool_notification_enabled(enabled: bool) -> None:
+    """设置梯度热榜通知开关：同步更新内存、存活UI控件、落盘配置，关闭时立即清除队列与弹窗。"""
+    global _HOT_POOL_NOTIFY_ENABLED
+    enabled = bool(enabled)
+    _HOT_POOL_NOTIFY_ENABLED = enabled
+
+    # 1. 安全同步存活的 UI 复选框 (blockSignals 防重入)
+    try:
+        from PyQt6.sip import isdeleted
+        if _INSTANCE is not None and not isdeleted(_INSTANCE) and hasattr(_INSTANCE, "chk_hp_notify"):
+            if _INSTANCE.chk_hp_notify.isChecked() != enabled:
+                _INSTANCE.chk_hp_notify.blockSignals(True)
+                _INSTANCE.chk_hp_notify.setChecked(enabled)
+                _INSTANCE.chk_hp_notify.blockSignals(False)
+    except Exception:
+        pass
+
+    # 2. 异步落盘持久化
+    try:
+        save_config_node_async("fusion_hot_pool_notify_enabled", enabled)
+    except Exception as e:
+        logger.warning(f"保存梯度热榜通知开关失败: {e}")
+
+    # 3. 若为关闭动作，立即通知 AlertNotifier 清空队列积压并关闭当前弹窗
+    if not enabled:
+        try:
+            from ats.alert_notifier import get_alert_notifier
+            notifier = get_alert_notifier()
+            if notifier is not None and hasattr(notifier, "purge_hot_pool_alerts"):
+                notifier.purge_hot_pool_alerts()
+        except Exception as e:
+            logger.warning(f"清理热榜待播报队列失败: {e}")
 
 
 def _hot_pool_log(level, message, *args, exc_info=False):
@@ -2199,7 +2252,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self.chk_hp_notify = QCheckBox("🔔 信号通知")
         self.chk_hp_notify.setToolTip("开启后，梯度热榜新发现标的、晋级与核心领涨将弹出桌面卡片并语音提醒；取消勾选则保持静默。设置自动持久化保存。")
         self.chk_hp_notify.setStyleSheet("QCheckBox { color: #e2e8f0; font-size: 12px; margin-left: 4px; }")
-        init_notify = load_config_node("fusion_hot_pool_notify_enabled", True)
+        init_notify = is_hot_pool_notification_enabled()
         self.chk_hp_notify.setChecked(bool(init_notify))
         self.chk_hp_notify.toggled.connect(self._on_hp_notify_toggled)
         row_hp.addWidget(self.chk_hp_notify)
@@ -2330,6 +2383,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self.tabs.setCornerWidget(search_box, Qt.Corner.TopRightCorner)
 
         self._apply_all_narrow_modes()
+
+        global _INSTANCE
+        _INSTANCE = self
 
     # ------------------------------------------------------------------
     # 交互表格工厂 (精准数值排序 + 上下键联动 + 双击SBC + 右键菜单 + 列头 ToolTip)
@@ -3932,9 +3988,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
         super().keyPressEvent(event)
 
     def _on_hp_notify_toggled(self, checked: bool) -> None:
-        """用户切换梯度热榜通知开关，原子异步持久化落盘。"""
+        """用户切换梯度热榜通知开关，原子异步持久化落盘并联动清理队列。"""
         try:
-            save_config_node_async("fusion_hot_pool_notify_enabled", checked)
+            set_hot_pool_notification_enabled(checked)
+            if checked:
+                self._hot_pool_notification_started_ts = time.time()
             logger.info(f"🔔 [HotPool] 梯度热榜信号通知开关已更新并原子持久化落盘: {checked}")
         except Exception as e:
             logger.warning(f"保存梯度热榜通知开关失败: {e}")
@@ -4524,9 +4582,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 continue
             if (os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not getattr(self, "_enable_cross_process_toast", False):
                 continue
-            # 🔔 梯度热榜信号通知开关：若用户关闭通知，跳过桌面弹窗与语音投递，并标记已见
-            if hasattr(self, "chk_hp_notify") and not self.chk_hp_notify.isChecked():
-                seen.add(key)
+            # 🔔 梯度热榜信号通知开关：若用户关闭通知，跳过桌面弹窗与语音投递 (关闭期间不把鲜活key强行置为已见，确保重新开启后能敏捷接收)
+            if not is_hot_pool_notification_enabled():
                 continue
             try:
                 from ats.alert_notifier import get_alert_notifier
@@ -4587,7 +4644,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                                  and old.history_diagnostics == state.history_diagnostics
                                  and len(old.observation_history) == len(state.observation_history)
                                  and len(old.seats) == len(state.seats) and len(old.candidates) == len(state.candidates))
-                    snapshot = old if unchanged else HotPoolState.from_dict(state.to_dict()) if acquired else load_hot_pool_state(day, log_dir)
+                    snapshot = old if unchanged else (state.create_ui_snapshot() if (acquired and hasattr(state, "create_ui_snapshot")) else (HotPoolState.from_dict(state.to_dict()) if acquired else load_hot_pool_state(day, log_dir)))
                     same_process = bool(acquired)
                 finally:
                     if acquired:
@@ -6564,6 +6621,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._save_window_states(is_open=False)
         self._state_save_timer.stop()
         self._persist_window_states()
+        global _INSTANCE
+        if _INSTANCE is self:
+            _INSTANCE = None
         super().closeEvent(event)
 
 

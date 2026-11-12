@@ -1866,7 +1866,8 @@ class HotPoolState:
             if not is_test_env:
                 from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
                 if not is_hot_pool_notification_enabled():
-                    delivered = True
+                    alert["notification_suppressed"] = "user_disabled"
+                    delivered = False
                 else:
                     from ats.alert_notifier import get_alert_notifier
                     notifier = get_alert_notifier()
@@ -2017,8 +2018,50 @@ class HotPoolState:
     # 序列化与反序列化
     # -----------------------------------------------------------------
     @_state_locked
+    def create_ui_snapshot(self) -> 'HotPoolState':
+        """
+        🚀 [PERF-P0] 为 UI 渲染创建极速轻量快照（微秒级、零深拷贝浪费）。
+        仅浅解耦拷贝 UI 看板与梯度热榜必需的席位、候选池、板块脉冲与事件日志。
+        彻底消除每秒对全市场 5581 股票历史 Tick 窗口的核弹级 deepcopy！
+        """
+        snap = HotPoolState.__new__(HotPoolState)
+        snap._state_lock = threading.RLock()
+        snap.config = self.config
+        snap.sector_engine = SectorPulseEngine(config=self.config)
+        snap.sector_engine.pulses = dict(self.sector_engine.pulses)
+        snap.sector_engine._price_windows = {}
+
+        snap.current_trade_date = self.current_trade_date
+        snap.last_valid_ts = self.last_valid_ts
+        snap.intraday_activated_count = self.intraday_activated_count
+        snap._intraday_activated_codes = set(self._intraday_activated_codes)
+        snap.budget_delayed_queue = list(self.budget_delayed_queue)
+        snap.budget_delayed_count = self.budget_delayed_count
+
+        snap.candidates = dict(self.candidates)
+        snap.seats = dict(self.seats)
+        snap.evicted_history = dict(self.evicted_history)
+        snap.events_log = list(self.events_log[-300:]) if self.events_log else []
+        snap.alerts_log = list(self.alerts_log[-300:]) if self.alerts_log else []
+        snap._emitted_alert_keys = set(self._emitted_alert_keys)
+        snap.prime_leader_by_sector = dict(self.prime_leader_by_sector)
+
+        snap.market_evidence = dict(self.market_evidence)
+        snap.frame_diagnostics = dict(self.frame_diagnostics)
+        snap.observation_history = dict(self.observation_history)
+        snap.history_diagnostics = dict(self.history_diagnostics)
+        snap.quote_volume_windows = {}
+        snap.local_turnover_state = {}
+        snap.quote_volume_references = {}
+        snap.premarket_seed_completed = self.premarket_seed_completed
+        snap._recovery_warmup_until = getattr(self, "_recovery_warmup_until", 0.0)
+        snap._recovery_needs_warmup = getattr(self, "_recovery_needs_warmup", False)
+        return snap
+
+    @_state_locked
     def to_dict(self) -> Dict[str, Any]:
-        """导出全量状态为字典（全量深解耦拷贝，防止异步落盘线程与主线程数据竞争）。"""
+        """导出全量状态为字典（精简有效数据，防止无用历史窗口撑爆内存与磁盘）。"""
+        active_codes = set(self.seats.keys()) | set(self.candidates.keys()) | set(self._intraday_activated_codes)
         return {
             "current_trade_date": self.current_trade_date,
             "last_valid_ts": self.last_valid_ts,
@@ -2030,19 +2073,19 @@ class HotPoolState:
             "candidates": {c: ca.to_dict() for c, ca in self.candidates.items()},
             "seats": {c: st.to_dict() for c, st in self.seats.items()},
             "evicted_history": copy.deepcopy(self.evicted_history),
-            "events_log": copy.deepcopy(self.events_log),
-            "alerts_log": copy.deepcopy(self.alerts_log),
+            "events_log": copy.deepcopy(self.events_log[-500:]),
+            "alerts_log": copy.deepcopy(self.alerts_log[-500:]),
             "emitted_alert_keys": sorted(self._emitted_alert_keys),
             "prime_leader_by_sector": dict(self.prime_leader_by_sector),
             "pulses": {k: p.to_dict() for k, p in self.sector_engine.pulses.items()},
-            "price_windows": copy.deepcopy(self.sector_engine._price_windows),
+            "price_windows": {c: self.sector_engine._price_windows[c] for c in active_codes if c in self.sector_engine._price_windows},
             "market_evidence": copy.deepcopy(self.market_evidence),
             "frame_diagnostics": copy.deepcopy(self.frame_diagnostics),
             "observation_history": copy.deepcopy(self.observation_history),
             "history_diagnostics": copy.deepcopy(self.history_diagnostics),
-            "quote_volume_windows": copy.deepcopy(self.quote_volume_windows),
-            "local_turnover_state": copy.deepcopy(self.local_turnover_state),
-            "quote_volume_references": copy.deepcopy(self.quote_volume_references),
+            "quote_volume_windows": {c: self.quote_volume_windows[c] for c in active_codes if c in self.quote_volume_windows},
+            "local_turnover_state": {c: self.local_turnover_state[c] for c in active_codes if c in self.local_turnover_state},
+            "quote_volume_references": {c: self.quote_volume_references[c] for c in active_codes if c in self.quote_volume_references},
             "premarket_seed_completed": self.premarket_seed_completed,
             "recovery_warmup_until": self._recovery_warmup_until,
             "recovery_needs_warmup": self._recovery_needs_warmup,

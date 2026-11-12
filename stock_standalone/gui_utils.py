@@ -202,11 +202,18 @@ def is_window_covered_pg(win_pg: Any, win_main: Any, cover_ratio: float = 0.4) -
     return False
 
 def clamp_window_to_screens(x: int, y: int, w: int, h: int) -> Tuple[int, int]:
-    """保证窗口落在可见显示器范围内，避免越界或消失"""
+    """保证窗口落在可见显示器范围内，避免越界或消失；彻底防御 Windows 最小化 (-16000) 导致的负坐标死锁"""
     global MONITORS
     if not MONITORS:
         init_monitors()
     monitors = MONITORS or [(0, 0, 1920, 1080)]
+
+    # 🛡️ 防御 Windows 最小化系统保留负坐标 (-16000, -16000)
+    if x <= -10000 or y <= -10000 or x >= 50000 or y >= 50000:
+        main_mon = monitors[0]
+        x = main_mon[0] + (main_mon[2] - main_mon[0] - w) // 2
+        y = main_mon[1] + (main_mon[3] - main_mon[1] - h) // 2
+        return max(main_mon[0], x), max(main_mon[1], y)
     
     # 1. 寻找与窗口重叠面积最大的屏幕
     best_monitor = None
@@ -250,6 +257,57 @@ def clamp_window_to_screens(x: int, y: int, w: int, h: int) -> Tuple[int, int]:
     x = max(left, min(x, right - w))
     y = max(top, min(y, bottom - h))
     return x, y
+
+def ensure_window_restored_and_visible(win: Any, w: Optional[int] = None, h: Optional[int] = None, x: Optional[int] = None, y: Optional[int] = None) -> None:
+    """
+    🛡️ 强力破除 Windows 最小化死锁、负坐标 (-16000) 与 DWM Ghost 假死窗口。
+    1. 解除 Tk 的 'iconic' / 'withdrawn' 状态；
+    2. 穿透 Win32 原生 API：检测 IsIconic(hwnd)，直接发送 SW_RESTORE (9) 唤醒物理窗口并促使 DWM 销毁 Ghost 假死窗口；
+    3. 若提供了坐标 (w, h, x, y)，通过 clamp_window_to_screens 防负坐标越界后调用 win.geometry(...)。
+    """
+    if not win:
+        return
+    try:
+        if hasattr(win, "winfo_exists") and not win.winfo_exists():
+            return
+    except Exception:
+        return
+
+    # 1. Tkinter 层解除最小化
+    try:
+        if hasattr(win, "state"):
+            st = win.state()
+            if st in ("iconic", "withdrawn"):
+                win.deiconify()
+    except Exception:
+        pass
+
+    # 2. Windows 原生 Win32 API 强力唤醒与 Ghost 窗口粉碎
+    if os.name == "nt" and hasattr(win, "winfo_id"):
+        try:
+            hwnd = win.winfo_id()
+            if hwnd:
+                import ctypes
+                user32 = ctypes.windll.user32
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)  # 9 == SW_RESTORE
+                else:
+                    user32.ShowWindow(hwnd, 5)  # 5 == SW_SHOW
+        except Exception:
+            pass
+
+    # 3. 几何设置（若提供）
+    if w is not None and h is not None and x is not None and y is not None:
+        try:
+            cx, cy = clamp_window_to_screens(int(x), int(y), int(w), int(h))
+            if hasattr(win, "geometry"):
+                win.geometry(f"{int(w)}x{int(h)}+{cx}+{cy}")
+            elif hasattr(win, "setGeometry"):
+                win.setGeometry(cx, cy, int(w), int(h))
+            if hasattr(win, "update_idletasks"):
+                win.update_idletasks()
+        except Exception:
+            pass
 
 def get_centered_window_position_mainWin(parent: Any, win_width: int, win_height: int, x_root: Optional[int] = None, y_root: Optional[int] = None, parent_win: Optional[Any] = None) -> Tuple[int, int]:
     """计算相对于父窗口居中的位置"""
@@ -701,11 +759,7 @@ def rearrange_top10_windows_grid(
         return []
 
     for w in active_wins:
-        try:
-            if hasattr(w, "state") and w.state() == "iconic":
-                w.deiconify()
-        except Exception:
-            pass
+        ensure_window_restored_and_visible(w)
 
     monitors = MONITORS or [(0, 0, 1920, 1080)]
     screen_map: Dict[int, List[Any]] = {i: [] for i in range(len(monitors))}

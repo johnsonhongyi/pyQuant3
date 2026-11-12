@@ -77,6 +77,8 @@ class LaunchAlertPoller:
             if path not in self._offsets:
                 # 有限回看，仍由 20 秒新鲜度闸门禁止补报历史。
                 self._offsets[path] = max(0, size - 262144)
+            if size <= self._offsets[path]:
+                return 0
             if size < self._offsets[path]:
                 self._offsets[path] = 0
             with open(path, "rb") as f:
@@ -107,4 +109,5 @@ class LaunchAlertPoller:
                 count += 1
             except (ValueError, TypeError, KeyError):
                 continue
+        del blob
         return count

@@ -153,6 +153,9 @@ class ShadowWriter:
                         raise OSError("RAMDisk 分片已消失")
                     if self._fh.write(data) != len(data):
                         raise OSError("RAMDisk 写入不完整")
+                    # 🚀 [PERF-P0] 盘中内存水位保护：每累积 4MB 或 200 条，主动触发一次增量检查点落盘并清空内存
+                    if self._pending_bytes >= 4 * 1024 * 1024 or len(self._pending) >= 200:
+                        self._checkpoint_pending()
                 except OSError:
                     self._fallback()
             else:

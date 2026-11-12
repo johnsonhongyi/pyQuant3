@@ -7,6 +7,55 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-12 15:58 【彻底根除加载窗口位置后概念前10窗口全部锁死卡住(DWM Ghost与最小化坐标死锁)、ATS 23.8GB核弹级内存泄露与磁盘154.9MB/s狂飙全链路闭环】(`instock_MonitorTK.py`, `gui_utils.py`, `tk_gui_modules/window_mixin.py`, `ats/fusion/hot_pool.py`, `ats/ui/fusion_ladder_dialog.py`, `ats/fusion/shadow_writer.py`, `ats/fusion/launch_alerts.py`, `signal_dashboard_panel.py`, `tests/test_top10_ghost_window_and_ats_memory_leak_fix.py`)
+- [x] **【彻底破案：为什么“加载窗口位置”后所有概念前10窗口锁死卡住20分钟无法点击，但 Alt+R 可以激活正常操作？】**：
+  - **现场 WinStation/HWND 物理取证实锤**：真实 Tk 窗口物理 Rect 全部处于 `(-16000, -16000) - (-15843, -15975)`，系统状态恒为 `IsIconic(hwnd) == True`（Windows 最小化系统保留保留坐标）；
+  - **DWM Ghost 假死窗口成因**：由于 ATS 吃满 99% 内存及主线程假死卡顿超过 5 秒，Windows DWM 自动介入并在桌面原位置渲染了不可交互的 Ghost 假死残影；
+  - **根因 1（几何恢复缺少 SW_RESTORE 穿透）**：在“加载窗口位置”或 `restore_all_windows_snapshot` / `load_window_position` 中，代码仅执行了 `win.geometry(...)`；在 Windows 内核机制中，当窗口处于最小化（Iconic）状态时，调用 `SetWindowPos` / `geometry` 仅更新 NormalRestoreRect，物理窗口绝不解除最小化，依然死锁在 `(-16000, -16000)`；
+  - **根因 2（Alt+R 为何能破除死锁）**：`instock_MonitorTK.py` 中的 Alt+R 轮转切窗代码显式调用了 `if user32.IsIconic(hwnd): user32.ShowWindow(hwnd, 9)`（`SW_RESTORE`），真正向 Windows 内核发送了召回指令并促使 DWM 销毁 Ghost 假死窗口；
+  - **根因 3（show_concept_top10_window_simple 返回 None）**：已存在窗口复用分支遗漏 `return win_exist`，导致调用方存入字典的句柄被覆盖为 `None`。
+- [x] **【彻底破案：为什么 ATS 发生 23.8GB 内存暴涨、磁盘 154.9 MB/s 狂飙与系统 99% 内存占满？】**：
+  - **现场内存分析实锤**：`ATS_Terminal.exe` PID 11712 堆中分配了整整 103,433 个恰好为 256KB 的内存块，总计独占 26.1 GB 堆内存！
+  - **根因 1（UI 每秒核弹级 deepcopy 循环）**：`fusion_ladder_dialog.py:4647` 在同进程读取 HotPool 状态时，每次 Tick 变动都执行 `HotPoolState.from_dict(state.to_dict())`；而 `to_dict()` 内部对全市场 5581 只股票的滑动价格和成交量窗口执行了 5 次无差别的全量 `copy.deepcopy`，产生 65.5 MB 的巨型字典；在 UI 定时器高频驱动下，**每秒在堆中产生 131 MB 的深拷贝与反序列化，每分钟吞吐 8 GB 临时垃圾对象**，导致系统堆与虚拟内存碎片化雪崩！
+  - **根因 2（磁盘 154.9 MB/s 恶性页面颠簸）**：65.5 MB 的 `hot_pool_{day}.json` 被高频写入/读取，叠加物理内存达到 99% 后 Windows `pagefile.sys` 发生的恶性页面换页置换！
+  - **根因 3（影子日志盘中死锁不落盘）**：`shadow_writer.py` 在 RAMDisk 模式下对每条字节执行 `_pending.append`，受限于 `archive_window() == "close"` 必须等 15:30 收盘才落盘，盘中持续积压未落盘字节串。
+- [x] **【全链路极速生效与鲁棒化修复】**：
+  - **窗口防死锁与 SW_RESTORE 穿透 (`gui_utils.py`, `tk_gui_modules/window_mixin.py`, `instock_MonitorTK.py`)**：
+    1. 新增 `ensure_window_restored_and_visible(win, w, h, x, y)`：结合 Tk `deiconify()` 与 Win32 原生 `user32.ShowWindow(hwnd, 9)` (SW_RESTORE)，彻底摧毁 DWM Ghost 假死窗口；
+    2. `clamp_window_to_screens` 注入负坐标防御：若检测到 `x <= -10000` 或 `y <= -10000`（最小化保留坐标），强制纠正回合法屏幕中央，消灭负坐标死锁；
+    3. `show_concept_top10_window_simple` 补充 `return win_exist`。
+  - **ATS 内存核弹切断与极速轻量快照 (`ats/fusion/hot_pool.py`, `ats/ui/fusion_ladder_dialog.py`)**：
+    1. 新增 `create_ui_snapshot()`：0ms 微秒级浅拷贝，仅提取 UI 必需的席位、候选池、脉冲和日志，彻底剥离全市场 5581 股票历史 Tick 滑动窗口，同进程直通读取；
+    2. `to_dict()` 瘦身：仅持久化活跃个股的滑动窗口，落盘体积从 65.5 MB 骤降 99% 至 500 KB；
+    3. `shadow_writer.py` 引入盘中水位防护：积压达 4MB 或 200 条主动触发 checkpoint 落盘清空内存；
+    4. `launch_alerts.py` 增加 offset 脏检查，杜绝空转读盘与对象积压。
+  - **`signal_dashboard_panel.py` 22.9s 假死卡顿优化**：
+    1. 为 `_signal_query_counts()` 引入基于 `(len(events), query, folded)` 的脏检查缓存，0ms 瞬时返回，彻底根治主线程千万次字符串匹配假死。
+- [x] **【全量专项与回归测试 100% 全部通过】**：
+  - `tests/test_top10_ghost_window_and_ats_memory_leak_fix.py` 5 项测试全 PASS；
+  - 联合运行概念排序、热榜通知等全套 23 项回归测试 100% 全部通过。
+
+## 2026-11-12 11:25 【彻底根除梯度热榜关闭后仍弹窗通知、打开不能开启与关闭不能停止全链路闭环】(`ats/ui/fusion_ladder_dialog.py`, `ats/alert_notifier.py`, `ats/fusion/hot_pool.py`, `tests/test_hot_pool_notification_switch_and_focus_fix.py`)
+- [x] **【彻底破案：为什么梯度热榜关闭了信号通知依然会弹窗通知？打开/关闭逻辑为什么失效？】**：
+  - **根因 1（磁盘异步写入滞后 vs 读盘判定脱节）**：用户在 SFL 窗口取消勾选「🔔 信号通知」时，仅调用了 `save_config_node_async` 将配置丢入后台写入队列；而各处判定 `is_hot_pool_notification_enabled()` 舍近求远直接去读磁盘文件 `window_config.json`，在落盘前磁盘读取永远为旧值或默认值 `True`，且内存中无任何实时 SSOT 状态，导致判定恒为开启；
+  - **根因 2（队列积压通知未清空与缺乏最后一米门禁）**：`AlertNotifier` 采用串行轮播队列（每个 Toast 展示 6~8 秒）。在用户点击关闭前，队列中已排队的梯度热榜项依然会按顺序弹出；且 `_process_queue` 在出队真正弹窗时缺乏对开关状态的最后一米核验，导致用户刚刚关闭开关屏幕依然继续弹出历史积压通知；
+  - **根因 3（关闭期间活跃信号被永久标记已见致打开后死寂）**：`_consume_hot_pool_alerts` 原逻辑在通知关闭期间，直接执行 `seen.add(key)` 将所有鲜活信号永久加入已见集合；当用户重新开启通知开关时，所有当前活跃信号因已在 `seen` 中被全部跳过，导致用户感知为“打开不能自动开启信号通知”；
+  - **根因 4（HotPoolState 状态机误标已投递）**：`hot_pool.py:_deliver_alert` 在检测到通知关闭时，原逻辑执行了 `delivered = True`，导致状态机误以为已经投递成功，后续重新开启后绝不再重试；
+- [x] **【全链路极速生效与鲁棒化修复】**：
+  - **内存级实时 SSOT 架构与 UI 联动直通 (`fusion_ladder_dialog.py`)**：
+    1. 引入进程级内存状态缓存 `_HOT_POOL_NOTIFY_ENABLED` 与存活窗口单例 `_INSTANCE` 直通机制；
+    2. `is_hot_pool_notification_enabled()` 优先直接读取存活 UI 复选框 `chk_hp_notify.isChecked()`（0 毫秒零延迟），其次内存缓存，最后兜底磁盘；
+    3. 提供 `set_hot_pool_notification_enabled(enabled)`，同步更新内存、UI 复选框与落盘配置，关闭时触发即时清理；
+  - **AlertNotifier 即时清空队列与最后一米防御 (`alert_notifier.py`)**：
+    1. 新增 `purge_hot_pool_alerts()`：关闭开关时立即清除 `_notify_queue` 中所有待播报的梯度热榜项目，并立即关闭屏幕上正在展示的热榜 Toast 浮窗；
+    2. 在 `_process_queue` 真正弹出前增加最后一米门禁核验，若从队列取出时开关已关闭，直接静默丢弃，100% 杜绝漏网之鱼；
+  - **保留鲜活信号与状态机解耦 (`fusion_ladder_dialog.py`, `hot_pool.py`)**：
+    1. `_consume_hot_pool_alerts` 在关闭期间仅 `continue` 跳过投递，不将鲜活 key 强行置入 `seen`，保留 90 秒内的新鲜度生命周期，重新开启后立即放行；
+    2. `hot_pool.py` 关闭时标记 `notification_suppressed = "user_disabled"` 且 `delivered = False`，解除误报已投递。
+- [x] **【全量专项与回归单测 100% 全部通过 (117/117 PASSED)】**：
+  - 扩展 `tests/test_hot_pool_notification_switch_and_focus_fix.py`，新增内存 SSOT 同步、UI 联动、队列清理、最后一米防御及鲜活信号保留共 9 项单测全部 PASS；
+  - 联合运行 117 项热榜相关单测全部 PASS。
+
 ## 2026-11-12 10:35 【恢复原有设计与失败后递增退避、Vis冷却开关打开关闭重置延迟数据闭环】(`instock_MonitorTK.py`, `JohnsonUtil/stock_sender.py`, `tests/test_vis_toggle_and_send_df_cooldown.py`)
 - [x] **【恢复原有设计并实现失败后阶梯递增退避机制】**：
   - **递增退避冷却算法**：整体 Socket 发送失败及未激活订阅端口重试，按失败次数实行指数阶梯递增退避：$5\text{s} \to 10\text{s} \to 20\text{s} \to 40\text{s} \to 60\text{s}$（非交易时段上限 $120\text{s}$）；

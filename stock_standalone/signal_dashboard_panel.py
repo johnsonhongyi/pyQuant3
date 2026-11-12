@@ -4670,7 +4670,14 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self._fast_update_cell(table, row_idx, 7, str(int(score)), color_key=cur_color_key, bg_key=cur_bg_key, numeric_val=int(score))
 
     def _signal_query_counts(self):
-        """从查询结果统计，避免分片渲染或增量插入造成卡片计数失真。"""
+        """从查询结果统计，避免分片渲染或增量插入造成卡片计数失真。具备脏检查缓存，防止主线程20s卡死。"""
+        folded = self.fold_check.isChecked() if hasattr(self, 'fold_check') else False
+        query_text = getattr(self.query_input, 'text', lambda: '')() if hasattr(self, 'query_input') else ''
+        cache_key = (len(self._all_events), query_text, folded)
+        cached = getattr(self, '_cached_signal_query_counts', None)
+        if cached and cached[0] == cache_key:
+            return cached[1]
+
         raw = {name: 0 for name in ('全部信号', *CATEGORY_MAP)}
         groups = {name: set() for name in raw}
         stocks = set()
@@ -4695,10 +4702,11 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             for name in ['全部信号', *(categories or ['其它信号'])]:
                 raw[name] += 1
                 groups[name].add(group)
-        folded = self.fold_check.isChecked()
-        return {'raw': raw, 'counts': {name: len(groups[name]) if folded else count
+        res = {'raw': raw, 'counts': {name: len(groups[name]) if folded else count
                                       for name, count in raw.items()},
                 'stocks': len(stocks), 'unit': ('股次' if len(days) > 1 else '股') if folded else '条'}
+        self._cached_signal_query_counts = (cache_key, res)
+        return res
 
     def _update_stats_display(self):
         total = len(self._all_events)

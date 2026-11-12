@@ -230,3 +230,114 @@ def test_locate_stock_force_inject_when_hidden_or_limited(qapp, monkeypatch):
     assert len(linked) == 1 and linked[0][0] == "603366"
 
     dlg.close()
+
+
+def test_set_hot_pool_notification_enabled_and_live_ui_sync(qapp, monkeypatch):
+    """测试 7：set_hot_pool_notification_enabled 同步更新内存、存活UI复选框并触发落盘。"""
+    from ats.ui.fusion_ladder_dialog import set_hot_pool_notification_enabled
+
+    saved_configs = {}
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.save_config_node_async", lambda k, v: saved_configs.update({k: v}))
+
+    dlg = FusionLadderDialog()
+    assert dlg.chk_hp_notify.isChecked() is True
+
+    # 1. 调用 set_hot_pool_notification_enabled(False)
+    set_hot_pool_notification_enabled(False)
+    assert is_hot_pool_notification_enabled() is False
+    assert dlg.chk_hp_notify.isChecked() is False
+    assert saved_configs.get("fusion_hot_pool_notify_enabled") is False
+
+    # 2. 调用 set_hot_pool_notification_enabled(True)
+    set_hot_pool_notification_enabled(True)
+    assert is_hot_pool_notification_enabled() is True
+    assert dlg.chk_hp_notify.isChecked() is True
+    assert saved_configs.get("fusion_hot_pool_notify_enabled") is True
+
+    dlg.close()
+
+
+def test_purge_hot_pool_alerts_and_last_mile_gate(qapp, monkeypatch):
+    """测试 8：关闭通知时 AlertNotifier 清除队列中的热榜项；最后一米防御阻断弹窗。"""
+    notifier = get_alert_notifier()
+    notifier._notify_queue.clear()
+    notifier._is_busy = False
+
+    # 压入两条热榜通知和一条龙头突击通知
+    item_hp = dict(code="002748", name="世龙实业", reason="【梯度热榜】重新站回趋势", score=90.0, win_rate="85%", parent=None, source="梯度热榜")
+    item_alpha = dict(code="600519", name="贵州茅台", reason="突破前高", score=92.0, win_rate="88%", parent=None, source="龙头突击")
+    notifier._notify_queue.append(item_hp)
+    notifier._notify_queue.append(item_alpha)
+
+    assert len(notifier._notify_queue) == 2
+
+    # 执行 purge_hot_pool_alerts
+    notifier.purge_hot_pool_alerts()
+    assert len(notifier._notify_queue) == 1
+    assert notifier._notify_queue[0]["code"] == "600519", "队列中热榜通知必须被清除，仅保留其他业务通知！"
+
+    # 测试最后一米防御：如果通知已进入 _process_queue，但此时开关关闭，静默丢弃
+    notifier._notify_queue.clear()
+    notifier._notify_queue.append(item_hp)
+
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.is_hot_pool_notification_enabled", lambda: False)
+    mock_toast_created = []
+
+    def mock_in_app_toast(*args, **kwargs):
+        mock_toast_created.append(args)
+        widget = QWidget()
+        return widget
+
+    monkeypatch.setattr("ats.alert_notifier.InAppToastWidget", mock_in_app_toast)
+
+    notifier._process_queue()
+    # 最后一米门禁拦截，不能创建 Toast
+    assert len(mock_toast_created) == 0, "最后一米门禁必须阻断已取出的热榜通知弹窗！"
+    notifier.clear_queue()
+
+
+def test_consume_hot_pool_alerts_preserves_fresh_keys_when_disabled(qapp, monkeypatch):
+    """测试 9：通知关闭期间不把鲜活告警置为已见，重新开启后能敏捷放行。"""
+    import time
+    from ats.fusion.hot_pool import HotPoolState
+    from ats.ui.fusion_ladder_dialog import set_hot_pool_notification_enabled
+
+    dlg = FusionLadderDialog()
+    dlg._enable_cross_process_toast = True
+    dlg._hot_pool_initialized = True
+    hp_state = HotPoolState()
+    now = time.time()
+    today = time.strftime("%Y-%m-%d")
+
+    # 构造一条新鲜告警 (ts 略大于 started)
+    alert = {
+        "trade_date": today,
+        "code": "002748",
+        "name": "世龙实业",
+        "transition": "REARMED",
+        "pulse_id": "p1",
+        "reason": "structure_reclaim",
+        "ts": now + 0.1,
+        "watch_score": 90.0,
+    }
+    hp_state.alerts_log.append(alert)
+
+    notified = []
+    mock_notifier = MagicMock()
+    mock_notifier.notify_special_signal.side_effect = lambda **kw: notified.append(kw)
+    monkeypatch.setattr("ats.alert_notifier.get_alert_notifier", lambda: mock_notifier)
+
+    # 1. 开关关闭期间消费：不弹窗，且不能将 key 永久标记为已见
+    set_hot_pool_notification_enabled(False)
+    dlg._consume_hot_pool_alerts(hp_state, used_in_process_ssot=False, day=today)
+    assert len(notified) == 0, "开关关闭时绝对不能投递通知！"
+    key = (today, "002748", "REARMED", "p1")
+    assert key not in getattr(dlg, "_seen_hot_pool_alert_keys", set()), "关闭期间鲜活信号不能被加入 seen 永久屏蔽！"
+
+    # 2. 开关重新开启后再次消费：鲜活信号顺利被放行投递
+    set_hot_pool_notification_enabled(True)
+    dlg._consume_hot_pool_alerts(hp_state, used_in_process_ssot=False, day=today)
+    assert len(notified) == 1, "开关重新开启后，鲜活热榜信号应被正常放行投递！"
+    assert notified[0]["code"] == "002748"
+
+    dlg.close()

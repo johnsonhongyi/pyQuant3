@@ -20861,7 +20861,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             # win_exist._tree_top10.focus_set()
                     except Exception:
                         pass
-                return  # 不创建新窗口
+                return win_exist  # 🛡️ 恢复已存在窗口并返回窗口对象，避免调用方覆盖为 None
 
         # --- 新窗口 ---
         win = tk.Toplevel(self)

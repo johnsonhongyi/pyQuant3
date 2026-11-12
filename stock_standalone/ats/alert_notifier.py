@@ -629,7 +629,40 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 pass
             self._current_toast = None
         self._is_busy = False
+        self._current_item = None
         logger.info("🛑 [ALERT_NOTIFIER] 已一键清空全部待播报通知队列与当前弹窗")
+
+    def purge_hot_pool_alerts(self):
+        """清空队列中待展示的梯度热榜通知，并立即关闭当前正在展示的梯度热榜弹窗。"""
+        from collections import deque
+        remaining = deque()
+        purged = 0
+        for it in self._notify_queue:
+            src = str(it.get("source", ""))
+            rsn = str(it.get("reason", ""))
+            if src == "梯度热榜" or "梯度热榜" in rsn:
+                purged += 1
+            else:
+                remaining.append(it)
+        self._notify_queue = remaining
+        if purged > 0:
+            logger.info(f"🧹 [AlertNotifier] 已清除队列中 {purged} 条待播报的梯度热榜通知")
+
+        cur = getattr(self, "_current_item", None)
+        if cur and (cur.get("source") == "梯度热榜" or "梯度热榜" in str(cur.get("reason", ""))):
+            if getattr(self, "_current_toast", None) is not None:
+                try:
+                    self._current_toast.close()
+                except Exception:
+                    pass
+                self._current_toast = None
+            self._is_busy = False
+            self._current_item = None
+            if self._notify_queue:
+                if HAS_PYQT and QApplication.instance():
+                    QTimer.singleShot(50, self._process_queue)
+                else:
+                    self._process_queue()
 
 
     def _stop_voice_workers(self, deadline):
@@ -1246,6 +1279,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._is_busy = True
         self._busy_start_mono = now_mono
         item = self._notify_queue.popleft()
+        self._current_item = item
 
         if item.get('type') == 'info':
             title = item.get('title', '')
@@ -1325,6 +1359,21 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 import threading
                 threading.Timer(display_sec, self._on_current_item_finished).start()
             return
+
+        # 🔔 梯度热榜最后一米门禁：从队列取出准备弹窗前，最后核验开关状态
+        source = item.get('source', '')
+        reason = item.get('reason', '')
+        if source == "梯度热榜" or "梯度热榜" in str(reason):
+            try:
+                from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
+                if not is_hot_pool_notification_enabled():
+                    logger.info(f"🔇 [ALERT_NOTIFY] 弹出前核验到梯度热榜通知已关闭，静默丢弃: {item.get('name')}")
+                    self._is_busy = False
+                    self._current_item = None
+                    self._process_queue()
+                    return
+            except Exception:
+                pass
 
         code_str = item['code']
         name = item['name']
@@ -1478,6 +1527,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             self._current_toast = None
 
         self._is_busy = False
+        self._current_item = None
 
         # 延迟 300ms 顺畅弹出下一个轮播信号
         if HAS_PYQT and QApplication.instance():
