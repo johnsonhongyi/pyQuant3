@@ -10966,7 +10966,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
                                         should_send = False
                                         if is_forced_port:
-                                            should_send = not getattr(self, f'_force_sync_blocked_{port}', False)
+                                            last_full_try = getattr(self, f'_last_full_try_{port}', 0.0)
+                                            is_blocked = getattr(self, f'_force_sync_blocked_{port}', False)
+                                            port_fails = int(sub_info.get("fail_count", 0)) if sub_info else 0
+                                            forced_delay = min(30.0, 5.0 * (2 ** min(port_fails, 3)))
+                                            # 🛡️ 强制同步：未被 blocked 且首刷(last_full_try == 0.0)立即放行，失败后按递增延迟重试(5s->10s->20s->30s)
+                                            if not is_blocked and (last_full_try == 0.0 or now_ipc - last_full_try >= forced_delay):
+                                                should_send = True
                                         elif msg_type_daily == 'UPDATE_DF_ALL':
                                             # 🛡️【全量回退高优先通行】：若当前帧触发了全量回退 (非空变空等)，
                                             # 仅在交易时段向常态订阅者发送；盘后仅响应端口级显式全量请求。
@@ -10977,8 +10983,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                                     if has_daily_update or is_forced:
                                                         should_send = True
                                             else:
-                                                # 🚀 未激活的新订阅端（冷启动首刷），立即放行全量基线同步，绝不傻等 60 秒
-                                                should_send = True
+                                                # 🚀 未激活新订阅端：首刷立即放行(last_try == 0.0)；失败后按失败次数递增延迟(5s->10s->20s->40s->60s)，彻底避免卡死
+                                                port_fails = int(sub_info.get("fail_count", 0)) if sub_info else 0
+                                                port_delay = min(60.0 if is_work_time else 120.0, 5.0 * (2 ** min(port_fails, 4)))
+                                                if last_try == 0.0 or (now_ipc - last_try >= port_delay):
+                                                    should_send = True
 
                                         if should_send:
                                             ports_to_send.append((port, sub_info, is_forced_port))
@@ -11129,14 +11138,16 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 fail_count = getattr(self, '_viz_ipc_fail_count', 0) + 1
                                 self._viz_ipc_fail_count = fail_count
                                 
-                                # 如果连续失败 3 次，开启 10-60 秒的冷却 (非工作时间更久)
-                                if fail_count >= 3:
-                                    cooldown_dur = 60 if not cct.get_work_time() else 10
-                                    self._viz_ipc_cooldown_until = now_ipc + cooldown_dur
-                                    logger.info(f"⚠️ [IPC] Failed {fail_count} times, enter {cooldown_dur}s cooldown. (Error: {e})")
+                                # 🛡️ 恢复原设计并实现阶梯递增冷却延迟：5s -> 10s -> 20s -> 40s -> 60s (非工作时间最大 120s)
+                                is_work = cct.get_work_time()
+                                max_cd = 60.0 if is_work else 120.0
+                                cooldown_dur = min(max_cd, 5.0 * (2 ** min(fail_count - 1, 4)))
+                                self._viz_ipc_cooldown_until = now_ipc + cooldown_dur
+                                logger.info(f"⚠️ [IPC] Failed {fail_count} times, enter {cooldown_dur:.1f}s cooldown. (Error: {e})")
                                 
                                 if not vis_enabled and not ats_enabled:
                                     sent = True
+                                time.sleep(0.5)  # 🛡️ 异常退避短休眠，避免死循环紧凑抢占 GIL 导致主线程卡死
                         else:
                             # 冷却跳过发送时，前帧缓存已推进；保留全量待发状态。
                             if vis_enabled or ats_enabled:
@@ -11298,13 +11309,53 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             except:
                 pass
 
-    def _on_vis_toggle(self):
-        """Only a user Vis checkbox action requests one extra IPC refresh."""
-        curr_vis = self.vis_var.get() if getattr(self, 'vis_var', None) else getattr(self, '_vis_enabled_cache', True)
-        if curr_vis:
-            logger.info("[send_df] User manually ENABLED visualization -> schedule FULL SYNC")
+    def _reset_ipc_cooldown_data(self):
+        """Vis 冷却开关专用：重置所有 IPC 失败计数与冷却退避延迟数据，恢复首发即时探测"""
+        self._viz_ipc_fail_count = 0
+        self._viz_ipc_cooldown_until = 0.0
+        self._last_forced_sync_time = 0.0
+        self._last_attempt_content_fingerprint = None
+        lock = getattr(self, '_ipc_sync_state_lock', None)
+        if lock is not None:
+            with lock:
+                if hasattr(self, '_stream_subscribers'):
+                    for port, sub_info in list(self._stream_subscribers.items()):
+                        sub_info["fail_count"] = 0
+                        setattr(self, f'_last_try_{port}', 0.0)
+                        setattr(self, f'_last_full_try_{port}', 0.0)
+                        setattr(self, f'_force_sync_blocked_{port}', False)
+                        setattr(self, f'_awaiting_full_ack_{port}', None)
         else:
-            logger.info("[send_df] User manually DISABLED visualization -> schedule FULL SYNC")
+            if hasattr(self, '_stream_subscribers'):
+                for port, sub_info in list(self._stream_subscribers.items()):
+                    sub_info["fail_count"] = 0
+                    setattr(self, f'_last_try_{port}', 0.0)
+                    setattr(self, f'_last_full_try_{port}', 0.0)
+                    setattr(self, f'_force_sync_blocked_{port}', False)
+                    setattr(self, f'_awaiting_full_ack_{port}', None)
+        logger.info("🔄 [IPC冷却中枢] 已重置所有端口与广播通道的失败计数与延迟数据")
+
+    def _on_vis_toggle(self):
+        """Vis 冷却开关：打开/关闭时均重置延迟数据，允许立即重新探测"""
+        curr_vis = self.vis_var.get() if getattr(self, 'vis_var', None) else getattr(self, '_vis_enabled_cache', True)
+        # 🛡️ Vis 核心契约：作为冷却开关，打开/关闭均重置所有延迟数据
+        if hasattr(self, '_reset_ipc_cooldown_data'):
+            self._reset_ipc_cooldown_data()
+        if curr_vis:
+            logger.info("[send_df] User manually ENABLED visualization -> schedule FULL SYNC & reset cooldown")
+            # 🚀 用户手动勾选 Vis 时，若可视化未运行，自动调度唤起当前代码的可视化窗口
+            target_code = getattr(self, 'select_code', None)
+            if not target_code and hasattr(self, 'tree') and hasattr(self.tree, 'selection'):
+                try:
+                    cur_sel = self.tree.selection()
+                    if cur_sel:
+                        target_code = str(self.tree.item(cur_sel[0], 'values')[0]).zfill(6)
+                except Exception:
+                    pass
+            if target_code and hasattr(self, 'open_visualizer') and hasattr(self, 'after'):
+                self.after(50, lambda c=target_code: self.open_visualizer(c))
+        else:
+            logger.info("[send_df] User manually DISABLED visualization -> reset cooldown")
         # A manual choice overrides any pending temporary resample restoration.
         self.last_vis_var_status = None
         request_immediate_ipc_sync(self)
@@ -11315,8 +11366,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     def update_linkage_status(self):
         global tip_var_status_flag
         # 此处处理 checkbuttons 状态
-        if not self.tdx_var.get() or not self.ths_var.get():
-            self.sender.reload()
+        # 🛡️ [PERF] 仅当至少有一个软件联动被勾选时，且采用后台异步线程执行 reload，
+        # 彻底杜绝在 Tkinter UI 主线程直接执行 psutil / EnumWindows 导致的主窗口挂起假死
+        if getattr(self, 'tdx_var', None) and getattr(self, 'ths_var', None) and getattr(self, 'dfcf_var', None):
+            if self.tdx_var.get() or self.ths_var.get() or self.dfcf_var.get():
+                try:
+                    import threading
+                    sender = getattr(self, 'sender', None)
+                    if sender and hasattr(sender, 'reload'):
+                        threading.Thread(target=sender.reload, name="SenderReloadWorker", daemon=True).start()
+                except Exception:
+                    pass
         if  self.dfcf_var.get() != self.auto_adjust_column:
             logger.info(f"DC:{self.dfcf_var.get()} self.auto_adjust_column :{self.auto_adjust_column}")
             self.auto_adjust_column = self.dfcf_var.get()

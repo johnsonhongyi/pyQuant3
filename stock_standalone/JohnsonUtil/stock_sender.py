@@ -118,30 +118,35 @@ class StockSender:
         重新查找各交易软件窗口句柄
         兼容 Tk BooleanVar / bool
         """
+        if getattr(self, '_reloading', False):
+            return
+        self._reloading = True
+        try:
+            if self._get_flag(self.tdx_var):
+                self.tdx_window_handle = 0
+                self.find_tdx_window()
+                print(f'reload tdx_window_handle: {self.tdx_window_handle}')
 
-        if self._get_flag(self.tdx_var):
-            self.tdx_window_handle = 0
-            self.find_tdx_window()
-            print(f'reload tdx_window_handle: {self.tdx_window_handle}')
+            if self._get_flag(self.ths_var):
+                self.ths_process_hwnd = 0
+                self.ths_window_handle = 0
+                self.find_ths_window()
+                print(
+                    f'reload ths_process_hwnd: {self.ths_process_hwnd} '
+                    f'ths_window_handle: {self.ths_window_handle}'
+                )
 
-        if self._get_flag(self.ths_var):
-            self.ths_process_hwnd = 0
-            self.ths_window_handle = 0
-            self.find_ths_window()
-            print(
-                f'reload ths_process_hwnd: {self.ths_process_hwnd} '
-                f'ths_window_handle: {self.ths_window_handle}'
-            )
-
-        if self._get_flag(self.dfcf_var):
-            self.dfcf_process_hwnd = 0
-            self.ahk_process_hwnd = 0
-            # self.thsweb_process_hwnd = 0
-            self.find_dfcf_handle()
-            print(
-                f'reload dfcf_process_hwnd: {self.dfcf_process_hwnd} '
-                f'ahk_process_hwnd: {self.ahk_process_hwnd}'
-            )
+            if self._get_flag(self.dfcf_var):
+                self.dfcf_process_hwnd = 0
+                self.ahk_process_hwnd = 0
+                # self.thsweb_process_hwnd = 0
+                self.find_dfcf_handle()
+                print(
+                    f'reload dfcf_process_hwnd: {self.dfcf_process_hwnd} '
+                    f'ahk_process_hwnd: {self.ahk_process_hwnd}'
+                )
+        finally:
+            self._reloading = False
 
         # 查找窗口
     # ----------------- 统一发送 ----------------- #

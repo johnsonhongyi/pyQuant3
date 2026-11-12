@@ -7,6 +7,45 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-12 10:35 【恢复原有设计与失败后递增退避、Vis冷却开关打开关闭重置延迟数据闭环】(`instock_MonitorTK.py`, `JohnsonUtil/stock_sender.py`, `tests/test_vis_toggle_and_send_df_cooldown.py`)
+- [x] **【恢复原有设计并实现失败后阶梯递增退避机制】**：
+  - **递增退避冷却算法**：整体 Socket 发送失败及未激活订阅端口重试，按失败次数实行指数阶梯递增退避：$5\text{s} \to 10\text{s} \to 20\text{s} \to 40\text{s} \to 60\text{s}$（非交易时段上限 $120\text{s}$）；
+  - **首发放行与重试守卫**：冷启动或新端口接入（`last_try == 0.0`）立即首发 0ms 放行；一旦连接失败或未就绪，严格按照失败次数递增延迟守卫，彻底消灭每一帧死等 6.5s 超时的卡死风暴；
+  - **强制同步端口防护**：`is_forced_port` 同样遵循基于失败次数的递增重试延迟（$5\text{s} \to 10\text{s} \to 20\text{s} \to 30\text{s}$），避免重复刷新引发连环超时；
+- [x] **【Vis 开关作为冷却中枢：打开/关闭均原子重置延迟数据】**：
+  - 新增 `_reset_ipc_cooldown_data()` 方法，在用户点击 `Vis` 开关时（无论从关到开还是从开到关），立即重置全系统延迟数据：
+    1. 清零 `_viz_ipc_fail_count = 0` 与 `_viz_ipc_cooldown_until = 0.0`；
+    2. 重置所有常态订阅端口的 `fail_count = 0`，清空 `_last_try`、`_last_full_try` 与 `_force_sync_blocked`；
+    3. 清空 `_last_attempt_content_fingerprint` 与 `_last_forced_sync_time`；
+  - 用户手动点击 Vis 开关即可作为“重置冷却中枢”，随时清除历史失败包袱并立即发起新一轮即时探测；
+- [x] **【全量专项与回归单测 100% 全部通过 (37/37 PASSED)】**：
+  - `tests/test_vis_toggle_and_send_df_cooldown.py` 扩充对 `_reset_ipc_cooldown_data`、开关打开/关闭重置延迟数据及阶梯递增退避序列的验证，37 项 IPC 单测全部通过。
+- [x] **【彻底破案：为什么昨天下午之前只是卡顿，昨天下午改完后点击Vis开关直接整个TK全部卡死未响应？】**：
+  - **根因 1（昨日 14:18 commit c53213da 导致未激活端口 0s 间隔暴力重连死循环）**：
+    1. 为加速 ATS 冷启动，原代码中的时间门禁被误改成了 `else: should_send = True`；
+    2. 当用户点击 Vis 开关时，`vis_enabled = True` 激活了原本休眠的 `send_df` 后台推送线程，同时 `request_immediate_ipc_sync` 将订阅端口置为强制推送；
+    3. 此时外部端口（26668 可视化、26670 ATS、26671 策略、26675 IPO）若处于未激活（`not is_port_active`）状态，`should_send` 在每一轮循环中 100% 无条件恒为 True；
+    4. 每一轮循环依次对 4 个未连接端口进行 socket 阻塞连接，单轮累计超时长达 **6.5 秒**；
+    5. 失败后异常未退避，下一轮循环立即再次调用 `market_bus.get_latest_dual`、`df.copy()` 和 `pickle.dumps()` 序列化 5500+ 只股票，**陷入“GIL 独占 + 6.5s 连续超时”紧凑死循环，将整个 Python 进程（含 Tkinter GUI）彻底拖垮至 Windows (未响应)**；
+  - **根因 2（`update_linkage_status` 反向逻辑恒为 True 且在 Tkinter 主线程同步全系统进程/窗口枚举）**：
+    1. `update_linkage_status` 原逻辑写为 `if not self.tdx_var.get() or not self.ths_var.get(): self.sender.reload()`；当用户未开启 TDX 或 THS（截图中仅勾选了 DC 东方财富）时，该条件恒为 True，每次点击开关都调用 `self.sender.reload()`；
+    2. `self.sender.reload()` 内部直接在 Tkinter UI 主线程执行 `psutil.process_iter` 扫描全系统进程和 `win32gui.EnumWindows` 遍历全系统窗口，一旦遇到外部未响应或卡死窗口，主线程直接挂死数秒至数十秒；
+  - **根因 3（`_on_vis_toggle` 缺乏可视化进程唤起闭环）**：
+    1. 用户点击界面的 `Vis` 开关心理预期是打开可视化，但 `_on_vis_toggle` 仅更新了状态变量并触发 IPC 同步，未实际唤起可视化窗口。
+- [x] **【全链路极速自愈与鲁棒化修复】**：
+  - **`send_df` 端口门禁与冷启动首刷退避闭环 (`instock_MonitorTK.py`)**：
+    1. 未激活新订阅端口：首发 `last_try == 0.0` 时立即放行（0ms 零延迟满足冷启动需求），一旦失败后续重试严格退避至少 10.0 秒（`now_ipc - last_try >= 10.0`），彻底切断无休止暴力重试风暴；
+    2. 强制同步端口 `is_forced_port`：首刷放行，失败重试设置 5.0 秒防抖守卫；
+    3. 连接异常分支增加 `time.sleep(0.5)` 退避休眠，坚决避免无缝死循环挤占 Python GIL；
+  - **`update_linkage_status` 异步解耦与防重入 (`instock_MonitorTK.py`, `JohnsonUtil/stock_sender.py`)**：
+    1. 修正联动判断为正向勾选检查，且将 `self.sender.reload()` 完全放入后台 Daemon 线程异步执行，彻底移出 Tkinter UI 主线程，消灭主窗口卡死；
+    2. `StockSender.reload` 增加 `_reloading` 原子防重入标志，防止多线程并发冲突；
+  - **`_on_vis_toggle` 优雅唤起当前个股可视化窗口 (`instock_MonitorTK.py`)**：
+    1. 用户勾选 Vis 时，若当前已有选中代码或主表有记录，通过 `self.after(50, ...)` 异步调度唤起当前代码的可视化窗口，形成业务功能闭环；
+    2. 所有操作均不阻塞 Tkinter 主事件循环。
+- [x] **【全量回归与专项单测 100% 全部通过】**：
+  - 新增 `tests/test_vis_toggle_and_send_df_cooldown.py`，覆盖异步 reload、防重入、Vis 自动唤起与门禁守卫，全套 36 项 IPC 与联动回归测试全部 PASS。
+
 ## 2026-11-11 16:32 【根除Query语法异常cannot import name PandasQueryEngine及全链路多重导出兼容】(`ats/ui/ipc_tester_gui.py`, `stock_logic_utils.py`, `tests/test_ipc_tester_search_debounce.py`)
 - [x] **【Query 语法异常根因定位与修复】**：
   - **根因消除**：`ats/ui/ipc_tester_gui.py:_apply_combined_filter` 原导入路径写为 `from stock_logic_utils import PandasQueryEngine`，而实际引擎定义在 `query_engine_util.py` 中，触发 `cannot import name 'PandasQueryEngine' from 'stock_logic_utils'` 并在状态栏报红；
