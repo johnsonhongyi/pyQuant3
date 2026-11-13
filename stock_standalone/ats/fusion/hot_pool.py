@@ -1229,6 +1229,8 @@ class HotPoolState:
         if self.current_trade_date and trade_date < self.current_trade_date:
             self.late_frame_audit_log.append(dict(trade_date=trade_date, event_ts=event_ts,
                                                  reason="past_trade_date_ignored"))
+            if len(self.late_frame_audit_log) > 200:
+                del self.late_frame_audit_log[:50]
             return self.seats
         if self.current_trade_date and trade_date > self.current_trade_date:
             previous = dict(self.seats)
@@ -1254,6 +1256,8 @@ class HotPoolState:
                 "last_valid_ts": self.last_valid_ts,
                 "reason": "late_frame_ignored",
             })
+            if len(self.late_frame_audit_log) > 200:
+                del self.late_frame_audit_log[:50]
             return self.seats
 
         if event_ts == self.last_valid_ts and trade_date == self.current_trade_date:
@@ -1701,8 +1705,8 @@ class HotPoolState:
             "first_alert_ts": st.first_alert_ts,
         }
         self.events_log.append(evt)
-        if self.notifications_enabled and len(self.events_log) > 1000:
-            del self.events_log[:200]
+        if len(self.events_log) > 500:
+            del self.events_log[:100]
 
         # 触发去重提示 (含二次脉冲轮次后缀)
         p_id = f"{int(pulse.first_pulse_ts)}_{pulse.re_pulse_count}" if pulse else "0"
@@ -1755,7 +1759,13 @@ class HotPoolState:
             "eviction_price": price,
             "eviction_count": st.eviction_count,
         }
-        self.evicted_history.setdefault(st.code, []).append(record)
+        ev_rows = self.evicted_history.setdefault(st.code, [])
+        ev_rows.append(record)
+        if len(ev_rows) > 10:
+            del ev_rows[:-10]
+        if len(self.evicted_history) > 1000:
+            oldest_key = next(iter(self.evicted_history))
+            self.evicted_history.pop(oldest_key, None)
 
         evt = {
             "type": "SEAT_EVICTION",
@@ -1768,6 +1778,8 @@ class HotPoolState:
             "price": price,
         }
         self.events_log.append(evt)
+        if len(self.events_log) > 500:
+            del self.events_log[:100]
 
         p_id = f"{int(pulse.first_pulse_ts)}_{pulse.re_pulse_count}" if pulse else "0"
         self._emit_alert("EVICTED", st, event_ts, reason, price, pulse_id=p_id)
@@ -1809,8 +1821,8 @@ class HotPoolState:
             "first_alert_ts": st.first_alert_ts,
         }
         self.alerts_log.append(alert)
-        if self.notifications_enabled and len(self.alerts_log) > 500:
-            del self.alerts_log[:100]
+        if len(self.alerts_log) > 300:
+            del self.alerts_log[:50]
 
         # 🛡️ 席位容量超额挤出属于常规容量维护，仅记录日志，绝不进行高频突发报警打扰
         if transition == "EVICTED" and "capacity_exceeded" in str(reason):
@@ -2056,11 +2068,19 @@ class HotPoolState:
         snap.premarket_seed_completed = self.premarket_seed_completed
         snap._recovery_warmup_until = getattr(self, "_recovery_warmup_until", 0.0)
         snap._recovery_needs_warmup = getattr(self, "_recovery_needs_warmup", False)
+        snap.notifications_enabled = getattr(self, "notifications_enabled", True)
+        snap.alert_callback = getattr(self, "alert_callback", None)
+        snap.budget_delay_ms = getattr(self, "budget_delay_ms", 0.0)
+        snap._frame_alerts = None
         return snap
 
     @_state_locked
     def to_dict(self) -> Dict[str, Any]:
-        """导出全量状态为字典（精简有效数据，防止无用历史窗口撑爆内存与磁盘）。"""
+        """Return a detached public snapshot; background encoding uses the lock directly."""
+        return copy.deepcopy(self._snapshot_dict())
+
+    def _snapshot_dict(self) -> Dict[str, Any]:
+        """Borrow nested values only while the caller holds _state_lock."""
         active_codes = set(self.seats.keys()) | set(self.candidates.keys()) | set(self._intraday_activated_codes)
         return {
             "current_trade_date": self.current_trade_date,
@@ -2070,22 +2090,22 @@ class HotPoolState:
             "budget_semantics": "daily_unique_activations",
             "budget_delayed_queue": list(self.budget_delayed_queue),
             "budget_delayed_count": self.budget_delayed_count,
-            "candidates": {c: ca.to_dict() for c, ca in self.candidates.items()},
-            "seats": {c: st.to_dict() for c, st in self.seats.items()},
-            "evicted_history": copy.deepcopy(self.evicted_history),
-            "events_log": copy.deepcopy(self.events_log[-500:]),
-            "alerts_log": copy.deepcopy(self.alerts_log[-500:]),
+            "candidates": {c: vars(ca) for c, ca in self.candidates.items()},
+            "seats": {c: vars(st) for c, st in self.seats.items()},
+            "evicted_history": self.evicted_history,
+            "events_log": self.events_log[-500:],
+            "alerts_log": self.alerts_log[-300:],
             "emitted_alert_keys": sorted(self._emitted_alert_keys),
             "prime_leader_by_sector": dict(self.prime_leader_by_sector),
-            "pulses": {k: p.to_dict() for k, p in self.sector_engine.pulses.items()},
-            "price_windows": {c: self.sector_engine._price_windows[c] for c in active_codes if c in self.sector_engine._price_windows},
-            "market_evidence": copy.deepcopy(self.market_evidence),
-            "frame_diagnostics": copy.deepcopy(self.frame_diagnostics),
-            "observation_history": copy.deepcopy(self.observation_history),
-            "history_diagnostics": copy.deepcopy(self.history_diagnostics),
-            "quote_volume_windows": {c: self.quote_volume_windows[c] for c in active_codes if c in self.quote_volume_windows},
-            "local_turnover_state": {c: self.local_turnover_state[c] for c in active_codes if c in self.local_turnover_state},
-            "quote_volume_references": {c: self.quote_volume_references[c] for c in active_codes if c in self.quote_volume_references},
+            "pulses": {k: vars(p) for k, p in self.sector_engine.pulses.items()},
+            "price_windows": {c: list(self.sector_engine._price_windows[c]) for c in active_codes if c in self.sector_engine._price_windows},
+            "market_evidence": dict(self.market_evidence),
+            "frame_diagnostics": dict(self.frame_diagnostics),
+            "observation_history": self.observation_history,
+            "history_diagnostics": dict(self.history_diagnostics),
+            "quote_volume_windows": {c: list(self.quote_volume_windows[c]) for c in active_codes if c in self.quote_volume_windows},
+            "local_turnover_state": {c: dict(v) for c, v in self.local_turnover_state.items()},
+            "quote_volume_references": {c: list(self.quote_volume_references[c]) for c in active_codes if c in self.quote_volume_references},
             "premarket_seed_completed": self.premarket_seed_completed,
             "recovery_warmup_until": self._recovery_warmup_until,
             "recovery_needs_warmup": self._recovery_needs_warmup,
@@ -2094,7 +2114,7 @@ class HotPoolState:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> HotPoolState:
-        """从字典恢复全量状态。"""
+        """从字典恢复全量状态（直接接管反序列化对象，避免重复全量 deepcopy）。"""
         cfg_data = data.get("config") or {}
         cfg = HotPoolProvisionalConfig(**{k: v for k, v in cfg_data.items() if k in HotPoolProvisionalConfig.__dataclass_fields__})
         instance = cls(config=cfg)
@@ -2113,20 +2133,20 @@ class HotPoolState:
         for c, st_d in (data.get("seats") or {}).items():
             instance.seats[c] = StockSeatState.from_dict(st_d)
         instance.evicted_history = data.get("evicted_history") or {}
-        instance.events_log = data.get("events_log") or []
-        instance.alerts_log = data.get("alerts_log") or []
-        instance.prime_leader_by_sector = data.get("prime_leader_by_sector") or {}
-        instance.market_evidence = data.get("market_evidence") or {}
-        instance.frame_diagnostics = data.get("frame_diagnostics") or {}
-        instance.observation_history = copy.deepcopy(data.get("observation_history") or {})
-        instance.local_turnover_state = copy.deepcopy(data.get("local_turnover_state") or {})
-        instance.history_diagnostics = copy.deepcopy(data.get("history_diagnostics") or {})
+        instance.events_log = list(data.get("events_log") or [])[-500:]
+        instance.alerts_log = list(data.get("alerts_log") or [])[-300:]
+        instance.prime_leader_by_sector = dict(data.get("prime_leader_by_sector") or {})
+        instance.market_evidence = dict(data.get("market_evidence") or {})
+        instance.frame_diagnostics = dict(data.get("frame_diagnostics") or {})
+        instance.observation_history = data.get("observation_history") or {}
+        instance.local_turnover_state = data.get("local_turnover_state") or {}
+        instance.history_diagnostics = dict(data.get("history_diagnostics") or {})
         instance.quote_volume_windows = {code: [tuple(p) for p in rows]
             for code, rows in (data.get("quote_volume_windows") or {}).items()}
-        instance.quote_volume_references = copy.deepcopy(data.get("quote_volume_references") or {})
+        instance.quote_volume_references = data.get("quote_volume_references") or {}
         instance.premarket_seed_completed = bool(data.get("premarket_seed_completed", any(
             ca.source == "premarket_seed" for ca in instance.candidates.values())))
-        instance.sector_engine._price_windows = copy.deepcopy(data.get("price_windows") or {})
+        instance.sector_engine._price_windows = data.get("price_windows") or {}
         instance._recovery_warmup_until = float(data.get("recovery_warmup_until") or 0.0)
         instance._recovery_needs_warmup = bool(data.get("recovery_needs_warmup", False))
         if "price_windows" not in data:
@@ -2157,6 +2177,25 @@ _hot_pool_writer_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix
 
 
 _last_save_future = None
+_SAVE_DISPATCH_LOCK = threading.RLock()
+_pending_hot_pool_saves = {}
+_IO_CACHE_LOCK = threading.RLock()
+_LAST_WRITTEN_META: Dict[str, Tuple[float, int, int]] = {}  # final_path -> (last_valid_ts, mtime_ns, size)
+_LOADED_HOT_POOL_CACHE = {}  # identity -> (file signature, immutable JSON bytes, UI projection)
+_LAST_WRITTEN_DIGEST = {}
+
+
+def _extract_last_valid_ts_fast(path: str) -> float:
+    """极速提取磁盘快照的 last_valid_ts（只读头部 512 字节，避免全量解析几十 MB JSON）。"""
+    import re
+    with open(path, "r", encoding="utf-8") as f:
+        head = f.read(512)
+    m = re.search(r'"last_valid_ts"\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)', head)
+    if m:
+        return _finite(m.group(1))
+    with open(path, "r", encoding="utf-8") as f:
+        previous = json.load(f)
+    return _finite(previous.get("last_valid_ts"))
 
 
 def save_hot_pool_state_async(
@@ -2164,29 +2203,86 @@ def save_hot_pool_state_async(
     log_dir: Optional[str] = None,
     ramdisk_dir: Optional[str] = None,
 ) -> None:
-    """在独立后台单 Worker 线程执行原子写盘，绝不阻塞主循环，并具备异常反馈机制。"""
+    """Keep one latest state per destination; a busy writer never drops the final update."""
     global _last_save_future
     try:
-        if _last_save_future is not None and _last_save_future.done() and not _last_save_future.cancelled():
-            exc = _last_save_future.exception()
-            if exc:
-                logger.warning("[HotPool] 上次后台写盘异常: %s", exc)
-        elif _last_save_future is not None:
-            _last_save_future.cancel()  # 仅合并尚未开始的旧快照；正在写入者不被中断。
-        # 主线程获取深解耦快照字典
-        snapshot_dict = state.to_dict()
-        _last_save_future = _hot_pool_writer_executor.submit(_do_save_hot_pool_state, snapshot_dict, log_dir, ramdisk_dir)
-        def report_save(future):
-            if future.cancelled():
-                return
-            try:
-                if not future.result():
-                    logger.warning("[HotPool] 后台快照未持久化，等待下一次重试")
-            except Exception:
-                logger.exception("[HotPool] 后台快照写入失败")
-        _last_save_future.add_done_callback(report_save)
+        day = state.current_trade_date or time.strftime("%Y-%m-%d")
+        target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
+        if target_dir is None:
+            return
+        with _SAVE_DISPATCH_LOCK:
+            _pending_hot_pool_saves[(target_dir, day)] = (state, log_dir, ramdisk_dir)
+            if _last_save_future is None or _last_save_future.done():
+                _last_save_future = _hot_pool_writer_executor.submit(_drain_hot_pool_saves)
+                _last_save_future.add_done_callback(_continue_hot_pool_saves)
     except Exception as exc:
-        logger.debug("[HotPool] save_hot_pool_state_async dispatch failed: %s", exc)
+        logger.warning("[HotPool] save dispatch failed; pending state retained: %s", exc)
+
+
+def _encode_hot_pool_state(state):
+    # The only borrowed snapshot is encoded before releasing its owner lock.
+    with state._state_lock:
+        data = state._snapshot_dict()
+        data["environment"] = "test" if _is_running_pytest() else "production"
+        data["schema_version"] = 2
+        return (data["current_trade_date"] or time.strftime("%Y-%m-%d"),
+                json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+                _finite(data["last_valid_ts"]))
+
+
+def _drain_hot_pool_saves():
+    while True:
+        with _SAVE_DISPATCH_LOCK:
+            if not _pending_hot_pool_saves:
+                return True
+            key = next(iter(_pending_hot_pool_saves))
+            job = _pending_hot_pool_saves.pop(key)
+        try:
+            state, log_dir, ramdisk_dir = job
+            day, payload, stamp = _encode_hot_pool_state(state)
+            success = _write_hot_pool_payload(day, payload, log_dir, ramdisk_dir, last_valid_ts=stamp)
+        except Exception:
+            logger.exception("[HotPool] 后台快照写入失败")
+            success = False
+        if not success:
+            with _SAVE_DISPATCH_LOCK:
+                _pending_hot_pool_saves.setdefault(key, job)
+            logger.warning("[HotPool] 待保存状态保留，等待重试或退出补写")
+            return False
+
+
+def _continue_hot_pool_saves(future):
+    global _last_save_future
+    if future.cancelled() or future.exception() is not None or not future.result():
+        return
+    with _SAVE_DISPATCH_LOCK:
+        # Covers a new request arriving between the drain's last check and done().
+        if _pending_hot_pool_saves and _last_save_future is future:
+            _last_save_future = _hot_pool_writer_executor.submit(_drain_hot_pool_saves)
+            _last_save_future.add_done_callback(_continue_hot_pool_saves)
+
+
+def flush_hot_pool_saves(timeout=5.0):
+    """Drain the latest pending state, including one retry after a failed write."""
+    global _last_save_future
+    deadline = time.monotonic() + timeout
+    for _ in range(2):
+        with _SAVE_DISPATCH_LOCK:
+            if _pending_hot_pool_saves and (_last_save_future is None or _last_save_future.done()):
+                _last_save_future = _hot_pool_writer_executor.submit(_drain_hot_pool_saves)
+                _last_save_future.add_done_callback(_continue_hot_pool_saves)
+            future = _last_save_future
+        if future is None:
+            return True
+        try:
+            success = future.result(timeout=max(0.0, deadline - time.monotonic()))
+        except Exception:
+            logger.warning("[HotPool] 退出持久化未完成，待写状态仍保留", exc_info=True)
+            return False
+        with _SAVE_DISPATCH_LOCK:
+            if success and not _pending_hot_pool_saves:
+                return True
+    return False
 
 
 def _do_save_hot_pool_state(
@@ -2196,9 +2292,11 @@ def _do_save_hot_pool_state(
 ) -> bool:
     """后台执行紧凑 JSON 序列化与双通道原子落盘。"""
     day = data_dict.get("current_trade_date") or time.strftime("%Y-%m-%d")
-    # 消除 indent=2，采用紧凑 JSON，序列化性能提升 60%+，落盘体积降低 60%
-    payload = json.dumps(data_dict, ensure_ascii=False, separators=(",", ":"))
-    return _write_hot_pool_payload(day, payload, log_dir, ramdisk_dir)
+    data_dict["environment"] = "test" if _is_running_pytest() else "production"
+    data_dict["schema_version"] = 2
+    last_ts = _finite(data_dict.get("last_valid_ts"))
+    payload = json.dumps(data_dict, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return _write_hot_pool_payload(day, payload, log_dir, ramdisk_dir, last_valid_ts=last_ts)
 
 
 def save_hot_pool_state(
@@ -2207,9 +2305,8 @@ def save_hot_pool_state(
     ramdisk_dir: Optional[str] = None,
 ) -> bool:
     """跨进程原子持久化当前交易日热榜状态 (同步版本)。"""
-    day = state.current_trade_date or time.strftime("%Y-%m-%d")
-    payload = json.dumps(state.to_dict(), ensure_ascii=False, separators=(",", ":"))
-    return _write_hot_pool_payload(day, payload, log_dir, ramdisk_dir)
+    day, payload, last_ts = _encode_hot_pool_state(state)
+    return _write_hot_pool_payload(day, payload, log_dir, ramdisk_dir, last_valid_ts=last_ts)
 
 
 _test_state_dir: Optional[str] = None
@@ -2254,27 +2351,45 @@ def hot_pool_state_dir(log_dir: Optional[str] = None, ramdisk_dir: Optional[str]
     return os.path.abspath(log_dir or ramdisk_dir or os.path.join(_app_root(), "logs", "fusion_shadow"))
 
 
-def _write_hot_pool_payload(day: str, payload: str, log_dir: Optional[str] = None, ramdisk_dir: Optional[str] = None) -> bool:
+def _write_hot_pool_payload(
+    day: str,
+    payload: str,
+    log_dir: Optional[str] = None,
+    ramdisk_dir: Optional[str] = None,
+    last_valid_ts: Optional[float] = None,
+) -> bool:
     target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
     if target_dir is None:
         return False
     tmp_path = None
     try:
-        data = json.loads(payload)
-        data["environment"] = "test" if _is_running_pytest() else "production"
-        data["schema_version"] = 2
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if last_valid_ts is None:
+            data = json.loads(payload)
+            data["environment"] = "test" if _is_running_pytest() else "production"
+            data["schema_version"] = 2
+            last_valid_ts = _finite(data.get("last_valid_ts"))
+            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         os.makedirs(target_dir, exist_ok=True)
         final_path = os.path.join(target_dir, f"hot_pool_{day}.json")
+        import hashlib
+        digest = hashlib.blake2b(payload.encode("utf-8"), digest_size=16).digest()
         if not _HAS_PERSIST_LOCK:
             logger.error("[HotPool] 缺少持久化锁，拒绝非原子降级写入")
             return False
         with directory_write_lock(target_dir):
             if os.path.exists(final_path):
                 try:
-                    with open(final_path, "r", encoding="utf-8") as f:
-                        previous = json.load(f)
-                    if _finite(previous.get("last_valid_ts")) > _finite(data.get("last_valid_ts")):
+                    st = os.stat(final_path)
+                    with _IO_CACHE_LOCK:
+                        prev_meta = _LAST_WRITTEN_META.get(final_path)
+                        previous_digest = _LAST_WRITTEN_DIGEST.get(final_path)
+                    if prev_meta is not None and prev_meta[1] == st.st_mtime_ns and prev_meta[2] == st.st_size:
+                        prev_ts = prev_meta[0]
+                        if previous_digest == digest:
+                            return True
+                    else:
+                        prev_ts = _extract_last_valid_ts_fast(final_path)
+                    if prev_ts > last_valid_ts:
                         return False
                 except (OSError, ValueError):
                     logger.warning("[HotPool] 将以完整快照替换损坏状态: %s", final_path)
@@ -2286,6 +2401,13 @@ def _write_hot_pool_payload(day: str, payload: str, log_dir: Optional[str] = Non
                 os.fsync(f.fileno())
             replace_with_retry(tmp_path, final_path)
             tmp_path = None
+            try:
+                st = os.stat(final_path)
+                with _IO_CACHE_LOCK:
+                    _LAST_WRITTEN_META[final_path] = (last_valid_ts, st.st_mtime_ns, st.st_size)
+                    _LAST_WRITTEN_DIGEST[final_path] = digest
+            except OSError:
+                pass
         return True
     except Exception as exc:
         logger.warning("[HotPool] 保存状态失败 %s: %s", target_dir, exc)
@@ -2299,6 +2421,16 @@ def _write_hot_pool_payload(day: str, payload: str, log_dir: Optional[str] = Non
 
 
 def load_hot_pool_state(day: str, log_dir: Optional[str] = None, ramdisk_dir: Optional[str] = None) -> Optional[HotPoolState]:
+    """Restore an independent complete state on every call, including cache hits."""
+    return _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only=False)
+
+
+def load_hot_pool_ui_state(day: str, log_dir: Optional[str] = None, ramdisk_dir: Optional[str] = None) -> Optional[HotPoolState]:
+    """Read-only display projection; production recovery never consumes this cache."""
+    return _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only=True)
+
+
+def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only):
     target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
     if target_dir is None:
         return None
@@ -2306,8 +2438,24 @@ def load_hot_pool_state(day: str, log_dir: Optional[str] = None, ramdisk_dir: Op
     if not os.path.exists(p):
         return None
     try:
-        with open(p, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        st = os.stat(p)
+        signature = (st.st_mtime_ns, st.st_size, st.st_ino)
+        is_test = _is_running_pytest()
+        cache_key = (day, target_dir, is_test)
+        with _IO_CACHE_LOCK:
+            cached = _LOADED_HOT_POOL_CACHE.get(cache_key)
+            if cached is not None and cached[0] != signature:
+                cached = None
+            if cached is not None and ui_only and cached[2] is not None:
+                return cached[2].create_ui_snapshot()
+        if cached is not None:
+            raw = cached[1]
+        else:
+            with open(p, "rb") as f:
+                raw = f.read()
+                st = os.fstat(f.fileno())
+                signature = (st.st_mtime_ns, st.st_size, st.st_ino)
+        data = json.loads(raw)
         if data.get("current_trade_date") != day:
             raise ValueError("snapshot trade_date mismatch")
         if not _is_running_pytest() and data.get("environment") == "test":
@@ -2316,7 +2464,15 @@ def load_hot_pool_state(day: str, log_dir: Optional[str] = None, ramdisk_dir: Op
             for code, item in (data.get(collection) or {}).items():
                 if not (str(code).isdigit() and len(str(code)) == 6 and item.get("trade_date") == day):
                     raise ValueError("invalid snapshot code/trade_date")
-        return HotPoolState.from_dict(data)
+        loaded = HotPoolState.from_dict(data)
+        projection = loaded.create_ui_snapshot() if ui_only else (cached[2] if cached else None)
+        with _IO_CACHE_LOCK:
+            if len(_LOADED_HOT_POOL_CACHE) >= 2 and cache_key not in _LOADED_HOT_POOL_CACHE:
+                oldest = next(iter(_LOADED_HOT_POOL_CACHE))
+                _LOADED_HOT_POOL_CACHE.pop(oldest, None)
+            # Immutable bytes cannot be changed by a restored producer or a UI overlay.
+            _LOADED_HOT_POOL_CACHE[cache_key] = (signature, raw, projection)
+        return projection.create_ui_snapshot() if ui_only else loaded
     except Exception as exc:
         logger.warning("[HotPool] 读取状态异常 %s: %s", p, exc)
         return None

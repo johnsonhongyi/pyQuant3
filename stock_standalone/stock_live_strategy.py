@@ -761,6 +761,11 @@ class StockLiveStrategy:
         except Exception as e:
             logger.debug(f"Error stopping IPC sender: {e}")
 
+        if fusion is not None and hasattr(fusion, "close"):
+            try:
+                fusion.close()
+            except Exception:
+                logger.exception("StockLiveStrategy: fusion final persistence failed")
         logger.info("StockLiveStrategy stopped.")
 
 

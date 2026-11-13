@@ -84,16 +84,16 @@ def test_close_atomic_failure_keeps_old_copy_and_can_retry(tmp_path, monkeypatch
     writer.checkpoint()
     original = Path(writer.local).read_bytes()
     writer.write(json.dumps(row(1)) + "\n")
-    replace = os.replace
+    fsync = os.fsync
     with monkeypatch.context() as scoped:
-        scoped.setattr(os, "replace", lambda *args: (_ for _ in ()).throw(OSError("disk unavailable")))
+        scoped.setattr(os, "fsync", lambda *args: (_ for _ in ()).throw(OSError("disk unavailable")))
         with pytest.raises(OSError):
             writer.close()
         assert Path(writer.local).read_bytes() == original
         assert writer._pending and not writer._closed
     writer.close()
     assert len(shadow_io.read_paths([writer.local])[0]) == 2
-    assert os.replace is replace
+    assert os.fsync is fsync
 
 
 def test_restart_recovers_existing_ram_suffix_and_local_is_not_duplicated(tmp_path, monkeypatch):

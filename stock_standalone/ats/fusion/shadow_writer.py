@@ -3,7 +3,6 @@ import atexit
 import logging
 import os
 import shutil
-import tempfile
 import threading
 import weakref
 
@@ -69,6 +68,7 @@ class ShadowWriter:
         self._pending_bytes = 0
         self._closed = False
         self._users = 1
+        self._local_committed_size = None
         self._fh = None
         os.makedirs(directory, exist_ok=True)
         name = "{}_{}.jsonl".format(day, os.getpid())
@@ -111,22 +111,30 @@ class ShadowWriter:
         if not self._pending:
             return
         os.makedirs(os.path.dirname(self.local), exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".shadow-sync-", dir=os.path.dirname(self.local))
-        try:
-            with os.fdopen(fd, "wb") as target:
-                if os.path.exists(self.local):
-                    with open(self.local, "rb") as source:
-                        shutil.copyfileobj(source, target)
+        # Single PID writer: append only the uncommitted suffix. Failed writes
+        # roll back to the confirmed prefix; RAM/pending remain available.
+        with open(self.local, "ab", buffering=0) as target:
+            actual = target.tell()
+            start = self._local_committed_size
+            if start is None:
+                start = self._local_committed_size = actual
+            if actual < start:
+                raise RuntimeError("影子持久化前缀被截断，拒绝静默追加")
+            if actual > start:
+                target.truncate(start)  # retry a previously failed rollback
+            try:
                 for data in self._pending:
-                    target.write(data)
+                    if target.write(data) != len(data):
+                        raise OSError("影子检查点写入不完整")
                 target.flush()
                 os.fsync(target.fileno())
-            os.replace(temporary, self.local)
+                self._local_committed_size = target.tell()
+            except (OSError, RuntimeError):
+                target.truncate(start)
+                target.flush()
+                raise
             self._pending.clear()
             self._pending_bytes = 0
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
 
     def _fallback(self):
         if self._fh is not None:

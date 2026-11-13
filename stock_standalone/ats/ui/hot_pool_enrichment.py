@@ -27,15 +27,18 @@ class LegacyEnricher:
             from ats.fusion.context import DailyContext, _find_daily_path
             from ats.fusion.local_turnover import advance
             if replay is None or context is None:
+                from ats.fusion.context import get_daily_context
                 paths = [default_cache_path(), _find_daily_path()]
                 version = tuple((str(p), Path(p).stat().st_mtime_ns, Path(p).stat().st_size)
                                 if p and Path(p).exists() else (str(p), 0, 0) for p in paths)
                 if version != self.version:
                     self.replay = DayReplay(cache_path=paths[0])
-                    self.context = DailyContext(paths[1])
+                    self.context = get_daily_context() if paths[1] == getattr(get_daily_context(), "path", None) else DailyContext(paths[1])
                     self.cache.clear()
                     self.version = version
                 replay, context = self.replay, self.context
+            if len(self.cache) > 1500:
+                self.cache.clear()
             result = None
             enriched = 0
             for code in missing:
@@ -76,23 +79,30 @@ class LegacyEnricher:
                 if not local and not daily:
                     continue
                 if result is None:
-                    from ats.fusion.hot_pool import HotPoolState
-                    result = HotPoolState.from_dict(state.to_dict())
-                target = result.seats[code]
-                strength = target.evidence.setdefault("structure_strength", {})
+                    result = state.create_ui_snapshot()
+                target = copy.copy(result.seats[code])
+                target.evidence = dict(target.evidence)
+                strength = dict(target.evidence.get("structure_strength") or {})
+                target.evidence["structure_strength"] = strength
+                result.seats[code] = target
                 if local and not target.evidence.get("local_turnover"):
-                    target.evidence["local_turnover"] = copy.deepcopy(local)
+                    target.evidence["local_turnover"] = dict(local)
                 if daily and not strength.get("daily_turnover"):
-                    strength["daily_turnover"] = copy.deepcopy(daily)
-                history = result.observation_history.get(code, [])
+                    strength["daily_turnover"] = dict(daily)
+                history = result.observation_history.get(code)
                 if history and history[-1]["trade_date"] == day:
-                    saved = history[-1].setdefault("strength", {})
+                    history = list(history)
+                    last_row = dict(history[-1])
+                    saved = dict(last_row.get("strength") or {})
                     if local and not saved.get("local_turnover"):
-                        saved["local_turnover"] = copy.deepcopy(local)
+                        saved["local_turnover"] = dict(local)
                     if daily and not saved.get("daily_turnover"):
-                        saved["daily_turnover"] = copy.deepcopy(daily)
+                        saved["daily_turnover"] = dict(daily)
+                    last_row["strength"] = saved
                     if drawdown is not None:
-                        history[-1]["observed_max_drawdown_pct"] = max(history[-1].get("observed_max_drawdown_pct", 0), drawdown)
+                        last_row["observed_max_drawdown_pct"] = max(last_row.get("observed_max_drawdown_pct", 0), drawdown)
+                    history[-1] = last_row
+                    result.observation_history[code] = history
                 enriched += 1
             if result is not None:
                 result.frame_diagnostics["legacy_enriched"] = enriched

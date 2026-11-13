@@ -137,11 +137,30 @@ def default_cache_path() -> str:
     return ""
 
 
+_MINUTE_CACHE_LOCK = threading.RLock() if "threading" in globals() else __import__("threading").RLock()
+_MINUTE_CACHE_ENTRY: Optional[Tuple[str, int, int, Dict[str, np.ndarray]]] = None
+
+
 def load_minute_cache(path: Optional[str] = None) -> Dict[str, np.ndarray]:
-    """读取 MinuteKlineCache v2 文件，返回 {code: structured array}。坏文件返回空。"""
+    """读取 MinuteKlineCache v2 文件，返回 {code: structured array}。坏文件返回空。
+
+    内置基于 (path, mtime_ns, size) 的进程级只读共享缓存，避免多个模块/Worker
+    各自反序列化整份分钟线缓存造成数 GB 内存重复驻留。
+    """
+    global _MINUTE_CACHE_ENTRY
     path = path or default_cache_path()
-    if not os.path.exists(path):
+    if not path or not os.path.exists(path):
         return {}
+    try:
+        st = os.stat(path)
+        abs_path = os.path.abspath(path)
+        with _MINUTE_CACHE_LOCK:
+            entry = _MINUTE_CACHE_ENTRY
+            if entry is not None and entry[0] == abs_path and entry[1] == st.st_mtime_ns and entry[2] == st.st_size:
+                return dict(entry[3])
+    except OSError:
+        return {}
+
     try:
         with open(path, "rb") as f:
             magic = f.read(4)
@@ -159,7 +178,10 @@ def load_minute_cache(path: Optional[str] = None) -> Dict[str, np.ndarray]:
     data = obj.get("data") if isinstance(obj, dict) else None
     if not isinstance(data, dict):
         return {}
-    return {str(k).zfill(6): v for k, v in data.items() if isinstance(v, np.ndarray) and len(v)}
+    parsed = {str(k).zfill(6): v for k, v in data.items() if isinstance(v, np.ndarray) and len(v)}
+    with _MINUTE_CACHE_LOCK:
+        _MINUTE_CACHE_ENTRY = (abs_path, st.st_mtime_ns, st.st_size, parsed)
+    return dict(parsed)
 
 
 def day_bounds(day: str) -> Tuple[int, int]:

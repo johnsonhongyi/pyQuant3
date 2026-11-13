@@ -1468,6 +1468,7 @@ def _row_is_structure_opportunity(rec: Dict[str, Any]) -> bool:
 
 _SHADOW_CURSORS: Dict[Tuple[str, Tuple[str, ...]], Any] = {}
 _SHADOW_ROWS_SNAPSHOT: Dict[Tuple[str, Tuple[str, ...]], Tuple[int, List[Dict[str, Any]]]] = {}
+_SHADOW_SERIES_SNAPSHOT = {}  # at most two dates, one compressed version per date
 _SHADOW_RETENTION_DEFAULT = 20000
 _SHADOW_CACHE_LOCK = threading.RLock()
 
@@ -1531,22 +1532,32 @@ def _shadow_rows(paths: Sequence[str], src_day: str, max_records: int = 20000) -
         return rows
 
 
-def load_live_series(day: str = "", max_lines: int = 20000, allow_fallback: bool = True) -> Dict[str, List[Dict[str, Any]]]:
+def load_live_series(day: str = "", max_lines: int = None, allow_fallback: bool = True) -> Dict[str, List[Dict[str, Any]]]:
     """按 code 返回当日全部影子记录（时间升序），供赛马跟踪等"过程类"视图使用。
 
     与 `load_live_rows` 的区别：那个只保留每只票最新一条（看板用），
     这个保留整条时间序列，才能算出入局时间、入局后 MFE/MAE、持续分。
-    两者共用同一个增量游标，不再各自全量重读。
+    过程视图保留全日记录；压缩缓存按分片版本失效，不使用展示游标的尾部截断。
     """
     path = _resolve_shadow_file(day)[0] if allow_fallback else _resolve_day_file(day)
     if not path or not os.path.exists(path):
         return {}
     path_day = os.path.basename(path)[:10]
     try:
-        from ats.fusion.shadow_io import record_ts
+        from ats.fusion.shadow_io import record_ts, read_paths, file_signature
         paths = _resolved_day_paths(path, path_day)
-        records = _shadow_rows(paths, path_day, _shadow_retention_records())
-        tail = sorted((r for r in records if record_ts(r) is not None), key=record_ts)[-max_lines:]
+        signature = file_signature(paths)
+        key = (path_day, tuple(paths), max_lines)
+        with _SHADOW_CACHE_LOCK:
+            cached = _SHADOW_SERIES_SNAPSHOT.get(key)
+            if cached and cached[0] == signature:
+                return cached[1]
+        records, errors = read_paths(paths, packed=True)
+        if errors:
+            logger.warning("[FusionLadder] 历史分片读取异常: %s", errors[:5])
+        tail = sorted((r for r in records if record_ts(r) is not None), key=record_ts)
+        if max_lines and max_lines > 0:
+            tail = tail[-int(max_lines):]
     except (OSError, ValueError, TypeError):
         logger.exception("[FusionLadder] 影子分片读取失败")
         return {}
@@ -1554,16 +1565,24 @@ def load_live_series(day: str = "", max_lines: int = 20000, allow_fallback: bool
     series: Dict[str, List[Dict[str, Any]]] = {}
     for rec in tail:
         from ats.fusion.source_identity import record_matches_day, is_replay_record
-        if is_replay_record(rec) or not record_matches_day(rec, path_day):
+        decoded = rec.decode()
+        if is_replay_record(decoded) or not record_matches_day(decoded, path_day):
             continue
         code = str(rec.get("code") or "").split(".")[0].zfill(6)
         if not code:
             continue
-        if not rec.get("name"):
-            rec["name"] = name_of(code)
+        if not decoded.get("name"):
+            rec._name = name_of(code)
         series.setdefault(code, []).append(rec)
     for recs in series.values():
         recs.sort(key=lambda r: float(r.get("ts") or 0.0))
+    with _SHADOW_CACHE_LOCK:
+        for stale in list(_SHADOW_SERIES_SNAPSHOT):
+            if stale[0] == path_day:
+                _SHADOW_SERIES_SNAPSHOT.pop(stale)
+        while len(_SHADOW_SERIES_SNAPSHOT) >= 2:
+            _SHADOW_SERIES_SNAPSHOT.pop(next(iter(_SHADOW_SERIES_SNAPSHOT)))
+        _SHADOW_SERIES_SNAPSHOT[key] = (signature, series)
     return series
 
 
@@ -4631,7 +4650,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         result = {}
         def read_snapshot():
             try:
-                from ats.fusion.hot_pool import HotPoolState, load_hot_pool_state
+                from ats.fusion.hot_pool import HotPoolState, load_hot_pool_ui_state
                 from ats.fusion.shadow import FusionShadow
                 shadow = FusionShadow.get_active_instance()
                 state = getattr(shadow, "hot_pool", None)
@@ -4644,18 +4663,22 @@ class FusionLadderDialog(QWidget, WindowMixin):
                                  and old.history_diagnostics == state.history_diagnostics
                                  and len(old.observation_history) == len(state.observation_history)
                                  and len(old.seats) == len(state.seats) and len(old.candidates) == len(state.candidates))
-                    snapshot = old if unchanged else (state.create_ui_snapshot() if (acquired and hasattr(state, "create_ui_snapshot")) else (HotPoolState.from_dict(state.to_dict()) if acquired else load_hot_pool_state(day, log_dir)))
+                    snapshot = old if unchanged else (state.create_ui_snapshot() if (acquired and hasattr(state, "create_ui_snapshot")) else (HotPoolState.from_dict(state.to_dict()) if acquired else load_hot_pool_ui_state(day, log_dir)))
                     same_process = bool(acquired)
                 finally:
                     if acquired:
                         state._state_lock.release()
-                from ats.ui.hot_pool_enrichment import LegacyEnricher
-                if not hasattr(self, "_hp_legacy_enricher"):
-                    self._hp_legacy_enricher = LegacyEnricher()
-                snapshot = self._hp_legacy_enricher.enrich(snapshot, time.time())
+                if not unchanged:
+                    from ats.ui.hot_pool_enrichment import LegacyEnricher
+                    if not hasattr(self, "_hp_legacy_enricher"):
+                        self._hp_legacy_enricher = LegacyEnricher()
+                    snapshot = self._hp_legacy_enricher.enrich(snapshot, time.time())
                 if day == today_str() and not FusionLadderDialog._is_trading_window(self):
-                    from ats.ui.hot_pool_retained import load_retained, overlay
-                    snapshot = overlay(snapshot, load_retained(day, time.time(), force=bool(request_id and force)))
+                    last_ret_ts = float(getattr(self, "_hp_last_retained_ts", 0.0) or 0.0)
+                    if not unchanged or bool(request_id and force) or (time.time() - last_ret_ts >= 30.0):
+                        from ats.ui.hot_pool_retained import load_retained, overlay
+                        snapshot = overlay(snapshot, load_retained(day, time.time(), force=bool(request_id and force)))
+                        self._hp_last_retained_ts = time.time()
                 result["snapshot"] = (day, log_dir, snapshot, same_process)
                 result["source"] = "same_process" if same_process else "snapshot_file"
             except Exception as exc:
@@ -5838,6 +5861,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
         out: List[Dict[str, Any]] = []
         for code, recs in series.items():
+            from ats.fusion.shadow_io import PackedShadowRecord
+            # A single code is transiently decoded once, never cached as a full day.
+            recs = [r.decode() if isinstance(r, PackedShadowRecord) else r for r in recs]
             # 必须只取正式连续竞价时段（09:30~11:30, 13:00~15:00），严格剔除集合竞价假价格
             recs = [r for r in recs if _in_trading_session(r.get("ts"), allow_premarket=False)]
             if not recs:

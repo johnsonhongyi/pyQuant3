@@ -17,6 +17,9 @@ except Exception:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if "--memory-stress" in sys.argv[1:]:
+        from tools.ats_memory_stress import main as memory_stress_main
+        sys.exit(memory_stress_main([arg for arg in sys.argv[1:] if arg != "--memory-stress"]))
     from ats.subprocess_stdio import ensure_sbc_stdio
     ensure_sbc_stdio()
 
@@ -83,6 +86,7 @@ if __name__ == "__main__" and any(arg in sys.argv[1:] for arg in ("-h", "--help"
         parser.add_argument("--sbc", metavar="CODE", help="只启动 SBC 指定股票窗口（可接周期参数）")
         parser.add_argument("--shadow-live", action="store_true", help="启动隔离 PAPER 影子运行器；参数转交给运行器")
         parser.add_argument("--perf-log", action="store_true", help="开启 ATS 梯度看板性能日志")
+        parser.add_argument("--memory-stress", action="store_true", help="隔离历史/快照组件压测；详细参数：--memory-stress --help")
         parser.print_help()
         sys.exit(0)
 

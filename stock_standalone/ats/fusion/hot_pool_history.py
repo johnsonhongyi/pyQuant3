@@ -5,6 +5,26 @@ import copy
 import math
 
 
+_STRIP_STRENGTH_KEYS = ("points", "definition", "estimate_method")
+
+
+def _compact_strength(strength):
+    """精简并浅拷贝结构强度字典：剥离固定说明长文本与原始点列，彻底消除 deepcopy。"""
+    if not isinstance(strength, dict):
+        return strength
+    out = {}
+    for k, v in strength.items():
+        if k in _STRIP_STRENGTH_KEYS:
+            continue
+        if k in ("local_turnover", "daily_turnover") and isinstance(v, dict):
+            out[k] = {sk: sv for sk, sv in v.items() if sk not in _STRIP_STRENGTH_KEYS}
+        elif isinstance(v, dict):
+            out[k] = dict(v)
+        else:
+            out[k] = v
+    return out
+
+
 def record_strength(history, code, day, ts, price, strength, source):
     """每根三分钟只计一次承接，保留阶段变化及日摘要；不保留无限 tick。"""
     rows = history.setdefault(code, [])
@@ -34,7 +54,7 @@ def record_strength(history, code, day, ts, price, strength, source):
     row.update(last_ts=ts, last_price=price, stage=stage, score=score, source=source,
                qualified=bool(strength.get("qualified")),
                peak_score=max(row["peak_score"], score),
-               strength=copy.deepcopy(strength))
+               strength=_compact_strength(strength))
     row["observed_peak_price"] = max(row.get("observed_peak_price", price), price)
     row["observed_max_drawdown_pct"] = max(row.get("observed_max_drawdown_pct", 0.0),
         (row["observed_peak_price"] - price) / row["observed_peak_price"] * 100 if row["observed_peak_price"] > 0 else 0.0)

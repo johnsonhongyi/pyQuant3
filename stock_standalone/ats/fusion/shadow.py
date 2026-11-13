@@ -1060,6 +1060,18 @@ class FusionShadow:
 
     def close(self) -> None:
         self.stop_hot_pool_observer()
+        from ats.fusion.hot_pool import save_hot_pool_state_async, flush_hot_pool_saves
+        settled = self._hot_pool_step_lock.acquire(timeout=5.0)
+        try:
+            if not settled:
+                logger.error("[fusion] 热榜帧尚未退出；该帧结束时将补交最终状态")
+            if self.hot_pool.current_trade_date and self.hot_pool.last_valid_ts > 0:
+                save_hot_pool_state_async(self.hot_pool, self._log_dir)
+            if not flush_hot_pool_saves():
+                logger.error("[fusion] 热榜最终快照未确认持久化，待写状态保留")
+        finally:
+            if settled:
+                self._hot_pool_step_lock.release()
         try:
             self.write_checkpoint("EOF_CHECKPOINT")
         except Exception:
@@ -1284,6 +1296,8 @@ class FusionShadow:
         if not lock.acquire(blocking=False):
             return
         try:
+            if stop_event is not None and stop_event.is_set():
+                return
             errors_before = getattr(self, "_step_hot_pool_err_cnt", 0)
             self._step_hot_pool_frame(df_all_data, now)
             if (source == "sina_observer_readonly"
@@ -1292,6 +1306,9 @@ class FusionShadow:
                     and getattr(self.hot_pool, "frame_diagnostics", {}).get("fresh_quote_count", 0)):
                 self._hot_pool_observer_last_success = now
         finally:
+            if stop_event is not None and stop_event.is_set() and self.hot_pool.last_valid_ts > 0:
+                from ats.fusion.hot_pool import save_hot_pool_state_async
+                save_hot_pool_state_async(self.hot_pool, self._log_dir)
             lock.release()
 
     def _step_hot_pool_frame(self, df_all_data: Any, now: float) -> None:
@@ -1635,8 +1652,9 @@ class FusionShadow:
                     self.hot_pool.quote_volume_windows = windows
                     self.hot_pool.quote_volume_references = references
 
-            # 3. 按间隔（每 5 秒）异步安全持久化 (后台 Worker 落盘，彻底消除主循环阻塞风险)
-            if now - self._last_hot_pool_save_ts >= 5.0:
+            # 3. 每15秒合并待写状态；内容未变不重写，成功持久化后才确认。
+            cur_valid_ts = float(getattr(self.hot_pool, "last_valid_ts", 0.0) or 0.0)
+            if now - self._last_hot_pool_save_ts >= 15.0 and cur_valid_ts > 0.0:
                 self._last_hot_pool_save_ts = now
                 from ats.fusion.hot_pool import save_hot_pool_state_async
                 save_hot_pool_state_async(self.hot_pool, self._log_dir)

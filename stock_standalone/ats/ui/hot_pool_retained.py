@@ -49,9 +49,10 @@ def retained_rows(raw, day, now):
 def load_retained(day, now, force=False):
     """复用TK间隔内的只读结果；失败可自动恢复，不影响原热榜快照。"""
     from ats.fusion.hot_pool_feed import refresh_interval
+    ttl = max(30.0, float(refresh_interval(False)))
     with _LOCK:
         cached = _CACHE.get(day)
-        if cached and not force and 0 <= now - cached[0] < refresh_interval(False):
+        if cached and not force and 0 <= now - cached[0] < ttl:
             return cached[1]
         _CACHE.clear()
         _CACHE[day] = (now, {})  # 同一刷新周期内合并失败尝试，之后允许恢复。
@@ -83,14 +84,17 @@ def overlay(state, rows):
             updates[code] = quote
     if not updates:
         return state
-    from ats.fusion.hot_pool import HotPoolState
-    result = HotPoolState.from_dict(state.to_dict())
+    import copy
+    result = state.create_ui_snapshot()
     for code, quote in updates.items():
-        result.seats[code].evidence["retained_quote"] = dict(quote)
+        st = copy.copy(result.seats[code])
+        st.evidence = dict(st.evidence)
+        st.evidence["retained_quote"] = dict(quote)
         if quote.get("amount_yuan") is not None:
-            external = dict(result.seats[code].evidence.get("selection_evidence") or {"status": "unknown"})
+            external = dict(st.evidence.get("selection_evidence") or {"status": "unknown"})
             external.update(liquidity_amount_yuan=quote["amount_yuan"], liquid=quote["amount_yuan"] >= 1e8,
                             liquidity_source="sina_readonly_retained", liquidity_asof_ts=quote["ts"])
-            result.seats[code].evidence["selection_evidence"] = external
+            st.evidence["selection_evidence"] = external
+        result.seats[code] = st
     result.frame_diagnostics["retained_quote_count"] = len(updates)
     return result

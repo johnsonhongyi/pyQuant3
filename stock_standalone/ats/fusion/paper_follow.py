@@ -33,16 +33,20 @@ def _stamp(value):
         return 0.0
 
 
-def read_shadow_days(root, asof_day):
+def read_shadow_days(root, asof_day, max_days=None, max_records_per_day=None):
     series, errors = {}, 0
     directory = Path(root) / "logs/fusion_shadow"
-    from ats.fusion.shadow_io import day_paths, log_days, log_directories, read_paths
+    from ats.fusion.shadow_io import day_paths, log_days, log_directories, read_paths, record_ts
     directories = log_directories(str(directory))
-    for day in log_days(directories):
-        if day > asof_day:
-            continue
-        rows, bad = read_paths(day_paths(directories, day))
+    days = [d for d in log_days(directories) if d <= asof_day]
+    if max_days and max_days > 0:
+        days = days[-int(max_days):]
+    for day in days:
+        rows, bad = read_paths(day_paths(directories, day), packed=True)
         errors += len(bad)
+        # Limits are explicit caller filters, never an implicit memory policy.
+        if max_records_per_day and max_records_per_day > 0:
+            rows = sorted(rows, key=lambda row: record_ts(row) or 0)[-int(max_records_per_day):]
         by_code = defaultdict(list)
         for row in rows:
             try:

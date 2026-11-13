@@ -10,6 +10,7 @@ from collections import deque
 from pathlib import Path
 from sys import intern
 import zlib
+from collections.abc import Mapping
 
 LOG_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_\d+)?\.jsonl(?:\.gz)?$")
 logger = logging.getLogger(__name__)
@@ -242,7 +243,42 @@ def _iter_lines(path):
                 yield number, line
 
 
-def read_paths(paths, max_records=None):
+class PackedShadowRecord(Mapping):
+    """Lossless history row; only decode a row while its consumer uses it."""
+
+    __slots__ = ("_data", "_code", "_ts", "_name")
+
+    def __init__(self, raw, row):
+        self._data = zlib.compress(raw.encode("utf-8"), 1)
+        self._code, self._ts = row.get("code"), row.get("ts")
+        self._name = row.get("name")
+
+    def decode(self):
+        row = json.loads(zlib.decompress(self._data).decode("utf-8-sig"))
+        if self._name is not None:
+            row["name"] = self._name
+        return row
+
+    def __getitem__(self, key):
+        if key == "code" and self._code is not None:
+            return self._code
+        if key == "ts" and self._ts is not None:
+            return self._ts
+        if key == "name" and self._name is not None:
+            return self._name
+        return self.decode()[key]
+
+    def __iter__(self):
+        return iter(self.decode())
+
+    def __len__(self):
+        return len(self.decode())
+
+    def items(self):
+        return self.decode().items()
+
+
+def read_paths(paths, max_records=None, packed=False):
     rows, errors, seen, seen_keys = [], [], set(), set()
     for path in paths:
         part = deque(maxlen=max_records)
@@ -252,7 +288,8 @@ def read_paths(paths, max_records=None):
                     row = json.loads(line)
                     if not isinstance(row, dict):
                         raise ValueError("record must be an object")
-                    part.append((line_digest(line), record_key(row), row))
+                    part.append((line_digest(line), record_key(row),
+                                 PackedShadowRecord(line, row) if packed else row))
                 except (ValueError, TypeError) as exc:
                     errors.append("{}:{}: {}".format(path, number, exc))
             identities, keys = set(), set()

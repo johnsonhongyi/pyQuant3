@@ -7,6 +7,7 @@ from ats.fusion.observation import observation_reason
 
 
 def build_cross_day(series_by_day, asof_day, allow_replay=False):
+    from ats.fusion.shadow_io import PackedShadowRecord
     states = {}
     for day in sorted(d for d in series_by_day if d <= asof_day):
         for code, rows in series_by_day[day].items():
@@ -19,6 +20,8 @@ def build_cross_day(series_by_day, asof_day, allow_replay=False):
                 except (TypeError, ValueError, OverflowError, AttributeError):
                     continue
             for _, row in sorted(valid_rows, key=lambda item: item[0]):
+                if isinstance(row, PackedShadowRecord):
+                    row = row.decode()
                 try:
                     ts = float(row.get("ts") or 0)
                     valid_day = ts > 0 and datetime.fromtimestamp(ts).strftime("%Y-%m-%d") == day
