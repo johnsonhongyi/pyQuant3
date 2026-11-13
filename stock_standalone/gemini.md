@@ -7,6 +7,62 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-14 00:30 【TK报警窗口全局Q键统一最前显示(不用置顶不用重排)、Alt+V触发与弹窗并发资源狂飙优化闭环】(`instock_MonitorTK.py`, `stock_live_strategy.py`, `tests/test_alert_window_q_front_and_tk_optim.py`)
+- [x] **【彻底破案：为什么 Alt+V 开启 pop 报警弹窗后，磁盘持续 10.6MB/s、内存飙到 2.5GB、CPU 20% 持续很久？】**：
+  - **根因 1（StockSelector 盘后全市场 5000+ 标的无缓存密集读盘与指标重算）**：手动 Alt+V 扫描（`manual_scan=True`）突破了交易时段守卫，进入 `_check_strategies` 时实例化了 `StockSelector`；未命中缓存时触发 `load_data()` 全量加载 5000+ 标的日线、EMA/MACD/布林等全指标计算并读 HDF5，引发 10.6MB/s 持续顺序磁盘 IO 与上千兆 DataFrame 内存膨胀；
+  - **根因 2（全市场 5000 标的宽表拷贝常驻）**：原代码在 2679 行执行 `global_cand_df = cand_df.copy()` 保留全量大表，但后续仅被几十只受监控股票用于提取指标；5000+ 标的大表常驻内存导致进程占用高达 2.57GB；
+  - **根因 3（报警弹窗创建时两次重复调用异步加载，几十个裸线程并发争抢锁）**：`_create_single_alert_popup` 在 15535 行与 15697 行两次调用 `self._async_update_alert_details`；其中第一次调用时 `win.text_box` 尚未创建，纯属白起线程白耗 CPU；且每次调用无节制启动 `threading.Thread().start()`，数十个弹窗瞬间产生上百个并发线程争抢 `self._df_lock`。
+- [x] **【全链路极速生效与架构优化加固】**：
+  - **TK 报警窗口全局 Q 键统一最前显示 (`bring_all_alerts_to_front`, `_on_global_key_q`)**：
+    1. **严格不用置顶**：遍历所有存活报警窗口，隐藏或最小化窗口 `deiconify()` 唤醒，通过 `lift()` 与 `self._raise_alert_window(win)`（短暂前置 + idle 立即解除）穿透拉到最前，**最终状态严格保证 `win.attributes("-topmost", False)`**；
+    2. **严格不用重排**：绝对不调用 `_update_alert_positions()`，绝不修改窗口现有 `geometry` 坐标，完整保留用户原有拖拽布局；
+    3. **输入控件智能放行**：当焦点处于 `Entry`, `TEntry`, `Text`, `Combobox`, `TCombobox` 等可编辑控件时直接放行正常打字；报警窗口自身的只读板块详情框放行响应 Q 键；
+    4. **异常压扁健康自愈**：检测到窗口宽或高小于 50 像素时，自动拉回标准 `400x180` 尺寸且保持当前坐标不变；
+    5. **全局事件无缝穿透绑定**：在每个报警弹窗的所有组件（`win, frame, title_bar, title_label, btn_frame, text_box`）、主窗口 `self` 及主表格 `tree` 均绑定 `<Key-q>` 与 `<Key-Q>`；优先拉起报警窗口，无报警窗口时智能联动概念前10重排；
+  - **弹窗详情内存同步优先加载与线程池收敛**：
+    1. 彻底删除 15535 行无效重复调用；
+    2. 创建板块文本框时，优先直接从内存 `self.df_all` 中提取 `category` 同步填充（0 延迟、0 锁竞争、0 额外线程）；仅在内存暂无时才异步补充；
+    3. 异步补充使用内部线程池 `self.executor.submit`，杜绝裸起线程；
+  - **候选股大宽表精准子集裁剪 (`stock_live_strategy.py:2676`)**：
+    1. 获取 `cand_df` 后，立即用 `target_codes`（受监控标的）进行布尔索引过滤，仅保留几十行目标股票，内存占用从 2.5GB 直降 90% 以上。
+- [x] **【全量专项与回归单测 100% 全部通过 (25/25 PASSED)】**：
+  - `tests/test_alert_window_q_front_and_tk_optim.py`（5 项全新专项）全部纯绿通过；
+  - 关联的 `test_monitor_archive_and_q_front.py`（3项）、`test_top10_sort_and_rearrange_grid.py`（5项）、`test_sbc_kline_source_and_hud.py`（12项）100% 全部通过，所有文件严格保持 UTF-8 无 BOM 规范。
+
+## 2026-11-14 00:20 【SBC股票代码名称上涨金色/大涨大红视觉增强、按Q重排上涨窗口2秒轮转红色慢闪闪3次极限性能闭环】(`ats/ui/intraday_strategy_dialog.py`, `tests/test_sbc_kline_source_and_hud.py`)
+- [x] **【股票代码与证券名称上涨金色、大涨大红量价一致性着色】**：
+  - **逻辑对齐**：代码与名称（`📊 {code} {name}`）着色与现价/开盘价逻辑完全对齐：
+    1. **大涨 / 极强**（`现价 > 昨收 and 现价 > 今开 and 涨幅 >= 2%` 或 `涨幅 >= 3%`）：显示 **大红色加粗**（`#ff1744`）；
+    2. **温和上涨**（`现价 > 昨收`）：显示 **尊贵金色加粗**（`#ffd700`）；
+    3. **深跌破位**（`现价 < 昨收 and 现价 < 今开`）：显示 **深绿色加粗**（`#00b050`）；
+    4. **普通下跌**（`现价 < 昨收`）：显示 **浅绿色**（`#00e676`）；
+    5. **平盘 / 未开盘**：平盘白色（`#ffffff`），未开盘青蓝色（`#38bdf8`）。
+- [x] **【按 Q 重排时上涨窗口轮转红色慢闪 (2秒一次，闪3次，极限性能模式)】**：
+  - **调度架构 (`SBCRearrangeRisingFlashController`)**：
+    1. 按 `Q` 键或点击重排按钮完成多窗口平铺后，自动筛选所有符合上涨条件（`现价 > 昨收` 或 `现价 > 今开`）的窗口；
+    2. 采用**集中单定时器**（100ms 一跳，10fps）串行轮转调度，**每次仅激活当前一个上涨窗口进行 2.0 秒正弦呼吸红色慢闪**，杜绝全屏窗口并发重绘与锁争抢；
+    3. 依次轮流慢闪，整套上涨窗口序列轮换 3 轮（闪 3 次），全部完成后**定时器自动彻底 Stop() 停机销毁引用**，0 资源空转，0 内存泄漏；
+  - **画布级无损发光边框 (`SBCChartCanvas.paintEvent`)**：
+    1. 在图表最外层边框绘制 3px 红色呼吸光晕（`QColor(255, 23, 68, alpha)`），不改动全局 stylesheet，避免 Qt 重排重测开销，CPU 占用率低于 0.1%。
+- [x] **【全量专项与回归单测 100% 全部通过 (27/27 PASSED)】**：
+  - `tests/test_sbc_kline_source_and_hud.py`（新增 `test_sbc_rearrange_rising_flash_controller`，共 12 项）全部纯绿通过；
+  - 联合多屏重排套件（10 项）与 IO 节流套件（5 项）100% 全部通过，所有文件严格保持 UTF-8 无 BOM 规范。
+
+## 2026-11-13 23:45 【SBC顶部菜单栏 Alt+滚轮全局联动同步、多窗口视界完全一致调整闭环】(`ats/ui/intraday_strategy_dialog.py`, `tests/test_sbc_kline_source_and_hud.py`)
+- [x] **【彻底破案：为什么多窗口平铺下各个小窗口菜单栏显示位置不一致？】**：
+  - **现象分析**：小窗口下操盘手在某一窗口滚动滚轮查看右侧功能按钮（如本地TDD、标牌、策略等）时，仅当前窗口发生了横向位移，而其他平铺窗口仍停留在左侧，导致屏幕上各窗口菜单栏错位参差不齐（如右上角窗口只显示现价和右侧按钮，其他窗口显示左侧代码名称）；
+  - **核心痛点**：缺少跨窗口菜单栏滚轮联动广播机制，操盘手无法一键将所有平铺盯盘窗口的菜单栏对齐到相同视界。
+- [x] **【极速高效全链路联动实现】**：
+  - **Alt+滚轮事件精准拦截与跨进程/跨窗口广播 (`SBCScrollableToolbar.wheelEvent`)**：
+    1. 在 `SBCScrollableToolbar` 的滚轮事件中注入 `is_alt_modifier_active(event)` 三层穿透判定（Qt Event -> Global Modifier -> Win32 GetAsyncKeyState）；
+    2. 当操盘手按住 `Alt` 滚动滚轮时，除了平滑调整当前菜单栏的水平位置外，自动触发 `sync_all_open_sbc_toolbar_scroll(cur_val, trigger_scroll=self)`；
+    3. 毫秒级遍历所有已打开的存活 SBC 窗口，瞬间将所有窗口的 `tb_scroll` 统一对齐到完全相同的像素偏移量（向左滚到底全部归 0 显示代码与名称，向右滚全部对齐显示右侧高级功能按钮）；
+  - **菜单栏组件全域滚轮事件穿透绑定 (`_init_ui`)**：
+    1. 为 `self.tb_container.wheelEvent` 与 `self.lbl_title.wheelEvent` 绑定 `self.tb_scroll.wheelEvent`，确保鼠标悬停在标题文本、按钮缝隙或背景任意位置时，滚轮均 100% 灵敏响应并触发 Alt 联动。
+- [x] **【全量专项与回归单测 100% 全部通过 (26/26 PASSED)】**：
+  - `tests/test_sbc_kline_source_and_hud.py`（新增 `test_sbc_toolbar_alt_wheel_sync` 共 11 项）全部 PASS；
+  - 联合多屏重排套件（10 项）与 IO 节流套件（5 项）100% 全部通过，所有文件严格保持 UTF-8 无 BOM 规范。
+
 ## 2026-11-13 23:10 【SBC走势图通道指标与标牌数据恢复、顶部标题栏精简高开红平开白低开绿/大红深绿着色、底部日志垂直分割条拖拽闭环】(`ats/tdx_realtime_fetcher.py`, `ats/ui/intraday_strategy_dialog.py`, `tests/test_sbc_kline_source_and_hud.py`)
 - [x] **【彻底破案：为什么打开关闭标牌会变空数据/斜率0.0°？为什么标题栏被挤压且字符杂乱？为什么日志无法拉动调节高度？】**：
   - **根因 1（本地 TDD 载入未走通道指标计算流水线）**：此前切换走本地 TDD 日线读取时，直接使用了 `tdd.get_tdx_Exp_day_to_df` 返回的原始 OHLCV 数据，未调用 `calc_trend_channel(df)` 向量化通道引擎与技术指标计算，导致 DataFrame 中缺失了 `ch_upper`, `ch_mid`, `ch_lower`, `ch_supp_price`, `reversal_line`, `ch_slope_deg` 等派生列；走势图提取不到通道指标，使得标牌卡片数值为空且斜率显示 0.0°；

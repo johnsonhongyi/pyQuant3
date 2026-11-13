@@ -963,6 +963,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         self.tree.bind("<Double-1>", self.on_tree_double_click)
         self.tree.bind("<Button-2>", self.copy_code)
+        # 绑定全局 Q 键统一最前显示报警窗口
+        self.tree.bind("<Key-q>", self._on_global_key_q)
+        self.tree.bind("<Key-Q>", self._on_global_key_q)
         
         # 💡 [NEW] 表头指标悬浮提示框 (Tooltip)
         self.tree_tooltip = stock_indicator_help.TreeColumnTooltip(self.tree)
@@ -1295,6 +1298,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self.bind("<Alt-e>", lambda event: self.open_voice_monitor_manager())
         # self.bind("<Alt-g>", lambda event: self.open_trade_report_window())
         self.bind("<Alt-b>", lambda event: self.close_all_alerts())
+        self.bind("<Key-q>", self._on_global_key_q)
+        self.bind("<Key-Q>", self._on_global_key_q)
         self.bind("<Alt-s>", lambda event: self.open_strategy_manager())
         self.bind("<Alt-k>", lambda event: self.open_market_pulse())
         self.bind("<Alt-l>", lambda event: self.open_live_signal_viewer())
@@ -15036,6 +15041,96 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 logger.error(f"Failed to close alert window {win}: {e}")
         toast_message(self, "已关闭所有报警窗口")
 
+    def bring_all_alerts_to_front(self, event=None):
+        """【🔔 报警窗口统一最前显示】
+        按 Q 键将所有存活的报警弹窗带到最前显示。
+        严格契约（对齐异动联动与概念前10规范）：
+        1. 严格不用置顶（不常驻 -topmost True）
+        2. 严格不用重排（绝不修改现有 geometry 坐标位置）
+        3. 输入控件（Entry/Text/Combobox）打字智能放行
+        4. 异常扁平尺寸自愈（防压扁）
+        """
+        # 1. 智能输入框放行：若焦点在可编辑输入控件中，放行正常打字
+        if event and getattr(event, "widget", None):
+            try:
+                cls_name = getattr(event.widget, "winfo_class", lambda: "")()
+                if cls_name in ("Entry", "TEntry", "Text", "Combobox", "TCombobox"):
+                    # 若是报警窗口自身的只读板块详情框，则允许响应 Q 键
+                    if not getattr(event.widget, "_is_alert_detail", False):
+                        return False
+            except Exception:
+                pass
+
+        if not hasattr(self, 'active_alerts'):
+            self.active_alerts = []
+
+        # 2. 清理已销毁的窗口，获取有效窗口列表
+        active_wins = []
+        for win in list(self.active_alerts):
+            try:
+                if win and win.winfo_exists():
+                    active_wins.append(win)
+            except Exception:
+                pass
+        self.active_alerts = active_wins
+
+        count = 0
+        for win in active_wins:
+            try:
+                # 隐藏或最小化窗口唤醒恢复
+                if win.state() == "iconic" or not win.winfo_ismapped():
+                    win.deiconify()
+
+                # 尺寸健康自愈：避免被异常压扁至过小（保持坐标不变）
+                w = win.winfo_width()
+                h = win.winfo_height()
+                if w < 100 or h < 50:
+                    x = win.winfo_x()
+                    y = win.winfo_y()
+                    win.geometry(f"400x180+{x}+{y}")
+
+                # 严格不用置顶：保证最终不常驻 topmost
+                win.attributes("-topmost", False)
+
+                # 提升至最前（短暂提升并立即释放，确保穿透第三方窗口）
+                win.lift()
+                self._raise_alert_window(win)
+                count += 1
+            except Exception as e:
+                logger.debug(f"Bring alert window to front error: {e}")
+
+        if count > 0:
+            msg = f"🔔 共 {count} 个报警窗口已拉到最前显示 (Q键)"
+            if hasattr(self, 'toast_message'):
+                self.toast_message(msg)
+            elif 'toast_message' in globals():
+                toast_message(self, msg)
+        return count
+
+    def _on_global_key_q(self, event=None):
+        """【全局 Q 键统一调度】
+        优先将报警窗口统一最前显示；无存活报警窗口时放行给概念前10小窗口
+        """
+        if event and getattr(event, "widget", None):
+            try:
+                cls_name = getattr(event.widget, "winfo_class", lambda: "")()
+                if cls_name in ("Entry", "TEntry", "Text", "Combobox", "TCombobox"):
+                    if not getattr(event.widget, "_is_alert_detail", False):
+                        return
+            except Exception:
+                pass
+
+        # 1. 优先检查存活报警窗口
+        alive_alerts = [w for w in getattr(self, 'active_alerts', []) if w and w.winfo_exists()]
+        if alive_alerts:
+            self.bring_all_alerts_to_front(event)
+            return
+
+        # 2. 若无报警窗口，则放行给概念前10重排/唤醒
+        if getattr(self, "_pg_top10_window_simple", None):
+            if hasattr(self, "rearrange_top10_windows_group"):
+                self.rearrange_top10_windows_group()
+
     def _close_alert(self, win, is_manual=False, batch_close=False):
         # 如果是自动关闭且窗口处于放大状态，则忽略关闭请求
         if not is_manual and getattr(win, '_is_enlarged', False):
@@ -15321,18 +15416,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         def _fetch_task():
             try:
-                cat_info = "获取中..."
-                # 🛡️ 尽早锁定以减少竞争时间
+                cat_info = "暂无详细信息"
                 with self._df_lock:
-                    if hasattr(self, 'df_all') and code in self.df_all.index:
-                        cat_info = self.df_all.at[code, 'category']
-                    else:
-                        cat_info = "暂无详细信息"
+                    if hasattr(self, 'df_all') and self.df_all is not None and code in self.df_all.index:
+                        c_val = self.df_all.at[code, 'category']
+                        if pd.notna(c_val) and c_val:
+                            cat_info = str(c_val)
 
                 # 判定窗口是否依然存活，通过绑定的 after 安全更新 UI
                 self._schedule_after(0, _update_ui, cat_info, bind_widget=win)
             except Exception as e:
-                logger.error(f"Async detail fetch error for {code}: {e}")
+                logger.debug(f"Async detail fetch error for {code}: {e}")
 
         def _update_ui(info):
             if not win.winfo_exists(): return
@@ -15346,11 +15440,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 # 更新标识符
                 if hasattr(win, 'is_high_priority') and win.is_high_priority:
                      win.configure(highlightbackground=getattr(win, '_alert_title_bg', '#FFD700'), highlightthickness=2)
-            except:
+            except Exception:
                 pass
 
-        # 启动后台线程执行耗时的 DF 查询
-        threading.Thread(target=_fetch_task, daemon=True).start()
+        # 优先使用内部线程池投递，杜绝频繁创建新线程引发资源抖动
+        if hasattr(self, 'executor') and self.executor:
+            try:
+                self.executor.submit(_fetch_task)
+            except Exception:
+                threading.Thread(target=_fetch_task, daemon=True).start()
+        else:
+            threading.Thread(target=_fetch_task, daemon=True).start()
     
     def _create_single_alert_popup(self, code, name, msg):
         """实际创建单个弹窗（从队列调用）"""
@@ -15529,11 +15629,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             # self.code_to_alert_win[code] = win # 已移至上方
             self._schedule_after(10, self._update_voice_active_codes)
             
-            # 🚦 [REMOVE SYNC LOCK] 不再在主线程同步拿锁获取 category，统一交由异步 fetch 处理
-            category_content = "获取中..."
-            # 开启异步获取，秒出窗口
-            self._async_update_alert_details(code, win)
-            
             # 自动关闭逻辑判断 (是否有语音)
             has_voice = False
             try:
@@ -15687,14 +15782,35 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             msg_label.pack(fill="x", pady=2)
             win.msg_label = msg_label
             
+            # 优先从内存快速提取板块详情，避免盲目起线程与竞争锁
+            initial_info = None
+            if hasattr(self, 'df_all') and self.df_all is not None and code in self.df_all.index:
+                try:
+                    c_val = self.df_all.at[code, 'category']
+                    if pd.notna(c_val) and c_val:
+                        initial_info = str(c_val)
+                except Exception:
+                    pass
+
             text_box = tk.Text(frame, height=4, font=("Arial", 10), bg="#f5f5f5", relief="flat")
             text_box.pack(fill="both", expand=True, pady=5)
-            text_box.insert("1.0", "⌛ 加载详情中...")
+            text_box._is_alert_detail = True
+            if initial_info:
+                text_box.insert("1.0", initial_info)
+            else:
+                text_box.insert("1.0", "⌛ 加载详情中...")
+                # 仅在内存无详情时才启动异步加载
+                self._async_update_alert_details(code, win)
             text_box.config(state="disabled")
             win.text_box = text_box # 挂载供异步更新
-            
-            # 🚀 启动异步详情加载 (回归方案的关键一步)
-            self._async_update_alert_details(code, win)
+
+            # 🪟 [NEW] 报警窗口全组件绑定 Q 键统一最前显示 (跟概念前10一致，不用置顶，不用重排)
+            for widget in (win, frame, title_bar, title_label, btn_frame, text_box):
+                try:
+                    widget.bind("<Key-q>", self.bring_all_alerts_to_front)
+                    widget.bind("<Key-Q>", self.bring_all_alerts_to_front)
+                except Exception:
+                    pass
             
             # [REMOVED] 不在创建时震动，仅在 Voice 回调中震动
             

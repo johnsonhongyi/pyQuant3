@@ -666,6 +666,153 @@ class SBCGlobalFlashController(QObject):
         return alpha, line_w
 
 
+class SBCRearrangeRisingFlashController(QObject):
+    """
+    【⚡ 重排上涨窗口轮转红色慢闪引擎 (极限性能模式 + 0资源空转)】
+    严格遵循操盘手指示：
+    1. 按 Q 重排时，自动筛选所有符合上涨条件的存活窗口 (现价 > 昨收 或 现价 > 今开)；
+    2. 轮流轮转红色慢闪，每个窗口呼吸慢闪周期为 2.0 秒；
+    3. 全局依次轮流闪烁，整套序列闪 3 轮，闪烁完毕后全局心跳彻底停机；
+    4. 采用单定时器集中驱动 (100ms 一跳)，仅重绘激活窗口，杜绝全屏并发卡顿与资源浪费。
+    """
+    _instance: Optional["SBCRearrangeRisingFlashController"] = None
+
+    CYCLE_DURATION: float = 2.0  # 单个窗口单次慢闪周期 2.0 秒
+    MAX_ROUNDS: int = 3          # 轮转 3 次
+
+    def __init__(self):
+        super().__init__()
+        self._rising_windows: List[Any] = []
+        self._current_idx: int = 0
+        self._round_count: int = 0
+        self._current_start_time: float = 0.0
+        self._active_window: Optional[Any] = None
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(100)  # 100ms 一跳 (10fps)，极其平滑且 CPU 开销几乎为 0
+        self._timer.timeout.connect(self._on_tick)
+
+    @classmethod
+    def get_instance(cls) -> "SBCRearrangeRisingFlashController":
+        if cls._instance is None:
+            cls._instance = SBCRearrangeRisingFlashController()
+        return cls._instance
+
+    def trigger_rearrange_flash(self, active_dialogs: List[Any]):
+        """在重排完成后触发上涨窗口轮转慢闪"""
+        self.stop_flash()
+        if not active_dialogs:
+            return
+
+        rising = []
+        for w in active_dialogs:
+            try:
+                from PyQt6.sip import isdeleted
+                if isdeleted(w) or not w.isVisible():
+                    continue
+                cur_p = getattr(w, "_cur_p", 0.0)
+                last_c = getattr(w, "_cur_last_close", 0.0)
+                op = getattr(w, "_cur_op", 0.0)
+                if cur_p <= 0.001 and hasattr(w, "canvas") and w.canvas:
+                    last_c = getattr(w.canvas, "last_close", 0.0)
+                    if hasattr(w.canvas, "df_intraday") and not w.canvas.df_intraday.empty:
+                        cur_p = float(w.canvas.df_intraday.iloc[-1].get("close", 0.0))
+
+                # 符合上涨规则 (红盘上涨，即现价 > 昨收，或者现价 > 开盘价)
+                if (last_c > 0.001 and cur_p > last_c) or (op > 0.001 and cur_p > op):
+                    rising.append(w)
+            except Exception:
+                pass
+
+        if not rising:
+            return
+
+        self._rising_windows = rising
+        self._current_idx = 0
+        self._round_count = 0
+        self._start_next_window()
+
+    def _start_next_window(self):
+        if self._round_count >= self.MAX_ROUNDS:
+            self.stop_flash()
+            return
+        if self._current_idx >= len(self._rising_windows):
+            self._current_idx = 0
+            self._round_count += 1
+            if self._round_count >= self.MAX_ROUNDS:
+                self.stop_flash()
+                return
+
+        # 停用上一个
+        if self._active_window:
+            self._clear_window_flash(self._active_window)
+
+        target_w = self._rising_windows[self._current_idx]
+        try:
+            from PyQt6.sip import isdeleted
+            if isdeleted(target_w) or not target_w.isVisible():
+                self._current_idx += 1
+                self._start_next_window()
+                return
+        except Exception:
+            self._current_idx += 1
+            self._start_next_window()
+            return
+
+        self._active_window = target_w
+        self._current_start_time = time.time()
+        if hasattr(target_w, "canvas") and target_w.canvas:
+            target_w.canvas._is_rearrange_flashing = True
+
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _on_tick(self):
+        if not self._active_window:
+            self.stop_flash()
+            return
+
+        now_t = time.time()
+        elapsed = now_t - self._current_start_time
+        if elapsed >= self.CYCLE_DURATION:
+            # 当前窗口周期结束，推进到下一个窗口
+            self._clear_window_flash(self._active_window)
+            self._current_idx += 1
+            self._start_next_window()
+            return
+
+        # 🌟 2.0 秒单峰平滑呼吸正弦波 (0 -> 1 -> 0)
+        phase = elapsed / self.CYCLE_DURATION
+        pulse = math.sin(phase * math.pi)
+        alpha = int(30 + 210 * pulse)
+
+        if hasattr(self._active_window, "canvas") and self._active_window.canvas:
+            c = self._active_window.canvas
+            c._rearrange_flash_alpha = alpha
+            c.update()
+
+    def _clear_window_flash(self, w: Any):
+        try:
+            if hasattr(w, "canvas") and w.canvas:
+                w.canvas._is_rearrange_flashing = False
+                w.canvas._rearrange_flash_alpha = 0
+                w.canvas.update()
+        except Exception:
+            pass
+
+    def stop_flash(self):
+        if self._timer.isActive():
+            self._timer.stop()
+        if self._active_window:
+            self._clear_window_flash(self._active_window)
+            self._active_window = None
+        for w in self._rising_windows:
+            self._clear_window_flash(w)
+        self._rising_windows.clear()
+        self._current_idx = 0
+        self._round_count = 0
+
+
 class SBCChartCanvas(QWidget):
     """
     SBC 多功能走势图画布控件 (支持 1日/2日/3日分时走势图 以及 5分/30分/60分/日K 线的 GG 通道图)
@@ -2850,6 +2997,17 @@ class SBCChartCanvas(QWidget):
                     painter.drawRoundedRect(tip_x, int(mt + 4), tip_w, 20, 3, 3)
                     painter.setPen(QPen(QColor("#00E5FF")))
                     painter.drawText(tip_x + 8, int(mt + 18), zoom_tip)
+
+            # 13. 🌟 按 Q 重排时的上涨窗口轮转红色慢闪边框 (2秒一次，闪3次，极限性能模式)
+            if getattr(self, "_is_rearrange_flashing", False):
+                alpha = getattr(self, "_rearrange_flash_alpha", 0)
+                if alpha > 0:
+                    painter.save()
+                    pen = QPen(QColor(255, 23, 68, alpha), 3.0)
+                    painter.setPen(pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawRoundedRect(2, 2, self.width() - 4, self.height() - 4, 3, 3)
+                    painter.restore()
         finally:
             painter.end()
 
@@ -6216,8 +6374,17 @@ class SBCScrollableToolbar(QScrollArea):
             h_bar = self.horizontalScrollBar()
             # 鼠标滚轮上下滚动无条件映射为横向平滑左右滚动 (手感顺滑灵敏)
             step = int(delta * 0.8)
-            h_bar.setValue(h_bar.value() - step)
+            new_val = max(0, h_bar.value() - step)
+            h_bar.setValue(new_val)
             event.accept()
+
+            # 🌟 [操盘手强需求] Alt + 滚轮联动所有打开的 SBC 窗口菜单栏，保持一致显示
+            if is_alt_modifier_active(event):
+                cur_val = h_bar.value()
+                try:
+                    sync_all_open_sbc_toolbar_scroll(cur_val, trigger_scroll=self)
+                except Exception:
+                    pass
         else:
             super().wheelEvent(event)
 
@@ -6307,6 +6474,7 @@ class SBCIntradayChartDialog(QWidget):
         self.tb_container = QWidget()
         self.tb_container.setObjectName("tb_container")
         self.tb_container.setStyleSheet("QWidget#tb_container { background: transparent; }")
+        self.tb_container.wheelEvent = self.tb_scroll.wheelEvent
         tb_layout = QHBoxLayout(self.tb_container)
         tb_layout.setContentsMargins(1, 0, 1, 0)
         tb_layout.setSpacing(2)
@@ -6315,6 +6483,7 @@ class SBCIntradayChartDialog(QWidget):
         self.lbl_title.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_title.setStyleSheet("font-size: 9pt; font-weight: bold; padding-right: 4px;")
         self.lbl_title.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self.lbl_title.wheelEvent = self.tb_scroll.wheelEvent
 
         # 周期切换按钮组: [1日] [2日] [3日] [5日] [10日] | [5分K] [30分K] [60分K] [日K] [周K] [月K]
         self._current_period_mode = "1m"
@@ -9572,6 +9741,10 @@ class SBCIntradayChartDialog(QWidget):
            - 其余上涨情况显示红色 (#ff4444)，下跌显示绿色 (#00e676)，平盘白色 (#ffffff)；
         4. 保证在小窗口下紧凑不换行，不挤压右侧周期按钮。
         """
+        self._cur_op = float(op or 0.0)
+        self._cur_p = float(cur_p or 0.0)
+        self._cur_last_close = float(last_close or 0.0)
+
         if not hasattr(self, "lbl_title") or not self.lbl_title:
             return
         code_clean = str(self.code).zfill(6)
@@ -9589,6 +9762,7 @@ class SBCIntradayChartDialog(QWidget):
             op_color = "#e2e8f0"
 
         # 现价/收盘价颜色规则 (大于昨收且大于开盘是大红，低于昨收且低于开盘是深绿)
+        chg_pct = ((cur_p - last_close) / last_close * 100.0) if last_close > 0.001 else 0.0
         if last_close > 0.001 and op > 0.001 and cur_p > 0.001:
             if cur_p > last_close and cur_p > op:
                 p_color = "#ff1744"   # 极强: 大红色
@@ -9612,11 +9786,42 @@ class SBCIntradayChartDialog(QWidget):
             p_color = "#e2e8f0"
             p_weight = "normal"
 
+        # 股票代码与证券名称颜色规则 (跟开盘价与现价逻辑完全一致: 上涨显示金色，大涨显示大红色，下跌显示绿色，深跌显示深绿)
+        if last_close > 0.001 and cur_p > 0.001:
+            if (cur_p > last_close and cur_p > op and chg_pct >= 2.0) or chg_pct >= 3.0:
+                name_color = "#ff1744"   # 大涨: 大红色
+                name_weight = "bold"
+            elif cur_p > last_close:
+                name_color = "#ffd700"   # 上涨: 金色
+                name_weight = "bold"
+            elif cur_p < last_close and cur_p < op:
+                name_color = "#00b050"   # 深跌破位: 深绿色
+                name_weight = "bold"
+            elif cur_p < last_close:
+                name_color = "#00e676"   # 下跌: 绿色
+                name_weight = "normal"
+            else:
+                name_color = "#ffffff"   # 平盘: 白色
+                name_weight = "normal"
+        elif cur_p > 0.001 and op > 0.001:
+            if cur_p > op:
+                name_color = "#ffd700"
+                name_weight = "bold"
+            elif cur_p < op:
+                name_color = "#00e676"
+                name_weight = "normal"
+            else:
+                name_color = "#ffffff"
+                name_weight = "normal"
+        else:
+            name_color = "#38bdf8"
+            name_weight = "bold"
+
         op_str = f"{op:.2f}" if op > 0.001 else "--"
         p_str = f"{cur_p:.2f}" if cur_p > 0.001 else "--"
 
         rich_text = (
-            f"<span style='color: #38bdf8;'>📊 {code_clean} {st_name}</span> "
+            f"<span style='color: {name_color}; font-weight: {name_weight};'>📊 {code_clean} {st_name}</span> "
             f"<span style='color: {op_color}; font-weight: bold;'>开:{op_str}</span> "
             f"<span style='color: {p_color}; font-weight: {p_weight};'>现:{p_str}</span>"
         )
@@ -10742,6 +10947,26 @@ def sync_all_open_sbc_info_hud(enabled: bool, trigger_dlg: Optional[SBCIntradayC
         except Exception:
             pass
     _persist_all_sbc_settings()
+    return len(active_dialogs)
+
+
+def sync_all_open_sbc_toolbar_scroll(scroll_val: int, trigger_scroll: Optional[SBCScrollableToolbar] = None) -> int:
+    """【🖱️ 全局联动同步所有已打开 SBC 窗口的菜单栏水平滚动位置 (Alt+滚轮)】
+    当操盘手按住 Alt 在任意走势图菜单栏滚动滚轮时，所有存活窗口的顶部菜单栏瞬间整齐划一对齐一致。
+    """
+    active_dialogs = get_all_active_sbc_dialogs()
+    for w in active_dialogs:
+        try:
+            tb = getattr(w, "tb_scroll", None)
+            if tb and tb is not trigger_scroll:
+                h_bar = tb.horizontalScrollBar()
+                if h_bar:
+                    if scroll_val <= 0:
+                        h_bar.setValue(0)
+                    else:
+                        h_bar.setValue(scroll_val)
+        except Exception:
+            pass
     return len(active_dialogs)
 
 
@@ -12492,6 +12717,14 @@ def rearrange_all_sbc_windows(parent_win=None, balance_across_screens: bool = Fa
         logger.debug(f"重排后持久化坐标异常: {e}")
 
     logger.info(f"🪟 [SBC窗口重排] 跨进程共 {len(active_proxies)} 个窗口已在 {len(screen_map)} 个屏幕平铺完成")
+
+    # 8. 🌟 按 Q 重排时上涨窗口轮转红色慢闪 (2秒一次，闪3次，极限性能模式，0资源开销)
+    try:
+        dialogs_to_flash = [pxy.dlg for pxy in active_proxies if pxy.dlg is not None]
+        if dialogs_to_flash:
+            SBCRearrangeRisingFlashController.get_instance().trigger_rearrange_flash(dialogs_to_flash)
+    except Exception as e_fl:
+        logger.debug(f"触发重排上涨慢闪异常: {e_fl}")
 
 
 

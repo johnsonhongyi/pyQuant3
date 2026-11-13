@@ -2674,12 +2674,21 @@ class StockLiveStrategy:
                     finally:
                         selector.df_all_realtime = None
                     if not cand_df.empty:
-                         if 'code' in cand_df.columns and cand_df.index.name != 'code':
-                             # 使用 copy 避免 SettingWithCopyWarning, 因为缓存的 df 是独立对象，但保守复制一次也可以，或者直接利用它
-                             global_cand_df = cand_df.copy()
-                             global_cand_df.set_index('code', drop=False, inplace=True)
-                         else:
-                             global_cand_df = cand_df
+                        # 🚀 [PERF & MEMORY OPTIMIZATION] 仅截取受监控股票子集，避免全量 5000+ 宽表持续占用上 GB 内存
+                        cand_codes = {str(k).split('_')[0].zfill(6) for k in (target_codes or [])}
+                        if 'code' in cand_df.columns:
+                            c_col = cand_df['code'].astype(str).str.zfill(6)
+                            sub_cand = cand_df[c_col.isin(cand_codes)]
+                            if not sub_cand.empty:
+                                global_cand_df = sub_cand.copy()
+                                if global_cand_df.index.name != 'code':
+                                    global_cand_df.set_index('code', drop=False, inplace=True)
+                        else:
+                            matched = cand_df.index.intersection(cand_codes)
+                            if not matched.empty:
+                                global_cand_df = cand_df.loc[matched].copy()
+                                if 'code' in global_cand_df.columns and global_cand_df.index.name != 'code':
+                                    global_cand_df.set_index('code', drop=False, inplace=True)
                 except Exception as e:
                     logger.error(f"提取全局缓存选股数据失败: {e}")
 
