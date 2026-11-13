@@ -3629,7 +3629,7 @@ def fetch_and_process(
                     time.sleep(1)
                 continue
 
-            elif START_INIT > 0 and not cct.get_work_time():
+            elif (loop_counter > 1 or START_INIT > 0) and not cct.get_work_time():
                 for _ in range(5):
                     if not flag.value or get_status(status_callback) != last_status:
                         break
@@ -4022,9 +4022,11 @@ def fetch_and_process(
             # 全天使用配置休眠间隔，早盘不再加速；保留每秒中断检查。
             sleep_step = 1
             # print(f'loop_sleep_time: {loop_sleep_time} sleep_step:{sleep_step} looptime: {loop_sleep_time / sleep_step}')
+            was_work_time = cct.get_work_time()
             stop_conditions = [
                 lambda: not flag.value,
-                lambda: not cct.get_work_time(),
+                lambda: was_work_time and not cct.get_work_time(),  # 盘中突然进入休市时边沿唤醒
+                lambda: not was_work_time and cct.get_work_time(),  # 休市刚好到达开盘时边沿唤醒
                 lambda: get_status(status_callback) != last_status,
                 lambda: g_values.getkey("resample") and g_values.getkey("resample") != resample_ui,
                 lambda: g_values.getkey("market") and g_values.getkey("market") != market,
@@ -4034,7 +4036,7 @@ def fetch_and_process(
             # 周期性心跳日志 - 每 10 秒输出一次状态
             heartbeat_interval = 10  # 秒
             sleep_elapsed = 0
-            START_INIT = 0 if (init_done or init_attempted_today) else 1
+            START_INIT = 1
 
             if logger.level <= LoggerFactory.INFO:
                 logger.debug(f'sort_cols : {sort_cols[:3]} sort_keys : {sort_keys[:3]}  st_key_sort : {st_key_sort[:3]}')
@@ -4058,9 +4060,14 @@ def fetch_and_process(
                 break   
 
             for _ in range(int(loop_sleep_time / sleep_step)):
-                # ⭐ [Cut 4] 防止在长时间 sleep 中错过 init 窗口
+                # ⭐ [Cut 4] 防止在长时间 sleep 中错过 init 窗口 (仅在当天尚未初始化且未尝试过时唤醒)
                 _now = cct.get_now_time_int()
-                if cct.get_trade_date_status() and cct.start_init_tdx_time <= _now <= 900:
+                if (
+                    cct.get_trade_date_status()
+                    and cct.start_init_tdx_time <= _now <= 900
+                    and not init_done
+                    and not init_attempted_today
+                ):
                     logger.debug(f"[SLEEP BREAK] 命中 init 窗口 now={_now}")
                     break
 

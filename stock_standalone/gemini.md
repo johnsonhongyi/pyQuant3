@@ -7,6 +7,27 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-13 09:05 【彻底修复盘前初始化后休市拦截失效导致疯狂执行initdx与0秒休眠刷屏死循环Bug】(`data_utils.py`, `tests/test_premarket_loop_and_sleep_break.py`)
+- [x] **【彻底破案：为什么盘前初始化后会疯狂刷屏、每4秒全量拉取5598只股票并输出 initdx Big:185679 V:1.0？】**：
+  - **用户业务与现场反馈**：“08:50~08:51 开盘前初始化,为何疯狂的刷屏并执行initdx Big:185679 V:1.0，这是哪里的bug？确认修复,之前没有这个问题,是昨天修复bug导致的”；
+  - **确诊根因 1（commit c5ede726 篡改 START_INIT 破坏非工作时间休市拦截）**：
+    - 在 11 月 11 日的提交中，`data_utils.py` 第 4037 行被改动为 `START_INIT = 0 if (init_done or init_attempted_today) else 1`；
+    - 当天盘前初始化一旦完成，`init_done == True` 使得 `START_INIT` 被强制置为 `0`；
+    - 回到循环头部第 3632 行：`elif START_INIT > 0 and not cct.get_work_time():` 因 `START_INIT == 0` 条件不满足，**非工作时间（休市）拦截直接被穿透**，漏入 `else:` 盘中工作分支，触发 `tdd.getSinaAlldf` 拉取全市场 5598 只股票（打印 `initdx Big:185679 V:1.0`）并耗时 4 秒进行形态全量计算；
+  - **确诊根因 2（休眠循环 [Cut 4] 唤醒哨兵缺少守卫致 180 秒休眠退化为 0 秒）**：
+    - 在第 4063 行的分段休眠中，`if cct.get_trade_date_status() and cct.start_init_tdx_time <= _now <= 900: break` 缺少 `not init_done and not init_attempted_today` 守卫；
+    - 即便盘前初始化早已完成，只要时间在 08:45 ~ 09:00 之间，休眠循环在第 1 秒就无脑 `break` 唤醒；
+    - 同时第 4027 行 `stop_conditions` 裸调 `lambda: not cct.get_work_time()`，在非交易时间进入休眠时瞬间命中 `break`，导致原本 180 秒休眠变成 **0 秒**；
+  - **死循环海啸形成**：0 秒休眠 -> 穿透休市拦截 -> 拉取 5598 只股票算 4 秒 (initdx Big) -> 再次 0 秒休眠 -> 再次穿透拉取，在 08:50 ~ 08:51 形成每 4 秒一轮的狂飙死循环；
+- [x] **【全链路修复与架构加固】**：
+  - **非工作时间严格拦截守卫 (`data_utils.py:3632`)**：重构为 `elif (loop_counter > 1 or START_INIT > 0) and not cct.get_work_time():`，首轮首刷放行保障 UI 显示，第二轮开始非工作时间坚决休眠节流，绝不漏入工作流；
+  - **恢复休眠前 `START_INIT = 1` 稳定语义 (`data_utils.py:4038`)**：与历史设计完美对齐，保障依赖 `START_INIT > 0` 的下游逻辑 100% 正常；
+  - **[Cut 4] 唤醒哨兵严密守卫 (`data_utils.py:4063`)**：追加 `and not init_done and not init_attempted_today`，仅在当天未初始化时才提前唤醒，已初始化完成绝不提前中断休眠；
+  - **休眠停止条件边沿触发 (`data_utils.py:4027`)**：将裸 `not cct.get_work_time()` 升级为 `(was_work_time and not cct.get_work_time())` 或 `(not was_work_time and cct.get_work_time())` 状态跳变边沿触发，彻底消除非工作时间休眠被瞬间秒杀；
+- [x] **【自动化测试全绿通过】**：
+  - 新增 `tests/test_premarket_loop_and_sleep_break.py` 覆盖初始化完成防误唤醒、未初始化正常唤醒、休眠边沿触发与非交易时段拦截等 4 项核心测试，100% 全部 PASS。
+
+
 ## 2026-11-12 15:58 【彻底根除加载窗口位置后概念前10窗口全部锁死卡住(DWM Ghost与最小化坐标死锁)、ATS 23.8GB核弹级内存泄露与磁盘154.9MB/s狂飙全链路闭环】(`instock_MonitorTK.py`, `gui_utils.py`, `tk_gui_modules/window_mixin.py`, `ats/fusion/hot_pool.py`, `ats/ui/fusion_ladder_dialog.py`, `ats/fusion/shadow_writer.py`, `ats/fusion/launch_alerts.py`, `signal_dashboard_panel.py`, `tests/test_top10_ghost_window_and_ats_memory_leak_fix.py`)
 - [x] **【彻底破案：为什么“加载窗口位置”后所有概念前10窗口锁死卡住20分钟无法点击，但 Alt+R 可以激活正常操作？】**：
   - **现场 WinStation/HWND 物理取证实锤**：真实 Tk 窗口物理 Rect 全部处于 `(-16000, -16000) - (-15843, -15975)`，系统状态恒为 `IsIconic(hwnd) == True`（Windows 最小化系统保留保留坐标）；
