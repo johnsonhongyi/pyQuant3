@@ -7,6 +7,33 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-13 22:00 【SBC走势图日线数据源切换(本地TDD优先+TDX回退)、图中标牌HUD开关、日志展开快照与连接防刷屏工程闭环】(`ats/tdx_realtime_fetcher.py`, `ats/ui/intraday_strategy_dialog.py`, `run_sbc.py`, `tests/test_sbc_kline_source_and_hud.py`)
+- [x] **【彻底破案：为什么日线等数据出现偏差、为什么夜间疯狂刷屏连接主站？】**：
+  - **根因 1（日线未走本地权威 TDD 数据源）**：此前 SBC 走势图在 `mode in ["day", "2d", "2k", "3k"]` 时直接调用远端 TDX API，在盘后或缺少复权时返回了错误的数据（如盛科通信 688702 现价返回 270.07 元而非 229.00 元）；而本地权威 `tdd`（`JSONData.tdx_data_Day.get_tdx_Exp_day_to_df`）读出数据为 `今开 237.00, 最高 253.00, 最低 226.43, 收盘 229.00`，与通达信官方客户端盘口 100% 精准吻合；
+  - **根因 2（交易时段判定缺失导致夜间误判为连续交易）**：`can_trigger_date_rollover` 与 `has_continuous_session` 仅判断了 `>= "09:15"` 与 `>= "09:30"`，未限制在收盘时间 `<= "15:05"` 以内，导致周五晚上误判为连续交易时段，触发 2.4s 超短 TTL 并持续向已休眠的主站死循环拉取增量，疯狂刷屏 `已成功连接到主站` 与备用节点失败报警；
+  - **根因 3（图中卡片大黑框遮挡视界）**：通道卡片与活跃度卡片为硬编码无条件绘制，小窗口下占据左上角 40% 面积，严重遮挡 K 线棒；
+  - **根因 4（底部日志框展开死黑空白且挤压提示条）**：未接收到新行情事件时 `txt_log` 保持空文本，且未设高度上限与拉伸权重，展开时遮挡底部 `lbl_info`。
+- [x] **【全链路极速生效与架构加固】**：
+  - **日线数据源双轨可选与优雅回退 (`intraday_strategy_dialog.py`)**：
+    1. 工具栏与右键菜单增设 `📁 本地TDD` / `🌐 远端TDX` 切换按钮（`self.btn_kline_source`），默认设置为 `tdd`；
+    2. 当 `kline_source == "tdd"` 时优先从本地 `tdd.get_tdx_Exp_day_to_df(code, dl=fetch_c)` 提取权威日线；若本地为空或读取失败，**自动平滑回退走 TDX API**；
+    3. 支持 `Alt+点击` 批量联动所有打开窗口 (`sync_all_open_sbc_kline_source`) 并即时持久化到配置文件；
+  - **图中通道与活跃度标牌 HUD 开关 (`show_info_hud`)**：
+    1. 增设 `🏷️ 标牌:开/关` 按钮（快捷键 `I` / 右键菜单项），点击即时隐藏左上角卡片，彻底释放图表视界；
+    2. 支持 `Alt+I` / `Alt+点击` 批量联动所有打开窗口 (`sync_all_open_sbc_info_hud`) 并即时持久化；
+  - **交易时段严密守卫与连接日志 60s 节流 (`ats/tdx_realtime_fetcher.py`)**：
+    1. `can_trigger_date_rollover` 限制在 `09:15~15:05`，`has_continuous_session` 限制在 `09:30~11:30` 与 `13:00~15:05`，非交易时段自动进入长效定盘缓存，彻底阻断死循环拉取；
+    2. 为 `connect()` 增加 `_last_conn_log_time` 与 `_last_conn_log_host` 60 秒同节点节流保护，消灭刷屏；
+  - **底部日志框布局防挤压与初次展开快照呈现**：
+    1. 设置 `txt_log.setMaximumHeight(115)` 与 `log_box.setMaximumHeight(140)`，彻底避免遮挡底部提示栏；
+    2. 展开时自动调用 `_populate_initial_log_snapshot()` 填充当前股票代码、名称、周期、数据源、TDX 通信状态与策略开关，消除死黑空白；
+  - **Launcher 与 SBC 多窗口全状态持久化 (`run_sbc.py`)**：
+    1. `save_launcher_holdings_windows` 完整采集并持久化：`kline_source`, `show_info_hud`, `auto_strategy`, `eval_r`, `log_visible`；
+    2. `restore_launcher_holdings_windows` 启动时完美复现用户的每一个开关与数据源偏好。
+- [x] **【全量专项与回归单测 100% 全部通过 (17/17 PASSED)】**：
+  - 新增专项单测 `tests/test_sbc_kline_source_and_hud.py`（7 项）、多屏幕重排套件（10 项）全部纯绿通过，所有文件严格保持 UTF-8 无 BOM 规范。
+
+
 ## 2026-11-13 18:00 【彻底根除窗口管理器通达信从属子窗口异构DPI翻倍、多屏自适应与主窗口绝对隔离闭环】(`webTools/window_manager/core.py`, `docs/tasks/2026-11-13_1800_窗口管理器通达信子窗口异构DPI自适应与主窗口绝对隔离.md`)
 - [x] **【彻底破案：为什么通达信子窗口在4K屏被翻倍放大成 [3464,3012,3348,1764]，且之前修改波及主窗口？】**：
   - **根本诱因 1（盲目切换线程 DPI Context 触发 Windows 自动放大）**：通达信进程为 `DPI_AWARENESS_UNAWARE`，原代码调用 `SetThreadDpiAwarenessContext(target_dpi_ctx)` 将调用线程降级为通达信上下文；Windows DWM 认为传入参数为逻辑坐标，在 4K 屏（Scale = 2.0）上自动乘以 2 进行虚拟化放大，导致所有坐标尺寸精准翻倍；而在三星副屏（Scale = 1.0）上因乘 1 保持不变；

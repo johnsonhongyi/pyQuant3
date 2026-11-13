@@ -596,13 +596,15 @@ class TDXGlobalCachePool:
 
     @classmethod
     def can_trigger_date_rollover(cls, today_str: Optional[str] = None) -> bool:
-        """Quotes and auction observations become active at 09:15."""
-        return cls.is_trading_day(today_str) and datetime.now().strftime("%H:%M") >= "09:15"
+        """Quotes and auction observations become active at 09:15 to 15:05 on trading days."""
+        hm = datetime.now().strftime("%H:%M")
+        return cls.is_trading_day(today_str) and ("09:15" <= hm <= "15:05")
 
     @classmethod
     def has_continuous_session(cls, today_str: Optional[str] = None) -> bool:
-        """Minute history rolls independently of the 09:15 auction quote stream."""
-        return cls.is_trading_day(today_str) and datetime.now().strftime("%H:%M") >= "09:30"
+        """Continuous trading sessions: 09:30~11:30 and 13:00~15:05 on trading days."""
+        hm = datetime.now().strftime("%H:%M")
+        return cls.is_trading_day(today_str) and (("09:30" <= hm <= "11:30") or ("13:00" <= hm <= "15:05"))
 
     def __init__(self, startup_codes=None):
         self._mutex = threading.RLock()
@@ -2564,6 +2566,8 @@ class TDXRealtimeFetcher:
         self._global_connect_cooldown_until: float = 0.0
         self._last_server_init_warn_time: float = 0.0
         self._last_connect_fail_warn_time: float = 0.0
+        self._last_conn_log_time: float = 0.0
+        self._last_conn_log_host: Optional[Tuple[str, str, int]] = None
 
         # 🛡️ 异常节点黑名单与冷静期映射 {(ip, port): expire_timestamp} (默认冷静 15 分钟，杜绝反复在失效节点踩坑)
         self._dead_hosts_cooldown: Dict[Tuple[str, int], float] = {}
@@ -3070,7 +3074,12 @@ class TDXRealtimeFetcher:
                         self._unlisted_or_dormant_codes.clear()
                         self._no_quote_counts.clear()
                         self._no_quote_last_attempt.clear()
-                        self.add_log(f"已成功连接到主站 [{name}] ({ip}:{port}) (行情探针正常)", level="INFO")
+                        host_key = (name, ip, port)
+                        now_log_t = time.time()
+                        if host_key != getattr(self, "_last_conn_log_host", None) or (now_log_t - getattr(self, "_last_conn_log_time", 0.0) >= 60.0):
+                            self._last_conn_log_host = host_key
+                            self._last_conn_log_time = now_log_t
+                            self.add_log(f"已成功连接到主站 [{name}] ({ip}:{port}) (行情探针正常)", level="INFO")
                         return True
                     else:
                         if is_server_init:
@@ -3108,7 +3117,12 @@ class TDXRealtimeFetcher:
                             self._unlisted_or_dormant_codes.clear()
                             self._no_quote_counts.clear()
                             self._no_quote_last_attempt.clear()
-                            self.add_log(f"故障切换成功连接到备用服务器 [{f_name}] ({f_ip}:{f_port}), 延迟: {cost:.1f}ms", level="INFO")
+                            f_host_key = (f_name, f_ip, f_port)
+                            now_log_t = time.time()
+                            if f_host_key != getattr(self, "_last_conn_log_host", None) or (now_log_t - getattr(self, "_last_conn_log_time", 0.0) >= 60.0):
+                                self._last_conn_log_host = f_host_key
+                                self._last_conn_log_time = now_log_t
+                                self.add_log(f"故障切换成功连接到备用服务器 [{f_name}] ({f_ip}:{f_port}), 延迟: {cost:.1f}ms", level="INFO")
                             return True
                         else:
                             self.disconnect()

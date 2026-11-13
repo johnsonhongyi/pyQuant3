@@ -134,6 +134,67 @@ _last_save_holdings_time = 0.0
 _last_saved_content_fingerprint = ""
 _is_restoring_holdings = False
 
+
+def is_launcher_running() -> bool:
+    """判断当前进程是否作为 SBC 盯盘启动器运行"""
+    return os.environ.get("SBC_IS_HOLDINGS_LAUNCHER") == "1"
+
+
+def save_all_open_sbc_windows():
+    """【💾 代理调用全局 SBC 窗口保存】"""
+    try:
+        from ats.ui.intraday_strategy_dialog import save_all_open_sbc_windows as _save_all
+        return _save_all()
+    except Exception as e:
+        print(f"[SBC Launcher] save_all_open_sbc_windows 异常: {e}")
+
+
+def collect_active_sbc_window_states() -> List[Dict[str, Any]]:
+    """【🔍 扫描并收集当前活跃 SBC 窗口的完整状态 (坐标/周期/策略/数据源/HUD/日志)】"""
+    from PyQt6.QtWidgets import QApplication
+    from PyQt6.sip import isdeleted
+    from ats.ui.intraday_strategy_dialog import SBCIntradayChartDialog
+    active_list = []
+    app_inst = QApplication.instance()
+    is_exiting = bool(app_inst and app_inst.property("is_app_exiting"))
+
+    for w in QApplication.topLevelWidgets():
+        if isinstance(w, SBCIntradayChartDialog) and not isdeleted(w):
+            if getattr(w, '_is_closing', False):
+                continue
+            if not w.isVisible() and not getattr(w, 'is_hidden_state', False) and not is_exiting:
+                continue
+            normal_geo = getattr(w, 'normal_geometry', None)
+            geo = normal_geo if (getattr(w, 'is_hidden_state', False) and normal_geo) else (normal_geo or w.geometry())
+            c = getattr(w, 'code', None)
+            cur_period = getattr(w, '_current_period_mode', '10d')
+            if c:
+                c_clean = str(c).zfill(6)
+                if not any(item["code"] == c_clean for item in active_list):
+                    is_auto_strat = bool(getattr(w, 'btn_auto_strategy', None).isChecked() if hasattr(w, 'btn_auto_strategy') else True)
+                    is_log_vis = bool(getattr(w, 'log_box', None).isVisible() if hasattr(w, 'log_box') else False)
+                    is_eval_r = bool(getattr(w, 'auto_eval_enabled', True))
+                    eval_btn = getattr(w, 'btn_eval_r', None)
+                    if eval_btn and ("关" in eval_btn.text()):
+                        is_eval_r = False
+                    kline_src = str(getattr(w, "kline_source", "tdd"))
+                    show_hud = bool(getattr(w, "show_info_hud", True))
+                    active_list.append({
+                        "code": c_clean,
+                        "x": geo.x(),
+                        "y": geo.y(),
+                        "width": geo.width(),
+                        "height": geo.height(),
+                        "period_mode": cur_period,
+                        "auto_strategy": is_auto_strat,
+                        "eval_r": is_eval_r,
+                        "kline_source": kline_src,
+                        "show_info_hud": show_hud,
+                        "log_visible": is_log_vis,
+                    })
+    return active_list
+
+
 def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = False, create_snapshot: bool = True):
     """【💾 集中持久化保存持仓盯盘窗口】独立保存至 sbc_launcher_holdings_layout.json，支持维护最近 3 组历史快照与防清零保护"""
     global _last_save_holdings_time, _last_saved_content_fingerprint
@@ -147,34 +208,11 @@ def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = Fals
     try:
         from PyQt6.sip import isdeleted
         from datetime import datetime
-        active_list = []
         app_inst = QApplication.instance()
         is_exiting = bool(app_inst and app_inst.property("is_app_exiting"))
 
-        # 1. 优先扫描 topLevelWidgets()
-        for w in QApplication.topLevelWidgets():
-            if isinstance(w, SBCIntradayChartDialog) and not isdeleted(w):
-                # 已经被手动关闭或标记正在关闭的实例，无论何时均严禁持久化
-                if getattr(w, '_is_closing', False):
-                    continue
-                # 必须为当前可见窗口，或者处于贴边收缩隐藏状态 (is_hidden_state=True)
-                if not w.isVisible() and not getattr(w, 'is_hidden_state', False) and not is_exiting:
-                    continue
-                normal_geo = getattr(w, 'normal_geometry', None)
-                geo = normal_geo if (getattr(w, 'is_hidden_state', False) and normal_geo) else (normal_geo or w.geometry())
-                c = getattr(w, 'code', None)
-                cur_period = getattr(w, '_current_period_mode', '10d')
-                if c:
-                    c_clean = str(c).zfill(6)
-                    if not any(item["code"] == c_clean for item in active_list):
-                        active_list.append({
-                            "code": c_clean,
-                            "x": geo.x(),
-                            "y": geo.y(),
-                            "width": geo.width(),
-                            "height": geo.height(),
-                            "period_mode": cur_period,
-                        })
+        # 1. 优先调用 collect_active_sbc_window_states 收集完整窗口状态
+        active_list = collect_active_sbc_window_states()
 
         # 2. 若 topLevelWidgets 为空，回退从内存注册中心 SBCWindowMemoryManager 提取
         if not active_list:
@@ -321,16 +359,16 @@ def get_launcher_snapshots_info(screen_count: Optional[int] = None) -> Dict[int,
 
     group_data = data.get(f"screen_group_{sc}", {})
     slots_info = {}
+    hist_snaps = data.get("recent_history_snapshots", [])
     for slot in (1, 2, 3):
         snap = group_data.get(f"snapshot_{slot}")
         if not snap:
-            # 仅当当前屏幕组完全无任何槽位保存过（旧版首次迁移场景），才回退取 recent_history_snapshots
-            if not group_data:
-                hist_snaps = data.get("recent_history_snapshots", [])
-                if isinstance(hist_snaps, list) and slot <= len(hist_snaps):
-                    cand = hist_snaps[slot - 1]
-                    if isinstance(cand, dict) and (cand.get("windows") or cand.get("codes")):
-                        snap = cand
+            # 💡 【核心修复】：若当前屏幕组未显式独立保存过该槽位，平滑继承 recent_history_snapshots 对应历史快照
+            # 无论当前屏幕组是否保存过其他槽位，绝不将既有历史快照置空，彻底根除“保存槽位1导致槽位2/3被清空”的假象！
+            if isinstance(hist_snaps, list) and slot <= len(hist_snaps):
+                cand = hist_snaps[slot - 1]
+                if isinstance(cand, dict) and (cand.get("windows") or cand.get("codes")):
+                    snap = cand
 
         if isinstance(snap, dict) and (snap.get("windows") or snap.get("codes")):
             t = snap.get("time", "")
@@ -403,6 +441,15 @@ def save_launcher_holdings_snapshot(slot: int = 1, screen_count: Optional[int] =
     group_dict["screen_count"] = sc
     group_dict["updated_time"] = t_now
     group_dict[f"snapshot_{slot}"] = new_snap
+
+    # 💡 平滑保护：若该屏幕组其他槽位尚为空，但历史队列 recent_history_snapshots 存有历史快照，
+    # 自动平滑继承填充，杜绝槽位割裂与假性清空
+    raw_recent = data.get("recent_history_snapshots", [])
+    if isinstance(raw_recent, list):
+        for other_slot in (1, 2, 3):
+            if other_slot != slot and f"snapshot_{other_slot}" not in group_dict:
+                if other_slot <= len(raw_recent) and isinstance(raw_recent[other_slot - 1], dict):
+                    group_dict[f"snapshot_{other_slot}"] = raw_recent[other_slot - 1]
 
     # 3. 维护通用最近历史快照 recent_history_snapshots (带严密指纹去重，绝不重复生成孪生快照)
     recent = data.setdefault("recent_history_snapshots", [])
@@ -889,6 +936,30 @@ def restore_launcher_holdings_windows(snapshot_index: Optional[int] = None, snap
                             dlg.show()
                             gx, gy, gw, gh, prev_bottom = _calculate_safe_geometry_with_wrap(item, sg, prev_bottom)
                             dlg.setGeometry(gx, gy, gw, gh)
+                            if "auto_strategy" in item:
+                                target_auto = bool(item.get("auto_strategy"))
+                                if hasattr(dlg, 'btn_auto_strategy') and dlg.btn_auto_strategy.isChecked() != target_auto:
+                                    dlg.btn_auto_strategy.setChecked(target_auto)
+                                    if hasattr(dlg, '_toggle_auto_strategy'):
+                                        dlg._toggle_auto_strategy()
+                            if "eval_r" in item:
+                                target_eval = bool(item.get("eval_r"))
+                                eval_btn = getattr(dlg, 'btn_eval_r', None)
+                                if eval_btn and (("开" in eval_btn.text()) != target_eval):
+                                    if hasattr(dlg, '_on_eval_r_clicked'):
+                                        dlg._on_eval_r_clicked(toggle=True)
+                            if "kline_source" in item:
+                                target_src = str(item.get("kline_source", "tdd"))
+                                if hasattr(dlg, 'set_kline_source'):
+                                    dlg.set_kline_source(target_src, reload=False, save=False)
+                            if "show_info_hud" in item:
+                                target_hud = bool(item.get("show_info_hud", True))
+                                if hasattr(dlg, 'set_show_info_hud'):
+                                    dlg.set_show_info_hud(target_hud, save=False)
+                            if "log_visible" in item:
+                                target_log = bool(item.get("log_visible"))
+                                if hasattr(dlg, 'log_box'):
+                                    dlg.log_box.setVisible(target_log)
                             restored.append(dlg)
                     except Exception as exc:
                         print(f"[SBC Launcher] 恢复窗口失败 {item['code']}: {exc}")

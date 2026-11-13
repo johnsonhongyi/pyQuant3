@@ -2055,28 +2055,32 @@ class DistributionBarChart(QWidget):
                 
         self._details_restored = True
             
+        # 🚀 [PERF-P0] 脏检查 (Dirty Check)：数据未变时直接短路，杜绝无意义渲染与广播
         if len(bucket_counts) != 10:
             return
-        self.current_counts = list(bucket_counts)
-        self.plot_widget.clear()
+        new_counts = list(bucket_counts)
+        if getattr(self, "current_counts", None) == new_counts and not getattr(self, "_force_redraw", False):
+            return
+        self.current_counts = new_counts
+        self._force_redraw = False
+
         x = np.arange(10)
         y = np.array(bucket_counts)
-        
-        # 重新设置 x 轴以防 PlotWidget.clear() 误清
-        ax = self.plot_widget.getAxis('bottom')
-        ticks = [list(zip(x, self.x_labels))]
-        ax.setTicks(ticks)
-        
-        colors = []
-        for val in x:
-            if val < 5:
-                colors.append('#33cc5a')
-            else:
-                colors.append('#ff4444')
+        colors = ['#33cc5a' if val < 5 else '#ff4444' for val in x]
+        pens = [pg.mkPen(c) for c in colors]
 
-        bg = pg.BarGraphItem(x=x, height=y, width=0.6, brushes=colors, pens=[pg.mkPen(c) for c in colors])
-        self.plot_widget.addItem(bg)
-        self.plot_widget.setYRange(0, max(bucket_counts) * 1.1)
+        # 🚀 [PERF-P0] 图元对象池复用：杜绝 plot_widget.clear() 与频繁销毁重建导致的 1.6 秒冻结！
+        if getattr(self, "_bg_item", None) is None:
+            self.plot_widget.clear()
+            ax = self.plot_widget.getAxis('bottom')
+            ax.setTicks([list(zip(x, self.x_labels))])
+            self._bg_item = pg.BarGraphItem(x=x, height=y, width=0.6, brushes=colors, pens=pens)
+            self.plot_widget.addItem(self._bg_item)
+        else:
+            self._bg_item.setOpts(height=y, brushes=colors, pens=pens)
+
+        max_c = max(bucket_counts) if bucket_counts else 10
+        self.plot_widget.setYRange(0, max_c * 1.1)
 
         # 刷新统计与温度
         if stats_dict:

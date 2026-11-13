@@ -703,6 +703,7 @@ class SBCChartCanvas(QWidget):
         self.channel_info_period = ""
         self.channel_overlay_enabled = True
         self.show_gap_channels: bool = True  # 🌟 通达信同款跳空缺口通道带 (灰白半透明通道，动态阶梯回补，补回多少减少多少)
+        self.show_info_hud: bool = True      # 🏷️ 通道指标与活跃度标牌 HUD 开关 (支持快捷键 I 切换)
         from ats.ui.sbc_preferences import get_sbc_theme_mode, get_sbc_show_boll
         self.theme_mode: str = get_sbc_theme_mode()  # 🎨 3 组主题配色: pitch_dark / deep_navy / pro_charcoal
         self.show_boll: bool = get_sbc_show_boll()    # 📈 通达信标准 BOLL 布林带开关 (默认打开)
@@ -1138,6 +1139,17 @@ class SBCChartCanvas(QWidget):
             if not is_editing_text(self):
                 self.show_gap_channels = not getattr(self, 'show_gap_channels', True)
                 self.update()
+                event.accept()
+                return
+        elif key == Qt.Key.Key_I and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            from ats.ui.styles import is_editing_text
+            if not is_editing_text(self):
+                if parent_win and hasattr(parent_win, '_on_toggle_hud_clicked'):
+                    parent_win._on_toggle_hud_clicked()
+                else:
+                    self.show_info_hud = not getattr(self, 'show_info_hud', True)
+                    self._static_layer_token = None
+                    self.update()
                 event.accept()
                 return
         elif key == Qt.Key.Key_Up:
@@ -1732,6 +1744,8 @@ class SBCChartCanvas(QWidget):
         【📊 绘制走势图左侧近几日振幅活跃度 HUD 卡片 (彻底释放右侧最新走势与标尺)】
         严格排布在主图左侧内部，杜绝遮挡右侧最新 K 棒、突破点、现价浮标与 Y 轴标尺
         """
+        if not getattr(self, "show_info_hud", True):
+            return
         info = getattr(self, 'amplitude_info', None)
         if not info or not info.get("days"):
             return
@@ -2338,6 +2352,21 @@ class SBCChartCanvas(QWidget):
         act_boll.triggered.connect(_toggle_boll)
         menu.addAction(act_boll)
 
+        hud_enabled = getattr(self, 'show_info_hud', True)
+        act_hud = QAction(f"🏷️ 开关图中通道与活跃度标牌 [当前: {'开' if hud_enabled else '关'}] (I 键)", self)
+        def _toggle_hud():
+            new_h = not getattr(self, 'show_info_hud', True)
+            if is_alt_modifier_active():
+                sync_all_open_sbc_info_hud(new_h, trigger_dlg=parent_win if isinstance(parent_win, SBCIntradayChartDialog) else None)
+            else:
+                if parent_win and hasattr(parent_win, 'set_show_info_hud'):
+                    parent_win.set_show_info_hud(new_h, save=True)
+                else:
+                    self.show_info_hud = new_h
+                    self.update()
+        act_hud.triggered.connect(_toggle_hud)
+        menu.addAction(act_hud)
+
         theme_display = {
             "pitch_dark": "暗夜极黑 (OLED)",
             "deep_navy": "深海邃蓝 (Navy)",
@@ -2897,7 +2926,7 @@ class SBCChartCanvas(QWidget):
         scalar_keys = ("code", "period_mode", "_data_revision", "_zoom_start_idx", "_zoom_end_idx",
                        "_is_right_anchored", "_visible_bar_count", "selected_trade_id", "_vol_mode",
                        "open_price", "vwap", "high_price", "low_price", "target_sell_min", "target_sell_max",
-                       "channel_overlay_enabled", "auto_eval_enabled", "market_phase", "auction_price", "show_gap_channels", "theme_mode", "show_boll")
+                       "channel_overlay_enabled", "auto_eval_enabled", "market_phase", "auction_price", "show_gap_channels", "theme_mode", "show_boll", "show_info_hud")
         object_keys = ("channel_info", "multi_vwap_snapshot", "strategy_eval_result", "amplitude_info", "auction_samples")
         ratio = self.devicePixelRatioF()
         token = (self.width(), self.height(), ratio, self.font().toString(),
@@ -5032,6 +5061,9 @@ class SBCChartCanvas(QWidget):
             painter.drawText(int(margin_left + chart_w + 5), int(p_box_y + 12), f"{last_p:.2f}")
 
         # 12. 🌟 顶层绘制通道标题与三轨大小高度 HUD 卡片 (置于最顶层，彻底杜绝任何被底层图元遮挡)
+        if not getattr(self, "show_info_hud", True):
+            self._channel_box_h = 0
+            return
         p_disp = "2D" if str(self.period_mode).lower() in ("2d", "2k") else ("3D" if str(self.period_mode).lower() in ("3d", "3k") else self.period_mode.upper())
         info_header = f"📊 [{p_disp}] 通达信自动通道 (斜率:{ch_slope_deg:.1f}°)"
         if ch_up_last > 0 and ch_dn_last > 0:
@@ -6167,6 +6199,34 @@ class SBCGlobalDispatcher(QObject):
                 self._wait_or_wake(2.0, wake_event)
 
 
+class SBCScrollableToolbar(QScrollArea):
+    """【🖱️ 单行超紧凑水平滚动工具栏】小窗口下维持一行且禁止挤压变形，支持鼠标滚轮左右平滑滑动与最近选项自动居中"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWidgetResizable(True)
+        self.setFixedHeight(28)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setStyleSheet("QScrollArea { background: transparent; border: none; } QWidget#tb_container { background: transparent; }")
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta:
+            h_bar = self.horizontalScrollBar()
+            # 鼠标滚轮上下滚动无条件映射为横向平滑左右滚动 (手感顺滑灵敏)
+            step = int(delta * 0.8)
+            h_bar.setValue(h_bar.value() - step)
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def ensure_button_visible(self, btn: QWidget):
+        if not btn:
+            return
+        self.ensureWidgetVisible(btn, 30, 0)
+
+
 class SBCIntradayChartDialog(QWidget):
     """
     SBC 实盘分时走势与关键阶梯基准图 彻底独立实时观察窗口 (100% 非模态、非置顶、自由层级覆盖与多屏拉伸)
@@ -6242,16 +6302,23 @@ class SBCIntradayChartDialog(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        # 1. 顶部工具栏 (超紧凑精致微型布局 + 周期切换按钮组)
-        tb_layout = QHBoxLayout()
-        tb_layout.setContentsMargins(2, 2, 2, 2)
-        tb_layout.setSpacing(3)
+        # 1. 顶部工具栏 (单行水平滚动容器 + 防挤压自适应 + 滚轮横向滑动切换)
+        self.tb_scroll = SBCScrollableToolbar(self)
+        self.tb_container = QWidget()
+        self.tb_container.setObjectName("tb_container")
+        self.tb_container.setStyleSheet("QWidget#tb_container { background: transparent; }")
+        tb_layout = QHBoxLayout(self.tb_container)
+        tb_layout.setContentsMargins(1, 0, 1, 0)
+        tb_layout.setSpacing(2)
 
         self.lbl_title = QLabel(f"📊 {self.code} {get_cached_stock_name(self.code)}")
-        self.lbl_title.setStyleSheet("font-size: 9pt; font-weight: bold; color: #00ff88;")
+        self.lbl_title.setStyleSheet("font-size: 9pt; font-weight: bold; color: #00ff88; padding-right: 4px;")
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
 
         # 周期切换按钮组: [1日] [2日] [3日] [5日] [10日] | [5分K] [30分K] [60分K] [日K] [周K] [月K]
         self._current_period_mode = "1m"
+        self.kline_source: str = "tdd"   # "tdd" | "tdx" (日线数据源: 默认优先使用本地高精度 TDD 日线数据)
+        self.show_info_hud: bool = True  # 🏷️ 通道指标与活跃度标牌 HUD 开关 (支持快捷键 I 切换)
         try:
             overlay_saved = QSettings("pyQuant3", "IntradayWorkbench").value("sbc_channel_overlay_enabled", True)
             self._channel_overlay_enabled = (
@@ -6261,6 +6328,7 @@ class SBCIntradayChartDialog(QWidget):
         except Exception:
             self._channel_overlay_enabled = True
         self.btn_group_period = QButtonGroup(self)
+        self._period_buttons = {}
         periods = [
             ("1日", "1m"),
             ("3日", "3d"),
@@ -6281,6 +6349,8 @@ class SBCIntradayChartDialog(QWidget):
             btn = QPushButton(text)
             btn.setCheckable(True)
             btn.setProperty("period_mode", mode)
+            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            btn.setMinimumWidth(26)
             btn.setToolTip(f"切换至 {text} 周期 (按住 Ctrl/Alt 点击可一键同步所有已打开的 SBC 窗口)")
             if mode == "1m":
                 btn.setChecked(True)
@@ -6301,44 +6371,67 @@ class SBCIntradayChartDialog(QWidget):
             """)
             btn.clicked.connect(self._on_period_btn_clicked)
             self.btn_group_period.addButton(btn)
+            self._period_buttons[mode] = btn
             tb_layout.addWidget(btn)
 
         btn_rearrange = QPushButton("🪟 重排")
+        btn_rearrange.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn_rearrange.setStyleSheet("QPushButton { background-color: #1a2e22; color: #00ff88; font-weight: bold; border: 1px solid #00ff88; border-radius: 3px; padding: 2px 5px; font-size: 8.5pt; } QPushButton:hover { color: #ffffff; border: 1px solid #38bdf8; }")
         btn_rearrange.setToolTip("快捷键: Q 键\n• 自动将所有已打开的 SBC 分时走势窗口在当前屏幕网格平铺重排")
         btn_rearrange.clicked.connect(self._on_rearrange_windows_clicked)
 
         btn_refresh = QPushButton("🔄 刷新")
+        btn_refresh.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn_refresh.setStyleSheet("QPushButton { background-color: #1e2638; color: #38bdf8; font-weight: bold; border: 1px solid #38bdf8; border-radius: 3px; padding: 2px 5px; font-size: 8.5pt; } QPushButton:hover { color: #ffffff; border: 1px solid #00ff88; }")
         btn_refresh.setToolTip("快捷键: F5 键\n• 单击: 重新拉取并刷新当前标的最新走势\n• 按住 Alt 点击: 联动错峰刷新所有已打开的 SBC 窗口")
         btn_refresh.clicked.connect(self._on_refresh_btn_clicked)
 
         btn_clear_cache = QPushButton("🧹 清缓")
+        btn_clear_cache.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn_clear_cache.setStyleSheet("QPushButton { background-color: #3b1419; color: #ff6666; font-weight: bold; border: 1px solid #ff6666; border-radius: 3px; padding: 2px 4px; font-size: 8.5pt; } QPushButton:hover { color: #ffffff; border: 1px solid #ff4444; }")
         btn_clear_cache.setToolTip("快捷键: 强力清除缓存\n• 单击: 强力清除当前标的的内存与磁盘错误缓存并重新拉取\n• 按住 Alt 点击: 统一队列错峰清理所有已打开窗口缓存并重拉")
         btn_clear_cache.clicked.connect(self._on_clear_cache_clicked)
 
         self.btn_toggle_log = QPushButton("📋 日志 (关)")
+        self.btn_toggle_log.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_toggle_log.setStyleSheet("QPushButton { background-color: #1e1e28; color: #888899; font-weight: normal; border: 1px solid #333344; border-radius: 3px; padding: 2px 5px; font-size: 8.5pt; } QPushButton:hover { color: #ffffff; border: 1px solid #38bdf8; }")
         self.btn_toggle_log.setToolTip("快捷键: S 键 (当前: 日志面板【已收起】)\n• 单击: 展开查看底部实时交易阶段与风控日志\n• 按住 Alt 点击: 联动展开/收起所有已打开窗口的日志面板")
         self.btn_toggle_log.clicked.connect(self._toggle_log_panel)
 
         self.btn_linkage = QPushButton("🔗 联动 (F)")
+        self.btn_linkage.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_linkage.setStyleSheet("QPushButton { background-color: #2a1f10; color: #ffaa44; font-weight: bold; border: 1px solid #ffaa44; border-radius: 3px; padding: 2px 6px; font-size: 8.5pt; } QPushButton:hover { color: #ffffff; border: 1px solid #ffd700; }")
         self.btn_linkage.setToolTip("快捷键: F 键\n• 全系统与通达信/同花顺/可视化终端物理联动当前标的")
         self.btn_linkage.clicked.connect(self._trigger_linkage)
 
         self.btn_eval_r = QPushButton("⚡ 测算 (开)")
+        self.btn_eval_r.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_eval_r.clicked.connect(lambda: self._on_eval_r_clicked(toggle=True))
         self._update_eval_btn_style()
 
         self.btn_cycle_trade = QPushButton("💰 点击收益")
+        self.btn_cycle_trade.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_cycle_trade.setStyleSheet("QPushButton { background-color: #1a233a; color: #ffd700; font-weight: bold; border: 1px solid #ffd700; border-radius: 3px; padding: 2px 8px; font-size: 8.5pt; } QPushButton:hover { color: #ffffff; border: 1px solid #00ff88; }")
         self.btn_cycle_trade.setToolTip("快捷键: Space 或 [ / ] 键\n• 依次轮巡高亮回测买卖交易对并展示单笔点击收益详情")
         self.btn_cycle_trade.clicked.connect(lambda: self.canvas.cycle_selected_trade(1))
 
+        # 📁 日线数据源切换按钮 (本地TDD vs 远端TDX)
+        self.btn_kline_source = QPushButton("📁 本地TDD")
+        self.btn_kline_source.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_kline_source.setToolTip("切换日线数据源 (快捷键: 单击切换, Alt+ 点击联动所有打开窗口)\n• 📁 本地TDD: 优先读取本地高精度日线\n• 🌐 远端TDX: 直接通过通达信行情主站获取日K")
+        self.btn_kline_source.clicked.connect(self._on_kline_source_clicked)
+        self._update_kline_source_btn_style()
+
+        # 🏷️ 通道与活跃度标牌 HUD 开关按钮
+        self.btn_toggle_hud = QPushButton("🏷️ 标牌:开")
+        self.btn_toggle_hud.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_toggle_hud.setToolTip("快捷键: I 键 (通道卡片与活跃度HUD开关)\n• 单击: 开启/隐藏图中通道指标与活跃度卡片\n• 按住 Alt 点击: 联动所有打开窗口")
+        self.btn_toggle_hud.clicked.connect(self._on_toggle_hud_clicked)
+        self._update_toggle_hud_btn_style()
+
         # 🤖 自动策略开关按钮 (VWAP进攻 + 8层防守主动守护)
         self.btn_auto_strategy = QPushButton("🤖 自动策略 (开)")
+        self.btn_auto_strategy.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_auto_strategy.setCheckable(True)
         self.btn_auto_strategy.setChecked(True)
         self.btn_auto_strategy.setStyleSheet("""
@@ -6358,6 +6451,7 @@ class SBCIntradayChartDialog(QWidget):
 
         # ⚙️ 策略调参按钮 (可视化配置 8层防守参数与双组投票门槛)
         self.btn_rule_editor = QPushButton("⚙️ 策略调参")
+        self.btn_rule_editor.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_rule_editor.setStyleSheet("""
             QPushButton {
                 background-color: #1e2638; color: #38bdf8; font-weight: bold; border: 1px solid #38bdf8;
@@ -6370,15 +6464,19 @@ class SBCIntradayChartDialog(QWidget):
         self.btn_rule_editor.setToolTip("打开策略规则与 8 层防守阵列可视化配置面板，支持盘中实时热调参生效")
         self.btn_rule_editor.clicked.connect(self._open_rule_editor)
 
-        tb_layout.addStretch()
+        tb_layout.addSpacing(4)
+        tb_layout.addWidget(self.btn_kline_source)
+        tb_layout.addWidget(self.btn_toggle_hud)
         tb_layout.addWidget(self.btn_auto_strategy)
         tb_layout.addWidget(self.btn_rule_editor)
         tb_layout.addWidget(self.btn_eval_r)
         self.btn_vol_toggle = QPushButton("📊 量:开")
+        self.btn_vol_toggle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_vol_toggle.setToolTip("快捷键: V 键 (分时成交量副图切换)\n• 单击: 正常开启 / 折叠隐藏 / 放大观察\n• 按住 Alt 点击: 联动切换所有已打开窗口的成交量副图")
         self.btn_vol_toggle.clicked.connect(self._on_vol_toggle_clicked)
 
         self.btn_channel_overlay = QPushButton()
+        self.btn_channel_overlay.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_channel_overlay.setCheckable(True)
         self.btn_channel_overlay.setChecked(self._channel_overlay_enabled)
         self.btn_channel_overlay.clicked.connect(self._on_channel_overlay_toggled)
@@ -6391,11 +6489,13 @@ class SBCIntradayChartDialog(QWidget):
         tb_layout.addWidget(btn_clear_cache)
         # 📈 BOLL 布林带开关按钮
         self.btn_boll_toggle = QPushButton()
+        self.btn_boll_toggle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_boll_toggle.clicked.connect(self._on_boll_toggle_clicked)
         self._update_boll_btn_style()
 
         # 🎨 主题配色切换按钮
         self.btn_theme_toggle = QPushButton()
+        self.btn_theme_toggle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_theme_toggle.clicked.connect(self._on_theme_toggle_clicked)
         self._update_theme_btn_style()
 
@@ -6405,7 +6505,9 @@ class SBCIntradayChartDialog(QWidget):
         tb_layout.addWidget(self.btn_theme_toggle)
         tb_layout.addWidget(self.btn_toggle_log)
 
-        layout.addLayout(tb_layout)
+        self.tb_scroll.setWidget(self.tb_container)
+        layout.addWidget(self.tb_scroll)
+        QTimer.singleShot(50, lambda: self.tb_scroll.ensure_button_visible(self._period_buttons.get(getattr(self, "_current_period_mode", "1m"))))
 
         # 1.5 ⚡ SBC 异动时刻窗口级注意力提醒横幅 (平时隐藏0占高，触发特异加速/B点企稳/过热出局时高亮闪烁提醒)
         self._last_attention_sig = None
@@ -6461,6 +6563,7 @@ class SBCIntradayChartDialog(QWidget):
         self.canvas = SBCChartCanvas(self)
         self.canvas.code = self.code
         self.canvas.channel_overlay_enabled = self._channel_overlay_enabled
+        self.canvas.show_info_hud = self.show_info_hud
         self.custom_trades_df = None
         self.custom_signals = None
         self.custom_kline_df = None
@@ -6470,6 +6573,7 @@ class SBCIntradayChartDialog(QWidget):
         # 3. 实时阶段数据日志与 TDX 通信日志区域 (默认直接可见，聚焦当前实时阶段)
         self.log_box = QGroupBox("📋 实时阶段数据日志 (TDX行情 + 策略风控合一)")
         self.log_box.setStyleSheet("QGroupBox { border: 1px solid #303042; border-radius: 4px; font-weight: bold; color: #ffd700; background-color: #14141d; }")
+        self.log_box.setMaximumHeight(140)
         log_box_lay = QVBoxLayout(self.log_box)
         log_box_lay.setContentsMargins(4, 4, 4, 4)
 
@@ -6486,10 +6590,10 @@ class SBCIntradayChartDialog(QWidget):
                 padding: 4px 6px;
             }
         """)
-        self.txt_log.setMaximumHeight(135)
+        self.txt_log.setMaximumHeight(115)
         log_box_lay.addWidget(self.txt_log)
 
-        layout.addWidget(self.log_box)
+        layout.addWidget(self.log_box, 0)
         self.log_box.setVisible(False)  # 💡 操盘手指示：默认不开启日志，保证看盘区域最大化
         self._update_log_btn_style()
 
@@ -6862,9 +6966,12 @@ class SBCIntradayChartDialog(QWidget):
                 btn.setChecked(is_match)
                 if is_match:
                     btn.setFocus()
+                    if hasattr(self, 'tb_scroll') and self.tb_scroll:
+                        self.tb_scroll.ensure_button_visible(btn)
 
         if reload:
             self.reload_chart()
+            self._save_sbc_geometry()
 
         if save:
             self._save_sbc_geometry()
@@ -7197,6 +7304,12 @@ class SBCIntradayChartDialog(QWidget):
                 self._on_vol_toggle_clicked()
                 event.accept()
                 return
+        elif key == Qt.Key.Key_I and not (modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            from ats.ui.styles import is_editing_text
+            if not is_editing_text(self):
+                self._on_toggle_hud_clicked()
+                event.accept()
+                return
         elif key == Qt.Key.Key_G and not (modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
             from ats.ui.styles import is_editing_text
             if not is_editing_text(self):
@@ -7424,6 +7537,7 @@ class SBCIntradayChartDialog(QWidget):
             self._update_channel_overlay_btn_style()
             if self._channel_overlay_enabled and getattr(self, "_current_period_mode", "1m") in ("1m", "3d", "5d", "10d"):
                 self.reload_chart()
+            self._save_sbc_geometry()
 
     def _on_boll_toggle_clicked(self):
         is_alt = is_alt_modifier_active()
@@ -7851,6 +7965,125 @@ class SBCIntradayChartDialog(QWidget):
             )
             self.btn_toggle_log.setToolTip("快捷键: S 键 (当前: 日志面板【已收起】)\n• 点击按钮或按键盘 S 键可展开查看底部实时交易阶段与风控日志")
 
+    def _update_kline_source_btn_style(self):
+        """更新日线数据源按钮文字与样式"""
+        if not hasattr(self, "btn_kline_source") or not self.btn_kline_source:
+            return
+        is_tdd = (getattr(self, "kline_source", "tdd") == "tdd")
+        if is_tdd:
+            self.btn_kline_source.setText("📁 本地TDD")
+            self.btn_kline_source.setStyleSheet("""
+                QPushButton {
+                    background-color: #1a2e22; color: #00ff88; font-weight: bold; border: 1px solid #00ff88;
+                    border-radius: 3px; padding: 2px 5px; font-size: 8.5pt;
+                }
+                QPushButton:hover { background-color: #244230; color: #ffffff; border: 1px solid #38bdf8; }
+            """)
+        else:
+            self.btn_kline_source.setText("🌐 远端TDX")
+            self.btn_kline_source.setStyleSheet("""
+                QPushButton {
+                    background-color: #1e2638; color: #38bdf8; font-weight: bold; border: 1px solid #38bdf8;
+                    border-radius: 3px; padding: 2px 5px; font-size: 8.5pt;
+                }
+                QPushButton:hover { background-color: #2a3a55; color: #ffffff; border: 1px solid #00ff88; }
+            """)
+
+    def _update_toggle_hud_btn_style(self):
+        """更新标牌 HUD 开关按钮文字与样式"""
+        if not hasattr(self, "btn_toggle_hud") or not self.btn_toggle_hud:
+            return
+        is_on = bool(getattr(self, "show_info_hud", True))
+        if is_on:
+            self.btn_toggle_hud.setText("🏷️ 标牌:开")
+            self.btn_toggle_hud.setStyleSheet("""
+                QPushButton {
+                    background-color: #2a2310; color: #ffd700; font-weight: bold; border: 1px solid #ffd700;
+                    border-radius: 3px; padding: 2px 5px; font-size: 8.5pt;
+                }
+                QPushButton:hover { background-color: #3d3215; color: #ffffff; border: 1px solid #00ff88; }
+            """)
+        else:
+            self.btn_toggle_hud.setText("🏷️ 标牌:关")
+            self.btn_toggle_hud.setStyleSheet("""
+                QPushButton {
+                    background-color: #1e1e28; color: #888899; font-weight: normal; border: 1px solid #3a3a4c;
+                    border-radius: 3px; padding: 2px 5px; font-size: 8.5pt;
+                }
+                QPushButton:hover { background-color: #282836; color: #ffffff; border: 1px solid #38bdf8; }
+            """)
+
+    def _on_kline_source_clicked(self):
+        """点击切换日线数据源 (支持 Alt+ 批量联动所有打开窗口)"""
+        is_alt = is_alt_modifier_active()
+        cur_src = getattr(self, "kline_source", "tdd")
+        next_src = "tdx" if cur_src == "tdd" else "tdd"
+        if is_alt:
+            sync_all_open_sbc_kline_source(next_src, trigger_dlg=self)
+        else:
+            self.set_kline_source(next_src, reload=True, save=True)
+
+    def set_kline_source(self, source: str, reload: bool = True, save: bool = True):
+        """设置当前窗口日线数据源 (tdd: 本地高精度日线, tdx: 远端接口)"""
+        if source not in ("tdd", "tdx"):
+            source = "tdd"
+        self.kline_source = source
+        self._update_kline_source_btn_style()
+        if reload:
+            self.reload_chart()
+        if save:
+            self._save_sbc_geometry()
+
+    def _on_toggle_hud_clicked(self):
+        """点击切换标牌 HUD (通道指标卡片 + 活跃度卡片，支持 Alt+ 批量联动所有打开窗口)"""
+        is_alt = is_alt_modifier_active()
+        new_hud = not getattr(self, "show_info_hud", True)
+        if is_alt:
+            sync_all_open_sbc_info_hud(new_hud, trigger_dlg=self)
+        else:
+            self.set_show_info_hud(new_hud, save=True)
+
+    def set_show_info_hud(self, enabled: bool, save: bool = True):
+        """设置是否显示图中通道卡片与活跃度 HUD (立即使静态图层缓存失效并重绘)"""
+        self.show_info_hud = bool(enabled)
+        if hasattr(self, "canvas") and self.canvas:
+            self.canvas.show_info_hud = self.show_info_hud
+            self.canvas._static_layer_token = None
+            self.canvas.update()
+        self._update_toggle_hud_btn_style()
+        if save:
+            self._save_sbc_geometry()
+
+    def _populate_initial_log_snapshot(self):
+        """【📋 初始日志快照填充】当展开日志框且文本为空时，立即填充当前连接与状态快照，杜绝死黑空白"""
+        if not hasattr(self, 'txt_log') or not self.txt_log:
+            return
+        code = getattr(self, "code", "000000")
+        name = get_cached_stock_name(code)
+        period = getattr(self, "_current_period_mode", "1m")
+        src = getattr(self, "kline_source", "tdd")
+        src_label = "📁 本地TDD" if src == "tdd" else "🌐 远端TDX"
+        fetcher = TDXRealtimeFetcher.get_instance() if "TDXRealtimeFetcher" in globals() or hasattr(sys.modules.get("ats.tdx_realtime_fetcher"), "TDXRealtimeFetcher") else None
+        conn_str = "已连接" if (fetcher and getattr(fetcher, "_is_connected", False)) else "未连接/重连中"
+        host_info = f"{fetcher.current_host[0]} ({fetcher.current_host[1]}:{fetcher.current_host[2]})" if (fetcher and getattr(fetcher, "current_host", None)) else "通达信黄金主站群"
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # 提取最新盘口/K线指标
+        last_p = getattr(self.canvas, "open_price", 0.0) if hasattr(self, "canvas") else 0.0
+        vw = getattr(self.canvas, "vwap", 0.0) if hasattr(self, "canvas") else 0.0
+        df_target = getattr(self.canvas, "df_intraday", None) if hasattr(self, "canvas") else None
+        if df_target is not None and isinstance(df_target, pd.DataFrame) and not df_target.empty:
+            last_p = float(df_target.iloc[-1].get("close", last_p))
+            vw = float(df_target.iloc[-1].get("vwap", last_p))
+
+        lines = [
+            f"[{now_str}] 标的: {code} {name} | 周期: {period.upper()} | 日线数据源: {src_label}",
+            f"[{now_str}] 行情通信: {conn_str} | 主站: {host_info} | 现价: {last_p:.2f}元 (均价: {vw:.2f}元)",
+            f"[{now_str}] 策略守护: {'开启' if getattr(self, 'vwap_auto_strategy_enabled', True) else '关闭'} | 测算: {'开启' if getattr(self, 'auto_eval_enabled', True) else '关闭'} | 标牌HUD: {'开启' if getattr(self, 'show_info_hud', True) else '关闭'}",
+            f"[{now_str}] 状态检查完毕，正在持续接收实时分时与风控事件..."
+        ]
+        self.txt_log.setPlainText("\n".join(lines))
+
     def _toggle_log_panel(self):
         """📋 快捷键 S / 按钮切换底部实时阶段数据日志面板的展开与收起 (支持 Alt 联动所有窗口)"""
         if not hasattr(self, 'log_box') or not self.log_box:
@@ -7869,6 +8102,8 @@ class SBCIntradayChartDialog(QWidget):
                     self._update_unified_realtime_log(*args, **kwargs)
                 except Exception:
                     pass
+            if hasattr(self, 'txt_log') and self.txt_log and not self.txt_log.toPlainText().strip():
+                self._populate_initial_log_snapshot()
             if hasattr(self, 'lbl_info') and self.lbl_info:
                 self.lbl_info.setText("📋 [日志已展开] 已显示底部实时阶段数据与风控日志 (快捷键: S 键可随时收起)")
         else:
@@ -8318,6 +8553,7 @@ class SBCIntradayChartDialog(QWidget):
                 self.btn_auto_strategy.setChecked(self.vwap_auto_strategy_enabled)
                 self.btn_auto_strategy.setText("🤖 自动策略 (开)" if self.vwap_auto_strategy_enabled else "🤖 自动策略 (关)")
             self.reload_chart()
+            self._save_sbc_geometry()
 
     def _open_rule_editor(self):
         """【⚙️ 打开策略调参面板】可视化编辑 8 层防守阵列与双组投票门槛，盘中热生效"""
@@ -9142,8 +9378,26 @@ class SBCIntradayChartDialog(QWidget):
             else:
                 fetch_c = min(800, max(250, len(custom_signals) * 5)) if custom_signals else 150
                 kline_frames = preloaded.get("kline", {}) if preloaded is not None else {}
-                df_kline = (kline_frames[mode] if mode in kline_frames and not custom_signals
-                            else fetcher.fetch_kline_bars(code, category=mode, count=fetch_c))
+                df_kline = pd.DataFrame()
+
+                # 📁 优先读取本地高精度 TDD 日线数据源 (支持日线与合成多日模式)
+                k_src = getattr(self, "kline_source", "tdd")
+                if k_src == "tdd" and mode in ["day", "2d", "2k", "3k"]:
+                    try:
+                        import JSONData.tdx_data_Day as tdd
+                        df_local = tdd.get_tdx_Exp_day_to_df(code, dl=fetch_c,fastohlc=True)
+                        if df_local is not None and not df_local.empty:
+                            df_local = df_local.reset_index()
+                            if "date" not in df_local.columns and "index" in df_local.columns:
+                                df_local = df_local.rename(columns={"index": "date"})
+                            df_kline = df_local
+                    except Exception as err_tdd:
+                        logger.debug(f"[{code}] 本地TDD日线读取异常并优雅回退: {err_tdd}")
+
+                # 🌐 若本地未命中、读取失败或指定 tdx，自动优雅回退走 TDX API
+                if df_kline.empty:
+                    df_kline = (kline_frames[mode] if mode in kline_frames and not custom_signals
+                                else fetcher.fetch_kline_bars(code, category=mode, count=fetch_c))
 
             if not df_kline.empty:
                 if op <= 1.0:
@@ -10278,6 +10532,7 @@ def sync_all_open_sbc_theme(target_mode: str, trigger_dlg: Optional[SBCIntradayC
                 w._update_theme_btn_style()
         except Exception:
             pass
+    _persist_all_sbc_settings()
     return len(active_dialogs)
 
 
@@ -10301,6 +10556,7 @@ def sync_all_open_sbc_boll(enabled: bool, trigger_dlg: Optional[SBCIntradayChart
                 w._update_boll_btn_style()
         except Exception:
             pass
+    _persist_all_sbc_settings()
     return len(active_dialogs)
 
 
@@ -10314,6 +10570,7 @@ def sync_all_open_sbc_gap_channels(enabled: bool, trigger_dlg: Optional[SBCIntra
                 w.canvas.update()
         except Exception:
             pass
+    _persist_all_sbc_settings()
     return len(active_dialogs)
 
 
@@ -10329,6 +10586,7 @@ def sync_all_open_sbc_vol_mode(target_mode: str, trigger_dlg: Optional[SBCIntrad
                 w._update_vol_btn_style()
         except Exception:
             pass
+    _persist_all_sbc_settings()
     return len(active_dialogs)
 
 
@@ -10345,7 +10603,23 @@ def sync_all_open_sbc_channel_overlay(enabled: bool, trigger_dlg: Optional[SBCIn
                 w._update_channel_overlay_btn_style()
         except Exception:
             pass
+    _persist_all_sbc_settings()
     return len(active_dialogs)
+
+
+def _persist_all_sbc_settings():
+    """【💾 统一触发所有 SBC 窗口的配置持久化 (自动策略/测算/数据源/HUD/坐标)】"""
+    try:
+        if os.environ.get("SBC_IS_HOLDINGS_LAUNCHER") == "1":
+            try:
+                from run_sbc import save_launcher_holdings_windows
+                save_launcher_holdings_windows(force=True, create_snapshot=False)
+            except Exception:
+                save_all_open_sbc_windows()
+        else:
+            save_all_open_sbc_windows()
+    except Exception as e:
+        logger.debug(f"持久化 SBC 窗口状态异常: {e}")
 
 
 def sync_all_open_sbc_auto_strategy(enabled: bool, trigger_dlg: Optional[SBCIntradayChartDialog] = None) -> int:
@@ -10362,6 +10636,33 @@ def sync_all_open_sbc_auto_strategy(enabled: bool, trigger_dlg: Optional[SBCIntr
                 w.reload_chart()
         except Exception:
             pass
+    _persist_all_sbc_settings()
+    return len(active_dialogs)
+
+
+def sync_all_open_sbc_kline_source(source: str, trigger_dlg: Optional[SBCIntradayChartDialog] = None) -> int:
+    """【📁 全局同步所有已打开 SBC 窗口的日线数据源 (本地TDD / 远端TDX)】"""
+    if source not in ("tdd", "tdx"):
+        source = "tdd"
+    active_dialogs = get_all_active_sbc_dialogs()
+    for w in active_dialogs:
+        try:
+            w.set_kline_source(source, reload=True, save=False)
+        except Exception:
+            pass
+    _persist_all_sbc_settings()
+    return len(active_dialogs)
+
+
+def sync_all_open_sbc_info_hud(enabled: bool, trigger_dlg: Optional[SBCIntradayChartDialog] = None) -> int:
+    """【🏷️ 全局同步所有已打开 SBC 窗口的标牌 HUD 开关 (通道卡片与活跃度HUD)】"""
+    active_dialogs = get_all_active_sbc_dialogs()
+    for w in active_dialogs:
+        try:
+            w.set_show_info_hud(bool(enabled), save=False)
+        except Exception:
+            pass
+    _persist_all_sbc_settings()
     return len(active_dialogs)
 
 
@@ -10848,6 +11149,7 @@ def sync_all_open_sbc_log_panel(expand: Optional[bool] = None, trigger_dlg: Opti
                         w.lbl_info.setText("📋 [日志已联动收起] 已隐藏底部日志以扩展分时图视界 (快捷键: S 键 / Alt+点击可联动展开)")
         except Exception:
             pass
+    _persist_all_sbc_settings()
     return len(active_dialogs)
 
 
@@ -10871,6 +11173,7 @@ def sync_all_open_sbc_eval_r(enabled: Optional[bool] = None, trigger_dlg: Option
                     w.canvas.run_adaptive_strategy_eval()
         except Exception:
             pass
+    _persist_all_sbc_settings()
     return len(active_dialogs)
 
 
@@ -10932,6 +11235,8 @@ def sync_all_open_sbc_period(target_mode: str, trigger_dlg: Optional[SBCIntraday
                     btn.setChecked(is_match)
                     if is_match and (w is trigger_dlg or w.isActiveWindow()):
                         btn.setFocus()
+                    if is_match and hasattr(w, "tb_scroll") and w.tb_scroll:
+                        w.tb_scroll.ensure_button_visible(btn)
         except Exception:
             pass
 
@@ -11423,8 +11728,13 @@ def save_all_open_sbc_windows():
                     c_clean = str(c).zfill(6)
                     is_auto_strat = bool(getattr(w, 'btn_auto_strategy', None).isChecked() if hasattr(w, 'btn_auto_strategy') else True)
                     is_log_vis = bool(getattr(w, 'log_box', None).isVisible() if hasattr(w, 'log_box') else False)
+                    is_eval_r = bool(getattr(w, 'auto_eval_enabled', True))
                     eval_btn = getattr(w, 'btn_eval_r', None)
-                    is_eval_r = bool(eval_btn and ("开" in eval_btn.text())) if eval_btn else True
+                    if eval_btn and ("关" in eval_btn.text()):
+                        is_eval_r = False
+
+                    kline_src = str(getattr(w, "kline_source", "tdd"))
+                    show_hud = bool(getattr(w, "show_info_hud", True))
 
                     active_list.append({
                         "code": c_clean,
@@ -11437,7 +11747,9 @@ def save_all_open_sbc_windows():
                         "period_mode": cur_period,
                         "auto_strategy": is_auto_strat,
                         "log_visible": is_log_vis,
-                        "eval_r": is_eval_r
+                        "eval_r": is_eval_r,
+                        "kline_source": kline_src,
+                        "show_info_hud": show_hud,
                     })
                     period_map[c_clean] = cur_period
                     latest_period = cur_period
@@ -11597,11 +11909,89 @@ def save_all_open_sbc_windows():
         logger.debug(f"保存所有已打开 SBC 窗口列表异常: {e}")
 
 
+def _restore_single_sbc_window_item(parent_win, item: dict, data: dict):
+    """单窗恢复核心原子逻辑，支持同步/错峰异步调用，彻底杜绝瞬间多图卡死主线程。"""
+    try:
+        from gui_utils import clamp_window_to_screens
+        code = item.get("code")
+        if not code:
+            return None
+        x = item.get("x", 100)
+        y = item.get("y", 100)
+        w = item.get("width", 680)
+        h = item.get("height", 420)
+        saved_period = item.get("period_mode") or item.get("period") or (
+            data.get("sbc_period_modes", {}).get(str(code).zfill(6))
+        ) or "1m"
+
+        rx, ry = clamp_window_to_screens(x, y, w, h)
+        dlg = open_sbc_chart_dialog(parent_win, code, period_mode=saved_period, record_open=False)
+        if not dlg:
+            return None
+        dlg._is_programmatic_move = True
+        dlg._is_user_dragging = False
+        try:
+            dlg.setGeometry(rx, ry, w, h)
+            dlg.snap_timer.stop()
+            saved_edge = item.get("anchor_edge")
+            saved_hidden = item.get("is_hidden_state", False)
+            if saved_edge:
+                dlg.anchor_edge = saved_edge
+                dlg.normal_geometry = QRect(rx, ry, w, h)
+                if saved_hidden:
+                    dlg.hide_to_edge()
+                else:
+                    dlg.setWindowOpacity(1.0)
+            else:
+                dlg.anchor_edge = None
+                dlg.normal_geometry = None
+                dlg.is_hidden_state = False
+                dlg.setWindowOpacity(1.0)
+
+            if hasattr(dlg, 'set_period_mode'):
+                dlg.set_period_mode(saved_period, reload=True, save=False)
+
+            if "auto_strategy" in item:
+                target_auto = bool(item.get("auto_strategy"))
+                if hasattr(dlg, 'btn_auto_strategy') and dlg.btn_auto_strategy.isChecked() != target_auto:
+                    dlg.btn_auto_strategy.setChecked(target_auto)
+                    if hasattr(dlg, '_toggle_auto_strategy'):
+                        dlg._toggle_auto_strategy()
+
+            if "log_visible" in item:
+                target_log = bool(item.get("log_visible"))
+                if hasattr(dlg, 'log_box'):
+                    dlg.log_box.setVisible(target_log)
+
+            if "eval_r" in item:
+                target_eval = bool(item.get("eval_r"))
+                eval_btn = getattr(dlg, 'btn_eval_r', None)
+                if eval_btn and (("开" in eval_btn.text()) != target_eval):
+                    if hasattr(dlg, '_on_eval_r_clicked'):
+                        dlg._on_eval_r_clicked(toggle=True)
+
+            if "kline_source" in item:
+                target_src = str(item.get("kline_source", "tdd"))
+                if hasattr(dlg, 'set_kline_source'):
+                    dlg.set_kline_source(target_src, reload=False, save=False)
+
+            if "show_info_hud" in item:
+                target_hud = bool(item.get("show_info_hud", True))
+                if hasattr(dlg, 'set_show_info_hud'):
+                    dlg.set_show_info_hud(target_hud, save=False)
+
+            return dlg
+        finally:
+            dlg._is_programmatic_move = False
+    except Exception as exc:
+        logger.warning(f"恢复单个 SBC 窗口 ({item.get('code')}) 异常: {exc}")
+        return None
+
+
 def restore_all_open_sbc_windows(parent_win=None, as_subprocess: bool = False) -> List:
-    """【🚀 启动时自动恢复所有持久化的 SBC 窗口、位置、所选周期及设置】
-    统一使用 ATS 内部原生 SBC 窗口方式打开，彻底避免跨独立子进程分组混乱导致两边无法识别与相互干扰。
-    :param parent_win: 父工作台引用
-    :param as_subprocess: 保留接口兼容，强制降级为当前进程内统一打开
+    """【🚀 启动时自动恢复所有持久化的 SBC 窗口】
+    采用两阶段错峰异步展开 (Staggered Progressive Restore)，首批立即呈现，后续错峰异步展开，
+    彻底消除多图瞬间并发初始化导致 Qt 消息循环卡死 2~4 秒的致命抖动！
     """
     restored_dialogs = []
     try:
@@ -11614,74 +12004,19 @@ def restore_all_open_sbc_windows(parent_win=None, as_subprocess: bool = False) -
         if not sbc_list:
             return restored_dialogs
 
-        from gui_utils import clamp_window_to_screens
-        for item in sbc_list:
-            code = item.get("code")
-            if not code:
-                continue
-            x = item.get("x", 100)
-            y = item.get("y", 100)
-            w = item.get("width", 680)
-            h = item.get("height", 420)
-            saved_period = item.get("period_mode") or item.get("period") or (
-                data.get("sbc_period_modes", {}).get(str(code).zfill(6))
-            ) or "1m"
-
-            # 💡 【核心：多屏幕物理屏幕原位精准恢复】
-            # 优先匹配窗口原先所在的物理显示器屏幕，绝不强行将副屏窗口拉回主屏，原位原貌呈现操盘手保存的物理排布！
-            rx, ry = clamp_window_to_screens(x, y, w, h)
-            
-            dlg = open_sbc_chart_dialog(parent_win, code, period_mode=saved_period, record_open=False)
+        # 🚀 错峰异步恢复：首批 1 个立即创建并返回，后续每隔 100ms 异步加载 1 个，平滑释放 UI 线程
+        immediate_count = min(1, len(sbc_list))
+        for item in sbc_list[:immediate_count]:
+            dlg = _restore_single_sbc_window_item(parent_win, item, data)
             if dlg:
                 restored_dialogs.append(dlg)
-                dlg._is_programmatic_move = True
-                dlg._is_user_dragging = False
-                try:
-                    dlg.setGeometry(rx, ry, w, h)
-                    dlg.snap_timer.stop()
-                    saved_edge = item.get("anchor_edge")
-                    saved_hidden = item.get("is_hidden_state", False)
-                    # 💡 只有退出前明确处于磁吸状态的窗口，启动才自动恢复磁吸；普通边缘位置绝不误触发收缩！
-                    if saved_edge:
-                        dlg.anchor_edge = saved_edge
-                        dlg.normal_geometry = QRect(rx, ry, w, h)
-                        if saved_hidden:
-                            dlg.hide_to_edge()
-                        else:
-                            dlg.setWindowOpacity(1.0)
-                    else:
-                        dlg.anchor_edge = None
-                        dlg.normal_geometry = None
-                        dlg.is_hidden_state = False
-                        dlg.setWindowOpacity(1.0)
 
-                    # 💡 恢复设置：周期模式
-                    if hasattr(dlg, 'set_period_mode'):
-                        dlg.set_period_mode(saved_period, reload=True, save=False)
-
-                    # 💡 恢复设置：自动策略开关
-                    if "auto_strategy" in item:
-                        target_auto = bool(item.get("auto_strategy"))
-                        if hasattr(dlg, 'btn_auto_strategy') and dlg.btn_auto_strategy.isChecked() != target_auto:
-                            dlg.btn_auto_strategy.setChecked(target_auto)
-                            if hasattr(dlg, '_toggle_auto_strategy'):
-                                dlg._toggle_auto_strategy()
-
-                    # 💡 恢复设置：数据日志框显隐
-                    if "log_visible" in item:
-                        target_log = bool(item.get("log_visible"))
-                        if hasattr(dlg, 'log_box'):
-                            dlg.log_box.setVisible(target_log)
-
-                    # 💡 恢复设置：回测测算开关
-                    if "eval_r" in item:
-                        target_eval = bool(item.get("eval_r"))
-                        eval_btn = getattr(dlg, 'btn_eval_r', None)
-                        if eval_btn and (("开" in eval_btn.text()) != target_eval):
-                            if hasattr(dlg, '_on_eval_r_clicked'):
-                                dlg._on_eval_r_clicked(toggle=True)
-                finally:
-                    dlg._is_programmatic_move = False
+        deferred_items = sbc_list[immediate_count:]
+        if deferred_items:
+            from PyQt6.QtCore import QTimer
+            for idx, item in enumerate(deferred_items):
+                delay_ms = (idx + 1) * 20
+                QTimer.singleShot(delay_ms, lambda it=item: _restore_single_sbc_window_item(parent_win, it, data))
     except Exception as e:
         logger.warning(f"自动恢复 SBC 窗口列表异常: {e}")
     return restored_dialogs
@@ -11848,7 +12183,6 @@ def rearrange_all_sbc_windows(parent_win=None, balance_across_screens: bool = Fa
             pxy.show_normal()
 
     # 4. 获取物理屏幕列表并按规范拓扑排序 (主屏排首位，副屏从左到右、从上到下)
-    from ats.ui.ats_window_manager import get_ordered_screens
     ordered_screens = get_ordered_screens()
     if not ordered_screens:
         ordered_screens = QApplication.screens() or []

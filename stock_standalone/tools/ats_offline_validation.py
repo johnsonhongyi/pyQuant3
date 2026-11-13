@@ -125,6 +125,9 @@ def main(argv=None):
         if writing and not inside:
             blocked.append("write_outside_root")
             raise PermissionError("offline writes must remain inside output")
+        # 已经在独立隔离沙箱内部的所有读写，完全安全放行
+        if inside:
+            return
         # 只读放行：指定快照输入、包内只读运行库 (_MEIPASS / base_path) 与可执行文件本体
         if path == source_key or path == os.path.normcase(os.path.abspath(sys.executable)):
             return

@@ -126,13 +126,13 @@ class ATSWindowManager:
                 old_snap = data.get(key)
                 if isinstance(old_snap, dict) and "windows" in old_snap:
                     # 检查旧快照记录的屏幕数是否匹配当前 sc (或当 sc==1 时兼容)
-                    snap_sc = len(old_snap.get("screens", []))
+                    snap_sc = old_snap.get("screen_count", len(old_snap.get("screens", [])))
                     if snap_sc == sc or (snap_sc == 0 and sc == 1) or (not group_data and slot == 1):
                         snapshot = old_snap
-            if not snapshot:
+            if not snapshot and not group_data:
                 tk_key = f"manual_snapshot_{slot}"
                 snapshot = data.get(tk_key)
-            if not snapshot and slot == 1 and "manual_snapshot" in data:
+            if not snapshot and slot == 1 and not group_data and "manual_snapshot" in data:
                 compat_snap = data["manual_snapshot"]
                 if isinstance(compat_snap, dict) and "windows" in compat_snap:
                     snapshot = compat_snap
