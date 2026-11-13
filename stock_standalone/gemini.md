@@ -7,6 +7,29 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-13 23:10 【SBC走势图通道指标与标牌数据恢复、顶部标题栏精简高开红平开白低开绿/大红深绿着色、底部日志垂直分割条拖拽闭环】(`ats/tdx_realtime_fetcher.py`, `ats/ui/intraday_strategy_dialog.py`, `tests/test_sbc_kline_source_and_hud.py`)
+- [x] **【彻底破案：为什么打开关闭标牌会变空数据/斜率0.0°？为什么标题栏被挤压且字符杂乱？为什么日志无法拉动调节高度？】**：
+  - **根因 1（本地 TDD 载入未走通道指标计算流水线）**：此前切换走本地 TDD 日线读取时，直接使用了 `tdd.get_tdx_Exp_day_to_df` 返回的原始 OHLCV 数据，未调用 `calc_trend_channel(df)` 向量化通道引擎与技术指标计算，导致 DataFrame 中缺失了 `ch_upper`, `ch_mid`, `ch_lower`, `ch_supp_price`, `reversal_line`, `ch_slope_deg` 等派生列；走势图提取不到通道指标，使得标牌卡片数值为空且斜率显示 0.0°；
+  - **根因 2（标牌 HUD 开关概念对齐）**：“关闭标牌”仅是不在左上角绘制卡片遮罩，底层通道计算引擎、通道三轨线、支撑线与反转线始终全量运行并在图表中呈现；打开标牌时完整展示通道与活跃度数值；
+  - **根因 3（标题栏杂乱且单调绿，挤占小窗口）**：原标题硬编码了 `| [DAYGG通道]` 或 `| [DAY多日分时]` 等冗长杂乱简写，且整体样式死锁为纯绿色，无法区分涨跌高开平开，并在小窗口下将右侧周期按钮挤压成细竖线；
+  - **根因 4（底部日志硬性 QGroupBox 挤压且缺少可调节分割条）**：原日志区域为固定高度 `QGroupBox`，标题文字被边框切半遮挡，且主画布与日志框之间无 `QSplitter`，操盘手无法用鼠标手动上下拖动调整日志高度。
+- [x] **【全链路极速生效与架构加固】**：
+  - **Fetcher 层统一封装支持 `source="tdd"` 权威日线通道引擎 (`ats/tdx_realtime_fetcher.py`)**：
+    1. `fetch_kline_bars` 增加 `source="tdd"` 参数支持；日线/多日模式优先从本地 `tdd.get_tdx_Exp_day_to_df` 读取，统一执行 2日/3日聚合、MA5/20/60、布林带、通达信自动通道引擎 `calc_trend_channel` 及神奇九转 `td_sequential_fast`；
+    2. 本地未命中或异常时自动无缝回退走 TDX API；标牌卡片通道上轨/中轨/下轨/支撑/反转/斜率等数值 100% 完整复原；
+  - **顶部标题栏极致精简与红白绿/大红深绿专业着色 (`ats/ui/intraday_strategy_dialog.py`)**：
+    1. 彻底剔除 `| [DAYGG通道]` 等冗长无用字符，统一呈现 `📊 代码 名称 开:xx 现:xx`；
+    2. 开盘价色彩规则：高开显示红色（`#ff4444`），平开显示白色（`#ffffff`），低开显示绿色（`#00e676`）；
+    3. 现价色彩规则：`现价 > 昨收 and 现价 > 今开` 显示大红色（`#ff1744`，加粗）；`现价 < 昨收 and 现价 < 今开` 显示深绿色（`#00b050`，加粗）；其余涨跌情况准确红绿，平盘白色；
+  - **主工作区挂载垂直分割条 `QSplitter` 自由拖拽调节 (`ats/ui/intraday_strategy_dialog.py`)**：
+    1. 主图画布与平整日志容器放入 `QSplitter(Qt.Orientation.Vertical)`，彻底消除 QGroupBox 边框挤压文字问题；
+    2. 操盘手随时可用鼠标在主图与日志之间自由上下拖拽调整高度，展开时默认分配 130px 舒适视野；
+  - **数据日志通道来源精确呈现**：
+    1. 本地 TDD 数据源时明确展示 `数据源: 📁 本地TDD权威日线数据源`；远端展示 `🌐 TDX行情网络通道`。
+- [x] **【全量专项与回归单测 100% 全部通过 (25/25 PASSED)】**：
+  - `tests/test_sbc_kline_source_and_hud.py`（10 项，含标题着色、本地通道引擎计算、QSplitter 挂载与滚轮工具栏）全部纯绿通过；
+  - 多屏幕重排套件（10 项）与 IO 节流套件（5 项）100% 全部 PASS，所有文件严格保持 UTF-8 无 BOM 规范。
+
 ## 2026-11-13 22:00 【SBC走势图日线数据源切换(本地TDD优先+TDX回退)、图中标牌HUD开关、日志展开快照与连接防刷屏工程闭环】(`ats/tdx_realtime_fetcher.py`, `ats/ui/intraday_strategy_dialog.py`, `run_sbc.py`, `tests/test_sbc_kline_source_and_hud.py`)
 - [x] **【彻底破案：为什么日线等数据出现偏差、为什么夜间疯狂刷屏连接主站？】**：
   - **根因 1（日线未走本地权威 TDD 数据源）**：此前 SBC 走势图在 `mode in ["day", "2d", "2k", "3k"]` 时直接调用远端 TDX API，在盘后或缺少复权时返回了错误的数据（如盛科通信 688702 现价返回 270.07 元而非 229.00 元）；而本地权威 `tdd`（`JSONData.tdx_data_Day.get_tdx_Exp_day_to_df`）读出数据为 `今开 237.00, 最高 253.00, 最低 226.43, 收盘 229.00`，与通达信官方客户端盘口 100% 精准吻合；

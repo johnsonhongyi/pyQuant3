@@ -6312,7 +6312,8 @@ class SBCIntradayChartDialog(QWidget):
         tb_layout.setSpacing(2)
 
         self.lbl_title = QLabel(f"📊 {self.code} {get_cached_stock_name(self.code)}")
-        self.lbl_title.setStyleSheet("font-size: 9pt; font-weight: bold; color: #00ff88; padding-right: 4px;")
+        self.lbl_title.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_title.setStyleSheet("font-size: 9pt; font-weight: bold; padding-right: 4px;")
         self.lbl_title.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
 
         # 周期切换按钮组: [1日] [2日] [3日] [5日] [10日] | [5分K] [30分K] [60分K] [日K] [周K] [月K]
@@ -6560,6 +6561,21 @@ class SBCIntradayChartDialog(QWidget):
         layout.addWidget(self.sbc_attention_banner)
 
         # 2. 实盘走势图画布
+        # 2. 中间主工作区：使用 QSplitter(Vertical) 挂载走势图与日志区，支持操盘手鼠标自由上下拉伸
+        self.main_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.main_splitter.setStyleSheet("""
+            QSplitter::handle:vertical {
+                height: 4px;
+                background-color: #232738;
+                border-top: 1px solid #1a1c29;
+                border-bottom: 1px solid #1a1c29;
+            }
+            QSplitter::handle:vertical:hover {
+                background-color: #3b82f6;
+            }
+        """)
+
+        # 2.1 SBC 走势图画布
         self.canvas = SBCChartCanvas(self)
         self.canvas.code = self.code
         self.canvas.channel_overlay_enabled = self._channel_overlay_enabled
@@ -6568,14 +6584,13 @@ class SBCIntradayChartDialog(QWidget):
         self.custom_signals = None
         self.custom_kline_df = None
         self._update_vol_btn_style()
-        layout.addWidget(self.canvas, 1)
+        self.main_splitter.addWidget(self.canvas)
 
-        # 3. 实时阶段数据日志与 TDX 通信日志区域 (默认直接可见，聚焦当前实时阶段)
-        self.log_box = QGroupBox("📋 实时阶段数据日志 (TDX行情 + 策略风控合一)")
-        self.log_box.setStyleSheet("QGroupBox { border: 1px solid #303042; border-radius: 4px; font-weight: bold; color: #ffd700; background-color: #14141d; }")
-        self.log_box.setMaximumHeight(140)
-        log_box_lay = QVBoxLayout(self.log_box)
-        log_box_lay.setContentsMargins(4, 4, 4, 4)
+        # 2.2 底部实时阶段数据与风控日志容器 (平整无多余大框，杜绝标题挤压切半，支持自由拖动拉伸)
+        self.log_container = QWidget()
+        log_box_lay = QVBoxLayout(self.log_container)
+        log_box_lay.setContentsMargins(0, 2, 0, 0)
+        log_box_lay.setSpacing(0)
 
         self.txt_log = QTextEdit()
         self.txt_log.setReadOnly(True)
@@ -6584,17 +6599,21 @@ class SBCIntradayChartDialog(QWidget):
                 background-color: #090a10;
                 color: #cbd5e1;
                 border: 1px solid #1e2235;
-                border-radius: 4px;
+                border-radius: 3px;
                 font-family: 'Consolas', 'Cascadia Code', 'Segoe UI', 'Microsoft YaHei', sans-serif;
                 font-size: 8.5pt;
                 padding: 4px 6px;
             }
         """)
-        self.txt_log.setMaximumHeight(115)
         log_box_lay.addWidget(self.txt_log)
+        self.log_box = self.log_container  # 保持属性兼容与调用统一
 
-        layout.addWidget(self.log_box, 0)
-        self.log_box.setVisible(False)  # 💡 操盘手指示：默认不开启日志，保证看盘区域最大化
+        self.main_splitter.addWidget(self.log_container)
+        self.log_container.setVisible(False)  # 💡 操盘手指示：默认不开启日志，保证看盘区域最大化
+        self.main_splitter.setStretchFactor(0, 10)  # 画布优先拉伸
+        self.main_splitter.setStretchFactor(1, 1)
+
+        layout.addWidget(self.main_splitter, 1)
         self._update_log_btn_style()
 
         # 4. 底部提示与快速切码栏
@@ -6800,8 +6819,8 @@ class SBCIntradayChartDialog(QWidget):
         name = get_cached_stock_name(self.code)
         mode = getattr(self, '_current_period_mode', '1m')
         if hasattr(self, 'lbl_title') and self.lbl_title:
-            self.lbl_title.setText(f"📊 {self.code} {name} | [{mode.upper()}] 正在直连...")
-            self.lbl_title.setToolTip(f"【{self.code} {name}】正在通过独立高速通道载入数据...")
+            self.lbl_title.setText(f"<span style='color: #38bdf8;'>📊 {self.code} {name}</span>")
+            self.lbl_title.setToolTip(f"【{self.code} {name}】正在通过高速通道载入数据...")
         if hasattr(self, 'lbl_info') and self.lbl_info:
             self.lbl_info.setText("💡 正在通过独立高速通道载入数据...")
         pool = TDXGlobalCachePool._instance
@@ -8096,6 +8115,10 @@ class SBCIntradayChartDialog(QWidget):
         self.log_box.setVisible(new_vis)
         self._update_log_btn_style()
         if new_vis:
+            if hasattr(self, 'main_splitter') and self.main_splitter:
+                tot_h = self.main_splitter.height()
+                if tot_h > 240:
+                    self.main_splitter.setSizes([tot_h - 130, 130])
             if hasattr(self, '_last_log_args') and self._last_log_args:
                 try:
                     args, kwargs = self._last_log_args
@@ -9378,26 +9401,10 @@ class SBCIntradayChartDialog(QWidget):
             else:
                 fetch_c = min(800, max(250, len(custom_signals) * 5)) if custom_signals else 150
                 kline_frames = preloaded.get("kline", {}) if preloaded is not None else {}
-                df_kline = pd.DataFrame()
-
-                # 📁 优先读取本地高精度 TDD 日线数据源 (支持日线与合成多日模式)
+                # 📁 优先读取本地高精度 TDD 日线数据源并计算通达信通道引擎与指标；失败自动优雅回退走 TDX API
                 k_src = getattr(self, "kline_source", "tdd")
-                if k_src == "tdd" and mode in ["day", "2d", "2k", "3k"]:
-                    try:
-                        import JSONData.tdx_data_Day as tdd
-                        df_local = tdd.get_tdx_Exp_day_to_df(code, dl=fetch_c,fastohlc=True)
-                        if df_local is not None and not df_local.empty:
-                            df_local = df_local.reset_index()
-                            if "date" not in df_local.columns and "index" in df_local.columns:
-                                df_local = df_local.rename(columns={"index": "date"})
-                            df_kline = df_local
-                    except Exception as err_tdd:
-                        logger.debug(f"[{code}] 本地TDD日线读取异常并优雅回退: {err_tdd}")
-
-                # 🌐 若本地未命中、读取失败或指定 tdx，自动优雅回退走 TDX API
-                if df_kline.empty:
-                    df_kline = (kline_frames[mode] if mode in kline_frames and not custom_signals
-                                else fetcher.fetch_kline_bars(code, category=mode, count=fetch_c))
+                df_kline = (kline_frames[mode] if mode in kline_frames and not custom_signals
+                            else fetcher.fetch_kline_bars(code, category=mode, count=fetch_c, source=k_src))
 
             if not df_kline.empty:
                 if op <= 1.0:
@@ -9553,6 +9560,68 @@ class SBCIntradayChartDialog(QWidget):
         payload["data_fp"] = data_fp[:12] + (repr(sigs), repr(channel_info)) + data_fp[14:] + ("complete",)
         return payload
 
+    def _update_title_bar(self, op: float = 0.0, cur_p: float = 0.0, last_close: float = 0.0):
+        """
+        【📊 顶部标题栏精简呈现与红白绿着色引擎】
+        严格遵循操盘手指示：
+        1. 仅保留代码、名称、开盘价与现价/收盘价，彻底剔除冗长杂乱简写 (如 [DAYGG通道])；
+        2. 开盘价着色: 高开显示红色，平开显示白色，低开显示绿色；
+        3. 现价着色:
+           - 现价大于昨收且大于开盘价 -> 显示大红色 (#ff1744, 加粗)
+           - 现价低于昨收且低于开盘价 -> 显示深绿色 (#00b050, 加粗)
+           - 其余上涨情况显示红色 (#ff4444)，下跌显示绿色 (#00e676)，平盘白色 (#ffffff)；
+        4. 保证在小窗口下紧凑不换行，不挤压右侧周期按钮。
+        """
+        if not hasattr(self, "lbl_title") or not self.lbl_title:
+            return
+        code_clean = str(self.code).zfill(6)
+        st_name = get_cached_stock_name(code_clean)
+
+        # 开盘价颜色规则 (高开红、平开白、低开绿)
+        if last_close > 0.001 and op > 0.001:
+            if op > last_close + 1e-4:
+                op_color = "#ff4444"  # 红色
+            elif abs(op - last_close) <= 1e-4:
+                op_color = "#ffffff"  # 平开白色
+            else:
+                op_color = "#00e676"  # 低开绿色
+        else:
+            op_color = "#e2e8f0"
+
+        # 现价/收盘价颜色规则 (大于昨收且大于开盘是大红，低于昨收且低于开盘是深绿)
+        if last_close > 0.001 and op > 0.001 and cur_p > 0.001:
+            if cur_p > last_close and cur_p > op:
+                p_color = "#ff1744"   # 极强: 大红色
+                p_weight = "bold"
+            elif cur_p < last_close and cur_p < op:
+                p_color = "#00b050"   # 极弱: 深绿色
+                p_weight = "bold"
+            elif cur_p > last_close:
+                p_color = "#ff4444"   # 红色
+                p_weight = "normal"
+            elif cur_p < last_close:
+                p_color = "#00e676"   # 绿色
+                p_weight = "normal"
+            else:
+                p_color = "#ffffff"   # 平盘白色
+                p_weight = "normal"
+        elif cur_p > 0.001 and op > 0.001:
+            p_color = "#ff4444" if cur_p >= op else "#00e676"
+            p_weight = "normal"
+        else:
+            p_color = "#e2e8f0"
+            p_weight = "normal"
+
+        op_str = f"{op:.2f}" if op > 0.001 else "--"
+        p_str = f"{cur_p:.2f}" if cur_p > 0.001 else "--"
+
+        rich_text = (
+            f"<span style='color: #38bdf8;'>📊 {code_clean} {st_name}</span> "
+            f"<span style='color: {op_color}; font-weight: bold;'>开:{op_str}</span> "
+            f"<span style='color: {p_color}; font-weight: {p_weight};'>现:{p_str}</span>"
+        )
+        self.lbl_title.setText(rich_text)
+
     def _apply_chart_payload(self, payload: Dict[str, Any], is_timer_tick: bool = False):
         """【🎨 阶段2 主线程安全渲染】根据已准备好的图表载荷渲染 UI，内置入口级脏检查阻断"""
         if not payload or payload.get("is_cancelled"):
@@ -9666,7 +9735,7 @@ class SBCIntradayChartDialog(QWidget):
                 self.canvas.multi_vwap_snapshot = multi_vwap_snapshot
                 self.canvas.set_data(df_multi, op, vw, hi, lo, t_min, t_max, sigs, period_mode=mode)
                 self.canvas.update_amplitude_data(self.code)
-                self.lbl_title.setText(f"📊 {self.code} {get_cached_stock_name(self.code)} | [{mode.upper()}多日分时] 今:{op:.2f} 现:{cl_last:.2f}")
+                self._update_title_bar(op, cl_last, self.canvas.last_close if hasattr(self, 'canvas') and self.canvas else 0.0)
                 vwap_linkage = f" | 多周期结构: {multi_vwap_snapshot.structure} | {multi_vwap_snapshot.date} VWAP={multi_vwap_snapshot.vwap_1d:.2f}" if multi_vwap_snapshot and multi_vwap_snapshot.vwap_1d else ""
                 if multi_vwap_snapshot and multi_vwap_snapshot.vwap_5d and multi_vwap_snapshot.complete_5d:
                     vwap_linkage += f" | 5日VWAP={multi_vwap_snapshot.vwap_5d:.2f}"
@@ -9696,7 +9765,8 @@ class SBCIntradayChartDialog(QWidget):
                     self.lbl_title.setToolTip(f"【{self.code} {get_cached_stock_name(self.code)}】多周期通道量化回测走势图 | 共 {t_cnt} 笔交易，胜率 {win_r:.1f}% | 点击任意买卖信号标记或按 Space/[/] 键查看单笔收益与持仓光束")
                 else:
                     p_disp = "2D" if mode.lower() in ("2d", "2k") else ("3D" if mode.lower() in ("3d", "3k") else mode.upper())
-                    self.lbl_title.setText(f"📊 {self.code} {get_cached_stock_name(self.code)} | [{p_disp}GG通道] 今:{op:.2f} 现:{cl_last:.2f}")
+                    prev_c = float(df_kline.iloc[-2].get("close", 0.0)) if df_kline is not None and len(df_kline) >= 2 else (self.canvas.last_close if hasattr(self, 'canvas') and self.canvas else 0.0)
+                    self._update_title_bar(op, cl_last, prev_c)
                     self.lbl_title.setToolTip(f"【{self.code} {get_cached_stock_name(self.code)}】[{p_disp}K线通道] 今开={op:.2f}元, 现价={cl_last:.2f}元, VWAP={vw:.2f}元, 最高={hi:.2f}元, 最低={lo:.2f}元 | 买卖信号数: {len(sigs)} 步")
                 if not (is_preview or is_degraded):
                     self._update_unified_realtime_log(df_kline, op, cl_last, vw, hi, lo, to_rate, amt, sigs, mode=mode)
@@ -9731,7 +9801,7 @@ class SBCIntradayChartDialog(QWidget):
             self.canvas.multi_vwap_snapshot = multi_vwap_snapshot
             self.canvas.set_data(df_intraday, op, vw, hi, lo, t_min, t_max, sigs, period_mode="1m")
             self.canvas.update_amplitude_data(self.code)
-            self.lbl_title.setText(f"📊 {self.code} {get_cached_stock_name(self.code)} | 今:{op:.2f} 现:{p:.2f}")
+            self._update_title_bar(op, p, self.canvas.last_close if hasattr(self, 'canvas') and self.canvas else 0.0)
             vwap_linkage = ""
             if multi_vwap_snapshot:
                 vwap_linkage = f" | 多周期结构={multi_vwap_snapshot.structure}"
@@ -10244,7 +10314,7 @@ class SBCIntradayChartDialog(QWidget):
             now_str = datetime.now().strftime("%H:%M:%S")
             st_name = get_cached_stock_name(self.code)
 
-            # 1. TDX 通信通道与行情健康诊断
+            # 1. 行情与通信数据通道诊断
             server_info = "TDX行情服务器"
             fetcher = getattr(self, "fetcher", None)
             if fetcher and hasattr(fetcher, "best_server") and fetcher.best_server:
@@ -10252,6 +10322,14 @@ class SBCIntradayChartDialog(QWidget):
                 server_info = f"{srv.get('name', 'TDX')} ({srv.get('ip', '')}:{srv.get('port', 7709)})"
             elif fetcher and hasattr(fetcher, "server_name") and fetcher.server_name:
                 server_info = fetcher.server_name
+
+            k_src = getattr(self, "kline_source", "tdd")
+            if k_src == "tdd" and mode.lower() in ("day", "2d", "2k", "3d", "3k"):
+                conn_name = "📁 本地TDD权威日线数据源"
+                conn_desc = "本地权威日线 (已计算通达信通道引擎与技术指标)"
+            else:
+                conn_name = "🌐 TDX行情网络通道"
+                conn_desc = server_info
 
             k_count = len(df_bars) if df_bars is not None and not df_bars.empty else 0
             chg_pct = ((p - op) / op * 100.0) if op > 0 else 0.0
@@ -10304,10 +10382,11 @@ class SBCIntradayChartDialog(QWidget):
             html_lines = []
             ts_html = f'<span style="color:#64748b;">[{now_str}]</span>'
 
-            # 1. TDX 通信通道
+            # 1. 数据摄入通道与健康度
             html_lines.append(
-                f'{ts_html} <span style="color:#38bdf8; font-weight:bold;">🚀 【TDX 通信通道】</span>'
-                f'连接通道: <span style="color:#94a3b8;">{server_info}</span> | '
+                f'{ts_html} <span style="color:#38bdf8; font-weight:bold;">🚀 【数据摄入通道】</span>'
+                f'数据源: <span style="color:#22c55e; font-weight:bold;">{conn_name}</span> | '
+                f'节点: <span style="color:#94a3b8;">{conn_desc}</span> | '
                 f'标的: <span style="color:#ffffff; font-weight:bold;">{self.code} {st_name}</span> | '
                 f'周期: <span style="color:#38bdf8; font-weight:bold;">{mode.upper()}</span> | '
                 f'K线摄入: <span style="color:#f8fafc;">{k_count} 条</span>'

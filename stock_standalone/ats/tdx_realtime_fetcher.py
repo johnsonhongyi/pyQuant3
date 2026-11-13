@@ -2614,20 +2614,29 @@ class TDXRealtimeFetcher:
         if c_clean in self._finance_shares_cache and self._finance_shares_cache[c_clean] > 0:
             return self._finance_shares_cache[c_clean]
 
-        # 1. 尝试从 NewStockFetcher 权威 IPO 日历/缓存中获取新股流通股本
+        # 1. 尝试从 NewStockFetcher 权威 IPO 日历/缓存中获取新股流通股本 (仅限上市未满 90 天的新股，避免老股误用初发量)
         try:
             from ats.new_stock_fetcher import NewStockFetcher
             ns_fetcher = NewStockFetcher.get_instance()
             if hasattr(ns_fetcher, "_cached_ipo_dict") and c_clean in ns_fetcher._cached_ipo_dict:
                 ipo_info = ns_fetcher._cached_ipo_dict[c_clean]
-                online_num = float(ipo_info.get("online_issue_num", 0.0) or 0.0)
-                issue_num = float(ipo_info.get("issue_num", 0.0) or 0.0)
-                if online_num > 0:
-                    self._finance_shares_cache[c_clean] = online_num
-                    return online_num
-                elif issue_num > 0:
-                    self._finance_shares_cache[c_clean] = issue_num
-                    return issue_num
+                list_date = str(ipo_info.get("listing_date", "") or "").replace("-", "")
+                is_recent_ipo = False
+                if len(list_date) == 8:
+                    try:
+                        delta_days = (datetime.now() - datetime.strptime(list_date, "%Y%m%d")).days
+                        is_recent_ipo = (0 <= delta_days <= 90)
+                    except Exception:
+                        is_recent_ipo = False
+                if is_recent_ipo:
+                    online_num = float(ipo_info.get("online_issue_num", 0.0) or 0.0)
+                    issue_num = float(ipo_info.get("issue_num", 0.0) or 0.0)
+                    if online_num > 0:
+                        self._finance_shares_cache[c_clean] = online_num
+                        return online_num
+                    elif issue_num > 0:
+                        self._finance_shares_cache[c_clean] = issue_num
+                        return issue_num
         except Exception:
             pass
 
@@ -4834,12 +4843,14 @@ class TDXRealtimeFetcher:
             return best_df.copy()
         return None
 
-    def fetch_kline_bars(self, code: str, category: str = "5m", count: int = 150) -> pd.DataFrame:
+    def fetch_kline_bars(self, code: str, category: str = "5m", count: int = 150, source: str = "tdd") -> pd.DataFrame:
         """
-        拉取不同周期的 K 线数据 (5m, 30m, 60m, day)，并计算 MA5, MA20, MA60, Bollinger 通道 (GG 通道) 与 Volume
+        拉取不同周期的 K 线数据 (5m, 30m, 60m, day, 2d, 3d)，并计算 MA5, MA20, MA60, Bollinger 通道 (GG 通道) 与 Volume
+        支持 source="tdd" 优先从本地权威日线数据加载并计算通达信通道引擎与指标，失败平滑回退走 TDX API。
         """
         c_clean = str(code).zfill(6)
         cat_str = str(category).lower().strip()
+        src_str = str(source).lower().strip() if source else "tdd"
 
         # ⚡ [自适应分级TTL安全内存缓存] 日K(180s)、60F(30s)、15/30M(15s)、5M(5s)，毫秒级返回杜绝高频网络拥堵
         now_ts = time.time()
@@ -4856,7 +4867,7 @@ class TDXRealtimeFetcher:
         else:
             cache_ttl = 5.0    # 1M/5M 短周期 5 秒缓存
 
-        cache_key = (c_clean, cat_str, count)
+        cache_key = (c_clean, cat_str, count, src_str)
         if cache_key in self._kline_bars_cache:
             c_ts, c_df = self._kline_bars_cache[cache_key]
             if (now_ts - c_ts) < cache_ttl and c_df is not None and not c_df.empty:
@@ -4890,38 +4901,56 @@ class TDXRealtimeFetcher:
 
         is_idx, mkt, c_target = normalize_tdx_target(c_clean)
         try:
-            bars = None
-            with self._conn_lock:
-                if not self._is_connected or self.api is None:
-                    if not self.connect():
-                        return pd.DataFrame()
+            df = None
+            # 📁 1. 本地权威 TDD 数据源优先分支 (适用于日线/2日/3日模式)
+            if src_str == "tdd" and (cat_code == 4 or is_2d or is_3d):
                 try:
-                    if is_idx:
-                        bars = self.api.get_index_bars(cat_code, mkt, c_target, 0, fetch_count)
-                    else:
-                        bars = self.api.get_security_bars(cat_code, mkt, c_clean, 0, fetch_count)
-                except Exception as e_k:
-                    logger.debug(f"TDX get_bars {cat_code} 异常: {e_k}")
-                    bars = None
+                    import JSONData.tdx_data_Day as tdd
+                    df_local = tdd.get_tdx_Exp_day_to_df(c_clean, dl=fetch_count, fastohlc=True)
+                    if df_local is not None and not df_local.empty:
+                        df = df_local.reset_index()
+                        if "date" not in df.columns and "index" in df.columns:
+                            df = df.rename(columns={"index": "date"})
+                        if "datetime" not in df.columns and "date" in df.columns:
+                            df["datetime"] = df["date"]
+                except Exception as e_tdd:
+                    logger.debug(f"[{c_clean}] 本地TDD日线读取异常并平滑回退走TDX API: {e_tdd}")
+                    df = None
 
-                # 💡 若连接闲置超时被服务端切断或拉取为空，自动标记断开并立即重连重试！
-                if not bars or len(bars) == 0:
-                    self._is_connected = False
-                    if self.connect():
-                        try:
-                            if is_idx:
-                                bars = self.api.get_index_bars(cat_code, mkt, c_target, 0, fetch_count)
-                            else:
-                                bars = self.api.get_security_bars(cat_code, mkt, c_clean, 0, fetch_count)
-                        except Exception:
-                            bars = None
+            # 🌐 2. 远端 TDX 接口拉取分支 (当未指定 tdd 或本地未命中时优雅回退)
+            if df is None or df.empty:
+                bars = None
+                with self._conn_lock:
+                    if not self._is_connected or self.api is None:
+                        if not self.connect():
+                            return pd.DataFrame()
+                    try:
+                        if is_idx:
+                            bars = self.api.get_index_bars(cat_code, mkt, c_target, 0, fetch_count)
+                        else:
+                            bars = self.api.get_security_bars(cat_code, mkt, c_clean, 0, fetch_count)
+                    except Exception as e_k:
+                        logger.debug(f"TDX get_bars {cat_code} 异常: {e_k}")
+                        bars = None
 
-            if not bars:
-                return pd.DataFrame()
+                    # 💡 若连接闲置超时被服务端切断或拉取为空，自动标记断开并立即重连重试！
+                    if not bars or len(bars) == 0:
+                        self._is_connected = False
+                        if self.connect():
+                            try:
+                                if is_idx:
+                                    bars = self.api.get_index_bars(cat_code, mkt, c_target, 0, fetch_count)
+                                else:
+                                    bars = self.api.get_security_bars(cat_code, mkt, c_clean, 0, fetch_count)
+                            except Exception:
+                                bars = None
 
-            df = pd.DataFrame(bars)
-            if df.empty:
-                return pd.DataFrame()
+                if not bars:
+                    return pd.DataFrame()
+
+                df = pd.DataFrame(bars)
+                if df.empty:
+                    return pd.DataFrame()
 
             # 若为 120m 周期，将每相邻两根 60m K 线精确聚合为一根标准 120m K 线
             if is_120m and len(df) >= 2:
