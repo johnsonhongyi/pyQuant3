@@ -7,6 +7,10 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-13 10:58 【修复 universe_widget.py 顶层 Optional 缺失导入导致 Nuitka 启动 NameError 崩溃】(`ats/ui/universe_widget.py`)
+- [x] **【根因诊断】**：`universe_widget.py` 方法签名使用了 `Optional[int] = None` 类型注解，但文件头部未导入 `from typing import Optional, List, Dict, Any, Tuple`，导致 Python 模块导入在类声明执行期触发 `NameError: name 'Optional' is not defined`；
+- [x] **【极速修复】**：在 `ats/ui/universe_widget.py` 补充标准导入，`ats.ui.main_window` 与全套 11 项单测 100% 全部通过。
+
 ## 2026-11-13 10:35 【全面重构ATS与盯盘多屏幕识别、多组持久化(每组3个)、3屏/2屏跨屏平铺自适应与重排失效根治全链路闭环】(`ats/ui/ats_window_manager.py`, `ats/ui/intraday_strategy_dialog.py`, `ats/ui/universe_widget.py`, `ats/ui/sbc_launcher.py`, `run_sbc.py`, `gui_utils.py`, `tests/test_multiscreen_snapshot_and_rearrange.py`)
 - [x] **【彻底破案：为什么盯盘功能的自动屏幕重排失效，3个屏幕只集中在两个屏幕？】**：
   - **物理环境实锤**：用户拥有 3 块真实物理显示器（主屏 `0, 0, 1920, 1080`、左副屏 `-1920, 587, 1536, 864`、上副屏 `914, -1080, 1920, 1080`）；
