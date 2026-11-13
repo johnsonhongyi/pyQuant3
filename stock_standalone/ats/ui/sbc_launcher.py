@@ -536,32 +536,17 @@ class SBCProcessManager:
                             if c in old_period_map:
                                 item["period_mode"] = old_period_map[c]
 
-                        # 💡 维护最近 3 组历史快照 recent_history_snapshots
-                        recent_snapshots = old_data.get("recent_history_snapshots", [])
-                        if not isinstance(recent_snapshots, list):
-                            recent_snapshots = []
-                        current_codes = sorted([item["code"] for item in active_launcher_windows])
-                        should_add = True
-                        if recent_snapshots and isinstance(recent_snapshots[0], dict):
-                            last_codes = sorted(recent_snapshots[0].get("codes", []))
-                            if last_codes == current_codes:
-                                should_add = False
-                        if should_add and current_codes:
-                            recent_snapshots.insert(0, {
-                                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                "codes": [item["code"] for item in active_launcher_windows],
-                                "windows": active_launcher_windows
-                            })
-                            recent_snapshots = recent_snapshots[:3]
-
-                        save_data = {
-                            "sbc_holdings_windows": active_launcher_windows,
-                            "sbc_open_windows": active_launcher_windows,
-                            "initialized": True,
-                            "recent_history_snapshots": recent_snapshots
-                        }
+                        # 💡 铁壁防冲洗守卫：完整继承 old_data，绝对不丢弃 screen_group_3/2/1 等屏幕组持久化数据！
+                        save_data = dict(old_data)
+                        save_data["sbc_holdings_windows"] = active_launcher_windows
+                        save_data["sbc_open_windows"] = active_launcher_windows
+                        save_data["initialized"] = True
                         if "sbc_period_modes" in old_data:
                             save_data["sbc_period_modes"] = old_data["sbc_period_modes"]
+
+                        # 🛡️ 进程关闭退出阶段严禁生成新快照覆盖历史，保持已有的 recent_history_snapshots 不变
+                        if "recent_history_snapshots" not in save_data:
+                            save_data["recent_history_snapshots"] = old_data.get("recent_history_snapshots", [])
 
                         tmp_path = cfg_path + f".tmp_{os.getpid()}"
                         with open(tmp_path, "w", encoding="utf-8") as f:

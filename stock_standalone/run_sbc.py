@@ -134,7 +134,7 @@ _last_save_holdings_time = 0.0
 _last_saved_content_fingerprint = ""
 _is_restoring_holdings = False
 
-def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = False):
+def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = False, create_snapshot: bool = True):
     """【💾 集中持久化保存持仓盯盘窗口】独立保存至 sbc_launcher_holdings_layout.json，支持维护最近 3 组历史快照与防清零保护"""
     global _last_save_holdings_time, _last_saved_content_fingerprint
     if _is_restoring_holdings and not force:
@@ -186,6 +186,37 @@ def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = Fals
             except Exception:
                 pass
 
+        # 3. 若依然为空且处于 Windows 环境，通过 Win32 API 跨进程扫描存活且可见的 SBC 盯盘窗口 (支持 ATS 主进程跨进程抓取)
+        if not active_list and sys.platform == "win32":
+            try:
+                import win32gui
+                import re
+                def _scan_sbc_cb(hwnd, _):
+                    try:
+                        if win32gui.IsWindowVisible(hwnd):
+                            t = win32gui.GetWindowText(hwnd)
+                            m = re.search(r"[【\[(]?(\d{6})[】\])]?", t)
+                            if m and any(kw in t for kw in ["分时", "走势", "SBC", "通道", "盯盘"]):
+                                c = m.group(1)
+                                if not any(item["code"] == c for item in active_list):
+                                    l, top, r, b = win32gui.GetWindowRect(hwnd)
+                                    w = max(640, r - l)
+                                    h = max(420, b - top)
+                                    active_list.append({
+                                        "code": c,
+                                        "x": l,
+                                        "y": top,
+                                        "width": w,
+                                        "height": h,
+                                        "period_mode": "10d",
+                                    })
+                    except Exception:
+                        pass
+                    return True
+                win32gui.EnumWindows(_scan_sbc_cb, None)
+            except Exception:
+                pass
+
         # 💡 按屏幕物理空间显示顺序稳定排序 (先自上而下，同一行自左向右，除非换行)
         active_list = _sort_holding_items_by_spatial_order(active_list)
 
@@ -220,13 +251,16 @@ def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = Fals
         if not isinstance(recent_snapshots, list):
             recent_snapshots = []
 
-        if len(active_list) > 0:
+        # 🛡️ 铁壁快照门禁：若明确指定 create_snapshot=False，或当前正处于恢复窗口过程中，绝不生成新快照！
+        if create_snapshot and not _is_restoring_holdings and len(active_list) > 0:
             current_codes = sorted([item["code"] for item in active_list])
-            # 只有当新快照与最近一组快照不同时才压入
+            current_fp = json.dumps(active_list, sort_keys=True)
             should_add_snapshot = True
             if recent_snapshots and isinstance(recent_snapshots[0], dict):
                 last_codes = sorted(recent_snapshots[0].get("codes", []))
-                if last_codes == current_codes:
+                last_fp = json.dumps(recent_snapshots[0].get("windows", []), sort_keys=True)
+                # 代码完全相同且窗口坐标指纹一致，绝不重复生成快照覆盖历史
+                if last_codes == current_codes or last_fp == current_fp:
                     should_add_snapshot = False
 
             if should_add_snapshot:
@@ -238,15 +272,12 @@ def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = Fals
                 recent_snapshots.insert(0, new_snap)
                 recent_snapshots = recent_snapshots[:3]
 
-        # 💡 同步写入 sbc_holdings_windows 与 sbc_open_windows，并标记 initialized=True 与 3 组历史快照
-        data = {
-            "sbc_holdings_windows": active_list,
-            "sbc_open_windows": active_list,
-            "initialized": True,
-            "recent_history_snapshots": recent_snapshots
-        }
-        if "sbc_period_modes" in old_data:
-            data["sbc_period_modes"] = old_data["sbc_period_modes"]
+        # 💡 完整继承 old_data (绝不冲洗丢弃 screen_group_3/2/1 等屏幕组持久化数据)
+        data = dict(old_data)
+        data["sbc_holdings_windows"] = active_list
+        data["sbc_open_windows"] = active_list
+        data["initialized"] = True
+        data["recent_history_snapshots"] = recent_snapshots
 
         tmp_path = cfg_path + f".tmp_{os.getpid()}"
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -292,13 +323,14 @@ def get_launcher_snapshots_info(screen_count: Optional[int] = None) -> Dict[int,
     slots_info = {}
     for slot in (1, 2, 3):
         snap = group_data.get(f"snapshot_{slot}")
-        if not snap and slot <= len(data.get("recent_history_snapshots", [])):
-            # 兼容回退读取最近历史快照
-            hist_snaps = data.get("recent_history_snapshots", [])
-            if isinstance(hist_snaps, list) and slot <= len(hist_snaps):
-                cand = hist_snaps[slot - 1]
-                if isinstance(cand, dict) and (cand.get("windows") or cand.get("codes")):
-                    snap = cand
+        if not snap:
+            # 仅当当前屏幕组完全无任何槽位保存过（旧版首次迁移场景），才回退取 recent_history_snapshots
+            if not group_data:
+                hist_snaps = data.get("recent_history_snapshots", [])
+                if isinstance(hist_snaps, list) and slot <= len(hist_snaps):
+                    cand = hist_snaps[slot - 1]
+                    if isinstance(cand, dict) and (cand.get("windows") or cand.get("codes")):
+                        snap = cand
 
         if isinstance(snap, dict) and (snap.get("windows") or snap.get("codes")):
             t = snap.get("time", "")
@@ -335,12 +367,13 @@ def save_launcher_holdings_snapshot(slot: int = 1, screen_count: Optional[int] =
     """
     【📍 手动保存盯盘快照】
     全面持久化当前所有打开的盯盘窗口，支持按不同屏幕数量进行多组持久化 (每组 3 个槽位)。
+    严格防重复：单次保存仅生成单份快照记录，杜绝双重写入覆盖历史数据。
     """
     slot = max(1, min(3, int(slot)))
     sc = screen_count if (screen_count is not None and screen_count > 0) else get_sbc_screen_count()
 
-    # 1. 先触发一次集中抓取与校验
-    save_launcher_holdings_windows(force=True)
+    # 1. 抓取并持久化当前窗口坐标 (明确指定 create_snapshot=False，严禁在内部提前插入重复快照！)
+    save_launcher_holdings_windows(force=True, create_snapshot=False)
 
     cfg_path = _get_launcher_layout_cfg_path()
     data = {}
@@ -364,16 +397,32 @@ def save_launcher_holdings_snapshot(slot: int = 1, screen_count: Optional[int] =
         "total_windows": len(active_list)
     }
 
-    # 写入指定屏幕组 (例如 screen_group_3)
+    # 2. 精准写入指定屏幕组的指定槽位 (例如 screen_group_3 -> snapshot_1)
     group_key = f"screen_group_{sc}"
     group_dict = data.setdefault(group_key, {})
     group_dict["screen_count"] = sc
     group_dict["updated_time"] = t_now
     group_dict[f"snapshot_{slot}"] = new_snap
 
-    # 同时维护 recent_history_snapshots 保持向后兼容
+    # 3. 维护通用最近历史快照 recent_history_snapshots (带严密指纹去重，绝不重复生成孪生快照)
     recent = data.setdefault("recent_history_snapshots", [])
-    if isinstance(recent, list):
+    if not isinstance(recent, list):
+        recent = []
+        data["recent_history_snapshots"] = recent
+
+    cur_snap_fp = json.dumps(active_list, sort_keys=True)
+    if recent and isinstance(recent[0], dict):
+        last_fp = json.dumps(recent[0].get("windows", []), sort_keys=True)
+        if last_fp == cur_snap_fp:
+            # 针对相同窗口内容仅原地刷新时间戳与槽位，绝不向列表重复插入产生孪生快照！
+            recent[0]["time"] = t_now
+            recent[0]["date_ymd"] = date_ymd
+            recent[0]["slot"] = slot
+            recent[0]["screen_count"] = sc
+        else:
+            recent.insert(0, new_snap)
+            data["recent_history_snapshots"] = recent[:3]
+    else:
         recent.insert(0, new_snap)
         data["recent_history_snapshots"] = recent[:3]
 
@@ -481,7 +530,7 @@ def quit_and_save_all_sbc_windows():
     try:
         _trace_sbc_shutdown('layout-save')
         if is_holdings_mode:
-            saved = save_launcher_holdings_windows(force=True) is not False
+            saved = save_launcher_holdings_windows(force=True, create_snapshot=False) is not False
         else:
             from ats.ui.intraday_strategy_dialog import save_all_open_sbc_windows
             save_all_open_sbc_windows()
@@ -808,15 +857,16 @@ def restore_launcher_holdings_windows(snapshot_index: Optional[int] = None, snap
             finished = True
             batch_pending = False
             _end_sbc_startup_batch()
-            _is_restoring_holdings = False
             if app_inst:
                 try:
                     app_inst.aboutToQuit.disconnect(finish)
                 except (TypeError, RuntimeError):
                     pass
             if auto_layout and restored:
-                rearrange_all_sbc_windows()
-                save_launcher_holdings_windows(force=True)
+                rearrange_all_sbc_windows(balance_across_screens=False)
+                # 🛡️ 恢复完成仅持久化当前窗口坐标，明确禁止生成新历史快照！
+                save_launcher_holdings_windows(force=True, create_snapshot=False)
+            _is_restoring_holdings = False
             print(f"[SBC Launcher] 已完成恢复 {len(restored)} 个盯盘窗口")
 
         def restore_next():

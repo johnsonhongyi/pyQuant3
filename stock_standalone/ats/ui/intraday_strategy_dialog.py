@@ -7740,6 +7740,31 @@ class SBCIntradayChartDialog(QWidget):
             )
             self.btn_eval_r.setToolTip("快捷键: R 键 (当前: 自动测算【已关闭】)\n• 点击按钮或按键盘 R 键开启全自动测算与标记")
 
+    def _should_trigger_auto_eval(self, df_data: Optional[pd.DataFrame]) -> bool:
+        """⚡ 检查自动策略评估是否需要触发（节流与 Bar 数量检查）：
+        当窗口已完成过首次评估后，若当前分钟 Bar 数量未增加且距离上次自动评估不足 10.0 秒，则跳过重算。
+        """
+        if not getattr(self, 'auto_eval_enabled', True):
+            return False
+        now = time.monotonic()
+        last_ts = getattr(self, '_last_auto_eval_ts', 0.0)
+        last_bars = getattr(self, '_last_auto_eval_bar_count', -1)
+        cur_bars = len(df_data) if (df_data is not None and hasattr(df_data, '__len__')) else 0
+
+        # 首次评估直接放行
+        if last_bars < 0 or last_ts == 0.0:
+            self._last_auto_eval_ts = now
+            self._last_auto_eval_bar_count = cur_bars
+            return True
+
+        # 若当前分钟 Bar 数量未增加且距离上次自动评估不足 10.0 秒，则跳过
+        if cur_bars <= last_bars and (now - last_ts < 10.0):
+            return False
+
+        self._last_auto_eval_ts = now
+        self._last_auto_eval_bar_count = cur_bars
+        return True
+
     def _on_eval_r_clicked(self, toggle: bool = True):
         """⚡ 快捷键 R / 按钮切换自动测算状态并触发测算 (支持 Alt 联动所有窗口)"""
         if toggle and is_alt_modifier_active():
@@ -7749,6 +7774,7 @@ class SBCIntradayChartDialog(QWidget):
         if toggle:
             self.auto_eval_enabled = not getattr(self, 'auto_eval_enabled', True)
             SBCIntradayChartDialog._global_auto_eval = self.auto_eval_enabled
+            self._last_auto_eval_ts = time.monotonic()
             self._update_eval_btn_style()
             self._save_sbc_geometry()
 
@@ -9395,7 +9421,7 @@ class SBCIntradayChartDialog(QWidget):
                 self.lbl_title.setToolTip(f"【{self.code} {get_cached_stock_name(self.code)}】[{mode.upper()}多日分时] 今开={op:.2f}元, 现价={cl_last:.2f}元, VWAP={vw:.2f}元, 最高={hi:.2f}元, 最低={lo:.2f}元 | 策略买卖信号数: {len(sigs)} 步{vwap_linkage}")
                 if not (is_preview or is_degraded):
                     self._update_unified_realtime_log(df_multi, op, cl_last, vw, hi, lo, to_rate, amt, sigs, mode=mode)
-                if not (is_preview or is_degraded) and not payload.get('market_phase', '').startswith('auction_') and getattr(self, 'auto_eval_enabled', True):
+                if not (is_preview or is_degraded) and not payload.get('market_phase', '').startswith('auction_') and self._should_trigger_auto_eval(df_multi):
                     self._on_eval_r_clicked(toggle=False)
             else:
                 self.canvas.set_data(pd.DataFrame(), op, 0.0, hi, lo, t_min, t_max, [], period_mode=mode)
@@ -9420,7 +9446,7 @@ class SBCIntradayChartDialog(QWidget):
                     self.lbl_title.setToolTip(f"【{self.code} {get_cached_stock_name(self.code)}】[{p_disp}K线通道] 今开={op:.2f}元, 现价={cl_last:.2f}元, VWAP={vw:.2f}元, 最高={hi:.2f}元, 最低={lo:.2f}元 | 买卖信号数: {len(sigs)} 步")
                 if not (is_preview or is_degraded):
                     self._update_unified_realtime_log(df_kline, op, cl_last, vw, hi, lo, to_rate, amt, sigs, mode=mode)
-                if not (is_preview or is_degraded) and not payload.get('market_phase', '').startswith('auction_') and getattr(self, 'auto_eval_enabled', True):
+                if not (is_preview or is_degraded) and not payload.get('market_phase', '').startswith('auction_') and self._should_trigger_auto_eval(df_kline):
                     self._on_eval_r_clicked(toggle=False)
 
         else:
@@ -9462,7 +9488,7 @@ class SBCIntradayChartDialog(QWidget):
             self.lbl_title.setToolTip(f"【{self.code} {get_cached_stock_name(self.code)}】今开={op:.2f}元, 现价={p:.2f}元, VWAP={vw:.2f}元, 最高={hi:.2f}元, 最低={lo:.2f}元 | 买卖信号数: {len(sigs)} 步{vwap_linkage}")
             if not (is_preview or is_degraded):
                 self._update_unified_realtime_log(df_intraday, op, p, vw, hi, lo, to_rate, amt, sigs, mode="1m")
-            if not (is_preview or is_degraded) and not payload.get('market_phase', '').startswith('auction_') and getattr(self, 'auto_eval_enabled', True):
+            if not (is_preview or is_degraded) and not payload.get('market_phase', '').startswith('auction_') and self._should_trigger_auto_eval(df_intraday):
                 self._on_eval_r_clicked(toggle=False)
 
         phase = payload.get("market_phase", "")
@@ -12042,7 +12068,8 @@ def rearrange_all_sbc_windows(parent_win=None, balance_across_screens: bool = Fa
         if is_in_launcher:
             try:
                 from run_sbc import save_launcher_holdings_windows
-                save_launcher_holdings_windows(force=True)
+                # 🛡️ 重排仅更新窗口空间坐标，严禁在重排时生成新历史快照！
+                save_launcher_holdings_windows(force=True, create_snapshot=False)
             except Exception as err_l:
                 logger.debug(f"持仓重排持久化异常: {err_l}")
                 save_all_open_sbc_windows()
