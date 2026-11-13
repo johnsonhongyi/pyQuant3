@@ -117,7 +117,12 @@ WS_MINIMIZE = 0x20000000
 
 
 def get_window_rect(hwnd) -> tuple:
-    """获取窗口在屏幕上的实际像素边界(left, top, width, height)"""
+    """获取窗口在屏幕上的实际物理像素边界(left, top, width, height)"""
+    if hasattr(user32, 'SetThreadDpiAwarenessContext'):
+        try:
+            user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
     rect = ctypes.wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.pointer(rect))
     left = rect.left
@@ -1188,6 +1193,11 @@ def set_window_hwnd_pos(hwnd, pos_str: str, title: str = ""):
     针对跨显示器 (高分屏 -> 普分屏/三星显示器等) 引起的 WM_DPICHANGED 尺寸二次缩放，
     内置两阶段 (Two-Pass) 几何自适应补偿校准，确保一次应用 100% 准确到位，无需执行第二次。
     """
+    if hasattr(user32, 'SetThreadDpiAwarenessContext'):
+        try:
+            user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
     try:
         parts = [int(p.strip()) for p in pos_str.split(',')]
         if len(parts) == 4:
@@ -1214,9 +1224,11 @@ def set_window_hwnd_pos(hwnd, pos_str: str, title: str = ""):
             host_rel = get_window_host_relation(hwnd)
             is_sub_win = host_rel.get("is_sub_window", False)
 
-            # 仅对通达信等特定从属浮窗（如类名为 #32770 且属于通达信进程的从属对话框）作为特殊应用进行上下文切换
+            # 仅对通达信等特定从属浮窗（如类名为 #32770 且属于通达信进程的从属对话框）进行针对性跨屏 DPI 逆补偿
+            # 坚决隔离通达信主窗口（MainFrame）及常规独立主程序，绝不干扰主窗口与其他软件！
             is_tdx_sub_win = False
-            if is_sub_win:
+            c_name = str(host_rel.get("class_name", "")).lower()
+            if is_sub_win and "mainframe" not in c_name:
                 exe_name = str(host_rel.get("exe_path", "")).lower()
                 host_t = str(host_rel.get("host_title", "")).lower()
                 if "tdxw" in exe_name or "tdx" in exe_name or "通达信" in host_t or host_rel.get("is_dialog", False):
@@ -1232,21 +1244,47 @@ def set_window_hwnd_pos(hwnd, pos_str: str, title: str = ""):
                     user32.ShowWindow(hwnd, 9) # SW_RESTORE 仅在明确最小化时还原
                 flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
 
-            # 🛡️ 消除跨进程 DPI 虚拟化除以 2 的截断缺陷：仅对通达信等特定从属浮窗做特殊处理，严禁全局滥用于常规独立主程序
-            target_dpi_ctx = None
-            old_dpi_ctx = None
+            # 🛡️ 通达信从属子窗口在不同屏幕中 DPI 自适应逆补偿计算：
+            # 通达信（DPI Unaware）以主屏幕 DPI（或系统 DPI）为基准运行。
+            # 当从属浮窗移动到不同屏幕（如 4K 屏 200%、副屏 125%、三星屏 100%）时，
+            # Windows DWM 会按照 ratio = primary_scale / target_scale 进行缩放转换。
+            # 针对性处理：通过目标显示器计算精准 ratio 逆补偿，保持 Per-Monitor v2 状态下 100% 还原物理尺寸，绝不全局干扰！
+            call_x, call_y, call_w, call_h = x, y, width, height
             if is_tdx_sub_win:
                 try:
-                    if hasattr(user32, 'GetWindowDpiAwarenessContext') and hasattr(user32, 'SetThreadDpiAwarenessContext'):
-                        target_dpi_ctx = user32.GetWindowDpiAwarenessContext(hwnd)
-                        if target_dpi_ctx:
-                            old_dpi_ctx = user32.SetThreadDpiAwarenessContext(target_dpi_ctx)
+                    summary = get_screen_resolution_summary()
+                    monitors = summary.get("monitors", [])
+                    pri_mon = next((m for m in monitors if m.get("is_primary")), None)
+                    pri_scale = pri_mon.get("scale", 1.0) if pri_mon else 1.0
+                    
+                    # 基于目标位置中心点精准定位目标显示器
+                    cx = x + width // 2
+                    cy = y + height // 2
+                    tgt_mon = None
+                    for m in monitors:
+                        mx = m.get("x", 0)
+                        my = m.get("y", 0)
+                        mw = m.get("width", 1920)
+                        mh = m.get("height", 1080)
+                        if mx <= cx < mx + mw and my <= cy < my + mh:
+                            tgt_mon = m
+                            break
+                    if not tgt_mon:
+                        tgt_mon = pri_mon or (monitors[0] if monitors else {})
+                    
+                    tgt_scale = tgt_mon.get("scale", 1.0)
+                    ratio = pri_scale / tgt_scale if tgt_scale > 0 else 1.0
+                    if abs(ratio - 1.0) > 0.01:
+                        call_x = int(round(x / ratio))
+                        call_y = int(round(y / ratio))
+                        call_w = int(round(width / ratio))
+                        call_h = int(round(height / ratio))
                 except Exception:
                     pass
 
             try:
                 # 一次性原子设定窗口坐标与大小，并触发系统刷新重绘
-                success = bool(user32.SetWindowPos(hwnd, 0, x, y, width, height, flags))
+                success = bool(user32.SetWindowPos(hwnd, 0, call_x, call_y, call_w, call_h, flags))
 
                 # 🛡️ 跨屏/跨 DPI 二次补偿校准与防拉伸保护 (Anti-Stretch Guard)
                 # 给 DWM 与 Win32 消息队列 40ms 处理跨屏 DPI 上下文切换
@@ -1261,11 +1299,11 @@ def set_window_hwnd_pos(hwnd, pos_str: str, title: str = ""):
                 elif is_sub_win and (cur_w > width * 1.3 or (cur_w > 1200 and width < 600)):
                     # 🛡️ 核心防拉伸保护：若附属浮窗被宿主 Dock 引擎横向拉长为版面长条，强制纠偏压回配置尺寸
                     need_reapply = True
-                elif abs(cur_w - width) > 4 or abs(cur_h - height) > 4 or abs(cur_l - x) > 4 or abs(cur_t - y) > 4:
+                elif not is_tdx_sub_win and (abs(cur_w - width) > 4 or abs(cur_h - height) > 4 or abs(cur_l - x) > 4 or abs(cur_t - y) > 4):
                     need_reapply = True
 
                 if need_reapply:
-                    user32.SetWindowPos(hwnd, 0, x, y, width, height, flags)
+                    user32.SetWindowPos(hwnd, 0, call_x, call_y, call_w, call_h, flags)
 
                 if success and not is_sub_win:
                     # 🛡️ 针对东方财富等常规独立主窗口：补发移动结束消息，通知其 DirectUI/CEF 引擎刷新自愈，避免需要手动拖动一次才能恢复比例
@@ -1276,11 +1314,7 @@ def set_window_hwnd_pos(hwnd, pos_str: str, title: str = ""):
 
                 return success
             finally:
-                if target_dpi_ctx and old_dpi_ctx:
-                    try:
-                        user32.SetThreadDpiAwarenessContext(old_dpi_ctx)
-                    except Exception:
-                        pass
+                pass
     except Exception as e:
         print(f"Error setting window pos for HWND {hwnd}: {e}")
     return False
