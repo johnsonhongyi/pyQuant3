@@ -154,7 +154,10 @@ def test_single_authority_and_failed_replace_preserve_previous(state, tmp_path, 
     assert hp.save_hot_pool_state(state, str(authority), str(replica))
     assert not replica.exists()
     state.last_valid_ts = TS + 60
-    monkeypatch.setattr(hp, "replace_with_retry", Mock(side_effect=PermissionError("locked")))
+    from ats import snapshot_codec as codec, persistence_lock
+    monkeypatch.setattr(persistence_lock, "replace_with_retry", Mock(side_effect=PermissionError("locked")))
+    monkeypatch.setattr(codec.client, "request", lambda frozen, kind, directory, is_test:
+                        codec.commit_snapshot(codec.thaw(frozen, kind), directory, is_test))
     assert not hp.save_hot_pool_state(state, str(authority), str(replica))
     assert hp.load_hot_pool_state(DAY, str(authority)).last_valid_ts == TS
     assert not list(authority.glob("*.tmp"))

@@ -5,6 +5,7 @@ import time
 import threading
 import tracemalloc
 import numpy as np
+import pytest
 
 from ats.fusion import hot_pool as hp
 from ats.fusion import hot_pool_history as hph
@@ -39,6 +40,9 @@ def test_load_and_save_hot_pool_cache_and_fast_header_check(tmp_path, monkeypatc
     state.quote_volume_references = {"000001": [[state.last_valid_ts], [100.0]]}
     state.local_turnover_state = {"000001": {"last_ts": state.last_valid_ts, "points": [[1, 2]]}}
     assert hp.save_hot_pool_state(state, str(tmp_path))
+    fingerprints={path.name:(path.stat().st_size,path.stat().st_mtime_ns) for path in tmp_path.iterdir()}
+    assert hp.save_hot_pool_state(state, str(tmp_path))
+    assert fingerprints == {path.name:(path.stat().st_size,path.stat().st_mtime_ns) for path in tmp_path.iterdir()}
 
     loaded_1 = hp.load_hot_pool_state("2026-11-13", str(tmp_path))
     loaded_2 = hp.load_hot_pool_state("2026-11-13", str(tmp_path))
@@ -168,18 +172,19 @@ def test_public_snapshot_is_detached_and_busy_failure_retries_latest(tmp_path, m
     assert snapshot["observation_history"]["000001"][0] == {"supported_buckets": [1], "changes": [{"stage": "A"}]}
     entered, release = threading.Event(), threading.Event()
     written = []
-    real_write = hp._write_hot_pool_payload
+    from ats.snapshot_codec import client, thaw
+    real_write = client.request
 
-    def write(day, payload, *args, **kwargs):
-        written.append(json.loads(payload))
+    def write(frozen, codec, *args, **kwargs):
+        written.append(thaw(frozen, codec))
         if len(written) == 1:
             entered.set()
             assert release.wait(5)
-            return False
-        return real_write(day, payload, *args, **kwargs)
+            return {"success": False, "error": "simulated slow disk"}
+        return real_write(frozen, codec, *args, **kwargs)
 
-    monkeypatch.setattr(hp, "_write_hot_pool_payload", write)
-    # The async path encodes under the owner lock, without allocating to_dict copies.
+    monkeypatch.setattr(client, "request", write)
+    # The async path freezes without allocating to_dict copies.
     monkeypatch.setattr(state, "to_dict", lambda: (_ for _ in ()).throw(AssertionError("large detached copy")))
     hp.save_hot_pool_state_async(state, str(tmp_path))
     first = hp._last_save_future
@@ -203,6 +208,79 @@ def test_public_snapshot_is_detached_and_busy_failure_retries_latest(tmp_path, m
     hp.save_hot_pool_state_async(state, str(tmp_path))
     assert hp.flush_hot_pool_saves()
     assert hp.load_hot_pool_state(state.current_trade_date, str(tmp_path)).observation_history["000001"][0]["changes"][-1] == {"stage": "C"}
+
+
+@pytest.mark.parametrize("phase", ["projection", "encoding"])
+def test_snapshot_freeze_retries_mutation_without_holding_owner_lock(monkeypatch, phase):
+    from ats import snapshot_codec as codec
+    state = hp.HotPoolState()
+    state.current_trade_date = "2026-11-13"
+    state.last_valid_ts = 1
+    state.observation_history = {"000001": [{"first_ts": 1, "last_ts": 1}]}
+    original = codec.marshal.dumps if phase == "encoding" else state._snapshot_dict
+    calls = []
+    def capture(*args):
+        if not calls:
+            calls.append(True)
+            def mutate():
+                with state._state_lock:
+                    state.last_valid_ts = 2
+                    state.observation_history["000001"][0]["last_ts"] = 2
+            worker = threading.Thread(target=mutate)
+            worker.start()
+            worker.join(1)
+            assert not worker.is_alive(), "encoding still holds owner lock"
+        return original(*args)
+    if phase == "encoding":
+        monkeypatch.setattr(codec.marshal, "dumps", capture)
+    else:
+        monkeypatch.setattr(state, "_snapshot_dict", capture)
+    frozen, kind, metrics = codec.freeze_state(state)
+    captured = codec.thaw(frozen, kind)
+    assert metrics["retries"] == 1
+    assert captured["last_valid_ts"] == captured["observation_history"]["000001"][0]["last_ts"] == 2
+
+
+def test_split_checkpoint_keeps_full_history_and_projection_equivalence(tmp_path, monkeypatch):
+    from ats import snapshot_codec as codec
+    from ats.ui.hot_pool_presenter import presentation, details
+    state = hp.HotPoolState()
+    state.current_trade_date = "2026-11-13"
+    state.last_valid_ts = time.time()
+    state.seats["000001"] = hp.StockSeatState(code="000001",trade_date=state.current_trade_date,seat="NONE")
+    state.observation_history = {"000001": [
+        dict(trade_date="2026-11-12", first_ts=1, last_ts=2, last_price=10, score=70, stage="RECLAIM",
+             supported_buckets=[1,2], supported_bars=2, changes=[dict(ts=1,stage="RECLAIM")],
+             strength=dict(score=70,stage="RECLAIM")),
+        dict(trade_date="2026-11-13", first_ts=3, last_ts=4, last_price=11, score=80, stage="TREND_HOLD",
+             supported_buckets=[3,4], supported_bars=2, changes=[dict(ts=4,stage="TREND_HOLD")],
+             strength=dict(score=80,stage="TREND_HOLD",local_turnover={},daily_turnover={}))]}
+    assert hp.save_hot_pool_state(state,str(tmp_path))
+    restored=hp.load_hot_pool_state(state.current_trade_date,str(tmp_path))
+    view=hp.load_hot_pool_ui_state(state.current_trade_date,str(tmp_path))
+    assert restored.observation_history == state.observation_history
+    assert "supported_buckets" not in view.observation_history["000001"][0]
+    full_info=presentation(restored.seats["000001"],restored.observation_history["000001"],state.last_valid_ts)
+    ui_info=presentation(view.seats["000001"],view.observation_history["000001"],state.last_valid_ts)
+    assert full_info == ui_info
+    assert details(view.seats["000001"],view.observation_history["000001"],ui_info,True) == details(restored.seats["000001"],restored.observation_history["000001"],full_info,True)
+    manifest=tmp_path/('hot_pool_'+state.current_trade_date+'.json')
+    committed=manifest.read_bytes()
+    replace=__import__('ats.persistence_lock',fromlist=['replace_with_retry']).replace_with_retry
+    from ats import persistence_lock
+    def fail_manifest(source,target):
+        if str(target)==str(manifest):
+            raise OSError("manifest commit interrupted")
+        return replace(source,target)
+    data=state.to_dict()
+    data["last_valid_ts"] += 1
+    with monkeypatch.context() as scoped:
+        scoped.setattr(persistence_lock,'replace_with_retry',fail_manifest)
+        import pytest
+        with pytest.raises(OSError):
+            codec.commit_snapshot(data,str(tmp_path),True)
+    assert manifest.read_bytes()==committed
+    assert hp.load_hot_pool_state(state.current_trade_date,str(tmp_path)).last_valid_ts==state.last_valid_ts
 
 
 def test_close_commits_last_frame_before_interval(tmp_path):

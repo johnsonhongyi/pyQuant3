@@ -1205,29 +1205,18 @@ _RAMDISK_DIR_CACHE: List[Optional[str]] = []
 
 
 def _detect_ramdisk_dir() -> Optional[str]:
-    """探测高速内存盘 (Ramdisk) 路径 (如 R:\\fusion_shadow, G:\\fusion_shadow 等)。
-    若探测到有效 Ramdisk 且可写，返回对应影子快照目录，否则返回 None。
-
-    结果进程内缓存：旧实现每次取路径都要 makedirs + 写探针文件 + 删除探针，
-    在 2 秒级自动刷新下会变成高频磁盘抖动（也是 os.makedirs 被反复触发的来源）。
-    """
+    """系统自适应探测影子 RAMDisk 目录（严格禁止硬编码盘符或盲目写入探针触发阻塞）。"""
     if _RAMDISK_DIR_CACHE:
         return _RAMDISK_DIR_CACHE[0]
-    for drive in ("R:", "G:", "Z:"):
-        base = os.path.join(drive, os.sep)
-        if os.path.exists(base):
-            candidate = os.path.join(drive, "fusion_shadow")
-            try:
-                os.makedirs(candidate, exist_ok=True)
-                test_f = os.path.join(candidate, ".perm_test")
-                with open(test_f, "w") as f:
-                    f.write("ok")
-                if os.path.exists(test_f):
-                    os.remove(test_f)
-                _RAMDISK_DIR_CACHE.append(candidate)
-                return candidate
-            except Exception:
-                continue
+    try:
+        from JohnsonUtil import commonTips as cct
+        candidate = cct.get_ramdisk_path("fusion_shadow")
+        if candidate and os.path.isdir(os.path.dirname(candidate)):
+            os.makedirs(candidate, exist_ok=True)
+            _RAMDISK_DIR_CACHE.append(candidate)
+            return candidate
+    except Exception:
+        pass
     _RAMDISK_DIR_CACHE.append(None)
     return None
 

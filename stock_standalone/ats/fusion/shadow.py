@@ -1229,7 +1229,8 @@ class FusionShadow:
                 or now - getattr(self, "_hot_pool_history_attempt_ts", 0.0) < 60.0):
             return
         self._hot_pool_history_attempt_ts = now
-        self.hot_pool.history_diagnostics = dict(status="loading", asof_ts=now)
+        with self.hot_pool._state_lock:
+            self.hot_pool.history_diagnostics = dict(status="loading", asof_ts=now)
         result = {}
 
         def load_history():
@@ -1342,7 +1343,8 @@ class FusionShadow:
                     if d_ctx and getattr(d_ctx, "ok", False):
                         codes = [str(c).split(".")[0].zfill(6) for c in df_all_data.index]
                         self.hot_pool.seed_from_daily_context(day, codes, lambda c, d: d_ctx.asof(c, d), seed_ts=now)
-                        self.hot_pool.premarket_seed_completed = True
+                        with self.hot_pool._state_lock:
+                            self.hot_pool.premarket_seed_completed = True
                         self._hot_pool_seeded_day = day
 
             self._poll_hot_pool_history(day, now)
@@ -1600,57 +1602,58 @@ class FusionShadow:
             from ats.fusion.hot_pool import quote_is_fresh
             fresh_pcts = [q["percent"] for q in quotes_map.values() if quote_is_fresh(q, now)]
             mkt_pct = float(np.median(fresh_pcts)) if len(fresh_pcts) >= self.hot_pool.config.min_valid_members else None
-            self.hot_pool.market_evidence = {
-                "freshness": "same_day" if mkt_pct is not None else "unavailable",
-                "source": quote_source, "trade_date": day, "sample_count": len(fresh_pcts),
-                "market_pct": mkt_pct,
-            }
-
-            self.hot_pool.step_frame(
-                trade_date=day,
-                event_ts=now,
-                quotes_map=quotes_map,
-                daily_ctx_getter=lambda c, d: d_ctx.asof(c, d) if (d_ctx and d_ctx.ok) else {},
-                obs_evidence_map=obs_evidence_map,
-                market_pct=mkt_pct,
-                source=quote_source,
-            )
-            diagnostics = getattr(self.hot_pool, "frame_diagnostics", None)
-            if isinstance(diagnostics, dict):
-                diagnostics["selection_evidence"] = dict(df_all_data.attrs.get("selection_diagnostics") or {})
-                diagnostics["real_flow_valid"] = sum((q.get("selection_evidence") or {}).get("funds_status") == "valid"
-                                                     for q in quotes_map.values())
-                diagnostics["real_flow_sustained"] = sum((q.get("selection_evidence") or {}).get("sustained_inflow") is True
-                                                         for q in quotes_map.values())
-                diagnostics["quote_contract"] = {
-                    "volume_warmup_count": int(df_all_data.attrs.get("volume_warmup_count", 0)),
-                    "volume_reference_days": list(df_all_data.attrs.get("volume_reference_days") or []),
-                    "timestamp_columns": [name for name, _ in timestamp_columns],
-                    "raw_timestamp_samples": {name: series.head(3).astype(str).tolist()
-                                              for name, series in timestamp_columns},
-                    "timestamp_sources": dict(Counter(q["timestamp_source"] for q in quotes_map.values())),
-                    "missing_timestamp": sum(q["ts"] <= 0 for q in quotes_map.values()),
-                    "stale_timestamp": sum(0 < q["ts"] < now - 60 for q in quotes_map.values()),
-                    "future_timestamp": sum(q["ts"] > now + 60 for q in quotes_map.values()),
-                    "oldest_timestamp": min((q["ts"] for q in quotes_map.values() if q["ts"] > 0), default=None),
-                    "newest_timestamp": max((q["ts"] for q in quotes_map.values() if q["ts"] > 0), default=None),
-                    "volume_sources": dict(Counter(q.get("volume_source", "unavailable") for q in quotes_map.values())),
-                    "ratio_sources": dict(Counter(q.get("ratio_source", "unavailable") for q in quotes_map.values())),
-                    "missing_volume": sum(q["volume"] <= 0 for q in quotes_map.values()),
-                    "missing_volume_ratio": sum(q.get("ratio_source") in
-                        ("unavailable", "turnover_pct_unusable_for_volume_ratio") for q in quotes_map.values()),
+            with self.hot_pool._state_lock:
+                self.hot_pool.market_evidence = {
+                    "freshness": "same_day" if mkt_pct is not None else "unavailable",
+                    "source": quote_source, "trade_date": day, "sample_count": len(fresh_pcts),
+                    "market_pct": mkt_pct,
                 }
 
-            if "native_volume_samples" in df_all_data.attrs:
-                windows = {code: list(points) for code, points in df_all_data.attrs["native_volume_samples"].items()}
-                references = {}
-                for code, (times, quantities) in df_all_data.attrs.get("native_volume_references", {}).items():
-                    end = int(np.searchsorted(times, now, side="right"))
-                    if end:
-                        references[code] = [times[max(0, end - 20):end].tolist(), quantities[max(0, end - 20):end].tolist()]
-                with self.hot_pool._state_lock:
-                    self.hot_pool.quote_volume_windows = windows
-                    self.hot_pool.quote_volume_references = references
+                self.hot_pool.step_frame(
+                    trade_date=day,
+                    event_ts=now,
+                    quotes_map=quotes_map,
+                    daily_ctx_getter=lambda c, d: d_ctx.asof(c, d) if (d_ctx and d_ctx.ok) else {},
+                    obs_evidence_map=obs_evidence_map,
+                    market_pct=mkt_pct,
+                    source=quote_source,
+                )
+                diagnostics = getattr(self.hot_pool, "frame_diagnostics", None)
+                if isinstance(diagnostics, dict):
+                    diagnostics["selection_evidence"] = dict(df_all_data.attrs.get("selection_diagnostics") or {})
+                    diagnostics["real_flow_valid"] = sum((q.get("selection_evidence") or {}).get("funds_status") == "valid"
+                                                         for q in quotes_map.values())
+                    diagnostics["real_flow_sustained"] = sum((q.get("selection_evidence") or {}).get("sustained_inflow") is True
+                                                             for q in quotes_map.values())
+                    diagnostics["quote_contract"] = {
+                        "volume_warmup_count": int(df_all_data.attrs.get("volume_warmup_count", 0)),
+                        "volume_reference_days": list(df_all_data.attrs.get("volume_reference_days") or []),
+                        "timestamp_columns": [name for name, _ in timestamp_columns],
+                        "raw_timestamp_samples": {name: series.head(3).astype(str).tolist()
+                                                  for name, series in timestamp_columns},
+                        "timestamp_sources": dict(Counter(q["timestamp_source"] for q in quotes_map.values())),
+                        "missing_timestamp": sum(q["ts"] <= 0 for q in quotes_map.values()),
+                        "stale_timestamp": sum(0 < q["ts"] < now - 60 for q in quotes_map.values()),
+                        "future_timestamp": sum(q["ts"] > now + 60 for q in quotes_map.values()),
+                        "oldest_timestamp": min((q["ts"] for q in quotes_map.values() if q["ts"] > 0), default=None),
+                        "newest_timestamp": max((q["ts"] for q in quotes_map.values() if q["ts"] > 0), default=None),
+                        "volume_sources": dict(Counter(q.get("volume_source", "unavailable") for q in quotes_map.values())),
+                        "ratio_sources": dict(Counter(q.get("ratio_source", "unavailable") for q in quotes_map.values())),
+                        "missing_volume": sum(q["volume"] <= 0 for q in quotes_map.values()),
+                        "missing_volume_ratio": sum(q.get("ratio_source") in
+                            ("unavailable", "turnover_pct_unusable_for_volume_ratio") for q in quotes_map.values()),
+                    }
+
+                if "native_volume_samples" in df_all_data.attrs:
+                    windows = {code: list(points) for code, points in df_all_data.attrs["native_volume_samples"].items()}
+                    references = {}
+                    for code, (times, quantities) in df_all_data.attrs.get("native_volume_references", {}).items():
+                        end = int(np.searchsorted(times, now, side="right"))
+                        if end:
+                            references[code] = [times[max(0, end - 20):end].tolist(), quantities[max(0, end - 20):end].tolist()]
+                    with self.hot_pool._state_lock:
+                        self.hot_pool.quote_volume_windows = windows
+                        self.hot_pool.quote_volume_references = references
 
             # 3. 每15秒合并待写状态；内容未变不重写，成功持久化后才确认。
             cur_valid_ts = float(getattr(self.hot_pool, "last_valid_ts", 0.0) or 0.0)

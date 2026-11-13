@@ -17,6 +17,12 @@ except Exception:
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if "--snapshot-worker" in sys.argv[1:]:
+        from ats.snapshot_codec import worker_main
+        sys.exit(worker_main())
+    if "--offline-validation" in sys.argv[1:]:
+        from tools.ats_offline_validation import main as offline_validation_main
+        sys.exit(offline_validation_main([arg for arg in sys.argv[1:] if arg != "--offline-validation"]))
     if "--memory-stress" in sys.argv[1:]:
         from tools.ats_memory_stress import main as memory_stress_main
         sys.exit(memory_stress_main([arg for arg in sys.argv[1:] if arg != "--memory-stress"]))

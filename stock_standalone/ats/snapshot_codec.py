@@ -1,0 +1,283 @@
+"""Versioned snapshots: short owner locks, isolated encoding, atomic recovery manifests."""
+import atexit
+import gzip
+import hashlib
+import json
+import marshal
+import os
+import pickle
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+
+class SnapshotBusy(RuntimeError):
+    pass
+
+
+class SnapshotLock:
+    """RLock-compatible epoch detects every cooperating mutation, including direct edits."""
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.epoch = 0
+
+    def acquire(self, *args, **kwargs):
+        acquired = self._lock.acquire(*args, **kwargs)
+        if acquired:
+            self.epoch += 1
+        return acquired
+
+    def release(self):
+        self.epoch += 1
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *args):
+        self.release()
+
+
+def freeze_state(state):
+    """Freeze outside the lock; discard any copy spanning a state transaction."""
+    for attempt in range(3):
+        with state._state_lock:
+            started = time.perf_counter()
+            expected = getattr(state._state_lock, "epoch", 0) + 1
+            # Compatibility for explicitly supplied legacy locks.
+            if not hasattr(state._state_lock, "epoch"):
+                frozen = pickle.dumps(state._snapshot_dict(), protocol=5)
+                return frozen, "pickle", dict(lock_ms=(time.perf_counter()-started)*1000, retries=attempt)
+            lock_ms = (time.perf_counter() - started) * 1000
+        started = time.perf_counter()
+        try:
+            borrowed = state._snapshot_dict()
+            try:
+                frozen, codec = marshal.dumps(borrowed, 4), "marshal"
+            except ValueError:
+                frozen, codec = pickle.dumps(borrowed, protocol=5), "pickle"
+        except RuntimeError:
+            if state._state_lock.epoch != expected:
+                continue
+            raise
+        if state._state_lock.epoch == expected:
+            return frozen, codec, dict(lock_ms=lock_ms, freeze_ms=(time.perf_counter()-started)*1000,
+                                       retries=attempt)
+    raise SnapshotBusy("state changed during snapshot freeze; latest state remains pending")
+
+
+def thaw(frozen, codec):
+    return marshal.loads(frozen) if codec == "marshal" else pickle.loads(frozen)
+
+
+def ui_projection(data):
+    """All display dates/signals survive; full cold evidence stays in the checkpoint."""
+    view = dict(data)
+    for key in ("price_windows", "quote_volume_windows", "quote_volume_references", "local_turnover_state"):
+        view[key] = {}
+    view["observation_history"] = {
+        code: [{key: value for key, value in row.items()
+                if key != "supported_buckets" and (key != "strength" or index == len(rows)-1)}
+               for index, row in enumerate(rows)]
+        for code, rows in data.get("observation_history", {}).items()}
+    view["frame_diagnostics"] = dict(data.get("frame_diagnostics") or {}, history_projection="display_summary")
+    return view
+
+
+def _gzip_temp(data, directory):
+    fd, path = tempfile.mkstemp(prefix=".hot-pool-", suffix=".tmp", dir=directory)
+    try:
+        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        with os.fdopen(fd, "wb") as raw:
+            with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1, mtime=0) as stream:
+                stream.write(encoded)
+            raw.flush()
+            os.fsync(raw.fileno())
+        return path, len(encoded)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if os.path.exists(path):
+            os.unlink(path)
+        raise
+
+
+def commit_snapshot(data, directory, is_test, content_digest=None):
+    from ats.persistence_lock import directory_write_lock, replace_with_retry
+    day = data.get("current_trade_date")
+    if not day or len(day) != 10 or any(c not in "0123456789-" for c in day):
+        raise ValueError("invalid checkpoint date")
+    os.makedirs(directory, exist_ok=True)
+    revision = uuid.uuid4().hex
+    data = dict(data, environment="test" if is_test else "production", schema_version=3,
+                snapshot_revision=revision)
+    manifest_path = os.path.join(directory, "hot_pool_" + day + ".json")
+    if content_digest and os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as stream:
+            previous = json.load(stream)
+        if (previous.get("content_digest") == content_digest
+                and previous.get("environment") == data["environment"]
+                and all(os.path.isfile(os.path.join(directory, previous.get(key, "")))
+                        for key in ("checkpoint", "ui"))):
+            return dict(success=True, unchanged=True)
+    checkpoint_temp = ui_temp = manifest_temp = None
+    try:
+        checkpoint_temp, full_bytes = _gzip_temp(data, directory)
+        ui_temp, ui_bytes = _gzip_temp(ui_projection(data), directory)
+        # Encoding/fsync of large objects happens before cross-process exclusion.
+        with directory_write_lock(directory):
+            previous = {}
+            if os.path.exists(manifest_path):
+                with open(manifest_path, "r", encoding="utf-8") as stream:
+                    previous = json.load(stream)
+                if float(previous.get("last_valid_ts") or 0) > float(data.get("last_valid_ts") or 0):
+                    return dict(success=False, error="newer checkpoint already committed")
+            slot = 1 - int(previous.get("slot", 1))
+            base = "hot_pool_" + day
+            checkpoint = base + ".checkpoint." + str(slot) + ".json.gz"
+            projection = base + ".ui." + str(slot) + ".json.gz"
+            replace_with_retry(checkpoint_temp, os.path.join(directory, checkpoint))
+            checkpoint_temp = None
+            replace_with_retry(ui_temp, os.path.join(directory, projection))
+            ui_temp = None
+            manifest = {key: data[key] for key in ("current_trade_date", "last_valid_ts", "environment", "schema_version", "snapshot_revision")}
+            manifest.update(slot=slot, checkpoint=checkpoint, ui=projection, content_digest=content_digest)
+            fd, manifest_temp = tempfile.mkstemp(prefix=".hot-pool-manifest-", dir=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(manifest, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            replace_with_retry(manifest_temp, manifest_path)
+            manifest_temp = None
+        return dict(success=True, full_json_bytes=full_bytes, ui_json_bytes=ui_bytes,
+                    checkpoint_bytes=os.path.getsize(os.path.join(directory, checkpoint)),
+                    ui_bytes=os.path.getsize(os.path.join(directory, projection)), revision=revision)
+    finally:
+        for temporary in (checkpoint_temp, ui_temp, manifest_temp):
+            if temporary and os.path.exists(temporary):
+                os.unlink(temporary)
+
+
+def read_snapshot(raw_manifest, directory, ui_only, return_data=False):
+    manifest = json.loads(raw_manifest)
+    if manifest.get("schema_version") != 3 or "checkpoint" not in manifest:
+        return (raw_manifest, manifest) if return_data else raw_manifest
+    filename = manifest.get("ui" if ui_only else "checkpoint")
+    prefix = "hot_pool_" + str(manifest.get("current_trade_date")) + "."
+    if not isinstance(filename, str) or os.path.basename(filename) != filename or not filename.startswith(prefix):
+        raise ValueError("invalid checkpoint reference")
+    with gzip.open(os.path.join(directory, filename), "rb") as stream:
+        raw = stream.read()
+    data = json.loads(raw)
+    if any(data.get(key) != manifest.get(key) for key in ("snapshot_revision", "current_trade_date", "last_valid_ts", "environment")):
+        raise SnapshotBusy("checkpoint generation changed during read")
+    return (raw, data) if return_data else raw
+
+
+def _read_exact(stream, count):
+    chunks = bytearray()
+    while len(chunks) < count:
+        part = stream.read(count-len(chunks))
+        if not part:
+            raise EOFError("snapshot worker pipe closed")
+        chunks.extend(part)
+    return bytes(chunks)
+
+
+def worker_main():
+    incoming, outgoing = sys.stdin.buffer, sys.stdout.buffer
+    while True:
+        try:
+            size = struct.unpack("!I", _read_exact(incoming, 4))[0]
+            if not size:
+                return 0
+            if size > 65536:
+                raise ValueError("invalid worker header")
+            header = json.loads(_read_exact(incoming, size))
+            length = int(header["length"])
+            if not 0 < length <= 512 * 1024 * 1024:
+                raise ValueError("invalid snapshot size")
+            frozen = _read_exact(incoming, length)
+        except EOFError:
+            return 0
+        try:
+            digest = hashlib.blake2b(frozen, digest_size=16).hexdigest()
+            result = commit_snapshot(thaw(frozen, header["codec"]), header["directory"], header["is_test"], digest)
+        except Exception as exc:
+            result = dict(success=False, error=type(exc).__name__ + ": " + str(exc))
+        encoded = json.dumps(result).encode("utf-8")
+        outgoing.write(struct.pack("!I", len(encoded)) + encoded)
+        outgoing.flush()
+
+
+class CodecClient:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.process = None
+
+    def request(self, frozen, codec, directory, is_test, timeout=30):
+        with self.lock:
+            if self.process is None or self.process.poll() is not None:
+                frozen_runtime = bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
+                command = [sys.executable, "--snapshot-worker"] if frozen_runtime else [sys.executable, "-m", "ats.snapshot_codec", "--worker"]
+                env = dict(os.environ)
+                env["PYTHONPATH"] = os.pathsep.join(os.path.abspath(p) for p in sys.path if p and os.path.isdir(p))
+                self.process = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.PIPE,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            process = self.process
+            done, response = threading.Event(), {}
+            def exchange():
+                try:
+                    header = json.dumps(dict(length=len(frozen), codec=codec, directory=directory, is_test=is_test)).encode("utf-8")
+                    process.stdin.write(struct.pack("!I", len(header)) + header)
+                    process.stdin.write(frozen)
+                    process.stdin.flush()
+                    size = struct.unpack("!I", _read_exact(process.stdout, 4))[0]
+                    response.update(json.loads(_read_exact(process.stdout, size)))
+                except Exception as exc:
+                    response.update(success=False, error=str(exc))
+                finally:
+                    done.set()
+            threading.Thread(target=exchange, name="HotPoolCodecPipe", daemon=True).start()
+            if not done.wait(timeout):
+                process.kill()
+                done.wait(2)
+                response.update(success=False, error="snapshot codec timed out")
+            if not response.get("success") and (not done.is_set() or "revision" not in response):
+                # A partial pipe frame must never be consumed by the next request.
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=3)
+            return response
+
+    def close(self):
+        process = self.process
+        if process is None or process.poll() is not None:
+            return
+        if self.lock.acquire(timeout=.1):
+            try:
+                process.stdin.write(struct.pack("!I", 0))
+                process.stdin.flush()
+                process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                process.kill()
+            finally:
+                self.lock.release()
+        else:
+            process.kill()
+
+
+client = CodecClient()
+atexit.register(client.close)
+
+
+if __name__ == "__main__" and "--worker" in sys.argv:
+    sys.exit(worker_main())

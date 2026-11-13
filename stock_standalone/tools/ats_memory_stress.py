@@ -40,6 +40,8 @@ def main(argv=None):
         if event != "open" or not isinstance(values[0], (str, bytes, os.PathLike)):
             return
         path = os.path.normcase(os.path.abspath(os.fsdecode(values[0])))
+        if path == os.path.normcase(os.path.abspath(os.devnull)):
+            return
         mode, flags = values[1], values[2]
         writing = (isinstance(mode, str) and any(char in mode for char in "wax+")) or bool(
             flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
@@ -49,9 +51,14 @@ def main(argv=None):
             inside = False
         if writing and not inside:
             raise PermissionError("stress writes must remain inside its output directory")
-        if path != source_key and (os.path.splitdrive(path)[0] == "g:" or
-                                  path.startswith(os.path.normcase(r"D:\JohnsonProgram\instockMonitorTK") + os.sep)):
-            raise PermissionError("production caches are excluded from this workload")
+        # 放行：当前可执行文件自身及系统临时文件
+        if path == os.path.normcase(os.path.abspath(sys.executable)):
+            return
+        from JohnsonUtil import commonTips as cct
+        ram_path = cct.get_ramdisk_path("")
+        ram_drive = (os.path.splitdrive(os.path.abspath(ram_path))[0].casefold()) if ram_path else ""
+        if path != source_key and ram_drive and os.path.splitdrive(path)[0].casefold() == ram_drive:
+            raise PermissionError("production RAMDisk cache is excluded from this workload")
     sys.addaudithook(filesystem_guard)
     # sector/context imports otherwise initialize the live HDF/Sina provider.
     hdf_provider = types.ModuleType("JSONData.tdx_hdf5_api")
@@ -67,6 +74,7 @@ def main(argv=None):
     import psutil
     from ats.fusion import hot_pool as hp
     from ats.fusion.hot_pool_history import record_strength
+    from ats.snapshot_codec import client
     # No daily/minute caches, external membership maps, UI or order kernel are opened.
     class Sectors:
         def get(self, code):
@@ -81,10 +89,15 @@ def main(argv=None):
     process = psutil.Process()
     samples, peaks, stop = [], {"private": 0, "working_set": 0}, threading.Event()
     def memory():
-        value = process.memory_info()
-        peaks["private"] = max(peaks["private"], int(getattr(value, "peak_pagefile", 0)))
-        peaks["working_set"] = max(peaks["working_set"], int(getattr(value, "peak_wset", 0)))
-        return dict(private=int(getattr(value, "private", value.rss)), working_set=int(value.rss))
+        private = working_set = 0
+        for member in [process] + process.children(recursive=True):
+            try:
+                value = member.memory_info()
+                private += int(getattr(value, "private", value.rss))
+                working_set += int(value.rss)
+            except psutil.Error:
+                pass
+        return dict(private=private, working_set=working_set)
     def monitor():
         while not stop.wait(.05):
             value = memory()
@@ -118,7 +131,7 @@ def main(argv=None):
                     daily_turnover=dict(status="observed", samples=10),
                     local_turnover=dict(status="direction_estimate", observed_amount_yuan=1e8,
                                         direction_amount_yuan=1e7, volume_ratio=1.2))
-    updates, encode_ms, checkpoint_bytes = 0, [], 0
+    updates, encode_ms, checkpoint_bytes, checkpoint_ms, freeze_ms = 0, [], 0, [], []
     last_report = 0
     failed = []
     try:
@@ -138,11 +151,11 @@ def main(argv=None):
             if elapsed - last_report >= 3600 or step == steps - 1:
                 pool.last_valid_ts = stamp
                 tick = time.perf_counter()
-                saved_day, payload, valid_ts = hp._encode_hot_pool_state(pool)
-                encode_ms.append((time.perf_counter() - tick) * 1000)
-                checkpoint_bytes += len(payload.encode("utf-8"))
-                assert hp._write_hot_pool_payload(saved_day, payload, str(output), last_valid_ts=valid_ts)
-                del payload
+                assert hp.save_hot_pool_state(pool, str(output))
+                checkpoint_ms.append((time.perf_counter() - tick) * 1000)
+                encode_ms.append(pool._snapshot_metrics["lock_ms"])
+                freeze_ms.append(pool._snapshot_metrics.get("freeze_ms", 0))
+                checkpoint_bytes += pool._snapshot_metrics.get("checkpoint_bytes", 0) + pool._snapshot_metrics.get("ui_bytes", 0)
                 restored = hp.load_hot_pool_state(day, str(output))
                 assert restored is not None and restored.last_valid_ts == stamp
                 assert restored.observation_history[codes[0]][-1]["first_ts"] == begin + args.tick_seconds
@@ -172,6 +185,7 @@ def main(argv=None):
             peaks[key] = max(peaks[key], current[key])
         if peaks["private"] > args.private_limit_mib * 1048576:
             failed.append("peak_private_memory_limit_exceeded")
+        client.close()
         result = dict(scope="history/snapshot components; excludes GUI, IPC, full step_frame and real-time 4h soak",
                       external_hdf_provider_stubbed=True,
                       path_provider_stubbed=True,
@@ -181,6 +195,8 @@ def main(argv=None):
                       workload_complete=updates == steps * len(codes),
                       updates=updates, initial_history_rows=input_rows, samples=samples,
                       peak_bytes=peaks, encode_ms=encode_ms, checkpoint_bytes=checkpoint_bytes,
+                      snapshot_lock_ms=encode_ms, freeze_ms=freeze_ms, checkpoint_ms=checkpoint_ms,
+                      memory_scope="parent plus codec child",
                       encode_limit_ms=args.encode_limit_ms,
                       memory_gate_passed=updates == steps * len(codes) and bool(samples) and not any(
                           "memory" in reason or "growth" in reason for reason in failed),

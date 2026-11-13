@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ats.fusion.sector import SectorMap, ThemeMap, get_sector_map, get_theme_map
 from ats.fusion.structure_strength import build_structure_strength
+from ats.snapshot_codec import SnapshotLock
 
 def _app_root() -> str:
     from sys_utils import get_app_root
@@ -716,7 +717,7 @@ class HotPoolState:
         sector_engine: Optional[SectorPulseEngine] = None,
     ):
         # 保留现有生产参数；配置名称和标志不代表已取得留出实证。
-        self._state_lock = threading.RLock()
+        self._state_lock = SnapshotLock()
         self.config = config or HotPoolCalibratedConfig()
         self.sector_engine = sector_engine or SectorPulseEngine(config=self.config)
 
@@ -2037,7 +2038,7 @@ class HotPoolState:
         彻底消除每秒对全市场 5581 股票历史 Tick 窗口的核弹级 deepcopy！
         """
         snap = HotPoolState.__new__(HotPoolState)
-        snap._state_lock = threading.RLock()
+        snap._state_lock = SnapshotLock()
         snap.config = self.config
         snap.sector_engine = SectorPulseEngine(config=self.config)
         snap.sector_engine.pulses = dict(self.sector_engine.pulses)
@@ -2080,7 +2081,7 @@ class HotPoolState:
         return copy.deepcopy(self._snapshot_dict())
 
     def _snapshot_dict(self) -> Dict[str, Any]:
-        """Borrow nested values only while the caller holds _state_lock."""
+        """Borrow values under the owner lock or a validated SnapshotLock epoch."""
         active_codes = set(self.seats.keys()) | set(self.candidates.keys()) | set(self._intraday_activated_codes)
         return {
             "current_trade_date": self.current_trade_date,
@@ -2111,6 +2112,30 @@ class HotPoolState:
             "recovery_needs_warmup": self._recovery_needs_warmup,
             "config": asdict(self.config),
         }
+
+    @classmethod
+    def from_ui_dict(cls, data: Dict[str, Any]) -> HotPoolState:
+        """从字典极速恢复 UI 展示快照（耗时由 2 秒压至数十毫秒，消除 UI 线程停顿）。"""
+        cfg_data = data.get("config") or {}
+        cfg = HotPoolProvisionalConfig(**{k: v for k, v in cfg_data.items() if k in HotPoolProvisionalConfig.__dataclass_fields__})
+        instance = cls(config=cfg)
+        instance.current_trade_date = data.get("current_trade_date", "")
+        instance.last_valid_ts = data.get("last_valid_ts", 0.0)
+        instance.intraday_activated_count = int(data.get("intraday_activated_count", 0))
+        for c, ca_d in (data.get("candidates") or {}).items():
+            instance.candidates[c] = CandidateActivation.from_dict(ca_d)
+        for c, st_d in (data.get("seats") or {}).items():
+            instance.seats[c] = StockSeatState.from_dict(st_d)
+        instance.evicted_history = data.get("evicted_history") or {}
+        instance.events_log = list(data.get("events_log") or [])[-300:]
+        instance.alerts_log = list(data.get("alerts_log") or [])[-300:]
+        instance.prime_leader_by_sector = dict(data.get("prime_leader_by_sector") or {})
+        instance.market_evidence = dict(data.get("market_evidence") or {})
+        instance.frame_diagnostics = dict(data.get("frame_diagnostics") or {})
+        instance.observation_history = data.get("observation_history") or {}
+        instance.history_diagnostics = dict(data.get("history_diagnostics") or {})
+        instance.premarket_seed_completed = bool(data.get("premarket_seed_completed", False))
+        return instance
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> HotPoolState:
@@ -2220,14 +2245,30 @@ def save_hot_pool_state_async(
 
 
 def _encode_hot_pool_state(state):
-    # The only borrowed snapshot is encoded before releasing its owner lock.
-    with state._state_lock:
-        data = state._snapshot_dict()
-        data["environment"] = "test" if _is_running_pytest() else "production"
-        data["schema_version"] = 2
-        return (data["current_trade_date"] or time.strftime("%Y-%m-%d"),
-                json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
-                _finite(data["last_valid_ts"]))
+    """Legacy string API; production saves use the isolated codec process."""
+    from ats.snapshot_codec import freeze_state, thaw
+    frozen, codec, metrics = freeze_state(state)
+    state._snapshot_metrics = metrics
+    data = thaw(frozen, codec)
+    data.update(environment="test" if _is_running_pytest() else "production", schema_version=2)
+    return (data["current_trade_date"] or time.strftime("%Y-%m-%d"),
+            json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+            _finite(data["last_valid_ts"]))
+
+
+def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None):
+    from ats.snapshot_codec import freeze_state, client
+    target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
+    if target_dir is None:
+        return False
+    os.makedirs(target_dir, exist_ok=True)
+    frozen, codec, metrics = freeze_state(state)
+    state._snapshot_metrics = metrics
+    result = client.request(frozen, codec, target_dir, _is_running_pytest())
+    state._snapshot_metrics.update(result)
+    if not result.get("success"):
+        logger.warning("[HotPool] 检查点未提交: %s", result.get("error", "unknown"))
+    return bool(result.get("success"))
 
 
 def _drain_hot_pool_saves():
@@ -2239,8 +2280,7 @@ def _drain_hot_pool_saves():
             job = _pending_hot_pool_saves.pop(key)
         try:
             state, log_dir, ramdisk_dir = job
-            day, payload, stamp = _encode_hot_pool_state(state)
-            success = _write_hot_pool_payload(day, payload, log_dir, ramdisk_dir, last_valid_ts=stamp)
+            success = _commit_hot_pool_snapshot(state, log_dir, ramdisk_dir)
         except Exception:
             logger.exception("[HotPool] 后台快照写入失败")
             success = False
@@ -2305,8 +2345,11 @@ def save_hot_pool_state(
     ramdisk_dir: Optional[str] = None,
 ) -> bool:
     """跨进程原子持久化当前交易日热榜状态 (同步版本)。"""
-    day, payload, last_ts = _encode_hot_pool_state(state)
-    return _write_hot_pool_payload(day, payload, log_dir, ramdisk_dir, last_valid_ts=last_ts)
+    try:
+        return _commit_hot_pool_snapshot(state, log_dir, ramdisk_dir)
+    except Exception as exc:
+        logger.warning("[HotPool] 检查点未提交: %s", exc)
+        return False
 
 
 _test_state_dir: Optional[str] = None
@@ -2430,7 +2473,7 @@ def load_hot_pool_ui_state(day: str, log_dir: Optional[str] = None, ramdisk_dir:
     return _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only=True)
 
 
-def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only):
+def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
     target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
     if target_dir is None:
         return None
@@ -2441,7 +2484,7 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only):
         st = os.stat(p)
         signature = (st.st_mtime_ns, st.st_size, st.st_ino)
         is_test = _is_running_pytest()
-        cache_key = (day, target_dir, is_test)
+        cache_key = (day, target_dir, is_test, ui_only)
         with _IO_CACHE_LOCK:
             cached = _LOADED_HOT_POOL_CACHE.get(cache_key)
             if cached is not None and cached[0] != signature:
@@ -2450,12 +2493,14 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only):
                 return cached[2].create_ui_snapshot()
         if cached is not None:
             raw = cached[1]
+            data = json.loads(raw)
         else:
             with open(p, "rb") as f:
                 raw = f.read()
                 st = os.fstat(f.fileno())
                 signature = (st.st_mtime_ns, st.st_size, st.st_ino)
-        data = json.loads(raw)
+            from ats.snapshot_codec import read_snapshot
+            raw, data = read_snapshot(raw, target_dir, ui_only, return_data=True)
         if data.get("current_trade_date") != day:
             raise ValueError("snapshot trade_date mismatch")
         if not _is_running_pytest() and data.get("environment") == "test":
@@ -2464,16 +2509,27 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only):
             for code, item in (data.get(collection) or {}).items():
                 if not (str(code).isdigit() and len(str(code)) == 6 and item.get("trade_date") == day):
                     raise ValueError("invalid snapshot code/trade_date")
+        if ui_only:
+            projection = HotPoolState.from_ui_dict(data)
+            with _IO_CACHE_LOCK:
+                if len(_LOADED_HOT_POOL_CACHE) >= 2 and cache_key not in _LOADED_HOT_POOL_CACHE:
+                    oldest = next(iter(_LOADED_HOT_POOL_CACHE))
+                    _LOADED_HOT_POOL_CACHE.pop(oldest, None)
+                _LOADED_HOT_POOL_CACHE[cache_key] = (signature, raw, projection)
+            return projection.create_ui_snapshot()
+
         loaded = HotPoolState.from_dict(data)
-        projection = loaded.create_ui_snapshot() if ui_only else (cached[2] if cached else None)
+        projection = cached[2] if cached else None
         with _IO_CACHE_LOCK:
             if len(_LOADED_HOT_POOL_CACHE) >= 2 and cache_key not in _LOADED_HOT_POOL_CACHE:
                 oldest = next(iter(_LOADED_HOT_POOL_CACHE))
                 _LOADED_HOT_POOL_CACHE.pop(oldest, None)
-            # Immutable bytes cannot be changed by a restored producer or a UI overlay.
             _LOADED_HOT_POOL_CACHE[cache_key] = (signature, raw, projection)
-        return projection.create_ui_snapshot() if ui_only else loaded
+        return loaded
     except Exception as exc:
+        from ats.snapshot_codec import SnapshotBusy
+        if isinstance(exc, SnapshotBusy) and _retry == 0:
+            return _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=1)
         logger.warning("[HotPool] 读取状态异常 %s: %s", p, exc)
         return None
 
