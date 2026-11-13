@@ -16,7 +16,8 @@ import signal
 import atexit
 import multiprocessing
 import threading
-from typing import List, Optional, Tuple
+from datetime import datetime
+from typing import List, Optional, Tuple, Dict, Any
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
@@ -264,6 +265,131 @@ def save_launcher_holdings_windows(force: bool = False, allow_empty: bool = Fals
         print(f"[SBC Launcher] 保存持仓盯盘窗口异常: {err}")
         return False
     return True
+
+
+def get_sbc_screen_count() -> int:
+    """获取当前盯盘环境物理屏幕数量"""
+    screens = QApplication.screens()
+    return max(1, len(screens)) if screens else 1
+
+
+def get_launcher_snapshots_info(screen_count: Optional[int] = None) -> Dict[int, dict]:
+    """
+    获取指定屏幕组 (默认当前物理屏幕数) 下的 3 个手动快照槽位信息。
+    返回: {1: {...}, 2: {...}, 3: {...}}
+    """
+    sc = screen_count if (screen_count is not None and screen_count > 0) else get_sbc_screen_count()
+    cfg_path = _get_launcher_layout_cfg_path()
+    data = {}
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            pass
+
+    group_data = data.get(f"screen_group_{sc}", {})
+    slots_info = {}
+    for slot in (1, 2, 3):
+        snap = group_data.get(f"snapshot_{slot}")
+        if not snap and slot <= len(data.get("recent_history_snapshots", [])):
+            # 兼容回退读取最近历史快照
+            hist_snaps = data.get("recent_history_snapshots", [])
+            if isinstance(hist_snaps, list) and slot <= len(hist_snaps):
+                cand = hist_snaps[slot - 1]
+                if isinstance(cand, dict) and (cand.get("windows") or cand.get("codes")):
+                    snap = cand
+
+        if isinstance(snap, dict) and (snap.get("windows") or snap.get("codes")):
+            t = snap.get("time", "")
+            ymd = snap.get("date_ymd", t[:10] if len(t) >= 10 else "")
+            w_cnt = len(snap.get("windows", [])) or len(snap.get("codes", []))
+            c_list = snap.get("codes", [])
+            slots_info[slot] = {
+                "slot": slot,
+                "screen_count": snap.get("screen_count", sc),
+                "exists": True,
+                "time": t,
+                "date_ymd": ymd,
+                "window_count": w_cnt,
+                "codes": c_list,
+                "label": f"槽位 {slot}: {t} ({w_cnt}只标的)" if t else f"槽位 {slot}: ({w_cnt}只标的)",
+                "snapshot": snap
+            }
+        else:
+            slots_info[slot] = {
+                "slot": slot,
+                "screen_count": sc,
+                "exists": False,
+                "time": "",
+                "date_ymd": "",
+                "window_count": 0,
+                "codes": [],
+                "label": f"槽位 {slot}: [空 / 未保存]",
+                "snapshot": None
+            }
+    return slots_info
+
+
+def save_launcher_holdings_snapshot(slot: int = 1, screen_count: Optional[int] = None) -> dict:
+    """
+    【📍 手动保存盯盘快照】
+    全面持久化当前所有打开的盯盘窗口，支持按不同屏幕数量进行多组持久化 (每组 3 个槽位)。
+    """
+    slot = max(1, min(3, int(slot)))
+    sc = screen_count if (screen_count is not None and screen_count > 0) else get_sbc_screen_count()
+
+    # 1. 先触发一次集中抓取与校验
+    save_launcher_holdings_windows(force=True)
+
+    cfg_path = _get_launcher_layout_cfg_path()
+    data = {}
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+
+    active_list = data.get("sbc_holdings_windows", [])
+    t_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    date_ymd = datetime.now().strftime("%Y-%m-%d")
+    new_snap = {
+        "slot": slot,
+        "screen_count": sc,
+        "time": t_now,
+        "date_ymd": date_ymd,
+        "codes": [item["code"] for item in active_list if isinstance(item, dict) and item.get("code")],
+        "windows": active_list,
+        "total_windows": len(active_list)
+    }
+
+    # 写入指定屏幕组 (例如 screen_group_3)
+    group_key = f"screen_group_{sc}"
+    group_dict = data.setdefault(group_key, {})
+    group_dict["screen_count"] = sc
+    group_dict["updated_time"] = t_now
+    group_dict[f"snapshot_{slot}"] = new_snap
+
+    # 同时维护 recent_history_snapshots 保持向后兼容
+    recent = data.setdefault("recent_history_snapshots", [])
+    if isinstance(recent, list):
+        recent.insert(0, new_snap)
+        data["recent_history_snapshots"] = recent[:3]
+
+    tmp_path = cfg_path + f".tmp_{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    try:
+        if os.path.exists(cfg_path):
+            os.replace(tmp_path, cfg_path)
+        else:
+            os.rename(tmp_path, cfg_path)
+    except Exception:
+        import shutil
+        shutil.move(tmp_path, cfg_path)
+    print(f"[SBC Launcher] ✅ 成功手动保存盯盘快照 ({sc}屏-槽位{slot}): {t_now} ({len(active_list)}个窗口)")
+    return new_snap
 
 
 _sbc_shutdown_stage = 'running'
@@ -635,7 +761,7 @@ def switch_to_history_snapshot(snapshot_idx: int) -> List[SBCIntradayChartDialog
     return opened
 
 
-def restore_launcher_holdings_windows(snapshot_index: Optional[int] = None, snapshot_data: Optional[dict] = None) -> List[SBCIntradayChartDialog]:
+def restore_launcher_holdings_windows(snapshot_index: Optional[int] = None, snapshot_data: Optional[dict] = None, screen_count: Optional[int] = None) -> List[SBCIntradayChartDialog]:
     """【🚀 恢复持仓盯盘窗口】
     若指定 snapshot_index (1, 2, 3)，精准加载该组历史快照；
     未指定时优先从独立配置恢复未关闭标的，为空时自动从快照 1 灾备恢复。
@@ -744,11 +870,28 @@ def restore_launcher_holdings_windows(snapshot_index: Optional[int] = None, snap
                 snapshots = data.get("recent_history_snapshots", [])
 
                 win_list = []
-                if snapshot_data is not None or (snapshot_index is not None and isinstance(snapshots, list) and 1 <= snapshot_index <= len(snapshots)):
-                    snap = snapshot_data if snapshot_data is not None else snapshots[snapshot_index - 1]
+                if snapshot_data is not None:
+                    snap = snapshot_data
                     win_list = _snapshot_window_items(snap, data.get("sbc_period_modes", {}))
-                    snap_time = snap.get("time", "历史快照")
-                    print(f"[SBC Launcher] 操盘手指定加载第 {snapshot_index} 组历史快照 ({snap_time})，共 {len(win_list)} 个窗口...")
+                    snap_time = snap.get("time", "指定快照")
+                    print(f"[SBC Launcher] 操盘手指定加载快照 ({snap_time})，共 {len(win_list)} 个窗口...")
+                elif snapshot_index is not None:
+                    cur_sc = screen_count or get_sbc_screen_count()
+                    group_data = data.get(f"screen_group_{cur_sc}", {})
+                    snap = group_data.get(f"snapshot_{snapshot_index}")
+                    if not snap and isinstance(snapshots, list) and 1 <= snapshot_index <= len(snapshots):
+                        snap = snapshots[snapshot_index - 1]
+                    if not snap:
+                        # 扫描其他屏幕组
+                        for sc_i in (3, 2, 1):
+                            cand_g = data.get(f"screen_group_{sc_i}", {})
+                            if f"snapshot_{snapshot_index}" in cand_g:
+                                snap = cand_g[f"snapshot_{snapshot_index}"]
+                                break
+                    if snap:
+                        win_list = _snapshot_window_items(snap, data.get("sbc_period_modes", {}))
+                        snap_time = snap.get("time", "历史快照")
+                        print(f"[SBC Launcher] 操盘手指定加载第 {snapshot_index} 组历史快照 ({snap_time})，共 {len(win_list)} 个窗口...")
                 else:
                     win_list = data.get("sbc_holdings_windows") or data.get("sbc_open_windows") or []
                     # 💡 灾备兜底：若当前 win_list 为空，优先从 recent_history_snapshots[0] 历史快照提取

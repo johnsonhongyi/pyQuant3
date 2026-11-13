@@ -238,15 +238,24 @@ class SBCProcessManager:
                 return True
         return False
 
-    def launch_holdings_watcher(self, snapshot_idx: Optional[int] = None, snapshot_data: Optional[dict] = None):
-        """【🚀 启动持仓盯盘】在开发环境与打包环境下均优先调起独立子进程运行 (支持指定历史快照)"""
+    def launch_holdings_watcher(self, snapshot_idx: Optional[int] = None, snapshot_data: Optional[dict] = None,
+                                screen_count: Optional[int] = None):
+        """【🚀 启动持仓盯盘】在开发环境与打包环境下均优先调起独立子进程运行 (支持指定历史快照与多屏幕组)"""
         if self._shutdown_requested:
             return None
         if snapshot_idx is not None and snapshot_data is None:
             import run_sbc
-            snapshots = run_sbc.get_launcher_history_snapshots()
-            if 1 <= snapshot_idx <= len(snapshots):
-                snapshot_data = safe_deepcopy(snapshots[snapshot_idx - 1])
+            try:
+                snaps_info = run_sbc.get_launcher_snapshots_info(screen_count=screen_count)
+                snap_item = snaps_info.get(snapshot_idx, {}).get("snapshot")
+                if snap_item:
+                    snapshot_data = safe_deepcopy(snap_item)
+            except Exception:
+                pass
+            if snapshot_data is None:
+                snapshots = run_sbc.get_launcher_history_snapshots()
+                if 1 <= snapshot_idx <= len(snapshots):
+                    snapshot_data = safe_deepcopy(snapshots[snapshot_idx - 1])
         if self._closing_holdings is not None and self._closing_holdings.is_alive():
             self._pending_holdings_launch = (snapshot_idx, snapshot_data)
             if not self._restart_timer_pending:
@@ -259,11 +268,11 @@ class SBCProcessManager:
             return None
         self.cleanup_dead_processes()
         if self.is_launcher_running():
-            if snapshot_idx is not None:
-                logger.info(f"[SBCLauncher] 切换至历史快照 {snapshot_idx}，平稳关闭当前盯盘并重启...")
+            if snapshot_idx is not None or snapshot_data is not None:
+                logger.info(f"[SBCLauncher] 切换至快照 {snapshot_idx} (屏幕组:{screen_count})，平稳关闭当前盯盘并重启...")
                 self.close_launcher_process()
                 if self._on_gui_thread():
-                    return self.launch_holdings_watcher(snapshot_idx=snapshot_idx, snapshot_data=snapshot_data)
+                    return self.launch_holdings_watcher(snapshot_idx=snapshot_idx, snapshot_data=snapshot_data, screen_count=screen_count)
             else:
                 logger.info("[SBCLauncher] 持仓盯盘已在运行中，尝试激活窗口...")
                 self.activate_launcher_windows()

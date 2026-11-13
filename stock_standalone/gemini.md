@@ -7,6 +7,31 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-13 10:35 【全面重构ATS与盯盘多屏幕识别、多组持久化(每组3个)、3屏/2屏跨屏平铺自适应与重排失效根治全链路闭环】(`ats/ui/ats_window_manager.py`, `ats/ui/intraday_strategy_dialog.py`, `ats/ui/universe_widget.py`, `ats/ui/sbc_launcher.py`, `run_sbc.py`, `gui_utils.py`, `tests/test_multiscreen_snapshot_and_rearrange.py`)
+- [x] **【彻底破案：为什么盯盘功能的自动屏幕重排失效，3个屏幕只集中在两个屏幕？】**：
+  - **物理环境实锤**：用户拥有 3 块真实物理显示器（主屏 `0, 0, 1920, 1080`、左副屏 `-1920, 587, 1536, 864`、上副屏 `914, -1080, 1920, 1080`）；
+  - **根因 1（屏幕空置死锁）**：原 `rearrange_all_sbc_windows` 仅按现有窗口中心点寻找所在屏幕进行局部平铺。若由于启动或历史配置，全部窗口仅落在主屏与左屏（上屏无窗口），`screen_map` 字典仅包含 2 个屏幕，导致物理存在的第 3 块屏幕被当成不存在，窗口永远无法自动延伸到第 3 块屏幕；
+  - **根因 2（单屏集中与跨屏均衡缺失）**：原逻辑未设计多屏幕均衡分发策略。当窗口总数大于等于物理屏幕数时，无法跨全部连接屏幕进行等量平铺；
+  - **根因 3（主屏索引与负坐标越界判定失真）**：`gui_utils.py:get_all_monitors` 原先未根据 `Flags & 1` 优先保证主屏排在首位，导致枚举到 Y 为负数的副屏时触发误判；
+- [x] **【全链路架构重构与多屏幕隔离持久化（每组 3 个槽位）】**：
+  - **多屏幕拓扑感知与排序规范化 (`ats/ui/ats_window_manager.py`, `gui_utils.py`)**：
+    1. 引入 `get_ordered_screens()`：系统主显示器 (Primary) 绝对排在 Index 0，副屏按物理空间位置 (先 X 从左到右，再 Y 从上到下) 规范排序；
+    2. 纠正 `get_all_monitors` 主屏索引，确保底层 Win32 API 与 Qt 屏幕体系 100% 对齐；
+  - **ATS 多屏幕多组持久化架构升级 (`ats/ui/ats_window_manager.py`, `ats/ui/universe_widget.py`)**：
+    1. 彻底打破单一扁平槽位互相冲洗缺陷：按屏幕数量隔离为 `ats_screen_group_3`、`ats_screen_group_2`、`ats_screen_group_1`，**每个屏幕组独立拥有 3 个快照槽位**；
+    2. 菜单与 Tooltip 明确写出屏幕数量（如 `🖥️ 当前系统: 3 屏环境 (检测到 3 个屏幕)`、`📌 3屏-槽位 1` 等）；
+    3. 菜单追加“🗂️ 恢复其他屏幕组快照”二级菜单，操盘手在 3 屏下可随时回溯 2 屏快照，在 2 屏下也可调出 3 屏快照；
+    4. 跨屏幕恢复自适应算法 (`clamp_to_screens_qt`)：3 屏切 2 屏时，超出屏幕范围的原第 3 屏窗口智能迁移至可用屏幕并错峰展开（Cascade），消灭重叠堆积与越界消失；
+  - **盯盘（SBC Launcher）手动保存与加载多屏幕快照 (`run_sbc.py`, `ats/ui/sbc_launcher.py`, `ats/ui/universe_widget.py`, `ats/ui/intraday_strategy_dialog.py`)**：
+    1. `run_sbc.py` 新增 `save_launcher_holdings_snapshot`、`get_launcher_snapshots_info`、`restore_launcher_holdings_windows`，全面支持按屏幕组持久化（每组 3 个槽位）；
+    2. `UniverseWidget` 盯盘按钮（右键菜单及运行时菜单）均集成：多屏识别信息、手动保存快照、手动加载快照、跨屏幕组切换；
+    3. SBC 独立分时走势图右键菜单集成“📸 盯盘快照管理 ({cur_sc} 屏组)”与跨屏均衡平铺；
+  - **盯盘跨多屏全自动均衡平铺算法 (`ats/ui/intraday_strategy_dialog.py:rearrange_all_sbc_windows`)**：
+    1. 当检测到多屏幕（如 3 屏）且窗口仅分布在部分屏幕（或显式按 Q / 点击重排）时，自动触发多屏均衡分配：如 12 个窗口 -> 每屏 4 个；6 个窗口 -> 每屏 2 个；3 个物理屏幕全部被均衡铺满对齐！
+- [x] **【全量专项与回归单测 100% 全部通过 (11/11 PASSED)】**：
+  - 新增 `tests/test_multiscreen_snapshot_and_rearrange.py`，覆盖屏幕排序、3屏/2屏各3槽位独立持久化、跨屏自适应迁移、3屏均衡重排分配、盯盘快照持久化、菜单展示等 6 项核心测试全部 PASS；
+  - 联合运行窗口防死锁回归测试，11 项单测全部 100% 通过。
+
 ## 2026-11-13 09:05 【彻底修复盘前初始化后休市拦截失效导致疯狂执行initdx与0秒休眠刷屏死循环Bug】(`data_utils.py`, `tests/test_premarket_loop_and_sleep_break.py`)
 - [x] **【彻底破案：为什么盘前初始化后会疯狂刷屏、每4秒全量拉取5598只股票并输出 initdx Big:185679 V:1.0？】**：
   - **用户业务与现场反馈**：“08:50~08:51 开盘前初始化,为何疯狂的刷屏并执行initdx Big:185679 V:1.0，这是哪里的bug？确认修复,之前没有这个问题,是昨天修复bug导致的”；

@@ -153,13 +153,25 @@ def get_monitor_by_point(x: int, y: int) -> dict[str, int]:
     return monitors[0] if monitors else {"left": 0, "top": 0, "width": 1920, "height": 1080}
 
 def get_all_monitors() -> List[Tuple[int, int, int, int]]:
-    """返回所有显示器的边界列表 [(left, top, right, bottom), ...]"""
+    """返回所有显示器的边界列表 [(left, top, right, bottom), ...]，主显示器始终排在首位"""
     if not win32api:
         return []
-    monitors = []
+    primary = None
+    others = []
     for handle_tuple in win32api.EnumDisplayMonitors():
-        info = win32api.GetMonitorInfo(handle_tuple[0])
-        monitors.append(info["Monitor"])
+        try:
+            info = win32api.GetMonitorInfo(handle_tuple[0])
+            mon_rect = info["Monitor"]
+            if info.get("Flags", 0) & 1:
+                primary = mon_rect
+            else:
+                others.append(mon_rect)
+        except Exception:
+            pass
+    monitors = []
+    if primary:
+        monitors.append(primary)
+    monitors.extend(others)
     return monitors
 
 def init_monitors() -> List[Tuple[int, int, int, int]]:

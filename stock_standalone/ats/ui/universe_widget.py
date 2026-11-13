@@ -454,34 +454,60 @@ class UniverseTreeWidget(QWidget):
             logger.warning(f"弹出恢复快照菜单异常: {e}")
             self._on_restore_slot_selected(1)
 
-    def _on_save_slot_selected(self, slot: int):
-        """执行保存快照到指定槽位 (1, 2, 3)"""
+    def _on_save_slot_selected(self, slot: int, screen_count: Optional[int] = None):
+        """执行保存快照到指定槽位 (1, 2, 3) 与指定屏幕组"""
         try:
             mw = self.window()
-            res = self.window_manager.save_snapshot(slot=slot, main_window=mw)
+            res = self.window_manager.save_snapshot(slot=slot, main_window=mw, target_screen_count=screen_count)
             total = res.get("total_windows", 0)
             ymd = res.get("date_ymd", "")
+            sc = res.get("screen_count", self.window_manager.get_current_screen_count())
             self._update_snapshot_tooltips()
-            msg = f"📍 槽位 {slot} 快照已保存: {ymd} (共{total}个窗口已锁定)"
+            msg = f"📍 [{sc}屏-槽位{slot}] 快照已保存: {ymd} (共{total}个窗口已锁定)"
             self._notify_status(msg)
         except Exception as e:
             logger.error(f"[UniverseTreeWidget] 槽位 {slot} 快照保存失败: {e}")
 
-    def _on_restore_slot_selected(self, slot: int):
-        """从指定槽位 (1, 2, 3) 恢复快照"""
+    def _on_restore_slot_selected(self, slot: int, screen_count: Optional[int] = None):
+        """从指定槽位 (1, 2, 3) 与指定屏幕组恢复快照"""
         try:
             mw = self.window()
-            count, restored_list = self.window_manager.restore_snapshot(slot=slot, main_window=mw)
-            slots = self.window_manager.get_snapshot_slots_info()
+            count, restored_list = self.window_manager.restore_snapshot(slot=slot, main_window=mw, source_screen_count=screen_count)
+            sc = screen_count or self.window_manager.get_current_screen_count()
+            slots = self.window_manager.get_snapshot_slots_info(screen_count=sc)
             ymd = slots.get(slot, {}).get("date_ymd", "")
             date_info = f" [{ymd}]" if ymd else ""
             if count > 0:
-                msg = f"🔧 槽位 {slot} 快照已恢复{date_info}: 共{count}个窗口已精准归位，覆盖消除"
+                msg = f"🔧 [{sc}屏-槽位{slot}] 快照已恢复{date_info}: 共{count}个窗口已精准归位，覆盖消除"
             else:
-                msg = f"⚠️ 槽位 {slot} 尚无有效快照，请先保存"
+                msg = f"⚠️ [{sc}屏-槽位{slot}] 尚无有效快照，请先保存"
             self._notify_status(msg)
         except Exception as e:
             logger.error(f"[UniverseTreeWidget] 槽位 {slot} 恢复失败: {e}")
+
+    def _on_save_sbc_snapshot(self, slot: int, screen_count: Optional[int] = None):
+        """【📍 手动保存盯盘快照】持久化当前打开的所有盯盘窗口至指定屏幕组"""
+        try:
+            import run_sbc
+            sc = screen_count or self.window_manager.get_current_screen_count()
+            snap = run_sbc.save_launcher_holdings_snapshot(slot=slot, screen_count=sc)
+            w_cnt = snap.get("total_windows", 0)
+            t = snap.get("time", "")
+            self._notify_status(f"📍 [盯盘快照已保存] {sc}屏-槽位{slot}: {t} (共{w_cnt}个标的已锁定)")
+        except Exception as e:
+            logger.error(f"[UniverseTreeWidget] 保存盯盘快照异常: {e}")
+
+    def _on_restore_sbc_snapshot(self, slot: int, screen_count: Optional[int] = None):
+        """【📂 手动加载盯盘快照】从指定屏幕组槽位恢复持仓盯盘窗口并跨屏重排"""
+        try:
+            from ats.ui.sbc_launcher import SBCProcessManager
+            mgr = SBCProcessManager.get_instance()
+            sc = screen_count or self.window_manager.get_current_screen_count()
+            mgr.launch_holdings_watcher(snapshot_idx=slot, screen_count=sc)
+            self._update_launcher_btn_state(running=True)
+            self._notify_status(f"📂 [盯盘快照恢复] 正在加载并重排 {sc}屏-槽位{slot} 盯盘窗口...")
+        except Exception as e:
+            logger.error(f"[UniverseTreeWidget] 加载盯盘快照异常: {e}")
 
     def _update_snapshot_tooltips(self):
         """动态刷新按钮 ToolTip 提示"""
@@ -1105,10 +1131,12 @@ class UniverseTreeWidget(QWidget):
             logger.warning(f"[UniverseWidget] 构造历史快照菜单异常: {err}")
 
     def _popup_launcher_running_menu(self):
-        """二次点击已在运行的 [SBC Launcher] 时弹出统一关闭保存与操作菜单"""
+        """二次点击已在运行的 [SBC Launcher] 时弹出统一关闭保存与操作菜单 (集成多屏幕与快照管理)"""
         from PyQt6.QtWidgets import QMenu
         from ats.ui.sbc_launcher import SBCProcessManager
+        import run_sbc
         mgr = SBCProcessManager.get_instance()
+        cur_sc = self.window_manager.get_current_screen_count()
 
         menu = QMenu(self)
         menu.setStyleSheet("""
@@ -1129,6 +1157,11 @@ class UniverseTreeWidget(QWidget):
             }
         """)
 
+        # 0. 顶部多屏幕识别信息
+        act_sc_info = menu.addAction(f"🖥️ 当前系统: {cur_sc} 屏环境 (检测到 {cur_sc} 个屏幕)")
+        act_sc_info.setEnabled(False)
+        menu.addSeparator()
+
         act_close = menu.addAction("🛑 统一关闭并保存所有盯盘窗口 (持久化)")
         def _do_close():
             mgr.close_launcher_process()
@@ -1139,6 +1172,60 @@ class UniverseTreeWidget(QWidget):
         act_activate = menu.addAction("🪟 置顶激活所有已打开的盯盘窗口")
         act_activate.triggered.connect(mgr.activate_launcher_windows)
 
+        # 跨屏自动网格平铺
+        act_rearrange_all = menu.addAction(f"🪟 跨 {cur_sc} 屏自动均衡网格平铺 (Q)")
+        def _do_rearrange_all():
+            from ats.ui.intraday_strategy_dialog import rearrange_all_sbc_windows
+            rearrange_all_sbc_windows(parent_win=self.window(), balance_across_screens=True)
+            self._notify_status(f"🪟 [SBC 重排] 已跨 {cur_sc} 屏自动均衡网格平铺！")
+        act_rearrange_all.triggered.connect(_do_rearrange_all)
+
+        menu.addSeparator()
+
+        # 📍 手动保存盯盘快照
+        save_sub = menu.addMenu(f"📍 手动保存盯盘快照 ({cur_sc} 屏组)")
+        save_sub.setStyleSheet(menu.styleSheet())
+        cur_sbc_slots = run_sbc.get_launcher_snapshots_info(screen_count=cur_sc)
+        for s in (1, 2, 3):
+            s_info = cur_sbc_slots.get(s, {})
+            label = f"📌 槽位 {s}: {s_info.get('time', '')} ({s_info.get('window_count', 0)}只标的)" if s_info.get("exists") else f"⚪ 槽位 {s}: [空 / 保存]"
+            act_s = save_sub.addAction(label)
+            act_s.triggered.connect(lambda checked=False, slot=s, sc=cur_sc: self._on_save_sbc_snapshot(slot, sc))
+
+        # 📂 手动加载盯盘快照
+        restore_sub = menu.addMenu(f"📂 加载盯盘快照 ({cur_sc} 屏组)")
+        restore_sub.setStyleSheet(menu.styleSheet())
+        for s in (1, 2, 3):
+            s_info = cur_sbc_slots.get(s, {})
+            if s_info.get("exists"):
+                label = f"🟢 槽位 {s}: {s_info.get('time', '')} ({s_info.get('window_count', 0)}只标的)"
+                act_r = restore_sub.addAction(label)
+                act_r.triggered.connect(lambda checked=False, slot=s, sc=cur_sc: self._on_restore_sbc_snapshot(slot, sc))
+            else:
+                act_r = restore_sub.addAction(f"⚪ 槽位 {s}: [空 / 未保存]")
+                act_r.setEnabled(False)
+
+        # 🗂️ 切换其他屏幕组盯盘快照
+        other_sub = menu.addMenu("🗂️ 切换其他屏幕组快照 (3屏/2屏/1屏)...")
+        other_sub.setStyleSheet(menu.styleSheet())
+        for other_sc in (3, 2, 1):
+            if other_sc == cur_sc:
+                continue
+            sc_other_sub = other_sub.addMenu(f"🖥️ {other_sc} 屏盯盘快照")
+            sc_other_sub.setStyleSheet(menu.styleSheet())
+            other_sbc_slots = run_sbc.get_launcher_snapshots_info(screen_count=other_sc)
+            for s in (1, 2, 3):
+                s_info = other_sbc_slots.get(s, {})
+                if s_info.get("exists"):
+                    label = f"🟢 槽位 {s}: {s_info.get('time', '')} ({s_info.get('window_count', 0)}只标的)"
+                    act_o = sc_other_sub.addAction(label)
+                    act_o.triggered.connect(lambda checked=False, slot=s, sc=other_sc: self._on_restore_sbc_snapshot(slot, sc))
+                else:
+                    act_o = sc_other_sub.addAction(f"⚪ 槽位 {s}: [空 / 未保存]")
+                    act_o.setEnabled(False)
+
+        menu.addSeparator()
+
         act_restart = menu.addAction("🔄 重新读取最新持仓并重开盯盘")
         def _do_restart():
             mgr.close_launcher_process()
@@ -1147,18 +1234,17 @@ class UniverseTreeWidget(QWidget):
             self._notify_status("🔄 [SBC Launcher] 正在保存旧窗口，完成后重新读取持仓并启动盯盘。")
         act_restart.triggered.connect(_do_restart)
 
-        menu.addSeparator()
-        self._append_snapshots_menu(menu)
-
         btn = getattr(self, "btn_run_sbc", None)
         pos = btn.mapToGlobal(QPoint(0, btn.height() + 2)) if btn else self.mapToGlobal(QPoint(0, 0))
         menu.exec(pos)
 
     def _popup_run_sbc_menu(self, pos):
-        """📈 SBC 快捷操作右键菜单"""
+        """📈 SBC 快捷操作右键菜单 (全面多屏幕识别与多组持久化)"""
         from PyQt6.QtWidgets import QMenu
         from ats.ui.sbc_launcher import SBCProcessManager
+        import run_sbc
         mgr = SBCProcessManager.get_instance()
+        cur_sc = self.window_manager.get_current_screen_count()
 
         menu = QMenu(self)
         menu.setStyleSheet("""
@@ -1178,6 +1264,11 @@ class UniverseTreeWidget(QWidget):
             }
         """)
 
+        # 0. 顶部多屏幕拓扑识别
+        act_sc_info = menu.addAction(f"🖥️ 当前系统: {cur_sc} 屏环境 (检测到 {cur_sc} 个物理屏幕)")
+        act_sc_info.setEnabled(False)
+        menu.addSeparator()
+
         # 1. 启动或统一关闭持仓盯盘
         if mgr.is_launcher_running():
             act_toggle = menu.addAction("🛑 统一关闭并保存所有盯盘窗口 (持久化)")
@@ -1195,10 +1286,52 @@ class UniverseTreeWidget(QWidget):
             act_toggle.triggered.connect(_do_launch_toggle)
 
         menu.addSeparator()
-        self._append_snapshots_menu(menu)
+
+        # 2. 📍 手动保存盯盘快照 (当前 cur_sc 屏组，提供 3 个槽位)
+        save_sub = menu.addMenu(f"📍 手动保存盯盘快照 ({cur_sc} 屏组)")
+        save_sub.setStyleSheet(menu.styleSheet())
+        cur_sbc_slots = run_sbc.get_launcher_snapshots_info(screen_count=cur_sc)
+        for s in (1, 2, 3):
+            s_info = cur_sbc_slots.get(s, {})
+            label = f"📌 槽位 {s}: {s_info.get('time', '')} ({s_info.get('window_count', 0)}只标的)" if s_info.get("exists") else f"⚪ 槽位 {s}: [空 / 点击保存]"
+            act_s = save_sub.addAction(label)
+            act_s.triggered.connect(lambda checked=False, slot=s, sc=cur_sc: self._on_save_sbc_snapshot(slot, sc))
+
+        # 3. 📂 手动加载盯盘快照 (当前 cur_sc 屏组，提供 3 个槽位)
+        restore_sub = menu.addMenu(f"📂 加载盯盘快照 ({cur_sc} 屏组)")
+        restore_sub.setStyleSheet(menu.styleSheet())
+        for s in (1, 2, 3):
+            s_info = cur_sbc_slots.get(s, {})
+            if s_info.get("exists"):
+                label = f"🟢 槽位 {s}: {s_info.get('time', '')} ({s_info.get('window_count', 0)}只标的)"
+                act_r = restore_sub.addAction(label)
+                act_r.triggered.connect(lambda checked=False, slot=s, sc=cur_sc: self._on_restore_sbc_snapshot(slot, sc))
+            else:
+                act_r = restore_sub.addAction(f"⚪ 槽位 {s}: [空 / 未保存]")
+                act_r.setEnabled(False)
+
+        # 4. 🗂️ 恢复其他屏幕组盯盘快照 (3屏/2屏/1屏跨组)
+        other_sub = menu.addMenu("🗂️ 切换其他屏幕组盯盘快照 (3屏/2屏/1屏)...")
+        other_sub.setStyleSheet(menu.styleSheet())
+        for other_sc in (3, 2, 1):
+            if other_sc == cur_sc:
+                continue
+            sc_other_sub = other_sub.addMenu(f"🖥️ {other_sc} 屏盯盘快照")
+            sc_other_sub.setStyleSheet(menu.styleSheet())
+            other_sbc_slots = run_sbc.get_launcher_snapshots_info(screen_count=other_sc)
+            for s in (1, 2, 3):
+                s_info = other_sbc_slots.get(s, {})
+                if s_info.get("exists"):
+                    label = f"🟢 槽位 {s}: {s_info.get('time', '')} ({s_info.get('window_count', 0)}只标的)"
+                    act_o = sc_other_sub.addAction(label)
+                    act_o.triggered.connect(lambda checked=False, slot=s, sc=other_sc: self._on_restore_sbc_snapshot(slot, sc))
+                else:
+                    act_o = sc_other_sub.addAction(f"⚪ 槽位 {s}: [空 / 未保存]")
+                    act_o.setEnabled(False)
+
         menu.addSeparator()
 
-        # 2. 若有选中标的，单独打开选中标的
+        # 5. 若有选中标的，单独打开选中标的
         cur_item = self.tree.currentItem() if hasattr(self, 'tree') and self.tree else None
         if cur_item:
             c_text = cur_item.text(0).strip()
@@ -1209,12 +1342,21 @@ class UniverseTreeWidget(QWidget):
                 act_sel = menu.addAction(f"📈 调出当前选中标的【{n_text} ({code_sel})】SBC 分时走势")
                 act_sel.triggered.connect(lambda: self._open_sbc_chart(code_sel, n_text))
 
-        # 3. 平铺重排
-        act_rearrange = menu.addAction("🪟 一键平铺重排所有 SBC 窗口 (Q)")
-        def _do_rearrange():
+        # 6. 多屏幕智能重排：支持跨多屏自动均匀平铺与就地平铺
+        act_rearrange_all = menu.addAction(f"🪟 跨 {cur_sc} 屏自动均衡网格平铺 (Q)")
+        def _do_rearrange_all():
             from ats.ui.intraday_strategy_dialog import rearrange_all_sbc_windows
-            rearrange_all_sbc_windows(parent_win=self.window())
-        act_rearrange.triggered.connect(_do_rearrange)
+            rearrange_all_sbc_windows(parent_win=self.window(), balance_across_screens=True)
+            self._notify_status(f"🪟 [SBC 重排] 已跨 {cur_sc} 个屏幕自动均衡网格平铺对齐！")
+        act_rearrange_all.triggered.connect(_do_rearrange_all)
+
+        if cur_sc > 1:
+            act_rearrange_local = menu.addAction("🪟 就地平铺各屏幕已有窗口")
+            def _do_rearrange_local():
+                from ats.ui.intraday_strategy_dialog import rearrange_all_sbc_windows
+                rearrange_all_sbc_windows(parent_win=self.window(), balance_across_screens=False)
+                self._notify_status("🪟 [SBC 重排] 已就地网格平铺各屏幕窗口！")
+            act_rearrange_local.triggered.connect(_do_rearrange_local)
 
         btn = getattr(self, "btn_run_sbc", None)
         global_pos = btn.mapToGlobal(pos) if btn else self.mapToGlobal(pos)

@@ -56,6 +56,7 @@ from ats.intraday_strategy_engine import IntradayStrategyEngine
 from ats.tdx_realtime_fetcher import TDXRealtimeFetcher, TDXGlobalCachePool, normalize_tdx_target
 from ats.ui.styles import apply_dark_theme, DARK_THEME_QSS, bind_top_shortcut, set_seamless_stay_on_top
 from signal_types import SignalPoint, SignalType, SignalSource
+from ats.ui.ats_window_manager import get_ordered_screens
 
 
 def _frame_content_revision(frame: pd.DataFrame):
@@ -2366,11 +2367,54 @@ class SBCChartCanvas(QWidget):
             act_log.triggered.connect(parent_win._toggle_log_panel)
             menu.addAction(act_log)
 
-        # 7. 🪟 网格平铺所有 SBC 走势窗口
+        # 7. 🪟 多屏幕智能网格平铺所有 SBC 窗口
         if parent_win and hasattr(parent_win, '_on_rearrange_windows_clicked'):
-            act_rearrange = QAction("🪟 网格平铺重排所有 SBC 窗口 (Q 键)", self)
-            act_rearrange.triggered.connect(parent_win._on_rearrange_windows_clicked)
-            menu.addAction(act_rearrange)
+            from ats.ui.ats_window_manager import ATSWindowManager
+            cur_sc = ATSWindowManager.get_instance().get_current_screen_count()
+            act_rearrange_all = QAction(f"🪟 跨 {cur_sc} 屏自动均衡网格平铺 (Q 键)", self)
+            def _do_rearrange_all_sbc():
+                rearrange_all_sbc_windows(parent_win=parent_win, balance_across_screens=True)
+            act_rearrange_all.triggered.connect(_do_rearrange_all_sbc)
+            menu.addAction(act_rearrange_all)
+
+            if cur_sc > 1:
+                act_rearrange_local = QAction("🪟 就地平铺各屏幕已有窗口", self)
+                def _do_rearrange_local_sbc():
+                    rearrange_all_sbc_windows(parent_win=parent_win, balance_across_screens=False)
+                act_rearrange_local.triggered.connect(_do_rearrange_local_sbc)
+                menu.addAction(act_rearrange_local)
+
+        # 7.1 📸 盯盘窗口快照管理 (每组3个持久化槽位)
+        try:
+            import run_sbc
+            from ats.ui.ats_window_manager import ATSWindowManager
+            cur_sc = ATSWindowManager.get_instance().get_current_screen_count()
+            sbc_slots = run_sbc.get_launcher_snapshots_info(screen_count=cur_sc)
+
+            snap_menu = menu.addMenu(f"📸 盯盘快照管理 ({cur_sc} 屏组)")
+            snap_menu.setStyleSheet(menu.styleSheet())
+
+            save_sub = snap_menu.addMenu(f"📍 保存当前快照 ({cur_sc} 屏组)")
+            save_sub.setStyleSheet(menu.styleSheet())
+            for s in (1, 2, 3):
+                s_info = sbc_slots.get(s, {})
+                s_lbl = f"📌 槽位 {s}: {s_info.get('time', '')} ({s_info.get('window_count', 0)}只标的)" if s_info.get("exists") else f"⚪ 槽位 {s}: [空 / 保存]"
+                act_save = save_sub.addAction(s_lbl)
+                act_save.triggered.connect(lambda checked=False, slot=s, sc=cur_sc: run_sbc.save_launcher_holdings_snapshot(slot=slot, screen_count=sc))
+
+            restore_sub = snap_menu.addMenu(f"📂 加载快照 ({cur_sc} 屏组)")
+            restore_sub.setStyleSheet(menu.styleSheet())
+            for s in (1, 2, 3):
+                s_info = sbc_slots.get(s, {})
+                if s_info.get("exists"):
+                    act_load = restore_sub.addAction(f"🟢 槽位 {s}: {s_info.get('time', '')} ({s_info.get('window_count', 0)}只标的)")
+                    from ats.ui.sbc_launcher import SBCProcessManager
+                    act_load.triggered.connect(lambda checked=False, slot=s, sc=cur_sc: SBCProcessManager.get_instance().launch_holdings_watcher(snapshot_idx=slot, screen_count=sc))
+                else:
+                    act_empty = restore_sub.addAction(f"⚪ 槽位 {s}: [空 / 未保存]")
+                    act_empty.setEnabled(False)
+        except Exception:
+            pass
 
         menu.addSeparator()
 
@@ -11708,13 +11752,12 @@ class _SBCWindowProxy:
                 pass
 
 
-def rearrange_all_sbc_windows(parent_win=None):
+def rearrange_all_sbc_windows(parent_win=None, balance_across_screens: bool = False):
     """
-    【🪟 全局 SBC 独立窗口基于各自物理屏幕网格平铺重排 (全面支持多进程与跨独立进程)】
-    自动按物理显示器分组，对每个屏幕上打开的 SBC 分时走势独立窗口 (包含当前进程与外部独立子进程) 分别在所在屏幕内就地网格平铺重排。
-    - 多进程/跨进程全支持：利用 Win32 原生句柄透明聚合所有 SBC 独立进程窗口，打破单进程 Qt 内存隔离壁垒；
-    - 多屏幕独立处理：每个物理显示器各自平铺重排，绝不把副屏窗口强行拉到主屏；
-    - 尺寸与状态保持：保持各窗口已有宽高尺寸，彻底重置贴边半隐藏状态为完全展开显示；
+    【🪟 全局 SBC 独立窗口基于各自物理屏幕网格平铺重排 (全面支持多显示器与跨屏幕均衡)】
+    自动检测系统全部物理显示器 (1 屏、2 屏、3 屏等)：
+    - 多屏幕自动均衡感知：若检测到 3 屏但窗口只集中在 1~2 屏，或显式触发跨屏平铺，全自动跨所有物理屏幕均匀分配平铺；
+    - 尺寸与状态保持：根据每个屏幕的 availableGeometry 自适应计算最优网格与窗口尺寸；
     - 自动持久化：重排完成后即时同步保存全部最新窗口坐标。
     """
     from PyQt6.QtWidgets import QApplication, QMessageBox
@@ -11744,7 +11787,6 @@ def rearrange_all_sbc_windows(parent_win=None):
 
     # 💡 【核心分组隔离与 0ms 纯内存调度】：
     # ATS 内打开的 SBC 窗口与盯盘独立进程打开的窗口属于两个独立分组，互不干扰、各自重排！
-    # 只要当前进程已收集到活跃窗口 (len(active_proxies) > 0)，直接执行就地网格平铺，彻底跳过漫长耗时的 Win32 EnumWindows！
     if not active_proxies and sys.platform == "win32":
         try:
             import win32gui
@@ -11760,7 +11802,6 @@ def rearrange_all_sbc_windows(parent_win=None):
                             _, w_pid = win32process.GetWindowThreadProcessId(hwnd)
                         except Exception:
                             w_pid = 0
-                        # 仅收集同进程或指定分组的窗口
                         if is_in_launcher and w_pid == current_pid:
                             active_proxies.append(_SBCWindowProxy(hwnd=hwnd, title=title))
                         elif not is_in_launcher and w_pid == current_pid:
@@ -11780,21 +11821,25 @@ def rearrange_all_sbc_windows(parent_win=None):
         if pxy.is_maximized_or_minimized():
             pxy.show_normal()
 
-    # 4. 按窗口当前所在物理屏幕进行分组 (多显示器支持)
-    screens = QApplication.screens()
-    primary_screen = QApplication.primaryScreen() or (screens[0] if screens else None)
-    screen_map: Dict[Any, List[_SBCWindowProxy]] = {}
+    # 4. 获取物理屏幕列表并按规范拓扑排序 (主屏排首位，副屏从左到右、从上到下)
+    from ats.ui.ats_window_manager import get_ordered_screens
+    ordered_screens = get_ordered_screens()
+    if not ordered_screens:
+        ordered_screens = QApplication.screens() or []
+    primary_screen = QApplication.primaryScreen() or (ordered_screens[0] if ordered_screens else None)
 
+    # 4.1 初步按窗口当前位置分组
+    screen_map: Dict[Any, List[_SBCWindowProxy]] = {}
     for pxy in active_proxies:
         dlg_screen = None
         pxy_geo = pxy.get_geometry()
-        if screens:
+        if ordered_screens:
             try:
                 dlg_screen = QApplication.screenAt(pxy_geo.center())
             except Exception:
                 dlg_screen = None
             if not dlg_screen:
-                for s in screens:
+                for s in ordered_screens:
                     try:
                         if s.geometry().intersects(pxy_geo):
                             dlg_screen = s
@@ -11807,6 +11852,34 @@ def rearrange_all_sbc_windows(parent_win=None):
         if dlg_screen not in screen_map:
             screen_map[dlg_screen] = []
         screen_map[dlg_screen].append(pxy)
+
+    # 🌟 4.2 【彻底解决 3 个屏幕只集中在 2 个屏幕的自动均衡策略】
+    # 若系统存在多个物理显示器 (例如 3 屏)，并且满足以下任一情况：
+    # a) 用户显式要求跨屏均衡 (balance_across_screens=True)；
+    # b) 窗口总数 >= 物理屏幕数，但当前占用的屏幕数 < 物理屏幕数 (例如 3 屏环境下窗口只落在 1 或 2 个屏幕上，屏幕 3 空置)；
+    # c) 绝大部分窗口挤在同一屏幕上。
+    # 立即触发全自动多屏幕均衡分配，让所有物理屏幕全部得到合理充实！
+    num_screens = len(ordered_screens)
+    total_proxies = len(active_proxies)
+    should_balance = (
+        balance_across_screens or
+        (num_screens > 1 and total_proxies >= num_screens and len(screen_map) < num_screens) or
+        (num_screens > 1 and total_proxies >= 4 and len(screen_map) == 1)
+    )
+
+    if should_balance and num_screens > 1 and total_proxies > 0:
+        logger.info(f"[SBC重排] 触发跨 {num_screens} 屏自动均衡分配 (总窗口数: {total_proxies})...")
+        base_count = total_proxies // num_screens
+        remainder = total_proxies % num_screens
+        balanced_screen_map: Dict[Any, List[_SBCWindowProxy]] = {}
+        curr_p_idx = 0
+        for s_idx, scr in enumerate(ordered_screens):
+            take_n = base_count + (1 if s_idx < remainder else 0)
+            if take_n > 0 and curr_p_idx < total_proxies:
+                balanced_screen_map[scr] = active_proxies[curr_p_idx:curr_p_idx + take_n]
+                curr_p_idx += take_n
+        if balanced_screen_map:
+            screen_map = balanced_screen_map
 
     # 5. 对每个屏幕分别独立执行网格平铺
     for target_screen, pxys_on_screen in screen_map.items():
