@@ -16,6 +16,7 @@ import sqlite3
 import time
 import threading
 from contextlib import closing
+import psutil
 
 
 def desktop_cli():
@@ -71,11 +72,56 @@ def _discovery_output(script, stop_event):
             process.communicate(timeout=2)
 
 
+_TARGET_PROCESS_NAMES = frozenset({
+    'ats_terminal.exe',
+    'instock_monitortk_nuita.exe',
+    'instock_monitortk.exe',
+})
+_TARGET_LISTEN_PORTS = frozenset({26670, 26676})
+
+
+def _discover_processes_and_listeners(stop_event=None):
+    """Collect target desktop processes and their listening ports without spawning PowerShell."""
+    processes = []
+    listeners = []
+    for proc in psutil.process_iter(['pid', 'name', 'exe']):
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError('desktop discovery stopped')
+        try:
+            info = proc.info
+            name = (info.get('name') or '').strip()
+            if name.lower() not in _TARGET_PROCESS_NAMES:
+                continue
+            pid = int(info['pid'])
+            processes.append({
+                'ProcessId': pid,
+                'Name': name,
+                'ExecutablePath': info.get('exe') or None,
+            })
+            conn_fn = getattr(proc, 'net_connections', None) or proc.connections
+            for conn in conn_fn(kind='tcp'):
+                if getattr(conn, 'status', None) != psutil.CONN_LISTEN:
+                    continue
+                laddr = getattr(conn, 'laddr', None)
+                port = getattr(laddr, 'port', None)
+                if port in _TARGET_LISTEN_PORTS:
+                    ip = getattr(laddr, 'ip', '127.0.0.1') or '127.0.0.1'
+                    if ip in ('0.0.0.0', '::'):
+                        ip = '127.0.0.1'
+                    listeners.append({
+                        'LocalAddress': ip,
+                        'LocalPort': int(port),
+                        'OwningProcess': pid,
+                    })
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError, ValueError):
+            continue
+    return {'processes': processes, 'listeners': listeners}
+
+
 def discover_runtime(stop_event=None):
     if os.name!='nt':return {'status':'unavailable','error':'Windows desktop required'}
-    script="""$p=@(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('ATS_Terminal.exe','instock_MonitorTK_Nuita.exe','instock_MonitorTK.exe') } | Select-Object ProcessId,Name,ExecutablePath); $c=@(Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -in @(26670,26676) } | Select-Object LocalAddress,LocalPort,OwningProcess); @{processes=$p;listeners=$c} | ConvertTo-Json -Depth 4 -Compress"""
     try:
-        data=json.loads(_discovery_output(script,stop_event).decode('utf-8-sig'))
+        data=_discover_processes_and_listeners(stop_event)
         if stop_event is not None and stop_event.is_set():raise InterruptedError('desktop discovery stopped')
         processes=data.get('processes') or []
         roots={str(Path(p['ExecutablePath']).parent) for p in processes if p.get('ExecutablePath') and (Path(p['ExecutablePath']).parent/'global.ini').is_file() and (Path(p['ExecutablePath']).parent/'trading_signals.db').is_file()}

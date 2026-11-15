@@ -79,5 +79,11 @@ class DesktopRuntimeTests(unittest.TestCase):
         self.assertEqual(errors,['cancelled'])
         self.assertIsNotNone(spawned[0].poll())
 
+    def test_discover_runtime_does_not_spawn_powershell(self):
+        from desktop_runtime import discover_runtime
+        with patch('desktop_runtime.subprocess.Popen', side_effect=AssertionError('must not spawn powershell')):
+            result = discover_runtime()
+        self.assertIn(result['status'], ('connected', 'degraded', 'unavailable'))
+
 
 if __name__=='__main__':unittest.main()

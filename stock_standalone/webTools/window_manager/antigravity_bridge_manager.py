@@ -625,23 +625,21 @@ class AntigravityBridgeController:
     def _process_tree_contains(pid: int, ancestor_pid: int) -> bool:
         if os.name != "nt" or pid <= 0 or ancestor_pid <= 0:
             return False
-        script = (
-            "$rows=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId;"
-            "$parents=@{};foreach($row in $rows){$parents[[int]$row.ProcessId]=[int]$row.ParentProcessId};"
-            f"$current={int(pid)};$found=$false;for($i=0;$i -lt 12 -and $current -gt 0;$i++){{"
-            f"if($current -eq {int(ancestor_pid)}){{$found=$true;break}};"
-            "if(-not $parents.ContainsKey($current)){break};$current=$parents[$current]};"
-            "if($found){'1'}else{'0'}"
-        )
         try:
-            result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            return result.returncode == 0 and result.stdout.strip() == "1"
-        except (OSError, subprocess.TimeoutExpired):
+            import psutil
+            current = int(pid)
+            target = int(ancestor_pid)
+            visited: set[int] = set()
+            for _ in range(12):
+                if current <= 0 or current in visited:
+                    break
+                if current == target:
+                    return True
+                visited.add(current)
+                current = int(psutil.Process(current).ppid() or 0)
+        except Exception:
             return False
+        return False
 
     def _start_bridge(self, run_mode: str | None = None) -> str:
         command = self.bridge_command()
