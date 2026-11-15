@@ -585,10 +585,17 @@ def _launch_antigravity_app() -> bool:
         return False
     try:
         import subprocess
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            )
         subprocess.Popen(
             [APP_EXE_PATH],
             cwd=os.path.dirname(APP_EXE_PATH) or None,
             close_fds=True,
+            creationflags=creationflags,
         )
         return True
     except Exception as e:

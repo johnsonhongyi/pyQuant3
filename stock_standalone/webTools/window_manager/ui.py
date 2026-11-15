@@ -2897,6 +2897,49 @@ class QuotaFetchWorker(QtCore.QThread):
             })
 
 
+class AccountSwitchWorker(QtCore.QThread):
+    """后台异步切换 Antigravity 账户（避免关闭/重启进程与在线校验阻塞 Qt 主线程）"""
+    switch_finished = QtCore.pyqtSignal(dict)
+
+    def __init__(
+        self,
+        email: str,
+        sync_target: str = "app",
+        auto_sync: bool = False,
+        request_id: int = 0,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.email = email
+        self.sync_target = sync_target
+        self.auto_sync = auto_sync
+        self.request_id = int(request_id or 0)
+
+    def run(self):
+        try:
+            from . import antigravity_manager
+            ok, msg = antigravity_manager.switch_account(
+                self.email,
+                auto_sync=self.auto_sync,
+                sync_target=self.sync_target,
+            )
+            self.switch_finished.emit({
+                "ok": bool(ok),
+                "msg": str(msg or ""),
+                "email": self.email,
+                "sync_target": self.sync_target,
+                "request_id": self.request_id,
+            })
+        except Exception as e:
+            self.switch_finished.emit({
+                "ok": False,
+                "msg": f"切换账户异常: {e}",
+                "email": self.email,
+                "sync_target": self.sync_target,
+                "request_id": self.request_id,
+            })
+
+
 class AntigravityAccountManagerDialog(QDialog):
     """
     Antigravity 多账户网格卡片管理与 AI 配额总览弹窗 (完全对齐图2独立卡片平铺布局)
@@ -2916,6 +2959,11 @@ class AntigravityAccountManagerDialog(QDialog):
         self.setMinimumSize(700, 560)
         self.quota_worker = None
         self._quota_request_id = 0
+        self._switch_request_id = 0
+        self._switch_worker = None
+        self._switch_in_progress = False
+        self._active_workers = set()
+        self._force_closing = False
         self.account_cards = {} # email -> {widgets}
         self._countdown_timer = QtCore.QTimer(self)
         self._countdown_timer.timeout.connect(self._update_all_card_countdowns)
@@ -2925,8 +2973,71 @@ class AntigravityAccountManagerDialog(QDialog):
             self.refresh_quotas_async()
         self._countdown_timer.start(15000)
 
+    def _track_worker(self, worker: QtCore.QThread):
+        """统一追踪后台工作线程生命周期，避免覆盖引用或退出时悬空崩溃"""
+        if worker is None:
+            return
+        self._active_workers.add(worker)
+
+        def _cleanup():
+            self._active_workers.discard(worker)
+            if getattr(self, "quota_worker", None) is worker:
+                self.quota_worker = None
+            if getattr(self, "_switch_worker", None) is worker:
+                self._switch_worker = None
+            try:
+                worker.deleteLater()
+            except Exception:
+                pass
+
+        worker.finished.connect(_cleanup)
+
+    def shutdown_and_close(self, wait_ms: int = 150):
+        """管理器退出时彻底关闭多账户管理窗口并安全脱离在途后台线程"""
+        self._force_closing = True
+        self._quota_request_id += 1
+        self._switch_request_id += 1
+        self._switch_in_progress = False
+        try:
+            if hasattr(self, '_countdown_timer') and self._countdown_timer.isActive():
+                self._countdown_timer.stop()
+        except Exception:
+            pass
+        for worker in list(getattr(self, '_active_workers', ())):
+            try:
+                worker.disconnect()
+            except Exception:
+                pass
+            try:
+                worker.requestInterruption()
+            except Exception:
+                pass
+            try:
+                if worker.isRunning():
+                    worker.wait(max(0, int(wait_ms)))
+                if worker.isRunning():
+                    # 解除父子关系，防止 Qt 析构 QDialog 时阻塞或抛出 QThread 仍在运行的致命异常
+                    worker.setParent(None)
+            except Exception:
+                pass
+        self._active_workers.clear()
+        self.quota_worker = None
+        self._switch_worker = None
+        try:
+            self.hide()
+            self.close()
+            self.deleteLater()
+        except Exception:
+            pass
+
     def closeEvent(self, event):
-        # 账户管理器采用常驻单实例：关闭仅隐藏，避免下次重新构建整套 Qt 卡片。
+        # 管理器退出触发的强制关闭：真正放行并停止计时器
+        if getattr(self, '_force_closing', False):
+            if hasattr(self, '_countdown_timer') and self._countdown_timer.isActive():
+                self._countdown_timer.stop()
+            event.accept()
+            return
+        # 账户管理器采用常驻单实例：用户点右上角关闭仅隐藏，避免下次重新构建整套 Qt 卡片。
         # 正在运行的旧探针无需阻塞等待；generation 失效后其结果会自动丢弃。
         self._quota_request_id += 1
         if hasattr(self, '_countdown_timer') and self._countdown_timer.isActive():
@@ -3376,6 +3487,7 @@ class AntigravityAccountManagerDialog(QDialog):
             "models": model_widgets,
             "weekly_widgets": weekly_widgets,
             "btn_use": btn_use,
+            "btn_del": btn_del,
             "is_active": is_active,
             "target_role": target_role
         }
@@ -3637,6 +3749,7 @@ class AntigravityAccountManagerDialog(QDialog):
             parent=self,
         )
         self.quota_worker = worker
+        self._track_worker(worker)
         worker.quota_ready.connect(self._on_quotas_received)
         worker.start()
 
@@ -3761,12 +3874,74 @@ class AntigravityAccountManagerDialog(QDialog):
         self.tbl_details.setVisible(vis)
         self.btn_toggle_details.setText("🔍 收起明细 ▲" if vis else "🔍 查看明细 ▼")
 
+    def _set_switch_ui_busy(self, busy: bool, status_text: str = ""):
+        """切换期间锁定操作按钮并更新状态提示，防止重复点击或阻塞期间状态错乱"""
+        self._switch_in_progress = bool(busy)
+        try:
+            if hasattr(self, "btn_refresh_quotas"):
+                self.btn_refresh_quotas.setEnabled(not busy)
+            for card in self.account_cards.values():
+                btn_use = card.get("btn_use")
+                if btn_use is not None:
+                    if busy:
+                        btn_use.setProperty("_prev_enabled", btn_use.isEnabled())
+                        btn_use.setEnabled(False)
+                    else:
+                        prev = btn_use.property("_prev_enabled")
+                        if prev is not None:
+                            btn_use.setEnabled(bool(prev))
+                        elif not card.get("is_active"):
+                            btn_use.setEnabled(True)
+                btn_del = card.get("btn_del")
+                if btn_del is not None:
+                    btn_del.setEnabled(not busy)
+            if status_text and hasattr(self, "lbl_probe_info"):
+                self.lbl_probe_info.setText(status_text)
+        except Exception:
+            pass
+
     def _on_switch_account(self, email: str, sync_target: str = "app"):
+        if getattr(self, "_force_closing", False):
+            return
+        if getattr(self, "_switch_in_progress", False):
+            return
         from . import antigravity_manager
         target_name = "Antigravity 独立客户端" if sync_target == "app" else "Antigravity IDE"
-        ok, msg = antigravity_manager.switch_account(email, auto_sync=False, sync_target=sync_target)
+        masked_em = antigravity_manager.mask_email(email)
+        self._switch_request_id += 1
+        req_id = self._switch_request_id
+        self._set_switch_ui_busy(
+            True,
+            f"⏳ 正在切换 [{target_name}] 至 {masked_em}（后台安全切换中，界面保持响应）...",
+        )
+
+        worker = AccountSwitchWorker(
+            email=email,
+            sync_target=sync_target,
+            auto_sync=False,
+            request_id=req_id,
+            parent=self,
+        )
+        self._switch_worker = worker
+        self._track_worker(worker)
+        worker.switch_finished.connect(self._on_switch_account_finished)
+        worker.start()
+
+    def _on_switch_account_finished(self, res: dict):
+        if getattr(self, "_force_closing", False):
+            return
+        req_id = int(res.get("request_id") or 0)
+        if req_id and req_id != self._switch_request_id:
+            return
+
+        ok = bool(res.get("ok", False))
+        msg = str(res.get("msg") or "")
+        email = str(res.get("email") or "")
+        sync_target = str(res.get("sync_target") or "app")
+        target_name = "Antigravity 独立客户端" if sync_target == "app" else "Antigravity IDE"
+
+        self._set_switch_ui_busy(False)
         if ok:
-            QMessageBox.information(self, "切换成功", f"✅ 成功将账户切换至 [{target_name}]！\n账号: {email}")
             if sync_target == "app":
                 self.reload_accounts(preferred_app_email=email)
             else:
@@ -3781,7 +3956,10 @@ class AntigravityAccountManagerDialog(QDialog):
             self.account_switched.emit(email)
             if self.parent() and hasattr(self.parent(), "log"):
                 self.parent().log(f"🚀 [Antigravity] 账户已成功切换至 {target_name}: {email}")
+            QMessageBox.information(self, "切换成功", f"✅ 成功将账户切换至 [{target_name}]！\n账号: {email}")
         else:
+            if hasattr(self, "lbl_probe_info"):
+                self.lbl_probe_info.setText(f"❌ 切换失败: {msg}")
             QMessageBox.warning(self, "切换失败", f"❌ {msg}")
 
     def _on_delete_account(self, email: str):
@@ -4270,6 +4448,44 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.log("已取消退出管理器操作。")
         return False
 
+    def _close_managed_dialogs(self):
+        """统一关闭并释放管理器打开的所有独立子窗口与在途切换线程"""
+        for attr in ('_clash_traffic_dialog', '_router_monitor_dialog', '_router_alarm_dialog'):
+            dlg = getattr(self, attr, None)
+            if dlg is not None:
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+        ag_dlg = getattr(self, '_ag_account_dialog', None)
+        if ag_dlg is not None:
+            try:
+                if hasattr(ag_dlg, 'shutdown_and_close'):
+                    ag_dlg.shutdown_and_close()
+                else:
+                    ag_dlg.close()
+            except Exception:
+                pass
+            self._ag_account_dialog = None
+
+        tray_worker = getattr(self, '_tray_ag_switch_worker', None)
+        if tray_worker is not None:
+            try:
+                tray_worker.disconnect()
+            except Exception:
+                pass
+            try:
+                tray_worker.requestInterruption()
+                if tray_worker.isRunning():
+                    tray_worker.wait(150)
+                if tray_worker.isRunning():
+                    tray_worker.setParent(None)
+            except Exception:
+                pass
+            self._tray_ag_switch_worker = None
+
     def force_quit(self):
         """彻底安全退出管理器，释放所有资源并完全终止进程"""
         if self._bridge_lifecycle_operation_running():
@@ -4294,25 +4510,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             # 关闭 IPC 本地服务
             if hasattr(self, 'single_instance_server') and self.single_instance_server:
                 self.single_instance_server.close()
-            # 关闭已打开的独立子窗口
-            if hasattr(self, '_clash_traffic_dialog') and self._clash_traffic_dialog is not None:
-                try:
-                    self._clash_traffic_dialog.close()
-                except Exception:
-                    pass
-                self._clash_traffic_dialog = None
-            if hasattr(self, '_router_monitor_dialog') and self._router_monitor_dialog is not None:
-                try:
-                    self._router_monitor_dialog.close()
-                except Exception:
-                    pass
-                self._router_monitor_dialog = None
-            if hasattr(self, '_router_alarm_dialog') and self._router_alarm_dialog is not None:
-                try:
-                    self._router_alarm_dialog.close()
-                except Exception:
-                    pass
-                self._router_alarm_dialog = None
+            # 关闭已打开的独立子窗口（含 Antigravity 多账户管理器）
+            self._close_managed_dialogs()
             if hasattr(self, '_router_monitor_worker') and self._router_monitor_worker:
                 try:
                     self._router_monitor_worker.stop()
@@ -4374,6 +4573,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                 event.ignore()
                 return
             try:
+                self._close_managed_dialogs()
                 if getattr(self, '_hotkey_thread', None):
                     self._hotkey_thread.stop()
                     self._hotkey_thread = None
@@ -6099,20 +6299,47 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             logger.error(f"构建 Antigravity 托盘子菜单异常: {e}")
 
     def _on_switch_ag_account_from_tray(self, target_email: str):
-        """从托盘右键一键切换 Antigravity 账户"""
+        """从托盘右键一键异步切换 Antigravity 账户（避免阻塞主线程）"""
         try:
+            existing = getattr(self, '_tray_ag_switch_worker', None)
+            if existing is not None and existing.isRunning():
+                self.log("⏳ [Antigravity] 已有账户切换任务正在后台执行，请稍候...")
+                return
             from . import antigravity_manager
             masked_target = antigravity_manager.mask_email(target_email)
-            self.log(f"🚀 [Antigravity] 正在切换至账户: {masked_target} ...")
-            success, msg = antigravity_manager.switch_account(target_email, auto_sync=True)
-            self.log(f"🚀 [Antigravity 切换结果] {msg}")
-            if hasattr(self, "tray_icon") and self.tray_icon and self.tray_icon.isVisible():
-                self.tray_icon.showMessage(
-                    "Antigravity 账户切换",
-                    msg,
-                    QtWidgets.QSystemTrayIcon.MessageIcon.Information if success else QtWidgets.QSystemTrayIcon.MessageIcon.Warning,
-                    3500
-                )
+            self.log(f"🚀 [Antigravity] 正在后台切换至账户: {masked_target} ...")
+
+            worker = AccountSwitchWorker(
+                email=target_email,
+                sync_target="both",
+                auto_sync=True,
+                parent=self,
+            )
+            self._tray_ag_switch_worker = worker
+
+            def _on_done(res: dict):
+                success = bool(res.get("ok", False))
+                msg = str(res.get("msg") or "")
+                self.log(f"🚀 [Antigravity 切换结果] {msg}")
+                if hasattr(self, "tray_icon") and self.tray_icon and self.tray_icon.isVisible():
+                    self.tray_icon.showMessage(
+                        "Antigravity 账户切换",
+                        msg,
+                        QtWidgets.QSystemTrayIcon.MessageIcon.Information if success else QtWidgets.QSystemTrayIcon.MessageIcon.Warning,
+                        3500
+                    )
+
+            def _on_finished():
+                if getattr(self, '_tray_ag_switch_worker', None) is worker:
+                    self._tray_ag_switch_worker = None
+                try:
+                    worker.deleteLater()
+                except Exception:
+                    pass
+
+            worker.switch_finished.connect(_on_done)
+            worker.finished.connect(_on_finished)
+            worker.start()
         except Exception as e:
             err = f"切换账户异常: {e}"
             self.log(f"❌ [Antigravity] {err}")
