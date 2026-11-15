@@ -157,34 +157,30 @@ class WindowMixin:
             }
 
             config_file_path = self._get_config_file_path(file_path, scale)
-            data = {}
             data_changed = True
-            
+
             if os.path.exists(config_file_path):
                 try:
                     with open(config_file_path, "r", encoding="utf-8") as f:
                         data = json.load(f)
-                    if window_name in data:
+                    if isinstance(data, dict) and window_name in data:
                         old_pos = data[window_name]
-                        if (old_pos.get('x') == pos['x'] and 
-                            old_pos.get('y') == pos['y'] and 
-                            old_pos.get('width') == pos['width'] and 
+                        if (isinstance(old_pos, dict) and
+                            old_pos.get('x') == pos['x'] and
+                            old_pos.get('y') == pos['y'] and
+                            old_pos.get('width') == pos['width'] and
                             old_pos.get('height') == pos['height']):
                             data_changed = False
                 except Exception as e:
-                    logger.error(f"[save_window_position_qt] 读取失败: {e}")
+                    logger.error(f"[save_window_position_qt] 读取失败，跳过覆盖: {e}")
+                    return
 
             if data_changed:
-                data[window_name] = pos
-                tmp_file = config_file_path + ".tmp"
-                try:
-                    with open(tmp_file, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=4)
-                    os.replace(tmp_file, config_file_path)
+                from ats.ui.styles import save_config_nodes
+                if save_config_nodes({window_name: pos}, config_path=config_file_path):
                     logger.debug(f"[save_window_position_qt] {config_file_path} 已保存 {window_name}: {pos}")
-                except Exception as e:
-                    logger.error(f"[save_window_position_qt] 写入失败: {e}")
-                    if os.path.exists(tmp_file): os.remove(tmp_file)
+                else:
+                    logger.error(f"[save_window_position_qt] 写入失败: {config_file_path}")
             else:
                 logger.debug(f"[save_window_position_qt] {config_file_path} 跳过保存 {window_name}: 数据未变化")
         except Exception as e:

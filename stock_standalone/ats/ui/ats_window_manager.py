@@ -454,38 +454,41 @@ class ATSWindowManager:
 
         for cfg_file in target_files:
             try:
-                data = {}
-                if os.path.exists(cfg_file):
-                    try:
-                        with open(cfg_file, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                    except Exception as e:
-                        logger.error(f"[save_snapshot] 读取原配置失败: {e}")
+                from ats.ui.styles import CONFIG_FILE_LOCK, _config_process_lock
+                with CONFIG_FILE_LOCK, _config_process_lock(cfg_file):
+                    data = {}
+                    if os.path.exists(cfg_file):
+                        try:
+                            with open(cfg_file, "r", encoding="utf-8") as f:
+                                data = json.load(f)
+                        except Exception as e:
+                            logger.error(f"[save_snapshot] 读取原配置失败: {e}")
+                            continue
 
-                # 1. 写入对应屏幕隔离组 (例如 ats_screen_group_3)
-                group_dict = data.setdefault(group_key, {})
-                group_dict["screen_count"] = target_sc
-                group_dict["updated_time"] = now_time
-                group_dict[f"snapshot_{slot}"] = snapshot_payload
+                    # 1. 写入对应屏幕隔离组 (例如 ats_screen_group_3)
+                    group_dict = data.setdefault(group_key, {})
+                    group_dict["screen_count"] = target_sc
+                    group_dict["updated_time"] = now_time
+                    group_dict[f"snapshot_{slot}"] = snapshot_payload
 
-                # 2. 同步写入传统向后兼容键
-                data[snapshot_key] = snapshot_payload
-                data["ats_last_snapshot_slot"] = slot
-                data["ats_last_snapshot_screen_count"] = target_sc
+                    # 2. 同步写入传统向后兼容键
+                    data[snapshot_key] = snapshot_payload
+                    data["ats_last_snapshot_slot"] = slot
+                    data["ats_last_snapshot_screen_count"] = target_sc
 
-                # 同步更新主窗口与各个子窗口的常规记忆键
-                for wname, pinfo in windows_pos.items():
-                    data[f"{wname}_manual_{slot}"] = {
-                        k: v for k, v in pinfo.items() if k in ("x", "y", "width", "height", "is_open")
-                    }
-                    data[wname] = {
-                        k: v for k, v in pinfo.items() if k in ("x", "y", "width", "height", "is_open")
-                    }
+                    # 同步更新主窗口与各个子窗口的常规记忆键
+                    for wname, pinfo in windows_pos.items():
+                        data[f"{wname}_manual_{slot}"] = {
+                            k: v for k, v in pinfo.items() if k in ("x", "y", "width", "height", "is_open")
+                        }
+                        data[wname] = {
+                            k: v for k, v in pinfo.items() if k in ("x", "y", "width", "height", "is_open")
+                        }
 
-                tmp_file = cfg_file + ".tmp"
-                with open(tmp_file, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=4)
-                os.replace(tmp_file, cfg_file)
+                    tmp_file = cfg_file + ".tmp"
+                    with open(tmp_file, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, indent=4)
+                    os.replace(tmp_file, cfg_file)
                 write_success = True
                 logger.info(f"✅ [save_snapshot] 成功保存全量快照(组:{target_sc}屏, 槽位:{slot})到 {cfg_file}: {tag_label}")
             except Exception as e:

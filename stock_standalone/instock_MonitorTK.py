@@ -4813,6 +4813,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 (t_logger.db_path if t_logger is not None else os.path.join(BASE_DIR, "trading_signals.db"), "trading_signals"),
                 (hub.signal_db if hub is not None else os.path.join(BASE_DIR, "signal_strategy.db"), "signal_strategy"),
                 (WINDOW_CONFIG_FILE, "window_config"),
+                (WINDOW_CONFIG_FILE2, "scale2_window_config"),
                 (VOICE_ALERT_CONFIG_FILE, "voice_alert_config"),
                 (FAVORITE_STOCKS_FILE, "favorite_stocks"),
             ]
@@ -5701,6 +5702,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             if hasattr(self, 'save_all_windows_snapshot'):
                 try:
                     res = self.save_all_windows_snapshot(slot=slot)
+                    if not res.get("success"):
+                        toast_message(self, f"槽位 {slot} 保存失败，请检查配置文件")
+                        return
                     total = res.get("total_windows", 1)
                     m_cnt = res.get("monitor_count", 0)
                     ymd = res.get("date_ymd", "")
@@ -9975,8 +9979,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 try:
                     with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
                         config = json.load(f)
-                except:
-                    pass
+                except (OSError, ValueError) as exc:
+                    logger.error(f"Error reading UI states before saving: {exc}")
+                    return
             
             if 'ui_persistence' not in config:
                 config['ui_persistence'] = {}
@@ -10082,8 +10087,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             # Save right control visibility
             config['ui_persistence']['right_control_visibility'] = getattr(self, 'right_control_visibility', {})
 
-            with open(WINDOW_CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(config, f, indent=4, ensure_ascii=False)
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes({'ui_persistence': config['ui_persistence']}, config_path=WINDOW_CONFIG_FILE):
+                logger.error("Error saving UI states: config write failed")
+                return
             
             logger.info("UI states saved.")
 
@@ -24412,19 +24419,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     cfg_file = _get_sash_cfg_file()
                     # 归一化：除以 DPI scale 后存储，高 DPI 下重新打开时能正确还原
                     pos_normalized = int(pos / scale)
-                    import json
-                    cfg = {}
-                    if os.path.exists(cfg_file):
-                        try:
-                            with open(cfg_file, "r", encoding="utf-8") as f:
-                                cfg = json.load(f)
-                        except Exception:
-                            pass
-                    cfg["RealtimeData_sash"] = pos_normalized
-                    tmp_file = cfg_file + ".tmp"
-                    with open(tmp_file, "w", encoding="utf-8") as f:
-                        json.dump(cfg, f, ensure_ascii=False, indent=2)
-                    os.replace(tmp_file, cfg_file)
+                    from ats.ui.styles import save_config_nodes
+                    if not save_config_nodes({"RealtimeData_sash": pos_normalized}, config_path=cfg_file):
+                        logger.error(f"[sash] 配置写入失败: {cfg_file}")
+                        return
                     logger.debug(f"[sash] 已保存 pos={pos_normalized} -> {cfg_file}")
                 except Exception as e:
                     logger.error(f"Failed to save sash position: {e}")

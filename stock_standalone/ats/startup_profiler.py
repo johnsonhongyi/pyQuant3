@@ -45,13 +45,9 @@ class StartupProfiler:
         try:
             from sys_utils import get_app_root, get_conf_path
             cfg_path = get_conf_path("window_config.json", get_app_root())
-            data = {}
-            if os.path.exists(cfg_path):
-                with open(cfg_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-            data[PROFILER_CONFIG_KEY] = self.is_enabled
-            with open(cfg_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes({PROFILER_CONFIG_KEY: self.is_enabled}, config_path=cfg_path):
+                raise OSError("window config write failed")
         except Exception:
             pass
 

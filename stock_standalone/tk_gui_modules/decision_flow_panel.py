@@ -1438,24 +1438,10 @@ class DecisionFlowPanel(QtWidgets.QWidget, WindowMixin):
             # 物理持久化实际生效的交易运行模式至本地配置文件（双写防抖）
             try:
                 from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
+                from ats.ui.styles import save_config_nested_nodes
                 for filepath in (WINDOW_CONFIG_FILE, WINDOW_CONFIG_FILE.replace("window_config.json", "scale2_window_config.json")):
-                    data = {}
-                    if os.path.exists(filepath):
-                        try:
-                            with open(filepath, "r", encoding="utf-8") as f:
-                                data = json.load(f)
-                        except Exception:
-                            data = {}
-                            
-                    if "DecisionFlowPanel" not in data:
-                        data["DecisionFlowPanel"] = {}
-                        
-                    data["DecisionFlowPanel"]["trading_mode"] = service.mode
-                    
-                    tmp_file = filepath + ".tmp"
-                    with open(tmp_file, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=4)
-                    os.replace(tmp_file, filepath)
+                    if not save_config_nested_nodes("DecisionFlowPanel", {"trading_mode": service.mode}, filepath):
+                        logger.error(f"Failed to save persistent trading mode to {filepath}")
                 logger.info(f"Persistent trading mode '{service.mode}' saved successfully.")
             except Exception as ex:
                 logger.error(f"Failed to save persistent trading mode: {ex}")
@@ -1564,22 +1550,10 @@ class DecisionFlowPanel(QtWidgets.QWidget, WindowMixin):
 
             # C. 物理持久化至本地 JSON 配置文件（双写以兼容高DPI/缩放配置环境）
             try:
-                scale = self._get_dpi_scale_factor()
                 from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
-                
-                for filepath in (WINDOW_CONFIG_FILE, WINDOW_CONFIG_FILE.replace("window_config.json", "scale2_window_config.json")):
-                    data = {}
-                    if os.path.exists(filepath):
-                        try:
-                            with open(filepath, "r", encoding="utf-8") as f:
-                                data = json.load(f)
-                        except Exception:
-                            data = {}
-                            
-                    if "DecisionFlowPanel" not in data:
-                        data["DecisionFlowPanel"] = {}
-                        
-                    data["DecisionFlowPanel"]["risk_limits"] = {
+                from ats.ui.styles import save_config_nested_nodes
+                nested_updates = {
+                    "risk_limits": {
                         "min_confidence": limits.min_confidence,
                         "max_pct_diff": limits.max_pct_diff,
                         "max_single_stock_position_pct": limits.max_single_stock_position_pct,
@@ -1588,20 +1562,17 @@ class DecisionFlowPanel(QtWidgets.QWidget, WindowMixin):
                         "daily_loss_limit_amount": limits.daily_loss_limit_amount,
                         "max_consecutive_losses": limits.max_consecutive_losses,
                         "min_volume": limits.min_volume
-                    }
-                    
-                    data["DecisionFlowPanel"]["risk_manager"] = {
+                    },
+                    "risk_manager": {
                         "max_positions": self.spin_rm_max_pos.value(),
                         "max_pos_pct": self.spin_rm_max_pos_pct.value() / 100.0,
                         "max_daily_loss": self.spin_rm_max_daily_loss.value() / 100.0,
                         "stop_loss_pct": self.spin_rm_stop_loss_pct.value() / 100.0
                     }
-                    
-                    # 原子替换写入
-                    tmp_file = filepath + ".tmp"
-                    with open(tmp_file, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=4)
-                    os.replace(tmp_file, filepath)
+                }
+                for filepath in (WINDOW_CONFIG_FILE, WINDOW_CONFIG_FILE.replace("window_config.json", "scale2_window_config.json")):
+                    if not save_config_nested_nodes("DecisionFlowPanel", nested_updates, filepath):
+                        logger.error(f"Failed to save persistent configurations to {filepath}")
                     
                 logger.info("Persistent RiskLimits and RiskManager parameters saved to local config files successfully.")
             except Exception as ex:
@@ -2460,31 +2431,20 @@ class DecisionFlowPanel(QtWidgets.QWidget, WindowMixin):
             from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
             config_file = self._get_config_file_path(WINDOW_CONFIG_FILE, scale)
             
-            data = {}
-            if os.path.exists(config_file):
-                try:
-                    with open(config_file, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                except Exception:
-                    data = {}
-                    
-            if "DecisionFlowPanel" not in data:
-                data["DecisionFlowPanel"] = {}
-            data["DecisionFlowPanel"]["header_state"] = header_state
+            updates = {"header_state": header_state}
             
             # 精准保存持仓表格列宽表头状态
             if hasattr(self, "pos_table"):
                 pos_header_state = self.pos_table.horizontalHeader().saveState().toHex().data().decode("utf-8")
-                data["DecisionFlowPanel"]["pos_header_state"] = pos_header_state
+                updates["pos_header_state"] = pos_header_state
             
             if hasattr(self, "chk_show_closed"):
-                data["DecisionFlowPanel"]["show_closed"] = self.chk_show_closed.isChecked()
+                updates["show_closed"] = self.chk_show_closed.isChecked()
             
             # 原子写入
-            tmp_file = config_file + ".tmp"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
-            os.replace(tmp_file, config_file)
+            from ats.ui.styles import save_config_nested_nodes
+            if not save_config_nested_nodes("DecisionFlowPanel", updates, config_file):
+                raise OSError("window config write failed")
             
             logger.info("DecisionFlowPanel position and header states saved successfully.")
         except Exception as e:
@@ -2567,22 +2527,9 @@ class DecisionFlowPanel(QtWidgets.QWidget, WindowMixin):
             scale = self._get_dpi_scale_factor()
             from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
             config_file = self._get_config_file_path(WINDOW_CONFIG_FILE, scale)
-            data = {}
-            if os.path.exists(config_file):
-                try:
-                    with open(config_file, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                except Exception:
-                    data = {}
-            if "DecisionFlowPanel" not in data:
-                data["DecisionFlowPanel"] = {}
-            data["DecisionFlowPanel"]["show_closed"] = checked
-            
-            # 原子写入
-            tmp_file = config_file + ".tmp"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
-            os.replace(tmp_file, config_file)
+            from ats.ui.styles import save_config_nested_nodes
+            if not save_config_nested_nodes("DecisionFlowPanel", {"show_closed": checked}, config_file):
+                raise OSError("window config write failed")
         except Exception as e:
             logger.error(f"Failed to save show_closed state on toggled: {e}")
 

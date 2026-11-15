@@ -111,13 +111,9 @@ class IPCTesterGUI(QMainWindow):
         try:
             from sys_utils import get_app_root, get_conf_path
             cfg_path = get_conf_path("window_config.json", get_app_root())
-            data = {}
-            if os.path.exists(cfg_path):
-                with open(cfg_path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-            data[self.config_key] = bytes(self.saveGeometry().toHex()).decode("utf-8")
-            with open(cfg_path, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes({self.config_key: bytes(self.saveGeometry().toHex()).decode("utf-8")}, config_path=cfg_path):
+                raise OSError("window config write failed")
         except Exception as e:
             print(f"[IPCTesterGUI] Save window state error: {e}")
 

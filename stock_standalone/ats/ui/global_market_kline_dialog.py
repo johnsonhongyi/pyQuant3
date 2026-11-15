@@ -2772,15 +2772,11 @@ class GlobalMarketKLineDialog(QDialog):
             try:
                 pos = self.kline_detail_win.pos()
                 cfg_path = get_conf_path("window_config.json", get_app_root())
-                data = {}
-                if os.path.exists(cfg_path):
-                    with open(cfg_path, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                data["ats_global_kline_detail_win_pos"] = [pos.x(), pos.y()]
-                data["ats_global_kline_detail_win_custom"] = self.kline_detail_win.is_custom_positioned
-                with CONFIG_FILE_LOCK:
-                    with open(cfg_path, 'w', encoding='utf-8') as f:
-                        json.dump(data, f, ensure_ascii=False, indent=2)
+                from ats.ui.styles import save_config_nodes
+                if not save_config_nodes({"ats_global_kline_detail_win_pos": [pos.x(), pos.y()],
+                                          "ats_global_kline_detail_win_custom": self.kline_detail_win.is_custom_positioned},
+                                         config_path=cfg_path):
+                    raise OSError("window config write failed")
             except Exception:
                 pass
 

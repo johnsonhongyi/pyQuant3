@@ -255,6 +255,7 @@ def _config_process_lock(config_path, timeout_ms=1000):
     """Serialize config read/merge/replace across ATS and its helper processes."""
     import hashlib
     import os
+    import errno
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -280,7 +281,32 @@ def _config_process_lock(config_path, timeout_ms=1000):
             if wait_result not in (0x00000000, 0x00000080):  # acquired / abandoned
                 raise ctypes.WinError(ctypes.get_last_error())
             try:
-                yield
+                # A named Local mutex is confined to one Windows logon session.
+                # Byte locking a shared sidecar also serializes other sessions.
+                import msvcrt
+                lock_path = os.path.abspath(config_path) + ".lock"
+                with open(lock_path, "a+b") as lock_file:
+                    lock_file.seek(0, os.SEEK_END)
+                    if lock_file.tell() == 0:
+                        lock_file.write(b"0")
+                        lock_file.flush()
+                    deadline = time.monotonic() + max(0, timeout_ms) / 1000.0
+                    while True:
+                        lock_file.seek(0)
+                        try:
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError as exc:
+                            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                                raise
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(f"Wait for config file lock {lock_path} timed out") from exc
+                            time.sleep(0.01)
+                    try:
+                        yield
+                    finally:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
             finally:
                 kernel32.ReleaseMutex(handle)
         finally:
@@ -1025,7 +1051,7 @@ def save_config_nodes(key_val_dict: dict, config_path=None) -> bool:
                         file_existed_and_valid = True
 
                     # 如果文件存在但读取解析失败，避免直接用 {} 抹掉整盘配置，在第 3 次重试失败前不盲目覆写
-                    if not file_existed_and_valid and os.path.exists(cfg_path) and os.path.getsize(cfg_path) > 0 and attempt < 3:
+                    if not file_existed_and_valid:
                         time.sleep(0.03 * (attempt + 1))
                         continue
 
@@ -1065,6 +1091,53 @@ def save_config_nodes(key_val_dict: dict, config_path=None) -> bool:
 
     print(f"[ConfigHelper] 警告: 写入节点 {list(key_val_dict.keys())} 失败")
     return False
+
+
+def save_config_nested_nodes(key: str, updates: dict, config_path: str) -> bool:
+    """Merge a dictionary node under the same lock as other config writers."""
+    import json
+    import os
+    import tempfile
+    import time
+    tmp_path = None
+    try:
+        cfg_dir = os.path.dirname(os.path.abspath(config_path))
+        if cfg_dir:
+            os.makedirs(cfg_dir, exist_ok=True)
+        with CONFIG_FILE_LOCK, _config_process_lock(config_path):
+            data = {}
+            if os.path.exists(config_path):
+                with open(config_path, encoding="utf-8") as stream:
+                    data = json.load(stream)
+            if not isinstance(data, dict):
+                raise ValueError("configuration root must be an object")
+            node = data.get(key, {})
+            if not isinstance(node, dict):
+                raise ValueError("configuration node must be an object")
+            node.update(updates)
+            data[key] = node
+            fd, tmp_path = tempfile.mkstemp(dir=cfg_dir, prefix="win_cfg_", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+            for rep_attempt in range(3):
+                try:
+                    os.replace(tmp_path, config_path)
+                    tmp_path = None
+                    break
+                except (PermissionError, OSError):
+                    if rep_attempt == 2:
+                        raise
+                    time.sleep(0.03)
+        return True
+    except (OSError, ValueError, TypeError, TimeoutError) as exc:
+        print(f"[ConfigHelper] 更新配置节点 {key} 失败: {exc}")
+        return False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def save_config_node(key: str, val, config_path=None) -> bool:

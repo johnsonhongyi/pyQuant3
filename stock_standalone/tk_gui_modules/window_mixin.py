@@ -197,38 +197,9 @@ class WindowMixin:
             pos = {"x": x, "y": y, "width": width, "height": height, "screen_scale": scale}
             config_file_path = self._get_config_file_path(file_path, scale)
 
-            data = {}
-            if os.path.exists(config_file_path):
-                try:
-                    with open(config_file_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                except Exception as e:
-                    logger.error(f"[save_window_position] 读取失败: {e}")
-
-            data[window_name] = pos
-            import threading, time
-            tmp_file = f"{config_file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            try:
-                with open(tmp_file, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=4)
-                for _attempt in range(5):
-                    try:
-                        os.replace(tmp_file, config_file_path)
-                        break
-                    except PermissionError:
-                        time.sleep(0.05)
-                else:
-                    try:
-                        with open(config_file_path, "w", encoding="utf-8") as f:
-                            json.dump(data, f, ensure_ascii=False, indent=4)
-                    except Exception:
-                        pass
-            finally:
-                if os.path.exists(tmp_file):
-                    try:
-                        os.remove(tmp_file)
-                    except Exception:
-                        pass
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes({window_name: pos}, config_path=config_file_path):
+                logger.error(f"[save_window_position] 配置写入失败: {config_file_path}")
         except Exception as e:
             logger.error(f"[save_window_position] 失败: {e}")
 
@@ -368,15 +339,24 @@ class WindowMixin:
             except Exception as e:
                 logger.error(f"[get_snapshot_slots_info] 读取失败: {e}")
 
+        fallback_data = self._read_snapshot_fallback(file_path, config_file_path)
+
         slots_info: dict[int, dict[str, Any]] = {}
         for slot in (1, 2, 3):
             key = f"manual_snapshot_{slot}"
             snapshot = data.get(key)
+            from_fallback = False
             # 如果 slot 1 没有单独键，但有兼容的 manual_snapshot 且未标注 slot 或 slot==1
             if not snapshot and slot == 1 and "manual_snapshot" in data:
                 compat_snap = data["manual_snapshot"]
                 if isinstance(compat_snap, dict) and "windows" in compat_snap:
                     snapshot = compat_snap
+
+            if not snapshot:
+                snapshot = fallback_data.get(key)
+                if not snapshot and slot == 1:
+                    snapshot = fallback_data.get("manual_snapshot")
+                from_fallback = bool(snapshot)
 
             if isinstance(snapshot, dict) and "windows" in snapshot:
                 date_ymd = snapshot.get("date_ymd", "")
@@ -394,6 +374,8 @@ class WindowMixin:
                     "summary": f"{date_ymd} ({win_count}个窗口)" if date_ymd else f"({win_count}个窗口)",
                     "label": f"槽位 {slot}: {date_ymd} ({win_count}窗)" if date_ymd else f"槽位 {slot}: ({win_count}窗)"
                 }
+                if from_fallback:
+                    slots_info[slot]["label"] += " [备用配置]"
             else:
                 slots_info[slot] = {
                     "slot": slot,
@@ -406,6 +388,22 @@ class WindowMixin:
                 }
 
         return slots_info
+
+    def _read_snapshot_fallback(self, file_path: str, primary_path: str) -> dict:
+        """Read the other session's snapshots when the current slot is absent."""
+        base, filename = os.path.split(file_path)
+        if filename not in ("window_config.json", "scale2_window_config.json"):
+            return {}
+        other = "scale2_window_config.json" if os.path.basename(primary_path) == "window_config.json" else "window_config.json"
+        try:
+            with open(os.path.join(base, other), "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+            return data if isinstance(data, dict) else {}
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            logger.warning(f"[snapshot] 备用配置读取失败: {exc}")
+            return {}
 
     def save_all_windows_snapshot(self, slot: int = 1, snapshot_key: Optional[str] = None, file_path: Optional[str] = None) -> dict[str, Any]:
         """
@@ -501,12 +499,6 @@ class WindowMixin:
         # 5. 原子安全写盘
         try:
             data = {}
-            if os.path.exists(config_file_path):
-                try:
-                    with open(config_file_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                except Exception as e:
-                    logger.error(f"[save_all_windows_snapshot] 读取原配置失败: {e}")
 
             # 存储指定槽位
             data[snapshot_key] = snapshot_payload
@@ -524,18 +516,9 @@ class WindowMixin:
                     k: v for k, v in pos_dict.items() if k in ("x", "y", "width", "height")
                 }
 
-            import threading
-            tmp_file = f"{config_file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
-            for _attempt in range(5):
-                try:
-                    os.replace(tmp_file, config_file_path)
-                    break
-                except PermissionError:
-                    if _attempt == 4:
-                        raise
-                    time.sleep(0.02 * (_attempt + 1))
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes(data, config_path=config_file_path):
+                return {"success": False, "error": "configuration write failed"}
 
             logger.info(f"✅ [save_all_windows_snapshot] 成功保存全量快照(槽位{slot}): {tag_label}, {len(monitor_list_data)} 条监控列表项")
         except Exception as e:
@@ -545,6 +528,7 @@ class WindowMixin:
                     os.remove(tmp_file)
                 except Exception:
                     pass
+            return {"success": False, "error": str(e)}
 
         return {
             "success": True,
@@ -569,13 +553,12 @@ class WindowMixin:
         scale = self._get_dpi_scale_factor()
         config_file_path = self._get_config_file_path(file_path, scale)
 
-        if not os.path.exists(config_file_path):
-            logger.warning(f"[restore_all_windows_snapshot] 配置文件不存在: {config_file_path}")
-            return 0, []
-
         try:
-            with open(config_file_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            if os.path.exists(config_file_path):
+                with open(config_file_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            else:
+                data = {}
         except Exception as e:
             logger.error(f"[restore_all_windows_snapshot] 读取配置文件失败: {e}")
             return 0, []
@@ -594,6 +577,12 @@ class WindowMixin:
         if not snapshot and snapshot_key == "manual_snapshot":
             last_slot = data.get("last_snapshot_slot", 1)
             snapshot = data.get(f"manual_snapshot_{last_slot}") or data.get("manual_snapshot_1")
+        if not snapshot:
+            fallback = self._read_snapshot_fallback(file_path, config_file_path)
+            snapshot = fallback.get(snapshot_key)
+            if not snapshot and snapshot_key == "manual_snapshot":
+                last_slot = fallback.get("last_snapshot_slot", 1)
+                snapshot = fallback.get(f"manual_snapshot_{last_slot}") or fallback.get("manual_snapshot_1")
 
         saved_windows_pos: dict[str, Any] = {}
 
@@ -844,37 +833,9 @@ class WindowMixin:
 
             config_file_path = self._get_config_file_path(file_path, scale)
 
-            data = {}
-            if os.path.exists(config_file_path):
-                try:
-                    with open(config_file_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                except Exception as e:
-                    logger.error(f"[save_window_position_qt] {config_file_path} 读取失败: {e}")
-
-            data[window_name] = pos
-            import threading, time
-            tmp_file = f"{config_file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            try:
-                with open(tmp_file, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=4)
-                for _attempt in range(5):
-                    try:
-                        os.replace(tmp_file, config_file_path)
-                        break
-                    except PermissionError:
-                        if _attempt == 4:
-                            raise
-                        time.sleep(0.02 * (_attempt + 1))
-                logger.debug(f"[save_window_position_qt] 已原子保存 {window_name}: {pos}")
-            except Exception as e:
-                logger.error(f"[save_window_position_qt] 原子保存失败: {e}")
-            finally:
-                if os.path.exists(tmp_file):
-                    try:
-                        os.remove(tmp_file)
-                    except OSError:
-                        pass
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes({window_name: pos}, config_path=config_file_path):
+                logger.error(f"[save_window_position_qt] 写入失败: {config_file_path}")
 
 
             logger.debug(f"[save_window_position_qt] {config_file_path} 已保存 {window_name}: {pos}")
@@ -946,29 +907,9 @@ class WindowMixin:
 
             # [OPTIMIZE] 只有数据变化时才写盘
             if data_changed:
-                data[window_name] = pos
-                import threading, time
-                tmp_file = f"{config_file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-                try:
-                    with open(tmp_file, "w", encoding="utf-8") as f:
-                        json.dump(data, f, ensure_ascii=False, indent=4)
-                    for _attempt in range(5):
-                        try:
-                            os.replace(tmp_file, config_file_path)
-                            break
-                        except PermissionError:
-                            if _attempt == 4:
-                                raise
-                            time.sleep(0.02 * (_attempt + 1))
-                    logger.debug(f"[save_window_position_qt_visual] {config_file_path} 已原子保存 {window_name}: {pos}")
-                except Exception as e:
-                    logger.error(f"[save_window_position_qt_visual] 原子写入失败: {e}")
-                finally:
-                    if os.path.exists(tmp_file):
-                        try:
-                            os.remove(tmp_file)
-                        except OSError:
-                            pass
+                from ats.ui.styles import save_config_nodes
+                if not save_config_nodes({window_name: pos}, config_path=config_file_path):
+                    logger.error(f"[save_window_position_qt_visual] 写入失败: {config_file_path}")
             else:
 
                 logger.debug(f"[save_window_position_qt_visual] {config_file_path} 跳过保存 {window_name}: 数据未变化")

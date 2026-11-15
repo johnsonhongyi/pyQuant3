@@ -143,4 +143,5 @@ data/ipo_learning/shadow_observations.sqlite
 !tests/test_limit_up_conservative_candidates.py
 !tests/test_strategy_scan_snapshots.py
 !tests/test_performance_trace.py
+!tests/test_window_snapshot_fallback.py
 global.ini

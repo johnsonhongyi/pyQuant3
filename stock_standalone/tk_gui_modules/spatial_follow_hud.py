@@ -308,13 +308,9 @@ class SpatialFollowHUD(QtWidgets.QDialog, WindowMixin):
         """保存置顶状态至 window_config.json"""
         from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
         try:
-            data = {}
-            if os.path.exists(WINDOW_CONFIG_FILE):
-                with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-            data["SpatialFollowHUD_stays_on_top"] = stays
-            with open(WINDOW_CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=4, ensure_ascii=False)
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes({"SpatialFollowHUD_stays_on_top": stays}, config_path=WINDOW_CONFIG_FILE):
+                logger.error("Failed to save stays_on_top config")
         except Exception as e:
             logger.error(f"Failed to save stays_on_top config: {e}")
 
@@ -334,13 +330,9 @@ class SpatialFollowHUD(QtWidgets.QDialog, WindowMixin):
         """保存自动追踪状态至 window_config.json"""
         from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
         try:
-            data = {}
-            if os.path.exists(WINDOW_CONFIG_FILE):
-                with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-            data["SpatialFollowHUD_auto_track"] = track
-            with open(WINDOW_CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=4, ensure_ascii=False)
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes({"SpatialFollowHUD_auto_track": track}, config_path=WINDOW_CONFIG_FILE):
+                logger.error("Failed to save auto_track config")
         except Exception as e:
             logger.error(f"Failed to save auto_track config: {e}")
 
@@ -2493,13 +2485,9 @@ class SpatialFollowHUD(QtWidgets.QDialog, WindowMixin):
         import json
         from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
         try:
-            data = {}
-            if os.path.exists(WINDOW_CONFIG_FILE):
-                with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-            data["SpatialFollowHUD_opacity"] = opacity
-            with open(WINDOW_CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=4, ensure_ascii=False)
+            from ats.ui.styles import save_config_nodes
+            if not save_config_nodes({"SpatialFollowHUD_opacity": opacity}, config_path=WINDOW_CONFIG_FILE):
+                logger.error("Failed to save opacity config")
         except Exception as e:
             logger.error(f"Failed to save opacity config: {e}")
 

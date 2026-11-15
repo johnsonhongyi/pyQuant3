@@ -2511,19 +2511,9 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
 
     def _save_voice_alert_enabled(self, enabled: bool):
         try:
-            with _CONFIG_FILE_LOCK:
-                data = {}
-                if os.path.exists(WINDOW_CONFIG_FILE):
-                    try:
-                        with open(WINDOW_CONFIG_FILE, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                    except Exception:
-                        data = {}
-                if "daily_limit_up_dialog" not in data:
-                    data["daily_limit_up_dialog"] = {}
-                data["daily_limit_up_dialog"]["voice_alert_enabled"] = enabled
-                with open(WINDOW_CONFIG_FILE, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2, ensure_ascii=False)
+            from ats.ui.styles import save_config_nested_nodes
+            if not save_config_nested_nodes("daily_limit_up_dialog", {"voice_alert_enabled": enabled}, WINDOW_CONFIG_FILE):
+                logger.warning("Save voice_alert_enabled failed")
         except Exception as e:
             logger.debug(f"Save voice_alert_enabled failed: {e}")
 

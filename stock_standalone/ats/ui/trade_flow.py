@@ -906,17 +906,13 @@ class TradeFlowDialog(QDialog):
             import json, os
             from sys_utils import get_app_root
             cfg_file = os.path.join(get_app_root(), "window_config.json")
-            data = {}
-            if os.path.exists(cfg_file):
-                with open(cfg_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            data["trade_flow_geometry"] = {
+            from ats.ui.styles import save_config_nodes
+            data = {"trade_flow_geometry": {
                 "x": self.x(), "y": self.y(),
                 "w": self.width(), "h": self.height()
-            }
-            data["trade_flow_stays_on_top"] = getattr(self, "stays_on_top", False)
-            with open(cfg_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=4, ensure_ascii=False)
+            }, "trade_flow_stays_on_top": getattr(self, "stays_on_top", False)}
+            if not save_config_nodes(data, config_path=cfg_file):
+                raise OSError("window config write failed")
         except Exception:
             pass
 
