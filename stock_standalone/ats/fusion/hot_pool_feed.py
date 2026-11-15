@@ -1,6 +1,8 @@
 """热榜独立观察报价通道，复用Sina只读快照与历史同分钟成交量；不触发交易扫描。"""
 from __future__ import annotations
 
+from bisect import bisect_right
+from math import isfinite
 import numpy as np
 import pandas as pd
 from collections import deque
@@ -31,18 +33,24 @@ def volume_profiles(replay, day, limit=5):
             series = replay._slice_day(code, previous)
             if series is None:
                 continue
-            volume = series["cum_vol"]
-            if not (np.isfinite(volume).all() and (volume >= 0).all()
-                    and (np.diff(volume) >= 0).all()):
-                continue
-            # 沿用真实bar发布时间，不能把尚未发布的完整bar提前用到同分钟比较。
-            seconds = (series["ts"] + 8 * 3600) % 86400
-            positive = volume > 0
-            if positive.any():
-                rows.append((seconds[positive], volume[positive].copy()))
+            sample = _volume_profile(series)
+            if sample is not None:
+                rows.append(sample)
         if rows:
             profiles[code] = rows
     return profiles, days
+
+
+def _volume_profile(series):
+    volume = series["cum_vol"]
+    if not (np.isfinite(volume).all() and (volume >= 0).all() and (np.diff(volume) >= 0).all()):
+        return None
+    # Use publication time, never the opening timestamp of an unfinished bar.
+    seconds = (series["ts"] + 8 * 3600) % 86400
+    positive = volume > 0
+    if positive.any():
+        return seconds[positive], volume[positive]
+    return None
 
 
 def same_clock_ratios(profiles, code, timestamps, volumes, daily_mean=None):
@@ -64,6 +72,24 @@ def same_clock_ratios(profiles, code, timestamps, volumes, daily_mean=None):
                      where=(mean > 0) & np.isfinite(volumes) & (volumes > 0))
 
 
+def _same_clock_ratio(profiles, code, ts, volume, daily_mean):
+    """Scalar live quote; replay still uses the array implementation for whole days."""
+    if not (isfinite(ts) and ts > 0 and isfinite(volume) and volume > 0):
+        return float("nan")
+    second = (ts + 8 * 3600) % 86400
+    total, count = 0.0, 0
+    for seconds, cumulative in profiles.get(code, ()):
+        i = bisect_right(seconds, second) - 1
+        if i >= 0:
+            total += cumulative[i]
+            count += 1
+    mean = total / count if count else 0.0
+    if not (mean > 0) and daily_mean is not None and isfinite(daily_mean) and daily_mean > 0:
+        elapsed = min(120, max(0, (second - 34200) / 60)) + min(120, max(0, (second - 46800) / 60))
+        mean = daily_mean * elapsed / 240
+    return volume / mean if mean > 0 else float("nan")
+
+
 def native_volume_references(replay, day):
     """复用已发布的原生bar作短窗均量参考，当前日未来bar仍在查询时截断。"""
     days = [d for d in replay.days() if d <= day][-5:]
@@ -77,6 +103,35 @@ def native_volume_references(replay, day):
             valid = np.isfinite(timestamps) & np.isfinite(volumes) & (volumes >= 0)
             references[code] = timestamps[valid], volumes[valid]
     return references
+
+
+def _observer_volume_inputs(replay, day):
+    """Read each code/day once; retain only inputs consumed by the live observer."""
+    all_days = replay.days()
+    profile_days = [d for d in all_days if d < day][-5:]
+    native_days = [d for d in all_days if d <= day][-5:]
+    needed = sorted(set(profile_days) | set(native_days))
+    profiles, references = {}, {}
+    read_day = getattr(replay, "_read_day", replay._slice_day)
+    for code in replay.cache:
+        samples, times, volumes = [], [], []
+        for d in needed:
+            series = read_day(code, d)
+            if series is None:
+                continue
+            if d in profile_days:
+                sample = _volume_profile(series)
+                if sample is not None:
+                    samples.append(sample)
+            if d in native_days:
+                valid = np.isfinite(series["ts"]) & np.isfinite(series["volume"]) & (series["volume"] >= 0)
+                times.append(series["ts"][valid])
+                volumes.append(series["volume"][valid])
+        if samples:
+            profiles[code] = samples
+        if times:
+            references[code] = np.concatenate(times), np.concatenate(volumes)
+    return profiles, profile_days, references
 
 
 def restore_volume_state(state, references, day, now):
@@ -135,7 +190,7 @@ def prepare_frame(raw, profiles, daily_means=None, native_references=None, sampl
     required = {"volume", "ticktime", "llastp"}
     if not required.issubset(raw.columns) or not ({"trade", "close"} & set(raw.columns)):
         raise ValueError("raw observer quote lacks volume/ticktime/previous close/price")
-    frame = raw.loc[~raw.index.duplicated(keep="last")].copy()
+    frame = raw.copy() if raw.index.is_unique else raw.loc[~raw.index.duplicated(keep="last")].copy()
     price = pd.to_numeric(frame.get("close", frame.get("trade")), errors="coerce")
     if "trade" in frame:
         price = price.where(price > 0, pd.to_numeric(frame["trade"], errors="coerce"))
@@ -146,12 +201,10 @@ def prepare_frame(raw, profiles, daily_means=None, native_references=None, sampl
     frame["vol"] = volume  # 原始Sina volume为真实股数，覆盖缓存里可能残留的空vol占位。
     ticks = pd.to_datetime(frame.get("ticktime"), errors="coerce")
     ratios, historical_ratios = [], []
-    for idx, current_volume in volume.items():
-        tick = ticks.loc[idx]
+    for (idx, current_volume), tick in zip(volume.items(), ticks):
         ts = tick.to_pydatetime().timestamp() if pd.notna(tick) else float("nan")
         code = str(idx).split(".")[0].zfill(6)
-        historical = float(same_clock_ratios(profiles, code, [ts], [current_volume],
-                                              (daily_means or {}).get(code))[0])
+        historical = _same_clock_ratio(profiles, code, ts, current_volume, (daily_means or {}).get(code))
         historical_ratios.append(historical)
         ratios.append(historical if use_same_clock else live_native_ratio(
             native_references if native_references is not None else {},
@@ -198,11 +251,10 @@ def run_observer(shadow, stop_event, interval=10.0):
                 if day != profile_day:
                     replay = DayReplay()
                     if replay.cache:
-                        profiles, days = volume_profiles(replay, day)
-                        references = native_volume_references(replay, day)
+                        profiles, days, references = _observer_volume_inputs(replay, day)
                         from ats.fusion.hot_pool import load_hot_pool_state
-                        saved = load_hot_pool_state(day, shadow._log_dir)
-                        samples = restore_volume_state(saved, references, day, time.time())
+                        samples = restore_volume_state(load_hot_pool_state(day, shadow._log_dir),
+                                                       references, day, time.time())
                         context = get_daily_context()
                         if context.ok:
                             daily_means = {code: verified_daily_mean(context.asof(code, day)) for code in replay.cache}

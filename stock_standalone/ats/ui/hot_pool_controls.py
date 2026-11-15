@@ -136,7 +136,12 @@ def install(owner, layout, load, save, flow=None):
 
 
 def select_rows(owner, state, now, replay=False):
-    from ats.ui.hot_pool_presenter import project
+    projected, count = _select_projected(owner, state, now, replay)
+    return [stock for stock, _ in projected], count
+
+
+def _select_projected(owner, state, now, replay):
+    from ats.ui.hot_pool_presenter import _project
     opts = options(owner)
     seat = owner.cb_hp_seat.currentText()
     pulse = owner.cb_hp_pulse.currentData()
@@ -160,9 +165,8 @@ def select_rows(owner, state, now, replay=False):
         if query and query not in f"{stock.code} {getattr(owner, '_hp_names', {}).get(stock.code, '')}".casefold():
             continue
         rows.append(stock)
-    projected, count = project(rows, state.observation_history, now, opts,
-                               getattr(owner, "_hp_names", {}), replay)
-    return [stock for stock, _ in projected], count
+    return _project(rows, state.observation_history, now, opts, getattr(owner, "_hp_names", {}),
+                    replay, state.history_diagnostics.get("days"), state.current_trade_date)
 
 
 

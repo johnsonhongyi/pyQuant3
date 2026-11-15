@@ -33,29 +33,73 @@ def _stamp(value):
         return 0.0
 
 
-def read_shadow_days(root, asof_day, max_days=None, max_records_per_day=None):
-    series, errors = {}, 0
+def _shadow_files(root, asof_day, max_days=None):
     directory = Path(root) / "logs/fusion_shadow"
-    from ats.fusion.shadow_io import day_paths, log_days, log_directories, read_paths, record_ts
+    from ats.fusion.shadow_io import day_paths, log_days, log_directories
     directories = log_directories(str(directory))
     days = [d for d in log_days(directories) if d <= asof_day]
     if max_days and max_days > 0:
         days = days[-int(max_days):]
-    for day in days:
-        rows, bad = read_paths(day_paths(directories, day), packed=True)
-        errors += len(bad)
-        # Limits are explicit caller filters, never an implicit memory policy.
-        if max_records_per_day and max_records_per_day > 0:
-            rows = sorted(rows, key=lambda row: record_ts(row) or 0)[-int(max_records_per_day):]
-        by_code = defaultdict(list)
-        for row in rows:
-            try:
-                code = str(row["code"]).split(".")[0].zfill(6)
-                by_code[code].append(row)
-            except (ValueError, TypeError, KeyError):
-                errors += 1
-        series[day] = dict(by_code)
+    return [(day, day_paths(directories, day)) for day in days]
+
+
+def _group_shadow_day(paths, limit=None, should_cancel=None):
+    from ats.fusion.shadow_io import _read_paths, record_ts
+    rows, bad = _read_paths(paths, packed=True, should_cancel=should_cancel)
+    errors = len(bad)
+    if limit and limit > 0:
+        rows = sorted(rows, key=lambda row: record_ts(row) or 0)[-int(limit):]
+    by_code = defaultdict(list)
+    for row in rows:
+        try:
+            code = str(row["code"]).split(".")[0].zfill(6)
+            by_code[code].append(row)
+        except (ValueError, TypeError, KeyError):
+            errors += 1
+    return dict(by_code), errors
+
+
+def read_shadow_days(root, asof_day, max_days=None, max_records_per_day=None):
+    series, errors = {}, 0
+    for day, paths in _shadow_files(root, asof_day, max_days):
+        series[day], bad = _group_shadow_day(paths, max_records_per_day)
+        errors += bad
     return series, errors
+
+
+def read_cross_day_signals(root, asof_day, cache, should_cancel=None):
+    """The live dialog retains summaries, never the entire multi-day input."""
+    from ats.fusion.cross_day import _summarize_days
+    from ats.fusion.shadow_io import file_signature
+    files = _shadow_files(root, asof_day)
+    past = [(day, paths) for day, paths in files if day < asof_day]
+    selected = files[len(past):]
+    past_key = (root, asof_day, tuple((d, file_signature(p)) for d, p in past))
+    selected_key = tuple((d, file_signature(p)) for d, p in selected)
+    errors = 0
+
+    def groups(parts):
+        nonlocal errors
+        for day, paths in parts:
+            by_code, bad = _group_shadow_day(paths, should_cancel=should_cancel)
+            errors += bad
+            yield day, by_code
+
+    if cache.get("past_key") != past_key:
+        cache.clear()
+        history = _summarize_days(groups(past), asof_day, should_cancel=should_cancel)
+        if not errors:
+            cache.update(past_key=past_key, history=history)
+    else:
+        history = cache["history"]
+        if cache.get("selected_key") == selected_key:
+            return cache["signals"], 0
+    signals = (_summarize_days(groups(selected), asof_day, history=history, should_cancel=should_cancel)
+               if selected else list(history))
+    signals.sort(key=lambda row: row["last_ts"], reverse=True)
+    if not errors:
+        cache.update(selected_key=selected_key, signals=signals)
+    return signals, errors
 
 
 def build_paper_follow(snapshot, observations, asof_day):

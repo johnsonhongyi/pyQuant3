@@ -7,10 +7,19 @@ from ats.fusion.observation import observation_reason
 
 
 def build_cross_day(series_by_day, asof_day, allow_replay=False):
+    days = ((day, series_by_day[day]) for day in sorted(d for d in series_by_day if d <= asof_day))
+    return sorted(_summarize_days(days, asof_day, allow_replay), key=lambda x: x["last_ts"], reverse=True)
+
+
+def _summarize_days(days, asof_day, allow_replay=False, history=(), should_cancel=None):
+    """Fold chronological days; inherited, finalized timeline entries are read-only."""
+    from concurrent.futures import CancelledError
     from ats.fusion.shadow_io import PackedShadowRecord
-    states = {}
-    for day in sorted(d for d in series_by_day if d <= asof_day):
-        for code, rows in series_by_day[day].items():
+    states = {r["code"]: dict(r, days=list(r["days"]), timeline=list(r["timeline"])) for r in history}
+    for day, by_code in days:
+        for code, rows in by_code.items():
+            if should_cancel and should_cancel():
+                raise CancelledError()
             valid_rows = []
             for row in rows:
                 try:
@@ -94,6 +103,8 @@ def build_cross_day(series_by_day, asof_day, allow_replay=False):
         state["mfe_pct"] = (state["high"] / state["reference"] - 1) * 100
         state["mae_pct"] = (state["low"] / state["reference"] - 1) * 100
         for daily in state["timeline"]:
+            if "return_pct" in daily:
+                continue  # Prior days already have finalized evidence and returns.
             pending = daily.pop("_observation_record", None)
             if pending is not None:
                 from ats.fusion.shadow_io import hydrate
@@ -101,4 +112,4 @@ def build_cross_day(series_by_day, asof_day, allow_replay=False):
                 if isinstance(evidence, dict):
                     daily["observation_evidence"] = evidence
             daily["return_pct"] = (daily["last_price"] / state["reference"] - 1) * 100
-    return sorted(result, key=lambda x: x["last_ts"], reverse=True)
+    return result

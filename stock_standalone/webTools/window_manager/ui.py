@@ -4107,6 +4107,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.tray_menu.addSeparator()
         clash_traffic_action = self.tray_menu.addAction("🌐 路由器与 Clash 流量穿透分析...")
         clash_traffic_action.triggered.connect(self.open_clash_traffic_analyzer)
+        router_monitor_action = self.tray_menu.addAction("🌡 路由器监控...")
+        router_monitor_action.triggered.connect(self.open_router_monitor)
 
         self.tray_menu.addSeparator()
         self.tray_quit_action = self.tray_menu.addAction("❌ 完全退出")
@@ -4299,6 +4301,23 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                 except Exception:
                     pass
                 self._clash_traffic_dialog = None
+            if hasattr(self, '_router_monitor_dialog') and self._router_monitor_dialog is not None:
+                try:
+                    self._router_monitor_dialog.close()
+                except Exception:
+                    pass
+                self._router_monitor_dialog = None
+            if hasattr(self, '_router_alarm_dialog') and self._router_alarm_dialog is not None:
+                try:
+                    self._router_alarm_dialog.close()
+                except Exception:
+                    pass
+                self._router_alarm_dialog = None
+            if hasattr(self, '_router_monitor_worker') and self._router_monitor_worker:
+                try:
+                    self._router_monitor_worker.stop()
+                except Exception:
+                    pass
             # 隐藏托盘图标
             if hasattr(self, 'tray_icon') and self.tray_icon:
                 self.tray_icon.hide()
@@ -4366,6 +4385,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                     self.ramdisk_sync_worker.stop()
                 if hasattr(self, '_ag_sync_worker') and self._ag_sync_worker:
                     self._ag_sync_worker.stop()
+                if hasattr(self, '_router_monitor_worker') and self._router_monitor_worker:
+                    self._router_monitor_worker.stop()
             except:
                 pass
             try:
@@ -5401,6 +5422,12 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.btn_clash_traffic.setToolTip("路由器与 Clash 流量穿透分析及异常雷达")
         self.btn_clash_traffic.clicked.connect(self.open_clash_traffic_analyzer)
 
+        self.btn_router_monitor = QPushButton("🌡 路由器监控")
+        self.btn_router_monitor.setObjectName("btnRouterMonitor")
+        self.btn_router_monitor.setStyleSheet("background-color: #9a3412; color: #fdba74; font-weight: bold; padding: 3px 8px; font-size: 12px; min-height: 24px; max-height: 25px;")
+        self.btn_router_monitor.setToolTip("RT-AC86U 路由器温度监测与防过热报警")
+        self.btn_router_monitor.clicked.connect(self.open_router_monitor)
+
         # 平铺模式专属【⇋ 收纳】按钮 (平铺时显示，点击瞬间切回收纳下拉菜单，并持久化状态)
         self.btn_collapse_tools = QPushButton("⇋ 收纳")
         self.btn_collapse_tools.setObjectName("btnCollapseTools")
@@ -5452,6 +5479,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         act_perf.triggered.connect(self.open_performance_analyzer)
         act_clash = self.tools_menu.addAction("🌐 路由器与 Clash 流量穿透分析...")
         act_clash.triggered.connect(self.open_clash_traffic_analyzer)
+        act_router_mon = self.tools_menu.addAction("🌡 路由器监控...")
+        act_router_mon.triggered.connect(self.open_router_monitor)
         
         self.tools_menu.addSeparator()
         self.act_tools_mode = self.tools_menu.addAction("⇋ 切换底栏平铺/收纳模式")
@@ -5459,8 +5488,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.btn_tools_menu.setMenu(self.tools_menu)
         bottom_bar.addWidget(self.btn_tools_menu)
 
-        # 把平铺模式的 8 个按钮（7工具+1收纳）加入 bottom_bar
-        for b in [self.btn_open_perf, self.btn_route_settings, self.btn_acer_perf, self.btn_ramdisk_sync, self.btn_ag_manager, self.btn_agent_hub, self.btn_bridge_manager, self.btn_clash_traffic, self.btn_collapse_tools]:
+        # 把平铺模式的 9 个按钮（8工具+1收纳）加入 bottom_bar
+        for b in [self.btn_open_perf, self.btn_route_settings, self.btn_acer_perf, self.btn_ramdisk_sync, self.btn_ag_manager, self.btn_agent_hub, self.btn_bridge_manager, self.btn_clash_traffic, self.btn_router_monitor, self.btn_collapse_tools]:
             bottom_bar.addWidget(b)
 
         # 核心主操作按钮 (紧凑高颜值，常驻显眼)
@@ -5495,6 +5524,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self._ui_initialized = True
 
         self.log("界面加载完毕。")
+        self._init_router_monitor()
 
     def set_log_panel_height(self, height: int, save: bool = True):
         """设置执行状态日志框的高度，并支持自动持久化跨会话记忆"""
@@ -5510,7 +5540,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.btn_tools_menu.setVisible(not expanded)
         if hasattr(self, 'btn_collapse_tools'):
             self.btn_collapse_tools.setVisible(expanded)
-        for b in [self.btn_open_perf, self.btn_route_settings, getattr(self, 'btn_acer_perf', None), self.btn_ramdisk_sync, self.btn_ag_manager, getattr(self, 'btn_agent_hub', None), getattr(self, 'btn_bridge_manager', None), getattr(self, 'btn_clash_traffic', None)]:
+        for b in [self.btn_open_perf, self.btn_route_settings, getattr(self, 'btn_acer_perf', None), self.btn_ramdisk_sync, self.btn_ag_manager, getattr(self, 'btn_agent_hub', None), getattr(self, 'btn_bridge_manager', None), getattr(self, 'btn_clash_traffic', None), getattr(self, 'btn_router_monitor', None)]:
             if b is not None:
                 b.setVisible(expanded)
 
@@ -5538,6 +5568,66 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         except Exception as e:
             logger.error(f"打开 Clash 流量分析弹窗失败: {e}", exc_info=True)
             self.log(f"❌ 打开 Clash 流量分析失败: {e}")
+
+    def _init_router_monitor(self):
+        """初始化并启动常驻后台路由器温度监控守护线程"""
+        try:
+            if hasattr(self, '_router_monitor_worker') and self._router_monitor_worker and self._router_monitor_worker.isRunning():
+                return
+            from .router_monitor import RouterMonitorWorker
+            self._router_monitor_worker = RouterMonitorWorker(self)
+            self._router_monitor_worker.overheat_alarm.connect(self._on_router_overheat_alarm)
+            self._router_monitor_worker.start()
+            self.log("🌡 路由器监控后台守护已就绪启动。")
+        except Exception as e:
+            logger.error(f"启动路由器监控后台守护失败: {e}", exc_info=True)
+
+    def _on_router_overheat_alarm(self, alarm_info: dict):
+        """当路由器连续超温时触发置顶告警弹窗"""
+        try:
+            from .router_monitor import RouterOverheatAlarmDialog
+            if hasattr(self, '_router_alarm_dialog') and self._router_alarm_dialog is not None:
+                try:
+                    if self._router_alarm_dialog.isVisible():
+                        return  # 告警窗已在最前显示，避免重复堆叠
+                except Exception:
+                    self._router_alarm_dialog = None
+
+            self._router_alarm_dialog = RouterOverheatAlarmDialog(alarm_info, self._router_monitor_worker, self)
+            self._router_alarm_dialog.show()
+            self._router_alarm_dialog.raise_()
+            self._router_alarm_dialog.activateWindow()
+            self.log(f"🚨 [路由器温度告警] RT-AC86U 最高温达 {alarm_info.get('max_temp', 0):.1f}°C，已弹出置顶告警！")
+        except Exception as e:
+            logger.error(f"弹出路由器超温告警失败: {e}", exc_info=True)
+
+    def open_router_monitor(self):
+        """打开路由器监控与防过热配置弹窗 (单实例守护，杜绝重复弹窗堆叠)"""
+        try:
+            if hasattr(self, '_router_monitor_dialog') and self._router_monitor_dialog is not None:
+                try:
+                    dlg = self._router_monitor_dialog
+                    if dlg.isMinimized():
+                        dlg.showNormal()
+                    dlg.show()
+                    dlg.raise_()
+                    dlg.activateWindow()
+                    dlg._manual_refresh()
+                    return
+                except Exception:
+                    self._router_monitor_dialog = None
+
+            if not hasattr(self, '_router_monitor_worker') or self._router_monitor_worker is None:
+                self._init_router_monitor()
+
+            from .router_monitor import RouterMonitorDialog
+            self._router_monitor_dialog = RouterMonitorDialog.get_instance(self._router_monitor_worker, self)
+            self._router_monitor_dialog.show()
+            self._router_monitor_dialog.raise_()
+            self._router_monitor_dialog.activateWindow()
+        except Exception as e:
+            logger.error(f"打开路由器监控弹窗失败: {e}", exc_info=True)
+            self.log(f"❌ 打开路由器监控失败: {e}")
 
     def toggle_tools_expand_mode(self):
         """切换底栏工具按钮的展开平铺模式与下拉收纳模式，并自动持久化跨会话记忆"""

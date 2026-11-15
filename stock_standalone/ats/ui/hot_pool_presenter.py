@@ -1,5 +1,6 @@
 """热榜展示：历史/实时分层、确定性优先级及有界详情，不产生交易指令。"""
 from html import escape
+from heapq import nsmallest
 import logging
 import math
 import sys
@@ -296,6 +297,12 @@ def market_route_overview(state, now, names=None, replay=False):
 
 
 def presentation(stock, history, now, replay=False, session_days=None, current_day="", listing_window=10):
+    info = _rank_info(stock, history, now, replay)
+    _display_info(info, stock, history, session_days, current_day, listing_window)
+    return info
+
+
+def _rank_info(stock, history, now, replay):
     quote_ts = finite(stock.evidence.get("last_quote_ts") or stock.last_valid_ts)
     fresh = replay or (quote_ts is not None and quote_ts > 0 and abs(now - quote_ts) <= 60
                        and stock.evidence.get("freshness") not in ("stale", "awaiting_quote", "warming_up"))
@@ -314,7 +321,6 @@ def presentation(stock, history, now, replay=False, session_days=None, current_d
         observations.append((retained["ts"], finite(retained["price"])))
     observations = [(stamp, price) for stamp, price in observations if stamp > 0 and price is not None and price > 0]
     observed_ts, observed_price = max(observations, key=lambda point: point[0]) if observations else (None, None)
-    observed_date = time.strftime("%m-%d %H:%M", time.localtime(observed_ts)) if observed_ts and observed_ts > 0 else "未知"
     evidence = dict(stock.evidence.get("selection_evidence") or {})
     stamp = finite(evidence.get("source_ts"))
     if evidence.get("status") == "valid" and (stamp is None or now - stamp > 300):
@@ -335,17 +341,17 @@ def presentation(stock, history, now, replay=False, session_days=None, current_d
     priority = 0 if preferred else 1 if fresh and supported_structure and not chasing else 2 if repaired and not chasing else 3
     labels = ["P1 连续承接确认", "P2 结构初动", "P3 历史修复", "观察待确认"]
     label = labels[priority] + ("·舵手参考" if evidence.get("large_cap_guide") is True else "")
-    scores = [(row["trade_date"], finite(row.get("score"))) for row in history if finite(row.get("score")) is not None]
-    delta = scores[-1][1] - scores[-2][1] if len(scores) > 1 else None
-    sequence = " → ".join(f"{day[5:]}:{value:.1f}" for day,value in scores[-5:])
-    sequence_compact = "→".join(f"{value:.1f}" for _,value in scores[-5:])
+    last_two = []
+    for row in reversed(history):
+        value = finite(row.get("score"))
+        if value is not None:
+            last_two.append(value)
+            if len(last_two) == 2:
+                break
+    delta = last_two[0] - last_two[1] if len(last_two) == 2 else None
     changes = latest.get("changes") or []
     changed_ts = finite(changes[-1].get("ts")) if changes else None
     historical_grade = ("趋势增强" if delta is not None and delta > 0 else "趋势回落" if delta is not None and delta < 0 else "趋势延续") if stage == "TREND_HOLD" else STAGES.get(stage, "结构待核")
-    listed_today = fresh and (stock.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH")
-                              or stock.evidence.get("tracking_reserve") is True)
-    listing = listing_days(history, session_days, current_day or stock.trade_date,
-                           current_listed=listed_today, window=listing_window)
     if not fresh:
         if stock.last_valid_ts > 0 and stock.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
             priority, label = 2, {"CORE_LEADER":"R 核心席留存", "TREND_WATCH":"R 趋势席留存", "BOTTOM_WATCH":"R 底部席留存"}[stock.seat]
@@ -357,10 +363,21 @@ def presentation(stock, history, now, replay=False, session_days=None, current_d
     drawdown = max(v for v in (current_dd, recorded_dd) if v is not None) if any(v is not None for v in (current_dd,recorded_dd)) else None
     return dict(fresh=fresh, score=score, stage=stage, repaired=repaired, chasing=chasing,
         preferred=preferred, priority=priority, label=label, last_price=observed_price,
-        observed_ts=observed_ts, observed_date=observed_date, drawdown=drawdown, evidence=evidence, local=local,
-        strength=strength, delta=delta, sequence=sequence, sequence_compact=sequence_compact,
-        changed_ts=changed_ts, historical_grade=historical_grade, listing_days=listing,
-        listing_days_label=_listing_label(listing))
+        observed_ts=observed_ts, drawdown=drawdown, evidence=evidence, local=local,
+        strength=strength, delta=delta, changed_ts=changed_ts, historical_grade=historical_grade)
+
+
+def _display_info(info, stock, history, session_days, current_day, listing_window=10):
+    listed_today = info["fresh"] and (stock.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH")
+                                      or stock.evidence.get("tracking_reserve") is True)
+    listing = listing_days(history, session_days, current_day or stock.trade_date,
+                           current_listed=listed_today, window=listing_window)
+    scores = [(row["trade_date"], v) for row in history if (v := finite(row.get("score"))) is not None][-5:]
+    stamp = info["observed_ts"]
+    info.update(listing_days=listing, listing_days_label=_listing_label(listing),
+                sequence=" → ".join(f"{day[5:]}:{v:.1f}" for day, v in scores),
+                sequence_compact="→".join(f"{v:.1f}" for _, v in scores),
+                observed_date=time.strftime("%m-%d %H:%M", time.localtime(stamp)) if stamp else "未知")
 
 
 def matches(info, options, stock, name):
@@ -384,26 +401,36 @@ def matches(info, options, stock, name):
 
 def project(stocks, histories, now, options, names=None, replay=False):
     """界面与离线验证共用排序/过滤；不改变底层发现集合。"""
-    rows = []
-    for stock in stocks:
-        if options.get("equity_only") and not equity(stock.code):
-            continue
-        info = presentation(stock, histories.get(stock.code, []), now, replay)
-        if options.get("cap_only") and info["evidence"].get("preferred_cap") is not True:
-            continue
-        if options.get("liquid_only") and info["evidence"].get("liquid") is not True:
-            continue
-        if matches(info, options, stock, (names or {}).get(stock.code, "")):
-            rows.append((stock, info))
+    return _project(stocks, histories, now, options, names, replay, None, "")
+
+
+def _project(stocks, histories, now, options, names, replay, session_days, current_day):
+    count = 0
+    def matched():
+        nonlocal count
+        for stock in stocks:
+            if options.get("equity_only") and not equity(stock.code):
+                continue
+            info = _rank_info(stock, histories.get(stock.code, []), now, replay)
+            if options.get("cap_only") and info["evidence"].get("preferred_cap") is not True:
+                continue
+            if options.get("liquid_only") and info["evidence"].get("liquid") is not True:
+                continue
+            if matches(info, options, stock, (names or {}).get(stock.code, "")):
+                count += 1
+                yield stock, info
     sort = options.get("sort", "priority")
-    rows.sort(key=lambda pair: (-(pair[1]["delta"] if pair[1]["delta"] is not None else -1e9) if sort == "delta"
+    def sort_key(pair):
+        return (-(pair[1]["delta"] if pair[1]["delta"] is not None else -1e9) if sort == "delta"
         else -(pair[1]["changed_ts"] or 0) if sort == "evolution" else (-(pair[1]["observed_ts"] or 0)) if sort == "newest"
         else -(pair[1]["score"] or 0) if sort == "score" else pair[1]["priority"],
         not (pair[1]["fresh"] and pair[1]["evidence"].get("preferred_cap") is True),
-        -(pair[1]["score"] or 0), pair[0].code))
-    count = len(rows)
+        -(pair[1]["score"] or 0), pair[0].code)
     limit = options.get("limit", 0)
-    return (rows[:limit] if limit else rows), count
+    rows = nsmallest(limit, matched(), key=sort_key) if limit > 0 else sorted(matched(), key=sort_key)
+    for stock, info in rows:
+        _display_info(info, stock, histories.get(stock.code, []), session_days, current_day)
+    return rows, count
 
 
 def details(stock, history, info, all_history=False):

@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+from itertools import islice
 
 
 class SnapshotBusy(RuntimeError):
@@ -89,16 +90,38 @@ def ui_projection(data):
     return view
 
 
+def _json_blocks(data):
+    """Keep the fast C encoder, but never materialize both text and UTF-8 for a whole market."""
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
+    yield b"{"
+    for index, (key, value) in enumerate(data.items()):
+        yield (("," if index else "") + encode(key) + ":").encode("utf-8")
+        if isinstance(value, dict) and len(value) > 64:
+            yield b"{"
+            entries = iter(value.items())
+            first = True
+            while batch := dict(islice(entries, 64)):
+                if not first:
+                    yield b","
+                yield encode(batch)[1:-1].encode("utf-8")
+                first = False
+            yield b"}"
+        else:
+            yield encode(value).encode("utf-8")
+    yield b"}"
+
+
 def _gzip_temp(data, directory):
     fd, path = tempfile.mkstemp(prefix=".hot-pool-", suffix=".tmp", dir=directory)
     try:
-        encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        size = 0
         with os.fdopen(fd, "wb") as raw:
             with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1, mtime=0) as stream:
-                stream.write(encoded)
+                for block in _json_blocks(data):
+                    size += stream.write(block)
             raw.flush()
             os.fsync(raw.fileno())
-        return path, len(encoded)
+        return path, size
     except BaseException:
         try:
             os.close(fd)
@@ -182,7 +205,12 @@ def read_snapshot(raw_manifest, directory, ui_only, return_data=False):
 
 
 def _read_exact(stream, count):
-    chunks = bytearray()
+    first = stream.read(count)
+    if len(first) == count:
+        return first
+    if not first:
+        raise EOFError("snapshot worker pipe closed")
+    chunks = bytearray(first)
     while len(chunks) < count:
         part = stream.read(count-len(chunks))
         if not part:
@@ -212,6 +240,8 @@ def worker_main():
             result = commit_snapshot(thaw(frozen, header["codec"]), header["directory"], header["is_test"], digest)
         except Exception as exc:
             result = dict(success=False, error=type(exc).__name__ + ": " + str(exc))
+        finally:
+            del frozen  # Do not retain the previous market frame while waiting for the next one.
         encoded = json.dumps(result).encode("utf-8")
         outgoing.write(struct.pack("!I", len(encoded)) + encoded)
         outgoing.flush()

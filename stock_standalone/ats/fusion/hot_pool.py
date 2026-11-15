@@ -2039,6 +2039,7 @@ class HotPoolState:
         """
         snap = HotPoolState.__new__(HotPoolState)
         snap._state_lock = SnapshotLock()
+        snap._ui_file_signature = getattr(self, "_ui_file_signature", None)
         snap.config = self.config
         snap.sector_engine = SectorPulseEngine(config=self.config)
         snap.sector_engine.pulses = dict(self.sector_engine.pulses)
@@ -2489,8 +2490,8 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
             cached = _LOADED_HOT_POOL_CACHE.get(cache_key)
             if cached is not None and cached[0] != signature:
                 cached = None
-            if cached is not None and ui_only and cached[2] is not None:
-                return cached[2].create_ui_snapshot()
+        if cached is not None and ui_only:
+            return cached[2].create_ui_snapshot()
         if cached is not None:
             raw = cached[1]
             data = json.loads(raw)
@@ -2499,8 +2500,12 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
                 raw = f.read()
                 st = os.fstat(f.fileno())
                 signature = (st.st_mtime_ns, st.st_size, st.st_ino)
-            from ats.snapshot_codec import read_snapshot
+            from ats.snapshot_codec import read_snapshot, ui_projection
             raw, data = read_snapshot(raw, target_dir, ui_only, return_data=True)
+            if ui_only:
+                del raw
+                if (data.get("frame_diagnostics") or {}).get("history_projection") != "display_summary":
+                    data = ui_projection(data)  # Legacy snapshots combine display and recovery state.
         if data.get("current_trade_date") != day:
             raise ValueError("snapshot trade_date mismatch")
         if not _is_running_pytest() and data.get("environment") == "test":
@@ -2511,11 +2516,13 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
                     raise ValueError("invalid snapshot code/trade_date")
         if ui_only:
             projection = HotPoolState.from_ui_dict(data)
+            projection._ui_file_signature = (p, signature)
             with _IO_CACHE_LOCK:
                 if len(_LOADED_HOT_POOL_CACHE) >= 2 and cache_key not in _LOADED_HOT_POOL_CACHE:
                     oldest = next(iter(_LOADED_HOT_POOL_CACHE))
                     _LOADED_HOT_POOL_CACHE.pop(oldest, None)
-                _LOADED_HOT_POOL_CACHE[cache_key] = (signature, raw, projection)
+                # Display hits only use the projection; retaining decompressed JSON duplicates it.
+                _LOADED_HOT_POOL_CACHE[cache_key] = (signature, None, projection)
             return projection.create_ui_snapshot()
 
         loaded = HotPoolState.from_dict(data)

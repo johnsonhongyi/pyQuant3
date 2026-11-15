@@ -49,6 +49,7 @@ from PyQt6.QtCore import (
     QThread,
     QTimer,
     pyqtSignal,
+    pyqtSlot,
 )
 from PyQt6.QtGui import QAction, QColor, QCursor, QFont, QKeyEvent, QPainter, QPalette, QPen, QTextCharFormat, QTextLayout
 from PyQt6.QtWidgets import (
@@ -1851,18 +1852,19 @@ class CrossDayWorker(QThread):
         self.days, self.day = days, day
         self.root = root
         self.replay_run = replay_run
+        self.shadow_summary_cache = {}
 
     def run(self):
-        from ats.fusion.cross_day import build_cross_day
-        from ats.fusion.paper_follow import read_paper_account, read_shadow_days, build_paper_follow
+        from concurrent.futures import CancelledError
+        from ats.fusion.paper_follow import read_paper_account, read_cross_day_signals, build_paper_follow
         from ats.fusion.replay_follow import read_replay_follow
         from ats.fusion.replay import load_minute_cache
         from sys_utils import get_app_root
         try:
-            series, errors = read_shadow_days(self.root, self.day)
+            signals, errors = read_cross_day_signals(self.root, self.day, self.shadow_summary_cache,
+                                                     self.isInterruptionRequested)
             if self.isInterruptionRequested():
                 return
-            signals = build_cross_day(series, self.day)
             paper = build_paper_follow(read_paper_account(self.root), signals, self.day)
             if self.isInterruptionRequested():
                 return
@@ -1879,6 +1881,8 @@ class CrossDayWorker(QThread):
             self.done.emit({"signals": signals, "paper": paper, "root": self.root,
                             "shadow_errors": errors, "replay": replay,
                             "requested_replay": self.replay_run}, self.day)
+        except CancelledError:
+            return
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self.failed.emit("跨日/PAPER读取失败：{}".format(exc))
 
@@ -1933,7 +1937,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         # [🚀 独立顶层解耦] 必须传 None，彻底切断 Win32 HWND Owner 从属关系，成为系统级独立窗口
         super().__init__(None)
         self._py_parent = parent
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle("🧬 融合梯度监视器 · SFL")
         self.setStyleSheet(_DARK_QSS)
         self.setMinimumSize(500, 320)
@@ -1982,6 +1986,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self.is_narrow_mode = bool(load_config_node("fusion_ladder_narrow_mode", False))
         self._worker: Optional[ReplayWorker] = None
         self._follow_worker = None
+        self._shadow_summary_cache = {}
         self._result = None
         self._replay_follow_dir = ""
         self._replay_days: List[str] = []
@@ -2274,6 +2279,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         row_hp.addWidget(btn_hp_ladder)
         if not load_config_node("fusion_hot_pool_gradient_columns_v3", False):
             def show_gradient_columns():
+                if getattr(self, "_is_closing", False):
+                    return
                 header = self.tbl_hot_pool.horizontalHeader()
                 for visual, logical in enumerate((18, 1, 2, 0, 4, 29, 30, 31, 32, 5, 7, 20)):
                     header.moveSection(header.visualIndex(logical), visual)
@@ -3056,10 +3063,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._calendar_worker = ReplayCalendarWorker(self)
         self._calendar_worker.done.connect(self._show_verified_calendar)
         self._calendar_worker.failed.connect(self._on_calendar_failed)
-        self._calendar_worker.finished.connect(lambda: self.btn_calendar.setEnabled(True))
+        self._calendar_worker.finished.connect(self._release_finished_worker)
         self._calendar_worker.start()
 
     def _on_calendar_failed(self, message):
+        if getattr(self, "_is_closing", False):
+            return
         self._apply_verified_days([])
         self._set_status("日历读取失败：" + message)
 
@@ -3597,6 +3606,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if self.anim_group:
             try:
                 self.anim_group.stop()
+                self.anim_group.deleteLater()
             except Exception:
                 pass
 
@@ -3757,7 +3767,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self.raise_()
         self.activateWindow()
         if was_hidden:
-            QTimer.singleShot(0, lambda: self._queue_shadow_refresh(self.tabs.currentIndex()))
+            QTimer.singleShot(0, self._refresh_visible_shadow_tab)
         self._save_window_states(is_open=True)
 
     def _check_hover(self) -> None:
@@ -3840,14 +3850,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
             self._hot_pool_timer.start(max(1, int(refresh_interval() * 1000)))
         if getattr(self, "_live_render_suspended", False):
             self._live_render_suspended = False
-            QTimer.singleShot(0, lambda: self._queue_shadow_refresh(self.tabs.currentIndex()))
+            QTimer.singleShot(0, self._refresh_visible_shadow_tab)
         if getattr(self, "_shadow_refresh_closed", False):
             self._shadow_refresh_closed = False
             index = self.tabs.currentIndex()
             if getattr(self, "_shadow_refresh_thread", None) is not None:
                 self._shadow_refresh_pending = (index, self.cmb_day.currentText().strip() or today_str(), True)
                 self._shadow_refresh_timer.start()
-            elif index in (0, 3):
+            elif index in (0, 4):
                 self._queue_shadow_refresh(index)
         if (self.anchor_edge is not None or getattr(self, "is_hidden_state", False)) and not getattr(self, "stays_on_top", False):
             if hasattr(self, "hover_timer") and not self.hover_timer.isActive():
@@ -3883,7 +3893,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
             if (event and event.type() == QEvent.Type.WindowStateChange and not self.isMinimized()
                     and getattr(self, "_live_render_suspended", False)):
                 self._live_render_suspended = False
-                QTimer.singleShot(0, lambda: self._queue_shadow_refresh(self.tabs.currentIndex()))
+                QTimer.singleShot(0, self._refresh_visible_shadow_tab)
         except Exception:
             pass
         try:
@@ -4207,18 +4217,23 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 FusionLadderDialog._set_status(self, f"{day} {hint}")
                 return
 
-            from ats.ui.hot_pool_controls import select_rows, options, preserve_table
-            target_seats, filtered_count = select_rows(self, hp_state, time.time(), is_replay)
+            from ats.ui.hot_pool_controls import _select_projected, options, preserve_table
+            now = time.time()
+            projected, filtered_count = _select_projected(self, hp_state, now, is_replay)
 
             # 🎯 强制保底定位注入：若外部指定了待定位标的且被当前过滤/条数排查在外，强制将其保底注入到表格首行
             force_code = getattr(self, "_hp_force_target_code", None)
             if force_code and hp_state is not None and getattr(hp_state, "seats", None):
                 force_code_clean = str(force_code).strip().zfill(6)
-                if not any(s.code == force_code_clean for s in target_seats):
+                if not any(s.code == force_code_clean for s, _ in projected):
                     target_st = hp_state.seats.get(force_code_clean)
                     if target_st:
-                        target_seats.insert(0, target_st)
+                        from ats.ui.hot_pool_presenter import presentation
+                        projected.insert(0, (target_st, presentation(target_st,
+                            hp_state.observation_history.get(target_st.code, []), now, is_replay,
+                            hp_state.history_diagnostics.get("days"), day)))
                         filtered_count += 1
+            target_seats = [st for st, _ in projected]
             from ats.ui.hot_pool_presenter import ats_linkage_snapshot
             linkage = ats_linkage_snapshot(time.time(), day, replay=is_replay)
             session_days = hp_state.history_diagnostics.get("days") or []
@@ -4237,9 +4252,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                           for s in hp_state.seats.values()), default=0)
             newest = max(newest, max((float((s.evidence.get("retained_quote") or {}).get("ts", 0))
                                       for s in hp_state.seats.values()), default=0))
-            history_newest = max((float(r.get("last_ts", 0)) for rows in hp_state.observation_history.values()
-                                  for r in rows), default=0)
-            stamp = newest or history_newest
+            stamp = newest or max((float(r.get("last_ts", 0)) for rows in hp_state.observation_history.values()
+                                   for r in rows), default=0)
             updated = time.strftime("%m-%d %H:%M:%S", time.localtime(stamp)) if stamp else "未知"
             read_time = time.strftime("%H:%M:%S")
             stats = (f"{source_label} | 核心:{n_core} | 趋势:{n_trend} | 底部:{n_bottom} | 候补:{n_reserve}"
@@ -4319,13 +4333,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     "carry": "跨日继承",
                 }
 
-                for row_idx, st in enumerate(target_seats):
+                for row_idx, (st, info) in enumerate(projected):
                     s_disp = SEAT_DISPLAY.get(st.seat, st.seat)
                     history = hp_state.observation_history.get(st.code, [])
                     historical_only = st.seat == "NONE" and st.evidence.get("historical_observation")
                     if historical_only:
-                        from ats.ui.hot_pool_presenter import presentation
-                        s_disp = "历史轨迹·" + presentation(st, history, time.time(), is_replay)["historical_grade"]
+                        s_disp = "历史轨迹·" + info["historical_grade"]
                     tracking_reserve = bool(st.evidence.get("tracking_reserve"))
                     if tracking_reserve:
                         s_disp = "🔎 候补持续跟踪"
@@ -4432,9 +4445,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         vals[15] = sum(r.get("supported_bars", 0) for r in history)
                         vals[17] = "历史结构待今日确认" if stale_quote else "今日结构待确认"
 
-                    from ats.ui.hot_pool_presenter import details, presentation, linkage_cell, finite
-                    info = presentation(st, history, time.time(), replay=is_replay,
-                        session_days=session_days, current_day=day)
+                    from ats.ui.hot_pool_presenter import details, linkage_cell, finite
                     info["fresh"] = not stale_quote
                     if stale_quote and history:
                         vals[5] = f"历史{info['score']:.2f}" if info["score"] is not None else "--"
@@ -4569,8 +4580,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if hp_state is None or day != today_str():
             return
         seen = getattr(self, "_seen_hot_pool_alert_keys", None)
-        if seen is None:
+        if seen is None or getattr(self, "_seen_hot_pool_day", day) != day:
             seen = self._seen_hot_pool_alert_keys = set()
+        self._seen_hot_pool_day = day
         started = getattr(self, "_hot_pool_notification_started_ts", time.time())
         initialized = getattr(self, "_hot_pool_initialized", False)
         for alr in hp_state.alerts_log:
@@ -4636,6 +4648,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if current is not None:
             self._finish_hot_pool_poll()
         self._hot_pool_poll_pending = None
+        from ats.ui.hot_pool_enrichment import LegacyEnricher
+        enricher = getattr(self, "_hp_legacy_enricher", None)
+        if enricher is None:
+            enricher = self._hp_legacy_enricher = LegacyEnricher()
+        cached = getattr(self, "_hot_pool_loaded_snapshot", None)
         result = {}
         def read_snapshot():
             try:
@@ -4646,9 +4663,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 same_process = state is not None and state.current_trade_date == day
                 acquired = same_process and state._state_lock.acquire(timeout=0.2)
                 try:
-                    cached = getattr(self, "_hot_pool_loaded_snapshot", None)
                     old = cached[2] if cached and cached[:2] == (day, log_dir) else None
-                    unchanged = (acquired and old is not None and old.last_valid_ts == state.last_valid_ts
+                    unchanged = (acquired and old is not None and cached[3] and old.last_valid_ts == state.last_valid_ts
                                  and old.history_diagnostics == state.history_diagnostics
                                  and len(old.observation_history) == len(state.observation_history)
                                  and len(old.seats) == len(state.seats) and len(old.candidates) == len(state.candidates))
@@ -4658,10 +4674,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     if acquired:
                         state._state_lock.release()
                 if not unchanged:
-                    from ats.ui.hot_pool_enrichment import LegacyEnricher
-                    if not hasattr(self, "_hp_legacy_enricher"):
-                        self._hp_legacy_enricher = LegacyEnricher()
-                    snapshot = self._hp_legacy_enricher.enrich(snapshot, time.time())
+                    snapshot = enricher.enrich(snapshot, time.time())
                 if day == today_str() and not FusionLadderDialog._is_trading_window(self):
                     last_ret_ts = float(getattr(self, "_hp_last_retained_ts", 0.0) or 0.0)
                     if not unchanged or bool(request_id and force) or (time.time() - last_ret_ts >= 30.0):
@@ -4793,7 +4806,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
     def locate_stock_in_table(self, code: str, auto_popup: bool = True, reason: str = "") -> bool:
         """实现 AlertNotifier 通信协议：在当前对话框中高亮定位指定标的并联动。"""
-        if not code:
+        if not code or getattr(self, "_is_closing", False):
             return False
         code_str = str(code).strip().zfill(6)
 
@@ -4924,9 +4937,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
             pass
         self._queue_shadow_refresh(0, force=True)
 
+    def _refresh_visible_shadow_tab(self):
+        if not getattr(self, "_is_closing", False):
+            self._queue_shadow_refresh(self.tabs.currentIndex())
+
     def _queue_shadow_refresh(self, index: int, force: bool = True) -> None:
         """同进程单任务读取：忙时只保留最后一次请求，Qt 线程仅负责落表。"""
-        if getattr(self, "_shadow_refresh_closed", False) or index != self.tabs.currentIndex():
+        if index not in (0, 4) or getattr(self, "_shadow_refresh_closed", False) or index != self.tabs.currentIndex():
             return
         day = self.cmb_day.currentText().strip() or today_str()
         page_days = getattr(self, "_shadow_page_days", None)
@@ -4999,6 +5016,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         force = self._shadow_refresh_force
         pending = self._shadow_refresh_pending
         self._shadow_refresh_pending = None
+        result, self._shadow_refresh_result = self._shadow_refresh_result, None
         if getattr(self, "_shadow_refresh_closed", False):
             return
         if pending is not None:
@@ -5007,7 +5025,6 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if (index != self.tabs.currentIndex() or
                 day != (self.cmb_day.currentText().strip() or today_str())):
             return
-        result = self._shadow_refresh_result
         if "error" in result:
             self._tab_signatures.pop(index, None)
             self._shadow_page_days.pop(index, None)
@@ -5082,15 +5099,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 or getattr(self, "is_hidden_state", False)):
             return
         idx = self.tabs.currentIndex()
-        if idx == 1:
-            from ats.fusion.hot_pool_feed import refresh_interval
-            interval = refresh_interval(self._is_trading_window())
-            now = time.monotonic()
-            if now - getattr(self, "_hot_pool_last_auto_render", -1e9) < interval:
-                return
-            self._hot_pool_last_auto_render = now
-            self.refresh_hot_pool()
-            return
+        # The hot-pool timer already renders on poll completion (also when quotes age).
         if idx not in (0, 4):
             return
         if self._worker is not None and self._worker.isRunning():
@@ -5174,6 +5183,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
     def _startup_init_scan(self) -> None:
         """窗口打开后的初始化：先渲染已有数据，再确保交易时段内至少跑过一轮扫描。"""
+        if getattr(self, "_is_closing", False):
+            return
         try:
             self.refresh_live()
         except Exception as exc:
@@ -5379,9 +5390,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if timer is None:
             timer = self._live_slice_timer = QTimer(self)
             timer.setSingleShot(True)
-            timer.timeout.connect(lambda: self._live_slice_callback())
+            timer.timeout.connect(self._run_live_render_slice)
         self._live_slice_callback = callback
         timer.start(0)
+
+    def _run_live_render_slice(self):
+        callback, self._live_slice_callback = self._live_slice_callback, None
+        if callback is not None and not getattr(self, "_is_closing", False):
+            callback()
 
     def _render_live_inner(self, force: bool = True, rows=None, source_sig=None) -> None:
         render_started = time.perf_counter()
@@ -6162,12 +6178,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._worker.progress.connect(self._on_progress)
         self._worker.done.connect(self._on_iteration_done if iterate else self._on_replay_done)
         self._worker.failed.connect(self._on_replay_failed)
+        self._worker.finished.connect(self._release_finished_worker)
         self._worker.start()
         # 进程退出时若回放线程仍在跑，QThread 被销毁会触发 Qt Fatal；退出前做一次有界等待
         try:
             import atexit
 
-            atexit.register(self._wait_worker_on_exit)
+            if not getattr(self, "_exit_wait_registered", False):
+                atexit.register(self._wait_worker_on_exit)
+                self._exit_wait_registered = True
         except Exception:
             pass
 
@@ -6181,10 +6200,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
             pass
 
     def _on_progress(self, cur: int, total: int) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         pct = int(cur * 100 / max(1, total))
         self.progress.setValue(pct)
 
     def _on_replay_failed(self, msg: str) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         self.btn_run.setEnabled(True)
         self.btn_focus.setEnabled(True)
         self.btn_iteration.setEnabled(True)
@@ -6197,6 +6220,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         return 0
 
     def _on_replay_done(self, result) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         self._result = result
         self._hot_pool_use_replay = True
         self.refresh_hot_pool()
@@ -6422,6 +6447,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._start_worker([])
 
     def _start_cross_day(self, day: str) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         if self._follow_worker is not None and self._follow_worker.isRunning():
             self._follow_pending_day = day
             return
@@ -6430,12 +6457,16 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._follow_pending_day = None
         root = os.path.abspath(self.ed_trade_root.text().strip())
         self._follow_worker = CrossDayWorker(days, day, self, root=root, replay_run=self._replay_follow_dir)
+        self._follow_worker.shadow_summary_cache = self._shadow_summary_cache
         self._follow_worker.done.connect(self._render_cross_day)
         self._follow_worker.failed.connect(self.lbl_paper_status.setText)
         self._follow_worker.finished.connect(self._on_follow_finished)
+        self._follow_worker.finished.connect(self._release_finished_worker)
         self._follow_worker.start()
 
     def _on_follow_finished(self) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         pending = getattr(self, "_follow_pending_day", None)
         if pending:
             self._follow_pending_day = None
@@ -6455,6 +6486,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._start_cross_day(day)
 
     def _render_cross_day(self, output, day: str) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         if (os.path.normcase(output["root"]) != os.path.normcase(os.path.abspath(self.ed_trade_root.text().strip()))
                 or day != self.cmb_day.currentText().strip()
                 or output.get("requested_replay", "") != self._replay_follow_dir):
@@ -6555,6 +6588,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._start_worker([], iterate=True)
 
     def _on_iteration_done(self, output) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         from ats.fusion.iteration import render_iteration
         result = output.get("last_result")
         if result is not None:
@@ -6583,56 +6618,67 @@ class FusionLadderDialog(QWidget, WindowMixin):
         md = render_markdown(summarize(records), suggest_cuts(records), day)
         self.txt_report.setPlainText(md)
 
+    @pyqtSlot()
+    def _release_finished_worker(self):
+        worker = self.sender()
+        for name in ("_calendar_worker", "_worker", "_follow_worker"):
+            if getattr(self, name, None) is worker:
+                setattr(self, name, None)
+                if name == "_worker" and getattr(self, "_exit_wait_registered", False):
+                    import atexit
+                    atexit.unregister(self._wait_worker_on_exit)
+                    self._exit_wait_registered = False
+                elif name == "_calendar_worker" and not getattr(self, "_is_closing", False):
+                    self.btn_calendar.setEnabled(True)
+        worker.deleteLater()
+        if getattr(self, "_close_pending", False):
+            self.close()
+
     def closeEvent(self, event) -> None:  # noqa: N802
-        """关闭事件：妥善停止 worker 并持久化窗口状态"""
-        calendar_worker = getattr(self, "_calendar_worker", None)
-        if calendar_worker is not None and calendar_worker.isRunning():
-            calendar_worker.requestInterruption()
-            if not calendar_worker.wait(2000):
-                event.ignore()
-                return
+        """Hide immediately; finalize deletion only after Qt workers finish."""
         self._is_closing = True
         flush_options = getattr(self, "_flush_hot_pool_options", None)
         if flush_options is not None:
             flush_options()
-        for name in ("_hot_pool_timer", "_hot_pool_result_timer"):
-            timer = getattr(self, name, None)
-            if timer is not None:
-                timer.stop()
+        for table in self.findChildren(QTableWidget):
+            timer = getattr(table, "_layout_flush_timer", None)
+            if timer is not None and timer.isActive():
+                table.save_header_state(sync=False)
+        for timer in self.findChildren(QTimer):
+            timer.stop()
+        self._shadow_refresh_closed = True
+        self._shadow_refresh_pending = self._hot_pool_poll_pending = None
+        self._live_render_pending = self._live_slice_callback = None
+        self._follow_pending_day = None
+        if self.anim_group:
+            self.anim_group.stop()
+        active = [w for w in (getattr(self, "_calendar_worker", None), self._worker, self._follow_worker)
+                  if w is not None and w.isRunning()]
+        if active:
+            self._close_pending = True
+            _CLOSING_DIALOGS.add(self)  # Reopening may replace _INSTANCE before workers finish.
+            for worker in active:
+                worker.requestInterruption()
+            event.ignore()
+            self.hide()
+            return
+        self._close_pending = False
+        _CLOSING_DIALOGS.discard(self)
+        self._shadow_summary_cache.clear()
+        self._result = self._hot_pool_replay_state = self._hot_pool_replay_result = None
+        self._hot_pool_loaded_snapshot = self._hot_pool_poll_result = self._shadow_refresh_result = None
+        self._loaded_live_rows = []
+        self._hp_legacy_enricher = None
+        if getattr(self, "_exit_wait_registered", False):
+            import atexit
+            atexit.unregister(self._wait_worker_on_exit)
+            self._exit_wait_registered = False
         if hasattr(self, "_tooltip_filter") and self._tooltip_filter is not None:
             try:
                 self._tooltip_filter._hide_card()
-                app = QApplication.instance()
-                if app is not None:
-                    app.removeEventFilter(self._tooltip_filter)
+                self.removeEventFilter(self._tooltip_filter)
             except Exception:
                 pass
-        if self._worker is not None and self._worker.isRunning():
-            try:
-                self._worker.progress.disconnect()
-                self._worker.done.disconnect()
-                self._worker.failed.disconnect()
-            except Exception:
-                pass
-            # 有界等待，避免 QThread 在运行中被销毁（进程退出时的 Qt Fatal）
-            try:
-                self._worker.requestInterruption()
-                self._worker.wait(2000)
-            except Exception:
-                pass
-        if self._follow_worker is not None and self._follow_worker.isRunning():
-            self._follow_pending_day = None
-            try:
-                self._follow_worker.done.disconnect(self._render_cross_day)
-                self._follow_worker.finished.disconnect(self._on_follow_finished)
-            except (TypeError, RuntimeError):
-                pass
-            self._follow_worker.requestInterruption()
-            self._follow_worker.wait(2000)
-        self._shadow_refresh_closed = True
-        self._shadow_refresh_pending = None
-        if hasattr(self, "_shadow_refresh_timer"):
-            self._shadow_refresh_timer.stop()
         self._save_window_states(is_open=False)
         self._state_save_timer.stop()
         self._persist_window_states()
@@ -6643,6 +6689,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
 
 _INSTANCE: Optional[FusionLadderDialog] = None
+_CLOSING_DIALOGS = set()
 
 
 def open_fusion_ladder_dialog(parent_window=None) -> Optional[FusionLadderDialog]:
@@ -6651,7 +6698,7 @@ def open_fusion_ladder_dialog(parent_window=None) -> Optional[FusionLadderDialog
     try:
         from PyQt6.sip import isdeleted
 
-        if _INSTANCE is not None and not isdeleted(_INSTANCE):
+        if _INSTANCE is not None and not isdeleted(_INSTANCE) and not getattr(_INSTANCE, "_is_closing", False):
             if getattr(_INSTANCE, "is_hidden_state", False):
                 _INSTANCE.show_normal_position()
             else:

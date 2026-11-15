@@ -1,6 +1,12 @@
+import sys
+
+# Frozen TK is also a FusionShadow producer: route its codec child before importing the GUI.
+if __name__ == "__main__" and sys.argv[1:] == ["--snapshot-worker"]:
+    from ats.snapshot_codec import worker_main
+    sys.exit(worker_main())
+
 from safe_copy import safe_deepcopy
 import os
-import sys
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window=false"
 import subprocess
 import socket

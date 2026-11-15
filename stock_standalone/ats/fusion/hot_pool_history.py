@@ -113,11 +113,12 @@ def build_history(replay, context, asof_ts, root=None, limit=5):
     context_ready = getattr(context, "ok", True) and callable(getattr(context, "asof", None))
     if not context_ready:
         diagnostics.update(status="unavailable", errors=["daily_context_unavailable"])
+    read_day = getattr(replay, "_read_day", replay._slice_day)
     for trade_day in days:
         for code in sorted(replay.cache):
             if not code.startswith(("00", "30", "60", "68", "43", "83", "87", "92")):
                 continue
-            series = replay._slice_day(code, trade_day)
+            series = read_day(code, trade_day)
             daily = context.asof(code, trade_day) if context_ready else {}
             if series is None or not daily:
                 continue

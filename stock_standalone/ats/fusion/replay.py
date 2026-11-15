@@ -415,6 +415,13 @@ class DayReplay:
         key = (code, day)
         if key in self._day_cache:
             return self._day_cache[key]
+        series = self._read_day(code, day)
+        if series is not None:
+            self._day_cache[key] = series
+        return series
+
+    def _read_day(self, code: str, day: str) -> Optional[Dict[str, np.ndarray]]:
+        """Build one slice without retaining its derived arrays during a one-pass market scan."""
         arr = self.cache.get(code)
         if arr is None or len(arr) == 0:
             return None
@@ -477,7 +484,6 @@ class DayReplay:
             "above_vwap": above_vwap,
             "minutes_above_vwap": np.cumsum(above_vwap) * 3.0,
         }
-        self._day_cache[key] = out
         return out
 
     def _prev_close(self, code: str, day: str) -> float:

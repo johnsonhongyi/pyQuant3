@@ -25,7 +25,7 @@ def record_ts(row):
 
 
 def file_signature(paths):
-    return tuple((p, os.stat(p).st_size, os.stat(p).st_mtime_ns) for p in paths)
+    return tuple((p, st.st_size, st.st_mtime_ns, st.st_ino) for p in paths for st in (os.stat(p),))
 
 
 def ram_directory(directory):
@@ -279,11 +279,18 @@ class PackedShadowRecord(Mapping):
 
 
 def read_paths(paths, max_records=None, packed=False):
+    return _read_paths(paths, max_records, packed)
+
+
+def _read_paths(paths, max_records=None, packed=False, should_cancel=None):
+    from concurrent.futures import CancelledError
     rows, errors, seen, seen_keys = [], [], set(), set()
     for path in paths:
         part = deque(maxlen=max_records)
         try:
             for number, line in _iter_lines(path):
+                if should_cancel and number % 256 == 1 and should_cancel():
+                    raise CancelledError()
                 try:
                     row = json.loads(line)
                     if not isinstance(row, dict):
