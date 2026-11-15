@@ -1328,7 +1328,13 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
         finally:
             self.table.setSortingEnabled(True)
             self._is_updating = False
-            self._apply_search_filter()
+            keyword = self.search_edit.text().strip() if hasattr(self, "search_edit") else ""
+            filter_by_strategy = getattr(self, "filter_enabled", False) and bool(self._get_active_query_expr())
+            if keyword or filter_by_strategy:
+                self._apply_search_filter()
+            else:
+                total_rows = self.table.rowCount()
+                self._update_window_title_and_stats(total_rows, total_rows)
 
     def toggle_filter_state(self):
         """切换策略公式过滤状态并全局持久化"""

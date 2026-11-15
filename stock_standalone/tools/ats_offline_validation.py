@@ -22,7 +22,6 @@ def main(argv=None):
     root = os.path.dirname(here)
     if root not in sys.path:
         sys.path.insert(0, root)
-    import sys_utils
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True)
     parser.add_argument("--snapshot", required=True)
@@ -31,12 +30,15 @@ def main(argv=None):
     parser.add_argument("--stocks", type=int, default=5500)
     args = parser.parse_args(argv)
     output = Path(args.output).resolve()
-    output.mkdir(parents=True, exist_ok=False)
     source = Path(args.snapshot).resolve(strict=True)
     resources = Path(args.resources).resolve(strict=True)
+    output.mkdir(parents=True, exist_ok=False)
+    # Relative legacy database paths must resolve inside this isolated workspace.
+    os.chdir(output)
     os.environ.update(INSTOCK_APP_ROOT=str(output), ATS_TEST_MODE="1", ATS_SYNTHETIC_QT_WORKLOAD="1",
                       QT_QPA_PLATFORM="offscreen", TEMP=str(output), TMP=str(output), PYTHONUTF8="1")
     tempfile.tempdir = str(output)
+    import sys_utils
     if (resources / "config").exists():
         shutil.copytree(resources / "config", output / "config")
     elif (Path(sys_utils.get_base_path()) / "config").exists():
@@ -99,8 +101,8 @@ def main(argv=None):
     blocked = []
     import sys_utils
     from JohnsonUtil import commonTips as cct
-    ram_path = cct.get_ramdisk_path("")
-    ram_drive = (os.path.splitdrive(os.path.abspath(ram_path))[0].casefold()) if ram_path else ""
+    ram_path = cct.get_ramdisk_dir()
+    ram_root = os.path.normcase(os.path.abspath(ram_path)) if ram_path else ""
     app_root_dir = os.path.normcase(os.path.abspath(sys_utils.get_app_root()))
     base_res_dir = os.path.normcase(os.path.abspath(sys_utils.get_base_path()))
     # 动态生产数据目录黑名单 (严禁离线测试读取真实生产日志与行情缓存)
@@ -137,7 +139,10 @@ def main(argv=None):
         except ValueError:
             pass
         # 阻断：外部 RAMDisk 缓存 或 真实生产动态数据目录
-        is_ram_hit = ram_drive and os.path.splitdrive(path)[0].casefold() == ram_drive
+        try:
+            is_ram_hit = bool(ram_root) and os.path.commonpath([ram_root, path]) == ram_root
+        except ValueError:
+            is_ram_hit = False
         is_prod_cache = any(path.startswith(pdir + os.sep) or path == pdir for pdir in prod_data_dirs)
         if is_ram_hit or is_prod_cache:
             blocked.append("production_cache_read")

@@ -28,12 +28,21 @@ def main(argv=None):
     source = Path(args.snapshot).resolve(strict=True)
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
-    os.environ.update(INSTOCK_APP_ROOT=str(output), ATS_TEST_MODE="1", TEMP=str(output), TMP=str(output))
+    os.chdir(output)
+    os.environ.update(INSTOCK_APP_ROOT=str(output), ATS_TEST_MODE="1", ATS_SYNTHETIC_QT_WORKLOAD="1", TEMP=str(output), TMP=str(output))
     tempfile.tempdir = str(output)
     def no_network(*a, **kw):
         raise RuntimeError("network is disabled in the isolated memory workload")
     socket.socket.connect = no_network
     socket.socket.connect_ex = no_network
+    # Resolve the configured RAMDisk once before the filesystem audit hook.
+    # Importing commonTips from inside that hook can recursively re-enter import.
+    try:
+        from JohnsonUtil import commonTips as cct
+        ram_path = cct.get_ramdisk_dir()
+        ram_root = os.path.normcase(os.path.abspath(ram_path)) if ram_path else ""
+    except (ImportError, OSError, AttributeError, RuntimeError):
+        ram_root = ""
     output_key = os.path.normcase(str(output))
     source_key = os.path.normcase(str(source))
     def filesystem_guard(event, values):
@@ -51,14 +60,18 @@ def main(argv=None):
             inside = False
         if writing and not inside:
             raise PermissionError("stress writes must remain inside its output directory")
+        if inside or path == source_key:
+            return
         # 放行：当前可执行文件自身及系统临时文件
         if path == os.path.normcase(os.path.abspath(sys.executable)):
             return
-        from JohnsonUtil import commonTips as cct
-        ram_path = cct.get_ramdisk_path("")
-        ram_drive = (os.path.splitdrive(os.path.abspath(ram_path))[0].casefold()) if ram_path else ""
-        if path != source_key and ram_drive and os.path.splitdrive(path)[0].casefold() == ram_drive:
-            raise PermissionError("production RAMDisk cache is excluded from this workload")
+        if ram_root:
+            try:
+                in_ramdisk = os.path.commonpath([ram_root, path]) == ram_root
+            except ValueError:
+                in_ramdisk = False
+            if in_ramdisk:
+                raise PermissionError("production RAMDisk cache is excluded from this workload")
     sys.addaudithook(filesystem_guard)
     # sector/context imports otherwise initialize the live HDF/Sina provider.
     hdf_provider = types.ModuleType("JSONData.tdx_hdf5_api")
@@ -151,14 +164,17 @@ def main(argv=None):
             if elapsed - last_report >= 3600 or step == steps - 1:
                 pool.last_valid_ts = stamp
                 tick = time.perf_counter()
-                assert hp.save_hot_pool_state(pool, str(output))
+                if not hp.save_hot_pool_state(pool, str(output)):
+                    raise RuntimeError("checkpoint save failed")
                 checkpoint_ms.append((time.perf_counter() - tick) * 1000)
                 encode_ms.append(pool._snapshot_metrics["lock_ms"])
                 freeze_ms.append(pool._snapshot_metrics.get("freeze_ms", 0))
                 checkpoint_bytes += pool._snapshot_metrics.get("checkpoint_bytes", 0) + pool._snapshot_metrics.get("ui_bytes", 0)
                 restored = hp.load_hot_pool_state(day, str(output))
-                assert restored is not None and restored.last_valid_ts == stamp
-                assert restored.observation_history[codes[0]][-1]["first_ts"] == begin + args.tick_seconds
+                if restored is None or restored.last_valid_ts != stamp:
+                    raise RuntimeError("checkpoint recovery timestamp mismatch")
+                if restored.observation_history[codes[0]][-1]["first_ts"] != begin + args.tick_seconds:
+                    raise RuntimeError("checkpoint recovery first observation mismatch")
                 del restored
                 hp.load_hot_pool_ui_state(day, str(output))
                 for _ in range(20):
