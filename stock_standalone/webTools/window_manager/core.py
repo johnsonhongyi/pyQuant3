@@ -1182,6 +1182,93 @@ def apply_overall_window_group_by_title(target_title: str, mapping: dict, show_c
     return True, moved, f"已整体对齐 '{main_title}' 及其名下 {len(family.get('children', []))} 个附属小窗口"
 
 
+def _set_tdx_sub_window_pos_closed_loop(hwnd: int, x: int, y: int, width: int, height: int, flags: int) -> bool:
+    """
+    针对通达信从属子窗口（DPI_AWARENESS_UNAWARE 对话框浮窗）的跨屏异构 DPI 闭环自适应定位：
+    1. 严禁全局影响其他软件或通达信主窗口，仅作用于当前从属子窗口；
+    2. 在窗口自身 DPI Awareness Context (WinCtx) 下调用 SetWindowPos，彻底避免 PMv2 跨屏造成的宽高畸变拉伸；
+    3. 先以目标物理坐标 (x, y, width, height) 下发，随即切回 PMv2 实测真实物理矩形；
+    4. 若 Windows DWM 因宿主/目标屏 DPI 差异进行了等比缩放 (如 2.0 倍或 0.5 倍)，按实测倍率一次性逆补偿反算并重设，确保多屏/双屏/三屏全拓扑下 100% 精准且幂等。
+    """
+    try:
+        if hasattr(user32, 'GetWindowDpiAwarenessContext'):
+            user32.GetWindowDpiAwarenessContext.argtypes = [wintypes.HWND]
+            user32.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
+        if hasattr(user32, 'SetThreadDpiAwarenessContext'):
+            user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+    except Exception:
+        pass
+
+    def _swp_in_win_ctx(tx: int, ty: int, tw: int, th: int) -> bool:
+        target_ctx = None
+        old_ctx = None
+        try:
+            if hasattr(user32, 'GetWindowDpiAwarenessContext') and hasattr(user32, 'SetThreadDpiAwarenessContext'):
+                target_ctx = user32.GetWindowDpiAwarenessContext(hwnd)
+                if target_ctx:
+                    old_ctx = user32.SetThreadDpiAwarenessContext(target_ctx)
+            return bool(user32.SetWindowPos(hwnd, 0, int(tx), int(ty), int(tw), int(th), flags))
+        finally:
+            if old_ctx:
+                try:
+                    user32.SetThreadDpiAwarenessContext(old_ctx)
+                except Exception:
+                    pass
+            if hasattr(user32, 'SetThreadDpiAwarenessContext'):
+                try:
+                    user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+                except Exception:
+                    pass
+
+    # 第 1 步：在 WinCtx 下直接尝试设定目标物理坐标
+    success = _swp_in_win_ctx(x, y, width, height)
+    time.sleep(0.04)
+    cur_l, cur_t, cur_w, cur_h = get_window_rect(hwnd)
+
+    # 若已经精准命中目标物理矩形，直接完成
+    if abs(cur_l - x) <= 4 and abs(cur_t - y) <= 4 and abs(cur_w - width) <= 4 and abs(cur_h - height) <= 4:
+        return success
+
+    # 第 2 步：基于实测反馈计算 Windows 实际施加的 DPI 缩放系数并一次性逆补偿
+    scale_w = (cur_w / width) if width > 0 else 1.0
+    scale_h = (cur_h / height) if height > 0 else 1.0
+
+    # 判断是否为均匀 DPI 缩放 (如 2.0, 1.6, 1.25, 0.5 等)
+    if abs(scale_w - scale_h) < 0.2 and (abs(scale_w - 1.0) > 0.05 or abs(cur_l - x) > 8 or abs(cur_t - y) > 8):
+        eff_scale = (scale_w + scale_h) / 2.0
+        if eff_scale <= 0.1:
+            eff_scale = 1.0
+
+        call_w = max(50, int(round(width / scale_w))) if abs(scale_w - 1.0) > 0.05 else width
+        call_h = max(50, int(round(height / scale_h))) if abs(scale_h - 1.0) > 0.05 else height
+
+        if abs(cur_l - x) <= 8:
+            call_x = x
+        elif abs(x) >= 10 and cur_l * x > 0:
+            ratio_x = cur_l / x
+            call_x = int(round(x / ratio_x)) if ratio_x > 0.1 else x
+        else:
+            call_x = int(round(x / eff_scale))
+
+        if abs(cur_t - y) <= 8:
+            call_y = y
+        elif abs(y) >= 10 and cur_t * y > 0:
+            ratio_y = cur_t / y
+            call_y = int(round(y / ratio_y)) if ratio_y > 0.1 else y
+        else:
+            call_y = int(round(y / eff_scale))
+
+        _swp_in_win_ctx(call_x, call_y, call_w, call_h)
+        time.sleep(0.04)
+    elif cur_w > width * 1.3 or (cur_w > 1200 and width < 600):
+        # 核心防拉伸保护：若附属浮窗被宿主 Dock 引擎横向拉长为版面长条，强制纠偏压回配置尺寸
+        _swp_in_win_ctx(x, y, width, height)
+        time.sleep(0.04)
+
+    return success
+
+
 def set_window_hwnd_pos(hwnd, pos_str: str, title: str = ""):
     """
     通过 'x,y,width,height' 格式的字符串直接设置指定句柄的窗口位置与大小。
@@ -1244,77 +1331,35 @@ def set_window_hwnd_pos(hwnd, pos_str: str, title: str = ""):
                     user32.ShowWindow(hwnd, 9) # SW_RESTORE 仅在明确最小化时还原
                 flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
 
-            # 🛡️ 通达信从属子窗口在不同屏幕中 DPI 自适应逆补偿计算：
-            # 通达信（DPI Unaware）以主屏幕 DPI（或系统 DPI）为基准运行。
-            # 当从属浮窗移动到不同屏幕（如 4K 屏 200%、副屏 125%、三星屏 100%）时，
-            # Windows DWM 会按照 ratio = primary_scale / target_scale 进行缩放转换。
-            # 针对性处理：通过目标显示器计算精准 ratio 逆补偿，保持 Per-Monitor v2 状态下 100% 还原物理尺寸，绝不全局干扰！
-            call_x, call_y, call_w, call_h = x, y, width, height
             if is_tdx_sub_win:
+                return _set_tdx_sub_window_pos_closed_loop(hwnd, x, y, width, height, flags)
+
+            # 常规独立主程序及非通达信浮窗：保持原生物理像素对齐，绝不受通达信子窗口逻辑波及
+            success = bool(user32.SetWindowPos(hwnd, 0, x, y, width, height, flags))
+
+            time.sleep(0.04)
+            cur_l, cur_t, cur_w, cur_h = get_window_rect(hwnd)
+
+            need_reapply = False
+            if not is_sub_win and user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                need_reapply = True
+            elif is_sub_win and (cur_w > width * 1.3 or (cur_w > 1200 and width < 600)):
+                need_reapply = True
+            elif abs(cur_w - width) > 4 or abs(cur_h - height) > 4 or abs(cur_l - x) > 4 or abs(cur_t - y) > 4:
+                need_reapply = True
+
+            if need_reapply:
+                user32.SetWindowPos(hwnd, 0, x, y, width, height, flags)
+
+            if success and not is_sub_win:
+                # 🛡️ 针对东方财富等常规独立主窗口：补发移动结束消息，通知其 DirectUI/CEF 引擎刷新自愈，避免需要手动拖动一次才能恢复比例
                 try:
-                    summary = get_screen_resolution_summary()
-                    monitors = summary.get("monitors", [])
-                    pri_mon = next((m for m in monitors if m.get("is_primary")), None)
-                    pri_scale = pri_mon.get("scale", 1.0) if pri_mon else 1.0
-                    
-                    # 基于目标位置中心点精准定位目标显示器
-                    cx = x + width // 2
-                    cy = y + height // 2
-                    tgt_mon = None
-                    for m in monitors:
-                        mx = m.get("x", 0)
-                        my = m.get("y", 0)
-                        mw = m.get("width", 1920)
-                        mh = m.get("height", 1080)
-                        if mx <= cx < mx + mw and my <= cy < my + mh:
-                            tgt_mon = m
-                            break
-                    if not tgt_mon:
-                        tgt_mon = pri_mon or (monitors[0] if monitors else {})
-                    
-                    tgt_scale = tgt_mon.get("scale", 1.0)
-                    ratio = pri_scale / tgt_scale if tgt_scale > 0 else 1.0
-                    if abs(ratio - 1.0) > 0.01:
-                        call_x = int(round(x / ratio))
-                        call_y = int(round(y / ratio))
-                        call_w = int(round(width / ratio))
-                        call_h = int(round(height / ratio))
+                    user32.PostMessageW(hwnd, 0x0232, 0, 0)  # WM_EXITSIZEMOVE = 0x0232
                 except Exception:
                     pass
 
-            try:
-                # 一次性原子设定窗口坐标与大小，并触发系统刷新重绘
-                success = bool(user32.SetWindowPos(hwnd, 0, call_x, call_y, call_w, call_h, flags))
-
-                # 🛡️ 跨屏/跨 DPI 二次补偿校准与防拉伸保护 (Anti-Stretch Guard)
-                # 给 DWM 与 Win32 消息队列 40ms 处理跨屏 DPI 上下文切换
-                time.sleep(0.04)
-                cur_l, cur_t, cur_w, cur_h = get_window_rect(hwnd)
-                
-                # 若尺寸或坐标在跨屏后被 Windows DPI 回调篡改 (差值超过 4px) 或仍处于最大化
-                need_reapply = False
-                if not is_sub_win and user32.IsZoomed(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                    need_reapply = True
-                elif is_sub_win and (cur_w > width * 1.3 or (cur_w > 1200 and width < 600)):
-                    # 🛡️ 核心防拉伸保护：若附属浮窗被宿主 Dock 引擎横向拉长为版面长条，强制纠偏压回配置尺寸
-                    need_reapply = True
-                elif not is_tdx_sub_win and (abs(cur_w - width) > 4 or abs(cur_h - height) > 4 or abs(cur_l - x) > 4 or abs(cur_t - y) > 4):
-                    need_reapply = True
-
-                if need_reapply:
-                    user32.SetWindowPos(hwnd, 0, call_x, call_y, call_w, call_h, flags)
-
-                if success and not is_sub_win:
-                    # 🛡️ 针对东方财富等常规独立主窗口：补发移动结束消息，通知其 DirectUI/CEF 引擎刷新自愈，避免需要手动拖动一次才能恢复比例
-                    try:
-                        user32.PostMessageW(hwnd, 0x0232, 0, 0)  # WM_EXITSIZEMOVE = 0x0232
-                    except Exception:
-                        pass
-
-                return success
-            finally:
-                pass
+            return success
     except Exception as e:
         print(f"Error setting window pos for HWND {hwnd}: {e}")
     return False

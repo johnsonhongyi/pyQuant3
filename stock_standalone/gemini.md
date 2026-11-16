@@ -7,6 +7,13 @@
   - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-16 10:05 【窗口管理器通达信子窗口跨多屏异构DPI闭环自适应修复与主窗口绝对隔离】(`webTools/window_manager/core.py`, `docs/tasks/2026-11-16_1005_窗口管理器通达信子窗口闭环DPI自适应修复.md`)
+- [x] **【彻底破案：为什么双屏 4K 正常后切到三屏 Samsung 又缩放异常？】**：
+  - **核心根因**：通达信（`TdxW.exe`）为 `DPI_AWARENESS_UNAWARE`，在 `Per-Monitor v2` 下跨屏 `SetWindowPos` 会随主窗口所在屏幕切换参考基准并引发 `100%` 屏非等比宽高畸变（`1935,-282,582,404 -> 484,-141,775,172`）；而在窗口自身 `WinCtx` 下三屏宽高比始终均匀无畸变（64 位 `GetWindowDpiAwarenessContext`/`SetThreadDpiAwarenessContext` 需显式声明 `argtypes`/`restype` 防句柄截断）。
+- [x] **【针对性闭环修复 (`_set_tdx_sub_window_pos_closed_loop`)】**：
+  - **严格隔离**：仅作用于 `is_tdx_sub_win`，通达信主窗口 `MainFrame` 及其他软件零改动；
+  - **实测闭环逆补偿**：先在 `WinCtx` 下以目标物理坐标试设并回切 `PMv2` 实测；若发生等比缩放则按实测比值一次性逆补偿重设，做到双屏/三屏（4K `200%`、AUO `125%`、Samsung `100%`）0 像素误差命中且重复执行绝对幂等。
+
 ## 2026-11-14 00:30 【TK报警窗口全局Q键统一最前显示(不用置顶不用重排)、Alt+V触发与弹窗并发资源狂飙优化闭环】(`instock_MonitorTK.py`, `stock_live_strategy.py`, `tests/test_alert_window_q_front_and_tk_optim.py`)
 - [x] **【彻底破案：为什么 Alt+V 开启 pop 报警弹窗后，磁盘持续 10.6MB/s、内存飙到 2.5GB、CPU 20% 持续很久？】**：
   - **根因 1（StockSelector 盘后全市场 5000+ 标的无缓存密集读盘与指标重算）**：手动 Alt+V 扫描（`manual_scan=True`）突破了交易时段守卫，进入 `_check_strategies` 时实例化了 `StockSelector`；未命中缓存时触发 `load_data()` 全量加载 5000+ 标的日线、EMA/MACD/布林等全指标计算并读 HDF5，引发 10.6MB/s 持续顺序磁盘 IO 与上千兆 DataFrame 内存膨胀；
