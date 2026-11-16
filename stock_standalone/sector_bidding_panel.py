@@ -4,7 +4,7 @@ Sector Bidding Panel v3 - 竞价及尾盘板块联动监控面板
 优化：紧凑布局、表格排序、TDX/可视化器联动、窗口位置持久化
 """
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 from JohnsonUtil import LoggerFactory
 from sys_utils import get_app_root
 from PyQt6.QtWidgets import (
@@ -1687,8 +1687,76 @@ class SectorBiddingPanel(QWidget, WindowMixin):
             QMessageBox.warning(self, "加载失败", "无法读取该快照文件，可能已损坏。")
 
 
+    @classmethod
+    def preload_persistence_bundle(cls, scale: Optional[float] = None) -> Dict[str, Any]:
+        """在后台线程预加载面板持久化配置与搜索历史，避免 UI 主线程同步磁盘 I/O。"""
+        try:
+            eff_scale = 1.0 if scale is None else float(scale)
+        except Exception:
+            eff_scale = 1.0
+
+        try:
+            config_file_path = cls._get_config_file_path(None, WINDOW_CONFIG_FILE, eff_scale)
+        except Exception:
+            config_file_path = WINDOW_CONFIG_FILE
+
+        window_config = None
+        fallback_window_config = None
+        search_history_data = None
+        configs_by_path: Dict[str, Optional[Dict[str, Any]]] = {}
+
+        candidate_paths = []
+        for s_val in (eff_scale, 1.0, 2.0):
+            try:
+                c_path = cls._get_config_file_path(None, WINDOW_CONFIG_FILE, s_val)
+            except Exception:
+                c_path = WINDOW_CONFIG_FILE
+            if c_path and c_path not in candidate_paths:
+                candidate_paths.append(c_path)
+        if WINDOW_CONFIG_FILE and WINDOW_CONFIG_FILE not in candidate_paths:
+            candidate_paths.append(WINDOW_CONFIG_FILE)
+
+        for c_path in candidate_paths:
+            try:
+                if os.path.exists(c_path):
+                    with open(c_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        configs_by_path[c_path] = loaded if isinstance(loaded, dict) else None
+                else:
+                    configs_by_path[c_path] = None
+            except Exception as e:
+                logger.debug(f"[SectorPanel] Preload window_config ({c_path}) failed: {e}")
+                configs_by_path[c_path] = None
+
+        window_config = configs_by_path.get(config_file_path)
+        if window_config is None and config_file_path != WINDOW_CONFIG_FILE:
+            fallback_window_config = configs_by_path.get(WINDOW_CONFIG_FILE)
+
+        try:
+            if SEARCH_HISTORY_FILE and os.path.exists(SEARCH_HISTORY_FILE):
+                with open(SEARCH_HISTORY_FILE, "r", encoding="utf-8") as f:
+                    loaded_hist = json.load(f)
+                    if isinstance(loaded_hist, dict):
+                        search_history_data = loaded_hist
+        except Exception as e:
+            logger.debug(f"[SectorPanel] Preload search_history failed: {e}")
+
+        return {
+            "window_config": window_config,
+            "fallback_window_config": fallback_window_config,
+            "configs_by_path": configs_by_path,
+            "search_history_data": search_history_data,
+            "config_file_path": config_file_path,
+        }
+
     # ------------------------------------------------------------------ init
-    def __init__(self, main_window: Any, allow_real_close: bool = False):
+    def __init__(
+        self,
+        main_window: Any,
+        allow_real_close: bool = False,
+        defer_finalize: bool = False,
+        preloaded_bundle: Optional[Dict[str, Any]] = None,
+    ):
         # 🚀 [NEW] Centralized Data Hub Initialization (Multi-Point Protection)
         # Ensure DataHub is ready in the Bidding Panel process
         # self.data_hub = DataHubService.get_instance()
@@ -1729,6 +1797,8 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         self._is_history_mode = False   # [NEW] 历史复盘模式标志
         self._history_date = ""         # [NEW] 历史数据日期
         self._allow_real_close = allow_real_close  # [NEW] 区分隐藏还是彻底关闭 (X按钮隐藏，工具栏按钮关闭)
+        self._preloaded_bundle = preloaded_bundle
+        self._finalize_completed = False
         self._last_rendered_data_version = -1
         self._last_rendered_stock_cache = {} # sector -> version
         self._search_history = []           # [NEW] 搜索历史记录
@@ -1866,15 +1936,6 @@ class SectorBiddingPanel(QWidget, WindowMixin):
 
         self._is_initializing = True
         self._init_ui()
-        # [FIX] Implementation of geometry methods locally
-        self._restore_geometry()
-        self._restore_ui_state()
-        self._is_initializing = False
-
-        # UI、锁和信号桥全部就绪后才订阅；已预热的 detector 可能立即回调。
-        self.detector.on_score_finished = self._on_score_finished_callback
-        self.detector.ensure_data_ready_async(on_ready_callback=self._on_detector_ready)
-        self._worker.start()
 
         # UI 刷新计时器 (保持定义但默认不启动，作为 fallback 或数据中断时的兜底)
         self._refresh_timer = QTimer(self)
@@ -1886,6 +1947,9 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         self._score_timer.timeout.connect(self.detector.update_scores)
         # self._score_timer.start(5000) # [CHANGE] 改为数据驱动
 
+        if not defer_finalize:
+            self.finalize_deferred_init()
+
         # 🚀 [Proactive] 启动引导初始化
         if hasattr(self.main_window, 'df_all') and self.main_window.df_all is not None and not self.main_window.df_all.empty:
              # 🚀 [GIL-FIX] 不要在构造函数返回前急着向后台线程喂数，防止高负载全量计算霸占 GIL 饿死正准备返回的主线程！
@@ -1894,6 +1958,29 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         else:
              if hasattr(self, 'status_lbl'):
                  self.status_lbl.setText("⏳ 等待主窗口数据或手动刷新...")
+
+    def finalize_deferred_init(self):
+        """完成延迟初始化：恢复布局与 UI 状态，再订阅 detector 回调并启动后台工作线程（幂等）。"""
+        if getattr(self, '_finalize_completed', False):
+            return
+        bundle = getattr(self, '_preloaded_bundle', None)
+        try:
+            self._is_initializing = True
+            # [FIX] Implementation of geometry methods locally
+            self._restore_geometry(preloaded_bundle=bundle)
+            self._restore_ui_state(preloaded_bundle=bundle)
+        finally:
+            self._is_initializing = False
+            self._finalize_completed = True
+
+        if getattr(self, '_panel_closing', False):
+            return
+
+        # UI、锁和信号桥全部就绪后才订阅；已预热的 detector 可能立即回调。
+        self.detector.on_score_finished = self._on_score_finished_callback
+        self.detector.ensure_data_ready_async(on_ready_callback=self._on_detector_ready)
+        if not self._worker.isRunning():
+            self._worker.start()
 
     def _global_detector_is_empty(self):
         detector_lock = getattr(self.detector, '_lock', None)
@@ -2069,6 +2156,8 @@ class SectorBiddingPanel(QWidget, WindowMixin):
     def _save_ui_state(self):
         """保存表格布局和状态"""
         # [🛡️ 安全保护] 如果初始化未完成（信号提前触发），静默退出
+        if getattr(self, '_is_initializing', False):
+            return
         if not hasattr(self, 'sector_table') or not hasattr(self, 'stock_table') or not hasattr(self, 'watchlist_table'):
             return
 
@@ -2116,16 +2205,33 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         except Exception as e:
             logger.error(f"Failed to save UI state: {e}")
 
-    def _restore_ui_state(self):
+    def _restore_ui_state(self, preloaded_bundle: Optional[Dict[str, Any]] = None):
         """恢复表格列宽、Splitter 状态等 UI 设置"""
         try:
             scale = self._get_dpi_scale_factor()
             config_file_path = self._get_config_file_path(WINDOW_CONFIG_FILE, scale)
-            if not os.path.exists(config_file_path):
+            full_data = None
+            used_preloaded = False
+            if isinstance(preloaded_bundle, dict):
+                configs_by_path = preloaded_bundle.get("configs_by_path")
+                bundle_path = preloaded_bundle.get("config_file_path")
+                if isinstance(configs_by_path, dict) and config_file_path in configs_by_path:
+                    used_preloaded = True
+                    if isinstance(configs_by_path.get(config_file_path), dict):
+                        full_data = configs_by_path[config_file_path]
+                elif bundle_path is None or bundle_path == config_file_path:
+                    used_preloaded = True
+                    if isinstance(preloaded_bundle.get("window_config"), dict):
+                        full_data = preloaded_bundle["window_config"]
+
+            if not used_preloaded:
+                if not os.path.exists(config_file_path):
+                    return
+                with open(config_file_path, "r", encoding="utf-8") as f:
+                    full_data = json.load(f)
+
+            if not isinstance(full_data, dict):
                 return
-                
-            with open(config_file_path, "r", encoding="utf-8") as f:
-                full_data = json.load(f)
             
             ui_state = full_data.get(SETTINGS_SECTION + "_ui_state")
             if not ui_state:
@@ -3825,29 +3931,43 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         """原子化填充 ComboBox 历史，并保留当前输入内容"""
         history_items = []  # 存储列表项: {"label": str, "query": str, "has_note": bool}
         seen_queries = set()
-        
-        if os.path.exists(SEARCH_HISTORY_FILE):
+        data = None
+        used_preloaded = False
+
+        if getattr(self, '_is_initializing', False):
+            bundle = getattr(self, '_preloaded_bundle', None)
+            if isinstance(bundle, dict) and 'search_history_data' in bundle:
+                data = bundle.get('search_history_data')
+                used_preloaded = True
+
+        if not used_preloaded and os.path.exists(SEARCH_HISTORY_FILE):
             try:
                 with open(SEARCH_HISTORY_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    raw_items = data.get(history_key, [])
-                    for item in raw_items:
-                        if isinstance(item, dict):
-                            q = item.get("query", "")
-                            note = item.get("note", "")
-                        else:
-                            q = str(item)
-                            note = ""
-                            
-                        if q and q not in seen_queries:
-                            seen_queries.add(q)
-                            label = f"{note} ({q})" if note else q
-                            history_items.append({
-                                "label": label,
-                                "query": q,
-                                "has_note": bool(note)
-                            })
-            except Exception: pass
+            except Exception:
+                data = None
+
+        if isinstance(data, dict):
+            try:
+                raw_items = data.get(history_key, [])
+                for item in raw_items:
+                    if isinstance(item, dict):
+                        q = item.get("query", "")
+                        note = item.get("note", "")
+                    else:
+                        q = str(item)
+                        note = ""
+                        
+                    if q and q not in seen_queries:
+                        seen_queries.add(q)
+                        label = f"{note} ({q})" if note else q
+                        history_items.append({
+                            "label": label,
+                            "query": q,
+                            "has_note": bool(note)
+                        })
+            except Exception:
+                pass
             
         # ⭐ 排序：有备注的排在前面
         history_items.sort(key=lambda x: 0 if x["has_note"] else 1)
@@ -5963,21 +6083,43 @@ class SectorBiddingPanel(QWidget, WindowMixin):
              self._on_sector_table_selection_changed(link_software=False)
 
     # ------------------------------------------------------------------ window state
-    def _restore_geometry(self):
+    def _restore_geometry(self, preloaded_bundle: Optional[Dict[str, Any]] = None):
         """[NEW] 从 window_config.json 恢复 UI 布局 (DPI 适配版)"""
         try:
             scale = self._get_dpi_scale_factor()
             config_file_path = self._get_config_file_path(WINDOW_CONFIG_FILE, scale)
-            
-            if not os.path.exists(config_file_path):
-                # 尝试降级加载无缩放版本，防止首次切换缩放后参数丢失
-                if os.path.exists(WINDOW_CONFIG_FILE):
-                    config_file_path = WINDOW_CONFIG_FILE
-                else:
-                    return
-            
-            with open(config_file_path, 'r', encoding='utf-8') as f:
-                config = json.load(f)
+
+            config = None
+            used_preloaded = False
+            if isinstance(preloaded_bundle, dict):
+                configs_by_path = preloaded_bundle.get("configs_by_path")
+                bundle_path = preloaded_bundle.get("config_file_path")
+                if isinstance(configs_by_path, dict) and config_file_path in configs_by_path:
+                    used_preloaded = True
+                    if isinstance(configs_by_path.get(config_file_path), dict):
+                        config = configs_by_path[config_file_path]
+                    elif isinstance(configs_by_path.get(WINDOW_CONFIG_FILE), dict):
+                        config = configs_by_path[WINDOW_CONFIG_FILE]
+                elif bundle_path is None or bundle_path == config_file_path:
+                    used_preloaded = True
+                    if isinstance(preloaded_bundle.get("window_config"), dict):
+                        config = preloaded_bundle["window_config"]
+                    elif isinstance(preloaded_bundle.get("fallback_window_config"), dict):
+                        config = preloaded_bundle["fallback_window_config"]
+
+            if not used_preloaded:
+                if not os.path.exists(config_file_path):
+                    # 尝试降级加载无缩放版本，防止首次切换缩放后参数丢失
+                    if os.path.exists(WINDOW_CONFIG_FILE):
+                        config_file_path = WINDOW_CONFIG_FILE
+                    else:
+                        return
+                
+                with open(config_file_path, 'r', encoding='utf-8') as f:
+                    config = json.load(f)
+
+            if not isinstance(config, dict) or not config:
+                return
 
             
             p_data = config.get(SETTINGS_SECTION, {})

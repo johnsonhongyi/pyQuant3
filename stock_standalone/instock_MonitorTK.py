@@ -7763,11 +7763,19 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     
                     # 2. 独立调度：概念列表统计与详情更新
                     if ui_df is not None and not ui_df.empty:
-                        def _do_cat_update(d=ui_df):
-                            self.update_category_result(d)
-                            if hasattr(self, '_concept_detail_win') and self._concept_detail_win.winfo_exists():
-                                self._concept_detail_win.update_data(d)
-                        self._put_deduped_task("lf_category", _do_cat_update)
+                        self._put_deduped_task(
+                            "lf_category",
+                            lambda d=ui_df: self.update_category_result(d),
+                        )
+                        if (hasattr(self, '_concept_detail_win')
+                                and self._concept_detail_win is not None
+                                and self._concept_detail_win.winfo_exists()):
+                            def _do_concept_detail_update(d=ui_df):
+                                if (hasattr(self, '_concept_detail_win')
+                                        and self._concept_detail_win is not None
+                                        and self._concept_detail_win.winfo_exists()):
+                                    self._concept_detail_win.update_data(d)
+                            self._put_deduped_task("lf_concept_detail", _do_concept_detail_update)
 
                     self._last_low_freq_ts = lt_now
 
@@ -9693,63 +9701,116 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             return
 
         # 导入可在后台执行；QWidget 构造仍由主线程完成。
-        logger.warning("⏱️ [SectorBidding][BUILD] 首次构建面板，后台导入后回投主线程...")
-        t_start = time.time()
+        logger.warning("⏱️ [SectorBidding][BUILD] 首次构建面板，后台导入与预加载后分阶段回投主线程...")
+        _clock = getattr(time, 'perf_counter', time.time)
+        t_start = _clock()
         self._bidding_panel_build_pending = True
+        self._bidding_panel_build_gen = getattr(self, '_bidding_panel_build_gen', 0) + 1
+        build_gen = self._bidding_panel_build_gen
+
+        def _record_latency(component, start_ts):
+            rec = getattr(self, '_record_latency_sample', None)
+            if callable(rec):
+                rec(component, (_clock() - start_ts) * 1000.0)
 
         def _build_panel_worker():
-            """后台线程仅导入模块，不创建 Qt 控件。"""
+            """后台线程仅导入模块与预加载持久化配置，不创建 Qt 控件。"""
             import traceback as _tb
             try:
-                t0 = time.time()
+                t0 = _clock()
                 logger.warning("⏱️ [SectorBidding][BUILD-Worker] Step 1: import sector_bidding_panel ...")
                 from sector_bidding_panel import SectorBiddingPanel
-                logger.warning(f"⏱️ [SectorBidding][BUILD-Worker] Step 1 Done: import cost {(time.time()-t0)*1000:.1f}ms")
+                _record_latency("bidding_panel_import", t0)
+                logger.warning(f"⏱️ [SectorBidding][BUILD-Worker] Step 1 Done: import cost {(_clock()-t0)*1000:.1f}ms")
 
-                # QWidget 必须在 Qt 主线程（当前 Tk 主线程）构建。
-                def _create_in_main():
+                preloaded_bundle = None
+                preload_fn = getattr(SectorBiddingPanel, 'preload_persistence_bundle', None)
+                if callable(preload_fn):
+                    t_preload = _clock()
+                    logger.warning("⏱️ [SectorBidding][BUILD-Worker] Step 1.5: preload persistence bundle ...")
+                    preloaded_bundle = preload_fn()
+                    _record_latency("bidding_panel_preload", t_preload)
+                    logger.warning(f"⏱️ [SectorBidding][BUILD-Worker] Step 1.5 Done: preload cost {(_clock()-t_preload)*1000:.1f}ms")
+
+                if getattr(self, '_is_closing', False) or build_gen != getattr(self, '_bidding_panel_build_gen', 0):
+                    self._bidding_panel_build_pending = False
+                    return
+
+                # Stage 3: 推入首次行情（延迟至下一帧，让面板先完成 show）
+                def _push_initial_data(panel):
+                    if getattr(self, '_is_closing', False) or build_gen != getattr(self, '_bidding_panel_build_gen', 0):
+                        return
+                    if hasattr(self, 'df_all') and self.df_all is not None and not self.df_all.empty:
+                        t3 = _clock()
+                        logger.warning("⏱️ [SectorBidding][BUILD-Main] Step 3: df_all + on_realtime_data_arrived ...")
+                        panel.on_realtime_data_arrived(self.df_all, force_update=True)
+                        _record_latency("bidding_panel_initial_data", t3)
+                        logger.warning(f"⏱️ [SectorBidding][BUILD-Main] Step 3 Done: 数据推送耗时 {(_clock()-t3)*1000:.1f}ms")
+                    logger.warning(f"⏱️ [SectorBidding][BUILD-Main] 🎉 全程总耗时: {(_clock()-t_start)*1000:.1f}ms")
+
+                # Stage 2b: 完成延迟初始化并 show()
+                def _finalize_and_show_in_main(panel):
                     try:
-                        if getattr(self, '_is_closing', False):
+                        if getattr(self, '_is_closing', False) or build_gen != getattr(self, '_bidding_panel_build_gen', 0):
+                            try:
+                                if hasattr(panel, 'close'):
+                                    panel._allow_real_close = True
+                                    panel.close()
+                            except Exception:
+                                pass
                             return
-                        t1 = time.time()
-                        logger.warning("⏱️ [SectorBidding][BUILD-Main] Step 2: SectorBiddingPanel() 构建开始 ...")
-                        panel = SectorBiddingPanel(main_window=self)
-                        logger.warning(f"⏱️ [SectorBidding][BUILD-Main] Step 2 Done: 面板构建耗时 {(time.time()-t1)*1000:.1f}ms")
 
+                        t2 = _clock()
+                        logger.warning("⏱️ [SectorBidding][BUILD-Main] Step 2b: finalize_deferred_init + show() ...")
+                        finalize_fn = getattr(panel, 'finalize_deferred_init', None)
+                        if callable(finalize_fn):
+                            finalize_fn()
                         self.sector_bidding_panel = panel
-
-
-                        t2 = time.time()
-                        logger.warning("⏱️ [SectorBidding][BUILD-Main] Step 3: panel.show() ...")
                         panel.show()
                         if hasattr(self, '_register_hwnd_to_mru'):
                             self._register_hwnd_to_mru(int(panel.winId()))
-                        logger.warning(f"⏱️ [SectorBidding][BUILD-Main] Step 3 Done: show() cost {(time.time()-t2)*1000:.1f}ms")
-
+                        _record_latency("bidding_panel_finalize_show", t2)
+                        logger.warning(f"⏱️ [SectorBidding][BUILD-Main] Step 2b Done: finalize+show cost {(_clock()-t2)*1000:.1f}ms")
                         logger.info("📡 手动打开 竞价/尾盘联动监控面板(Tick订阅版)")
-
-                        # 推入首次行情（延迟至下一帧，让面板先完成 show）
-                        def _push_initial_data():
-                            if getattr(self, '_is_closing', False):
-                                return
-                            if hasattr(self, 'df_all') and not self.df_all.empty:
-                                t3 = time.time()
-                                logger.warning("⏱️ [SectorBidding][BUILD-Main] Step 4: df_all + on_realtime_data_arrived ...")
-                                panel.on_realtime_data_arrived(self.df_all, force_update=True)
-                                logger.warning(f"⏱️ [SectorBidding][BUILD-Main] Step 4 Done: 数据推送耗时 {(time.time()-t3)*1000:.1f}ms")
-                            logger.warning(f"⏱️ [SectorBidding][BUILD-Main] 🎉 全程总耗时: {(time.time()-t_start)*1000:.1f}ms")
-
-                        self.after(200, _push_initial_data)
-
+                        self.after(200, lambda p=panel: _push_initial_data(p))
                     except Exception as e:
                         self._auto_bidding_panel_requested = False
-                        logger.exception(f"[SectorBidding][BUILD-Main] 面板构建异常: {e}")
+                        logger.exception(f"[SectorBidding][BUILD-Main] 面板显示阶段异常: {e}")
                         _tb.print_exc()
                     finally:
                         self._bidding_panel_build_pending = False
 
+                # Stage 2a: QWidget 壳体必须在 Qt/Tk 主线程构建
+                def _create_shell_in_main():
+                    if getattr(self, '_is_closing', False) or build_gen != getattr(self, '_bidding_panel_build_gen', 0):
+                        self._bidding_panel_build_pending = False
+                        return
+                    try:
+                        t1 = _clock()
+                        logger.warning("⏱️ [SectorBidding][BUILD-Main] Step 2a: SectorBiddingPanel(defer_finalize=True) ...")
+                        try:
+                            panel = SectorBiddingPanel(
+                                main_window=self,
+                                defer_finalize=True,
+                                preloaded_bundle=preloaded_bundle,
+                            )
+                        except TypeError:
+                            panel = SectorBiddingPanel(main_window=self)
+                        _record_latency("bidding_panel_shell", t1)
+                        logger.warning(f"⏱️ [SectorBidding][BUILD-Main] Step 2a Done: 壳体构建耗时 {(_clock()-t1)*1000:.1f}ms")
+
+                        if callable(getattr(panel, 'finalize_deferred_init', None)):
+                            self.tk_dispatch_queue.put(lambda p=panel: _finalize_and_show_in_main(p))
+                        else:
+                            _finalize_and_show_in_main(panel)
+                    except Exception as e:
+                        self._auto_bidding_panel_requested = False
+                        self._bidding_panel_build_pending = False
+                        logger.exception(f"[SectorBidding][BUILD-Main] 面板构建异常: {e}")
+                        _tb.print_exc()
+
                 # 回调至 Tk 主线程
-                self.tk_dispatch_queue.put(_create_in_main)
+                self.tk_dispatch_queue.put(_create_shell_in_main)
 
             except Exception as e:
                 self._bidding_panel_build_pending = False
@@ -9757,7 +9818,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 logger.error(f"[SectorBidding][BUILD-Worker] 后台线程异常: {e}")
                 _tb.print_exc()
 
-        # 启动后台线程（仅负责 import + 触发回调，实际 Qt widget 创建仍在主线程）
+        # 启动后台线程（仅负责 import + 预加载 + 触发回调，实际 Qt widget 创建仍在主线程）
         t = threading.Thread(target=_build_panel_worker, name="SectorBiddingBuild", daemon=True)
         try:
             t.start()
@@ -9765,7 +9826,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._bidding_panel_build_pending = False
             self._auto_bidding_panel_requested = False
             logger.exception('[SectorBidding] 无法启动面板导入线程')
-        logger.warning(f"⏱️ [SectorBidding] 后台构建线程已启动，主线程立即返回 (total {(time.time()-t_start)*1000:.1f}ms)")
+        logger.warning(f"⏱️ [SectorBidding] 后台构建线程已启动，主线程立即返回 (total {(_clock()-t_start)*1000:.1f}ms)")
 
     def open_spatial_follow_hud(self, sector_name: str, signal_item: Optional[Any] = None, auto_popup: bool = False) -> None:
         """打开或更新置顶跟单指挥所 SpatialFollowHUD (Thread-safe)"""
@@ -10380,6 +10441,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             next_linkage_quote_send = 0.0
 
             while self._df_sync_running:
+                _rollover_preview_fp = None
+                _rollover_preview_ver = None
+                preview_df = None
                 now_linkage = time.monotonic()
                 if now_linkage >= next_linkage_quote_send:
                     self._send_linkage_quotes_to_ats()
@@ -10431,12 +10495,15 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     )
                     if rollover_preview is not None:
                         preview_version, preview_df, _, preview_time, _, _ = rollover_preview
-                        pending_full_sync = pending_full_sync or is_new_trade_snapshot(
-                            self._last_send_trade_date, today, trade_day, preview_time,
-                            preview_version, getattr(self, '_last_vis_bus_version', 0),
-                            getattr(self, '_last_send_source_fingerprint', None),
-                            send_content_fingerprint(preview_df),
-                        )
+                        if not pending_full_sync:
+                            _rollover_preview_fp = send_content_fingerprint(preview_df)
+                            _rollover_preview_ver = preview_version
+                            pending_full_sync = is_new_trade_snapshot(
+                                self._last_send_trade_date, today, trade_day, preview_time,
+                                preview_version, getattr(self, '_last_vis_bus_version', 0),
+                                getattr(self, '_last_send_source_fingerprint', None),
+                                _rollover_preview_fp,
+                            )
                 if not pending_full_sync:
                     try:
                         preview = self.market_bus.get_latest_dual(
@@ -10563,7 +10630,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         time.sleep(0.5)
                         continue
 
-                    source_fp = send_content_fingerprint(df_bus_all)
+                    if (_rollover_preview_fp is not None
+                            and _rollover_preview_ver == version
+                            and df_bus_all is preview_df):
+                        source_fp = _rollover_preview_fp
+                    else:
+                        source_fp = send_content_fingerprint(df_bus_all)
                     source_current_day = datetime.fromtimestamp(snap_time).strftime('%Y-%m-%d') == today
                     if is_new_trade_snapshot(
                         getattr(self, '_last_send_trade_date', None), today, trade_day, snap_time,
@@ -10587,9 +10659,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
                     # ⚡ [CORE FIX] 借读契约与不可变边界 (方案阶段 2):
                     # send_df 仅作为总线借读者，在注入 TWAP 等派生列前必须显式执行隔离拷贝，严禁原位修改总线内部快照
+                    same_bus_track = (df_bus_all_res is df_bus_all)
                     if df_bus_all is not None and not df_bus_all.empty:
                         df_bus_all = df_bus_all.copy()
-                    if df_bus_all_res is not None and not df_bus_all_res.empty and df_bus_all_res is not df_bus_all:
+                    if cur_resample == 'd' or same_bus_track:
+                        df_bus_all_res = df_bus_all
+                    elif df_bus_all_res is not None and not df_bus_all_res.empty:
                         df_bus_all_res = df_bus_all_res.copy()
 
                     try:
@@ -10602,7 +10677,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         try:
                             if df_bus_all is not None and not df_bus_all.empty:
                                 kline_cache.attach_multiday_twap_to_df(df_bus_all)
-                            if df_bus_all_res is not None and not df_bus_all_res.empty:
+                            if (cur_resample != 'd' and not same_bus_track
+                                    and df_bus_all_res is not None and not df_bus_all_res.empty):
                                 kline_cache.attach_multiday_twap_to_df(df_bus_all_res)
                         except Exception as ex_twap:
                             logger.error(f"[send_df] Failed to attach dynamic twap: {ex_twap}")
@@ -10712,14 +10788,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     if cur_resample == 'd':
                         msg_type_daily = msg_type
                         payload_daily_to_send = payload_to_send
-                        daily_copy_start = time.perf_counter()
-                        try:
-                            self.df_daily_prev = df_ui.copy()
-                        finally:
-                            self._record_latency_sample(
-                                "send_df_dataframe_copy:daily_display_resample",
-                                (time.perf_counter() - daily_copy_start) * 1000.0,
-                            )
+                        self.df_daily_prev = self.df_ui_prev
                         sync_version_daily = self.sync_version
                     else:
                         # 非日线周期下，计算日线的增量/全量
@@ -12506,24 +12575,36 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         def completed(future):
             def deliver():
-                self._favorites_view_future = None
-                if getattr(self, '_is_closing', False):
-                    return
-                stale = (source is not getattr(self, 'current_df', None)
-                         or context != self._view_work_context()
-                         or data_version != getattr(self, '_data_update_version', 0))
+                deliver_start = time.perf_counter()
                 try:
-                    if not stale and not self._favorites_refresh_pending:
-                        frame, linkage_codes = future.result()
-                        if frame is not None:
-                            self._linkage_ui_only_codes = linkage_codes
-                            self._favorites_render_generation = getattr(self, '_favorites_render_generation', 0) + 1
-                            self.refresh_tree(frame, force=True, skip_sort=True,
-                                              source_version=('favorites', self._favorites_render_generation))
-                except Exception:
-                    logger.exception('后台重点关注刷新失败')
-                if stale or self._favorites_refresh_pending:
-                    self._refresh_ui_favorites()
+                    self._favorites_view_future = None
+                    if getattr(self, '_is_closing', False):
+                        return
+                    stale = (source is not getattr(self, 'current_df', None)
+                             or context != self._view_work_context()
+                             or data_version != getattr(self, '_data_update_version', 0))
+                    try:
+                        if not stale and not self._favorites_refresh_pending:
+                            frame, linkage_codes = future.result()
+                            if frame is not None:
+                                self._linkage_ui_only_codes = linkage_codes
+                                self._favorites_render_generation = getattr(self, '_favorites_render_generation', 0) + 1
+                                _t_rt = time.perf_counter()
+                                self.refresh_tree(frame, force=True, skip_sort=True,
+                                                  source_version=('favorites', self._favorites_render_generation))
+                                self._record_latency_sample(
+                                    "favorites_deliver_refresh_tree",
+                                    (time.perf_counter() - _t_rt) * 1000.0,
+                                )
+                    except Exception:
+                        logger.exception('后台重点关注刷新失败')
+                    if stale or self._favorites_refresh_pending:
+                        self._refresh_ui_favorites()
+                finally:
+                    self._record_latency_sample(
+                        "favorites_deliver_total",
+                        (time.perf_counter() - deliver_start) * 1000.0,
+                    )
             self._put_deduped_task('favorites_view_done', deliver)
         try:
             self._favorites_view_future = self.view_executor.submit(prepare)
@@ -17280,6 +17361,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._win_cache = {"visualizer": 0, "stock_monitor": 0, "fusion_ladder": 0, "ipo_detector": 0}
             self._win_cache_t = 0
             self._win_cache_valid = False
+            self._win_negative_until = 0.0
 
         # -----------------------------
         # 1. 负向缓存与 TTL 双重保护 (3.0 秒内非 force 直接复用，避免频繁全量枚举)
@@ -17294,13 +17376,32 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 return False
 
         # -----------------------------
-        # 2. 活性复用（如果已记录的有效句柄在 OS 层依然有效且可见，则无需重复枚举）
+        # 2. 活性复用（逐个校验已缓存句柄活性与可见性；至少一个主窗口有效且缺失项在 30s 负向 TTL 内即免枚举）
         # -----------------------------
         if not force and self._win_cache_t > 0:
-            active_vis = self._win_cache.get("visualizer", 0)
-            active_mon = self._win_cache.get("stock_monitor", 0)
-            if active_vis and active_mon and is_valid_hwnd(active_vis) and is_valid_hwnd(active_mon):
-                self._win_cache_valid = True
+            needs_rescan = False
+            has_missing = False
+            for key in ("visualizer", "stock_monitor", "fusion_ladder", "ipo_detector"):
+                hwnd = self._win_cache.get(key, 0)
+                if hwnd:
+                    try:
+                        still_valid = bool(is_valid_hwnd(hwnd) and user32.IsWindowVisible(hwnd))
+                    except Exception:
+                        still_valid = False
+                    if not still_valid:
+                        self._win_cache[key] = 0
+                        needs_rescan = True
+                else:
+                    has_missing = True
+
+            has_primary = bool(
+                self._win_cache.get("visualizer", 0) or self._win_cache.get("stock_monitor", 0)
+            )
+            neg_valid = now < getattr(self, "_win_negative_until", 0.0)
+            if not needs_rescan and has_primary and (not has_missing or neg_valid):
+                self._win_cache_valid = bool(
+                    self._win_cache.get("visualizer", 0) and self._win_cache.get("stock_monitor", 0)
+                )
                 self._win_cache_t = now
                 return self._win_cache
 
@@ -17367,6 +17468,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         # -----------------------------
         self._win_cache = result
         self._win_cache_t = now
+        self._win_negative_until = now + 30.0
         self._win_cache_valid = (result["visualizer"] != 0 and result["stock_monitor"] != 0)
 
         return result
@@ -19321,13 +19423,23 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             
             # ✅ 使用增量更新清空
             if self._use_incremental_update and hasattr(self, 'tree_updater'):
+                _t_submit = time.perf_counter()
                 self.tree_updater.update(pd.DataFrame(), force_full=True)
+                self._record_latency_sample(
+                    "refresh_tree_updater_submit",
+                    (time.perf_counter() - _t_submit) * 1000.0,
+                )
             else:
                 # 传统方式清空
                 for iid in self.tree.get_children():
                     self.tree.delete(iid)
             
+            _t_status = time.perf_counter()
             self.update_status()
+            self._record_latency_sample(
+                "refresh_tree_update_status",
+                (time.perf_counter() - _t_status) * 1000.0,
+            )
             return
 
         # ⚡ UI 渲染指纹防抖 (方案阶段 0: 高性能向量级 Golden 指纹防抖)
@@ -19388,14 +19500,29 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 update_cols = list(dict.fromkeys([
                     *cols_to_show, *(c for c in feature_cols if c in df.columns)
                 ]))
+                _t_reindex = time.perf_counter()
                 render_df = df.reindex(columns=update_cols)
+                self._record_latency_sample(
+                    "refresh_tree_reindex",
+                    (time.perf_counter() - _t_reindex) * 1000.0,
+                )
                 render_df.attrs['_tk_source_version'] = source_version
+                _t_submit = time.perf_counter()
                 added, updated, deleted = self.tree_updater.update(
                     render_df, force_full=force_full)
+                self._record_latency_sample(
+                    "refresh_tree_updater_submit",
+                    (time.perf_counter() - _t_submit) * 1000.0,
+                )
                 
                 # 恢复选中状态
                 if self.select_code:
+                    _t_sel = time.perf_counter()
                     self.tree_updater.restore_selection(self.select_code, scroll_to_view=scroll_to_view)
+                    self._record_latency_sample(
+                        "refresh_tree_restore_selection",
+                        (time.perf_counter() - _t_sel) * 1000.0,
+                    )
                 
                 # 记录性能
                 duration = time.time() - start_time
@@ -19447,10 +19574,20 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if (getattr(self, "_last_adjust_cols", None) != self.current_cols or
                 (update_count % 20 == 0 and getattr(self, '_last_width_adjust_count', None) != update_count)):
             self._last_width_adjust_count = update_count
+            _t_col = time.perf_counter()
             self._request_column_width_adjustment()
+            self._record_latency_sample(
+                "refresh_tree_col_width",
+                (time.perf_counter() - _t_col) * 1000.0,
+            )
         logger.debug(f'refresh_tree_finish')
         # 更新状态栏
+        _t_status = time.perf_counter()
         self.update_status()
+        self._record_latency_sample(
+            "refresh_tree_update_status",
+            (time.perf_counter() - _t_status) * 1000.0,
+        )
     
     def _refresh_tree_traditional(self, df, cols_to_show, scroll_to_view=False):
         """[PERF] 传统的全量刷新方式 (作为增量更新的备用方案)"""

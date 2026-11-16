@@ -7,6 +7,16 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-16 16:20 【TK生产性能审计四轮收敛与Batch 1a/1b/1c/2/3全链路优化落地】(`docs/tasks/2026-11-16_1620_TK生产性能审计四轮收敛与分批落地.md`, `instock_MonitorTK.py`, `JSONData/tdx_hdf5_api.py`, `stock_live_strategy.py`, `tests/test_tk_perf_batches_1_2.py`)
+- [x] **【按更新后的 Manager-Worker（Argon + Hydrogen）协同规范完成四轮审核收敛项全量落地】**：
+  - **Batch 1a (`send_df` 副本与跨日摘要去重)**：修复 `instock_MonitorTK.py:10591` 先 `.copy()` 后比较别名的缺陷（预先保存 `same_bus_track = (df_bus_all_res is df_bus_all)`），日线模式下消除冗余的第二份全表拷贝与重复 `attach_multiday_twap_to_df`；令日线只读差分基线 `self.df_daily_prev = self.df_ui_prev` 共享副本；跨日同版本同引用时安全复用 `rollover_preview` 二进制摘要；
+  - **Batch 1b (HDF 锁内状态机抑制无效整表预检)**：在 `JSONData/tdx_hdf5_api.py` 的文件排他锁与 `_HDF_GLOBAL_LOCK` 内维护 `_HDF_PRUNE_CHECK_STATE`，仅在达到原物理维护门槛时介入；常规追加在 `os.replace` 成功后推进 `expected_version` 并同步同文件兄弟表版本锚点，在四重预算（10次写入、30,000行、300s、`+10%`体积）内跳过无效 `pd.read_hdf` 整表重读并移除预检前同步 `gc.collect()`；遇到外部篡改、`rewrite`、schema 自愈重建、实际裁切、`repack` 或替换失败时立即失效重置；
+  - **Batch 1c (外部窗口扫描逐句柄活性复用与负向 TTL)**：在 `instock_MonitorTK.py` 的 `_scan_external_windows` 中逐个校验非零句柄 `is_valid_hwnd` 与 `IsWindowVisible`（关闭立即清零重扫），对未打开窗口引入 30s `_win_negative_until` 负向缓存 TTL（保留 `force=True` 覆盖），避免单个辅助窗口未开时每 10~30s 全桌面 `EnumWindows`；
+  - **Batch 2 (策略池协调解耦、写边界隔离与 `code` 级槽位 Token 生命周期)**：在 `stock_live_strategy.py` 新增单线程 `_coord_executor` 承载 `_check_strategies` 等待，解放 4 线程 `compute_executor`；`_make_isolated_stock_input` 隔离顶层计数器与 `snapshot` 内可变嵌套容器并共享 `day_df`/`klines` 只读引用；以 6 位 `code` 级槽位 Token 覆盖“运行→待提交→持锁合并完成”全周期，25s 超时后由 `done_callback` 自动接管迟到结果提交与槽位释放，并保留人工扫描 `_pending_manual_codes` 补扫；
+  - **Batch 3 (UI 长回调拆分与分段计时)**：将 `_concept_detail_win.update_data` 从 `lf_category` 拆分为独立 deduped 任务 `lf_concept_detail`；在 `favorites_view_done` 保留完整 `self.current_df` 契约并增加 `favorites_deliver_total` 延迟采样；
+- [x] **【自动化测试验证全绿（新增 6 项专项边界单测 + 35 项关联回归共 41 项 100% PASS）】**：
+  - 新增 `tests/test_tk_perf_batches_1_2.py` 覆盖 `Future.done()` 早于提交防重入、25s 超时迟到结果回调接管、同代码跨周期共享槽位、HDF 四重预算与外部篡改/重建失效、`send_df` 别名与只读基线共享、窗口负向缓存 TTL，41 项测试全部 PASS。
+
 ## 2026-11-16 10:05 【窗口管理器通达信子窗口跨多屏异构DPI闭环自适应修复与主窗口绝对隔离】(`webTools/window_manager/core.py`, `docs/tasks/2026-11-16_1005_窗口管理器通达信子窗口闭环DPI自适应修复.md`)
 - [x] **【彻底破案：为什么双屏 4K 正常后切到三屏 Samsung 又缩放异常？】**：
   - **核心根因**：通达信（`TdxW.exe`）为 `DPI_AWARENESS_UNAWARE`，在 `Per-Monitor v2` 下跨屏 `SetWindowPos` 会随主窗口所在屏幕切换参考基准并引发 `100%` 屏非等比宽高畸变（`1935,-282,582,404 -> 484,-141,775,172`）；而在窗口自身 `WinCtx` 下三屏宽高比始终均匀无畸变（64 位 `GetWindowDpiAwarenessContext`/`SetThreadDpiAwarenessContext` 需显式声明 `argtypes`/`restype` 防句柄截断）。

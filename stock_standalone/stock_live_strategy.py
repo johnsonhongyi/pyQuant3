@@ -18,7 +18,7 @@ import re
 import socket
 import queue
 from queue import Queue, Empty, Full
-from typing import Any, Optional, Callable, Dict, List, Union
+from typing import Any, Optional, Callable, Dict, List, Tuple, Union
 from concurrent.futures import ThreadPoolExecutor, as_completed, Future
 from JohnsonUtil.commonTips import timed_ctx, print_timing_summary
 from intraday_decision_engine import IntradayDecisionEngine
@@ -450,6 +450,15 @@ class StockLiveStrategy:
     - min_position_ratio: 最小仓位比例
     - risk_duration_threshold: 风险持续时间阈值
     """
+    _monitor_gen_lock = threading.Lock()
+    _monitor_gen_seq: int = 0
+
+    def _next_monitor_gen(self) -> int:
+        """Return a strictly monotonic generation id for monitored stock entries."""
+        with StockLiveStrategy._monitor_gen_lock:
+            StockLiveStrategy._monitor_gen_seq += 1
+            return StockLiveStrategy._monitor_gen_seq
+
     def __init__(self,
                  master: Any = None, 
                  alert_cooldown: float = 60,
@@ -602,8 +611,15 @@ class StockLiveStrategy:
         # ⭐ [NEW] 专门用于慢速 I/O、磁盘数据读取、告警播报和外部请求的独立线程池，彻底杜绝父子任务饥饿死锁
         io_workers = min(32, (os.cpu_count() or 4) * 2)
         self._io_executor = ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="LiveStrategy_IO")
+        # 协调器专用单线程执行器：避免 _check_strategies 等待 as_completed 占用共享计算线程池
+        self._coord_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LiveStrategy_Coord")
         
         self._is_checking_resamples: set[str] = set() # [NEW] 并行运行状态锁，按 resample 隔离防止并发冲突
+        self._inflight_code_slots: Dict[str, Tuple[str, Any, str]] = {} # code -> (token, future, key) protected by self._lock
+        self._inflight_slot_meta: Dict[str, tuple] = {}
+        self._pending_manual_codes: set[str] = set()
+        self._pending_manual_code_contexts: Dict[str, Tuple[Any, Any, str]] = {}
+        self._last_concept_top5_by_resample: Dict[str, Any] = {}
         self._last_process_time = 0.0 # 🛡️ Ensure init 
         
         # 初始化记录器 (必须在 _load_monitors 之前)
@@ -712,9 +728,22 @@ class StockLiveStrategy:
 
     def stop(self):
         """停止策略引擎并关闭后台线程"""
-        if self._is_stopping:
-             return
-        self._is_stopping = True
+        lock = getattr(self, '_lock', None)
+        if lock is not None:
+            with lock:
+                if getattr(self, '_is_stopping', False):
+                    return
+                self._is_stopping = True
+                if hasattr(self, '_pending_manual_codes') and isinstance(self._pending_manual_codes, set):
+                    self._pending_manual_codes.clear()
+                if hasattr(self, '_pending_manual_code_contexts') and isinstance(self._pending_manual_code_contexts, dict):
+                    self._pending_manual_code_contexts.clear()
+                if hasattr(self, '_pending_manual_scans') and isinstance(self._pending_manual_scans, dict):
+                    self._pending_manual_scans.clear()
+        else:
+            if getattr(self, '_is_stopping', False):
+                return
+            self._is_stopping = True
         logger.info("Stopping StockLiveStrategy...")
         fusion = getattr(self, "_fusion_shadow", None)
         if fusion is not None and hasattr(fusion, "stop_hot_pool_observer"):
@@ -747,6 +776,15 @@ class StockLiveStrategy:
             except (TypeError, Exception):
                 try:
                     self._io_executor.shutdown(wait=False)
+                except: pass
+
+        if hasattr(self, "_coord_executor") and self._coord_executor:
+            try:
+                self._coord_executor.shutdown(wait=False, cancel_futures=True)
+                logger.info("StockLiveStrategy: Coord executor shutdown.")
+            except (TypeError, Exception):
+                try:
+                    self._coord_executor.shutdown(wait=False)
                 except: pass
 
         # 3. ⭐ [NEW] 停止 IPC 发送线程
@@ -1029,6 +1067,7 @@ class StockLiveStrategy:
                             for k in to_remove:
                                 if k in self._monitored_stocks:
                                     del self._monitored_stocks[k]
+                                self._clear_pending_manual_for_key_locked(k)
                         logger.info(f"🧹 自动清理: 已移出 {len(to_remove)} 只已平仓的持仓股监控")
                         self._save_monitors()
 
@@ -1042,6 +1081,7 @@ class StockLiveStrategy:
                 stock.setdefault('resample', 'd')
                 stock.setdefault('create_price', 0.0)
                 stock.setdefault('snapshot', {}) # 🛡️ [FIX] 确保存在 snapshot 字典，防止 KeyError
+                stock['_monitor_gen'] = self._next_monitor_gen()
                 if 'code' not in stock:
                     stock['code'] = key.split('_')[0]
 
@@ -1127,6 +1167,7 @@ class StockLiveStrategy:
                             "created_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
                             "tags": f"auto_{logical_date}",
                             "create_price": float(row.get('price', 0.0)),
+                            "_monitor_gen": self._next_monitor_gen(),
                             "snapshot": {
                                 "trade": float(row.get('price', 0.0)),
                                 "percent": float(row.get('percent', 0.0)),
@@ -1338,10 +1379,12 @@ class StockLiveStrategy:
                     'created_time': datetime.datetime.now().strftime("%Y-%m-%d %H"),
                     'added_date': datetime.datetime.now().strftime('%Y-%m-%d'), # [新增] 用于已添加数量统计
                     'create_price': create_price,
-                    'tags': tags or ""
+                    'tags': tags or "",
+                    '_monitor_gen': self._next_monitor_gen(),
                 }
             
             stock = self._monitored_stocks[key]
+            stock.setdefault('_monitor_gen', self._next_monitor_gen())
             # 如果提供了 tags 且不为空，则更新（覆盖旧的或空的）
             if tags:
                 stock['tags'] = tags
@@ -1412,8 +1455,8 @@ class StockLiveStrategy:
         
         logger.debug(f"⏳ [DEBUG_LOCK] [Strategy] process_data entered. resample={resample}, df_all size={len(df_all) if hasattr(df_all, '__len__') else 0}")
         
-        if not self.enabled or df_all is None or df_all.empty:
-            logger.debug(f"⏳ [DEBUG_LOCK] [Strategy] process_data skipped: enabled={self.enabled}, df_all_empty={df_all is None or df_all.empty}")
+        if getattr(self, '_is_stopping', False) or not getattr(self, 'enabled', False) or df_all is None or df_all.empty:
+            logger.debug(f"⏳ [DEBUG_LOCK] [Strategy] process_data skipped: enabled={getattr(self, 'enabled', False)}, df_all_empty={df_all is None or df_all.empty}")
             return
 
         is_trade_day = bool(cct.get_trade_date_status())
@@ -1422,7 +1465,7 @@ class StockLiveStrategy:
         current_ts = time.time()
         if is_trade_day and current_ts - getattr(self, '_last_trades_sync', 0.0) > 5.0:
             self._last_trades_sync = current_ts
-            if is_trade_day and self.trading_logger:
+            if is_trade_day and getattr(self, 'trading_logger', None):
                 def sync_trades_worker():
                     try:
                         self._open_trades_cache = self.trading_logger.get_trades()
@@ -1457,7 +1500,7 @@ class StockLiveStrategy:
         self._last_process_time = now
 
         # 🛡️ [FIX] 优先从 master 获取锁
-        if self._df_lock is None and self.master:
+        if getattr(self, '_df_lock', None) is None and getattr(self, 'master', None):
             self._df_lock = getattr(self.master, '_df_lock', None)
 
         # 标记当前处理的周期
@@ -1489,7 +1532,7 @@ class StockLiveStrategy:
 
         # --- 1. 热点题材领涨股发现 (Algorithm Expansion) ---
         if (is_trading_active and 925 <= now_time_int <= 1505
-                and self.scan_hot_concepts_status and concept_top5):
+                and getattr(self, 'scan_hot_concepts_status', False) and concept_top5):
              snapshot = self._strategy_scan_snapshot(df_internal, self._HOT_SCAN_COLUMNS)
              if snapshot is not None:
                  self.executor.submit(self._scan_hot_concepts, snapshot, concept_top5, resample=resample)
@@ -1526,7 +1569,10 @@ class StockLiveStrategy:
         # --- ⭐ [关键] 异步触发策略判定 (增加原子锁保护，支持多周期并行) ---
         can_submit = False
         with self._lock:
-            if (is_trading or manual_scan) and resample not in self._is_checking_resamples:
+            if not hasattr(self, '_last_concept_top5_by_resample'):
+                self._last_concept_top5_by_resample = {}
+            self._last_concept_top5_by_resample[resample] = concept_top5
+            if not getattr(self, '_is_stopping', False) and (is_trading or manual_scan) and resample not in self._is_checking_resamples:
                 # 🛡️ 按 resample 颗粒度加锁，允许 日/周/月 线同时并行扫描
                 self._is_checking_resamples.add(resample)
                 can_submit = True
@@ -1547,7 +1593,14 @@ class StockLiveStrategy:
                  # 这里只提交任务，最大限度减少主线程/刷新线程的停顿
                  logger.debug(f"⏳ [DEBUG_LOCK] [Strategy] Submitting _check_strategies for {len(target_codes)} codes...")
                  try:
-                     self.executor.submit(self._check_strategies, df_internal, target_codes, resample=resample)
+                     coord_exec = getattr(self, '_coord_executor', None) or self.executor
+                     coord_exec.submit(
+                         self._check_strategies,
+                         df_internal,
+                         target_codes,
+                         resample=resample,
+                         manual_scan=manual_scan,
+                     )
                  except Exception as e_submit:
                      logger.error(f"Failed to submit _check_strategies: {e_submit}")
                      with self._lock:
@@ -1561,8 +1614,8 @@ class StockLiveStrategy:
         # 1. 交易期间判断: 0915 至 1502
         # --- 自动启动判断 (Auto Start) ---
         # 交易时段 + 未启用 + 今日未结算过
-        if is_trading and not self.auto_loop_enabled:
-            if self._last_settlement_date != today_str:
+        if is_trading and hasattr(self, 'auto_loop_enabled') and not self.auto_loop_enabled:
+            if getattr(self, '_last_settlement_date', None) != today_str:
                 self.start_auto_trading_loop()
 
         # --- 自动收盘结算判断 (Auto Settlement) ---
@@ -1570,7 +1623,7 @@ class StockLiveStrategy:
              # 判断是否收盘 (15:00 以后) 且今日未结算
              # 注意：需排除中午休市 (11:30-13:00)
              if now_time_str >= "15:00":
-                 if self._last_settlement_date != today_str:
+                 if hasattr(self, '_last_settlement_date') and self._last_settlement_date != today_str:
                      self._perform_daily_settlement()
              
              # 非交易时间停止策略计算
@@ -1579,7 +1632,7 @@ class StockLiveStrategy:
 
         logger.info(f"Strategy: Processing cycle for {len(self._monitored_stocks)} monitored stocks")
 
-        if self.auto_loop_enabled:
+        if getattr(self, 'auto_loop_enabled', False):
              logger.debug("⏳ [DEBUG_LOCK] [Strategy] Submitting _process_auto_loop...")
              self.executor.submit(self._process_auto_loop, df_all, concept_top5)
 
@@ -2513,6 +2566,7 @@ class StockLiveStrategy:
                 "last_alert": 0,
                 "created_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "tags": f"auto_followed_{signal.entry_strategy}",
+                "_monitor_gen": self._next_monitor_gen(),
                 "snapshot": {
                     "score": 99, # High score for followed signal
                     "reason": reason,
@@ -2631,10 +2685,304 @@ class StockLiveStrategy:
         except Exception as e:
             logger.error(f"Execute T+0 trade failed {code}: {e}")
 
+    _SLOT_UNSET = object()
+
+    def _make_isolated_stock_input(self, stock_entry: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Create an isolated worker copy of a monitored stock entry and its snapshot.
+
+        Copies top-level metadata/counters and shallow-copies nested mutable
+        dict/list/set containers inside ``snapshot``, while preserving read-only
+        references for heavy objects such as DataFrames (``day_df``) and ``klines``.
+        """
+        entry = stock_entry if isinstance(stock_entry, dict) else {}
+        worker_data: Dict[str, Any] = dict(entry)
+        if isinstance(entry.get('rules'), list):
+            worker_data['rules'] = [dict(r) if isinstance(r, dict) else r for r in entry['rules']]
+        if isinstance(entry.get('rule_keys'), set):
+            worker_data['rule_keys'] = set(entry['rule_keys'])
+
+        raw_snap = entry.get('snapshot')
+        worker_snap: Dict[str, Any] = {}
+        if isinstance(raw_snap, dict):
+            readonly_ref_keys = {'day_df', 'klines'}
+            for sk, sv in raw_snap.items():
+                if sk in readonly_ref_keys or isinstance(sv, (pd.DataFrame, pd.Series)):
+                    worker_snap[sk] = sv
+                elif isinstance(sv, dict):
+                    worker_snap[sk] = dict(sv)
+                elif isinstance(sv, list):
+                    worker_snap[sk] = list(sv)
+                elif isinstance(sv, set):
+                    worker_snap[sk] = set(sv)
+                else:
+                    worker_snap[sk] = sv
+
+        worker_data['snapshot'] = worker_snap
+        return worker_data, worker_snap
+
+    def _clear_pending_manual_for_key_locked(self, key: str) -> None:
+        """Clear pending manual scan state for ``key``'s code if no remaining key shares it.
+
+        Caller must hold ``self._lock``.
+        """
+        code_norm = str(key).split('_')[0].zfill(6)
+        still_monitored = any(
+            str(mk).split('_')[0].zfill(6) == code_norm
+            for mk in getattr(self, '_monitored_stocks', {}).keys()
+        )
+        if still_monitored:
+            return
+        pending_codes = getattr(self, '_pending_manual_codes', None)
+        if isinstance(pending_codes, set):
+            pending_codes.discard(code_norm)
+        pending_ctx_map = getattr(self, '_pending_manual_code_contexts', None)
+        if isinstance(pending_ctx_map, dict):
+            pending_ctx_map.pop(code_norm, None)
+
+    def _release_slot_and_drain_manual(
+        self, code_norm: str, token: str, key: str
+    ) -> Optional[Tuple[Any, Any, str]]:
+        """Release ``code_norm`` slot owned by ``token`` and return pending manual scan context.
+
+        Caller must hold ``self._lock``. ``code_norm`` remains in ``_pending_manual_codes``
+        until ``_check_strategies`` prioritizes and submits it (or until monitor deletion/stop),
+        preventing RR truncation from dropping a pending manual rescan request.
+        """
+        meta_map = getattr(self, '_inflight_slot_meta', None)
+        if isinstance(meta_map, dict):
+            meta_map.pop(token, None)
+
+        inflight_slots = getattr(self, '_inflight_code_slots', None)
+        if not isinstance(inflight_slots, dict):
+            return None
+
+        slot = inflight_slots.get(code_norm)
+        if slot is None or slot[0] != token:
+            return None
+
+        inflight_slots.pop(code_norm, None)
+
+        pending_codes = getattr(self, '_pending_manual_codes', None)
+        pending_ctx_map = getattr(self, '_pending_manual_code_contexts', None)
+
+        if getattr(self, '_is_stopping', False) or key not in getattr(self, '_monitored_stocks', {}):
+            if isinstance(pending_codes, set):
+                pending_codes.discard(code_norm)
+            if isinstance(pending_ctx_map, dict):
+                pending_ctx_map.pop(code_norm, None)
+            return None
+
+        if isinstance(pending_codes, set) and code_norm in pending_codes:
+            manual_ctx = pending_ctx_map.get(code_norm) if isinstance(pending_ctx_map, dict) else None
+            if manual_ctx is not None:
+                return manual_ctx
+        return None
+
+    def _schedule_pending_manual_code_scan(
+        self, code_norm: str, key: str, manual_ctx: Tuple[Any, Any, str]
+    ) -> None:
+        """Schedule a bounded follow-up manual scan outside ``self._lock``."""
+        if getattr(self, '_is_stopping', False) or manual_ctx is None:
+            return
+        df_ctx, concept_top5_ctx, resample_ctx = manual_ctx
+        resample_norm = str(resample_ctx or 'd').lower().strip()
+        if hasattr(self, 'process_data'):
+            try:
+                self.process_data(
+                    df_ctx,
+                    concept_top5=concept_top5_ctx,
+                    resample=resample_norm,
+                    manual_scan=True,
+                )
+            except Exception:
+                logger.exception(
+                    "[LIVE-MANUAL] Follow-up scan scheduling failed for %s (%s)",
+                    key,
+                    code_norm,
+                )
+
+    def _commit_and_release_single_stock_result(
+        self,
+        code_norm: str,
+        key: str,
+        token: str,
+        future,
+        df_view=None,
+        signal_batch=None,
+        status_batch=None,
+        is_late_callback: bool = False,
+        expected_added_time=_SLOT_UNSET,
+        expected_trade_date=_SLOT_UNSET,
+    ) -> bool:
+        """Atomically commit a single-stock worker result and release its ``code_norm`` slot token."""
+        import concurrent.futures
+
+        if getattr(self, '_is_stopping', False):
+            with self._lock:
+                self._release_slot_and_drain_manual(code_norm, token, key)
+            return False
+
+        with self._lock:
+            inflight_slots = getattr(self, '_inflight_code_slots', None)
+            if not isinstance(inflight_slots, dict):
+                return False
+            slot = inflight_slots.get(code_norm)
+            if slot is None or slot[0] != token:
+                return False
+
+        try:
+            res = future.result()
+        except concurrent.futures.CancelledError:
+            with self._lock:
+                manual_ctx = self._release_slot_and_drain_manual(code_norm, token, key)
+            if manual_ctx is not None and not getattr(self, '_is_stopping', False):
+                self._schedule_pending_manual_code_scan(code_norm, key, manual_ctx)
+            return False
+        except Exception as e_res:
+            logger.exception(f"Future result processing failed for {key} ({code_norm}): {e_res}")
+            with self._lock:
+                manual_ctx = self._release_slot_and_drain_manual(code_norm, token, key)
+            if manual_ctx is not None and not getattr(self, '_is_stopping', False):
+                self._schedule_pending_manual_code_scan(code_norm, key, manual_ctx)
+            return False
+
+        if not res:
+            with self._lock:
+                manual_ctx = self._release_slot_and_drain_manual(code_norm, token, key)
+            if manual_ctx is not None and not getattr(self, '_is_stopping', False):
+                self._schedule_pending_manual_code_scan(code_norm, key, manual_ctx)
+            return False
+
+        should_apply_side_effects = False
+        manual_ctx = None
+
+        # Pre-resolve logger/hub callables outside self._lock so any property/import
+        # latency or test probe pause happens before the atomic [check _is_stopping ->
+        # merge snapshot -> enqueue db_queue -> release slot] critical section.
+        signal_item = res.get('signal_item')
+        status_item = res.get('status_item')
+        db_sync_note = res.get('db_sync_note')
+        log_signal_fn = None
+        log_status_fn = None
+        hub_update_fn = None
+        if not getattr(self, '_is_stopping', False):
+            t_logger = getattr(self, 'trading_logger', None)
+            if signal_item and signal_batch is None and is_late_callback and t_logger is not None:
+                log_signal_fn = getattr(t_logger, 'log_signal_batch', None)
+            if status_item and status_batch is None and is_late_callback and t_logger is not None:
+                log_status_fn = getattr(t_logger, 'log_status_batch', None)
+            if db_sync_note:
+                try:
+                    hub_sync = get_trading_hub()
+                    hub_update_fn = getattr(hub_sync, 'update_follow_status', None)
+                except Exception:
+                    hub_update_fn = None
+
+        with self._lock:
+            slot = self._inflight_code_slots.get(code_norm)
+            if slot is None or slot[0] != token:
+                return False
+
+            if getattr(self, '_is_stopping', False):
+                self._release_slot_and_drain_manual(code_norm, token, key)
+                return False
+
+            meta_map = getattr(self, '_inflight_slot_meta', None)
+            meta = meta_map.pop(token, None) if isinstance(meta_map, dict) else None
+            target_stock = self._monitored_stocks.get(key)
+            identity_ok = isinstance(target_stock, dict)
+
+            if identity_ok:
+                if expected_added_time is not self._SLOT_UNSET:
+                    if target_stock.get('added_time') != expected_added_time:
+                        identity_ok = False
+                if identity_ok and expected_trade_date is not self._SLOT_UNSET:
+                    cur_td = target_stock.get('trade_date')
+                    if (cur_td is not None and cur_td != expected_trade_date) or (
+                        datetime.datetime.now().strftime("%Y-%m-%d") != expected_trade_date
+                    ):
+                        identity_ok = False
+                if identity_ok and meta is not None:
+                    if len(meta) >= 6:
+                        exp_entry_ref, exp_gen, exp_added, exp_created, exp_entry_td, submit_td = meta[:6]
+                    else:
+                        exp_entry_ref = None
+                        exp_gen = None
+                        exp_added, exp_created, exp_entry_td, submit_td = meta
+                    if exp_entry_ref is not None and target_stock is not exp_entry_ref:
+                        identity_ok = False
+                    elif exp_gen is not None and target_stock.get('_monitor_gen') != exp_gen:
+                        identity_ok = False
+                    elif target_stock.get('added_time') != exp_added:
+                        identity_ok = False
+                    elif target_stock.get('created_time') != exp_created:
+                        identity_ok = False
+                    elif exp_entry_td is not None and target_stock.get('trade_date') != exp_entry_td:
+                        identity_ok = False
+                    elif submit_td and datetime.datetime.now().strftime("%Y-%m-%d") != submit_td:
+                        identity_ok = False
+
+            if identity_ok:
+                data_counter_updates = res.get('data_counter_updates')
+                if isinstance(data_counter_updates, dict) and data_counter_updates:
+                    target_stock.update(data_counter_updates)
+
+                if 'snapshot' not in target_stock or not isinstance(target_stock.get('snapshot'), dict):
+                    target_stock['snapshot'] = {}
+                snapshot_updates = res.get('snapshot_updates')
+                if isinstance(snapshot_updates, dict) and snapshot_updates:
+                    target_stock['snapshot'].update(snapshot_updates)
+
+                if 'last_alert' in res:
+                    target_stock['last_alert'] = res['last_alert']
+
+                q = getattr(self, 'db_queue', None)
+                if signal_item:
+                    if signal_batch is not None:
+                        signal_batch.append(signal_item)
+                    elif is_late_callback and log_signal_fn is not None and q is not None:
+                        q.put((log_signal_fn, ([signal_item],), {}))
+
+                if status_item:
+                    if status_batch is not None:
+                        status_batch.append(status_item)
+                    elif is_late_callback and log_status_fn is not None and q is not None:
+                        q.put((log_status_fn, ([status_item],), {}))
+
+                if db_sync_note and hub_update_fn is not None and q is not None:
+                    res_code = res.get('code') or code_norm
+                    q.put((hub_update_fn, (res_code,), {'notes': db_sync_note}))
+
+                should_apply_side_effects = True
+            else:
+                logger.debug(f"⚠️ [SLOT_STALE] Discarding stale result for {key} ({code_norm}) token={token}")
+
+            # Release slot only after state merge + db_queue handoff finishes
+            manual_ctx = self._release_slot_and_drain_manual(code_norm, token, key)
+
+        if not should_apply_side_effects:
+            if manual_ctx is not None and not getattr(self, '_is_stopping', False):
+                self._schedule_pending_manual_code_scan(code_norm, key, manual_ctx)
+            return False
+
+        df_updates = res.get('df_updates')
+        if df_view is not None and isinstance(df_updates, dict) and df_updates and not getattr(self, '_is_stopping', False):
+            res_code = res.get('code') or code_norm
+            try:
+                for col, val in df_updates.items():
+                    df_view.at[res_code, col] = val
+            except Exception:
+                pass
+
+        if manual_ctx is not None and not getattr(self, '_is_stopping', False):
+            self._schedule_pending_manual_code_scan(code_norm, key, manual_ctx)
+
+        return True
+
     # =========================
     # ✅ 主函数（最终稳定版）
     # =========================
-    def _check_strategies(self, df_all_data: pd.DataFrame, target_codes: list, resample: str = 'd') -> None:
+    def _check_strategies(self, df_all_data: pd.DataFrame, target_codes: list, resample: str = 'd', manual_scan: bool = False) -> None:
         """
         [CORE] 核心多线程策略扫描引擎 (并行化重构 v2.3)
         """
@@ -2647,8 +2995,9 @@ class StockLiveStrategy:
                 df_all_data = df_all_data.copy()
                 df_all_data.index = df_all_data.index.astype(str)
             
-            # 使用传入的监控代码进行交集过滤
-            matched_idx = df_all_data.index.intersection(target_codes)
+            # 使用传入的监控代码进行交集过滤（兼容 600000 和 600000_d/600000_60 复合 key）
+            target_idx_codes = list(dict.fromkeys(str(k).split('_')[0] for k in (target_codes or [])))
+            matched_idx = df_all_data.index.intersection(target_idx_codes)
             df = df_all_data.loc[matched_idx]
             
             if df.empty:
@@ -2727,15 +3076,61 @@ class StockLiveStrategy:
             pool, pool_size = res_pool, len(res_pool)
             if pool_size > 0:
                 start = res_cursor
-                max_fetch = getattr(self, 'max_fetch_kline', 30)
+                max_fetch = max(1, int(getattr(self, 'max_fetch_kline', 30) or 30))
+                target_norm_set = {str(c).split('_')[0].zfill(6) for c in (target_codes or [])}
+                with self._lock:
+                    inflight_slots = getattr(self, '_inflight_code_slots', None)
+                    if inflight_slots is None:
+                        inflight_slots = {}
+                        self._inflight_code_slots = inflight_slots
+                    pending_manual_codes = getattr(self, '_pending_manual_codes', None)
+                    if pending_manual_codes is None:
+                        pending_manual_codes = set()
+                        self._pending_manual_codes = pending_manual_codes
+                    pending_ctx_map = getattr(self, '_pending_manual_code_contexts', None)
+                    if pending_ctx_map is None:
+                        pending_ctx_map = {}
+                        self._pending_manual_code_contexts = pending_ctx_map
+                    if manual_scan:
+                        concept_top5_ctx = getattr(self, '_last_concept_top5_by_resample', {}).get(resample)
+                        for k in pool:
+                            c_norm = str(k).split('_')[0].zfill(6)
+                            if (not target_norm_set or c_norm in target_norm_set) and c_norm in inflight_slots:
+                                pending_manual_codes.add(c_norm)
+                                pending_ctx_map[c_norm] = (df_all_data, concept_top5_ctx, resample)
+                    pending_manual_snapshot = set(pending_manual_codes)
+                    inflight_snapshot = set(inflight_slots.keys())
+                priority_keys = [
+                    k for k in pool
+                    if str(k).split('_')[0].zfill(6) in pending_manual_snapshot
+                    and str(k).split('_')[0].zfill(6) not in inflight_snapshot
+                ]
                 if pool_size <= max_fetch:
-                    fetch_list = list(pool)
+                    if priority_keys:
+                        prio_set = set(priority_keys)
+                        fetch_list = priority_keys + [k for k in pool if k not in prio_set]
+                    else:
+                        fetch_list = list(pool)
                     StockLiveStrategy._kline_rr_cursors_static[resample] = 0
                 else:
-                    end = start + max_fetch
-                    fetch_list = (pool[start:end] if end <= pool_size else pool[start:] + pool[:(end - pool_size)])
-                    # 存回当前周期的独立游标
-                    StockLiveStrategy._kline_rr_cursors_static[resample] = end % pool_size
+                    if priority_keys:
+                        fetch_list = list(priority_keys[:max_fetch])
+                        prio_set = set(fetch_list)
+                        remaining = max_fetch - len(fetch_list)
+                        offset = 0
+                        while remaining > 0 and offset < pool_size:
+                            cand_k = pool[(start + offset) % pool_size]
+                            offset += 1
+                            if cand_k not in prio_set:
+                                fetch_list.append(cand_k)
+                                prio_set.add(cand_k)
+                                remaining -= 1
+                        StockLiveStrategy._kline_rr_cursors_static[resample] = (start + offset) % pool_size
+                    else:
+                        end = start + max_fetch
+                        fetch_list = (pool[start:end] if end <= pool_size else pool[start:] + pool[:(end - pool_size)])
+                        # 存回当前周期的独立游标
+                        StockLiveStrategy._kline_rr_cursors_static[resample] = end % pool_size
                 logger.info(f"🔍 [RR_STATUS] PoolSize({resample})={pool_size} Cursor={start} FetchCount={len(fetch_list)}")
             else:
                 fetch_list = []
@@ -2800,26 +3195,126 @@ class StockLiveStrategy:
             signal_batch, status_batch, alert_items = [], [], []
             import concurrent.futures
             futures, submitted_count = {}, 0
+            batch_lock = threading.Lock()
+            batch_state = {'timed_out_or_exited': False}
+
             for key in fetch_list:
                 try:
-                    code_idx = key.split('_')[0]
-                    if code_idx in df.index:
-                        row_dict = df.loc[code_idx].to_dict()
-                        
-                        # --- [NEW] 从全局候选数据补充缺失指标 ---
-                        if not global_cand_df.empty and code_idx in global_cand_df.index:
-                            cand_row = global_cand_df.loc[code_idx].to_dict()
+                    code_idx = str(key).split('_')[0]
+                    code_norm = code_idx.zfill(6)
+                    row_lookup_key = code_idx if code_idx in df.index else (code_norm if code_norm in df.index else None)
+                    if row_lookup_key is None:
+                        with self._lock:
+                            if hasattr(self, '_pending_manual_codes') and isinstance(self._pending_manual_codes, set):
+                                self._pending_manual_codes.discard(code_norm)
+                            if hasattr(self, '_pending_manual_code_contexts') and isinstance(self._pending_manual_code_contexts, dict):
+                                self._pending_manual_code_contexts.pop(code_norm, None)
+                        continue
+
+                    row_obj = df.loc[row_lookup_key]
+                    if isinstance(row_obj, pd.DataFrame):
+                        row_obj = row_obj.iloc[0]
+                    row_dict = row_obj.to_dict()
+
+                    # --- [NEW] 从全局候选数据补充缺失指标 ---
+                    if not global_cand_df.empty:
+                        cand_lookup_key = (
+                            row_lookup_key if row_lookup_key in global_cand_df.index
+                            else (code_norm if code_norm in global_cand_df.index else None)
+                        )
+                        if cand_lookup_key is not None:
+                            cand_obj = global_cand_df.loc[cand_lookup_key]
+                            if isinstance(cand_obj, pd.DataFrame):
+                                cand_obj = cand_obj.iloc[0]
+                            cand_row = cand_obj.to_dict()
                             for c_key in ['grade', 'tqi', 'score', 'category', 'ma5', 'ma10', 'ma60d', 'volume']:
                                 if c_key in cand_row and pd.notna(cand_row[c_key]):
                                     row_dict[c_key] = cand_row[c_key]
-                                    
-                        futures[self.executor.submit(
-                            self._detect_signals_single_stock, 
-                            key, row_dict, monitored_snapshot[key],
-                            all_emotion_scores, all_klines, all_loss_streaks, 
+
+                    token = None
+                    worker_data = None
+                    with self._lock:
+                        inflight_slots = getattr(self, '_inflight_code_slots', None)
+                        if inflight_slots is None:
+                            inflight_slots = {}
+                            self._inflight_code_slots = inflight_slots
+                        slot_meta = getattr(self, '_inflight_slot_meta', None)
+                        if slot_meta is None:
+                            slot_meta = {}
+                            self._inflight_slot_meta = slot_meta
+                        pending_manual_codes = getattr(self, '_pending_manual_codes', None)
+                        if pending_manual_codes is None:
+                            pending_manual_codes = set()
+                            self._pending_manual_codes = pending_manual_codes
+                        pending_ctx_map = getattr(self, '_pending_manual_code_contexts', None)
+                        if pending_ctx_map is None:
+                            pending_ctx_map = {}
+                            self._pending_manual_code_contexts = pending_ctx_map
+
+                        stock_entry = self._monitored_stocks.get(key)
+                        if stock_entry is None:
+                            continue
+
+                        if code_norm in inflight_slots:
+                            if manual_scan:
+                                pending_manual_codes.add(code_norm)
+                                concept_top5_ctx = getattr(self, '_last_concept_top5_by_resample', {}).get(resample)
+                                pending_ctx_map[code_norm] = (df_all_data, concept_top5_ctx, resample)
+                            logger.debug(f"⏳ [SLOT_SKIP] {key} ({code_norm}) still in-flight/committing; skipping this round")
+                            continue
+
+                        token = f"{code_norm}_{time.monotonic_ns()}"
+                        worker_data, _ = self._make_isolated_stock_input(stock_entry)
+                        inflight_slots[code_norm] = (token, None, key)
+                        slot_meta[token] = (
+                            stock_entry,
+                            stock_entry.get('_monitor_gen'),
+                            stock_entry.get('added_time'),
+                            stock_entry.get('created_time'),
+                            stock_entry.get('trade_date'),
+                            now_ts_str[:10],
+                        )
+
+                    try:
+                        future = self.executor.submit(
+                            self._detect_signals_single_stock,
+                            key, row_dict, worker_data,
+                            all_emotion_scores, all_klines, all_loss_streaks,
                             open_trades, all_55188, resample, now, now_ts_str
-                        )] = key
-                        submitted_count += 1
+                        )
+                    except Exception:
+                        with self._lock:
+                            slot = self._inflight_code_slots.get(code_norm)
+                            if slot is not None and slot[0] == token:
+                                self._inflight_code_slots.pop(code_norm, None)
+                            if hasattr(self, '_inflight_slot_meta'):
+                                self._inflight_slot_meta.pop(token, None)
+                        raise
+
+                    with self._lock:
+                        slot = self._inflight_code_slots.get(code_norm)
+                        if slot is not None and slot[0] == token:
+                            self._inflight_code_slots[code_norm] = (token, future, key)
+                        if hasattr(self, '_pending_manual_codes') and isinstance(self._pending_manual_codes, set):
+                            self._pending_manual_codes.discard(code_norm)
+                        if hasattr(self, '_pending_manual_code_contexts') and isinstance(self._pending_manual_code_contexts, dict):
+                            self._pending_manual_code_contexts.pop(code_norm, None)
+
+                    def _on_late_done(done_fut, _code=code_norm, _key=key, _tok=token):
+                        with batch_lock:
+                            if not batch_state['timed_out_or_exited']:
+                                return
+                        self._commit_and_release_single_stock_result(
+                            _code, _key, _tok, done_fut,
+                            df_view=df,
+                            signal_batch=None,
+                            status_batch=None,
+                            is_late_callback=True,
+                        )
+
+                    future.add_done_callback(_on_late_done)
+                    futures[future] = (code_norm, key, token)
+                    submitted_count += 1
                 except Exception as e_dispatch:
                     logger.debug(f"Task submission error for {key}: {e_dispatch}")
             
@@ -2830,52 +3325,44 @@ class StockLiveStrategy:
                 try:
                     import concurrent.futures
                     for future in concurrent.futures.as_completed(futures, timeout=25):
-                        try:
-                            res = future.result()
-                            if not res: continue
-                            key, code = res['key'], res['code']
-                            
-                            # 更新内存快照
-                            with self._lock:
-                                if key in self._monitored_stocks:
-                                     # 🛡️ [FIX] 安全更新 snapshot，确保 key['snapshot'] 存在
-                                     target_stock = self._monitored_stocks[key]
-                                     if 'snapshot' not in target_stock:
-                                         target_stock['snapshot'] = {}
-                                     
-                                     if res.get('snapshot_updates'):
-                                         target_stock['snapshot'].update(res['snapshot_updates'])
-                                     
-                                     if 'last_alert' in res:
-                                         target_stock['last_alert'] = res['last_alert']
-                            
-                            # 🚀 [NEW] 集中的结果归集与状态更新 (同步 UI 视图子集)
-                            if res.get('df_updates'):
-                                try:
-                                    for col, val in res['df_updates'].items():
-                                        df.at[code, col] = val
-                                except Exception: pass
-
-                            if res.get('signal_item'): signal_batch.append(res['signal_item'])
-                            if res.get('status_item'): status_batch.append(res['status_item'])
-                            
-                            # 🚀 [NEW] 处理 DB 异步同步 (主线程非阻塞执行)
-                            if res.get('db_sync_note'):
-                                 try:
-                                     hub_sync = get_trading_hub()
-                                     self.db_queue.put((hub_sync.update_follow_status, (res['code'],), {'notes': res['db_sync_note']}))
-                                 except: pass
-
-                        except Exception as e_res:
-                            logger.exception(f"Future result processing failed: {e_res}")
+                        c_norm, k, tok = futures[future]
+                        self._commit_and_release_single_stock_result(
+                            c_norm, k, tok, future,
+                            df_view=df,
+                            signal_batch=signal_batch,
+                            status_batch=status_batch,
+                            is_late_callback=False,
+                        )
+                    with batch_lock:
+                        batch_state['timed_out_or_exited'] = True
 
                 except concurrent.futures.TimeoutError:
-                    unfinished_keys = [futures[f] for f in futures if not f.done()]
+                    with batch_lock:
+                        batch_state['timed_out_or_exited'] = True
+                    unfinished_keys = [futures[f][1] for f in futures if not f.done()]
                     logger.error(f"❌ [ENGINE_TIMEOUT] _check_strategies TIMEOUT: {len(unfinished_keys)} (of {len(futures)}) futures unfinished. Suspects: {unfinished_keys[:10]}...")
-                    for f in futures: 
-                        if not f.done(): f.cancel()
+                    for f, (c_norm, k, tok) in futures.items():
+                        if f.done():
+                            self._commit_and_release_single_stock_result(
+                                c_norm, k, tok, f,
+                                df_view=df,
+                                signal_batch=signal_batch,
+                                status_batch=status_batch,
+                                is_late_callback=False,
+                            )
                 except Exception as e_outer:
+                    with batch_lock:
+                        batch_state['timed_out_or_exited'] = True
                     logger.error(f"❌ [ENGINE_COLLECT] Collection loop error: {e_outer}")
+                    for f, (c_norm, k, tok) in futures.items():
+                        if f.done():
+                            self._commit_and_release_single_stock_result(
+                                c_norm, k, tok, f,
+                                df_view=df,
+                                signal_batch=signal_batch,
+                                status_batch=status_batch,
+                                is_late_callback=False,
+                            )
 
             # 5.5 全市场龙头异动先锋漏斗（纯内存，零网络/磁盘 IO，避免监控池外新晋龙头漏网）
             if resample == 'd':
@@ -2891,10 +3378,16 @@ class StockLiveStrategy:
             if cost_loop_ms > 1000:
                 logger.warning(f"🚀 [OPTIMIZED] loop_total_execution cost={cost_loop_ms/1000:.2f} s for {len(valid_keys)} stocks (submitted={submitted_count})")
 
-            if signal_batch:
-                self.db_queue.put((self.trading_logger.log_signal_batch, (signal_batch,), {}))
-            if status_batch:
-                self.db_queue.put((self.trading_logger.log_status_batch, (status_batch,), {}))
+            if signal_batch or status_batch:
+                t_logger = getattr(self, 'trading_logger', None)
+                log_sig_fn = getattr(t_logger, 'log_signal_batch', None) if (signal_batch and t_logger is not None) else None
+                log_stat_fn = getattr(t_logger, 'log_status_batch', None) if (status_batch and t_logger is not None) else None
+                with self._lock:
+                    if not getattr(self, '_is_stopping', False) and getattr(self, 'db_queue', None) is not None:
+                        if signal_batch and log_sig_fn is not None:
+                            self.db_queue.put((log_sig_fn, (signal_batch,), {}))
+                        if status_batch and log_stat_fn is not None:
+                            self.db_queue.put((log_stat_fn, (status_batch,), {}))
 
         except Exception as e:
             logger.error(f"🚨 [ENGINE_CRITICAL] _check_strategies failed: {e}")
@@ -2904,7 +3397,7 @@ class StockLiveStrategy:
                 if resample in self._is_checking_resamples:
                     self._is_checking_resamples.remove(resample)
                 pending_manual = getattr(self, '_pending_manual_scans', {}).pop(resample, None)
-            if pending_manual is not None:
+            if pending_manual is not None and not getattr(self, '_is_stopping', False):
                 try:
                     self.process_data(pending_manual[0], concept_top5=pending_manual[1],
                                       resample=resample, manual_scan=True)
@@ -4456,7 +4949,11 @@ class StockLiveStrategy:
                 'last_alert': data.get('last_alert', 0),
                 'db_sync_note': res.get('db_sync_note') # 保持状态机可能已注入的 note
             })
-            
+
+        res['data_counter_updates'] = {
+            k: data[k] for k in ('below_nclose_count', 'below_nclose_start', 'below_last_close_count', 'below_last_close_start')
+            if k in data
+        }
         return res
 
 
@@ -4754,11 +5251,13 @@ class StockLiveStrategy:
         if key:
             pure_code = key.split('_')[0]
             stock_resample = self._monitored_stocks[key].get('resample', 'd')
+            saved_create_price = self._monitored_stocks[key].get('create_price', 0)
             
             # 1. 从内存移除
             with self._lock:
                 if key in self._monitored_stocks:
                     del self._monitored_stocks[key]
+                self._clear_pending_manual_for_key_locked(key)
             logger.info(f"Removed monitor {key} from memory")
             
             # 2. 从数据库物理删除
@@ -4782,8 +5281,8 @@ class StockLiveStrategy:
                                 except Exception:
                                     pass
                             
-                            if current_price <= 0 and 'create_price' in self._monitored_stocks[key]:
-                                current_price = self._monitored_stocks[key]['create_price']
+                            if current_price <= 0 and saved_create_price:
+                                current_price = saved_create_price
                             
                             # 这里我们不真正卖出，而是标记为 CLOSED (或者引入新的状态 MANUAL_REMOVED)
                             # 为了打断循环，我们调用 update_trade_status (需要 logger 支持，或者直接 close)
@@ -4838,6 +5337,7 @@ class StockLiveStrategy:
             for k in resolved_keys:
                 if k in self._monitored_stocks:
                     del self._monitored_stocks[k]
+                self._clear_pending_manual_for_key_locked(k)
 
         # 2. 数据库批量物理删除
         if getattr(self, 'trading_logger', None) is not None and items_to_db:
@@ -4963,7 +5463,10 @@ class StockLiveStrategy:
 
                 if not rules:
                     # 如果没规则了，整个监控项物理删除
-                    del self._monitored_stocks[key]
+                    with self._lock:
+                        if key in self._monitored_stocks:
+                            del self._monitored_stocks[key]
+                        self._clear_pending_manual_for_key_locked(key)
                     if hasattr(self, 'trading_logger'):
                         self.trading_logger.remove_voice_alert_config(pure_code, stock_resample)
                     if hasattr(self, '_voice'):
@@ -5930,6 +6433,7 @@ class StockLiveStrategy:
                                 
                     for k_code in stale_keys:
                         del self._monitored_stocks[k_code]
+                        self._clear_pending_manual_for_key_locked(k_code)
                         logger.info(f"🔄 [SelfHealing] 淘汰未成功盈利的走弱标的: {k_code} (盈亏 <= 0 且今日走弱)")
 
                 # 2. 全量遍历新标的入池 (保证首次挖掘加入价与时间不可篡改)
@@ -6017,6 +6521,7 @@ class StockLiveStrategy:
                             "create_price": init_price, # 永久锁定历史首次挖掘加入价格
                             "tags": tag,
                             "grade": str(row.get('grade', '')),
+                            "_monitor_gen": self._next_monitor_gen(),
                             "snapshot": {
                                 "score": float(row.get('score', 0)),
                                 "reason": str(row.get('reason', '')),
@@ -6210,8 +6715,11 @@ class StockLiveStrategy:
                 to_remove.append(code)
             
             if to_remove:
-                for key in to_remove:
-                    del self._monitored_stocks[key]
+                with self._lock:
+                    for key in to_remove:
+                        if key in self._monitored_stocks:
+                            del self._monitored_stocks[key]
+                        self._clear_pending_manual_for_key_locked(key)
                 self._save_monitors()
                 logger.info(f"Auto Loop Cleanup: Removed {len(to_remove)} losing/stale stocks (cut losers): {to_remove}")
             else:

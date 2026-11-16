@@ -436,6 +436,15 @@ def cleanup_temp_dir_old_dir(base_dir: str, temp_name: str = "Temp") -> None:
 # Nuitka explicitly embeds this package-qualified module; keep application imports as JSONData.tdx_hdf5_api.
 _HDF_GLOBAL_LOCK = threading.RLock()
 _HDF_PROCESS_LOCK_COUNTS = {}
+_HDF_PRUNE_CHECK_STATE = {}  # {norm_file: {table_name: state_dict}}, protected by _HDF_GLOBAL_LOCK
+
+
+def _file_stat_version(path):
+    try:
+        stat = os.stat(path)
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+    except (OSError, TypeError, ValueError):
+        return None
 
 def read_hdf_safe(path, key):
     """Read one HDF key through the shared store and its process/file locks."""
@@ -2208,6 +2217,9 @@ def repack_hdf_db(fname, complib='blosc'):
         
         old_size = os.path.getsize(temp_file if os.path.exists(temp_file) else fname_path) # 逻辑简化
         new_size = os.path.getsize(fname_path)
+        norm_file = os.path.normcase(os.path.abspath(fname_path))
+        with _HDF_GLOBAL_LOCK:
+            _HDF_PRUNE_CHECK_STATE.pop(norm_file, None)
         log.info(f"✅ [HDF-REPACK] Success: {fname} physical size optimized.")
         return True
         
@@ -2379,9 +2391,14 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
     if not rewrite:
         if df is not None and not df.empty and table is not None:
             tmpdf = pd.DataFrame()
+            probe_path = _sina_history_path(fname) if 'sina_MultiIndex_data' in fname else cct.get_ramdisk_path(fname)
+            probe_norm = os.path.normcase(os.path.abspath(probe_path))
+            probe_mode = 'a'
             try:
-                probe_mode = ('r' if 'sina_MultiIndex_data' in fname and
-                              os.path.exists(_sina_history_path(fname)) else 'a')
+                with _HDF_GLOBAL_LOCK:
+                    has_prune_state = probe_norm in _HDF_PRUNE_CHECK_STATE
+                probe_mode = ('r' if (('sina_MultiIndex_data' in fname or (MultiIndex and has_prune_state)) and
+                              os.path.exists(probe_path)) else 'a')
                 with SafeHDFStore(fname, mode=probe_mode) as store:
                     if store is not None:
                         log.debug(f"fname: {(fname)} keys:{store.keys()}")
@@ -2406,6 +2423,9 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                             if tmpdf.empty and not MultiIndex: # 非 MultiIndex 表为空才报损坏
                                 log.info(f"{table} : table is corrupted or empty, will rebuild")
             except Exception as e:
+                if probe_mode == 'r' and 'sina_MultiIndex_data' not in fname:
+                    with _HDF_GLOBAL_LOCK:
+                        _HDF_PRUNE_CHECK_STATE.pop(probe_norm, None)
                 log.error(f"Failed to open store {fname} for reading existing data: {e}. Skipping load.")
                 # 不再在此处暴力删除文件，由后续写入逻辑控制
 
@@ -2535,8 +2555,15 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
         temp_fname = fname + ".tmp." + str(os.getpid()) + "." + str(threading.get_ident())
         temp_fname = cct.get_ramdisk_path(temp_fname)
         fname_path = cct.get_ramdisk_path(fname)
+        norm_file = os.path.normcase(os.path.abspath(fname_path))
 
         truncated_triggered = False
+        prune_check_verified_no_cut = False
+        schema_rebuilt = False
+        use_write_mode = False
+        pre_write_version = None
+        fsize_mb = 0.0
+        skipped_prune_state = None
         write_base_version = None
         committed_version = None
         
@@ -2553,27 +2580,49 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
         try:
             os.makedirs(os.path.dirname(os.path.abspath(fname_path)), exist_ok=True)
             # 🛡️ 跨进程安全持锁：从准备写入到原子替换完成，全程排他保护，避免并发写冲突与 copy/replace 句柄竞争
-            lock_mode = 'r' if 'sina_MultiIndex_data' in fname and os.path.exists(fname_path) else 'a'
+            with _HDF_GLOBAL_LOCK:
+                has_prune_state = norm_file in _HDF_PRUNE_CHECK_STATE
+            lock_mode = 'r' if (('sina_MultiIndex_data' in fname or (MultiIndex and has_prune_state)) and os.path.exists(fname_path)) else 'a'
             lock_holder = SafeHDFStore(fname, mode=lock_mode)
             lock_holder.close(release_lock=False)  # 释放底层句柄，排他锁牢固持有！
             if 'sina_MultiIndex_data' in fname:
                 write_base_version = _sina_history_version(fname_path)
 
             with _HDF_GLOBAL_LOCK:
+                pre_write_version = _file_stat_version(fname_path)
                 # 2. [OPTIMIZE] 内存侧预裁切逻辑：判断是否需要进行体积管理
                 needs_prune = False
                 if sizelimit is not None and MultiIndex and os.path.exists(fname_path):
-                    fsize_mb = os.path.getsize(fname_path) / (1024 * 1024)
-                    if fsize_mb > sizelimit * 1.1:
-                        needs_prune = True
+                    fsize_mb = (pre_write_version[1] / (1024 * 1024)) if pre_write_version is not None else (os.path.getsize(fname_path) / (1024 * 1024))
+                    if fsize_mb > sizelimit * 1.1 and not rewrite:
+                        file_states = _HDF_PRUNE_CHECK_STATE.get(norm_file)
+                        state = file_states.get(table) if file_states else None
+                        can_skip_prune = (
+                            state is not None
+                            and pre_write_version is not None
+                            and state.get("expected_version") == pre_write_version
+                            and state.get("checked_sizelimit") == sizelimit
+                            and state.get("writes_since_check", 0) < 10
+                            and (state.get("rows_added_since_check", 0) + len(df)) < 30000
+                            and (time.monotonic() - state.get("checked_at_monotonic", 0.0)) < 300.0
+                            and fsize_mb <= state.get("checked_size_mb", 0.0) * 1.10
+                        )
+                        if can_skip_prune:
+                            needs_prune = False
+                            skipped_prune_state = state
+                        else:
+                            if file_states is not None:
+                                file_states.pop(table, None)
+                                if not file_states:
+                                    _HDF_PRUNE_CHECK_STATE.pop(norm_file, None)
+                            needs_prune = True
 
                 # --- 模式 A: 智能重构 (内存合并 + 内存裁切 -> 一次写盘) ---
                 if needs_prune:
-                    log.warning(f"⚡ [HDF-TRUNCATE] Memory-side pruning triggered for {fname} (Size: {os.path.getsize(fname_path)/1024/1024:.1f}MB)")
+                    log.warning(f"⚡ [HDF-TRUNCATE] Memory-side pruning triggered for {fname} (Size: {fsize_mb:.1f}MB)")
                     try:
                         # Do not close_all(): it can invalidate HDFStore handles owned by
                         # other threads. The global HDF lock serializes their actual I/O.
-                        gc.collect()
 
                         # 使用 read_hdf 直接读取，减少句柄持有时间
                         hist_df = pd.read_hdf(fname_path, key=table)
@@ -2647,6 +2696,7 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
 
                             else:
                                 needs_prune = False
+                                prune_check_verified_no_cut = True
 
                         else:
                             needs_prune = False
@@ -2654,6 +2704,8 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                     except Exception as pe:
                         log.error(f"❌ [HDF-TRUNCATE] Memory-side prune failed (0xc0000374 risk mitigated): {pe}. Falling back to normal append.")
                         needs_prune = False
+                        prune_check_verified_no_cut = False
+                        _HDF_PRUNE_CHECK_STATE.pop(norm_file, None)
                         if os.path.exists(temp_fname):
                             try: os.remove(temp_fname)
                             except: pass
@@ -2686,6 +2738,7 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                     except ValueError as ve:
                         if "cannot match existing table structure" in str(ve):
                             cache_requires_reload = True
+                            schema_rebuilt = True
                             # [AUTO-FIX] ⚡ schema 不匹配自愈：
                             # 1. 读取原文件全量历史数据
                             # 2. 与新数据 concat + 去重
@@ -2755,9 +2808,62 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                         time.sleep(wait_time)
                 
                 if not success:
+                    with _HDF_GLOBAL_LOCK:
+                        _HDF_PRUNE_CHECK_STATE.pop(norm_file, None)
                     # 关键：如果替换失败，报错并退出，但不删除 temp_fname，防止数据彻底丢失
                     log.critical(f"❌ [DATA-LOSS-ABORT] Failed to replace {fname_path}. Data preserved in {temp_fname}")
                     return False
+
+                with _HDF_GLOBAL_LOCK:
+                    post_version = _file_stat_version(fname_path)
+                    post_size_mb = (post_version[1] / (1024 * 1024)) if post_version else fsize_mb
+                    file_states = _HDF_PRUNE_CHECK_STATE.get(norm_file)
+                    if file_states:
+                        for sib_key in list(file_states.keys()):
+                            if sib_key == table:
+                                continue
+                            sib_state = file_states[sib_key]
+                            if (
+                                post_version is not None
+                                and pre_write_version is not None
+                                and sib_state.get("expected_version") == pre_write_version
+                            ):
+                                sib_state["expected_version"] = post_version
+                            else:
+                                file_states.pop(sib_key, None)
+
+                    if truncated_triggered or rewrite or schema_rebuilt or use_write_mode:
+                        if file_states is not None:
+                            file_states.pop(table, None)
+                    elif prune_check_verified_no_cut:
+                        if post_version is not None:
+                            _HDF_PRUNE_CHECK_STATE.setdefault(norm_file, {})[table] = {
+                                "expected_version": post_version,
+                                "checked_size_mb": post_size_mb,
+                                "checked_sizelimit": sizelimit,
+                                "writes_since_check": 0,
+                                "rows_added_since_check": 0,
+                                "checked_at_monotonic": time.monotonic(),
+                            }
+                        elif file_states is not None:
+                            file_states.pop(table, None)
+                    elif skipped_prune_state is not None:
+                        if (
+                            post_version is not None
+                            and file_states is not None
+                            and file_states.get(table) is skipped_prune_state
+                        ):
+                            skipped_prune_state["expected_version"] = post_version
+                            skipped_prune_state["writes_since_check"] = skipped_prune_state.get("writes_since_check", 0) + 1
+                            skipped_prune_state["rows_added_since_check"] = skipped_prune_state.get("rows_added_since_check", 0) + len(df)
+                        elif file_states is not None:
+                            file_states.pop(table, None)
+                    else:
+                        if file_states is not None:
+                            file_states.pop(table, None)
+
+                    if norm_file in _HDF_PRUNE_CHECK_STATE and not _HDF_PRUNE_CHECK_STATE[norm_file]:
+                        _HDF_PRUNE_CHECK_STATE.pop(norm_file, None)
 
             # 空间整理逻辑
             if truncated_triggered:
@@ -2765,6 +2871,8 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                 if not is_work_time or fsize_final > sizelimit * 1.2:
                     log.warning(f"[HDF-REPACK] Physical repack for {fname} (Size: {fsize_final:.1f}MB)")
                     repack_hdf_db(fname, complib=complib)
+                    with _HDF_GLOBAL_LOCK:
+                        _HDF_PRUNE_CHECK_STATE.pop(norm_file, None)
                 else:
                     log.warning(f"⚡ [HDF-REPACK] Skipped during work time.")
 
