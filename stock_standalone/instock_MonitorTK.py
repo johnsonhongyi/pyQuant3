@@ -7763,19 +7763,33 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     
                     # 2. 独立调度：概念列表统计与详情更新
                     if ui_df is not None and not ui_df.empty:
-                        self._put_deduped_task(
-                            "lf_category",
-                            lambda d=ui_df: self.update_category_result(d),
-                        )
+                        def _do_cat_update(d=ui_df):
+                            _cat_start = time.perf_counter()
+                            try:
+                                self.update_category_result(d)
+                            finally:
+                                self._record_latency_sample(
+                                    "ui_category_summary",
+                                    (time.perf_counter() - _cat_start) * 1000.0,
+                                )
+
+                        self._put_deduped_task("lf_category", _do_cat_update)
                         if (hasattr(self, '_concept_detail_win')
                                 and self._concept_detail_win is not None
                                 and self._concept_detail_win.winfo_exists()):
-                            def _do_concept_detail_update(d=ui_df):
+                            def _do_cat_detail_update(d=ui_df):
                                 if (hasattr(self, '_concept_detail_win')
                                         and self._concept_detail_win is not None
                                         and self._concept_detail_win.winfo_exists()):
-                                    self._concept_detail_win.update_data(d)
-                            self._put_deduped_task("lf_concept_detail", _do_concept_detail_update)
+                                    _detail_start = time.perf_counter()
+                                    try:
+                                        self._concept_detail_win.update_data(d)
+                                    finally:
+                                        self._record_latency_sample(
+                                            "ui_concept_detail_update",
+                                            (time.perf_counter() - _detail_start) * 1000.0,
+                                        )
+                            self._put_deduped_task("lf_concept_detail", _do_cat_detail_update)
 
                     self._last_low_freq_ts = lt_now
 
@@ -10987,24 +11001,29 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                     has_forced_sub = True
 
                                 if has_forced_sub or is_forced:
-                                    pickle_full_start = time.perf_counter()
-                                    with timed_ctx("daily_full_IPC_pickle", warn_ms=5000):
-                                        full_pkg = {
-                                            'type': 'UPDATE_DF_ALL',
-                                            'data': df_daily,
-                                            'ver': sync_version_daily,
-                                            'source_version': version,
-                                            'sync_session': self._sync_session,
-                                            'resample': 'd',
-                                            'sector_data': sector_data_snap,
+                                    if msg_type_daily == 'UPDATE_DF_ALL' and payload_daily_to_send is df_daily:
+                                        payload_daily_full = payload_daily
+                                        header_daily_full = header_daily
+                                        self._record_latency_sample("ipc_serialize:daily_full_reused", 0.0)
+                                    else:
+                                        pickle_full_start = time.perf_counter()
+                                        with timed_ctx("daily_full_IPC_pickle", warn_ms=5000):
+                                            full_pkg = {
+                                                'type': 'UPDATE_DF_ALL',
+                                                'data': df_daily,
+                                                'ver': sync_version_daily,
+                                                'source_version': version,
+                                                'sync_session': self._sync_session,
+                                                'resample': 'd',
+                                                'sector_data': sector_data_snap,
                         'next_day_watch': getattr(self, '_next_day_watch_manifest', None)
-                                        }
-                                        payload_daily_full = pickle.dumps(('UPDATE_DF_DATA', full_pkg), protocol=pickle.HIGHEST_PROTOCOL)
-                                        header_daily_full = struct.pack("!I", len(payload_daily_full))
-                                    self._record_latency_sample(
-                                        "ipc_serialize:daily_full",
-                                        (time.perf_counter() - pickle_full_start) * 1000.0,
-                                    )
+                                            }
+                                            payload_daily_full = pickle.dumps(('UPDATE_DF_DATA', full_pkg), protocol=pickle.HIGHEST_PROTOCOL)
+                                            header_daily_full = struct.pack("!I", len(payload_daily_full))
+                                        self._record_latency_sample(
+                                            "ipc_serialize:daily_full",
+                                            (time.perf_counter() - pickle_full_start) * 1000.0,
+                                        )
 
                                 # 2️⃣ socket 分发到 26668 (可视化) 以及常态订阅中心
                                 send_success_any = bool(sent and has_display_update)
@@ -11052,6 +11071,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                             is_forced_port = True
 
                                         should_send = False
+                                        sync_reason = None
                                         if is_forced_port:
                                             last_full_try = getattr(self, f'_last_full_try_{port}', 0.0)
                                             is_blocked = getattr(self, f'_force_sync_blocked_{port}', False)
@@ -11060,23 +11080,29 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                             # 🛡️ 强制同步：未被 blocked 且首刷(last_full_try == 0.0)立即放行，失败后按递增延迟重试(5s->10s->20s->30s)
                                             if not is_blocked and (last_full_try == 0.0 or now_ipc - last_full_try >= forced_delay):
                                                 should_send = True
+                                                sync_reason = 'forced_port'
                                         elif msg_type_daily == 'UPDATE_DF_ALL':
                                             # 🛡️【全量回退高优先通行】：若当前帧触发了全量回退 (非空变空等)，
                                             # 仅在交易时段向常态订阅者发送；盘后仅响应端口级显式全量请求。
                                             should_send = is_work_time
+                                            if should_send:
+                                                sync_reason = 'daily_full_fallback'
                                         elif is_work_time:
                                             if is_port_active:
                                                 if now_ipc - last_try >= dynamic_interval:
                                                     if has_daily_update or is_forced:
                                                         should_send = True
+                                                        sync_reason = 'active_interval'
                                             else:
                                                 # 🚀 未激活新订阅端：首刷立即放行(last_try == 0.0)；失败后按失败次数递增延迟(5s->10s->20s->40s->60s)，彻底避免卡死
                                                 port_fails = int(sub_info.get("fail_count", 0)) if sub_info else 0
                                                 port_delay = min(60.0 if is_work_time else 120.0, 5.0 * (2 ** min(port_fails, 4)))
                                                 if last_try == 0.0 or (now_ipc - last_try >= port_delay):
                                                     should_send = True
+                                                    sync_reason = 'inactive_probe'
 
                                         if should_send:
+                                            setattr(self, f'_last_sync_reason_{port}', sync_reason)
                                             ports_to_send.append((port, sub_info, is_forced_port))
                                         elif has_daily_update and is_work_time and not is_forced_port:
                                             # 差分或全量只要未物理发送，下一次必须先重建该端口的全量基线。
@@ -11088,6 +11114,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 # ⚡ [IPC 动态临时端口] 单次拉取
                                 temp_dynamic_ports = list(getattr(self, '_temp_dynamic_ports', set()))
                                 for t_port in temp_dynamic_ports:
+                                    setattr(self, f'_last_sync_reason_{t_port}', 'temp_dynamic')
                                     ports_to_send.append((t_port, None, True))
 
                                 if ports_to_send:
@@ -11108,6 +11135,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                                 if payload_daily_full is not None:
                                                     send_h = header_daily_full
                                                     send_p = payload_daily_full
+                                                elif msg_type_daily == 'UPDATE_DF_ALL' and payload_daily_to_send is df_daily:
+                                                    send_h = header_daily
+                                                    send_p = payload_daily
                                                 else:
                                                     # 🛡️ 极端兜底：现场打包日线全量快照，确保客户端 100% 具备全量底座
                                                     full_pkg = {
@@ -11201,9 +11231,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                                         log_debug=False,
                                                     ).record_elapsed(port_send_ms)
                                                 if send_ok:
+                                                    sync_reason_logged = getattr(self, f'_last_sync_reason_{port}', 'unknown')
                                                     logger.warning(
                                                         f"[IPC发送] 服务={service_name} Port={port} 已发送 {sent_msg_type} "
-                                                        f"(rows={len(df_daily)}, payload_bytes={len(send_p)}, "
+                                                        f"(reason={sync_reason_logged}, rows={len(df_daily)}, payload_bytes={len(send_p)}, "
                                                         f"wire_bytes={len(send_p) + len(send_h) + 4}, ver={version}, "
                                                         f"connect_send_ms={port_send_ms:.1f})"
                                                     )

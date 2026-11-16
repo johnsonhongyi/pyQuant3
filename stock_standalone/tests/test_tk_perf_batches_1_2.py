@@ -1346,3 +1346,442 @@ def test_batch3_refresh_tree_stage_timings_and_bidding_panel_staged_init(tmp_pat
             pass
         panel.close()
         app.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# 7. Batch 4: Snapshot Read-Lock Isolation, Unchanged-Digest Skip & Worker Errors
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "missing_digests,stale_slot",
+    [
+        (("checkpoint_digest", "ui_digest"), None),
+        (("checkpoint_digest",), "checkpoint"),
+        (("ui_digest",), "ui"),
+    ],
+)
+def test_batch4_legacy_manifest_rewrites_once_before_unchanged(tmp_path, missing_digests, stale_slot):
+    import gzip
+    import hashlib
+    from ats import snapshot_codec as codec
+
+    data = {"current_trade_date": "2026-11-16", "last_valid_ts": 1763270000.0}
+    digest = hashlib.blake2b(codec.marshal.dumps(data, 4), digest_size=16).hexdigest()
+    assert codec.commit_snapshot(data, str(tmp_path), True, digest)["success"]
+    manifest_path = tmp_path / "hot_pool_2026-11-16.json"
+    legacy = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for key in (*missing_digests, "checkpoint_bytes", "ui_bytes"):
+        legacy.pop(key, None)
+    manifest_path.write_text(json.dumps(legacy), encoding="utf-8")
+    if stale_slot is not None:
+        slot_path = tmp_path / legacy[stale_slot]
+        stale_data = json.loads(gzip.decompress(slot_path.read_bytes()))
+        stale_data["snapshot_revision"] = "different-generation"
+        slot_path.write_bytes(gzip.compress(json.dumps(stale_data).encode("utf-8"), mtime=0))
+
+    migrated = codec.commit_snapshot(data, str(tmp_path), True, digest)
+    assert migrated["success"] and not migrated.get("unchanged")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest = json.loads(manifest_bytes)
+    assert manifest["snapshot_revision"] != legacy["snapshot_revision"]
+    signatures = {}
+    for key, ui_only in (("checkpoint", False), ("ui", True)):
+        slot_path = tmp_path / manifest[key]
+        raw = slot_path.read_bytes()
+        assert manifest[key + "_digest"] == hashlib.blake2b(raw, digest_size=16).hexdigest()
+        assert manifest[key + "_bytes"] == len(raw)
+        restored = json.loads(codec.read_snapshot(manifest_bytes, str(tmp_path), ui_only))
+        assert restored["snapshot_revision"] == manifest["snapshot_revision"]
+        assert restored["last_valid_ts"] == data["last_valid_ts"]
+        signatures[key] = (slot_path.stat().st_mtime_ns, raw)
+
+    unchanged = codec.commit_snapshot(data, str(tmp_path), True, digest)
+    assert unchanged["success"] and unchanged["unchanged"]
+    assert unchanged["revision"] == migrated["revision"]
+    assert manifest_path.read_bytes() == manifest_bytes
+    for key, signature in signatures.items():
+        slot_path = tmp_path / manifest[key]
+        assert (slot_path.stat().st_mtime_ns, slot_path.read_bytes()) == signature
+
+
+def test_batch4_snapshot_read_lock_unchanged_digest_skip_and_worker_error_classification(tmp_path, monkeypatch):
+    from ats import snapshot_codec as codec
+    from ats.fusion import hot_pool as hp
+
+    state = hp.HotPoolState()
+    state.notifications_enabled = False
+    state.current_trade_date = "2026-11-16"
+    state.last_valid_ts = 1763270000.0
+    state.seats["000001"] = hp.StockSeatState(
+        code="000001", trade_date="2026-11-16", seat="TREND_WATCH", price=10.5
+    )
+    state.observation_history = {
+        "000001": [{"first_ts": 1.0, "last_ts": 1.0, "supported_buckets": [1]}]
+    }
+
+    # 1a. SnapshotLock.read_lock() must NOT increment epoch
+    epoch_before = state._state_lock.epoch
+    with state._state_lock.read_lock():
+        assert state._state_lock.epoch == epoch_before
+    assert state._state_lock.epoch == epoch_before
+
+    # 1b. Calling create_ui_snapshot() during freeze_state() must NOT cause a false retry
+    orig_snapshot_dict = state._snapshot_dict
+    ui_snap_calls = []
+
+    def snapshot_with_ui_read():
+        if not ui_snap_calls:
+            ui_snap_calls.append(True)
+            ui_snap = state.create_ui_snapshot()
+            assert ui_snap.seats["000001"].price == 10.5
+        return orig_snapshot_dict()
+
+    monkeypatch.setattr(state, "_snapshot_dict", snapshot_with_ui_read)
+    frozen_ok, kind_ok, metrics_ok = codec.freeze_state(state)
+    assert metrics_ok["retries"] == 0
+    assert codec.thaw(frozen_ok, kind_ok)["last_valid_ts"] == state.last_valid_ts
+
+    # 1c. A real mutating `with state._state_lock:` DOES increment epoch and trigger a retry
+    mut_calls = []
+
+    def snapshot_with_real_mutation():
+        if not mut_calls:
+            mut_calls.append(True)
+            with state._state_lock:
+                state.last_valid_ts += 1.0
+        return orig_snapshot_dict()
+
+    monkeypatch.setattr(state, "_snapshot_dict", snapshot_with_real_mutation)
+    frozen_retry, kind_retry, metrics_retry = codec.freeze_state(state)
+    assert metrics_retry["retries"] == 1
+    assert codec.thaw(frozen_retry, kind_retry)["last_valid_ts"] == state.last_valid_ts
+    monkeypatch.setattr(state, "_snapshot_dict", orig_snapshot_dict)
+
+    # 2. save_hot_pool_state unchanged-digest IPC skip & re-commit triggers
+    monkeypatch.setattr(hp, "_LAST_COMMITTED_SNAPSHOT_SIG", {})
+    ipc_calls = []
+    real_request = codec.client.request
+
+    def spy_request(frozen, kind, directory, is_test, timeout=30, force_rewrite=False):
+        ipc_calls.append((directory, is_test, force_rewrite))
+        return real_request(frozen, kind, directory, is_test, timeout=timeout, force_rewrite=force_rewrite)
+
+    monkeypatch.setattr(codec.client, "request", spy_request)
+
+    assert hp.save_hot_pool_state(state, str(tmp_path)) is True
+    assert len(ipc_calls) == 1
+    assert not state._snapshot_metrics.get("skipped_worker_ipc")
+
+    # Identical second call skips worker IPC
+    assert hp.save_hot_pool_state(state, str(tmp_path)) is True
+    assert len(ipc_calls) == 1
+    assert state._snapshot_metrics.get("skipped_worker_ipc") is True
+
+    # Mutating nested observation_history triggers re-commit
+    with state._state_lock:
+        state.observation_history["000001"][0]["last_ts"] = 2.0
+    assert hp.save_hot_pool_state(state, str(tmp_path)) is True
+    assert len(ipc_calls) == 2
+    assert not state._snapshot_metrics.get("skipped_worker_ipc")
+
+    # Identical call skips again
+    assert hp.save_hot_pool_state(state, str(tmp_path)) is True
+    assert len(ipc_calls) == 2
+    assert state._snapshot_metrics.get("skipped_worker_ipc") is True
+
+    # Modifying on-disk manifest invalidates cached signature and forces re-commit
+    manifest_path = tmp_path / f"hot_pool_{state.current_trade_date}.json"
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["content_digest"] = "tampered_digest"
+    manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+
+    assert hp.save_hot_pool_state(state, str(tmp_path)) is True
+    assert len(ipc_calls) == 3
+    assert not state._snapshot_metrics.get("skipped_worker_ipc")
+
+    # 2b. Corrupting checkpoint or ui .json.gz file (while manifest content_digest is unchanged)
+    # MUST NOT return unchanged=True or cache the corrupt file signature; must physically rewrite valid gzip!
+    for target_key in ("checkpoint", "ui"):
+        cur_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        gz_path = tmp_path / cur_manifest[target_key]
+        gz_path.write_bytes(b"corrupted-not-a-valid-gzip-stream")
+        prev_ipc_cnt = len(ipc_calls)
+        assert hp.save_hot_pool_state(state, str(tmp_path)) is True
+        assert len(ipc_calls) == prev_ipc_cnt + 1
+        assert not state._snapshot_metrics.get("unchanged")
+        assert not state._snapshot_metrics.get("skipped_worker_ipc")
+        # Both full checkpoint and UI projection must load cleanly without BadGzipFile
+        restored_full = hp.load_hot_pool_state(state.current_trade_date, str(tmp_path))
+        restored_ui = hp.load_hot_pool_ui_state(state.current_trade_date, str(tmp_path))
+        assert restored_full is not None and restored_full.seats["000001"].price == 10.5
+        assert restored_ui is not None and restored_ui.seats["000001"].price == 10.5
+        # Next identical save skips IPC and files remain valid
+        assert hp.save_hot_pool_state(state, str(tmp_path)) is True
+        assert state._snapshot_metrics.get("skipped_worker_ipc") is True
+        assert hp.load_hot_pool_state(state.current_trade_date, str(tmp_path)) is not None
+        assert hp.load_hot_pool_ui_state(state.current_trade_date, str(tmp_path)) is not None
+
+    # 2c. worker_main must release thawed state before going idle (zero retention across requests)
+    import io
+    import struct
+    import weakref
+
+    class _TrackableDict(dict):
+        pass
+
+    weak_states = []
+    retained_at_idle = []
+    prev_alive_on_next_thaw = []
+    orig_thaw = codec.thaw
+    orig_commit = codec.commit_snapshot
+
+    def tracking_thaw(frozen_bytes, codec_name):
+        prev_alive_on_next_thaw.append(any(ref() is not None for ref in weak_states))
+        d = _TrackableDict(orig_thaw(frozen_bytes, codec_name))
+        weak_states.append(weakref.ref(d))
+        return d
+
+    def tracking_commit(data_obj, directory, is_test_flag, content_digest=None, force_rewrite=False):
+        return dict(success=True, revision="r1", error_category="none", pipe_synced=True)
+
+    frozen_req, codec_req, _ = codec.freeze_state(state)
+    hdr_bytes = json.dumps(
+        dict(length=len(frozen_req), codec=codec_req, directory=str(tmp_path), is_test=True)
+    ).encode("utf-8")
+    one_frame = struct.pack("!I", len(hdr_bytes)) + hdr_bytes + frozen_req
+
+    class _StepInputStream:
+        def __init__(self, frames):
+            self._bufs = [io.BytesIO(f) for f in frames] + [io.BytesIO(struct.pack("!I", 0))]
+            self._idx = 0
+
+        def read(self, n):
+            if self._idx > 0 and self._bufs[self._idx].tell() == 0 and len(retained_at_idle) < self._idx:
+                retained_at_idle.append(weak_states[-1]() is not None)
+            data_chunk = self._bufs[self._idx].read(n)
+            if self._bufs[self._idx].tell() == len(self._bufs[self._idx].getvalue()):
+                self._idx += 1
+            return data_chunk
+
+    with monkeypatch.context() as m_ctx:
+        m_ctx.setattr(codec, "thaw", tracking_thaw)
+        m_ctx.setattr(codec, "commit_snapshot", tracking_commit)
+        m_ctx.setattr(codec.sys, "stdin", SimpleNamespace(buffer=_StepInputStream([one_frame, one_frame])))
+        m_ctx.setattr(codec.sys, "stdout", SimpleNamespace(buffer=io.BytesIO()))
+        assert codec.worker_main() == 0
+
+    assert retained_at_idle == [False, False]
+    assert prev_alive_on_next_thaw == [False, False]
+
+    # 3. CodecClient / commit_snapshot business_reject classification & worker survival
+    base_data = state._snapshot_dict()
+    newer_data = dict(base_data, last_valid_ts=state.last_valid_ts + 100.0)
+    older_data = dict(base_data, last_valid_ts=state.last_valid_ts - 10.0)
+    newest_data = dict(base_data, last_valid_ts=state.last_valid_ts + 200.0)
+
+    local_client = codec.CodecClient()
+    try:
+        frozen_newer, kind_newer = codec.marshal.dumps(newer_data, 4), "marshal"
+        resp_newer = local_client.request(frozen_newer, kind_newer, str(tmp_path), True)
+        assert resp_newer["success"] is True
+        assert local_client.process is not None
+        assert local_client.process.poll() is None
+        worker_pid = local_client.process.pid
+
+        # Direct commit_snapshot check
+        direct_reject = codec.commit_snapshot(older_data, str(tmp_path), True)
+        assert direct_reject["success"] is False
+        assert direct_reject["error"] == "newer checkpoint already committed"
+        assert direct_reject["error_category"] == "business_reject"
+        assert direct_reject["pipe_synced"] is True
+
+        # Subprocess CodecClient check: business_reject keeps pipe synced and worker alive
+        frozen_older, kind_older = codec.marshal.dumps(older_data, 4), "marshal"
+        resp_reject = local_client.request(frozen_older, kind_older, str(tmp_path), True)
+        assert resp_reject["success"] is False
+        assert resp_reject["error"] == "newer checkpoint already committed"
+        assert resp_reject["error_category"] == "business_reject"
+        assert resp_reject["pipe_synced"] is True
+        assert local_client.process.poll() is None
+        assert local_client.process.pid == worker_pid
+
+        # Subsequent valid commit still reuses the exact same live worker PID
+        frozen_newest, kind_newest = codec.marshal.dumps(newest_data, 4), "marshal"
+        resp_newest = local_client.request(frozen_newest, kind_newest, str(tmp_path), True)
+        assert resp_newest["success"] is True
+        assert local_client.process.poll() is None
+        assert local_client.process.pid == worker_pid
+    finally:
+        local_client.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Batch 2: IPC Full-Payload Reuse & Per-Port Sync Reason Tracking
+# ---------------------------------------------------------------------------
+
+def test_batch2_ipc_full_payload_reuse_and_port_sync_reasons():
+    import pickle as real_pickle
+    import socket as real_socket
+    import struct as real_struct
+    import uuid as real_uuid
+    from tk_frame_fingerprint import (
+        content_requires_send,
+        has_sync_consumer,
+        is_new_trade_snapshot,
+        needs_full_for_null_or_rows,
+        recover_blocked_sync_ports,
+    )
+
+    df_daily = _make_sample_df(("600000", "000001"))
+
+    def _run_one_send_df_cycle(*, force_port_26670: bool):
+        pickle_calls = []
+        sent_frames = []
+        samples = []
+
+        class SpyPickle:
+            HIGHEST_PROTOCOL = real_pickle.HIGHEST_PROTOCOL
+            PickleError = real_pickle.PickleError
+
+            @staticmethod
+            def dumps(obj, protocol=None):
+                pickle_calls.append(obj)
+                return real_pickle.dumps(obj, protocol=protocol)
+
+        class FakeSocket:
+            def __init__(self, *_a, **_kw):
+                self._addr = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def settimeout(self, _t):
+                pass
+
+            def connect(self, addr):
+                self._addr = addr
+
+            def sendall(self, data):
+                sent_frames.append((self._addr, data))
+
+        fake_socket_mod = SimpleNamespace(
+            AF_INET=real_socket.AF_INET,
+            SOCK_STREAM=real_socket.SOCK_STREAM,
+            timeout=real_socket.timeout,
+            socket=lambda *a, **kw: FakeSocket(*a, **kw),
+        )
+
+        owner = SimpleNamespace(
+            _send_sync_lock=threading.Lock(),
+            _df_sync_running=True,
+            _send_df_wake_event=threading.Event(),
+            _ipc_sync_state_lock=threading.RLock(),
+            _vis_enabled_cache=False,
+            _cold_start=True,
+            _force_full_sync_pending=True,
+            _last_forced_sync_time=0.0,
+            _stream_subscribers={
+                26670: {
+                    "name": "ATS_Terminal",
+                    "active": True,
+                    "subscribed": True,
+                    "last_try": 0.0,
+                    "is_static": True,
+                    "fail_count": 0,
+                }
+            },
+            _force_sync_26670=force_port_26670,
+            _force_sync_blocked_26670=False,
+            _temp_dynamic_ports=set(),
+            global_values=SimpleNamespace(getkey=lambda _k: "d"),
+            df_all=df_daily,
+            market_bus=SimpleNamespace(
+                get_latest_dual=lambda since_version=-1: (
+                    1,
+                    df_daily,
+                    df_daily,
+                    time.time(),
+                    df_daily,
+                    df_daily,
+                )
+            ),
+            viz_conn=None,
+            qt_process=None,
+            realtime_service=None,
+            racing_detector=None,
+            sync_version=0,
+            sync_version_daily=0,
+            _send_linkage_quotes_to_ats=lambda: False,
+            _record_latency_sample=lambda stage, ms: samples.append((stage, ms)),
+        )
+
+        def _stop_after_cycle(**_kw):
+            owner._df_sync_running = False
+
+        fake_cct = SimpleNamespace(
+            get_work_time=lambda: True,
+            get_today=lambda: "2026-11-16",
+            get_trade_date_status=lambda: True,
+            duration_sleep_time=300.0,
+            print_timing_summary_filter=_stop_after_cycle,
+        )
+
+        class FakeTimedCtx:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def record_elapsed(self, _ms):
+                pass
+
+        send_df = _extract_method(
+            "instock_MonitorTK.py",
+            "StockMonitorApp",
+            "send_df",
+            datetime=datetime.datetime,
+            pickle=SpyPickle,
+            struct=real_struct,
+            socket=fake_socket_mod,
+            uuid=real_uuid,
+            cct=fake_cct,
+            timed_ctx=FakeTimedCtx,
+            send_content_fingerprint=lambda _df: b"fp_daily_v1",
+            is_new_trade_snapshot=is_new_trade_snapshot,
+            needs_full_for_null_or_rows=needs_full_for_null_or_rows,
+            content_requires_send=content_requires_send,
+            has_sync_consumer=has_sync_consumer,
+            recover_blocked_sync_ports=recover_blocked_sync_ports,
+        )
+
+        send_df(owner)
+        return owner, pickle_calls, sent_frames, samples
+
+    # Case 1: Port 26670 explicitly forced (`forced_port`) + is_forced=True
+    owner1, pickles1, frames1, samples1 = _run_one_send_df_cycle(force_port_26670=True)
+    assert len(pickles1) == 1
+    assert ("ipc_serialize:daily_full_reused", 0.0) in samples1
+    assert "ipc_serialize:daily_full" not in [s for s, _ in samples1]
+    assert owner1._last_sync_reason_26670 == "forced_port"
+    assert len(frames1) == 1
+    assert frames1[0][0] == ("127.0.0.1", 26670)
+    wire = frames1[0][1]
+    assert wire[:4] == b"DATA"
+    cmd, pkg = real_pickle.loads(wire[8:])
+    assert cmd == "UPDATE_DF_DATA"
+    assert pkg["type"] == "UPDATE_DF_ALL"
+    assert pkg["resample"] == "d"
+
+    # Case 2: Port 26670 not individually forced, daily full fallback (`daily_full_fallback`) + is_forced=True
+    owner2, pickles2, frames2, samples2 = _run_one_send_df_cycle(force_port_26670=False)
+    assert len(pickles2) == 1
+    assert ("ipc_serialize:daily_full_reused", 0.0) in samples2
+    assert owner2._last_sync_reason_26670 == "daily_full_fallback"
+    assert len(frames2) == 1

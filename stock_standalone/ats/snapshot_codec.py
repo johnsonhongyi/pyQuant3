@@ -1,5 +1,6 @@
 """Versioned snapshots: short owner locks, isolated encoding, atomic recovery manifests."""
 import atexit
+import contextlib
 import gzip
 import hashlib
 import json
@@ -42,6 +43,14 @@ class SnapshotLock:
 
     def __exit__(self, *args):
         self.release()
+
+    @contextlib.contextmanager
+    def read_lock(self):
+        self._lock.acquire()
+        try:
+            yield self
+        finally:
+            self._lock.release()
 
 
 def freeze_state(state):
@@ -115,13 +124,15 @@ def _gzip_temp(data, directory):
     fd, path = tempfile.mkstemp(prefix=".hot-pool-", suffix=".tmp", dir=directory)
     try:
         size = 0
+        file_hasher = hashlib.blake2b(digest_size=16)
         with os.fdopen(fd, "wb") as raw:
-            with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1, mtime=0) as stream:
-                for block in _json_blocks(data):
-                    size += stream.write(block)
+            with _HashingWriter(raw, file_hasher) as hashed_raw:
+                with gzip.GzipFile(fileobj=hashed_raw, mode="wb", compresslevel=1, mtime=0) as stream:
+                    for block in _json_blocks(data):
+                        size += stream.write(block)
             raw.flush()
             os.fsync(raw.fileno())
-        return path, size
+        return path, size, file_hasher.hexdigest()
     except BaseException:
         try:
             os.close(fd)
@@ -132,7 +143,53 @@ def _gzip_temp(data, directory):
         raise
 
 
-def commit_snapshot(data, directory, is_test, content_digest=None):
+class _HashingWriter:
+    def __init__(self, raw, hasher):
+        self.raw = raw
+        self.hasher = hasher
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def write(self, data):
+        self.hasher.update(data)
+        return self.raw.write(data)
+
+    def flush(self):
+        return self.raw.flush()
+
+
+def _slot_files_intact(directory, previous):
+    # Legacy slots need a one-time rewrite to bind their bytes to this manifest.
+    if not previous.get("checkpoint_digest") or not previous.get("ui_digest"):
+        return False
+    for key, dig_key, size_key in (
+        ("checkpoint", "checkpoint_digest", "checkpoint_bytes"),
+        ("ui", "ui_digest", "ui_bytes"),
+    ):
+        fname = previous.get(key, "")
+        if not isinstance(fname, str) or not fname or os.path.basename(fname) != fname:
+            return False
+        fpath = os.path.join(directory, fname)
+        if not os.path.isfile(fpath):
+            return False
+        try:
+            with open(fpath, "rb") as f:
+                raw_bytes = f.read()
+            exp_size = previous.get(size_key)
+            if exp_size is not None and len(raw_bytes) != int(exp_size):
+                return False
+            if hashlib.blake2b(raw_bytes, digest_size=16).hexdigest() != previous[dig_key]:
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite=False):
     from ats.persistence_lock import directory_write_lock, replace_with_retry
     day = data.get("current_trade_date")
     if not day or len(day) != 10 or any(c not in "0123456789-" for c in day):
@@ -142,18 +199,27 @@ def commit_snapshot(data, directory, is_test, content_digest=None):
     data = dict(data, environment="test" if is_test else "production", schema_version=3,
                 snapshot_revision=revision)
     manifest_path = os.path.join(directory, "hot_pool_" + day + ".json")
-    if content_digest and os.path.exists(manifest_path):
-        with open(manifest_path, "r", encoding="utf-8") as stream:
-            previous = json.load(stream)
-        if (previous.get("content_digest") == content_digest
+    if content_digest and not force_rewrite and os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as stream:
+                previous = json.load(stream)
+        except Exception:
+            previous = {}
+        if (isinstance(previous, dict)
+                and previous.get("content_digest") == content_digest
                 and previous.get("environment") == data["environment"]
-                and all(os.path.isfile(os.path.join(directory, previous.get(key, "")))
-                        for key in ("checkpoint", "ui"))):
-            return dict(success=True, unchanged=True)
+                and _slot_files_intact(directory, previous)):
+            return dict(
+                success=True,
+                unchanged=True,
+                revision=previous.get("snapshot_revision") or revision,
+                error_category="none",
+                pipe_synced=True,
+            )
     checkpoint_temp = ui_temp = manifest_temp = None
     try:
-        checkpoint_temp, full_bytes = _gzip_temp(data, directory)
-        ui_temp, ui_bytes = _gzip_temp(ui_projection(data), directory)
+        checkpoint_temp, full_bytes, cp_digest = _gzip_temp(data, directory)
+        ui_temp, ui_bytes, ui_digest = _gzip_temp(ui_projection(data), directory)
         # Encoding/fsync of large objects happens before cross-process exclusion.
         with directory_write_lock(directory):
             previous = {}
@@ -161,17 +227,36 @@ def commit_snapshot(data, directory, is_test, content_digest=None):
                 with open(manifest_path, "r", encoding="utf-8") as stream:
                     previous = json.load(stream)
                 if float(previous.get("last_valid_ts") or 0) > float(data.get("last_valid_ts") or 0):
-                    return dict(success=False, error="newer checkpoint already committed")
+                    return dict(
+                        success=False,
+                        error="newer checkpoint already committed",
+                        error_category="business_reject",
+                        revision=previous.get("snapshot_revision") or revision,
+                        pipe_synced=True,
+                    )
             slot = 1 - int(previous.get("slot", 1))
             base = "hot_pool_" + day
             checkpoint = base + ".checkpoint." + str(slot) + ".json.gz"
             projection = base + ".ui." + str(slot) + ".json.gz"
-            replace_with_retry(checkpoint_temp, os.path.join(directory, checkpoint))
+            cp_final = os.path.join(directory, checkpoint)
+            ui_final = os.path.join(directory, projection)
+            replace_with_retry(checkpoint_temp, cp_final)
             checkpoint_temp = None
-            replace_with_retry(ui_temp, os.path.join(directory, projection))
+            replace_with_retry(ui_temp, ui_final)
             ui_temp = None
+            cp_size = os.path.getsize(cp_final)
+            ui_size = os.path.getsize(ui_final)
             manifest = {key: data[key] for key in ("current_trade_date", "last_valid_ts", "environment", "schema_version", "snapshot_revision")}
-            manifest.update(slot=slot, checkpoint=checkpoint, ui=projection, content_digest=content_digest)
+            manifest.update(
+                slot=slot,
+                checkpoint=checkpoint,
+                ui=projection,
+                content_digest=content_digest,
+                checkpoint_bytes=cp_size,
+                ui_bytes=ui_size,
+                checkpoint_digest=cp_digest,
+                ui_digest=ui_digest,
+            )
             fd, manifest_temp = tempfile.mkstemp(prefix=".hot-pool-manifest-", dir=directory)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(manifest, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -180,8 +265,9 @@ def commit_snapshot(data, directory, is_test, content_digest=None):
             replace_with_retry(manifest_temp, manifest_path)
             manifest_temp = None
         return dict(success=True, full_json_bytes=full_bytes, ui_json_bytes=ui_bytes,
-                    checkpoint_bytes=os.path.getsize(os.path.join(directory, checkpoint)),
-                    ui_bytes=os.path.getsize(os.path.join(directory, projection)), revision=revision)
+                    checkpoint_bytes=cp_size,
+                    ui_bytes=ui_size, revision=revision,
+                    error_category="none", pipe_synced=True)
     finally:
         for temporary in (checkpoint_temp, ui_temp, manifest_temp):
             if temporary and os.path.exists(temporary):
@@ -236,10 +322,33 @@ def worker_main():
         except EOFError:
             return 0
         try:
+            thaw_start = time.perf_counter()
             digest = hashlib.blake2b(frozen, digest_size=16).hexdigest()
-            result = commit_snapshot(thaw(frozen, header["codec"]), header["directory"], header["is_test"], digest)
+            thawed = thaw(frozen, header["codec"])
+            thaw_ms = (time.perf_counter() - thaw_start) * 1000.0
+            encode_start = time.perf_counter()
+            try:
+                if header.get("force_rewrite"):
+                    result = commit_snapshot(thawed, header["directory"], header["is_test"], digest, force_rewrite=True)
+                else:
+                    result = commit_snapshot(thawed, header["directory"], header["is_test"], digest)
+            finally:
+                thawed = None
+                del thawed
+            encode_fsync_ms = (time.perf_counter() - encode_start) * 1000.0
+            result.setdefault("pipe_synced", True)
+            result.setdefault("worker_pid", os.getpid())
+            result.setdefault("thaw_ms", round(thaw_ms, 3))
+            result.setdefault("encode_fsync_ms", round(encode_fsync_ms, 3))
         except Exception as exc:
-            result = dict(success=False, error=type(exc).__name__ + ": " + str(exc))
+            err_cat = "validation_error" if isinstance(exc, ValueError) else "encode_error"
+            result = dict(
+                success=False,
+                error=type(exc).__name__ + ": " + str(exc),
+                error_category=err_cat,
+                pipe_synced=True,
+                worker_pid=os.getpid(),
+            )
         finally:
             del frozen  # Do not retain the previous market frame while waiting for the next one.
         encoded = json.dumps(result).encode("utf-8")
@@ -252,7 +361,7 @@ class CodecClient:
         self.lock = threading.Lock()
         self.process = None
 
-    def request(self, frozen, codec, directory, is_test, timeout=30):
+    def request(self, frozen, codec, directory, is_test, timeout=30, force_rewrite=False):
         with self.lock:
             if self.process is None or self.process.poll() is not None:
                 frozen_runtime = bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
@@ -263,10 +372,16 @@ class CodecClient:
                                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             process = self.process
+            owner_pid = os.getpid()
+            worker_pid = process.pid
+            pipe_start = time.perf_counter()
             done, response = threading.Event(), {}
             def exchange():
                 try:
-                    header = json.dumps(dict(length=len(frozen), codec=codec, directory=directory, is_test=is_test)).encode("utf-8")
+                    header_dict = dict(length=len(frozen), codec=codec, directory=directory, is_test=is_test)
+                    if force_rewrite:
+                        header_dict["force_rewrite"] = True
+                    header = json.dumps(header_dict).encode("utf-8")
                     process.stdin.write(struct.pack("!I", len(header)) + header)
                     process.stdin.write(frozen)
                     process.stdin.flush()
@@ -280,8 +395,21 @@ class CodecClient:
             if not done.wait(timeout):
                 process.kill()
                 done.wait(2)
-                response.update(success=False, error="snapshot codec timed out")
-            if not response.get("success") and (not done.is_set() or "revision" not in response):
+                response.update(success=False, error="snapshot codec timed out",
+                                error_category="timeout", pipe_synced=False)
+            response.setdefault("owner_pid", owner_pid)
+            response.setdefault("worker_pid", worker_pid)
+            response.setdefault("pipe_ms", round((time.perf_counter() - pipe_start) * 1000.0, 3))
+            exit_code = process.poll()
+            response["exit_code"] = exit_code
+            if not response.get("success"):
+                if exit_code is not None and response.get("error_category") != "timeout":
+                    response.setdefault("error_category", "worker_crash")
+                elif not response.get("pipe_synced", False) and "revision" not in response:
+                    response.setdefault("error_category", "pipe_desync")
+            if (not done.is_set()
+                    or exit_code is not None
+                    or (not response.get("pipe_synced", False) and "revision" not in response)):
                 # A partial pipe frame must never be consumed by the next request.
                 if process.poll() is None:
                     process.kill()

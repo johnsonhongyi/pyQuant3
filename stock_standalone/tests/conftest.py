@@ -1,4 +1,5 @@
 import os
+import shutil
 
 import pytest
 
@@ -46,3 +47,15 @@ def hot_pool_holdout_cache():
     if not cache or day not in DayReplay(cache=cache).days():
         pytest.fail(f"留出缓存缺少 {day} 的有效数据")
     return cache, day
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """测试全部通过后自动清理本次 basetemp 下的 test_* 与 .lock 临时文件；失败时保留现场。"""
+    if exitstatus != 0:
+        return
+    factory = getattr(session.config, "_tmp_path_factory", None)
+    if factory is None:
+        return
+    basetemp = getattr(factory, "_basetemp", None)
+    if basetemp is not None and os.path.isdir(str(basetemp)):
+        shutil.rmtree(str(basetemp), ignore_errors=True)

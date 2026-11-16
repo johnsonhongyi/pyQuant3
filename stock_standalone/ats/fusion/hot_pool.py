@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import logging
 import math
@@ -2030,51 +2031,52 @@ class HotPoolState:
     # -----------------------------------------------------------------
     # 序列化与反序列化
     # -----------------------------------------------------------------
-    @_state_locked
     def create_ui_snapshot(self) -> 'HotPoolState':
         """
         🚀 [PERF-P0] 为 UI 渲染创建极速轻量快照（微秒级、零深拷贝浪费）。
         仅浅解耦拷贝 UI 看板与梯度热榜必需的席位、候选池、板块脉冲与事件日志。
         彻底消除每秒对全市场 5581 股票历史 Tick 窗口的核弹级 deepcopy！
         """
-        snap = HotPoolState.__new__(HotPoolState)
-        snap._state_lock = SnapshotLock()
-        snap._ui_file_signature = getattr(self, "_ui_file_signature", None)
-        snap.config = self.config
-        snap.sector_engine = SectorPulseEngine(config=self.config)
-        snap.sector_engine.pulses = dict(self.sector_engine.pulses)
-        snap.sector_engine._price_windows = {}
+        lock_ctx = self._state_lock.read_lock() if hasattr(self._state_lock, "read_lock") else self._state_lock
+        with lock_ctx:
+            snap = HotPoolState.__new__(HotPoolState)
+            snap._state_lock = SnapshotLock()
+            snap._ui_file_signature = getattr(self, "_ui_file_signature", None)
+            snap.config = self.config
+            snap.sector_engine = SectorPulseEngine(config=self.config)
+            snap.sector_engine.pulses = dict(self.sector_engine.pulses)
+            snap.sector_engine._price_windows = {}
 
-        snap.current_trade_date = self.current_trade_date
-        snap.last_valid_ts = self.last_valid_ts
-        snap.intraday_activated_count = self.intraday_activated_count
-        snap._intraday_activated_codes = set(self._intraday_activated_codes)
-        snap.budget_delayed_queue = list(self.budget_delayed_queue)
-        snap.budget_delayed_count = self.budget_delayed_count
+            snap.current_trade_date = self.current_trade_date
+            snap.last_valid_ts = self.last_valid_ts
+            snap.intraday_activated_count = self.intraday_activated_count
+            snap._intraday_activated_codes = set(self._intraday_activated_codes)
+            snap.budget_delayed_queue = list(self.budget_delayed_queue)
+            snap.budget_delayed_count = self.budget_delayed_count
 
-        snap.candidates = dict(self.candidates)
-        snap.seats = dict(self.seats)
-        snap.evicted_history = dict(self.evicted_history)
-        snap.events_log = list(self.events_log[-300:]) if self.events_log else []
-        snap.alerts_log = list(self.alerts_log[-300:]) if self.alerts_log else []
-        snap._emitted_alert_keys = set(self._emitted_alert_keys)
-        snap.prime_leader_by_sector = dict(self.prime_leader_by_sector)
+            snap.candidates = dict(self.candidates)
+            snap.seats = dict(self.seats)
+            snap.evicted_history = dict(self.evicted_history)
+            snap.events_log = list(self.events_log[-300:]) if self.events_log else []
+            snap.alerts_log = list(self.alerts_log[-300:]) if self.alerts_log else []
+            snap._emitted_alert_keys = set(self._emitted_alert_keys)
+            snap.prime_leader_by_sector = dict(self.prime_leader_by_sector)
 
-        snap.market_evidence = dict(self.market_evidence)
-        snap.frame_diagnostics = dict(self.frame_diagnostics)
-        snap.observation_history = dict(self.observation_history)
-        snap.history_diagnostics = dict(self.history_diagnostics)
-        snap.quote_volume_windows = {}
-        snap.local_turnover_state = {}
-        snap.quote_volume_references = {}
-        snap.premarket_seed_completed = self.premarket_seed_completed
-        snap._recovery_warmup_until = getattr(self, "_recovery_warmup_until", 0.0)
-        snap._recovery_needs_warmup = getattr(self, "_recovery_needs_warmup", False)
-        snap.notifications_enabled = getattr(self, "notifications_enabled", True)
-        snap.alert_callback = getattr(self, "alert_callback", None)
-        snap.budget_delay_ms = getattr(self, "budget_delay_ms", 0.0)
-        snap._frame_alerts = None
-        return snap
+            snap.market_evidence = dict(self.market_evidence)
+            snap.frame_diagnostics = dict(self.frame_diagnostics)
+            snap.observation_history = dict(self.observation_history)
+            snap.history_diagnostics = dict(self.history_diagnostics)
+            snap.quote_volume_windows = {}
+            snap.local_turnover_state = {}
+            snap.quote_volume_references = {}
+            snap.premarket_seed_completed = self.premarket_seed_completed
+            snap._recovery_warmup_until = getattr(self, "_recovery_warmup_until", 0.0)
+            snap._recovery_needs_warmup = getattr(self, "_recovery_needs_warmup", False)
+            snap.notifications_enabled = getattr(self, "notifications_enabled", True)
+            snap.alert_callback = getattr(self, "alert_callback", None)
+            snap.budget_delay_ms = getattr(self, "budget_delay_ms", 0.0)
+            snap._frame_alerts = None
+            return snap
 
     @_state_locked
     def to_dict(self) -> Dict[str, Any]:
@@ -2209,6 +2211,76 @@ _IO_CACHE_LOCK = threading.RLock()
 _LAST_WRITTEN_META: Dict[str, Tuple[float, int, int]] = {}  # final_path -> (last_valid_ts, mtime_ns, size)
 _LOADED_HOT_POOL_CACHE = {}  # identity -> (file signature, immutable JSON bytes, UI projection)
 _LAST_WRITTEN_DIGEST = {}
+_LAST_COMMITTED_SNAPSHOT_SIG = {}  # (norm_target_dir, day, is_test) -> (content_digest, manifest_sig, cp_sig, ui_sig, revision)
+
+
+def _stat_sig(path: str) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _capture_committed_manifest_sig(
+    target_dir: str,
+    day: str,
+    content_digest: str,
+    fallback_revision: Optional[str] = None,
+) -> Optional[Tuple[str, Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int], Optional[str]]]:
+    manifest_path = os.path.join(target_dir, f"hot_pool_{day}.json")
+    manifest_sig = _stat_sig(manifest_path)
+    if manifest_sig is None:
+        return None
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except Exception:
+        return None
+    cp_name = manifest.get("checkpoint")
+    ui_name = manifest.get("ui")
+    if not isinstance(cp_name, str) or not isinstance(ui_name, str):
+        return None
+    if os.path.basename(cp_name) != cp_name or os.path.basename(ui_name) != ui_name:
+        return None
+    cp_sig = _stat_sig(os.path.join(target_dir, cp_name))
+    ui_sig = _stat_sig(os.path.join(target_dir, ui_name))
+    if cp_sig is None or ui_sig is None:
+        return None
+    revision = manifest.get("snapshot_revision") or fallback_revision
+    return (content_digest, manifest_sig, cp_sig, ui_sig, revision)
+
+
+def _verify_committed_manifest_files(target_dir: str, day: str, expected_tuple) -> bool:
+    try:
+        expected_digest, expected_manifest_sig, expected_cp_sig, expected_ui_sig, expected_rev = expected_tuple
+    except (TypeError, ValueError):
+        return False
+    if not (expected_manifest_sig and expected_cp_sig and expected_ui_sig):
+        return False
+    manifest_path = os.path.join(target_dir, f"hot_pool_{day}.json")
+    if _stat_sig(manifest_path) != expected_manifest_sig:
+        return False
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    except Exception:
+        return False
+    if expected_rev and manifest.get("snapshot_revision") != expected_rev:
+        return False
+    if manifest.get("content_digest") is not None and manifest.get("content_digest") != expected_digest:
+        return False
+    cp_name = manifest.get("checkpoint")
+    ui_name = manifest.get("ui")
+    if not isinstance(cp_name, str) or not isinstance(ui_name, str):
+        return False
+    if os.path.basename(cp_name) != cp_name or os.path.basename(ui_name) != ui_name:
+        return False
+    if _stat_sig(os.path.join(target_dir, cp_name)) != expected_cp_sig:
+        return False
+    if _stat_sig(os.path.join(target_dir, ui_name)) != expected_ui_sig:
+        return False
+    return True
 
 
 def _extract_last_valid_ts_fast(path: str) -> float:
@@ -2265,10 +2337,53 @@ def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None):
     os.makedirs(target_dir, exist_ok=True)
     frozen, codec, metrics = freeze_state(state)
     state._snapshot_metrics = metrics
-    result = client.request(frozen, codec, target_dir, _is_running_pytest())
+    content_digest = hashlib.blake2b(frozen, digest_size=16).hexdigest()
+    day = state.current_trade_date or time.strftime("%Y-%m-%d")
+    is_test = _is_running_pytest()
+    norm_dir = os.path.normcase(os.path.abspath(target_dir))
+    cache_key = (norm_dir, day, is_test)
+    force_rewrite = False
+    with _IO_CACHE_LOCK:
+        prev_committed = _LAST_COMMITTED_SNAPSHOT_SIG.get(cache_key)
+        if prev_committed is not None and prev_committed[0] == content_digest:
+            if _verify_committed_manifest_files(target_dir, day, prev_committed):
+                state._snapshot_metrics = dict(
+                    metrics,
+                    success=True,
+                    unchanged=True,
+                    skipped_worker_ipc=True,
+                    content_digest=content_digest,
+                    revision=prev_committed[4],
+                    error_category="none",
+                )
+                return True
+            _LAST_COMMITTED_SNAPSHOT_SIG.pop(cache_key, None)
+            force_rewrite = True
+        elif prev_committed is not None:
+            if not _verify_committed_manifest_files(target_dir, day, prev_committed):
+                _LAST_COMMITTED_SNAPSHOT_SIG.pop(cache_key, None)
+                force_rewrite = True
+    if force_rewrite:
+        try:
+            result = client.request(frozen, codec, target_dir, is_test, force_rewrite=True)
+        except TypeError:
+            result = client.request(frozen, codec, target_dir, is_test)
+    else:
+        result = client.request(frozen, codec, target_dir, is_test)
     state._snapshot_metrics.update(result)
-    if not result.get("success"):
-        logger.warning("[HotPool] 检查点未提交: %s", result.get("error", "unknown"))
+    if result.get("success") and not (force_rewrite and result.get("unchanged")):
+        sig = _capture_committed_manifest_sig(target_dir, day, content_digest, result.get("revision"))
+        with _IO_CACHE_LOCK:
+            if sig is not None and _verify_committed_manifest_files(target_dir, day, sig):
+                _LAST_COMMITTED_SNAPSHOT_SIG[cache_key] = sig
+            else:
+                _LAST_COMMITTED_SNAPSHOT_SIG.pop(cache_key, None)
+    else:
+        with _IO_CACHE_LOCK:
+            _LAST_COMMITTED_SNAPSHOT_SIG.pop(cache_key, None)
+        if not result.get("success"):
+            logger.warning("[HotPool] 检查点未提交: %s", result.get("error", "unknown"))
+            return False
     return bool(result.get("success"))
 
 
