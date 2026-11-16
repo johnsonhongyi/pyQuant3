@@ -262,6 +262,21 @@ class ATSWindowManager:
                     if d and not _safe_isdeleted(d) and (d.isVisible() or getattr(d, "is_hidden_state", False)):
                         windows[f"distribution_detail_dialog_{idx}"] = d
 
+            # 2.8 分时阶梯策略独立盯盘窗口
+            ladder_win = getattr(mw, "ladder_monitor_win", None)
+            if ladder_win and not _safe_isdeleted(ladder_win) and ladder_win.isVisible():
+                windows["ladder_monitor_win"] = ladder_win
+
+            # 2.9 IPC 诊断中心
+            ipc_win = getattr(mw, "_ipc_tester_win", None)
+            if ipc_win and not _safe_isdeleted(ipc_win) and ipc_win.isVisible():
+                windows["ipc_tester_dialog"] = ipc_win
+
+            # 2.10 收益曲线独立弹窗
+            eq_win = getattr(mw, "_equity_pop_dialog", None)
+            if eq_win and not _safe_isdeleted(eq_win) and eq_win.isVisible():
+                windows["equity_pop_dialog"] = eq_win
+
         # 3. 模块级单例独立窗口
         # 3.1 全球外盘看板
         try:
@@ -300,6 +315,15 @@ class ATSWindowManager:
         except Exception:
             pass
 
+        # 3.5 次日异动候选池独立窗口
+        try:
+            from ats.ui import next_day_watch_dialog as ndwd
+            nd_inst = getattr(ndwd.NextDayAnomalyWatchDialog, "_instance", None) if hasattr(ndwd, "NextDayAnomalyWatchDialog") else None
+            if nd_inst and not _safe_isdeleted(nd_inst) and nd_inst.isVisible():
+                windows["next_day_watch_dialog"] = nd_inst
+        except Exception:
+            pass
+
         # 4. 全局扫描 topLevelWidgets，查漏补缺任意其他未注册的可见顶层独立窗口
         try:
             for w in QApplication.topLevelWidgets():
@@ -314,6 +338,9 @@ class ATSWindowManager:
 
                 obj_name = w.objectName()
                 cls_name = w.__class__.__name__
+                # 排除瞬态气泡通知窗口，避免污染持久化快照
+                if cls_name in ("InAppToastWidget",):
+                    continue
                 if not obj_name:
                     obj_name = cls_name
                 key = f"qt_win_{obj_name}_{id(w)}"
@@ -400,6 +427,7 @@ class ATSWindowManager:
                     "height": gh,
                     "is_maximized": bool(win.isMaximized()) if hasattr(win, "isMaximized") and callable(win.isMaximized) else False,
                     "is_open": True,
+                    "class_name": win.__class__.__name__,
                     "screen_idx": scr_idx,
                     "screen_name": scr_name,
                     "rel_x": rel_x,
@@ -427,6 +455,10 @@ class ATSWindowManager:
                 sec_name = getattr(win, "sector_name", None)
                 if isinstance(sec_name, str):
                     pos_item["sector_name"] = sec_name
+
+                b_idx = getattr(win, "bucket_idx", None)
+                if isinstance(b_idx, int):
+                    pos_item["bucket_idx"] = b_idx
 
                 windows_pos[win_name] = pos_item
             except Exception as ex:
@@ -577,38 +609,26 @@ class ATSWindowManager:
         彻底解决多屏幕 (3 屏、2 屏、1 屏) 切换时的乱位与覆盖问题，智能多屏映射消除重叠并置顶唤醒。
         返回: (成功恢复窗口数, 成功恢复窗口名称列表)
         """
-        slot = max(1, min(3, int(slot)))
-        cur_sc = self.get_current_screen_count()
-        req_sc = source_screen_count if (source_screen_count is not None and source_screen_count > 0) else cur_sc
-
-        data = {}
-        if os.path.exists(self._config_file):
-            try:
-                with open(self._config_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception as e:
-                logger.error(f"[restore_snapshot] 读取配置文件失败: {e}")
-                return 0, []
-
+    def _extract_snapshot_from_data(self, data: Dict[str, Any], slot: int,
+                                    req_sc: int, cur_sc: int) -> Tuple[Optional[Dict[str, Any]], int]:
+        """按屏幕组优先级提取快照（支持跨组与历史旧键回退）"""
+        if not isinstance(data, dict):
+            return None, req_sc
         snapshot = None
-        # 1. 优先从目标屏幕组提取 (例如 ats_screen_group_3)
         group_key = f"ats_screen_group_{req_sc}"
         if group_key in data and isinstance(data[group_key], dict):
             snapshot = data[group_key].get(f"snapshot_{slot}")
 
-        # 2. 如果未指定组或该组该槽位为空，尝试从当前物理屏幕组提取
         if not snapshot and req_sc != cur_sc:
             cur_group = data.get(f"ats_screen_group_{cur_sc}", {})
             if isinstance(cur_group, dict):
                 snapshot = cur_group.get(f"snapshot_{slot}")
 
-        # 3. 兼容回退：通用旧槽位键
         if not snapshot:
             snapshot = data.get(f"ats_manual_snapshot_{slot}")
         if not snapshot:
             snapshot = data.get(f"manual_snapshot_{slot}")
 
-        # 4. 终极兼容：若还是未找到且未限制组，扫描任意已存该槽位的屏幕组
         if not snapshot:
             for sc_cand in (3, 2, 1, 4):
                 cand_group = data.get(f"ats_screen_group_{sc_cand}", {})
@@ -616,6 +636,250 @@ class ATSWindowManager:
                     snapshot = cand_group[f"snapshot_{slot}"]
                     req_sc = sc_cand
                     break
+        return snapshot, req_sc
+
+    @staticmethod
+    def _match_existing_qt_win(win_name: str, pos: Dict[str, Any],
+                               current_windows: Dict[str, Any]) -> Optional[Any]:
+        """兼容历史 qt_win_<ClassName>_<id> 动态键，尝试匹配当前已打开的同类窗口"""
+        cls_name = pos.get("class_name", "")
+        if not cls_name and win_name.startswith("qt_win_"):
+            parts = win_name[len("qt_win_"):].rsplit("_", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                cls_name = parts[0]
+        if not cls_name:
+            return None
+        for cur_k, cur_w in current_windows.items():
+            if cur_k.startswith(f"qt_win_{cls_name}_") or cur_w.__class__.__name__ == cls_name:
+                return cur_w
+        return None
+
+    @staticmethod
+    def _resolve_dist_bucket_idx(pos: Dict[str, Any], dist_chart: Any,
+                                 config_data: Optional[Dict[str, Any]] = None,
+                                 assigned_buckets: Optional[set] = None) -> int:
+        """为涨跌分布个股明细窗口解析唯一不冲突的 bucket_idx（兼容未存储 bucket_idx 的历史快照）"""
+        explicit_idx = pos.get("bucket_idx")
+        if isinstance(explicit_idx, int):
+            return explicit_idx
+
+        used_idxs = set(assigned_buckets) if assigned_buckets is not None else set()
+        if assigned_buckets is None:
+            for d in getattr(dist_chart, "_active_dialogs", []) or []:
+                if d is not None and not _safe_isdeleted(d):
+                    b = getattr(d, "bucket_idx", None)
+                    if isinstance(b, int):
+                        used_idxs.add(b)
+
+        candidates = [999, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+        if isinstance(config_data, dict):
+            px = int(pos.get("x", 0))
+            py = int(pos.get("y", 0))
+            pw = int(pos.get("width", 0))
+            ph = int(pos.get("height", 0))
+            best_idx = None
+            best_score = None
+            for idx in candidates:
+                if idx in used_idxs:
+                    continue
+                cfg = config_data.get(f"distribution_details_dialog_{idx}")
+                if not isinstance(cfg, dict):
+                    continue
+                cw = int(cfg.get("width", 0))
+                ch = int(cfg.get("height", 0))
+                cx = int(cfg.get("x", 0))
+                cy = int(cfg.get("y", 0))
+                # 宽高与 Y 坐标在跨分辨率/主屏宽度变化下最稳定，给予更高匹配权重
+                score = abs(cw - pw) * 10 + abs(ch - ph) * 10 + abs(cy - py) * 4 + abs(cx - px)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_idx = idx
+            if best_idx is not None and best_score is not None and best_score <= 3000:
+                return best_idx
+
+        for idx in candidates:
+            if idx not in used_idxs:
+                return idx
+        return 999
+
+    def _open_missing_window(self, win_name: str, pos: Dict[str, Any], mw: Any,
+                             config_data: Optional[Dict[str, Any]] = None,
+                             assigned_buckets: Optional[set] = None) -> Optional[Any]:
+        """当快照中保存的监控/看板/详情窗口当前未打开时，自动唤醒并返回其窗口实例"""
+        if mw is None:
+            return None
+
+        cls_name = str(pos.get("class_name", "") or "")
+        if not cls_name and win_name.startswith("qt_win_"):
+            parts = win_name[len("qt_win_"):].rsplit("_", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                cls_name = parts[0]
+
+        cold_start_flag = bool(pos.get("is_hidden_state", False))
+
+        try:
+            # 1. 龙头中枢监控
+            if win_name == "dragon_leader_monitor_dialog" or cls_name == "DragonLeaderMonitorDialog":
+                if hasattr(mw, "open_dragon_monitor"):
+                    mw.open_dragon_monitor(cold_start=cold_start_flag)
+                    return getattr(mw, "dragon_monitor_dialog", None)
+
+            # 2. 每日涨停与天梯看板
+            elif win_name == "daily_limit_up_dialog" or cls_name == "DailyLimitUpDialog":
+                if hasattr(mw, "open_daily_limit_up_analyzer"):
+                    mw.open_daily_limit_up_analyzer(cold_start=cold_start_flag)
+                    return getattr(mw, "daily_limit_up_dialog", None)
+
+            # 3. Top 3 强势板块龙头突击跟单榜
+            elif win_name == "hot_sector_leaderboard_dialog" or cls_name == "HotSectorLeaderboardDialog":
+                if hasattr(mw, "open_hot_sector_leaderboard"):
+                    mw.open_hot_sector_leaderboard(cold_start=cold_start_flag)
+                    return getattr(mw, "hot_sector_dialog", None)
+
+            # 4. 板块轮动深挖工作台
+            elif win_name == "sector_rotation_miner_dialog" or cls_name == "SectorRotationMinerDialog":
+                if hasattr(mw, "open_sector_rotation_miner"):
+                    mw.open_sector_rotation_miner()
+                    return getattr(mw, "_sector_rotation_miner_win", None)
+
+            # 5. 全球外盘看板
+            elif win_name == "global_market_dialog" or cls_name == "GlobalMarketDialog":
+                if hasattr(mw, "open_global_market_dialog"):
+                    mw.open_global_market_dialog()
+                    from ats.ui import global_market_dialog as gmd
+                    return getattr(gmd, "_dialog_instance", None)
+
+            # 6. 多周期联动策略筛选器
+            elif win_name == "multi_period_dialog" or cls_name == "MultiPeriodDialog":
+                from ats.ui import multi_period_dialog as mpd
+                if hasattr(mw, "open_multi_period_tester"):
+                    # 先重置防抖，避免短时间连开多个窗口或刚点过导致跳过
+                    if hasattr(mw, "_last_multi_period_trigger_t"):
+                        mw._last_multi_period_trigger_t = 0.0
+                    mw.open_multi_period_tester()
+                target = getattr(mpd, "_dialog_instance", None)
+                if target is None or _safe_isdeleted(target):
+                    target = mpd.open_multi_period_tester(parent_window=mw)
+                return target
+
+            # 7. 全市场融合梯度监视器
+            elif win_name == "fusion_ladder_dialog" or cls_name == "FusionLadderDialog":
+                if hasattr(mw, "open_fusion_ladder"):
+                    target = mw.open_fusion_ladder()
+                    if target is not None:
+                        return target
+                from ats.ui import fusion_ladder_dialog as fld
+                return getattr(fld, "_INSTANCE", None)
+
+            # 8. 分时阶梯策略独立盯盘窗口
+            elif win_name == "ladder_monitor_win" or cls_name == "PinzhunLadderStandaloneWindow":
+                if hasattr(mw, "open_intraday_strategy_dialog"):
+                    mw.open_intraday_strategy_dialog(code=pos.get("code"))
+                    return getattr(mw, "ladder_monitor_win", None)
+
+            # 9. 次日异动候选池独立窗口
+            elif win_name == "next_day_watch_dialog" or cls_name == "NextDayAnomalyWatchDialog":
+                if hasattr(mw, "open_next_day_watch_dialog"):
+                    mw.open_next_day_watch_dialog(force_dialog=True)
+                    from ats.ui import next_day_watch_dialog as ndwd
+                    return getattr(ndwd.NextDayAnomalyWatchDialog, "_instance", None)
+
+            # 10. IPC 诊断中心
+            elif win_name == "ipc_tester_dialog" or cls_name == "IPCTesterGUI":
+                if hasattr(mw, "open_ipc_tester_dialog"):
+                    return mw.open_ipc_tester_dialog()
+
+            # 11. 收益曲线独立弹窗
+            elif win_name == "equity_pop_dialog" or cls_name == "EquityPopDialog":
+                if hasattr(mw, "_open_equity_pop_dialog"):
+                    mw._open_equity_pop_dialog()
+                    return getattr(mw, "_equity_pop_dialog", None)
+
+            # 12. SBC 独立分时走势图窗口 (支持多只个股同时唤醒)
+            elif win_name.startswith("sbc_dialog_") or cls_name == "SBCIntradayChartDialog":
+                code = str(pos.get("code") or "").strip()
+                if not code and win_name.startswith("sbc_dialog_"):
+                    code = win_name[len("sbc_dialog_"):].strip()
+                if code:
+                    from ats.ui import intraday_strategy_dialog as isd
+                    c_digits = "".join(x for x in code if x.isdigit()).zfill(6) if any(x.isdigit() for x in code) else code
+                    if hasattr(isd, "open_sbc_chart_dialog"):
+                        win_inst = isd.open_sbc_chart_dialog(parent_win=mw, code=c_digits, period_mode="10d")
+                        if win_inst is not None:
+                            return win_inst
+                    if hasattr(mw, "open_sbc_for_stock"):
+                        mw.open_sbc_for_stock(c_digits)
+                    active_map = getattr(isd, "_active_sbc_windows", None)
+                    if isinstance(active_map, dict):
+                        return active_map.get(c_digits) or active_map.get(code)
+                    for w in QApplication.topLevelWidgets():
+                        if not _safe_isdeleted(w) and w.__class__.__name__ == "SBCIntradayChartDialog":
+                            w_code = str(getattr(w, "code", "") or "").strip()
+                            if w_code == c_digits or w_code == code:
+                                return w
+
+            # 13. 个股多维全景详情弹窗
+            elif win_name == "stock_detail_dialog" or cls_name == "StockDetailDialog":
+                code = str(pos.get("code") or "").strip()
+                if code and hasattr(mw, "on_stock_clicked"):
+                    mw.on_stock_clicked(code, "")
+                    return getattr(mw, "_detail_dialog", None)
+
+            # 14. 板块成分股明细弹窗
+            elif win_name == "sector_detail_dialog" or cls_name == "ATSSectorDetailDialog":
+                sec_name = str(pos.get("sector_name") or "").strip()
+                if sec_name and hasattr(mw, "on_sector_clicked"):
+                    mw.on_sector_clicked(sec_name)
+                    return getattr(mw, "_sector_detail_dialog", None)
+
+            # 15. 涨跌分布个股明细弹窗
+            elif win_name.startswith("distribution_detail_dialog_") or cls_name == "DistributionDetailsDialog":
+                dist_chart = getattr(mw, "dist_chart", None)
+                if dist_chart and hasattr(dist_chart, "open_details_dialog"):
+                    bucket_idx = self._resolve_dist_bucket_idx(
+                        pos, dist_chart, config_data=config_data, assigned_buckets=assigned_buckets
+                    )
+                    if assigned_buckets is not None:
+                        assigned_buckets.add(bucket_idx)
+                    before_len = len(getattr(dist_chart, "_active_dialogs", []))
+                    dist_chart.open_details_dialog(bucket_idx, restore_state=pos, cold_start=True)
+                    active_list = getattr(dist_chart, "_active_dialogs", [])
+                    for d in reversed(active_list):
+                        if d is not None and not _safe_isdeleted(d) and getattr(d, "bucket_idx", None) == bucket_idx:
+                            return d
+                    if len(active_list) > before_len:
+                        return active_list[-1]
+        except Exception as ex_open:
+            logger.warning(f"[restore_snapshot] 自动唤醒窗口 {win_name} 失败: {ex_open}")
+        return None
+
+    def restore_snapshot(self, slot: int = 1, main_window: Optional[Any] = None,
+                         source_screen_count: Optional[int] = None) -> Tuple[int, List[str]]:
+        """
+        恢复手动快照：恢复指定屏幕组 (默认优先匹配当前物理屏幕数) 持久化的所有打开窗口位置。
+        自动唤醒快照中记录但当前尚未打开的所有监控/看板/详情窗口，并按当前屏幕拓扑精准归位。
+        返回: (成功恢复窗口数, 成功恢复窗口名称列表)
+        """
+        slot = max(1, min(3, int(slot)))
+        cur_sc = self.get_current_screen_count()
+        req_sc = source_screen_count if (source_screen_count is not None and source_screen_count > 0) else cur_sc
+
+        snapshot = None
+        loaded_config_data: Dict[str, Any] = {}
+        for cfg_path in self._get_dpi_scale_config_files():
+            if not os.path.exists(cfg_path):
+                continue
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                cand_snap, resolved_sc = self._extract_snapshot_from_data(data, slot, req_sc, cur_sc)
+                if isinstance(cand_snap, dict) and "windows" in cand_snap:
+                    snapshot = cand_snap
+                    loaded_config_data = data
+                    req_sc = resolved_sc
+                    break
+            except Exception as e:
+                logger.error(f"[restore_snapshot] 读取配置文件失败 ({cfg_path}): {e}")
 
         if not isinstance(snapshot, dict) or "windows" not in snapshot:
             logger.warning(f"[restore_snapshot] 槽位 {slot} (屏幕组:{req_sc}) 尚无有效快照数据")
@@ -651,41 +915,37 @@ class ATSWindowManager:
             except Exception as e:
                 logger.warning(f"[restore_snapshot] 恢复主窗口异常: {e}")
 
-        # 2. 遍历恢复其余子窗口 (按序号应用错峰展开，彻底消除覆盖)
+        # 2. 遍历恢复其余子窗口 (未打开的自动唤醒，按序号应用错峰展开，彻底消除覆盖)
         cascade_counter = 1
+        assigned_dist_buckets: set = set()
         for win_name, pos in saved_windows_pos.items():
             if win_name == "ats_main_window":
                 continue
 
-            target_win = current_windows.get(win_name)
+            if win_name.startswith("distribution_detail_dialog_") and mw is not None:
+                target_win = None
+                dist_chart = getattr(mw, "dist_chart", None)
+                if dist_chart is not None:
+                    bucket_idx = self._resolve_dist_bucket_idx(
+                        pos, dist_chart, config_data=loaded_config_data, assigned_buckets=assigned_dist_buckets
+                    )
+                    for d in getattr(dist_chart, "_active_dialogs", []) or []:
+                        if d is not None and not _safe_isdeleted(d) and getattr(d, "bucket_idx", None) == bucket_idx:
+                            target_win = d
+                            assigned_dist_buckets.add(bucket_idx)
+                            break
+            else:
+                target_win = current_windows.get(win_name)
+                if target_win is None:
+                    target_win = self._match_existing_qt_win(win_name, pos, current_windows)
 
-            # 如果当前未打开该窗口，但快照中记录了它为打开状态，尝试通过主窗口方法唤起
-            if target_win is None and mw and pos.get("is_open", False):
-                try:
-                    if win_name == "dragon_leader_monitor_dialog" and hasattr(mw, "open_dragon_monitor"):
-                        mw.open_dragon_monitor(cold_start=True)
-                        target_win = getattr(mw, "dragon_monitor_dialog", None)
-                    elif win_name == "daily_limit_up_dialog" and hasattr(mw, "open_daily_limit_up_analyzer"):
-                        mw.open_daily_limit_up_analyzer(cold_start=True)
-                        target_win = getattr(mw, "daily_limit_up_dialog", None)
-                    elif win_name == "hot_sector_leaderboard_dialog" and hasattr(mw, "open_hot_sector_leaderboard"):
-                        mw.open_hot_sector_leaderboard(cold_start=True)
-                        target_win = getattr(mw, "hot_sector_dialog", None)
-                    elif win_name == "sector_rotation_miner_dialog" and hasattr(mw, "open_sector_rotation_miner"):
-                        mw.open_sector_rotation_miner()
-                        target_win = getattr(mw, "_sector_rotation_miner_win", None)
-                    elif win_name == "global_market_dialog" and hasattr(mw, "open_global_market_dialog"):
-                        mw.open_global_market_dialog()
-                        from ats.ui import global_market_dialog as gmd
-                        target_win = getattr(gmd, "_dialog_instance", None)
-                    elif win_name == "multi_period_dialog" and hasattr(mw, "open_multi_period_tester"):
-                        mw.open_multi_period_tester()
-                        from ats.ui import multi_period_dialog as mpd
-                        target_win = getattr(mpd, "_dialog_instance", None)
-                except Exception as ex_open:
-                    logger.warning(f"[restore_snapshot] 自动唤醒窗口 {win_name} 失败: {ex_open}")
+            # 如果当前未打开该窗口，且快照中未明确标记关闭，尝试通过主窗口自动唤起
+            if target_win is None and mw and pos.get("is_open", True):
+                target_win = self._open_missing_window(
+                    win_name, pos, mw, config_data=loaded_config_data, assigned_buckets=assigned_dist_buckets
+                )
 
-            if target_win is not None:
+            if target_win is not None and not _safe_isdeleted(target_win):
                 try:
                     x = pos.get("x", 100)
                     y = pos.get("y", 100)
@@ -699,6 +959,9 @@ class ATSWindowManager:
                     if hasattr(target_win, "isMaximized") and pos.get("is_maximized", False):
                         target_win.showMaximized()
                     else:
+                        if hasattr(target_win, "show_normal_position") and not pos.get("is_hidden_state", False):
+                            if getattr(target_win, "is_hidden_state", False):
+                                target_win.show_normal_position()
                         if hasattr(target_win, "showNormal"):
                             target_win.showNormal()
                         elif hasattr(target_win, "show"):
