@@ -430,7 +430,7 @@ def _update_replay_market_stats(detector, batch_df, percentages):
     up = int(np.count_nonzero(values > 0))
     down = int(np.count_nonzero(values < 0))
     average = float(values.mean()) if total else 0.0
-    temperature = float(np.clip((up / total * 100 if total else 0) * 0.4 + average * 5 + 40, 0, 100))
+    temperature = round(float(np.clip((up / total * 100.0 if total else 0.0), 0.0, 100.0)), 1)
     indices = [{'name': '上证', 'percent': percentages[code]}
                for code in ('sh000001', 'sh999999') if code in percentages][:1]
     stats = {'temperature': temperature, 'up': up, 'down': down,

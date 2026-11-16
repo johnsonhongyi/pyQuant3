@@ -2560,9 +2560,12 @@ class StockLiveStrategy:
             # 2. 实时热度提取 (全场向量化统计)
             if df.empty: return
             
-            up_count = len(df[df['percent'] > 0])
-            down_count = len(df[df['percent'] < 0])
-            breadth = {'up_ratio': up_count / max(1, up_count + down_count)}
+            valid_pct = df['percent'].dropna() if 'percent' in df.columns else pd.Series(dtype=float)
+            up_count = int((valid_pct > 0).sum())
+            down_count = int((valid_pct < 0).sum())
+            flat_count = int((valid_pct == 0).sum())
+            total_count = up_count + down_count + flat_count
+            breadth = {'up_ratio': up_count / total_count if total_count > 0 else 0.5}
             
             # --- [PRO] 情感指标实时提取 ---
             # 强势个股占比 (涨幅 > 5%)。如果没有 score 列，则以此作为 Sentiment 的代理。
@@ -2590,7 +2593,7 @@ class StockLiveStrategy:
             stats = {
                 "up": up_count, 
                 "down": down_count, 
-                "flat": len(df) - up_count - down_count,
+                "flat": flat_count,
                 "temperature": round(temp_val, 1),
                 "summary": summary, 
                 "indices": indices,

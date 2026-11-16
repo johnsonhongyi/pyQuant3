@@ -4776,7 +4776,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                 self._carousel_messages = [
                     f"🕒 同步: {datetime.now().strftime('%H:%M:%S')} | 下次扫描: {self._get_next_scan_time()} |🐉: 真龙 {d_total} | 候选 {c_total} | 预警 {w_total}",
                     f"🔥 市场信号: F:{get_row_count('跟单信号')} | B:{get_row_count('突破加速')} | V:{get_row_count('V型反转')} | R:{get_row_count('卖点预警')} | S:{get_row_count('结构破位')}",
-                    f"🌡️ 盘中概况: 涨 {market_up} | 跌 {market_down} | 均温 {prof_temp if prof_temp else 'N/A'}℃"
+                    f"🌡️ 盘中概况: 涨 {market_up} | 跌 {market_down} | 均温 {f'{prof_temp:.1f}' if prof_temp is not None else 'N/A'}℃"
                 ]
                 
                 # [MOD] 动态获取各 Tab 行数用于状态栏展示
@@ -4812,7 +4812,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             if temp_val > 80: status = "火热"
             elif temp_val > 60: status = "活跃"
             elif temp_val > 40: status = "平淡"
-            elif temp_val > 20: status = "低迷"
+            elif temp_val > 22.0: status = "低迷"
             else: status = "冰点"
             
             # [MOD] 状态栏综合显示：🌡️ 冰点 (15℃) | tab当前点击查看的视图的统计信息 | 🕒 21:33:59

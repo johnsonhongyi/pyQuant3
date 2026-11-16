@@ -378,27 +378,35 @@ class DailyPulseEngine:
             return "市场温和向好，局部机会活跃，适合积极博弈。"
         elif temperature > 40:
             return "市场震荡分化，赚钱效应一般，控制仓位防守。"
-        elif temperature > 20:
+        elif temperature > 22.0:
             return "市场持续低迷，空头占据核心，保持谨慎避险。"
         else:
             return "市场冰冷到极点，风险溢出显著，建议空仓观望。"
 
     @staticmethod
     def calculate_professional_temperature(ready_pct, sector_heat, breadth, indices):
-        """Standalone reusable temperature calculation (Logic Only)."""
-        # 3.1 Index Impact (Average of major indices)
-        avg_index_pct = np.mean([idx['percent'] for idx in indices]) if indices else 0.0
-        
-        # 3.2 Breadth Impact
-        up_ratio = breadth.get('up_ratio', 0.5) if breadth else 0.5
-        
-        # PROFESSIONAL FORMULA:
-        # Base: (High Score Pct * 0.4) + (Sector Heat * 3) + 35
-        # Adjustment: Index_Pct * 10 + (Up_Ratio - 0.5) * 85
-        base_temp = (ready_pct * 0.4) + (sector_heat * 3) + 35
-        correction = (avg_index_pct * 10) + (up_ratio - 0.5) * 85
-        
-        temperature = min(100, max(0, base_temp + correction))
+        """Standalone reusable temperature calculation (SSOT aligned with ATS).
+
+        全市场温度统一采用 ATS 标准定义: up_ratio * 100.0 (0.0 ~ 100.0℃)，
+        避免旧加减公式在冰点期因指数和涨跌扣减叠加而被 max(0, ...) 截断为 0.0℃。
+        """
+        up_ratio = 0.5
+        if isinstance(breadth, dict):
+            if breadth.get('up_ratio') is not None:
+                try:
+                    up_ratio = float(breadth['up_ratio'])
+                except (TypeError, ValueError):
+                    up_ratio = 0.5
+            elif breadth.get('total'):
+                try:
+                    up_ratio = float(breadth.get('up', 0)) / float(breadth['total'])
+                except (TypeError, ValueError, ZeroDivisionError):
+                    up_ratio = 0.5
+
+        if up_ratio != up_ratio:  # NaN guard
+            up_ratio = 0.5
+
+        temperature = round(min(100.0, max(0.0, up_ratio * 100.0)), 1)
         
         # Simple status for internal mapping
         if temperature > 80:
@@ -407,7 +415,7 @@ class DailyPulseEngine:
             status = "市场活跃"
         elif temperature > 40:
             status = "市场平淡"
-        elif temperature > 20:
+        elif temperature > 22.0:
             status = "市场低迷"
         else:
             status = "市场冰点"
