@@ -51,6 +51,35 @@ def event(day=0, code='600000', pattern='ALERT', detail='', hour=10):
                            payload=dict(code=code, name='测试', pattern=pattern, detail=detail))
 
 
+def test_full_dashboard_tabs_remain_available_after_deferred_tab_styling(qapp, monkeypatch):
+    import global_favorites
+    from signal_dashboard_panel import VolumeDetailsDialog
+
+    monkeypatch.setattr(global_favorites, 'GlobalFavoriteManager', lambda: SimpleNamespace(version=0))
+    monkeypatch.setattr(VolumeDetailsDialog, '_load_stays_on_top', lambda self: False)
+    monkeypatch.setattr(VolumeDetailsDialog, 'load_window_position_qt', lambda *a, **k: None)
+    monkeypatch.setattr(SignalDashboardPanel, 'load_window_position_qt', lambda *a, **k: None)
+    for name in ('_load_alert_history', '_setup_bus_connection', '_save_alert_history',
+                 '_save_ui_state', '_save_window_states', '_restore_ui_state'):
+        monkeypatch.setattr(SignalDashboardPanel, name, lambda *a, **k: None)
+    panel = SignalDashboardPanel()
+    try:
+        assert panel.tabs.count() == 14
+        assert [panel.tabs.tabText(i) for i in range(panel.tabs.count())] == list(panel.tables)
+        assert 'QTabBar::tab:selected' in panel.tabs.styleSheet()
+        panel.show()
+        qapp.processEvents()
+        for index in (0, 5, 13):
+            panel.tabs.setCurrentIndex(index)
+            qapp.processEvents()
+            name = panel.tabs.tabText(index)
+            assert panel.tabs.currentWidget() is panel.tables[name]
+    finally:
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+
 def jobs(state):
     return {job[0]: job[2] for job in state._dashboard_refresh_state['jobs']}
 
@@ -99,6 +128,43 @@ def test_card_counts_respect_dates_search_and_cross_day_groups(qapp):
     assert counts['stocks'] == 1
     assert counts['unit'] == '股次'
     assert counts['counts']['卖点预警'] == 0
+
+
+def test_card_counts_refresh_when_capped_history_evicts_an_event(qapp):
+    import threading
+    state = QueryHarness()
+    first = event(code='600001', pattern='breakout')
+    retained = event(code='600002')
+    state._all_events = [first] + [retained] * 4999
+    assert state._signal_query_counts()['stocks'] == 2
+    state._categorize_and_count = MagicMock()
+    state._data_lock = threading.Lock()
+    state._sector_heat = {}
+    state._process_event = SignalDashboardPanel._process_event.__get__(state)
+    state._process_event(event(code='600003', pattern='top_signal'), update_ui=False)
+    result = state._signal_query_counts()
+    assert len(state._all_events) == 5000
+    assert result['stocks'] == 2
+    assert result['raw']['全部信号'] == 5000
+    assert result['counts']['突破加速'] == 0
+    assert result['counts']['卖点预警'] == 1
+    assert {e.payload['code'] for e in state._all_events} == {'600002', '600003'}
+
+
+def test_today_counts_refresh_across_midnight_without_new_events(qapp, monkeypatch):
+    import signal_dashboard_panel as module
+    class Clock(datetime):
+        current = datetime(2026, 11, 16, 23, 59)
+        @classmethod
+        def now(cls):
+            return cls.current
+    monkeypatch.setattr(module, 'datetime', Clock)
+    state = QueryHarness()
+    state._all_events = [SimpleNamespace(timestamp=datetime(2026, 11, 16, 10),
+        event_type=SignalBus.EVENT_ALERT, payload=dict(code='600000', pattern='ALERT'))]
+    assert state._signal_query_counts()['counts']['全部信号'] == 1
+    Clock.current = datetime(2026, 11, 17, 0, 1)
+    assert state._signal_query_counts()['counts']['全部信号'] == 0
     state.search_input.setText('不存在')
     assert state._signal_query_counts()['counts']['全部信号'] == 0
 

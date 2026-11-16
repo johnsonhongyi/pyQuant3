@@ -5,9 +5,62 @@ if __name__ == "__main__" and sys.argv[1:] == ["--snapshot-worker"]:
     from ats.snapshot_codec import worker_main
     sys.exit(worker_main())
 
-from safe_copy import safe_deepcopy
 import os
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window=false"
+import threading
+try:
+    threading.stack_size(8 * 1024 * 1024)  # Preserve the stack size in frozen worker processes.
+except Exception:
+    pass
+import multiprocessing as mp
+
+def init_manager_process():
+    import signal
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, signal.SIG_IGN)
+        if sys.platform.startswith("win"):
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(None, True)
+    except Exception:
+        pass
+
+def _prepare_spawn_process_dpi():
+    # The previous child bootstrap initialized DPI before entering its target.
+    try:
+        from dpi_utils import set_process_dpi_awareness
+        set_process_dpi_awareness()
+    except Exception as exc:
+        if sys.stderr is not None:
+            print(f"[Spawn] DPI initialization failed: {exc}", file=sys.stderr)
+
+if __name__ == "__parents_main__":
+    # Nuitka executes this module under __parents_main__ before its generated
+    # spawn dispatcher, with fork arguments saved in builtins by its plugin.
+    import builtins
+    _fork_args = getattr(builtins, "__nuitka_original_args", None)
+    if _fork_args and len(_fork_args) >= 2 and _fork_args[1] == "--multiprocessing-fork":
+        _prepare_spawn_process_dpi()
+        import multiprocessing.spawn
+        sys.argv = _fork_args
+        del builtins.__nuitka_original_args
+        _fork_kwargs = {}
+        for _arg in sys.argv[2:]:
+            _name, _sep, _value = _arg.partition("=")
+            if not _sep:
+                _name, _value = "pipe_handle", _name
+            _fork_kwargs[_name] = None if _value == "None" else int(_value)
+        sys.modules["__main__"] = sys.modules["__parents_main__"]
+        multiprocessing.spawn.spawn_main(**_fork_kwargs)
+
+if __name__ == "__main__":
+    # Frozen spawn workers must enter their target before importing the TK app.
+    if len(sys.argv) > 1 and sys.argv[1] == "--multiprocessing-fork":
+        _prepare_spawn_process_dpi()
+    mp.freeze_support()
+
+from safe_copy import safe_deepcopy
 import subprocess
 import socket
 import pickle
@@ -26,13 +79,7 @@ import gc
 import argparse
 import shutil
 import traceback
-import threading
-try:
-    threading.stack_size(8 * 1024 * 1024)  # 8MB 安全栈深度，根除 Windows/Nuitka 下高并发子线程 Stack Overflow
-except Exception:
-    pass
 import uuid
-import multiprocessing as mp
 import math
 # 🛡️ [PERF] 全局阻断：彻底封杀子进程导入 keyboard 模块，杜绝底层 Hook 线程
 if mp.current_process().name != "MainProcess":
@@ -204,19 +251,6 @@ try:
         faulthandler.enable()
 except Exception:
     pass
-
-def init_manager_process():
-    import signal
-    import sys
-    try:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if hasattr(signal, "SIGBREAK"):
-            signal.signal(signal.SIGBREAK, signal.SIG_IGN)
-        if sys.platform.startswith("win"):
-            import ctypes
-            ctypes.windll.kernel32.SetConsoleCtrlHandler(None, True)
-    except Exception:
-        pass
 
 def dump_all():
     # 建立安全打印层，防御 sys.stdout/sys.stderr 为 None 导致的崩溃

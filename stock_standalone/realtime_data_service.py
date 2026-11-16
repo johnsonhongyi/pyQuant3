@@ -3688,6 +3688,7 @@ class IntradayEmotionTracker:
     def __init__(self):
         self.scores = {} # {code: score}
         self._sbc_alert_set = set() # 记录今日已提醒过的强势结构代码
+        self._sbc_alert_codes = set() # 按代码索引已记录的提醒，避免跨日重置全集扫描
         self._sbc_signals_registry = {} # {code: {desc, time, score, ...}}
         self._last_sbc_status = {}  # {code: bool} 记录上一状态，实现触发式而非持续式信号
         self._last_vol = {}
@@ -3708,6 +3709,7 @@ class IntradayEmotionTracker:
     def clear(self):
         self.scores.clear()
         self._sbc_alert_set.clear()
+        self._sbc_alert_codes.clear()
         self._sbc_signals_registry.clear()
         self._last_sbc_status.clear() 
         self._last_vol.clear()
@@ -3853,7 +3855,9 @@ class IntradayEmotionTracker:
                         self._intraday_high[code_str] = 0.0 
                         if code_str in self._sbc_signals_registry: del self._sbc_signals_registry[code_str]
                         if code_str in self._signal_start_price: del self._signal_start_price[code_str]
-                        self._sbc_alert_set = {k for k in self._sbc_alert_set if not k.startswith(f"{code_str}_")}
+                        if self._sbc_alert_set and code_str in self._sbc_alert_codes:
+                            self._sbc_alert_set = {k for k in self._sbc_alert_set if not k.startswith(f"{code_str}_")}
+                            self._sbc_alert_codes.discard(code_str)
 
                     anchors = baseline_tracker.get_anchor(code_str)
                     is_sbc = False
@@ -4043,6 +4047,7 @@ class IntradayEmotionTracker:
 
                                 if alert_key not in self._sbc_alert_set or is_price_breakthrough:
                                     self._sbc_alert_set.add(alert_key)
+                                    self._sbc_alert_codes.add(code_str)
                                     r_time_str = str(row.get("time", str(row.get("timestamp", "")))).split(" ")[-1]
                                     
                                     # [RESTORED] 评分奖励与控制台详细日志输出

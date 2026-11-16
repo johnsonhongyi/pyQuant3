@@ -420,3 +420,91 @@ def test_thread_shutdown_has_one_total_budget_and_never_joins_the_gui_thread():
     assert elapsed[0] == .5
     main.join.assert_not_called()
     current.join.assert_not_called()
+
+
+def test_nuitka_fork_dispatch_precedes_gui_imports_and_preserves_manager_initializer(monkeypatch):
+    import builtins
+    import multiprocessing.spawn
+    import sys
+    import types
+    import pytest
+
+    source = source_tree('instock_MonitorTK.py')
+    prefix = []
+    for node in source.body:
+        if isinstance(node, ast.ImportFrom) and node.module == 'safe_copy':
+            break
+        prefix.append(node)
+    fake_builtins = types.ModuleType('builtins')
+    fake_builtins.__dict__.update(vars(builtins))
+    fake_builtins.__nuitka_original_args = ['app.exe', '--multiprocessing-fork',
+                                            'parent_pid=123', 'pipe_handle=456']
+    fake_main = types.ModuleType('__parents_main__')
+    fake_dpi = types.ModuleType('dpi_utils')
+    fake_dpi.set_process_dpi_awareness = Mock()
+    monkeypatch.setitem(sys.modules, 'builtins', fake_builtins)
+    monkeypatch.setitem(sys.modules, 'dpi_utils', fake_dpi)
+    monkeypatch.setitem(sys.modules, '__parents_main__', fake_main)
+    monkeypatch.setitem(sys.modules, '__main__', sys.modules['__main__'])
+    monkeypatch.setattr(sys, 'argv', ['app.exe'])
+    monkeypatch.setattr(threading, 'stack_size', lambda *_: None)
+    monkeypatch.setitem(__import__('os').environ, 'QT_LOGGING_RULES', '')
+    sentinel = RuntimeError('spawn entered')
+    dispatch = Mock(side_effect=sentinel)
+    monkeypatch.setattr(multiprocessing.spawn, 'spawn_main', dispatch)
+    namespace = {'__name__': '__parents_main__'}
+    with pytest.raises(RuntimeError, match='spawn entered'):
+        exec(compile(ast.Module(body=prefix, type_ignores=[]), 'instock_MonitorTK.py', 'exec'), namespace)
+    dispatch.assert_called_once_with(parent_pid=123, pipe_handle=456)
+    fake_dpi.set_process_dpi_awareness.assert_called_once_with()
+    assert callable(namespace['init_manager_process'])
+    assert sys.modules['__main__'] is fake_main
+    assert not hasattr(fake_builtins, '__nuitka_original_args')
+
+
+def test_pyinstaller_freeze_support_runs_before_gui_imports(monkeypatch):
+    import multiprocessing
+    import sys
+    source = source_tree('instock_MonitorTK.py')
+    prefix = []
+    for node in source.body:
+        if isinstance(node, ast.ImportFrom) and node.module == 'safe_copy':
+            break
+        prefix.append(node)
+    monkeypatch.setattr(sys, 'argv', ['app.exe'])
+    monkeypatch.setattr(threading, 'stack_size', lambda *_: None)
+    monkeypatch.setitem(__import__('os').environ, 'QT_LOGGING_RULES', '')
+    dispatch = Mock()
+    monkeypatch.setattr(multiprocessing, 'freeze_support', dispatch)
+    namespace = {'__name__': '__main__'}
+    exec(compile(ast.Module(body=prefix, type_ignores=[]), 'instock_MonitorTK.py', 'exec'), namespace)
+    dispatch.assert_called_once_with()
+    assert callable(namespace['init_manager_process'])
+
+
+def test_pyinstaller_fork_restores_dpi_before_dispatch(monkeypatch):
+    import multiprocessing
+    import sys
+    import types
+    import pytest
+    source = source_tree('instock_MonitorTK.py')
+    prefix = []
+    for node in source.body:
+        if isinstance(node, ast.ImportFrom) and node.module == 'safe_copy':
+            break
+        prefix.append(node)
+    calls = []
+    fake_dpi = types.ModuleType('dpi_utils')
+    fake_dpi.set_process_dpi_awareness = lambda: calls.append('dpi')
+    monkeypatch.setitem(sys.modules, 'dpi_utils', fake_dpi)
+    monkeypatch.setattr(sys, 'argv', ['app.exe', '--multiprocessing-fork', 'pipe_handle=1'])
+    monkeypatch.setattr(threading, 'stack_size', lambda *_: None)
+    monkeypatch.setitem(__import__('os').environ, 'QT_LOGGING_RULES', '')
+    def dispatch():
+        calls.append('spawn')
+        raise RuntimeError('spawn entered')
+    monkeypatch.setattr(multiprocessing, 'freeze_support', dispatch)
+    with pytest.raises(RuntimeError, match='spawn entered'):
+        exec(compile(ast.Module(body=prefix, type_ignores=[]), 'instock_MonitorTK.py', 'exec'),
+             {'__name__': '__main__'})
+    assert calls == ['dpi', 'spawn']

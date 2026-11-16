@@ -2110,7 +2110,6 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         layout.addWidget(self.header)
         
         self.tabs = QTabWidget()
-        self.tabs.setStyleSheet("QTabWidget::pane { border: 1px solid #333; background: #0d121f; } QTabBar::tab { background: #1a1c2c; color: #888; padding: 4px 12px; font-size: 9pt; border: 1px solid #333; } QTabBar::tab:selected { background: #2a2d42; color: #fff; border-bottom-color: #00ff88; font-weight: bold; }")
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("🔍 搜索代码/名称/形态...")
         self.search_input.setFixedWidth(240)
@@ -2244,6 +2243,10 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             # ⭐ [KEY FIX] 首次启动时确保所有 tab 列铺满整个表格宽度
             self._reapply_table_stretch_mode(tab_name, table)
             self.tabs.addTab(table, tab_name)
+
+        # Apply the tab style once after adding pages; doing it first repeatedly
+        # repolishes the growing widget tree on each addTab during startup.
+        self.tabs.setStyleSheet("QTabWidget::pane { border: 1px solid #333; background: #0d121f; } QTabBar::tab { background: #1a1c2c; color: #888; padding: 4px 12px; font-size: 9pt; border: 1px solid #333; } QTabBar::tab:selected { background: #2a2d42; color: #fff; border-bottom-color: #00ff88; font-weight: bold; }")
         
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs)
@@ -4149,6 +4152,8 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         if not (isinstance(code, str) and (code.isdigit() and len(code) == 6 or code == "MARKET")): return
         
         self._all_events.append(event)
+        # At the 5,000-event limit append+pop keeps the length unchanged.
+        self._cached_signal_query_counts = None
         self._categorize_and_count(event, increment=True)
         if len(self._all_events) > 5000:
             self._categorize_and_count(self._all_events.pop(0), increment=False)
@@ -4672,8 +4677,15 @@ class SignalDashboardPanel(QWidget, WindowMixin):
     def _signal_query_counts(self):
         """从查询结果统计，避免分片渲染或增量插入造成卡片计数失真。具备脏检查缓存，防止主线程20s卡死。"""
         folded = self.fold_check.isChecked() if hasattr(self, 'fold_check') else False
-        query_text = getattr(self.query_input, 'text', lambda: '')() if hasattr(self, 'query_input') else ''
-        cache_key = (len(self._all_events), query_text, folded)
+        search = getattr(self, 'search_input', None)
+        query_text = search.text().strip().lower() if search is not None else ''
+        date_filter = getattr(self, 'date_filter', None)
+        selected_date = date_filter.currentData() if date_filter is not None else 'ALL'
+        type_filter = getattr(self, 'type_filter', None)
+        selected_type = (type_filter.currentData() or 'ALL') if type_filter is not None else 'ALL'
+        today = datetime.now().date().isoformat() if selected_date == 'TODAY' else None
+        cache_key = (id(self._all_events), len(self._all_events), query_text,
+                     selected_date, selected_type, today, folded)
         cached = getattr(self, '_cached_signal_query_counts', None)
         if cached and cached[0] == cache_key:
             return cached[1]
@@ -5699,6 +5711,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         """重置所有信号数据与统计，开始新监控周期"""
         # 1. 清空基础数据结构
         self._all_events.clear()
+        self._cached_signal_query_counts = None
         self._table_update_buffer.clear()
         self._stock_stats.clear()
         self._sector_heat.clear()
