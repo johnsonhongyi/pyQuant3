@@ -1,10 +1,10 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
 ## 模型协同调度规范（Manager-Worker）
-- **触发条件**：主会话为 **Gemini 4 Argon** 等高阶模型时启用；主会话为 **Gemini Flash** 时直接自理，不触发派发。
+- **触发条件**：主会话为 **Gemini 4 Argon** 等高阶模型时启用；主会话为 **Gemini 4 Hydrogen / Gemini Flash** 时直接自理，不触发派发。
 - **角色定位**：
   - **Argon（管理者）**：任务定位 + 方案与架构决策 + 最终质量验收。
-  - **Flash（执行者）**：通过 `invoke_subagent(..., Model="flash")` 承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
+  - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
 ## 2026-11-16 10:05 【窗口管理器通达信子窗口跨多屏异构DPI闭环自适应修复与主窗口绝对隔离】(`webTools/window_manager/core.py`, `docs/tasks/2026-11-16_1005_窗口管理器通达信子窗口闭环DPI自适应修复.md`)
