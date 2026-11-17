@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from ats.fusion.contract import SignalEvent
@@ -70,6 +71,32 @@ def _first_raw(sources: List[Tuple[Any, str]]) -> Any:
         if v is not None and v != "":
             return v
     return None
+
+
+def _quote_tick_timestamp(quote: Any, day: str) -> float:
+    """展示证据优先使用交易所时刻，不用缓存写入时间刷新旧报价。"""
+    for key in ("ticktime", "server_ts", "ts", "timestamp", "time"):
+        value = _get(quote, key)
+        if value is None:
+            continue
+        try:
+            if hasattr(value, "to_pydatetime"):
+                ts = float(value.to_pydatetime().timestamp())
+            elif hasattr(value, "timestamp"):
+                ts = float(value.timestamp())
+            else:
+                raw = str(value).strip()
+                try:
+                    ts = float(raw)
+                    if ts > 1e12:
+                        ts /= 1000.0
+                except ValueError:
+                    ts = datetime.fromisoformat(f"{day} {raw}" if len(raw) <= 8 and ":" in raw else raw).timestamp()
+            if math.isfinite(ts) and ts > 1e9:
+                return ts
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+    return 0.0
 
 
 def today_str(ts: Optional[float] = None) -> str:
@@ -377,6 +404,12 @@ def build_event(
 
     # 离线消融只接受同一行情源、同一交易日的完整原始字段；不改变线上取值契约。
     raw_day = str(_get(quote, "trade_date")).strip()[:10]
+    if raw_day.lower() in ("", "none", "nan", "<na>"):
+        for date_key in ("dt", "date"):
+            candidate_day = str(_get(quote, date_key)).strip()[:10]
+            if candidate_day.lower() not in ("", "none", "nan", "<na>"):
+                raw_day = candidate_day
+                break
     if len(raw_day) == 8 and raw_day.isdigit():
         raw_day = "{}-{}-{}".format(raw_day[:4], raw_day[4:6], raw_day[6:])
     quote_ts = _first_num([(quote, "server_ts"), (quote, "ts"), (quote, "timestamp")])
@@ -384,20 +417,60 @@ def build_event(
     quote_low = _first_num([(quote, "low"), (quote, "low_price")])
     quote_high = _first_num([(quote, "high"), (quote, "high_price")])
     quote_vwap = _first_num([(quote, "vwap")])
-    quote_volume = _first_num([(quote, "volume"), (quote, "vol")])
+    volume_source = str(_get(quote, "volume_source")).strip()
+    ratio_source = str(_get(quote, "ratio_source")).strip()
+    valid_volume_sources = {"vol", "vol_lots_normalized", "vol_lots_inferred_normalized",
+                            "volume_unit_shares_accepted", "volume_unit_lots_normalized",
+                            "volume_amount_vwap_shares", "volume_amount_vwap_lots_normalized"}
+    valid_ratio_sources = {"vol_ratio", "volume_ratio", "ratio_attr_volume_ratio", "legacy_virtual_volume_ratio"}
+    if volume_source.startswith("vol_") or volume_source == "vol":
+        quote_volume = _first_num([(quote, "vol"), (quote, "volume")])
+    else:
+        quote_volume = _first_num([(quote, "volume")])
     if vwap_source == "amount_vol":
         quote_amount = _first_num([(quote, "amount")])
         quote_vwap = quote_amount / (quote_volume * 100.0) if quote_amount > 0 and quote_volume > 0 else 0.0
-    quote_ratio = _first_num([(quote, "ratio"), (quote, "vol_ratio")])
+    quote_ratio = (_first_num([(quote, "vol_ratio"), (quote, "ratio")]) if ratio_source == "vol_ratio"
+                   else _first_num([(quote, "volume_ratio"), (quote, "ratio")]) if ratio_source == "volume_ratio"
+                   else _first_num([(quote, "ratio")]))
     event_ratio = _first_num([(row, "ratio"), (row, "vol_ratio"), (snap, "vol_ratio")], 1.0)
     declared_vwap_source = str(_get(quote, "vwap_source"))
     quote_source = str(_get(quote, "source")).strip()
+    display_ts = _quote_tick_timestamp(quote, raw_day)
+    raw_real_volume = _first_num([(quote, "vol")])
+    raw_legacy_ratio = _first_num([(quote, "volume")])
+    display_ratio = _first_num([(quote, "vol_ratio"), (quote, "volume_ratio")])
+    if display_ratio <= 0 and ratio_source in valid_ratio_sources:
+        display_ratio = quote_ratio
+    if display_ratio <= 0 and raw_real_volume > 500 and 0 < raw_legacy_ratio <= 500 and raw_real_volume != raw_legacy_ratio:
+        display_ratio = raw_legacy_ratio
+    if raw_real_volume <= 0 and volume_source in valid_volume_sources:
+        raw_real_volume = quote_volume
+    display_vwap = _first_num([(quote, "vwap")])
+    display_source_valid = bool(
+        raw_day == today_str(now) and (not trade_date or raw_day == str(trade_date)[:10])
+        and display_ts > 0 and 0 <= now - display_ts <= 20.0 and today_str(display_ts) == raw_day
+        and quote_open > 0 and quote_open == day_open and quote_low > 0 and quote_low == day_low
+        and quote_high > quote_low and quote_high == day_high and quote_low <= quote_open <= quote_high
+        and quote_low <= price <= quote_high and quote_low <= display_vwap <= quote_high
+        and raw_real_volume > 0 and display_ratio > 0
+        and all(math.isfinite(x) for x in (price, quote_open, quote_low, quote_high, display_vwap, raw_real_volume, display_ratio))
+        and str(_get(quote, "open_low_verified")).strip().lower() not in ("false", "0")
+        and str(_get(quote, "vwap_source")) not in ("unavailable", "fallback", "minute_tp_vwap_proxy")
+    )
+    quote_seq = _num(_get(quote, "open_low_quote_seq"), 0.0)
+    sequence_verified = bool(
+        math.isfinite(quote_seq) and quote_seq > 0 and quote_seq.is_integer()
+        and str(_get(quote, "open_low_sequence_scope")) == "per_code"
+        and _get(quote, "open_low_stream_complete") is True
+    )
     ablation_source_verified = bool(
         raw_day == today_str(now) and (not trade_date or raw_day == str(trade_date)[:10])
         and quote_ts > 1e9 and 0 <= now - quote_ts <= 20.0
         and quote_open > 0 and quote_open == day_open and quote_low > 0 and quote_low == day_low
         and quote_high > 0 and quote_high == day_high and quote_vwap > 0 and quote_vwap == vwap
         and quote_ratio > 0 and quote_ratio == event_ratio and quote_volume > 0
+        and volume_source in valid_volume_sources and ratio_source in valid_ratio_sources
         and all(math.isfinite(x) for x in (price, quote_open, quote_low, quote_high, quote_vwap, quote_ratio, quote_volume))
         and quote_low <= price <= quote_high and quote_low <= quote_vwap <= quote_high
         and quote_source.lower() not in ("", "none", "nan", "<na>")
@@ -420,10 +493,17 @@ def build_event(
         "day_open_verified": bool(day_open > 0 and day_low > 0 and day_high > day_low and day_low <= day_open <= day_high),
         "vwap_source": vwap_source,
         "open_low_ablation_source_verified": ablation_source_verified,
+        "open_low_display_source_valid": display_source_valid,
+        "open_low_display_vwap": display_vwap if display_source_valid else 0.0,
+        "open_low_display_vol_ratio": display_ratio if display_source_valid else 0.0,
+        "open_low_display_quality": "same_row_quote" if display_source_valid else "unknown",
         "open_low_ablation_quote_ts": quote_ts if ablation_source_verified else 0.0,
         "open_low_ablation_volume": quote_volume if ablation_source_verified else 0.0,
         "open_low_ablation_source_identity": [str(source), quote_source,
-                                                vwap_source, str(_get(quote, "open_source"))] if ablation_source_verified else [],
+                                                vwap_source, str(_get(quote, "open_source")),
+                                                volume_source, ratio_source] if ablation_source_verified else [],
+        "open_low_ablation_quote_seq": int(quote_seq) if ablation_source_verified and sequence_verified else None,
+        "open_low_ablation_stream_complete": bool(ablation_source_verified and sequence_verified),
     }
     from ats.fusion.context import STRUCTURE_FIELDS
     extra_keys = set(STRUCTURE_FIELDS) | {

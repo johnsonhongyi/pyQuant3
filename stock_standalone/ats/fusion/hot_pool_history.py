@@ -98,11 +98,11 @@ def record_strength(history, code, day, ts, price, strength, source, is_session_
     if strength.get("qualified") and not row["first_qualified_ts"]:
         row["first_qualified_ts"] = ts
     if strength.get("vwap_supported"):
-        buckets = row.setdefault("supported_buckets", [])
+        supported_buckets = row.setdefault("supported_buckets", [])
         bucket = int(ts // 180)
-        if bucket not in buckets:
-            buckets.append(bucket)
-        row["supported_bars"] = len(buckets)
+        if bucket not in supported_buckets:
+            supported_buckets.append(bucket)
+        row["supported_bars"] = len(supported_buckets)
     if stage != row.get("stage"):
         row["changes"].append(dict(ts=ts, stage=stage, score=score))
         del row["changes"][:-24]

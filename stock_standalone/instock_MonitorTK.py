@@ -14573,7 +14573,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     def _safe_on_voice_alert(self, code, name, msg):
         """后台报警按股票合并；全批只投递一个 UI 消费任务。"""
         if getattr(self, '_is_closing', False):
-            return
+            return False
         code = self._normalize_alert_code(code)
         with self._voice_popup_lock:
             pending = self._voice_popup_pending
@@ -14585,9 +14585,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     pending.pop(victim)
             pending[code] = (code, name, msg)
             if self._voice_popup_drain_scheduled:
-                return
+                return True
             self._voice_popup_drain_scheduled = True
         self.tk_dispatch_queue.put(self._drain_voice_alert_popups)
+        return True
 
     def _drain_voice_alert_popups(self):
         """每轮只处理一只股票，给鼠标、绘制和语音回调留出事件循环。"""

@@ -1,5 +1,7 @@
 .pytest_temp/
 .pytest_cache/
+/window_config.json.lock
+/fusion_ladder_layout.json.lock
 !tests/conftest.py
 !tests/test_hot_pool_review_regressions.py
 !tests/test_hot_pool_continuity.py

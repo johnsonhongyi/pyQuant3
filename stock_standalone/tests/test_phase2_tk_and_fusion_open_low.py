@@ -300,7 +300,9 @@ class TestFusionDayOpenContractAndAblation(unittest.TestCase):
                     "open_low_ablation_source_verified": True,
                     "open_low_ablation_quote_ts": now,
                     "open_low_ablation_volume": 10000.0,
-                    "open_low_ablation_source_identity": ["live_strategy", "feed", "explicit", "open"],
+                    "open_low_ablation_source_identity": ["live_strategy", "feed", "explicit", "open", "volume_unit_shares_accepted", "vol_ratio"],
+                    "open_low_ablation_quote_seq": 1,
+                    "open_low_ablation_stream_complete": True,
                     "freshness_unverified": False,
                     "trade_date_unverified": False,
                 },
@@ -348,6 +350,7 @@ class TestFusionDayOpenContractAndAblation(unittest.TestCase):
         second["ts"] = now + 40
         second["event_snapshot"]["ts"] = now + 40
         second["event_snapshot"]["extra"]["open_low_ablation_quote_ts"] = now + 40
+        second["event_snapshot"]["extra"]["open_low_ablation_quote_seq"] = 2
         records.insert(1, second)
         ablation = run_l1_ablation(records)
         exps = ablation["experiments"]
@@ -361,6 +364,7 @@ class TestFusionDayOpenContractAndAblation(unittest.TestCase):
             rec = dict(records[1], event_snapshot=unverified)
             rec["event_snapshot"]["ts"] = now + 40
             rec["event_snapshot"]["extra"]["open_low_ablation_quote_ts"] = now + 40
+            rec["event_snapshot"]["extra"]["open_low_ablation_quote_seq"] = 2
             result = run_l1_ablation([records[0], rec])["experiments"]["open_low_vwap_ablation"]
             self.assertEqual(result["open_low_vwap_hit_count"], 0)
         self.assertGreater(ol_grp["avg_rar"], exps["baseline"]["avg_rar"])
@@ -378,7 +382,9 @@ def test_ablation_rejects_stale_mixed_and_unverified_inputs():
     now = time.time() - 60
     day = today_str(now)
     row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "server_ts": now,
-           "trade_date": day, "open": 10.00, "low": 9.99, "high": 10.35, "vwap": 10.10, "volume": 10000, "source": "feed"}
+           "trade_date": day, "open": 10.00, "low": 9.99, "high": 10.35, "vwap": 10.10, "volume": 10000, "source": "feed",
+           "volume_source": "volume_unit_shares_accepted", "ratio_source": "ratio_attr_volume_ratio",
+           "open_low_quote_seq": 1, "open_low_sequence_scope": "per_code", "open_low_stream_complete": True}
 
     def hits(*events):
         records = [{"event_snapshot": event.to_dict(), "trade_date": day, "ts": event.ts} for event in events]
@@ -386,10 +392,13 @@ def test_ablation_rejects_stale_mixed_and_unverified_inputs():
 
     first = build_event(row, code="300001", now=now, trade_date=day)
     later = now + 40
-    good = dict(row, server_ts=later)
+    good = dict(row, server_ts=later, open_low_quote_seq=2)
     make = lambda data, snap=None: build_event(data, snap, code="300001", now=later, trade_date=day)
     assert hits(first) == 0
     assert hits(first, make(good)) == 1
+    assert hits(make(good), first) == 1
+    assert hits(first, make(dict(good, open_low_quote_seq=3))) == 0
+    assert hits(first, make({k: v for k, v in good.items() if k != "open_low_stream_complete"})) == 0
     assert hits(first, make(dict(good, server_ts=later - 7200))) == 0
     mixed = {k: v for k, v in row.items() if k not in ("open", "low", "high", "vwap")}
     old = {"trade_date": "2026-11-10", "open": 10.00, "low_price": 9.99,
@@ -406,7 +415,23 @@ def test_ablation_rejects_stale_mixed_and_unverified_inputs():
     assert hits(first, make({k: v for k, v in good.items() if k != "source"})) == 0
     assert hits(first, make({k: v for k, v in good.items() if k != "volume"})) == 0
     late = now + 300
-    assert hits(first, build_event(dict(row, server_ts=late), code="300001", now=late, trade_date=day)) == 0
+    assert hits(first, build_event(dict(row, server_ts=late, open_low_quote_seq=2), code="300001", now=late, trade_date=day)) == 0
+
+
+def test_ambiguous_volume_and_ratio_do_not_pass_source_gate():
+    now = time.time()
+    day = today_str(now)
+    row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "volume": 2.5, "vol": 100000,
+           "server_ts": now, "trade_date": day, "open": 10.00, "low": 9.99,
+           "high": 10.35, "vwap": 10.10, "source": "feed"}
+    ev = build_event(row, code="300001", now=now, trade_date=day)
+    assert ev.extra["open_low_ablation_source_verified"] is False
+    row.update(volume_source="vol", ratio_source="ratio_attr_volume_ratio")
+    ev = build_event(row, code="300001", now=now, trade_date=day)
+    assert ev.extra["open_low_ablation_source_verified"] is True
+    assert ev.extra["open_low_ablation_volume"] == 100000
+    row["ratio_source"] = "turnover_pct_unusable_for_volume_ratio"
+    assert build_event(row, code="300001", now=now, trade_date=day).extra["open_low_ablation_source_verified"] is False
 
 
 def test_new_pattern_does_not_change_online_decision(monkeypatch, tmp_path):
@@ -437,13 +462,61 @@ def test_shadow_detects_real_pattern_only_for_display(monkeypatch, tmp_path):
     now = time.time()
     row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "server_ts": now,
            "trade_date": today_str(now), "open": 10.00, "low": 9.99, "high": 10.35,
-           "vwap": 10.10, "amount": 900000000, "volume": 70000, "source": "feed"}
+           "vwap": 10.10, "amount": 900000000, "volume": 70000, "source": "feed",
+           "volume_source": "volume_unit_shares_accepted", "ratio_source": "ratio_attr_volume_ratio"}
     shadow = FusionShadow(config={"enabled": True, "shadow_only": True, "sample_interval_s": 0}, root=str(tmp_path))
     monkeypatch.setattr(shadow, "_save_tracker_locked", lambda **kwargs: None)
     rec = shadow.observe("300001", row, now=now, force=True)
     assert PATTERN_OPEN_LOW_VWAP_SURGE in rec["patterns"]
     assert PATTERN_OPEN_LOW_VWAP_SURGE not in rec["event_snapshot"]["extra"]["patterns"]
     shadow.close()
+
+
+def test_production_shaped_quote_displays_without_ablation_metadata(monkeypatch, tmp_path):
+    from ats.fusion.shadow import FusionShadow
+    now = time.time()
+    row = {"trade": 10.25, "percent": 2.5, "ratio": 4.2, "volume": 1.5, "vol": 100000,
+           "ticktime": pd.Timestamp.fromtimestamp(now), "dt": today_str(now), "open": 10.0,
+           "low": 9.99, "high": 10.35, "vwap": 10.10}
+    results = []
+    for i, tick in enumerate((now - 1, now - 86400)):
+        data = dict(row, ticktime=pd.Timestamp.fromtimestamp(tick), server_ts=now)
+        shadow = FusionShadow(config={"enabled": True, "shadow_only": True, "sample_interval_s": 0}, root=str(tmp_path / str(i)))
+        monkeypatch.setattr(shadow, "_save_tracker_locked", lambda **kwargs: None)
+        rec = shadow.observe("300001", data, now=now, force=True, source="strategy_observation")
+        assert rec is not None
+        results.append(rec)
+        shadow.close()
+    assert PATTERN_OPEN_LOW_VWAP_SURGE in results[0]["patterns"]
+    assert results[0]["event_snapshot"]["extra"]["open_low_ablation_source_verified"] is False
+    assert PATTERN_OPEN_LOW_VWAP_SURGE not in results[0]["event_snapshot"]["extra"]["patterns"]
+    assert PATTERN_OPEN_LOW_VWAP_SURGE not in results[1]["patterns"]
+    no_volume_ratio = dict(row)
+    no_volume_ratio.pop("volume")
+    ev = build_event(no_volume_ratio, code="300001", now=now + 1, trade_date=today_str(now))
+    assert ev.extra["open_low_display_source_valid"] is False
+    no_volume_ratio["volume"] = 1.5
+    no_volume_ratio["vwap_source"] = "fallback"
+    ev = build_event(no_volume_ratio, code="300001", now=now + 1, trade_date=today_str(now))
+    assert ev.extra["open_low_display_source_valid"] is False
+
+
+def test_ablation_orders_same_second_sequences_without_false_confirmation():
+    now = time.time() - 60
+    day = today_str(now)
+    row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "server_ts": now, "trade_date": day,
+           "open": 10.0, "low": 9.99, "high": 10.35, "vwap": 10.10, "volume": 10000,
+           "source": "feed", "volume_source": "volume_unit_shares_accepted", "ratio_source": "ratio_attr_volume_ratio",
+           "open_low_sequence_scope": "per_code", "open_low_stream_complete": True}
+    def rec(seq, ts, price=10.25):
+        ev = build_event(dict(row, server_ts=ts, trade=price, open_low_quote_seq=seq), code="300001", now=ts, trade_date=day)
+        return {"event_snapshot": ev.to_dict(), "trade_date": day, "ts": ts}
+    a, b, c = rec(1, now), rec(2, now), rec(3, now + 40)
+    def hits(records):
+        return run_l1_ablation(records)["experiments"]["open_low_vwap_ablation"]["open_low_vwap_hit_count"]
+    assert hits([a, b]) == 0
+    assert hits([c, b, a]) == hits([a, b, c]) == 1
+    assert hits([a, rec(2, now, price=10.0), c]) == 0
 
 
 def test_existing_vwap_fallback_is_frozen():

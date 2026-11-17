@@ -3,7 +3,6 @@ import json
 import os
 import time
 import threading
-import tracemalloc
 import numpy as np
 import pytest
 
@@ -310,20 +309,39 @@ def test_full_history_keeps_first_observation_extrema_and_uses_less_memory(tmp_p
                        fusion={"tier": 1}, writer_pid=123, observation_evidence=evidence if i == 0 else {"detail": evidence},
                        track={"stage": "ENTERED"})
             stream.write(json.dumps(row) + "\n")
-    tracemalloc.start()
     plain, errors = read_paths([str(path)])
-    plain_bytes = tracemalloc.get_traced_memory()[0]
     expected = build_cross_day({day: {"000001": plain}}, day)
     del plain
-    tracemalloc.stop()
-    tracemalloc.start()
     series, errors = paper_follow.read_shadow_days(str(tmp_path), day)
-    packed_bytes = tracemalloc.get_traced_memory()[0]
-    tracemalloc.stop()
     assert not errors and len(series[day]["000001"]) == 5001
     assert build_cross_day(series, day) == expected
     assert expected[0]["first_ts"] == stamp
     assert expected[0]["high"] == 12 and expected[0]["low"] == 9
+    # 并行运行的异步写线程也会被 tracemalloc 计入；隔离进程只衡量这两条读取路径。
+    import subprocess
+    import sys
+    probe = '''
+import json, sys, tracemalloc
+from ats.fusion.shadow_io import read_paths
+from ats.fusion.paper_follow import read_shadow_days
+tracemalloc.start()
+plain, errors = read_paths([sys.argv[1]])
+plain_bytes = tracemalloc.get_traced_memory()[0]
+assert not errors
+del plain
+tracemalloc.stop()
+tracemalloc.start()
+series, errors = read_shadow_days(sys.argv[2], sys.argv[3])
+packed_bytes = tracemalloc.get_traced_memory()[0]
+assert not errors and len(series[sys.argv[3]]["000001"]) == 5001
+tracemalloc.stop()
+print("MEMORY_RESULT=" + json.dumps([plain_bytes, packed_bytes]))
+'''
+    from sys_utils import get_app_root
+    proc = subprocess.run([sys.executable, "-B", "-c", probe, str(path), str(tmp_path), day],
+                          cwd=get_app_root(), capture_output=True, text=True, encoding="utf-8", timeout=120, check=True)
+    result_line = next(line for line in proc.stdout.splitlines() if line.startswith("MEMORY_RESULT="))
+    plain_bytes, packed_bytes = json.loads(result_line.split("=", 1)[1])
     assert packed_bytes < plain_bytes / 2
     print(f"history_rows=5001 plain_heap={plain_bytes} packed_heap={packed_bytes}")
     from ats.ui import fusion_ladder_dialog as ui

@@ -1,5 +1,6 @@
 """FusionShadow live quote quantity and ratio contracts."""
 from types import SimpleNamespace
+import threading
 
 import pandas as pd
 import pytest
@@ -12,6 +13,7 @@ from ats.fusion.adapter import today_str
 
 class _CaptureHotPool:
     def __init__(self):
+        self._state_lock = threading.RLock()
         self.config = SimpleNamespace(min_valid_members=1)
         self.market_evidence = {}
         self.captured = None

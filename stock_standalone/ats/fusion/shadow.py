@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import os
 import sys
@@ -264,6 +265,7 @@ class FusionShadow:
         self._daily_open_low_completed_day: str = ""
         self._daily_open_low_state: Tuple[str, Dict[str, Dict[str, Any]]] = ("", {})
         self._daily_open_low_perf: Dict[str, float] = {}
+        self._daily_open_low_fingerprint = None
         self.alert_callback: Optional[Callable[[str, str, str], None]] = None
         FusionShadow._ACTIVE_INSTANCE = self
 
@@ -655,11 +657,19 @@ class FusionShadow:
                         cushion_roll=_cushion_roll,
                         struct_status=_tl.status,
                         vol_dry=float(event.extra.get("vol_dry") or (snap or {}).get("vol_dry") or 1.0),
-                        day_low=event.day_low if event.extra.get("open_low_ablation_source_verified") is True else 0.0,
-                        day_high=event.day_high if event.extra.get("open_low_ablation_source_verified") is True else 0.0,
-                        vwap=event.vwap if event.extra.get("open_low_ablation_source_verified") is True else 0.0,
                     )
                 )
+                # 展示只用同一原始报价行的可核验字段；不把展示形态送入线上评分。
+                if event.extra.get("open_low_display_source_valid") is True:
+                    display_patterns = detect_patterns(
+                        price=event.price, day_open=event.day_open, day_low=event.day_low,
+                        day_high=event.day_high, vwap=float(event.extra["open_low_display_vwap"]),
+                        ma5=0.0, ma10=0.0, ma20=0.0, pct=event.pct, ret_std20=0.0,
+                        vol_ratio=float(event.extra["open_low_display_vol_ratio"]), rs5=0.0, mkt_ret5=0.0,
+                        min_vwap_cushion=_min_cushion, cushion_roll=_cushion_roll,
+                    )
+                    if PATTERN_OPEN_LOW_VWAP_SURGE in display_patterns:
+                        patterns.append(PATTERN_OPEN_LOW_VWAP_SURGE)
                 if reset_wave and PATTERN_LATENT_BREAK not in patterns:
                     patterns.append(PATTERN_LATENT_BREAK)
 
@@ -784,8 +794,8 @@ class FusionShadow:
                 fusion = self.engine.evaluate(
                     event, regime, now=now, cuts=active_cuts, tier_floor=_floor
                 )
-                if patterns:
-                    for p in patterns:
+                if online_patterns:
+                    for p in online_patterns:
                         tag = "形态:{}".format(p)
                         if tag not in fusion.evidence:
                             fusion.evidence.append(tag)
@@ -1310,7 +1320,9 @@ class FusionShadow:
         for date_col in ("dt", "trade_date", "date"):
             if date_col in cols:
                 ser = df_all_data[date_col]
-                if ser.isna().any() or not ser.astype(str).str.strip().str[:10].eq(day).all():
+                if ser.isna().any():
+                    return
+                if not ser.eq(day).all() and not ser.astype(str).str.strip().str[:10].eq(day).all():
                     return
                 break
         else:
@@ -1332,6 +1344,41 @@ class FusionShadow:
         if k < 1:
             return
 
+        # 未获得完整股票集合和历史窗口的明确证明时，不能封存当日。
+        attrs = getattr(df_all_data, "attrs", {})
+        expected_codes = attrs.get("daily_open_low_expected_codes")
+        expected_window = attrs.get("daily_open_low_expected_window")
+        complete = False
+        if (attrs.get("daily_open_low_complete") is True and attrs.get("daily_open_low_immutable") is True
+                and isinstance(expected_codes, (list, tuple, set))):
+            try:
+                expected = {str(c).split(".")[0].zfill(6) for c in expected_codes}
+                actual = {str(c).split(".")[0].zfill(6) for c in df_all_data.index}
+                complete = bool(expected and expected == actual and int(expected_window) >= max_k and k >= int(expected_window))
+            except (TypeError, ValueError):
+                complete = False
+
+        # 未证明完整的帧仍可增量更新；内容不变时避免逐帧重算。
+        relevant = [date_col] + [f"last{kind}{d}d" for d in range(1, k + 1)
+                                 for kind in ("o", "l", "h", "p")]
+        if f"lastp{k + 1}d" in cols:
+            relevant.append(f"lastp{k + 1}d")
+        fingerprint = None
+        try:
+            digest = hashlib.blake2b(digest_size=16)
+            digest.update(pd.util.hash_pandas_object(df_all_data.index, index=False).to_numpy(copy=False).tobytes())
+            for column in relevant:
+                values = df_all_data[column].to_numpy(copy=False)
+                digest.update(column.encode("utf-8"))
+                digest.update(str(values.dtype).encode("ascii"))
+                if values.dtype.hasobject:
+                    digest.update(pd.util.hash_pandas_object(df_all_data[column], index=False).to_numpy(copy=False).tobytes())
+                else:
+                    digest.update(values.tobytes())
+            fingerprint = (day, k, complete, digest.digest())
+        except Exception as exc:
+            logger.debug("[FusionShadow] 日线帧无法生成签名，回退正常计算: %s", exc)
+
         lock = getattr(self, "_daily_open_low_lock", None)
         if lock is None:
             lock = self._daily_open_low_lock = threading.Lock()
@@ -1339,9 +1386,12 @@ class FusionShadow:
             self._daily_open_low_completed_day = ""
             self._daily_open_low_state = ("", {})
             self._daily_open_low_perf = {}
+            self._daily_open_low_fingerprint = None
 
         with lock:
             if day <= self._daily_open_low_completed_day or day in self._daily_open_low_in_flight:
+                return
+            if fingerprint is not None and fingerprint == getattr(self, "_daily_open_low_fingerprint", None):
                 return
             self._daily_open_low_in_flight.add(day)
 
@@ -1436,10 +1486,17 @@ class FusionShadow:
         finally:
             with lock:
                 self._daily_open_low_in_flight.discard(day)
-                if success and day > self._daily_open_low_completed_day:
-                    self._daily_open_low_state = (day, local_summary)
-                    self._daily_open_low_completed_day = day
-                    self._daily_open_low_perf = perf_metrics
+                if success and day >= self._daily_open_low_completed_day:
+                    old_day, old_summary = self._daily_open_low_state
+                    if old_day <= day:
+                        merged = dict(old_summary) if old_day == day and not complete else {}
+                        # 当前帧明确包含的股票，以新值为准；无效数据不能被旧值掩盖。
+                        merged.update(local_summary)
+                        self._daily_open_low_state = (day, merged)
+                        if complete:
+                            self._daily_open_low_completed_day = day
+                        self._daily_open_low_fingerprint = fingerprint
+                        self._daily_open_low_perf = perf_metrics
 
     def get_daily_open_low_info(self, code: str, expected_day: str) -> Dict[str, Any]:
         """按代码读取当日日线光脚预计算摘要，读取端严格核对 trade_date == expected_day。"""

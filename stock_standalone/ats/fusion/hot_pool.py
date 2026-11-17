@@ -24,6 +24,7 @@ import time
 import copy
 import tempfile
 import threading
+from collections import Counter
 from functools import wraps
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -32,6 +33,14 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from ats.fusion.sector import SectorMap, ThemeMap, get_sector_map, get_theme_map
 from ats.fusion.structure_strength import build_structure_strength
 from ats.snapshot_codec import SnapshotLock
+
+
+def _pending_open_low_key(alert):
+    if alert.get("transition") == "OPEN_LOW_VWAP_CONFIRMED" and alert.get("notification_delivered") is False:
+        key = (alert.get("trade_date"), alert.get("code"), alert.get("seat"))
+        if all(isinstance(item, str) for item in key):
+            return key
+    return None
 
 def _app_root() -> str:
     from sys_utils import get_app_root
@@ -748,6 +757,7 @@ class HotPoolState:
         self.events_log: List[Dict[str, Any]] = []
         self.alerts_log: List[Dict[str, Any]] = []
         self._emitted_alert_keys: Set[Tuple[str, str, str, str]] = set() # (day, code, transition, pulse_id)
+        self._uncertain_callback_keys: Set[Tuple[str, str, str, str]] = set()
 
         # 板块第一龙头跟踪 (sector -> code)
         self.prime_leader_by_sector: Dict[str, str] = {}
@@ -1699,6 +1709,7 @@ class HotPoolState:
                 self._deliver_alert(alert, st)
             else:
                 alert["notification_suppressed"] = "not_final_seat"
+        pending_shape = Counter(key for a in self.alerts_log if (key := _pending_open_low_key(a)) is not None)
         for code in sorted(self.seats):
             if code in transitioned_codes:
                 continue
@@ -1713,13 +1724,10 @@ class HotPoolState:
                 continue
             if (trade_date, st.code, "OPEN_LOW_VWAP_CONFIRMED", "0") in self._emitted_alert_keys:
                 continue
-            if any(a.get("trade_date") == trade_date and a.get("code") == code
-                   and a.get("transition") == "OPEN_LOW_VWAP_CONFIRMED"
-                   and a.get("seat") == st.seat
-                   and a.get("notification_delivered") is False for a in self.alerts_log):
+            if pending_shape.get((trade_date, code, st.seat), 0):
                 continue
             suffix = self._build_open_low_multiday_suffix(st, trade_date, event_ts)
-            self._emit_alert(
+            emitted_alert, evicted_alerts = self._emit_alert(
                 "OPEN_LOW_VWAP_CONFIRMED",
                 st,
                 event_ts,
@@ -1728,6 +1736,14 @@ class HotPoolState:
                 pulse_id="0",
                 extra_fields={"open_low_multiday_suffix": suffix},
             )
+            for evicted in evicted_alerts:
+                key = _pending_open_low_key(evicted)
+                if key is not None:
+                    pending_shape[key] -= 1
+            if emitted_alert is not None:
+                key = _pending_open_low_key(emitted_alert)
+                if key is not None:
+                    pending_shape[key] += 1
         if self.notifications_enabled and not _is_running_pytest():
             for alert in self.alerts_log:
                 if (alert.get("notification_delivered") is False
@@ -1952,17 +1968,18 @@ class HotPoolState:
                 and r.get("open_low_close_held") is True)
         )
         today_confirmed = 1 if st.evidence.get("open_low_vwap_confirmed") is True else 0
-        total_verified_close = hist_verified_close + today_confirmed
-        if hist_verified_close >= 1 and total_verified_close >= 2:
-            prefix += f"；历史观察记录出现{total_verified_close}次"
+        if hist_verified_close >= 1 and today_confirmed:
+            prefix += f"；历史收盘核验{hist_verified_close}次，今日盘中再次确认"
         elif daily_ok:
             k_win = int(daily_ol.get("total_k") or daily_ol.get("window") or 0)
-            b_days = int(daily_ol.get("bullish_days") or 0) + today_confirmed
-            r_days = int(daily_ol.get("rising_days") or 0) + today_confirmed
-            if k_win > 0 and b_days >= 2 and int(daily_ol.get("bullish_days") or 0) >= 1:
-                prefix += f"；近{k_win + 1}日日线光脚阳线{b_days}次"
-            elif k_win > 0 and r_days >= 2 and int(daily_ol.get("rising_days") or 0) >= 1:
-                prefix += f"；近{k_win + 1}日开盘近最低上涨{r_days}次"
+            valid_k = int(daily_ol.get("window") or k_win)
+            window_text = f"近{k_win}日" + (f"（有效{valid_k}日）" if valid_k < k_win else "")
+            b_days = int(daily_ol.get("bullish_days") or 0)
+            r_days = int(daily_ol.get("rising_days") or 0)
+            if k_win > 0 and b_days >= 1:
+                prefix += f"；截至上一交易日{window_text}日线光脚阳线{b_days}次"
+            elif k_win > 0 and r_days >= 1:
+                prefix += f"；截至上一交易日{window_text}开盘近最低上涨{r_days}次"
 
         local = st.evidence.get("local_turnover") or {}
         local_ts = _finite(local.get("last_ts"))
@@ -1979,11 +1996,11 @@ class HotPoolState:
         price: float,
         pulse_id: str = "0",
         extra_fields: Optional[Dict[str, Any]] = None,
-    ) -> None:
+    ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         """按 (day, code, transition, pulse_id) 幂等去重发提示，并接入 AlertNotifier 通道。"""
         key = (st.trade_date, st.code, transition, pulse_id)
         if key in self._emitted_alert_keys:
-            return
+            return None, []
         if transition != "OPEN_LOW_VWAP_CONFIRMED":
             self._emitted_alert_keys.add(key)
 
@@ -2011,18 +2028,21 @@ class HotPoolState:
         if extra_fields:
             alert.update(extra_fields)
         self.alerts_log.append(alert)
+        evicted_alerts = []
         if len(self.alerts_log) > 300:
+            evicted_alerts = self.alerts_log[:50]
             del self.alerts_log[:50]
 
         # 🛡️ 席位容量超额挤出属于常规容量维护，仅记录日志，绝不进行高频突发报警打扰
         if transition == "EVICTED" and "capacity_exceeded" in str(reason):
-            return
+            return alert, evicted_alerts
         if not self.notifications_enabled:
-            return
+            return alert, evicted_alerts
         if self._frame_alerts is not None:
             self._frame_alerts.append((alert, st))
-            return
+            return alert, evicted_alerts
         self._deliver_alert(alert, st)
+        return alert, evicted_alerts
 
     def _deliver_alert(self, alert, st):
         transition, reason = alert["transition"], alert["reason"]
@@ -2038,6 +2058,9 @@ class HotPoolState:
             alert.pop("open_low_multiday_suffix", None)
             reason = str(reason).removesuffix("_open_low")
             alert["reason"] = reason
+        is_shape = transition == "OPEN_LOW_VWAP_CONFIRMED" or alert.get("merged_open_low_vwap") is True
+        if is_shape and shape_key in self._uncertain_callback_keys:
+            alert["callback_acceptance_unknown"] = True
         delivered = False
 
         # 1. 提取真实中文股票名 (sys_utils.resolve_stock_name 与 ats.fusion.names.name_of)
@@ -2092,10 +2115,15 @@ class HotPoolState:
             return
 
         # 3. 统一系统级回调投递 (直连 instock_MonitorTK._safe_on_voice_alert，进入弹窗与时间队列)
-        if getattr(self, 'alert_callback', None) is not None:
+        if getattr(self, 'alert_callback', None) is not None and not alert.get("callback_acceptance_unknown"):
             try:
                 result = self.alert_callback(st.code, stock_name, alert_reason)
-                delivered = result is not False
+                delivered = result is True
+                if result is None:
+                    # 旧回调可能已产生副作用但没有回执，不能盲目重复调用。
+                    alert["callback_acceptance_unknown"] = True
+                    if is_shape:
+                        self._uncertain_callback_keys.add(shape_key)
             except Exception:
                 logger.warning("[HotPool] 系统通知回调失败: %s", st.code, exc_info=True)
 
@@ -2116,13 +2144,22 @@ class HotPoolState:
                         source="梯度热榜",
                         alert_only=True,
                     )
-                    delivered = delivered or result is not False
+                    delivered = delivered or result is True
         except Exception:
             logger.warning("[HotPool] Qt 通知投递失败，将重试: %s", st.code, exc_info=True)
         alert["name"] = stock_name
         alert["notification_delivered"] = delivered
-        alert["notification_retry_after"] = time.time() + 5.0
+        alert["notification_delivery_state"] = "accepted" if delivered else (
+            "unknown" if alert.get("callback_acceptance_unknown") else "not_accepted")
+        delay = 5.0
+        if not delivered and alert.get("callback_acceptance_unknown"):
+            attempts = int(alert.get("notification_unknown_attempts") or 0) + 1
+            alert["notification_unknown_attempts"] = attempts
+            delay = min(300.0, 30.0 * (2 ** min(attempts - 1, 4)))
+        alert["notification_retry_after"] = time.time() + delay
         if delivered:
+            if is_shape:
+                self._uncertain_callback_keys.discard(shape_key)
             if transition == "OPEN_LOW_VWAP_CONFIRMED":
                 self._emitted_alert_keys.add((
                     alert.get("trade_date", st.trade_date),
@@ -2296,6 +2333,7 @@ class HotPoolState:
             snap.events_log = list(self.events_log[-300:]) if self.events_log else []
             snap.alerts_log = list(self.alerts_log[-300:]) if self.alerts_log else []
             snap._emitted_alert_keys = set(self._emitted_alert_keys)
+            snap._uncertain_callback_keys = set(self._uncertain_callback_keys)
             snap.prime_leader_by_sector = dict(self.prime_leader_by_sector)
 
             snap.market_evidence = dict(self.market_evidence)
@@ -2336,6 +2374,7 @@ class HotPoolState:
             "events_log": self.events_log[-500:],
             "alerts_log": self.alerts_log[-300:],
             "emitted_alert_keys": sorted(self._emitted_alert_keys),
+            "uncertain_callback_keys": sorted(self._uncertain_callback_keys),
             "prime_leader_by_sector": dict(self.prime_leader_by_sector),
             "pulses": {k: vars(p) for k, p in self.sector_engine.pulses.items()},
             "price_windows": {c: list(self.sector_engine._price_windows[c]) for c in active_codes if c in self.sector_engine._price_windows},
@@ -2417,6 +2456,7 @@ class HotPoolState:
             instance._recovery_warmup_until = instance.last_valid_ts + instance.config.pulse_window_sec
             instance._recovery_needs_warmup = True
         instance._emitted_alert_keys.update(tuple(k) for k in data.get("emitted_alert_keys", []))
+        instance._uncertain_callback_keys.update(tuple(k) for k in data.get("uncertain_callback_keys", []))
 
         # 恢复已发提示 key（保留原始 pulse_id，闭环去重幂等）
         for al in instance.alerts_log:
@@ -2424,6 +2464,8 @@ class HotPoolState:
             tr = al.get("transition", "")
             td = al.get("trade_date", "")
             cd = al.get("code", "")
+            if al.get("callback_acceptance_unknown") and al.get("notification_delivered") is not True and (tr == "OPEN_LOW_VWAP_CONFIRMED" or al.get("merged_open_low_vwap") is True):
+                instance._uncertain_callback_keys.add((td, cd, "OPEN_LOW_VWAP_CONFIRMED", pid if tr == "OPEN_LOW_VWAP_CONFIRMED" else "0"))
             if tr == "OPEN_LOW_VWAP_CONFIRMED":
                 if al.get("notification_delivered") is True:
                     instance._emitted_alert_keys.add((td, cd, tr, pid))

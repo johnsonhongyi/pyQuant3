@@ -486,6 +486,24 @@ def run_l1_ablation(
     返回每个实验组的档位分布、平均 rar、与基线档位一致率及升降档转移统计。
     """
     valid_records = [r for r in records if not r.get("checkpoint_kind")]
+    def order_key(record):
+        snapshot = record.get("event_snapshot")
+        snapshot = snapshot if isinstance(snapshot, dict) else {}
+        try:
+            ts = float(snapshot.get("ts") or record.get("ts") or 0.0)
+            ts = ts if math.isfinite(ts) else 0.0
+        except (TypeError, ValueError, OverflowError):
+            ts = 0.0
+        try:
+            seq = int(record.get("seq_no") or 0)
+        except (TypeError, ValueError, OverflowError):
+            seq = 0
+        extra = snapshot.get("extra") if isinstance(snapshot.get("extra"), dict) else {}
+        quote_seq = extra.get("open_low_ablation_quote_seq")
+        quote_seq = quote_seq if isinstance(quote_seq, int) and not isinstance(quote_seq, bool) and quote_seq > 0 else 0
+        return (ts, str(snapshot.get("code") or record.get("code") or ""),
+                str(snapshot.get("source") or record.get("source") or ""), quote_seq, seq)
+    valid_records.sort(key=order_key)
 
     exp_configs: Dict[str, Dict[str, Any]] = {
         "baseline": dict(base_params or {}),
@@ -537,6 +555,7 @@ def run_l1_ablation(
         ol_rars: List[float] = []
         day_open_coverage_count = 0
         open_low_vwap_hit_count = 0
+        open_low_incomplete_stream_count = 0
         open_low_streaks = {}
         from ats.fusion.hot_pool_history import advance_open_low_streak
         from ats.fusion.structure_strength import build_structure_strength
@@ -570,10 +589,15 @@ def run_l1_ablation(
             quote_ts = ev.extra.get("open_low_ablation_quote_ts")
             volume = ev.extra.get("open_low_ablation_volume")
             identity = ev.extra.get("open_low_ablation_source_identity")
+            quote_seq = ev.extra.get("open_low_ablation_quote_seq")
+            stream_ok = (ev.extra.get("open_low_ablation_stream_complete") is True
+                         and isinstance(quote_seq, int) and not isinstance(quote_seq, bool) and quote_seq > 0)
             metadata_ok = (isinstance(quote_ts, (int, float)) and math.isfinite(quote_ts)
                            and isinstance(volume, (int, float)) and math.isfinite(volume) and volume > 0
-                           and isinstance(identity, list) and len(identity) == 4
+                           and isinstance(identity, list) and len(identity) == 6
                            and all(isinstance(part, str) for part in identity))
+            if metadata_ok and not stream_ok:
+                open_low_incomplete_stream_count += 1
             frame_ok = (
                 ev.extra.get("day_open_verified") is True
                 and ev.extra.get("vwap_source") in ("explicit", "amount_vol")
@@ -583,7 +607,7 @@ def run_l1_ablation(
                 and math.isfinite(ev.freshness_s) and 0 <= ev.freshness_s <= float(engine.veto_params.get("stale_seconds", 20.0))
                 and ev.ts > 0 and ev.trade_date == today_str(ev.ts)
                 and str(rec.get("trade_date") or ev.trade_date) == ev.trade_date
-                and metadata_ok and 0 <= ev.ts - quote_ts <= 20.0
+                and metadata_ok and stream_ok and 0 <= ev.ts - quote_ts <= 20.0
                 and today_str(quote_ts) == ev.trade_date
                 and PATTERN_OPEN_LOW_VWAP_SURGE in detected_pats
             )
@@ -596,15 +620,17 @@ def run_l1_ablation(
             streak_key = (ev.code, ev.trade_date)
             old = open_low_streaks.get(streak_key)
             matched_open_low = False
-            if metadata_ok and ev.code:
-                if old and quote_ts <= old[2]:
+            if metadata_ok and stream_ok and ev.code:
+                if old and (quote_ts < old[5] or (quote_ts == old[5] and quote_seq <= old[4])):
                     pass  # 重复或迟到报价不推进，也不计命中。
                 else:
-                    same_source = bool(old and old[0] == identity)
+                    same_source = bool(old and old[0] == identity and quote_seq == old[4] + 1)
                     first, last, count, matched_open_low = advance_open_low_streak(
                         old[1] if same_source else 0.0, old[2] if same_source else 0.0,
                         old[3] if same_source else 0, quote_ts, frame_ok)
-                    open_low_streaks[streak_key] = (identity, first, last, count)
+                    if old and quote_ts == old[5]:
+                        matched_open_low = False  # 同秒仍记录序号，但不重复计命中。
+                    open_low_streaks[streak_key] = (identity, first, last, count, quote_seq, quote_ts)
             elif ev.code:
                 open_low_streaks.pop(streak_key, None)
             if matched_open_low:
@@ -632,6 +658,8 @@ def run_l1_ablation(
                 "day_open_coverage_count": day_open_coverage_count,
                 "open_low_vwap_hit_count": open_low_vwap_hit_count,
                 "open_low_vwap_boost": boost,
+                "open_low_incomplete_stream_count": open_low_incomplete_stream_count,
+                "admission_eligible": False,
             },
         )
 

@@ -297,7 +297,7 @@ def test_same_frame_transition_merges_alert_reason():
     state = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
     state.notifications_enabled = True
     delivered_msgs = []
-    state.alert_callback = lambda code, name, reason: delivered_msgs.append((code, name, reason))
+    state.alert_callback = lambda code, name, reason: (delivered_msgs.append((code, name, reason)), True)[1]
 
     # 预置候选，首帧尚未站上 10V 且不满足底部席位（amp_6d=25），先积累光脚第 1 帧
     daily_high_10v = dict(DAILY_OK, vwap10=10.45, vwap_prev9_value=104500.0, amp_6d=25.0)
@@ -343,7 +343,7 @@ def test_carried_seat_independent_alert_and_restart_dedup():
     state = HotPoolState(sector_engine=_make_sector_engine(["000001", "000002"]))
     state.notifications_enabled = True
     delivered_msgs = []
-    state.alert_callback = lambda code, name, reason: delivered_msgs.append((code, name, reason))
+    state.alert_callback = lambda code, name, reason: (delivered_msgs.append((code, name, reason)), True)[1]
 
     # 昨日状态：000001 为实时核验+收盘守住；000002 为分钟代理
     from ats.fusion.hot_pool import StockSeatState
@@ -399,7 +399,7 @@ def test_carried_seat_independent_alert_and_restart_dedup():
 
     msg_by_code = {code: reason for code, _name, reason in delivered_msgs}
     assert f"{DAY1}开盘接近最低并守住分时均价，今日再次确认" in msg_by_code["000001"]
-    assert "历史观察记录出现2次" in msg_by_code["000001"]
+    assert "历史收盘核验1次，今日盘中再次确认" in msg_by_code["000001"]
     assert "量价承接确认" in msg_by_code["000001"]
     assert "主动买盘" not in msg_by_code["000001"]
 
@@ -410,7 +410,7 @@ def test_carried_seat_independent_alert_and_restart_dedup():
     # 持久化恢复后不再重复播报
     restored = HotPoolState.from_dict(state.to_dict())
     restored_msgs = []
-    restored.alert_callback = lambda code, name, reason: restored_msgs.append((code, name, reason))
+    restored.alert_callback = lambda code, name, reason: (restored_msgs.append((code, name, reason)), True)[1]
     t4 = _ts(DAY2, "09:43:30")
     restored.step_frame(
         DAY2, t4,
@@ -428,7 +428,7 @@ def test_notification_switch_and_delivery_state(monkeypatch):
     state = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
     state.notifications_enabled = False
     delivered = []
-    state.alert_callback = lambda code, name, reason: delivered.append((code, reason))
+    state.alert_callback = lambda code, name, reason: (delivered.append((code, reason)), True)[1]
     from ats.fusion.hot_pool import StockSeatState
     state.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY2, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
 
@@ -459,7 +459,7 @@ def test_notification_switch_and_delivery_state(monkeypatch):
     restored_fail = HotPoolState.from_dict(state_fail.to_dict())
     assert (DAY2, "000001", "OPEN_LOW_VWAP_CONFIRMED", "0") not in restored_fail._emitted_alert_keys
     recovered_msgs = []
-    restored_fail.alert_callback = lambda code, name, reason: recovered_msgs.append(reason)
+    restored_fail.alert_callback = lambda code, name, reason: (recovered_msgs.append(reason), True)[1]
     restored_fail.alerts_log[-1]["notification_retry_after"] = 0
     monkeypatch.setattr("ats.fusion.hot_pool._is_running_pytest", lambda: False)
     restored_fail.step_frame(DAY2, t3, {"000001": _live_quote(t3)}, lambda c, d: DAILY_OK)
@@ -470,7 +470,7 @@ def test_notification_switch_and_delivery_state(monkeypatch):
     state_cap = HotPoolState(sector_engine=_make_sector_engine(["000001", "000002"]))
     state_cap.config.max_trend_watch = 1
     cap_msgs = []
-    state_cap.alert_callback = lambda code, name, reason: cap_msgs.append((code, reason))
+    state_cap.alert_callback = lambda code, name, reason: (cap_msgs.append((code, reason)), True)[1]
     state_cap.carry_from_previous_day(DAY2, {"000002": StockSeatState(code="000002", trade_date=DAY2, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
     state_cap.seed_from_daily_context(DAY2, ["000001"], lambda c, d: dict(DAILY_OK, is_structure_prejudged=True), seed_ts=t1 - 600)
     # 000002 分更高占据唯一席位，000001 在帧内被挤出
@@ -654,6 +654,8 @@ def test_history_close_unknown_and_replay_open_source():
 
 
 def test_daily_open_low_precompute_gate_and_atomic_publish(monkeypatch, tmp_path):
+    from JohnsonUtil import commonTips as cct
+    monkeypatch.setattr(cct, "compute_lastdays", 2, raising=False)
     now_d1 = _ts(DAY1, "09:40:00")
     now_d2 = _ts(DAY2, "09:40:00")
     shadow = shadow_module.FusionShadow(root=str(tmp_path))
@@ -690,6 +692,7 @@ def test_daily_open_low_precompute_gate_and_atomic_publish(monkeypatch, tmp_path
         },
         index=["000001", "000002"],
     )
+    df_d1.attrs.update(daily_open_low_complete=True, daily_open_low_immutable=True, daily_open_low_expected_codes=list(df_d1.index), daily_open_low_expected_window=2)
     shadow._maybe_precompute_daily_open_low(df_d1, now_d1)
     assert shadow._daily_open_low_completed_day == DAY1
     info1 = shadow.get_daily_open_low_info("000001", DAY1)
@@ -710,6 +713,7 @@ def test_daily_open_low_precompute_gate_and_atomic_publish(monkeypatch, tmp_path
     shadow._daily_open_low_perf = prev_perf
 
     # 4) 跨日并发交错测试 A：D1 仍在计算中，D2 完成发布后，D1 正常完成不得覆盖 D2 或动 D2 in_flight
+    monkeypatch.setattr(cct, "compute_lastdays", 1, raising=False)
     shadow_a = shadow_module.FusionShadow(root=str(tmp_path / "a"))
     d1_entered = threading.Event()
     d1_release = threading.Event()
@@ -731,6 +735,8 @@ def test_daily_open_low_precompute_gate_and_atomic_publish(monkeypatch, tmp_path
         {"lasto1d": [20.0], "lastl1d": [20.0], "lasth1d": [20.5], "lastp1d": [20.4], "dt": [DAY2]},
         index=["000001"],
     )
+    for frame in (df_full_d1, df_full_d2):
+        frame.attrs.update(daily_open_low_complete=True, daily_open_low_immutable=True, daily_open_low_expected_codes=list(frame.index), daily_open_low_expected_window=1)
 
     t_d1 = threading.Thread(target=shadow_a._maybe_precompute_daily_open_low, args=(df_full_d1, now_d1), name="D1Worker")
     t_d1.start()
@@ -818,7 +824,7 @@ def test_notification_switch_blocks_callback_and_allows_retry(monkeypatch):
     monkeypatch.setattr("ats.ui.fusion_ladder_dialog.is_hot_pool_notification_enabled", lambda: enabled[0])
     state = HotPoolState()
     sent = []
-    state.alert_callback = lambda *args: sent.append(args)
+    state.alert_callback = lambda *args: (sent.append(args), True)[1]
     st = StockSeatState(code="000001", trade_date="2026-11-17", seat="TREND_WATCH")
     alert = {"transition": "OPEN_LOW_VWAP_CONFIRMED", "reason": "test", "trade_date": st.trade_date}
     state._deliver_alert(alert, st)
@@ -829,7 +835,9 @@ def test_notification_switch_blocks_callback_and_allows_retry(monkeypatch):
     assert (st.trade_date, st.code, "OPEN_LOW_VWAP_CONFIRMED", "0") in state._emitted_alert_keys
 
 
-def test_precompute_rejects_undated_or_mixed_date_frames():
+def test_precompute_rejects_undated_or_mixed_date_frames(monkeypatch):
+    from JohnsonUtil import commonTips as cct
+    monkeypatch.setattr(cct, "compute_lastdays", 1, raising=False)
     runner = FusionShadow.__new__(FusionShadow)
     now = time.mktime(time.strptime("2026-11-17 10:00:00", "%Y-%m-%d %H:%M:%S"))
     frame = pd.DataFrame({"lasto1d": [10, 10], "lastl1d": [10, 10],
@@ -840,6 +848,7 @@ def test_precompute_rejects_undated_or_mixed_date_frames():
     runner._maybe_precompute_daily_open_low(frame, now)
     assert not getattr(runner, "_daily_open_low_completed_day", "")
     frame["dt"] = "2026-11-17"
+    frame.attrs.update(daily_open_low_complete=True, daily_open_low_immutable=True, daily_open_low_expected_codes=list(frame.index), daily_open_low_expected_window=1)
     runner._maybe_precompute_daily_open_low(frame, now)
     assert runner._daily_open_low_completed_day == "2026-11-17"
 
@@ -870,7 +879,7 @@ def test_automatic_retry_deduplicates_pending_alerts(monkeypatch):
     state = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
     state.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
     sent = []
-    state.alert_callback = lambda *args: sent.append(args)
+    state.alert_callback = lambda *args: (sent.append(args), True)[1]
     t = _ts(DAY2, "09:40:00")
     for dt in (0, 40, 80):
         state.step_frame(DAY2, t + dt, {"000001": _live_quote(t + dt)}, lambda c, d: DAILY_OK)
@@ -879,7 +888,7 @@ def test_automatic_retry_deduplicates_pending_alerts(monkeypatch):
     pending[0]["notification_retry_after"] = 0
     state.alerts_log.append(copy.deepcopy(pending[0]))  # 兼容旧快照中已有多条待投递
     state = HotPoolState.from_dict(state.to_dict())
-    state.alert_callback = lambda *args: sent.append(args)
+    state.alert_callback = lambda *args: (sent.append(args), True)[1]
     enabled[0] = True
     state.step_frame(DAY2, t + 120, {"000001": _live_quote(t + 120)}, lambda c, d: DAILY_OK)
     assert len(sent) == 1
@@ -895,7 +904,7 @@ def test_retry_suppresses_expired_shape_and_keeps_merged_transition(monkeypatch)
     state = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
     state.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
     sent = []
-    state.alert_callback = lambda *args: sent.append(args)
+    state.alert_callback = lambda *args: (sent.append(args), True)[1]
     t = _ts(DAY2, "09:40:00")
     for dt in (0, 40):
         state.step_frame(DAY2, t + dt, {"000001": _live_quote(t + dt)}, lambda c, d: DAILY_OK)
@@ -943,7 +952,7 @@ def test_pending_shape_seat_change_and_merged_expiry(monkeypatch):
     state = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
     state.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
     sent = []
-    state.alert_callback = lambda *args: sent.append(args)
+    state.alert_callback = lambda *args: (sent.append(args), True)[1]
     t = _ts(DAY2, "09:40:00")
     for dt in (0, 40):
         state.step_frame(DAY2, t + dt, {"000001": _live_quote(t + dt)}, lambda c, d: DAILY_OK)
@@ -956,7 +965,7 @@ def test_pending_shape_seat_change_and_merged_expiry(monkeypatch):
 
     state2 = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
     state2.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
-    state2.alert_callback = lambda *args: sent.append(args)
+    state2.alert_callback = lambda *args: (sent.append(args), True)[1]
     state2.step_frame(DAY2, t, {"000001": _live_quote(t)}, lambda c, d: DAILY_OK)
     st = state2.seats["000001"]
     enabled[0] = False
@@ -982,3 +991,121 @@ def test_completed_precompute_does_not_scan_dates():
     shadow = FusionShadow.__new__(FusionShadow)
     shadow._daily_open_low_completed_day = DAY2
     shadow._maybe_precompute_daily_open_low(Frame(), _ts(DAY2, "10:00:00"))
+
+
+def test_partial_daily_frames_update_without_claiming_complete(monkeypatch):
+    from JohnsonUtil import commonTips as cct
+    monkeypatch.setattr(cct, "compute_lastdays", 1, raising=False)
+    shadow = FusionShadow.__new__(FusionShadow)
+    t = _ts(DAY2, "10:00:00")
+    row = {"dt": DAY2, "lasto1d": 10.0, "lastl1d": 10.0, "lasth1d": 10.5, "lastp1d": 10.2}
+    first = pd.DataFrame([row], index=["000001"])
+    shadow._maybe_precompute_daily_open_low(first, t)
+    assert shadow._daily_open_low_completed_day == ""
+    assert shadow.get_daily_open_low_info("000001", DAY2)["status"] == "ok"
+    assert shadow.get_daily_open_low_info("000001", DAY2)["prev1_bullish"] is True
+    first.loc["000001", "lastp1d"] = 9.9
+    shadow._maybe_precompute_daily_open_low(first, t + 0.5)
+    assert shadow.get_daily_open_low_info("000001", DAY2)["prev1_bullish"] is False
+    first.loc["000001", "lastp1d"] = np.nan
+    shadow._maybe_precompute_daily_open_low(first, t + 0.6)
+    assert shadow.get_daily_open_low_info("000001", DAY2)["status"] == "unknown"
+    second = pd.DataFrame([row, row], index=["000001", "000002"])
+    shadow._maybe_precompute_daily_open_low(second, t + 1)
+    assert shadow._daily_open_low_completed_day == ""
+    assert shadow.get_daily_open_low_info("000002", DAY2)["status"] == "ok"
+    second.attrs.update(daily_open_low_complete=True, daily_open_low_immutable=True, daily_open_low_expected_codes=["000001", "000002", "000003"], daily_open_low_expected_window=1)
+    shadow._maybe_precompute_daily_open_low(second, t + 2)
+    assert shadow._daily_open_low_completed_day == ""
+    second.attrs["daily_open_low_expected_codes"] = list(second.index)
+    second.attrs.pop("daily_open_low_immutable")
+    shadow._maybe_precompute_daily_open_low(second, t + 2.5)
+    assert shadow._daily_open_low_completed_day == ""
+    second.attrs["daily_open_low_immutable"] = True
+    monkeypatch.setattr(cct, "compute_lastdays", 2, raising=False)
+    shadow._maybe_precompute_daily_open_low(second, t + 3)
+    assert shadow._daily_open_low_completed_day == ""
+    monkeypatch.setattr(cct, "compute_lastdays", 1, raising=False)
+    shadow._maybe_precompute_daily_open_low(second, t + 4)
+    assert shadow._daily_open_low_completed_day == DAY2
+
+
+def test_unknown_callback_is_not_claimed_delivered_or_repeated(monkeypatch):
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.is_hot_pool_notification_enabled", lambda: True)
+    state = HotPoolState()
+    calls = []
+    state.alert_callback = lambda *args: calls.append(args)  # 旧接口没有接收回执
+    st = StockSeatState(code="000001", trade_date=DAY2, seat="TREND_WATCH")
+    alert = {"transition": "OPEN_LOW_VWAP_CONFIRMED", "reason": "test", "trade_date": DAY2}
+    state._deliver_alert(alert, st)
+    state._deliver_alert(alert, st)
+    assert len(calls) == 1 and not state._emitted_alert_keys
+    assert alert["notification_delivery_state"] == "unknown"
+    assert alert["notification_delivered"] is False
+    assert alert["notification_unknown_attempts"] == 2
+    assert alert["notification_retry_after"] >= time.time() + 55
+    restored = HotPoolState.from_dict(state.to_dict())
+    restored.alert_callback = lambda *args: calls.append(args)
+    replacement = {"transition": "OPEN_LOW_VWAP_CONFIRMED", "reason": "test", "trade_date": DAY2}
+    restored._deliver_alert(replacement, st)
+    assert len(calls) == 1 and replacement["notification_delivery_state"] == "unknown"
+
+
+def test_tk_callback_acknowledges_queue_acceptance():
+    import ast
+    import queue
+    from pathlib import Path
+    from sys_utils import get_app_root
+    path = Path(get_app_root()) / "instock_MonitorTK.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StockMonitorApp")
+    method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_safe_on_voice_alert")
+    ns = {"MAX_ALERT_POPUP_QUEUE": 10}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), ns)
+    owner = SimpleNamespace(_is_closing=True)
+    assert ns["_safe_on_voice_alert"](owner, "000001", "name", "msg") is False
+    owner = SimpleNamespace(_is_closing=False, _normalize_alert_code=lambda code: code,
+        _voice_popup_lock=threading.Lock(), _voice_popup_pending={}, _voice_popup_drain_scheduled=False,
+        tk_dispatch_queue=queue.Queue(), _drain_voice_alert_popups=lambda: None)
+    assert ns["_safe_on_voice_alert"](owner, "000001", "name", "msg") is True
+    assert owner.tk_dispatch_queue.qsize() == 1 and "000001" in owner._voice_popup_pending
+    assert ns["_safe_on_voice_alert"](owner, "000002", "name", "msg") is True
+    assert owner.tk_dispatch_queue.qsize() == 1 and "000002" in owner._voice_popup_pending
+
+
+def test_pending_index_matches_existing_scan_for_duplicates():
+    from collections import Counter
+    from ats.fusion.hot_pool import _pending_open_low_key
+    alerts = [
+        {"trade_date": DAY2, "code": "000001", "seat": "TREND_WATCH", "transition": "OPEN_LOW_VWAP_CONFIRMED", "notification_delivered": False},
+        {"trade_date": DAY2, "code": "000001", "seat": "TREND_WATCH", "transition": "OPEN_LOW_VWAP_CONFIRMED", "notification_delivered": False},
+        {"trade_date": DAY2, "code": "000002", "seat": "BOTTOM_WATCH", "transition": "OPEN_LOW_VWAP_CONFIRMED", "notification_delivered": True},
+    ]
+    index = Counter(key for alert in alerts if (key := _pending_open_low_key(alert)) is not None)
+    for code, seat in (("000001", "TREND_WATCH"), ("000002", "BOTTOM_WATCH"), ("000003", "CORE_LEADER")):
+        old = any(a.get("trade_date") == DAY2 and a.get("code") == code and a.get("transition") == "OPEN_LOW_VWAP_CONFIRMED"
+                  and a.get("seat") == seat and a.get("notification_delivered") is False for a in alerts)
+        assert bool(index.get((DAY2, code, seat), 0)) == old
+    index[_pending_open_low_key(alerts[0])] -= 1
+    assert index[(DAY2, "000001", "TREND_WATCH")] == 1
+
+
+def test_emit_reports_actual_trimmed_alerts():
+    state = HotPoolState()
+    state.notifications_enabled = False
+    state.alerts_log = [{"code": str(i)} for i in range(300)]
+    st = StockSeatState(code="000001", trade_date=DAY2, seat="TREND_WATCH")
+    alert, evicted = state._emit_alert("OPEN_LOW_VWAP_CONFIRMED", st, _ts(DAY2, "10:00:00"), "test", 10.0)
+    assert alert is state.alerts_log[-1]
+    assert len(evicted) == 50 and evicted[0]["code"] == "0"
+    assert len(state.alerts_log) == 251 and state.alerts_log[0]["code"] == "50"
+
+
+def test_daily_broadcast_excludes_today_from_completed_daily_counts():
+    state = HotPoolState()
+    st = StockSeatState(code="000001", trade_date=DAY2, seat="TREND_WATCH")
+    st.evidence = {"open_low_vwap_confirmed": True, "daily_open_low": {
+        "status": "ok", "trade_date": DAY2, "total_k": 5, "bullish_days": 1, "rising_days": 1}}
+    text = state._build_open_low_multiday_suffix(st, DAY2, _ts(DAY2, "10:00:00"))
+    assert "截至上一交易日近5日日线光脚阳线1次" in text
+    assert "日线光脚阳线2次" not in text
