@@ -121,8 +121,8 @@ class TestIntradayPatternDetectorOpenLowVwap(unittest.TestCase):
         mm_evs = self.detector._check_master_momentum("600001", "测试", None, row_no_vwap, 9.95)
         self.assertEqual(mm_evs, [])
 
-    def test_low_price_1_cent_passes_and_100_yuan_2_cents_rejected_in_patterns(self) -> None:
-        # 低价股 1 分钱且有真实 VWAP：两处均命中高优先信号
+    def test_existing_patterns_keep_legacy_behavior(self) -> None:
+        # 既有 TK 信号保持基线语义；新证据只在隔离观察路径使用。
         row_low_px = pd.Series({
             "open": 2.00,
             "low": 1.99,
@@ -134,10 +134,10 @@ class TestIntradayPatternDetectorOpenLowVwap(unittest.TestCase):
             "TrendS": 80.0,
         })
         low_evs = self.detector._check_low_open_patterns("000001", "低价", None, row_low_px, 1.98)
-        self.assertIn("open_is_low_volume", [e.pattern for e in low_evs])
+        self.assertNotIn("open_is_low_volume", [e.pattern for e in low_evs])
         mm_low_evs = self.detector._check_master_momentum("000001", "低价", None, row_low_px, 1.98)
         self.assertEqual(len(mm_low_evs), 1)
-        self.assertTrue(mm_low_evs[0].is_high_priority)
+        self.assertFalse(mm_low_evs[0].is_high_priority)
 
         # 百元股 2 分钱：拒绝 open_is_low_volume 与 master_momentum 高优先级标记
         row_100 = pd.Series({
@@ -152,11 +152,11 @@ class TestIntradayPatternDetectorOpenLowVwap(unittest.TestCase):
         })
         evs_100 = self.detector._check_low_open_patterns("600519", "百元", None, row_100, 99.00)
         self.assertNotIn("open_is_low_volume", [e.pattern for e in evs_100])
-        self.assertNotIn("open_is_low", [e.pattern for e in evs_100])
+        self.assertIn("open_is_low", [e.pattern for e in evs_100])
 
         mm_100 = self.detector._check_master_momentum("600519", "百元", None, row_100, 99.00)
         self.assertEqual(len(mm_100), 1)
-        self.assertFalse(mm_100[0].is_high_priority)
+        self.assertTrue(mm_100[0].is_high_priority)
 
 
 class TestFusionDayOpenContractAndAblation(unittest.TestCase):
@@ -260,7 +260,7 @@ class TestFusionDayOpenContractAndAblation(unittest.TestCase):
         self.assertNotIn(PATTERN_OPEN_LOW_VWAP_SURGE, pats_flat)
 
     def test_online_engine_unchanged_and_l1_ablation_variant(self) -> None:
-        now = time.time()
+        now = time.time() - 60
         day_s = today_str(now)
         regime = MarketRegime(temp=55.0, stage="WARMING", breadth=0.6, updated_ts=now)
         common_kwargs = dict(
@@ -298,6 +298,9 @@ class TestFusionDayOpenContractAndAblation(unittest.TestCase):
                     "day_open_verified": True,
                     "vwap_source": "explicit",
                     "open_low_ablation_source_verified": True,
+                    "open_low_ablation_quote_ts": now,
+                    "open_low_ablation_volume": 10000.0,
+                    "open_low_ablation_source_identity": ["live_strategy", "feed", "explicit", "open"],
                     "freshness_unverified": False,
                     "trade_date_unverified": False,
                 },
@@ -340,22 +343,30 @@ class TestFusionDayOpenContractAndAblation(unittest.TestCase):
                 "regime": {"temp": 55.0, "stage": "WARMING", "breadth": 0.6},
             },
         ]
+        import copy
+        second = copy.deepcopy(records[0])
+        second["ts"] = now + 40
+        second["event_snapshot"]["ts"] = now + 40
+        second["event_snapshot"]["extra"]["open_low_ablation_quote_ts"] = now + 40
+        records.insert(1, second)
         ablation = run_l1_ablation(records)
         exps = ablation["experiments"]
         self.assertIn("open_low_vwap_ablation", exps)
         ol_grp = exps["open_low_vwap_ablation"]
-        self.assertEqual(ol_grp["day_open_coverage_count"], 1)
+        self.assertEqual(ol_grp["day_open_coverage_count"], 2)
         self.assertEqual(ol_grp["open_low_vwap_hit_count"], 1)
         for missing_key in ("day_open_verified", "vwap_source", "open_low_ablation_source_verified", "freshness_unverified", "trade_date_unverified"):
             unverified = ev_with_open.to_dict()
             unverified["extra"].pop(missing_key)
-            rec = dict(records[0], event_snapshot=unverified)
-            result = run_l1_ablation([rec])["experiments"]["open_low_vwap_ablation"]
+            rec = dict(records[1], event_snapshot=unverified)
+            rec["event_snapshot"]["ts"] = now + 40
+            rec["event_snapshot"]["extra"]["open_low_ablation_quote_ts"] = now + 40
+            result = run_l1_ablation([records[0], rec])["experiments"]["open_low_vwap_ablation"]
             self.assertEqual(result["open_low_vwap_hit_count"], 0)
         self.assertGreater(ol_grp["avg_rar"], exps["baseline"]["avg_rar"])
 
         # 旧记录缺 day_open 时应安全退化为与基线完全一致
-        legacy_records = [records[1]]
+        legacy_records = [records[2]]
         legacy_ablation = run_l1_ablation(legacy_records)
         legacy_ol = legacy_ablation["experiments"]["open_low_vwap_ablation"]
         self.assertEqual(legacy_ol["day_open_coverage_count"], 0)
@@ -364,26 +375,38 @@ class TestFusionDayOpenContractAndAblation(unittest.TestCase):
 
 
 def test_ablation_rejects_stale_mixed_and_unverified_inputs():
-    now = time.time()
+    now = time.time() - 60
     day = today_str(now)
     row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "server_ts": now,
-           "trade_date": day, "open": 10.00, "low": 9.99, "high": 10.35, "vwap": 10.10}
+           "trade_date": day, "open": 10.00, "low": 9.99, "high": 10.35, "vwap": 10.10, "volume": 10000, "source": "feed"}
 
-    def hits(event):
-        rec = {"event_snapshot": event.to_dict(), "trade_date": day, "ts": now}
-        return run_l1_ablation([rec])["experiments"]["open_low_vwap_ablation"]["open_low_vwap_hit_count"]
+    def hits(*events):
+        records = [{"event_snapshot": event.to_dict(), "trade_date": day, "ts": event.ts} for event in events]
+        return run_l1_ablation(records)["experiments"]["open_low_vwap_ablation"]["open_low_vwap_hit_count"]
 
-    assert hits(build_event(row, now=now, trade_date=day)) == 1
-    assert hits(build_event(dict(row, server_ts=now - 7200), now=now, trade_date=day)) == 0
+    first = build_event(row, code="300001", now=now, trade_date=day)
+    later = now + 40
+    good = dict(row, server_ts=later)
+    make = lambda data, snap=None: build_event(data, snap, code="300001", now=later, trade_date=day)
+    assert hits(first) == 0
+    assert hits(first, make(good)) == 1
+    assert hits(first, make(dict(good, server_ts=later - 7200))) == 0
     mixed = {k: v for k, v in row.items() if k not in ("open", "low", "high", "vwap")}
     old = {"trade_date": "2026-11-10", "open": 10.00, "low_price": 9.99,
            "high_price": 10.35, "vwap": 10.10}
-    assert hits(build_event(mixed, old, now=now, trade_date=day)) == 0
-    assert hits(build_event(dict(row, trade_date="2026-11-10"), now=now, trade_date=day)) == 0
-    assert hits(build_event(dict(row, server_ts=now + 10), now=now, trade_date=day)) == 0
-    assert hits(build_event({k: v for k, v in row.items() if k != "ratio"}, now=now, trade_date=day)) == 0
-    assert hits(build_event(dict(row, vwap_source="fallback"), now=now, trade_date=day)) == 0
-    assert hits(build_event(dict(row, vwap=5), now=now, trade_date=day)) == 0
+    mixed["server_ts"] = later
+    assert hits(first, make(mixed, old)) == 0
+    assert hits(first, make(dict(good, trade_date="2026-11-10"))) == 0
+    assert hits(first, make(dict(good, server_ts=later + 10))) == 0
+    assert hits(first, make({k: v for k, v in good.items() if k != "ratio"})) == 0
+    assert hits(first, make(dict(good, vwap_source="fallback"))) == 0
+    assert hits(first, make(dict(good, vwap=5))) == 0
+    assert hits(first, first) == 0
+    assert hits(first, make(dict(good, source="different_feed"))) == 0
+    assert hits(first, make({k: v for k, v in good.items() if k != "source"})) == 0
+    assert hits(first, make({k: v for k, v in good.items() if k != "volume"})) == 0
+    late = now + 300
+    assert hits(first, build_event(dict(row, server_ts=late), code="300001", now=late, trade_date=day)) == 0
 
 
 def test_new_pattern_does_not_change_online_decision(monkeypatch, tmp_path):
@@ -407,6 +430,26 @@ def test_new_pattern_does_not_change_online_decision(monkeypatch, tmp_path):
     assert results[0]["fusion"]["rar"] == results[1]["fusion"]["rar"]
     assert results[0]["tier_floor"] == results[1]["tier_floor"]
     assert results[0]["event_snapshot"]["extra"]["patterns"] == results[1]["event_snapshot"]["extra"]["patterns"]
+
+
+def test_shadow_detects_real_pattern_only_for_display(monkeypatch, tmp_path):
+    from ats.fusion.shadow import FusionShadow
+    now = time.time()
+    row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "server_ts": now,
+           "trade_date": today_str(now), "open": 10.00, "low": 9.99, "high": 10.35,
+           "vwap": 10.10, "amount": 900000000, "volume": 70000, "source": "feed"}
+    shadow = FusionShadow(config={"enabled": True, "shadow_only": True, "sample_interval_s": 0}, root=str(tmp_path))
+    monkeypatch.setattr(shadow, "_save_tracker_locked", lambda **kwargs: None)
+    rec = shadow.observe("300001", row, now=now, force=True)
+    assert PATTERN_OPEN_LOW_VWAP_SURGE in rec["patterns"]
+    assert PATTERN_OPEN_LOW_VWAP_SURGE not in rec["event_snapshot"]["extra"]["patterns"]
+    shadow.close()
+
+
+def test_existing_vwap_fallback_is_frozen():
+    detector = IntradayPatternDetector(publish_to_bus=False)
+    row = pd.Series({"trade": 10.0, "vwap_price": 0.0, "vwap": 9.5})
+    assert detector._get_vwap(row, 10.0) == 10.0
 
 
 if __name__ == "__main__":

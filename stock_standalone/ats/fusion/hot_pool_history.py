@@ -2,12 +2,29 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import time
 from typing import Tuple
 
 
 _STRIP_STRENGTH_KEYS = ("points", "definition", "estimate_method")
+
+
+def open_low_history_trusted(row):
+    """旧摘要未保存报价来源，不能证明确认和收盘来自同一来源。"""
+    buckets = row.get("open_low_by_quality")
+    return isinstance(buckets, dict) and bool(buckets) and all(":v2:" in str(k) for k in buckets)
+
+
+def _select_open_low_bucket(buckets):
+    for quality in ("verified", "proxy"):
+        matches = [(k, v) for k, v in buckets.items()
+                   if k.split(":", 1)[0] == quality and v.get("confirmed")]
+        if matches:
+            return max(matches, key=lambda item: (item[1].get("close_held") is not None,
+                                                   float(item[1].get("close_ts") or 0.0)))[0]
+    return None
 
 
 def _compact_strength(strength):
@@ -66,7 +83,12 @@ def record_strength(history, code, day, ts, price, strength, source, is_session_
     # 形态确认和收盘状态必须来自同一证据质量，不能将实时与分钟代理拼接。
     quality = "verified" if strength.get("open_low_verified") is True else (
         "proxy" if strength.get("open_low_proxy") is True else "unverified")
-    evidence = row.setdefault("open_low_by_quality", {}).setdefault(f"{quality}:{source}", {})
+    buckets = row.get("open_low_by_quality")
+    if not open_low_history_trusted(row):
+        buckets = row["open_low_by_quality"] = {}
+    identity = strength.get("open_low_source_identity") or [source]
+    key = f"{quality}:v2:{json.dumps(identity, ensure_ascii=True, separators=(',', ':'))}"
+    evidence = buckets.setdefault(key, {})
     evidence["confirmed"] = bool(evidence.get("confirmed") or strength.get("open_low_vwap_confirmed"))
     if is_session_close is True:
         evidence["close_held"] = bool(strength.get("open_approx_low") and strength.get("real_vwap_supported"))
@@ -93,8 +115,7 @@ def record_strength(history, code, day, ts, price, strength, source, is_session_
         strength.get("open_approx_low") and strength.get("real_vwap_supported")
     )
     buckets = row["open_low_by_quality"]
-    selected = next((key for quality in ("verified", "proxy") for key, value in buckets.items()
-                     if key.split(":", 1)[0] == quality and value.get("confirmed")), None)
+    selected = _select_open_low_bucket(buckets)
     selected_evidence = buckets.get(selected, {})
     row["open_low_verified"] = bool(selected and selected.split(":", 1)[0] == "verified")
     row["open_low_proxy"] = bool(selected and selected.split(":", 1)[0] == "proxy")
@@ -144,22 +165,14 @@ def merge_day(old, new):
     # 合并同质量证据；无法追溯的混源旧记录不参与形态确认。
     by_quality = {}
     for row in (old, new):
-        buckets = row.get("open_low_by_quality")
-        if not isinstance(buckets, dict):
-            sources = row.get("sources") or [row.get("source")]
-            quality = "verified" if row.get("open_low_verified") and not row.get("open_low_proxy") else (
-                "proxy" if row.get("open_low_proxy") and not row.get("open_low_verified") else None)
-            buckets = {f"{quality}:{sources[0]}": {"confirmed": row.get("open_low_intraday_confirmed"),
-                                  "close_held": row.get("open_low_close_held"),
-                                  "close_ts": row.get("open_low_close_ts", 0)}} if quality and len(set(sources)) == 1 else {}
+        buckets = row.get("open_low_by_quality") if open_low_history_trusted(row) else {}
         for quality, evidence in buckets.items():
             target = by_quality.setdefault(quality, {})
             target["confirmed"] = bool(target.get("confirmed") or evidence.get("confirmed"))
             if float(evidence.get("close_ts") or 0) > float(target.get("close_ts") or 0):
                 target.update(close_held=evidence.get("close_held"), close_ts=evidence["close_ts"])
     merged["open_low_by_quality"] = by_quality
-    selected = next((key for quality in ("verified", "proxy") for key, value in by_quality.items()
-                     if key.split(":", 1)[0] == quality and value.get("confirmed")), None)
+    selected = _select_open_low_bucket(by_quality)
     evidence = by_quality.get(selected, {})
     merged["open_low_intraday_confirmed"] = bool(evidence.get("confirmed"))
     merged["open_low_verified"] = bool(selected and selected.split(":", 1)[0] == "verified")

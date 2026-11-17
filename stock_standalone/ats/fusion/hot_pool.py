@@ -1472,6 +1472,7 @@ class HotPoolState:
             )
             ol_confirmed = bool(ol_confirmed and ol_streak >= self.config.open_low_min_confirm_bars)
             strength["open_low_vwap_confirmed"] = ol_confirmed
+            strength["open_low_source_identity"] = ol_source
             daily_ol_info = q.get("daily_open_low") or st.evidence.get("daily_open_low") or {"status": "unknown"}
 
             st.evidence.update(freshness="same_day", source=source, trade_date=trade_date,
@@ -1714,7 +1715,8 @@ class HotPoolState:
                 continue
             if any(a.get("trade_date") == trade_date and a.get("code") == code
                    and a.get("transition") == "OPEN_LOW_VWAP_CONFIRMED"
-                   and a.get("notification_delivered") is False for a in self.alerts_log[-50:]):
+                   and a.get("seat") == st.seat
+                   and a.get("notification_delivered") is False for a in self.alerts_log):
                 continue
             suffix = self._build_open_low_multiday_suffix(st, trade_date, event_ts)
             self._emit_alert(
@@ -1727,19 +1729,28 @@ class HotPoolState:
                 extra_fields={"open_low_multiday_suffix": suffix},
             )
         if self.notifications_enabled and not _is_running_pytest():
-            for alert in self.alerts_log[-50:]:
+            for alert in self.alerts_log:
                 if (alert.get("notification_delivered") is False
                         and event_ts >= alert.get("notification_retry_after", 0)):
                     st = self.seats.get(alert["code"])
+                    if (st is not None and st.seat != alert["seat"]
+                            and alert.get("transition") == "OPEN_LOW_VWAP_CONFIRMED"):
+                        alert["notification_suppressed"] = "seat_changed"
+                        alert["notification_delivered"] = None
+                        continue
                     if st is not None and st.seat == alert["seat"]:
-                        if alert.get("transition") == "OPEN_LOW_VWAP_CONFIRMED" and (
-                                alert.get("trade_date") != trade_date
-                                or not self._seat_is_current(st, event_ts)
-                                or st.evidence.get("open_low_vwap_confirmed") is not True
-                                or st.pct < self.config.open_low_min_alert_pct):
+                        shape_current = (alert.get("trade_date") == trade_date
+                                         and self._seat_is_current(st, event_ts)
+                                         and st.evidence.get("open_low_vwap_confirmed") is True
+                                         and st.pct >= self.config.open_low_min_alert_pct)
+                        if alert.get("transition") == "OPEN_LOW_VWAP_CONFIRMED" and not shape_current:
                             alert["notification_suppressed"] = "signal_no_longer_current"
                             alert["notification_delivered"] = None
                             continue
+                        if alert.get("merged_open_low_vwap") is True and not shape_current:
+                            alert.pop("merged_open_low_vwap", None)
+                            alert.pop("open_low_multiday_suffix", None)
+                            alert["reason"] = str(alert.get("reason") or "").removesuffix("_open_low")
                         self._deliver_alert(alert, st)
 
         return self.seats
@@ -1908,12 +1919,11 @@ class HotPoolState:
 
     def _build_open_low_multiday_suffix(self, st: StockSeatState, trade_date: str, event_ts: float) -> str:
         """拼接可核验的多日光脚轨迹与量价承接摘要（禁用“主动买盘”字样）。"""
+        from ats.fusion.hot_pool_history import open_low_history_trusted
         prev_rows = sorted(
             [r for r in self.observation_history.get(st.code, [])
              if str(r.get("trade_date") or "") < trade_date
-             and (isinstance(r.get("open_low_by_quality"), dict)
-                  or (len(set(r.get("sources") or [r.get("source")])) == 1
-                      and not (r.get("open_low_verified") and r.get("open_low_proxy"))))],
+             and open_low_history_trusted(r)],
             key=lambda r: str(r.get("trade_date") or ""),
         )
         prev_row = prev_rows[-1] if prev_rows else None

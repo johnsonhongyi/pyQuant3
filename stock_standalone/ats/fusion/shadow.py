@@ -655,6 +655,9 @@ class FusionShadow:
                         cushion_roll=_cushion_roll,
                         struct_status=_tl.status,
                         vol_dry=float(event.extra.get("vol_dry") or (snap or {}).get("vol_dry") or 1.0),
+                        day_low=event.day_low if event.extra.get("open_low_ablation_source_verified") is True else 0.0,
+                        day_high=event.day_high if event.extra.get("open_low_ablation_source_verified") is True else 0.0,
+                        vwap=event.vwap if event.extra.get("open_low_ablation_source_verified") is True else 0.0,
                     )
                 )
                 if reset_wave and PATTERN_LATENT_BREAK not in patterns:
@@ -1299,6 +1302,8 @@ class FusionShadow:
             return
         day = today_str(now)
         if not day:
+            return
+        if day <= getattr(self, "_daily_open_low_completed_day", ""):
             return
 
         cols = set(df_all_data.columns)

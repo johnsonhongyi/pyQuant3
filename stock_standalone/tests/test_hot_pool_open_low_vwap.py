@@ -360,6 +360,7 @@ def test_carried_seat_independent_alert_and_restart_dedup():
         "open_low_proxy": False,
         "open_low_intraday_confirmed": True,
         "open_low_close_held": True,
+        "open_low_by_quality": {"verified:v2:test": {"confirmed": True, "close_held": True}},
     }]
     state.observation_history["000002"] = [{
         "trade_date": DAY1,
@@ -369,6 +370,7 @@ def test_carried_seat_independent_alert_and_restart_dedup():
         "open_low_proxy": True,
         "open_low_intraday_confirmed": True,
         "open_low_close_held": True,
+        "open_low_by_quality": {"proxy:v2:test": {"confirmed": True, "close_held": True}},
     }]
 
     # 连续在 3 个相邻 3 分钟桶 (09:36, 09:39, 09:42) 内以 <=60s 采样递增成交量/价格，触发真实 local_turnover.continuous_positive
@@ -910,3 +912,73 @@ def test_retry_suppresses_expired_shape_and_keeps_merged_transition(monkeypatch)
     state._deliver_alert(merged, st)
     assert len(sent) == 1 and "测试形态" not in sent[0][2]
     assert merged["reason"] == "independent_structure"
+
+
+def test_history_close_keeps_full_quote_source_and_legacy_is_unknown():
+    state = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
+    state.notifications_enabled = False
+    state.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
+    t = _ts(DAY2, "14:58:00")
+    for dt, feed in ((0, "A"), (40, "A"), (120, "B")):
+        state.step_frame(DAY2, t + dt, {"000001": _live_quote(t + dt, source=feed)}, lambda c, d: DAILY_OK, source="live_snapshot")
+    row = state.observation_history["000001"][-1]
+    assert row["open_low_verified"] and row["open_low_intraday_confirmed"]
+    assert row["open_low_close_held"] is None
+    assert len(row["open_low_by_quality"]) == 2
+    restored = HotPoolState.from_dict(state.to_dict())
+    assert restored.observation_history["000001"][-1]["open_low_close_held"] is None
+    legacy = dict(row, open_low_close_held=True, open_low_by_quality={"verified:live_snapshot": {"confirmed": True, "close_held": True}})
+    restored.observation_history["000001"] = [legacy]
+    st = restored.seats["000001"]
+    assert "守住分时均价" not in restored._build_open_low_multiday_suffix(st, "2026-11-18", t + 200)
+    summary = open_low_days_summary([legacy], [DAY2], current_day="2026-11-18")
+    assert summary["verified_close_days"] == 0
+
+
+def test_pending_shape_seat_change_and_merged_expiry(monkeypatch):
+    import ats.fusion.hot_pool as hp_module
+    monkeypatch.setattr(hp_module, "_is_running_pytest", lambda: False)
+    enabled = [False]
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.is_hot_pool_notification_enabled", lambda: enabled[0])
+    state = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
+    state.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
+    sent = []
+    state.alert_callback = lambda *args: sent.append(args)
+    t = _ts(DAY2, "09:40:00")
+    for dt in (0, 40):
+        state.step_frame(DAY2, t + dt, {"000001": _live_quote(t + dt)}, lambda c, d: DAILY_OK)
+    pending = next(a for a in state.alerts_log if a.get("transition") == "OPEN_LOW_VWAP_CONFIRMED")
+    pending["seat"] = "BOTTOM_WATCH"  # 上一席位的待投递记录
+    pending["notification_retry_after"] = 0
+    enabled[0] = True
+    state.step_frame(DAY2, t + 80, {"000001": _live_quote(t + 80)}, lambda c, d: DAILY_OK)
+    assert len(sent) == 1 and pending["notification_suppressed"] == "seat_changed"
+
+    state2 = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
+    state2.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
+    state2.alert_callback = lambda *args: sent.append(args)
+    state2.step_frame(DAY2, t, {"000001": _live_quote(t)}, lambda c, d: DAILY_OK)
+    st = state2.seats["000001"]
+    enabled[0] = False
+    state2._emit_alert("PROMOTED_TO_TREND", st, t, "independent_structure_open_low", 10,
+                       extra_fields={"merged_open_low_vwap": True, "open_low_multiday_suffix": "测试形态"})
+    merged = state2.alerts_log[-1]
+    merged["notification_retry_after"] = 0
+    enabled[0] = True
+    state2.step_frame(DAY2, t + 40, {"000001": _live_quote(t + 40, low_px=9.80)}, lambda c, d: DAILY_OK)
+    assert len(sent) == 2 and "测试形态" not in sent[-1][2]
+    assert merged["reason"] == "independent_structure"
+    assert (DAY2, "000001", "OPEN_LOW_VWAP_CONFIRMED", "0") not in state2._emitted_alert_keys
+
+
+def test_completed_precompute_does_not_scan_dates():
+    class Frame:
+        empty = False
+        columns = ["dt"]
+        index = ["000001"]
+        attrs = {}
+        def __getitem__(self, key):
+            raise AssertionError("completed day must not scan the frame")
+    shadow = FusionShadow.__new__(FusionShadow)
+    shadow._daily_open_low_completed_day = DAY2
+    shadow._maybe_precompute_daily_open_low(Frame(), _ts(DAY2, "10:00:00"))

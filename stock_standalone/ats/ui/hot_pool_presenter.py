@@ -156,9 +156,8 @@ def open_low_days_summary(
                 missing_days += 1
             continue
 
-        if (not isinstance(row.get("open_low_by_quality"), dict)
-                and (len(set(row.get("sources") or [row.get("source")])) > 1
-                     or (row.get("open_low_verified") and row.get("open_low_proxy")))):
+        from ats.fusion.hot_pool_history import open_low_history_trusted
+        if not open_low_history_trusted(row):
             missing_days += 1
             continue
 
@@ -616,6 +615,9 @@ def details(stock, history, info, all_history=False):
     cur_held = bool(info.get("fresh") and strength.get("open_approx_low") and strength.get("real_vwap_supported"))
     stock_day = getattr(stock, "trade_date", "") or ""
     cur_day_row = next((r for r in reversed(history or []) if r.get("trade_date") == stock_day), None)
+    from ats.fusion.hot_pool_history import open_low_history_trusted
+    if cur_day_row and not open_low_history_trusted(cur_day_row):
+        cur_day_row = None
     if cur_day_row and cur_day_row.get("open_low_close_held") is True:
         cur_ol_state = "收盘仍满足"
     elif cur_day_row and cur_day_row.get("open_low_close_held") is False:

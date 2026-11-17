@@ -384,21 +384,23 @@ def build_event(
     quote_low = _first_num([(quote, "low"), (quote, "low_price")])
     quote_high = _first_num([(quote, "high"), (quote, "high_price")])
     quote_vwap = _first_num([(quote, "vwap")])
+    quote_volume = _first_num([(quote, "volume"), (quote, "vol")])
     if vwap_source == "amount_vol":
         quote_amount = _first_num([(quote, "amount")])
-        quote_volume = _first_num([(quote, "volume"), (quote, "vol")])
         quote_vwap = quote_amount / (quote_volume * 100.0) if quote_amount > 0 and quote_volume > 0 else 0.0
     quote_ratio = _first_num([(quote, "ratio"), (quote, "vol_ratio")])
     event_ratio = _first_num([(row, "ratio"), (row, "vol_ratio"), (snap, "vol_ratio")], 1.0)
     declared_vwap_source = str(_get(quote, "vwap_source"))
+    quote_source = str(_get(quote, "source")).strip()
     ablation_source_verified = bool(
         raw_day == today_str(now) and (not trade_date or raw_day == str(trade_date)[:10])
         and quote_ts > 1e9 and 0 <= now - quote_ts <= 20.0
         and quote_open > 0 and quote_open == day_open and quote_low > 0 and quote_low == day_low
         and quote_high > 0 and quote_high == day_high and quote_vwap > 0 and quote_vwap == vwap
-        and quote_ratio > 0 and quote_ratio == event_ratio
-        and all(math.isfinite(x) for x in (price, quote_open, quote_low, quote_high, quote_vwap, quote_ratio))
+        and quote_ratio > 0 and quote_ratio == event_ratio and quote_volume > 0
+        and all(math.isfinite(x) for x in (price, quote_open, quote_low, quote_high, quote_vwap, quote_ratio, quote_volume))
         and quote_low <= price <= quote_high and quote_low <= quote_vwap <= quote_high
+        and quote_source.lower() not in ("", "none", "nan", "<na>")
         and str(_get(quote, "open_low_verified")).strip().lower() not in ("false", "0")
         and (declared_vwap_source in ("", "None") or declared_vwap_source == vwap_source)
     )
@@ -418,6 +420,10 @@ def build_event(
         "day_open_verified": bool(day_open > 0 and day_low > 0 and day_high > day_low and day_low <= day_open <= day_high),
         "vwap_source": vwap_source,
         "open_low_ablation_source_verified": ablation_source_verified,
+        "open_low_ablation_quote_ts": quote_ts if ablation_source_verified else 0.0,
+        "open_low_ablation_volume": quote_volume if ablation_source_verified else 0.0,
+        "open_low_ablation_source_identity": [str(source), quote_source,
+                                                vwap_source, str(_get(quote, "open_source"))] if ablation_source_verified else [],
     }
     from ats.fusion.context import STRUCTURE_FIELDS
     extra_keys = set(STRUCTURE_FIELDS) | {

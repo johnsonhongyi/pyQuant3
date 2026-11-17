@@ -537,6 +537,9 @@ def run_l1_ablation(
         ol_rars: List[float] = []
         day_open_coverage_count = 0
         open_low_vwap_hit_count = 0
+        open_low_streaks = {}
+        from ats.fusion.hot_pool_history import advance_open_low_streak
+        from ats.fusion.structure_strength import build_structure_strength
 
         for rec in valid_records:
             dec = recompute_record_l1a(rec, engine=engine)
@@ -564,7 +567,14 @@ def run_l1_ablation(
                 day_high=ev.day_high,
                 vwap=ev.vwap,
             )
-            matched_open_low = (
+            quote_ts = ev.extra.get("open_low_ablation_quote_ts")
+            volume = ev.extra.get("open_low_ablation_volume")
+            identity = ev.extra.get("open_low_ablation_source_identity")
+            metadata_ok = (isinstance(quote_ts, (int, float)) and math.isfinite(quote_ts)
+                           and isinstance(volume, (int, float)) and math.isfinite(volume) and volume > 0
+                           and isinstance(identity, list) and len(identity) == 4
+                           and all(isinstance(part, str) for part in identity))
+            frame_ok = (
                 ev.extra.get("day_open_verified") is True
                 and ev.extra.get("vwap_source") in ("explicit", "amount_vol")
                 and ev.extra.get("open_low_ablation_source_verified") is True
@@ -573,8 +583,30 @@ def run_l1_ablation(
                 and math.isfinite(ev.freshness_s) and 0 <= ev.freshness_s <= float(engine.veto_params.get("stale_seconds", 20.0))
                 and ev.ts > 0 and ev.trade_date == today_str(ev.ts)
                 and str(rec.get("trade_date") or ev.trade_date) == ev.trade_date
+                and metadata_ok and 0 <= ev.ts - quote_ts <= 20.0
+                and today_str(quote_ts) == ev.trade_date
                 and PATTERN_OPEN_LOW_VWAP_SURGE in detected_pats
             )
+            if frame_ok:
+                strength = build_structure_strength({"price": ev.price, "open": ev.day_open,
+                    "low": ev.day_low, "high": ev.day_high, "vwap": ev.vwap,
+                    "volume": volume, "ratio": ev.vol_ratio, "open_low_verified": True,
+                    "vwap_source": ev.extra["vwap_source"]}, {}, 0.0)
+                frame_ok = strength.get("open_low_vwap_frame") is True
+            streak_key = (ev.code, ev.trade_date)
+            old = open_low_streaks.get(streak_key)
+            matched_open_low = False
+            if metadata_ok and ev.code:
+                if old and quote_ts <= old[2]:
+                    pass  # 重复或迟到报价不推进，也不计命中。
+                else:
+                    same_source = bool(old and old[0] == identity)
+                    first, last, count, matched_open_low = advance_open_low_streak(
+                        old[1] if same_source else 0.0, old[2] if same_source else 0.0,
+                        old[3] if same_source else 0, quote_ts, frame_ok)
+                    open_low_streaks[streak_key] = (identity, first, last, count)
+            elif ev.code:
+                open_low_streaks.pop(streak_key, None)
             if matched_open_low:
                 open_low_vwap_hit_count += 1
 
