@@ -659,17 +659,6 @@ class FusionShadow:
                         vol_dry=float(event.extra.get("vol_dry") or (snap or {}).get("vol_dry") or 1.0),
                     )
                 )
-                # 展示只用同一原始报价行的可核验字段；不把展示形态送入线上评分。
-                if event.extra.get("open_low_display_source_valid") is True:
-                    display_patterns = detect_patterns(
-                        price=event.price, day_open=event.day_open, day_low=event.day_low,
-                        day_high=event.day_high, vwap=float(event.extra["open_low_display_vwap"]),
-                        ma5=0.0, ma10=0.0, ma20=0.0, pct=event.pct, ret_std20=0.0,
-                        vol_ratio=float(event.extra["open_low_display_vol_ratio"]), rs5=0.0, mkt_ret5=0.0,
-                        min_vwap_cushion=_min_cushion, cushion_roll=_cushion_roll,
-                    )
-                    if PATTERN_OPEN_LOW_VWAP_SURGE in display_patterns:
-                        patterns.append(PATTERN_OPEN_LOW_VWAP_SURGE)
                 if reset_wave and PATTERN_LATENT_BREAK not in patterns:
                     patterns.append(PATTERN_LATENT_BREAK)
 
@@ -867,6 +856,19 @@ class FusionShadow:
                 except Exception:
                     track_dict = {}
 
+            # 展示证据在既有评分与跟踪完成后单独计算，允许主评分因缺 VWAP 否决。
+            if event.extra.get("open_low_display_source_valid") is True:
+                display_patterns = detect_patterns(
+                    price=event.price, day_open=event.day_open, day_low=event.day_low,
+                    day_high=event.day_high, vwap=float(event.extra["open_low_display_vwap"]),
+                    ma5=0.0, ma10=0.0, ma20=0.0, pct=event.pct, ret_std20=0.0,
+                    vol_ratio=float(event.extra["open_low_display_vol_ratio"]), rs5=0.0, mkt_ret5=0.0,
+                    min_vwap_cushion=_min_cushion if is_hygiene_ok else 0.0,
+                    cushion_roll=_cushion_roll if is_hygiene_ok else None,
+                )
+                if PATTERN_OPEN_LOW_VWAP_SURGE in display_patterns and PATTERN_OPEN_LOW_VWAP_SURGE not in patterns:
+                    patterns.append(PATTERN_OPEN_LOW_VWAP_SURGE)
+
             legacy_action = str((decision or {}).get("action") or "")
             if (is_hygiene_ok and event.trade_date == day and fusion.tier >= 2
                     and not fusion.veto_reason and self._tracks_source(source)):
@@ -899,6 +901,7 @@ class FusionShadow:
                     launch_signal.get("type", "") if isinstance(launch_signal, dict) else "",
                     launch_signal.get("status", "") if isinstance(launch_signal, dict) else "",
                     launch_signal.get("permission", "") if isinstance(launch_signal, dict) else "",
+                    PATTERN_OPEN_LOW_VWAP_SURGE in patterns,
                 )
                 if reason or fusion.tier >= 2:
                     self._observation_active[code] = True
@@ -941,6 +944,8 @@ class FusionShadow:
                 "cuts": [list(item) if isinstance(item, (list, tuple)) else item for item in (active_cuts or self.engine.cuts)],
                 "tier_floor": _floor,
                 "event_snapshot": event.to_dict(),
+                "open_low_display_vwap": event.extra.get("open_low_display_vwap"),
+                "open_low_display_vwap_source": event.extra.get("open_low_display_vwap_source"),
                 "patterns": patterns,
                 "launch_signal": launch_signal,
                 "observation_evidence": event.extra.get("observation_evidence"),

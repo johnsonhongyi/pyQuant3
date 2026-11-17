@@ -8,6 +8,7 @@ import unittest
 from datetime import time as dt_time
 
 import pandas as pd
+import pytest
 
 from intraday_pattern_detector import IntradayPatternDetector
 from ats.fusion.adapter import build_event, today_str
@@ -463,7 +464,8 @@ def test_shadow_detects_real_pattern_only_for_display(monkeypatch, tmp_path):
     row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "server_ts": now,
            "trade_date": today_str(now), "open": 10.00, "low": 9.99, "high": 10.35,
            "vwap": 10.10, "amount": 900000000, "volume": 70000, "source": "feed",
-           "volume_source": "volume_unit_shares_accepted", "ratio_source": "ratio_attr_volume_ratio"}
+           "volume_source": "volume_unit_shares_accepted", "ratio_source": "ratio_attr_volume_ratio",
+           "ticktime": pd.Timestamp.fromtimestamp(now - 1)}
     shadow = FusionShadow(config={"enabled": True, "shadow_only": True, "sample_interval_s": 0}, root=str(tmp_path))
     monkeypatch.setattr(shadow, "_save_tracker_locked", lambda **kwargs: None)
     rec = shadow.observe("300001", row, now=now, force=True)
@@ -517,6 +519,115 @@ def test_ablation_orders_same_second_sequences_without_false_confirmation():
     assert hits([a, b]) == 0
     assert hits([c, b, a]) == hits([a, b, c]) == 1
     assert hits([a, rec(2, now, price=10.0), c]) == 0
+
+
+@pytest.mark.parametrize("tick", ["9:30:00", "09:30:00", "2026-11-17 9:30:00", "9:30"])
+def test_display_ticktime_accepts_single_digit_hour(tick):
+    from ats.fusion.adapter import _quote_tick_timestamp
+    expected = time.mktime(time.strptime("2026-11-17 09:30:00", "%Y-%m-%d %H:%M:%S"))
+    assert _quote_tick_timestamp({"ticktime": tick, "server_ts": expected + 3600}, "2026-11-17") == expected
+
+
+@pytest.mark.parametrize("tick", ["9:bad:00", "", None, float("nan"), "25:01:00"])
+def test_invalid_exchange_tick_never_falls_back_to_server_time(tick):
+    from ats.fusion.adapter import _quote_tick_timestamp
+    now = time.time()
+    assert _quote_tick_timestamp({"ticktime": tick, "server_ts": now}, today_str(now)) == 0.0
+    assert _quote_tick_timestamp({"ticktime": tick, "server_ts": now, "quote_timestamp_verified": True}, today_str(now)) == 0.0
+
+
+def test_missing_ticktime_requires_explicit_quote_timestamp_provenance():
+    from ats.fusion.adapter import _quote_tick_timestamp
+    now = time.time()
+    assert _quote_tick_timestamp({"server_ts": now}, today_str(now)) == 0.0
+    assert _quote_tick_timestamp({"server_ts": now, "quote_timestamp_verified": True}, today_str(now)) == now
+    assert _quote_tick_timestamp({"server_ts": "bad", "ts": now, "quote_timestamp_verified": True}, today_str(now)) == 0.0
+
+
+def test_stale_single_digit_tick_cannot_be_freshened_by_server_time():
+    now = time.mktime(time.strptime("2026-11-17 10:00:00", "%Y-%m-%d %H:%M:%S"))
+    row = {"trade": 10.25, "percent": 2.5, "volume": 1.5, "vol": 100000,
+           "ticktime": "9:30:00", "server_ts": now, "dt": "2026-11-17",
+           "open": 10.0, "low": 9.99, "high": 10.35, "vwap": 10.1}
+    ev = build_event(row, code="300001", now=now, trade_date="2026-11-17")
+    assert ev.extra["open_low_display_source_valid"] is False
+    row["ticktime"] = "9:59:50"
+    assert build_event(row, code="300001", now=now, trade_date="2026-11-17").extra["open_low_display_source_valid"] is True
+
+
+@pytest.mark.parametrize("extra, expected_source", [
+    ({"nclose": 10.1, "nclose_source": "intraday_vwap", "nclose_ts": "9:30:05"}, "nclose_verified"),
+    ({"nclose": 10.1, "amount": 1010000}, "nclose_amount_vol"),
+    ({"amount": 1010000}, "amount_vol_shares"),
+    ({"amount": 101000000}, "amount_vol_lots"),
+])
+def test_display_vwap_verified_same_row_sources(extra, expected_source):
+    now = time.mktime(time.strptime("2026-11-17 09:30:10", "%Y-%m-%d %H:%M:%S"))
+    row = {"trade": 10.25, "percent": 2.5, "volume": 1.5, "vol": 100000,
+           "ticktime": "9:30:00", "dt": "2026-11-17", "open": 10.0, "low": 9.99, "high": 10.35, **extra}
+    ev = build_event(row, code="300001", now=now, trade_date="2026-11-17")
+    assert ev.extra["open_low_display_source_valid"] is True
+    assert ev.extra["open_low_display_vwap"] == pytest.approx(10.1)
+    assert ev.extra["open_low_display_vwap_source"] == expected_source
+    assert ev.extra["open_low_ablation_source_verified"] is False
+
+
+def test_display_vwap_rejects_unverifiable_or_mixed_evidence():
+    now = time.mktime(time.strptime("2026-11-17 09:30:10", "%Y-%m-%d %H:%M:%S"))
+    row = {"trade": 10.25, "percent": 2.5, "volume": 1.5, "vol": 100000,
+           "ticktime": "9:30:00", "dt": "2026-11-17", "open": 10.0, "low": 9.99, "high": 10.35}
+    def display(data, snap=None):
+        return build_event(data, snap, code="300001", now=now, trade_date="2026-11-17").extra["open_low_display_source_valid"]
+    assert not display(dict(row, nclose=10.1))  # nclose 可能是现价回退
+    assert not display(dict(row, nclose=10.1, nclose_source="intraday_vwap", nclose_ts="9:29:00"))
+    assert not display(dict(row, nclose=10.1, nclose_source="intraday_vwap", nclose_ts="9:31:00"))
+    assert not display(dict(row, nclose=10.1, nclose_source="intraday_vwap", nclose_ts="9:30:05", amount=1))
+    assert not display(dict(row, nclose=10.1, nclose_source="fallback", nclose_ts="9:30:05"))
+    assert not display(dict(row, amount=101000000, vol_unit="shares"))
+    assert not display(dict(row, amount=1010000, vwap_source="fallback"))
+    assert not display(row, {"nclose": 10.1, "amount": 1010000, "vol": 100000})
+    assert not display(dict(row, amount=1010000, vol=float("nan")))
+    assert not display(dict(row, vwap=20.0, amount=1010000))
+    from ats.fusion.adapter import _display_vwap_from_quote
+    assert _display_vwap_from_quote({"amount": 1010000, "vol": 100000}, 0.1, 2000.0, now, "2026-11-17") == (0.0, "unavailable")
+    corrected = build_event(dict(row, nclose=10.25, amount=1010000), code="300001", now=now, trade_date="2026-11-17")
+    assert corrected.extra["open_low_display_vwap_source"] == "amount_vol_shares"
+    assert corrected.extra["open_low_display_vwap"] == pytest.approx(10.1)
+
+
+@pytest.mark.parametrize("fields, expected_source", [
+    ({"nclose": 10.1, "nclose_source": "intraday_vwap"}, "nclose_verified"),
+    ({"amount": 1010000}, "amount_vol_shares"),
+    ({"amount": 101000000}, "amount_vol_lots"),
+])
+def test_shadow_vwap_display_preserves_online_decision(monkeypatch, tmp_path, fields, expected_source):
+    import ats.fusion.adapter as adapter_module
+    from ats.fusion.shadow import FusionShadow
+    now = time.time()
+    row = {"trade": 10.25, "percent": 2.5, "ratio": 4.2, "volume": 1.5, "vol": 100000,
+           "server_ts": now - 1, "ticktime": pd.Timestamp.fromtimestamp(now - 1), "trade_date": today_str(now),
+           "open": 10.0, "low": 9.99, "high": 10.35, **fields}
+    if expected_source == "nclose_verified":
+        row["nclose_ts"] = now - 1
+    records = []
+    for i in range(2):
+        with monkeypatch.context() as patch:
+            if i == 0:
+                patch.setattr(adapter_module, "_display_vwap_from_quote", lambda *args: (0.0, "unavailable"))
+            shadow = FusionShadow(config={"enabled": True, "shadow_only": True, "sample_interval_s": 0}, root=str(tmp_path / str(i)))
+            patch.setattr(shadow, "_save_tracker_locked", lambda **kwargs: None)
+            rec = shadow.observe("300001", row, now=now, force=True, source="live_strategy")
+            assert rec is not None
+            records.append(rec)
+            shadow.close()
+    baseline, candidate = records
+    assert PATTERN_OPEN_LOW_VWAP_SURGE not in baseline["patterns"]
+    assert PATTERN_OPEN_LOW_VWAP_SURGE in candidate["patterns"]
+    assert candidate["open_low_display_vwap_source"] == expected_source
+    assert candidate["open_low_display_vwap"] == pytest.approx(10.1)
+    assert candidate["fusion"] == baseline["fusion"]
+    assert candidate["tier_floor"] == baseline["tier_floor"]
+    assert PATTERN_OPEN_LOW_VWAP_SURGE not in candidate["event_snapshot"]["extra"].get("patterns", [])
 
 
 def test_existing_vwap_fallback_is_frozen():

@@ -78,25 +78,89 @@ def _quote_tick_timestamp(quote: Any, day: str) -> float:
     for key in ("ticktime", "server_ts", "ts", "timestamp", "time"):
         value = _get(quote, key)
         if value is None:
+            if key == "ticktime":
+                try:
+                    if key in quote:
+                        return 0.0
+                except (TypeError, AttributeError):
+                    return 0.0
             continue
+        raw = str(value).strip()
+        if raw.lower() in ("", "none", "nan", "nat", "<na>"):
+            if key == "ticktime":
+                return 0.0
+            continue
+        if key != "ticktime" and _get(quote, "quote_timestamp_verified") is not True:
+            return 0.0  # 仅凭接收或缓存时间不能证明报价时间。
         try:
             if hasattr(value, "to_pydatetime"):
                 ts = float(value.to_pydatetime().timestamp())
             elif hasattr(value, "timestamp"):
                 ts = float(value.timestamp())
             else:
-                raw = str(value).strip()
                 try:
                     ts = float(raw)
                     if ts > 1e12:
                         ts /= 1000.0
                 except ValueError:
-                    ts = datetime.fromisoformat(f"{day} {raw}" if len(raw) <= 8 and ":" in raw else raw).timestamp()
+                    text = f"{day} {raw}" if len(raw) <= 8 and ":" in raw else raw
+                    try:
+                        parsed = datetime.fromisoformat(text)
+                    except ValueError:
+                        parsed = None
+                        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                            try:
+                                parsed = datetime.strptime(text, fmt)
+                                break
+                            except ValueError:
+                                continue
+                        if parsed is None:
+                            raise ValueError("unparseable quote timestamp")
+                    ts = parsed.timestamp()
             if math.isfinite(ts) and ts > 1e9:
                 return ts
         except (TypeError, ValueError, OverflowError, OSError):
-            continue
+            pass
+        return 0.0  # 明确存在但无效的高优先级时间不得回退到其他时间。
     return 0.0
+
+
+def _display_vwap_from_quote(quote: Any, low: float, high: float, now: float, day: str) -> Tuple[float, str]:
+    """只接受同一报价行中可核验的均价，不使用现价或昨日值兜底。"""
+    declared = str(_get(quote, "vwap_source")).strip().lower()
+    if declared not in ("", "none", "nan", "<na>", "explicit", "vwap", "nclose", "amount_vol", "amount_vol_shares", "amount_vol_lots"):
+        return 0.0, "unavailable"
+    value = _num(_get(quote, "vwap"))
+    if value > 0:
+        return (value, "vwap") if math.isfinite(value) and low <= value <= high else (0.0, "unavailable")
+    nclose = _num(_get(quote, "nclose"))
+    if nclose > 0 and (not math.isfinite(nclose) or not low <= nclose <= high):
+        return 0.0, "unavailable"
+    amount = _num(_get(quote, "amount"))
+    volume = _num(_get(quote, "vol"))
+    unit = str(_get(quote, "vol_unit")).strip().lower()
+    if unit not in ("", "none", "nan", "<na>", "shares", "lots"):
+        return 0.0, "unavailable"
+    factors = (1.0,) if unit == "shares" else (100.0,) if unit == "lots" else (1.0, 100.0)
+    candidates = []
+    if math.isfinite(amount) and math.isfinite(volume) and amount > 0 and volume > 0:
+        candidates = [(amount / (volume * factor), factor) for factor in factors]
+        candidates = [(value, factor) for value, factor in candidates if math.isfinite(value) and low <= value <= high]
+    if len(candidates) == 1:
+        value, factor = candidates[0]
+        if nclose > 0 and abs(nclose - value) <= 0.011:
+            return nclose, "nclose_amount_vol"
+        return value, "amount_vol_shares" if factor == 1.0 else "amount_vol_lots"
+    if len(candidates) > 1:
+        return 0.0, "unavailable"
+    if amount > 0 and volume > 0:
+        return 0.0, "unavailable"  # 存在量额但无法解释其单位或价格范围。
+    source = str(_get(quote, "nclose_source")).strip().lower()
+    nclose_ts = _quote_tick_timestamp({"ticktime": _get(quote, "nclose_ts")}, day)
+    if (nclose > 0 and source in ("intraday_vwap", "amount_vol") and nclose_ts > 0
+            and 0 <= now - nclose_ts <= 20.0 and today_str(nclose_ts) == day):
+        return nclose, "nclose_verified"
+    return 0.0, "unavailable"
 
 
 def today_str(ts: Optional[float] = None) -> str:
@@ -446,7 +510,7 @@ def build_event(
         display_ratio = raw_legacy_ratio
     if raw_real_volume <= 0 and volume_source in valid_volume_sources:
         raw_real_volume = quote_volume
-    display_vwap = _first_num([(quote, "vwap")])
+    display_vwap, display_vwap_source = _display_vwap_from_quote(quote, quote_low, quote_high, now, raw_day)
     display_source_valid = bool(
         raw_day == today_str(now) and (not trade_date or raw_day == str(trade_date)[:10])
         and display_ts > 0 and 0 <= now - display_ts <= 20.0 and today_str(display_ts) == raw_day
@@ -456,7 +520,7 @@ def build_event(
         and raw_real_volume > 0 and display_ratio > 0
         and all(math.isfinite(x) for x in (price, quote_open, quote_low, quote_high, display_vwap, raw_real_volume, display_ratio))
         and str(_get(quote, "open_low_verified")).strip().lower() not in ("false", "0")
-        and str(_get(quote, "vwap_source")) not in ("unavailable", "fallback", "minute_tp_vwap_proxy")
+        and display_vwap_source != "unavailable"
     )
     quote_seq = _num(_get(quote, "open_low_quote_seq"), 0.0)
     sequence_verified = bool(
@@ -495,6 +559,9 @@ def build_event(
         "open_low_ablation_source_verified": ablation_source_verified,
         "open_low_display_source_valid": display_source_valid,
         "open_low_display_vwap": display_vwap if display_source_valid else 0.0,
+        "open_low_display_vwap_source": display_vwap_source if display_source_valid else "unavailable",
+        "open_low_display_quote_ts": display_ts if display_source_valid else 0.0,
+        "open_low_display_trade_date": raw_day if display_source_valid else "",
         "open_low_display_vol_ratio": display_ratio if display_source_valid else 0.0,
         "open_low_display_quality": "same_row_quote" if display_source_valid else "unknown",
         "open_low_ablation_quote_ts": quote_ts if ablation_source_verified else 0.0,
