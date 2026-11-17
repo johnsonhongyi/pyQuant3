@@ -11,7 +11,7 @@ import threading
 import argparse
 
 try:
-    threading.stack_size(4 * 1024 * 1024)  # 4MB 安全栈深度，根除 Windows/Nuitka 下子线程 Stack Overflow
+    threading.stack_size(8 * 1024 * 1024)  # 8MB 安全栈深度，根除 Windows/Nuitka Clang 下子线程 Stack Overflow
 except Exception:
     pass
 
@@ -28,6 +28,21 @@ if __name__ == "__main__":
         sys.exit(memory_stress_main([arg for arg in sys.argv[1:] if arg != "--memory-stress"]))
     from ats.subprocess_stdio import ensure_sbc_stdio
     ensure_sbc_stdio()
+    try:
+        import faulthandler
+        if not faulthandler.is_enabled():
+            _onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY")
+            if _onefile_bin:
+                _fh_base = os.path.dirname(os.path.abspath(_onefile_bin))
+            elif getattr(sys, "frozen", False):
+                _fh_base = os.path.dirname(os.path.abspath(sys.executable))
+            else:
+                _fh_base = os.path.dirname(os.path.abspath(__file__))
+            _fh_log_path = os.path.join(_fh_base, "crash.log")
+            _FAULTHANDLER_LOG_FILE = open(_fh_log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+            faulthandler.enable(file=_FAULTHANDLER_LOG_FILE, all_threads=True)
+    except Exception:
+        pass
 
 # Ensure workspace root is in path (Nuitka / PyInstaller / dev 统一兼容的物理根目录方案)
 try:

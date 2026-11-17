@@ -9,7 +9,7 @@ import os
 import multiprocessing
 import threading
 try:
-    threading.stack_size(4 * 1024 * 1024)  # 4MB 安全栈深度，根除 Windows/Nuitka 下子线程 Stack Overflow
+    threading.stack_size(8 * 1024 * 1024)  # 8MB 安全栈深度，根除 Windows/Nuitka Clang 下子线程 Stack Overflow
 except Exception:
     pass
 

@@ -62,8 +62,8 @@ if /I "%BUILD_MODE_ARG%"=="onefile_spec" (
 )
 
 if "%BUILD_MODE%"=="onefile_spec" (
-    set "NUITKA_MODE_OPT=--onefile --onefile-tempdir-spec="{TEMP}\ATS_Nuitka""
-    echo [MODE] ATS onefile with fixed temp directory
+    set "NUITKA_MODE_OPT=--onefile --onefile-cache-mode=cached --onefile-tempdir-spec="{TEMP}\ATS_Nuitka""
+    echo [MODE] ATS onefile with cached temp directory
 ) else if "%BUILD_MODE%"=="onefile" (
     set "NUITKA_MODE_OPT=--onefile"
     echo [MODE] ATS onefile
@@ -139,6 +139,7 @@ echo [SUCCESS] Clang-only compiler: !CLANG_EXE!
 set "TEMP=C:\Temp"
 set "TMP=C:\Temp"
 if not exist "C:\Temp" mkdir "C:\Temp"
+set "LDFLAGS=/STACK:16777216"
 if exist "C:\JohnsonProgram\SetDisplayMode\init\upx\upx.exe" set "PATH=C:\JohnsonProgram\SetDisplayMode\init\upx;%PATH%"
 
 :: ATS entry point, output, and icon match ats.spec; aligned with TK and MultiPeriodTester builds in build\
@@ -401,9 +402,9 @@ if "%BUILD_MODE%"=="standalone" (
     )
     echo [SUCCESS] ATS standalone output: %OUTPUT_DIR%\ATS_Terminal.dist
     where editbin >nul 2>&1 && (
-        if exist "%OUTPUT_DIR%\ATS_Terminal_Nuitka.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\ATS_Terminal_Nuitka.dist\%OUTPUT_NAME%" >nul 2>&1
-        if exist "%OUTPUT_DIR%\ATS_Terminal.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\ATS_Terminal.dist\%OUTPUT_NAME%" >nul 2>&1
-        if exist "%OUTPUT_DIR%\run_ats.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\run_ats.dist\%OUTPUT_NAME%" >nul 2>&1
+        if exist "%OUTPUT_DIR%\ATS_Terminal_Nuitka.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:16777216 "%OUTPUT_DIR%\ATS_Terminal_Nuitka.dist\%OUTPUT_NAME%" >nul 2>&1
+        if exist "%OUTPUT_DIR%\ATS_Terminal.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:16777216 "%OUTPUT_DIR%\ATS_Terminal.dist\%OUTPUT_NAME%" >nul 2>&1
+        if exist "%OUTPUT_DIR%\run_ats.dist\%OUTPUT_NAME%" editbin /NOLOGO /STACK:16777216 "%OUTPUT_DIR%\run_ats.dist\%OUTPUT_NAME%" >nul 2>&1
     )
 ) else (
     if not exist "%OUTPUT_DIR%\%OUTPUT_NAME%" (
@@ -411,7 +412,7 @@ if "%BUILD_MODE%"=="standalone" (
         goto :fail
     )
     echo [SUCCESS] ATS executable: %OUTPUT_DIR%\%OUTPUT_NAME%
-    where editbin >nul 2>&1 && editbin /NOLOGO /STACK:8388608 "%OUTPUT_DIR%\%OUTPUT_NAME%" >nul 2>&1
+    where editbin >nul 2>&1 && editbin /NOLOGO /STACK:16777216 "%OUTPUT_DIR%\%OUTPUT_NAME%" >nul 2>&1
 )
 
 "%PYTHON_EXEC%" -c "import time; print(time.time())" > "%CAPTURE_FILE%"

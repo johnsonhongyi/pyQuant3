@@ -592,6 +592,8 @@ class LedgerUpdateWorker(QThread):
             from ats.performance import record
             record('worker.front_projection', elapsed, df_all)
             self.results_ready.emit(swing_rows, fav_rows, sh_pct, alpha_signals, stats_str)
+            if self.isInterruptionRequested():
+                return
             # Auxiliary analyses must not delay the MA20 first frame or erase it on failure.
             try:
                 from ats.capital_dragon_engine import CapitalDragonEngine
@@ -6318,6 +6320,10 @@ class ATSMainWindow(QMainWindow):
         payload = self._alpha_history_payload
         if payload is None or payload[2]:
             logger.warning('Alpha history load deferred: %s', payload[2] if payload else 'no result')
+            if getattr(self, '_close_requested', False) or getattr(self, '_is_closing', False):
+                if hasattr(self, '_alpha_pending_events') and self._alpha_pending_events:
+                    self._alpha_pending_events.clear()
+                return
             QTimer.singleShot(1000, self._start_alpha_history_load)
             return
         day, records, _ = payload
@@ -7832,6 +7838,19 @@ class ATSMainWindow(QMainWindow):
             self._close_poll_was_active = timer is not None and timer.isActive()
             if timer is not None:
                 timer.stop()
+            # 立即停止 Linkage 后台轮询与心跳，避免关闭期间继续慢读写 SQLite
+            try:
+                stop_ev = getattr(self, '_linkage_receipt_stop', None)
+                if stop_ev:
+                    stop_ev.set()
+                ctx_client = getattr(self, '_linkage_context_client', None)
+                if ctx_client:
+                    ctx_client.stop()
+                hb_timer = getattr(self, '_linkage_heartbeat_timer', None)
+                if hb_timer:
+                    hb_timer.stop()
+            except Exception:
+                pass
             self._close_resume_watchers = set()
             for name in ('tdx_watcher', 'ladder_watcher'):
                 watcher = getattr(self, name, None)
@@ -7841,25 +7860,46 @@ class ATSMainWindow(QMainWindow):
                     watcher.running = False
                     watcher._running = False
                     watcher.requestInterruption()
+            for w_name in ('_ledger_worker', '_distribution_worker', '_alpha_history_worker'):
+                wk = getattr(self, w_name, None)
+                if wk is not None and wk.isRunning():
+                    wk.requestInterruption()
         workers = [getattr(self, name, None) for name in
                    ('_ledger_worker', '_distribution_worker', '_alpha_history_worker',
                     'tdx_watcher', 'ladder_watcher')]
+        worker_names = ('_ledger_worker', '_distribution_worker', '_alpha_history_worker',
+                        'tdx_watcher', 'ladder_watcher')
         pending_alpha = bool(getattr(self, '_alpha_pending_events', ()))
         if pending_alpha and getattr(self, '_alpha_history_worker', None) is None:
             self._start_alpha_history_load()
-        if pending_alpha or any(worker is not None and worker.isRunning() for worker in workers):
+        running_names = [n for n, w in zip(worker_names, workers) if w is not None and w.isRunning()]
+        if pending_alpha or running_names:
             event.ignore()
             if time.monotonic() >= self._close_deadline:
-                self._cancel_close_attempt()
-                logger.error('ATS close deferred: required tasks did not drain in 30s')
-                self.status_bar.showMessage('退出未完成：必要任务未排空，保留窗口和待提交状态', 15000)
+                logger.warning('ATS close wait timed out (pending_alpha=%s, running=%s); forcing worker stop to continue shutdown',
+                               pending_alpha, running_names)
+                if pending_alpha and hasattr(self, '_alpha_pending_events'):
+                    self._alpha_pending_events.clear()
+                for n, w in zip(worker_names, workers):
+                    if w is not None and w.isRunning():
+                        try:
+                            if hasattr(w, 'stop'):
+                                w.stop()
+                            else:
+                                w.requestInterruption()
+                                if not w.wait(1000):
+                                    w.terminate()
+                                    w.wait(500)
+                        except Exception:
+                            pass
+                # 继续进入正常收尾流程，不再死锁阻止用户关闭窗口
+            else:
+                self._is_exiting = True
+                self._ledger_refresh_pending = False
+                if not getattr(self, '_close_wait_scheduled', False):
+                    self._close_wait_scheduled = True
+                    QTimer.singleShot(25, self._retry_close_after_workers)
                 return
-            self._is_exiting = True
-            self._ledger_refresh_pending = False
-            if not getattr(self, '_close_wait_scheduled', False):
-                self._close_wait_scheduled = True
-                QTimer.singleShot(25, self._retry_close_after_workers)
-            return
         drain = getattr(self, '_shutdown_drain', None)
         if drain is None:
             self._begin_shutdown_drain()

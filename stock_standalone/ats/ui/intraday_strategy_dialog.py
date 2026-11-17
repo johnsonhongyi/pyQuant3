@@ -6161,6 +6161,7 @@ class SBCGlobalDispatcher(QObject):
         self._wake_event = threading.Event()
         self._subscription_revision = 0
         self._subscribers = {}
+        self._subscriber_sources = {}
         self._cache_preview_running = False
         self.batch_ready.connect(self._deliver_batch, Qt.ConnectionType.QueuedConnection)
 
@@ -6197,14 +6198,18 @@ class SBCGlobalDispatcher(QObject):
             wake_event.clear()
 
     def subscribe(self, dlg):
-        # Called only on the UI thread. The worker sees plain code/mode values.
+        # Called only on the UI thread. The worker sees plain code/mode/kline_source values.
         with self._lock:
             key = id(dlg)
-            code, mode = str(dlg.code), str(dlg._current_period_mode)
+            code = str(dlg.code)
+            mode = str(dlg._current_period_mode)
+            k_src = str(getattr(dlg, "kline_source", "tdd") or "tdd")
             old = self._subscribers.get(key)
-            if old is not None and old[0]() is dlg and old[1:] == (code, mode):
+            old_src = self._subscriber_sources.get(key, "tdd")
+            if old is not None and old[0]() is dlg and old[1:] == (code, mode) and old_src == k_src:
                 return
             self._subscribers[key] = (weakref.ref(dlg), code, mode)
+            self._subscriber_sources[key] = k_src
             self._subscription_revision += 1
             self.wake_up()
             launch_preview = self._running and not self._cache_preview_running
@@ -6239,18 +6244,23 @@ class SBCGlobalDispatcher(QObject):
 
     def unsubscribe(self, dlg):
         with self._lock:
-            if self._subscribers.pop(id(dlg), None) is not None:
+            key = id(dlg)
+            self._subscriber_sources.pop(key, None)
+            if self._subscribers.pop(key, None) is not None:
                 self._subscription_revision += 1
                 self.wake_up()
 
     def _deliver_batch(self, batch):
         with self._lock:
-            subscribers = list(self._subscribers.values())
-        for ref, code, mode in subscribers:
+            items = [(key, ref, code, mode, self._subscriber_sources.get(key, "tdd"))
+                     for key, (ref, code, mode) in self._subscribers.items()]
+        for _, ref, code, mode, k_src in items:
             dlg = ref()
             if dlg is None or getattr(dlg, "_is_closing", False) or not dlg.isVisible():
                 continue
             if dlg.code != code or dlg._current_period_mode != mode:
+                continue
+            if str(getattr(dlg, "kline_source", "tdd") or "tdd") != k_src:
                 continue
             data = batch.get(code)
             if data is not None and mode in data.get("modes", ()):
@@ -6267,7 +6277,10 @@ class SBCGlobalDispatcher(QObject):
         while not stop_event.is_set():
             try:
                 with self._lock:
-                    subscriptions = [(code, mode) for _, code, mode in self._subscribers.values()]
+                    subscriptions = [
+                        (code, mode, self._subscriber_sources.get(key, "tdd"))
+                        for key, (_, code, mode) in self._subscribers.items()
+                    ]
                     revision = self._subscription_revision
                 if not subscriptions:
                     self._wait_or_wake(1.0, wake_event)
@@ -6290,7 +6303,7 @@ class SBCGlobalDispatcher(QObject):
                     continue
 
                 # 字典保留订阅顺序，让先打开的窗口先拿到首帧。
-                codes = list(dict.fromkeys(code for code, _ in subscriptions if code))
+                codes = list(dict.fromkeys(code for code, _, _ in subscriptions if code))
                 if not codes:
                     self._wait_or_wake(1.0, wake_event)
                     continue
@@ -6307,7 +6320,7 @@ class SBCGlobalDispatcher(QObject):
                     pool = getattr(fetcher, "cache_pool", None)
                     if pool is not None:
                         pool._ensure_startup_codes_loaded(codes)
-                    self.batch_ready.emit({code: {"modes": {mode for c, mode in subscriptions if c == code},
+                    self.batch_ready.emit({code: {"modes": {mode for c, mode, _ in subscriptions if c == code},
                                                   "is_cache_preview": True} for code in codes})
                 with self._lock:
                     active_codes = {code for _, code, _ in self._subscribers.values()}
@@ -6320,7 +6333,11 @@ class SBCGlobalDispatcher(QObject):
 
                 # Fetch each code once, then distribute immutable references on the UI thread.
                 batch = {code: {"snapshot": snapshots.get(code, {})} for code in codes}
-                modes_by_code = {code: {mode for c, mode in subscriptions if c == code} for code in codes}
+                modes_by_code = {code: {mode for c, mode, _ in subscriptions if c == code} for code in codes}
+                kline_reqs_by_code = {
+                    code: {(mode, k_src) for c, mode, k_src in subscriptions if c == code and mode not in {"1m", "3d", "5d", "10d"}}
+                    for code in codes
+                }
                 for code in codes:
                     batch[code]["modes"] = modes_by_code[code]
                 for code in codes:
@@ -6343,11 +6360,13 @@ class SBCGlobalDispatcher(QObject):
                                 batch[code]["intraday"] = fetcher.fetch_intraday_bars(code)
                             except Exception:
                                 batch[code]["intraday"] = pd.DataFrame()
-                    for mode in modes - {"1m", "3d", "5d", "10d"}:
+                    for mode, k_src in kline_reqs_by_code.get(code, set()):
                         try:
-                            batch[code].setdefault("kline", {})[mode] = fetcher.fetch_kline_bars(code, category=mode, count=150)
+                            batch[code].setdefault("kline", {})[(mode, k_src)] = fetcher.fetch_kline_bars(
+                                code, category=mode, count=150, source=k_src, snapshot=batch[code]["snapshot"]
+                            )
                         except Exception:
-                            batch[code].setdefault("kline", {})[mode] = pd.DataFrame()
+                            batch[code].setdefault("kline", {})[(mode, k_src)] = pd.DataFrame()
 
                     # 每只股票取数完成即投递，首个窗口无需等待整个持仓列表。
                     self.batch_ready.emit({code: batch[code]})
@@ -6663,7 +6682,16 @@ class SBCIntradayChartDialog(QWidget):
         self.btn_channel_overlay.clicked.connect(self._on_channel_overlay_toggled)
         self._update_channel_overlay_btn_style()
 
+        # 🔍 窗口 2 倍放大/还原切换按钮 (快捷键: X)
+        self._zoom2x_restore_geometry = None
+        self.btn_zoom_2x = QPushButton("🔍 2x")
+        self.btn_zoom_2x.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_zoom_2x.setToolTip("快捷键: X 键\n• 单击 / 按 X: 将当前 SBC 窗口放大 2 倍居中查看\n• 再次点击 / 再按 X: 还原至放大前的位置与大小")
+        self.btn_zoom_2x.clicked.connect(self._toggle_window_zoom_2x)
+        self._update_zoom_2x_btn_style()
+
         tb_layout.addWidget(self.btn_cycle_trade)
+        tb_layout.addWidget(self.btn_zoom_2x)
         tb_layout.addWidget(self.btn_linkage)
         tb_layout.addWidget(btn_rearrange)
         tb_layout.addWidget(btn_refresh)
@@ -6732,12 +6760,7 @@ class SBCIntradayChartDialog(QWidget):
         """)
         self.btn_ack_attention.clicked.connect(self._ack_sbc_attention_banner)
         banner_lay.addWidget(self.btn_ack_attention)
-        try:
-            from PyQt6.QtGui import QKeySequence, QShortcut
-            self.shortcut_ack_attention = QShortcut(QKeySequence(Qt.Key.Key_X), self)
-            self.shortcut_ack_attention.activated.connect(self._ack_sbc_attention_banner)
-        except Exception:
-            pass
+        # Key_X 统一由 keyPressEvent 分发：有告警横幅时优先确认横幅，否则切换 2 倍放大/还原
         layout.addWidget(self.sbc_attention_banner)
 
         # 2. 实盘走势图画布
@@ -7111,8 +7134,8 @@ class SBCIntradayChartDialog(QWidget):
 
     def _save_sbc_geometry(self):
         """【💾 内存缓存与防抖写盘】拖拽/缩放仅更新内存中的 Geometry 字典并触发防抖写盘"""
-        # [CRITICAL] 最大化、全屏、最小化状态下绝对严禁覆盖保存 normal geometry！
-        if self.isMaximized() or self.isFullScreen() or self.isMinimized():
+        # [CRITICAL] 最大化、全屏、最小化及 2x 临时放大状态下绝对严禁覆盖保存 normal geometry！
+        if self.isMaximized() or self.isFullScreen() or self.isMinimized() or getattr(self, "_zoom2x_restore_geometry", None) is not None:
             return
         geo_dict = self._get_effective_normal_geometry()
         if not geo_dict:
@@ -7460,6 +7483,75 @@ class SBCIntradayChartDialog(QWidget):
             self.lbl_info.setText(f"📌 [窗口置顶: <font color='{top_color}'><b>{txt}</b></font>] 标的: <font color='#38bdf8'><b>【{self.code}】</b></font> (快捷键: T 置顶/取消)")
             self.lbl_info.setToolTip(f"📌 [窗口置顶: {txt}] 当前标的: 【{self.code}】\n快捷键: T 键可随时开启或关闭置顶")
 
+    def _update_zoom_2x_btn_style(self):
+        """刷新 2x 放大切换按钮样式"""
+        btn = getattr(self, "btn_zoom_2x", None)
+        if btn is None:
+            return
+        is_zoomed = getattr(self, "_zoom2x_restore_geometry", None) is not None
+        if is_zoomed:
+            btn.setText("🔍 1x还原")
+            btn.setStyleSheet(
+                "QPushButton { background-color: #1e3a2f; color: #00ff88; font-weight: bold; "
+                "border: 1px solid #00ff88; border-radius: 3px; padding: 2px 7px; font-size: 8.5pt; } "
+                "QPushButton:hover { color: #ffffff; border: 1px solid #38bdf8; }"
+            )
+        else:
+            btn.setText("🔍 2x")
+            btn.setStyleSheet(
+                "QPushButton { background-color: #1e2638; color: #cbd5e1; font-weight: bold; "
+                "border: 1px solid #3b82f6; border-radius: 3px; padding: 2px 7px; font-size: 8.5pt; } "
+                "QPushButton:hover { color: #ffffff; border: 1px solid #00ff88; }"
+            )
+
+    def _toggle_window_zoom_2x(self):
+        """🔍 [快捷键 X] 将当前 SBC 窗口放大两倍居中查看，再次点击或按 X 还原原有位置与大小"""
+        restore_geo = getattr(self, "_zoom2x_restore_geometry", None)
+        if restore_geo is not None:
+            self._zoom2x_restore_geometry = None
+            self._is_programmatic_move = True
+            try:
+                if self.isMaximized() or self.isFullScreen():
+                    self.showNormal()
+                self.setGeometry(restore_geo)
+            finally:
+                self._is_programmatic_move = False
+            self._update_zoom_2x_btn_style()
+            if hasattr(self, 'lbl_info') and self.lbl_info:
+                self.lbl_info.setText(
+                    f"🔍 [窗口还原] 已恢复 <font color='#38bdf8'><b>【{self.code}】</b></font> 原有大小 ({restore_geo.width()}×{restore_geo.height()}) (快捷键: X 再次放大)"
+                )
+            return
+
+        if self.isMaximized() or self.isFullScreen():
+            self.showNormal()
+
+        cur_geo = QRect(self.geometry())
+        self._zoom2x_restore_geometry = cur_geo
+
+        screen = self.screen() or QApplication.screenAt(cur_geo.center()) or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+
+        target_w = min(avail.width(), max(320, cur_geo.width() * 2))
+        target_h = min(avail.height(), max(180, cur_geo.height() * 2))
+        cx, cy = cur_geo.center().x(), cur_geo.center().y()
+        target_x = max(avail.left(), min(cx - target_w // 2, avail.right() - target_w + 1))
+        target_y = max(avail.top(), min(cy - target_h // 2, avail.bottom() - target_h + 1))
+
+        self._is_programmatic_move = True
+        try:
+            self.setGeometry(QRect(target_x, target_y, target_w, target_h))
+            self.raise_()
+            self.activateWindow()
+        finally:
+            self._is_programmatic_move = False
+
+        self._update_zoom_2x_btn_style()
+        if hasattr(self, 'lbl_info') and self.lbl_info:
+            self.lbl_info.setText(
+                f"🔍 [2倍放大] <font color='#00ff88'><b>【{self.code}】</b></font> 已放大至 {target_w}×{target_h}，再次按 <font color='#ffd700'><b>X</b></font> 或点击还原"
+            )
+
     def keyPressEvent(self, event):
         """⚡ 窗口级快捷键：支持 T 置顶切换、R 测算、F 联动、方向键/Tab 轮转、1~9 直选、0 重置、Esc 关闭"""
         key = event.key()
@@ -7531,6 +7623,10 @@ class SBCIntradayChartDialog(QWidget):
                     return
                 elif hasattr(self, "sbc_attention_banner") and self.sbc_attention_banner.isVisible():
                     self._ack_sbc_attention_banner()
+                    event.accept()
+                    return
+                else:
+                    self._toggle_window_zoom_2x()
                     event.accept()
                     return
         elif key == Qt.Key.Key_Up:
@@ -8229,6 +8325,8 @@ class SBCIntradayChartDialog(QWidget):
             source = "tdd"
         self.kline_source = source
         self._update_kline_source_btn_style()
+        if self.isVisible():
+            SBCGlobalDispatcher.get_instance().subscribe(self)
         if reload:
             self.reload_chart()
         if save:
@@ -9478,6 +9576,7 @@ class SBCIntradayChartDialog(QWidget):
         is_cancelled_func: Optional[Any] = None,
         preloaded: Optional[Dict[str, Any]] = None,
         on_preview: Optional[Any] = None,
+        kline_source: Optional[str] = None,
     ) -> Dict[str, Any]:
         """【⚡ 阶段2 后台异步取数与策略运算核心】主线程0阻塞，网络IO与复杂回测运算在工作线程执行"""
         if is_cancelled_func and is_cancelled_func():
@@ -9577,15 +9676,20 @@ class SBCIntradayChartDialog(QWidget):
             df_target = df_multi
 
         elif mode in ["5m", "15m", "30m", "60m", "day", "2d", "2k", "3k", "week", "month"]:
+            k_src = kline_source if kline_source in ("tdd", "tdx") else getattr(self, "kline_source", "tdd")
             if custom_kline_df is not None and not custom_kline_df.empty:
                 df_kline = custom_kline_df
             else:
                 fetch_c = min(800, max(250, len(custom_signals) * 5)) if custom_signals else 150
                 kline_frames = preloaded.get("kline", {}) if preloaded is not None else {}
                 # 📁 优先读取本地高精度 TDD 日线数据源并计算通达信通道引擎与指标；失败自动优雅回退走 TDX API
-                k_src = getattr(self, "kline_source", "tdd")
-                df_kline = (kline_frames[mode] if mode in kline_frames and not custom_signals
-                            else fetcher.fetch_kline_bars(code, category=mode, count=fetch_c, source=k_src))
+                kline_key = (mode, k_src)
+                if kline_key in kline_frames and not custom_signals:
+                    df_kline = kline_frames[kline_key]
+                elif mode in kline_frames and k_src == "tdd" and not custom_signals:
+                    df_kline = kline_frames[mode]
+                else:
+                    df_kline = fetcher.fetch_kline_bars(code, category=mode, count=fetch_c, source=k_src, snapshot=snap)
 
             if not df_kline.empty:
                 if op <= 1.0:
@@ -9679,7 +9783,8 @@ class SBCIntradayChartDialog(QWidget):
         last_idx = str(df_target.index[-1]) if n_bars > 0 else ""
         last_close = float(df_target.iloc[-1].get("close", p)) if n_bars > 0 else p
         last_vol = float(df_target.iloc[-1].get("vol", df_target.iloc[-1].get("volume", 0.0))) if n_bars > 0 else 0.0
-        data_fp = (code, mode, n_bars, last_idx, round(last_close, 3), round(last_vol, 1),
+        k_src_fp = kline_source if kline_source in ("tdd", "tdx") else getattr(self, "kline_source", "tdd")
+        data_fp = (code, mode, k_src_fp, n_bars, last_idx, round(last_close, 3), round(last_vol, 1),
                    round(p, 3), round(vw, 3), round(hi, 3), round(lo, 3),
                    round(amt, 2), round(to_rate, 3), repr(sigs),
                    repr(channel_info), repr(multi_vwap_snapshot),
@@ -10374,6 +10479,7 @@ class SBCIntradayChartDialog(QWidget):
         self._load_epoch += 1
         cur_epoch = self._load_epoch
         cur_code = self.code
+        cur_kline_source = getattr(self, "kline_source", "tdd")
 
         # 同步模式分支 (兼容单测与离线强制执行)
         if force_sync or not getattr(self, 'async_load_enabled', True):
@@ -10386,6 +10492,7 @@ class SBCIntradayChartDialog(QWidget):
                 vwap_auto_strategy_enabled=getattr(self, "vwap_auto_strategy_enabled", True),
                 channel_info=getattr(self.canvas, "channel_info", None) if hasattr(self, 'canvas') else None,
                 preloaded=preloaded,
+                kline_source=cur_kline_source,
             )
             self._apply_chart_payload(payload, is_timer_tick=is_timer_tick)
             return
@@ -10428,6 +10535,7 @@ class SBCIntradayChartDialog(QWidget):
                     is_cancelled_func=lambda: cur_epoch != self._load_epoch,
                     preloaded=preloaded,
                     on_preview=publish_preview,
+                    kline_source=cur_kline_source,
                 )
             except Exception as e:
                 logger.debug(f"[SBC] 异步取数提示: {e}")
@@ -11493,11 +11601,29 @@ def sync_all_open_sbc_eval_r(enabled: Optional[bool] = None, trigger_dlg: Option
     return len(active_dialogs)
 
 
+def _prewarm_sbc_batch_snapshots(active_dialogs: List[SBCIntradayChartDialog]) -> None:
+    """【⚡ 同组共用批量池预热】将同组 SBC 窗口代码去重后走统一 40 只批量接口回填共享快照池"""
+    codes = list(dict.fromkeys(
+        str(getattr(w, "code", "")).strip().zfill(6)
+        for w in active_dialogs
+        if getattr(w, "code", None)
+    ))
+    if len(codes) <= 1:
+        return
+    def _prewarm_bg():
+        try:
+            TDXRealtimeFetcher.get_instance().fetch_batch_stock_snapshots(codes)
+        except Exception:
+            pass
+    threading.Thread(target=_prewarm_bg, daemon=True, name="SBC-BatchPrewarm").start()
+
+
 def sync_all_open_sbc_reload(trigger_dlg: Optional[SBCIntradayChartDialog] = None) -> int:
     """【🔄 全局错峰重载所有已打开 SBC 窗口 (焦点窗口直达，其余错峰 35ms)】"""
     active_dialogs = get_all_active_sbc_dialogs()
     if not active_dialogs:
         return 0
+    _prewarm_sbc_batch_snapshots(active_dialogs)
     current_focus_win = trigger_dlg or next((w for w in active_dialogs if w.isActiveWindow()), active_dialogs[0])
     try:
         current_focus_win.reload_chart()
@@ -11533,6 +11659,7 @@ def sync_all_open_sbc_period(target_mode: str, trigger_dlg: Optional[SBCIntraday
     count = len(active_dialogs)
     if count == 0:
         return 0
+    _prewarm_sbc_batch_snapshots(active_dialogs)
 
     # 1. 0 毫秒立即同步内存元数据、顶部 UI 按钮状态与全局调度器订阅关系
     for w in active_dialogs:

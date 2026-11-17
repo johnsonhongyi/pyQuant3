@@ -353,10 +353,8 @@ class CapitalDragonEngine:
                     seen_pairs.add((mkt, c_clean))
                     req_pairs.append((mkt, c_clean))
 
-            if req_pairs:
-                with fetcher._conn_lock:
-                    if not fetcher._is_connected or not fetcher.api:
-                        fetcher.connect()
+            if req_pairs and fetcher._conn_lock.acquire(timeout=0.5):
+                try:
                     if fetcher._is_connected and fetcher.api:
                         chunk_size = 10
                         all_quotes = []
@@ -366,23 +364,8 @@ class CapitalDragonEngine:
                                 quotes = fetcher.api.get_security_quotes(chk)
                                 if quotes:
                                     all_quotes.extend(quotes)
-                                else:
-                                    # 单只回退探查，杜绝单只不可识别代码击穿整个批次
-                                    for single_p in chk:
-                                        try:
-                                            sq = fetcher.api.get_security_quotes([single_p])
-                                            if sq:
-                                                all_quotes.extend(sq)
-                                        except Exception:
-                                            pass
                             except Exception:
-                                for single_p in chk:
-                                    try:
-                                        sq = fetcher.api.get_security_quotes([single_p])
-                                        if sq:
-                                            all_quotes.extend(sq)
-                                    except Exception:
-                                        pass
+                                pass
 
                         if all_quotes:
                             for q in all_quotes:
@@ -409,9 +392,12 @@ class CapitalDragonEngine:
                                         results['000001'] = val_dict
                                         results['sh999999'] = val_dict
                                         results['sh000001'] = val_dict
+                finally:
+                    fetcher._conn_lock.release()
 
-            self._index_data_cache = results
-            self._index_cache_ts = now
+            if results:
+                self._index_data_cache = results
+                self._index_cache_ts = now
         except Exception as e_tdx:
             logger.warning(f"[CapitalDragonEngine] TDX API fetch error: {e_tdx}")
 

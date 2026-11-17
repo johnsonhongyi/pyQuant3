@@ -570,6 +570,9 @@ class TDXGlobalCachePool:
         ram_dir = str(configured_ramdisk_root())
         return os.path.join(ram_dir, "tdx_global_cache_pool.pkl.z")
 
+    _TRADING_DAY_CACHE: Dict[str, bool] = {}
+    _TRADING_DAY_CACHE_LOCK = threading.Lock()
+
     @staticmethod
     def is_trading_day(dt_str: Optional[str] = None) -> bool:
         """
@@ -577,22 +580,32 @@ class TDXGlobalCachePool:
         精准判断指定日期 (YYYY-MM-DD) 或今日是否为真实交易日。
         排除周末与法定节假日，只有交易日才允许触发数据跨日滚动与增量更新。
         """
+        cache_key = str(dt_str)[:10] if dt_str else datetime.now().strftime("%Y-%m-%d")
+        with TDXGlobalCachePool._TRADING_DAY_CACHE_LOCK:
+            cached = TDXGlobalCachePool._TRADING_DAY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        result: Optional[bool] = None
         try:
             if hasattr(cct, 'get_day_istrade_date'):
-                return bool(cct.get_day_istrade_date(dt_str))
-            if hasattr(cct, 'get_trade_date_status') and dt_str is None:
-                return bool(cct.get_trade_date_status())
+                result = bool(cct.get_day_istrade_date(dt_str))
+            elif hasattr(cct, 'get_trade_date_status') and dt_str is None:
+                result = bool(cct.get_trade_date_status())
         except Exception:
-            pass
-        # 兜底：周六 (5)、周日 (6) 绝非交易日
-        try:
-            if dt_str:
-                dt = datetime.strptime(str(dt_str)[:10], "%Y-%m-%d")
-            else:
-                dt = datetime.now()
-            return dt.weekday() < 5
-        except Exception:
-            return False
+            result = None
+        if result is None:
+            # 兜底：周六 (5)、周日 (6) 绝非交易日
+            try:
+                dt = datetime.strptime(cache_key, "%Y-%m-%d")
+                result = dt.weekday() < 5
+            except Exception:
+                return False
+        with TDXGlobalCachePool._TRADING_DAY_CACHE_LOCK:
+            if len(TDXGlobalCachePool._TRADING_DAY_CACHE) > 256:
+                TDXGlobalCachePool._TRADING_DAY_CACHE.clear()
+            TDXGlobalCachePool._TRADING_DAY_CACHE[cache_key] = result
+        return result
 
     @classmethod
     def can_trigger_date_rollover(cls, today_str: Optional[str] = None) -> bool:
@@ -3733,7 +3746,8 @@ class TDXRealtimeFetcher:
                             if self._no_quote_counts[c_m] >= (3 if is_trading else 2):
                                 self._unlisted_or_dormant_codes.add(c_m)
 
-                        self.add_log(f"⚡ [TDX] 成功获取批次 {len(quotes)} 只标的行情 (耗时: {cost_ms:.1f}ms, 主站: {host_info})", level="INFO")
+                        if len(quotes) > 1:
+                            self.add_log(f"⚡ [TDX] 成功获取批次 {len(quotes)} 只标的行情 (耗时: {cost_ms:.1f}ms, 主站: {host_info})", level="INFO")
                     else:
                         if not is_trading:
                             # 🛡️ 非交易时段/午间休市保护：交易所未撮合或暂停推送实时盘口为正常现象
@@ -4026,12 +4040,30 @@ class TDXRealtimeFetcher:
     ) -> Dict[str, Any]:
         """
         拉取单只股票的高精度秒级快照字典（包含开高低收、五档盘口、换手率、成交额、VWAP）
+        优先复用 2.0 秒内批量池拉取的共享内存快照，避免重复单只网络请求与日志刷屏。
         """
         c_clean = str(code).strip().zfill(6)
+        if not hasattr(self, "_recent_snapshot_lock"):
+            self._recent_snapshot_lock = threading.Lock()
+        if not hasattr(self, "_recent_snapshot_cache"):
+            self._recent_snapshot_cache = {}
+        now_m = time.monotonic()
+        if circulation_shares_wan is None:
+            with self._recent_snapshot_lock:
+                cached = self._recent_snapshot_cache.get(c_clean)
+                if cached is not None and (now_m - cached[0]) < 2.0:
+                    return dict(cached[1])
+
         quotes = self.get_security_quotes_safe([c_clean])
         if not quotes:
             return {}
-        return self._record_auction_snapshot(self._normalize_quote_to_snapshot(quotes[0], circulation_shares_wan))
+        snap = self._record_auction_snapshot(self._normalize_quote_to_snapshot(quotes[0], circulation_shares_wan))
+        if snap and circulation_shares_wan is None:
+            with self._recent_snapshot_lock:
+                if len(self._recent_snapshot_cache) > 2048:
+                    self._recent_snapshot_cache.clear()
+                self._recent_snapshot_cache[c_clean] = (now_m, dict(snap))
+        return snap
 
     def fetch_batch_stock_snapshots(
         self,
@@ -4047,6 +4079,11 @@ class TDXRealtimeFetcher:
         quotes = self.get_security_quotes_safe(clean_codes)
         if not quotes:
             return {}
+        if not hasattr(self, "_recent_snapshot_lock"):
+            self._recent_snapshot_lock = threading.Lock()
+        if not hasattr(self, "_recent_snapshot_cache"):
+            self._recent_snapshot_cache = {}
+        now_m = time.monotonic()
         result: Dict[str, Dict[str, Any]] = {}
         circ_map = circulation_shares_map or {}
         for q in quotes:
@@ -4054,7 +4091,14 @@ class TDXRealtimeFetcher:
             if not c:
                 continue
             circ_wan = circ_map.get(c)
-            result[c] = self._record_auction_snapshot(self._normalize_quote_to_snapshot(q, circ_wan))
+            snap = self._record_auction_snapshot(self._normalize_quote_to_snapshot(q, circ_wan))
+            result[c] = snap
+        if result and not circ_map:
+            with self._recent_snapshot_lock:
+                if len(self._recent_snapshot_cache) > 2048:
+                    self._recent_snapshot_cache.clear()
+                for c_k, snap_v in result.items():
+                    self._recent_snapshot_cache[c_k] = (now_m, dict(snap_v))
         return result
 
     def fetch_intraday_bars(self, code: str) -> pd.DataFrame:
@@ -4809,6 +4853,99 @@ class TDXRealtimeFetcher:
         snapshot = VWAPFactory.get_instance().sync_frame(clean_code, frame, is_index=is_index)
         return slice_intraday_horizon(frame, days, is_index=is_index), snapshot
 
+    def _get_kline_cache_ttl(self, cat_str: str) -> float:
+        """按周期返回长周期内存缓存 TTL（秒），日线/2D/3D 绝不每 5 秒高频重算。"""
+        if cat_str in ("day", "d", "日线", "日k", "日", "week", "w", "周线", "周k", "周", "month", "m", "月线", "月k", "月"):
+            return 180.0
+        if cat_str in ("2d", "2k", "2day", "2日", "2日k", "3d", "3k", "3day", "3日", "3日k",
+                       "60m", "60f", "60min", "1h", "120m", "120f", "120min", "2h"):
+            return 60.0
+        if cat_str in ("15m", "15f", "15min", "30m", "30f", "30min"):
+            return 30.0
+        return 5.0
+
+    def _merge_today_snapshot_into_daily_df(
+        self,
+        code: str,
+        df: pd.DataFrame,
+        fetch_count: int,
+        snapshot: Optional[Dict[str, Any]] = None,
+    ) -> pd.DataFrame:
+        """
+        交易日开盘后，若本地 TDD 日线尚未落盘当日 K 线（或盘中需要实时跳动），
+        使用实时盘口快照补全/刷新当日日线 Bar，确保日K/2D/3D包含当日实时走势。
+        """
+        if df is None or df.empty:
+            return df
+        if not hasattr(self, "_merge_today_tls"):
+            self._merge_today_tls = threading.local()
+        if getattr(self._merge_today_tls, "in_merge", False):
+            return df
+        self._merge_today_tls.in_merge = True
+        try:
+            now = datetime.now()
+            today_str = now.strftime("%Y-%m-%d")
+            hm = now.strftime("%H:%M")
+            if not TDXGlobalCachePool.is_trading_day(today_str) or hm < "09:25":
+                return df
+
+            last_date = str(df.iloc[-1].get("date", df.iloc[-1].get("datetime", "")))[:10]
+            if last_date > today_str:
+                return df
+            if last_date == today_str and hm > "15:05":
+                return df
+
+            snap = snapshot if (isinstance(snapshot, dict) and snapshot) else None
+            if snap is None:
+                snap = self.fetch_stock_snapshot(code)
+            if not isinstance(snap, dict) or not snap:
+                return df
+
+            open_p = float(snap.get("open_price", snap.get("open", 0.0)) or 0.0)
+            close_p = float(snap.get("price", snap.get("close", 0.0)) or 0.0)
+            high_p = float(snap.get("high_price", snap.get("high", close_p)) or close_p)
+            low_p = float(snap.get("low_price", snap.get("low", close_p)) or close_p)
+            vol_v = float(snap.get("vol", snap.get("volume", 0.0)) or 0.0)
+            amt_v = float(snap.get("amount", 0.0) or 0.0)
+
+            if open_p <= 0.0 or close_p <= 0.0 or (vol_v <= 0.0 and amt_v <= 0.0):
+                return df
+
+            high_p = max(high_p, open_p, close_p)
+            low_p = min(low_p, open_p, close_p) if low_p > 0.0 else min(open_p, close_p)
+            if amt_v <= 0.0 and vol_v > 0.0:
+                amt_v = close_p * vol_v * 100.0
+
+            today_row = {
+                "date": today_str,
+                "datetime": today_str,
+                "open": open_p,
+                "high": high_p,
+                "low": low_p,
+                "close": close_p,
+                "vol": vol_v,
+                "amount": amt_v,
+            }
+            if "code" in df.columns:
+                today_row["code"] = code
+
+            df_out = df.copy()
+            if last_date == today_str:
+                last_idx = df_out.index[-1]
+                for col, val in today_row.items():
+                    if col in df_out.columns:
+                        df_out.at[last_idx, col] = val
+            else:
+                df_out = pd.concat([df_out, pd.DataFrame([today_row])], ignore_index=True)
+                if fetch_count > 0 and len(df_out) > fetch_count:
+                    df_out = df_out.iloc[-fetch_count:].reset_index(drop=True)
+            return df_out
+        except Exception as exc:
+            logger.debug(f"[{code}] 合并当日实时快照至本地TDD日线异常: {exc}")
+            return df
+        finally:
+            self._merge_today_tls.in_merge = False
+
     def get_cached_kline_bars(self, code: str, category: str = "day", min_count: int = 1) -> Optional[pd.DataFrame]:
         """
         【⚡ 只读安全 K 线内存缓存查询接口】
@@ -4820,19 +4957,14 @@ class TDXRealtimeFetcher:
         if not hasattr(self, "_kline_bars_cache"):
             return None
         now_ts = time.time()
-
-        if cat_str in ("day", "d", "日线", "日k", "日", "week", "w", "周线", "周k", "周", "month", "m", "月线", "月k", "月"):
-            cache_ttl = 180.0
-        elif cat_str in ("60m", "60f", "60min", "1h", "120m", "120f", "120min", "2h", "2d", "3d"):
-            cache_ttl = 30.0
-        elif cat_str in ("15m", "15f", "15min", "30m", "30f", "30min"):
-            cache_ttl = 15.0
-        else:
-            cache_ttl = 5.0
+        cache_ttl = self._get_kline_cache_ttl(cat_str)
 
         best_df = None
         best_ts = 0.0
-        for (k_code, k_cat, k_cnt), (c_ts, c_df) in list(self._kline_bars_cache.items()):
+        for k_key, (c_ts, c_df) in list(self._kline_bars_cache.items()):
+            if not isinstance(k_key, tuple) or len(k_key) < 3:
+                continue
+            k_code, k_cat = k_key[0], k_key[1]
             if k_code == c_clean and k_cat == cat_str:
                 if (now_ts - c_ts) < cache_ttl and c_df is not None and not c_df.empty:
                     if len(c_df) >= min_count and c_ts > best_ts:
@@ -4843,35 +4975,37 @@ class TDXRealtimeFetcher:
             return best_df.copy()
         return None
 
-    def fetch_kline_bars(self, code: str, category: str = "5m", count: int = 150, source: str = "tdd") -> pd.DataFrame:
+    def fetch_kline_bars(
+        self,
+        code: str,
+        category: str = "5m",
+        count: int = 150,
+        source: str = "tdd",
+        snapshot: Optional[Dict[str, Any]] = None,
+        merge_today_snapshot: bool = True,
+    ) -> pd.DataFrame:
         """
         拉取不同周期的 K 线数据 (5m, 30m, 60m, day, 2d, 3d)，并计算 MA5, MA20, MA60, Bollinger 通道 (GG 通道) 与 Volume
-        支持 source="tdd" 优先从本地权威日线数据加载并计算通达信通道引擎与指标，失败平滑回退走 TDX API。
+        支持 source="tdd" 优先从本地权威日线数据加载并计算通达信通道引擎与指标，交易日盘中自动补全当日实时快照，失败平滑回退走 TDX API。
         """
         c_clean = str(code).zfill(6)
         cat_str = str(category).lower().strip()
         src_str = str(source).lower().strip() if source else "tdd"
 
-        # ⚡ [自适应分级TTL安全内存缓存] 日K(180s)、60F(30s)、15/30M(15s)、5M(5s)，毫秒级返回杜绝高频网络拥堵
+        # ⚡ [自适应分级TTL安全内存缓存] 实盘交易日日K/2D/3D 5s 实时更新，盘后 180s/30s 缓存
         now_ts = time.time()
         if not hasattr(self, "_kline_bars_cache"):
             self._kline_bars_cache = {}
-        
-        # 计算不同周期的安全 TTL 阈值
-        if cat_str in ("day", "d", "日线", "日k", "日", "week", "w", "周线", "周k", "周", "month", "m", "月线", "月k", "月"):
-            cache_ttl = 180.0  # 日线/大周期 180 秒安全缓存
-        elif cat_str in ("60m", "60f", "60min", "1h", "120m", "120f", "120min", "2h", "2d", "3d"):
-            cache_ttl = 30.0   # 60F/120F 通道周期 30 秒安全缓存
-        elif cat_str in ("15m", "15f", "15min", "30m", "30f", "30min"):
-            cache_ttl = 15.0   # 15/30 分钟 15 秒缓存
-        else:
-            cache_ttl = 5.0    # 1M/5M 短周期 5 秒缓存
+        if not hasattr(self, "_kline_cache_lock"):
+            self._kline_cache_lock = threading.RLock()
+        cache_ttl = self._get_kline_cache_ttl(cat_str)
 
         cache_key = (c_clean, cat_str, count, src_str)
-        if cache_key in self._kline_bars_cache:
-            c_ts, c_df = self._kline_bars_cache[cache_key]
-            if (now_ts - c_ts) < cache_ttl and c_df is not None and not c_df.empty:
-                return c_df.copy()
+        with self._kline_cache_lock:
+            if cache_key in self._kline_bars_cache:
+                c_ts, c_df = self._kline_bars_cache[cache_key]
+                if (now_ts - c_ts) < cache_ttl and c_df is not None and not c_df.empty:
+                    return c_df.copy()
         is_120m = cat_str in ("120m", "120f", "120min", "2h", "120")
         is_2d = cat_str in ("2d", "2k", "2day", "2日", "2日k")
         is_3d = cat_str in ("3d", "3k", "3day", "3日", "3日k")
@@ -4902,17 +5036,40 @@ class TDXRealtimeFetcher:
         is_idx, mkt, c_target = normalize_tdx_target(c_clean)
         try:
             df = None
-            # 📁 1. 本地权威 TDD 数据源优先分支 (适用于日线/2日/3日模式)
+            # 📁 1. 本地权威 TDD 数据源优先分支 (历史日线为当日静态数据，同日内只读取一次常驻内存)
             if src_str == "tdd" and (cat_code == 4 or is_2d or is_3d):
                 try:
-                    import JSONData.tdx_data_Day as tdd
-                    df_local = tdd.get_tdx_Exp_day_to_df(c_clean, dl=fetch_count, fastohlc=True)
+                    if not hasattr(self, "_tdd_raw_daily_cache"):
+                        self._tdd_raw_daily_cache = {}
+                    today_key = datetime.now().strftime("%Y-%m-%d")
+                    raw_key = (c_clean, fetch_count, today_key)
+                    df_local = None
+                    with self._kline_cache_lock:
+                        cached_raw = self._tdd_raw_daily_cache.get(raw_key)
+                        if cached_raw is not None and not cached_raw.empty:
+                            df_local = cached_raw.copy()
+                    if df_local is None:
+                        import JSONData.tdx_data_Day as tdd
+                        df_local = tdd.get_tdx_Exp_day_to_df(c_clean, dl=fetch_count, fastohlc=True)
+                        if df_local is not None and not df_local.empty:
+                            with self._kline_cache_lock:
+                                if len(self._tdd_raw_daily_cache) > 512:
+                                    # 优先清理非今日旧缓存，避免无限增长
+                                    self._tdd_raw_daily_cache = {
+                                        k: v for k, v in self._tdd_raw_daily_cache.items()
+                                        if len(k) >= 3 and k[2] == today_key
+                                    }
+                                    if len(self._tdd_raw_daily_cache) > 1024:
+                                        self._tdd_raw_daily_cache.clear()
+                                self._tdd_raw_daily_cache[raw_key] = df_local.copy()
                     if df_local is not None and not df_local.empty:
                         df = df_local.reset_index()
                         if "date" not in df.columns and "index" in df.columns:
                             df = df.rename(columns={"index": "date"})
                         if "datetime" not in df.columns and "date" in df.columns:
                             df["datetime"] = df["date"]
+                        if merge_today_snapshot:
+                            df = self._merge_today_snapshot_into_daily_df(c_clean, df, fetch_count, snapshot=snapshot)
                 except Exception as e_tdd:
                     logger.debug(f"[{c_clean}] 本地TDD日线读取异常并平滑回退走TDX API: {e_tdd}")
                     df = None
@@ -5069,7 +5226,8 @@ class TDXRealtimeFetcher:
                 logger.debug(f"td_sequential_fast 神奇九转计算异常: {e_td}")
 
             df.set_index("time", inplace=True)
-            self._kline_bars_cache[cache_key] = (now_ts, df.copy())
+            with self._kline_cache_lock:
+                self._kline_bars_cache[cache_key] = (now_ts, df.copy())
             return df
         except Exception as e:
             logger.debug(f"拉取 {c_clean} [{category}] K 线数据异常: {e}")
@@ -5099,7 +5257,7 @@ class TDXRealtimeFetcher:
 
         res = {"open": 0.0, "high": 0.0, "low": 0.0, "close": 0.0}
         try:
-            df_daily = self.fetch_kline_bars(c_clean, category="day", count=5)
+            df_daily = self.fetch_kline_bars(c_clean, category="day", count=5, merge_today_snapshot=False)
             if df_daily is not None and not df_daily.empty:
                 today_str = datetime.now().strftime("%Y-%m-%d")
                 last_row_date = str(df_daily.iloc[-1].get("datetime", df_daily.iloc[-1].get("time", "")))[:10]
@@ -6379,10 +6537,11 @@ class TDXRealtimePollingWorker(threading.Thread):
                     if quotes:
                         df = self.fetcher.convert_quotes_to_df(quotes)
                         snap_dict = {}
-                        for c in self.codes:
-                            snap = self.fetcher.fetch_stock_snapshot(c)
-                            if snap:
-                                snap_dict[c] = snap
+                        for q in quotes:
+                            snap = self.fetcher._record_auction_snapshot(self.fetcher._normalize_quote_to_snapshot(q))
+                            c_q = str(snap.get("code", "")).strip().zfill(6)
+                            if c_q:
+                                snap_dict[c_q] = snap
 
                         if self.callback:
                             self.callback(df, snap_dict)

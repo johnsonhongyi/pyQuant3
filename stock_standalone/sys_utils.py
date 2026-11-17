@@ -218,30 +218,32 @@ def get_base_path() -> str:
     """
     if hasattr(sys, "_MEIPASS"):
         return sys._MEIPASS
-    if "NUITKA_ONEFILE_DIRECTORY" in os.environ:
-        val = os.environ["NUITKA_ONEFILE_DIRECTORY"]
-        app_root = get_app_root()
-        if os.path.normpath(os.path.abspath(val)).lower() != os.path.normpath(os.path.abspath(app_root)).lower():
-            return val
-        
-    # 🚀 Nuitka 子进程自愈：如果 Nuitka 编译下环境变量丢失，通过物理模块 __file__ 路径直接锁定解压临时根目录
+
     is_nuitka = "__compiled__" in globals() or hasattr(sys, "nuitka_version")
+    app_root = get_app_root()
+    app_root_norm = os.path.normpath(os.path.abspath(app_root)).lower()
+
+    # 🚀 Nuitka 4.x Onefile 模式下 NUITKA_ONEFILE_DIRECTORY 指向外层 EXE 所在目录而非解压临时目录，
+    # 必须优先通过当前模块 __file__ 锁定真实的临时解压根目录（如 %TEMP%\ATS_Nuitka）。
     if is_nuitka:
         try:
             this_dir = os.path.dirname(os.path.abspath(__file__))
-            # 如果 sys_utils.py 存放在子目录里（通常在根目录，但以防万一）
             if os.path.basename(this_dir) in ("JohnsonUtil", "JSONData"):
                 this_dir = os.path.dirname(this_dir)
-            app_root = get_app_root()
-            if os.path.normpath(os.path.abspath(this_dir)).lower() != os.path.normpath(os.path.abspath(app_root)).lower():
-                # 还原环境变量，保障后续或其它子进程获取一致
-                os.environ["NUITKA_ONEFILE_DIRECTORY"] = this_dir
-                logger.debug(f"[get_base_path] Nuitka子进程通过 __file__ 自愈还原临时释放目录: {this_dir}")
+            if os.path.exists(this_dir) and os.path.normpath(os.path.abspath(this_dir)).lower() != app_root_norm:
                 return this_dir
         except Exception as e:
-            logger.error(f"[get_base_path] Nuitka子进程通过 __file__ 还原路径失败: {e}")
+            logger.error(f"[get_base_path] Nuitka 通过 __file__ 还原解压目录失败: {e}")
 
-    return get_app_root()
+    if "NUITKA_ONEFILE_DIRECTORY" in os.environ:
+        val = os.environ["NUITKA_ONEFILE_DIRECTORY"]
+        val_norm = os.path.normpath(os.path.abspath(val)).lower()
+        onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY", "")
+        bin_dir_norm = os.path.normpath(os.path.abspath(os.path.dirname(onefile_bin))).lower() if onefile_bin else ""
+        if val_norm != app_root_norm and val_norm != bin_dir_norm and os.path.exists(val):
+            return val
+
+    return app_root
 
 # "window_layout_config.json": {
 #     "src": "webTools/window_manager/window_layout_config.json",
