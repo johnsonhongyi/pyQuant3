@@ -78,6 +78,124 @@ def _listing_label(summary):
     return f"{count}日·周期未知"
 
 
+def open_low_days_summary(
+    history,
+    session_days,
+    current_day="",
+    current_confirmed=False,
+    current_held=False,
+    daily_summary=None,
+    window=10,
+):
+    """统计近 N 个可用交易日内开盘≈最低 + 单日 VWAP 的盘中确认与收盘守住天数。"""
+    rows = {str(row.get("trade_date"))[:10]: row for row in (history or []) if row.get("trade_date")}
+    sessions = sorted({
+        str(day)[:10] for day in (session_days or [])
+        if len(str(day)[:10]) == 10 and (not current_day or str(day)[:10] <= current_day)
+    })
+    period_known = bool(sessions)
+    if not period_known:
+        sessions = sorted(day for day in rows if not current_day or day <= current_day)
+    if current_day and (current_confirmed or current_held) and current_day not in sessions:
+        sessions.append(current_day)
+    sessions = sorted(set(sessions))[-max(1, int(window)):]
+    daily_out = dict(daily_summary) if isinstance(daily_summary, dict) else {"status": "unknown"}
+
+    if not sessions:
+        return dict(
+            close_held_days=None,
+            intraday_confirmed_days=None,
+            verified_sample_days=0,
+            verified_close_days=0,
+            proxy_days=0,
+            window_days=0,
+            period_known=False,
+            status="unknown",
+            daily_summary=daily_out,
+        )
+
+    ol_keys = ("open_low_close_held", "open_low_intraday_confirmed", "open_low_verified", "open_low_proxy")
+    has_any_ol = any(any(k in r for k in ol_keys) for r in rows.values())
+    if not has_any_ol and not current_confirmed and not current_held:
+        return dict(
+            close_held_days=None,
+            intraday_confirmed_days=None,
+            verified_sample_days=0,
+            verified_close_days=0,
+            proxy_days=0,
+            window_days=len(sessions),
+            period_known=period_known,
+            status="unknown",
+            daily_summary=daily_out,
+        )
+
+    close_held_days = 0
+    intraday_confirmed_days = 0
+    verified_sample_days = 0
+    verified_close_days = 0
+    proxy_days = 0
+    missing_days = 0
+    missing_close_days = 0
+
+    for day in sessions:
+        is_cur = bool(current_day and day == current_day)
+        row = rows.get(day)
+        if row is None:
+            if is_cur and (current_confirmed or current_held):
+                if current_confirmed:
+                    intraday_confirmed_days += 1
+            else:
+                missing_days += 1
+            continue
+
+        row_has_ol = any(k in row for k in ol_keys)
+        if not row_has_ol:
+            if is_cur and current_confirmed:
+                intraday_confirmed_days += 1
+            else:
+                missing_days += 1
+            continue
+
+        if (not isinstance(row.get("open_low_by_quality"), dict)
+                and (len(set(row.get("sources") or [row.get("source")])) > 1
+                     or (row.get("open_low_verified") and row.get("open_low_proxy")))):
+            missing_days += 1
+            continue
+
+        is_verified = row.get("open_low_verified") is True
+        is_proxy = (row.get("open_low_proxy") is True) and not is_verified
+        close_held = row.get("open_low_close_held")
+        intraday_conf = bool(row.get("open_low_intraday_confirmed") is True)
+        if is_cur:
+            intraday_conf = bool(intraday_conf or current_confirmed)
+
+        if close_held is True:
+            close_held_days += 1
+        if intraday_conf:
+            intraday_confirmed_days += 1
+        if is_verified:
+            verified_sample_days += 1
+        if is_verified and close_held is not None:
+            verified_close_days += 1
+        if is_proxy:
+            proxy_days += 1
+        if close_held is None and not is_cur:
+            missing_close_days += 1
+
+    status = "available" if (period_known and missing_days == 0 and missing_close_days == 0) else "partial"
+    return dict(
+        close_held_days=close_held_days,
+        intraday_confirmed_days=intraday_confirmed_days,
+        verified_sample_days=verified_sample_days,
+        verified_close_days=verified_close_days,
+        proxy_days=proxy_days,
+        window_days=len(sessions),
+        period_known=period_known,
+        status=status,
+        daily_summary=daily_out,
+    )
+
+
 def _same_day_fresh(ts, now, max_age):
     stamp = finite(ts)
     if stamp is None or stamp <= 0:
@@ -338,9 +456,14 @@ def _rank_info(stock, history, now, replay):
     local_current = local_ts is not None and 0 <= now - local_ts <= 60
     preferred = (fresh and local_current and supported_structure and not chasing and local.get("continuous_positive") is True
                  and local.get("expanding") is True)
+    open_low_confirmed = bool(fresh and strength.get("open_low_vwap_confirmed") is True and not chasing)
     priority = 0 if preferred else 1 if fresh and supported_structure and not chasing else 2 if repaired and not chasing else 3
     labels = ["P1 连续承接确认", "P2 结构初动", "P3 历史修复", "观察待确认"]
-    label = labels[priority] + ("·舵手参考" if evidence.get("large_cap_guide") is True else "")
+    label = (
+        labels[priority]
+        + ("·舵手参考" if evidence.get("large_cap_guide") is True else "")
+        + ("·光脚主升" if open_low_confirmed else "")
+    )
     last_two = []
     for row in reversed(history):
         value = finite(row.get("score"))
@@ -362,7 +485,7 @@ def _rank_info(stock, history, now, replay):
     current_dd = finite(stock.max_drawdown_pct) if stock.last_valid_ts > 0 else None
     drawdown = max(v for v in (current_dd, recorded_dd) if v is not None) if any(v is not None for v in (current_dd,recorded_dd)) else None
     return dict(fresh=fresh, score=score, stage=stage, repaired=repaired, chasing=chasing,
-        preferred=preferred, priority=priority, label=label, last_price=observed_price,
+        preferred=preferred, open_low_confirmed=open_low_confirmed, priority=priority, label=label, last_price=observed_price,
         observed_ts=observed_ts, drawdown=drawdown, evidence=evidence, local=local,
         strength=strength, delta=delta, changed_ts=changed_ts, historical_grade=historical_grade)
 
@@ -370,11 +493,24 @@ def _rank_info(stock, history, now, replay):
 def _display_info(info, stock, history, session_days, current_day, listing_window=10):
     listed_today = info["fresh"] and (stock.seat in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH")
                                       or stock.evidence.get("tracking_reserve") is True)
-    listing = listing_days(history, session_days, current_day or stock.trade_date,
+    cur_day = current_day or getattr(stock, "trade_date", "")
+    listing = listing_days(history, session_days, cur_day,
                            current_listed=listed_today, window=listing_window)
+    strength = info.get("strength") or {}
+    cur_held = bool(info["fresh"] and strength.get("open_approx_low") and strength.get("real_vwap_supported"))
+    ol_summary = open_low_days_summary(
+        history,
+        session_days,
+        current_day=cur_day,
+        current_confirmed=bool(info.get("open_low_confirmed")),
+        current_held=cur_held,
+        daily_summary=stock.evidence.get("daily_open_low") or strength.get("daily_open_low"),
+        window=listing_window,
+    )
     scores = [(row["trade_date"], v) for row in history if (v := finite(row.get("score"))) is not None][-5:]
     stamp = info["observed_ts"]
     info.update(listing_days=listing, listing_days_label=_listing_label(listing),
+                open_low_days=ol_summary,
                 sequence=" → ".join(f"{day[5:]}:{v:.1f}" for day, v in scores),
                 sequence_compact="→".join(f"{v:.1f}" for _, v in scores),
                 observed_date=time.strftime("%m-%d %H:%M", time.localtime(stamp)) if stamp else "未知")
@@ -425,6 +561,7 @@ def _project(stocks, histories, now, options, names, replay, session_days, curre
         else -(pair[1]["changed_ts"] or 0) if sort == "evolution" else (-(pair[1]["observed_ts"] or 0)) if sort == "newest"
         else -(pair[1]["score"] or 0) if sort == "score" else pair[1]["priority"],
         not (pair[1]["fresh"] and pair[1]["evidence"].get("preferred_cap") is True),
+        not (sort == "priority" and pair[1].get("open_low_confirmed") is True),
         -(pair[1]["score"] or 0), pair[0].code)
     limit = options.get("limit", 0)
     rows = nsmallest(limit, matched(), key=sort_key) if limit > 0 else sorted(matched(), key=sort_key)
@@ -470,6 +607,57 @@ def details(stock, history, info, all_history=False):
     rows.extend([("方向成交估算", ("估算" if estimate else "") + fmt(direction_amount) + "元"),
                  ("连续成交承接", "近三窗正向" if local.get("continuous_positive") else "待确认"),
                  ("估算边界", "按涨跌方向分配成交额/量，平价不归属，不代表逐笔主动资金或主力身份")])
+    ev_quality = (
+        strength.get("evidence_quality")
+        or ("verified" if strength.get("open_low_verified") else "minute_proxy" if strength.get("open_low_proxy") else "unverified")
+    )
+    quality_cn = "已核验" if ev_quality == "verified" else "分钟代理" if ev_quality == "minute_proxy" else "未核验/未知"
+    cur_confirmed = bool(info.get("open_low_confirmed") or strength.get("open_low_vwap_confirmed"))
+    cur_held = bool(info.get("fresh") and strength.get("open_approx_low") and strength.get("real_vwap_supported"))
+    stock_day = getattr(stock, "trade_date", "") or ""
+    cur_day_row = next((r for r in reversed(history or []) if r.get("trade_date") == stock_day), None)
+    if cur_day_row and cur_day_row.get("open_low_close_held") is True:
+        cur_ol_state = "收盘仍满足"
+    elif cur_day_row and cur_day_row.get("open_low_close_held") is False:
+        cur_ol_state = "收盘未守住"
+    elif cur_held:
+        cur_ol_state = "未收盘·当前仍满足"
+    elif cur_confirmed:
+        cur_ol_state = "盘中曾确认·当前已走弱"
+    else:
+        cur_ol_state = "未触发"
+    ol_summary = info.get("open_low_days") or open_low_days_summary(
+        history,
+        None,
+        current_day=stock_day,
+        current_confirmed=cur_confirmed,
+        current_held=cur_held,
+        daily_summary=stock.evidence.get("daily_open_low") or strength.get("daily_open_low"),
+    )
+    if ol_summary.get("status") == "unknown":
+        ol_hist_desc = "多日分时轨迹未知（历史缺失或旧档案无光脚字段）"
+    else:
+        ol_parts = []
+        if ol_summary.get("verified_sample_days", 0) > 0:
+            ol_parts.append(
+                f"实时/已核验{ol_summary['verified_sample_days']}日（收盘核验{ol_summary['verified_close_days']}日）"
+            )
+        if ol_summary.get("proxy_days", 0) > 0:
+            ol_parts.append(f"分钟代理{ol_summary['proxy_days']}日")
+        ol_parts.append(
+            f"近{ol_summary.get('window_days', 0)}日盘中确认{ol_summary.get('intraday_confirmed_days', 0)}次"
+            f"/收盘守住{ol_summary.get('close_held_days', 0)}次"
+        )
+        if ol_summary.get("status") == "partial":
+            ol_parts.append("部分日缺失")
+        ol_hist_desc = "，".join(ol_parts)
+    daily_ol = stock.evidence.get("daily_open_low") or ol_summary.get("daily_summary") or {}
+    if isinstance(daily_ol, dict) and daily_ol.get("status") == "ok":
+        ol_hist_desc += (
+            f"；日线近{daily_ol.get('window', 0)}日开低光脚阳线{daily_ol.get('bullish_days', 0)}次"
+            f"/上涨{daily_ol.get('rising_days', 0)}次"
+        )
+    rows.append(("光脚主升观察", f"当前[{quality_cn}]：{cur_ol_state}；{ol_hist_desc}"))
     daily = strength.get("daily_turnover") or {}
     if all_history:
         rows.extend([("逐日强度", info.get("sequence") or "无历史强度"),
@@ -493,7 +681,7 @@ def details(stock, history, info, all_history=False):
                      ("后验边界", "只用于事后对照，不能证明信号出现前已有催化或主力流入")])
     else:
         wanted = {"观察层级", "数据时间", "实时状态", "结构强度", "当前证据", "真实资金", "流通市值",
-                  "连续成交承接", "55188后验题材", "后验原因", "后验可见", "后验边界"}
+                  "连续成交承接", "光脚主升观察", "55188后验题材", "后验原因", "后验可见", "后验边界"}
         rows = [(key, value) for key, value in rows if key in wanted]
     selected = history if all_history else history[-3:]
     for row in selected:

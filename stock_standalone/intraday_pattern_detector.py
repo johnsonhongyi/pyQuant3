@@ -21,8 +21,9 @@ IntradayPatternDetector - 日内分时形态检测器
 from __future__ import annotations
 from logger_utils import LoggerFactory
 from dataclasses import dataclass
-from typing import Optional, Dict, List, Callable, Any
+from typing import Optional, Dict, List, Callable, Any, Tuple
 from datetime import datetime, time as dt_time
+import math
 import pandas as pd
 import logging
 import json
@@ -246,23 +247,37 @@ class IntradayPatternDetector:
         if scores is not None:
             self.stock_scores = scores
 
-    def _get_vwap(self, day_row: pd.Series, curr_p: float = 0.0) -> float:
+    @staticmethod
+    def _safe_float(val: Any, default: float = 0.0) -> float:
+        if val is None:
+            return default
+        try:
+            f = float(val)
+            return f if math.isfinite(f) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _get_verified_vwap(self, day_row: pd.Series, curr_p: float = 0.0) -> Tuple[float, bool]:
         """
-        高精度 VWAP (nclose/均价) 提取器
-        优先读取 nclose / vwap 字段，无有效值时从 amount/volume 换算
-        针对成交量单位为手 (100股) 与股进行自适应量级校准
+        可核验的 VWAP (nclose/均价) 提取器。
+        返回 (vwap_value, is_verified):
+          - 步骤 1 (显式 vwap_price/nclose/vwap/avg_price) 与步骤 2 (amount/volume 换算) 有效时返回 (val, True)
+          - 步骤 3 (兜底回退为 curr_p 或 open) 返回 (fallback_val, False)
         """
         if curr_p <= 0:
-            curr_p = float(day_row.get('close', day_row.get('trade', 0)))
+            curr_p = self._safe_float(day_row.get('close', None), 0.0)
+            if curr_p <= 0:
+                curr_p = self._safe_float(day_row.get('trade', 0.0), 0.0)
 
         # 1. 优先提取显式 vwap_price / nclose / vwap / avg_price 字段
-        nclose_val = float(day_row.get('vwap_price', day_row.get('nclose', day_row.get('vwap', day_row.get('avg_price', 0)))))
-        if nclose_val > 0 and (curr_p <= 0 or 0.2 * curr_p <= nclose_val <= 5.0 * curr_p):
-            return nclose_val
+        for key in ('vwap_price', 'nclose', 'vwap', 'avg_price'):
+            nclose_val = self._safe_float(day_row.get(key, 0.0), 0.0)
+            if nclose_val > 0 and (curr_p <= 0 or 0.2 * curr_p <= nclose_val <= 5.0 * curr_p):
+                return nclose_val, True
 
         # 2. 从 amount 与 volume 换算
-        amount = float(day_row.get('amount', 0))
-        volume = float(day_row.get('volume', 0))
+        amount = self._safe_float(day_row.get('amount', 0.0), 0.0)
+        volume = self._safe_float(day_row.get('volume', 0.0), 0.0)
 
         if amount > 0 and volume > 0:
             raw_vwap = amount / volume
@@ -270,12 +285,54 @@ class IntradayPatternDetector:
                 # 说明 volume 单位为手 (1手 = 100股)，amount 单位为元
                 raw_vwap = raw_vwap / 100.0
             if curr_p <= 0 or 0.2 * curr_p <= raw_vwap <= 5.0 * curr_p:
-                return raw_vwap
+                return raw_vwap, True
 
-        # 3. 兜底回退：当前价或开盘价
+        # 3. 兜底回退：当前价或开盘价（明确标记未核验 False）
         if curr_p > 0:
-            return curr_p
-        return float(day_row.get('open', 0))
+            return curr_p, False
+        return self._safe_float(day_row.get('open', 0.0), 0.0), False
+
+    def _is_verified_open_approx_low(self, day_row: pd.Series) -> Tuple[bool, int]:
+        """
+        严格核验开盘即最低（0~1 分钱）：
+        1. open/low/high/curr_p 均有效，且排除一字板 (high <= low)、倒挂及假阳线 (curr_p <= open)；
+        2. 校验两位小数报价精度，并以分位整数比较 0 <= open_cents - low_cents <= 1。
+        """
+        open_price = self._safe_float(day_row.get('open', 0.0), 0.0)
+        day_low = self._safe_float(day_row.get('low', 0.0), 0.0)
+        day_high = self._safe_float(day_row.get('high', 0.0), 0.0)
+        curr_p = self._safe_float(day_row.get('close', None), 0.0)
+        if curr_p <= 0:
+            curr_p = self._safe_float(day_row.get('trade', 0.0), 0.0)
+
+        if not (
+            open_price > 0
+            and day_low > 0
+            and day_high > day_low
+            and day_low <= open_price <= day_high
+            and curr_p > open_price
+        ):
+            return False, -1
+
+        if (
+            abs(open_price * 100.0 - round(open_price * 100.0)) > 1e-4
+            or abs(day_low * 100.0 - round(day_low * 100.0)) > 1e-4
+        ):
+            return False, -1
+
+        open_cents = int(round(open_price * 100.0))
+        low_cents = int(round(day_low * 100.0))
+        diff = open_cents - low_cents
+        return (0 <= diff <= 1), diff
+
+    def _get_vwap(self, day_row: pd.Series, curr_p: float = 0.0) -> float:
+        """
+        高精度 VWAP (nclose/均价) 提取器
+        优先读取 nclose / vwap 字段，无有效值时从 amount/volume 换算
+        针对成交量单位为手 (100股) 与股进行自适应量级校准
+        """
+        vwap_val, _ = self._get_verified_vwap(day_row, curr_p)
+        return vwap_val
 
     def update(self, code: str, name: str, tick_df: Optional[pd.DataFrame] = None, 
                day_row: pd.Series = None, prev_close: float = 0,
@@ -574,16 +631,18 @@ class IntradayPatternDetector:
         """低开走高 / 开盘最低 (带量迭代 + 突破确认)"""
         events = []
         
-        open_price = float(day_row.get('open', 0))
-        current_price = float(day_row.get('close', day_row.get('trade', 0)))
-        day_low = float(day_row.get('low', 0))
-        day_high = float(day_row.get('high', 0))
+        open_price = self._safe_float(day_row.get('open', 0.0), 0.0)
+        current_price = self._safe_float(day_row.get('close', None), 0.0)
+        if current_price <= 0:
+            current_price = self._safe_float(day_row.get('trade', 0.0), 0.0)
+        day_low = self._safe_float(day_row.get('low', 0.0), 0.0)
+        day_high = self._safe_float(day_row.get('high', 0.0), 0.0)
         
         # === 量能指标 ===
-        volume = float(day_row.get('volume', 0))  # 今日成交量/昨日成交量比
-        ratio = float(day_row.get('ratio', 0))    # 换手率
-        amount = float(day_row.get('amount', 0))  # 成交额
-        nclose = amount / volume if volume > 0 else 0  # 均价 (VWAP)
+        volume = self._safe_float(day_row.get('volume', 0.0), 0.0)  # 今日成交量/昨日成交量比
+        ratio = self._safe_float(day_row.get('ratio', 0.0), 0.0)    # 换手率
+        amount = self._safe_float(day_row.get('amount', 0.0), 0.0)  # 成交额
+        vwap_val, vwap_verified = self._get_verified_vwap(day_row, current_price)
         
         if open_price <= 0 or prev_close <= 0 or current_price <= 0:
             return events
@@ -592,10 +651,8 @@ class IntradayPatternDetector:
         open_gap = (open_price - prev_close) / prev_close * 100
         is_volume_qualified = volume > 1.0 or ratio > 2.5  # 放量条件：量比>1 或 换手>2.5%
         
-        # [NEW] 开盘即最低判定
-        conf_lw = self.config["low_open_high_walk"]
-        is_open_is_low = abs(day_low - open_price) < conf_lw["open_low_abs_tolerance"] or \
-                         (open_price > 0 and abs(day_low - open_price) / open_price < conf_lw["open_low_tolerance"])
+        # [NEW] 开盘即最低判定（严格分位整数 0~1 分 + 真实价格校验）
+        is_open_is_low, _open_low_diff = self._is_verified_open_approx_low(day_row)
         
         # --- 状态缓存 (用于突破确认迭代) ---
         state_key = f"{code}_low_open_state"
@@ -663,7 +720,7 @@ class IntradayPatternDetector:
         # ⭐ 2. 开盘最低 (open_is_low) - 保持基础检测
         # ====================================================================
         is_rising = current_price > open_price * 1.01
-        is_above_vwap = nclose > 0 and current_price >= nclose * 0.998  # 在均价线上方
+        is_above_vwap = bool(vwap_verified is True and vwap_val > 0 and current_price >= vwap_val * 0.998)  # 仅核验通过的有效均价才算支撑
         
         if 'open_is_low' in self.enabled_patterns:
             if is_open_is_low and is_rising:
@@ -979,10 +1036,12 @@ class IntradayPatternDetector:
         3. 沿着均价线 (VWAP) 上行，绝不跌破均价线
         """
         events = []
-        open_p = float(day_row.get('open', 0))
-        curr_p = float(day_row.get('close', day_row.get('trade', 0)))
-        amount = float(day_row.get('amount', 0))
-        volume = float(day_row.get('volume', 0))
+        open_p = self._safe_float(day_row.get('open', 0.0), 0.0)
+        curr_p = self._safe_float(day_row.get('close', None), 0.0)
+        if curr_p <= 0:
+            curr_p = self._safe_float(day_row.get('trade', 0.0), 0.0)
+        amount = self._safe_float(day_row.get('amount', 0.0), 0.0)
+        volume = self._safe_float(day_row.get('volume', 0.0), 0.0)
         
         if open_p <= 0 or prev_close <= 0 or curr_p <= open_p:
             return events
@@ -1008,12 +1067,12 @@ class IntradayPatternDetector:
             return events
 
         # --- C. VWAP 核心逻辑：分时线上行且不破均线 ---
-        vwap = self._get_vwap(day_row, curr_p)
-        if vwap <= 0:
+        vwap, vwap_verified = self._get_verified_vwap(day_row, curr_p)
+        if not vwap_verified or vwap <= 0:
             return events
             
-        # 1. 当前必须在均线上方
-        is_above_vwap = curr_p >= vwap * conf_mm["vwap_tolerance"]
+        # 1. 当前必须在均线上方（仅核验通过的有效均价才算有效支撑）
+        is_above_vwap = bool(vwap_verified is True and vwap > 0 and curr_p >= vwap * conf_mm["vwap_tolerance"])
         
         # ⭐ [ENHANCEMENT] 结构性强度保护：如果依然在 MA5 之上，或处于新高 1% 范围内，视为强势震荡而非转弱
         ma5_curr = float(day_row.get('ma5', day_row.get('ma5d', 0)))
@@ -1044,9 +1103,8 @@ class IntradayPatternDetector:
         if state['ever_broken']:
             return events
             
-        # 2. 判定强势结构：开盘即最低 (格外注意)
-        day_low = float(day_row.get('low', 0))
-        is_open_low = abs(open_p - day_low) / open_p < conf_mm["open_low_tolerance"] if open_p > 0 else False
+        # 2. 判定强势结构：开盘即最低 (严格分位整数 0~1 分 + 真实价格校验)
+        is_open_low, _ = self._is_verified_open_approx_low(day_row)
         
         # 3. 判定历史连板/连阳晋级 (win 计数)
         # 3. 判定历史连板/连阳晋级 (win 计数)

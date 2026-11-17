@@ -12,15 +12,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from ats.fusion.adapter import is_data_hygiene_ok, today_str
 from ats.fusion.anomaly import (
     PATTERN_BOX10_VWAP_HOVER,
+    PATTERN_OPEN_LOW_VWAP_SURGE,
     PATTERN_STRUCTURE_CONFIRM,
+    detect_patterns,
 )
 from ats.fusion.contract import FusionDecision, SignalEvent
-from ats.fusion.engine import FusionBus, FusionEngine
+from ats.fusion.engine import FusionBus, FusionEngine, tier_of
 from ats.fusion.regime import MarketRegime
 from ats.fusion.structure_timeline import (
     STATUS_BROKEN,
@@ -231,6 +234,9 @@ def recompute_record_l1a(
             source=source,
             price=price,
             vwap=vwap,
+            day_open=float(record.get("day_open") or record.get("open") or 0.0),
+            day_high=float(record.get("day_high") or record.get("high") or 0.0),
+            day_low=float(record.get("day_low") or record.get("low") or 0.0),
             pct=pct,
             vol_ratio=float(record.get("vol_ratio") or 1.0),
             trade_date=trade_date,
@@ -400,17 +406,82 @@ def recompute_sequence_l1b(
     return replayed, portfolio, audit_info
 
 
+def _build_ablation_metrics(
+    name: str,
+    tiers: List[int],
+    rars: List[float],
+    base_tiers: List[int],
+    extra_fields: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """汇总单个消融实验组的档位分布与迁移矩阵。"""
+    tier_counts = {t: tiers.count(t) for t in range(5)}
+    avg_rar = float(sum(rars) / len(rars)) if rars else 0.0
+
+    if name == "baseline":
+        tier_match_rate = 1.0
+        upgrade_count = 0
+        downgrade_count = 0
+        unchanged_count = len(tiers)
+        shift_matrix: Dict[str, int] = {}
+    else:
+        matches = sum(1 for bt, t in zip(base_tiers, tiers) if bt == t)
+        tier_match_rate = float(matches / len(tiers)) if tiers else 1.0
+        upgrade_count = sum(1 for bt, t in zip(base_tiers, tiers) if t > bt)
+        downgrade_count = sum(1 for bt, t in zip(base_tiers, tiers) if t < bt)
+        unchanged_count = matches
+        shift_matrix = {}
+        for bt, t in zip(base_tiers, tiers):
+            if bt != t:
+                key = f"L{bt}->L{t}"
+                shift_matrix[key] = shift_matrix.get(key, 0) + 1
+
+    out: Dict[str, Any] = {
+        "tier_counts": tier_counts,
+        "avg_rar": round(avg_rar, 3),
+        "tier_match_rate": round(tier_match_rate, 4),
+        "upgrade_count": upgrade_count,
+        "downgrade_count": downgrade_count,
+        "unchanged_count": unchanged_count,
+        "shift_matrix": shift_matrix,
+    }
+    if extra_fields:
+        out.update(extra_fields)
+    return out
+
+
+def _event_for_ablation(rec: Dict[str, Any]) -> SignalEvent:
+    snapshot = rec.get("event_snapshot")
+    if isinstance(snapshot, dict) and snapshot:
+        return SignalEvent.from_dict(snapshot)
+    return SignalEvent(
+        code=str(rec.get("code") or ""),
+        ts=float(rec.get("ts") or 0.0),
+        source=str(rec.get("source") or ""),
+        price=float(rec.get("price") or 0.0),
+        vwap=float(rec.get("vwap") or 0.0),
+        day_open=float(rec.get("day_open") or rec.get("open") or 0.0),
+        day_high=float(rec.get("day_high") or rec.get("high") or 0.0),
+        day_low=float(rec.get("day_low") or rec.get("low") or 0.0),
+        pct=float(rec.get("pct") or 0.0),
+        vol_ratio=float(rec.get("vol_ratio") or 1.0),
+        trade_date=str(rec.get("trade_date") or rec.get("day") or ""),
+        extra=dict(rec.get("extra") or {}),
+    )
+
+
 def run_l1_ablation(
     records: List[Dict[str, Any]],
     base_params: Optional[Dict[str, Any]] = None,
+    include_open_low_vwap: bool = True,
 ) -> Dict[str, Any]:
-    """P1 单变量受控消融实验（One-Factor-at-a-Time）。
+    """P1/P2 单变量受控消融实验（One-Factor-at-a-Time）。
 
-    在同一批实盘特征快照 records 上，分别运行基线与 4 个单变量对照实验：
+    在同一批实盘特征快照 records 上，分别运行基线与单变量对照实验：
     1. factor_fixed_cuts_68: 仅切换 tier_cuts={"l4": 68.0, "l3": 60.0, "l2": 52.0, "l1": 45.0}
     2. factor_struct_floor_l3: 仅将 max_struct_floor_tier 设为 3（结构/总龙头保底最高 L3）
     3. factor_no_temp_cap_exempt: 仅将 exempt_temp_cap_on_struct 设为 False（取消退潮/冰点期温度封顶越级豁免）
     4. factor_combined_p3_preview: 同时开启 max_struct_floor_tier=3 与 exempt_temp_cap_on_struct=False
+    5. open_low_vwap_ablation (可选): 离线评估 `day_open` + `PATTERN_OPEN_LOW_VWAP_SURGE` 辅助观察对 RAR 与档位的影响（不改线上默认公式）
 
     返回每个实验组的档位分布、平均 rar、与基线档位一致率及升降档转移统计。
     """
@@ -454,40 +525,83 @@ def run_l1_ablation(
 
         tiers = [d.tier for d in decisions]
         rars = [d.rar for d in decisions]
-
         if name == "baseline":
             base_tiers = list(tiers)
 
-        tier_counts = {t: tiers.count(t) for t in range(5)}
-        avg_rar = float(sum(rars) / len(rars)) if rars else 0.0
+        results[name] = _build_ablation_metrics(name, tiers, rars, base_tiers)
 
-        if name == "baseline":
-            tier_match_rate = 1.0
-            upgrade_count = 0
-            downgrade_count = 0
-            unchanged_count = len(tiers)
-            shift_matrix: Dict[str, int] = {}
-        else:
-            matches = sum(1 for bt, t in zip(base_tiers, tiers) if bt == t)
-            tier_match_rate = float(matches / len(tiers)) if tiers else 1.0
-            upgrade_count = sum(1 for bt, t in zip(base_tiers, tiers) if t > bt)
-            downgrade_count = sum(1 for bt, t in zip(base_tiers, tiers) if t < bt)
-            unchanged_count = matches
-            shift_matrix = {}
-            for bt, t in zip(base_tiers, tiers):
-                if bt != t:
-                    key = f"L{bt}->L{t}"
-                    shift_matrix[key] = shift_matrix.get(key, 0) + 1
+    if include_open_low_vwap:
+        engine = FusionEngine(params=dict(base_params or {}))
+        boost = float((base_params or {}).get("open_low_vwap_rar_boost", 4.0))
+        ol_tiers: List[int] = []
+        ol_rars: List[float] = []
+        day_open_coverage_count = 0
+        open_low_vwap_hit_count = 0
 
-        results[name] = {
-            "tier_counts": tier_counts,
-            "avg_rar": round(avg_rar, 3),
-            "tier_match_rate": round(tier_match_rate, 4),
-            "upgrade_count": upgrade_count,
-            "downgrade_count": downgrade_count,
-            "unchanged_count": unchanged_count,
-            "shift_matrix": shift_matrix,
-        }
+        for rec in valid_records:
+            dec = recompute_record_l1a(rec, engine=engine)
+            ev = _event_for_ablation(rec)
+            if ev.day_open > 0:
+                day_open_coverage_count += 1
+
+            detected_pats = detect_patterns(
+                price=ev.price,
+                day_open=ev.day_open,
+                ma5=ev.ma5,
+                ma10=ev.ma10,
+                ma20=ev.ma20,
+                pct=ev.pct,
+                ret_std20=float(ev.extra.get("ret_std20") or 2.0),
+                vol_ratio=ev.vol_ratio,
+                rs5=ev.rs5,
+                mkt_ret5=float(ev.extra.get("mkt_ret5") or 0.0),
+                is_leader=ev.is_leader,
+                vwap10=ev.vwap_10d,
+                min_vwap_cushion=float(ev.extra.get("min_vwap_cushion") or 0.0),
+                cushion_roll=ev.extra.get("cushion_roll"),
+                struct_status=str(ev.extra.get("struct_status") or ""),
+                day_low=ev.day_low,
+                day_high=ev.day_high,
+                vwap=ev.vwap,
+            )
+            matched_open_low = (
+                ev.extra.get("day_open_verified") is True
+                and ev.extra.get("vwap_source") in ("explicit", "amount_vol")
+                and ev.extra.get("open_low_ablation_source_verified") is True
+                and ev.extra.get("freshness_unverified") is False
+                and ev.extra.get("trade_date_unverified") is False
+                and math.isfinite(ev.freshness_s) and 0 <= ev.freshness_s <= float(engine.veto_params.get("stale_seconds", 20.0))
+                and ev.ts > 0 and ev.trade_date == today_str(ev.ts)
+                and str(rec.get("trade_date") or ev.trade_date) == ev.trade_date
+                and PATTERN_OPEN_LOW_VWAP_SURGE in detected_pats
+            )
+            if matched_open_low:
+                open_low_vwap_hit_count += 1
+
+            if dec.tier > 0 and matched_open_low:
+                sim_rar = min(100.0, float(dec.rar) + boost)
+                used_cuts = tuple(dec.cuts) if dec.cuts else engine.cuts
+                sim_score_tier = tier_of(sim_rar, used_cuts)
+                max_allowed = int(dec.cap_tier) if int(dec.cap_tier or 0) > 0 else 4
+                sim_tier = max(dec.tier, min(max_allowed, sim_score_tier))
+            else:
+                sim_rar = float(dec.rar)
+                sim_tier = int(dec.tier)
+
+            ol_tiers.append(sim_tier)
+            ol_rars.append(sim_rar)
+
+        results["open_low_vwap_ablation"] = _build_ablation_metrics(
+            "open_low_vwap_ablation",
+            ol_tiers,
+            ol_rars,
+            base_tiers,
+            extra_fields={
+                "day_open_coverage_count": day_open_coverage_count,
+                "open_low_vwap_hit_count": open_low_vwap_hit_count,
+                "open_low_vwap_boost": boost,
+            },
+        )
 
     return {
         "total_records": len(valid_records),

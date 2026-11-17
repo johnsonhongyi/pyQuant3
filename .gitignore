@@ -192,6 +192,8 @@ stock_standalone/.pytest_tmp/*
 stock_standalone/tests/*
 !stock_standalone/tests/test_global_favorites_linkage.py
 !stock_standalone/tests/test_tk_perf_batches_1_2.py
+!stock_standalone/tests/test_hot_pool_open_low_vwap.py
+!stock_standalone/tests/test_phase2_tk_and_fusion_open_low.py
 stock_standalone/tests/test_sbc_*.py
 stock_standalone/tests/test_archive_build_exe.py
 stock_standalone/pytest-of-Johnson/*

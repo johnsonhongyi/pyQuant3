@@ -470,6 +470,7 @@ class DayReplay:
         above_vwap = (close >= vwap).astype("float64")
         out = {
             "ts": available_ts,
+            "bar_time": sub["time"].astype("int64"),
             "open": sub["open"].astype("float64"),
             "high": high,
             "low": low,

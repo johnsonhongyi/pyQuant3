@@ -86,6 +86,7 @@ TRANSITION_CN = {
     "LEADER_SWITCH": "领涨龙头更替",
     "EVICTED": "跌破失守淘汰",
     "SEAT_EVICTION": "席位淘汰出局",
+    "OPEN_LOW_VWAP_CONFIRMED": "光脚均线主升确认",
 }
 
 REASON_CN_MAP = {
@@ -112,6 +113,12 @@ REASON_CN_MAP = {
     "bottom_support_break": "跌破底部基座支撑",
     "drawdown_eviction": "冲高回撤超阈值淘汰",
     "independent_structure": "个股量价结构独立确认",
+    "open_low_vwap_confirmed": "开盘即最低且连续确认分时均线主升",
+    "10v_structure_reclaim_open_low": "突破收复10V且开盘即最低均线主升",
+    "independent_structure_open_low": "个股量价结构确认且开盘即最低均线主升",
+    "bottom_base_and_intraday_support_open_low": "筑底基座承接且开盘即最低均线主升",
+    "reclaim_10v_and_vwap_open_low": "站回10V与均线且开盘即最低主升",
+    "lead_race_breakout_open_low": "赛马突破晋级领涨且开盘即最低均线主升",
 }
 
 
@@ -188,6 +195,13 @@ class HotPoolProvisionalConfig:
     structure_candidate_budget: int = 150 # 每帧按质量排序的新结构候选，已有履历不占发现配额
     seat_switch_margin: float = 0.0     # 默认按分竞争；正值仅用于隔离对照，未证明能改善覆盖
     max_tracking_reserve: int = 150     # 已真正发现但让出主榜的强结构候补，独立于排名容量
+
+    # 开盘即最低 (Open≈Low) + 单日 VWAP 主升观察参数 (试验预登记)
+    open_low_min_confirm_bars: int = 2
+    open_low_min_confirm_gap_s: float = 30.0
+    open_low_max_confirm_gap_s: float = 240.0
+    open_low_max_pullback_pct: float = 2.0
+    open_low_min_alert_pct: float = 1.5
 
 
 # =====================================================================
@@ -1019,7 +1033,10 @@ class HotPoolState:
                 today_volume=_finite(q.get("volume") or q.get("vol")), evaluated_at=event_ts)
             ref = (dual.dynamic_10v if dual.dynamic_10v_usable else
                    dual.static_10v if dual.static_quality == "verified_amt_vol" else 0.0)
-            evidence = build_structure_strength(q, daily, ref)
+            q_struct = q if q.get("open_low_max_pullback_pct") is not None else {
+                **q, "open_low_max_pullback_pct": self.config.open_low_max_pullback_pct
+            }
+            evidence = build_structure_strength(q_struct, daily, ref)
             history_ratio = _finite(q.get("history_volume_ratio"), float("nan"))
             evidence["history_volume_ratio"] = history_ratio if math.isfinite(history_ratio) else None
             evidence.update(freshness="same_day", source=q.get("source", "quote"), trade_date=trade_date)
@@ -1109,7 +1126,11 @@ class HotPoolState:
                                   "peak_price": old_st.peak_price, "watch_score": old_st.watch_score,
                                   "structure_strength": copy.deepcopy(old_st.evidence.get("structure_strength", {}))},
                               "ever_ranked": bool(old_st.evidence.get("ever_ranked")),
-                              "tracking_reserve": bool(old_st.evidence.get("tracking_reserve"))},
+                              "tracking_reserve": bool(old_st.evidence.get("tracking_reserve")),
+                              "open_low_first_valid_ts": 0.0,
+                              "open_low_last_valid_ts": 0.0,
+                              "open_low_vwap_streak": 0,
+                              "open_low_vwap_confirmed": False},
                 )
                 self.seats[code] = st
                 count += 1
@@ -1417,7 +1438,7 @@ class HotPoolState:
                     for k in ("sig_bottom", "sig_launch", "sig_start", "has_bottom_base")
                 )
             )
-            strength = structures.get(code) or {}
+            strength = dict(structures.get(code) or {})
             has_self_evidence = (has_intraday_support or has_strategy_obs or strength.get("qualified", False))
 
             # 有效 10V 支撑与站上（严格质量门禁：拒绝不可靠数据放行）
@@ -1434,11 +1455,36 @@ class HotPoolState:
             is_break_10v = (ref_10v > 0.0 and px < ref_10v * self.config.vwap10_tolerance_break)
             st.is_above_10v = bool(is_above_10v)
             st.ref_10v = round(ref_10v, 3)
+
+            from ats.fusion.hot_pool_history import advance_open_low_streak
+            ol_source = [str(source), str(q.get("source") or source),
+                         str(strength.get("evidence_quality") or "unverified"),
+                         str(q.get("open_source") or ""), str(q.get("vwap_source") or "")]
+            same_source = st.evidence.get("open_low_streak_source") == ol_source
+            ol_first, ol_last, ol_streak, ol_confirmed = advance_open_low_streak(
+                float(st.evidence.get("open_low_first_valid_ts") or 0.0) if same_source else 0.0,
+                float(st.evidence.get("open_low_last_valid_ts") or 0.0) if same_source else 0.0,
+                int(st.evidence.get("open_low_vwap_streak") or 0) if same_source else 0,
+                q_ts,
+                bool(strength.get("open_low_vwap_frame")),
+                min_gap_s=self.config.open_low_min_confirm_gap_s,
+                max_gap_s=self.config.open_low_max_confirm_gap_s,
+            )
+            ol_confirmed = bool(ol_confirmed and ol_streak >= self.config.open_low_min_confirm_bars)
+            strength["open_low_vwap_confirmed"] = ol_confirmed
+            daily_ol_info = q.get("daily_open_low") or st.evidence.get("daily_open_low") or {"status": "unknown"}
+
             st.evidence.update(freshness="same_day", source=source, trade_date=trade_date,
                                dual_10v=asdict(dual_10v),
                                last_quote_ts=q_ts, structure_strength=strength,
                                intraday_supported=bool(above_vwap and vol_valid),
-                               sector_freshness=best_pulse.freshness if best_pulse else "unavailable")
+                               sector_freshness=best_pulse.freshness if best_pulse else "unavailable",
+                               open_low_first_valid_ts=ol_first,
+                               open_low_last_valid_ts=ol_last,
+                               open_low_vwap_streak=ol_streak,
+                               open_low_streak_source=ol_source,
+                               open_low_vwap_confirmed=ol_confirmed,
+                               daily_open_low=daily_ol_info)
             from ats.fusion.finance_evidence import merge_cap
             selection = copy.deepcopy(q.get("selection_evidence") or {"status": "unknown"})
             actual_amount = _finite(q.get("amount"), float("nan"))
@@ -1454,7 +1500,7 @@ class HotPoolState:
                 "TREND_WATCH": self.compute_trend_watch_score(q, daily, best_pulse, dual_10v),
                 "CORE_LEADER": self.compute_leader_race_score(q, best_pulse, st, event_ts),
             }
-            if strength:
+            if strength and "score" in strength:
                 # 独立结构来源对过度高于分时 VWAP 的候选降权，资格门禁保持不变。
                 st.evidence["seat_scores"]["TREND_WATCH"] = round(
                     st.evidence["seat_scores"]["TREND_WATCH"] * .5
@@ -1585,14 +1631,25 @@ class HotPoolState:
         # Step 6: 消费盘中延时队列
         self._consume_delayed_budget(trade_date, event_ts, quotes_map, daily_ctx_getter)
         from ats.fusion.hot_pool_history import record_strength
+        ev_lt = time.localtime(event_ts)
+        ev_hm = ev_lt.tm_hour * 60 + ev_lt.tm_min
         for code, st in self.seats.items():
             if st.last_valid_ts != event_ts:
                 continue
             strength = st.evidence.get("structure_strength") or {}
-            if not (strength.get("qualified") or st.first_observed_ts or code in self.observation_history):
+            if not (strength.get("qualified") or strength.get("open_low_vwap_confirmed")
+                    or st.first_observed_ts or code in self.observation_history):
                 continue
+            q_ts_rec = float(st.evidence.get("last_quote_ts", event_ts) or event_ts)
+            q_lt = time.localtime(q_ts_rec)
+            q_hm = q_lt.tm_hour * 60 + q_lt.tm_min
+            is_session_close = bool(
+                ev_hm >= 900
+                and 897 <= q_hm <= 905
+                and time.strftime("%Y-%m-%d", q_lt) == trade_date
+            )
             record_strength(self.observation_history, code, trade_date,
-                            st.evidence.get("last_quote_ts", event_ts), st.price, strength, source)
+                            q_ts_rec, st.price, strength, source, is_session_close=is_session_close)
             rows = self.observation_history[code]
             listed_now = (st.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
                           or st.evidence.get("tracking_reserve")) and self._seat_is_current(st, event_ts)
@@ -1609,17 +1666,80 @@ class HotPoolState:
             active_seat_count=sum(s.seat in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER")
                                   and self._seat_is_current(s, event_ts) for s in self.seats.values()))
         pending, self._frame_alerts = self._frame_alerts, None
+        merge_reason_map = {
+            "10v_structure_reclaim": "10v_structure_reclaim_open_low",
+            "independent_structure": "independent_structure_open_low",
+            "bottom_base_and_intraday_support": "bottom_base_and_intraday_support_open_low",
+            "reclaim_10v_and_vwap": "reclaim_10v_and_vwap_open_low",
+            "lead_race_breakout": "lead_race_breakout_open_low",
+        }
+        mergeable_transitions = (
+            "FIRST_OBSERVED_BOTTOM",
+            "FIRST_OBSERVED_TREND",
+            "PROMOTED_TO_TREND",
+            "PROMOTED_TO_CORE_LEADER",
+            "REARMED",
+        )
+        transitioned_codes: Set[str] = set()
         for alert, st in pending:
             if st.seat == alert["seat"]:
+                if alert.get("transition") in mergeable_transitions:
+                    transitioned_codes.add(st.code)
+                    if st.evidence.get("open_low_vwap_confirmed") is True:
+                        orig_reason = str(alert.get("reason") or "")
+                        alert["reason"] = merge_reason_map.get(
+                            orig_reason,
+                            orig_reason if orig_reason.endswith("_open_low") else f"{orig_reason}_open_low",
+                        )
+                        alert["merged_open_low_vwap"] = True
+                        alert["open_low_multiday_suffix"] = self._build_open_low_multiday_suffix(
+                            st, trade_date, event_ts
+                        )
                 self._deliver_alert(alert, st)
             else:
                 alert["notification_suppressed"] = "not_final_seat"
+        for code in sorted(self.seats):
+            if code in transitioned_codes:
+                continue
+            st = self.seats[code]
+            if st.seat not in ("BOTTOM_WATCH", "TREND_WATCH", "CORE_LEADER"):
+                continue
+            if not self._seat_is_current(st, event_ts):
+                continue
+            if st.evidence.get("open_low_vwap_confirmed") is not True:
+                continue
+            if st.pct < self.config.open_low_min_alert_pct:
+                continue
+            if (trade_date, st.code, "OPEN_LOW_VWAP_CONFIRMED", "0") in self._emitted_alert_keys:
+                continue
+            if any(a.get("trade_date") == trade_date and a.get("code") == code
+                   and a.get("transition") == "OPEN_LOW_VWAP_CONFIRMED"
+                   and a.get("notification_delivered") is False for a in self.alerts_log[-50:]):
+                continue
+            suffix = self._build_open_low_multiday_suffix(st, trade_date, event_ts)
+            self._emit_alert(
+                "OPEN_LOW_VWAP_CONFIRMED",
+                st,
+                event_ts,
+                "open_low_vwap_confirmed",
+                st.price,
+                pulse_id="0",
+                extra_fields={"open_low_multiday_suffix": suffix},
+            )
         if self.notifications_enabled and not _is_running_pytest():
             for alert in self.alerts_log[-50:]:
                 if (alert.get("notification_delivered") is False
                         and event_ts >= alert.get("notification_retry_after", 0)):
                     st = self.seats.get(alert["code"])
                     if st is not None and st.seat == alert["seat"]:
+                        if alert.get("transition") == "OPEN_LOW_VWAP_CONFIRMED" and (
+                                alert.get("trade_date") != trade_date
+                                or not self._seat_is_current(st, event_ts)
+                                or st.evidence.get("open_low_vwap_confirmed") is not True
+                                or st.pct < self.config.open_low_min_alert_pct):
+                            alert["notification_suppressed"] = "signal_no_longer_current"
+                            alert["notification_delivered"] = None
+                            continue
                         self._deliver_alert(alert, st)
 
         return self.seats
@@ -1786,6 +1906,60 @@ class HotPoolState:
         p_id = f"{int(pulse.first_pulse_ts)}_{pulse.re_pulse_count}" if pulse else "0"
         self._emit_alert("EVICTED", st, event_ts, reason, price, pulse_id=p_id)
 
+    def _build_open_low_multiday_suffix(self, st: StockSeatState, trade_date: str, event_ts: float) -> str:
+        """拼接可核验的多日光脚轨迹与量价承接摘要（禁用“主动买盘”字样）。"""
+        prev_rows = sorted(
+            [r for r in self.observation_history.get(st.code, [])
+             if str(r.get("trade_date") or "") < trade_date
+             and (isinstance(r.get("open_low_by_quality"), dict)
+                  or (len(set(r.get("sources") or [r.get("source")])) == 1
+                      and not (r.get("open_low_verified") and r.get("open_low_proxy"))))],
+            key=lambda r: str(r.get("trade_date") or ""),
+        )
+        prev_row = prev_rows[-1] if prev_rows else None
+        daily_ol = st.evidence.get("daily_open_low") or {}
+        daily_ok = (isinstance(daily_ol, dict) and daily_ol.get("trade_date") == trade_date
+                    and daily_ol.get("status") == "ok")
+
+        if (prev_row and prev_row.get("open_low_verified") is True
+                and prev_row.get("open_low_intraday_confirmed") is True
+                and prev_row.get("open_low_close_held") is True):
+            prefix = f"{prev_row['trade_date']}开盘接近最低并守住分时均价，今日再次确认"
+        elif (prev_row and prev_row.get("open_low_proxy") is True
+                and prev_row.get("open_low_intraday_confirmed") is True):
+            prefix = f"{prev_row['trade_date']}(分钟代理)曾现开盘接近最低，今日确认"
+        elif daily_ok and daily_ol.get("prev1_bullish") is True:
+            prefix = "昨日日线光脚收阳，今日再次确认"
+        elif daily_ok and daily_ol.get("prev1_rising") is True:
+            prefix = "昨日开盘近最低且收盘上涨，今日再次确认"
+        else:
+            prefix = "开盘即最低且连续确认分时均线主升"
+
+        hist_verified_close = sum(
+            1 for r in prev_rows[-9:]
+            if (r.get("open_low_verified") is True
+                and r.get("open_low_intraday_confirmed") is True
+                and r.get("open_low_close_held") is True)
+        )
+        today_confirmed = 1 if st.evidence.get("open_low_vwap_confirmed") is True else 0
+        total_verified_close = hist_verified_close + today_confirmed
+        if hist_verified_close >= 1 and total_verified_close >= 2:
+            prefix += f"；历史观察记录出现{total_verified_close}次"
+        elif daily_ok:
+            k_win = int(daily_ol.get("total_k") or daily_ol.get("window") or 0)
+            b_days = int(daily_ol.get("bullish_days") or 0) + today_confirmed
+            r_days = int(daily_ol.get("rising_days") or 0) + today_confirmed
+            if k_win > 0 and b_days >= 2 and int(daily_ol.get("bullish_days") or 0) >= 1:
+                prefix += f"；近{k_win + 1}日日线光脚阳线{b_days}次"
+            elif k_win > 0 and r_days >= 2 and int(daily_ol.get("rising_days") or 0) >= 1:
+                prefix += f"；近{k_win + 1}日开盘近最低上涨{r_days}次"
+
+        local = st.evidence.get("local_turnover") or {}
+        local_ts = _finite(local.get("last_ts"))
+        if local.get("continuous_positive") is True and 0.0 <= event_ts - local_ts <= 60.0:
+            prefix += "，量价承接确认"
+        return prefix
+
     def _emit_alert(
         self,
         transition: str,
@@ -1794,12 +1968,14 @@ class HotPoolState:
         reason: str,
         price: float,
         pulse_id: str = "0",
+        extra_fields: Optional[Dict[str, Any]] = None,
     ) -> None:
         """按 (day, code, transition, pulse_id) 幂等去重发提示，并接入 AlertNotifier 通道。"""
         key = (st.trade_date, st.code, transition, pulse_id)
         if key in self._emitted_alert_keys:
             return
-        self._emitted_alert_keys.add(key)
+        if transition != "OPEN_LOW_VWAP_CONFIRMED":
+            self._emitted_alert_keys.add(key)
 
         if st.first_alert_ts == 0.0:
             st.first_alert_ts = event_ts
@@ -1822,6 +1998,8 @@ class HotPoolState:
             "first_observed_ts": st.first_observed_ts,
             "first_alert_ts": st.first_alert_ts,
         }
+        if extra_fields:
+            alert.update(extra_fields)
         self.alerts_log.append(alert)
         if len(self.alerts_log) > 300:
             del self.alerts_log[:50]
@@ -1838,6 +2016,18 @@ class HotPoolState:
 
     def _deliver_alert(self, alert, st):
         transition, reason = alert["transition"], alert["reason"]
+        shape_key = (alert.get("trade_date", st.trade_date), st.code,
+                     "OPEN_LOW_VWAP_CONFIRMED", str(alert.get("pulse_id") or "0")
+                     if transition == "OPEN_LOW_VWAP_CONFIRMED" else "0")
+        if transition == "OPEN_LOW_VWAP_CONFIRMED" and shape_key in self._emitted_alert_keys:
+            alert["notification_suppressed"] = "already_delivered"
+            alert["notification_delivered"] = None
+            return
+        if alert.get("merged_open_low_vwap") is True and shape_key in self._emitted_alert_keys:
+            alert.pop("merged_open_low_vwap", None)
+            alert.pop("open_low_multiday_suffix", None)
+            reason = str(reason).removesuffix("_open_low")
+            alert["reason"] = reason
         delivered = False
 
         # 1. 提取真实中文股票名 (sys_utils.resolve_stock_name 与 ats.fusion.names.name_of)
@@ -1861,15 +2051,41 @@ class HotPoolState:
         # 2. 席位变动与理由中文转译，彻底消除下划线与英文机械音
         cn_trans = TRANSITION_CN.get(transition, str(transition).replace("_", " "))
         clean_reason_str = translate_reason_to_cn(str(reason))
+        suffix = str(alert.get("open_low_multiday_suffix") or "").strip()
+        if suffix:
+            default_prefix = "开盘即最低且连续确认分时均线主升"
+            if transition == "OPEN_LOW_VWAP_CONFIRMED":
+                clean_reason_str = suffix
+            elif suffix.startswith("昨日"):
+                clean_reason_str = f"{clean_reason_str}；{suffix}"
+            elif suffix.startswith(default_prefix):
+                tail = suffix[len(default_prefix):]
+                clean_reason_str = f"{clean_reason_str}{tail}"
+            else:
+                clean_reason_str = f"{clean_reason_str}；{suffix}"
         alert_reason = f"【梯度热榜】{stock_name} {cn_trans}：{clean_reason_str}"
         alert["reason_cn"] = clean_reason_str
         alert["alert_reason"] = alert_reason
 
+        try:
+            from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
+            if not is_hot_pool_notification_enabled():
+                alert["notification_suppressed"] = "user_disabled"
+                alert["notification_delivered"] = False
+                alert["notification_retry_after"] = time.time() + 5.0
+                return
+            alert.pop("notification_suppressed", None)
+        except Exception:
+            logger.warning("[HotPool] 无法读取通知开关，暂不投递: %s", st.code, exc_info=True)
+            alert["notification_delivered"] = False
+            alert["notification_retry_after"] = time.time() + 5.0
+            return
+
         # 3. 统一系统级回调投递 (直连 instock_MonitorTK._safe_on_voice_alert，进入弹窗与时间队列)
         if getattr(self, 'alert_callback', None) is not None:
             try:
-                self.alert_callback(st.code, stock_name, alert_reason)
-                delivered = True
+                result = self.alert_callback(st.code, stock_name, alert_reason)
+                delivered = result is not False
             except Exception:
                 logger.warning("[HotPool] 系统通知回调失败: %s", st.code, exc_info=True)
 
@@ -1878,29 +2094,39 @@ class HotPoolState:
             import os, sys
             is_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
             if not is_test_env:
-                from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
-                if not is_hot_pool_notification_enabled():
-                    alert["notification_suppressed"] = "user_disabled"
-                    delivered = False
-                else:
-                    from ats.alert_notifier import get_alert_notifier
-                    notifier = get_alert_notifier()
-                    if notifier is not None:
-                        result = notifier.notify_special_signal(
-                            code=st.code,
-                            name=stock_name,
-                            reason=alert_reason,
-                            score=float(alert.get("watch_score") or 0.0),
-                            is_force=True,
-                            source="梯度热榜",
-                            alert_only=True,
-                        )
-                        delivered = delivered or result is not False
+                from ats.alert_notifier import get_alert_notifier
+                notifier = get_alert_notifier()
+                if notifier is not None:
+                    result = notifier.notify_special_signal(
+                        code=st.code,
+                        name=stock_name,
+                        reason=alert_reason,
+                        score=float(alert.get("watch_score") or 0.0),
+                        is_force=True,
+                        source="梯度热榜",
+                        alert_only=True,
+                    )
+                    delivered = delivered or result is not False
         except Exception:
             logger.warning("[HotPool] Qt 通知投递失败，将重试: %s", st.code, exc_info=True)
         alert["name"] = stock_name
         alert["notification_delivered"] = delivered
         alert["notification_retry_after"] = time.time() + 5.0
+        if delivered:
+            if transition == "OPEN_LOW_VWAP_CONFIRMED":
+                self._emitted_alert_keys.add((
+                    alert.get("trade_date", st.trade_date),
+                    st.code,
+                    "OPEN_LOW_VWAP_CONFIRMED",
+                    str(alert.get("pulse_id") or "0"),
+                ))
+            elif alert.get("merged_open_low_vwap") is True:
+                self._emitted_alert_keys.add((
+                    alert.get("trade_date", st.trade_date),
+                    st.code,
+                    "OPEN_LOW_VWAP_CONFIRMED",
+                    "0",
+                ))
 
 
     def _seat_is_current(self, st: StockSeatState, event_ts: float) -> bool:
@@ -2185,8 +2411,16 @@ class HotPoolState:
         # 恢复已发提示 key（保留原始 pulse_id，闭环去重幂等）
         for al in instance.alerts_log:
             pid = str(al.get("pulse_id") or "0")
-            k = (al.get("trade_date", ""), al.get("code", ""), al.get("transition", ""), pid)
-            instance._emitted_alert_keys.add(k)
+            tr = al.get("transition", "")
+            td = al.get("trade_date", "")
+            cd = al.get("code", "")
+            if tr == "OPEN_LOW_VWAP_CONFIRMED":
+                if al.get("notification_delivered") is True:
+                    instance._emitted_alert_keys.add((td, cd, tr, pid))
+            else:
+                instance._emitted_alert_keys.add((td, cd, tr, pid))
+                if al.get("merged_open_low_vwap") is True and al.get("notification_delivered") is True:
+                    instance._emitted_alert_keys.add((td, cd, "OPEN_LOW_VWAP_CONFIRMED", "0"))
 
         # 恢复板块脉冲
         for k, p_d in (data.get("pulses") or {}).items():

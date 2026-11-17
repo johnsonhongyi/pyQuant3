@@ -1,0 +1,413 @@
+# -*- coding: utf-8 -*-
+"""Phase 2 专项测试：TK 实时形态一分钱证据对齐 + Fusion 融合梯度 day_open 契约与离线消融验证。"""
+
+from __future__ import annotations
+
+import time
+import unittest
+from datetime import time as dt_time
+
+import pandas as pd
+
+from intraday_pattern_detector import IntradayPatternDetector
+from ats.fusion.adapter import build_event, today_str
+from ats.fusion.anomaly import (
+    PATTERN_OPEN_LOW_VWAP_SURGE,
+    detect_patterns,
+    pattern_score,
+)
+from ats.fusion.contract import SignalEvent
+from ats.fusion.engine import FusionEngine
+from ats.fusion.kernel import run_l1_ablation
+from ats.fusion.regime import MarketRegime
+
+
+class TestIntradayPatternDetectorOpenLowVwap(unittest.TestCase):
+    def setUp(self) -> None:
+        self.detector = IntradayPatternDetector(cooldown=0, publish_to_bus=False)
+
+    def test_one_cent_precision_boundaries(self) -> None:
+        # 0 分通过
+        ok0, diff0 = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 10.00, "low": 10.00, "high": 10.40, "close": 10.20})
+        )
+        self.assertTrue(ok0)
+        self.assertEqual(diff0, 0)
+
+        # 1 分通过
+        ok1, diff1 = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 10.00, "low": 9.99, "high": 10.40, "close": 10.20})
+        )
+        self.assertTrue(ok1)
+        self.assertEqual(diff1, 1)
+
+        # 2 分拒绝
+        ok2, diff2 = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 10.00, "low": 9.98, "high": 10.40, "close": 10.20})
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(diff2, 2)
+
+        # 百元股 2 分钱严格拒绝（旧比例容差会误放行）
+        ok100, diff100 = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 100.00, "low": 99.98, "high": 103.00, "close": 102.00})
+        )
+        self.assertFalse(ok100)
+        self.assertEqual(diff100, 2)
+
+        # 低价股 1 分钱通过（旧 master_momentum 0.001 比例容差会漏判）
+        ok_low_px, diff_low_px = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 2.00, "low": 1.99, "high": 2.10, "close": 2.05})
+        )
+        self.assertTrue(ok_low_px)
+        self.assertEqual(diff_low_px, 1)
+
+        # 一字板拒绝
+        ok_flat, diff_flat = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 10.00, "low": 10.00, "high": 10.00, "close": 10.00})
+        )
+        self.assertFalse(ok_flat)
+        self.assertEqual(diff_flat, -1)
+
+        # 假阳线与倒挂与非两位小数拒绝
+        ok_bear, _ = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 10.00, "low": 10.00, "high": 10.30, "close": 9.98})
+        )
+        ok_inv, _ = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 9.99, "low": 10.00, "high": 10.30, "close": 10.20})
+        )
+        ok_3dec, _ = self.detector._is_verified_open_approx_low(
+            pd.Series({"open": 10.004, "low": 10.00, "high": 10.30, "close": 10.20})
+        )
+        self.assertFalse(ok_bear)
+        self.assertFalse(ok_inv)
+        self.assertFalse(ok_3dec)
+
+    def test_verified_vwap_distinguishes_fallback(self) -> None:
+        # 显式 vwap/nclose 通过
+        vw1, ok1 = self.detector._get_verified_vwap(
+            pd.Series({"close": 10.30, "nclose": 10.15}), 10.30
+        )
+        self.assertTrue(ok1)
+        self.assertAlmostEqual(vw1, 10.15, places=4)
+
+        # amount/volume 换算（手->股校准）通过
+        vw2, ok2 = self.detector._get_verified_vwap(
+            pd.Series({"close": 10.30, "amount": 1015000.0, "volume": 1000.0}), 10.30
+        )
+        self.assertTrue(ok2)
+        self.assertAlmostEqual(vw2, 10.15, places=4)
+
+        # 缺失均价时回退 curr_p，必须返回 verified=False
+        vw3, ok3 = self.detector._get_verified_vwap(
+            pd.Series({"open": 10.00, "close": 10.30, "volume": 2.0}), 10.30
+        )
+        self.assertFalse(ok3)
+        self.assertAlmostEqual(vw3, 10.30, places=4)
+
+    def test_missing_vwap_rejects_master_momentum_and_open_is_low_volume(self) -> None:
+        row_no_vwap = pd.Series({
+            "open": 10.00,
+            "low": 10.00,
+            "high": 10.35,
+            "close": 10.25,
+            "volume": 2.5,
+            "ratio": 4.0,
+            "TrendS": 80.0,
+        })
+        low_open_evs = self.detector._check_low_open_patterns("600001", "测试", None, row_no_vwap, 9.95)
+        self.assertNotIn("open_is_low_volume", [e.pattern for e in low_open_evs])
+
+        mm_evs = self.detector._check_master_momentum("600001", "测试", None, row_no_vwap, 9.95)
+        self.assertEqual(mm_evs, [])
+
+    def test_low_price_1_cent_passes_and_100_yuan_2_cents_rejected_in_patterns(self) -> None:
+        # 低价股 1 分钱且有真实 VWAP：两处均命中高优先信号
+        row_low_px = pd.Series({
+            "open": 2.00,
+            "low": 1.99,
+            "high": 2.08,
+            "close": 2.06,
+            "nclose": 2.02,
+            "volume": 2.5,
+            "ratio": 4.0,
+            "TrendS": 80.0,
+        })
+        low_evs = self.detector._check_low_open_patterns("000001", "低价", None, row_low_px, 1.98)
+        self.assertIn("open_is_low_volume", [e.pattern for e in low_evs])
+        mm_low_evs = self.detector._check_master_momentum("000001", "低价", None, row_low_px, 1.98)
+        self.assertEqual(len(mm_low_evs), 1)
+        self.assertTrue(mm_low_evs[0].is_high_priority)
+
+        # 百元股 2 分钱：拒绝 open_is_low_volume 与 master_momentum 高优先级标记
+        row_100 = pd.Series({
+            "open": 100.00,
+            "low": 99.98,
+            "high": 103.50,
+            "close": 102.50,
+            "nclose": 101.20,
+            "volume": 2.5,
+            "ratio": 4.0,
+            "TrendS": 80.0,
+        })
+        evs_100 = self.detector._check_low_open_patterns("600519", "百元", None, row_100, 99.00)
+        self.assertNotIn("open_is_low_volume", [e.pattern for e in evs_100])
+        self.assertNotIn("open_is_low", [e.pattern for e in evs_100])
+
+        mm_100 = self.detector._check_master_momentum("600519", "百元", None, row_100, 99.00)
+        self.assertEqual(len(mm_100), 1)
+        self.assertFalse(mm_100[0].is_high_priority)
+
+
+class TestFusionDayOpenContractAndAblation(unittest.TestCase):
+    def test_signal_event_day_open_serialization_and_legacy_compat(self) -> None:
+        ev = SignalEvent(
+            code="300001",
+            ts=1730000000.0,
+            source="live_strategy",
+            price=10.30,
+            vwap=10.15,
+            day_open=10.00,
+            day_high=10.40,
+            day_low=9.99,
+            pct=3.0,
+            trade_date="2026-11-17",
+        )
+        d = ev.to_dict()
+        self.assertEqual(d["day_open"], 10.00)
+        ev2 = SignalEvent.from_dict(d)
+        self.assertEqual(ev2.day_open, 10.00)
+
+        # 旧快照缺少 day_open 时向后兼容默认为 0.0
+        legacy = dict(d)
+        legacy.pop("day_open", None)
+        ev_legacy = SignalEvent.from_dict(legacy)
+        self.assertEqual(ev_legacy.day_open, 0.0)
+
+    def test_adapter_build_event_extracts_day_open_and_verified(self) -> None:
+        now = time.time()
+        row = {
+            "code": "600001",
+            "trade": 10.30,
+            "open": 10.00,
+            "high": 10.40,
+            "low": 9.99,
+            "vwap": 10.15,
+            "lastp1d": 10.00,
+            "ratio": 1.8,
+            "amount": 50000000.0,
+            "server_ts": now - 1.0,
+            "trade_date": "2026-11-17",
+        }
+        ev = build_event(row=row, now=now)
+        self.assertEqual(ev.day_open, 10.00)
+        self.assertTrue(ev.extra["day_open_verified"])
+
+        # 一字板或缺失开盘价时 day_open_verified 为 False
+        ev_flat = build_event(row={**row, "high": 10.00, "low": 10.00}, now=now)
+        self.assertFalse(ev_flat.extra["day_open_verified"])
+
+        row_no_open = dict(row)
+        row_no_open.pop("open")
+        ev_no_open = build_event(row=row_no_open, now=now)
+        self.assertEqual(ev_no_open.day_open, 0.0)
+        self.assertFalse(ev_no_open.extra["day_open_verified"])
+
+    def test_anomaly_detect_patterns_open_low_vwap_surge(self) -> None:
+        # 1 分钱误差 + 站上 VWAP + 量比达标 -> 命中
+        pats = detect_patterns(
+            price=10.30,
+            day_open=10.00,
+            ma5=9.9,
+            ma10=9.8,
+            ma20=9.7,
+            pct=3.0,
+            ret_std20=2.0,
+            vol_ratio=1.2,
+            rs5=0.5,
+            mkt_ret5=0.5,
+            day_low=9.99,
+            day_high=10.40,
+            vwap=10.15,
+        )
+        self.assertIn(PATTERN_OPEN_LOW_VWAP_SURGE, pats)
+        self.assertGreaterEqual(pattern_score([PATTERN_OPEN_LOW_VWAP_SURGE]), 45.0)
+
+        # 百元股 2 分钱拒绝
+        pats_100 = detect_patterns(
+            price=102.00,
+            day_open=100.00,
+            ma5=99.0,
+            ma10=98.0,
+            ma20=97.0,
+            pct=2.0,
+            ret_std20=2.0,
+            vol_ratio=1.5,
+            rs5=0.5,
+            mkt_ret5=0.5,
+            day_low=99.98,
+            day_high=103.00,
+            vwap=101.00,
+        )
+        self.assertNotIn(PATTERN_OPEN_LOW_VWAP_SURGE, pats_100)
+
+        # 一字板拒绝 / 低于 VWAP 拒绝
+        pats_flat = detect_patterns(
+            price=10.00, day_open=10.00, ma5=9.5, ma10=9.4, ma20=9.3,
+            pct=10.0, ret_std20=2.0, vol_ratio=1.2, rs5=0.5, mkt_ret5=0.5,
+            day_low=10.00, day_high=10.00, vwap=10.00,
+        )
+        self.assertNotIn(PATTERN_OPEN_LOW_VWAP_SURGE, pats_flat)
+
+    def test_online_engine_unchanged_and_l1_ablation_variant(self) -> None:
+        now = time.time()
+        day_s = today_str(now)
+        regime = MarketRegime(temp=55.0, stage="WARMING", breadth=0.6, updated_ts=now)
+        common_kwargs = dict(
+            code="300001",
+            ts=now,
+            source="live_strategy",
+            price=10.25,
+            vwap=10.10,
+            day_high=10.35,
+            day_low=9.99,
+            pct=2.5,
+            vol_ratio=1.5,
+            amount_wan=6000.0,
+            taker_buy_ratio=68.0,
+            bid_pressure=65.0,
+            structure_clarity=78.0,
+            minutes_above_vwap=30.0,
+            slope_score=72.0,
+            intent_score=74.0,
+            sector_resonance=70.0,
+            is_leader=True,
+            base_support=9.95,
+            resistance=10.80,
+            trade_date=day_s,
+            extra={"has_rs": True, "rs5": 2.0, "missing": []},
+        )
+        ev_no_open = SignalEvent(day_open=0.0, **common_kwargs)
+        ev_with_open = SignalEvent(
+            day_open=10.00,
+            **{
+                **common_kwargs,
+                "extra": {
+                    **common_kwargs["extra"],
+                    "patterns": [PATTERN_OPEN_LOW_VWAP_SURGE],
+                    "day_open_verified": True,
+                    "vwap_source": "explicit",
+                    "open_low_ablation_source_verified": True,
+                    "freshness_unverified": False,
+                    "trade_date_unverified": False,
+                },
+            },
+        )
+        engine = FusionEngine(today=day_s)
+        dec_no_open = engine.evaluate(ev_no_open, regime=regime, now=now)
+        dec_with_open = engine.evaluate(ev_with_open, regime=regime, now=now)
+        self.assertGreater(dec_no_open.tier, 0)
+        # 线上默认 adj_rar 定档公式严格保持不变
+        self.assertEqual(dec_no_open.adj_rar, dec_with_open.adj_rar)
+        self.assertEqual(dec_no_open.tier, dec_with_open.tier)
+
+        # 离线 L1 消融对比
+        records = [
+            {
+                "code": ev_with_open.code,
+                "ts": now,
+                "trade_date": day_s,
+                "event_snapshot": ev_with_open.to_dict(),
+                "regime": {"temp": 55.0, "stage": "WARMING", "breadth": 0.6},
+            },
+            {
+                "code": "600002",
+                "ts": now,
+                "trade_date": day_s,
+                "event_snapshot": SignalEvent(
+                    code="600002",
+                    ts=now,
+                    price=10.25,
+                    vwap=10.10,
+                    day_open=0.0,
+                    day_high=10.35,
+                    day_low=9.90,
+                    pct=2.5,
+                    vol_ratio=1.5,
+                    amount_wan=6000.0,
+                    trade_date=day_s,
+                ).to_dict(),
+                "regime": {"temp": 55.0, "stage": "WARMING", "breadth": 0.6},
+            },
+        ]
+        ablation = run_l1_ablation(records)
+        exps = ablation["experiments"]
+        self.assertIn("open_low_vwap_ablation", exps)
+        ol_grp = exps["open_low_vwap_ablation"]
+        self.assertEqual(ol_grp["day_open_coverage_count"], 1)
+        self.assertEqual(ol_grp["open_low_vwap_hit_count"], 1)
+        for missing_key in ("day_open_verified", "vwap_source", "open_low_ablation_source_verified", "freshness_unverified", "trade_date_unverified"):
+            unverified = ev_with_open.to_dict()
+            unverified["extra"].pop(missing_key)
+            rec = dict(records[0], event_snapshot=unverified)
+            result = run_l1_ablation([rec])["experiments"]["open_low_vwap_ablation"]
+            self.assertEqual(result["open_low_vwap_hit_count"], 0)
+        self.assertGreater(ol_grp["avg_rar"], exps["baseline"]["avg_rar"])
+
+        # 旧记录缺 day_open 时应安全退化为与基线完全一致
+        legacy_records = [records[1]]
+        legacy_ablation = run_l1_ablation(legacy_records)
+        legacy_ol = legacy_ablation["experiments"]["open_low_vwap_ablation"]
+        self.assertEqual(legacy_ol["day_open_coverage_count"], 0)
+        self.assertEqual(legacy_ol["open_low_vwap_hit_count"], 0)
+        self.assertEqual(legacy_ol["tier_match_rate"], 1.0)
+
+
+def test_ablation_rejects_stale_mixed_and_unverified_inputs():
+    now = time.time()
+    day = today_str(now)
+    row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "server_ts": now,
+           "trade_date": day, "open": 10.00, "low": 9.99, "high": 10.35, "vwap": 10.10}
+
+    def hits(event):
+        rec = {"event_snapshot": event.to_dict(), "trade_date": day, "ts": now}
+        return run_l1_ablation([rec])["experiments"]["open_low_vwap_ablation"]["open_low_vwap_hit_count"]
+
+    assert hits(build_event(row, now=now, trade_date=day)) == 1
+    assert hits(build_event(dict(row, server_ts=now - 7200), now=now, trade_date=day)) == 0
+    mixed = {k: v for k, v in row.items() if k not in ("open", "low", "high", "vwap")}
+    old = {"trade_date": "2026-11-10", "open": 10.00, "low_price": 9.99,
+           "high_price": 10.35, "vwap": 10.10}
+    assert hits(build_event(mixed, old, now=now, trade_date=day)) == 0
+    assert hits(build_event(dict(row, trade_date="2026-11-10"), now=now, trade_date=day)) == 0
+    assert hits(build_event(dict(row, server_ts=now + 10), now=now, trade_date=day)) == 0
+    assert hits(build_event({k: v for k, v in row.items() if k != "ratio"}, now=now, trade_date=day)) == 0
+    assert hits(build_event(dict(row, vwap_source="fallback"), now=now, trade_date=day)) == 0
+    assert hits(build_event(dict(row, vwap=5), now=now, trade_date=day)) == 0
+
+
+def test_new_pattern_does_not_change_online_decision(monkeypatch, tmp_path):
+    import ats.fusion.shadow as module
+    from ats.fusion.shadow import FusionShadow
+    now = time.time()
+    row = {"trade": 10.25, "percent": 2.5, "ratio": 1.5, "server_ts": now,
+           "trade_date": today_str(now), "open": 10.00, "low": 9.99,
+           "high": 10.35, "vwap": 10.10, "amount": 900000000, "volume": 70000,
+           "category": "测试板块"}
+    results = []
+    for i, pats in enumerate((["一阳穿三线"], ["一阳穿三线", PATTERN_OPEN_LOW_VWAP_SURGE])):
+        monkeypatch.setattr(module, "detect_patterns", lambda **kwargs: list(pats))
+        shadow = FusionShadow(config={"enabled": True, "shadow_only": True, "sample_interval_s": 0}, root=str(tmp_path / str(i)))
+        monkeypatch.setattr(shadow, "_save_tracker_locked", lambda **kwargs: None)
+        rec = shadow.observe("300001", row, now=now, force=True)
+        assert rec is not None
+        results.append(rec)
+        shadow.close()
+    assert results[0]["fusion"]["tier"] == results[1]["fusion"]["tier"]
+    assert results[0]["fusion"]["rar"] == results[1]["fusion"]["rar"]
+    assert results[0]["tier_floor"] == results[1]["tier_floor"]
+    assert results[0]["event_snapshot"]["extra"]["patterns"] == results[1]["event_snapshot"]["extra"]["patterns"]
+
+
+if __name__ == "__main__":
+    unittest.main()

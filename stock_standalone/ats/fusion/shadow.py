@@ -24,13 +24,13 @@ import threading
 import time
 from collections import Counter
 from queue import SimpleQueue, Empty
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
 
 from ats.fusion.adapter import LaunchTracker, build_event, in_trading_session, is_today, today_str
-from ats.fusion.anomaly import PATTERN_BOX10_VWAP_HOVER, PATTERN_COUNTER_HOLD, PATTERN_COUNTER_RECLAIM, PATTERN_LATENT_BREAK, PATTERN_STRUCTURE_CONFIRM, counter_reclaim, detect_patterns, pattern_score, rolling_vwaps
+from ats.fusion.anomaly import PATTERN_BOX10_VWAP_HOVER, PATTERN_COUNTER_HOLD, PATTERN_COUNTER_RECLAIM, PATTERN_LATENT_BREAK, PATTERN_STRUCTURE_CONFIRM, PATTERN_OPEN_LOW_VWAP_SURGE, counter_reclaim, detect_patterns, pattern_score, rolling_vwaps
 from ats.fusion.config import engine_params, load_config
 from ats.fusion.launch_signal import classify_launch
 from ats.fusion.engine import FusionBus, FusionEngine
@@ -259,6 +259,11 @@ class FusionShadow:
         self._hot_pool_step_lock = threading.Lock()
         self._hot_pool_observer_guard = threading.Lock()
         self._hot_pool_observer_stop = threading.Event()
+        self._daily_open_low_lock = threading.Lock()
+        self._daily_open_low_in_flight: Set[str] = set()
+        self._daily_open_low_completed_day: str = ""
+        self._daily_open_low_state: Tuple[str, Dict[str, Dict[str, Any]]] = ("", {})
+        self._daily_open_low_perf: Dict[str, float] = {}
         self.alert_callback: Optional[Callable[[str, str, str], None]] = None
         FusionShadow._ACTIVE_INSTANCE = self
 
@@ -693,7 +698,8 @@ class FusionShadow:
                     new_launch = self.launch.reset_code(code, max(0.0, now - 300.0))
                     event.launch_ts = new_launch
 
-                event.extra["patterns"] = list(patterns)
+                online_patterns = [p for p in patterns if p != PATTERN_OPEN_LOW_VWAP_SURGE]
+                event.extra["patterns"] = list(online_patterns)
 
                 raw_sector = str(
                     event.extra.get("sector")
@@ -715,7 +721,7 @@ class FusionShadow:
                             sector=sector,
                             ts=now,
                             pct=event.pct,
-                            breakout=bool(patterns),
+                            breakout=bool(online_patterns),
                             is_prime_leader=False,
                         )
                     ld_dict = _lead.to_dict()
@@ -752,11 +758,11 @@ class FusionShadow:
                     struct_status=_tl.status,
                 )
                 event.extra["launch_signal"] = launch_signal
-                _ps = pattern_score(patterns)
+                _ps = pattern_score(online_patterns)
                 if PATTERN_STRUCTURE_CONFIRM in patterns:
                     event.extra["structure_confirmed"] = True
                 _floor = compute_tier_floor(
-                    patterns=patterns,
+                    patterns=online_patterns,
                     struct_status=_tl.status,
                     is_prime=_is_prime,
                     is_leader=event.is_leader,
@@ -836,8 +842,8 @@ class FusionShadow:
                         _st = self.tracker.update(
                             code=code, ts=now, price=event.price, pct=event.pct,
                             vwap10=event.vwap_10d, vwap=event.vwap, vol_ratio=event.vol_ratio,
-                            tier=fusion.tier, rar=fusion.rar, patterns=patterns, day=day,
-                            anomaly=bool(patterns) or fusion.tier >= 2,
+                            tier=fusion.tier, rar=fusion.rar, patterns=online_patterns, day=day,
+                            anomaly=bool(online_patterns) or fusion.tier >= 2,
                             consensus=float(event.extra.get("consensus") or 0.5),
                             temp=regime.temp if regime else 50.0,
                             lead_label=lead_label, lead_score=lead_score,
@@ -852,7 +858,7 @@ class FusionShadow:
             if (is_hygiene_ok and event.trade_date == day and fusion.tier >= 2
                     and not fusion.veto_reason and self._tracks_source(source)):
                 # observe持有影子锁：只投递证据，不能在此反向获取热榜状态锁。
-                self._hot_pool_signal_queue.put((code, day, now, fusion.tier, fusion.rar, list(patterns)))
+                self._hot_pool_signal_queue.put((code, day, now, fusion.tier, fusion.rar, list(online_patterns)))
             legacy_buy = legacy_action in _BUY_ACTIONS
             fusion_buy = fusion.tier >= 2
 
@@ -1282,11 +1288,171 @@ class FusionShadow:
         self._hot_pool_history_job = (thread, result, day)
         thread.start()
 
+    def _maybe_precompute_daily_open_low(self, df_all_data: Any, now: float) -> None:
+        """每日首次完整 TK 全表帧到来时，轻量向量化预计算近 K 日开盘≈最低统计并原子发布。"""
+        if df_all_data is None or (hasattr(df_all_data, "empty") and df_all_data.empty):
+            return
+        if not hasattr(df_all_data, "columns") or not hasattr(df_all_data, "index"):
+            return
+        source = getattr(df_all_data, "attrs", {}).get("quote_source")
+        if source == "sina_observer_readonly":
+            return
+        day = today_str(now)
+        if not day:
+            return
+
+        cols = set(df_all_data.columns)
+        for date_col in ("dt", "trade_date", "date"):
+            if date_col in cols:
+                ser = df_all_data[date_col]
+                if ser.isna().any() or not ser.astype(str).str.strip().str[:10].eq(day).all():
+                    return
+                break
+        else:
+            return
+
+        max_k = 5
+        try:
+            from JohnsonUtil import commonTips as cct
+            max_k = max(1, int(getattr(cct, "compute_lastdays", 5) or 5))
+        except Exception:
+            max_k = 5
+
+        k = 0
+        for d in range(1, max_k + 1):
+            if {f"lasto{d}d", f"lastl{d}d", f"lasth{d}d", f"lastp{d}d"}.issubset(cols):
+                k = d
+            else:
+                break
+        if k < 1:
+            return
+
+        lock = getattr(self, "_daily_open_low_lock", None)
+        if lock is None:
+            lock = self._daily_open_low_lock = threading.Lock()
+            self._daily_open_low_in_flight = set()
+            self._daily_open_low_completed_day = ""
+            self._daily_open_low_state = ("", {})
+            self._daily_open_low_perf = {}
+
+        with lock:
+            if day <= self._daily_open_low_completed_day or day in self._daily_open_low_in_flight:
+                return
+            self._daily_open_low_in_flight.add(day)
+
+        local_summary: Dict[str, Dict[str, Any]] = {}
+        perf_metrics: Dict[str, float] = {}
+        success = False
+        try:
+            try:
+                t0 = time.perf_counter()
+                codes_raw = [str(idx).split(".")[0].zfill(6) for idx in df_all_data.index]
+                o_arrs: List[np.ndarray] = []
+                l_arrs: List[np.ndarray] = []
+                h_arrs: List[np.ndarray] = []
+                c_arrs: List[np.ndarray] = []
+                c_next_arrs: List[Optional[np.ndarray]] = []
+                for d in range(1, k + 1):
+                    o_arrs.append(pd.to_numeric(df_all_data[f"lasto{d}d"], errors="coerce").to_numpy(dtype=np.float64, copy=False))
+                    l_arrs.append(pd.to_numeric(df_all_data[f"lastl{d}d"], errors="coerce").to_numpy(dtype=np.float64, copy=False))
+                    h_arrs.append(pd.to_numeric(df_all_data[f"lasth{d}d"], errors="coerce").to_numpy(dtype=np.float64, copy=False))
+                    c_arrs.append(pd.to_numeric(df_all_data[f"lastp{d}d"], errors="coerce").to_numpy(dtype=np.float64, copy=False))
+                    next_col = f"lastp{d + 1}d"
+                    if next_col in cols:
+                        c_next_arrs.append(pd.to_numeric(df_all_data[next_col], errors="coerce").to_numpy(dtype=np.float64, copy=False))
+                    else:
+                        c_next_arrs.append(None)
+                t1 = time.perf_counter()
+
+                n_rows = len(df_all_data)
+                valid_cnt = np.zeros(n_rows, dtype=np.int32)
+                rising_cnt = np.zeros(n_rows, dtype=np.int32)
+                bullish_cnt = np.zeros(n_rows, dtype=np.int32)
+                prev1_rising = np.zeros(n_rows, dtype=bool)
+                prev1_bullish = np.zeros(n_rows, dtype=bool)
+                for idx_d in range(k):
+                    O_d, L_d, H_d, C_d, C_next = (
+                        o_arrs[idx_d], l_arrs[idx_d], h_arrs[idx_d], c_arrs[idx_d], c_next_arrs[idx_d]
+                    )
+                    valid_d = (
+                        np.isfinite(O_d) & np.isfinite(L_d) & np.isfinite(H_d) & np.isfinite(C_d)
+                        & (O_d > 0.0) & (L_d > 0.0) & (H_d > L_d) & (L_d <= O_d) & (O_d <= H_d)
+                    )
+                    diff_cents = np.rint(O_d * 100.0) - np.rint(L_d * 100.0)
+                    open_low_d = valid_d & (diff_cents >= 0.0) & (diff_cents <= 1.0)
+                    bullish_d = open_low_d & (C_d > O_d)
+                    if C_next is not None:
+                        has_next = np.isfinite(C_next) & (C_next > 0.0)
+                        rising_d = open_low_d & ((C_d > O_d) | (has_next & (C_d > C_next)))
+                    else:
+                        rising_d = bullish_d
+                    valid_cnt += valid_d.astype(np.int32)
+                    bullish_cnt += bullish_d.astype(np.int32)
+                    rising_cnt += rising_d.astype(np.int32)
+                    if idx_d == 0:
+                        prev1_rising = rising_d
+                        prev1_bullish = bullish_d
+                t2 = time.perf_counter()
+
+                valid_list = valid_cnt.tolist()
+                rising_list = rising_cnt.tolist()
+                bullish_list = bullish_cnt.tolist()
+                p1_r_list = prev1_rising.tolist()
+                p1_b_list = prev1_bullish.tolist()
+                for i, c6 in enumerate(codes_raw):
+                    if c6 in local_summary:
+                        continue
+                    vd = valid_list[i]
+                    if vd == 0:
+                        local_summary[c6] = {"status": "unknown", "trade_date": day}
+                    else:
+                        local_summary[c6] = {
+                            "status": "ok",
+                            "window": int(vd),
+                            "total_k": int(k),
+                            "rising_days": int(rising_list[i]),
+                            "bullish_days": int(bullish_list[i]),
+                            "prev1_rising": bool(p1_r_list[i]),
+                            "prev1_bullish": bool(p1_b_list[i]),
+                            "trade_date": day,
+                        }
+                t3 = time.perf_counter()
+                perf_metrics = {
+                    "extract_ms": round((t1 - t0) * 1000.0, 3),
+                    "compute_ms": round((t2 - t1) * 1000.0, 3),
+                    "bind_ms": round((t3 - t2) * 1000.0, 3),
+                    "total_ms": round((t3 - t0) * 1000.0, 3),
+                    "rows": n_rows,
+                    "k": k,
+                }
+                success = True
+            except Exception as exc:
+                logger.warning("[FusionShadow] 日线光脚预计算异常 day=%s: %s", day, exc, exc_info=True)
+        finally:
+            with lock:
+                self._daily_open_low_in_flight.discard(day)
+                if success and day > self._daily_open_low_completed_day:
+                    self._daily_open_low_state = (day, local_summary)
+                    self._daily_open_low_completed_day = day
+                    self._daily_open_low_perf = perf_metrics
+
+    def get_daily_open_low_info(self, code: str, expected_day: str) -> Dict[str, Any]:
+        """按代码读取当日日线光脚预计算摘要，读取端严格核对 trade_date == expected_day。"""
+        state_day, summary_map = getattr(self, "_daily_open_low_state", ("", {}))
+        if not expected_day or state_day != expected_day or not isinstance(summary_map, dict):
+            return {"status": "unknown"}
+        c6 = str(code).split(".")[0].zfill(6)
+        entry = summary_map.get(c6)
+        if not isinstance(entry, dict) or entry.get("trade_date") != expected_day:
+            return {"status": "unknown"}
+        return dict(entry)
+
     def step_hot_pool(self, df_all_data: Any, now: float) -> None:
         """快报价与慢扫描共用单写者锁；新快报价不能被旧扫描快照遮盖。"""
         stop_event = getattr(self, "_hot_pool_observer_stop", None)
         if stop_event is not None and stop_event.is_set():
             return
+        self._maybe_precompute_daily_open_low(df_all_data, now)
         source = getattr(df_all_data, "attrs", {}).get("quote_source")
         if (source != "sina_observer_readonly"
                 and 0 <= now - getattr(self, "_hot_pool_observer_last_success", 0.0) < 30):
@@ -1441,8 +1607,11 @@ class FusionShadow:
                     raw_volume = _to_float_scalar(c_volume, idx_c, 0.0)
                     amt_val = _to_float_scalar(c_amount, idx_c, 0.0)
                     raw_vw = _to_float_scalar(c_vw, idx_c, 0.0)
-                    low_val = _to_float_scalar(df_all_data["low"] if "low" in df_all_data.columns else px, idx_c, px)
-                    high_val = _to_float_scalar(df_all_data["high"] if "high" in df_all_data.columns else px, idx_c, px)
+                    raw_open = _to_float_scalar(c_open, idx_c, 0.0) if c_open is not None else 0.0
+                    raw_low = _to_float_scalar(df_all_data["low"], idx_c, 0.0) if "low" in df_all_data.columns else 0.0
+                    raw_high = _to_float_scalar(df_all_data["high"], idx_c, 0.0) if "high" in df_all_data.columns else 0.0
+                    low_val = raw_low if raw_low > 0.0 else px
+                    high_val = raw_high if raw_high > 0.0 else px
                     def _price_in_range(value: float) -> bool:
                         return low_val > 0.0 and low_val * 0.95 <= value <= high_val * 1.05
 
@@ -1471,9 +1640,14 @@ class FusionShadow:
                             vol_val, volume_source = raw_volume * 100.0, "volume_amount_vwap_lots_normalized"
                         if amt_val > 0.0 and vol_val > 0.0:
                             amount_vwap = amt_val / vol_val
-                    if not _price_in_range(raw_vw):
-                        raw_vw = amount_vwap if _price_in_range(amount_vwap) else 0.0
-                    vw_val = raw_vw
+                    vw_val = 0.0
+                    vwap_source = "unavailable"
+                    if raw_vw > 0.0 and _price_in_range(raw_vw):
+                        vw_val = raw_vw
+                        vwap_source = "explicit"
+                    elif amount_vwap > 0.0 and _price_in_range(amount_vwap):
+                        vw_val = amount_vwap
+                        vwap_source = "amount_vol"
 
                     r_val, ratio_source = 0.0, "unavailable"
                     for ratio_name, ratio_series in c_ratio_columns:
@@ -1496,7 +1670,17 @@ class FusionShadow:
                             turnover_pct = candidate
                             if ratio_source == "unavailable":
                                 ratio_source = "turnover_pct_unusable_for_volume_ratio"
-                    op_val = _to_float_scalar(c_open, idx_c, px)
+                    op_val = raw_open if raw_open > 0.0 else px
+
+                    row_trade_day = ""
+                    for date_name in ("dt", "trade_date", "date"):
+                        if date_name in df_all_data.columns:
+                            raw_day = df_all_data.loc[idx_c, date_name]
+                            if hasattr(raw_day, "iloc"):
+                                raw_day = raw_day.iloc[0] if len(raw_day) > 0 else None
+                            if raw_day is not None and pd.notna(raw_day) and str(raw_day).strip():
+                                row_trade_day = str(raw_day).strip()[:10]
+                                break
 
                     # 使用报价自带的时间戳；若是时分秒字符串则结合当前交易日对齐完整绝对时刻
                     ts_val = 0.0
@@ -1517,15 +1701,7 @@ class FusionShadow:
                                 if s_ts[:4].isdigit() and len(s_ts) >= 10:
                                     ts_val = pd.Timestamp(s_ts).to_pydatetime().timestamp()
                                 elif ":" in s_ts and len(s_ts) <= 8 and day:
-                                    quote_day = day
-                                    for date_name in ("dt", "trade_date", "date"):
-                                        if date_name in df_all_data.columns:
-                                            raw_day = df_all_data.loc[idx_c, date_name]
-                                            if hasattr(raw_day, "iloc"):
-                                                raw_day = raw_day.iloc[0]
-                                            if pd.notna(raw_day) and str(raw_day).strip():
-                                                quote_day = str(raw_day)[:10]
-                                                break
+                                    quote_day = row_trade_day or day
                                     ts_val = pd.Timestamp(f"{quote_day} {s_ts}").to_pydatetime().timestamp()
                         except (ValueError, TypeError, OverflowError):
                             ts_val = 0.0
@@ -1535,12 +1711,31 @@ class FusionShadow:
                     if not np.isfinite(ts_val):
                         ts_val = 0.0
 
+                    # 真实新鲜度判定：时间戳在 60s 以内、同日且原始开低高满足精度与有序性方可核验光脚
+                    row_date_ok = (not row_trade_day) or (row_trade_day == day)
+                    is_ts_fresh = (
+                        ts_val > 0.0
+                        and abs(now - ts_val) <= 60.0
+                        and today_str(ts_val) == day
+                        and row_date_ok
+                    )
+                    def _is_two_dec(val: float) -> bool:
+                        return np.isfinite(val) and val > 0.0 and abs(val * 100.0 - round(val * 100.0)) <= 1e-4
+
+                    open_low_verified = bool(
+                        is_ts_fresh
+                        and raw_open > 0.0 and raw_low > 0.0 and raw_high > 0.0
+                        and _is_two_dec(raw_open) and _is_two_dec(raw_low) and _is_two_dec(raw_high)
+                        and raw_low <= raw_open <= raw_high
+                    )
+
                     quotes_map[c6] = {
                         "price": px,
                         "percent": pct_val,
                         "volume": vol_val,
                         "volume_source": volume_source,
                         "vwap": vw_val,
+                        "vwap_source": vwap_source,
                         "ratio": r_val,
                         "ratio_source": ratio_source,
                         "turnover_pct": turnover_pct,
@@ -1552,7 +1747,11 @@ class FusionShadow:
                         "timestamp_source": timestamp_source,
                         "history_volume_ratio": None,
                         "source": quote_source,
+                        "open_low_verified": open_low_verified,
+                        "daily_open_low": self.get_daily_open_low_info(c6, day),
                     }
+                    if row_trade_day:
+                        quotes_map[c6]["trade_date"] = row_trade_day
                     selection = (df_all_data.attrs.get("selection_evidence") or {}).get(c6)
                     if selection is not None:
                         quotes_map[c6]["selection_evidence"] = selection
@@ -1568,13 +1767,11 @@ class FusionShadow:
                     s_start = _parse_signal_val(c_sig_start, idx_c)
                     s_base = _parse_signal_val(c_base, idx_c)
 
-                    # 真实新鲜度判定：时间戳在 60s 以内方可标为 same_day
-                    is_ts_fresh = (ts_val > 0.0 and abs(now - ts_val) <= 60.0)
                     freshness_label = "same_day" if is_ts_fresh else ("missing_ts" if ts_val == 0.0 else "stale")
 
                     obs_evidence_map[c6] = {
                         "freshness": freshness_label,
-                        "trade_date": day,
+                        "trade_date": row_trade_day or day,
                         "early_signals": {
                             "sig_bottom": {"value": s_bot},
                             "sig_launch": {"value": s_launch},

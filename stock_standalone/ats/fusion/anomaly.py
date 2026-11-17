@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Optional
 
 PATTERN_PIERCE = "一阳穿三线"
@@ -28,6 +29,7 @@ PATTERN_STRUCTURE_CONFIRM = "结构预判验证"
 PATTERN_STRUCTURE_BREAK = "结构失守"
 PATTERN_COUNTER_RECLAIM = "逆势收复启动"
 PATTERN_COUNTER_HOLD = "逆势收复持稳"
+PATTERN_OPEN_LOW_VWAP_SURGE = "光脚VWAP主升"
 
 PATTERN_LABELS = {
     PATTERN_PIERCE: "🕯️ 一阳穿三线",
@@ -42,6 +44,7 @@ PATTERN_LABELS = {
     PATTERN_STRUCTURE_BREAK: "⚠️ 结构失守",
     PATTERN_COUNTER_RECLAIM: "🧭 逆势收复启动",
     PATTERN_COUNTER_HOLD: "🧭 逆势收复持稳",
+    PATTERN_OPEN_LOW_VWAP_SURGE: "🔥 光脚VWAP主升",
 }
 
 
@@ -98,6 +101,9 @@ def detect_patterns(
     cushion_roll: Optional[float] = None,
     struct_status: str = "",
     thresholds: Optional[Dict[str, float]] = None,
+    day_low: float = 0.0,
+    day_high: float = 0.0,
+    vwap: float = 0.0,
 ) -> List[str]:
     """返回命中的形态名列表（可能为空）。"""
     t = {
@@ -178,6 +184,25 @@ def detect_patterns(
     if str(struct_status or "") in ("BROKEN", "EVICTED"):
         out.append(PATTERN_STRUCTURE_BREAK)
 
+    # 光脚VWAP主升：严格分位整数差 0~1 分 + 非一字板 + 真实单日 VWAP 承接 + 量能与悬空垫配合
+    if (
+        day_open > 0
+        and day_low > 0
+        and math.isfinite(day_open)
+        and math.isfinite(day_low)
+        and day_high > day_low
+        and day_low <= day_open <= day_high
+        and price > day_open
+        and abs(day_open * 100.0 - round(day_open * 100.0)) <= 1e-4
+        and abs(day_low * 100.0 - round(day_low * 100.0)) <= 1e-4
+        and 0 <= int(round(day_open * 100.0)) - int(round(day_low * 100.0)) <= 1
+        and vwap > 0
+        and price >= vwap
+        and vol_ratio >= 0.8
+        and _eff_cushion >= -0.05
+    ):
+        out.append(PATTERN_OPEN_LOW_VWAP_SURGE)
+
     return out
 
 
@@ -191,6 +216,7 @@ def pattern_score(patterns: List[str]) -> float:
         PATTERN_LATENT_BREAK: 45.0, PATTERN_DRY_UP: 45.0, PATTERN_TWO_YANG: 40.0,
         PATTERN_BOX10_VWAP_HOVER: 60.0, PATTERN_STRUCTURE_CONFIRM: 60.0,
         PATTERN_COUNTER_RECLAIM: 0.0, PATTERN_COUNTER_HOLD: 0.0,
+        PATTERN_OPEN_LOW_VWAP_SURGE: 45.0,
     }
     # 负向形态（结构失守）不计入强度，避免"越失守分越高"
     pos = [p for p in patterns if p not in PATTERN_NEGATIVE]

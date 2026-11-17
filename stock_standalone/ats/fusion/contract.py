@@ -58,6 +58,7 @@ class SignalEvent:
     resistance: float = 0.0      # 上方最近阻力（昨高/前高/箱体上沿）
 
     # 日内位置
+    day_open: float = 0.0
     day_high: float = 0.0
     day_low: float = 0.0
     pct: float = 0.0             # 当日涨幅 %
@@ -129,6 +130,7 @@ class SignalEvent:
             "sbc_rev": self.sbc_rev,
             "base_support": self.base_support,
             "resistance": self.resistance,
+            "day_open": self.day_open,
             "day_high": self.day_high,
             "day_low": self.day_low,
             "pct": self.pct,
@@ -181,6 +183,7 @@ class SignalEvent:
             sbc_rev=float(d.get("sbc_rev") or 0.0),
             base_support=float(d.get("base_support") or 0.0),
             resistance=float(d.get("resistance") or 0.0),
+            day_open=float(d.get("day_open") or 0.0),
             day_high=float(d.get("day_high") or 0.0),
             day_low=float(d.get("day_low") or 0.0),
             pct=float(d.get("pct") or 0.0),

@@ -7,14 +7,14 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
-## 2026-11-17 16:30 【开盘即最低价(Open≈Low)+单日VWAP主升结构与多日梯度热榜优先观察及信号播报实施方案(V2复审修订)】(`stock_standalone/docs/tasks/2026-11-17_1630_开盘即最低价与单日VWAP主升热榜优先观察实施方案.md`)
-- [x] **【V2 复审修订方案已落盘，业务代码尚未实施】**：
-  - **Step 1 (可核验观察证据)**：原始开低高价、同日有效时间戳及真实 VWAP 来源先核验；A 股有效报价按分位整数判断开低相差 0～1 分，连续两帧须满足最短与最长间隔。
+## 2026-11-17 16:30 【开盘即最低价(Open≈Low)+单日VWAP主升结构与多日梯度热榜优先观察及信号播报实施方案(V2复审修订与全量落地)】(`stock_standalone/docs/tasks/2026-11-17_1630_开盘即最低价与单日VWAP主升热榜优先观察实施方案.md`, `stock_standalone/ats/fusion/structure_strength.py`, `stock_standalone/ats/fusion/hot_pool.py`, `stock_standalone/ats/fusion/hot_pool_history.py`, `stock_standalone/ats/fusion/shadow.py`, `stock_standalone/ats/fusion/replay.py`, `stock_standalone/ats/ui/hot_pool_presenter.py`, `stock_standalone/intraday_pattern_detector.py`, `stock_standalone/ats/fusion/contract.py`, `stock_standalone/ats/fusion/adapter.py`, `stock_standalone/ats/fusion/anomaly.py`, `stock_standalone/ats/fusion/kernel.py`, `stock_standalone/tests/test_hot_pool_open_low_vwap.py`, `stock_standalone/tests/test_phase2_tk_and_fusion_open_low.py`)
+- [x] **【按 Manager-Worker（Argon + Hydrogen）协同规范完成 V2 复审方案 Phase 1 & Phase 2 全量落地】**：
+  - **Step 1 (可核验观察证据)**：原始开低高价、同日有效时间戳及真实 VWAP 来源先核验；A 股有效报价按分位整数判断开低相差 0～1 分，累计有效跨度 $\ge 30\text{s}$ 且相邻间隔 $\le 240\text{s}$ 确认主升。
   - **Step 2 (梯度热榜观察)**：只新增证据、标签及默认优先级视图的同级同市值前移；不修改结构分、席位分、`watch_score`、容量竞争或龙头更替。
-  - **Step 3 (多日轨迹)**：分别记录盘中曾确认、最新有效报价状态与有收盘证据的日终状态；分钟缓存回放补齐可核验日开盘价，缺收盘证据显示未知。
-  - **Step 4 (通知合并)**：最终席位确定后合并同帧入席/晋级理由；通知未投递不占用新形态已播报键，跨来源语音去重延后评估。
-  - **Step 5 (TK 一分钱证据对齐与 Fusion 离线复算门禁)**：冻结 `data_utils.py` 日线矩阵评分与 `gem_score` 门槛；Fusion 定档 `adj_rar` 调整须先通过离线回放与 L1 消融复算验证。
-- [ ] **【Phase 1 代码实施与 10 项隔离沙箱测试；Phase 2 席位/融合分数改动须另经离线复算】**。
+  - **Step 3 (多日轨迹与 `df_all` 每日一次轻量预计算)**：分别记录盘中曾确认、最新有效报价状态与有收盘证据的日终状态；分钟缓存回放保留 `bar_time` 判定首窗开盘价代理与收盘完整性；在 `shadow.py:step_hot_pool` 30 秒跳过判断前执行每日一次锁内认领与原子发布（含跨日 `D1/D2` 交错归属保护与读取端 `trade_date` 核对）。
+  - **Step 4 (通知合并与多日信息拼接)**：最终席位确定后合并同帧入席/晋级理由，支持已核验昨日确认、近多日频次与“量价承接确认”（禁用“主动买盘”）；通知未投递不占用新形态已播报键，`from_dict` 严格核验 `notification_delivered is True`。
+  - **Step 5 (TK 一分钱证据对齐与 Fusion 离线复算支持)**：`intraday_pattern_detector.py` 接入 `_get_verified_vwap` 与 `_is_verified_open_approx_low`；`SignalEvent` 补齐 `day_open`、`anomaly.py` 新增 `PATTERN_OPEN_LOW_VWAP_SURGE`、`kernel.py` 新增 `open_low_vwap_ablation` 消融支持，冻结线上 `data_utils.py` 与 `FusionEngine` 默认 `adj_rar`。
+- [x] **【自动化测试验证全绿（11 项 Phase 1 专项 + 8 项 Phase 2 专项 + 212 项回归共 231 项 100% PASS）】**。
 
 ## 2026-11-16 16:20 【TK生产性能审计四轮收敛与Batch 1a/1b/1c/2/3全链路优化落地】(`stock_standalone/docs/tasks/2026-11-16_1620_TK生产性能审计四轮收敛与分批落地.md`, `stock_standalone/instock_MonitorTK.py`, `stock_standalone/JSONData/tdx_hdf5_api.py`, `stock_standalone/stock_live_strategy.py`, `stock_standalone/tests/test_tk_perf_batches_1_2.py`)
 - [x] **【按更新后的 Manager-Worker（Argon + Hydrogen）协同规范完成四轮审核收敛项全量落地】**：

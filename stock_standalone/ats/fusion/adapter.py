@@ -203,11 +203,13 @@ def build_event(
     quote = row if _first_num([(row, "trade"), (row, "price"), (row, "close")]) > 0 else snap
     price = _first_num([(quote, "trade"), (quote, "price"), (quote, "close")])
     vwap = _first_num([(row, "vwap"), (snap, "vwap")])
+    vwap_source = "explicit" if vwap > 0 else "unavailable"
     if vwap <= 0:
         amount = _first_num([(row, "amount"), (snap, "amount")])
         volume = _first_num([(row, "volume"), (row, "vol"), (snap, "volume")])
         if amount > 0 and volume > 0:
             vwap = amount / (volume * 100.0)
+            vwap_source = "amount_vol"
     if vwap <= 0:
         missing.append("vwap")
 
@@ -223,6 +225,7 @@ def build_event(
         pct = 0.0
         pct_source = "missing"
         missing.append("pct")
+    day_open = _first_num([(row, "open"), (row, "open_price"), (snap, "open"), (snap, "open_price")], 0.0)
     day_high = _first_num([(row, "high"), (row, "high_price"), (snap, "high_price")])
     day_low = _first_num([(row, "low"), (row, "low_price"), (snap, "low_price")])
     amount = _first_num([(row, "amount"), (snap, "amount")])
@@ -372,6 +375,34 @@ def build_event(
     if len(quote_day) == 8 and quote_day.isdigit():
         quote_day = "{}-{}-{}".format(quote_day[:4], quote_day[4:6], quote_day[6:])
 
+    # 离线消融只接受同一行情源、同一交易日的完整原始字段；不改变线上取值契约。
+    raw_day = str(_get(quote, "trade_date")).strip()[:10]
+    if len(raw_day) == 8 and raw_day.isdigit():
+        raw_day = "{}-{}-{}".format(raw_day[:4], raw_day[4:6], raw_day[6:])
+    quote_ts = _first_num([(quote, "server_ts"), (quote, "ts"), (quote, "timestamp")])
+    quote_open = _first_num([(quote, "open"), (quote, "open_price")])
+    quote_low = _first_num([(quote, "low"), (quote, "low_price")])
+    quote_high = _first_num([(quote, "high"), (quote, "high_price")])
+    quote_vwap = _first_num([(quote, "vwap")])
+    if vwap_source == "amount_vol":
+        quote_amount = _first_num([(quote, "amount")])
+        quote_volume = _first_num([(quote, "volume"), (quote, "vol")])
+        quote_vwap = quote_amount / (quote_volume * 100.0) if quote_amount > 0 and quote_volume > 0 else 0.0
+    quote_ratio = _first_num([(quote, "ratio"), (quote, "vol_ratio")])
+    event_ratio = _first_num([(row, "ratio"), (row, "vol_ratio"), (snap, "vol_ratio")], 1.0)
+    declared_vwap_source = str(_get(quote, "vwap_source"))
+    ablation_source_verified = bool(
+        raw_day == today_str(now) and (not trade_date or raw_day == str(trade_date)[:10])
+        and quote_ts > 1e9 and 0 <= now - quote_ts <= 20.0
+        and quote_open > 0 and quote_open == day_open and quote_low > 0 and quote_low == day_low
+        and quote_high > 0 and quote_high == day_high and quote_vwap > 0 and quote_vwap == vwap
+        and quote_ratio > 0 and quote_ratio == event_ratio
+        and all(math.isfinite(x) for x in (price, quote_open, quote_low, quote_high, quote_vwap, quote_ratio))
+        and quote_low <= price <= quote_high and quote_low <= quote_vwap <= quote_high
+        and str(_get(quote, "open_low_verified")).strip().lower() not in ("false", "0")
+        and (declared_vwap_source in ("", "None") or declared_vwap_source == vwap_source)
+    )
+
     extra: Dict[str, Any] = {
         "missing": missing,
         "has_rs": has_rs,
@@ -384,6 +415,9 @@ def build_event(
         "trade_date_source": trade_date_source,
         "freshness_unverified": freshness_unverified,
         "trade_date_unverified": trade_date_unverified,
+        "day_open_verified": bool(day_open > 0 and day_low > 0 and day_high > day_low and day_low <= day_open <= day_high),
+        "vwap_source": vwap_source,
+        "open_low_ablation_source_verified": ablation_source_verified,
     }
     from ats.fusion.context import STRUCTURE_FIELDS
     extra_keys = set(STRUCTURE_FIELDS) | {
@@ -435,6 +469,7 @@ def build_event(
         sbc_rev=_first_num([(snap, "sbc_rev_price"), (row, "sbc_rev_price")]),
         base_support=base_support,
         resistance=resistance,
+        day_open=day_open,
         day_high=day_high,
         day_low=day_low,
         pct=pct,

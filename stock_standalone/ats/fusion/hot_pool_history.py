@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import copy
 import math
+import time
+from typing import Tuple
 
 
 _STRIP_STRENGTH_KEYS = ("points", "definition", "estimate_method")
@@ -25,18 +27,50 @@ def _compact_strength(strength):
     return out
 
 
-def record_strength(history, code, day, ts, price, strength, source):
+def advance_open_low_streak(
+    prev_first_ts: float,
+    prev_last_ts: float,
+    prev_streak: int,
+    q_ts: float,
+    frame_ok: bool,
+    min_gap_s: float = 30.0,
+    max_gap_s: float = 240.0,
+) -> Tuple[float, float, int, bool]:
+    """无副作用推进 Open≈Low + 单日 VWAP 跨帧连续确认状态。"""
+    if not frame_ok or q_ts <= 0.0:
+        return (0.0, 0.0, 0, False)
+    if prev_first_ts <= 0.0 or q_ts < prev_last_ts or (q_ts - prev_last_ts) > max_gap_s:
+        return (float(q_ts), float(q_ts), 1, False)
+    if q_ts == prev_last_ts:
+        return (float(prev_first_ts), float(prev_last_ts), int(prev_streak), int(prev_streak) >= 2)
+    if (q_ts - prev_first_ts) >= min_gap_s:
+        return (float(prev_first_ts), float(q_ts), max(2, int(prev_streak) + 1), True)
+    return (float(prev_first_ts), float(q_ts), 1, False)
+
+
+def record_strength(history, code, day, ts, price, strength, source, is_session_close=False):
     """每根三分钟只计一次承接，保留阶段变化及日摘要；不保留无限 tick。"""
     rows = history.setdefault(code, [])
     row = next((r for r in rows if r["trade_date"] == day), None)
     if row is None:
         row = dict(trade_date=day, first_ts=ts, last_ts=0.0, source=source,
-                   first_qualified_ts=0.0, supported_bars=0, supported_buckets=[], peak_score=0.0, changes=[])
+                   first_qualified_ts=0.0, supported_bars=0, supported_buckets=[], peak_score=0.0, changes=[],
+                   open_low_intraday_confirmed=False, open_low_latest_held=False,
+                   open_low_verified=False, open_low_proxy=False,
+                   open_low_close_held=None, open_low_close_ts=0.0)
         rows.append(row)
         rows.sort(key=lambda r: r["trade_date"])
         del rows[:-10]
     if ts <= row["last_ts"]:
         return
+    # 形态确认和收盘状态必须来自同一证据质量，不能将实时与分钟代理拼接。
+    quality = "verified" if strength.get("open_low_verified") is True else (
+        "proxy" if strength.get("open_low_proxy") is True else "unverified")
+    evidence = row.setdefault("open_low_by_quality", {}).setdefault(f"{quality}:{source}", {})
+    evidence["confirmed"] = bool(evidence.get("confirmed") or strength.get("open_low_vwap_confirmed"))
+    if is_session_close is True:
+        evidence["close_held"] = bool(strength.get("open_approx_low") and strength.get("real_vwap_supported"))
+        evidence["close_ts"] = float(ts)
     score = float(strength.get("score") or 0)
     stage = strength.get("stage", "NONE")
     if strength.get("qualified") and not row["first_qualified_ts"]:
@@ -55,6 +89,18 @@ def record_strength(history, code, day, ts, price, strength, source):
                qualified=bool(strength.get("qualified")),
                peak_score=max(row["peak_score"], score),
                strength=_compact_strength(strength))
+    row["open_low_latest_held"] = bool(
+        strength.get("open_approx_low") and strength.get("real_vwap_supported")
+    )
+    buckets = row["open_low_by_quality"]
+    selected = next((key for quality in ("verified", "proxy") for key, value in buckets.items()
+                     if key.split(":", 1)[0] == quality and value.get("confirmed")), None)
+    selected_evidence = buckets.get(selected, {})
+    row["open_low_verified"] = bool(selected and selected.split(":", 1)[0] == "verified")
+    row["open_low_proxy"] = bool(selected and selected.split(":", 1)[0] == "proxy")
+    row["open_low_intraday_confirmed"] = bool(selected_evidence.get("confirmed"))
+    row["open_low_close_held"] = selected_evidence.get("close_held")
+    row["open_low_close_ts"] = float(selected_evidence.get("close_ts") or 0.0)
     row["observed_peak_price"] = max(row.get("observed_peak_price", price), price)
     row["observed_max_drawdown_pct"] = max(row.get("observed_max_drawdown_pct", 0.0),
         (row["observed_peak_price"] - price) / row["observed_peak_price"] * 100 if row["observed_peak_price"] > 0 else 0.0)
@@ -95,6 +141,32 @@ def merge_day(old, new):
             merged[key] = new[key]
     merged["listed"] = bool(old.get("listed") or new.get("listed"))
     merged["tracking_reserve"] = bool(old.get("tracking_reserve") or new.get("tracking_reserve"))
+    # 合并同质量证据；无法追溯的混源旧记录不参与形态确认。
+    by_quality = {}
+    for row in (old, new):
+        buckets = row.get("open_low_by_quality")
+        if not isinstance(buckets, dict):
+            sources = row.get("sources") or [row.get("source")]
+            quality = "verified" if row.get("open_low_verified") and not row.get("open_low_proxy") else (
+                "proxy" if row.get("open_low_proxy") and not row.get("open_low_verified") else None)
+            buckets = {f"{quality}:{sources[0]}": {"confirmed": row.get("open_low_intraday_confirmed"),
+                                  "close_held": row.get("open_low_close_held"),
+                                  "close_ts": row.get("open_low_close_ts", 0)}} if quality and len(set(sources)) == 1 else {}
+        for quality, evidence in buckets.items():
+            target = by_quality.setdefault(quality, {})
+            target["confirmed"] = bool(target.get("confirmed") or evidence.get("confirmed"))
+            if float(evidence.get("close_ts") or 0) > float(target.get("close_ts") or 0):
+                target.update(close_held=evidence.get("close_held"), close_ts=evidence["close_ts"])
+    merged["open_low_by_quality"] = by_quality
+    selected = next((key for quality in ("verified", "proxy") for key, value in by_quality.items()
+                     if key.split(":", 1)[0] == quality and value.get("confirmed")), None)
+    evidence = by_quality.get(selected, {})
+    merged["open_low_intraday_confirmed"] = bool(evidence.get("confirmed"))
+    merged["open_low_verified"] = bool(selected and selected.split(":", 1)[0] == "verified")
+    merged["open_low_proxy"] = bool(selected and selected.split(":", 1)[0] == "proxy")
+    merged["open_low_latest_held"] = bool(latest.get("open_low_latest_held", False))
+    merged["open_low_close_held"] = evidence.get("close_held")
+    merged["open_low_close_ts"] = float(evidence.get("close_ts") or 0.0)
     return merged
 
 
@@ -127,6 +199,29 @@ def build_history(replay, context, asof_ts, root=None, limit=5):
                                vwap={"timing": {"freshness": "same_day"}})
             high, low = 0.0, float("inf")
             local = {}
+            bar_times = series.get("bar_time", series["ts"])
+            valid_indices = [
+                i for i, ts in enumerate(series["ts"])
+                if float(ts) <= asof_ts
+                and all(
+                    math.isfinite(float(series[col][i])) and float(series[col][i]) > 0
+                    for col in ("close", "cum_vol", "vwap")
+                )
+            ]
+            day_open = 0.0
+            if valid_indices:
+                first_valid_idx = valid_indices[0]
+                lt0 = time.localtime(float(bar_times[first_valid_idx]))
+                hm0 = lt0.tm_hour * 60 + lt0.tm_min
+                if 570 <= hm0 <= 573:
+                    cand_open = float(series["open"][first_valid_idx])
+                    if math.isfinite(cand_open) and cand_open > 0.0:
+                        day_open = cand_open
+            last_valid_idx = valid_indices[-1] if valid_indices else -1
+            asof_lt = time.localtime(float(asof_ts))
+            asof_hm = asof_lt.tm_hour * 60 + asof_lt.tm_min
+            ol_first_ts, ol_last_ts, ol_streak = 0.0, 0.0, 0
+
             for i, ts in enumerate(series["ts"]):
                 if ts > asof_ts:
                     break
@@ -144,15 +239,41 @@ def build_history(replay, context, asof_ts, root=None, limit=5):
                 quote = dict(price=px, vwap=vw, volume=volume, ratio=float(ratios[i]),
                              high=high, low=low, ts=float(ts), source="minute_cache_published_proxy",
                              bar_open=float(series["open"][i]), bar_volume=float(series["volume"][i]))
+                if day_open > 0.0:
+                    quote.update(
+                        open=day_open,
+                        open_low_verified=False,
+                        open_low_proxy=True,
+                        open_source="minute_cache_first_bar_proxy",
+                        vwap_source="minute_tp_vwap_proxy",
+                    )
+                else:
+                    quote.update(
+                        open_low_verified=False,
+                        open_low_proxy=False,
+                    )
                 from ats.fusion.local_turnover import advance
                 local = advance(local, quote, float(ts))
                 strength = build_structure_strength(quote, daily, ref)
+                ol_first_ts, ol_last_ts, ol_streak, ol_confirmed = advance_open_low_streak(
+                    ol_first_ts, ol_last_ts, ol_streak, float(ts),
+                    bool(strength.get("open_low_vwap_frame")),
+                )
+                strength["open_low_vwap_confirmed"] = bool(ol_confirmed)
                 strength["local_turnover"] = {k: v for k, v in local.items() if k != "points"}
                 diagnostics["bars"] += 1
+                bt_lt = time.localtime(float(bar_times[i]))
+                bt_hm = bt_lt.tm_hour * 60 + bt_lt.tm_min
+                is_session_close = bool(
+                    i == last_valid_idx
+                    and bt_hm >= 897
+                    and float(ts) <= asof_ts
+                    and (trade_day < day or asof_hm >= 900)
+                )
                 # 从首次真实结构证据开始记录；失效后的轨迹也保留。
-                if strength["qualified"] or code in history:
+                if strength["qualified"] or strength.get("open_low_vwap_confirmed") or code in history:
                     record_strength(history, code, trade_day, float(ts), px, strength,
-                                    "minute_cache_published_proxy")
+                                    "minute_cache_published_proxy", is_session_close=is_session_close)
         if root:
             from ats.fusion.history_events import HistoricalEvents
             events = HistoricalEvents(root, trade_day)
