@@ -3011,23 +3011,34 @@ class SBCChartCanvas(QWidget):
         finally:
             painter.end()
 
+    def _resolve_host_dialog(self, method_name: str):
+        """沿父级链解析具备指定联动方法的宿主对话框，兼容 QSplitter 等中间容器托管"""
+        for attr in ("parent_dialog", "dialog"):
+            candidate = getattr(self, attr, None)
+            if candidate is not None and hasattr(candidate, method_name):
+                return candidate
+        curr = self.parent()
+        while curr is not None:
+            if hasattr(curr, method_name):
+                return curr
+            curr = curr.parent() if hasattr(curr, "parent") else None
+        win = self.window() if hasattr(self, "window") else None
+        if win is not None and hasattr(win, method_name):
+            return win
+        return None
+
     def _on_auction_close_btn_clicked(self):
         """响应点击集合竞价左侧的小关闭按钮 (支持 Alt+点击 联动关闭所有窗口竞价图)"""
         is_alt = is_alt_modifier_active()
         if is_alt:
-            dlg = getattr(self, 'parent_dialog', None) or getattr(self, 'dialog', None) or self.parent()
-            if dlg and hasattr(dlg, 'set_all_sbc_auction_visible'):
+            dlg = self._resolve_host_dialog("set_all_sbc_auction_visible")
+            if dlg is not None:
                 dlg.set_all_sbc_auction_visible(False)
-            else:
-                self.show_auction_chart = False
-                if getattr(self, 'btn_close_auction', None):
-                    self.btn_close_auction.hide()
-                self.update()
-        else:
-            self.show_auction_chart = False
-            if getattr(self, 'btn_close_auction', None):
-                self.btn_close_auction.hide()
-            self.update()
+                return
+        self.show_auction_chart = False
+        if getattr(self, 'btn_close_auction', None):
+            self.btn_close_auction.hide()
+        self.update()
 
     def _draw_auction_overlay(self, painter, left, top, width):
         if not getattr(self, "show_auction_chart", True):
@@ -6746,6 +6757,7 @@ class SBCIntradayChartDialog(QWidget):
 
         # 2.1 SBC 走势图画布
         self.canvas = SBCChartCanvas(self)
+        self.canvas.parent_dialog = self
         self.canvas.code = self.code
         self.canvas.channel_overlay_enabled = self._channel_overlay_enabled
         self.canvas.show_info_hud = self.show_info_hud

@@ -3836,6 +3836,7 @@ class IntradayEmotionTracker:
                 _sample_r_day_num = int((_sample_r_ts + 28800) // 86400)
                 _sample_is_morning = "09:30" <= _sample_t_str <= "11:35"
                 _sample_is_early = "09:30" <= _sample_t_str <= "10:15"
+                alert_keys_by_code = None
 
                 for i, tup in enumerate(df.itertuples(index=False, name=None)):
                     row.tup = tup
@@ -3856,7 +3857,17 @@ class IntradayEmotionTracker:
                         if code_str in self._sbc_signals_registry: del self._sbc_signals_registry[code_str]
                         if code_str in self._signal_start_price: del self._signal_start_price[code_str]
                         if self._sbc_alert_set and code_str in self._sbc_alert_codes:
-                            self._sbc_alert_set = {k for k in self._sbc_alert_set if not k.startswith(f"{code_str}_")}
+                            if '_' in code_str:
+                                # Preserve the legacy prefix rule for unusual non-stock codes.
+                                self._sbc_alert_set = {k for k in self._sbc_alert_set if not k.startswith(f"{code_str}_")}
+                            else:
+                                if alert_keys_by_code is None:
+                                    alert_keys_by_code = {}
+                                    for key in self._sbc_alert_set:
+                                        key_code, sep, _ = key.partition('_')
+                                        if sep:
+                                            alert_keys_by_code.setdefault(key_code, []).append(key)
+                                self._sbc_alert_set.difference_update(alert_keys_by_code.pop(code_str, ()))
                             self._sbc_alert_codes.discard(code_str)
 
                     anchors = baseline_tracker.get_anchor(code_str)

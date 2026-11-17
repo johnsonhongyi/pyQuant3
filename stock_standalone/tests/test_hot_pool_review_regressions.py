@@ -1,5 +1,7 @@
 """热榜复审回归：隔离真实通知、交易入口和持久化数据。"""
 import json
+import math
+import gzip
 import sys
 import types
 from unittest.mock import Mock
@@ -134,6 +136,39 @@ def test_snapshot_detaches_nested_alerts(state):
     data = state.to_dict()
     state.alerts_log[0]["nested"]["v"] = 2
     assert data["alerts_log"][0]["nested"]["v"] == 1
+
+
+def test_snapshot_nonfinite_values_survive_async_save_and_recovery(state, tmp_path):
+    state.current_trade_date = DAY
+    state.last_valid_ts = TS
+    candidate(state)
+    state.seats["000001"] = hp.StockSeatState(
+        "000001", DAY, evidence={"freshness": "same_day", "invalid": [float("nan"), float("inf"), -float("inf"), 2.5]})
+    state.observation_history = {"000001": [{"trade_date": DAY, "strength": {"value": float("nan")}}]}
+    hp.save_hot_pool_state_async(state, str(tmp_path))
+    assert hp.flush_hot_pool_saves(timeout=30)
+    assert state._snapshot_metrics["nonfinite_count"] == 4
+    manifest = json.loads((tmp_path / f"hot_pool_{DAY}.json").read_text(encoding="utf-8"))
+    for name in ("checkpoint", "ui"):
+        with gzip.open(tmp_path / manifest[name], "rt", encoding="utf-8") as stream:
+            raw = json.load(stream, parse_constant=lambda value: pytest.fail(f"invalid JSON float: {value}"))
+        assert raw["seats"]["000001"]["evidence"]["invalid"] == [None, None, None, 2.5]
+    for restored in (hp.load_hot_pool_state(DAY, str(tmp_path)),
+                     hp.load_hot_pool_state(DAY, str(tmp_path)),
+                     hp.load_hot_pool_ui_state(DAY, str(tmp_path))):
+        values = restored.seats["000001"].evidence["invalid"]
+        assert math.isnan(values[0]) and values[1:] == [float("inf"), -float("inf"), 2.5]
+        assert math.isnan(restored.observation_history["000001"][0]["strength"]["value"])
+    assert math.isnan(state.seats["000001"].evidence["invalid"][0])
+
+
+def test_snapshot_rejects_invalid_commit_timestamp(state, tmp_path):
+    state.current_trade_date = DAY
+    state.last_valid_ts = TS
+    assert hp.save_hot_pool_state(state, str(tmp_path))
+    state.last_valid_ts = float("nan")
+    assert not hp.save_hot_pool_state(state, str(tmp_path))
+    assert hp.load_hot_pool_state(DAY, str(tmp_path)).last_valid_ts == TS
 
 
 @pytest.mark.parametrize("kwargs", [{"log_dir": "G:/fusion_shadow"}, {"ramdisk_dir": "G:/fusion_shadow"}])

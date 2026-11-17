@@ -2371,6 +2371,9 @@ def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None):
     else:
         result = client.request(frozen, codec, target_dir, is_test)
     state._snapshot_metrics.update(result)
+    if result.get("success") and result.get("nonfinite_count"):
+        logger.warning("[HotPool] 快照包含 %s 个非有限数值，已保留为无效值；字段示例: %s",
+                       result["nonfinite_count"], result.get("nonfinite_paths"))
     if result.get("success") and not (force_rewrite and result.get("unchanged")):
         sig = _capture_committed_manifest_sig(target_dir, day, content_digest, result.get("revision"))
         with _IO_CACHE_LOCK:
@@ -2609,7 +2612,8 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
             return cached[2].create_ui_snapshot()
         if cached is not None:
             raw = cached[1]
-            data = json.loads(raw)
+            from ats.snapshot_codec import restore_nonfinite
+            data = restore_nonfinite(json.loads(raw))
         else:
             with open(p, "rb") as f:
                 raw = f.read()

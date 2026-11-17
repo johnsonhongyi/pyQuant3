@@ -508,3 +508,130 @@ def test_pyinstaller_fork_restores_dpi_before_dispatch(monkeypatch):
         exec(compile(ast.Module(body=prefix, type_ignores=[]), 'instock_MonitorTK.py', 'exec'),
              {'__name__': '__main__'})
     assert calls == ['dpi', 'spawn']
+
+
+def test_emotion_daily_reset_preserves_other_codes_and_avoids_full_set_scans():
+    from typing import Optional
+
+    class CountedAlerts(set):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    tracker = SimpleNamespace()
+    init = method('realtime_data_service.py', 'IntradayEmotionTracker', '__init__', deque=deque)
+    init(tracker)
+    old_alerts = CountedAlerts({'000999_20261116_10_BUY_普通', '009999_20261116_10_BUY_普通'})
+    tracker._sbc_alert_set = old_alerts
+    tracker._sbc_alert_codes = {'000999', '009999'}
+    df = pd.DataFrame({'code': [f'{i:06d}' for i in range(1000)],
+                       'trade': 10., 'volume': 1., 'vol': 100., 'percent': 0.,
+                       'time': '2026-11-17 09:30:00'})
+    baseline = SimpleNamespace(get_all_baselines=lambda: {}, get_all_baseline_details=lambda: {},
+                               get_anchor=lambda _code: None)
+    log = Mock()
+    update = method('realtime_data_service.py', 'IntradayEmotionTracker', 'update_batch',
+                    Optional=Optional, DailyEmotionBaseline=object,
+                    datetime=datetime.datetime, logger=log)
+    update(tracker, df, baseline)
+    log.error.assert_not_called()
+    assert tracker._sbc_alert_set == {'009999_20261116_10_BUY_普通'}
+    assert tracker._sbc_alert_codes == {'009999'}
+    assert old_alerts.iterations == 1
+    assert len(tracker.scores) == 1000
+    clear = method('realtime_data_service.py', 'IntradayEmotionTracker', 'clear')
+    clear(tracker)
+    assert not tracker._sbc_alert_set and not tracker._sbc_alert_codes
+
+
+def test_emotion_daily_reset_uses_index_and_preserves_other_alerts():
+    from typing import Optional
+
+    class CountedAlerts(set):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.iterations = 0
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    tracker = SimpleNamespace()
+    method('realtime_data_service.py', 'IntradayEmotionTracker', '__init__', deque=deque)(tracker)
+    keys = {f'{i:06d}_20261116_10_{action}_普通' for i in range(1000) for action in ('BUY', 'SELL')}
+    keep = '009999_20261116_10_BUY_普通'
+    original = CountedAlerts(keys | {keep})
+    tracker._sbc_alert_set = original
+    tracker._sbc_alert_codes = {f'{i:06d}' for i in range(1000)} | {'009999'}
+    frame = pd.DataFrame({'code': [f'{i:06d}' for i in range(1000)], 'trade': 10.,
+                          'volume': 1., 'vol': 100., 'percent': 0., 'time': '2026-11-17 09:30:00'})
+    baseline = SimpleNamespace(get_all_baselines=lambda: {}, get_all_baseline_details=lambda: {},
+                               get_anchor=lambda _code: None)
+    logger = Mock()
+    update = method('realtime_data_service.py', 'IntradayEmotionTracker', 'update_batch',
+                    Optional=Optional, DailyEmotionBaseline=object, datetime=datetime.datetime, logger=logger)
+    update(tracker, frame, baseline)
+    logger.error.assert_not_called()
+    assert tracker._sbc_alert_set == {keep}
+    assert tracker._sbc_alert_codes == {'009999'}
+    assert original.iterations == 1
+
+
+def test_emotion_daily_reset_preserves_prefix_semantics_for_codes_with_underscores():
+    from typing import Optional
+    tracker = SimpleNamespace()
+    method('realtime_data_service.py', 'IntradayEmotionTracker', '__init__', deque=deque)(tracker)
+    tracker._sbc_alert_set = {'0a_b12_20261116_10_BUY_普通', '000002_20261116_10_SELL_高'}
+    tracker._sbc_alert_codes = {'0a_b12', '000002'}
+    frame = pd.DataFrame({'code': ['0a_b12'], 'trade': [10.], 'volume': [1.],
+                          'vol': [100.], 'percent': [0.], 'time': ['2026-11-17 09:30:00']})
+    baseline = SimpleNamespace(get_all_baselines=lambda: {}, get_all_baseline_details=lambda: {},
+                               get_anchor=lambda _code: None)
+    logger = Mock()
+    update = method('realtime_data_service.py', 'IntradayEmotionTracker', 'update_batch',
+                    Optional=Optional, DailyEmotionBaseline=object, datetime=datetime.datetime, logger=logger)
+    update(tracker, frame, baseline)
+    logger.error.assert_not_called()
+    assert tracker._sbc_alert_set == {'000002_20261116_10_SELL_高'}
+    assert tracker._sbc_alert_codes == {'000002'}
+
+
+def test_emotion_alert_dedupe_tracks_signals_and_next_day_reset(monkeypatch):
+    import sys
+    import types
+    from typing import Optional
+    published = []
+    signal_module = types.ModuleType('signal_bus')
+    signal_module.SignalBus = type('FakeSignalBus', (), {
+        'EVENT_PATTERN': 'pattern', 'publish': lambda self, **kw: published.append(kw)})
+    hub_module = types.ModuleType('signal_grading_hub')
+    hub_module.get_signal_grading_hub = lambda: SimpleNamespace(_simulation_mode=True)
+    monkeypatch.setitem(sys.modules, 'signal_bus', signal_module)
+    monkeypatch.setitem(sys.modules, 'signal_grading_hub', hub_module)
+    tracker = SimpleNamespace()
+    method('realtime_data_service.py', 'IntradayEmotionTracker', '__init__', deque=deque)(tracker)
+    anchors = {'last_close': 10., 'last_low': 9., 'ma60': 9., 'hmax60': 10.2}
+    state = {'enabled': True}
+    baseline = SimpleNamespace(get_all_baselines=lambda: {}, get_all_baseline_details=lambda: {},
+        get_anchor=lambda _code: anchors if state['enabled'] else None, get_sector_of_code=lambda _code: '')
+    log = Mock()
+    update = method('realtime_data_service.py', 'IntradayEmotionTracker', 'update_batch',
+                    Optional=Optional, DailyEmotionBaseline=object, datetime=datetime.datetime, logger=log)
+    def frame(price, at):
+        return pd.DataFrame({'code': ['000001'], 'trade': [price], 'volume': [3.], 'vol': [1000.],
+                             'percent': [10. if price > 10 else -10.], 'avg_price': [10.],
+                             'open': [10.], 'high': [11.], 'low': [8.], 'ma60': [9.], 'time': [at]})
+    buy = frame(11., '2026-11-16 10:00:00')
+    update(tracker, buy, baseline)
+    update(tracker, buy, baseline)
+    assert len(published) == 1
+    update(tracker, frame(8., '2026-11-16 11:00:00'), baseline)
+    assert len(published) == 2
+    assert len(tracker._sbc_alert_set) == 2
+    state['enabled'] = False
+    update(tracker, frame(10., '2026-11-17 10:00:00'), baseline)
+    log.error.assert_not_called()
+    assert not tracker._sbc_alert_set and not tracker._sbc_alert_codes

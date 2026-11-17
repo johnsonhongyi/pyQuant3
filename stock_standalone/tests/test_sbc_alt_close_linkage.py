@@ -71,6 +71,15 @@ def test_auction_chart_close_single_and_alt_linkage(qapp, monkeypatch):
     dlg1.canvas._on_auction_close_btn_clicked()
     assert dlg1.canvas.show_auction_chart is False
     assert dlg2.canvas.show_auction_chart is False
+
+    # 4. 模拟 QSplitter 容器托管且未设置 parent_dialog 时，通过 btn_close_auction.click() 仍能沿父链联动关闭
+    dlg1.canvas.show_auction_chart = True
+    dlg2.canvas.show_auction_chart = True
+    if hasattr(dlg1.canvas, "parent_dialog"):
+        delattr(dlg1.canvas, "parent_dialog")
+    dlg1.canvas.btn_close_auction.click()
+    assert dlg1.canvas.show_auction_chart is False
+    assert dlg2.canvas.show_auction_chart is False
     
     dlg1.close()
     dlg2.close()

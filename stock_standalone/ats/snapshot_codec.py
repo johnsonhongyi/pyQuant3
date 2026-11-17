@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import marshal
+import math
 import os
 import pickle
 import struct
@@ -97,6 +98,49 @@ def ui_projection(data):
         for code, rows in data.get("observation_history", {}).items()}
     view["frame_diagnostics"] = dict(data.get("frame_diagnostics") or {}, history_projection="display_summary")
     return view
+
+
+_NONFINITE_KEY = "_snapshot_nonfinite_values"
+
+
+def _encode_nonfinite(data):
+    """Represent invalid floats as null with paths for lossless recovery."""
+    paths = []
+
+    def visit(value, path):
+        if isinstance(value, float) and not math.isfinite(value):
+            paths.append([path, "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")])
+            return None
+        if isinstance(value, dict):
+            return {key: visit(item, path + [key if isinstance(key, str) else
+                                            json.dumps(key, allow_nan=False)])
+                    for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [visit(item, path + [index]) for index, item in enumerate(value)]
+        return value
+
+    if _NONFINITE_KEY in data:
+        raise ValueError("reserved snapshot field already present")
+    result = visit(data, [])
+    if not paths:
+        raise ValueError("JSON encoding failed without a nonfinite value")
+    result[_NONFINITE_KEY] = paths
+    return result, paths
+
+
+def restore_nonfinite(data):
+    """Restore the original invalid values without turning them into valid prices."""
+    paths = data.pop(_NONFINITE_KEY, [])
+    for path, kind in paths:
+        if not path or kind not in ("nan", "inf", "-inf"):
+            raise ValueError("invalid nonfinite snapshot metadata")
+        target = data
+        for part in path[:-1]:
+            target = target[part]
+        if target[path[-1]] is not None:
+            raise ValueError("invalid nonfinite snapshot value")
+        target[path[-1]] = float(kind)
+    return data
 
 
 def _json_blocks(data):
@@ -194,6 +238,8 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
     day = data.get("current_trade_date")
     if not day or len(day) != 10 or any(c not in "0123456789-" for c in day):
         raise ValueError("invalid checkpoint date")
+    if not isinstance(data.get("last_valid_ts"), (int, float)) or not math.isfinite(data["last_valid_ts"]):
+        raise ValueError("invalid checkpoint last_valid_ts")
     os.makedirs(directory, exist_ok=True)
     revision = uuid.uuid4().hex
     data = dict(data, environment="test" if is_test else "production", schema_version=3,
@@ -218,8 +264,28 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
             )
     checkpoint_temp = ui_temp = manifest_temp = None
     try:
-        checkpoint_temp, full_bytes, cp_digest = _gzip_temp(data, directory)
-        ui_temp, ui_bytes, ui_digest = _gzip_temp(ui_projection(data), directory)
+        try:
+            checkpoint_temp, full_bytes, cp_digest = _gzip_temp(data, directory)
+            ui_temp, ui_bytes, ui_digest = _gzip_temp(ui_projection(data), directory)
+            nonfinite_count = 0
+            nonfinite_paths = []
+        except ValueError as exc:
+            if str(exc) != "Out of range float values are not JSON compliant":
+                raise
+            if checkpoint_temp:
+                os.unlink(checkpoint_temp)
+                checkpoint_temp = None
+            cleaned, nonfinite_paths = _encode_nonfinite(data)
+            nonfinite_count = len(nonfinite_paths)
+            checkpoint_temp, full_bytes, cp_digest = _gzip_temp(cleaned, directory)
+            ui_data = ui_projection(data)
+            try:
+                ui_temp, ui_bytes, ui_digest = _gzip_temp(ui_data, directory)
+            except ValueError as ui_exc:
+                if str(ui_exc) != "Out of range float values are not JSON compliant":
+                    raise
+                ui_data, _ = _encode_nonfinite(ui_data)
+                ui_temp, ui_bytes, ui_digest = _gzip_temp(ui_data, directory)
         # Encoding/fsync of large objects happens before cross-process exclusion.
         with directory_write_lock(directory):
             previous = {}
@@ -264,7 +330,9 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
                 os.fsync(stream.fileno())
             replace_with_retry(manifest_temp, manifest_path)
             manifest_temp = None
-        return dict(success=True, full_json_bytes=full_bytes, ui_json_bytes=ui_bytes,
+        return dict(success=True, nonfinite_count=nonfinite_count,
+                    nonfinite_paths=[path for path, _ in nonfinite_paths[:3]],
+                    full_json_bytes=full_bytes, ui_json_bytes=ui_bytes,
                     checkpoint_bytes=cp_size,
                     ui_bytes=ui_size, revision=revision,
                     error_category="none", pipe_synced=True)
@@ -287,7 +355,7 @@ def read_snapshot(raw_manifest, directory, ui_only, return_data=False):
     data = json.loads(raw)
     if any(data.get(key) != manifest.get(key) for key in ("snapshot_revision", "current_trade_date", "last_valid_ts", "environment")):
         raise SnapshotBusy("checkpoint generation changed during read")
-    return (raw, data) if return_data else raw
+    return (raw, restore_nonfinite(data)) if return_data else raw
 
 
 def _read_exact(stream, count):
