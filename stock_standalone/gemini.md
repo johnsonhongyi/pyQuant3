@@ -7,6 +7,15 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-17 16:30 【开盘即最低价(Open≈Low)+单日VWAP主升结构与多日梯度热榜优先观察及信号播报实施方案(V2复审修订)】(`docs/tasks/2026-11-17_1630_开盘即最低价与单日VWAP主升热榜优先观察实施方案.md`)
+- [x] **【V2 复审修订方案已落盘，业务代码尚未实施】**：
+  - **Step 1 (可核验观察证据)**：原始开低高价、同日有效时间戳及真实 VWAP 来源先核验；A 股有效报价按分位整数判断开低相差 0～1 分，连续两帧须满足最短与最长间隔。
+  - **Step 2 (梯度热榜观察)**：只新增证据、标签及默认优先级视图的同级同市值前移；不修改结构分、席位分、`watch_score`、容量竞争或龙头更替。
+  - **Step 3 (多日轨迹)**：分别记录盘中曾确认、最新有效报价状态与有收盘证据的日终状态；分钟缓存回放补齐可核验日开盘价，缺收盘证据显示未知。
+  - **Step 4 (通知合并)**：最终席位确定后合并同帧入席/晋级理由；通知未投递不占用新形态已播报键，跨来源语音去重延后评估。
+  - **Step 5 (TK 一分钱证据对齐与 Fusion 离线复算门禁)**：冻结 `data_utils.py` 日线矩阵评分与 `gem_score` 门槛；Fusion 定档 `adj_rar` 调整须先通过离线回放与 L1 消融复算验证。
+- [ ] **【Phase 1 代码实施与 10 项隔离沙箱测试；Phase 2 席位/融合分数改动须另经离线复算】**。
+
 ## 2026-11-16 16:20 【TK生产性能审计四轮收敛与Batch 1a/1b/1c/2/3全链路优化落地】(`docs/tasks/2026-11-16_1620_TK生产性能审计四轮收敛与分批落地.md`, `instock_MonitorTK.py`, `JSONData/tdx_hdf5_api.py`, `stock_live_strategy.py`, `tests/test_tk_perf_batches_1_2.py`)
 - [x] **【按更新后的 Manager-Worker（Argon + Hydrogen）协同规范完成四轮审核收敛项全量落地】**：
   - **Batch 1a (`send_df` 副本与跨日摘要去重)**：修复 `instock_MonitorTK.py:10591` 先 `.copy()` 后比较别名的缺陷（预先保存 `same_bus_track = (df_bus_all_res is df_bus_all)`），日线模式下消除冗余的第二份全表拷贝与重复 `attach_multiday_twap_to_df`；令日线只读差分基线 `self.df_daily_prev = self.df_ui_prev` 共享副本；跨日同版本同引用时安全复用 `rollover_preview` 二进制摘要；
