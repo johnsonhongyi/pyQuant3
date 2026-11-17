@@ -341,3 +341,97 @@ def test_consume_hot_pool_alerts_preserves_fresh_keys_when_disabled(qapp, monkey
     assert notified[0]["code"] == "002748"
 
     dlg.close()
+
+
+def test_desktop_header_sort_pages_and_mouse_navigation(qapp, monkeypatch):
+    """真实 Qt 窗口：表头排序覆盖全结果，鼠标翻页、跳页、首页和筛选联动。"""
+    import time
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QAbstractItemView
+    from ats.fusion.hot_pool import HotPoolState, StockSeatState
+    from ats.ui import fusion_ladder_dialog as ui
+
+    monkeypatch.setattr(ui, "load_config_node", lambda key, default=None: {
+        "limit": 2, "seat": 1, "quality": "all", "equity_only": True,
+        "exclude_chasing": False,
+    } if key == "fusion_hot_pool_filters" else default)
+    monkeypatch.setattr(ui, "save_config_node_async", lambda *args: None)
+    monkeypatch.setattr(FusionLadderDialog, "_refresh_replay_days", lambda self: None)
+    monkeypatch.setattr(FusionLadderDialog, "_startup_init_scan", lambda self: None)
+    monkeypatch.setattr(FusionLadderDialog, "refresh_live", lambda self: None)
+    dlg = FusionLadderDialog()
+    monkeypatch.setattr(dlg, "_start_hot_pool_poll", lambda *args: None)
+    monkeypatch.setattr(dlg, "_consume_hot_pool_alerts", lambda *args: None)
+    now = time.time()
+    day = dlg.cmb_day.currentText().strip()
+    state = HotPoolState()
+    state.current_trade_date = day
+    state.last_valid_ts = now
+    for number, score in enumerate((30, 10, 50, 20, 40), 1):
+        st = StockSeatState(code=f"{number:06d}", trade_date=day, seat="CORE_LEADER")
+        st.price = 10 + number
+        st.last_valid_ts = now
+        st.watch_score = score
+        st.evidence = {"last_quote_ts": now, "freshness": "same_day"}
+        state.seats[st.code] = st
+    dlg._hot_pool_loaded_snapshot = (day, dlg.log_dir, state, False)
+    dlg.resize(1450, 850)
+    dlg.show()
+    dlg.tabs.setCurrentIndex(1)
+    qapp.processEvents()
+    dlg.refresh_hot_pool()
+    qapp.processEvents()
+    table = dlg.tbl_hot_pool
+    next_btn, page, home = dlg._hp_pager
+    assert all(w.isVisible() and w.width() > 0 for w in (next_btn, page, home))
+    assert next_btn.geometry().right() < page.geometry().left()
+    assert page.geometry().right() < home.geometry().left()
+    assert page.count() == 3
+    header = table.horizontalHeader()
+    table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+    table.horizontalScrollBar().setValue(max(0, header.sectionPosition(5) + header.sectionSize(5) - header.viewport().width()))
+    x = header.sectionViewportPosition(5) + header.sectionSize(5) // 2
+    assert 0 <= x < header.viewport().width()
+    QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(x, header.height() // 2))
+    qapp.processEvents()
+    codes = lambda: [table.item(i, 1).text() for i in range(table.rowCount())]
+    assert codes() == ["000002", "000004"]
+    QTest.mouseClick(next_btn, Qt.MouseButton.LeftButton)
+    assert codes() == ["000001", "000005"]
+    # Windows 原生下拉弹窗不一定接受 QTest 注入，选择项直接触发相同信号。
+    page.setCurrentIndex(2)
+    qapp.processEvents()
+    assert codes() == ["000003"]
+    QTest.mouseClick(home, Qt.MouseButton.LeftButton)
+    assert codes() == ["000002", "000004"]
+    QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(x, header.height() // 2))
+    assert codes() == ["000003", "000005"]
+    QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(x, header.height() // 2))
+    assert codes() == ["000002", "000004"]
+    sort_box = dlg._hp_filter_widgets["sort"]
+    sort_box.activated.emit(sort_box.currentIndex())
+    assert dlg._hp_header_sort is None and codes() == ["000003", "000005"]
+    table.horizontalScrollBar().setValue(0)
+    code_x = header.sectionViewportPosition(1) + header.sectionSize(1) // 2
+    QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(code_x, header.height() // 2))
+    assert codes() == ["000001", "000002"]
+    QTest.mouseClick(next_btn, Qt.MouseButton.LeftButton)
+    assert codes() == ["000003", "000004"]
+    QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(code_x, header.height() // 2))
+    assert codes() == ["000005", "000004"]
+    QTest.mouseClick(next_btn, Qt.MouseButton.LeftButton)
+    assert dlg._hp_page == 1
+    dlg.ed_search.setText("00000")
+    assert dlg._hp_page == 0 and page.count() == 3
+    dlg.ed_search.clear()
+    dlg.resize(960, 700)
+    qapp.processEvents()
+    assert all(w.isVisible() and w.width() > 0 for w in (next_btn, page, home))
+    pager_rect = home.parentWidget().rect()
+    assert all(pager_rect.contains(w.geometry()) for w in (next_btn, page, home))
+    dlg._hp_filter_widgets["query"].setText("000001")
+    dlg._flush_hot_pool_options()
+    assert dlg._hp_page == 0 and page.count() == 1 and codes() == ["000001"]
+    dlg._hp_options_timer.stop()
+    dlg.close()

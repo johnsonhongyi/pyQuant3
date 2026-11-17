@@ -636,3 +636,305 @@ def test_market_route_summary_names_confirmed_sector_and_fresh_leader():
 
     stale_text, _ = market_route_overview(state, now+61, {leader.code:"测试龙头"})
     assert "已过期" in stale_text and "测试板块" in stale_text
+
+
+def test_dropdown_facet_counts_and_quick_signal_multiselect():
+    from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout, QComboBox
+    from ats.fusion.hot_pool import HotPoolState, StockSeatState
+    from ats.ui.hot_pool_controls import evaluate_projection, install, update_facet_counts
+
+    app = QApplication.instance() or QApplication([])
+    now = STAMP
+    day = "2026-11-09"
+    state = HotPoolState()
+    state.current_trade_date = day
+    state.last_valid_ts = now
+
+    s1 = StockSeatState(code="000001", trade_date=day, seat="CORE_LEADER")
+    s1.price, s1.last_valid_ts, s1.watch_score = 10.5, now, 92.0
+    s1.primary_sector = "industry:半导体"
+    s1.is_above_10v, s1.ref_10v = True, 10.1
+    s1.evidence = dict(
+        last_quote_ts=now, freshness="same_day",
+        structure_strength=dict(stage="BREAKOUT", qualified=True, score=92.0, vwap_extension_penalty=0.0,
+                                open_low_vwap_confirmed=True),
+        local_turnover=dict(last_ts=now, continuous_positive=True, expanding=True, direction_volume=100),
+        daily_open_low=dict(status="ok", trade_date=day, total_k=5, window=5, bullish_days=2, prev1_bullish=True),
+        selection_evidence=dict(status="valid", funds_status="valid", sustained_inflow=True, source_ts=now),
+    )
+
+    s2 = StockSeatState(code="000002", trade_date=day, seat="TREND_WATCH")
+    s2.price, s2.last_valid_ts, s2.watch_score = 12.0, now, 80.0
+    s2.primary_sector = "industry:软件"
+    s2.is_above_10v, s2.ref_10v = False, 12.5
+    s2.evidence = dict(
+        last_quote_ts=now, freshness="same_day",
+        structure_strength=dict(stage="RECLAIM", qualified=True, score=80.0, vwap_extension_penalty=0.0,
+                                open_low_vwap_confirmed=False),
+        local_turnover=dict(last_ts=now, continuous_positive=False, expanding=False),
+        daily_open_low=dict(status="ok", trade_date=day, total_k=5, window=5, bullish_days=1, prev1_bullish=True),
+        selection_evidence=dict(status="unknown"),
+    )
+
+    s3 = StockSeatState(code="000003", trade_date=day, seat="EVICTED")
+    s3.price, s3.last_valid_ts, s3.watch_score = 8.0, now - 3600, 65.0
+    s3.primary_sector = "industry:半导体"
+    s3.evidence = dict(last_quote_ts=now - 3600, freshness="stale")
+    state.observation_history["000003"] = [{
+        "trade_date": day, "last_ts": now - 3600, "last_price": 8.0, "score": 65.0,
+        "stage": "TREND_HOLD", "open_low_intraday_confirmed": True,
+        "open_low_by_quality": {"verified:v2:live": {"confirmed": True, "close_held": True}},
+        "strength": {"stage": "TREND_HOLD", "score": 65.0, "ref_10v": 7.8,
+                     "local_turnover": {"last_ts": now - 3600, "continuous_positive": True}},
+    }]
+
+    state.seats = {"000001": s1, "000002": s2, "000003": s3}
+
+    owner = QWidget()
+    owner._hp_names = {"000001": "平安银行", "000002": "万科A", "000003": "国农科技"}
+    owner.cb_hp_seat = QComboBox()
+    owner.cb_hp_seat.addItems([
+        "全部在池 (核心+趋势+底部+候补跟踪)",
+        "全部席位 (含淘汰)",
+        "👑 核心领涨席",
+        "📈 10V 趋势观察席",
+        "🌱 底部潜伏观察席",
+        "🔎 候补持续跟踪",
+        "📉 降级/淘汰记录席",
+    ])
+    owner.cb_hp_pulse = QComboBox()
+    owner.cb_hp_pulse.addItem("全部板块脉冲", None)
+    owner.refresh_hot_pool = Mock()
+    saved_calls = []
+    install(owner, QVBoxLayout(owner), lambda *_: {"seat": 1, "limit": 0}, lambda k, v: saved_calls.append(dict(v)))
+
+    rows, total, facets = evaluate_projection(owner, state, now, False)
+    update_facet_counts(owner, facets)
+    assert total == 3
+    assert facets["seat_counts"] == [2, 3, 1, 1, 0, 0, 1]
+    assert facets["quality_counts"] == {"repair": 2, "fresh": 2, "preferred": 1, "history": 1, "all": 3}
+    assert facets["pulse_counts"]["industry:半导体"] == 2
+    assert facets["quick_counts"]["turnover_confirm"] == 1
+    assert facets["quick_counts"]["open_low"] == 2
+    assert facets["quick_counts"]["daily_open_low"] == 2
+    assert facets["quick_counts"]["real_flow"] == 1
+    assert "(2)" in owner.cb_hp_seat.itemText(0)
+    assert "(1)" in owner.cb_hp_seat.itemText(2)
+    assert owner._hp_filter_widgets["quality"].itemText(2) == "成交承接优选 (1)"
+    assert owner._hp_quick_buttons["turnover_confirm"].text() == "量价承接 1"
+
+    # 单选 real_flow -> 仅剩 000001
+    owner._hp_quick_buttons["real_flow"].click()
+    rows, total, _ = evaluate_projection(owner, state, now, False)
+    assert [st.code for st, _ in rows] == ["000001"] and total == 1
+
+    # 多选 daily_open_low -> 并集恢复到 000001 + 000002
+    owner._hp_quick_buttons["daily_open_low"].click()
+    rows, total, _ = evaluate_projection(owner, state, now, False)
+    assert [st.code for st, _ in rows] == ["000001", "000002"] and total == 2
+
+    # 再次点击相同按钮取消，全部取消后恢复全量 3 只
+    owner._hp_quick_buttons["real_flow"].click()
+    rows, total, _ = evaluate_projection(owner, state, now, False)
+    assert [st.code for st, _ in rows] == ["000001", "000002"] and total == 2
+    owner._hp_quick_buttons["daily_open_low"].click()
+    rows, total, _ = evaluate_projection(owner, state, now, False)
+    assert total == 3 and owner._hp_options["quick_signals"] == []
+
+    # 选定后点击清空筛选也全部恢复
+    owner._hp_quick_buttons["open_low"].click()
+    assert owner._hp_options["quick_signals"] == ["open_low"]
+    owner._reset_hot_pool_filters()
+    assert owner._hp_options["quick_signals"] == []
+    assert not any(btn.isChecked() for btn in owner._hp_quick_buttons.values())
+    owner._hp_options_timer.stop()
+    owner.close()
+
+
+def test_refresh_hot_pool_populates_pulse_seat_quality_and_quick_counts():
+    from PyQt6.QtWidgets import QApplication, QComboBox, QLabel, QTableWidget, QVBoxLayout, QWidget
+    from ats.fusion.hot_pool import HotPoolState, SectorPulse, StockSeatState
+    from ats.ui import fusion_ladder_dialog as ui
+    from ats.ui.hot_pool_controls import install
+
+    app = QApplication.instance() or QApplication([])
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    state = HotPoolState()
+    state.current_trade_date = day
+    state.last_valid_ts = now
+    key = "industry:测试板块"
+    state.sector_engine.pulses[key] = SectorPulse(
+        sector_key=key, sector_type="industry", sector_name="测试板块",
+        first_pulse_ts=now - 30, last_pulse_ts=now, total_member_count=10, valid_count=8,
+        active_count=4, coverage_ratio=0.8, sector_alpha_pct=1.2, state="SUSTAINED",
+        asof_ts=now, trade_date=day, freshness="same_day",
+    )
+    st = StockSeatState(code="000001", trade_date=day, seat="TREND_WATCH")
+    st.price, st.last_valid_ts, st.watch_score = 10.2, now, 85.0
+    st.primary_sector = key
+    st.evidence = dict(
+        last_quote_ts=now, freshness="same_day",
+        structure_strength=dict(stage="RECLAIM", qualified=True, score=85.0, vwap_extension_penalty=0.0),
+        local_turnover=dict(last_ts=now, continuous_positive=True, expanding=True, direction_volume=100),
+    )
+    day_cb = QComboBox()
+    day_cb.addItem(day)
+    owner = QWidget()
+    owner.cmb_day = day_cb
+    owner.cb_hp_seat = QComboBox()
+    owner.cb_hp_seat.addItems(["全部在池 (核心+趋势+底部+候补跟踪)", "全部席位 (含淘汰)"])
+    owner.cb_hp_pulse = QComboBox()
+    owner.cb_hp_pulse.addItem("全部板块脉冲", None)
+    owner.tbl_hot_pool = QTableWidget(0, 33)
+    owner.lbl_hp_stats = QLabel()
+    owner.lbl_status = QLabel()
+    owner.lbl_hp_overview = QLabel()
+    owner.log_dir = "isolated"
+    owner._hot_pool_loaded_snapshot = (day, "isolated", state, False)
+    owner._start_hot_pool_poll = Mock()
+    owner._consume_hot_pool_alerts = Mock()
+    owner.refresh_hot_pool = lambda: ui.FusionLadderDialog.refresh_hot_pool(owner)
+    install(owner, QVBoxLayout(owner), lambda *_: {"limit": 60, "pulse": key}, Mock())
+    ui.FusionLadderDialog.refresh_hot_pool(owner)
+    assert not getattr(owner, "_hp_pulse_initialized", False)
+    assert owner._hp_options["pulse"] == key
+    state.seats["000001"] = st
+    ui.FusionLadderDialog.refresh_hot_pool(owner)
+    assert owner.cb_hp_pulse.currentData() == key
+
+    assert "全部板块脉冲 (1)" == owner.cb_hp_pulse.itemText(0)
+    assert "测试板块 · 1只" in owner.cb_hp_pulse.itemText(1)
+    assert owner._hp_quick_buttons["turnover_confirm"].text() == "量价承接 1"
+    assert owner.cb_hp_seat.itemText(0).endswith("(1)")
+    assert owner._hp_filter_widgets["quality"].itemText(2) == "成交承接优选 (1)"
+
+    # 板块从已确认列表消失时，本帧表格、控件和保存值共同回到全部。
+    owner.cb_hp_pulse.setCurrentIndex(1)
+    owner._hp_options["pulse"] = key
+    state.sector_engine.pulses.clear()
+    ui.FusionLadderDialog.refresh_hot_pool(owner)
+    assert owner.cb_hp_pulse.currentData() is None
+    assert owner._hp_options["pulse"] is None
+    assert "筛选1/展示1" in owner.lbl_hp_stats.text()
+    assert owner.tbl_hot_pool.rowCount() == 1
+    owner._hp_options_timer.stop()
+    owner.close()
+
+
+def test_quick_signals_reject_intraday_stale_and_respect_actual_10v_price():
+    from datetime import datetime
+    from types import SimpleNamespace
+    from ats.ui.hot_pool_presenter import quick_signal_hits
+
+    now = datetime(2026, 11, 17, 10, 30).timestamp()
+    stock = SimpleNamespace(evidence={}, price=9.97, ref_10v=10.0, is_above_10v=True)
+    info = dict(now=now, fresh=False, local_current=False,
+                local={"continuous_positive": True, "last_ts": now - 3600},
+                strength={"open_low_vwap_confirmed": True}, evidence={})
+    hits = quick_signal_hits(stock, info)
+    assert not hits.intersection({"turnover_confirm", "open_low", "above_10v"})
+    info.update(fresh=True, local_current=True)
+    hits = quick_signal_hits(stock, info)
+    assert "turnover_confirm" in hits and "open_low" in hits
+    assert "above_10v" not in hits
+    stock.price = 10.0
+    assert "above_10v" in quick_signal_hits(stock, info)
+    info.update(now=datetime(2026, 11, 17, 16, 0).timestamp(), fresh=False, local_current=False)
+    assert "turnover_confirm" in quick_signal_hits(stock, info)
+    trusted = {"open_low_intraday_confirmed": True,
+               "open_low_by_quality": {"verified:v2:live": {"confirmed": True}}}
+    assert "open_low" in quick_signal_hits(stock, info, [trusted])
+    info.update(fresh=True, now=now, evidence={"status": "valid", "funds_status": "valid", "source_ts": now + 1})
+    assert "real_flow" not in quick_signal_hits(stock, info)
+    info["evidence"]["source_ts"] = now
+    assert "real_flow" in quick_signal_hits(stock, info)
+    info.update(fresh=False, observed_ts=now)
+    historical = {"last_ts": now - 60, "last_price": 11, "strength": {"ref_10v": 10}}
+    assert "above_10v" not in quick_signal_hits(stock, info, [historical])
+
+
+def test_empty_facets_clear_seat_counts_and_pager_controls():
+    from PyQt6.QtWidgets import QApplication, QWidget, QComboBox
+    from ats.ui.hot_pool_controls import update_facet_counts, install_pager, update_pager
+
+    app = QApplication.instance() or QApplication([])
+    owner = QWidget()
+    owner.cb_hp_seat = QComboBox()
+    owner.cb_hp_seat.addItem("全部席位")
+    update_facet_counts(owner, {"seat_counts": [3]})
+    update_facet_counts(owner, {})
+    assert owner.cb_hp_seat.itemText(0).endswith("(0)")
+    owner.refresh_hot_pool = Mock()
+    pager = install_pager(owner)
+    owner._hp_page_count = 3
+    update_pager(owner, 0, 3)
+    next_btn, page, home = owner._hp_pager
+    assert not home.isEnabled() and next_btn.isEnabled()
+    assert page.currentText() == "1 / 3"
+    next_btn.click()
+    assert owner._hp_page == 1 and owner.refresh_hot_pool.call_count == 1
+    update_pager(owner, 1, 3)
+    page.setCurrentIndex(2)
+    assert owner._hp_page == 2
+    update_pager(owner, 2, 3)
+    assert page.currentText() == "3 / 3"
+    assert not next_btn.isEnabled() and home.isEnabled()
+    home.click()
+    assert owner._hp_page == 0
+    pager.close()
+    owner.close()
+
+
+def test_projection_pages_and_unavailable_saved_pulse():
+    from PyQt6.QtWidgets import QApplication, QWidget, QComboBox
+    from ats.fusion.hot_pool import HotPoolState, StockSeatState
+    from ats.ui.hot_pool_controls import evaluate_projection
+
+    app = QApplication.instance() or QApplication([])
+    owner = QWidget()
+    owner.cb_hp_seat = QComboBox()
+    owner.cb_hp_seat.addItem("全部席位")
+    owner.cb_hp_pulse = QComboBox()
+    owner.cb_hp_pulse.addItem("全部板块脉冲", None)
+    owner._hp_options = {"limit": 2, "sort": "score", "quality": "all", "pulse": "missing"}
+    owner._hp_page = 0
+    state = HotPoolState()
+    state.current_trade_date = "2026-11-17"
+    for number in range(5):
+        stock = StockSeatState(code=f"{number + 1:06d}", trade_date=state.current_trade_date, seat="CORE_LEADER")
+        stock.last_valid_ts = STAMP
+        stock.watch_score = 100 - number
+        stock.evidence = {"last_quote_ts": STAMP, "freshness": "same_day"}
+        state.seats[stock.code] = stock
+    first, total, _ = evaluate_projection(owner, state, STAMP, False)
+    owner._hp_page = 1
+    second, _, _ = evaluate_projection(owner, state, STAMP, False)
+    owner._hp_page = 99
+    last, _, _ = evaluate_projection(owner, state, STAMP, False)
+    assert total == 5 and owner._hp_page_count == 3 and owner._hp_page == 2
+    assert [s.code for s, _ in first] == ["000001", "000002"]
+    assert [s.code for s, _ in second] == ["000003", "000004"]
+    assert [s.code for s, _ in last] == ["000005"]
+    owner.close()
+
+
+def test_cleared_quick_filter_can_be_saved_after_locate():
+    from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout, QComboBox
+    from ats.ui.hot_pool_controls import install
+
+    app = QApplication.instance() or QApplication([])
+    owner = QWidget()
+    owner.cb_hp_seat = QComboBox()
+    owner.cb_hp_seat.addItem("全部席位")
+    owner.cb_hp_pulse = QComboBox()
+    owner.cb_hp_pulse.addItem("全部板块脉冲", None)
+    owner.refresh_hot_pool = Mock()
+    saves = []
+    install(owner, QVBoxLayout(owner), lambda *_: {"quick_signals": ["open_low"]},
+            lambda key, value: saves.append(value))
+    assert owner._clear_quick_signals(refresh=False)
+    owner._save_hot_pool_options()
+    assert saves[-1]["quick_signals"] == []
+    owner._hp_options_timer.stop()
+    owner.close()

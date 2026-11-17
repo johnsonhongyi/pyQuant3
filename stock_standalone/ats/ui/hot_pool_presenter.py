@@ -7,6 +7,8 @@ import sys
 import unicodedata
 import time
 
+from ats.fusion.hot_pool_history import open_low_history_trusted as _open_low_history_trusted
+
 STAGES = {"NONE": "未形成结构", "BREAKOUT": "结构突破", "TREND_HOLD": "趋势承接",
           "TREND_RETEST": "趋势回测", "RECLAIM": "结构收复"}
 SOURCES = {"minute_cache_published_proxy": "历史分钟", "historical_gradient": "历史梯度",
@@ -484,9 +486,80 @@ def _rank_info(stock, history, now, replay):
     current_dd = finite(stock.max_drawdown_pct) if stock.last_valid_ts > 0 else None
     drawdown = max(v for v in (current_dd, recorded_dd) if v is not None) if any(v is not None for v in (current_dd,recorded_dd)) else None
     return dict(fresh=fresh, score=score, stage=stage, repaired=repaired, chasing=chasing,
-        preferred=preferred, open_low_confirmed=open_low_confirmed, priority=priority, label=label, last_price=observed_price,
-        observed_ts=observed_ts, drawdown=drawdown, evidence=evidence, local=local,
+        preferred=preferred, open_low_confirmed=open_low_confirmed, local_current=local_current,
+        priority=priority, label=label, last_price=observed_price,
+        observed_ts=observed_ts, drawdown=drawdown, evidence=evidence, local=local, now=now, replay=replay,
         strength=strength, delta=delta, changed_ts=changed_ts, historical_grade=historical_grade)
+
+
+QUICK_SIGNAL_SPECS = (
+    ("turnover_confirm", "量价承接", "近三窗量价连续正向承接（盘中要求 60s 内新鲜；盘后含末次有效留存）"),
+    ("open_low", "光脚主升", "开盘接近最低(0~1分) + 单日真实 VWAP 连续确认主升（含日内确认/历史收盘核验）"),
+    ("daily_open_low", "日线光脚", "截至上一交易日近 K 日日线开盘≈最低光脚阳线 ≥ 1 次"),
+    ("struct_strong", "结构突破", "处于结构突破 / 结构收复 / 趋势承接或已确认结构合格"),
+    ("above_10v", "10V线上", "现价/末次有效价站稳动态或静态 10 日均价线上方"),
+    ("real_flow", "真实资金", "真实资金核验有效或确认连续净流入（不含量价代理）"),
+)
+
+
+def quick_signal_hits(stock, info, history=None):
+    """计算单只标的命中的快捷信号筛选集合（极简入口与多选复用同一口径）。"""
+    hits = set()
+    fresh = bool(info.get("fresh"))
+    local = info.get("local") or {}
+    strength = info.get("strength") or {}
+    latest = history[-1] if history else {}
+    latest_strength = latest.get("strength") if isinstance(latest, dict) else {}
+    latest_strength = latest_strength if isinstance(latest_strength, dict) else {}
+
+    now = info.get("now", time.time())
+    stamp = finite(local.get("last_ts"))
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    local_day = time.strftime("%Y-%m-%d", time.localtime(stamp)) if stamp else ""
+    after_close = time.localtime(now).tm_hour >= 15
+    retained = bool(stamp and stamp <= now and local_day and
+                    (local_day <= today and after_close))
+    if local.get("continuous_positive") is True and (
+        (fresh and info.get("local_current") is True) or retained
+    ):
+        hits.add("turnover_confirm")
+
+    if (
+        info.get("open_low_confirmed") is True
+        or (fresh and strength.get("open_low_vwap_confirmed") is True)
+        or (latest and _open_low_history_trusted(latest) and latest.get("open_low_intraday_confirmed") is True)
+    ):
+        hits.add("open_low")
+
+    daily_ol = stock.evidence.get("daily_open_low") or strength.get("daily_open_low") or {}
+    if isinstance(daily_ol, dict) and daily_ol.get("status") == "ok" and (
+        daily_ol.get("prev1_bullish") is True or int(daily_ol.get("bullish_days") or 0) >= 1
+    ):
+        hits.add("daily_open_low")
+
+    if info.get("stage") in ("BREAKOUT", "RECLAIM", "TREND_HOLD") or strength.get("qualified") is True:
+        hits.add("struct_strong")
+
+    ref_10v = finite(getattr(stock, "ref_10v", 0.0)) or 0.0
+    price = finite(getattr(stock, "price", 0.0)) or 0.0
+    if fresh and ref_10v > 0.0 and price >= ref_10v:
+        hits.add("above_10v")
+    elif not fresh and latest:
+        past_ref = finite(latest_strength.get("ref_10v")) or 0.0
+        past_price = finite(latest.get("last_price")) or 0.0
+        history_ts = finite(latest.get("last_ts"))
+        if (history_ts and history_ts == info.get("observed_ts") and
+                past_ref > 0.0 and past_price >= past_ref):
+            hits.add("above_10v")
+
+    ev = info.get("evidence") or {}
+    flow_ts = finite(ev.get("source_ts"))
+    if (ev.get("status") == "valid" and flow_ts is not None and 0 <= now - flow_ts <= 300
+            and time.strftime("%Y-%m-%d", time.localtime(flow_ts)) == today
+            and (ev.get("funds_status") == "valid" or ev.get("sustained_inflow") is True)):
+        hits.add("real_flow")
+
+    return hits
 
 
 def _display_info(info, stock, history, session_days, current_day, listing_window=10):
@@ -515,16 +588,19 @@ def _display_info(info, stock, history, session_days, current_day, listing_windo
                 observed_date=time.strftime("%m-%d %H:%M", time.localtime(stamp)) if stamp else "未知")
 
 
-def matches(info, options, stock, name):
-    quality = options.get("quality", "all")
-    if quality == "repair" and not info["repaired"]:
-        return False
-    if quality == "fresh" and not info["fresh"]:
-        return False
-    if quality == "preferred" and not info["preferred"]:
-        return False
-    if quality == "history" and info["fresh"]:
-        return False
+def matches_quality(info, quality):
+    if quality == "repair":
+        return bool(info["repaired"])
+    if quality == "fresh":
+        return bool(info["fresh"])
+    if quality == "preferred":
+        return bool(info["preferred"])
+    if quality == "history":
+        return not info["fresh"]
+    return True
+
+
+def matches_base(info, options, stock, name):
     if options.get("exclude_chasing") and info["chasing"]:
         return False
     minimum = options.get("min_score", 0)
@@ -532,6 +608,42 @@ def matches(info, options, stock, name):
         return False
     query = str(options.get("query") or "").strip().casefold()
     return not query or query in f"{stock.code} {name} {stock.primary_sector}".casefold()
+
+
+def matches(info, options, stock, name):
+    if not matches_quality(info, options.get("quality", "all")):
+        return False
+    if not matches_base(info, options, stock, name):
+        return False
+    selected_quick = options.get("quick_signals") or ()
+    if selected_quick:
+        hits = info.get("quick_signals")
+        if hits is None:
+            hits = quick_signal_hits(stock, info)
+        if not (set(selected_quick) & hits):
+            return False
+    return True
+
+
+def sort_projected_pairs(pairs, histories, options, session_days=None, current_day="", page=0):
+    sort = options.get("sort", "priority")
+    def sort_key(pair):
+        return (-(pair[1]["delta"] if pair[1]["delta"] is not None else -1e9) if sort == "delta"
+        else -(pair[1]["changed_ts"] or 0) if sort == "evolution" else (-(pair[1]["observed_ts"] or 0)) if sort == "newest"
+        else -(pair[1]["score"] or 0) if sort == "score" else pair[1]["priority"],
+        not (pair[1]["fresh"] and pair[1]["evidence"].get("preferred_cap") is True),
+        not (sort == "priority" and pair[1].get("open_low_confirmed") is True),
+        -(pair[1]["score"] or 0), pair[0].code)
+    limit = options.get("limit", 0)
+    end = (page + 1) * limit
+    if limit > 0:
+        ordered = sorted(pairs, key=sort_key) if hasattr(pairs, "__len__") and end * 2 >= len(pairs) else nsmallest(end, pairs, key=sort_key)
+        rows = ordered[page * limit:end]
+    else:
+        rows = sorted(pairs, key=sort_key)
+    for stock, info in rows:
+        _display_info(info, stock, histories.get(stock.code, []), session_days, current_day)
+    return rows
 
 
 def project(stocks, histories, now, options, names=None, replay=False):
@@ -546,26 +658,18 @@ def _project(stocks, histories, now, options, names, replay, session_days, curre
         for stock in stocks:
             if options.get("equity_only") and not equity(stock.code):
                 continue
-            info = _rank_info(stock, histories.get(stock.code, []), now, replay)
+            hist = histories.get(stock.code, [])
+            info = _rank_info(stock, hist, now, replay)
             if options.get("cap_only") and info["evidence"].get("preferred_cap") is not True:
                 continue
             if options.get("liquid_only") and info["evidence"].get("liquid") is not True:
                 continue
+            if options.get("quick_signals"):
+                info["quick_signals"] = quick_signal_hits(stock, info, hist)
             if matches(info, options, stock, (names or {}).get(stock.code, "")):
                 count += 1
                 yield stock, info
-    sort = options.get("sort", "priority")
-    def sort_key(pair):
-        return (-(pair[1]["delta"] if pair[1]["delta"] is not None else -1e9) if sort == "delta"
-        else -(pair[1]["changed_ts"] or 0) if sort == "evolution" else (-(pair[1]["observed_ts"] or 0)) if sort == "newest"
-        else -(pair[1]["score"] or 0) if sort == "score" else pair[1]["priority"],
-        not (pair[1]["fresh"] and pair[1]["evidence"].get("preferred_cap") is True),
-        not (sort == "priority" and pair[1].get("open_low_confirmed") is True),
-        -(pair[1]["score"] or 0), pair[0].code)
-    limit = options.get("limit", 0)
-    rows = nsmallest(limit, matched(), key=sort_key) if limit > 0 else sorted(matched(), key=sort_key)
-    for stock, info in rows:
-        _display_info(info, stock, histories.get(stock.code, []), session_days, current_day)
+    rows = sort_projected_pairs(matched(), histories, options, session_days, current_day)
     return rows, count
 
 
