@@ -3423,16 +3423,8 @@ class BiddingMomentumDetector:
     # =========================================================
 
     def _on_tick_from_batch(self, code: str, kline: dict):
-        """
-        DataPublisher 批次推送回调：仅将新 K 线压入 TickSeries，
-        避免在 update_batch 遍历期间同步重复调用 _evaluate_code，
-        统一交由紧随其后的 racing_detector.update_scores() -> ScoreLoop 批量评估。
-        """
-        with self._lock:
-            ts_obj = self._tick_series.get(code)
-            if ts_obj is None:
-                return
-            ts_obj.push_kline(kline)
+        """Keep per-tick transitions, including codes filtered by ScoreLoop."""
+        self._on_tick(code, kline)
 
     def _on_tick(self, code: str, kline: dict):
         """

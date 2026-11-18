@@ -442,6 +442,7 @@ class MinuteKlineCache:
         
         self._daily_indicators_cache = {}
         self._twap_cache = {}
+        self._daily_stats_version = 0
         self._pending_sup_codes = set()
         self._sup_fetching_codes = set()
         self._sup_failed_codes = {}
@@ -650,9 +651,12 @@ class MinuteKlineCache:
             max_len = self._max_len
             
             with self._lock:
+                self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
                 for i in range(len(boundaries) - 1):
                     s_idx, e_idx = boundaries[i], boundaries[i+1]
                     code = str(codes[s_idx])
+                    getattr(self, '_twap_stats_cache', {}).pop(code, None)
+                    getattr(self, '_hist_daily_cache', {}).pop(code, None)
                     
                     limit_len = max_len
                     if (e_idx - s_idx) > limit_len:
@@ -685,6 +689,7 @@ class MinuteKlineCache:
                     else:
                         shared_cache[code] = KLineSeries(arr[-limit_len:] if len(arr) > limit_len else arr)
 
+            self._cached_twap_maps_dict = None
             self._is_dirty = True
             self._is_restored = True
 
@@ -707,8 +712,11 @@ class MinuteKlineCache:
         with self._lock:
             if not merge:
                 self.clear()
+            self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
             for code, val in data_dict.items():
                 code_str = str(code).strip().zfill(6)
+                getattr(self, '_twap_stats_cache', {}).pop(code_str, None)
+                getattr(self, '_hist_daily_cache', {}).pop(code_str, None)
                 if isinstance(val, KLineSeries):
                     self._shared_cache[code_str] = val
                 elif isinstance(val, np.ndarray):
@@ -719,6 +727,7 @@ class MinuteKlineCache:
                     if len(series) > self._max_len:
                         series.keep_last(self._max_len)
                     self._shared_cache[code_str] = series
+            self._cached_twap_maps_dict = None
             self._is_dirty = True
             self._is_restored = True
             logger.info(f"♻️ MinuteKlineCache Restored from dict: {len(self._shared_cache)} stocks.")
@@ -873,6 +882,8 @@ class MinuteKlineCache:
     def set_mode(self, max_len: int):
         with self._lock:
             if self._max_len != max_len:
+                self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
+                self._cached_twap_maps_dict = None
                 logger.info(f"✂️ MinuteKlineCache Trimming: {self._max_len} -> {max_len} nodes")
                 self._max_len = max_len
                 for series in self._shared_cache.values():
@@ -880,6 +891,7 @@ class MinuteKlineCache:
 
     def clear(self):
         with self._lock:
+            self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
             self._shared_cache.clear()
             self._last_update_ts.clear()
             if hasattr(self, '_twap_cache'):
@@ -888,6 +900,7 @@ class MinuteKlineCache:
                 self._twap_stats_cache.clear()
             if hasattr(self, '_hist_daily_cache'):
                 self._hist_daily_cache.clear()
+            self._cached_twap_maps_dict = None
             self._is_dirty = False
             self._bidding_pruned_today.clear()
 
@@ -936,8 +949,8 @@ class MinuteKlineCache:
                 return {}, {}, {}
             last_t = int(arr[-1]['time'])
             k_len = len(arr)
-            last_close_v = round(float(arr[-1]['close']), 4)
-            last_vol_v = round(float(arr[-1]['volume']), 2)
+            last_close_v = float(arr[-1]['close'])
+            last_vol_v = float(arr[-1]['volume'])
 
             if not hasattr(self, '_twap_stats_cache'):
                 self._twap_stats_cache = {}
@@ -1239,9 +1252,11 @@ class MinuteKlineCache:
             now_mono = time.monotonic()
             cached_maps = getattr(self, '_cached_twap_maps_dict', None)
             cached_ts = getattr(self, '_cached_twap_maps_ts', 0.0)
-            cached_len = getattr(self, '_cached_twap_maps_len', 0)
+            maps_key = (frozenset(unique_codes), datetime.now().date(),
+                        getattr(self, '_daily_stats_version', 0))
+            cached_key = getattr(self, '_cached_twap_maps_key', None)
 
-            if cached_maps is not None and (now_mono - cached_ts < 2.0) and cached_len == len(unique_codes):
+            if cached_maps is not None and (now_mono - cached_ts < 2.0) and cached_key == maps_key:
                 twap_maps = cached_maps
                 all_keys = getattr(self, '_cached_twap_all_keys', set(CORE_KEYS))
             else:
@@ -1255,6 +1270,7 @@ class MinuteKlineCache:
                 self._cached_twap_maps_dict = twap_maps
                 self._cached_twap_maps_ts = now_mono
                 self._cached_twap_maps_len = len(unique_codes)
+                self._cached_twap_maps_key = maps_key
                 self._cached_twap_all_keys = all_keys
 
             fallback_series = df['close'] if 'close' in df.columns else (df['trade'] if 'trade' in df.columns else None)
@@ -1431,7 +1447,6 @@ class MinuteKlineCache:
             return
             
         # 实时数据更新时，自动计算多日 TWAP/VWAP 指标写入 df 并更新 _df_all_cache
-        self.attach_multiday_twap_to_df(df)
         self.set_df_all_cache(df)
             
         # [REMOVED] Automatic supplemental fetch removed per user feedback.
@@ -1676,6 +1691,7 @@ class MinuteKlineCache:
         原子化更新 K 线 (NumPy 结构化紧凑内存增量优化版)
         hhmm: 当前时段，用于支持竞价时段 (9:30以前) 的成交量回退容错
         """
+        update_wave = False
         with self._lock:
             if code not in self._shared_cache:
                 self._shared_cache[code] = KLineSeries()
@@ -1696,6 +1712,8 @@ class MinuteKlineCache:
                         times = arr['time']
                         mask_bidding = (times >= t_915) & (times < t_930) & (times != t_925)
                         if np.any(mask_bidding):
+                            self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
+                            self._cached_twap_maps_dict = None
                             self._shared_cache[code] = KLineSeries(arr[~mask_bidding])
                             klines = self._shared_cache[code]
                             self._is_dirty = True
@@ -1710,6 +1728,8 @@ class MinuteKlineCache:
                     is_new_day = True
 
             if not klines or is_new_day:
+                self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
+                self._cached_twap_maps_dict = None
                 vol_for_first = current_cum_vol if (925 <= hhmm <= 931) else 0.0
                 klines.append(KLineItem(
                     minute_ts, price, price, price, price,
@@ -1727,6 +1747,8 @@ class MinuteKlineCache:
             
             # [SELF-HEALING] 处理潜在的未来时间 Bar 污染
             if last_k.time > time.time() + 300 and minute_ts < last_k.time:
+                self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
+                self._cached_twap_maps_dict = None
                 logger.warning(f"🚨 [{code}] Future bar detected, pruning to recover.")
                 klines.pop()
                 if not klines:
@@ -1740,6 +1762,7 @@ class MinuteKlineCache:
             
             # 3. 同一分钟更新
             if last_k.time == minute_ts:
+                stats_before = (last_k.close, last_k.volume)
                 last_k.high = max(last_k.high, price)
                 last_k.low = min(last_k.low, price)
                 last_k.close = price
@@ -1754,10 +1777,15 @@ class MinuteKlineCache:
                         last_k.volume = 0.0
                 else:
                     last_k.volume = current_cum_vol - last_k.cum_vol_start
+                if stats_before != (last_k.close, last_k.volume):
+                    self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
+                    self._cached_twap_maps_dict = None
                 self._is_dirty = True
                 
             # 4. 开启新分钟
             elif minute_ts > last_k.time:
+                self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
+                self._cached_twap_maps_dict = None
                 last_hhmm = datetime.fromtimestamp(last_k.time).hour * 100 + datetime.fromtimestamp(last_k.time).minute
                 
                 # 补齐上一个 Bar 的最终成交量
@@ -1787,15 +1815,19 @@ class MinuteKlineCache:
                         klines.trim_old(num_to_trim)
                     
                 self._is_dirty = True
-                if code in self._v_reversal_pool:
-                    try:
-                        self.update_wave_structure_state(code)
-                    except Exception as e:
-                        logger.error(f"Failed to update wave state for {code} on new minute K-line: {e}")
+                update_wave = True
             else:
                 if last_k.time - minute_ts > 86400:
                     logger.debug(f"Ignore stale data for {code}: tick_t={minute_ts}, last_t={last_k.time}")
                 pass
+
+        # Discovery includes stocks outside the pool; expensive work must not
+        # hold the K-line writer lock across the whole state-machine evaluation.
+        if update_wave:
+            try:
+                self.update_wave_structure_state(code)
+            except Exception as e:
+                logger.error(f"Failed to update wave state for {code} on new minute K-line: {e}")
 
     def _start_sup_worker_thread(self):
         with self._lock:
@@ -1906,9 +1938,9 @@ class MinuteKlineCache:
             sample_idx = [0, n_rows // 2, n_rows - 1] if n_rows >= 3 else list(range(n_rows))
             p_sample = tuple(df['close'].iloc[sample_idx]) if 'close' in df.columns else ()
             new_fp = (n_rows, tuple(df.columns[:8]), p_sample)
+            self._df_all_cache = df
             if old_fp == new_fp:
                 return
-            self._df_all_cache = df
             self._df_all_cache_fp = new_fp
             if self.verbose:
                 logger.info(f"💾 [df_all缓存更新] 数据发生实际变更，更新缓存快照")
@@ -5304,8 +5336,8 @@ class DataPublisher:
                 now = time.time()
                 # 只有在非强制模式下才进行节流与脏标记检查
                 if not force:
-                    # 检查保存时间间隔（非强制保存保底 300s，防止高频全量写盘阻塞）
-                    effective_interval = max(getattr(self, '_save_interval', 300), 300)
+                    # 保留配置指定的恢复窗口；通过锁超时避免后台保存长期等锁。
+                    effective_interval = getattr(self, '_save_interval', 300)
                     if (now - self._last_save_ts < effective_interval):
                         # 盘后宽限期 (15:00-16:00)：若 dirty 且超过 10 秒防抖间隔，允许保存
                         hhmm = int(datetime.now().strftime("%H%M"))

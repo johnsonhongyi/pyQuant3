@@ -256,7 +256,6 @@ class FusionShadow:
         from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig
         self.hot_pool = HotPoolState(config=HotPoolCalibratedConfig())
         self._last_hot_pool_save_ts = 0.0
-        self._last_hot_pool_save_sig = None
         self._hot_pool_seeded_day = ""
         self._hot_pool_signal_queue = SimpleQueue()
         self._hot_pool_step_lock = threading.Lock()
@@ -1975,19 +1974,11 @@ class FusionShadow:
                     self.hot_pool.quote_volume_windows = windows
                     self.hot_pool.quote_volume_references = references
 
-            # 3. 每15秒(有事件/席位变化)或30秒(无结构变化)合并待写状态；内容未变不重写，成功持久化后才确认。
+            # 3. 保留原有15秒恢复窗口，内容未变的写入由持久化层去重。
             cur_valid_ts = float(getattr(self.hot_pool, "last_valid_ts", 0.0) or 0.0)
             if cur_valid_ts > 0.0:
-                save_sig = (
-                    len(getattr(self.hot_pool, "alerts_log", ()) or ()),
-                    len(getattr(self.hot_pool, "events_log", ()) or ()),
-                    len(getattr(self.hot_pool, "seats", ()) or ()),
-                )
-                prev_sig = getattr(self, "_last_hot_pool_save_sig", None)
-                save_interval = 15.0 if (prev_sig is None or save_sig != prev_sig) else 30.0
-                if now - self._last_hot_pool_save_ts >= save_interval:
+                if now - self._last_hot_pool_save_ts >= 15.0:
                     self._last_hot_pool_save_ts = now
-                    self._last_hot_pool_save_sig = save_sig
                     from ats.fusion.hot_pool import save_hot_pool_state_async
                     save_hot_pool_state_async(self.hot_pool, self._log_dir)
         except Exception as exc:

@@ -10571,18 +10571,23 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     return prev_df
 
                 def _prep_for_null_check(prev_df, curr_df):
-                    if prev_df is None or curr_df is None:
-                        return prev_df, curr_df
-                    if not prev_df.empty:
-                        p_cols = [c for c in prev_df.columns if not ('nclose' in str(c) or 'twap' in str(c) or 'vwap' in str(c))]
-                        if len(p_cols) < len(prev_df.columns):
-                            prev_df = prev_df[p_cols]
-                    if not curr_df.empty:
-                        c_cols = [c for c in curr_df.columns if not ('nclose' in str(c) or 'twap' in str(c) or 'vwap' in str(c))]
-                        if len(c_cols) < len(curr_df.columns):
-                            curr_df = curr_df[c_cols]
                     prev_df = _align_prev_index(prev_df, curr_df)
                     return prev_df, curr_df
+
+                def _needs_source_full(previous_nulls, previous_df, current_df):
+                    if previous_nulls is None:
+                        return needs_full_for_null_or_rows(*_prep_for_null_check(previous_df, current_df))
+                    if current_df is None or previous_nulls.empty:
+                        return False
+                    if current_df.empty:
+                        return True
+                    previous_nulls = _align_prev_index(previous_nulls, current_df)
+                    if not previous_nulls.index.equals(current_df.index):
+                        return True
+                    common = previous_nulls.columns.intersection(current_df.columns)
+                    if common.empty:
+                        return False
+                    return ((~previous_nulls[common]) & current_df[common].isna()).to_numpy().any()
 
                 if not pending_full_sync:
                     try:
@@ -10595,11 +10600,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 str(self.global_values.getkey('resample') or 'd').lower().strip() != 'd'
                                 and res_preview is not None and not res_preview.empty
                             ) else daily_preview
-                            _p_daily, _c_daily = _prep_for_null_check(getattr(self, 'df_daily_prev', None), daily_preview)
-                            _p_ui, _c_ui = _prep_for_null_check(getattr(self, 'df_ui_prev', None), display_preview)
                             pending_full_sync = (
-                                needs_full_for_null_or_rows(_p_daily, _c_daily)
-                                or needs_full_for_null_or_rows(_p_ui, _c_ui)
+                                _needs_source_full(getattr(self, '_df_daily_source_nulls', None),
+                                                   getattr(self, 'df_daily_prev', None), daily_preview)
+                                or _needs_source_full(getattr(self, '_df_ui_source_nulls', None),
+                                                      getattr(self, 'df_ui_prev', None), display_preview)
                             )
                     except Exception:
                         logger.exception('[send_df] Full-sync preflight failed; processing conservatively')
@@ -10732,6 +10737,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         for attr in ('df_ui_prev', 'df_daily_prev'):
                             if hasattr(self, attr):
                                 delattr(self, attr)
+                        self._df_ui_source_nulls = self._df_daily_source_nulls = None
                         for p in self._stream_subscribers:
                             if self._stream_subscribers[p].get('subscribed', False):
                                 setattr(self, f'_force_sync_{p}', True)
@@ -10741,6 +10747,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
                     # ⚡ [CORE FIX] 借读契约与不可变边界 (方案阶段 2):
                     # send_df 仅作为总线借读者，在注入 TWAP 等派生列前必须显式执行隔离拷贝，严禁原位修改总线内部快照
+                    # Compare raw source nulls with raw source nulls; enrichment
+                    # must neither invent invalidations nor hide real missing data.
+                    daily_source_nulls = df_bus_all.isna()
+                    ui_source_nulls = (
+                        df_bus_all_res.isna()
+                        if cur_resample != 'd' and df_bus_all_res is not None and not df_bus_all_res.empty
+                        and df_bus_all_res is not df_bus_all else daily_source_nulls
+                    )
                     same_bus_track = (df_bus_all_res is df_bus_all)
                     if df_bus_all is not None and not df_bus_all.empty:
                         df_bus_all = df_bus_all.copy()
@@ -10860,6 +10874,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     snapshot_copy_start = time.perf_counter()
                     try:
                         self.df_ui_prev = df_ui.copy()
+                        self._df_ui_source_nulls = ui_source_nulls
                     finally:
                         self._record_latency_sample(
                             "send_df_dataframe_copy:display",
@@ -10872,6 +10887,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         msg_type_daily = msg_type
                         payload_daily_to_send = payload_to_send
                         self.df_daily_prev = self.df_ui_prev
+                        self._df_daily_source_nulls = self._df_ui_source_nulls
                         sync_version_daily = self.sync_version
                     else:
                         # 非日线周期下，计算日线的增量/全量
@@ -10919,6 +10935,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         daily_copy_start = time.perf_counter()
                         try:
                             self.df_daily_prev = df_daily.copy()
+                            self._df_daily_source_nulls = daily_source_nulls
                         finally:
                             self._record_latency_sample(
                                 "send_df_dataframe_copy:daily",

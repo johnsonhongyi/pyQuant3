@@ -103,39 +103,49 @@ def ui_projection(data):
 
 _NONFINITE_KEY = "_snapshot_nonfinite_values"
 _OBS_BLOCK_CACHE_MAX = 8192
-_OBS_JSON_BLOCK_CACHE: OrderedDict = OrderedDict()
-_UI_OBS_JSON_BLOCK_CACHE: OrderedDict = OrderedDict()
+_OBS_BLOCK_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+
+class _ObservationBlockCache(OrderedDict):
+    """Bound encoded history by bytes as well as stock count."""
+
+    def __init__(self):
+        super().__init__()
+        self.bytes_used = 0
+
+    def __setitem__(self, key, value):
+        previous = self.get(key)
+        if previous is not None:
+            self.bytes_used -= len(previous[1])
+        super().__setitem__(key, value)
+        self.bytes_used += len(value[1])
+        self.move_to_end(key)
+        while len(self) > _OBS_BLOCK_CACHE_MAX or self.bytes_used > _OBS_BLOCK_CACHE_MAX_BYTES:
+            self.popitem(last=False)
+
+    def popitem(self, last=True):
+        key, value = super().popitem(last=last)
+        self.bytes_used -= len(value[1])
+        return key, value
+
+    def clear(self):
+        super().clear()
+        self.bytes_used = 0
+
+
+_OBS_JSON_BLOCK_CACHE = _ObservationBlockCache()
+_UI_OBS_JSON_BLOCK_CACHE = _ObservationBlockCache()
 _OBS_CACHE_LOCK = threading.Lock()
 
 
 def _obs_row_sig(rows):
     if not isinstance(rows, list):
         return None
-    sig_items = []
-    for r in rows:
-        if not isinstance(r, dict):
-            return None
-        sig_items.append((
-            r.get("trade_date"),
-            r.get("first_ts"),
-            r.get("last_ts"),
-            r.get("last_price"),
-            r.get("score"),
-            r.get("stage"),
-            r.get("seat"),
-            r.get("listed"),
-            r.get("tracking_reserve"),
-            r.get("open_low_close_held"),
-            r.get("open_low_intraday_confirmed"),
-            r.get("open_low_latest_held"),
-            r.get("supported_bars"),
-            r.get("first_observed_ts_today"),
-            r.get("sustained_bars"),
-            len(r.get("supported_buckets") or ()),
-            len(r.get("changes") or ()),
-            len(r.get("signals") or ()),
-        ))
-    return tuple(sig_items)
+    try:
+        # Nested signals/strength and same-length edits are persisted content too.
+        return hashlib.blake2b(marshal.dumps(rows, 4), digest_size=16).digest()
+    except (TypeError, ValueError):
+        return None
 
 
 def _sanitize_nonfinite_node(value, path, paths):
@@ -247,9 +257,6 @@ def _json_blocks(data, nonfinite_paths=None, ui_obs_projection=False):
                         if sig is not None:
                             with _OBS_CACHE_LOCK:
                                 cache[code] = (sig, entry_bytes)
-                                cache.move_to_end(code)
-                                while len(cache) > _OBS_BLOCK_CACHE_MAX:
-                                    cache.popitem(last=False)
                     except ValueError as exc:
                         if str(exc) != "Out of range float values are not JSON compliant":
                             raise

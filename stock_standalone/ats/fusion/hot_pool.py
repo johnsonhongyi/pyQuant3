@@ -2383,11 +2383,7 @@ class HotPoolState:
             "observation_history": self.observation_history,
             "history_diagnostics": dict(self.history_diagnostics),
             "quote_volume_windows": {c: list(self.quote_volume_windows[c]) for c in active_codes if c in self.quote_volume_windows},
-            "local_turnover_state": (
-                {c: dict(v) for c in active_codes if (v := self.local_turnover_state.get(c)) is not None}
-                if len(self.local_turnover_state) > 200 and active_codes
-                else {c: dict(v) for c, v in self.local_turnover_state.items()}
-            ),
+            "local_turnover_state": {c: dict(v) for c, v in self.local_turnover_state.items()},
             "quote_volume_references": {c: list(self.quote_volume_references[c]) for c in active_codes if c in self.quote_volume_references},
             "premarket_seed_completed": self.premarket_seed_completed,
             "recovery_warmup_until": self._recovery_warmup_until,
