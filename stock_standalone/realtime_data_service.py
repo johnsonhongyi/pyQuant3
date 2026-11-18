@@ -7,12 +7,14 @@ import os
 import json
 import gzip
 import glob
+import tempfile
 import pandas as pd
 import numpy as np
 import sqlite3
 from collections import deque, defaultdict
 from typing import Any, Optional, cast, List, Union
 from collections.abc import Callable
+from contextlib import nullcontext
 import psutil
 import os
 from sys_utils import get_app_root
@@ -491,21 +493,76 @@ class MinuteKlineCache:
             return df
         
     def count_gaps(self, threshold: int = 200, active_codes: Optional[set[str]] = None) -> dict[str, int]:
-        low_tick_codes = {}
+        # Preserve custom admission predicates, without holding the writer lock.
+        if getattr(self.is_active_stock, "__func__", None) is not MinuteKlineCache.is_active_stock:
+            with self._lock:
+                counts = {code: len(series) for code, series in self._shared_cache.items()}
+            requested = set(active_codes or ())
+            gaps = {code: count for code, count in counts.items()
+                    if self.is_active_stock(code) and count < threshold}
+            for code in requested:
+                if self.is_active_stock(code) and counts.get(code, 0) == 0:
+                    gaps[code] = 0
+            return gaps
+        return self._admit_gap_candidates(*self._capture_gap_candidates(threshold, active_codes))
+
+    def _capture_gap_candidates(self, threshold, active_codes):
         with self._lock:
+            candidates = {}
             for code, series in self._shared_cache.items():
-                if self.is_active_stock(code):
-                    count = len(series)
-                    if count < threshold:
-                        low_tick_codes[code] = count
-            
-            if active_codes:
-                for code in active_codes:
-                    if self.is_active_stock(code):
-                        if code not in self._shared_cache or not self._shared_cache[code]:
-                            low_tick_codes[code] = 0
-        
-        return low_tick_codes
+                count = len(series)
+                if count < threshold:
+                    candidates[code] = count
+            for code in active_codes or ():
+                if code not in candidates and not self._shared_cache.get(code):
+                    candidates[code] = 0
+            if not candidates:
+                return candidates, set()
+            admitted = candidates.keys() & (self._v_reversal_pool | self._supplemented_codes)
+            for code in candidates.keys() - admitted:
+                state = self._consolidation_flags.get(code)
+                if state and state.get("phase", "INIT") != "INIT":
+                    admitted.add(code)
+        return candidates, admitted
+
+    def _admit_gap_candidates(self, candidates, admitted, on_unresolved=None):
+        source_failed = False
+        if not candidates.keys() <= admitted:
+            try:
+                from global_favorites import GlobalFavoriteManager
+                admitted.update(GlobalFavoriteManager().get_favorite_stocks())
+            except Exception as exc:
+                source_failed = True
+                logger.warning("[GapCheck] Favorite membership unavailable; keeping other sources: %s", exc)
+        if not candidates.keys() <= admitted:
+            try:
+                from trading_kernel.kernel_service import get_kernel_service
+                from trading_kernel.execution.confirm_adapter import ConfirmExecutionAdapter
+                service = get_kernel_service()
+                seen = set()
+                if service:
+                    for adapter in (service.paper_adapter, service.confirm_adapter, service.broker_adapter):
+                        if not adapter:
+                            continue
+                        # Only the original forwarding implementation shares the
+                        # underlying view; custom/overridden adapters keep their API.
+                        if getattr(adapter.get_positions, "__func__", None) is ConfirmExecutionAdapter.get_positions:
+                            adapter = adapter.underlying_adapter
+                        identity = id(adapter)
+                        if identity not in seen:
+                            position_codes = set(adapter.get_positions())
+                            admitted.update(position_codes)
+                            seen.add(identity)
+                        if candidates.keys() <= admitted:
+                            break
+            except Exception as exc:
+                source_failed = True
+                logger.warning("[GapCheck] Position membership incomplete; keeping available sources: %s", exc)
+        if source_failed and on_unresolved is not None:
+            on_unresolved(candidates.keys() - admitted)
+        # Per-call views only: holdings, favorites and recovery changes are read
+        # again on the next check; execution/T+1 fact construction is untouched.
+        return {code: count for code, count in candidates.items() if code in admitted}
 
     def is_active_stock(self, code: str, publisher: Optional[Any] = None) -> bool:
         try:
@@ -574,11 +631,16 @@ class MinuteKlineCache:
                 self._is_dirty = True
 
     def from_dataframe(self, df: Optional[pd.DataFrame], merge: bool = False):
+        """从 DataFrame 恢复紧凑分钟线缓存。"""
+        self._restore_dataframe(df, merge)
+
+    def _restore_dataframe(self, df, merge, can_apply=None, commit_lock=None,
+                           publication_lock=None, on_commit=None):
         """
         从 DataFrame 恢复缓存数据（NumPy 结构化连续内存极速直构版）
         """
         if df is None or df.empty:
-            return
+            return True
 
         try:
             raw_len = len(df)
@@ -628,7 +690,7 @@ class MinuteKlineCache:
                 df = df[final_mask]
 
             if df.empty:
-                return
+                return True
 
             df = df.sort_values(['code', 'time']).drop_duplicates(subset=['code', 'time'], keep='last')
 
@@ -644,64 +706,96 @@ class MinuteKlineCache:
             change_idx = np.where(codes[:-1] != codes[1:])[0] + 1
             boundaries = np.concatenate(([0], change_idx, [len(df)]))
 
-            if not merge:
-                self.clear()
-            
-            shared_cache = self._shared_cache
-            max_len = self._max_len
-            
-            with self._lock:
-                self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
-                for i in range(len(boundaries) - 1):
-                    s_idx, e_idx = boundaries[i], boundaries[i+1]
-                    code = str(codes[s_idx])
-                    getattr(self, '_twap_stats_cache', {}).pop(code, None)
-                    getattr(self, '_hist_daily_cache', {}).pop(code, None)
-                    
-                    limit_len = max_len
-                    if (e_idx - s_idx) > limit_len:
-                        s_idx = e_idx - limit_len
-                    
-                    n_rows = e_idx - s_idx
-                    arr = np.empty(n_rows, dtype=KLINE_DTYPE)
-                    arr['time'] = times[s_idx:e_idx]
-                    arr['open'] = opens[s_idx:e_idx]
-                    arr['high'] = highs[s_idx:e_idx]
-                    arr['low'] = lows[s_idx:e_idx]
-                    arr['close'] = closes[s_idx:e_idx]
-                    arr['volume'] = vols[s_idx:e_idx]
-                    arr['cum_vol_start'] = cums[s_idx:e_idx]
-                    
-                    if merge and code in shared_cache:
-                        existing = shared_cache[code].raw_array
-                        if len(existing) > 0:
-                            exist_times = set(existing['time'])
-                            mask_new = ~np.isin(arr['time'], list(exist_times))
-                            if np.any(mask_new):
-                                combined = np.concatenate((existing, arr[mask_new]))
-                                # sort by time
-                                combined = combined[np.argsort(combined['time'])]
-                                if len(combined) > limit_len:
-                                    combined = combined[-limit_len:].copy()
-                                shared_cache[code] = KLineSeries(combined)
-                        else:
-                            shared_cache[code] = KLineSeries(arr[-limit_len:] if len(arr) > limit_len else arr)
-                    else:
-                        shared_cache[code] = KLineSeries(arr[-limit_len:] if len(arr) > limit_len else arr)
+            incoming = {}
+            for i in range(len(boundaries) - 1):
+                start, end = boundaries[i], boundaries[i + 1]
+                arr = np.empty(end - start, dtype=KLINE_DTYPE)
+                arr['time'] = times[start:end]
+                arr['open'] = opens[start:end]
+                arr['high'] = highs[start:end]
+                arr['low'] = lows[start:end]
+                arr['close'] = closes[start:end]
+                arr['volume'] = vols[start:end]
+                arr['cum_vol_start'] = cums[start:end]
+                incoming[str(codes[start])] = arr
 
-            self._cached_twap_maps_dict = None
-            self._is_dirty = True
-            self._is_restored = True
+            def prepare(arr, existing, limit):
+                if len(arr) > limit:
+                    arr = arr[len(arr) - limit:].copy()
+                if existing is None or not len(existing):
+                    return KLineSeries(arr)
+                new_bars = arr[~np.isin(arr['time'], existing['time'])]
+                if not len(new_bars):
+                    return None
+                combined = np.concatenate((existing, new_bars))
+                combined = combined[np.argsort(combined['time'])]
+                if len(combined) > limit:
+                    combined = combined[-limit:].copy()
+                return KLineSeries(combined)
+
+            def current(code):
+                series = self._shared_cache.get(code) if merge else None
+                return series.raw_array if series is not None else None
+
+            snapshots = {}
+            with self._lock:
+                if can_apply is not None and not can_apply():
+                    return False
+                limit = self._max_len
+                if merge:
+                    for code in incoming:
+                        existing = current(code)
+                        if existing is not None:
+                            snapshots[code] = existing.dtype, existing.tobytes()
+
+            replacements = {}
+            for code, arr in incoming.items():
+                snapshot = snapshots.get(code)
+                existing = np.frombuffer(snapshot[1], dtype=snapshot[0]) if snapshot else None
+                replacements[code] = prepare(arr, existing, limit)
+
+            with (publication_lock or nullcontext()), self._lock:
+                if can_apply is not None and not can_apply():
+                    return False
+                # Rebase only stocks changed during preparation. Ticks can edit the last
+                # bar in place, so comparing array identity or timestamps is insufficient.
+                for code, arr in incoming.items():
+                    existing = current(code)
+                    latest = (existing.dtype, existing.tobytes()) if existing is not None else None
+                    if limit != self._max_len or latest != snapshots.get(code):
+                        if can_apply is not None and not can_apply():
+                            return False
+                        replacements[code] = prepare(arr, existing, self._max_len)
+                updates = {code: series for code, series in replacements.items() if series is not None}
+                with (commit_lock or nullcontext()):
+                    if can_apply is not None and not can_apply():
+                        return False
+                    if not merge:
+                        self.clear()
+                    self._daily_stats_version = getattr(self, '_daily_stats_version', 0) + 1
+                    self._cached_twap_maps_dict = None
+                    self._is_dirty = True
+                    self._is_restored = True
+                    twap = getattr(self, '_twap_stats_cache', {})
+                    daily = getattr(self, '_hist_daily_cache', {})
+                    for code in replacements:
+                        twap.pop(code, None)
+                        daily.pop(code, None)
+                    self._shared_cache.update(updates)
+                    if on_commit is not None:
+                        on_commit()
 
             logger.info(
                 f"♻️ MinuteKlineCache Optimized Structured Restore: {len(boundaries)-1} stocks. "
                 f"[Rows: {raw_len} -> Cleaned: {len(df)}]"
             )
+            return True
 
         except Exception as e:
             logger.error(f"MinuteKlineCache restore error: {e}")
             import traceback
             logger.debug(traceback.format_exc())
+            return False
 
     def from_dict(self, data_dict: dict, merge: bool = False):
         """
@@ -4404,12 +4498,21 @@ class DataPublisher:
         self.data_version = 0
         self.backfilled_codes_today = set()
         self._last_backfill_date = ""
+        self._next_gap_check_ts = 0.0
+        self._gap_check_lock = threading.Lock()
+        self._gap_commit_lock = threading.Lock()
+        self._gap_retry_codes = set()
+        self._backfill_lock = threading.Lock()
         self.bad_gap_codes_path = os.path.join(get_app_root(), 'datacsv', 'backfill_bad_codes.json')
+        self._bad_gap_date = datetime.now().date()
         self.bad_gap_codes = set()
         if os.path.exists(self.bad_gap_codes_path):
             try:
                 with open(self.bad_gap_codes_path, 'r', encoding='utf-8') as f:
-                    self.bad_gap_codes = set(json.load(f))
+                    saved = json.load(f)
+                # Legacy lists have no date or evidence that missing history is permanent.
+                if isinstance(saved, dict) and saved.get("day") == self._bad_gap_date.isoformat():
+                    self.bad_gap_codes = set(saved["codes"])
                 logger.info(f"💾 Loaded {len(self.bad_gap_codes)} bad gap codes from {self.bad_gap_codes_path}")
             except Exception as e:
                 logger.error(f"Error loading bad gap codes: {e}")
@@ -4570,8 +4673,11 @@ class DataPublisher:
         if not hasattr(self, "_stop_event") or self._stop_event.is_set():
             return
             
+        with self._gap_commit_lock:
+            if self._stop_event.is_set():
+                return
+            self._stop_event.set()
         logger.info("🛑 DataPublisher stopping background tasks...")
-        self._stop_event.set()
         # [NEW] 退出前强制保存快照，防止盘后最后一段数据丢失
         try:
             self.save_cache(force=True)
@@ -4895,65 +5001,154 @@ class DataPublisher:
             return pd.DataFrame()
 
     def backfill_gaps_from_hdf5(self, code_list: list[str], threshold: int = 200):
-        """
-        针对特定缺口个股执行精准补全 (离线 HDF5 路径)
-        """
-        if not code_list: return
-        
-        now_t = time.time()
-        last_t = getattr(self, '_last_backfill_time', 0.0)
-        if now_t - last_t < 30.0:
-            logger.info(f"📡 Throttling gap backfill. Cooldown active (elapsed: {now_t - last_t:.1f}s < 30s). skipping.")
-            return
+        """针对特定缺口个股执行精准补全 (离线 HDF5 路径)。"""
+        self._backfill_gaps(code_list, threshold, datetime.now().date())
 
-        if not hasattr(self, '_backfill_lock'):
-            self._backfill_lock = threading.Lock()
-
-        if not self._backfill_lock.acquire(blocking=False):
-            logger.info("📡 Another gap backfill task is already running. Skipping this request.")
+    def _schedule_gap_check(self, df, now):
+        if now < self._next_gap_check_ts or not self._gap_check_lock.acquire(blocking=False):
             return
-        
+        handed_off = False
         try:
-            self._last_backfill_time = now_t
-            # 1. 从 HDF5 抓取这些代码的历史全量
-            h5_df = self.recover_from_hdf5_by_codes(code_list)
-            if h5_df is not None and not h5_df.empty:
-                logger.info(f"📡 Backfilling gaps for {len(code_list)} codes from HDF5...")
-                self.kline_cache.from_dataframe(h5_df, merge=True)
-                self.data_version += 1
-                
-            # 2. 判定回补后依然达不到阈值的异常/停牌个股并写入持久化
-            bad_codes_detected = []
-            with self.kline_cache._lock:
-                for code in code_list:
-                    cnt = len(self.kline_cache._shared_cache.get(code, []))
-                    if cnt < threshold:
-                        bad_codes_detected.append(code)
-            
-            if bad_codes_detected:
-                new_added = False
-                for c in bad_codes_detected:
-                    if c not in self.bad_gap_codes:
-                        self.bad_gap_codes.add(c)
-                        new_added = True
-                
-                if new_added:
-                    try:
-                        os.makedirs(os.path.dirname(self.bad_gap_codes_path), exist_ok=True)
-                        with open(self.bad_gap_codes_path, 'w', encoding='utf-8') as f:
-                            json.dump(sorted(list(self.bad_gap_codes)), f, ensure_ascii=False, indent=4)
-                        logger.info(f"💾 Updated bad gap codes file: added {len(bad_codes_detected)} codes (Total: {len(self.bad_gap_codes)}). Saved to {self.bad_gap_codes_path}")
-                    except Exception as io_err:
-                        logger.error(f"Failed to save bad gap codes to file: {io_err}")
+            if now < self._next_gap_check_ts or self._stop_event.is_set():
+                return
+            day = datetime.now().date()
+            if self._last_backfill_date != day:
+                self._last_backfill_date = day
+                self.backfilled_codes_today.clear()
+                self._gap_retry_codes.clear()
+            with self._gap_commit_lock:
+                if self._bad_gap_date != day:
+                    self.bad_gap_codes.clear()
+                    self._bad_gap_date = day
+            self._next_gap_check_ts = now + (60 if self.update_count < 10 else 900)
+            active_codes = set(df["code"].astype(str).str.strip().str.zfill(6))
+            active_codes.update(self._gap_retry_codes)
+            cache = self.kline_cache
+            threshold = int(cache._max_len * 0.8)
+            unresolved = set()
+            if (getattr(cache.count_gaps, "__func__", None) is MinuteKlineCache.count_gaps
+                    and getattr(cache.is_active_stock, "__func__", None) is MinuteKlineCache.is_active_stock):
+                candidates, admitted = cache._capture_gap_candidates(threshold, active_codes)
+                excluded = self.backfilled_codes_today | self.bad_gap_codes
+                for code in candidates.keys() & excluded:
+                    del candidates[code]
+                if not candidates:
+                    self._gap_retry_codes.clear()
+                    return
+                scan, args = cache._admit_gap_candidates, (candidates, admitted, unresolved.update)
+            else:
+                scan, args = cache.count_gaps, (threshold, active_codes)
+            threading.Thread(target=self._run_gap_check, args=(day, threshold, scan, args, unresolved),
+                             name="KLineGapCheck", daemon=True).start()
+            handed_off = True
+        except Exception:
+            self._next_gap_check_ts = now + 60
+            logger.exception("[GapCheck] Could not schedule HDF5 backfill")
+        finally:
+            if not handed_off:
+                self._gap_check_lock.release()
 
-            # 🛡️ [PERF & LOCK-FIX] 保留 Sina._MEM_CACHE 中的 all_30 缓存常驻内存，
-            # 杜绝盘中重复从磁盘耗时 6~10 秒硬读 230 万行 HDF5，并彻底根除 PyTables 文件锁与写操作 WinError 5 冲突。
-            pass
-            
-        except Exception as e:
-            logger.error(f"backfill_gaps error: {e}")
+    def _gap_day_open(self, day):
+        return not self._stop_event.is_set() and datetime.now().date() == day
+
+    def _run_gap_check(self, day, threshold, scan, args, unresolved):
+        try:
+            if not self._gap_day_open(day):
+                return
+            gaps = scan(*args)
+            codes = [code for code in gaps if code not in self.backfilled_codes_today and code not in self.bad_gap_codes]
+            completed = self._backfill_gaps(codes, threshold, day) if codes else set()
+            with self._gap_commit_lock:
+                if not self._gap_day_open(day):
+                    return
+                self._gap_retry_codes.clear()
+                self._gap_retry_codes.update(unresolved)
+                if completed is None:
+                    self._gap_retry_codes.update(codes)
+                else:
+                    self.backfilled_codes_today.update(completed)
+                if completed is None or unresolved:
+                    self._next_gap_check_ts = min(self._next_gap_check_ts, time.time() + 60)
+        except Exception:
+            self._next_gap_check_ts = min(self._next_gap_check_ts, time.time() + 60)
+            logger.exception("[GapCheck] HDF5 backfill scan failed")
+        finally:
+            self._gap_check_lock.release()
+
+    def _backfill_gaps(self, codes, threshold, day):
+        if not codes:
+            return set()
+        if not self._backfill_lock.acquire(blocking=False):
+            return None
+        try:
+            def can_apply():
+                return self._gap_day_open(day)
+
+            def publish_version():
+                self.data_version += 1
+
+            now = time.time()
+            if now - getattr(self, "_last_backfill_time", 0.0) < 30 or not can_apply():
+                return None
+            cache = self.kline_cache
+            with cache._lock:
+                codes = [code for code in codes if len(cache._shared_cache.get(code, ())) < threshold]
+            if not codes:
+                return set()
+            self._last_backfill_time = now
+            h5_df = self.recover_from_hdf5_by_codes(codes)
+            if not can_apply():
+                return None
+            if h5_df is None or h5_df.attrs.get("gap_recovery_unavailable"):
+                logger.warning("[GapCheck] HDF5 history unavailable for %d codes; will retry", len(codes))
+                return None
+            if not h5_df.empty:
+                if not cache._restore_dataframe(h5_df, merge=True, can_apply=can_apply,
+                                                commit_lock=self._gap_commit_lock,
+                                                publication_lock=self._batch_update_lock,
+                                                on_commit=publish_version):
+                    return None
+            with cache._lock:
+                bad_codes = {code for code in codes if len(cache._shared_cache.get(code, ())) < threshold}
+            if not can_apply():
+                return None
+            with self._gap_commit_lock:
+                previous = self.bad_gap_codes.copy() if self._bad_gap_date == day else set()
+            new_bad = bad_codes - previous
+            if new_bad and not self._save_bad_gap_codes(new_bad, day):
+                return None
+            return set(codes)
+        except Exception:
+            logger.exception("[GapCheck] HDF5 backfill failed")
+            return None
         finally:
             self._backfill_lock.release()
+
+    def _save_bad_gap_codes(self, new_bad, day):
+        directory = os.path.dirname(self.bad_gap_codes_path)
+        os.makedirs(directory, exist_ok=True)
+        tmp = None
+        try:
+            with self._gap_commit_lock:
+                if not self._gap_day_open(day):
+                    return False
+                previous = self.bad_gap_codes if self._bad_gap_date == day else set()
+                codes = previous | new_bad
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as f:
+                tmp = f.name
+                json.dump({"day": day.isoformat(), "codes": sorted(codes)}, f, ensure_ascii=False, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            with self._gap_commit_lock:
+                if not self._gap_day_open(day):
+                    return False
+                os.replace(tmp, self.bad_gap_codes_path)
+                self._bad_gap_date = day
+                self.bad_gap_codes = codes
+            return True
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
 
     def recover_from_hdf5_by_codes(self, code_list: list[str]) -> pd.DataFrame:
         """从 HDF5 精准恢复指定代码的数据"""
@@ -4963,7 +5158,9 @@ class DataPublisher:
         h5_mi = sina._load_hdf_hist_unified()
         
         if h5_mi is None or h5_mi.empty:
-            return pd.DataFrame()
+            unavailable = pd.DataFrame()
+            unavailable.attrs["gap_recovery_unavailable"] = True
+            return unavailable
             
         # 针对 code_list 执行高性能过滤
         try:
@@ -4995,7 +5192,8 @@ class DataPublisher:
     def _aggregate_hdf5_df(self, df: pd.DataFrame) -> pd.DataFrame:
         """内部工具：将 Tick 级 DataFrame 聚合为 K 线级"""
         try:
-            if 'ticktime' not in df.columns: return pd.DataFrame()
+            if 'ticktime' not in df.columns:
+                raise ValueError("HDF5 history missing ticktime")
             
             # 强化时间解析：处理混合格式
             if not pd.api.types.is_datetime64_any_dtype(df['ticktime']):
@@ -5007,6 +5205,8 @@ class DataPublisher:
             
             df['dt_sh'] = pd.to_datetime(df['ticktime'], errors='coerce')
             df = df.dropna(subset=['dt_sh'])
+            if df.empty:
+                raise ValueError("HDF5 history has no valid ticktime")
             if df['dt_sh'].dt.tz is None:
                 df['dt_sh'] = df['dt_sh'].dt.tz_localize('Asia/Shanghai', ambiguous='infer')
             else:
@@ -5033,7 +5233,10 @@ class DataPublisher:
             
             df_res = pd.DataFrame()
             df_res['code'] = df_k['code']
-            df_res['time'] = df_k['minute'].astype('int64') // 10**9
+            df_res['time'] = (
+                df_k['minute'].dt.tz_convert('UTC').dt.tz_localize(None)
+                .to_numpy(dtype='datetime64[s]').astype('int64')
+            )
             df_res['open'] = df_k['open']
             df_res['high'] = df_k['high']
             df_res['low'] = df_k['low']
@@ -5041,8 +5244,11 @@ class DataPublisher:
             df_res['volume'] = df_k['real_volume']
             df_res['cum_vol_start'] = df_k['cum_vol_prev']
             return df_res
-        except:
-            return pd.DataFrame()
+        except Exception:
+            logger.exception("[GapCheck] HDF5 history aggregation failed")
+            unavailable = pd.DataFrame()
+            unavailable.attrs["gap_recovery_unavailable"] = True
+            return unavailable
 
     def register_names(self, df_or_dict: Any):
         """[Phase 4] 为系统注册股票名称"""
@@ -5222,43 +5428,8 @@ class DataPublisher:
                 # [REMOVED] DataHubService publishing block (service removed from system)
                 # Legacy code for enriched_df and detect_signals has been safely removed to prevent synchronous deep copy overhead.
 
-                # [REFINED] 强化间隙检测 (仅在实盘模式运行)
                 if not self.simulation_mode:
-                    now_t = time.time()
-                    if not hasattr(self, '_last_gap_log_t'): self._last_gap_log_t = 0
-                    
-                    # [Optimization] 启动初期加速体检 (前10次批次每60秒一次，之后15分钟一次)
-                    gap_interval = 60 if self.update_count < 10 else 900
-                    if now_t - self._last_gap_log_t > gap_interval:
-                        # 每日重置已回补集合
-                        today_str = datetime.now().strftime('%Y-%m-%d')
-                        if getattr(self, '_last_backfill_date', '') != today_str:
-                            self._last_backfill_date = today_str
-                            self.backfilled_codes_today = set()
-                            logger.info(f"♻️ Reset daily backfill codes set for {today_str}")
-
-                        # 获取当前 snapshot 中的所有代码，用于发现完全缺失的个股
-                        active_codes = set(df['code'].astype(str).str.strip().str.zfill(6).tolist()) if not df.empty else None
-                        
-                        # [REFINED] 间隙检测阈值动态适配：要求达到当前上限的 80%
-                        limit_len = self.kline_cache._max_len
-                        target_threshold = int(limit_len * 0.8)
-                        low_tick_codes = self.kline_cache.count_gaps(threshold=target_threshold, active_codes=active_codes)
-                        self._last_gap_log_t = now_t
-                        
-                        if low_tick_codes:
-                            # 过滤掉今天已经尝试回补过的股票，以及在 bad_gap_codes 中的异常/停牌个股
-                            codes_to_fix = [c for c in low_tick_codes.keys() if c not in self.backfilled_codes_today and c not in self.bad_gap_codes]
-                            if codes_to_fix:
-                                # 将这批代码加入已尝试集合，防止未来的重复动作
-                                self.backfilled_codes_today.update(codes_to_fix)
-                                logger.info(f"📡 Found {len(codes_to_fix)} gap codes. Triggering one-time gap backfill from HDF5...")
-                                # 启动异步补全，防止阻塞主心跳
-                                threading.Thread(
-                                    target=self.backfill_gaps_from_hdf5,
-                                    args=(codes_to_fix, target_threshold),
-                                    daemon=True
-                                ).start()
+                    self._schedule_gap_check(df, time.time())
                 self.update_count += 1
                 self.data_version += 1
                 

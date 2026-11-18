@@ -282,7 +282,7 @@ def read_paths(paths, max_records=None, packed=False):
     return _read_paths(paths, max_records, packed)
 
 
-def _read_paths(paths, max_records=None, packed=False, should_cancel=None):
+def _read_paths(paths, max_records=None, packed=False, should_cancel=None, project=None):
     from concurrent.futures import CancelledError
     rows, errors, seen, seen_keys = [], [], set(), set()
     for path in paths:
@@ -295,8 +295,12 @@ def _read_paths(paths, max_records=None, packed=False, should_cancel=None):
                     row = json.loads(line)
                     if not isinstance(row, dict):
                         raise ValueError("record must be an object")
-                    part.append((line_digest(line), record_key(row),
-                                 PackedShadowRecord(line, row) if packed else row))
+                    digest, key = line_digest(line), record_key(row)
+                    if project is not None:
+                        row = project(row)
+                    elif packed:
+                        row = PackedShadowRecord(line, row)
+                    part.append((digest, key, row))
                 except (ValueError, TypeError) as exc:
                     errors.append("{}:{}: {}".format(path, number, exc))
             identities, keys = set(), set()

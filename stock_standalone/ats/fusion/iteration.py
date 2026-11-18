@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
+from concurrent.futures import CancelledError
+from itertools import islice
 from pathlib import Path
 import sys
 import time
@@ -90,15 +93,44 @@ def _advice(training):
 
 def _atomic_json(path, data, compressed=False):
     tmp = path + ".tmp"
-    with open(tmp, "wb") as raw:
-        if compressed:
-            with gzip.GzipFile(fileobj=raw, mode="wb") as stream:
-                stream.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        else:
-            raw.write(json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
-        raw.flush()
-        os.fsync(raw.fileno())
-    os.replace(tmp, path)
+
+    def bounded_fragments(fragments):
+        # Limit joined chunks even when a legacy artifact contains long strings.
+        for fragment in fragments:
+            if len(fragment) <= 512:
+                yield fragment
+            else:
+                for start in range(0, len(fragment), 512):
+                    yield fragment[start:start + 512]
+
+    def write(stream):
+        # Batch tiny encoder fragments without materializing the full JSON document.
+        text = io.TextIOWrapper(stream, encoding="utf-8", newline="\n")
+        try:
+            options = {"separators": (",", ":")} if compressed else {"indent": 2}
+            fragments = json.JSONEncoder(ensure_ascii=False, **options).iterencode(data)
+            bounded = bounded_fragments(fragments)
+            while chunk := list(islice(bounded, 128)):
+                text.write("".join(chunk))
+        finally:
+            text.detach()  # Flush without closing raw before fsync.
+
+    try:
+        with open(tmp, "wb") as raw:
+            if compressed:
+                with gzip.GzipFile(fileobj=raw, mode="wb") as stream:
+                    write(stream)
+            else:
+                write(raw)
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _replay_engine_fingerprint():
@@ -133,8 +165,26 @@ def _next_cached_session(available, index):
     return available[index + 1]
 
 
+def _iteration_output_root():
+    return os.path.join(_app_root(), "logs", "fusion_iterations")
+
+
+def _completed_auto_close(output_root, day):
+    """The completed manifest is authoritative if the window config write was lost."""
+    from ats.fusion.replay_follow import _manifest
+    prefix = day.replace("-", "") + "_"
+    filename = day + ".json.gz"
+    for directory in sorted(Path(output_root).glob(prefix + "*"), reverse=True):
+        manifest = _manifest(directory)
+        if (manifest and manifest["auto_close_day"] == day
+                and {"day": day, "file": filename} in manifest["completed"]
+                and (directory / filename).is_file()):
+            return directory
+    return None
+
+
 def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
-                   history_root=None, progress=None, replay=None):
+                   history_root=None, progress=None, replay=None, *, should_cancel=None, auto_close_day=""):
     """逐日运行并写入独立目录；结果仅供观察和人工决策。"""
     root = history_root or _app_root()
     rp = replay or DayReplay(config=ReplayConfig(top_n=top_n, step=step, track=True, max_records=100000,
@@ -151,19 +201,24 @@ def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
     selected = sorted(set(days or available[-5:]))
     if not selected or any(day not in available for day in selected):
         raise ValueError("所选日期不在分钟缓存中")
+    if auto_close_day and selected != [auto_close_day]:
+        raise ValueError("收盘自动回放仅接受当日")
     # 新批次从空时间线起步；批次内部仍按交易日连续携带状态。
     rp.tracker = None
     rp._last_day = ""
     if hasattr(rp, "_day_cache"):
         rp._day_cache.clear()
-    from ats.fusion.paper_follow import read_paper_account, read_shadow_days, build_paper_follow
-    from ats.fusion.cross_day import build_cross_day
+    from ats.fusion.paper_follow import read_paper_account, _read_paper_observations, build_paper_follow
     from ats.fusion.liquidity_history import DailyLiquidityHistory
     paper_snapshot = read_paper_account(root)
-    production_series, production_bad_rows = read_shadow_days(root, selected[-1])
+    paper_observations, production_bad_rows = _read_paper_observations(root, selected, should_cancel)
+    if should_cancel and should_cancel():
+        raise CancelledError()
     liquidity = DailyLiquidityHistory()
-    out = output_root or os.path.join(_app_root(), "logs", "fusion_iterations")
-    run_id = datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:10]
+    out = output_root or _iteration_output_root()
+    now = datetime.now()
+    date_prefix = auto_close_day.replace("-", "") if auto_close_day else now.strftime("%Y%m%d")
+    run_id = date_prefix + now.strftime("_%H%M%S_") + uuid.uuid4().hex[:10]
     run_dir = os.path.join(out, run_id)
     os.makedirs(run_dir, exist_ok=False)
     cfg = asdict(rp.cfg)
@@ -177,12 +232,16 @@ def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
                                  "snapshot_day": paper_snapshot.get("trade_date"), "read_status": paper_snapshot["read_status"],
                                  "shadow_bad_rows": production_bad_rows},
                 "note": "结果隔离保存，不回写生产梯度、会话快照或交易配置。"}
+    if auto_close_day:
+        manifest["auto_close_day"] = auto_close_day
     manifest_path = os.path.join(run_dir, "manifest.json")
     _atomic_json(manifest_path, manifest)
     settled = []
     previous = {}
     try:
         for index, day in enumerate(selected):
+            if should_cancel and should_cancel():
+                raise CancelledError()
             # 当日开盘前只能使用在更早交易日收盘前已完成结算的结果。
             training = [x for x in settled if x.get("next_day") and x["next_day"] < day]
             advice = _advice(training)
@@ -207,6 +266,7 @@ def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
             result.meta["liquidity_history"] = {code: liquidity.asof(code, day) for code in codes}
             first = _first_reclaims(result)
             first_observations = dict(first)
+            row = None
             for row in result.records:
                 if observation_reason(row.get("observation_evidence")):
                     first_observations.setdefault(row["code"], row)
@@ -238,7 +298,10 @@ def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
             summary["prior_day_advice"] = advice
             summary["approximations"] = result.meta.get("approximations", [])
             summary["records_truncated"] = result.meta.get("records_truncated", 0)
-            paper = build_paper_follow(paper_snapshot, build_cross_day(production_series, day), day)
+            observations = paper_observations.pop(day)
+            if isinstance(observations, Exception):
+                raise observations
+            paper = build_paper_follow(paper_snapshot, observations, day)
             summary["paper_review"] = {
                 "read_status": paper_snapshot["read_status"],
                 "fills_on_day": sum(str(o.get("timestamp") or "")[:10] == day for o in paper_snapshot.get("orders", [])),
@@ -250,12 +313,18 @@ def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
             artifact = {"schema": 1, "summary": summary, "result": result.to_dict()}
             artifact["paper_follow"] = {"rows": paper["rows"], "source": manifest["paper_source"]}
             filename = day + ".json.gz"
+            if should_cancel and should_cancel():
+                raise CancelledError()
             _atomic_json(os.path.join(run_dir, filename), artifact, compressed=True)
             manifest["completed"].append({"day": day, "file": filename, "summary": summary})
             _atomic_json(manifest_path, manifest)
             settled.append(summary)
             # 已发现的观察继续跨日跟踪；当日没有新信号不等于历史观察应被遗忘。
-            previous.update(first_observations)
+            previous.update(dict.fromkeys(first_observations))
+            if hasattr(rp, "_day_cache"):
+                rp._day_cache.clear()
+            if index + 1 < len(selected):
+                del result, artifact, first, first_observations, latest_carried, row, paper
         manifest["status"] = "complete"
         _atomic_json(manifest_path, manifest)
     except Exception as exc:
@@ -263,6 +332,9 @@ def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
         manifest["error"] = str(exc)
         _atomic_json(manifest_path, manifest)
         raise
+    finally:
+        if hasattr(rp, "_day_cache"):
+            rp._day_cache.clear()
     return {"run_dir": run_dir, "manifest": manifest, "last_result": result}
 
 

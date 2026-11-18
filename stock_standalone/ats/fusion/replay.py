@@ -31,8 +31,11 @@ import copy
 import logging
 import os
 import pickle
+import threading
 import time
+import weakref
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -137,8 +140,34 @@ def default_cache_path() -> str:
     return ""
 
 
-_MINUTE_CACHE_LOCK = threading.RLock() if "threading" in globals() else __import__("threading").RLock()
-_MINUTE_CACHE_ENTRY: Optional[Tuple[str, int, int, Dict[str, np.ndarray]]] = None
+_MINUTE_CACHE_LOCK = threading.RLock()
+_MINUTE_CACHE_PIN_LOCK = threading.Lock()
+_MINUTE_CACHE_PINS = weakref.WeakSet()
+_MINUTE_CACHE_ENTRY = None
+
+
+class _MinuteCache(dict):
+    def __init__(self, values, owner=None):
+        super().__init__(values)
+        self._owner = owner
+
+
+class _MinuteCachePin:
+    snapshot = None
+
+
+def retain_minute_cache():
+    """Keep the latest cache while a replay dialog is open."""
+    pin = _MinuteCachePin()
+    with _MINUTE_CACHE_PIN_LOCK:
+        _MINUTE_CACHE_PINS.add(pin)
+    return pin
+
+
+def _pin_minute_cache(snapshot):
+    with _MINUTE_CACHE_PIN_LOCK:
+        for pin in list(_MINUTE_CACHE_PINS):
+            pin.snapshot = snapshot
 
 
 def load_minute_cache(path: Optional[str] = None) -> Dict[str, np.ndarray]:
@@ -149,41 +178,53 @@ def load_minute_cache(path: Optional[str] = None) -> Dict[str, np.ndarray]:
     """
     global _MINUTE_CACHE_ENTRY
     path = path or default_cache_path()
-    if not path or not os.path.exists(path):
+    if not path:
         return {}
-    try:
-        st = os.stat(path)
-        abs_path = os.path.abspath(path)
-        with _MINUTE_CACHE_LOCK:
-            entry = _MINUTE_CACHE_ENTRY
-            if entry is not None and entry[0] == abs_path and entry[1] == st.st_mtime_ns and entry[2] == st.st_size:
-                return dict(entry[3])
-    except OSError:
-        return {}
-
-    try:
-        with open(path, "rb") as f:
-            magic = f.read(4)
-            f.seek(0)
-            if magic == _ZSTD_MAGIC:
-                import zstandard as zstd
-
-                with zstd.ZstdDecompressor().stream_reader(f) as reader:
-                    obj = pickle.load(reader)
-            else:
-                obj = pickle.load(f)
-    except Exception:
-        return {}
-
-    data = obj.get("data") if isinstance(obj, dict) else None
-    if not isinstance(data, dict):
-        return {}
-    parsed = {str(k).zfill(6): v for k, v in data.items() if isinstance(v, np.ndarray) and len(v)}
+    abs_path = os.path.abspath(path)
     with _MINUTE_CACHE_LOCK:
-        _MINUTE_CACHE_ENTRY = (abs_path, st.st_mtime_ns, st.st_size, parsed)
-    return dict(parsed)
+        try:
+            st = os.stat(abs_path)
+            signature = (abs_path, st.st_mtime_ns, st.st_size, st.st_ino)
+            entry = _MINUTE_CACHE_ENTRY
+            if entry is not None and entry[0] == signature:
+                snapshot = entry[1]()
+                if snapshot is not None:
+                    _pin_minute_cache(snapshot)
+                    return _MinuteCache(snapshot, owner=snapshot)
+            # Active readers retain their version. Release the dialog's copy of
+            # the superseded cache before decoding a new version.
+            _MINUTE_CACHE_ENTRY = None
+            _pin_minute_cache(None)
+            # Keep cold readers behind the same lock until a complete version
+            # is available. Stat the opened file if an atomic replace raced us.
+            with open(abs_path, "rb") as f:
+                st = os.fstat(f.fileno())
+                magic = f.read(4)
+                f.seek(0)
+                if magic == _ZSTD_MAGIC:
+                    import zstandard as zstd
+
+                    with zstd.ZstdDecompressor().stream_reader(f) as reader:
+                        obj = pickle.load(reader)
+                else:
+                    obj = pickle.load(f)
+        except Exception:
+            entry = _MINUTE_CACHE_ENTRY
+            if entry is not None and entry[0][0] == abs_path:
+                _MINUTE_CACHE_ENTRY = None
+                _pin_minute_cache(None)
+            return {}
+        data = obj.get("data") if isinstance(obj, dict) else None
+        if not isinstance(data, dict):
+            return {}
+        snapshot = _MinuteCache({str(k).zfill(6): v for k, v in data.items() if isinstance(v, np.ndarray) and len(v)})
+        signature = (abs_path, st.st_mtime_ns, st.st_size, st.st_ino)
+        _MINUTE_CACHE_ENTRY = (signature, weakref.ref(snapshot))
+        _pin_minute_cache(snapshot)
+        return _MinuteCache(snapshot, owner=snapshot)
 
 
+@lru_cache(maxsize=64)
 def day_bounds(day: str) -> Tuple[int, int]:
     st = time.strptime(day, "%Y-%m-%d")
     start = int(time.mktime((st.tm_year, st.tm_mon, st.tm_mday, 0, 0, 0, 0, 0, -1)))
@@ -420,13 +461,13 @@ class DayReplay:
             self._day_cache[key] = series
         return series
 
-    def _read_day(self, code: str, day: str) -> Optional[Dict[str, np.ndarray]]:
-        """Build one slice without retaining its derived arrays during a one-pass market scan."""
+    def _raw_day(self, code, day):
+        """Return confirmed bars and the time at which each became visible."""
         arr = self.cache.get(code)
         if arr is None or len(arr) == 0:
             return None
         start, end = day_bounds(day)
-        ts = arr["time"].astype("int64")
+        ts = arr["time"].astype("int64", copy=False)
         mask = (ts >= start) & (ts < end)
         if not mask.any():
             return None
@@ -435,8 +476,23 @@ class DayReplay:
         # 等下一条所属分钟结束后才使用完整 OHLCV；最后一根没有后续确认，不参与回放。
         if len(sub) < 2:
             return None
-        available_ts = sub["time"][1:].astype("int64") + MINUTE_PUBLICATION_LAG
-        sub = sub[:-1]
+        available_ts = sub["time"][1:].astype("int64", copy=False) + MINUTE_PUBLICATION_LAG
+        return sub[:-1], available_ts
+
+    def _read_day_volume(self, code, day):
+        raw = self._raw_day(code, day)
+        if raw is None:
+            return None
+        sub, available_ts = raw
+        volume = sub["volume"].astype("float64")
+        return {"ts": available_ts, "volume": volume, "cum_vol": np.cumsum(volume)}
+
+    def _read_day(self, code: str, day: str) -> Optional[Dict[str, np.ndarray]]:
+        """Build one slice without retaining its derived arrays during a one-pass market scan."""
+        raw = self._raw_day(code, day)
+        if raw is None:
+            return None
+        sub, available_ts = raw
         v = sub["volume"].astype("float64")
         close = sub["close"].astype("float64")
         high = sub["high"].astype("float64")
@@ -492,7 +548,7 @@ class DayReplay:
         if arr is None or len(arr) == 0:
             return 0.0
         start, _ = day_bounds(day)
-        ts = arr["time"].astype("int64")
+        ts = arr["time"].astype("int64", copy=False)
         mask = ts < start
         if mask.any():
             return float(arr["close"][mask][-1])
@@ -505,14 +561,15 @@ class DayReplay:
         if arr is None or len(arr) == 0:
             return 0.0
         start, _ = day_bounds(day)
-        ts = arr["time"].astype("int64")
+        ts = arr["time"].astype("int64", copy=False)
         mask = ts < start
         if not mask.any():
             return 0.0
         sub = arr[mask]
         last_day = time.strftime("%Y-%m-%d", time.localtime(int(sub["time"][-1])))
         d_start, d_end = day_bounds(last_day)
-        m2 = (sub["time"].astype("int64") >= d_start) & (sub["time"].astype("int64") < d_end)
+        times = sub["time"].astype("int64", copy=False)
+        m2 = (times >= d_start) & (times < d_end)
         if not m2.any():
             return 0.0
         return float(np.max(sub["high"][m2]))
@@ -553,40 +610,52 @@ class DayReplay:
                 picked.append(code)
         return picked
 
-    def _align(self, codes: List[str], day: str) -> Optional[Dict[str, Any]]:
+    def _align(self, codes: List[str], day: str, *, include_hot_pool=True) -> Optional[Dict[str, Any]]:
         """把不同标的的 bar 对齐到统一时钟（取并集时间戳，缺失用前值填充）。"""
-        slices = {c: self._slice_day(c, day) for c in codes}
-        slices = {c: s for c, s in slices.items() if s is not None}
-        if not slices:
+        available, timestamps = [], set()
+        for code in dict.fromkeys(codes):
+            cached = self._day_cache.get((code, day))
+            raw = None if cached is not None else self._raw_day(code, day)
+            if cached is not None or raw is not None:
+                available.append(code)
+                timestamps.update(map(int, cached["ts"] if cached is not None else raw[1]))
+        if not available:
             return None
 
-        clock = sorted({int(t) for s in slices.values() for t in s["ts"]})
-        n_code, n_t = len(slices), len(clock)
-        codes = list(slices)
+        clock = sorted(timestamps)
+        codes = available
+        n_code, n_t = len(codes), len(clock)
+        fields = ("close", "high", "low", "vwap", "volume", "cum_vol", "taker", "bid", "minutes_above_vwap")
+        if include_hot_pool:
+            fields += ("open", "bar_amount", "cum_amount", "above_vwap")
 
-        mat = {
-            k: np.full((n_code, n_t), np.nan, dtype="float64")
-            for k in ("open", "close", "high", "low", "vwap", "volume", "cum_vol", "bar_amount", "cum_amount", "taker", "bid", "above_vwap", "minutes_above_vwap")
-        }
+        mat = {key: np.full((n_code, n_t), np.nan, dtype="float64") for key in fields}
         prev_close = np.zeros(n_code, dtype="float64")
         prev_high = np.zeros(n_code, dtype="float64")
+        day_open = {}
         ref = np.array(clock, dtype="int64")
         new_bar = np.zeros((n_code, n_t), dtype=bool)
-        quote_ts = np.zeros((n_code, n_t), dtype="int64")
-        hp_volume_ratio = np.zeros((n_code, n_t), dtype="float64")
+        quote_ts = np.zeros((n_code, n_t), dtype="int64") if include_hot_pool else None
+        hp_volume_ratio = np.zeros((n_code, n_t), dtype="float64") if include_hot_pool else None
 
         for i, code in enumerate(codes):
-            s = slices[code]
+            # Retain native bars only when scoring actually requests them.
+            s = self._day_cache.get((code, day))
+            if s is None:
+                s = self._read_day(code, day)
+            day_open[code] = float(s["open"][0])
             idx = np.searchsorted(s["ts"], ref, side="right") - 1
             valid = idx >= 0
             if not valid.any():
                 continue
             pos = idx[valid]
             new_bar[i, valid] = s["ts"][pos] == ref[valid]
-            quote_ts[i, valid] = s["ts"][pos]
-            hp_volume_ratio[i, valid] = native_bar_volume_ratio(s["volume"])[pos]
+            if include_hot_pool:
+                quote_ts[i, valid] = s["ts"][pos]
+                hp_volume_ratio[i, valid] = native_bar_volume_ratio(s["volume"])[pos]
             for key in mat:
-                mat[key][i, valid] = s.get(key, np.full(len(s["close"]), np.nan))[pos]
+                if key in s:
+                    mat[key][i, valid] = s[key][pos]
             prev_close[i] = self._prev_close(code, day)
             prev_high[i] = self._prev_high(code, day)
 
@@ -599,6 +668,7 @@ class DayReplay:
             "hp_volume_ratio": hp_volume_ratio,
             "prev_close": prev_close,
             "prev_high": prev_high,
+            "day_open": day_open,
             "limit_pct": np.array([_LIMIT_GROWTH if _is_growth_board(c) else _LIMIT_MAIN for c in codes]),
         }
 
@@ -629,8 +699,9 @@ class DayReplay:
             if code in self.cache and self._slice_day(code, day) is not None:
                 candidates.add(code)
         candidate_activation: Dict[str, float] = {}
+        _use_hot_pool = enable_hot_pool if enable_hot_pool is not None else self.cfg.enable_hot_pool
         # 市场温度与板块强度使用完整分钟缓存；候选预算只限制个股评分。
-        aligned = self._align(list(self.cache), day)
+        aligned = self._align(list(self.cache), day, include_hot_pool=_use_hot_pool)
         if aligned is None:
             return ReplayResult(day=day, meta={"error": "当日无可用分钟线", "codes": 0})
 
@@ -710,12 +781,8 @@ class DayReplay:
         fut_max, fut_min = _future_extremes(mat["close"])
         # 预计算滚动基准：把循环里的 4 次小切片变成一次矩阵运算
         vol_mean20 = _shift1(_roll_mean(mat["volume"], 20))
-        rng_mat = mat["high"] - mat["low"]
-        rng_mean20 = _shift1(_roll_mean(rng_mat, 20))
+        rng_mean20 = _shift1(_roll_mean(mat["high"] - mat["low"], 20))
         prev_high20 = _shift1(_roll_max(mat["high"], 20))
-        ret5_mat = np.full_like(mat["close"], np.nan)
-        if mat["close"].shape[1] > 5:
-            ret5_mat[:, 5:] = (mat["close"][:, 5:] / np.maximum(mat["close"][:, :-5], 1e-9) - 1.0) * 100.0
 
         # 跨日结构：截至昨日（不含当日），避免未来函数
         try:
@@ -742,11 +809,7 @@ class DayReplay:
         except Exception:
             _sm, sec_index, _tm, theme_index, external_heat = None, {}, None, {}, {}
 
-        day_open_map = {}
-        for _c in codes:
-            _sl = self._slice_day(_c, day)
-            if _sl is not None and len(_sl["open"]):
-                day_open_map[_c] = float(_sl["open"][0])
+        day_open_map = aligned["day_open"]
 
         done = np.zeros(n_code, dtype=bool)
         sector_clock = SectorClock()
@@ -767,7 +830,6 @@ class DayReplay:
         history = HistoricalEvents(self.cfg.history_root or _app_root(), day) if self.cfg.use_production_history else None
 
         hot_pool: Optional[Any] = None
-        _use_hot_pool = enable_hot_pool if enable_hot_pool is not None else self.cfg.enable_hot_pool
         if _use_hot_pool:
             from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig
             previous_pool = getattr(self, "last_hot_pool", None)
@@ -954,7 +1016,8 @@ class DayReplay:
                 self.engine.cuts = cross_section_cuts(self._rar_by_t)
 
             # 相对强度：个股 5 根 bar 收益 - 全池等权 5 根 bar 收益
-            ret5_arr = ret5_mat[:, t]
+            ret5_arr = ((close / np.maximum(mat["close"][:, t - 5], 1e-9) - 1.0) * 100.0
+                        if t >= 5 else np.full(n_code, np.nan))
             mkt_ret5 = float(np.nanmean(ret5_arr)) if np.isfinite(ret5_arr).any() else 0.0
             mkt_pct = float(np.mean(pct[v])) if v.any() else 0.0
             mkt_median_pct = float(np.median(pct[v])) if v.any() else None
@@ -2058,14 +2121,17 @@ class DayReplay:
 
 def _roll_mean(mat: np.ndarray, w: int) -> np.ndarray:
     """按行滚动均值（忽略 NaN），用于量比/振幅基准，避免循环里反复切片。"""
-    v = np.nan_to_num(mat, nan=0.0)
-    c = np.isfinite(mat).astype("float64")
-    cs = np.cumsum(v, axis=1)
-    cc = np.cumsum(c, axis=1)
-    out = np.full_like(mat, np.nan)
-    out[:, :w] = cs[:, :w] / np.maximum(cc[:, :w], 1.0)
-    if mat.shape[1] > w:
-        out[:, w:] = (cs[:, w:] - cs[:, :-w]) / np.maximum(cc[:, w:] - cc[:, :-w], 1.0)
+    out = np.empty_like(mat)
+    for start in range(0, len(mat), 128):
+        bars = mat[start:start + 128]
+        result = out[start:start + 128]
+        cs = np.nan_to_num(bars, nan=0.0)
+        cc = np.isfinite(bars).astype("float64")
+        np.cumsum(cs, axis=1, out=cs)
+        np.cumsum(cc, axis=1, out=cc)
+        result[:, :w] = cs[:, :w] / np.maximum(cc[:, :w], 1.0)
+        if mat.shape[1] > w:
+            result[:, w:] = (cs[:, w:] - cs[:, :-w]) / np.maximum(cc[:, w:] - cc[:, :-w], 1.0)
     return out
 
 
@@ -2132,11 +2198,11 @@ def _future_extremes(close: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     fut_min = np.full_like(close, np.nan)
     for i in range(n_code):
         rev = close[i][::-1]
-        fut_max[i] = np.fmax.accumulate(rev)[::-1]
-        fut_min[i] = np.fmin.accumulate(rev)[::-1]
-    if n_t > 1:
-        fut_max = np.concatenate([fut_max[:, 1:], np.full((n_code, 1), np.nan)], axis=1)
-        fut_min = np.concatenate([fut_min[:, 1:], np.full((n_code, 1), np.nan)], axis=1)
+        if n_t > 1:
+            fut_max[i, :-1] = np.fmax.accumulate(rev[:-1])[::-1]
+            fut_min[i, :-1] = np.fmin.accumulate(rev[:-1])[::-1]
+        elif n_t:
+            fut_max[i, 0] = fut_min[i, 0] = close[i, 0]
     return fut_max, fut_min
 
 

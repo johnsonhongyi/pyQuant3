@@ -27,7 +27,13 @@ def qapp():
     from PyQt6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication(["fusion-posthoc-test"])
-    return app
+    yield app
+    # These tests pump events without app.exec(), so Qt never emits aboutToQuit.
+    from ats.ui.fusion_ladder_dialog import _CLOSING_DIALOGS
+
+    for dialog in tuple(_CLOSING_DIALOGS):
+        dialog._wait_fusion_workers_on_quit()
+    app.processEvents()
 
 
 def test_replay_records_posthoc_fields():
@@ -494,6 +500,39 @@ def test_missing_minute_day_never_falls_back_to_another_day(qapp, monkeypatch):
     worker.failed.connect(errors.append)
     worker.run()
     assert errors and not done
+
+
+def test_application_quit_drains_deferred_fusion_close(qapp):
+    from threading import Event
+
+    from PyQt6.QtCore import QThread
+    from ats.ui import fusion_ladder_dialog as ui
+
+    started = Event()
+
+    class WaitingWorker(QThread):
+        def run(self):
+            started.set()
+            while not self.isInterruptionRequested():
+                self.msleep(2)
+
+    dlg = ui.FusionLadderDialog()
+    worker = WaitingWorker(dlg)
+    dlg._follow_worker = worker
+    worker.finished.connect(dlg._release_finished_worker)
+    try:
+        worker.start()
+        assert started.wait(2)
+        dlg.close()
+        assert dlg in ui._CLOSING_DIALOGS
+        qapp.aboutToQuit.emit()
+        assert not worker.isRunning()
+        qapp.processEvents()
+        assert dlg not in ui._CLOSING_DIALOGS
+        assert dlg._minute_cache_pin is None
+    finally:
+        dlg._wait_fusion_workers_on_quit()
+        qapp.processEvents()
 
 
 def test_persistence_rejects_2024_timestamp_before_opening_2026_file(monkeypatch):

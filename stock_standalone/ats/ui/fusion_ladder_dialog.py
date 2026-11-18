@@ -82,7 +82,7 @@ from ats.fusion.adapter import today_str
 from ats.performance_trace import perf_logger
 from ats.fusion.names import name_of
 from ats.fusion.panel import build_panel, render_panel
-from ats.fusion.replay import DayReplay, ReplayConfig, render_focus, render_report
+from ats.fusion.replay import DayReplay, ReplayConfig, render_focus, render_report, retain_minute_cache
 from ats.fusion.review import load_records, render_markdown, suggest_cuts, summarize
 from ats.fusion.tracker import deploy_path
 from ats.ui.fusion_focus_item import FusionFocusItem
@@ -1790,6 +1790,8 @@ class ReplayWorker(QThread):
     progress = pyqtSignal(int, int)
     done = pyqtSignal(object)
     failed = pyqtSignal(str)
+    already_archived = pyqtSignal(str, str)
+    auto_close_deferred = pyqtSignal(str)
 
     def __init__(self, day: str, focus: List[str], top_n: int = 300, step: int = 1,
                  cuts_mode: str = "percentile", parent=None, iterate=False, history_root=""):
@@ -1801,46 +1803,89 @@ class ReplayWorker(QThread):
         self.cuts_mode = cuts_mode
         self.iterate = iterate
         self.history_root = history_root
+        self.auto_close_day = ""
 
     def _on_progress(self, cur: int, total: int) -> None:
-        # 进度回调是唯一贯穿全程的钩子：在这里响应取消，退出时才能及时收敛线程
+        # 回放主循环在进度回调中响应取消。
         if self.isInterruptionRequested():
             raise _ReplayCancelled()
         self.progress.emit(cur, total)
 
     def run(self) -> None:  # noqa: D401
+        from concurrent.futures import CancelledError
+        from contextlib import ExitStack
         try:
-            rp = DayReplay(config=ReplayConfig(
-                top_n=self.top_n, step=self.step,
-                focus_codes=tuple(self.focus), cuts_mode=self.cuts_mode,
-                persist_context=False, market_path=os.devnull, max_records=100000,
-                history_root=self.history_root, use_production_history=False,
-                enable_hot_pool=True,
-            ))
-            if not rp.cache:
-                self.failed.emit("找不到分钟线缓存（cct ramdisk: minute_kline_cache.pkl）")
+            if not self.auto_close_day:
+                self._run_replay()
                 return
-            day = self.day or (rp.days()[-1] if rp.days() else today_str())
-            days = [d for d in rp.days() if d <= day]
-            if day not in days:
-                self.failed.emit("{} 不在分钟缓存中".format(day))
-                return
-            from ats.fusion.iteration import run_iterations
-            selected = days[-5:] if self.iterate else [day]
-            def on_iteration_progress(index, count, cur, total):
-                self._on_progress(index * 100 + int(cur * 100 / max(1, total)), count * 100)
-            output = run_iterations(days=selected, focus=self.focus, replay=rp, history_root=self.history_root or None, progress=on_iteration_progress)
-            if self.iterate:
-                self.done.emit(output)
-            else:
-                output["last_result"].meta["iteration_dir"] = output["run_dir"]
-                from ats.fusion.iteration import render_iteration
-                output["last_result"].meta["iteration_report"] = render_iteration(output)
-                self.done.emit(output["last_result"])
-        except _ReplayCancelled:
+            from ats.fusion.iteration import _completed_auto_close, _iteration_output_root
+            from ats.ui.styles import _config_process_lock
+            output_root = _iteration_output_root()
+            os.makedirs(output_root, exist_ok=True)
+            # Cross-session owner lock. Contention returns to the regular retry timer.
+            with ExitStack() as locks:
+                try:
+                    locks.enter_context(_config_process_lock(os.path.join(output_root, ".auto-close"), timeout_ms=0))
+                except TimeoutError:
+                    self.auto_close_deferred.emit(self.auto_close_day)
+                    return
+                if self.isInterruptionRequested():
+                    raise CancelledError()
+                existing = _completed_auto_close(output_root, self.auto_close_day)
+                if existing is not None:
+                    self._save_auto_replay_day()
+                    self.already_archived.emit(self.auto_close_day, str(existing))
+                else:
+                    self._run_replay(output_root)
+        except (_ReplayCancelled, CancelledError):
             logger.info("[FusionLadder] 回放已按请求中断")
         except Exception as exc:  # 线程内异常必须自己吞，否则整个窗口崩
             self.failed.emit("{}: {}".format(type(exc).__name__, exc))
+
+    def _save_auto_replay_day(self):
+        day = self.auto_close_day
+        try:
+            if not save_config_node("fusion_last_auto_replay_day", day):
+                logger.warning("[FusionLadder] 收盘回放 %s 已归档，完成日期持久化失败", day)
+        except OSError:
+            logger.warning("[FusionLadder] 收盘回放 %s 已归档，完成日期持久化失败", day, exc_info=True)
+
+    def _run_replay(self, output_root=None):
+        from ats.fusion.iteration import render_iteration, run_iterations
+        rp = DayReplay(config=ReplayConfig(
+            top_n=self.top_n, step=self.step,
+            focus_codes=tuple(self.focus), cuts_mode=self.cuts_mode,
+            persist_context=False, market_path=os.devnull, max_records=100000,
+            history_root=self.history_root, use_production_history=False,
+            enable_hot_pool=True,
+        ))
+        if not rp.cache:
+            self.failed.emit("找不到分钟线缓存（cct ramdisk: minute_kline_cache.pkl）")
+            return
+        available = rp.days()
+        day = self.auto_close_day or self.day or (available[-1] if available else today_str())
+        days = [d for d in available if d <= day]
+        if day not in days:
+            self.failed.emit("{} 不在分钟缓存中".format(day))
+            return
+        selected = days[-5:] if self.iterate else [day]
+
+        def on_iteration_progress(index, count, cur, total):
+            self._on_progress(index * 100 + int(cur * 100 / max(1, total)), count * 100)
+
+        output = run_iterations(days=selected, focus=self.focus, replay=rp, output_root=output_root,
+                                history_root=self.history_root or None, progress=on_iteration_progress,
+                                should_cancel=self.isInterruptionRequested, auto_close_day=self.auto_close_day)
+        del rp  # Let replay-only tracking and caches go before notifying the UI.
+        if self.auto_close_day:
+            self._save_auto_replay_day()
+        if self.iterate:
+            self.done.emit(output)
+        else:
+            result = output["last_result"]
+            result.meta["iteration_dir"] = output["run_dir"]
+            result.meta["iteration_report"] = render_iteration(output)
+            self.done.emit(result)
 
 
 class CrossDayWorker(QThread):
@@ -1853,6 +1898,7 @@ class CrossDayWorker(QThread):
         self.root = root
         self.replay_run = replay_run
         self.shadow_summary_cache = {}
+        self.replay_summary_cache = {}
 
     def run(self):
         from concurrent.futures import CancelledError
@@ -1875,7 +1921,8 @@ class CrossDayWorker(QThread):
                                          os.path.join(get_app_root(), "logs", "fusion_iterations"),
                                          os.path.join(get_app_root(), "artifacts", "fusion_research", "iterations")],
                                         self.day, self.replay_run, price_days=self.days,
-                                        minute_cache=minute_cache, should_cancel=self.isInterruptionRequested)
+                                        minute_cache=minute_cache, should_cancel=self.isInterruptionRequested,
+                                        cache=self.replay_summary_cache)
             if self.isInterruptionRequested():
                 return
             self.done.emit({"signals": signals, "paper": paper, "root": self.root,
@@ -1883,7 +1930,7 @@ class CrossDayWorker(QThread):
                             "requested_replay": self.replay_run}, self.day)
         except CancelledError:
             return
-        except (OSError, ValueError, TypeError, KeyError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
             self.failed.emit("跨日/PAPER读取失败：{}".format(exc))
 
 
@@ -1987,12 +2034,17 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._worker: Optional[ReplayWorker] = None
         self._follow_worker = None
         self._shadow_summary_cache = {}
+        self._replay_summary_cache = {}
+        self._minute_cache_pin = retain_minute_cache()
+        QApplication.instance().aboutToQuit.connect(self._wait_fusion_workers_on_quit)
         self._result = None
         self._replay_follow_dir = ""
         self._replay_days: List[str] = []
 
         # 盘后自动沉淀与每日上下文定时检查
         self._last_auto_settle_day = str(load_config_node("fusion_last_auto_settle_day", ""))
+        self._auto_replay_day = str(load_config_node("fusion_last_auto_replay_day", ""))
+        self._auto_replay_retry = ("", 0.0)
         self._closing_settle_timer = QTimer(self)
         self._closing_settle_timer.timeout.connect(self._check_and_auto_settle_closing)
         self._closing_settle_timer.start(15000)
@@ -3950,8 +4002,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     self.refresh_live()
 
             # 2. 盘后自动沉淀：15:00 以后自动执行收盘持久化（仅限工作日/交易日执行）
-            if is_trade_day and t_str >= "15:00:00" and self._last_auto_settle_day != cur_today:
-                self._execute_closing_session_settlement(cur_today)
+            if is_trade_day and t_str >= "15:00:00":
+                if self._last_auto_settle_day != cur_today:
+                    self._execute_closing_session_settlement(cur_today)
+                else:
+                    self._maybe_auto_replay_after_close(cur_today)
         except Exception as exc:
             logger.warning(f"[FusionLadderDialog] 自动沉淀巡检异常: {exc}")
 
@@ -3990,16 +4045,24 @@ class FusionLadderDialog(QWidget, WindowMixin):
             logger.warning(f"[FusionLadderDialog] 收盘沉淀失败: {e}")
 
     def _maybe_auto_replay_after_close(self, day: str) -> None:
-        """收盘后自动回放一次，把 T+1/信号面板/验收 三张表补齐（每日一次，可配置关闭）。"""
+        """Retry this trade day's replay until a worker commits the archive."""
         try:
-            if not bool(load_config_node("fusion_auto_replay_after_close", True)):
+            if getattr(self, "_is_closing", False) or self._auto_replay_day == day or self._worker is not None:
                 return
-            if getattr(self, "_auto_replay_day", "") == day:
-                return
-            if self._worker is not None and self._worker.isRunning():
+            if any(getattr(dialog._worker, "auto_close_day", "") == day for dialog in _CLOSING_DIALOGS):
                 return
             result = self._result
-            if result is not None and str(getattr(result, "day", "")) == day:
+            if result is not None and result.day == day and result.meta.get("iteration_dir"):
+                return
+            now = time.monotonic()
+            retry_day, retry_at = self._auto_replay_retry
+            if retry_day == day and now < retry_at:
+                return
+            self._auto_replay_retry = (day, now + 60)
+            if load_config_node("fusion_last_auto_replay_day", "") == day:
+                self._auto_replay_day = day
+                return
+            if not bool(load_config_node("fusion_auto_replay_after_close", True)):
                 return
             idx = self.cmb_replay_day.findText(day)
             if idx < 0:
@@ -4007,10 +4070,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self._set_status("状态：自动收盘沉淀已完成；该日分时缓存待核验，未启动回放")
                 return
             self.cmb_replay_day.setCurrentIndex(idx)
-            self._auto_replay_day = day
             logger.info("[FusionLadder] 收盘后自动回放 %s：补齐 T+1/信号面板/验收复盘", day)
-            self._start_worker([])
-            self._set_status(f"状态：今日收盘上下文已自动沉淀，自动回放 {day} 中…")
+            if self._start_worker([], auto_close_day=day):
+                self._set_status(f"状态：今日收盘上下文已自动沉淀，自动回放 {day} 中…")
         except Exception as exc:
             logger.warning("[FusionLadder] 收盘后自动回放触发失败: %s", exc)
 
@@ -6260,14 +6322,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
     # ------------------------------------------------------------------
     # 回放与回补持久化
     # ------------------------------------------------------------------
-    def _start_worker(self, focus: List[str], iterate: bool = False) -> None:
-        if self._worker is not None and self._worker.isRunning():
+    def _start_worker(self, focus: List[str], iterate: bool = False, *, auto_close_day="") -> bool:
+        if self._worker is not None:
             self._set_status("状态：回放进行中，请稍候…")
-            return
+            return False
         day = self.cmb_replay_day.currentText().strip()
         if not day:
             self._set_status("状态：无已核验的回放日期，请刷新回放日历")
-            return
+            return False
         # worker 每次读取最新缓存校验日期，不能用上次日历快照阻止新增交易日。
         self.progress.setValue(0)
         self.btn_run.setEnabled(False)
@@ -6276,16 +6338,26 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._set_status("状态：回放 {} 中…".format(day))
         self.lbl_status.setStyleSheet("color:#ffd75e; font-weight:bold;")
 
-        self._worker = ReplayWorker(
-            day=day, focus=focus, top_n=self.spin_top.value(),
-            step=int(self.cmb_step.currentData() or 1),
-            parent=self, iterate=iterate, history_root=os.path.abspath(self.ed_trade_root.text().strip()),
-        )
-        self._worker.progress.connect(self._on_progress)
-        self._worker.done.connect(self._on_iteration_done if iterate else self._on_replay_done)
-        self._worker.failed.connect(self._on_replay_failed)
-        self._worker.finished.connect(self._release_finished_worker)
-        self._worker.start()
+        try:
+            self._worker = ReplayWorker(
+                day=day, focus=focus, top_n=self.spin_top.value(),
+                step=int(self.cmb_step.currentData() or 1),
+                parent=self, iterate=iterate, history_root=os.path.abspath(self.ed_trade_root.text().strip()),
+            )
+            self._worker.auto_close_day = auto_close_day
+            self._worker.progress.connect(self._on_progress)
+            self._worker.done.connect(self._on_iteration_done if iterate else self._on_replay_done)
+            self._worker.failed.connect(self._on_replay_failed)
+            self._worker.already_archived.connect(self._on_auto_replay_archived)
+            self._worker.auto_close_deferred.connect(self._on_auto_replay_deferred)
+            self._worker.finished.connect(self._release_finished_worker)
+            self._worker.start()
+        except Exception as exc:
+            if self._worker is not None:
+                self._worker.deleteLater()
+            self._worker = None
+            self._on_replay_failed(str(exc))
+            return False
         # 进程退出时若回放线程仍在跑，QThread 被销毁会触发 Qt Fatal；退出前做一次有界等待
         try:
             import atexit
@@ -6295,6 +6367,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self._exit_wait_registered = True
         except Exception:
             pass
+        return True
 
     def _wait_worker_on_exit(self) -> None:
         try:
@@ -6314,11 +6387,37 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def _on_replay_failed(self, msg: str) -> None:
         if getattr(self, "_is_closing", False):
             return
+        day = getattr(self.sender(), "auto_close_day", "")
+        if day:
+            self._auto_replay_retry = (day, time.monotonic() + 60)
         self.btn_run.setEnabled(True)
         self.btn_focus.setEnabled(True)
         self.btn_iteration.setEnabled(True)
         self._set_status("状态：回放失败 — {}".format(msg))
         self.lbl_status.setStyleSheet("color:#ff5c5c; font-weight:bold;")
+
+    def _on_auto_replay_archived(self, day, run_dir):
+        self._auto_replay_day = day
+        if getattr(self, "_is_closing", False):
+            return
+        self._replay_follow_dir = run_dir
+        self.btn_run.setEnabled(True)
+        self.btn_focus.setEnabled(True)
+        self.btn_iteration.setEnabled(True)
+        self.progress.setValue(100)
+        self._set_status("状态：{} 收盘回放已归档".format(day))
+        self.lbl_status.setStyleSheet("color:#8fd18f; font-weight:bold;")
+        self._refresh_cross_day_if_visible()
+
+    def _on_auto_replay_deferred(self, day):
+        if getattr(self, "_is_closing", False):
+            return
+        self._auto_replay_retry = (day, time.monotonic() + 60)
+        self.btn_run.setEnabled(True)
+        self.btn_focus.setEnabled(True)
+        self.btn_iteration.setEnabled(True)
+        self._set_status("状态：等待其他会话完成 {} 收盘回放".format(day))
+        self.lbl_status.setStyleSheet("color:#ffd75e; font-weight:bold;")
 
     def _persist_replay_shadow_and_context(self, result) -> int:
         """停用旧回补入口；独立回放由 run_iterations 写入隔离档案。"""
@@ -6326,12 +6425,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
         return 0
 
     def _on_replay_done(self, result) -> None:
+        run_dir = result.meta.get("iteration_dir") or ""
+        day = getattr(self.sender(), "auto_close_day", "")
+        if day and day == result.day and run_dir:
+            self._auto_replay_day = day
         if getattr(self, "_is_closing", False):
             return
         self._result = result
         self._hot_pool_use_replay = True
         self.refresh_hot_pool()
-        run_dir = result.meta.get("iteration_dir") or ""
         if run_dir and run_dir != self._replay_follow_dir:
             self._replay_follow_dir = run_dir
             self._start_cross_day(self.cmb_day.currentText().strip() or result.day)
@@ -6564,8 +6666,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
         root = os.path.abspath(self.ed_trade_root.text().strip())
         self._follow_worker = CrossDayWorker(days, day, self, root=root, replay_run=self._replay_follow_dir)
         self._follow_worker.shadow_summary_cache = self._shadow_summary_cache
+        self._follow_worker.replay_summary_cache = self._replay_summary_cache
         self._follow_worker.done.connect(self._render_cross_day)
-        self._follow_worker.failed.connect(self.lbl_paper_status.setText)
+        self._follow_worker.failed.connect(self._on_cross_day_failed)
         self._follow_worker.finished.connect(self._on_follow_finished)
         self._follow_worker.finished.connect(self._release_finished_worker)
         self._follow_worker.start()
@@ -6577,6 +6680,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if pending:
             self._follow_pending_day = None
             QTimer.singleShot(0, lambda: self._start_cross_day(pending))
+
+    def _on_cross_day_failed(self, message) -> None:
+        if not getattr(self, "_is_closing", False):
+            self.lbl_paper_status.setText(message)
 
     def _refresh_cross_day_if_visible(self) -> None:
         if self.isVisible() and self.tabs.currentIndex() in (7, 8):
@@ -6740,6 +6847,20 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if getattr(self, "_close_pending", False):
             self.close()
 
+    def _active_fusion_workers(self):
+        return [worker for worker in (getattr(self, "_calendar_worker", None), self._worker, self._follow_worker)
+                if worker is not None and worker.isRunning()]
+
+    def _wait_fusion_workers_on_quit(self):
+        # The Qt application owns the widgets and cannot defer their destruction
+        # once the main event loop stops processing finished signals.
+        self._is_closing = True
+        active = self._active_fusion_workers()
+        for worker in active:
+            worker.requestInterruption()
+        for worker in active:
+            worker.wait()
+
     def closeEvent(self, event) -> None:  # noqa: N802
         """Hide immediately; finalize deletion only after Qt workers finish."""
         self._is_closing = True
@@ -6758,8 +6879,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._follow_pending_day = None
         if self.anim_group:
             self.anim_group.stop()
-        active = [w for w in (getattr(self, "_calendar_worker", None), self._worker, self._follow_worker)
-                  if w is not None and w.isRunning()]
+        active = self._active_fusion_workers()
         if active:
             self._close_pending = True
             _CLOSING_DIALOGS.add(self)  # Reopening may replace _INSTANCE before workers finish.
@@ -6771,6 +6891,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._close_pending = False
         _CLOSING_DIALOGS.discard(self)
         self._shadow_summary_cache.clear()
+        self._replay_summary_cache.clear()
+        self._minute_cache_pin = None
         self._result = self._hot_pool_replay_state = self._hot_pool_replay_result = None
         self._hot_pool_loaded_snapshot = self._hot_pool_poll_result = self._shadow_refresh_result = None
         self._loaded_live_rows = []

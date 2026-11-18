@@ -1,6 +1,7 @@
 """只读交易中心 PAPER 账本，投影跨日买卖过程；不创建内核、不生成订单。"""
 import json
 from collections import defaultdict, deque
+from concurrent.futures import CancelledError
 from datetime import datetime
 from pathlib import Path
 
@@ -43,9 +44,68 @@ def _shadow_files(root, asof_day, max_days=None):
     return [(day, day_paths(directories, day)) for day in days]
 
 
-def _group_shadow_day(paths, limit=None, should_cancel=None):
+_PAPER_FIELDS = (
+    "code", "name", "ts", "price", "trade_date", "writer_exe", "writer_pid", "source",
+    "patterns", "price_only", "_evidence_reason", "_track_stage", "fusion", "track",
+    "tracker", "observation_evidence",
+)
+_PAPER_INDEX = {name: i for i, name in enumerate(_PAPER_FIELDS)}
+_MISSING = object()
+_TRACK_WITHOUT_STAGE = {"stage": None}
+
+
+class _PaperFusion:
+    __slots__ = ("tier", "veto_reason")
+
+    def __init__(self, fusion):
+        self.tier = fusion.get("tier")
+        self.veto_reason = fusion.get("veto_reason")
+
+    def get(self, key):
+        return getattr(self, key, None)
+
+
+class _PaperInput:
+    __slots__ = ("values",)
+
+    def __init__(self, row):
+        self.values = tuple(row.get(key, _MISSING) for key in _PAPER_FIELDS)
+
+    def get(self, key, default=None):
+        index = _PAPER_INDEX.get(key)
+        if index is None:
+            return default
+        value = self.values[index]
+        return default if value is _MISSING else value
+
+    def __getitem__(self, key):
+        value = self.get(key, _MISSING)
+        if value is _MISSING:
+            raise KeyError(key)
+        return value
+
+
+def _paper_input(row):
+    fusion = row.get("fusion")
+    if isinstance(fusion, dict):
+        row["fusion"] = _PaperFusion(fusion)
+    for key, fields in (
+        ("track", ("stage",)),
+        ("tracker", ("stage",)),
+        ("observation_evidence", ("role", "freshness", "early_signals", "vwap")),
+    ):
+        value = row.get(key)
+        if isinstance(value, dict) and value:
+            projected = {field: value[field] for field in fields if field in value}
+            # A truthy track without a stage suppresses the legacy tracker fallback.
+            row[key] = projected or (_TRACK_WITHOUT_STAGE if key == "track" else None)
+    return _PaperInput(row)
+
+
+def _group_shadow_day(paths, limit=None, should_cancel=None, *, paper=False):
     from ats.fusion.shadow_io import _read_paths, record_ts
-    rows, bad = _read_paths(paths, packed=True, should_cancel=should_cancel)
+    rows, bad = _read_paths(paths, packed=True, should_cancel=should_cancel,
+                            project=_paper_input if paper else None)
     errors = len(bad)
     if limit and limit > 0:
         rows = sorted(rows, key=lambda row: record_ts(row) or 0)[-int(limit):]
@@ -65,6 +125,35 @@ def read_shadow_days(root, asof_day, max_days=None, max_records_per_day=None):
         series[day], bad = _group_shadow_day(paths, max_records_per_day)
         errors += bad
     return series, errors
+
+
+def _read_paper_observations(root, days, should_cancel=None):
+    """Fold full history one day at a time before replay, retaining only PAPER inputs."""
+    from ats.fusion.cross_day import _summarize_days
+    files = iter(_shadow_files(root, days[-1]))
+    pending = next(files, None)
+    errors, failure = 0, None
+    first, observations = {}, {}
+    for day in days:
+        while pending is not None and pending[0] <= day:
+            shadow_day, paths = pending
+            pending = next(files, None)
+            by_code, bad = _group_shadow_day(paths, should_cancel=should_cancel, paper=True)
+            errors += bad
+            if failure is None:
+                try:
+                    _summarize_days(((shadow_day, by_code),), day,
+                                    should_cancel=should_cancel, first_observations=first)
+                except CancelledError:
+                    raise
+                except Exception as exc:
+                    # Re-raise at the original PAPER review phase, preserving failed manifests.
+                    # Traceback frames would otherwise retain a whole raw day during replay.
+                    failure = exc.with_traceback(None)
+                    failure.__context__ = failure.__cause__ = None
+            del by_code
+        observations[day] = failure if failure is not None else list(first.values())
+    return observations, errors
 
 
 def read_cross_day_signals(root, asof_day, cache, should_cancel=None):

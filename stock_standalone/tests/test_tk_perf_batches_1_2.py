@@ -2786,3 +2786,527 @@ def test_next_history_transport_keeps_trade_days_separate(tmp_path):
     finally:
         client.close()
 
+
+@lru_cache(maxsize=1)
+def _gap_legacy_counter():
+    import subprocess
+    from typing import Optional
+    source = subprocess.run(["git", "show", "4e1666ca:stock_standalone/realtime_data_service.py"],
+                            check=True, capture_output=True, encoding="utf-8").stdout
+    cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == "MinuteKlineCache")
+    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "count_gaps")
+    ns = dict(Optional=Optional)
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "legacy_gap_counter", "exec"), ns)
+    return ns["count_gaps"]
+
+
+def _gap_fixture(monkeypatch):
+    import global_favorites
+    import trading_kernel.kernel_service as kernel
+    from realtime_data_service import MinuteKlineCache
+    from trading_kernel.execution.paper_adapter import PaperExecutionAdapter
+    from trading_kernel.execution.confirm_adapter import ConfirmExecutionAdapter
+    cache = MinuteKlineCache(max_len=200)
+    cache._shared_cache = {f"{i:06d}": [None] * n for i, n in [(1, 3), (2, 1), (3, 0), (4, 200), (5, 1), (6, 1), (7, 1)]}
+    cache._v_reversal_pool = {"000002"}
+    cache._consolidation_flags = {"000003": {"phase": "WATCH"}, "000010": {"phase": "INIT"}}
+    cache._supplemented_codes = {"000004", "000009"}
+    favorites = {"000001", "000008"}
+    favorite_getter = Mock(side_effect=lambda: set(favorites))
+    monkeypatch.setattr(global_favorites, "GlobalFavoriteManager", lambda: SimpleNamespace(get_favorite_stocks=favorite_getter))
+    paper = PaperExecutionAdapter.__new__(PaperExecutionAdapter)
+    paper.account = SimpleNamespace(positions={"000005": SimpleNamespace(to_dict=lambda: dict(
+        volume=100., entry_price=10., entry_time="2026-11-18T09:30:00"))})
+    paper.orders = [dict(code="000005", action="BUY", volume=100., price=10., timestamp="2026-11-18T09:30:00")]
+    confirm = ConfirmExecutionAdapter.__new__(ConfirmExecutionAdapter)
+    confirm.underlying_adapter = paper
+    broker = SimpleNamespace(get_positions=Mock(return_value={"000006": {}, "000011": {}}))
+    service = SimpleNamespace(paper_adapter=paper, confirm_adapter=confirm, broker_adapter=broker)
+    factory = Mock(return_value=service)
+    monkeypatch.setattr(kernel, "get_kernel_service", factory)
+    return SimpleNamespace(cache=cache, favorites=favorites, favorite_getter=favorite_getter,
+                           paper=paper, confirm=confirm, broker=broker, service=service, factory=factory)
+
+
+@pytest.mark.parametrize("threshold", [-1, 0, 2, 3, 200])
+@pytest.mark.parametrize("requested", [None, set(), {"000003", "000008", "000009", "000010", "000011", "000012"}])
+def test_gap_batch_matches_legacy_sources_and_missing_empty_rules(monkeypatch, threshold, requested):
+    fixture = _gap_fixture(monkeypatch)
+    fixture.cache._publisher = SimpleNamespace(racing_detector=SimpleNamespace(stock_selector_seeds={"000012": {}}))
+    expected = _gap_legacy_counter()(fixture.cache, threshold, requested)
+    assert fixture.cache.count_gaps(threshold, requested) == expected
+
+
+def test_gap_batch_rebuilds_t1_once_without_kline_lock(monkeypatch):
+    import trading_kernel.t1_position_facts as facts
+    fixture = _gap_fixture(monkeypatch)
+    original = facts.build_t1_position_facts
+    held = []
+
+    def build(*args, **kwargs):
+        held.append(fixture.cache._lock._is_owned())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(facts, "build_t1_position_facts", build)
+    fixture.cache._shared_cache.update({f"{i:06d}": [None] for i in range(100, 1100)})
+    result = fixture.cache.count_gaps(active_codes=set(fixture.cache._shared_cache))
+    assert held == [False]
+    fixture.favorite_getter.assert_called_once()
+    fixture.factory.assert_called_once()
+    fixture.broker.get_positions.assert_called_once()
+    assert "000005" in result and "000006" in result
+
+
+def test_gap_slow_provider_allows_writer_and_returns_one_cache_snapshot(monkeypatch):
+    fixture = _gap_fixture(monkeypatch)
+    entered, release, written = threading.Event(), threading.Event(), threading.Event()
+    fixture.cache._shared_cache = {"000005": []}
+    lock_states, results, failures = [], [], []
+
+    def slow_positions():
+        lock_states.append(fixture.cache._lock._is_owned())
+        entered.set()
+        assert release.wait(4)
+        return {"000005": {}}
+
+    fixture.paper.get_positions = slow_positions
+
+    def scan():
+        try: results.append(fixture.cache.count_gaps(threshold=2))
+        except Exception as exc: failures.append(exc)
+
+    def write():
+        with fixture.cache._lock:
+            fixture.cache._shared_cache["000005"] = [None] * 3
+            fixture.cache._shared_cache["000007"] = []
+            fixture.cache._v_reversal_pool.add("000007")
+        written.set()
+
+    scanner, writer = threading.Thread(target=scan), threading.Thread(target=write)
+    try:
+        scanner.start()
+        assert entered.wait(2)
+        writer.start()
+        assert written.wait(1), "provider lookup still blocks the K-line writer"
+    finally:
+        release.set()
+        scanner.join(5)
+        if writer.ident is not None: writer.join(5)
+    assert not failures and results == [{"000005": 0}] and lock_states == [False]
+    assert fixture.cache.count_gaps(threshold=2) == {"000007": 0}
+    assert not scanner.is_alive() and not writer.is_alive()
+
+
+def test_gap_membership_is_fresh_after_holdings_favorites_and_restore_changes(monkeypatch):
+    fixture = _gap_fixture(monkeypatch)
+    first = fixture.cache.count_gaps(active_codes={"000008"})
+    assert "000005" in first and "000008" in first
+    fixture.paper.account.positions.clear()
+    fixture.favorites.clear()
+    fixture.cache._v_reversal_pool.clear()
+    fixture.cache._consolidation_flags.clear()
+    fixture.cache._supplemented_codes.clear()
+    fixture.broker.get_positions.return_value = {"000007": {}}
+    assert fixture.cache.count_gaps(active_codes={"000008"}) == {"000007": 1}
+    fixture.cache.from_dict({"000007": []}, merge=False)
+    assert fixture.cache.count_gaps(active_codes={"000007"}) == {"000007": 0}
+    fixture.broker.get_positions.return_value = {}
+    assert fixture.cache.count_gaps(active_codes={"000007"}) == {}
+
+
+@pytest.mark.parametrize("stage", ["favorite", "paper", "confirm", "broker"])
+def test_gap_provider_failures_keep_legacy_source_precedence(monkeypatch, stage):
+    fixture = _gap_fixture(monkeypatch)
+    failure = RuntimeError("isolated provider failure")
+    if stage == "favorite": fixture.favorite_getter.side_effect = failure
+    elif stage == "paper": fixture.paper.get_positions = Mock(side_effect=failure)
+    elif stage == "confirm": fixture.confirm.get_positions = Mock(side_effect=failure)
+    else: fixture.broker.get_positions.side_effect = failure
+    requested = {"000008", "000009", "000011"}
+    expected = _gap_legacy_counter()(fixture.cache, 200, requested)
+    assert fixture.cache.count_gaps(200, requested) == expected
+
+
+def test_gap_custom_confirm_getter_is_not_bypassed(monkeypatch):
+    fixture = _gap_fixture(monkeypatch)
+    fixture.confirm.get_positions = Mock(return_value={"000007": {}})
+    assert "000007" in fixture.cache.count_gaps()
+    fixture.confirm.get_positions.assert_called_once()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_gap_local_admission_never_initializes_unused_kernel(monkeypatch, empty):
+    fixture = _gap_fixture(monkeypatch)
+    fixture.cache._shared_cache = {} if empty else {"000002": []}
+    assert fixture.cache.count_gaps() == ({} if empty else {"000002": 0})
+    fixture.factory.assert_not_called()
+    fixture.favorite_getter.assert_not_called()
+
+
+def test_gap_custom_admission_predicate_keeps_order_and_runs_without_lock(monkeypatch):
+    fixture = _gap_fixture(monkeypatch)
+    called = []
+
+    def custom(code, publisher=None):
+        called.append((code, fixture.cache._lock._is_owned()))
+        return code == "000007"
+
+    fixture.cache.is_active_stock = custom
+    assert fixture.cache.count_gaps(active_codes={"000007", "000008"}) == {"000007": 1}
+    assert [code for code, _ in called[:7]] == list(fixture.cache._shared_cache)
+    assert not any(owned for _, owned in called)
+    fixture.factory.assert_not_called()
+
+
+def test_gap_fresh_trade_day_facts_and_recovery_gate_are_unchanged(monkeypatch):
+    import trading_kernel.t1_position_facts as facts
+    fixture = _gap_fixture(monkeypatch)
+    fixture.paper._execution_block_reason = "RESTORE_RECONCILIATION_FAILED"
+    day = [datetime.date(2026, 11, 18)]
+    monkeypatch.setattr(facts, "date", SimpleNamespace(today=lambda: day[0]))
+    outputs = []
+    for today in (datetime.date(2026, 11, 18), datetime.date(2026, 11, 19)):
+        day[0] = today
+        fixture.cache.count_gaps()
+        position = fixture.paper.get_positions()["000005"]
+        outputs.append((position["sellable_qty"], position["today_buy_qty"]))
+        assert fixture.paper._execution_block_reason == "RESTORE_RECONCILIATION_FAILED"
+    assert outputs == [(0., 100.), (100., 0.)]
+
+
+def test_gap_distinct_confirm_account_is_not_coalesced_with_paper(monkeypatch):
+    fixture = _gap_fixture(monkeypatch)
+    other = SimpleNamespace(get_positions=Mock(return_value={"000007": {}}))
+    fixture.confirm.underlying_adapter = other
+    result = fixture.cache.count_gaps()
+    assert "000005" in result and "000007" in result
+    other.get_positions.assert_called_once()
+
+
+def test_gap_phase_keys_can_change_during_local_snapshot(monkeypatch):
+    fixture = _gap_fixture(monkeypatch)
+    entered, resume = threading.Event(), threading.Event()
+
+    class Phase(dict):
+        def get(self, key, default=None):
+            entered.set()
+            assert resume.wait(3)
+            return super().get(key, default)
+
+    fixture.cache._consolidation_flags = {"000007": Phase(phase="WATCH")}
+    results, errors = [], []
+
+    def scan():
+        try: results.append(fixture.cache.count_gaps())
+        except Exception as exc: errors.append(exc)
+
+    thread = threading.Thread(target=scan)
+    try:
+        thread.start()
+        assert entered.wait(2)
+        # Wave-state discovery can publish new keys outside the K-line lock.
+        fixture.cache._consolidation_flags["000013"] = {"phase": "WATCH"}
+    finally:
+        resume.set()
+        thread.join(4)
+    assert not errors and len(results) == 1 and "000007" in results[0]
+    assert not thread.is_alive()
+
+
+
+@pytest.fixture
+def gap_publisher(monkeypatch, tmp_path):
+    import realtime_data_service as rds
+
+    pub = rds.DataPublisher.__new__(rds.DataPublisher)
+    pub.is_ready = True
+    pub.update_count = 15
+    pub.data_version = 0
+    pub._last_backfill_date = ""
+    pub._next_gap_check_ts = 0.0
+    pub.backfilled_codes_today = set()
+    pub.bad_gap_codes = set()
+    pub._bad_gap_date = datetime.date.today()
+    pub.bad_gap_codes_path = str(tmp_path / "bad_gap_codes.json")
+    pub.kline_cache = rds.MinuteKlineCache(max_len=10)
+    pub._stop_event = threading.Event()
+    pub._batch_update_lock = threading.RLock()
+    pub._gap_check_lock = threading.Lock()
+    pub._gap_commit_lock = threading.Lock()
+    pub._gap_retry_codes = set()
+    pub._backfill_lock = threading.Lock()
+    pub._pending_batch_lock = threading.Lock()
+    clock = [1000.0]
+    monkeypatch.setattr(rds, "time", SimpleNamespace(time=lambda: clock[0]))
+    pub._apply_batch = lambda frame: pub._schedule_gap_check(frame, clock[0])
+    yield pub, clock
+    pub._stop_event.set()
+    if pub._gap_check_lock.acquire(timeout=3):
+        pub._gap_check_lock.release()
+
+
+def wait_for_gap_scan(pub):
+    assert pub._gap_check_lock.acquire(timeout=3)
+    pub._gap_check_lock.release()
+
+
+def test_tk_slow_membership_does_not_hold_batch_lock(gap_publisher, monkeypatch):
+    import global_favorites
+
+    pub, _ = gap_publisher
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def favorites():
+        calls.append(True)
+        entered.set()
+        assert release.wait(3)
+        return {"000001"}
+
+    monkeypatch.setattr(global_favorites, "GlobalFavoriteManager", lambda: SimpleNamespace(get_favorite_stocks=favorites))
+    pub.recover_from_hdf5_by_codes = lambda _: pytest.fail("stopped scan started HDF5")
+    frame = pd.DataFrame({"code": ["000001"]})
+    pub.kline_cache._shared_cache["000001"] = range(8)
+    pub.update_batch(frame)
+    assert not calls
+    pub._next_gap_check_ts = 0
+    pub.kline_cache._shared_cache.clear()
+    pub.update_batch(frame)
+    try:
+        assert entered.wait(2)
+        fed = threading.Event()
+        next_batch = threading.Thread(target=lambda: (pub.update_batch(frame), fed.set()))
+        next_batch.start()
+        assert fed.wait(2)
+        next_batch.join(2)
+        assert len(calls) == 1
+        pub._stop_event.set()
+    finally:
+        release.set()
+        wait_for_gap_scan(pub)
+    assert pub.backfilled_codes_today == set()
+
+
+def test_tk_backfill_retries_lock_and_unavailable_hdf_before_marking(gap_publisher):
+    pub, clock = gap_publisher
+    pub.kline_cache._v_reversal_pool.add("000001")
+    frame = pd.DataFrame({"code": ["000001"]})
+    reads = []
+
+    def history(codes):
+        reads.append(codes)
+        frame = pd.DataFrame()
+        if len(reads) == 1:
+            frame.attrs["gap_recovery_unavailable"] = True
+        return frame
+
+    pub.recover_from_hdf5_by_codes = history
+    with pub._backfill_lock:
+        pub.update_batch(frame)
+        wait_for_gap_scan(pub)
+        assert not reads and not pub.backfilled_codes_today
+    clock[0] += 60
+    pub.update_batch(frame)
+    wait_for_gap_scan(pub)
+    assert reads == [["000001"]]
+    assert not pub.bad_gap_codes and not pub.backfilled_codes_today
+    clock[0] += 60
+    # The transiently deferred code is absent from the new quote packet.
+    pub.kline_cache._shared_cache["000002"] = range(8)
+    pub.update_batch(pd.DataFrame({"code": ["000002"]}))
+    wait_for_gap_scan(pub)
+    assert reads == [["000001"], ["000001"]]
+    assert pub.bad_gap_codes == pub.backfilled_codes_today == {"000001"}
+    with open(pub.bad_gap_codes_path, encoding="utf-8") as stream:
+        assert json.load(stream) == {"day": pub._bad_gap_date.isoformat(), "codes": ["000001"]}
+
+
+def test_tk_backfill_merges_success_before_marking_complete(gap_publisher):
+    pub, _ = gap_publisher
+    pub.kline_cache._v_reversal_pool.add("000001")
+    import numpy as np
+    start = int(datetime.datetime.fromisoformat("2025-06-09T09:40:00+08:00").timestamp())
+    frame = pd.DataFrame({"code": "000001", "time": start + np.arange(8) * 60,
+                          "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+                          "volume": 100.0, "cum_vol_start": np.arange(8) * 100.0})
+    pub.recover_from_hdf5_by_codes = lambda _: frame
+    pub.update_batch(frame[["code"]])
+    wait_for_gap_scan(pub)
+    assert len(pub.kline_cache._shared_cache["000001"]) == 8
+    assert pub.data_version == 1
+    assert pub.backfilled_codes_today == {"000001"} and not pub.bad_gap_codes
+
+
+def test_tk_gap_provider_failure_schedules_early_retry(gap_publisher, monkeypatch):
+    import global_favorites
+    import trading_kernel.kernel_service as kernel
+
+    pub, clock = gap_publisher
+    calls = []
+
+    def favorites():
+        calls.append(True)
+        if len(calls) == 1:
+            raise OSError("favorites busy")
+        return {"000001"}
+
+    monkeypatch.setattr(global_favorites, "GlobalFavoriteManager", lambda: SimpleNamespace(get_favorite_stocks=favorites))
+    monkeypatch.setattr(kernel, "get_kernel_service", lambda: None)
+    pub.recover_from_hdf5_by_codes = lambda _: pd.DataFrame()
+    frame = pd.DataFrame({"code": ["000001"]})
+    pub.update_batch(frame)
+    wait_for_gap_scan(pub)
+    assert pub._next_gap_check_ts == clock[0] + 60
+    assert not pub.backfilled_codes_today
+    assert pub._gap_retry_codes == {"000001"}
+    clock[0] += 60
+    pub.kline_cache._shared_cache["000002"] = range(8)
+    pub.update_batch(pd.DataFrame({"code": ["000002"]}))
+    wait_for_gap_scan(pub)
+    assert pub.backfilled_codes_today == {"000001"}
+
+
+def test_tk_short_history_is_retried_on_the_next_trading_day(gap_publisher, monkeypatch):
+    import realtime_data_service as rds
+
+    pub, clock = gap_publisher
+    dates = [datetime.datetime(2025, 6, 9, 10)]
+
+    class ClockDateTime(datetime.datetime):
+        @classmethod
+        def now(cls):
+            return dates[0]
+
+    monkeypatch.setattr(rds, "datetime", ClockDateTime)
+    calls = []
+    pub.kline_cache._v_reversal_pool.add("000001")
+    pub.recover_from_hdf5_by_codes = lambda codes: calls.append(codes) or pd.DataFrame()
+    frame = pd.DataFrame({"code": ["000001"]})
+
+    pub.update_batch(frame)
+    wait_for_gap_scan(pub)
+    assert pub.bad_gap_codes == {"000001"}
+    clock[0] += 901
+    pub.update_batch(frame)
+    wait_for_gap_scan(pub)
+    assert calls == [["000001"]]
+
+    dates[0] += datetime.timedelta(days=1)
+    clock[0] += 901
+    pub.update_batch(frame)
+    wait_for_gap_scan(pub)
+    assert calls == [["000001"], ["000001"]]
+    assert pub._bad_gap_date == dates[0].date()
+
+
+def test_tk_stop_during_blacklist_fsync_keeps_existing_snapshot(gap_publisher, monkeypatch):
+    import realtime_data_service as rds
+
+    pub, _ = gap_publisher
+    pub.kline_cache._v_reversal_pool.add("000001")
+    pub.recover_from_hdf5_by_codes = lambda _: pd.DataFrame()
+    entered, release = threading.Event(), threading.Event()
+    saves = []
+    pub.save_cache = lambda force: saves.append(force)
+    path = Path(pub.bad_gap_codes_path)
+    path.write_text('["000099"]', encoding="utf-8")
+    pub.bad_gap_codes.add("000099")
+
+    def slow_sync(fd):
+        entered.set()
+        assert release.wait(3)
+        os.fsync(fd)
+
+    os_api = SimpleNamespace(**vars(os))
+    os_api.fsync = slow_sync
+    monkeypatch.setattr(rds, "os", os_api)
+    try:
+        pub.update_batch(pd.DataFrame({"code": ["000001"]}))
+        assert entered.wait(2)
+        pub.stop()
+        assert saves == [True] and pub._stop_event.is_set()
+    finally:
+        release.set()
+        wait_for_gap_scan(pub)
+    assert pub.bad_gap_codes == {"000099"} and not pub.backfilled_codes_today
+    assert json.loads(path.read_text(encoding="utf-8")) == ["000099"]
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_tk_stop_during_numpy_merge_prevents_late_kline_publish(gap_publisher, monkeypatch):
+    import numpy as np
+    import realtime_data_service as rds
+
+    pub, _ = gap_publisher
+    codes = ["000001", "000002"]
+    pub.kline_cache._v_reversal_pool.update(codes)
+    start = int(datetime.datetime.fromisoformat("2025-06-09T09:40:00+08:00").timestamp())
+    frame = pd.DataFrame({"code": "000001", "time": start + np.arange(8) * 60,
+                          "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+                          "volume": 100.0, "cum_vol_start": np.arange(8) * 100.0})
+    frame = pd.concat([frame, frame.assign(code="000002")], ignore_index=True)
+    pub.kline_cache.from_dataframe(frame.groupby("code").head(1))
+    original = dict(pub.kline_cache._shared_cache)
+    pub.recover_from_hdf5_by_codes = lambda _: frame
+    saved = []
+
+    def save_cache(force):
+        if pub.kline_cache._lock.acquire(timeout=1):
+            try:
+                saved.append((force, dict(pub.kline_cache._shared_cache)))
+            finally:
+                pub.kline_cache._lock.release()
+
+    pub.save_cache = save_cache
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow_isin(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 2:
+            entered.set()
+            assert release.wait(3)
+        return np.isin(*args, **kwargs)
+
+    np_api = SimpleNamespace(**vars(np))
+    np_api.isin = slow_isin
+    monkeypatch.setattr(rds, "np", np_api)
+    try:
+        pub.update_batch(frame[["code"]])
+        assert entered.wait(2)
+        pub.stop()
+    finally:
+        release.set()
+        wait_for_gap_scan(pub)
+    assert saved == [(True, original)]
+    assert pub.kline_cache._shared_cache == original
+    assert pub.data_version == 0 and not pub.backfilled_codes_today and not pub.bad_gap_codes
+
+
+def test_tk_gap_merge_rebases_in_place_realtime_edits(gap_publisher, monkeypatch):
+    import numpy as np
+    import realtime_data_service as rds
+
+    pub, _ = gap_publisher
+    start = int(datetime.datetime.fromisoformat("2025-06-09T09:40:00+08:00").timestamp())
+    frame = pd.DataFrame({"code": "000001", "time": [start, start + 60], "close": [10.0, 11.0]})
+    cache = pub.kline_cache
+    cache.from_dataframe(frame.iloc[:1])
+    before, release = threading.Event(), threading.Event()
+
+    def delayed_isin(*args):
+        before.set()
+        assert release.wait(3)
+        return np.isin(*args)
+
+    monkeypatch.setattr(rds, "np", SimpleNamespace(**dict(vars(np), isin=delayed_isin)))
+    with ThreadPoolExecutor(1) as executor:
+        future = executor.submit(cache._restore_dataframe, frame, True)
+        try:
+            assert before.wait(2)
+            with cache._lock:
+                cache._shared_cache["000001"][-1].close = 12.5
+        finally:
+            release.set()
+        assert future.result(timeout=3)
+    assert list(cache._shared_cache["000001"].raw_array["close"]) == [12.5, 11.0]
