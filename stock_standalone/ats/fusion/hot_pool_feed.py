@@ -27,10 +27,11 @@ def verified_daily_mean(daily):
 def volume_profiles(replay, day, limit=5):
     days = [d for d in replay.days() if d < day][-limit:]
     profiles = {}
+    read_day = getattr(replay, "_read_day_volume", None) or getattr(replay, "_read_day", replay._slice_day)
     for code in replay.cache:
         rows = []
         for previous in days:
-            series = replay._slice_day(code, previous)
+            series = read_day(code, previous)
             if series is None:
                 continue
             sample = _volume_profile(series)
@@ -112,7 +113,7 @@ def _observer_volume_inputs(replay, day):
     native_days = [d for d in all_days if d <= day][-5:]
     needed = sorted(set(profile_days) | set(native_days))
     profiles, references = {}, {}
-    read_day = getattr(replay, "_read_day", replay._slice_day)
+    read_day = getattr(replay, "_read_day_volume", None) or getattr(replay, "_read_day", replay._slice_day)
     for code in replay.cache:
         samples, times, volumes = [], [], []
         for d in needed:
