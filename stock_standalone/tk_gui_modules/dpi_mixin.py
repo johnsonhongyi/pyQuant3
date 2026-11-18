@@ -33,7 +33,18 @@ BASE_POINT_SIZE = 9
 BASE_ROW_HEIGHT = 22
 
 def _virtual_screen_sig() -> tuple:
-    """虚拟桌面 (x, y, w, h)；用于检测远程改分辨率/多屏变化。"""
+    """虚拟桌面 (x, y, w, h)；优先计算多屏包围盒，异常或空列表时回退 GetSystemMetrics。"""
+    try:
+        import gui_utils
+        monitors = gui_utils.get_all_monitors()
+        if monitors:
+            min_x = min(m[0] for m in monitors)
+            min_y = min(m[1] for m in monitors)
+            max_x = max(m[2] for m in monitors)
+            max_y = max(m[3] for m in monitors)
+            return (min_x, min_y, max_x - min_x, max_y - min_y)
+    except Exception:
+        pass
     try:
         gm = ctypes.windll.user32.GetSystemMetrics
         return (gm(76), gm(77), gm(78), gm(79))
@@ -167,18 +178,35 @@ class DPIMixin:
             self.last_dpi_scale = scale
             self._dpi_last_wh = None
             self._dpi_screen_sig = sig
+            self._dpi_pending_screen_sig = (None, 0)
             return
 
         if state == 'normal' and w > 1 and h > 1:
             self._dpi_last_wh = (w, h)  # 变化前的最后一次稳定尺寸，作为缩放基准
         
-        # 检测屏幕分辨率几何改变（例如 RDP 调整了分辨率但 DPI 没变）
+        # 检测屏幕分辨率几何改变（例如 RDP 调整了分辨率但 DPI 没变；连续 2 次采样稳定才触发收敛）
         prev_sig = getattr(self, '_dpi_screen_sig', None)
-        self._dpi_screen_sig = sig
-        if prev_sig is not None and prev_sig != sig and state == 'normal':
-            logger.info(f"[DPI] 屏幕几何变化 {prev_sig} → {sig}，窗口收敛进可视区")
-            self._clamp_window_to_screen(self)
-            self._clamp_all_toplevels()
+        if prev_sig is None:
+            self._dpi_screen_sig = sig
+            self._dpi_pending_screen_sig = (None, 0)
+        elif prev_sig == sig:
+            self._dpi_pending_screen_sig = (None, 0)
+        else:
+            pending_sig, pending_cnt = getattr(self, '_dpi_pending_screen_sig', (None, 0))
+            if pending_sig == sig:
+                pending_cnt += 1
+            else:
+                pending_sig = sig
+                pending_cnt = 1
+            if pending_cnt >= 2:
+                self._dpi_screen_sig = sig
+                self._dpi_pending_screen_sig = (None, 0)
+                if state == 'normal':
+                    logger.info(f"[DPI] 屏幕几何变化 {prev_sig} → {sig}，窗口收敛进可视区")
+                    self._clamp_window_to_screen(self)
+                    self._clamp_all_toplevels()
+            else:
+                self._dpi_pending_screen_sig = (pending_sig, pending_cnt)
 
         # 轻量巡检：捕获在高 DPI 下新动态弹出的未适配子窗口 (1.5s 周期内自动对齐)
         if scale > 1.05 and state == 'normal':

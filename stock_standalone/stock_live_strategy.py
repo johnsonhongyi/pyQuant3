@@ -609,7 +609,7 @@ class StockLiveStrategy:
             logger.debug(f"ℹ️ StockLiveStrategy: 独立创建私有线程池 (Workers: {workers})")
         
         # ⭐ [NEW] 专门用于慢速 I/O、磁盘数据读取、告警播报和外部请求的独立线程池，彻底杜绝父子任务饥饿死锁
-        io_workers = min(32, (os.cpu_count() or 4) * 2)
+        io_workers = min(6, max(4, os.cpu_count() or 4))
         self._io_executor = ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="LiveStrategy_IO")
         # 协调器专用单线程执行器：避免 _check_strategies 等待 as_completed 占用共享计算线程池
         self._coord_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LiveStrategy_Coord")

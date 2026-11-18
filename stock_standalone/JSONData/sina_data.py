@@ -274,6 +274,8 @@ class Sina:
     _MEM_CACHE = _get_shared_res('_HG_SINA_HDF5_MEM_CACHE', dict)
     _LOAD_LOCK = _get_shared_res('_HG_SINA_HDF5_LOAD_LOCK', threading.RLock)
     _LOADING_ST = _get_shared_res('_HG_SINA_HDF5_LOADING', dict)
+    _LAST_MULTIINDEX_DF = None
+    _LAST_MULTIINDEX_META = {}
 
     grep_stock_detail: re.Pattern
     sina_stock_api: str
@@ -1135,6 +1137,68 @@ class Sina:
         if len(valid_results) == 0 and len(tasks) > 0:
             raise IOError("All Sina quote chunks failed to respond")
 
+    def _get_or_load_multiindex_hist(self, h5_mi_fname: str, h5_mi_table: str) -> pd.DataFrame:
+        """优先复用 25s 内进程级完整 MultiIndex 新鲜缓存，避免刚写盘后重读 265 万行。"""
+        now_ts = time.time()
+        with self._LOAD_LOCK:
+            cached_entry = Sina._LAST_MULTIINDEX_DF
+            cached_meta = Sina._LAST_MULTIINDEX_META
+        if (
+            isinstance(cached_entry, tuple)
+            and len(cached_entry) == 2
+            and cached_meta.get('table') == h5_mi_table
+            and cached_meta.get('is_full') is True
+        ):
+            cached_ts, cached_df = cached_entry
+            if 0.0 <= (now_ts - float(cached_ts)) < 25.0 and cached_df is not None and not cached_df.empty:
+                return cached_df
+
+        h5_hist = h5a.load_hdf_db(h5_mi_fname, h5_mi_table, timelimit=False)
+        if h5_hist is not None and not h5_hist.empty:
+            with self._LOAD_LOCK:
+                Sina._LAST_MULTIINDEX_DF = (time.time(), h5_hist)
+                Sina._LAST_MULTIINDEX_META = {'table': h5_mi_table, 'is_full': True}
+            return h5_hist
+
+        if isinstance(cached_entry, tuple) and len(cached_entry) == 2 and cached_meta.get('table') == h5_mi_table:
+            cached_ts, cached_df = cached_entry
+            if 0.0 <= (now_ts - float(cached_ts)) < 25.0 and cached_df is not None and not cached_df.empty:
+                return cached_df
+        return h5_hist
+
+    def _update_last_multiindex_cache(self, h5_mi_fname: str, h5_mi_table: str, df_mi_write: pd.DataFrame) -> None:
+        """在写盘后同步更新进程内 MultiIndex 内存表，供后续 25s 内的 fill_other_data 复用。"""
+        if df_mi_write is None or df_mi_write.empty:
+            return
+        try:
+            full_df = None
+            is_full = False
+            if hasattr(h5a, '_get_sina_history_if_current'):
+                entry = h5a._get_sina_history_if_current(h5_mi_fname, h5_mi_table)
+                if entry is not None and entry.get('df') is not None and not entry['df'].empty:
+                    full_df = entry['df']
+                    is_full = True
+
+            if full_df is None:
+                with self._LOAD_LOCK:
+                    prev_entry = Sina._LAST_MULTIINDEX_DF
+                    prev_meta = Sina._LAST_MULTIINDEX_META
+                prev_df = prev_entry[1] if (isinstance(prev_entry, tuple) and len(prev_entry) == 2) else None
+                prev_is_full = bool(prev_meta.get('is_full')) and prev_meta.get('table') == h5_mi_table
+                if prev_is_full and prev_df is not None and not prev_df.empty:
+                    merged = pd.concat([prev_df, df_mi_write])
+                    full_df = merged[~merged.index.duplicated(keep='last')]
+                    is_full = True
+                else:
+                    full_df = df_mi_write
+                    is_full = False
+
+            with self._LOAD_LOCK:
+                Sina._LAST_MULTIINDEX_DF = (time.time(), full_df)
+                Sina._LAST_MULTIINDEX_META = {'table': h5_mi_table, 'is_full': is_full}
+        except Exception as e:
+            log.debug(f"_update_last_multiindex_cache skipped: {e}")
+
     def fill_other_data(self, df):
         time_s = time.time()
         if df is None or len(df) == 0:
@@ -1167,7 +1231,7 @@ class Sina:
             h5_mi_fname = 'sina_MultiIndex_data'
             h5_mi_table = 'all_' + str(l_limit_time)
             # h5_hist = h5a.load_hdf_db(h5_mi_fname, h5_mi_table, timelimit=False, MultiIndex=True)
-            h5_hist = h5a.load_hdf_db(h5_mi_fname, h5_mi_table, timelimit=False)
+            h5_hist = self._get_or_load_multiindex_hist(h5_mi_fname, h5_mi_table)
             df_final = self._rebuild_agg_cache(h5_hist, df)
             # 此时内存缓存已由 _rebuild_agg_cache 设置好
         else:
@@ -1184,7 +1248,7 @@ class Sina:
                 l_limit_time = int(cct.sina_limit_time)
                 h5_mi_table = 'all_' + str(l_limit_time)
                 # h5_hist = h5a.load_hdf_db(h5_mi_fname, h5_mi_table, timelimit=False, MultiIndex=True)
-                h5_hist = h5a.load_hdf_db(h5_mi_fname, h5_mi_table, timelimit=False)
+                h5_hist = self._get_or_load_multiindex_hist(h5_mi_fname, h5_mi_table)
                 self._update_agg_cache(df, h5_hist)
                 agg_data = self.agg_cache.getkey('agg_metrics')
                 # ⚡ [CORE-FIX] 交换参数顺序：让新数据 df 覆盖旧缓存 agg_data
@@ -1723,7 +1787,9 @@ class Sina:
             
             try:
                 if is_workt_time and not self.readonly:
-                    h5a.write_hdf_db(h5_mi_fname, df_mi_write, table=h5_mi_table, index=False, baseCount=500, append=False, MultiIndex=True, sizelimit=cct.sina_MultiIndex_limit)
+                    wrote_ok = h5a.write_hdf_db(h5_mi_fname, df_mi_write, table=h5_mi_table, index=False, baseCount=500, append=False, MultiIndex=True, sizelimit=cct.sina_MultiIndex_limit)
+                    if wrote_ok:
+                        self._update_last_multiindex_cache(h5_mi_fname, h5_mi_table, df_mi_write)
                     log.info("Saved minimal mi_data: %s rows, cols: %s" % (len(df_mi_write), df_mi_write.columns.tolist()))
             except Exception as e:
                 log.error(f"HDF5 Write Error for {h5_mi_table}: {e}")

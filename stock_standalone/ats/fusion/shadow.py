@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
+import math
 import os
 import sys
 import threading
@@ -255,6 +256,7 @@ class FusionShadow:
         from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig
         self.hot_pool = HotPoolState(config=HotPoolCalibratedConfig())
         self._last_hot_pool_save_ts = 0.0
+        self._last_hot_pool_save_sig = None
         self._hot_pool_seeded_day = ""
         self._hot_pool_signal_queue = SimpleQueue()
         self._hot_pool_step_lock = threading.Lock()
@@ -1599,86 +1601,114 @@ class FusionShadow:
             # 2. 构造快照字典与实盘观察证据链 (包含逐股行情时间戳与真实量价门禁)
             quotes_map = {}
             obs_evidence_map = {}
-            idx_list = df_all_data.index.drop_duplicates()
-            c_px = df_all_data["trade"] if "trade" in df_all_data.columns else (df_all_data["price"] if "price" in df_all_data.columns else df_all_data.get("close"))
-            c_pct = df_all_data.get("percent") if "percent" in df_all_data.columns else df_all_data.get("pct")
-            c_vw = df_all_data.get("vwap")
-            c_vol = df_all_data.get("vol")
-            c_volume = df_all_data.get("volume")
-            ratio_semantics = str(df_all_data.attrs.get("ratio_semantics") or "").strip().lower()
-            volume_unit = str(df_all_data.attrs.get("volume_unit") or "").strip().lower()
-            vol_unit = str(df_all_data.attrs.get("vol_unit") or
-                           (volume_unit if c_volume is None else "")).strip().lower()
-            c_ratio_columns = [(name, df_all_data.get(name)) for name in ("vol_ratio", "volume_ratio")
-                               if name in df_all_data.columns]
-            c_legacy_ratio = df_all_data.get("ratio") if "ratio" in df_all_data.columns else None
-            c_open = df_all_data.get("open")
+            df_work = (
+                df_all_data[~df_all_data.index.duplicated(keep="first")]
+                if not df_all_data.index.is_unique
+                else df_all_data
+            )
+            idx_list = df_work.index.tolist()
+            cols = df_work.columns
+
+            def _extract_col_list(frame: Any, col_name: Optional[str]) -> Optional[List[Any]]:
+                if not col_name or col_name not in cols:
+                    return None
+                obj = frame[col_name]
+                if isinstance(obj, pd.DataFrame):
+                    obj = obj.iloc[:, 0]
+                return obj.tolist()
+
+            px_col = "trade" if "trade" in cols else ("price" if "price" in cols else ("close" if "close" in cols else None))
+            pct_col = "percent" if "percent" in cols else ("pct" if "pct" in cols else None)
+            amt_col = "turnover" if "turnover" in cols else ("amount" if "amount" in cols else None)
+            v_px = _extract_col_list(df_work, px_col)
+            v_pct = _extract_col_list(df_work, pct_col)
+            v_vw = _extract_col_list(df_work, "vwap")
+            v_vol = _extract_col_list(df_work, "vol")
+            v_volume = _extract_col_list(df_work, "volume")
+            attrs = df_all_data.attrs
+            ratio_semantics = str(attrs.get("ratio_semantics") or "").strip().lower()
+            volume_unit = str(attrs.get("volume_unit") or "").strip().lower()
+            vol_unit = str(attrs.get("vol_unit") or
+                           (volume_unit if v_volume is None else "")).strip().lower()
+            volume_ratio_source_attr = attrs.get("volume_ratio_source")
+            selection_evidence_map = attrs.get("selection_evidence") or {}
+            v_ratio_lists = [(name, _extract_col_list(df_work, name)) for name in ("vol_ratio", "volume_ratio")
+                             if name in cols]
+            v_legacy_ratio = _extract_col_list(df_work, "ratio")
+            v_open = _extract_col_list(df_work, "open")
+            v_low = _extract_col_list(df_work, "low")
+            v_high = _extract_col_list(df_work, "high")
             # 真实成交额：优先取新浪原生的 'turnover' (元)，若无则尝试 'amount'
-            c_amount = df_all_data.get("turnover") if "turnover" in df_all_data.columns else df_all_data.get("amount")
-            timestamp_columns = [(k, df_all_data[k]) for k in
+            v_amount = _extract_col_list(df_work, amt_col)
+            date_lists = [_extract_col_list(df_work, d) for d in ("dt", "trade_date", "date") if d in cols]
+            timestamp_columns = [(k, df_work[k]) for k in
                                  ("server_ts", "ticktime", "timestamp", "time", "timel")
-                                 if k in df_all_data.columns]
-            c_ts = timestamp_columns[0][1] if timestamp_columns else None
-            c_sig_bot = df_all_data.get("sig_bottom")
-            c_sig_launch = df_all_data.get("sig_launch")
-            c_sig_start = df_all_data.get("sig_start")
-            c_base = df_all_data.get("has_bottom_base")
-            if (c_ts is None or (c_vw is None and c_amount is None)) and getattr(self, "_hot_pool_source_warned_day", "") != day:
+                                 if k in cols]
+            timestamp_lists = [(k, _extract_col_list(df_work, k)) for k, _ in timestamp_columns]
+            v_hist_ratio = _extract_col_list(df_work, "history_volume_ratio")
+            v_sig_bot = _extract_col_list(df_work, "sig_bottom")
+            v_sig_launch = _extract_col_list(df_work, "sig_launch")
+            v_sig_start = _extract_col_list(df_work, "sig_start")
+            v_base = _extract_col_list(df_work, "has_bottom_base")
+            if (not timestamp_lists or (v_vw is None and v_amount is None)) and getattr(self, "_hot_pool_source_warned_day", "") != day:
                 self._hot_pool_source_warned_day = day
                 logger.warning("[FusionShadow] 热榜缺少报价时间或成交额/VWAP: time=%s vwap=%s amount=%s",
-                               c_ts is not None, c_vw is not None, c_amount is not None)
+                               bool(timestamp_lists), v_vw is not None, v_amount is not None)
 
-            def _to_float_scalar(series_or_val: Any, idx: Any, default: float = 0.0) -> float:
-                if series_or_val is None:
+            def _to_float_scalar(val: Any, default: float = 0.0) -> float:
+                if val is None:
                     return default
+                if isinstance(val, (int, float)):
+                    return float(val) if math.isfinite(val) else default
                 try:
-                    val = series_or_val.loc[idx] if hasattr(series_or_val, "loc") else series_or_val
-                    if hasattr(val, "iloc"):
-                        if len(val) == 0:
-                            return default
-                        val = val.iloc[0]
                     f = float(val)
-                    return f if np.isfinite(f) else default
+                    return f if math.isfinite(f) else default
                 except Exception:
                     return default
 
-            def _parse_signal_val(series_obj: Any, idx: Any) -> int:
-                if series_obj is None:
+            def _parse_signal_val(val: Any) -> int:
+                if val is None:
                     return 0
+                if isinstance(val, (int, float)):
+                    return 1 if math.isfinite(val) and val > 0.0 else 0
+                if isinstance(val, (np.integer, np.floating)):
+                    fv = float(val)
+                    return 1 if math.isfinite(fv) and fv > 0.0 else 0
+                if isinstance(val, str):
+                    return 1 if val.strip().lower() in ("1", "true", "t", "yes") else 0
                 try:
-                    val = series_obj.loc[idx]
-                    if hasattr(val, "iloc"):
-                        if len(val) == 0:
-                            return 0
-                        val = val.iloc[0]
-                    if val is None or (isinstance(val, float) and pd.isna(val)):
+                    if pd.isna(val):
                         return 0
-                    if isinstance(val, (int, float, np.integer, np.floating)):
-                        return 1 if float(val) > 0.0 else 0
                     s = str(val).strip().lower()
                     return 1 if s in ("1", "true", "t", "yes") else 0
                 except Exception:
                     return 0
 
+            def _is_two_dec(val: float) -> bool:
+                return math.isfinite(val) and val > 0.0 and abs(val * 100.0 - round(val * 100.0)) <= 1e-4
+
+            _ts_str_cache: Dict[str, float] = {}
+            _ts_day_cache: Dict[float, str] = {}
             row_errors = 0
-            for idx_c in idx_list:
+            for i, idx_c in enumerate(idx_list):
                 c6 = str(idx_c).split(".")[0].zfill(6)
                 try:
-                    px = _to_float_scalar(c_px, idx_c, 0.0)
+                    px = _to_float_scalar(v_px[i], 0.0) if v_px is not None else 0.0
                     if px <= 0.0:
                         continue
-                    pct_val = _to_float_scalar(c_pct, idx_c, float("nan"))
-                    if not np.isfinite(pct_val):
+                    pct_val = _to_float_scalar(v_pct[i], float("nan")) if v_pct is not None else float("nan")
+                    if not math.isfinite(pct_val):
                         continue
-                    raw_vol = _to_float_scalar(c_vol, idx_c, 0.0)
-                    raw_volume = _to_float_scalar(c_volume, idx_c, 0.0)
-                    amt_val = _to_float_scalar(c_amount, idx_c, 0.0)
-                    raw_vw = _to_float_scalar(c_vw, idx_c, 0.0)
-                    raw_open = _to_float_scalar(c_open, idx_c, 0.0) if c_open is not None else 0.0
-                    raw_low = _to_float_scalar(df_all_data["low"], idx_c, 0.0) if "low" in df_all_data.columns else 0.0
-                    raw_high = _to_float_scalar(df_all_data["high"], idx_c, 0.0) if "high" in df_all_data.columns else 0.0
+                    raw_vol = _to_float_scalar(v_vol[i], 0.0) if v_vol is not None else 0.0
+                    raw_volume = _to_float_scalar(v_volume[i], 0.0) if v_volume is not None else 0.0
+                    amt_val = _to_float_scalar(v_amount[i], 0.0) if v_amount is not None else 0.0
+                    raw_vw = _to_float_scalar(v_vw[i], 0.0) if v_vw is not None else 0.0
+                    raw_open = _to_float_scalar(v_open[i], 0.0) if v_open is not None else 0.0
+                    raw_low = _to_float_scalar(v_low[i], 0.0) if v_low is not None else 0.0
+                    raw_high = _to_float_scalar(v_high[i], 0.0) if v_high is not None else 0.0
                     low_val = raw_low if raw_low > 0.0 else px
                     high_val = raw_high if raw_high > 0.0 else px
+
                     def _price_in_range(value: float) -> bool:
                         return low_val > 0.0 and low_val * 0.95 <= value <= high_val * 1.05
 
@@ -1694,7 +1724,7 @@ class FusionShadow:
                                 vol_val, volume_source = raw_vol * 100.0, "vol_lots_inferred_normalized"
                         if amt_val > 0.0 and vol_val > 0.0:
                             amount_vwap = amt_val / vol_val
-                    elif c_vol is None and raw_volume > 0.0:
+                    elif v_vol is None and raw_volume > 0.0:
                         if volume_unit in ("shares", "lots"):
                             multiplier = 100.0 if volume_unit == "lots" else 1.0
                             vol_val = raw_volume * multiplier
@@ -1717,77 +1747,103 @@ class FusionShadow:
                         vwap_source = "amount_vol"
 
                     r_val, ratio_source = 0.0, "unavailable"
-                    for ratio_name, ratio_series in c_ratio_columns:
-                        candidate = _to_float_scalar(ratio_series, idx_c, float("nan"))
-                        if np.isfinite(candidate) and candidate >= 0.0:
-                            r_val, ratio_source = candidate, df_all_data.attrs.get("volume_ratio_source") or ratio_name
+                    for ratio_name, ratio_vals in v_ratio_lists:
+                        candidate = _to_float_scalar(ratio_vals[i], float("nan"))
+                        if math.isfinite(candidate) and candidate >= 0.0:
+                            r_val, ratio_source = candidate, volume_ratio_source_attr or ratio_name
                             break
-                    if ratio_source == "unavailable" and ratio_semantics == "volume_ratio":
-                        candidate = _to_float_scalar(c_legacy_ratio, idx_c, float("nan"))
-                        if np.isfinite(candidate) and candidate >= 0.0:
+                    if ratio_source == "unavailable" and ratio_semantics == "volume_ratio" and v_legacy_ratio is not None:
+                        candidate = _to_float_scalar(v_legacy_ratio[i], float("nan"))
+                        if math.isfinite(candidate) and candidate >= 0.0:
                             r_val, ratio_source = candidate, "ratio_attr_volume_ratio"
-                    if (ratio_source == "unavailable" and c_vol is not None and c_volume is not None
+                    if (ratio_source == "unavailable" and v_vol is not None and v_volume is not None
                             and raw_volume > 0.0 and raw_volume <= 500.0 and raw_vol > 500.0
                             and not np.isclose(raw_volume, raw_vol)):
                         r_val, ratio_source = raw_volume, "legacy_virtual_volume_ratio"
                     turnover_pct = None
-                    if c_legacy_ratio is not None and ratio_semantics != "volume_ratio":
-                        candidate = _to_float_scalar(c_legacy_ratio, idx_c, float("nan"))
-                        if np.isfinite(candidate):
+                    if v_legacy_ratio is not None and ratio_semantics != "volume_ratio":
+                        candidate = _to_float_scalar(v_legacy_ratio[i], float("nan"))
+                        if math.isfinite(candidate):
                             turnover_pct = candidate
                             if ratio_source == "unavailable":
                                 ratio_source = "turnover_pct_unusable_for_volume_ratio"
                     op_val = raw_open if raw_open > 0.0 else px
 
                     row_trade_day = ""
-                    for date_name in ("dt", "trade_date", "date"):
-                        if date_name in df_all_data.columns:
-                            raw_day = df_all_data.loc[idx_c, date_name]
-                            if hasattr(raw_day, "iloc"):
-                                raw_day = raw_day.iloc[0] if len(raw_day) > 0 else None
-                            if raw_day is not None and pd.notna(raw_day) and str(raw_day).strip():
-                                row_trade_day = str(raw_day).strip()[:10]
+                    for d_vals in date_lists:
+                        raw_day = d_vals[i]
+                        if raw_day is not None and raw_day is not pd.NaT and pd.notna(raw_day):
+                            s_day = str(raw_day).strip()
+                            if s_day:
+                                row_trade_day = s_day[:10]
                                 break
 
                     # 使用报价自带的时间戳；若是时分秒字符串则结合当前交易日对齐完整绝对时刻
                     ts_val = 0.0
                     timestamp_source = "unavailable"
-                    for ts_name, ts_series in timestamp_columns:
-                        raw_ts = ts_series.loc[idx_c]
-                        if hasattr(raw_ts, "iloc"):
-                            raw_ts = raw_ts.iloc[0] if len(raw_ts) > 0 else None
-                        if raw_ts is None or pd.isna(raw_ts):
+                    for ts_name, ts_vals in timestamp_lists:
+                        raw_ts = ts_vals[i]
+                        if raw_ts is None or raw_ts is pd.NaT:
                             continue
-                        try:
-                            if isinstance(raw_ts, (int, float, np.integer, np.floating)):
-                                ts_val = float(raw_ts)
-                                if ts_val > 1e12:
-                                    ts_val /= 1000.0
-                            else:
-                                s_ts = str(raw_ts).strip()
-                                if s_ts[:4].isdigit() and len(s_ts) >= 10:
-                                    ts_val = pd.Timestamp(s_ts).to_pydatetime().timestamp()
-                                elif ":" in s_ts and len(s_ts) <= 8 and day:
-                                    quote_day = row_trade_day or day
-                                    ts_val = pd.Timestamp(f"{quote_day} {s_ts}").to_pydatetime().timestamp()
-                        except (ValueError, TypeError, OverflowError):
-                            ts_val = 0.0
-                        if np.isfinite(ts_val) and ts_val > 0.0:
+                        if isinstance(raw_ts, float):
+                            if not math.isfinite(raw_ts):
+                                continue
+                            ts_val = raw_ts / 1000.0 if raw_ts > 1e12 else raw_ts
+                        elif isinstance(raw_ts, int):
+                            ts_val = float(raw_ts)
+                            if ts_val > 1e12:
+                                ts_val /= 1000.0
+                        elif isinstance(raw_ts, (np.integer, np.floating)):
+                            fv = float(raw_ts)
+                            if not math.isfinite(fv):
+                                continue
+                            ts_val = fv / 1000.0 if fv > 1e12 else fv
+                        elif isinstance(raw_ts, pd.Timestamp):
+                            ts_val = raw_ts.to_pydatetime().timestamp()
+                        else:
+                            if pd.isna(raw_ts):
+                                continue
+                            s_ts = str(raw_ts).strip()
+                            if s_ts[:4].isdigit() and len(s_ts) >= 10:
+                                cached_ts = _ts_str_cache.get(s_ts)
+                                if cached_ts is None:
+                                    try:
+                                        cached_ts = pd.Timestamp(s_ts).to_pydatetime().timestamp()
+                                    except (ValueError, TypeError, OverflowError):
+                                        cached_ts = 0.0
+                                    _ts_str_cache[s_ts] = cached_ts
+                                ts_val = cached_ts
+                            elif ":" in s_ts and len(s_ts) <= 8 and day:
+                                quote_day = row_trade_day or day
+                                full_ts = f"{quote_day} {s_ts}"
+                                cached_ts = _ts_str_cache.get(full_ts)
+                                if cached_ts is None:
+                                    try:
+                                        cached_ts = pd.Timestamp(full_ts).to_pydatetime().timestamp()
+                                    except (ValueError, TypeError, OverflowError):
+                                        cached_ts = 0.0
+                                    _ts_str_cache[full_ts] = cached_ts
+                                ts_val = cached_ts
+                        if math.isfinite(ts_val) and ts_val > 0.0:
                             timestamp_source = ts_name
                             break
-                    if not np.isfinite(ts_val):
+                    if not math.isfinite(ts_val):
                         ts_val = 0.0
 
                     # 真实新鲜度判定：时间戳在 60s 以内、同日且原始开低高满足精度与有序性方可核验光脚
                     row_date_ok = (not row_trade_day) or (row_trade_day == day)
+                    ts_day_str = ""
+                    if ts_val > 0.0:
+                        ts_day_str = _ts_day_cache.get(ts_val)
+                        if ts_day_str is None:
+                            ts_day_str = today_str(ts_val)
+                            _ts_day_cache[ts_val] = ts_day_str
                     is_ts_fresh = (
                         ts_val > 0.0
                         and abs(now - ts_val) <= 60.0
-                        and today_str(ts_val) == day
+                        and ts_day_str == day
                         and row_date_ok
                     )
-                    def _is_two_dec(val: float) -> bool:
-                        return np.isfinite(val) and val > 0.0 and abs(val * 100.0 - round(val * 100.0)) <= 1e-4
 
                     open_low_verified = bool(
                         is_ts_fresh
@@ -1819,20 +1875,21 @@ class FusionShadow:
                     }
                     if row_trade_day:
                         quotes_map[c6]["trade_date"] = row_trade_day
-                    selection = (df_all_data.attrs.get("selection_evidence") or {}).get(c6)
+                    selection = selection_evidence_map.get(c6)
                     if selection is not None:
                         quotes_map[c6]["selection_evidence"] = selection
-                    if quote_source == "sina_observer_readonly" and np.isfinite(amt_val) and amt_val > 0:
+                    if quote_source == "sina_observer_readonly" and math.isfinite(amt_val) and amt_val > 0:
                         quotes_map[c6]["amount"] = amt_val
-                    history_ratio = _to_float_scalar(df_all_data.get("history_volume_ratio"), idx_c, float("nan"))
-                    if np.isfinite(history_ratio) and history_ratio >= 0:
-                        quotes_map[c6]["history_volume_ratio"] = history_ratio
+                    if v_hist_ratio is not None:
+                        history_ratio = _to_float_scalar(v_hist_ratio[i], float("nan"))
+                        if math.isfinite(history_ratio) and history_ratio >= 0:
+                            quotes_map[c6]["history_volume_ratio"] = history_ratio
 
                     # 健壮解析早期信号（全面兼容 float 1.0、bool True、字符串 "1" 等 Pandas 常见格式）
-                    s_bot = _parse_signal_val(c_sig_bot, idx_c)
-                    s_launch = _parse_signal_val(c_sig_launch, idx_c)
-                    s_start = _parse_signal_val(c_sig_start, idx_c)
-                    s_base = _parse_signal_val(c_base, idx_c)
+                    s_bot = _parse_signal_val(v_sig_bot[i]) if v_sig_bot is not None else 0
+                    s_launch = _parse_signal_val(v_sig_launch[i]) if v_sig_launch is not None else 0
+                    s_start = _parse_signal_val(v_sig_start[i]) if v_sig_start is not None else 0
+                    s_base = _parse_signal_val(v_base[i]) if v_base is not None else 0
 
                     freshness_label = "same_day" if is_ts_fresh else ("missing_ts" if ts_val == 0.0 else "stale")
 
@@ -1915,16 +1972,24 @@ class FusionShadow:
                         end = int(np.searchsorted(times, now, side="right"))
                         if end:
                             references[code] = [times[max(0, end - 20):end].tolist(), quantities[max(0, end - 20):end].tolist()]
-                    with self.hot_pool._state_lock:
-                        self.hot_pool.quote_volume_windows = windows
-                        self.hot_pool.quote_volume_references = references
+                    self.hot_pool.quote_volume_windows = windows
+                    self.hot_pool.quote_volume_references = references
 
-            # 3. 每15秒合并待写状态；内容未变不重写，成功持久化后才确认。
+            # 3. 每15秒(有事件/席位变化)或30秒(无结构变化)合并待写状态；内容未变不重写，成功持久化后才确认。
             cur_valid_ts = float(getattr(self.hot_pool, "last_valid_ts", 0.0) or 0.0)
-            if now - self._last_hot_pool_save_ts >= 15.0 and cur_valid_ts > 0.0:
-                self._last_hot_pool_save_ts = now
-                from ats.fusion.hot_pool import save_hot_pool_state_async
-                save_hot_pool_state_async(self.hot_pool, self._log_dir)
+            if cur_valid_ts > 0.0:
+                save_sig = (
+                    len(getattr(self.hot_pool, "alerts_log", ()) or ()),
+                    len(getattr(self.hot_pool, "events_log", ()) or ()),
+                    len(getattr(self.hot_pool, "seats", ()) or ()),
+                )
+                prev_sig = getattr(self, "_last_hot_pool_save_sig", None)
+                save_interval = 15.0 if (prev_sig is None or save_sig != prev_sig) else 30.0
+                if now - self._last_hot_pool_save_ts >= save_interval:
+                    self._last_hot_pool_save_ts = now
+                    self._last_hot_pool_save_sig = save_sig
+                    from ats.fusion.hot_pool import save_hot_pool_state_async
+                    save_hot_pool_state_async(self.hot_pool, self._log_dir)
         except Exception as exc:
             err_cnt = getattr(self, "_step_hot_pool_err_cnt", 0) + 1
             self._step_hot_pool_err_cnt = err_cnt

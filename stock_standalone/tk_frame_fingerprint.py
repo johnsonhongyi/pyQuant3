@@ -3,6 +3,7 @@
 None means the frame cannot be hashed safely and must be processed.
 """
 
+import numpy as np
 import pandas as pd
 import hashlib
 import pickle
@@ -35,8 +36,13 @@ def send_content_fingerprint(df):
     if df is None:
         return None
     try:
+        target = df
+        mgr = getattr(df, "_mgr", None)
+        if mgr is not None and hasattr(mgr, "is_consolidated") and not mgr.is_consolidated():
+            target = df.copy(deep=False)
+            target._consolidate_inplace()
         digest = hashlib.blake2b(digest_size=16)
-        pickle.Pickler(_DigestWriter(digest), protocol=5).dump(df)
+        pickle.Pickler(_DigestWriter(digest), protocol=5).dump(target)
         return digest.digest()
     except Exception:
         return None

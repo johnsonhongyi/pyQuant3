@@ -644,14 +644,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         #   pump_executor  (1线程) = 轻量编排: 解包/过滤/排序/调度 → Compute 返回后单点写 UI
         #   compute_executor (N线程) = CPU重计算: 信号检测/策略/情绪评分
         #   compute 线程永远不直接触碰 UI，结果必须回流 pump 后统一写入
-        # ⭐ [PERF] 限制计算线程上限为 4，减少 GIL 争抢，确保 UI 响应优先级
-        _compute_workers = min(4, getattr(cct, 'livestrategy_max_workers', 4))
+        # ⭐ [PERF] 拆分计算池与策略/后台池，防止大量单股策略任务占满 compute_executor 导致主表刷新排队饥饿
+        _strategy_workers = min(4, getattr(self, 'max_workers', getattr(cct, 'livestrategy_max_workers', 4)))
         self.pump_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pump")
-        self.compute_executor = ThreadPoolExecutor(max_workers=_compute_workers, thread_name_prefix="compute")
+        self.compute_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ComputeWorker")
         self.view_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='view')
         self.market_stats_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='market_stats')
-        self.executor = self.compute_executor  # 🛡️ 向后兼容别名
-        logger.info(f"✅ Layered ThreadPool: pump=1 compute={_compute_workers} (Config: {cct.livestrategy_max_workers})")
+        self.executor = ThreadPoolExecutor(max_workers=_strategy_workers, thread_name_prefix="StrategyWorker")
+        logger.info(f"✅ Layered ThreadPool: pump=1 compute=2 strategy={_strategy_workers} (Config: {getattr(cct, 'livestrategy_max_workers', 4)})")
         # 🔷 [VERSION] 快照版本号 + inflight 计数器
         self._snapshot_version     = 0
         self._compute_inflight     = 0
@@ -9080,8 +9080,16 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._rotator_fail_count = 0 # 存活时清空失败计数
 
         try:
-            # 1. 搜集所有可见交易窗口 (必须在 UI 主线程进行)
-            hwnds = self._get_all_open_trade_windows()
+            # 1. 搜集所有可见交易窗口 (必须在 UI 主线程进行；10s 内复用缓存避免每秒同步扫描 Win32 API)
+            now_win_t = time.time()
+            cached_hwnds = getattr(self, '_cached_open_trade_windows', None)
+            cached_win_t = getattr(self, '_cached_open_trade_windows_t', 0.0)
+            if cached_hwnds is not None and (now_win_t - cached_win_t) < 10.0:
+                hwnds = cached_hwnds
+            else:
+                hwnds = self._get_all_open_trade_windows()
+                self._cached_open_trade_windows = hwnds
+                self._cached_open_trade_windows_t = now_win_t
             name_map = getattr(self, '_rotator_window_names', {})
             
             # 读取 Windows 物理前台焦点窗口
@@ -10552,6 +10560,30 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 getattr(self, '_last_send_source_fingerprint', None),
                                 _rollover_preview_fp,
                             )
+                def _align_prev_index(prev_df, curr_df):
+                    if (prev_df is not None and curr_df is not None
+                            and not prev_df.empty and not curr_df.empty
+                            and not prev_df.index.equals(curr_df.index)
+                            and len(prev_df.index) == len(curr_df.index)
+                            and prev_df.index.is_unique and curr_df.index.is_unique
+                            and set(prev_df.index) == set(curr_df.index)):
+                        return prev_df.reindex(curr_df.index)
+                    return prev_df
+
+                def _prep_for_null_check(prev_df, curr_df):
+                    if prev_df is None or curr_df is None:
+                        return prev_df, curr_df
+                    if not prev_df.empty:
+                        p_cols = [c for c in prev_df.columns if not ('nclose' in str(c) or 'twap' in str(c) or 'vwap' in str(c))]
+                        if len(p_cols) < len(prev_df.columns):
+                            prev_df = prev_df[p_cols]
+                    if not curr_df.empty:
+                        c_cols = [c for c in curr_df.columns if not ('nclose' in str(c) or 'twap' in str(c) or 'vwap' in str(c))]
+                        if len(c_cols) < len(curr_df.columns):
+                            curr_df = curr_df[c_cols]
+                    prev_df = _align_prev_index(prev_df, curr_df)
+                    return prev_df, curr_df
+
                 if not pending_full_sync:
                     try:
                         preview = self.market_bus.get_latest_dual(
@@ -10563,9 +10595,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 str(self.global_values.getkey('resample') or 'd').lower().strip() != 'd'
                                 and res_preview is not None and not res_preview.empty
                             ) else daily_preview
+                            _p_daily, _c_daily = _prep_for_null_check(getattr(self, 'df_daily_prev', None), daily_preview)
+                            _p_ui, _c_ui = _prep_for_null_check(getattr(self, 'df_ui_prev', None), display_preview)
                             pending_full_sync = (
-                                needs_full_for_null_or_rows(getattr(self, 'df_daily_prev', None), daily_preview)
-                                or needs_full_for_null_or_rows(getattr(self, 'df_ui_prev', None), display_preview)
+                                needs_full_for_null_or_rows(_p_daily, _c_daily)
+                                or needs_full_for_null_or_rows(_p_ui, _c_ui)
                             )
                     except Exception:
                         logger.exception('[send_df] Full-sync preflight failed; processing conservatively')
@@ -10772,15 +10806,16 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     is_cold = self._cold_start
                     if hasattr(self, 'df_ui_prev') and not is_cold and self.df_ui_prev is not None and not self.df_ui_prev.empty:
                         try:
+                            ui_prev_aligned = _align_prev_index(self.df_ui_prev, df_ui)
                             # 1. 结构兼容性检查 (增删行或列配置变动直接回退全量包，免除 compare 抛 ValueError 开销)
                             structure_match = (
-                                self.df_ui_prev.index.equals(df_ui.index) and
-                                self.df_ui_prev.columns.equals(df_ui.columns)
+                                ui_prev_aligned.index.equals(df_ui.index) and
+                                ui_prev_aligned.columns.equals(df_ui.columns)
                             )
                             # 2. 空值逆转安全检查 (历史非空但在当前变为 NaN，无法被接收端 notna() 表达，回退全量包)
                             has_null_fallback = False
                             if structure_match:
-                                isna_prev = self.df_ui_prev.isna()
+                                isna_prev = ui_prev_aligned.isna()
                                 isna_curr = df_ui.isna()
                                 if ((~isna_prev) & isna_curr).to_numpy().any():
                                     has_null_fallback = True
@@ -10794,7 +10829,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 try:
                                     with timed_ctx("viz_df_compare", warn_ms=10000):
                                         # 仅在已有缓存且不是冷启动时才 compare
-                                        df_diff = df_ui.compare(self.df_ui_prev, keep_shape=False, keep_equal=False)
+                                        df_diff = df_ui.compare(ui_prev_aligned, keep_shape=False, keep_equal=False)
                                 finally:
                                     self._record_latency_sample(
                                         "send_df_dataframe_diff:display",
@@ -10842,13 +10877,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         # 非日线周期下，计算日线的增量/全量
                         if hasattr(self, 'df_daily_prev') and self.df_daily_prev is not None and not self.df_daily_prev.empty and not is_cold:
                             try:
+                                daily_prev_aligned = _align_prev_index(self.df_daily_prev, df_daily)
                                 structure_match_daily = (
-                                    self.df_daily_prev.index.equals(df_daily.index) and
-                                    self.df_daily_prev.columns.equals(df_daily.columns)
+                                    daily_prev_aligned.index.equals(df_daily.index) and
+                                    daily_prev_aligned.columns.equals(df_daily.columns)
                                 )
                                 has_null_fallback_daily = False
                                 if structure_match_daily:
-                                    isna_prev_daily = self.df_daily_prev.isna()
+                                    isna_prev_daily = daily_prev_aligned.isna()
                                     isna_curr_daily = df_daily.isna()
                                     if ((~isna_prev_daily) & isna_curr_daily).to_numpy().any():
                                         has_null_fallback_daily = True
@@ -10861,7 +10897,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                     try:
                                         with timed_ctx("daily_df_compare", warn_ms=5000):
                                             df_diff_daily = df_daily.compare(
-                                                self.df_daily_prev, keep_shape=False, keep_equal=False
+                                                daily_prev_aligned, keep_shape=False, keep_equal=False
                                             )
                                     finally:
                                         self._record_latency_sample(
@@ -12417,10 +12453,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             cur_sectors = fav_mgr.get_favorite_sectors()
             linkage_codes = sorted(str(code).strip().zfill(6) for code in cur_stocks)
             linkage_revision = int(fav_mgr.persistent_revision)
-            if (list(self.global_dict.get('linkage_monitor_codes', [])) != linkage_codes
-                    or int(self.global_dict.get('linkage_favorites_revision', 0) or 0) != linkage_revision):
+            if (getattr(self, '_local_synced_linkage_codes', None) != linkage_codes
+                    or getattr(self, '_local_synced_linkage_rev', None) != linkage_revision):
                 self.global_dict['linkage_monitor_codes'] = linkage_codes
                 self.global_dict['linkage_favorites_revision'] = linkage_revision
+                self._local_synced_linkage_codes = linkage_codes
+                self._local_synced_linkage_rev = linkage_revision
                 if hasattr(self, '_send_df_wake_event'):
                     self._send_df_wake_event.set()
 
@@ -17580,6 +17618,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._window_mru_list.remove(hwnd)
         self._window_mru_list.insert(0, hwnd)
         logger.debug(f"[Rotator] Registered HWND {hwnd} to MRU list. Current list: {self._window_mru_list}")
+        self._cached_open_trade_windows = None
         self.sync_rotator_windows()
 
     def _get_all_open_trade_windows(self):

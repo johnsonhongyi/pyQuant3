@@ -936,20 +936,37 @@ class MinuteKlineCache:
                 return {}, {}, {}
             last_t = int(arr[-1]['time'])
             k_len = len(arr)
+            last_close_v = round(float(arr[-1]['close']), 4)
+            last_vol_v = round(float(arr[-1]['volume']), 2)
 
             if not hasattr(self, '_twap_stats_cache'):
                 self._twap_stats_cache = {}
 
             cache_entry = self._twap_stats_cache.get(code_clean)
             if cache_entry:
-                cached_len, cached_t, cached_tuple = cache_entry
-                if cached_len == k_len and cached_t == last_t:
-                    return cached_tuple
+                if len(cache_entry) == 5:
+                    cached_len, cached_t, cached_close, cached_vol, cached_tuple = cache_entry
+                    if (
+                        cached_len == k_len
+                        and cached_t == last_t
+                        and cached_close == last_close_v
+                        and cached_vol == last_vol_v
+                    ):
+                        return cached_tuple
+                elif len(cache_entry) == 3:
+                    cached_len, cached_t, cached_tuple = cache_entry
+                    if cached_len == k_len and cached_t == last_t:
+                        return cached_tuple
 
             # --- A. 历史静态数据 (天 < 今日) 增量物理缓存 ---
-            today_str = datetime.now().strftime('%Y-%m-%d')
-            now_dt = datetime.now()
-            today_00_ts = datetime(now_dt.year, now_dt.month, now_dt.day).timestamp()
+            now_sec = int(time.time())
+            if getattr(self, '_cached_today_sec', -1) != now_sec:
+                now_dt = datetime.now()
+                self._cached_today_sec = now_sec
+                self._cached_today_str = now_dt.strftime('%Y-%m-%d')
+                self._cached_today_00_ts = datetime(now_dt.year, now_dt.month, now_dt.day).timestamp()
+            today_str = self._cached_today_str
+            today_00_ts = self._cached_today_00_ts
             first_t = int(arr[0]['time'])
 
             if not hasattr(self, '_hist_daily_cache'):
@@ -1026,6 +1043,7 @@ class MinuteKlineCache:
                     twap_dict[today_str] = 0.0
 
             res_tuple = (twap_dict, day_vols, day_amt)
+            self._twap_stats_cache[code_clean] = (k_len, last_t, last_close_v, last_vol_v, res_tuple)
             return res_tuple
 
     def get_daily_twap(self, code: str) -> dict[str, float]:
@@ -1769,10 +1787,11 @@ class MinuteKlineCache:
                         klines.trim_old(num_to_trim)
                     
                 self._is_dirty = True
-                try:
-                    self.update_wave_structure_state(code)
-                except Exception as e:
-                    logger.error(f"Failed to update wave state for {code} on new minute K-line: {e}")
+                if code in self._v_reversal_pool:
+                    try:
+                        self.update_wave_structure_state(code)
+                    except Exception as e:
+                        logger.error(f"Failed to update wave state for {code} on new minute K-line: {e}")
             else:
                 if last_k.time - minute_ts > 86400:
                     logger.debug(f"Ignore stale data for {code}: tick_t={minute_ts}, last_t={last_k.time}")
@@ -1941,17 +1960,21 @@ class MinuteKlineCache:
                 code_clean = str(code).strip().zfill(6)
                 row_match = None
                 if df_snap.index.name == 'code' and code_clean in df_snap.index:
-                    row_match = df_snap.loc[[code_clean]]
+                    row_match = df_snap.loc[code_clean]
                 elif 'code' in df_snap.columns:
                     m = (df_snap['code'] == code_clean) | (df_snap['code'] == code)
                     if m.any():
-                        row_match = df_snap[m]
+                        row_match = df_snap[m].iloc[0]
+
+                if isinstance(row_match, pd.DataFrame):
+                    row_match = row_match.iloc[0] if not row_match.empty else None
 
                 if row_match is not None and not row_match.empty:
+                    row_index = row_match.index
                     def _fv(keys, default=0.0):
                         for k in keys:
-                            if k in row_match.columns:
-                                val = row_match[k].iloc[0]
+                            if k in row_index:
+                                val = row_match[k]
                                 if pd.notna(val):
                                     return val
                         return default
@@ -2101,15 +2124,29 @@ class MinuteKlineCache:
             return
 
         n_len = getattr(cct.CFG, 'update_wave_klines', 100)
-        klines = self.get_klines(code, n=n_len) # 增量更新只需看最近的局部数据 (从配置中动态获取)
-        if len(klines) < 10: return
-        
+        closes = vols = cums = None
+        with self._lock:
+            series = self._shared_cache.get(code)
+            if series is None:
+                return
+            if isinstance(series, list):
+                if len(series) < 10:
+                    return
+                slice_list = series[-n_len:]
+                closes = np.array([k['close'] for k in slice_list], dtype=np.float32)
+                vols = np.array([k['volume'] for k in slice_list], dtype=np.float32)
+                cums = np.array([k['cum_vol_start'] for k in slice_list], dtype=np.float32)
+            else:
+                arr = series.raw_array if hasattr(series, 'raw_array') else np.empty(0, dtype=KLINE_DTYPE)
+                if len(arr) < 10:
+                    return
+                slice_arr = arr[-n_len:]
+                closes = np.array(slice_arr['close'], dtype=np.float32, copy=True)
+                vols = np.array(slice_arr['volume'], dtype=np.float32, copy=True)
+                cums = np.array(slice_arr['cum_vol_start'], dtype=np.float32, copy=True)
+
         try:
             # 提取近期特征
-            closes = np.array([k['close'] for k in klines], dtype=np.float32)
-            vols = np.array([k['volume'] for k in klines], dtype=np.float32)
-            cums = np.array([k['cum_vol_start'] for k in klines], dtype=np.float32)
-            
             recent_close = float(closes[-1])
             recent_max = float(np.max(closes))
             recent_min = float(np.min(closes))
@@ -5267,8 +5304,9 @@ class DataPublisher:
                 now = time.time()
                 # 只有在非强制模式下才进行节流与脏标记检查
                 if not force:
-                    # 检查保存时间间隔
-                    if (now - self._last_save_ts < self._save_interval):
+                    # 检查保存时间间隔（非强制保存保底 300s，防止高频全量写盘阻塞）
+                    effective_interval = max(getattr(self, '_save_interval', 300), 300)
+                    if (now - self._last_save_ts < effective_interval):
                         # 盘后宽限期 (15:00-16:00)：若 dirty 且超过 10 秒防抖间隔，允许保存
                         hhmm = int(datetime.now().strftime("%H%M"))
                         is_post_close = (1500 <= hhmm <= 1600)
@@ -5293,7 +5331,7 @@ class DataPublisher:
                             return
 
                         # 优先调用新架构极致压缩持久化 (NumPy 连续结构数组直写, 耗时 <0.05秒, 磁盘占用缩小 85%)
-                        if self._stop_event.is_set():
+                        if (not force) or self._stop_event.is_set():
                             status = self.kline_cache.save_cache(self._cache_path, lock_timeout=0.5)
                         else:
                             status = self.kline_cache.save_cache(self._cache_path)

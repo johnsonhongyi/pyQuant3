@@ -1785,3 +1785,57 @@ def test_batch2_ipc_full_payload_reuse_and_port_sync_reasons():
     assert ("ipc_serialize:daily_full_reused", 0.0) in samples2
     assert owner2._last_sync_reason_26670 == "daily_full_fallback"
     assert len(frames2) == 1
+
+
+def test_20261118_comprehensive_tk_and_snapshot_optimizations(tmp_path, monkeypatch):
+    import math
+    from ats import snapshot_codec as codec
+    from ats.fusion import hot_pool as hp
+    from realtime_data_service import MinuteKlineCache, KLineItem
+
+    # 1. Verify streaming nonfinite handling in _json_blocks / commit_snapshot without full-tree _encode_nonfinite
+    monkeypatch.setattr(
+        codec,
+        "_encode_nonfinite",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("full-tree _encode_nonfinite must not run")),
+    )
+    state = hp.HotPoolState()
+    state.current_trade_date = "2026-11-18"
+    state.last_valid_ts = 1763431200.0
+    state.seats["000001"] = hp.StockSeatState(
+        "000001",
+        "2026-11-18",
+        seat="TREND_WATCH",
+        price=10.5,
+        evidence={"freshness": "same_day", "ratio": float("nan"), "vals": [1.0, float("inf")]},
+    )
+    state.observation_history = {
+        "000001": [
+            {
+                "trade_date": "2026-11-17",
+                "first_ts": 100.0,
+                "last_ts": 200.0,
+                "score": 80.0,
+                "stage": "TREND_HOLD",
+                "supported_buckets": [1, 2],
+                "changes": [{"ts": 100.0, "stage": "TREND_HOLD"}],
+                "strength": {"score": 80.0, "stage": "TREND_HOLD"},
+            }
+        ]
+    }
+    res = codec.commit_snapshot(state.to_dict(), str(tmp_path), True)
+    assert res["success"] is True
+    assert res["nonfinite_count"] == 2
+    restored = hp.load_hot_pool_state("2026-11-18", str(tmp_path))
+    assert math.isnan(restored.seats["000001"].evidence["ratio"])
+    assert math.isinf(restored.seats["000001"].evidence["vals"][1])
+    assert "000001" in codec._OBS_JSON_BLOCK_CACHE
+    assert "000001" in codec._UI_OBS_JSON_BLOCK_CACHE
+
+    # 2. Verify MinuteKlineCache._get_daily_stats populates _twap_stats_cache on first call
+    kc = MinuteKlineCache(max_len=60)
+    kc._update_internal("000001", 10.5, 1000.0, 1763431200, hhmm=1000)
+    stats1 = kc._get_daily_stats("000001")
+    assert "000001" in kc._twap_stats_cache
+    assert kc._get_daily_stats("000001") is stats1
+

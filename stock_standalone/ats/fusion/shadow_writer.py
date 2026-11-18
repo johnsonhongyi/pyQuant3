@@ -81,13 +81,13 @@ class ShadowWriter:
                 os.makedirs(ram, exist_ok=True)
                 self.path = os.path.join(ram, name)
                 self._restore()
-                self._fh = open(self.path, "ab", buffering=0)
+                self._fh = open(self.path, "ab", buffering=65536)
                 self.on_ramdisk = True
             except (OSError, RuntimeError):
                 logger.warning("影子 RAMDisk 初始化失败，降级本地", exc_info=True)
                 self.path = self.local
         if self._fh is None:
-            self._fh = open(self.local, "ab", buffering=0)
+            self._fh = open(self.local, "ab", buffering=65536)
         _register(self)
 
     def _restore(self):
@@ -143,7 +143,7 @@ class ShadowWriter:
         self._checkpoint_pending()
         self.path = self.local
         self.on_ramdisk = False
-        self._fh = open(self.local, "ab", buffering=0)
+        self._fh = open(self.local, "ab", buffering=65536)
         logger.warning("影子 RAMDisk 运行中不可用，已降级本地: %s", self.local)
 
     def write(self, text):
@@ -185,10 +185,11 @@ class ShadowWriter:
         with self._lock:
             if self._closed:
                 return
+            if self._fh is not None:
+                self._fh.flush()
             if self.on_ramdisk:
                 self._checkpoint_pending()
             elif self._fh is not None:
-                self._fh.flush()
                 os.fsync(self._fh.fileno())
 
     def close(self, force=False):

@@ -2387,7 +2387,7 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
 
     if not MultiIndex:
         df['timel']=time.time()
-    is_work_time = cct.get_work_time()
+    is_work_time = bool(cct.get_work_time()) if hasattr(cct, 'get_work_time') else False
     if not rewrite:
         if df is not None and not df.empty and table is not None:
             tmpdf = pd.DataFrame()
@@ -2592,9 +2592,10 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                 pre_write_version = _file_stat_version(fname_path)
                 # 2. [OPTIMIZE] 内存侧预裁切逻辑：判断是否需要进行体积管理
                 needs_prune = False
+                prune_ratio = 1.8 if is_work_time else 1.1
                 if sizelimit is not None and MultiIndex and os.path.exists(fname_path):
                     fsize_mb = (pre_write_version[1] / (1024 * 1024)) if pre_write_version is not None else (os.path.getsize(fname_path) / (1024 * 1024))
-                    if fsize_mb > sizelimit * 1.1 and not rewrite:
+                    if fsize_mb > sizelimit * prune_ratio and not rewrite:
                         file_states = _HDF_PRUNE_CHECK_STATE.get(norm_file)
                         state = file_states.get(table) if file_states else None
                         can_skip_prune = (
@@ -2868,7 +2869,7 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
             # 空间整理逻辑
             if truncated_triggered:
                 fsize_final = os.path.getsize(fname_path) / (1024 * 1024)
-                if not is_work_time or fsize_final > sizelimit * 1.2:
+                if (not is_work_time and fsize_final > sizelimit * 1.1) or fsize_final > sizelimit * 2.0:
                     log.warning(f"[HDF-REPACK] Physical repack for {fname} (Size: {fsize_final:.1f}MB)")
                     repack_hdf_db(fname, complib=complib)
                     with _HDF_GLOBAL_LOCK:

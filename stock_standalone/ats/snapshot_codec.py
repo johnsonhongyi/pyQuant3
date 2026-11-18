@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from itertools import islice
 
 
@@ -101,6 +102,60 @@ def ui_projection(data):
 
 
 _NONFINITE_KEY = "_snapshot_nonfinite_values"
+_OBS_BLOCK_CACHE_MAX = 8192
+_OBS_JSON_BLOCK_CACHE: OrderedDict = OrderedDict()
+_UI_OBS_JSON_BLOCK_CACHE: OrderedDict = OrderedDict()
+_OBS_CACHE_LOCK = threading.Lock()
+
+
+def _obs_row_sig(rows):
+    if not isinstance(rows, list):
+        return None
+    sig_items = []
+    for r in rows:
+        if not isinstance(r, dict):
+            return None
+        sig_items.append((
+            r.get("trade_date"),
+            r.get("first_ts"),
+            r.get("last_ts"),
+            r.get("last_price"),
+            r.get("score"),
+            r.get("stage"),
+            r.get("seat"),
+            r.get("listed"),
+            r.get("tracking_reserve"),
+            r.get("open_low_close_held"),
+            r.get("open_low_intraday_confirmed"),
+            r.get("open_low_latest_held"),
+            r.get("supported_bars"),
+            r.get("first_observed_ts_today"),
+            r.get("sustained_bars"),
+            len(r.get("supported_buckets") or ()),
+            len(r.get("changes") or ()),
+            len(r.get("signals") or ()),
+        ))
+    return tuple(sig_items)
+
+
+def _sanitize_nonfinite_node(value, path, paths):
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            paths.append([path, "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")])
+            return None
+        return value
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_nonfinite_node(
+                item,
+                path + [key if isinstance(key, str) else json.dumps(key, allow_nan=False)],
+                paths,
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_nonfinite_node(item, path + [index], paths) for index, item in enumerate(value)]
+    return value
 
 
 def _encode_nonfinite(data):
@@ -143,28 +198,102 @@ def restore_nonfinite(data):
     return data
 
 
-def _json_blocks(data):
+def _json_blocks(data, nonfinite_paths=None, ui_obs_projection=False):
     """Keep the fast C encoder, but never materialize both text and UTF-8 for a whole market."""
+    if _NONFINITE_KEY in data:
+        raise ValueError("reserved snapshot field already present")
+    if nonfinite_paths is None:
+        nonfinite_paths = []
     encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
     yield b"{"
     for index, (key, value) in enumerate(data.items()):
+        key_str = key if isinstance(key, str) else json.dumps(key, allow_nan=False)
         yield (("," if index else "") + encode(key) + ":").encode("utf-8")
-        if isinstance(value, dict) and len(value) > 64:
+        if key == "observation_history" and isinstance(value, dict):
+            if not value:
+                yield b"{}"
+                continue
+            yield b"{"
+            cache = _UI_OBS_JSON_BLOCK_CACHE if ui_obs_projection else _OBS_JSON_BLOCK_CACHE
+            entries = iter(value.items())
+            first_chunk = True
+            while chunk := list(islice(entries, 64)):
+                encoded_items = []
+                for code, rows in chunk:
+                    sig = _obs_row_sig(rows) if isinstance(code, str) else None
+                    if sig is not None:
+                        with _OBS_CACHE_LOCK:
+                            cached = cache.get(code)
+                            if cached is not None and cached[0] == sig:
+                                cache.move_to_end(code)
+                                encoded_items.append(cached[1])
+                                continue
+                    if ui_obs_projection and isinstance(rows, list):
+                        row_count = len(rows)
+                        target_rows = [
+                            {
+                                rk: rv
+                                for rk, rv in row.items()
+                                if rk != "supported_buckets" and (rk != "strength" or r_idx == row_count - 1)
+                            }
+                            if isinstance(row, dict)
+                            else row
+                            for r_idx, row in enumerate(rows)
+                        ]
+                    else:
+                        target_rows = rows
+                    try:
+                        entry_bytes = (encode(code) + ":" + encode(target_rows)).encode("utf-8")
+                        if sig is not None:
+                            with _OBS_CACHE_LOCK:
+                                cache[code] = (sig, entry_bytes)
+                                cache.move_to_end(code)
+                                while len(cache) > _OBS_BLOCK_CACHE_MAX:
+                                    cache.popitem(last=False)
+                    except ValueError as exc:
+                        if str(exc) != "Out of range float values are not JSON compliant":
+                            raise
+                        code_str = code if isinstance(code, str) else json.dumps(code, allow_nan=False)
+                        cleaned_rows = _sanitize_nonfinite_node(
+                            target_rows, [key_str, code_str], nonfinite_paths
+                        )
+                        entry_bytes = (encode(code) + ":" + encode(cleaned_rows)).encode("utf-8")
+                    encoded_items.append(entry_bytes)
+                if not first_chunk:
+                    yield b","
+                yield b",".join(encoded_items)
+                first_chunk = False
+            yield b"}"
+        elif isinstance(value, dict) and len(value) > 64:
             yield b"{"
             entries = iter(value.items())
             first = True
             while batch := dict(islice(entries, 64)):
                 if not first:
                     yield b","
-                yield encode(batch)[1:-1].encode("utf-8")
+                try:
+                    yield encode(batch)[1:-1].encode("utf-8")
+                except ValueError as exc:
+                    if str(exc) != "Out of range float values are not JSON compliant":
+                        raise
+                    cleaned_batch = _sanitize_nonfinite_node(batch, [key_str], nonfinite_paths)
+                    yield encode(cleaned_batch)[1:-1].encode("utf-8")
                 first = False
             yield b"}"
         else:
-            yield encode(value).encode("utf-8")
+            try:
+                yield encode(value).encode("utf-8")
+            except ValueError as exc:
+                if str(exc) != "Out of range float values are not JSON compliant":
+                    raise
+                cleaned_value = _sanitize_nonfinite_node(value, [key_str], nonfinite_paths)
+                yield encode(cleaned_value).encode("utf-8")
+    if nonfinite_paths:
+        yield (("," if len(data) else "") + encode(_NONFINITE_KEY) + ":" + encode(nonfinite_paths)).encode("utf-8")
     yield b"}"
 
 
-def _gzip_temp(data, directory):
+def _gzip_temp(data, directory, nonfinite_paths=None, ui_obs_projection=False):
     fd, path = tempfile.mkstemp(prefix=".hot-pool-", suffix=".tmp", dir=directory)
     try:
         size = 0
@@ -172,7 +301,11 @@ def _gzip_temp(data, directory):
         with os.fdopen(fd, "wb") as raw:
             with _HashingWriter(raw, file_hasher) as hashed_raw:
                 with gzip.GzipFile(fileobj=hashed_raw, mode="wb", compresslevel=1, mtime=0) as stream:
-                    for block in _json_blocks(data):
+                    for block in _json_blocks(
+                        data,
+                        nonfinite_paths=nonfinite_paths,
+                        ui_obs_projection=ui_obs_projection,
+                    ):
                         size += stream.write(block)
             raw.flush()
             os.fsync(raw.fileno())
@@ -264,28 +397,22 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
             )
     checkpoint_temp = ui_temp = manifest_temp = None
     try:
-        try:
-            checkpoint_temp, full_bytes, cp_digest = _gzip_temp(data, directory)
-            ui_temp, ui_bytes, ui_digest = _gzip_temp(ui_projection(data), directory)
-            nonfinite_count = 0
-            nonfinite_paths = []
-        except ValueError as exc:
-            if str(exc) != "Out of range float values are not JSON compliant":
-                raise
-            if checkpoint_temp:
-                os.unlink(checkpoint_temp)
-                checkpoint_temp = None
-            cleaned, nonfinite_paths = _encode_nonfinite(data)
-            nonfinite_count = len(nonfinite_paths)
-            checkpoint_temp, full_bytes, cp_digest = _gzip_temp(cleaned, directory)
-            ui_data = ui_projection(data)
-            try:
-                ui_temp, ui_bytes, ui_digest = _gzip_temp(ui_data, directory)
-            except ValueError as ui_exc:
-                if str(ui_exc) != "Out of range float values are not JSON compliant":
-                    raise
-                ui_data, _ = _encode_nonfinite(ui_data)
-                ui_temp, ui_bytes, ui_digest = _gzip_temp(ui_data, directory)
+        nonfinite_paths = []
+        ui_nonfinite_paths = []
+        checkpoint_temp, full_bytes, cp_digest = _gzip_temp(
+            data, directory, nonfinite_paths=nonfinite_paths
+        )
+        nonfinite_count = len(nonfinite_paths)
+        ui_data = dict(data)
+        for key in ("price_windows", "quote_volume_windows", "quote_volume_references", "local_turnover_state"):
+            ui_data[key] = {}
+        ui_data["frame_diagnostics"] = dict(
+            data.get("frame_diagnostics") or {},
+            history_projection="display_summary",
+        )
+        ui_temp, ui_bytes, ui_digest = _gzip_temp(
+            ui_data, directory, nonfinite_paths=ui_nonfinite_paths, ui_obs_projection=True
+        )
         # Encoding/fsync of large objects happens before cross-process exclusion.
         with directory_write_lock(directory):
             previous = {}
