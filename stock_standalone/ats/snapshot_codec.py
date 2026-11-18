@@ -84,7 +84,130 @@ def freeze_state(state):
 
 
 def thaw(frozen, codec):
+    if isinstance(frozen, _FrozenSnapshot):
+        data = marshal.loads(frozen.base)
+        data["observation_history"] = {code: marshal.loads(row.data) for code, row in frozen.history.items()}
+        return data
     return marshal.loads(frozen) if codec == "marshal" else pickle.loads(frozen)
+
+
+_CHUNK_CODEC = "marshal-history-v1"
+_HISTORY_CACHE_BYTES = 64 * 1024 * 1024
+
+
+class _FrozenRows:
+    __slots__ = ("data", "digest")
+
+    def __init__(self, data):
+        self.data = data
+        self.digest = hashlib.blake2b(data, digest_size=16).digest()
+
+
+def _parts_digest(base, items):
+    digest = hashlib.blake2b(b"hot-pool-history-v1", digest_size=16)
+    digest.update(struct.pack("!Q", len(base)))
+    digest.update(base)
+    for code, row_digest in items:
+        key = code.encode("utf-8")
+        digest.update(struct.pack("!I", len(key)))
+        digest.update(key)
+        digest.update(row_digest)
+    return digest.hexdigest()
+
+
+class _FrozenSnapshot:
+    """Detached row blocks; the pipe may omit only acknowledged exact matches."""
+    def __init__(self, data):
+        base = dict(data)
+        history = base.pop("observation_history")
+        if not isinstance(history, dict) or any(not isinstance(code, str) for code in history):
+            raise ValueError("history requires the legacy codec")
+        self.base = marshal.dumps(base, 4)
+        self.history = {code: _FrozenRows(marshal.dumps(rows, 4)) for code, rows in history.items()}
+        self.content_digest = _parts_digest(self.base, ((code, row.digest) for code, row in self.history.items()))
+
+    def __len__(self):
+        return len(self.base) + sum(len(row.data) for row in self.history.values())
+
+    def transport(self, known):
+        changed = [(code, row) for code, row in self.history.items() if known.get(code) != row.digest]
+        changed_codes = {code for code, _ in changed}
+        metadata = marshal.dumps((self.base, [
+            (code, row.digest, len(row.data) if code in changed_codes else 0)
+            for code, row in self.history.items()
+        ]), 4)
+        blocks = [struct.pack("!I", len(metadata)), metadata]
+        blocks.extend(row.data for _, row in changed)
+        return blocks, len(changed)
+
+
+def freeze_state_parts(state):
+    """Keep the public full-frame freezer; optimize only the worker transport."""
+    if not hasattr(state._state_lock, "epoch"):
+        return freeze_state(state)
+    for attempt in range(3):
+        with state._state_lock:
+            started = time.perf_counter()
+            expected = state._state_lock.epoch + 1
+            lock_ms = (time.perf_counter() - started) * 1000
+        started = time.perf_counter()
+        try:
+            borrowed = state._snapshot_dict()
+            try:
+                frozen = _FrozenSnapshot(borrowed)
+            except (ValueError, TypeError, KeyError):
+                return freeze_state(state)
+        except RuntimeError:
+            if state._state_lock.epoch != expected:
+                continue
+            raise
+        if state._state_lock.epoch == expected:
+            return frozen, _CHUNK_CODEC, dict(lock_ms=lock_ms, freeze_ms=(time.perf_counter()-started)*1000,
+                                              retries=attempt, frozen_bytes=len(frozen))
+    raise SnapshotBusy("state changed during snapshot freeze; latest state remains pending")
+
+
+def _decode_history_frame(frozen, cache):
+    if len(frozen) < 4:
+        raise ValueError("invalid history frame")
+    size = struct.unpack("!I", frozen[:4])[0]
+    if size > len(frozen) - 4:
+        raise ValueError("invalid history metadata")
+    base, items = marshal.loads(memoryview(frozen)[4:4+size])
+    data = marshal.loads(base)
+    offset = 4 + size
+    history, missing = {}, False
+    for code, digest, length in items:
+        if not isinstance(code, str) or not isinstance(digest, bytes) or len(digest) != 16 or code in history:
+            raise ValueError("invalid history block identity")
+        if not isinstance(length, int) or length < 0 or offset + length > len(frozen):
+            raise ValueError("invalid history block size")
+        if length:
+            row = _FrozenRows(bytes(memoryview(frozen)[offset:offset+length]))
+            offset += length
+            if row.digest != digest:
+                raise ValueError("history block digest mismatch")
+            cache[code] = row
+        else:
+            row = cache.get(code)
+        if row is None or row.digest != digest:
+            missing = True
+        else:
+            cache.move_to_end(code)
+        history[code] = row
+    if offset != len(frozen):
+        raise ValueError("unexpected history frame bytes")
+    # Retain immutable bytes, never the expanded market tree, and only one
+    # current code universe. Eviction is acknowledged so the next frame resends.
+    for code in tuple(cache):
+        if code not in history:
+            del cache[code]
+    total = sum(len(row.data) for row in cache.values())
+    while cache and (total > _HISTORY_CACHE_BYTES or len(cache) > 8192):
+        _, evicted = cache.popitem(last=False)
+        total -= len(evicted.data)
+    data["observation_history"] = history
+    return (None if missing else data), _parts_digest(base, ((code, digest) for code, digest, _ in items))
 
 
 def ui_projection(data):
@@ -107,7 +230,7 @@ _OBS_BLOCK_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
 class _ObservationBlockCache(OrderedDict):
-    """Bound encoded history by bytes as well as stock count."""
+    """Retain a bounded working set across sequential whole-market scans."""
 
     def __init__(self):
         super().__init__()
@@ -115,18 +238,32 @@ class _ObservationBlockCache(OrderedDict):
 
     def __setitem__(self, key, value):
         previous = self.get(key)
+        if previous is None and (
+            len(self) >= _OBS_BLOCK_CACHE_MAX
+            or self.bytes_used + len(value[1]) > _OBS_BLOCK_CACHE_MAX_BYTES
+        ):
+            # A scan larger than the budget must not evict every warm block.
+            return
         if previous is not None:
             self.bytes_used -= len(previous[1])
         super().__setitem__(key, value)
         self.bytes_used += len(value[1])
         self.move_to_end(key)
         while len(self) > _OBS_BLOCK_CACHE_MAX or self.bytes_used > _OBS_BLOCK_CACHE_MAX_BYTES:
-            self.popitem(last=False)
+            self.popitem(last=True)
 
     def popitem(self, last=True):
-        key, value = super().popitem(last=last)
-        self.bytes_used -= len(value[1])
+        if not self:
+            raise KeyError("dictionary is empty")
+        key = next(reversed(self)) if last else next(iter(self))
+        value = self[key]
+        del self[key]
         return key, value
+
+    def __delitem__(self, key):
+        value = self[key]
+        super().__delitem__(key)
+        self.bytes_used -= len(value[1])
 
     def clear(self):
         super().clear()
@@ -220,17 +357,20 @@ def _json_blocks(data, nonfinite_paths=None, ui_obs_projection=False):
         key_str = key if isinstance(key, str) else json.dumps(key, allow_nan=False)
         yield (("," if index else "") + encode(key) + ":").encode("utf-8")
         if key == "observation_history" and isinstance(value, dict):
+            cache = _UI_OBS_JSON_BLOCK_CACHE if ui_obs_projection else _OBS_JSON_BLOCK_CACHE
+            with _OBS_CACHE_LOCK:
+                for expired_code in cache.keys() - value.keys():
+                    del cache[expired_code]
             if not value:
                 yield b"{}"
                 continue
             yield b"{"
-            cache = _UI_OBS_JSON_BLOCK_CACHE if ui_obs_projection else _OBS_JSON_BLOCK_CACHE
             entries = iter(value.items())
             first_chunk = True
             while chunk := list(islice(entries, 64)):
                 encoded_items = []
                 for code, rows in chunk:
-                    sig = _obs_row_sig(rows) if isinstance(code, str) else None
+                    sig = rows.digest if isinstance(rows, _FrozenRows) else (_obs_row_sig(rows) if isinstance(code, str) else None)
                     if sig is not None:
                         with _OBS_CACHE_LOCK:
                             cached = cache.get(code)
@@ -238,6 +378,8 @@ def _json_blocks(data, nonfinite_paths=None, ui_obs_projection=False):
                                 cache.move_to_end(code)
                                 encoded_items.append(cached[1])
                                 continue
+                    if isinstance(rows, _FrozenRows):
+                        rows = marshal.loads(rows.data)
                     if ui_obs_projection and isinstance(rows, list):
                         row_count = len(rows)
                         target_rows = [
@@ -509,6 +651,7 @@ def _read_exact(stream, count):
 
 def worker_main():
     incoming, outgoing = sys.stdin.buffer, sys.stdout.buffer
+    history_cache = OrderedDict()
     while True:
         try:
             size = struct.unpack("!I", _read_exact(incoming, 4))[0]
@@ -525,12 +668,19 @@ def worker_main():
             return 0
         try:
             thaw_start = time.perf_counter()
-            digest = hashlib.blake2b(frozen, digest_size=16).hexdigest()
-            thawed = thaw(frozen, header["codec"])
+            if header["codec"] == _CHUNK_CODEC:
+                thawed, digest = _decode_history_frame(frozen, history_cache)
+            else:
+                history_cache.clear()
+                digest = hashlib.blake2b(frozen, digest_size=16).hexdigest()
+                thawed = thaw(frozen, header["codec"])
             thaw_ms = (time.perf_counter() - thaw_start) * 1000.0
             encode_start = time.perf_counter()
             try:
-                if header.get("force_rewrite"):
+                if thawed is None:
+                    result = dict(success=False, error="history baseline unavailable",
+                                  error_category="history_cache_miss", pipe_synced=True)
+                elif header.get("force_rewrite"):
                     result = commit_snapshot(thawed, header["directory"], header["is_test"], digest, force_rewrite=True)
                 else:
                     result = commit_snapshot(thawed, header["directory"], header["is_test"], digest)
@@ -542,6 +692,8 @@ def worker_main():
             result.setdefault("worker_pid", os.getpid())
             result.setdefault("thaw_ms", round(thaw_ms, 3))
             result.setdefault("encode_fsync_ms", round(encode_fsync_ms, 3))
+            if header["codec"] == _CHUNK_CODEC:
+                result["_history_blocks"] = {code: row.digest.hex() for code, row in history_cache.items()}
         except Exception as exc:
             err_cat = "validation_error" if isinstance(exc, ValueError) else "encode_error"
             result = dict(
@@ -562,10 +714,12 @@ class CodecClient:
     def __init__(self):
         self.lock = threading.Lock()
         self.process = None
+        self._known_history = {}
 
     def request(self, frozen, codec, directory, is_test, timeout=30, force_rewrite=False):
         with self.lock:
             if self.process is None or self.process.poll() is not None:
+                self._known_history = {}
                 frozen_runtime = bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
                 command = [sys.executable, "--snapshot-worker"] if frozen_runtime else [sys.executable, "-m", "ats.snapshot_codec", "--worker"]
                 env = dict(os.environ)
@@ -577,28 +731,51 @@ class CodecClient:
             owner_pid = os.getpid()
             worker_pid = process.pid
             pipe_start = time.perf_counter()
-            done, response = threading.Event(), {}
-            def exchange():
-                try:
-                    header_dict = dict(length=len(frozen), codec=codec, directory=directory, is_test=is_test)
-                    if force_rewrite:
-                        header_dict["force_rewrite"] = True
-                    header = json.dumps(header_dict).encode("utf-8")
-                    process.stdin.write(struct.pack("!I", len(header)) + header)
-                    process.stdin.write(frozen)
-                    process.stdin.flush()
-                    size = struct.unpack("!I", _read_exact(process.stdout, 4))[0]
-                    response.update(json.loads(_read_exact(process.stdout, size)))
-                except Exception as exc:
-                    response.update(success=False, error=str(exc))
-                finally:
-                    done.set()
-            threading.Thread(target=exchange, name="HotPoolCodecPipe", daemon=True).start()
-            if not done.wait(timeout):
-                process.kill()
-                done.wait(2)
-                response.update(success=False, error="snapshot codec timed out",
-                                error_category="timeout", pipe_synced=False)
+            wire_bytes = sent_rows = 0
+            for attempt in range(2):
+                if isinstance(frozen, _FrozenSnapshot):
+                    blocks, changed = frozen.transport(self._known_history)
+                    sent_rows += changed
+                else:
+                    blocks = [frozen]
+                length = sum(len(block) for block in blocks)
+                wire_bytes += length
+                done, response = threading.Event(), {}
+
+                def exchange():
+                    try:
+                        header_dict = dict(length=length, codec=codec, directory=directory, is_test=is_test)
+                        if force_rewrite:
+                            header_dict["force_rewrite"] = True
+                        header = json.dumps(header_dict).encode("utf-8")
+                        process.stdin.write(struct.pack("!I", len(header)) + header)
+                        for block in blocks:
+                            process.stdin.write(block)
+                        process.stdin.flush()
+                        size = struct.unpack("!I", _read_exact(process.stdout, 4))[0]
+                        response.update(json.loads(_read_exact(process.stdout, size)))
+                    except Exception as exc:
+                        response.update(success=False, error=str(exc))
+                    finally:
+                        done.set()
+                threading.Thread(target=exchange, name="HotPoolCodecPipe", daemon=True).start()
+                if not done.wait(timeout):
+                    process.kill()
+                    done.wait(2)
+                    response.update(success=False, error="snapshot codec timed out",
+                                    error_category="timeout", pipe_synced=False)
+                if response.get("error_category") == "history_cache_miss" and attempt == 0:
+                    # Retry the same detached frame, never a mix with newer state.
+                    self._known_history = {}
+                    continue
+                break
+            known = response.pop("_history_blocks", {})
+            self._known_history = ({code: bytes.fromhex(digest) for code, digest in known.items()}
+                                   if response.get("success") and isinstance(frozen, _FrozenSnapshot) else {})
+            response["wire_bytes"] = wire_bytes
+            if isinstance(frozen, _FrozenSnapshot):
+                response["history_blocks_sent"] = sent_rows
+                response["history_blocks_total"] = len(frozen.history)
             response.setdefault("owner_pid", owner_pid)
             response.setdefault("worker_pid", worker_pid)
             response.setdefault("pipe_ms", round((time.perf_counter() - pipe_start) * 1000.0, 3))

@@ -246,7 +246,7 @@ class TickSeries:
                  'score_anchor', 'score_diff', 'price_anchor', 'pct_diff', 'price_diff', 'dff', 'cycle_stage',
                  'racing_start_ts', 'last_stable_ts', 'racing_duration', 'signal_count', '_last_sig_min',
                  '_bar_active_reward', '_last_active_price', 'opening_bonus', 'total_amount',
-                 '_cached_baseline', '_cached_baseline_detail', '_cached_yang_days', '_last_baseline_date', 'per1d', 'custom_cols')
+                  '_cached_baseline', '_cached_baseline_detail', '_cached_yang_days', '_last_baseline_date', 'per1d', 'custom_cols', '_score_timestamp_cache')
 
     def __init__(self, code: str, max_len: int = 30):
         self.code = code
@@ -313,6 +313,7 @@ class TickSeries:
         self._cached_yang_days: int = 0
         self._last_baseline_date: str = ""
         self.per1d: float = 0.0
+        self._score_timestamp_cache = None
 
     def update_racing_status(self, cur_close: float, vwap: float, open_p: float, now_ts: float, low_p: float = 0.0, nlow: float = 0.0):
         """更新赛马模式稳定性状态 - 核心逻辑对齐 IntradayDecisionEngine"""
@@ -1605,7 +1606,8 @@ class BiddingMomentumDetector:
             # 2. 同步评估所有代码
             for code in codes:
                 try:
-                    self._evaluate_code_unlocked(code, anchor_930=anchor_930)
+                    with self._lock:
+                        self._evaluate_code_unlocked(code, anchor_930=anchor_930)
                 except Exception as e:
                     logger.warning(f"[ScoreSync] error: {e}")
 
@@ -1732,7 +1734,8 @@ class BiddingMomentumDetector:
 
         try:
             for code in chunk:
-                self._evaluate_code_unlocked(code, anchor_930=self._score_anchor_930)
+                with self._lock:
+                    self._evaluate_code_unlocked(code, anchor_930=self._score_anchor_930)
         except Exception as e:
             logger.warning(f"[ScoreChunk] error: {e}")
 
@@ -3484,20 +3487,37 @@ class BiddingMomentumDetector:
         latest = _klines[-1]
         # [FIX] 核心修正：严禁优先使用 first_breakout_ts 更新时钟，必须使用当前 K 线时间
         ts_val = latest.get('ticktime') or latest.get('timestamp') or latest.get('time')
-        data_ts = 0.0
-        if ts_val:
-            try:
-                if isinstance(ts_val, (int, float)):
-                    data_ts = float(ts_val)
-                elif isinstance(ts_val, str):
-                    data_ts = _datetime.fromisoformat(ts_val.replace(' ', 'T')).timestamp()
-                else:
-                    data_ts = float(ts_val)
-            except:
-                pass
+        cached_time = getattr(ts_obj, '_score_timestamp_cache', None)
+        if (cached_time is not None and cached_time[0] is type(ts_val)
+                and cached_time[1] == ts_val and cached_time[5] == time.tzname):
+            data_ts, quote_day, quote_hhmm = cached_time[2:5]
+        else:
+            data_ts, quote_day, quote_hhmm = 0.0, None, None
+            if ts_val:
+                try:
+                    if isinstance(ts_val, (int, float)):
+                        data_ts = float(ts_val)
+                    elif isinstance(ts_val, str):
+                        data_ts = _datetime.fromisoformat(ts_val.replace(' ', 'T')).timestamp()
+                    else:
+                        data_ts = float(ts_val)
+                except Exception:
+                    pass
+            if data_ts > 0:
+                try:
+                    parsed = _datetime.fromtimestamp(data_ts)
+                    quote_day, quote_hhmm = parsed.date(), parsed.hour * 100 + parsed.minute
+                except (ValueError, OverflowError, OSError):
+                    pass
+            ts_obj._score_timestamp_cache = (
+                (type(ts_val), ts_val, data_ts, quote_day, quote_hhmm, time.tzname)
+                if type(ts_val) in (int, float, str) else None
+            )
+        score_date = _datetime.now().date()
         
         # 兜底：如果 K 线没时间，才考虑使用已有的异动时间或全局时间
         if data_ts <= 0:
+            quote_day = quote_hhmm = None
             data_ts = ts_obj.first_breakout_ts if ts_obj.first_breakout_ts > 0 else self.last_data_ts
             if data_ts <= 0:
                 if not (getattr(self, 'simulation_mode', False) or getattr(self, 'in_history_mode', False)):
@@ -3507,13 +3527,16 @@ class BiddingMomentumDetector:
         if not (getattr(self, 'simulation_mode', False) or getattr(self, 'in_history_mode', False)):
             if data_ts > 0:
                 try:
-                    kline_date = _datetime.fromtimestamp(data_ts).date()
-                    if kline_date < datetime.date.today():
+                    kline_date = quote_day if quote_day is not None else _datetime.fromtimestamp(data_ts).date()
+                    if kline_date < score_date:
                         data_ts = time.time()
+                        quote_hhmm = None
                 except:
                     data_ts = time.time()
+                    quote_hhmm = None
             else:
                 data_ts = time.time()
+                quote_hhmm = None
 
         score = 0.0
         # [FIX] 使用实时价格评估，确保 Tick 级别响应
@@ -3572,8 +3595,7 @@ class BiddingMomentumDetector:
                 anchor_930 = getattr(self, '_today_anchor_930', 0.0)
                 if anchor_930 <= 0:
                     # 安全兜底：以今日实时日期计算（而非 fb_ts 的日期）
-                    dt_now = datetime.datetime.now()
-                    anchor_930 = datetime.datetime(dt_now.year, dt_now.month, dt_now.day, 9, 30, 0).timestamp()
+                    anchor_930 = datetime.datetime(score_date.year, score_date.month, score_date.day, 9, 30, 0).timestamp()
             
             offset = fb_ts - anchor_930
             if offset < 2700: 
@@ -3596,7 +3618,7 @@ class BiddingMomentumDetector:
         hist_strength = 0.0
         is_gap_leader = False  # 连续跳空强势龙头标记
         
-        today_date = _datetime.date(_datetime.now()).isoformat()
+        today_date = score_date.isoformat()
         if self.realtime_service and hasattr(self.realtime_service, 'emotion_baseline'):
             # [PERF] 缓存基准数据，避免每秒数千次跨模块调用与正则
             if ts_obj._last_baseline_date != today_date:
@@ -3767,8 +3789,11 @@ class BiddingMomentumDetector:
         time_int = 930
         if data_ts > 0:
             try:
-                dt_val = _datetime.fromtimestamp(data_ts)
-                time_int = dt_val.hour * 100 + dt_val.minute
+                if quote_hhmm is None:
+                    dt_val = _datetime.fromtimestamp(data_ts)
+                    time_int = dt_val.hour * 100 + dt_val.minute
+                else:
+                    time_int = quote_hhmm
             except:
                 pass
         

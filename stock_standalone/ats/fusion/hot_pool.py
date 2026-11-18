@@ -2616,14 +2616,16 @@ def _encode_hot_pool_state(state):
 
 
 def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None):
-    from ats.snapshot_codec import freeze_state, client
+    from ats.snapshot_codec import freeze_state_parts, client
     target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
     if target_dir is None:
         return False
     os.makedirs(target_dir, exist_ok=True)
-    frozen, codec, metrics = freeze_state(state)
+    frozen, codec, metrics = freeze_state_parts(state)
+    metrics["transport_codec"] = codec
     state._snapshot_metrics = metrics
-    content_digest = hashlib.blake2b(frozen, digest_size=16).hexdigest()
+    content_digest = (frozen.content_digest if hasattr(frozen, "content_digest") else
+                      hashlib.blake2b(frozen, digest_size=16).hexdigest())
     day = state.current_trade_date or time.strftime("%Y-%m-%d")
     is_test = _is_running_pytest()
     norm_dir = os.path.normcase(os.path.abspath(target_dir))

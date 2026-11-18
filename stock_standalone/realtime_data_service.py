@@ -1991,9 +1991,16 @@ class MinuteKlineCache:
             try:
                 code_clean = str(code).strip().zfill(6)
                 row_match = None
-                if df_snap.index.name == 'code' and code_clean in df_snap.index:
+                if df_snap.index.name in (None, 'code') and code_clean in df_snap.index:
                     row_match = df_snap.loc[code_clean]
-                elif 'code' in df_snap.columns:
+                    if df_snap.index.name is None and 'code' in df_snap.columns:
+                        candidate = row_match.iloc[0] if isinstance(row_match, pd.DataFrame) else row_match
+                        # A conflicting explicit code column keeps its original authority.
+                        candidate_code = candidate['code']
+                        if (not df_snap.index.is_unique or pd.isna(candidate_code)
+                                or candidate_code not in (code_clean, code)):
+                            row_match = None
+                if row_match is None and 'code' in df_snap.columns:
                     m = (df_snap['code'] == code_clean) | (df_snap['code'] == code)
                     if m.any():
                         row_match = df_snap[m].iloc[0]

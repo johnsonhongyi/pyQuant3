@@ -9,6 +9,7 @@ import os
 import queue
 import threading
 import time
+import tkinter as tk
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -1838,4 +1839,950 @@ def test_20261118_comprehensive_tk_and_snapshot_optimizations(tmp_path, monkeypa
     stats1 = kc._get_daily_stats("000001")
     assert "000001" in kc._twap_stats_cache
     assert kc._get_daily_stats("000001") is stats1
+
+
+def _send_df_source_null_helpers():
+    from tk_frame_fingerprint import needs_full_for_null_or_rows
+    ns = {"needs_full_for_null_or_rows": needs_full_for_null_or_rows}
+    for name in ("_align_prev_index", "_prep_for_null_check", "_needs_source_full"):
+        fn = next(n for n in ast.walk(_source_tree("instock_MonitorTK.py"))
+                  if isinstance(n, ast.FunctionDef) and n.name == name)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "send_df_null_helpers", "exec"), ns)
+    return ns
+
+
+@pytest.mark.parametrize("ui", [False, True])
+@pytest.mark.parametrize("field", ["signals", "strength", "supported_buckets", "changes", "future_field"])
+def test_review_snapshot_cache_preserves_nested_and_same_length_edits(ui, field):
+    from ats import snapshot_codec as codec
+    codec._OBS_JSON_BLOCK_CACHE.clear()
+    codec._UI_OBS_JSON_BLOCK_CACHE.clear()
+    row = dict(trade_date="2026-11-18", last_ts=100, score=80,
+               signals={"gradient": {"last_ts": 100, "evidence": {"tier": 2}}},
+               strength={"score": 80}, supported_buckets=[1, 2],
+               changes=[{"stage": "A"}], future_field={"status": "old"})
+    data = {"observation_history": {"000001": [row]}}
+    list(codec._json_blocks(data, ui_obs_projection=ui))
+    if field == "signals":
+        row[field]["gradient"].update(last_ts=110, evidence={"tier": 4})
+    elif field == "strength":
+        row[field]["score"] = 90
+    elif field == "supported_buckets":
+        row[field][0] = 3
+    elif field == "changes":
+        row[field][0]["stage"] = "B"
+    else:
+        row[field]["status"] = "new"
+    actual = json.loads(b"".join(codec._json_blocks(data, ui_obs_projection=ui)))
+    expected = codec.ui_projection(data) if ui else data
+    assert actual["observation_history"] == expected["observation_history"]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_review_snapshot_cache_nonfinite_transition_roundtrip(tmp_path, value):
+    import math
+    from ats import snapshot_codec as codec
+    data = dict(current_trade_date="2026-11-18", last_valid_ts=100.0,
+                observation_history={"000001": [dict(trade_date="2026-11-18", strength={"score": 80})]})
+    codec.commit_snapshot(data, str(tmp_path), True)
+    data["last_valid_ts"] = 110.0
+    data["observation_history"]["000001"][0]["strength"]["score"] = value
+    result = codec.commit_snapshot(data, str(tmp_path), True)
+    assert result["nonfinite_count"] == 1
+    raw = (tmp_path / "hot_pool_2026-11-18.json").read_text(encoding="utf-8")
+    for ui in (False, True):
+        _, restored = codec.read_snapshot(raw, str(tmp_path), ui, return_data=True)
+        actual = codec.restore_nonfinite(restored)["observation_history"]["000001"][0]["strength"]["score"]
+        assert math.isnan(actual) if math.isnan(value) else actual == value
+
+
+def test_review_snapshot_cache_has_byte_budget(monkeypatch):
+    from ats import snapshot_codec as codec
+    monkeypatch.setattr(codec, "_OBS_BLOCK_CACHE_MAX_BYTES", 512)
+    codec._OBS_JSON_BLOCK_CACHE.clear()
+    codec._UI_OBS_JSON_BLOCK_CACHE.clear()
+    data = {"observation_history": {str(i).zfill(6): [{"evidence": "x" * 200}] for i in range(20)}}
+    for ui, cache in ((False, codec._OBS_JSON_BLOCK_CACHE), (True, codec._UI_OBS_JSON_BLOCK_CACHE)):
+        actual = json.loads(b"".join(codec._json_blocks(data, ui_obs_projection=ui)))
+        assert actual["observation_history"] == data["observation_history"]
+        assert cache.bytes_used == sum(len(entry[1]) for entry in cache.values()) <= 512
+        cache.clear()
+        assert cache.bytes_used == 0
+
+
+@pytest.mark.parametrize("ui", [False, True])
+@pytest.mark.parametrize("budget_kind", ["bytes", "count"])
+def test_startup_review_history_cache_survives_market_scans(monkeypatch, ui, budget_kind):
+    from ats import snapshot_codec as codec
+    monkeypatch.setattr(codec, "_OBS_BLOCK_CACHE_MAX_BYTES", 1400 if budget_kind == "bytes" else 100000)
+    monkeypatch.setattr(codec, "_OBS_BLOCK_CACHE_MAX", 8192 if budget_kind == "bytes" else 3)
+    cache = codec._ObservationBlockCache()
+    monkeypatch.setattr(codec, "_UI_OBS_JSON_BLOCK_CACHE" if ui else "_OBS_JSON_BLOCK_CACHE", cache)
+    history = {f"{i:06d}": [dict(score=i, signals={"evidence": "x" * 200},
+                                strength={"score": i}, supported_buckets=[1, 2])]
+               for i in range(20)}
+    decoded = []
+    original_loads = codec.marshal.loads
+
+    def load_rows(raw):
+        decoded.append(True)
+        return original_loads(raw)
+
+    monkeypatch.setattr(codec.marshal, "loads", load_rows)
+
+    def encode():
+        data = dict(observation_history={c: codec._FrozenRows(codec.marshal.dumps(rows, 4))
+                                         for c, rows in history.items()})
+        actual = json.loads(b"".join(codec._json_blocks(data, ui_obs_projection=ui)))
+        expected = codec.ui_projection(dict(observation_history=history)) if ui else dict(observation_history=history)
+        assert actual["observation_history"] == expected["observation_history"]
+        assert cache.bytes_used == sum(len(item[1]) for item in cache.values())
+        assert cache.bytes_used <= codec._OBS_BLOCK_CACHE_MAX_BYTES
+        assert len(cache) <= codec._OBS_BLOCK_CACHE_MAX
+
+    encode()
+    retained = set(cache)
+    assert 0 < len(retained) < len(history)
+    for _ in range(3):
+        count = len(decoded)
+        encode()
+        assert len(decoded) - count == len(history) - len(retained)
+        assert set(cache) == retained
+    # Replacing a resident block must never reuse its old nested evidence.
+    history[next(iter(retained))][0]["signals"]["evidence"] = "y" * 210
+    encode()
+    history[next(iter(retained))][0]["signals"]["evidence"] = "z" * 100000
+    encode()
+    # Deleted stocks must release their budget, including an entirely new universe.
+    history = {"999999": [dict(score=5, signals={"evidence": "new-universe"})]}
+    encode()
+    assert set(cache) == {"999999"}
+    count = len(decoded)
+    encode()
+    assert len(decoded) == count
+    history.clear()
+    encode()
+    assert not cache and cache.bytes_used == 0
+
+
+@pytest.mark.parametrize("layout", ["named", "unnamed", "unnamed_code_column", "range", "conflicting_column", "duplicates"])
+def test_startup_review_daily_lookup_uses_code_index_and_preserves_column_fallback(monkeypatch, layout):
+    from realtime_data_service import MinuteKlineCache
+    rows = pd.DataFrame(dict(ma5d=[12., 22.], ma10d=[11., 21.], ma20d=[10., 20.],
+                             ma60d=[8., 18.], close=[12., 22.], low=[11., 21.], dff3=[30., 40.]),
+                        index=["000001", "000002"])
+    reference = rows.copy()
+    reference.index.name = "code"
+    expected = MinuteKlineCache(max_len=60).calculate_stock_daily_indicators("000001", df=reference)
+    assert expected is not None
+    if layout == "named":
+        rows.index.name = "code"
+    elif layout == "unnamed_code_column":
+        rows["code"] = rows.index
+    elif layout == "range":
+        rows["code"] = rows.index
+        rows = rows.reset_index(drop=True)
+    elif layout == "conflicting_column":
+        rows["code"] = ["000002", "000001"]
+        expected = MinuteKlineCache(max_len=60).calculate_stock_daily_indicators("000002", df=reference)
+    elif layout == "duplicates":
+        rows.index = ["000001", "000001"]
+    comparisons = []
+    original_eq = pd.Series.__eq__
+
+    def compare(series, other):
+        if series.name == "code": comparisons.append(True)
+        return original_eq(series, other)
+
+    monkeypatch.setattr(pd.Series, "__eq__", compare)
+    actual = MinuteKlineCache(max_len=60).calculate_stock_daily_indicators("000001", df=rows)
+    assert actual == expected
+    if layout in ("named", "unnamed", "unnamed_code_column", "duplicates"):
+        assert not comparisons, "code-index lookup regressed to a full-column scan"
+    else:
+        assert comparisons, "column fallback must still locate the correct stock"
+
+
+def test_startup_review_standalone_audit_probes_complete_with_current_interfaces(capsys):
+    import runpy
+    probes = runpy.run_path(str(ROOT / ".tk_review_validation" / "20261118_tk_performance_audit_probe.py"))
+    for name in ("observation_cache", "daily_stats_backfill", "score_callback_coverage",
+                 "null_preflight", "sina_cache_contract", "turnover_checkpoint", "wave_initial_admission"):
+        probes[name]()
+    results = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{"probe":')]
+    by_name = {result["probe"]: result for result in results}
+    assert by_name["score_callback_coverage"]["new_callback_evaluated"] == ["000001"]
+    assert by_name["daily_stats_gap_backfill"]["stale"] is False
+    assert by_name["raw_source_null_preflight"]["invalidated"] is True
+    assert by_name["raw_source_null_preflight"]["unchanged_missing"] is False
+    assert by_name["sina_cache_file_identity"]["loader_calls"] == 1
+    assert by_name["sina_cache_partial_fallback"]["returned_partial"] is False
+    saved = by_name["turnover_checkpoint_pruning"]
+    assert saved["saved_codes"] == saved["original_codes"]
+    assert saved["uninterrupted_samples"] == saved["restarted_samples"]
+
+
+def test_review_wave_discovery_keeps_pool_outsiders_and_releases_kline_lock():
+    from realtime_data_service import MinuteKlineCache
+    kc = MinuteKlineCache(max_len=60)
+    calls = []
+
+    def indicators(*_a, **_kw):
+        assert not kc._lock._is_owned(), "state-machine evaluation still holds K-line writer lock"
+        calls.append(True)
+        return dict(is_strong_trend=True, structure_type="MA20整理", dff3=3.0, dff2=1.0, name="synthetic")
+
+    kc.calculate_stock_daily_indicators = indicators
+    start = int(datetime.datetime.now().replace(hour=10, minute=0, second=0, microsecond=0).timestamp())
+    for i in range(11):
+        kc._update_internal("000001", 10.0, 1000 + i * 100, start + i * 60, hhmm=1000 + i)
+    assert "000001" in kc.get_v_reversal_pool()
+    assert kc.get_consolidation_flags("000001")["phase"] == "CONSOLIDATING"
+    assert calls
+
+
+def test_review_batch_callback_preserves_every_tick_even_when_scoreloop_busy():
+    from bidding_momentum_detector import BiddingMomentumDetector
+    owner = BiddingMomentumDetector.__new__(BiddingMomentumDetector)
+    owner._lock = threading.RLock()
+    tick = SimpleNamespace(current_pct=1.0, vol_ratio=1.0, push_kline=Mock())
+    owner._tick_series = {"000001": tick}
+    owner._score_active = True
+    owner._evaluate_code = Mock()
+    for price in (10.0, 10.1, 10.0):
+        owner._on_tick_from_batch("000001", {"close": price})
+    assert tick.push_kline.call_count == owner._evaluate_code.call_count == 3
+    assert [call.args[0]["close"] for call in tick.push_kline.call_args_list] == [10.0, 10.1, 10.0]
+    owner._evaluate_code.assert_called_with("000001")
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_review_twap_gap_merge_and_dictionary_restore_invalidate_stats(historical):
+    from realtime_data_service import MinuteKlineCache
+    kc = MinuteKlineCache(max_len=2)
+    start = datetime.datetime.now().replace(hour=9, minute=30, second=0, microsecond=0)
+    if historical:
+        start -= datetime.timedelta(days=1)
+
+    def frame(points):
+        return pd.DataFrame([dict(code="000001", time=start.timestamp() + offset, open=price,
+                                  high=price, low=price, close=price, volume=100,
+                                  cum_vol_start=0) for offset, price in points])
+
+    day = start.strftime("%Y-%m-%d")
+    kc.from_dataframe(frame([(0, 10), (120, 20)]))
+    first = kc._get_daily_stats("000001")
+    assert first[0][day] == 15
+    assert kc._get_daily_stats("000001") is first
+    kc.from_dataframe(frame([(60, 30)]), merge=True)
+    second = kc._get_daily_stats("000001")
+    assert second[0][day] == 25
+    replacement = frame([(60, 50), (120, 20)]).to_dict("records")
+    kc.from_dict({"000001": replacement}, merge=True)
+    assert kc._get_daily_stats("000001")[0][day] == 35
+
+
+def test_review_sina_history_uses_versioned_cache_and_never_partial_fallback(monkeypatch):
+    from JSONData.sina_data import Sina
+    owner = Sina.__new__(Sina)
+    first, second = pd.DataFrame({"close": [10.0]}), pd.DataFrame({"close": [20.0]})
+    loader = Mock(side_effect=[first, second, None])
+    monkeypatch.setattr(h5a, "load_hdf_db", loader)
+    assert owner._get_or_load_multiindex_hist("sina_MultiIndex_data_a", "all_20") is first
+    assert owner._get_or_load_multiindex_hist("sina_MultiIndex_data_b", "all_20") is second
+    assert owner._get_or_load_multiindex_hist("sina_MultiIndex_data_a", "all_20") is None
+    for call in loader.call_args_list:
+        assert call.kwargs == {"timelimit": False, "MultiIndex": True, "_share_cache": True}
+
+
+@pytest.mark.parametrize("column", ["vwap", "twap", "nclose", "real_vwap_status"])
+def test_review_source_null_gate_keeps_real_invalidations_and_ignores_enrichment(column):
+    gate = _send_df_source_null_helpers()["_needs_source_full"]
+    raw = pd.DataFrame({"trade": [10., 20.], column: [10.1, 20.1]}, index=["000001", "000002"])
+    current = raw.copy()
+    current.loc["000001", column] = float("nan")
+    assert gate(raw.isna(), raw, current)
+    assert gate(None, raw, current)  # Conservative transition from old in-memory baselines.
+    assert not gate(raw.isna(), raw, raw.iloc[::-1])
+    assert gate(raw.isna(), raw, raw.iloc[:1])
+    source_nulls = current.isna()
+    enriched_previous = raw.copy()
+    assert not gate(source_nulls, enriched_previous, current)
+
+
+@pytest.mark.parametrize("count", [200, 201])
+def test_review_checkpoint_keeps_inactive_turnover_continuity(count):
+    from ats.fusion.hot_pool import HotPoolState, CandidateActivation
+    from ats.fusion.local_turnover import advance
+    state = HotPoolState()
+    state.current_trade_date = "2026-11-18"
+    start = datetime.datetime(2026, 11, 18, 10).timestamp()
+    previous = None
+    for i in range(10):
+        stamp = start + i * 60
+        previous = advance(previous, dict(ts=stamp, price=10 + i * .01, amount=1000 + i * 100,
+                                          volume=100 + i * 10, source="synthetic"), stamp)
+    state.local_turnover_state = {str(i).zfill(6): previous.copy() for i in range(count)}
+    state.candidates["000000"] = CandidateActivation("000000", "2026-11-18", start,
+                                                    "fused_signal", "probe", "industry:A")
+    restored = HotPoolState.from_dict(state.to_dict())
+    assert restored.local_turnover_state == state.local_turnover_state
+    quote = dict(ts=start + 600, price=10.10, amount=2000, volume=200, source="synthetic")
+    uninterrupted = advance(state.local_turnover_state["000001"], quote, quote["ts"])
+    resumed = advance(restored.local_turnover_state["000001"], quote, quote["ts"])
+    assert uninterrupted == resumed
+    assert resumed["continuous_positive"] is True
+
+
+def test_review_twap_frame_cache_checks_symbols_and_mutation_generation(monkeypatch):
+    import realtime_data_service as service
+    monkeypatch.setattr(service.cct, "get_trade_date_status", lambda: True)
+    monkeypatch.setattr(service.time, "monotonic", lambda: 1000.0)
+    kc = service.MinuteKlineCache(max_len=2)
+    kc.get_daily_twap_relative = Mock(side_effect=lambda code: {"nclose": 15.0 if code == "000001" else 25.0})
+    first = pd.DataFrame({"code": ["000001"], "trade": [1.0]})
+    second = pd.DataFrame({"code": ["000002"], "trade": [1.0]})
+    kc.attach_multiday_twap_to_df(first)
+    kc.attach_multiday_twap_to_df(second)
+    assert first["nclose"].iloc[0] == 15.0
+    assert second["nclose"].iloc[0] == 25.0
+    kc.get_daily_twap_relative = Mock(return_value={"nclose": 35.0})
+    # A concurrent K-line mutation during map construction must not make a
+    # previously built generation reusable for the new data.
+    kc._cached_twap_maps_dict = None
+
+    def mutate_during_build(_code):
+        kc._daily_stats_version += 1
+        return {"nclose": 30.0}
+
+    kc.get_daily_twap_relative.side_effect = mutate_during_build
+    kc.attach_multiday_twap_to_df(pd.DataFrame({"code": ["000002"], "trade": [1.0]}))
+    kc.get_daily_twap_relative.side_effect = None
+    latest = pd.DataFrame({"code": ["000002"], "trade": [1.0]})
+    kc.attach_multiday_twap_to_df(latest)
+    assert latest["nclose"].iloc[0] == 35.0
+
+
+def test_review_twap_gap_merge_reaches_dataframe_before_ttl(monkeypatch):
+    import realtime_data_service as service
+    monkeypatch.setattr(service.cct, "get_trade_date_status", lambda: True)
+    monkeypatch.setattr(service.time, "monotonic", lambda: 1000.0)
+    kc = service.MinuteKlineCache(max_len=2)
+    start = datetime.datetime.now().replace(hour=9, minute=30, second=0, microsecond=0).timestamp()
+
+    def frame(points):
+        return pd.DataFrame([dict(code="000001", time=start + offset, open=price, high=price,
+                                  low=price, close=price, volume=100, cum_vol_start=0)
+                             for offset, price in points])
+
+    kc.from_dataframe(frame([(0, 10), (120, 20)]))
+    before = pd.DataFrame({"code": ["000001"], "trade": [20.0]})
+    kc.attach_multiday_twap_to_df(before)
+    assert before["nclose"].iloc[0] == 15.0
+    kc.from_dataframe(frame([(60, 30)]), merge=True)
+    after = pd.DataFrame({"code": ["000001"], "trade": [20.0]})
+    kc.attach_multiday_twap_to_df(after)
+    assert after["nclose"].iloc[0] == 25.0
+
+
+def test_review_batch_enriches_once_and_retains_unsampled_frame_changes():
+    from realtime_data_service import MinuteKlineCache
+    kc = MinuteKlineCache(simulation_mode=True)
+    kc.attach_multiday_twap_to_df = Mock(side_effect=lambda df: df)
+    first = pd.DataFrame({"code": ["000001", "000002", "000003", "000004"],
+                          "close": [10.] * 4, "percent": [1.] * 4, "volume": [100.] * 4})
+    second = first.copy()
+    second.loc[1, "percent"] = 2.0
+    kc.update_batch(first, {})
+    kc.update_batch(second, {})
+    assert kc.attach_multiday_twap_to_df.call_count == 2
+    assert kc._df_all_cache.loc[1, "percent"] == 2.0
+
+
+def test_review_shadow_keeps_fifteen_second_recovery_window(tmp_path, monkeypatch):
+    from ats.fusion.shadow import FusionShadow
+    from ats.fusion.hot_pool import HotPoolState
+    import ats.fusion.hot_pool as hot_pool
+    import ats.fusion.context as context
+    now = datetime.datetime(2026, 11, 18, 10).timestamp()
+    state = HotPoolState()
+    state.current_trade_date = "2026-11-18"
+    state.last_valid_ts = now
+    monkeypatch.setattr(state, "step_frame", lambda **kw: None)
+    monkeypatch.setattr(context, "get_daily_context", lambda: None)
+    save = Mock()
+    monkeypatch.setattr(hot_pool, "save_hot_pool_state_async", save)
+    shadow = FusionShadow(root=str(tmp_path))
+    shadow.hot_pool = state
+    shadow._hot_pool_seeded_day = "2026-11-18"
+    shadow._last_hot_pool_save_ts = now
+    for offset in (16, 32):
+        df = pd.DataFrame({"trade": [10.0], "percent": [1.0], "timestamp": [now + offset]},
+                          index=["000001"])
+        shadow.step_hot_pool(df, now + offset)
+    assert save.call_count == 2
+
+
+@pytest.mark.parametrize("interval", [60, 300, 900])
+def test_review_configured_snapshot_interval_and_failed_save_retry(tmp_path, interval):
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+    clock = {"now": 1000.0 + interval - 1}
+    save = _extract_method(
+        "realtime_data_service.py", "DataPublisher", "save_cache",
+        time=SimpleNamespace(time=lambda: clock["now"]),
+        datetime=SimpleNamespace(now=lambda: SimpleNamespace(strftime=lambda _: "1000")),
+        timed_ctx=lambda *a, **kw: nullcontext(),
+    )
+    cache = MagicMock()
+    cache.__len__.return_value = 1001
+    cache._is_dirty = True
+    cache.save_cache.side_effect = [False, True]
+    owner = SimpleNamespace(_save_lock=threading.Lock(), kline_cache=cache,
+                            _save_interval=interval, _last_save_ts=1000.0,
+                            _is_recovered_empty=False, _stop_event=threading.Event(),
+                            _cache_path=str(tmp_path / "synthetic.pkl"), cache_slot=None)
+    save(owner)
+    cache.save_cache.assert_not_called()
+    clock["now"] = 1000.0 + interval + 1
+    save(owner)
+    assert owner._last_save_status == "FAILED"
+    assert owner._last_save_ts == 1000.0
+    save(owner)
+    assert owner._last_save_status == "SUCCESS"
+    assert owner._last_save_ts == clock["now"]
+    assert cache.save_cache.call_count == 2
+    cache.save_cache.assert_called_with(owner._cache_path, lock_timeout=0.5)
+
+
+def test_review_identical_tick_reuses_stats_and_maps_but_changed_tick_invalidates():
+    from realtime_data_service import MinuteKlineCache
+    kc = MinuteKlineCache(max_len=2)
+    start = datetime.datetime.now().replace(hour=10, minute=0, second=0, microsecond=0).timestamp()
+    rows = [dict(code="000001", time=start + offset, open=10., high=10., low=10.,
+                 close=10., volume=100., cum_vol_start=0.) for offset in (0, 60)]
+    kc.from_dataframe(pd.DataFrame(rows))
+    first = kc._get_daily_stats("000001")
+    version = kc._daily_stats_version
+    sentinel = {"000001": {"nclose": 10.}}
+    kc._cached_twap_maps_dict = sentinel
+    kc._update_internal("000001", 10., 100., int(start + 60), hhmm=1001)
+    assert kc._get_daily_stats("000001") is first
+    assert kc._daily_stats_version == version
+    assert kc._cached_twap_maps_dict is sentinel
+    kc._update_internal("000001", 20., 100., int(start + 60), hhmm=1001)
+    assert kc._get_daily_stats("000001") is not first
+    assert kc._daily_stats_version > version
+    assert kc._cached_twap_maps_dict is None
+
+
+def _transport_test_state(count=64):
+    from ats.fusion.hot_pool import HotPoolState
+    state = HotPoolState()
+    state.current_trade_date = "2026-11-18"
+    state.last_valid_ts = 100.0
+    state.observation_history = {
+        f"{i:06d}": [dict(trade_date=f"2026-11-{day:02d}", last_ts=100,
+                          strength={f"value_{j}": j * .25 for j in range(20)},
+                          signals={"gradient": {"last_ts": 100}}, supported_buckets=[1, 2])
+                     for day in range(11, 19)] for i in range(count)
+    }
+    return state
+
+
+def test_next_snapshot_delta_roundtrip_changes_deletes_and_worker_restart(tmp_path):
+    from ats import snapshot_codec as codec
+    from ats.fusion import hot_pool as hp
+    state = _transport_test_state()
+    client = codec.CodecClient()
+    try:
+        frame, kind, _ = codec.freeze_state_parts(state)
+        first = client.request(frame, kind, str(tmp_path), True)
+        assert first["success"] and first["history_blocks_sent"] == 64
+        with state._state_lock:
+            state.last_valid_ts += 1
+            state.observation_history["000001"][-1]["signals"]["gradient"]["last_ts"] = 110
+            state.observation_history["000001"][-1]["strength"]["ratio"] = float("nan")
+            del state.observation_history["000002"]
+        frame, kind, _ = codec.freeze_state_parts(state)
+        second = client.request(frame, kind, str(tmp_path), True)
+        assert second["success"] and second["history_blocks_sent"] == 1
+        assert second["wire_bytes"] < first["wire_bytes"] / 5
+        loaded = hp.load_hot_pool_state("2026-11-18", str(tmp_path))
+        assert "000002" not in loaded.observation_history
+        assert loaded.observation_history["000001"][-1]["signals"]["gradient"]["last_ts"] == 110
+        import math
+        assert math.isnan(loaded.observation_history["000001"][-1]["strength"]["ratio"])
+        # This process belongs to this test, never a production PID.
+        old_pid = client.process.pid
+        client.close()
+        state.last_valid_ts += 1
+        frame, kind, _ = codec.freeze_state_parts(state)
+        third = client.request(frame, kind, str(tmp_path), True)
+        assert third["success"] and third["worker_pid"] != old_pid
+        assert third["history_blocks_sent"] == 63
+    finally:
+        client.close()
+
+
+def test_next_snapshot_cache_miss_retries_same_detached_frame(tmp_path):
+    from ats import snapshot_codec as codec
+    from ats.fusion import hot_pool as hp
+    state = _transport_test_state(4)
+    client = codec.CodecClient()
+    try:
+        frame, kind, _ = codec.freeze_state_parts(state)
+        assert client.request(frame, kind, str(tmp_path), True)["success"]
+        state.last_valid_ts = 110
+        state.observation_history["999999"] = [{"trade_date": "2026-11-18", "score": 85}]
+        frozen, kind, _ = codec.freeze_state_parts(state)
+        # Simulate a lost receiver baseline without losing pipe framing.
+        client._known_history["999999"] = frozen.history["999999"].digest
+        state.last_valid_ts = 120
+        state.observation_history["999999"][0]["score"] = 5
+        result = client.request(frozen, kind, str(tmp_path), True)
+        assert result["success"] and result["history_blocks_sent"] == 5
+        loaded = hp.load_hot_pool_state("2026-11-18", str(tmp_path))
+        assert loaded.last_valid_ts == 110
+        assert loaded.observation_history["999999"][0]["score"] == 85
+    finally:
+        client.close()
+
+
+def test_next_snapshot_bounded_immutable_cache_and_corrupt_block(monkeypatch):
+    from collections import OrderedDict
+    from ats import snapshot_codec as codec
+    state = _transport_test_state(8)
+    frame, kind, _ = codec.freeze_state_parts(state)
+    monkeypatch.setattr(codec, "_HISTORY_CACHE_BYTES", 5000)
+    cache = OrderedDict()
+    blocks, _ = frame.transport({})
+    wire = b"".join(blocks)
+    data, digest = codec._decode_history_frame(wire, cache)
+    assert digest == frame.content_digest
+    assert sum(len(row.data) for row in cache.values()) <= 5000
+    assert len(data["observation_history"]) == 8
+    assert all(isinstance(row.data, bytes) for row in cache.values())
+    assert {code: codec.marshal.loads(row.data) for code, row in data["observation_history"].items()} == state.observation_history
+    known = {code: row.digest for code, row in cache.items()}
+    blocks, changed = frame.transport(known)
+    assert changed > 0
+    assert codec._decode_history_frame(b"".join(blocks), cache)[0] is not None
+    corrupt = bytearray(wire)
+    corrupt[-1] ^= 1
+    with pytest.raises(ValueError, match="digest mismatch"):
+        codec._decode_history_frame(bytes(corrupt), OrderedDict())
+
+
+def test_next_chunk_freeze_retries_mutation_and_preserves_legacy_fallback(monkeypatch):
+    from ats import snapshot_codec as codec
+    state = _transport_test_state(2)
+    original = state._snapshot_dict
+    calls = []
+
+    def mutate_once():
+        if not calls:
+            calls.append(True)
+            with state._state_lock:
+                state.last_valid_ts = 110
+                state.observation_history["000000"][-1]["last_ts"] = 110
+        return original()
+
+    monkeypatch.setattr(state, "_snapshot_dict", mutate_once)
+    frame, kind, metrics = codec.freeze_state_parts(state)
+    assert metrics["retries"] == 1
+    assert codec.thaw(frame, kind)["last_valid_ts"] == 110
+    state._state_lock = threading.RLock()
+    frame, kind, _ = codec.freeze_state_parts(state)
+    assert kind == "pickle" and codec.thaw(frame, kind)["last_valid_ts"] == 110
+
+
+@lru_cache(maxsize=1)
+def _before_component_cache_evaluator():
+    import subprocess
+    import bidding_momentum_detector as module
+    source = subprocess.run(["git", "show", "9c403a66:stock_standalone/bidding_momentum_detector.py"],
+                            check=True, capture_output=True, text=True, encoding="utf-8").stdout
+    fn = next(n for n in ast.walk(ast.parse(source))
+              if isinstance(n, ast.FunctionDef) and n.name == "_evaluate_code_unlocked")
+    ns = dict(vars(module))
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "before_component_cache", "exec"), ns)
+    return ns[fn.name]
+
+
+def _score_equivalence_owner():
+    from bidding_momentum_detector import BiddingMomentumDetector, TickSeries
+    owner = BiddingMomentumDetector.__new__(BiddingMomentumDetector)
+    owner._lock = threading.RLock()
+    owner.realtime_service = None
+    owner.stock_selector_seeds = {}
+    owner.simulation_mode = True
+    owner.in_history_mode = False
+    owner.last_market_avg = -1.0
+    owner.strategies = dict(new_high={"enabled": True}, amplitude={"enabled": True, "min": 0, "max": 20},
+                            pct_change={"enabled": True, "min": 1.5, "max": 9.5},
+                            ma_rebound={"enabled": True}, surge_vol={"enabled": True, "min_ratio": 1.5},
+                            consecutive_up={"enabled": True, "bars": 2})
+    now = datetime.datetime.now().replace(hour=10, minute=0, second=0, microsecond=0).timestamp()
+    owner.last_data_ts = now
+    owner._today_anchor_930 = now - 1800
+    tick = TickSeries("000001")
+    tick.last_close = 10.0
+    tick.last_high = 10.4
+    tick.open_price = 10.0
+    tick.now_price = 10.2
+    tick.ma20, tick.ma60 = 10.0, 9.9
+    tick.total_vol, tick.vol_ratio = 100000., 1.5
+    for i in range(6):
+        tick.push_kline(dict(time=now - (5-i)*60, close=10.1 + i*.02,
+                            open=10., low=10., high=10.3, volume=1000.+i*100))
+    owner._tick_series = {"000001": tick}
+    return owner
+
+
+@pytest.mark.parametrize("change", ["none", "price", "bars", "strategy", "seed", "market", "baseline", "uncacheable"])
+def test_next_component_reuse_preserves_every_state_transition(monkeypatch, change):
+    import copy
+    import bidding_momentum_detector as module
+    before, after = _score_equivalence_owner(), _score_equivalence_owner()
+    monkeypatch.setattr(module.time, "time", lambda: 10000.0)
+    original = _before_component_cache_evaluator()
+    for iteration in range(8):
+        if iteration == 4:
+            for owner in (before, after):
+                tick = owner._tick_series["000001"]
+                if change == "price": tick.now_price = 10.5
+                elif change == "bars": tick.klines[-2]["close"] = 10.3
+                elif change == "strategy": owner.strategies["consecutive_up"]["bars"] = 5
+                elif change == "seed": owner.stock_selector_seeds["000001"] = {"reason": "new|seed"}
+                elif change == "market": owner.last_market_avg = 0.5
+                elif change == "baseline":
+                    owner.realtime_service = SimpleNamespace(emotion_baseline=SimpleNamespace(
+                        get_baseline=lambda _: 88., get_baseline_detail=lambda _: "连续3阳"))
+                elif change == "uncacheable": owner.strategies["unused"] = lambda: None
+        with before._lock:
+            original(before, "000001")
+        after._evaluate_code("000001")
+        def business_state(owner):
+            tick = owner._tick_series["000001"]
+            return {name: copy.deepcopy(getattr(tick, name)) for name in tick.__slots__
+                    if name != "_score_timestamp_cache"}
+        assert business_state(after) == business_state(before)
+        assert after.last_data_ts == before.last_data_ts
+    assert after._tick_series["000001"].momentum_score > 0
+    assert after._tick_series["000001"]._score_timestamp_cache is not None
+
+
+def test_next_quote_time_cache_invalidates_when_timestamp_changes():
+    owner = _score_equivalence_owner()
+    for _ in range(4): owner._evaluate_code("000001")
+    previous = owner._tick_series["000001"]._score_timestamp_cache
+    owner._tick_series["000001"].klines[-1]["time"] += 60
+    owner._evaluate_code("000001")
+    current = owner._tick_series["000001"]._score_timestamp_cache
+    assert current is not previous and current[2] == previous[2] + 60
+
+
+@pytest.mark.parametrize("raw_kind", ["numeric", "iso", "stale", "invalid"])
+def test_next_cached_quote_parse_keeps_freshness_and_fallback_clocks(monkeypatch, raw_kind):
+    import copy
+    import bidding_momentum_detector as module
+    before, after = _score_equivalence_owner(), _score_equivalence_owner()
+    original = _before_component_cache_evaluator()
+    now = before.last_data_ts
+    raw = (now - 86400 if raw_kind == "stale" else
+           datetime.datetime.fromtimestamp(now).isoformat() if raw_kind == "iso" else
+           "invalid" if raw_kind == "invalid" else now)
+    for owner in (before, after):
+        owner.simulation_mode = False
+        owner.last_data_ts = 0
+        owner._tick_series["000001"].klines[-1]["time"] = raw
+    for i in range(4):
+        monkeypatch.setattr(module.time, "time", lambda i=i: now + i * 60)
+        original(before, "000001")
+        after._evaluate_code("000001")
+        left, right = before._tick_series["000001"], after._tick_series["000001"]
+        assert {field: copy.deepcopy(getattr(left, field)) for field in left.__slots__
+                if field != "_score_timestamp_cache"} == {
+                    field: copy.deepcopy(getattr(right, field)) for field in right.__slots__
+                    if field != "_score_timestamp_cache"}
+        assert after.last_data_ts == before.last_data_ts
+
+
+@pytest.mark.parametrize("same_process", [False, True])
+def test_next_external_snapshot_filters_closed_hidden_and_same_process_windows(monkeypatch, same_process):
+    class User32:
+        def FindWindowW(self, _parent, title):
+            return 101 if "ATS" in title else 202 if "多周期" in title else 303
+
+        def GetWindowThreadProcessId(self, hwnd, out):
+            out._obj.value = 123 if same_process else 456
+
+        def IsWindow(self, hwnd): return hwnd != 12
+        def IsWindowVisible(self, hwnd): return hwnd != 303
+
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=User32()))
+    scan = _extract_method("instock_MonitorTK.py", "StockMonitorApp", "_scan_rotator_external_windows",
+                           os=SimpleNamespace(getpid=lambda: 123))
+    base = dict(visualizer=11, stock_monitor=12, fusion_ladder=13, ipo_detector=14)
+    result = scan(SimpleNamespace(), base)
+    assert result["ats_terminal"] == 101
+    assert result["multi_period"] == (0 if same_process else 202)
+    assert result["stock_monitor"] == result["sector_rotation"] == 0
+    assert base["stock_monitor"] == 12
+
+
+def _refresh_pool_harness():
+    tree = _source_tree("instock_MonitorTK.py")
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "StockMonitorApp")
+    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    assignments = [n for n in ast.walk(init) if isinstance(n, ast.Assign) and
+                   (any(isinstance(t, ast.Name) and t.id == "_strategy_workers" for t in n.targets)
+                    or isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name)
+                    and n.value.func.id == "ThreadPoolExecutor")]
+    assignments.sort(key=lambda n: n.lineno)
+    # A real, not-yet-initialized Tk reproduces its missing-attribute delegation.
+    owner = tk.Tk.__new__(tk.Tk)
+    ns = dict(self=owner, cct=SimpleNamespace(livestrategy_max_workers=4), ThreadPoolExecutor=ThreadPoolExecutor)
+    exec(compile(ast.Module(body=assignments, type_ignores=[]), "refresh_pool_harness", "exec"), ns)
+    return owner
+
+
+@pytest.mark.parametrize("workers", [1, 4, 8])
+def test_startup_real_tk_prefix_before_interpreter_creation(monkeypatch, workers):
+    import sys
+    init = next(n for n in ast.walk(_source_tree("instock_MonitorTK.py"))
+                if isinstance(n, ast.ClassDef) and n.name == "StockMonitorApp")
+    init = next(n for n in init.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    prefix = []
+    for statement in init.body:
+        if (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                and ast.unparse(statement.value.func) == "super().__init__"):
+            break
+        prefix.append(statement)
+    assert len(prefix) < len(init.body)
+    function = ast.FunctionDef(name="preinit", args=init.args, body=prefix,
+                               decorator_list=[], returns=None)
+    monkeypatch.setitem(sys.modules, "dpi_utils", SimpleNamespace(set_process_dpi_awareness=Mock()))
+    owner = tk.Tk.__new__(tk.Tk)
+    ns = dict(sys=SimpleNamespace(platform="isolated"), time=time, threading=threading,
+              cct=SimpleNamespace(livestrategy_max_workers=workers), logger=Mock(),
+              ThreadPoolExecutor=ThreadPoolExecutor)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])),
+                 "tk_real_preinit", "exec"), ns)
+    try:
+        ns["preinit"](owner)
+        assert "tk" not in vars(owner), "test must exercise the pre-interpreter startup phase"
+        assert ns["_global_app_instance"] is owner
+        assert owner.executor._max_workers == min(4, workers)
+        assert owner.compute_executor.submit(lambda: "ready").result(timeout=2) == "ready"
+    finally:
+        for value in vars(owner).values():
+            if isinstance(value, ThreadPoolExecutor):
+                value.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.parametrize("initialized, broken_handle", [(False, False), (True, False), (True, True)])
+def test_startup_emergency_cleanup_handles_partial_tk_and_remains_idempotent(initialized, broken_handle):
+    owner = tk.Tk.__new__(tk.Tk)
+    precise, orphan = Mock(), Mock()
+    precise.is_alive.side_effect = RuntimeError("closed process handle") if broken_handle else None
+    precise.is_alive.return_value = True
+    orphan.is_alive.return_value = True
+    if initialized:
+        owner.proc = precise
+    node = next(n for n in _source_tree("instock_MonitorTK.py").body
+                if isinstance(n, ast.FunctionDef) and n.name == "emergency_cleanup_subprocesses")
+    ns = dict(_global_app_instance=owner, _emergency_cleanup_started=False,
+              _emergency_cleanup_lock=threading.Lock(),
+              mp=SimpleNamespace(current_process=lambda: SimpleNamespace(name="MainProcess"),
+                                 active_children=Mock(return_value=[orphan])),
+              time=SimpleNamespace(sleep=Mock()))
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "tk_emergency_cleanup", "exec"), ns)
+    cleanup = ns["emergency_cleanup_subprocesses"]
+    cleanup()
+    cleanup()
+    assert "tk" not in vars(owner)
+    assert ns["_emergency_cleanup_started"] is True
+    ns["mp"].active_children.assert_called_once()
+    orphan.terminate.assert_called_once()
+    orphan.join.assert_called_once()
+    orphan.kill.assert_called_once()
+    if initialized and not broken_handle:
+        precise.terminate.assert_called_once()
+        precise.join.assert_called_once()
+        precise.kill.assert_called_once()
+
+
+def test_next_background_queue_cannot_starve_refresh_and_is_closed():
+    owner = _refresh_pool_harness()
+    release, both_started = threading.Event(), threading.Event()
+    count, gate = [], threading.Lock()
+
+    def slow_work():
+        with gate:
+            count.append(True)
+            if len(count) == 2: both_started.set()
+        release.wait(5)
+
+    try:
+        tasks = [owner.background_executor.submit(slow_work) for _ in range(2)]
+        assert both_started.wait(2)
+        assert owner.compute_executor.submit(lambda: "refresh").result(timeout=2) == "refresh"
+        assert all(not f.done() for f in tasks)
+        queued = owner.background_executor.submit(lambda: "cancelled")
+        loop = next(n for n in ast.walk(_source_tree("instock_MonitorTK.py")) if isinstance(n, ast.For)
+                    and isinstance(n.target, ast.Name) and n.target.id == "pool_name"
+                    and any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                            and c.func.attr == "shutdown" for c in ast.walk(n)))
+        exec(compile(ast.Module(body=[loop], type_ignores=[]), "shutdown_pools", "exec"),
+             dict(self=owner, logger=Mock()))
+        assert queued.cancelled()
+        with pytest.raises(RuntimeError): owner.background_executor.submit(lambda: None)
+    finally:
+        release.set()
+        for value in vars(owner).values():
+            if isinstance(value, ThreadPoolExecutor): value.shutdown(wait=True, cancel_futures=True)
+
+
+def test_next_compute_queue_only_receives_refresh_pipeline():
+    calls = [n for n in ast.walk(_source_tree("instock_MonitorTK.py")) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and ast.unparse(n.func) == "self.compute_executor.submit"]
+    assert len(calls) == 1
+    assert ast.unparse(calls[0].args[0]) == "self._run_compute_async"
+
+
+@pytest.mark.parametrize("close_during_scan", [False, True])
+def test_next_external_discovery_is_singleflight_and_never_waits_on_ui(close_during_scan):
+    entered, release = threading.Event(), threading.Event()
+    ids = []
+    owner = SimpleNamespace(_win_cache={}, _win_scan_requested_t=-100., _is_closing=False)
+
+    def scan(force=False):
+        ids.append(threading.get_ident())
+        entered.set()
+        assert release.wait(5)
+        return dict(visualizer=11, stock_monitor=12, fusion_ladder=13, ipo_detector=14)
+
+    owner._scan_external_windows = scan
+    owner._scan_rotator_external_windows = lambda base: dict(base, ats_terminal=101)
+    cached = _extract_method("instock_MonitorTK.py", "StockMonitorApp", "_scan_windows_cached")
+    started = time.monotonic()
+    assert cached(owner, force=True) == {}
+    assert entered.wait(2)
+    assert cached(owner, force=True) == {}
+    assert time.monotonic() - started < 1.0
+    assert len(ids) == 1 and ids[0] != threading.get_ident()
+    owner._is_closing = close_during_scan
+    release.set()
+    assert owner._win_scan_gate.acquire(timeout=5)
+    owner._win_scan_gate.release()
+    if close_during_scan:
+        assert owner._win_cache == {}
+    else:
+        assert owner._rotator_external_windows["ats_terminal"] == 101
+        assert owner._rotator_external_revision == 1
+
+
+def test_next_rotator_ui_uses_validated_cache_and_preserves_mru(monkeypatch):
+    import sys
+    import types
+    calls = []
+
+    class User32:
+        def GetForegroundWindow(self):
+            calls.append("foreground")
+            return 202
+
+        def __getattr__(self, name):
+            def forbidden(*args):
+                calls.append(name)
+                raise AssertionError("foreign window enumeration on UI")
+            return forbidden
+
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(user32=User32()))
+    fake_ladder = types.ModuleType("ats.ui.fusion_ladder_dialog")
+    fake_ladder.get_open_fusion_ladder_dialog = lambda: None
+    monkeypatch.setitem(sys.modules, fake_ladder.__name__, fake_ladder)
+    owner = SimpleNamespace(winfo_exists=lambda: False, _window_mru_list=[303, 101],
+                            _scan_windows_cached=lambda: {}, _rotator_external_windows=dict(
+                                ats_terminal=101, multi_period=202, sector_rotation=303,
+                                ipo_detector=14, visualizer=11, stock_monitor=12, fusion_ladder=13))
+    collect = _extract_method("instock_MonitorTK.py", "StockMonitorApp", "_get_all_open_trade_windows",
+                              os=os, is_qt_win_alive=lambda _: False)
+    windows = collect(owner)
+    assert set(windows) == {101, 202, 303, 11, 12, 13, 14}
+    assert windows[0] == 202 and windows.index(303) < windows.index(101)
+    assert set(calls) == {"foreground"}
+    assert owner._rotator_window_names[101].endswith("(ATSTerminal)")
+
+
+def test_next_scoreloop_and_callback_share_one_tick_transaction():
+    from bidding_momentum_detector import BiddingMomentumDetector
+    owner = BiddingMomentumDetector.__new__(BiddingMomentumDetector)
+    owner._lock = threading.RLock()
+    owner._score_active = True
+    owner._score_index, owner._score_chunk_size = 0, 1
+    owner._score_codes, owner._score_anchor_930 = ["000001"], 0
+    owner._sector_dirty_codes = set()
+    entered, release, pushed = threading.Event(), threading.Event(), threading.Event()
+    owner._tick_series = {"000001": SimpleNamespace(push_kline=lambda _: pushed.set())}
+    owned = []
+
+    def evaluate(*args, **kwargs):
+        owned.append(owner._lock._is_owned())
+        entered.set()
+        assert release.wait(5)
+
+    owner._evaluate_code_unlocked = evaluate
+    loop = threading.Thread(target=owner._score_step_inner)
+    callback = threading.Thread(target=owner._on_tick, args=("000001", {"close": 10.}))
+    try:
+        loop.start()
+        assert entered.wait(2)
+        callback.start()
+        assert not pushed.wait(.05)
+    finally:
+        release.set()
+        loop.join(3)
+        if callback.ident is not None: callback.join(3)
+    assert pushed.is_set() and owned == [True, True]
+    assert not loop.is_alive() and not callback.is_alive()
+
+
+def test_next_quote_time_cache_respects_timezone_context(monkeypatch):
+    import bidding_momentum_detector as module
+    owner = _score_equivalence_owner()
+    owner._evaluate_code("000001")
+    tick = owner._tick_series["000001"]
+    previous = tick._score_timestamp_cache
+    owner._evaluate_code("000001")
+    assert tick._score_timestamp_cache is previous
+    monkeypatch.setattr(module.time, "tzname", ("test-standard", "test-daylight"))
+    owner._evaluate_code("000001")
+    assert tick._score_timestamp_cache is not previous
+    assert tick._score_timestamp_cache[2] == previous[2]
+
+
+def test_next_history_transport_keeps_trade_days_separate(tmp_path):
+    from ats import snapshot_codec as codec
+    from ats.fusion import hot_pool as hp
+    state = _transport_test_state(2)
+    client = codec.CodecClient()
+    try:
+        frame, kind, _ = codec.freeze_state_parts(state)
+        assert client.request(frame, kind, str(tmp_path), True)["success"]
+        with state._state_lock:
+            state.current_trade_date = "2026-11-19"
+            state.last_valid_ts += 1
+        frame, kind, _ = codec.freeze_state_parts(state)
+        result = client.request(frame, kind, str(tmp_path), True)
+        assert result["success"] and result["history_blocks_sent"] == 0
+        old = hp.load_hot_pool_state("2026-11-18", str(tmp_path))
+        new = hp.load_hot_pool_state("2026-11-19", str(tmp_path))
+        assert old.current_trade_date == "2026-11-18" and old.last_valid_ts == 100
+        assert new.current_trade_date == "2026-11-19" and new.last_valid_ts == 101
+        assert new.observation_history == old.observation_history
+    finally:
+        client.close()
 

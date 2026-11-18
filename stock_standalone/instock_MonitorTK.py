@@ -561,37 +561,42 @@ def emergency_cleanup_subprocesses():
     print("\n⏳ [Emergency] 正在紧急回收所有子进程与资源...")
     
     # 1. 尝试通过全局实例进行精确清理
-    if _global_app_instance:
+    if _global_app_instance is not None:
+        # Tk may not have an interpreter yet; getattr would recurse via Tk.__getattr__.
+        app_state = vars(_global_app_instance)
         # 可视化进程
-        qt_proc = getattr(_global_app_instance, 'qt_process', None)
-        if qt_proc and qt_proc.is_alive():
+        qt_proc = app_state.get('qt_process')
+        if qt_proc:
             try:
-                print("正在杀死可视化进程...")
-                qt_proc.terminate()
-                qt_proc.join(timeout=0.2)
-                qt_proc.kill()
+                if qt_proc.is_alive():
+                    print("正在杀死可视化进程...")
+                    qt_proc.terminate()
+                    qt_proc.join(timeout=0.2)
+                    qt_proc.kill()
             except Exception:
                 pass
                 
         # 热键进程
-        hk_proc = getattr(_global_app_instance, '_hotkey_process', None)
-        if hk_proc and hk_proc.is_alive():
+        hk_proc = app_state.get('_hotkey_process')
+        if hk_proc:
             try:
-                print("正在杀死独立热键进程...")
-                hk_proc.terminate()
-                hk_proc.join(timeout=0.2)
-                hk_proc.kill()
+                if hk_proc.is_alive():
+                    print("正在杀死独立热键进程...")
+                    hk_proc.terminate()
+                    hk_proc.join(timeout=0.2)
+                    hk_proc.kill()
             except Exception:
                 pass
                 
         # 数据更新进程
-        data_proc = getattr(_global_app_instance, 'proc', None)
-        if data_proc and data_proc.is_alive():
+        data_proc = app_state.get('proc')
+        if data_proc:
             try:
-                print("正在杀死数据接收进程...")
-                data_proc.terminate()
-                data_proc.join(timeout=0.2)
-                data_proc.kill()
+                if data_proc.is_alive():
+                    print("正在杀死数据接收进程...")
+                    data_proc.terminate()
+                    data_proc.join(timeout=0.2)
+                    data_proc.kill()
             except Exception:
                 pass
 
@@ -645,13 +650,15 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         #   compute_executor (N线程) = CPU重计算: 信号检测/策略/情绪评分
         #   compute 线程永远不直接触碰 UI，结果必须回流 pump 后统一写入
         # ⭐ [PERF] 拆分计算池与策略/后台池，防止大量单股策略任务占满 compute_executor 导致主表刷新排队饥饿
-        _strategy_workers = min(4, getattr(self, 'max_workers', getattr(cct, 'livestrategy_max_workers', 4)))
+        # super().__init__ has not run: missing attributes must not enter Tk's proxy.
+        _strategy_workers = min(4, vars(self).get('max_workers', getattr(cct, 'livestrategy_max_workers', 4)))
         self.pump_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pump")
         self.compute_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ComputeWorker")
+        self.background_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="BackgroundWorker")
         self.view_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='view')
         self.market_stats_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='market_stats')
         self.executor = ThreadPoolExecutor(max_workers=_strategy_workers, thread_name_prefix="StrategyWorker")
-        logger.info(f"✅ Layered ThreadPool: pump=1 compute=2 strategy={_strategy_workers} (Config: {getattr(cct, 'livestrategy_max_workers', 4)})")
+        logger.info(f"✅ Layered ThreadPool: pump=1 compute=2 background=2 strategy={_strategy_workers} (Config: {getattr(cct, 'livestrategy_max_workers', 4)})")
         # 🔷 [VERSION] 快照版本号 + inflight 计数器
         self._snapshot_version     = 0
         self._compute_inflight     = 0
@@ -4304,8 +4311,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     except Exception as e_select:
                         logger.error(f"[15:30 Task] STEP 3 ❌ 每日收盘选股失败: {e_select}")
 
-                if hasattr(self, "compute_executor") and self.compute_executor is not None:
-                    self.compute_executor.submit(_auto_stock_select_task)
+                if getattr(self, "background_executor", None) is not None:
+                    self.background_executor.submit(_auto_stock_select_task)
                 else:
                     threading.Thread(target=_auto_stock_select_task, name="EOD_StockSelect", daemon=True).start()
         except Exception as e:
@@ -4685,7 +4692,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             #    executor(调度层) -> pump_executor(中转层) -> compute_executor(计算层)
             # 防止主调度线程向已关闭计算池提交任务导致 RuntimeError
             # ---------------------------------------------------------
-            for pool_name in ['market_stats_executor', 'view_executor', 'executor', 'pump_executor', 'compute_executor']:
+            for pool_name in ['background_executor', 'market_stats_executor', 'view_executor', 'executor', 'pump_executor', 'compute_executor']:
                 pool = getattr(self, pool_name, None)
                 if pool:
                     try:
@@ -7683,7 +7690,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
                 # 动态字段补齐后的查询已在 compute 执行，空结果也必须正常交付界面。
                 
-                # ⚡ [NEW] 主动强力注入交易内核特征预加载温热 (移至 compute_executor 异步执行以彻底释放主线程)
+                # Kernel warmup is background work; the refresh compute queue stays available.
                 try:
                     warmup = getattr(self, '_kernel_warmup_future', None)
                     if not getattr(self, '_kernel_warmup_complete', False) and (warmup is None or warmup.done()):
@@ -7700,7 +7707,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                     self._kernel_warmup_complete = True
                                 except Exception as e:
                                     logger.error(f"[Compute] Kernel warmup failed: {e}")
-                            self._kernel_warmup_future = self.compute_executor.submit(warmup_kernel)
+                            self._kernel_warmup_future = self.background_executor.submit(warmup_kernel)
                 except Exception as ex:
                     logger.error(f"[Sync] Failed to proactively update df_all to kernel: {ex}")
                 
@@ -7718,7 +7725,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         prior_future = getattr(self, "_next_day_watch_future", None)
                         if target_date not in frozen_targets and (prior_future is None or prior_future.done()):
                             asof_date = str(cct.get_last_trade_date(target_date))[:10]
-                            self._next_day_watch_future = self.compute_executor.submit(
+                            self._next_day_watch_future = self.background_executor.submit(
                                 self._run_next_day_watch_cycle, full_df, asof_date, target_date,
                                 getattr(self, "_data_update_version", 0),
                             )
@@ -9080,16 +9087,19 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._rotator_fail_count = 0 # 存活时清空失败计数
 
         try:
-            # 1. 搜集所有可见交易窗口 (必须在 UI 主线程进行；10s 内复用缓存避免每秒同步扫描 Win32 API)
+            # UI 仅采集本地 Tk/Qt 句柄；外部窗口使用后台已校验的快照。
             now_win_t = time.time()
             cached_hwnds = getattr(self, '_cached_open_trade_windows', None)
             cached_win_t = getattr(self, '_cached_open_trade_windows_t', 0.0)
-            if cached_hwnds is not None and (now_win_t - cached_win_t) < 10.0:
+            external_revision = getattr(self, '_rotator_external_revision', 0)
+            if (cached_hwnds is not None and (now_win_t - cached_win_t) < 10.0
+                    and getattr(self, '_cached_open_trade_windows_revision', -1) == external_revision):
                 hwnds = cached_hwnds
             else:
                 hwnds = self._get_all_open_trade_windows()
                 self._cached_open_trade_windows = hwnds
                 self._cached_open_trade_windows_t = now_win_t
+                self._cached_open_trade_windows_revision = external_revision
             name_map = getattr(self, '_rotator_window_names', {})
             
             # 读取 Windows 物理前台焦点窗口
@@ -17424,12 +17434,43 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             messagebox.showerror("错误", f"启动信号查询窗口失败: {e}")
             
     # 🚀 [NEW] 跨框架多窗口轮询快捷键系统 (Unified Window Rotator System)
+    def _scan_rotator_external_windows(self, base):
+        """Worker-only Win32 discovery/validation; never access Tk or Qt here."""
+        import ctypes
+        user32 = ctypes.windll.user32
+        result = dict(base)
+        for key, titles in (
+            ('ats_terminal', ('🛡️ ATS v2 智能自治股票交易终端 (Autonomous Trading Terminal)',)),
+            ('multi_period', ('多周期联动策略筛选器', '⏱️ 多周期交叉筛选与诊断系统')),
+            ('sector_rotation', ('🔥 板块轮动前排引导与资金主线回踩启动深挖工作台',
+                                 '🔄 板块轮动前排引导与资金主线回踩启动深挖工作台',
+                                 '板块轮动前排引导与资金主线回踩启动深挖工作台')),
+        ):
+            result[key] = 0
+            for title in titles:
+                hwnd = user32.FindWindowW(None, title)
+                if not hwnd:
+                    continue
+                if key == 'multi_period':
+                    pid = ctypes.c_ulong()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if pid.value == os.getpid():
+                        break
+                result[key] = hwnd
+                break
+        for key, hwnd in tuple(result.items()):
+            if hwnd and not (user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd)):
+                result[key] = 0
+        return result
+
     def _scan_windows_cached(self, force=False):
         """Return the last external-window snapshot; never enumerate on the GUI thread."""
         import threading
         import time
 
         cache = getattr(self, '_win_cache', {"visualizer": 0, "stock_monitor": 0, "fusion_ladder": 0, "ipo_detector": 0})
+        if getattr(self, '_is_closing', False):
+            return cache
         now = time.monotonic()
         if not force and now - getattr(self, '_win_scan_requested_t', -1) < getattr(self, '_win_scan_interval', 10.0):
             return cache
@@ -17451,7 +17492,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         snapshot['ipo_detector'] = find_ipo_detector_window() or 0
                     except Exception:
                         snapshot['ipo_detector'] = 0
-                self._win_cache = snapshot
+                external = self._scan_rotator_external_windows(snapshot)
+                if not getattr(self, '_is_closing', False):
+                    self._win_cache = snapshot
+                    self._rotator_external_windows = external
+                    self._rotator_external_revision = getattr(self, '_rotator_external_revision', 0) + 1
             except Exception:
                 logger.exception("[WINDOW-SCAN-FAIL] 外部窗口后台扫描失败，保留已有缓存")
             finally:
@@ -17645,6 +17690,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             
         current_visible_hwnds = []
         name_map = {}
+        scanned = self._scan_windows_cached()
+        external = getattr(self, '_rotator_external_windows', scanned)
         
         # 1. 主控制台 (Tk)
         if self.winfo_exists():
@@ -17700,25 +17747,21 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         # 5.1. ATS 智能操盘终端 (外部进程)
         try:
-            import ctypes
-            ats_hwnd = ctypes.windll.user32.FindWindowW(None, "🛡️ ATS v2 智能自治股票交易终端 (Autonomous Trading Terminal)")
+            ats_hwnd = external.get('ats_terminal', 0)
             if ats_hwnd:
-                if ctypes.windll.user32.IsWindow(ats_hwnd) and ctypes.windll.user32.IsWindowVisible(ats_hwnd):
-                    if ats_hwnd not in current_visible_hwnds:
-                        current_visible_hwnds.append(ats_hwnd)
-                        name_map[ats_hwnd] = "🛡️ ATS 智能自治交易终端 (ATSTerminal)"
+                if ats_hwnd not in current_visible_hwnds:
+                    current_visible_hwnds.append(ats_hwnd)
+                    name_map[ats_hwnd] = "🛡️ ATS 智能自治交易终端 (ATSTerminal)"
         except Exception:
             pass
 
         # 5.2. 🎯 新股次新股超短检测工具 (外部独立进程 / PyQt6)
         try:
-            ipo_hwnd = self._scan_windows_cached().get('ipo_detector', 0)
+            ipo_hwnd = external.get('ipo_detector', 0)
             if ipo_hwnd:
-                import ctypes
-                if ctypes.windll.user32.IsWindow(ipo_hwnd) and ctypes.windll.user32.IsWindowVisible(ipo_hwnd):
-                    if ipo_hwnd not in current_visible_hwnds:
-                        current_visible_hwnds.append(ipo_hwnd)
-                        name_map[ipo_hwnd] = "🎯 新股次新超短检测 (IPODetector)"
+                if ipo_hwnd not in current_visible_hwnds:
+                    current_visible_hwnds.append(ipo_hwnd)
+                    name_map[ipo_hwnd] = "🎯 新股次新超短检测 (IPODetector)"
         except Exception:
             pass
 
@@ -17733,13 +17776,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             except Exception:
                 fusion_hwnd = 0
             if not fusion_hwnd:
-                fusion_hwnd = self._scan_windows_cached().get('fusion_ladder', 0)
+                fusion_hwnd = external.get('fusion_ladder', 0)
             if fusion_hwnd:
-                import ctypes
-                if ctypes.windll.user32.IsWindow(fusion_hwnd) and ctypes.windll.user32.IsWindowVisible(fusion_hwnd):
-                    if fusion_hwnd not in current_visible_hwnds:
-                        current_visible_hwnds.append(fusion_hwnd)
-                        name_map[fusion_hwnd] = "🧬 融合信号梯度监视器 (FusionLadder)"
+                if fusion_hwnd not in current_visible_hwnds:
+                    current_visible_hwnds.append(fusion_hwnd)
+                    name_map[fusion_hwnd] = "🧬 融合信号梯度监视器 (FusionLadder)"
         except Exception:
             pass
 
@@ -17778,26 +17819,20 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 
         # 7. 外部独立进程窗口定位 (一次性 EnumWindows 扫描以提高性能并规避 Nuitka 重入风险)
         try:
-            ext_wins = self._scan_windows_cached()
+            ext_wins = external
             
             # 7.1. K线可视化窗口 (PyQt6 独立进程)
             vis_hwnd = ext_wins.get("visualizer", 0)
             if vis_hwnd:
-                import ctypes
-                # 确保窗口句柄在 Windows 中真实存在且可见，从而允许跨进程 Socket 或残留连接切换
-                if ctypes.windll.user32.IsWindow(vis_hwnd) and ctypes.windll.user32.IsWindowVisible(vis_hwnd):
-                    current_visible_hwnds.append(vis_hwnd)
-                    name_map[vis_hwnd] = "📺 K线/分时可视化窗口 (Visualizer)"
+                current_visible_hwnds.append(vis_hwnd)
+                name_map[vis_hwnd] = "📺 K线/分时可视化窗口 (Visualizer)"
                     
             # 7.2. 股票异动数据监控窗口 (独立进程)
             changes_hwnd = ext_wins.get("stock_monitor", 0)
             if changes_hwnd:
-                import ctypes
-                # 确保窗口句柄在 Windows 中真实存在且可见
-                if ctypes.windll.user32.IsWindow(changes_hwnd) and ctypes.windll.user32.IsWindowVisible(changes_hwnd):
-                    if changes_hwnd not in current_visible_hwnds:
-                        current_visible_hwnds.append(changes_hwnd)
-                        name_map[changes_hwnd] = "⚡ 股票异动数据监控 (StockChangesMonitor)"
+                if changes_hwnd not in current_visible_hwnds:
+                    current_visible_hwnds.append(changes_hwnd)
+                    name_map[changes_hwnd] = "⚡ 股票异动数据监控 (StockChangesMonitor)"
         except Exception:
             pass
 
@@ -17850,22 +17885,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             except Exception:
                 pass
 
-        # 9.3.1. 多周期筛选器外部独立进程兜底 (MultiPeriodTester.exe)
-        try:
-            import ctypes as _ctypes
-            for _ext_title in ("多周期联动策略筛选器", "⏱️ 多周期交叉筛选与诊断系统"):
-                _ext_hwnd = _ctypes.windll.user32.FindWindowW(None, _ext_title)
-                if _ext_hwnd:
-                    _ext_pid = _ctypes.c_ulong()
-                    _ctypes.windll.user32.GetWindowThreadProcessId(_ext_hwnd, _ctypes.byref(_ext_pid))
-                    if _ext_pid.value != os.getpid():  # 排除本进程误判
-                        if _ctypes.windll.user32.IsWindow(_ext_hwnd) and _ctypes.windll.user32.IsWindowVisible(_ext_hwnd):
-                            if _ext_hwnd not in current_visible_hwnds:
-                                current_visible_hwnds.append(_ext_hwnd)
-                                name_map[_ext_hwnd] = "🎯 多周期联动策略筛选器 (MultiPeriodTester)"
-                    break
-        except Exception:
-            pass
+        # External handles were validated by the background scanner.
+        external_hwnd = external.get('multi_period', 0)
+        if external_hwnd and external_hwnd not in current_visible_hwnds:
+            current_visible_hwnds.append(external_hwnd)
+            name_map[external_hwnd] = '🎯 多周期联动策略筛选器 (MultiPeriodTester)'
 
         # 9.4. 板块轮动深挖工作台 (PyQt6 双路兼容)
         if hasattr(self, '_sector_rotation_miner_win') and self._sector_rotation_miner_win is not None:
@@ -17879,23 +17903,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             except Exception:
                 pass
 
-        # 9.4.1. 板块轮动深挖外部/其他进程窗口定位兜底
-        try:
-            import ctypes as _ctypes
-            for _m_title in (
-                "🔥 板块轮动前排引导与资金主线回踩启动深挖工作台",
-                "🔄 板块轮动前排引导与资金主线回踩启动深挖工作台",
-                "板块轮动前排引导与资金主线回踩启动深挖工作台"
-            ):
-                _m_hwnd = _ctypes.windll.user32.FindWindowW(None, _m_title)
-                if _m_hwnd:
-                    if _ctypes.windll.user32.IsWindow(_m_hwnd) and _ctypes.windll.user32.IsWindowVisible(_m_hwnd):
-                        if _m_hwnd not in current_visible_hwnds:
-                            current_visible_hwnds.append(_m_hwnd)
-                            name_map[_m_hwnd] = "🔄 板块轮动回踩深挖 (SectorRotationMiner)"
-                    break
-        except Exception:
-            pass
+        # External handles were validated by the background scanner.
+        external_hwnd = external.get('sector_rotation', 0)
+        if external_hwnd and external_hwnd not in current_visible_hwnds:
+            current_visible_hwnds.append(external_hwnd)
+            name_map[external_hwnd] = '🔄 板块轮动回踩深挖 (SectorRotationMiner)'
 
         # 10. 概念放量监控子窗口 (Tk - self.monitor_windows 中的所有有效 toplevel 窗口)
         if hasattr(self, 'monitor_windows') and self.monitor_windows:
@@ -23759,7 +23771,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     self._start_history_hits()
             self._put_deduped_task('history_hits_done', deliver)
         try:
-            self._history_hits_future = self.compute_executor.submit(test_code_against_queries, frame, records)
+            self._history_hits_future = self.background_executor.submit(test_code_against_queries, frame, records)
             self._history_hits_future.add_done_callback(completed)
         except RuntimeError:
             self._history_hits_future = None

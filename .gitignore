@@ -230,3 +230,4 @@ scratch/
 stock_standalone/scratch/
 .agents/skills/code-review-router/
 stock_standalone/artifacts/fusion_research/iterations/*
+stock_standalone/.tk_review_validation/*
