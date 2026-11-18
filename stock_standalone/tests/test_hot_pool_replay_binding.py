@@ -446,7 +446,7 @@ def test_async_poll_exception_logs_traceback_and_shows_failure(dialog, monkeypat
     monkeypatch.setattr(ui, "QTimer", Timer)
     monkeypatch.setattr(ui.threading, "Thread", ImmediateThread)
     monkeypatch.setattr(shadow_module.FusionShadow, "get_active_instance", lambda: None)
-    monkeypatch.setattr(hot_pool_module, "load_hot_pool_state",
+    monkeypatch.setattr(hot_pool_module, "load_hot_pool_ui_state",
                         lambda *_args: (_ for _ in ()).throw(OSError("snapshot read failed")))
     dialog._hot_pool_manual_request_id = 9
     dialog._hot_pool_selection_generation = 0

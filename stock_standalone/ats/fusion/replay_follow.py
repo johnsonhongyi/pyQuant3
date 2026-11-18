@@ -16,6 +16,7 @@ import numpy as np
 from ats.fusion.cross_day import _local_day_bounds, _summarize_days
 from ats.fusion.replay_archive import ReplayArchiveReader
 from ats.fusion.shadow_io import file_signature
+from sys_utils import safe_resolve_path
 
 
 def _manifest(directory, should_cancel=None):
@@ -214,7 +215,7 @@ def read_replay_follow(roots, asof_day, preferred_run="", price_days=(), minute_
         if should_cancel and should_cancel():
             return {"rows": [], "status": "cancelled", "sources": {}, "errors": []}
         try:
-            resolved = directory.resolve()
+            resolved = safe_resolve_path(directory)
             if resolved in seen:
                 continue
             seen.add(resolved)
@@ -235,7 +236,7 @@ def read_replay_follow(roots, asof_day, preferred_run="", price_days=(), minute_
         if cache is not None:
             cache.pop("archives", None)
         return {"rows": [], "status": "unavailable", "sources": {}, "errors": []}
-    preferred = str(Path(preferred_run).resolve()) if preferred_run else ""
+    preferred = str(safe_resolve_path(preferred_run)) if preferred_run else ""
     runs.sort(key=lambda x: (str(x[0]) == preferred, x[2]), reverse=True)
     selected_run, chosen, _ = runs[0]
     fingerprint = chosen.get("config_fingerprint")

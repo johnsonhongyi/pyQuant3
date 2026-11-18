@@ -469,3 +469,25 @@ def test_auto_replay_contention_and_recovery_skip_minute_decode(monkeypatch, tmp
     manifest.write_text(json.dumps(data), encoding="utf-8")
     worker.run()
     assert events == [("archived", day, str(directory))]
+
+
+def test_read_replay_follow_handles_ramdisk_resolve_winerror1(tmp_path, monkeypatch):
+    from pathlib import Path
+    import sys_utils
+    from ats.fusion.replay_follow import read_replay_follow
+
+    day = "2026-06-18"
+    ts = datetime.strptime(f"{day} 10:00:00", "%Y-%m-%d %H:%M:%S").timestamp()
+    run1 = archive(tmp_path, "run_ram1", day, [{"code": "600000", "ts": ts, "entry": 10.0, "tier": 2}])
+    archive(tmp_path, "run_ram2", day, [{"code": "600001", "ts": ts, "entry": 12.0, "tier": 2}])
+
+    def raise_winerror1(self, strict=False):
+        raise OSError(1, "Incorrect function", str(self))
+
+    monkeypatch.setattr(Path, "resolve", raise_winerror1)
+    assert sys_utils.safe_resolve_path(run1) == run1.absolute()
+
+    res = read_replay_follow([tmp_path], day, preferred_run=str(run1), now_ts=ts + 60)
+    assert res["status"] == "ready"
+    assert [row["code"] for row in res["rows"]] == ["600000"]
+    assert res["run_dir"] == str(run1.absolute())
