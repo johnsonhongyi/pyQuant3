@@ -538,9 +538,15 @@ class TradingLogger:
                 # 假设 timestamp 格式为 YYYY-MM-DD HH:MM:SS
                 query += " AND timestamp LIKE ?"
                 params.append(f"{date}%")
-            if code:
-                query += " AND code = ?"
-                params.append(code)
+            code_q = str(code).strip() if code is not None else ""
+            if code_q:
+                if len(code_q) == 6 and code_q.isdigit():
+                    query += " AND code = ?"
+                    params.append(code_q)
+                else:
+                    query += " AND (code LIKE ? OR name LIKE ?)"
+                    like_pat = f"%{code_q}%"
+                    params.extend([like_pat, like_pat])
             if action and action != "全部":
                 # 支持模糊匹配，例如 "买入" 匹配 "挂单买入", "自动买入"
                 query += " AND action LIKE ?"

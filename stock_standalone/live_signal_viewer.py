@@ -155,6 +155,11 @@ class LiveSignalViewer(QWidget, WindowMixin):
         self.date_input.setFixedWidth(int(110 * self.scale_factor))
         self.date_input.dateChanged.connect(self.refresh_data)
         ctrl_layout.addWidget(self.date_input)
+
+        self.all_dates_checkbox = QCheckBox("全日期")
+        self.all_dates_checkbox.setToolTip("勾选后忽略日期限制，查询全库历史异动信号（适合按代码/名称跨日追踪）")
+        self.all_dates_checkbox.stateChanged.connect(self._on_all_dates_toggled)
+        ctrl_layout.addWidget(self.all_dates_checkbox)
         
         ctrl_layout.addWidget(QLabel("代码/名称:"))
         self.code_input = QLineEdit()
@@ -241,6 +246,7 @@ class LiveSignalViewer(QWidget, WindowMixin):
         self.table.installEventFilter(self)
         self.table.viewport().installEventFilter(self)
         self.date_input.installEventFilter(self)
+        self.all_dates_checkbox.installEventFilter(self)
         self.code_input.installEventFilter(self)
         self.type_combo.installEventFilter(self)
         self.table.horizontalHeader().installEventFilter(self)
@@ -277,24 +283,39 @@ class LiveSignalViewer(QWidget, WindowMixin):
             print(f"[Calendar] Error querying signal dates: {e}")
         return dates
 
+    def _on_all_dates_toggled(self, state=None):
+        """切换全日期查询模式"""
+        is_all = self.all_dates_checkbox.isChecked()
+        self.date_input.setEnabled(not is_all)
+        if not self._is_navigating:
+            self.refresh_data()
+
     def _highlight_calendar_dates(self):
         """在下拉日历中标记所有拥有信号数据的日期"""
         calendar = self.date_input.calendarWidget()
         if not calendar:
             return
-            
+
+        # 0. 将周末默认红色弱化为柔和灰色，避免与“有数据标记”混淆
+        weekend_fmt = QTextCharFormat()
+        weekend_fmt.setForeground(QColor("#95a5a6"))
+        calendar.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, weekend_fmt)
+        calendar.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, weekend_fmt)
+        calendar.setDateTextFormat(QDate(), QTextCharFormat())
+
         # 1. 确保缓存是最新的
         if self._signal_dates_cache is None:
             self._signal_dates_cache = self._get_dates_with_signals()
-            
-        # 2. 定义高亮样式
+
+        # 2. 定义高亮样式（深蓝字 + 浅蓝底 + 加粗下划线，与周末清晰区分）
         fmt = QTextCharFormat()
-        fmt.setForeground(QColor("#FF4444"))  # 鲜艳红高亮
+        fmt.setForeground(QColor("#0d6efd"))
+        fmt.setBackground(QColor("#e7f1ff"))
         f = fmt.font()
         f.setBold(True)
         f.setUnderline(True)
         fmt.setFont(f)
-        
+
         # 3. 在日历中遍历缓存的日期并设置格式
         for date_str in self._signal_dates_cache:
             qdate = QDate.fromString(date_str, "yyyy-MM-dd")
@@ -306,14 +327,17 @@ class LiveSignalViewer(QWidget, WindowMixin):
         # 🚀 [NEW] 清空日历缓存以便重新加载最新标记
         self._signal_dates_cache = None
         
-        # 使用 QDateEdit 获取格式化的日期字符串
+        # 使用 QDateEdit 获取格式化的日期字符串；若勾选全日期则忽略日期限制
+        is_all_dates = hasattr(self, 'all_dates_checkbox') and self.all_dates_checkbox.isChecked()
         date_str = self.date_input.date().toString("yyyy-MM-dd")
+        query_date = None if is_all_dates else date_str
         code_str = self.code_input.text().strip() or None
-        
+
         # 1. 保存到历史堆栈 (如果是新查询且不是导航触发)
         if push_history and not self._is_navigating:
             state = {
                 'date': date_str,
+                'all_dates': is_all_dates,
                 'code': self.code_input.text().strip(),
                 'type': self.type_combo.currentIndex()
             }
@@ -328,9 +352,9 @@ class LiveSignalViewer(QWidget, WindowMixin):
                     self._history_stack.pop(0)
                     self._history_index -= 1
 
-        self.status_msg_signal.emit(f"正在同步数据库...")
-        
-        self._history_query_pending = (date_str, code_str)
+        self.status_msg_signal.emit("正在同步数据库..." if not is_all_dates else "正在全库检索历史信号...")
+
+        self._history_query_pending = (query_date, code_str)
         self._start_history_query()
 
     def _start_history_query(self):
@@ -367,7 +391,9 @@ class LiveSignalViewer(QWidget, WindowMixin):
         self._history_query_busy = False
         if self._history_closing:
             return
-        current = (self.date_input.date().toString("yyyy-MM-dd"), self.code_input.text().strip() or None)
+        is_all_dates = hasattr(self, 'all_dates_checkbox') and self.all_dates_checkbox.isChecked()
+        current_date = None if is_all_dates else self.date_input.date().toString("yyyy-MM-dd")
+        current = (current_date, self.code_input.text().strip() or None)
         try:
             if query == current:
                 if error:
@@ -397,6 +423,12 @@ class LiveSignalViewer(QWidget, WindowMixin):
         """还原历史查询状态"""
         self._is_navigating = True
         try:
+            if hasattr(self, 'all_dates_checkbox'):
+                all_dates_flag = bool(state.get('all_dates', False))
+                self.all_dates_checkbox.blockSignals(True)
+                self.all_dates_checkbox.setChecked(all_dates_flag)
+                self.all_dates_checkbox.blockSignals(False)
+                self.date_input.setEnabled(not all_dates_flag)
             self.date_input.setDate(QDate.fromString(state['date'], "yyyy-MM-dd"))
             self.code_input.setText(state['code'])
             self.type_combo.setCurrentIndex(state['type'])
@@ -428,9 +460,14 @@ class LiveSignalViewer(QWidget, WindowMixin):
 
     def _apply_view_filter(self):
         """执行视图级（UI侧）过滤逻辑，不影响数据库查询"""
+        is_all_dates = hasattr(self, 'all_dates_checkbox') and self.all_dates_checkbox.isChecked()
         if not hasattr(self, 'all_data_df') or self.all_data_df.empty:
             self.table.setRowCount(0)
-            self.status_msg_signal.emit(f"查询报告: 无数据 ({datetime.now().strftime('%H:%M:%S')})")
+            has_code = bool(self.code_input.text().strip())
+            if not is_all_dates and has_code:
+                self.status_msg_signal.emit(f"查询报告: 当日无数据，可勾选「全日期」跨日追踪 ({datetime.now().strftime('%H:%M:%S')})")
+            else:
+                self.status_msg_signal.emit(f"查询报告: 无数据 ({datetime.now().strftime('%H:%M:%S')})")
             return
 
         type_str = self.type_combo.currentText()
@@ -500,8 +537,8 @@ class LiveSignalViewer(QWidget, WindowMixin):
         flow_details_map = {}
         cached = getattr(self, '_signal_flow_cache', None)
         source = self.all_data_df.reindex(columns=['code', 'timestamp', 'action', 'reason'])
-        if cached is not None and cached[0].equals(source):
-            flow_map, flow_details_map = cached[1:]
+        if cached is not None and len(cached) == 4 and cached[0] == is_all_dates and cached[1].equals(source):
+            flow_map, flow_details_map = cached[2:]
         elif not source.empty:
             try:
                 sorted_all = source.sort_values('timestamp')
@@ -514,12 +551,14 @@ class LiveSignalViewer(QWidget, WindowMixin):
                             stream.append(act)
                     flow_map[code] = " → ".join(stream)
                     
+                    is_multi_day = is_all_dates or (group['timestamp'].astype(str).str[:10].nunique() > 1)
                     details = []
                     for ts, action, reason in zip(group['timestamp'], group['action'], group['reason']):
-                        time_part = str(ts).split(' ')[-1]
+                        time_part = str(ts) if is_multi_day else str(ts).split(' ')[-1]
                         details.append(f"[{time_part}] {action} | {reason}")
-                    flow_details_map[code] = "📊 今日轨迹线:\n" + "\n ↓ ".join(details)
-                self._signal_flow_cache = (source.copy(), flow_map, flow_details_map)
+                    flow_title = "📊 全历史轨迹线:\n" if is_multi_day else "📊 今日轨迹线:\n"
+                    flow_details_map[code] = flow_title + "\n ↓ ".join(details)
+                self._signal_flow_cache = (is_all_dates, source.copy(), flow_map, flow_details_map)
             except Exception as e:
                 print(f"Flow pre-calc error: {e}")
 
@@ -632,7 +671,8 @@ class LiveSignalViewer(QWidget, WindowMixin):
         # [REMOVED] 不再在每次渲染时强制 ResizeToContents，避免双击导致列跳动
         # 如果需要手动刷新所有列宽，建议在 setup_ui 或 第一次加载时做
         
-        self.status_msg_signal.emit(f"就绪: 统计到 {len(df)} 条信号分析 ({datetime.now().strftime('%H:%M:%S')})")
+        mode_tag = " [全日期]" if is_all_dates else ""
+        self.status_msg_signal.emit(f"就绪{mode_tag}: 统计到 {len(df)} 条信号分析 ({datetime.now().strftime('%H:%M:%S')})")
 
     def on_item_clicked(self, item):
         """单击表格行联动 K 线 (默认不触发推送)"""
@@ -671,7 +711,9 @@ class LiveSignalViewer(QWidget, WindowMixin):
             
             # 如果是信号流列，可以在头部稍微增强一下动作链的可读性
             if col == 7 and raw_content:
-                display_content = f"【今日信号流】\n{raw_content}\n\n" + display_content
+                is_all_dates = hasattr(self, 'all_dates_checkbox') and self.all_dates_checkbox.isChecked()
+                stream_hdr = "【全历史信号流】" if is_all_dates else "【今日信号流】"
+                display_content = f"{stream_hdr}\n{raw_content}\n\n" + display_content
             
             title = f"复盘详情: {name} ({code})"
             
@@ -886,7 +928,10 @@ class LiveSignalViewer(QWidget, WindowMixin):
             QMessageBox.information(self, "提示", "所选范围内无有效个股代码。")
             return
 
-        end_date = self.date_input.date().toString("yyyy-MM-dd")
+        if hasattr(self, 'all_dates_checkbox') and self.all_dates_checkbox.isChecked():
+            end_date = cct.get_last_trade_date() or QDate.currentDate().toString("yyyy-MM-dd")
+        else:
+            end_date = self.date_input.date().toString("yyyy-MM-dd")
         
         # 通过主程序 tk_dispatch_queue 分发执行，彻底避免 PyQt 与 Tkinter GIL 锁冲突
         try:
