@@ -1,4 +1,4 @@
-"""Bounded, auditable parameter tuning for the CN paper follower.
+"""Bounded, auditable parameter and multi-strategy route tuning for the CN paper follower.
 
 Only a small allow-list of keys may move, each with a hard step and range.
 Changes are written to a mutable overlay (``params.json``) in the data
@@ -15,12 +15,26 @@ except ModuleNotFoundError:
     from safe_copy import safe_deepcopy
 
 SPEC = {
-    "execution.regime_policy.cautious.min_score": {"min": 62, "max": 78, "step": 2, "kind": "score"},
+    "execution.regime_policy.cautious.min_score": {"min": 60, "max": 78, "step": 2, "kind": "score"},
     "execution.signal.vwap_band.high": {"min": 1.025, "max": 1.040, "step": 0.005, "kind": "loosen"},
     "buy.max_day_chg": {"min": 7.0, "max": 9.0, "step": 0.5, "kind": "loosen"},
     "sell.stop_loss": {"min": -0.08, "max": -0.04, "step": 0.005, "kind": "tighten"},
     "sell.take_profit": {"min": 0.06, "max": 0.18, "step": 0.01, "kind": "both"},
     "execution.regime_policy.cautious.exposure": {"min": 0.3, "max": 0.6, "step": 0.1, "kind": "both"},
+    "execution.signal.route_weights.limit_up": {"min": -6, "max": 6, "step": 2, "kind": "both"},
+    "execution.signal.route_weights.instock_pullback": {"min": 2, "max": 12, "step": 2, "kind": "both"},
+    "execution.signal.route_weights.instock_keep_increasing": {"min": 2, "max": 12, "step": 2, "kind": "both"},
+    "execution.signal.route_weights.instock_lurking": {"min": 2, "max": 12, "step": 2, "kind": "both"},
+    "execution.signal.route_weights.instock_breakout": {"min": 0, "max": 10, "step": 2, "kind": "both"},
+}
+INT_KEYS = {
+    "execution.signal.entry_threshold",
+    "execution.regime_policy.cautious.min_score",
+    "execution.signal.route_weights.limit_up",
+    "execution.signal.route_weights.instock_pullback",
+    "execution.signal.route_weights.instock_keep_increasing",
+    "execution.signal.route_weights.instock_lurking",
+    "execution.signal.route_weights.instock_breakout",
 }
 DEFAULT = {"mode": "auto", "min_samples": 8, "cooldown_days": 3, "max_daily_changes": 1,
            "rollback_loss_pct": 0.02, "rollback_trades": 5, "pause_days": 5}
@@ -93,7 +107,7 @@ def apply_overrides(cfg, params):
         value = float(value)
         if not rule["min"] <= value <= rule["max"]:
             continue
-        if key in ("execution.signal.entry_threshold", "execution.regime_policy.cautious.min_score"):
+        if key in INT_KEYS:
             value = int(round(value))
         _set(merged, key, value)
     if params.get("version"):
@@ -105,7 +119,7 @@ def apply_overrides(cfg, params):
 def _clamp(key, value):
     rule = SPEC[key]
     value = max(rule["min"], min(rule["max"], value))
-    if key in ("execution.signal.entry_threshold", "execution.regime_policy.cautious.min_score"):
+    if key in INT_KEYS:
         return int(round(value))
     return round(value, 4)
 
@@ -194,6 +208,42 @@ def _pick(summary, trades, cfg, params):
         if new > old:
             return ("execution.regime_policy.cautious.exposure", new, "谨慎状态样本转正，提高暴露",
                     evidence("cautious_regime", cautious["n"], cautious.get("win"), cautious.get("avg")))
+
+    # Multi-strategy route & cohort self-optimization
+    routes = {item["route"]: item for item in (summary or {}).get("routes") or [] if isinstance(item, dict) and item.get("route")}
+    lu = routes.get("limit_up")
+    if lu and (
+        (int(lu.get("trade_n") or 0) >= 4 and (_num(lu.get("trade_win")) or 0) < 0.42 and (_num(lu.get("trade_avg_pnl")) or 0) < 0)
+        or (int(lu.get("n") or 0) >= 6 and (_num(lu.get("win")) or 0) < 0.40 and (_num(lu.get("avg")) or 0) < 0)
+    ):
+        key = "execution.signal.route_weights.limit_up"
+        old = _num(current.get(key), 0)
+        new = _clamp(key, old - SPEC[key]["step"])
+        if new < old:
+            return (key, new, "短线连板跟单胜率偏低，自动下调连板权重并向多策略回踩/潜伏倾斜",
+                    evidence("route_limit_up_weak", lu.get("trade_n") or lu.get("n"), lu.get("trade_win") or lu.get("win"), lu.get("trade_avg_pnl") or lu.get("avg")))
+
+    cohorts = (summary or {}).get("instock_cohorts") or {}
+    for route_name, cohort_keys, label in (
+        ("instock_pullback", ("enter", "backtrace_ma250"), "多日异动回踩"),
+        ("instock_lurking", ("parking_apron", "high_tight_flag"), "停机坪/旗形潜伏"),
+        ("instock_keep_increasing", ("keep_increasing",), "均线多头潜伏"),
+    ):
+        r_stat = routes.get(route_name)
+        key = "execution.signal.route_weights." + route_name
+        old = _num(current.get(key), 8 if "lurking" not in route_name else 7)
+        if r_stat and int(r_stat.get("n") or 0) >= 5 and (_num(r_stat.get("win")) or 0) >= 0.55 and (_num(r_stat.get("avg")) or 0) > 0:
+            new = _clamp(key, old + SPEC[key]["step"])
+            if new > old:
+                return (key, new, "%s归因胜率占优，自动上调该策略准入权重" % label,
+                        evidence("route_" + route_name, r_stat["n"], r_stat.get("win"), r_stat.get("avg")))
+        for ck in cohort_keys:
+            c_stat = cohorts.get(ck) or {}
+            if int(c_stat.get("samples") or 0) >= 8 and (_num(c_stat.get("win")) or 0) >= 0.50:
+                new = _clamp(key, old + SPEC[key]["step"])
+                if new > old:
+                    return (key, new, "InStock[%s]多日跟踪胜率占优，自动增强%s权重" % (c_stat.get("label") or ck, label),
+                            evidence("cohort_" + ck, c_stat["samples"], c_stat.get("win"), c_stat.get("avg")))
     return None
 
 
@@ -227,7 +277,7 @@ def run(db, state, cfg, now, account_db, summary, force=False):
         if count >= int(conf["rollback_trades"]) and ratio <= -abs(float(conf["rollback_loss_pct"])):
             _append_history(account_db, {"at": now.isoformat(), "kind": "rollback", "from": params.get("version"),
                                          "trades": count, "pnl": total, "reason": "回滚阈值触发"})
-            from datetime import date, timedelta
+            from datetime import timedelta
             params = {"version": base_version, "base_version": base_version, "overrides": {},
                       "paused_until": (now.date() + timedelta(days=int(conf["pause_days"]))).isoformat(),
                       "updated_at": now.isoformat()}
@@ -236,8 +286,13 @@ def run(db, state, cfg, now, account_db, summary, force=False):
                           history=_history(account_db)[-8:])
             state["optimizer"] = status
             return status
-    if not force and (state.get("optimizer") or {}).get("last_run_date") == now.date().isoformat():
-        status.update(status=(state.get("optimizer") or {}).get("status", "hold"),
+    prev_opt = state.get("optimizer") or {}
+    if (
+        not force
+        and prev_opt.get("last_run_date") == now.date().isoformat()
+        and prev_opt.get("status") in ("applied", "proposed", "rolled_back")
+    ):
+        status.update(status=prev_opt.get("status", "hold"),
                       reason="今日已运行", version=params.get("version") or base_version)
         state["optimizer"] = status
         return status

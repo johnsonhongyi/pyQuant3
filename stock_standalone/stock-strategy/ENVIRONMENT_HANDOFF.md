@@ -1,3 +1,22 @@
+## 2026-11-18 19:30 自动跟单持续多日零成交根因修复与 InStock(9988) 多策略潜伏/回踩 AI 自优化闭环上线（worker 20261118192836 / web-autofollow-20261118172903）
+
+- 现象与根因（自 2026-11-10 起连续 6 个交易日 0 成交、`strong_scan` 与 `candidates` 冻结在 11-10）：
+  1. `duanxianxia.com/vendor/stockdata/ztpool.json` 404 后，Go `/api/v1/short-term/limit-up-ladder` 虽用东财当日实时涨停池补位（`trade_date=2026-11-18, stale=false`），但 `limit_up_provider.go` 将当日补位误标 `carry_forward=true`；`auto_follow.py:candidates()` 无捕获调用 `fresh(ladder["meta"])` 抛 `source unavailable or stale` 中断整轮 `cycle()`，每 3 分钟报 `CYCLE_ERROR`。
+  2. `follow_research.py` 在 `rotation_snapshot` 与 `af.candidates` 传入请求前捕获的 `now`，当接口刚刷新的 `fetched_at` 晚于 `now` 约 `0.17s` 时触发 `elapsed < 0` 过期异常，回退 `retained_reference`。
+  3. 候选池此前仅依赖连板高标与题材前三，未接入同机 `http://192.168.50.60:9988/instock/api_data` 多策略池；`signal_engine.py` 对 `vwap1 <= vwap3` 的缩量回踩/潜伏结构扣减 15 分，且早盘 `09:30~09:50`（`<4` 根 5m bar）与午盘 `13:00~13:06`（含 90m 午休）误判 `intraday bars unavailable`（拦截 33 次）。
+  4. `auto_follow.py:sell()` 未调用 `attribution.record_trade`，导致 `loop.db` 中 `trades.n=0`（实际已平仓 17 笔），依赖平仓胜率的优化分支未触发；且 `optimizer.py` 在 15:05 首次 `hold` 后锁定当日不再重评，`after_cycle` 在盘中已刷新 `instock_scan` 时不会于 16:40 收盘策略更新后再次拉取，`follow_research.py` 入场带未同步执行层 `entry_low`/`entry_high`。
+- 修复与多策略闭环：
+  1. 新增 `instock_strategies.py`：接入 `192.168.50.60:9988` 7 大策略表（`keep_increasing` 均线多头、`enter` 放量上涨及多日异动回踩、`parking_apron` 停机坪、`backtrace_ma250` 回踩年线、`breakthrough_platform` 突破平台、`high_tight_flag` 高紧旗形、`turtle_trade` 海龟突破），解析近 5 个交易日 `rate_1..rate_10` 轨迹识别「异动洗盘回踩翻红 / 缩量回踩 / 均线多头潜伏 / 放量突破」并硬否决破位深跌标的，实时统计 `cohorts` 多日胜率。
+  2. `auto_follow.py` & `follow_research.py`：识别东财当日实时补位与 `overview` 子源降级，单源故障隔离（`strict_ladder=False`），`fresh()` 容忍 `-2.0s` 同秒级时钟微偏，`follow_research` 统一使用 `clock()` 并合并 `instock_strategies` 与 `strong_scan`；`after_cycle` 在 `16:40` 后自动刷新收盘后完整 `instock_scan`；`stock_plan` 同步 `execution` 的 `entry_low`/`entry_high`（如回踩/潜伏 `0.990~1.030`）。
+  3. `signal_engine.py`：修复早盘动态 bar 门槛与午休时长扣除（`_effective_bar_gap_seconds`），新增潜伏/回踩结构评分与 `strategy_bonus`。
+  4. `attribution.py` & `optimizer.py`：`sell()` 实时记账 + `sync_closed_trades` 幂等回填历史 17 笔平仓，新增按 `route` 归因及 `execution.signal.route_weights.*` 自动调权；`optimizer.run` 仅在当日状态为 `applied/proposed/rolled_back` 时锁定当日，`hold`/`collecting` 允许在后续数据补齐后重新评估并立即生效。
+  5. Go 源码与 Web 静态资源：修复 `limit_up_provider.go`、`radar_fusion.go`、`auto_follow.go`；Web 新增 `InStock多策略` 开关、4 类多策略路径标签及闭环页候选/路径归因表。
+- 验证与线上状态：
+  - 本地 Python 281 项单测、服务器隔离包 89 项单测、Go 3 包单测、前端 Vitest 10 项及 `tsc`/`vite build` 全部通过。
+  - Worker 发布 `20261118192836`（`stockstrategy-auto-follow.service` active/running，`MainPID=3180966`，`NRestarts=0`），回滚：`/mnt/4TB/dockerf/stockstrategy/auto-follow/releases/20261118172926`。
+  - Web 静态资源原子替换 `web-autofollow-20261118172903`（挂载目录 `/mnt/4TB/dockerf/stockstrategy/app/web-dist/20261109161128`，未重启容器），回滚：`bash /mnt/4TB/dockerf/stockstrategy/rollback/web-autofollow-20261118172903/rollback.sh`。
+  - 线上 `/api/v1/auto-follow` 实测：`instock_scan`（`trade_date=2026-11-18, qualified=87, rows=30`）、`strong_scan`（`trade_date=2026-11-18, rows=24`）、`attribution.trades.n=17`（`win_rate=35.3%`）、`research.pool_mode=current`（`research_ok=true`），`candidates` 23 只（含 `instock_pullback: 7, instock_keep_increasing: 3, instock_breakout: 2, strong: 4, manual: 1, limit_up: 6`）均已生成完整计划；`state.optimizer` 已自动触发并生效 `v1.11+opt.2`（`status="applied"`, `sell.stop_loss: -0.06 -> -0.055`, `samples=77`, `evidence={"reason": "trades_losing", "samples": 17, "win_rate": 0.3529, "avg_forward": -1353.82}`）。
+
 ## 2026-11-09 16:57 盘后复盘时效与 ATS 证据修复
 
 - 授权：用户同意生产部署，要求验证新盘后复盘及 ATS 证据保留。未修改风控、下单或交易时窗。

@@ -3,10 +3,13 @@ from pathlib import Path
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import attribution
 import auto_follow as af
+import instock_strategies
+import strong_scan
 
 NOW = datetime(2026, 10, 14, 10, 20, tzinfo=ZoneInfo("Asia/Shanghai"))
 TODAY, PREVIOUS = "2026-10-14", "2026-10-13"
@@ -128,6 +131,65 @@ class LoopCycleTests(unittest.TestCase):
                 self.assertEqual(result, "defense")
                 self.assertEqual(state["positions"], [])
                 self.assertEqual(state["loop"]["regime"], "defense")
+            finally:
+                db.close()
+
+    def test_ladder_failure_gracefully_degrades_and_runs_instock_and_strong_scan(self):
+        cfg = {
+            **CFG,
+            "execution": {
+                **CFG["execution"],
+                "instock_scan": {"enabled": True, "interval_seconds": 600, "lookback_days": 5, "max_symbols": 30, "merge_limit": 12, "min_score": 52},
+                "strong_scan": {"enabled": True, "interval_seconds": 600, "max_symbols": 24, "merge_limit": 8, "min_score": 45},
+            },
+        }
+        calls = []
+
+        def failing_ladder_api(path):
+            calls.append(path)
+            if path.startswith("/api/v1/short-term/limit-up-ladder"):
+                raise OSError("ladder service 503")
+            if path.startswith("/api/v1/themes/overview"):
+                return {"data": overview()["data"], "meta": overview()["meta"]}
+            if path.startswith("/api/v1/stocks/hot-ranks"):
+                return {"data": {"stocks": [{"symbol": "600002.SH", "consensus_score": 160}]}}
+            if path.startswith("/api/v1/quotes/realtime"):
+                sym = "600002.SH" if "600002.SH" in path else "600001.SH"
+                return {"data": [quote(sym, 12.6)]}
+            if path.startswith("/api/v1/quotes/kline/batch"):
+                return {"data": {"600002.SH": daily(), "600001.SH": daily()}}
+            if path.startswith("/api/v1/quotes/kline"):
+                return {"data": daily() if "period=day" in path else minute()}
+            raise AssertionError("unexpected path " + path)
+
+        def fake_fetch_table_rows(table_name, trade_date, **kwargs):
+            if table_name == "cn_stock_strategy_enter" and trade_date == PREVIOUS:
+                return [{"code": "600002", "name": "潜伏回踩样本", "date": PREVIOUS, "rate_1": -1.2, "rate_2": 1.1}]
+            return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = attribution.connect(str(Path(tmp) / "account.db"))
+            try:
+                state = af.initial()
+                with patch.object(instock_strategies, "fetch_table_rows", side_effect=fake_fetch_table_rows), \
+                     patch.object(strong_scan, "refresh", wraps=strong_scan.refresh) as spy_strong:
+                    result = af.cycle(
+                        state, cfg, failing_ladder_api, NOW, Calendar,
+                        {"backend_status": "分歧", "risk_score": 45.0}, False, journal=db
+                    )
+                self.assertEqual(result, "completed")
+                self.assertEqual(spy_strong.call_count, 1)
+                self.assertTrue(any(
+                    ev.get("action") == "STRONG_SCAN_ERROR" and str(ev.get("reason", "")).startswith("ladder_fetch:")
+                    for ev in state["events"]
+                ))
+                self.assertEqual(len(state["instock_scan"]["rows"]), 1)
+                self.assertEqual(len(state["strong_scan"]["rows"]), 1)
+                self.assertEqual(len(state["positions"]), 2)
+                self.assertEqual(state["positions"][0]["symbol"], "600002.SH")
+                self.assertEqual(state["positions"][0]["route"], "instock_pullback")
+                row = db.execute("SELECT status, route FROM decisions WHERE symbol='600002.SH'").fetchone()
+                self.assertEqual(row, ("filled", "instock_pullback"))
             finally:
                 db.close()
 

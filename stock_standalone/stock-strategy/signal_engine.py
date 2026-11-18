@@ -3,7 +3,9 @@
 Pure functions only: no network, no persistence, no clock reads.  The caller
 passes already-filtered bars and a frozen evaluation time.  Hard risk vetoes
 stay separate from the score so a single weak layer cannot silently admit an
-order.
+order.  Supports both momentum-continuation and multi-strategy pullback /
+lurking setups (e.g. InStock keep_increasing, enter pullback, parking_apron,
+backtrace_ma250, breakthrough_platform).
 """
 
 DEFAULT_WEIGHTS = {"trend": 25, "intraday": 25, "relative": 20, "theme": 15, "liquidity": 15}
@@ -46,6 +48,17 @@ def _limit_ratio(code):
     return 1.20 if code.startswith(("688", "300")) else 1.10
 
 
+def _is_pullback_or_lurking(stock):
+    if not isinstance(stock, dict):
+        return False
+    playbook = stock.get("instock_playbook") or ""
+    route = stock.get("route") or ""
+    return (
+        playbook in ("pullback", "lurking")
+        or route in ("instock_pullback", "instock_keep_increasing", "instock_lurking")
+    )
+
+
 def _vwap(bars, minimum=1):
     """VWAP over bars that actually traded.
 
@@ -75,22 +88,48 @@ def daily_metrics(daily, today, previous_day, now):
         return None, str(exc) or "exact VWAP unavailable"
     closes = [af.number(b["close"]) for b in completed]
     amounts = [_num(b.get("amount")) for b in completed[-20:]]
+    volumes = [_num(b.get("volume")) for b in completed[-20:]]
     ma = {n: _mean(closes[-n:]) for n in (5, 10, 20)}
     ma5_prev = _mean(closes[-10:-5])
     high20 = max(_num(b.get("high"), 0) for b in completed[-20:])
+    low10 = min(_num(b.get("low"), closes[-1]) for b in completed[-10:])
     close = closes[-1]
+    ret3 = close / closes[-4] - 1 if len(closes) >= 4 else 0.0
     ret5 = close / closes[-6] - 1 if len(closes) >= 6 else 0.0
+    ret10 = close / closes[-11] - 1 if len(closes) >= 11 else 0.0
     ret20 = close / closes[-21] - 1 if len(closes) >= 21 else 0.0
+    vol3 = _mean(volumes[-3:])
+    vol10 = _mean(volumes[-10:])
+    vol_shrunk = bool(vol3 and vol10 and vol3 <= vol10 * 0.92)
     return {
         "close": close,
         "vwap1": vwap[1], "vwap3": vwap[3], "vwap5": vwap[5], "vwap10": vwap[10],
         "ma5": ma[5], "ma10": ma[10], "ma20": ma[20],
         "ma5_slope": (ma[5] / ma5_prev - 1) if ma5_prev else 0.0,
-        "high20": high20, "ret5": ret5, "ret20": ret20,
+        "high20": high20, "low10": low10,
+        "ret3": ret3, "ret5": ret5, "ret10": ret10, "ret20": ret20,
         "amount20": _mean(amounts),
+        "vol_shrunk": vol_shrunk,
         "trade_date": str(completed[-1]["time"])[:10],
         "bars": len(completed),
     }, None
+
+
+def _effective_bar_gap_seconds(now, last_bar_dt):
+    """Elapsed trading seconds between ``last_bar_dt`` and ``now``, excluding 11:30-13:00 lunch break."""
+    raw = (now - last_bar_dt).total_seconds()
+    if raw <= 0:
+        return raw
+    last_hm = last_bar_dt.strftime("%H:%M")
+    now_hm = now.strftime("%H:%M")
+    if last_hm <= "11:31" and now_hm >= "13:00":
+        lunch_end = last_bar_dt.replace(hour=13, minute=0, second=0, microsecond=0)
+        lunch_start = last_bar_dt.replace(hour=11, minute=30, second=0, microsecond=0)
+        if last_bar_dt <= lunch_end and now >= lunch_end:
+            pause = (min(now, lunch_end) - max(last_bar_dt, lunch_start)).total_seconds()
+            if pause > 0:
+                raw -= pause
+    return raw
 
 
 def intraday_metrics(minute, price, now, today):
@@ -99,58 +138,96 @@ def intraday_metrics(minute, price, now, today):
     bars = sorted((b for b in minute
                    if str(b.get("time"))[:10] == today and af.stamp(b["time"]) <= now),
                   key=lambda b: b["time"])
-    if len(bars) < 4 or (now - af.stamp(bars[-1]["time"])).total_seconds() > 360:
+    now_hm = now.strftime("%H:%M")
+    # Early session (09:30-09:50) naturally has 1-3 completed 5m bars instead of 4.
+    min_bars = 1 if now_hm < "09:42" else 2 if now_hm < "09:47" else 3 if now_hm < "09:52" else 4
+    if len(bars) < min_bars:
+        return None, "intraday bars unavailable"
+    gap = _effective_bar_gap_seconds(now, af.stamp(bars[-1]["time"]))
+    if gap > 600:
         return None, "intraday bars unavailable"
     for b in bars:
         try:
-            af.fresh(b["meta"], now, 600)
+            af.fresh(b["meta"], now, 900)
         except (KeyError, ValueError, TypeError):
             return None, "intraday source unavailable"
     try:
-        vwap = _vwap(bars, 4)
+        vwap = _vwap(bars, min(len(bars), min_bars))
     except (KeyError, ValueError, TypeError):
         return None, "exact VWAP unavailable"
-    last = bars[-3:]
-    rising = all(af.number(b["close"]) >= af.number(a["close"]) and
-                 af.number(b["volume"]) >= af.number(a["volume"]) for a, b in zip(last, last[1:]))
+    last = bars[-min(3, len(bars)):]
+    rising = len(last) >= 2 and all(
+        af.number(b["close"]) >= af.number(a["close"])
+        and af.number(b["volume"]) >= af.number(a["volume"])
+        for a, b in zip(last, last[1:])
+    )
+    stabilizing = len(last) >= 2 and (
+        af.number(last[-1]["close"]) >= af.number(last[-2]["close"])
+        and af.number(last[-1]["close"]) >= vwap * 0.997
+    )
     session_high = max(_num(b.get("high"), price) for b in bars)
+    session_low = min(_num(b.get("low"), price) for b in bars)
     session_open = _num(bars[0].get("open"), price)
     return {
         "vwap": vwap,
         "bars": len(bars),
         "last_bar": bars[-1]["time"],
         "rising": rising,
+        "stabilizing": stabilizing,
         "session_high": session_high,
+        "session_low": session_low,
         "session_open": session_open,
     }, None
 
 
-def _trend_layer(dm, notes):
+def _trend_layer(dm, notes, stock=None, price=None):
     score = 0
+    is_pb_lurk = _is_pullback_or_lurking(stock)
     if dm["vwap1"] > dm["vwap3"] > dm["vwap5"]:
         score += 10
         notes.append("多日VWAP多头排列")
+    elif (
+        (is_pb_lurk or (dm.get("ret10", 0) >= 0.05 and dm.get("vol_shrunk")))
+        and (dm["vwap3"] >= dm["vwap5"] * 0.992 or dm["vwap5"] >= dm["vwap10"] * 0.992 or dm["ma10"] >= dm["ma20"] * 0.995)
+        and (price is None or price >= dm["vwap10"] * 0.985)
+    ):
+        score += 9 if dm.get("vol_shrunk") else 8
+        notes.append("异动缩量回踩支撑" if (stock or {}).get("instock_playbook") == "pullback" else "均线多头潜伏结构")
     else:
         notes.append("VWAP未多头排列")
+
     if dm["close"] >= dm["ma20"]:
         score += 6
         notes.append("收盘站上MA20")
+    elif is_pb_lurk and dm["close"] >= dm["ma20"] * 0.985:
+        score += 4
+        notes.append("回踩守住MA20支撑")
+
     if dm["ma5"] > dm["ma10"]:
         score += 4
         notes.append("MA5>MA10")
+    elif is_pb_lurk and dm["ma10"] >= dm["ma20"]:
+        score += 3
+        notes.append("MA10≥MA20中期多头")
+
     if dm["ma5_slope"] > 0:
         score += 5
         notes.append("MA5斜率向上")
-    return score
+    elif is_pb_lurk and dm["ma5_slope"] >= -0.012 and (price or dm["close"]) >= dm["vwap1"] * 0.995:
+        score += 4
+        notes.append("回踩企稳收复1日VWAP")
+    return min(25, score)
 
 
-def _intraday_layer(im, price, band, notes):
+def _intraday_layer(im, price, band, notes, stock=None):
     score = 0
-    low, high = im["vwap"] * band["low"], im["vwap"] * band["high"]
+    is_pb_lurk = _is_pullback_or_lurking(stock)
+    eff_low_mult = (band["low"] - 0.005) if is_pb_lurk else band["low"]
+    low, high = im["vwap"] * eff_low_mult, im["vwap"] * band["high"]
     if low <= price <= high:
         score += 10
         notes.append("价格处于VWAP带")
-    elif im["vwap"] * (band["low"] - 0.005) <= price <= im["vwap"] * (band["high"] + 0.005):
+    elif im["vwap"] * (eff_low_mult - 0.005) <= price <= im["vwap"] * (band["high"] + 0.005):
         score += 6
         notes.append("价格贴近VWAP带边缘")
     else:
@@ -158,14 +235,18 @@ def _intraday_layer(im, price, band, notes):
     if im["rising"]:
         score += 6
         notes.append("最近三根量价齐升")
+    elif im.get("stabilizing"):
+        score += 5 if is_pb_lurk else 3
+        notes.append("分时回踩企稳抬升")
     else:
         notes.append("量价未连续")
     return score, low, high
 
 
-def _relative_layer(dm, change, pool_change_median, notes):
+def _relative_layer(dm, change, pool_change_median, notes, stock=None):
     score = 0
     ret5 = dm["ret5"]
+    is_pb_lurk = _is_pullback_or_lurking(stock)
     if ret5 >= 0.12:
         score += 8
     elif ret5 >= 0.07:
@@ -174,6 +255,9 @@ def _relative_layer(dm, change, pool_change_median, notes):
         score += 4
     elif ret5 >= 0:
         score += 2
+    elif is_pb_lurk and -0.055 <= ret5 < 0 and (dm.get("ret20", 0) >= 0.04 or (stock or {}).get("instock_reclaimed")):
+        score += 5
+        notes.append("强势回踩洗盘蓄势")
     if ret5 > 0:
         notes.append("5日强度%+.1f%%" % (ret5 * 100))
     proximity = dm["close"] / dm["high20"] if dm["high20"] else 0
@@ -183,7 +267,12 @@ def _relative_layer(dm, change, pool_change_median, notes):
     elif proximity >= 0.95:
         score += 4
     elif proximity >= 0.90:
-        score += 2
+        score += 2 if not is_pb_lurk else 5
+        if is_pb_lurk:
+            notes.append("前高回踩黄金蓄势区")
+    elif is_pb_lurk and 0.85 <= proximity < 0.90:
+        score += 4
+        notes.append("回踩支撑区间")
     if pool_change_median is not None and change is not None:
         if change >= pool_change_median + 2:
             score += 6
@@ -191,14 +280,22 @@ def _relative_layer(dm, change, pool_change_median, notes):
         elif change >= pool_change_median:
             score += 4
         elif change >= pool_change_median - 2:
-            score += 2
+            score += 2 if not is_pb_lurk else 3
     else:
         score += 3
-    return score
+    return min(20, score)
 
 
-def _theme_layer(theme, notes):
+def _theme_layer(theme, notes, stock=None):
+    strategy_labels = (stock or {}).get("instock_labels") or []
+    pattern = (stock or {}).get("instock_pattern")
     if not theme:
+        if strategy_labels:
+            bonus = 11 if len(strategy_labels) >= 2 else 9
+            notes.append("多策略:%s" % ("+".join(strategy_labels[:2])))
+            if pattern:
+                notes.append(pattern)
+            return min(15, bonus)
         return 7  # neutral: no verified theme evidence must not look bullish
     score = 0
     change = _num(theme.get("change_percent"), 0)
@@ -214,7 +311,10 @@ def _theme_layer(theme, notes):
     if theme.get("rank") and theme["rank"] <= 3:
         score += 3
         notes.append("题材前三")
-    return score
+    if strategy_labels:
+        score = min(15, max(score, 9) + (3 if len(strategy_labels) >= 2 else 2))
+        notes.append("共振:%s" % ("+".join(strategy_labels[:2])))
+    return min(15, score)
 
 
 def _liquidity_layer(dm, price, notes):
@@ -236,13 +336,39 @@ def _liquidity_layer(dm, price, notes):
     return score
 
 
+def _strategy_bonus(stock, cfg, notes):
+    """Calculate bounded route / multi-strategy bonus only when candidate has an explicit route/playbook."""
+    if not isinstance(stock, dict):
+        return 0
+    route = stock.get("route")
+    playbook = stock.get("instock_playbook")
+    if not route and not playbook:
+        return 0
+    try:
+        import instock_strategies as ins
+        weights = ins.route_weights(cfg)
+    except Exception:
+        weights = {}
+    if stock.get("instock_bonus") is not None:
+        bonus = int(_num(stock.get("instock_bonus"), 0))
+    elif route in weights:
+        bonus = int(weights[route]) - 4  # normalize around neutral baseline
+    else:
+        bonus = 0
+    bonus = max(-6, min(12, bonus))
+    if bonus > 0 and stock.get("instock_pattern"):
+        notes.append("%s(%+d)" % (stock["instock_pattern"], bonus))
+    elif bonus < 0 and route == "limit_up":
+        notes.append("高标接力降权(%d)" % bonus)
+    return bonus
+
+
 def evaluate(stock, quote, minute, daily, context):
     """Return a transparent score plus hard blockers for one candidate.
 
     ``context`` keys: now, today, previous_day, cfg, regime, pool_change_median,
     theme, ai (optional overlay dict).
     """
-    import auto_follow as af
     now, today = context["now"], context["today"]
     cfg = context.get("cfg") or {}
     execution = cfg.get("execution") or {}
@@ -252,6 +378,7 @@ def evaluate(stock, quote, minute, daily, context):
     notes = []
     blockers = []
     code = stock.get("symbol") or quote.get("symbol")
+    is_pb_lurk = _is_pullback_or_lurking(stock)
 
     price = _num(quote.get("price"))
     change = _num(quote.get("change_percent"))
@@ -289,12 +416,16 @@ def evaluate(stock, quote, minute, daily, context):
         blockers.append(error)
 
     layers = {}
+    strategy_delta = 0
     if dm and im:
-        trend = _trend_layer(dm, notes)
-        intraday, band_low, band_high = _intraday_layer(im, price, band, notes)
+        trend = _trend_layer(dm, notes, stock=stock, price=price)
+        intraday, band_low, band_high = _intraday_layer(im, price, band, notes, stock=stock)
         if im["vwap"] >= dm["vwap3"]:
             intraday += 5
             notes.append("日内VWAP≥VWAP3")
+        elif is_pb_lurk and price >= im["vwap"] * 0.997 and (price >= dm["vwap1"] * 0.993 or im["vwap"] >= dm["vwap5"] * 0.985):
+            intraday += 4
+            notes.append("回踩站稳日内VWAP")
         else:
             notes.append("日内VWAP低于VWAP3")
         if not (change and change > 3 and price < im["session_high"] * 0.99):
@@ -305,20 +436,21 @@ def evaluate(stock, quote, minute, daily, context):
             notes.append("高开低走否决")
         else:
             intraday += 2
-        relative = _relative_layer(dm, change, context.get("pool_change_median"), notes)
-        theme = _theme_layer(context.get("theme"), notes)
+        relative = _relative_layer(dm, change, context.get("pool_change_median"), notes, stock=stock)
+        theme = _theme_layer(context.get("theme"), notes, stock=stock)
         liquidity = _liquidity_layer(dm, price, notes)
+        strategy_delta = _strategy_bonus(stock, cfg, notes)
         layers = {
-            "trend": {"score": trend, "max": weights["trend"], "notes": notes[:MAX_LAYER_NOTES]},
+            "trend": {"score": min(trend, weights["trend"]), "max": weights["trend"], "notes": notes[:MAX_LAYER_NOTES]},
             "intraday": {"score": min(intraday, weights["intraday"]), "max": weights["intraday"]},
             "relative": {"score": min(relative, weights["relative"]), "max": weights["relative"]},
             "theme": {"score": min(theme, weights["theme"]), "max": weights["theme"]},
             "liquidity": {"score": min(liquidity, weights["liquidity"]), "max": weights["liquidity"]},
         }
-        total = sum(v["score"] for v in layers.values())
+        total = sum(v["score"] for v in layers.values()) + strategy_delta
         if price > band_high * 1.005:
             blockers.append("P8 VWAP gate")
-        if price < band_low * 0.99:
+        if price < band_low * (0.985 if is_pb_lurk else 0.99):
             blockers.append("P8 below VWAP")
     else:
         total = 0
@@ -331,8 +463,11 @@ def evaluate(stock, quote, minute, daily, context):
     score = max(0, min(100, total + ai_delta))
     return {
         "symbol": code,
+        "route": stock.get("route"),
+        "playbook": stock.get("instock_playbook"),
         "score": score,
         "raw_score": total,
+        "strategy_bonus": strategy_delta,
         "layers": layers,
         "blockers": sorted(set(blockers)),
         "notes": notes[:MAX_LAYER_NOTES],

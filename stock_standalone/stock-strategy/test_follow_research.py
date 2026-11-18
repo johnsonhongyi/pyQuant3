@@ -104,6 +104,88 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(state['research']['pool_mode'], 'retained_reference')
         self.assertTrue(state['candidates'][0]['plan']['errors'])
 
+    def test_fresh_allows_minor_clock_skew_and_blocks_large_future_timestamp(self):
+        q = quote()
+        q['meta']['fetched_at'] = (NOW + timedelta(seconds=1.5)).isoformat()
+        af.fresh(q['meta'], NOW)
+        q['meta']['fetched_at'] = (NOW + timedelta(seconds=2.5)).isoformat()
+        with self.assertRaises(ValueError):
+            af.fresh(q['meta'], NOW)
+
+    def test_refresh_research_uses_clock_and_merges_instock_candidates(self):
+        import instock_strategies
+        state = af.initial()
+        today = NOW.date().isoformat()
+        # Simulate API calls taking 5 seconds so fetched_at is 5s after initial NOW
+        fetched_time = NOW + timedelta(seconds=5)
+        meta_now = {'source': 'test', 'stale': False, 'fetched_at': fetched_time.isoformat(),
+                    'available_fields': ['net_inflow'], 'trade_date': today}
+        ticks = iter([fetched_time, fetched_time, fetched_time, fetched_time])
+
+        def api(path):
+            if '/api/v1/market/flows' in path:
+                return {'meta': meta_now, 'data': [{'code': 'BK1', 'name': '算力', 'net_inflow': 100, 'change_percent': 2.0, 'meta': meta_now}]}
+            if path.startswith('/api/v1/themes/overview'):
+                return {'meta': {**meta_now, 'source': 'theme-radar:fusion'},
+                        'data': [{'theme': '算力', 'name': '算力', 'change_percent': 2.5,
+                                  'rising_nodes': 5, 'falling_nodes': 1,
+                                  'leader_stocks': [{'symbol': '600001.SH', 'name': '样本'}]}]}
+            if path.startswith('/api/v1/short-term/limit-up-ladder'):
+                return {'data': {'meta': meta_now, 'current': {'trade_date': today},
+                                 'previous': {'trade_date': '2026-10-13', 'levels': []}}}
+            if path.startswith('/api/v1/quotes/realtime'):
+                sym = '600002.SH' if '600002.SH' in path else '600001.SH'
+                return {'data': [{**quote(), 'symbol': sym, 'trade_time': fetched_time.isoformat(),
+                                  'meta': {**meta_now, 'source': 'sina'}}]}
+            if path.startswith('/api/v1/quotes/kline'):
+                return {'data': []}
+            raise AssertionError('unexpected path ' + path)
+
+        def fake_fetch(table_name, trade_date, **kwargs):
+            if table_name == 'cn_stock_strategy_enter' and trade_date == '2026-10-13':
+                return [{'code': '600002', 'name': '潜伏样本', 'date': '2026-10-13', 'rate_1': -1.0, 'rate_2': 1.2}]
+            return []
+
+        with patch.object(instock_strategies, 'fetch_table_rows', side_effect=fake_fetch):
+            refresh_research(state, CFG, api, NOW, Calendar, force=True, clock=lambda: next(ticks, fetched_time))
+
+        self.assertEqual(state['research']['pool_mode'], 'current')
+        self.assertEqual(state['research']['errors'], [])
+        self.assertEqual(state['instock_scan']['trade_date'], today)
+        by_sym = {c['symbol']: c for c in state['candidates']}
+        self.assertIn('600002.SH', by_sym)
+        self.assertEqual(by_sym['600002.SH']['route'], 'instock_pullback')
+        self.assertIn('plan', by_sym['600002.SH'])
+
+    def test_stock_plan_uses_execution_entry_band_for_pullback_candidate(self):
+        from datetime import datetime
+        now = datetime(2026, 10, 14, 10, 30, tzinfo=af.BJ)
+        meta = {'source': 'sina', 'stale': False, 'fetched_at': now.isoformat(), 'available_fields': ['volume_shares']}
+        daily = []
+        for i in range(25):
+            day = (now - timedelta(days=25 - i)).date().isoformat() + 'T00:00:00+08:00'
+            daily.append({'time': day, 'open': 10.0, 'high': 10.2, 'low': 9.8, 'close': 10.0,
+                          'volume': 1000, 'amount': 10000, 'meta': meta})
+        minute = [
+            {'time': (now - timedelta(minutes=15 - i * 5)).isoformat(),
+             'open': 10.0, 'high': 10.05, 'low': 9.95, 'close': 10.0,
+             'volume': 1000, 'amount': 10000, 'meta': meta}
+            for i in range(4)
+        ]
+        q = {**quote(9.92), 'trade_time': now.isoformat(), 'meta': meta}
+        cfg = {
+            **CFG,
+            'execution': {
+                'signal': {'entry_threshold': 60, 'vwap_band': {'low': 0.995, 'high': 1.030}},
+                'regime_policy': {'attack': {'min_score': 60, 'exposure': 1.0}},
+            },
+        }
+        stock = {'symbol': '600001.SH', 'route': 'instock_pullback', 'instock_playbook': 'pullback'}
+        p = stock_plan(stock, q, minute, daily, cfg, now, daily[-1]['time'][:10], af.initial())
+        self.assertAlmostEqual(p['metrics']['intraday_vwap'], 10.0)
+        self.assertAlmostEqual(p['metrics']['entry_low'], 10.0 * 0.990)
+        self.assertAlmostEqual(p['metrics']['entry_high'], 10.0 * 1.030)
+
 
 if __name__ == '__main__':
     unittest.main()

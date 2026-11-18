@@ -99,6 +99,87 @@ class OptimizerTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_route_weights_tune_down_weak_limit_up_and_up_strong_instock(self):
+        import attribution
+        with tempfile.TemporaryDirectory() as tmp:
+            account = str(Path(tmp) / "account.db")
+            db = attribution.connect(account)
+            try:
+                cfg = {
+                    **CFG,
+                    "execution": {
+                        **CFG["execution"],
+                        "signal": {
+                            **CFG["execution"]["signal"],
+                            "route_weights": {"limit_up": 0, "instock_pullback": 8, "instock_keep_increasing": 8},
+                        },
+                    },
+                }
+                state = {"initial_cash": 500000}
+                # 1. Weak limit_up route lowers route_weights.limit_up
+                s_weak_lu = {
+                    **summary(),
+                    "routes": [
+                        {"route": "limit_up", "n": 8, "win": 0.25, "avg": -0.02,
+                         "trade_n": 5, "trade_win": 0.20, "trade_avg_pnl": -800.0},
+                    ],
+                }
+                res1 = optimizer.run(db, state, cfg, NOW, account, s_weak_lu)
+                self.assertEqual(res1["status"], "applied")
+                self.assertEqual(res1["proposal"]["key"], "execution.signal.route_weights.limit_up")
+                self.assertEqual(res1["proposal"]["new"], -2)
+
+                # 2. Next day: strong instock_pullback raises route_weights.instock_pullback
+                next_day = datetime(2026, 11, 2, 16, 10, tzinfo=NOW.tzinfo)
+                s_strong_pb = {
+                    **summary(),
+                    "routes": [
+                        {"route": "instock_pullback", "n": 7, "win": 0.71, "avg": 0.032,
+                         "trade_n": 4, "trade_win": 0.75, "trade_avg_pnl": 1200.0},
+                    ],
+                }
+                res2 = optimizer.run(db, state, cfg, next_day, account, s_strong_pb)
+                self.assertEqual(res2["status"], "applied")
+                self.assertEqual(res2["proposal"]["key"], "execution.signal.route_weights.instock_pullback")
+                self.assertEqual(res2["proposal"]["new"], 10)
+
+                merged = optimizer.apply_overrides(cfg, optimizer.load_params(account))
+                self.assertEqual(merged["execution"]["signal"]["route_weights"]["limit_up"], -2)
+                self.assertEqual(merged["execution"]["signal"]["route_weights"]["instock_pullback"], 10)
+            finally:
+                db.close()
+
+    def test_hold_and_collecting_re_evaluate_same_day_until_applied(self):
+        import attribution
+        with tempfile.TemporaryDirectory() as tmp:
+            account = str(Path(tmp) / "account.db")
+            db = attribution.connect(account)
+            try:
+                state = {"initial_cash": 500000}
+                t1 = datetime(2026, 11, 18, 15, 5, tzinfo=NOW.tzinfo)
+                res_collect = optimizer.run(db, state, CFG, t1, account, {"settled": 2, "trades": {"n": 0}})
+                self.assertEqual(res_collect["status"], "collecting")
+
+                t2 = datetime(2026, 11, 18, 15, 10, tzinfo=NOW.tzinfo)
+                res_hold = optimizer.run(db, state, CFG, t2, account, summary())
+                self.assertEqual(res_hold["status"], "hold")
+
+                t3 = datetime(2026, 11, 18, 16, 40, tzinfo=NOW.tzinfo)
+                res_apply = optimizer.run(db, state, CFG, t3, account, summary(
+                    trades={"n": 17, "win_rate": 0.353, "avg_pnl": -1350, "profit_factor": 0.4}
+                ))
+                self.assertEqual(res_apply["status"], "applied")
+                self.assertEqual(res_apply["proposal"]["key"], "sell.stop_loss")
+
+                t4 = datetime(2026, 11, 18, 16, 45, tzinfo=NOW.tzinfo)
+                res_locked = optimizer.run(db, state, CFG, t4, account, summary(
+                    trades={"n": 17, "win_rate": 0.353, "avg_pnl": -1350, "profit_factor": 0.4}
+                ))
+                self.assertEqual(res_locked["status"], "applied")
+                self.assertEqual(res_locked["reason"], "今日已运行")
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

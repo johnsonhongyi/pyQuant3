@@ -124,7 +124,8 @@ def evidence_context(state, now):
     stocks = []
     for stock in state.get("candidates", [])[:25]:
         plan = stock.get("plan", {})
-        stocks.append({k: stock[k] for k in ("symbol", "name", "theme", "route", "streak") if k in stock} |
+        stocks.append({k: stock[k] for k in ("symbol", "name", "theme", "route", "streak",
+                                             "instock_playbook", "instock_pattern", "instock_labels") if k in stock} |
                       {"analysis": {k: plan[k] for k in ("checked_at", "trade_time", "daily_trade_date", "source",
                           "fresh_quote", "market_phase", "intraday_reference", "metrics", "checks", "blocker", "errors") if k in plan}})
     rotation = {}
@@ -138,16 +139,24 @@ def evidence_context(state, now):
     optimizer_state = state.get("optimizer") or {}
     attribution_state = state.get("attribution") or {}
     scan = state.get("strong_scan") or {}
+    instock_scan = state.get("instock_scan") or {}
     return {"schema_version": 1, "trade_date": now.date().isoformat(), "as_of": now.isoformat(),
             "mode": "paper", "market": state.get("market", {}), "regime": state.get("regime", {}),
             "rotation": rotation, "stocks": stocks,
             "loop": {"funnel": loop.get("funnel"), "blockers": (loop.get("blockers") or [])[:6],
                      "stages": loop.get("stages"), "next": loop.get("next")},
-            "strong_scan": [{k: row[k] for k in ("symbol", "name", "score", "change_percent", "theme", "sources")
+            "strong_scan": [{k: row[k] for k in ("symbol", "name", "score", "change_percent", "theme", "sources", "playbook", "pattern")
                              if k in row} for row in (scan.get("rows") or [])[:10]],
+            "instock_scan": {
+                "counts": instock_scan.get("counts_by_playbook"),
+                "cohorts": instock_scan.get("cohorts"),
+                "rows": [{k: row[k] for k in ("symbol", "name", "route", "playbook", "pattern", "score", "latest_rate", "retrace", "reclaimed")
+                          if k in row} for row in (instock_scan.get("rows") or [])[:10]],
+            },
             "attribution": {"samples": attribution_state.get("samples"), "settled": attribution_state.get("settled"),
                             "blockers": (attribution_state.get("blockers") or [])[:5],
                             "buckets": attribution_state.get("buckets"),
+                            "routes": (attribution_state.get("routes") or [])[:6],
                             "trades": attribution_state.get("trades")},
             "optimizer": {"status": optimizer_state.get("status"), "version": optimizer_state.get("version"),
                           "proposal": optimizer_state.get("proposal"), "reason": optimizer_state.get("reason")},
@@ -213,7 +222,8 @@ def enqueue(db, state, now, question="", force=False, stage=None):
     if input_size() > 24000:
         context['loop']['stages'] = []
         context['strong_scan'] = []
-        omitted.append('loop.stages,strong_scan')
+        context['instock_scan'] = {}
+        omitted.append('loop.stages,strong_scan,instock_scan')
     if input_size() > 24000:
         context['attribution'] = {}
         context['optimizer']['history'] = []

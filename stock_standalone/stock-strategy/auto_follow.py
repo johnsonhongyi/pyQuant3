@@ -18,6 +18,7 @@ BJ = ZoneInfo("Asia/Shanghai")
 VERSION = "paper-follow-v1"
 
 import attribution
+import instock_strategies
 import loop_state
 import optimizer
 import signal_engine
@@ -49,7 +50,7 @@ def fresh(meta, now, age=120):
             or meta.get("carry_forward") or meta.get("error")):
         raise ValueError("source unavailable or stale")
     elapsed = (now - stamp(meta["fetched_at"])).total_seconds()
-    if not 0 <= elapsed <= age:
+    if not -2.0 <= elapsed <= age:
         raise ValueError("source snapshot expired")
     if meta.get("trade_date") and meta["trade_date"] != now.date().isoformat():
         raise ValueError("cross-day snapshot")
@@ -150,7 +151,41 @@ def entry_ok(q, minute, daily, cfg, now, previous_day):
     return {"buy_vwap": v1, "buy_vwap10": v10}
 
 
-def candidates(ladder, overview, now, previous_day, settings=None):
+def _ladder_meta_for_check(ladder, now, previous_day):
+    meta = dict((ladder or {}).get("meta") or {})
+    cur_date = ((ladder or {}).get("current") or {}).get("trade_date")
+    prev_date = ((ladder or {}).get("previous") or {}).get("trade_date")
+    # When Eastmoney real-time limit-up pool fills today's ladder because Kaipanla
+    # ztpool has not updated yet, Go sets carry_forward=True on meta even though
+    # current/previous trade_dates and stale=False are verified for today.
+    if (
+        meta.get("stale") is False
+        and cur_date == now.date().isoformat()
+        and prev_date == previous_day
+        and meta.get("carry_forward")
+        and "eastmoney" in str(meta.get("source") or "")
+    ):
+        meta["carry_forward"] = False
+    return meta
+
+
+def _overview_meta_for_check(overview, now):
+    meta = dict((overview or {}).get("meta") or {})
+    # When theme-radar:fusion has today's industry & plate rotation data, a 404 on
+    # auxiliary ztpool.json sets fallback_reason and stale=True even though the
+    # theme overview itself was just fetched for today and is not carried forward.
+    if (
+        meta.get("trade_date") == now.date().isoformat()
+        and not meta.get("carry_forward")
+        and meta.get("source")
+        and (overview or {}).get("data")
+        and "涨停池" in str(meta.get("fallback_reason") or "")
+    ):
+        meta["stale"] = False
+    return meta
+
+
+def candidates(ladder, overview, now, previous_day, settings=None, strict_ladder=True):
     settings = settings or {}
     result = {}
     for sym_item in settings.get("manual_symbols", []):
@@ -160,24 +195,31 @@ def candidates(ladder, overview, now, previous_day, settings=None):
                              "theme": "手动跟单", "streak": 99}
         except ValueError:
             continue
-    fresh(ladder["meta"], now, 1800)
-    if ladder["current"]["trade_date"] != now.date().isoformat():
-        raise ValueError("ladder is not today's snapshot")
-    if ladder["previous"]["trade_date"] != previous_day:
-        raise ValueError("previous ladder date mismatch")
-    for level in ladder["previous"]["levels"] if settings.get("limit_up", True) else []:
-        for stock in level["stocks"]:
-            if stock.get("is_st") or stock.get("streak", 0) < 2:
-                continue
-            try:
-                code = symbol(stock["symbol"])
-            except ValueError:
-                continue
-            result[code] = {"symbol": code, "name": stock["name"], "route": "limit_up",
-                            "theme": stock.get("primary_theme"), "streak": stock["streak"]}
+    ladder_ok = False
+    try:
+        fresh(_ladder_meta_for_check(ladder, now, previous_day), now, 1800)
+        if ladder["current"]["trade_date"] != now.date().isoformat():
+            raise ValueError("ladder is not today's snapshot")
+        if ladder["previous"]["trade_date"] != previous_day:
+            raise ValueError("previous ladder date mismatch")
+        ladder_ok = True
+    except (KeyError, ValueError, TypeError):
+        if strict_ladder:
+            raise
+    if ladder_ok:
+        for level in ladder["previous"]["levels"] if settings.get("limit_up", True) else []:
+            for stock in level["stocks"]:
+                if stock.get("is_st") or stock.get("streak", 0) < 2:
+                    continue
+                try:
+                    code = symbol(stock["symbol"])
+                except ValueError:
+                    continue
+                result[code] = {"symbol": code, "name": stock["name"], "route": "limit_up",
+                                "theme": stock.get("primary_theme"), "streak": stock["streak"]}
     overview_ok = False
     try:
-        fresh(overview.get("meta", {}), now, 1800)
+        fresh(_overview_meta_for_check(overview, now), now, 1800)
         overview_ok = True
     except (KeyError, ValueError, TypeError):
         overview_ok = False
@@ -245,8 +287,8 @@ def initial():
     return {"version": VERSION, "mode": "paper", "initial_cash": 500000,
             "cash": 500000, "positions": [], "closed": [], "events": [],
             "seen": [], "kill": False, "enabled": True,
-            "loop": {}, "strong_scan": {}, "attribution": {}, "optimizer": {}, "regime": {},
-            "settings": {"limit_up": True, "theme_trend": True, "theme_ids": []}}
+            "loop": {}, "strong_scan": {}, "instock_scan": {}, "attribution": {}, "optimizer": {}, "regime": {},
+            "settings": {"limit_up": True, "theme_trend": True, "instock_multi": True, "theme_ids": []}}
 
 
 def apply_commands(db, state, now):
@@ -297,8 +339,8 @@ def apply_commands(db, state, now):
                 result = "research_resumed"
             elif action == "settings":
                 data = json.loads(payload)
-                allowed = {"limit_up", "theme_trend", "theme_ids", "manual_symbols"}
-                if not set(data).issubset(allowed) or not all(isinstance(data.get(k, True), bool) for k in ("limit_up", "theme_trend")):
+                allowed = {"limit_up", "theme_trend", "instock_multi", "theme_ids", "manual_symbols"}
+                if not set(data).issubset(allowed) or not all(isinstance(data.get(k, True), bool) for k in ("limit_up", "theme_trend", "instock_multi")):
                     raise ValueError("invalid settings")
                 ids = data.get("theme_ids", [])
                 if not isinstance(ids, list) or len(ids) > 10 or any(not isinstance(v, str) or not v or len(v) > 80 for v in ids):
@@ -397,13 +439,19 @@ def event(state, now, action, code="", **details):
     state["events"] = state["events"][-2000:]
 
 
-def sell(state, p, price, reason, now):
+def sell(state, p, price, reason, now, journal=None):
     pnl = round((price - p["buy_price"]) * p["shares"], 2) + p.get("realized_partial", 0)
     state["cash"] = round(state["cash"] + price * p["shares"], 2)
-    state["closed"].append({**p, "sell_date": now.date().isoformat(), "sell_price": price,
-                            "sold_at": now.isoformat(), "pnl": pnl, "reason": reason})
+    closed_item = {**p, "sell_date": now.date().isoformat(), "sell_price": price,
+                   "sold_at": now.isoformat(), "pnl": pnl, "reason": reason}
+    state["closed"].append(closed_item)
     state["positions"].remove(p)
-    event(state, now, "SELL", p["symbol"], price=price, pnl=pnl, reason=reason)
+    if journal is not None:
+        try:
+            attribution.record_trade(journal, closed_item, now)
+        except Exception:
+            pass
+    event(state, now, "SELL", p["symbol"], price=price, pnl=pnl, reason=reason, route=p.get("route"))
 
 
 def sell_partial(state, p, price, shares, reason, now):
@@ -470,7 +518,7 @@ def cycle(state, cfg, api, now, calendar, sentiment, external_kill, clock=None, 
                       "break_ma10" if scfg["break_ma10"] and price < p["buy_vwap10"] else
                       "time_stop" if held >= scfg["max_hold_days"] else None)
             if reason:
-                sell(state, p, price, reason, now)
+                sell(state, p, price, reason, now, journal=journal)
         except (KeyError, ValueError, TypeError, OSError) as exc:
             event(state, now, "DATA_ERROR", p["symbol"], reason=str(exc))
     realized = sum(p["pnl"] for p in state["closed"] if p["sell_date"] == day)
@@ -510,12 +558,31 @@ def cycle(state, cfg, api, now, calendar, sentiment, external_kill, clock=None, 
         event(state, now, "BLOCK", reason="regime_defense", regime=regime)
         loop_state.finish(state, run, now, "defense")
         return "defense"
-    ladder = api("/api/v1/short-term/limit-up-ladder")["data"]
-    overview = api("/api/v1/themes/overview")
-    settings = state.get("settings", {})
-    checked_now = clock() if clock else now
-    pool = candidates(ladder, overview, checked_now, previous_day, settings)
-    if regime["code"] != "legacy":
+    if regime["code"] == "legacy":
+        ladder = api("/api/v1/short-term/limit-up-ladder")["data"]
+        overview = api("/api/v1/themes/overview")
+        settings = state.get("settings", {})
+        checked_now = clock() if clock else now
+        pool = candidates(ladder, overview, checked_now, previous_day, settings, strict_ladder=True)
+    else:
+        try:
+            ladder = api("/api/v1/short-term/limit-up-ladder")["data"]
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            ladder = {}
+            event(state, now, "STRONG_SCAN_ERROR", reason="ladder_fetch:%s" % str(exc)[:160])
+        try:
+            overview = api("/api/v1/themes/overview")
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            overview = {"data": [], "meta": {}}
+            event(state, now, "STRONG_SCAN_ERROR", reason="overview_fetch:%s" % str(exc)[:160])
+        settings = state.get("settings", {})
+        checked_now = clock() if clock else now
+        pool = candidates(ladder, overview, checked_now, previous_day, settings, strict_ladder=False)
+        try:
+            instock_strategies.refresh(state, checked_now, calendar, cfg)
+            instock_strategies.merge(pool, state, cfg)
+        except (KeyError, ValueError, TypeError, OSError) as exc:
+            event(state, now, "STRONG_SCAN_ERROR", reason="instock_scan:%s" % str(exc)[:160])
         try:
             strong_scan.refresh(state, api, checked_now, cfg, ladder, overview)
             strong_scan.merge(pool, state, cfg)
@@ -535,7 +602,7 @@ def cycle(state, cfg, api, now, calendar, sentiment, external_kill, clock=None, 
             c["plan"] = previous_plans[c["symbol"]]
         c.update(status="waiting", checked_at=state["last_scan_at"])
     loop_cfg = (cfg.get("execution") or {}).get("signal") or {}
-    max_evaluations = int(loop_cfg.get("max_evaluations", 14))
+    max_evaluations = int(loop_cfg.get("max_evaluations", 20))
     pool_changes = [c["change_percent"] for c in pool if isinstance(c.get("change_percent"), (int, float))]
     pool_changes += [row["change_percent"] for row in ((state.get("strong_scan") or {}).get("rows") or [])
                      if isinstance(row.get("change_percent"), (int, float))]
@@ -665,7 +732,8 @@ def cycle(state, cfg, api, now, calendar, sentiment, external_kill, clock=None, 
                 loop_state.bump(run, "risk_pass")
                 loop_state.bump(run, "orders")
             state["cash"] = round(state["cash"] - shares * price, 2)
-            identity = {k: c[k] for k in ("symbol", "name", "route", "theme", "streak") if k in c}
+            identity = {k: c[k] for k in ("symbol", "name", "route", "theme", "streak",
+                                          "instock_playbook", "instock_pattern", "instock_labels") if k in c}
             position = {**identity, **anchors, "ai_decision": ai_decision, "shares": shares, "buy_price": price,
                         "last_price": price, "buy_date": day, "bought_at": checked_at.isoformat(),
                         "trade_id": key, "source": q["meta"]["source"], "trade_time": q["trade_time"],
@@ -698,22 +766,42 @@ def after_cycle(journal, state, cfg, api, now, calendar, account_db, result):
     """Settlement, attribution and optimization run outside the trading loop."""
     session_done = now.strftime("%H:%M") >= "15:05"
     trading_day = calendar.is_trading_day(now.date().isoformat(), "CN")
+    today = now.date().isoformat()
+    if not trading_day or not ("09:15" <= now.strftime("%H:%M") <= "15:30"):
+        instock_scan = state.get("instock_scan") or {}
+        instock_stale = (
+            instock_scan.get("trade_date") != today
+            or not instock_scan.get("rows")
+            or (trading_day and now.strftime("%H:%M") >= "16:40" and str(instock_scan.get("checked_at") or "")[11:16] < "16:40")
+        )
+        if instock_stale:
+            try:
+                instock_strategies.refresh(state, now, calendar, cfg)
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                state["instock_scan"] = {"checked_at": now.isoformat(), "trade_date": today, "rows": [], "cohorts": {}, "errors": [str(exc)[:160]]}
+        strong_stale = (state.get("strong_scan") or {}).get("trade_date") != today or not (state.get("strong_scan") or {}).get("rows")
+        if strong_stale:
+            try:
+                ladder = api("/api/v1/short-term/limit-up-ladder")["data"]
+            except (KeyError, ValueError, TypeError, OSError):
+                ladder = {}
+            try:
+                overview = api("/api/v1/themes/overview")
+            except (KeyError, ValueError, TypeError, OSError):
+                overview = {"data": [], "meta": {}}
+            try:
+                strong_scan.refresh(state, api, now, cfg, ladder, overview)
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                state["strong_scan"] = {"checked_at": now.isoformat(), "trade_date": today, "rows": [], "errors": [str(exc)[:160]]}
     if session_done or not trading_day:
         try:
+            attribution.sync_closed_trades(journal, state.get("closed") or [], now)
             attribution.settle(journal, api, now)
-            summary = attribution.summary(journal, now)
+            summary = attribution.summary(journal, now, instock_scan=state.get("instock_scan"))
             state["attribution"] = summary
             optimizer.run(journal, state, cfg, now, account_db, summary)
         except (sqlite3.Error, KeyError, ValueError, TypeError, OSError) as exc:
             event(state, now, "LOOP_ERROR", reason="settle/optimize:%s" % str(exc)[:160])
-    if not trading_day or not ("09:15" <= now.strftime("%H:%M") <= "15:30"):
-        if not (state.get("strong_scan") or {}).get("rows"):
-            try:
-                ladder = api("/api/v1/short-term/limit-up-ladder")["data"]
-                overview = api("/api/v1/themes/overview")
-                strong_scan.refresh(state, api, now, cfg, ladder, overview)
-            except (KeyError, ValueError, TypeError, OSError) as exc:
-                state["strong_scan"] = {"checked_at": now.isoformat(), "rows": [], "errors": [str(exc)[:160]]}
     regime = state.get("regime") or loop_state.classify(state.get("market") or {}, cfg)
     state["regime"] = regime
     if result in ("outside_session", "kill_switch", "paused", "degraded"):

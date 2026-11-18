@@ -25,13 +25,17 @@ def main():
     service = target / "source" / "easy-stock-service"
     service.mkdir(parents=True)
     for name in ("auto_follow.py", "follow_research.py", "follow_ai.py", "auto_research_policy.py",
-                 "signal_engine.py", "loop_state.py", "strong_scan.py", "attribution.py", "optimizer.py",
-                 "simple_config.py", "housekeeping.py",
+                 "signal_engine.py", "loop_state.py", "instock_strategies.py", "strong_scan.py",
+                 "attribution.py", "optimizer.py", "simple_config.py", "housekeeping.py",
                  "test_auto_follow.py", "test_follow_research.py", "test_follow_ai.py",
-                 "test_auto_research_policy.py", "test_signal_engine.py", "test_attribution.py",
+                 "test_auto_research_policy.py", "test_instock_strategies.py",
+                 "test_signal_engine.py", "test_attribution.py",
                  "test_optimizer.py", "test_loop_cycle.py", "test_housekeeping.py",
                  "stockstrategy-auto-follow.service"):
         shutil.copyfile(ROOT / name, target / name)
+    safe_copy = ROOT.parent / "safe_copy.py"
+    if safe_copy.exists():
+        shutil.copyfile(safe_copy, target / "safe_copy.py")
     for name in ("daily_review.py", "market_cache.py", "market_network.py", "data_store.py", "trading_calendar.py"):
         shutil.copyfile(ROOT / "source" / "easy-stock-service" / name, service / name)
     strategy_path = ROOT / "source" / "easy-stock-service" / "strategy.yaml"

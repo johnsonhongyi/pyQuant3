@@ -35,7 +35,7 @@ export PYTHONDONTWRITEBYTECODE=1
 ln -s "$DATA/logs/service" "$TARGET/source/easy-stock-service/logs"
 # Smoke uses a separate account, never the running account.
 /usr/bin/python3 "$TARGET/auto_follow.py" --preflight --db "$DATA/data/auto-follow/preflight-$release/account.db"
-/usr/bin/python3 -m unittest test_auto_follow test_follow_research test_follow_ai -q
+/usr/bin/python3 -m unittest test_auto_follow test_follow_research test_follow_ai test_instock_strategies test_signal_engine test_attribution test_optimizer test_loop_cycle test_housekeeping -q
 systemd-analyze verify "$TARGET/stockstrategy-auto-follow.service"
 previous=$(readlink "$BASE/current" 2>/dev/null || true)
 printf '%s\n' "$previous" > "$TARGET/PREVIOUS"

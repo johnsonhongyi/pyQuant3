@@ -1,9 +1,11 @@
 """Strong-stock scan that feeds the paper follower's candidate pool.
 
-Sources are deliberately cheap and already verified by the Go backend: hot
-ranks, the limit-up ladder, theme leaders and manual symbols.  One batched
-quote request and one batched daily-kline request per refresh keep the network
-budget bounded; minute bars are only fetched later for the finalists.
+Sources are deliberately cheap and already verified by the Go backend and local
+InStock (9988) strategy engine: hot ranks, the limit-up ladder, theme leaders,
+InStock multi-strategy (keep_increasing / enter pullback / parking_apron /
+backtrace_ma250 / breakthrough_platform) and manual symbols.  One batched quote
+request and one batched daily-kline request per refresh keep the network budget
+bounded; minute bars are only fetched later for the finalists.
 """
 from urllib.parse import urlencode
 
@@ -61,14 +63,26 @@ def universe(state, ladder, overview):
                 theme_change=_num(theme.get("change_percent")), theme_rank=rank,
                 leader_rank=leader_rank, rising_nodes=theme.get("rising_nodes"),
                 falling_nodes=theme.get("falling_nodes"))
+    for row in ((state.get("instock_scan") or {}).get("rows") or [])[:20]:
+        add(row.get("symbol"), row.get("name"), "instock",
+            theme=row.get("theme"),
+            instock_playbook=row.get("playbook"),
+            instock_pattern=row.get("pattern"),
+            instock_score=_num(row.get("score")),
+            instock_bonus=row.get("strategy_bonus"),
+            instock_labels=row.get("strategy_labels"),
+            instock_reclaimed=row.get("reclaimed"))
     return found
 
 
 def _prescore(item, quote, hot_rank):
     change = _num(quote.get("change_percent"), -99)
+    playbook = item.get("instock_playbook")
     score = 0.0
     if 0 <= change <= 7:
         score += 30
+    elif -2.5 <= change < 0 and playbook in ("pullback", "lurking"):
+        score += 24
     elif 7 < change <= 9:
         score += 18
     elif -3 <= change < 0:
@@ -77,8 +91,10 @@ def _prescore(item, quote, hot_rank):
         score += 0
     if hot_rank:
         score += max(0, 25 - min(hot_rank, 25))
+    if item.get("instock_score"):
+        score += min(18.0, _num(item.get("instock_score")) * 0.2)
     if item.get("theme"):
-        score += 10 if _num(item.get("theme_change")) > 0 else 3
+        score += 10 if _num(item.get("theme_change")) > 0 else 4
     if item.get("leader_rank") and item["leader_rank"] <= 5:
         score += 8
     if item.get("streak"):
@@ -106,6 +122,7 @@ def _daily_strength(daily, today):
 
 def _score(item, quote, daily):
     change = _num(quote.get("change_percent"), -99)
+    playbook = item.get("instock_playbook")
     score = 0.0
     layers = {}
     strength = 0.0
@@ -118,12 +135,14 @@ def _score(item, quote, daily):
             strength += 6
         elif daily["ret5"] >= 0:
             strength += 3
+        elif playbook in ("pullback", "lurking") and -0.05 <= daily["ret5"] < 0 and daily["ret20"] >= 0.04:
+            strength += 7
         if daily["proximity"] >= 0.98:
             strength += 8
         elif daily["proximity"] >= 0.94:
             strength += 5
-        elif daily["proximity"] >= 0.90:
-            strength += 2
+        elif daily["proximity"] >= 0.88:
+            strength += 5 if playbook in ("pullback", "lurking") else 2
         if daily["amount20"] >= 300_000_000:
             strength += 10
         elif daily["amount20"] >= 150_000_000:
@@ -137,6 +156,8 @@ def _score(item, quote, daily):
     momentum = 0.0
     if 0 <= change <= 7:
         momentum += 20
+    elif -2.5 <= change < 0 and playbook in ("pullback", "lurking"):
+        momentum += 16
     elif 7 < change <= 9:
         momentum += 12
     elif -2 <= change < 0:
@@ -147,10 +168,12 @@ def _score(item, quote, daily):
     score += momentum
     theme = 0.0
     if item.get("theme"):
-        theme += 8 if _num(item.get("theme_change")) > 0 else 2
+        theme += 8 if _num(item.get("theme_change")) > 0 else 4
         if item.get("leader_rank") and item["leader_rank"] <= 5:
             theme += 6
-    layers["theme"] = theme
+    if item.get("instock_score"):
+        theme = min(16.0, theme + min(10.0, _num(item.get("instock_score")) * 0.12))
+    layers["theme"] = round(theme, 1)
     score += theme
     flow = min(10.0, _num(item.get("hot_rank_score")) / 20.0)
     layers["heat"] = round(flow, 1)
@@ -233,6 +256,7 @@ def refresh(state, api, now, cfg, ladder=None, overview=None, force=False):
             "hot_rank": item.get("hot_rank"), "trade_time": quote.get("trade_time"),
             "source": (quote.get("meta") or {}).get("source"), "daily_trade_date": daily and daily["trade_date"],
             "ret5": daily and daily["ret5"], "amount20": daily and daily["amount20"],
+            "playbook": item.get("instock_playbook"), "pattern": item.get("instock_pattern"),
         })
     rows.sort(key=lambda row: -row["score"])
     result = {"checked_at": now.isoformat(), "trade_date": today, "rows": rows[:int(settings["max_symbols"])],
@@ -261,7 +285,9 @@ def merge(pool, state, cfg):
             continue
         pool.append({"symbol": row["symbol"], "name": row.get("name"), "route": "strong",
                      "theme": row.get("theme"), "streak": row.get("streak") or 0,
-                     "scan_score": row.get("score")})
+                     "scan_score": row.get("score"),
+                     "instock_playbook": row.get("playbook"),
+                     "instock_pattern": row.get("pattern")})
         known.add(row["symbol"])
         added += 1
     return added

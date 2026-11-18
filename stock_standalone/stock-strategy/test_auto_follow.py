@@ -312,8 +312,105 @@ class FollowTests(unittest.TestCase):
                                 (json.dumps(["688787", "600001"]), NOW.isoformat()))
                 af.apply_commands(control, state, NOW)
                 self.assertEqual(state["settings"].get("manual_symbols"), ["688787.SH", "600001.SH"])
+
+                control.execute("INSERT INTO commands(id,action,payload,created_at) VALUES('c4','settings',?,?)",
+                                (json.dumps({"instock_multi": False}), NOW.isoformat()))
+                af.apply_commands(control, state, NOW)
+                self.assertFalse(state["settings"].get("instock_multi"))
             finally:
                 control.close()
+
+    def test_eastmoney_ladder_carry_forward_and_overview_ztpool_404_not_misclassified(self):
+        # Eastmoney real-time fill sets carry_forward=True, stale=False, trade_date=today
+        ladder = {
+            "meta": {"source": "eastmoney-ztpool", "stale": False, "carry_forward": True,
+                     "trade_date": "2026-10-14", "fetched_at": NOW.isoformat()},
+            "current": {"trade_date": "2026-10-14"},
+            "previous": {"trade_date": "2026-10-13", "levels": [{"stocks": [
+                {"symbol": "600001.SH", "name": "东财补位股", "streak": 2, "primary_theme": "低空经济"}
+            ]}]},
+        }
+        # Overview auxiliary ztpool.json 404 sets stale=True with fallback_reason containing 涨停池
+        overview = {
+            "meta": {"source": "theme-radar:fusion", "stale": True, "carry_forward": False,
+                     "trade_date": "2026-10-14", "fetched_at": NOW.isoformat(),
+                     "fallback_reason": "涨停池(ztpool.json) 404"},
+            "data": [{"theme": "低空经济", "change_percent": 3.5, "rising_nodes": 5, "falling_nodes": 1,
+                      "leader_stocks": [{"symbol": "000001.SZ", "name": "低空龙头"}]}],
+        }
+        pool = af.candidates(ladder, overview, NOW, "2026-10-13", strict_ladder=True)
+        by_sym = {c["symbol"]: c for c in pool}
+        self.assertIn("600001.SH", by_sym)
+        self.assertEqual(by_sym["600001.SH"]["route"], "limit_up")
+        self.assertIn("000001.SZ", by_sym)
+        self.assertEqual(by_sym["000001.SZ"]["route"], "theme_trend")
+
+        # Real stale / non-eastmoney carry_forward still rejects under strict_ladder=True
+        bad_ladder = {**ladder, "meta": {**ladder["meta"], "source": "kaipanla"}}
+        with self.assertRaises(ValueError):
+            af.candidates(bad_ladder, overview, NOW, "2026-10-13", strict_ladder=True)
+
+    def test_sell_records_closed_trade_with_route_to_journal(self):
+        import attribution
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = attribution.connect(str(Path(tmp) / "account.db"))
+            try:
+                state = af.initial()
+                pos = {
+                    "symbol": "600001.SH", "name": "回踩样本", "route": "instock_pullback",
+                    "buy_date": "2026-10-13", "buy_price": 10.0, "shares": 200,
+                    "trade_id": "2026-10-13:600001.SH", "entry_score": 76, "entry_regime": "attack",
+                }
+                state["positions"].append(pos)
+                af.sell(state, pos, 10.8, "take_profit", NOW, journal=journal)
+                row = journal.execute("SELECT symbol, pnl, reason, route FROM trades").fetchone()
+                self.assertEqual(row[0], "600001.SH")
+                self.assertAlmostEqual(row[1], 160.0)
+                self.assertEqual(row[2], "take_profit")
+                self.assertEqual(row[3], "instock_pullback")
+            finally:
+                journal.close()
+
+    def test_after_cycle_refreshes_instock_scan_after_1640_even_if_trade_date_is_today(self):
+        import attribution
+        import instock_strategies
+        import strong_scan
+        with tempfile.TemporaryDirectory() as tmp:
+            account_db = str(Path(tmp) / "account.db")
+            journal = attribution.connect(account_db)
+            try:
+                cfg = {
+                    **CFG,
+                    "execution": {
+                        "signal": {"entry_threshold": 60},
+                        "optimizer": {"mode": "off"},
+                        "instock_scan": {"enabled": True},
+                        "strong_scan": {"enabled": True},
+                    },
+                }
+                state = af.initial()
+                state["instock_scan"] = {
+                    "trade_date": "2026-10-14",
+                    "checked_at": "2026-10-14T14:54:00+08:00",
+                    "rows": [{"symbol": "600001.SH"}],
+                }
+                state["strong_scan"] = {"trade_date": "2026-10-14", "rows": [{"symbol": "600001.SH"}]}
+
+                after_1640 = datetime(2026, 10, 14, 16, 42, tzinfo=af.BJ)
+                with patch.object(instock_strategies, "refresh") as mock_instock, \
+                     patch.object(strong_scan, "refresh") as mock_strong:
+                    af.after_cycle(journal, state, cfg, lambda path: {"data": []}, after_1640, Calendar, account_db, "outside_session")
+                self.assertEqual(mock_instock.call_count, 1)
+                self.assertEqual(mock_strong.call_count, 0)
+
+                # Once checked_at is >= 16:40, subsequent calls should not re-fetch
+                state["instock_scan"]["checked_at"] = "2026-10-14T16:42:00+08:00"
+                after_1645 = datetime(2026, 10, 14, 16, 45, tzinfo=af.BJ)
+                with patch.object(instock_strategies, "refresh") as mock_instock2:
+                    af.after_cycle(journal, state, cfg, lambda path: {"data": []}, after_1645, Calendar, account_db, "outside_session")
+                self.assertEqual(mock_instock2.call_count, 0)
+            finally:
+                journal.close()
 
 
 if __name__ == "__main__":

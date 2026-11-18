@@ -101,6 +101,90 @@ class SignalEngineTests(unittest.TestCase):
                                       daily(), context())
         self.assertEqual(bonus["score"], min(100, base["score"] + 12))
 
+    def test_early_session_and_lunch_break_do_not_misreport_intraday_unavailable(self):
+        # 09:40 -> 1 completed 5m bar (09:35) is valid
+        now_early = datetime(2026, 10, 14, 9, 40, tzinfo=NOW.tzinfo)
+        early_bars = [bar(datetime(2026, 10, 14, 9, 35, tzinfo=NOW.tzinfo).isoformat(), 12.6)]
+        early_bars[0]["meta"]["fetched_at"] = now_early.isoformat()
+        im_early, err_early = signal_engine.intraday_metrics(early_bars, 12.6, now_early, "2026-10-14")
+        self.assertIsNone(err_early)
+        self.assertEqual(im_early["bars"], 1)
+
+        # 09:45 -> 2 completed 5m bars (09:35, 09:40) is valid
+        now_0945 = datetime(2026, 10, 14, 9, 45, tzinfo=NOW.tzinfo)
+        bars_0945 = [
+            bar(datetime(2026, 10, 14, 9, 35, tzinfo=NOW.tzinfo).isoformat(), 12.5),
+            bar(datetime(2026, 10, 14, 9, 40, tzinfo=NOW.tzinfo).isoformat(), 12.6),
+        ]
+        for b in bars_0945:
+            b["meta"]["fetched_at"] = now_0945.isoformat()
+        im_0945, err_0945 = signal_engine.intraday_metrics(bars_0945, 12.6, now_0945, "2026-10-14")
+        self.assertIsNone(err_0945)
+        self.assertEqual(im_0945["bars"], 2)
+
+        # 13:02 -> last bars at 11:15..11:30 across lunch break should not report unavailable
+        now_1302 = datetime(2026, 10, 14, 13, 2, tzinfo=NOW.tzinfo)
+        bars_lunch = [
+            bar(datetime(2026, 10, 14, 11, 15 + i * 5, tzinfo=NOW.tzinfo).isoformat(), 12.5 + i * 0.02)
+            for i in range(4)
+        ]
+        for b in bars_lunch:
+            b["meta"]["fetched_at"] = now_1302.isoformat()
+        im_lunch, err_lunch = signal_engine.intraday_metrics(bars_lunch, 12.6, now_1302, "2026-10-14")
+        self.assertIsNone(err_lunch)
+        self.assertEqual(im_lunch["bars"], 4)
+
+        # Genuinely stale bar (last bar 11:10 at 13:02 -> effective gap > 600s) still fails
+        base_stale = datetime(2026, 10, 14, 10, 55, tzinfo=NOW.tzinfo)
+        bars_stale = [
+            bar((base_stale + timedelta(minutes=5 * i)).isoformat(), 12.5)
+            for i in range(4)
+        ]
+        for b in bars_stale:
+            b["meta"]["fetched_at"] = now_1302.isoformat()
+        im_stale, err_stale = signal_engine.intraday_metrics(bars_stale, 12.5, now_1302, "2026-10-14")
+        self.assertIsNone(im_stale)
+        self.assertEqual(err_stale, "intraday bars unavailable")
+
+    def test_pullback_and_lurking_candidates_score_properly(self):
+        # Pullback daily series: earlier strong run then mild 3-day shrunk pullback holding above MA20/VWAP10
+        start = datetime(2026, 9, 19)
+        pb_daily = []
+        closes = [10.0 + i * 0.12 for i in range(21)] + [12.30, 12.15, 12.05, 12.10]
+        vols = [2000] * 21 + [1100, 1000, 950, 980]
+        for i, (c, v) in enumerate(zip(closes, vols)):
+            day = (start + timedelta(days=i)).date().isoformat() + "T00:00:00+08:00"
+            pb_daily.append(bar(day, c, volume=v))
+        pb_minute = [
+            bar((datetime(2026, 10, 14, 9, 35, tzinfo=NOW.tzinfo) + timedelta(minutes=5 * i)).isoformat(),
+                12.08 + i * 0.01, volume=1000 + i * 50)
+            for i in range(10)
+        ]
+        pb_quote = quote(price=12.18, change=(12.18 / 12.10 - 1) * 100)
+        pb_quote["previous_close"] = 12.10
+        ctx = {**context(), "theme": None}
+
+        instock_stock = {
+            "symbol": "600001.SH",
+            "name": "回踩样本",
+            "route": "instock_pullback",
+            "instock_playbook": "pullback",
+            "instock_pattern": "放量异动洗盘后回踩翻红",
+            "instock_labels": ["均线多头", "放量上涨"],
+            "instock_bonus": 8,
+            "instock_reclaimed": True,
+        }
+        plain_stock = {"symbol": "600001.SH", "name": "普通样本"}
+
+        res_pb = signal_engine.evaluate(instock_stock, pb_quote, pb_minute, pb_daily, ctx)
+        res_plain = signal_engine.evaluate(plain_stock, pb_quote, pb_minute, pb_daily, ctx)
+        self.assertEqual(res_pb["blockers"], [])
+        self.assertEqual(res_pb["route"], "instock_pullback")
+        self.assertEqual(res_pb["playbook"], "pullback")
+        self.assertGreaterEqual(res_pb["score"], 65)
+        self.assertGreater(res_pb["score"], res_plain["score"])
+        self.assertEqual(res_pb["strategy_bonus"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

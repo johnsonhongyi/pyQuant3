@@ -69,6 +69,11 @@ def stock_plan(stock, quote, minute, daily, cfg, now, previous_day, state):
             plan["layers"] = evaluation["layers"]
             plan["blockers"] = evaluation["blockers"]
             plan["notes"] = evaluation["notes"]
+            eval_metrics = evaluation.get("metrics") or {}
+            if eval_metrics.get("entry_low") is not None:
+                m["entry_low"] = eval_metrics["entry_low"]
+            if eval_metrics.get("entry_high") is not None:
+                m["entry_high"] = eval_metrics["entry_high"]
             threshold = regime.get("min_score") or execution.get("signal", {}).get("entry_threshold") or 0
             plan["threshold"] = threshold
             if evaluation["blockers"]:
@@ -233,7 +238,8 @@ def refresh_research(state, cfg, api, now, calendar, force=False, should_stop=No
     for dimension in ("industry", "theme"):
         try:
             payload = api("/api/v1/market/flows?dimension=%s&sort=net&limit=200" % dimension)
-            research[dimension] = rotation_snapshot(payload, prior.get(dimension, {}), now)
+            checked_now = clock() if clock else now
+            research[dimension] = rotation_snapshot(payload, prior.get(dimension, {}), checked_now)
         except (KeyError, ValueError, TypeError, OSError) as exc:
             research[dimension] = {"rows": [], "error": str(exc), "coverage": 0}
     overview = None
@@ -244,8 +250,20 @@ def refresh_research(state, cfg, api, now, calendar, force=False, should_stop=No
             "falling_nodes": t.get("falling_nodes"), "source": overview.get("meta", {}).get("source"),
             "snapshot_at": overview.get("meta", {}).get("fetched_at")} for t in overview["data"]]
         ladder = api("/api/v1/short-term/limit-up-ladder")["data"]
-        previous_day = calendar.prev_trading_day(now.date().isoformat(), market="CN")
-        pool = af.candidates(ladder, overview, now, previous_day, state.get("settings", {}))
+        checked_now = clock() if clock else now
+        previous_day = calendar.prev_trading_day(checked_now.date().isoformat(), market="CN")
+        pool = af.candidates(ladder, overview, checked_now, previous_day, state.get("settings", {}), strict_ladder=False)
+        try:
+            import instock_strategies
+            import strong_scan
+            if (state.get("instock_scan") or {}).get("trade_date") != checked_now.date().isoformat():
+                instock_strategies.refresh(state, checked_now, calendar, cfg)
+            instock_strategies.merge(pool, state, cfg)
+            strong_scan.merge(pool, state, cfg)
+        except Exception:
+            pass
+        pool.sort(key=lambda c: (-(c.get("scan_score") or 0), -(c.get("streak") or 0), c["symbol"]))
+        pool = pool[:25]
         research["pool_mode"] = "current"
     except (KeyError, ValueError, TypeError, OSError) as exc:
         # Preserve identities with their original evidence date; never admit them to execution.
@@ -277,8 +295,7 @@ def refresh_research(state, cfg, api, now, calendar, force=False, should_stop=No
     for stock in pool:
         if existing.get(stock["symbol"], {}).get("plan"):
             stock["plan"] = existing[stock["symbol"]]["plan"]
-    pool.sort(key=lambda c: existing.get(c["symbol"], {}).get("plan", {}).get("checked_at", ""))
-    for stock in pool:
+    for stock in sorted(pool, key=lambda c: existing.get(c["symbol"], {}).get("plan", {}).get("checked_at", "")):
         old = existing.get(stock["symbol"], {})
         for key in ("status", "reason", "price", "change_percent", "source", "trade_time", "plan"):
             if key in old:
