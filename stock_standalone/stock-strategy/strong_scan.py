@@ -63,15 +63,16 @@ def universe(state, ladder, overview):
                 theme_change=_num(theme.get("change_percent")), theme_rank=rank,
                 leader_rank=leader_rank, rising_nodes=theme.get("rising_nodes"),
                 falling_nodes=theme.get("falling_nodes"))
-    for row in ((state.get("instock_scan") or {}).get("rows") or [])[:20]:
-        add(row.get("symbol"), row.get("name"), "instock",
-            theme=row.get("theme"),
-            instock_playbook=row.get("playbook"),
-            instock_pattern=row.get("pattern"),
-            instock_score=_num(row.get("score")),
-            instock_bonus=row.get("strategy_bonus"),
-            instock_labels=row.get("strategy_labels"),
-            instock_reclaimed=row.get("reclaimed"))
+    if (state.get("settings") or {}).get("instock_multi", True) is not False:
+        for row in ((state.get("instock_scan") or {}).get("rows") or [])[:20]:
+            add(row.get("symbol"), row.get("name"), "instock",
+                theme=row.get("theme"),
+                instock_playbook=row.get("playbook"),
+                instock_pattern=row.get("pattern"),
+                instock_score=_num(row.get("score")),
+                instock_bonus=row.get("strategy_bonus"),
+                instock_labels=row.get("strategy_labels"),
+                instock_reclaimed=row.get("reclaimed"))
     return found
 
 

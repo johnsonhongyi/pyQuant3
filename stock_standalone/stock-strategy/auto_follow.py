@@ -578,11 +578,12 @@ def cycle(state, cfg, api, now, calendar, sentiment, external_kill, clock=None, 
         settings = state.get("settings", {})
         checked_now = clock() if clock else now
         pool = candidates(ladder, overview, checked_now, previous_day, settings, strict_ladder=False)
-        try:
-            instock_strategies.refresh(state, checked_now, calendar, cfg)
-            instock_strategies.merge(pool, state, cfg)
-        except (KeyError, ValueError, TypeError, OSError) as exc:
-            event(state, now, "STRONG_SCAN_ERROR", reason="instock_scan:%s" % str(exc)[:160])
+        if settings.get("instock_multi", True) is not False:
+            try:
+                instock_strategies.refresh(state, checked_now, calendar, cfg)
+                instock_strategies.merge(pool, state, cfg)
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                event(state, now, "STRONG_SCAN_ERROR", reason="instock_scan:%s" % str(exc)[:160])
         try:
             strong_scan.refresh(state, api, checked_now, cfg, ladder, overview)
             strong_scan.merge(pool, state, cfg)
