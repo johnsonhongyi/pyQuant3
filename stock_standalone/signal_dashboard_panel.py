@@ -1138,7 +1138,11 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self._vol_dialog = VolumeDetailsDialog(None)
         # [MOD] 不与信号面板绑定生命周期 (parent为None)，但保持代码点击联动
         self._vol_dialog.code_clicked.connect(self._on_vol_code_clicked)
-        self.setWindowFlags(Qt.WindowType.Window)
+        self.stays_on_top = self._load_stays_on_top()
+        flags = Qt.WindowType.Window
+        if self.stays_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
         
         # [PERF] 列宽持久化防抖 Timer：避免 sectionResized 每次触发磁盘 IO
         self._save_ui_timer = QTimer(self)
@@ -1354,8 +1358,14 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self._in_snap_action = False
 
         if hasattr(self, 'hover_timer') and self.hover_timer:
-            if not self.hover_timer.isActive():
+            if getattr(self, 'stays_on_top', False):
+                if self.hover_timer.isActive():
+                    self.hover_timer.stop()
+            elif not self.hover_timer.isActive():
                 self.hover_timer.start(100)
+
+        if getattr(self, 'stays_on_top', False) or bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
+            self._apply_stay_on_top(bool(getattr(self, 'stays_on_top', False)))
 
         if not getattr(self, '_columns_restored', False):
             self._columns_restored = True
@@ -1387,10 +1397,122 @@ class SignalDashboardPanel(QWidget, WindowMixin):
 
     def moveEvent(self, event):
         super().moveEvent(event)
+        if getattr(self, "stays_on_top", False):
+            if hasattr(self, "snap_timer") and self.snap_timer is not None:
+                try:
+                    self.snap_timer.stop()
+                except Exception:
+                    pass
+            self.anchor_edge = None
+            self.normal_geometry = None
+            return
         if not self.is_hidden_state and not getattr(self, "_in_snap_action", False):
             self._is_dragging = True
             self.anchor_edge = None
             self.snap_timer.start()
+
+    def _load_stays_on_top(self) -> bool:
+        """从 window_config.json 加载信号面板置顶状态"""
+        try:
+            if os.path.exists(WINDOW_CONFIG_FILE):
+                with _CONFIG_FILE_LOCK:
+                    with open(WINDOW_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                        data = json.load(f)
+                panel_cfg = data.get("signal_dashboard_panel", {})
+                if isinstance(panel_cfg, dict) and "stays_on_top" in panel_cfg:
+                    return bool(panel_cfg["stays_on_top"])
+        except Exception as e:
+            logger.error(f"[SignalDashboardPanel] Failed to load stays_on_top config: {e}")
+        return False
+
+    def _sync_on_top_checkbox_style(self):
+        if not hasattr(self, "chk_on_top") or self.chk_on_top is None:
+            return
+        if getattr(self, "stays_on_top", False):
+            self.chk_on_top.setStyleSheet(
+                "QCheckBox { color: #ffd700; font-weight: bold; font-size: 8.5pt; } "
+                "QCheckBox:hover { color: #fff; }"
+            )
+        else:
+            self.chk_on_top.setStyleSheet(
+                "QCheckBox { color: #aaa; font-weight: bold; font-size: 8.5pt; } "
+                "QCheckBox:hover { color: #fff; }"
+            )
+
+    def _apply_stay_on_top(self, on_top: bool):
+        is_top = bool(on_top)
+        setattr(self, "stays_on_top", is_top)
+        setattr(self, "_is_stay_on_top", is_top)
+        if self.isVisible():
+            try:
+                from ats.ui.styles import set_seamless_stay_on_top
+                if set_seamless_stay_on_top(self, is_top):
+                    return
+            except Exception:
+                pass
+        flags = self.windowFlags()
+        if is_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        else:
+            flags &= ~Qt.WindowType.WindowStaysOnTopHint
+        was_visible = self.isVisible()
+        self.setWindowFlags(flags)
+        if was_visible:
+            self.show()
+
+    def _toggle_stay_on_top(self):
+        """切换信号面板置顶状态（支持快捷键 T 与复选框同步）"""
+        if hasattr(self, "chk_on_top") and self.chk_on_top is not None:
+            self.chk_on_top.toggle()
+        else:
+            self._on_stays_on_top_toggled(not getattr(self, "stays_on_top", False))
+
+    def _on_stays_on_top_toggled(self, checked: bool = False):
+        self.stays_on_top = (
+            self.chk_on_top.isChecked()
+            if hasattr(self, "chk_on_top") and self.chk_on_top is not None
+            else bool(checked)
+        )
+        if self.stays_on_top:
+            if getattr(self, "is_hidden_state", False):
+                self.show_normal_position()
+            self.is_hidden_state = False
+            self.anchor_edge = None
+            self.normal_geometry = None
+            if hasattr(self, "snap_timer") and self.snap_timer is not None:
+                self.snap_timer.stop()
+            if hasattr(self, "hover_timer") and self.hover_timer is not None:
+                self.hover_timer.stop()
+            self.hover_ticks = 0
+            self.leave_ticks = 0
+            self.setWindowOpacity(1.0)
+        else:
+            if hasattr(self, "hover_timer") and self.hover_timer is not None and not self.hover_timer.isActive():
+                self.hover_timer.start(100)
+
+        self._sync_on_top_checkbox_style()
+        self._apply_stay_on_top(self.stays_on_top)
+        self._save_window_states()
+        if hasattr(self, "status_label") and self.status_label is not None:
+            self.status_label.setText(
+                "📌 信号面板已置顶 (按 T 取消)" if self.stays_on_top else "📌 信号面板已取消置顶 (按 T 置顶)"
+            )
+        logger.info(f"📌 [SignalDashboardPanel stays-on-top] Changed to: {self.stays_on_top}")
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        modifiers = event.modifiers()
+        if key == Qt.Key.Key_T and not (modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
+            try:
+                from ats.ui.styles import is_editing_text
+                editing = is_editing_text(self)
+            except Exception:
+                editing = bool(hasattr(self, "search_input") and self.search_input.hasFocus())
+            if not editing:
+                self._toggle_stay_on_top()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def _save_window_states(self, is_open=None) -> None:
         try:
@@ -1423,7 +1545,8 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                     "height": height,
                     "anchor_edge": self.anchor_edge,
                     "is_hidden_state": self.is_hidden_state,
-                    "is_open": is_open
+                    "is_open": is_open,
+                    "stays_on_top": bool(getattr(self, "stays_on_top", False)),
                 }
                 
                 tmp = config_file + f".tmp_sig_states_{id(self)}"
@@ -1482,7 +1605,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.anim_group.start()
 
     def _detect_and_snap(self):
-        if self.is_hidden_state:
+        if getattr(self, "stays_on_top", False) or self.is_hidden_state:
             return
             
         from PyQt6.QtWidgets import QApplication
@@ -1527,6 +1650,8 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             self.normal_geometry = None
 
     def hide_to_edge(self):
+        if getattr(self, "stays_on_top", False):
+            return
         if not self.anchor_edge or self.is_hidden_state or not self.normal_geometry:
             return
             
@@ -1597,7 +1722,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.activateWindow()
 
     def _check_hover(self):
-        if not self.isVisible():
+        if not self.isVisible() or getattr(self, "stays_on_top", False):
             return
             
         from PyQt6.QtWidgets import QApplication
@@ -1857,9 +1982,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         # 恢复配置后触发一次全表刷新
         self._refresh_all_tables()
 
-        # 恢复磁吸与位置状态
+        # 恢复磁吸与位置状态（置顶与磁吸严格互斥）
         try:
-            if pos:
+            if pos and not getattr(self, "stays_on_top", False):
                 self.anchor_edge = pos.get("anchor_edge")
                 should_hide = pos.get("is_hidden_state", False)
                 self.is_hidden_state = False
@@ -1873,6 +1998,10 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                     )
                 if should_hide and self.anchor_edge and self.normal_geometry:
                     QTimer.singleShot(200, self.hide_to_edge)
+            elif getattr(self, "stays_on_top", False):
+                self.anchor_edge = None
+                self.is_hidden_state = False
+                self.normal_geometry = None
         except Exception as snap_err:
             logger.error(f"[SignalDashboardPanel] Failed to restore snap state: {snap_err}")
 
@@ -2205,14 +2334,27 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.fold_check.setToolTip("列表和信号分类卡片按日期＋个股去重；取消勾选显示全部触发记录。跨日同股按股次统计，次数仍为原累计值。")
         self.fold_check.stateChanged.connect(self._on_fold_check_changed)
         
+        # [NEW] 置顶开关复选框 (快捷键: T)
+        self.chk_on_top = QCheckBox("置顶(T)")
+        self.chk_on_top.setToolTip("开启/关闭窗口置顶 (快捷键: T)")
+        self.chk_on_top.setChecked(bool(getattr(self, "stays_on_top", False)))
+        self._sync_on_top_checkbox_style()
+        self.chk_on_top.toggled.connect(self._on_stays_on_top_toggled)
+
         corner_lay.addWidget(self.date_filter)
         corner_lay.addWidget(self.all_details_btn)
         corner_lay.addWidget(self.type_filter)
         corner_lay.addWidget(self.search_input)
         corner_lay.addWidget(self.btn_dna_audit_signal)
         corner_lay.addWidget(self.fold_check)
+        corner_lay.addWidget(self.chk_on_top)
         corner_lay.addWidget(self.manual_run_btn)
         corner_lay.addWidget(self.reset_btn)
+        try:
+            from ats.ui.styles import bind_top_shortcut
+            bind_top_shortcut(self)
+        except Exception:
+            pass
         self.tabs.setCornerWidget(corner_widget, Qt.Corner.TopRightCorner)
         self.tables: Dict[str, QTableWidget] = {}
 
