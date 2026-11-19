@@ -53,10 +53,40 @@ from PyQt6.QtGui import QColor, QFont, QBrush, QIcon, QPainter, QPen, QPainterPa
 
 from sys_utils import resolve_stock_name, get_cached_stock_name
 from ats.intraday_strategy_engine import IntradayStrategyEngine
-from ats.tdx_realtime_fetcher import TDXRealtimeFetcher, TDXGlobalCachePool, normalize_tdx_target
+from ats.tdx_realtime_fetcher import (
+    TDXRealtimeFetcher,
+    TDXGlobalCachePool,
+    normalize_tdx_target,
+    slice_intraday_horizon,
+)
 from ats.ui.styles import apply_dark_theme, DARK_THEME_QSS, bind_top_shortcut, set_seamless_stay_on_top
 from signal_types import SignalPoint, SignalType, SignalSource
 from ats.ui.ats_window_manager import get_ordered_screens
+
+
+def _slice_cached_preview_frame(code: str, frame: pd.DataFrame, mode: str) -> Optional[Tuple[pd.DataFrame, float, float, float, float, float]]:
+    """从常驻多日缓存安全切出指定分时周期的预览帧与最新交易日开/高/低/现/均价。"""
+    if frame is None or frame.empty or "date" not in frame:
+        return None
+    dates = frame["date"].astype(str)
+    if mode == "1m":
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        visible = frame[dates == today_str].copy()
+        if visible.empty and not TDXGlobalCachePool.has_continuous_session(today_str):
+            latest_day = str(dates.iloc[-1])
+            visible = frame[dates == latest_day].copy()
+    else:
+        days = {"3d": 3, "5d": 5, "10d": 10}.get(mode, 10)
+        visible = slice_intraday_horizon(frame, days, is_index=normalize_tdx_target(code)[0])
+    if visible is None or visible.empty:
+        return None
+    latest_rows = visible[visible["date"].astype(str) == str(visible["date"].iloc[-1])]
+    op = float(latest_rows["open"].iloc[0]) if "open" in latest_rows.columns else float(visible.iloc[0].get("open", 0.0))
+    p = float(visible["close"].iloc[-1]) if "close" in visible.columns else op
+    vw = float(visible.iloc[-1].get("vwap", p))
+    hi = float(latest_rows["high"].max()) if "high" in latest_rows.columns else p
+    lo = float(latest_rows["low"].min()) if "low" in latest_rows.columns else p
+    return visible, op, p, vw, hi, lo
 
 
 def _frame_content_revision(frame: pd.DataFrame):
@@ -6344,10 +6374,17 @@ class SBCGlobalDispatcher(QObject):
                     if stop_event.is_set():
                         break
                     with self._lock:
-                        if not any(c == code for _, c, _ in self._subscribers.values()):
+                        cur_subs = [
+                            (c, m, self._subscriber_sources.get(k, "tdd"))
+                            for k, (_, c, m) in self._subscribers.items()
+                            if c == code
+                        ]
+                        if not cur_subs:
                             continue
+                        modes = {m for _, m, _ in cur_subs}
+                        kline_reqs = {(m, ks) for _, m, ks in cur_subs if m not in {"1m", "3d", "5d", "10d"}}
+                    batch[code]["modes"] = modes
                     code_start = time.perf_counter() if perf_on else 0.0
-                    modes = modes_by_code[code]
                     if modes.intersection({"1m", "3d", "5d", "10d"}):
                         try:
                             days = 10 if "1m" in modes or "10d" in modes else (5 if "5d" in modes else 3)
@@ -6360,7 +6397,7 @@ class SBCGlobalDispatcher(QObject):
                                 batch[code]["intraday"] = fetcher.fetch_intraday_bars(code)
                             except Exception:
                                 batch[code]["intraday"] = pd.DataFrame()
-                    for mode, k_src in kline_reqs_by_code.get(code, set()):
+                    for mode, k_src in kline_reqs:
                         try:
                             batch[code].setdefault("kline", {})[(mode, k_src)] = fetcher.fetch_kline_bars(
                                 code, category=mode, count=150, source=k_src, snapshot=batch[code]["snapshot"]
@@ -7038,25 +7075,16 @@ class SBCIntradayChartDialog(QWidget):
             if frame is None or frame.empty or "date" not in frame:
                 return
             history_frame = frame
-            dates = frame["date"].astype(str)
-            if mode == "1m":
-                frame = frame[dates == datetime.now().strftime("%Y-%m-%d")].copy()
-            else:
-                frame = frame[dates.isin(sorted(dates.unique())[-days:])].copy()
-                if "bar_amt" in frame and "bar_vol" in frame:
-                    amounts = frame["close"] * frame["bar_vol"] if normalize_tdx_target(self.code)[0] else frame["bar_amt"]
-                    frame["vwap"] = (amounts.cumsum() / frame["bar_vol"].cumsum().replace(0, np.nan)).fillna(0)
-            if frame.empty:
+            sliced = _slice_cached_preview_frame(self.code, frame, mode)
+            if sliced is None:
                 return
-            today = frame[frame["date"].astype(str) == str(frame["date"].iloc[-1])]
-            op = float(today["open"].iloc[0])
-            p = float(frame["close"].iloc[-1])
+            frame, op, p, vw, hi, lo = sliced
             self._apply_chart_payload({
                 "code": self.code, "mode": mode, "is_preview": True, "df_target": frame,
                 "is_cached_preview": True,
                 "amplitude_history_df": history_frame if mode == "1m" else None,
-                "op": op, "p": p, "vw": float(frame.iloc[-1].get("vwap", p)),
-                "hi": float(today["high"].max()), "lo": float(today["low"].min()),
+                "op": op, "p": p, "vw": vw,
+                "hi": hi, "lo": lo,
                 "sigs": [], "data_fp": ("cached_preview", self.code, mode, _frame_content_revision(frame)),
             })
         except Exception as exc:
@@ -7193,6 +7221,9 @@ class SBCIntradayChartDialog(QWidget):
                         self.tb_scroll.ensure_button_visible(btn)
 
         if reload:
+            self._last_rendered_fp = None
+            if mode_clean in ("1m", "3d", "5d", "10d") and TDXGlobalCachePool._instance is not None:
+                self._render_skeleton_or_cached_frame()
             self.reload_chart()
             self._save_sbc_geometry()
 
@@ -9586,17 +9617,16 @@ class SBCIntradayChartDialog(QWidget):
         # Resident history is delivered before quote/finance requests can delay the first frame.
         if on_preview and preloaded is None and mode in ("1m", "3d", "5d", "10d"):
             pool = getattr(fetcher, "cache_pool", None)
+            req_days = {"1m": 1, "3d": 3, "5d": 5, "10d": 10}[mode]
             cached = pool.peek_multi_day_df(code, 10) if pool is not None else None
-            if isinstance(cached, pd.DataFrame) and not cached.empty and "date" in cached:
-                dates = sorted(cached["date"].astype(str).unique())
-                count = {"1m": 1, "3d": 3, "5d": 5, "10d": 10}[mode]
-                visible = cached[cached["date"].astype(str).isin(dates[-count:])].copy()
-                first, last = visible.iloc[0], visible.iloc[-1]
+            if (cached is None or cached.empty) and pool is not None and req_days < 10:
+                cached = pool.peek_multi_day_df(code, req_days)
+            sliced = _slice_cached_preview_frame(code, cached, mode) if isinstance(cached, pd.DataFrame) else None
+            if sliced is not None:
+                visible, p_op, p_close, p_vw, p_hi, p_lo = sliced
                 on_preview(dict(code=code, mode=mode, is_preview=True, is_cached_preview=True,
                     df_target=visible, amplitude_history_df=cached, sigs=[],
-                    op=float(first.get("open", 0.0)), p=float(last.get("close", 0.0)),
-                    vw=float(last.get("vwap", 0.0)), hi=float(visible["high"].max()),
-                    lo=float(visible["low"].min()),
+                    op=p_op, p=p_close, vw=p_vw, hi=p_hi, lo=p_lo,
                     data_fp=(code, mode, "resident", _frame_content_revision(visible))))
             if is_cancelled_func and is_cancelled_func():
                 return {"is_cancelled": True}
@@ -9664,7 +9694,11 @@ class SBCIntradayChartDialog(QWidget):
 
             if not df_multi.empty:
                 if op <= 1.0:
-                    op = float(df_multi.iloc[0].get("open", p))
+                    if "date" in df_multi.columns:
+                        latest_rows = df_multi[df_multi["date"].astype(str) == str(df_multi["date"].iloc[-1])]
+                        op = float(latest_rows.iloc[0].get("open", p)) if not latest_rows.empty else float(df_multi.iloc[0].get("open", p))
+                    else:
+                        op = float(df_multi.iloc[0].get("open", p))
                 if p <= 1.0:
                     p = float(df_multi.iloc[-1].get("close", op))
                 if vw <= 1.0:
@@ -9829,6 +9863,8 @@ class SBCIntradayChartDialog(QWidget):
             channel_info = self._fetch_channel_info_static(fetcher, code)
             if self.engine is not None:
                 self.engine.invalidate_listing_metadata(code)
+        if is_cancelled_func and is_cancelled_func():
+            return {"is_cancelled": True}
         if mode == "1m" and n_bars and self.engine is not None and op > 1.0 and not custom_signals and not snap.get("price_is_indicative"):
             self.engine.hydrate_from_intraday_df(code, df_target, open_price=op)
             eval_res = self.engine.evaluate_seven_nodes(
@@ -10019,6 +10055,21 @@ class SBCIntradayChartDialog(QWidget):
                     and getattr(canvas, "_last_period_mode", None) == mode):
                 self.lbl_info.setText("暂未取得新的完整分时，保留已有历史，后台继续回补")
                 return
+        if (df_target is not None and not df_target.empty and canvas is not None
+                and not cache_refresh_pending
+                and mode in ("1m", "3d", "5d", "10d")
+                and "date" in df_target.columns
+                and TDXGlobalCachePool.has_continuous_session()):
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            if today_str not in set(df_target["date"].astype(str)):
+                previous = getattr(canvas, "df_intraday", None)
+                if (previous is not None and not previous.empty
+                        and getattr(canvas, "_last_code", None) == self.code
+                        and getattr(canvas, "_last_period_mode", None) == mode
+                        and "date" in previous.columns
+                        and today_str in set(previous["date"].astype(str))):
+                    self.lbl_info.setText("暂未取得今日最新分时，保留当前实盘行情等待重试")
+                    return
         if hasattr(self, 'canvas') and self.canvas:
             self.canvas.auction_samples = payload.get("auction_samples", [])
             self.canvas._amplitude_history_df = payload.get("amplitude_history_df")
@@ -10473,13 +10524,19 @@ class SBCIntradayChartDialog(QWidget):
 
         mode = getattr(self, '_current_period_mode', '1m')
         if not force_sync and getattr(self, 'async_load_enabled', True) and self._load_inflight:
-            self._load_epoch += 1
+            inflight = getattr(self, "_inflight_request", None)
+            same_target = (inflight is not None and inflight[0] == self.code and inflight[1] == mode)
+            # 后台定时分发到达且目标标的与周期未变时，不打断正在完成的同目标拉取，
+            # 等当前结果交付后再按 _pending_load 决定是否续刷。
+            if not (is_timer_tick and same_target):
+                self._load_epoch += 1
             self._pending_load = (is_timer_tick, preloaded)
             return
         self._load_epoch += 1
         cur_epoch = self._load_epoch
         cur_code = self.code
         cur_kline_source = getattr(self, "kline_source", "tdd")
+        self._inflight_request = (cur_code, mode, is_timer_tick)
 
         # 同步模式分支 (兼容单测与离线强制执行)
         if force_sync or not getattr(self, 'async_load_enabled', True):
@@ -10572,24 +10629,25 @@ class SBCIntradayChartDialog(QWidget):
                 self._apply_chart_payload(payload, is_timer_tick=payload.get("is_timer_tick", False))
             return
         self._load_inflight = False
+        self._inflight_request = None
         pending = self._pending_load
         self._pending_load = None
+        valid_for_current = (
+            not getattr(self, "_is_closing", False)
+            and isinstance(payload, dict)
+            and not payload.get("is_cancelled")
+            and epoch == getattr(self, '_load_epoch', 0)
+            and code == self.code
+            and mode == getattr(self, '_current_period_mode', '1m')
+        )
+        if valid_for_current:
+            is_timer_tick = payload.get("is_timer_tick", False)
+            render_start = time.perf_counter() if os.environ.get("SBC_PERF") == "1" else 0.0
+            self._apply_chart_payload(payload, is_timer_tick=is_timer_tick)
+            if render_start:
+                print(f"[SBC PERF] {code} Qt render: {(time.perf_counter() - render_start) * 1000:.0f} ms", flush=True)
         if pending is not None and not getattr(self, "_is_closing", False):
             self.reload_chart(is_timer_tick=pending[0], preloaded=pending[1])
-            return
-        if getattr(self, "_is_closing", False) or not isinstance(payload, dict) or payload.get("is_cancelled"):
-            return
-        if epoch != getattr(self, '_load_epoch', 0):
-            return
-        if code != self.code:
-            return
-        if mode != getattr(self, '_current_period_mode', '1m'):
-            return
-        is_timer_tick = payload.get("is_timer_tick", False)
-        render_start = time.perf_counter() if os.environ.get("SBC_PERF") == "1" else 0.0
-        self._apply_chart_payload(payload, is_timer_tick=is_timer_tick)
-        if render_start:
-            print(f"[SBC PERF] {code} Qt render: {(time.perf_counter() - render_start) * 1000:.0f} ms", flush=True)
 
     def _sync_daily_channel_to_canvas(self):
         """【⚡ 通道对齐】为分时图同步对齐日线/K线通道支撑、反转与关键阶梯位"""

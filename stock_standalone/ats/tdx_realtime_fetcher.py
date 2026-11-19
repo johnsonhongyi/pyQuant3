@@ -1956,20 +1956,32 @@ class TDXGlobalCachePool:
         """Read resident data without waiting for background cache loads or flushes."""
         clean, days = str(code).zfill(6), int(days)
         today = datetime.now().strftime("%Y-%m-%d")
-        if not self._mutex.acquire(blocking=False):
+        if not self._mutex.acquire(timeout=0.05):
             return None
         records = None
+        is_continuous = self.has_continuous_session(today)
         try:
-            candidates = []
+            today_candidates = []
+            fallback_candidates = []
             for (symbol, horizon), (frame, stamp, date) in self._multi_day_df_cache.items():
                 if symbol == clean and horizon >= days and frame is not None and not frame.empty:
                     if date == today and time.time() - stamp <= max_age:
-                        candidates.append(frame)
+                        has_today = ("date" in frame.columns and today in frame["date"].astype(str).values)
+                        if is_continuous and has_today:
+                            today_candidates.append(frame)
+                        elif not is_continuous or not has_today:
+                            fallback_candidates.append(frame)
             for (symbol, horizon), entry in getattr(self, "_incremental_intraday_pool", {}).items():
                 if symbol == clean and horizon >= days:
                     frame = entry.get("df")
                     if isinstance(frame, pd.DataFrame) and not frame.empty:
-                        candidates.append(frame)
+                        entry_date = str(entry.get("date") or "")
+                        has_today = ("date" in frame.columns and today in frame["date"].astype(str).values)
+                        if is_continuous and entry_date == today and has_today:
+                            today_candidates.append(frame)
+                        elif entry_date == today or not is_continuous:
+                            fallback_candidates.append(frame)
+            candidates = today_candidates or fallback_candidates
             if not candidates:
                 entry = getattr(self, "_history_static_bars", {}).get(clean)
                 if entry and entry.get("records") and entry.get("days", 0) >= days:
@@ -2080,6 +2092,10 @@ class TDXGlobalCachePool:
         key = (c_clean, int(days))
         with self._mutex:
             if df is not None and not df.empty:
+                if (self.has_continuous_session(self._current_date_str)
+                        and "date" in df.columns
+                        and self._current_date_str not in df["date"].astype(str).values):
+                    return
                 incremental = self._incremental_intraday_pool.get(key, {}).get("df")
                 resident = (incremental if isinstance(incremental, pd.DataFrame)
                             and incremental.equals(df) else df.copy())
@@ -4421,6 +4437,19 @@ class TDXRealtimeFetcher:
             )
 
             def _static_history_frame() -> pd.DataFrame:
+                if can_rollover:
+                    for lookup_days in (days, 10) if days < 10 else (days,):
+                        stale_inc = self.cache_pool.get_incremental_intraday(
+                            c_clean, lookup_days, ttl=3600.0,
+                            requested_days=requested_days if lookup_days == days else lookup_days,
+                        )
+                        if stale_inc is not None:
+                            df_live, _ = stale_inc
+                            if (df_live is not None and not df_live.empty
+                                    and "date" in df_live.columns
+                                    and today_date_str in df_live["date"].astype(str).values):
+                                return (slice_intraday_horizon(df_live, days, is_idx)
+                                        if lookup_days != days else df_live)
                 if not has_valid_hist:
                     return pd.DataFrame()
                 records = hist_entry.get("records", [])
