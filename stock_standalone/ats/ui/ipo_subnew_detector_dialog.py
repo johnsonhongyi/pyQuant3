@@ -572,6 +572,7 @@ class IPOSubnewDetectorDialog(QMainWindow):
         self._is_table_updating = False
         self._pending_linkage_row = -1
         self._pending_linkage_code = ""
+        self._pending_linkage_force = False
         self._last_linkage_code = ""
         self._current_sort_col = -1
         self._current_sort_order = Qt.SortOrder.DescendingOrder
@@ -837,6 +838,7 @@ class IPOSubnewDetectorDialog(QMainWindow):
         # 联动防抖机制 (20ms 防抖，支持鼠标单击行与键盘连续翻页)
         self._pending_linkage_row = -1
         self._pending_linkage_code = ""
+        self._pending_linkage_force = False
         self._last_linkage_code = ""
         self._linkage_timer = QTimer(self)
         self._linkage_timer.setSingleShot(True)
@@ -1437,14 +1439,14 @@ class IPOSubnewDetectorDialog(QMainWindow):
             return
         # 1. 定位表格并滚动居中高亮
         self.locate_stock_in_table(clean_code, auto_popup=False)
-        # 2. 联动通达信/同花顺
-        try:
-            from linkage_service import get_link_manager
-            lm = get_link_manager()
-            if lm:
-                lm.push(clean_code, flags={"tdx": True, "ths": True, "dfcf": False}, auto=False)
-        except Exception:
-            pass
+        # 2. 按 ATS 多端联动开关联动外部终端 (TDX / THS / VIS)
+        flags = self._broadcast_link_external(clean_code)
+        from ats.ui.styles import format_ats_linkage_targets
+        targets = format_ats_linkage_targets(flags)
+        if targets == "未开启":
+            self.lbl_status.setText(f"🔗 联动已跳过 (ATS 未勾选 TDX/THS/VIS): {clean_code}")
+        else:
+            self.lbl_status.setText(f"🔗 已联动 [{targets}]: {clean_code}")
 
     def _on_toggle_voice_alert(self):
         """开启/关闭检测中心语音与 Toast 提示"""
@@ -2573,26 +2575,29 @@ class IPOSubnewDetectorDialog(QMainWindow):
             if it:
                 self._open_sbc_for_code(it.text().strip())
 
-    def _broadcast_link_external(self, code: str):
-        """联动外部通达信/同花顺终端"""
+    def _broadcast_link_external(self, code: str) -> dict:
+        """按 ATS 全局 TDX/THS/VIS 联动选项联动外部行情终端"""
         try:
-            from linkage_service import get_link_manager
-            lm = get_link_manager()
-            if lm:
-                clean_c = "".join(c for c in str(code) if c.isdigit()).zfill(6)
-                lm.push(clean_c, flags={'tdx': True, 'ths': True, 'dfcf': False}, auto=False)
+            from ats.ui.styles import dispatch_ats_external_linkage
+            return dispatch_ats_external_linkage(code, widget=self)
         except Exception as e:
             logger.debug(f"[IPODetector] 外部联动异常: {e}")
+            return {"tdx": False, "ths": False, "vis": False}
 
     def _on_shortcut_f_linkage(self):
-        """按 F 键联动外部行情软件 (通达信等)"""
+        """按 F 键联动外部行情软件 (跟随 ATS TDX/THS/VIS 选项)"""
         row = self.table.currentRow()
         if row >= 0:
             it = self.table.item(row, 0)
             if it:
                 code = it.text().strip()
-                self._broadcast_link_external(code)
-                self.lbl_status.setText(f"🔗 已联动外部通达信/同花顺: {code}")
+                flags = self._broadcast_link_external(code)
+                from ats.ui.styles import format_ats_linkage_targets
+                targets = format_ats_linkage_targets(flags)
+                if targets == "未开启":
+                    self.lbl_status.setText(f"🔗 联动已跳过 (ATS 未勾选 TDX/THS/VIS): {code}")
+                else:
+                    self.lbl_status.setText(f"🔗 已联动 [{targets}]: {code}")
 
     def _on_shortcut_q_rearrange(self):
         """按 Q 键重排桌面所有 SBC 窗口"""
@@ -2721,6 +2726,7 @@ class IPOSubnewDetectorDialog(QMainWindow):
 
         self._pending_linkage_row = row
         self._pending_linkage_code = clean_code
+        self._pending_linkage_force = bool(force)
         self._linkage_timer.start(20)
 
     def _fire_linkage_debounced(self):
@@ -2729,9 +2735,11 @@ class IPOSubnewDetectorDialog(QMainWindow):
             return
         code = getattr(self, "_pending_linkage_code", "")
         row = getattr(self, "_pending_linkage_row", -1)
+        force = getattr(self, "_pending_linkage_force", False)
+        self._pending_linkage_force = False
         if not code or row < 0 or row >= self.table.rowCount():
             return
-        if code == self._last_linkage_code:
+        if not force and code == self._last_linkage_code:
             return
 
         self._last_linkage_code = code
@@ -2739,9 +2747,14 @@ class IPOSubnewDetectorDialog(QMainWindow):
         it_name = self.table.item(row, 1)
         name = it_name.text().strip() if it_name else ""
 
-        # 联动外部通达信/同花顺终端 (严格对齐 ATS: 仅切图，绝不触发异动管道或弹窗)
-        self._broadcast_link_external(code)
-        self.lbl_status.setText(f"🔗 已联动通达信/同花顺: {code} ({name})")
+        # 联动外部终端 (跟随 ATS TDX/THS/VIS 选项，严格对齐 ATS: 仅切图，绝不触发异动管道或弹窗)
+        flags = self._broadcast_link_external(code)
+        from ats.ui.styles import format_ats_linkage_targets
+        targets = format_ats_linkage_targets(flags)
+        if targets == "未开启":
+            self.lbl_status.setText(f"🔗 联动已跳过 (ATS 未勾选 TDX/THS/VIS): {code} ({name})")
+        else:
+            self.lbl_status.setText(f"🔗 已联动 [{targets}]: {code} ({name})")
 
     def _show_context_menu(self, pos):
         """右键弹出 ATS 核心基础功能菜单"""
@@ -2838,11 +2851,16 @@ class IPOSubnewDetectorDialog(QMainWindow):
             act_tile_sel.triggered.connect(self._on_tile_sbc_clicked)
             menu.addAction(act_tile_sel)
 
-        # 4. 🎯 联动外部通达信/同花顺
+        # 4. 🎯 联动外部通达信/同花顺/可视化
         act_link = QAction(f"🎯 联动外部通达信/同花顺 ({code_clean})", self)
         def _link_external():
-            self._broadcast_link_external(code_clean)
-            self.lbl_status.setText(f"🎯 已联动通达信: {code_clean}")
+            flags = self._broadcast_link_external(code_clean)
+            from ats.ui.styles import format_ats_linkage_targets
+            targets = format_ats_linkage_targets(flags)
+            if targets == "未开启":
+                self.lbl_status.setText(f"🔗 联动已跳过 (ATS 未勾选 TDX/THS/VIS): {code_clean}")
+            else:
+                self.lbl_status.setText(f"🎯 已联动 [{targets}]: {code_clean}")
         act_link.triggered.connect(_link_external)
         menu.addAction(act_link)
 

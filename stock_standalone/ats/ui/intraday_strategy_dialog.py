@@ -6018,7 +6018,12 @@ class SBCWindowMemoryManager:
         if not c_clean or c_clean == "000000":
             return
         self._dialogs[c_clean] = dlg
-        geo = getattr(dlg, "normal_geometry", None) if (getattr(dlg, "is_hidden_state", False) and getattr(dlg, "normal_geometry", None)) else (getattr(dlg, "normal_geometry", None) or dlg.geometry())
+        geo = (
+            getattr(dlg, "_zoom2x_restore_geometry", None)
+            or (getattr(dlg, "normal_geometry", None) if getattr(dlg, "is_hidden_state", False) else None)
+            or getattr(dlg, "normal_geometry", None)
+            or dlg.geometry()
+        )
         period = period_mode or getattr(dlg, "_current_period_mode", "10d" if os.environ.get("SBC_IS_HOLDINGS_LAUNCHER") == "1" else "1m")
         entry = dict(geo_dict) if isinstance(geo_dict, dict) else {}
         entry["code"] = c_clean
@@ -8108,42 +8113,29 @@ class SBCIntradayChartDialog(QWidget):
         self._last_linkage_trigger_time = now
 
         # 1. 优先调用 ATS 进程内主工作台的 link_stock (若存在)
+        linked_via_main_win = False
         try:
             main_win = getattr(self, "main_workbench", None)
             if main_win and hasattr(main_win, "link_stock") and callable(getattr(main_win, "link_stock")):
                 main_win.link_stock(code, name)
+                linked_via_main_win = True
             else:
                 from PyQt6.QtWidgets import QApplication
                 for w in QApplication.topLevelWidgets():
                     if hasattr(w, "link_stock") and callable(getattr(w, "link_stock")):
                         w.link_stock(code, name)
+                        linked_via_main_win = True
                         break
         except Exception as e_app:
             logger.debug(f"[SBC Linkage] 进程内 link_stock 异常: {e_app}")
 
-        # 2. 物理直连通达信 (TDX) / 同花顺 (THS) (LinkManager 独立多进程队列)
-        # 无论在 ATS 内部还是在独立 SBC / 持仓盯盘子进程中，都能直接触发外部物理软件跳转
-        try:
-            from linkage_service import get_link_manager
-            get_link_manager().push(code, flags={'tdx': True, 'ths': True, 'dfcf': False}, auto=False)
-        except Exception as e_tdx:
-            logger.debug(f"[SBC Linkage] 通达信物理推送异常: {e_tdx}")
-
-        # 3. 异步向 26668 端口发送切换个股 socket 指令 (VIS 独立行情可视化器)
-        try:
-            import socket
-            import threading
-            def _send_vis(c):
-                try:
-                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                        s.settimeout(0.1)
-                        s.connect(('127.0.0.1', 26668))
-                        s.sendall(f"CODE|{c}".encode("utf-8"))
-                except Exception:
-                    pass
-            threading.Thread(target=_send_vis, args=(code,), daemon=True).start()
-        except Exception as e_vis:
-            logger.debug(f"[SBC Linkage] VIS 联动异常: {e_vis}")
+        # 2. 独立子进程或无主工作台时，按 ATS 全局 TDX/THS/VIS 选项直连外部终端
+        if not linked_via_main_win:
+            try:
+                from ats.ui.styles import dispatch_ats_external_linkage
+                dispatch_ats_external_linkage(code, widget=self)
+            except Exception as e_tdx:
+                logger.debug(f"[SBC Linkage] 外部联动派发异常: {e_tdx}")
 
         # 4. 界面即时视觉反馈 (底部状态栏提示 + 按钮高亮动画)
         if hasattr(self, 'lbl_info') and self.lbl_info:
@@ -12222,7 +12214,11 @@ def save_all_open_sbc_windows():
             if isinstance(w, SBCIntradayChartDialog) and not isdeleted(w) and w.isVisible():
                 if getattr(w, '_is_closing', False):
                     continue
-                geo = w.normal_geometry if (getattr(w, 'is_hidden_state', False) and getattr(w, 'normal_geometry', None)) else w.geometry()
+                geo = (
+                    getattr(w, '_zoom2x_restore_geometry', None)
+                    or (w.normal_geometry if (getattr(w, 'is_hidden_state', False) and getattr(w, 'normal_geometry', None)) else None)
+                    or w.geometry()
+                )
                 c = getattr(w, 'code', None)
                 cur_period = getattr(w, '_current_period_mode', '1m')
                 if c:
@@ -12563,6 +12559,18 @@ class _SBCWindowProxy:
                 pass
         return QRect(100, 100, 800, 500)
 
+    def get_spatial_geometry(self) -> QRect:
+        """获取用于屏幕归属与空间排序的基准几何：若处于 X 2倍临时放大态，保持放大前的原有网格位置。"""
+        if self.dlg:
+            restore_geo = getattr(self.dlg, "_zoom2x_restore_geometry", None)
+            if isinstance(restore_geo, QRect) and restore_geo.isValid():
+                return QRect(restore_geo)
+            if getattr(self.dlg, "is_hidden_state", False):
+                norm_geo = getattr(self.dlg, "normal_geometry", None)
+                if isinstance(norm_geo, QRect) and norm_geo.isValid():
+                    return QRect(norm_geo)
+        return self.get_geometry()
+
     def get_preferred_size(self, screen_geo: QRect) -> Tuple[int, int]:
         if self.dlg:
             unmax = getattr(self.dlg, "_unmaximized_size", None)
@@ -12592,6 +12600,10 @@ class _SBCWindowProxy:
                 self.dlg.is_hidden_state = False
                 self.dlg._is_dragging = False
                 self.dlg._is_user_dragging = False
+                if getattr(self.dlg, "_zoom2x_restore_geometry", None) is not None:
+                    self.dlg._zoom2x_restore_geometry = None
+                    if hasattr(self.dlg, "_update_zoom_2x_btn_style"):
+                        self.dlg._update_zoom_2x_btn_style()
                 self.dlg.setWindowOpacity(1.0)
                 self.dlg.move(pos_x, pos_y)
                 # 🚀 性能优化：重排平铺时由外层统一落盘，严禁在循环内对每个窗口重复写盘与频繁激活
@@ -12689,11 +12701,59 @@ def rearrange_all_sbc_windows(parent_win=None, balance_across_screens: bool = Fa
         ordered_screens = QApplication.screens() or []
     primary_screen = QApplication.primaryScreen() or (ordered_screens[0] if ordered_screens else None)
 
-    # 4.1 初步按窗口当前位置分组
+    def _resolve_spatial_geo(pxy: _SBCWindowProxy) -> QRect:
+        if hasattr(pxy, "get_spatial_geometry"):
+            g = pxy.get_spatial_geometry()
+            if isinstance(g, QRect) and g.isValid():
+                return g
+        return pxy.get_geometry()
+
+    def _sort_proxies_by_spatial_display_order(proxies: List[_SBCWindowProxy]):
+        """按物理屏幕上的原有显示顺序稳定排序 (从上到下、同一行从左到右)，2x 放大态按放大前原位参与排序。"""
+        if len(proxies) <= 1:
+            return list(proxies), 1, 1
+        meta = []
+        for p in proxies:
+            g = _resolve_spatial_geo(p)
+            meta.append({
+                "pxy": p,
+                "x": g.x(),
+                "y": g.y(),
+                "w": g.width(),
+                "h": g.height(),
+                "cx": g.x() + g.width() / 2.0,
+                "cy": g.y() + g.height() / 2.0,
+            })
+        # 先按 Y 升序初步排列
+        meta.sort(key=lambda m: (m["y"], m["x"]))
+        # 行聚类：垂直中心差在半行高度以内的归入同一行
+        rows_clustered: List[List[dict]] = []
+        for m in meta:
+            placed = False
+            for row in rows_clustered:
+                avg_cy = sum(item["cy"] for item in row) / float(len(row))
+                avg_h = sum(item["h"] for item in row) / float(len(row))
+                if abs(m["cy"] - avg_cy) < max(100, avg_h * 0.45):
+                    row.append(m)
+                    placed = True
+                    break
+            if not placed:
+                rows_clustered.append([m])
+        # 同一行内严格按 X 升序（从左到右）排列
+        sorted_pxys = []
+        for row in rows_clustered:
+            row.sort(key=lambda item: item["x"])
+            for item in row:
+                sorted_pxys.append(item["pxy"])
+        orig_row_count = len(rows_clustered)
+        orig_max_col = max(len(r) for r in rows_clustered) if rows_clustered else 1
+        return sorted_pxys, orig_row_count, orig_max_col
+
+    # 4.1 初步按窗口当前位置分组 (2x 临时放大窗口按放大前原位归属屏幕，防止跨屏漂移)
     screen_map: Dict[Any, List[_SBCWindowProxy]] = {}
     for pxy in active_proxies:
         dlg_screen = None
-        pxy_geo = pxy.get_geometry()
+        pxy_geo = _resolve_spatial_geo(pxy)
         if ordered_screens:
             try:
                 dlg_screen = QApplication.screenAt(pxy_geo.center())
@@ -12730,6 +12790,17 @@ def rearrange_all_sbc_windows(parent_win=None, balance_across_screens: bool = Fa
 
     if should_balance and num_screens > 1 and total_proxies > 0:
         logger.info(f"[SBC重排] 触发跨 {num_screens} 屏自动均衡分配 (总窗口数: {total_proxies})...")
+        spatially_ordered_all: List[_SBCWindowProxy] = []
+        for scr in ordered_screens:
+            if scr in screen_map:
+                s_pxys, _, _ = _sort_proxies_by_spatial_display_order(screen_map[scr])
+                spatially_ordered_all.extend(s_pxys)
+        for scr, p_list in screen_map.items():
+            if scr not in ordered_screens:
+                s_pxys, _, _ = _sort_proxies_by_spatial_display_order(p_list)
+                spatially_ordered_all.extend(s_pxys)
+        if len(spatially_ordered_all) != len(active_proxies):
+            spatially_ordered_all = list(active_proxies)
         base_count = total_proxies // num_screens
         remainder = total_proxies % num_screens
         balanced_screen_map: Dict[Any, List[_SBCWindowProxy]] = {}
@@ -12737,7 +12808,7 @@ def rearrange_all_sbc_windows(parent_win=None, balance_across_screens: bool = Fa
         for s_idx, scr in enumerate(ordered_screens):
             take_n = base_count + (1 if s_idx < remainder else 0)
             if take_n > 0 and curr_p_idx < total_proxies:
-                balanced_screen_map[scr] = active_proxies[curr_p_idx:curr_p_idx + take_n]
+                balanced_screen_map[scr] = spatially_ordered_all[curr_p_idx:curr_p_idx + take_n]
                 curr_p_idx += take_n
         if balanced_screen_map:
             screen_map = balanced_screen_map
@@ -12752,48 +12823,6 @@ def rearrange_all_sbc_windows(parent_win=None, balance_across_screens: bool = Fa
         for pxy in pxys_on_screen:
             if pxy.is_maximized_or_minimized():
                 pxy.show_normal()
-
-        # 💡 【核心：按物理屏幕上的原有显示顺序稳定排序 (从上到下、同一行从左到右，除非换行)】
-        # 彻底杜绝因点击窗口激活或改变 Z-Order 导致重排时打乱原有显示位置！
-        def _sort_proxies_by_spatial_display_order(proxies: List[_SBCWindowProxy]):
-            if len(proxies) <= 1:
-                return list(proxies), 1, 1
-            meta = []
-            for p in proxies:
-                g = p.get_geometry()
-                meta.append({
-                    "pxy": p,
-                    "x": g.x(),
-                    "y": g.y(),
-                    "w": g.width(),
-                    "h": g.height(),
-                    "cx": g.x() + g.width() / 2.0,
-                    "cy": g.y() + g.height() / 2.0,
-                })
-            # 先按 Y 升序初步排列
-            meta.sort(key=lambda m: (m["y"], m["x"]))
-            # 行聚类：垂直中心差在半行高度以内的归入同一行
-            rows_clustered: List[List[dict]] = []
-            for m in meta:
-                placed = False
-                for row in rows_clustered:
-                    avg_cy = sum(item["cy"] for item in row) / float(len(row))
-                    avg_h = sum(item["h"] for item in row) / float(len(row))
-                    if abs(m["cy"] - avg_cy) < max(100, avg_h * 0.45):
-                        row.append(m)
-                        placed = True
-                        break
-                if not placed:
-                    rows_clustered.append([m])
-            # 同一行内严格按 X 升序（从左到右）排列
-            sorted_pxys = []
-            for row in rows_clustered:
-                row.sort(key=lambda item: item["x"])
-                for item in row:
-                    sorted_pxys.append(item["pxy"])
-            orig_row_count = len(rows_clustered)
-            orig_max_col = max(len(r) for r in rows_clustered) if rows_clustered else 1
-            return sorted_pxys, orig_row_count, orig_max_col
 
         ordered_pxys, orig_rows, orig_cols = _sort_proxies_by_spatial_display_order(pxys_on_screen)
 

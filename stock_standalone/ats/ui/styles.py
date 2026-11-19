@@ -1576,3 +1576,166 @@ def compute_base_day_percent(row: Any, base_day: int = 1, current_price: Optiona
 
     return 0.0
 
+
+_ATS_LINK_OPTS_CACHE = {"cfg_path": None, "sig": None, "opts": None}
+
+
+def get_ats_linkage_options(widget=None, config_path=None):
+    """获取 ATS 全局多端联动选项 (tdx / ths / vis)。
+    同进程优先读取 ATSMainWindow 实时复选框；跨进程则按文件 mtime_ns+size 缓存读取 window_config.json。
+    """
+    defaults = {"tdx": True, "ths": True, "vis": True}
+
+    try:
+        from PyQt6.QtWidgets import QApplication
+        from PyQt6.sip import isdeleted
+
+        candidates = []
+        if widget is not None:
+            try:
+                win = widget.window() if hasattr(widget, "window") else widget
+                if win is not None:
+                    candidates.append(win)
+            except Exception:
+                pass
+        app = QApplication.instance()
+        if app is not None:
+            candidates.extend(QApplication.topLevelWidgets())
+
+        def _safe_isdeleted(obj) -> bool:
+            try:
+                return bool(isdeleted(obj))
+            except TypeError:
+                return False
+            except Exception:
+                return True
+
+        for cand in candidates:
+            if cand is None or _safe_isdeleted(cand):
+                continue
+            if hasattr(cand, "cb_tdx") and hasattr(cand, "cb_ths"):
+                return {
+                    "tdx": bool(cand.cb_tdx.isChecked()),
+                    "ths": bool(cand.cb_ths.isChecked()),
+                    "vis": bool(cand.cb_vis.isChecked()) if hasattr(cand, "cb_vis") else True,
+                }
+    except Exception:
+        pass
+
+    import os
+    import json
+    import time
+    from sys_utils import get_app_root, get_conf_path
+
+    cfg_path = config_path or get_conf_path("window_config.json", get_app_root())
+    sig = None
+    try:
+        if os.path.exists(cfg_path):
+            st = os.stat(cfg_path)
+            sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+
+    if (
+        _ATS_LINK_OPTS_CACHE["cfg_path"] == cfg_path
+        and _ATS_LINK_OPTS_CACHE["sig"] == sig
+        and _ATS_LINK_OPTS_CACHE["opts"] is not None
+    ):
+        return dict(_ATS_LINK_OPTS_CACHE["opts"])
+
+    opts = dict(defaults)
+    if sig is not None:
+        for attempt in range(3):
+            try:
+                with CONFIG_FILE_LOCK:
+                    if os.path.exists(cfg_path):
+                        with open(cfg_path, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, dict):
+                            if data.get("ats_link_tdx") is not None:
+                                opts["tdx"] = bool(data["ats_link_tdx"])
+                            if data.get("ats_link_ths") is not None:
+                                opts["ths"] = bool(data["ats_link_ths"])
+                            if data.get("ats_link_vis") is not None:
+                                opts["vis"] = bool(data["ats_link_vis"])
+                break
+            except (PermissionError, OSError, json.JSONDecodeError):
+                time.sleep(0.02 * (attempt + 1))
+            except Exception:
+                break
+
+    _ATS_LINK_OPTS_CACHE["cfg_path"] = cfg_path
+    _ATS_LINK_OPTS_CACHE["sig"] = sig
+    _ATS_LINK_OPTS_CACHE["opts"] = dict(opts)
+    return opts
+
+
+def format_ats_linkage_targets(flags: dict) -> str:
+    """格式化已启用的联动目标标签（如 'TDX/THS' 或 '未开启'）"""
+    if not isinstance(flags, dict):
+        return "TDX/THS"
+    active = []
+    if flags.get("tdx"):
+        active.append("TDX")
+    if flags.get("ths"):
+        active.append("THS")
+    if flags.get("vis"):
+        active.append("VIS")
+    return "/".join(active) if active else "未开启"
+
+
+def dispatch_ats_external_linkage(
+    code: str,
+    widget=None,
+    config_path=None,
+    link_manager_getter=None,
+    vis_sender=None,
+):
+    """按 ATS 全局 TDX/THS/VIS 联动开关向外部终端派发个股切换指令。"""
+    clean_c = "".join(c for c in str(code) if c.isdigit()).zfill(6)
+    if not clean_c or len(clean_c) != 6 or clean_c == "000000":
+        return {"tdx": False, "ths": False, "vis": False}
+
+    opts = get_ats_linkage_options(widget=widget, config_path=config_path)
+    is_tdx = bool(opts.get("tdx", True))
+    is_ths = bool(opts.get("ths", True))
+    is_vis = bool(opts.get("vis", True))
+
+    if is_tdx or is_ths:
+        try:
+            getter = link_manager_getter
+            if getter is None:
+                from linkage_service import get_link_manager as getter
+            lm = getter()
+            if lm:
+                lm.push(clean_c, flags={"tdx": is_tdx, "ths": is_ths, "dfcf": False}, auto=False)
+        except Exception:
+            pass
+
+    if is_vis:
+        if vis_sender is not None:
+            try:
+                vis_sender(clean_c)
+            except Exception:
+                pass
+        else:
+            try:
+                import socket
+                import threading
+
+                def _send_vis(c: str):
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                            s.settimeout(0.1)
+                            s.connect(("127.0.0.1", 26668))
+                            s.sendall(f"CODE|{c}".encode("utf-8"))
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_send_vis, args=(clean_c,), daemon=True).start()
+            except Exception:
+                pass
+
+    return {"tdx": is_tdx, "ths": is_ths, "vis": is_vis}
+
+

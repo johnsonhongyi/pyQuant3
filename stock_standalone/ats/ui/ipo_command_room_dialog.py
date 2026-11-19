@@ -1076,16 +1076,14 @@ class IPOCommandRoomDialog(QDialog):
         # 2. 联动通达信/同花顺终端
         self._broadcast_link_external(code)
 
-    def _broadcast_link_external(self, code: str):
-        """联动外部通达信/同花顺终端"""
+    def _broadcast_link_external(self, code: str) -> dict:
+        """按 ATS 全局 TDX/THS/VIS 联动选项联动外部行情终端"""
         try:
-            from linkage_service import get_link_manager
-            lm = get_link_manager()
-            if lm:
-                clean_c = "".join(c for c in str(code) if c.isdigit()).zfill(6)
-                lm.push(clean_c, flags={'tdx': True, 'ths': True, 'dfcf': False}, auto=False)
+            from ats.ui.styles import dispatch_ats_external_linkage
+            return dispatch_ats_external_linkage(code, widget=self)
         except Exception as e:
             logger.debug(f"[IPOCommandRoom] 外部联动异常: {e}")
+            return {"tdx": False, "ths": False, "vis": False}
 
     def _open_sbc_for_code(self, code: str):
         """调出 SBC 10d VWAP 走势图"""

@@ -2522,19 +2522,19 @@ class ATSMainWindow(QMainWindow):
         self.cb_tdx = QCheckBox("TDX")
         self.cb_tdx.setChecked(True)
         self.cb_tdx.setStyleSheet("QCheckBox { color: #00ff88; font-weight: bold; font-size: 8.5pt; margin-left: 1px; margin-right: 1px; } QCheckBox::indicator { width: 11px; height: 11px; }")
-        self.cb_tdx.toggled.connect(lambda state: self._save_layout_state())
+        self.cb_tdx.toggled.connect(lambda state: self._on_linkage_option_toggled())
         toolbar.addWidget(self.cb_tdx)
         
         self.cb_ths = QCheckBox("THS")
         self.cb_ths.setChecked(True)
         self.cb_ths.setStyleSheet("QCheckBox { color: #00ff88; font-weight: bold; font-size: 8.5pt; margin-left: 1px; margin-right: 1px; } QCheckBox::indicator { width: 11px; height: 11px; }")
-        self.cb_ths.toggled.connect(lambda state: self._save_layout_state())
+        self.cb_ths.toggled.connect(lambda state: self._on_linkage_option_toggled())
         toolbar.addWidget(self.cb_ths)
         
         self.cb_vis = QCheckBox("VIS")
         self.cb_vis.setChecked(True)
         self.cb_vis.setStyleSheet("QCheckBox { color: #00ff88; font-weight: bold; font-size: 8.5pt; margin-left: 1px; margin-right: 1px; } QCheckBox::indicator { width: 11px; height: 11px; }")
-        self.cb_vis.toggled.connect(lambda state: self._save_layout_state())
+        self.cb_vis.toggled.connect(lambda state: self._on_linkage_option_toggled())
         toolbar.addWidget(self.cb_vis)
         
         self.cb_ladder = QCheckBox("天梯")
@@ -7172,6 +7172,25 @@ class ATSMainWindow(QMainWindow):
             save_config_nodes_async(updates)
         except Exception as e:
             print(f"[ATSMainWindow] Error saving layout state: {e}")
+
+    def _on_linkage_option_toggled(self):
+        """TDX/THS/VIS 联动开关切换时即时异步持久化，供独立子进程同步读取"""
+        if getattr(self, '_is_restoring_sizes', False):
+            return
+        try:
+            from ats.ui.styles import save_config_nodes_async
+            updates = {}
+            if hasattr(self, 'cb_tdx'):
+                updates["ats_link_tdx"] = self.cb_tdx.isChecked()
+            if hasattr(self, 'cb_ths'):
+                updates["ats_link_ths"] = self.cb_ths.isChecked()
+            if hasattr(self, 'cb_vis'):
+                updates["ats_link_vis"] = self.cb_vis.isChecked()
+            if updates:
+                save_config_nodes_async(updates)
+        except Exception:
+            pass
+        self._save_layout_state()
 
     def _on_ladder_link_toggled(self, checked: bool):
         """开启/关闭连板天梯上下键联动与右键注入守护线程"""
