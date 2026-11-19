@@ -698,7 +698,7 @@ def _role_log_path(logpath):
         args = sys.argv[1:]
         if role_override:
             filename = os.path.basename(role_override)
-        elif '--snapshot-worker' in args:
+        elif '--snapshot-worker' in args or '--worker' in args or 'snapshot_codec' in entry:
             filename = 'instock_ats_snapshot.log'
         elif (entry == 'run_ipo_detector' or 'ipo_subnew_detector' in entry
               or os.environ.get('ATS_IPO_SUBPROCESS') == '1'

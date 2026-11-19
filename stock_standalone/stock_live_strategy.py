@@ -513,6 +513,8 @@ class StockLiveStrategy:
         self._alert_cooldown = alert_cooldown
         self._ordinary_alert_at = {}
         self._alert_snoozed_until = {}
+        self._timed_out_code_cooldown: dict[str, float] = {}
+        self._cooldown_loaded_from_disk: bool = False
         self.enabled = True
         self._is_stopping: bool = False
         self._needs_monitor_save: bool = False # [NEW] Flag for batch saving
@@ -895,8 +897,74 @@ class StockLiveStrategy:
         position_ratio = max(0.0, min(1.0, position_ratio))
         return action, position_ratio
 
+    def _auto_cooldown_file(self) -> str:
+        cfg_path = getattr(self, 'config_file', None) or "voice_alert_config.json"
+        base, _ = os.path.splitext(os.path.abspath(cfg_path))
+        return f"{base}_auto_cooldown.json"
+
+    def _load_auto_batch_cooldown(self, force: bool = False) -> None:
+        """从磁盘加载未过期的自动批次超时冷却表，确保重启不丢失轮换冷却"""
+        if not force and getattr(self, '_cooldown_loaded_from_disk', False):
+            return
+        self._cooldown_loaded_from_disk = True
+        cd_file = self._auto_cooldown_file()
+        if not os.path.exists(cd_file):
+            return
+        try:
+            with open(cd_file, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return
+            now_ts = time.time()
+            with self._lock:
+                cooldown_map = getattr(self, '_timed_out_code_cooldown', None)
+                if cooldown_map is None:
+                    cooldown_map = {}
+                    self._timed_out_code_cooldown = cooldown_map
+                for k, v in raw.items():
+                    try:
+                        until_ts = float(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if until_ts > now_ts:
+                        c_norm = str(k).zfill(6)
+                        prev = float(cooldown_map.get(c_norm, 0.0) or 0.0)
+                        if until_ts > prev:
+                            cooldown_map[c_norm] = until_ts
+        except Exception as e:
+            logger.debug(f"Load auto cooldown skipped: {e}")
+
+    def _save_auto_batch_cooldown(self) -> bool:
+        """原子持久化未过期的自动批次超时冷却表，返回是否落盘成功"""
+        cd_file = self._auto_cooldown_file()
+        now_ts = time.time()
+        tmp_path = None
+        try:
+            with self._lock:
+                cooldown_map = getattr(self, '_timed_out_code_cooldown', {}) or {}
+                active = {
+                    str(k).zfill(6): float(v)
+                    for k, v in cooldown_map.items()
+                    if isinstance(v, (int, float)) and float(v) > now_ts
+                }
+            os.makedirs(os.path.dirname(cd_file), exist_ok=True)
+            tmp_path = f"{cd_file}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(active, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_path, cd_file)
+            return True
+        except Exception as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+            logger.warning(f"Save auto cooldown failed: {e}")
+            return False
+
     def load_monitors(self):
         """[OPTIMIZED] 从 JSON 和数据库后台加载监控列表 (Background Thread)"""
+        self._load_auto_batch_cooldown(force=True)
         try:
             # 1. 首先在后台初始化记录器与监理器 (涉及数据库 I/O)
             if self.trading_logger is None:
@@ -1279,6 +1347,7 @@ class StockLiveStrategy:
                     'last_alert': stock.get('last_alert', 0),
                     'resample': stock.get('resample', 'd'), # 保存周期信息
                     'created_time': stock.get('created_time', datetime.datetime.now().strftime("%Y-%m-%d %H")),
+                    'batch_entered_at': stock.get('batch_entered_at', ''),
                     'create_price': stock.get('create_price', 0.0),
                     'tags': stock.get('tags', ""),
                     'added_date': stock.get('added_date', ""),
@@ -1335,10 +1404,12 @@ class StockLiveStrategy:
                 data[key] = record
 
             # --- 保存到 JSON (使用临时文件 + 原子替换，防止并发覆盖毁损文件) ---
+            self._last_save_monitors_ok = False
             tmp_path = f"{self.config_file}.tmp.{os.getpid()}.{threading.get_ident()}"
             with open(tmp_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, self.config_file)
+            self._last_save_monitors_ok = True
 
             # --- [新增] 同步到数据库，支持跨终端状态一致性 ---
             if hasattr(self, 'trading_logger'):
@@ -1360,8 +1431,16 @@ class StockLiveStrategy:
                     except Exception as db_err:
                         logger.warning(f"Failed to log voice alert config to DB for {code_from_key}: {db_err}")
 
+            return True
         except Exception as e:
+            self._last_save_monitors_ok = False
+            if 'tmp_path' in locals() and tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
             logger.error(f"Failed to save voice monitors: {e}")
+            return False
 
     def _rule_key(self, rule_type, value):
         return f"{rule_type}:{value:.2f}"
@@ -6181,27 +6260,24 @@ class StockLiveStrategy:
         holding_codes = {str(t['code']).zfill(6) for t in trades if t['status'] == 'OPEN'}
         
         restored_batch_held = []   # 已持仓的 auto 股
-        restored_batch_today = []  # 今日选出但未持仓的 auto 股
+        restored_batch_today = []  # 今日选出但未持仓的自动循环股
+        self._load_auto_batch_cooldown()
+        now_epoch_cd = time.time()
+        active_cd_codes = {
+            c for c, until in (getattr(self, '_timed_out_code_cooldown', {}) or {}).items()
+            if isinstance(until, (int, float)) and until > now_epoch_cd
+        }
         
         for key, data in self._monitored_stocks.items():
             code = str(data.get('code') or key.split('_', 1)[0]).zfill(6)
             tags = str(data.get('tags', ''))
-            # 只有自动化/手动循环标签的个股且满足条件才进入 current_batch 进行状态管理
-            if tags.startswith('auto_'):
+            batch_ts_str = str(data.get('batch_entered_at') or data.get('created_time') or '').strip()
+            # 仅恢复自动循环批次标签 (auto_hotspot_loop)，严禁将独立手动选股 (auto_manual_hotspot) 混入自动批次
+            if tags == 'auto_hotspot_loop':
                 if code in holding_codes:
                     restored_batch_held.append(code)
-                elif str(data.get('created_time', '')).startswith(today_str):
+                elif batch_ts_str.startswith(today_str) and code not in active_cd_codes:
                     restored_batch_today.append(code)
-                # 特殊逻辑：如果是昨日盘后手动选的(15:00后)，也视为今日待建仓任务进行找回
-                elif tags == 'auto_manual_hotspot':
-                    created_time = str(data.get('created_time', ''))
-                    try:
-                        if " " in created_time:
-                            hour = int(created_time.split(" ")[1].split(":")[0])
-                            if hour >= 15:
-                                restored_batch_today.append(code)
-                                logger.info(f"找回昨日收盘后手动选股: {code}")
-                    except: pass
 
         # --- 2. 状态恢复决策 ---
         if restored_batch_held:
@@ -6212,9 +6288,23 @@ class StockLiveStrategy:
             logger.info(msg)
             self._voice.say(msg)
         elif restored_batch_today:
-            # 其次找回今日观察名单 (Survival after restart)
+            # 其次找回今日观察名单 (Survival after restart)，优先使用 batch_entered_at 避免历史首次挖掘时间触发误超时
             self.batch_state = "WAITING_ENTRY"
-            self.batch_start_time = time.time()
+            now_epoch = time.time()
+            earliest_ts = now_epoch
+            restored_set = set(restored_batch_today)
+            for key, data in self._monitored_stocks.items():
+                c_norm = str(data.get('code') or key.split('_', 1)[0]).zfill(6)
+                if c_norm in restored_set and str(data.get('tags', '')) == 'auto_hotspot_loop':
+                    ct_str = str(data.get('batch_entered_at') or data.get('created_time') or '').strip()
+                    if ct_str:
+                        try:
+                            ts = datetime.datetime.strptime(ct_str[:19], '%Y-%m-%d %H:%M:%S').timestamp()
+                            if 0 < ts < earliest_ts:
+                                earliest_ts = ts
+                        except Exception:
+                            pass
+            self.batch_start_time = earliest_ts
             self.current_batch = list(dict.fromkeys(restored_batch_today))
             msg = f"找回自动交易：记录到今日选出的 {len(restored_batch_today)} 只观察股"
             logger.info(msg)
@@ -6294,12 +6384,70 @@ class StockLiveStrategy:
                     elif wait_timeout > 0 and (now - start_ts) >= wait_timeout:
                         hm = datetime.datetime.now().strftime('%H:%M')
                         if "09:30" <= hm <= "14:50":
+                            trades = self.trading_logger.get_trades() if (hasattr(self, 'trading_logger') and self.trading_logger) else []
+                            holding_codes = {
+                                str(t.get('code')).zfill(6)
+                                for t in trades if isinstance(t, dict) and t.get('status') == 'OPEN'
+                            }
+                            timed_out_keys = []
+                            prev_cooldowns = {}
+                            monitor_backups = {}
+                            cooldown_until = now + max(wait_timeout, 1800.0)
                             with self._lock:
                                 if not self.auto_loop_enabled or self.batch_state != state:
                                     return
+                                cooldown_map = getattr(self, '_timed_out_code_cooldown', None)
+                                if cooldown_map is None:
+                                    cooldown_map = {}
+                                    self._timed_out_code_cooldown = cooldown_map
+                                timed_set = {str(c).zfill(6) for c in self.current_batch}
+                                non_holding_timed = timed_set - holding_codes
+                                for c_norm in non_holding_timed:
+                                    prev_cooldowns[c_norm] = cooldown_map.get(c_norm)
+                                    cooldown_map[c_norm] = cooldown_until
+                                for k, data in list(getattr(self, '_monitored_stocks', {}).items()):
+                                    c_norm = str(data.get('code') or k.split('_', 1)[0]).zfill(6)
+                                    if (c_norm in non_holding_timed
+                                            and str(data.get('tags', '')) == 'auto_hotspot_loop'):
+                                        timed_out_keys.append(k)
+                                        monitor_backups[k] = dict(data)
+                            if not self._save_auto_batch_cooldown():
+                                with self._lock:
+                                    for c_norm, old_val in prev_cooldowns.items():
+                                        if old_val is None:
+                                            cooldown_map.pop(c_norm, None)
+                                        else:
+                                            cooldown_map[c_norm] = old_val
+                                logger.warning("Auto Loop: 冷却文件写盘失败，保留当前 WAITING_ENTRY 批次与观察项以便重试")
+                                return
+                            remove_ok = True
+                            if timed_out_keys and hasattr(self, 'remove_monitors_batch'):
+                                try:
+                                    self._last_save_monitors_ok = None
+                                    self.remove_monitors_batch(timed_out_keys)
+                                    if getattr(self, '_last_save_monitors_ok', None) is False:
+                                        remove_ok = False
+                                except Exception as rem_err:
+                                    logger.warning(f"Auto Loop: 清理超时观察项失败: {rem_err}")
+                                    remove_ok = False
+                            if not remove_ok:
+                                with self._lock:
+                                    for k, backup_val in monitor_backups.items():
+                                        self._monitored_stocks[k] = backup_val
+                                    for c_norm, old_val in prev_cooldowns.items():
+                                        if old_val is None:
+                                            cooldown_map.pop(c_norm, None)
+                                        else:
+                                            cooldown_map[c_norm] = old_val
+                                self._save_auto_batch_cooldown()
+                                logger.warning("Auto Loop: 清理超时观察项或保存配置失败，已回滚冷却并保留 WAITING_ENTRY 批次")
+                                return
+                            with self._lock:
                                 self.current_batch = []
+                                self.batch_start_time = 0.0
                                 self.batch_state = "IDLE"
-                            logger.info("Auto Loop: WAITING_ENTRY 超时(%.0fs)未建仓，回退 IDLE 准备重选下一批", now - start_ts)
+                            logger.info("Auto Loop: WAITING_ENTRY 超时(%.0fs)未建仓，已冷却该批(%d)并回退 IDLE 准备重选下一批",
+                                        now - start_ts, len(non_holding_timed))
 
             elif state == "IN_PROGRESS" and self._get_batch_open_count() == 0:
                 with self._lock:
@@ -6368,6 +6516,25 @@ class StockLiveStrategy:
             df = df[~df['code'].apply(lambda x: self.is_blacklisted(str(x).zfill(6)))]
             if len(df) < initial_count:
                 logger.info(f"🚫 Blacklist Filter: Removed {initial_count - len(df)} ignored stocks from candidates.")
+
+            if not is_manual and not df.empty:
+                self._load_auto_batch_cooldown()
+                now_ts = time.time()
+                cooldown_map = getattr(self, '_timed_out_code_cooldown', None)
+                if cooldown_map:
+                    expired = [c for c, until in cooldown_map.items() if until <= now_ts]
+                    for c in expired:
+                        cooldown_map.pop(c, None)
+                    if expired:
+                        self._save_auto_batch_cooldown()
+                    active_cd = {c for c, until in cooldown_map.items() if until > now_ts}
+                    if active_cd:
+                        before_cd = len(df)
+                        df = df[~df['code'].apply(lambda x: str(x).zfill(6) in active_cd)]
+                        if len(df) < before_cd:
+                            logger.info(f"⏳ Batch Rotation Cooldown: Skipped {before_cd - len(df)} recently timed-out candidates.")
+            if df.empty:
+                return "无标的"
 
             # --- [UPGRADE] 废除反向低开过滤，精选超短强势爆发与主线梯队标的 ---
             # 优先保留: S/A级、主线先锋、空间龙头、通道爆量突破、高开抢跑大阳
@@ -6457,6 +6624,7 @@ class StockLiveStrategy:
             added_names = []
             skipped_names = []
             repaired_names = []
+            batch_enter_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             
             with self._lock:
                 # 全量遍历新标的入池，保留首次挖掘加入价与时间。
@@ -6489,6 +6657,9 @@ class StockLiveStrategy:
                         if 'manual' not in current_tag and tag not in current_tag:
                              stock_data['tags'] = tag
                              was_updated = True
+                        if str(stock_data.get('tags', '')).startswith('auto_'):
+                            stock_data['batch_entered_at'] = batch_enter_str
+                            was_updated = True
                         
                         if 'snapshot' not in stock_data: stock_data['snapshot'] = {}
                         stock_data['snapshot']['reason'] = str(row.get('reason', ''))
@@ -6545,6 +6716,7 @@ class StockLiveStrategy:
                             "rules": [{'type': 'price_up', 'value': current_price}], 
                             "last_alert": 0,
                             "created_time": init_time, # 永久锁定历史首次挖掘时间
+                            "batch_entered_at": batch_enter_str,
                             "create_price": init_price, # 永久锁定历史首次挖掘加入价格
                             "tags": tag,
                             "grade": str(row.get('grade', '')),
@@ -6732,8 +6904,8 @@ class StockLiveStrategy:
                 
                 # 4. 今日新加入的标的给予日内观察期 (除非 force_all 显式要求)
                 if not force_all:
-                    created_time = str(data.get('created_time', ''))
-                    if created_time.startswith(today_str):
+                    batch_ts = str(data.get('batch_entered_at') or data.get('created_time') or '')
+                    if batch_ts.startswith(today_str):
                         continue
                 
                 # 5. 真正需要清理淘汰的：挖掘后未成功盈利 (<= 0) 且今日走弱且失去热度的失败标的

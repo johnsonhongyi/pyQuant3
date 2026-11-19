@@ -645,3 +645,374 @@ def test_auto_loop_waiting_entry_timeout_rotates_back_to_idle(monkeypatch):
     strategy._process_auto_loop(pd.DataFrame())
     assert strategy.batch_state == "IDLE"
     assert strategy.current_batch == []
+
+
+def test_auto_loop_waiting_entry_timeout_prevents_reselect_and_restores_earliest_ts(monkeypatch):
+    import datetime as _dt
+    import stock_live_strategy as module
+
+    strategy = object.__new__(module.StockLiveStrategy)
+    strategy._lock = threading.Lock()
+    strategy.auto_loop_enabled = True
+    strategy.batch_state = "WAITING_ENTRY"
+    strategy.batch_last_check = 0
+    strategy.batch_start_time = 100.0
+    strategy._batch_wait_timeout_sec = 3600.0
+    strategy._timed_out_code_cooldown = {}
+    strategy.current_batch = ["000001"]
+    strategy._monitored_stocks = {
+        "000001": dict(code="000001", name="Alpha", create_price=10.0, tags="auto_hotspot_loop",
+                       created_time="2026-11-19 09:40:00", resample="d")
+    }
+    strategy.df = pd.DataFrame({"trade": [10.0], "percent": [3.0], "ratio": [1.5]}, index=["000001"])
+    strategy.is_blacklisted = lambda code: False
+    strategy.remove_monitors_batch = Mock(side_effect=lambda keys: [strategy._monitored_stocks.pop(k, None) for k in keys])
+    strategy._save_monitors = Mock()
+    strategy._io_executor = SimpleNamespace(submit=lambda fn, **kw: fn(**kw))
+    strategy._voice = Mock()
+    strategy.trading_logger = Mock()
+    strategy.trading_logger.get_trades.return_value = []
+
+    clock = SimpleNamespace(now=3800.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now))
+
+    class FakeDatetime:
+        @classmethod
+        def now(cls):
+            return _dt.datetime(2026, 11, 19, 13, 30, 0)
+        @classmethod
+        def strptime(cls, s, fmt):
+            return _dt.datetime.strptime(s, fmt)
+
+    monkeypatch.setattr(module, "datetime", SimpleNamespace(datetime=FakeDatetime))
+
+    selector = Mock()
+    selector.get_candidates_df.return_value = pd.DataFrame([dict(code="000001", name="Alpha", price=10.0, score=90, is_hot=1, amount=1e8)])
+    monkeypatch.setattr(module, "StockSelector", lambda **kw: selector)
+
+    # 1. Timeout clears timed-out code & cools it down -> goes IDLE
+    strategy._process_auto_loop(strategy.df)
+    assert strategy.batch_state == "IDLE"
+    assert "000001" in strategy._timed_out_code_cooldown
+    strategy.remove_monitors_batch.assert_called_once_with(["000001"])
+
+    # 2. Next import with ONLY the timed-out stock available -> stays IDLE (does NOT re-select same batch!)
+    clock.now = 3810.0
+    strategy.batch_last_check = 0
+    strategy._process_auto_loop(strategy.df)
+    assert strategy.batch_state == "IDLE"
+    assert strategy.current_batch == []
+
+    # 3. Restart restore preserves earliest created_time instead of resetting to time.time()
+    strategy2 = object.__new__(module.StockLiveStrategy)
+    strategy2._lock = threading.Lock()
+    strategy2._voice = Mock()
+    strategy2._cleanup_auto_monitors = Mock()
+    strategy2.trading_logger = Mock()
+    strategy2.trading_logger.get_trades.return_value = []
+    strategy2._monitored_stocks = {
+        "000002": dict(code="000002", tags="auto_hotspot_loop", created_time="2026-11-19 09:40:00")
+    }
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: 9999999999.0))
+    strategy2.start_auto_trading_loop(force=False)
+    expected_ts = _dt.datetime(2026, 11, 19, 9, 40, 0).timestamp()
+    assert strategy2.batch_state == "WAITING_ENTRY"
+    assert abs(strategy2.batch_start_time - expected_ts) < 2.0
+
+
+def test_viewer_maps_nested_subpath(tmp_path):
+    import hashlib
+    from runtime_data_viewer import inventory
+
+    # runtime_data_viewer maps nested path such as logs/worker.log
+    ram_root = tmp_path / "ram" / "instock_runtime"
+    app = tmp_path / "app"
+    nested = app / "logs" / "worker.log"
+    nested.parent.mkdir(parents=True)
+    identity = hashlib.sha256(str(nested).casefold().encode("utf-8")).hexdigest()[:16]
+    run_dir = ram_root / identity
+    run_dir.mkdir(parents=True)
+    (run_dir / "worker.log").write_text("ok", encoding="utf-8")
+
+    rows = inventory(ram_root, app)
+    assert len(rows) == 1
+    assert rows[0]["local"] == str(nested)
+
+
+def test_ipo_detector_dialog_allows_flexible_height_resize(tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QApplication
+    import ats.ui.ipo_subnew_detector_dialog as ipo_mod
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ipo_mod, "get_ipo_detector_layout_file", lambda: str(tmp_path / "ipo_layout.json"))
+    monkeypatch.setattr(ipo_mod.IPOSubnewDetectorDialog, "trigger_scan", lambda self: None)
+    monkeypatch.setattr(ipo_mod.IPOSubnewDetectorDialog, "_auto_sync_bottom_ipo_stocks", lambda self, force=False: None)
+    monkeypatch.setattr(ipo_mod.IPOSubnewDetectorDialog, "_check_today_ipo_subscriptions", lambda self: None)
+
+    dlg = ipo_mod.IPOSubnewDetectorDialog(initial_code=None)
+    try:
+        dlg.show()
+        app.processEvents()
+        assert dlg.minimumHeight() <= 200
+        # Test both exact minimumSize() and compact strip 1100x260: zero clipping on status/fleet labels
+        for target_w, target_h in ((dlg.minimumWidth(), dlg.minimumHeight()), (1100, 260)):
+            dlg.resize(target_w, target_h)
+            app.processEvents()
+            assert dlg.height() <= max(280, target_h + 20)
+            for lbl in (dlg.lbl_status, dlg.lbl_market_sentiment, dlg.lbl_fleet_leader, dlg.lbl_fleet_action):
+                assert lbl.width() > 0
+                hfw = lbl.heightForWidth(lbl.width())
+                if hfw > 0:
+                    assert lbl.height() >= hfw
+    finally:
+        dlg.close()
+
+
+def test_auto_batch_recovery_across_restart_historical_times_and_cooldown(tmp_path, monkeypatch):
+    import datetime as _dt
+    import pandas as pd
+    import stock_live_strategy as sls_mod
+
+    cfg_file = tmp_path / "voice_alert_config.json"
+    today_str = _dt.datetime.now().strftime("%Y-%m-%d")
+    yesterday_str = (_dt.datetime.now() - _dt.timedelta(days=1)).strftime("%Y-%m-%d")
+
+    class _FakeDBManager:
+        class _Cur:
+            def execute(self, sql, params=()):
+                self._code = params[0] if params else ""
+                self._sql = sql
+                return self
+
+            def fetchone(self):
+                if "voice_alerts" in getattr(self, "_sql", ""):
+                    if self._code == "600001":
+                        return (10.0, f"{yesterday_str} 09:30:00")
+                    if self._code == "600002":
+                        return (20.0, f"{today_str} 09:30:00")
+                return None
+
+            def close(self):
+                pass
+
+        class _Conn:
+            def cursor(self):
+                return _FakeDBManager._Cur()
+
+        def get_connection(self):
+            return self._Conn()
+
+    class _FakeTradingLogger:
+        def __init__(self):
+            self.db_manager = _FakeDBManager()
+
+        def get_trades(self):
+            return []
+
+        def log_voice_alert_config(self, **kwargs):
+            return None
+
+    candidates = pd.DataFrame(
+        [
+            {"code": "600001", "name": "昨日复用", "price": 10.5, "trade": 10.5, "percent": 4.0, "score": 92.0, "grade": "S", "reason": "热点先锋", "category": "主线", "is_hot": 1, "amount": 1e8},
+            {"code": "600002", "name": "今早重选", "price": 20.5, "trade": 20.5, "percent": 3.5, "score": 90.0, "grade": "A", "reason": "热点中军", "category": "主线", "is_hot": 1, "amount": 1e8},
+        ]
+    )
+    selector = Mock()
+    selector.get_candidates_df.return_value = candidates.copy()
+    monkeypatch.setattr(sls_mod, "StockSelector", lambda **kw: selector)
+
+    def _make_strategy():
+        st = object.__new__(sls_mod.StockLiveStrategy)
+        st._lock = threading.RLock()
+        st.config_file = str(cfg_file)
+        st._monitored_stocks = {}
+        st._monitored_gen_counter = 0
+        st._timed_out_code_cooldown = {}
+        st._cooldown_loaded_from_disk = False
+        st._blacklist_data = {}
+        st.is_blacklisted = lambda code: False
+        st.remove_monitors_batch = Mock(side_effect=lambda keys: [st._monitored_stocks.pop(k, None) for k in keys])
+        st._cleanup_auto_monitors = Mock()
+        st._voice = Mock()
+        st.trading_logger = _FakeTradingLogger()
+        st.df = pd.DataFrame({"trade": [10.5, 20.5], "percent": [4.0, 3.5], "ratio": [1.5, 1.4]}, index=["600001", "600002"])
+        st.auto_loop_enabled = True
+        st.batch_state = "IDLE"
+        st.batch_last_check = 0.0
+        st.batch_start_time = 0.0
+        st._batch_wait_timeout_sec = 3600.0
+        st._last_settlement_date = ""
+        st.current_batch = []
+        return st
+
+    clock = SimpleNamespace(
+        dt=_dt.datetime.strptime(f"{today_str} 14:00:00", "%Y-%m-%d %H:%M:%S"),
+    )
+    clock.ts = clock.dt.timestamp()
+
+    class _ClockDatetime(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.dt
+
+    monkeypatch.setattr(sls_mod.datetime, "datetime", _ClockDatetime)
+    monkeypatch.setattr(sls_mod, "time", SimpleNamespace(time=lambda: clock.ts, monotonic=lambda: clock.ts))
+
+    # 1. First instance: imports candidates at 14:00 with historical created_time (yesterday & today 09:30)
+    s1 = _make_strategy()
+    report = s1._import_hotspot_candidates(is_manual=False)
+    assert "新增 2 只" in report or "Auto" in report
+    assert s1.batch_state == "WAITING_ENTRY"
+    assert s1._monitored_stocks["600001"]["created_time"].startswith(yesterday_str)
+    assert s1._monitored_stocks["600001"]["batch_entered_at"] == f"{today_str} 14:00:00"
+    assert s1._monitored_stocks["600002"]["created_time"] == f"{today_str} 09:30:00"
+    assert s1._monitored_stocks["600002"]["batch_entered_at"] == f"{today_str} 14:00:00"
+
+    # 2. Fresh instance 60s later (14:01) loading saved JSON: recovers BOTH stocks and uses batch_entered_at (no false 09:30 timeout)
+    clock.dt = _dt.datetime.strptime(f"{today_str} 14:01:00", "%Y-%m-%d %H:%M:%S")
+    clock.ts = clock.dt.timestamp()
+    s2 = _make_strategy()
+    with open(cfg_file, "r", encoding="utf-8") as f:
+        s2._monitored_stocks = json.load(f)
+    s2.auto_loop_enabled = False
+    monkeypatch.setattr(s2, "_process_auto_loop", lambda *a, **k: None)
+    s2.start_auto_trading_loop()
+
+    assert s2.batch_state == "WAITING_ENTRY"
+    assert set(s2.current_batch) == {"600001", "600002"}
+    assert abs(clock.ts - s2.batch_start_time - 60.0) < 2.0
+
+    # 3. Advance clock past wait_timeout within trading hours -> times out cleanly & persists cooldown to disk
+    s2._process_auto_loop = sls_mod.StockLiveStrategy._process_auto_loop.__get__(s2, sls_mod.StockLiveStrategy)
+    clock.dt = _dt.datetime.strptime(f"{today_str} 14:40:00", "%Y-%m-%d %H:%M:%S")
+    clock.ts = clock.dt.timestamp()
+    s2.batch_last_check = 0.0
+    s2._batch_wait_timeout_sec = 1800.0
+    s2._process_auto_loop(pd.DataFrame())
+    assert s2.batch_state == "IDLE"
+
+    # 4. Third fresh instance after restart must load persisted cooldown and block re-selecting 600001/600002
+    clock.ts += 10.0
+    s3 = _make_strategy()
+    selector.get_candidates_df.return_value = candidates.copy()
+    assert s3._import_hotspot_candidates(is_manual=False) == "无标的"
+
+
+def test_auto_batch_isolates_manual_hotspot_and_handles_timeout_persistence_failures(tmp_path, monkeypatch):
+    import datetime as _dt
+    import pandas as pd
+    import stock_live_strategy as sls_mod
+
+    cfg_file = tmp_path / "voice_alert_config.json"
+    today_str = _dt.datetime.now().strftime("%Y-%m-%d")
+
+    class _DummyTradingLogger:
+        def get_trades(self):
+            return []
+
+        def remove_voice_alert_configs_batch(self, items):
+            return None
+
+        def log_voice_alert_config(self, **kwargs):
+            return None
+
+    clock = SimpleNamespace(
+        dt=_dt.datetime.strptime(f"{today_str} 10:31:00", "%Y-%m-%d %H:%M:%S"),
+    )
+    clock.ts = clock.dt.timestamp()
+
+    class _ClockDatetime(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.dt
+
+    monkeypatch.setattr(sls_mod.datetime, "datetime", _ClockDatetime)
+    monkeypatch.setattr(sls_mod, "time", SimpleNamespace(time=lambda: clock.ts, monotonic=lambda: clock.ts))
+
+    def _make_st():
+        st = object.__new__(sls_mod.StockLiveStrategy)
+        st._lock = threading.RLock()
+        st.config_file = str(cfg_file)
+        st._monitored_stocks = {}
+        st._monitored_gen_counter = 0
+        st._timed_out_code_cooldown = {}
+        st._cooldown_loaded_from_disk = False
+        st._blacklist_data = {}
+        st.is_blacklisted = lambda code: False
+        st._cleanup_auto_monitors = Mock()
+        st._voice = Mock()
+        st.trading_logger = _DummyTradingLogger()
+        st.df = pd.DataFrame({"trade": [10.0, 20.0], "percent": [2.0, 3.0], "ratio": [1.2, 1.4]}, index=["600001", "600002"])
+        st.auto_loop_enabled = True
+        st.batch_state = "IDLE"
+        st.batch_last_check = 0.0
+        st.batch_start_time = 0.0
+        st._batch_wait_timeout_sec = 1800.0
+        st._last_settlement_date = ""
+        st.current_batch = []
+        return st
+
+    # 1. Manual 09:30 stock + Auto 10:20 stock: restart at 10:31 must isolate auto batch [600002] with start 10:20
+    st1 = _make_st()
+    st1._monitored_stocks = {
+        "600001": {"code": "600001", "name": "手选股", "tags": "auto_manual_hotspot", "resample": "d", "rules": [], "created_time": f"{today_str} 09:30:00", "batch_entered_at": f"{today_str} 09:30:00", "create_price": 10.0},
+        "600002": {"code": "600002", "name": "自动股", "tags": "auto_hotspot_loop", "resample": "d", "rules": [], "created_time": f"{today_str} 10:20:00", "batch_entered_at": f"{today_str} 10:20:00", "create_price": 20.0},
+    }
+    st1._save_monitors()
+    st1.start_auto_trading_loop()
+    assert st1.batch_state == "WAITING_ENTRY"
+    assert st1.current_batch == ["600002"]
+    expected_1020 = _dt.datetime.strptime(f"{today_str} 10:20:00", "%Y-%m-%d %H:%M:%S").timestamp()
+    assert abs(st1.batch_start_time - expected_1020) < 1.0
+
+    # At 10:31 (11 min elapsed, timeout=30 min), B stays WAITING_ENTRY instead of being polluted by 09:30 manual A
+    st1.batch_last_check = 0.0
+    st1._process_auto_loop(pd.DataFrame())
+    assert st1.batch_state == "WAITING_ENTRY"
+    assert st1.current_batch == ["600002"]
+
+    # 2. Failure mode A: cooldown write fails during timeout -> monitors and WAITING_ENTRY remain intact
+    clock.dt = _dt.datetime.strptime(f"{today_str} 10:55:00", "%Y-%m-%d %H:%M:%S")
+    clock.ts = clock.dt.timestamp()
+    st1.batch_last_check = 0.0
+    orig_replace = sls_mod.os.replace
+
+    def _fail_cooldown_replace(src, dst):
+        if "auto_cooldown" in str(dst):
+            raise PermissionError("simulated cooldown write lock")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(sls_mod.os, "replace", _fail_cooldown_replace)
+    st1._process_auto_loop(pd.DataFrame())
+    assert st1.batch_state == "WAITING_ENTRY"
+    assert st1.current_batch == ["600002"]
+    assert "600002" in st1._monitored_stocks
+    assert "600002" not in st1._timed_out_code_cooldown
+
+    # 3. Failure mode B: monitor config save fails during timeout -> cooldown is rolled back, WAITING_ENTRY intact
+    def _fail_monitor_replace(src, dst):
+        if "voice_alert_config.json" in str(dst):
+            raise PermissionError("simulated monitor config write lock")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(sls_mod.os, "replace", _fail_monitor_replace)
+    st1.batch_last_check = 0.0
+    st1._process_auto_loop(pd.DataFrame())
+    assert st1.batch_state == "WAITING_ENTRY"
+    assert st1.current_batch == ["600002"]
+    assert "600002" in st1._monitored_stocks
+    assert "600002" not in st1._timed_out_code_cooldown
+    monkeypatch.setattr(sls_mod.os, "replace", orig_replace)
+
+    # Even if a stale monitor file coexists with a persisted cooldown file, restart skips cooled-down code
+    st2 = _make_st()
+    with open(cfg_file, "r", encoding="utf-8") as f:
+        st2._monitored_stocks = json.load(f)
+    st2._timed_out_code_cooldown = {"600002": clock.ts + 1800.0}
+    st2._save_auto_batch_cooldown()
+    st2._timed_out_code_cooldown = {}
+    st2._cooldown_loaded_from_disk = False
+    st2.start_auto_trading_loop()
+    assert st2.batch_state == "IDLE"
+    assert st2.current_batch == []

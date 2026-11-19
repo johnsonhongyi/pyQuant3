@@ -1941,7 +1941,7 @@ class NextDayAnomalyWatchDialog(QMainWindow):
         super().__init__(parent)
         self.setWindowTitle("📋 次日异动候选池综合管理中心 (Next-Day Watch Center)")
         self.resize(1320, 850)
-        self.setMinimumSize(960, 600)
+        self.setMinimumSize(480, 260)
         self._layout_save_timer = QTimer(self)
         self._layout_save_timer.setSingleShot(True)
         self._layout_save_timer.setInterval(500)

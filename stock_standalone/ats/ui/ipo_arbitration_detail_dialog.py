@@ -197,7 +197,7 @@ class IPOArbitrationDetailDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(None)  # 独立无父窗口，支持副屏任意拖拽
         self.setWindowTitle("🎯 集中仲裁与操作建议透视详情窗 (极速复用模式)")
-        self.setMinimumSize(620, 520)
+        self.setMinimumSize(380, 240)
         self.resize(720, 580)
         self.current_code: str = ""
         self.current_name: str = ""

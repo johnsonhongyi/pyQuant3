@@ -38,7 +38,7 @@ from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QLineEdit, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView, QMessageBox, QFrame,
-    QMenu, QApplication, QPlainTextEdit, QComboBox
+    QMenu, QApplication, QPlainTextEdit, QComboBox, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QTimer, QThread, QEvent, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QKeySequence, QShortcut, QAction
@@ -444,7 +444,8 @@ class IPOSubnewDetectorDialog(QMainWindow):
         super().__init__(None)
 
         self.setWindowTitle("新股次新股超短检测工具 (SBC 极限 10日 VWAP 预判与异动引擎)")
-        self.setMinimumSize(980, 580)
+        # 放宽最小尺寸下限，允许窗口按需要自由拉矮（>=200px），同时保持最小宽度避免工具栏与战情面板被严重裁切
+        self.setMinimumSize(900, 200)
         self.resize(1180, 680)
         self.setStyleSheet("""
             QMainWindow {
@@ -650,18 +651,13 @@ class IPOSubnewDetectorDialog(QMainWindow):
 
         # ── 1. 顶部操作工具栏 ──
         tb_layout = QHBoxLayout()
-        tb_layout.setSpacing(8)
-
-        self.lbl_status = QLabel("📊 监控中: 0 只 | 正在初始化全市场新股次新池...")
-        self.lbl_status.setStyleSheet("font-weight: bold; color: #00e5ff;")
-        tb_layout.addWidget(self.lbl_status)
-
-        tb_layout.addStretch()
+        tb_layout.setSpacing(6)
 
         # 手动输入框
         self.txt_code = QLineEdit()
         self.txt_code.setPlaceholderText("输入6位代码按回车添加...")
-        self.txt_code.setFixedWidth(180)
+        self.txt_code.setMinimumWidth(110)
+        self.txt_code.setMaximumWidth(170)
         self.txt_code.returnPressed.connect(self._on_add_code_clicked)
         self.txt_code.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.txt_code.customContextMenuRequested.connect(self._show_code_context_menu)
@@ -773,7 +769,18 @@ class IPOSubnewDetectorDialog(QMainWindow):
         btn_cmd_room.clicked.connect(self._on_open_command_room)
         tb_layout.addWidget(btn_cmd_room)
 
+        tb_layout.addStretch()
         root_layout.addLayout(tb_layout)
+
+        # ── 1.2 独立紧凑状态条 (防止窄宽窗口被按钮挤压至 0 宽，且纵向按换行高度保障不裁切) ──
+        status_bar = QHBoxLayout()
+        status_bar.setSpacing(6)
+        self.lbl_status = QLabel("📊 监控中: 0 只 | 正在初始化全市场新股次新池...")
+        self.lbl_status.setStyleSheet("font-weight: bold; color: #00e5ff;")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        status_bar.addWidget(self.lbl_status)
+        root_layout.addLayout(status_bar)
 
         # ── 1.5 战情面板：全市场情绪风向标与集中交易调度总指挥 ──
         self.fleet_bar = QHBoxLayout()
@@ -781,25 +788,35 @@ class IPOSubnewDetectorDialog(QMainWindow):
 
         self.lbl_market_sentiment = QLabel("🌐 大盘量能: 正在感知... | 新股梯队: 梯队升温中")
         self.lbl_market_sentiment.setStyleSheet("background-color: #161824; border: 1px solid #2f334d; border-radius: 4px; padding: 2px 8px; color: #ffcc00; font-weight: bold; font-size: 8.5pt;")
-        self.fleet_bar.addWidget(self.lbl_market_sentiment)
+        self.lbl_market_sentiment.setWordWrap(True)
+        self.lbl_market_sentiment.setMinimumWidth(80)
+        self.lbl_market_sentiment.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        self.fleet_bar.addWidget(self.lbl_market_sentiment, 3)
 
         self.lbl_fleet_leader = QLabel("🥇 爆款领头羊: 计算中...")
         self.lbl_fleet_leader.setStyleSheet("background-color: #241c14; border: 1px solid #5c3a1e; border-radius: 4px; padding: 2px 8px; color: #ffaa00; font-weight: bold; font-size: 8.5pt;")
+        self.lbl_fleet_leader.setWordWrap(True)
+        self.lbl_fleet_leader.setMinimumWidth(80)
+        self.lbl_fleet_leader.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
         # 【龙头点击联动】：手型指针提示可点击，installEventFilter 零侵入拦截鼠标事件
         self.lbl_fleet_leader.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lbl_fleet_leader.setToolTip("🖱️ 单击：定位龙头股并高亮选中 | F/回车 联动通达信")
         self.lbl_fleet_leader.installEventFilter(self)
-        self.fleet_bar.addWidget(self.lbl_fleet_leader)
+        self.fleet_bar.addWidget(self.lbl_fleet_leader, 2)
 
         self.lbl_fleet_action = QLabel("🚢 集中交易决议: 紧盯 9:30-10:00 早鸟拔地而起 | 买错破 VWAP 立即出局")
         self.lbl_fleet_action.setStyleSheet("background-color: #122118; border: 1px solid #1e452e; border-radius: 4px; padding: 2px 8px; color: #00ff88; font-weight: bold; font-size: 8.5pt;")
-        self.fleet_bar.addWidget(self.lbl_fleet_action)
+        self.lbl_fleet_action.setWordWrap(True)
+        self.lbl_fleet_action.setMinimumWidth(80)
+        self.lbl_fleet_action.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        self.fleet_bar.addWidget(self.lbl_fleet_action, 3)
 
-        self.fleet_bar.addStretch()
         root_layout.addLayout(self.fleet_bar)
 
         # ── 2. 中部数据表格 (支持动态 ats_col、Ctrl/Shift 多选与上下翻页联动，与其他主力 Tab 100% 对齐) ──
         self.table = IPODetectorTableWidget(self)
+        self.table.setMinimumHeight(40)
+        self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.table.setCornerButtonEnabled(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -852,6 +869,9 @@ class IPOSubnewDetectorDialog(QMainWindow):
             "⌨️ 快捷键: [双击行 / 空格] 调出 SBC 走势 | [F / 回车] 联动通达信 | [↑/↓/PgUp/PgDn] 上下翻页切图 | [L] 性能日志 | [Q] 重排 SBC | [Del] 移除股票"
         )
         lbl_hint.setStyleSheet("color: #8f939d; font-size: 8.5pt;")
+        lbl_hint.setWordWrap(True)
+        lbl_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        self.lbl_hint = lbl_hint
         bottom_bar.addWidget(lbl_hint)
         root_layout.addLayout(bottom_bar)
 
@@ -861,6 +881,15 @@ class IPOSubnewDetectorDialog(QMainWindow):
         QShortcut(QKeySequence("Q"), self, self._on_shortcut_q_rearrange)
         QShortcut(QKeySequence("Space"), self, self._on_shortcut_space_open_sbc)
         QShortcut(QKeySequence("Delete"), self, self._on_shortcut_delete)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        lbl_hint = getattr(self, "lbl_hint", None)
+        if lbl_hint is not None:
+            # 极矮条带窗口时让出底部提示行高度，保证状态条与战情栏不被纵向裁切
+            should_show = event.size().height() >= 245
+            if lbl_hint.isVisible() != should_show:
+                lbl_hint.setVisible(should_show)
 
     def _load_persisted_state(self):
         """从本地磁盘恢复上次保存的监控池、手工标的池、已计算信号全景数据与窗口位置 (支持冷启动 0 秒瞬间直出与 .bak 容灾自愈)"""

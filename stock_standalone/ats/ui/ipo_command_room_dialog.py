@@ -308,7 +308,7 @@ class IPOSignalTimelineDialog(QDialog):
             key=lambda x: float(x.get("timestamp", 0.0) or 0.0)
         )
         self.setWindowTitle(f"⏱️ 异动时间线与连续持久力透视 - {name} ({code})")
-        self.setMinimumSize(840, 480)
+        self.setMinimumSize(420, 240)
         self.resize(900, 520)
         self.setStyleSheet("""
             QDialog {
@@ -497,7 +497,7 @@ class IPOCommandRoomDialog(QDialog):
         self.detector_dialog = parent_detector_dialog
 
         self.setWindowTitle("🚢 新股次新集中交易指挥室 (山外有山·全局统筹调度中心)")
-        self.setMinimumSize(1080, 660)
+        self.setMinimumSize(480, 260)
         self.resize(1180, 720)
         self.setStyleSheet("""
             QDialog {

@@ -23,6 +23,32 @@ PURPOSES = {
 }
 
 
+def _resolve_local_candidate(app: Path, filename: str, target_identity: str):
+    """匹配根目录及常用/实际子目录路径，兼容 logs/worker.log 等嵌套运行文件。"""
+    direct = app / filename
+    if hashlib.sha256(str(direct).casefold().encode('utf-8')).hexdigest()[:16] == target_identity:
+        return direct
+    for rel in ('logs', 'datacsv', 'config', 'archives', 'JSONData', os.path.join('logs', 'fusion_shadow'), os.path.join('logs', 'session_ctx')):
+        candidate = app / rel / filename
+        if hashlib.sha256(str(candidate).casefold().encode('utf-8')).hexdigest()[:16] == target_identity:
+            return candidate
+    if app.is_dir():
+        try:
+            for root_dir, dirnames, _ in os.walk(app):
+                rel_depth = os.path.relpath(root_dir, app)
+                if rel_depth != '.' and rel_depth.count(os.sep) >= 2:
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [d for d in dirnames if not d.startswith('.') and d not in ('__pycache__', 'build', 'dist')]
+                for sub in dirnames:
+                    candidate = Path(root_dir) / sub / filename
+                    if hashlib.sha256(str(candidate).casefold().encode('utf-8')).hexdigest()[:16] == target_identity:
+                        return candidate
+        except OSError:
+            pass
+    return None
+
+
 def inventory(runtime_root, app_root):
     root, app = Path(runtime_root), Path(app_root)
     rows = []
@@ -34,9 +60,9 @@ def inventory(runtime_root, app_root):
         for path in sorted(directory.iterdir()):
             if not path.is_file():
                 continue
-            local = app / path.name
-            identity = hashlib.sha256(str(local).casefold().encode('utf-8')).hexdigest()[:16]
-            mapped = identity == directory.name
+            matched_local = _resolve_local_candidate(app, path.name, directory.name)
+            mapped = matched_local is not None
+            local = matched_local if mapped else (app / path.name)
             stat = path.stat()
             marker = path.with_name(path.name + '.archived_day')
             status = '未见归档标记'

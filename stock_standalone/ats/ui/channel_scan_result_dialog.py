@@ -69,7 +69,7 @@ class ChannelReversalScanResultDialog(QWidget):
         self.setWindowFlags(flags)
         self.setWindowTitle(f"🎯 {self.period} 通道策略批量测算结果 - 来自【{self.source_tab_name}】")
         self.resize(1060, 640)
-        self.setMinimumSize(800, 480)
+        self.setMinimumSize(400, 240)
         self.setStyleSheet("""
             QWidget { background-color: #0f172a; color: #f8fafc; font-family: 'Microsoft YaHei', 'Segoe UI', sans-serif; }
             QLabel { color: #cbd5e1; }
