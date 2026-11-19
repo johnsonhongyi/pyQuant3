@@ -691,7 +691,8 @@ class AlertManager:
         # ⚡ [NEW] 即使在全局报警禁用的情况下，也进行会话追踪 (用于同步赛马面板等可视化组件)
         self._track_session_code(message, key)
 
-        if not self.enabled: return
+        if not self.enabled or not self.voice_enabled:
+            return
         
         now = time.time()
         
@@ -720,7 +721,7 @@ class AlertManager:
         # 3. 如果提供了 Key (股票代码)，进入聚合缓冲
         if key and len(str(key)) == 6:
             with self._batch_lock:
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or not self.voice_enabled:
                     return
                 if key not in self._batch_data:
                     self._batch_data[key] = []

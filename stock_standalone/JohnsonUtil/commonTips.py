@@ -2247,10 +2247,24 @@ def get_trade_day_before_dl(dl, endday=None):
         cur = a_trade_calendar.get_pre_trade_date(cur)
     return cur.strftime('%Y-%m-%d')
 
+_TRADE_DATE_CACHE: dict[tuple[str, str], Any] = {}
+_IS_TRADE_DATE_CACHE: dict[str, bool] = {}
+
+
 def get_last_trade_date(dt=None):
     if dt is None:
-        dt = datetime.date.today().strftime('%Y-%m-%d')
-    return(a_trade_calendar.get_pre_trade_date(dt))
+        dt = datetime.date.today().isoformat()
+    if not isinstance(dt, str):
+        return a_trade_calendar.get_pre_trade_date(dt)
+    cache_key = ('pre', dt)
+    cached = _TRADE_DATE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    res = a_trade_calendar.get_pre_trade_date(dt)
+    if len(_TRADE_DATE_CACHE) >= 1024:
+        _TRADE_DATE_CACHE.clear()
+    _TRADE_DATE_CACHE[cache_key] = res
+    return res
 
 def get_lastdays_trade_date(days=1, base_date=None):
     """
@@ -2284,7 +2298,14 @@ def get_day_istrade_date(dt: Optional[Union[datetime.date, str]] = None) -> bool
     else:
         if isinstance(dt, datetime.date):
             dt = dt.strftime('%Y-%m-%d')
-    is_trade_date: bool = a_trade_calendar.is_trade_date(dt)
+    dt_key = str(dt)
+    cached = _IS_TRADE_DATE_CACHE.get(dt_key)
+    if cached is not None:
+        return cached
+    is_trade_date: bool = bool(a_trade_calendar.is_trade_date(dt))
+    if len(_IS_TRADE_DATE_CACHE) >= 1024:
+        _IS_TRADE_DATE_CACHE.clear()
+    _IS_TRADE_DATE_CACHE[dt_key] = is_trade_date
 
     return is_trade_date
 

@@ -499,7 +499,9 @@ class StockLiveStrategy:
         self._sina_data = sina_data.Sina(readonly=True)
         self._voice = VoiceAnnouncer()
         self.voice_announcer = self._voice # Alias for backward compatibility
-        self.voice_enabled = voice_enabled
+        self.voice_enabled = bool(voice_enabled)
+        if self._voice.manager.voice_enabled != self.voice_enabled:
+            self.set_voice_enabled(self.voice_enabled)
         self._monitored_stocks = {} 
         self._last_process_time = 0.0
         
@@ -509,6 +511,8 @@ class StockLiveStrategy:
 
         self.signal_history: deque[dict[str, Any]] = deque(maxlen=200)
         self._alert_cooldown = alert_cooldown
+        self._ordinary_alert_at = {}
+        self._alert_snoozed_until = {}
         self.enabled = True
         self._is_stopping: bool = False
         self._needs_monitor_save: bool = False # [NEW] Flag for batch saving
@@ -819,11 +823,10 @@ class StockLiveStrategy:
         if cooldown is None:
             return
 
-        self._alert_cooldown = float(cooldown)
-        if cooldown < 0:
-            raise ValueError("alert_cooldown must be >= 0")
+        cooldown = float(cooldown)
+        if not 0 <= cooldown < float('inf'):
+            raise ValueError("alert_cooldown must be finite and >= 0")
 
-        # with self._lock:
         self._alert_cooldown = cooldown
         logger.info(f"set_alert_cooldown : {self._alert_cooldown}")
 
@@ -3816,13 +3819,34 @@ class StockLiveStrategy:
         raw_pool = v_pool | box_pool | struct_pool
 
         # 独立早期观察通道：不按涨幅排名，也不要求昨日上涨。
+        # 先按索引与轻量跨市场门控预过滤，避免对数千只 0%~4.5% 全宽股票执行 .to_dict(orient="index")。
         from ats.fusion.anomaly import counter_reclaim, rolling_vwaps
         early = []
         with _fusion._lock:
             follow_codes = set(_fusion._counter_reclaim_first)
             follow_codes.update(st.code for st in _fusion.tracker.states() if st.enter_price > 0)
-        follow_mask = df_all_data.index.map(lambda value: str(value).split(".")[0].zfill(6) in follow_codes)
-        for raw_code, row_dict in df_all_data[((pct_col >= 0) & (pct_col <= 4.5)) | follow_mask].to_dict(orient="index").items():
+        base_early_arr = ((pct_col >= 0) & (pct_col <= 4.5)).to_numpy(dtype=bool, na_value=False)
+        keep_positions = []
+        for pos, raw_code in enumerate(df_all_data.index):
+            c6 = str(raw_code).split(".")[0].zfill(6)
+            if c6 in follow_codes:
+                if c6 not in evaluated:
+                    keep_positions.append(pos)
+                continue
+            if not base_early_arr[pos]:
+                continue
+            if c6 in evaluated or c6.startswith(("8", "4", "92")):
+                continue
+            cross = cross_map.get(c6)
+            if not cross:
+                continue
+            if (cross.get("market_pct", 0) > -0.5 or cross.get("sector_resonance", 0) < 58
+                    or cross.get("sector_pct") is None or cross["sector_pct"] < 0.2):
+                continue
+            keep_positions.append(pos)
+
+        early_rows = df_all_data.iloc[keep_positions].to_dict(orient="index") if keep_positions else {}
+        for raw_code, row_dict in early_rows.items():
             row_dict["percent"] = float(pct_col.loc[raw_code])
             c6 = str(raw_code).split(".")[0].zfill(6)
             if c6 in follow_codes and c6 not in evaluated:
@@ -5507,22 +5531,26 @@ class StockLiveStrategy:
                 logger.error(f"Test alert specific callback error: {e}")
 
     def snooze_alert(self, code, cycles=10):
-        """
-        暂停报警一段时间
-        :param code: 股票代码
-        :param cycles: 暂停的周期数 (总时长 = cycles * alert_cooldown)
-        """
-        # 假设暂停总是针对默认周期 'd'
-        key = f"{code}_d"
-        if key in self._monitored_stocks:
-            # 逻辑: last_alert 设为未来时间，使得 now - last_alert < cooldown 持续成立
-            # 想要暂停 N 个周期，即 N * cooldown 时间
-            # 在 t = now + N * cooldown 时，恢复报警 => (now + N*cooldown) - last_alert >= cooldown
-            # => last_alert <= now + (N-1)*cooldown
-            future_offset = (cycles - 1) * self._alert_cooldown
-            self._monitored_stocks[key]['last_alert'] = time.time() + future_offset
-            dt_str = datetime.datetime.fromtimestamp(self._monitored_stocks[key]['last_alert']).strftime("%Y-%m-%d %H:%M:%S")
-            logger.info(f"😴 Snoozed alert for {key}  in {cycles} cycles ({cycles * self._alert_cooldown}s alert_cooldown: {self._alert_cooldown}s next_alert_time:{dt_str})")
+        """仅暂停该股票的普通弹窗与播报，保留实际信号时间。"""
+        symbol = str(code).split('_', 1)[0].zfill(6)
+        delay = max(0, cycles * self._alert_cooldown)
+        with self._lock:
+            self._alert_snoozed_until[symbol] = time.monotonic() + delay
+        logger.info("Snoozed ordinary alerts for %s for %.0fs", symbol, delay)
+
+    def _ordinary_alert_is_due(self, code, resample):
+        now = time.monotonic()
+        symbol = str(code).split('_', 1)[0].zfill(6)
+        key = (symbol, resample)
+        with self._lock:
+            if self._alert_snoozed_until.get(symbol, 0) > now:
+                return False
+            self._alert_snoozed_until.pop(symbol, None)
+            previous = self._ordinary_alert_at.get(key)
+            if previous is not None and now - previous < self._alert_cooldown:
+                return False
+            self._ordinary_alert_at[key] = now
+            return True
 
     def _on_pattern_detected(self, event: 'PatternEvent') -> None:
         """形态检测回调 - 触发语音播报 (带计数和高优先级检测)"""
@@ -5946,6 +5974,7 @@ class StockLiveStrategy:
             'code': code, 'name': name, 'message': message, 
             'action': action, 'price': price, 'resample': resample,
             'is_priority': is_priority, 'should_skip_ui': should_skip_ui,
+            'silent': silent,
             'grade': grade or monitor_grade,
             'score': score,
             'timestamp_str': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -6029,15 +6058,25 @@ class StockLiveStrategy:
             except Exception as e:
                 logger.debug(f"Signal distribution failed: {e}")
 
+            present = not silent
+            if present and not (is_priority or action in ("买入", "卖出", "BUY", "SELL", "ADD", "EXIT", "加仓", "清仓")
+                                or "止" in action):
+                present = self._ordinary_alert_is_due(code, resample)
+                if not present:
+                    try:
+                        self._voice.manager._track_session_code(message, code)
+                    except Exception as e:
+                        logger.debug("Could not track throttled alert for %s: %s", code, e)
+
             # --- C. UI 回调 (执行外部注册函数) ---
-            if self.alert_callback and not should_skip_ui and not silent:
+            if self.alert_callback and not should_skip_ui and present:
                 try:
                     self.alert_callback(code, name, message)
                 except Exception as e:
                     logger.error(f"Async Alert callback error: {e}")
 
             # --- D. 报警追踪与语音播报 (Tracking & Voice) ---
-            if not silent:
+            if present:
                 # ⚡ [DECOUPLED] 即使语音关闭也触发 announce，以确保 AlertManager 完成会话追踪 (session tracking)
                 # AlertManager 内部会根据其自身的 voice_enabled 状态决定是否真正播放声音
                 
@@ -6098,7 +6137,6 @@ class StockLiveStrategy:
 
     def start_auto_trading_loop(self, force: bool = False, concept_top5: Optional[list[Any]] = None):
         """开启自动循环优选交易 (支持断点恢复/自动补作业/强制启动)"""
-        self.auto_loop_enabled = True
         now_time = datetime.datetime.now()
         today_str = now_time.strftime('%Y-%m-%d')
         is_after_close = now_time.strftime('%H:%M') >= "15:00"
@@ -6120,13 +6158,15 @@ class StockLiveStrategy:
             return True
 
         # --- 1. 恢复与找回逻辑 ---
+        self.auto_loop_enabled = True
         trades = self.trading_logger.get_trades()
-        holding_codes = set([t['code'] for t in trades if t['status'] == 'OPEN'])
+        holding_codes = {str(t['code']).zfill(6) for t in trades if t['status'] == 'OPEN'}
         
         restored_batch_held = []   # 已持仓的 auto 股
         restored_batch_today = []  # 今日选出但未持仓的 auto 股
         
-        for code, data in self._monitored_stocks.items():
+        for key, data in self._monitored_stocks.items():
+            code = str(data.get('code') or key.split('_', 1)[0]).zfill(6)
             tags = str(data.get('tags', ''))
             # 只有自动化/手动循环标签的个股且满足条件才进入 current_batch 进行状态管理
             if tags.startswith('auto_'):
@@ -6149,14 +6189,14 @@ class StockLiveStrategy:
         if restored_batch_held:
             # 优先恢复持仓状态
             self.batch_state = "IN_PROGRESS"
-            self.current_batch = restored_batch_held
+            self.current_batch = list(dict.fromkeys(restored_batch_held))
             msg = f"恢复自动交易：检测到 {len(restored_batch_held)} 只持仓股，继续监控"
             logger.info(msg)
             self._voice.say(msg)
         elif restored_batch_today:
             # 其次找回今日观察名单 (Survival after restart)
             self.batch_state = "WAITING_ENTRY"
-            self.current_batch = restored_batch_today
+            self.current_batch = list(dict.fromkeys(restored_batch_today))
             msg = f"找回自动交易：记录到今日选出的 {len(restored_batch_today)} 只观察股"
             logger.info(msg)
             self._voice.say(msg)
@@ -6184,8 +6224,9 @@ class StockLiveStrategy:
 
     def stop_auto_trading_loop(self):
         """停止自动循环"""
-        self.auto_loop_enabled = False
-        self.batch_state = "IDLE"
+        with self._lock:
+            self.auto_loop_enabled = False
+            self.batch_state = "IDLE"
         self._voice.say("自动循环交易已停止")
         logger.info("Auto Trading Loop STOPPED")
 
@@ -6196,44 +6237,46 @@ class StockLiveStrategy:
         """
         try:
             now = time.time()
-            if now - self.batch_last_check < 5: # 5秒检查一次
-                return
-            self.batch_last_check = now
+            with self._lock:
+                if not self.auto_loop_enabled or now - self.batch_last_check < 5:
+                    return
+                self.batch_last_check = now
+                state = self.batch_state
+                if state == "IDLE":
+                    if getattr(self, '_is_importing_hotspot', False):
+                        return
+                    self._is_importing_hotspot = True
 
             # 1. State: IDLE - 需要选股
-            if self.batch_state == "IDLE":
-                if getattr(self, '_is_importing_hotspot', False):
-                    # Already importing, wait
-                    return
-                
-                self._is_importing_hotspot = True
-                self._io_executor.submit(self._import_hotspot_candidates_async, concept_top5=concept_top5)
-                # the async method will update the state to WAITING_ENTRY on success
+            if state == "IDLE":
+                try:
+                    self._io_executor.submit(self._import_hotspot_candidates_async, concept_top5=concept_top5)
+                except Exception:
+                    with self._lock:
+                        self._is_importing_hotspot = False
+                    raise
 
             # 2. State: WAITING_ENTRY - 等待建仓
-            elif self.batch_state == "WAITING_ENTRY":
+            elif state == "WAITING_ENTRY":
                 # 检查是否已买入
                 open_counts = self._get_batch_open_count()
                 if open_counts > 0:
-                    self.batch_state = "IN_PROGRESS"
+                    with self._lock:
+                        if not self.auto_loop_enabled or self.batch_state != state:
+                            return
+                        self.batch_state = "IN_PROGRESS"
                     self._voice.say("目标股已建仓，进入持仓监控模式")
                     logger.debug(f"Auto Loop: State -> IN_PROGRESS. Holding {open_counts}")
-                else:
-                    # 超时检查 (例如 60分钟无建仓，且非盘中休息)
-                    # 简化：如果不买，一直监控，直到人工干预或第二天重置
-                    pass
 
-            # 3. State: IN_PROGRESS - 持仓中
-            elif self.batch_state == "IN_PROGRESS":
-                open_counts = self._get_batch_open_count()
-                if open_counts == 0:
-                     # 全部清仓
-                     self.batch_state = "IDLE"
-                     self._voice.say("本轮目标全部清仓，正在优化下一批策略")
-                     logger.debug("Auto Loop: All cleared. State -> IDLE")
-                     # 可以在这里增加一个短暂冷却，避免瞬间重选
-                     # self.batch_last_check = now + 60 
-                     
+            elif state == "IN_PROGRESS" and self._get_batch_open_count() == 0:
+                with self._lock:
+                    if not self.auto_loop_enabled or self.batch_state != state:
+                        return
+                    self.current_batch = []
+                    self.batch_state = "IDLE"
+                self._voice.say("本轮目标全部清仓，正在优化下一批策略")
+                logger.debug("Auto Loop: All cleared. State -> IDLE")
+
         except Exception as e:
             logger.error(f"Auto Loop Error: {e}")
 
@@ -6249,11 +6292,7 @@ class StockLiveStrategy:
     def _import_hotspot_candidates_async(self, concept_top5: Optional[list[Any]] = None, is_manual: bool = False):
         try:
             msg = self._import_hotspot_candidates(concept_top5=concept_top5, is_manual=is_manual)
-            now = time.time()
-            if "成功导入" in msg:
-                if not is_manual:
-                    self.batch_state = "WAITING_ENTRY"
-                    self.batch_start_time = now
+            if msg.startswith("成功添加 "):
                 self._voice.say(f"新一轮优选股已就位")
             elif "StockSelector不可用" in msg:
                 pass
@@ -6262,7 +6301,9 @@ class StockLiveStrategy:
         except Exception as e:
             logger.error(f"Async hotspot import failed: {e}")
         finally:
-            self._is_importing_hotspot = False
+            if not is_manual:
+                with self._lock:
+                    self._is_importing_hotspot = False
 
     def _import_hotspot_candidates(self, concept_top5: Optional[list[Any]] = None, is_manual: bool = False) -> str:
         """
@@ -6275,13 +6316,7 @@ class StockLiveStrategy:
         if not StockSelector:
             return "StockSelector不可用"
         
-        # 1. 标签与科学留强汰弱清理策略 (严禁误杀盈利股与强势股)
-        if is_manual:
-            tag = "auto_manual_hotspot"
-            self._cleanup_auto_monitors(force_all=False, tag_filter="auto_manual_hotspot")
-        else:
-            tag = "auto_hotspot_loop"
-            self._cleanup_auto_monitors(force_all=False, tag_filter="auto_hotspot_loop")
+        tag = "auto_manual_hotspot" if is_manual else "auto_hotspot_loop"
 
         try:
             # [FIX] 传入 self.df (即实时行情 df_all)，确保板块 category 信息可获取
@@ -6381,61 +6416,17 @@ class StockLiveStrategy:
                 final_pool_df = df.sort_values(by=['is_hot', 'score', 'amount'], ascending=[False, False, False]).head(max_pool_limit)
 
             final_pool_df = final_pool_df.head(max_pool_limit)
-            
-            if not is_manual:
-                self.current_batch = final_pool_df['code'].apply(lambda x: str(x).zfill(6)).tolist()
+            if final_pool_df.empty:
+                return "无标的"
+            self._cleanup_auto_monitors(tag_filter=tag)
             
             # --- 导入监控列表与留强汰弱自修复 (遍历全部 15 只标的) ---
             added_names = []
             skipped_names = []
             repaired_names = []
             
-            holding_codes = set()
-            if hasattr(self, 'trading_logger') and self.trading_logger:
-                try:
-                    trades = self.trading_logger.get_trades()
-                    holding_codes = set([str(t.get('code')).zfill(6) for t in trades if t.get('status') == 'OPEN'])
-                except Exception:
-                    pass
-            
             with self._lock:
-                # 1. 科学自修复淘汰逻辑：留强汰弱 (严禁误杀盈利强势股，仅淘汰亏损且走弱失败标的)
-                if not is_manual and hasattr(self, 'df') and self.df is not None and not self.df.empty:
-                    stale_keys = []
-                    for k_code, k_data in self._monitored_stocks.items():
-                        if str(k_data.get('tags', '')).startswith('auto_') and k_code not in holding_codes:
-                            k_cprice = float(k_data.get('create_price', 0.0))
-                            k_cur_p = 0.0
-                            k_cur_pct = 0.0
-                            if k_code in self.df.index:
-                                row_k = self.df.loc[k_code]
-                                if isinstance(row_k, pd.DataFrame): row_k = row_k.iloc[0] if not row_k.empty else None
-                                if row_k is not None:
-                                    k_cur_p = float(row_k.get('trade', row_k.get('price', 0.0)))
-                                    k_cur_pct = float(row_k.get('percent', row_k.get('change_pct', 0.0)))
-                            
-                            # 若无法获取行情现价，绝不盲目淘汰
-                            if k_cur_p <= 0:
-                                k_cur_p = float(k_data.get('snapshot', {}).get('trade', 0.0))
-                            if k_cur_p <= 0:
-                                continue # 无行情数据时跳过淘汰，安全第一
-                            
-                            k_profit = (k_cur_p - k_cprice) / k_cprice * 100 if k_cprice > 0 and k_cur_p > 0 else 0.0
-                            
-                            # 强势盈利股 (profit >= 2.0%) 或 人气龙 (pop_streak >= 2) 绝对保护
-                            if k_profit >= 2.0 or int(k_data.get('snapshot', {}).get('pop_streak', 0)) >= 2:
-                                continue
-                            
-                            # 仅淘汰自加入以来未成功盈利 (<= 0) 且今日走弱 (< 1.0%) 的失败标的
-                            if k_profit <= 0.0 and k_cur_pct < 1.0:
-                                stale_keys.append(k_code)
-                                
-                    for k_code in stale_keys:
-                        del self._monitored_stocks[k_code]
-                        self._clear_pending_manual_for_key_locked(k_code)
-                        logger.info(f"🔄 [SelfHealing] 淘汰未成功盈利的走弱标的: {k_code} (盈亏 <= 0 且今日走弱)")
-
-                # 2. 全量遍历新标的入池 (保证首次挖掘加入价与时间不可篡改)
+                # 全量遍历新标的入池，保留首次挖掘加入价与时间。
                 for _, row in final_pool_df.iterrows():
                     code = str(row['code']).zfill(6)
                     name = str(row.get('name', '')).strip()
@@ -6558,6 +6549,12 @@ class StockLiveStrategy:
 
             if added_count > 0 or repaired_count > 0:
                 self._save_monitors()
+                if not is_manual:
+                    with self._lock:
+                        if self.auto_loop_enabled and self.batch_state == "IDLE":
+                            self.current_batch = list(dict.fromkeys(str(code).zfill(6) for code in final_pool_df['code']))
+                            self.batch_start_time = time.time()
+                            self.batch_state = "WAITING_ENTRY"
                 mode_str = "Manual" if is_manual else "Auto"
                 
                 log_detail = f"{mode_str} Hotspots Report (Pool={len(self._monitored_stocks)}):"
@@ -6659,49 +6656,40 @@ class StockLiveStrategy:
             to_remove = []
             today_str = datetime.datetime.now().strftime('%Y-%m-%d')
             
-            for code, data in list(self._monitored_stocks.items()):
+            frame = getattr(self, 'df', None)
+            if frame is None or frame.empty:
+                return
+            with self._lock:
+                monitors = list(self._monitored_stocks.items())
+            for key, data in monitors:
                 tags = str(data.get('tags', ''))
                 if not tags.startswith(tag_filter):
                     continue
                 
                 # 1. 持仓标的绝对受保护
+                code = str(data.get('code') or key.split('_', 1)[0]).zfill(6)
                 if code in holding_codes:
                     continue
-                
-                # 提取加入价、现价与盈亏
-                create_price = float(data.get('create_price', 0.0))
-                cur_price = 0.0
-                cur_pct = 0.0
-                
-                if hasattr(self, 'df') and self.df is not None and not self.df.empty and code in self.df.index:
-                    row_rt = self.df.loc[code]
-                    if isinstance(row_rt, pd.DataFrame):
-                        row_rt = row_rt.iloc[0] if not row_rt.empty else None
-                    if row_rt is not None:
-                        cur_price = float(row_rt.get('trade', row_rt.get('price', 0.0)))
-                        cur_pct = float(row_rt.get('percent', row_rt.get('change_pct', 0.0)))
-                
-                if cur_price <= 0:
-                    cur_price = float(data.get('snapshot', {}).get('trade', 0.0))
-                
-                # 若无法获取有效现价，跳过清理
-                if cur_price <= 0:
+
+                if code not in frame.index:
                     continue
-                
-                # 计算自加入以来的累计盈亏比例
-                profit_pct = 0.0
-                if create_price > 0 and cur_price > 0:
-                    profit_pct = (cur_price - create_price) / create_price * 100
-                
-                # 2. 强势盈利股 (如 +119.31%, +16.89%, +10.94%, +8.57%, +4.30% 等) 绝对受保护 (严禁清理)
-                if profit_pct >= 2.0:
+                row = frame.loc[code]
+                if isinstance(row, pd.DataFrame):
+                    row = row.iloc[0]
+                try:
+                    create_price = float(data.get('create_price', 0.0))
+                    cur_price = float(row.get('trade', row.get('price')))
+                    cur_pct = float(row.get('percent', row.get('change_pct')))
+                except (TypeError, ValueError):
+                    continue
+                if not (0 < cur_price <= create_price < float('inf') and -float('inf') < cur_pct < 1.0):
                     continue
                 
                 # 3. 连榜人气龙与 S 级核心主线标的受保护
                 snap = data.get('snapshot', {})
                 pop_streak = int(snap.get('pop_streak', data.get('pop_streak', 0)))
                 grade = str(snap.get('grade', data.get('grade', '')))
-                if pop_streak >= 2 or grade == 'S' or cur_pct >= 3.0:
+                if pop_streak >= 2 or grade == 'S':
                     continue
                 
                 # 4. 今日新加入的标的给予日内观察期 (除非 force_all 显式要求)
@@ -6711,18 +6699,10 @@ class StockLiveStrategy:
                         continue
                 
                 # 5. 真正需要清理淘汰的：挖掘后未成功盈利 (<= 0) 且今日走弱且失去热度的失败标的
-                to_remove.append(code)
+                to_remove.append(key)
             
             if to_remove:
-                with self._lock:
-                    for key in to_remove:
-                        if key in self._monitored_stocks:
-                            del self._monitored_stocks[key]
-                        self._clear_pending_manual_for_key_locked(key)
-                self._save_monitors()
-                logger.info(f"Auto Loop Cleanup: Removed {len(to_remove)} losing/stale stocks (cut losers): {to_remove}")
-            else:
-                logger.info("Auto Loop Cleanup: All monitored stocks are profitable or holding (ride winners).")
+                self.remove_monitors_batch(to_remove)
                 
         except Exception as e:
             logger.error(f"Cleanup Error: {e}")

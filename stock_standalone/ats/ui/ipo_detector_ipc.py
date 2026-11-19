@@ -77,13 +77,15 @@ def find_ipo_detector_window() -> Optional[int]:
     if sys.platform != "win32":
         return None
     try:
+        import ctypes
         import win32gui
+        user32 = ctypes.windll.user32
         found_hwnd = None
 
         def _enum_cb(hwnd, _):
             nonlocal found_hwnd
             try:
-                if win32gui.IsWindowVisible(hwnd):
+                if win32gui.IsWindowVisible(hwnd) and not user32.IsHungAppWindow(hwnd):
                     t = win32gui.GetWindowText(hwnd)
                     if "新股次新股超短检测" in t or "SBC 极限 10日 VWAP" in t:
                         found_hwnd = hwnd

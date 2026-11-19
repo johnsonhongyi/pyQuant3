@@ -5,9 +5,12 @@
 2. 验证大盘全市成交额定时播报不受 30 分钟文本指纹防抖误杀，确保定时播报总是成功播报；
 3. 验证 _check_market_volume_announcement 仅在成功播报后才消耗令牌，防数据为空时提前作废；
 4. 验证 AlertNotifier 队列看门狗超时自愈机制，防止 11 点后或下午语音假死；
-5. 验证 AlertNotifier 与 AlertManager 语音状态联动同步。
+5. 验证 AlertNotifier 尊重底层语音开关，开启时委派播报。
 """
+import sys
 import time
+import threading
+from types import SimpleNamespace
 import pytest
 import pandas as pd
 from unittest.mock import MagicMock, patch
@@ -210,18 +213,29 @@ def test_offhours_market_summary_from_tdx_index_bars_ssot():
 
 
 
-def test_speak_text_syncs_alert_manager_voice_enabled():
-    """验证 _speak_text 播报时自动确保底层 AlertManager 的语音开关保持就绪"""
-    notifier = AlertNotifier.get_instance()
-    notifier.set_voice_enabled(True)
+def test_speak_text_respects_alert_manager_voice_enabled(monkeypatch):
+    from ats import alert_notifier
 
-    mgr = AlertManager()
-    mgr.voice_enabled = False  # 模拟被外界误关
-    mgr.enabled = False
+    notifier = SimpleNamespace(
+        is_voice_enabled=lambda: True, _voice_stop_event=threading.Event(),
+        _voice_lock=threading.Lock(), _voice_threads=[],
+    )
+    manager = SimpleNamespace(enabled=False, voice_enabled=False, speak=MagicMock())
+    monkeypatch.setattr("alert_manager.get_alert_manager", lambda: manager)
+    monkeypatch.setitem(sys.modules, "pythoncom", None)
+    message = "大盘成交量测试"
+    AlertNotifier._speak_text(notifier, message)
+    assert not notifier._voice_threads
 
-    with patch.object(mgr, "speak") as mock_speak:
-        notifier._speak_text("大盘成交量测试")
-        # 底层状态已被自愈为 True
-        assert mgr.voice_enabled is True
-        assert mgr.enabled is True
-        assert mock_speak.called
+    monkeypatch.setattr(alert_notifier, "_mute_audio_for_pytest", lambda: False)
+    for enabled, voice_enabled in ((False, True), (True, False), (True, True)):
+        manager.enabled = enabled
+        manager.voice_enabled = voice_enabled
+        AlertNotifier._speak_text(notifier, message)
+        worker = notifier._voice_threads[-1]
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert (manager.enabled, manager.voice_enabled) == (enabled, voice_enabled)
+        if not (enabled and voice_enabled):
+            manager.speak.assert_not_called()
+    manager.speak.assert_called_once_with(message, priority=0)

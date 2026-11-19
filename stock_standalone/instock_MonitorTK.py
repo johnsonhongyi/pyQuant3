@@ -10513,6 +10513,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 }
             self._cold_start = True # ⭐ [NEW] 冷启动标志
             self._sync_session = uuid.uuid4().hex
+            self.sync_version = self.sync_version_daily = -1
             self._last_attempt_content_fingerprint = None
             empty_wait_count = 0  # ⭐ [NEW] 初始/空数据重试缓冲计数器
             next_linkage_quote_send = 0.0
@@ -10753,8 +10754,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         logger.info('[send_df] 新交易日行情快照已变化，重置双轨差分基线并全量重发')
                         self._df_first_send_done = False
                         self._cold_start = True
-                        self.sync_version = 0
-                        self.sync_version_daily = 0
                         for attr in ('df_ui_prev', 'df_daily_prev'):
                             if hasattr(self, attr):
                                 delattr(self, attr)
@@ -10833,12 +10832,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         self._last_forced_sync_time = now
                         if hasattr(self, 'df_ui_prev'):
                             del self.df_ui_prev
-                        self.sync_version = 0
                         self._cold_start = True # 标记为全量重发
                         
                     self._last_send_df_hash = df_hash
                     # --- 🚀 [FIX 3] 增量计算逻辑优化与差分空值双向契约 (方案阶段 3) ---
                     is_cold = self._cold_start
+                    ui_prev = getattr(self, 'df_ui_prev', None)
+                    daily_prev = getattr(self, 'df_daily_prev', None)
+                    shares_daily_diff = cur_resample == 'd' and (is_cold or ui_prev is daily_prev)
                     if hasattr(self, 'df_ui_prev') and not is_cold and self.df_ui_prev is not None and not self.df_ui_prev.empty:
                         try:
                             ui_prev_aligned = _align_prev_index(self.df_ui_prev, df_ui)
@@ -10870,6 +10871,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                         "send_df_dataframe_diff:display",
                                         (time.perf_counter() - compare_start) * 1000.0,
                                     )
+                                if (not df_diff.empty and isinstance(df_diff.columns, pd.MultiIndex)
+                                        and df_diff.columns.nlevels >= 2
+                                        and 'self' in df_diff.columns.get_level_values(1)):
+                                    df_diff = df_diff.xs('self', axis=1, level=1)
                                 payload_to_send = df_diff
                                 if df_diff.empty:
                                     # logger.debug("[send_df] df_diff empty, skip sending this cycle")
@@ -10902,14 +10907,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             (time.perf_counter() - snapshot_copy_start) * 1000.0,
                         )
 
+                    # 同一会话内全量回退也要保持版本递增，否则 ATS 会丢弃旧版本全量。
+                    if msg_type != 'DF_DIFF_EMPTY':
+                        self.sync_version += 1
+
                     # --- 🚀 [ATS/PR DAILY FIX] 独立计算 26670/26671 日线数据包 ---
                     df_daily = df_bus_all
-                    if cur_resample == 'd':
+                    if shares_daily_diff:
                         msg_type_daily = msg_type
                         payload_daily_to_send = payload_to_send
                         self.df_daily_prev = self.df_ui_prev
                         self._df_daily_source_nulls = self._df_ui_source_nulls
-                        sync_version_daily = self.sync_version
                     else:
                         # 非日线周期下，计算日线的增量/全量
                         if hasattr(self, 'df_daily_prev') and self.df_daily_prev is not None and not self.df_daily_prev.empty and not is_cold:
@@ -10941,6 +10949,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                             "send_df_dataframe_diff:daily",
                                             (time.perf_counter() - compare_daily_start) * 1000.0,
                                         )
+                                    if (not df_diff_daily.empty and isinstance(df_diff_daily.columns, pd.MultiIndex)
+                                            and df_diff_daily.columns.nlevels >= 2
+                                            and 'self' in df_diff_daily.columns.get_level_values(1)):
+                                        df_diff_daily = df_diff_daily.xs('self', axis=1, level=1)
                                     payload_daily_to_send = df_diff_daily
                                     if df_diff_daily.empty:
                                         msg_type_daily = 'DF_DIFF_EMPTY'
@@ -10955,7 +10967,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         
                         daily_copy_start = time.perf_counter()
                         try:
-                            self.df_daily_prev = df_daily.copy()
+                            self.df_daily_prev = self.df_ui_prev if cur_resample == 'd' else df_daily.copy()
                             self._df_daily_source_nulls = daily_source_nulls
                         finally:
                             self._record_latency_sample(
@@ -10963,11 +10975,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 (time.perf_counter() - daily_copy_start) * 1000.0,
                             )
                         
-                        if msg_type_daily == 'UPDATE_DF_ALL':
-                            self.sync_version_daily = 0
-                        else:
-                            self.sync_version_daily = getattr(self, 'sync_version_daily', 0) + 1
-                        sync_version_daily = self.sync_version_daily
+                    if msg_type_daily != 'DF_DIFF_EMPTY':
+                        self.sync_version_daily += 1
+                    sync_version_daily = self.sync_version_daily
 
                     if 'code' not in df_ui.columns:
                         df_ui = df_ui.reset_index()
@@ -10984,14 +10994,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         except Exception:
                             pass
 
-                    # --- 🎁 封装版本化协议包 ---
-                    if msg_type == 'UPDATE_DF_ALL':
-                        self.sync_version = 0
-                    else:
-                        self.sync_version += 1
-                        
-                    # [NEW] 获取当前 TK 端生效的 resample 周期，并包含在推送协议中，用于对齐可视化界面状态
-                    cur_resample = str(self.global_values.getkey("resample") or 'd').lower().strip()
                     sync_package = {
                         'type': msg_type,
                         'data': payload_to_send,
@@ -11083,7 +11085,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
                                 header = struct.pack("!I", len(payload))
 
-                                if cur_resample == 'd':
+                                if shares_daily_diff and sync_version_daily == self.sync_version:
                                     payload_daily = payload
                                     header_daily = header
                                 else:
@@ -14641,6 +14643,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             # 🚀 [NEW] 注册策略完成回调，实现“数据更新后回调”需求
             if hasattr(self.live_strategy, 'strategy_callback'):
                 self.live_strategy.strategy_callback = lambda df: self._schedule_after(0, self.refresh_tree, df)
+            self.after_idle(self._warm_alert_popup_pool)
             
             logger.info("✅ 实时监控策略模块已启动 (已挂载实时刷新回调)")
         except Exception as e:
@@ -14667,7 +14670,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         return True
 
     def _drain_voice_alert_popups(self):
-        """单次调度按预算批量处理最多 6 只待弹窗股票，批尾统一触发一次重排与状态同步。"""
+        """按 UI 时间预算逐条消费，待处理项始终留在有界合并队列中。"""
         if getattr(self, '_is_closing', False):
             with self._voice_popup_lock:
                 self._voice_popup_pending.clear()
@@ -14681,50 +14684,62 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 self._voice_popup_drain_scheduled = False
             return
 
-        batch = []
-        with self._voice_popup_lock:
-            pending = self._voice_popup_pending
-            if not pending:
-                self._voice_popup_drain_scheduled = False
-                return
-            request = getattr(self, '_voice_visual_request', None)
-            speaking_code = request[0] if request else None
-            if speaking_code and speaking_code in pending:
-                batch.append(pending.pop(speaking_code))
-            max_batch = 6
-            while pending and len(batch) < max_batch:
-                k = next(iter(pending))
-                batch.append(pending.pop(k))
-            has_more = bool(pending)
-            if not has_more:
-                self._voice_popup_drain_scheduled = False
-
+        windows = getattr(self, 'active_alerts', ())
+        window_count = len(windows)
+        pinned_only = (window_count > 0 and window_count >= self._get_effective_max_alerts()
+                       and all(getattr(win, '_is_enlarged', False) and win.winfo_exists()
+                               for win in windows))
+        pending = self._voice_popup_pending
         changed = False
+        budget_used = False
         start_ts = time.perf_counter()
         try:
-            for idx, (code, name, msg) in enumerate(batch):
+            for _ in range(6):
                 if getattr(self, '_is_closing', False):
                     break
+                with self._voice_popup_lock:
+                    request = getattr(self, '_voice_visual_request', None)
+                    speaking = request[0] if request else None
+                    if pinned_only:
+                        pinned_codes = self.code_to_alert_win
+                        if speaking not in pinned_codes or speaking not in pending:
+                            speaking = next((code for code in pending if code in pinned_codes), None)
+                        key = speaking
+                    else:
+                        key = speaking if speaking in pending else next(iter(pending), None)
+                    if key is None:
+                        break
+                    code, name, msg = pending.pop(key)
                 try:
                     if self._show_alert_popup_fast(code, name, msg, defer_layout=True):
                         changed = True
                 except Exception as e:
                     logger.error(f"Popup error: {e}")
-                # 严格遵守主线程 12ms UI 切片预算，剩余回流给事件循环
-                if idx + 1 < len(batch) and (time.perf_counter() - start_ts) > 0.012:
-                    with self._voice_popup_lock:
-                        for rem_code, rem_name, rem_msg in batch[idx + 1:]:
-                            self._voice_popup_pending.setdefault(rem_code, (rem_code, rem_name, rem_msg))
-                        has_more = bool(self._voice_popup_pending)
-                        if has_more:
-                            self._voice_popup_drain_scheduled = True
+                if time.perf_counter() - start_ts >= 0.012:
+                    budget_used = True
                     break
         finally:
-            if changed and not getattr(self, '_is_closing', False):
-                self._update_alert_positions()
+            closing = getattr(self, '_is_closing', False)
+            with self._voice_popup_lock:
+                has_more = not closing and bool(pending) and (
+                    not pinned_only or any(code in self.code_to_alert_win for code in pending))
+                self._voice_popup_drain_scheduled = has_more
+            if changed and not closing:
+                if len(getattr(self, 'active_alerts', ())) != window_count or not window_count:
+                    self._update_alert_positions()
                 self._schedule_after(30, self._update_voice_active_codes, key="alert_voice_active_sync")
-            if has_more and not getattr(self, '_is_closing', False):
-                self._schedule_after(60, self._drain_voice_alert_popups, key="drain_voice_alert_popups")
+            if has_more:
+                self._schedule_after(16 if budget_used else 60, self._drain_voice_alert_popups,
+                                     key="drain_voice_alert_popups")
+
+    def _resume_pending_alert_popups(self):
+        if getattr(self, '_is_closing', False) or not getattr(self, '_voice_popup_pending', None):
+            return
+        with self._voice_popup_lock:
+            if self._voice_popup_drain_scheduled or not self._voice_popup_pending:
+                return
+            self._voice_popup_drain_scheduled = True
+        self.tk_dispatch_queue.put(self._drain_voice_alert_popups)
 
     def _on_voice_alert_ui(self, code, name, msg):
         """
@@ -15041,7 +15056,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             if win.winfo_exists():
                 win.attributes('-topmost', False)
 
-        win._alert_raise_job = win.after_idle(release_topmost)
+        win._alert_raise_job = win.after(350, release_topmost)
 
     def _trigger_alert_visual_effects(self, code, start=True, retry_count=0):
         """根据代码查找窗口并触发轻量静态视觉高亮（不重排网格、不切换 topmost、不抖动窗口）。"""
@@ -15395,6 +15410,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             if timer:
                 try:
                     win.after_cancel(timer)
+                    if attr == '_alert_raise_job' and win.winfo_exists():
+                        win.attributes('-topmost', False)
                 except Exception:
                     pass
                 setattr(win, attr, None)
@@ -15472,6 +15489,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         if not defer_layout and not batch_close:
             self._update_alert_positions()
+            if getattr(self, '_voice_popup_pending', None):
+                self._resume_pending_alert_popups()
 
         if not target_code or not getattr(self, 'live_strategy', None):
             return
@@ -15632,16 +15651,18 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._set_alert_detail_text(win, "⌛ 加载详情中...")
             self._async_update_alert_details(code, win)
 
-    def _find_recyclable_alert_window(self):
-        """查找最早的可回收存活窗口（排除正在播报与放大固定状态的窗口）。"""
+    def _find_recyclable_alert_window(self, allow_flashing=False):
+        """查找最早的可回收存活窗口（排除放大固定窗口；默认排除正在播报窗口）。"""
         speaking_code = getattr(self, '_voice_visual_code', None)
         for w in self.active_alerts:
             try:
                 if not (w and w.winfo_exists()):
                     continue
-                if getattr(w, 'is_flashing', False) or getattr(w, '_is_enlarged', False):
+                if getattr(w, '_is_enlarged', False):
                     continue
-                if self._normalize_alert_code(getattr(w, 'stock_code', '')) == speaking_code:
+                if not allow_flashing and getattr(w, 'is_flashing', False):
+                    continue
+                if not allow_flashing and self._normalize_alert_code(getattr(w, 'stock_code', '')) == speaking_code:
                     continue
                 return w
             except Exception:
@@ -15667,12 +15688,24 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if not hasattr(self, '_alert_win_pool'):
             self._alert_win_pool = []
 
-        # 1. 同股去重：直接原地更新现有窗口内容（不触发重排/置顶/震动）
+        # 1. 同股去重：原地更新内容并延寿/轻量置前，确保压在底层的弹窗在有新信号时可见
         existing_win = self.code_to_alert_win.get(code)
         if existing_win:
             try:
                 if existing_win.winfo_exists():
                     self._bind_alert_window_content(existing_win, code, name, msg, is_new=False)
+                    is_mapped = getattr(existing_win, 'winfo_ismapped', None)
+                    needs_show = (not getattr(existing_win, '_alert_mapped', True)
+                                  or (is_mapped is not None and not is_mapped()))
+                    if needs_show:
+                        existing_win.deiconify()
+                        existing_win._alert_mapped = True
+                    raise_fn = getattr(self, '_raise_alert_window', None)
+                    if raise_fn is not None:
+                        raise_fn(existing_win, use_topmost=needs_show)
+                    if (not getattr(existing_win, 'is_flashing', False)
+                            and getattr(existing_win, 'safety_close_timer', None)):
+                        self._schedule_alert_auto_close(existing_win)
                     return False
             except tk.TclError:
                 pass
@@ -15680,18 +15713,26 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 logger.debug(f"更新已有弹窗失败: {e}")
             self.code_to_alert_win.pop(code, None)
 
-        # 2. 容量管控：达到上限时直接原地接管最旧可回收槽位，零窗口创建/销毁、零重排闪烁
+        # 2. 容量管控：达到上限时原地接管最旧可回收槽位（全员播报时兜底接管最旧非放大窗口）
         max_slots = self._get_effective_max_alerts()
         if len(self.active_alerts) >= max_slots:
             self.active_alerts = [w for w in self.active_alerts if w and w.winfo_exists()]
         if len(self.active_alerts) >= max_slots:
-            victim = self._find_recyclable_alert_window()
+            victim = self._find_recyclable_alert_window(allow_flashing=False)
             if victim is None:
+                victim = self._find_recyclable_alert_window(allow_flashing=True)
+            if victim is None:
+                if not defer_layout:
+                    self._safe_on_voice_alert(code, name, msg)
                 return False
             old_code = getattr(victim, 'stock_code', None)
             if old_code:
                 self.code_to_alert_win.pop(old_code, None)
             self._cancel_alert_timers(victim)
+            if getattr(victim, 'is_flashing', False) and hasattr(victim, '_alert_title_label'):
+                victim._alert_title_label.configure(fg="white")
+            victim.is_flashing = False
+            victim.is_shaking = False
             self.code_to_alert_win[code] = victim
             self._bind_alert_window_content(victim, code, name, msg, is_new=True)
             try:
@@ -15702,6 +15743,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             if not getattr(victim, '_alert_mapped', True):
                 victim.deiconify()
                 victim._alert_mapped = True
+            raise_fn = getattr(self, '_raise_alert_window', None)
+            if raise_fn is not None:
+                raise_fn(victim, use_topmost=True)
             self._schedule_alert_auto_close(victim)
             return True
 
@@ -15803,7 +15847,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         else:
             threading.Thread(target=_fetch_task, daemon=True).start()
     
-    def _create_single_alert_popup(self, code, name, msg, defer_layout=False):
+    def _warm_alert_popup_pool(self):
+        """在策略就绪后的空闲时段预建一个隐藏窗口，预热 Tk 控件和字体。"""
+        if (self._is_closing or not self.alert_popup_var.get()
+                or self.active_alerts or self._alert_win_pool or self._voice_popup_pending):
+            return
+        self._create_single_alert_popup("", "提醒", "预警", defer_layout=True, prepare_only=True)
+
+    def _create_single_alert_popup(self, code, name, msg, defer_layout=False, prepare_only=False):
         """实际创建或从对象池复用单个弹窗。"""
         try:
             existing_win = self.code_to_alert_win.get(code)
@@ -15855,7 +15906,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 if not getattr(win, '_alert_mapped', False):
                     win.deiconify()
                     win._alert_mapped = True
-                win.lift()
+                self._raise_alert_window(win, use_topmost=True)
                 self.active_alerts.append(win)
                 if not defer_layout:
                     self._update_alert_positions()
@@ -15865,14 +15916,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
             # 池空：构建完整弹窗模板（所有回调动态读取 win.stock_code / win.stock_name 以支持后续复用）
             win = tk.Toplevel(self)
-            self.code_to_alert_win[code] = win
+            win.withdraw()
             win.stock_code = code
             win.stock_name = name
             win.overrideredirect(True)
-            win.attributes("-topmost", False)
-            win._alert_mapped = True
+            win._alert_mapped = False
             win.bind("<Button-1>", lambda event, w=win: self._raise_alert_window(w), add="+")
-            win.lift()
 
             win.geometry(target_geom)
             win._alert_layout_geometry = target_geom
@@ -15996,6 +16045,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     new_w, new_h = w._orig_width, w._orig_height
                     w._is_enlarged = False
                     self._schedule_alert_auto_close(w)
+                    if getattr(self, '_voice_popup_pending', None):
+                        self._resume_pending_alert_popups()
                 else:
                     new_w, new_h = w._orig_width * 2, w._orig_height * 2
                     w._is_enlarged = True
@@ -16130,8 +16181,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             text_box.config(state="disabled")
             win.text_box = text_box
 
-            self._bind_alert_window_content(win, code, name, msg, is_new=False)
-
             for widget in (win, frame, title_bar, title_label, btn_frame, text_box):
                 try:
                     widget.bind("<Key-q>", self.bring_all_alerts_to_front)
@@ -16139,6 +16188,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 except Exception:
                     pass
 
+            if prepare_only:
+                win.stock_code = None
+                win.stock_name = None
+                self._alert_win_pool.append(win)
+                return
+
+            self._bind_alert_window_content(win, code, name, msg, is_new=False)
+            self.code_to_alert_win[code] = win
+            win.deiconify()
+            win._alert_mapped = True
+            self._raise_alert_window(win, use_topmost=True)
             self.active_alerts.append(win)
             if not defer_layout:
                 self._update_alert_positions()
@@ -17578,7 +17638,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if getattr(self, '_is_closing', False):
             return cache
         now = time.monotonic()
-        if not force and now - getattr(self, '_win_scan_requested_t', -1) < getattr(self, '_win_scan_interval', 10.0):
+        if not force and now - getattr(self, '_win_scan_requested_t', -1) < getattr(self, '_win_scan_interval', 15.0):
             return cache
         gate = self.__dict__.setdefault('_win_scan_gate', threading.Lock())
         if not gate.acquire(blocking=False):
@@ -17591,13 +17651,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 # Force one fresh scan, including negative results when either app is closed.
                 res = self._scan_external_windows(force=force)
                 snapshot = dict(res)
-                # 若未在主枚举中捕获 ipo_detector，尝试轻量 fallback
-                if snapshot.get("ipo_detector", 0) == 0:
-                    try:
-                        from ats.ui.ipo_detector_ipc import find_ipo_detector_window
-                        snapshot['ipo_detector'] = find_ipo_detector_window() or 0
-                    except Exception:
-                        snapshot['ipo_detector'] = 0
                 external = self._scan_rotator_external_windows(snapshot)
                 if not getattr(self, '_is_closing', False):
                     self._win_cache = snapshot
@@ -17608,7 +17661,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             finally:
                 gate.release()
                 elapsed = time.monotonic() - started
-                self._win_scan_interval = max(10.0, min(30.0, elapsed * 5))
+                self._win_scan_interval = max(15.0, min(45.0, elapsed * 5))
                 completed = time.monotonic()
                 if elapsed > 0.5 and completed - getattr(self, '_last_win_scan_slow_log', 0) >= 60:
                     self._last_win_scan_slow_log = completed
@@ -17692,7 +17745,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         buf = ctypes.create_unicode_buffer(512)
         def enum_callback(hwnd, lParam):
             try:
-                # 🚀 极速过滤：非可见窗口或未响应挂起窗口直接短路跳过，彻底杜绝 GetWindowTextW 死等卡顿
+                # 🚀 极速过滤：非可见窗口、空标题窗口或未响应挂起窗口直接短路跳过，彻底杜绝 GetWindowTextW 死等卡顿
                 if not user32.IsWindowVisible(hwnd) or user32.IsHungAppWindow(hwnd):
                     return True
 
@@ -17714,7 +17767,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 if result.get("fusion_ladder", 0) == 0 and any(k in title for k in ("融合信号梯度", "Signal Fusion Ladder", "融合梯度")):
                     result["fusion_ladder"] = hwnd
 
-                if result.get("ipo_detector", 0) == 0 and any(k in title for k in ("新股次新", "次新超短", "IPO Detector")):
+                if result.get("ipo_detector", 0) == 0 and any(k in title for k in ("新股次新", "次新超短", "IPO Detector", "SBC 极限 10日 VWAP")):
                     result["ipo_detector"] = hwnd
 
                 # 全部命中时提前终止枚举

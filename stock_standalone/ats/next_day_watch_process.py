@@ -111,15 +111,13 @@ def _poll(root, manifest=None, sector_snapshot=None):
     now = time.localtime()
     today = time.strftime("%Y-%m-%d", now)
     try:
-        from sys_utils import get_app_root
         from next_day_anomaly_watch import (_pending_confirmation_events, _read_json,
             get_followup_candidates)
         # The parent supplies the physical deployment directory.
         data_dir = os.path.join(root, "datacsv")
         if isinstance(manifest, dict) and manifest.get('target_trade_date') == today:
             _accept_manifest(root, manifest)
-        pending_events = _pending_confirmation_events(
-            data_dir, today, _read_json(os.path.join(data_dir, "next_day_anomaly_eval_%s.json" % today), {}))
+        pending_events = _pending_confirmation_events(data_dir, today)
     except Exception as exc:
         logger.debug("[NextDayWatch][ATS_TDX] manifest check skipped: %s", exc)
         return {"events": []}

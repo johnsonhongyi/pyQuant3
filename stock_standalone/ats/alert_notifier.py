@@ -13,6 +13,11 @@ import logging
 import re
 from typing import Optional, Tuple, Dict, List, Any
 
+
+def _mute_audio_for_pytest() -> bool:
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+
+
 logger = logging.getLogger("ats.alert_notifier")
 
 try:
@@ -1540,7 +1545,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         if not text or not self.is_voice_enabled() or getattr(self, '_is_shutdown', False):
             return
         # 🛡️ 单测沙箱模式严禁向真实声卡输出物理语音
-        if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules):
+        if _mute_audio_for_pytest():
             return
 
         def _worker():

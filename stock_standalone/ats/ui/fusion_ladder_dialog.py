@@ -2062,11 +2062,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._live_timer.start(30000)
         if not perf_logger.disabled:
             self._ui_probe_samples = []
-            self._ui_probe_expected = time.monotonic() + 0.1
+            self._ui_probe_expected = time.monotonic() + 0.25
             self._ui_probe_timer = QTimer(self)
-            self._ui_probe_timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self._ui_probe_timer.setTimerType(Qt.TimerType.CoarseTimer)
             self._ui_probe_timer.timeout.connect(self._record_ui_event_lag)
-            self._ui_probe_timer.start(100)
+            self._ui_probe_timer.start(250)
 
         # 启动即初始化：每次打开窗口都保证跑一次（非交易时段自动豁免），绝不白板
         QTimer.singleShot(1200, self._startup_init_scan)
@@ -5232,10 +5232,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def _record_ui_event_lag(self) -> None:
         now = time.monotonic()
         if not self.isVisible() or self.isMinimized() or getattr(self, "is_hidden_state", False):
-            self._ui_probe_expected = now + 0.1
+            self._ui_probe_expected = now + 0.25
             return
         lag = max(0.0, now - self._ui_probe_expected)
-        self._ui_probe_expected += (int(lag / 0.1) + 1) * 0.1
+        self._ui_probe_expected += (int(lag / 0.25) + 1) * 0.25
         self._ui_probe_samples.append(lag * 1000)
         if len(self._ui_probe_samples) >= 100:
             values = sorted(self._ui_probe_samples)

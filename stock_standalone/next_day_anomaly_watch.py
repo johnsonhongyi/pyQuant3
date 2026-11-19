@@ -15,6 +15,7 @@ import os
 import tempfile
 import threading
 import time
+from copy import deepcopy
 from datetime import datetime
 from functools import wraps
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -26,6 +27,7 @@ _LOCK = threading.RLock()
 _LAST_CYCLE: Dict[str, float] = {}
 _HISTORY_INDEX_CACHE: Dict[str, Any] = {}
 _HISTORY_INDEX_TTL_SEC = 30.0
+_TRADE_DAY_INTERVAL_CACHE: Dict[Tuple[str, str], int] = {}
 _LIVE_OBSERVATIONS: Dict[str, Any] = {}
 _FEATURES = {
     "ch_dir", "ch_slope_deg", "ch_pos", "ch_lower", "td_sell",
@@ -221,6 +223,32 @@ def _timestamp_key(value: Optional[str]) -> str:
 
 def _read_json(path: str, default: Any) -> Any:
     return evaluation_store.read(path[:-3] if path.endswith('.gz') else path, default)
+
+
+_DEFAULT_READ_JSON = _read_json
+
+
+def _inspect_json(path: str, default: Any, extractor: Any) -> Any:
+    """Zero-deepcopy projection for read-only scans; preserves monkeypatched _read_json."""
+    if _read_json is not _DEFAULT_READ_JSON:
+        return extractor(_read_json(path, default))
+    clean_path = path[:-3] if path.endswith('.gz') else path
+    return evaluation_store.inspect(clean_path, default, extractor)
+
+
+def _trade_days_interval_cached(start_date: str, end_date: str) -> int:
+    key = (str(start_date), str(end_date))
+    with _LOCK:
+        cached = _TRADE_DAY_INTERVAL_CACHE.get(key)
+        if cached is not None:
+            return cached
+    from JohnsonUtil import commonTips as _cct
+    elapsed = int(_cct.a_trade_calendar.get_trade_days_interval(key[0], key[1]))
+    with _LOCK:
+        if len(_TRADE_DAY_INTERVAL_CACHE) >= 4096:
+            _TRADE_DAY_INTERVAL_CACHE.clear()
+        _TRADE_DAY_INTERVAL_CACHE[key] = elapsed
+    return elapsed
 
 
 def flush_pending_evaluations():
@@ -547,7 +575,8 @@ def _candidate_row_lookup(projection: Dict[str, Any], candidates: List[Dict[str,
 
 
 def _followup_is_terminal(item: Dict[str, Any]) -> bool:
-    status = item.get("candidate", {}).get("status")
+    candidate = item.get("candidate")
+    status = candidate.get("status") if isinstance(candidate, dict) else None
     if status in {"EARLY_VALID", "DELAYED", "MISSED"}:
         return True
     # Missing evidence on the target day does not end the frozen followup window.
@@ -565,46 +594,63 @@ def _history_manifest_index(data_dir: str, asof_date: str) -> List[Dict[str, Any
         if not cached or now_mono >= cached.get("expires_at", 0):
             manifests = []
             for path in evaluation_store.paths(os.path.join(data_dir, "next_day_anomaly_watch_*.json")):
-                watch = _read_json(path, {})
-                trade_date = str(watch.get("target_trade_date", ""))
-                candidates = watch.get("candidates", [])
-                if trade_date and isinstance(candidates, list):
+                watch = _inspect_json(
+                    path,
+                    {},
+                    lambda doc: (
+                        str(doc.get("target_trade_date", "")),
+                        deepcopy(doc["candidates"]) if isinstance(doc.get("candidates"), list) else [],
+                    ) if isinstance(doc, dict) else ("", []),
+                )
+                trade_date, candidates = watch
+                if trade_date and candidates:
                     eval_path = os.path.join(data_dir, "next_day_anomaly_eval_%s.json" % trade_date)
-                    evaluation = _read_json(eval_path, {})
-                    items = evaluation.get("candidates", {}) if isinstance(evaluation, dict) else {}
-                    fully_terminal = bool(candidates)
-                    for candidate in candidates:
-                        key = str(candidate.get("code", "")) + ":" + str(candidate.get("strategy_id", ""))
-                        item = items.get(key, {})
-                        pending_confirmation = any(
-                            event.get("type") == "NEXT_DAY_WATCH_CONFIRM" and not event.get("delivered")
-                            for event in item.get("events", []) if isinstance(event, dict))
-                        if not _followup_is_terminal(item) or pending_confirmation:
-                            fully_terminal = False
-                            break
-                    if fully_terminal:
+
+                    def _check_fully_terminal(evaluation: Any, _cands=candidates) -> bool:
+                        items = evaluation.get("candidates", {}) if isinstance(evaluation, dict) else {}
+                        for candidate in _cands:
+                            key = str(candidate.get("code", "")) + ":" + str(candidate.get("strategy_id", ""))
+                            item = items.get(key, {})
+                            pending_confirmation = any(
+                                event.get("type") == "NEXT_DAY_WATCH_CONFIRM" and not event.get("delivered")
+                                for event in item.get("events", []) if isinstance(event, dict))
+                            if not _followup_is_terminal(item) or pending_confirmation:
+                                return False
+                        return True
+
+                    if _inspect_json(eval_path, {}, _check_fully_terminal):
                         continue
                     manifests.append({"date": trade_date, "path": path, "candidates": candidates})
             cached = {"expires_at": now_mono + _HISTORY_INDEX_TTL_SEC, "manifests": manifests}
             _HISTORY_INDEX_CACHE[cache_key] = cached
 
+        if cached.get("asof_date") == asof_date:
+            return cached["effective"]
+
         effective = []
+        intervals_loaded = True
         for manifest in cached["manifests"]:
             if manifest["date"] >= asof_date:
+                continue
+            try:
+                elapsed = _trade_days_interval_cached(manifest["date"], asof_date)
+            except Exception:
+                intervals_loaded = False
+                continue
+            if elapsed < 1:
                 continue
             scheduled = []
             for candidate in manifest["candidates"]:
                 try:
                     horizon = max(1, int(candidate.get("followup_trading_days", 3)))
-                    from JohnsonUtil import commonTips as _cct
-                    elapsed = int(_cct.a_trade_calendar.get_trade_days_interval(manifest["date"], asof_date))
                 except Exception:
                     continue
-                if elapsed >= 1:
-                    scheduled.append((candidate, elapsed, horizon))
+                scheduled.append((candidate, elapsed, horizon))
             if scheduled:
                 effective.append({"date": manifest["date"], "eval_path": os.path.join(
                     data_dir, "next_day_anomaly_eval_%s.json" % manifest["date"]), "scheduled": scheduled})
+        if intervals_loaded:
+            cached.update(asof_date=asof_date, effective=effective)
         return effective
 
 
@@ -612,34 +658,47 @@ def get_followup_candidates(data_dir: str, asof_date: str) -> List[Dict[str, Any
     """Return only unresolved candidates whose frozen trading-day window is active."""
     active = []
     for cohort in _history_manifest_index(data_dir, asof_date):
-        evaluation = _read_json(cohort["eval_path"], {})
-        items = evaluation.get("candidates", {}) if isinstance(evaluation, dict) else {}
-        for candidate, elapsed, horizon in cohort["scheduled"]:
-            key = str(candidate.get("code", "")) + ":" + str(candidate.get("strategy_id", ""))
-            item = items.get(key, {})
-            if _followup_is_terminal(item):
-                continue
-            types = {event.get("type") for event in item.get("events", []) if isinstance(event, dict)}
-            if types.intersection({"DAY_MISS", "UNVERIFIABLE"}) and not types.intersection({"DELAYED", "MISSED"}):
-                active.append(candidate)
-    return active
+        def _extract_followup(evaluation: Any, _scheduled=cohort["scheduled"]) -> List[Dict[str, Any]]:
+            items = evaluation.get("candidates", {}) if isinstance(evaluation, dict) else {}
+            found = []
+            for candidate, _elapsed, _horizon in _scheduled:
+                key = str(candidate.get("code", "")) + ":" + str(candidate.get("strategy_id", ""))
+                item = items.get(key, {})
+                if _followup_is_terminal(item):
+                    continue
+                types = {event.get("type") for event in item.get("events", []) if isinstance(event, dict)}
+                if types.intersection({"DAY_MISS", "UNVERIFIABLE"}) and not types.intersection({"DELAYED", "MISSED"}):
+                    found.append(candidate)
+            return found
+
+        active.extend(_inspect_json(cohort["eval_path"], {}, _extract_followup))
+    return deepcopy(active)
 
 
-def _pending_confirmation_events(data_dir: str, target_date: str, current_evaluation: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _pending_confirmation_events(
+    data_dir: str, target_date: str, current_evaluation: Optional[Dict[str, Any]] = None
+) -> List[Dict[str, Any]]:
     events = []
     seen = set()
-    evaluations = [(target_date, current_evaluation)]
-    for cohort in _history_manifest_index(data_dir, target_date):
-        evaluations.append((cohort["date"], _read_json(cohort["eval_path"], {})))
-    for _date, evaluation in evaluations:
+
+    def _collect_pending(evaluation: Any) -> None:
         candidates = evaluation.get("candidates", {}) if isinstance(evaluation, dict) else {}
         for item in candidates.values():
             for event in item.get("events", []):
                 event_id = str(event.get("event_id", ""))
                 if (event.get("type") == "NEXT_DAY_WATCH_CONFIRM" and event_id
                         and not event.get("delivered") and event_id not in seen):
-                    events.append(event)
                     seen.add(event_id)
+                    events.append(deepcopy(event))
+
+    if current_evaluation is None:
+        path = os.path.join(data_dir, "next_day_anomaly_eval_%s.json" % target_date)
+        _inspect_json(path, {}, _collect_pending)
+    else:
+        _collect_pending(current_evaluation)
+
+    for cohort in _history_manifest_index(data_dir, target_date):
+        _inspect_json(cohort["eval_path"], {}, _collect_pending)
     return events
 
 
@@ -1192,7 +1251,9 @@ def run_cycle(df: Any, *, config_path: str, data_dir: str, asof_date: str,
                 if not item:
                     continue
                 prior_types = {event.get("type") for event in item.get("events", []) if isinstance(event, dict)}
-                tracked = item.get("candidate", candidate)
+                tracked = item.get("candidate")
+                if not isinstance(tracked, dict):
+                    tracked = item["candidate"] = dict(candidate)
                 if _followup_is_terminal(item):
                     continue
                 code = str(candidate.get("code", ""))

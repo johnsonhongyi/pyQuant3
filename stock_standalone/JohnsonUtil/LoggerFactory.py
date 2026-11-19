@@ -677,6 +677,24 @@ def _ensure_listener_started(log_f, show_detail=True):
 # 全局保存上一次 log_f
 _GLOBAL_LAST_LOG_F = None
 
+def _role_log_path(logpath):
+    if logpath != 'instock_tk.log':
+        return logpath
+    entry = os.path.splitext(os.path.basename(sys.argv[0] if sys.argv else ''))[0].lower()
+    args = sys.argv[1:]
+    if entry == 'run_ipo_detector' or os.environ.get('ATS_IPO_SUBPROCESS') == '1' or any(
+            arg in ('--ipo-detector', '--subnew-detector', '--ipo', '--subnew') for arg in args):
+        filename = 'instock_ipo.log'
+    elif entry == 'run_sbc' or os.environ.get('ATS_SBC_SUBPROCESS') == '1' or any(
+            arg in ('--sbc', '--sbc-hold', '--hold-sbc', '--hold') for arg in args):
+        filename = 'instock_sbc.log'
+    elif entry == 'run_ats' or entry == 'ats' or entry.startswith('ats_terminal'):
+        filename = 'instock_ats.log'
+    else:
+        return logpath
+    return filename
+
+
 def getLogger(name=None, logpath='instock_tk.log', show_detail=True, level=None):
     """
     获取全局 logger，支持多进程/多线程
@@ -703,7 +721,7 @@ def getLogger(name=None, logpath='instock_tk.log', show_detail=True, level=None)
         _GLOBAL_LOG_NAME = "instock_TK.log"
 
     # 确定 log 文件路径
-    log_f = logpath if logpath else get_log_file(log_n=_GLOBAL_LOG_NAME)
+    log_f = _role_log_path(logpath) if logpath else get_log_file(log_n=_GLOBAL_LOG_NAME)
     # log_f = get_log_file(logpath) if logpath else get_log_file(log_n=_GLOBAL_LOG_NAME)
 
     # print(f'log_f: {log_f}')

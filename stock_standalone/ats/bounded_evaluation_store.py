@@ -161,6 +161,13 @@ class EvaluationStore:
         return False
 
     def read(self, path, default):
+        return self._read_internal(path, default, extractor=None)
+
+    def inspect(self, path, default, extractor):
+        """Project a published snapshot without mutating it or returning mutable aliases."""
+        return self._read_internal(path, default, extractor=extractor)
+
+    def _read_internal(self, path, default, extractor=None):
         path = os.path.abspath(path)
         version = _version(path)
         val_to_copy = None
@@ -176,9 +183,9 @@ class EvaluationStore:
             else:
                 need_disk_read = True
 
-        # ⚡ 锁外执行 deepcopy，持锁时间仅为微秒级引用提取
+        # Writers replace the published value. Neither copying nor scanning needs the store lock.
         if not need_disk_read:
-            return safe_deepcopy(val_to_copy)
+            return extractor(val_to_copy) if extractor is not None else safe_deepcopy(val_to_copy)
 
         # 锁外加载磁盘与解压解析，彻底避免长持锁阻塞其他读写者
         try:
@@ -216,9 +223,7 @@ class EvaluationStore:
                     self._started = True
                     threading.Thread(target=self._flush_loop, daemon=True, name='ATS-ArchiveCache').start()
                 val_to_return = value
-
-        # 锁外 deepcopy 结果并返回
-        return safe_deepcopy(val_to_return)
+        return extractor(val_to_return) if extractor is not None else safe_deepcopy(val_to_return)
 
     def peek(self, path, default=None):
         """Read only this process's memory; safe for GUI callers."""
