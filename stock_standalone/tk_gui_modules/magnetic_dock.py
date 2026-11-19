@@ -1,0 +1,2948 @@
+# -*- coding: utf-8 -*-
+"""
+统一磁吸窗口与自适应把手分组协调引擎 (TK 信号面板 + ATS 全量磁吸窗口 SSOT)
+
+核心能力:
+1. 自动识别多显示器可用工作区与 Windows 任务栏位置 (支持固定与自动隐藏任务栏自动避让)。
+2. 解决顶部(以及双屏左右/底边)磁吸隐藏后不可见/穿屏/重叠的根因:
+   - 隐藏态不再把大窗口强行推到屏幕外负坐标，而是在对应屏幕安全边缘内侧显示独立、置顶、高可见的「自适应磁吸把手条」。
+   - 仅以把手条作为隐藏态磁吸触发区，告别全窗宽/高误触与叠罗汉。
+3. 按 (显示器, 边框: left/right/top/bottom) 自动分组，同侧多个窗口的把手长度、位置与触发区自动均分防重叠。
+4. 统一快捷键操作:
+   - F 键: 自动按所在屏幕边框分组、吸附归边、自适应整理同侧窗口位置分布与把手排布。
+   - Q 键: 同侧分组所有磁吸窗口最前显示；再次按 Q 键触发同侧同组全部磁吸隐藏。
+5. 跨框架(PyQt6 + Tkinter)与跨进程(TK 主控 + ATS 终端)轻量级槽位避让与组命令协同。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import logging
+import os
+import sys
+import tempfile
+import time
+import weakref
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
+
+VALID_EDGES = ("left", "right", "top", "bottom")
+EDGE_LABELS = {
+    "left": "左侧",
+    "right": "右侧",
+    "top": "顶部",
+    "bottom": "底部",
+}
+
+RectTuple = Tuple[int, int, int, int]  # (x, y, width, height)
+
+
+@dataclass(frozen=True)
+class ScreenWorkArea:
+    """单个显示器的全屏/可用工作区与任务栏安全边界描述。"""
+
+    screen_id: str
+    monitor_index: int
+    monitor_rect: RectTuple
+    work_rect: RectTuple
+    safe_rect: RectTuple
+    taskbar_edges: Tuple[str, ...] = ()
+    taskbar_autohide: bool = False
+    dpr: float = 1.0
+
+
+@dataclass(frozen=True)
+class HandleSlotRequest:
+    """单个磁吸窗口在同侧分组中的把手槽位申请。"""
+
+    entry_id: str
+    preferred_center_ratio: float  # [0.0, 1.0] 沿该边的期望中心比例
+    title: str = ""
+    order_hint: int = 0
+
+
+@dataclass(frozen=True)
+class WindowArrangeSpec:
+    """按 F 键自动整理展开态窗口分布时的输入规格。"""
+
+    entry_id: str
+    rect: RectTuple
+    min_width: int = 320
+    min_height: int = 220
+    title: str = ""
+
+
+# ==============================================================================
+# 1. Windows 任务栏检测与多屏安全工作区计算 (纯函数 / Win32 安全降级)
+# ==============================================================================
+
+_TASKBAR_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def get_win32_taskbar_info(cache_ttl: float = 2.0) -> Dict[str, Any]:
+    """
+    识别 Windows 主任务栏的位置、矩形与自动隐藏状态。
+    使用 SHAppBarMessage(ABM_GETTASKBARPOS / ABM_GETSTATE)，失败时安全降级，永不抛异常。
+    """
+    now = time.monotonic()
+    if _TASKBAR_CACHE["data"] is not None and (now - _TASKBAR_CACHE["ts"]) < cache_ttl:
+        return dict(_TASKBAR_CACHE["data"])
+
+    result: Dict[str, Any] = {
+        "edge": None,
+        "rect": None,
+        "autohide": False,
+    }
+    if sys.platform != "win32":
+        _TASKBAR_CACHE["ts"] = now
+        _TASKBAR_CACHE["data"] = result
+        return dict(result)
+
+    try:
+        from ctypes import wintypes
+
+        ABM_GETSTATE = 0x00000004
+        ABM_GETTASKBARPOS = 0x00000005
+        ABS_AUTOHIDE = 0x00000001
+        EDGE_MAP = {0: "left", 1: "top", 2: "right", 3: "bottom"}
+
+        class APPBARDATA(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("hWnd", wintypes.HWND),
+                ("uCallbackMessage", wintypes.UINT),
+                ("uEdge", wintypes.UINT),
+                ("rc", wintypes.RECT),
+                ("lParam", wintypes.LPARAM),
+            ]
+
+        shell32 = ctypes.windll.shell32
+        user32 = ctypes.windll.user32
+        shell32.SHAppBarMessage.argtypes = [wintypes.DWORD, ctypes.POINTER(APPBARDATA)]
+        shell32.SHAppBarMessage.restype = ctypes.c_size_t
+        tray_hwnd = user32.FindWindowW("Shell_TrayWnd", None)
+
+        abd = APPBARDATA()
+        abd.cbSize = ctypes.sizeof(APPBARDATA)
+        abd.hWnd = tray_hwnd
+
+        state = shell32.SHAppBarMessage(ABM_GETSTATE, ctypes.byref(abd))
+        result["autohide"] = bool(state & ABS_AUTOHIDE)
+
+        abd_pos = APPBARDATA()
+        abd_pos.cbSize = ctypes.sizeof(APPBARDATA)
+        abd_pos.hWnd = tray_hwnd
+        if shell32.SHAppBarMessage(ABM_GETTASKBARPOS, ctypes.byref(abd_pos)):
+            result["edge"] = EDGE_MAP.get(int(abd_pos.uEdge))
+            rc = abd_pos.rc
+            w = max(0, int(rc.right - rc.left))
+            h = max(0, int(rc.bottom - rc.top))
+            result["rect"] = (int(rc.left), int(rc.top), w, h)
+        elif tray_hwnd:
+            rc = wintypes.RECT()
+            if user32.GetWindowRect(tray_hwnd, ctypes.byref(rc)):
+                w = max(0, int(rc.right - rc.left))
+                h = max(0, int(rc.bottom - rc.top))
+                result["rect"] = (int(rc.left), int(rc.top), w, h)
+                # 兜底推算主任务栏方位
+                if w > h:
+                    result["edge"] = "top" if rc.top <= 4 else "bottom"
+                else:
+                    result["edge"] = "left" if rc.left <= 4 else "right"
+    except Exception as exc:
+        logger.debug("[MagneticDock] get_win32_taskbar_info fallback: %s", exc)
+
+    _TASKBAR_CACHE["ts"] = now
+    _TASKBAR_CACHE["data"] = result
+    return dict(result)
+
+
+def _rect_intersects(a: RectTuple, b: RectTuple) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+
+def build_screen_work_area(
+    monitor_rect: RectTuple,
+    work_rect: RectTuple,
+    monitor_index: int = 0,
+    taskbar_info: Optional[Dict[str, Any]] = None,
+    dpr: float = 1.0,
+    autohide_pad: int = 6,
+) -> ScreenWorkArea:
+    """
+    根据显示器的物理/逻辑全屏矩形与工作区矩形，识别任务栏所在边并计算最终磁吸安全区。
+    - 固定任务栏：work_rect 本身已扣除任务栏区域，直接沿 work_rect 边缘避让。
+    - 自动隐藏任务栏：若该屏包含自动隐藏任务栏，则在任务栏侧额外留出 autohide_pad 像素安全间距。
+    """
+    mx, my, mw, mh = (int(monitor_rect[0]), int(monitor_rect[1]), max(1, int(monitor_rect[2])), max(1, int(monitor_rect[3])))
+    wx, wy, ww, wh = (int(work_rect[0]), int(work_rect[1]), max(1, int(work_rect[2])), max(1, int(work_rect[3])))
+
+    edges: List[str] = []
+    if wx > mx:
+        edges.append("left")
+    if wy > my:
+        edges.append("top")
+    if (wx + ww) < (mx + mw):
+        edges.append("right")
+    if (wy + wh) < (my + mh):
+        edges.append("bottom")
+
+    sx, sy, sw, sh = wx, wy, ww, wh
+    tb_autohide = False
+    if taskbar_info:
+        tb_edge = taskbar_info.get("edge")
+        tb_rect = taskbar_info.get("rect")
+        tb_autohide = bool(taskbar_info.get("autohide", False))
+        # 判断主任务栏是否落在本显示器（考虑 DPR 换算）
+        on_this_monitor = False
+        if tb_rect and tb_edge in VALID_EDGES:
+            scale = max(0.5, float(dpr or 1.0))
+            scaled_tb = (
+                int(round(tb_rect[0] / scale)),
+                int(round(tb_rect[1] / scale)),
+                max(1, int(round(tb_rect[2] / scale))),
+                max(1, int(round(tb_rect[3] / scale))),
+            )
+            if _rect_intersects(monitor_rect, tb_rect) or _rect_intersects(monitor_rect, scaled_tb):
+                on_this_monitor = True
+        elif tb_edge in VALID_EDGES and monitor_index == 0:
+            on_this_monitor = True
+
+        if on_this_monitor and tb_edge in VALID_EDGES:
+            if tb_edge not in edges:
+                edges.append(tb_edge)
+            if tb_autohide and autohide_pad > 0:
+                if tb_edge == "left" and sx == mx:
+                    sx += autohide_pad
+                    sw = max(100, sw - autohide_pad)
+                elif tb_edge == "right" and (sx + sw) == (mx + mw):
+                    sw = max(100, sw - autohide_pad)
+                elif tb_edge == "top" and sy == my:
+                    sy += autohide_pad
+                    sh = max(100, sh - autohide_pad)
+                elif tb_edge == "bottom" and (sy + sh) == (my + mh):
+                    sh = max(100, sh - autohide_pad)
+
+    screen_id = f"mon:{int(monitor_index)}"
+    return ScreenWorkArea(
+        screen_id=screen_id,
+        monitor_index=int(monitor_index),
+        monitor_rect=(mx, my, mw, mh),
+        work_rect=(wx, wy, ww, wh),
+        safe_rect=(sx, sy, sw, sh),
+        taskbar_edges=tuple(edges),
+        taskbar_autohide=tb_autohide,
+        dpr=float(dpr or 1.0),
+    )
+
+
+def get_win32_monitor_areas_for_tk(hwnd: Optional[int] = None) -> Tuple[List[ScreenWorkArea], Optional[ScreenWorkArea]]:
+    """供 Tkinter 窗口查询所有显示器的工作区及当前窗口所在显示器。"""
+    tb = get_win32_taskbar_info()
+    if sys.platform != "win32":
+        fallback = build_screen_work_area((0, 0, 1920, 1080), (0, 0, 1920, 1040), 0, tb)
+        return [fallback], fallback
+
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        monitors: List[Tuple[int, RectTuple, RectTuple]] = []
+
+        MONITORENUMPROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+
+        def _cb(hmon, _hdc, _lprect, _lparam):
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                m = info.rcMonitor
+                w = info.rcWork
+                monitors.append((
+                    int(hmon),
+                    (int(m.left), int(m.top), int(m.right - m.left), int(m.bottom - m.top)),
+                    (int(w.left), int(w.top), int(w.right - w.left), int(w.bottom - w.top)),
+                ))
+            return True
+
+        user32.EnumDisplayMonitors(None, None, MONITORENUMPROC(_cb), 0)
+        if not monitors:
+            raise RuntimeError("EnumDisplayMonitors returned empty")
+
+        # 按 (left, top) 确定性排序，与 Qt 多屏排序一致
+        monitors.sort(key=lambda item: (item[1][0], item[1][1]))
+        target_hmon = int(user32.MonitorFromWindow(int(hwnd), 2)) if hwnd else monitors[0][0]
+
+        areas: List[ScreenWorkArea] = []
+        current_area: Optional[ScreenWorkArea] = None
+        for idx, (hmon, m_rect, w_rect) in enumerate(monitors):
+            area = build_screen_work_area(m_rect, w_rect, monitor_index=idx, taskbar_info=tb, dpr=1.0)
+            areas.append(area)
+            if hmon == target_hmon:
+                current_area = area
+        return areas, (current_area or areas[0])
+    except Exception as exc:
+        logger.debug("[MagneticDock] get_win32_monitor_areas_for_tk fallback: %s", exc)
+        fallback = build_screen_work_area((0, 0, 1920, 1080), (0, 0, 1920, 1040), 0, tb)
+        return [fallback], fallback
+
+
+def is_win32_hwnd_alive(hwnd: int) -> bool:
+    """检查指定 Win32 HWND 是否仍存在。"""
+    if not hwnd or sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.user32.IsWindow(int(hwnd)))
+    except Exception:
+        return False
+
+
+def ensure_win32_topmost_noactivate(hwnd: int) -> None:
+    """无侵入将指定窗口维持在 HWND_TOPMOST 层级且不抢占焦点。"""
+    if not hwnd or sys.platform != "win32":
+        return
+    try:
+        HWND_TOPMOST = -1
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+        ctypes.windll.user32.SetWindowPos(
+            int(hwnd),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# 2. 纯几何算法：四边吸附检测、自适应把手防重叠排布、F 键同侧窗口分布整理
+# ==============================================================================
+
+
+def _clamp(val: int, low: int, high: int) -> int:
+    if high < low:
+        return low
+    return max(low, min(high, val))
+
+
+def detect_edge_for_rect(
+    frame_rect: RectTuple,
+    client_rect: RectTuple,
+    safe_rect: RectTuple,
+    margin: int = 35,
+    allow_bottom: bool = True,
+    force_nearest: bool = False,
+) -> Tuple[Optional[str], RectTuple]:
+    """
+    检测窗口贴靠的最近安全边框 (top/bottom/left/right)，返回 (edge, target_client_rect)。
+    - 同时考量 frame_rect 与 client_rect，解决带标题栏窗口贴顶/贴底偏移导致的吸附不准问题。
+    - 贴齐后的坐标严格保证在 safe_rect 内（自动避让 Windows 任务栏）。
+    - 当 force_nearest=True（如用户按 F 键手动触发分组归边）时，无视 margin 强制吸附到最近边。
+    """
+    fx, fy, fw, fh = frame_rect
+    cx, cy, cw, ch = client_rect
+    sx, sy, sw, sh = safe_rect
+
+    # 窗口边框与客户区差值：
+    # - Windows 10/11 下左右下 ~7px 属于透明 DWM 阴影（offscreen 下为 2px 虚拟边），贴边不应向内留缝；
+    # - 仅当存在真实实心标题栏 (top_pad >= 16) 时补偿顶部标题栏高度，防止贴顶切掉标题栏。
+    raw_top_pad = max(0, cy - fy)
+    top_pad = raw_top_pad if raw_top_pad >= 16 else 0
+
+    s_right = sx + sw
+    s_bottom = sy + sh
+
+    d_top = min(abs(fy - sy), abs(cy - sy))
+    d_left = min(abs(fx - sx), abs(cx - sx))
+    d_right = min(abs((fx + fw) - s_right), abs((cx + cw) - s_right))
+    candidates: List[Tuple[int, str]] = [
+        (d_top, "top"),
+        (d_left, "left"),
+        (d_right, "right"),
+    ]
+    if allow_bottom:
+        d_bottom = min(abs((fy + fh) - s_bottom), abs((cy + ch) - s_bottom))
+        candidates.append((d_bottom, "bottom"))
+
+    min_dist, best_edge = min(candidates, key=lambda item: item[0])
+    if not force_nearest and min_dist >= margin:
+        return None, client_rect
+
+    # 计算贴齐后的 client 目标位置，同时钳制在 safe_rect 内部，避免穿屏/被任务栏遮挡
+    min_cx = sx
+    max_cx = max(min_cx, s_right - cw)
+    min_cy = sy + top_pad
+    max_cy = max(min_cy, s_bottom - ch)
+
+    target_x = _clamp(cx, min_cx, max_cx)
+    target_y = _clamp(cy, min_cy, max_cy)
+
+    if best_edge == "top":
+        target_y = min_cy
+    elif best_edge == "bottom":
+        target_y = max_cy
+    elif best_edge == "left":
+        target_x = min_cx
+    elif best_edge == "right":
+        target_x = max_cx
+
+    return best_edge, (int(target_x), int(target_y), int(cw), int(ch))
+
+
+def compute_axis_ratio(edge: str, rect: RectTuple, safe_rect: RectTuple) -> float:
+    """计算窗口中心在所属边框轴线上的归一化比例 [0.0, 1.0]。"""
+    rx, ry, rw, rh = rect
+    sx, sy, sw, sh = safe_rect
+    if edge in ("top", "bottom"):
+        center = rx + rw * 0.5
+        span = max(1.0, float(sw))
+        return max(0.0, min(1.0, (center - sx) / span))
+    center = ry + rh * 0.5
+    span = max(1.0, float(sh))
+    return max(0.0, min(1.0, (center - sy) / span))
+
+
+def compute_adaptive_handles(
+    edge: str,
+    safe_rect: RectTuple,
+    items: Sequence[HandleSlotRequest],
+    *,
+    horizontal_thickness: int = 18,
+    vertical_thickness: int = 20,
+    preferred_horizontal_len: int = 148,
+    preferred_vertical_len: int = 126,
+    min_handle_len: int = 56,
+    gap: int = 8,
+    corner_pad: int = 28,
+    distribute_evenly: bool = False,
+) -> Dict[str, RectTuple]:
+    """
+    为同屏幕同边框的所有磁吸窗口计算自适应、严格不重叠且完全位于 safe_rect 内的把手矩形。
+
+    不变量保证:
+    1. 所有把手完全落在 safe_rect 内部（顶部把手位于 y=safe.top，绝无负坐标不可见问题）。
+    2. 任意两个同侧把手严格不重叠。
+    3. 窗口增多时自动缩减单条把手长度，释放空间避免拥挤。
+    """
+    if not items or edge not in VALID_EDGES:
+        return {}
+
+    sx, sy, sw, sh = safe_rect
+    is_horizontal = edge in ("top", "bottom")
+    axis_origin = sx if is_horizontal else sy
+    axis_total = sw if is_horizontal else sh
+    pref_len = preferred_horizontal_len if is_horizontal else preferred_vertical_len
+    thickness = horizontal_thickness if is_horizontal else vertical_thickness
+
+    pad = min(corner_pad, max(4, axis_total // 12))
+    avail_start = axis_origin + pad
+    avail_end = axis_origin + axis_total - pad
+    avail_span = max(40, avail_end - avail_start)
+
+    ordered = sorted(
+        items,
+        key=lambda it: (round(float(it.preferred_center_ratio), 4), int(it.order_hint), str(it.entry_id)),
+    )
+    count = len(ordered)
+
+    # 自适应计算单条把手长度与间距
+    eff_gap = gap if count <= 1 else min(gap, max(2, avail_span // (count * 10)))
+    total_gap = eff_gap * max(0, count - 1)
+    max_per_item = max(24, (avail_span - total_gap) // count)
+    if max_per_item >= pref_len:
+        handle_len = pref_len
+    elif max_per_item >= min_handle_len:
+        handle_len = max_per_item
+    else:
+        handle_len = max(28, max_per_item)
+
+    if distribute_evenly or (count * handle_len + total_gap >= avail_span - 8):
+        # 均分居中排布（或高密度满排），整齐清晰
+        group_span = count * handle_len + total_gap
+        start_pos = avail_start + max(0, (avail_span - group_span) // 2)
+        positions: List[int] = []
+        cursor = start_pos
+        for _ in range(count):
+            positions.append(cursor)
+            cursor += handle_len + eff_gap
+    else:
+        # 尽量贴近原窗口沿边位置，同时前向+后向双遍推挤消除任何重叠
+        positions = []
+        for it in ordered:
+            ratio = max(0.0, min(1.0, float(it.preferred_center_ratio)))
+            desired_center = avail_start + ratio * avail_span
+            pos = int(round(desired_center - handle_len * 0.5))
+            pos = _clamp(pos, avail_start, avail_end - handle_len)
+            positions.append(pos)
+
+        # 前向推挤
+        for i in range(1, count):
+            min_allowed = positions[i - 1] + handle_len + eff_gap
+            if positions[i] < min_allowed:
+                positions[i] = min_allowed
+
+        # 后向回拉（若末尾超出 avail_end）
+        overflow = (positions[-1] + handle_len) - avail_end
+        if overflow > 0:
+            positions[-1] -= overflow
+            for i in range(count - 2, -1, -1):
+                max_allowed = positions[i + 1] - handle_len - eff_gap
+                if positions[i] > max_allowed:
+                    positions[i] = max_allowed
+
+        # 最终安全钳制
+        if positions[0] < avail_start:
+            shift = avail_start - positions[0]
+            positions = [p + shift for p in positions]
+
+    result: Dict[str, RectTuple] = {}
+    for it, pos in zip(ordered, positions):
+        pos = _clamp(int(pos), avail_start, max(avail_start, avail_end - handle_len))
+        if edge == "top":
+            rect = (pos, sy, handle_len, min(thickness, sh))
+        elif edge == "bottom":
+            rect = (pos, sy + sh - min(thickness, sh), handle_len, min(thickness, sh))
+        elif edge == "left":
+            rect = (sx, pos, min(thickness, sw), handle_len)
+        else:  # right
+            rect = (sx + sw - min(thickness, sw), pos, min(thickness, sw), handle_len)
+        result[it.entry_id] = rect
+
+    return result
+
+
+def compute_arranged_window_geometries(
+    edge: str,
+    safe_rect: RectTuple,
+    specs: Sequence[WindowArrangeSpec],
+    gap: int = 6,
+) -> Dict[str, RectTuple]:
+    """
+    按 F 键触发的同侧窗口自适应位置与尺寸分布整理算法:
+    - 所有窗口严格贴齐该侧 safe_rect 边缘（自动避让任务栏，双屏绝不穿屏）。
+    - 同侧多窗时：
+      1) 若总边长放得下，无重叠紧凑排布并尽量保留各自尺寸；
+      2) 若窗口较多放不下，在保证不低于最小可读尺寸的前提下按比例缩放平铺；
+      3) 若即使缩至最小尺寸仍超出可用边长，则采用等距阶梯错开分布，保证每个窗口均露出标题栏与主区，不完全压盖。
+    """
+    if not specs or edge not in VALID_EDGES:
+        return {}
+
+    sx, sy, sw, sh = safe_rect
+    is_horizontal = edge in ("top", "bottom")
+    count = len(specs)
+
+    ordered = sorted(
+        specs,
+        key=lambda sp: (
+            compute_axis_ratio(edge, sp.rect, safe_rect),
+            str(sp.title),
+            str(sp.entry_id),
+        ),
+    )
+
+    result: Dict[str, RectTuple] = {}
+    if not is_horizontal:
+        # left / right 侧：沿 Y 轴分布
+        avail_h = max(200, sh)
+        raw_heights = [max(sp.min_height, min(sp.rect[3], avail_h)) for sp in ordered]
+        raw_widths = [max(sp.min_width, min(sp.rect[2], max(sp.min_width, sw - 20))) for sp in ordered]
+        total_raw_h = sum(raw_heights) + gap * max(0, count - 1)
+        min_total_h = sum(sp.min_height for sp in ordered) + gap * max(0, count - 1)
+
+        if total_raw_h <= avail_h:
+            heights = raw_heights
+            # 均匀居中分布或从顶顺排
+            start_y = sy + max(0, (avail_h - total_raw_h) // 2)
+            cursor_y = start_y
+            for sp, w, h in zip(ordered, raw_widths, heights):
+                w = min(w, sw)
+                tx = sx if edge == "left" else (sx + sw - w)
+                result[sp.entry_id] = (int(tx), int(cursor_y), int(w), int(h))
+                cursor_y += h + gap
+        elif min_total_h <= avail_h:
+            # 按剩余弹性空间比例压缩高度，实现 0 重叠平铺
+            extra = avail_h - min_total_h
+            flex_list = [max(0, rh - sp.min_height) for sp, rh in zip(ordered, raw_heights)]
+            flex_sum = sum(flex_list)
+            heights = []
+            for sp, flex in zip(ordered, flex_list):
+                add = int(extra * (flex / flex_sum)) if flex_sum > 0 else (extra // count)
+                heights.append(sp.min_height + add)
+            cursor_y = sy
+            for sp, w, h in zip(ordered, raw_widths, heights):
+                w = min(w, sw)
+                tx = sx if edge == "left" else (sx + sw - w)
+                result[sp.entry_id] = (int(tx), int(cursor_y), int(w), int(h))
+                cursor_y += h + gap
+        else:
+            # 窗口非常多：等距阶梯错开，每窗至少保留合理高度且完整落在屏幕内
+            target_h = max(260, min(avail_h // 2, int(avail_h * 0.62)))
+            step_y = max(36, (avail_h - target_h) // max(1, count - 1)) if count > 1 else 0
+            for idx, (sp, w) in enumerate(zip(ordered, raw_widths)):
+                w = min(w, sw)
+                h = min(max(sp.min_height, target_h), avail_h)
+                ty = _clamp(sy + idx * step_y, sy, sy + avail_h - h)
+                tx = sx if edge == "left" else (sx + sw - w)
+                result[sp.entry_id] = (int(tx), int(ty), int(w), int(h))
+    else:
+        # top / bottom 侧：沿 X 轴分布
+        avail_w = max(320, sw)
+        raw_widths = [max(sp.min_width, min(sp.rect[2], avail_w)) for sp in ordered]
+        raw_heights = [max(sp.min_height, min(sp.rect[3], max(sp.min_height, sh - 20))) for sp in ordered]
+        total_raw_w = sum(raw_widths) + gap * max(0, count - 1)
+        min_total_w = sum(sp.min_width for sp in ordered) + gap * max(0, count - 1)
+
+        if total_raw_w <= avail_w:
+            widths = raw_widths
+            start_x = sx + max(0, (avail_w - total_raw_w) // 2)
+            cursor_x = start_x
+            for sp, w, h in zip(ordered, widths, raw_heights):
+                h = min(h, sh)
+                ty = sy if edge == "top" else (sy + sh - h)
+                result[sp.entry_id] = (int(cursor_x), int(ty), int(w), int(h))
+                cursor_x += w + gap
+        elif min_total_w <= avail_w:
+            extra = avail_w - min_total_w
+            flex_list = [max(0, rw - sp.min_width) for sp, rw in zip(ordered, raw_widths)]
+            flex_sum = sum(flex_list)
+            widths = []
+            for sp, flex in zip(ordered, flex_list):
+                add = int(extra * (flex / flex_sum)) if flex_sum > 0 else (extra // count)
+                widths.append(sp.min_width + add)
+            cursor_x = sx
+            for sp, w, h in zip(ordered, widths, raw_heights):
+                h = min(h, sh)
+                ty = sy if edge == "top" else (sy + sh - h)
+                result[sp.entry_id] = (int(cursor_x), int(ty), int(w), int(h))
+                cursor_x += w + gap
+        else:
+            target_w = max(380, min(avail_w // 2, int(avail_w * 0.58)))
+            step_x = max(64, (avail_w - target_w) // max(1, count - 1)) if count > 1 else 0
+            for idx, (sp, h) in enumerate(zip(ordered, raw_heights)):
+                h = min(h, sh)
+                w = min(max(sp.min_width, target_w), avail_w)
+                tx = _clamp(sx + idx * step_x, sx, sx + avail_w - w)
+                ty = sy if edge == "top" else (sy + sh - h)
+                result[sp.entry_id] = (int(tx), int(ty), int(w), int(h))
+
+    return result
+
+
+# ==============================================================================
+# 3. 跨进程轻量级协同注册表 (TK 进程 <-> ATS 进程 同侧把手避让与 F/Q 同步)
+# ==============================================================================
+
+
+def _default_registry_path() -> Optional[str]:
+    custom = os.environ.get("PYQUANT_DOCK_REGISTRY_PATH", "").strip()
+    if custom:
+        return custom
+    # offscreen 测试或 pytest 运行时默认不共享全局临时文件，避免测试互相干扰
+    if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen" or "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    try:
+        return os.path.join(tempfile.gettempdir(), "pyquant_magnetic_dock_registry_v1.json")
+    except Exception:
+        return None
+
+
+class CrossProcessDockRegistry:
+    """
+    极轻量级本地文件协同层：
+    - 仅在吸附/隐藏/展开/整理/关闭时增量原子写入；
+    - 读路径带 400ms mtime 缓存，近零开销；
+    - 通过 HWND 存活检测 + 45s TTL 自动剔除已退出进程的陈旧记录。
+    """
+
+    STALE_TTL_SEC = 45.0
+
+    def __init__(self, path: Optional[str] = None) -> None:
+        self._path = path if path is not None else _default_registry_path()
+        self._pid = os.getpid()
+        self._last_read_ts = 0.0
+        self._last_mtime = -1.0
+        self._cached_data: Dict[str, Any] = {"entries": {}, "commands": {}}
+        self._seen_cmd_seq: Dict[str, int] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._path)
+
+    def _read_raw(self, force: bool = False) -> Dict[str, Any]:
+        if not self._path:
+            return {"entries": {}, "commands": {}}
+        try:
+            if not os.path.exists(self._path):
+                self._cached_data = {"entries": {}, "commands": {}}
+                self._last_mtime = -1.0
+                return self._cached_data
+            st = os.stat(self._path)
+            sig = (st.st_mtime_ns, st.st_size)
+            if not force and sig == self._last_mtime:
+                return self._cached_data
+            with open(self._path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                data.setdefault("entries", {})
+                data.setdefault("commands", {})
+                self._cached_data = data
+                self._last_mtime = sig
+        except Exception:
+            pass
+        return self._cached_data
+
+    def _write_raw(self, data: Dict[str, Any]) -> None:
+        if not self._path:
+            return
+        try:
+            tmp_path = f"{self._path}.{self._pid}.{int(time.monotonic() * 1000)}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp_path, self._path)
+            self._cached_data = data
+            try:
+                st = os.stat(self._path)
+                self._last_mtime = (st.st_mtime_ns, st.st_size)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _prune_stale(self, entries: Dict[str, Any], now_wall: float) -> Dict[str, Any]:
+        alive: Dict[str, Any] = {}
+        for eid, info in entries.items():
+            if not isinstance(info, dict):
+                continue
+            pid = int(info.get("pid", 0) or 0)
+            updated = float(info.get("updated_ts", 0.0) or 0.0)
+            if pid == self._pid:
+                alive[eid] = info
+                continue
+            if (now_wall - updated) > self.STALE_TTL_SEC:
+                continue
+            hwnd = int(info.get("hwnd", 0) or 0)
+            if hwnd and sys.platform == "win32" and not is_win32_hwnd_alive(hwnd):
+                continue
+            alive[eid] = info
+        return alive
+
+    def sync_local_entries(self, local_records: Dict[str, Dict[str, Any]]) -> None:
+        if not self._path:
+            return
+        now_wall = time.time()
+        data = self._read_raw(force=True)
+        entries = self._prune_stale(dict(data.get("entries", {})), now_wall)
+        # 移除本进程旧记录后写入最新快照
+        entries = {k: v for k, v in entries.items() if int(v.get("pid", 0) or 0) != self._pid}
+        for eid, rec in local_records.items():
+            rec_copy = dict(rec)
+            rec_copy["pid"] = self._pid
+            rec_copy["updated_ts"] = now_wall
+            entries[eid] = rec_copy
+        data["entries"] = entries
+        self._write_raw(data)
+
+    def get_remote_entries_for_group(self, screen_id: str, edge: str) -> List[Dict[str, Any]]:
+        if not self._path:
+            return []
+        now_wall = time.time()
+        data = self._read_raw(force=False)
+        entries = self._prune_stale(dict(data.get("entries", {})), now_wall)
+        out: List[Dict[str, Any]] = []
+        for eid, info in entries.items():
+            if int(info.get("pid", 0) or 0) == self._pid:
+                continue
+            if info.get("screen_id") == screen_id and info.get("edge") == edge:
+                item = dict(info)
+                item["entry_id"] = eid
+                out.append(item)
+        return out
+
+    def publish_group_command(self, screen_id: str, edge: str, action: str) -> None:
+        if not self._path:
+            return
+        data = self._read_raw(force=True)
+        cmds = dict(data.get("commands", {}))
+        key = f"{screen_id}|{edge}"
+        prev = cmds.get(key) if isinstance(cmds.get(key), dict) else {}
+        next_seq = int(prev.get("seq", 0) or 0) + 1
+        cmds[key] = {
+            "action": action,
+            "seq": next_seq,
+            "sender_pid": self._pid,
+            "ts": time.time(),
+        }
+        self._seen_cmd_seq[key] = next_seq
+        data["commands"] = cmds
+        self._write_raw(data)
+
+    def poll_remote_commands(self) -> List[Tuple[str, str, str]]:
+        """返回其他进程最近 5 秒内下发的同侧组命令列表: [(screen_id, edge, action), ...]。"""
+        if not self._path:
+            return []
+        data = self._read_raw(force=False)
+        cmds = data.get("commands", {})
+        if not isinstance(cmds, dict):
+            return []
+        now_wall = time.time()
+        triggered: List[Tuple[str, str, str]] = []
+        for key, cmd in cmds.items():
+            if not isinstance(cmd, dict):
+                continue
+            if int(cmd.get("sender_pid", 0) or 0) == self._pid:
+                continue
+            ts = float(cmd.get("ts", 0.0) or 0.0)
+            if (now_wall - ts) > 5.0:
+                continue
+            seq = int(cmd.get("seq", 0) or 0)
+            if seq <= self._seen_cmd_seq.get(key, 0):
+                continue
+            self._seen_cmd_seq[key] = seq
+            if "|" in key:
+                screen_id, edge = key.split("|", 1)
+                action = str(cmd.get("action", ""))
+                if edge in VALID_EDGES and action in ("arrange", "show", "hide"):
+                    triggered.append((screen_id, edge, action))
+        return triggered
+
+
+# ==============================================================================
+# 4. PyQt6 屏幕辅助 & 自适应磁吸把手胶囊条
+# ==============================================================================
+
+
+def _get_qt_screen_areas(widget: Any = None) -> Tuple[List[ScreenWorkArea], ScreenWorkArea]:
+    """
+    获取当前所有 QScreen 的 ScreenWorkArea 及目标 widget 所在屏幕。
+    屏幕按 (x, y) 确定性排序，与 Win32 EnumDisplayMonitors 保持完全一致的 monitor_index。
+    """
+    from PyQt6.QtWidgets import QApplication
+
+    tb = get_win32_taskbar_info()
+    app = QApplication.instance()
+    screens = list(app.screens()) if app is not None else []
+    if not screens:
+        fallback = build_screen_work_area((0, 0, 1920, 1080), (0, 0, 1920, 1040), 0, tb)
+        return [fallback], fallback
+
+    screens.sort(key=lambda s: (s.geometry().x(), s.geometry().y()))
+
+    target_screen = None
+    if widget is not None:
+        try:
+            ref_rect = getattr(widget, "normal_geometry", None) if getattr(widget, "is_hidden_state", False) else None
+            if ref_rect is None and hasattr(widget, "geometry"):
+                ref_rect = widget.geometry()
+            if ref_rect is not None and app is not None:
+                target_screen = app.screenAt(ref_rect.center())
+        except Exception:
+            pass
+        if target_screen is None:
+            try:
+                target_screen = widget.screen()
+            except Exception:
+                pass
+    if target_screen is None and app is not None:
+        target_screen = app.primaryScreen()
+    if target_screen is None:
+        target_screen = screens[0]
+
+    areas: List[ScreenWorkArea] = []
+    current_area: Optional[ScreenWorkArea] = None
+    for idx, scr in enumerate(screens):
+        mg = scr.geometry()
+        wg = scr.availableGeometry()
+        dpr = 1.0
+        try:
+            dpr = float(scr.devicePixelRatio() or 1.0)
+        except Exception:
+            dpr = 1.0
+        area = build_screen_work_area(
+            (mg.x(), mg.y(), mg.width(), mg.height()),
+            (wg.x(), wg.y(), wg.width(), wg.height()),
+            monitor_index=idx,
+            taskbar_info=tb,
+            dpr=dpr,
+        )
+        areas.append(area)
+        if scr is target_screen or scr.geometry() == target_screen.geometry():
+            current_area = area
+
+    return areas, (current_area or areas[0])
+
+
+def _is_qt_deleted(obj: Any) -> bool:
+    if obj is None:
+        return True
+    try:
+        from PyQt6 import sip
+
+        return bool(sip.isdeleted(obj))
+    except Exception:
+        return False
+
+
+def _short_handle_title(raw_title: str, max_chars: int = 8) -> str:
+    txt = str(raw_title or "").strip()
+    if not txt:
+        return "磁吸窗口"
+    # 去掉常见前缀 emoji 与括号尾巴，保留高辨识度核心中文名
+    for sep in ("|", "｜", " - ", "—", "（", "("):
+        if sep in txt:
+            left = txt.split(sep, 1)[0].strip()
+            if len(left) >= 2:
+                txt = left
+    cleaned = "".join(ch for ch in txt if ch.isalnum() or "\u4e00" <= ch <= "\u9fff" or ch in "/+-~%.")
+    cleaned = cleaned.strip() or txt
+    return cleaned[:max_chars]
+
+
+class _QtMagneticDockHandleBase:
+    """延迟定义 PyQt6 Handle，避免在纯非 Qt 环境中导入失败。"""
+
+
+def _create_qt_dock_handle_class():
+    from PyQt6.QtCore import Qt, QRect, QTimer, QPoint
+    from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+    from PyQt6.QtWidgets import QMenu, QWidget
+
+    class QtMagneticDockHandle(QWidget):
+        """
+        独立、无边框、始终置顶的磁吸把手胶囊条。
+        - 仅占据自适应把手大小作为磁吸触发热区；
+        - 悬停 140ms 或左键单击立刻展开目标窗口；
+        - 右键菜单 / 键盘 F 整理同侧分组 / Q 切换同侧组显隐。
+        """
+
+        def __init__(self, adapter: "QtMagneticDockAdapter") -> None:
+            super().__init__(None)
+            self._adapter_ref = weakref.ref(adapter)
+            self._edge: str = "right"
+            self._title: str = adapter.get_handle_title()
+            self._accent = QColor(adapter.accent_color)
+            self._hovered: bool = False
+            self._group_count: int = 1
+
+            self.setWindowFlags(
+                Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.Tool
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.setMouseTracking(True)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            self._hover_expand_timer = QTimer(self)
+            self._hover_expand_timer.setSingleShot(True)
+            self._hover_expand_timer.setInterval(140)
+            self._hover_expand_timer.timeout.connect(self._on_hover_expand_timeout)
+
+        def update_presentation(self, edge: str, rect: RectTuple, title: str, group_count: int = 1) -> None:
+            self._edge = edge
+            self._title = _short_handle_title(title, max_chars=8)
+            self._group_count = max(1, int(group_count))
+            edge_cn = EDGE_LABELS.get(edge, edge)
+            self.setToolTip(
+                f"🧲 {self._title}（{edge_cn}分组 · {self._group_count}窗）\n"
+                f"悬停/单击：展开窗口\n"
+                f"F：自适应整理同侧分组 | Q：同侧组最前显示/隐藏 | 右键：更多"
+            )
+            target = QRect(int(rect[0]), int(rect[1]), max(12, int(rect[2])), max(12, int(rect[3])))
+            if self.geometry() != target:
+                self.setGeometry(target)
+            self.update()
+
+        def show_handle(self) -> None:
+            self.setWindowOpacity(0.96 if self._hovered else 0.86)
+            if not self.isVisible():
+                self.show()
+            self.raise_()
+            try:
+                ensure_win32_topmost_noactivate(int(self.winId()))
+            except Exception:
+                pass
+
+        def hide_handle(self) -> None:
+            self._hovered = False
+            self._hover_expand_timer.stop()
+            if self.isVisible():
+                self.hide()
+
+        def _on_hover_expand_timeout(self) -> None:
+            adapter = self._adapter_ref()
+            if adapter is not None and self._hovered:
+                adapter.show_normal_position(from_group_toggle=False)
+
+        def enterEvent(self, event) -> None:  # noqa: N802
+            self._hovered = True
+            self.setWindowOpacity(0.98)
+            self.update()
+            self._hover_expand_timer.start()
+            super().enterEvent(event)
+
+        def leaveEvent(self, event) -> None:  # noqa: N802
+            self._hovered = False
+            self._hover_expand_timer.stop()
+            self.setWindowOpacity(0.86)
+            self.update()
+            super().leaveEvent(event)
+
+        def mousePressEvent(self, event) -> None:  # noqa: N802
+            adapter = self._adapter_ref()
+            if event.button() == Qt.MouseButton.MiddleButton or (
+                event.button() == Qt.MouseButton.LeftButton
+                and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            ):
+                self._hover_expand_timer.stop()
+                if adapter is not None:
+                    adapter.manager.toggle_group_for_adapter(adapter)
+                event.accept()
+                return
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._hover_expand_timer.stop()
+                if adapter is not None:
+                    adapter.show_normal_position(from_group_toggle=False)
+                event.accept()
+                return
+            if event.button() == Qt.MouseButton.RightButton:
+                self._hover_expand_timer.stop()
+                self._show_context_menu(event.globalPosition().toPoint())
+                event.accept()
+                return
+            super().mousePressEvent(event)
+
+        def keyPressEvent(self, event) -> None:  # noqa: N802
+            adapter = self._adapter_ref()
+            if adapter is not None:
+                if adapter.handle_key_press(event, force_allow=True):
+                    return
+            super().keyPressEvent(event)
+
+        def _show_context_menu(self, global_pos: QPoint) -> None:
+            adapter = self._adapter_ref()
+            if adapter is None:
+                return
+            menu = QMenu(self)
+            edge_cn = EDGE_LABELS.get(self._edge, self._edge)
+            act_open = menu.addAction(f"🔓 展开「{self._title}」")
+            act_group_q = menu.addAction(f"⚡ 切换{edge_cn}整组显隐 (Q) [{self._group_count}窗]")
+            act_group_f = menu.addAction(f"📐 自适应整理{edge_cn}窗口与把手 (F)")
+            menu.addSeparator()
+            act_undock = menu.addAction("📌 取消贴边磁吸（恢复自由窗口）")
+
+            chosen = menu.exec(global_pos)
+            if chosen == act_open:
+                adapter.show_normal_position(from_group_toggle=False)
+            elif chosen == act_group_q:
+                adapter.manager.toggle_group_for_adapter(adapter)
+            elif chosen == act_group_f:
+                adapter.manager.arrange_group_for_adapter(adapter)
+            elif chosen == act_undock:
+                adapter.undock_to_free_window()
+
+        def paintEvent(self, _event) -> None:  # noqa: N802
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            rect = self.rect().adjusted(1, 1, -1, -1)
+
+            bg = QColor("#182235") if not self._hovered else QColor("#223452")
+            bg.setAlpha(235 if not self._hovered else 250)
+            border = QColor(self._accent)
+            border.setAlpha(220 if not self._hovered else 255)
+
+            path = QPainterPath()
+            radius = 5.0
+            path.addRoundedRect(float(rect.x()), float(rect.y()), float(rect.width()), float(rect.height()), radius, radius)
+            painter.fillPath(path, bg)
+
+            pen = QPen(border, 1.3 if not self._hovered else 1.8)
+            painter.setPen(pen)
+            painter.drawPath(path)
+
+            # 贴边高亮指示条（一眼明确磁吸方向）
+            bar_color = QColor(self._accent)
+            bar_color.setAlpha(255)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bar_color)
+            if self._edge == "top":
+                painter.drawRoundedRect(rect.x() + 6, rect.y() + 1, max(8, rect.width() - 12), 3, 1.5, 1.5)
+            elif self._edge == "bottom":
+                painter.drawRoundedRect(rect.x() + 6, rect.bottom() - 3, max(8, rect.width() - 12), 3, 1.5, 1.5)
+            elif self._edge == "left":
+                painter.drawRoundedRect(rect.x() + 1, rect.y() + 6, 3, max(8, rect.height() - 12), 1.5, 1.5)
+            else:
+                painter.drawRoundedRect(rect.right() - 3, rect.y() + 6, 3, max(8, rect.height() - 12), 1.5, 1.5)
+
+            # 清晰可读文字标签
+            painter.setPen(QColor("#f8fafc") if self._hovered else QColor("#e2e8f0"))
+            font = QFont("Microsoft YaHei", 8)
+            font.setBold(True)
+            painter.setFont(font)
+
+            if self._edge in ("top", "bottom"):
+                text_rect = rect.adjusted(6, 2, -6, -1)
+                elided = painter.fontMetrics().elidedText(self._title, Qt.TextElideMode.ElideRight, max(12, text_rect.width()))
+                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, elided)
+            else:
+                # 纵向紧凑竖排显示
+                chars = list(self._title)
+                usable_h = max(14, rect.height() - 12)
+                char_h = max(11, painter.fontMetrics().height() - 2)
+                max_chars = max(1, usable_h // char_h)
+                if len(chars) > max_chars:
+                    chars = chars[:max_chars]
+                v_text = "\n".join(chars)
+                text_rect = rect.adjusted(2, 5, -2, -5)
+                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, v_text)
+
+            painter.end()
+
+    return QtMagneticDockHandle
+
+
+_QT_HANDLE_CLS = None
+
+
+def _get_qt_handle_cls():
+    global _QT_HANDLE_CLS
+    if _QT_HANDLE_CLS is None:
+        _QT_HANDLE_CLS = _create_qt_dock_handle_class()
+    return _QT_HANDLE_CLS
+
+
+# ==============================================================================
+# 5. PyQt6 磁吸适配器 (挂载到全部 PyQt6 磁吸窗口)
+# ==============================================================================
+
+
+class QtMagneticDockAdapter:
+    """
+    单个 PyQt6 磁吸窗口的统一适配器。
+    完全保留窗口原有公开属性 (anchor_edge, normal_geometry, is_hidden_state, stays_on_top)，
+    并接管贴边吸附、隐藏为自适应把手、悬停展开、移出自动折叠、F 分组整理、Q 同侧组显隐。
+    """
+
+    def __init__(
+        self,
+        widget: Any,
+        manager: "MagneticDockManager",
+        *,
+        title: str = "",
+        accent_color: str = "#38bdf8",
+        margin: int = 35,
+        allow_bottom: bool = True,
+        min_width: int = 320,
+        min_height: int = 220,
+        only_fq_when_anchored: bool = False,
+        on_state_saved: Optional[Callable[[], None]] = None,
+        on_status_message: Optional[Callable[[str], None]] = None,
+        on_after_show: Optional[Callable[[bool], None]] = None,
+        fallback_workbench_snap: Optional[Callable[[Any, int], Optional[Tuple[int, int]]]] = None,
+    ) -> None:
+        self._widget_ref = weakref.ref(widget)
+        self.manager = manager
+        self.default_title = title
+        self.accent_color = accent_color
+        self.margin = int(margin)
+        self.allow_bottom = bool(allow_bottom)
+        self.min_width = int(min_width)
+        self.min_height = int(min_height)
+        self.only_fq_when_anchored = bool(only_fq_when_anchored)
+        self.on_state_saved = on_state_saved
+        self.on_status_message = on_status_message
+        self.on_after_show = on_after_show
+        self.fallback_workbench_snap = fallback_workbench_snap
+
+        cls_name = widget.__class__.__name__
+        raw_id = f"qt:{os.getpid()}:{cls_name}:{id(widget)}"
+        self.entry_id = hashlib.md5(raw_id.encode("utf-8")).hexdigest()[:12]
+        self.screen_id: str = "mon:0"
+        self.handle: Any = None
+        self.group_pinned_open: bool = False
+        self._hiding_to_handle: bool = False
+        self._last_screen_area: Optional[ScreenWorkArea] = None
+        self._move_guard_timer: Any = None
+        self._move_guard_until: float = 0.0
+        self._expected_rect: Optional[RectTuple] = None
+        self._move_filter: Any = None
+
+        self._install_move_guard_filter(widget)
+        try:
+            widget.destroyed.connect(self._on_widget_destroyed)
+        except Exception:
+            pass
+
+    def _install_move_guard_filter(self, widget: Any) -> None:
+        """安装极轻量事件过滤器：阻断非鼠标拖拽引起的异步 QMoveEvent 误清空 anchor_edge。"""
+        try:
+            from PyQt6.QtCore import QEvent, QObject, Qt
+            from PyQt6.QtWidgets import QApplication
+
+            adapter_ref = weakref.ref(self)
+
+            class _DockMoveGuardFilter(QObject):
+                def eventFilter(self, obj, event):  # noqa: N802
+                    if event is not None and event.type() == QEvent.Type.Move:
+                        ad = adapter_ref()
+                        if ad is not None and ad.get_anchor_edge() in VALID_EDGES:
+                            left_down = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+                            if not left_down:
+                                in_guard = time.monotonic() < ad._move_guard_until
+                                same_pos = False
+                                if ad._expected_rect is not None:
+                                    try:
+                                        g = obj.geometry()
+                                        same_pos = (abs(g.x() - ad._expected_rect[0]) <= 2 and abs(g.y() - ad._expected_rect[1]) <= 2)
+                                    except Exception:
+                                        pass
+                                if in_guard or same_pos:
+                                    # 保护期内非拖拽系统 Move 事件：放行给 Qt 内部但屏蔽业务 moveEvent 清空 anchor_edge
+                                    obj._in_snap_action = True
+                                    return True
+                    return False
+
+            self._move_filter = _DockMoveGuardFilter(widget)
+            widget.installEventFilter(self._move_filter)
+        except Exception:
+            pass
+
+    def _arm_move_guard(self, duration_ms: int = 500, expected_rect: Optional[RectTuple] = None) -> None:
+        """
+        在程序性 show()/setGeometry() 后的短暂时间窗内保持 _in_snap_action=True，
+        防止 Qt/Windows 异步投递的 QMoveEvent 误触发 moveEvent 清空 anchor_edge。
+        """
+        from PyQt6.QtCore import QTimer
+
+        w = self.widget
+        if w is None:
+            return
+        w._in_snap_action = True
+        self._move_guard_until = time.monotonic() + (duration_ms / 1000.0)
+        if expected_rect is not None:
+            self._expected_rect = expected_rect
+        snap_timer = getattr(w, "snap_timer", None)
+        if snap_timer is not None:
+            try:
+                snap_timer.stop()
+            except Exception:
+                pass
+
+        if self._move_guard_timer is None or _is_qt_deleted(self._move_guard_timer):
+            self._move_guard_timer = QTimer(w)
+            self._move_guard_timer.setSingleShot(True)
+
+            def _release_guard():
+                ww = self.widget
+                if ww is not None:
+                    ww._in_snap_action = False
+
+            self._move_guard_timer.timeout.connect(_release_guard)
+        self._move_guard_timer.start(int(duration_ms))
+
+    @property
+    def widget(self) -> Any:
+        w = self._widget_ref()
+        if w is None or _is_qt_deleted(w):
+            return None
+        return w
+
+    def is_alive(self) -> bool:
+        return self.widget is not None
+
+    def get_handle_title(self) -> str:
+        w = self.widget
+        if self.default_title:
+            # 对于动态标题窗口（个股详情、涨跌分布、分时图），优先抽取更具体的 windowTitle
+            if w is not None and self.default_title in ("个股详情", "涨跌分布", "分时"):
+                try:
+                    wt = str(w.windowTitle() or "").strip()
+                    if wt:
+                        return _short_handle_title(wt, max_chars=9)
+                except Exception:
+                    pass
+            return self.default_title
+        if w is not None:
+            try:
+                wt = str(w.windowTitle() or "").strip()
+                if wt:
+                    return _short_handle_title(wt, max_chars=9)
+            except Exception:
+                pass
+        return "磁吸窗口"
+
+    def get_anchor_edge(self) -> Optional[str]:
+        w = self.widget
+        if w is None:
+            return None
+        edge = getattr(w, "anchor_edge", None)
+        return edge if edge in VALID_EDGES else None
+
+    def is_hidden(self) -> bool:
+        w = self.widget
+        return bool(w is not None and getattr(w, "is_hidden_state", False))
+
+    def is_stays_on_top(self) -> bool:
+        w = self.widget
+        return bool(w is not None and getattr(w, "stays_on_top", False))
+
+    def is_eligible_for_group(self) -> bool:
+        w = self.widget
+        if w is None or self.is_stays_on_top():
+            return False
+        try:
+            if w.isMaximized() or w.isFullScreen():
+                return False
+        except Exception:
+            pass
+        if self.get_anchor_edge() not in VALID_EDGES:
+            return False
+        try:
+            return bool(w.isVisible() or getattr(w, "is_hidden_state", False))
+        except Exception:
+            return False
+
+    def get_screen_area(self) -> ScreenWorkArea:
+        w = self.widget
+        _, area = _get_qt_screen_areas(w)
+        self.screen_id = area.screen_id
+        self._last_screen_area = area
+        return area
+
+    def get_normal_rect(self) -> RectTuple:
+        w = self.widget
+        if w is None:
+            return (100, 100, 600, 400)
+        ng = getattr(w, "normal_geometry", None)
+        if ng is not None:
+            try:
+                return (int(ng.x()), int(ng.y()), max(100, int(ng.width())), max(100, int(ng.height())))
+            except Exception:
+                pass
+        g = w.geometry()
+        return (int(g.x()), int(g.y()), max(100, int(g.width())), max(100, int(g.height())))
+
+    def get_hwnd(self) -> int:
+        w = self.widget
+        if w is None:
+            return 0
+        try:
+            return int(w.winId())
+        except Exception:
+            return 0
+
+    def _ensure_handle(self):
+        if self.handle is None or _is_qt_deleted(self.handle):
+            handle_cls = _get_qt_handle_cls()
+            self.handle = handle_cls(self)
+        return self.handle
+
+    def _destroy_handle(self) -> None:
+        if self.handle is not None and not _is_qt_deleted(self.handle):
+            try:
+                self.handle.hide_handle()
+                self.handle.close()
+                self.handle.deleteLater()
+            except Exception:
+                pass
+        self.handle = None
+
+    def _on_widget_destroyed(self, *_args) -> None:
+        self._destroy_handle()
+        self.manager.unregister_adapter(self)
+
+    def _emit_status(self, msg: str) -> None:
+        if self.on_status_message:
+            try:
+                self.on_status_message(msg)
+                return
+            except Exception:
+                pass
+        w = self.widget
+        if w is None:
+            return
+        for attr in ("status_bar", "status_label", "lbl_status"):
+            lbl = getattr(w, attr, None)
+            if lbl is not None and hasattr(lbl, "setText"):
+                try:
+                    lbl.setText(msg)
+                    return
+                except Exception:
+                    pass
+        if hasattr(w, "_set_status"):
+            try:
+                w._set_status(msg)
+            except Exception:
+                pass
+
+    def _trigger_save_state(self) -> None:
+        if self.on_state_saved:
+            try:
+                self.on_state_saved()
+                return
+            except Exception:
+                pass
+        w = self.widget
+        if w is None:
+            return
+        if hasattr(w, "_save_window_states"):
+            try:
+                w._save_window_states(is_open=True)
+            except TypeError:
+                try:
+                    w._save_window_states()
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        elif hasattr(w, "_save_sbc_geometry"):
+            try:
+                w._save_sbc_geometry()
+            except Exception:
+                pass
+        elif hasattr(w, "_save_current_filter_and_view_state"):
+            try:
+                w._save_current_filter_and_view_state()
+            except Exception:
+                pass
+
+    def _stop_window_anim(self, w: Any) -> None:
+        anim = getattr(w, "anim_group", None)
+        if anim is not None:
+            try:
+                anim.stop()
+            except Exception:
+                pass
+
+    def _flush_programmatic_move_events(self, w: Any) -> None:
+        """同步消化本次程序性 show/setGeometry 投递的 Move/Resize 事件，防止后续异步 moveEvent 误清 anchor_edge。"""
+        try:
+            from PyQt6.QtCore import QCoreApplication, QEvent
+
+            QCoreApplication.sendPostedEvents(w, QEvent.Type.Move)
+            QCoreApplication.sendPostedEvents(w, QEvent.Type.Resize)
+        except Exception:
+            pass
+
+    def _apply_geometry(self, rect: RectTuple, *, animate: bool = True, duration: int = 180, snap_feedback: bool = False) -> None:
+        from PyQt6.QtCore import QRect
+
+        w = self.widget
+        if w is None:
+            return
+        qrect = QRect(int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        if animate and hasattr(w, "start_slide_animation") and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            try:
+                w.start_slide_animation(qrect, 1.0, duration=duration, is_snap_feedback=snap_feedback)
+                return
+            except Exception:
+                pass
+        self._stop_window_anim(w)
+        self._arm_move_guard(500, expected_rect=rect)
+        w.setGeometry(qrect)
+        w.setWindowOpacity(1.0)
+        self._flush_programmatic_move_events(w)
+
+    def detect_and_snap(self, force_nearest: bool = False, check_user_drag_flag: bool = False) -> Optional[str]:
+        """检测窗口是否靠近当前屏幕四个安全边框之一并自动贴边入组。"""
+        from PyQt6.QtCore import QRect, Qt
+        from PyQt6.QtWidgets import QApplication
+
+        w = self.widget
+        if w is None:
+            return None
+        if getattr(w, "is_hidden_state", False):
+            return self.get_anchor_edge()
+        try:
+            if w.isMaximized() or w.isFullScreen() or w.isMinimized():
+                return None
+        except Exception:
+            pass
+        if getattr(w, "_is_programmatic_move", False) and not force_nearest:
+            return None
+
+        if not force_nearest and (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+            snap_timer = getattr(w, "snap_timer", None)
+            if snap_timer is not None:
+                snap_timer.start(260)
+            return None
+
+        if check_user_drag_flag and not force_nearest:
+            if not getattr(w, "_is_user_dragging", False):
+                return None
+            w._is_user_dragging = False
+
+        w._is_dragging = False
+
+        if getattr(w, "stays_on_top", False):
+            w.anchor_edge = None
+            w.normal_geometry = None
+            self.hide_handle_only()
+            self.manager.refresh_all_groups()
+            return None
+
+        area = self.get_screen_area()
+        cg = w.geometry()
+        fg = w.frameGeometry()
+        client_rect = (cg.x(), cg.y(), cg.width(), cg.height())
+        frame_rect = (fg.x(), fg.y(), fg.width(), fg.height())
+
+        old_group = (self.screen_id, self.get_anchor_edge())
+        edge, target_rect = detect_edge_for_rect(
+            frame_rect,
+            client_rect,
+            area.safe_rect,
+            margin=self.margin,
+            allow_bottom=self.allow_bottom,
+            force_nearest=force_nearest,
+        )
+
+        if edge is not None:
+            w.anchor_edge = edge
+            w.normal_geometry = QRect(*target_rect)
+            self.group_pinned_open = False
+            self._apply_geometry(target_rect, animate=not force_nearest, duration=180, snap_feedback=True)
+            hover_timer = getattr(w, "hover_timer", None)
+            if hover_timer is not None and not hover_timer.isActive():
+                hover_timer.start()
+            edge_cn = EDGE_LABELS.get(edge, edge)
+            self._emit_status(f"🧲 已磁吸至{edge_cn}分组（按 F 自动整理同侧，按 Q 切换同侧显隐）")
+            self.manager.refresh_group(area.screen_id, edge)
+            if old_group[1] and old_group != (area.screen_id, edge):
+                self.manager.refresh_group(*old_group)
+            self._trigger_save_state()
+            return edge
+
+        # 若未靠屏幕边缘且提供了主工作台吸附回调（如 SBC 分时图）
+        if self.fallback_workbench_snap is not None:
+            try:
+                wb_pos = self.fallback_workbench_snap(w, self.margin)
+                if wb_pos is not None:
+                    wx, wy = wb_pos
+                    w.anchor_edge = None
+                    w.normal_geometry = QRect(wx, wy, cg.width(), cg.height())
+                    self._apply_geometry((wx, wy, cg.width(), cg.height()), animate=True, duration=200, snap_feedback=True)
+                    self.hide_handle_only()
+                    if old_group[1]:
+                        self.manager.refresh_group(*old_group)
+                    return None
+            except Exception:
+                pass
+
+        # 脱离边缘，恢复自由窗口
+        w.anchor_edge = None
+        w.normal_geometry = None
+        self.group_pinned_open = False
+        self.hide_handle_only()
+        hover_timer = getattr(w, "hover_timer", None)
+        if hover_timer is not None and hover_timer.isActive():
+            hover_timer.stop()
+        if old_group[1]:
+            self.manager.refresh_group(*old_group)
+        self._trigger_save_state()
+        return None
+
+    def hide_to_edge(self, *, from_group_toggle: bool = False) -> bool:
+        """
+        核心优化：隐藏主窗口并在安全屏幕边缘内侧展示独立、置顶、自适应大小的磁吸把手条。
+        - 彻底修复顶部隐藏不可见 Bug（绝不把主窗推向屏幕外负坐标）；
+        - 彻底修复双屏穿屏问题；
+        - 仅以把手作为磁吸触发区，同侧多窗自动防重叠排布。
+        """
+        from PyQt6.QtCore import QRect
+
+        w = self.widget
+        if w is None or getattr(w, "stays_on_top", False):
+            return False
+        try:
+            if w.isMaximized() or w.isFullScreen():
+                return False
+        except Exception:
+            pass
+
+        edge = self.get_anchor_edge()
+        if edge not in VALID_EDGES:
+            return False
+
+        area = self.get_screen_area()
+        if getattr(w, "normal_geometry", None) is None:
+            g = w.geometry()
+            w.normal_geometry = QRect(g.x(), g.y(), g.width(), g.height())
+
+        # 若已处于隐藏态，只需确保把手刷新可见
+        self._stop_window_anim(w)
+        snap_timer = getattr(w, "snap_timer", None)
+        if snap_timer is not None:
+            try:
+                snap_timer.stop()
+            except Exception:
+                pass
+        w.is_hidden_state = True
+        self.group_pinned_open = False
+
+        # 停止原窗口 hover_timer（隐藏态改由把手事件驱动，零轮询开销）
+        hover_timer = getattr(w, "hover_timer", None)
+        if hover_timer is not None and hover_timer.isActive():
+            hover_timer.stop()
+
+        # 隐藏主窗口本体（设置标志保护 hideEvent 不误清状态）
+        self._hiding_to_handle = True
+        w._dock_hiding_to_handle = True
+        try:
+            if w.isVisible():
+                w.hide()
+        finally:
+            self._hiding_to_handle = False
+            w._dock_hiding_to_handle = False
+
+        # 刷新同侧全部自适应把手位置并展示本窗口把手
+        self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+        self._trigger_save_state()
+        return True
+
+    def show_normal_position(self, *, from_group_toggle: bool = False, activate: bool = True) -> bool:
+        """从磁吸把手平滑恢复展开至原位置；支持组内批量展开时锁定不误收起。"""
+        from PyQt6.QtCore import QRect, QTimer
+
+        w = self.widget
+        if w is None:
+            return False
+
+        was_hidden = bool(getattr(w, "is_hidden_state", False))
+        edge = self.get_anchor_edge()
+        area = self.get_screen_area()
+
+        self.hide_handle_only()
+        if was_hidden:
+            w.is_hidden_state = False
+            w._is_auto_popping = True
+            QTimer.singleShot(500, lambda: setattr(w, "_is_auto_popping", False) if not _is_qt_deleted(w) else None)
+            w._last_show_time = time.time()
+            w._has_hovered_since_show = False
+
+        if from_group_toggle:
+            self.group_pinned_open = True
+            w._last_show_time = time.time()
+            w._has_hovered_since_show = False
+        else:
+            self.group_pinned_open = False
+
+        # 自愈校验 normal_geometry，保证展开坐标完全落在当前屏幕 safe_rect 内（绝不越界/不压任务栏）
+        sx, sy, sw, sh = area.safe_rect
+        ng = getattr(w, "normal_geometry", None)
+        if ng is None:
+            g = w.geometry()
+            ng = QRect(g.x(), g.y(), max(self.min_width, g.width()), max(self.min_height, g.height()))
+
+        nw = min(max(self.min_width, ng.width()), sw)
+        nh = min(max(self.min_height, ng.height()), sh)
+        nx = _clamp(ng.x(), sx, max(sx, sx + sw - nw))
+        ny = _clamp(ng.y(), sy, max(sy, sy + sh - nh))
+
+        if edge == "left":
+            nx = sx
+        elif edge == "right":
+            nx = sx + sw - nw
+        elif edge == "top":
+            ny = sy
+        elif edge == "bottom":
+            ny = sy + sh - nh
+
+        fixed_rect = (int(nx), int(ny), int(nw), int(nh))
+        if edge in VALID_EDGES:
+            w.normal_geometry = QRect(*fixed_rect)
+
+        self._stop_window_anim(w)
+        self._arm_move_guard(500, expected_rect=fixed_rect)
+        if w.isMinimized():
+            w.showNormal()
+        else:
+            w.show()
+        w.setGeometry(*fixed_rect)
+        w.setWindowOpacity(1.0)
+        self._flush_programmatic_move_events(w)
+
+        w.raise_()
+        if activate:
+            w.activateWindow()
+
+        if edge in VALID_EDGES and not getattr(w, "stays_on_top", False):
+            hover_timer = getattr(w, "hover_timer", None)
+            if hover_timer is not None and not hover_timer.isActive():
+                hover_timer.start()
+
+        if edge in VALID_EDGES:
+            self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+
+        if self.on_after_show is not None:
+            try:
+                self.on_after_show(was_hidden)
+            except Exception:
+                pass
+        self._trigger_save_state()
+        return True
+
+    def check_hover(self) -> None:
+        """
+        展开态离开自动折叠检测：
+        - 隐藏态完全由把手条事件驱动，此处直接休眠（0 开销）；
+        - 按 Q 键展开整组期间 (group_pinned_open=True) 保持常开直到再次按 Q 或用户手动操作后离开；
+        - 弹出下拉框/菜单期间绝不误折叠。
+        """
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QCursor
+        from PyQt6.QtWidgets import QApplication
+
+        w = self.widget
+        if w is None:
+            return
+
+        if getattr(w, "stays_on_top", False) or getattr(w, "is_hidden_state", False):
+            hover_timer = getattr(w, "hover_timer", None)
+            if hover_timer is not None and hover_timer.isActive():
+                hover_timer.stop()
+            return
+
+        try:
+            if not w.isVisible() or w.isMaximized() or w.isFullScreen():
+                hover_timer = getattr(w, "hover_timer", None)
+                if hover_timer is not None and hover_timer.isActive():
+                    hover_timer.stop()
+                return
+        except Exception:
+            return
+
+        edge = self.get_anchor_edge()
+        if edge not in VALID_EDGES:
+            hover_timer = getattr(w, "hover_timer", None)
+            if hover_timer is not None and hover_timer.isActive():
+                hover_timer.stop()
+            return
+
+        if getattr(w, "_in_snap_action", False):
+            return
+
+        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+            w.leave_ticks = 0
+            w.hover_ticks = 0
+            return
+
+        # 存在弹出菜单/ComboBox下拉列表/模态对话框时不自动收起
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            w.leave_ticks = 0
+            return
+
+        mouse_pos = QCursor.pos()
+        in_window = w.frameGeometry().contains(mouse_pos)
+        if in_window:
+            w._has_hovered_since_show = True
+            w.leave_ticks = 0
+            return
+
+        # Q 键整组呼出锁定期间不自动收起，等待用户再次按 Q 一键收起整组
+        if self.group_pinned_open:
+            w.leave_ticks = 0
+            return
+
+        if not getattr(w, "_has_hovered_since_show", False):
+            w.leave_ticks = 0
+            return
+
+        if (time.time() - float(getattr(w, "_last_show_time", 0.0) or 0.0)) < 1.2:
+            w.leave_ticks = 0
+            return
+
+        w.leave_ticks = int(getattr(w, "leave_ticks", 0)) + 1
+        if w.leave_ticks >= 4:  # 100ms * 4 = 400ms
+            w.leave_ticks = 0
+            self.hide_to_edge()
+
+    def handle_key_press(self, event, *, force_allow: bool = False) -> bool:
+        """
+        统一处理 F（同侧磁吸分组与自适应整理）与 Q（同侧分组最前显示/隐藏）。
+        返回 True 表示已消费该按键事件。
+        """
+        from PyQt6.QtCore import Qt
+
+        w = self.widget
+        if w is None:
+            return False
+
+        key = event.key()
+        if key not in (Qt.Key.Key_F, Qt.Key.Key_Q):
+            return False
+
+        modifiers = event.modifiers()
+        if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+            return False
+
+        if not force_allow:
+            # 文本输入状态下绝不拦截 F / Q
+            try:
+                from ats.ui.styles import is_editing_text
+
+                if is_editing_text(w):
+                    return False
+            except Exception:
+                pass
+            if self.only_fq_when_anchored and self.get_anchor_edge() is None:
+                return False
+
+        if key == Qt.Key.Key_F:
+            self.manager.arrange_group_for_adapter(self)
+            event.accept()
+            return True
+
+        if key == Qt.Key.Key_Q:
+            self.manager.toggle_group_for_adapter(self)
+            event.accept()
+            return True
+
+        return False
+
+    def apply_arranged_geometry(self, edge: str, rect: RectTuple) -> None:
+        """响应 F 键整理，更新本窗口的目标展开几何并按当前显隐态平滑到位。"""
+        from PyQt6.QtCore import QRect
+
+        w = self.widget
+        if w is None or getattr(w, "stays_on_top", False):
+            return
+        w.anchor_edge = edge
+        w.normal_geometry = QRect(*rect)
+        if not getattr(w, "is_hidden_state", False) and w.isVisible():
+            self._apply_geometry(rect, animate=True, duration=180, snap_feedback=False)
+            hover_timer = getattr(w, "hover_timer", None)
+            if hover_timer is not None and not hover_timer.isActive():
+                hover_timer.start()
+        self._trigger_save_state()
+
+    def update_handle_geometry(self, edge: str, rect: RectTuple, group_count: int, should_show: bool) -> None:
+        if not should_show:
+            self.hide_handle_only()
+            return
+        h = self._ensure_handle()
+        h.update_presentation(edge, rect, self.get_handle_title(), group_count=group_count)
+        h.show_handle()
+
+    def hide_handle_only(self) -> None:
+        if self.handle is not None and not _is_qt_deleted(self.handle):
+            self.handle.hide_handle()
+
+    def undock_to_free_window(self) -> None:
+        """从磁吸贴边恢复为普通自由窗口。"""
+        w = self.widget
+        if w is None:
+            return
+        old_group = (self.screen_id, self.get_anchor_edge())
+        if getattr(w, "is_hidden_state", False):
+            self.show_normal_position(from_group_toggle=False)
+        w.anchor_edge = None
+        w.normal_geometry = None
+        self.group_pinned_open = False
+        self.hide_handle_only()
+        hover_timer = getattr(w, "hover_timer", None)
+        if hover_timer is not None and hover_timer.isActive():
+            hover_timer.stop()
+        if old_group[1]:
+            self.manager.refresh_group(*old_group)
+        self._emit_status("📌 已取消磁吸贴边，恢复自由悬浮窗口")
+        self._trigger_save_state()
+
+    def on_stays_on_top_changed(self, on_top: bool) -> None:
+        """置顶与磁吸严格互斥：置顶开启时立即清除把手与贴边锚定。"""
+        if on_top:
+            old_group = (self.screen_id, self.get_anchor_edge())
+            self.group_pinned_open = False
+            self.hide_handle_only()
+            w = self.widget
+            if w is not None:
+                if getattr(w, "is_hidden_state", False):
+                    w.is_hidden_state = False
+                    if getattr(w, "normal_geometry", None) is not None:
+                        w.setGeometry(w.normal_geometry)
+                    w.show()
+                w.anchor_edge = None
+                w.normal_geometry = None
+                w.setWindowOpacity(1.0)
+            if old_group[1]:
+                self.manager.refresh_group(*old_group)
+
+    def on_window_closed(self) -> None:
+        old_group = (self.screen_id, self.get_anchor_edge())
+        self.group_pinned_open = False
+        self._destroy_handle()
+        if old_group[1]:
+            self.manager.refresh_group(*old_group)
+
+    def on_snapshot_restored(self) -> None:
+        """快照恢复后清理残留把手并按恢复后的 anchor_edge 重建分组。"""
+        self.group_pinned_open = False
+        self.hide_handle_only()
+        edge = self.get_anchor_edge()
+        area = self.get_screen_area()
+        if edge in VALID_EDGES:
+            self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+        else:
+            self.manager.refresh_all_groups()
+
+
+# ==============================================================================
+# 6. Tkinter 专属磁吸把手与适配器 (TkDragonLeaderMonitor 及通用 Tk 磁吸窗)
+# ==============================================================================
+
+
+class TkMagneticDockHandle:
+    """Tkinter 独立无边框置顶自适应磁吸把手条。"""
+
+    def __init__(self, adapter: "TkMagneticDockAdapter") -> None:
+        import tkinter as tk
+
+        self._adapter_ref = weakref.ref(adapter)
+        self._tk = tk
+        self._top: Optional[tk.Toplevel] = None
+        self._canvas: Optional[tk.Canvas] = None
+        self._edge: str = "right"
+        self._title: str = adapter.get_handle_title()
+        self._accent: str = adapter.accent_color
+        self._hovered: bool = False
+        self._hover_after_id: Optional[str] = None
+        self._group_count: int = 1
+        self._rect: RectTuple = (0, 0, 20, 120)
+
+    def _ensure_widget(self) -> bool:
+        adapter = self._adapter_ref()
+        if adapter is None or not adapter.is_alive():
+            return False
+        if self._top is not None:
+            try:
+                if self._top.winfo_exists():
+                    return True
+            except Exception:
+                pass
+        tk = self._tk
+        master = getattr(adapter.widget, "master", None)
+        top = tk.Toplevel(master) if master is not None else tk.Toplevel()
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        try:
+            top.attributes("-alpha", 0.88)
+        except Exception:
+            pass
+        top.configure(bg="#182235")
+
+        canvas = tk.Canvas(top, bg="#182235", highlightthickness=1, highlightbackground=self._accent, cursor="hand2")
+        canvas.pack(fill="both", expand=True)
+
+        canvas.bind("<Enter>", self._on_enter)
+        canvas.bind("<Leave>", self._on_leave)
+        canvas.bind("<Button-1>", self._on_left_click)
+        canvas.bind("<Button-3>", self._on_right_click)
+        top.bind("<KeyPress-f>", self._on_key_f)
+        top.bind("<KeyPress-F>", self._on_key_f)
+        top.bind("<KeyPress-q>", self._on_key_q)
+        top.bind("<KeyPress-Q>", self._on_key_q)
+
+        self._top = top
+        self._canvas = canvas
+        return True
+
+    def _redraw(self) -> None:
+        if self._canvas is None:
+            return
+        c = self._canvas
+        try:
+            if not c.winfo_exists():
+                return
+            c.delete("all")
+            _, _, w, h = self._rect
+            bg = "#223452" if self._hovered else "#182235"
+            c.configure(bg=bg, highlightbackground=self._accent)
+            # 贴边高亮色条
+            if self._edge == "top":
+                c.create_rectangle(6, 1, max(10, w - 6), 4, fill=self._accent, outline="")
+            elif self._edge == "bottom":
+                c.create_rectangle(6, max(2, h - 4), max(10, w - 6), h - 1, fill=self._accent, outline="")
+            elif self._edge == "left":
+                c.create_rectangle(1, 6, 4, max(10, h - 6), fill=self._accent, outline="")
+            else:
+                c.create_rectangle(max(2, w - 4), 6, w - 1, max(10, h - 6), fill=self._accent, outline="")
+
+            label = self._title
+            if self._edge in ("left", "right"):
+                max_chars = max(1, (h - 12) // 13)
+                label = "\n".join(list(self._title)[:max_chars])
+            c.create_text(
+                w // 2,
+                h // 2,
+                text=label,
+                fill="#f8fafc" if self._hovered else "#e2e8f0",
+                font=("Microsoft YaHei", 8, "bold"),
+                justify="center",
+            )
+        except Exception:
+            pass
+
+    def update_presentation(self, edge: str, rect: RectTuple, title: str, group_count: int = 1) -> None:
+        self._edge = edge
+        self._rect = (int(rect[0]), int(rect[1]), max(14, int(rect[2])), max(14, int(rect[3])))
+        self._title = _short_handle_title(title, max_chars=8)
+        self._group_count = max(1, int(group_count))
+        if not self._ensure_widget() or self._top is None:
+            return
+        x, y, w, h = self._rect
+        self._top.geometry(f"{w}x{h}+{x}+{y}")
+        self._redraw()
+
+    def show_handle(self) -> None:
+        if not self._ensure_widget() or self._top is None:
+            return
+        try:
+            self._top.deiconify()
+            self._top.attributes("-topmost", True)
+            self._top.lift()
+            self._top.attributes("-alpha", 0.98 if self._hovered else 0.88)
+            ensure_win32_topmost_noactivate(int(self._top.winfo_id()))
+        except Exception:
+            pass
+
+    def hide_handle(self) -> None:
+        self._hovered = False
+        self._cancel_hover_timer()
+        if self._top is not None:
+            try:
+                if self._top.winfo_exists():
+                    self._top.withdraw()
+            except Exception:
+                pass
+
+    def destroy(self) -> None:
+        self._cancel_hover_timer()
+        if self._top is not None:
+            try:
+                if self._top.winfo_exists():
+                    self._top.destroy()
+            except Exception:
+                pass
+        self._top = None
+        self._canvas = None
+
+    def _cancel_hover_timer(self) -> None:
+        if self._hover_after_id and self._top is not None:
+            try:
+                self._top.after_cancel(self._hover_after_id)
+            except Exception:
+                pass
+        self._hover_after_id = None
+
+    def _on_enter(self, _event) -> None:
+        self._hovered = True
+        if self._top is not None:
+            try:
+                self._top.attributes("-alpha", 0.98)
+            except Exception:
+                pass
+            self._redraw()
+            self._cancel_hover_timer()
+            self._hover_after_id = self._top.after(140, self._on_hover_expand)
+
+    def _on_leave(self, _event) -> None:
+        self._hovered = False
+        self._cancel_hover_timer()
+        if self._top is not None:
+            try:
+                self._top.attributes("-alpha", 0.88)
+            except Exception:
+                pass
+            self._redraw()
+
+    def _on_hover_expand(self) -> None:
+        self._hover_after_id = None
+        adapter = self._adapter_ref()
+        if adapter is not None and self._hovered:
+            adapter.show_normal_position(from_group_toggle=False)
+
+    def _on_left_click(self, _event) -> None:
+        self._cancel_hover_timer()
+        adapter = self._adapter_ref()
+        if adapter is not None:
+            adapter.show_normal_position(from_group_toggle=False)
+
+    def _on_right_click(self, event) -> None:
+        self._cancel_hover_timer()
+        adapter = self._adapter_ref()
+        if adapter is None or self._top is None:
+            return
+        tk = self._tk
+        edge_cn = EDGE_LABELS.get(self._edge, self._edge)
+        menu = tk.Menu(self._top, tearoff=0)
+        menu.add_command(label=f"🔓 展开「{self._title}」", command=lambda: adapter.show_normal_position(from_group_toggle=False))
+        menu.add_command(
+            label=f"⚡ 切换{edge_cn}整组显隐 (Q) [{self._group_count}窗]",
+            command=lambda: adapter.manager.toggle_group_for_adapter(adapter),
+        )
+        menu.add_command(
+            label=f"📐 自适应整理{edge_cn}窗口与把手 (F)",
+            command=lambda: adapter.manager.arrange_group_for_adapter(adapter),
+        )
+        menu.add_separator()
+        menu.add_command(label="📌 取消贴边磁吸", command=adapter.undock_to_free_window)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _on_key_f(self, _event) -> str:
+        adapter = self._adapter_ref()
+        if adapter is not None:
+            adapter.manager.arrange_group_for_adapter(adapter)
+        return "break"
+
+    def _on_key_q(self, _event) -> str:
+        adapter = self._adapter_ref()
+        if adapter is not None:
+            adapter.manager.toggle_group_for_adapter(adapter)
+        return "break"
+
+
+class TkMagneticDockAdapter:
+    """Tkinter 磁吸窗口统一适配器（与 QtMagneticDockAdapter 共用同一个 MagneticDockManager）。"""
+
+    def __init__(
+        self,
+        widget: Any,
+        manager: "MagneticDockManager",
+        *,
+        title: str = "2D/3D龙头",
+        accent_color: str = "#f59e0b",
+        margin: int = 40,
+        allow_bottom: bool = True,
+        min_width: int = 400,
+        min_height: int = 180,
+    ) -> None:
+        self._widget_ref = weakref.ref(widget)
+        self.manager = manager
+        self.default_title = title
+        self.accent_color = accent_color
+        self.margin = int(margin)
+        self.allow_bottom = bool(allow_bottom)
+        self.min_width = int(min_width)
+        self.min_height = int(min_height)
+
+        raw_id = f"tk:{os.getpid()}:{widget.__class__.__name__}:{id(widget)}"
+        self.entry_id = hashlib.md5(raw_id.encode("utf-8")).hexdigest()[:12]
+        self.screen_id: str = "mon:0"
+        self.handle: Optional[TkMagneticDockHandle] = None
+        self.group_pinned_open: bool = False
+
+    @property
+    def widget(self) -> Any:
+        w = self._widget_ref()
+        if w is None:
+            return None
+        try:
+            if not w.winfo_exists():
+                return None
+        except Exception:
+            return None
+        return w
+
+    def is_alive(self) -> bool:
+        return self.widget is not None
+
+    def get_handle_title(self) -> str:
+        return self.default_title or "龙头追踪"
+
+    def get_anchor_edge(self) -> Optional[str]:
+        w = self.widget
+        if w is None:
+            return None
+        edge = getattr(w, "anchor_edge", None)
+        return edge if edge in VALID_EDGES else None
+
+    def is_hidden(self) -> bool:
+        w = self.widget
+        return bool(w is not None and (getattr(w, "collapsed", False) or getattr(w, "is_hidden_state", False)))
+
+    def is_stays_on_top(self) -> bool:
+        # TkDragonLeaderMonitor 允许置顶态仍保持磁吸，但若有显式 disable_magnetic 则尊重
+        w = self.widget
+        if w is None:
+            return False
+        return bool(getattr(w, "_magnetic_disabled_by_topmost", False))
+
+    def is_eligible_for_group(self) -> bool:
+        w = self.widget
+        if w is None or self.is_stays_on_top():
+            return False
+        return self.get_anchor_edge() in VALID_EDGES
+
+    def get_screen_area(self) -> ScreenWorkArea:
+        w = self.widget
+        hwnd = self.get_hwnd()
+        _, area = get_win32_monitor_areas_for_tk(hwnd)
+        # 兼容非 DPI-aware Tk 进程：如果主屏逻辑宽与 Win32 物理宽不同，按比例归一
+        if w is not None:
+            try:
+                tk_sw = int(w.winfo_screenwidth())
+                m_w = area.monitor_rect[2]
+                if tk_sw > 0 and m_w > 0 and abs(tk_sw - m_w) > 40:
+                    ratio = tk_sw / float(m_w)
+                    def _scale_rect(r: RectTuple) -> RectTuple:
+                        return (int(round(r[0] * ratio)), int(round(r[1] * ratio)),
+                                max(100, int(round(r[2] * ratio))), max(100, int(round(r[3] * ratio))))
+                    area = ScreenWorkArea(
+                        screen_id=area.screen_id,
+                        monitor_index=area.monitor_index,
+                        monitor_rect=_scale_rect(area.monitor_rect),
+                        work_rect=_scale_rect(area.work_rect),
+                        safe_rect=_scale_rect(area.safe_rect),
+                        taskbar_edges=area.taskbar_edges,
+                        taskbar_autohide=area.taskbar_autohide,
+                        dpr=1.0 / ratio if ratio > 0 else 1.0,
+                    )
+            except Exception:
+                pass
+        self.screen_id = area.screen_id
+        return area
+
+    def get_normal_rect(self) -> RectTuple:
+        w = self.widget
+        if w is None:
+            return (100, 100, 500, 300)
+        ng = getattr(w, "normal_geom", None)
+        if ng and len(ng) == 4:
+            return (int(ng[0]), int(ng[1]), max(100, int(ng[2])), max(100, int(ng[3])))
+        return (int(w.winfo_x()), int(w.winfo_y()), max(100, int(w.winfo_width())), max(100, int(w.winfo_height())))
+
+    def get_hwnd(self) -> int:
+        w = self.widget
+        if w is None:
+            return 0
+        try:
+            return int(w.winfo_id())
+        except Exception:
+            return 0
+
+    def detect_and_snap(self, force_nearest: bool = False) -> Optional[str]:
+        w = self.widget
+        if w is None or getattr(w, "collapsed", False):
+            return self.get_anchor_edge()
+        area = self.get_screen_area()
+        cur_rect = (int(w.winfo_x()), int(w.winfo_y()), max(self.min_width, int(w.winfo_width())), max(self.min_height, int(w.winfo_height())))
+        old_group = (self.screen_id, self.get_anchor_edge())
+        edge, target_rect = detect_edge_for_rect(
+            cur_rect,
+            cur_rect,
+            area.safe_rect,
+            margin=self.margin,
+            allow_bottom=self.allow_bottom,
+            force_nearest=force_nearest,
+        )
+        if edge is not None:
+            w.anchor_edge = edge
+            w.normal_geom = target_rect
+            tx, ty, tw, th = target_rect
+            w.geometry(f"{tw}x{th}+{tx}+{ty}")
+            self.manager.refresh_group(area.screen_id, edge)
+            if old_group[1] and old_group != (area.screen_id, edge):
+                self.manager.refresh_group(*old_group)
+            return edge
+
+        w.anchor_edge = None
+        w.normal_geom = cur_rect
+        self.hide_handle_only()
+        if old_group[1]:
+            self.manager.refresh_group(*old_group)
+        return None
+
+    def hide_to_edge(self, *, from_group_toggle: bool = False) -> bool:
+        w = self.widget
+        if w is None:
+            return False
+        edge = self.get_anchor_edge()
+        if edge not in VALID_EDGES:
+            return False
+        area = self.get_screen_area()
+        if not getattr(w, "normal_geom", None):
+            w.normal_geom = self.get_normal_rect()
+        w.collapsed = True
+        w.is_hidden_state = True
+        w._is_animating = False
+        w._hover_enter_time = None
+        w._hover_leave_time = None
+        self.group_pinned_open = False
+        try:
+            w.withdraw()
+        except Exception:
+            pass
+        self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+        return True
+
+    def show_normal_position(self, *, from_group_toggle: bool = False, activate: bool = True) -> bool:
+        w = self.widget
+        if w is None:
+            return False
+        edge = self.get_anchor_edge()
+        area = self.get_screen_area()
+        sx, sy, sw, sh = area.safe_rect
+        nx, ny, nw, nh = self.get_normal_rect()
+        nw = min(max(self.min_width, nw), sw)
+        nh = min(max(self.min_height, nh), sh)
+        nx = _clamp(nx, sx, max(sx, sx + sw - nw))
+        ny = _clamp(ny, sy, max(sy, sy + sh - nh))
+        if edge == "left":
+            nx = sx
+        elif edge == "right":
+            nx = sx + sw - nw
+        elif edge == "top":
+            ny = sy
+        elif edge == "bottom":
+            ny = sy + sh - nh
+        w.normal_geom = (nx, ny, nw, nh)
+
+        self.hide_handle_only()
+        w.collapsed = False
+        w.is_hidden_state = False
+        w._is_animating = False
+        w._last_show_time = time.time()
+        w._has_hovered_since_show = False
+        self.group_pinned_open = bool(from_group_toggle)
+        try:
+            w.deiconify()
+            w.geometry(f"{nw}x{nh}+{nx}+{ny}")
+            w.attributes("-alpha", 1.0)
+            if hasattr(w, "on_top_var"):
+                w.attributes("-topmost", bool(w.on_top_var.get()))
+            w.lift()
+            if activate:
+                w.focus_force()
+        except Exception:
+            pass
+        if edge in VALID_EDGES:
+            self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+        return True
+
+    def apply_arranged_geometry(self, edge: str, rect: RectTuple) -> None:
+        w = self.widget
+        if w is None:
+            return
+        w.anchor_edge = edge
+        w.normal_geom = rect
+        if not getattr(w, "collapsed", False):
+            tx, ty, tw, th = rect
+            try:
+                w.geometry(f"{tw}x{th}+{tx}+{ty}")
+            except Exception:
+                pass
+
+    def update_handle_geometry(self, edge: str, rect: RectTuple, group_count: int, should_show: bool) -> None:
+        if not should_show:
+            self.hide_handle_only()
+            return
+        if self.handle is None:
+            self.handle = TkMagneticDockHandle(self)
+        self.handle.update_presentation(edge, rect, self.get_handle_title(), group_count=group_count)
+        self.handle.show_handle()
+
+    def hide_handle_only(self) -> None:
+        if self.handle is not None:
+            self.handle.hide_handle()
+
+    def undock_to_free_window(self) -> None:
+        w = self.widget
+        if w is None:
+            return
+        old_group = (self.screen_id, self.get_anchor_edge())
+        if getattr(w, "collapsed", False):
+            self.show_normal_position(from_group_toggle=False)
+        w.anchor_edge = None
+        self.group_pinned_open = False
+        self.hide_handle_only()
+        if old_group[1]:
+            self.manager.refresh_group(*old_group)
+
+    def on_window_closed(self) -> None:
+        old_group = (self.screen_id, self.get_anchor_edge())
+        self.group_pinned_open = False
+        if self.handle is not None:
+            self.handle.destroy()
+            self.handle = None
+        self.manager.unregister_adapter(self)
+        if old_group[1]:
+            self.manager.refresh_group(*old_group)
+
+
+# ==============================================================================
+# 7. 全局磁吸分组管理器 (进程内全量协调 + 跨进程轻量协同)
+# ==============================================================================
+
+
+class MagneticDockManager:
+    """
+    管理本进程内所有 PyQt6 & Tkinter 磁吸窗口，并自动按 (screen_id, edge) 分组协调。
+    """
+
+    def __init__(self, registry: Optional[CrossProcessDockRegistry] = None) -> None:
+        self._adapters: Dict[str, Any] = {}
+        self._group_last_action: Dict[Tuple[str, str], str] = {}
+        self._last_active_group: Optional[Tuple[str, str]] = None
+        self._registry = registry if registry is not None else CrossProcessDockRegistry()
+        self._qt_sync_timer: Any = None
+        self._last_sync_sig: str = ""
+
+    def _prune_dead_adapters(self) -> None:
+        dead = [eid for eid, ad in list(self._adapters.items()) if not ad.is_alive()]
+        for eid in dead:
+            ad = self._adapters.pop(eid, None)
+            if ad is not None:
+                try:
+                    ad.hide_handle_only()
+                except Exception:
+                    pass
+
+    def register_adapter(self, adapter: Any) -> None:
+        self._prune_dead_adapters()
+        self._adapters[adapter.entry_id] = adapter
+        self._ensure_qt_sync_timer()
+
+    def unregister_adapter(self, adapter: Any) -> None:
+        self._adapters.pop(adapter.entry_id, None)
+        self._sync_registry()
+
+    def _ensure_qt_sync_timer(self) -> None:
+        if not self._registry.enabled or self._qt_sync_timer is not None:
+            return
+        try:
+            from PyQt6.QtCore import QTimer
+            from PyQt6.QtWidgets import QApplication
+
+            app = QApplication.instance()
+            if app is None:
+                return
+            timer = QTimer(app)
+            timer.setInterval(450)
+            timer.timeout.connect(self._on_cross_process_poll)
+            timer.start()
+            self._qt_sync_timer = timer
+        except Exception:
+            pass
+
+    def _on_cross_process_poll(self) -> None:
+        """极轻量跨进程同步：检测远端 F/Q 组命令，以及同侧隐藏把手的槽位变化。"""
+        self._prune_dead_adapters()
+        if not self._adapters:
+            return
+
+        # 1. 响应其他进程下发的同侧组命令 (F / Q)
+        for screen_id, edge, action in self._registry.poll_remote_commands():
+            members = self.get_group_members(screen_id, edge)
+            if not members:
+                continue
+            if action == "arrange":
+                self._arrange_group_members(screen_id, edge, members, broadcast=False)
+            elif action == "show":
+                self._show_group_members(screen_id, edge, members, broadcast=False)
+            elif action == "hide":
+                self._hide_group_members(screen_id, edge, members, broadcast=False)
+
+        # 2. 如果本进程存在隐藏把手，检测跨进程同侧把手集合是否有增减并自愈置顶
+        active_groups = set()
+        for ad in self._adapters.values():
+            if ad.is_eligible_for_group() and ad.is_hidden():
+                active_groups.add((ad.screen_id, ad.get_anchor_edge()))
+        for screen_id, edge in active_groups:
+            if edge in VALID_EDGES:
+                self.refresh_group(screen_id, edge, show_handles=True, sync_remote=False)
+
+    def get_group_members(self, screen_id: str, edge: str) -> List[Any]:
+        self._prune_dead_adapters()
+        members: List[Any] = []
+        for ad in self._adapters.values():
+            if not ad.is_eligible_for_group():
+                continue
+            area = ad.get_screen_area()
+            if area.screen_id == screen_id and ad.get_anchor_edge() == edge:
+                members.append(ad)
+        return members
+
+    def _sync_registry(self) -> None:
+        if not self._registry.enabled:
+            return
+        records: Dict[str, Dict[str, Any]] = {}
+        for eid, ad in self._adapters.items():
+            if not ad.is_eligible_for_group():
+                continue
+            edge = ad.get_anchor_edge()
+            if edge not in VALID_EDGES:
+                continue
+            area = ad.get_screen_area()
+            rect = ad.get_normal_rect()
+            records[eid] = {
+                "screen_id": area.screen_id,
+                "edge": edge,
+                "title": ad.get_handle_title(),
+                "ratio": round(compute_axis_ratio(edge, rect, area.safe_rect), 4),
+                "is_hidden": bool(ad.is_hidden()),
+                "hwnd": ad.get_hwnd(),
+            }
+        sig = json.dumps(records, sort_keys=True, ensure_ascii=False)
+        if sig == self._last_sync_sig:
+            return
+        self._last_sync_sig = sig
+        self._registry.sync_local_entries(records)
+
+    def refresh_group(
+        self,
+        screen_id: str,
+        edge: Optional[str],
+        *,
+        show_handles: bool = True,
+        distribute_evenly: bool = False,
+        sync_remote: bool = True,
+    ) -> Dict[str, RectTuple]:
+        """重算同屏同侧所有隐藏把手的自适应大小与位置，严格防重叠。"""
+        if edge not in VALID_EDGES:
+            return {}
+
+        members = self.get_group_members(screen_id, edge)
+        if not members:
+            if sync_remote:
+                self._sync_registry()
+            return {}
+
+        area = members[0].get_screen_area()
+        hidden_members = [m for m in members if m.is_hidden()]
+
+        # 收集同侧所有需要占位的把手（本进程隐藏窗 + 远端进程隐藏窗）
+        slot_requests: List[HandleSlotRequest] = []
+        for idx, m in enumerate(hidden_members):
+            ratio = compute_axis_ratio(edge, m.get_normal_rect(), area.safe_rect)
+            slot_requests.append(
+                HandleSlotRequest(
+                    entry_id=m.entry_id,
+                    preferred_center_ratio=ratio,
+                    title=m.get_handle_title(),
+                    order_hint=idx,
+                )
+            )
+
+        remote_entries = self._registry.get_remote_entries_for_group(screen_id, edge)
+        remote_total = len(remote_entries)
+        for r_idx, rec in enumerate(remote_entries):
+            if rec.get("is_hidden"):
+                slot_requests.append(
+                    HandleSlotRequest(
+                        entry_id=str(rec["entry_id"]),
+                        preferred_center_ratio=float(rec.get("ratio", 0.5)),
+                        title=str(rec.get("title", "")),
+                        order_hint=100 + r_idx,
+                    )
+                )
+
+        handle_rects = compute_adaptive_handles(
+            edge,
+            area.safe_rect,
+            slot_requests,
+            distribute_evenly=distribute_evenly,
+        )
+        group_total = len(members) + remote_total
+
+        for m in members:
+            if m.is_hidden() and m.entry_id in handle_rects:
+                m.update_handle_geometry(edge, handle_rects[m.entry_id], group_total, should_show=show_handles)
+            else:
+                m.hide_handle_only()
+
+        if sync_remote:
+            self._sync_registry()
+        return handle_rects
+
+    def refresh_all_groups(self) -> None:
+        self._prune_dead_adapters()
+        groups = set()
+        for ad in self._adapters.values():
+            if ad.is_eligible_for_group():
+                area = ad.get_screen_area()
+                groups.add((area.screen_id, ad.get_anchor_edge()))
+        for sid, edge in groups:
+            self.refresh_group(sid, edge, show_handles=True, sync_remote=False)
+        self._sync_registry()
+
+    def _arrange_group_members(
+        self,
+        screen_id: str,
+        edge: str,
+        members: List[Any],
+        *,
+        broadcast: bool = True,
+    ) -> Dict[str, RectTuple]:
+        if not members or edge not in VALID_EDGES:
+            return {}
+        area = members[0].get_screen_area()
+        specs = [
+            WindowArrangeSpec(
+                entry_id=m.entry_id,
+                rect=m.get_normal_rect(),
+                min_width=m.min_width,
+                min_height=m.min_height,
+                title=m.get_handle_title(),
+            )
+            for m in members
+        ]
+        arranged = compute_arranged_window_geometries(edge, area.safe_rect, specs)
+        for m in members:
+            if m.entry_id in arranged:
+                m.apply_arranged_geometry(edge, arranged[m.entry_id])
+
+        # 同步以均分模式重排同侧自适应把手
+        self.refresh_group(screen_id, edge, show_handles=True, distribute_evenly=True, sync_remote=True)
+        if broadcast:
+            self._registry.publish_group_command(screen_id, edge, "arrange")
+        return arranged
+
+    def arrange_group_for_adapter(self, adapter: Any) -> Dict[str, RectTuple]:
+        """
+        F 键主入口：
+        1. 若当前窗口尚未磁吸贴边（且非置顶），自动归属并吸附到所在屏幕最近的边框 (left/right/top/bottom)；
+        2. 自动收集该屏幕该边框上的全部同侧磁吸窗口；
+        3. 自适应整理展开态位置分布 + 自适应均分把手触发区域。
+        """
+        if adapter is None or not adapter.is_alive():
+            return {}
+        if adapter.is_stays_on_top():
+            if hasattr(adapter, "_emit_status"):
+                adapter._emit_status("📌 当前窗口处于置顶模式（与磁吸互斥），请先按 T 取消置顶再按 F 磁吸分组")
+            return {}
+
+        edge = adapter.get_anchor_edge()
+        if edge not in VALID_EDGES:
+            edge = adapter.detect_and_snap(force_nearest=True)
+        if edge not in VALID_EDGES:
+            return {}
+
+        area = adapter.get_screen_area()
+        # 顺手将同屏靠近同一边框但尚未正式标记的可见非置顶磁吸窗也纳入该组
+        for other in list(self._adapters.values()):
+            if other is adapter or not other.is_alive() or other.is_stays_on_top():
+                continue
+            if other.get_anchor_edge() is not None:
+                continue
+            w = other.widget
+            try:
+                if w is None or (hasattr(w, "isVisible") and not w.isVisible()):
+                    continue
+            except Exception:
+                continue
+            other_area = other.get_screen_area()
+            if other_area.screen_id != area.screen_id:
+                continue
+            cand_edge, _ = detect_edge_for_rect(
+                other.get_normal_rect(),
+                other.get_normal_rect(),
+                other_area.safe_rect,
+                margin=max(40, other.margin),
+                allow_bottom=other.allow_bottom,
+                force_nearest=False,
+            )
+            if cand_edge == edge:
+                other.detect_and_snap(force_nearest=False)
+
+        members = self.get_group_members(area.screen_id, edge)
+        arranged = self._arrange_group_members(area.screen_id, edge, members, broadcast=True)
+        edge_cn = EDGE_LABELS.get(edge, edge)
+        if hasattr(adapter, "_emit_status"):
+            adapter._emit_status(
+                f"📐 [{edge_cn}分组] 已自适应整理 {len(members)} 个磁吸窗口与把手（按 Q 切换整组最前/隐藏）"
+            )
+        return arranged
+
+    def _show_group_members(
+        self,
+        screen_id: str,
+        edge: str,
+        members: List[Any],
+        *,
+        focus_adapter: Any = None,
+        broadcast: bool = True,
+    ) -> None:
+        if not members:
+            return
+        ordered = [m for m in members if m is not focus_adapter]
+        if focus_adapter in members:
+            ordered.append(focus_adapter)
+        for idx, m in enumerate(ordered):
+            is_last = idx == len(ordered) - 1
+            m.show_normal_position(from_group_toggle=True, activate=is_last)
+        self._group_last_action[(screen_id, edge)] = "show"
+        self._last_active_group = (screen_id, edge)
+        self.refresh_group(screen_id, edge, show_handles=True, sync_remote=True)
+        if broadcast:
+            self._registry.publish_group_command(screen_id, edge, "show")
+
+    def _hide_group_members(
+        self,
+        screen_id: str,
+        edge: str,
+        members: List[Any],
+        *,
+        broadcast: bool = True,
+    ) -> None:
+        if not members:
+            return
+        for m in members:
+            m.hide_to_edge(from_group_toggle=True)
+        self._group_last_action[(screen_id, edge)] = "hide"
+        self._last_active_group = (screen_id, edge)
+        self.refresh_group(screen_id, edge, show_handles=True, sync_remote=True)
+        if broadcast:
+            self._registry.publish_group_command(screen_id, edge, "hide")
+
+    def _pick_target_group_for_host(self, host_widget: Any = None) -> Optional[Tuple[str, str]]:
+        """供主窗口按 F/Q 快捷键时选择目标磁吸分组：优先悬停把手所在组 -> 最近操作组 -> 当前屏最多窗口组。"""
+        self._prune_dead_adapters()
+        # 1. 优先鼠标当前悬停的把手所属组
+        for ad in self._adapters.values():
+            h = getattr(ad, "handle", None)
+            if h is not None and getattr(h, "_hovered", False) and ad.is_eligible_for_group():
+                return (ad.get_screen_area().screen_id, ad.get_anchor_edge())
+
+        # 2. 其次最近一次操作且仍然有成员的分组
+        if self._last_active_group is not None:
+            sid, edge = self._last_active_group
+            if edge in VALID_EDGES and self.get_group_members(sid, edge):
+                return self._last_active_group
+
+        # 3. 再次选择 host_widget 所在屏幕（或全部屏幕）中成员最多的分组
+        host_sid = None
+        if host_widget is not None:
+            try:
+                _, area = _get_qt_screen_areas(host_widget)
+                host_sid = area.screen_id
+            except Exception:
+                pass
+        counts: Dict[Tuple[str, str], int] = {}
+        for ad in self._adapters.values():
+            if not ad.is_eligible_for_group():
+                continue
+            sid = ad.get_screen_area().screen_id
+            edge = ad.get_anchor_edge()
+            if edge in VALID_EDGES:
+                key = (sid, edge)
+                counts[key] = counts.get(key, 0) + 1
+        if not counts:
+            return None
+        if host_sid:
+            same_screen = {k: v for k, v in counts.items() if k[0] == host_sid}
+            if same_screen:
+                return max(same_screen.items(), key=lambda kv: (kv[1], kv[0][1]))[0]
+        return max(counts.items(), key=lambda kv: (kv[1], kv[0][1]))[0]
+
+    def handle_host_key_press(self, host_widget: Any, event: Any) -> bool:
+        """供 ATS 主窗口等宿主在无文本输入时接管 F/Q，实现同侧全部缩成把手后依然可一键按 Q 唤出。"""
+        from PyQt6.QtCore import Qt
+
+        key = event.key()
+        if key not in (Qt.Key.Key_F, Qt.Key.Key_Q):
+            return False
+        modifiers = event.modifiers()
+        if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+            return False
+        try:
+            from ats.ui.styles import is_editing_text
+
+            if is_editing_text(host_widget):
+                return False
+        except Exception:
+            pass
+
+        target_group = self._pick_target_group_for_host(host_widget)
+        if target_group is None:
+            return False
+        sid, edge = target_group
+        members = self.get_group_members(sid, edge)
+        if not members:
+            return False
+
+        if key == Qt.Key.Key_F:
+            self._arrange_group_members(sid, edge, members, broadcast=True)
+            event.accept()
+            return True
+        if key == Qt.Key.Key_Q:
+            self.toggle_group_for_adapter(members[0])
+            event.accept()
+            return True
+        return False
+
+    def toggle_group_for_adapter(self, adapter: Any) -> str:
+        """
+        Q 键主入口：
+        - 首次按 Q：将同屏幕同侧分组的全部磁吸窗口展开并置前显示（锁定不误收起）；
+        - 再次按 Q：将同屏幕同侧分组的全部磁吸窗口一键磁吸隐藏为自适应把手条。
+        返回实际执行的动作: "show" | "hide" | "noop"。
+        """
+        if adapter is None or not adapter.is_alive():
+            return "noop"
+
+        area = adapter.get_screen_area()
+        edge = adapter.get_anchor_edge()
+        target_screen_id = area.screen_id
+
+        # 若触发窗口本身尚未贴边，则查找当前屏幕上已存在的最近磁吸分组
+        if edge not in VALID_EDGES:
+            screen_groups = [
+                (ad.screen_id, ad.get_anchor_edge())
+                for ad in self._adapters.values()
+                if ad.is_eligible_for_group() and ad.get_screen_area().screen_id == target_screen_id
+            ]
+            if not screen_groups:
+                if hasattr(adapter, "_emit_status"):
+                    adapter._emit_status("🧲 当前屏幕暂无磁吸分组，请先将窗口贴边或按 F 自动磁吸分组")
+                return "noop"
+            # 选择数量最多的一组（平局按 edge 稳定排序）
+            counts: Dict[Tuple[str, str], int] = {}
+            for g in screen_groups:
+                if g[1] in VALID_EDGES:
+                    counts[g] = counts.get(g, 0) + 1
+            best_group = max(counts.items(), key=lambda kv: (kv[1], kv[0][1]))[0]
+            target_screen_id, edge = best_group
+
+        members = self.get_group_members(target_screen_id, edge)
+        if not members:
+            return "noop"
+
+        group_key = (target_screen_id, edge)
+        any_hidden = any(m.is_hidden() for m in members)
+        last_action = self._group_last_action.get(group_key)
+        edge_cn = EDGE_LABELS.get(edge, edge)
+
+        # 状态机：
+        # 1) 只要组内有隐藏窗口，按 Q 一键全部展开至最前；
+        # 2) 如果组内全部已展开且上次已置前（或全部已处于展开态且任一成员已开启 group_pinned_open / 正在前台），
+        #    再次按 Q 一键全部磁吸隐藏！
+        # 3) 如果组内全部展开但尚未通过 Q 置前（可能被其他程序盖在后面），先置前显示一次，再次 Q 则全部隐藏！
+        if any_hidden:
+            self._show_group_members(target_screen_id, edge, members, focus_adapter=adapter, broadcast=True)
+            if hasattr(adapter, "_emit_status"):
+                adapter._emit_status(f"⚡ [{edge_cn}分组] 已最前显示 {len(members)} 个磁吸窗口（再按 Q 整组隐藏）")
+            return "show"
+
+        all_pinned_or_shown = (last_action == "show") or all(getattr(m, "group_pinned_open", False) for m in members)
+        if not all_pinned_or_shown:
+            # 先将整组提到最前，确保用户第一次按 Q 总是看到同侧整组最前显示，第二次按 Q 整组隐藏
+            self._show_group_members(target_screen_id, edge, members, focus_adapter=adapter, broadcast=True)
+            if hasattr(adapter, "_emit_status"):
+                adapter._emit_status(f"⚡ [{edge_cn}分组] 已将 {len(members)} 个磁吸窗口提到最前（再按 Q 整组隐藏）")
+            return "show"
+
+        self._hide_group_members(target_screen_id, edge, members, broadcast=True)
+        return "hide"
+
+
+_GLOBAL_MANAGER: Optional[MagneticDockManager] = None
+
+
+def get_magnetic_dock_manager() -> MagneticDockManager:
+    global _GLOBAL_MANAGER
+    if _GLOBAL_MANAGER is None:
+        _GLOBAL_MANAGER = MagneticDockManager()
+    return _GLOBAL_MANAGER
+
+
+def bind_qt_magnetic_dock(
+    widget: Any,
+    *,
+    title: str = "",
+    accent_color: str = "#38bdf8",
+    margin: int = 35,
+    allow_bottom: bool = True,
+    min_width: int = 320,
+    min_height: int = 220,
+    only_fq_when_anchored: bool = False,
+    on_state_saved: Optional[Callable[[], None]] = None,
+    on_status_message: Optional[Callable[[str], None]] = None,
+    on_after_show: Optional[Callable[[bool], None]] = None,
+    fallback_workbench_snap: Optional[Callable[[Any, int], Optional[Tuple[int, int]]]] = None,
+) -> QtMagneticDockAdapter:
+    """将 PyQt6 磁吸窗口注册至全局 MagneticDockManager 并返回适配器实例。"""
+    existing = getattr(widget, "_magnetic_dock", None)
+    if isinstance(existing, QtMagneticDockAdapter):
+        return existing
+    mgr = get_magnetic_dock_manager()
+    adapter = QtMagneticDockAdapter(
+        widget,
+        mgr,
+        title=title,
+        accent_color=accent_color,
+        margin=margin,
+        allow_bottom=allow_bottom,
+        min_width=min_width,
+        min_height=min_height,
+        only_fq_when_anchored=only_fq_when_anchored,
+        on_state_saved=on_state_saved,
+        on_status_message=on_status_message,
+        on_after_show=on_after_show,
+        fallback_workbench_snap=fallback_workbench_snap,
+    )
+    widget._magnetic_dock = adapter
+    mgr.register_adapter(adapter)
+    return adapter
+
+
+def bind_tk_magnetic_dock(
+    widget: Any,
+    *,
+    title: str = "2D/3D龙头",
+    accent_color: str = "#f59e0b",
+    margin: int = 40,
+    allow_bottom: bool = True,
+    min_width: int = 400,
+    min_height: int = 180,
+) -> TkMagneticDockAdapter:
+    """将 Tkinter 磁吸窗口注册至全局 MagneticDockManager 并返回适配器实例。"""
+    existing = getattr(widget, "_magnetic_dock", None)
+    if isinstance(existing, TkMagneticDockAdapter):
+        return existing
+    mgr = get_magnetic_dock_manager()
+    adapter = TkMagneticDockAdapter(
+        widget,
+        mgr,
+        title=title,
+        accent_color=accent_color,
+        margin=margin,
+        allow_bottom=allow_bottom,
+        min_width=min_width,
+        min_height=min_height,
+    )
+    widget._magnetic_dock = adapter
+    mgr.register_adapter(adapter)
+    return adapter

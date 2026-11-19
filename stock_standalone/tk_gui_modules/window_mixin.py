@@ -313,7 +313,7 @@ class WindowMixin:
         dashboard = getattr(self, '_signal_dashboard_win', None)
         if dashboard is not None:
             try:
-                if dashboard.isVisible():
+                if dashboard.isVisible() or getattr(dashboard, 'is_hidden_state', False):
                     windows['signal_dashboard_panel'] = dashboard
             except RuntimeError:
                 logger.debug('[collect_all_open_windows] 信号面板已销毁')
@@ -673,6 +673,9 @@ class WindowMixin:
                             hover_timer = getattr(win, 'hover_timer', None)
                             if hover_timer is not None and (win.anchor_edge or hover_was_active):
                                 hover_timer.start()
+                            dock_adapter = getattr(win, '_magnetic_dock', None)
+                            if dock_adapter is not None and hasattr(dock_adapter, 'on_snapshot_restored'):
+                                dock_adapter.on_snapshot_restored()
                         else:
                             win.setGeometry(x, y, w, h)
 

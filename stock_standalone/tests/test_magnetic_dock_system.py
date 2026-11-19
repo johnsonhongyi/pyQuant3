@@ -1,0 +1,540 @@
+# -*- coding: utf-8 -*-
+"""
+统一磁吸窗口与自适应把手分组协调引擎全链路测试套件：
+1. Windows 任务栏自动识别与四边安全工作区避让（固定 + 自动隐藏）；
+2. 顶部磁吸隐藏条可见性修复（位于 safe_rect 内部，绝不负坐标消失/穿屏）；
+3. 同侧多窗自适应把手长度与严格不重叠不变量；
+4. F 键按屏幕边框自动分组、自适应整理窗口分布与把手均分；
+5. Q 键同侧分组最前显示，再次 Q 键同侧同组全部磁吸隐藏；
+6. 跨进程 (TK <-> ATS) 同侧把手避让与 F/Q 组命令协同；
+7. 真实 PyQt6 窗口 (SignalDashboardPanel + FusionLadderDialog) 联调与边界测试。
+"""
+
+import os
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from tk_gui_modules.magnetic_dock import (
+    CrossProcessDockRegistry,
+    HandleSlotRequest,
+    MagneticDockManager,
+    WindowArrangeSpec,
+    bind_qt_magnetic_dock,
+    build_screen_work_area,
+    compute_adaptive_handles,
+    compute_arranged_window_geometries,
+    detect_edge_for_rect,
+    get_magnetic_dock_manager,
+)
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    from PyQt6.QtWidgets import QApplication
+
+    return QApplication.instance() or QApplication(["magnetic-dock-test"])
+
+
+def _rects_overlap(a, b) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+
+# ==============================================================================
+# 1. Windows 任务栏识别与四边安全工作区避让
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    "monitor,work,expected_edge",
+    [
+        ((0, 0, 1920, 1080), (0, 0, 1920, 1040), "bottom"),
+        ((0, 0, 1920, 1080), (0, 40, 1920, 1040), "top"),
+        ((0, 0, 1920, 1080), (64, 0, 1856, 1080), "left"),
+        ((0, 0, 1920, 1080), (0, 0, 1856, 1080), "right"),
+    ],
+)
+def test_build_screen_work_area_detects_fixed_taskbar(monitor, work, expected_edge):
+    area = build_screen_work_area(monitor, work, monitor_index=0)
+    assert expected_edge in area.taskbar_edges
+    assert area.safe_rect == work
+
+
+def test_build_screen_work_area_autohide_taskbar_padding():
+    tb = {"edge": "bottom", "rect": (0, 1078, 1920, 2), "autohide": True}
+    area = build_screen_work_area(
+        (0, 0, 1920, 1080),
+        (0, 0, 1920, 1080),
+        monitor_index=0,
+        taskbar_info=tb,
+        autohide_pad=6,
+    )
+    assert "bottom" in area.taskbar_edges
+    assert area.taskbar_autohide is True
+    assert area.safe_rect == (0, 0, 1920, 1074)
+
+
+def test_detect_edge_supports_four_edges_and_titlebar_frame_offset():
+    # 模拟带 40px 底部任务栏的主屏 (safe_rect: 0, 0, 1920, 1040)
+    safe = (0, 0, 1920, 1040)
+
+    # 顶部贴边：真实 Windows 下带 31px 标题栏，frame.top=5, client.top=36
+    edge, target = detect_edge_for_rect(
+        frame_rect=(300, 5, 600, 431),
+        client_rect=(300, 36, 600, 400),
+        safe_rect=safe,
+        margin=35,
+    )
+    assert edge == "top"
+    assert target[1] == 31  # 贴顶后客户区 y=31，标题栏顶边恰好贴齐 safe.top=0
+
+    # 底部贴边（自动避让 40px 底部任务栏，停在 y=1040 上方）
+    edge, target = detect_edge_for_rect(
+        frame_rect=(300, 625, 600, 400),
+        client_rect=(300, 625, 600, 400),
+        safe_rect=safe,
+        margin=35,
+    )
+    assert edge == "bottom"
+    assert target[1] + target[3] == 1040
+
+    # 左侧与右侧
+    edge, target = detect_edge_for_rect((10, 200, 500, 400), (10, 200, 500, 400), safe, margin=35)
+    assert edge == "left" and target[0] == 0
+
+    edge, target = detect_edge_for_rect((1410, 200, 500, 400), (1410, 200, 500, 400), safe, margin=35)
+    assert edge == "right" and target[0] + target[2] == 1920
+
+
+# ==============================================================================
+# 2. 顶部可见性 & 同侧多窗自适应把手严格不重叠
+# ==============================================================================
+
+
+@pytest.mark.parametrize("edge", ["top", "bottom", "left", "right"])
+@pytest.mark.parametrize("count", [1, 3, 8, 16])
+def test_adaptive_handles_never_overlap_and_stay_inside_safe_rect(edge, count):
+    # 双屏副屏负坐标测试 (-1920, 0, 1920, 1040)
+    safe = (-1920, 0, 1920, 1040)
+    # 故意把所有窗口初始比例堆在同一点 0.5，测试防重叠与自适应缩放
+    reqs = [
+        HandleSlotRequest(entry_id=f"w{i}", preferred_center_ratio=0.5, title=f"窗口{i}", order_hint=i)
+        for i in range(count)
+    ]
+    rects = compute_adaptive_handles(edge, safe, reqs)
+    assert len(rects) == count
+
+    sx, sy, sw, sh = safe
+    rect_list = list(rects.values())
+    for x, y, w, h in rect_list:
+        assert w > 0 and h > 0
+        # 严格落在当前屏幕 safe_rect 内（绝不越界到隔壁屏或屏幕外负 y）
+        assert x >= sx and x + w <= sx + sw
+        assert y >= sy and y + h <= sy + sh
+        if edge == "top":
+            assert y == sy  # 顶部把手精准位于顶边内侧，绝不消失
+        elif edge == "bottom":
+            assert y + h == sy + sh
+        elif edge == "left":
+            assert x == sx
+        elif edge == "right":
+            assert x + w == sx + sw
+
+    # 任意两条同侧把手严格不相交
+    for i in range(len(rect_list)):
+        for j in range(i + 1, len(rect_list)):
+            assert not _rects_overlap(rect_list[i], rect_list[j]), f"overlap on {edge} count={count}: {rect_list[i]} vs {rect_list[j]}"
+
+
+def test_adaptive_handle_shrinks_when_many_windows_on_same_edge():
+    safe = (0, 0, 1280, 720)
+    small_group = [HandleSlotRequest(f"a{i}", 0.2 * i, f"窗{i}", i) for i in range(2)]
+    dense_group = [HandleSlotRequest(f"b{i}", 0.05 * i, f"窗{i}", i) for i in range(12)]
+
+    r_small = compute_adaptive_handles("right", safe, small_group)
+    r_dense = compute_adaptive_handles("right", safe, dense_group)
+
+    h_small = next(iter(r_small.values()))[3]
+    h_dense = next(iter(r_dense.values()))[3]
+    assert h_dense < h_small
+
+
+# ==============================================================================
+# 3. F 键同侧窗口自适应位置分布整理
+# ==============================================================================
+
+
+@pytest.mark.parametrize("edge", ["left", "right", "top", "bottom"])
+@pytest.mark.parametrize("count", [2, 4, 7])
+def test_arrange_windows_keeps_all_inside_safe_rect_and_aligned(edge, count):
+    safe = (0, 40, 1920, 1000)  # 顶部有 40px 任务栏
+    specs = [
+        WindowArrangeSpec(entry_id=f"win_{i}", rect=(100, 100, 520, 360), min_width=320, min_height=220, title=f"W{i}")
+        for i in range(count)
+    ]
+    arranged = compute_arranged_window_geometries(edge, safe, specs)
+    assert len(arranged) == count
+
+    sx, sy, sw, sh = safe
+    for x, y, w, h in arranged.values():
+        assert x >= sx and x + w <= sx + sw
+        assert y >= sy and y + h <= sy + sh
+        if edge == "left":
+            assert x == sx
+        elif edge == "right":
+            assert x + w == sx + sw
+        elif edge == "top":
+            assert y == sy
+        elif edge == "bottom":
+            assert y + h == sy + sh
+
+    # 2 窗应严格无重叠平铺
+    if count == 2:
+        r0, r1 = list(arranged.values())
+        assert not _rects_overlap(r0, r1)
+
+
+# ==============================================================================
+# 4. 跨进程注册表协同 (TK <-> ATS 同侧把手避让 + F/Q 组命令广播)
+# ==============================================================================
+
+
+def test_cross_process_registry_handle_avoidance_and_commands(tmp_path):
+    reg_file = str(tmp_path / "dock_registry.json")
+    reg_tk = CrossProcessDockRegistry(path=reg_file)
+    reg_ats = CrossProcessDockRegistry(path=reg_file)
+    # 模拟两个不同进程 PID
+    reg_tk._pid = 10001
+    reg_ats._pid = 20002
+
+    reg_tk.sync_local_entries({
+        "tk_sig": {
+            "screen_id": "mon:0",
+            "edge": "right",
+            "title": "信号面板",
+            "ratio": 0.5,
+            "is_hidden": True,
+            "hwnd": 0,
+        }
+    })
+    remote = reg_ats.get_remote_entries_for_group("mon:0", "right")
+    assert len(remote) == 1
+    assert remote[0]["entry_id"] == "tk_sig"
+
+    # TK 广播 Q 键隐藏命令 -> ATS 轮询收到
+    reg_tk.publish_group_command("mon:0", "right", "hide")
+    cmds = reg_ats.poll_remote_commands()
+    assert cmds == [("mon:0", "right", "hide")]
+    # 同一 seq 不重复消费
+    assert reg_ats.poll_remote_commands() == []
+
+
+# ==============================================================================
+# 5. PyQt6 端到端集成：顶部可见把手 + 同侧分组 + F 整理 + Q 显隐翻转 + 置顶互斥
+# ==============================================================================
+
+
+def _make_dummy_dock_widget(title: str):
+    from PyQt6.QtCore import QRect, QTimer
+    from PyQt6.QtWidgets import QWidget
+
+    class DummyDockWin(QWidget):
+        def __init__(self, t):
+            super().__init__(None)
+            self.setWindowTitle(t)
+            self.anchor_edge = None
+            self.is_hidden_state = False
+            self.normal_geometry = None
+            self.stays_on_top = False
+            self.hover_ticks = 0
+            self.leave_ticks = 0
+            self._in_snap_action = False
+            self._is_dragging = False
+            self._last_show_time = 0.0
+            self._has_hovered_since_show = False
+            self.anim_group = None
+            self.hover_timer = QTimer(self)
+            self.hover_timer.setInterval(100)
+            self.snap_timer = QTimer(self)
+            self.snap_timer.setSingleShot(True)
+            self.resize(480, 320)
+            self._magnetic_dock = bind_qt_magnetic_dock(
+                self,
+                title=t,
+                accent_color="#38bdf8",
+                margin=35,
+                allow_bottom=True,
+                min_width=300,
+                min_height=200,
+            )
+
+        def _detect_and_snap(self):
+            self._magnetic_dock.detect_and_snap()
+
+        def hide_to_edge(self):
+            self._magnetic_dock.hide_to_edge()
+
+        def show_normal_position(self):
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
+
+        def keyPressEvent(self, event):
+            if self._magnetic_dock.handle_key_press(event):
+                return
+            super().keyPressEvent(event)
+
+        def closeEvent(self, event):
+            self._magnetic_dock.on_window_closed()
+            super().closeEvent(event)
+
+    return DummyDockWin(title)
+
+
+def test_qt_top_edge_handle_visible_and_group_f_q_cycle(qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QKeyEvent
+
+    w1 = _make_dummy_dock_widget("信号面板")
+    w2 = _make_dummy_dock_widget("今日涨停")
+    w3 = _make_dummy_dock_widget("龙头追踪")
+    try:
+        area = w1._magnetic_dock.get_screen_area()
+        sx, sy, sw, sh = area.safe_rect
+
+        # 把 3 个窗口全部贴靠到顶边
+        for idx, w in enumerate((w1, w2, w3)):
+            w.show()
+            w.setGeometry(sx + 60 + idx * 40, sy + 8, 420, 260)
+            w._detect_and_snap()
+            assert w.anchor_edge == "top"
+
+        # 全部磁吸隐藏 -> 必须生成 3 条位于屏幕顶边内侧且互不重叠的独立置顶把手
+        for w in (w1, w2, w3):
+            w.hide_to_edge()
+            assert w.is_hidden_state is True
+            h = w._magnetic_dock.handle
+            assert h is not None
+            assert h.isVisible() is True
+            assert bool(h.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+            hg = h.geometry()
+            assert hg.top() == sy  # 彻底修复顶部隐藏不可见 Bug（无负坐标！）
+            assert hg.height() >= 14
+            assert hg.width() >= 28
+
+        # 3 条顶边把手严格不重叠
+        h_rects = [
+            (w._magnetic_dock.handle.geometry().x(), w._magnetic_dock.handle.geometry().y(),
+             w._magnetic_dock.handle.geometry().width(), w._magnetic_dock.handle.geometry().height())
+            for w in (w1, w2, w3)
+        ]
+        assert not _rects_overlap(h_rects[0], h_rects[1])
+        assert not _rects_overlap(h_rects[1], h_rects[2])
+        assert not _rects_overlap(h_rects[0], h_rects[2])
+
+        # 按一次 Q 键 -> 同侧顶部分组 3 个窗口全部最前显示，且把手隐藏
+        ev_q = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier)
+        w1.keyPressEvent(ev_q)
+        qapp.processEvents()
+        for w in (w1, w2, w3):
+            assert w.is_hidden_state is False
+            assert w.isVisible() is True
+            assert w._magnetic_dock.group_pinned_open is True
+            assert not w._magnetic_dock.handle.isVisible()
+
+        # 按 F 键 -> 自动整理顶边同侧 3 个窗口位置分布，全部贴顶且在 safe_rect 内
+        ev_f = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier)
+        w1.keyPressEvent(ev_f)
+        qapp.processEvents()
+        for w in (w1, w2, w3):
+            assert w.anchor_edge == "top"
+            ng = w.normal_geometry
+            assert ng.top() == sy
+            assert ng.left() >= sx and ng.left() + ng.width() <= sx + sw
+
+        # 再次按 Q 键 -> 同侧顶部分组 3 个窗口全部一键磁吸隐藏，把手重新可见
+        ev_q2 = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier)
+        w1.keyPressEvent(ev_q2)
+        qapp.processEvents()
+        for w in (w1, w2, w3):
+            assert w.is_hidden_state is True
+            assert w._magnetic_dock.handle.isVisible() is True
+
+        # 点击单条把手 -> 仅展开该对应窗口，其余保持把手隐藏
+        w2._magnetic_dock.show_normal_position(from_group_toggle=False)
+        assert w2.is_hidden_state is False
+        assert w1.is_hidden_state is True
+        assert w3.is_hidden_state is True
+
+        # 置顶互斥：w1 开启置顶必须清除把手与贴边
+        w1.stays_on_top = True
+        w1._magnetic_dock.on_stays_on_top_changed(True)
+        assert w1.anchor_edge is None
+        assert w1.is_hidden_state is False
+        assert not w1._magnetic_dock.handle.isVisible()
+    finally:
+        for w in (w1, w2, w3):
+            w.close()
+            w.deleteLater()
+        qapp.processEvents()
+
+
+def test_signal_dashboard_and_fusion_ladder_share_same_edge_group(qapp, monkeypatch, tmp_path):
+    """验证 TK 信号面板 (SignalDashboardPanel) 与 ATS 融合梯队 (FusionLadderDialog) 同侧协同 F/Q。"""
+    import global_favorites
+    import signal_dashboard_panel as sdp_mod
+    from ats.ui.fusion_ladder_dialog import FusionLadderDialog
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QKeyEvent
+
+    cfg_path = str(tmp_path / "window_config.json")
+    monkeypatch.setattr(sdp_mod, "WINDOW_CONFIG_FILE", cfg_path)
+    monkeypatch.setattr(sdp_mod.VolumeDetailsDialog, "_load_stays_on_top", lambda self: False)
+    monkeypatch.setattr(sdp_mod.VolumeDetailsDialog, "load_window_position_qt", lambda *a, **k: None)
+    monkeypatch.setattr(sdp_mod.SignalDashboardPanel, "load_window_position_qt", lambda *a, **k: None)
+    for name in ("_load_alert_history", "_setup_bus_connection", "_save_alert_history",
+                 "_save_ui_state", "_restore_ui_state"):
+        monkeypatch.setattr(sdp_mod.SignalDashboardPanel, name, lambda *a, **k: None)
+
+    panel = sdp_mod.SignalDashboardPanel()
+    ladder = FusionLadderDialog()
+    try:
+        panel.show()
+        ladder.show()
+        area = panel._magnetic_dock.get_screen_area()
+        sx, sy, sw, sh = area.safe_rect
+
+        # 都贴靠到右侧
+        panel.setGeometry(sx + sw - 460 - 5, sy + 60, 460, 320)
+        ladder.setGeometry(sx + sw - 520 - 5, sy + 120, 520, 320)
+        panel._detect_and_snap()
+        ladder._detect_and_snap()
+        assert panel.anchor_edge == "right"
+        assert ladder.anchor_edge == "right"
+
+        # F 键自适应整理同侧右侧分组
+        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier))
+        qapp.processEvents()
+        assert panel.normal_geometry.x() + panel.normal_geometry.width() == sx + sw
+        assert ladder.normal_geometry.x() + ladder.normal_geometry.width() == sx + sw
+
+        # Q 键首次置前 -> 再按 Q 键同侧一起磁吸隐藏为不重叠把手
+        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        qapp.processEvents()
+        assert panel.is_hidden_state is False
+        assert ladder.is_hidden_state is False
+
+        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        qapp.processEvents()
+        assert panel.is_hidden_state is True
+        assert ladder.is_hidden_state is True
+
+        hp = panel._magnetic_dock.handle.geometry()
+        hl = ladder._magnetic_dock.handle.geometry()
+        assert not _rects_overlap((hp.x(), hp.y(), hp.width(), hp.height()), (hl.x(), hl.y(), hl.width(), hl.height()))
+
+        # 再次 Q 键 -> 两个窗口同时恢复最前显示
+        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        qapp.processEvents()
+        assert panel.is_hidden_state is False
+        assert ladder.is_hidden_state is False
+    finally:
+        panel.close()
+        ladder.close()
+        panel.deleteLater()
+        ladder.deleteLater()
+        qapp.processEvents()
+
+
+def test_all_ats_magnetic_dialogs_top_and_bottom_dock_handles(qapp):
+    """验证 ATS 核心磁吸弹窗 (今日涨停/龙头追踪/热门板块/涨跌分布/轮动挖掘) 均已接入统一把手、F/Q 与顶部可见修复。"""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QKeyEvent
+    from ats.ui.daily_limit_up_dialog import DailyLimitUpDialog
+    from ats.ui.dragon_monitor import DragonLeaderMonitorDialog
+    from ats.ui.hot_sector_leaderboard import HotSectorLeaderboardDialog
+    from ats.ui.chart_widgets import DistributionDetailsDialog
+    from ats.ui.sector_rotation_miner_dialog import SectorRotationMinerDialog
+
+    dialogs = []
+    try:
+        d_zt = DailyLimitUpDialog(parent=None)
+        d_drg = DragonLeaderMonitorDialog(parent=None)
+        d_hot = HotSectorLeaderboardDialog(parent=None)
+        d_dist = DistributionDetailsDialog(bucket_idx=2, parent=None)
+        d_rot = SectorRotationMinerDialog(parent=None, current_df=None)
+        dialogs = [d_zt, d_drg, d_hot, d_dist, d_rot]
+
+        for dlg in dialogs:
+            assert hasattr(dlg, "_magnetic_dock") and dlg._magnetic_dock is not None
+            dlg.stays_on_top = False
+            dlg.show()
+
+        area = d_zt._magnetic_dock.get_screen_area()
+        sx, sy, sw, sh = area.safe_rect
+
+        # 全部吸附至顶边并磁吸隐藏 -> 5 条顶边把手全部在 safe.top 内侧清晰可见且互不重叠
+        for idx, dlg in enumerate(dialogs):
+            w_use = max(420, dlg.minimumWidth())
+            dlg.setGeometry(sx + 20 + idx * 20, sy + 5, min(w_use, sw - 40), 260)
+            dlg._detect_and_snap()
+            assert dlg.anchor_edge == "top", f"{dlg.__class__.__name__} failed top snap"
+            dlg.hide_to_edge()
+            assert dlg.is_hidden_state is True
+            h = dlg._magnetic_dock.handle
+            assert h is not None and h.isVisible() is True
+            assert h.geometry().top() == sy
+
+        rects = [
+            (d._magnetic_dock.handle.geometry().x(), d._magnetic_dock.handle.geometry().y(),
+             d._magnetic_dock.handle.geometry().width(), d._magnetic_dock.handle.geometry().height())
+            for d in dialogs
+        ]
+        for i in range(len(rects)):
+            for j in range(i + 1, len(rects)):
+                assert not _rects_overlap(rects[i], rects[j]), f"handle overlap between {i} and {j}: {rects[i]} vs {rects[j]}"
+
+        # 按 Q 全部展开置前 -> 再按 Q 全部收回把手
+        d_zt.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        qapp.processEvents()
+        assert all(not d.is_hidden_state for d in dialogs)
+
+        d_zt.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        qapp.processEvents()
+        assert all(d.is_hidden_state for d in dialogs)
+
+        # 测试底边吸附与自动避让安全区底边
+        d_zt.show_normal_position()
+        d_zt.setGeometry(sx + 100, sy + sh - 260 - 5, 420, 260)
+        d_zt._detect_and_snap()
+        assert d_zt.anchor_edge == "bottom"
+        d_zt.hide_to_edge()
+        assert d_zt._magnetic_dock.handle.geometry().bottom() == sy + sh - 1
+
+        # 测试宿主主窗按 Q 键一键唤出最近隐藏分组 & 再次按 Q 收起
+        from PyQt6.QtWidgets import QWidget
+        host = QWidget()
+        try:
+            mgr = get_magnetic_dock_manager()
+            ev_host_q1 = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier)
+            assert mgr.handle_host_key_press(host, ev_host_q1) is True
+            qapp.processEvents()
+            assert d_drg.is_hidden_state is False
+            ev_host_q2 = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier)
+            assert mgr.handle_host_key_press(host, ev_host_q2) is True
+            qapp.processEvents()
+            assert d_drg.is_hidden_state is True
+        finally:
+            host.close()
+            host.deleteLater()
+    finally:
+        for dlg in dialogs:
+            try:
+                dlg.close()
+                dlg.deleteLater()
+            except Exception:
+                pass
+        qapp.processEvents()
+

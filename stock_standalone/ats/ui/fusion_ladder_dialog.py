@@ -2018,6 +2018,18 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._state_save_timer.timeout.connect(self._persist_window_states)
         self._pending_window_states = None
 
+        from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self,
+            title="融合梯队",
+            accent_color="#10b981",
+            margin=35,
+            allow_bottom=True,
+            min_width=500,
+            min_height=320,
+            on_after_show=lambda was_hidden: QTimer.singleShot(0, self._refresh_visible_shadow_tab) if was_hidden else None,
+        )
+
         # 2. 独立窗口 flags 与置顶配置
         self.stays_on_top = self._load_stays_on_top()
         flags = (
@@ -3553,7 +3565,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def _on_stays_on_top_toggled(self, checked: bool) -> None:
         self.stays_on_top = bool(checked)
         if checked:
-            if self.is_hidden_state:
+            if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                self._magnetic_dock.on_stays_on_top_changed(True)
+            elif self.is_hidden_state:
                 self.show_normal_position()
             self.is_hidden_state = False
             self.anchor_edge = None
@@ -3593,30 +3607,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 if not self.stays_on_top:
                     saved_edge = data.get("anchor_edge")
                     is_hidden = data.get("is_hidden", False)
-                    if saved_edge in ("top", "left", "right"):
+                    if saved_edge in ("top", "bottom", "left", "right"):
                         self.anchor_edge = saved_edge
                         if is_hidden:
-                            self.is_hidden_state = True
-                            strip_size = 5
-                            if saved_edge == "left":
-                                hx = s_geo.left() - rw + strip_size
-                                hy = ry
-                            elif saved_edge == "right":
-                                hx = s_geo.right() - strip_size
-                                hy = ry
-                            elif saved_edge == "top":
-                                hx = rx
-                                hy = s_geo.top() - rh + strip_size
-                            else:
-                                hx, hy = rx, ry
-                                self.is_hidden_state = False
-                            self.setGeometry(hx, hy, rw, rh)
-                            self.setWindowOpacity(0.35)
-                            if hasattr(self, "hover_timer") and not self.hover_timer.isActive():
-                                self.hover_timer.start()
-                        elif self.anchor_edge:
-                            if hasattr(self, "hover_timer") and not self.hover_timer.isActive():
-                                self.hover_timer.start()
+                            QTimer.singleShot(80, self.hide_to_edge)
+                        elif hasattr(self, "hover_timer") and not self.hover_timer.isActive():
+                            self.hover_timer.start()
             else:
                 self.resize(1220, 760)
                 self.normal_geometry = self.geometry()
@@ -3717,184 +3713,24 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self.anim_group.start()
 
     def _detect_and_snap(self) -> None:
-        """拖拽结束检测边缘磁吸吸附 (35px 阈值，支持 top / left / right)"""
-        if self.is_hidden_state or self.isMaximized() or self.isFullScreen():
-            return
-
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.snap_timer.start(300)
-            return
-
-        self._is_dragging = False
-
-        if self.stays_on_top:
-            self.anchor_edge = None
-            self.normal_geometry = None
-            return
-
-        screen = self.screen() or QApplication.primaryScreen()
-        if not screen:
-            return
-        screen_geo = screen.availableGeometry()
-        win_geo = self.geometry()
-        margin = 35
-
-        d_top = abs(win_geo.top() - screen_geo.top())
-        d_left = abs(win_geo.left() - screen_geo.left())
-        d_right = abs((win_geo.x() + win_geo.width()) - (screen_geo.x() + screen_geo.width()))
-
-        min_dist = min(d_top, d_left, d_right)
-
-        if min_dist < margin:
-            target_x = win_geo.left()
-            target_y = win_geo.top()
-            if min_dist == d_top:
-                edge = "top"
-                target_y = screen_geo.top()
-            elif min_dist == d_left:
-                edge = "left"
-                target_x = screen_geo.left()
-            else:
-                edge = "right"
-                target_x = screen_geo.x() + screen_geo.width() - win_geo.width()
-
-            self.anchor_edge = edge
-            self.normal_geometry = QRect(target_x, target_y, win_geo.width(), win_geo.height())
-            self.start_slide_animation(self.normal_geometry, 1.0, duration=180, is_snap_feedback=True)
-            if hasattr(self, "hover_timer") and not self.hover_timer.isActive():
-                self.hover_timer.start()
-        else:
-            self.anchor_edge = None
-            self.normal_geometry = None
-            self._save_window_states(is_open=True)
-            if hasattr(self, "hover_timer") and self.hover_timer.isActive():
-                self.hover_timer.stop()
+        """拖拽结束检测边缘磁吸吸附 (35px 阈值，支持 top / bottom / left / right)"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.detect_and_snap()
 
     def hide_to_edge(self) -> None:
-        """贴边后收缩为 5px 边缘观察/感应条 (透明度 0.35)"""
-        if getattr(self, "stays_on_top", False) or self.isMaximized() or self.isFullScreen():
-            return
-        if not self.anchor_edge or not self.normal_geometry:
-            return
-
-        screen = self.screen() or QApplication.primaryScreen()
-        if not screen:
-            return
-        screen_geo = screen.availableGeometry()
-
-        w = self.normal_geometry.width()
-        h = self.normal_geometry.height()
-        x = self.normal_geometry.x()
-        y = self.normal_geometry.y()
-        strip_size = 5
-
-        if self.anchor_edge == "left":
-            target_x = screen_geo.left() - w + strip_size
-            target_y = y
-        elif self.anchor_edge == "right":
-            target_x = screen_geo.x() + screen_geo.width() - strip_size
-            target_y = y
-        elif self.anchor_edge == "top":
-            target_x = x
-            target_y = screen_geo.top() - h + strip_size
-        else:
-            return
-
-        self.is_hidden_state = True
-        if hasattr(self, "hover_timer") and not self.hover_timer.isActive():
-            self.hover_timer.start()
-        self.start_slide_animation(QRect(target_x, target_y, w, h), 0.35, duration=250)
+        """贴边后收缩为独立置顶自适应磁吸把手条"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
 
     def show_normal_position(self) -> None:
-        """鼠标滑过感应条或窗口激活时，平滑展开至原始尺寸与位置 (透明度 1.0)"""
-        was_hidden = getattr(self, "is_hidden_state", False)
-        if getattr(self, "is_hidden_state", False):
-            self.is_hidden_state = False
-            self._is_auto_popping = True
-            QTimer.singleShot(500, lambda: setattr(self, "_is_auto_popping", False))
-            self._last_show_time = time.time()
-            self._has_hovered_since_show = False
-
-            if not getattr(self, "normal_geometry", None):
-                w = self.width()
-                h = self.height()
-                screen = self.screen() or QApplication.primaryScreen()
-                s_geo = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-                if self.anchor_edge == "left":
-                    self.normal_geometry = QRect(s_geo.left(), self.y(), w, h)
-                elif self.anchor_edge == "right":
-                    self.normal_geometry = QRect(s_geo.right() - w, self.y(), w, h)
-                elif self.anchor_edge == "top":
-                    self.normal_geometry = QRect(self.x(), s_geo.top(), w, h)
-                else:
-                    self.normal_geometry = self.geometry()
-
-            if self.normal_geometry:
-                self.start_slide_animation(self.normal_geometry, 1.0, duration=200)
-            self.setWindowOpacity(1.0)
-        else:
-            self.setWindowOpacity(1.0)
-
-        if self.isMinimized():
-            self.showNormal()
-        else:
-            self.show()
-        self.raise_()
-        self.activateWindow()
-        if was_hidden:
-            QTimer.singleShot(0, self._refresh_visible_shadow_tab)
-        self._save_window_states(is_open=True)
+        """鼠标滑过/点击把手条或窗口激活时，平滑展开至原始尺寸与位置 (透明度 1.0)"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
 
     def _check_hover(self) -> None:
-        """贴边状态下的鼠标悬停/离开巡检 (0 开销设计)"""
-        if (not self.isVisible() or getattr(self, "stays_on_top", False)
-                or self.isMaximized() or self.isFullScreen()):
-            if hasattr(self, "hover_timer") and self.hover_timer.isActive():
-                self.hover_timer.stop()
-            return
-
-        if not self.anchor_edge and not getattr(self, "is_hidden_state", False):
-            if hasattr(self, "hover_timer") and self.hover_timer.isActive():
-                self.hover_timer.stop()
-            return
-
-        if getattr(self, "_in_snap_action", False):
-            return
-
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.leave_ticks = 0
-            self.hover_ticks = 0
-            return
-
-        mouse_pos = QCursor.pos()
-        in_window = self.frameGeometry().contains(mouse_pos)
-
-        if in_window:
-            self._has_hovered_since_show = True
-
-        if getattr(self, "is_hidden_state", False):
-            if in_window:
-                self.hover_ticks += 1
-                if self.hover_ticks >= 2:  # 悬停 200ms 滑出
-                    self.show_normal_position()
-                    self.hover_ticks = 0
-            else:
-                self.hover_ticks = 0
-        else:
-            if self.anchor_edge is not None:
-                if not in_window:
-                    if not getattr(self, "_has_hovered_since_show", False):
-                        self.leave_ticks = 0
-                        return
-                    if time.time() - getattr(self, "_last_show_time", 0.0) < 1.2:
-                        self.leave_ticks = 0
-                        return
-                    self.leave_ticks += 1
-                    if self.leave_ticks >= 4:  # 移开 400ms 自动折叠
-                        self.hide_to_edge()
-                        self.leave_ticks = 0
-                else:
-                    self.leave_ticks = 0
+        """贴边展开态离开自动折叠巡检"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.check_hover()
 
     # ------------------------------------------------------------------
     # Qt 事件系统处理
@@ -3959,6 +3795,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self.anchor_edge = None
                 self.is_hidden_state = False
                 self.normal_geometry = None
+                if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                    self._magnetic_dock.hide_handle_only()
                 self.setWindowOpacity(1.0)
             if event and event.type() == QEvent.Type.ActivationChange:
                 if self.isActiveWindow() and getattr(self, "is_hidden_state", False):
@@ -4077,11 +3915,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
             logger.warning("[FusionLadder] 收盘后自动回放触发失败: %s", exc)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        """快捷键：T 切换置顶，Escape 优先贴边隐藏"""
+        """快捷键：T 切换置顶，F 同侧磁吸分组整理，Q 同侧分组最前显示/隐藏，Escape 优先贴边隐藏"""
         if event.key() == Qt.Key.Key_T:
             if hasattr(self, "chk_on_top"):
                 self.chk_on_top.setChecked(not self.chk_on_top.isChecked())
             return
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            if self._magnetic_dock.handle_key_press(event):
+                return
         if event.key() == Qt.Key.Key_Escape:
             if self.anchor_edge and not self.is_hidden_state and not self.stays_on_top:
                 self.hide_to_edge()
@@ -6891,6 +6732,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def closeEvent(self, event) -> None:  # noqa: N802
         """Hide immediately; finalize deletion only after Qt workers finish."""
         self._is_closing = True
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.on_window_closed()
         flush_options = getattr(self, "_flush_hot_pool_options", None)
         if flush_options is not None:
             flush_options()

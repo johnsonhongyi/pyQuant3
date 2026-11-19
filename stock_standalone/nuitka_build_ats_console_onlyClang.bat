@@ -357,6 +357,7 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=_hashlib ^
     --include-module=sys_utils ^
     --include-module=db_utils ^
+    --include-module=tk_gui_modules.magnetic_dock ^
     --include-package=ats ^
     --include-package=JSONData ^
     --include-package=tables ^

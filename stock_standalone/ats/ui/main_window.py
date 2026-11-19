@@ -799,6 +799,17 @@ class StockDetailDialog(QDialog):
         self.snap_timer.setInterval(200)
         self.snap_timer.timeout.connect(self._detect_and_snap)
 
+        from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self,
+            title="个股详情",
+            accent_color="#60a5fa",
+            margin=35,
+            allow_bottom=True,
+            min_width=360,
+            min_height=260,
+        )
+
     def _get_parent_mw(self):
         return getattr(self, '_py_parent', None) or self.parent()
 
@@ -823,7 +834,9 @@ class StockDetailDialog(QDialog):
         self.stays_on_top = self.chk_on_top.isChecked()
         if self.stays_on_top:
             # 【置顶与磁吸互斥】：开启置顶时，立即退出磁吸并恢复正常窗口显示
-            if getattr(self, 'is_hidden_state', False):
+            if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                self._magnetic_dock.on_stays_on_top_changed(True)
+            elif getattr(self, 'is_hidden_state', False):
                 self.show_normal_position()
             self.is_hidden_state = False
             self.anchor_edge = None
@@ -899,6 +912,9 @@ class StockDetailDialog(QDialog):
 
     def hideEvent(self, event):
         """隐藏时自动持久化窗口大小与位置，并彻底休眠悬停定时器"""
+        if getattr(self, "_dock_hiding_to_handle", False):
+            super().hideEvent(event)
+            return
         if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
             self.hover_timer.stop()
         self._save_geometry()
@@ -1726,167 +1742,20 @@ class StockDetailDialog(QDialog):
         self.anim_group.start()
 
     def _detect_and_snap(self):
-        # 【置顶与磁吸严格互斥】：置顶状态下完全禁用磁吸贴边功能，保持自由悬浮置顶
-        if getattr(self, "stays_on_top", False) or getattr(self, "is_hidden_state", False):
-            return
-            
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtCore import Qt
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.snap_timer.start()
-            return
-            
-        screen = self.screen()
-        if not screen:
-            screen = QApplication.primaryScreen()
-        screen_geo = screen.availableGeometry()
-        win_geo = self.geometry()
-        margin = 35  # 磁吸检测门槛像素
-        
-        snapped = False
-        edge = None
-        target_x = win_geo.left()
-        target_y = win_geo.top()
-        
-        # 排除底边（即任务栏所在方向，通常不磁吸底边）。我们磁吸顶边、左边、右边。
-        if abs(win_geo.top() - screen_geo.top()) < margin:
-            edge = "top"
-            target_y = screen_geo.top()
-            snapped = True
-        elif abs(win_geo.left() - screen_geo.left()) < margin:
-            edge = "left"
-            target_x = screen_geo.left()
-            snapped = True
-        elif abs(win_geo.right() - screen_geo.right()) < margin:
-            edge = "right"
-            target_x = screen_geo.right() - win_geo.width()
-            snapped = True
-            
-        self._is_dragging = False
-        if snapped:
-            self.anchor_edge = edge
-            self.normal_geometry = QRect(target_x, target_y, win_geo.width(), win_geo.height())
-            
-            # 使用带有呼吸闪烁反馈的滑动动画平滑移动到磁吸位置
-            self.start_slide_animation(self.normal_geometry, 1.0, duration=250, is_snap_feedback=True)
-            # 仅在进入贴边后激活悬停检测
-            if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
-                self.hover_timer.start()
-        else:
-            self.anchor_edge = None
-            self.normal_geometry = None
-            # 脱离贴边进入屏幕常规区域，彻底停止悬停定时器，0 开销
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.detect_and_snap()
 
     def hide_to_edge(self):
-        # 【置顶与磁吸严格互斥】：置顶状态下绝对禁止折叠隐藏
-        if getattr(self, "stays_on_top", False):
-            return
-        if not self.anchor_edge or self.is_hidden_state or not self.normal_geometry:
-            return
-            
-        screen = self.screen()
-        if not screen:
-            screen = QApplication.primaryScreen()
-        screen_geo = screen.availableGeometry()
-        
-        w = self.normal_geometry.width()
-        h = self.normal_geometry.height()
-        x = self.normal_geometry.x()
-        y = self.normal_geometry.y()
-        
-        strip_size = 5  # 隐藏后在屏幕内留出的极窄感应/观察条像素宽度
-        
-        if self.anchor_edge == "left":
-            target_x = screen_geo.left() - w + strip_size
-            target_y = y
-        elif self.anchor_edge == "right":
-            target_x = screen_geo.right() - strip_size
-            target_y = y
-        elif self.anchor_edge == "top":
-            target_x = x
-            target_y = screen_geo.top() - h + strip_size
-        else:
-            return
-            
-        self.is_hidden_state = True
-        # 隐藏到边缘时确保悬停唤醒定时器处于激活态
-        if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
-            self.hover_timer.start()
-        # 启动滑入贴边隐藏的平滑过渡动画
-        self.start_slide_animation(QRect(target_x, target_y, w, h), 0.35, duration=300)
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
 
     def show_normal_position(self):
-        if getattr(self, "is_hidden_state", False):
-            self._is_auto_popping = True
-            QTimer.singleShot(500, lambda: setattr(self, '_is_auto_popping', False))
-            self.is_hidden_state = False
-            import time
-            self._last_show_time = time.time()
-            self._has_hovered_since_show = False
-            if self.normal_geometry:
-                self.start_slide_animation(self.normal_geometry, 1.0, duration=200)
-            self.setWindowOpacity(1.0)
-        else:
-            self.setWindowOpacity(1.0)
-        
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
 
     def _check_hover(self):
-        # 【置顶与磁吸严格互斥】：置顶状态下不执行任何贴边或离开折叠检测，立即休眠
-        if not self.isVisible() or getattr(self, "stays_on_top", False):
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
-            return
-            
-        # 仅在有贴边锚定边缘或处于贴边隐藏状态时才执行悬浮检测，其余时刻 0 开销休眠
-        if not self.anchor_edge and not self.is_hidden_state:
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
-            return
-            
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtCore import Qt
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.leave_ticks = 0
-            self.hover_ticks = 0
-            return
-            
-        from PyQt6.QtGui import QCursor
-        mouse_pos = QCursor.pos()
-        in_window = self.frameGeometry().contains(mouse_pos)
-        
-        if in_window:
-            self._has_hovered_since_show = True
-            
-        if self.is_hidden_state:
-            if in_window:
-                self.hover_ticks += 1
-                if self.hover_ticks >= 2:  # 100ms * 2 = 200ms 停留防误触
-                    self.show_normal_position()
-                    self.hover_ticks = 0
-            else:
-                self.hover_ticks = 0
-        else:
-            if self.anchor_edge is not None:
-                if not in_window:
-                    if not getattr(self, '_has_hovered_since_show', False):
-                        self.leave_ticks = 0
-                        return
-                    import time
-                    if time.time() - getattr(self, '_last_show_time', 0.0) < 1.2:
-                        self.leave_ticks = 0
-                        return
-                        
-                    self.leave_ticks += 1
-                    if self.leave_ticks >= 4:  # 100ms * 4 = 400ms 离开防抖
-                        self.hide_to_edge()
-                        self.leave_ticks = 0
-                else:
-                    self.leave_ticks = 0
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.check_hover()
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -1928,6 +1797,8 @@ class StockDetailDialog(QDialog):
             except Exception:
                 pass
         self._save_geometry()
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.on_window_closed()
         parent_mw = self._get_parent_mw()
         if parent_mw and hasattr(parent_mw, '_detail_dialog') and parent_mw._detail_dialog is self:
             parent_mw._detail_dialog = None
@@ -1954,6 +1825,11 @@ class StockDetailDialog(QDialog):
                     self.chk_on_top.toggle()
                     event.accept()
                     return
+
+        # 1.5 快捷键 F/Q 统一磁吸分组整理与同侧整组显隐
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            if self._magnetic_dock.handle_key_press(event):
+                return
 
         # 2. Esc 键磁吸或关闭
         elif key == Qt.Key.Key_Escape:
@@ -9010,3 +8886,13 @@ class ATSMainWindow(QMainWindow):
                 self.status_bar.showMessage(msg, 6000)
             return count, restored
         return 0, []
+
+    def keyPressEvent(self, event):
+        """主窗口快捷键协同：在非输入状态下支持 F/Q 操作同屏磁吸分组（全部收起后可一键按 Q 唤出）"""
+        try:
+            from tk_gui_modules.magnetic_dock import get_magnetic_dock_manager
+            if get_magnetic_dock_manager().handle_host_key_press(self, event):
+                return
+        except Exception:
+            pass
+        super().keyPressEvent(event)

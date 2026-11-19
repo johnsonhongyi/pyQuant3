@@ -7026,6 +7026,19 @@ class SBCIntradayChartDialog(QWidget):
         self.snap_timer.setInterval(200)
         self.snap_timer.timeout.connect(self._detect_and_snap)
 
+        from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self,
+            title="分时",
+            accent_color="#22d3ee",
+            margin=35,
+            allow_bottom=True,
+            min_width=380,
+            min_height=260,
+            only_fq_when_anchored=True,
+            fallback_workbench_snap=self._snap_to_main_workbench,
+        )
+
         # 7.1 🪟 窗口尺寸与位置自动防抖持久化定时器 (350ms 用户停止拉伸/拖拽后自动原子落盘)
         self._geo_save_timer = QTimer(self)
         self._geo_save_timer.setSingleShot(True)
@@ -7512,6 +7525,9 @@ class SBCIntradayChartDialog(QWidget):
     def _toggle_stay_on_top(self):
         """切换 SBC 窗口置顶状态 (无缝 0 闪烁 0 重新刷新)"""
         self._is_stay_on_top = not getattr(self, '_is_stay_on_top', False)
+        self.stays_on_top = self._is_stay_on_top
+        if self.stays_on_top and hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.on_stays_on_top_changed(True)
         set_seamless_stay_on_top(self, self._is_stay_on_top)
         if hasattr(self, 'lbl_info') and self.lbl_info:
             txt = "开启" if self._is_stay_on_top else "关闭"
@@ -7605,6 +7621,9 @@ class SBCIntradayChartDialog(QWidget):
         elif key == Qt.Key.Key_F and not (modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
             from ats.ui.styles import is_editing_text
             if not is_editing_text(self):
+                if getattr(self, "anchor_edge", None) and hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                    if self._magnetic_dock.handle_key_press(event):
+                        return
                 self._trigger_linkage()
                 event.accept()
                 return
@@ -7647,6 +7666,9 @@ class SBCIntradayChartDialog(QWidget):
                 event.accept()
                 return
         elif key == Qt.Key.Key_Q:
+            if getattr(self, "anchor_edge", None) and hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                if self._magnetic_dock.handle_key_press(event):
+                    return
             self._on_rearrange_windows_clicked()
             event.accept()
             return
@@ -8528,6 +8550,8 @@ class SBCIntradayChartDialog(QWidget):
             self.hover_timer.stop()
         if hasattr(self, 'snap_timer') and self.snap_timer:
             self.snap_timer.stop()
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.on_window_closed()
         if hasattr(self, '_geo_save_timer') and self._geo_save_timer:
             self._geo_save_timer.stop()
         # 集中退出期间由全局 save_launcher_holdings_windows / save_all_open_sbc_windows 统一落盘，跳过高开销的单窗重复写盘
@@ -8677,182 +8701,57 @@ class SBCIntradayChartDialog(QWidget):
         self.anim_group.finished.connect(on_finished)
         self.anim_group.start()
 
+    def _snap_to_main_workbench(self, _win, margin: int):
+        """未贴屏幕边缘时，检测是否靠近 ATS 主工作台边缘吸附。"""
+        win_geo = self.geometry()
+        main_win = getattr(self, "main_workbench", None)
+        if not main_win and self.parent() is not None:
+            main_win = self.parent().window()
+        if not main_win:
+            for w in QApplication.topLevelWidgets():
+                if w.isVisible() and w.__class__.__name__ == 'ATSMainWindow':
+                    main_win = w
+                    break
+        if main_win and main_win.isVisible() and not main_win.isMaximized() and not main_win.isMinimized():
+            m_fg = main_win.geometry()
+            tx, ty = win_geo.left(), win_geo.top()
+            snapped = False
+            if abs(win_geo.left() - m_fg.right()) < margin:
+                tx = m_fg.right()
+                snapped = True
+            elif abs(win_geo.right() - m_fg.left()) < margin:
+                tx = m_fg.left() - win_geo.width()
+                snapped = True
+            if abs(win_geo.top() - m_fg.top()) < margin:
+                ty = m_fg.top()
+                snapped = True
+            elif abs(win_geo.bottom() - m_fg.bottom()) < margin:
+                ty = m_fg.bottom() - win_geo.height()
+                snapped = True
+            if snapped:
+                return (tx, ty)
+        return None
+
     def _detect_and_snap(self):
         """【🧲 智能磁吸对齐】仅在用户手动拖拽停止松开鼠标后，才触发磁吸对齐"""
-        if self.is_hidden_state or self.isMaximized() or self.isMinimized() or getattr(self, "_is_programmatic_move", False):
-            return
-
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.snap_timer.start(200)
-            return
-
-        # 💡 只有用户手动拖动触发时才允许进入磁吸贴边，重排与开机程序加载绝不自动贴边！
-        if not getattr(self, "_is_user_dragging", False):
-            return
-        self._is_user_dragging = False
-
-        screen = self.screen() or QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
-        if not screen:
-            return
-        screen_geo = screen.availableGeometry()
-        win_geo = self.geometry()
-        margin = 35
-
-        snapped = False
-        edge = None
-        target_x = win_geo.left()
-        target_y = win_geo.top()
-
-        # 优先吸附屏幕四周边缘并激活边缘自动收缩
-        if abs(win_geo.top() - screen_geo.top()) < margin:
-            edge = "top"
-            target_y = screen_geo.top()
-            snapped = True
-        elif abs(win_geo.left() - screen_geo.left()) < margin:
-            edge = "left"
-            target_x = screen_geo.left()
-            snapped = True
-        elif abs(win_geo.right() - screen_geo.right()) < margin:
-            edge = "right"
-            target_x = screen_geo.right() - win_geo.width()
-            snapped = True
-
-        # 次选：若未靠屏幕边缘，则检测是否靠近主工作台
-        if not snapped:
-            main_win = getattr(self, "main_workbench", None)
-            if not main_win and self.parent() is not None:
-                main_win = self.parent().window()
-            if not main_win:
-                for w in QApplication.topLevelWidgets():
-                    if w.isVisible() and w.__class__.__name__ == 'ATSMainWindow':
-                        main_win = w
-                        break
-
-            if main_win and main_win.isVisible() and not main_win.isMaximized() and not main_win.isMinimized():
-                m_fg = main_win.geometry()
-                if abs(win_geo.left() - m_fg.right()) < margin:
-                    target_x = m_fg.right()
-                    snapped = True
-                elif abs(win_geo.right() - m_fg.left()) < margin:
-                    target_x = m_fg.left() - win_geo.width()
-                    snapped = True
-                if abs(win_geo.top() - m_fg.top()) < margin:
-                    target_y = m_fg.top()
-                    snapped = True
-                elif abs(win_geo.bottom() - m_fg.bottom()) < margin:
-                    target_y = m_fg.bottom() - win_geo.height()
-                    snapped = True
-
-        self._is_dragging = False
-        if snapped:
-            self.anchor_edge = edge
-            self.normal_geometry = QRect(target_x, target_y, win_geo.width(), win_geo.height())
-            self.start_slide_animation(self.normal_geometry, 1.0, duration=250, is_snap_feedback=True)
-        else:
-            self.anchor_edge = None
-            self.normal_geometry = None
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.detect_and_snap(check_user_drag_flag=True)
 
     def hide_to_edge(self):
-        """贴边自动收缩隐藏为 5px 边缘条，半透明 0.35"""
-        # 【置顶与磁吸严格互斥】：置顶状态下绝对禁止折叠隐藏
-        if getattr(self, "stays_on_top", False):
-            return
-        if not self.anchor_edge or self.is_hidden_state or not self.normal_geometry:
-            return
-
-        screen = self.screen() or QApplication.screenAt(self.geometry().center()) or QApplication.primaryScreen()
-        if not screen:
-            return
-        screen_geo = screen.availableGeometry()
-
-        w = self.normal_geometry.width()
-        h = self.normal_geometry.height()
-        x = self.normal_geometry.x()
-        y = self.normal_geometry.y()
-        strip_size = 5
-
-        if self.anchor_edge == "left":
-            target_x = screen_geo.left() - w + strip_size
-            target_y = y
-        elif self.anchor_edge == "right":
-            target_x = screen_geo.right() - strip_size
-            target_y = y
-        elif self.anchor_edge == "top":
-            target_x = x
-            target_y = screen_geo.top() - h + strip_size
-        else:
-            return
-
-        self.is_hidden_state = True
-        self.start_slide_animation(QRect(target_x, target_y, w, h), 0.35, duration=300)
+        """贴边自动收缩隐藏为独立置顶自适应磁吸把手条"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
 
     def show_normal_position(self):
-        """鼠标悬停边缘条时自动滑出展开至正常完整画幅"""
-        if self.is_hidden_state:
-            self.is_hidden_state = False
-            self._is_auto_popping = True
-            QTimer.singleShot(500, lambda: setattr(self, '_is_auto_popping', False))
-            self._last_show_time = time.time()
-            self._has_hovered_since_show = False
-            if self.normal_geometry:
-                self.start_slide_animation(self.normal_geometry, 1.0, duration=200)
-            self.setWindowOpacity(1.0)
-        else:
-            self.setWindowOpacity(1.0)
-
-        if self.isMinimized():
-            self.showNormal()
-        else:
-            self.show()
-        self.raise_()
-        self.activateWindow()
+        """鼠标悬停/点击把手条时自动展开至正常完整画幅"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
 
     def _check_hover(self):
-        """100ms 鼠标位置巡检：实现边缘悬停极速展开与移出自动收缩隐藏"""
+        """展开态移出自动收缩隐藏巡检"""
         try:
-            # 【置顶与磁吸严格互斥】：置顶状态下不执行任何贴边或离开折叠检测
-            if not self.isVisible() or getattr(self, "stays_on_top", False):
-                return
-
-            # 仅在有贴边锚定边缘或处于贴边隐藏状态时才执行悬浮检测，其余时刻 0 开销
-            if not self.anchor_edge and not self.is_hidden_state:
-                return
-
-            if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-                self.leave_ticks = 0
-                self.hover_ticks = 0
-                return
-
-            mouse_pos = QCursor.pos()
-            in_window = self.frameGeometry().contains(mouse_pos)
-
-            if in_window:
-                self._has_hovered_since_show = True
-
-            if self.is_hidden_state:
-                if in_window:
-                    self.hover_ticks += 1
-                    if self.hover_ticks >= 2:
-                        self.show_normal_position()
-                        self.hover_ticks = 0
-                else:
-                    self.hover_ticks = 0
-            else:
-                if self.anchor_edge is not None:
-                    if not in_window:
-                        if not getattr(self, '_has_hovered_since_show', False):
-                            self.leave_ticks = 0
-                            return
-                        if time.time() - getattr(self, '_last_show_time', 0.0) < 1.2:
-                            self.leave_ticks = 0
-                            return
-
-                        self.leave_ticks += 1
-                        if self.leave_ticks >= 4:
-                            self.hide_to_edge()
-                            self.leave_ticks = 0
-                    else:
-                        self.leave_ticks = 0
+            if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                self._magnetic_dock.check_hover()
         except (KeyboardInterrupt, SystemExit):
             try:
                 from run_sbc import quit_and_save_all_sbc_windows

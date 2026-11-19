@@ -973,6 +973,9 @@ class ATSWindowManager:
                         setattr(target_win, "normal_geometry", QRect(rx, ry, rw, rh))
                     if hasattr(target_win, "stays_on_top") and "stays_on_top" in pos:
                         setattr(target_win, "stays_on_top", pos["stays_on_top"])
+                    dock_adapter = getattr(target_win, "_magnetic_dock", None)
+                    if dock_adapter is not None and hasattr(dock_adapter, "on_snapshot_restored"):
+                        dock_adapter.on_snapshot_restored()
 
                     # 前台置顶唤醒，清除被覆盖状态
                     if hasattr(target_win, "raise_"):

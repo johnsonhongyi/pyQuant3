@@ -464,6 +464,17 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
         self.snap_timer.timeout.connect(self._detect_and_snap)
         self._snap_timer = self.snap_timer
 
+        from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self,
+            title="轮动挖掘",
+            accent_color="#ec4899",
+            margin=35,
+            allow_bottom=True,
+            min_width=360,
+            min_height=240,
+        )
+
         # 自动刷新定时器
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self._on_auto_refresh)
@@ -505,30 +516,9 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
         else:
             self.anchor_edge = load_config_node("sector_miner_anchor_edge", None)
             saved_hidden = load_config_node("sector_miner_is_hidden", False)
-            if saved_hidden and self.anchor_edge and self.normal_geometry:
-                self.is_hidden_state = True
-                strip_size = 5
-                screen = self.screen() or QApplication.primaryScreen()
-                screen_geo = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-                rw, rh = self.normal_geometry.width(), self.normal_geometry.height()
-                rx, ry = self.normal_geometry.x(), self.normal_geometry.y()
-                if self.anchor_edge == "left":
-                    hx = screen_geo.left() - rw + strip_size
-                    hy = ry
-                elif self.anchor_edge == "right":
-                    hx = screen_geo.right() - strip_size
-                    hy = ry
-                elif self.anchor_edge == "top":
-                    hx = rx
-                    hy = screen_geo.top() - rh + strip_size
-                else:
-                    hx, hy = rx, ry
-                    self.is_hidden_state = False
-                self.setGeometry(hx, hy, rw, rh)
-                self.setWindowOpacity(0.35)
-                if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
-                    self.hover_timer.start()
-            elif self.anchor_edge:
+            if saved_hidden and self.anchor_edge in ("top", "bottom", "left", "right") and self.normal_geometry:
+                QTimer.singleShot(80, self.hide_to_edge)
+            elif self.anchor_edge in ("top", "bottom", "left", "right"):
                 if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
                     self.hover_timer.start()
 
@@ -867,10 +857,12 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
                 self.snap_timer.stop()
             if hasattr(self, 'hover_timer') and self.hover_timer:
                 self.hover_timer.stop()
+            if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                self._magnetic_dock.on_stays_on_top_changed(True)
+            elif getattr(self, 'is_hidden_state', False):
+                self.show_normal_position()
             self.anchor_edge = None
             self.normal_geometry = None
-            if getattr(self, 'is_hidden_state', False):
-                self.show_normal_position()
             self.setWindowOpacity(1.0)
         else:
             if hasattr(self, 'hover_timer') and self.hover_timer and self.anchor_edge:
@@ -2469,184 +2461,24 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
             self.sectors_table.setColumnWidth(6, 65) # 总成交额
 
     def _detect_and_snap(self):
-        """边缘磁吸贴齐检测：靠近屏幕边缘 (<25px) 自动贴边吸附并提供动效反馈 (对齐 ATS SSOT)"""
-        # 【置顶与磁吸严格互斥】：置顶状态下完全禁用磁吸贴边功能，保持自由悬浮置顶
-        if getattr(self, "stays_on_top", False) or getattr(self, "is_hidden_state", False):
-            return
-
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            if hasattr(self, 'snap_timer'):
-                self.snap_timer.start(300)
-            return
-
-        screen = self.screen() or QApplication.primaryScreen()
-        if not screen:
-            return
-        screen_geo = screen.availableGeometry()
-        win_geo = self.geometry()
-        margin = 35  # 35px 舒适自然磁吸感应范围
-
-        snapped = False
-        edge = None
-        target_x = win_geo.left()
-        target_y = win_geo.top()
-
-        if abs(win_geo.top() - screen_geo.top()) < margin:
-            edge = "top"
-            target_y = screen_geo.top()
-            snapped = True
-        elif abs(win_geo.left() - screen_geo.left()) < margin:
-            edge = "left"
-            target_x = screen_geo.left()
-            snapped = True
-        elif abs(win_geo.right() - screen_geo.right()) < margin:
-            edge = "right"
-            target_x = screen_geo.right() - win_geo.width()
-            snapped = True
-
-        self._is_dragging = False
-        if snapped:
-            self.anchor_edge = edge
-            self.normal_geometry = QRect(target_x, target_y, win_geo.width(), win_geo.height())
-            self.start_slide_animation(self.normal_geometry, 1.0, duration=180, is_snap_feedback=True)
-            edge_desc = {"top": "顶部", "left": "左侧", "right": "右侧"}.get(edge, edge)
-            self.status_bar.setText(f"🧲 窗口已平滑磁吸贴齐屏幕{edge_desc} (X:{target_x}, Y:{target_y})")
-            # 仅在进入贴边后激活悬停检测
-            if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
-                self.hover_timer.start()
-        else:
-            self.anchor_edge = None
-            self.normal_geometry = None
-            # 脱离贴边进入屏幕常规区域，彻底停止悬停定时器，0 开销
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
-        self._save_current_filter_and_view_state()
+        """边缘磁吸贴齐检测（对齐统一磁吸把手协调引擎）"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.detect_and_snap()
 
     def hide_to_edge(self):
-        """贴边自动折叠隐藏为 5px 边缘感应条 (对齐 ATS SSOT)"""
-        if getattr(self, "stays_on_top", False) or not self.anchor_edge or getattr(self, "is_hidden_state", False) or not self.normal_geometry:
-            return
-
-        screen = self.screen() or QApplication.primaryScreen()
-        if not screen:
-            return
-        screen_geo = screen.availableGeometry()
-
-        w = self.normal_geometry.width()
-        h = self.normal_geometry.height()
-        x = self.normal_geometry.x()
-        y = self.normal_geometry.y()
-        strip_size = 5
-
-        if self.anchor_edge == "left":
-            target_x = screen_geo.left() - w + strip_size
-            target_y = y
-        elif self.anchor_edge == "right":
-            target_x = screen_geo.right() - strip_size
-            target_y = y
-        elif self.anchor_edge == "top":
-            target_x = x
-            target_y = screen_geo.top() - h + strip_size
-        else:
-            return
-
-        self.is_hidden_state = True
-        if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
-            self.hover_timer.start()
-        self.start_slide_animation(QRect(target_x, target_y, w, h), 0.35, duration=250)
+        """贴边自动折叠隐藏为独立置顶自适应磁吸把手条"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
 
     def show_normal_position(self):
-        """从边缘感应条平滑滑出展开 (对齐 ATS SSOT)"""
-        if getattr(self, "is_hidden_state", False):
-            self.is_hidden_state = False
-            self._is_auto_popping = True
-            QTimer.singleShot(500, lambda: setattr(self, '_is_auto_popping', False))
-            self._last_show_time = time.time()
-            self._has_hovered_since_show = False
-
-            # 兜底恢复 normal_geometry 避免启动后为 None 导致无法滑出
-            if not getattr(self, 'normal_geometry', None):
-                w = self.width()
-                h = self.height()
-                screen = self.screen() or QApplication.primaryScreen()
-                screen_geo = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-                if self.anchor_edge == "left":
-                    self.normal_geometry = QRect(screen_geo.left(), self.y(), w, h)
-                elif self.anchor_edge == "right":
-                    self.normal_geometry = QRect(screen_geo.right() - w, self.y(), w, h)
-                elif self.anchor_edge == "top":
-                    self.normal_geometry = QRect(self.x(), screen_geo.top(), w, h)
-                else:
-                    self.normal_geometry = self.geometry()
-
-            if self.normal_geometry:
-                self.start_slide_animation(self.normal_geometry, 1.0, duration=200)
-            self.setWindowOpacity(1.0)
-        else:
-            self.setWindowOpacity(1.0)
-
-        if self.isMinimized():
-            self.showNormal()
-        else:
-            self.show()
-        self.raise_()
-        self.activateWindow()
-        self._save_current_filter_and_view_state()
+        """从磁吸把手平滑展开"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
 
     def _check_hover(self):
-        """鼠标悬停与移开检测 (对齐 ATS SSOT)"""
-        # 【置顶与磁吸严格互斥】：置顶状态下不执行任何贴边或离开折叠检测，立即休眠
-        if not self.isVisible() or getattr(self, "stays_on_top", False):
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
-            return
-
-        # 仅在有贴边锚定边缘或处于贴边隐藏状态时才执行悬浮检测，其余时刻 0 开销休眠
-        if not self.anchor_edge and not getattr(self, "is_hidden_state", False):
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
-            return
-
-        # 滑动动画进行中直接短路，绝不中途打断动画或产生乱序闪烁
-        if getattr(self, "_in_snap_action", False):
-            return
-
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.leave_ticks = 0
-            self.hover_ticks = 0
-            return
-
-        from PyQt6.QtGui import QCursor
-        mouse_pos = QCursor.pos()
-        in_window = self.frameGeometry().contains(mouse_pos)
-
-        if in_window:
-            self._has_hovered_since_show = True
-
-        if getattr(self, "is_hidden_state", False):
-            if in_window:
-                self.hover_ticks += 1
-                if self.hover_ticks >= 2:
-                    self.show_normal_position()
-                    self.hover_ticks = 0
-            else:
-                self.hover_ticks = 0
-        else:
-            if self.anchor_edge is not None:
-                if not in_window:
-                    if not getattr(self, '_has_hovered_since_show', False):
-                        self.leave_ticks = 0
-                        return
-                    if time.time() - getattr(self, '_last_show_time', 0.0) < 1.2:
-                        self.leave_ticks = 0
-                        return
-
-                    self.leave_ticks += 1
-                    if self.leave_ticks >= 4:  # 移开 400ms 自动折叠
-                        self.hide_to_edge()
-                        self.leave_ticks = 0
-                else:
-                    self.leave_ticks = 0
+        """展开态移开自动折叠检测"""
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.check_hover()
 
     def moveEvent(self, event):
         """窗口移动事件 (对齐 ATS SSOT)"""
@@ -2739,6 +2571,10 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
                 event.accept()
                 return
 
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            if self._magnetic_dock.handle_key_press(event):
+                return
+
         super().keyPressEvent(event)
 
     def closeEvent(self, event):
@@ -2748,6 +2584,8 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
             self.snap_timer.stop()
         if hasattr(self, 'hover_timer'):
             self.hover_timer.stop()
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.on_window_closed()
         self._save_current_filter_and_view_state()
         self.save_window_position_qt(self, "sector_rotation_miner_dialog")
         event.accept()
@@ -2764,7 +2602,10 @@ def open_sector_rotation_miner_dialog(parent_window=None, current_df: Optional[p
     if current_df is not None and not current_df.empty:
         dialog.update_data_payload(current_df)
 
-    dialog.show()
-    dialog.raise_()
-    dialog.activateWindow()
+    if getattr(dialog, "is_hidden_state", False):
+        dialog.show_normal_position()
+    else:
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
     return dialog

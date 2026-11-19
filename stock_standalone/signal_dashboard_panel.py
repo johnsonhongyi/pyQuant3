@@ -1266,6 +1266,18 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.snap_timer.setInterval(200)
         self.snap_timer.timeout.connect(self._detect_and_snap)
 
+        # 统一磁吸把手与分组协调器（按显示器边框自动分组，支持 F 整理 / Q 整组显隐）
+        from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self,
+            title="信号面板",
+            accent_color="#38bdf8",
+            margin=35,
+            allow_bottom=True,
+            min_width=420,
+            min_height=260,
+        )
+
     def stop(self):
         """停止所有计时器 and 订阅，释放资源"""
         with self._state_lock:
@@ -1378,6 +1390,8 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         
         self.hover_timer.stop()
         self.snap_timer.stop()
+        if hasattr(self, '_magnetic_dock') and self._magnetic_dock:
+            self._magnetic_dock.on_window_closed()
         
         self._save_window_states(is_open=False)
         self._save_ui_state()
@@ -1385,6 +1399,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         event.accept()
 
     def hideEvent(self, event):
+        if getattr(self, "_dock_hiding_to_handle", False):
+            super().hideEvent(event)
+            return
         self._save_window_states(is_open=False)
         self._save_ui_state()
         super().hideEvent(event)
@@ -1474,7 +1491,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             else bool(checked)
         )
         if self.stays_on_top:
-            if getattr(self, "is_hidden_state", False):
+            if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                self._magnetic_dock.on_stays_on_top_changed(True)
+            elif getattr(self, "is_hidden_state", False):
                 self.show_normal_position()
             self.is_hidden_state = False
             self.anchor_edge = None
@@ -1495,7 +1514,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self._save_window_states()
         if hasattr(self, "status_label") and self.status_label is not None:
             self.status_label.setText(
-                "📌 信号面板已置顶 (按 T 取消)" if self.stays_on_top else "📌 信号面板已取消置顶 (按 T 置顶)"
+                "📌 信号面板已置顶 (按 T 取消)" if self.stays_on_top else "📌 信号面板已取消置顶 (按 T 置顶 | F 磁吸分组整理 | Q 同侧显隐)"
             )
         logger.info(f"📌 [SignalDashboardPanel stays-on-top] Changed to: {self.stays_on_top}")
 
@@ -1512,6 +1531,13 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                 self._toggle_stay_on_top()
                 event.accept()
                 return
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            if self._magnetic_dock.handle_key_press(event):
+                return
+        if key == Qt.Key.Key_Escape and getattr(self, "anchor_edge", None) and not getattr(self, "stays_on_top", False):
+            self.hide_to_edge()
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def _save_window_states(self, is_open=None) -> None:
@@ -1525,7 +1551,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             y = int(geom.y() / scale)
             
             if is_open is None:
-                is_open = self.isVisible()
+                is_open = bool(self.isVisible() or getattr(self, "is_hidden_state", False))
                 
             config_file = WINDOW_CONFIG_FILE
             with _CONFIG_FILE_LOCK:
@@ -1605,165 +1631,24 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.anim_group.start()
 
     def _detect_and_snap(self):
-        if getattr(self, "stays_on_top", False) or self.is_hidden_state:
-            return
-            
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtCore import Qt, QRect
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.snap_timer.start()
-            return
-            
-        screen = self.screen()
-        if not screen:
-            screen = QApplication.primaryScreen()
-        screen_geo = screen.availableGeometry()
-        win_geo = self.geometry()
-        margin = 35  # 磁吸检测门槛像素
-        
-        snapped = False
-        edge = None
-        target_x = win_geo.left()
-        target_y = win_geo.top()
-        
-        # 排除底边（即任务栏所在方向，通常不磁吸底边）。我们磁吸顶边、左边、右边。
-        if abs(win_geo.top() - screen_geo.top()) < margin:
-            edge = "top"
-            target_y = screen_geo.top()
-            snapped = True
-        elif abs(win_geo.left() - screen_geo.left()) < margin:
-            edge = "left"
-            target_x = screen_geo.left()
-            snapped = True
-        elif abs(win_geo.right() - screen_geo.right()) < margin:
-            edge = "right"
-            target_x = screen_geo.right() - win_geo.width()
-            snapped = True
-            
-        self._is_dragging = False
-        if snapped:
-            self.anchor_edge = edge
-            self.normal_geometry = QRect(target_x, target_y, win_geo.width(), win_geo.height())
-            self.start_slide_animation(self.normal_geometry, 1.0, duration=250, is_snap_feedback=True)
-        else:
-            self.anchor_edge = None
-            self.normal_geometry = None
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.detect_and_snap()
 
     def hide_to_edge(self):
-        if getattr(self, "stays_on_top", False):
-            return
-        if not self.anchor_edge or self.is_hidden_state or not self.normal_geometry:
-            return
-            
-        screen = self.screen()
-        if not screen:
-            screen = QApplication.primaryScreen()
-        screen_geo = screen.availableGeometry()
-        
-        w = self.normal_geometry.width()
-        h = self.normal_geometry.height()
-        x = self.normal_geometry.x()
-        y = self.normal_geometry.y()
-        
-        strip_size = 5  # 隐藏后在屏幕内留出的极窄感应/观察条像素宽度
-        
-        if self.anchor_edge == "left":
-            target_x = screen_geo.left() - w + strip_size
-            target_y = y
-        elif self.anchor_edge == "right":
-            target_x = screen_geo.right() - strip_size
-            target_y = y
-        elif self.anchor_edge == "top":
-            target_x = x
-            target_y = screen_geo.top() - h + strip_size
-        else:
-            return
-            
-        self.is_hidden_state = True
-        self.start_slide_animation(QRect(target_x, target_y, w, h), 0.35, duration=300)
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
 
     def show_normal_position(self):
-        if self.is_hidden_state and self.normal_geometry:
-            self.is_hidden_state = False
-            import time
-            self._last_show_time = time.time()
-            self._has_hovered_since_show = False
-
-            # 核心自愈修复：检测 normal_geometry 是否落在了侧边隐藏的超界坐标
-            try:
-                screen = self.screen() or QApplication.primaryScreen()
-                if screen:
-                    screen_geo = screen.availableGeometry()
-                    w = max(300, self.normal_geometry.width())
-                    h = max(200, self.normal_geometry.height())
-                    nx = self.normal_geometry.x()
-                    ny = self.normal_geometry.y()
-                    need_fix = False
-
-                    if self.anchor_edge == "right" and nx > screen_geo.right() - 50:
-                        nx = screen_geo.right() - w
-                        need_fix = True
-                    elif self.anchor_edge == "left" and nx < screen_geo.left() - 50:
-                        nx = screen_geo.left()
-                        need_fix = True
-                    elif self.anchor_edge == "top" and ny < screen_geo.top() - 50:
-                        ny = screen_geo.top()
-                        need_fix = True
-
-                    if need_fix or nx < screen_geo.left() - 100 or nx > screen_geo.right() + 100:
-                        self.normal_geometry = QRect(nx, ny, w, h)
-            except Exception:
-                pass
-
-            self.start_slide_animation(self.normal_geometry, 1.0, duration=200)
-        
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
+        else:
+            self.show()
+            self.raise_()
+            self.activateWindow()
 
     def _check_hover(self):
-        if not self.isVisible() or getattr(self, "stays_on_top", False):
-            return
-            
-        from PyQt6.QtWidgets import QApplication
-        from PyQt6.QtCore import Qt
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.leave_ticks = 0
-            self.hover_ticks = 0
-            return
-            
-        from PyQt6.QtGui import QCursor
-        mouse_pos = QCursor.pos()
-        in_window = self.frameGeometry().contains(mouse_pos)
-        
-        if in_window:
-            self._has_hovered_since_show = True
-            
-        if self.is_hidden_state:
-            if in_window:
-                self.hover_ticks += 1
-                if self.hover_ticks >= 2:  # 100ms * 2 = 200ms 停留防误触
-                    self.show_normal_position()
-                    self.hover_ticks = 0
-            else:
-                self.hover_ticks = 0
-        else:
-            if self.anchor_edge is not None:
-                if not in_window:
-                    if not getattr(self, '_has_hovered_since_show', False):
-                        self.leave_ticks = 0
-                        return
-                    import time
-                    if time.time() - getattr(self, '_last_show_time', 0.0) < 1.2:
-                        self.leave_ticks = 0
-                        return
-                        
-                    self.leave_ticks += 1
-                    if self.leave_ticks >= 4:  # 100ms * 4 = 400ms 离开防抖
-                        self.hide_to_edge()
-                        self.leave_ticks = 0
-                else:
-                    self.leave_ticks = 0
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.check_hover()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

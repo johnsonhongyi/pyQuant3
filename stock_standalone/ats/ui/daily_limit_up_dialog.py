@@ -389,6 +389,18 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         self.snap_timer.setInterval(400)
         self.snap_timer.timeout.connect(self._detect_and_snap)
 
+        from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self,
+            title="今日涨停",
+            accent_color="#ef4444",
+            margin=35,
+            allow_bottom=True,
+            min_width=360,
+            min_height=240,
+            on_after_show=lambda _was_hidden: self.ensure_rendered(),
+        )
+
         # 1. 独立窗口模式与置顶配置 (默认不置顶，完全独立窗口)
         self.stays_on_top = self._load_stays_on_top()
         flags = Qt.WindowType.Window | Qt.WindowType.WindowMinimizeButtonHint | Qt.WindowType.WindowMaximizeButtonHint | Qt.WindowType.WindowCloseButtonHint
@@ -552,34 +564,14 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                 self.setWindowOpacity(1.0)
             else:
                 self.anchor_edge = state.get("anchor_edge")
+                self.setGeometry(rx, ry, rw, rh)
+                self.setWindowOpacity(1.0)
                 is_hidden = state.get("is_hidden", False)
-                if is_hidden and self.anchor_edge:
-                    self.is_hidden_state = True
-                    strip_size = 5
-                    from PyQt6.QtCore import QPoint
-                    screen = QApplication.screenAt(QPoint(rx, ry)) or self.screen() or QApplication.primaryScreen()
-                    screen_geo = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-
-                    if self.anchor_edge == "left":
-                        hx = screen_geo.left() - rw + strip_size
-                        hy = ry
-                    elif self.anchor_edge == "right":
-                        hx = screen_geo.right() - strip_size
-                        hy = ry
-                    elif self.anchor_edge == "top":
-                        hx = rx
-                        hy = screen_geo.top() - rh + strip_size
-                    else:
-                        hx, hy = rx, ry
-                        self.is_hidden_state = False
-
-                    self.setGeometry(hx, hy, rw, rh)
-                    self.setWindowOpacity(0.35)
+                if is_hidden and self.anchor_edge in ("top", "bottom", "left", "right"):
+                    QTimer.singleShot(80, self.hide_to_edge)
+                elif self.anchor_edge in ("top", "bottom", "left", "right"):
                     if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
                         self.hover_timer.start()
-                else:
-                    self.setGeometry(rx, ry, rw, rh)
-                    self.setWindowOpacity(1.0)
 
             self.current_mode = state.get("current_mode", "TODAY")
             self.is_narrow_mode = state.get("is_narrow_mode", False)
@@ -3525,6 +3517,11 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                     event.accept()
                     return
 
+        # 2.5 快捷键 F/Q 统一磁吸分组整理与同侧整组显隐
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            if self._magnetic_dock.handle_key_press(event):
+                return
+
         # 3. 回车打开 SBC
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             row = self.table.currentRow()
@@ -3948,10 +3945,12 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
             self.snap_timer.stop()
             if hasattr(self, 'hover_timer') and self.hover_timer:
                 self.hover_timer.stop()
+            if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                self._magnetic_dock.on_stays_on_top_changed(True)
+            elif self.is_hidden_state:
+                self.show_normal_position()
             self.anchor_edge = None
             self.normal_geometry = None
-            if self.is_hidden_state:
-                self.show_normal_position()
             self.setWindowOpacity(1.0)
         else:
             if hasattr(self, 'hover_timer') and self.hover_timer:
@@ -3994,187 +3993,20 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         self.anim_group.start()
 
     def _detect_and_snap(self):
-        if self.is_hidden_state:
-            return
-            
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.snap_timer.start(300)
-            return
-            
-        self._is_dragging = False
-
-        if self.stays_on_top:
-            self.anchor_edge = None
-            self.normal_geometry = None
-            return
-
-        screen = self.screen()
-        if not screen:
-            screen = QApplication.primaryScreen()
-        screen_geo = screen.availableGeometry()
-        win_geo = self.geometry()
-        margin = 35 # 35px 舒适自然磁吸感应范围
-
-        snapped = False
-        edge = None
-        target_x = win_geo.left()
-        target_y = win_geo.top()
-
-        if abs(win_geo.top() - screen_geo.top()) < margin:
-            edge = "top"
-            target_y = screen_geo.top()
-            snapped = True
-        elif abs(win_geo.left() - screen_geo.left()) < margin:
-            edge = "left"
-            target_x = screen_geo.left()
-            snapped = True
-        elif abs(win_geo.right() - screen_geo.right()) < margin:
-            edge = "right"
-            target_x = screen_geo.right() - win_geo.width()
-            snapped = True
-
-        if snapped:
-            self.anchor_edge = edge
-            self.normal_geometry = QRect(target_x, target_y, win_geo.width(), win_geo.height())
-            self.start_slide_animation(self.normal_geometry, 1.0, duration=180, is_snap_feedback=True)
-            # 仅在进入贴边后激活悬停检测
-            if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
-                self.hover_timer.start()
-        else:
-            self.anchor_edge = None
-            self.normal_geometry = None
-            self._save_window_states(is_open=True)
-            # 脱离贴边进入屏幕常规区域，彻底停止悬停定时器，0 开销
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.detect_and_snap()
 
     def hide_to_edge(self):
-        # 【置顶与磁吸严格互斥】：置顶状态下绝对禁止折叠隐藏
-        if getattr(self, "stays_on_top", False):
-            return
-        if not self.anchor_edge or self.is_hidden_state or not self.normal_geometry:
-            return
-
-        screen = self.screen()
-        if not screen:
-            screen = QApplication.primaryScreen()
-        screen_geo = screen.availableGeometry()
-
-        w = self.normal_geometry.width()
-        h = self.normal_geometry.height()
-        x = self.normal_geometry.x()
-        y = self.normal_geometry.y()
-        strip_size = 5
-
-        if self.anchor_edge == "left":
-            target_x = screen_geo.left() - w + strip_size
-            target_y = y
-        elif self.anchor_edge == "right":
-            target_x = screen_geo.right() - strip_size
-            target_y = y
-        elif self.anchor_edge == "top":
-            target_x = x
-            target_y = screen_geo.top() - h + strip_size
-        else:
-            return
-
-        self.is_hidden_state = True
-        # 隐藏到边缘时确保悬停唤醒定时器处于激活态
-        if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
-            self.hover_timer.start()
-        self.start_slide_animation(QRect(target_x, target_y, w, h), 0.35, duration=250)
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
 
     def show_normal_position(self):
-        if getattr(self, "is_hidden_state", False):
-            self.is_hidden_state = False
-            self._is_auto_popping = True
-            QTimer.singleShot(500, lambda: setattr(self, '_is_auto_popping', False))
-            self._last_show_time = time.time()
-            self._has_hovered_since_show = False
-
-            # 兜底恢复 normal_geometry 避免启动后为 None 导致无法滑出
-            if not getattr(self, 'normal_geometry', None):
-                w = self.width()
-                h = self.height()
-                screen = self.screen() or QApplication.primaryScreen()
-                screen_geo = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
-                if self.anchor_edge == "left":
-                    self.normal_geometry = QRect(screen_geo.left(), self.y(), w, h)
-                elif self.anchor_edge == "right":
-                    self.normal_geometry = QRect(screen_geo.right() - w, self.y(), w, h)
-                elif self.anchor_edge == "top":
-                    self.normal_geometry = QRect(self.x(), screen_geo.top(), w, h)
-                else:
-                    self.normal_geometry = self.geometry()
-
-            if self.normal_geometry:
-                self.start_slide_animation(self.normal_geometry, 1.0, duration=200)
-            self.setWindowOpacity(1.0)
-        else:
-            self.setWindowOpacity(1.0)
-
-        if self.isMinimized():
-            self.showNormal()
-        else:
-            self.show()
-        self.raise_()
-        self.activateWindow()
-        self.ensure_rendered()
-        self._save_window_states(is_open=True)
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
 
     def _check_hover(self):
-        # 【置顶与磁吸严格互斥】：置顶状态下不执行任何贴边或离开折叠检测，立即休眠
-        if not self.isVisible() or getattr(self, "stays_on_top", False):
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
-            return
-
-        # 仅在有贴边锚定边缘或处于贴边隐藏状态时才执行悬浮检测，其余时刻 0 开销休眠
-        if not self.anchor_edge and not getattr(self, "is_hidden_state", False):
-            if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():
-                self.hover_timer.stop()
-            return
-
-        # 滑动动画进行中直接短路，绝不中途打断动画或产生乱序闪烁
-        if getattr(self, "_in_snap_action", False):
-            return
-
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            self.leave_ticks = 0
-            self.hover_ticks = 0
-            return
-
-        from PyQt6.QtGui import QCursor
-        mouse_pos = QCursor.pos()
-        in_window = self.frameGeometry().contains(mouse_pos)
-
-        if in_window:
-            self._has_hovered_since_show = True
-
-        if getattr(self, "is_hidden_state", False):
-            if in_window:
-                self.hover_ticks += 1
-                if self.hover_ticks >= 2:
-                    self.show_normal_position()
-                    self.hover_ticks = 0
-            else:
-                self.hover_ticks = 0
-        else:
-            if self.anchor_edge is not None:
-                if not in_window:
-                    if not getattr(self, '_has_hovered_since_show', False):
-                        self.leave_ticks = 0
-                        return
-                    if time.time() - getattr(self, '_last_show_time', 0.0) < 1.2:
-                        self.leave_ticks = 0
-                        return
-
-                    self.leave_ticks += 1
-                    if self.leave_ticks >= 4:
-                        self.hide_to_edge()
-                        self.leave_ticks = 0
-                else:
-                    self.leave_ticks = 0
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.check_hover()
 
     def _get_main_app(self):
         curr = getattr(self, '_py_parent', None) or (self.parent() if hasattr(self, 'parent') else None)
@@ -4235,6 +4067,8 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
             self._is_populating = False
         self.hover_timer.stop()
         self.snap_timer.stop()
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.on_window_closed()
 
         # 关闭前确保当日最新涨停分析数据即时原子落盘并完成 Gzip 压缩打包（仅限实际交易日）
         is_trade_day = cct.get_trade_date_status() if hasattr(cct, "get_trade_date_status") else True
@@ -4260,6 +4094,9 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         event.accept()
 
     def hideEvent(self, event):
+        if getattr(self, "_dock_hiding_to_handle", False):
+            super().hideEvent(event)
+            return
         if hasattr(self, "_table_render_timer"):
             self._table_render_timer.stop()
         if hasattr(self, 'hover_timer') and self.hover_timer and self.hover_timer.isActive():

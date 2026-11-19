@@ -3675,6 +3675,7 @@ class TkDragonLeaderMonitor(tk.Toplevel):
         
         self.anchor_edge = None
         self.collapsed = False
+        self.is_hidden_state = False
         self.normal_geom = None
         self._hover_enter_timer_id = None
         self._hover_leave_timer_id = None
@@ -3684,6 +3685,17 @@ class TkDragonLeaderMonitor(tk.Toplevel):
         self._last_show_time = 0.0
         self._is_animating = False      # 动画互斥锁：动画进行中禁止触发折叠/展开
         self._has_hovered_since_show = False  # first-hover 冷却保护：只有鼠标进过一次才允许自动折叠
+
+        from tk_gui_modules.magnetic_dock import bind_tk_magnetic_dock
+        self._magnetic_dock = bind_tk_magnetic_dock(
+            self,
+            title="2D/3D龙头",
+            accent_color="#f59e0b",
+            margin=40,
+            allow_bottom=True,
+            min_width=400,
+            min_height=int(max(147, (28 + 32 + 75 + 12) * self.scale_factor)),
+        )
         
         # 3. 初始化UI与事件绑定
         self._init_ui()
@@ -3796,6 +3808,40 @@ class TkDragonLeaderMonitor(tk.Toplevel):
         self.bind("<Leave>", self._on_mouse_leave)
         self.main_container.bind("<Enter>", self._on_mouse_enter)
         self.main_container.bind("<Leave>", self._on_mouse_leave)
+        # 统一磁吸快捷键：F 分组自适应整理，Q 同侧分组最前显示/隐藏，Escape 贴边隐藏
+        self.bind("<KeyPress-f>", self._on_dock_key_f)
+        self.bind("<KeyPress-F>", self._on_dock_key_f)
+        self.bind("<KeyPress-q>", self._on_dock_key_q)
+        self.bind("<KeyPress-Q>", self._on_dock_key_q)
+        self.bind("<Escape>", self._on_dock_key_esc)
+
+    def _is_tk_editing(self) -> bool:
+        try:
+            focused = self.focus_get()
+            if focused is not None and focused.winfo_class() in ("Entry", "TEntry", "Text", "Spinbox"):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _on_dock_key_f(self, _event=None):
+        if self._is_tk_editing():
+            return
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.manager.arrange_group_for_adapter(self._magnetic_dock)
+            return "break"
+
+    def _on_dock_key_q(self, _event=None):
+        if self._is_tk_editing():
+            return
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.manager.toggle_group_for_adapter(self._magnetic_dock)
+            return "break"
+
+    def _on_dock_key_esc(self, _event=None):
+        if getattr(self, "anchor_edge", None) and not getattr(self, "collapsed", False):
+            self._collapse()
+            return "break"
         
     def _on_mouse_enter(self, event):
         """鼠标进入窗口时的事件回调：辅助 _check_hover_loop，更新进入时间戳。
@@ -3849,186 +3895,16 @@ class TkDragonLeaderMonitor(tk.Toplevel):
         self._has_hovered_since_show = False  # 必须重新移入一次才允许再次折叠
         
     def _detect_and_snap(self):
-        if self.collapsed:
-            return
-        monitor = get_monitor_info(self.winfo_id())
-        if monitor:
-            m_x, m_y, m_w, m_h = monitor["x"], monitor["y"], monitor["width"], monitor["height"]
-        else:
-            m_x, m_y = 0, 0
-            m_w = self.winfo_screenwidth()
-            m_h = self.winfo_screenheight()
-            
-        win_x = self.winfo_x()
-        win_y = self.winfo_y()
-        win_w = self.winfo_width()
-        win_h = self.winfo_height()
-        
-        margin = 40
-        snapped = False
-        edge = None
-        target_x = win_x
-        target_y = win_y
-        
-        diff_top = abs(win_y - m_y)
-        diff_bottom = abs((win_y + win_h) - (m_y + m_h))
-        diff_left = abs(win_x - m_x)
-        diff_right = abs((win_x + win_w) - (m_x + m_w))
-        
-        min_diff = min(diff_top, diff_bottom, diff_left, diff_right)
-        if min_diff < margin:
-            if min_diff == diff_top:
-                edge = "top"
-                target_y = m_y
-                snapped = True
-            elif min_diff == diff_bottom:
-                edge = "bottom"
-                target_y = m_y + m_h - win_h
-                snapped = True
-            elif min_diff == diff_left:
-                edge = "left"
-                target_x = m_x
-                snapped = True
-            elif min_diff == diff_right:
-                edge = "right"
-                target_x = m_x + m_w - win_w
-                snapped = True
-                
-        if snapped:
-            self.anchor_edge = edge
-            self.geometry(f"{win_w}x{win_h}+{target_x}+{target_y}")
-            self.normal_geom = (target_x, target_y, win_w, win_h)
-        else:
-            self.anchor_edge = None
-            self.normal_geom = (win_x, win_y, win_w, win_h)
-            
-    def _animate_geometry(self, start_w, start_h, start_x, start_y, end_w, end_h, end_x, end_y, steps=10, current_step=0, callback=None):
-        if not self.winfo_exists():
-            self._is_animating = False
-            return
-        if current_step >= steps:
-            self.geometry(f"{end_w}x{end_h}+{end_x}+{end_y}")
-            self.attributes("-topmost", True)
-            self.lift()
-            self._is_animating = False
-            if callback:
-                callback()
-            return
-            
-        progress = current_step / steps
-        # Easing curve: easeOutCubic
-        progress = 1 - (1 - progress) ** 3
-        
-        curr_w = int(start_w + (end_w - start_w) * progress)
-        curr_h = int(start_h + (end_h - start_h) * progress)
-        curr_x = int(start_x + (end_x - start_x) * progress)
-        curr_y = int(start_y + (end_y - start_y) * progress)
-        
-        self.geometry(f"{curr_w}x{curr_h}+{curr_x}+{curr_y}")
-        self.attributes("-topmost", True)
-        self.lift()
-        self.update_idletasks()
-        self.after(12, lambda: self._animate_geometry(
-            start_w, start_h, start_x, start_y,
-            end_w, end_h, end_x, end_y,
-            steps, current_step + 1, callback
-        ))
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.detect_and_snap()
 
     def _collapse(self):
-        if not self.anchor_edge or self.collapsed or not self.normal_geom:
-            return
-        if self._is_animating:
-            return
-        win_x, win_y, win_w, win_h = self.normal_geom
-        
-        monitor = get_monitor_info(self.winfo_id())
-        if monitor:
-            m_x, m_y, m_w, m_h = monitor["x"], monitor["y"], monitor["width"], monitor["height"]
-        else:
-            m_x, m_y = 0, 0
-            m_w = self.winfo_screenwidth()
-            m_h = self.winfo_screenheight()
-            
-        strip_size = 5
-        if self.anchor_edge == "left":
-            end_x = m_x - win_w + strip_size
-            end_y = win_y
-        elif self.anchor_edge == "right":
-            end_x = m_x + m_w - strip_size
-            end_y = win_y
-        elif self.anchor_edge == "top":
-            end_x = win_x
-            end_y = m_y - win_h + strip_size
-        elif self.anchor_edge == "bottom":
-            end_x = win_x
-            end_y = m_y + m_h - strip_size
-        else:
-            return
-            
-        self.collapsed = True
-        self._is_animating = True
-        self._hover_enter_time = None
-        self._hover_leave_time = None
-        
-        # 强力置顶
-        self.attributes("-topmost", True)
-        self.lift()
-        
-        # 渐变淡出至 0.45
-        def _fade_out(step=0, total=8):
-            if not self.winfo_exists() or not self.collapsed:
-                return
-            self.attributes("-alpha", max(0.45, 1.0 - (step / total) * 0.55))
-            if step < total:
-                self.after(18, lambda: _fade_out(step + 1, total))
-                
-        _fade_out()
-        
-        self._animate_geometry(
-            win_w, win_h, win_x, win_y,
-            win_w, win_h, end_x, end_y,
-            steps=10,
-            callback=lambda: self.after(150, self._check_hover_loop)  # 动画结束后重启轮询
-        )
-        
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
+
     def _expand(self):
-        if not self.collapsed or not self.normal_geom:
-            return
-        if self._is_animating:
-            return
-        win_x, win_y, win_w, win_h = self.normal_geom
-        
-        start_w = self.winfo_width()
-        start_h = self.winfo_height()
-        start_x = self.winfo_x()
-        start_y = self.winfo_y()
-        
-        self.collapsed = False
-        self._last_show_time = time.time()
-        self._has_hovered_since_show = False
-        self._is_animating = True
-        self._hover_enter_time = None
-        self._hover_leave_time = None
-        
-        # 强力置顶
-        self.attributes("-topmost", True)
-        self.lift()
-        
-        # 淡入到 1.0
-        def _fade_in(step=0, total=8):
-            if not self.winfo_exists() or self.collapsed:
-                return
-            self.attributes("-alpha", min(1.0, 0.45 + (step / total) * 0.55))
-            if step < total:
-                self.after(18, lambda: _fade_in(step + 1, total))
-                
-        _fade_in()
-        self._animate_geometry(
-            start_w, start_h, start_x, start_y,
-            win_w, win_h, win_x, win_y,
-            steps=10,
-            callback=lambda: self.after(150, self._check_hover_loop)  # 动画结束后重启轮询
-        )
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
 
     def _start_resize(self, event):
         self._resize_start_w = self.winfo_width()
@@ -4072,83 +3948,48 @@ class TkDragonLeaderMonitor(tk.Toplevel):
             self.after(200, self._check_hover_loop)
             return
             
-        # 折叠态强力自愈 topmost 层级，防止被通达信等盖住
-        if self.collapsed and not self._is_animating:
-            self.attributes("-topmost", True)
-            self.lift()
-        
+        # 折叠态已交由独立自适应磁吸把手事件驱动，此处仅巡检展开态自动收起
+        if self.collapsed:
+            self.after(250, self._check_hover_loop)
+            return
+
+        if getattr(self, "_magnetic_dock", None) and getattr(self._magnetic_dock, "group_pinned_open", False):
+            self._hover_leave_time = None
+            self.after(200, self._check_hover_loop)
+            return
+
         pointer_x, pointer_y = self.winfo_pointerxy()
         root_x = self.winfo_rootx()
         root_y = self.winfo_rooty()
         win_w = self.winfo_width()
         win_h = self.winfo_height()
-        
-        # 使用 Tkinter 同比例坐标系绝对差值计算相对坐标，天然免疫任何高 DPI 缩放偏差！
+
         rel_x = pointer_x - root_x
         rel_y = pointer_y - root_y
-        
         tolerance = 12
-        if self.collapsed:
-            # 折叠态下让热区稍微向屏幕内延伸，提升滑入灵敏度，吸附手感更好
-            tolerance = 18
-            
-        in_window = False
-        
-        if self.collapsed:
-            # 折叠态：精确根据吸附边缘，用相对坐标检测鼠标是否在屏幕内露出的 5px 热区中
-            if self.anchor_edge == "left":
-                in_window = (win_w - 5 - tolerance <= rel_x <= win_w + tolerance) and \
-                            (-tolerance <= rel_y <= win_h + tolerance)
-            elif self.anchor_edge == "right":
-                in_window = (-tolerance <= rel_x <= 5 + tolerance) and \
-                            (-tolerance <= rel_y <= win_h + tolerance)
-            elif self.anchor_edge == "top":
-                in_window = (-tolerance <= rel_x <= win_w + tolerance) and \
-                            (win_h - 5 - tolerance <= rel_y <= win_h + tolerance)
-            elif self.anchor_edge == "bottom":
-                in_window = (-tolerance <= rel_x <= win_w + tolerance) and \
-                            (-tolerance <= rel_y <= 5 + tolerance)
-        else:
-            # 展开态：常规窗口全包围盒检测
-            in_window = (-tolerance <= rel_x <= win_w + tolerance) and \
-                        (-tolerance <= rel_y <= win_h + tolerance)
-                    
+        in_window = (-tolerance <= rel_x <= win_w + tolerance) and (-tolerance <= rel_y <= win_h + tolerance)
+
         if in_window:
-            self._has_hovered_since_show = True  # 鼠标首次移入，允许之后触发自动收起
-            
+            self._has_hovered_since_show = True
+
         now = time.time()
-        
-        if self.collapsed:
-            # === 折叠态：鼠标持续悬停 0.2s 后展开 ===
-            if in_window:
-                if self._hover_enter_time is None:
-                    self._hover_enter_time = now
+        if self.anchor_edge is not None and getattr(self, '_has_hovered_since_show', False):
+            if now - self._last_show_time < 0.8:
                 self._hover_leave_time = None
-                if now - self._hover_enter_time >= 0.2:
-                    self._expand()
-                    return  # expand 后 loop 由下一轮 after 续上
-            else:
+                self.after(150, self._check_hover_loop)
+                return
+
+            if not in_window:
+                if self._hover_leave_time is None:
+                    self._hover_leave_time = now
                 self._hover_enter_time = None
-        else:
-            # === 展开态：已吸附且鼠标曾移入过窗口，才自动折叠 ===
-            if self.anchor_edge is not None and getattr(self, '_has_hovered_since_show', False):
-                # 展开后 0.8s 冷却期内不折叠，防止刚展开又立即收起
-                if now - self._last_show_time < 0.8:
-                    self._hover_leave_time = None
-                    self.after(150, self._check_hover_loop)
+                if now - self._hover_leave_time >= 0.4:
+                    self._collapse()
+                    self.after(250, self._check_hover_loop)
                     return
-                
-                if not in_window:
-                    if self._hover_leave_time is None:
-                        self._hover_leave_time = now
-                    self._hover_enter_time = None
-                    # 离开超过 0.4s 才折叠，防止鼠标路过误触
-                    if now - self._hover_leave_time >= 0.4:
-                        self._collapse()
-                        return  # collapse 后 loop 由下一轮 after 续上
-                else:
-                    self._hover_leave_time = None
-        
+            else:
+                self._hover_leave_time = None
+
         self.after(150, self._check_hover_loop)
         
     def _load_manual_codes(self):
@@ -4235,33 +4076,8 @@ class TkDragonLeaderMonitor(tk.Toplevel):
     def _set_initial_hidden_position_tk(self):
         if not self.collapsed or not self.anchor_edge or not self.normal_geom:
             return
-        monitor = get_monitor_info(self.winfo_id())
-        if monitor:
-            m_x, m_y, m_w, m_h = monitor["x"], monitor["y"], monitor["width"], monitor["height"]
-        else:
-            m_x, m_y = 0, 0
-            m_w = self.winfo_screenwidth()
-            m_h = self.winfo_screenheight()
-            
-        win_x, win_y, win_w, win_h = self.normal_geom
-        strip_size = 5
-        if self.anchor_edge == "left":
-            target_x = m_x - win_w + strip_size
-            target_y = win_y
-        elif self.anchor_edge == "right":
-            target_x = m_x + m_w - strip_size
-            target_y = win_y
-        elif self.anchor_edge == "top":
-            target_x = win_x
-            target_y = m_y - win_h + strip_size
-        elif self.anchor_edge == "bottom":
-            target_x = win_x
-            target_y = m_y + m_h - strip_size
-        else:
-            return
-            
-        self.geometry(f"{win_w}x{win_h}+{target_x}+{target_y}")
-        self.attributes("-alpha", 0.45)
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
         
     def _save_window_states(self):
         if not self.layout_path or not self.data_dir:
@@ -4632,6 +4448,11 @@ class TkDragonLeaderMonitor(tk.Toplevel):
         except Exception as e:
             if getattr(self.master, "_debug_mode", False):
                 print(f"[DragonMonitor] Error saving window states during destroy: {e}")
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            try:
+                self._magnetic_dock.on_window_closed()
+            except Exception:
+                pass
         if hasattr(self.master, "dragon_monitor"):
             self.master.dragon_monitor = None
         super().destroy()
