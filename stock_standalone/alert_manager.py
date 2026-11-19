@@ -151,6 +151,11 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
         except Exception as e:
             worker_log(f"CoInitialize error: {e}")
 
+    speaker = None
+    last_sp_rate = None
+    last_sp_vol = None
+    audio_output_bound = False
+
     while not stop_event.is_set():
         try:
             drain_cancellations()
@@ -201,11 +206,13 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                 cancelled_set.discard(key)
                 continue
 
-            # 4. ** 隔离式播报周期 **
-            # [FIX] 移除错误的时间戳过滤逻辑，改为仅在清空标记存在时跳过
-            # if msg_t < last_speech_end_ts: 
-            #     continue -- 此逻辑会导致排队中的信号被丢弃
-
+            # 3.5 新鲜度 TTL 保护：积压过久的语音不再滞后播报，防止语音与盘面脱节
+            now_ts = time.time()
+            if msg_t > 0:
+                max_age = 45.0 if priority <= 1 else 20.0
+                if (now_ts - msg_t) > max_age:
+                    worker_log(f"Stale voice skipped ({now_ts - msg_t:.1f}s): {key}")
+                    continue
 
             safe_msg = normalize_speech_text(message)
             
@@ -233,15 +240,21 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                 cancelled_set.discard(key)
                 continue
 
-            # ⭐ 联动核心 2：存在性核验 (如果设置了活跃列表，且当前代码不在其中，则跳过)
+            # ⭐ 联动核心 2：存在性核验 (若窗口同步明确晚于入队且该股已不在活跃窗口，跳过过期播报)
             if current_state and key:
                 try:
                     active_str = current_state.get('active_codes', '')
-                    if active_str and active_str != "NONE":
-                        # 屏幕上有窗口，检查当前代码是否在其中
-                        active_list = [c.strip() for c in active_str.split(',') if c.strip()]
-                        if key not in active_list:
-                            worker_log(f"Existence Warning (Window not active yet?): {key} (Active: {active_str})")
+                    last_sync_t = float(current_state.get('last_sync_time', 0.0) or 0.0)
+                    if active_str and last_sync_t > (msg_t + 1.5):
+                        if active_str == "NONE":
+                            worker_log(f"Skipped closed-round alert: {key}")
+                            current_state['key'] = ""
+                            continue
+                        active_list = active_str.split(',')
+                        if str(key) not in active_list:
+                            worker_log(f"Skipped closed-window alert: {key}")
+                            current_state['key'] = ""
+                            continue
                 except Exception as e:
                     worker_log(f"Skip Check Error: {e}")
 
@@ -262,61 +275,78 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                 if is_voice_on:
                     try:
                         import win32com.client
-                        speaker = win32com.client.Dispatch("SAPI.SpVoice")
-                        
+                        # 线程内持久化复用 SAPI.SpVoice COM 实例，消除每条语音重建/释放 COM 的开销
+                        if speaker is None:
+                            speaker = win32com.client.Dispatch("SAPI.SpVoice")
+                            last_sp_rate = None
+                            last_sp_vol = None
+                            audio_output_bound = False
+
                         v_rate = getattr(cct, 'voice_rate', 220)
                         sp_rate = max(-10, min(10, (v_rate - 200) // 20))
-                        speaker.Rate = sp_rate
-                        
+                        if sp_rate != last_sp_rate:
+                            speaker.Rate = sp_rate
+                            last_sp_rate = sp_rate
+
                         v_vol = getattr(cct, 'voice_volume', 1.2)
                         sp_vol = max(0, min(100, int(v_vol * 100)))
-                        speaker.Volume = sp_vol
-                        
+                        if sp_vol != last_sp_vol:
+                            speaker.Volume = sp_vol
+                            last_sp_vol = sp_vol
+
                         if feedback_queue and key:
                             try: feedback_queue.put(('START', key))
                             except: pass
 
                         # 优先绑定已知有效的音频输出设备
-                        if _cached_valid_audio_output_idx is not None:
+                        if not audio_output_bound and _cached_valid_audio_output_idx is not None:
                             try:
                                 outputs = speaker.GetAudioOutputs()
                                 if _cached_valid_audio_output_idx < outputs.Count:
                                     speaker.AudioOutput = outputs.Item(_cached_valid_audio_output_idx)
+                                audio_output_bound = True
                             except Exception:
                                 pass
-                            
+
                         if not stop_event.is_set():
                             try:
                                 _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
                                 sp_voice_success = True
                             except Exception as ex_dev:
                                 worker_log(f"SpVoice default audio output failed ({ex_dev}), auto-scanning outputs...")
-                                outputs = speaker.GetAudioOutputs()
-                                for idx in range(outputs.Count):
-                                    if idx == _cached_valid_audio_output_idx:
-                                        continue
-                                    try:
-                                        speaker.AudioOutput = outputs.Item(idx)
-                                        _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
-                                        _cached_valid_audio_output_idx = idx
-                                        worker_log(f"SpVoice switched to valid AudioOutput [{idx}]: {outputs.Item(idx).GetDescription()}")
-                                        sp_voice_success = True
-                                        break
-                                    except Exception as ex_try:
-                                        worker_log(f"SpVoice AudioOutput [{idx}] failed: {ex_try}")
-                            
+                                try:
+                                    speaker = win32com.client.Dispatch("SAPI.SpVoice")
+                                    speaker.Rate = sp_rate
+                                    speaker.Volume = sp_vol
+                                    outputs = speaker.GetAudioOutputs()
+                                    for idx in range(outputs.Count):
+                                        if idx == _cached_valid_audio_output_idx:
+                                            continue
+                                        try:
+                                            speaker.AudioOutput = outputs.Item(idx)
+                                            _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
+                                            _cached_valid_audio_output_idx = idx
+                                            audio_output_bound = True
+                                            worker_log(f"SpVoice switched to valid AudioOutput [{idx}]: {outputs.Item(idx).GetDescription()}")
+                                            sp_voice_success = True
+                                            break
+                                        except Exception as ex_try:
+                                            worker_log(f"SpVoice AudioOutput [{idx}] failed: {ex_try}")
+                                except Exception:
+                                    speaker = None
+
                         last_speech_end_ts = time.time()
-                        
+
                         if feedback_queue and key:
                             try: feedback_queue.put(('END', key))
                             except: pass
-                            
-                        del speaker
+
                         if sp_voice_success:
                             worker_log("SpVoice Utterance finished successfully.")
                     except Exception as ex:
                         worker_log(f"SpVoice cycle error: {ex}")
                         sp_voice_success = False
+                        speaker = None
             except Exception as e:
                 worker_log(f"Engine Cycle Error: {e}")
                 logger.exception("Voice playback failed for %s", key)
@@ -328,8 +358,10 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
         except Exception as e:
             worker_log(f"Fatal Worker Loop Error: {e}")
             logger.exception("Voice worker loop failed")
+            speaker = None
             time.sleep(1)
 
+    speaker = None
     if com_initialized and pythoncom:
         try: pythoncom.CoUninitialize()
         except: pass
@@ -673,6 +705,10 @@ class AlertManager:
                 if now - last_time < 1800:  # 30分钟防抖
                     logger.debug(f"🔇 [Debounced] Ignored duplicate alert within 30m: {message} (Fingerprint: {fingerprint})")
                     return
+                if len(self.message_cooldowns) > 500:
+                    expired_fps = [fp for fp, ts in self.message_cooldowns.items() if now - ts >= 1800]
+                    for fp in expired_fps:
+                        self.message_cooldowns.pop(fp, None)
                 self.message_cooldowns[fingerprint] = now
             
         # 2. 冷却检查
@@ -770,8 +806,9 @@ class AlertManager:
                 return
         if self.voice_enabled and self.process and self.process.is_alive():
             try:
+                max_q = getattr(self, '_max_voice_queue_size', 12)
                 q_size = self.voice_queue.qsize()
-                if q_size >= 50:
+                if q_size >= max_q:
                     # 丢弃较旧的同级/低优先级待播报项，给新报警留出位置。
                     # 旧项优先级更高时保留旧项，避免普通信号挤掉风险报警。
                     try:

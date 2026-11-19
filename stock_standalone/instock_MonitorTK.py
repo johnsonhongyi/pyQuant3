@@ -394,8 +394,8 @@ concept_top10_window_col = getattr(CFG, 'concept_top10_window_col', ["code", "na
 bidding_window_col = getattr(CFG, 'bidding_window_col', ["code", "name", "role", "price", "percent", "score", "price_diff", "dff", "trend", "hint"])
 
 # -------------------- 常量 -------------------- #
-MAX_ALERT_POPUP_QUEUE = 300 # [OPTIMIZED] 提升单批次弹窗队列容量，应对大规模并发
-MAX_TOTAL_ALERTS = 200       # [OPTIMIZED] 放宽总弹窗上限，应对 148+ 级别瞬时爆发
+MAX_ALERT_POPUP_QUEUE = 60  # 单批次弹窗队列容量（按股票去重合并）
+MAX_TOTAL_ALERTS = 16       # 同屏报警弹窗硬上限，配合对象池与原位槽位复用消除卡顿与遮挡
 # --- 信号分级与优先级配置 (Enhanced for Trend Tracking) ---
 HIGH_PRIORITY_KEYWORDS = [
     "🚀", "强势结构", "SBC", "🔥", "趋势加速", "[ALPHA]", "[DRAGON]",
@@ -1272,6 +1272,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self._voice_popup_drain_scheduled = False
         self.code_to_alert_win = {}
         self.active_alerts = []
+        self._alert_win_pool = []
         self._alert_queue = []
         self._alert_queue_processing = False
         self._is_pumping_events = False # 🚀 [NEW] 重入守卫
@@ -3086,6 +3087,16 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         if cancelled:
             logger.info(f"已取消 {cancelled} 个 Tkinter after 调度任务")
+
+        # 清理报警弹窗对象池中的缓存 Toplevel
+        if hasattr(self, "_alert_win_pool") and self._alert_win_pool:
+            for pool_win in list(self._alert_win_pool):
+                try:
+                    if pool_win and pool_win.winfo_exists():
+                        pool_win.destroy()
+                except Exception:
+                    pass
+            self._alert_win_pool.clear()
 
     def signal_handler(self, sig, frame):
         """兼容 POSIX 系统的信号处理。Windows 下已由 native_ctrl_handler 接管，此方法仅作为降级备份"""
@@ -14656,24 +14667,64 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         return True
 
     def _drain_voice_alert_popups(self):
-        """每轮只处理一只股票，给鼠标、绘制和语音回调留出事件循环。"""
+        """单次调度按预算批量处理最多 6 只待弹窗股票，批尾统一触发一次重排与状态同步。"""
         if getattr(self, '_is_closing', False):
             with self._voice_popup_lock:
                 self._voice_popup_pending.clear()
                 self._voice_popup_drain_scheduled = False
             return
+
+        alert_var = getattr(self, 'alert_popup_var', None)
+        if not alert_var or not alert_var.get():
+            with self._voice_popup_lock:
+                self._voice_popup_pending.clear()
+                self._voice_popup_drain_scheduled = False
+            return
+
+        batch = []
         with self._voice_popup_lock:
             pending = self._voice_popup_pending
             if not pending:
                 self._voice_popup_drain_scheduled = False
                 return
             request = getattr(self, '_voice_visual_request', None)
-            key = request[0] if request and request[0] in pending else next(iter(pending))
-            item = pending.pop(key)
+            speaking_code = request[0] if request else None
+            if speaking_code and speaking_code in pending:
+                batch.append(pending.pop(speaking_code))
+            max_batch = 6
+            while pending and len(batch) < max_batch:
+                k = next(iter(pending))
+                batch.append(pending.pop(k))
+            has_more = bool(pending)
+            if not has_more:
+                self._voice_popup_drain_scheduled = False
+
+        changed = False
+        start_ts = time.perf_counter()
         try:
-            self._on_voice_alert_ui(*item)
+            for idx, (code, name, msg) in enumerate(batch):
+                if getattr(self, '_is_closing', False):
+                    break
+                try:
+                    if self._show_alert_popup_fast(code, name, msg, defer_layout=True):
+                        changed = True
+                except Exception as e:
+                    logger.error(f"Popup error: {e}")
+                # 严格遵守主线程 12ms UI 切片预算，剩余回流给事件循环
+                if idx + 1 < len(batch) and (time.perf_counter() - start_ts) > 0.012:
+                    with self._voice_popup_lock:
+                        for rem_code, rem_name, rem_msg in batch[idx + 1:]:
+                            self._voice_popup_pending.setdefault(rem_code, (rem_code, rem_name, rem_msg))
+                        has_more = bool(self._voice_popup_pending)
+                        if has_more:
+                            self._voice_popup_drain_scheduled = True
+                    break
         finally:
-            self._schedule_after(100, self._drain_voice_alert_popups)
+            if changed and not getattr(self, '_is_closing', False):
+                self._update_alert_positions()
+                self._schedule_after(30, self._update_voice_active_codes, key="alert_voice_active_sync")
+            if has_more and not getattr(self, '_is_closing', False):
+                self._schedule_after(60, self._drain_voice_alert_popups, key="drain_voice_alert_popups")
 
     def _on_voice_alert_ui(self, code, name, msg):
         """
@@ -14682,8 +14733,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         # 1. 快速判断拦截
         alert_var = getattr(self, 'alert_popup_var', None)
         if not alert_var or not alert_var.get():
-            # logger.debug(f"Alert popup suppressed for {code} ({name}) by user setting.")
-            return # 仅在 INFO 级别以上才记录，减少 IO 开销
+            return
 
         # 2. 执行弹窗 (此处已在主线程)
         try:
@@ -14904,17 +14954,28 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
     def _apply_alert_signal_style(self, win, msg):
         kind, bg, title, fg, flash = self._alert_signal_style(msg)
+        style_key = (kind, bg, title, fg)
+        is_flashing = bool(getattr(win, 'is_flashing', False))
         win.is_sell_signal = kind == 'sell'
         win._alert_signal_kind = kind
         win._original_bg = bg
         win._alert_title_bg = title
         win._alert_flash_color = flash
-        win.configure(bg=bg, highlightbackground=title)
+        if getattr(win, '_last_style_key', None) == style_key:
+            return
+        win._last_style_key = style_key
+        win.configure(
+            bg=bg,
+            highlightbackground="#FFD600" if is_flashing else title,
+        )
         if hasattr(win, 'msg_label'):
             win.msg_label.configure(fg=fg)
         if hasattr(win, '_alert_title_label'):
             win._alert_title_bar.configure(bg=title)
-            win._alert_title_label.configure(bg=title, fg='white')
+            win._alert_title_label.configure(
+                bg=title,
+                fg="#FFF59D" if is_flashing else "white",
+            )
         if hasattr(win, '_alert_close_btn'):
             win._alert_close_btn.configure(bg=title)
 
@@ -14960,11 +15021,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         self.tk_dispatch_queue.put(sync_stop)
 
-    def _raise_alert_window(self, win):
-        """短暂前置后解除置顶，允许主窗口及其他应用正常覆盖。"""
+    def _raise_alert_window(self, win, use_topmost=False):
+        """轻量置前；默认仅 lift() 避免 Windows DWM 因频繁切换 -topmost 引起全桌面闪烁。"""
         if not win.winfo_exists():
             return
         win.lift()
+        if not use_topmost:
+            return
         win.attributes('-topmost', True)
         old_job = getattr(win, '_alert_raise_job', None)
         if old_job:
@@ -14981,19 +15044,16 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         win._alert_raise_job = win.after_idle(release_topmost)
 
     def _trigger_alert_visual_effects(self, code, start=True, retry_count=0):
-        """根据代码查找窗口并触发视觉效果，并确保窗口可见
-        
-        Args:
-            code: 股票代码
-            start: True=开始播报, False=结束播报
-            retry_count: 当前重试次数（内部使用）
-        """
+        """根据代码查找窗口并触发轻量静态视觉高亮（不重排网格、不切换 topmost、不抖动窗口）。"""
         if not hasattr(self, 'code_to_alert_win'):
             return
         code = self._normalize_alert_code(code)
         retry_job = getattr(self, '_voice_visual_retry', None)
         if retry_job:
-            self.after_cancel(retry_job)
+            try:
+                self.after_cancel(retry_job)
+            except Exception:
+                pass
             self._voice_visual_retry = None
         if start:
             request = getattr(self, '_voice_visual_request', None)
@@ -15007,111 +15067,122 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             with self._voice_popup_lock:
                 item = self._voice_popup_pending.pop(code, None)
             popup_var = getattr(self, 'alert_popup_var', None)
-            if item and popup_var and popup_var.get() and self._recycle_alert_window(code):
-                self._create_single_alert_popup(*item)
+            if item and popup_var and popup_var.get():
+                self._show_alert_popup_fast(*item, defer_layout=False)
                 win = self.code_to_alert_win.get(code)
         if win is None and start:
             for i, item in enumerate(getattr(self, '_alert_queue', [])):
                 if self._normalize_alert_code(item[0]) == code:
-                    if self._recycle_alert_window(item[0]):
-                        q_code, q_name, q_msg = self._alert_queue.pop(i)
-                        self._create_single_alert_popup(q_code, q_name, q_msg)
-                        win = self.code_to_alert_win.get(q_code)
+                    q_code, q_name, q_msg = self._alert_queue.pop(i)
+                    self._show_alert_popup_fast(q_code, q_name, q_msg, defer_layout=False)
+                    win = self.code_to_alert_win.get(q_code)
                     break
 
         if win and win.winfo_exists():
             if start:
-                # ⭐ 关键增强：开始播放语音时，确保窗口浮现并置顶
-                logger.debug(f"[Linkage] Triggering visual effects for: {win.stock_code if hasattr(win, 'stock_code') else code}")
+                logger.debug(f"[Linkage] Triggering visual effects for: {getattr(win, 'stock_code', code)}")
                 try:
-                    # 当前播报窗口优先占用可见网格，避免被下一轮排列隐藏。
-                    if win in self.active_alerts and self.active_alerts[0] is not win:
-                        self.active_alerts.remove(win)
-                        self.active_alerts.insert(0, win)
-                        self._update_alert_positions(immediate=True)
-                    if not win.winfo_ismapped():
+                    # 仅在窗口处于不可见状态时恢复显示；已在屏窗口原地高亮，绝不挪动 active_alerts 引发全屏跳动
+                    if not getattr(win, '_alert_mapped', True) or not win.winfo_ismapped():
                         win.deiconify()
-                    self._raise_alert_window(win)
-                    
-                    # ⭐ 视觉同步：修改标题提示正在播报
+                        win._alert_mapped = True
                     if not hasattr(win, '_original_title'):
                         win._original_title = win.title()
                     win.title(f"▶️ 正在播报 - {win._original_title}")
-                except:
+                except Exception:
                     pass
-                
+
                 if hasattr(win, 'start_visual_effects'):
                     win.start_visual_effects()
             else:
-                # ⭐ 恢复标题
                 try:
                     if hasattr(win, '_original_title'):
                         win.title(win._original_title)
-                except:
+                except Exception:
                     pass
-                
+
                 if hasattr(win, 'stop_visual_effects'):
                     win.stop_visual_effects()
         elif start:
-            # ⭐ [FIX] 窗口可能正在创建中,实现重试机制
-            MAX_RETRIES = 12  # 增加到 12 次 (约 2.4 秒)
-            RETRY_DELAY_MS = 200  # 增加到 200ms
-            
+            popup_var = getattr(self, 'alert_popup_var', None)
+            if not popup_var or not popup_var.get():
+                return
+            MAX_RETRIES = 2
+            RETRY_DELAY_MS = 120
+
             if retry_count < MAX_RETRIES:
-                # 延迟后重试
-                logger.debug(f"[Linkage] Window for '{code}' not found, retrying ({retry_count + 1}/{MAX_RETRIES})...")
                 self._voice_visual_retry = self._schedule_after(
-                    RETRY_DELAY_MS, lambda: self._trigger_alert_visual_effects(code, start=True, retry_count=retry_count + 1))
+                    RETRY_DELAY_MS,
+                    lambda: self._trigger_alert_visual_effects(code, start=True, retry_count=retry_count + 1),
+                    key=f"voice_visual_retry_{code}",
+                )
             else:
-                # 达到最大重试次数,记录警告
                 self._mismatch_warned_codes = getattr(self, '_mismatch_warned_codes', set())
                 if str(code) not in self._mismatch_warned_codes:
-                    # 简化警告信息,只打印窗口数量,避免日志冗余
                     available_count = len(self.code_to_alert_win)
-                    logger.debug(f"[Linkage] Mismatch: Voice speaking code '{code}', but no matching alert window found. ({available_count} windows registered)")
+                    logger.debug(f"[Linkage] Mismatch: Voice speaking code '{code}', no matching alert window. ({available_count} windows)")
                     self._mismatch_warned_codes.add(str(code))
+
+    def _get_effective_max_alerts(self):
+        """基于屏幕宽度与舒适可见行数动态计算报警窗口上限，避免铺满屏或创建屏外无效窗口。"""
+        alert_width, alert_height, margin, taskbar_height = 400, 180, 10, 100
+        try:
+            screen_width = max(800, self.winfo_screenwidth())
+            screen_height = max(600, self.winfo_screenheight())
+        except Exception:
+            return min(8, MAX_TOTAL_ALERTS)
+        max_cols = max(1, (screen_width - margin) // (alert_width + margin))
+        max_rows = max(1, (screen_height - taskbar_height - margin) // (alert_height + margin))
+        visible_rows = min(2, max_rows)
+        return max(4, min(MAX_TOTAL_ALERTS, max_cols * visible_rows))
 
     def _update_alert_positions(self, immediate=False):
         """⭐ [OPTIMIZED] 带有防抖功能的报警弹窗排列"""
-        if self._update_pos_timer is not None:
-            self.after_cancel(self._update_pos_timer)
+        if getattr(self, '_update_pos_timer', None) is not None:
+            try:
+                self.after_cancel(self._update_pos_timer)
+            except Exception:
+                pass
             self._update_pos_timer = None
         
         if immediate:
             self._update_alert_positions_real()
         else:
-            self._update_pos_timer = self._schedule_after(100, self._update_alert_positions_real)
+            self._update_pos_timer = self._schedule_after(
+                100, self._update_alert_positions_real, key="update_alert_positions"
+            )
 
     def _update_alert_positions_real(self):
-        """真正的重新排列逻辑"""
+        """真正的重新排列逻辑（缓存 mapped 状态与几何字符串，最小化 Tcl/Win32 调用）"""
         self._update_pos_timer = None
-        if not hasattr(self, 'active_alerts'):
+        if not hasattr(self, 'active_alerts') or not self.active_alerts:
             self.active_alerts = []
+            return
             
-        # 定义固定的窗口尺寸和边距
         alert_width, alert_height = 400, 180 
         margin = 10
-        taskbar_height = 100 # 避开任务栏高度
+        taskbar_height = 100
         
         screen_width = self.winfo_screenwidth()
         screen_height = self.winfo_screenheight()
         
-        # 根据屏幕宽度计算最大列数
-        max_cols = (screen_width - margin) // (alert_width + margin)
-        if max_cols < 1: 
-            max_cols = 1
+        max_cols = max(1, (screen_width - margin) // (alert_width + margin))
+        max_rows = max(1, (screen_height - taskbar_height - margin) // (alert_height + margin))
+        max_visible = max_cols * max_rows
         
-        # 清理已销毁的窗口
-        self.active_alerts = [win for win in self.active_alerts if win.winfo_exists()]
+        # 清理真正被销毁的窗口，并同步剔除失效映射
+        alive = []
+        for win in self.active_alerts:
+            try:
+                if win and win.winfo_exists():
+                    alive.append(win)
+            except Exception:
+                pass
+        self.active_alerts = alive
 
-        # 限制最大行数以避免超出屏幕范围
-        max_rows = (screen_height - taskbar_height - margin) // (alert_height + margin)
-        
-        # --- 分离受控窗口和脱离窗口 ---
         managed_alerts = []
         detached_alerts = []
         for win in self.active_alerts:
-            # 如果窗口处于“放大”状态，视为脱离网格管控
             if getattr(win, '_is_enlarged', False):
                 detached_alerts.append(win)
             else:
@@ -15119,12 +15190,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         
         # 1. 布局受控的普通窗口
         for i, win in enumerate(managed_alerts):
-            if i >= max_cols * max_rows:
-                # 超出显示区域，隐藏窗口
+            if i >= max_visible:
                 try:
-                    # 只有当窗口当前处于显示状态时才调用 withdraw()
-                    if win.winfo_ismapped(): 
-                         win.withdraw() 
+                    if getattr(win, '_alert_mapped', True):
+                        win.withdraw()
+                        win._alert_mapped = False
                 except Exception as e:
                     logger.error(f"无法隐藏超出范围的窗口: {e}")
                 continue
@@ -15133,114 +15203,87 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 col = i % max_cols
                 row = i // max_cols
                 
-                # 从右向左排列
                 x = screen_width - (col + 1) * (alert_width + margin)
                 y = screen_height - taskbar_height - (row + 1) * (alert_height + margin)
                 
-                # 使用默认尺寸
-                current_width = alert_width
-                current_height = alert_height
-                
-                geometry = f"{current_width}x{current_height}+{x}+{y}"
+                geometry = f"{alert_width}x{alert_height}+{x}+{y}"
                 if getattr(win, '_alert_layout_geometry', None) != geometry:
                     win.geometry(geometry)
                     win._alert_layout_geometry = geometry
-                # ⭐ 关键修复：如果在震动，同步更新震动锚点，防止窗口被拉回左上角/旧位置
                 if getattr(win, 'is_shaking', False):
                     win._shake_orig_x = x
                     win._shake_orig_y = y
-                    win._shake_orig_wh = f"{current_width}x{current_height}"
+                    win._shake_orig_wh = f"{alert_width}x{alert_height}"
                     
-                # 确保窗口是可见的（如果之前被隐藏了）
-                if not win.winfo_ismapped():
-                    win.deiconify() 
+                if not getattr(win, '_alert_mapped', True):
+                    win.deiconify()
+                    win._alert_mapped = True
             except Exception as e:
                 logger.error(f"调整索引 {i} 的警报窗口位置时出错: {e}")
 
-        # 2. 处理脱离的窗口 (仅确保可见和保持尺寸状态，不重置位置)
+        # 2. 处理脱离的窗口
         for win in detached_alerts:
             try:
-                # 确保可见
-                if not win.winfo_ismapped():
+                if not getattr(win, '_alert_mapped', True):
                     win.deiconify()
-                # 位置和尺寸由用户控制，或者由 toggle_size 逻辑控制，此处不干涉
+                    win._alert_mapped = True
             except Exception as e:
-                 logger.error(f"Check detached window error: {e}")
+                logger.error(f"Check detached window error: {e}")
 
-        # *** 层叠效果优化 ***
-        # 极限优化：移除 update_idletasks()。
-        # 原本是为了立即刷新位置避免视觉闪烁，但在大量弹窗时会导致 UI 线程严重卡顿。
-        # Tkinter 事件循环会自动处理 geometry 变更，无需强制同步。
-        # self.update_idletasks()
-
-    def _shake_window(self, win, distance=8, interval_ms=60):
+    def _shake_window(self, win, distance=8, interval_ms=60, max_steps=10):
         """
-        震动窗口效果 - 持续震动直到 win.is_shaking 变为 False
-        :param win: 要震动的 Tkinter 窗口实例
-        :param distance: 每次晃动的最大像素距离
-        :param interval_ms: 两次晃动之间的延迟毫秒数 (越大越温和/慢)
+        轻量有限次震动窗口效果（仅在手动测试等显式调用时触发，最多 max_steps 步自动停止并归位）。
         """
         if not win or not win.winfo_exists():
             return
         
-        # 标记正在震动
         win.is_shaking = True
+        step_state = {'count': 0}
         
         def do_shake():
-            # 检查窗口是否存在且是否应继续晃动
-            if not win.winfo_exists() or not getattr(win, 'is_shaking', False):
-                # 停止晃动时，尝试将窗口恢复到原始位置（如果可能）
+            if (not win.winfo_exists() or not getattr(win, 'is_shaking', False)
+                    or step_state['count'] >= max_steps):
+                win.is_shaking = False
                 if win.winfo_exists() and not getattr(win, '_is_enlarged', False):
-                     try:
-                         orig_wh = getattr(win, '_shake_orig_wh', "400x180")
-                         orig_x = getattr(win, '_shake_orig_x', win.winfo_x())
-                         orig_y = getattr(win, '_shake_orig_y', win.winfo_y())
-                         win.geometry(f"{orig_wh}+{orig_x}+{orig_y}")
-                     except: 
-                         pass
+                    try:
+                        orig_x = getattr(win, '_shake_orig_x', win.winfo_x())
+                        orig_y = getattr(win, '_shake_orig_y', win.winfo_y())
+                        win.geometry(f"+{orig_x}+{orig_y}")
+                    except Exception:
+                        pass
                 return
             
-            # 计算随机偏移量
+            step_state['count'] += 1
             dx = random.randint(-distance, distance)
             dy = random.randint(-distance, distance)
             try:
-                # ⭐ [Dynamic Anchor] 使用动态更新的锚点位置（由 _update_alert_positions_real 维护）
-                orig_wh = getattr(win, '_shake_orig_wh', "400x180")
                 orig_x = getattr(win, '_shake_orig_x', win.winfo_x())
                 orig_y = getattr(win, '_shake_orig_y', win.winfo_y())
-                win.geometry(f"{orig_wh}+{orig_x + dx}+{orig_y + dy}")
-            except: 
+                win.geometry(f"+{orig_x + dx}+{orig_y + dy}")
+            except Exception:
                 pass
             
-            # 安排下一次晃动
-            win.after(interval_ms, lambda: do_shake())
+            win.after(interval_ms, do_shake)
 
-        # 捕获初始位置并填充锚点
         try:
             geom = win.geometry()
-            # [FIXED] 更加鲁棒的几何信息解析，支持正负坐标
             m = re.match(r"(\d+x\d+)([+-]-?\d+)([+-]-?\d+)", geom)
             if m:
                 win._shake_orig_wh = m.group(1)
                 win._shake_orig_x = int(m.group(2))
                 win._shake_orig_y = int(m.group(3))
-                do_shake()
             else:
-                # 备选方案
                 win._shake_orig_wh = f"{win.winfo_width()}x{win.winfo_height()}"
                 win._shake_orig_x = win.winfo_x()
                 win._shake_orig_y = win.winfo_y()
-                do_shake()
+            do_shake()
         except Exception:
-            pass
-
+            win.is_shaking = False
 
     def close_all_alerts(self, is_manual=False):
         """
-        一键批量关闭所有 active alert 窗口。
-        新增强制停止当前所有语音播报的联动。
+        一键批量关闭所有 active alert 窗口（批量回收进对象池，零重排风暴）。
         """
-        # 关闭本轮弹窗并清空尚未显示的旧消息，不暂停后续扫描。
         self._voice_visual_request = None
         self._voice_visual_code = None
         with self._voice_popup_lock:
@@ -15249,21 +15292,20 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         try:
             mgr = self._get_alert_manager()
             if mgr:
-                mgr.stop_current_speech(key=None) # key=None 表示全局硬停止
-                # 💥 联动核心 2：立即清空活跃列表，确保后续排队全部跳过
-                mgr.sync_active_codes([]) 
-        except:
+                mgr.stop_current_speech(key=None)
+                mgr.sync_active_codes([])
+        except Exception:
             pass
         
-        # 拷贝列表，防止遍历过程中被修改
         active_windows = list(getattr(self, 'active_alerts', []))
-
         for win in active_windows:
             try:
-                # 调用 _close_alert（它内部会处理重复关闭和安全销毁）
-                self._close_alert(win, is_manual=is_manual, batch_close=True)
+                self._close_alert(win, is_manual=is_manual, batch_close=True, defer_layout=True)
             except Exception as e:
                 logger.error(f"Failed to close alert window {win}: {e}")
+        self.active_alerts.clear()
+        if hasattr(self, 'code_to_alert_win'):
+            self.code_to_alert_win.clear()
         toast_message(self, "已关闭所有报警窗口")
 
     def bring_all_alerts_to_front(self, event=None):
@@ -15275,12 +15317,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         3. 输入控件（Entry/Text/Combobox）打字智能放行
         4. 异常扁平尺寸自愈（防压扁）
         """
-        # 1. 智能输入框放行：若焦点在可编辑输入控件中，放行正常打字
         if event and getattr(event, "widget", None):
             try:
                 cls_name = getattr(event.widget, "winfo_class", lambda: "")()
                 if cls_name in ("Entry", "TEntry", "Text", "Combobox", "TCombobox"):
-                    # 若是报警窗口自身的只读板块详情框，则允许响应 Q 键
                     if not getattr(event.widget, "_is_alert_detail", False):
                         return False
             except Exception:
@@ -15289,7 +15329,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if not hasattr(self, 'active_alerts'):
             self.active_alerts = []
 
-        # 2. 清理已销毁的窗口，获取有效窗口列表
         active_wins = []
         for win in list(self.active_alerts):
             try:
@@ -15302,11 +15341,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         count = 0
         for win in active_wins:
             try:
-                # 隐藏或最小化窗口唤醒恢复
-                if win.state() == "iconic" or not win.winfo_ismapped():
+                if win.state() == "iconic" or not getattr(win, '_alert_mapped', True) or not win.winfo_ismapped():
                     win.deiconify()
+                    win._alert_mapped = True
 
-                # 尺寸健康自愈：避免被异常压扁至过小（保持坐标不变）
                 w = win.winfo_width()
                 h = win.winfo_height()
                 if w < 100 or h < 50:
@@ -15314,12 +15352,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     y = win.winfo_y()
                     win.geometry(f"400x180+{x}+{y}")
 
-                # 严格不用置顶：保证最终不常驻 topmost
                 win.attributes("-topmost", False)
-
-                # 提升至最前（短暂提升并立即释放，确保穿透第三方窗口）
-                win.lift()
-                self._raise_alert_window(win)
+                self._raise_alert_window(win, use_topmost=True)
                 count += 1
             except Exception as e:
                 logger.debug(f"Bring alert window to front error: {e}")
@@ -15345,84 +15379,116 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             except Exception:
                 pass
 
-        # 1. 优先检查存活报警窗口
         alive_alerts = [w for w in getattr(self, 'active_alerts', []) if w and w.winfo_exists()]
         if alive_alerts:
             self.bring_all_alerts_to_front(event)
             return
 
-        # 2. 若无报警窗口，则放行给概念前10重排/唤醒
         if getattr(self, "_pg_top10_window_simple", None):
             if hasattr(self, "rearrange_top10_windows_group"):
                 self.rearrange_top10_windows_group()
 
-    def _close_alert(self, win, is_manual=False, batch_close=False):
-        # 如果是自动关闭且窗口处于放大状态，则忽略关闭请求
+    def _cancel_alert_timers(self, win):
+        """统一安全取消弹窗关联的所有定时器，避免泄漏与跨复用错杀。"""
+        for attr in ('_speech_flash_timer', '_alert_raise_job', '_del_close_timer'):
+            timer = getattr(win, attr, None)
+            if timer:
+                try:
+                    win.after_cancel(timer)
+                except Exception:
+                    pass
+                setattr(win, attr, None)
+        for attr in ('_speech_close_timer', 'safety_close_timer'):
+            timer = getattr(win, attr, None)
+            if timer:
+                try:
+                    self.after_cancel(timer)
+                except Exception:
+                    pass
+                setattr(win, attr, None)
+
+    def _close_alert(self, win, is_manual=False, batch_close=False, defer_layout=False, recycle=True):
+        if not win:
+            return
         if not is_manual and getattr(win, '_is_enlarged', False):
             return
 
         if hasattr(self, 'active_alerts') and win in self.active_alerts:
             self.active_alerts.remove(win)
 
-        # 防止重复关闭
         if getattr(win, 'is_closing', False):
             return
         win.is_closing = True
 
         target_code = getattr(win, 'stock_code', None)
-        for timer_attr in ('_speech_flash_timer', '_speech_close_timer', '_alert_raise_job'):
-            timer = getattr(win, timer_attr, None)
-            if timer:
-                try:
-                    win.after_cancel(timer)
-                except tk.TclError:
-                    pass
-                setattr(win, timer_attr, None)
+        was_deleted = bool(getattr(win, '_is_deleted', False))
+        was_flashing = bool(getattr(win, 'is_flashing', False))
+        self._cancel_alert_timers(win)
         win.is_shaking = False
+        win.is_flashing = False
+        win._is_already_shaking = False
+        if was_flashing:
+            win._last_style_key = None
+            win._last_border_cfg = None
+            if hasattr(win, '_alert_title_label'):
+                try:
+                    win._alert_title_label.configure(fg="white")
+                except Exception:
+                    pass
 
-        # 尝试从映射表查找（用于清理）
         if hasattr(self, 'code_to_alert_win'):
             for c, w in list(self.code_to_alert_win.items()):
                 if w is win:
-                    if not target_code: target_code = c
+                    if not target_code:
+                        target_code = c
                     del self.code_to_alert_win[c]
                     break
 
-        try:
-            win.destroy()
-        except Exception:
-            pass
+        # 优先回收进入对象池复用（withdraw 替代 destroy，彻底消除高频创建/销毁 HWND 的卡顿）
+        pooled = False
+        if (recycle and not getattr(self, '_is_closing', False)
+                and hasattr(self, '_alert_win_pool')
+                and len(self._alert_win_pool) < MAX_TOTAL_ALERTS):
+            try:
+                if win.winfo_exists():
+                    win._is_enlarged = False
+                    win._is_deleted = False
+                    win.is_closing = False
+                    win.stock_code = None
+                    win.stock_name = None
+                    win._alert_layout_geometry = None
+                    win._alert_mapped = False
+                    win.withdraw()
+                    self._alert_win_pool.append(win)
+                    pooled = True
+            except Exception:
+                pooled = False
 
-        # 使用 after_idle 确保 destroy 完成且事件循环已更新
-        self.after_idle(self._update_alert_positions)
+        if not pooled:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        if not defer_layout and not batch_close:
+            self._update_alert_positions()
 
         if not target_code or not getattr(self, 'live_strategy', None):
             return
 
-        # ✅ [新增] 如果是已经显式删除的监控，则不再执行后续的 snooze 等逻辑
-        if getattr(win, '_is_deleted', False):
+        if was_deleted:
             logger.debug(f"Monitor for {target_code} was explicitly deleted, skipping snooze/cleanup.")
             return
 
-        # 💥 联动核心 1：只要窗口关闭，就试强制停止播报。
-        # 如果是手动点击(is_manual)，则执行全局停止 (key=None)，彻底斩断声音；
-        # 如果是自动超时关闭，由于用户未干预，仅尝试停止匹配该代码的播报。
-
-        # 取消 safety timer（如果已经触发）
-        if hasattr(win, 'safety_close_timer'):
-            self.after_cancel(win.safety_close_timer)
-            
         try:
             mgr = self._get_alert_manager()
             if mgr and not batch_close:
                 mgr.stop_current_speech(key=target_code)
-            
-            # 💥 联动核心 2：同步最新的活跃代码列表，确保后续排队的该代码内容被跳过
-            self._schedule_after(10, self._update_voice_active_codes)
-        except:
+            if not defer_layout and not batch_close:
+                self._schedule_after(30, self._update_voice_active_codes, key="alert_voice_active_sync")
+        except Exception:
             pass
 
-        # 单窗手动关闭仍保留暂停语义；批量关闭不会暂停下一轮监控。
         if is_manual and not batch_close:
             def _post_logic():
                 try:
@@ -15437,178 +15503,249 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             active_windows = list(getattr(self, 'active_alerts', []))
             valid_codes = []
             for w in active_windows:
-                if hasattr(w, 'stock_code') and w.winfo_exists():
-                    valid_codes.append(str(w.stock_code))
+                code = getattr(w, 'stock_code', None)
+                if code and w.winfo_exists():
+                    valid_codes.append(str(code))
 
             mgr = self._get_alert_manager()
             if mgr:
                 mgr.sync_active_codes(valid_codes)
-        except:
+        except Exception:
             pass
 
-    def _show_alert_popup(self, code, name, msg):
-        """显示报警弹窗 (队列化逐个创建 + 同股去重 + 长度限制)"""
-        # ===== 常量定义 (已移至全局) =====
+    def _is_voice_enabled_for_alert(self):
+        """统一检查当前语音播报是否开启。"""
+        try:
+            if hasattr(self, 'live_strategy') and self.live_strategy:
+                if getattr(self.live_strategy, 'voice_enabled', True):
+                    mgr = self._get_alert_manager()
+                    if mgr and mgr.voice_enabled:
+                        return True
+        except Exception:
+            pass
+        return False
 
-        # ===== 初始化弹窗队列 =====
+    def _schedule_alert_auto_close(self, win, has_voice=None):
+        """按语音开关为弹窗挂载唯一键的自动关闭定时器。"""
+        if not win or getattr(win, '_is_enlarged', False):
+            return
+        if has_voice is None:
+            has_voice = self._is_voice_enabled_for_alert()
+        old_safety = getattr(win, 'safety_close_timer', None)
+        if old_safety:
+            try:
+                self.after_cancel(old_safety)
+            except Exception:
+                pass
+            win.safety_close_timer = None
+        old_speech_close = getattr(win, '_speech_close_timer', None)
+        if old_speech_close:
+            try:
+                self.after_cancel(old_speech_close)
+            except Exception:
+                pass
+            win._speech_close_timer = None
+
+        key_id = f"alert_auto_close_{id(win)}"
+        if not has_voice:
+            delay = max(60, int(alert_cooldown / 2)) * 1000
+            win.safety_close_timer = self._schedule_after(
+                delay, lambda w=win: self._close_alert(w), key=key_id, bind_widget=win
+            )
+        else:
+            win.safety_close_timer = self._schedule_after(
+                180000, lambda w=win: self._close_alert(w), key=key_id, bind_widget=win
+            )
+
+    def _set_alert_detail_text(self, win, info):
+        """带脏检查的详情文本更新，避免无变化时解锁/清空/重排 Text 控件。"""
+        if getattr(win, '_last_detail_text', None) == info:
+            return
+        win._last_detail_text = info
+        text_box = getattr(win, 'text_box', None)
+        if not text_box:
+            return
+        text_box.config(state="normal")
+        text_box.delete("1.0", "end")
+        text_box.insert("1.0", info)
+        text_box.config(state="disabled")
+
+    def _bind_alert_window_content(self, win, code, name, msg, is_new=False):
+        """统一绑定/刷新弹窗全部动态内容（支持新建、池化复用、原位替换、同股更新）。"""
+        win.stock_code = code
+        win.stock_name = name
+        win._is_deleted = False
+        win.is_closing = False
+
+        orig_title = f"🔔 触发报警 - {name} ({code})"
+        if getattr(win, '_original_title', None) != orig_title:
+            win._original_title = orig_title
+            is_flashing = bool(getattr(win, 'is_flashing', False))
+            win.title(f"▶️ 正在播报 - {orig_title}" if is_flashing else orig_title)
+
+        title_text = f"🔔 {name} ({code})"
+        if hasattr(win, '_alert_title_label'):
+            win._alert_title_text = title_text
+            prefix = "▶ 正在播报 " if getattr(win, 'is_flashing', False) else ""
+            rendered_title = prefix + title_text
+            if getattr(win, '_last_rendered_title', None) != rendered_title:
+                win._last_rendered_title = rendered_title
+                win._alert_title_label.configure(text=rendered_title)
+
+        msg_text = f"⚠️ {msg}"
+        if hasattr(win, 'msg_label') and getattr(win, '_last_msg_text', None) != msg_text:
+            win._last_msg_text = msg_text
+            win.msg_label.configure(text=msg_text)
+
+        self._apply_alert_signal_style(win, msg)
+
+        is_high = any(kw in msg for kw in HIGH_PRIORITY_KEYWORDS)
+        win.is_high_priority = is_high
+        if hasattr(win, 'start_priority_flashing'):
+            win.start_priority_flashing(msg)
+
+        # 复用或原位替换时，复位按钮默认视觉状态
+        if is_new:
+            if hasattr(win, '_btn_send') and getattr(win, '_send_btn_dirty', False):
+                win._btn_send.configure(text="🚀发送", bg="#e0f7fa")
+                win._send_btn_dirty = False
+            if hasattr(win, '_btn_del') and getattr(win, '_del_btn_dirty', False):
+                win._btn_del.configure(text="Del", state="normal")
+                win._del_btn_dirty = False
+
+        # 优先从内存提取板块详情；仅在 df_all 尚未就绪时才调度后台异步获取，避免无谓抢锁
+        initial_info = None
+        df_ready = hasattr(self, 'df_all') and self.df_all is not None
+        if df_ready and code in self.df_all.index:
+            try:
+                c_val = self.df_all.at[code, 'category']
+                if pd.notna(c_val) and c_val:
+                    initial_info = str(c_val)
+            except Exception:
+                pass
+
+        if initial_info:
+            self._set_alert_detail_text(win, initial_info)
+        elif df_ready:
+            self._set_alert_detail_text(win, "暂无详细信息")
+        else:
+            self._set_alert_detail_text(win, "⌛ 加载详情中...")
+            self._async_update_alert_details(code, win)
+
+    def _find_recyclable_alert_window(self):
+        """查找最早的可回收存活窗口（排除正在播报与放大固定状态的窗口）。"""
+        speaking_code = getattr(self, '_voice_visual_code', None)
+        for w in self.active_alerts:
+            try:
+                if not (w and w.winfo_exists()):
+                    continue
+                if getattr(w, 'is_flashing', False) or getattr(w, '_is_enlarged', False):
+                    continue
+                if self._normalize_alert_code(getattr(w, 'stock_code', '')) == speaking_code:
+                    continue
+                return w
+            except Exception:
+                continue
+        return None
+
+    def _show_alert_popup(self, code, name, msg):
+        """显示报警弹窗（同股去重 + 原位复用 + 对象池复用）。"""
+        return self._show_alert_popup_fast(code, name, msg, defer_layout=False)
+
+    def _show_alert_popup_fast(self, code, name, msg, defer_layout=False):
+        """高性能弹窗入口：返回 True 表示新增/接管了槽位需要同步活跃列表。"""
+        if getattr(self, '_is_closing', False):
+            return False
+
         if not hasattr(self, '_alert_queue'):
             self._alert_queue = []
             self._alert_queue_processing = False
-
         if not hasattr(self, 'active_alerts'):
             self.active_alerts = []
         if not hasattr(self, 'code_to_alert_win'):
             self.code_to_alert_win = {}
+        if not hasattr(self, '_alert_win_pool'):
+            self._alert_win_pool = []
 
-        # ===== 同股去重：如果已有弹窗，更新消息而非新建 =====
+        # 1. 同股去重：直接原地更新现有窗口内容（不触发重排/置顶/震动）
         existing_win = self.code_to_alert_win.get(code)
         if existing_win:
             try:
                 if existing_win.winfo_exists():
-                    existing_win.title(f"🔔 触发报警 - {name} ({code})")
-                    if hasattr(existing_win, 'msg_label'):
-                        existing_win.msg_label.config(text=f"⚠️{code} {msg}")
-                    self._apply_alert_signal_style(existing_win, msg)
-                    # 重复消息仅更新内容；窗口置顶由实际播报驱动。
-                    # [FIXED] 不在复用时震动，仅在 Voice 回调中震动
-                    logger.debug(f"复用已有弹窗并购同步提醒: {code}")
-                    return
+                    self._bind_alert_window_content(existing_win, code, name, msg, is_new=False)
+                    return False
             except tk.TclError:
-                logger.debug(f"检测到已销毁弹窗，清理映射: {code}")
+                pass
             except Exception as e:
                 logger.debug(f"更新已有弹窗失败: {e}")
+            self.code_to_alert_win.pop(code, None)
 
-            if code in self.code_to_alert_win:
-                del self.code_to_alert_win[code]
+        # 2. 容量管控：达到上限时直接原地接管最旧可回收槽位，零窗口创建/销毁、零重排闪烁
+        max_slots = self._get_effective_max_alerts()
+        if len(self.active_alerts) >= max_slots:
+            self.active_alerts = [w for w in self.active_alerts if w and w.winfo_exists()]
+        if len(self.active_alerts) >= max_slots:
+            victim = self._find_recyclable_alert_window()
+            if victim is None:
+                return False
+            old_code = getattr(victim, 'stock_code', None)
+            if old_code:
+                self.code_to_alert_win.pop(old_code, None)
+            self._cancel_alert_timers(victim)
+            self.code_to_alert_win[code] = victim
+            self._bind_alert_window_content(victim, code, name, msg, is_new=True)
+            try:
+                self.active_alerts.remove(victim)
+                self.active_alerts.append(victim)
+            except ValueError:
+                self.active_alerts.append(victim)
+            if not getattr(victim, '_alert_mapped', True):
+                victim.deiconify()
+                victim._alert_mapped = True
+            self._schedule_alert_auto_close(victim)
+            return True
 
-        # ===== [MODIFIED] 1. 总报警窗口数量限制与回收策略 =====
-        if len(self.active_alerts) >= MAX_TOTAL_ALERTS:
-            # 尝试清理已销毁的窗口
-            self.active_alerts = [w for w in self.active_alerts if w.winfo_exists()]
-
-            if len(self.active_alerts) >= MAX_TOTAL_ALERTS:
-                if self._recycle_alert_window(code):
-                    logger.debug(f"回收窗口: {code} 窗口已达上限 {MAX_TOTAL_ALERTS}...")
-                    # 成功回收了一个窗口，为新信号腾出了空间
-                else:
-                    return
-
-        # ===== [MODIFIED] 2. 队列长度限制 + 智能丢弃策略 =====
-        # 只有队列满时才根据信号质量过滤
-        if len(self._alert_queue) >= MAX_ALERT_POPUP_QUEUE:
-            # 检查当前信号是否为高质量
-            is_high_quality = any(kw in msg for kw in HIGH_PRIORITY_KEYWORDS)
-
-            if is_high_quality:
-                # 高质量信号：优先丢弃队列中的低质量信号
-                dropped = False
-                for i in range(len(self._alert_queue) - 1, -1, -1):  # 从后往前找
-                    item_msg = self._alert_queue[i][2]
-                    if not any(kw in item_msg for kw in HIGH_PRIORITY_KEYWORDS):
-                        dropped_item = self._alert_queue.pop(i)
-                        logger.info(f"队列满，丢弃低质量请求: {dropped_item[0]} {dropped_item[2][:30]}")
-                        dropped = True
-                        break
-
-                # 如果全是高质量，丢弃最旧的（FIFO）
-                if not dropped:
-                    oldest = self._alert_queue.pop(0)
-                    logger.warning(f"队列满且全高质量，丢弃最旧请求: {oldest[0]} {oldest[2][:30]}")
-            else:
-                # 低质量信号：队列满时直接丢弃 (注意：这里如果丢弃，会导致 Voice 找不到窗)
-                # ⭐ [FIX] 如果启用了语音，即使低质量也入队，确保联动同步
-                if hasattr(self, 'live_strategy') and getattr(self.live_strategy, 'voice_enabled', True):
-                    logger.debug(f"队列满，但由于语音启用，保留低质量信号以供同步: {code}")
-                else:
-                    logger.debug(f"队列满，丢弃低质量信号: {code} {msg[:30]}")
-                    return
-
-        # ===== [OPTIMIZED] 同股去重优化：累加消息而非直接覆盖 =====
-        for item in self._alert_queue:
-            if item[0] == code:
-                # [FIX] 如果消息不重复，则累加显示，确保不丢失历史过程 (如：突破后触发了买入)
-                if msg not in item[2]:
-                    item[2] = f"{item[2]}\n{msg}"
-                logger.debug(f"队列中已有同股请求，累加消息内容: {code}")
-                return
-
-        item = [code, name, msg]
-        # ⭐ [ENHANCEMENT] 优先级插队逻辑：真趋势信号 (🚀, SBC 等) 优先弹出，不等待杂音队列
-        is_priority = any(kw in msg for kw in HIGH_PRIORITY_KEYWORDS)
-        if is_priority:
-            self._alert_queue.insert(0, item)
-            # ⭐ [FIX] 报警溯源增强：将多行消息拆分记录，确保每行都有行号标识
-            msg_lines = msg.split('\n')
-            signal_kind = self._alert_signal_style(msg)[0]
-            signal_label = {'sell': '走弱/卖出', 'watch': '谨慎/观望', 'buy': '上涨/买入', 'info': '信息'}[signal_kind]
-            logger.debug(f"[ALERT-QUEUE] {signal_label}: {code} {msg_lines[0]} (队列:{len(self._alert_queue)})")
-            for line in msg_lines[1:]:
-                if line.strip():
-                    logger.debug(f"   ∟ {code} 详情: {line.strip()}")
-        else:
-            self._alert_queue.append(item)
-            # ⭐ [FIX] 日志溯源增强：分行摘要，防止长文本换行导致元数据丢失
-            msg_snip = msg.split('\n')[0][:50]
-            logger.debug(f"弹窗请求加入队列: {code} {msg_snip}... 队列长度: {len(self._alert_queue)}")
-
-        # 启动队列处理（如果未运行）
-        if not self._alert_queue_processing:
-            self._process_alert_queue()
+        # 3. 创建或从对象池复用闲置窗口
+        self._create_single_alert_popup(code, name, msg, defer_layout=defer_layout)
+        return True
 
     def _process_alert_queue(self):
-        """处理弹窗队列，逐个创建窗口（层叠效果 + 可操作）"""
+        """兼容保留的队列处理器（新链路已由 _drain_voice_alert_popups 直接批量消费）。"""
         if not hasattr(self, '_alert_queue') or not self._alert_queue:
             self._alert_queue_processing = False
             return
-        
         self._alert_queue_processing = True
-        
         try:
-            # 取出一个请求
-            item = self._alert_queue.pop(0)
-            code, name, msg = item
-            
-            # 创建这个弹窗
-            self._create_single_alert_popup(code, name, msg)
-            
-            # logger.debug(f"已处理一个弹窗，剩余队列: {len(self._alert_queue)}")
-            
+            batch = self._alert_queue[:6]
+            del self._alert_queue[:6]
+            changed = False
+            for code, name, msg in batch:
+                if self._show_alert_popup_fast(code, name, msg, defer_layout=True):
+                    changed = True
+            if changed:
+                self._update_alert_positions()
+                self._schedule_after(30, self._update_voice_active_codes, key="alert_voice_active_sync")
         except Exception as e:
             logger.error(f"处理弹窗队列异常: {e}")
         finally:
-            # [OPTIMIZED] 将处理间隔从 100ms 缩短至 50ms，提升大规模爆发时的弹出响应速度
             if self._alert_queue:
-                self._schedule_after(50, self._process_alert_queue)
+                self._schedule_after(60, self._process_alert_queue, key="process_alert_queue")
             else:
                 self._alert_queue_processing = False
- 
+
     def _recycle_alert_window(self, new_code):
-        """[HELPER] 尝试回收一个旧窗口为新代码腾出空间。返回 True 如果成功或无需回收。"""
-        if len(self.active_alerts) < MAX_TOTAL_ALERTS:
+        """[HELPER] 尝试回收一个旧窗口为新代码腾出空间。"""
+        max_slots = self._get_effective_max_alerts()
+        if len(self.active_alerts) < max_slots:
             return True
-            
-        # 尝试清理已销毁的窗口
-        self.active_alerts = [w for w in self.active_alerts if w.winfo_exists()]
-        if len(self.active_alerts) < MAX_TOTAL_ALERTS:
+        self.active_alerts = [w for w in self.active_alerts if w and w.winfo_exists()]
+        if len(self.active_alerts) < max_slots:
             return True
-            
-        # logger.warning(f"总报警窗口已达上限 {MAX_TOTAL_ALERTS}，启用窗口回收逻辑...")
-        victim = None
-        for w in self.active_alerts:
-            try:
-                if (w.winfo_exists() and not getattr(w, 'is_flashing', False)
-                        and self._normalize_alert_code(w.stock_code) != getattr(self, '_voice_visual_code', None)):
-                    victim = w
-                    break
-            except: continue
-        
+        victim = self._find_recyclable_alert_window()
         if victim:
-            logger.debug(f"回收旧窗口 {victim.stock_code} 以便为新信号 {new_code} 腾出空间")
-            self._close_alert(victim)
+            self._close_alert(victim, defer_layout=True)
             return True
-        else:
-            logger.warning(f"无法找到可回收窗口，丢弃/跳过信号: {new_code}")
-            return False
+        return False
 
     def _get_alert_manager(self):
         """获取语音/报警管理器实例，集成自 live_strategy，并增加可视化联动"""
@@ -15617,13 +15754,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             am = getattr(self.live_strategy, '_voice', None)
         
         if am and not getattr(am, '_linked_to_viz', False):
-             # 🚀 [FIXED] 恢复并聚合所有播报联动逻辑：视觉提示(震动/闪烁) + 外部可视化联动
-             # 避免直接覆盖造成的逻辑丢失
              def wrapped_on_start(code):
                  self.on_voice_speak_start(code)
 
              am.on_speak_start = wrapped_on_start
-             am.on_speak_end = self.on_voice_speak_end # 恢复：播报结束后的状态恢复 (恢复标题等)
+             am.on_speak_end = self.on_voice_speak_end
              am._linked_to_viz = True
              logger.info("[Linkage] AlertManager callbacks aggregated (Visual Effects ONLY, IPC Linkage Disabled).")
         return am
@@ -15635,7 +15770,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self.link_to_visualizer(code, timestamp)
 
     def _async_update_alert_details(self, code, win):
-        """[NEW/RESTORE] 后台异步获取板块详情并更新 UI，实现秒出体验"""
+        """[NEW/RESTORE] 后台异步获取板块详情并更新 UI"""
         if not win or not win.winfo_exists():
             return
 
@@ -15648,27 +15783,18 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         if pd.notna(c_val) and c_val:
                             cat_info = str(c_val)
 
-                # 判定窗口是否依然存活，通过绑定的 after 安全更新 UI
                 self._schedule_after(0, _update_ui, cat_info, bind_widget=win)
             except Exception as e:
                 logger.debug(f"Async detail fetch error for {code}: {e}")
 
         def _update_ui(info):
-            if not win.winfo_exists(): return
+            if not win.winfo_exists() or getattr(win, 'stock_code', None) != code:
+                return
             try:
-                if hasattr(win, 'text_box'):
-                    win.text_box.config(state="normal")
-                    win.text_box.delete("1.0", "end")
-                    win.text_box.insert("1.0", info)
-                    win.text_box.config(state="disabled")
-                
-                # 更新标识符
-                if hasattr(win, 'is_high_priority') and win.is_high_priority:
-                     win.configure(highlightbackground=getattr(win, '_alert_title_bg', '#FFD700'), highlightthickness=2)
+                self._set_alert_detail_text(win, info)
             except Exception:
                 pass
 
-        # 优先使用内部线程池投递，杜绝频繁创建新线程引发资源抖动
         if hasattr(self, 'executor') and self.executor:
             try:
                 self.executor.submit(_fetch_task)
@@ -15677,136 +15803,134 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         else:
             threading.Thread(target=_fetch_task, daemon=True).start()
     
-    def _create_single_alert_popup(self, code, name, msg):
-        """实际创建单个弹窗（从队列调用）"""
+    def _create_single_alert_popup(self, code, name, msg, defer_layout=False):
+        """实际创建或从对象池复用单个弹窗。"""
         try:
-            # 再次检查是否已有弹窗（可能在队列等待期间已创建）
             existing_win = self.code_to_alert_win.get(code)
             if existing_win:
                 try:
                     if existing_win.winfo_exists():
-                        # ⭐ [FIX] 更新标题和消息
-                        existing_win._original_title = f"🔔 触发报警 - {name} ({code})"
-                        existing_win.title(existing_win._original_title)
-                        if hasattr(existing_win, '_alert_title_label'):
-                            existing_win._alert_title_text = f"🔔 {name} ({code})"
-                            prefix = "▶ 正在播报 " if getattr(existing_win, 'is_flashing', False) else ""
-                            existing_win._alert_title_label.configure(text=prefix + existing_win._alert_title_text)
-                        if hasattr(existing_win, 'msg_label'):
-                            existing_win.msg_label.config(text=f"⚠️{code} {msg}")
-                        self._apply_alert_signal_style(existing_win, msg)
-                        
-                        # ⭐ [FIX] 重新计算优先级并重启提示
-                        is_high = any(kw in msg for kw in HIGH_PRIORITY_KEYWORDS)
-                        existing_win.is_high_priority = is_high
-                        if hasattr(existing_win, 'start_priority_flashing'):
-                            existing_win.start_priority_flashing(msg) # 传入新消息
-                        
-                        self._raise_alert_window(existing_win)
-                        # existing_win.update()
-                        # [FIXED] 不在复用时震动，仅在 Voice 回调中震动
-                        logger.debug(f"复用已有弹窗并购同步提醒: {code}")
+                        self._bind_alert_window_content(existing_win, code, name, msg, is_new=False)
                         return
-                except:
+                except Exception:
                     pass
-                if code in self.code_to_alert_win:
-                    del self.code_to_alert_win[code]
-            
-            # ===== 直接创建完整弹窗并预计算位置 (防止闪烁) =====
-            win = tk.Toplevel(self)
-            self.code_to_alert_win[code] = win # ⭐ [CRITICAL] 提前注册，确保震动联动能搜到
-            win.stock_code = code # [NEW] 补全核心属性识别
-            win.stock_name = name # [NEW] 补全核心属性识别
-            win.overrideredirect(True)
-            win.attributes("-topmost", False)
-            win.bind("<Button-1>", lambda event: self._raise_alert_window(win), add="+")
-            self._raise_alert_window(win)
-            
-            # ⭐ [FIX] 预计算初始诞生位置，确保窗口从出现起就位于正确的排序坑位，解决"不停排序"的视觉抖动
-            cur_idx = len([w for w in getattr(self, 'active_alerts', []) if w.winfo_exists()])
-            alert_w, alert_h = 400, 180
-            m_gap = 10
+                self.code_to_alert_win.pop(code, None)
+
+            # 尝试从对象池弹出可复用的闲置 Toplevel
+            reused_win = None
+            pool = getattr(self, '_alert_win_pool', None)
+            while pool:
+                candidate = pool.pop()
+                try:
+                    if candidate and candidate.winfo_exists():
+                        reused_win = candidate
+                        break
+                except Exception:
+                    continue
+
+            alert_w, alert_h, m_gap = 400, 180, 10
+            cur_idx = len([w for w in getattr(self, 'active_alerts', []) if w and w.winfo_exists()])
             sc_w = self.winfo_screenwidth()
             sc_h = self.winfo_screenheight()
             m_cols = max(1, (sc_w - m_gap) // (alert_w + m_gap))
-            
             c_col = cur_idx % m_cols
             c_row = cur_idx // m_cols
             init_x = sc_w - (c_col + 1) * (alert_w + m_gap)
-            init_y = sc_h - 100 - (c_row + 1) * (alert_h + m_gap) # 100 为任务栏避让高度
-            
-            win.geometry(f"{alert_w}x{alert_h}+{init_x}+{init_y}")
-            # 初始化震动锚点，确保即使由于重试机制立即震动，也不会跑偏
+            init_y = sc_h - 100 - (c_row + 1) * (alert_h + m_gap)
+            target_geom = f"{alert_w}x{alert_h}+{init_x}+{init_y}"
+
+            if reused_win is not None:
+                win = reused_win
+                self.code_to_alert_win[code] = win
+                win.is_shaking = False
+                win.is_flashing = False
+                win._is_already_shaking = False
+                win._is_enlarged = False
+                if getattr(win, '_alert_layout_geometry', None) != target_geom:
+                    win.geometry(target_geom)
+                    win._alert_layout_geometry = target_geom
+                win._shake_orig_x, win._shake_orig_y = init_x, init_y
+                win._shake_orig_wh = f"{alert_w}x{alert_h}"
+                self._bind_alert_window_content(win, code, name, msg, is_new=True)
+                if not getattr(win, '_alert_mapped', False):
+                    win.deiconify()
+                    win._alert_mapped = True
+                win.lift()
+                self.active_alerts.append(win)
+                if not defer_layout:
+                    self._update_alert_positions()
+                    self._schedule_after(30, self._update_voice_active_codes, key="alert_voice_active_sync")
+                self._schedule_alert_auto_close(win)
+                return
+
+            # 池空：构建完整弹窗模板（所有回调动态读取 win.stock_code / win.stock_name 以支持后续复用）
+            win = tk.Toplevel(self)
+            self.code_to_alert_win[code] = win
+            win.stock_code = code
+            win.stock_name = name
+            win.overrideredirect(True)
+            win.attributes("-topmost", False)
+            win._alert_mapped = True
+            win.bind("<Button-1>", lambda event, w=win: self._raise_alert_window(w), add="+")
+            win.lift()
+
+            win.geometry(target_geom)
+            win._alert_layout_geometry = target_geom
             win._shake_orig_x, win._shake_orig_y = init_x, init_y
             win._shake_orig_wh = f"{alert_w}x{alert_h}"
-            # ⭐ [ENHANCEMENT] 卖出类信号使用绿色风格
+
             kind, bg_color, title_bg, msg_fg, flash_color = self._alert_signal_style(msg)
-            is_sell_signal = kind == 'sell'
-            win.is_sell_signal = is_sell_signal
+            win.is_sell_signal = (kind == 'sell')
             win._alert_signal_kind = kind
             win._alert_flash_color = flash_color
-            is_high = any(kw in msg for kw in HIGH_PRIORITY_KEYWORDS)
-            border_color = title_bg
-
-            win.configure(bg=bg_color)
-            win.is_high_priority = is_high
+            win._original_bg = bg_color
+            win.is_high_priority = any(kw in msg for kw in HIGH_PRIORITY_KEYWORDS)
             win._alert_title_bg = title_bg
-            
-            # ===== [MODIFIED] 视觉特效逻辑：变色提示优先级，震动同步语音 =====
-            def start_priority_flashing(current_msg=None, w=win):
-                """静态优先级边框；仅当前播报窗口运行闪烁定时器。"""
-                if w.winfo_exists():
-                    w.configure(highlightbackground=w._alert_title_bg,
-                                highlightthickness=2 if w.is_high_priority else 1)
+            win._last_style_key = (kind, bg_color, title_bg, msg_fg)
+            win.configure(bg=bg_color)
 
-            # 将方法挂载到窗口对象上以便复用
+            def start_priority_flashing(current_msg=None, w=win):
+                """静态优先级边框，零定时器重绘。"""
+                if w.winfo_exists():
+                    is_flashing = bool(getattr(w, 'is_flashing', False))
+                    border_c = "#FFD600" if is_flashing else getattr(w, '_alert_title_bg', '#1565C0')
+                    thick = 3 if is_flashing else (2 if getattr(w, 'is_high_priority', False) else 1)
+                    if (getattr(w, '_last_border_cfg', None) != (border_c, thick)):
+                        w._last_border_cfg = (border_c, thick)
+                        w.configure(highlightbackground=border_c, highlightthickness=thick)
+
             win.start_priority_flashing = start_priority_flashing
 
             def start_visual_effects(w=win):
-                """仅当前播报窗口闪烁，保持窗口位置不变。"""
-                if not w.winfo_exists(): return
-                w.lift()
-                # [FIX] 防止重复重叠启动震动
-                if getattr(w, '_is_already_shaking', False):
+                """轻量静态播报高亮：无 500ms 整窗闪烁定时器、无窗口位置震动、无网格跳动。"""
+                if not w.winfo_exists():
+                    return
+                if getattr(w, 'is_flashing', False):
                     return
                 close_timer = getattr(w, '_speech_close_timer', None)
                 if close_timer:
-                    self.after_cancel(close_timer)
-                    w._speech_close_timer = None
-                w.is_shaking = True
-                w._is_already_shaking = True
-                w.is_flashing = True
-                
-                # 播报时的视觉反馈：震动 + 亮红背景
-                # 不移动窗口：避免频繁 geometry 调用和提示位置漂移。
-                
-                if not hasattr(w, '_original_bg'):
-                    w._original_bg = w.cget('bg')
-                
-                def flash_speech(count=0):
-                    if (not w.winfo_exists() or not getattr(w, 'is_flashing', False)
-                            or getattr(self, '_voice_visual_code', None) != self._normalize_alert_code(w.stock_code)):
-                        return
-                    if not w.winfo_ismapped():
-                        w._speech_flash_timer = w.after(500, lambda: flash_speech(count))
-                        return
-                    # [MODIFIED] 卖出信号使用绿色闪烁，买入/普通信号使用红色闪烁
-                    flash_c = w._alert_flash_color
-                    bg = flash_c if count % 2 == 0 else w._original_bg
                     try:
-                        w.configure(bg=bg)
-                        if hasattr(w, '_alert_title_label'):
-                            w._alert_title_bar.configure(bg=bg)
-                            w._alert_title_label.configure(bg=bg, fg="black", text=f"▶ 正在播报 {w._alert_title_text}")
-                    except Exception as e:
-                        logger.error(f"Error in task: {e}")
-                    w._speech_flash_timer = w.after(500, lambda: flash_speech(count+1))
-                
-                flash_speech()
-            
+                        self.after_cancel(close_timer)
+                    except Exception:
+                        pass
+                    w._speech_close_timer = None
+                w.is_shaking = False
+                w._is_already_shaking = False
+                w.is_flashing = True
+                try:
+                    w._last_border_cfg = ("#FFD600", 3)
+                    w.configure(highlightbackground="#FFD600", highlightthickness=3)
+                    if hasattr(w, '_alert_title_label'):
+                        rendered = f"▶ 正在播报 {w._alert_title_text}"
+                        w._last_rendered_title = rendered
+                        w._alert_title_label.configure(fg="#FFF59D", text=rendered)
+                except Exception as e:
+                    logger.debug(f"start_visual_effects error: {e}")
+
             def stop_visual_effects(w=win):
-                """语音播报结束：停止震动，恢复背景"""
-                if not w.winfo_exists(): return
+                """语音播报结束：一次性恢复静态边框与标题，挂载自动关闭计时器。"""
+                if not w.winfo_exists():
+                    return
                 w.is_shaking = False
                 w._is_already_shaking = False
                 w.is_flashing = False
@@ -15817,228 +15941,210 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     except tk.TclError:
                         pass
                     w._speech_flash_timer = None
-                if hasattr(w, '_original_bg'):
+                try:
+                    w.start_priority_flashing(w=w)
+                    if hasattr(w, '_alert_title_label'):
+                        w._last_rendered_title = w._alert_title_text
+                        w._alert_title_label.configure(
+                            bg=w._alert_title_bg, fg="white", text=w._alert_title_text
+                        )
+                except Exception as e:
+                    logger.debug(f"stop_visual_effects error: {e}")
+
+                safety_timer = getattr(w, 'safety_close_timer', None)
+                if safety_timer:
                     try:
-                        w.configure(bg=w._original_bg)
-                        if hasattr(w, '_alert_title_label'):
-                            w._alert_title_bar.configure(bg=w._alert_title_bg)
-                            w._alert_title_label.configure(bg=w._alert_title_bg, fg="white", text=w._alert_title_text)
-                    except Exception as e:
-                        logger.error(f"Error in task: {e}")
-                
-                # 自动关闭计时器
-                if hasattr(w, 'safety_close_timer'):
-                    try: self.after_cancel(w.safety_close_timer)
-                    except Exception as e:
-                        logger.error(f"Error in task: {e}")
-                
+                        self.after_cancel(safety_timer)
+                    except Exception:
+                        pass
+                    w.safety_close_timer = None
+
                 if not getattr(w, '_is_enlarged', False):
                     delay = max(30, int(alert_cooldown / 2)) * 1000
                     old_close_timer = getattr(w, '_speech_close_timer', None)
                     if old_close_timer:
-                        self.after_cancel(old_close_timer)
-                    w._speech_close_timer = self._schedule_after(delay, lambda: self._close_alert(w), bind_widget=w)
+                        try:
+                            self.after_cancel(old_close_timer)
+                        except Exception:
+                            pass
+                    w._speech_close_timer = self._schedule_after(
+                        delay, lambda _w=w: self._close_alert(_w),
+                        key=f"alert_auto_close_{id(w)}", bind_widget=w
+                    )
 
             win.start_visual_effects = start_visual_effects
             win.stop_visual_effects = stop_visual_effects
             win.is_shaking = False
             win.is_flashing = False
-            
-            # 立即启动优先级颜色提示（如果需要）
-            # self._schedule_after(50, lambda: (start_priority_flashing(w=win), win.update() if win.winfo_exists() else None))
+            win._is_already_shaking = False
+
             start_priority_flashing(w=win)
 
-            # 布局管理
-            self.active_alerts.append(win)
-            self._update_alert_positions()
-            # self.code_to_alert_win[code] = win # 已移至上方
-            self._schedule_after(10, self._update_voice_active_codes)
-            
-            # 自动关闭逻辑判断 (是否有语音)
-            has_voice = False
-            try:
-                if hasattr(self, 'live_strategy') and self.live_strategy:
-                    if getattr(self.live_strategy, 'voice_enabled', True):
-                        mgr = self._get_alert_manager()
-                        if mgr and mgr.voice_enabled:
-                            has_voice = True
-            except:
-                pass
-            
-            if not has_voice:
-                delay = max(60, int(alert_cooldown / 2)) * 1000
-                self._schedule_after(delay, lambda: self._close_alert(win), bind_widget=win)
-            else:
-                win.safety_close_timer = self._schedule_after(180000, lambda: self._close_alert(win), bind_widget=win)
-
-            # UI 面板构造
             win._orig_width, win._orig_height = 400, 180
             win._is_enlarged = False
-            
-            def toggle_size(event=None):
+
+            def toggle_size(event=None, w=win):
                 """双击切换窗口大小：放大2倍 / 缩小回原大小"""
-                if not win.winfo_exists():
+                if not w.winfo_exists():
                     return
                 current_time = time.time()
-                if current_time - getattr(win, 'last_toggle_time', 0) < 0.8:  # 800ms 冷却时间
+                if current_time - getattr(w, 'last_toggle_time', 0) < 0.8:
                     return "break"
-                win.last_toggle_time = current_time
-                
-                if win._is_enlarged:
-                    new_w, new_h = win._orig_width, win._orig_height
-                    win._is_enlarged = False
-                    # 缩小后恢复自动关闭计时
-                    if not has_voice:
-                        self._schedule_after(max(60, int(alert_cooldown / 2)) * 1000, lambda: self._close_alert(win))
-                    else:
-                        win.safety_close_timer = self._schedule_after(180000, lambda: self._close_alert(win))
+                w.last_toggle_time = current_time
+
+                if w._is_enlarged:
+                    new_w, new_h = w._orig_width, w._orig_height
+                    w._is_enlarged = False
+                    self._schedule_alert_auto_close(w)
                 else:
-                    new_w, new_h = win._orig_width * 2, win._orig_height * 2
-                    win._is_enlarged = True
-                    win.is_shaking = False
-                    if hasattr(win, 'safety_close_timer'):
-                        try: self.after_cancel(win.safety_close_timer)
-                        except: pass
-                
+                    new_w, new_h = w._orig_width * 2, w._orig_height * 2
+                    w._is_enlarged = True
+                    w.is_shaking = False
+                    self._cancel_alert_timers(w)
+
                 try:
-                    curr_x, curr_y = win.winfo_x(), win.winfo_y()
-                    curr_w, curr_h = win.winfo_width(), win.winfo_height()
-                    new_x = max(0, min(curr_x + (curr_w - new_w) // 2, win.winfo_screenwidth() - new_w))
-                    new_y = max(0, min(curr_y + (curr_h - new_h) // 2, win.winfo_screenheight() - new_h - 50))
-                    win.geometry(f"{new_w}x{new_h}+{new_x}+{new_y}")
+                    curr_x, curr_y = w.winfo_x(), w.winfo_y()
+                    curr_w, curr_h = w.winfo_width(), w.winfo_height()
+                    new_x = max(0, min(curr_x + (curr_w - new_w) // 2, w.winfo_screenwidth() - new_w))
+                    new_y = max(0, min(curr_y + (curr_h - new_h) // 2, w.winfo_screenheight() - new_h - 50))
+                    geom = f"{new_w}x{new_h}+{new_x}+{new_y}"
+                    w.geometry(geom)
+                    w._alert_layout_geometry = geom
                 except Exception as e:
                     logger.debug(f"Toggle size error: {e}")
-                    win.geometry(f"{new_w}x{new_h}")
+                    w.geometry(f"{new_w}x{new_h}")
                 return "break"
-            
+
             win.toggle_size = toggle_size
 
-            # 标题栏 [COLOR_MODIFIED]
+            # 标题栏
             title_bar = tk.Frame(win, bg=title_bg, height=32, cursor="hand2")
             title_bar.pack(fill="x", side="top")
             title_bar.pack_propagate(False)
-            
-            def stop_shake(event=None):
-                win.is_shaking = False
-            
-            # Removed unrelated voice monitor management UI accidentally embedded here.
-            title_label = tk.Label(title_bar, text=f"🔔 {name} ({code})", bg=title_bg, fg="white", font=("Microsoft YaHei", 10, "bold"), anchor="w", padx=8)
+
+            def stop_shake(event=None, w=win):
+                w.is_shaking = False
+
+            title_label = tk.Label(
+                title_bar, text=f"🔔 {name} ({code})", bg=title_bg, fg="white",
+                font=("Microsoft YaHei", 10, "bold"), anchor="w", padx=8
+            )
             title_label.pack(side="left", fill="x", expand=True)
             win._alert_title_bar = title_bar
             win._alert_title_label = title_label
-            win._alert_title_bg = title_bg
             win._alert_title_text = f"🔔 {name} ({code})"
+            win._last_rendered_title = win._alert_title_text
+            win._original_title = f"🔔 触发报警 - {name} ({code})"
+            win.title(win._original_title)
 
             title_label.bind("<Double-Button-1>", toggle_size)
             title_bar.bind("<Enter>", stop_shake)
             title_label.bind("<Enter>", stop_shake)
 
-            # 整合单击和拖拽开始逻辑
-            def on_click_start(event):
-                self._raise_alert_window(win)
-                win.x, win.y = event.x, event.y
+            def on_click_start(event, w=win):
+                self._raise_alert_window(w)
+                w.x, w.y = event.x, event.y
                 return "break"
-            
-            def do_move(event):
-                if hasattr(win, 'x'):
-                    x, y = win.winfo_x() + event.x - win.x, win.winfo_y() + event.y - win.y
-                    win.geometry(f"+{x}+{y}")
+
+            def do_move(event, w=win):
+                if hasattr(w, 'x'):
+                    x, y = w.winfo_x() + event.x - w.x, w.winfo_y() + event.y - w.y
+                    w.geometry(f"+{x}+{y}")
                 return "break"
-            
+
             title_bar.bind("<Button-1>", on_click_start)
             title_label.bind("<Button-1>", on_click_start)
             title_bar.bind("<B1-Motion>", do_move)
             title_label.bind("<B1-Motion>", do_move)
-            
-            # 关闭按钮 [COLOR_MODIFIED]
+
             close_btn = tk.Label(title_bar, text="✖", bg=title_bg, fg="white", font=("Arial", 12, "bold"), cursor="hand2", padx=8)
             close_btn.pack(side="right")
             win._alert_close_btn = close_btn
-            close_btn.bind("<Button-1>", lambda e: self._close_alert(win, is_manual=True))
-            close_btn.bind("<Enter>", lambda e: close_btn.configure(bg=win._alert_title_bg))
-            close_btn.bind("<Leave>", lambda e: close_btn.configure(bg=win._alert_title_bg))
+            close_btn.bind("<Button-1>", lambda e, w=win: self._close_alert(w, is_manual=True))
+            close_btn.bind("<Enter>", lambda e, btn=close_btn, w=win: btn.configure(bg=w._alert_title_bg))
+            close_btn.bind("<Leave>", lambda e, btn=close_btn, w=win: btn.configure(bg=w._alert_title_bg))
 
-            # 内容框架
             frame = tk.Frame(win, bg="#fff", padx=8, pady=5)
             frame.pack(fill="both", expand=True)
-            
-            # 按钮区
-            def delete_monitor():
+
+            def delete_monitor(w=win):
+                cur_code = getattr(w, 'stock_code', None)
+                cur_name = getattr(w, 'stock_name', '')
+                if not cur_code:
+                    return
                 if hasattr(self, 'live_strategy'):
                     try:
-                        # --- [MODIFIED] 联动黑名单：删除即视为当日忽略 ---
                         if hasattr(self.live_strategy, 'add_to_blacklist'):
-                            self.live_strategy.add_to_blacklist(code, name=name, reason="手动删除弹窗报警")
+                            self.live_strategy.add_to_blacklist(cur_code, name=cur_name, reason="手动删除弹窗报警")
                         else:
-                            self.live_strategy.remove_monitor(code)
+                            self.live_strategy.remove_monitor(cur_code)
 
-                        logger.info(f"Deleted alarm rule for {code} and added to blacklist")
+                        logger.info(f"Deleted alarm rule for {cur_code} and added to blacklist")
                         mgr = self._get_alert_manager()
-                        if mgr: mgr.stop_current_speech(key=code)
-                        btn_del.config(text="🗑️已忽略", state="disabled")
-                        win._is_deleted = True 
-                        win.after(1000, lambda: self._close_alert(win, is_manual=True))
+                        if mgr:
+                            mgr.stop_current_speech(key=cur_code)
+                        w._btn_del.config(text="🗑️已忽略", state="disabled")
+                        w._del_btn_dirty = True
+                        w._is_deleted = True
+                        w._del_close_timer = w.after(1000, lambda _w=w: self._close_alert(_w, is_manual=True))
                     except Exception as e:
                         logger.error(f"Remove monitor error: {e}")
-            
-            def send_to_tdx():
+
+            def send_to_tdx(w=win):
+                cur_code = getattr(w, 'stock_code', None)
+                if not cur_code:
+                    return
                 if hasattr(self, 'sender'):
                     try:
-                        self.sender.send(code)
-                        btn_send.config(text="✅ 已发送", bg="#ccff90")
+                        self.sender.send(cur_code)
+                        w._btn_send.config(text="✅ 已发送", bg="#ccff90")
+                        w._send_btn_dirty = True
                         if getattr(self, 'vis_var', None) and self.vis_var.get():
-                            self.open_visualizer(code)
+                            self.open_visualizer(cur_code)
                     except Exception as e:
                         logger.error(f"Send stock error: {e}")
-            
+
             btn_frame = tk.Frame(frame, bg="#fff")
             btn_frame.pack(side="bottom", fill="x", pady=5)
-            
+
             btn_send = tk.Button(btn_frame, text="🚀发送", command=send_to_tdx, bg="#e0f7fa", font=("Arial", 10, "bold"), cursor="hand2")
             btn_send.pack(side="left", fill="x", expand=True, padx=5)
-            
+            win._btn_send = btn_send
+            win._send_btn_dirty = False
+
             btn_del = tk.Button(btn_frame, text="Del", command=delete_monitor, bg="#ffcdd2", cursor="hand2", font=("Arial", 8), width=3)
             btn_del.pack(side="left", padx=2)
-            
-            tk.Button(btn_frame, text="关闭", command=lambda: self._close_alert(win, is_manual=True), bg="#eee", width=8, pady=2).pack(side="right", padx=5)
-            
-            # 消息标签 [COLOR_MODIFIED]
+            win._btn_del = btn_del
+            win._del_btn_dirty = False
+
+            tk.Button(btn_frame, text="关闭", command=lambda w=win: self._close_alert(w, is_manual=True), bg="#eee", width=8, pady=2).pack(side="right", padx=5)
+
             msg_label = tk.Label(frame, text=f"⚠️ {msg}", font=("Microsoft YaHei", 11, "bold"), fg=msg_fg, bg="#fff", wraplength=380, anchor="w", justify="left")
             msg_label.pack(fill="x", pady=2)
             win.msg_label = msg_label
-            
-            # 优先从内存快速提取板块详情，避免盲目起线程与竞争锁
-            initial_info = None
-            if hasattr(self, 'df_all') and self.df_all is not None and code in self.df_all.index:
-                try:
-                    c_val = self.df_all.at[code, 'category']
-                    if pd.notna(c_val) and c_val:
-                        initial_info = str(c_val)
-                except Exception:
-                    pass
+            win._last_msg_text = f"⚠️ {msg}"
 
             text_box = tk.Text(frame, height=4, font=("Arial", 10), bg="#f5f5f5", relief="flat")
             text_box.pack(fill="both", expand=True, pady=5)
             text_box._is_alert_detail = True
-            if initial_info:
-                text_box.insert("1.0", initial_info)
-            else:
-                text_box.insert("1.0", "⌛ 加载详情中...")
-                # 仅在内存无详情时才启动异步加载
-                self._async_update_alert_details(code, win)
             text_box.config(state="disabled")
-            win.text_box = text_box # 挂载供异步更新
+            win.text_box = text_box
 
-            # 🪟 [NEW] 报警窗口全组件绑定 Q 键统一最前显示 (跟概念前10一致，不用置顶，不用重排)
+            self._bind_alert_window_content(win, code, name, msg, is_new=False)
+
             for widget in (win, frame, title_bar, title_label, btn_frame, text_box):
                 try:
                     widget.bind("<Key-q>", self.bring_all_alerts_to_front)
                     widget.bind("<Key-Q>", self.bring_all_alerts_to_front)
                 except Exception:
                     pass
-            
-            # [REMOVED] 不在创建时震动，仅在 Voice 回调中震动
-            
+
+            self.active_alerts.append(win)
+            if not defer_layout:
+                self._update_alert_positions()
+                self._schedule_after(30, self._update_voice_active_codes, key="alert_voice_active_sync")
+            self._schedule_alert_auto_close(win)
+
         except Exception as e:
             logger.error(f"Show alert popup error: {e}")
 

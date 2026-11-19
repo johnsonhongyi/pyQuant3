@@ -6066,9 +6066,8 @@ class StockLiveStrategy:
                 price_str = f"{price:.2f}元" if price > 0 else ""
                 speak_text = f"注意{action}，{leading_tag}{name} {code} {price_str} ，{concise_msg}"
                 try:
-                    # [ASYNC VOICE] Already non-blocking in AlertManager, but we use a short delay
-                    # to let the UI popup appear first for visual confirmation
-                    time.sleep(0.1)
+                    # [ASYNC VOICE] Already non-blocking in AlertManager (internal 200ms batching),
+                    # no blocking sleep needed on strategy worker thread.
                     self._voice.announce(speak_text, code=code)
                 except Exception as e:
                     logger.debug(f"Async announce error: {e}")
