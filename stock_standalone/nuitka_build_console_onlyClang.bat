@@ -382,6 +382,7 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-data-file=datacsv\minute_kline_viewer_history.json=datacsv\minute_kline_viewer_history.json ^
     --include-data-file=JSONData\stock_codes.conf=JSONData\stock_codes.conf ^
     --include-data-file=JSONData\count.ini=JSONData\count.ini ^
+    --include-data-file=stock-strategy\chat_evidence.ini=stock-strategy\chat_evidence.ini ^
     --include-data-file=JohnsonUtil\wencai\同花顺板块行业.xlsx=JohnsonUtil\wencai\同花顺板块行业.xlsx ^
     --include-package=sqlite3 ^
     --include-module=_sqlite3 ^

@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import threading
+import time
 import weakref
 
 from ats.fusion.shadow_io import ram_directory
@@ -62,10 +63,17 @@ def open_writer(directory, day):
 
 
 class ShadowWriter:
+    # 盘中已直写 RAMDisk：仅在 30 分钟定时窗口或内存水位触顶(16MB/20000条)时向本地 SSD 同步并 fsync，
+    # 正常退出与收盘窗口会执行统一持久化落盘。
+    CHECKPOINT_INTERVAL_SECONDS = 30 * 60.0
+    CHECKPOINT_BATCH_BYTES = 16 * 1024 * 1024
+    CHECKPOINT_MAX_RECORDS = 20000
+
     def __init__(self, directory, day):
         self._lock = threading.RLock()
         self._pending = []
         self._pending_bytes = 0
+        self._last_checkpoint_ts = time.monotonic()
         self._closed = False
         self._users = 1
         self._local_committed_size = None
@@ -135,6 +143,7 @@ class ShadowWriter:
                 raise
             self._pending.clear()
             self._pending_bytes = 0
+            self._last_checkpoint_ts = time.monotonic()
 
     def _fallback(self):
         if self._fh is not None:
@@ -161,8 +170,13 @@ class ShadowWriter:
                         raise OSError("RAMDisk 分片已消失")
                     if self._fh.write(data) != len(data):
                         raise OSError("RAMDisk 写入不完整")
-                    # 🚀 [PERF-P0] 盘中内存水位保护：每累积 4MB 或 200 条，主动触发一次增量检查点落盘并清空内存
-                    if self._pending_bytes >= 4 * 1024 * 1024 or len(self._pending) >= 200:
+                    # 保护 SSD：盘中写入 RAMDisk，仅达到 30 分钟同步窗口或内存安全上限(16MB/20000条)时才向本地盘 checkpoint + fsync
+                    now_mono = time.monotonic()
+                    if (
+                        self._pending_bytes >= self.CHECKPOINT_BATCH_BYTES
+                        or len(self._pending) >= self.CHECKPOINT_MAX_RECORDS
+                        or (now_mono - getattr(self, "_last_checkpoint_ts", 0.0)) >= self.CHECKPOINT_INTERVAL_SECONDS
+                    ):
                         self._checkpoint_pending()
                 except OSError:
                     self._fallback()

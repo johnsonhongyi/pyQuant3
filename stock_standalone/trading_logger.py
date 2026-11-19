@@ -1059,6 +1059,63 @@ class TradingLogger:
         except Exception as e:
             logger.error(f"Failed to log voice alert config: {e}")
 
+    def log_voice_alert_configs_batch(self, items: list[dict[str, Any]]) -> bool:
+        """单事务批量更新/插入语音预警配置，避免逐条 commit 造成频繁磁盘同步"""
+        if not items:
+            return True
+        try:
+            conn = self.db_manager.get_connection()
+            cur = conn.cursor()
+            added_date = datetime.now().strftime('%Y-%m-%d')
+            now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+            cur.execute("SELECT code, resample, create_price, created_time FROM voice_alerts")
+            existing_map = {
+                (str(r[0]), str(r[1])): (r[2], r[3])
+                for r in cur.fetchall()
+            }
+
+            rows = []
+            for item in items:
+                code = str(item.get('code', ''))
+                resample = str(item.get('resample', 'd'))
+                create_price = float(item.get('create_price', 0.0) or 0.0)
+                created_time = str(item.get('created_time', '') or '').strip()
+
+                prev = existing_map.get((code, resample))
+                if prev:
+                    if prev[0] and float(prev[0]) > 0:
+                        create_price = float(prev[0])
+                    if prev[1] and str(prev[1]).strip():
+                        created_time = str(prev[1])
+                if not created_time:
+                    created_time = now_str
+
+                rows.append((
+                    code,
+                    resample,
+                    str(item.get('name', '') or ''),
+                    str(item.get('rules', '[]') or '[]'),
+                    item.get('last_alert', 0),
+                    created_time,
+                    str(item.get('tags', '') or ''),
+                    added_date,
+                    str(item.get('rule_type_tag', '') or ''),
+                    create_price,
+                ))
+
+            cur.executemany("""
+                INSERT OR REPLACE INTO voice_alerts
+                (code, resample, name, rules, last_alert, created_time, tags, added_date, rule_type_tag, create_price)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, rows)
+            conn.commit()
+            cur.close()
+            return True
+        except Exception as e:
+            logger.error(f"Failed batch log voice alert configs: {e}")
+            return False
+
     def get_voice_alerts(self, resample: Optional[str] = None) -> list[dict[str, Any]]:
         """获取所有或特定周期的语音预警配置"""
         try:

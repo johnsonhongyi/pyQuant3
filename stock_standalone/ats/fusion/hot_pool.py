@@ -2498,6 +2498,12 @@ _LAST_WRITTEN_META: Dict[str, Tuple[float, int, int]] = {}  # final_path -> (las
 _LOADED_HOT_POOL_CACHE = {}  # identity -> (file signature, immutable JSON bytes, UI projection)
 _LAST_WRITTEN_DIGEST = {}
 _LAST_COMMITTED_SNAPSHOT_SIG = {}  # (norm_target_dir, day, is_test) -> (content_digest, manifest_sig, cp_sig, ui_sig, revision)
+_LOCAL_MIRROR_INTERVAL_S = 30 * 60.0
+_LAST_LOCAL_MIRROR_TS: Dict[Tuple[str, str], float] = {}
+_CLOSED_MIRROR_REVISION: Dict[Tuple[str, str], str] = {}
+_ACTIVE_RAM_LOCAL_PAIRS: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+_FORCE_LOCAL_MIRROR = False
+_TEST_ALLOW_RAMDISK_MIRROR = False
 
 
 def _stat_sig(path: str) -> Optional[Tuple[int, int, int]]:
@@ -2615,11 +2621,131 @@ def _encode_hot_pool_state(state):
             _finite(data["last_valid_ts"]))
 
 
-def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None):
+def _resolve_hot_pool_dirs(
+    log_dir: Optional[str] = None,
+    ramdisk_dir: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """返回 (主写入目录, 本地持久目录)：生产环境下盘中主写 RAMDisk，本地作为 30 分钟/收盘持久化镜像。"""
+    local_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
+    if local_dir is None:
+        return None, None
+    if ramdisk_dir is not None:
+        return local_dir, local_dir
+    if not _is_running_pytest() or _TEST_ALLOW_RAMDISK_MIRROR:
+        try:
+            from ats.fusion.shadow_io import ram_directory
+            ram_dir = ram_directory(local_dir)
+            if ram_dir and os.path.normcase(os.path.abspath(ram_dir)) != os.path.normcase(os.path.abspath(local_dir)):
+                return os.path.abspath(ram_dir), local_dir
+        except Exception:
+            pass
+    return local_dir, local_dir
+
+
+def _mirror_hot_pool_to_local(ram_dir: str, local_dir: str, day: str) -> bool:
+    """将 RAMDisk 上已落盘的压缩检查点无重编码原子镜像到本地 SSD 目录。"""
+    import shutil
+    from ats.persistence_lock import directory_write_lock, replace_with_retry
+    ram_manifest_path = os.path.join(ram_dir, f"hot_pool_{day}.json")
+    if not os.path.exists(ram_manifest_path):
+        return False
+    try:
+        with open(ram_manifest_path, "r", encoding="utf-8") as f:
+            ram_manifest = json.load(f)
+    except Exception:
+        return False
+    cp_name = ram_manifest.get("checkpoint")
+    ui_name = ram_manifest.get("ui")
+    if not isinstance(cp_name, str) or not isinstance(ui_name, str):
+        return False
+    ram_cp = os.path.join(ram_dir, os.path.basename(cp_name))
+    ram_ui = os.path.join(ram_dir, os.path.basename(ui_name))
+    if not (os.path.exists(ram_cp) and os.path.exists(ram_ui)):
+        return False
+
+    os.makedirs(local_dir, exist_ok=True)
+    local_manifest_path = os.path.join(local_dir, f"hot_pool_{day}.json")
+    cp_tmp = ui_tmp = manifest_tmp = None
+    try:
+        with directory_write_lock(local_dir):
+            if os.path.exists(local_manifest_path):
+                try:
+                    with open(local_manifest_path, "r", encoding="utf-8") as f:
+                        local_manifest = json.load(f)
+                    if (
+                        local_manifest.get("snapshot_revision") == ram_manifest.get("snapshot_revision")
+                        and _slot_names_exist(local_dir, local_manifest)
+                    ):
+                        return True
+                    if _finite(local_manifest.get("last_valid_ts")) > _finite(ram_manifest.get("last_valid_ts")):
+                        return True
+                except Exception:
+                    pass
+            fd, cp_tmp = tempfile.mkstemp(prefix=".hp-cp-", dir=local_dir)
+            os.close(fd)
+            shutil.copyfile(ram_cp, cp_tmp)
+            replace_with_retry(cp_tmp, os.path.join(local_dir, os.path.basename(cp_name)))
+            cp_tmp = None
+
+            fd, ui_tmp = tempfile.mkstemp(prefix=".hp-ui-", dir=local_dir)
+            os.close(fd)
+            shutil.copyfile(ram_ui, ui_tmp)
+            replace_with_retry(ui_tmp, os.path.join(local_dir, os.path.basename(ui_name)))
+            ui_tmp = None
+
+            fd, manifest_tmp = tempfile.mkstemp(prefix=".hp-mf-", dir=local_dir)
+            os.close(fd)
+            shutil.copyfile(ram_manifest_path, manifest_tmp)
+            replace_with_retry(manifest_tmp, local_manifest_path)
+            manifest_tmp = None
+        return True
+    except Exception as exc:
+        logger.warning("[HotPool] RAMDisk 镜像到本地目录失败 %s: %s", local_dir, exc)
+        return False
+    finally:
+        for leftover in (cp_tmp, ui_tmp, manifest_tmp):
+            if leftover and os.path.exists(leftover):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+
+
+def _slot_names_exist(directory: str, manifest: dict) -> bool:
+    cp_name = manifest.get("checkpoint")
+    ui_name = manifest.get("ui")
+    return (
+        isinstance(cp_name, str)
+        and isinstance(ui_name, str)
+        and os.path.exists(os.path.join(directory, os.path.basename(cp_name)))
+        and os.path.exists(os.path.join(directory, os.path.basename(ui_name)))
+    )
+
+
+def _should_mirror_to_local(local_dir: str, day: str, revision: Optional[str], force: bool) -> bool:
+    pair_key = (os.path.normcase(os.path.abspath(local_dir)), day)
+    if force or _FORCE_LOCAL_MIRROR:
+        return True
+    try:
+        from ats.archive_policy import archive_window
+        window, _ = archive_window()
+    except Exception:
+        window = None
+    if window == "close":
+        if revision and _CLOSED_MIRROR_REVISION.get(pair_key) == revision:
+            return False
+        return True
+    now_mono = time.monotonic()
+    last_ts = _LAST_LOCAL_MIRROR_TS.get(pair_key, 0.0)
+    return (now_mono - last_ts) >= _LOCAL_MIRROR_INTERVAL_S
+
+
+def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None, force_local_mirror: bool = False):
     from ats.snapshot_codec import freeze_state_parts, client
-    target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
+    target_dir, local_dir = _resolve_hot_pool_dirs(log_dir, ramdisk_dir)
     if target_dir is None:
         return False
+    using_ramdisk = bool(local_dir and os.path.normcase(target_dir) != os.path.normcase(local_dir))
     os.makedirs(target_dir, exist_ok=True)
     frozen, codec, metrics = freeze_state_parts(state)
     metrics["transport_codec"] = codec
@@ -2644,6 +2770,14 @@ def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None):
                     revision=prev_committed[4],
                     error_category="none",
                 )
+                if using_ramdisk:
+                    pair_key = (os.path.normcase(os.path.abspath(local_dir)), day)
+                    _ACTIVE_RAM_LOCAL_PAIRS[pair_key] = (target_dir, local_dir, day)
+                    if _should_mirror_to_local(local_dir, day, prev_committed[4], force_local_mirror):
+                        if _mirror_hot_pool_to_local(target_dir, local_dir, day):
+                            _LAST_LOCAL_MIRROR_TS[pair_key] = time.monotonic()
+                            if prev_committed[4]:
+                                _CLOSED_MIRROR_REVISION[pair_key] = prev_committed[4]
                 return True
             _LAST_COMMITTED_SNAPSHOT_SIG.pop(cache_key, None)
             force_rewrite = True
@@ -2669,6 +2803,15 @@ def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None):
                 _LAST_COMMITTED_SNAPSHOT_SIG[cache_key] = sig
             else:
                 _LAST_COMMITTED_SNAPSHOT_SIG.pop(cache_key, None)
+        if using_ramdisk:
+            pair_key = (os.path.normcase(os.path.abspath(local_dir)), day)
+            _ACTIVE_RAM_LOCAL_PAIRS[pair_key] = (target_dir, local_dir, day)
+            rev = result.get("revision") or (sig[4] if sig else None)
+            if _should_mirror_to_local(local_dir, day, rev, force_local_mirror):
+                if _mirror_hot_pool_to_local(target_dir, local_dir, day):
+                    _LAST_LOCAL_MIRROR_TS[pair_key] = time.monotonic()
+                    if rev:
+                        _CLOSED_MIRROR_REVISION[pair_key] = rev
     else:
         with _IO_CACHE_LOCK:
             _LAST_COMMITTED_SNAPSHOT_SIG.pop(cache_key, None)
@@ -2710,26 +2853,38 @@ def _continue_hot_pool_saves(future):
 
 
 def flush_hot_pool_saves(timeout=5.0):
-    """Drain the latest pending state, including one retry after a failed write."""
-    global _last_save_future
+    """Drain the latest pending state, including one retry after a failed write, and mirror RAMDisk to SSD on exit."""
+    global _last_save_future, _FORCE_LOCAL_MIRROR
     deadline = time.monotonic() + timeout
-    for _ in range(2):
-        with _SAVE_DISPATCH_LOCK:
-            if _pending_hot_pool_saves and (_last_save_future is None or _last_save_future.done()):
-                _last_save_future = _hot_pool_writer_executor.submit(_drain_hot_pool_saves)
-                _last_save_future.add_done_callback(_continue_hot_pool_saves)
-            future = _last_save_future
-        if future is None:
+    _FORCE_LOCAL_MIRROR = True
+    try:
+        drained_ok = False
+        for _ in range(2):
+            with _SAVE_DISPATCH_LOCK:
+                if _pending_hot_pool_saves and (_last_save_future is None or _last_save_future.done()):
+                    _last_save_future = _hot_pool_writer_executor.submit(_drain_hot_pool_saves)
+                    _last_save_future.add_done_callback(_continue_hot_pool_saves)
+                future = _last_save_future
+            if future is None:
+                drained_ok = True
+                break
+            try:
+                success = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception:
+                logger.warning("[HotPool] 退出持久化未完成，待写状态仍保留", exc_info=True)
+                return False
+            with _SAVE_DISPATCH_LOCK:
+                if success and not _pending_hot_pool_saves:
+                    drained_ok = True
+                    break
+        if drained_ok:
+            for pair_key, (r_dir, l_dir, p_day) in list(_ACTIVE_RAM_LOCAL_PAIRS.items()):
+                if _mirror_hot_pool_to_local(r_dir, l_dir, p_day):
+                    _LAST_LOCAL_MIRROR_TS[pair_key] = time.monotonic()
             return True
-        try:
-            success = future.result(timeout=max(0.0, deadline - time.monotonic()))
-        except Exception:
-            logger.warning("[HotPool] 退出持久化未完成，待写状态仍保留", exc_info=True)
-            return False
-        with _SAVE_DISPATCH_LOCK:
-            if success and not _pending_hot_pool_saves:
-                return True
-    return False
+        return False
+    finally:
+        _FORCE_LOCAL_MIRROR = False
 
 
 def _do_save_hot_pool_state(
@@ -2881,12 +3036,24 @@ def load_hot_pool_ui_state(day: str, log_dir: Optional[str] = None, ramdisk_dir:
 
 
 def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
-    target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
-    if target_dir is None:
+    write_dir, local_dir = _resolve_hot_pool_dirs(log_dir, ramdisk_dir)
+    if local_dir is None:
         return None
-    p = os.path.join(target_dir, f"hot_pool_{day}.json")
-    if not os.path.exists(p):
+    candidates = []
+    for d in (write_dir, local_dir):
+        if not d:
+            continue
+        cand = os.path.join(d, f"hot_pool_{day}.json")
+        if os.path.exists(cand) and all(os.path.normcase(cand) != os.path.normcase(x[1]) for x in candidates):
+            try:
+                ts_hint = _extract_last_valid_ts_fast(cand)
+            except Exception:
+                ts_hint = 0.0
+            candidates.append((ts_hint, cand, d))
+    if not candidates:
         return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, p, target_dir = candidates[0]
     try:
         st = os.stat(p)
         signature = (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -2949,12 +3116,16 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
 
 
 def load_previous_day_carry_states(current_day: str, log_dir: Optional[str] = None, ramdisk_dir: Optional[str] = None) -> Dict[str, StockSeatState]:
-    target_dir = hot_pool_state_dir(log_dir, ramdisk_dir)
-    if target_dir is None:
+    write_dir, local_dir = _resolve_hot_pool_dirs(log_dir, ramdisk_dir)
+    if local_dir is None:
         return {}
-    days = sorted({os.path.basename(p)[9:-5]
-                   for p in glob.glob(os.path.join(target_dir, "hot_pool_????-??-??.json"))
-                   if os.path.basename(p)[9:-5] < current_day}, reverse=True)
+    day_set = set()
+    for scan_dir in {d for d in (write_dir, local_dir) if d}:
+        for p in glob.glob(os.path.join(scan_dir, "hot_pool_????-??-??.json")):
+            day_str = os.path.basename(p)[9:-5]
+            if day_str < current_day:
+                day_set.add(day_str)
+    days = sorted(day_set, reverse=True)
     for day in days:
         previous = load_hot_pool_state(day, log_dir, ramdisk_dir)
         if previous is not None:

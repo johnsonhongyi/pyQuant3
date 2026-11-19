@@ -154,13 +154,11 @@ def remove_expired_reconciliation_segments(root, retention_days, today):
     removed = []
     if retention_days is None:
         return removed
-    try:
-        root = Path(root).resolve()
-    except OSError:
-        root = Path(root).absolute()
+    from sys_utils import safe_resolve_path
+    root = safe_resolve_path(root)
     for directory in root.glob('reconciliation_*.jsonl.parts'):
         match = re.fullmatch(r'reconciliation_(\d{8})\.jsonl\.parts', directory.name)
-        if not match or not directory.is_dir() or directory.resolve().parent != root:
+        if not match or not directory.is_dir() or safe_resolve_path(directory).parent != root:
             continue
         try:
             day = datetime.strptime(match.group(1), '%Y%m%d').date()
@@ -168,8 +166,9 @@ def remove_expired_reconciliation_segments(root, retention_days, today):
             continue
         if (today - day).days < retention_days:
             continue
+        dir_resolved = safe_resolve_path(directory)
         for segment in directory.glob('*.jsonl.gz'):
-            if segment.is_file() and segment.resolve().parent == directory.resolve():
+            if segment.is_file() and safe_resolve_path(segment).parent == dir_resolved:
                 try:
                     segment.unlink()
                     removed.append(str(segment.relative_to(root)))

@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from datetime import datetime
 from queue import SimpleQueue, Empty
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -176,7 +177,8 @@ class FusionShadow:
         self._strategy_observation_days = {}
         self._tracker_dirty = False
         self._last_tracker_save = 0.0
-        self._tracker_save_interval = max(1.0, float(self.cfg.get("tracker_save_interval_s", 15.0)))
+        self._tracker_save_interval = max(1.0, float(self.cfg.get("tracker_save_interval_s", 60.0)))
+        self._tracker_post_close_saved_day = ""
         self.sector_clock = SectorClock()
         self._prime_leader_by_sector: Dict[str, str] = {}
         self._latent_pool: Dict[str, float] = {}
@@ -256,6 +258,8 @@ class FusionShadow:
         from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig
         self.hot_pool = HotPoolState(config=HotPoolCalibratedConfig())
         self._last_hot_pool_save_ts = 0.0
+        self._hot_pool_save_interval = max(1.0, float(self.cfg.get("hot_pool_save_interval_s", 60.0)))
+        self._hot_pool_post_close_saved_day = ""
         self._hot_pool_seeded_day = ""
         self._hot_pool_signal_queue = SimpleQueue()
         self._hot_pool_step_lock = threading.Lock()
@@ -1113,12 +1117,32 @@ class FusionShadow:
                 self._fh = None
             self._save_tracker_locked(force=True)
 
+    @staticmethod
+    def _is_offhours_snapshot_ts(ts: float) -> bool:
+        try:
+            dt = datetime.fromtimestamp(ts)
+            day_str = dt.strftime("%Y-%m-%d")
+            hhmm = dt.hour * 100 + dt.minute
+            try:
+                from JohnsonUtil import commonTips as cct
+                is_trade = bool(cct.get_day_istrade_date(day_str))
+            except Exception:
+                is_trade = dt.weekday() < 5
+            return (not is_trade) or hhmm < 915 or hhmm > 1505
+        except Exception:
+            return False
+
     def _save_tracker_locked(self, force: bool = False) -> None:
         if not self._tracker_loaded or not self._tracker_dirty:
             return
         now = time.monotonic()
-        if not force and now - self._last_tracker_save < self._tracker_save_interval:
-            return
+        offhours = self._is_offhours_snapshot_ts(time.time())
+        if not force:
+            if offhours:
+                if getattr(self, "_tracker_post_close_saved_day", "") == self._day:
+                    return
+            elif now - self._last_tracker_save < self._tracker_save_interval:
+                return
         try:
             self.tracker.save(
                 self._tracker_state_path,
@@ -1130,6 +1154,8 @@ class FusionShadow:
             )
             self._last_tracker_save = now
             self._tracker_dirty = False
+            if offhours:
+                self._tracker_post_close_saved_day = self._day
         except Exception as exc:
             self._stats["errors"] += 1
             logger.warning("[fusion] 跟踪状态保存失败: %s", exc)
@@ -1974,13 +2000,23 @@ class FusionShadow:
                     self.hot_pool.quote_volume_windows = windows
                     self.hot_pool.quote_volume_references = references
 
-            # 3. 保留原有15秒恢复窗口，内容未变的写入由持久化层去重。
+            # 3. 盘中按 60 秒窗口写 RAMDisk（非交易/收盘后仅做一次最终落盘，禁止周期性空写 SSD）。
             cur_valid_ts = float(getattr(self.hot_pool, "last_valid_ts", 0.0) or 0.0)
             if cur_valid_ts > 0.0:
-                if now - self._last_hot_pool_save_ts >= 15.0:
-                    self._last_hot_pool_save_ts = now
-                    from ats.fusion.hot_pool import save_hot_pool_state_async
-                    save_hot_pool_state_async(self.hot_pool, self._log_dir)
+                save_interval = getattr(self, "_hot_pool_save_interval", 60.0)
+                if self._is_offhours_snapshot_ts(now):
+                    if getattr(self, "_hot_pool_post_close_saved_day", "") != day:
+                        self._hot_pool_post_close_saved_day = day
+                        self._last_hot_pool_save_ts = now
+                        from ats.fusion.hot_pool import save_hot_pool_state_async
+                        save_hot_pool_state_async(self.hot_pool, self._log_dir)
+                else:
+                    if getattr(self, "_hot_pool_post_close_saved_day", "") == day:
+                        self._hot_pool_post_close_saved_day = ""
+                    if now - self._last_hot_pool_save_ts >= save_interval:
+                        self._last_hot_pool_save_ts = now
+                        from ats.fusion.hot_pool import save_hot_pool_state_async
+                        save_hot_pool_state_async(self.hot_pool, self._log_dir)
         except Exception as exc:
             err_cnt = getattr(self, "_step_hot_pool_err_cnt", 0) + 1
             self._step_hot_pool_err_cnt = err_cnt

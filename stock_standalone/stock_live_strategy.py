@@ -1411,25 +1411,33 @@ class StockLiveStrategy:
             os.replace(tmp_path, self.config_file)
             self._last_save_monitors_ok = True
 
-            # --- [新增] 同步到数据库，支持跨终端状态一致性 ---
-            if hasattr(self, 'trading_logger'):
+            # --- [新增] 同步到数据库，支持跨终端状态一致性 (优先单事务批量提交) ---
+            if hasattr(self, 'trading_logger') and self.trading_logger:
+                batch_items = []
                 for key, stock in list(self._monitored_stocks.items()):
-                    code_from_key = key.split('_')[0]
-                    resample_from_key = stock.get('resample', 'd')
+                    batch_items.append({
+                        'code': key.split('_')[0],
+                        'resample': stock.get('resample', 'd'),
+                        'name': stock.get('name', ''),
+                        'rules': json.dumps(stock.get('rules', [])),
+                        'last_alert': stock.get('last_alert', 0),
+                        'tags': stock.get('tags', ''),
+                        'rule_type_tag': stock.get('rule_type_tag', ''),
+                        'create_price': stock.get('create_price', 0.0),
+                        'created_time': stock.get('created_time', ''),
+                    })
+                batch_fn = getattr(self.trading_logger, 'log_voice_alert_configs_batch', None)
+                if callable(batch_fn):
                     try:
-                        self.trading_logger.log_voice_alert_config(
-                            code=code_from_key,
-                            resample=resample_from_key,
-                            name=stock.get('name', ''),
-                            rules=json.dumps(stock.get('rules', [])),
-                            last_alert=stock.get('last_alert', 0),
-                            tags=stock.get('tags', ''),
-                            rule_type_tag=stock.get('rule_type_tag', ''),
-                            create_price=stock.get('create_price', 0.0),
-                            created_time=stock.get('created_time', '')
-                        )
+                        batch_fn(batch_items)
                     except Exception as db_err:
-                        logger.warning(f"Failed to log voice alert config to DB for {code_from_key}: {db_err}")
+                        logger.warning(f"Failed batch log voice alert configs to DB: {db_err}")
+                else:
+                    for item in batch_items:
+                        try:
+                            self.trading_logger.log_voice_alert_config(**item)
+                        except Exception as db_err:
+                            logger.warning(f"Failed to log voice alert config to DB for {item['code']}: {db_err}")
 
             return True
         except Exception as e:

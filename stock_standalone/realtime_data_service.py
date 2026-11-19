@@ -3244,13 +3244,29 @@ class MinuteKlineCache:
             )
 
 
-    def save_consolidation_state(self, filepath: str = "") -> bool:
+    def save_consolidation_state(self, filepath: str = "", force: bool = False) -> bool:
         """持久化保存潜伏池状态，默认保存到 Ramdisk"""
         # 🛡️ 模拟/测试模式保护：若未显式指定测试文件路径，严禁污染系统生产环境 Ramdisk
         if getattr(self, 'simulation_mode', False) and not filepath:
             return True
 
-        if not filepath:
+        is_default_target = not filepath
+        if is_default_target:
+            now_mono = time.monotonic()
+            now_dt = datetime.now()
+            today_iso = now_dt.strftime("%Y-%m-%d")
+            hhmm = int(now_dt.strftime("%H%M"))
+            try:
+                is_trade_day = bool(cct.get_day_istrade_date(today_iso))
+            except Exception:
+                is_trade_day = now_dt.weekday() < 5
+            in_session = is_trade_day and (915 <= hhmm <= 1505)
+            if not force:
+                if not in_session:
+                    if getattr(self, '_consolidation_post_close_day', '') == today_iso:
+                        return True
+                elif now_mono - getattr(self, '_last_consolidation_save_ts', 0.0) < 30.0:
+                    return True
             filepath = str(cct.get_ramdisk_path("v_reversal_pool.json"))
             
         phase_map = {
@@ -3299,6 +3315,10 @@ class MinuteKlineCache:
             with open(tmp_file, "w", encoding="utf-8") as f:
                 f.write(json.dumps(state_dict, cls=NpEncoder, ensure_ascii=False, separators=(",", ":")))
             os.replace(tmp_file, filepath)
+            if is_default_target:
+                self._last_consolidation_save_ts = time.monotonic()
+                if not in_session:
+                    self._consolidation_post_close_day = today_iso
             if self.verbose:
                 logger.info(f"💾 [V反潜伏池] 状态已持久化至 {filepath} (容量: {len(self._v_reversal_pool)} 只)")
             return True
@@ -4434,6 +4454,7 @@ class DataPublisher:
         cache_path = cct.get_ramdisk_path("minute_kline_cache.pkl")
         self._cache_path = str(cache_path) if cache_path else "" 
         self._last_save_ts = 0.0  # 初始化为 0
+        self._post_close_saved_date = ""
         self._save_interval = int(getattr(cct.CFG, 'realtime_save_interval', 300)) # 默认每 5 分钟备份一次到磁盘
         self._enable_backup = enable_backup # 是否启用 .bak 文件备份 (Ramdisk 空间紧张默认关闭)
         self.cache_slot: DataFrameCacheSlot = DataFrameCacheSlot(
@@ -5512,19 +5533,40 @@ class DataPublisher:
                     return
                 
                 now = time.time()
-                # 只有在非强制模式下才进行节流与脏标记检查
+                now_dt = datetime.now()
+                hhmm_str = now_dt.strftime("%H%M")
+                hhmm = int(hhmm_str)
+                today_iso = now_dt.strftime("%Y-%m-%d") if hasattr(now_dt, "strftime") else ""
+                is_trade_day = True
+                try:
+                    from JohnsonUtil import commonTips as _cct
+                    if today_iso and len(today_iso) == 10:
+                        is_trade_day = bool(_cct.get_day_istrade_date(today_iso))
+                except Exception:
+                    if hasattr(now_dt, "weekday"):
+                        is_trade_day = now_dt.weekday() < 5
+                in_trading_session = is_trade_day and (915 <= hhmm <= 1505)
+                if in_trading_session and hhmm < 1500 and getattr(self, '_post_close_saved_date', '') == today_iso:
+                    self._post_close_saved_date = ""
+
+                # 只有在非强制模式下才进行节流、非交易时段约束与脏标记检查
                 if not force:
-                    # 保留配置指定的恢复窗口；通过锁超时避免后台保存长期等锁。
-                    effective_interval = getattr(self, '_save_interval', 300)
-                    if (now - self._last_save_ts < effective_interval):
-                        # 盘后宽限期 (15:00-16:00)：若 dirty 且超过 10 秒防抖间隔，允许保存
-                        hhmm = int(datetime.now().strftime("%H%M"))
-                        is_post_close = (1500 <= hhmm <= 1600)
-                        if is_post_close and self.kline_cache._is_dirty and (now - self._last_save_ts >= 10):
-                            pass
-                        else:
+                    if not in_trading_session:
+                        # 非交易期（收盘后/夜间/节假日）：仅允许当日最后一次收盘快照写盘，之后不再周期写盘
+                        if getattr(self, '_post_close_saved_date', '') == today_iso:
                             return
-                    
+                        if not self.kline_cache._is_dirty:
+                            self._last_save_ts = now
+                            return
+                    else:
+                        effective_interval = getattr(self, '_save_interval', 300)
+                        if (now - self._last_save_ts < effective_interval):
+                            # 收盘清算窗口 (15:00-15:05)：若 dirty 且今日尚未收盘落盘，允许做一次收盘防抖保存
+                            if (1500 <= hhmm <= 1505) and self.kline_cache._is_dirty and getattr(self, '_post_close_saved_date', '') != today_iso and (now - self._last_save_ts >= 10):
+                                pass
+                            else:
+                                return
+
                     # 如果不脏，则只更新时间戳并返回
                     if not self.kline_cache._is_dirty and self._last_save_ts > 0:
                         self._last_save_ts = now
@@ -5549,6 +5591,8 @@ class DataPublisher:
                         if status:
                             self._is_recovered_empty = False # 成功保存一次后，解除空加载警报
                             self._last_save_ts = now
+                            if (not in_trading_session or hhmm >= 1500) and today_iso:
+                                self._post_close_saved_date = today_iso
                             self._last_save_status = "SUCCESS"
                             if hasattr(self, 'cache_slot') and self.cache_slot:
                                 self.cache_slot._mem_ts = now

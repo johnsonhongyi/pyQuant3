@@ -2213,14 +2213,147 @@ def test_review_shadow_keeps_fifteen_second_recovery_window(tmp_path, monkeypatc
     save = Mock()
     monkeypatch.setattr(hot_pool, "save_hot_pool_state_async", save)
     shadow = FusionShadow(root=str(tmp_path))
+    assert shadow._hot_pool_save_interval == 60.0
     shadow.hot_pool = state
     shadow._hot_pool_seeded_day = "2026-11-18"
     shadow._last_hot_pool_save_ts = now
-    for offset in (16, 32):
+    for offset in (30, 62, 125):
         df = pd.DataFrame({"trade": [10.0], "percent": [1.0], "timestamp": [now + offset]},
                           index=["000001"])
         shadow.step_hot_pool(df, now + offset)
+    # 30s skipped under 60s window; 62s and 125s trigger RAMDisk checkpoint saves
     assert save.call_count == 2
+
+
+def test_ssd_protection_offhours_and_ramdisk_mirror_and_batch_sql(tmp_path, monkeypatch):
+    import sqlite3
+    import ats.fusion.hot_pool as hp
+    import ats.fusion.shadow_io as shadow_io
+    from ats.fusion.shadow import FusionShadow
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock
+
+    # 1. DataPublisher.save_cache: post-close allows at most 1 final save per day and stops off-hours repeat writes
+    save_fn = _extract_method(
+        "realtime_data_service.py", "DataPublisher", "save_cache",
+        time=SimpleNamespace(time=lambda: 5000.0),
+        datetime=SimpleNamespace(now=lambda: SimpleNamespace(strftime=lambda fmt: "2026-11-19" if fmt == "%Y-%m-%d" else "1520", weekday=lambda: 3)),
+        timed_ctx=lambda *a, **kw: nullcontext(),
+    )
+    cache = MagicMock()
+    cache.__len__.return_value = 1500
+    cache._is_dirty = True
+    cache.save_cache.return_value = True
+    owner = SimpleNamespace(_save_lock=threading.Lock(), kline_cache=cache,
+                            _save_interval=300, _last_save_ts=4000.0, _post_close_saved_date="",
+                            _is_recovered_empty=False, _stop_event=threading.Event(),
+                            _cache_path=str(tmp_path / "kline.pkl"), cache_slot=None)
+    save_fn(owner)
+    assert cache.save_cache.call_count == 1
+    assert owner._post_close_saved_date == "2026-11-19"
+    # Second call in off-hours (even if _is_dirty stays True) must NOT write again
+    save_fn(owner)
+    assert cache.save_cache.call_count == 1
+
+    # 2. FusionShadow.step_hot_pool in off-hours performs only 1 final write per day
+    now_night = datetime.datetime(2026, 11, 19, 20, 0).timestamp()
+    st = hp.HotPoolState()
+    st.current_trade_date = "2026-11-19"
+    st.last_valid_ts = now_night
+    monkeypatch.setattr(st, "step_frame", lambda **kw: None)
+    import ats.fusion.context as ctx_mod
+    monkeypatch.setattr(ctx_mod, "get_daily_context", lambda: None)
+    calls = []
+    monkeypatch.setattr(hp, "save_hot_pool_state_async", lambda *a, **kw: calls.append(a))
+    sh = FusionShadow(root=str(tmp_path))
+    sh.hot_pool = st
+    sh._hot_pool_seeded_day = "2026-11-19"
+    df_night = pd.DataFrame({"trade": [10.0], "percent": [1.0], "timestamp": [now_night]}, index=["000001"])
+    sh.step_hot_pool(df_night, now_night)
+    sh.step_hot_pool(df_night, now_night + 120.0)
+    assert len(calls) == 1
+
+    # 3. HotPool RAMDisk primary write + flush_hot_pool_saves SSD mirror
+    ram_dir = tmp_path / "ram_hot_pool"
+    local_dir = tmp_path / "local_hot_pool"
+    monkeypatch.setattr(shadow_io, "ram_directory", lambda _: str(ram_dir))
+    monkeypatch.setattr(hp, "_TEST_ALLOW_RAMDISK_MIRROR", True)
+    hp._LAST_LOCAL_MIRROR_TS.clear()
+    hp._ACTIVE_RAM_LOCAL_PAIRS.clear()
+    hp._CLOSED_MIRROR_REVISION.clear()
+    st2 = hp.HotPoolState()
+    st2.current_trade_date = "2026-11-19"
+    st2.last_valid_ts = 1763517600.0
+    monkeypatch.setattr(hp, "_should_mirror_to_local", lambda *a, **kw: bool(hp._FORCE_LOCAL_MIRROR))
+    assert hp._commit_hot_pool_snapshot(st2, log_dir=str(local_dir)) is True
+    assert (ram_dir / "hot_pool_2026-11-19.json").exists()
+    assert not (local_dir / "hot_pool_2026-11-19.json").exists()
+    assert hp.flush_hot_pool_saves(timeout=5.0) is True
+    assert (local_dir / "hot_pool_2026-11-19.json").exists()
+
+    # 4. TradingLogger.log_voice_alert_configs_batch updates multiple monitors in 1 SQLite commit
+    from trading_logger import TradingLogger
+    db_file = tmp_path / "test_signals.db"
+    tl = TradingLogger(db_path=str(db_file))
+    items = [
+        {"code": f"60000{i}", "resample": "d", "name": f"股{i}", "rules": "[]", "last_alert": 0,
+         "tags": "auto", "rule_type_tag": "", "create_price": 10.0 + i, "created_time": "2026-11-19 09:30:00"}
+        for i in range(5)
+    ]
+    assert tl.log_voice_alert_configs_batch(items) is True
+    with sqlite3.connect(str(db_file)) as conn:
+        cnt = conn.execute("SELECT COUNT(*) FROM voice_alerts").fetchone()[0]
+    assert cnt == 5
+
+
+def test_ramdisk_winerror1_safe_resolve_and_fusion_quit_guard(tmp_path, monkeypatch):
+    import datetime
+    import json
+    from pathlib import Path
+    from ats import storage_archive
+    from ats.fusion import paper_follow
+    from ats.ui.fusion_ladder_dialog import FusionLadderDialog
+
+    # 1. Path.resolve() raising OSError WinError 1 on RAMDisk must not fail archive cleanup or paper_follow
+    parts_dir = tmp_path / "reconciliation_20261101.jsonl.parts"
+    parts_dir.mkdir()
+    seg = parts_dir / "seg_0001.jsonl.gz"
+    seg.write_bytes(b"test")
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    (logs_dir / "paper_account_state.json").write_text(
+        json.dumps({"positions": {}, "orders": []}), encoding="utf-8"
+    )
+
+    def _raise_winerror1(self, strict=False):
+        raise OSError(1, "Incorrect function (WinError 1 simulated RAMDisk)")
+
+    monkeypatch.setattr(Path, "resolve", _raise_winerror1)
+    removed = storage_archive.remove_expired_reconciliation_segments(
+        tmp_path, retention_days=7, today=datetime.date(2026, 11, 19)
+    )
+    assert "reconciliation_20261101.jsonl.parts\\seg_0001.jsonl.gz" in [
+        r.replace("/", "\\") for r in removed
+    ]
+    res = paper_follow.read_paper_account(tmp_path)
+    assert res["read_status"] == "READY"
+    assert str(res["source_path"]).endswith("paper_account_state.json")
+
+    # 2. FusionLadderDialog quit cleanup tolerates deleted C++ worker / dialog objects
+    class _DeletedWorker:
+        def isRunning(self):
+            raise RuntimeError("wrapped C/C++ object of type QThread has been deleted")
+
+    class _FakeDlg:
+        _calendar_worker = _DeletedWorker()
+        _worker = None
+        _follow_worker = None
+        _active_fusion_workers = FusionLadderDialog._active_fusion_workers
+
+    fake_dlg = _FakeDlg()
+    assert fake_dlg._active_fusion_workers() == []
+    FusionLadderDialog._wait_fusion_workers_on_quit(fake_dlg)
+    assert fake_dlg._is_closing is True
 
 
 @pytest.mark.parametrize("interval", [60, 300, 900])

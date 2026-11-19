@@ -6848,18 +6848,45 @@ class FusionLadderDialog(QWidget, WindowMixin):
             self.close()
 
     def _active_fusion_workers(self):
-        return [worker for worker in (getattr(self, "_calendar_worker", None), self._worker, self._follow_worker)
-                if worker is not None and worker.isRunning()]
+        try:
+            from PyQt6.sip import isdeleted
+            if isdeleted(self):
+                return []
+        except Exception:
+            pass
+        workers = []
+        try:
+            candidates = (getattr(self, "_calendar_worker", None), self._worker, self._follow_worker)
+        except RuntimeError:
+            return []
+        for worker in candidates:
+            if worker is None:
+                continue
+            try:
+                if worker.isRunning():
+                    workers.append(worker)
+            except RuntimeError:
+                continue
+        return workers
 
     def _wait_fusion_workers_on_quit(self):
         # The Qt application owns the widgets and cannot defer their destruction
         # once the main event loop stops processing finished signals.
-        self._is_closing = True
-        active = self._active_fusion_workers()
+        try:
+            self._is_closing = True
+            active = self._active_fusion_workers()
+        except RuntimeError:
+            return
         for worker in active:
-            worker.requestInterruption()
+            try:
+                worker.requestInterruption()
+            except RuntimeError:
+                pass
         for worker in active:
-            worker.wait()
+            try:
+                worker.wait()
+            except RuntimeError:
+                pass
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """Hide immediately; finalize deletion only after Qt workers finish."""

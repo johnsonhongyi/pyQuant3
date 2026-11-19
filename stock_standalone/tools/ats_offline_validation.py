@@ -29,16 +29,20 @@ def main(argv=None):
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--stocks", type=int, default=5500)
     args = parser.parse_args(argv)
-    output = Path(args.output).resolve()
-    source = Path(args.snapshot).resolve(strict=True)
-    resources = Path(args.resources).resolve(strict=True)
+    import sys_utils
+    output = sys_utils.safe_resolve_path(args.output)
+    source = sys_utils.safe_resolve_path(args.snapshot)
+    if not source.exists():
+        raise FileNotFoundError(str(source))
+    resources = sys_utils.safe_resolve_path(args.resources)
+    if not resources.exists():
+        raise FileNotFoundError(str(resources))
     output.mkdir(parents=True, exist_ok=False)
     # Relative legacy database paths must resolve inside this isolated workspace.
     os.chdir(output)
     os.environ.update(INSTOCK_APP_ROOT=str(output), ATS_TEST_MODE="1", ATS_SYNTHETIC_QT_WORKLOAD="1",
                       QT_QPA_PLATFORM="offscreen", TEMP=str(output), TMP=str(output), PYTHONUTF8="1")
     tempfile.tempdir = str(output)
-    import sys_utils
     if (resources / "config").exists():
         shutil.copytree(resources / "config", output / "config")
     elif (Path(sys_utils.get_base_path()) / "config").exists():

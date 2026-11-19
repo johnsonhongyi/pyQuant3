@@ -25,8 +25,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.stocks <= 10000 or not 0 < args.hours <= 4 or args.tick_seconds <= 0:
         parser.error("invalid workload size")
-    source = Path(args.snapshot).resolve(strict=True)
-    output = Path(args.output).resolve()
+    import sys_utils
+    source = sys_utils.safe_resolve_path(args.snapshot)
+    if not source.exists():
+        raise FileNotFoundError(str(source))
+    output = sys_utils.safe_resolve_path(args.output)
     output.mkdir(parents=True, exist_ok=False)
     os.chdir(output)
     os.environ.update(INSTOCK_APP_ROOT=str(output), ATS_TEST_MODE="1", ATS_SYNTHETIC_QT_WORKLOAD="1", TEMP=str(output), TMP=str(output))
@@ -82,6 +85,7 @@ def main(argv=None):
     paths.get_base_path = lambda *parts: str(output.joinpath(*parts))
     paths.get_conf_path = lambda name, *a, **kw: str(output / name)
     paths.resolve_stock_name = lambda code, *a, **kw: str(code)
+    paths.safe_resolve_path = sys_utils.safe_resolve_path
     sys.modules["sys_utils"] = paths
 
     import psutil

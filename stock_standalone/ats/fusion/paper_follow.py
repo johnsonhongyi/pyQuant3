@@ -12,7 +12,8 @@ def read_paper_account(root):
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data.get("positions"), dict) or not isinstance(data.get("orders"), list):
             raise ValueError("PAPER快照缺少持仓/成交字段")
-        data["source_path"] = str(path.resolve())
+        from sys_utils import safe_resolve_path
+        data["source_path"] = str(safe_resolve_path(path))
         data["source_mtime"] = path.stat().st_mtime
         data["read_status"] = "READY"
     except (OSError, ValueError, TypeError) as exc:
