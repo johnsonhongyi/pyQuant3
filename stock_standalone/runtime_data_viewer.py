@@ -17,6 +17,7 @@ PURPOSES = {
     'system_linkage.sqlite3': '联动指令、防重复记录、上下文、事件和待发送信息',
     'instock_tk.log': 'Tk 运行日志与故障排查记录',
     'instock_ats.log': 'ATS 运行日志',
+    'instock_ats_snapshot.log': 'ATS 快照编码与轮询工作进程日志',
     'instock_sbc.log': 'SBC 持仓运行日志',
     'instock_ipo.log': '新股次新检测器运行日志',
 }

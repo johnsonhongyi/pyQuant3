@@ -47,6 +47,12 @@ def get_app_root() -> str:
     if env_root and os.path.exists(env_root):
         return env_root
 
+    onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY")
+    if onefile_bin and os.path.exists(onefile_bin):
+        calculated_root = os.path.dirname(os.path.abspath(onefile_bin))
+        os.environ["INSTOCK_APP_ROOT"] = calculated_root
+        return calculated_root
+
     def _is_inside_temp_dir(path: str) -> bool:
         if not path:
             return False
@@ -58,20 +64,23 @@ def get_app_root() -> str:
                     env_norm = os.path.normpath(os.path.normcase(os.path.abspath(env_val)))
                     if env_norm in path_norm:
                         return True
-                except:
+                except Exception:
                     pass
                 try:
                     env_real = os.path.normpath(os.path.normcase(os.path.realpath(env_val)))
                     if env_real in path_norm:
                         return True
-                except:
+                except Exception:
                     pass
-        for pattern in ("instock_nuitka", "onefile_", "_meipass", "\\temp\\", "/temp/"):
+        for pattern in (
+            "instock_nuitka", "ats_nuitka", "multiperiodtester_nuitka",
+            "onefile_", "_meipass", "\\temp\\", "/temp/",
+        ):
             if pattern in path_norm:
                 return True
         return False
 
-    is_nuitka = "__compiled__" in globals() or "NUITKA_ONEFILE_DIRECTORY" in os.environ
+    is_nuitka = "__compiled__" in globals() or "NUITKA_ONEFILE_DIRECTORY" in os.environ or "NUITKA_ONEFILE_BINARY" in os.environ
     calculated_root = None
     if is_nuitka:
         if sys.argv and sys.argv[0]:
@@ -678,21 +687,37 @@ def _ensure_listener_started(log_f, show_detail=True):
 _GLOBAL_LAST_LOG_F = None
 
 def _role_log_path(logpath):
-    if logpath != 'instock_tk.log':
-        return logpath
-    entry = os.path.splitext(os.path.basename(sys.argv[0] if sys.argv else ''))[0].lower()
-    args = sys.argv[1:]
-    if entry == 'run_ipo_detector' or os.environ.get('ATS_IPO_SUBPROCESS') == '1' or any(
-            arg in ('--ipo-detector', '--subnew-detector', '--ipo', '--subnew') for arg in args):
-        filename = 'instock_ipo.log'
-    elif entry == 'run_sbc' or os.environ.get('ATS_SBC_SUBPROCESS') == '1' or any(
-            arg in ('--sbc', '--sbc-hold', '--hold-sbc', '--hold') for arg in args):
-        filename = 'instock_sbc.log'
-    elif entry == 'run_ats' or entry == 'ats' or entry.startswith('ats_terminal'):
-        filename = 'instock_ats.log'
-    else:
-        return logpath
-    return filename
+    """按进程角色分流日志文件名，并将所有非显式自定义绝对路径统一锚定至 get_app_root()。"""
+    raw = str(logpath or 'instock_tk.log').strip() or 'instock_tk.log'
+    is_abs = os.path.isabs(raw)
+    base_name = os.path.basename(raw)
+    role_override = os.environ.get('ATS_ROLE_LOG', '').strip()
+
+    if base_name in ('instock_tk.log', 'appTk.log') and (not is_abs or os.path.normcase(os.path.dirname(os.path.abspath(raw))) == os.path.normcase(os.path.abspath(get_app_root()))):
+        entry = os.path.splitext(os.path.basename(sys.argv[0] if sys.argv else ''))[0].lower()
+        args = sys.argv[1:]
+        if role_override:
+            filename = os.path.basename(role_override)
+        elif '--snapshot-worker' in args:
+            filename = 'instock_ats_snapshot.log'
+        elif (entry == 'run_ipo_detector' or 'ipo_subnew_detector' in entry
+              or os.environ.get('ATS_IPO_SUBPROCESS') == '1'
+              or any(arg in ('--ipo-detector', '--subnew-detector', '--ipo', '--subnew') for arg in args)):
+            filename = 'instock_ipo.log'
+        elif (entry == 'run_sbc' or 'sbc_launcher' in entry
+              or os.environ.get('ATS_SBC_SUBPROCESS') == '1'
+              or any(arg in ('--sbc', '--sbc-hold', '--hold-sbc', '--hold') for arg in args)):
+            filename = 'instock_sbc.log'
+        elif (entry == 'run_ats' or entry == 'ats' or entry.startswith('ats_terminal')
+              or os.environ.get('ATS_ROLE', '').lower() == 'ats'):
+            filename = 'instock_ats.log'
+        else:
+            filename = 'instock_tk.log'
+        return os.path.join(get_app_root(), filename)
+
+    if is_abs:
+        return raw
+    return os.path.join(get_app_root(), raw)
 
 
 def getLogger(name=None, logpath='instock_tk.log', show_detail=True, level=None):
@@ -720,8 +745,8 @@ def getLogger(name=None, logpath='instock_tk.log', show_detail=True, level=None)
     elif not _GLOBAL_LOG_NAME:
         _GLOBAL_LOG_NAME = "instock_TK.log"
 
-    # 确定 log 文件路径
-    log_f = _role_log_path(logpath) if logpath else get_log_file(log_n=_GLOBAL_LOG_NAME)
+    # 确定 log 文件路径（统一通过 _role_log_path 锚定物理根目录，避免依赖 cwd 或直接落在 RamDisk 根目录触发 linkage_storage 拒写）
+    log_f = _role_log_path(logpath or 'instock_tk.log')
     # log_f = get_log_file(logpath) if logpath else get_log_file(log_n=_GLOBAL_LOG_NAME)
 
     # print(f'log_f: {log_f}')

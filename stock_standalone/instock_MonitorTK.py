@@ -221,8 +221,8 @@ from queue import Full
 from alert_manager import AlertManager,get_alert_manager
 from linkage_service import get_link_manager
 
-# 全局单例
-logger = init_logging(log_file='instock_tk.log',redirect_print=False) 
+# 全局单例：显式锚定物理根目录，避免依赖当前工作目录 os.getcwd()
+logger = init_logging(log_file=os.path.join(get_app_root(), 'instock_tk.log'), redirect_print=False) 
 
 # Auction sentiment remains a read-only shadow until a separately reviewed
 # acceptance explicitly authorizes its execution path.

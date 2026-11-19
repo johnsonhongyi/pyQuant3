@@ -55,7 +55,8 @@ def setup_qt_clean_environment():
             line = f"{tag} {message}\n"
             if mode in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg):
                 try:
-                    with open("crash.log", "a", encoding="utf-8", errors="replace") as f:
+                    crash_log_path = os.path.join(get_app_root(), "crash.log")
+                    with open(crash_log_path, "a", encoding="utf-8", errors="replace") as f:
                         f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {line}")
                 except Exception:
                     pass

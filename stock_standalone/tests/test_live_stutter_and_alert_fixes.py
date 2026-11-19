@@ -528,3 +528,120 @@ def test_auto_monitor_batch_rotates_and_keeps_protected_monitors(monkeypatch):
     strategy.batch_last_check = 0
     strategy._process_auto_loop(strategy.df)
     assert strategy.batch_state == "IDLE" and not strategy.current_batch
+
+
+def test_logger_factory_role_log_path_anchors_to_app_root_ignoring_cwd(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+    from JohnsonUtil import LoggerFactory
+
+    fake_root = tmp_path / "DeployAppRoot"
+    fake_root.mkdir()
+    unrelated_cwd = tmp_path / "System32_Like_Cwd"
+    unrelated_cwd.mkdir()
+
+    monkeypatch.setenv("INSTOCK_APP_ROOT", str(fake_root))
+    monkeypatch.chdir(unrelated_cwd)
+    monkeypatch.delenv("ATS_IPO_SUBPROCESS", raising=False)
+    monkeypatch.delenv("ATS_SBC_SUBPROCESS", raising=False)
+    monkeypatch.delenv("ATS_ROLE", raising=False)
+    monkeypatch.delenv("ATS_ROLE_LOG", raising=False)
+
+    monkeypatch.setattr(sys, "argv", ["instock_MonitorTK.exe"])
+    assert os.path.normcase(LoggerFactory._role_log_path("instock_tk.log")) == os.path.normcase(
+        str(fake_root / "instock_tk.log")
+    )
+
+    monkeypatch.setattr(sys, "argv", ["ATS_Terminal_Nuitka.exe"])
+    ats_log = LoggerFactory._role_log_path("instock_tk.log")
+    assert os.path.normcase(ats_log) == os.path.normcase(str(fake_root / "instock_ats.log"))
+
+    # Snapshot worker does not contend on main ATS log
+    monkeypatch.setattr(sys, "argv", ["ATS_Terminal_Nuitka.exe", "--snapshot-worker"])
+    assert os.path.normcase(LoggerFactory._role_log_path("instock_tk.log")) == os.path.normcase(
+        str(fake_root / "instock_ats_snapshot.log")
+    )
+
+    # SBC & IPO role routing (even when passed anchored default path)
+    monkeypatch.setattr(sys, "argv", ["run_sbc.py", "--sbc-hold"])
+    assert os.path.normcase(LoggerFactory._role_log_path(str(fake_root / "appTk.log"))) == os.path.normcase(
+        str(fake_root / "instock_sbc.log")
+    )
+    monkeypatch.setattr(sys, "argv", ["ATS_Terminal_Nuitka.exe", "--ipo-detector"])
+    assert os.path.normcase(LoggerFactory._role_log_path("instock_tk.log")) == os.path.normcase(
+        str(fake_root / "instock_ipo.log")
+    )
+
+    # Custom relative log path is also anchored to app_root (never cwd), while custom abs path stays untouched
+    assert os.path.normcase(LoggerFactory._role_log_path("custom_worker.log")) == os.path.normcase(
+        str(fake_root / "custom_worker.log")
+    )
+    explicit_abs = str(tmp_path / "explicit.log")
+    assert LoggerFactory._role_log_path(explicit_abs) == explicit_abs
+
+    # Matches runtime_data_viewer hash identity calculation for app_root / role_name
+    viewer_identity = hashlib.sha256(str(fake_root / "instock_ats.log").casefold().encode("utf-8")).hexdigest()[:16]
+    logger_identity = hashlib.sha256(os.path.abspath(ats_log).casefold().encode("utf-8")).hexdigest()[:16]
+    assert viewer_identity == logger_identity
+
+
+def test_ordinary_alert_snooze_resets_across_trade_days_and_supports_unsnooze(monkeypatch):
+    import datetime as _dt
+    import stock_live_strategy as module
+
+    strategy = object.__new__(module.StockLiveStrategy)
+    strategy._lock = threading.Lock()
+    strategy._ordinary_alert_at = {}
+    strategy._alert_snoozed_until = {}
+    strategy.set_alert_cooldown(180)
+
+    clock = SimpleNamespace(now=100.0, day="2026-11-19")
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    class FakeDatetime:
+        @classmethod
+        def now(cls):
+            return _dt.datetime.strptime(clock.day + " 10:00:00", "%Y-%m-%d %H:%M:%S")
+
+    monkeypatch.setattr(module, "datetime", SimpleNamespace(datetime=FakeDatetime))
+
+    strategy.snooze_alert("000001", cycles=20)
+    assert strategy._ordinary_alert_is_due("000001", "d") is False
+
+    # Manual unsnooze restores immediately
+    strategy.unsnooze_alert("000001")
+    assert strategy._ordinary_alert_is_due("000001", "d") is True
+
+    # Cross-day clears residual snooze and cooldown
+    strategy.snooze_alert("000002", cycles=20)
+    assert strategy._ordinary_alert_is_due("000002", "d") is False
+    clock.day = "2026-11-20"
+    assert strategy._ordinary_alert_is_due("000002", "d") is True
+
+
+def test_auto_loop_waiting_entry_timeout_rotates_back_to_idle(monkeypatch):
+    import datetime as _dt
+    import stock_live_strategy as module
+
+    strategy = object.__new__(module.StockLiveStrategy)
+    strategy._lock = threading.Lock()
+    strategy.auto_loop_enabled = True
+    strategy.batch_state = "WAITING_ENTRY"
+    strategy.batch_last_check = 0
+    strategy.batch_start_time = 100.0
+    strategy._batch_wait_timeout_sec = 3600.0
+    strategy.current_batch = ["000001"]
+    strategy.trading_logger = Mock()
+    strategy.trading_logger.get_trades.return_value = []
+
+    class FakeDatetime:
+        @classmethod
+        def now(cls):
+            return _dt.datetime(2026, 11, 19, 13, 30, 0)
+
+    monkeypatch.setattr(module, "datetime", SimpleNamespace(datetime=FakeDatetime))
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: 3800.0))
+
+    strategy._process_auto_loop(pd.DataFrame())
+    assert strategy.batch_state == "IDLE"
+    assert strategy.current_batch == []

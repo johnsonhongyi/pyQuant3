@@ -5534,15 +5534,33 @@ class StockLiveStrategy:
         """仅暂停该股票的普通弹窗与播报，保留实际信号时间。"""
         symbol = str(code).split('_', 1)[0].zfill(6)
         delay = max(0, cycles * self._alert_cooldown)
+        today_str = datetime.datetime.now().strftime('%Y-%m-%d')
         with self._lock:
+            self._reset_ordinary_alert_state_if_new_day_locked(today_str)
             self._alert_snoozed_until[symbol] = time.monotonic() + delay
         logger.info("Snoozed ordinary alerts for %s for %.0fs", symbol, delay)
 
+    def unsnooze_alert(self, code):
+        """手动或重选后恢复该股票的普通弹窗与播报。"""
+        symbol = str(code).split('_', 1)[0].zfill(6)
+        with self._lock:
+            self._alert_snoozed_until.pop(symbol, None)
+
+    def _reset_ordinary_alert_state_if_new_day_locked(self, today_str: str) -> None:
+        prev_day = getattr(self, '_ordinary_alert_day', None)
+        if prev_day != today_str:
+            if prev_day is not None:
+                self._alert_snoozed_until.clear()
+                self._ordinary_alert_at.clear()
+            self._ordinary_alert_day = today_str
+
     def _ordinary_alert_is_due(self, code, resample):
         now = time.monotonic()
+        today_str = datetime.datetime.now().strftime('%Y-%m-%d')
         symbol = str(code).split('_', 1)[0].zfill(6)
         key = (symbol, resample)
         with self._lock:
+            self._reset_ordinary_alert_state_if_new_day_locked(today_str)
             if self._alert_snoozed_until.get(symbol, 0) > now:
                 return False
             self._alert_snoozed_until.pop(symbol, None)
@@ -6196,6 +6214,7 @@ class StockLiveStrategy:
         elif restored_batch_today:
             # 其次找回今日观察名单 (Survival after restart)
             self.batch_state = "WAITING_ENTRY"
+            self.batch_start_time = time.time()
             self.current_batch = list(dict.fromkeys(restored_batch_today))
             msg = f"找回自动交易：记录到今日选出的 {len(restored_batch_today)} 只观察股"
             logger.info(msg)
@@ -6267,6 +6286,20 @@ class StockLiveStrategy:
                         self.batch_state = "IN_PROGRESS"
                     self._voice.say("目标股已建仓，进入持仓监控模式")
                     logger.debug(f"Auto Loop: State -> IN_PROGRESS. Holding {open_counts}")
+                else:
+                    wait_timeout = float(getattr(self, '_batch_wait_timeout_sec', 3600.0))
+                    start_ts = float(getattr(self, 'batch_start_time', 0.0) or 0.0)
+                    if start_ts <= 0:
+                        self.batch_start_time = now
+                    elif wait_timeout > 0 and (now - start_ts) >= wait_timeout:
+                        hm = datetime.datetime.now().strftime('%H:%M')
+                        if "09:30" <= hm <= "14:50":
+                            with self._lock:
+                                if not self.auto_loop_enabled or self.batch_state != state:
+                                    return
+                                self.current_batch = []
+                                self.batch_state = "IDLE"
+                            logger.info("Auto Loop: WAITING_ENTRY 超时(%.0fs)未建仓，回退 IDLE 准备重选下一批", now - start_ts)
 
             elif state == "IN_PROGRESS" and self._get_batch_open_count() == 0:
                 with self._lock:
@@ -6440,8 +6473,12 @@ class StockLiveStrategy:
                             pass
                     current_price = float(row.get('price', row.get('trade', 0)))
                     
-                    if code in self._monitored_stocks:
-                        stock_data = self._monitored_stocks[code]
+                    existing_key = (
+                        code if code in self._monitored_stocks
+                        else (f"{code}_d" if f"{code}_d" in self._monitored_stocks else None)
+                    )
+                    if existing_key is not None:
+                        stock_data = self._monitored_stocks[existing_key]
                         was_updated = False
                         # 保持原始加入价不变
                         if stock_data.get('create_price', 0) <= 0:
@@ -6527,7 +6564,8 @@ class StockLiveStrategy:
                     
                     # 同步到数据库
                     if hasattr(self, 'trading_logger') and self.trading_logger:
-                        data = self._monitored_stocks[code]
+                        target_key = existing_key if existing_key is not None else code
+                        data = self._monitored_stocks[target_key]
                         try:
                             self.trading_logger.log_voice_alert_config(
                                 code=code,
