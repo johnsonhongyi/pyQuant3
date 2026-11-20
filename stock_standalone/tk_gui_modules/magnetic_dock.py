@@ -27,6 +27,7 @@ import tempfile
 import time
 import weakref
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
@@ -342,6 +343,35 @@ def ensure_win32_topmost_noactivate(hwnd: int) -> None:
         )
     except Exception:
         pass
+
+
+@lru_cache(maxsize=1)
+def _win32_handle_queries():
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    user32.WindowFromPoint.argtypes = (wintypes.POINT,)
+    user32.WindowFromPoint.restype = wintypes.HWND
+    return user32, wintypes.RECT, wintypes.POINT
+
+
+def _win32_handle_is_frontmost(hwnd: int) -> bool:
+    if not hwnd or sys.platform != "win32":
+        return False
+    user32, rect_type, point_type = _win32_handle_queries()
+    root = user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT includes the Tk wrapper.
+    if not user32.IsWindowVisible(root) or not (user32.GetWindowLongW(root, -20) & 8):
+        return False
+    rect = rect_type()
+    if not user32.GetWindowRect(root, ctypes.byref(rect)):
+        return False
+    hit = user32.WindowFromPoint(point_type((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2))
+    return bool(hit and user32.GetAncestor(hit, 2) == root)
 
 
 # ==============================================================================
@@ -996,6 +1026,7 @@ def _create_qt_dock_handle_class():
             self._title: str = adapter.get_handle_title()
             self._full_title = self._title
             self._stats = ""
+            self._presentation = None
             self._accent = QColor(adapter.accent_color)
             self._hovered: bool = False
             self._group_count: int = 1
@@ -1019,6 +1050,11 @@ def _create_qt_dock_handle_class():
         def update_presentation(
             self, edge: str, rect: RectTuple, title: str, group_count: int = 1, *, full_title: str = ""
         ) -> None:
+            target = QRect(int(rect[0]), int(rect[1]), max(12, int(rect[2])), max(12, int(rect[3])))
+            presentation = (edge, title, full_title, group_count)
+            if self._presentation == presentation and self.geometry() == target:
+                return
+            self._presentation = presentation
             self._edge = edge
             self._full_title = full_title or title
             self._title, self._stats = _handle_caption(title, self._full_title)
@@ -1029,14 +1065,15 @@ def _create_qt_dock_handle_class():
                 f"悬停/单击：展开窗口\n"
                 f"F：自适应整理同侧分组 | Q：展开整组 / 收回把手 | 右键：更多"
             )
-            target = QRect(int(rect[0]), int(rect[1]), max(12, int(rect[2])), max(12, int(rect[3])))
             if self.geometry() != target:
                 self.setGeometry(target)
             self.update()
 
         def show_handle(self) -> None:
-            self.setWindowOpacity(0.96 if self._hovered else 0.86)
+            if self.isVisible() and _win32_handle_is_frontmost(int(self.winId())):
+                return
             if not self.isVisible():
+                self.setWindowOpacity(0.96 if self._hovered else 0.86)
                 self.show()
             if not _ensure_qt_window_visible(self):
                 return
@@ -1691,7 +1728,7 @@ class QtMagneticDockAdapter:
         w.is_hidden_state = True
         area = self.get_screen_area()
         try:
-            self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+            self.manager.refresh_group(area.screen_id, edge, sync_remote=not from_group_toggle)
             if not self.ensure_handle_visible():
                 raise RuntimeError("dock handle was not shown")
         except Exception:
@@ -1743,6 +1780,7 @@ class QtMagneticDockAdapter:
             self.group_pinned_open = True
             w._last_show_time = time.time()
             w._has_hovered_since_show = False
+            w.leave_ticks = 0
         else:
             self.group_pinned_open = False
 
@@ -1795,13 +1833,15 @@ class QtMagneticDockAdapter:
         if activate:
             w.activateWindow()
 
-        if edge in VALID_EDGES and not getattr(w, "stays_on_top", False):
-            hover_timer = getattr(w, "hover_timer", None)
-            if hover_timer is not None and not hover_timer.isActive():
+        hover_timer = getattr(w, "hover_timer", None)
+        if hover_timer is not None:
+            if from_group_toggle:
+                hover_timer.stop()
+            elif edge in VALID_EDGES and not self.is_stays_on_top() and not hover_timer.isActive():
                 hover_timer.start()
 
-        if edge in VALID_EDGES:
-            self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+        if edge in VALID_EDGES and not from_group_toggle:
+            self.manager.refresh_group(area.screen_id, edge)
 
         if self.on_after_show is not None:
             try:
@@ -1826,7 +1866,7 @@ class QtMagneticDockAdapter:
         if w is None:
             return
 
-        if getattr(w, "stays_on_top", False) or getattr(w, "is_hidden_state", False):
+        if self.group_pinned_open or self.is_stays_on_top() or self.is_hidden():
             hover_timer = getattr(w, "hover_timer", None)
             if hover_timer is not None and hover_timer.isActive():
                 hover_timer.stop()
@@ -1865,11 +1905,6 @@ class QtMagneticDockAdapter:
         in_window = w.frameGeometry().contains(mouse_pos)
         if in_window:
             w._has_hovered_since_show = True
-            w.leave_ticks = 0
-            return
-
-        # Q 键整组呼出锁定期间不自动收起，等待用户再次按 Q 一键收起整组
-        if self.group_pinned_open:
             w.leave_ticks = 0
             return
 
@@ -1945,7 +1980,7 @@ class QtMagneticDockAdapter:
         if not getattr(w, "is_hidden_state", False) and w.isVisible() and not w.isMinimized():
             self._apply_geometry(rect, animate=False)
             hover_timer = getattr(w, "hover_timer", None)
-            if hover_timer is not None and not hover_timer.isActive():
+            if hover_timer is not None and not self.group_pinned_open and not hover_timer.isActive():
                 hover_timer.start()
         self._trigger_save_state()
 
@@ -2111,6 +2146,7 @@ class TkMagneticDockHandle:
         self._title: str = adapter.get_handle_title()
         self._full_title = self._title
         self._stats = ""
+        self._presentation = None
         self._accent: str = adapter.accent_color
         self._hovered: bool = False
         self._hover_after_id: Optional[str] = None
@@ -2194,21 +2230,31 @@ class TkMagneticDockHandle:
     def update_presentation(
         self, edge: str, rect: RectTuple, title: str, group_count: int = 1, *, full_title: str = ""
     ) -> None:
+        old_top = self._top
+        if not self._ensure_widget() or self._top is None:
+            return
+        target = (int(rect[0]), int(rect[1]), max(14, int(rect[2])), max(14, int(rect[3])))
+        x, y, w, h = target
+        geometry = f"{w}x{h}+{x}+{y}"
+        presentation = (edge, target, title, full_title, group_count)
+        if self._top.geometry() != geometry:
+            self._top.geometry(geometry)
+        if old_top is self._top and self._presentation == presentation:
+            return
+        self._presentation = presentation
         self._edge = edge
-        self._rect = (int(rect[0]), int(rect[1]), max(14, int(rect[2])), max(14, int(rect[3])))
+        self._rect = target
         self._full_title = full_title or title
         self._title, self._stats = _handle_caption(title, self._full_title)
         self._group_count = max(1, int(group_count))
-        if not self._ensure_widget() or self._top is None:
-            return
-        x, y, w, h = self._rect
-        self._top.geometry(f"{w}x{h}+{x}+{y}")
         self._redraw()
 
     def show_handle(self) -> None:
         if not self._ensure_widget() or self._top is None:
             return
         try:
+            if _win32_handle_is_frontmost(int(self._top.winfo_id())):
+                return
             self._top.deiconify()
             self._top.attributes("-topmost", True)
             self._top.lift()
@@ -2503,7 +2549,7 @@ class TkMagneticDockAdapter:
             w.withdraw()
         except Exception:
             pass
-        self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+        self.manager.refresh_group(area.screen_id, edge, sync_remote=not from_group_toggle)
         return True
 
     def show_normal_position(self, *, from_group_toggle: bool = False, activate: bool = True) -> bool:
@@ -2546,8 +2592,8 @@ class TkMagneticDockAdapter:
                 w.focus_force()
         except Exception:
             pass
-        if edge in VALID_EDGES:
-            self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+        if edge in VALID_EDGES and not from_group_toggle:
+            self.manager.refresh_group(area.screen_id, edge)
         return True
 
     def apply_arranged_geometry(self, edge: str, rect: RectTuple) -> None:
@@ -2762,11 +2808,20 @@ class MagneticDockManager:
                 self._hide_group_members(screen_id, edge, members, broadcast=False)
 
         # 2. 如果本进程存在隐藏把手，检测跨进程同侧把手集合是否有增减并自愈置顶
-        docked = [ad for ad in self._adapters.values() if ad.is_eligible_for_group() and ad.is_hidden()]
-        groups = {(ad.get_screen_area().screen_id, ad.get_anchor_edge()) for ad in docked}
-        for screen_id, edge in groups:
+        eligible = [ad for ad in self._adapters.values() if ad.is_eligible_for_group()]
+        docked = [ad for ad in eligible if ad.is_hidden()]
+        if not docked:
+            return
+        groups = {}
+        for ad in eligible:
+            area = ad.get_screen_area()
+            key = (area.screen_id, ad.get_anchor_edge())
+            groups.setdefault(key, (area, []))[1].append(ad)
+        for (screen_id, edge), (area, members) in groups.items():
+            if not any(ad.is_hidden() for ad in members):
+                continue
             try:
-                self.refresh_group(screen_id, edge, show_handles=True, sync_remote=False)
+                self._refresh_group_members(screen_id, edge, area, members, sync_remote=False)
             except (RuntimeError, OSError):
                 logger.exception("磁吸把手刷新失败: %s %s", screen_id, edge)
         for ad in docked:
@@ -2838,7 +2893,22 @@ class MagneticDockManager:
                 self._sync_registry()
             return {}
 
-        area = members[0].get_screen_area()
+        return self._refresh_group_members(
+            screen_id, edge, members[0].get_screen_area(), members, show_handles=show_handles,
+            distribute_evenly=distribute_evenly, sync_remote=sync_remote,
+        )
+
+    def _refresh_group_members(
+        self,
+        screen_id: str,
+        edge: str,
+        area: ScreenWorkArea,
+        members: List[Any],
+        *,
+        show_handles: bool = True,
+        distribute_evenly: bool = False,
+        sync_remote: bool = True,
+    ) -> Dict[str, RectTuple]:
         remote_entries = self._registry.get_remote_entries_for_group(screen_id, edge)
         even = distribute_evenly or (screen_id, edge) in self._arranged_groups or any(
             rec.get("arranged") for rec in remote_entries

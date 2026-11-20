@@ -18,10 +18,11 @@ def merge_sparse_frame(cache, diff):
             rows = cache.index.get_indexer(common)
             aligned = diff.loc[common]
             groups = {}
-            for col in diff.columns:
-                dtype = cache[col].dtype
+            incoming_dtypes = aligned.dtypes
+            cached_dtypes = cache.dtypes.reindex(incoming_dtypes.index)
+            for col, dtype, incoming_dtype in zip(incoming_dtypes.index, cached_dtypes, incoming_dtypes):
                 if (isinstance(dtype, np.dtype) and dtype.kind in "biufc"
-                        and dtype == aligned[col].dtype):
+                        and dtype == incoming_dtype):
                     groups.setdefault(dtype.str, []).append(col)
             for cols in groups.values():
                 positions = cache.columns.get_indexer(cols)

@@ -526,7 +526,9 @@ def test_tk_signal_button_reopens_hidden_and_minimized_panel(qapp, monkeypatch, 
     from queue import SimpleQueue
     from PyQt6.QtCore import QCoreApplication, QEvent, Qt
     from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QWidget
     import signal_dashboard_panel as sdp
+    from tk_gui_modules import magnetic_dock
 
     monkeypatch.setattr(sdp, "WINDOW_CONFIG_FILE", dock_config)
     for name in ("_load_alert_history", "_save_alert_history", "_setup_bus_connection"):
@@ -571,7 +573,9 @@ def test_tk_signal_button_reopens_hidden_and_minimized_panel(qapp, monkeypatch, 
         table = panel.tabs.currentWidget()
         QTest.keyClick(table, Qt.Key.Key_Q)
         assert panel.isVisible() and dock.group_pinned_open
+        assert not panel.hover_timer.isActive()
         launch(host)
+        assert panel.hover_timer.isActive()
         QTest.keyClick(table, Qt.Key.Key_Q)
         assert panel.isVisible() and dock.group_pinned_open
         QTest.keyClick(table, Qt.Key.Key_Q)
@@ -585,11 +589,25 @@ def test_tk_signal_button_reopens_hidden_and_minimized_panel(qapp, monkeypatch, 
             hwnd = ctypes.c_void_p(int(dock.handle.winId()))
             user32.ShowWindow(hwnd, 0)
             assert dock.handle.isVisible() and not user32.IsWindowVisible(hwnd)
-            dock.manager.refresh_group(dock.screen_id, panel.anchor_edge)
+            dock.manager._on_cross_process_poll()
             assert user32.IsWindowVisible(hwnd)
+            qapp.processEvents()
+            cover = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                            | Qt.WindowType.WindowStaysOnTopHint)
+            try:
+                cover.setGeometry(dock.handle.geometry())
+                cover.show()
+                qapp.processEvents()
+                magnetic_dock.ensure_win32_topmost_noactivate(int(cover.winId()))
+                assert magnetic_dock._win32_handle_is_frontmost(int(cover.winId()))
+                assert not magnetic_dock._win32_handle_is_frontmost(hwnd.value)
+                dock.manager._on_cross_process_poll()
+                qapp.processEvents()
+                assert magnetic_dock._win32_handle_is_frontmost(hwnd.value)
+            finally:
+                cover.close()
         launch(host)
         assert panel.isVisible() and not dock.handle.isVisible()
-        from tk_gui_modules import magnetic_dock
 
         ensure_visible = magnetic_dock._ensure_qt_window_visible
         with monkeypatch.context() as scoped:
