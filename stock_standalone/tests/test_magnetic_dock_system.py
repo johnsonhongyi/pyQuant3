@@ -38,6 +38,26 @@ def qapp():
     return QApplication.instance() or QApplication(["magnetic-dock-test"])
 
 
+@pytest.fixture
+def dock_config(monkeypatch, tmp_path):
+    import sys_utils
+    from ats.ui import chart_widgets, daily_limit_up_dialog, dragon_monitor, hot_sector_leaderboard
+    from tk_gui_modules import window_mixin
+
+    config = str(tmp_path / "window_config.json")
+    get_conf_path = sys_utils.get_conf_path
+
+    def get_test_conf_path(name, *args, **kwargs):
+        if name == "window_config.json":
+            return config
+        return get_conf_path(name, *args, **kwargs)
+
+    monkeypatch.setattr(sys_utils, "get_conf_path", get_test_conf_path)
+    for module in (chart_widgets, daily_limit_up_dialog, dragon_monitor, hot_sector_leaderboard, window_mixin):
+        monkeypatch.setattr(module, "WINDOW_CONFIG_FILE", config)
+    return config
+
+
 def _rects_overlap(a, b) -> bool:
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
@@ -203,7 +223,9 @@ def test_arrange_windows_keeps_all_inside_safe_rect_and_aligned(edge, count):
 # ==============================================================================
 
 
-def test_cross_process_registry_handle_avoidance_and_commands(tmp_path):
+def test_cross_process_registry_handle_avoidance_and_commands(tmp_path, monkeypatch):
+    from tk_gui_modules import magnetic_dock
+
     reg_file = str(tmp_path / "dock_registry.json")
     reg_tk = CrossProcessDockRegistry(path=reg_file)
     reg_ats = CrossProcessDockRegistry(path=reg_file)
@@ -231,11 +253,51 @@ def test_cross_process_registry_handle_avoidance_and_commands(tmp_path):
     assert cmds == [("mon:0", "right", "hide")]
     # 同一 seq 不重复消费
     assert reg_ats.poll_remote_commands() == []
+    if magnetic_dock.sys.platform == "win32":
+        data = reg_tk._read_raw(force=True)
+        record = data["entries"]["tk_sig"]
+        record["updated_ts"] -= 60
+        assert reg_ats._prune_stale(data["entries"], record["updated_ts"] + 60) == {}
+        record["hwnd"] = 101
+        monkeypatch.setattr(magnetic_dock, "is_win32_hwnd_alive", lambda hwnd, pid: (hwnd, pid) == (101, 10001))
+        reg_tk._write_raw(data)
+        assert reg_ats.get_remote_entries_for_group("mon:0", "right")[0]["entry_id"] == "tk_sig"
+        monkeypatch.setattr(magnetic_dock, "is_win32_hwnd_alive", lambda hwnd, pid: False)
+        assert reg_ats.get_remote_entries_for_group("mon:0", "right") == []
 
 
 # ==============================================================================
 # 5. PyQt6 端到端集成：顶部可见把手 + 同侧分组 + F 整理 + Q 显隐翻转 + 置顶互斥
 # ==============================================================================
+
+
+@pytest.mark.parametrize("newer_q", [False, True])
+def test_registry_retries_failed_commands_in_order(tmp_path, monkeypatch, newer_q):
+    from tk_gui_modules import magnetic_dock
+
+    stamp = magnetic_dock.time.time()
+    monkeypatch.setattr(magnetic_dock.time, "time", lambda: stamp)
+    path = str(tmp_path / "dock_registry.json")
+    sender = CrossProcessDockRegistry(path)
+    peer = CrossProcessDockRegistry(path)
+    reader = CrossProcessDockRegistry(path)
+    sender._pid, peer._pid, reader._pid = 101, 202, 303
+    layout = {"window": [0.2, 0.0, 0.4, 0.3]}
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sender, "_write_raw", lambda data: False)
+        sender.publish_group_command("mon:0", "top", "arrange", layout=layout)
+        sender.publish_group_command("mon:0", "top", "hide")
+    assert reader.poll_remote_commands() == []
+    if newer_q:
+        peer.publish_group_command("mon:0", "top", "show")
+    sender.poll_remote_commands()
+    commands = reader.poll_remote_commands(include_layout=True)
+    assert ("mon:0", "top", "arrange", layout) in commands
+    assert ("mon:0", "top", "show" if newer_q else "hide", None) in commands
+    assert len(commands) == 2
+    assert reader.poll_remote_commands() == []
+    sender.publish_group_command("mon:0", "top", "hide" if newer_q else "show")
+    assert reader.poll_remote_commands() == [("mon:0", "top", "hide" if newer_q else "show")]
 
 
 def _make_dummy_dock_widget(title: str):
@@ -350,9 +412,9 @@ def test_qt_top_edge_handle_visible_and_group_f_q_cycle(qapp):
         qapp.processEvents()
         for w in (w1, w2, w3):
             assert w.anchor_edge == "top"
-            ng = w.normal_geometry
-            assert ng.top() == sy
-            assert ng.left() >= sx and ng.left() + ng.width() <= sx + sw
+            frame = w.frameGeometry()
+            assert frame.top() == sy
+            assert frame.left() >= sx and frame.left() + frame.width() <= sx + sw
 
         # 再次按 Q 键 -> 同侧顶部分组 3 个窗口全部一键磁吸隐藏，把手重新可见
         ev_q2 = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier)
@@ -381,22 +443,24 @@ def test_qt_top_edge_handle_visible_and_group_f_q_cycle(qapp):
         qapp.processEvents()
 
 
-def test_signal_dashboard_and_fusion_ladder_share_same_edge_group(qapp, monkeypatch, tmp_path):
+def test_signal_dashboard_and_fusion_ladder_share_same_edge_group(qapp, monkeypatch, dock_config):
     """验证 TK 信号面板 (SignalDashboardPanel) 与 ATS 融合梯队 (FusionLadderDialog) 同侧协同 F/Q。"""
     import global_favorites
     import signal_dashboard_panel as sdp_mod
     from ats.ui.fusion_ladder_dialog import FusionLadderDialog
     from PyQt6.QtCore import Qt
-    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtTest import QTest
 
-    cfg_path = str(tmp_path / "window_config.json")
-    monkeypatch.setattr(sdp_mod, "WINDOW_CONFIG_FILE", cfg_path)
+    monkeypatch.setattr(sdp_mod, "WINDOW_CONFIG_FILE", dock_config)
     monkeypatch.setattr(sdp_mod.VolumeDetailsDialog, "_load_stays_on_top", lambda self: False)
     monkeypatch.setattr(sdp_mod.VolumeDetailsDialog, "load_window_position_qt", lambda *a, **k: None)
     monkeypatch.setattr(sdp_mod.SignalDashboardPanel, "load_window_position_qt", lambda *a, **k: None)
     for name in ("_load_alert_history", "_setup_bus_connection", "_save_alert_history",
                  "_save_ui_state", "_restore_ui_state"):
         monkeypatch.setattr(sdp_mod.SignalDashboardPanel, name, lambda *a, **k: None)
+    # 日历和热榜的数据线程与磁吸交互无关，避免 teardown 提前销毁工作线程。
+    for name in ("_refresh_replay_days", "_refresh_visible_shadow_tab", "_startup_init_scan"):
+        monkeypatch.setattr(FusionLadderDialog, name, lambda *a, **k: None)
 
     panel = sdp_mod.SignalDashboardPanel()
     ladder = FusionLadderDialog()
@@ -414,19 +478,21 @@ def test_signal_dashboard_and_fusion_ladder_share_same_edge_group(qapp, monkeypa
         assert panel.anchor_edge == "right"
         assert ladder.anchor_edge == "right"
 
-        # F 键自适应整理同侧右侧分组
-        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_F, Qt.KeyboardModifier.NoModifier))
+        # 焦点在真实表格内，经过 Qt 键盘派发。
+        table = panel.tabs.currentWidget()
+        QTest.keyClick(table, Qt.Key.Key_F)
         qapp.processEvents()
-        assert panel.normal_geometry.x() + panel.normal_geometry.width() == sx + sw
-        assert ladder.normal_geometry.x() + ladder.normal_geometry.width() == sx + sw
+        assert panel.frameGeometry().right() + 1 == sx + sw
+        assert ladder.frameGeometry().right() + 1 == sx + sw
+        assert panel.frameGeometry().top() != ladder.frameGeometry().top()
 
         # Q 键首次置前 -> 再按 Q 键同侧一起磁吸隐藏为不重叠把手
-        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        QTest.keyClick(table, Qt.Key.Key_Q)
         qapp.processEvents()
         assert panel.is_hidden_state is False
         assert ladder.is_hidden_state is False
 
-        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        QTest.keyClick(table, Qt.Key.Key_Q)
         qapp.processEvents()
         assert panel.is_hidden_state is True
         assert ladder.is_hidden_state is True
@@ -435,8 +501,10 @@ def test_signal_dashboard_and_fusion_ladder_share_same_edge_group(qapp, monkeypa
         hl = ladder._magnetic_dock.handle.geometry()
         assert not _rects_overlap((hp.x(), hp.y(), hp.width(), hp.height()), (hl.x(), hl.y(), hl.width(), hl.height()))
 
-        # 再次 Q 键 -> 两个窗口同时恢复最前显示
-        panel.keyPressEvent(QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier))
+        QTest.mouseClick(panel._magnetic_dock.handle, Qt.MouseButton.LeftButton)
+        assert panel.isVisible()
+        assert ladder.is_hidden_state
+        QTest.keyClick(table, Qt.Key.Key_Q)
         qapp.processEvents()
         assert panel.is_hidden_state is False
         assert ladder.is_hidden_state is False
@@ -448,7 +516,358 @@ def test_signal_dashboard_and_fusion_ladder_share_same_edge_group(qapp, monkeypa
         qapp.processEvents()
 
 
-def test_all_ats_magnetic_dialogs_top_and_bottom_dock_handles(qapp):
+def test_tk_signal_button_reopens_hidden_and_minimized_panel(qapp, monkeypatch, dock_config):
+    import ast
+    import ctypes
+    import json
+    import logging
+    import traceback
+    from pathlib import Path
+    from queue import SimpleQueue
+    from PyQt6.QtCore import QCoreApplication, QEvent, Qt
+    from PyQt6.QtTest import QTest
+    import signal_dashboard_panel as sdp
+
+    monkeypatch.setattr(sdp, "WINDOW_CONFIG_FILE", dock_config)
+    for name in ("_load_alert_history", "_save_alert_history", "_setup_bus_connection"):
+        monkeypatch.setattr(sdp.SignalDashboardPanel, name, lambda *a, **kw: None)
+    screen = qapp.primaryScreen().availableGeometry()
+    Path(dock_config).write_text(json.dumps({
+        "signal_dashboard_panel": dict(x=screen.x() + 80, y=screen.y(), width=600, height=420,
+                                       anchor_edge="top", is_hidden_state=True),
+        sdp.SETTINGS_SECTION: {"active_tab_index": 0},
+    }), encoding="utf-8")
+    opened = []
+    namespace = {
+        "toast_message": lambda host, message: opened.append(host._signal_dashboard_win.isVisible()),
+        "logger": logging.getLogger(__name__),
+        "traceback": traceback,
+    }
+    # Run the toolbar's real entry point without starting market services.
+    monitor = ast.parse(Path("instock_MonitorTK.py").read_text(encoding="utf-8-sig"))
+    owner = next(node for node in monitor.body if isinstance(node, ast.ClassDef) and node.name == "StockMonitorApp")
+    entry = next(node for node in owner.body if getattr(node, "name", "") == "open_live_signal_viewer")
+    alive = next(node for node in monitor.body if getattr(node, "name", "") == "is_qt_win_alive")
+    exec(compile(ast.Module(body=[alive, entry], type_ignores=[]), "instock_MonitorTK.py", "exec"), namespace)
+    host = SimpleNamespace(
+        bind=lambda *a, **kw: None, _on_signal_dashboard_dock_key=lambda event: None,
+        tk_dispatch_queue=SimpleQueue(), _aggregate_market_dashboard_stats=lambda **kw: None,
+    )
+    launch = namespace["open_live_signal_viewer"]
+    user32 = ctypes.windll.user32 if qapp.platformName() == "windows" else None
+    launch(host)
+    panel = host._signal_dashboard_win
+    dock = panel._magnetic_dock
+    try:
+        QTest.qWait(350)
+        assert panel.isVisible() and not panel.is_hidden_state
+        assert panel.anchor_edge == "top"
+        if user32 is not None:
+            hwnd = ctypes.c_void_p(int(panel.winId()))
+            user32.ShowWindow(hwnd, 0)
+            assert panel.isVisible() and not user32.IsWindowVisible(hwnd)
+            launch(host)
+            assert user32.IsWindowVisible(hwnd)
+        table = panel.tabs.currentWidget()
+        QTest.keyClick(table, Qt.Key.Key_Q)
+        assert panel.isVisible() and dock.group_pinned_open
+        launch(host)
+        QTest.keyClick(table, Qt.Key.Key_Q)
+        assert panel.isVisible() and dock.group_pinned_open
+        QTest.keyClick(table, Qt.Key.Key_Q)
+        assert panel.is_hidden_state and dock.handle.isVisible() and not panel.isVisible()
+        # A delayed activation notification must not reopen a panel after docking.
+        with monkeypatch.context() as scoped:
+            scoped.setattr(panel, "isActiveWindow", lambda: True)
+            QCoreApplication.sendEvent(panel, QEvent(QEvent.Type.ActivationChange))
+        assert panel.is_hidden_state and dock.handle.isVisible() and not panel.isVisible()
+        if user32 is not None:
+            hwnd = ctypes.c_void_p(int(dock.handle.winId()))
+            user32.ShowWindow(hwnd, 0)
+            assert dock.handle.isVisible() and not user32.IsWindowVisible(hwnd)
+            dock.manager.refresh_group(dock.screen_id, panel.anchor_edge)
+            assert user32.IsWindowVisible(hwnd)
+        launch(host)
+        assert panel.isVisible() and not dock.handle.isVisible()
+        from tk_gui_modules import magnetic_dock
+
+        ensure_visible = magnetic_dock._ensure_qt_window_visible
+        with monkeypatch.context() as scoped:
+            scoped.setattr(magnetic_dock, "_ensure_qt_window_visible",
+                           lambda widget: widget is not dock.handle and ensure_visible(widget))
+            assert not dock.hide_to_edge()
+        assert panel.isVisible() and not panel.is_hidden_state
+        if user32 is not None:
+            assert user32.IsWindowVisible(ctypes.c_void_p(int(panel.winId())))
+        assert dock.hide_to_edge()
+        with monkeypatch.context() as scoped:
+            scoped.setattr(magnetic_dock, "_ensure_qt_window_visible",
+                           lambda widget: widget is not dock.handle and ensure_visible(widget))
+            dock.manager._on_cross_process_poll()
+        assert panel.isVisible() and not panel.is_hidden_state and not dock.handle.isVisible()
+        if user32 is not None:
+            assert user32.IsWindowVisible(ctypes.c_void_p(int(panel.winId())))
+        panel.showMinimized()
+        launch(host)
+        assert panel.isVisible() and not panel.isMinimized()
+        with monkeypatch.context() as scoped:
+            scoped.setattr(dock, "show_normal_position", lambda: False)
+            launch(host)
+        assert host._signal_dashboard_win is not panel
+        assert host._signal_dashboard_win.isVisible()
+        if user32 is not None:
+            assert user32.IsWindowVisible(ctypes.c_void_p(int(host._signal_dashboard_win.winId())))
+        assert opened == [True] * (6 if user32 is not None else 5)
+    finally:
+        if host._signal_dashboard_win is not panel:
+            host._signal_dashboard_win.close()
+            host._signal_dashboard_win.deleteLater()
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+
+def test_ipo_detector_docks_and_restores_existing_layout(qapp, monkeypatch, tmp_path):
+    import json
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from ats.network import tk_ipc_subscriber
+    from ats.ui import ipo_subnew_detector_dialog as ipo
+    from tk_gui_modules import magnetic_dock
+
+    monkeypatch.setenv("INSTOCK_APP_ROOT", str(tmp_path))
+    monkeypatch.setattr(magnetic_dock, "_GLOBAL_MANAGER", MagneticDockManager(CrossProcessDockRegistry(None)))
+    path = tmp_path / "ipo_layout.json"
+    monkeypatch.setattr(ipo, "get_ipo_detector_layout_file", lambda: str(path))
+    monkeypatch.setattr(ipo, "load_config_node", lambda _key, default: default)
+    monkeypatch.setattr(ipo, "is_stock_actually_listed", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(tk_ipc_subscriber, "get_ipo_ipc_subscriber",
+                        lambda **_kwargs: SimpleNamespace(_listener_running=True, get_current_df=lambda _codes: None))
+    dialog_type = ipo.IPOSubnewDetectorDialog
+    monkeypatch.setattr(dialog_type, "_check_is_trading_time", lambda self: (False, "test"))
+    monkeypatch.setattr(dialog_type, "_check_today_ipo_subscriptions", lambda self: None)
+    shortcuts = []
+    monkeypatch.setattr(dialog_type, "_on_shortcut_f_linkage", lambda self: shortcuts.append("link"))
+    monkeypatch.setattr(dialog_type, "_on_shortcut_q_rearrange", lambda self: shortcuts.append("tile"))
+    screen = qapp.primaryScreen().availableGeometry()
+    path.write_text(json.dumps({
+        "monitored_codes": ["301689"],
+        "geometry": {"x": screen.x() + 70, "y": screen.y() + 100, "width": 950, "height": 320},
+    }), encoding="utf-8")
+
+    window = dialog_type()
+    try:
+        window.show()
+        window.activateWindow()
+        window.table.setFocus()
+        QTest.qWait(100)
+        assert window.anchor_edge is None and window.monitored_codes == ["301689"]
+        QTest.keyClick(window.table, Qt.Key.Key_F, Qt.KeyboardModifier.AltModifier)
+        QTest.keyClick(window.table, Qt.Key.Key_Q, Qt.KeyboardModifier.AltModifier)
+        assert shortcuts == ["link", "tile"]
+        window.move(screen.x() + 70, screen.y())
+        QTest.qWait(360)
+        assert window.anchor_edge == "top"
+        QTest.keyClick(window.table, Qt.Key.Key_F)
+        QTest.keyClick(window.table, Qt.Key.Key_Q)
+        assert window.isVisible() and window._magnetic_dock.group_pinned_open
+        QTest.keyClick(window.table, Qt.Key.Key_Q)
+        assert not window.isVisible() and window._magnetic_dock.ensure_handle_visible()
+        assert shortcuts == ["link", "tile"]
+    finally:
+        window.close()
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["geometry"]["anchor_edge"] == "top" and saved["geometry"]["is_hidden_state"]
+    assert saved["monitored_codes"] == ["301689"]
+
+    restored = dialog_type()
+    try:
+        restored.show()
+        QTest.qWait(230)
+        dock = restored._magnetic_dock
+        assert dock.is_hidden() and dock.ensure_handle_visible()
+        QTest.mouseClick(dock.handle, Qt.MouseButton.LeftButton)
+        assert restored.isVisible() and not dock.is_hidden()
+    finally:
+        restored.close()
+        restored.deleteLater()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_f_and_q_share_layout_and_restore_state_with_remote_windows(qapp, monkeypatch, tmp_path):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from tk_gui_modules import magnetic_dock
+
+    path = str(tmp_path / "dock_registry.json")
+    first = MagneticDockManager(CrossProcessDockRegistry(path))
+    second = MagneticDockManager(CrossProcessDockRegistry(path))
+    first._registry._pid, second._registry._pid = 101, 202
+    monkeypatch.setattr(magnetic_dock, "is_win32_hwnd_alive", lambda *args: True)
+    windows = []
+    try:
+        for manager in (first, second):
+            monkeypatch.setattr(magnetic_dock, "_GLOBAL_MANAGER", manager)
+            win = _make_dummy_dock_widget("同侧窗口")
+            windows.append(win)
+            win.show()
+            dock = win._magnetic_dock
+            sx, sy, sw, _ = dock.get_screen_area().safe_rect
+            dock.apply_arranged_frame("right", (sx + sw - 360, sy + 40, 360, 230))
+            manager._sync_registry()
+        QTest.keyClick(windows[0], Qt.Key.Key_F)
+        second._on_cross_process_poll()
+        qapp.processEvents()
+        one, two = (w.frameGeometry() for w in windows)
+        assert one.right() == two.right()
+        assert not one.intersects(two)
+        source, restored = (w._magnetic_dock for w in windows)
+        assert first.toggle_group_for_adapter(source) == "show"
+        second._on_cross_process_poll()
+        restored.restore_snapshot_geometry(restored.get_normal_rect(), edge="right", hidden=True)
+        assert restored.is_hidden()
+        assert first.toggle_group_for_adapter(source) == "show"
+        second._on_cross_process_poll()
+        assert not restored.is_hidden()
+        restored.restore_snapshot_geometry(restored.get_normal_rect(), edge="right", hidden=True)
+        assert first.toggle_group_for_adapter(source) == "show"
+        # Q can be pressed again before the remote process receives the first command.
+        assert first.toggle_group_for_adapter(source) == "hide"
+        first._on_cross_process_poll()
+        second._on_cross_process_poll()
+        assert source.is_hidden() and restored.is_hidden()
+        one, two = (w._magnetic_dock.handle.geometry() for w in windows)
+        assert not one.intersects(two)
+        assert abs(one.center().y() - two.center().y()) > min(one.height(), two.height())
+    finally:
+        for win in windows:
+            win.close()
+            win.deleteLater()
+        qapp.processEvents()
+
+
+def test_ats_snapshot_restores_hidden_handle_and_host_keys(qapp, monkeypatch, tmp_path):
+    import json
+
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QLineEdit, QMainWindow, QTableWidget
+    from ats.ui.ats_window_manager import ATSWindowManager
+
+    host = QMainWindow()
+    table = QTableWidget(2, 2)
+    host.setCentralWidget(table)
+    window = _make_dummy_dock_widget("历史磁吸窗口")
+    dock = window._magnetic_dock
+    manager = ATSWindowManager()
+    config = str(tmp_path / "window_config.json")
+    monkeypatch.setattr(manager, "_get_dpi_scale_config_files", lambda: [config])
+    monkeypatch.setattr(manager, "_config_file", config)
+    monkeypatch.setattr(manager, "collect_all_ats_windows", lambda *_: {"ats_main_window": host, "dock": window})
+    try:
+        sx, sy, _, _ = dock.get_screen_area().safe_rect
+        host.show()
+        window.show()
+        window.setGeometry(sx + 80, sy, 420, 260)
+        dock.manager.register_qt_host(host)
+        host.activateWindow()
+        table.setFocus()
+        QTest.keyClick(table, Qt.Key.Key_F)
+        assert window.anchor_edge == "top"
+        dock.hide_to_edge()
+        snapshot = manager.save_snapshot(main_window=host)["snapshot_data"]
+        assert snapshot["windows"]["dock"].get("anchor_edge") == "top"
+
+        dock.undock_to_free_window()
+        assert manager.restore_snapshot(main_window=host)[0] == 2
+        QTest.qWait(520)
+        assert window.anchor_edge == "top"
+        assert not window.isVisible() and dock.handle.isVisible()
+
+        # 旧版快照只保存了隐藏状态，兼容从原窗口位置恢复边缘。
+        config_file = tmp_path / "window_config.json"
+        config_data = json.loads(config_file.read_text(encoding="utf-8"))
+        group = f"ats_screen_group_{manager.get_current_screen_count()}"
+        config_data[group]["snapshot_1"]["windows"]["dock"].pop("anchor_edge")
+        config_file.write_text(json.dumps(config_data), encoding="utf-8")
+        dock.undock_to_free_window()
+        assert manager.restore_snapshot(main_window=host)[0] == 2
+        assert window.anchor_edge == "top" and dock.handle.isVisible()
+
+        dock.manager.register_qt_host(host)
+        host.activateWindow()
+        editor = QLineEdit()
+        table.setCellWidget(0, 0, editor)
+        editor.setFocus()
+        QTest.keyClick(editor, Qt.Key.Key_Q)
+        assert editor.text() == "q" and dock.is_hidden()
+        table.setFocus()
+        QTest.keyClick(table, Qt.Key.Key_F)
+        arranged_handle = dock.handle.geometry()
+        dock.manager._on_cross_process_poll()
+        assert dock.handle.geometry() == arranged_handle
+        QTest.keyClick(table, Qt.Key.Key_Q)
+        assert window.isVisible() and dock.group_pinned_open
+        QTest.keyClick(window, Qt.Key.Key_Q)
+        assert not window.isVisible() and dock.handle.isVisible()
+        QTest.mouseClick(dock.handle, Qt.MouseButton.LeftButton)
+        assert window.isVisible() and window.anchor_edge == "top"
+        dock.prepare_restored_dock(True)
+        dock.show_normal_position()
+        QTest.qWait(100)
+        assert window.isVisible() and window.anchor_edge == "top"
+    finally:
+        window.close()
+        window.deleteLater()
+        host.close()
+        host.deleteLater()
+        qapp.processEvents()
+
+
+@pytest.mark.parametrize("edge", ["top", "left"])
+def test_distribution_handles_show_bucket_and_live_stats(qapp, dock_config, edge):
+    from PyQt6.QtGui import QFont, QFontMetrics
+    from ats.ui.chart_widgets import DistributionDetailsDialog
+    from tk_gui_modules.magnetic_dock import _fit_handle_caption
+
+    down = DistributionDetailsDialog(bucket_idx=2, parent=None)
+    up = DistributionDetailsDialog(bucket_idx=9, parent=None)
+    try:
+        down._update_window_title_and_stats(0, 1667)
+        up._update_window_title_and_stats(41, 41)
+        handles = []
+        for window in (down, up):
+            window.show()
+            qapp.processEvents()
+            dock = window._magnetic_dock
+            dock.apply_arranged_frame(edge, dock.get_arrange_spec().rect)
+            assert dock.hide_to_edge()
+            handles.append(dock.handle)
+        font = QFont("Microsoft YaHei", 8)
+        font.setBold(True)
+        measure = QFontMetrics(font).horizontalAdvance
+        expected = (("跌幅4–6%", "0/1667"), ("涨幅>8%", "41只"))
+        for window, handle, (bucket, count) in zip((down, up), handles, expected):
+            assert (handle._title, handle._stats) == (bucket, count)
+            assert window.windowTitle() in handle.toolTip()
+            length = handle.width() if edge == "top" else handle.height()
+            assert _fit_handle_caption(bucket, count, length - 14, measure) == f"{bucket} · {count}"
+            assert not handle.grab().isNull()
+        assert not handles[0].geometry().intersects(handles[1].geometry())
+
+        down._update_window_title_and_stats(7, 1667)
+        down._magnetic_dock.manager._on_cross_process_poll()
+        assert handles[0]._stats == "7/1667"
+        assert handles[1]._stats == "41只"
+    finally:
+        for window in (down, up):
+            window.close()
+            window.deleteLater()
+        qapp.processEvents()
+
+
+def test_all_ats_magnetic_dialogs_top_and_bottom_dock_handles(qapp, dock_config):
     """验证 ATS 核心磁吸弹窗 (今日涨停/龙头追踪/热门板块/涨跌分布/轮动挖掘) 均已接入统一把手、F/Q 与顶部可见修复。"""
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QKeyEvent

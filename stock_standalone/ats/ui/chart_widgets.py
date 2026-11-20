@@ -1667,6 +1667,7 @@ class DistributionBarChart(QWidget):
             if idx == 999:
                 dialog.header_label.setText("🔍 过滤数据查看 | ⏳ 正在等待数据或公式输入...")
             else:
+                dialog._update_window_title_and_stats(0, 0)
                 dialog.header_label.setText("📊 涨跌分布个股明细 | ⏳ 正在等待数据同步...")
         
         if idx == 999:
@@ -1692,23 +1693,6 @@ class DistributionBarChart(QWidget):
             dialog.setWindowTitle(title)
             if df_filtered is not None and not df_filtered.empty:
                 dialog.header_label.setText(f"🔍 过滤数据查看 | {display_text}")
-        else:
-            bucket_names = [
-                "跌幅超 8% (<-8%)",
-                "跌幅 6% 至 8% (-8% ~ -6%)",
-                "跌幅 4% 至 6% (-6% ~ -4%)",
-                "跌幅 2% 至 4% (-4% ~ -2%)",
-                "跌幅 0% 至 2% (-2% ~ 0%)",
-                "涨幅 0% 至 2% (0% ~ +2%)",
-                "涨幅 2% 至 4% (+2% ~ +4%)",
-                "涨幅 4% 至 6% (+4% ~ +6%)",
-                "涨幅 6% 至 8% (+6% ~ +8%)",
-                "涨幅超 8% (>+8%)"
-            ]
-            title = f"📊 涨跌分布个股明细 | {bucket_names[idx]} (共 {len(df_filtered) if df_filtered is not None else 0} 只)"
-            dialog.setWindowTitle(title)
-            if df_filtered is not None and not df_filtered.empty:
-                dialog.header_label.setText(f"📊 涨跌分布 ({bucket_names[idx]}) | 双击行切换/联动")
         
         # 如果有保存的磁吸和隐藏状态，在 show 前进行恢复
         if restore_state:
@@ -1739,8 +1723,7 @@ class DistributionBarChart(QWidget):
                     dialog.setWindowOpacity(1.0)
                     # 恢复隐藏状态：使用统一自适应置顶把手条，避免推到屏幕外不可见/穿屏
                     is_hidden = restore_state.get("is_hidden_state", False)
-                    if is_hidden and dialog.anchor_edge in ("top", "bottom", "left", "right"):
-                        QTimer.singleShot(80, dialog.hide_to_edge)
+                    dialog._magnetic_dock.prepare_restored_dock(is_hidden)
             except Exception as e:
                 print(f"[DistributionBarChart] Error restoring window geometry: {e}")
                 
@@ -1897,22 +1880,6 @@ class DistributionBarChart(QWidget):
                             title = f"🔍 过滤数据查看 | {display_text} (共 {match_count} 只)"
                             d.setWindowTitle(title)
                             d.header_label.setText(f"🔍 过滤数据查看 | {display_text}")
-                        else:
-                            bucket_names = [
-                                "跌幅超 8% (<-8%)",
-                                "跌幅 6% 至 8% (-8% ~ -6%)",
-                                "跌幅 4% 至 6% (-6% ~ -4%)",
-                                "跌幅 2% 至 4% (-4% ~ -2%)",
-                                "跌幅 0% 至 2% (-2% ~ 0%)",
-                                "涨幅 0% 至 2% (0% ~ +2%)",
-                                "涨幅 2% 至 4% (+2% ~ +4%)",
-                                "涨幅 4% 至 6% (+4% ~ +6%)",
-                                "涨幅 6% 至 8% (+6% ~ +8%)",
-                                "涨幅超 8% (>+8%)"
-                            ]
-                            title = f"📊 涨跌分布个股明细 | {bucket_names[d.bucket_idx]} (共 {len(df_filtered)} 只)"
-                            d.setWindowTitle(title)
-                            d.header_label.setText(f"📊 涨跌分布 ({bucket_names[d.bucket_idx]}) | 双击行切换/联动")
             except Exception as e:
                 print(f"[DistributionBarChart] Broadcast update error: {e}")
                 

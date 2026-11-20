@@ -645,7 +645,14 @@ class WindowMixin:
                     if hasattr(win, 'winfo_geometry') or (hasattr(win, 'geometry') and not hasattr(win, 'windowHandle')):
                         ensure_window_restored_and_visible(win, w, h, x, y)
                     elif hasattr(win, 'setGeometry'):
-                        if hasattr(win, 'anchor_edge') and hasattr(win, 'normal_geometry'):
+                        from tk_gui_modules.magnetic_dock import QtMagneticDockAdapter
+
+                        dock = getattr(win, '_magnetic_dock', None)
+                        if isinstance(dock, QtMagneticDockAdapter):
+                            dock.restore_snapshot_geometry(
+                                (x, y, w, h), edge=pos.get('anchor_edge', dock.get_anchor_edge()), hidden=False
+                            )
+                        elif hasattr(win, 'anchor_edge') and hasattr(win, 'normal_geometry'):
                             hover_timer = getattr(win, 'hover_timer', None)
                             hover_was_active = hover_timer is not None and hover_timer.isActive()
                             for timer_name in ('snap_timer', 'hover_timer'):
@@ -673,9 +680,6 @@ class WindowMixin:
                             hover_timer = getattr(win, 'hover_timer', None)
                             if hover_timer is not None and (win.anchor_edge or hover_was_active):
                                 hover_timer.start()
-                            dock_adapter = getattr(win, '_magnetic_dock', None)
-                            if dock_adapter is not None and hasattr(dock_adapter, 'on_snapshot_restored'):
-                                dock_adapter.on_snapshot_restored()
                         else:
                             win.setGeometry(x, y, w, h)
 

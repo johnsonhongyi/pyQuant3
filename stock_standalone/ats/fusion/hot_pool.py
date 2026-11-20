@@ -2485,7 +2485,7 @@ class HotPoolState:
 # 6. 跨进程原子持久化与开盘恢复工具函数
 # =====================================================================
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 _hot_pool_writer_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="HotPoolAsyncWriter")
 
@@ -2504,6 +2504,8 @@ _CLOSED_MIRROR_REVISION: Dict[Tuple[str, str], str] = {}
 _ACTIVE_RAM_LOCAL_PAIRS: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
 _FORCE_LOCAL_MIRROR = False
 _TEST_ALLOW_RAMDISK_MIRROR = False
+# The worker can spend up to 30 seconds on one request.
+HOT_POOL_SHUTDOWN_TIMEOUT = 35.0
 
 
 def _stat_sig(path: str) -> Optional[Tuple[int, int, int]]:
@@ -2576,16 +2578,21 @@ def _verify_committed_manifest_files(target_dir: str, day: str, expected_tuple) 
 
 
 def _extract_last_valid_ts_fast(path: str) -> float:
+    return _extract_snapshot_order_fast(path)[0]
+
+
+def _extract_snapshot_order_fast(path: str) -> Tuple[float, int]:
     """极速提取磁盘快照的 last_valid_ts（只读头部 512 字节，避免全量解析几十 MB JSON）。"""
     import re
     with open(path, "r", encoding="utf-8") as f:
         head = f.read(512)
     m = re.search(r'"last_valid_ts"\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)', head)
     if m:
-        return _finite(m.group(1))
+        captured = re.search(r'"snapshot_captured_ns"\s*:\s*([0-9]+)', head)
+        return _finite(m.group(1)), int(captured.group(1)) if captured else 0
     with open(path, "r", encoding="utf-8") as f:
         previous = json.load(f)
-    return _finite(previous.get("last_valid_ts"))
+    return _finite(previous.get("last_valid_ts")), int(previous.get("snapshot_captured_ns") or 0)
 
 
 def save_hot_pool_state_async(
@@ -2646,56 +2653,66 @@ def _mirror_hot_pool_to_local(ram_dir: str, local_dir: str, day: str) -> bool:
     """将 RAMDisk 上已落盘的压缩检查点无重编码原子镜像到本地 SSD 目录。"""
     import shutil
     from ats.persistence_lock import directory_write_lock, replace_with_retry
-    ram_manifest_path = os.path.join(ram_dir, f"hot_pool_{day}.json")
+    from ats.snapshot_codec import snapshot_order
+
+    base = f"hot_pool_{day}"
+    ram_manifest_path = os.path.join(ram_dir, base + ".json")
     if not os.path.exists(ram_manifest_path):
         return False
-    try:
-        with open(ram_manifest_path, "r", encoding="utf-8") as f:
-            ram_manifest = json.load(f)
-    except Exception:
-        return False
-    cp_name = ram_manifest.get("checkpoint")
-    ui_name = ram_manifest.get("ui")
-    if not isinstance(cp_name, str) or not isinstance(ui_name, str):
-        return False
-    ram_cp = os.path.join(ram_dir, os.path.basename(cp_name))
-    ram_ui = os.path.join(ram_dir, os.path.basename(ui_name))
-    if not (os.path.exists(ram_cp) and os.path.exists(ram_ui)):
-        return False
-
-    os.makedirs(local_dir, exist_ok=True)
-    local_manifest_path = os.path.join(local_dir, f"hot_pool_{day}.json")
+    local_manifest_path = os.path.join(local_dir, base + ".json")
     cp_tmp = ui_tmp = manifest_tmp = None
     try:
-        with directory_write_lock(local_dir):
+        # Hold the source generation stable while copying its two slot files.
+        with directory_write_lock(ram_dir), directory_write_lock(local_dir):
+            with open(ram_manifest_path, "r", encoding="utf-8") as f:
+                ram_manifest = json.load(f)
+            if not _slot_names_exist(ram_dir, ram_manifest):
+                return False
+            ram_cp = os.path.join(ram_dir, os.path.basename(ram_manifest["checkpoint"]))
+            ram_ui = os.path.join(ram_dir, os.path.basename(ram_manifest["ui"]))
+            local_slot = 0
             if os.path.exists(local_manifest_path):
                 try:
                     with open(local_manifest_path, "r", encoding="utf-8") as f:
                         local_manifest = json.load(f)
+                    local_slot = 0 if local_manifest.get("slot") == 1 else 1
                     if (
                         local_manifest.get("snapshot_revision") == ram_manifest.get("snapshot_revision")
                         and _slot_names_exist(local_dir, local_manifest)
                     ):
                         return True
-                    if _finite(local_manifest.get("last_valid_ts")) > _finite(ram_manifest.get("last_valid_ts")):
-                        return True
-                except Exception:
+                    if snapshot_order(local_manifest) > snapshot_order(ram_manifest):
+                        return local_manifest.get("schema_version") != 3 or _slot_names_exist(local_dir, local_manifest)
+                except (OSError, ValueError, TypeError, AttributeError):
                     pass
+
+            # RAMDisk and SSD can have different active slots after local recovery.
+            ram_manifest.update(
+                slot=local_slot,
+                checkpoint=f"{base}.checkpoint.{local_slot}.json.gz",
+                ui=f"{base}.ui.{local_slot}.json.gz",
+            )
             fd, cp_tmp = tempfile.mkstemp(prefix=".hp-cp-", dir=local_dir)
-            os.close(fd)
-            shutil.copyfile(ram_cp, cp_tmp)
-            replace_with_retry(cp_tmp, os.path.join(local_dir, os.path.basename(cp_name)))
+            with os.fdopen(fd, "wb") as dst, open(ram_cp, "rb") as src:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+            replace_with_retry(cp_tmp, os.path.join(local_dir, ram_manifest["checkpoint"]))
             cp_tmp = None
 
             fd, ui_tmp = tempfile.mkstemp(prefix=".hp-ui-", dir=local_dir)
-            os.close(fd)
-            shutil.copyfile(ram_ui, ui_tmp)
-            replace_with_retry(ui_tmp, os.path.join(local_dir, os.path.basename(ui_name)))
+            with os.fdopen(fd, "wb") as dst, open(ram_ui, "rb") as src:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+            replace_with_retry(ui_tmp, os.path.join(local_dir, ram_manifest["ui"]))
             ui_tmp = None
 
             fd, manifest_tmp = tempfile.mkstemp(prefix=".hp-mf-", dir=local_dir)
-            os.close(fd)
-            shutil.copyfile(ram_manifest_path, manifest_tmp)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(ram_manifest, f, ensure_ascii=False, separators=(",", ":"))
+                f.flush()
+                os.fsync(f.fileno())
             replace_with_retry(manifest_tmp, local_manifest_path)
             manifest_tmp = None
         return True
@@ -2747,6 +2764,7 @@ def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None, force_local
         return False
     using_ramdisk = bool(local_dir and os.path.normcase(target_dir) != os.path.normcase(local_dir))
     os.makedirs(target_dir, exist_ok=True)
+    captured_ns = time.time_ns()
     frozen, codec, metrics = freeze_state_parts(state)
     metrics["transport_codec"] = codec
     state._snapshot_metrics = metrics
@@ -2785,13 +2803,8 @@ def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None, force_local
             if not _verify_committed_manifest_files(target_dir, day, prev_committed):
                 _LAST_COMMITTED_SNAPSHOT_SIG.pop(cache_key, None)
                 force_rewrite = True
-    if force_rewrite:
-        try:
-            result = client.request(frozen, codec, target_dir, is_test, force_rewrite=True)
-        except TypeError:
-            result = client.request(frozen, codec, target_dir, is_test)
-    else:
-        result = client.request(frozen, codec, target_dir, is_test)
+    result = client.request(frozen, codec, target_dir, is_test,
+                            force_rewrite=force_rewrite, captured_ns=captured_ns)
     state._snapshot_metrics.update(result)
     if result.get("success") and result.get("nonfinite_count"):
         logger.warning("[HotPool] 快照包含 %s 个非有限数值，已保留为无效值；字段示例: %s",
@@ -2870,21 +2883,49 @@ def flush_hot_pool_saves(timeout=5.0):
                 break
             try:
                 success = future.result(timeout=max(0.0, deadline - time.monotonic()))
+            except FutureTimeoutError:
+                logger.warning("[HotPool] 退出等待后台检查点超时 (%.1f 秒)", timeout)
+                return False
             except Exception:
-                logger.warning("[HotPool] 退出持久化未完成，待写状态仍保留", exc_info=True)
+                logger.exception("[HotPool] 退出等待后台检查点失败")
                 return False
             with _SAVE_DISPATCH_LOCK:
                 if success and not _pending_hot_pool_saves:
                     drained_ok = True
                     break
         if drained_ok:
+            mirrors_confirmed = True
             for pair_key, (r_dir, l_dir, p_day) in list(_ACTIVE_RAM_LOCAL_PAIRS.items()):
                 if _mirror_hot_pool_to_local(r_dir, l_dir, p_day):
                     _LAST_LOCAL_MIRROR_TS[pair_key] = time.monotonic()
-            return True
+                else:
+                    mirrors_confirmed = False
+            return mirrors_confirmed
         return False
     finally:
         _FORCE_LOCAL_MIRROR = False
+
+
+def save_hot_pool_shutdown_snapshot(state: HotPoolState, log_dir: Optional[str] = None) -> bool:
+    """Commit a full local checkpoint when the exit drain or RAMDisk mirror fails."""
+    from ats.snapshot_codec import commit_snapshot, freeze_state_parts, thaw
+
+    local_dir = hot_pool_state_dir(log_dir)
+    if local_dir is None:
+        return False
+    try:
+        captured_ns = time.time_ns()
+        frozen, codec, _ = freeze_state_parts(state)
+        data = thaw(frozen, codec)
+        del frozen
+        result = commit_snapshot(data, local_dir, _is_running_pytest(), captured_ns=captured_ns)
+        if not result.get("success"):
+            logger.warning("[HotPool] 退出本地补写未提交: %s", result.get("error", "unknown"))
+            return False
+        return True
+    except Exception:
+        logger.exception("[HotPool] 退出本地补写失败")
+        return False
 
 
 def _do_save_hot_pool_state(
@@ -3046,10 +3087,10 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
         cand = os.path.join(d, f"hot_pool_{day}.json")
         if os.path.exists(cand) and all(os.path.normcase(cand) != os.path.normcase(x[1]) for x in candidates):
             try:
-                ts_hint = _extract_last_valid_ts_fast(cand)
+                order = _extract_snapshot_order_fast(cand)
             except Exception:
-                ts_hint = 0.0
-            candidates.append((ts_hint, cand, d))
+                order = (0.0, 0)
+            candidates.append((order, cand, d))
     if not candidates:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)

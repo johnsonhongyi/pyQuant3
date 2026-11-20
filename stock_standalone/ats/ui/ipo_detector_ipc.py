@@ -21,6 +21,9 @@ from sys_utils import get_app_root, is_packaged_env
 
 logger = logging.getLogger("IPODetectorIPC")
 
+# Private WM_APP message handled by the detector's Qt window on its UI thread.
+IPO_RESTORE_DOCK_MESSAGE = 0x8000 + 0x296
+
 
 def get_ipo_detector_ipc_file() -> str:
     """获取 IPC 通信文件路径"""
@@ -85,7 +88,7 @@ def find_ipo_detector_window() -> Optional[int]:
         def _enum_cb(hwnd, _):
             nonlocal found_hwnd
             try:
-                if win32gui.IsWindowVisible(hwnd) and not user32.IsHungAppWindow(hwnd):
+                if not user32.IsHungAppWindow(hwnd):
                     t = win32gui.GetWindowText(hwnd)
                     if "新股次新股超短检测" in t or "SBC 极限 10日 VWAP" in t:
                         found_hwnd = hwnd
@@ -108,7 +111,7 @@ def find_ipo_detector_window() -> Optional[int]:
             def _c_cb(hwnd, _):
                 nonlocal found_hwnd
                 try:
-                    if user32.IsWindowVisible(hwnd):
+                    if not user32.IsHungAppWindow(hwnd):
                         length = user32.GetWindowTextLengthW(hwnd)
                         if length > 0:
                             buf = ctypes.create_unicode_buffer(length + 1)
@@ -215,6 +218,9 @@ def activate_ipo_detector_window(target_hwnd: Optional[int] = None) -> bool:
         if hwnd and win32gui.IsWindow(hwnd):
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            elif not win32gui.IsWindowVisible(hwnd):
+                win32gui.PostMessage(hwnd, IPO_RESTORE_DOCK_MESSAGE, 0, 0)
+                return True
             else:
                 win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
             win32gui.SetForegroundWindow(hwnd)
@@ -232,6 +238,8 @@ def activate_ipo_detector_window(target_hwnd: Optional[int] = None) -> bool:
             SW_SHOW = 5
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, SW_RESTORE)
+            elif not user32.IsWindowVisible(hwnd):
+                return bool(user32.PostMessageW(ctypes.c_void_p(hwnd), IPO_RESTORE_DOCK_MESSAGE, 0, 0))
             else:
                 user32.ShowWindow(hwnd, SW_SHOW)
             user32.SetForegroundWindow(hwnd)

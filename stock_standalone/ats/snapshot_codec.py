@@ -515,7 +515,14 @@ def _slot_files_intact(directory, previous):
     return True
 
 
-def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite=False):
+def snapshot_order(metadata):
+    """Compare quote time first, then capture order for changes within a quote."""
+    quote_time = float(metadata.get("last_valid_ts") or 0)
+    return (quote_time if math.isfinite(quote_time) else 0.0,
+            int(metadata.get("snapshot_captured_ns") or 0))
+
+
+def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite=False, *, captured_ns=None):
     from ats.persistence_lock import directory_write_lock, replace_with_retry
     day = data.get("current_trade_date")
     if not day or len(day) != 10 or any(c not in "0123456789-" for c in day):
@@ -524,6 +531,7 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
         raise ValueError("invalid checkpoint last_valid_ts")
     os.makedirs(directory, exist_ok=True)
     revision = uuid.uuid4().hex
+    captured_ns = captured_ns if captured_ns is not None else time.time_ns()
     data = dict(data, environment="test" if is_test else "production", schema_version=3,
                 snapshot_revision=revision)
     manifest_path = os.path.join(directory, "hot_pool_" + day + ".json")
@@ -568,7 +576,7 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
             if os.path.exists(manifest_path):
                 with open(manifest_path, "r", encoding="utf-8") as stream:
                     previous = json.load(stream)
-                if float(previous.get("last_valid_ts") or 0) > float(data.get("last_valid_ts") or 0):
+                if snapshot_order(previous) > (float(data["last_valid_ts"]), captured_ns):
                     return dict(
                         success=False,
                         error="newer checkpoint already committed",
@@ -590,6 +598,7 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
             ui_size = os.path.getsize(ui_final)
             manifest = {key: data[key] for key in ("current_trade_date", "last_valid_ts", "environment", "schema_version", "snapshot_revision")}
             manifest.update(
+                snapshot_captured_ns=captured_ns,
                 slot=slot,
                 checkpoint=checkpoint,
                 ui=projection,
@@ -680,10 +689,12 @@ def worker_main():
                 if thawed is None:
                     result = dict(success=False, error="history baseline unavailable",
                                   error_category="history_cache_miss", pipe_synced=True)
-                elif header.get("force_rewrite"):
-                    result = commit_snapshot(thawed, header["directory"], header["is_test"], digest, force_rewrite=True)
                 else:
-                    result = commit_snapshot(thawed, header["directory"], header["is_test"], digest)
+                    result = commit_snapshot(
+                        thawed, header["directory"], header["is_test"], digest,
+                        force_rewrite=bool(header.get("force_rewrite")),
+                        captured_ns=header.get("captured_ns"),
+                    )
             finally:
                 thawed = None
                 del thawed
@@ -716,7 +727,7 @@ class CodecClient:
         self.process = None
         self._known_history = {}
 
-    def request(self, frozen, codec, directory, is_test, timeout=30, force_rewrite=False):
+    def request(self, frozen, codec, directory, is_test, timeout=30, force_rewrite=False, *, captured_ns=None):
         with self.lock:
             if self.process is None or self.process.poll() is not None:
                 self._known_history = {}
@@ -744,7 +755,8 @@ class CodecClient:
 
                 def exchange():
                     try:
-                        header_dict = dict(length=length, codec=codec, directory=directory, is_test=is_test)
+                        header_dict = dict(length=length, codec=codec, directory=directory, is_test=is_test,
+                                           captured_ns=captured_ns)
                         if force_rewrite:
                             header_dict["force_rewrite"] = True
                         header = json.dumps(header_dict).encode("utf-8")

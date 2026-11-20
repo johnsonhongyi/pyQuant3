@@ -92,7 +92,8 @@ def main():
 
     # 子模式标记与 --code 已由本启动器解析，避免 Qt 把 ATS 专用参数当作未知选项。
     app = QApplication.instance() or QApplication([sys.argv[0]])
-    app.setQuitOnLastWindowClosed(True)
+    # Docking leaves a tool handle instead of a primary top-level window.
+    app.setQuitOnLastWindowClosed(False)
 
     window = IPOSubnewDetectorDialog(initial_code=initial_code)
     _active_window = window

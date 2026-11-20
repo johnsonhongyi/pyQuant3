@@ -7810,10 +7810,14 @@ class SBCIntradayChartDialog(QWidget):
                 app.quit()
 
     def _on_shortcut_f_activated(self):
-        """⚡ 窗口级 F 快捷键触发槽函数：在非文本编辑状态下触发联动"""
+        """窗口级 F 入口与贴边窗口使用同一整理逻辑。"""
         from ats.ui.styles import is_editing_text
         if not is_editing_text(self):
-            self._trigger_linkage()
+            dock = getattr(self, "_magnetic_dock", None)
+            if dock is not None and dock.is_eligible_for_group():
+                dock.manager.arrange_group_for_adapter(dock)
+            else:
+                self._trigger_linkage()
 
     def _on_shortcut_s_activated(self):
         """📋 窗口级 S 快捷键触发槽函数：在非文本编辑状态下切换日志面板展开/收起"""

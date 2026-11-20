@@ -10,7 +10,7 @@
 3. 按 (显示器, 边框: left/right/top/bottom) 自动分组，同侧多个窗口的把手长度、位置与触发区自动均分防重叠。
 4. 统一快捷键操作:
    - F 键: 自动按所在屏幕边框分组、吸附归边、自适应整理同侧窗口位置分布与把手排布。
-   - Q 键: 同侧分组所有磁吸窗口最前显示；再次按 Q 键触发同侧同组全部磁吸隐藏。
+   - Q 键: 展开并置前同侧整组窗口；再次按 Q 将整组收回各自把手。
 5. 跨框架(PyQt6 + Tkinter)与跨进程(TK 主控 + ATS 终端)轻量级槽位避让与组命令协同。
 """
 
@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -307,12 +308,16 @@ def get_win32_monitor_areas_for_tk(hwnd: Optional[int] = None) -> Tuple[List[Scr
         return [fallback], fallback
 
 
-def is_win32_hwnd_alive(hwnd: int) -> bool:
+def is_win32_hwnd_alive(hwnd: int, pid: int = 0) -> bool:
     """检查指定 Win32 HWND 是否仍存在。"""
     if not hwnd or sys.platform != "win32":
         return False
     try:
-        return bool(ctypes.windll.user32.IsWindow(int(hwnd)))
+        owner_pid = ctypes.c_ulong()
+        thread_id = ctypes.windll.user32.GetWindowThreadProcessId(
+            ctypes.c_void_p(hwnd), ctypes.byref(owner_pid)
+        )
+        return bool(thread_id and (not pid or owner_pid.value == pid))
     except Exception:
         return False
 
@@ -327,8 +332,8 @@ def ensure_win32_topmost_noactivate(hwnd: int) -> None:
         SWP_NOSIZE = 0x0001
         SWP_NOACTIVATE = 0x0010
         ctypes.windll.user32.SetWindowPos(
-            int(hwnd),
-            HWND_TOPMOST,
+            ctypes.c_void_p(hwnd),
+            ctypes.c_void_p(HWND_TOPMOST),
             0,
             0,
             0,
@@ -471,25 +476,18 @@ def compute_adaptive_handles(
     count = len(ordered)
 
     # 自适应计算单条把手长度与间距
-    eff_gap = gap if count <= 1 else min(gap, max(2, avail_span // (count * 10)))
+    eff_gap = min(gap, max(0, (avail_span - count) // max(1, count - 1)))
     total_gap = eff_gap * max(0, count - 1)
-    max_per_item = max(24, (avail_span - total_gap) // count)
-    if max_per_item >= pref_len:
-        handle_len = pref_len
-    elif max_per_item >= min_handle_len:
-        handle_len = max_per_item
-    else:
-        handle_len = max(28, max_per_item)
+    max_per_item = max(1, (avail_span - total_gap) // count)
+    handle_len = min(max(pref_len, min_handle_len), max_per_item)
 
     if distribute_evenly or (count * handle_len + total_gap >= avail_span - 8):
-        # 均分居中排布（或高密度满排），整齐清晰
-        group_span = count * handle_len + total_gap
-        start_pos = avail_start + max(0, (avail_span - group_span) // 2)
-        positions: List[int] = []
-        cursor = start_pos
-        for _ in range(count):
-            positions.append(cursor)
-            cursor += handle_len + eff_gap
+        # Spread across the edge with equal free space before, between and after handles.
+        free = max(0, avail_span - count * handle_len - total_gap)
+        positions = [
+            avail_start + i * (handle_len + eff_gap) + round(free * (i + 1) / (count + 1))
+            for i in range(count)
+        ]
     else:
         # 尽量贴近原窗口沿边位置，同时前向+后向双遍推挤消除任何重叠
         positions = []
@@ -542,116 +540,66 @@ def compute_arranged_window_geometries(
     specs: Sequence[WindowArrangeSpec],
     gap: int = 6,
 ) -> Dict[str, RectTuple]:
-    """
-    按 F 键触发的同侧窗口自适应位置与尺寸分布整理算法:
-    - 所有窗口严格贴齐该侧 safe_rect 边缘（自动避让任务栏，双屏绝不穿屏）。
-    - 同侧多窗时：
-      1) 若总边长放得下，无重叠紧凑排布并尽量保留各自尺寸；
-      2) 若窗口较多放不下，在保证不低于最小可读尺寸的前提下按比例缩放平铺；
-      3) 若即使缩至最小尺寸仍超出可用边长，则采用等距阶梯错开分布，保证每个窗口均露出标题栏与主区，不完全压盖。
-    """
+    """Tile windows along one edge, staggering readable windows when they cannot be tiled."""
     if not specs or edge not in VALID_EDGES:
         return {}
 
     sx, sy, sw, sh = safe_rect
-    is_horizontal = edge in ("top", "bottom")
-    count = len(specs)
+    horizontal = edge in ("top", "bottom")
+    available = sw if horizontal else sh
+    depth = sh if horizontal else sw
+    axis, across = (2, 3) if horizontal else (3, 2)
+    ordered = sorted(specs, key=lambda sp: (compute_axis_ratio(edge, sp.rect, safe_rect), sp.entry_id))
+    count = len(ordered)
+    gap = min(max(0, gap), max(0, (available - count) // max(1, count - 1)))
+    usable = max(1, available - gap * (count - 1))
 
-    ordered = sorted(
-        specs,
-        key=lambda sp: (
-            compute_axis_ratio(edge, sp.rect, safe_rect),
-            str(sp.title),
-            str(sp.entry_id),
-        ),
-    )
+    def minimum(sp):
+        return (sp.min_width, sp.min_height) if horizontal else (sp.min_height, sp.min_width)
+
+    lengths = [_clamp(sp.rect[axis], min(available, minimum(sp)[0]), available) for sp in ordered]
+    min_lengths = [min(available, minimum(sp)[0]) for sp in ordered]
+    total = sum(lengths)
+    if count == 1:
+        offsets = [_clamp(ordered[0].rect[axis - 2] - (sx if horizontal else sy), 0, available - lengths[0])]
+    elif sum(min_lengths) <= usable:
+        if total > usable:
+            extra = usable - sum(min_lengths)
+            flex = total - sum(min_lengths)
+            lengths = [low + extra * (length - low) // flex for low, length in zip(min_lengths, lengths)]
+        free = available - sum(lengths) - gap * (count - 1)
+        offsets = []
+        cursor = 0
+        for i, length in enumerate(lengths):
+            offsets.append(cursor + round(free * i / (count - 1)))
+            cursor += length + gap
+    else:
+        # The largest minimum sizes have the least room to move, so place them first.
+        lengths = [max(low, min(length, available * 55 // 100)) for length, low in zip(lengths, min_lengths)]
+        packed = sorted(zip(ordered, lengths), key=lambda item: -item[1])
+        ordered, lengths = zip(*packed)
+        offsets = [round((available - length) * i / (count - 1)) for i, length in enumerate(lengths)]
 
     result: Dict[str, RectTuple] = {}
-    if not is_horizontal:
-        # left / right 侧：沿 Y 轴分布
-        avail_h = max(200, sh)
-        raw_heights = [max(sp.min_height, min(sp.rect[3], avail_h)) for sp in ordered]
-        raw_widths = [max(sp.min_width, min(sp.rect[2], max(sp.min_width, sw - 20))) for sp in ordered]
-        total_raw_h = sum(raw_heights) + gap * max(0, count - 1)
-        min_total_h = sum(sp.min_height for sp in ordered) + gap * max(0, count - 1)
-
-        if total_raw_h <= avail_h:
-            heights = raw_heights
-            # 均匀居中分布或从顶顺排
-            start_y = sy + max(0, (avail_h - total_raw_h) // 2)
-            cursor_y = start_y
-            for sp, w, h in zip(ordered, raw_widths, heights):
-                w = min(w, sw)
-                tx = sx if edge == "left" else (sx + sw - w)
-                result[sp.entry_id] = (int(tx), int(cursor_y), int(w), int(h))
-                cursor_y += h + gap
-        elif min_total_h <= avail_h:
-            # 按剩余弹性空间比例压缩高度，实现 0 重叠平铺
-            extra = avail_h - min_total_h
-            flex_list = [max(0, rh - sp.min_height) for sp, rh in zip(ordered, raw_heights)]
-            flex_sum = sum(flex_list)
-            heights = []
-            for sp, flex in zip(ordered, flex_list):
-                add = int(extra * (flex / flex_sum)) if flex_sum > 0 else (extra // count)
-                heights.append(sp.min_height + add)
-            cursor_y = sy
-            for sp, w, h in zip(ordered, raw_widths, heights):
-                w = min(w, sw)
-                tx = sx if edge == "left" else (sx + sw - w)
-                result[sp.entry_id] = (int(tx), int(cursor_y), int(w), int(h))
-                cursor_y += h + gap
+    for sp, offset, length in zip(ordered, offsets, lengths):
+        extent = _clamp(sp.rect[across], min(depth, minimum(sp)[1]), depth)
+        if horizontal:
+            result[sp.entry_id] = (sx + offset, sy if edge == "top" else sy + sh - extent, length, extent)
         else:
-            # 窗口非常多：等距阶梯错开，每窗至少保留合理高度且完整落在屏幕内
-            target_h = max(260, min(avail_h // 2, int(avail_h * 0.62)))
-            step_y = max(36, (avail_h - target_h) // max(1, count - 1)) if count > 1 else 0
-            for idx, (sp, w) in enumerate(zip(ordered, raw_widths)):
-                w = min(w, sw)
-                h = min(max(sp.min_height, target_h), avail_h)
-                ty = _clamp(sy + idx * step_y, sy, sy + avail_h - h)
-                tx = sx if edge == "left" else (sx + sw - w)
-                result[sp.entry_id] = (int(tx), int(ty), int(w), int(h))
-    else:
-        # top / bottom 侧：沿 X 轴分布
-        avail_w = max(320, sw)
-        raw_widths = [max(sp.min_width, min(sp.rect[2], avail_w)) for sp in ordered]
-        raw_heights = [max(sp.min_height, min(sp.rect[3], max(sp.min_height, sh - 20))) for sp in ordered]
-        total_raw_w = sum(raw_widths) + gap * max(0, count - 1)
-        min_total_w = sum(sp.min_width for sp in ordered) + gap * max(0, count - 1)
-
-        if total_raw_w <= avail_w:
-            widths = raw_widths
-            start_x = sx + max(0, (avail_w - total_raw_w) // 2)
-            cursor_x = start_x
-            for sp, w, h in zip(ordered, widths, raw_heights):
-                h = min(h, sh)
-                ty = sy if edge == "top" else (sy + sh - h)
-                result[sp.entry_id] = (int(cursor_x), int(ty), int(w), int(h))
-                cursor_x += w + gap
-        elif min_total_w <= avail_w:
-            extra = avail_w - min_total_w
-            flex_list = [max(0, rw - sp.min_width) for sp, rw in zip(ordered, raw_widths)]
-            flex_sum = sum(flex_list)
-            widths = []
-            for sp, flex in zip(ordered, flex_list):
-                add = int(extra * (flex / flex_sum)) if flex_sum > 0 else (extra // count)
-                widths.append(sp.min_width + add)
-            cursor_x = sx
-            for sp, w, h in zip(ordered, widths, raw_heights):
-                h = min(h, sh)
-                ty = sy if edge == "top" else (sy + sh - h)
-                result[sp.entry_id] = (int(cursor_x), int(ty), int(w), int(h))
-                cursor_x += w + gap
-        else:
-            target_w = max(380, min(avail_w // 2, int(avail_w * 0.58)))
-            step_x = max(64, (avail_w - target_w) // max(1, count - 1)) if count > 1 else 0
-            for idx, (sp, h) in enumerate(zip(ordered, raw_heights)):
-                h = min(h, sh)
-                w = min(max(sp.min_width, target_w), avail_w)
-                tx = _clamp(sx + idx * step_x, sx, sx + avail_w - w)
-                ty = sy if edge == "top" else (sy + sh - h)
-                result[sp.entry_id] = (int(tx), int(ty), int(w), int(h))
-
+            result[sp.entry_id] = (sx if edge == "left" else sx + sw - extent, sy + offset, extent, length)
     return result
+
+
+def _relative_rect(rect: RectTuple, safe_rect: RectTuple) -> Tuple[float, float, float, float]:
+    x, y, w, h = rect
+    sx, sy, sw, sh = safe_rect
+    return ((x - sx) / sw, (y - sy) / sh, w / sw, h / sh)
+
+
+def _screen_rect(relative: Sequence[float], safe_rect: RectTuple) -> RectTuple:
+    x, y, w, h = relative
+    sx, sy, sw, sh = safe_rect
+    return (sx + round(x * sw), sy + round(y * sh), max(1, round(w * sw)), max(1, round(h * sh)))
 
 
 # ==============================================================================
@@ -681,6 +629,7 @@ class CrossProcessDockRegistry:
     """
 
     STALE_TTL_SEC = 45.0
+    COMMAND_TTL_SEC = 5.0
 
     def __init__(self, path: Optional[str] = None) -> None:
         self._path = path if path is not None else _default_registry_path()
@@ -689,6 +638,7 @@ class CrossProcessDockRegistry:
         self._last_mtime = -1.0
         self._cached_data: Dict[str, Any] = {"entries": {}, "commands": {}}
         self._seen_cmd_seq: Dict[str, int] = {}
+        self._pending_commands: Dict[str, Tuple[int, Dict[str, Any]]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -703,7 +653,7 @@ class CrossProcessDockRegistry:
                 self._last_mtime = -1.0
                 return self._cached_data
             st = os.stat(self._path)
-            sig = (st.st_mtime_ns, st.st_size)
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
             if not force and sig == self._last_mtime:
                 return self._cached_data
             with open(self._path, "r", encoding="utf-8") as f:
@@ -717,22 +667,47 @@ class CrossProcessDockRegistry:
             pass
         return self._cached_data
 
-    def _write_raw(self, data: Dict[str, Any]) -> None:
+    def _write_raw(self, data: Dict[str, Any]) -> bool:
         if not self._path:
-            return
+            return False
+        from ats.persistence_lock import replace_with_retry
+
+        tmp_path = f"{self._path}.{self._pid}.{time.monotonic_ns()}.tmp"
         try:
-            tmp_path = f"{self._path}.{self._pid}.{int(time.monotonic() * 1000)}.tmp"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp_path, self._path)
+            replace_with_retry(tmp_path, self._path)
             self._cached_data = data
             try:
                 st = os.stat(self._path)
-                self._last_mtime = (st.st_mtime_ns, st.st_size)
+                self._last_mtime = (st.st_ino, st.st_mtime_ns, st.st_size)
             except Exception:
                 pass
-        except Exception:
-            pass
+            return True
+        except OSError:
+            logger.debug("磁吸注册表写入失败", exc_info=True)
+            return False
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    logger.debug("磁吸注册表临时文件清理失败", exc_info=True)
+
+    def _update_raw(self, update: Callable[[Dict[str, Any]], None]) -> bool:
+        if not self._path:
+            return False
+        from ats.persistence_lock import directory_write_lock
+
+        try:
+            directory = os.path.dirname(os.path.abspath(self._path))
+            with directory_write_lock(directory, timeout=0.05):
+                data = dict(self._read_raw(force=True))
+                update(data)
+                return self._write_raw(data)
+        except OSError:
+            logger.debug("磁吸注册表更新失败", exc_info=True)
+            return False
 
     def _prune_stale(self, entries: Dict[str, Any], now_wall: float) -> Dict[str, Any]:
         alive: Dict[str, Any] = {}
@@ -744,29 +719,25 @@ class CrossProcessDockRegistry:
             if pid == self._pid:
                 alive[eid] = info
                 continue
-            if (now_wall - updated) > self.STALE_TTL_SEC:
-                continue
             hwnd = int(info.get("hwnd", 0) or 0)
-            if hwnd and sys.platform == "win32" and not is_win32_hwnd_alive(hwnd):
+            if hwnd and sys.platform == "win32":
+                if not is_win32_hwnd_alive(hwnd, pid):
+                    continue
+            elif (now_wall - updated) > self.STALE_TTL_SEC:
                 continue
             alive[eid] = info
         return alive
 
-    def sync_local_entries(self, local_records: Dict[str, Dict[str, Any]]) -> None:
-        if not self._path:
-            return
-        now_wall = time.time()
-        data = self._read_raw(force=True)
-        entries = self._prune_stale(dict(data.get("entries", {})), now_wall)
-        # 移除本进程旧记录后写入最新快照
-        entries = {k: v for k, v in entries.items() if int(v.get("pid", 0) or 0) != self._pid}
-        for eid, rec in local_records.items():
-            rec_copy = dict(rec)
-            rec_copy["pid"] = self._pid
-            rec_copy["updated_ts"] = now_wall
-            entries[eid] = rec_copy
-        data["entries"] = entries
-        self._write_raw(data)
+    def sync_local_entries(self, local_records: Dict[str, Dict[str, Any]]) -> bool:
+        def update(data):
+            now_wall = time.time()
+            entries = self._prune_stale(dict(data.get("entries", {})), now_wall)
+            entries = {k: v for k, v in entries.items() if int(v.get("pid", 0) or 0) != self._pid}
+            entries.update({eid: dict(rec, pid=self._pid, updated_ts=now_wall)
+                            for eid, rec in local_records.items()})
+            data["entries"] = entries
+
+        return self._update_raw(update)
 
     def get_remote_entries_for_group(self, screen_id: str, edge: str) -> List[Dict[str, Any]]:
         if not self._path:
@@ -784,51 +755,76 @@ class CrossProcessDockRegistry:
                 out.append(item)
         return out
 
-    def publish_group_command(self, screen_id: str, edge: str, action: str) -> None:
-        if not self._path:
+    def publish_group_command(self, screen_id: str, edge: str, action: str, *, layout=None) -> None:
+        if not self.enabled:
             return
-        data = self._read_raw(force=True)
-        cmds = dict(data.get("commands", {}))
-        key = f"{screen_id}|{edge}"
-        prev = cmds.get(key) if isinstance(cmds.get(key), dict) else {}
-        next_seq = int(prev.get("seq", 0) or 0) + 1
-        cmds[key] = {
-            "action": action,
-            "seq": next_seq,
-            "sender_pid": self._pid,
-            "ts": time.time(),
-        }
-        self._seen_cmd_seq[key] = next_seq
-        data["commands"] = cmds
-        self._write_raw(data)
+        # Keep the last F layout independently of subsequent Q visibility commands.
+        key = f"{screen_id}|{edge}|arrange" if layout is not None else f"{screen_id}|{edge}"
+        command = dict(action=action, sender_pid=self._pid, ts=time.time())
+        if layout is not None:
+            command["layout"] = layout
+        cmds = self._read_raw(force=True).get("commands")
+        prev = cmds.get(key) if isinstance(cmds, dict) else None
+        observed_seq = int(prev.get("seq", 0) or 0) if isinstance(prev, dict) else 0
+        self._pending_commands[key] = (observed_seq, command)
+        self._flush_pending_commands()
 
-    def poll_remote_commands(self) -> List[Tuple[str, str, str]]:
+    def _flush_pending_commands(self) -> None:
+        if not self._pending_commands:
+            return
+        cutoff = time.time() - self.COMMAND_TTL_SEC
+        for key, (_, command) in list(self._pending_commands.items()):
+            if command["ts"] < cutoff:
+                del self._pending_commands[key]
+                logger.warning("磁吸分组命令未能在时限内发布: %s %s", key, command["action"])
+        if not self._pending_commands:
+            return
+
+        def update(data):
+            cmds = dict(data.get("commands", {}))
+            for key, (observed_seq, command) in self._pending_commands.items():
+                prev = cmds.get(key) if isinstance(cmds.get(key), dict) else {}
+                prev_seq = int(prev.get("seq", 0) or 0)
+                # The Windows wall clock can assign the same time to two different actions.
+                if prev_seq == observed_seq or float(prev.get("ts", 0) or 0) < command["ts"]:
+                    cmds[key] = dict(command, seq=prev_seq + 1)
+            data["commands"] = cmds
+
+        if self._update_raw(update):
+            self._pending_commands.clear()
+
+    def poll_remote_commands(self, *, include_layout: bool = False) -> list:
         """返回其他进程最近 5 秒内下发的同侧组命令列表: [(screen_id, edge, action), ...]。"""
         if not self._path:
             return []
+        self._flush_pending_commands()
         data = self._read_raw(force=False)
         cmds = data.get("commands", {})
         if not isinstance(cmds, dict):
             return []
         now_wall = time.time()
-        triggered: List[Tuple[str, str, str]] = []
+        triggered = []
         for key, cmd in cmds.items():
             if not isinstance(cmd, dict):
                 continue
             if int(cmd.get("sender_pid", 0) or 0) == self._pid:
                 continue
             ts = float(cmd.get("ts", 0.0) or 0.0)
-            if (now_wall - ts) > 5.0:
+            if (now_wall - ts) > self.COMMAND_TTL_SEC:
                 continue
             seq = int(cmd.get("seq", 0) or 0)
             if seq <= self._seen_cmd_seq.get(key, 0):
                 continue
             self._seen_cmd_seq[key] = seq
-            if "|" in key:
-                screen_id, edge = key.split("|", 1)
+            fields = key.split("|")
+            if len(fields) in (2, 3):
+                screen_id, edge = fields[:2]
                 action = str(cmd.get("action", ""))
                 if edge in VALID_EDGES and action in ("arrange", "show", "hide"):
-                    triggered.append((screen_id, edge, action))
+                    command = (screen_id, edge, action)
+                    layout = cmd.get("layout")
+                    triggered.append((*command, layout if isinstance(layout, dict) else None)
+                                     if include_layout else command)
         return triggered
 
 
@@ -837,7 +833,7 @@ class CrossProcessDockRegistry:
 # ==============================================================================
 
 
-def _get_qt_screen_areas(widget: Any = None) -> Tuple[List[ScreenWorkArea], ScreenWorkArea]:
+def _get_qt_screen_areas(widget: Any = None, *, reference_rect: Any = None) -> Tuple[List[ScreenWorkArea], ScreenWorkArea]:
     """
     获取当前所有 QScreen 的 ScreenWorkArea 及目标 widget 所在屏幕。
     屏幕按 (x, y) 确定性排序，与 Win32 EnumDisplayMonitors 保持完全一致的 monitor_index。
@@ -856,7 +852,9 @@ def _get_qt_screen_areas(widget: Any = None) -> Tuple[List[ScreenWorkArea], Scre
     target_screen = None
     if widget is not None:
         try:
-            ref_rect = getattr(widget, "normal_geometry", None) if getattr(widget, "is_hidden_state", False) else None
+            ref_rect = reference_rect
+            if ref_rect is None and getattr(widget, "is_hidden_state", False):
+                ref_rect = getattr(widget, "normal_geometry", None)
             if ref_rect is None and hasattr(widget, "geometry"):
                 ref_rect = widget.geometry()
             if ref_rect is not None and app is not None:
@@ -908,6 +906,22 @@ def _is_qt_deleted(obj: Any) -> bool:
         return False
 
 
+def _ensure_qt_window_visible(widget: Any) -> bool:
+    if not widget.isVisible():
+        return False
+    if sys.platform == "win32":
+        from PyQt6.QtWidgets import QApplication
+
+        if QApplication.platformName() == "windows":
+            # Native window management can hide the HWND without updating QWidget.
+            hwnd = ctypes.c_void_p(int(widget.winId()))
+            user32 = ctypes.windll.user32
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+                return bool(user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd))
+    return True
+
+
 def _short_handle_title(raw_title: str, max_chars: int = 8) -> str:
     txt = str(raw_title or "").strip()
     if not txt:
@@ -921,6 +935,39 @@ def _short_handle_title(raw_title: str, max_chars: int = 8) -> str:
     cleaned = "".join(ch for ch in txt if ch.isalnum() or "\u4e00" <= ch <= "\u9fff" or ch in "/+-~%.")
     cleaned = cleaned.strip() or txt
     return cleaned[:max_chars]
+
+
+_HANDLE_COUNT = re.compile(r"[（(]\s*(?:过滤后\s*(\d+)\s*只\s*[/／]\s*)?共\s*(\d+)\s*只\s*[）)]")
+_HANDLE_TITLE_SEPARATOR = re.compile(r"\s*[|｜]\s*|\s+[-—]\s+")
+_HANDLE_BUCKET = re.compile(r"^([涨跌]幅)\s*(?:超\s*(\d+(?:\.\d+)?)%|(\d+(?:\.\d+)?)%\s*至\s*(\d+(?:\.\d+)?)%)")
+
+
+def _handle_caption(title: str, full_title: str) -> Tuple[str, str]:
+    """Prefer the distinguishing title suffix and keep counts as a separate field."""
+    count = _HANDLE_COUNT.search(full_title)
+    stats = ""
+    if count is not None:
+        filtered, total = count.groups()
+        stats = f"{filtered}/{total}" if filtered is not None else f"{total}只"
+        full_title = full_title[:count.start()].rstrip()
+    parts = _HANDLE_TITLE_SEPARATOR.split(full_title, maxsplit=1)
+    detail = parts[1].strip() if len(parts) == 2 else ""
+    bucket = _HANDLE_BUCKET.match(detail)
+    if bucket is not None:
+        direction, threshold, low, high = bucket.groups()
+        detail = f"{direction}>{threshold}%" if threshold else f"{direction}{low}–{high}%"
+    return detail or _short_handle_title(title), stats
+
+
+def _fit_handle_caption(title: str, stats: str, pixels: int, measure: Callable[[str], int]) -> str:
+    suffix = f" · {stats}" if stats else ""
+    if measure(title + suffix) <= pixels:
+        return title + suffix
+    if stats and measure("…" + suffix) > pixels:
+        return stats if measure(stats) <= pixels else "…"
+    while title and measure(title + "…" + suffix) > pixels:
+        title = title[:-1]
+    return title + "…" + suffix
 
 
 class _QtMagneticDockHandleBase:
@@ -937,14 +984,18 @@ def _create_qt_dock_handle_class():
         独立、无边框、始终置顶的磁吸把手胶囊条。
         - 仅占据自适应把手大小作为磁吸触发热区；
         - 悬停 140ms 或左键单击立刻展开目标窗口；
-        - 右键菜单 / 键盘 F 整理同侧分组 / Q 切换同侧组显隐。
+        - 右键菜单 / 键盘 F 整理同侧分组 / Q 展开整组或收回把手。
         """
+
+        _is_magnetic_dock_handle = True
 
         def __init__(self, adapter: "QtMagneticDockAdapter") -> None:
             super().__init__(None)
             self._adapter_ref = weakref.ref(adapter)
             self._edge: str = "right"
             self._title: str = adapter.get_handle_title()
+            self._full_title = self._title
+            self._stats = ""
             self._accent = QColor(adapter.accent_color)
             self._hovered: bool = False
             self._group_count: int = 1
@@ -965,15 +1016,18 @@ def _create_qt_dock_handle_class():
             self._hover_expand_timer.setInterval(140)
             self._hover_expand_timer.timeout.connect(self._on_hover_expand_timeout)
 
-        def update_presentation(self, edge: str, rect: RectTuple, title: str, group_count: int = 1) -> None:
+        def update_presentation(
+            self, edge: str, rect: RectTuple, title: str, group_count: int = 1, *, full_title: str = ""
+        ) -> None:
             self._edge = edge
-            self._title = _short_handle_title(title, max_chars=8)
+            self._full_title = full_title or title
+            self._title, self._stats = _handle_caption(title, self._full_title)
             self._group_count = max(1, int(group_count))
             edge_cn = EDGE_LABELS.get(edge, edge)
             self.setToolTip(
-                f"🧲 {self._title}（{edge_cn}分组 · {self._group_count}窗）\n"
+                f"🧲 {self._full_title}（{edge_cn}分组 · {self._group_count}窗）\n"
                 f"悬停/单击：展开窗口\n"
-                f"F：自适应整理同侧分组 | Q：同侧组最前显示/隐藏 | 右键：更多"
+                f"F：自适应整理同侧分组 | Q：展开整组 / 收回把手 | 右键：更多"
             )
             target = QRect(int(rect[0]), int(rect[1]), max(12, int(rect[2])), max(12, int(rect[3])))
             if self.geometry() != target:
@@ -984,6 +1038,8 @@ def _create_qt_dock_handle_class():
             self.setWindowOpacity(0.96 if self._hovered else 0.86)
             if not self.isVisible():
                 self.show()
+            if not _ensure_qt_window_visible(self):
+                return
             self.raise_()
             try:
                 ensure_win32_topmost_noactivate(int(self.winId()))
@@ -1052,8 +1108,8 @@ def _create_qt_dock_handle_class():
                 return
             menu = QMenu(self)
             edge_cn = EDGE_LABELS.get(self._edge, self._edge)
-            act_open = menu.addAction(f"🔓 展开「{self._title}」")
-            act_group_q = menu.addAction(f"⚡ 切换{edge_cn}整组显隐 (Q) [{self._group_count}窗]")
+            act_open = menu.addAction(f"🔓 展开「{self._full_title}」")
+            act_group_q = menu.addAction(f"⚡ {edge_cn}整组展开 / 收回把手 (Q) [{self._group_count}窗]")
             act_group_f = menu.addAction(f"📐 自适应整理{edge_cn}窗口与把手 (F)")
             menu.addSeparator()
             act_undock = menu.addAction("📌 取消贴边磁吸（恢复自由窗口）")
@@ -1109,20 +1165,15 @@ def _create_qt_dock_handle_class():
 
             if self._edge in ("top", "bottom"):
                 text_rect = rect.adjusted(6, 2, -6, -1)
-                elided = painter.fontMetrics().elidedText(self._title, Qt.TextElideMode.ElideRight, max(12, text_rect.width()))
-                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, elided)
             else:
-                # 纵向紧凑竖排显示
-                chars = list(self._title)
-                usable_h = max(14, rect.height() - 12)
-                char_h = max(11, painter.fontMetrics().height() - 2)
-                max_chars = max(1, usable_h // char_h)
-                if len(chars) > max_chars:
-                    chars = chars[:max_chars]
-                v_text = "\n".join(chars)
-                text_rect = rect.adjusted(2, 5, -2, -5)
-                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, v_text)
+                painter.translate(rect.center())
+                painter.rotate(-90 if self._edge == "left" else 90)
+                text_rect = QRect(-rect.height() // 2 + 6, -rect.width() // 2,
+                                  max(0, rect.height() - 12), rect.width())
 
+            label = _fit_handle_caption(self._title, self._stats, text_rect.width(),
+                                        painter.fontMetrics().horizontalAdvance)
+            painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, label)
             painter.end()
 
     return QtMagneticDockHandle
@@ -1190,9 +1241,11 @@ class QtMagneticDockAdapter:
         self._hiding_to_handle: bool = False
         self._last_screen_area: Optional[ScreenWorkArea] = None
         self._move_guard_timer: Any = None
+        self._restore_hide_timer: Any = None
         self._move_guard_until: float = 0.0
         self._expected_rect: Optional[RectTuple] = None
         self._move_filter: Any = None
+        self._closed = False
 
         self._install_move_guard_filter(widget)
         try:
@@ -1201,7 +1254,7 @@ class QtMagneticDockAdapter:
             pass
 
     def _install_move_guard_filter(self, widget: Any) -> None:
-        """安装极轻量事件过滤器：阻断非鼠标拖拽引起的异步 QMoveEvent 误清空 anchor_edge。"""
+        """保护贴边位置及已收回的窗口，避免系统事件改变磁吸状态。"""
         try:
             from PyQt6.QtCore import QEvent, QObject, Qt
             from PyQt6.QtWidgets import QApplication
@@ -1210,7 +1263,16 @@ class QtMagneticDockAdapter:
 
             class _DockMoveGuardFilter(QObject):
                 def eventFilter(self, obj, event):  # noqa: N802
-                    if event is not None and event.type() == QEvent.Type.Move:
+                    if event.type() == QEvent.Type.ActivationChange:
+                        ad = adapter_ref()
+                        # Legacy changeEvent handlers reopen docked windows on activation.
+                        # Only the handle, the explicit launcher or the group command can reopen.
+                        return ad is not None and ad.is_hidden()
+                    if event.type() == QEvent.Type.Show:
+                        ad = adapter_ref()
+                        if ad is not None:
+                            ad._closed = False
+                    if event.type() == QEvent.Type.Move:
                         ad = adapter_ref()
                         if ad is not None and ad.get_anchor_edge() in VALID_EDGES:
                             left_down = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
@@ -1225,7 +1287,6 @@ class QtMagneticDockAdapter:
                                         pass
                                 if in_guard or same_pos:
                                     # 保护期内非拖拽系统 Move 事件：放行给 Qt 内部但屏蔽业务 moveEvent 清空 anchor_edge
-                                    obj._in_snap_action = True
                                     return True
                     return False
 
@@ -1313,21 +1374,16 @@ class QtMagneticDockAdapter:
         w = self.widget
         return bool(w is not None and getattr(w, "stays_on_top", False))
 
-    def is_eligible_for_group(self) -> bool:
+    def can_dock(self) -> bool:
         w = self.widget
-        if w is None or self.is_stays_on_top():
+        if w is None or self._closed or self.is_stays_on_top():
             return False
-        try:
-            if w.isMaximized() or w.isFullScreen():
-                return False
-        except Exception:
-            pass
-        if self.get_anchor_edge() not in VALID_EDGES:
+        if w.isMaximized() or w.isFullScreen():
             return False
-        try:
-            return bool(w.isVisible() or getattr(w, "is_hidden_state", False))
-        except Exception:
-            return False
+        return self.is_hidden() or w.isVisible()
+
+    def is_eligible_for_group(self) -> bool:
+        return self.can_dock() and self.get_anchor_edge() is not None
 
     def get_screen_area(self) -> ScreenWorkArea:
         w = self.widget
@@ -1340,7 +1396,7 @@ class QtMagneticDockAdapter:
         w = self.widget
         if w is None:
             return (100, 100, 600, 400)
-        ng = getattr(w, "normal_geometry", None)
+        ng = getattr(w, "normal_geometry", None) if self.get_anchor_edge() else None
         if ng is not None:
             try:
                 return (int(ng.x()), int(ng.y()), max(100, int(ng.width())), max(100, int(ng.height())))
@@ -1348,6 +1404,31 @@ class QtMagneticDockAdapter:
                 pass
         g = w.geometry()
         return (int(g.x()), int(g.y()), max(100, int(g.width())), max(100, int(g.height())))
+
+    def _frame_margins(self) -> Tuple[int, int, int, int]:
+        w = self.widget
+        native = w.windowHandle() if w is not None else None
+        if native is None:
+            return (0, 0, 0, 0)
+        margins = native.frameMargins()
+        return margins.left(), margins.top(), margins.right(), margins.bottom()
+
+    def get_arrange_spec(self) -> WindowArrangeSpec:
+        w = self.widget
+        x, y, width, height = self.get_normal_rect()
+        left, top, right, bottom = self._frame_margins()
+        return WindowArrangeSpec(
+            self.entry_id, (x - left, y - top, width + left + right, height + top + bottom),
+            max(self.min_width, w.minimumWidth()) + left + right,
+            max(self.min_height, w.minimumHeight()) + top + bottom,
+            self.get_handle_title(),
+        )
+
+    def apply_arranged_frame(self, edge: str, rect: RectTuple) -> None:
+        x, y, width, height = rect
+        left, top, right, bottom = self._frame_margins()
+        self.apply_arranged_geometry(edge, (x + left, y + top, max(1, width - left - right),
+                                           max(1, height - top - bottom)))
 
     def get_hwnd(self) -> int:
         w = self.widget
@@ -1533,7 +1614,7 @@ class QtMagneticDockAdapter:
             if hover_timer is not None and not hover_timer.isActive():
                 hover_timer.start()
             edge_cn = EDGE_LABELS.get(edge, edge)
-            self._emit_status(f"🧲 已磁吸至{edge_cn}分组（按 F 自动整理同侧，按 Q 切换同侧显隐）")
+            self._emit_status(f"🧲 已磁吸至{edge_cn}分组（F 整理同侧，Q 展开整组 / 收回把手）")
             self.manager.refresh_group(area.screen_id, edge)
             if old_group[1] and old_group != (area.screen_id, edge):
                 self.manager.refresh_group(*old_group)
@@ -1591,7 +1672,8 @@ class QtMagneticDockAdapter:
         if edge not in VALID_EDGES:
             return False
 
-        area = self.get_screen_area()
+        if self._restore_hide_timer is not None:
+            self._restore_hide_timer.stop()
         if getattr(w, "normal_geometry", None) is None:
             g = w.geometry()
             w.normal_geometry = QRect(g.x(), g.y(), g.width(), g.height())
@@ -1604,7 +1686,18 @@ class QtMagneticDockAdapter:
                 snap_timer.stop()
             except Exception:
                 pass
+        if not self.is_hidden():
+            self._hide_generation = getattr(self, "_hide_generation", 0) + 1
         w.is_hidden_state = True
+        area = self.get_screen_area()
+        try:
+            self.manager.refresh_group(area.screen_id, edge, show_handles=True)
+            if not self.ensure_handle_visible():
+                raise RuntimeError("dock handle was not shown")
+        except Exception:
+            logger.exception("磁吸把手创建失败，恢复窗口 %s", self.get_handle_title())
+            self.show_normal_position()
+            return False
         self.group_pinned_open = False
 
         # 停止原窗口 hover_timer（隐藏态改由把手事件驱动，零轮询开销）
@@ -1622,8 +1715,6 @@ class QtMagneticDockAdapter:
             self._hiding_to_handle = False
             w._dock_hiding_to_handle = False
 
-        # 刷新同侧全部自适应把手位置并展示本窗口把手
-        self.manager.refresh_group(area.screen_id, edge, show_handles=True)
         self._trigger_save_state()
         return True
 
@@ -1635,11 +1726,12 @@ class QtMagneticDockAdapter:
         if w is None:
             return False
 
+        if self._restore_hide_timer is not None:
+            self._restore_hide_timer.stop()
         was_hidden = bool(getattr(w, "is_hidden_state", False))
         edge = self.get_anchor_edge()
         area = self.get_screen_area()
 
-        self.hide_handle_only()
         if was_hidden:
             w.is_hidden_state = False
             w._is_auto_popping = True
@@ -1656,13 +1748,18 @@ class QtMagneticDockAdapter:
 
         # 自愈校验 normal_geometry，保证展开坐标完全落在当前屏幕 safe_rect 内（绝不越界/不压任务栏）
         sx, sy, sw, sh = area.safe_rect
-        ng = getattr(w, "normal_geometry", None)
+        if w.windowHandle() is None:
+            w.winId()
+        left, top, right, bottom = self._frame_margins()
+        sx, sy = sx + left, sy + top
+        sw, sh = max(1, sw - left - right), max(1, sh - top - bottom)
+        ng = getattr(w, "normal_geometry", None) if edge else None
         if ng is None:
             g = w.geometry()
             ng = QRect(g.x(), g.y(), max(self.min_width, g.width()), max(self.min_height, g.height()))
 
-        nw = min(max(self.min_width, ng.width()), sw)
-        nh = min(max(self.min_height, ng.height()), sh)
+        nw = min(max(self.min_width, w.minimumWidth(), ng.width()), sw)
+        nh = min(max(self.min_height, w.minimumHeight(), ng.height()), sh)
         nx = _clamp(ng.x(), sx, max(sx, sx + sw - nw))
         ny = _clamp(ng.y(), sy, max(sy, sy + sh - nh))
 
@@ -1688,6 +1785,11 @@ class QtMagneticDockAdapter:
         w.setGeometry(*fixed_rect)
         w.setWindowOpacity(1.0)
         self._flush_programmatic_move_events(w)
+        if not _ensure_qt_window_visible(w):
+            w.is_hidden_state = was_hidden
+            self.group_pinned_open = False
+            return False
+        self.hide_handle_only()
 
         w.raise_()
         if activate:
@@ -1815,6 +1917,10 @@ class QtMagneticDockAdapter:
             if self.only_fq_when_anchored and self.get_anchor_edge() is None:
                 return False
 
+        if event.isAutoRepeat():
+            event.accept()
+            return True
+
         if key == Qt.Key.Key_F:
             self.manager.arrange_group_for_adapter(self)
             event.accept()
@@ -1836,8 +1942,8 @@ class QtMagneticDockAdapter:
             return
         w.anchor_edge = edge
         w.normal_geometry = QRect(*rect)
-        if not getattr(w, "is_hidden_state", False) and w.isVisible():
-            self._apply_geometry(rect, animate=True, duration=180, snap_feedback=False)
+        if not getattr(w, "is_hidden_state", False) and w.isVisible() and not w.isMinimized():
+            self._apply_geometry(rect, animate=False)
             hover_timer = getattr(w, "hover_timer", None)
             if hover_timer is not None and not hover_timer.isActive():
                 hover_timer.start()
@@ -1848,12 +1954,18 @@ class QtMagneticDockAdapter:
             self.hide_handle_only()
             return
         h = self._ensure_handle()
-        h.update_presentation(edge, rect, self.get_handle_title(), group_count=group_count)
+        w = self.widget
+        h.update_presentation(edge, rect, self.get_handle_title(), group_count=group_count,
+                              full_title=w.windowTitle() if w is not None else "")
         h.show_handle()
 
     def hide_handle_only(self) -> None:
         if self.handle is not None and not _is_qt_deleted(self.handle):
             self.handle.hide_handle()
+
+    def ensure_handle_visible(self) -> bool:
+        handle = self.handle
+        return handle is not None and not _is_qt_deleted(handle) and _ensure_qt_window_visible(handle)
 
     def undock_to_free_window(self) -> None:
         """从磁吸贴边恢复为普通自由窗口。"""
@@ -1896,21 +2008,88 @@ class QtMagneticDockAdapter:
 
     def on_window_closed(self) -> None:
         old_group = (self.screen_id, self.get_anchor_edge())
+        self._closed = True
+        if self._restore_hide_timer is not None:
+            self._restore_hide_timer.stop()
         self.group_pinned_open = False
         self._destroy_handle()
         if old_group[1]:
             self.manager.refresh_group(*old_group)
 
+    def prepare_restored_dock(self, hidden: bool, delay_ms: int = 80) -> None:
+        """保护初次显示时投递的 Move，并允许显式唤醒取消延迟收起。"""
+        from PyQt6.QtCore import QTimer
+
+        w = self.widget
+        if w is None or self.get_anchor_edge() is None:
+            return
+        self._arm_move_guard(delay_ms + 500, expected_rect=self.get_normal_rect())
+        if hidden:
+            if self._restore_hide_timer is None:
+                self._restore_hide_timer = QTimer(w)
+                self._restore_hide_timer.setSingleShot(True)
+                self._restore_hide_timer.timeout.connect(self.hide_to_edge)
+            self._restore_hide_timer.start(delay_ms)
+
+    def is_restore_hide_pending(self) -> bool:
+        return self._restore_hide_timer is not None and self._restore_hide_timer.isActive()
+
+    def restore_snapshot_geometry(
+        self, rect: RectTuple, *, edge: Optional[str], hidden: bool, maximized: bool = False,
+        infer_edge: bool = False,
+    ) -> None:
+        from PyQt6.QtCore import QRect
+
+        w = self.widget
+        if w is None:
+            return
+        old_group = (self.screen_id, self.get_anchor_edge())
+        if self._restore_hide_timer is not None:
+            self._restore_hide_timer.stop()
+        self._stop_window_anim(w)
+        self.group_pinned_open = False
+        self.hide_handle_only()
+        if infer_edge and hidden and edge not in VALID_EDGES:
+            _, area = _get_qt_screen_areas(w, reference_rect=QRect(*rect))
+            edge, _ = detect_edge_for_rect(
+                rect, rect, area.safe_rect, allow_bottom=self.allow_bottom, force_nearest=True
+            )
+        self._closed = False
+        w.anchor_edge = edge if edge in VALID_EDGES and not (self.is_stays_on_top() or maximized) else None
+        w.normal_geometry = QRect(*rect) if w.anchor_edge else None
+        w.is_hidden_state = False
+        w._is_dragging = False
+        w._has_hovered_since_show = False
+        w.leave_ticks = 0
+        self._arm_move_guard(expected_rect=rect)
+        w.setWindowOpacity(1.0)
+        if maximized:
+            w.showMaximized()
+        elif hidden and w.anchor_edge:
+            w.setGeometry(*rect)
+            if w.isMaximized() or w.isFullScreen() or w.isMinimized():
+                w.showNormal()
+                w.setGeometry(*rect)
+            self.hide_to_edge()
+        else:
+            w.showNormal()
+            w._in_snap_action = True
+            w.setGeometry(*rect)
+            hover_timer = getattr(w, "hover_timer", None)
+            if w.anchor_edge and hover_timer is not None:
+                hover_timer.start()
+        self._flush_programmatic_move_events(w)
+        if old_group[1]:
+            self.manager._shown_remote_hidden.pop(old_group, None)
+        self.on_snapshot_restored()
+
     def on_snapshot_restored(self) -> None:
-        """快照恢复后清理残留把手并按恢复后的 anchor_edge 重建分组。"""
         self.group_pinned_open = False
         self.hide_handle_only()
         edge = self.get_anchor_edge()
-        area = self.get_screen_area()
-        if edge in VALID_EDGES:
-            self.manager.refresh_group(area.screen_id, edge, show_handles=True)
-        else:
-            self.manager.refresh_all_groups()
+        if edge is not None:
+            self.manager._shown_remote_hidden.pop((self.get_screen_area().screen_id, edge), None)
+        self.manager.refresh_all_groups()
 
 
 # ==============================================================================
@@ -1930,6 +2109,8 @@ class TkMagneticDockHandle:
         self._canvas: Optional[tk.Canvas] = None
         self._edge: str = "right"
         self._title: str = adapter.get_handle_title()
+        self._full_title = self._title
+        self._stats = ""
         self._accent: str = adapter.accent_color
         self._hovered: bool = False
         self._hover_after_id: Optional[str] = None
@@ -1994,25 +2175,29 @@ class TkMagneticDockHandle:
             else:
                 c.create_rectangle(max(2, w - 4), 6, w - 1, max(10, h - 6), fill=self._accent, outline="")
 
-            label = self._title
-            if self._edge in ("left", "right"):
-                max_chars = max(1, (h - 12) // 13)
-                label = "\n".join(list(self._title)[:max_chars])
+            vertical = self._edge in ("left", "right")
+            font = ("Microsoft YaHei", 8, "bold")
+            label = _fit_handle_caption(self._title, self._stats, (h if vertical else w) - 12,
+                                        lambda text: int(c.tk.call("font", "measure", font, text)))
             c.create_text(
                 w // 2,
                 h // 2,
                 text=label,
                 fill="#f8fafc" if self._hovered else "#e2e8f0",
-                font=("Microsoft YaHei", 8, "bold"),
+                font=font,
+                angle=90 if self._edge == "left" else -90 if self._edge == "right" else 0,
                 justify="center",
             )
         except Exception:
             pass
 
-    def update_presentation(self, edge: str, rect: RectTuple, title: str, group_count: int = 1) -> None:
+    def update_presentation(
+        self, edge: str, rect: RectTuple, title: str, group_count: int = 1, *, full_title: str = ""
+    ) -> None:
         self._edge = edge
         self._rect = (int(rect[0]), int(rect[1]), max(14, int(rect[2])), max(14, int(rect[3])))
-        self._title = _short_handle_title(title, max_chars=8)
+        self._full_title = full_title or title
+        self._title, self._stats = _handle_caption(title, self._full_title)
         self._group_count = max(1, int(group_count))
         if not self._ensure_widget() or self._top is None:
             return
@@ -2102,9 +2287,9 @@ class TkMagneticDockHandle:
         tk = self._tk
         edge_cn = EDGE_LABELS.get(self._edge, self._edge)
         menu = tk.Menu(self._top, tearoff=0)
-        menu.add_command(label=f"🔓 展开「{self._title}」", command=lambda: adapter.show_normal_position(from_group_toggle=False))
+        menu.add_command(label=f"🔓 展开「{self._full_title}」", command=lambda: adapter.show_normal_position(from_group_toggle=False))
         menu.add_command(
-            label=f"⚡ 切换{edge_cn}整组显隐 (Q) [{self._group_count}窗]",
+            label=f"⚡ {edge_cn}整组展开 / 收回把手 (Q) [{self._group_count}窗]",
             command=lambda: adapter.manager.toggle_group_for_adapter(adapter),
         )
         menu.add_command(
@@ -2201,10 +2386,21 @@ class TkMagneticDockAdapter:
         return bool(getattr(w, "_magnetic_disabled_by_topmost", False))
 
     def is_eligible_for_group(self) -> bool:
+        return self.can_dock() and self.get_anchor_edge() is not None
+
+    def can_dock(self) -> bool:
         w = self.widget
         if w is None or self.is_stays_on_top():
             return False
-        return self.get_anchor_edge() in VALID_EDGES
+        return self.is_hidden() or w.state() == "normal"
+
+    def get_arrange_spec(self) -> WindowArrangeSpec:
+        min_width, min_height = self.widget.minsize()
+        return WindowArrangeSpec(self.entry_id, self.get_normal_rect(), max(self.min_width, min_width),
+                                 max(self.min_height, min_height), self.get_handle_title())
+
+    def apply_arranged_frame(self, edge: str, rect: RectTuple) -> None:
+        self.apply_arranged_geometry(edge, rect)
 
     def get_screen_area(self) -> ScreenWorkArea:
         w = self.widget
@@ -2295,6 +2491,8 @@ class TkMagneticDockAdapter:
         area = self.get_screen_area()
         if not getattr(w, "normal_geom", None):
             w.normal_geom = self.get_normal_rect()
+        if not self.is_hidden():
+            self._hide_generation = getattr(self, "_hide_generation", 0) + 1
         w.collapsed = True
         w.is_hidden_state = True
         w._is_animating = False
@@ -2371,7 +2569,9 @@ class TkMagneticDockAdapter:
             return
         if self.handle is None:
             self.handle = TkMagneticDockHandle(self)
-        self.handle.update_presentation(edge, rect, self.get_handle_title(), group_count=group_count)
+        w = self.widget
+        self.handle.update_presentation(edge, rect, self.get_handle_title(), group_count=group_count,
+                                        full_title=w.title() if w is not None else "")
         self.handle.show_handle()
 
     def hide_handle_only(self) -> None:
@@ -2412,13 +2612,21 @@ class MagneticDockManager:
     管理本进程内所有 PyQt6 & Tkinter 磁吸窗口，并自动按 (screen_id, edge) 分组协调。
     """
 
+    _SYNC_INTERVAL_MS = 450
+
     def __init__(self, registry: Optional[CrossProcessDockRegistry] = None) -> None:
         self._adapters: Dict[str, Any] = {}
-        self._group_last_action: Dict[Tuple[str, str], str] = {}
+        self._shown_remote_hidden: Dict[Tuple[str, str], set[Tuple[str, int]]] = {}
+        self._arranged_groups: set[Tuple[str, str]] = set()
         self._last_active_group: Optional[Tuple[str, str]] = None
         self._registry = registry if registry is not None else CrossProcessDockRegistry()
         self._qt_sync_timer: Any = None
+        self._tk_sync_root = None
+        self._tk_sync_after_id = None
+        self._qt_key_filter: Any = None
+        self._qt_hosts = weakref.WeakSet()
         self._last_sync_sig: str = ""
+        self._registry_dirty = False
 
     def _prune_dead_adapters(self) -> None:
         dead = [eid for eid, ad in list(self._adapters.items()) if not ad.is_alive()]
@@ -2433,15 +2641,61 @@ class MagneticDockManager:
     def register_adapter(self, adapter: Any) -> None:
         self._prune_dead_adapters()
         self._adapters[adapter.entry_id] = adapter
+        if isinstance(adapter, QtMagneticDockAdapter):
+            self._ensure_qt_key_filter()
         self._ensure_qt_sync_timer()
+        if isinstance(adapter, TkMagneticDockAdapter) and self._qt_sync_timer is None:
+            self._ensure_tk_sync_timer(adapter.widget)
+
+    def register_qt_host(self, widget: Any) -> None:
+        self._qt_hosts.add(widget)
+        self._ensure_qt_key_filter()
+
+    def _ensure_qt_key_filter(self) -> None:
+        from PyQt6.QtCore import QEvent, QObject, Qt
+        from PyQt6.QtWidgets import QApplication, QAbstractSpinBox, QLineEdit, QPlainTextEdit, QTextEdit, QWidget
+
+        if self._qt_key_filter is not None and not _is_qt_deleted(self._qt_key_filter):
+            return
+        app = QApplication.instance()
+        if app is None:
+            return
+        manager_ref = weakref.ref(self)
+
+        class _DockKeyFilter(QObject):
+            def eventFilter(self, obj, event):  # noqa: N802
+                if event.type() != QEvent.Type.KeyPress or not isinstance(obj, QWidget):
+                    return False
+                if event.key() not in (Qt.Key.Key_F, Qt.Key.Key_Q):
+                    return False
+                if isinstance(obj, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+                    return False
+                manager = manager_ref()
+                if manager is None or QApplication.activePopupWidget() is not None:
+                    return False
+                window = obj.window()
+                adapter = getattr(window, "_magnetic_dock", None)
+                if isinstance(adapter, QtMagneticDockAdapter) and adapter.manager is manager:
+                    return adapter.handle_key_press(event)
+                if window in manager._qt_hosts:
+                    return manager.handle_host_key_press(window, event)
+                return False
+
+        self._qt_key_filter = _DockKeyFilter(app)
+        app.installEventFilter(self._qt_key_filter)
 
     def unregister_adapter(self, adapter: Any) -> None:
         self._adapters.pop(adapter.entry_id, None)
         self._sync_registry()
+        if not self._adapters:
+            self._stop_tk_sync_timer()
 
     def _ensure_qt_sync_timer(self) -> None:
-        if not self._registry.enabled or self._qt_sync_timer is not None:
+        if not self._registry.enabled:
             return
+        if self._qt_sync_timer is not None and not _is_qt_deleted(self._qt_sync_timer):
+            return
+        self._qt_sync_timer = None
         try:
             from PyQt6.QtCore import QTimer
             from PyQt6.QtWidgets import QApplication
@@ -2450,39 +2704,75 @@ class MagneticDockManager:
             if app is None:
                 return
             timer = QTimer(app)
-            timer.setInterval(450)
+            timer.setInterval(self._SYNC_INTERVAL_MS)
             timer.timeout.connect(self._on_cross_process_poll)
             timer.start()
             self._qt_sync_timer = timer
+            self._stop_tk_sync_timer()
         except Exception:
             pass
+
+    def _ensure_tk_sync_timer(self, widget: Any) -> None:
+        if self._registry.enabled and widget is not None and self._tk_sync_after_id is None:
+            root = widget._root()
+            self._tk_sync_root = weakref.ref(root)
+            self._tk_sync_after_id = root.after(self._SYNC_INTERVAL_MS, self._poll_from_tk)
+
+    def _poll_from_tk(self) -> None:
+        self._tk_sync_after_id = None
+        root = self._tk_sync_root() if self._tk_sync_root is not None else None
+        if root is None or not self._adapters or self._qt_sync_timer is not None:
+            return
+        try:
+            self._on_cross_process_poll()
+        except Exception:
+            logger.exception("Tk 磁吸跨进程同步失败")
+        if self._adapters:
+            self._ensure_tk_sync_timer(root)
+
+    def _stop_tk_sync_timer(self) -> None:
+        if self._tk_sync_after_id is not None:
+            root = self._tk_sync_root()
+            if root is not None:
+                try:
+                    root.after_cancel(self._tk_sync_after_id)
+                except Exception:
+                    logger.debug("Tk 磁吸轮询已停止", exc_info=True)
+        self._tk_sync_after_id = None
+        self._tk_sync_root = None
 
     def _on_cross_process_poll(self) -> None:
         """极轻量跨进程同步：检测远端 F/Q 组命令，以及同侧隐藏把手的槽位变化。"""
         self._prune_dead_adapters()
+        if self._registry_dirty:
+            self._sync_registry()
         if not self._adapters:
             return
 
         # 1. 响应其他进程下发的同侧组命令 (F / Q)
-        for screen_id, edge, action in self._registry.poll_remote_commands():
+        for screen_id, edge, action, layout in self._registry.poll_remote_commands(include_layout=True):
             members = self.get_group_members(screen_id, edge)
             if not members:
                 continue
             if action == "arrange":
-                self._arrange_group_members(screen_id, edge, members, broadcast=False)
+                self._arrange_group_members(screen_id, edge, members, broadcast=False, layout=layout)
             elif action == "show":
                 self._show_group_members(screen_id, edge, members, broadcast=False)
             elif action == "hide":
                 self._hide_group_members(screen_id, edge, members, broadcast=False)
 
         # 2. 如果本进程存在隐藏把手，检测跨进程同侧把手集合是否有增减并自愈置顶
-        active_groups = set()
-        for ad in self._adapters.values():
-            if ad.is_eligible_for_group() and ad.is_hidden():
-                active_groups.add((ad.screen_id, ad.get_anchor_edge()))
-        for screen_id, edge in active_groups:
-            if edge in VALID_EDGES:
+        docked = [ad for ad in self._adapters.values() if ad.is_eligible_for_group() and ad.is_hidden()]
+        groups = {(ad.get_screen_area().screen_id, ad.get_anchor_edge()) for ad in docked}
+        for screen_id, edge in groups:
+            try:
                 self.refresh_group(screen_id, edge, show_handles=True, sync_remote=False)
+            except (RuntimeError, OSError):
+                logger.exception("磁吸把手刷新失败: %s %s", screen_id, edge)
+        for ad in docked:
+            if isinstance(ad, QtMagneticDockAdapter) and ad.is_hidden() and not ad.ensure_handle_visible():
+                logger.warning("磁吸把手不可用，恢复窗口: %s", ad.get_handle_title())
+                ad.show_normal_position(activate=False)
 
     def get_group_members(self, screen_id: str, edge: str) -> List[Any]:
         self._prune_dead_adapters()
@@ -2507,19 +2797,26 @@ class MagneticDockManager:
                 continue
             area = ad.get_screen_area()
             rect = ad.get_normal_rect()
+            spec = ad.get_arrange_spec()
             records[eid] = {
                 "screen_id": area.screen_id,
                 "edge": edge,
                 "title": ad.get_handle_title(),
                 "ratio": round(compute_axis_ratio(edge, rect, area.safe_rect), 4),
                 "is_hidden": bool(ad.is_hidden()),
+                "hide_generation": getattr(ad, "_hide_generation", 0),
+                "arranged": (area.screen_id, edge) in self._arranged_groups,
+                "frame": _relative_rect(spec.rect, area.safe_rect),
+                "minimum": (spec.min_width / area.safe_rect[2], spec.min_height / area.safe_rect[3]),
                 "hwnd": ad.get_hwnd(),
             }
         sig = json.dumps(records, sort_keys=True, ensure_ascii=False)
         if sig == self._last_sync_sig:
+            self._registry_dirty = False
             return
-        self._last_sync_sig = sig
-        self._registry.sync_local_entries(records)
+        self._registry_dirty = not self._registry.sync_local_entries(records)
+        if not self._registry_dirty:
+            self._last_sync_sig = sig
 
     def refresh_group(
         self,
@@ -2536,36 +2833,39 @@ class MagneticDockManager:
 
         members = self.get_group_members(screen_id, edge)
         if not members:
+            self._arranged_groups.discard((screen_id, edge))
             if sync_remote:
                 self._sync_registry()
             return {}
 
         area = members[0].get_screen_area()
-        hidden_members = [m for m in members if m.is_hidden()]
+        remote_entries = self._registry.get_remote_entries_for_group(screen_id, edge)
+        even = distribute_evenly or (screen_id, edge) in self._arranged_groups or any(
+            rec.get("arranged") for rec in remote_entries
+        )
 
         # 收集同侧所有需要占位的把手（本进程隐藏窗 + 远端进程隐藏窗）
         slot_requests: List[HandleSlotRequest] = []
-        for idx, m in enumerate(hidden_members):
-            ratio = compute_axis_ratio(edge, m.get_normal_rect(), area.safe_rect)
+        for m in members:
+            if not even and not m.is_hidden():
+                continue
+            ratio = round(compute_axis_ratio(edge, m.get_normal_rect(), area.safe_rect), 4)
             slot_requests.append(
                 HandleSlotRequest(
                     entry_id=m.entry_id,
                     preferred_center_ratio=ratio,
                     title=m.get_handle_title(),
-                    order_hint=idx,
                 )
             )
 
-        remote_entries = self._registry.get_remote_entries_for_group(screen_id, edge)
         remote_total = len(remote_entries)
-        for r_idx, rec in enumerate(remote_entries):
-            if rec.get("is_hidden"):
+        for rec in remote_entries:
+            if even or rec.get("is_hidden"):
                 slot_requests.append(
                     HandleSlotRequest(
                         entry_id=str(rec["entry_id"]),
                         preferred_center_ratio=float(rec.get("ratio", 0.5)),
                         title=str(rec.get("title", "")),
-                        order_hint=100 + r_idx,
                     )
                 )
 
@@ -2573,7 +2873,7 @@ class MagneticDockManager:
             edge,
             area.safe_rect,
             slot_requests,
-            distribute_evenly=distribute_evenly,
+            distribute_evenly=even,
         )
         group_total = len(members) + remote_total
 
@@ -2605,29 +2905,44 @@ class MagneticDockManager:
         members: List[Any],
         *,
         broadcast: bool = True,
+        layout=None,
     ) -> Dict[str, RectTuple]:
         if not members or edge not in VALID_EDGES:
             return {}
         area = members[0].get_screen_area()
-        specs = [
-            WindowArrangeSpec(
-                entry_id=m.entry_id,
-                rect=m.get_normal_rect(),
-                min_width=m.min_width,
-                min_height=m.min_height,
-                title=m.get_handle_title(),
-            )
-            for m in members
-        ]
-        arranged = compute_arranged_window_geometries(edge, area.safe_rect, specs)
+        if layout is None:
+            specs = [m.get_arrange_spec() for m in members]
+            if broadcast:
+                _, _, sw, sh = area.safe_rect
+                for rec in self._registry.get_remote_entries_for_group(screen_id, edge):
+                    try:
+                        min_w, min_h = rec["minimum"]
+                        specs.append(WindowArrangeSpec(
+                            rec["entry_id"], _screen_rect(rec["frame"], area.safe_rect),
+                            max(1, round(min_w * sw)), max(1, round(min_h * sh)), rec.get("title", ""),
+                        ))
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        continue
+            arranged = compute_arranged_window_geometries(edge, area.safe_rect, specs)
+        else:
+            arranged = {}
+            for m in members:
+                if m.entry_id in layout:
+                    try:
+                        arranged[m.entry_id] = _screen_rect(layout[m.entry_id], area.safe_rect)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+        self._arranged_groups.add((screen_id, edge))
         for m in members:
             if m.entry_id in arranged:
-                m.apply_arranged_geometry(edge, arranged[m.entry_id])
+                m.apply_arranged_frame(edge, arranged[m.entry_id])
 
         # 同步以均分模式重排同侧自适应把手
         self.refresh_group(screen_id, edge, show_handles=True, distribute_evenly=True, sync_remote=True)
         if broadcast:
-            self._registry.publish_group_command(screen_id, edge, "arrange")
+            self._last_active_group = (screen_id, edge)
+            relative = {eid: _relative_rect(rect, area.safe_rect) for eid, rect in arranged.items()}
+            self._registry.publish_group_command(screen_id, edge, "arrange", layout=relative)
         return arranged
 
     def arrange_group_for_adapter(self, adapter: Any) -> Dict[str, RectTuple]:
@@ -2644,47 +2959,40 @@ class MagneticDockManager:
                 adapter._emit_status("📌 当前窗口处于置顶模式（与磁吸互斥），请先按 T 取消置顶再按 F 磁吸分组")
             return {}
 
-        edge = adapter.get_anchor_edge()
-        if edge not in VALID_EDGES:
-            edge = adapter.detect_and_snap(force_nearest=True)
+        if not adapter.can_dock():
+            return {}
+        area = adapter.get_screen_area()
+        edge = adapter.get_anchor_edge() or self._nearest_edge(adapter, area)
         if edge not in VALID_EDGES:
             return {}
 
-        area = adapter.get_screen_area()
-        # 顺手将同屏靠近同一边框但尚未正式标记的可见非置顶磁吸窗也纳入该组
+        members = [adapter]
         for other in list(self._adapters.values()):
-            if other is adapter or not other.is_alive() or other.is_stays_on_top():
-                continue
-            if other.get_anchor_edge() is not None:
-                continue
-            w = other.widget
-            try:
-                if w is None or (hasattr(w, "isVisible") and not w.isVisible()):
-                    continue
-            except Exception:
+            if other is adapter or not other.can_dock():
                 continue
             other_area = other.get_screen_area()
             if other_area.screen_id != area.screen_id:
                 continue
-            cand_edge, _ = detect_edge_for_rect(
-                other.get_normal_rect(),
-                other.get_normal_rect(),
-                other_area.safe_rect,
-                margin=max(40, other.margin),
-                allow_bottom=other.allow_bottom,
-                force_nearest=False,
-            )
+            cand_edge = other.get_anchor_edge()
+            if cand_edge is None and not getattr(other, "only_fq_when_anchored", False):
+                cand_edge = self._nearest_edge(other, other_area)
             if cand_edge == edge:
-                other.detect_and_snap(force_nearest=False)
+                members.append(other)
 
-        members = self.get_group_members(area.screen_id, edge)
         arranged = self._arrange_group_members(area.screen_id, edge, members, broadcast=True)
         edge_cn = EDGE_LABELS.get(edge, edge)
         if hasattr(adapter, "_emit_status"):
             adapter._emit_status(
-                f"📐 [{edge_cn}分组] 已自适应整理 {len(members)} 个磁吸窗口与把手（按 Q 切换整组最前/隐藏）"
+                f"📐 [{edge_cn}分组] 已自适应整理 {len(members)} 个磁吸窗口与把手（Q 展开整组 / 收回把手）"
             )
         return arranged
+
+    @staticmethod
+    def _nearest_edge(adapter: Any, area: ScreenWorkArea) -> Optional[str]:
+        frame = adapter.get_arrange_spec().rect
+        edge, _ = detect_edge_for_rect(frame, frame, area.safe_rect,
+                                       allow_bottom=adapter.allow_bottom, force_nearest=True)
+        return edge
 
     def _show_group_members(
         self,
@@ -2697,14 +3005,15 @@ class MagneticDockManager:
     ) -> None:
         if not members:
             return
+        group = (screen_id, edge)
+        self._shown_remote_hidden[group] = self._remote_hidden_members(*group)
         ordered = [m for m in members if m is not focus_adapter]
         if focus_adapter in members:
             ordered.append(focus_adapter)
         for idx, m in enumerate(ordered):
             is_last = idx == len(ordered) - 1
-            m.show_normal_position(from_group_toggle=True, activate=is_last)
-        self._group_last_action[(screen_id, edge)] = "show"
-        self._last_active_group = (screen_id, edge)
+            m.show_normal_position(from_group_toggle=True, activate=is_last and broadcast)
+        self._last_active_group = group
         self.refresh_group(screen_id, edge, show_handles=True, sync_remote=True)
         if broadcast:
             self._registry.publish_group_command(screen_id, edge, "show")
@@ -2721,7 +3030,7 @@ class MagneticDockManager:
             return
         for m in members:
             m.hide_to_edge(from_group_toggle=True)
-        self._group_last_action[(screen_id, edge)] = "hide"
+        self._shown_remote_hidden.pop((screen_id, edge), None)
         self._last_active_group = (screen_id, edge)
         self.refresh_group(screen_id, edge, show_handles=True, sync_remote=True)
         if broadcast:
@@ -2787,27 +3096,41 @@ class MagneticDockManager:
 
         target_group = self._pick_target_group_for_host(host_widget)
         if target_group is None:
-            return False
-        sid, edge = target_group
-        members = self.get_group_members(sid, edge)
-        if not members:
+            _, area = _get_qt_screen_areas(host_widget)
+            adapter = next((ad for ad in self._adapters.values()
+                            if ad.can_dock() and not getattr(ad, "only_fq_when_anchored", False)
+                            and ad.get_screen_area().screen_id == area.screen_id), None)
+        else:
+            adapter = next(iter(self.get_group_members(*target_group)), None)
+        if adapter is None:
             return False
 
+        if event.isAutoRepeat():
+            event.accept()
+            return True
+
         if key == Qt.Key.Key_F:
-            self._arrange_group_members(sid, edge, members, broadcast=True)
+            self.arrange_group_for_adapter(adapter)
             event.accept()
             return True
         if key == Qt.Key.Key_Q:
-            self.toggle_group_for_adapter(members[0])
+            self.toggle_group_for_adapter(adapter)
             event.accept()
             return True
         return False
+
+    def _remote_hidden_members(self, screen_id: str, edge: str) -> set[Tuple[str, int]]:
+        return {
+            (item["entry_id"], item.get("hide_generation", 0))
+            for item in self._registry.get_remote_entries_for_group(screen_id, edge)
+            if item.get("is_hidden")
+        }
 
     def toggle_group_for_adapter(self, adapter: Any) -> str:
         """
         Q 键主入口：
         - 首次按 Q：将同屏幕同侧分组的全部磁吸窗口展开并置前显示（锁定不误收起）；
-        - 再次按 Q：将同屏幕同侧分组的全部磁吸窗口一键磁吸隐藏为自适应把手条。
+        - 再次按 Q：将同屏幕同侧分组的全部磁吸窗口收回各自把手。
         返回实际执行的动作: "show" | "hide" | "noop"。
         """
         if adapter is None or not adapter.is_alive():
@@ -2824,44 +3147,43 @@ class MagneticDockManager:
                 for ad in self._adapters.values()
                 if ad.is_eligible_for_group() and ad.get_screen_area().screen_id == target_screen_id
             ]
-            if not screen_groups:
-                if hasattr(adapter, "_emit_status"):
-                    adapter._emit_status("🧲 当前屏幕暂无磁吸分组，请先将窗口贴边或按 F 自动磁吸分组")
+            if screen_groups:
+                counts: Dict[Tuple[str, str], int] = {}
+                for group in screen_groups:
+                    counts[group] = counts.get(group, 0) + 1
+                target_screen_id, edge = max(counts, key=lambda group: (counts[group], group[1]))
+            elif self.arrange_group_for_adapter(adapter):
+                edge = adapter.get_anchor_edge()
+            else:
                 return "noop"
-            # 选择数量最多的一组（平局按 edge 稳定排序）
-            counts: Dict[Tuple[str, str], int] = {}
-            for g in screen_groups:
-                if g[1] in VALID_EDGES:
-                    counts[g] = counts.get(g, 0) + 1
-            best_group = max(counts.items(), key=lambda kv: (kv[1], kv[0][1]))[0]
-            target_screen_id, edge = best_group
 
         members = self.get_group_members(target_screen_id, edge)
         if not members:
             return "noop"
 
         group_key = (target_screen_id, edge)
-        any_hidden = any(m.is_hidden() for m in members)
-        last_action = self._group_last_action.get(group_key)
+        # Remote members can still advertise the same hidden state until they receive Show.
+        # A new hide or history restore must make the next Q show the entire group again.
+        last_show = self._shown_remote_hidden.get(group_key)
+        remote_hidden = self._remote_hidden_members(*group_key)
+        any_hidden = any(m.is_hidden() for m in members) or bool(remote_hidden - (last_show or set()))
         edge_cn = EDGE_LABELS.get(edge, edge)
 
         # 状态机：
         # 1) 只要组内有隐藏窗口，按 Q 一键全部展开至最前；
-        # 2) 如果组内全部已展开且上次已置前（或全部已处于展开态且任一成员已开启 group_pinned_open / 正在前台），
-        #    再次按 Q 一键全部磁吸隐藏！
-        # 3) 如果组内全部展开但尚未通过 Q 置前（可能被其他程序盖在后面），先置前显示一次，再次 Q 则全部隐藏！
+        # 2) 全部本地成员仍处于 Q 置前状态，再按 Q 才收起。
+        # 3) 从工具栏或把手单独打开会解除置前状态，下一次 Q 重新置前。
         if any_hidden:
             self._show_group_members(target_screen_id, edge, members, focus_adapter=adapter, broadcast=True)
             if hasattr(adapter, "_emit_status"):
-                adapter._emit_status(f"⚡ [{edge_cn}分组] 已最前显示 {len(members)} 个磁吸窗口（再按 Q 整组隐藏）")
+                adapter._emit_status(f"⚡ [{edge_cn}分组] 已最前显示 {len(members)} 个磁吸窗口（再按 Q 收回把手）")
             return "show"
 
-        all_pinned_or_shown = (last_action == "show") or all(getattr(m, "group_pinned_open", False) for m in members)
-        if not all_pinned_or_shown:
-            # 先将整组提到最前，确保用户第一次按 Q 总是看到同侧整组最前显示，第二次按 Q 整组隐藏
+        if not all(getattr(m, "group_pinned_open", False) for m in members):
+            # 第一次按 Q 将整组置前，第二次收回把手。
             self._show_group_members(target_screen_id, edge, members, focus_adapter=adapter, broadcast=True)
             if hasattr(adapter, "_emit_status"):
-                adapter._emit_status(f"⚡ [{edge_cn}分组] 已将 {len(members)} 个磁吸窗口提到最前（再按 Q 整组隐藏）")
+                adapter._emit_status(f"⚡ [{edge_cn}分组] 已将 {len(members)} 个磁吸窗口提到最前（再按 Q 收回把手）")
             return "show"
 
         self._hide_group_members(target_screen_id, edge, members, broadcast=True)

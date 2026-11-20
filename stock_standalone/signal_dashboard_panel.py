@@ -1277,6 +1277,14 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             min_width=420,
             min_height=260,
         )
+        from ats.ui.styles import load_config_node
+
+        pos = load_config_node("signal_dashboard_panel", {}, config_path=WINDOW_CONFIG_FILE)
+        if isinstance(pos, dict) and not self.stays_on_top:
+            self.anchor_edge = pos.get("anchor_edge")
+            if self._magnetic_dock.get_anchor_edge() is not None:
+                self.normal_geometry = self.geometry()
+                self._magnetic_dock.prepare_restored_dock(bool(pos.get("is_hidden_state", False)))
 
     def stop(self):
         """停止所有计时器 and 订阅，释放资源"""
@@ -1387,6 +1395,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
     def closeEvent(self, event):
         if hasattr(self, '_save_ui_timer') and self._save_ui_timer:
             self._save_ui_timer.stop()
+        self._is_closing = True
         
         self.hover_timer.stop()
         self.snap_timer.stop()
@@ -1514,7 +1523,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self._save_window_states()
         if hasattr(self, "status_label") and self.status_label is not None:
             self.status_label.setText(
-                "📌 信号面板已置顶 (按 T 取消)" if self.stays_on_top else "📌 信号面板已取消置顶 (按 T 置顶 | F 磁吸分组整理 | Q 同侧显隐)"
+                "📌 信号面板已置顶 (按 T 取消)" if self.stays_on_top else "📌 信号面板已取消置顶 (按 T 置顶 | F 磁吸分组整理 | Q 整组展开 / 收回把手)"
             )
         logger.info(f"📌 [SignalDashboardPanel stays-on-top] Changed to: {self.stays_on_top}")
 
@@ -1777,7 +1786,6 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         try:
             from ats.ui.styles import load_config_node
             ui_state = load_config_node(SETTINGS_SECTION, {})
-            pos = load_config_node("signal_dashboard_panel", {})
 
             if not ui_state:
                 self._is_initializing = False
@@ -1790,7 +1798,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                 self.fold_check.blockSignals(False)
 
             # 列宽恢复会触发布局计算；每轮仅处理一张表，让 Tk/Qt 事件循环继续响应。
-            self._ui_state_restore_payload = (ui_state, pos)
+            self._ui_state_restore_payload = ui_state
             self._ui_state_restore_jobs = list(self.tables.items())
             self._ui_state_restore_index = 0
             self._ui_state_restore_count = 0
@@ -1800,14 +1808,13 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             self._is_initializing = False
 
     def _restore_ui_state_chunk(self):
-        payload = self._ui_state_restore_payload
-        if not payload:
+        ui_state = self._ui_state_restore_payload
+        if not ui_state:
             return
         if self._ui_state_restore_index >= len(self._ui_state_restore_jobs):
             self._finish_ui_state_restore()
             return
 
-        ui_state, _pos = payload
         name, table = self._ui_state_restore_jobs[self._ui_state_restore_index]
         clean_name = self._clean_tab_name(name)
         state_key = f'table_state_{clean_name}'
@@ -1840,10 +1847,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             self._finish_ui_state_restore()
 
     def _finish_ui_state_restore(self):
-        payload = self._ui_state_restore_payload
-        if not payload:
+        ui_state = self._ui_state_restore_payload
+        if not ui_state:
             return
-        ui_state, pos = payload
         restored_count = self._ui_state_restore_count
         self._ui_state_restore_payload = None
         self._ui_state_restore_jobs = []
@@ -1866,29 +1872,6 @@ class SignalDashboardPanel(QWidget, WindowMixin):
 
         # 恢复配置后触发一次全表刷新
         self._refresh_all_tables()
-
-        # 恢复磁吸与位置状态（置顶与磁吸严格互斥）
-        try:
-            if pos and not getattr(self, "stays_on_top", False):
-                self.anchor_edge = pos.get("anchor_edge")
-                should_hide = pos.get("is_hidden_state", False)
-                self.is_hidden_state = False
-                scale = self._get_dpi_scale_factor()
-                if "x" in pos and "y" in pos and "width" in pos and "height" in pos:
-                    self.normal_geometry = QRect(
-                        int(pos["x"] * scale),
-                        int(pos["y"] * scale),
-                        int(pos["width"] * scale),
-                        int(pos["height"] * scale)
-                    )
-                if should_hide and self.anchor_edge and self.normal_geometry:
-                    QTimer.singleShot(200, self.hide_to_edge)
-            elif getattr(self, "stays_on_top", False):
-                self.anchor_edge = None
-                self.is_hidden_state = False
-                self.normal_geometry = None
-        except Exception as snap_err:
-            logger.error(f"[SignalDashboardPanel] Failed to restore snap state: {snap_err}")
 
         # 恢复完成后，采集当前快照作为 dirty-check 基准
         QTimer.singleShot(200, self._finalize_restore)

@@ -1089,6 +1089,7 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
                 else:
                     self.anchor_edge = restore_state.get("anchor_edge")
                 self.setGeometry(rx, ry, rw, rh)
+                self._magnetic_dock.prepare_restored_dock(restore_state.get("is_hidden_state", False))
             except Exception as e:
                 logger.warning(f"恢复窗口位置异常: {e}")
                 self.load_window_position_qt(self, "hot_sector_leaderboard_dialog", default_width=1080, default_height=560)

@@ -1567,18 +1567,15 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     def open_live_signal_viewer(self):
         """打开实时信号仪表盘 (Alt+L)"""
         try:
-            # 🚀 [NEW] 再次点击自动隐藏，如果已经打开且非前台则显示在最前面
-            if hasattr(self, "_signal_dashboard_win") and self._signal_dashboard_win is not None:
-                if self._signal_dashboard_win.isVisible():
-                    if self._signal_dashboard_win.isActiveWindow():
-                        self._signal_dashboard_win.hide()
-                    else:
-                        self._signal_dashboard_win.raise_()
-                        self._signal_dashboard_win.activateWindow()
-                    return
+            panel = getattr(self, "_signal_dashboard_win", None)
+            if is_qt_win_alive(panel) and not panel._magnetic_dock.show_normal_position():
+                logger.warning("信号面板无法恢复显示，重建窗口")
+                panel.close()
+                panel.deleteLater()
+                self._signal_dashboard_win = None
 
             # 🛡️ Qt6 窗口由 PyQt6 驱动
-            if not hasattr(self, "_signal_dashboard_win") or self._signal_dashboard_win is None:
+            if not is_qt_win_alive(getattr(self, "_signal_dashboard_win", None)):
                 # 确保 Qt 环境已初始化
                 from PyQt6 import QtWidgets
                 if not QtWidgets.QApplication.instance():
@@ -1594,12 +1591,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     lambda c, n: self.tk_dispatch_queue.put(lambda: self.on_code_click(c))
                 )
                 
-            self._signal_dashboard_win.show()
+                if not getattr(self, "_signal_dashboard_dock_keys_bound", False):
+                    for sequence in ("<KeyPress-f>", "<KeyPress-F>", "<KeyPress-q>", "<KeyPress-Q>"):
+                        self.bind(sequence, self._on_signal_dashboard_dock_key, add="+")
+                    self._signal_dashboard_dock_keys_bound = True
+
+                if not self._signal_dashboard_win._magnetic_dock.show_normal_position():
+                    logger.error("新建信号面板后，窗口仍未确认显示")
+                    return
             self._dashboard_first_sync_done = False # ⚡ 强制触发立即同步数据
             # ⭐ [NEW] 立即触发一次全盘数据（温度/上涨/下跌/指数）聚合与推送，解决冷启动/盘后打开面板无温度显示的空白痛点
             self._aggregate_market_dashboard_stats(has_update=True)
-            self._signal_dashboard_win.raise_()
-            self._signal_dashboard_win.activateWindow()
             if hasattr(self, '_register_hwnd_to_mru'):
                 self._register_hwnd_to_mru(int(self._signal_dashboard_win.winId()))
 
@@ -1608,6 +1610,23 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         except Exception as e:
             logger.error(f"打开实时信号仪表盘失败: {e}\n{traceback.format_exc()}")
             messagebox.showerror("Error", f"Failed to open Signal Dashboard: {e}")
+
+    def _on_signal_dashboard_dock_key(self, event):
+        if event.state & 0x2000C or event.widget.winfo_class() in (
+            "Entry", "TEntry", "TCombobox", "Text", "Spinbox", "TSpinbox",
+        ):
+            return
+        panel = getattr(self, "_signal_dashboard_win", None)
+        if not is_qt_win_alive(panel):
+            return
+        dock = panel._magnetic_dock
+        if not dock.can_dock():
+            return
+        if event.keysym.lower() == "f":
+            dock.manager.arrange_group_for_adapter(dock)
+        else:
+            dock.manager.toggle_group_for_adapter(dock)
+        return "break"
 
     def open_decision_flow_panel(self):
         """打开交易内核决策流水分析面板 (Alt+J)"""

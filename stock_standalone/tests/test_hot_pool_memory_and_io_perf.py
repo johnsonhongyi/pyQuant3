@@ -292,6 +292,69 @@ def test_close_commits_last_frame_before_interval(tmp_path):
     assert hp.load_hot_pool_state("2026-11-13", shadow._log_dir).seats["000001"].price == 12.0
 
 
+def test_close_recovers_timed_out_writer_and_older_ram_mirror(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from ats.fusion.shadow import FusionShadow
+    from ats.snapshot_codec import commit_snapshot
+
+    shadow = FusionShadow(config={"enabled": False}, root=str(tmp_path))
+    state = shadow.hot_pool
+    day = state.current_trade_date = "2026-11-13"
+    state.last_valid_ts = 1763010000.0
+    state.observation_history = {"000001": [{"changes": [{"stage": "A"}]}]}
+    old_state = state.to_dict()
+    ram = str(tmp_path / "ram")
+    local = shadow._log_dir
+    writer = Future()
+    monkeypatch.setattr(hp, "_resolve_hot_pool_dirs", lambda *_: (ram, local))
+    monkeypatch.setattr(hp, "_last_save_future", writer)
+    monkeypatch.setattr(hp, "_pending_hot_pool_saves", {})
+    monkeypatch.setattr(hp, "_ACTIVE_RAM_LOCAL_PAIRS", {})
+    monkeypatch.setattr(hp, "HOT_POOL_SHUTDOWN_TIMEOUT", 0.05)
+
+    # New history can arrive without advancing the last quote time.
+    state.observation_history["000001"][0]["changes"].append({"stage": "B"})
+    shadow.close()
+    assert not writer.done()
+    assert hp.load_hot_pool_state(day, local).observation_history == state.observation_history
+
+    # The old writer finishes later, but its captured frame is older.
+    assert not commit_snapshot(old_state, local, True, captured_ns=1)["success"]
+    assert commit_snapshot(old_state, ram, True, captured_ns=1)["success"]
+    assert hp._mirror_hot_pool_to_local(ram, local, day)
+    hp._LOADED_HOT_POOL_CACHE.clear()
+    assert hp.load_hot_pool_state(day, local).observation_history == state.observation_history
+
+
+def test_failed_exit_mirror_preserves_previous_checkpoint(tmp_path, monkeypatch):
+    from ats import persistence_lock, snapshot_codec
+
+    state = hp.HotPoolState()
+    day = state.current_trade_date = "2026-11-13"
+    state.last_valid_ts = 1763010000.0
+    local = str(tmp_path / "local")
+    ram = str(tmp_path / "ram")
+    assert snapshot_codec.commit_snapshot(state.to_dict(), local, True, captured_ns=1)["success"]
+    state.last_valid_ts += 1
+    assert snapshot_codec.commit_snapshot(state.to_dict(), ram, True, captured_ns=2)["success"]
+    monkeypatch.setattr(hp, "_last_save_future", None)
+    monkeypatch.setattr(hp, "_pending_hot_pool_saves", {})
+    monkeypatch.setattr(hp, "_ACTIVE_RAM_LOCAL_PAIRS", {(local, day): (ram, local, day)})
+    replace = persistence_lock.replace_with_retry
+
+    def replace_without_manifest(src, dst):
+        if os.path.basename(dst) == f"hot_pool_{day}.json":
+            raise OSError("injected manifest replace failure")
+        replace(src, dst)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(persistence_lock, "replace_with_retry", replace_without_manifest)
+        assert hp.flush_hot_pool_saves() is False
+    assert hp.load_hot_pool_state(day, local).last_valid_ts == state.last_valid_ts - 1
+    assert hp.flush_hot_pool_saves() is True
+    assert hp.load_hot_pool_state(day, local).last_valid_ts == state.last_valid_ts
+
+
 def test_full_history_keeps_first_observation_extrema_and_uses_less_memory(tmp_path, monkeypatch):
     from ats.fusion.cross_day import build_cross_day
     from ats.fusion.shadow_io import read_paths

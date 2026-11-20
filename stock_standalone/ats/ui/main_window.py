@@ -1832,7 +1832,7 @@ class StockDetailDialog(QDialog):
                 return
 
         # 2. Esc 键磁吸或关闭
-        elif key == Qt.Key.Key_Escape:
+        if key == Qt.Key.Key_Escape:
             if getattr(self, 'anchor_edge', None):
                 self.hide_to_edge()
             else:
@@ -1857,6 +1857,8 @@ class ATSMainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        from tk_gui_modules.magnetic_dock import get_magnetic_dock_manager
+        get_magnetic_dock_manager().register_qt_host(self)
         self.linkage_store_changed_signal.connect(self._handle_linkage_store_changed)
         self.linkage_context_signal.connect(self._handle_linkage_context_changed)
         self._channel_scan_ready.connect(self._on_channel_scan_ready)
@@ -8652,11 +8654,8 @@ class ATSMainWindow(QMainWindow):
             self.dragon_monitor_dialog = DragonLeaderMonitorDialog(self, restore_state=restore_state)
             self.dragon_monitor_dialog.code_clicked.connect(self.link_stock)
         
-        # 如果是 cold_start 启动恢复且原处于贴边折叠隐藏状态，则保持贴边细条展示；
-        # 若是用户主动点击唤起（cold_start=False），无论当前是否折叠隐藏，均强制展开显示（show_normal_position）！
-        if cold_start and getattr(self.dragon_monitor_dialog, 'is_hidden_state', False):
-            self.dragon_monitor_dialog.show()
-        else:
+        dock = self.dragon_monitor_dialog._magnetic_dock
+        if not cold_start or not (dock.is_hidden() or dock.is_restore_hide_pending()):
             self.dragon_monitor_dialog.show_normal_position()
             
         if hasattr(self.dragon_monitor_dialog, '_save_window_states'):
@@ -8693,9 +8692,8 @@ class ATSMainWindow(QMainWindow):
             self.daily_limit_up_dialog.code_clicked.connect(self.link_stock)
             self.daily_limit_up_dialog.code_double_clicked.connect(self.on_stock_clicked)
 
-        if cold_start and getattr(self.daily_limit_up_dialog, 'is_hidden_state', False):
-            self.daily_limit_up_dialog.show()
-        else:
+        dock = self.daily_limit_up_dialog._magnetic_dock
+        if not cold_start or not (dock.is_hidden() or dock.is_restore_hide_pending()):
             self.daily_limit_up_dialog.show_normal_position()
 
         if hasattr(self.daily_limit_up_dialog, '_save_window_states'):
@@ -8724,9 +8722,8 @@ class ATSMainWindow(QMainWindow):
             self.hot_sector_dialog = HotSectorLeaderboardDialog(self, restore_state=restore_state)
             self.hot_sector_dialog.code_clicked.connect(self.link_stock)
 
-        if cold_start and getattr(self.hot_sector_dialog, 'is_hidden_state', False):
-            self.hot_sector_dialog.show()
-        else:
+        dock = self.hot_sector_dialog._magnetic_dock
+        if not cold_start or not (dock.is_hidden() or dock.is_restore_hide_pending()):
             self.hot_sector_dialog.show_normal_position()
 
         if hasattr(self.hot_sector_dialog, '_save_window_states'):

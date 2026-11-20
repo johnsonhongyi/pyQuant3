@@ -192,8 +192,7 @@ class DragonLeaderMonitorDialog(QDialog, WindowMixin):
                     self.setGeometry(rx, ry, rw, rh)
                     self.setWindowOpacity(1.0)
                     is_hidden = restore_state.get("is_hidden_state", False)
-                    if is_hidden and self.anchor_edge in ("top", "bottom", "left", "right"):
-                        QTimer.singleShot(80, self.hide_to_edge)
+                    self._magnetic_dock.prepare_restored_dock(is_hidden)
             except Exception as e:
                 logger.warning(f"[DragonLeaderMonitorDialog] Error restoring geometry: {e}")
                 self.load_window_position_qt(self, "dragon_leader_monitor_dialog", default_width=800, default_height=500)

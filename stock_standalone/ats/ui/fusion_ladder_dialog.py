@@ -3609,9 +3609,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     is_hidden = data.get("is_hidden", False)
                     if saved_edge in ("top", "bottom", "left", "right"):
                         self.anchor_edge = saved_edge
-                        if is_hidden:
-                            QTimer.singleShot(80, self.hide_to_edge)
-                        elif hasattr(self, "hover_timer") and not self.hover_timer.isActive():
+                        self._magnetic_dock.prepare_restored_dock(is_hidden)
+                        if not is_hidden and hasattr(self, "hover_timer") and not self.hover_timer.isActive():
                             self.hover_timer.start()
             else:
                 self.resize(1220, 760)

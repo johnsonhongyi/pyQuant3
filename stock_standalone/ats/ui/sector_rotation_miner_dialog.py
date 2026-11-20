@@ -516,9 +516,8 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
         else:
             self.anchor_edge = load_config_node("sector_miner_anchor_edge", None)
             saved_hidden = load_config_node("sector_miner_is_hidden", False)
-            if saved_hidden and self.anchor_edge in ("top", "bottom", "left", "right") and self.normal_geometry:
-                QTimer.singleShot(80, self.hide_to_edge)
-            elif self.anchor_edge in ("top", "bottom", "left", "right"):
+            self._magnetic_dock.prepare_restored_dock(saved_hidden)
+            if not saved_hidden and self.anchor_edge in ("top", "bottom", "left", "right"):
                 if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
                     self.hover_timer.start()
 

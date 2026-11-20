@@ -19,6 +19,7 @@ from PyQt6.QtGui import QAction
 
 from sys_utils import get_app_root, get_conf_path
 from logger_utils import LoggerFactory
+from tk_gui_modules.magnetic_dock import QtMagneticDockAdapter
 
 logger = LoggerFactory.getLogger("ATS.WindowManager")
 
@@ -242,7 +243,7 @@ class ATSWindowManager:
 
             # 2.4 个股多维全景详情弹窗
             detail = getattr(mw, "_detail_dialog", None)
-            if detail and not _safe_isdeleted(detail) and detail.isVisible():
+            if detail and not _safe_isdeleted(detail) and (detail.isVisible() or getattr(detail, "is_hidden_state", False)):
                 windows["stock_detail_dialog"] = detail
 
             # 2.5 板块成分股明细弹窗
@@ -252,7 +253,7 @@ class ATSWindowManager:
 
             # 2.6 板块轮动深挖工作台
             miner = getattr(mw, "_sector_rotation_miner_win", None)
-            if miner and not _safe_isdeleted(miner) and miner.isVisible():
+            if miner and not _safe_isdeleted(miner) and (miner.isVisible() or getattr(miner, "is_hidden_state", False)):
                 windows["sector_rotation_miner_dialog"] = miner
 
             # 2.7 涨跌分布个股明细窗口列表
@@ -301,7 +302,7 @@ class ATSWindowManager:
             from ats.ui import intraday_strategy_dialog as isd
             if hasattr(isd, "_active_sbc_windows") and isinstance(isd._active_sbc_windows, dict):
                 for code, win in isd._active_sbc_windows.items():
-                    if win and not _safe_isdeleted(win) and win.isVisible():
+                    if win and not _safe_isdeleted(win) and (win.isVisible() or getattr(win, "is_hidden_state", False)):
                         windows[f"sbc_dialog_{code}"] = win
         except Exception:
             pass
@@ -328,6 +329,8 @@ class ATSWindowManager:
         try:
             for w in QApplication.topLevelWidgets():
                 if not w or _safe_isdeleted(w) or not w.isWindow() or not w.isVisible():
+                    continue
+                if getattr(w, "_is_magnetic_dock_handle", False) is True:
                     continue
                 # 排除系统菜单、悬浮提示框等无标题栏弹层
                 w_type = w.windowType()
@@ -384,7 +387,10 @@ class ATSWindowManager:
 
         for win_name, win in windows.items():
             try:
+                dock = getattr(win, "_magnetic_dock", None)
                 geom = win.geometry()
+                if isinstance(dock, QtMagneticDockAdapter) and dock.get_anchor_edge():
+                    geom = QRect(*dock.get_normal_rect())
                 gx, gy, gw, gh = int(geom.x()), int(geom.y()), int(geom.width()), int(geom.height())
                 
                 # 识别窗口落在哪个排序屏幕上
@@ -439,6 +445,8 @@ class ATSWindowManager:
                 hidden_st = getattr(win, "is_hidden_state", None)
                 if isinstance(hidden_st, bool):
                     pos_item["is_hidden_state"] = hidden_st
+                if isinstance(dock, QtMagneticDockAdapter):
+                    pos_item["anchor_edge"] = dock.get_anchor_edge()
                 ontop_st = getattr(win, "stays_on_top", None)
                 if isinstance(ontop_st, bool):
                     pos_item["stays_on_top"] = ontop_st
@@ -956,7 +964,18 @@ class ATSWindowManager:
                                                               target_screen_idx=target_scr_idx)
                     cascade_counter += 1
 
-                    if hasattr(target_win, "isMaximized") and pos.get("is_maximized", False):
+                    dock = getattr(target_win, "_magnetic_dock", None)
+                    has_magnetic_dock = isinstance(dock, QtMagneticDockAdapter)
+                    if has_magnetic_dock:
+                        target_win.stays_on_top = bool(pos.get("stays_on_top", dock.is_stays_on_top()))
+                        dock.restore_snapshot_geometry(
+                            (rx, ry, rw, rh),
+                            edge=pos.get("anchor_edge", dock.get_anchor_edge()),
+                            hidden=bool(pos.get("is_hidden_state", False)),
+                            maximized=bool(pos.get("is_maximized", False)),
+                            infer_edge="anchor_edge" not in pos,
+                        )
+                    elif hasattr(target_win, "isMaximized") and pos.get("is_maximized", False):
                         target_win.showMaximized()
                     else:
                         if hasattr(target_win, "show_normal_position") and not pos.get("is_hidden_state", False):
@@ -969,19 +988,18 @@ class ATSWindowManager:
                         target_win.setGeometry(rx, ry, rw, rh)
 
                     # 若该窗口具备折叠/吸附状态属性，同步恢复
-                    if hasattr(target_win, "normal_geometry"):
-                        setattr(target_win, "normal_geometry", QRect(rx, ry, rw, rh))
-                    if hasattr(target_win, "stays_on_top") and "stays_on_top" in pos:
-                        setattr(target_win, "stays_on_top", pos["stays_on_top"])
-                    dock_adapter = getattr(target_win, "_magnetic_dock", None)
-                    if dock_adapter is not None and hasattr(dock_adapter, "on_snapshot_restored"):
-                        dock_adapter.on_snapshot_restored()
+                    if not has_magnetic_dock:
+                        if hasattr(target_win, "normal_geometry"):
+                            setattr(target_win, "normal_geometry", QRect(rx, ry, rw, rh))
+                        if hasattr(target_win, "stays_on_top") and "stays_on_top" in pos:
+                            setattr(target_win, "stays_on_top", pos["stays_on_top"])
 
                     # 前台置顶唤醒，清除被覆盖状态
-                    if hasattr(target_win, "raise_"):
-                        target_win.raise_()
-                    if hasattr(target_win, "activateWindow"):
-                        target_win.activateWindow()
+                    if not (has_magnetic_dock and dock.is_hidden()):
+                        if hasattr(target_win, "raise_"):
+                            target_win.raise_()
+                        if hasattr(target_win, "activateWindow"):
+                            target_win.activateWindow()
 
                     restored_names.append(win_name)
                     logger.debug(f"[restore_snapshot] 窗口 {win_name} 已归位: {rw}x{rh}+{rx}+{ry}")

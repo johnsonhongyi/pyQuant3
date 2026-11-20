@@ -284,7 +284,9 @@ def test_restore_snapshot_reuses_existing_dist_dialog_by_bucket_not_index(tmp_pa
     mgr._config_file = str(cfg_file)
     mgr._get_dpi_scale_config_files = lambda: [str(cfg_file), str(scale2_file)]
 
-    with patch("ats.ui.ats_window_manager.ATSWindowManager.collect_all_ats_windows",
+    # 只验证区间匹配，屏幕夹取由多屏测试覆盖。
+    with patch("ats.ui.ats_window_manager.get_ordered_screens", return_value=[]), \
+         patch("ats.ui.ats_window_manager.ATSWindowManager.collect_all_ats_windows",
                return_value={"ats_main_window": mw, "distribution_detail_dialog_0": existing_999}):
         count, _ = mgr.restore_snapshot(slot=1, main_window=mw, source_screen_count=3)
 

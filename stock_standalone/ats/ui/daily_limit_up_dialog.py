@@ -566,10 +566,9 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                 self.anchor_edge = state.get("anchor_edge")
                 self.setGeometry(rx, ry, rw, rh)
                 self.setWindowOpacity(1.0)
-                is_hidden = state.get("is_hidden", False)
-                if is_hidden and self.anchor_edge in ("top", "bottom", "left", "right"):
-                    QTimer.singleShot(80, self.hide_to_edge)
-                elif self.anchor_edge in ("top", "bottom", "left", "right"):
+                is_hidden = state.get("is_hidden", state.get("is_hidden_state", False))
+                self._magnetic_dock.prepare_restored_dock(is_hidden)
+                if not is_hidden and self.anchor_edge in ("top", "bottom", "left", "right"):
                     if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
                         self.hover_timer.start()
 

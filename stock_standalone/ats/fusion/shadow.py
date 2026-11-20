@@ -1089,15 +1089,24 @@ class FusionShadow:
 
     def close(self) -> None:
         self.stop_hot_pool_observer()
-        from ats.fusion.hot_pool import save_hot_pool_state_async, flush_hot_pool_saves
+        from ats.fusion.hot_pool import (
+            HOT_POOL_SHUTDOWN_TIMEOUT,
+            flush_hot_pool_saves,
+            save_hot_pool_shutdown_snapshot,
+            save_hot_pool_state_async,
+        )
         settled = self._hot_pool_step_lock.acquire(timeout=5.0)
         try:
             if not settled:
                 logger.error("[fusion] 热榜帧尚未退出；该帧结束时将补交最终状态")
-            if self.hot_pool.current_trade_date and self.hot_pool.last_valid_ts > 0:
+            has_final_state = bool(self.hot_pool.current_trade_date and self.hot_pool.last_valid_ts > 0)
+            if has_final_state:
                 save_hot_pool_state_async(self.hot_pool, self._log_dir)
-            if not flush_hot_pool_saves():
-                logger.error("[fusion] 热榜最终快照未确认持久化，待写状态保留")
+            if not flush_hot_pool_saves(timeout=HOT_POOL_SHUTDOWN_TIMEOUT):
+                if has_final_state and save_hot_pool_shutdown_snapshot(self.hot_pool, self._log_dir):
+                    logger.info("[fusion] 热榜退出检查点已补写到本地: %s", self._log_dir)
+                else:
+                    logger.error("[fusion] 热榜退出检查点未确认本地持久化")
         finally:
             if settled:
                 self._hot_pool_step_lock.release()

@@ -21,6 +21,7 @@ import warnings
 import threading
 from datetime import datetime
 from collections import deque
+from ctypes.wintypes import MSG
 from typing import List, Dict, Optional, Set, Any, Tuple
 import pandas as pd
 
@@ -44,6 +45,7 @@ from PyQt6.QtCore import Qt, QTimer, QThread, QEvent, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QKeySequence, QShortcut, QAction
 
 from tk_gui_modules.qt_table_utils import NumericTableWidgetItem
+from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
 
 
 class IPONumericTableWidgetItem(NumericTableWidgetItem):
@@ -67,6 +69,7 @@ from ats.strategy.ipo_trading_center import IPOTradingCenter
 from ats.alert_notifier import AlertNotifier
 from ats.ui.styles import load_config_node, save_config_node, TOOLTIP_STYLE, apply_dark_tooltip_palette
 from ats.ui.ipo_detector_ipc import (
+    IPO_RESTORE_DOCK_MESSAGE,
     get_ipo_detector_layout_file,
     pop_queued_stocks,
     update_detector_heartbeat
@@ -630,6 +633,19 @@ class IPOSubnewDetectorDialog(QMainWindow):
         # 启动 1 秒后自动嗅探今日新股申购并广播提醒
         QTimer.singleShot(1000, self._check_today_ipo_subscriptions)
 
+        self.anchor_edge = None
+        self.is_hidden_state = False
+        self.normal_geometry = None
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self, title="新股检测", min_width=self.minimumWidth(), min_height=self.minimumHeight(),
+        )
+        self.hover_timer = QTimer(self)
+        self.hover_timer.setInterval(100)
+        self.hover_timer.timeout.connect(self._magnetic_dock.check_hover)
+        self.snap_timer = QTimer(self)
+        self.snap_timer.setSingleShot(True)
+        self.snap_timer.setInterval(260)
+        self.snap_timer.timeout.connect(self._magnetic_dock.detect_and_snap)
         self._init_ui()
         self._load_persisted_state()
 
@@ -672,7 +688,8 @@ class IPOSubnewDetectorDialog(QMainWindow):
             "【一键平铺 SBC 走势图】\n"
             "• 支持在表格视图中直接点击单选，按住 Ctrl 单选/加选，按住 Shift 连续多选；\n"
             "• 点击将选中的所有标的在屏幕网格自动平铺盯盘 (未选择时默认平铺前 4 只)；\n"
-            "• 快捷键: Q 键可随时重新平铺对齐所有已打开的 SBC 窗口。"
+            "• Alt+Q 重新平铺已打开的 SBC 窗口，Alt+F 联动当前标的。\n"
+            "• F 整理同侧磁吸窗口，Q 展开整组 / 收回把手。"
         )
         btn_tile_sbc.setStyleSheet("background-color: #1a3328; border-color: #00ff88; color: #00ff88; font-weight: bold;")
         btn_tile_sbc.clicked.connect(self._on_tile_sbc_clicked)
@@ -876,9 +893,9 @@ class IPOSubnewDetectorDialog(QMainWindow):
         root_layout.addLayout(bottom_bar)
 
         # 快捷键绑定
-        QShortcut(QKeySequence("F"), self, self._on_shortcut_f_linkage)
+        QShortcut(QKeySequence("Alt+F"), self, self._on_shortcut_f_linkage)
         QShortcut(QKeySequence("L"), self, self._on_toggle_perf_log)
-        QShortcut(QKeySequence("Q"), self, self._on_shortcut_q_rearrange)
+        QShortcut(QKeySequence("Alt+Q"), self, self._on_shortcut_q_rearrange)
         QShortcut(QKeySequence("Space"), self, self._on_shortcut_space_open_sbc)
         QShortcut(QKeySequence("Delete"), self, self._on_shortcut_delete)
 
@@ -929,6 +946,10 @@ class IPOSubnewDetectorDialog(QMainWindow):
                         geo.get("width", 1180),
                         geo.get("height", 680)
                     )
+                    self.anchor_edge = geo.get("anchor_edge")
+                    if self._magnetic_dock.get_anchor_edge():
+                        self.normal_geometry = self.geometry()
+                        self._magnetic_dock.prepare_restored_dock(bool(geo.get("is_hidden_state", False)))
                 self.perf_log_enabled = bool(data.get("perf_log_enabled", False))
                 if hasattr(self, "btn_perf"):
                     self.btn_perf.setChecked(self.perf_log_enabled)
@@ -1117,6 +1138,8 @@ class IPOSubnewDetectorDialog(QMainWindow):
 
     def save_persisted_state(self):
         """集中持久化保存当前窗口几何、监控池、手工代码与全量信号计算结果 (带 .bak 镜像双写容灾)"""
+        if self._magnetic_dock.widget is None:
+            return  # Late shutdown callbacks must not overwrite the last valid layout.
         if hasattr(self, "table") and hasattr(self.table, "save_header_state"):
             self.table.save_header_state(sync=False)
         cfg_file = get_ipo_detector_layout_file()
@@ -1148,15 +1171,18 @@ class IPOSubnewDetectorDialog(QMainWindow):
                     "extra_data": getattr(sig, "extra_data", {}) or {}
                 }
 
+        x, y, width, height = self._magnetic_dock.get_normal_rect()
         data = {
             "monitored_codes": self.monitored_codes,
             "manual_codes": getattr(self, "manual_codes", []),
             "cached_signals": cached_sigs,
             "geometry": {
-                "x": self.x(),
-                "y": self.y(),
-                "width": self.width(),
-                "height": self.height()
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height,
+                "anchor_edge": self._magnetic_dock.get_anchor_edge(),
+                "is_hidden_state": self.is_hidden_state,
             },
             "perf_log_enabled": getattr(self, "perf_log_enabled", False),
             "auto_refresh_enabled": getattr(self, "auto_refresh_enabled", False),
@@ -1826,11 +1852,32 @@ class IPOSubnewDetectorDialog(QMainWindow):
     def showEvent(self, event):
         """窗口初次展现：先做视口自适应，再应用用户保存的列布局。"""
         super().showEvent(event)
+        if self._magnetic_dock.get_anchor_edge():
+            self.hover_timer.start()
         QTimer.singleShot(0, self.adjust_columns_to_viewport)
         QTimer.singleShot(100, self.adjust_columns_to_viewport)
         if not self._initial_header_layout_restored and not self._initial_header_layout_restore_scheduled:
             self._initial_header_layout_restore_scheduled = True
             QTimer.singleShot(250, self._restore_initial_header_layout)
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if (hasattr(self, "snap_timer") and self.isVisible() and not self.is_hidden_state
+                and not getattr(self, "_in_snap_action", False)
+                and not (self.isMinimized() or self.isMaximized() or self.isFullScreen())):
+            self.hover_timer.stop()
+            self.snap_timer.start()
+
+    def nativeEvent(self, event_type, message):
+        if (event_type == b"windows_generic_MSG"
+                and MSG.from_address(int(message)).message == IPO_RESTORE_DOCK_MESSAGE):
+            QTimer.singleShot(0, self._restore_docked_window)
+            return True, 0
+        return False, 0
+
+    def _restore_docked_window(self):
+        if not self._closing:
+            self._magnetic_dock.show_normal_position()
 
     def _restore_initial_header_layout(self):
         self._initial_header_layout_restore_scheduled = False
@@ -2614,7 +2661,7 @@ class IPOSubnewDetectorDialog(QMainWindow):
             return {"tdx": False, "ths": False, "vis": False}
 
     def _on_shortcut_f_linkage(self):
-        """按 F 键联动外部行情软件 (跟随 ATS TDX/THS/VIS 选项)"""
+        """按 Alt+F 联动外部行情软件 (跟随 ATS TDX/THS/VIS 选项)"""
         row = self.table.currentRow()
         if row >= 0:
             it = self.table.item(row, 0)
@@ -2629,7 +2676,7 @@ class IPOSubnewDetectorDialog(QMainWindow):
                     self.lbl_status.setText(f"🔗 已联动 [{targets}]: {code}")
 
     def _on_shortcut_q_rearrange(self):
-        """按 Q 键重排桌面所有 SBC 窗口"""
+        """按 Alt+Q 重排桌面所有 SBC 窗口"""
         try:
             from ats.ui.intraday_strategy_dialog import rearrange_all_sbc_windows
             rearrange_all_sbc_windows()
@@ -3185,7 +3232,8 @@ class IPOSubnewDetectorDialog(QMainWindow):
         self._pending_scan_result = None
         for worker in tuple(self._priority_workers):
             worker.stop()
-        for timer_name in ("_render_timer", "ipc_timer", "refresh_timer", "_auto_sync_timer", "_linkage_timer"):
+        for timer_name in ("_render_timer", "ipc_timer", "refresh_timer", "_auto_sync_timer", "_linkage_timer",
+                           "hover_timer", "snap_timer"):
             if hasattr(self, timer_name):
                 t = getattr(self, timer_name)
                 if t and hasattr(t, "isActive") and t.isActive():
@@ -3197,6 +3245,7 @@ class IPOSubnewDetectorDialog(QMainWindow):
             self.worker.stop()
             self.worker.wait(500)
         self.save_persisted_state()
+        self._magnetic_dock.on_window_closed()
 
         # 关联子窗口清理
         if hasattr(self, "_command_room_dlg") and self._command_room_dlg:
