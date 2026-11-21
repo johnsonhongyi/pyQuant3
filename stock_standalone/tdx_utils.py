@@ -310,6 +310,12 @@ def extract_or_resolve_code(text: str, code_startswith=None) -> Optional[str]:
     if len(p0) == 6 and isDigit(p0) and p0.startswith(code_startswith):
         return p0
 
+    # 提取任意文本中的独立六位代码，避免截取更长数字。
+    for match in re.finditer(r"(?<![0-9])[0-9]{6}(?![0-9])", text):
+        code = match.group()
+        if code.startswith(code_startswith):
+            return code
+
     # 2. 调用 sys_utils.resolve_stock_code 智能解析
     try:
         from sys_utils import resolve_stock_code
