@@ -12,8 +12,9 @@ ATS Favorite Panel ("⭐ 重点关注" 专属 Tab 页面)
 """
 
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton
-from PyQt6.QtCore import Qt, pyqtSignal, QSize
+from PyQt6.QtCore import Qt, pyqtSignal, QSize, QTimer
 from PyQt6.QtGui import QColor, QFont
+from functools import cmp_to_key
 import os
 import json
 import datetime
@@ -42,6 +43,34 @@ COLOR_FAV_BG = QColor("#1F2D1F")
 COLOR_DEFAULT_BG = QColor("#121214")
 COLOR_UP_Q = QColor(COLOR_UP)
 COLOR_DOWN_Q = QColor(COLOR_DOWN)
+
+
+class FavoriteTableItem(NumericTableWidgetItem):
+    """Cache the comparison fields for the favorite table's full-result sort."""
+
+    def __init__(self, value):
+        super().__init__(value)
+        self._sort_text = value
+        self._sort_value = self._raw_value
+        self._sort_empty = self._is_empty()
+
+    def setText(self, value):
+        if value != self._sort_text:
+            self._sort_text = value
+            self._sort_value = self._extract_clean_value(value)
+            self._sort_empty = self._sort_value is None
+        super().setText(value)
+
+    def __lt__(self, other):
+        if not isinstance(other, FavoriteTableItem):
+            return super().__lt__(other)
+        if self._sort_empty != other._sort_empty:
+            descending = self.tableWidget().horizontalHeader().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+            return self._sort_empty if descending else other._sort_empty
+        a, b = self._sort_value, other._sort_value
+        if not self._sort_empty and a != b:
+            return a < b if type(a) is type(b) else str(a) < str(b)
+        return self._sort_text < other._sort_text
 
 
 def get_ats_extra_cols():
@@ -94,6 +123,12 @@ class FavoritePanel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.extra_cols = get_ats_extra_cols()
+        self._favorite_items = {}
+        self._favorite_fill = None
+        self._favorite_pending_rows = None
+        self._favorite_fill_timer = QTimer(self)
+        self._favorite_fill_timer.setSingleShot(True)
+        self._favorite_fill_timer.timeout.connect(self._continue_favorite_fill)
 
         # 🎯 策略过滤持久化开关 (专属独立持久化，默认关闭)
         saved_filter = load_config_node(PERSIST_KEY_FAV_FILTER, load_config_node("ats_tab_filter_enabled", False))
@@ -166,6 +201,9 @@ class FavoritePanel(QWidget):
             max_widths={len(headers) - 1: 350}
         )
 
+        self.table.horizontalHeader().sortIndicatorChanged.connect(
+            lambda *_: self._apply_row_visibility()
+        )
         self.table.itemDoubleClicked.connect(self._on_double_clicked)
         layout.addWidget(self.table)
 
@@ -199,7 +237,7 @@ class FavoritePanel(QWidget):
 
             for code in sorted(fav_stocks):
                 code_clean = str(code).strip().zfill(6)
-                name = resolve_stock_name(code_clean) or "重点标的"
+                name = resolve_stock_name(code_clean, cached_only=True) or "重点标的"
                 fav_date = fav_mgr.get_favorite_stock_date(code_clean) or "--"
 
                 row = (
@@ -211,7 +249,7 @@ class FavoritePanel(QWidget):
                 rows.append(row)
 
             if rows:
-                self.update_favorite_rows(rows)
+                self._favorite_initial_rows = rows
         except Exception:
             pass
 
@@ -361,45 +399,33 @@ class FavoritePanel(QWidget):
             if fset is None:
                 fset = set()
 
-        total_cnt = self.table.rowCount()
-        # ⚡ [极致性能快速路径] 若无搜索过滤且未启用策略过滤与赛马快筛，直接恢复全部可见
-        if not text and fset is None and not horse_only:
-            for row in range(total_cnt):
-                if self.table.isRowHidden(row):
-                    self.table.setRowHidden(row, False)
-            self.count_label.setText(f"共 {total_cnt} 只标的{badge_str}")
-            return
-
-        visible_cnt = 0
-        for row in range(total_cnt):
-            code_item = self.table.item(row, 0)
-            name_item = self.table.item(row, 1)
-            state_item = self.table.item(row, 3)
-            res_item = self.table.item(row, 14)
-            code_str = code_item.text().strip() if code_item else ""
-            name_str = name_item.text().lower() if name_item else ""
-            state_str = state_item.text() if state_item else ""
-            res_str = res_item.text() if res_item else ""
-
-            match_search = (not text) or (text in code_str.lower()) or (text in name_str)
-            match_filter = (fset is None) or (code_str.zfill(6) in fset)
-            match_horse = True
-            if horse_only:
-                match_horse = any(
-                    kw in res_str or kw in state_str
+        items = getattr(self, '_favorite_items', {})
+        hidden = set()
+        if text or fset is not None or horse_only:
+            for code, (values, _) in items.items():
+                if text and text not in code.lower() and text not in values[1].lower():
+                    hidden.add(code)
+                elif fset is not None and code.strip().zfill(6) not in fset:
+                    hidden.add(code)
+                elif horse_only and not any(
+                    kw in values[3] or kw in values[14]
                     for kw in ("👑", "🏇", "🌱", "⚠️", "📈", "🎯", "⚡", "赛马", "特异", "过热")
-                )
-
-            visible = match_search and match_filter and match_horse
-            if self.table.isRowHidden(row) != (not visible):
-                self.table.setRowHidden(row, not visible)
-            if visible:
-                visible_cnt += 1
-
-        if (getattr(self, 'filter_enabled', False) and fset is not None) or horse_only:
-            self.count_label.setText(f"共 {total_cnt} 只标的 (过滤后 {visible_cnt} 只){badge_str}")
-        else:
-            self.count_label.setText(f"共 {total_cnt} 只标的{badge_str}")
+                ):
+                    hidden.add(code)
+        previous = getattr(self, '_favorite_hidden', set())
+        table = self.table
+        affected = items.keys() if previous or hidden else ()
+        for code in affected:
+            row = items[code][1].row()
+            should_hide = code in hidden
+            if table.isRowHidden(row) != should_hide:
+                table.setRowHidden(row, should_hide)
+        self._favorite_hidden = hidden
+        total = len(items)
+        suffix = f" (过滤后 {total - len(hidden)} 只)" if fset is not None or horse_only else ""
+        label = f"共 {total} 只标的{suffix}{badge_str}"
+        if label != self.count_label.text():
+            self.count_label.setText(label)
 
     def open_sbc_chart(self, code: str, name: str = ""):
         """【📈 打开 SBC 通道走势图】重点关注标的双击直通 SBC 通道走势图"""
@@ -429,164 +455,291 @@ class FavoritePanel(QWidget):
         self._apply_row_visibility()
 
     def update_favorite_rows(self, rows):
-        """更新重点关注看板表格 (双缓冲平滑覆盖，杜绝更新前清空导致的闪烁/清0)"""
+        """Reuse stock rows and write only changed cells."""
         if rows is None:
             return
+        self._favorite_initial_rows = None
 
-        try:
-            current_extra = get_ats_extra_cols()
-            if not hasattr(self, 'extra_cols') or self.extra_cols != current_extra:
-                self.extra_cols = current_extra
-                headers = get_ats_table_headers(self.extra_cols)
-                if self.table.columnCount() != len(headers):
-                    self.table.setColumnCount(len(headers))
-                    self.table.setHorizontalHeaderLabels(headers)
-
-            header = self.table.horizontalHeader()
-            sort_col = header.sortIndicatorSection() if (header and header.isSortIndicatorShown()) else -1
-            sort_order = header.sortIndicatorOrder() if header else Qt.SortOrder.AscendingOrder
-
-            vbar = self.table.verticalScrollBar()
-            scroll_pos = vbar.value() if vbar else 0
-
-            self.table.setSortingEnabled(False)
-            badge_str = self._build_temp_horse_badge()
-            self.count_label.setText(f"共 {len(rows)} 只重点标的{badge_str}")
-
-            if not rows:
-                if self.table.rowCount() > 0:
-                    self.table.setRowCount(0)
-                self.table.setSortingEnabled(True)
+        if self._favorite_fill is not None:
+            if rows:
+                self._favorite_pending_rows = rows
                 return
+            self._favorite_fill = self._favorite_pending_rows = None
+            self._favorite_fill_timer.stop()
+            try:
+                self._commit_favorite_rows(rows)
+            finally:
+                self.table.setSortingEnabled(self._favorite_fill_sorting)
+            return
+        self._favorite_pending_rows = None
+        if self.isVisible() and not self.table.rowCount() and len(rows) > 128:
+            self._sync_favorite_columns()
+            ordered = self._order_initial_rows(self._favorite_values(rows).values())
+            self._favorite_fill = (ordered, 0)
+            self._favorite_fill_sorting = self.table.isSortingEnabled()
+            self.table.setSortingEnabled(False)
+            self._favorite_fill_timer.start(0)
+            return
+        self._commit_favorite_rows(rows)
 
-            def _parse_num_val(row_item, col_idx):
-                if col_idx >= len(row_item):
-                    return 0.0
-                val_str = str(row_item[col_idx]).strip()
-                s_clean = val_str.translate(str.maketrans('', '', '⭐★🐉🔥⚡❄️💎👑🚀🏇🌱📈🎯⚠️⛔🔻,%+￥$° ')).strip()
-                try:
-                    return float(s_clean)
-                except (ValueError, TypeError):
-                    return 0.0
+    def _order_initial_rows(self, rows):
+        header = self.table.horizontalHeader()
+        col, descending = header.sortIndicatorSection(), header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+        if col < 0:
+            return list(rows)
+        values = {row[0]: (FavoriteTableItem._extract_clean_value(row[col]), row[col]) for row in rows}
 
-            sorted_rows = sorted(rows, key=lambda x: (-_parse_num_val(x, 8), _parse_num_val(x, 4), str(x[0]).strip()))
+        def compare(left, right):
+            (a, text_a), (b, text_b) = values[left[0]], values[right[0]]
+            if (a is None) != (b is None):
+                return 1 if a is None else -1
+            if a is not None and b is not None and a != b:
+                if type(a) is not type(b):
+                    a, b = str(a), str(b)
+                result = (a > b) - (a < b)
+            else:
+                result = (text_a > text_b) - (text_a < text_b)
+            return -result if descending else result
 
-            if self.table.rowCount() != len(sorted_rows):
-                self.table.setRowCount(len(sorted_rows))
+        return sorted(rows, key=cmp_to_key(compare))
 
-            num_extra = len(self.extra_cols)
-            total_cols = 16 + num_extra
-            reason_col_idx = total_cols - 1
+    def _continue_favorite_fill(self):
+        if not self.isVisible():
+            return
+        if self._favorite_fill is None:
+            if self._favorite_pending_rows is not None:
+                self.update_favorite_rows(self._favorite_pending_rows)
+            return
 
-            for row_idx, row_data in enumerate(sorted_rows):
-                code_str = str(row_data[0])
-                name = str(row_data[1])
-                price = str(row_data[2])
-                state = str(row_data[3])
-                dev_str = str(row_data[4])
-                limit_ups = str(row_data[5])
-                position = str(row_data[6])
-                first_seen = str(row_data[7])
-                priority = str(row_data[8])
-                dff = str(row_data[9])
-                rank = str(row_data[10])
-                dff2 = str(row_data[11])
-                dff3 = str(row_data[12])
-                rs_val = str(row_data[13])
-                resonance = str(row_data[14])
+        ordered, cursor = self._favorite_fill
+        if cursor == len(ordered):
+            self._finish_favorite_fill()
+            return
 
-                # 动态列提取
-                extra_vals = []
-                if len(row_data) > 16:
-                    extra_vals = [str(row_data[15 + i]) for i in range(num_extra) if 15 + i < len(row_data) - 1]
-                while len(extra_vals) < num_extra:
-                    extra_vals.append("--")
-
-                reason = str(row_data[-1]) if len(row_data) > 15 else "重点关注追踪"
-
-                display_name = f"⭐ {name}"
-                col_values = [
-                    code_str, display_name, price, state, dev_str, limit_ups, position,
-                    first_seen, priority, dff, rank, dff2, dff3, rs_val, resonance,
-                    *extra_vals, reason
-                ]
-
-                for col_idx, val in enumerate(col_values):
-                    if col_idx >= self.table.columnCount():
-                        break
-
-                    # ⚡ [In-Place 复用] 优先复用已有 NumericTableWidgetItem，杜绝 20000+ 对象重复内存分配与 GC 卡顿
-                    item = self.table.item(row_idx, col_idx)
-                    if item is None:
-                        item = NumericTableWidgetItem(str(val))
-                        self.table.setItem(row_idx, col_idx, item)
-                    else:
-                        item.setText(str(val))
-
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter if col_idx not in (1, reason_col_idx) else (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter))
-
-                    # Highlight entire row for favorite
-                    item.setBackground(COLOR_FAV_BG)
-
-                    # Standard color coding + 特异赛马与过热未加速去弱留强着色
-                    if col_idx == 0:
-                        item.setForeground(COLOR_GREEN)
-                        item.setFont(FONT_BOLD)
-                    elif col_idx == 1:
-                        item.setForeground(COLOR_GOLD)
-                        item.setFont(FONT_BOLD)
-                    elif col_idx == 3:  # 波段状态
-                        if "过热未加速" in state or "破位" in state or "弱" in state:
-                            item.setForeground(COLOR_RED)
-                            item.setFont(FONT_BOLD)
-                        elif "企稳" in state or "买入" in state or "加速" in state or "冒头" in state:
-                            item.setForeground(COLOR_GREEN)
-                            item.setFont(FONT_BOLD)
-                        elif "持股" in state:
-                            item.setForeground(COLOR_CYAN)
-                        else:
-                            item.setForeground(COLOR_GRAY)
-                    elif col_idx == 4:  # MA20 偏离
-                        if dev_str.startswith("+"):
-                            item.setForeground(COLOR_UP_Q)
-                        elif dev_str.startswith("-"):
-                            item.setForeground(COLOR_DOWN_Q)
-                    elif col_idx == 6:  # 推荐仓位/去弱留强动作
-                        if "出局" in position or "去弱" in position:
-                            item.setForeground(COLOR_RED)
-                            item.setFont(FONT_BOLD)
-                        elif "留强" in position or "赛马" in position or "加仓" in position:
-                            item.setForeground(COLOR_GOLD)
-                            item.setFont(FONT_BOLD)
-                    elif col_idx == 8:  # 优先级
-                        item.setForeground(COLOR_GREEN)
-                        item.setFont(FONT_BOLD)
-                    elif col_idx == 14:  # 大盘共振 / 特异赛马标签
-                        if "过热未加速" in resonance or "淘汰" in resonance:
-                            item.setForeground(COLOR_RED)
-                            item.setFont(FONT_BOLD)
-                        elif "👑" in resonance or "🏇" in resonance or "赛马" in resonance or "特异加速" in resonance:
-                            item.setForeground(COLOR_GOLD)
-                            item.setFont(FONT_BOLD)
-                        elif "🌱" in resonance or "逆市" in resonance or "共振" in resonance or "企稳" in resonance:
-                            item.setForeground(COLOR_GREEN)
-                            item.setFont(FONT_BOLD)
-                        else:
-                            item.setForeground(COLOR_GRAY)
-                    elif 15 <= col_idx < 15 + num_extra:  # 动态自定义列
-                        if str(val).startswith("+"):
-                            item.setForeground(COLOR_UP_Q)
-                        elif str(val).startswith("-"):
-                            item.setForeground(COLOR_DOWN_Q)
-                        else:
-                            item.setForeground(COLOR_GRAY)
-
-            self.table.setSortingEnabled(True)
-            if sort_col >= 0:
-                self.table.sortItems(sort_col, sort_order)
-            if vbar and vbar.value() != scroll_pos:
-                vbar.setValue(scroll_pos)
+        from ats.performance import record
+        started = time.perf_counter()
+        deadline = started + .005
+        first = cursor
+        table = self.table
+        table._is_updating = True
+        try:
+            # Append prepared rows in result order. Let the viewport paint between slices.
+            while cursor < len(ordered):
+                end = min(cursor + 4, len(ordered))
+                table.setRowCount(end)
+                for row_idx in range(cursor, end):
+                    values = ordered[row_idx]
+                    code_item, _ = self._write_favorite_row(row_idx, values)
+                    self._favorite_items[values[0]] = values, code_item
+                cursor = end
+                if time.perf_counter() >= deadline:
+                    break
         finally:
-            pass
-
+            table._is_updating = False
         self._apply_row_visibility()
+        self._favorite_fill = ordered, cursor
+        self._favorite_fill_timer.start(0)
+        record('gui.favorite.commit', (time.perf_counter() - started) * 1000,
+               rows=cursor, changed_rows=cursor - first, cells=(cursor - first) * table.columnCount())
+
+    def _finish_favorite_fill(self):
+        from ats.performance import measure
+        table = self.table
+        pending = table.item(table._pending_linkage_row, 0) if table._linkage_timer.isActive() else None
+        table._is_updating = True
+        try:
+            with measure('gui.favorite.initial_sort', rows=table.rowCount()):
+                table.setSortingEnabled(self._favorite_fill_sorting)
+            if pending is not None:
+                table._pending_linkage_row = pending.row()
+        finally:
+            table._is_updating = False
+        self._apply_row_visibility()
+        self._favorite_fill = None
+        if self._favorite_pending_rows is not None:
+            self._favorite_fill_timer.start(0)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        initial = getattr(self, '_favorite_initial_rows', None)
+        if initial is not None:
+            self.update_favorite_rows(initial)
+        if self._favorite_fill is not None or self._favorite_pending_rows is not None:
+            self._favorite_fill_timer.start(0)
+
+    def _sync_favorite_columns(self):
+        extra_cols = get_ats_extra_cols()
+        schema_changed = self.extra_cols != extra_cols
+        self.extra_cols = extra_cols
+        if schema_changed:
+            headers = get_ats_table_headers(extra_cols, base_day=self.pct_base_day)
+            self.table.setColumnCount(len(headers))
+            self.table.setHorizontalHeaderLabels(headers)
+        return schema_changed
+
+    def _favorite_values(self, rows):
+        num_extra = len(self.extra_cols)
+        # Ledger and linkage projections contain one row per code.
+        incoming = {}
+        for row in rows:
+            values = tuple(map(str, row[:15]))
+            extras = tuple(map(str, row[15:-1][:num_extra]))
+            incoming[values[0]] = (
+                values[0], f"⭐ {values[1]}", *values[2:], *extras,
+                *("--",) * (num_extra - len(extras)),
+                str(row[-1]) if len(row) > 15 else "重点关注追踪",
+            )
+        return incoming
+
+    def _commit_favorite_rows(self, rows):
+        from ats.performance import record
+        started = time.perf_counter()
+        schema_changed = self._sync_favorite_columns()
+        table = self.table
+        old = self._favorite_items
+        incoming = self._favorite_values(rows)
+        removed = old.keys() - incoming.keys()
+        added = incoming.keys() - old.keys()
+        structure_changed = bool(added or removed or schema_changed)
+        changed = {code: values for code, values in incoming.items()
+                   if schema_changed or code in added or old[code][0] != values}
+        sort_col = table.horizontalHeader().sortIndicatorSection()
+        sort_off = structure_changed or sum(
+            1 for code, values in changed.items()
+            if 0 <= sort_col < len(values) and values[sort_col] != old[code][0][sort_col]
+        ) > 8
+        sorting = table.isSortingEnabled()
+        scrollbar = table.verticalScrollBar()
+        scroll_pos = scrollbar.value()
+        anchor = table.item(table.rowAt(0), 0)
+        anchor_code = anchor.text() if anchor is not None else None
+        pending = table.item(table._pending_linkage_row, 0) if table._linkage_timer.isActive() else None
+        pending_code = pending.text() if pending else None
+        writes = 0
+        if sort_off and sorting:
+            table.setSortingEnabled(False)
+        table._is_updating = True
+        try:
+            for row_idx in sorted((old[code][1].row() for code in removed), reverse=True):
+                table.removeRow(row_idx)
+            for code in removed:
+                del old[code]
+
+            next_row = table.rowCount()
+            if added:
+                table.setRowCount(next_row + len(added))
+            for code, values in changed.items():
+                previous, code_item = old.get(code, ((), None))
+                if code_item is None:
+                    row_idx = next_row
+                    next_row += 1
+                else:
+                    row_idx = code_item.row()
+                code_item, touched = self._write_favorite_row(
+                    row_idx, values, () if schema_changed else previous, code_item,
+                )
+                writes += touched
+                old[code] = (values, code_item)
+        finally:
+            if sort_off and sorting:
+                table.setSortingEnabled(True)
+            table._is_updating = False
+        if pending_code is not None:
+            if pending_code in old:
+                table._pending_linkage_row = old[pending_code][1].row()
+            else:
+                table._linkage_timer.stop()
+                table._pending_linkage_row = -1
+        if structure_changed and anchor_code in old and scrollbar.value() != old[anchor_code][1].row():
+            scrollbar.setValue(old[anchor_code][1].row())
+        elif changed and scrollbar.value() != scroll_pos:
+            scrollbar.setValue(scroll_pos)
+        self._apply_row_visibility()
+        record('gui.favorite.commit', (time.perf_counter() - started) * 1000,
+               rows=len(rows), changed_rows=len(changed), cells=writes)
+
+    def _write_favorite_row(self, row_idx, values, previous=(), code_item=None):
+        table = self.table
+        new_row = code_item is None
+        may_move = not new_row and table.isSortingEnabled()
+        writes = 0
+        for col, value in enumerate(values):
+            if col < len(previous) and previous[col] == value:
+                continue
+            if may_move:
+                row_idx = code_item.row()
+            item = None if new_row else table.item(row_idx, col)
+            if item is None:
+                item = FavoriteTableItem(value)
+                item.setTextAlignment(
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                    if col in (1, len(values) - 1) else Qt.AlignmentFlag.AlignCenter
+                )
+                item.setBackground(COLOR_FAV_BG)
+                self._style_favorite_cell(item, col, value)
+                table.setItem(row_idx, col, item)
+                if col == 0:
+                    code_item = item
+            else:
+                item.setText(value)
+                self._style_favorite_cell(item, col, value)
+            writes += 1
+        return code_item, writes
+
+    def _style_favorite_cell(self, item, col_idx, val):
+        num_extra = len(self.extra_cols)
+        if col_idx in (3, 4, 6, 14):
+            item.setData(Qt.ItemDataRole.FontRole, None)
+            item.setData(Qt.ItemDataRole.ForegroundRole, None)
+        # Standard color coding + 特异赛马与过热未加速去弱留强着色
+        if col_idx == 0:
+            item.setForeground(COLOR_GREEN)
+            item.setFont(FONT_BOLD)
+        elif col_idx == 1:
+            item.setForeground(COLOR_GOLD)
+            item.setFont(FONT_BOLD)
+        elif col_idx == 3:  # 波段状态
+            if "过热未加速" in val or "破位" in val or "弱" in val:
+                item.setForeground(COLOR_RED)
+                item.setFont(FONT_BOLD)
+            elif "企稳" in val or "买入" in val or "加速" in val or "冒头" in val:
+                item.setForeground(COLOR_GREEN)
+                item.setFont(FONT_BOLD)
+            elif "持股" in val:
+                item.setForeground(COLOR_CYAN)
+            else:
+                item.setForeground(COLOR_GRAY)
+        elif col_idx == 4:  # MA20 偏离
+            if val.startswith("+"):
+                item.setForeground(COLOR_UP_Q)
+            elif val.startswith("-"):
+                item.setForeground(COLOR_DOWN_Q)
+        elif col_idx == 6:  # 推荐仓位/去弱留强动作
+            if "出局" in val or "去弱" in val:
+                item.setForeground(COLOR_RED)
+                item.setFont(FONT_BOLD)
+            elif "留强" in val or "赛马" in val or "加仓" in val:
+                item.setForeground(COLOR_GOLD)
+                item.setFont(FONT_BOLD)
+        elif col_idx == 8:  # 优先级
+            item.setForeground(COLOR_GREEN)
+            item.setFont(FONT_BOLD)
+        elif col_idx == 14:  # 大盘共振 / 特异赛马标签
+            if "过热未加速" in val or "淘汰" in val:
+                item.setForeground(COLOR_RED)
+                item.setFont(FONT_BOLD)
+            elif "👑" in val or "🏇" in val or "赛马" in val or "特异加速" in val:
+                item.setForeground(COLOR_GOLD)
+                item.setFont(FONT_BOLD)
+            elif "🌱" in val or "逆市" in val or "共振" in val or "企稳" in val:
+                item.setForeground(COLOR_GREEN)
+                item.setFont(FONT_BOLD)
+            else:
+                item.setForeground(COLOR_GRAY)
+        elif 15 <= col_idx < 15 + num_extra:  # 动态自定义列
+            if val.startswith("+"):
+                item.setForeground(COLOR_UP_Q)
+            elif str(val).startswith("-"):
+                item.setForeground(COLOR_DOWN_Q)
+            else:
+                item.setForeground(COLOR_GRAY)

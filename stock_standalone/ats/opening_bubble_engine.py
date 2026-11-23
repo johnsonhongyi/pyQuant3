@@ -445,6 +445,11 @@ class OpeningBubbleEngine:
                 st.pattern_desc = f"窄幅整理(开{open_pct:+.1f}%,现{curr_pct:+.1f}%)"
                 st.alpha_score = 50.0
 
+    def get_stock_pattern(self, code: str):
+        clean = ''.join(ch for ch in str(code) if ch.isdigit()).zfill(6)
+        state = self._states.get(clean)
+        return (state.pattern_tag, state.pattern_desc) if state else ("横盘整理", "-")
+
     def get_stock_profile(self, code: str) -> Dict[str, Any]:
         """获取单个股票的开盘与跃迁特征画像"""
         c_clean = ''.join(c for c in str(code) if c.isdigit()).zfill(6)

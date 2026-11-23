@@ -70,18 +70,21 @@ class LedgerUpdateWorker(QThread):
     线程安全规范：Worker 中绝不操作任何 Qt Widget。
     """
     # (swing_rows, fav_rows, sh_pct, alpha_signals, ledger_stats_str)
-    results_ready = pyqtSignal(list, list, float, list, str)
+    results_ready = pyqtSignal(list, list, float, list, str, object)
 
     def __init__(self, df_all, signal_ledger, volume_profiler,
                  session_snapshot, swing_tracker, stock_history_cache,
                  price_pct_cache, name_cache, fav_stocks, universe_manager,
                  today_str, ledger_update_service=None, linkage_context_client=None,
-                 pct_base_day: int = 1):
+                 pct_base_day: int = 1, projection_context=None, db_pools=None):
         super().__init__()
         # 浅拷贝 DataFrame：仅复制 index/columns 结构元数据，数据块共享内存
         # 在 Worker 只读访问 df 的场景下足够安全，避免 ~80ms 的深拷贝开销
         import pandas as pd
-        self._df = df_all.copy(deep=False)
+        self._df = df_all.copy(deep=False) if df_all is not None else None
+        self._source_frame = df_all
+        self._projection_context = projection_context
+        self._db_pools = db_pools
         self._signal_ledger = signal_ledger
         self._ledger_update_service = ledger_update_service or LedgerUpdateService(signal_ledger)
         self._volume_profiler = volume_profiler
@@ -112,6 +115,20 @@ class LedgerUpdateWorker(QThread):
         try:
             df_all = self._df
             t0 = _time.time()
+            if self._db_pools is not None:
+                self._ledger_update_service.apply_db_pool_entries(self._universe_manager, self._db_pools)
+                if df_all is None or df_all.empty:
+                    self.results_ready.emit([], [], 0.0, [], "",
+                                            (self._source_frame, self._projection_context, None, (), ()))
+                    return
+            if df_all is None or df_all.empty:
+                _, _, rows, missing = self._ledger_update_service.project_market_pools(
+                    self._universe_manager, df_all, self._price_pct_cache, self._name_cache,
+                    self._pct_base_day,
+                )
+                self.results_ready.emit([], [], 0.0, [], "",
+                                        (self._source_frame, self._projection_context, rows, missing, ()))
+                return
 
             # ── 阶段 A: 更新信号账本 (原 _update_signal_ledger 逻辑) ──────────────
             self._volume_profiler.update_market_context(df_all)
@@ -262,21 +279,10 @@ class LedgerUpdateWorker(QThread):
                 self._session_snapshot.save_daily_summary(self._signal_ledger)
 
             # ── 阶段 B: 计算 swing_rows (原 refresh_realtime_ui 中的 for code in all_codes) ──
-            # 从信号账本同步三级池
-            self._ledger_update_service.sync_projection(
-                self._universe_manager,
-                df_realtime=df_all,
-                price_pct_cache=self._price_pct_cache
+            entries_view, display_pools, pool_rows, missing_prices = self._ledger_update_service.project_market_pools(
+                self._universe_manager, df_all, self._price_pct_cache, self._name_cache,
+                self._pct_base_day,
             )
-
-            if hasattr(self._ledger_update_service, 'capture_projection'):
-                entries_view, display_pools = self._ledger_update_service.capture_projection(self._universe_manager)
-            else:
-                entries_view = getattr(self._signal_ledger, 'entries', {})
-                display_pools = {
-                    name: getattr(self._universe_manager, name, {})
-                    for name in ('radar_pool', 'watch_pool', 'trade_pool')
-                }
             pool_codes = (list(display_pools['radar_pool']) +
                           list(display_pools['watch_pool']) +
                           list(display_pools['trade_pool']))
@@ -591,7 +597,11 @@ class LedgerUpdateWorker(QThread):
 
             from ats.performance import record
             record('worker.front_projection', elapsed, df_all)
-            self.results_ready.emit(swing_rows, fav_rows, sh_pct, alpha_signals, stats_str)
+            self.results_ready.emit(
+                swing_rows, fav_rows, sh_pct, alpha_signals, stats_str,
+                (self._source_frame, self._projection_context, pool_rows, missing_prices,
+                 tuple(dict.fromkeys(pool_codes + list(self._fav_stocks)))),
+            )
             if self.isInterruptionRequested():
                 return
             # Auxiliary analyses must not delay the MA20 first frame or erase it on failure.
@@ -612,7 +622,7 @@ class LedgerUpdateWorker(QThread):
             import logging
             logging.getLogger('ATS').error(f'[LedgerWorker] 异常: {exc}\n{traceback.format_exc()}')
             # 出错时仍要清除 busy 标志，由主线程在 _on_ledger_results 中处理，或直接在此 emit 空结果
-            self.results_ready.emit([], [], 0.0, [], '')
+            self.results_ready.emit([], [], 0.0, [], '', None)
         finally:
             from ats.performance import record
             record('worker.lifecycle', (_time.time() - t0) * 1000, self._df)
@@ -3357,15 +3367,8 @@ class ATSMainWindow(QMainWindow):
             self._filter_dirty_tabs.discard(index)
         chart = getattr(self, 'dist_chart', None)
         if chart is not None and (chart.isVisible() or getattr(chart, '_active_dialogs', None)):
-            def refresh_chart():
-                try:
-                    from PyQt6.sip import isdeleted
-                    if revision == getattr(self, '_filter_render_revision', 0) and not isdeleted(chart):
-                        chart.update_data([], stats_dict=None,
-                                          df_all=self.current_df if self.current_df is not None else chart.current_df)
-                except RuntimeError:
-                    pass
-            QTimer.singleShot(16, refresh_chart)
+            if self.current_df is not None:
+                self._queue_distribution_projection(self.current_df)
         offset = 0
         for widget in QApplication.topLevelWidgets():
             if not widget.isVisible():
@@ -3471,9 +3474,6 @@ class ATSMainWindow(QMainWindow):
                 
             self.dist_chart.open_details_dialog(999, restore_state=config, cold_start=True)
             
-            # 仅在首次拉起窗口时同步数据
-            df_to_update = self.current_df if self.current_df is not None else self.dist_chart.current_df
-            self.dist_chart.update_data([], stats_dict=None, df_all=df_to_update)
 
     def _init_statusbar(self):
         self.status_bar = QStatusBar()
@@ -3818,18 +3818,9 @@ class ATSMainWindow(QMainWindow):
                         self.capital_dragon_panel.ensure_rendered()
                     if hasattr(self.capital_dragon_panel, 'update_payload'):
                         sh_pct = getattr(self, '_pending_sh_pct', 0.0)
-                        self.capital_dragon_panel.update_payload(self.current_df, sh_pct)
-            elif index == 1:
-                # 切换到 ⭐ 重点关注 (基础重点)
-                if hasattr(self, 'favorite_panel'):
-                    if getattr(self, '_pending_fav_rows', None):
-                        if getattr(self, '_fav_needs_render', True):
-                            self.favorite_panel.update_favorite_rows(self._pending_fav_rows)
-                        elif index in getattr(self, '_filter_dirty_tabs', ()):
-                            self.favorite_panel._apply_row_visibility()
-                    elif hasattr(self.favorite_panel, '_apply_row_visibility'):
-                        self.favorite_panel._apply_row_visibility()
-                    self._fav_needs_render = False
+                        self.capital_dragon_panel.update_payload(getattr(self, '_pending_ledger_frame', self.current_df), sh_pct)
+            elif index == 1 and hasattr(self, 'favorite_panel'):
+                self._render_favorite_rows(reapply_filter=index in getattr(self, '_filter_dirty_tabs', ()))
             elif index == 2:
                 # 切换到 📉 大级别 MA20d 回调跟踪器
                 if hasattr(self, 'swing_table'):
@@ -4371,6 +4362,9 @@ class ATSMainWindow(QMainWindow):
             if 'close' in self.current_df.columns:
                 cur_close_by_code = self.current_df['close'].to_dict()
 
+        db_revision = getattr(self, '_db_load_revision', 0) + 1
+        self._db_load_revision = db_revision
+
         def _bg_load():
             try:
                 import json as _json
@@ -4540,15 +4534,19 @@ class ATSMainWindow(QMainWindow):
                 be = BacktestEngine(bridge_ref)
                 metrics = be.calculate_performance_metrics()
 
+                cold_universe = UniverseManager()
+                cold_universe.radar_pool = radar_entries
+                cold_universe.watch_pool = watch_entries
+                cold_universe.trade_pool = trade_entries
                 # ── 通过 Qt 线程安全信号将数据派发回主线程 UI ──────────────
                 payload = {
                     "final_flow": final_flow,
                     "pos_formatted": pos_formatted,
                     "cash_val": cash_val,
                     "total_assets_val": total_assets_val,
-                    "radar_entries": radar_entries,
-                    "watch_entries": watch_entries,
-                    "trade_entries": trade_entries,
+                    "db_revision": db_revision,
+                    "db_pools": (radar_entries, watch_entries, trade_entries),
+                    "cold_pool_rows": cold_universe.get_pools(),
                     "init_codes": init_codes,
                     "x": x,
                     "strat_equity": strat_equity,
@@ -4567,6 +4565,9 @@ class ATSMainWindow(QMainWindow):
         """主线程槽函数：安全接收后台线程计算结果并无卡顿刷新 UI"""
         if not isinstance(payload, dict) or getattr(self, '_is_closing', False):
             return
+        if payload.get("db_revision", 0) < getattr(self, '_db_applied_revision', 0):
+            return
+        self._db_applied_revision = payload.get("db_revision", 0)
         try:
             final_flow = payload.get("final_flow")
             if final_flow is not None:
@@ -4578,20 +4579,13 @@ class ATSMainWindow(QMainWindow):
             if pos_formatted is not None:
                 self.position_panel.update_positions(pos_formatted, cash=cash_val, total_assets=total_assets_val)
 
-            # 更新三级池 (仅同步底层数据，若有实时行情则交由 _on_ledger_results 节拍渲染，避免双重竞争)
-            radar_entries = payload.get("radar_entries", {})
-            watch_entries = payload.get("watch_entries", {})
-            trade_entries = payload.get("trade_entries", {})
-            if radar_entries or watch_entries or trade_entries:
-                self.universe_manager.radar_pool.clear()
-                self.universe_manager.watch_pool.clear()
-                self.universe_manager.trade_pool.clear()
-                self.universe_manager.radar_pool.update(radar_entries)
-                self.universe_manager.watch_pool.update(watch_entries)
-                self.universe_manager.trade_pool.update(trade_entries)
-                if getattr(self, 'current_df', None) is None or self.current_df.empty:
-                    radar_list, watch_list, trade_list = self.universe_manager.get_pools()
-                    self.universe_widget.update_pools(radar_list, watch_list, trade_list)
+            db_pools = payload.get("db_pools")
+            if db_pools is not None:
+                self._db_pool_projection = payload["db_revision"], db_pools
+                frame = getattr(self, 'current_df', None)
+                if frame is None or frame.empty:
+                    self.universe_widget.update_pools(*payload["cold_pool_rows"])
+                self._trigger_realtime_ui_update()
 
             init_codes = payload.get("init_codes", [])
             if init_codes:
@@ -5004,6 +4998,11 @@ class ATSMainWindow(QMainWindow):
             "source_version": packet_meta.get("source_version"),
         }
         self._last_linkage_market_frame_at = time.monotonic()
+        self._market_ui_revision = getattr(self, '_market_ui_revision', 0) + 1
+        self.current_df.attrs['_ats_ui_revision'] = self._market_ui_revision
+        self.current_df.attrs['_ats_projection_epoch'] = (
+            packet_meta.get("sync_session"), packet_meta.get("trade_date") or time.strftime("%Y-%m-%d")
+        )
 
         # 🛡️【自动缝合与补全静态分类列】：确保 current_df 永远保持完整的 category 板块分类数据
         if self.current_df is not None and not self.current_df.empty and ('category' not in self.current_df.columns or self.current_df['category'].dropna().empty):
@@ -5268,6 +5267,9 @@ class ATSMainWindow(QMainWindow):
                         llastp = float(row.get('llastp', 0.0))
                         pct = (price - llastp) / llastp * 100.0 if llastp > 0 else 0.0
                         self.price_pct_cache[code_str] = (price, pct)
+                        name = row.get('name')
+                        if isinstance(name, str) and name.strip() and not name.startswith('个股_'):
+                            self.name_cache[code_str] = name.strip()
                         loaded_codes.add(code_str)
                         fail_counts.pop(code_str, None)
                         
@@ -5550,50 +5552,9 @@ class ATSMainWindow(QMainWindow):
         if hasattr(self, 'signal_ledger') and hasattr(self.signal_ledger, 'get_favorite_stocks_set'):
             fav_stocks = fav_stocks | self.signal_ledger.get_favorite_stocks_set()
 
-        pool_codes = (list(self.universe_manager.radar_pool.keys()) +
-                      list(self.universe_manager.watch_pool.keys()) +
-                      list(self.universe_manager.trade_pool.keys()))
-        all_codes = list(dict.fromkeys(pool_codes + [c for c in fav_stocks if c]))
-
-        if has_df:
-            # 池子名称与价格快速更新（纯内存操作, <5ms）
-            missing_realtime_codes = []
-            for pool in [self.universe_manager.radar_pool,
-                         self.universe_manager.watch_pool,
-                         self.universe_manager.trade_pool]:
-                for code in list(pool.keys()):
-                    real_name = self.get_stock_name(code)
-                    if real_name and real_name not in ('未知', '重点标的', ''):
-                        pool[code]['name'] = real_name
-                    row = self.get_df_row_safe(self.current_df, code)
-                    code_clean = (''.join(c for c in str(code) if c.isdigit()).zfill(6)
-                                  if any(c.isdigit() for c in str(code)) else str(code).strip())
-                    if row is not None:
-                        pool[code]['price'] = float(row.get('close', row.get('price', 0.0)))
-                        if getattr(self, 'pct_base_day', 1) > 1:
-                            from ats.ui.styles import compute_base_day_percent
-                            pool[code]['pct'] = compute_base_day_percent(row, base_day=self.pct_base_day, current_price=pool[code]['price'])
-                        else:
-                            pool[code]['pct'] = float(row.get('percent', 0.0))
-                    elif code_clean in self.price_pct_cache:
-                        pool[code]['price'], pool[code]['pct'] = self.price_pct_cache[code_clean]
-                    elif code in self.price_pct_cache:
-                        pool[code]['price'], pool[code]['pct'] = self.price_pct_cache[code]
-                    else:
-                        pool[code]['price'] = 0.0
-                        pool[code]['pct'] = 0.0
-                        missing_realtime_codes.append(code)
-
-            if missing_realtime_codes:
-                self._async_load_stock_prices(missing_realtime_codes)
-
-        # 异步补齐历史数据（不在主线程阻塞，统一由 _async_load_stock_history 内部的分级 TTL 管理）
-        if all_codes:
-            self._async_load_stock_history(all_codes)
-
         # ── 更新已打开的个股详情弹窗 (0ms, 主线程直接刷 visible widget) ──────────
         if has_df:
-            if hasattr(self, 'trade_flow_table') and self.trade_flow_table is not None:
+            if getattr(self, 'trade_flow_table', None) is not None and self.trade_flow_table.isVisible():
                 try:
                     self.trade_flow_table.update_realtime_prices(self.current_df)
                 except Exception:
@@ -5605,16 +5566,12 @@ class ATSMainWindow(QMainWindow):
                 self._detail_projection_scheduled = True
                 QTimer.singleShot(0, self._paint_detail_slice)
 
-        if not has_df:
-            # 无行情数据时仅同步 universe tree
-            self.ledger_update_service.sync_projection(self.universe_manager, price_pct_cache=self.price_pct_cache)
-            radar_list, watch_list, trade_list = self.universe_manager.get_pools()
-            self.universe_widget.update_pools(radar_list, watch_list, trade_list)
-            return
-
-        # ── 启动后台 Worker ─────────────────────────────────────────────────────
         import datetime
         today_str = datetime.date.today().strftime('%Y-%m-%d')
+        db_revision, db_pools = getattr(self, '_db_pool_projection', (0, None))
+        if db_revision == getattr(self, '_db_pool_submitted', 0):
+            db_pools = None
+        context = (db_revision, getattr(self, '_favorites_view_revision', 0), self.pct_base_day)
         worker = LedgerUpdateWorker(
             df_all=self.current_df,
             signal_ledger=self.signal_ledger,
@@ -5629,7 +5586,9 @@ class ATSMainWindow(QMainWindow):
             today_str=today_str,
             ledger_update_service=self.ledger_update_service,
             linkage_context_client=getattr(self, "_linkage_context_client", None),
-            pct_base_day=getattr(self, "pct_base_day", 1),
+            pct_base_day=self.pct_base_day,
+            projection_context=context,
+            db_pools=db_pools,
         )
         worker.results_ready.connect(self._on_ledger_results)
         worker.finished.connect(self._on_ledger_finished)
@@ -5665,15 +5624,14 @@ class ATSMainWindow(QMainWindow):
         if pending and not getattr(self, '_is_closing', False) and not getattr(self, '_close_requested', False):
             self._trigger_realtime_ui_update()
 
-    def _on_ledger_results(self, swing_rows, fav_rows, sh_pct, alpha_signals, stats_str):
-        """
-        ⚡ Worker 计算完成回调 — 主线程纯 UI 渲染 (<20ms, 零卡顿)
-        只做表格与状态栏刷新，不含任何数据计算或 IO。
-        """
+    def _on_ledger_results(self, swing_rows, fav_rows, sh_pct, alpha_signals, stats_str,
+                           projection=None):
+        """Complete signal handling and submit the matching display generation."""
         if getattr(self, '_is_closing', False):
             return
-        # 异常帧不能覆盖上次成功结果，否则切页后再也没有可补绘的数据。
-        if not stats_str and not swing_rows and not fav_rows:
+        if projection is None and not stats_str and not swing_rows and not fav_rows:
+            if hasattr(self, 'status_bar'):
+                self.status_bar.showMessage("行情展示更新失败，保留上次成功结果")
             return
 
         # 记录 alpha 信号（内存去重，防重入）
@@ -5685,29 +5643,44 @@ class ATSMainWindow(QMainWindow):
             if current_batch_alpha:
                 self._last_batch_signal_codes = current_batch_alpha
 
-        # 缓存数据供 Tier 2 / Tier 3 异步排队使用
-        self._pending_swing_rows = swing_rows
-        self._pending_fav_rows = fav_rows
-        self._pending_sh_pct = sh_pct
+        frame = getattr(self, 'current_df', None)
+        if projection is not None:
+            frame, context, pools, missing_prices, history_codes = projection
+            db_revision, favorites_revision, base_day = context
+            self._db_pool_submitted = db_revision
+            frame_attrs = getattr(frame, 'attrs', {})
+            current_attrs = getattr(self.current_df, 'attrs', {})
+            revision = frame_attrs.get('_ats_ui_revision', 0)
+            if (frame_attrs.get('_ats_projection_epoch') != current_attrs.get('_ats_projection_epoch')
+                    or revision < getattr(self, '_ledger_view_revision', 0)
+                    or base_day != self.pct_base_day):
+                return
+            self._ledger_view_revision = revision
+            if pools is not None and db_revision == getattr(self, '_db_pool_projection', (0, None))[0]:
+                from ats.performance import measure
+                with measure('gui.pools.commit', frame, rows=sum(map(len, pools))):
+                    self.universe_widget.update_pools(*pools)
+                if missing_prices:
+                    self._async_load_stock_prices(missing_prices)
+            if history_codes:
+                self._async_load_stock_history(history_codes)
+            if frame is None or frame.empty:
+                return
+        else:
+            favorites_revision = getattr(self, '_favorites_view_revision', 0)
 
-        # ⚡ Tier 1: 立即渲染当前激活的 Tab
+        self._pending_swing_rows = swing_rows
+        self._pending_sh_pct = sh_pct
+        self._pending_ledger_frame = frame
+        if favorites_revision == getattr(self, '_favorites_view_revision', 0):
+            self._publish_favorite_rows(fav_rows)
+
         active_tab_idx = self.top_tabs.currentIndex() if hasattr(self, 'top_tabs') else 0
-        if active_tab_idx == 0:
-            if hasattr(self, 'capital_dragon_panel'):
-                self.capital_dragon_panel.update_payload(self.current_df, sh_pct)
-        elif active_tab_idx == 1:
-            if hasattr(self, 'favorite_panel') and fav_rows:
-                self.favorite_panel.update_favorite_rows(fav_rows)
-                self._fav_needs_render = False
+        if active_tab_idx == 0 and hasattr(self, 'capital_dragon_panel'):
+            self.capital_dragon_panel.update_payload(frame, sh_pct)
         elif active_tab_idx == 2:
             self.swing_table.update_data_list(swing_rows)
             self._swing_needs_render = False
-
-        # 🛡️ 无论当前处于哪个 Tab，后台自动运行天梯底层引擎逻辑 (解除 Tab 0 单点依赖，对齐龙头突击)
-
-        # 更新左侧三级池 tree
-        radar_list, watch_list, trade_list = self.universe_manager.get_pools()
-        self.universe_widget.update_pools(radar_list, watch_list, trade_list)
 
         # 状态栏
         if stats_str:
@@ -5725,6 +5698,22 @@ class ATSMainWindow(QMainWindow):
         if hasattr(self, '_async_tier3_timer'):
             self._async_tier3_timer.start(30)
 
+    def _publish_favorite_rows(self, rows):
+        self._pending_fav_rows = rows
+        self._fav_needs_render = True
+        self._render_favorite_rows()
+
+    def _render_favorite_rows(self, reapply_filter=False):
+        panel = getattr(self, 'favorite_panel', None)
+        if panel is None or self.top_tabs.currentIndex() != 1:
+            return
+        rows = getattr(self, '_pending_fav_rows', None)
+        if rows is not None and getattr(self, '_fav_needs_render', True):
+            panel.update_favorite_rows(rows)
+            self._fav_needs_render = False
+        elif reapply_filter:
+            panel._apply_row_visibility()
+
     def _async_refresh_tier2(self):
         """Tier 2 (10ms 延迟): 纯惰性脏标记维护 (0ms 耗时，绝不在主线程重绘不可见的后台 Tab)"""
         if getattr(self, '_is_closing', False):
@@ -5732,8 +5721,6 @@ class ATSMainWindow(QMainWindow):
         active_tab_idx = self.top_tabs.currentIndex() if hasattr(self, 'top_tabs') else 0
 
         # 对未在激活态的副 Tab 看板仅记录脏标记与数据指针，彻底释放主线程 CPU，杜绝后台重绘卡顿
-        if active_tab_idx != 1:
-            self._fav_needs_render = True
         if active_tab_idx != 2:
             self._swing_needs_render = True
         if active_tab_idx != 3 and hasattr(self, 'new_stock_panel'):
@@ -6192,12 +6179,25 @@ class ATSMainWindow(QMainWindow):
                 pass
 
     def _queue_distribution_projection(self, frame):
-        self._distribution_pending = frame
-        if getattr(self, '_distribution_worker', None) is not None or (getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False)):
+        if frame is None or getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False):
+            return
+        self._distribution_revision = getattr(self, '_distribution_revision', 0) + 1
+        self._distribution_pending = (frame, self._distribution_revision)
+        self._start_distribution_projection()
+
+    def _start_distribution_projection(self):
+        pending = getattr(self, '_distribution_pending', None)
+        if (pending is None or getattr(self, '_distribution_worker', None) is not None
+                or getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False)):
             return
         from ats.ui.market_tasks import DistributionWorker
+        from ats.ui.chart_widgets import get_distribution_extra_cols
         self._distribution_pending = None
-        worker = DistributionWorker(frame)
+        frame, revision = pending
+        chart = self.dist_chart
+        subscriptions = chart._distribution_subscription()
+        worker = DistributionWorker(frame, subscriptions, getattr(self, 'query_expr', ''),
+                                    get_distribution_extra_cols(), revision)
         self._distribution_worker = worker
         worker.ready.connect(self._on_distribution_ready)
         worker.finished.connect(self._on_distribution_finished)
@@ -6205,17 +6205,21 @@ class ATSMainWindow(QMainWindow):
         worker.start()
 
     def _on_distribution_ready(self, frame, result):
-        if getattr(self, '_is_closing', False) or frame is not self.current_df or result is None:
+        if getattr(self, '_is_closing', False) or result is None:
             return
-        counts, stats = result
-        if len(counts) == 10:
-            self.dist_chart.update_data(counts, stats, frame)
+        revision, query_expr, summary, details = result
+        frame_attrs = frame.attrs
+        if (revision <= getattr(self, '_distribution_applied', 0)
+                or frame_attrs.get('_ats_projection_epoch') !=
+                getattr(self.current_df, 'attrs', {}).get('_ats_projection_epoch')):
+            return
+        self._distribution_applied = revision
+        counts, stats = summary if summary is not None else ([], None)
+        self.dist_chart.update_data(counts, stats, frame, details, query_expr)
 
     def _on_distribution_finished(self):
         self._distribution_worker = None
-        pending = getattr(self, '_distribution_pending', None)
-        if pending is not None and not getattr(self, '_is_closing', False):
-            self._queue_distribution_projection(pending)
+        self._start_distribution_projection()
 
     def _start_alpha_history_load(self):
         if getattr(self, '_alpha_history_worker', None) is not None or not self._alpha_pending_events:
@@ -8605,7 +8609,7 @@ class ATSMainWindow(QMainWindow):
                     name = str(quote_row.get('name', '未知')) if quote_row is not None else '未知'
                     if name in ('', '未知'):
                         from sys_utils import resolve_stock_name
-                        name = resolve_stock_name(code_clean) or '未知'
+                        name = resolve_stock_name(code_clean, cached_only=True) or '未知'
                     price_str = '--'
                     if quote_row is not None:
                         for key in ('trade', 'price', 'now', 'close'):
@@ -8640,8 +8644,11 @@ class ATSMainWindow(QMainWindow):
                         *extra_fallback, reason,
                     ))
 
-                self._pending_fav_rows = fav_rows
-                self.favorite_panel.update_favorite_rows(fav_rows)
+                self._favorites_view_revision = getattr(self, '_favorites_view_revision', 0) + 1
+                self._publish_favorite_rows(fav_rows)
+                if favorites_revision != getattr(self, '_fav_pool_revision', None):
+                    self._fav_pool_revision = favorites_revision
+                    self._trigger_realtime_ui_update()
 
             # 2. 原位刷新 SwingStateTable (📉 大级别 MA20d 回调跟踪器) 上的 ⭐ 标识与背景高亮
             if hasattr(self, 'swing_table') and hasattr(self.swing_table, 'refresh_favorites_display'):
@@ -8651,32 +8658,20 @@ class ATSMainWindow(QMainWindow):
             if hasattr(self, 'new_stock_panel') and hasattr(self.new_stock_panel, 'refresh_favorites_display'):
                 self.new_stock_panel.refresh_favorites_display()
 
-            # 4. 同步更新左侧策略股票池 (UniverseManager & UniverseTreeWidget)
-            if hasattr(self, 'universe_manager') and hasattr(self, 'universe_widget'):
+            # Favorites styling is independent of the next ledger projection.
+            if getattr(self, 'universe_widget', None) is not None:
                 if getattr(self.universe_widget, '_is_mock_active', False):
                     self.universe_widget.load_mock_data()
                 else:
-                    try:
-                        self.ledger_update_service.sync_projection(self.universe_manager, df_realtime=self.current_df, price_pct_cache=self.price_pct_cache)
-                        radar_list, watch_list, trade_list = self.universe_manager.get_pools()
-                        self.universe_widget.update_pools(radar_list, watch_list, trade_list)
-                    except Exception as e_um:
-                        if hasattr(self.universe_widget, 'refresh_favorites_display'):
-                            self.universe_widget.refresh_favorites_display()
-                
+                    self.universe_widget.refresh_favorites_display()
+
             # 5. 刷新右侧板块热力图
             if hasattr(self, 'heatmap_widget'):
                 self.heatmap_widget.load_live_sectors(current_df=self.current_df)
                 
-            # 6. 刷新打开的个股分布明细等独立弹窗
-            if hasattr(self, 'dist_chart') and hasattr(self.dist_chart, '_active_dialogs'):
-                from PyQt6.sip import isdeleted
-                for d in self.dist_chart._active_dialogs:
-                    try:
-                        if not isdeleted(d) and d.isVisible() and hasattr(d, 'refresh_favorites_display'):
-                            d.refresh_favorites_display()
-                    except Exception:
-                        pass
+            if getattr(self, 'current_df', None) is not None and hasattr(self, 'dist_chart'):
+                if self.dist_chart._distribution_subscription():
+                    self._queue_distribution_projection(self.current_df)
             self._record_linkage_favorites_consumed(favorites_revision)
             return True
         except Exception as e:

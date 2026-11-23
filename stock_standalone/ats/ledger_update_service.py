@@ -236,3 +236,37 @@ class LedgerUpdateService:
             df_realtime=df_realtime,
             price_pct_cache=price_pct_cache,
         )
+
+
+    @ledger_guard
+    def apply_db_pool_entries(self, universe_manager, db_pools):
+        universe_manager.radar_pool, universe_manager.watch_pool, universe_manager.trade_pool = (
+            {code: dict(meta) for code, meta in pool.items()} for pool in db_pools
+        )
+
+    def project_market_pools(self, universe_manager, frame, price_pct_cache, name_cache, base_day):
+        """Apply one quote generation and capture the display rows under the ledger guard."""
+        from ats.performance import measure
+        from ats.universe_manager import PoolQuotes
+
+        with measure('worker.pool_quotes', frame):
+            quote_rows = PoolQuotes(frame, base_day)
+        with measure('worker.pool_projection', frame):
+            return self._sync_market_pools(universe_manager, frame, price_pct_cache, name_cache,
+                                           base_day, quote_rows)
+
+    @ledger_guard
+    def _sync_market_pools(self, universe_manager, frame, price_pct_cache, name_cache,
+                           base_day, quote_rows):
+        universe_manager.sync_from_ledger(self.signal_ledger, df_realtime=frame,
+                                          price_pct_cache=price_pct_cache, quote_rows=quote_rows,
+                                          pct_base_day=base_day, name_cache=name_cache)
+        entries, pools = self.capture_projection(universe_manager)
+        missing = []
+        if frame is not None and not frame.empty:
+            for pool in pools.values():
+                for code in pool:
+                    clean, row = quote_rows.lookup(code)
+                    if row is None and clean not in price_pct_cache and code not in price_pct_cache:
+                        missing.append(code)
+        return entries, pools, universe_manager.get_pools(), list(dict.fromkeys(missing))

@@ -74,6 +74,45 @@ def derive_lifecycle_audit_ref(entry):
     return " | ".join(f"{label}={value}" for label, value in fields if value)
 
 
+class PoolQuotes:
+    """Narrow stock rows with the lookup order of the GUI's legacy quote reader."""
+
+    def __init__(self, frame, base_day):
+        self.index = {}
+        self.codes = {}
+        self.suffixes = {}
+        if frame is None or frame.empty:
+            return
+        fields = ('code', 'name', 'close', 'trade', 'price', 'now', 'percent', 'dff',
+                  f'lastp{base_day}d', 'lastp1d', 'lastp', 'llastp')
+        columns = list(dict.fromkeys(col for col in fields if col in frame.columns))
+        for position, (index, values) in enumerate(
+            zip(frame.index, frame[columns].itertuples(index=False, name=None))
+        ):
+            row = dict(zip(columns, values))
+            if isinstance(index, str):
+                self.index.setdefault(index, row)
+            if 'code' in row:
+                code = str(row['code']).strip()
+                self.codes.setdefault(code, (position, row))
+                self.suffixes.setdefault(code[-6:], row)
+
+    @staticmethod
+    def clean(code):
+        digits = ''.join(ch for ch in code if ch.isdigit())
+        return digits.zfill(6) if digits else code
+
+    def lookup(self, code):
+        raw = str(code).strip()
+        clean = self.clean(raw)
+        for key in (raw, clean, f"sh{clean}", f"sz{clean}", f"bj{clean}"):
+            row = self.index.get(key)
+            if row is not None:
+                return clean, row
+        candidates = [self.codes[key] for key in (raw, clean) if key in self.codes]
+        return clean, min(candidates, key=lambda item: item[0])[1] if candidates else self.suffixes.get(clean)
+
+
 class UniverseManager:
     def __init__(self):
         # Store items as dictionaries mapping code -> metadata dict
@@ -175,7 +214,8 @@ class UniverseManager:
     # 新增: 从 SignalLedger 同步数据（替代全量重算）
     # ==================================================================
 
-    def sync_from_ledger(self, signal_ledger, df_realtime=None, price_pct_cache=None):
+    def sync_from_ledger(self, signal_ledger, df_realtime=None, price_pct_cache=None,
+                         *, quote_rows=None, pct_base_day=1, name_cache=None):
         """从信号账本同步已沉淀信号到三级池
 
         核心改进:
@@ -192,87 +232,79 @@ class UniverseManager:
         from ats.signal_ledger import PHASE_LABELS
         import datetime
 
-        def _get_name(code_str, current_name=None):
-            if current_name and current_name not in ('未知', '重点标的', '') and current_name != code_str and not str(current_name).isdigit():
-                return current_name
-            if df_realtime is not None and not df_realtime.empty and code_str in df_realtime.index:
-                row = df_realtime.loc[code_str]
-                n_df = str(row.get('name', '') if hasattr(row, 'get') else row['name']).strip()
-                if n_df and n_df != code_str and not n_df.isdigit() and n_df != "未知":
-                    return n_df
-            try:
-                from sys_utils import resolve_stock_name
-                n = resolve_stock_name(code_str)
-                if n and str(n).strip() and str(n).strip() != code_str and not str(n).strip().isdigit():
-                    return str(n).strip()
-            except Exception:
-                pass
-            return current_name or code_str
-
+        from sys_utils import resolve_stock_name
         import math
-        def _get_price_pct(code_str, current_price, current_pct):
-            p = current_price
-            pct = current_pct
+
+        def _number(value, default=0.0):
             try:
-                p = float(p)
-                if math.isnan(p):
-                    p = 0.0
-            except Exception:
-                p = 0.0
+                number = float(value)
+                return number if math.isfinite(number) else default
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        def _quote(code):
+            if quote_rows is not None:
+                return quote_rows.lookup(code)
+            if df_realtime is not None and not df_realtime.empty and code in df_realtime.index:
+                row = df_realtime.loc[code]
+                return code, row.iloc[0] if row.ndim > 1 else row
+            return code, None
+
+        def _get_name(code, current_name=None, prefer_quote=False):
+            clean, row = _quote(code)
+            cached = (name_cache.get(clean) or name_cache.get(code)) if name_cache is not None else None
+            quoted = str(row.get('name', '')).strip() if row is not None else ''
+            names = (cached, quoted, current_name) if prefer_quote else (current_name, cached, quoted)
+            for name in names:
+                name = str(name or '').strip()
+                if name and name not in ('未知', '重点标的', 'nan', '<NA>', clean) and not name.isdigit() and not name.startswith("个股_"):
+                    return name
             try:
-                pct = float(pct)
-                if math.isnan(pct):
-                    pct = 0.0
+                resolved = (resolve_stock_name(clean, cached_only=True)
+                            if quote_rows is not None else resolve_stock_name(clean))
             except Exception:
-                pct = 0.0
+                resolved = ""
+            if resolved and not resolved.startswith("个股_") and resolved != clean:
+                return resolved
+            return current_name or code
 
-            # UI 投影必须以当前 IPC 行情为 SSOT。Ledger 中的 latest_price/latest_pct
-            # 可能来自昨日跨日快照，只能作为实时行情缺失时的 fallback。
-            if df_realtime is not None and not df_realtime.empty and code_str in df_realtime.index:
-                row = df_realtime.loc[code_str]
-                import pandas as pd
-                if isinstance(row, pd.DataFrame):
-                    row = row.iloc[0]
-                realtime_seen = False
-                for price_key in ('trade', 'close', 'price', 'now'):
-                    try:
-                        p_cand = float(row.get(price_key, 0.0))
-                        if not math.isnan(p_cand) and p_cand > 0.01:
-                            p = p_cand
-                            realtime_seen = True
-                            break
-                    except Exception:
-                        pass
-                try:
-                    pct_cand = float(row.get('percent', pct))
-                    if not math.isnan(pct_cand):
-                        pct = pct_cand
-                        realtime_seen = True
-                except Exception:
-                    pass
-                if realtime_seen:
-                    return p, pct
+        def _get_price_pct(code, current_price, current_pct, *, position=False):
+            price, pct = _number(current_price), _number(current_pct)
+            if position and df_realtime is not None and not df_realtime.empty:
+                price, pct = 0.0, 0.0
+            clean, row = _quote(code)
+            if row is not None:
+                price_fields = ('close', 'price', 'trade', 'now') if position else ('trade', 'close', 'price', 'now')
+                latest = next((value for key in price_fields
+                               if (value := _number(row.get(key))) > 0.01), None)
+                percent = _number(row.get('percent', pct), None)
+                if latest is not None or percent is not None:
+                    price = latest if latest is not None else price
+                    if latest is not None and pct_base_day > 1:
+                        from ats.ui.styles import compute_base_day_percent
+                        pct = compute_base_day_percent(row, base_day=pct_base_day, current_price=price)
+                    elif percent is not None:
+                        pct = percent
+                    return price, pct
 
-            if price_pct_cache and code_str in price_pct_cache:
-                p_c, pct_c = price_pct_cache[code_str]
-                try:
-                    p_c = float(p_c)
-                    pct_c = float(pct_c)
-                    if not math.isnan(p_c) and p_c > 0.01:
-                        p = p_c
-                    if not math.isnan(pct_c):
-                        pct = pct_c
-                except Exception:
-                    pass
-                if p > 0.01:
-                    return p, pct
-            return p, pct
+            fallback = (price_pct_cache or {}).get(clean, (price_pct_cache or {}).get(code))
+            if fallback is not None:
+                cached_price, cached_pct = fallback
+                if _number(cached_price) > 0.01:
+                    price = _number(cached_price)
+                pct = _number(cached_pct, pct)
+            return price, pct
 
-        # 保留 trade_pool 中非来自 ledger 的持仓项（真实持仓）
+        # Real holdings survive ledger rebuilds and receive the same market snapshot.
         real_positions = {}
         for code, meta in self.trade_pool.items():
             if meta.get('_from_ledger') is not True:
-                real_positions[code] = meta
+                if quote_rows is None:
+                    real_positions[code] = meta
+                    continue
+                price, pct = _get_price_pct(code, meta.get('price'), meta.get('pct'), position=True)
+                real_positions[code] = dict(meta, name=_get_name(code, meta.get('name'), prefer_quote=True),
+                                            price=price, pct=pct)
 
         # 从 SignalLedger 读取展示数据 (具备 hasattr 防弹自愈保护)
         radar_limit = getattr(signal_ledger, 'RADAR_DISPLAY_LIMIT', 30)

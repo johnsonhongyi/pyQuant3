@@ -11,8 +11,8 @@ import os
 import json
 import threading
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QLabel, QHBoxLayout, QDialog, QTableWidget, 
-    QTableWidgetItem, QHeaderView, QAbstractItemView, QCheckBox, 
+    QWidget, QVBoxLayout, QLabel, QHBoxLayout, QDialog, QTableView,
+    QHeaderView, QAbstractItemView, QCheckBox,
     QPushButton, QFrame, QMenu, QApplication, QLineEdit
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QByteArray, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup, QRect
@@ -23,7 +23,7 @@ import pandas as pd
 
 from tk_gui_modules.window_mixin import WindowMixin
 from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
-from tk_gui_modules.qt_table_utils import NumericTableWidgetItem
+from ats.ui.distribution_table import DistributionTableModel, prepare_distribution_rows
 from ats.ui.styles import (
     bind_top_shortcut, set_seamless_stay_on_top,
     save_config_node, load_config_node, parse_bool_config,
@@ -214,8 +214,11 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
         # Table (支持动态 ats_col)
         self.extra_cols = get_distribution_extra_cols()
         self.cols = get_distribution_table_headers(self.extra_cols)
-        self.table = QTableWidget(0, len(self.cols))
-        self.table.setHorizontalHeaderLabels(self.cols)
+        self.table = QTableView()
+        self._table_model = DistributionTableModel(self.cols, self._stock_tooltip, self.table)
+        self.table.setModel(self._table_model)
+        self.table.horizontalHeader().setSortIndicator(0, Qt.SortOrder.AscendingOrder)
+        self._distribution_payload = None
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -230,7 +233,7 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
         h_header.sortIndicatorChanged.connect(lambda: self.table.scrollToTop())
         
         self.table.setStyleSheet("""
-            QTableWidget {
+            QTableView {
                 background-color: #0d121f;
                 color: #ffffff;
                 gridline-color: #2a2d42;
@@ -247,7 +250,7 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
                 border: 0.5px solid #2a2d42;
                 font-weight: bold;
             }
-            QTableWidget::item:selected {
+            QTableView::item:selected {
                 background-color: #2a2d42;
                 color: #00ff88;
             }
@@ -312,9 +315,9 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
         h_header.setStretchLastSection(True)
 
         # Connect signals
-        self.table.itemClicked.connect(self._on_item_clicked)
-        self.table.itemDoubleClicked.connect(self._on_item_double_clicked)
-        self.table.currentItemChanged.connect(self._on_current_item_changed)
+        self.table.clicked.connect(self._on_item_clicked)
+        self.table.doubleClicked.connect(self._on_item_double_clicked)
+        self.table.selectionModel().currentChanged.connect(self._on_current_item_changed)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         
@@ -552,6 +555,8 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
 
     def changeEvent(self, event):
         super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange:
+            self._render_distribution()
         if event.type() == event.Type.ActivationChange:
             if self.isActiveWindow() and self.is_hidden_state:
                 self._is_auto_popping = True
@@ -598,6 +603,7 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._render_distribution()
         # 仅在处于磁吸边缘或感应隐藏条状态时恢复定时器，普通正常居中展示时保持停止
         if (self.anchor_edge is not None or getattr(self, "is_hidden_state", False)) and not getattr(self, "stays_on_top", False):
             if hasattr(self, 'hover_timer') and self.hover_timer and not self.hover_timer.isActive():
@@ -722,61 +728,49 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
     def _link_current_row(self, row):
         if getattr(self, '_is_updating', False) or getattr(self, '_is_auto_popping', False):
             return
-        code_item = self.table.item(row, 0)
-        name_item = self.table.item(row, 1)
-        if code_item and name_item:
-            code = code_item.text().strip()
-            name = name_item.text().strip()
+        if 0 <= row < self._table_model.rowCount():
+            code, name = (self._cell_text(row, col).strip() for col in (0, 1))
             self.code_clicked.emit(code, name)
-            
             main_app = self._get_main_app()
             if main_app and hasattr(main_app, 'link_stock'):
                 main_app.link_stock(code, name)
             else:
                 self._fallback_linkage(code, name)
 
-    def _on_item_clicked(self, item):
-        if item:
-            self._link_current_row(item.row())
+    def _cell_text(self, row, column):
+        return self._table_model.index(row, column).data() or ""
+
+    def _on_item_clicked(self, index):
+        if index.isValid():
+            self._link_current_row(index.row())
 
     def _on_current_item_changed(self, current, previous):
-        if current:
+        if current.isValid():
             self._link_current_row(current.row())
 
-    def _on_item_double_clicked(self, item):
-        if item:
-            row = item.row()
-            code_item = self.table.item(row, 0)
-            name_item = self.table.item(row, 1)
-            if code_item and name_item:
-                code = code_item.text().strip()
-                name = name_item.text().strip()
-                
-                # Fetch name safely if it was empty/N/A
-                if not name or name == "N/A" or name == "-":
-                    main_app = self._get_main_app()
-                    if main_app and hasattr(main_app, 'get_stock_name'):
-                        name = main_app.get_stock_name(code)
-                    else:
-                        name = ""
-                self.code_clicked.emit(code, name)
-                main_app = self._get_main_app()
-                if main_app:
-                    if hasattr(main_app, 'link_stock'):
-                        main_app.link_stock(code, name)
-                    if hasattr(main_app, 'on_stock_clicked'):
-                        main_app.on_stock_clicked(code, name)
-                else:
-                    self._fallback_linkage(code, name)
+    def _on_item_double_clicked(self, index):
+        if not index.isValid():
+            return
+        code, name = (self._cell_text(index.row(), col).strip() for col in (0, 1))
+        main_app = self._get_main_app()
+        if not name or name in ("N/A", "-"):
+            name = main_app.get_stock_name(code) if hasattr(main_app, 'get_stock_name') else ""
+        self.code_clicked.emit(code, name)
+        if main_app:
+            if hasattr(main_app, 'link_stock'):
+                main_app.link_stock(code, name)
+            if hasattr(main_app, 'on_stock_clicked'):
+                main_app.on_stock_clicked(code, name)
+        else:
+            self._fallback_linkage(code, name)
 
     def _show_context_menu(self, pos):
-        item = self.table.itemAt(pos)
-        if not item: return
-        
-        row = item.row()
-        raw_code = self.table.item(row, 0).text()
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        raw_code = self._cell_text(index.row(), 0)
         code = "".join(c for c in raw_code if c.isalnum())
-        name = self.table.item(row, 1).text()
+        name = self._cell_text(index.row(), 1)
         
         # Clean star prefix from name if present
         name_clean = name
@@ -857,81 +851,29 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
             print(f"[DistributionDetailsDialog] Toggle favorite error: {e}")
 
     def refresh_favorites_display(self):
-        try:
-            from global_favorites import GlobalFavoriteManager
-            fav_mgr = GlobalFavoriteManager()
-            fav_stocks = fav_mgr.get_favorite_stocks()
-            
-            self.table.setSortingEnabled(False)
-            for row in range(self.table.rowCount()):
-                code_item = self.table.item(row, 0)
-                name_item = self.table.item(row, 1)
-                if not code_item or not name_item:
-                    continue
-                raw_code = code_item.text()
-                code = "".join(c for c in raw_code if c.isalnum())
-                
-                is_fav = code in fav_stocks
-                
-                # Update code foreground
-                if is_fav:
-                    code_item.setForeground(QBrush(QColor("#00FF88")))
-                else:
-                    code_item.setForeground(QBrush(QColor("#00ff00" if code.startswith(('60', '00')) else "#00bfff")))
-                
-                # Update name text & foreground
-                raw_name = name_item.text()
-                name_clean = raw_name
-                if name_clean.startswith("⭐ "):
-                    name_clean = name_clean[2:]
-                elif name_clean.startswith("⭐"):
-                    name_clean = name_clean[1:]
-                
-                new_name_text = f"⭐ {name_clean}" if is_fav else name_clean
-                if raw_name != new_name_text:
-                    name_item.setText(new_name_text)
-                    
-                if is_fav:
-                    name_item.setForeground(QBrush(QColor("#00FF88")))
-                else:
-                    name_item.setForeground(QBrush(QColor("#ffffff")))
-                
-                # Update row backgrounds
-                for col in range(self.table.columnCount()):
-                    item = self.table.item(row, col)
-                    if item:
-                        if is_fav:
-                            item.setBackground(QBrush(QColor("#1A2A1A")))
-                        else:
-                            item.setBackground(QBrush())
-                            
-            self.table.setSortingEnabled(True)
-        except Exception as e:
-            print(f"[DistributionDetailsDialog] Error refreshing favorites display: {e}")
+        if self._request_distribution_projection():
+            return
+        self.update_data(getattr(self, 'current_df', None))
 
+    def _request_distribution_projection(self):
+        main_app = self._get_main_app()
+        request = getattr(main_app, '_queue_distribution_projection', None)
+        frame = getattr(main_app, 'current_df', None)
+        if request is None or frame is None:
+            return False
+        request(frame)
+        return True
 
     def _run_dna_audit_selected(self):
-        items = []
-        for r in range(self.table.rowCount()):
-            c_it = self.table.item(r, 0)
-            n_it = self.table.item(r, 1)
-            if c_it and n_it:
-                items.append((c_it.text(), n_it.text()))
-        if not items: return
-        
-        sel_rows = sorted(list(set(i.row() for i in self.table.selectedItems())))
-        target_items = []
-        if len(sel_rows) > 1:
-            for r in sel_rows[:50]:
-                target_items.append((self.table.item(r, 0).text(), self.table.item(r, 1).text()))
-        elif len(sel_rows) == 1:
-            start = sel_rows[0]
-            for r in range(start, min(start + 20, self.table.rowCount())):
-                target_items.append((self.table.item(r, 0).text(), self.table.item(r, 1).text()))
+        count = self._table_model.rowCount()
+        selected = sorted(index.row() for index in self.table.selectionModel().selectedRows())
+        if len(selected) > 1:
+            rows = selected[:50]
         else:
-            for r in range(min(20, self.table.rowCount())):
-                target_items.append((self.table.item(r, 0).text(), self.table.item(r, 1).text()))
-                
+            start = selected[0] if selected else 0
+            rows = range(start, min(start + 20, count))
+        target_items = [(self._cell_text(row, 0), self._cell_text(row, 1)) for row in rows]
+
         code_to_name = {c: n for c, n in target_items if c and c != "N/A"}
         if code_to_name:
             # Determine the resample period (default to 'd')
@@ -1027,192 +969,85 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
                     finally:
                         QApplication.restoreOverrideCursor()
 
-    def update_data(self, df_filtered):
+    def update_data(self, df_filtered, rows=None, extra_cols=None):
         if df_filtered is None:
             return
-
         self.current_df = df_filtered
-        self._is_updating = True
-        self.table.setSortingEnabled(False)
-        try:
-            if df_filtered.empty:
-                if self.table.rowCount() > 0:
-                    self.table.setRowCount(0)
-                return
-                
+        self._distribution_payload = rows
+        self._projected_extra_cols = extra_cols
+        if not self.isVisible() or self.isMinimized() or getattr(self, 'is_hidden_state', False):
+            self._update_window_title_and_stats(len(df_filtered), len(df_filtered))
+            return
+        self._render_distribution()
+
+    def _render_distribution(self):
+        frame = getattr(self, 'current_df', None)
+        if (frame is None or not self.isVisible() or self.isMinimized()
+                or getattr(self, 'is_hidden_state', False)):
+            return
+        rows = self._distribution_payload
+        if rows is None:
             from global_favorites import GlobalFavoriteManager
-            fav_mgr = GlobalFavoriteManager()
-            fav_stocks = fav_mgr.get_favorite_stocks()
-            
-            if self.table.rowCount() != len(df_filtered):
-                self.table.setRowCount(len(df_filtered))
-
-            bubble_engine = get_opening_bubble_engine()
-
-            for i, (idx_val, row) in enumerate(df_filtered.iterrows()):
-                code = str(row.get('code', idx_val)).strip()
-                name = str(row.get('name', '--'))
-                pct = safe_float(row.get('percent', 0.0))
-                price = safe_float(row.get('close', row.get('trade', 0.0)))
-                ratio = safe_float(row.get('volume_ratio', row.get('ratio', 1.0)))
-                dff = safe_float(row.get('dff', 0.0))
-                dff2 = safe_float(row.get('dff2', 0.0))
-                dff3 = safe_float(row.get('dff3', 0.0))
-                sector = str(row.get('category', row.get('sector', '--')))
-                
-                is_fav = code in fav_stocks
-                if is_fav:
-                    if not name.startswith("⭐"):
-                        name = f"⭐ {name}"
-
-                # 获取开盘与阶梯跃迁特征
-                b_prof = bubble_engine.get_stock_profile(code)
-                p_tag = b_prof.get("pattern_tag", "")
-                p_desc = b_prof.get("pattern_desc", "")
-                traj_str = b_prof.get("trajectory_str", "-")
-                open_pct = b_prof.get("open_pct", 0.0)
-                alpha_score = b_prof.get("alpha_score", 50.0)
-                
-                if open_pct > 0:
-                    open_pct_color = "#ff4d4f"
-                elif open_pct < 0:
-                    open_pct_color = "#44ff44"
-                else:
-                    open_pct_color = "#cbd5e1"
-                
-                tip_text = (
-                    f"<div style='font-family: \"Microsoft YaHei\", \"Segoe UI\", sans-serif; font-size: 9pt; color: #f1f5f9; line-height: 1.45;'>"
-                    f"<div style='font-size: 9.5pt; font-weight: bold; color: #00ffcc; margin-bottom: 3px;'>🎯 【{code} {name}】开盘起点与跃迁画像</div>"
-                    f"<div style='border-top: 1px solid #3e3e4a; margin: 3px 0 5px 0;'></div>"
-                    f"<div>🌅 <span style='color: #94a3b8;'>开盘涨幅:</span> <span style='color: {open_pct_color}; font-weight: bold;'>{open_pct:+.2f}%</span></div>"
-                    f"<div>⚡ <span style='color: #94a3b8;'>梯级跃迁轨迹:</span> <span style='color: #38bdf8; font-weight: bold;'>{traj_str}</span></div>"
-                    f"<div>💎 <span style='color: #94a3b8;'>形态特征:</span> <span style='color: #ffd700; font-weight: bold;'>{p_tag}</span> <span style='color: #cbd5e1;'>({p_desc})</span></div>"
-                    f"<div>🔥 <span style='color: #94a3b8;'>差异化评分:</span> <span style='color: #fb923c; font-weight: bold;'>{alpha_score:.0f} 分</span></div>"
-                    f"<div>📊 <span style='color: #94a3b8;'>实时量比:</span> <span style='color: #ffffff; font-weight: bold;'>{ratio:.2f}</span> | <span style='color: #94a3b8;'>现价:</span> <span style='color: #ffffff; font-weight: bold;'>{price:.2f} 元</span></div>"
-                    f"</div>"
-                )
-
-                # 0: 代码
-                c_item = QTableWidgetItem(code)
-                if is_fav:
-                    c_item.setForeground(QBrush(QColor("#00FF88")))
-                else:
-                    c_item.setForeground(QBrush(QColor("#00ff00" if code.startswith(('60', '00')) else "#00bfff")))
-                c_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                c_item.setToolTip(tip_text)
-                self.table.setItem(i, 0, c_item)
-                
-                # 1: 名称
-                display_name = name
-                if "低开高走" in p_tag:
-                    display_name = f"🚀 {name}"
-                elif "高开蓄势" in p_tag:
-                    display_name = f"💎 {name}"
-                elif "步步高升" in p_tag:
-                    display_name = f"⚡ {name}"
-                elif "高开低走" in p_tag:
-                    display_name = f"⚠️ {name}"
-
-                n_item = QTableWidgetItem(display_name)
-                n_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if is_fav:
-                    n_item.setForeground(QBrush(QColor("#00FF88")))
-                elif "低开高走" in p_tag:
-                    n_item.setForeground(QBrush(QColor("#00ffff")))
-                elif "高开蓄势" in p_tag:
-                    n_item.setForeground(QBrush(QColor("#ffd700")))
-                elif "步步高升" in p_tag:
-                    n_item.setForeground(QBrush(QColor("#ff55ff")))
-                n_item.setToolTip(tip_text)
-                self.table.setItem(i, 1, n_item)
-                
-                # 2: 涨幅%
-                ch_item = NumericTableWidgetItem(pct)
-                ch_item.setText(f"{pct:+.2f}%")
-                ch_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if pct > 0: ch_item.setForeground(QBrush(QColor("#ff4444")))
-                elif pct < 0: ch_item.setForeground(QBrush(QColor("#44ff44")))
-                ch_item.setToolTip(tip_text)
-                self.table.setItem(i, 2, ch_item)
-                
-                # 3: 现价
-                p_item = NumericTableWidgetItem(price)
-                p_item.setText(f"{price:.2f}")
-                p_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                p_item.setForeground(QBrush(QColor("#ffffff")))
-                p_item.setToolTip(tip_text)
-                self.table.setItem(i, 3, p_item)
-                
-                # 4: 量比
-                r_item = NumericTableWidgetItem(ratio)
-                r_item.setText(f"{ratio:.2f}")
-                r_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                r_item.setForeground(QBrush(QColor("#ffff00")))
-                r_item.setToolTip(tip_text)
-                self.table.setItem(i, 4, r_item)
-                
-                # 5: DFF
-                d_item = NumericTableWidgetItem(dff)
-                d_item.setText(f"{dff:+.2f}")
-                d_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if dff > 0: d_item.setForeground(QBrush(QColor("#ff4444")))
-                elif dff < 0: d_item.setForeground(QBrush(QColor("#44ff44")))
-                self.table.setItem(i, 5, d_item)
-                
-                # 6: DFF2
-                d2_item = NumericTableWidgetItem(dff2)
-                d2_item.setText(f"{dff2:+.2f}")
-                d2_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if dff2 > 0: d2_item.setForeground(QBrush(QColor("#ff4444")))
-                elif dff2 < 0: d2_item.setForeground(QBrush(QColor("#44ff44")))
-                self.table.setItem(i, 6, d2_item)
-                
-                # 7: DFF3
-                d3_item = NumericTableWidgetItem(dff3)
-                d3_item.setText(f"{dff3:+.2f}")
-                d3_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if dff3 > 0: d3_item.setForeground(QBrush(QColor("#ff4444")))
-                elif dff3 < 0: d3_item.setForeground(QBrush(QColor("#44ff44")))
-                self.table.setItem(i, 7, d3_item)
-                
-                # 填入 extra_cols (8 ~ 8 + len(extra_cols) - 1)
-                extra_items = []
-                col_offset = 8
-                for e_idx, ec in enumerate(self.extra_cols):
-                    val_raw = None
-                    for k in (ec, ec.lower(), ec.upper()):
-                        if k in row:
-                            val_raw = row[k]
-                            break
-                    formatted_val = cct.format_col_value(ec, val_raw)
-                    e_item = NumericTableWidgetItem(str(formatted_val))
-                    e_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                    e_item.setForeground(QBrush(QColor("#E0E0E0")))
-                    self.table.setItem(i, col_offset + e_idx, e_item)
-                    extra_items.append(e_item)
-                
-                col_offset += len(self.extra_cols)
-                
-                # 末尾: 所属板块
-                sec_item = QTableWidgetItem(sector)
-                sec_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.table.setItem(i, col_offset, sec_item)
-                
-                if is_fav:
-                    all_row_items = [c_item, n_item, ch_item, p_item, r_item, d_item, d2_item, d3_item] + extra_items + [sec_item]
-                    for item in all_row_items:
-                        item.setBackground(QBrush(QColor("#1A2A1A")))
-                
+            rows = prepare_distribution_rows(frame, self.extra_cols, GlobalFavoriteManager().get_favorite_stocks())
+            self._distribution_payload = rows
+        from ats.performance import record
+        import time
+        started = time.perf_counter()
+        table, model = self.table, self._table_model
+        keyword = self.search_edit.text().strip().lower()
+        expr = self._get_active_query_expr() if self.filter_enabled else ""
+        hit_codes = self._get_strategy_hit_codes(expr) if expr and self.bucket_idx != 999 else None
+        anchor_row = table.rowAt(0)
+        anchor = model.order[anchor_row] if 0 <= anchor_row < model.rowCount() else None
+        selected = table.currentIndex()
+        current = model.order[selected.row()] if selected.isValid() else None
+        self._is_updating = True
+        try:
+            extra_cols = self._projected_extra_cols
+            if extra_cols is not None and self.extra_cols != extra_cols:
+                self.extra_cols = extra_cols
+                self.cols = get_distribution_table_headers(extra_cols)
+                model.set_headers(self.cols)
+            changed, cells = model.replace(rows, keyword, hit_codes)
+            if current in model.positions and table.currentIndex().row() != model.positions[current]:
+                table.setCurrentIndex(model.index(model.positions[current], selected.column()))
+            if anchor in model.positions and anchor_row != model.positions[anchor]:
+                table.scrollTo(model.index(model.positions[anchor], 0), QAbstractItemView.ScrollHint.PositionAtTop)
         finally:
-            self.table.setSortingEnabled(True)
             self._is_updating = False
-            keyword = self.search_edit.text().strip() if hasattr(self, "search_edit") else ""
-            filter_by_strategy = getattr(self, "filter_enabled", False) and bool(self._get_active_query_expr())
-            if keyword or filter_by_strategy:
-                self._apply_search_filter()
-            else:
-                total_rows = self.table.rowCount()
-                self._update_window_title_and_stats(total_rows, total_rows)
+        self._update_window_title_and_stats(model.rowCount(), len(rows))
+        record('gui.distribution.commit', (time.perf_counter() - started) * 1000, frame,
+               bucket=self.bucket_idx, rows=len(rows), changed_rows=changed, cells=cells)
+
+    def _stock_tooltip(self, code, name, price, ratio):
+        price, ratio = float(price), float(ratio)
+        b_prof = get_opening_bubble_engine().get_stock_profile(code)
+        p_tag = b_prof.get("pattern_tag", "")
+        p_desc = b_prof.get("pattern_desc", "")
+        traj_str = b_prof.get("trajectory_str", "-")
+        open_pct = b_prof.get("open_pct", 0.0)
+        alpha_score = b_prof.get("alpha_score", 50.0)
+
+        if open_pct > 0:
+            open_pct_color = "#ff4d4f"
+        elif open_pct < 0:
+            open_pct_color = "#44ff44"
+        else:
+            open_pct_color = "#cbd5e1"
+
+        tip_text = (
+            f"<div style='font-family: \"Microsoft YaHei\", \"Segoe UI\", sans-serif; font-size: 9pt; color: #f1f5f9; line-height: 1.45;'>"
+            f"<div style='font-size: 9.5pt; font-weight: bold; color: #00ffcc; margin-bottom: 3px;'>🎯 【{code} {name}】开盘起点与跃迁画像</div>"
+            f"<div style='border-top: 1px solid #3e3e4a; margin: 3px 0 5px 0;'></div>"
+            f"<div>🌅 <span style='color: #94a3b8;'>开盘涨幅:</span> <span style='color: {open_pct_color}; font-weight: bold;'>{open_pct:+.2f}%</span></div>"
+            f"<div>⚡ <span style='color: #94a3b8;'>梯级跃迁轨迹:</span> <span style='color: #38bdf8; font-weight: bold;'>{traj_str}</span></div>"
+            f"<div>💎 <span style='color: #94a3b8;'>形态特征:</span> <span style='color: #ffd700; font-weight: bold;'>{p_tag}</span> <span style='color: #cbd5e1;'>({p_desc})</span></div>"
+            f"<div>🔥 <span style='color: #94a3b8;'>差异化评分:</span> <span style='color: #fb923c; font-weight: bold;'>{alpha_score:.0f} 分</span></div>"
+            f"<div>📊 <span style='color: #94a3b8;'>实时量比:</span> <span style='color: #ffffff; font-weight: bold;'>{ratio:.2f}</span> | <span style='color: #94a3b8;'>现价:</span> <span style='color: #ffffff; font-weight: bold;'>{price:.2f} 元</span></div>"
+            f"</div>"
+        )
+
+        return tip_text
 
     def toggle_filter_state(self):
         """切换策略公式过滤状态并全局持久化"""
@@ -1268,8 +1103,8 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
     def _get_active_query_expr(self) -> str:
         """获取当前活跃的策略公式"""
         main_app = self._get_main_app()
-        if main_app and hasattr(main_app, 'query_expr') and main_app.query_expr:
-            return str(main_app.query_expr).strip()
+        if main_app is not None:
+            return str(getattr(main_app, 'query_expr', '') or '').strip()
         for w in QApplication.topLevelWidgets():
             if hasattr(w, 'query_expr') and w.query_expr:
                 return str(w.query_expr).strip()
@@ -1277,74 +1112,15 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
         return str(saved_q).strip() if saved_q else ""
 
     def _get_strategy_hit_codes(self, query_expr: str):
-        """获取匹配当前策略公式的股票代码集合 (Set[str])"""
-        if not query_expr:
-            return None
-        try:
-            from stock_logic_utils import query_engine
-            # 1. 优先使用主窗口已预计算的全量过滤代码集合 (0ms 极速命中匹配)
-            main_app = self._get_main_app()
-            if not main_app:
-                for w in QApplication.topLevelWidgets():
-                    if hasattr(w, 'filtered_codes_set') and hasattr(w, 'query_expr'):
-                        main_app = w
-                        break
-            if (main_app and getattr(main_app, '_filter_result_query', None) == query_expr
-                    and hasattr(main_app, 'filtered_codes_set')):
+        main_app = self._get_main_app()
+        if hasattr(main_app, 'filtered_codes_set'):
+            if getattr(main_app, '_filter_result_query', None) == query_expr:
                 return main_app.filtered_codes_set
-
-            # 2. 否则从当前数据底座动态切片执行 query_engine.execute
-            current_df = getattr(self, 'current_df', None)
-            if (current_df is None or current_df.empty) and main_app and hasattr(main_app, 'current_df'):
-                current_df = main_app.current_df
-
-            row_codes = []
-            for r in range(self.table.rowCount()):
-                c_item = self.table.item(r, 0)
-                if c_item:
-                    c_clean = "".join(ch for ch in c_item.text() if ch.isdigit()).zfill(6)
-                    if c_clean:
-                        row_codes.append(c_clean)
-
-            if current_df is not None and not current_df.empty and row_codes:
-                sub_df = None
-                if 'code' in current_df.columns:
-                    c_ser = current_df['code'].astype(str).str.strip().str.zfill(6)
-                    sub_df = current_df[c_ser.isin(row_codes)].copy()
-                else:
-                    idx_ser = current_df.index.astype(str).str.strip().str.zfill(6)
-                    sub_df = current_df[idx_ser.isin(row_codes)].copy()
-
-                if sub_df is not None and not sub_df.empty:
-                    res = query_engine.execute(sub_df, query_expr)
-                    if isinstance(res, pd.DataFrame) and not res.empty:
-                        if 'code' in res.columns:
-                            return set(res['code'].astype(str).str.strip().str.zfill(6))
-                        else:
-                            return set(res.index.astype(str).str.strip().str.zfill(6))
-                    return set()
-
-            # 3. 备用兜底: 从当前表格构建临时 DataFrame 评估
-            if row_codes:
-                table_rows = []
-                for r in range(self.table.rowCount()):
-                    c_it = self.table.item(r, 0)
-                    n_it = self.table.item(r, 1)
-                    p_it = self.table.item(r, 2)
-                    c_txt = "".join(ch for ch in c_it.text() if ch.isdigit()).zfill(6) if c_it else ""
-                    n_txt = n_it.text() if n_it else ""
-                    p_val = safe_float(p_it.text().replace('%', '')) if p_it else 0.0
-                    table_rows.append({'code': c_txt, 'name': n_txt, 'percent': p_val, 'pct': p_val})
-                df_tbl = pd.DataFrame(table_rows)
-                df_tbl.set_index('code', inplace=True, drop=False)
-                res = query_engine.execute(df_tbl, query_expr)
-                if isinstance(res, pd.DataFrame) and not res.empty:
-                    return set(res.index.astype(str).str.strip().str.zfill(6))
-                return set()
-            return None
-        except Exception as e:
-            logger.debug(f"DistributionDetailsDialog _get_strategy_hit_codes error: {e}")
-            return None
+            return set()
+        from ats.ui.market_tasks import distribution_formula_rows
+        matched = distribution_formula_rows(self.current_df, query_expr)
+        codes = matched['code'] if 'code' in matched.columns else matched.index
+        return set(codes.astype(str).str.strip().str.zfill(6))
 
     def _get_bucket_desc(self) -> str:
         """获取当前区间的自然语言描述"""
@@ -1368,7 +1144,14 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
     def _update_window_title_and_stats(self, visible_cnt: int, total_rows: int):
         """动态更新窗口标题与 Header 统计"""
         bucket_desc = self._get_bucket_desc()
-        query_expr = self._get_active_query_expr()
+        if self.bucket_idx == 999 and hasattr(self, '_formula_title'):
+            title = f"{self._formula_title} (共 {total_rows} 只)"
+            if self.windowTitle() != title:
+                self.setWindowTitle(title)
+            if self.header_label.text() != self._formula_title:
+                self.header_label.setText(self._formula_title)
+            return
+        query_expr = self._get_active_query_expr() if self.filter_enabled else ""
         is_strat = getattr(self, 'filter_enabled', False) and bool(query_expr)
         is_filtered = (visible_cnt != total_rows) or is_strat
 
@@ -1380,8 +1163,9 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
             title = f"📊 涨跌分布个股明细 | {bucket_desc} (共 {total_rows} 只)"
             header_txt = f"📊 涨跌分布 ({bucket_desc}) | 双击行切换/联动"
 
-        self.setWindowTitle(title)
-        if hasattr(self, 'header_label') and self.header_label:
+        if self.windowTitle() != title:
+            self.setWindowTitle(title)
+        if self.header_label.text() != header_txt:
             self.header_label.setText(header_txt)
 
     def on_global_filter_changed(self, query_expr: str):
@@ -1390,49 +1174,7 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
             self._apply_search_filter()
 
     def _apply_search_filter(self):
-        """根据搜索框文本与策略过滤条件毫秒级动态过滤表格行 (支持代码/名称/板块/开盘形态联合匹配)"""
-        keyword = self.search_edit.text().strip().lower() if hasattr(self, 'search_edit') else ""
-        query_expr = self._get_active_query_expr()
-        filter_by_strategy = getattr(self, 'filter_enabled', False) and bool(query_expr)
-
-        hit_codes = self._get_strategy_hit_codes(query_expr) if filter_by_strategy else None
-
-        total_rows = self.table.rowCount()
-        visible_cnt = 0
-        self.table.setSortingEnabled(False)
-        bubble_engine = get_opening_bubble_engine()
-        for r in range(total_rows):
-            c_item = self.table.item(r, 0)
-            n_item = self.table.item(r, 1)
-            sec_item = self.table.item(r, self.table.columnCount() - 1)
-
-            raw_code = c_item.text().strip() if c_item else ""
-            clean_code = "".join(ch for ch in raw_code if ch.isdigit()).zfill(6)
-            code = raw_code.lower()
-            name = n_item.text().strip().lower() if n_item else ""
-            sector = sec_item.text().strip().lower() if sec_item else ""
-
-            # 1. 策略公式过滤判定
-            if filter_by_strategy and hit_codes is not None:
-                if clean_code not in hit_codes:
-                    self.table.setRowHidden(r, True)
-                    continue
-
-            # 2. 搜索框文本判定
-            if not keyword:
-                self.table.setRowHidden(r, False)
-                visible_cnt += 1
-            else:
-                b_prof = bubble_engine.get_stock_profile(clean_code or code)
-                p_tag = str(b_prof.get("pattern_tag", "")).lower()
-                p_desc = str(b_prof.get("pattern_desc", "")).lower()
-                matched = (keyword in code) or (keyword in name) or (keyword in sector) or (keyword in p_tag) or (keyword in p_desc)
-                self.table.setRowHidden(r, not matched)
-                if matched:
-                    visible_cnt += 1
-
-        self.table.setSortingEnabled(True)
-        self._update_window_title_and_stats(visible_cnt, total_rows)
+        self._render_distribution()
 
 
 class DistributionBarChart(QWidget):
@@ -1611,14 +1353,20 @@ class DistributionBarChart(QWidget):
             except Exception:
                 pass
 
-        df_filtered = None
-        if hasattr(self, 'current_df') and self.current_df is not None and not self.current_df.empty:
-            df_filtered = self._filter_df_by_bucket(self.current_df, idx)
-        
-        # 如果是非冷启动，且没有有效数据，直接返回不创建
-        if not cold_start and (df_filtered is None or df_filtered.empty):
+        cached = getattr(self, '_bucket_details', {}).get(idx)
+        window = self.window()
+        request_projection = getattr(window, '_queue_distribution_projection', None)
+        frame = getattr(window, 'current_df', self.current_df)
+        if idx == 999 and getattr(self, '_bucket_query_expr', None) != getattr(window, 'query_expr', ''):
+            cached = None
+        if not cold_start and (frame is None or frame.empty):
             return
-            
+        if not cold_start and idx != 999 and getattr(self, "current_counts", None) is not None and not self.current_counts[idx]:
+            # The detail's outer bins also accept values beyond the chart's +/-999 bounds.
+            from ats.ui.market_tasks import distribution_detail_frames
+            if distribution_detail_frames(frame, {idx}, '')[idx].empty:
+                return
+
         # parent=None: allows dialog to go behind the main window (OS window manager
         # always keeps child windows in front of their parent on Windows).
         # We keep a strong Python reference in _active_dialogs to prevent GC deletion,
@@ -1660,40 +1408,13 @@ class DistributionBarChart(QWidget):
                 dialog.code_clicked.connect(main_app.link_stock)
             except Exception:
                 pass
-        if df_filtered is not None and not df_filtered.empty:
-            dialog.update_data(df_filtered)
-        else:
-            dialog.table.setRowCount(0)
-            if idx == 999:
-                dialog.header_label.setText("🔍 过滤数据查看 | ⏳ 正在等待数据或公式输入...")
-            else:
-                dialog._update_window_title_and_stats(0, 0)
-                dialog.header_label.setText("📊 涨跌分布个股明细 | ⏳ 正在等待数据同步...")
-        
         if idx == 999:
-            main_win = self.window()
-            combo_text = ""
-            if main_win and hasattr(main_win, 'query_combo'):
-                combo_text = main_win.query_combo.currentText().strip()
-            q_expr = main_win.query_expr if (main_win and hasattr(main_win, 'query_expr')) else ""
-            if not combo_text:
-                combo_text = q_expr
-                
-            match_count = len(df_filtered) if df_filtered is not None else 0
-            if "  |  " in combo_text:
-                parts = [p.strip() for p in combo_text.split("  |  ")]
-                notes_and_hits = parts[:-1]
-                formula = parts[-1]
-                short_formula = formula[:18] + "..." if len(formula) > 22 else formula
-                display_text = f"{' | '.join(notes_and_hits)} | {short_formula}"
-            else:
-                display_text = combo_text[:28] + "..." if len(combo_text) > 32 else combo_text
-                
-            title = f"🔍 过滤数据查看 | {display_text} (共 {match_count} 只)"
-            dialog.setWindowTitle(title)
-            if df_filtered is not None and not df_filtered.empty:
-                dialog.header_label.setText(f"🔍 过滤数据查看 | {display_text}")
-        
+            dialog._formula_title = self._formula_display_text()
+        if cached is not None:
+            dialog.update_data(*cached)
+        else:
+            dialog.header_label.setText("⏳ 正在等待数据同步...")
+
         # 如果有保存的磁吸和隐藏状态，在 show 前进行恢复
         if restore_state:
             try:
@@ -1751,6 +1472,13 @@ class DistributionBarChart(QWidget):
                 pass
         self._active_dialogs = active_dialogs
         self._active_dialogs.append(dialog)
+        if frame is not None and request_projection is not None:
+            request_projection(frame)
+        elif frame is not None and cached is None:
+            from ats.ui.market_tasks import distribution_detail_frames
+            detail = distribution_detail_frames(frame, {idx}, getattr(window, 'query_expr', ''))[idx]
+            dialog.update_data(detail)
+
 
     def _close_all_dialogs(self):
         """Close all open detail dialogs (called when main window is destroyed)."""
@@ -1779,121 +1507,57 @@ class DistributionBarChart(QWidget):
         except Exception as e:
             print(f"[DistributionBarChart] Restore details dialog error: {e}")
 
-    def _filter_df_by_bucket(self, df, idx):
-        if df is None or df.empty or 'percent' not in df.columns:
-            return None
-            
-        if idx == 999:
-            query_expr = ""
-            main_win = self.window()
-            if main_win and hasattr(main_win, 'query_expr'):
-                query_expr = main_win.query_expr
-            if not query_expr:
-                return pd.DataFrame()
-                
-            try:
-                from stock_logic_utils import query_engine
-                test_df = df.copy()
-                mapping = {
-                    '价格': 'close', '最新价': 'close', '现价': 'close', 
-                    '涨幅': 'pct', 
-                    '量': 'volume', '成交量': 'volume',
-                    '成交额': 'turnover',
-                    '最高': 'high', '最低': 'low', '开盘': 'open',
-                    '板块': 'category', '异动类型': 'category', 'hy': 'category'
-                }
-                for cn, en in mapping.items():
-                    if cn in test_df.columns and en not in test_df.columns:
-                        test_df[en] = test_df[cn]
-                if 'close' in test_df.columns:
-                    for col in ['open', 'high', 'low']:
-                        if col not in test_df.columns:
-                            test_df[col] = test_df['close']
-                            
-                res = query_engine.execute(test_df, query_expr)
-                if isinstance(res, pd.DataFrame):
-                    return df.loc[df.index.intersection(res.index)]
-                elif isinstance(res, (pd.Series, np.ndarray, list)):
-                    if len(res) == len(df):
-                        return df[res]
-                return pd.DataFrame()
-            except Exception as e:
-                print(f"[_filter_df_by_bucket] Error evaluating query_expr: {e}")
-                return pd.DataFrame()
-                
-        pcts = df['percent']
-        if idx == 0:
-            return df[pcts <= -8]
-        elif idx == 1:
-            return df[(pcts > -8) & (pcts <= -6)]
-        elif idx == 2:
-            return df[(pcts > -6) & (pcts <= -4)]
-        elif idx == 3:
-            return df[(pcts > -4) & (pcts <= -2)]
-        elif idx == 4:
-            return df[(pcts > -2) & (pcts <= 0)]
-        elif idx == 5:
-            return df[(pcts > 0) & (pcts <= 2)]
-        elif idx == 6:
-            return df[(pcts > 2) & (pcts <= 4)]
-        elif idx == 7:
-            return df[(pcts > 4) & (pcts <= 6)]
-        elif idx == 8:
-            return df[(pcts > 6) & (pcts <= 8)]
-        elif idx == 9:
-            return df[pcts > 8]
-        return None
-
-    def update_data(self, bucket_counts, stats_dict=None, df_all=None):
-        """
-        Expects a list of 10 values representing the counts for each bucket.
-        """
-        self.current_df = df_all
-        
-        # 1. 广播数据更新到所有当前活跃/已经打开的明细窗口！
+    def _distribution_subscription(self):
         from PyQt6.sip import isdeleted
-        for d in getattr(self, '_active_dialogs', []):
-            try:
-                if d and not isdeleted(d) and hasattr(d, 'bucket_idx'):
-                    df_filtered = self._filter_df_by_bucket(df_all, d.bucket_idx)
-                    if df_filtered is not None:
-                        d.update_data(df_filtered)
-                        if d.bucket_idx == 999:
-                            main_win = self.window()
-                            combo_text = ""
-                            if main_win and hasattr(main_win, 'query_combo'):
-                                combo_text = main_win.query_combo.currentText().strip()
-                            q_expr = main_win.query_expr if (main_win and hasattr(main_win, 'query_expr')) else ""
-                            if not combo_text:
-                                combo_text = q_expr
-                                
-                            match_count = len(df_filtered)
-                            if "  |  " in combo_text:
-                                parts = [p.strip() for p in combo_text.split("  |  ")]
-                                notes_and_hits = parts[:-1]
-                                formula = parts[-1]
-                                short_formula = formula[:18] + "..." if len(formula) > 22 else formula
-                                display_text = f"{' | '.join(notes_and_hits)} | {short_formula}"
-                            else:
-                                display_text = combo_text[:28] + "..." if len(combo_text) > 32 else combo_text
-                                
-                            title = f"🔍 过滤数据查看 | {display_text} (共 {match_count} 只)"
-                            d.setWindowTitle(title)
-                            d.header_label.setText(f"🔍 过滤数据查看 | {display_text}")
-            except Exception as e:
-                print(f"[DistributionBarChart] Broadcast update error: {e}")
-                
+        self._active_dialogs = [d for d in self._active_dialogs if not isdeleted(d)]
+        return {d.bucket_idx for d in self._active_dialogs}
+
+    def _formula_display_text(self):
+        window = self.window()
+        combo = getattr(window, 'query_combo', None)
+        text = (combo.currentText().strip() if combo else "") or getattr(window, 'query_expr', "")
+        parts = [part.strip() for part in text.split("  |  ")]
+        if len(parts) > 1 and len(parts[-1]) > 22:
+            parts[-1] = parts[-1][:18] + "..."
+        if len(parts) == 1 and len(text) > 32:
+            parts[-1] = text[:28] + "..."
+        return f"🔍 过滤数据查看 | {' | '.join(parts)}"
+
+    def update_data(self, bucket_counts, stats_dict=None, df_all=None, details=None, query_expr=None):
+        """Apply one distribution projection to the chart and its detail windows."""
+        if df_all is not None:
+            self.current_df = df_all
+        self._distribution_subscription()
+        if details is not None:
+            self._bucket_details = details
+            self._bucket_query_expr = query_expr
+            for dialog in self._active_dialogs:
+                idx = dialog.bucket_idx
+                if idx not in details:
+                    continue
+                if idx == 999:
+                    if query_expr != getattr(self.window(), 'query_expr', ''):
+                        continue
+                    dialog._formula_title = self._formula_display_text()
+                dialog.update_data(*details[idx])
+
         self._details_restored = True
             
         # 🚀 [PERF-P0] 脏检查 (Dirty Check)：数据未变时直接短路，杜绝无意义渲染与广播
         if len(bucket_counts) != 10:
             return
         new_counts = list(bucket_counts)
-        if getattr(self, "current_counts", None) == new_counts and not getattr(self, "_force_redraw", False):
-            return
+        needs_bar_update = (getattr(self, "current_counts", None) != new_counts
+                            or getattr(self, "_force_redraw", False))
         self.current_counts = new_counts
         self._force_redraw = False
 
+        if needs_bar_update:
+            self._update_bars(new_counts)
+        if stats_dict:
+            self._update_distribution_summary(stats_dict)
+
+    def _update_bars(self, bucket_counts):
         x = np.arange(10)
         y = np.array(bucket_counts)
         colors = ['#33cc5a' if val < 5 else '#ff4444' for val in x]
@@ -1912,24 +1576,23 @@ class DistributionBarChart(QWidget):
         max_c = max(bucket_counts) if bucket_counts else 10
         self.plot_widget.setYRange(0, max_c * 1.1)
 
-        # 刷新统计与温度
-        if stats_dict:
-            temp = stats_dict.get("temp", 0.0)
-            up = stats_dict.get("up", 0)
-            down = stats_dict.get("down", 0)
-            flat = stats_dict.get("flat", 0)
-            avg = stats_dict.get("avg", 0.0)
-            cycle_tag = ""
-            try:
-                from ats.ultra_short_anomaly_engine import UltraShortAnomalyEngine
-                eng = UltraShortAnomalyEngine.get_instance()
-                if eng.temp_tracker.total_count > 0:
-                    cycle_tag = f" ({eng.temp_tracker.get_trend_arrow_text()})"
-            except Exception:
-                pass
-            self.stats_label.setText(
-                f"🔥 市场温度: {temp:.1f}℃{cycle_tag} | 🔺 上涨: {up} 家 | 🔻 下跌: {down} 家 | 平盘: {flat} 家 | 均幅: {avg:+.2f}%"
-            )
+    def _update_distribution_summary(self, stats_dict):
+        temp = stats_dict.get("temp", 0.0)
+        up = stats_dict.get("up", 0)
+        down = stats_dict.get("down", 0)
+        flat = stats_dict.get("flat", 0)
+        avg = stats_dict.get("avg", 0.0)
+        cycle_tag = ""
+        try:
+            from ats.ultra_short_anomaly_engine import UltraShortAnomalyEngine
+            eng = UltraShortAnomalyEngine.get_instance()
+            if eng.temp_tracker.total_count > 0:
+                cycle_tag = f" ({eng.temp_tracker.get_trend_arrow_text()})"
+        except Exception:
+            pass
+        text = f"🔥 市场温度: {temp:.1f}℃{cycle_tag} | 🔺 上涨: {up} 家 | 🔻 下跌: {down} 家 | 平盘: {flat} 家 | 均幅: {avg:+.2f}%"
+        if self.stats_label.text() != text:
+            self.stats_label.setText(text)
 
 
 class EquityCurveChart(QWidget):

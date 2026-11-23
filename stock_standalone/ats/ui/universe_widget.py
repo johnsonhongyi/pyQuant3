@@ -8,6 +8,7 @@ from safe_copy import safe_deepcopy
 from typing import Optional, List, Dict, Any, Tuple
 
 import threading
+import re
 
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QTreeWidget, QTreeWidgetItem, QHBoxLayout, QPushButton, QLabel, QLineEdit, QSizePolicy
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QSize, QPoint
@@ -19,6 +20,19 @@ from logger_utils import LoggerFactory
 logger = LoggerFactory.getLogger(__name__)
 
 class UniverseTreeItem(QTreeWidgetItem):
+    def set_quote_sort_values(self, code, name, price, pct, strategy, description, favorite):
+        def number(text, pattern=r'[-+]?\d*\.?\d+'):
+            match = re.search(pattern, text)
+            return float(match.group(1) if match.lastindex else match.group()) if match else None
+
+        digits = ''.join(ch for ch in code if ch.isdigit())
+        self._pool_sort_text = (code, f"⭐ {name}" if favorite else name, price, pct, description, strategy)
+        self._pool_sort_numbers = (int(digits) if digits else None, None, number(price), number(pct),
+                                   None, number(strategy, r'\((\d+)%\)'))
+        if self._pool_sort_numbers[5] is None:
+            self._pool_sort_numbers = (*self._pool_sort_numbers[:5], number(strategy))
+        self._pool_favorite = favorite
+
     def __lt__(self, other):
         tree = self.treeWidget()
         if not tree:
@@ -26,6 +40,19 @@ class UniverseTreeItem(QTreeWidgetItem):
             
         column = tree.sortColumn()
         
+        left = getattr(self, '_pool_sort_text', None)
+        right = getattr(other, '_pool_sort_text', None)
+        if left is not None and right is not None:
+            desc = tree.header().sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+            if self._pool_favorite != other._pool_favorite:
+                return self._pool_favorite < other._pool_favorite if desc else self._pool_favorite > other._pool_favorite
+            a, b = self._pool_sort_numbers[column], other._pool_sort_numbers[column]
+            if column in (2, 3, 5) and (a is None) != (b is None):
+                return (a is None) if desc else (b is None)
+            if a is not None and b is not None and a != b:
+                return a < b
+            return left[column] < right[column]
+
         # Determine if either is a root node
         is_self_root = self.parent() is None
         is_other_root = other.parent() is None
@@ -674,10 +701,11 @@ class UniverseTreeWidget(QWidget):
     def _update_stock_item(self, item, code, name, price, pct, strategy, desc, is_fav):
         """原地更新单个股票项，实施 Dirty Check，消除无效的 setText / 属性重设与闪烁"""
         signature = (code, name, price, pct, strategy, desc, is_fav)
-        if getattr(item, '_ats_render_signature', None) == signature:
+        previous = getattr(item, '_ats_render_signature', None)
+        if previous == signature:
             return
-        disp_name = f"⭐ {name}" if is_fav else name
-        col_texts = [code, disp_name, str(price), str(pct), str(desc), str(strategy)]
+        item.set_quote_sort_values(str(code), str(name), str(price), str(pct), str(strategy), str(desc), is_fav)
+        col_texts = item._pool_sort_text
         for col, txt in enumerate(col_texts):
             if item.text(col) != txt:
                 item.setText(col, txt)
@@ -687,42 +715,43 @@ class UniverseTreeWidget(QWidget):
         if item.data(1, Qt.ItemDataRole.UserRole) != name:
             item.setData(1, Qt.ItemDataRole.UserRole, name)
 
-        if is_fav:
-            bg_fav = QColor("#1A2A1A")
-            for col in range(6):
-                item.setBackground(col, bg_fav)
-            item.setForeground(0, QColor("#00FF88"))
-            item.setForeground(1, QColor("#00FF88"))
-            item.setForeground(2, QColor("#e2e2e5"))
-            item.setForeground(4, QColor("#e2e2e5"))
-            item.setForeground(5, QColor("#e2e2e5"))
-        else:
-            trans_brush = QColor(0, 0, 0, 0)
-            def_fg = QColor("#e2e2e5")
-            for col in range(6):
-                item.setBackground(col, trans_brush)
-                if col not in (3, 5):
-                    item.setForeground(col, def_fg)
+        if previous is None or previous[-1] != is_fav:
+            if is_fav:
+                bg_fav = QColor("#1A2A1A")
+                for col in range(6):
+                    item.setBackground(col, bg_fav)
+                item.setForeground(0, QColor("#00FF88"))
+                item.setForeground(1, QColor("#00FF88"))
+                item.setForeground(2, QColor("#e2e2e5"))
+                item.setForeground(4, QColor("#e2e2e5"))
+                item.setForeground(5, QColor("#e2e2e5"))
+            else:
+                trans_brush = QColor(0, 0, 0, 0)
+                def_fg = QColor("#e2e2e5")
+                for col in range(6):
+                    item.setBackground(col, trans_brush)
+                    if col not in (3, 5):
+                        item.setForeground(col, def_fg)
 
         # 时段标签颜色高亮 (Strategy column) — 早期信号用更醒目的颜色
-        strategy_str = str(strategy)
-        if '🔔' in strategy_str or '竞价' in strategy_str:
-            item.setForeground(5, QColor("#FF4444"))  # 竞价信号: 亮红
-            item.setFont(5, QFont("Microsoft YaHei", -1, QFont.Weight.Bold))
-        elif '🥇' in strategy_str or '黄金' in strategy_str:
-            item.setForeground(5, QColor("#FFD700"))  # 黄金早盘: 金色
-            item.setFont(5, QFont("Microsoft YaHei", -1, QFont.Weight.Bold))
-        elif '🥈' in strategy_str:
-            item.setForeground(5, QColor("#C0C0C0"))  # 盘中跟进: 银色
-        elif not is_fav:
-            item.setForeground(5, QColor("#888888"))  # 午后/其他: 灰色
+        if previous is None or previous[4] != strategy or previous[-1] != is_fav:
+            strategy_str = str(strategy)
+            if '🔔' in strategy_str or '竞价' in strategy_str:
+                item.setForeground(5, QColor("#FF4444"))  # 竞价信号: 亮红
+                item.setFont(5, QFont("Microsoft YaHei", -1, QFont.Weight.Bold))
+            elif '🥇' in strategy_str or '黄金' in strategy_str:
+                item.setForeground(5, QColor("#FFD700"))  # 黄金早盘: 金色
+                item.setFont(5, QFont("Microsoft YaHei", -1, QFont.Weight.Bold))
+            elif '🥈' in strategy_str:
+                item.setForeground(5, QColor("#C0C0C0"))  # 盘中跟进: 银色
+            elif not is_fav:
+                item.setForeground(5, QColor("#888888"))  # 午后/其他: 灰色
 
         # Respect A-share red/green convention for percentage column
         pct_str = str(pct)
-        if pct_str.startswith("+") or pct_str.startswith("0") or pct_str.startswith(" "):
-            item.setForeground(3, QColor(COLOR_UP))
-        else:
-            item.setForeground(3, QColor(COLOR_DOWN))
+        if previous is None or previous[3] != pct:
+            positive = pct_str.startswith(("+", "0", " "))
+            item.setForeground(3, QColor(COLOR_UP if positive else COLOR_DOWN))
 
         item._ats_render_signature = signature
 
@@ -763,6 +792,7 @@ class UniverseTreeWidget(QWidget):
     def update_pools(self, radar_list, watch_list, trade_list):
         self._is_mock_active = False
 
+        signals_blocked = self.tree.blockSignals(True)
         try:
             # 记录滚动条原位与当前选中的股票代码
             vbar = self.tree.verticalScrollBar()
@@ -774,10 +804,9 @@ class UniverseTreeWidget(QWidget):
 
             # 🛡️ [排序状态记忆]
             sort_col = self.tree.sortColumn()
-            sort_order = self.tree.header().sortIndicatorOrder() if self.tree.header() else Qt.SortOrder.DescendingOrder
             if sort_col < 0:
-                sort_col = 3  # 默认按涨跌幅列排序
-                sort_order = Qt.SortOrder.DescendingOrder
+                sort_col = 3
+                self.tree.header().setSortIndicator(sort_col, Qt.SortOrder.DescendingOrder)
 
             try:
                 from global_favorites import GlobalFavoriteManager
@@ -790,12 +819,18 @@ class UniverseTreeWidget(QWidget):
                     and getattr(self, 'radar_root', None) is not None
                     and self.radar_root.treeWidget() is self.tree):
                 return
+            previous = getattr(self, '_last_pool_render_input', None)
             field = (0, 1, 2, 3, 5, 4)[sort_col] if 0 <= sort_col < 6 else 0
-            sort_signature = (sort_col, sort_order, tuple(tuple(sorted(
-                (str(row[0]), str(row[field])) for row in pool))
-                for pool in (radar_list, watch_list, trade_list)),
-                frozenset(fav_stocks) if sort_col == 1 else None)
-            needs_sort = getattr(self, '_last_pool_sort_signature', None) != sort_signature
+            needs_sort = (
+                previous is None or previous[-1] != render_input[-1]
+                or any(len(old) != len(new) for old, new in zip(previous[:3], render_input[:3]))
+            )
+            if not needs_sort:
+                # Qt moves individual changed sort keys while sorting is enabled.
+                edits = sum(1 for old, new in zip(previous[:3], render_input[:3])
+                            for before, after in zip(old, new)
+                            if before[0] != after[0] or before[field] != after[field])
+                needs_sort = edits > 8
             if needs_sort:
                 self.tree.setSortingEnabled(False)
 
@@ -838,8 +873,6 @@ class UniverseTreeWidget(QWidget):
             # 🛡️ [排序状态恢复]
             if needs_sort:
                 self.tree.setSortingEnabled(True)
-                if sort_col >= 0:
-                    self.tree.sortByColumn(sort_col, sort_order)
 
             # 恢复选中的标的节点
             if selected_code and selected_code != "root":
@@ -853,9 +886,10 @@ class UniverseTreeWidget(QWidget):
             if vbar and vbar.value() != scroll_pos:
                 vbar.setValue(scroll_pos)
             self._last_pool_render_input = render_input
-            self._last_pool_sort_signature = sort_signature
         finally:
-            pass
+            if not self.tree.isSortingEnabled():
+                self.tree.setSortingEnabled(True)
+            self.tree.blockSignals(signals_blocked)
 
     def _on_item_clicked(self, item, column):
         code = item.data(0, Qt.ItemDataRole.UserRole)
@@ -1437,38 +1471,9 @@ class UniverseTreeWidget(QWidget):
             print(f"[Universe] Clipboard copy failed: {e}")
 
     def refresh_favorites_display(self):
-        """[0ms 轻量刷新] 原位刷新树节点重点关注 ⭐ 标识与背景样式，绝不摧毁重建节点"""
-        try:
-            from global_favorites import GlobalFavoriteManager
-            fav_stocks = GlobalFavoriteManager().get_favorite_stocks()
-        except Exception:
-            fav_stocks = set()
-
-        for i in range(self.tree.topLevelItemCount()):
-            root = self.tree.topLevelItem(i)
-            for j in range(root.childCount()):
-                item = root.child(j)
-                code = item.data(0, Qt.ItemDataRole.UserRole)
-                if not code or code == "root":
-                    continue
-                code_str = str(code).strip()
-                name = item.data(1, Qt.ItemDataRole.UserRole) or item.text(1)
-                is_fav = code_str in fav_stocks
-                clean_name = str(name).replace("⭐ ", "").replace("⭐", "").replace("★ ", "").replace("★", "").strip()
-                new_name_text = f"⭐ {clean_name}" if is_fav else clean_name
-                if item.text(1) != new_name_text:
-                    item.setText(1, new_name_text)
-
-                if is_fav:
-                    for col in range(6):
-                        item.setBackground(col, QColor("#1A2A1A"))
-                    item.setForeground(0, QColor("#00FF88"))
-                    item.setForeground(1, QColor("#00FF88"))
-                else:
-                    for col in range(6):
-                        item.setData(col, Qt.ItemDataRole.BackgroundRole, None)
-                    item.setForeground(0, QColor("#e2e2e5"))
-                    item.setForeground(1, QColor("#e2e2e5"))
+        previous = getattr(self, '_last_pool_render_input', None)
+        if previous is not None and not self._is_mock_active:
+            self.update_pools(*previous[:3])
 
     def _on_launch_ipo_detector_clicked(self):
         """【次新超短】优先置顶已有检测工具窗口，无窗口时才拉起独立进程"""
