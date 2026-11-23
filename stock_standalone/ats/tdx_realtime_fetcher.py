@@ -319,11 +319,11 @@ def get_market_code(stock_code: str) -> int:
 
 def is_fund_or_etf(stock_code: str) -> bool:
     """
-    判断标的是否属于基金/ETF (51, 56, 58, 15, 16, 50 等开头)
+    判断标的是否属于基金/ETF。
     """
     c = str(stock_code).strip().lower()
     digits = "".join(ch for ch in c if ch.isdigit()).zfill(6)
-    return digits.startswith(("51", "56", "58", "15", "16", "50"))
+    return digits.startswith(("50", "51", "52", "56", "58", "15", "16", "18"))
 
 
 def is_index_code(stock_code: str, name: str = "") -> bool:
@@ -3600,12 +3600,12 @@ class TDXRealtimeFetcher:
             }
 
     def get_security_quotes_safe(self, codes: List[str], force: bool = False, *,
-                                 refresh: bool = False) -> List[Dict[str, Any]]:
+                                 refresh: bool = False, market_codes: bool = False) -> List[Dict[str, Any]]:
         from ats.performance import measure
-        key = (tuple(codes), bool(force), bool(refresh))
+        key = (tuple(codes), bool(force), bool(refresh), bool(market_codes))
         def fetch():
             with measure('network.tdx_quotes', codes=len(codes)):
-                return self._get_security_quotes_safe(codes, force, refresh=refresh)
+                return self._get_security_quotes_safe(codes, force, refresh=refresh, market_codes=market_codes)
         try:
             return self._quote_flight.run(key, fetch)
         except (RuntimeError, TimeoutError) as exc:
@@ -3613,21 +3613,37 @@ class TDXRealtimeFetcher:
             return []
 
     def _get_security_quotes_safe(self, codes: List[str], force: bool = False, *,
-                                  refresh: bool = False) -> List[Dict[str, Any]]:
+                                  refresh: bool = False, market_codes: bool = False) -> List[Dict[str, Any]]:
         """
         安全批量获取股票最新五档盘口行情（支持 force=True 强制透传全量穿透）
         :param codes: 股票代码列表，例如 ['688826', '600519']
         :param force: 是否强制无视定盘与静默冷却，全量向服务器发起拉取
         :param refresh: 重取本批报价，保留共享连接限流与其他标的缓存
+        :param market_codes: 使用七位板块代码，按市场请求并隔离同代码标的的缓存
         :return: 盘口字典列表
         """
-        if not codes:
+        if market_codes:
+            codes = [code for code in codes if len(code) == 7 and code[0] in '012' and code.isascii() and code.isdigit()]
+        elif codes:
+            codes = cct.filter_delisted_stocks(codes)
+        if not len(codes):
             return []
 
-        # ⚡ 拦截并过滤退市股票
-        codes = cct.filter_delisted_stocks(codes)
-        if not codes:
-            return []
+        def timed_quotes(rows, received, targets):
+            result = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                raw_code = str(row.get('code', '')).strip()
+                if market_codes:
+                    code = f'{row.get("market", "")}{raw_code}'
+                    if code not in targets:
+                        continue
+                values = normalize_quote_unit(dict(row))
+                if market_codes:
+                    values['code'] = code
+                result.append(SourceTimedQuote(values, _quote_source_ts(row, received), received))
+            return result
 
         deadline = time.monotonic() + 30.0
         now_t = time.time()
@@ -3695,7 +3711,10 @@ class TDXRealtimeFetcher:
                         break
 
                 chunk = active_codes[i:i + chunk_size]
-                req_params = [(get_market_code(c_c), c_c) for c_c in chunk]
+                request_keys = ({(int(code[0]), code[1:]): code for code in chunk} if market_codes else
+                                {(get_market_code(code), code): code for code in chunk})
+                req_params = list(request_keys)
+                targets = set(chunk)
                 codes_str = ",".join(c for _, c in req_params)
                 t_start = time.time()
                 try:
@@ -3704,13 +3723,11 @@ class TDXRealtimeFetcher:
                     cost_ms = (time.time() - t_start) * 1000.0
                     host_info = f"{self.current_host[0]}" if self.current_host else "TDX"
                     if quotes:
-                        quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)), _quote_source_ts(q, quote_received_ts),
-                            quote_received_ts) for q in quotes if isinstance(q, dict)]
+                        quotes = timed_quotes(quotes, quote_received_ts, targets)
                         self._consecutive_empty_batches = 0
                         self._record_request_feedback(cost_ms, is_error=False)
                         returned_codes = set()
                         for q in quotes:
-                            q = normalize_quote_unit(q)
                             c_clean = str(q.get("code", "")).strip().zfill(6)
                             if not c_clean:
                                 continue
@@ -3730,23 +3747,21 @@ class TDXRealtimeFetcher:
                                         self._off_hours_settled_codes.add(c_clean)
 
                                 # 🎯 集合竞价早盘意图拟合与不可撤单突击加速分析 (09:15 ~ 09:25)
-                                b_res = self.record_and_evaluate_bidding_surge(q)
-                                q.update(b_res)
+                                if not market_codes:
+                                    q.update(self.record_and_evaluate_bidding_surge(q))
                         all_fetched_quotes.extend(quotes)
 
                         # 处理该批次中个别未返回行情的标的（单次小批量补拉，严禁 40 票逐只串行 TCP 循环导致 3.5s 超时）
-                        missing_in_chunk = [c_c for _, c_c in req_params if c_c not in returned_codes]
+                        missing_in_chunk = [target for target in req_params if request_keys[target] not in returned_codes]
                         recovered_codes = set()
                         if missing_in_chunk and time.monotonic() < deadline:
-                            retry_batch = [(get_market_code(c_m), c_m) for c_m in missing_in_chunk[:12]]
+                            retry_batch = missing_in_chunk[:12]
                             try:
                                 retry_quotes = self.api.get_security_quotes(retry_batch) or []
                                 retry_received_ts = time.time()
-                                retry_quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)),
-                                    _quote_source_ts(q, retry_received_ts), retry_received_ts)
-                                    for q in retry_quotes if isinstance(q, dict)]
+                                retry_quotes = timed_quotes(retry_quotes, retry_received_ts,
+                                                            {request_keys[target] for target in retry_batch})
                                 for retry_quote in retry_quotes:
-                                    retry_quote = normalize_quote_unit(retry_quote)
                                     retry_code = str(retry_quote.get("code", "")).strip().zfill(6)
                                     if not retry_code:
                                         continue
@@ -3761,13 +3776,15 @@ class TDXRealtimeFetcher:
                                         self._off_hours_success_counts[retry_code] += 1
                                         if self._off_hours_success_counts[retry_code] >= 3:
                                             self._off_hours_settled_codes.add(retry_code)
-                                    retry_quote.update(self.record_and_evaluate_bidding_surge(retry_quote))
+                                    if not market_codes:
+                                        retry_quote.update(self.record_and_evaluate_bidding_surge(retry_quote))
                                     all_fetched_quotes.append(retry_quote)
                                     recovered_codes.add(retry_code)
                             except Exception as retry_error:
                                 logger.debug("TDX 小批量补拉失败 count=%d: %s", len(retry_batch), retry_error)
 
-                        for c_m in missing_in_chunk:
+                        for target in missing_in_chunk:
+                            c_m = request_keys[target]
                             if c_m in recovered_codes:
                                 continue
                             self._no_quote_counts[c_m] = self._no_quote_counts.get(c_m, 0) + 1
@@ -3785,7 +3802,7 @@ class TDXRealtimeFetcher:
                             # 3. 绝对禁止将正常标的误标记为未上市/僵尸代码
                             self._consecutive_empty_batches = 0
                             if not refresh:
-                                for _, c_item in req_params:
+                                for c_item in chunk:
                                     if c_item in self._off_hours_cached_quotes:
                                         all_fetched_quotes.append(self._off_hours_cached_quotes[c_item])
                         else:
@@ -3806,19 +3823,16 @@ class TDXRealtimeFetcher:
                                         retry_quotes = self.api.get_security_quotes(req_params)
                                         if retry_quotes:
                                             retry_received_ts = time.time()
-                                            retry_quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)),
-                                                _quote_source_ts(q, retry_received_ts), retry_received_ts)
-                                                for q in retry_quotes if isinstance(q, dict)]
+                                            retry_quotes = timed_quotes(retry_quotes, retry_received_ts, targets)
                                             self._consecutive_empty_batches = 0
                                             for rq in retry_quotes:
-                                                rq = normalize_quote_unit(rq)
                                                 rq_c = str(rq.get("code", "")).strip().zfill(6)
                                                 if rq_c:
                                                     self._off_hours_cached_quotes[rq_c] = rq
                                                     self._no_quote_counts[rq_c] = 0
                                                     self._unlisted_or_dormant_codes.discard(rq_c)
-                                                    b_res = self.record_and_evaluate_bidding_surge(rq)
-                                                    rq.update(b_res)
+                                                    if not market_codes:
+                                                        rq.update(self.record_and_evaluate_bidding_surge(rq))
                                             all_fetched_quotes.extend(retry_quotes)
                                             self.add_log(f"⚡ [TDX故障自愈] 新主站重试成功，已获取 {len(retry_quotes)} 只标的行情", level="INFO")
                                             continue
@@ -3839,6 +3853,8 @@ class TDXRealtimeFetcher:
                             # 🚀 [PERF-FIX] 递归二分拆包隔离：精准识别并剔除导致失败的单个异常/未上市代码，确保同批正常标的 100% 成功拉取！
                             queue = collections.deque([req_params])
                             while queue:
+                                if time.monotonic() >= deadline:
+                                    break
                                 cur_b = queue.popleft()
                                 if not cur_b:
                                     continue
@@ -3846,24 +3862,22 @@ class TDXRealtimeFetcher:
                                     cur_q = self.api.get_security_quotes(cur_b)
                                     if cur_q and len(cur_q) > 0:
                                         batch_received_ts = time.time()
-                                        cur_q = [SourceTimedQuote(dict(normalize_quote_unit(q)),
-                                            _quote_source_ts(q, batch_received_ts), batch_received_ts)
-                                            for q in cur_q if isinstance(q, dict)]
+                                        cur_q = timed_quotes(cur_q, batch_received_ts,
+                                                             {request_keys[target] for target in cur_b})
                                         for sq in cur_q:
-                                            sq = normalize_quote_unit(sq)
                                             sq_code = str(sq.get("code", "")).strip().zfill(6)
                                             if sq_code:
                                                 self._off_hours_cached_quotes[sq_code] = sq
                                                 self._no_quote_counts[sq_code] = 0
                                                 self._unlisted_or_dormant_codes.discard(sq_code)
-                                                b_res = self.record_and_evaluate_bidding_surge(sq)
-                                                sq.update(b_res)
+                                                if not market_codes:
+                                                    sq.update(self.record_and_evaluate_bidding_surge(sq))
                                         all_fetched_quotes.extend(cur_q)
                                     else:
                                         # 当前批次失败
                                         if len(cur_b) == 1:
                                             # 精准定位到单只未上市或无盘口异常代码，单独记录并隔离冷却
-                                            bad_mkt, bad_c = cur_b[0]
+                                            bad_c = request_keys[cur_b[0]]
                                             self._no_quote_counts[bad_c] = self._no_quote_counts.get(bad_c, 0) + 1
                                             self._no_quote_last_attempt[bad_c] = now_t
                                             self._unlisted_or_dormant_codes.add(bad_c)
@@ -3873,7 +3887,7 @@ class TDXRealtimeFetcher:
                                             queue.append(cur_b[mid:])
                                 except Exception:
                                     if len(cur_b) == 1:
-                                        bad_mkt, bad_c = cur_b[0]
+                                        bad_c = request_keys[cur_b[0]]
                                         self._no_quote_counts[bad_c] = self._no_quote_counts.get(bad_c, 0) + 1
                                         self._no_quote_last_attempt[bad_c] = now_t
                                         self._unlisted_or_dormant_codes.add(bad_c)
@@ -3889,6 +3903,47 @@ class TDXRealtimeFetcher:
                 self._conn_lock.release()
 
         return cached_results + all_fetched_quotes
+
+    def get_market_security_names(self, codes: List[str]) -> Dict[str, str]:
+        """增量缓存 TDX 名录，使用现有连接，限制每轮扫描的页数。"""
+        if not codes or not self._is_connected or not self._conn_lock.acquire(timeout=0.05):
+            return {}
+        try:
+            if not self._is_connected or self.api is None:
+                return {}
+            if not hasattr(self, '_security_directory_names'):
+                self._security_directory_names = {}
+                self._security_directory_cursors = {}
+            names = self._security_directory_names
+            cursors = self._security_directory_cursors
+            missing = set(codes).difference(names)
+            deadline = time.monotonic() + 1.0
+            for market in sorted({code[0] for code in missing}):
+                cursor = tuple(self.current_host or ()), market
+                offset, retry_at = cursors.get(cursor, (0, 0.0))
+                pending = {code for code in missing if code[0] == market}
+                for _ in range(3):
+                    tick = time.monotonic()
+                    if not pending or tick >= deadline or tick < retry_at:
+                        break
+                    try:
+                        rows = self.api.get_security_list(int(market), offset)
+                    except Exception:
+                        logger.debug('TDX 证券名录暂不可用，market=%s offset=%d', market, offset, exc_info=True)
+                        rows = None
+                    if not rows:
+                        cursors[cursor] = (offset if rows is None else 0, tick + (60 if rows is None else 300))
+                        break
+                    for row in rows:
+                        code, name = str(row.get('code', '')).strip(), str(row.get('name') or '').strip()
+                        if name and len(code) == 6 and code.isascii() and code.isdigit():
+                            names[market + code] = name
+                    pending.difference_update(names)
+                    offset += len(rows)
+                    cursors[cursor] = offset, 0.0
+            return {code: names[code] for code in codes if code in names}
+        finally:
+            self._conn_lock.release()
 
     def clear_stock_cache(self, code: str):
         """

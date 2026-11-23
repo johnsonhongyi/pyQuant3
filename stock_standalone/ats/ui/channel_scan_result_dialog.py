@@ -605,26 +605,9 @@ class ChannelReversalScanResultDialog(QWidget):
         返回: [(blk_code, display_text), ...]，例如 [('066', '[066] 形态066'), ...]
         """
         blk_dir = self._get_tdx_blocknew_dir()
-        cfg_map: Dict[str, str] = {}
-        if blk_dir and os.path.exists(blk_dir):
-            cfg_path = os.path.join(blk_dir, "blocknew.cfg")
-            if os.path.exists(cfg_path):
-                try:
-                    with open(cfg_path, "rb") as f:
-                        buf = f.read()
-                    rec_len = 120
-                    for i in range(0, len(buf), rec_len):
-                        chunk = buf[i:i + rec_len]
-                        if len(chunk) < rec_len:
-                            break
-                        raw_name = chunk[:50].split(b"\x00")[0]
-                        raw_code = chunk[50:100].split(b"\x00")[0]
-                        name = raw_name.decode("gbk", errors="ignore").strip()
-                        code = raw_code.decode("gbk", errors="ignore").strip()
-                        if code:
-                            cfg_map[code] = name or code
-                except Exception:
-                    pass
+        from JohnsonUtil import commonTips as cct
+
+        cfg_map = cct.read_tdx_block_names(blk_dir) if blk_dir else {}
 
         blocks: List[Tuple[str, str]] = []
         seen_codes = set()

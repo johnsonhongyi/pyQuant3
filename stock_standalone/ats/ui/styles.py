@@ -1733,16 +1733,24 @@ def dispatch_ats_external_linkage(
     config_path=None,
     link_manager_getter=None,
     vis_sender=None,
+    *,
+    tdx_block_code=False,
 ):
     """按 ATS 全局 TDX/THS/VIS 联动开关向外部终端派发个股切换指令。"""
-    clean_c = "".join(c for c in str(code) if c.isdigit()).zfill(6)
-    if not clean_c or len(clean_c) != 6 or clean_c == "000000":
+    if tdx_block_code:
+        clean_c = str(code).strip()
+        valid = (len(clean_c) == 7 and clean_c[0] in '012' and clean_c.isascii()
+                 and clean_c.isdigit() and clean_c[1:] != '000000')
+    else:
+        clean_c = "".join(c for c in str(code) if c.isdigit()).zfill(6)
+        valid = len(clean_c) == 6 and clean_c != "000000"
+    if not valid:
         return {"tdx": False, "ths": False, "vis": False}
 
     opts = get_ats_linkage_options(widget=widget, config_path=config_path)
     is_tdx = bool(opts.get("tdx", True))
-    is_ths = bool(opts.get("ths", True))
-    is_vis = bool(opts.get("vis", True))
+    is_ths = not tdx_block_code and bool(opts.get("ths", True))
+    is_vis = not tdx_block_code and bool(opts.get("vis", True))
 
     if is_tdx or is_ths:
         try:

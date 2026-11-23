@@ -922,6 +922,157 @@ def _wait_for_watchlist(app, predicate):
     pytest.fail('自选监控状态更新超时')
 
 
+def test_fund_index_tab_uses_tdx_with_stock_ipc_and_exports_filtered_results(dialog, app, monkeypatch, tmp_path, market):
+    import linkage_service
+    from JohnsonUtil import stock_sender
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now, _, frame = market
+    # 属于不同市场的同代码证券必须保持独立。
+    path = tmp_path / 'mixed.blk'
+    path.write_text('1600000\n0000001\n1999999\n1000001\n1510300\n0159915\n2899050\n', encoding='utf-8')
+    assert read_watchlist(path) == ['600000', '000001']
+    targets = ['1000001', '1510300', '0159915', '2899050']
+    assert read_watchlist(path, nonstocks=True) == targets
+
+    calls = []
+    ipc_requests = []
+    dialog.main_window.current_df = frame
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    dialog.main_window._request_watchlist_full_sync = lambda *args, **kwargs: ipc_requests.append(args)
+
+    def fetch(codes, **kwargs):
+        calls.append((codes, kwargs))
+        return [SourceTimedQuote(dict(code=code, price=1.003, open=1.001, low=1.001, high=1.004,
+                                      last_close=1.01 if code in ('0159915', '2899050') else 1.002,
+                                      vol=10, servertime='9:59:59.125'), now.timestamp(), now.timestamp())
+                for code in codes]
+
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    monkeypatch.setattr(mod.cct, 'get_all_valid_tdx_dirs', lambda: [])
+    dialog.tdx_quotes_enabled.setChecked(False)
+    dialog._append_path(str(path), checked=True)
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result is not None)
+    assert dialog._last_result.rows[0]['source'] == 'IPC'
+    assert not calls
+    stock_expression = dialog._expression()
+    dialog.instrument_tabs.setCurrentIndex(1)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 2)
+    assert calls == [(targets, {'market_codes': True})]
+    assert dialog._last_result.evaluation.matches == {'1000001', '1510300'}
+    assert all(row['source'] == 'TDX' and row['price'] == 1.003 for row in dialog._model.rows)
+    assert all(dialog._model.index(row, 3).data() == '1.003' for row in range(2))
+
+    messages = []
+    sender = stock_sender.StockSender.__new__(stock_sender.StockSender)
+    sender.tdx_window_handle = 123
+    sender._UWM_STOCK = 456
+    sender.callback = None
+    service = SimpleNamespace(sender=sender, _init_sender=lambda: None)
+    monkeypatch.setattr(stock_sender.win32gui, 'IsWindow', lambda hwnd: True)
+    monkeypatch.setattr(stock_sender.win32gui, 'PostMessage', lambda *args: messages.append(args))
+    monkeypatch.setattr(linkage_service, 'get_link_manager', lambda: SimpleNamespace(
+        push=lambda code, flags, auto: linkage_service.LinkageService._execute(service, dict(code=code, flags=flags, auto=auto))))
+    dialog.main_window.cb_tdx = SimpleNamespace(isChecked=lambda: True)
+    dialog.main_window.cb_ths = SimpleNamespace(isChecked=lambda: True)
+    dialog.main_window.cb_vis = SimpleNamespace(isChecked=lambda: True)
+    for code in ('1510300', '1000001'):
+        row = next(i for i, item in enumerate(dialog._model.rows) if item['code'] == code)
+        dialog.table.clicked.emit(dialog._model.index(row, 0))
+        _wait_for_watchlist(app, lambda: not dialog.linkage_timer.isActive())
+    assert messages == [(123, 456, 7510300, 0), (123, 456, 7999999, 0)]
+    dialog.main_window.cb_tdx = SimpleNamespace(isChecked=lambda: False)
+    dialog.table.row_navigated.emit(dialog._model.index(0, 0))
+    _wait_for_watchlist(app, lambda: not dialog.linkage_timer.isActive())
+    assert len(messages) == 2
+
+    dialog._refresh_all()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 2)
+    assert calls[-1] == (targets, {'market_codes': True, 'refresh': True})
+    assert not ipc_requests
+
+    saved = tmp_path / 'filtered.blk'
+    monkeypatch.setattr(mod.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: (str(saved), ''))
+    monkeypatch.setattr(dialog, '_block_picker_directory', lambda: str(tmp_path))
+    monkeypatch.setattr(mod.cct, 'get_tdx_dir_blocknew', lambda: str(tmp_path) + '/')
+    dialog.save_block_button.click()
+    _wait_for_watchlist(app, lambda: not dialog._saving_block)
+    assert saved.read_bytes().splitlines() == [b'1000001', b'1510300']
+
+    dialog.instrument_tabs.setCurrentIndex(0)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result is not None)
+    assert not dialog.tdx_quotes_enabled.isChecked()
+    assert dialog._expression() == stock_expression
+    assert dialog._last_result.rows[0]['source'] == 'IPC'
+
+
+def test_fund_index_tab_names_and_dated_reference_when_tdx_returns_no_quotes(dialog, app, monkeypatch, tmp_path, market):
+    from struct import pack
+    from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now, _, _ = market
+    close = now.replace(hour=16)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return close
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(mod.cct, 'get_all_valid_tdx_dirs', lambda: [])
+    t0002 = tmp_path / 'T0002'
+    block_dir = t0002 / 'blocknew'
+    cache_dir = t0002 / 'hq_cache'
+    day_dir = tmp_path / 'Vipdoc' / 'sh' / 'lday'
+    for folder in (block_dir, cache_dir, day_dir):
+        folder.mkdir(parents=True)
+    block = block_dir / 'mix.blk'
+    block.write_text('1588000\n1589020\n', encoding='utf-8')
+    block_name = '指数观察'.encode('gbk')
+    (block_dir / 'blocknew.cfg').write_bytes(block_name.ljust(50, b'\0') + b'MIX'.ljust(70, b'\0'))
+    record = bytearray(314)
+    record[:6] = b'588000'
+    name = '科创50ETF'.encode('gbk')
+    record[23:23 + len(name)] = name
+    (cache_dir / 'shm.tnf').write_bytes(bytes(50) + record)
+
+    yesterday = int((close.date() - timedelta(days=1)).strftime('%Y%m%d'))
+    today = int(close.date().strftime('%Y%m%d'))
+    previous = pack('<5IfII', yesterday, 1000, 1002, 998, 1000, 50, 10, 0)
+    latest = pack('<5IfII', today, 1001, 1004, 1001, 1003, 36834648, 10, 0)
+    (day_dir / 'sh588000.day').write_bytes(previous + latest)
+    (day_dir / 'sh589020.day').write_bytes(previous)
+    lookup = []
+
+    def names(codes):
+        lookup.extend(codes)
+        return {'1589020': '测试ETF'}
+
+    fetcher = SimpleNamespace(get_security_quotes_safe=lambda *args, **kwargs: [], get_market_security_names=names)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: fetcher)
+    dialog.instrument_tabs.setCurrentIndex(1)
+    assert dialog.instrument_tabs.parentWidget() is dialog.blocks_button.parentWidget()
+    assert dialog.table is dialog._quote_pages.currentWidget()
+    dialog._append_path(str(block), checked=True)
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result is not None)
+    rows = {row['code']: row for row in dialog._last_result.rows}
+    assert rows['1588000']['name'] == '科创50ETF'
+    assert rows['1588000']['source'] == '本地日线' and rows['1588000']['price'] == 1.003
+    assert rows['1588000']['freshness'] == '参考'
+    assert rows['1588000']['watchlist'] == '指数观察'
+    assert rows['1588000']['amount'] == 36834648
+    assert dialog._block_actions[str(block)].text() == '指数观察 (mix.blk)'
+    amount_col = next(i for i, (_, key) in enumerate(dialog._model.columns) if key == 'amount')
+    assert dialog._model.columns[amount_col][0] == '成交额(亿)'
+    assert dialog._model.index(0, amount_col).data() == '0.37'
+    assert rows['1589020']['name'] == '测试ETF' and 'price' not in rows['1589020']
+    assert lookup == ['1589020'] and 'TDX 未返回盘口' in dialog.status.currentMessage()
+
+
 def test_ipc_takes_over_while_tdx_is_busy_and_expires_each_tick(dialog, app, monkeypatch, tmp_path, market):
     import threading
     from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
@@ -1241,13 +1392,16 @@ def test_rotator_posts_hidden_window_message(monkeypatch):
 
 
 @pytest.mark.parametrize('failover', [False, True])
-def test_tdx_retry_paths_retain_source_time(monkeypatch, failover):
+@pytest.mark.parametrize('market_codes', [False, True])
+def test_tdx_retry_paths_retain_source_time(monkeypatch, failover, market_codes):
     import collections
     import threading
     from unittest.mock import Mock
     from ats import tdx_realtime_fetcher as tdx
     observed = time.time() - 7
-    raw = {'code': '600000', 'price': 10.5, 'last_close': 10, 'server_ts': observed}
+    code = '510300' if market_codes else '600000'
+    target = '1' + code if market_codes else code
+    raw = {'code': code, 'market': 1, 'price': 10.53, 'last_close': 10, 'server_ts': observed}
     api = SimpleNamespace(get_security_quotes=Mock(side_effect=[[], [raw]]))
     dummy = SimpleNamespace(
         _off_hours_settled_codes=set(), _off_hours_cached_quotes={},
@@ -1262,8 +1416,11 @@ def test_tdx_retry_paths_retain_source_time(monkeypatch, failover):
         record_and_evaluate_bidding_surge=lambda quote: {})
     monkeypatch.setattr(tdx.cct, 'filter_delisted_stocks', lambda codes: codes)
     monkeypatch.setattr(tdx, 'is_tdx_trading_allowed', lambda: (True, '', {'is_server_init': False}))
-    quotes = tdx.TDXRealtimeFetcher._get_security_quotes_safe(dummy, ['600000'])
+    quotes = tdx.TDXRealtimeFetcher._get_security_quotes_safe(dummy, [target], market_codes=market_codes)
     assert len(quotes) == 1 and quotes[0].source_ts == observed
+    assert quotes[0]['code'] == target
+    assert quotes[0]['price'] == (1.053 if market_codes else 10.53)
+    api.get_security_quotes.assert_called_with([(1, code)])
 
 
 def test_tdx_open_and_manual_refresh_recheck_dormant_codes_and_keep_completed_batches(monkeypatch):

@@ -3201,6 +3201,23 @@ def get_tdx_dir_blocknew():
     blocknew_path = get_tdx_dir() + r'/T0002/blocknew/'.replace('/', path_sep).replace('\\', path_sep)
     return blocknew_path
 
+
+def read_tdx_block_names(block_dir):
+    """读取通达信自定义板块目录中的板块代码和名称。"""
+    try:
+        with open(os.path.join(block_dir, 'blocknew.cfg'), 'rb') as stream:
+            data = stream.read()
+    except OSError:
+        return {}
+    names = {}
+    for offset in range(0, len(data) - 119, 120):
+        record = data[offset:offset + 120]
+        code = record[50:100].split(b'\0', 1)[0].decode('gbk', errors='ignore').strip()
+        name = record[:50].split(b'\0', 1)[0].decode('gbk', errors='ignore').strip()
+        if code:
+            names[code] = name or code
+    return names
+
 def get_tdx_dir_blocknew_dxzq(block_path):
     blocknew_path = get_tdx_dir_blocknew()
     if block_path and blocknew_path and block_path.find(blocknew_path) > -1:
@@ -6088,27 +6105,32 @@ def write_evalcmd2file(file_path: str, content: str) -> bool:
         write_unicode_file(file_path, contents)
     return True
 
-def write_to_blocknew(p_name, data, append=True, doubleFile=False, keep_last=None,dfcf=False,reappend=True, *, mirror=True):
+def write_to_blocknew(p_name, data, append=True, doubleFile=False, keep_last=None,dfcf=False,reappend=True, *,
+                      mirror=True, include_benchmarks=True):
     # fname=p_name
     # writename=r'D:\MacTools\WinTools\zd_dxzq\T0002'
-    write_to_blocknew_2025(p_name, data, append=append, doubleFile=doubleFile, keep_last=keep_last,dfcf=dfcf,reappend=reappend)
+    options = dict(append=append, doubleFile=doubleFile, keep_last=keep_last, dfcf=dfcf, reappend=reappend,
+                   include_benchmarks=include_benchmarks)
+    write_to_blocknew_2025(p_name, data, **options)
     if not mirror:
         return
     if not isMac():
         blocknew_path=get_tdx_dir_blocknew_dxzq(p_name)
         if blocknew_path and os.path.exists(os.path.dirname(blocknew_path)):
-            write_to_blocknew_2025(blocknew_path, data, append=append, doubleFile=doubleFile, keep_last=keep_last,dfcf=dfcf,reappend=reappend)   
+            write_to_blocknew_2025(blocknew_path, data, **options)
     else:
         # blocknew_path=p_name.replace('new_tdx','new_tdx2')
         blocknew_path=p_name.replace('new_tdx2','new_tdx')
         if blocknew_path and os.path.exists(os.path.dirname(blocknew_path)):
-            write_to_blocknew_2025(blocknew_path, data, append=append, doubleFile=doubleFile, keep_last=keep_last,dfcf=dfcf,reappend=reappend)   
+            write_to_blocknew_2025(blocknew_path, data, **options)
 
-def write_to_blocknew_2025(p_name, data, append=True, doubleFile=False, keep_last=None,dfcf=False,reappend=True):
+def write_to_blocknew_2025(p_name, data, append=True, doubleFile=False, keep_last=None,dfcf=False,reappend=True, *,
+                           include_benchmarks=True):
     if keep_last is None:
         keep_last = ct.keep_lastnum
     # index_list = ['1999999','47#IFL0',  '0159915', '27#HSI']
-    index_list = ['1999999', '0399001', '0159915','2899050','1588000','1880884','1880885','1880818','1880774']
+    index_list = (['1999999', '0399001', '0159915', '2899050', '1588000', '1880884', '1880885', '1880818', '1880774']
+                  if include_benchmarks else [])
     # index_list = ['1999999', '0399001', '0159915','2899050','1588000','1880884','1880885','1880818','1880774']
     # index_list = ['1999999','47#IFL0', '0399001', '0159915']
     # index_list = ['1999999','47#IFL0', '27#HSI',  '0399006']
@@ -6181,10 +6203,11 @@ def write_to_blocknew_2025(p_name, data, append=True, doubleFile=False, keep_las
             #     if len(raw) > 8 and not raw in flist:
             #         fout.write(raw)
             # else:
-            raw = code_to_tdxblk(i) + '\r\n'
+            code = i if isinstance(i, str) and re.fullmatch(r'[012][0-9]{6}', i) else code_to_tdxblk(i)
+            raw = code + '\r\n'
             if len(raw) > 8:
                 if not raw in flist:
-                    if idx == 0 and counts == 0:
+                    if include_benchmarks and idx == 0 and counts == 0:
                         idx +=1
                         raw2 = code_to_tdxblk('562530') + '\r\n'
                         if not raw2 in flist:
@@ -6197,7 +6220,7 @@ def write_to_blocknew_2025(p_name, data, append=True, doubleFile=False, keep_las
                 else:
                     #if exist will remove and append
                     if reappend:
-                        if idx == 0:
+                        if include_benchmarks and idx == 0:
                             idx +=1
                             raw2 = code_to_tdxblk('562530') + '\r\n'
                             if not raw2 in flist:

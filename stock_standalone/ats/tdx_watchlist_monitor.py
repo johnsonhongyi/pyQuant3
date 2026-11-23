@@ -7,8 +7,10 @@ import re
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, time
+from functools import lru_cache
 from numbers import Real
 from pathlib import Path
+from struct import Struct
 from time import monotonic
 
 import pandas as pd
@@ -17,11 +19,29 @@ from query_engine_util import PandasQueryEngine
 
 logger = logging.getLogger(__name__)
 DEFAULT_EXPRESSION = 'open == low and nhigh > lastp1d'
+FUND_INDEX_EXPRESSION = 'open == low and high > lastp1d'
 VELOCITY_MODES = {'day_open': '开盘', '15m': '15分', '30m': '30分', '60m': '60分', '60s': '60秒', '': '关闭'}
+_TDX_MARKETS = {'0': 'sz', '1': 'sh', '2': 'bj'}
+_TDX_DAY_ROW = Struct('<5IfII')
 
 
-def read_watchlist(path, *, rejected=None):
-    """读取 TDX 七位市场代码或六位股票代码，保留顺序并去重。"""
+def _fund_index_code(code, market):
+    if code.startswith(('50', '51', '52', '56', '58')):
+        expected = '1'
+    elif code.startswith(('15', '16', '18', '399')):
+        expected = '0'
+    elif code.startswith('899'):
+        expected = '2'
+    elif code.startswith('999') or (market == '1' and code.startswith(('000', '88'))):
+        expected = '1'
+        code = {'999999': '000001', '999688': '000688'}.get(code, code)
+    else:
+        return ''
+    return expected + code if market is None or market == expected else ''
+
+
+def read_watchlist(path, *, rejected=None, nonstocks=False):
+    """股票保留六位代码，基金和指数保留七位市场代码以区分同代码标的。"""
     content = Path(path).read_bytes().decode("utf-8-sig")
     result = []
     seen = set()
@@ -34,6 +54,16 @@ def read_watchlist(path, *, rejected=None):
         if re.fullmatch(r"[012][0-9]{6}", text):
             market = text[0]
             text = text[1:]
+        if not re.fullmatch(r'[0-9]{6}', text):
+            if rejected is not None:
+                rejected.append(original)
+            continue
+        fund_index = _fund_index_code(text, market)
+        if nonstocks or fund_index:
+            if nonstocks and fund_index and fund_index not in seen:
+                seen.add(fund_index)
+                result.append(fund_index)
+            continue
         beijing = text.startswith(('43', '82', '83', '87', '88', '89', '920'))
         expected = ('0', '2') if beijing else ('1',) if text.startswith('6') else ('0',)
         if (not re.fullmatch(r"(?:[03468][0-9]{5}|920[0-9]{3})", text)
@@ -43,6 +73,97 @@ def read_watchlist(path, *, rejected=None):
         elif text not in seen:
             seen.add(text)
             result.append(text)
+    return result
+
+
+def fund_index_tdx_roots(block_paths):
+    from JohnsonUtil import commonTips as cct
+
+    roots = []
+    for filename in block_paths:
+        block_dir = Path(filename).parent
+        if block_dir.name.lower() == 'blocknew' and block_dir.parent.name.lower() == 't0002':
+            roots.append(block_dir.parent.parent)
+    roots.extend(Path(root) for root in cct.get_all_valid_tdx_dirs())
+    return tuple(dict.fromkeys(roots))
+
+
+@lru_cache(maxsize=9)
+def _read_tdx_name_cache(path, mtime_ns, size):
+    # TDX 客户端的市场证券名录。缓存键包含文件签名，客户端更新后自动重读。
+    header_size, record_size = 50, 314
+    data = path.read_bytes()
+    if len(data) != size or size < header_size or (size - header_size) % record_size:
+        return {}
+    names = {}
+    for offset in range(header_size, size, record_size):
+        code = data[offset:offset + 6]
+        if code.isdigit():
+            name = data[offset + 23:offset + 39].split(b'\0', 1)[0].decode('gbk', errors='ignore').strip()
+            if name:
+                names[code.decode('ascii')] = name
+    return names
+
+
+def fund_index_names(codes, roots):
+    names = {}
+    for market in _TDX_MARKETS:
+        missing = {code[1:] for code in codes if code[0] == market}
+        for root in roots:
+            if not missing:
+                break
+            path = root / 'T0002' / 'hq_cache' / f'{_TDX_MARKETS[market]}m.tnf'
+            try:
+                stat = path.stat()
+                directory = _read_tdx_name_cache(path, stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                continue
+            found = missing.intersection(directory)
+            names.update((market + code, directory[code]) for code in found)
+            missing.difference_update(found)
+    return names
+
+
+def fill_fund_index_daily(rows, roots, target_day, *, after_close=False):
+    """使用日期匹配的 TDX 日线补充休市参考行情。"""
+    if not target_day:
+        return rows
+    from ats.tdx_realtime_fetcher import is_fund_or_etf
+
+    target = int(target_day.replace('-', ''))
+    result = []
+    for row in rows:
+        if reference_is_current(row, target_day, after_close=after_close):
+            result.append(row)
+            continue
+        market, code = _TDX_MARKETS[row['code'][0]], row['code'][1:]
+        symbol = f'{market}{code}'
+        scale = 1000 if is_fund_or_etf(code) else 100
+        for root in roots:
+            path = root / 'Vipdoc' / market / 'lday' / f'{symbol}.day'
+            try:
+                with path.open('rb') as stream:
+                    size = stream.seek(0, 2)
+                    if size < _TDX_DAY_ROW.size or size % _TDX_DAY_ROW.size:
+                        continue
+                    stream.seek(max(0, size - 2 * _TDX_DAY_ROW.size))
+                    data = stream.read(2 * _TDX_DAY_ROW.size)
+            except OSError:
+                continue
+            if len(data) % _TDX_DAY_ROW.size:
+                continue
+            records = list(_TDX_DAY_ROW.iter_unpack(data))
+            if not records or records[-1][0] != target:
+                continue
+            _, opening, high, low, close, amount, _, _ = records[-1]
+            previous = records[0][4] / scale if len(records) == 2 and records[0][0] < target else None
+            quote = dict(open=opening / scale, high=high / scale, low=low / scale, close=close / scale,
+                         amount=amount if math.isfinite(amount) and amount >= 0 else None, last_close=previous)
+            reference = _reference_row(row, quote, target_day, '本地日线')
+            if reference is not row:
+                row = reference
+                break
+        result.append(row)
     return result
 
 
@@ -131,14 +252,16 @@ def _reference_row(row, quote, day, source):
                   trade_date=day or '未知', freshness='参考' if day else '日期未知')
     if source == 'TDX参考' and day and quote.get('ticktime'):
         result['ticktime'] = quote['ticktime']
-    result.update(_display_quote(fields))
+    result.update(_display_quote(fields, precision=3 if len(row['code']) == 7 else 2))
+    if len(row['code']) == 7:
+        result.update(vol=quote.get('vol'), volume=quote.get('vol'), amount=quote.get('amount'))
     return result
 
 
-def _display_quote(fields):
+def _display_quote(fields, *, precision=2):
     # 保留 IPC 生成的 nhigh / nlow，仅刷新原始报价字段。
     opening, low, high, previous, price = (
-        round(value, 2) if value is not None else None for value in fields
+        round(value, precision) if value is not None else None for value in fields
     )
     pct = (price / previous - 1) * 100 if previous else None
     return dict(open=opening, low=low, high=high, close=price,
@@ -452,12 +575,15 @@ def live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quot
             continue
         # 静态名称允许回填；动态指标只能来自当前且有效的 IPC 行情。
         result = dict(ipc) if ipc_time is not None else {}
-        result['name'] = _quote_name(ipc) if ipc is not None else ''
+        result['name'] = (_quote_name(ipc) if ipc is not None else '') or (_quote_name(q) if q is not None else '')
         if source == 'TDX':
             result.pop('volume', None)
             result.update(vol=q.get('vol'), amount=q.get('amount'),
                           indicator_time=ipc_time.isoformat(sep=' ') if ipc_time else None)
-        display = _display_quote(fields)
+        nonstock = len(code) == 7
+        if nonstock:
+            result['volume'] = result.get('vol')
+        display = _display_quote(fields, precision=3 if nonstock else 2)
         if source == 'TDX' and ipc_time is not None:
             static = {'code', 'name', 'dt', 'date', 'trade_date', 'ticktime', 'source', 'freshness',
                       'vol', 'amount', 'indicator_time', 'sector', 'category', 'industry', 'concept'}

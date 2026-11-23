@@ -516,7 +516,13 @@ class StockSender:
                 if isinstance(stock_code, dict):
                     stock_code = stock_code.get('content', '').strip()
                 
-                if len(stock_code) == 6:
+                if (message_type == 'stock' and len(stock_code) == 7 and stock_code[0] in '012'
+                        and stock_code.isascii() and stock_code.isdigit() and stock_code[1:] != '000000'):
+                    # 自选板块的市场编号与桌面联动的市场前缀不同。
+                    market, code = stock_code[0], stock_code[1:]
+                    code = {'1000001': '999999', '1000688': '999688'}.get(stock_code, code)
+                    codex = {'0': '6', '1': '7', '2': '4'}[market] + code
+                elif len(stock_code) == 6:
                     codex = stock_code
                     if str(message_type) == 'stock':
                         if stock_code[0] in ['0', '3', '1']:
@@ -527,12 +533,13 @@ class StockSender:
                             codex = '7' + stock_code
                         else:
                             codex = '4' + stock_code
-                    
-                    # 核心优化：不再使用广播，精准投递给句柄
-                    win32gui.PostMessage(self.tdx_window_handle, self._UWM_STOCK, int(codex), 0)
-                    self.tdx_status = "TDX-> 成功"
                 else:
                     self.tdx_status = "TDX-> 代码非法"
+                    return self.tdx_status
+
+                # 核心优化：不再使用广播，精准投递给句柄
+                win32gui.PostMessage(self.tdx_window_handle, self._UWM_STOCK, int(codex), 0)
+                self.tdx_status = "TDX-> 成功"
             except Exception as e:
                 self.tdx_status = f"TDX-> 异常: {e}"
                 # 出错时尝试在下次任务前清空句柄强制重连
