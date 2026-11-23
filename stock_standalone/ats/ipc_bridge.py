@@ -25,6 +25,9 @@ _IPC_FRAME_TIMEOUT_SEC = 30.0
 _IPC_IDLE_TIMEOUT_SEC = 5.0
 
 class IPCBridge:
+    def expect_watchlist_full_snapshot(self, deadline):
+        self._watchlist_full_until = deadline
+
     @staticmethod
     def _request_full_baseline():
         from data_utils import send_code_via_pipe, PIPE_NAME_TK
@@ -271,6 +274,7 @@ class IPCBridge:
                                 df_payload = None
 
                             if isinstance(df_payload, pd.DataFrame) and not df_payload.empty:
+                                off_hours_watchlist_full = False
                                 # Keep the first cold-start baseline, then stop
                                 # normalizing/merging repeated market frames while
                                 # the TDX session is closed. ACK each dropped frame
@@ -288,8 +292,13 @@ class IPCBridge:
                                         # this packet. Require a fresh full baseline at
                                         # the next active session before accepting diffs.
                                         self._cache_requires_full_baseline = True
-                                        self._ack_data_frame(body)
-                                        return
+                                        off_hours_watchlist_full = (
+                                            msg_type == 'UPDATE_DF_ALL'
+                                            and time.monotonic() < getattr(self, '_watchlist_full_until', 0)
+                                        )
+                                        if not off_hours_watchlist_full:
+                                            self._ack_data_frame(body)
+                                            return
 
                                 try:
                                     # 规范化代码索引
@@ -300,6 +309,20 @@ class IPCBridge:
                                     else:
                                         df_norm.index = df_norm.index.astype(str).str.strip().str.zfill(6)
                                         df_norm.index.name = 'code'
+
+                                    if off_hours_watchlist_full:
+                                        # This snapshot is for the explicit watchlist request.
+                                        # Keep the live baseline recovery requirement after lunch.
+                                        if (body.get("sync_session") == getattr(self, '_cache_sync_session', None)
+                                                and body.get("ver") is not None
+                                                and getattr(self, '_cache_sync_version', None) is not None
+                                                and int(body["ver"]) < self._cache_sync_version):
+                                            return
+                                        df_norm.attrs["_watchlist_off_hours_full"] = True
+                                        self._watchlist_full_until = 0
+                                        data_callback(df_norm)
+                                        self._ack_data_frame(body)
+                                        return
 
                                     # 增量合并 vs 全量覆盖
                                     # 冷启动/重连/次日跨日没有全量基线时，绝不能把 diff 当成完整行情。

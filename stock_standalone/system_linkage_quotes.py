@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Freshness and bounded request scheduling for favorite-only quotes."""
 
-from datetime import datetime
+from datetime import datetime, time as clock_time
 import math
 import logging
 import threading
@@ -84,8 +84,11 @@ def normalize_supported_stock_code(value):
 def normalize_trade_date(value):
     if value is None:
         return ""
-    if hasattr(value, "strftime"):
-        value = value.strftime("%Y-%m-%d")
+    try:
+        if hasattr(value, "strftime"):
+            value = value.strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        return ""
     text = str(value).strip()[:10].replace("/", "-")
     if len(text) == 8 and text.isdigit():
         text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
@@ -106,17 +109,27 @@ def _as_datetime(value, source_date=""):
         return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
     text = str(value).strip()
     try:
-        return datetime.fromisoformat(text.replace("/", "-"))
+        parsed = datetime.fromisoformat(text.replace("/", "-"))
+        return parsed.astimezone().replace(tzinfo=None) if parsed.tzinfo else parsed
     except ValueError:
         pass
     if len(text) == 6 and text.isdigit():
         text = f"{text[:2]}:{text[2:4]}:{text[4:6]}"
-    if len(text) == 8 and text[2] == ":" and text[5] == ":" and source_date:
+    if source_date and ":" in text:
         try:
-            return datetime.fromisoformat(f"{source_date} {text}")
+            parsed = datetime.combine(datetime.fromisoformat(source_date).date(), clock_time.fromisoformat(text))
+            return parsed.astimezone().replace(tzinfo=None) if parsed.tzinfo else parsed
         except ValueError:
             return None
     return None
+
+
+def quote_row_time(row):
+    """Return the declared trade date and the timestamp of an IPC quote."""
+    source_date = next((day for key in ("dt", "trade_date", "date")
+                        if (day := normalize_trade_date(row.get(key)))), "")
+    timestamp = _as_datetime(row.get("ticktime"), source_date)
+    return source_date or (timestamp.date().isoformat() if timestamp else ""), timestamp
 
 
 def quote_row_status(row, latest_trade_date, market_active, frame_age_seconds=0,
@@ -138,14 +151,7 @@ def quote_row_status(row, latest_trade_date, market_active, frame_age_seconds=0,
     if price <= 0:
         return "pending_fetch"
 
-    source_date = ""
-    for key in ("dt", "trade_date", "date"):
-        source_date = normalize_trade_date(row.get(key))
-        if source_date:
-            break
-    timestamp = _as_datetime(row.get("ticktime"), source_date)
-    if not source_date and timestamp is not None:
-        source_date = timestamp.date().isoformat()
+    source_date, timestamp = quote_row_time(row)
     latest_trade_date = normalize_trade_date(latest_trade_date)
     if not source_date or not latest_trade_date:
         return "unknown"
@@ -155,6 +161,8 @@ def quote_row_status(row, latest_trade_date, market_active, frame_age_seconds=0,
         return "market_closed"
     if timestamp is None:
         return "unknown"
+    if timestamp.date().isoformat() != source_date:
+        return "stale"
 
     now = now or datetime.now()
     if hasattr(now, "to_pydatetime"):
@@ -177,12 +185,13 @@ def frame_quote_row(frame, code):
     code = str(code).strip().zfill(6)
     try:
         # 1. 优先尝试 O(1) 索引命中 (最快速路径，杜绝全表扫描)
-        if code in frame.index:
-            row = frame.loc[code]
-            return row.iloc[0] if getattr(row, "ndim", 1) > 1 else row
-        elif code.isdigit() and int(code) in frame.index:
-            row = frame.loc[int(code)]
-            return row.iloc[0] if getattr(row, "ndim", 1) > 1 else row
+        labels = (code, int(code)) if code.isdigit() else (code,)
+        for label in labels:
+            if label in frame.index:
+                row = frame.loc[label]
+                row = row.iloc[0] if getattr(row, "ndim", 1) > 1 else row
+                if "code" not in frame.columns or str(row.get("code", "")).strip().zfill(6) == code:
+                    return row
 
         # 2. 次选 code 列匹配 (优先直接比较，避免高耗时全列 str.zfill 向量化变换)
         if "code" in frame.columns:

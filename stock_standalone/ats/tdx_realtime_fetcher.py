@@ -428,9 +428,10 @@ def normalize_quote_unit(q: Dict[str, Any]) -> Dict[str, Any]:
 class SourceTimedQuote(dict):
     """保留报价实际取得时点，作为dict子类不增加会泄漏到DataFrame的字段。"""
 
-    def __init__(self, values, source_ts):
+    def __init__(self, values, source_ts, received_ts=None):
         super().__init__(values)
         self.source_ts = float(source_ts or 0.0)
+        self.received_ts = received_ts
 
 
 def _quote_source_ts(quote, fallback_ts):
@@ -3598,23 +3599,26 @@ class TDXRealtimeFetcher:
                 "locked_base": base
             }
 
-    def get_security_quotes_safe(self, codes: List[str], force: bool = False) -> List[Dict[str, Any]]:
+    def get_security_quotes_safe(self, codes: List[str], force: bool = False, *,
+                                 refresh: bool = False) -> List[Dict[str, Any]]:
         from ats.performance import measure
-        key = (tuple(codes), bool(force))
+        key = (tuple(codes), bool(force), bool(refresh))
         def fetch():
             with measure('network.tdx_quotes', codes=len(codes)):
-                return self._get_security_quotes_safe(codes, force)
+                return self._get_security_quotes_safe(codes, force, refresh=refresh)
         try:
             return self._quote_flight.run(key, fetch)
         except (RuntimeError, TimeoutError) as exc:
             logger.warning('TDX quote request deferred: %s', exc)
             return []
 
-    def _get_security_quotes_safe(self, codes: List[str], force: bool = False) -> List[Dict[str, Any]]:
+    def _get_security_quotes_safe(self, codes: List[str], force: bool = False, *,
+                                  refresh: bool = False) -> List[Dict[str, Any]]:
         """
         安全批量获取股票最新五档盘口行情（支持 force=True 强制透传全量穿透）
         :param codes: 股票代码列表，例如 ['688826', '600519']
         :param force: 是否强制无视定盘与静默冷却，全量向服务器发起拉取
+        :param refresh: 重取本批报价，保留共享连接限流与其他标的缓存
         :return: 盘口字典列表
         """
         if not codes:
@@ -3628,8 +3632,15 @@ class TDXRealtimeFetcher:
         deadline = time.monotonic() + 30.0
         now_t = time.time()
         is_allowed, stage_desc, stage_meta = is_tdx_trading_allowed()
+        if refresh and stage_meta.get("is_server_init", False):
+            return []
         is_trading = is_allowed
         cooldown_sec = 60.0 if is_trading else 180.0
+        session_start = 0.0
+        if stage_meta.get("stage") == "CONTINUOUS_TRADING":
+            now = datetime.fromtimestamp(now_t)
+            start = dtime(9, 30) if now.time() < dtime(12, 59, 30) else dtime(12, 59, 30)
+            session_start = datetime.combine(now.date(), start).timestamp()
 
         # 若强制刷新，清空非交易时段定盘与静默状态
         if force:
@@ -3645,16 +3656,16 @@ class TDXRealtimeFetcher:
         for c in codes:
             c_clean = str(c).strip().zfill(6)
             # 非交易时段定盘保护：若已完成 3 次拉取定盘且非强制，直接复用盘后缓存
-            if not force and not is_trading and c_clean in self._off_hours_settled_codes and c_clean in self._off_hours_cached_quotes:
+            if not (force or refresh) and not is_trading and c_clean in self._off_hours_settled_codes and c_clean in self._off_hours_cached_quotes:
                 cached_results.append(self._off_hours_cached_quotes[c_clean])
                 continue
 
-            if not force and c_clean in self._unlisted_or_dormant_codes:
+            if not (force or refresh) and c_clean in self._unlisted_or_dormant_codes:
                 last_try = self._no_quote_last_attempt.get(c_clean, 0.0)
                 fail_n = max(1, int(self._no_quote_counts.get(c_clean, 1)))
                 # 指数退避冷却（60s -> 120s -> 240s -> 480s -> 960s，上限 1800s），彻底根除每 60s 僵尸代码雪崩风暴
                 eff_cooldown = min(1800.0, cooldown_sec * (2 ** min(4, max(0, fail_n - 2))))
-                if now_t - last_try < eff_cooldown:
+                if last_try >= session_start and now_t - last_try < eff_cooldown:
                     if c_clean in self._off_hours_cached_quotes:
                         cached_results.append(self._off_hours_cached_quotes[c_clean])
                     continue
@@ -3670,16 +3681,18 @@ class TDXRealtimeFetcher:
             if time.monotonic() >= deadline:
                 logger.warning("TDX quote task deadline reached")
                 break
-            from ats.request_gate import deadline_lock
-            with deadline_lock(self._conn_lock, deadline):
+            if not self._conn_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                logger.warning("TDX quote connection lock deadline reached")
+                break
+            try:
                 if not self._is_connected:
                     # 🛡️ 守卫: 若处于早盘初始化缓重试延时或全局连接熔断冷却中，直接复用缓存，绝不进行网络阻塞与重复尝试
                     if not force and now_t < self._global_connect_cooldown_until:
-                        return cached_results
+                        break
                     if not self.connect(force=force):
                         if not stage_meta.get("is_server_init", False):
                             self.add_log(f"无法建立 TDX 连接，跳过获取 {len(active_codes)} 只标的行情", level="WARN")
-                        return cached_results
+                        break
 
                 chunk = active_codes[i:i + chunk_size]
                 req_params = [(get_market_code(c_c), c_c) for c_c in chunk]
@@ -3691,8 +3704,8 @@ class TDXRealtimeFetcher:
                     cost_ms = (time.time() - t_start) * 1000.0
                     host_info = f"{self.current_host[0]}" if self.current_host else "TDX"
                     if quotes:
-                        quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)),
-                            _quote_source_ts(q, quote_received_ts)) for q in quotes if isinstance(q, dict)]
+                        quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)), _quote_source_ts(q, quote_received_ts),
+                            quote_received_ts) for q in quotes if isinstance(q, dict)]
                         self._consecutive_empty_batches = 0
                         self._record_request_feedback(cost_ms, is_error=False)
                         returned_codes = set()
@@ -3730,7 +3743,7 @@ class TDXRealtimeFetcher:
                                 retry_quotes = self.api.get_security_quotes(retry_batch) or []
                                 retry_received_ts = time.time()
                                 retry_quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)),
-                                    _quote_source_ts(q, retry_received_ts))
+                                    _quote_source_ts(q, retry_received_ts), retry_received_ts)
                                     for q in retry_quotes if isinstance(q, dict)]
                                 for retry_quote in retry_quotes:
                                     retry_quote = normalize_quote_unit(retry_quote)
@@ -3771,9 +3784,10 @@ class TDXRealtimeFetcher:
                             # 2. 绝对禁止启动深度二分隔离探针与高频轰炸
                             # 3. 绝对禁止将正常标的误标记为未上市/僵尸代码
                             self._consecutive_empty_batches = 0
-                            for _, c_item in req_params:
-                                if c_item in self._off_hours_cached_quotes:
-                                    all_fetched_quotes.append(self._off_hours_cached_quotes[c_item])
+                            if not refresh:
+                                for _, c_item in req_params:
+                                    if c_item in self._off_hours_cached_quotes:
+                                        all_fetched_quotes.append(self._off_hours_cached_quotes[c_item])
                         else:
                             self._consecutive_empty_batches += 1
                             # 🚨 判定主站是否真正假死：先发送标准健康探针 (000001/600519)
@@ -3793,7 +3807,7 @@ class TDXRealtimeFetcher:
                                         if retry_quotes:
                                             retry_received_ts = time.time()
                                             retry_quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)),
-                                                _quote_source_ts(q, retry_received_ts))
+                                                _quote_source_ts(q, retry_received_ts), retry_received_ts)
                                                 for q in retry_quotes if isinstance(q, dict)]
                                             self._consecutive_empty_batches = 0
                                             for rq in retry_quotes:
@@ -3833,7 +3847,7 @@ class TDXRealtimeFetcher:
                                     if cur_q and len(cur_q) > 0:
                                         batch_received_ts = time.time()
                                         cur_q = [SourceTimedQuote(dict(normalize_quote_unit(q)),
-                                            _quote_source_ts(q, batch_received_ts))
+                                            _quote_source_ts(q, batch_received_ts), batch_received_ts)
                                             for q in cur_q if isinstance(q, dict)]
                                         for sq in cur_q:
                                             sq = normalize_quote_unit(sq)
@@ -3871,6 +3885,8 @@ class TDXRealtimeFetcher:
                     cost_ms = (time.time() - t_start) * 1000.0
                     self._record_request_feedback(cost_ms, is_error=True)
                     self.add_log(f"标的批次 [{codes_str[:30]}...] 行情获取异常: {e}", level="WARN")
+            finally:
+                self._conn_lock.release()
 
         return cached_results + all_fetched_quotes
 
@@ -5457,11 +5473,16 @@ class TDXRealtimeFetcher:
             return []
 
     def _get_segment_open_from_tdx(self, code: str, start_epoch: float, end_epoch: float,
-                                   now_ts: float) -> float:
+                                   now_ts: float, *, require_first_bar: bool = False) -> float:
         """冷启动或切换周期时，从当前交易日的 TDX K 线恢复时段首价。"""
         for bar in self._get_intraday_5m_bars(code, now_ts):
             try:
                 bar_ts = datetime.strptime(str(bar["datetime"])[:16], "%Y-%m-%d %H:%M").timestamp()
+                if require_first_bar:
+                    # 通达信五分钟 K 线按结束时刻标记。
+                    if bar_ts == start_epoch + 300 <= min(now_ts, end_epoch):
+                        return float(bar.get("open", 0.0) or 0.0)
+                    continue
                 if start_epoch <= bar_ts < end_epoch:
                     return float(bar.get("open", 0.0) or 0.0)
             except (KeyError, TypeError, ValueError):

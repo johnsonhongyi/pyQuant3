@@ -4323,6 +4323,7 @@ class ATSMainWindow(QMainWindow):
             try:
                 self._ipc_frame_lock = threading.Lock()
                 self._pending_ipc_frame = None
+                self._pending_watchlist_full_frame = None
                 self._pending_linkage_quotes = None
                 self._ipc_frame_timer = QTimer(self)
                 self._ipc_frame_timer.timeout.connect(self._consume_latest_ipc_frame)
@@ -4693,9 +4694,15 @@ class ATSMainWindow(QMainWindow):
         # IPCBridge 已合并增量为独立全量快照；只保留最新行情，事件信号仍逐条投递。
         if (getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False)):
             return
+        packet_type = frame.attrs.get("type", "UPDATE_DF_ALL")
+        frame.attrs["_ipc_packet_type"] = packet_type
         frame.attrs["type"] = "UPDATE_DF_ALL"
         frame.attrs['_ats_queued_ns'] = time.monotonic_ns()
         with self._ipc_frame_lock:
+            if packet_type == 'UPDATE_DF_ALL':
+                self._pending_watchlist_full_frame = frame
+            if frame.attrs.get('_watchlist_off_hours_full'):
+                return
             previous = self._pending_ipc_frame
             if (previous is not None and not frame.attrs.get("sector_data")
                     and previous.attrs.get("sync_session") == frame.attrs.get("sync_session")):
@@ -4713,10 +4720,13 @@ class ATSMainWindow(QMainWindow):
         if getattr(self, "_is_closing", False):
             with self._ipc_frame_lock:
                 self._pending_ipc_frame = None
+                self._pending_watchlist_full_frame = None
             return
         with self._ipc_frame_lock:
             frame = self._pending_ipc_frame
             self._pending_ipc_frame = None
+            watchlist_full = getattr(self, '_pending_watchlist_full_frame', None)
+            self._pending_watchlist_full_frame = None
             linkage_quotes = self._pending_linkage_quotes
             self._pending_linkage_quotes = None
         if frame is not None:
@@ -4725,6 +4735,12 @@ class ATSMainWindow(QMainWindow):
             record('gui.queue_age', (time.monotonic_ns() - queued_ns) / 1e6, frame)
             with measure('gui.accept', frame):
                 self._handle_realtime_data(frame)
+        if watchlist_full is not None and watchlist_full is not frame:
+            from PyQt6.sip import isdeleted
+
+            watchlist = getattr(self, '_tdx_watchlist_dialog', None)
+            if watchlist is not None and not isdeleted(watchlist):
+                watchlist.on_ipc_full_snapshot(watchlist_full, watchlist_full.attrs['_ats_queued_ns'] / 1e9)
         if linkage_quotes is not None:
             self._apply_linkage_quotes(linkage_quotes)
 
@@ -4815,12 +4831,24 @@ class ATSMainWindow(QMainWindow):
             finally:
                 self._pipe_sync_busy = False
         import threading
-        threading.Thread(target=request, daemon=True, name="ATS-FullSync").start()
+        try:
+            threading.Thread(target=request, daemon=True, name="ATS-FullSync").start()
+        except RuntimeError:
+            self._pipe_sync_busy = False
+            logger.exception("[IPC订阅保活] 无法启动全量同步线程")
+            return False
         return True
+
+    def _request_watchlist_full_sync(self, deadline, *, manual=False):
+        bridge = getattr(self, 'bridge', None)
+        if manual and bridge is not None:
+            bridge.expect_watchlist_full_snapshot(deadline)
+        return self._request_full_sync_async() or getattr(self, '_pipe_sync_busy', False)
 
     def _handle_realtime_data(self, data_pkg):
         import pandas as pd
         import time
+        from PyQt6.sip import isdeleted
         
         # 1. 识别协议格式与提取 DataFrame 及板块强度数据 (SSOT 架构)
         msg_type = 'UPDATE_DF_ALL'
@@ -4846,6 +4874,20 @@ class ATSMainWindow(QMainWindow):
 
         packet_meta = (data_pkg if isinstance(data_pkg, dict) else
                        (getattr(df_payload, 'attrs', {}) or {}))
+        watchlist = getattr(self, '_tdx_watchlist_dialog', None)
+        if watchlist is not None and isdeleted(watchlist):
+            watchlist = None
+
+        def supply_watchlist_full(frame):
+            callback = getattr(watchlist, 'on_ipc_full_snapshot', None)
+            if (packet_meta.get('_ipc_packet_type', msg_type) == 'UPDATE_DF_ALL'
+                    and callback and isinstance(frame, pd.DataFrame) and not frame.empty):
+                received_at = packet_meta.get('_ats_queued_ns', time.monotonic_ns()) / 1e9
+                callback(frame, received_at)
+
+        if packet_meta.get('_watchlist_off_hours_full'):
+            supply_watchlist_full(df_payload)
+            return
         manifest = packet_meta.get('next_day_watch')
         if isinstance(manifest, dict):
             self._next_day_watch_manifest = manifest
@@ -4878,13 +4920,7 @@ class ATSMainWindow(QMainWindow):
         # unchanged after-hours snapshots from re-running ATS table/engine work.
         current_df = getattr(self, "current_df", None)
         if current_df is not None and not current_df.empty and not self._is_market_session_active():
-            if isinstance(df_payload, pd.DataFrame):
-                packet_meta = getattr(df_payload, "attrs", {}) or {}
-                self.market_frame_revision = {
-                    "sync_session": packet_meta.get("sync_session"),
-                    "ver": packet_meta.get("ver"),
-                    "source_version": packet_meta.get("source_version"),
-                }
+            supply_watchlist_full(df_payload)
             return
             
         # 🛡️ [SSOT 极限性能复用] 若 IPC 数据包包含 TK 赛道探测器的权威板块数据，直接更新热力图，杜绝重复计算
@@ -4913,6 +4949,7 @@ class ATSMainWindow(QMainWindow):
             and str(incoming_version) == str(current_revision.get("ver"))
             and incoming_meta.get("source_version") == current_revision.get("source_version")
         ):
+            supply_watchlist_full(df_payload)
             return
 
         # 2. 将提取出的 DataFrame 强制转换为以 6 位纯数字 code 字符串作为 index
@@ -4948,6 +4985,8 @@ class ATSMainWindow(QMainWindow):
                 self.current_df = updated_df
             except Exception as e:
                 print(f"[ATS_Realtime] Apply diff error: {e}")
+                self._request_full_sync_async()
+                return
         else:
             # 全量更新或冷启动
             if hasattr(self, 'current_df') and self.current_df is not None and not self.current_df.empty:
@@ -4996,7 +5035,6 @@ class ATSMainWindow(QMainWindow):
         # 🛡️ 无论是否打开天梯窗口，后台自动驱动天梯底层逻辑 (对齐龙头突击与资金主线)
 
         # 🛡️ 实时推送到独立每日涨停看板 — 改为 QTimer.singleShot(0) 异步（自身已有 1.5s 节流）
-        from PyQt6.sip import isdeleted
         if hasattr(self, 'daily_limit_up_dialog') and self.daily_limit_up_dialog and not isdeleted(self.daily_limit_up_dialog):
             _dld = self.daily_limit_up_dialog
             _sh_pct_val = getattr(self, '_last_sh_pct', 0.0)
@@ -5011,8 +5049,8 @@ class ATSMainWindow(QMainWindow):
 
         # 4. 更新 UI 显示与计算
         if self.current_df is not None and not self.current_df.empty:
-            watchlist = getattr(self, '_tdx_watchlist_dialog', None)
-            if watchlist is not None and not isdeleted(watchlist):
+            if watchlist is not None:
+                supply_watchlist_full(self.current_df)
                 watchlist.on_ipc_frame_updated()
             self.lbl_ipc_status.setText("⚡IPC")
             self.lbl_ipc_status.setToolTip("IPC 通道: 🔌 实时接入中 (行情流就绪)")

@@ -4,9 +4,12 @@ import ast
 import logging
 import math
 import re
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time
+from numbers import Real
 from pathlib import Path
+from time import monotonic
 
 import pandas as pd
 from query_engine_util import PandasQueryEngine
@@ -14,23 +17,30 @@ from query_engine_util import PandasQueryEngine
 
 logger = logging.getLogger(__name__)
 DEFAULT_EXPRESSION = 'open == low and nhigh > lastp1d'
+VELOCITY_MODES = {'day_open': '开盘', '15m': '15分', '30m': '30分', '60m': '60分', '60s': '60秒', '': '关闭'}
 
 
-def read_watchlist(path):
+def read_watchlist(path, *, rejected=None):
     """读取 TDX 七位市场代码或六位股票代码，保留顺序并去重。"""
     content = Path(path).read_bytes().decode("utf-8-sig")
     result = []
     seen = set()
     for line in content.splitlines():
         text = line.strip()
-        if re.fullmatch(r"[01]\d{6}", text):
+        if not text:
+            continue
+        original = text
+        market = None
+        if re.fullmatch(r"[012][0-9]{6}", text):
             market = text[0]
             text = text[1:]
-            if (market == '1') != text.startswith('6'):
-                continue
-        if text.startswith('399'):
-            continue
-        if re.fullmatch(r"(?:0|3|6|8|4)\d{5}", text) and text not in seen:
+        beijing = text.startswith(('43', '82', '83', '87', '88', '89', '920'))
+        expected = ('0', '2') if beijing else ('1',) if text.startswith('6') else ('0',)
+        if (not re.fullmatch(r"(?:[03468][0-9]{5}|920[0-9]{3})", text)
+                or text.startswith('399') or (market is not None and market not in expected)):
+            if rejected is not None:
+                rejected.append(original)
+        elif text not in seen:
             seen.add(text)
             result.append(text)
     return result
@@ -45,6 +55,11 @@ def _positive(row, *keys):
         if math.isfinite(value) and value > 0:
             return value
     return None
+
+
+def _quote_name(row):
+    value = row.get('name')
+    return value.strip() if isinstance(value, str) else ''
 
 
 def _quote_fields(row, source, *, require_previous=True):
@@ -64,38 +79,43 @@ def _quote_fields(row, source, *, require_previous=True):
 def _reference_date(row):
     from system_linkage_quotes import normalize_trade_date
 
-    for key in ('trade_date', 'dt', 'date', 'datetime', 'ticktime'):
+    for key in ('dt', 'trade_date', 'date', 'datetime', 'ticktime'):
         day = normalize_trade_date(row.get(key))
         if day:
             return day
     return ''
 
 
-def _local_daily_quote(code, today):
+def _read_local_daily(code, count):
     from JohnsonUtil import commonTips as cct
     from JSONData import tdx_data_Day as tdd
-    from system_linkage_quotes import normalize_trade_date
-
     symbol = cct.code_to_symbol(code)
     if not symbol:
         return None
     path = Path(tdd.basedir) / 'Vipdoc' / symbol[:2] / 'lday' / f'{symbol}.day'
     try:
-        bars = tdd.read_tdx_day_fast(path, 3)
+        return tdd.read_tdx_day_fast(path, count)
     except FileNotFoundError:
-        bars = tdd.get_tdx_Exp_day_to_df(code, dl=3, fastohlc=True)
+        return tdd.get_tdx_Exp_day_to_df(code, dl=count, fastohlc=True)
+
+
+def _local_daily_quote(code, today):
+    from system_linkage_quotes import normalize_trade_date
+
+    bars = _read_local_daily(code, 3)
     if bars is None or bars.empty:
         return None
 
-    valid = []
+    valid = {}
     for date, row in bars.iterrows():
         day = normalize_trade_date(date)
         if day and day <= today and _quote_fields(row, '本地日线', require_previous=False) is not None:
-            valid.append((day, row))
+            valid[day] = row
     if not valid:
         return None
-    day, row = valid[-1]
-    previous = valid[-2][1].get('close') if len(valid) > 1 else None
+    days = sorted(valid)
+    day, row = days[-1], valid[days[-1]]
+    previous = valid[days[-2]].get('close') if len(days) > 1 else None
     return dict(row, trade_date=day, last_close=previous)
 
 
@@ -107,8 +127,10 @@ def _reference_row(row, quote, day, source):
     result = dict(quote) if source == 'IPC参考' else {
         key: row[key] for key in ('sector', 'category', 'industry', 'concept') if key in row
     }
-    result.update(code=row['code'], name=row.get('name') or quote.get('name', ''), source=source,
+    result.update(code=row['code'], name=_quote_name(row) or _quote_name(quote), source=source,
                   trade_date=day or '未知', freshness='参考' if day else '日期未知')
+    if source == 'TDX参考' and day and quote.get('ticktime'):
+        result['ticktime'] = quote['ticktime']
     result.update(_display_quote(fields))
     return result
 
@@ -120,38 +142,54 @@ def _display_quote(fields):
     )
     pct = (price / previous - 1) * 100 if previous else None
     return dict(open=opening, low=low, high=high, close=price,
-                last_close=previous, lastp1d=previous, price=price, now=price, trade=price, pct=pct)
+                last_close=previous, lastp1d=previous, price=price, now=price, trade=price, pct=pct, percent=pct)
 
 
 def reference_watchlist(codes, frame, now, *, load_daily=True):
     """只读初始化参考数据，逐只保留已知的报价交易日。"""
-    from system_linkage_quotes import frame_quote_row
+    from system_linkage_quotes import frame_quote_row, quote_row_time
 
     today = now.date().isoformat()
     rows = []
     for code in codes:
         ipc = frame_quote_row(frame, code)
-        row = dict(code=code, name=ipc.get('name', '') if ipc is not None else '',
+        row = dict(code=code, name=_quote_name(ipc) if ipc is not None else '',
                    freshness='待行情')
-        ipc_day = _reference_date(ipc) if ipc is not None else ''
+        ipc_day, tick = quote_row_time(ipc) if ipc is not None else ('', None)
+        if tick and tick.date().isoformat() != ipc_day:
+            ipc_day = ''
         if ipc_day and ipc_day <= today:
             row = _reference_row(row, ipc, ipc_day, 'IPC参考')
+            if row.get('source') == 'IPC参考':
+                row['ticktime'] = tick.isoformat(sep=' ') if tick else None
         rows.append(row)
     return fill_reference_daily(rows, now) if load_daily else rows
 
 
-def fill_reference_daily(rows, now):
+def reference_is_current(row, target_day, *, after_close=False):
+    if not target_day or row.get('trade_date') != target_day:
+        return False
+    if not after_close or row.get('source') == '本地日线' or row.get('freshness') == '实时':
+        return True
+    from system_linkage_quotes import quote_row_time
+
+    _, tick = quote_row_time(row)
+    return tick is not None and tick.time() >= time(14, 59, 30)
+
+
+def fill_reference_daily(rows, now, *, target_day=None, after_close=False):
     today = now.date().isoformat()
     result = []
     for row in rows:
-        if row.get('trade_date') != today:
+        if not reference_is_current(row, target_day or today, after_close=after_close):
             code = row['code']
             try:
                 daily = _local_daily_quote(code, today)
             except (OSError, TypeError, ValueError) as exc:
                 logger.debug('读取 %s 本地日线失败: %s', code, exc)
                 daily = None
-            if daily and daily['trade_date'] > row.get('trade_date', ''):
+            if daily and (daily['trade_date'] > _reference_date(row)
+                          or (after_close and daily['trade_date'] == target_day == row.get('trade_date'))):
                 row = _reference_row(row, daily, daily['trade_date'], '本地日线')
         result.append(row)
     return result
@@ -160,15 +198,65 @@ def fill_reference_daily(rows, now):
 def merge_reference_quotes(rows, quotes, now):
     """以 TDX 快照补齐参考数据，抓取时间不用于推断交易日。"""
     today = now.date().isoformat()
+    from system_linkage_quotes import quote_row_time
+
     by_code = {str(q.get('code', '')).strip().zfill(6): q for q in quotes}
     for index, row in enumerate(rows):
         quote = by_code.get(row['code'])
         if quote is None:
             continue
         day = _reference_date(quote)
-        if day <= today and ('price' not in row or (day and day > row['trade_date'])):
+        tick = _tdx_quote_time(quote, now)
+        receipt = getattr(quote, 'received_ts', None)
+        if not day and tick and receipt is not None and getattr(quote, 'source_ts', 0) != receipt:
+            day = tick.date().isoformat()
+        if tick is not None and day:
+            quote = dict(quote, ticktime=tick.isoformat(sep=' '))
+        prior_day, prior_tick = quote_row_time(row)
+        newer_tick = (day == prior_day and row.get('source') != '本地日线'
+                      and tick is not None and (prior_tick is None or tick > prior_tick))
+        if day <= today and ('price' not in row or day > prior_day or (day and newer_tick)):
             rows[index] = _reference_row(row, quote, day, 'TDX参考')
     return rows
+
+
+def _tdx_quote_time(quote, now):
+    """Prefer source time; a response receipt alone cannot establish a live tick."""
+    try:
+        stamp = float(getattr(quote, 'source_ts', 0))
+        receipt = getattr(quote, 'received_ts', None)
+        day = _reference_date(quote)
+        if receipt is not None and stamp == receipt:
+            from ats.tdx_realtime_fetcher import _quote_source_ts
+
+            stamp = _quote_source_ts(quote, 0)
+        if not stamp:
+            # PyTDX supplies a local exchange clock, often without the leading hour zero.
+            raw_clock = str(quote.get('servertime', '')).strip()
+            clock = time.fromisoformat('0' + raw_clock if raw_clock[1:2] == ':' else raw_clock)
+            if clock.tzinfo is not None:
+                return None
+            captured = datetime.fromtimestamp(receipt) if receipt is not None else now
+            return datetime.combine(datetime.fromisoformat(day).date() if day else captured.date(), clock)
+        captured = datetime.fromtimestamp(stamp)
+        if not day or captured.date().isoformat() == day:
+            return captured
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def quote_session(tick):
+    clock = tick.hour * 10000 + tick.minute * 100 + tick.second
+    return 1 if 93000 <= clock <= 113030 else 2 if 125930 <= clock <= 150000 else 0
+
+
+def watchlist_quote_is_fresh(row, now, max_age, monotonic_now):
+    stamp = row.get('_quote_ts')
+    deadline = row.get('_expires_at')
+    return (stamp is not None and -30 <= now.timestamp() - stamp <= max_age
+            and (deadline is None or monotonic_now <= deadline)
+            and row.get('trade_date') == now.date().isoformat())
 
 
 def _strategy_codes(frame, expression):
@@ -202,6 +290,7 @@ class StrategyEvaluation:
     matches: set = field(default_factory=set)
     issues: dict = field(default_factory=dict)
     bases: dict = field(default_factory=dict)
+    dependencies: object = None
 
 
 def _watchlist_codes(frame):
@@ -209,14 +298,15 @@ def _watchlist_codes(frame):
     return pd.Index(codes.astype(str).str.strip().str.zfill(6), name='watchlist_code')
 
 
-def evaluate_watchlist(rows, frame, expression, *, live_only=False):
+def evaluate_watchlist(rows, frame, expression, *, live_only=False, now=None, max_quote_age=120):
     """以表格实际显示的行情字段计算策略，诊断时复用同一批输入。"""
-    from system_linkage_quotes import normalize_trade_date
+    from system_linkage_quotes import normalize_trade_date, quote_row_time
 
     evaluation = StrategyEvaluation()
     try:
         expression_tree = ast.parse(expression, mode='eval')
         dependencies = {node.id for node in ast.walk(expression_tree) if isinstance(node, ast.Name)}
+        evaluation.dependencies = dependencies
     except SyntaxError:
         dependencies = set()
     buckets = {}
@@ -253,6 +343,23 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False):
         basis = selected
         if use_ipc and dates is not None:
             peers = frame.loc[dates.eq(day)].copy(deep=False)
+            if live_only and now is not None and not peers.empty:
+                if 'ticktime' not in peers.columns:
+                    peers = peers.iloc[:0]
+                else:
+                    session = quote_session(now)
+                    times = {}
+
+                    def is_fresh(value):
+                        key = str(value)
+                        if key not in times:
+                            _, tick = quote_row_time({'dt': day, 'ticktime': value})
+                            times[key] = (tick is not None and tick.date() == now.date()
+                                          and quote_session(tick) == session
+                                          and -30 <= (now - tick).total_seconds() <= max_quote_age)
+                        return times[key]
+
+                    peers = peers.loc[peers['ticktime'].map(is_fresh)]
             peers.index = _watchlist_codes(peers)
             # 同日的其他股票仍可参与横截面计算，选中标的整行以展示快照为准。
             peers = peers.loc[~peers.index.isin(selected.index)]
@@ -261,7 +368,8 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False):
                 if 'code' not in peers.columns:
                     basis['code'] = basis.index
         evaluation.bases.update((row['code'], basis) for row in group)
-        fields = sorted(dependencies.intersection(set(basis.columns) | {'nhigh', 'nlow'}))
+        fields = sorted(dependencies.intersection(
+            set(basis.columns) | {'nhigh', 'nlow', 'tdx_main_wave', 'tdx_velocity_pct'}))
         for row in group:
             missing = [key for key in fields
                        if pd.api.types.is_scalar(row.get(key)) and pd.isna(row.get(key))]
@@ -314,57 +422,184 @@ def diagnose_watchlist_row(row, expression, evaluation):
 
 def live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quote_age=120):
     """收集全部有效实时报价，每只股票优先使用当前 TDX 行情。"""
-    from system_linkage_quotes import frame_quote_row, quote_row_status
+    from system_linkage_quotes import frame_quote_row, quote_row_status, quote_row_time
 
-    def ipc_ready(row):
-        if frame_age < 0 or frame_age > max_quote_age:
-            return False
-        return quote_row_status(row, now.date().isoformat(), market_active,
-                                0, now=now, max_age_seconds=max_quote_age) == 'ready'
+    today = now.date().isoformat()
+    session = quote_session(now)
 
     by_code = {str(q.get('code', '')).strip().zfill(6): q for q in quotes}
     rows = []
     unavailable = 0
     for code in codes:
         ipc = frame_quote_row(frame, code)
-        has_ipc_quote = ipc_ready(ipc)
+        ipc_time = None
+        if (0 <= frame_age <= max_quote_age and
+                quote_row_status(ipc, today, market_active, 0, now=now, max_age_seconds=max_quote_age) == 'ready'):
+            _, tick = quote_row_time(ipc)
+            if quote_session(tick) == session and _quote_fields(ipc, 'IPC') is not None:
+                ipc_time = tick
         q = by_code.get(code)
-        source = None
-        if q is not None and market_active:
-            try:
-                stamp = float(getattr(q, 'source_ts', 0))
-                age = now.timestamp() - stamp
-                captured = datetime.fromtimestamp(stamp)
-                clock = captured.hour * 10000 + captured.minute * 100 + captured.second
-                qday = _reference_date(q) or captured.date().isoformat()
-                if (qday == now.date().isoformat() and -30 <= age <= max_quote_age
-                        and (93000 <= clock <= 113030 or 125930 <= clock <= 150000)):
-                    source = 'TDX'
-            except (ValueError, TypeError, OverflowError, OSError):
-                pass
-        fields = _quote_fields(q, 'TDX') if source else None
-        if source and fields is None:
-            source = None
-        if source is None:
-            if has_ipc_quote:
-                q, source = ipc, 'IPC'
-                fields = _quote_fields(q, source)
-            else:
-                unavailable += 1
-                continue
+        tick = _tdx_quote_time(q, now) if q is not None and market_active else None
+        fields = None
+        if (tick is not None and tick.date() == now.date() and session and quote_session(tick) == session
+                and -30 <= (now - tick).total_seconds() <= max_quote_age):
+            fields = _quote_fields(q, 'TDX')
+        source = 'TDX'
+        if fields is None and ipc_time is not None:
+            tick, fields, source = ipc_time, _quote_fields(ipc, 'IPC'), 'IPC'
         if fields is None:
             unavailable += 1
             continue
         # 静态名称允许回填；动态指标只能来自当前且有效的 IPC 行情。
-        result = dict(ipc) if has_ipc_quote else {}
-        if ipc is not None and 'name' not in result:
-            result['name'] = ipc.get('name', '')
-        result.update(_display_quote(fields))
-        result.update(code=code, source=source,
-                      trade_date=now.date().isoformat(), freshness='实时')
+        result = dict(ipc) if ipc_time is not None else {}
+        result['name'] = _quote_name(ipc) if ipc is not None else ''
+        if source == 'TDX':
+            result.pop('volume', None)
+            result.update(vol=q.get('vol'), amount=q.get('amount'),
+                          indicator_time=ipc_time.isoformat(sep=' ') if ipc_time else None)
+        display = _display_quote(fields)
+        if source == 'TDX' and ipc_time is not None:
+            static = {'code', 'name', 'dt', 'date', 'trade_date', 'ticktime', 'source', 'freshness',
+                      'vol', 'amount', 'indicator_time', 'sector', 'category', 'industry', 'concept'}
+            result['_indicator_fields'] = set(result).difference(display, static)
+            result['_indicator_ts'] = ipc_time.timestamp()
+        result.update(display)
+        result.update(code=code, source=source, trade_date=today, freshness='实时',
+                      ticktime=tick.isoformat(sep=' '), _quote_ts=tick.timestamp())
         rows.append(result)
     rows.sort(key=lambda row: row['pct'], reverse=True)
     return rows, unavailable
+
+
+def _wave_context(bars, previous_day):
+    from system_linkage_quotes import normalize_trade_date
+
+    if bars is None or bars.empty or not {'close', 'high'}.issubset(bars.columns):
+        return None
+    dates = next((bars[name] for name in ('date', 'datetime') if name in bars.columns), bars.index)
+    sessions = {day: (close, high) for date, close, high in zip(dates, bars['close'], bars['high'])
+                if (day := normalize_trade_date(date)) and day <= previous_day}
+    days = sorted(sessions)[-21:]
+    if len(days) < 21 or days[-1] != previous_day:
+        return None
+    closes, highs = zip(*(sessions[day] for day in days))
+    if not all(isinstance(value, Real) and math.isfinite(value) and value > 0
+               for value in (*closes, *highs)):
+        return None
+    return dict(ma5=sum(closes[-5:]) / 5, ma10=sum(closes[-10:]) / 10, ma20=sum(closes[-20:]) / 20,
+                ret20d=(closes[-1] / closes[0] - 1) * 100,
+                days_since_high=19 - highs[-20:].index(max(highs[-20:])))
+
+
+class WatchlistAnalytics:
+    """TDX-only enrichment owned by the dialog's TDX worker."""
+
+    def __init__(self):
+        self.day = None
+        self.history = {}
+        self.segment_opens = {}
+        self.samples = {}
+        self.retries = {}
+        self.last_request = {}
+
+    def update(self, rows, fetcher, mode, now, *, cancelled):
+        from JohnsonUtil import commonTips as cct
+        from ats.fusion.structure import MAIN_WAVE, classify
+        from system_linkage_quotes import normalize_trade_date
+
+        day = now.date().isoformat()
+        if day != self.day:
+            self.day = day
+            self.history.clear()
+            self.segment_opens.clear()
+            self.samples.clear()
+            self.retries.clear()
+            self.last_request.clear()
+        previous_day = normalize_trade_date(cct.get_last_trade_date(day))
+        budget = 3
+        monotonic_now = monotonic()
+        # Give missing data on later stocks a chance if the shared connection is slow.
+        tdx_rows = sorted((row for row in rows if row['source'] == 'TDX'),
+                          key=lambda row: self.last_request.get(row['code'], 0))
+        for row in tdx_rows:
+            if cancelled():
+                return
+            code = row['code']
+            context = self.history.get(code)
+            ready = monotonic_now >= self.retries.get(code, -30) + 30
+            try:
+                if context is None and previous_day and ready:
+                    context = _wave_context(_read_local_daily(code, 24), previous_day)
+                    if context is None and budget and hasattr(fetcher, 'fetch_kline_bars'):
+                        budget -= 1
+                        self.last_request[code] = monotonic()
+                        daily = fetcher.fetch_kline_bars(code, 'day', count=24, source='tdx',
+                                                        merge_today_snapshot=False)
+                        context = _wave_context(daily, previous_day)
+                    if context is not None:
+                        self.history[code] = context
+                    else:
+                        self.retries[code] = monotonic_now
+            except (OSError, TypeError, ValueError):
+                logger.debug('读取 %s 主升浪日线失败', code, exc_info=True)
+                self.retries[code] = monotonic_now
+            if context is not None:
+                row['tdx_main_wave'] = classify(context, row['price'], row['pct']) == MAIN_WAVE
+            row['tdx_structure'] = ('待历史' if context is None else '主升浪' if row['tdx_main_wave'] else '未形成')
+
+            try:
+                baseline, used_request = self._velocity_base(row, fetcher, mode, budget > 0)
+                budget -= int(used_request)
+            except (OSError, TypeError, ValueError):
+                logger.debug('读取 %s 涨速基准失败', code, exc_info=True)
+                baseline = None
+            if baseline is not None:
+                row['tdx_velocity_pct'] = round((row['price'] - baseline) / row['last_close'] * 100, 2)
+
+    def _velocity_base(self, row, fetcher, mode, allow_request):
+        from ats.tdx_realtime_fetcher import get_trading_segment_info
+
+        code, ts = row['code'], row['_quote_ts']
+        tick = datetime.fromtimestamp(ts)
+        session = quote_session(tick)
+        samples = self.samples.get(code)
+        if samples is None or samples[0] != session:
+            samples = (session, deque(maxlen=90))
+            self.samples[code] = samples
+        history = samples[1]
+        while history and ts - history[0][0] > 90:
+            history.popleft()
+        if not history or ts > history[-1][0]:
+            history.append((ts, row['price']))
+        if mode == '60s':
+            ages = [(abs(ts - sample - 60), price) for sample, price in history if 45 <= ts - sample <= 90]
+            return (min(ages, key=lambda pair: pair[0])[1] if ages else None), False
+        if not mode:
+            return None, False
+        # 11:30 与 15:00 的端点仍属于各自的最后一个连续交易分段。
+        segment_ts = ts
+        if tick.time() >= time(15, 0) or (session == 1 and tick.time() >= time(11, 30)):
+            edge = time(15, 0) if session == 2 else time(11, 30)
+            segment_ts = datetime.combine(tick.date(), edge).timestamp() - 1
+        key, _, start, end = get_trading_segment_info(segment_ts, mode)
+        if key.startswith('09:30') or mode == 'day_open':
+            return row['open'], False
+        if not start <= ts <= end:
+            return None, False
+        cache_key = code, start
+        if cache_key in self.segment_opens:
+            return self.segment_opens[cache_key], False
+        attempt = self.retries.get(cache_key, -30)
+        if (not allow_request or ts < start + 300 or monotonic() < attempt + 30
+                or not hasattr(fetcher, '_get_segment_open_from_tdx')):
+            return None, False
+        self.retries[cache_key] = monotonic()
+        self.last_request[code] = self.retries[cache_key]
+        baseline = fetcher._get_segment_open_from_tdx(code, start, end, ts, require_first_bar=True)
+        if math.isfinite(baseline) and baseline > 0:
+            self.segment_opens[cache_key] = baseline
+            return baseline, True
+        return None, True
 
 
 def filter_watchlist(codes, quotes, frame, frame_age, now, market_active,
