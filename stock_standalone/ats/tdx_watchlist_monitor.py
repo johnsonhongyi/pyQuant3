@@ -37,7 +37,7 @@ def read_watchlist(path, *, rejected=None):
         beijing = text.startswith(('43', '82', '83', '87', '88', '89', '920'))
         expected = ('0', '2') if beijing else ('1',) if text.startswith('6') else ('0',)
         if (not re.fullmatch(r"(?:[03468][0-9]{5}|920[0-9]{3})", text)
-                or text.startswith('399') or (market is not None and market not in expected)):
+                or text.startswith(('399', '899')) or (market is not None and market not in expected)):
             if rejected is not None:
                 rejected.append(original)
         elif text not in seen:

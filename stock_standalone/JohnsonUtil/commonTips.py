@@ -6088,10 +6088,12 @@ def write_evalcmd2file(file_path: str, content: str) -> bool:
         write_unicode_file(file_path, contents)
     return True
 
-def write_to_blocknew(p_name, data, append=True, doubleFile=False, keep_last=None,dfcf=False,reappend=True):
+def write_to_blocknew(p_name, data, append=True, doubleFile=False, keep_last=None,dfcf=False,reappend=True, *, mirror=True):
     # fname=p_name
     # writename=r'D:\MacTools\WinTools\zd_dxzq\T0002'
     write_to_blocknew_2025(p_name, data, append=append, doubleFile=doubleFile, keep_last=keep_last,dfcf=dfcf,reappend=reappend)
+    if not mirror:
+        return
     if not isMac():
         blocknew_path=get_tdx_dir_blocknew_dxzq(p_name)
         if blocknew_path and os.path.exists(os.path.dirname(blocknew_path)):

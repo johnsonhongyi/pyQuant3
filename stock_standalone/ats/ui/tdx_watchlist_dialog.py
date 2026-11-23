@@ -2,6 +2,7 @@
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -13,7 +14,7 @@ from PyQt6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QMod
                           QObject, QRect, QSignalBlocker, QTimer, Qt, pyqtSignal)
 from PyQt6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-                             QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                             QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                              QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QStatusBar, QTabWidget,
                              QTableView, QToolButton, QVBoxLayout, QWidget)
 
@@ -308,6 +309,7 @@ class _Result(QObject):
     preview = pyqtSignal(object)
     finished = pyqtSignal(object)
     linkage_finished = pyqtSignal(str, bool)
+    block_saved = pyqtSignal(str, int, str)
     diagnostic_ready = pyqtSignal(object)
 
 
@@ -367,6 +369,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._sector_filter = None
         self._pending_linkage = None
         self._pipe_busy = False
+        self._saving_block = False
         self._native_moving = False
         self._activate_message = 0
         if os.name == 'nt':
@@ -385,6 +388,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._result.preview.connect(self._on_preview)
         self._result.finished.connect(self._on_result)
         self._result.linkage_finished.connect(self._on_pipe_linkage_finished)
+        self._result.block_saved.connect(self._on_block_saved)
         self._result.diagnostic_ready.connect(self._show_diagnostic)
         self._magnetic_dock = bind_qt_magnetic_dock(self, title='TDX自选监控')
         self.snap_timer = QTimer(self)
@@ -489,10 +493,14 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.refresh_button = QPushButton('全量刷新')
         self.refresh_button.setObjectName('watchlistRefresh')
         self.refresh_button.setToolTip('重读选中板块。开启 TDX 时重取全部自选报价，关闭时向 TK 请求 IPC 全量行情。')
+        self.save_block_button = QPushButton('另存为板块…')
+        self.save_block_button.setToolTip('按表格当前显示顺序导出股票，手动选择通达信 .blk 文件。')
+        self.save_block_button.setEnabled(False)
+        self.save_block_button.clicked.connect(self._save_block_as)
         save.clicked.connect(self._save_strategy)
         self.delete_strategy_button.clicked.connect(self._delete_strategy)
         self.refresh_button.clicked.connect(self._refresh_all)
-        for button in (save, self.delete_strategy_button, self.refresh_button):
+        for button in (save, self.delete_strategy_button, self.save_block_button, self.refresh_button):
             filters.addWidget(button)
         self._load_strategies(config)
         self._applied_expression = self.strategy.currentText().strip() or DEFAULT_EXPRESSION
@@ -512,6 +520,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setDefaultSectionSize(76)
         self._model = _WatchlistModel(self)
+        self._model.modelReset.connect(self._update_save_block_button)
         pinned = config.get('tdx_watchlist_pinned_codes')
         if isinstance(pinned, list):
             self._model.pinned_codes = {code for code in pinned if isinstance(code, str)}
@@ -808,6 +817,84 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             with QSignalBlocker(self._block_actions[path]):
                 self._block_actions[path].setChecked(True)
         self._path_changed()
+
+    def _update_save_block_button(self):
+        self.save_block_button.setEnabled(bool(self._model.rows) and not self._saving_block)
+
+    def _save_block_as(self):
+        if self._saving_block or not self._model.rows:
+            return
+        codes = list(dict.fromkeys(row['code'] for row in self._model.rows))
+        path, _ = QFileDialog.getSaveFileName(
+            self, f'另存 {len(codes)} 只股票为通达信板块', self._block_picker_directory(),
+            '通达信板块 (*.blk)', options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return
+        _, suffix = os.path.splitext(path)
+        if not suffix:
+            path += '.blk'
+        elif suffix.lower() != '.blk':
+            QMessageBox.warning(self, '无法保存板块', '请选择扩展名为 .blk 的文件。')
+            return
+        path = os.path.abspath(path)
+        overwrite = os.path.lexists(path)
+        if overwrite and QMessageBox.question(
+            self, '覆盖通达信板块', f'将用 {len(codes)} 只股票覆盖这个板块。\n{path}',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+
+        self._saving_block = True
+        self._update_save_block_button()
+        signal = self._result
+
+        def save():
+            temporary = None
+            error = ''
+            try:
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), suffix='.tmp', delete=False) as stream:
+                    temporary = stream.name
+                cct.write_to_blocknew(temporary, codes, append=False, keep_last=0, mirror=False)
+                if overwrite:
+                    os.replace(temporary, path)
+                elif os.name == 'nt':
+                    os.rename(temporary, path)
+                else:
+                    os.link(temporary, path)
+            except Exception as exc:
+                logger.exception('另存通达信板块失败: %s', path)
+                error = str(exc) or type(exc).__name__
+            finally:
+                if temporary is not None:
+                    try:
+                        os.unlink(temporary)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        logger.warning('无法清理板块导出临时文件: %s', temporary, exc_info=True)
+            try:
+                signal.block_saved.emit(path, len(codes), error)
+            except RuntimeError:
+                pass
+
+        try:
+            threading.Thread(target=save, name='TdxWatchlistExport', daemon=True).start()
+        except RuntimeError as exc:
+            self._on_block_saved(path, len(codes), str(exc))
+
+    def _on_block_saved(self, path, count, error):
+        self._saving_block = False
+        self._update_save_block_button()
+        if not self.isVisible():
+            return
+        name = os.path.basename(path)
+        if error:
+            self._set_status(f'保存板块失败 · {name}')
+            QMessageBox.warning(self, '保存板块失败', f'{path}\n{error}')
+        else:
+            self._set_status(f'已保存 {count} 只股票至 {name}')
 
     def _remove_path(self):
         for path in self._selected_paths():
