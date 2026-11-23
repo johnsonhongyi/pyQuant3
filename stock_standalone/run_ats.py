@@ -227,9 +227,13 @@ def main():
     app.aboutToQuit.connect(flush_archives)
 
     def shutdown_alert_notifier():
+        if getattr(window, '_exit_cleanup_complete', False):
+            return
         try:
-            from ats.alert_notifier import get_alert_notifier
-            get_alert_notifier().shutdown()
+            from ats.alert_notifier import AlertNotifier
+            notifier = AlertNotifier._instance
+            if notifier is not None:
+                notifier.shutdown()
         except Exception:
             pass
     app.aboutToQuit.connect(shutdown_alert_notifier)
@@ -274,6 +278,19 @@ def main():
     finally:
         stop_performance_trace()
     if is_packaged_env():
+        os._exit(exit_code if isinstance(exit_code, int) else 0)
+    if (os.name == 'nt' and __name__ == '__main__'
+            and getattr(window, '_exit_cleanup_complete', False)):
+        # SIP can crash in native finalization after Qt has already closed.
+        # Drain buffered logs before leaving through the process entry point.
+        import logging
+        logging.shutdown()
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                try:
+                    stream.flush()
+                except (OSError, ValueError):
+                    pass
         os._exit(exit_code if isinstance(exit_code, int) else 0)
     return exit_code
 

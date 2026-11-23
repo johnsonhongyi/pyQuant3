@@ -3524,7 +3524,8 @@ class ATSMainWindow(QMainWindow):
             from ats.capital_dragon_engine import CapitalDragonEngine
             tdx_intv = float(getattr(cct, 'ats_tdx_interval', 30.0) or 30.0)
             tdx_intv = max(30.0, tdx_intv)
-            CapitalDragonEngine.get_instance().start_market_summary_bg_updater(
+            self._market_summary_engine = CapitalDragonEngine.get_instance()
+            self._market_summary_engine.start_market_summary_bg_updater(
                 interval_sec=tdx_intv, on_updated=self._market_summary_ready.emit)
         except Exception as _e_bg:
             logger.debug(f"[ATSMainWindow] 启动大盘摘要后台线程异常: {_e_bg}")
@@ -7726,6 +7727,10 @@ class ATSMainWindow(QMainWindow):
                      ('final config', lambda: flush_config_writer(
                          timeout_sec=max(0.0, deadline - time.monotonic()))),
                      ('final archives', flush_archives)]
+            summary_engine = getattr(self, '_market_summary_engine', None)
+            if summary_engine is not None:
+                tasks.insert(0, ('market summary', lambda: summary_engine.stop_market_summary_bg_updater(
+                    timeout_sec=max(0.0, deadline - time.monotonic()))))
             self._exit_cleanup_drain = ShutdownDrain(tasks, deadline)
             event.ignore()
             QTimer.singleShot(25, self._retry_close_after_workers)
@@ -7766,11 +7771,6 @@ class ATSMainWindow(QMainWindow):
         notifier = AlertNotifier._instance
         if notifier is None:
             return True
-        try:
-            if hasattr(notifier, "shutdown"):
-                notifier.shutdown()
-        except Exception:
-            pass
         return notifier._stop_voice_workers(self._exit_cleanup_deadline)
 
     def closeEvent(self, event):
@@ -8171,7 +8171,9 @@ class ATSMainWindow(QMainWindow):
         # 彻底关闭并销毁 AlertNotifier 的系统托盘图标 (消除任务栏绿色小圆点常驻)
         try:
             from ats.alert_notifier import AlertNotifier
-            AlertNotifier.get_instance().shutdown()
+            notifier = AlertNotifier._instance
+            if notifier is not None:
+                notifier.shutdown()
         except Exception as e:
             print(f"[ATSMainWindow] Error shutting down AlertNotifier: {e}")
 

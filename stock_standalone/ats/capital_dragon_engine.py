@@ -284,11 +284,12 @@ class CapitalDragonEngine:
         # ─── 大盘摘要后台独立线程缓存（主线程只读，0阻塞）─────────────────────────
         # _bg_market_summary_cache: 最新计算完成的摘要，主线程只读（无锁读取可接受）
         # _bg_market_summary_ts: 缓存写入时间戳
-        # _bg_updater_running: 防止重复启动后台线程
         self._bg_market_summary_cache: Dict[str, Any] = {}
         self._bg_market_summary_ts: float = 0.0
-        self._bg_updater_running: bool = False
         self._bg_updater_lock = threading.Lock()
+        self._bg_updater_thread = None
+        self._bg_updater_stop = threading.Event()
+        self._market_summary_callbacks = []
 
     def get_cached_report(self, max_age: float = 5.0, df_check: Optional[pd.DataFrame] = None, fallback_stale: bool = False) -> Optional[Dict[str, Any]]:
         """获取最近缓存的分析报告 (零开销，极速，支持 fallback_stale 宽松回退模式避免主线程卡死)"""
@@ -1704,43 +1705,55 @@ class CapitalDragonEngine:
         if interval_sec is None:
             interval_sec = float(getattr(cct, 'ats_tdx_interval', 5.0) or 5.0)
 
-        with self._bg_updater_lock:
-            if on_updated is not None:
-                callbacks = getattr(self, '_market_summary_callbacks', [])
-                if on_updated not in callbacks:
-                    callbacks.append(on_updated)
-                self._market_summary_callbacks = callbacks
-            if self._bg_updater_running:
-                return
-            self._bg_updater_running = True
-
         def _loop():
             init_intv = float(getattr(cct, 'ats_tdx_interval', interval_sec) or interval_sec)
             logger.info(f"[CapitalDragonEngine] 大盘摘要后台刷新线程已启动 (基准间隔 {init_intv}s, 动态跟随 cct.ats_tdx_interval)")
             from ats.tdx_realtime_fetcher import is_trading_time
             cold_start = True
-            while True:
+            while not self._bg_updater_stop.is_set():
                 cur_intv = float(getattr(cct, 'ats_tdx_interval', interval_sec) or interval_sec)
                 is_trading = False
                 try:
                     is_trading, _ = is_trading_time()
                     if not is_trading and not cold_start:
-                        time.sleep(max(60.0, cur_intv))
+                        self._bg_updater_stop.wait(max(60.0, cur_intv))
                         continue
                     self._compute_market_summary_bg()
                 except Exception as e_loop:
                     logger.debug(f"[CapitalDragonEngine] 后台摘要刷新异常: {e_loop}")
                 finally:
-                    if cold_start or is_trading:
+                    if (cold_start or is_trading) and not self._bg_updater_stop.is_set():
                         cold_start = False
-                        for callback in tuple(getattr(self, '_market_summary_callbacks', [])):
+                        with self._bg_updater_lock:
+                            callbacks = tuple(self._market_summary_callbacks)
+                        for callback in callbacks:
                             try:
                                 callback()
                             except Exception as exc:
                                 logger.debug('Market summary receiver unavailable: %s', exc)
-                time.sleep(cur_intv)
+                self._bg_updater_stop.wait(cur_intv)
 
-        t = threading.Thread(target=_loop, daemon=True, name="MarketSummaryBgUpdater")
-        t.start()
+        with self._bg_updater_lock:
+            worker = self._bg_updater_thread
+            if worker is not None and worker.is_alive() and self._bg_updater_stop.is_set():
+                return
+            if on_updated is not None and on_updated not in self._market_summary_callbacks:
+                self._market_summary_callbacks.append(on_updated)
+            if worker is not None and worker.is_alive():
+                return
+            self._bg_updater_stop.clear()
+            self._bg_updater_thread = threading.Thread(
+                target=_loop, daemon=True, name="MarketSummaryBgUpdater")
+            self._bg_updater_thread.start()
+
+    def stop_market_summary_bg_updater(self, timeout_sec: float) -> bool:
+        with self._bg_updater_lock:
+            self._bg_updater_stop.set()
+            self._market_summary_callbacks.clear()
+            worker = self._bg_updater_thread
+        if worker is None:
+            return True
+        worker.join(timeout=max(0.0, timeout_sec))
+        return not worker.is_alive()
 
 

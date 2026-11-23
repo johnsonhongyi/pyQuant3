@@ -672,15 +672,16 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
     def _stop_voice_workers(self, deadline):
         """Background shutdown drain; never create a voice singleton to stop it."""
-        wait_sec = min(0.8, max(0.0, deadline - time.monotonic()))
+        join_until = min(deadline, time.monotonic() + 0.8)
         with self._voice_lock:
             workers = list(self._voice_threads)
-            self._voice_threads.clear()
         for worker in workers:
             try:
-                worker.join(timeout=wait_sec)
+                worker.join(timeout=max(0.0, join_until - time.monotonic()))
             except Exception:
                 pass
+        with self._voice_lock:
+            self._voice_threads = [worker for worker in self._voice_threads if worker.is_alive()]
         import sys
         module = sys.modules.get('alert_manager')
         manager_class = getattr(module, 'AlertManager', None)
@@ -1605,7 +1606,9 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
 
     def shutdown(self):
-        """彻底安全注销 AlertNotifier，清空排队队列并终止所有语音子线程与托盘"""
+        """在 UI 线程关闭通知界面并通知语音线程停止。"""
+        if getattr(self, '_is_shutdown', False):
+            return
         self._is_shutdown = True
         self._shutting_down = True
         self._voice_stop_event.set()
@@ -1627,14 +1630,13 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             logger.debug(f"Error hiding tray_icon: {e}")
         with self._voice_lock:
             self._notify_queue.clear()
-            self._voice_threads.clear()
         if hasattr(self, '_current_toast') and self._current_toast is not None:
             try:
                 self._current_toast.close()
             except Exception:
                 pass
             self._current_toast = None
-        logger.info("✅ AlertNotifier 已彻底注销并终止后台语音线程")
+        logger.info("AlertNotifier 已关闭通知界面并请求停止语音")
 
     @classmethod
     def reset_instance_for_testing(cls):
