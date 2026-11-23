@@ -334,7 +334,8 @@ class EvaluationStore:
         temporary = None
         try:
             with self._lock:
-                dirty = [(path, safe_deepcopy(entry['value']))
+                dirty = [(path, safe_deepcopy(entry['value']), entry.get('kind'),
+                          list(entry.get('coalesced', {}).items()))
                          for path, entry in self._cache.items() if entry.get('dirty')]
             if not dirty:
                 try:
@@ -345,24 +346,23 @@ class EvaluationStore:
                 return True
 
             entries = []
-            for path, value in dirty:
+            for path, value, kind, coalesced in dirty:
                 version = _version(path)
                 entries.append({
                     'path': path,
                     'value': value,
                     'base_version': list(version) if version else None,
+                    'kind': kind,
+                    'coalesced': coalesced,
                 })
-            payload = json.dumps(
-                {'format_version': 1, 'entries': entries},
-                ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
-            if len(payload) > 16 * 1024 * 1024:
-                raise ValueError('archive_recovery_size_limit')
             directory = os.path.dirname(recovery_path)
             os.makedirs(directory, exist_ok=True)
             fd, temporary = tempfile.mkstemp(prefix='.ats_archive_recovery_', dir=directory)
             with os.fdopen(fd, 'wb') as raw:
                 with gzip.GzipFile(fileobj=raw, mode='wb', compresslevel=3) as packed:
-                    packed.write(payload)
+                    encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+                    for chunk in encoder.iterencode({'format_version': 1, 'entries': entries}):
+                        packed.write(chunk.encode('utf-8'))
                 raw.flush()
                 os.fsync(raw.fileno())
             from ats.persistence_lock import replace_with_retry
@@ -394,7 +394,7 @@ class EvaluationStore:
                 payload = json.load(source)
             if payload.get('format_version') != 1 or not isinstance(payload.get('entries'), list):
                 raise ValueError('unsupported archive recovery journal')
-            from ats.storage_archive import write_json_gzip
+            from ats.storage_archive import write_json_gzip, append_jsonl_gzip
         except Exception:
             import logging
             logging.getLogger('ATS.ArchiveCache').exception(
@@ -422,14 +422,40 @@ class EvaluationStore:
                     if existing and existing.get('dirty'):
                         stale_entry = True
                         continue
-                    self._remember(path, dict(
+                    kind = item.get('kind')
+                    if 'kind' not in item and path.lower().endswith('.jsonl') and isinstance(value, list):
+                        kind = 'append'
+                    if kind not in (None, 'append'):
+                        raise ValueError('unsupported recovery entry kind')
+                    coalesced = {}
+                    if kind == 'append':
+                        if not isinstance(value, list):
+                            raise ValueError('invalid append recovery value')
+                        for key, index in item.get('coalesced', []):
+                            if isinstance(key, list):
+                                key = tuple(key)
+                            if not isinstance(index, int) or not 0 <= index < len(value):
+                                raise ValueError('invalid recovery coalesce index')
+                            coalesced[key] = index
+                    if kind == 'append':
+                        writer = append_jsonl_gzip
+                    elif os.path.basename(path).startswith('next_day_anomaly_'):
+                        from next_day_anomaly_watch import _persist_archive
+                        writer = _persist_archive
+                    else:
+                        writer = write_json_gzip
+                    remembered = self._remember(path, dict(
                         version=current,
                         value=value,
-                        writer=write_json_gzip,
+                        writer=writer,
+                        kind=kind,
+                        coalesced=coalesced,
                         last_write=time.monotonic() - WRITE_INTERVAL,
                         close_date=self._saved_close_day(path),
                         dirty=True,
                     ))
+                    if not remembered:
+                        raise ValueError('recovery cache capacity exceeded')
                     if not self._started:
                         self._started = True
                         threading.Thread(target=self._flush_loop, daemon=True,
