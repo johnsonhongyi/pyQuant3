@@ -256,6 +256,10 @@ class ATSWindowManager:
             if miner and not _safe_isdeleted(miner) and (miner.isVisible() or getattr(miner, "is_hidden_state", False)):
                 windows["sector_rotation_miner_dialog"] = miner
 
+            watchlist = getattr(mw, "_tdx_watchlist_dialog", None)
+            if watchlist and not _safe_isdeleted(watchlist) and (watchlist.isVisible() or getattr(watchlist, "is_hidden_state", False)):
+                windows["tdx_watchlist_dialog"] = watchlist
+
             # 2.7 涨跌分布个股明细窗口列表
             dist_chart = getattr(mw, "dist_chart", None)
             if dist_chart and hasattr(dist_chart, "_active_dialogs"):
@@ -441,6 +445,8 @@ class ATSWindowManager:
                     "rel_w": rel_w,
                     "rel_h": rel_h,
                 }
+                if win_name == "tdx_watchlist_dialog":
+                    pos_item["compact_geometry"] = True
                 # 记录折叠与置顶附加状态 (防御普通对象与 Mock)
                 hidden_st = getattr(win, "is_hidden_state", None)
                 if isinstance(hidden_st, bool):
@@ -749,6 +755,10 @@ class ATSWindowManager:
                 if hasattr(mw, "open_sector_rotation_miner"):
                     mw.open_sector_rotation_miner()
                     return getattr(mw, "_sector_rotation_miner_win", None)
+            elif win_name == "tdx_watchlist_dialog" or cls_name == "TdxWatchlistDialog":
+                if hasattr(mw, "open_tdx_watchlist_monitor"):
+                    mw.open_tdx_watchlist_monitor()
+                    return getattr(mw, "_tdx_watchlist_dialog", None)
 
             # 5. 全球外盘看板
             elif win_name == "global_market_dialog" or cls_name == "GlobalMarketDialog":
@@ -962,6 +972,11 @@ class ATSWindowManager:
                     target_scr_idx = pos.get("screen_idx")
                     rx, ry, rw, rh = self.clamp_to_screens_qt(x, y, w, h, cascade_idx=cascade_counter,
                                                               target_screen_idx=target_scr_idx)
+                    if win_name == "tdx_watchlist_dialog":
+                        rect = target_win.fit_restore_geometry(
+                            QRect(rx, ry, rw, rh), legacy=not pos.get("compact_geometry"),
+                        )
+                        rx, ry, rw, rh = rect.getRect()
                     cascade_counter += 1
 
                     dock = getattr(target_win, "_magnetic_dock", None)

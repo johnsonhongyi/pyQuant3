@@ -17627,6 +17627,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         for key, titles in (
             ('ats_terminal', ('🛡️ ATS v2 智能自治股票交易终端 (Autonomous Trading Terminal)',)),
             ('multi_period', ('多周期联动策略筛选器', '⏱️ 多周期交叉筛选与诊断系统')),
+            ('tdx_watchlist', ('TDX自选股监控',)),
             ('sector_rotation', ('🔥 板块轮动前排引导与资金主线回踩启动深挖工作台',
                                  '🔄 板块轮动前排引导与资金主线回踩启动深挖工作台',
                                  '板块轮动前排引导与资金主线回踩启动深挖工作台')),
@@ -17645,6 +17646,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 break
         for key, hwnd in tuple(result.items()):
             if hwnd and not (user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd)):
+                if key == 'tdx_watchlist' and user32.IsWindow(hwnd):
+                    try:
+                        from tk_gui_modules.magnetic_dock import CrossProcessDockRegistry
+                        registry = CrossProcessDockRegistry()
+                        entries = registry._prune_stale(registry._read_raw().get('entries', {}), time.time())
+                        if any(int(info.get('hwnd', 0) or 0) == int(hwnd)
+                               and info.get('is_hidden') for info in entries.values()
+                               if isinstance(info, dict)):
+                            continue
+                    except (OSError, TypeError, ValueError):
+                        logger.warning('读取自选监控磁吸状态失败', exc_info=True)
                 result[key] = 0
         return result
 
@@ -18086,6 +18098,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if external_hwnd and external_hwnd not in current_visible_hwnds:
             current_visible_hwnds.append(external_hwnd)
             name_map[external_hwnd] = '🔄 板块轮动回踩深挖 (SectorRotationMiner)'
+
+        external_hwnd = external.get('tdx_watchlist', 0)
+        if external_hwnd and external_hwnd not in current_visible_hwnds:
+            current_visible_hwnds.append(external_hwnd)
+            name_map[external_hwnd] = 'TDX自选股监控'
 
         # 10. 概念放量监控子窗口 (Tk - self.monitor_windows 中的所有有效 toplevel 窗口)
         if hasattr(self, 'monitor_windows') and self.monitor_windows:

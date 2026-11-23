@@ -648,7 +648,7 @@ def get_magnetic_keywords() -> list:
     default_keywords = [
         "SignalDashboardPanel", "SignalDashboard", "策略信号分类仪表盘", 
         "信号仪表盘", "Signal_Dashboard", "涨跌分布个股明细",
-        "预警个股异动明细", "异动明细", "加速龙头跟踪器", "龙头跟踪器"
+        "预警个股异动明细", "异动明细", "加速龙头跟踪器", "龙头跟踪器", "TDX自选股监控"
     ]
     try:
         cfg_path = get_conf_path("window_layout_config.json")

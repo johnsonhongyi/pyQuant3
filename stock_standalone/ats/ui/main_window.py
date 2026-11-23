@@ -2333,6 +2333,11 @@ class ATSMainWindow(QMainWindow):
         self.btn_sector_miner.clicked.connect(self.open_sector_rotation_miner)
         toolbar.addWidget(self.btn_sector_miner)
 
+        self.btn_tdx_watchlist = QPushButton("自选监控")
+        self.btn_tdx_watchlist.setToolTip("监控自选文件中开盘即最低且高点超过昨收的个股")
+        self.btn_tdx_watchlist.clicked.connect(self.open_tdx_watchlist_monitor)
+        toolbar.addWidget(self.btn_tdx_watchlist)
+
         self.btn_fusion_ladder = QPushButton("梯🧬")
         self.btn_fusion_ladder.setToolTip("融合梯度监视器：实时影子 / 回放 / 回补 (完全独立非模态)")
         self.btn_fusion_ladder.setStyleSheet("QPushButton { background-color: #2a1e3a; color: #c8a2ff; font-weight: bold; border: 1px solid #a97bff; border-radius: 3px; padding: 1px 3px; font-size: 8.5pt; } QPushButton:hover { background-color: #a97bff; color: #000; }")
@@ -6632,6 +6637,11 @@ class ATSMainWindow(QMainWindow):
             qss = DARK_THEME_QSS
             qss = re.sub(r'font-size:\s*\d+(\.\d+)?pt;', f'font-size: {size}pt;', qss)
             self.setStyleSheet(qss)
+            watchlist = getattr(self, '_tdx_watchlist_dialog', None)
+            if watchlist is not None:
+                from PyQt6.sip import isdeleted
+                if not isdeleted(watchlist):
+                    watchlist.sync_ats_style()
             
             from ats.ui.styles import apply_dark_tooltip_palette
             apply_dark_tooltip_palette(self)
@@ -8738,6 +8748,24 @@ class ATSMainWindow(QMainWindow):
             return
         from ats.ui.sector_rotation_miner_dialog import open_sector_rotation_miner_dialog
         open_sector_rotation_miner_dialog(parent_window=self, current_df=self.current_df)
+
+    def open_tdx_watchlist_monitor(self):
+        if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return
+        from PyQt6.sip import isdeleted
+        from ats.ui.tdx_watchlist_dialog import TdxWatchlistDialog
+        dialog = getattr(self, '_tdx_watchlist_dialog', None)
+        if dialog is None or isdeleted(dialog):
+            dialog = self._tdx_watchlist_dialog = TdxWatchlistDialog(self)
+        if dialog.is_hidden_state:
+            dialog.show_normal_position()
+        else:
+            if dialog.isMinimized():
+                dialog.showNormal()
+            else:
+                dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
 
     def open_fusion_ladder(self):
         """调起【🧬 融合梯度监视器】：实时影子梯度 / 按日回放 / 验收复盘 (独立非模态)"""

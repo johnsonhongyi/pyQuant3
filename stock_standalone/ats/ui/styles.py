@@ -718,10 +718,10 @@ def apply_dark_theme(widget):
 
 def setup_header_persistence(table_or_tree, config_key, default_widths=None, max_widths=None, storage_path=None):
     """
-    为 QTableWidget 或 QTreeWidget 的水平 header 绑定跨会话自动保存与恢复状态，
+    为 QTableWidget、QTableView 或 QTreeWidget 的水平 header 绑定跨会话自动保存与恢复状态，
     并实现列宽合理拉伸与最大宽度限制。
     """
-    from PyQt6.QtCore import QByteArray, QTimer
+    from PyQt6.QtCore import QByteArray, QTimer, Qt
     from PyQt6.QtWidgets import QHeaderView
 
     header = table_or_tree.horizontalHeader() if hasattr(table_or_tree, "horizontalHeader") else table_or_tree.header()
@@ -749,6 +749,8 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
             label = item.text(logical) if item is not None and hasattr(item, "text") and not hasattr(table_or_tree, "horizontalHeaderItem") else (
                 item.text() if item is not None else ""
             )
+            if not label and not hasattr(table_or_tree, "columnCount"):
+                label = table_or_tree.model().headerData(logical, Qt.Orientation.Horizontal)
             label = str(label or f"#{logical}").strip()
             occurrence = occurrences.get(label, 0)
             occurrences[label] = occurrence + 1
@@ -756,9 +758,8 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
         return ids
 
     # Enable interactive resizing for all columns
-    col_count = table_or_tree.columnCount()
     header.blockSignals(True)
-    for col in range(col_count):
+    for col in range(header.count()):
         header.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
     header.blockSignals(False)
 
@@ -802,7 +803,7 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
         if max_widths:
             header.blockSignals(True)
             for col, max_w in max_widths.items():
-                if col < col_count:
+                if col < header.count():
                     curr_w = table_or_tree.columnWidth(col)
                     if curr_w > max_w:
                         table_or_tree.setColumnWidth(col, max_w)
@@ -826,19 +827,27 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
                             if item and item.text() == col:
                                 col_idx = i
                                 break
-                if col_idx is not None and col_idx < col_count:
+                if col_idx is not None and col_idx < header.count():
                     table_or_tree.setColumnWidth(col_idx, width)
         elif isinstance(default_widths, list):
             for col, width in enumerate(default_widths):
-                if col < col_count:
+                if col < header.count():
                     table_or_tree.setColumnWidth(col, width)
         header.blockSignals(False)
 
     def restore_action():
         table_or_tree._is_restoring_header = True
+        col_count = header.count()
+        # Model-backed tables read the last atomically committed snapshot without waiting on a writer.
+        read_node = load_node
+        if not hasattr(table_or_tree, "columnCount"):
+            snapshot = load_config_snapshot()
+            if storage_path:
+                snapshot.update(load_config_snapshot(storage_path))
+            read_node = snapshot.get
         restored = False
         try:
-            state_hex = load_node(config_key)
+            state_hex = read_node(config_key)
             if state_hex and isinstance(state_hex, str):
                 header.blockSignals(True)
                 restored = bool(header.restoreState(QByteArray.fromHex(state_hex.encode("utf-8"))))
@@ -852,7 +861,7 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
         layout_restored = False
         if not restored:
             try:
-                saved_layout = load_node(layout_config_key, [])
+                saved_layout = read_node(layout_config_key, [])
                 current_ids = section_ids()
                 saved_by_id = {entry.get("id"): entry for entry in saved_layout if isinstance(entry, dict)}
                 matched = [(logical, saved_by_id[section_id]) for logical, section_id in enumerate(current_ids) if section_id in saved_by_id]
@@ -985,6 +994,24 @@ def parse_bool_config(val, default: bool = False) -> bool:
     if val_str in ("false", "0", "no", "off", ""):
         return False
     return default
+
+
+def load_config_snapshot(config_path=None):
+    """Read the atomically published config once without waiting on a writer."""
+    import json
+    import logging
+    from sys_utils import get_app_root, get_conf_path
+
+    path = config_path or get_conf_path("window_config.json", get_app_root())
+    try:
+        with open(path, 'r', encoding='utf-8') as file:
+            data = json.load(file)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning("读取窗口配置失败: %s", path, exc_info=True)
+        return {}
 
 
 def load_config_node(key: str, default=None, config_path=None):

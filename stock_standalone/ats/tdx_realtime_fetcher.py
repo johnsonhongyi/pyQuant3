@@ -3791,6 +3791,10 @@ class TDXRealtimeFetcher:
                                     try:
                                         retry_quotes = self.api.get_security_quotes(req_params)
                                         if retry_quotes:
+                                            retry_received_ts = time.time()
+                                            retry_quotes = [SourceTimedQuote(dict(normalize_quote_unit(q)),
+                                                _quote_source_ts(q, retry_received_ts))
+                                                for q in retry_quotes if isinstance(q, dict)]
                                             self._consecutive_empty_batches = 0
                                             for rq in retry_quotes:
                                                 rq = normalize_quote_unit(rq)
@@ -3827,6 +3831,10 @@ class TDXRealtimeFetcher:
                                 try:
                                     cur_q = self.api.get_security_quotes(cur_b)
                                     if cur_q and len(cur_q) > 0:
+                                        batch_received_ts = time.time()
+                                        cur_q = [SourceTimedQuote(dict(normalize_quote_unit(q)),
+                                            _quote_source_ts(q, batch_received_ts))
+                                            for q in cur_q if isinstance(q, dict)]
                                         for sq in cur_q:
                                             sq = normalize_quote_unit(sq)
                                             sq_code = str(sq.get("code", "")).strip().zfill(6)

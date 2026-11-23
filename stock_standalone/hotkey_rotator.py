@@ -13,6 +13,7 @@ import ctypes
 from ctypes import wintypes
 import win32con
 import win32file
+import win32gui
 import traceback
 
 from JohnsonUtil import LoggerFactory
@@ -77,6 +78,16 @@ def force_focus_hwnd(hwnd):
     except Exception as e:
         print(f"[Rotator] IsWindow check failed: {e}")
         return
+
+    # 隐藏态磁吸窗口必须由其 Qt 线程展开，不能用 SW_SHOW 绕过把手状态。
+    try:
+        if not user32.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd) == 'TDX自选股监控':
+            message = user32.RegisterWindowMessageW('PyQuant.TdxWatchlist.Activate.v1')
+            if message:
+                user32.PostMessageW(hwnd, message, 0, 0)
+                return
+    except Exception:
+        logger.exception('发送自选监控展开消息失败')
 
     fore_hwnd = user32.GetForegroundWindow()
     fore_thread = user32.GetWindowThreadProcessId(fore_hwnd, None) if fore_hwnd else 0
