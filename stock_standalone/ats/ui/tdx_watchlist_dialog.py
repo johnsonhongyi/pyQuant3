@@ -9,7 +9,7 @@ from datetime import date, datetime
 from math import isfinite
 from numbers import Real
 
-from PyQt6.QtCore import (QAbstractTableModel, QItemSelectionModel, QModelIndex,
+from PyQt6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex,
                           QObject, QRect, QSignalBlocker, QTimer, Qt, pyqtSignal)
 from PyQt6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
@@ -320,6 +320,8 @@ class _RefreshResult:
 
 
 class TdxWatchlistDialog(QWidget, WindowMixin):
+    window_state_changed = pyqtSignal()
+
     def __init__(self, main_window):
         super().__init__(None)
         self.main_window = main_window
@@ -422,6 +424,10 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             selected = 0
         self.interval.setCurrentIndex(max(0, self.interval.findData(selected)))
         bar.addWidget(self.interval)
+        self.tdx_quotes_enabled = QCheckBox('TDX实时')
+        self.tdx_quotes_enabled.setToolTip('启用 ATS 通达信 API 获取行情。关闭后仅跟随 ATS 的 IPC 行情自动更新。')
+        self.tdx_quotes_enabled.setChecked(config.get('tdx_watchlist_tdx_quotes_enabled', True) is not False)
+        bar.addWidget(self.tdx_quotes_enabled)
         self.chk_on_top = QCheckBox('置顶 (T)')
         self.chk_on_top.setChecked(self.stays_on_top)
         self.chk_on_top.toggled.connect(self._top_changed)
@@ -495,6 +501,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         setup_header_persistence(
             self.table, 'tdx_watchlist_table',
             default_widths=[68, 96, 66, 65, 65, 65, 65, 65, 76, 116, 92, 76],
+            save_on_change=False,
         )
         self.status = QStatusBar()
         self.diagnostic_code = QLineEdit()
@@ -514,6 +521,10 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._set_status(_SELECT_FILE_MESSAGE)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
+        self.ipc_refresh_timer = QTimer(self)
+        self.ipc_refresh_timer.setSingleShot(True)
+        self.ipc_refresh_timer.setInterval(50)
+        self.ipc_refresh_timer.timeout.connect(self.refresh)
         self._open_timer = QTimer(self)
         self._open_timer.setSingleShot(True)
         self._open_timer.timeout.connect(self._finish_open)
@@ -534,6 +545,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.strategy.activated.connect(self._save_strategy)
         self.strategy.lineEdit().returnPressed.connect(self._save_strategy)
         self.filter_enabled.toggled.connect(self._filter_toggled)
+        self.tdx_quotes_enabled.toggled.connect(self._tdx_quotes_toggled)
         self.interval.currentIndexChanged.connect(self._interval_changed)
         self.sync_ats_style()
         self._update_interval()
@@ -602,6 +614,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         )
         if self.isVisible():
             self._apply_top(on_top)
+        self.window_state_changed.emit()
 
     def _save_config(self, updates, *, config_path=None):
         accepted = save_config_nodes_async(updates, config_path=config_path)
@@ -629,6 +642,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if self._busy:
             self._generation += 1
             self._pending_refresh = True
+
+    def _tdx_quotes_toggled(self, checked):
+        self._save_config({'tdx_watchlist_tdx_quotes_enabled': checked})
+        self._update_polling()
+        self._invalidate_filter(clear_quotes=False)
+        self.refresh()
 
     def _invalidate_filter(self, *, clear_quotes=True):
         self._generation += 1
@@ -741,6 +760,10 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.blocks_button.setEnabled(bool(self._block_actions))
         self.remove_path_button.setEnabled(bool(count))
         self.refresh_button.setEnabled(bool(count))
+        use_tdx = self.tdx_quotes_enabled.isChecked()
+        self.interval.setEnabled(use_tdx)
+        if use_tdx or not count:
+            self.ipc_refresh_timer.stop()
         if count and self.isVisible() and not self.isMinimized():
             self.timer.start()
             self.day_timer.start()
@@ -894,12 +917,30 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 and cct.get_day_istrade_date(now.date()))
 
     def _poll(self):
-        if not self._busy and not self.edit_timer.isActive():
-            now = datetime.now()
+        if self._busy or self.edit_timer.isActive():
+            return
+        now = datetime.now()
+        if self.tdx_quotes_enabled.isChecked():
             if self._complete_reference_day != now.date() or self._session_active(now):
                 self.refresh()
+            return
+        result = self._last_result
+        if result is not None:
+            frame_age = time.monotonic() - getattr(self.main_window, '_last_linkage_market_frame_at', 0.0)
+            if result.active != self._session_active(now) or (not result.reference and frame_age > self._max_quote_age()):
+                self.refresh()
+
+    def _max_quote_age(self):
+        return max(120.0, 2 * self.timer.interval() / 1000.0)
+
+    def on_ipc_frame_updated(self):
+        if (not self.tdx_quotes_enabled.isChecked() and not self._closed
+                and self.isVisible() and not self.isMinimized() and self._has_selection()
+                and not self.ipc_refresh_timer.isActive()):
+            self.ipc_refresh_timer.start()
 
     def refresh(self):
+        self.ipc_refresh_timer.stop()
         if self._closed or not self.isVisible() or self.isMinimized():
             return
         if not self._has_selection():
@@ -921,9 +962,9 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         show_preview = self._preview_generation != generation
         frame = getattr(self.main_window, 'current_df', None)
         frame_received_at = getattr(self.main_window, '_last_linkage_market_frame_at', 0.0)
+        use_tdx = self.tdx_quotes_enabled.isChecked()
         expression = self._expression()
-        interval_seconds = max(1.0, self.timer.interval() / 1000.0)
-        max_age = max(120.0, interval_seconds * 2)
+        max_age = self._max_quote_age()
         self._busy = True
         self._set_status('正在初始化行情…' if initializing or not active else '正在刷新实时行情…')
         signal = self._result
@@ -954,13 +995,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                         errors.append(f'{os.path.basename(selected_path)}: {exc}')
                 codes = list(groups)
                 references = reference_watchlist(codes, frame, now, load_daily=False) if not active or show_preview else []
-                loaded_daily = not active or (show_preview and not any('price' in row for row in references))
+                loaded_daily = use_tdx and (not active or (show_preview and not any('price' in row for row in references)))
                 if loaded_daily:
                     references = fill_reference_daily(references, now)
                 preview_rows = references
                 preview = None
                 quotes = []
-                needs_network = active or any(row.get('trade_date') != day_text for row in references)
+                needs_network = use_tdx and (active or any(row.get('trade_date') != day_text for row in references))
                 if show_preview and preview_rows and needs_network:
                     preview = snapshot(preview_rows, errors, reference=True, basis=frame)
                     signal.preview.emit(preview)
@@ -982,7 +1023,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     else:
                         missing_codes = [code for code in codes if code not in live_codes]
                         references = reference_watchlist(missing_codes, frame, now, load_daily=False)
-                    if not loaded_daily:
+                    if use_tdx and not loaded_daily:
                         references = fill_reference_daily(references, now)
                 if quotes and references:
                     references = merge_reference_quotes(references.copy(), quotes, now)
@@ -1445,6 +1486,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             self.hover_timer.start()
         self._update_polling()
         self._open_timer.start(0)
+        self.window_state_changed.emit()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self.window_state_changed.emit()
 
     def _finish_open(self):
         self._apply_top(self.stays_on_top)
@@ -1459,6 +1506,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def hideEvent(self, event):
         super().hideEvent(event)
         self._open_timer.stop()
+        self.ipc_refresh_timer.stop()
         self.timer.stop()
         self.day_timer.stop()
         self.linkage_timer.stop()
@@ -1470,11 +1518,14 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.snap_timer.stop()
         self._generation += 1
         self._pending_refresh = False
+        self.window_state_changed.emit()
 
     def closeEvent(self, event):
         if self._closed:
             super().closeEvent(event)
             return
+        if hasattr(self.table, 'save_header_state'):
+            self.table.save_header_state(sync=False)
         restore_on_startup = self.is_open_for_restore() and getattr(self.main_window, '_is_closing', False)
         self._closed = True
         self._generation += 1
@@ -1487,6 +1538,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.timer.stop()
         self.day_timer.stop()
         self._open_timer.stop()
+        self.ipc_refresh_timer.stop()
         self.edit_timer.stop()
         self._finish_strategy_edit()
         self._apply_strategy_text()
@@ -1504,4 +1556,5 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         }, 'tdx_watchlist_stays_on_top': self.stays_on_top})
         self._magnetic_dock.on_window_closed()
         self.is_hidden_state = False
+        self.window_state_changed.emit()
         super().closeEvent(event)

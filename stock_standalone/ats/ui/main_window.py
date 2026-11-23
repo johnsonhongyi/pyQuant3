@@ -2333,10 +2333,7 @@ class ATSMainWindow(QMainWindow):
         self.btn_sector_miner.clicked.connect(self.open_sector_rotation_miner)
         toolbar.addWidget(self.btn_sector_miner)
 
-        self.btn_tdx_watchlist = QPushButton("自选监控")
-        self.btn_tdx_watchlist.setToolTip("监控自选文件中开盘即最低且高点超过昨收的个股")
-        self.btn_tdx_watchlist.clicked.connect(self.open_tdx_watchlist_monitor)
-        toolbar.addWidget(self.btn_tdx_watchlist)
+        toolbar.addWidget(self._create_tdx_watchlist_button())
 
         self.btn_fusion_ladder = QPushButton("梯🧬")
         self.btn_fusion_ladder.setToolTip("融合梯度监视器：实时影子 / 回放 / 回补 (完全独立非模态)")
@@ -5014,6 +5011,9 @@ class ATSMainWindow(QMainWindow):
 
         # 4. 更新 UI 显示与计算
         if self.current_df is not None and not self.current_df.empty:
+            watchlist = getattr(self, '_tdx_watchlist_dialog', None)
+            if watchlist is not None and not isdeleted(watchlist):
+                watchlist.on_ipc_frame_updated()
             self.lbl_ipc_status.setText("⚡IPC")
             self.lbl_ipc_status.setToolTip("IPC 通道: 🔌 实时接入中 (行情流就绪)")
             self.lbl_ipc_status.setStyleSheet("color: #00ff88; font-weight: bold; font-size: 8.5pt; padding: 0 1px;")
@@ -8754,6 +8754,45 @@ class ATSMainWindow(QMainWindow):
         from ats.ui.sector_rotation_miner_dialog import open_sector_rotation_miner_dialog
         open_sector_rotation_miner_dialog(parent_window=self, current_df=self.current_df)
 
+    def _create_tdx_watchlist_button(self):
+        button = self.btn_tdx_watchlist = QPushButton("自选监控")
+        button.setStyleSheet("""
+            QPushButton {
+                background-color: #222228; color: #e2e2e5; border: 1px solid #44444f;
+                border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; font-weight: bold;
+            }
+            QPushButton:hover { border-color: #aad4ff; }
+            QPushButton[watchlistState="open"] { background-color: #18352f; color: #00ffd5; border-color: #00e5bb; }
+            QPushButton[watchlistState="docked"] { background-color: #302718; color: #ffbd69; border: 1px dashed #ffaa44; }
+            QPushButton[watchlistState="minimized"] { background-color: #1c2c41; color: #aad4ff; border-color: #659acc; }
+        """)
+        button.clicked.connect(self.open_tdx_watchlist_monitor)
+        self._sync_tdx_watchlist_button()
+        return button
+
+    def _sync_tdx_watchlist_button(self):
+        from PyQt6.sip import isdeleted
+
+        button = getattr(self, 'btn_tdx_watchlist', None)
+        if button is None or isdeleted(button):
+            return
+        dialog = getattr(self, '_tdx_watchlist_dialog', None)
+        if dialog is None or isdeleted(dialog) or not dialog.is_open_for_restore():
+            state, status = 'closed', '自选监控已关闭，点击打开'
+        elif dialog.is_hidden_state:
+            state, status = 'docked', '自选监控已磁吸收起，点击展开'
+        elif dialog.isMinimized():
+            state, status = 'minimized', '自选监控已最小化，点击恢复'
+        else:
+            state, status = 'open', '自选监控已展开，点击切到前台'
+        if button.property('watchlistState') != state:
+            button.setProperty('watchlistState', state)
+            button.setToolTip(status)
+            button.setAccessibleDescription(status)
+            button.style().unpolish(button)
+            button.style().polish(button)
+            button.update()
+
     def _restore_tdx_watchlist_on_startup(self):
         if getattr(self, '_watchlist_startup_checked', False) or getattr(self, '_is_closing', False):
             return
@@ -8782,6 +8821,8 @@ class ATSMainWindow(QMainWindow):
         dialog = getattr(self, '_tdx_watchlist_dialog', None)
         if dialog is None or isdeleted(dialog):
             dialog = self._tdx_watchlist_dialog = TdxWatchlistDialog(self)
+            dialog.window_state_changed.connect(self._sync_tdx_watchlist_button)
+            dialog.destroyed.connect(self._sync_tdx_watchlist_button)
         return dialog
 
     def open_tdx_watchlist_monitor(self, *, restore_state=None):

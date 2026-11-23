@@ -20,7 +20,7 @@ def market():
     now = datetime.now().replace(hour=10, minute=0, second=0, microsecond=0)
     quote = Quote(code='600000', open=10, low=10, high=11, last_close=10.5, price=10.8)
     quote.source_ts = now.timestamp()
-    frame = pd.DataFrame([dict(code='600000', open=10, low=10, high=11,
+    frame = pd.DataFrame([dict(code='600000', open=10, low=10, high=10.95, close=10.1, nhigh=10.9, nlow=9.8,
                                last_close=10.5, trade=10.7, pct=1.9, name='浦发',
                                dt=now.date().isoformat(), ticktime=now.isoformat(), custom=42)]).set_index('code')
     return now, quote, frame
@@ -36,16 +36,24 @@ def test_tdx_preferred_and_ipc_fallback(market):
     now, quote, frame = market
     rows, missing = filter_watchlist(['600000'], [quote], frame, 1, now, True)
     assert missing == 0 and rows[0]['source'] == 'TDX' and rows[0]['custom'] == 42
+    assert (rows[0]['open'], rows[0]['high'], rows[0]['low'], rows[0]['close']) == (10, 11, 10, 10.8)
+    assert (rows[0]['nhigh'], rows[0]['nlow']) == (10.9, 9.8)
     quote.source_ts = (now - timedelta(days=1)).timestamp()
     rows, missing = filter_watchlist(['600000'], [quote], frame, 1, now, True)
     assert missing == 0 and rows[0]['source'] == 'IPC' and rows[0]['price'] == 10.7
 
 
 def test_stale_ipc_not_merged_into_fresh_tdx(market):
+    from ats import tdx_watchlist_monitor as monitor
+
     now, quote, frame = market
     frame.loc['600000', 'dt'] = (now - timedelta(days=1)).date().isoformat()
-    rows, missing = filter_watchlist(['600000'], [quote], frame, 1, now, True)
+    rows, missing = monitor.live_watchlist(['600000'], [quote], frame, 1, now, True)
     assert missing == 0 and rows[0]['name'] == '浦发' and 'custom' not in rows[0]
+    assert 'nhigh' not in rows[0] and 'nlow' not in rows[0]
+    result = monitor.evaluate_watchlist(rows, frame, monitor.DEFAULT_EXPRESSION)
+    assert not result.matches and result.issues == {'600000': '缺失策略字段 nhigh'}
+    assert monitor.evaluate_watchlist(rows, frame, 'close > open').matches == {'600000'}
 
 
 def test_invalid_tdx_falls_back_and_inconsistent_ipc_is_rejected(market):
@@ -75,9 +83,11 @@ def test_condition_and_session_gates(market):
     now, quote, frame = market
     quote['high'] = 10.4
     quote['price'] = 10.2
+    frame.loc['600000', 'nhigh'] = 10.4
     assert not filter_watchlist(['600000'], [quote], frame, 1, now, True)[0]
     quote['high'] = 11
     quote['low'] = 9.9
+    frame.loc['600000', 'nhigh'] = 11
     assert not filter_watchlist(['600000'], [quote], frame, 1, now, True)[0]
     assert not filter_watchlist(['600000'], [quote], frame, 1, now, False)[0]
 
@@ -87,7 +97,7 @@ def test_reference_strategy_keeps_ipc_indicators_and_excludes_nonmatching_stocks
 
     now, _, frame = market
     frame.loc['600000', ['last_close', 'lastp', 'lastp1d', 'nhigh', 'dff', 'ch_bc2']] = [
-        float('nan'), 5.0, 10.5, 11.0, 1.7, 4,
+        float('nan'), 5.0, 10.5, 10.9, 1.7, 4,
     ]
     frame.loc['000001'] = frame.loc['600000']
     frame.loc['000001', 'open'] = 10.1
@@ -96,6 +106,7 @@ def test_reference_strategy_keeps_ipc_indicators_and_excludes_nonmatching_stocks
     rows, status = monitor.filter_reference_watchlist(references, frame, 'open == low and nhigh > lastp1d')
     assert len(rows) == 1 and rows[0]['code'] == '600000'
     assert rows[0]['last_close'] == 10.5
+    assert rows[0]['nhigh'] == 10.9 and rows[0]['nlow'] == 9.8
     assert rows[0]['dff'] == 1.7 and rows[0]['ch_bc2'] == 4
     assert rows[0]['freshness'] == '参考'
     assert '参考策略命中 1 只' in status
@@ -118,14 +129,18 @@ def test_realtime_strategy_uses_the_displayed_tdx_quote(market):
 
 
 @pytest.fixture(scope='module')
-def app():
-    from PyQt6.QtCore import QCoreApplication, QEvent
+def qt_app():
     from PyQt6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication(['tdx-watchlist-test'])
+
+
+@pytest.fixture
+def app(qt_app):
+    from PyQt6.QtCore import QCoreApplication, QEvent
     from ats.ui.tdx_watchlist_dialog import TdxWatchlistDialog
 
-    application = QApplication.instance() or QApplication(['tdx-watchlist-test'])
-    yield application
-    for window in application.topLevelWidgets():
+    yield qt_app
+    for window in qt_app.topLevelWidgets():
         if isinstance(window, TdxWatchlistDialog):
             window.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -314,9 +329,9 @@ def test_watchlist_toggle_and_diagnosis_use_same_closed_market_snapshot(dialog, 
     monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: saved)
     monkeypatch.setattr(mod, 'evaluate_watchlist', evaluate_once)
     frame = pd.DataFrame([
-        dict(code='002281', name='光迅科技', open=78.02, low=76.43, high=83.41, trade=82.60, lastp1d=79.92),
-        dict(code='688256', name='寒武纪', open=901.11, low=875.90, high=932.90, trade=914.80, lastp1d=920.00),
-        dict(code='688836', name='宇树科技', open=582.00, low=582.00, high=708.00, trade=708.00, lastp1d=590.00),
+        dict(code='002281', name='光迅科技', open=78.02, low=76.43, high=83.41, nhigh=83.41, trade=82.60, lastp1d=79.92),
+        dict(code='688256', name='寒武纪', open=901.11, low=875.90, high=932.90, nhigh=932.90, trade=914.80, lastp1d=920.00),
+        dict(code='688836', name='宇树科技', open=582.00, low=582.00, high=708.00, nhigh=708.00, trade=708.00, lastp1d=590.00),
     ]).set_index('code')
     frame['dt'] = '2026-11-23'
     dialog.main_window.current_df = frame
@@ -412,6 +427,7 @@ def watchlist_workspace(app, monkeypatch, tmp_path):
             self._ipo_detector_enabled = False
             self.search_histories = {}
             self.window_manager = ATSWindowManager()
+            self.addToolBar('窗口').addWidget(self._create_tdx_watchlist_button())
             monkeypatch.setattr(self.window_manager, '_get_dpi_scale_config_files', lambda: [config_path])
             hosts.append(self)
 
@@ -474,6 +490,7 @@ def test_watchlist_startup_restores_last_exit_state(watchlist_workspace, monkeyp
     restored = current._tdx_watchlist_dialog
     assert restored.window_restore_geometry().size() == rect.size()
     assert restored.is_hidden_state == dock_hidden and restored.stays_on_top != dock_hidden
+    assert current.btn_tdx_watchlist.property('watchlistState') == ('docked' if dock_hidden else 'open')
     assert restored.is_open_for_restore() and not restored.timer.isActive()
     restored.close()
     current._is_closing = True
@@ -485,13 +502,9 @@ def test_watchlist_startup_restores_last_exit_state(watchlist_workspace, monkeyp
 
 
 def test_watchlist_ats_snapshot_reopens_and_applies_layout(watchlist_workspace):
-    from PyQt6.QtWidgets import QPushButton
-
     Host, read_config, flush = watchlist_workspace
     host = Host()
-    open_button = QPushButton('自选监控', host)
-    open_button.clicked.connect(host.open_tdx_watchlist_monitor)
-    open_button.click()
+    host.btn_tdx_watchlist.click()
     watchlist = host._tdx_watchlist_dialog
     watchlist.chk_on_top.click()
     watchlist.resize(610, 310)
@@ -505,6 +518,7 @@ def test_watchlist_ats_snapshot_reopens_and_applies_layout(watchlist_workspace):
     assert count >= 1 and 'tdx_watchlist_dialog' in names
     loaded = target._tdx_watchlist_dialog
     assert loaded.isVisible() and loaded.chk_on_top.isChecked() and loaded._applied_on_top
+    assert target.btn_tdx_watchlist.property('watchlistState') == 'open'
     assert (loaded.width(), loaded.height()) == (610, 310)
     loaded.chk_on_top.click()
     loaded._magnetic_dock.detect_and_snap(force_nearest=True)
@@ -516,7 +530,41 @@ def test_watchlist_ats_snapshot_reopens_and_applies_layout(watchlist_workspace):
     assert loaded.chk_on_top.isChecked()
     assert 'tdx_watchlist_dialog' in target.restore_window_snapshot(2)[1]
     assert loaded.is_hidden_state and loaded.anchor_edge == edge and not loaded._applied_on_top
+    assert target.btn_tdx_watchlist.property('watchlistState') == 'docked'
     assert not read_config()['tdx_watchlist_window_state']['is_open']
+
+
+def test_watchlist_toolbar_tracks_window_and_dock(watchlist_workspace, app):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    Host, _, _ = watchlist_workspace
+    host = Host()
+    host.show()
+    button = host.btn_tdx_watchlist
+    assert button.property('watchlistState') == 'closed'
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    watchlist = host._tdx_watchlist_dialog
+    assert watchlist.isVisible() and button.property('watchlistState') == 'open'
+
+    dock = watchlist._magnetic_dock
+    dock.detect_and_snap(force_nearest=True)
+    assert dock.hide_to_edge() and dock.handle.isVisible()
+    assert button.property('watchlistState') == 'docked' and '磁吸收起' in button.toolTip()
+    QTest.mouseClick(dock.handle, Qt.MouseButton.LeftButton)
+    assert watchlist.isVisible() and button.property('watchlistState') == 'open'
+    assert dock.hide_to_edge()
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert watchlist.isVisible() and button.property('watchlistState') == 'open'
+
+    dock.undock_to_free_window()
+    watchlist.showMinimized()
+    app.processEvents()
+    assert button.property('watchlistState') == 'minimized'
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert watchlist.isVisible() and not watchlist.isMinimized() and button.property('watchlistState') == 'open'
+    watchlist.close()
+    assert button.property('watchlistState') == 'closed' and '点击打开' in button.toolTip()
 
 
 def test_only_explicit_file_selection_starts_monitor(app, monkeypatch, tmp_path):
@@ -708,7 +756,7 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
 
     monkeypatch.setattr(mod, 'datetime', Clock)
     frame = pd.DataFrame([
-        dict(code=code, open=10, low=10, high=11, last_close=10.5, trade=price,
+        dict(code=code, open=10, low=10, high=11, nhigh=11, last_close=10.5, trade=price,
              pct=pct, dt=now.date().isoformat(), ticktime=now.isoformat())
         for code, price, pct in [('600000', 10.8, 2), ('000001', 10.7, 1)]
     ]).set_index('code')
@@ -764,6 +812,69 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
             break
         time.sleep(0.01)
     assert dialog.table.model().rowCount() == 1 and dialog.table.model().index(0, 0).data() == '000001'
+
+
+def test_tdx_quote_switch_persists_and_leaves_ipc_refresh_available(dialog, app, monkeypatch, tmp_path, market):
+    from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    _, quote, frame = market
+    saved = {}
+    requests = []
+
+    def fetch(codes):
+        requests.append(codes)
+        return [quote]
+
+    def expect_source(window, source):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if not window._busy and window._model.rows and window._model.rows[0]['source'] == source:
+                return
+            time.sleep(.01)
+        pytest.fail(f'未刷新到 {source} 行情')
+
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    monkeypatch.setattr(mod, 'save_config_nodes_async', lambda updates, **kwargs: saved.update(updates) or True)
+    monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: saved)
+    dialog.main_window.current_df = frame
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    assert dialog.tdx_quotes_enabled.isChecked()
+    dialog.tdx_quotes_enabled.click()
+    assert not dialog.interval.isEnabled()
+    assert saved['tdx_watchlist_tdx_quotes_enabled'] is False
+    path = tmp_path / 'quotes.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    expect_source(dialog, 'IPC')
+    assert not requests
+    dialog.tdx_quotes_enabled.click()
+    expect_source(dialog, 'TDX')
+    assert requests == [['600000']]
+    assert dialog._model.rows[0]['close'] == 10.8
+    assert dialog._model.rows[0]['nhigh'] == 10.9
+    dialog.tdx_quotes_enabled.click()
+    expect_source(dialog, 'IPC')
+    dialog.close()
+
+    reopened = mod.TdxWatchlistDialog(dialog.main_window)
+    assert not reopened.tdx_quotes_enabled.isChecked()
+    reopened.show()
+    expect_source(reopened, 'IPC')
+    assert requests == [['600000']]
+    local_reads = []
+    monkeypatch.setattr(mod, 'fill_reference_daily', lambda rows, now: local_reads.append(rows) or rows)
+    reopened.main_window.current_df = None
+    reopened.refresh()
+    deadline = time.monotonic() + 3
+    while reopened._busy and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.01)
+    assert not reopened._busy and not reopened._model.rows
+    assert not local_reads and requests == [['600000']]
+    reopened.close()
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows window message')
@@ -833,27 +944,45 @@ def test_window_manager_opens_missing_watchlist():
     assert manager._open_missing_window('tdx_watchlist_dialog', {}, Main()) is marker
 
 
-def test_header_width_survives_reopen(app, monkeypatch):
+def test_header_width_is_saved_only_on_close(app, monkeypatch, tmp_path):
+    from PyQt6.QtTest import QTest
     from ats.ui import tdx_watchlist_dialog as mod, styles
-    stored = {}
-    monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: {})
-    monkeypatch.setattr(mod, 'save_config_nodes_async', lambda *args, **kwargs: True)
-    monkeypatch.setattr(styles, 'load_config_snapshot', lambda *args: stored)
-    monkeypatch.setattr(styles, 'save_config_nodes_async', lambda data, **kwargs: stored.update(data) or True)
+
+    path = str(tmp_path / 'window_config.json')
+    read = styles.load_config_snapshot
+    write = styles.save_config_nodes_async
+    header_writes = []
+
+    def save(updates, *, config_path=None):
+        if 'tdx_watchlist_table' in updates:
+            header_writes.append(updates)
+        return write(updates, config_path=path)
+
+    monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: read(path))
+    monkeypatch.setattr(styles, 'load_config_snapshot', lambda *args: read(path))
+    monkeypatch.setattr(mod, 'save_config_nodes_async', save)
+    monkeypatch.setattr(styles, 'save_config_nodes_async', save)
     parent = SimpleNamespace(search_histories={}, current_df=None, _is_market_session_active=lambda: False)
     one = mod.TdxWatchlistDialog(parent)
     one.show()
     app.processEvents()
-    one.table.restore_header_state()
     one.table.setColumnWidth(0, 168)
-    one.table.save_header_state(sync=False)
+    one.table.setColumnWidth(1, 192)
+    QTest.qWait(450)
+    assert not header_writes
+    assert 'tdx_watchlist_table' not in read(path)
     one.close()
+    assert styles.flush_config_writer()
+    assert len(header_writes) == 1 and 'tdx_watchlist_table' in read(path)
+
     two = mod.TdxWatchlistDialog(parent)
     two.show()
     app.processEvents()
-    two.table.restore_header_state()
     assert two.table.columnWidth(0) == 168
+    assert two.table.columnWidth(1) == 192
     two.close()
+    assert styles.flush_config_writer()
+    assert len(header_writes) == 1
 
 
 def test_monitor_config_and_strategy_survive_reopen(app, monkeypatch, tmp_path):
@@ -1043,7 +1172,7 @@ def test_loopback_ipc_full_and_incremental_feed_watchlist(dialog, app, monkeypat
                 break
             time.sleep(.01)
         assert port
-        frame = pd.DataFrame([dict(code='600000', open=10, low=10, high=11, last_close=10.5,
+        frame = pd.DataFrame([dict(code='600000', open=10, low=10, high=11, nhigh=11, last_close=10.5,
                                    trade=10.7, pct=1.9, dt=now.date().isoformat(), ticktime=now.isoformat())])
         def send(data, kind, version):
             body = {'type': kind, 'data': data, 'sync_session': 'isolated', 'ver': version}
@@ -1186,8 +1315,13 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
     monkeypatch.setattr(mod, 'datetime', Clock)
     monkeypatch.setattr(ipc_bridge, 'datetime', Clock)
     monkeypatch.setattr(tdx, 'is_trading_time', lambda: (state['active'], 'test'))
-    monkeypatch.setattr(tdx.TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(
-        get_security_quotes_safe=lambda codes: state['quotes']))
+    requests = []
+
+    def fetch(codes):
+        requests.append(codes)
+        return state['quotes']
+
+    monkeypatch.setattr(tdx.TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(get_security_quotes_safe=fetch))
     monkeypatch.setattr(mod.cct, 'get_day_istrade_date', lambda *args: True)
     events = queue.Queue()
     monkeypatch.setattr(ipc_bridge.IPCBridge, '_ack_data_frame', staticmethod(lambda body: events.put(('ack', body['ver']))))
@@ -1195,6 +1329,7 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
     bridge = ipc_bridge.IPCBridge.__new__(ipc_bridge.IPCBridge)
     listener = bridge.start_realtime_listener(port=0, data_callback=lambda frame: events.put(('frame', frame)))
     parent = dialog.main_window
+    parent._tdx_watchlist_dialog = dialog
     parent._is_market_session_active = lambda: state['active']
     parent.current_df = None
     parent.lbl_ipc_status = Mock()
@@ -1205,6 +1340,7 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
     parent.query_expr = ''
     path = tmp_path / 'monitor.blk'
     path.write_text('1600000\n', encoding='utf-8')
+    dialog.tdx_quotes_enabled.click()
     dialog._append_path(str(path))
     dialog._block_actions[str(path)].setChecked(True)
     dialog.strategy.setCurrentText('pct > 2')
@@ -1263,19 +1399,17 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         send('UPDATE_DF_ALL', 2, frame(state['now'], 10.9, 3))
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
         assert receive('ack') == 2
-        dialog.refresh()
-        drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 1)
+        drain_until(lambda: not dialog._busy and dialog.table.model().index(0, 8).data() == 'IPC')
         assert dialog.table.model().index(0, 8).data() == 'IPC'
         send('UPDATE_DF_DIFF', 3, pd.DataFrame([dict(code='600000', trade=10.6, pct=1)]))
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
         assert receive('ack') == 3
-        dialog.refresh()
         drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 0)
         send('UPDATE_DF_DIFF', 4, pd.DataFrame([dict(code='600000', trade=10.9, pct=4)]))
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
         assert receive('ack') == 4
-        dialog.refresh()
         drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 1)
+        assert not requests
 
         # IPC 版本缺口请求完整基线；行情超过有效期后禁止继续显示。
         send('UPDATE_DF_DIFF', 6, pd.DataFrame([dict(code='600000', pct=4)]))
@@ -1290,17 +1424,17 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         send('UPDATE_DF_ALL', 7, frame(state['now'], 10.85, 4), session='reconnected')
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
         assert receive('ack') == 7
-        dialog.refresh()
         drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 1)
         quote = Quote(code='600000', open=10, low=10, high=11, last_close=10.5, price=10.95)
         quote.source_ts = state['now'].timestamp()
         state['quotes'] = [quote]
-        dialog.refresh()
+        dialog.tdx_quotes_enabled.click()
         drain_until(lambda: not dialog._busy and dialog.table.model().index(0, 8).data() == 'TDX')
         assert dialog.table.model().index(0, 3).data() == '10.95'
         state['quotes'] = []
-        dialog.refresh()
+        dialog.tdx_quotes_enabled.click()
         drain_until(lambda: not dialog._busy and dialog.table.model().index(0, 8).data() == 'IPC')
+        assert requests == [['600000']]
 
         # 次日盘前清空；仅增量不可继承上一日基线，直到新全量到达。
         state.update(now=datetime(2026, 11, 24, 8, 55), active=False)
@@ -1315,9 +1449,9 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         send('UPDATE_DF_ALL', 9, frame(state['now'], 10.9, 4), session='next-day')
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
         assert receive('ack') == 9
-        dialog.refresh()
-        drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 1)
+        drain_until(lambda: not dialog._busy and dialog.table.model().index(0, 8).data() == 'IPC')
         assert dialog.table.model().index(0, 0).data() == '600000'
+        assert requests == [['600000']]
     finally:
         bridge.stop_listener()
         listener.join(timeout=2)

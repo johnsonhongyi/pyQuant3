@@ -114,6 +114,7 @@ def _reference_row(row, quote, day, source):
 
 
 def _display_quote(fields):
+    # 保留 IPC 生成的 nhigh / nlow，仅刷新原始报价字段。
     opening, low, high, previous, price = (
         round(value, 2) if value is not None else None for value in fields
     )

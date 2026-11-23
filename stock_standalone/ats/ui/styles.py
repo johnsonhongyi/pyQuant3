@@ -716,10 +716,12 @@ def apply_dark_theme(widget):
         apply_dark_tooltip_palette(widget)
 
 
-def setup_header_persistence(table_or_tree, config_key, default_widths=None, max_widths=None, storage_path=None):
+def setup_header_persistence(table_or_tree, config_key, default_widths=None, max_widths=None, storage_path=None,
+                             *, save_on_change=True):
     """
     为 QTableWidget、QTableView 或 QTreeWidget 的水平 header 绑定跨会话自动保存与恢复状态，
     并实现列宽合理拉伸与最大宽度限制。
+    save_on_change=False 时由窗口关闭或应用退出触发保存。
     """
     from PyQt6.QtCore import QByteArray, QTimer, Qt
     from PyQt6.QtWidgets import QHeaderView
@@ -764,8 +766,10 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
     header.blockSignals(False)
 
     table_or_tree._is_restoring_header = True
+    saved_header_state = None
 
     def save_action(sync=False):
+        nonlocal saved_header_state
         if getattr(table_or_tree, "_is_restoring_header", False) is True:
             return
         # 门禁 1: 表格必须已成功完成过至少一次恢复，杜绝未恢复前的脏状态落盘
@@ -775,7 +779,10 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
         if not getattr(table_or_tree, "_has_been_visible", False) and not table_or_tree.isVisible():
             return
         try:
-            state_hex = header.saveState().toHex().data().decode("utf-8")
+            header_state = header.saveState()
+            if not save_on_change and header_state == saved_header_state:
+                return
+            state_hex = header_state.toHex().data().decode("utf-8")
             layout = [
                 {
                     "id": section_id,
@@ -791,8 +798,11 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
             )
             if not queued:
                 print(f"[HeaderPersistence] Config write queue full; update rejected for {config_key}")
-            elif sync and not flush_config_writer(timeout_sec=1.0):
-                print(f"[HeaderPersistence] Config write flush timed out for {config_key}")
+            else:
+                if not save_on_change:
+                    saved_header_state = header_state
+                if sync and not flush_config_writer(timeout_sec=1.0):
+                    print(f"[HeaderPersistence] Config write flush timed out for {config_key}")
         except RuntimeError:
             pass
         except Exception as e:
@@ -836,6 +846,7 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
         header.blockSignals(False)
 
     def restore_action():
+        nonlocal saved_header_state
         table_or_tree._is_restoring_header = True
         col_count = header.count()
         # Model-backed tables read the last atomically committed snapshot without waiting on a writer.
@@ -901,6 +912,8 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
             apply_default_widths()
 
         apply_max_width_limits()
+        if not save_on_change:
+            saved_header_state = header.saveState()
         table_or_tree._is_restoring_header = False
         table_or_tree._has_been_restored = True
 
@@ -920,10 +933,12 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
         apply_max_width_limits()
         table_or_tree._is_restoring_header = False
 
-    save_timer = QTimer(table_or_tree)
-    save_timer.setSingleShot(True)
-    save_timer.setInterval(300)
-    save_timer.timeout.connect(save_action)
+    save_timer = None
+    if save_on_change:
+        save_timer = QTimer(table_or_tree)
+        save_timer.setSingleShot(True)
+        save_timer.setInterval(300)
+        save_timer.timeout.connect(save_action)
 
     def schedule_save(*_signal_args):
         from PyQt6.QtWidgets import QApplication
@@ -940,7 +955,8 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
             return
 
         table_or_tree._has_been_visible = True
-        save_timer.start()
+        if save_timer is not None:
+            save_timer.start()
 
     def on_section_resized(logical_index, _old_size, new_size):
         if getattr(table_or_tree, "_is_restoring_header", False) is True:
