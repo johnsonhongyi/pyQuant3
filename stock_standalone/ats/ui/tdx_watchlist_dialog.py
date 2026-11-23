@@ -19,11 +19,12 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
 
 from JohnsonUtil import commonTips as cct
 from ats.tdx_watchlist_monitor import (DEFAULT_EXPRESSION, StrategyEvaluation, diagnose_watchlist_row, evaluate_watchlist,
-                                       live_watchlist, merge_reference_quotes, read_watchlist,
+                                       fill_reference_daily, live_watchlist, merge_reference_quotes, read_watchlist,
                                        reference_watchlist)
 from ats.ui.styles import (COLOR_DOWN, COLOR_STABLE, COLOR_UP, DARK_THEME_QSS,
                            ColorPreservingItemDelegate, apply_dark_tooltip_palette,
-                           load_config_snapshot, save_config_nodes_async, setup_header_persistence)
+                           bind_top_shortcut, load_config_snapshot, save_config_nodes_async,
+                           set_seamless_stay_on_top, setup_header_persistence)
 from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
 from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
 from tk_gui_modules.window_mixin import WindowMixin
@@ -148,7 +149,13 @@ class _WatchlistModel(QAbstractTableModel):
         available, missing = [], []
         for row in rows:
             value = self._value(row, column)
-            if value is None or (isinstance(value, Real) and not isfinite(value)):
+            if isinstance(value, Real):
+                if isfinite(value):
+                    available.append(((0, value), row))
+                else:
+                    missing.append(row)
+                continue
+            if value is None:
                 missing.append(row)
                 continue
             label = str(value).strip()
@@ -178,6 +185,9 @@ class _WatchlistModel(QAbstractTableModel):
             return
         rows = self._sorted_rows(self.rows)
         positions = {row['code']: i for i, row in enumerate(rows)}
+        self._reorder_rows(rows, positions)
+
+    def _reorder_rows(self, rows, positions):
         self.layoutAboutToBeChanged.emit()
         previous = self.persistentIndexList()
         current = [self.index(positions[self.rows[index.row()]['code']], index.column()) for index in previous]
@@ -198,14 +208,19 @@ class _WatchlistModel(QAbstractTableModel):
         if columns_changed:
             self.rows = rows
             self.endResetModel()
-        elif len(rows) == len(self.rows) and all(a['code'] == b['code'] for a, b in zip(rows, self.rows)):
-            self.rows = rows
-            if rows:
-                self.dataChanged.emit(self.index(0, 0), self.index(len(rows) - 1, len(columns) - 1))
-        else:
+            return
+        positions = {row['code']: i for i, row in enumerate(rows)}
+        if len(rows) != len(self.rows) or any(row['code'] not in positions for row in self.rows):
             self.beginResetModel()
             self.rows = rows
             self.endResetModel()
+            return
+        if any(positions[row['code']] != i for i, row in enumerate(self.rows)):
+            self._reorder_rows(rows, positions)
+        else:
+            self.rows = rows
+        if rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(rows) - 1, len(columns) - 1))
 
     def clear(self):
         if self.rows:
@@ -334,12 +349,15 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if os.name == 'nt':
             import ctypes
             self._activate_message = ctypes.windll.user32.RegisterWindowMessageW('PyQuant.TdxWatchlist.Activate.v1')
-        self._geometry_config = self._get_config_file_path(WINDOW_CONFIG_FILE, self._get_dpi_scale_factor())
         self._persisted_window_name = _WINDOW_KEY
         config = load_config_snapshot()
-        geometry_config = config
-        if self._geometry_config != WINDOW_CONFIG_FILE:
-            geometry_config = load_config_snapshot(self._geometry_config)
+        self.stays_on_top = config.get('tdx_watchlist_stays_on_top') is True
+        self._applied_on_top = False
+        saved_window = config.get('tdx_watchlist_window_state')
+        if not isinstance(saved_window, dict):
+            geometry_path = self._get_config_file_path(WINDOW_CONFIG_FILE, self._get_dpi_scale_factor())
+            geometry_config = config if geometry_path == WINDOW_CONFIG_FILE else load_config_snapshot(geometry_path)
+            saved_window = geometry_config.get(_WINDOW_KEY)
         self._result = _Result(self)
         self._result.preview.connect(self._on_preview)
         self._result.finished.connect(self._on_result)
@@ -404,6 +422,11 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             selected = 0
         self.interval.setCurrentIndex(max(0, self.interval.findData(selected)))
         bar.addWidget(self.interval)
+        self.chk_on_top = QCheckBox('置顶 (T)')
+        self.chk_on_top.setChecked(self.stays_on_top)
+        self.chk_on_top.toggled.connect(self._top_changed)
+        bar.addWidget(self.chk_on_top)
+        bind_top_shortcut(self)
         controls.addLayout(bar)
 
         filters = QHBoxLayout()
@@ -432,10 +455,11 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.refresh_button.setObjectName('watchlistRefresh')
         save.clicked.connect(self._save_strategy)
         self.delete_strategy_button.clicked.connect(self._delete_strategy)
-        self.refresh_button.clicked.connect(self._save_strategy)
+        self.refresh_button.clicked.connect(self.refresh)
         for button in (save, self.delete_strategy_button, self.refresh_button):
             filters.addWidget(button)
         self._load_strategies(config)
+        self._applied_expression = self.strategy.currentText().strip() or DEFAULT_EXPRESSION
         controls.addLayout(filters)
         self.table = _WatchlistTable()
         self.table.setObjectName('watchlistQuotes')
@@ -490,13 +514,17 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._set_status(_SELECT_FILE_MESSAGE)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
+        self._open_timer = QTimer(self)
+        self._open_timer.setSingleShot(True)
+        self._open_timer.timeout.connect(self._finish_open)
         self.linkage_timer = QTimer(self)
         self.linkage_timer.setSingleShot(True)
         self.linkage_timer.setInterval(160)
         self.linkage_timer.timeout.connect(self._dispatch_linkage)
         self.edit_timer = QTimer(self)
         self.edit_timer.setSingleShot(True)
-        self.edit_timer.setInterval(400)
+        self.edit_timer.setInterval(6000)
+        self.edit_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.edit_timer.timeout.connect(self._apply_strategy_draft)
         self.day_timer = QTimer(self)
         self.day_timer.setInterval(1000)
@@ -504,13 +532,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.strategy_group.currentIndexChanged.connect(self._strategy_group_changed)
         self.strategy.currentTextChanged.connect(self._strategy_changed)
         self.strategy.activated.connect(self._save_strategy)
-        self.strategy.lineEdit().editingFinished.connect(self._finish_strategy_edit)
+        self.strategy.lineEdit().returnPressed.connect(self._save_strategy)
         self.filter_enabled.toggled.connect(self._filter_toggled)
         self.interval.currentIndexChanged.connect(self._interval_changed)
         self.sync_ats_style()
         self._update_interval()
         self._update_polling()
-        self._restore_window_geometry(geometry_config.get(_WINDOW_KEY))
+        self.setGeometry(self._restored_window_rect(saved_window))
 
     def sync_ats_style(self):
         qss = self.main_window.styleSheet() if isinstance(self.main_window, QWidget) else ''
@@ -539,15 +567,41 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         y = max(area.top(), min(rect.y(), area.bottom() - height + 1))
         return QRect(x, y, width, height)
 
-    def _restore_window_geometry(self, saved):
-        rect = QRect()
-        if isinstance(saved, dict):
+    def _restored_window_rect(self, saved, rect=None):
+        if rect is None:
+            rect = QRect()
             try:
-                rect = QRect(*(int(saved[key]) for key in ('x', 'y', 'width', 'height')))
+                if isinstance(saved, dict):
+                    rect = QRect(*(int(saved[key]) for key in ('x', 'y', 'width', 'height')))
             except (KeyError, TypeError, ValueError, OverflowError):
                 pass
         legacy = isinstance(saved, dict) and not saved.get('compact_geometry')
-        self.setGeometry(self.fit_restore_geometry(rect, legacy=legacy))
+        return self.fit_restore_geometry(rect, legacy=legacy)
+
+    def is_open_for_restore(self):
+        return not self._closed and (self.isVisible() or self.is_hidden_state)
+
+    def window_restore_geometry(self):
+        if self.anchor_edge and self.normal_geometry is not None:
+            return self.normal_geometry
+        return self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
+
+    def restore_window_state(self, saved, rect=None):
+        rect = self._restored_window_rect(saved, rect)
+        on_top = bool(saved.get('stays_on_top', self.stays_on_top))
+        if self.isVisible() and self._applied_on_top and not on_top:
+            self._apply_top(False)
+        self.stays_on_top = on_top
+        self._closed = False
+        self._magnetic_dock.restore_snapshot_geometry(
+            rect.getRect(),
+            edge=saved.get('anchor_edge', self.anchor_edge),
+            hidden=bool(saved.get('is_hidden_state', False)),
+            maximized=bool(saved.get('is_maximized', False)),
+            infer_edge='anchor_edge' not in saved,
+        )
+        if self.isVisible():
+            self._apply_top(on_top)
 
     def _save_config(self, updates, *, config_path=None):
         accepted = save_config_nodes_async(updates, config_path=config_path)
@@ -599,12 +653,19 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.refresh()
 
     def _strategy_changed(self):
-        self._invalidate_filter(clear_quotes=False)
         self._update_strategy_delete()
         self.edit_timer.start()
 
     def _expression(self):
-        return self.strategy.currentText().strip() or DEFAULT_EXPRESSION
+        return self._applied_expression
+
+    def _apply_strategy_text(self):
+        expression = self.strategy.currentText().strip() or DEFAULT_EXPRESSION
+        if expression != self._applied_expression:
+            self._applied_expression = expression
+            self._invalidate_filter(clear_quotes=False)
+            return True
+        return False
 
     def _filter_toggled(self, checked):
         self._save_config({'tdx_watchlist_filter_enabled': checked})
@@ -728,9 +789,11 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             group = _LOCAL_STRATEGIES
         self._show_strategy_group(group)
 
-    def _show_strategy_group(self, group):
+    def _show_strategy_group(self, group, options=None):
         self._strategy_source = group
-        options = self._local_strategies if group == _LOCAL_STRATEGIES else self._history_strategies(group)
+        if options is None:
+            options = self._local_strategies if group == _LOCAL_STRATEGIES else self._history_strategies(group)
+        self._shown_strategy_options = dict(options)
         expression = self._strategy_selections.get(group, next(iter(options), ''))
         self._displayed_strategy = expression if isinstance(expression, str) else ''
         with QSignalBlocker(self.strategy_group), QSignalBlocker(self.strategy):
@@ -781,12 +844,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._capture_strategy(remember_manual=True)
         self._show_strategy_group(group)
         self._persist_strategies(self._capture_strategy())
-        self._invalidate_filter(clear_quotes=False)
-        self.refresh()
+        if self._apply_strategy_text():
+            self.refresh()
 
     def _apply_strategy_draft(self):
         self._persist_strategies(self._capture_strategy())
-        if self.timer.isActive():
+        if self._apply_strategy_text():
             self.refresh()
 
     def _finish_strategy_edit(self):
@@ -799,7 +862,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def _save_strategy(self):
         self.edit_timer.stop()
         self._finish_strategy_edit()
-        self.refresh()
+        if self._apply_strategy_text():
+            self.refresh()
 
     def _delete_strategy(self):
         expr = self.strategy.currentText().strip()
@@ -809,8 +873,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             self._strategy_selections[_LOCAL_STRATEGIES] = ''
             self._show_strategy_group(_LOCAL_STRATEGIES)
             self._persist_strategies(_LOCAL_STRATEGIES)
-            self._invalidate_filter(clear_quotes=False)
-            self.refresh()
+            if self._apply_strategy_text():
+                self.refresh()
 
     def _check_day(self):
         today = datetime.now().date()
@@ -836,9 +900,6 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 self.refresh()
 
     def refresh(self):
-        if self.edit_timer.isActive():
-            self.edit_timer.stop()
-            self._persist_strategies(self._capture_strategy())
         if self._closed or not self.isVisible() or self.isMinimized():
             return
         if not self._has_selection():
@@ -851,6 +912,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         paths = self._selected_paths()
         now = datetime.now()
         day = now.date()
+        day_text = day.isoformat()
         active = self._session_active(now)
         if active:
             self._complete_reference_day = None
@@ -891,14 +953,17 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     except (OSError, UnicodeError) as exc:
                         errors.append(f'{os.path.basename(selected_path)}: {exc}')
                 codes = list(groups)
-                references = {}
-                if codes and (not active or initializing):
-                    reference_rows = reference_watchlist(codes, frame, now)
-                    references = {row['code']: row for row in reference_rows}
-                    if show_preview:
-                        signal.preview.emit(snapshot(reference_rows, errors, reference=True, basis=frame))
+                references = reference_watchlist(codes, frame, now, load_daily=False) if not active or show_preview else []
+                loaded_daily = not active or (show_preview and not any('price' in row for row in references))
+                if loaded_daily:
+                    references = fill_reference_daily(references, now)
+                preview_rows = references
+                preview = None
                 quotes = []
-                needs_network = active or any(row.get('trade_date') != day.isoformat() for row in references.values())
+                needs_network = active or any(row.get('trade_date') != day_text for row in references)
+                if show_preview and preview_rows and needs_network:
+                    preview = snapshot(preview_rows, errors, reference=True, basis=frame)
+                    signal.preview.emit(preview)
                 if codes and needs_network and generation == self._generation:
                     try:
                         from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
@@ -911,14 +976,22 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 if active and codes and current.date() == day:
                     live_rows, _ = live_watchlist(codes, quotes, frame, frame_age, current, active, max_age)
                 live_codes = {row['code'] for row in live_rows}
-                missing_codes = [code for code in codes if code not in live_codes and code not in references]
-                if missing_codes:
-                    references.update((row['code'], row) for row in reference_watchlist(missing_codes, frame, now))
-                reference_rows = [row for code, row in references.items() if code not in live_codes]
-                if quotes and reference_rows:
-                    reference_rows = merge_reference_quotes(reference_rows, quotes, now)
+                if active:
+                    if references:
+                        references = [row for row in references if row['code'] not in live_codes]
+                    else:
+                        missing_codes = [code for code in codes if code not in live_codes]
+                        references = reference_watchlist(missing_codes, frame, now, load_daily=False)
+                    if not loaded_daily:
+                        references = fill_reference_daily(references, now)
+                if quotes and references:
+                    references = merge_reference_quotes(references.copy(), quotes, now)
                 basis = frame if not live_rows or 0 <= frame_age <= max_age else None
-                result = snapshot(live_rows + reference_rows, errors, reference=not live_rows, basis=basis)
+                if (preview is not None and not live_rows and len(preview_rows) == len(references)
+                        and all(old is new for old, new in zip(preview_rows, references))):
+                    result = preview
+                else:
+                    result = snapshot(live_rows + references, errors, reference=not live_rows, basis=basis)
             except Exception as exc:
                 result = _RefreshResult(generation, day, active, [], 0, 0, str(exc))
             try:
@@ -950,8 +1023,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             return
         self._check_day()
         if not self._accept_result(result) or result.active != self._session_active(datetime.now()):
-            if not self.edit_timer.isActive():
-                self.refresh()
+            self.refresh()
             return
         if result.error and not result.total:
             self._last_result = None
@@ -966,19 +1038,19 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             else:
                 self._live_generation = result.generation
                 self._live_display_at = time.monotonic()
-            self._present_result(result)
-        if pending and not self.edit_timer.isActive():
+            self._present_result(result, update_rows=result is not self._last_result)
+        if pending:
             self.refresh()
 
-    def _present_result(self, result, *, loading=False):
+    def _present_result(self, result, *, loading=False, update_rows=True):
         self._last_result = result
         self._block_members = result.block_members
         current = result.expression == self._expression()
-        if self.filter_enabled.isChecked():
-            rows = [row for row in result.rows if current and row['code'] in result.evaluation.matches]
-        else:
+        if update_rows:
             rows = result.rows
-        self._replace_rows(rows)
+            if self.filter_enabled.isChecked():
+                rows = [row for row in rows if current and row['code'] in result.evaluation.matches]
+            self._replace_rows(rows)
         if loading:
             mode = '正在初始化参考行情'
         elif result.reference:
@@ -1306,9 +1378,25 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if self.isVisible():
             self._set_status(f'已发送 {code} 到异动联动' if accepted else f'异动联动发送失败 · {code}')
 
+    def _apply_top(self, checked):
+        with QSignalBlocker(self.chk_on_top):
+            self.chk_on_top.setChecked(checked)
+        if self._applied_on_top == checked:
+            return
+        self._applied_on_top = checked
+        set_seamless_stay_on_top(self, checked)
+        self._magnetic_dock.on_stays_on_top_changed(checked)
+        if checked:
+            self.snap_timer.stop()
+            self.hover_timer.stop()
+
+    def _top_changed(self, checked):
+        self._apply_top(checked)
+        self._save_config({'tdx_watchlist_stays_on_top': checked})
+
     def moveEvent(self, event):
         super().moveEvent(event)
-        if os.name != 'nt' and self.isVisible() and not self.is_hidden_state:
+        if os.name != 'nt' and self.isVisible() and not (self.is_hidden_state or self.stays_on_top):
             self.snap_timer.start(300)
 
     def resizeEvent(self, event):
@@ -1336,7 +1424,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     self._native_moving = True
                 elif msg.message == 0x0232 and self._native_moving:  # WM_EXITSIZEMOVE
                     self._native_moving = False
-                    self.snap_timer.start(300)
+                    if not self.stays_on_top:
+                        self.snap_timer.start(300)
             except (AttributeError, TypeError, ValueError, OSError):
                 logger.exception('处理自选监控窗口消息失败')
         return False, 0
@@ -1352,25 +1441,41 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def showEvent(self, event):
         super().showEvent(event)
         self._closed = False
-        self._show_strategy_group(self._strategy_source)
-        if self.anchor_edge or self.is_hidden_state:
+        if not self.stays_on_top and (self.anchor_edge or self.is_hidden_state):
             self.hover_timer.start()
         self._update_polling()
-        self.refresh()
+        self._open_timer.start(0)
+
+    def _finish_open(self):
+        self._apply_top(self.stays_on_top)
+        if self._strategy_source != _LOCAL_STRATEGIES and not self.edit_timer.isActive():
+            options = self._history_strategies(self._strategy_source)
+            if options != self._shown_strategy_options:
+                self._show_strategy_group(self._strategy_source, options)
+                self._apply_strategy_text()
+        if not self._busy:
+            self.refresh()
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self._open_timer.stop()
         self.timer.stop()
         self.day_timer.stop()
         self.linkage_timer.stop()
         self._pending_linkage = None
-        self.edit_timer.stop()
-        self._finish_strategy_edit()
+        if self.edit_timer.isActive():
+            self.edit_timer.stop()
+            self._finish_strategy_edit()
+            self._apply_strategy_text()
         self.snap_timer.stop()
         self._generation += 1
         self._pending_refresh = False
 
     def closeEvent(self, event):
+        if self._closed:
+            super().closeEvent(event)
+            return
+        restore_on_startup = self.is_open_for_restore() and getattr(self.main_window, '_is_closing', False)
         self._closed = True
         self._generation += 1
         self._diagnostic_request += 1
@@ -1381,16 +1486,22 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 diagnostic.close()
         self.timer.stop()
         self.day_timer.stop()
+        self._open_timer.stop()
         self.edit_timer.stop()
         self._finish_strategy_edit()
+        self._apply_strategy_text()
         self.snap_timer.stop()
         self.hover_timer.stop()
-        rect = self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
-        if self.anchor_edge and self.normal_geometry is not None and self.is_hidden_state:
-            rect = self.normal_geometry
-        self._save_config({_WINDOW_KEY: {
+        rect = self.window_restore_geometry()
+        self._save_config({'tdx_watchlist_window_state': {
             'x': rect.x(), 'y': rect.y(), 'width': rect.width(), 'height': rect.height(),
             'compact_geometry': True,
-        }}, config_path=self._geometry_config)
+            'is_open': restore_on_startup,
+            'is_hidden_state': self.is_hidden_state,
+            'is_maximized': self.isMaximized(),
+            'anchor_edge': self._magnetic_dock.get_anchor_edge(),
+            'stays_on_top': self.stays_on_top,
+        }, 'tdx_watchlist_stays_on_top': self.stays_on_top})
         self._magnetic_dock.on_window_closed()
+        self.is_hidden_state = False
         super().closeEvent(event)

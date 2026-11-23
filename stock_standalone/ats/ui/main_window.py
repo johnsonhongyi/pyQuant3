@@ -5122,6 +5122,10 @@ class ATSMainWindow(QMainWindow):
                 restore_all_open_sbc_windows(self, as_subprocess=False)
             except Exception as e:
                 logger.warning(f"[ATSMainWindow] Error auto-restoring SBC chart dialogs: {e}")
+            finally:
+                self._watchlist_startup_monitors_ready = True
+                if getattr(self, '_watchlist_startup_waiting', False):
+                    self._restore_tdx_watchlist_on_startup()
 
         QTimer.singleShot(200, _restore_dragon)
         QTimer.singleShot(400, _restore_hot)
@@ -6861,6 +6865,7 @@ class ATSMainWindow(QMainWindow):
             # 延时 80ms 在窗口完成 showMaximized/物理屏幕渲染后再强行精准对齐一次统一权威尺寸
             from PyQt6.QtCore import QTimer
             QTimer.singleShot(80, self._apply_unified_layout_on_ready)
+            QTimer.singleShot(1700, self._restore_tdx_watchlist_on_startup)
         if self._ipo_detector_enabled and not getattr(
             self, '_ipo_detector_autostart_scheduled', False
         ):
@@ -8749,7 +8754,27 @@ class ATSMainWindow(QMainWindow):
         from ats.ui.sector_rotation_miner_dialog import open_sector_rotation_miner_dialog
         open_sector_rotation_miner_dialog(parent_window=self, current_df=self.current_df)
 
-    def open_tdx_watchlist_monitor(self):
+    def _restore_tdx_watchlist_on_startup(self):
+        if getattr(self, '_watchlist_startup_checked', False) or getattr(self, '_is_closing', False):
+            return
+        if getattr(self, '_close_requested', False):
+            QTimer.singleShot(250, self._restore_tdx_watchlist_on_startup)
+            return
+        if (getattr(self, '_monitors_auto_restored', False)
+                and not getattr(self, '_watchlist_startup_monitors_ready', False)):
+            self._watchlist_startup_waiting = True
+            return
+        self._watchlist_startup_waiting = False
+        self._watchlist_startup_checked = True
+        # 启动期间已手动打开、关掉或加载布局时，以用户操作为准。
+        if getattr(self, '_tdx_watchlist_dialog', None) is not None:
+            return
+        from ats.ui.styles import load_config_snapshot
+        saved = load_config_snapshot().get('tdx_watchlist_window_state')
+        if isinstance(saved, dict) and saved.get('is_open') is True:
+            self.open_tdx_watchlist_monitor(restore_state=saved)
+
+    def _get_or_create_tdx_watchlist_monitor(self):
         if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
             return
         from PyQt6.sip import isdeleted
@@ -8757,15 +8782,25 @@ class ATSMainWindow(QMainWindow):
         dialog = getattr(self, '_tdx_watchlist_dialog', None)
         if dialog is None or isdeleted(dialog):
             dialog = self._tdx_watchlist_dialog = TdxWatchlistDialog(self)
-        if dialog.is_hidden_state:
+        return dialog
+
+    def open_tdx_watchlist_monitor(self, *, restore_state=None):
+        dialog = self._get_or_create_tdx_watchlist_monitor()
+        if dialog is None:
+            return
+        if restore_state is not None:
+            dialog.restore_window_state(restore_state)
+        elif dialog.is_hidden_state:
             dialog.show_normal_position()
+            return dialog
+        elif dialog.isMinimized():
+            dialog.showNormal()
         else:
-            if dialog.isMinimized():
-                dialog.showNormal()
-            else:
-                dialog.show()
+            dialog.show()
+        if not dialog.is_hidden_state:
             dialog.raise_()
             dialog.activateWindow()
+        return dialog
 
     def open_fusion_ladder(self):
         """调起【🧬 融合梯度监视器】：实时影子梯度 / 按日回放 / 验收复盘 (独立非模态)"""

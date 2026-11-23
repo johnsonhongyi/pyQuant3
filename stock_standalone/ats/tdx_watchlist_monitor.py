@@ -80,10 +80,13 @@ def _local_daily_quote(code, today):
     if not symbol:
         return None
     path = Path(tdd.basedir) / 'Vipdoc' / symbol[:2] / 'lday' / f'{symbol}.day'
-    bars = (tdd.read_tdx_day_fast(path, 3) if path.is_file()
-            else tdd.get_tdx_Exp_day_to_df(code, dl=3, fastohlc=True))
+    try:
+        bars = tdd.read_tdx_day_fast(path, 3)
+    except FileNotFoundError:
+        bars = tdd.get_tdx_Exp_day_to_df(code, dl=3, fastohlc=True)
     if bars is None or bars.empty:
         return None
+
     valid = []
     for date, row in bars.iterrows():
         day = normalize_trade_date(date)
@@ -115,11 +118,11 @@ def _display_quote(fields):
         round(value, 2) if value is not None else None for value in fields
     )
     pct = (price / previous - 1) * 100 if previous else None
-    return dict(open=opening, low=low, nlow=low, high=high, nhigh=high,
+    return dict(open=opening, low=low, high=high, close=price,
                 last_close=previous, lastp1d=previous, price=price, now=price, trade=price, pct=pct)
 
 
-def reference_watchlist(codes, frame, now):
+def reference_watchlist(codes, frame, now, *, load_daily=True):
     """只读初始化参考数据，逐只保留已知的报价交易日。"""
     from system_linkage_quotes import frame_quote_row
 
@@ -132,7 +135,16 @@ def reference_watchlist(codes, frame, now):
         ipc_day = _reference_date(ipc) if ipc is not None else ''
         if ipc_day and ipc_day <= today:
             row = _reference_row(row, ipc, ipc_day, 'IPC参考')
+        rows.append(row)
+    return fill_reference_daily(rows, now) if load_daily else rows
+
+
+def fill_reference_daily(rows, now):
+    today = now.date().isoformat()
+    result = []
+    for row in rows:
         if row.get('trade_date') != today:
+            code = row['code']
             try:
                 daily = _local_daily_quote(code, today)
             except (OSError, TypeError, ValueError) as exc:
@@ -140,8 +152,8 @@ def reference_watchlist(codes, frame, now):
                 daily = None
             if daily and daily['trade_date'] > row.get('trade_date', ''):
                 row = _reference_row(row, daily, daily['trade_date'], '本地日线')
-        rows.append(row)
-    return rows
+        result.append(row)
+    return result
 
 
 def merge_reference_quotes(rows, quotes, now):
@@ -214,17 +226,26 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False):
         elif live_only and freshness != '实时':
             evaluation.issues[row['code']] = '连续交易时段等待有效实时行情'
         else:
-            use_ipc = freshness == '实时' or row['source'] == 'IPC参考'
+            # 默认策略只比较当前行，诊断也可以直接复用同一批自选行情。
+            use_ipc = expression != DEFAULT_EXPRESSION and (freshness == '实时' or row['source'] == 'IPC参考')
             buckets.setdefault((use_ipc, row['trade_date']), []).append(row)
     dates = None
     if frame is not None and not frame.empty and any(use_ipc for use_ipc, _ in buckets):
         dates = pd.Series('', index=frame.index)
+        parsed_dates = {}
+
+        def parse_date(value):
+            key = (type(value), str(value))
+            if key not in parsed_dates:
+                parsed_dates[key] = normalize_trade_date(value)
+            return parsed_dates[key]
+
         for key in ('trade_date', 'dt', 'date', 'datetime', 'ticktime'):
             if key in frame.columns:
                 missing = dates.eq('')
                 if not missing.any():
                     break
-                dates.loc[missing] = frame.loc[missing, key].map(normalize_trade_date)
+                dates.loc[missing] = frame.loc[missing, key].map(parse_date)
     for (use_ipc, day), group in buckets.items():
         selected = pd.DataFrame(group).set_index('code', drop=False)
         selected.index.name = 'watchlist_code'
@@ -239,12 +260,14 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False):
                 if 'code' not in peers.columns:
                     basis['code'] = basis.index
         evaluation.bases.update((row['code'], basis) for row in group)
-        fields = dependencies.intersection(basis.columns)
+        fields = sorted(dependencies.intersection(set(basis.columns) | {'nhigh', 'nlow'}))
         for row in group:
-            missing = [key for key in sorted(fields)
+            missing = [key for key in fields
                        if pd.api.types.is_scalar(row.get(key)) and pd.isna(row.get(key))]
             if missing:
                 evaluation.issues[row['code']] = '缺失策略字段 ' + ', '.join(missing)
+        if all(row['code'] in evaluation.issues for row in group):
+            continue
         try:
             allowed = _strategy_codes(basis, expression)
         except ValueError as exc:

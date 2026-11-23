@@ -167,9 +167,12 @@ def test_ui_sort_cross_day_and_dynamic_column_alias(dialog, app, monkeypatch):
     dialog.table.setCurrentIndex(dialog.table.model().index(0, 0))
     dialog.table.sortByColumn(2, Qt.SortOrder.AscendingOrder)
     assert dialog.table.currentIndex().data() == '000001'
+    resets = []
+    dialog._model.modelReset.connect(lambda: resets.append(True))
     dialog._replace_rows([dict(code='600000', pct=8), dict(code='000001', pct=4)])
     assert dialog.table.model().index(0, 0).data() == '000001'
     assert dialog.table.currentIndex().data() == '000001'
+    assert not resets
     dialog._day = datetime.now().date() - timedelta(days=1)
     dialog._check_day()
     assert dialog.table.model().rowCount() == 0
@@ -299,9 +302,17 @@ def test_watchlist_toggle_and_diagnosis_use_same_closed_market_snapshot(dialog, 
             return now
 
     saved = {}
+    evaluations = []
+    evaluate = mod.evaluate_watchlist
+
+    def evaluate_once(*args, **kwargs):
+        evaluations.append(args[2])
+        return evaluate(*args, **kwargs)
+
     monkeypatch.setattr(mod, 'datetime', Clock)
     monkeypatch.setattr(mod, 'save_config_nodes_async', lambda data, **kwargs: saved.update(data) or True)
     monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: saved)
+    monkeypatch.setattr(mod, 'evaluate_watchlist', evaluate_once)
     frame = pd.DataFrame([
         dict(code='002281', name='光迅科技', open=78.02, low=76.43, high=83.41, trade=82.60, lastp1d=79.92),
         dict(code='688256', name='寒武纪', open=901.11, low=875.90, high=932.90, trade=914.80, lastp1d=920.00),
@@ -325,6 +336,7 @@ def test_watchlist_toggle_and_diagnosis_use_same_closed_market_snapshot(dialog, 
     drain(lambda: not dialog._busy and dialog._last_result is not None)
     snapshot = dialog._last_result
     assert snapshot.reference and snapshot.evaluation.matches == {'688836'}
+    assert evaluations == [mod.DEFAULT_EXPRESSION]
     assert [row['code'] for row in dialog.table.model().rows] == ['688836']
     dialog.filter_enabled.click()
     assert dialog._last_result is snapshot and not dialog._busy
@@ -375,6 +387,136 @@ def test_oversized_legacy_geometry_and_long_messages_can_shrink(dialog, app, mon
     assert dialog.width() == 500 and dialog.height() == 288
     assert dialog.refresh_button.geometry().right() < dialog.width()
     assert dialog.table.horizontalScrollBar().maximum() > 0
+
+
+@pytest.fixture
+def watchlist_workspace(app, monkeypatch, tmp_path):
+    from PyQt6.QtWidgets import QMainWindow
+    from ats.ui import styles, tdx_watchlist_dialog as mod
+    from ats.ui.ats_window_manager import ATSWindowManager
+    from ats.ui.main_window import ATSMainWindow
+
+    config_path = str(tmp_path / 'window_config.json')
+    read_config = styles.load_config_snapshot
+    write_config = styles.save_config_nodes_async
+    monkeypatch.setattr(styles, 'load_config_snapshot', lambda *args: read_config(config_path))
+    monkeypatch.setattr(mod, 'load_config_snapshot', styles.load_config_snapshot)
+    monkeypatch.setattr(mod, 'save_config_nodes_async',
+                        lambda updates, **kwargs: write_config(updates, config_path=config_path))
+    monkeypatch.setattr(mod, 'setup_header_persistence', lambda *args, **kwargs: None)
+    hosts = []
+
+    class Host(ATSMainWindow):
+        def __init__(self):
+            QMainWindow.__init__(self)
+            self._ipo_detector_enabled = False
+            self.search_histories = {}
+            self.window_manager = ATSWindowManager()
+            monkeypatch.setattr(self.window_manager, '_get_dpi_scale_config_files', lambda: [config_path])
+            hosts.append(self)
+
+        def _apply_unified_layout_on_ready(self):
+            pass
+
+        def closeEvent(self, event):
+            QMainWindow.closeEvent(self, event)
+
+    yield Host, styles.load_config_snapshot, styles.flush_config_writer
+    for host in hosts:
+        watchlist = getattr(host, '_tdx_watchlist_dialog', None)
+        if watchlist is not None:
+            watchlist.close()
+        host.close()
+        host.deleteLater()
+    app.processEvents()
+    assert styles.flush_config_writer()
+
+
+@pytest.mark.parametrize('dock_hidden', [False, True])
+def test_watchlist_startup_restores_last_exit_state(watchlist_workspace, monkeypatch, tmp_path, dock_hidden):
+    from PyQt6.QtTest import QTest
+
+    Host, read_config, flush = watchlist_workspace
+    previous = Host()
+    watchlist = previous.open_tdx_watchlist_monitor()
+    if dock_hidden:
+        watchlist._magnetic_dock.detect_and_snap(force_nearest=True)
+        assert watchlist._magnetic_dock.hide_to_edge()
+    else:
+        watchlist.chk_on_top.click()
+    rect = watchlist.window_restore_geometry()
+    previous._is_closing = True
+    watchlist.close()
+    assert flush() and read_config()['tdx_watchlist_window_state']['is_open']
+
+    current = Host()
+    current.show()
+    assert getattr(current, '_tdx_watchlist_dialog', None) is None
+    if dock_hidden:
+        import sys_utils
+        from ats.ui import intraday_strategy_dialog as sbc
+        from tk_gui_modules import gui_config
+
+        restored_after_sbc = []
+        with monkeypatch.context() as isolated:
+            isolated.setattr(sys_utils, 'get_app_root', lambda: str(tmp_path))
+            isolated.setattr(gui_config, 'WINDOW_CONFIG_FILE', str(tmp_path / 'window_config.json'))
+            isolated.setattr(sbc, 'get_ats_closing_flag_path', lambda: str(tmp_path / '.ats_closing'))
+            isolated.setattr(sbc, 'restore_all_open_sbc_windows',
+                             lambda *args, **kwargs: restored_after_sbc.append(hasattr(current, '_tdx_watchlist_dialog')))
+            current._restore_persistent_monitors_on_data_ready()
+            current._restore_tdx_watchlist_on_startup()
+            assert current._watchlist_startup_waiting and not hasattr(current, '_tdx_watchlist_dialog')
+            QTest.qWait(1150)
+        assert restored_after_sbc == [False]
+    else:
+        QTest.qWait(1850)
+    restored = current._tdx_watchlist_dialog
+    assert restored.window_restore_geometry().size() == rect.size()
+    assert restored.is_hidden_state == dock_hidden and restored.stays_on_top != dock_hidden
+    assert restored.is_open_for_restore() and not restored.timer.isActive()
+    restored.close()
+    current._is_closing = True
+    restored.close()  # ATS 再次遍历顶层窗口时不能把已手动关闭的窗口标成打开。
+    assert flush() and not read_config()['tdx_watchlist_window_state']['is_open']
+    next_start = Host()
+    next_start._restore_tdx_watchlist_on_startup()
+    assert not hasattr(next_start, '_tdx_watchlist_dialog')
+
+
+def test_watchlist_ats_snapshot_reopens_and_applies_layout(watchlist_workspace):
+    from PyQt6.QtWidgets import QPushButton
+
+    Host, read_config, flush = watchlist_workspace
+    host = Host()
+    open_button = QPushButton('自选监控', host)
+    open_button.clicked.connect(host.open_tdx_watchlist_monitor)
+    open_button.click()
+    watchlist = host._tdx_watchlist_dialog
+    watchlist.chk_on_top.click()
+    watchlist.resize(610, 310)
+    assert host.save_window_snapshot(1)['success']
+    watchlist.close()
+    assert flush()
+    assert 'tdx_watchlist_dialog' not in host.window_manager.collect_all_ats_windows(host)
+
+    target = Host()
+    count, names = target.restore_window_snapshot(1)
+    assert count >= 1 and 'tdx_watchlist_dialog' in names
+    loaded = target._tdx_watchlist_dialog
+    assert loaded.isVisible() and loaded.chk_on_top.isChecked() and loaded._applied_on_top
+    assert (loaded.width(), loaded.height()) == (610, 310)
+    loaded.chk_on_top.click()
+    loaded._magnetic_dock.detect_and_snap(force_nearest=True)
+    assert loaded._magnetic_dock.hide_to_edge()
+    edge = loaded.anchor_edge
+    assert target.save_window_snapshot(2)['success']
+    target.open_tdx_watchlist_monitor()
+    loaded.chk_on_top.click()
+    assert loaded.chk_on_top.isChecked()
+    assert 'tdx_watchlist_dialog' in target.restore_window_snapshot(2)[1]
+    assert loaded.is_hidden_state and loaded.anchor_edge == edge and not loaded._applied_on_top
+    assert not read_config()['tdx_watchlist_window_state']['is_open']
 
 
 def test_only_explicit_file_selection_starts_monitor(app, monkeypatch, tmp_path):
@@ -430,6 +572,8 @@ def test_only_explicit_file_selection_starts_monitor(app, monkeypatch, tmp_path)
 
 @pytest.mark.parametrize('now', [datetime(2026, 11, 21, 10), datetime(2026, 11, 23, 8, 55)])
 def test_checked_blocks_initialize_with_dated_local_and_undated_tdx(dialog, app, monkeypatch, tmp_path, now):
+    import threading
+
     import numpy as np
     from PyQt6.QtCore import QPoint, Qt
     from PyQt6.QtTest import QTest
@@ -445,7 +589,9 @@ def test_checked_blocks_initialize_with_dated_local_and_undated_tdx(dialog, app,
 
     day = tmp_path / 'Vipdoc' / 'sh' / 'lday' / 'sh600000.day'
     day.parent.mkdir(parents=True)
-    np.array([(20261119, 1010, 1060, 980, 1000, 1200, 100, 0),
+    np.array([(20261117, 1010, 1060, 980, 1000, 1200, 100, 0),
+              (20261118, 1010, 1060, 980, 1000, 1200, 100, 0),
+              (20261119, 1010, 1060, 980, 1000, 1200, 100, 0),
               (20261120, 1020, 1110, 1020, 1090, 2000, 200, 0)], dtype=tdd.DAY_DTYPE).tofile(day)
     first, second = tmp_path / '090.blk', tmp_path / '099.blk'
     first.write_text('1600000\n0000001\n', encoding='utf-8')
@@ -453,9 +599,12 @@ def test_checked_blocks_initialize_with_dated_local_and_undated_tdx(dialog, app,
     quote = Quote(code='000001', open=10, low=10, high=11, last_close=10, price=10.6)
     quote.source_ts = now.timestamp()
     requests = []
+    release = threading.Event()
 
     def fetch(codes):
         requests.append(codes)
+        if len(codes) == 3:
+            release.wait(4)
         return [quote]
 
     monkeypatch.setattr(mod, 'datetime', Clock)
@@ -477,6 +626,20 @@ def test_checked_blocks_initialize_with_dated_local_and_undated_tdx(dialog, app,
         assert menu.isVisible()
     menu.close()
     assert dialog._selected_paths() == [str(first), str(second)]
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            app.processEvents()
+            if dialog._busy and any(
+                row.get('source') == '本地日线' and row['watchlist'] == '090.blk, 099.blk'
+                for row in dialog._model.rows
+            ):
+                break
+            time.sleep(.01)
+        else:
+            pytest.fail('等待 TDX 时未显示本地日线')
+    finally:
+        release.set()
     deadline = time.monotonic() + 4
     while dialog._busy and time.monotonic() < deadline:
         app.processEvents()
@@ -484,6 +647,7 @@ def test_checked_blocks_initialize_with_dated_local_and_undated_tdx(dialog, app,
     assert requests[-1] == ['600000', '000001', '000002']
     rows = {row['code']: row for row in dialog.table.model().rows}
     assert rows['600000']['price'] == 10.9 and rows['600000']['trade_date'] == '2026-11-20'
+    assert rows['600000']['last_close'] == 10
     assert rows['600000']['watchlist'] == '090.blk, 099.blk'
     assert rows['000001']['source'] == 'TDX参考' and rows['000001']['trade_date'] == '未知'
     assert rows['000002']['freshness'] == '待行情' and 'price' not in rows['000002']
@@ -493,6 +657,10 @@ def test_checked_blocks_initialize_with_dated_local_and_undated_tdx(dialog, app,
 def test_magnetic_reopen_and_child_keyboard(dialog, app, monkeypatch):
     from PyQt6.QtCore import Qt
     from PyQt6.QtTest import QTest
+    from ats.ui import tdx_watchlist_dialog as mod
+    saved = {}
+    monkeypatch.setattr(mod, 'save_config_nodes_async', lambda data, **kwargs: saved.update(data) or True)
+    monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: saved)
     dock = dialog._magnetic_dock
     dock.detect_and_snap(force_nearest=True)
     assert dialog.anchor_edge
@@ -503,14 +671,32 @@ def test_magnetic_reopen_and_child_keyboard(dialog, app, monkeypatch):
     assert calls == [dock]
     assert dock.hide_to_edge() and dialog.is_hidden_state
     assert dock.show_normal_position() and not dialog.is_hidden_state
+    dialog.activateWindow()
+    dialog.table.setFocus()
+    app.processEvents()
+    QTest.keyClick(dialog.table, Qt.Key.Key_T)
+    assert dialog.stays_on_top and dialog.chk_on_top.isChecked() and dialog.anchor_edge is None
+    editor = dialog.strategy.lineEdit()
+    editor.setFocus()
+    QTest.keyClicks(editor, 't')
+    assert editor.text() == 't' and dialog.stays_on_top
     dialog.close()
     dialog.show()
     app.processEvents()
-    assert dialog.isVisible()
+    assert dialog.isVisible() and dialog.chk_on_top.isChecked()
+    dialog.close()
+    reopened = mod.TdxWatchlistDialog(dialog.main_window)
+    reopened.show()
+    app.processEvents()
+    assert reopened.stays_on_top and reopened.chk_on_top.isChecked()
+    reopened.chk_on_top.click()
+    assert not reopened.stays_on_top and not saved['tdx_watchlist_stays_on_top']
+    reopened.close()
 
 
 def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, monkeypatch, tmp_path):
     import threading
+    from ats import tdx_watchlist_monitor as monitor
     from ats.ui import tdx_watchlist_dialog as mod
     from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
 
@@ -533,6 +719,8 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
     two.write_text('1600000\n', encoding='utf-8')
     gate = threading.Event()
     entered = threading.Event()
+    reads = []
+    monkeypatch.setattr(monitor, '_local_daily_quote', lambda code, day: reads.append(code))
     class Fetcher:
         def get_security_quotes_safe(self, codes):
             entered.set()
@@ -545,9 +733,14 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
     assert entered.wait(2)
     dialog._poll()
     assert not dialog._pending_refresh
+    assert dialog.edit_timer.interval() == 6000
+    dialog.edit_timer.setInterval(80)
+    applied = dialog._expression()
+    generation = dialog._generation
     dialog.strategy.setCurrentText('p')
     dialog.strategy.setCurrentText('pct')
     dialog.strategy.setCurrentText('pct > 2.5')
+    assert dialog._expression() == applied and dialog._generation == generation
     gate.set()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -558,6 +751,7 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
     assert dialog.table.model().rowCount() == 1
     assert dialog.table.model().index(0, 0).data() == '600000'
     assert dialog.table.model().index(0, 8).data() == 'IPC'
+    assert not reads
     assert 'one.blk' in dialog.table.model().index(0, 9).data()
     assert 'two.blk' in dialog.table.model().index(0, 9).data()
     one.write_text('0000001\n', encoding='utf-8')
@@ -783,12 +977,17 @@ def test_strategy_history_groups_and_local_autosave_are_isolated(app, monkeypatc
     editor.setFocus()
     editor.selectAll()
     QTest.keyClicks(editor, 'pct > 7')
+    QTest.qWait(550)
+    dialog.table.setFocus()
+    assert dialog._expression() == 'pct > 2' and dialog.edit_timer.isActive()
     QTest.qWait(dialog.edit_timer.interval() + 80)
+    assert dialog._expression() == 'pct > 7'
     assert styles.flush_config_writer()
     draft = styles.load_config_snapshot(str(settings))
     assert draft['tdx_watchlist_strategy_group'] == mod._LOCAL_STRATEGIES
     assert draft['tdx_watchlist_current_strategy'] == 'pct > 7'
     assert draft['tdx_watchlist_strategies'] == ['price > 6']
+    editor.setFocus()
     QTest.keyClick(editor, Qt.Key.Key_Return)
     assert dialog.strategy_group.currentData() == mod._LOCAL_STRATEGIES
     assert dialog.strategy.findText('pct > 7') >= 0
@@ -1009,6 +1208,7 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
     dialog._append_path(str(path))
     dialog._block_actions[str(path)].setChecked(True)
     dialog.strategy.setCurrentText('pct > 2')
+    dialog._save_strategy()
 
     def drain_until(predicate, seconds=4):
         deadline = time.monotonic() + seconds

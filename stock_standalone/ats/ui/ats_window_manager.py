@@ -257,7 +257,7 @@ class ATSWindowManager:
                 windows["sector_rotation_miner_dialog"] = miner
 
             watchlist = getattr(mw, "_tdx_watchlist_dialog", None)
-            if watchlist and not _safe_isdeleted(watchlist) and (watchlist.isVisible() or getattr(watchlist, "is_hidden_state", False)):
+            if watchlist and not _safe_isdeleted(watchlist) and watchlist.is_open_for_restore():
                 windows["tdx_watchlist_dialog"] = watchlist
 
             # 2.7 涨跌分布个股明细窗口列表
@@ -393,7 +393,9 @@ class ATSWindowManager:
             try:
                 dock = getattr(win, "_magnetic_dock", None)
                 geom = win.geometry()
-                if isinstance(dock, QtMagneticDockAdapter) and dock.get_anchor_edge():
+                if win_name == "tdx_watchlist_dialog":
+                    geom = win.window_restore_geometry()
+                elif isinstance(dock, QtMagneticDockAdapter) and dock.get_anchor_edge():
                     geom = QRect(*dock.get_normal_rect())
                 gx, gy, gw, gh = int(geom.x()), int(geom.y()), int(geom.width()), int(geom.height())
                 
@@ -756,6 +758,8 @@ class ATSWindowManager:
                     mw.open_sector_rotation_miner()
                     return getattr(mw, "_sector_rotation_miner_win", None)
             elif win_name == "tdx_watchlist_dialog" or cls_name == "TdxWatchlistDialog":
+                if hasattr(mw, "_get_or_create_tdx_watchlist_monitor"):
+                    return mw._get_or_create_tdx_watchlist_monitor()
                 if hasattr(mw, "open_tdx_watchlist_monitor"):
                     mw.open_tdx_watchlist_monitor()
                     return getattr(mw, "_tdx_watchlist_dialog", None)
@@ -972,16 +976,13 @@ class ATSWindowManager:
                     target_scr_idx = pos.get("screen_idx")
                     rx, ry, rw, rh = self.clamp_to_screens_qt(x, y, w, h, cascade_idx=cascade_counter,
                                                               target_screen_idx=target_scr_idx)
-                    if win_name == "tdx_watchlist_dialog":
-                        rect = target_win.fit_restore_geometry(
-                            QRect(rx, ry, rw, rh), legacy=not pos.get("compact_geometry"),
-                        )
-                        rx, ry, rw, rh = rect.getRect()
                     cascade_counter += 1
 
                     dock = getattr(target_win, "_magnetic_dock", None)
                     has_magnetic_dock = isinstance(dock, QtMagneticDockAdapter)
-                    if has_magnetic_dock:
+                    if win_name == "tdx_watchlist_dialog" or pos.get("class_name") == "TdxWatchlistDialog":
+                        target_win.restore_window_state(pos, QRect(rx, ry, rw, rh))
+                    elif has_magnetic_dock:
                         target_win.stays_on_top = bool(pos.get("stays_on_top", dock.is_stays_on_top()))
                         dock.restore_snapshot_geometry(
                             (rx, ry, rw, rh),
