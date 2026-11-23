@@ -113,6 +113,8 @@ class EvaluationStore:
         self._recovery_lock = threading.Lock()
         self._recovery_path = None
         self._recovery_active = False
+        self._recovery_unresolved = []
+        self._recovery_load_error = False
 
     @staticmethod
     def _latest_write_ts(path):
@@ -335,9 +337,13 @@ class EvaluationStore:
         try:
             with self._lock:
                 dirty = [(path, safe_deepcopy(entry['value']), entry.get('kind'),
-                          list(entry.get('coalesced', {}).items()))
+                          list(entry.get('coalesced', {}).items()), entry.get('version'))
                          for path, entry in self._cache.items() if entry.get('dirty')]
-            if not dirty:
+                unresolved = safe_deepcopy(self._recovery_unresolved)
+                load_error = self._recovery_load_error
+            if load_error:
+                return False
+            if not dirty and not unresolved:
                 try:
                     os.remove(recovery_path)
                 except FileNotFoundError:
@@ -345,9 +351,8 @@ class EvaluationStore:
                 self._recovery_active = False
                 return True
 
-            entries = []
-            for path, value, kind, coalesced in dirty:
-                version = _version(path)
+            entries = unresolved
+            for path, value, kind, coalesced, version in dirty:
                 entries.append({
                     'path': path,
                     'value': value,
@@ -399,11 +404,15 @@ class EvaluationStore:
             import logging
             logging.getLogger('ATS.ArchiveCache').exception(
                 'Could not load dirty archive recovery journal: %s', recovery_path)
+            with self._lock:
+                self._recovery_load_error = True
+                self._recovery_active = True
             return 0
 
         restored = 0
         stale_entry = False
         invalid_entry = False
+        unresolved = []
         for item in payload['entries']:
             try:
                 raw_path = item['path']
@@ -415,12 +424,14 @@ class EvaluationStore:
                 expected = tuple(expected) if expected is not None else None
                 if current != expected:
                     stale_entry = True
+                    unresolved.append(item)
                     continue
                 value = item['value']
                 with self._lock:
                     existing = self._cache.get(path)
                     if existing and existing.get('dirty'):
                         stale_entry = True
+                        unresolved.append(item)
                         continue
                     kind = item.get('kind')
                     if 'kind' not in item and path.lower().endswith('.jsonl') and isinstance(value, list):
@@ -463,10 +474,17 @@ class EvaluationStore:
                 restored += 1
             except Exception:
                 invalid_entry = True
+                unresolved.append(item)
 
-        self._recovery_active = bool(restored or invalid_entry)
-        if stale_entry and not invalid_entry:
-            self.persist_recovery(recovery_path)
+        with self._lock:
+            self._recovery_unresolved = unresolved
+            self._recovery_load_error = False
+            self._recovery_active = bool(restored or unresolved)
+        if unresolved:
+            import logging
+            logging.getLogger('ATS.ArchiveCache').error(
+                'Recovery retained %d conflicting or invalid entries in %s',
+                len(unresolved), recovery_path)
         return restored
 
     def _flush_pending(self, force=False):
@@ -490,6 +508,14 @@ class EvaluationStore:
                     window, day = archive_window()
                     if window is None and not force:
                         break
+                    if (entry.get('kind') != 'append'
+                            and not os.path.basename(path).startswith('next_day_anomaly_eval_')
+                            and _version(path) != entry.get('version')):
+                        import logging
+                        logging.getLogger('ATS.ArchiveCache').error(
+                            'Archive conflict retained for recovery: %s', path)
+                        success = False
+                        continue
                     if window == 'close':
                         stamp = self._latest_write_ts(path)
                         if stamp and time.time() - stamp < WRITE_INTERVAL:

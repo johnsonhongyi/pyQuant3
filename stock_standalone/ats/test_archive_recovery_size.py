@@ -116,3 +116,48 @@ def test_restored_next_day_evaluation_merges_concurrent_archive(tmp_path, monkey
         saved = json.load(source)
     ids = {item['event_id'] for item in saved['candidates']['600000:x']['events']}
     assert ids == {'pending', 'concurrent'}
+
+
+def test_concurrent_version_conflict_keeps_pending_journal(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache, 'archive_window', lambda: ('close', '2026-11-23'))
+    monkeypatch.setattr(cache.EvaluationStore, '_latest_write_ts', staticmethod(lambda path: 0))
+    path = str(tmp_path / 'state.json')
+    journal = str(tmp_path / 'recovery.json.gz')
+    write_json_gzip(path, {'value': 'base'})
+    original = _store()
+    original.put(path, {'value': 'pending'}, write_json_gzip)
+    write_json_gzip(path, {'value': 'peer'})
+    assert not original.flush(require_clean=True)
+    assert original.persist_recovery(journal)
+    restored = _store()
+    assert restored.restore_recovery(journal) == 0
+    assert restored.persist_recovery(journal)
+    with gzip.open(journal, 'rt', encoding='utf-8') as source:
+        assert json.load(source)['entries'][0]['value'] == {'value': 'pending'}
+    with gzip.open(path + '.gz', 'rt', encoding='utf-8') as source:
+        assert json.load(source) == {'value': 'peer'}
+
+
+def test_invalid_recovery_entry_survives_other_entry_commit(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache, 'archive_window', lambda: ('close', '2026-11-23'))
+    path = str(tmp_path / 'state.json')
+    journal = str(tmp_path / 'recovery.json.gz')
+    invalid = {'path': 'relative', 'value': {'must_keep': True}}
+    with gzip.open(journal, 'wt', encoding='utf-8') as target:
+        json.dump({'format_version': 1, 'entries': [
+            {'path': path, 'value': {'valid': True}, 'base_version': None}, invalid]}, target)
+    restored = _store()
+    assert restored.restore_recovery(journal) == 1
+    assert restored.flush(require_clean=True)
+    with gzip.open(journal, 'rt', encoding='utf-8') as source:
+        assert json.load(source)['entries'] == [invalid]
+
+
+def test_unreadable_journal_is_not_overwritten(tmp_path):
+    journal = tmp_path / 'recovery.json.gz'
+    journal.write_bytes(b'corrupt-existing-journal')
+    store = _store()
+    assert store.restore_recovery(str(journal)) == 0
+    store.put(str(tmp_path / 'state.json'), {'new': 1}, write_json_gzip)
+    assert not store.persist_recovery(str(journal))
+    assert journal.read_bytes() == b'corrupt-existing-journal'
