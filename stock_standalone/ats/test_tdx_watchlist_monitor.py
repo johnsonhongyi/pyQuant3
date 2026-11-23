@@ -82,10 +82,53 @@ def test_condition_and_session_gates(market):
     assert not filter_watchlist(['600000'], [quote], frame, 1, now, False)[0]
 
 
+def test_reference_strategy_keeps_ipc_indicators_and_excludes_nonmatching_stocks(monkeypatch, market):
+    from ats import tdx_watchlist_monitor as monitor
+
+    now, _, frame = market
+    frame.loc['600000', ['last_close', 'lastp', 'lastp1d', 'nhigh', 'dff', 'ch_bc2']] = [
+        float('nan'), 5.0, 10.5, 11.0, 1.7, 4,
+    ]
+    frame.loc['000001'] = frame.loc['600000']
+    frame.loc['000001', 'open'] = 10.1
+    monkeypatch.setattr(monitor, '_local_daily_quote', lambda *args: None)
+    references = monitor.reference_watchlist(['600000', '000001'], frame, now)
+    rows, status = monitor.filter_reference_watchlist(references, frame, 'open == low and nhigh > lastp1d')
+    assert len(rows) == 1 and rows[0]['code'] == '600000'
+    assert rows[0]['last_close'] == 10.5
+    assert rows[0]['dff'] == 1.7 and rows[0]['ch_bc2'] == 4
+    assert rows[0]['freshness'] == '参考'
+    assert '参考策略命中 1 只' in status
+
+
+def test_realtime_strategy_uses_the_displayed_tdx_quote(market):
+    from ats import tdx_watchlist_monitor as monitor
+
+    now, quote, frame = market
+    quote['low'] = 9.9
+    rows, missing = monitor.live_watchlist(['600000'], [quote], frame, 1, now, True)
+    assert not missing and rows[0]['open'] == 10 and rows[0]['low'] == 9.9
+    result = monitor.evaluate_watchlist(rows, frame, monitor.DEFAULT_EXPRESSION)
+    assert not result.matches and not result.issues
+    reports, issue = monitor.diagnose_watchlist_row(rows[0], monitor.DEFAULT_EXPRESSION, result)
+    assert not issue and not reports[0]['ok']
+    assert reports[0]['sub_conditions'][0]['values'] == {'open': 10, 'low': 9.9}
+    bad = monitor.evaluate_watchlist(rows, frame, 'open')
+    assert not bad.matches and '600000' in bad.issues
+
+
 @pytest.fixture(scope='module')
 def app():
+    from PyQt6.QtCore import QCoreApplication, QEvent
     from PyQt6.QtWidgets import QApplication
-    return QApplication.instance() or QApplication(['tdx-watchlist-test'])
+    from ats.ui.tdx_watchlist_dialog import TdxWatchlistDialog
+
+    application = QApplication.instance() or QApplication(['tdx-watchlist-test'])
+    yield application
+    for window in application.topLevelWidgets():
+        if isinstance(window, TdxWatchlistDialog):
+            window.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 @pytest.fixture
@@ -130,6 +173,180 @@ def test_ui_sort_cross_day_and_dynamic_column_alias(dialog, app, monkeypatch):
     dialog._day = datetime.now().date() - timedelta(days=1)
     dialog._check_day()
     assert dialog.table.model().rowCount() == 0
+
+
+def test_watchlist_stock_menu_and_linkage_use_own_state_and_ats_dispatch(dialog, app, monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication, QMenu
+    import data_utils
+    import global_favorites
+    from ats.ui import favorite_actions, ipo_detector_ipc, tdx_watchlist_dialog as mod
+
+    calls, saved = [], {}
+    host = dialog.main_window
+    for method in ('link_stock', 'open_sbc_for_stock', 'on_stock_clicked', '_run_dna_audit_batch',
+                   'on_sector_clicked', 'open_daily_limit_up_analyzer',
+                   'open_hot_sector_leaderboard', 'open_sector_rotation_miner'):
+        setattr(host, method, lambda *args, name=method, **kwargs: calls.append((name, args, kwargs)))
+    monkeypatch.setattr(mod, 'save_config_nodes_async', lambda data, **kwargs: saved.update(data) or True)
+    monkeypatch.setattr(global_favorites, 'GlobalFavoriteManager',
+                        lambda: SimpleNamespace(is_favorite_stock=lambda code: False))
+    monkeypatch.setattr(data_utils, 'send_code_via_pipe',
+                        lambda payload, logger: calls.append(('pipe', payload, {})) or False)
+    monkeypatch.setattr(favorite_actions, 'submit_favorite_action',
+                        lambda _owner, *args, **kwargs: calls.append(('favorite', args, kwargs)))
+    monkeypatch.setattr(ipo_detector_ipc, 'send_stock_to_ipo_detector',
+                        lambda *args: calls.append(('ipo', args, {})) or True)
+
+    path = '090.blk'
+    first = dict(code='600000', name='甲', pct=3, watchlist=path, block_paths=(path,))
+    second = dict(code='000001', name='乙', pct=1)
+    dialog._block_members[path] = ['600000', '600001']
+    dialog._replace_rows([first, second])
+    app.processEvents()
+    assert calls == []
+    table = dialog.table
+    index = table.model().index(0, 0)
+    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualRect(index).center())
+    QTest.qWait(dialog.linkage_timer.interval() + 50)
+    QTest.keyClick(table, Qt.Key.Key_Down)
+    QTest.qWait(dialog.linkage_timer.interval() + 50)
+    QTest.keyClick(table, Qt.Key.Key_R)
+    assert [(name, args) for name, args, _ in calls] == [
+        ('link_stock', ('600000', '甲')), ('link_stock', ('000001', '乙')),
+        ('open_sbc_for_stock', ('000001', '乙')),
+    ]
+
+    def activate(action_text):
+        def execute(menu, _pos):
+            action = next(action for action in menu.actions() if action_text in action.text())
+            action.trigger()
+        monkeypatch.setattr(QMenu, 'exec', execute)
+        pos = table.visualRect(table.model().index(0, 0)).center()
+        table.customContextMenuRequested.emit(pos)
+
+    activate('复制股票代码')
+    assert QApplication.clipboard().text() == '600000'
+    activate('发送到异动联动')
+    deadline = time.monotonic() + 2
+    while dialog._pipe_busy and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.01)
+    assert ('pipe', dict(code='600000', name='甲', high='0.0', lastp1d='0.0',
+                         percent=0.0, price=0.0, volume=0), {}) in calls
+    assert '异动联动发送失败' in dialog.status.currentMessage()
+    activate('个股详情')
+    activate('新股次新超短')
+    activate('DNA 特征审计')
+    activate('全系统重点关注')
+    activate('设为自选监控专属置顶')
+    assert saved['tdx_watchlist_pinned_codes'] == ['600000']
+    table.sortByColumn(2, Qt.SortOrder.AscendingOrder)
+    assert table.model().index(0, 0).data() == '600000'
+    activate('板块成分股明细')
+    activate('列表中仅筛选')
+    assert table.model().rowCount() == 1
+    dialog.clear_sector_button.click()
+    assert table.model().rowCount() == 2
+    assert ('on_sector_clicked', ('090.blk',), {'member_codes': ['600000', '600001']}) in calls
+    assert {'on_stock_clicked', 'ipo', '_run_dna_audit_batch', 'favorite'} <= {name for name, _, _ in calls}
+
+
+def test_stock_menu_limits_long_concepts_to_one_sector_and_fits_screen(dialog, app, monkeypatch):
+    from PyQt6.QtWidgets import QMenu
+    import global_favorites
+
+    opened, menus = [], []
+    monkeypatch.setattr(global_favorites, 'GlobalFavoriteManager',
+                        lambda: SimpleNamespace(is_favorite_stock=lambda code: False))
+    dialog.main_window.on_sector_clicked = lambda name, **kw: opened.append((name, kw))
+    tags = '共封装光学(CPO);AI PC;华为手机;PCB概念;先进封装;' * 20
+    first = dict(code='002815', name='崇达技术' * 30, pct=10, sector=tags,
+                 industry='通信设备', block_paths=('090.blk', '099.blk'), watchlist='090.blk, 099.blk')
+    second = dict(code='600000', name='乙', pct=2, industry='半导体', category='芯片;通信设备')
+    third = dict(code='600001', name='丙', pct=1, category='通信设备制造')
+    dialog._block_members['090.blk'] = ['002815']
+    dialog._replace_rows([first, second, third])
+    app.processEvents()
+
+    def execute(menu, _pos):
+        labels = [action.text() for action in menu.actions()]
+        menus.append(labels)
+        assert menu.maximumWidth() <= 440 and menu.sizeHint().width() <= 440
+        assert sum('板块成分股明细' in label for label in labels) == 1
+        assert not any(tags in label or '099.blk' in label for label in labels)
+        next(action for action in menu.actions() if '板块成分股明细' in action.text()).trigger()
+
+    monkeypatch.setattr(QMenu, 'exec', execute)
+    table = dialog.table
+    for column in (0, 9):
+        table.customContextMenuRequested.emit(table.visualRect(table.model().index(0, column)).center())
+    assert any('【通信设备】' in label for label in menus[0])
+    assert opened == [('通信设备', {'member_codes': None}), ('090.blk', {'member_codes': ['002815']})]
+    dialog._apply_sector_filter(('通信设备', None))
+    assert [row['code'] for row in table.model().rows] == ['002815', '600000']
+
+
+def test_watchlist_toggle_and_diagnosis_use_same_closed_market_snapshot(dialog, app, monkeypatch, tmp_path):
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 23, 16, 0)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    saved = {}
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(mod, 'save_config_nodes_async', lambda data, **kwargs: saved.update(data) or True)
+    monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: saved)
+    frame = pd.DataFrame([
+        dict(code='002281', name='光迅科技', open=78.02, low=76.43, high=83.41, trade=82.60, lastp1d=79.92),
+        dict(code='688256', name='寒武纪', open=901.11, low=875.90, high=932.90, trade=914.80, lastp1d=920.00),
+        dict(code='688836', name='宇树科技', open=582.00, low=582.00, high=708.00, trade=708.00, lastp1d=590.00),
+    ]).set_index('code')
+    frame['dt'] = '2026-11-23'
+    dialog.main_window.current_df = frame
+    path = tmp_path / '090.blk'
+    path.write_text('0002281\n1688256\n1688836\n', encoding='utf-8')
+    dialog.strategy.setCurrentText('open == low and nhigh > lastp1d')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+
+    def drain(predicate):
+        deadline = time.monotonic() + 3
+        while not predicate() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(.01)
+        assert predicate()
+
+    drain(lambda: not dialog._busy and dialog._last_result is not None)
+    snapshot = dialog._last_result
+    assert snapshot.reference and snapshot.evaluation.matches == {'688836'}
+    assert [row['code'] for row in dialog.table.model().rows] == ['688836']
+    dialog.filter_enabled.click()
+    assert dialog._last_result is snapshot and not dialog._busy
+    assert {row['code'] for row in dialog.table.model().rows} == {'002281', '688256', '688836'}
+    assert saved['tdx_watchlist_filter_enabled'] is False
+    dialog.filter_enabled.click()
+    assert dialog._last_result is snapshot and dialog.table.model().rowCount() == 1
+    dialog.diagnostic_code.setText('002281')
+    dialog._diagnose_from_input()
+    drain(lambda: getattr(dialog, '_diagnostic_dialog', None) is not None)
+    report = dialog._diagnostic_dialog
+    summary = report.summary_text.toPlainText()
+    assert '策略判定 不符合' in summary and 'IPC参考' in summary and '2026-11-23' in summary
+    assert '78.02' in summary and '76.43' in summary and '83.41' in summary and '79.92' in summary
+    assert report.report_data[0]['sub_conditions'][0]['ok'] is False
+    assert report.report_data[0]['sub_conditions'][1]['ok'] is True
+    report._filter_fields('lastp1d')
+    assert report.fields_text.toPlainText() == 'lastp1d = 79.92'
+    dialog.filter_enabled.click()
+    reopened = mod.TdxWatchlistDialog(dialog.main_window)
+    assert not reopened.filter_enabled.isChecked()
+    reopened.close()
 
 
 def test_oversized_legacy_geometry_and_long_messages_can_shrink(dialog, app, monkeypatch, tmp_path):
@@ -247,6 +464,7 @@ def test_checked_blocks_initialize_with_dated_local_and_undated_tdx(dialog, app,
     monkeypatch.setattr(tdd, 'exp_path', str(tmp_path))
     monkeypatch.setattr(monitor, '_local_daily_quote', _local_daily_quote)
     monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.filter_enabled.setChecked(False)
     dialog._append_path(str(first))
     dialog._append_path(str(second))
     menu = dialog.blocks_menu
@@ -329,7 +547,7 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
     assert not dialog._pending_refresh
     dialog.strategy.setCurrentText('p')
     dialog.strategy.setCurrentText('pct')
-    dialog.strategy.setCurrentText('pct > 1')
+    dialog.strategy.setCurrentText('pct > 2.5')
     gate.set()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -470,6 +688,52 @@ def test_monitor_config_and_strategy_survive_reopen(app, monkeypatch, tmp_path):
     assert stored['tdx_watchlist_selected_paths'] == []
     assert not two.timer.isActive()
     two.close()
+
+
+def test_add_block_reuses_configured_and_last_picker_directory(app, monkeypatch, tmp_path):
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    configured = tmp_path / 'configured'
+    recent = tmp_path / 'recent'
+    tdx_root = tmp_path / 'tdx'
+    default = tdx_root / 'T0002' / 'blocknew'
+    for directory in (configured, recent, default):
+        directory.mkdir(parents=True)
+    saved = {'tdx_watchlist_paths': [str(configured / '090.blk')]}
+    choices = iter([[str(recent / '099.blk')], [], []])
+    openings = []
+
+    def pick(_parent, _title, directory, _filter):
+        openings.append(directory)
+        return next(choices), ''
+
+    monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: saved)
+    monkeypatch.setattr(mod, 'save_config_nodes_async', lambda data, **kwargs: saved.update(data) or True)
+    monkeypatch.setattr(mod, 'setup_header_persistence', lambda *args, **kwargs: None)
+    monkeypatch.setattr(mod.QFileDialog, 'getOpenFileNames', pick)
+    monkeypatch.setattr(mod.cct, 'get_tdx_dir_blocknew', lambda: str(default))
+    monkeypatch.setattr(mod.cct, 'get_all_valid_tdx_dirs', lambda: [str(tdx_root)])
+    parent = SimpleNamespace(search_histories={})
+
+    window = mod.TdxWatchlistDialog(parent)
+    window._add_path()
+    assert openings[-1] == str(configured)
+    assert saved['tdx_watchlist_last_block_dir'] == str(recent)
+    window.close()
+
+    reopened = mod.TdxWatchlistDialog(parent)
+    reopened._add_path()
+    assert openings[-1] == str(recent)
+    assert saved['tdx_watchlist_last_block_dir'] == str(recent)
+    reopened.close()
+
+    configured.rmdir()
+    recent.rmdir()
+    monkeypatch.setattr(mod.cct, 'get_tdx_dir_blocknew', lambda: str(tmp_path / 'missing'))
+    fallback = mod.TdxWatchlistDialog(parent)
+    fallback._add_path()
+    assert openings[-1] == str(default)
+    fallback.close()
 
 
 def test_strategy_history_groups_and_local_autosave_are_isolated(app, monkeypatch, tmp_path):
@@ -653,6 +917,7 @@ def test_async_quote_returns_after_day_change_before_timer(dialog, app, monkeypa
             return [quote]
     monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: Fetcher())
     dialog.main_window._is_market_session_active = lambda: True
+    dialog.filter_enabled.setChecked(False)
     path = tmp_path / 'cross-day.blk'
     path.write_text('1600000\n', encoding='utf-8')
     dialog._append_path(str(path))
@@ -685,11 +950,11 @@ def test_ipc_age_remains_monotonic_when_wall_clock_moves_back(dialog, app, monke
         def get_security_quotes_safe(self, codes):
             state['now'] -= timedelta(seconds=30)
             return []
-    def check_age(codes, quotes, frame, age, now, active, expression, maximum):
+    def check_age(codes, quotes, frame, age, now, active, maximum):
         state['ages'].append(age)
         return [], 0
     monkeypatch.setattr(mod, 'datetime', Clock)
-    monkeypatch.setattr(mod, 'filter_watchlist', check_age)
+    monkeypatch.setattr(mod, 'live_watchlist', check_age)
     monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: Fetcher())
     dialog.main_window._is_market_session_active = lambda: True
     dialog.main_window._last_linkage_market_frame_at = time.monotonic() - 2
@@ -801,12 +1066,12 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         dialog.refresh()
         drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 1)
         assert dialog.table.model().index(0, 8).data() == 'IPC'
-        send('UPDATE_DF_DIFF', 3, pd.DataFrame([dict(code='600000', pct=1)]))
+        send('UPDATE_DF_DIFF', 3, pd.DataFrame([dict(code='600000', trade=10.6, pct=1)]))
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
         assert receive('ack') == 3
         dialog.refresh()
         drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 0)
-        send('UPDATE_DF_DIFF', 4, pd.DataFrame([dict(code='600000', pct=4)]))
+        send('UPDATE_DF_DIFF', 4, pd.DataFrame([dict(code='600000', trade=10.9, pct=4)]))
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
         assert receive('ack') == 4
         dialog.refresh()

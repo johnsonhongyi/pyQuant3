@@ -1,15 +1,19 @@
 """TDX 自选股监控的数据筛选；不修改 IPC 行情或执行交易。"""
 
+import ast
 import logging
 import math
 import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+from query_engine_util import PandasQueryEngine
 
 
 logger = logging.getLogger(__name__)
+DEFAULT_EXPRESSION = 'open == low and nhigh > lastp1d'
 
 
 def read_watchlist(path):
@@ -47,7 +51,7 @@ def _quote_fields(row, source, *, require_previous=True):
     op = _positive(row, 'open')
     low = _positive(row, 'low')
     high = _positive(row, 'high')
-    previous = _positive(row, 'last_close', 'lastp', 'pre_close')
+    previous = _positive(row, 'last_close', 'lastp1d', 'pre_close', 'lastp')
     price = _positive(row, *('price', 'trade', 'now', 'close') if source.startswith('TDX')
                       else ('trade', 'price', 'now', 'close'))
     if None in (op, low, high, price) or (require_previous and previous is None):
@@ -96,11 +100,23 @@ def _reference_row(row, quote, day, source):
     fields = _quote_fields(quote, source, require_previous=False)
     if fields is None:
         return row
-    op, low, high, previous, price = fields
-    return dict(row, open=op, low=low, high=high, last_close=previous, price=price,
-                pct=(price / previous - 1) * 100 if previous is not None else None,
-                name=row.get('name') or quote.get('name', ''), source=source,
-                trade_date=day or '未知', freshness='参考' if day else '日期未知')
+    # IPC 指标与报价同源。改用其他日期或来源的报价时只保留静态身份。
+    result = dict(quote) if source == 'IPC参考' else {
+        key: row[key] for key in ('sector', 'category', 'industry', 'concept') if key in row
+    }
+    result.update(code=row['code'], name=row.get('name') or quote.get('name', ''), source=source,
+                  trade_date=day or '未知', freshness='参考' if day else '日期未知')
+    result.update(_display_quote(fields))
+    return result
+
+
+def _display_quote(fields):
+    opening, low, high, previous, price = (
+        round(value, 2) if value is not None else None for value in fields
+    )
+    pct = (price / previous - 1) * 100 if previous else None
+    return dict(open=opening, low=low, nlow=low, high=high, nhigh=high,
+                last_close=previous, lastp1d=previous, price=price, now=price, trade=price, pct=pct)
 
 
 def reference_watchlist(codes, frame, now):
@@ -142,9 +158,138 @@ def merge_reference_quotes(rows, quotes, now):
     return rows
 
 
-def filter_watchlist(codes, quotes, frame, frame_age, now, market_active,
-                     expression="", max_quote_age=120):
-    """策略仅计算 IPC 帧；每只股票优先使用有效 TDX 行情。"""
+def _strategy_codes(frame, expression):
+    engine = _WatchlistQueryEngine()
+    if not engine._preprocess_query(expression):
+        raise ValueError('策略没有有效条件')
+    matched = engine.execute(frame.copy(), expression)
+    if engine.last_error:
+        raise ValueError(engine.last_error)
+    if not isinstance(matched, pd.DataFrame):
+        raise ValueError("策略没有返回股票表格")
+    ids = matched['code'] if 'code' in matched.columns else matched.index
+    return {str(code).strip().zfill(6) for code in ids}
+
+
+class _WatchlistQueryEngine(PandasQueryEngine):
+    def _wrap_result(self, df, result):
+        if isinstance(result, pd.DataFrame) or pd.api.types.is_bool(result):
+            return super()._wrap_result(df, result)
+        if isinstance(result, pd.Series) and len(result) == len(df) and result.dtype == bool:
+            return super()._wrap_result(df, result)
+        raise ValueError('策略必须返回布尔条件或股票表格')
+
+    def _extract_result(self, df, context):
+        result = context.get('result')
+        return self._wrap_result(df, context.get('signal') if result is None else result)
+
+
+@dataclass
+class StrategyEvaluation:
+    matches: set = field(default_factory=set)
+    issues: dict = field(default_factory=dict)
+    bases: dict = field(default_factory=dict)
+
+
+def _watchlist_codes(frame):
+    codes = frame['code'] if 'code' in frame.columns else frame.index
+    return pd.Index(codes.astype(str).str.strip().str.zfill(6), name='watchlist_code')
+
+
+def evaluate_watchlist(rows, frame, expression, *, live_only=False):
+    """以表格实际显示的行情字段计算策略，诊断时复用同一批输入。"""
+    from system_linkage_quotes import normalize_trade_date
+
+    evaluation = StrategyEvaluation()
+    try:
+        expression_tree = ast.parse(expression, mode='eval')
+        dependencies = {node.id for node in ast.walk(expression_tree) if isinstance(node, ast.Name)}
+    except SyntaxError:
+        dependencies = set()
+    buckets = {}
+    for row in rows:
+        freshness = row.get('freshness')
+        if freshness not in ('实时', '参考'):
+            evaluation.issues[row['code']] = '报价日期或行情未就绪'
+        elif live_only and freshness != '实时':
+            evaluation.issues[row['code']] = '连续交易时段等待有效实时行情'
+        else:
+            use_ipc = freshness == '实时' or row['source'] == 'IPC参考'
+            buckets.setdefault((use_ipc, row['trade_date']), []).append(row)
+    dates = None
+    if frame is not None and not frame.empty and any(use_ipc for use_ipc, _ in buckets):
+        dates = pd.Series('', index=frame.index)
+        for key in ('trade_date', 'dt', 'date', 'datetime', 'ticktime'):
+            if key in frame.columns:
+                missing = dates.eq('')
+                if not missing.any():
+                    break
+                dates.loc[missing] = frame.loc[missing, key].map(normalize_trade_date)
+    for (use_ipc, day), group in buckets.items():
+        selected = pd.DataFrame(group).set_index('code', drop=False)
+        selected.index.name = 'watchlist_code'
+        basis = selected
+        if use_ipc and dates is not None:
+            peers = frame.loc[dates.eq(day)].copy(deep=False)
+            peers.index = _watchlist_codes(peers)
+            # 同日的其他股票仍可参与横截面计算，选中标的整行以展示快照为准。
+            peers = peers.loc[~peers.index.isin(selected.index)]
+            if not peers.empty:
+                basis = pd.concat((peers, selected), sort=False)
+                if 'code' not in peers.columns:
+                    basis['code'] = basis.index
+        evaluation.bases.update((row['code'], basis) for row in group)
+        fields = dependencies.intersection(basis.columns)
+        for row in group:
+            missing = [key for key in sorted(fields)
+                       if pd.api.types.is_scalar(row.get(key)) and pd.isna(row.get(key))]
+            if missing:
+                evaluation.issues[row['code']] = '缺失策略字段 ' + ', '.join(missing)
+        try:
+            allowed = _strategy_codes(basis, expression)
+        except ValueError as exc:
+            evaluation.issues.update((row['code'], str(exc)) for row in group)
+            continue
+        evaluation.matches.update(row['code'] for row in group
+                                  if row['code'] in allowed and row['code'] not in evaluation.issues)
+    return evaluation
+
+
+def filter_reference_watchlist(rows, frame, expression):
+    if not expression:
+        return rows, ''
+    evaluation = evaluate_watchlist(rows, frame, expression)
+    filtered = [row for row in rows if row['code'] in evaluation.matches]
+    status = f'参考策略命中 {len(filtered)} 只'
+    if evaluation.issues:
+        status += f' · {len(evaluation.issues)} 只待策略数据'
+    return filtered, status
+
+
+def diagnose_watchlist_row(row, expression, evaluation):
+    from stock_logic_utils import extract_columns
+
+    code = row['code']
+    basis = evaluation.bases.get(code)
+    issue = evaluation.issues.get(code, '')
+    report = dict(name='自选监控策略', expr=expression, ok=code in evaluation.matches,
+                  full_data=row, sub_conditions=[])
+    is_script = any(line.strip().startswith(('result =', 'signal =', 'import ', 'from '))
+                    for line in expression.splitlines())
+    if basis is not None and not issue and not is_script:
+        engine = PandasQueryEngine()
+        for condition in engine.split_sub_conditions(engine._preprocess_query(expression)):
+            values = {field: row[field] for field in extract_columns(condition) if field in row}
+            try:
+                passed = code in _strategy_codes(basis, condition)
+            except ValueError:
+                continue
+            report['sub_conditions'].append(dict(condition=condition, ok=passed, values=values))
+    return [report], issue
+
+
+def live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quote_age=120):
+    """收集全部有效实时报价，每只股票优先使用当前 TDX 行情。"""
     from system_linkage_quotes import frame_quote_row, quote_row_status
 
     def ipc_ready(row):
@@ -153,32 +298,12 @@ def filter_watchlist(codes, quotes, frame, frame_age, now, market_active,
         return quote_row_status(row, now.date().isoformat(), market_active,
                                 0, now=now, max_age_seconds=max_quote_age) == 'ready'
 
-    selected_codes = codes
-    if expression:
-        if frame is None or frame.empty:
-            raise ValueError("策略需要 IPC 行情，当前数据未就绪")
-        if frame_age < 0 or frame_age > max_quote_age:
-            raise ValueError("策略 IPC 行情已过期")
-        from query_engine_util import PandasQueryEngine
-        engine = PandasQueryEngine()
-        matched = engine.execute(frame.copy(), expression)
-        if engine.last_error:
-            raise ValueError(engine.last_error)
-        if not isinstance(matched, pd.DataFrame):
-            raise ValueError("策略没有返回股票表格")
-        ids = matched['code'] if 'code' in matched.columns else matched.index
-        allowed = {str(code).strip().zfill(6) for code in ids}
-        codes = [code for code in codes if code in allowed]
-
     by_code = {str(q.get('code', '')).strip().zfill(6): q for q in quotes}
     rows = []
     unavailable = 0
     for code in codes:
         ipc = frame_quote_row(frame, code)
         has_ipc_quote = ipc_ready(ipc)
-        if expression and not has_ipc_quote:
-            unavailable += 1
-            continue
         q = by_code.get(code)
         source = None
         if q is not None and market_active:
@@ -206,18 +331,35 @@ def filter_watchlist(codes, quotes, frame, frame_age, now, market_active,
         if fields is None:
             unavailable += 1
             continue
-        op, low, high, previous, price = fields
-        if round(op, 2) != round(low, 2) or high <= previous:
-            continue
         # 静态名称允许回填；动态指标只能来自当前且有效的 IPC 行情。
         result = dict(ipc) if has_ipc_quote else {}
         if ipc is not None and 'name' not in result:
             result['name'] = ipc.get('name', '')
-        result.update(code=code, open=op, low=low, high=high, last_close=previous,
-                      price=price, pct=(price / previous - 1) * 100, source=source,
+        result.update(_display_quote(fields))
+        result.update(code=code, source=source,
                       trade_date=now.date().isoformat(), freshness='实时')
         rows.append(result)
     rows.sort(key=lambda row: row['pct'], reverse=True)
-    if expression and not rows and not any(ipc_ready(frame_quote_row(frame, code)) for code in selected_codes):
-        unavailable = len(selected_codes)
     return rows, unavailable
+
+
+def filter_watchlist(codes, quotes, frame, frame_age, now, market_active,
+                     expression="", max_quote_age=120):
+    if expression and (frame is None or frame.empty):
+        raise ValueError("策略需要 IPC 行情，当前数据未就绪")
+    if expression and not 0 <= frame_age <= max_quote_age:
+        raise ValueError("策略 IPC 行情已过期")
+    skipped = 0
+    if expression:
+        from system_linkage_quotes import frame_quote_row, quote_row_status
+
+        ready_codes = [code for code in codes
+                       if quote_row_status(frame_quote_row(frame, code), now.date().isoformat(), market_active,
+                                           0, now=now, max_age_seconds=max_quote_age) == 'ready']
+        skipped = len(codes) - len(ready_codes)
+        codes = ready_codes
+    rows, missing = live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quote_age)
+    evaluation = evaluate_watchlist(rows, frame, expression or DEFAULT_EXPRESSION, live_only=True)
+    if expression and evaluation.issues:
+        raise ValueError(next(iter(evaluation.issues.values())))
+    return [row for row in rows if row['code'] in evaluation.matches], missing + skipped

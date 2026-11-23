@@ -1,23 +1,26 @@
 """ATS 通达信自选股监控窗口。"""
 import logging
 import os
+import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from math import isfinite
 from numbers import Real
 
 from PyQt6.QtCore import (QAbstractTableModel, QItemSelectionModel, QModelIndex,
                           QObject, QRect, QSignalBlocker, QTimer, Qt, pyqtSignal)
-from PyQt6.QtGui import QColor, QGuiApplication
-from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QFileDialog, QFrame, QHBoxLayout,
-                             QLabel, QMenu, QPushButton, QSizePolicy, QStatusBar,
+from PyQt6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+                             QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+                             QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QStatusBar, QTabWidget,
                              QTableView, QToolButton, QVBoxLayout, QWidget)
 
 from JohnsonUtil import commonTips as cct
-from ats.tdx_watchlist_monitor import (filter_watchlist, merge_reference_quotes,
-                                       read_watchlist, reference_watchlist)
+from ats.tdx_watchlist_monitor import (DEFAULT_EXPRESSION, StrategyEvaluation, diagnose_watchlist_row, evaluate_watchlist,
+                                       live_watchlist, merge_reference_quotes, read_watchlist,
+                                       reference_watchlist)
 from ats.ui.styles import (COLOR_DOWN, COLOR_STABLE, COLOR_UP, DARK_THEME_QSS,
                            ColorPreservingItemDelegate, apply_dark_tooltip_palette,
                            load_config_snapshot, save_config_nodes_async, setup_header_persistence)
@@ -31,6 +34,8 @@ _WINDOW_KEY = 'tdx_watchlist_dialog'
 _DEFAULT_WIDTH, _DEFAULT_HEIGHT = 840, 480
 _SELECT_FILE_MESSAGE = '请添加或勾选自选板块（.blk）'
 _LOCAL_STRATEGIES = 'watchlist'
+_SECTOR_FIELDS = ('sector', 'industry', 'category', 'concept')
+_SECTOR_SEPARATOR = re.compile(r'[;；,，、+|]')
 _WATCHLIST_STYLE = """
 QFrame#watchlistToolbar {
     background: #1a1a1f;
@@ -75,6 +80,15 @@ QTableView#watchlistQuotes QScrollBar::handle:horizontal {
 QTableView#watchlistQuotes QScrollBar::handle:horizontal:hover { background: #3e3e4a; }
 QTableView#watchlistQuotes QScrollBar::add-line:horizontal,
 QTableView#watchlistQuotes QScrollBar::sub-line:horizontal { width: 0; }
+QMenu#watchlistStockMenu {
+    background: #1a1a1f;
+    color: #e2e2e5;
+    border: 1px solid #30363d;
+    padding: 4px;
+}
+QMenu#watchlistStockMenu::item { padding: 5px 20px; border-radius: 4px; }
+QMenu#watchlistStockMenu::item:selected { background: #1f6feb; color: #ffffff; }
+QMenu#watchlistStockMenu::separator { height: 1px; background: #30363d; margin: 4px 6px; }
 """
 
 
@@ -84,6 +98,7 @@ class _WatchlistModel(QAbstractTableModel):
         self.rows = []
         self.columns = []
         self._aliases = []
+        self.pinned_codes = set()
         self._sort_key = 'pct'
         self._sort_order = Qt.SortOrder.DescendingOrder
 
@@ -123,6 +138,9 @@ class _WatchlistModel(QAbstractTableModel):
             return ''
         if isinstance(value, Real):
             return str(round(value, 2)) if isfinite(value) else ''
+        if (role == Qt.ItemDataRole.DisplayRole and self.columns[column][1] == 'name'
+                and self.rows[index.row()]['code'] in self.pinned_codes):
+            return f'⭐ {value}'
         return str(value)
 
     def _sorted_rows(self, rows):
@@ -147,7 +165,10 @@ class _WatchlistModel(QAbstractTableModel):
                 else:
                     missing.append(row)
         available.sort(key=lambda entry: entry[0], reverse=self._sort_order == Qt.SortOrder.DescendingOrder)
-        return [row for _, row in available] + missing
+        ordered = [row for _, row in available] + missing
+        if self.pinned_codes:
+            ordered.sort(key=lambda row: row['code'] not in self.pinned_codes)
+        return ordered
 
     def sort(self, column, order=Qt.SortOrder.AscendingOrder):
         if not 0 <= column < len(self.columns):
@@ -211,9 +232,61 @@ class _BlockMenu(QMenu):
         super().keyPressEvent(event)
 
 
+class _WatchlistTable(QTableView):
+    row_navigated = pyqtSignal(QModelIndex)
+
+    def keyPressEvent(self, event):
+        previous = self.currentIndex()
+        super().keyPressEvent(event)
+        current = self.currentIndex()
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown,
+                           Qt.Key.Key_Home, Qt.Key.Key_End) and current.row() != previous.row():
+            self.row_navigated.emit(current)
+
+
+class _WatchlistDiagnosticDialog(QDialog):
+    def __init__(self, parent, row, header, reports):
+        super().__init__(parent)
+        from stock_logic_utils import format_check_result
+
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(f"自选股策略诊断 - {row['code']} {row.get('name') or ''}".rstrip())
+        self.resize(680, 460)
+        self.report_data = reports
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        layout.addWidget(tabs, 1)
+        self.summary_text = QPlainTextEdit(header + '\n\n' + format_check_result(reports))
+        self.summary_text.setReadOnly(True)
+        tabs.addTab(self.summary_text, '诊断结果')
+
+        fields_panel = QWidget()
+        fields_layout = QVBoxLayout(fields_panel)
+        field_search = QLineEdit()
+        field_search.setPlaceholderText('搜索字段或数值')
+        fields_layout.addWidget(field_search)
+        self.fields_text = QPlainTextEdit()
+        self.fields_text.setReadOnly(True)
+        fields_layout.addWidget(self.fields_text, 1)
+        self._field_lines = [f'{key} = {value}' for key, value in sorted(row.items())]
+        self._filter_fields('')
+        field_search.textChanged.connect(self._filter_fields)
+        tabs.addTab(fields_panel, '行情字段')
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.close)
+        layout.addWidget(buttons)
+
+    def _filter_fields(self, text):
+        query = text.strip().casefold()
+        self.fields_text.setPlainText('\n'.join(line for line in self._field_lines if query in line.casefold()))
+
+
 class _Result(QObject):
     preview = pyqtSignal(object)
     finished = pyqtSignal(object)
+    linkage_finished = pyqtSignal(str, bool)
+    diagnostic_ready = pyqtSignal(object)
 
 
 @dataclass
@@ -226,6 +299,9 @@ class _RefreshResult:
     total: int
     error: str
     reference: bool = False
+    block_members: dict = field(default_factory=dict)
+    expression: str = ''
+    evaluation: StrategyEvaluation = field(default_factory=StrategyEvaluation)
 
 
 class TdxWatchlistDialog(QWidget, WindowMixin):
@@ -243,8 +319,16 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._pending_refresh = False
         self._closed = False
         self._live_generation = None
+        self._live_display_at = 0.0
         self._preview_generation = None
+        self._last_result = None
+        self._diagnostic_request = 0
         self._complete_reference_day = None
+        self._block_members = {}
+        self._unfiltered_rows = []
+        self._sector_filter = None
+        self._pending_linkage = None
+        self._pipe_busy = False
         self._native_moving = False
         self._activate_message = 0
         if os.name == 'nt':
@@ -259,6 +343,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._result = _Result(self)
         self._result.preview.connect(self._on_preview)
         self._result.finished.connect(self._on_result)
+        self._result.linkage_finished.connect(self._on_pipe_linkage_finished)
+        self._result.diagnostic_ready.connect(self._show_diagnostic)
         self._magnetic_dock = bind_qt_magnetic_dock(self, title='TDX自选监控')
         self.snap_timer = QTimer(self)
         self.snap_timer.setSingleShot(True)
@@ -287,6 +373,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.blocks_menu.setToolTipsVisible(True)
         self.blocks_button.setMenu(self.blocks_menu)
         self._block_actions = {}
+        self._last_block_dir = config.get('tdx_watchlist_last_block_dir')
         paths = config.get('tdx_watchlist_paths')
         selected_paths = config.get('tdx_watchlist_selected_paths')
         if not isinstance(selected_paths, list):
@@ -332,8 +419,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.strategy.setMinimumContentsLength(8)
         self.strategy.lineEdit().setPlaceholderText('输入或选择策略')
         self.strategy.lineEdit().setClearButtonEnabled(True)
-        self.strategy.setToolTip('使用 IPC 行情计算策略，手输的新策略保存到自选监控')
+        self.strategy.setToolTip('策略使用表格同一份行情。留空使用开盘等于最低且最高高于昨收。')
         filters.addWidget(self.strategy, 1)
+        self.filter_enabled = QCheckBox('仅符合')
+        self.filter_enabled.setChecked(config.get('tdx_watchlist_filter_enabled', True) is not False)
+        self.filter_enabled.setToolTip('开启仅显示策略命中股，关闭立即查看选中板块的全部自选股')
+        filters.addWidget(self.filter_enabled)
         save = QPushButton('保存')
         self.delete_strategy_button = QPushButton('删除')
         self.delete_strategy_button.setToolTip('删除自选监控专用策略')
@@ -346,7 +437,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             filters.addWidget(button)
         self._load_strategies(config)
         controls.addLayout(filters)
-        self.table = QTableView()
+        self.table = _WatchlistTable()
         self.table.setObjectName('watchlistQuotes')
         self.table.setItemDelegate(ColorPreservingItemDelegate(self.table))
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -361,21 +452,48 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setDefaultSectionSize(76)
         self._model = _WatchlistModel(self)
+        pinned = config.get('tdx_watchlist_pinned_codes')
+        if isinstance(pinned, list):
+            self._model.pinned_codes = {code for code in pinned if isinstance(code, str)}
         self._model.replace_rows([], self._get_columns(), {})
         self.table.setModel(self._model)
         self.table.sortByColumn(2, Qt.SortOrder.DescendingOrder)
         self.table.setSortingEnabled(True)
-        self.table.doubleClicked.connect(self._link)
+        self.table.clicked.connect(self._queue_linkage)
+        self.table.row_navigated.connect(self._queue_linkage)
+        self.table.doubleClicked.connect(self._open_row)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_stock_menu)
+        self._sbc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_R), self.table)
+        self._sbc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._sbc_shortcut.activated.connect(self._open_current_sbc)
         layout.addWidget(self.table, 1)
         setup_header_persistence(
             self.table, 'tdx_watchlist_table',
             default_widths=[68, 96, 66, 65, 65, 65, 65, 65, 76, 116, 92, 76],
         )
         self.status = QStatusBar()
+        self.diagnostic_code = QLineEdit()
+        self.diagnostic_code.setPlaceholderText('诊断代码')
+        self.diagnostic_code.setFixedWidth(78)
+        self.diagnostic_code.returnPressed.connect(self._diagnose_from_input)
+        self.status.addPermanentWidget(self.diagnostic_code)
+        diagnostic_button = QPushButton('诊断')
+        diagnostic_button.setToolTip('输入代码或选中一行后诊断当前策略')
+        diagnostic_button.clicked.connect(self._diagnose_from_input)
+        self.status.addPermanentWidget(diagnostic_button)
+        self.clear_sector_button = QPushButton('清除板块筛选')
+        self.clear_sector_button.clicked.connect(self._clear_sector_filter)
+        self.status.addPermanentWidget(self.clear_sector_button)
+        self.clear_sector_button.hide()
         layout.addWidget(self.status)
         self._set_status(_SELECT_FILE_MESSAGE)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
+        self.linkage_timer = QTimer(self)
+        self.linkage_timer.setSingleShot(True)
+        self.linkage_timer.setInterval(160)
+        self.linkage_timer.timeout.connect(self._dispatch_linkage)
         self.edit_timer = QTimer(self)
         self.edit_timer.setSingleShot(True)
         self.edit_timer.setInterval(400)
@@ -387,6 +505,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.strategy.currentTextChanged.connect(self._strategy_changed)
         self.strategy.activated.connect(self._save_strategy)
         self.strategy.lineEdit().editingFinished.connect(self._finish_strategy_edit)
+        self.filter_enabled.toggled.connect(self._filter_toggled)
         self.interval.currentIndexChanged.connect(self._interval_changed)
         self.sync_ats_style()
         self._update_interval()
@@ -457,10 +576,20 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             self._generation += 1
             self._pending_refresh = True
 
-    def _invalidate_filter(self):
+    def _invalidate_filter(self, *, clear_quotes=True):
         self._generation += 1
+        self._diagnostic_request += 1
         self._complete_reference_day = None
-        self._model.clear()
+        if clear_quotes:
+            self._last_result = None
+            self._block_members = {}
+        filtered_path = self._sector_filter and self._sector_filter[1]
+        if filtered_path and filtered_path not in self._selected_paths():
+            self._sector_filter = None
+            self.clear_sector_button.hide()
+        self.linkage_timer.stop()
+        self._pending_linkage = None
+        self._replace_rows(self._last_result.rows if self._last_result and not self.filter_enabled.isChecked() else [])
         self._set_status('配置已改变，等待刷新' if self._has_selection() else _SELECT_FILE_MESSAGE)
 
     def _path_changed(self):
@@ -470,9 +599,17 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.refresh()
 
     def _strategy_changed(self):
-        self._invalidate_filter()
+        self._invalidate_filter(clear_quotes=False)
         self._update_strategy_delete()
         self.edit_timer.start()
+
+    def _expression(self):
+        return self.strategy.currentText().strip() or DEFAULT_EXPRESSION
+
+    def _filter_toggled(self, checked):
+        self._save_config({'tdx_watchlist_filter_enabled': checked})
+        if self._last_result is not None:
+            self._present_result(self._last_result)
 
     def _append_path(self, path, *, checked=False):
         if path in self._block_actions:
@@ -485,10 +622,29 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         action.toggled.connect(self._path_changed)
         self._block_actions[path] = action
 
+    def _block_picker_directory(self):
+        if isinstance(self._last_block_dir, str) and os.path.isdir(self._last_block_dir):
+            return self._last_block_dir
+        for path in reversed(self._block_actions):
+            directory = os.path.dirname(path)
+            if os.path.isdir(directory):
+                return directory
+        directory = cct.get_tdx_dir_blocknew()
+        if directory and os.path.isdir(directory):
+            return os.path.normpath(directory)
+        for root in cct.get_all_valid_tdx_dirs():
+            directory = os.path.join(root, 'T0002', 'blocknew')
+            if os.path.isdir(directory):
+                return directory
+        return ''
+
     def _add_path(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, '选择通达信自选股', '', '通达信自选 (*.blk)')
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, '选择通达信自选股', self._block_picker_directory(), '通达信自选 (*.blk)',
+        )
         if not paths:
             return
+        self._last_block_dir = os.path.dirname(os.path.normpath(paths[-1]))
         for path in paths:
             self._append_path(path, checked=True)
             with QSignalBlocker(self._block_actions[path]):
@@ -506,6 +662,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._save_config({
             'tdx_watchlist_paths': self._configured_paths(),
             'tdx_watchlist_selected_paths': self._selected_paths(),
+            'tdx_watchlist_last_block_dir': self._last_block_dir,
         })
 
     def _configured_paths(self):
@@ -624,7 +781,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._capture_strategy(remember_manual=True)
         self._show_strategy_group(group)
         self._persist_strategies(self._capture_strategy())
-        self._invalidate_filter()
+        self._invalidate_filter(clear_quotes=False)
         self.refresh()
 
     def _apply_strategy_draft(self):
@@ -652,7 +809,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             self._strategy_selections[_LOCAL_STRATEGIES] = ''
             self._show_strategy_group(_LOCAL_STRATEGIES)
             self._persist_strategies(_LOCAL_STRATEGIES)
-            self._invalidate_filter()
+            self._invalidate_filter(clear_quotes=False)
             self.refresh()
 
     def _check_day(self):
@@ -660,6 +817,9 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if today != self._day:
             self._day = today
             self._generation += 1
+            self._last_result = None
+            self._unfiltered_rows = []
+            self._block_members = {}
             self._model.clear()
             self._set_status('新交易日：等待当日行情')
 
@@ -699,7 +859,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         show_preview = self._preview_generation != generation
         frame = getattr(self.main_window, 'current_df', None)
         frame_received_at = getattr(self.main_window, '_last_linkage_market_frame_at', 0.0)
-        expression = self.strategy.currentText().strip()
+        expression = self._expression()
         interval_seconds = max(1.0, self.timer.interval() / 1000.0)
         max_age = max(120.0, interval_seconds * 2)
         self._busy = True
@@ -708,34 +868,37 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
 
         def work():
             groups = {}
+            block_members = {}
 
-            def attach_blocks(rows):
-                return [dict(row, watchlist=', '.join(groups[row['code']])) for row in rows]
+            def snapshot(rows, errors, *, reference, basis):
+                display = [dict(row, watchlist=', '.join(os.path.basename(path) for path in groups[row['code']]),
+                                block_paths=tuple(groups[row['code']])) for row in rows]
+                evaluation = evaluate_watchlist(
+                    display, basis, expression, live_only=active and (not reference or not initializing),
+                )
+                return _RefreshResult(generation, day, active, display,
+                                      sum('price' not in row for row in display), len(groups),
+                                      ' · '.join(errors), reference, block_members, expression, evaluation)
 
             try:
                 errors = []
                 for selected_path in paths:
                     try:
-                        for code in read_watchlist(selected_path):
-                            groups.setdefault(code, []).append(os.path.basename(selected_path))
+                        members = read_watchlist(selected_path)
+                        block_members[selected_path] = members
+                        for code in members:
+                            groups.setdefault(code, []).append(selected_path)
                     except (OSError, UnicodeError) as exc:
                         errors.append(f'{os.path.basename(selected_path)}: {exc}')
                 codes = list(groups)
-                reference = None
+                references = {}
                 if codes and (not active or initializing):
+                    reference_rows = reference_watchlist(codes, frame, now)
+                    references = {row['code']: row for row in reference_rows}
                     if show_preview:
-                        signal.preview.emit(_RefreshResult(
-                            generation, day, active, attach_blocks([dict(code=code, freshness='待行情') for code in codes]),
-                            len(codes), len(codes), '', True,
-                        ))
-                    reference = reference_watchlist(codes, frame, now)
-                    if show_preview:
-                        signal.preview.emit(_RefreshResult(
-                            generation, day, active, attach_blocks(reference),
-                            sum('price' not in row for row in reference), len(codes), '', True,
-                        ))
+                        signal.preview.emit(snapshot(reference_rows, errors, reference=True, basis=frame))
                 quotes = []
-                needs_network = active or any(row.get('trade_date') != day.isoformat() for row in reference or [])
+                needs_network = active or any(row.get('trade_date') != day.isoformat() for row in references.values())
                 if codes and needs_network and generation == self._generation:
                     try:
                         from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
@@ -744,22 +907,18 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                         logger.exception('TDX行情获取失败，尝试IPC兜底')
                 current = datetime.now()
                 frame_age = time.monotonic() - frame_received_at
-                rows, missing = [], 0
-                use_reference = not active
+                live_rows = []
                 if active and codes and current.date() == day:
-                    try:
-                        rows, missing = filter_watchlist(codes, quotes, frame, frame_age, current, active, expression, max_age)
-                        use_reference = reference is not None and missing == len(codes)
-                    except ValueError as exc:
-                        if reference is None:
-                            raise
-                        errors.append(str(exc))
-                        use_reference = True
-                if use_reference and reference is not None:
-                    rows = merge_reference_quotes(reference, quotes, now)
-                    missing = sum('price' not in row for row in rows)
-                result = _RefreshResult(generation, day, active, attach_blocks(rows), missing,
-                                        len(codes), ' · '.join(errors), use_reference)
+                    live_rows, _ = live_watchlist(codes, quotes, frame, frame_age, current, active, max_age)
+                live_codes = {row['code'] for row in live_rows}
+                missing_codes = [code for code in codes if code not in live_codes and code not in references]
+                if missing_codes:
+                    references.update((row['code'], row) for row in reference_watchlist(missing_codes, frame, now))
+                reference_rows = [row for code, row in references.items() if code not in live_codes]
+                if quotes and reference_rows:
+                    reference_rows = merge_reference_quotes(reference_rows, quotes, now)
+                basis = frame if not live_rows or 0 <= frame_age <= max_age else None
+                result = snapshot(live_rows + reference_rows, errors, reference=not live_rows, basis=basis)
             except Exception as exc:
                 result = _RefreshResult(generation, day, active, [], 0, 0, str(exc))
             try:
@@ -781,8 +940,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def _on_preview(self, result):
         if self._accept_result(result):
             self._preview_generation = result.generation
-            self._replace_rows(result.rows)
-            self._set_status(f'正在初始化 · 自选 {result.total} 只 · 参考 {result.total - result.missing} 只')
+            self._present_result(result, loading=True)
 
     def _on_result(self, result):
         self._busy = False
@@ -796,34 +954,58 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 self.refresh()
             return
         if result.error and not result.total:
+            self._last_result = None
+            self._unfiltered_rows = []
+            self._block_members = {}
             self._model.clear()
             self._set_status('刷新失败：' + result.error)
         else:
-            self._replace_rows(result.rows)
             if result.reference:
                 if not result.active and result.total and not result.missing:
                     self._complete_reference_day = result.day
-                dates = sorted({row['trade_date'] for row in result.rows if row.get('freshness') == '参考'})
-                date_text = f' · {dates[0]}' if dates else ''
-                if len(dates) > 1:
-                    date_text += f' 至 {dates[-1]}'
-                mode = '等待实时行情' if result.active else '非连续交易时段'
-                message = (f'{mode} · 参考 {result.total - result.missing}/{result.total} 只{date_text}'
-                           f' · 缺失 {result.missing} 只')
-                unknown = sum(row.get('freshness') == '日期未知' for row in result.rows)
-                if unknown:
-                    message += f' · 日期未知 {unknown} 只'
-                if self.strategy.currentText().strip():
-                    message += ' · 策略待实时行情'
             else:
                 self._live_generation = result.generation
-                message = (f'{result.day}  自选 {result.total} 只 · 符合 {len(result.rows)} 只'
-                           f' · 缺失或过期 {result.missing} 只')
-            self._set_status(f'{message} · {result.error}' if result.error else message)
+                self._live_display_at = time.monotonic()
+            self._present_result(result)
         if pending and not self.edit_timer.isActive():
             self.refresh()
 
+    def _present_result(self, result, *, loading=False):
+        self._last_result = result
+        self._block_members = result.block_members
+        current = result.expression == self._expression()
+        if self.filter_enabled.isChecked():
+            rows = [row for row in result.rows if current and row['code'] in result.evaluation.matches]
+        else:
+            rows = result.rows
+        self._replace_rows(rows)
+        if loading:
+            mode = '正在初始化参考行情'
+        elif result.reference:
+            mode = '等待实时行情' if result.active else '非连续交易时段 · 参考行情'
+        else:
+            mode = '实时行情'
+        status = f'{mode} · 显示 {self._model.rowCount()}/{result.total} 只'
+        if not self.filter_enabled.isChecked():
+            status += ' · 过滤关闭'
+        if current:
+            status += f' · 策略命中 {len(result.evaluation.matches)} 只'
+            if result.evaluation.issues:
+                status += f' · {len(result.evaluation.issues)} 只待策略数据'
+        else:
+            status += ' · 策略更新中'
+        if result.missing:
+            status += f' · 缺行情 {result.missing} 只'
+        if result.error:
+            status += ' · ' + result.error
+        self._set_status(status)
+
     def _replace_rows(self, rows):
+        self._unfiltered_rows = rows
+        if self._sector_filter:
+            sector, path = self._sector_filter
+            rows = [row for row in rows if (path in row.get('block_paths', ()) if path
+                                            else self._belongs_to_sector(row, sector))]
         selection = self.table.currentIndex()
         code = self._model.rows[selection.row()]['code'] if selection.isValid() else None
         horizontal, vertical = self.table.horizontalScrollBar(), self.table.verticalScrollBar()
@@ -859,10 +1041,270 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 used.add(key)
         return columns
 
-    def _link(self, index):
-        if index.isValid():
-            from ats.ui.base_table import send_to_linkage
-            send_to_linkage(self._model.rows[index.row()]['code'], parent_widget=self)
+    def _row_at(self, index):
+        return self._model.rows[index.row()] if index.isValid() else None
+
+    def _diagnose_from_input(self):
+        row = self._row_at(self.table.currentIndex()) or {}
+        self._diagnose_stock(self.diagnostic_code.text().strip() or row.get('code', ''))
+
+    def _diagnose_stock(self, code):
+        if not re.fullmatch(r'[0-9]{1,6}', code):
+            self._set_status('请输入股票代码，或选择一行后点击诊断')
+            return
+        code = code.zfill(6)
+        result = self._last_result
+        if result is None or result.expression != self._expression():
+            self._set_status('当前策略正在更新，行情就绪后可诊断')
+            return
+        row = next((row for row in result.rows if row['code'] == code), None)
+        if row is None:
+            self._set_status(f'{code} 不在当前选中板块的行情快照内')
+            return
+        self._diagnostic_request += 1
+        request = self._diagnostic_request
+        signal = self._result
+        self._set_status(f'正在诊断 {code}')
+
+        def work():
+            try:
+                reports, issue = diagnose_watchlist_row(row, result.expression, result.evaluation)
+                signal.diagnostic_ready.emit((request, row, reports, issue))
+            except RuntimeError:
+                pass
+            except Exception:
+                logger.exception('诊断 %s 的自选策略失败', code)
+
+        try:
+            threading.Thread(target=work, name='TdxWatchlistDiagnosis', daemon=True).start()
+        except RuntimeError:
+            self._set_status(f'{code} 诊断线程启动失败，请重试')
+
+    def _show_diagnostic(self, payload):
+        request, row, reports, issue = payload
+        if request != self._diagnostic_request or self._closed or not self.isVisible():
+            return
+        from PyQt6.sip import isdeleted
+
+        previous = getattr(self, '_diagnostic_dialog', None)
+        if previous is not None and not isdeleted(previous):
+            previous.close()
+        outcome = '待评估' if issue else '符合' if reports[0]['ok'] else '不符合'
+        header = (f'策略判定 {outcome}\n行情来源 {row.get("source", "缺失")}'
+                  f' · 交易日 {row.get("trade_date", "未知")} · {row.get("freshness", "待行情")}'
+                  f'\n行情时间 {row.get("ticktime") or "未提供"}')
+        if issue:
+            header += '\n' + issue
+        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports)
+        self._diagnostic_dialog.show()
+        self._diagnostic_dialog.raise_()
+        self._diagnostic_dialog.activateWindow()
+
+    @staticmethod
+    def _market_sector(row):
+        from stock_logic_utils import extract_meaningful_sectors, get_most_valuable_sector
+
+        fields = {key: row.get(key) for key in _SECTOR_FIELDS if isinstance(row.get(key), str)}
+        primary = extract_meaningful_sectors(fields.get('sector'))
+        if len(primary) == 1:
+            return primary[0]
+        industries = extract_meaningful_sectors(fields.get('industry'))
+        if industries:
+            return industries[0]
+        concepts = ';'.join(fields.get(key, '') for key in ('sector', 'category', 'concept'))
+        return get_most_valuable_sector(concepts, default='')
+
+    @staticmethod
+    def _belongs_to_sector(row, sector):
+        return any(label.strip() == sector
+                   for key in _SECTOR_FIELDS if isinstance(row.get(key), str)
+                   for label in _SECTOR_SEPARATOR.split(row[key]))
+
+    def _sector_at(self, row, index):
+        sector = self._market_sector(row)
+        block_paths = row.get('block_paths', ())
+        if block_paths and (not sector or self._model.columns[index.column()][1] == 'watchlist'):
+            return os.path.basename(block_paths[0]), block_paths[0]
+        return sector, None
+
+    def _apply_sector_filter(self, selection):
+        self._sector_filter = selection
+        self.clear_sector_button.setVisible(selection is not None)
+        if selection:
+            self.clear_sector_button.setToolTip('当前仅显示 ' + selection[0])
+        self._replace_rows(self._unfiltered_rows)
+
+    def _clear_sector_filter(self):
+        self._apply_sector_filter(None)
+
+    def _open_sector(self, sector, path):
+        members = self._block_members.get(path) if path else None
+        open_sector = getattr(self.main_window, 'on_sector_clicked', None)
+        if open_sector and (not path or members):
+            open_sector(sector, member_codes=members)
+
+    def _show_stock_menu(self, pos):
+        index = self.table.indexAt(pos)
+        row = self._row_at(index) or {}
+        sector, path = self._sector_at(row, index) if row else ('', None)
+        menu = self._build_stock_menu(row, sector, path)
+        popup_pos = self.table.viewport().mapToGlobal(pos)
+        screen = QGuiApplication.screenAt(popup_pos) or self.screen()
+        width = min(440, screen.availableGeometry().width() - 16) if screen is not None else 440
+        menu.setMaximumWidth(max(1, width))
+        menu.setToolTipsVisible(True)
+        menu.ensurePolished()
+        metrics = menu.fontMetrics()
+        for action in menu.actions():
+            text = action.text()
+            label = metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, max(1, width - 64))
+            if label != text:
+                action.setToolTip(text)
+                action.setText(label)
+        try:
+            menu.exec(popup_pos)
+        finally:
+            menu.deleteLater()
+
+    def _build_stock_menu(self, row, sector, path):
+        menu = QMenu(self)
+        menu.setObjectName('watchlistStockMenu')
+        code = row.get('code')
+        name = row.get('name') or ''
+        target = f'{name} ({code})' if name else str(code)
+        if code:
+            menu.addAction(f'📋 复制股票代码 {target}', lambda: self._copy_stock_code(code))
+            menu.addAction('🔍 诊断所选个股', lambda: self._diagnose_stock(code))
+            menu.addSeparator()
+            pipe_action = menu.addAction(f'⚡ 发送到异动联动 {code}', lambda: self._send_pipe_linkage(row))
+            pipe_action.setEnabled(not self._pipe_busy)
+            menu.addAction(f'📈 打开 {target} SBC 通道走势图 (R)',
+                           lambda: self.main_window.open_sbc_for_stock(code, name))
+            menu.addAction(f'🔍 查看 {target} 个股详情',
+                           lambda: self.main_window.on_stock_clicked(code, name, {}))
+            menu.addAction(f'🎯 发送到新股次新超短检测工具 ({code})', lambda: self._send_to_ipo(code, name))
+            menu.addAction(f'🧬 调出 {name or code} DNA 特征审计报告',
+                           lambda: self.main_window._run_dna_audit_batch({code: name}))
+            menu.addSeparator()
+            try:
+                from global_favorites import GlobalFavoriteManager
+                is_favorite = GlobalFavoriteManager().is_favorite_stock(code)
+                favorite_text = '❌ 取消全系统重点关注' if is_favorite else '⭐ 设为全系统重点关注'
+                menu.addAction(f'{favorite_text} {target}', lambda: self._toggle_global_favorite(code, name))
+            except Exception:
+                logger.exception('读取 %s 全系统关注状态失败', code)
+                menu.addAction('全系统重点关注暂不可用').setEnabled(False)
+            pin_text = '⭐ 取消自选监控专属置顶' if code in self._model.pinned_codes else '⭐ 设为自选监控专属置顶'
+            menu.addAction(f'{pin_text} {target}', lambda: self._toggle_pin(code))
+            menu.addSeparator()
+        if sector:
+            menu.addAction(f'📊 查看【{sector}】板块成分股明细', lambda: self._open_sector(sector, path))
+            menu.addAction(f'🔍 在列表中仅筛选【{sector}】', lambda: self._apply_sector_filter((sector, path)))
+            menu.addSeparator()
+        if self._sector_filter:
+            menu.addAction('清除板块筛选', lambda: self._apply_sector_filter(None))
+        menu.addAction('🔥 打开每日涨停天梯看板', lambda: self.main_window.open_daily_limit_up_analyzer())
+        menu.addAction('📊 打开板块雷达', lambda: self.main_window.open_hot_sector_leaderboard())
+        menu.addAction('🔄 打开主线回踩深挖', lambda: self.main_window.open_sector_rotation_miner())
+        if not code:
+            menu.addSeparator()
+            menu.addAction('🔄 手动刷新自选监控数据', self.refresh)
+        return menu
+
+    def _copy_stock_code(self, code):
+        QApplication.clipboard().setText(code)
+        self._set_status(f'已复制股票代码 {code}')
+
+    def _toggle_global_favorite(self, code, name):
+        from ats.ui.favorite_actions import submit_favorite_action
+        submit_favorite_action(self, 'toggle_favorite_stock_result', code,
+                               success_message=f'【{name or code}】关注状态已保存')
+
+    def _toggle_pin(self, code):
+        pins = self._model.pinned_codes ^ {code}
+        if self._save_config({'tdx_watchlist_pinned_codes': sorted(pins)}):
+            self._model.pinned_codes = pins
+            self._replace_rows(self._unfiltered_rows)
+
+    def _send_to_ipo(self, code, name):
+        from ats.ui.ipo_detector_ipc import send_stock_to_ipo_detector
+        try:
+            accepted = send_stock_to_ipo_detector(code, name)
+        except Exception:
+            logger.exception('发送 %s 到次新超短检测工具失败', code)
+            accepted = False
+        self._set_status(f'已发送 {code} 到次新超短检测工具' if accepted else f'次新超短检测工具发送失败 · {code}')
+
+    def _queue_linkage(self, index):
+        row = self._row_at(index)
+        if row and row.get('code') and self.isVisible():
+            self._pending_linkage = (row['code'], row.get('name', ''))
+            self.linkage_timer.start()
+
+    def _dispatch_linkage(self):
+        selection, self._pending_linkage = self._pending_linkage, None
+        link = getattr(self.main_window, 'link_stock', None)
+        if selection and link and self.isVisible() and not self.isMinimized():
+            link(*selection)
+
+    def _open_sbc(self, index):
+        row = self._row_at(index)
+        open_chart = getattr(self.main_window, 'open_sbc_for_stock', None)
+        if row and open_chart:
+            open_chart(row['code'], row.get('name', ''))
+
+    def _open_current_sbc(self):
+        self._open_sbc(self.table.currentIndex())
+
+    def _open_row(self, index):
+        row = self._row_at(index)
+        if row and self._model.columns[index.column()][1] == 'watchlist' and row.get('block_paths'):
+            self._open_sector(*self._sector_at(row, index))
+        else:
+            self._open_sbc(index)
+
+    def _send_pipe_linkage(self, row):
+        if self._pipe_busy or not row.get('code'):
+            return
+        self._pipe_busy = True
+        code, name = row['code'], row.get('name', '')
+        now = datetime.now()
+        freshness_limit = max(120.0, self.timer.interval() / 500.0)
+        quote = (dict(row) if row.get('freshness') == '实时' and row.get('trade_date') == now.date().isoformat()
+                 and time.monotonic() - self._live_display_at <= freshness_limit and self._session_active(now)
+                 else None)
+        signal = self._result
+
+        def send():
+            accepted = False
+            try:
+                from data_utils import send_code_via_pipe
+
+                payload = dict(code=code, name=name, high='0.0', lastp1d='0.0', percent=0.0, price=0.0, volume=0)
+                if quote is not None:
+                    payload.update(high=str(quote['high']), lastp1d=str(quote['last_close']),
+                                   percent=float(quote['pct']), price=float(quote['price']))
+                    try:
+                        payload['volume'] = int(quote.get('vol', quote.get('volume', 0)))
+                    except (TypeError, ValueError, OverflowError):
+                        payload['volume'] = 0
+                accepted = send_code_via_pipe(payload, logger=logger)
+            except Exception:
+                logger.exception('发送 %s 到异动联动失败', code)
+            try:
+                signal.linkage_finished.emit(code, accepted)
+            except RuntimeError:
+                pass
+
+        try:
+            threading.Thread(target=send, name='TdxWatchlistLinkage', daemon=True).start()
+        except RuntimeError:
+            self._on_pipe_linkage_finished(code, False)
+
+    def _on_pipe_linkage_finished(self, code, accepted):
+        self._pipe_busy = False
+        if self.isVisible():
+            self._set_status(f'已发送 {code} 到异动联动' if accepted else f'异动联动发送失败 · {code}')
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -920,6 +1362,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         super().hideEvent(event)
         self.timer.stop()
         self.day_timer.stop()
+        self.linkage_timer.stop()
+        self._pending_linkage = None
         self.edit_timer.stop()
         self._finish_strategy_edit()
         self.snap_timer.stop()
@@ -929,6 +1373,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def closeEvent(self, event):
         self._closed = True
         self._generation += 1
+        self._diagnostic_request += 1
+        diagnostic = getattr(self, '_diagnostic_dialog', None)
+        if diagnostic is not None:
+            from PyQt6.sip import isdeleted
+            if not isdeleted(diagnostic):
+                diagnostic.close()
         self.timer.stop()
         self.day_timer.stop()
         self.edit_timer.stop()
