@@ -7,6 +7,14 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-24 15:45 【自选监控IPC与TDX数据无缝融合、ETF数据修复、防失焦与筛选全链路闭环】(`docs/tasks/2026-11-24_1545_自选监控IPC与TDX数据融合_ETF修复与防失焦闭环.md`, `ats/tdx_watchlist_monitor.py`, `ats/ui/tdx_watchlist_dialog.py`, `tests/test_watchlist_ipc_tdx_fusion.py`, `ats/test_tdx_watchlist_monitor.py`)
+- [x] **【彻底解决数据合成与 Col 保护、ETF 无 OHLC、关闭实时走 IPC 筛选全空、诊断窗口失焦等全量缺陷】**：
+  - **ETF / 指数 9 位微秒时钟智能纠偏**：在 `_tdx_quote_time` 中从 `reversed_bytes0` 直接提取原始 9 位 `HHMMSSmmm` 时钟，容错 pytdx 错位切片 `135:05:08.712` 畸变，全面恢复 56 只 ETF 及指数的完整 OHLC 与成交量额；
+  - **TDX 实时行情与 IPC 指标深度融合 + Col 保护**：只要 IPC 宽表属于今日交易日，无论 `frame_age` 为何，`result = dict(ipc)` 完整继承其全量衍生指标（`DFF, ch_dir, slope_d, ch_bc2, 连阳, red, nclose` 等）；TDX 实时行情列（`open, high, low, close, price, pct, vol, amount, last_close`）以最高优先级覆盖，保证价格绝对实时且指标不丢；增加 `nclose` 兜底保护；融合标的 ToolTip 标识 `TDX+IPC`，兼容保持底层 `source = 'TDX'`；
+  - **纯 IPC 模式全链路放行与筛选兜底**：移除 `on_ipc_full_snapshot` 对关闭 TDX 时丢弃全量帧的拦截门禁，随时接收主控全量宽表；关闭 TDX 实时时，今日 IPC 数据作为基准实时行情放行（`freshness = '实时'`, `source = 'IPC'`），正常进入 `matches` 参与筛选；【仅符合】支持智能兜底兼容展示 `reference_matches`，彻底避免黑屏 0 只；
+  - **诊断窗口原地平滑刷新与防失焦**：移除 `_expire_quotes` 里的 `_invalidate_diagnosis()`；在数据刷新时平滑调用 `update_content` 原地更新文本并保留滚动条位置，不关窗、不抢焦点；`_show_diagnostic` 仅在用户主动点击诊断且父窗口活跃时才激活窗口；
+  - **自动化测试 100% 全绿**：`tests/test_watchlist_ipc_tdx_fusion.py`（4 项）与 `ats/test_tdx_watchlist_monitor.py`（50 项）共 54 项单测全绿 (19.65s)。
+
 ## 2026-11-24 11:38 【TDX行情主站群批量失活、深搜未响应与熔断死锁全量根因剖析、工厂模式收敛与自愈方案落地】(`docs/tasks/2026-11-24_1138_TDX主站失活全量根因剖析与自愈方案.md`, `ats/tdx_realtime_fetcher.py`, `tests/test_next_day_watch_tdx_fix.py`)
 - [x] **【实盘现场遥测与大规模多线程实测破案（排查 1346 个节点确定非网络风控而是程序死锁）】**：
   - **核心定性（排除网络风控）**：实测 1346 个本地 IP 中 196 个 TCP 7709 端口完全通畅，且 57 个官方主站 100% 正常响应五档 Quotes 盘口（深圳电信 119.147.80.98、北京联通 1.202.143.37 取行情仅 12ms）；

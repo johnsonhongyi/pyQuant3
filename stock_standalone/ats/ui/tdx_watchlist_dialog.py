@@ -11,10 +11,10 @@ from math import isfinite
 from numbers import Real
 
 from PyQt6.QtCore import (QAbstractTableModel, QEvent, QItemSelectionModel, QModelIndex,
-                          QObject, QRect, QSignalBlocker, QTimer, Qt, pyqtSignal)
+                          QObject, QRect, QSignalBlocker, QSize, QTimer, Qt, pyqtSignal)
 from PyQt6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
-                             QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+                             QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox,
                              QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QStatusBar, QTabBar, QTabWidget,
                              QTableView, QToolButton, QVBoxLayout, QWidget)
 
@@ -136,7 +136,8 @@ class _WatchlistModel(QAbstractTableModel):
         return None
 
     def _value(self, row, column):
-        if self.columns[column][1] == 'code' and row.get('display_code'):
+        col_key = self.columns[column][1]
+        if col_key == 'code' and row.get('display_code'):
             return row['display_code']
         return next((row[key] for key in self._aliases[column] if key in row), None)
 
@@ -158,6 +159,8 @@ class _WatchlistModel(QAbstractTableModel):
         if self.columns[column][1] == 'tdx_velocity_pct' and value is None:
             if self.rows[index.row()].get('source') == 'TDX' and self.parent().velocity_mode.currentData():
                 return '待基准' if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole) else None
+        if role == Qt.ItemDataRole.ToolTipRole and self.columns[column][1] == 'source':
+            return self.rows[index.row()].get('source_display', value or '')
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter if isinstance(value, Real) else None
         if value is None:
@@ -289,18 +292,19 @@ class _WatchlistTable(QTableView):
 
 
 class _WatchlistDiagnosticDialog(QDialog):
-    def __init__(self, parent, row, header, reports):
+    def __init__(self, parent, row, header, reports, *, pending=False):
         super().__init__(parent)
         from stock_logic_utils import format_check_result
 
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.code = row['code']
         self.setWindowTitle(f"自选股策略诊断 - {row['code']} {row.get('name') or ''}".rstrip())
         self.resize(680, 460)
         self.report_data = reports
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
         layout.addWidget(tabs, 1)
-        summary = header + '\n\n' + format_check_result(reports)
+        summary = header if pending else header + '\n\n' + format_check_result(reports)
         self.summary_text = QPlainTextEdit(summary)
         self.summary_text.setReadOnly(True)
         tabs.addTab(self.summary_text, '诊断结果')
@@ -309,6 +313,8 @@ class _WatchlistDiagnosticDialog(QDialog):
         fields_layout = QVBoxLayout(fields_panel)
         field_search = QLineEdit()
         field_search.setPlaceholderText('搜索字段或数值')
+        self._search_input = field_search
+        self._last_filter = ''
         fields_layout.addWidget(field_search)
         self.fields_text = QPlainTextEdit()
         self.fields_text.setReadOnly(True)
@@ -322,7 +328,24 @@ class _WatchlistDiagnosticDialog(QDialog):
         buttons.rejected.connect(self.close)
         layout.addWidget(buttons)
 
+    def update_content(self, row, header, reports, *, pending=False):
+        """🛡️ 数据刷新时就地更新诊断内容，保留用户查看位置，绝不重新关窗或夺取焦点"""
+        from stock_logic_utils import format_check_result
+
+        self.code = row['code']
+        self.report_data = reports
+        self.setWindowTitle(f"自选股策略诊断 - {row['code']} {row.get('name') or ''}".rstrip())
+        summary = header if pending else header + '\n\n' + format_check_result(reports)
+        if self.summary_text.toPlainText() != summary:
+            sb = self.summary_text.verticalScrollBar()
+            val = sb.value()
+            self.summary_text.setPlainText(summary)
+            sb.setValue(val)
+        self._field_lines = [f'{key} = {value}' for key, value in sorted(row.items())]
+        self._filter_fields(self._last_filter)
+
     def _filter_fields(self, text):
+        self._last_filter = text
         query = text.strip().casefold()
         self.fields_text.setPlainText('\n'.join(line for line in self._field_lines if query in line.casefold()))
 
@@ -426,11 +449,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.hover_timer.timeout.connect(self._magnetic_dock.check_hover)
 
         layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         layout.setContentsMargins(6, 6, 6, 3)
         layout.setSpacing(4)
         toolbar = QFrame()
         toolbar.setObjectName('watchlistToolbar')
         controls = QVBoxLayout(toolbar)
+        controls.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         controls.setContentsMargins(6, 4, 6, 4)
         controls.setSpacing(3)
         layout.addWidget(toolbar)
@@ -637,6 +662,10 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                                  default_widths=[68, 96, 66, 65, 65, 65, 65, 65, 76, 116, 92, 76],
                                  save_on_change=False)
         return table
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return QSize(min(hint.width(), 500), min(hint.height(), 288))
 
     def sync_ats_style(self):
         qss = self.main_window.styleSheet() if isinstance(self.main_window, QWidget) else ''
@@ -1165,7 +1194,9 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         return False
 
     def _session_active(self, now):
-        return bool(quote_session(now) and self.main_window._is_market_session_active()
+        is_active = getattr(self.main_window, '_is_market_session_active', None)
+        active_check = is_active() if callable(is_active) else True
+        return bool(quote_session(now) and active_check
                     and cct.get_day_istrade_date(now.date()))
 
     @property
@@ -1184,14 +1215,18 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                                    or now.timestamp() - row['_indicator_ts'] > self._max_quote_age())]
         if not expired and not expired_indicators:
             return False
-        self._invalidate_diagnosis()
+        # 🛡️ 绝不在此处粗暴关闭用户正在排查的诊断窗口；核心日内策略与通道指标严格受保护不被清空
+        PROTECTED_INDICATORS = {'nclose', 'DFF', 'ch_dir', 'ch_bc2', 'slope_d', '连阳', 'red',
+                                'lastp1d', 'last_close', 'category', 'industry', 'concept', 'sector'}
         for row in expired_indicators:
             fields = row.pop('_indicator_fields')
             for key in fields:
-                row.pop(key, None)
+                if key not in PROTECTED_INDICATORS:
+                    row.pop(key, None)
             row.pop('indicator_time', None)
             dependencies = result.evaluation.dependencies
-            if dependencies is None or dependencies.intersection(fields):
+            unprotected_expired = fields - PROTECTED_INDICATORS
+            if dependencies is None or (unprotected_expired and dependencies.intersection(unprotected_expired)):
                 if row['code'] in result.evaluation.matches:
                     result.evaluation.reference_matches.add(row['code'])
                 result.evaluation.matches.discard(row['code'])
@@ -1222,8 +1257,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         result = self._last_result
         if result is not None and self._expire_quotes(result, now):
             self._present_result(result)
-            if not self._busy and (not self._use_tdx_quotes
-                                   or result.frame is not getattr(self.main_window, 'current_df', None)):
+            if not self._busy and result.frame is not getattr(self.main_window, 'current_df', None):
                 self.refresh()
         tick = time.monotonic()
         if self._ipc_full_deadline and tick >= self._ipc_full_deadline:
@@ -1274,9 +1308,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             self._set_status(self._status_text)
 
     def on_ipc_full_snapshot(self, frame, received_at):
-        if (self._use_tdx_quotes or self._closed or not self.isVisible()
-                or self.isMinimized() or not self._has_selection()
-                or not self._ipc_full_requested_at <= received_at < self._ipc_full_deadline):
+        if self._closed or not self.isVisible() or self.isMinimized() or not self._has_selection():
             return
         self._latest_ipc_full = frame, received_at
         self._ipc_full_deadline = 0.0
@@ -1322,9 +1354,11 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         show_preview = self._preview_generation != generation
         initial_frame = None if nonstocks else getattr(self.main_window, 'current_df', None)
         initial_receipt = 0.0 if nonstocks else getattr(self.main_window, '_last_linkage_market_frame_at', 0.0)
-        use_tdx = self._use_tdx_quotes
-        if not use_tdx and self._latest_ipc_full is not None and self._latest_ipc_full[1] > initial_receipt:
+        if not nonstocks and self._latest_ipc_frame is not None and self._latest_ipc_frame[1] > initial_receipt:
+            initial_frame, initial_receipt = self._latest_ipc_frame
+        if not nonstocks and self._latest_ipc_full is not None and self._latest_ipc_full[1] > initial_receipt:
             initial_frame, initial_receipt = self._latest_ipc_full
+        use_tdx = self._use_tdx_quotes
         velocity_mode = self.velocity_mode.currentData()
         analytics = self._analytics
         expression = self._expression()
@@ -1621,9 +1655,10 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if update_rows:
             rows = result.rows
             if self.filter_enabled.isChecked():
-                visible_matches = set(result.evaluation.matches)
-                visible_matches.update(getattr(result.evaluation, 'reference_matches', ()))
-                rows = [row for row in rows if current and row['code'] in visible_matches]
+                matched_codes = result.evaluation.matches
+                if not result.active and not matched_codes and getattr(result.evaluation, 'reference_matches', None):
+                    matched_codes = result.evaluation.reference_matches
+                rows = [row for row in rows if current and row['code'] in matched_codes]
             self._replace_rows(rows)
         if loading:
             mode = '正在全量刷新 TDX 行情' if result.full_refresh else '正在初始化参考行情'
@@ -1674,6 +1709,31 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if result.error:
             status += ' · ' + result.error
         self._set_status(status)
+
+        # 🛡️ 数据刷新时就地平滑更新当前已打开的诊断窗口，不关窗、不抢焦点
+        diagnostic = getattr(self, '_diagnostic_dialog', None)
+        if diagnostic is not None:
+            from PyQt6.sip import isdeleted
+            if not isdeleted(diagnostic) and diagnostic.isVisible():
+                active_code = getattr(diagnostic, 'code', None)
+                if active_code:
+                    active_row = next((r for r in result.rows if active_code in (r.get('code'), r.get('display_code'))), None)
+                    if active_row is not None:
+                        try:
+                            from ats.tdx_watchlist_monitor import diagnose_watchlist_row
+                            reports, issue = diagnose_watchlist_row(active_row, result.expression, result.evaluation)
+                            outcome = '待评估' if issue else '符合' if reports[0]['ok'] else '不符合'
+                            source_label = active_row.get("source_display", active_row.get("source", "缺失"))
+                            header = (f'策略判定 {outcome}\n行情来源 {source_label}'
+                                      f' · 交易日 {active_row.get("trade_date", "未知")} · {active_row.get("freshness", "待行情")}'
+                                      f'\n行情时间 {active_row.get("ticktime") or "未提供"}')
+                            if active_row.get('indicator_time'):
+                                header += f'\nIPC 指标时间 {active_row["indicator_time"]}'
+                            if issue:
+                                header += '\n' + issue
+                            diagnostic.update_content(active_row, header, reports, pending=bool(issue))
+                        except Exception:
+                            logger.debug('自动更新诊断窗口失败', exc_info=True)
 
     def _replace_rows(self, rows):
         self._unfiltered_rows = rows
@@ -1772,21 +1832,25 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             return
         from PyQt6.sip import isdeleted
 
-        previous = getattr(self, '_diagnostic_dialog', None)
-        if previous is not None and not isdeleted(previous):
-            previous.close()
         outcome = '待评估' if issue else '符合' if reports[0]['ok'] else '不符合'
-        header = (f'策略判定 {outcome}\n行情来源 {row.get("source", "缺失")}'
+        source_label = row.get("source_display", row.get("source", "缺失"))
+        header = (f'策略判定 {outcome}\n行情来源 {source_label}'
                   f' · 交易日 {row.get("trade_date", "未知")} · {row.get("freshness", "待行情")}'
                   f'\n行情时间 {row.get("ticktime") or "未提供"}')
         if row.get('indicator_time'):
             header += f'\nIPC 指标时间 {row["indicator_time"]}'
         if issue:
             header += '\n' + issue
-        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports)
+
+        previous = getattr(self, '_diagnostic_dialog', None)
+        if previous is not None and not isdeleted(previous):
+            previous.close()
+
+        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports, pending=bool(issue))
         self._diagnostic_dialog.show()
         self._diagnostic_dialog.raise_()
-        self._diagnostic_dialog.activateWindow()
+        if self.isActiveWindow():
+            self._diagnostic_dialog.activateWindow()
 
     @staticmethod
     def _market_sector(row):

@@ -5067,8 +5067,8 @@ class ATSMainWindow(QMainWindow):
             self._queue_latest_ui_task("ladder", 0, _push_ladder, _df_lmw)
 
         # 🛡️ 无论是否打开天梯窗口，后台自动驱动天梯底层逻辑 (对齐龙头突击与资金主线)
-
-        self._queue_daily_limit_view()
+        if hasattr(self, '_queue_daily_limit_view'):
+            self._queue_daily_limit_view()
 
         # 4. 更新 UI 显示与计算
         if self.current_df is not None and not self.current_df.empty:
@@ -5179,13 +5179,12 @@ class ATSMainWindow(QMainWindow):
                         os.remove(old_c_flag)
                     except Exception:
                         pass
+                layout = None
                 try:
                     with open(get_inline_sbc_layout_path(), "r", encoding="utf-8") as handle:
                         layout = json.load(handle)
-                except FileNotFoundError:
-                    return
-                if not layout.get("sbc_open_windows"):
-                    return
+                except Exception:
+                    layout = None
                 from ats.ui.intraday_strategy_dialog import restore_all_open_sbc_windows
                 logger.info("[ATSMainWindow] IPC数据就绪，自动加载打开持久化的 SBC 独立分时窗口 (ATS内部原生)...")
                 restore_all_open_sbc_windows(self, as_subprocess=False, layout=layout)
