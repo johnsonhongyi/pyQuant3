@@ -666,7 +666,11 @@ def format_check_result(results: List[Dict[str, Any]]) -> str:
         period_tag = f" - {r['period']}" if r.get('period') else (f" - {r['name']}" if r.get('name') else "")
         lines.append(f"[条件 {i}{period_tag}]")
         lines.append(f"  表达式: {r['expr']}")
-        lines.append(f"  是否通过: {'✅ 是' if r['ok'] else '❌ 否'}")
+        pending = bool(r.get("pending"))
+        if pending:
+            lines.append("  实时策略判定: 待评估")
+        else:
+            lines.append(f"  是否通过: {'✅ 是' if r['ok'] else '❌ 否'}")
 
         if "missing" in r:
             lines.append("  缺失字段:")
@@ -676,14 +680,16 @@ def format_check_result(results: List[Dict[str, Any]]) -> str:
             # 1. 显示该表达式中涉及的所有字段当前数值 (保持出现在表达式中的顺序)
             involved_cols = extract_columns(r['expr'])
             if involved_cols and "full_data" in r:
-                lines.append("  当前涉及字段数值:")
+                label = "  待评估行情字段值 (仅供排查):" if pending else "  当前涉及字段数值:"
+                lines.append(label)
                 row_data = r["full_data"]
                 for col in involved_cols:
                     val = row_data.get(col, "N/A")
                     lines.append(f"    - {col}: {val}")
             
             # 2. 显示子条件执行详情
-            lines.append("  子条件执行详情:")
+            detail_label = "  待评估行情子条件 (仅供排查):" if pending else "  子条件执行详情:"
+            lines.append(detail_label)
             for sub in r["sub_conditions"]:
                 status = "✅" if sub["ok"] else "❌"
                 lines.append(f"    {status} {sub['condition']} → 当前值: {sub['values']}")

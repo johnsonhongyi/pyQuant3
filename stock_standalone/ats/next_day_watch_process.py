@@ -168,7 +168,6 @@ def _poll(root, manifest=None, sector_snapshot=None):
                 len(codes), endpoint[0], endpoint[1], endpoint[2],
                 bool(getattr(fetcher, "_is_connected", False)),
             )
-            logger.warning("[NextDayWatch][ATS_TDX] %s", quote_error)
         for code in frame.index:
             candidate = meta.get(str(code).zfill(6), {})
             frame.loc[code, "name"] = candidate.get("name", str(code))

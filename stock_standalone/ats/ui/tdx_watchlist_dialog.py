@@ -289,7 +289,7 @@ class _WatchlistTable(QTableView):
 
 
 class _WatchlistDiagnosticDialog(QDialog):
-    def __init__(self, parent, row, header, reports, *, pending=False):
+    def __init__(self, parent, row, header, reports):
         super().__init__(parent)
         from stock_logic_utils import format_check_result
 
@@ -300,7 +300,7 @@ class _WatchlistDiagnosticDialog(QDialog):
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
         layout.addWidget(tabs, 1)
-        summary = header if pending else header + '\n\n' + format_check_result(reports)
+        summary = header + '\n\n' + format_check_result(reports)
         self.summary_text = QPlainTextEdit(summary)
         self.summary_text.setReadOnly(True)
         tabs.addTab(self.summary_text, '诊断结果')
@@ -1192,6 +1192,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             row.pop('indicator_time', None)
             dependencies = result.evaluation.dependencies
             if dependencies is None or dependencies.intersection(fields):
+                if row['code'] in result.evaluation.matches:
+                    result.evaluation.reference_matches.add(row['code'])
                 result.evaluation.matches.discard(row['code'])
                 result.evaluation.issues[row['code']] = 'IPC 策略字段已过期'
         for row in expired:
@@ -1199,6 +1201,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             row.update(source=row['source'] + '参考', freshness='已过期')
             for key in ('tdx_main_wave', 'tdx_structure', 'tdx_velocity_pct'):
                 row.pop(key, None)
+            if code in result.evaluation.matches:
+                result.evaluation.reference_matches.add(code)
             result.evaluation.matches.discard(code)
             result.evaluation.issues[code] = '实时报价已过期'
         result.reference = not any(row.get('freshness') == '实时' for row in result.rows)
@@ -1617,7 +1621,9 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if update_rows:
             rows = result.rows
             if self.filter_enabled.isChecked():
-                rows = [row for row in rows if current and row['code'] in result.evaluation.matches]
+                visible_matches = set(result.evaluation.matches)
+                visible_matches.update(getattr(result.evaluation, 'reference_matches', ()))
+                rows = [row for row in rows if current and row['code'] in visible_matches]
             self._replace_rows(rows)
         if loading:
             mode = '正在全量刷新 TDX 行情' if result.full_refresh else '正在初始化参考行情'
@@ -1644,12 +1650,17 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             status += ' · 过滤关闭'
         if current:
             pending = len(result.evaluation.issues)
+            reference_matches = len(getattr(result.evaluation, 'reference_matches', ()))
             if pending and pending == result.total:
                 status += f' · {pending} 只待评估'
+                if reference_matches:
+                    status += f' · 参考行情条件命中 {reference_matches} 只'
             else:
                 status += f' · 策略命中 {len(result.evaluation.matches)} 只'
                 if pending:
                     status += f' · {pending} 只待策略数据'
+                if reference_matches:
+                    status += f' · 参考行情条件命中 {reference_matches} 只'
         else:
             status += ' · 策略更新中'
         if result.missing:
@@ -1772,7 +1783,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             header += f'\nIPC 指标时间 {row["indicator_time"]}'
         if issue:
             header += '\n' + issue
-        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports, pending=bool(issue))
+        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports)
         self._diagnostic_dialog.show()
         self._diagnostic_dialog.raise_()
         self._diagnostic_dialog.activateWindow()

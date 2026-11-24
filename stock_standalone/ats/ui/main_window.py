@@ -6704,7 +6704,9 @@ class ATSMainWindow(QMainWindow):
                 confirmed_count = sum(1 for event in events_to_dispatch
                                       if event.get("type") == "NEXT_DAY_WATCH_CONFIRM")
                 now_mono = time.monotonic()
-                curr_state = (endpoint[0], endpoint[1], len(codes), quote_count, quote_gap_count, confirmed_count)
+                quote_error = result.get("quote_error", "")
+                curr_state = (endpoint[0], endpoint[1], len(codes), quote_count, quote_gap_count,
+                              confirmed_count, quote_error)
                 last_state = getattr(self, "_last_ndw_log_state", None)
                 last_log_t = getattr(self, "_last_ndw_log_time", 0.0)
                 last_gaps = getattr(self, "_last_ndw_log_gaps", 0)
@@ -6712,7 +6714,7 @@ class ATSMainWindow(QMainWindow):
                 state_changed = (last_state != curr_state)
                 gaps_recovered = (last_gaps > 0 and quote_gap_count == 0)
                 heartbeat_due = (now_mono - last_log_t >= 60.0)
-                should_log_info = state_changed or (quote_gap_count > 0) or gaps_recovered or heartbeat_due
+                should_log_info = state_changed or gaps_recovered or heartbeat_due
 
                 log_summary = logger.info if should_log_info else logger.debug
                 if should_log_info:
@@ -6723,9 +6725,9 @@ class ATSMainWindow(QMainWindow):
                 log_summary("[NextDayWatch][ATS_TDX] service=TDXRealtimeFetcher node=%s endpoint=%s:%s candidates=%d quotes=%d quote_gaps=%d confirmed=%d elapsed=%.0fms",
                             endpoint[0], endpoint[1], endpoint[2], len(codes), quote_count, quote_gap_count,
                             confirmed_count, (time.perf_counter() - started) * 1000)
-                if quote_count == 0 and result.get("quote_error"):
+                if quote_count == 0 and quote_error and should_log_info:
                     logger.warning("[NextDayWatch][ATS_TDX] 本轮 0 行情，本轮不产生任何确认: %s",
-                                   result["quote_error"])
+                                   quote_error)
             except Exception as exc:
                 logger.warning("[NextDayWatch][ATS_TDX] realtime evaluation failed: %s", exc)
             finally:

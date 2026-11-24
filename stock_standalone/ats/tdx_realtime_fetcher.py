@@ -2957,7 +2957,9 @@ class TDXRealtimeFetcher:
         """【⚡ 极速首胜直连机制】优先复用上次可用节点，首胜秒退，彻底杜绝后台探针雪崩"""
         hosts = get_all_tdx_hosts()
         if not hosts:
-            hosts = FALLBACK_TDX_HOSTS
+            now_t = time.time()
+            hosts = [host for host in FALLBACK_TDX_HOSTS
+                     if self._dead_hosts_cooldown.get((host[1], host[2]), 0.0) <= now_t]
 
         # 1. 优先尝试上一次成功的节点 (50~150ms 极速命中)
         try:
@@ -2967,7 +2969,8 @@ class TDXRealtimeFetcher:
                 with open(path, "r", encoding="utf-8") as handle:
                     saved = json.load(handle)
                 saved_host = (str(saved[0]), str(saved[1]), int(saved[2]))
-                res = self._ping_single_host(saved_host)
+                cooling_until = self._dead_hosts_cooldown.get((saved_host[1], saved_host[2]), 0.0)
+                res = self._ping_single_host(saved_host) if cooling_until <= time.time() else None
                 if res:
                     self.latency_ms = res[0]
                     self.current_host = (res[1], res[2], res[3])
@@ -3032,10 +3035,17 @@ class TDXRealtimeFetcher:
             logger.info(f"🏆 TDX 极速服务器选定: {best[1]} ({best[2]}:{best[3]}), 延迟: {best[0]:.1f}ms")
             self.add_log(f"🏆 测速完成选定最优主站: [{best[1]}] ({best[2]}:{best[3]}), 延迟: {best[0]:.1f}ms (候选池存活: {len(valid_results)}个)", level="INFO")
         else:
-            fb = FALLBACK_TDX_HOSTS[0]
-            self.current_host = (fb[0], fb[1], fb[2])
-            self.latency_ms = 150.0
-            self.add_log(f"⚠️ 动态测速未探测到有效主站，使用默认高可用兜底主站: [{fb[0]}] ({fb[1]}:{fb[2]})", level="WARN")
+            now_t = time.time()
+            fb = next((host for host in FALLBACK_TDX_HOSTS
+                       if self._dead_hosts_cooldown.get((host[1], host[2]), 0.0) <= now_t), None)
+            if fb:
+                self.current_host = (fb[0], fb[1], fb[2])
+                self.latency_ms = 150.0
+                self.add_log(f"⚠️ 动态测速未探测到有效主站，使用默认高可用兜底主站: [{fb[0]}] ({fb[1]}:{fb[2]})", level="WARN")
+            else:
+                self.current_host = None
+                self.latency_ms = 9999.0
+                self.add_log("⚠️ 动态测速未找到冷却期外的可用主站", level="WARN")
 
     def _remember_successful_host(self):
         temp_path = None
@@ -3098,6 +3108,11 @@ class TDXRealtimeFetcher:
                         self.add_log(f"💤 [连接熔断保护] 上次主站连接均失败，处于指数退避冷却中 (剩余 {remain_s}s)，避免高频尝试引发 IP 受限", level="WARN")
                 return False
 
+            if self.current_host:
+                current_key = (self.current_host[1], self.current_host[2])
+                if self._dead_hosts_cooldown.get(current_key, 0.0) > now_t:
+                    self.current_host = None
+
             if not self.current_host:
                 self._init_best_server()
 
@@ -3132,20 +3147,31 @@ class TDXRealtimeFetcher:
                             self.add_log(f"主站 [{name}] ({ip}:{port}) 早盘数据初始化中暂无盘口响应，启动缓重试延时保护", level="INFO")
                         else:
                             self.add_log(f"主站 [{name}] ({ip}:{port}) 建立连接但未响应盘口行情(假活节点)，立即触发故障切换", level="WARN")
+                            self.mark_host_dead(ip, port, duration=900.0)
                         self.disconnect()
+                else:
+                    if not is_server_init:
+                        self.mark_host_dead(ip, port, duration=900.0)
+                    self.disconnect()
             except Exception as e:
                 if is_server_init:
                     self.add_log(f"主站 [{name}] ({ip}:{port}) 早盘初始化连接中断: {e}，启动缓重试延时保护", level="INFO")
                 else:
                     self.add_log(f"连接主站 [{name}] ({ip}:{port}) 失败: {e}", level="WARN")
+                    self.mark_host_dead(ip, port, duration=900.0)
                 self.disconnect()
 
             # 故障转移：按活跃服务器池快速尝试最多 2 个备用主站，彻底杜绝多重死循环雪崩
-            failover_targets = [h for h in self.active_hosts_pool if (h[2], h[3]) != (ip, port)]
-            if not failover_targets:
-                for fb in FALLBACK_TDX_HOSTS:
-                    if (fb[1], fb[2]) != (ip, port):
-                        failover_targets.append((150.0, fb[0], fb[1], fb[2]))
+            failover_targets = [h for h in self.active_hosts_pool
+                                if (h[2], h[3]) != (ip, port)
+                                and self._dead_hosts_cooldown.get((h[2], h[3]), 0.0) <= now_t]
+            known_targets = {(h[2], h[3]) for h in failover_targets}
+            for fb in FALLBACK_TDX_HOSTS:
+                fb_key = (fb[1], fb[2])
+                if (fb_key != (ip, port) and fb_key not in known_targets
+                        and self._dead_hosts_cooldown.get(fb_key, 0.0) <= now_t):
+                    failover_targets.append((150.0, fb[0], fb[1], fb[2]))
+                    known_targets.add(fb_key)
 
             # 🛡️ 备用主站尝试上限：早盘 1 个，常规时段最多 2 个
             max_try = 1 if is_server_init else 2
@@ -3175,8 +3201,13 @@ class TDXRealtimeFetcher:
                 except Exception as e_failover:
                     if not is_server_init:
                         self.add_log(f"尝试备用服务器 [{f_name}] ({f_ip}:{f_port}) 失败: {e_failover}", level="WARN")
+                        self.mark_host_dead(f_ip, f_port, duration=900.0)
                     self.disconnect()
                     continue
+                else:
+                    if not is_server_init:
+                        self.mark_host_dead(f_ip, f_port, duration=900.0)
+                    self.disconnect()
 
             # 🛡️ 记录全局连接失败熔断与早盘缓重试冷却
             self._global_connect_fail_count += 1
@@ -3222,11 +3253,15 @@ class TDXRealtimeFetcher:
                 self.mark_host_dead(curr_ip_port[0], curr_ip_port[1], duration=900.0)
 
             # 活跃池中剔除当前失效节点，精简至最多 2 个候选站
-            candidate_pool = [h for h in self.active_hosts_pool if (h[2], h[3]) != curr_ip_port]
+            candidate_pool = [h for h in self.active_hosts_pool
+                              if (h[2], h[3]) != curr_ip_port
+                              and self._dead_hosts_cooldown.get((h[2], h[3]), 0.0) <= now_t]
             if not candidate_pool:
                 # 活跃池已耗尽，触发自适应扩围重选（包含全网深搜容灾）
                 self._init_best_server(force=True)
-                candidate_pool = [h for h in self.active_hosts_pool if (h[2], h[3]) != curr_ip_port]
+                candidate_pool = [h for h in self.active_hosts_pool
+                                  if (h[2], h[3]) != curr_ip_port
+                                  and self._dead_hosts_cooldown.get((h[2], h[3]), 0.0) <= now_t]
 
             for cost, f_name, f_ip, f_port in candidate_pool[:2]:
                 self.current_host = (f_name, f_ip, f_port)
@@ -3239,16 +3274,18 @@ class TDXRealtimeFetcher:
                     return True
 
             # 若活跃池仍未连上，尝试最多 2 个 fallback 黄金主站
-            for f_name, f_ip, f_port in FALLBACK_TDX_HOSTS[:2]:
-                if (f_ip, f_port) != curr_ip_port:
-                    self.current_host = (f_name, f_ip, f_port)
-                    if self.connect(probe=True, force=force):
-                        self.latency_ms = 150.0
-                        self.add_log(f"🔄 自动故障转移成功：已切换至兜底主站 [{f_name}] ({f_ip}:{f_port})", level="INFO")
-                        self._unlisted_or_dormant_codes.clear()
-                        self._no_quote_counts.clear()
-                        self._no_quote_last_attempt.clear()
-                        return True
+            fallback_targets = [host for host in FALLBACK_TDX_HOSTS
+                                if (host[1], host[2]) != curr_ip_port
+                                and self._dead_hosts_cooldown.get((host[1], host[2]), 0.0) <= now_t]
+            for f_name, f_ip, f_port in fallback_targets[:2]:
+                self.current_host = (f_name, f_ip, f_port)
+                if self.connect(probe=True, force=force):
+                    self.latency_ms = 150.0
+                    self.add_log(f"🔄 自动故障转移成功：已切换至兜底主站 [{f_name}] ({f_ip}:{f_port})", level="INFO")
+                    self._unlisted_or_dormant_codes.clear()
+                    self._no_quote_counts.clear()
+                    self._no_quote_last_attempt.clear()
+                    return True
 
             self.add_log("❌ 自动故障转移失败，无可用主站，进入退避熔断", level="ERROR")
             return False

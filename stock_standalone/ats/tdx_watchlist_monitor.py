@@ -467,6 +467,7 @@ class _WatchlistQueryEngine(PandasQueryEngine):
 @dataclass
 class StrategyEvaluation:
     matches: set = field(default_factory=set)
+    reference_matches: set = field(default_factory=set)
     issues: dict = field(default_factory=dict)
     bases: dict = field(default_factory=dict)
     dependencies: object = None
@@ -489,16 +490,18 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False, now=None, ma
     except SyntaxError:
         dependencies = set()
     buckets = {}
+    reference_codes = set()
     for row in rows:
         freshness = row.get('freshness')
         if freshness not in ('实时', '参考'):
             evaluation.issues[row['code']] = '报价日期或行情未就绪'
-        elif live_only and freshness != '实时':
+            continue
+        if live_only and freshness != '实时':
             evaluation.issues[row['code']] = '连续交易时段等待有效实时行情'
-        else:
-            # 默认策略只比较当前行，诊断也可以直接复用同一批自选行情。
-            use_ipc = expression != DEFAULT_EXPRESSION and (freshness == '实时' or row['source'] == 'IPC参考')
-            buckets.setdefault((use_ipc, row['trade_date']), []).append(row)
+            reference_codes.add(row['code'])
+        # 默认策略只比较当前行，诊断也可以直接复用同一批自选行情。
+        use_ipc = expression != DEFAULT_EXPRESSION and (freshness == '实时' or row['source'] == 'IPC参考')
+        buckets.setdefault((use_ipc, row['trade_date']), []).append(row)
     dates = None
     if frame is not None and not frame.empty and any(use_ipc for use_ipc, _ in buckets):
         dates = pd.Series('', index=frame.index)
@@ -549,20 +552,28 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False, now=None, ma
         evaluation.bases.update((row['code'], basis) for row in group)
         fields = sorted(dependencies.intersection(
             set(basis.columns) | {'nhigh', 'nlow', 'tdx_main_wave', 'tdx_velocity_pct'}))
+        rows_with_missing_fields = set()
         for row in group:
             missing = [key for key in fields
                        if pd.api.types.is_scalar(row.get(key)) and pd.isna(row.get(key))]
             if missing:
                 evaluation.issues[row['code']] = '缺失策略字段 ' + ', '.join(missing)
-        if all(row['code'] in evaluation.issues for row in group):
+                rows_with_missing_fields.add(row['code'])
+        if all(row['code'] in rows_with_missing_fields for row in group):
             continue
         try:
             allowed = _strategy_codes(basis, expression)
         except ValueError as exc:
             evaluation.issues.update((row['code'], str(exc)) for row in group)
             continue
-        evaluation.matches.update(row['code'] for row in group
-                                  if row['code'] in allowed and row['code'] not in evaluation.issues)
+        for row in group:
+            code = row['code']
+            if code not in allowed or code in rows_with_missing_fields:
+                continue
+            if code in reference_codes:
+                evaluation.reference_matches.add(code)
+            elif code not in evaluation.issues:
+                evaluation.matches.add(code)
     return evaluation
 
 
@@ -584,10 +595,12 @@ def diagnose_watchlist_row(row, expression, evaluation):
     basis = evaluation.bases.get(code)
     issue = evaluation.issues.get(code, '')
     report = dict(name='自选监控策略', expr=expression, ok=code in evaluation.matches,
-                  full_data=row, sub_conditions=[])
+                  full_data=row, sub_conditions=[], pending=bool(issue))
     is_script = any(line.strip().startswith(('result =', 'signal =', 'import ', 'from '))
                     for line in expression.splitlines())
-    if basis is not None and not issue and not is_script:
+    if not is_script:
+        if basis is None:
+            basis = pd.DataFrame([row]).set_index('code', drop=False)
         engine = PandasQueryEngine()
         for condition in engine.split_sub_conditions(engine._preprocess_query(expression)):
             values = {field: row[field] for field in extract_columns(condition) if field in row}
