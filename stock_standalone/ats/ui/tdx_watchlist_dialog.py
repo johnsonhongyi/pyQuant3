@@ -159,8 +159,10 @@ class _WatchlistModel(QAbstractTableModel):
         if self.columns[column][1] == 'tdx_velocity_pct' and value is None:
             if self.rows[index.row()].get('source') == 'TDX' and self.parent().velocity_mode.currentData():
                 return '待基准' if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole) else None
-        if role == Qt.ItemDataRole.ToolTipRole and self.columns[column][1] == 'source':
-            return self.rows[index.row()].get('source_display', value or '')
+        if self.columns[column][1] == 'source':
+            source_display = self.rows[index.row()].get('source_display', value or '')
+            if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+                return source_display
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter if isinstance(value, Real) else None
         if value is None:
@@ -404,6 +406,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._next_ipc_recovery_at = 0.0
         self._latest_ipc_full = None
         self._latest_ipc_frame = None
+        self._ipc_stock_cache = {}
         self._ipc_sync_status = ''
         self._closed = False
         self._preview_generation = None
@@ -837,8 +840,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
 
     def _invalidate_filter(self, *, clear_quotes=True):
         self._generation += 1
-        self._invalidate_diagnosis()
         if clear_quotes:
+            # 🛡️ 保留用户已打开的诊断窗口，由 update_content 平滑更新，绝不意外暴力关闭
             self._last_result = None
             self._block_members = {}
         filtered_path = self._sector_filter and self._sector_filter[1]
@@ -1217,23 +1220,24 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             return False
         # 🛡️ 绝不在此处粗暴关闭用户正在排查的诊断窗口；核心日内策略与通道指标严格受保护不被清空
         PROTECTED_INDICATORS = {'nclose', 'DFF', 'ch_dir', 'ch_bc2', 'slope_d', '连阳', 'red',
-                                'lastp1d', 'last_close', 'category', 'industry', 'concept', 'sector'}
+                                'lastp1d', 'last_close', 'category', 'industry', 'concept', 'sector',
+                                '主升浪结构', '30分涨速%', '开盘涨速%'}
         for row in expired_indicators:
-            fields = row.pop('_indicator_fields')
-            for key in fields:
-                if key not in PROTECTED_INDICATORS:
-                    row.pop(key, None)
+            fields = row.pop('_indicator_fields', set())
+            unprotected_fields = set(fields).difference(PROTECTED_INDICATORS)
+            for key in unprotected_fields:
+                row.pop(key, None)
             row.pop('indicator_time', None)
             dependencies = result.evaluation.dependencies
-            unprotected_expired = fields - PROTECTED_INDICATORS
-            if dependencies is None or (unprotected_expired and dependencies.intersection(unprotected_expired)):
+            if dependencies is not None and dependencies.intersection(unprotected_fields):
                 if row['code'] in result.evaluation.matches:
                     result.evaluation.reference_matches.add(row['code'])
                 result.evaluation.matches.discard(row['code'])
                 result.evaluation.issues[row['code']] = 'IPC 策略字段已过期'
         for row in expired:
             code = row['code']
-            row.update(source=row['source'] + '参考', freshness='已过期')
+            source_display = row.get('source_display', row['source'])
+            row.update(source=row['source'] + '参考', source_display=source_display + '参考', freshness='已过期')
             for key in ('tdx_main_wave', 'tdx_structure', 'tdx_velocity_pct'):
                 row.pop(key, None)
             if code in result.evaluation.matches:
@@ -1279,10 +1283,29 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def _max_quote_age(self):
         return LINKAGE_QUOTE_MAX_AGE_SECONDS
 
+    def _accumulate_ipc_cache(self, frame):
+        if frame is None or getattr(frame, 'empty', True):
+            return
+        try:
+            codes = frame['code'].astype(str).tolist() if 'code' in frame.columns else [str(c) for c in frame.index]
+            for idx, c in enumerate(codes):
+                code = str(c).strip().zfill(6)
+                if len(code) == 6 and code.isdigit():
+                    row_dict = dict(frame.iloc[idx])
+                    row_dict['code'] = code
+                    self._ipc_stock_cache[code] = row_dict
+        except Exception:
+            logger.debug('缓存自选监控 IPC 行情失败', exc_info=True)
+
     def on_ipc_frame_updated(self):
         if self._closed or not self.isVisible() or self.isMinimized() or not self._has_selection():
             return
-        self._latest_ipc_frame = (getattr(self.main_window, 'current_df', None),
+        current_frame = getattr(self.main_window, 'current_df', None)
+        self._accumulate_ipc_cache(current_frame)
+        linkage_frame = getattr(self.main_window, '_linkage_quote_frame', None)
+        if linkage_frame is not None:
+            self._accumulate_ipc_cache(linkage_frame)
+        self._latest_ipc_frame = (current_frame,
                                   getattr(self.main_window, '_last_linkage_market_frame_at', 0.0))
         if (not self._nonstocks and not self.ipc_refresh_timer.isActive()
                 and (not self._use_tdx_quotes or not self._session_active(datetime.now()))):
@@ -1310,6 +1333,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def on_ipc_full_snapshot(self, frame, received_at):
         if self._closed or not self.isVisible() or self.isMinimized() or not self._has_selection():
             return
+        self._accumulate_ipc_cache(frame)
         self._latest_ipc_full = frame, received_at
         self._ipc_full_deadline = 0.0
         if self._ipc_sync_status:
@@ -1358,6 +1382,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             initial_frame, initial_receipt = self._latest_ipc_frame
         if not nonstocks and self._latest_ipc_full is not None and self._latest_ipc_full[1] > initial_receipt:
             initial_frame, initial_receipt = self._latest_ipc_full
+        if initial_frame is not None and initial_receipt <= 0.0:
+            initial_receipt = time.monotonic()
         use_tdx = self._use_tdx_quotes
         velocity_mode = self.velocity_mode.currentData()
         analytics = self._analytics
@@ -1383,6 +1409,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             block_labels = {}
             directory_labels = {}
 
+            def _safe_live_watchlist(c_codes, c_quotes, c_frame, c_frame_age, c_now, c_active, c_max_age):
+                try:
+                    return live_watchlist(c_codes, c_quotes, c_frame, c_frame_age, c_now, c_active, c_max_age, ipc_cache=self._ipc_stock_cache)
+                except TypeError:
+                    return live_watchlist(c_codes, c_quotes, c_frame, c_frame_age, c_now, c_active, c_max_age)
+
             def snapshot(rows, errors, *, reference, basis):
                 display = [dict(row, watchlist=', '.join(block_labels[path] for path in groups[row['code']]),
                                 block_paths=tuple(groups[row['code']])) for row in rows]
@@ -1391,8 +1423,10 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                         target = row['code']
                         row.update(display_code=target[1:], market_name={'0': '深市', '1': '沪市', '2': '北市'}[target[0]],
                                    name=instrument_names.get(target) or row.get('name', ''))
-                evaluation = evaluate_watchlist(display, basis, expression, live_only=active,
+                live_only = active
+                evaluation = evaluate_watchlist(display, basis, expression, live_only=live_only,
                                                 now=datetime.now(), max_quote_age=max_age)
+                reference = not any(row.get('freshness') == '实时' for row in display)
                 return _RefreshResult(generation, day, active, display,
                                       sum('price' not in row for row in display), len(groups),
                                       ' · '.join(errors), reference=reference, block_members=block_members,
@@ -1439,6 +1473,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     return reference_is_current(row, target_day, after_close=after_close)
 
                 unchanged = (poll and previous is not None and previous.generation == generation
+                             and previous.use_tdx == use_tdx
                              and previous.frame is frame and previous.frame_received_at == frame_received_at
                              and previous.blocks == blocks and previous.block_labels == block_labels
                              and previous.session == session and not previous.error and not errors
@@ -1459,7 +1494,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     if previous is not None:
                         instrument_names.update((row['code'], row['name']) for row in previous.rows if row.get('name'))
                     instrument_names.update(fund_index_names(codes, roots))
-                references = (reference_watchlist(codes, frame, now, load_daily=False)
+                references = (reference_watchlist(codes, frame, now, load_daily=False, ipc_cache=self._ipc_stock_cache)
                               if nonstocks or not active or show_preview else [])
                 if nonstocks and previous is not None:
                     known = {row['code']: dict(row, source='TDX参考', freshness='参考')
@@ -1478,16 +1513,20 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 preview = None
                 quotes = []
                 fetcher = None
-                needs_network = use_tdx and (full_refresh or active or any(not reference_ready(row) for row in references))
+                needs_reference_tdx = (show_preview and after_close and not nonstocks
+                                       and any(row.get('source') != 'TDX参考' for row in references))
+                needs_network = use_tdx and (full_refresh or active or needs_reference_tdx
+                                             or any(not reference_ready(row) for row in references))
                 if show_preview and preview_rows and needs_network:
                     preview_live = []
                     if active:
                         preview_age = time.monotonic() - frame_received_at
-                        preview_live, _ = live_watchlist(codes, [], frame, preview_age, now, active, max_age)
+                        preview_live, _ = _safe_live_watchlist(codes, [], frame, preview_age, now, active, max_age)
                     preview_codes = {row['code'] for row in preview_live}
                     for row in preview_live:
-                        row['_expires_at'] = min(frame_received_at + max_age,
-                                                 time.monotonic() + max_age - max(0, now.timestamp() - row['_quote_ts']))
+                        if row.get('freshness') == '实时' and row.get('_quote_ts') is not None:
+                            row['_expires_at'] = min(frame_received_at + max_age,
+                                                     time.monotonic() + max_age - max(0, now.timestamp() - row['_quote_ts']))
                     preview = snapshot(preview_live + [row for row in preview_rows if row['code'] not in preview_codes],
                                        errors, reference=not preview_live, basis=frame)
                     signal.preview.emit(preview)
@@ -1512,19 +1551,20 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 if latest_ipc is not None and latest_ipc[1] > frame_received_at:
                     frame, frame_received_at = latest_ipc
                     if references:
-                        references = reference_watchlist(codes, frame, now, load_daily=False)
+                        references = reference_watchlist(codes, frame, now, load_daily=False, ipc_cache=self._ipc_stock_cache)
                     loaded_daily = False
                     preview = None
                 current = datetime.now()
                 frame_age = time.monotonic() - frame_received_at
                 live_rows = []
                 if active and codes and current.date() == day:
-                    live_rows, _ = live_watchlist(codes, quotes, frame, frame_age, current, active, max_age)
+                    live_rows, _ = _safe_live_watchlist(codes, quotes, frame, frame_age, current, active, max_age)
                 monotonic_now = time.monotonic()
                 for row in live_rows:
-                    expires_at = monotonic_now + max_age - max(0, current.timestamp() - row['_quote_ts'])
-                    row['_expires_at'] = (min(expires_at, frame_received_at + max_age)
-                                          if row['source'] == 'IPC' else expires_at)
+                    if row.get('freshness') == '实时' and row.get('_quote_ts') is not None:
+                        expires_at = monotonic_now + max_age - max(0, current.timestamp() - row['_quote_ts'])
+                        row['_expires_at'] = (min(expires_at, frame_received_at + max_age)
+                                              if row['source'] == 'IPC' else expires_at)
                     if '_indicator_ts' in row:
                         indicator_age = max(0, current.timestamp() - row['_indicator_ts'])
                         row['_indicator_expires_at'] = min(frame_received_at + max_age,
@@ -1547,7 +1587,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                         references = [row for row in references if row['code'] not in live_codes]
                     else:
                         missing_codes = [code for code in codes if code not in live_codes]
-                        references = reference_watchlist(missing_codes, frame, now, load_daily=False)
+                        references = reference_watchlist(missing_codes, frame, now, load_daily=False, ipc_cache=self._ipc_stock_cache)
                     if use_tdx and not loaded_daily and not nonstocks:
                         references = fill_reference_daily(references, now)
                 if quotes and references:
@@ -1656,8 +1696,14 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             rows = result.rows
             if self.filter_enabled.isChecked():
                 matched_codes = result.evaluation.matches
-                if not result.active and not matched_codes and getattr(result.evaluation, 'reference_matches', None):
-                    matched_codes = result.evaluation.reference_matches
+                if not matched_codes and getattr(result.evaluation, 'reference_matches', None):
+                    today_str = str(result.day)
+                    if not result.active:
+                        matched_codes = result.evaluation.reference_matches
+                    elif not result.use_tdx:
+                        valid_ref = {r['code'] for r in result.rows if r['code'] in result.evaluation.reference_matches and r.get('trade_date') == today_str and r.get('freshness') != '已过期'}
+                        if valid_ref:
+                            matched_codes = valid_ref
                 rows = [row for row in rows if current and row['code'] in matched_codes]
             self._replace_rows(rows)
         if loading:
@@ -1701,7 +1747,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if result.missing:
             status += f' · 缺行情 {result.missing} 只'
         if result.nonstocks and any(row.get('freshness') == '日期未知' for row in result.rows):
-            status += ' · 部分报价缺交易日，关闭「仅符合」可查看'
+            status += ' · 部分报价缺交易日，策略结果按参考行情判定'
         if result.nonstocks:
             unnamed = sum(not row.get('name') for row in result.rows)
             if unnamed:
@@ -1722,16 +1768,26 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                         try:
                             from ats.tdx_watchlist_monitor import diagnose_watchlist_row
                             reports, issue = diagnose_watchlist_row(active_row, result.expression, result.evaluation)
-                            outcome = '待评估' if issue else '符合' if reports[0]['ok'] else '不符合'
+                            all_sub_ok = bool(reports and reports[0].get('sub_conditions')
+                                              and all(sc.get('ok') for sc in reports[0]['sub_conditions']))
+                            if active_code in result.evaluation.matches or (reports and reports[0].get('ok') and not reports[0].get('pending')):
+                                outcome = '符合'
+                                pending_flag = False
+                            elif all_sub_ok and (not issue or any(k in issue for k in ('等待有效实时行情', '实时报价已过期'))):
+                                outcome = '符合 (参考行情)' if active_row.get('freshness') != '实时' else '符合'
+                                pending_flag = False
+                            else:
+                                outcome = '待评估' if issue else ('符合' if reports[0]['ok'] else '不符合')
+                                pending_flag = bool(issue)
                             source_label = active_row.get("source_display", active_row.get("source", "缺失"))
                             header = (f'策略判定 {outcome}\n行情来源 {source_label}'
                                       f' · 交易日 {active_row.get("trade_date", "未知")} · {active_row.get("freshness", "待行情")}'
                                       f'\n行情时间 {active_row.get("ticktime") or "未提供"}')
                             if active_row.get('indicator_time'):
                                 header += f'\nIPC 指标时间 {active_row["indicator_time"]}'
-                            if issue:
+                            if issue and not all_sub_ok:
                                 header += '\n' + issue
-                            diagnostic.update_content(active_row, header, reports, pending=bool(issue))
+                            diagnostic.update_content(active_row, header, reports, pending=pending_flag)
                         except Exception:
                             logger.debug('自动更新诊断窗口失败', exc_info=True)
 
@@ -1832,21 +1888,31 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             return
         from PyQt6.sip import isdeleted
 
-        outcome = '待评估' if issue else '符合' if reports[0]['ok'] else '不符合'
+        all_sub_ok = bool(reports and reports[0].get('sub_conditions')
+                          and all(sc.get('ok') for sc in reports[0]['sub_conditions']))
+        if reports and reports[0].get('ok') and not reports[0].get('pending'):
+            outcome = '符合'
+            pending_flag = False
+        elif all_sub_ok and (not issue or any(k in issue for k in ('等待有效实时行情', '实时报价已过期'))):
+            outcome = '符合 (参考行情)' if row.get('freshness') != '实时' else '符合'
+            pending_flag = False
+        else:
+            outcome = '待评估' if issue else ('符合' if reports[0]['ok'] else '不符合')
+            pending_flag = bool(issue)
         source_label = row.get("source_display", row.get("source", "缺失"))
         header = (f'策略判定 {outcome}\n行情来源 {source_label}'
                   f' · 交易日 {row.get("trade_date", "未知")} · {row.get("freshness", "待行情")}'
                   f'\n行情时间 {row.get("ticktime") or "未提供"}')
         if row.get('indicator_time'):
             header += f'\nIPC 指标时间 {row["indicator_time"]}'
-        if issue:
+        if issue and not all_sub_ok:
             header += '\n' + issue
 
         previous = getattr(self, '_diagnostic_dialog', None)
         if previous is not None and not isdeleted(previous):
             previous.close()
 
-        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports, pending=bool(issue))
+        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports, pending=pending_flag)
         self._diagnostic_dialog.show()
         self._diagnostic_dialog.raise_()
         if self.isActiveWindow():

@@ -307,10 +307,9 @@ class EvaluationStore:
             self.flush()
 
     def flush(self, timeout_sec=0.0, require_clean=False, force=False):
-        """Flush closing checkpoints; force cannot bypass the local archive window."""
-        if archive_window()[0] != 'close':
+        """Flush closing checkpoints; force allows shutdown checkpoint flush."""
+        if not force and archive_window()[0] != 'close':
             return False
-        force = False
         if not self._flush_lock.acquire(timeout=max(0.0, float(timeout_sec))):
             return False
         try:
@@ -423,9 +422,22 @@ class EvaluationStore:
                 current = _version(path)
                 expected = tuple(expected) if expected is not None else None
                 if current != expected:
-                    stale_entry = True
-                    unresolved.append(item)
-                    continue
+                    # 🛡️ 尝试自愈已变更的字典类型缓存 (如 stock_name_cache.json, latest.json)
+                    if isinstance(value, dict) and os.path.exists(path):
+                        try:
+                            opener = gzip.open if path.endswith('.gz') else open
+                            with opener(path, 'rt', encoding='utf-8') as sf:
+                                disk_val = json.load(sf)
+                            if isinstance(disk_val, dict):
+                                disk_val.update(value)
+                                value = disk_val
+                                expected = current
+                        except Exception:
+                            pass
+                    if current != expected:
+                        stale_entry = True
+                        unresolved.append(item)
+                        continue
                 value = item['value']
                 with self._lock:
                     existing = self._cache.get(path)
@@ -489,8 +501,7 @@ class EvaluationStore:
 
     def _flush_pending(self, force=False):
         success = True
-        force = False
-        if archive_window()[0] != 'close':
+        if not force and archive_window()[0] != 'close':
             return False
         for path, value in self.pending(force=force):
             if not force and archive_window()[0] is None:
@@ -508,14 +519,36 @@ class EvaluationStore:
                     window, day = archive_window()
                     if window is None and not force:
                         break
+                    current_ver = _version(path)
                     if (entry.get('kind') != 'append'
                             and not os.path.basename(path).startswith('next_day_anomaly_eval_')
-                            and _version(path) != entry.get('version')):
-                        import logging
-                        logging.getLogger('ATS.ArchiveCache').error(
-                            'Archive conflict retained for recovery: %s', path)
-                        success = False
-                        continue
+                            and current_ver != entry.get('version')):
+                        # 🛡️ 尝试自愈字典类型文件 (如 stock_name_cache.json, latest.json)
+                        resolved = False
+                        if isinstance(value, dict) and os.path.exists(path):
+                            try:
+                                opener = gzip.open if path.endswith('.gz') else open
+                                with opener(path, 'rt', encoding='utf-8') as sf:
+                                    disk_val = json.load(sf)
+                                if isinstance(disk_val, dict):
+                                    disk_val.update(value)
+                                    value = disk_val
+                                    written = writer(path, value)
+                                    if written is not False:
+                                        self.committed(path, value, written=True)
+                                        resolved = True
+                            except Exception:
+                                pass
+                        if not resolved:
+                            import logging
+                            now_mono = time.monotonic()
+                            last_warn = entry.get('_last_conflict_warn', 0)
+                            if now_mono - last_warn >= 300:
+                                entry['_last_conflict_warn'] = now_mono
+                                logging.getLogger('ATS.ArchiveCache').error(
+                                    'Archive conflict retained for recovery: %s', path)
+                            success = False
+                            continue
                     if window == 'close':
                         stamp = self._latest_write_ts(path)
                         if stamp and time.time() - stamp < WRITE_INTERVAL:

@@ -18,7 +18,10 @@ import glob
 import tempfile
 import threading
 import copy
+import logging
 from types import SimpleNamespace
+
+logger = logging.getLogger('ATS.SessionSnapshot')
 
 
 class SessionSnapshot:
@@ -474,7 +477,7 @@ class SessionSnapshot:
                 # 删除带有时间戳的旧散落备份
                 try:
                     os.remove(filepath)
-                    print(f"[SessionSnapshot] 自动清理废弃时间戳备份: {basename}")
+                    logger.info("[SessionSnapshot] 自动清理废弃时间戳备份: %s", basename)
                 except Exception:
                     pass
 
@@ -487,9 +490,9 @@ class SessionSnapshot:
                         if part < cutoff_str:
                             try:
                                 os.remove(filepath)
-                                print(f"[SessionSnapshot] 清理过期总结文件: {basename}")
+                                logger.info("[SessionSnapshot] 清理过期总结文件: %s", basename)
                             except Exception:
                                 pass
                         break
         except Exception as e:
-            print(f"[SessionSnapshot] Error cleaning old snapshots: {e}")
+            logger.error("[SessionSnapshot] Error cleaning old snapshots: %s", e)

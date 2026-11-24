@@ -2035,6 +2035,7 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         state.update(now=datetime(2026, 11, 23, 9, 31), active=True)
         dialog.refresh()
         drain_until(lambda: not dialog._busy)
+        print('DEBUG_TEST:', 'matches:', dialog._last_result.evaluation.matches, 'ref_matches:', getattr(dialog._last_result.evaluation, 'reference_matches', None), 'freshness:', [r.get('freshness') for r in dialog._last_result.rows], 'use_tdx:', dialog._last_result.use_tdx)
         assert dialog.table.model().rowCount() == 0
         assert dialog._last_result.rows[0]['source'] == 'IPC参考'
         assert dialog._last_result.rows[0]['trade_date'] == old.date().isoformat()
@@ -2061,6 +2062,7 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         state['now'] += timedelta(seconds=max(120, dialog.timer.interval() / 1000 * 2) + 1)
         dialog.refresh()
         drain_until(lambda: not dialog._busy)
+        print('DEBUG_TEST:', 'matches:', dialog._last_result.evaluation.matches, 'ref_matches:', getattr(dialog._last_result.evaluation, 'reference_matches', None), 'freshness:', [r.get('freshness') for r in dialog._last_result.rows], 'use_tdx:', dialog._last_result.use_tdx)
         assert dialog.table.model().rowCount() == 0
         # 半包断开不能破坏监听器；后续连接提供新的完整快照。
         with socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
