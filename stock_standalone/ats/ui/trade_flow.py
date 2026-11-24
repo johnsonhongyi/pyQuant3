@@ -394,6 +394,20 @@ class TradeFlowTable(QWidget):
         self.spin_page.blockSignals(False)
 
     def _render_current_page(self):
+        if not self.isVisible() or self.window().isMinimized():
+            self._page_dirty = True
+            return
+        self._page_dirty = False
+        from ats.performance import measure
+        with measure('gui.trade_flow.page', page=self._current_page, rows=len(self._all_flow_list)):
+            self._render_page_items()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if getattr(self, '_page_dirty', False):
+            self._render_current_page()
+
+    def _render_page_items(self):
         """渲染当前页切片数据到 QTableWidget (无闪烁双缓冲就地更新)"""
         try:
             vbar = self.table.verticalScrollBar()

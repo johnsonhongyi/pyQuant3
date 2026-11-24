@@ -187,8 +187,11 @@ class IPCBridge:
 
     def _handle_client(self, conn, data_callback, signal_callback,
                        linkage_callback=None):
-        from ats.performance import measure
+        from ats.performance import ENABLED, measure, record
         perf_started = time.perf_counter()
+        received_ns = time.monotonic_ns() if ENABLED else None
+        receive_perf_ns = time.perf_counter_ns() if ENABLED else None
+        trace = {}
         try:
             deadline = time.monotonic() + _IPC_FRAME_TIMEOUT_SEC
             try:
@@ -209,10 +212,31 @@ class IPCBridge:
                 except (EOFError, TimeoutError, socket.timeout):
                     return
                 if len(data) == length:
-                    with measure('ipc.deserialize', payload_bytes=length):
-                        payload = pickle.loads(data)
+                    deserialize_started = time.perf_counter()
+                    payload = pickle.loads(data)
+                    deserialize_ms = (time.perf_counter() - deserialize_started) * 1000
                     if isinstance(payload, tuple) and len(payload) >= 2:
                         cmd, body = payload[0], payload[1]
+                        if ENABLED:
+                            self._ats_receive_seq = getattr(self, '_ats_receive_seq', 0) + 1
+                            trace = {
+                                '_ats_receive_seq': self._ats_receive_seq,
+                                '_ats_received_ns': received_ns,
+                                '_ats_receive_perf_ns': receive_perf_ns,
+                                'trade_date': datetime.now().strftime("%Y-%m-%d"),
+                            }
+                            if isinstance(body, dict):
+                                trace.update({key: body[key] for key in (
+                                    'sync_session', 'ver', 'source_version', 'trade_date',
+                                    'source_wall_ns', 'source_clock_host', 'sector_version', 'type',
+                                ) if body.get(key) is not None})
+                                if body.get('source_clock_host') == socket.gethostname():
+                                    try:
+                                        peer = conn.getpeername()[0]
+                                        trace['_ats_shared_wall_clock'] = peer.startswith('127.') or peer == '::1'
+                                    except (AttributeError, OSError):
+                                        pass
+                            record('ipc.deserialize', deserialize_ms, trace, payload_bytes=length, command=cmd)
                         if cmd == 'UPDATE_DF_DATA' and isinstance(body, dict) and body.get('type') == 'UPDATE_LINKAGE_QUOTES':
                             if linkage_callback:
                                 try:
@@ -405,9 +429,9 @@ class IPCBridge:
                                                 df_diff = pd.DataFrame(new_cols, index=df_diff.index)
 
                                             from ats.frame_merge import merge_sparse_frame
-                                            with measure('ipc.merge', df_diff):
+                                            with measure('ipc.merge', trace, rows=len(df_diff), columns=len(df_diff.columns)):
                                                 self._cached_df = merge_sparse_frame(self._cached_df, df_diff)
-                                            with measure('ipc.publish_copy', self._cached_df):
+                                            with measure('ipc.publish_copy', trace, rows=len(self._cached_df)):
                                                 df_to_deliver = self._cached_df.copy()
                                         except Exception as merge_err:
                                             print(f"[IPCBridge] Diff merge failed; requesting full baseline: {merge_err}")
@@ -433,9 +457,17 @@ class IPCBridge:
                                         "ver": body.get("ver"),
                                         "source_version": body.get("source_version"),
                                         "sync_session": body.get("sync_session"),
+                                        "trade_date": body.get("trade_date") or today_str,
+                                        "sector_version": body.get("sector_version"),
                                         "sector_data": body.get("sector_data"),
                                         "next_day_watch": body.get("next_day_watch"),
                                     })
+                                if ENABLED:
+                                    df_to_deliver.attrs.update(trace)
+                                    record('ipc.publish', (time.perf_counter_ns() - receive_perf_ns) / 1e6,
+                                           df_to_deliver, rows=len(df_to_deliver), columns=len(df_to_deliver.columns),
+                                           packet_rows=len(df_payload), packet_columns=len(df_payload.columns),
+                                           payload_bytes=length)
                                 data_callback(df_to_deliver)
                                 if isinstance(body, dict) and body.get("sync_session") is not None and body.get("ver") is not None:
                                     self._cache_sync_session = str(body.get("sync_session"))
@@ -450,7 +482,8 @@ class IPCBridge:
                                     self._full_baseline_requested = False
                                 # ACK means the frame was validated, merged into the cache,
                                 # and accepted by the receiver callback.
-                                self._ack_data_frame(body)
+                                with measure('ipc.ack', trace):
+                                    self._ack_data_frame(body)
                         elif cmd == 'SIGNAL' and signal_callback:
                             signal_callback(body)
                         elif cmd == 'SIGNALS' and signal_callback:
@@ -462,9 +495,7 @@ class IPCBridge:
         except Exception as e:
             print(f"[IPCBridge] _handle_client exception: {e}")
         finally:
-            from ats.performance import record
-            record('ipc.receive', (time.perf_counter() - perf_started) * 1000,
-                   locals().get('df_to_deliver'))
+            record('ipc.receive', (time.perf_counter() - perf_started) * 1000, trace)
             try:
                 conn.close()
             except:
@@ -488,7 +519,7 @@ class IPCBridge:
             print(f"[IPCBridge] Failed to fetch open positions: {e}")
             return pd.DataFrame()
 
-    def get_closed_positions(self):
+    def get_closed_positions(self, *, raise_on_error=False):
         """
         Query closed trade history from trade_records.
         """
@@ -504,6 +535,8 @@ class IPCBridge:
                 rows = cursor.fetchall()
                 return pd.DataFrame(rows, columns=columns)
         except Exception as e:
+            if raise_on_error:
+                raise
             print(f"[IPCBridge] Failed to fetch closed positions: {e}")
             return pd.DataFrame()
 
@@ -544,12 +577,13 @@ class IPCBridge:
             print(f"[IPCBridge] Failed to fetch signal history: {e}")
             return pd.DataFrame()
 
-    def get_equity_curve_data(self, initial_capital=1000000.0):
+    def get_equity_curve_data(self, initial_capital=1000000.0, *, raise_on_error=False):
         """
         Constructs cumulative equity curve over time based on closed positions
         and available cash.
         """
-        closed_df = self.get_closed_positions()
+        closed_df = (self.get_closed_positions(raise_on_error=True)
+                     if raise_on_error else self.get_closed_positions())
         if closed_df.empty:
             # Empty means empty.  Fabricated curves make strategy validation
             # impossible and can be mistaken for real performance.

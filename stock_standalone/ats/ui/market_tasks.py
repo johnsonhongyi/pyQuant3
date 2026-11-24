@@ -1,10 +1,78 @@
 """Pure market projections and cold archive preparation outside the GUI thread."""
 import os
 import shutil
+from threading import Thread
 
 import numpy as np
 import pandas as pd
-from PyQt6.QtCore import QThread, pyqtSignal
+from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal
+
+
+class EquitySnapshotLoader(QObject):
+    """Share one read between the main chart and the equity popup."""
+
+    ready = pyqtSignal(int, object, str)
+    _loaded = pyqtSignal(object, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._running = False
+        self._pending = None
+        self._closed = False
+        self._revision = 0
+        self.snapshot = None
+        self._loaded.connect(self._on_loaded, Qt.ConnectionType.QueuedConnection)
+
+    def request(self, bridge, *, refresh_after_running=False):
+        if bridge is None or self._closed:
+            return
+        if self._running:
+            if refresh_after_running:
+                self._pending = bridge
+            return
+        self._running = True
+        previous = self.snapshot
+
+        def read():
+            from ats.performance import measure
+            try:
+                with measure('worker.equity.read'):
+                    snapshot = tuple(tuple(part) for part in bridge.get_equity_curve_data(raise_on_error=True))
+                    if len(snapshot) != 3 or len({len(part) for part in snapshot}) != 1:
+                        raise ValueError("equity snapshot length mismatch")
+                    if snapshot == previous:
+                        snapshot = previous
+            except Exception as exc:
+                self._emit_result(None, str(exc) or "权益数据读取失败")
+            else:
+                self._emit_result(snapshot, "")
+
+        try:
+            Thread(target=read, name="ATS-EquityRead", daemon=True).start()
+        except Exception as exc:
+            self._on_loaded(None, str(exc))
+
+    def _emit_result(self, snapshot, message):
+        try:
+            self._loaded.emit(snapshot, message)
+        except RuntimeError:
+            pass
+
+    def _on_loaded(self, snapshot, error):
+        self._running = False
+        if self._closed:
+            return
+        pending, self._pending = self._pending, None
+        if snapshot is not None and snapshot is not self.snapshot:
+            self.snapshot = snapshot
+            self._revision += 1
+        self.ready.emit(self._revision, self.snapshot, error)
+        if pending is not None:
+            self.request(pending, refresh_after_running=True)
+
+    def close(self):
+        self._closed = True
+        self._pending = None
 
 
 def distribution_projection(frame):

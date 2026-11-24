@@ -454,7 +454,7 @@ class FavoritePanel(QWidget):
     def _on_search_changed(self, text):
         self._apply_row_visibility()
 
-    def update_favorite_rows(self, rows):
+    def update_favorite_rows(self, rows, *, frame=None):
         """Reuse stock rows and write only changed cells."""
         if rows is None:
             return
@@ -462,12 +462,12 @@ class FavoritePanel(QWidget):
 
         if self._favorite_fill is not None:
             if rows:
-                self._favorite_pending_rows = rows
+                self._favorite_pending_rows = rows, frame
                 return
             self._favorite_fill = self._favorite_pending_rows = None
             self._favorite_fill_timer.stop()
             try:
-                self._commit_favorite_rows(rows)
+                self._commit_favorite_rows(rows, frame)
             finally:
                 self.table.setSortingEnabled(self._favorite_fill_sorting)
             return
@@ -475,12 +475,12 @@ class FavoritePanel(QWidget):
         if self.isVisible() and not self.table.rowCount() and len(rows) > 128:
             self._sync_favorite_columns()
             ordered = self._order_initial_rows(self._favorite_values(rows).values())
-            self._favorite_fill = (ordered, 0)
+            self._favorite_fill = (ordered, 0, frame)
             self._favorite_fill_sorting = self.table.isSortingEnabled()
             self.table.setSortingEnabled(False)
             self._favorite_fill_timer.start(0)
             return
-        self._commit_favorite_rows(rows)
+        self._commit_favorite_rows(rows, frame)
 
     def _order_initial_rows(self, rows):
         header = self.table.horizontalHeader()
@@ -508,10 +508,11 @@ class FavoritePanel(QWidget):
             return
         if self._favorite_fill is None:
             if self._favorite_pending_rows is not None:
-                self.update_favorite_rows(self._favorite_pending_rows)
+                rows, frame = self._favorite_pending_rows
+                self.update_favorite_rows(rows, frame=frame)
             return
 
-        ordered, cursor = self._favorite_fill
+        ordered, cursor, frame = self._favorite_fill
         if cursor == len(ordered):
             self._finish_favorite_fill()
             return
@@ -537,9 +538,11 @@ class FavoritePanel(QWidget):
         finally:
             table._is_updating = False
         self._apply_row_visibility()
-        self._favorite_fill = ordered, cursor
+        self._favorite_fill = ordered, cursor, frame
         self._favorite_fill_timer.start(0)
-        record('gui.favorite.commit', (time.perf_counter() - started) * 1000,
+        from ats.ui.display_timing import mark_view_commit
+        mark_view_commit(table, "favorite", frame)
+        record('gui.favorite.commit', (time.perf_counter() - started) * 1000, frame,
                rows=cursor, changed_rows=cursor - first, cells=(cursor - first) * table.columnCount())
 
     def _finish_favorite_fill(self):
@@ -548,7 +551,7 @@ class FavoritePanel(QWidget):
         pending = table.item(table._pending_linkage_row, 0) if table._linkage_timer.isActive() else None
         table._is_updating = True
         try:
-            with measure('gui.favorite.initial_sort', rows=table.rowCount()):
+            with measure('gui.favorite.initial_sort', self._favorite_fill[2], rows=table.rowCount()):
                 table.setSortingEnabled(self._favorite_fill_sorting)
             if pending is not None:
                 table._pending_linkage_row = pending.row()
@@ -591,7 +594,7 @@ class FavoritePanel(QWidget):
             )
         return incoming
 
-    def _commit_favorite_rows(self, rows):
+    def _commit_favorite_rows(self, rows, frame=None):
         from ats.performance import record
         started = time.perf_counter()
         schema_changed = self._sync_favorite_columns()
@@ -655,7 +658,10 @@ class FavoritePanel(QWidget):
         elif changed and scrollbar.value() != scroll_pos:
             scrollbar.setValue(scroll_pos)
         self._apply_row_visibility()
-        record('gui.favorite.commit', (time.perf_counter() - started) * 1000,
+        if writes or removed:
+            from ats.ui.display_timing import mark_view_commit
+            mark_view_commit(table, "favorite", frame)
+        record('gui.favorite.commit', (time.perf_counter() - started) * 1000, frame,
                rows=len(rows), changed_rows=len(changed), cells=writes)
 
     def _write_favorite_row(self, row_idx, values, previous=(), code_item=None):

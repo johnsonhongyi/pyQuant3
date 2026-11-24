@@ -1016,6 +1016,9 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
         finally:
             self._is_updating = False
         self._update_window_title_and_stats(model.rowCount(), len(rows))
+        if changed:
+            from ats.ui.display_timing import mark_view_commit
+            mark_view_commit(table, "distribution_detail", frame)
         record('gui.distribution.commit', (time.perf_counter() - started) * 1000, frame,
                bucket=self.bucket_idx, rows=len(rows), changed_rows=changed, cells=cells)
 
@@ -1181,12 +1184,16 @@ class DistributionBarChart(QWidget):
     """
     Shows stock return distributions (e.g., A-Share stock count by return buckets).
     """
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, restore_details=True):
         super().__init__(parent)
         self.current_df = None
+        self._active_dialogs = []
         self._init_ui()
-        # 冷启动时，延迟一小会儿，在主 UI 呈现后自动拉起历史记录的明细窗口
-        QTimer.singleShot(800, lambda: self._restore_details_dialog_if_saved(cold_start=True))
+        if restore_details:
+            self._restore_timer = QTimer(self)
+            self._restore_timer.setSingleShot(True)
+            self._restore_timer.timeout.connect(lambda: self._restore_details_dialog_if_saved(cold_start=True))
+            self._restore_timer.start(800)
 
     def _init_ui(self):
         apply_dark_theme(self)
@@ -1354,7 +1361,7 @@ class DistributionBarChart(QWidget):
                 pass
 
         cached = getattr(self, '_bucket_details', {}).get(idx)
-        window = self.window()
+        window = getattr(self, "_projection_owner", None) or self.window()
         request_projection = getattr(window, '_queue_distribution_projection', None)
         frame = getattr(window, 'current_df', self.current_df)
         if idx == 999 and getattr(self, '_bucket_query_expr', None) != getattr(window, 'query_expr', ''):
@@ -1383,6 +1390,8 @@ class DistributionBarChart(QWidget):
         except Exception:
             pass
             
+        if main_app is None:
+            main_app = getattr(self, '_projection_owner', None)
         if main_app is None:
             app = QApplication.instance()
             if app:
@@ -1513,7 +1522,7 @@ class DistributionBarChart(QWidget):
         return {d.bucket_idx for d in self._active_dialogs}
 
     def _formula_display_text(self):
-        window = self.window()
+        window = getattr(self, "_projection_owner", None) or self.window()
         combo = getattr(window, 'query_combo', None)
         text = (combo.currentText().strip() if combo else "") or getattr(window, 'query_expr', "")
         parts = [part.strip() for part in text.split("  |  ")]
@@ -1531,15 +1540,31 @@ class DistributionBarChart(QWidget):
         if details is not None:
             self._bucket_details = details
             self._bucket_query_expr = query_expr
+            owner = getattr(self, '_projection_owner', None) or self.window()
+            queue = getattr(owner, '_queue_latest_ui_task', None)
+            from PyQt6.sip import isdeleted
             for dialog in self._active_dialogs:
                 idx = dialog.bucket_idx
                 if idx not in details:
                     continue
-                if idx == 999:
-                    if query_expr != getattr(self.window(), 'query_expr', ''):
-                        continue
-                    dialog._formula_title = self._formula_display_text()
-                dialog.update_data(*details[idx])
+
+                def render(target=dialog, projection=details[idx], bucket=idx):
+                    if isdeleted(target):
+                        return
+                    current = getattr(owner, 'current_df', None)
+                    stamp = getattr(df_all, 'attrs', {}).get('_ats_projection_epoch')
+                    if stamp is not None and stamp != getattr(current, 'attrs', {}).get('_ats_projection_epoch'):
+                        return
+                    if bucket == 999:
+                        if query_expr != getattr(owner, 'query_expr', ''):
+                            return
+                        target._formula_title = self._formula_display_text()
+                    target.update_data(*projection)
+
+                if queue is None:
+                    render()
+                else:
+                    queue(("distribution_detail", id(dialog)), 0, render, df_all)
 
         self._details_restored = True
             
@@ -1554,6 +1579,8 @@ class DistributionBarChart(QWidget):
 
         if needs_bar_update:
             self._update_bars(new_counts)
+            from ats.ui.display_timing import mark_view_commit
+            mark_view_commit(self.plot_widget, "distribution_chart", df_all)
         if stats_dict:
             self._update_distribution_summary(stats_dict)
 
@@ -1601,7 +1628,7 @@ class EquityCurveChart(QWidget):
     auto-focus on the latest trading days, double-click view reset,
     and mouse wheel/drag scaling capabilities.
     """
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, show_mock=True):
         super().__init__(parent)
         self._x_data = []
         self._strat_equity = []
@@ -1611,6 +1638,8 @@ class EquityCurveChart(QWidget):
         self._full_x_range = None
         self._full_y_range = None
         self._init_ui()
+        if show_mock:
+            self.draw_mock_curve()
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -1686,9 +1715,6 @@ class EquityCurveChart(QWidget):
 
         layout.addWidget(self.plot_widget)
 
-        # Draw mock equity curve by default
-        self.draw_mock_curve()
-
     def focus_recent_days_view(self, focus_days=60):
         """聚焦放缩显示最右侧最新 focus_days 个交易日的走势区"""
         if self._recent_x_range and self._recent_y_range:
@@ -1724,17 +1750,20 @@ class EquityCurveChart(QWidget):
 
         self.update_curve(x, strat_equity, bench_equity, focus_days=60)
 
-    def update_curve(self, x, strat_equity, bench_equity=None, focus_days=60):
-        # 1. 彻底清空 PlotWidget 里的 Item 与 Scene Legend，防图例与旧线堆叠
+    def apply_snapshot(self, snapshot):
+        dates, strat_equity, bench_equity = snapshot
+        self.update_curve(range(len(dates)), strat_equity, bench_equity)
+
+    def _clear_curve(self):
         self.plot_widget.clear()
-        if hasattr(self, 'legend') and self.legend is not None:
-            try:
-                self.plot_widget.removeItem(self.legend)
-                if self.legend.scene() is not None:
-                    self.legend.scene().removeItem(self.legend)
-            except Exception:
-                pass
-            self.legend = None
+        legend = getattr(self, 'legend', None)
+        if legend is not None and legend.scene() is not None:
+            legend.scene().removeItem(legend)
+        self.legend = None
+        self.plot_widget.plotItem.legend = None
+
+    def update_curve(self, x, strat_equity, bench_equity=None, focus_days=60):
+        self._clear_curve()
 
         # 异常数据清洗与尾部截断
         if strat_equity is not None and len(strat_equity) > 0:
@@ -1747,7 +1776,9 @@ class EquityCurveChart(QWidget):
                     bench_equity = list(np.array(bench_equity, dtype=float)[:last_valid_idx + 1])
 
         if strat_equity is None or len(strat_equity) == 0:
-            self.draw_mock_curve()
+            self._x_data, self._strat_equity, self._bench_equity = [], [], []
+            self._recent_x_range = self._recent_y_range = None
+            self._full_x_range = self._full_y_range = None
             return
 
         # 2. 物理截取最近 focus_days（60天）数据

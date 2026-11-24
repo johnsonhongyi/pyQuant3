@@ -120,8 +120,9 @@ except ImportError:
     QtWidgets = QtCore = QtGui = None
 
 try:
-    from ats.performance import record as _ats_record
+    from ats.performance import ENABLED as _ats_perf_enabled, record as _ats_record
 except Exception:
+    _ats_perf_enabled = False
     _ats_record = None
 from prompt_toolkit import PromptSession
 from prompt_toolkit.history import FileHistory
@@ -11036,6 +11037,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         'next_day_watch': getattr(self, '_next_day_watch_manifest', None)
                     }
 
+                    trace = {}
+                    if _ats_perf_enabled:
+                        trace = {"source_wall_ns": time.time_ns(), "source_clock_host": socket.gethostname()}
+                        sync_package.update(trace)
+                        sync_package_daily.update(trace)
+
                     # ======================================================
                     if self.viz_conn is not None and self.qt_process is not None and self.qt_process.is_alive() and not sent:
                         pipe_send_start = time.perf_counter()
@@ -11147,6 +11154,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                                 'sector_data': sector_data_snap,
                         'next_day_watch': getattr(self, '_next_day_watch_manifest', None)
                                             }
+                                            full_pkg.update(trace)
                                             payload_daily_full = pickle.dumps(('UPDATE_DF_DATA', full_pkg), protocol=pickle.HIGHEST_PROTOCOL)
                                             header_daily_full = struct.pack("!I", len(payload_daily_full))
                                         self._record_latency_sample(
@@ -11279,6 +11287,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                                         'sector_data': sector_data_snap,
                         'next_day_watch': getattr(self, '_next_day_watch_manifest', None)
                                                     }
+                                                    full_pkg.update(trace)
                                                     send_p = pickle.dumps(('UPDATE_DF_DATA', full_pkg), protocol=pickle.HIGHEST_PROTOCOL)
                                                     send_h = struct.pack("!I", len(send_p))
                                             else:
@@ -11361,6 +11370,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                                     ).record_elapsed(port_send_ms)
                                                 if send_ok:
                                                     sync_reason_logged = getattr(self, f'_last_sync_reason_{port}', 'unknown')
+                                                    if _ats_perf_enabled:
+                                                        _ats_record('tk.ipc.send', port_send_ms, {
+                                                            **trace, 'sync_session': self._sync_session,
+                                                            'source_version': version, 'ver': sync_version_daily,
+                                                            'type': sent_msg_type,
+                                                        }, port=port, payload_bytes=len(send_p),
+                                                            reason=sync_reason_logged)
                                                     logger.warning(
                                                         f"[IPC发送] 服务={service_name} Port={port} 已发送 {sent_msg_type} "
                                                         f"(reason={sync_reason_logged}, rows={len(df_daily)}, payload_bytes={len(send_p)}, "

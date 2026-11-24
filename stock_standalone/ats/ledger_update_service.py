@@ -246,16 +246,25 @@ class LedgerUpdateService:
 
     def project_market_pools(self, universe_manager, frame, price_pct_cache, name_cache, base_day):
         """Apply one quote generation and capture the display rows under the ledger guard."""
-        from ats.performance import measure
+        import time
+        from contextlib import nullcontext
+        from ats.performance import ENABLED, measure, record
         from ats.universe_manager import PoolQuotes
 
         with measure('worker.pool_quotes', frame):
             quote_rows = PoolQuotes(frame, base_day)
         with measure('worker.pool_projection', frame):
-            return self._sync_market_pools(universe_manager, frame, price_pct_cache, name_cache,
-                                           base_day, quote_rows)
+            lock = getattr(self.signal_ledger, '_mutation_lock', None)
+            started = time.perf_counter() if ENABLED else 0.0
+            with lock if lock is not None else nullcontext():
+                acquired = time.perf_counter() if ENABLED else 0.0
+                result = self._sync_market_pools(universe_manager, frame, price_pct_cache, name_cache,
+                                                 base_day, quote_rows)
+            if ENABLED:
+                record('worker.pool.lock_wait', (acquired - started) * 1000, frame)
+                record('worker.pool.lock_hold', (time.perf_counter() - acquired) * 1000, frame)
+            return result
 
-    @ledger_guard
     def _sync_market_pools(self, universe_manager, frame, price_pct_cache, name_cache,
                            base_day, quote_rows):
         universe_manager.sync_from_ledger(self.signal_ledger, df_realtime=frame,

@@ -237,16 +237,75 @@ def _aggregate_reversal_sectors(current_df, v_reversal_pool, consolidation_flags
 
     return sectors_list, sector_to_codes
 
+def _prepare_authoritative_sectors(sector_data):
+    sectors_list = []
+    new_sector_to_codes = {}
+    for sec_name, info in sector_data.items():
+        clean_sec = str(sec_name).strip()
+        # 🛡️ 严格过滤 '--', '0', 'nan', '未知' 等非明确板块以及虚拟系统聚合池 (如 "实时报警" / "🔔 实时报警")
+        if not is_valid_sector_name(clean_sec):
+            continue
+        if any(ex in clean_sec for ex in ("实时报警", "系统报警", "异动汇总", "报警标注")):
+            continue
+        score = float(info.get('score', 0.0) or 0.0)
+        avg_pct = info.get('avg_pct_diff')
+        if avg_pct is None or (avg_pct == 0.0 and info.get('avg_pct') is not None):
+            avg_pct = info.get('avg_pct', 0.0)
+        avg_pct = float(avg_pct or 0.0)
+        change_pct_str = f"{avg_pct:+.2f}%"
+
+        leader_code = str(info.get('leader', '')).strip().zfill(6) if info.get('leader') else ''
+        leader_name = str(info.get('leader_name', '')).strip()
+
+        codes_set = set()
+        if leader_code and leader_code != '000000':
+            codes_set.add(leader_code)
+
+        for rc in info.get('race_candidates', []):
+            c = str(rc.get('code', '')).strip().zfill(6)
+            if c and c != '000000':
+                codes_set.add(c)
+
+        for fol in info.get('followers', []):
+            c = str(fol.get('code', '')).strip().zfill(6)
+            if c and c != '000000':
+                codes_set.add(c)
+
+        count = len(codes_set) if codes_set else int(info.get('count', 0) or 0)
+        new_sector_to_codes[clean_sec] = list(codes_set)
+        sectors_list.append(
+            (clean_sec, round(score, 1), change_pct_str, count, leader_code, leader_name)
+        )
+    return sectors_list, new_sector_to_codes
+
+
+def _sort_sector_rows(rows, index, fav_sectors):
+    import re
+
+    def key(row):
+        name = row[0]
+        clean_name = re.sub(r'^[^\w\u4e00-\u9fa5]+', '', str(name)).strip()
+        try:
+            value = float(str(row[index + 1]).rstrip('%'))
+        except (ValueError, TypeError):
+            value = 0.0
+        return (name not in fav_sectors and clean_name not in fav_sectors, -value)
+
+    return sorted((row for row in rows if is_valid_sector_name(row[0])), key=key)
+
+
 class SectorHeatmapWidget(QWidget):
     sector_selected = pyqtSignal(str) # sector name
     sector_selected_with_codes = pyqtSignal(str, list) # sector name, member codes list
     hot_leaders_clicked = pyqtSignal() # 龙头突击榜点击
     sort_changed = pyqtSignal(int) # 排序维度切换 (0: 强度得分, 1: 涨跌幅, 2: 活跃成员数)
     _snapshot_ready = pyqtSignal(object)
+    _live_sector_ready = pyqtSignal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._snapshot_ready.connect(self._on_snapshot_ready)
+        self._live_sector_ready.connect(self._on_live_sector_ready)
         self._current_cols = 4
         self._init_ui()
         self.render_grid()
@@ -409,57 +468,105 @@ class SectorHeatmapWidget(QWidget):
         """
         if not sector_data:
             return
-        sectors_list = []
-        new_sector_to_codes = {}
-        for sec_name, info in sector_data.items():
-            clean_sec = str(sec_name).strip()
-            # 🛡️ 严格过滤 '--', '0', 'nan', '未知' 等非明确板块以及虚拟系统聚合池 (如 "实时报警" / "🔔 实时报警")
-            if not is_valid_sector_name(clean_sec):
-                continue
-            if any(ex in clean_sec for ex in ("实时报警", "系统报警", "异动汇总", "报警标注")):
-                continue
-            score = float(info.get('score', 0.0) or 0.0)
-            avg_pct = info.get('avg_pct_diff')
-            if avg_pct is None or (avg_pct == 0.0 and info.get('avg_pct') is not None):
-                avg_pct = info.get('avg_pct', 0.0)
-            avg_pct = float(avg_pct or 0.0)
-            change_pct_str = f"{avg_pct:+.2f}%"
+        from global_favorites import GlobalFavoriteManager
+        favorites = GlobalFavoriteManager().get_favorite_sectors()
+        index = self.sort_combo.currentIndex()
+        rows, members = _prepare_authoritative_sectors(sector_data)
+        self._apply_authoritative_sectors(_sort_sector_rows(rows, index, favorites), members)
 
-            leader_code = str(info.get('leader', '')).strip().zfill(6) if info.get('leader') else ''
-            leader_name = str(info.get('leader_name', '')).strip()
+    def queue_live_sector_data(self, sector_data, meta):
+        self._live_sector_sequence = getattr(self, '_live_sector_sequence', 0) + 1
+        self._live_sector_pending = self._live_sector_sequence, sector_data, {
+            'sector_revision': self._live_sector_sequence,
+            'sync_session': meta.get('sync_session'),
+            'ver': meta.get('ver'),
+            'source_version': meta.get('source_version'),
+            'sector_version': meta.get('sector_version'),
+            'trade_date': meta.get('trade_date'),
+        }
+        self._start_live_sector_projection()
 
-            codes_set = set()
-            if leader_code and leader_code != '000000':
-                codes_set.add(leader_code)
+    def _start_live_sector_projection(self):
+        pending = getattr(self, '_live_sector_pending', None)
+        if pending is None or getattr(self, '_live_sector_busy', False):
+            return
+        revision, raw, meta = pending
+        self._live_sector_pending = None
+        self._live_sector_busy = True
+        index = self.sort_combo.currentIndex()
 
-            for rc in info.get('race_candidates', []):
-                c = str(rc.get('code', '')).strip().zfill(6)
-                if c and c != '000000':
-                    codes_set.add(c)
+        def prepare():
+            from ats.performance import measure
+            from global_favorites import GlobalFavoriteManager
+            import logging
+            result = None
+            try:
+                with measure('worker.heatmap.prepare', meta, sector_revision=revision, rows=len(raw)):
+                    rows, members = _prepare_authoritative_sectors(raw)
+                    favorites = GlobalFavoriteManager().get_favorite_sectors()
+                    result = index, favorites, _sort_sector_rows(rows, index, favorites), members
+            except Exception:
+                logging.getLogger(__name__).exception("Heatmap preparation failed")
+            try:
+                self._live_sector_ready.emit((revision, meta, result))
+            except RuntimeError:
+                pass
 
-            for fol in info.get('followers', []):
-                c = str(fol.get('code', '')).strip().zfill(6)
-                if c and c != '000000':
-                    codes_set.add(c)
+        try:
+            threading.Thread(target=prepare, daemon=True, name='ATS-LiveSectorProjection').start()
+        except Exception:
+            import logging
+            self._live_sector_busy = False
+            self._live_sector_pending = pending
+            logging.getLogger(__name__).exception("Heatmap worker could not start")
 
-            count = len(codes_set) if codes_set else int(info.get('count', 0) or 0)
-            new_sector_to_codes[clean_sec] = list(codes_set)
-            sectors_list.append(
-                (clean_sec, round(score, 1), change_pct_str, count, leader_code, leader_name)
-            )
+    def _on_live_sector_ready(self, payload):
+        from ats.performance import measure
+        from global_favorites import GlobalFavoriteManager
+        self._live_sector_busy = False
+        revision, meta, result = payload
+        newer = getattr(self, '_live_sector_pending', None)
+        same_epoch = newer is None or all(
+            meta.get(key) == newer[2].get(key) for key in ('sync_session', 'trade_date')
+        )
+        if result is not None and same_epoch and revision > getattr(self, '_live_sector_applied', 0):
+            self._live_sector_applied = revision
+            index, favorites, rows, members = result
+            current_index = self.sort_combo.currentIndex()
+            current_favorites = GlobalFavoriteManager().get_favorite_sectors()
+            if index != current_index or favorites != current_favorites:
+                rows = _sort_sector_rows(rows, current_index, current_favorites)
+            with measure('gui.heatmap.commit', meta, sector_revision=revision, rows=len(rows)):
+                self._apply_authoritative_sectors(rows, members, meta)
+        self._start_live_sector_projection()
 
-        # 🛡️ [防残缺覆盖保护]
-        # 只有提取出 >= 3 个真实有效板块时，才视为全量权威更新；
-        # 若 < 3 个（例如冷启动尚未生成板块强度，或仅有系统报警空包），坚决不覆盖已有的大盘板块快照！
-        if len(sectors_list) >= 3:
-            self._has_live_ipc_data = True
-            self.sector_to_codes = new_sector_to_codes
-            self.sectors = sectors_list
-            self._cached_session_sectors = list(sectors_list)
-            self.sort_sectors(self.sort_combo.currentIndex())
-        elif (not getattr(self, '_snapshot_applying', False)
-              and (not getattr(self, 'sectors', None) or len(self.sectors) < 3)):
-            self.load_live_sectors(force=True)
+    def _apply_authoritative_sectors(self, rows, members, meta=None):
+        if len(rows) < 3:
+            if (not getattr(self, '_snapshot_applying', False)
+                    and len(getattr(self, 'sectors', ())) < 3):
+                self.load_live_sectors(force=True)
+            return
+        changed = getattr(self, 'sectors', None) != rows or getattr(self, 'sector_to_codes', None) != members
+        self._has_live_ipc_data = True
+        self.sector_to_codes = members
+        self.sectors = rows
+        self._cached_session_sectors = list(rows)
+        if changed:
+            self._live_grid_dirty = True
+            self._refresh_hot_sector_dialog()
+        self._live_grid_meta = meta
+        self._render_live_grid()
+
+    def _render_live_grid(self):
+        if getattr(self, '_live_grid_dirty', False) and self.isVisible() and not self.window().isMinimized():
+            self._live_grid_dirty = False
+            self.render_grid()
+            from ats.ui.display_timing import mark_view_commit
+            mark_view_commit(self.scroll, "heatmap", self._live_grid_meta)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._render_live_grid()
 
     def load_live_sectors(self, force=False, current_df=None):
         if not self.isVisible() and not force:
@@ -722,38 +829,9 @@ class SectorHeatmapWidget(QWidget):
         self._last_rendered_fingerprint = grid_fingerprint
 
     def sort_sectors(self, index=0):
-        def safe_float_pct(val_str):
-            try:
-                return float(str(val_str).replace("%", "").replace("+", ""))
-            except:
-                return 0.0
-
-        import re
         from global_favorites import GlobalFavoriteManager
-        fav_mgr = GlobalFavoriteManager()
-        fav_sectors = fav_mgr.get_favorite_sectors()
-        
-        # 🛡️ 严格清洗非明确板块
-        self.sectors = [s for s in self.sectors if is_valid_sector_name(s[0])]
-
-        def get_sort_key(x):
-            sec_name = x[0]
-            clean_sec = re.sub(r'^[^\w\u4e00-\u9fa5]+', '', str(sec_name)).strip()
-            # 仅当板块本身在重点关注板块列表时置顶 (prim = 0)
-            is_highlight = (sec_name in fav_sectors) or (clean_sec in fav_sectors)
-            
-            prim = 0 if is_highlight else 1
-            
-            if index == 0:
-                sec_val = -float(x[1])
-            elif index == 1:
-                sec_val = -safe_float_pct(x[2])
-            else:
-                sec_val = -int(x[3])
-                
-            return (prim, sec_val)
-
-        self.sectors.sort(key=get_sort_key)
+        fav_sectors = GlobalFavoriteManager().get_favorite_sectors()
+        self.sectors = _sort_sector_rows(self.sectors, index, fav_sectors)
         self.render_grid()
         if hasattr(self, 'scroll') and self.scroll and self.scroll.verticalScrollBar():
             self.scroll.verticalScrollBar().setValue(0)
@@ -768,20 +846,22 @@ class SectorHeatmapWidget(QWidget):
         except Exception:
             pass
 
+        self._refresh_hot_sector_dialog()
+
+    def _refresh_hot_sector_dialog(self):
+        from PyQt6.sip import isdeleted
         main_win = self.window()
-        p = self.parent()
-        while p:
-            if hasattr(p, "hot_sector_dialog"):
-                main_win = p
-                break
-            p = p.parent()
-        if hasattr(main_win, "hot_sector_dialog") and main_win.hot_sector_dialog:
-            from PyQt6.sip import isdeleted
-            if not isdeleted(main_win.hot_sector_dialog) and main_win.hot_sector_dialog.isVisible():
-                if hasattr(main_win.hot_sector_dialog, "_force_refresh_data"):
-                    main_win.hot_sector_dialog._force_refresh_data()
-
-
+        dialog = getattr(main_win, 'hot_sector_dialog', None)
+        if dialog is None or isdeleted(dialog) or not dialog.isVisible():
+            return
+        def refresh():
+            if not isdeleted(dialog) and dialog.isVisible():
+                dialog._force_refresh_data()
+        queue = getattr(main_win, '_queue_latest_ui_task', None)
+        if queue is not None:
+            queue("hot_sector", 100, refresh)
+        else:
+            refresh()
 
     def _show_sector_context_menu(self, pos, sector_name):
         from PyQt6.QtWidgets import QMenu, QApplication

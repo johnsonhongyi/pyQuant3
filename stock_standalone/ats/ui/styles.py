@@ -832,7 +832,7 @@ def setup_header_persistence(table_or_tree, config_key, default_widths=None, max
                     if col.isdigit():
                         col_idx = int(col)
                     else:
-                        for i in range(col_count):
+                        for i in range(header.count()):
                             item = table_or_tree.horizontalHeaderItem(i) if hasattr(table_or_tree, "horizontalHeaderItem") else None
                             if item and item.text() == col:
                                 col_idx = i

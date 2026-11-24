@@ -112,9 +112,11 @@ class LedgerUpdateWorker(QThread):
         import time as _time
         import datetime
         import pandas as pd
+        from ats.performance import measure, record
+        t0 = _time.perf_counter()
+        record('worker.ledger.start', 0, self._df, rows=len(self._df) if self._df is not None else 0)
         try:
             df_all = self._df
-            t0 = _time.time()
             if self._db_pools is not None:
                 self._ledger_update_service.apply_db_pool_entries(self._universe_manager, self._db_pools)
                 if df_all is None or df_all.empty:
@@ -591,11 +593,10 @@ class LedgerUpdateWorker(QThread):
                 f"今日新发现: {stats.get('today_new', 0)}{env_label}"
             )
 
-            elapsed = (_time.time() - t0) * 1000.0
+            elapsed = (_time.perf_counter() - t0) * 1000.0
             import logging
             logging.getLogger('ATS').debug(f'[LedgerWorker] 后台计算完成 {elapsed:.1f}ms, swing={len(swing_rows)}, fav={len(fav_rows)}')
 
-            from ats.performance import record
             record('worker.front_projection', elapsed, df_all)
             self.results_ready.emit(
                 swing_rows, fav_rows, sh_pct, alpha_signals, stats_str,
@@ -607,12 +608,14 @@ class LedgerUpdateWorker(QThread):
             # Auxiliary analyses must not delay the MA20 first frame or erase it on failure.
             try:
                 from ats.capital_dragon_engine import CapitalDragonEngine
-                CapitalDragonEngine.get_instance().analyze_capital_dragon_universe(df_all)
+                with measure('worker.ledger.capital_aux', df_all):
+                    CapitalDragonEngine.get_instance().analyze_capital_dragon_universe(df_all)
             except Exception as err:
                 logging.getLogger('ATS').debug('Capital refresh failed: %s', err)
             try:
                 from ats.limit_up_engine import LimitUpEngine
-                LimitUpEngine.get_instance().update_live_snapshot(df_all, fetch_l2_quotes=False)
+                with measure('worker.ledger.limit_aux', df_all):
+                    LimitUpEngine.get_instance().update_live_snapshot(df_all, fetch_l2_quotes=False)
             except Exception as err:
                 logger.debug(f"[ATS] 后台天梯扫描失败: {err}")
 
@@ -624,8 +627,7 @@ class LedgerUpdateWorker(QThread):
             # 出错时仍要清除 busy 标志，由主线程在 _on_ledger_results 中处理，或直接在此 emit 空结果
             self.results_ready.emit([], [], 0.0, [], '', None)
         finally:
-            from ats.performance import record
-            record('worker.lifecycle', (_time.time() - t0) * 1000, self._df)
+            record('worker.lifecycle', (_time.perf_counter() - t0) * 1000, self._df)
 
 
 class QtVarProxy:
@@ -643,13 +645,10 @@ class EquityPopDialog(QDialog):
     """资金曲线与大盘走势独立放大查看窗口"""
     def __init__(self, parent=None):
         super().__init__(parent)
-        try:
-            from PyQt6.QtWidgets import QApplication
-            app_inst = QApplication.instance()
-            if app_inst:
-                app_inst.main_window = self
-        except Exception:
-            pass
+        self._equity_pending = None
+        self._equity_applied = 0
+        self._distribution_pending = None
+        self._distribution_applied = 0
         self.setWindowTitle("📈 资金收益率曲线与全市场走势独立放大看板")
         self.resize(960, 640)
         self.setMinimumSize(720, 480)
@@ -686,6 +685,8 @@ class EquityPopDialog(QDialog):
 
         top_bar.addWidget(title_lbl)
         top_bar.addStretch()
+        self.equity_status = QLabel("等待权益数据")
+        top_bar.addWidget(self.equity_status)
         top_bar.addWidget(btn_refresh)
         top_bar.addWidget(btn_close)
         layout.addLayout(top_bar)
@@ -698,41 +699,68 @@ class EquityPopDialog(QDialog):
             QTabBar::tab:selected { background: #252538; color: #38bdf8; border-bottom: 2px solid #38bdf8; }
         """)
 
-        self.equity_chart = EquityCurveChart()
-        self.dist_chart = DistributionBarChart()
+        self.equity_chart = EquityCurveChart(show_mock=False)
+        self.dist_chart = DistributionBarChart(restore_details=False)
+        self.dist_chart._projection_owner = self.parent()
 
         self.pop_tabs.addTab(self.equity_chart, "📈 策略资金收益曲线 (Equity Curve)")
         self.pop_tabs.addTab(self.dist_chart, "📊 全市场涨跌分布 (Market Distribution)")
 
         layout.addWidget(self.pop_tabs, 1)
-
-    def _get_parent_mw(self):
-        return getattr(self, '_py_parent', None) or self.parent()
+        self.pop_tabs.currentChanged.connect(self._render_pending)
 
     def _on_refresh(self):
-        parent_mw = self._get_parent_mw()
-        if parent_mw and hasattr(parent_mw, 'bridge') and parent_mw.bridge:
-            try:
-                dates, strat_equity, bench_equity = parent_mw.bridge.get_equity_curve_data()
-                x = list(range(len(dates)))
-                self.equity_chart.update_curve(x, strat_equity, bench_equity)
-                return
-            except Exception as e:
-                print(f"[EquityPopDialog] Refresh error: {e}")
-        if hasattr(self.equity_chart, 'draw_mock_curve'):
-            self.equity_chart.draw_mock_curve()
+        parent = self.parent()
+        if parent is not None:
+            self.equity_status.setText("正在读取权益数据…")
+            parent.load_db_data(force=True, equity_only=True)
 
-    def update_data(self, df_realtime=None):
-        if hasattr(self.dist_chart, 'update_data') and df_realtime is not None:
-            self.dist_chart.update_data(df_realtime)
-        parent_mw = self._get_parent_mw()
-        if parent_mw and hasattr(parent_mw, 'bridge') and parent_mw.bridge:
-            try:
-                dates, strat_equity, bench_equity = parent_mw.bridge.get_equity_curve_data()
-                x = list(range(len(dates)))
-                self.equity_chart.update_curve(x, strat_equity, bench_equity)
-            except Exception:
-                pass
+    def accept_equity_snapshot(self, revision, snapshot, error):
+        if error:
+            self.equity_status.setText("权益读取失败")
+            self.equity_status.setToolTip(error)
+        else:
+            self.equity_status.setText("" if snapshot and snapshot[0] else "暂无已平仓记录")
+            self.equity_status.setToolTip("")
+        if snapshot is not None and revision > self._equity_applied:
+            self._equity_pending = (revision, snapshot)
+        self._render_pending()
+
+    def accept_distribution(self, revision, counts, stats, frame, details, query_expr):
+        if revision <= getattr(self, '_distribution_seen', 0):
+            return
+        self._distribution_seen = revision
+        self._distribution_pending = (revision, counts, stats, frame)
+        # Open detail dialogs are independent of the popup's current tab.
+        self.dist_chart.update_data((), None, frame, details, query_expr)
+        self._render_pending()
+
+    def _render_pending(self, *_):
+        if not self.isVisible() or self.isMinimized():
+            return
+        from ats.performance import measure
+        if self.pop_tabs.currentWidget() is self.equity_chart and self._equity_pending is not None:
+            revision, snapshot = self._equity_pending
+            self._equity_pending = None
+            with measure('gui.equity.popup', db_revision=revision):
+                self.equity_chart.apply_snapshot(snapshot)
+            self._equity_applied = revision
+        elif self.pop_tabs.currentWidget() is self.dist_chart and self._distribution_pending is not None:
+            revision, counts, stats, frame = self._distribution_pending
+            self._distribution_pending = None
+            if revision > self._distribution_applied:
+                with measure('gui.distribution.popup', frame):
+                    self.dist_chart.update_data(counts, stats, frame)
+                self._distribution_applied = revision
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._render_pending()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange and hasattr(self, 'pop_tabs'):
+            self._render_pending()
 
 
 class StockDetailDialog(QDialog):
@@ -2796,6 +2824,7 @@ class ATSMainWindow(QMainWindow):
 
         self.center_tabs.setCornerWidget(bottom_corner_container, Qt.Corner.TopRightCorner)
         self.center_tabs.tabBarClicked.connect(self._on_bottom_tab_clicked)
+        self.center_tabs.currentChanged.connect(self._refresh_visible_trade_quotes)
 
         self.center_splitter.addWidget(self.center_tabs)
         self.center_splitter.setSizes([450, 450])
@@ -2824,8 +2853,9 @@ class ATSMainWindow(QMainWindow):
         self.dist_chart = DistributionBarChart()
         self.right_tabs.addTab(self.dist_chart, "📊 市场分布")
         
-        self.equity_chart = EquityCurveChart()
+        self.equity_chart = EquityCurveChart(show_mock=False)
         self.right_tabs.addTab(self.equity_chart, "📈 资金明细")
+        self.right_tabs.currentChanged.connect(self._render_main_equity)
         enable_tab_direct_switch(self.right_tabs)
         mark_checkpoint("03.3.10 Right Charts (DistChart & EquityChart)")
         
@@ -4273,7 +4303,7 @@ class ATSMainWindow(QMainWindow):
 
         return name if (name and name != code_clean and not name.isdigit()) else code_clean
 
-    def load_db_data(self, force=False):
+    def load_db_data(self, force=False, *, equity_only=False):
         """
         ⚡ 异步加载数据库数据，根治启动时 10+ 秒卡顿。
 
@@ -4285,6 +4315,12 @@ class ATSMainWindow(QMainWindow):
         import json
         import threading
         from sys_utils import get_app_root
+
+        if getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False):
+            return
+        if equity_only:
+            self._request_equity_snapshot(refresh_after_running=force)
+            return
 
         base = get_app_root()
         state_path = os.path.join(base, "logs", "paper_account_state.json")
@@ -4354,13 +4390,8 @@ class ATSMainWindow(QMainWindow):
         # 把需要的引用快照到局部变量，避免 lambda 闭包陷阱
         bridge_ref = self.bridge
         name_cache_ref = self.name_cache
-        cur_trade_by_code = {}
-        cur_close_by_code = {}
-        if self.current_df is not None and not self.current_df.empty:
-            if 'trade' in self.current_df.columns:
-                cur_trade_by_code = self.current_df['trade'].to_dict()
-            if 'close' in self.current_df.columns:
-                cur_close_by_code = self.current_df['close'].to_dict()
+        quote_frame = self.current_df
+        self._request_equity_snapshot(refresh_after_running=True)
 
         db_revision = getattr(self, '_db_load_revision', 0) + 1
         self._db_load_revision = db_revision
@@ -4368,6 +4399,13 @@ class ATSMainWindow(QMainWindow):
         def _bg_load():
             try:
                 import json as _json
+                cur_trade_by_code = {}
+                cur_close_by_code = {}
+                if quote_frame is not None and not quote_frame.empty:
+                    if 'trade' in quote_frame.columns:
+                        cur_trade_by_code = quote_frame['trade'].to_dict()
+                    if 'close' in quote_frame.columns:
+                        cur_close_by_code = quote_frame['close'].to_dict()
                 state_data = None
                 if os.path.exists(state_path):
                     try:
@@ -4525,11 +4563,7 @@ class ATSMainWindow(QMainWindow):
                                                   "reason": "大级别多头持股"}
                 init_codes = list(radar_entries) + list(watch_entries) + list(trade_entries)
 
-                # 步骤 4: 权益曲线
-                dates, strat_equity, bench_equity = bridge_ref.get_equity_curve_data()
-                x = list(range(len(dates)))
-
-                # 步骤 5: 绩效指标
+                # 绩效指标
                 from ats.backtest_engine import BacktestEngine
                 be = BacktestEngine(bridge_ref)
                 metrics = be.calculate_performance_metrics()
@@ -4548,9 +4582,6 @@ class ATSMainWindow(QMainWindow):
                     "db_pools": (radar_entries, watch_entries, trade_entries),
                     "cold_pool_rows": cold_universe.get_pools(),
                     "init_codes": init_codes,
-                    "x": x,
-                    "strat_equity": strat_equity,
-                    "bench_equity": bench_equity,
                     "be": be,
                     "metrics": metrics,
                 }
@@ -4590,13 +4621,6 @@ class ATSMainWindow(QMainWindow):
             init_codes = payload.get("init_codes", [])
             if init_codes:
                 self._async_load_stock_history(init_codes)
-
-            # 权益曲线
-            x = payload.get("x", [])
-            strat_equity = payload.get("strat_equity", [])
-            bench_equity = payload.get("bench_equity", [])
-            if x and strat_equity:
-                self.equity_chart.update_curve(x, strat_equity, bench_equity)
 
             # 绩效
             be = payload.get("be")
@@ -4692,7 +4716,10 @@ class ATSMainWindow(QMainWindow):
         packet_type = frame.attrs.get("type", "UPDATE_DF_ALL")
         frame.attrs["_ipc_packet_type"] = packet_type
         frame.attrs["type"] = "UPDATE_DF_ALL"
+        from ats.performance import ENABLED, record, record_source_age
         frame.attrs['_ats_queued_ns'] = time.monotonic_ns()
+        if ENABLED:
+            frame.attrs['_ats_mailbox_perf_ns'] = time.perf_counter_ns()
         with self._ipc_frame_lock:
             if packet_type == 'UPDATE_DF_ALL':
                 self._pending_watchlist_full_frame = frame
@@ -4702,7 +4729,15 @@ class ATSMainWindow(QMainWindow):
             if (previous is not None and not frame.attrs.get("sector_data")
                     and previous.attrs.get("sync_session") == frame.attrs.get("sync_session")):
                 frame.attrs["sector_data"] = previous.attrs.get("sector_data")
+                frame.attrs["sector_version"] = previous.attrs.get("sector_version")
             self._pending_ipc_frame = frame
+        if ENABLED:
+            queued_ns = frame.attrs['_ats_mailbox_perf_ns']
+            received_ns = frame.attrs.get('_ats_receive_perf_ns')
+            record('ipc.mailbox', (queued_ns - received_ns) / 1e6 if received_ns else 0, frame,
+                   coalesced=previous is not None, pending=1, rows=len(frame), columns=len(frame.columns),
+                   mailbox_wall_ns=time.time_ns())
+            record_source_age('ipc.source_to_mailbox', frame)
 
     def _queue_linkage_quotes(self, package):
         """Queue favorite-only quotes for the ATS UI thread, outside current_df."""
@@ -4726,8 +4761,10 @@ class ATSMainWindow(QMainWindow):
             self._pending_linkage_quotes = None
         if frame is not None:
             from ats.performance import record, measure
-            queued_ns = frame.attrs.get('_ats_queued_ns', time.monotonic_ns())
-            record('gui.queue_age', (time.monotonic_ns() - queued_ns) / 1e6, frame)
+            accepted_ns = time.perf_counter_ns()
+            queued_ns = frame.attrs.get('_ats_mailbox_perf_ns', accepted_ns)
+            frame.attrs['_ats_accept_perf_ns'] = accepted_ns
+            record('gui.queue_age', (accepted_ns - queued_ns) / 1e6, frame)
             with measure('gui.accept', frame):
                 self._handle_realtime_data(frame)
         if watchlist_full is not None and watchlist_full is not frame:
@@ -4918,12 +4955,11 @@ class ATSMainWindow(QMainWindow):
             supply_watchlist_full(df_payload)
             return
             
-        # 🛡️ [SSOT 极限性能复用] 若 IPC 数据包包含 TK 赛道探测器的权威板块数据，直接更新热力图，杜绝重复计算
-        if sector_data and hasattr(self, 'heatmap_widget') and self.heatmap_widget:
+        if sector_data and getattr(self, 'heatmap_widget', None) is not None:
             try:
-                self.heatmap_widget.update_from_tk_sector_data(sector_data)
-            except Exception as e_sec:
-                logger.debug(f"[ATS_Realtime] Update heatmap from TK sector_data failed: {e_sec}")
+                self.heatmap_widget.queue_live_sector_data(sector_data, packet_meta)
+            except Exception:
+                logger.exception("[ATS] Could not queue the authoritative sector projection")
 
         if df_payload is None or not isinstance(df_payload, pd.DataFrame) or df_payload.empty:
             return
@@ -5000,6 +5036,7 @@ class ATSMainWindow(QMainWindow):
         self._last_linkage_market_frame_at = time.monotonic()
         self._market_ui_revision = getattr(self, '_market_ui_revision', 0) + 1
         self.current_df.attrs['_ats_ui_revision'] = self._market_ui_revision
+        self.current_df.attrs.setdefault('_ats_accept_perf_ns', time.perf_counter_ns())
         self.current_df.attrs['_ats_projection_epoch'] = (
             packet_meta.get("sync_session"), packet_meta.get("trade_date") or time.strftime("%Y-%m-%d")
         )
@@ -5030,22 +5067,11 @@ class ATSMainWindow(QMainWindow):
                         _lmw.on_realtime_df_update(_df_lmw)
                 except Exception:
                     pass
-            self._queue_latest_ui_task("ladder", 0, _push_ladder)
+            self._queue_latest_ui_task("ladder", 0, _push_ladder, _df_lmw)
 
         # 🛡️ 无论是否打开天梯窗口，后台自动驱动天梯底层逻辑 (对齐龙头突击与资金主线)
 
-        # 🛡️ 实时推送到独立每日涨停看板 — 改为 QTimer.singleShot(0) 异步（自身已有 1.5s 节流）
-        if hasattr(self, 'daily_limit_up_dialog') and self.daily_limit_up_dialog and not isdeleted(self.daily_limit_up_dialog):
-            _dld = self.daily_limit_up_dialog
-            _sh_pct_val = getattr(self, '_last_sh_pct', 0.0)
-            _df_dld = self.current_df
-            def _push_dld():
-                try:
-                    if not isdeleted(_dld):
-                        _dld.update_data_payload(_df_dld, _sh_pct_val)
-                except Exception:
-                    pass
-            self._queue_latest_ui_task("daily_limit", 50, _push_dld)
+        self._queue_daily_limit_view()
 
         # 4. 更新 UI 显示与计算
         if self.current_df is not None and not self.current_df.empty:
@@ -5058,7 +5084,7 @@ class ATSMainWindow(QMainWindow):
 
             # ⚡ 策略过滤集合并异步刷新 (50ms 延迟，接入 _queue_latest_ui_task 防饥饿并丢弃中间过期帧)
             if getattr(self, 'query_expr', ''):
-                self._queue_latest_ui_task("filter_recompute", 50, self._recompute_filtered_codes_set)
+                self._queue_latest_ui_task("filter_recompute", 50, self._recompute_filtered_codes_set, self.current_df)
 
             self._queue_distribution_projection(self.current_df)
 
@@ -5171,29 +5197,49 @@ class ATSMainWindow(QMainWindow):
         QTimer.singleShot(800, _restore_dist)
         QTimer.singleShot(1000, _restore_sbc)
 
-    def _queue_latest_ui_task(self, key, delay_ms, callback):
-        """Keep the latest pending frame without starving scheduled updates."""
-        if getattr(self, '_is_closing', False):
+    def _queue_latest_ui_task(self, key, delay_ms, callback, frame=None):
+        if getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False):
             return
-        if not hasattr(self, '_latest_ui_tasks'):
-            self._latest_ui_tasks = {}
-            self._latest_ui_timers = {}
-        self._latest_ui_tasks[key] = callback
-        timer = self._latest_ui_timers.get(key)
-        if timer is None:
-            timer = QTimer(self)
-            timer.setSingleShot(True)
-            def run_latest():
-                task = self._latest_ui_tasks.pop(key, None)
-                if task is not None and not getattr(self, '_is_closing', False):
-                    try:
-                        task()
-                    except Exception:
-                        logger.exception("[ATSMainWindow] Deferred UI task failed: %s", key)
-            timer.timeout.connect(run_latest)
-            self._latest_ui_timers[key] = timer
-        if not timer.isActive():
-            timer.start(delay_ms)
+        if not hasattr(self, '_ui_refresh_tasks'):
+            from ats.ui.refresh_tasks import LatestUiTasks
+            self._ui_refresh_tasks = LatestUiTasks(self)
+        self._ui_refresh_tasks.submit(key, delay_ms, callback, frame)
+
+    def _queue_market_view(self, key, delay_ms, widget, frame, handler, *args, cache_hidden=False):
+        if frame is None or frame.empty or widget is None:
+            return
+        from PyQt6.sip import isdeleted
+        if isdeleted(widget):
+            return
+        attrs = frame.attrs
+        epoch = attrs.get('_ats_projection_epoch')
+        revision = attrs.get('_ats_ui_revision', 0)
+        token = (epoch, revision, args)
+        # Store only the applied stamp on the target widget. A reopened widget gets its own stamp.
+        def render():
+            if isdeleted(widget):
+                return
+            if not cache_hidden and (not widget.isVisible() or widget.isMinimized()
+                                     or getattr(widget, 'is_hidden_state', False)):
+                return
+            current = getattr(self.current_df, 'attrs', {})
+            if epoch != current.get('_ats_projection_epoch'):
+                return
+            last = getattr(widget, '_ats_market_view_stamp', None)
+            if last is not None and last[0] == epoch and (last == token or last[1] > revision):
+                return
+            getattr(widget, handler)(frame, *args)
+            widget._ats_market_view_stamp = token
+
+        if getattr(widget, '_ats_market_view_stamp', None) != token:
+            self._queue_latest_ui_task(key, delay_ms, render, frame)
+
+    def _queue_daily_limit_view(self):
+        self._queue_market_view(
+            "daily_limit", 50, getattr(self, 'daily_limit_up_dialog', None),
+            self.current_df, 'update_data_payload', getattr(self, '_pending_sh_pct', 0.0),
+            cache_hidden=True,
+        )
 
     def _trigger_realtime_ui_update(self):
         """防抖异步触发 UI 渲染 (30ms 汇聚高频 IPC 广播包, 防范主线程卡顿)"""
@@ -5554,11 +5600,7 @@ class ATSMainWindow(QMainWindow):
 
         # ── 更新已打开的个股详情弹窗 (0ms, 主线程直接刷 visible widget) ──────────
         if has_df:
-            if getattr(self, 'trade_flow_table', None) is not None and self.trade_flow_table.isVisible():
-                try:
-                    self.trade_flow_table.update_realtime_prices(self.current_df)
-                except Exception:
-                    pass
+            self._refresh_visible_trade_quotes()
 
             self._detail_projection = (self.current_df, [widget for widget in QApplication.topLevelWidgets()
                 if isinstance(widget, StockDetailDialog) and widget.isVisible()])
@@ -5597,6 +5639,10 @@ class ATSMainWindow(QMainWindow):
         self._ledger_worker = worker  # 持有引用，防止提前 GC
         worker.start()
 
+    def _refresh_visible_trade_quotes(self, *_):
+        self._queue_market_view("trade_flow_quotes", 0, getattr(self, 'trade_flow_table', None),
+                                self.current_df, 'update_realtime_prices')
+
     def _paint_detail_slice(self):
         import pandas as pd
         self._detail_projection_scheduled = False
@@ -5604,14 +5650,18 @@ class ATSMainWindow(QMainWindow):
             return
         from PyQt6.sip import isdeleted
         frame, widgets = self._detail_projection
-        started = time.monotonic()
-        while widgets and time.monotonic() - started < .004:
+        started = time.perf_counter()
+        while widgets and time.perf_counter() - started < .004:
             widget = widgets.pop(0)
             if not isdeleted(widget) and widget.isVisible() and widget.code in frame.index:
                 row = frame.loc[widget.code]
                 if isinstance(row, pd.DataFrame):
                     row = row.iloc[0]
-                widget.update_data(row)
+                from ats.performance import measure
+                from ats.ui.display_timing import mark_view_commit
+                with measure('gui.stock_detail.commit', frame, code=widget.code):
+                    widget.update_data(row)
+                mark_view_commit(widget, "stock_detail", frame)
         if widgets:
             self._detail_projection_scheduled = True
             QTimer.singleShot(0, self._paint_detail_slice)
@@ -5658,8 +5708,12 @@ class ATSMainWindow(QMainWindow):
             self._ledger_view_revision = revision
             if pools is not None and db_revision == getattr(self, '_db_pool_projection', (0, None))[0]:
                 from ats.performance import measure
+                from ats.ui.display_timing import mark_view_commit
+                before = getattr(self.universe_widget, '_last_pool_render_input', None)
                 with measure('gui.pools.commit', frame, rows=sum(map(len, pools))):
                     self.universe_widget.update_pools(*pools)
+                if before is not getattr(self.universe_widget, '_last_pool_render_input', None):
+                    mark_view_commit(self.universe_widget.tree, "pool", frame)
                 if missing_prices:
                     self._async_load_stock_prices(missing_prices)
             if history_codes:
@@ -5673,13 +5727,17 @@ class ATSMainWindow(QMainWindow):
         self._pending_sh_pct = sh_pct
         self._pending_ledger_frame = frame
         if favorites_revision == getattr(self, '_favorites_view_revision', 0):
-            self._publish_favorite_rows(fav_rows)
+            self._publish_favorite_rows(fav_rows, frame=frame)
 
         active_tab_idx = self.top_tabs.currentIndex() if hasattr(self, 'top_tabs') else 0
         if active_tab_idx == 0 and hasattr(self, 'capital_dragon_panel'):
             self.capital_dragon_panel.update_payload(frame, sh_pct)
         elif active_tab_idx == 2:
-            self.swing_table.update_data_list(swing_rows)
+            from ats.performance import measure
+            from ats.ui.display_timing import mark_view_commit
+            with measure('gui.ma20.commit', frame, rows=len(swing_rows)):
+                self.swing_table.update_data_list(swing_rows)
+            mark_view_commit(self.swing_table.table, "ma20", frame)
             self._swing_needs_render = False
 
         # 状态栏
@@ -5698,8 +5756,9 @@ class ATSMainWindow(QMainWindow):
         if hasattr(self, '_async_tier3_timer'):
             self._async_tier3_timer.start(30)
 
-    def _publish_favorite_rows(self, rows):
+    def _publish_favorite_rows(self, rows, *, frame=None):
         self._pending_fav_rows = rows
+        self._pending_fav_frame = frame
         self._fav_needs_render = True
         self._render_favorite_rows()
 
@@ -5709,7 +5768,11 @@ class ATSMainWindow(QMainWindow):
             return
         rows = getattr(self, '_pending_fav_rows', None)
         if rows is not None and getattr(self, '_fav_needs_render', True):
-            panel.update_favorite_rows(rows)
+            frame = getattr(self, '_pending_fav_frame', None)
+            if frame is None:
+                panel.update_favorite_rows(rows)
+            else:
+                panel.update_favorite_rows(rows, frame=frame)
             self._fav_needs_render = False
         elif reapply_filter:
             panel._apply_row_visibility()
@@ -5727,64 +5790,23 @@ class ATSMainWindow(QMainWindow):
             self.new_stock_panel._needs_render = True
 
     def _async_refresh_tier3(self):
-        """Tier 3 (30ms 延迟): 异步加载右侧板块热力图与独立的辅助监控弹窗
-        ⚡ 各弹窗错峰 30ms 间隔调度，彻底避免多窗口同时竞争 TDX _conn_lock 造成叠加阻塞
-        """
-        if getattr(self, '_is_closing', False):
+        if getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False):
             return
-        if hasattr(self, 'heatmap_widget') and not getattr(self.heatmap_widget, '_has_live_ipc_data', False):
-            self.heatmap_widget.load_live_sectors(force=False, current_df=self.current_df)
+        heatmap = getattr(self, 'heatmap_widget', None)
+        if heatmap is not None and not getattr(heatmap, '_has_live_ipc_data', False):
+            frame = self.current_df
+            self._queue_latest_ui_task("heatmap_fallback", 0, lambda: heatmap.load_live_sectors(current_df=frame), frame)
 
-        from PyQt6.sip import isdeleted
-        sh_pct = getattr(self, '_pending_sh_pct', 0.0)
-        _df = self.current_df
-
-        # ⚡ 龙头加速监控 (错峰 30ms)
-        _dmd = getattr(self, 'dragon_monitor_dialog', None)
-        if _dmd and not isdeleted(_dmd) and _dmd.isVisible():
-            def _upd_dragon():
-                try:
-                    if not isdeleted(_dmd) and _dmd.isVisible():
-                        _dmd.update_data(_df, sh_pct)
-                except Exception as e:
-                    logger.debug(f"[ATSMainWindow] Error updating dragon monitor: {e}")
-            QTimer.singleShot(0, _upd_dragon)
-
-        # ⚡ 权益弹窗 (错峰 30ms 后)
-        _epd = getattr(self, '_equity_pop_dialog', None)
-        if _epd is not None and not isdeleted(_epd) and _epd.isVisible():
-            def _upd_equity():
-                try:
-                    if not isdeleted(_epd) and _epd.isVisible():
-                        _epd.update_data(_df)
-                except Exception as e:
-                    logger.debug(f"[ATSMainWindow] Error updating equity pop dialog: {e}")
-            QTimer.singleShot(30, _upd_equity)
-
-        # ⚡ 板块明细弹窗 (错峰 60ms 后)
-        _sdd = getattr(self, '_sector_detail_dialog', None)
-        if _sdd is not None and not isdeleted(_sdd) and _sdd.isVisible():
-            def _upd_sector():
-                try:
-                    if not isdeleted(_sdd) and _sdd.isVisible():
-                        _sdd.update_data(_df)
-                except Exception as e:
-                    logger.debug(f"[ATSMainWindow] Error updating sector detail dialog: {e}")
-            QTimer.singleShot(60, _upd_sector)
-
-        # ⚡ 每日涨停与强势股天梯看板 (错峰 90ms 后，对齐龙头突击与监控)
-        _dld = getattr(self, 'daily_limit_up_dialog', None)
-        if _dld is not None and not isdeleted(_dld) and (_dld.isVisible() or getattr(_dld, 'is_hidden_state', False)):
-            def _upd_ladder():
-                try:
-                    if not isdeleted(_dld) and (_dld.isVisible() or getattr(_dld, 'is_hidden_state', False)):
-                        _dld.update_data_payload(_df, sh_pct)
-                except Exception as e:
-                    logger.debug(f"[ATSMainWindow] Error updating daily limit-up dialog: {e}")
-            QTimer.singleShot(90, _upd_ladder)
-
-
-
+        ledger_frame = getattr(self, '_pending_ledger_frame', None)
+        self._queue_market_view(
+            "dragon", 0, getattr(self, 'dragon_monitor_dialog', None), ledger_frame,
+            'update_data', getattr(self, '_pending_sh_pct', 0.0),
+        )
+        self._queue_market_view(
+            "sector_detail", 60, getattr(self, '_sector_detail_dialog', None),
+            self.current_df, 'update_data',
+        )
+        self._queue_daily_limit_view()
 
     def _update_signal_ledger(self, df_all):
         """增量更新信号账本（核心方法 — 替代全量 run_pipeline_filtering）
@@ -6079,26 +6101,65 @@ class ATSMainWindow(QMainWindow):
 
         self.on_stock_clicked(target_code, target_name, batch_codes=signal_list)
 
-    def _open_equity_pop_dialog(self):
-        """打开/唤醒资金收益曲线及全市场走势独立放大查看窗口"""
+    def _request_equity_snapshot(self, *, refresh_after_running=False):
+        if getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False):
+            return
+        bridge = getattr(self, 'bridge', None)
+        if bridge is None:
+            self._on_equity_snapshot(0, None, "权益数据库尚未初始化")
+            return
+        if not hasattr(self, '_equity_loader'):
+            from ats.ui.market_tasks import EquitySnapshotLoader
+            self._equity_loader = EquitySnapshotLoader(self)
+            self._equity_loader.ready.connect(self._on_equity_snapshot)
+        self._equity_loader.request(bridge, refresh_after_running=refresh_after_running)
+
+    def _on_equity_snapshot(self, revision, snapshot, error):
+        if getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False):
+            return
         from PyQt6.sip import isdeleted
-        if not hasattr(self, '_equity_pop_dialog') or self._equity_pop_dialog is None or isdeleted(self._equity_pop_dialog):
-            self._equity_pop_dialog = EquityPopDialog(parent=self)
-            
-        if hasattr(self, 'current_df') and self.current_df is not None:
-            self._equity_pop_dialog.update_data(self.current_df)
+        if snapshot is not None:
+            self._equity_result = revision, snapshot
+            self._render_main_equity()
+        popup = getattr(self, '_equity_pop_dialog', None)
+        if popup is not None and not isdeleted(popup):
+            popup.accept_equity_snapshot(revision, snapshot, error)
+        self._equity_error = error
+        if error:
+            logger.warning("[ATS] Equity snapshot read failed: %s", error)
 
-        if hasattr(self, 'bridge') and self.bridge:
-            try:
-                dates, strat_equity, bench_equity = self.bridge.get_equity_curve_data()
-                x = list(range(len(dates)))
-                self._equity_pop_dialog.equity_chart.update_curve(x, strat_equity, bench_equity)
-            except Exception as e:
-                print(f"[ATSMainWindow] Sync equity curve error: {e}")
+    def _render_main_equity(self, *_):
+        result = getattr(self, '_equity_result', None)
+        if result is None or not self.equity_chart.isVisible() or self.isMinimized():
+            return
+        revision, snapshot = result
+        if revision <= getattr(self, '_equity_render_revision', 0):
+            return
+        from ats.performance import measure
+        with measure('gui.equity.main', db_revision=revision):
+            self.equity_chart.apply_snapshot(snapshot)
+        self._equity_render_revision = revision
 
-        self._equity_pop_dialog.show()
-        self._equity_pop_dialog.raise_()
-        self._equity_pop_dialog.activateWindow()
+    def _open_equity_pop_dialog(self):
+        """Open the popup with the last completed equity and market snapshots."""
+        from PyQt6.sip import isdeleted
+        popup = getattr(self, '_equity_pop_dialog', None)
+        if popup is None or isdeleted(popup):
+            popup = self._equity_pop_dialog = EquityPopDialog(parent=self)
+        if popup.isMinimized():
+            popup.showNormal()
+        else:
+            popup.show()
+        popup.raise_()
+        popup.activateWindow()
+        result = getattr(self, '_equity_result', None)
+        if result is None:
+            self._request_equity_snapshot()
+        else:
+            popup.accept_equity_snapshot(*result, getattr(self, '_equity_error', ""))
+        distribution = getattr(self, '_distribution_display', None)
+        if distribution is not None:
+            popup.accept_distribution(*distribution)
 
     def broadcast_code_link(self, code: str, bring_tdx_to_top: bool = False):
         """全系统统一标准的 StockSender 广播引擎：支持 TDX/THS 的零卡顿高可靠联动"""
@@ -6181,8 +6242,20 @@ class ATSMainWindow(QMainWindow):
     def _queue_distribution_projection(self, frame):
         if frame is None or getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False):
             return
+        from ats.ui.chart_widgets import get_distribution_extra_cols
+        from global_favorites import GlobalFavoriteManager
+        subscriptions = self.dist_chart._distribution_subscription()
+        popup = self._equity_popup()
+        if popup is not None:
+            subscriptions.update(popup.dist_chart._distribution_subscription())
+        config = (frozenset(subscriptions), getattr(self, 'query_expr', ''), tuple(get_distribution_extra_cols()),
+                  GlobalFavoriteManager().persistent_revision if subscriptions else None)
+        preceding_frame, preceding_config = getattr(self, '_distribution_requested', (None, None))
+        if preceding_frame is frame and preceding_config == config:
+            return
+        self._distribution_requested = frame, config
         self._distribution_revision = getattr(self, '_distribution_revision', 0) + 1
-        self._distribution_pending = (frame, self._distribution_revision)
+        self._distribution_pending = (frame, self._distribution_revision, config)
         self._start_distribution_projection()
 
     def _start_distribution_projection(self):
@@ -6191,13 +6264,10 @@ class ATSMainWindow(QMainWindow):
                 or getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False)):
             return
         from ats.ui.market_tasks import DistributionWorker
-        from ats.ui.chart_widgets import get_distribution_extra_cols
         self._distribution_pending = None
-        frame, revision = pending
-        chart = self.dist_chart
-        subscriptions = chart._distribution_subscription()
-        worker = DistributionWorker(frame, subscriptions, getattr(self, 'query_expr', ''),
-                                    get_distribution_extra_cols(), revision)
+        frame, revision, config = pending
+        subscriptions, query_expr, extra_cols, _ = config
+        worker = DistributionWorker(frame, subscriptions, query_expr, list(extra_cols), revision)
         self._distribution_worker = worker
         worker.ready.connect(self._on_distribution_ready)
         worker.finished.connect(self._on_distribution_finished)
@@ -6205,7 +6275,11 @@ class ATSMainWindow(QMainWindow):
         worker.start()
 
     def _on_distribution_ready(self, frame, result):
-        if getattr(self, '_is_closing', False) or result is None:
+        if getattr(self, '_is_closing', False) or getattr(self, '_close_requested', False):
+            return
+        if result is None:
+            if self._distribution_pending is None:
+                self._distribution_requested = None, None
             return
         revision, query_expr, summary, details = result
         frame_attrs = frame.attrs
@@ -6216,6 +6290,15 @@ class ATSMainWindow(QMainWindow):
         self._distribution_applied = revision
         counts, stats = summary if summary is not None else ([], None)
         self.dist_chart.update_data(counts, stats, frame, details, query_expr)
+        self._distribution_display = revision, counts, stats, frame, details, query_expr
+        popup = self._equity_popup()
+        if popup is not None:
+            popup.accept_distribution(*self._distribution_display)
+
+    def _equity_popup(self):
+        from PyQt6.sip import isdeleted
+        popup = getattr(self, '_equity_pop_dialog', None)
+        return popup if popup is not None and not isdeleted(popup) else None
 
     def _on_distribution_finished(self):
         self._distribution_worker = None
@@ -6901,9 +6984,37 @@ class ATSMainWindow(QMainWindow):
             self._splitter_save_timer.timeout.connect(self._save_layout_state)
         self._splitter_save_timer.start()
 
+    def _gui_timing_queue_state(self):
+        deferred = getattr(self, '_ui_refresh_tasks', None)
+        return {
+            'mailbox_pending': getattr(self, '_pending_ipc_frame', None) is not None,
+            'deferred_pending': len(deferred._tasks) if deferred else 0,
+            'ledger_pending': getattr(self, '_ledger_refresh_pending', False),
+            'distribution_pending': getattr(self, '_distribution_pending', None) is not None,
+            'last_market_revision': getattr(self, '_market_ui_revision', 0),
+        }
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange and not self.isMinimized():
+            if hasattr(self, 'equity_chart'):
+                self._render_main_equity()
+            if hasattr(self, 'heatmap_widget'):
+                self.heatmap_widget._render_live_grid()
+            flow = getattr(self, 'trade_flow_table', None)
+            if flow is not None and getattr(flow, '_page_dirty', False):
+                flow._render_current_page()
+
     def showEvent(self, event):
         super().showEvent(event)
         if not getattr(self, '_layout_restored_on_show', False):
+            from ats.performance import ENABLED
+            if ENABLED:
+                from ats.ui.display_timing import GuiHeartbeat, watch_view
+                self._gui_heartbeat = GuiHeartbeat(self, self._gui_timing_queue_state)
+                watch_view(self.favorite_panel.table, "favorite")
+                watch_view(self.swing_table.table, "ma20")
+                watch_view(self.universe_widget.tree, "pool")
             self._layout_restored_on_show = True
             # 延时 80ms 在窗口完成 showMaximized/物理屏幕渲染后再强行精准对齐一次统一权威尺寸
             from PyQt6.QtCore import QTimer
@@ -7877,6 +7988,10 @@ class ATSMainWindow(QMainWindow):
             self.status_bar.showMessage('退出排空失败，待提交状态已保留，可重试关闭', 15000)
             return
         self._is_closing = True
+        if hasattr(self, '_gui_heartbeat'):
+            self._gui_heartbeat.stop()
+        if hasattr(self, '_equity_loader'):
+            self._equity_loader.close()
         self._is_exiting = True
         os.environ["ATS_IS_CLOSING"] = "1"
         try:

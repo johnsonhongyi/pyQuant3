@@ -147,6 +147,132 @@ def test_distribution_boundary_and_empty_semantics():
     assert stats["avg"] == stats["temp"] == 0
 
 
+def test_equity_reader_coalesces_refresh_and_preserves_success_on_failure(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtTest import QSignalSpy
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.market_tasks import EquitySnapshotLoader
+
+    app = QApplication.instance() or QApplication(['equity-reader'])
+    entered, release = threading.Event(), threading.Event()
+    thread_ids = []
+    points = (['2026-11-24'], [1000010.0], [1000004.0])
+
+    def read(*, raise_on_error):
+        assert raise_on_error
+        thread_ids.append(threading.get_ident())
+        if len(thread_ids) == 1:
+            entered.set()
+            assert release.wait(2)
+        elif len(thread_ids) == 3:
+            raise OSError("slow SQLite read failed")
+        return points
+
+    loader = EquitySnapshotLoader()
+    ready = QSignalSpy(loader.ready)
+    bridge = SimpleNamespace(get_equity_curve_data=read)
+    loader.request(bridge)
+    assert entered.wait(1)
+    try:
+        for _ in range(6):
+            loader.request(bridge, refresh_after_running=True)
+        assert len(thread_ids) == 1
+    finally:
+        release.set()
+    while len(ready) < 2:
+        assert ready.wait(1000)
+    assert len(thread_ids) == 2 and threading.get_ident() not in thread_ids
+    assert [(item[0], item[2]) for item in ready] == [(1, ""), (1, "")]
+    loader.request(bridge)
+    assert ready.wait(1000)
+    assert ready[2] == [1, tuple(map(tuple, points)), "slow SQLite read failed"]
+    loader.close()
+
+
+def test_equity_popup_uses_shared_ten_row_distribution_and_clears_empty_curve(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication, QWidget
+    from ats.ui.main_window import EquityPopDialog
+    from ats.ui.market_tasks import distribution_projection
+
+    app = QApplication.instance() or QApplication(['equity-popup'])
+    parent = QWidget()
+    requests = []
+    parent.load_db_data = lambda **kwargs: requests.append(kwargs)
+    popup = EquityPopDialog(parent)
+    popup.show()
+    app.processEvents()
+    snapshot = (('2026-11-24',), (1000010.0,), (1000004.0,))
+    popup.accept_equity_snapshot(1, snapshot, "")
+    assert popup.equity_chart._x_data
+    popup.accept_equity_snapshot(2, ((), (), ()), "")
+    assert popup.equity_chart._x_data == []
+    frame = pd.DataFrame({'percent': [-9., -7., -5., -3., -1., 1., 3., 5., 7., 9.]})
+    counts, stats = distribution_projection(frame)
+    popup.accept_distribution(1, counts, stats, frame, {}, "")
+    popup.pop_tabs.setCurrentWidget(popup.dist_chart)
+    assert popup.dist_chart.current_counts == [1] * 10
+    popup._on_refresh()
+    assert requests == [{'force': True, 'equity_only': True}]
+    popup.close()
+
+
+def test_heatmap_keeps_latest_sector_version_with_the_same_quote_version(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui import heatmap_widget, styles
+    from global_favorites import GlobalFavoriteManager
+
+    app = QApplication.instance() or QApplication(['heatmap-version'])
+    monkeypatch.setattr(heatmap_widget.SectorHeatmapWidget, 'load_live_sectors', lambda *a, **k: None)
+    monkeypatch.setattr(GlobalFavoriteManager, 'get_favorite_sectors', lambda self: set())
+    monkeypatch.setattr(styles, 'save_config_node', lambda *a, **k: None)
+    widget = heatmap_widget.SectorHeatmapWidget()
+    widget.show()
+    raw = {name: {'score': 60, 'avg_pct': 1.0, 'leader': str(600001 + i)}
+           for i, name in enumerate(('半导体', '证券', '光伏设备'))}
+    meta = {'sync_session': 'session', 'source_version': 3, 'sector_version': 1}
+    widget.queue_live_sector_data(raw, meta)
+    latest = dict(raw, 半导体={'score': 90, 'avg_pct': 2.0, 'leader': '600123'})
+    widget.queue_live_sector_data(latest, dict(meta, sector_version=2))
+    for _ in range(100):
+        if getattr(widget, '_live_sector_applied', 0) == 2:
+            break
+        QTest.qWait(10)
+    assert widget._live_sector_applied == 2
+    assert widget.sector_to_codes['半导体'] == ['600123']
+    assert next(row for row in widget.sectors if row[0] == '半导体')[1] == 90
+    widget.close()
+
+
+def test_hidden_trade_flow_keeps_latest_rows_and_full_result_sort(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui import trade_flow
+    from ats.ui.base_table import BaseATSTableWidget
+
+    app = QApplication.instance() or QApplication(['trade-flow-visibility'])
+    monkeypatch.setattr(trade_flow.TradeFlowTable, 'load_real_trades', lambda self: None)
+    monkeypatch.setattr(trade_flow, 'auto_fit_columns_once', lambda *a, **k: None)
+    monkeypatch.setattr(BaseATSTableWidget, 'setup_persistence', lambda *a, **k: None)
+    widget = trade_flow.TradeFlowTable()
+    rows = [(f"09:{i // 60:02d}:{i % 60:02d}", str(600000 + i), str(i),
+             "买入", str(1000 - i), "100", "1000", "+1%", "order") for i in range(120)]
+    widget.update_flow_list(rows[:2])
+    widget.update_flow_list(rows)
+    assert widget.table.rowCount() == 0
+    widget.show()
+    app.processEvents()
+    assert widget.table.rowCount() == 100
+    widget._on_header_clicked(4)
+    widget._go_last_page()
+    assert widget.table.rowCount() == 20
+    assert widget.table.item(0, 1).text() == rows[100][1]
+    assert widget.table.item(19, 1).text() == rows[119][1]
+    widget.close()
+
+
 def test_gate_queue_timeout_and_recovery():
     gate = RequestGate(capacity=1)
     failures = []
