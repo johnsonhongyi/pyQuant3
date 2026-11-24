@@ -56,6 +56,7 @@ from PyQt6.QtGui import QColor, QFont, QBrush, QIcon, QPainter, QPen, QPainterPa
 from sys_utils import resolve_stock_name, get_cached_stock_name
 from ats.intraday_strategy_engine import IntradayStrategyEngine
 from ats.tdx_realtime_fetcher import (
+    SBC_TIMELINE_SOURCE,
     TDXRealtimeFetcher,
     TDXGlobalCachePool,
     normalize_tdx_target,
@@ -1501,6 +1502,9 @@ class SBCChartCanvas(QWidget):
         【自适应周期策略测算引擎 (快捷键 R 核心处理入口)】
         自动识别当前画布的周期模式 (1m/2d/3d/5m/30m/60m/day/week/month) 并执行对应策略测算与图上标记
         """
+        if self.df_intraday is not None and self.df_intraday.attrs.get("source") == SBC_TIMELINE_SOURCE:
+            self.strategy_eval_result = None
+            return
         c_clean = "".join(filter(str.isdigit, str(self.code))).zfill(6) if self.code else "688826"
         p_mode = str(self.period_mode).lower()
 
@@ -6369,7 +6373,9 @@ class SBCGlobalDispatcher(QObject):
                     if modes.intersection({"1m", "3d", "5d", "10d"}):
                         try:
                             days = 10 if "1m" in modes or "10d" in modes else (5 if "5d" in modes else 3)
-                            batch[code]["multi"] = fetcher.fetch_multi_horizon_vwap(code, days=days)
+                            batch[code]["multi"] = fetcher.fetch_multi_horizon_vwap(
+                                code, days=days, allow_timeline_fallback=True
+                            )
                         except Exception:
                             batch[code]["multi"] = (pd.DataFrame(), None)
                         frame, _ = batch[code]["multi"]
@@ -9539,7 +9545,7 @@ class SBCIntradayChartDialog(QWidget):
         if mode in ["3d", "5d", "10d"]:
             days = 3 if mode == "3d" else (5 if mode == "5d" else 10)
             df_multi, multi_vwap_snapshot = (preloaded["multi"] if preloaded is not None and "multi" in preloaded
-                                             else fetcher.fetch_multi_horizon_vwap(code))
+                                             else fetcher.fetch_multi_horizon_vwap(code, allow_timeline_fallback=True))
             if not df_multi.empty and days < 10 and "date" in df_multi.columns:
                 available_dates = sorted(df_multi["date"].astype(str).unique())
                 visible_dates = available_dates[-days:]
@@ -9613,7 +9619,7 @@ class SBCIntradayChartDialog(QWidget):
             # 默认为 1日分时 (1m)
             # 1. 优先获取多周期 VWAP 快照
             df_multi, multi_vwap_snapshot = (preloaded["multi"] if preloaded is not None and "multi" in preloaded
-                                             else fetcher.fetch_multi_horizon_vwap(code))
+                                             else fetcher.fetch_multi_horizon_vwap(code, allow_timeline_fallback=True))
 
             # 2. 🚀 [阶段4 口径对齐与数据复用] 若 df_multi 中已经包含今日最新分时分钟 Bar，直接切出复用！
             df_intraday = None
@@ -9622,7 +9628,9 @@ class SBCIntradayChartDialog(QWidget):
                 multi_dates = df_multi["date"].astype(str).unique()
                 if today_str in multi_dates:
                     df_today = df_multi[df_multi["date"].astype(str) == today_str].copy()
-                    if not df_today.empty and len(df_today) >= 2:
+                    if len(df_today) >= 2 or (
+                        len(df_today) == 1 and df_multi.attrs.get("source") == SBC_TIMELINE_SOURCE
+                    ):
                         if "time" in df_today.columns and df_today.index.name != "time":
                             df_today = df_today.set_index("time")
                         df_intraday = df_today
@@ -9669,9 +9677,15 @@ class SBCIntradayChartDialog(QWidget):
             df_target = df_intraday
 
         # 🛡️ 全模式现价与关键价格终极兜底（彻底杜绝标题栏与副标题显示 现价 0.00）
+        is_timeline = df_target is not None and df_target.attrs.get("source") == SBC_TIMELINE_SOURCE
         if df_target is not None and not df_target.empty:
             last_bar = df_target.iloc[-1]
             first_bar = df_target.iloc[0]
+            if is_timeline:
+                day_prices = df_target.loc[df_target["date"] == last_bar["date"], "close"]
+                p = float(day_prices.iloc[-1])
+                if not snap:
+                    op, hi, lo = float(day_prices.iloc[0]), float(day_prices.max()), float(day_prices.min())
             if p <= 0.001:
                 p = float(last_bar.get("close", last_bar.get("price", op)))
             if op <= 0.001:
@@ -9725,6 +9739,8 @@ class SBCIntradayChartDialog(QWidget):
             on_preview(dict(payload, is_preview=True))
         if is_cancelled_func and is_cancelled_func():
             return {"is_cancelled": True}
+        if is_timeline:
+            return payload
 
         # 网络元数据和策略均不阻塞首帧；UI 评分随后只读取此缓存。
         from ats.new_stock_fetcher import NewStockFetcher
@@ -9885,6 +9901,7 @@ class SBCIntradayChartDialog(QWidget):
         t_min = payload.get("t_min", 0.0)
         t_max = payload.get("t_max", 0.0)
         df_target = payload.get("df_target")
+        is_timeline = df_target is not None and df_target.attrs.get("source") == SBC_TIMELINE_SOURCE
         canvas = getattr(self, "canvas", None)
         if canvas is not None:
             canvas.market_phase = payload.get("market_phase", "")
@@ -9944,6 +9961,13 @@ class SBCIntradayChartDialog(QWidget):
         if hasattr(self, 'canvas') and self.canvas:
             self.canvas.auction_samples = payload.get("auction_samples", [])
             self.canvas._amplitude_history_df = payload.get("amplitude_history_df")
+            if is_timeline:
+                self.canvas.strategy_eval_result = None
+            elif df_target is not None and not df_target.empty:
+                previous = getattr(self.canvas, "df_intraday", None)
+                if previous is not None and previous.attrs.get("source") == SBC_TIMELINE_SOURCE:
+                    self.lbl_info.setText("TDX 分钟 K 线已恢复")
+                    self.lbl_info.setToolTip("")
         sigs = [_chart_signal_snapshot(sig) for sig in (payload.get("sigs") or [])]
         multi_vwap_snapshot = payload.get("multi_vwap_snapshot")
         channel_info = payload.get("channel_info")
@@ -9986,9 +10010,9 @@ class SBCIntradayChartDialog(QWidget):
                 if multi_vwap_snapshot and multi_vwap_snapshot.vwap_10d and multi_vwap_snapshot.complete_10d:
                     vwap_linkage += f" | 10日VWAP={multi_vwap_snapshot.vwap_10d:.2f}"
                 self.lbl_title.setToolTip(f"【{self.code} {get_cached_stock_name(self.code)}】[{mode.upper()}多日分时] 今开={op:.2f}元, 现价={cl_last:.2f}元, VWAP={vw:.2f}元, 最高={hi:.2f}元, 最低={lo:.2f}元 | 策略买卖信号数: {len(sigs)} 步{vwap_linkage}")
-                if not (is_preview or is_degraded):
+                if not (is_preview or is_degraded or is_timeline):
                     self._update_unified_realtime_log(df_multi, op, cl_last, vw, hi, lo, to_rate, amt, sigs, mode=mode)
-                if not (is_preview or is_degraded) and not payload.get('market_phase', '').startswith('auction_') and self._should_trigger_auto_eval(df_multi):
+                if not (is_preview or is_degraded or is_timeline) and not payload.get('market_phase', '').startswith('auction_') and self._should_trigger_auto_eval(df_multi):
                     self._on_eval_r_clicked(toggle=False)
             else:
                 self.canvas.set_data(pd.DataFrame(), op, 0.0, hi, lo, t_min, t_max, [], period_mode=mode)
@@ -10054,13 +10078,19 @@ class SBCIntradayChartDialog(QWidget):
                 if multi_vwap_snapshot.vwap_10d and multi_vwap_snapshot.complete_10d:
                     vwap_linkage += f" | 10日VWAP={multi_vwap_snapshot.vwap_10d:.2f}元"
             self.lbl_title.setToolTip(f"【{self.code} {get_cached_stock_name(self.code)}】今开={op:.2f}元, 现价={p:.2f}元, VWAP={vw:.2f}元, 最高={hi:.2f}元, 最低={lo:.2f}元 | 买卖信号数: {len(sigs)} 步{vwap_linkage}")
-            if not (is_preview or is_degraded):
+            if not (is_preview or is_degraded or is_timeline):
                 self._update_unified_realtime_log(df_intraday, op, p, vw, hi, lo, to_rate, amt, sigs, mode="1m")
-            if not (is_preview or is_degraded) and not payload.get('market_phase', '').startswith('auction_') and self._should_trigger_auto_eval(df_intraday):
+            if not (is_preview or is_degraded or is_timeline) and not payload.get('market_phase', '').startswith('auction_') and self._should_trigger_auto_eval(df_intraday):
                 self._on_eval_r_clicked(toggle=False)
 
         phase = payload.get("market_phase", "")
-        if phase.startswith("auction_"):
+        if is_timeline:
+            source_info = "TDX 分时走势 · 均价为估算，等待盘口与分钟 K 线恢复"
+            if df_target.attrs.get("freshness") == "delayed":
+                source_info += f" · 最新分时 {df_target['time_only'].iloc[-1]}"
+            self.lbl_info.setText(source_info)
+            self.lbl_info.setToolTip(source_info)
+        elif phase.startswith("auction_"):
             label = "虚拟撮合价（未成交，不计入VWAP）" if phase == "auction_indicative" else "09:25竞价成交/开盘价"
             if phase == "auction_pending":
                 label = "竞价已结束，等待主站确认成交价"
@@ -10079,14 +10109,15 @@ class SBCIntradayChartDialog(QWidget):
             self.lbl_info.setText(message)
 
         # ⚡ 实时评估并触发 SBC 异动时刻窗口级注意力提醒 (横幅高亮 + 窗口外框脉冲闪烁 + 标题栏动态标识)
-        try:
-            self._evaluate_and_update_sbc_attention(
-                op=op, p=p, vw=vw, hi=hi, lo=lo, sigs=sigs,
-                multi_vwap_snapshot=multi_vwap_snapshot,
-                channel_info=getattr(self.canvas, "channel_info", None) if hasattr(self, "canvas") else None,
-            )
-        except Exception as e_att:
-            logger.debug(f"[SBC] attention evaluate error: {e_att}")
+        if not is_timeline:
+            try:
+                self._evaluate_and_update_sbc_attention(
+                    op=op, p=p, vw=vw, hi=hi, lo=lo, sigs=sigs,
+                    multi_vwap_snapshot=multi_vwap_snapshot,
+                    channel_info=getattr(self.canvas, "channel_info", None) if hasattr(self, "canvas") else None,
+                )
+            except Exception as e_att:
+                logger.debug(f"[SBC] attention evaluate error: {e_att}")
 
         if cache_refresh_pending:
             self._finish_cache_refresh(payload, success=True)

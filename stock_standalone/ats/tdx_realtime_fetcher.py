@@ -24,6 +24,7 @@ import pandas as pd
 import numpy as np
 from typing import Dict, List, Tuple, Optional, Any, Callable
 from pytdx.hq import TdxHq_API
+from pytdx.errors import TdxConnectionError
 
 from logger_utils import LoggerFactory
 from JohnsonUtil import commonTips as cct
@@ -33,8 +34,10 @@ from ats.reentry_tracker import get_reentry_tracker
 import math
 import pickle
 import zlib
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ats.compact_cache import CompactBarRecords, read_cache_payload, write_cache_payload
+
+SBC_TIMELINE_SOURCE = "tdx_minute_timeline"
 
 logger = LoggerFactory.getLogger("TDXRealtimeFetcher")
 
@@ -2632,6 +2635,10 @@ class TDXRealtimeFetcher:
         # 1 分钟分时 K 线缓存
         self._intraday_bars_cache: Dict[str, Tuple[pd.DataFrame, float, str]] = {}
         self._ipo_listing_date_cache: Dict[str, str] = {}
+        self._sbc_timeline_lock = threading.Lock()
+        self._sbc_timeline_api = None
+        self._sbc_timeline_retry_at = 0.0
+        self._sbc_timeline_history = {}
 
         self.add_log("🚀 TDX 高频行情引擎初始化完成，准备测速与连接最优主站 (基准周期: 3.0s)", level="INFO")
 
@@ -4948,16 +4955,136 @@ class TDXRealtimeFetcher:
             logger.debug(f"拉取 {c_clean} 多日分时数据异常: {e}")
             return pd.DataFrame()
 
-    def fetch_multi_horizon_vwap(self, code: str, days: int = 10) -> Tuple[pd.DataFrame, Any]:
+    def _read_sbc_timeline(self, market: int, code: str, session: str):
+        """Read dated timeline data without changing the shared quote connection."""
+        trade_date = int(session.replace("-", ""))
+        if self._sbc_timeline_api is not None:
+            try:
+                return self._sbc_timeline_api.get_history_minute_time_data(market, code, trade_date)
+            except Exception as exc:
+                logger.debug("SBC 分时连接中断: %s", exc)
+                with suppress(TdxConnectionError):
+                    self._sbc_timeline_api.close()
+                self._sbc_timeline_api = None
+
+        if time.monotonic() < self._sbc_timeline_retry_at:
+            return []
+        hosts = ([self.current_host] if self.current_host else []) + FALLBACK_TDX_HOSTS
+        hosts += get_all_tdx_hosts(exclude_cooldown=False)
+        tested = set()
+        received_response = False
+        for _, ip, port in hosts:
+            if (ip, port) in tested:
+                continue
+            if len(tested) >= 3:
+                break
+            tested.add((ip, port))
+            api = TdxHq_API(heartbeat=False, raise_exception=True)
+            try:
+                if api.connect(ip, port, time_out=0.8):
+                    rows = api.get_history_minute_time_data(market, code, trade_date)
+                    received_response = True
+                    if rows:
+                        self._sbc_timeline_api = api
+                        return rows
+            except Exception as exc:
+                logger.debug("SBC 分时接口 %s:%s 请求失败: %s", ip, port, exc)
+            finally:
+                if api is not self._sbc_timeline_api:
+                    with suppress(TdxConnectionError):
+                        api.close()
+        if not received_response:
+            self._sbc_timeline_retry_at = time.monotonic() + 5.0
+        return []
+
+    def _fetch_sbc_timeline(self, code: str, sessions: List[str], now: datetime) -> pd.DataFrame:
+        """Assemble an SBC display frame from the price/volume timeline."""
+        _, market, target = normalize_tdx_target(code)
+        today = now.date().isoformat()
+        with self._sbc_timeline_lock:
+            with self.cache_pool._mutex:
+                generation = self.cache_pool._cache_generations.get(code, 0)
+            cache_key = (today, generation)
+            key, history = self._sbc_timeline_history.get(code, (None, {}))
+            if key != cache_key:
+                history = {}
+                self._sbc_timeline_history[code] = (cache_key, history)
+
+            frames = []
+            for session in reversed(sessions):
+                frame = history.get(session)
+                if frame is None:
+                    rows = self._read_sbc_timeline(market, target, session)
+                    if not rows or (session < today and len(rows) < 240):
+                        if session == sessions[-1]:
+                            return pd.DataFrame()
+                        continue
+                    points = []
+                    for index, row in enumerate(rows[:240]):
+                        price = safe_float(row.get("price"))
+                        if price <= 0:
+                            continue
+                        minute = 9 * 60 + 31 + index if index < 120 else 13 * 60 + 1 + index - 120
+                        volume = max(0., safe_float(row.get("vol"))) * 100.
+                        points.append((session, f"{minute // 60:02d}:{minute % 60:02d}",
+                                       price, volume, price * volume))
+                    frame = pd.DataFrame(points, columns=["date", "time_only", "close", "bar_vol", "bar_amt"])
+                    if session < today and len(frame) == 240:
+                        history[session] = frame
+                frames.append(frame)
+            with self.cache_pool._mutex:
+                if generation != self.cache_pool._cache_generations.get(code, 0):
+                    return pd.DataFrame()
+
+        if not frames:
+            return pd.DataFrame()
+        frame = filter_available_intraday_bars(pd.concat(frames[::-1], ignore_index=True), cutoff=now)
+        if frame.empty or frame["date"].iloc[-1] != sessions[-1]:
+            return pd.DataFrame()
+        frame["time"] = frame["date"].str[5:] + " " + frame["time_only"]
+        frame.set_index("time", inplace=True)
+        frame.attrs.update(source=SBC_TIMELINE_SOURCE, trade_date=sessions[-1], amount_estimated=True)
+        return frame
+
+    def fetch_multi_horizon_vwap(self, code: str, days: int = 10, *,
+                                 allow_timeline_fallback: bool = False) -> Tuple[pd.DataFrame, Any]:
         """Return a shared multi-day frame and the process-wide 1/5/10-day VWAP snapshot."""
         from ats.vwap_factory import VWAPFactory
 
         clean_code = str(code).zfill(6)
         days = max(1, min(10, int(days)))
         frame = self.fetch_multi_day_intraday_bars(clean_code, days=10)
+        is_index = normalize_tdx_target(clean_code)[0]
+        if allow_timeline_fallback:
+            now = datetime.now()
+            today = now.date()
+            end = today if now.time() >= dtime(9, 31) else today - timedelta(days=1)
+            sessions = self.cache_pool._listing_session_dates(
+                (end - timedelta(days=30)).isoformat(), end.isoformat()
+            )[-10:]
+            if sessions:
+                latest = ("", "")
+                if frame is not None and not frame.empty:
+                    last = frame.iloc[-1]
+                    latest = (str(last.get("date", "")), str(last.get("time_only", "")))
+                expected_minute = ""
+                if sessions[-1] == today.isoformat():
+                    session_close = dtime(11, 30) if now.time() < dtime(13, 1) else dtime(15, 0)
+                    expected_minute = min(
+                        now - timedelta(minutes=1), datetime.combine(today, session_close)
+                    ).strftime("%H:%M")
+                if latest < (sessions[-1], expected_minute):
+                    fallback = self._fetch_sbc_timeline(clean_code, sessions, now)
+                    if not fallback.empty:
+                        fallback_time = str(fallback["time_only"].iloc[-1])
+                        if (sessions[-1], fallback_time) > latest:
+                            fallback.attrs["freshness"] = (
+                                "historical" if not expected_minute else
+                                "delayed" if fallback_time < expected_minute else "current"
+                            )
+                            return slice_intraday_horizon(fallback, days, is_index), None
         if frame is None or frame.empty:
             return pd.DataFrame(), VWAPFactory.get_instance().get_snapshot(clean_code)
-        is_index = normalize_tdx_target(clean_code)[0]
         snapshot = VWAPFactory.get_instance().sync_frame(clean_code, frame, is_index=is_index)
         return slice_intraday_horizon(frame, days, is_index=is_index), snapshot
 

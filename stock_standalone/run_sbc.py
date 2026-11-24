@@ -1250,6 +1250,18 @@ def main():
 
     if not _finish_sbc_packaged_shutdown(app, exit_code):
         exit_code = 1
+    elif os.name == "nt":
+        # The isolated SBC process has saved its state. Avoid native Qt teardown
+        # crashing before the exit watchdog can run, as in the ATS entry point.
+        import logging
+        logging.shutdown()
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                try:
+                    stream.flush()
+                except (OSError, ValueError):
+                    pass
+        os._exit(exit_code)
     sys.exit(exit_code)
 
 
