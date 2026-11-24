@@ -362,6 +362,7 @@ def test_watchlist_toggle_and_diagnosis_use_same_closed_market_snapshot(dialog, 
     monkeypatch.setattr(mod, 'save_config_nodes_async', lambda data, **kwargs: saved.update(data) or True)
     monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: saved)
     monkeypatch.setattr(mod, 'evaluate_watchlist', evaluate_once)
+    dialog.tdx_quotes_enabled.setChecked(False)
     frame = pd.DataFrame([
         dict(code='002281', name='光迅科技', open=78.02, low=76.43, high=83.41, nhigh=83.41, trade=82.60, lastp1d=79.92),
         dict(code='688256', name='寒武纪', open=901.11, low=875.90, high=932.90, nhigh=932.90, trade=914.80, lastp1d=920.00),
@@ -1006,6 +1007,50 @@ def test_fund_index_tab_uses_tdx_with_stock_ipc_and_exports_filtered_results(dia
     assert not dialog.tdx_quotes_enabled.isChecked()
     assert dialog._expression() == stock_expression
     assert dialog._last_result.rows[0]['source'] == 'IPC'
+
+
+def test_fund_index_tab_uses_dated_timeline_when_live_quotes_are_empty(dialog, app, monkeypatch, tmp_path, market):
+    from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now, _, _ = market
+    yesterday = (now.date() - timedelta(days=1)).isoformat()
+    today = now.date().isoformat()
+    monkeypatch.setattr(mod.cct, 'get_last_trade_date', lambda *_: yesterday)
+    monkeypatch.setattr(mod.cct, 'get_all_valid_tdx_dirs', lambda: [])
+    prices = {'1510300': (40.57, 40.23), '1000001': (3562.98, 3538.95), '1880885': (326.84, 320.20)}
+    today_calls = []
+
+    def timeline(code, session):
+        assert session in (today, yesterday)
+        if session == today:
+            today_calls.append(code)
+        price = prices[code][session != today]
+        count = 31 if session == today else 240
+        return [dict(price=price, vol=10)] * count
+
+    fetcher = SimpleNamespace(get_security_quotes_safe=lambda *args, **kwargs: [],
+                              fetch_market_timeline=timeline)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: fetcher)
+    block = tmp_path / 'etf-index.blk'
+    block.write_text('1510300\n1999999\n1880885\n', encoding='utf-8')
+    dialog.instrument_tabs.setCurrentIndex(1)
+    dialog.filter_enabled.setChecked(False)
+    dialog._append_path(str(block), checked=True)
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 3)
+
+    rows = {row['code']: row for row in dialog._model.rows}
+    assert set(today_calls) == set(rows) == set(prices)
+    assert (rows['1510300']['price'], rows['1510300']['lastp1d']) == (4.057, 4.023)
+    assert rows['1000001']['price'] == 3562.98 and rows['1880885']['price'] == 326.84
+    assert all(row['source'] == 'TDX分时参考' and row['freshness'] == '参考'
+               and row['trade_date'] == today and row['ticktime'] == f'{today} 10:00:00'
+               and row['volume'] == 300 and row['open'] is None and row.get('amount') is None
+               for row in rows.values())
+    assert not dialog._last_result.evaluation.matches
+    dialog.filter_enabled.setChecked(True)
+    assert dialog._model.rowCount() == 0 and '3 只待评估' in dialog._status_text
 
 
 def test_fund_index_tab_names_and_dated_reference_when_tdx_returns_no_quotes(dialog, app, monkeypatch, tmp_path, market):
@@ -1729,6 +1774,76 @@ def test_loopback_ipc_full_and_incremental_feed_watchlist(dialog, app, monkeypat
     finally:
         bridge.stop_listener()
         listener.join(timeout=2)
+
+
+def test_watchlist_pending_diagnosis_recovers_with_fresh_ipc(dialog, app, monkeypatch, tmp_path):
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 8, 55)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    dialog.tdx_quotes_enabled.setChecked(False)
+    dialog.filter_enabled.setChecked(True)
+    expression = '(open == low or lasto1d == lastl1d) and close > lastp1d'
+    dialog.strategy.setCurrentText(expression)
+    dialog.edit_timer.stop()
+    assert dialog._apply_strategy_text()
+
+    def publish(tick, *, price, last_low=99.9, notify=True):
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='300394', name='天孚通信', open=133.3, low=127.0, high=136.0,
+            trade=price, lastp1d=116.3, lasto1d=99.9, lastl1d=last_low,
+            dt='2026-11-24', ticktime=tick.isoformat(sep=' '),
+        )]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        if notify:
+            dialog.on_ipc_frame_updated()
+
+    path = tmp_path / 'watch.blk'
+    path.write_text('0300394\n', encoding='utf-8')
+    publish(datetime(2026, 11, 24, 10, 5, 42), price=130.24, notify=False)
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result is not None)
+    assert dialog.table.model().rowCount() == 0
+    assert '1 只待评估' in dialog._status_text and '策略命中 0 只' not in dialog._status_text
+
+    def diagnosis_text():
+        previous = getattr(dialog, '_diagnostic_dialog', None)
+        dialog._diagnose_stock('300394')
+        _wait_for_watchlist(app, lambda: getattr(dialog, '_diagnostic_dialog', None) not in (None, previous))
+        return dialog._diagnostic_dialog.summary_text.toPlainText()
+
+    pending = diagnosis_text()
+    assert '策略判定 待评估' in pending and '等待有效实时行情' in pending
+    assert '❌ 否' not in pending
+
+    publish(datetime(2026, 11, 24, 10, 8, 51), price=128.76)
+    _wait_for_watchlist(app, lambda: dialog.table.model().rowCount() == 1)
+    assert dialog._last_result.evaluation.matches == {'300394'}
+    passed = diagnosis_text()
+    assert '策略判定 符合' in passed and '是否通过: ✅ 是' in passed
+    assert [item['ok'] for item in dialog._diagnostic_dialog.report_data[0]['sub_conditions']] == [
+        False, True, True,
+    ]
+
+    now += timedelta(minutes=3)
+    dialog._check_market()
+    assert dialog.table.model().rowCount() == 0
+    expired = diagnosis_text()
+    assert '策略判定 待评估' in expired and '实时报价已过期' in expired and '❌ 否' not in expired
+
+    tick = now - timedelta(seconds=1)
+    publish(tick, price=128.76, last_low=99.8)
+    _wait_for_watchlist(app, lambda: dialog._last_result.rows[0].get('ticktime') == tick.isoformat(sep=' '))
+    assert dialog.table.model().rowCount() == 0
+    failed = diagnosis_text()
+    assert '策略判定 不符合' in failed and '是否通过: ❌ 否' in failed
 
 
 def test_late_result_cannot_bypass_new_day_or_premarket(dialog, app, monkeypatch):

@@ -2635,9 +2635,9 @@ class TDXRealtimeFetcher:
         # 1 分钟分时 K 线缓存
         self._intraday_bars_cache: Dict[str, Tuple[pd.DataFrame, float, str]] = {}
         self._ipo_listing_date_cache: Dict[str, str] = {}
-        self._sbc_timeline_lock = threading.Lock()
-        self._sbc_timeline_api = None
-        self._sbc_timeline_retry_at = 0.0
+        self._minute_timeline_lock = threading.Lock()
+        self._minute_timeline_api = None
+        self._minute_timeline_retry_at = 0.0
         self._sbc_timeline_history = {}
 
         self.add_log("🚀 TDX 高频行情引擎初始化完成，准备测速与连接最优主站 (基准周期: 3.0s)", level="INFO")
@@ -4955,19 +4955,26 @@ class TDXRealtimeFetcher:
             logger.debug(f"拉取 {c_clean} 多日分时数据异常: {e}")
             return pd.DataFrame()
 
-    def _read_sbc_timeline(self, market: int, code: str, session: str):
+    def fetch_market_timeline(self, market_code: str, session: str):
+        """Read a dated timeline for a seven-digit TDX market code."""
+        if len(market_code) != 7 or not market_code.isascii() or not market_code.isdigit() or market_code[0] not in '012':
+            return []
+        with self._minute_timeline_lock:
+            return self._read_minute_timeline(int(market_code[0]), market_code[1:], session)
+
+    def _read_minute_timeline(self, market: int, code: str, session: str):
         """Read dated timeline data without changing the shared quote connection."""
         trade_date = int(session.replace("-", ""))
-        if self._sbc_timeline_api is not None:
+        if self._minute_timeline_api is not None:
             try:
-                return self._sbc_timeline_api.get_history_minute_time_data(market, code, trade_date)
+                return self._minute_timeline_api.get_history_minute_time_data(market, code, trade_date)
             except Exception as exc:
-                logger.debug("SBC 分时连接中断: %s", exc)
+                logger.debug("TDX 分时连接中断: %s", exc)
                 with suppress(TdxConnectionError):
-                    self._sbc_timeline_api.close()
-                self._sbc_timeline_api = None
+                    self._minute_timeline_api.close()
+                self._minute_timeline_api = None
 
-        if time.monotonic() < self._sbc_timeline_retry_at:
+        if time.monotonic() < self._minute_timeline_retry_at:
             return []
         hosts = ([self.current_host] if self.current_host else []) + FALLBACK_TDX_HOSTS
         hosts += get_all_tdx_hosts(exclude_cooldown=False)
@@ -4985,23 +4992,23 @@ class TDXRealtimeFetcher:
                     rows = api.get_history_minute_time_data(market, code, trade_date)
                     received_response = True
                     if rows:
-                        self._sbc_timeline_api = api
+                        self._minute_timeline_api = api
                         return rows
             except Exception as exc:
-                logger.debug("SBC 分时接口 %s:%s 请求失败: %s", ip, port, exc)
+                logger.debug("TDX 分时接口 %s:%s 请求失败: %s", ip, port, exc)
             finally:
-                if api is not self._sbc_timeline_api:
+                if api is not self._minute_timeline_api:
                     with suppress(TdxConnectionError):
                         api.close()
         if not received_response:
-            self._sbc_timeline_retry_at = time.monotonic() + 5.0
+            self._minute_timeline_retry_at = time.monotonic() + 5.0
         return []
 
     def _fetch_sbc_timeline(self, code: str, sessions: List[str], now: datetime) -> pd.DataFrame:
         """Assemble an SBC display frame from the price/volume timeline."""
         _, market, target = normalize_tdx_target(code)
         today = now.date().isoformat()
-        with self._sbc_timeline_lock:
+        with self._minute_timeline_lock:
             with self.cache_pool._mutex:
                 generation = self.cache_pool._cache_generations.get(code, 0)
             cache_key = (today, generation)
@@ -5014,7 +5021,7 @@ class TDXRealtimeFetcher:
             for session in reversed(sessions):
                 frame = history.get(session)
                 if frame is None:
-                    rows = self._read_sbc_timeline(market, target, session)
+                    rows = self._read_minute_timeline(market, target, session)
                     if not rows or (session < today and len(rows) < 240):
                         if session == sessions[-1]:
                             return pd.DataFrame()

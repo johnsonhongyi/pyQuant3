@@ -6,7 +6,7 @@ import math
 import re
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from functools import lru_cache
 from numbers import Real
 from pathlib import Path
@@ -20,6 +20,7 @@ from query_engine_util import PandasQueryEngine
 logger = logging.getLogger(__name__)
 DEFAULT_EXPRESSION = 'open == low and nhigh > lastp1d'
 FUND_INDEX_EXPRESSION = 'open == low and high > lastp1d'
+FUND_INDEX_TIMELINE_SOURCE = 'TDX分时参考'
 VELOCITY_MODES = {'day_open': '开盘', '15m': '15分', '30m': '30分', '60m': '60分', '60s': '60秒', '': '关闭'}
 _TDX_MARKETS = {'0': 'sz', '1': 'sh', '2': 'bj'}
 _TDX_DAY_ROW = Struct('<5IfII')
@@ -167,6 +168,59 @@ def fill_fund_index_daily(rows, roots, target_day, *, after_close=False):
     return result
 
 
+def fill_fund_index_timelines(rows, roots, now, previous_day, fetch_timeline, *, cancelled):
+    """Use dated TDX minute prices for display while full quotes are unavailable."""
+    from ats.tdx_realtime_fetcher import is_fund_or_etf
+    from system_linkage_quotes import quote_row_time
+
+    today = now.date().isoformat()
+    minute = now.hour * 60 + now.minute
+    completed = min(120, max(0, minute - 570)) + min(120, max(0, minute - 780))
+    result = []
+    for row in rows:
+        if cancelled():
+            return rows
+        code = row['code']
+        day, prior_tick = quote_row_time(row)
+        previous = _positive(row, 'lastp1d') if day == today else None
+        daily = None
+        if previous is None and previous_day:
+            daily = fill_fund_index_daily([dict(code=code)], roots, previous_day)[0]
+            previous = _positive(daily, 'price')
+        samples = (fetch_timeline(code, today) or [])[:completed] if completed else []
+        prices = [(i, price) for i, sample in enumerate(samples) if (price := _positive(sample, 'price'))]
+        if not prices:
+            result.append({**row, **daily} if daily and 'price' in daily and 'price' not in row else row)
+            continue
+
+        index, price = prices[-1]
+        start = datetime.combine(now.date(), time(9, 31) if index < 120 else time(13, 1))
+        tick = start + timedelta(minutes=index if index < 120 else index - 120)
+        if day == today and prior_tick is not None and prior_tick >= tick:
+            result.append(row)
+            continue
+
+        # PyTDX decodes all historical minute prices with two decimal places.
+        # Exchange-traded funds use a three-decimal price on this endpoint.
+        price_scale = 10 if is_fund_or_etf(code[1:]) else 1
+        price /= price_scale
+        if previous is None and previous_day:
+            previous_samples = fetch_timeline(code, previous_day) or []
+            if len(previous_samples) == 240:
+                raw_close = _positive(previous_samples[-1], 'price')
+                if raw_close is not None:
+                    previous = raw_close / price_scale
+        volume = [sample.get('vol') for sample in samples[:index + 1]]
+        total_volume = sum(volume) if all(isinstance(v, Real) and math.isfinite(v) and v >= 0 for v in volume) else None
+        reference = {key: value for key, value in row.items()
+                     if key not in ('open', 'low', 'high', 'amount', 'ticktime')}
+        reference.update(_display_quote((None, None, None, previous, price), precision=3))
+        reference.update(source=FUND_INDEX_TIMELINE_SOURCE, freshness='参考', trade_date=today,
+                         ticktime=tick.isoformat(sep=' '), vol=total_volume, volume=total_volume)
+        result.append(reference)
+    return result
+
+
 def _positive(row, *keys):
     for key in keys:
         try:
@@ -294,6 +348,8 @@ def reference_is_current(row, target_day, *, after_close=False):
         return False
     if not after_close or row.get('source') == '本地日线' or row.get('freshness') == '实时':
         return True
+    if row.get('source') == FUND_INDEX_TIMELINE_SOURCE:
+        return False
     from system_linkage_quotes import quote_row_time
 
     _, tick = quote_row_time(row)

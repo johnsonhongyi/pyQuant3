@@ -19,10 +19,11 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QTableView, QToolButton, QVBoxLayout, QWidget)
 
 from JohnsonUtil import commonTips as cct
-from ats.tdx_watchlist_monitor import (DEFAULT_EXPRESSION, FUND_INDEX_EXPRESSION, VELOCITY_MODES,
+from ats.tdx_watchlist_monitor import (DEFAULT_EXPRESSION, FUND_INDEX_EXPRESSION, FUND_INDEX_TIMELINE_SOURCE, VELOCITY_MODES,
                                        StrategyEvaluation, WatchlistAnalytics,
                                        diagnose_watchlist_row, evaluate_watchlist,
-                                       fill_fund_index_daily, fill_reference_daily, fund_index_names, fund_index_tdx_roots,
+                                       fill_fund_index_daily, fill_fund_index_timelines, fill_reference_daily,
+                                       fund_index_names, fund_index_tdx_roots,
                                        live_watchlist, merge_reference_quotes, read_watchlist,
                                        quote_session, reference_is_current, reference_watchlist, watchlist_quote_is_fresh)
 from ats.ui.styles import (COLOR_DOWN, COLOR_STABLE, COLOR_UP, DARK_THEME_QSS,
@@ -32,7 +33,7 @@ from ats.ui.styles import (COLOR_DOWN, COLOR_STABLE, COLOR_UP, DARK_THEME_QSS,
 from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
 from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
 from tk_gui_modules.window_mixin import WindowMixin
-from system_linkage_quotes import LINKAGE_QUOTE_MAX_AGE_SECONDS
+from system_linkage_quotes import LINKAGE_QUOTE_MAX_AGE_SECONDS, normalize_trade_date
 
 
 logger = logging.getLogger(__name__)
@@ -288,7 +289,7 @@ class _WatchlistTable(QTableView):
 
 
 class _WatchlistDiagnosticDialog(QDialog):
-    def __init__(self, parent, row, header, reports):
+    def __init__(self, parent, row, header, reports, *, pending=False):
         super().__init__(parent)
         from stock_logic_utils import format_check_result
 
@@ -299,7 +300,8 @@ class _WatchlistDiagnosticDialog(QDialog):
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
         layout.addWidget(tabs, 1)
-        self.summary_text = QPlainTextEdit(header + '\n\n' + format_check_result(reports))
+        summary = header if pending else header + '\n\n' + format_check_result(reports)
+        self.summary_text = QPlainTextEdit(summary)
         self.summary_text.setReadOnly(True)
         tabs.addTab(self.summary_text, '诊断结果')
 
@@ -1392,8 +1394,6 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 target_day = day_text
                 after_close = use_tdx and not active and now.hour >= 15
                 if use_tdx and not active and (now.hour * 60 + now.minute < 570 or not cct.get_day_istrade_date(day)):
-                    from system_linkage_quotes import normalize_trade_date
-
                     target_day = normalize_trade_date(cct.get_last_trade_date(day_text))
                     after_close = False
 
@@ -1427,6 +1427,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     known = {row['code']: dict(row, source='TDX参考', freshness='参考')
                              for row in previous.rows if row.get('source') in ('TDX', 'TDX参考')
                              and row.get('trade_date') not in (None, '', '未知')}
+                    known.update((row['code'], row) for row in previous.rows
+                                 if row.get('source') == FUND_INDEX_TIMELINE_SOURCE)
                     if not active:
                         known.update((row['code'], row) for row in previous.rows if row.get('source') == '本地日线')
                     references = [known.get(row['code'], row) for row in references]
@@ -1513,7 +1515,15 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 if quotes and references:
                     references = merge_reference_quotes(references.copy(), quotes, now)
                 if nonstocks:
-                    if not active and references:
+                    if active and references:
+                        fetch_timeline = getattr(fetcher, 'fetch_market_timeline', None)
+                        if fetch_timeline is not None:
+                            previous_day = normalize_trade_date(cct.get_last_trade_date(day_text))
+                            references = fill_fund_index_timelines(
+                                references, roots, current, previous_day, fetch_timeline,
+                                cancelled=lambda: generation != self._generation,
+                            )
+                    elif references:
                         references = fill_fund_index_daily(references, roots, target_day, after_close=after_close)
                     if codes and generation == self._generation:
                         instrument_names.update((quote['code'], quote['name']) for quote in quotes
@@ -1633,9 +1643,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if not self.filter_enabled.isChecked():
             status += ' · 过滤关闭'
         if current:
-            status += f' · 策略命中 {len(result.evaluation.matches)} 只'
-            if result.evaluation.issues:
-                status += f' · {len(result.evaluation.issues)} 只待策略数据'
+            pending = len(result.evaluation.issues)
+            if pending and pending == result.total:
+                status += f' · {pending} 只待评估'
+            else:
+                status += f' · 策略命中 {len(result.evaluation.matches)} 只'
+                if pending:
+                    status += f' · {pending} 只待策略数据'
         else:
             status += ' · 策略更新中'
         if result.missing:
@@ -1758,7 +1772,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             header += f'\nIPC 指标时间 {row["indicator_time"]}'
         if issue:
             header += '\n' + issue
-        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports)
+        self._diagnostic_dialog = _WatchlistDiagnosticDialog(self, row, header, reports, pending=bool(issue))
         self._diagnostic_dialog.show()
         self._diagnostic_dialog.raise_()
         self._diagnostic_dialog.activateWindow()
