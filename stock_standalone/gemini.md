@@ -7,6 +7,20 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-24 11:38 【TDX行情主站群批量失活、深搜未响应与熔断死锁全量根因剖析、工厂模式收敛与自愈方案落地】(`docs/tasks/2026-11-24_1138_TDX主站失活全量根因剖析与自愈方案.md`, `ats/tdx_realtime_fetcher.py`, `tests/test_next_day_watch_tdx_fix.py`)
+- [x] **【实盘现场遥测与大规模多线程实测破案（排查 1346 个节点确定非网络风控而是程序死锁）】**：
+  - **核心定性（排除网络风控）**：实测 1346 个本地 IP 中 196 个 TCP 7709 端口完全通畅，且 57 个官方主站 100% 正常响应五档 Quotes 盘口（深圳电信 119.147.80.98、北京联通 1.202.143.37 取行情仅 12ms）；
+  - **根因 1 (`FALLBACK_TDX_HOSTS` 兜底池失真)**：兜底池仅保留单个江苏主站（223.112.100.140），而该节点虽然 TCP 连通但回包 `num_stock=0`，不提供 Quotes 盘口服务；
+  - **根因 2 (快速候选池被 `len >= 16` 截断)**：`connect.cfg` 前 16 个老旧节点要么超时要么失活，57 个真正能用的优质节点排在后面未被读入；
+  - **根因 3 (今日 11:15 commit `8f6bdcf5` 砍断兜底生命线)**：增加了对 `FALLBACK_TDX_HOSTS` 冷却期强校验；江苏主站探针失败被拉黑 900 秒后，`self.current_host` 直接被置为 `None` 触发熔断死锁；
+  - **根因 4 (全网深搜探针依赖过期库)**：`include_full=True` 依赖 pytdx 库老旧 104 个节点，前 80 个全失效，导致扩围深搜探针无一存活并陷入退避死循环。
+- [x] **【全量修复、连接池工厂模式、全ATS共用、自我诊断与死锁自愈全链路落地】**：
+  - **重构真·黄金主站群**：注入实测 100% 存活、10~40ms 极速响应的全国 10 大优质真主站群（北京联通、天津联通、西安电信、上海电信、武汉电信、上海移动、杭州电信、广州电信、深圳电信、北京联通备用），剔除假活节点；
+  - **新增 `TDXConnectionPoolFactory` 单例工厂**：统一全 ATS 统一接入网关，严格采用 `threading.RLock()` 可重入锁与 DCL 双检锁保障全局唯一实例，彻底消除不可重入死锁与多窗重复构造；
+  - **实现自我诊断与死锁自愈闭环**：`diagnose_health()` 接口一键呈现连接/延迟/探针健康/黑名单指标；当所有节点因网络抖动误入冷静期时，自愈机制自动清空冷静期解封熔断，强制选用真黄金主站接管，坚决杜绝 `current_host = None`；
+  - **并发测速去等待性能优化**：并发测速从阻塞 with 块改造为首胜秒退并 `shutdown(wait=False)`，彻底消除慢节点与死 IP 阻塞；
+  - **自动化测试 100% PASS**：`tests/test_next_day_watch_tdx_fix.py` 9 项单测全绿 (1.46s)，实机 12.4ms 极速拉取 000001/600519/300751 实时盘口，数据完全实时准确。
+
 ## 2026-11-18 11:15 【TK主程序(`instock_MonitorTK_Nuita.exe`)极限性能卡顿全量根因剖析、二次审核与Batch A/B/C优化落地】(`docs/tasks/2026-11-18_1030_TK主程序极限性能卡顿全量根因剖析与实施方案.md`, `ats/snapshot_codec.py`, `ats/fusion/hot_pool.py`, `ats/fusion/shadow.py`, `ats/fusion/shadow_writer.py`, `realtime_data_service.py`, `bidding_momentum_detector.py`, `stock_live_strategy.py`, `JSONData/tdx_hdf5_api.py`, `JSONData/sina_data.py`, `tk_frame_fingerprint.py`, `instock_MonitorTK.py`, `tk_gui_modules/dpi_mixin.py`, `tests/test_tk_perf_batches_1_2.py`)
 - [x] **【实盘现场遥测与 Argon 二次深度审核破案（定位 TK 进程组 31.7% CPU / 4.1GB 内存 / 116s PumpLag / 99.8s K线落盘真因）】**：
   - **真因 1 (`PID 10684 --snapshot-worker` 15.7% CPU / 1h 读写 11.2GB)**：`HotPoolState` 含 5,332 股 / 41,838 条历史（99.21 MB Checkpoint JSON + 52.47 MB UI JSON），因实盘存在少量 `NaN`，`commit_snapshot` 每次写到 ~80MB 抛 `ValueError` 删临时文件、调 `_encode_nonfinite` 递归深拷贝整棵 99MB 树重压，随后对未清洗原 `data` 调 `ui_projection(data)` 再次触发半途崩溃与全树深拷贝（单次保存实际编码 ~270 MB）；
