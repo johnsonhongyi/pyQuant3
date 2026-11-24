@@ -71,13 +71,11 @@ def get_live_time_slice_name() -> str:
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
     """健壮的浮点数安全转换函数，杜绝 '-', '--', 'None', NaN, Inf 抛出异常"""
-    if val is None or val == "" or val == "-" or val == "--" or val == "null" or val == "None":
+    if val is None:
         return default
     try:
         f = float(val)
-        if math.isnan(f) or math.isinf(f):
-            return default
-        return f
+        return f if math.isfinite(f) else default
     except (TypeError, ValueError):
         return default
 
@@ -877,6 +875,17 @@ class LimitUpEngine:
                 if cons_h > multiday_zt_map[c_h]["max_consecutive"]:
                     multiday_zt_map[c_h]["max_consecutive"] = cons_h
 
+        # 每次扫描使用同一份人气快照，避免逐股读取缓存文件。
+        em_pop = ths_pop = None
+        if records:
+            try:
+                from popularity_resonance_service import LadderResonanceBridge
+                pop_cache = LadderResonanceBridge.get_instance().get_cached_popularity_data()
+                em_pop = pop_cache.get("em", {})
+                ths_pop = pop_cache.get("ths", {})
+            except Exception:
+                pass
+
         # 3. 结合真实封板状态、多日历史归档、ch_bc2波谷周期与两日情绪推算标志性梯队与严格分层评分
         for r in records:
             code_str = str(r.get("code", "")).strip().zfill(6)
@@ -1305,12 +1314,8 @@ class LimitUpEngine:
                     desc_tag = f"📋 蓄势观察({momentum_score:.0f}分)"
             # ── 💡 注入全网人气热搜与大盘逆势共振感知 ──
             try:
-                from popularity_resonance_service import LadderResonanceBridge, DynamicFeatureEngine
-                pop_cache = LadderResonanceBridge.get_instance().get_cached_popularity_data()
-                em_pop = pop_cache.get("em", {})
-                ths_pop = pop_cache.get("ths", {})
-                em_rk = em_pop.get(code_str)
-                ths_rk = ths_pop.get(code_str)
+                em_rk = em_pop.get(code_str) if em_pop is not None else None
+                ths_rk = ths_pop.get(code_str) if ths_pop is not None else None
 
                 if em_rk and ths_rk and em_rk <= 20 and ths_rk <= 20:
                     r["resonance"] = f"💎 全网共振(东#{em_rk}|花#{ths_rk})"
@@ -1320,7 +1325,7 @@ class LimitUpEngine:
                     r["resonance"] = f"🔥 同花顺热搜#{ths_rk}"
                 
                 # 逆势破局感知
-                if sh_pct <= -0.2 and pct >= 3.0:
+                if em_pop is not None and ths_pop is not None and sh_pct <= -0.2 and pct >= 3.0:
                     r["pioneer_tag"] = "💎 逆势冰点破局龙"
                     if "破局" not in desc_tag:
                         desc_tag = f"{desc_tag}|💎逆势破局"

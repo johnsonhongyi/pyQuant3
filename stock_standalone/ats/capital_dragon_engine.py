@@ -23,6 +23,8 @@ import time
 import math
 import logging
 import threading
+import weakref
+from functools import lru_cache
 from typing import Dict, List, Tuple, Optional, Any, Set
 import pandas as pd
 import numpy as np
@@ -67,6 +69,8 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 def _clean_code(c: Any) -> str:
     s = str(c).strip()
+    if len(s) == 6 and s.isdigit():
+        return s
     digits = "".join(ch for ch in s if ch.isdigit())
     return digits.zfill(6) if digits else s
 
@@ -289,6 +293,9 @@ class CapitalDragonEngine:
         self._bg_updater_lock = threading.Lock()
         self._bg_updater_thread = None
         self._bg_updater_stop = threading.Event()
+        self._bg_updater_wake = threading.Event()
+        self._pending_summary_frame: Optional[pd.DataFrame] = None
+        self._requested_summary_frame = None
         self._market_summary_callbacks = []
 
     def get_cached_report(self, max_age: float = 5.0, df_check: Optional[pd.DataFrame] = None, fallback_stale: bool = False) -> Optional[Dict[str, Any]]:
@@ -567,7 +574,9 @@ class CapitalDragonEngine:
         if cat_col and ind_col:
             cat_s = df[cat_col].astype(str).values
             ind_s = df[ind_col].astype(str).values
-            comb_list = [combine_industry_and_category(cat_s[i], ind_s[i]) for i in range(len(df))]
+            combine_sectors = lru_cache(maxsize=None)(combine_industry_and_category)
+            comb_list = [combine_sectors(category, industry) for category, industry in zip(cat_s, ind_s)]
+            combine_sectors.cache_clear()
             sectors = pd.Series(comb_list, index=df.index)
         elif cat_col:
             sectors = df[cat_col].astype(str).str.strip()
@@ -650,14 +659,29 @@ class CapitalDragonEngine:
                 else:
                     logger.debug(f"[CapitalDragonEngine] TDX API did not return quote for index: {c_clean} ({raw_c})")
         
-        # 预先向量化计算个股加速结构
+        # 确认指数回填完成后，再按原始行序读取各列。
+        codes = codes_series.to_numpy()
+        price_values = prices.to_numpy()
+        pct_values = pcts.to_numpy()
+        amount_values = amts_yi.to_numpy()
+        sector_values = sectors.to_numpy()
+        vol_ratios = vol_ratio_s.to_numpy()
+        valid_rows = np.flatnonzero(valid_all_mask.to_numpy())
+        stock_rows = np.flatnonzero(valid_stock_mask.to_numpy())
+        open_values = open_s.to_numpy()
+        low_values = low_s.to_numpy()
+        last_close_values = last_c_s.to_numpy()
+        yesterday_high_values = yesterday_h_s.to_numpy()
+        meaningful_sectors = lru_cache(maxsize=None)(extract_meaningful_sectors)
+
+        # 预先计算个股加速结构
         accel_cache = {}
-        for idx in df[valid_all_mask].index:
-            code_str = codes_series.loc[idx]
-            op = float(open_s.loc[idx])
-            lp = float(low_s.loc[idx])
-            lc = float(last_c_s.loc[idx])
-            yh = float(yesterday_h_s.loc[idx])
+        for row in valid_rows:
+            code_str = codes[row]
+            op = float(open_values[row])
+            lp = float(low_values[row])
+            lc = float(last_close_values[row])
+            yh = float(yesterday_high_values[row])
 
             # 1. 开盘即最低 / 极小下影加速 (Open is Low / 光脚加速)
             low_diff_pct = round((op - lp) / op * 100.0, 3) if op > 0 else 999.0
@@ -691,14 +715,14 @@ class CapitalDragonEngine:
                 "accel_tag": accel_t
             }
 
-        for idx in df[valid_stock_mask].index:
-            code_str = codes_series.loc[idx]
-            sec = sectors.loc[idx]
+        for row in stock_rows:
+            code_str = codes[row]
+            sec = sector_values[row]
             if not sec or sec in ('--', 'nan', '未知', '其它', '其他', '0', '0.0', 'None'):
                 continue
-            amt = float(amts_yi.loc[idx])
-            p_val = float(pcts.loc[idx])
-            vr_val = float(vol_ratio_s.loc[idx]) if idx in vol_ratio_s.index else 1.0
+            amt = float(amount_values[row])
+            p_val = float(pct_values[row])
+            vr_val = float(vol_ratios[row])
             
             ac_info = accel_cache.get(code_str, {})
             has_dual = ac_info.get("is_dual", False)
@@ -706,7 +730,7 @@ class CapitalDragonEngine:
             has_ol = ac_info.get("is_open_low", False)
 
             # 提取有效高价值实体板块 (彻底过滤国企改革、ST板块、深股通、回购增持等泛概念)
-            valid_sub_secs = extract_meaningful_sectors(sec)
+            valid_sub_secs = meaningful_sectors(sec)
             for s_name in valid_sub_secs[:2]: # 仅取最核心的前2个有效实体题材
                 if len(s_name) < 2:
                     continue
@@ -758,8 +782,8 @@ class CapitalDragonEngine:
                 # 记录板块领涨先锋
                 if p_val > st["leader_pct"]:
                     st["leader_pct"] = p_val
-                    st["leader_code"] = codes_series.loc[idx]
-                    st["leader_name"] = str(df.loc[idx, 'name']) if 'name' in df.columns else ""
+                    st["leader_code"] = code_str
+                    st["leader_name"] = names_list[row]
                     st["leader_amt_yi"] = amt
                     st["leader_vr"] = vr_val
 
@@ -863,43 +887,50 @@ class CapitalDragonEngine:
         top_amt_s = amts_yi[valid_all_mask].sort_values(ascending=False)
         top_35_amt_codes = set(str(c).strip().zfill(6) for c in codes_series.loc[top_amt_s.index[:35]].values.ravel())
         extra_cols = get_dragon_extra_cols()
+        extra_values = {
+            ec: next((df[k].array for k in (ec, ec.lower(), ec.upper()) if k in df.columns), None)
+            for ec in extra_cols
+        }
+        has_name = 'name' in df.columns
+        industries = df['industry'].astype(str).to_numpy() if 'industry' in df.columns else None
+        turnover_values = turnover_s.to_numpy()
+        dff_values = dff_s.to_numpy()
+        dff2_values = dff2_s.to_numpy()
+        dff3_values = dff3_s.to_numpy()
+        support_values = ch_supp_s.to_numpy()
+        ma20_values = ma20_s.to_numpy()
+        top_sector_names = [ts["name"] for ts in top_sectors[:5]]
 
-        for idx in df[valid_all_mask].index:
-            code_str = codes_series.loc[idx]
-            name_str = str(df.loc[idx, 'name']) if 'name' in df.columns else code_str
-            price_val = float(prices.loc[idx])
-            pct_val = float(pcts.loc[idx])
-            amt_yi = float(amts_yi.loc[idx])
-            turnover_val = float(turnover_s.loc[idx])
-            sec_str = str(sectors.loc[idx])
-            
-            dff = float(dff_s.loc[idx])
-            dff2 = float(dff2_s.loc[idx])
-            dff3 = float(dff3_s.loc[idx])
-            ch_supp = float(ch_supp_s.loc[idx])
-            ma20_val = float(ma20_s.loc[idx])
-
-            # 是否属于 Top 核心主线板块 (严格基于纯化后的有效实体概念与 Top 5 核心主线匹配)
-            valid_secs_for_stock = extract_meaningful_sectors(sec_str)
-            matched_main_sec = ""
-            for ts in top_sectors[:5]:
-                t_name = ts["name"]
+        @lru_cache(maxsize=None)
+        def resolve_sector(sec_str, industry, is_idx):
+            valid_secs_for_stock = meaningful_sectors(sec_str)
+            for t_name in top_sector_names:
                 if any(t_name == vs or t_name in vs or vs in t_name for vs in valid_secs_for_stock):
-                    matched_main_sec = t_name
-                    break
-
-            # 智能提取高价值明确板块 (彻底告别 ST板块、国企改革、回购增持等无明确信息标签)
-            ind_str = str(df.loc[idx, 'industry']) if 'industry' in df.columns else ""
-            is_idx = is_major_index(code_str, name_str) or is_index_or_fund(code_str, name_str)
-            final_sec = get_most_valuable_sector(
+                    return t_name, t_name
+            return "", get_most_valuable_sector(
                 sec_str=sec_str,
-                top_sectors=[ts["name"] for ts in top_sectors[:5]],
-                industry=ind_str,
+                top_sectors=top_sector_names,
+                industry=industry,
                 is_index=is_idx,
                 default="综合指数/ETF" if is_idx else "主流活跃"
             )
-            if matched_main_sec:
-                final_sec = matched_main_sec
+
+        for row in valid_rows:
+            code_str = codes[row]
+            name_str = names_list[row] if has_name else code_str
+            price_val = float(price_values[row])
+            pct_val = float(pct_values[row])
+            amt_yi = float(amount_values[row])
+            turnover_val = float(turnover_values[row])
+            dff = float(dff_values[row])
+            dff2 = float(dff2_values[row])
+            dff3 = float(dff3_values[row])
+            ch_supp = float(support_values[row])
+            ma20_val = float(ma20_values[row])
+            is_idx = is_major_index(code_str, name_str) or is_idx_mask[row]
+            matched_main_sec, final_sec = resolve_sector(
+                str(sector_values[row]), industries[row] if industries is not None else "", is_idx
+            )
 
             # 提取连板信息
             ladder_info = ladder_dict.get(code_str, {})
@@ -1038,7 +1069,7 @@ class CapitalDragonEngine:
 
             if dragon_role:
                 dragon_codes_set.add(code_str)
-                vr_val = float(vol_ratio_s.loc[idx]) if idx in vol_ratio_s.index else 1.0
+                vr_val = float(vol_ratios[row])
 
                 # 结合超短特异赛马与市场温度周期去弱留强状态增强
                 if horse_item:
@@ -1079,12 +1110,8 @@ class CapitalDragonEngine:
 
                 # 提取动态自定义列 (ats_col)
                 extra_dict = {}
-                for ec in extra_cols:
-                    val_raw = None
-                    for k in (ec, ec.lower(), ec.upper()):
-                        if k in df.columns:
-                            val_raw = df.loc[idx, k]
-                            break
+                for ec, values in extra_values.items():
+                    val_raw = values[row] if values is not None else None
                     # 若 df 中无该列，尝试回退使用引擎内部已推导的特征 (如 dff, dff2, dff3)
                     if val_raw is None:
                         ec_l = ec.lower()
@@ -1259,6 +1286,22 @@ class CapitalDragonEngine:
                     return dict(r)
         return None
 
+    def peek_market_summary(self) -> Dict[str, Any]:
+        """读取已经发布的摘要，不执行冷启动补算或读盘。"""
+        cached = self._bg_market_summary_cache
+        return dict(cached) if cached and float(cached.get('total_amt', 0.0) or 0.0) > 0 else {}
+
+    def request_market_summary(self, frame: pd.DataFrame) -> None:
+        """缓存未就绪时，仅保留最新一帧给后台做指数兜底。"""
+        with self._bg_updater_lock:
+            if self._bg_updater_stop.is_set() or self.peek_market_summary():
+                return
+            if self._requested_summary_frame is not None and self._requested_summary_frame() is frame:
+                return
+            self._requested_summary_frame = weakref.ref(frame)
+            self._pending_summary_frame = frame
+            self._bg_updater_wake.set()
+
     def get_market_indices_and_volume_summary(
         self,
         df_all: Optional[pd.DataFrame] = None,
@@ -1270,9 +1313,9 @@ class CapitalDragonEngine:
         优先只读通达信官方后台缓存（< 0.1ms，零网络IO，绝对不被不完整/缩水的个股列表污染）。
         冷启动时若缓存未就绪，自动触发一次极速后台计算或从持久化切片恢复，绝不允许非指数个股累加污染。
         """
-        cached = self._bg_market_summary_cache
-        if cached and float(cached.get('total_amt', 0.0) or 0.0) > 0:
-            return dict(cached)
+        cached = self.peek_market_summary()
+        if cached:
+            return cached
 
         # 尝试从持久化切片恢复兜底
         saved = self._get_or_load_latest_market_summary()
@@ -1328,7 +1371,9 @@ class CapitalDragonEngine:
         except Exception:
             pass
 
-    def _compute_market_summary_from_df(self, df_all: pd.DataFrame, now_dt: Optional[Any] = None) -> Dict[str, Any]:
+    def _compute_market_summary_from_df(
+        self, df_all: pd.DataFrame, now_dt: Optional[Any] = None, *, background_request: bool = False
+    ) -> Dict[str, Any]:
         """从传入的 df_all 提取大盘摘要（四大核心指数严格提取，支持 amount/turnover 双字段兼容，严禁非指数个股污染）"""
         import datetime
         if now_dt is None:
@@ -1387,11 +1432,18 @@ class CapitalDragonEngine:
                     break
 
         res = self._build_summary_result(extracted, prev_data, now_dt)
-        # 仅当四大指数完整且总成交额合理时才更新缓存，杜绝残缺数据污染
-        if float(res.get('total_amt', 0.0) or 0.0) >= 5000.0 or not self._bg_market_summary_cache:
+        total = float(res.get('total_amt', 0.0) or 0.0)
+        with self._bg_updater_lock:
+            cached = self.peek_market_summary()
+            if background_request and (
+                self._bg_updater_stop.is_set() or self._pending_summary_frame is not None or cached
+            ):
+                return res
+            if not (total >= 5000.0 or (total > 0.0 and not cached)):
+                return res
             self._bg_market_summary_cache = res
             self._bg_market_summary_ts = time.time()
-            self._save_latest_market_summary(res)
+        self._save_latest_market_summary(res)
         return res
 
 
@@ -1709,29 +1761,47 @@ class CapitalDragonEngine:
             init_intv = float(getattr(cct, 'ats_tdx_interval', interval_sec) or interval_sec)
             logger.info(f"[CapitalDragonEngine] 大盘摘要后台刷新线程已启动 (基准间隔 {init_intv}s, 动态跟随 cct.ats_tdx_interval)")
             from ats.tdx_realtime_fetcher import is_trading_time
-            cold_start = True
+            if not self.peek_market_summary():
+                saved = self._get_or_load_latest_market_summary()
+                if saved:
+                    self._bg_market_summary_cache = saved
+            next_refresh = 0.0
             while not self._bg_updater_stop.is_set():
-                cur_intv = float(getattr(cct, 'ats_tdx_interval', interval_sec) or interval_sec)
-                is_trading = False
-                try:
-                    is_trading, _ = is_trading_time()
-                    if not is_trading and not cold_start:
-                        self._bg_updater_stop.wait(max(60.0, cur_intv))
-                        continue
-                    self._compute_market_summary_bg()
-                except Exception as e_loop:
-                    logger.debug(f"[CapitalDragonEngine] 后台摘要刷新异常: {e_loop}")
-                finally:
-                    if (cold_start or is_trading) and not self._bg_updater_stop.is_set():
-                        cold_start = False
-                        with self._bg_updater_lock:
-                            callbacks = tuple(self._market_summary_callbacks)
-                        for callback in callbacks:
-                            try:
-                                callback()
-                            except Exception as exc:
-                                logger.debug('Market summary receiver unavailable: %s', exc)
-                self._bg_updater_stop.wait(cur_intv)
+                notify = False
+                if time.monotonic() >= next_refresh:
+                    is_trading = False
+                    cur_intv = interval_sec
+                    notify = next_refresh == 0.0
+                    try:
+                        cur_intv = float(getattr(cct, 'ats_tdx_interval', interval_sec) or interval_sec)
+                        is_trading, _ = is_trading_time()
+                        notify = notify or is_trading
+                        if notify:
+                            self._compute_market_summary_bg()
+                    except Exception as exc:
+                        logger.debug("Market summary refresh failed: %s", exc)
+                    next_refresh = time.monotonic() + (cur_intv if is_trading else max(60.0, cur_intv))
+                with self._bg_updater_lock:
+                    frame = self._pending_summary_frame
+                    self._pending_summary_frame = None
+                    self._bg_updater_wake.clear()
+                if self._bg_updater_stop.is_set():
+                    break
+                if frame is not None and not self.peek_market_summary():
+                    try:
+                        self._compute_market_summary_from_df(frame, background_request=True)
+                        notify = notify or bool(self.peek_market_summary())
+                    except Exception as exc:
+                        logger.debug("Market summary frame fallback failed: %s", exc)
+                if notify and not self._bg_updater_stop.is_set():
+                    with self._bg_updater_lock:
+                        callbacks = tuple(self._market_summary_callbacks)
+                    for callback in callbacks:
+                        try:
+                            callback()
+                        except Exception as exc:
+                            logger.debug('Market summary receiver unavailable: %s', exc)
+                self._bg_updater_wake.wait(max(0.0, next_refresh - time.monotonic()))
 
         with self._bg_updater_lock:
             worker = self._bg_updater_thread
@@ -1749,6 +1819,9 @@ class CapitalDragonEngine:
     def stop_market_summary_bg_updater(self, timeout_sec: float) -> bool:
         with self._bg_updater_lock:
             self._bg_updater_stop.set()
+            self._bg_updater_wake.set()
+            self._pending_summary_frame = None
+            self._requested_summary_frame = None
             self._market_summary_callbacks.clear()
             worker = self._bg_updater_thread
         if worker is None:

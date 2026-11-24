@@ -476,29 +476,31 @@ def test_sparse_trace_older_than_recent_index_remains_available(tmp_path):
 def test_offhours_summary_runs_once_and_notifies(monkeypatch):
     import ats.capital_dragon_engine as engine
     import ats.tdx_realtime_fetcher as tdx
-    instance = object.__new__(engine.CapitalDragonEngine)
-    instance._bg_updater_lock = threading.Lock()
-    instance._bg_updater_running = False
-    calls, loops, sleeps = [], [], []
-    instance._compute_market_summary_bg = lambda: calls.append('compute')
+    instance = engine.CapitalDragonEngine()
+    calls = []
+    waiting = threading.Event()
+    timeouts = []
+    wait = instance._bg_updater_wake.wait
+
+    def observe_wait(timeout):
+        timeouts.append(timeout)
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(instance._bg_updater_wake, 'wait', observe_wait)
+    monkeypatch.setattr(instance, '_get_or_load_latest_market_summary', lambda: None)
+    monkeypatch.setattr(instance, '_compute_market_summary_bg', lambda: calls.append('compute'))
     monkeypatch.setattr(tdx, 'is_trading_time', lambda: (False, 'closed'))
-    monkeypatch.setattr(engine.threading, 'Thread', lambda **kw:
-                        SimpleNamespace(start=lambda: loops.append(kw['target'])))
-    class StopLoop(BaseException):
-        pass
-    def sleep(seconds):
-        sleeps.append(seconds)
-        if len(sleeps) == 2:
-            raise StopLoop()
-    monkeypatch.setattr(engine.time, 'sleep', sleep)
     callback = lambda: calls.append('notify')
     instance.start_market_summary_bg_updater(on_updated=callback)
-    instance.start_market_summary_bg_updater(on_updated=callback)
     try:
-        loops[0]()
-    except StopLoop:
-        pass
-    assert calls == ['compute', 'notify'] and len(loops) == 1 and sleeps[-1] >= 60
+        worker = instance._bg_updater_thread
+        instance.start_market_summary_bg_updater(on_updated=callback)
+        assert waiting.wait(3)
+        assert instance._bg_updater_thread is worker
+        assert calls == ['compute', 'notify'] and timeouts[0] >= 59
+    finally:
+        assert instance.stop_market_summary_bg_updater(timeout_sec=3)
 
 
 def test_disabled_ipo_console_blocks_all_provider_auto_start_callers(monkeypatch):
@@ -520,7 +522,7 @@ def test_status_summary_persists_across_tabs_and_temporary_messages(monkeypatch)
     summary = {'formatted_html': '<b>上证: 6794.0亿</b> (1.04x) | 深证: 7586.2亿 (1.02x) | '
                '创业板: 3689.7亿 (1.04x) | 北证: 122.4亿 (1.03x) | 全市: 14502.6亿 (较昨 +285.4亿)'}
     receivers = []
-    engine = SimpleNamespace(get_market_indices_and_volume_summary=lambda: summary,
+    engine = SimpleNamespace(peek_market_summary=lambda: summary,
         start_market_summary_bg_updater=lambda **kw: receivers.append(kw['on_updated']))
     monkeypatch.setattr(CapitalDragonEngine, 'get_instance', classmethod(lambda cls: engine))
     class Window(QMainWindow):

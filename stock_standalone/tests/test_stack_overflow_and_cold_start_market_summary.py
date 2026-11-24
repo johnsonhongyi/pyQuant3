@@ -99,9 +99,11 @@ def test_market_summary_cold_start_ready_before_trading(monkeypatch):
     assert "昨总成交" in summary['formatted_html'] or "较昨" in summary['formatted_html']
 
 
-def test_main_window_market_volume_self_heal():
-    """验证主窗口在后台缓存为空时，能够通过已有实时 DataFrame 现场自愈生成大盘数据"""
+def test_main_window_market_volume_self_heal(monkeypatch):
+    """冷启动时状态栏先返回，后台补齐最新行情的指数摘要。"""
     from ats.ui.main_window import ATSMainWindow
+    from ats import tdx_realtime_fetcher
+
     label = MagicMock()
     label.text.return_value = ""
     label.toolTip.return_value = ""
@@ -120,18 +122,61 @@ def test_main_window_market_volume_self_heal():
         current_df=None,
     )
 
-    # 清空 engine 的后台缓存
-    engine = CapitalDragonEngine.get_instance()
-    engine._bg_market_summary_cache = None
+    engine = CapitalDragonEngine()
+    monkeypatch.setattr(CapitalDragonEngine, 'get_instance', classmethod(lambda cls: engine))
+    monkeypatch.setattr(tdx_realtime_fetcher, 'is_trading_time', lambda: (False, 'closed'))
+    monkeypatch.setattr(engine, '_get_or_load_latest_market_summary', lambda: None)
+    monkeypatch.setattr(engine, '_get_or_load_yesterday_benchmark', lambda: {})
+    monkeypatch.setattr(engine, '_save_latest_market_summary', lambda summary: None)
+    started, release = threading.Event(), threading.Event()
+    fallback_started, finish_fallback, published = threading.Event(), threading.Event(), threading.Event()
+    computed_frames = []
+    compute = engine._compute_market_summary_from_df
 
-    # 执行刷新
+    def initial_fetch():
+        started.set()
+        release.wait(3)
+
+    def fallback(frame, **kwargs):
+        computed_frames.append(frame)
+        fallback_started.set()
+        finish_fallback.wait(3)
+        return compute(frame, **kwargs)
+
+    def on_updated():
+        if engine.peek_market_summary():
+            published.set()
+
+    monkeypatch.setattr(engine, '_compute_market_summary_bg', initial_fetch)
+    monkeypatch.setattr(engine, '_compute_market_summary_from_df', fallback)
     ATSMainWindow._refresh_market_volume_status(window)
-
-    # 验证 label.setText 被成功调用，且内容包含各大指数成交额，而不是纯等待行情
-    assert label.setText.called
-    called_html = label.setText.call_args[0][0]
-    assert "上证:" in called_html
-    assert "全市:" in called_html
+    assert '等待行情' in label.setText.call_args[0][0]
+    engine.start_market_summary_bg_updater(on_updated=on_updated)
+    try:
+        assert started.wait(3)
+        second = mock_df.assign(amount=mock_df['amount'] * 1.5)
+        window._cached_realtime_df = second
+        ATSMainWindow._refresh_market_volume_status(window)
+        release.set()
+        assert fallback_started.wait(3)
+        latest = mock_df.assign(amount=mock_df['amount'] * 2)
+        window._cached_realtime_df = latest
+        ATSMainWindow._refresh_market_volume_status(window)
+        finish_fallback.set()
+        assert published.wait(3)
+        assert len(computed_frames) == 2
+        assert computed_frames[0] is second and computed_frames[1] is latest
+        ATSMainWindow._refresh_market_volume_status(window)
+        assert '全市:' in label.setText.call_args[0][0]
+        summary = engine.peek_market_summary()
+        assert (summary['sh_amt'], summary['sz_amt'], summary['cy_amt'], summary['bj_amt']) == (
+            10000.0, 14000.0, 6000.0, 200.0
+        )
+        assert summary['total_amt'] == 24200.0
+    finally:
+        release.set()
+        finish_fallback.set()
+        assert engine.stop_market_summary_bg_updater(timeout_sec=3)
 
 
 def test_safe_deepcopy_tuple_set_and_session_snapshot_capture():

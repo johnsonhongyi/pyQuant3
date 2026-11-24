@@ -2204,12 +2204,12 @@ class ATSMainWindow(QMainWindow):
         t = threading.Thread(target=_bg_query, daemon=True, name="ATS_NameCacheLoader")
         t.start()
 
-        # ⚡ 延迟异步初始化 StockSender，杜绝 win32gui.EnumWindows 阻塞启动 (节省 1300ms)
+        # 先建立联动入口，目标发现延迟到后台本地发送时执行。
         self.sender = None
         QTimer.singleShot(600, self._lazy_init_stock_sender)
 
     def _lazy_init_stock_sender(self):
-        """后台静默初始化 StockSender，不抢占首屏 CPU"""
+        """创建联动投递器，GUI 线程只提供当前选项。"""
         if getattr(self, 'sender', None) is not None:
             return self.sender
         try:
@@ -2218,7 +2218,8 @@ class ATSMainWindow(QMainWindow):
                 tdx_var=QtVarProxy(lambda: self.cb_tdx.isChecked() if hasattr(self, 'cb_tdx') else True),
                 ths_var=QtVarProxy(lambda: self.cb_ths.isChecked() if hasattr(self, 'cb_ths') else True),
                 dfcf_var=False,
-                callback=None
+                callback=None,
+                defer_discovery=True,
             )
         except Exception as e:
             logger.debug(f"[ATSMainWindow] Init standard StockSender failed: {e}")
@@ -3569,18 +3570,14 @@ class ATSMainWindow(QMainWindow):
         try:
             from ats.capital_dragon_engine import CapitalDragonEngine
             cde = CapitalDragonEngine.get_instance()
-            summary = cde.get_market_indices_and_volume_summary()
-            if not summary or not summary.get('formatted_html'):
-                # 🛡️ 智能自愈防线：若后台缓存未就绪，主窗口立即利用已有实时行情现场计算大盘摘要并回填
+            summary = cde.peek_market_summary()
+            if not summary:
                 cur_df = getattr(self, '_cached_realtime_df', None)
                 if cur_df is None or cur_df.empty:
                     cur_df = getattr(self, 'current_df', None)
                 if cur_df is not None and not cur_df.empty:
-                    try:
-                        summary = cde.get_market_indices_and_volume_summary(df_all=cur_df)
-                    except Exception:
-                        pass
-            html = summary.get('formatted_html', '') if summary else ''
+                    cde.request_market_summary(cur_df)
+            html = summary.get('formatted_html', '')
             if not html and not self.lbl_market_volume_status.text():
                 html = '上证: -- | 深证: -- | 创业板: -- | 北证: -- | 总成交额: --（等待行情）'
             if html and self.lbl_market_volume_status.text() != html:
@@ -5166,7 +5163,7 @@ class ATSMainWindow(QMainWindow):
         # 3. 恢复加载持久化打开的 SBC 独立分时走势图窗口 (错峰延时 1000ms)
         def _restore_sbc():
             try:
-                from ats.ui.intraday_strategy_dialog import restore_all_open_sbc_windows, get_ats_closing_flag_path
+                from ats.ui.sbc_launcher import get_ats_closing_flag_path, get_inline_sbc_layout_path
                 from sys_utils import get_app_root
                 # 1. 优先清理 RamDisk 上的退出标志文件
                 c_flag = get_ats_closing_flag_path()
@@ -5182,8 +5179,16 @@ class ATSMainWindow(QMainWindow):
                         os.remove(old_c_flag)
                     except Exception:
                         pass
+                try:
+                    with open(get_inline_sbc_layout_path(), "r", encoding="utf-8") as handle:
+                        layout = json.load(handle)
+                except FileNotFoundError:
+                    return
+                if not layout.get("sbc_open_windows"):
+                    return
+                from ats.ui.intraday_strategy_dialog import restore_all_open_sbc_windows
                 logger.info("[ATSMainWindow] IPC数据就绪，自动加载打开持久化的 SBC 独立分时窗口 (ATS内部原生)...")
-                restore_all_open_sbc_windows(self, as_subprocess=False)
+                restore_all_open_sbc_windows(self, as_subprocess=False, layout=layout)
             except Exception as e:
                 logger.warning(f"[ATSMainWindow] Error auto-restoring SBC chart dialogs: {e}")
             finally:

@@ -35,7 +35,7 @@ GetClassNameW.restype = ctypes.c_int
 # RegisterWindowMessageW.restype = ctypes.c_uint
 
 class StockSender:
-    def __init__(self, tdx_var=True, ths_var=True, dfcf_var=False, base_dir=None, callback=None):
+    def __init__(self, tdx_var=True, ths_var=True, dfcf_var=False, base_dir=None, callback=None, *, defer_discovery=False):
         self.tdx_var = tdx_var
         self.ths_var = ths_var
         self.dfcf_var = dfcf_var
@@ -59,15 +59,9 @@ class StockSender:
         self.base_dir = base_dir or get_app_root()
         self.code_file_name = os.path.join(self.base_dir, "code_ths_other.json")
         self.ths_code = []
-        self.load_ths_code()
-
-        # 查找窗口
-        # if self.tdx_var.get()
-        self.find_tdx_window()
-        # if self.ths_var.get()
-        self.find_ths_window()
-        # if self.dfcf_var.get():
-        self.find_dfcf_handle()
+        self._discovery_pending = defer_discovery
+        if not defer_discovery:
+            self._discover_targets()
 
         # --- 极限性能优化组件 ---
         self._task_queue = queue.Queue(maxsize=1)  # 状态覆盖队列
@@ -83,6 +77,13 @@ class StockSender:
         # [REFACTORED] 改为惰性启动线程，杜绝多窗口实例化导致的后台线程堆积泄露
         self._worker = None
         self._worker_start_lock = threading.Lock()
+
+    def _discover_targets(self):
+        self.load_ths_code()
+        self.find_tdx_window()
+        self.find_ths_window()
+        self.find_dfcf_handle()
+        self._discovery_pending = False
 
     def close(self):
         """[NEW] 停止工作线程并清理资源"""
@@ -256,6 +257,8 @@ class StockSender:
                     throttle = 2.0 if auto else 0.05
                     
                     if now - self._last_exec_ts >= throttle:
+                        if self._discovery_pending:
+                            self._discover_targets()
                         self._do_send(code, flags, auto=auto)
                         self._latest_task = None
                         self._last_exec_ts = now

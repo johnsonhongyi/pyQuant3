@@ -34,13 +34,11 @@ logger = LoggerFactory.getLogger("OpeningBubbleEngine")
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
     """安全浮点数转换，杜绝 NaN / Inf / None 报错"""
-    if val is None or val == "" or val == "-" or val == "--" or val == "null" or val == "None":
+    if val is None:
         return default
     try:
         f = float(val)
-        if math.isnan(f) or math.isinf(f):
-            return default
-        return f
+        return f if math.isfinite(f) else default
     except (TypeError, ValueError):
         return default
 

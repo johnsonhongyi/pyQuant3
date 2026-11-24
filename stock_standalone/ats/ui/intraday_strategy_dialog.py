@@ -41,6 +41,8 @@ try:
 except Exception:
     pass
 
+from ats.ui.sbc_launcher import get_ats_closing_flag_path, get_inline_sbc_layout_path as _get_sbc_layout_cfg_path
+
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QDialog, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QGroupBox,
@@ -5852,32 +5854,6 @@ class SBCQuickCodeLineEdit(QLineEdit):
         c_clean = "".join(filter(str.isdigit, str(code))).zfill(6)
         if len(c_clean) == 6:
             self.code_submitted.emit(c_clean)
-
-
-def get_ats_closing_flag_path() -> str:
-    """
-    获取 ATS 退出通知标志文件 (.ats_closing) 的绝对路径。
-    优先放置于高速 RamDisk (内存盘，如 G:\\.ats_closing)，若未探测到有效 RamDisk 则回退至本地 config 目录。
-    支持 ATS_CLOSING_FLAG_PATH 环境变量覆盖。
-    """
-    env_path = os.environ.get("ATS_CLOSING_FLAG_PATH")
-    if env_path:
-        return env_path
-
-    try:
-        from JohnsonUtil import commonTips as cct
-        ram_dir = cct.get_ramdisk_dir()
-        if ram_dir:
-            # 兼容 Windows 盘符如 "G:"，自动补齐为 "G:\\" 避免相对路径歧义
-            if len(ram_dir) == 2 and ram_dir.endswith(":"):
-                ram_dir = ram_dir + os.sep
-            if os.path.isdir(ram_dir):
-                return os.path.join(ram_dir, ".ats_closing")
-    except Exception:
-        pass
-
-    from sys_utils import get_app_root
-    return os.path.join(get_app_root(), "config", ".ats_closing")
 
 
 def _is_ats_shutting_down() -> bool:
@@ -11912,16 +11888,6 @@ def open_sbc_chart_dialog(parent_win: Optional[QWidget] = None, code: str = "688
     return dlg
 
 
-def _get_sbc_layout_cfg_path():
-    custom_cfg = os.environ.get("SBC_LAYOUT_CONFIG_PATH")
-    if custom_cfg and os.path.isabs(custom_cfg):
-        return custom_cfg
-    from sys_utils import get_app_root
-    cfg_dir = os.path.join(get_app_root(), "config")
-    os.makedirs(cfg_dir, exist_ok=True)
-    return os.path.join(cfg_dir, "intraday_ui_layout.json")
-
-
 _sbc_startup_layout = None
 _sbc_startup_recent = None
 
@@ -12388,18 +12354,20 @@ def _restore_single_sbc_window_item(parent_win, item: dict, data: dict):
         return None
 
 
-def restore_all_open_sbc_windows(parent_win=None, as_subprocess: bool = False) -> List:
+def restore_all_open_sbc_windows(parent_win=None, as_subprocess: bool = False, *, layout=None) -> List:
     """【🚀 启动时自动恢复所有持久化的 SBC 窗口】
     采用两阶段错峰异步展开 (Staggered Progressive Restore)，首批立即呈现，后续错峰异步展开，
     彻底消除多图瞬间并发初始化导致 Qt 消息循环卡死 2~4 秒的致命抖动！
     """
     restored_dialogs = []
     try:
-        cfg_path = _get_sbc_layout_cfg_path()
-        if not os.path.exists(cfg_path):
-            return restored_dialogs
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        if layout is None:
+            cfg_path = _get_sbc_layout_cfg_path()
+            if not os.path.exists(cfg_path):
+                return restored_dialogs
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                layout = json.load(f)
+        data = layout
         sbc_list = data.get("sbc_open_windows", [])
         if not sbc_list:
             return restored_dialogs

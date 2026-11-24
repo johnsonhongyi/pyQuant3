@@ -27,6 +27,34 @@ from logger_utils import LoggerFactory
 logger = LoggerFactory.getLogger("ATS.SBCLauncher")
 
 
+def get_inline_sbc_layout_path() -> str:
+    custom_cfg = os.environ.get("SBC_LAYOUT_CONFIG_PATH")
+    if custom_cfg and os.path.isabs(custom_cfg):
+        return custom_cfg
+    cfg_dir = os.path.join(get_app_root(), "config")
+    os.makedirs(cfg_dir, exist_ok=True)
+    return os.path.join(cfg_dir, "intraday_ui_layout.json")
+
+
+def get_ats_closing_flag_path() -> str:
+    """优先使用内存盘上的 ATS 退出标记，支持环境变量覆盖路径。"""
+    env_path = os.environ.get("ATS_CLOSING_FLAG_PATH")
+    if env_path:
+        return env_path
+    try:
+        from JohnsonUtil import commonTips as cct
+        ram_dir = cct.get_ramdisk_dir()
+        if ram_dir:
+            if len(ram_dir) == 2 and ram_dir.endswith(":"):
+                ram_dir += os.sep
+            if os.path.isdir(ram_dir):
+                return os.path.join(ram_dir, ".ats_closing")
+    except Exception:
+        pass
+    return os.path.join(get_app_root(), "config", ".ats_closing")
+
+
+
 def _get_sbc_log_path(name: str = "sbc") -> str:
     """返回 SBC 子进程独立日志文件路径 (按日期区分，最多保留 3 天)"""
     from datetime import date
