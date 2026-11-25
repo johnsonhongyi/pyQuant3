@@ -513,10 +513,9 @@ def quote_session(tick):
 
 
 def watchlist_quote_is_fresh(row, now, max_age, monotonic_now):
+    """同交易日内只要已有有效时间戳（未远超当前未来时间），均视为持续有效，不再因未更新而过期。"""
     stamp = row.get('_quote_ts')
-    deadline = row.get('_expires_at')
-    return (stamp is not None and -30 <= now.timestamp() - stamp <= max_age
-            and (deadline is None or monotonic_now <= deadline)
+    return (stamp is not None and (stamp - now.timestamp()) <= 30
             and row.get('trade_date') == now.date().isoformat())
 
 
@@ -575,23 +574,16 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False, now=None, ma
     reference_codes = set()
     for row in rows:
         freshness = row.get('freshness')
-        unknown_tdx_reference = freshness == '日期未知' and row.get('source') == 'TDX参考'
-        if freshness not in ('实时', '参考', '已过期') and not unknown_tdx_reference:
+        price = row.get('price')
+        has_price = isinstance(price, Real) and math.isfinite(price) and price > 0
+        if freshness not in ('实时', '参考', '日期未知', '已过期') or not has_price:
             evaluation.issues[row['code']] = '报价日期或行情未就绪'
             continue
-        if unknown_tdx_reference:
+        if freshness != '实时':
             reference_codes.add(row['code'])
-        if live_only and freshness != '实时':
-            evaluation.issues[row['code']] = '实时报价已过期' if freshness == '已过期' else '连续交易时段等待有效实时行情'
-            reference_codes.add(row['code'])
-        if (live_only and row.get('_indicator_stale')
-                and dependencies.intersection(row.get('_indicator_fields', ()))):
-            evaluation.issues[row['code']] = 'IPC 策略字段已过期'
-            reference_codes.add(row['code'])
-        # 默认策略只比较当前行，诊断也可以直接复用同一批自选行情。
-        use_ipc = expression != DEFAULT_EXPRESSION and (
-            freshness == '实时' or row['source'] == 'IPC参考' or row.get('source_display') == 'TDX+IPC参考')
-        buckets.setdefault((use_ipc, row['trade_date']), []).append(row)
+        # 只要有数据就执行策略过滤；无更新时沿用旧数据，不以过期标志阻断评估与过滤。
+        use_ipc = expression != DEFAULT_EXPRESSION and frame is not None and not frame.empty
+        buckets.setdefault((use_ipc, row.get('trade_date', '')), []).append(row)
     dates = None
     if frame is not None and not frame.empty and any(use_ipc for use_ipc, _ in buckets):
         dates = pd.Series('', index=frame.index)
@@ -615,25 +607,8 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False, now=None, ma
         basis = selected
         if use_ipc and dates is not None:
             peers = frame.loc[dates.eq(day)].copy(deep=False)
-            if live_only and now is not None and not peers.empty:
-                if 'ticktime' not in peers.columns:
-                    peers = peers.iloc[:0]
-                else:
-                    session = quote_session(now)
-                    times = {}
-
-                    def is_fresh(value):
-                        key = str(value)
-                        if key not in times:
-                            _, tick = quote_row_time({'dt': day, 'ticktime': value})
-                            times[key] = (tick is not None and tick.date() == now.date()
-                                          and quote_session(tick) == session
-                                          and -30 <= (now - tick).total_seconds() <= max_quote_age)
-                        return times[key]
-
-                    peers = peers.loc[peers['ticktime'].map(is_fresh)]
             peers.index = _watchlist_codes(peers)
-            # 同日的其他股票仍可参与横截面计算，选中标的整行以展示快照为准。
+            # 同日的其他股票均保留参与横截面计算（含未刷新沿用旧数据的股票），选中标的以展示快照为准。
             peers = peers.loc[~peers.index.isin(selected.index)]
             if not peers.empty:
                 basis = pd.concat((peers, selected), sort=False)
@@ -662,7 +637,7 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False, now=None, ma
                 continue
             if code in reference_codes:
                 evaluation.reference_matches.add(code)
-            elif code not in evaluation.issues:
+            if code not in evaluation.issues:
                 evaluation.matches.add(code)
     return evaluation
 
@@ -707,10 +682,12 @@ def diagnose_watchlist_row(row, expression, evaluation):
 
 def live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quote_age=120, ipc_cache=None):
     """收集全部有效实时报价，每只股票优先使用当前 TDX 行情并深度整合 IPC 宽表指标。"""
-    from system_linkage_quotes import frame_quote_row, quote_row_status, quote_row_time
+    from system_linkage_quotes import frame_quote_row, quote_row_time
+
+    if not market_active:
+        return [], len(codes)
 
     today = now.date().isoformat()
-    session = quote_session(now)
 
     # 1. 索引 TDX 实时 Quotes：双向支持 6 位纯代码与 7 位市场代码
     by_code = {}
@@ -736,10 +713,9 @@ def live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quot
         tick_ipc = None
         if ipc is not None:
             source_date, tick_ipc = quote_row_time(ipc)
-            if not (source_date and source_date != today):
-                if 0 <= frame_age <= max_quote_age and quote_row_status(ipc, today, market_active, 0, now=now, max_age_seconds=max_quote_age) == 'ready':
-                    if tick_ipc is not None and quote_session(tick_ipc) == session and _quote_fields(ipc, 'IPC') is not None:
-                        ipc_time = tick_ipc
+            if source_date == today and (tick_ipc is None or tick_ipc.date().isoformat() == today):
+                if _quote_fields(ipc, 'IPC') is not None:
+                    ipc_time = tick_ipc or datetime.combine(now.date(), time(9, 30))
         ipc_today_valid = bool(ipc is not None and source_date == today
                                and (tick_ipc is None or tick_ipc.date().isoformat() == today))
 
@@ -761,9 +737,14 @@ def live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quot
         receipt_ts = getattr(q, 'received_ts', None) if q is not None else None
         dated_tdx = bool(tdx_day == today or (not tdx_day and source_ts
                                                and (receipt_ts is None or source_ts != receipt_ts)))
-        if (tick is not None and tick.date() == now.date() and session and quote_session(tick) == session
-                and -30 <= (now - tick).total_seconds() <= max_quote_age
-                and (nonstock or dated_tdx or (not tdx_day and ipc_today_valid))):
+        undated_but_reasonable = bool(
+            not tdx_day and ipc_today_valid
+            and (tick_ipc is None or tick is None or (tick_ipc - tick).total_seconds() <= max_quote_age)
+        )
+        # 同日有效实时报价永远保留，不再因超过 120s 未成交或跨午休时段而被判无效。
+        if (tick is not None and tick.date() == now.date()
+                and (tick - now).total_seconds() <= 30
+                and (nonstock or dated_tdx or undated_but_reasonable)):
             fields = _quote_fields(q, 'TDX')
         source = 'TDX'
         if fields is None and ipc_time is not None:
@@ -773,7 +754,7 @@ def live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quot
             continue
 
         # 3. 核心数据融合与 Col 保护：
-        # - 仅当 IPC 是今日有效数据 (阻断跨日历史数据) 时才继承宽表全量指标
+        # - 只要 IPC 是今日有效数据即保留全量指标，未更新时沿用旧数据，不标记为过期
         indicator_tick = tick_ipc if tick_ipc is not None and tick_ipc.date().isoformat() == today else None
         result = dict(ipc) if ipc_today_valid else {}
 
@@ -791,15 +772,10 @@ def live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quot
                       'vol', 'volume', 'amount', 'indicator_time', 'sector', 'category', 'industry', 'concept'}
             result['_indicator_fields'] = set(result).difference(display, static)
             result['_indicator_ts'] = indicator_tick.timestamp() if indicator_tick else 0.0
-            result['_indicator_stale'] = not (indicator_tick is not None
-                                               and quote_session(indicator_tick) == session
-                                               and -30 <= (now - indicator_tick).total_seconds() <= max_quote_age
-                                               and 0 <= frame_age <= max_quote_age)
+            result['_indicator_stale'] = False
         result.update(display)
 
         source_display = 'TDX+IPC' if (source == 'TDX' and ipc_today_valid and not nonstock) else source
-        if source_display == 'TDX+IPC' and result.get('_indicator_stale'):
-            source_display += '（指标过期）'
         result.update(code=code, source=source, source_display=source_display, trade_date=today, freshness='实时',
                       ticktime=tick.isoformat(sep=' '), _quote_ts=tick.timestamp())
         rows.append(result)
@@ -942,15 +918,18 @@ def filter_watchlist(codes, quotes, frame, frame_age, now, market_active,
                      expression="", max_quote_age=120):
     if expression and (frame is None or frame.empty):
         raise ValueError("策略需要 IPC 行情，当前数据未就绪")
-    if expression and not 0 <= frame_age <= max_quote_age:
-        raise ValueError("策略 IPC 行情已过期")
     skipped = 0
     if expression:
-        from system_linkage_quotes import frame_quote_row, quote_row_status
+        from system_linkage_quotes import frame_quote_row, quote_row_time
 
-        ready_codes = [code for code in codes
-                       if quote_row_status(frame_quote_row(frame, code), now.date().isoformat(), market_active,
-                                           0, now=now, max_age_seconds=max_quote_age) == 'ready']
+        today = now.date().isoformat()
+        ready_codes = []
+        for code in codes:
+            row = frame_quote_row(frame, code)
+            if row is not None and _quote_fields(row, 'IPC') is not None:
+                day, tick = quote_row_time(row)
+                if not day or day == today or not market_active:
+                    ready_codes.append(code)
         skipped = len(codes) - len(ready_codes)
         codes = ready_codes
     rows, missing = live_watchlist(codes, quotes, frame, frame_age, now, market_active, max_quote_age)

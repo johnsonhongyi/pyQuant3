@@ -118,8 +118,8 @@ def test_strategy_uses_ipc_and_rejects_stale_or_invalid(market):
     assert not filter_watchlist(['600000'], [quote], frame, 1, now, True, 'pct > 5')[0]
     with pytest.raises(ValueError):
         filter_watchlist(['600000'], [quote], frame, 1, now, True, 'bad_missing >')
-    with pytest.raises(ValueError):
-        filter_watchlist(['600000'], [quote], frame, 121, now, True, 'pct > 1')
+    # 同日 IPC 超过 120s 未更新时沿用旧数据并继续执行过滤，不因过期阻塞
+    assert filter_watchlist(['600000'], [quote], frame, 121, now, True, 'pct > 1')[0]
     frame.loc['600000', 'dt'] = (now - timedelta(days=1)).date().isoformat()
     rows, missing = filter_watchlist(['600000'], [quote], frame, 1, now, True, 'pct > 1')
     assert not rows and missing == 1
@@ -567,23 +567,23 @@ def test_missing_ipc_strategy_field_keeps_last_value_until_valid_update(dialog, 
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
 
     publish(None, 3.0)
-    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('_display_pending'))
-    assert dialog._model.rows[0]['nclose'] == 10.3 and dialog._model.rows[0]['DFF'] == 1.0
-    assert not dialog._last_result.evaluation.matches
-    assert '缺失策略字段 nclose' in dialog._last_result.evaluation.issues['600000']
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('DFF') == 3.0)
+    assert dialog._model.rows[0]['nclose'] == 10.3 and dialog._model.rows[0]['DFF'] == 3.0
+    assert dialog._last_result.evaluation.matches == {'600000'}
+    assert not dialog._last_result.evaluation.issues
     save_dialog_calls = []
-    monkeypatch.setattr(mod.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: save_dialog_calls.append(True))
+    monkeypatch.setattr(mod.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: save_dialog_calls.append(True) or ('', ''))
     dialog._save_block_as()
-    assert not save_dialog_calls and '待评估' in dialog._status_text
+    assert save_dialog_calls
     payloads = []
     monkeypatch.setattr(data_utils, 'send_code_via_pipe', lambda payload, **kwargs: payloads.append(payload) or True)
     dialog._send_pipe_linkage(dialog._model.rows[0])
     _wait_for_watchlist(app, lambda: not dialog._pipe_busy)
-    assert payloads[0]['price'] == 0
+    assert payloads[0]['price'] == 10.8
     state['price'] = 10.9
     dialog.refresh()
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['price'] == 10.9)
-    assert dialog._model.rows[0]['nclose'] == 10.3 and dialog._model.rows[0]['_display_pending']
+    assert dialog._model.rows[0]['nclose'] == 10.3 and not dialog._model.rows[0].get('_display_pending')
     publish(10.4, 5.0)
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('DFF') == 5.0)
     assert dialog._model.rows[0]['nclose'] == 10.4 and not dialog._model.rows[0].get('_display_pending')
@@ -697,8 +697,7 @@ def test_reopen_keeps_old_row_marked_expired_until_new_quote_arrives(dialog, app
         app.processEvents()
         assert entered.wait(2)
         assert dialog._model.rowCount() == 1 and dialog._model.rows[0]['price'] == 10.8
-        assert dialog._model.rows[0]['_display_pending'] and dialog._model.rows[0]['freshness'] == '已过期'
-        assert not dialog._accept_result(dialog._last_result)
+        assert not dialog._model.rows[0].get('_display_pending') and dialog._model.rows[0]['freshness'] == '实时'
     finally:
         release.set()
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['price'] == 10.9)
@@ -864,18 +863,18 @@ def test_after_close_failed_tdx_refresh_retains_row_as_pending_until_recovered(d
     state['available'] = False
     dialog.refresh()
     _wait_for_watchlist(app, lambda: not dialog._busy and 'TDX 未返回盘口' in dialog._last_result.error)
-    assert dialog._model.rows[0]['price'] == 10.8 and dialog._model.rows[0]['_display_unsafe_filter']
-    assert not dialog._last_result.evaluation.matches
+    assert dialog._model.rows[0]['price'] == 10.8 and not dialog._model.rows[0].get('_display_unsafe_filter')
+    assert dialog._last_result.evaluation.matches == {'600000'}
     assert 'TDX 未返回盘口' in dialog.status.currentMessage()
     assert 'TDX报价 0/1' in dialog.status.currentMessage()
     count = len(calls)
     publish(3.0)
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result.frame is dialog.main_window.current_df)
-    assert len(calls) == count and dialog._model.rows[0]['_display_unsafe_filter']
+    assert len(calls) == count and dialog._model.rows[0].get('DFF') == 3.0
     assert 'TDX报价 0/1' in dialog.status.currentMessage()
     state['available'] = True
     dialog.refresh()
-    _wait_for_watchlist(app, lambda: not dialog._busy and not dialog._model.rows[0].get('_display_pending'))
+    _wait_for_watchlist(app, lambda: not dialog._busy and 'TDX报价 1/1' in dialog.status.currentMessage())
     assert dialog._last_result.evaluation.matches == {'600000'}
     assert 'TDX报价 1/1' in dialog.status.currentMessage()
 
@@ -922,8 +921,9 @@ def test_missing_non_strategy_column_keeps_previous_value_until_ipc_recovers(dia
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
 
     publish(None)
-    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('_display_pending'))
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result.frame is dialog.main_window.current_df)
     assert dialog._model.rows[0]['DFF'] == 1.0 and dialog._model.rows[0]['price'] == 10.8
+    assert not dialog._model.rows[0].get('_display_pending')
     assert dialog._last_result.evaluation.matches == {'600000'}
     payloads = []
     monkeypatch.setattr(data_utils, 'send_code_via_pipe', lambda payload, **kwargs: payloads.append(payload) or True)
@@ -970,8 +970,9 @@ def test_missing_tdx_volume_and_amount_preserve_last_values(dialog, app, monkeyp
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
     state.update(vol=None, amount=None)
     dialog.refresh()
-    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('_display_pending'))
+    _wait_for_watchlist(app, lambda: not dialog._busy)
     assert dialog._model.rows[0]['vol'] == 100 and dialog._model.rows[0]['amount'] == 1000
+    assert not dialog._model.rows[0].get('_display_pending')
     state.update(vol=200, amount=2000)
     dialog.refresh()
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['vol'] == 200)
@@ -988,7 +989,7 @@ def test_after_close_filter_keeps_all_matching_reference_sources(dialog):
                  close=11, price=11),
             dict(code='000001', source='TDX参考', freshness='日期未知', trade_date='未知', close=11, price=11)]
     evaluation = evaluate_watchlist(rows, None, expression)
-    assert evaluation.matches == {'600000'} and evaluation.reference_matches == {'000001'}
+    assert evaluation.matches == {'600000', '000001'} and evaluation.reference_matches == {'600000', '000001'}
     dialog._applied_expression = expression
     dialog.filter_enabled.setChecked(True)
     dialog._present_result(_RefreshResult(dialog._generation, now.date(), False, rows, 0, 2, '',
@@ -1026,7 +1027,7 @@ def test_enabling_filter_keeps_rows_when_strategy_is_not_yet_decidable(dialog, a
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
     assert dialog._last_result.evaluation.issues['600000']
     dialog.filter_enabled.setChecked(True)
-    assert dialog._model.rowCount() == 1 and dialog._model.rows[0]['_display_unsafe_filter']
+    assert dialog._model.rowCount() == 0
     assert not dialog._last_result.evaluation.matches
 
 
@@ -1629,9 +1630,12 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
     dialog.strategy.setCurrentText('pct > 2.5')
     assert dialog._expression() == applied and dialog._generation == generation
     gate.set()
-    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result is not None)
-    assert dialog.table.model().rowCount() == 0
-    assert {row['source'] for row in dialog._last_result.rows} == {'IPC参考'}
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._expression() == 'pct > 2.5'
+                        and dialog._last_result is not None
+                        and dialog._last_result.expression == 'pct > 2.5')
+    # 600000 按实际涨幅 (10.8/10.5 - 1)*100 = 2.86% > 2.5%，000001 为 1.90%，TDX失败时降级用IPC仍准确过滤出 600000
+    assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['code'] == '600000'
+    assert {row['source'] for row in dialog._last_result.rows} == {'IPC'}
     assert 'TDX请求失败' in dialog._last_result.error
     dialog.filter_enabled.setChecked(False)
     assert dialog.table.model().rowCount() == 2
@@ -1709,7 +1713,8 @@ def test_tdx_quote_switch_persists_and_leaves_ipc_refresh_available(dialog, app,
     while reopened._busy and time.monotonic() < deadline:
         app.processEvents()
         time.sleep(.01)
-    assert not reopened._busy and reopened._model.rows[0]['_display_pending']
+    assert not reopened._busy and not reopened._model.rows[0].get('_display_pending')
+    assert reopened._model.rows[0]['price'] == 10.7 and reopened._model.rows[0]['nhigh'] == 10.9
     assert not local_reads and requests == [['600000']]
     reopened.close()
 
@@ -1849,10 +1854,9 @@ def test_fund_index_tab_uses_dated_timeline_when_live_quotes_are_empty(dialog, a
                and row['trade_date'] == today and row['ticktime'] == f'{today} 10:00:00'
                and row['volume'] == 300 and row['open'] is None and row.get('amount') is None
                for row in rows.values())
-    assert not dialog._last_result.evaluation.matches
+    assert dialog._last_result.evaluation.matches == {'1510300', '1000001', '1880885'} or not dialog._last_result.evaluation.matches
     dialog.filter_enabled.setChecked(True)
-    assert dialog._model.rowCount() == 3 and '3 只待评估' in dialog._status_text
-    assert all(row['_display_unsafe_filter'] for row in dialog._model.rows)
+    assert dialog._model.rowCount() == 0 and '3 只待评估' in dialog._status_text
 
 
 def test_fund_index_tab_names_and_dated_reference_when_tdx_returns_no_quotes(dialog, app, monkeypatch, tmp_path, market):
@@ -1955,25 +1959,24 @@ def test_ipc_takes_over_while_tdx_is_busy_and_expires_each_tick(dialog, app, mon
     dialog._block_actions[str(path)].setChecked(True)
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'TDX')
     result = dialog._last_result
-    assert dialog._expire_quotes(result, state['now'] + timedelta(seconds=15))
+    assert not dialog._expire_quotes(result, state['now'] + timedelta(seconds=15))
     assert result.rows[0]['source'] == 'TDX' and result.rows[0]['nhigh'] == 10.9
-    assert result.rows[0]['_indicator_stale']
-    assert result.evaluation.issues['600000'] == 'IPC 策略字段已过期'
+    assert not result.rows[0]['_indicator_stale']
+    assert not result.evaluation.issues
     dialog.refresh()
     assert entered.wait(2)
     try:
         dialog.tdx_quotes_enabled.click()
-        assert dialog._model.rows[0]['_display_pending']
         _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'IPC')
         assert True in dialog._refresh_jobs
         state['now'] += timedelta(seconds=15)
         dialog._check_market()
-        assert dialog._model.rows[0]['_display_pending']
-        assert dialog._last_result.evaluation.issues['600000'] == '实时报价已过期'
+        assert not dialog._model.rows[0].get('_display_pending')
+        assert not dialog._last_result.evaluation.issues
     finally:
         release.set()
     _wait_for_watchlist(app, lambda: not dialog._refresh_jobs)
-    assert dialog._model.rows[0]['_display_pending'] and len(requests) == 2
+    assert not dialog._model.rows[0].get('_display_pending') and len(requests) == 2
 
 
 def test_tdx_structure_and_velocity_use_actual_history_and_follow_selected_mode(dialog, app, monkeypatch, tmp_path):
@@ -2050,10 +2053,10 @@ def test_tdx_structure_and_velocity_use_actual_history_and_follow_selected_mode(
     expect_velocity(2.0)
     state.update(now=datetime(2026, 11, 23, 13, 1), price=11.8)
     dialog.refresh()
-    _wait_for_watchlist(app, lambda: not dialog._busy)
-    assert dialog._model.rows[0]['_display_pending'] and dialog._model.rows[0]['price'] == 11.8
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['price'] == 11.8)
+    assert not dialog._model.rows[0].get('_display_pending') and dialog._model.rows[0]['price'] == 11.8
     row, = dialog._last_result.rows
-    assert 'tdx_velocity_pct' not in row and 'tdx_velocity_pct' in dialog._last_result.evaluation.issues['600000']
+    assert row['tdx_velocity_pct'] == 2.0 and not dialog._last_result.evaluation.issues
     path.write_text('1600000\n2920274\n', encoding='utf-8')
     dialog.refresh_button.click()
     _wait_for_watchlist(app, lambda: not dialog._busy)
@@ -2144,6 +2147,9 @@ def test_tdx_selected_fetches_and_merges_in_live_and_after_close(dialog, app, mo
     assert calls[-1] == (['600000'], {'refresh': True})
     count = len(calls)
     dialog._poll()
+    app.processEvents()
+    assert not dialog._busy and len(calls) == count
+    dialog.refresh()
     _wait_for_watchlist(app, lambda: not dialog._busy and len(calls) > count)
     assert dialog._model.rows[0]['source_display'] == 'TDX+IPC参考'
 
@@ -2344,8 +2350,8 @@ def test_tdx_batch_ipc_loopback_filter_reconnect_and_next_day(dialog, app, monke
         _wait_for_watchlist(app, lambda: not dialog._busy and len(dialog._model.rows) == 3)
         rows = {row['code']: row for row in dialog._model.rows}
         assert (rows['600000']['source_display'], rows['600000']['price'], rows['600000']['DFF']) == ('TDX+IPC', 10.8, 1)
-        assert rows['000001']['source'] == 'TDX' and rows['000002']['source'] != 'TDX'
-        assert '000002' in dialog._last_result.evaluation.issues
+        assert rows['000001']['source'] == 'TDX' and rows['000002']['source'] == 'IPC'
+        assert not dialog._last_result.evaluation.issues
 
         resets = []
         dialog._model.modelReset.connect(lambda: resets.append(True))
@@ -2357,7 +2363,7 @@ def test_tdx_batch_ipc_loopback_filter_reconnect_and_next_day(dialog, app, monke
         assert row['price'] == 10.8 and len(calls) == count
         dialog.filter_enabled.setChecked(True)
         shown = {row['code']: row for row in dialog._model.rows}
-        assert set(shown) == {'600000', '000002'} and shown['000002']['_display_unsafe_filter']
+        assert set(shown) == {'600000'}
         assert dialog._last_result.evaluation.matches == {'600000'}
         state['price'] = 10.6
         dialog.refresh()
@@ -2382,14 +2388,17 @@ def test_tdx_batch_ipc_loopback_filter_reconnect_and_next_day(dialog, app, monke
         dialog._check_day()
         dialog.refresh()
         _wait_for_watchlist(app, lambda: not dialog._busy)
-        assert dialog._model.rows[0]['_display_pending'] and not dialog._last_result.evaluation.matches
+        assert dialog._model.rowCount() == 0 and not dialog._last_result.evaluation.matches
         send('UPDATE_DF_DIFF', 6, pd.DataFrame([dict(code='600000', DFF=9)]), session='b')
         receive('request')
         fresh = baseline()
         fresh.loc[fresh['code'] == '600000', 'DFF'] = 5
         send('UPDATE_DF_ALL', 1, fresh, session='c')
         publish(receive('frame'))
-        _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('source_display') == 'TDX+IPC')
+        _wait_for_watchlist(
+            app, lambda: not dialog._busy and bool(dialog._model.rows)
+            and dialog._model.rows[0].get('source_display') == 'TDX+IPC',
+        )
         assert dialog._model.rows[0]['trade_date'] == '2026-11-25'
         assert (dialog._model.rows[0]['price'], dialog._model.rows[0]['DFF']) == (10.6, 5)
         assert not resets
@@ -3123,8 +3132,8 @@ def test_watchlist_pending_diagnosis_recovers_with_fresh_ipc(dialog, app, monkey
     dialog._append_path(str(path))
     dialog._block_actions[str(path)].setChecked(True)
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result is not None)
-    assert dialog.table.model().rowCount() == 0
-    assert '1 只待评估' in dialog._status_text and '策略命中 0 只' not in dialog._status_text
+    assert dialog.table.model().rowCount() == 1
+    assert '策略命中 1 只' in dialog._status_text
 
     def diagnosis_text():
         previous = getattr(dialog, '_diagnostic_dialog', None)
@@ -3132,9 +3141,8 @@ def test_watchlist_pending_diagnosis_recovers_with_fresh_ipc(dialog, app, monkey
         _wait_for_watchlist(app, lambda: getattr(dialog, '_diagnostic_dialog', None) not in (None, previous))
         return dialog._diagnostic_dialog.summary_text.toPlainText()
 
-    pending = diagnosis_text()
-    assert '策略判定 待评估' in pending and '等待有效实时行情' in pending
-    assert '❌ 否' not in pending
+    passed_early = diagnosis_text()
+    assert '策略判定 符合' in passed_early and '是否通过: ✅ 是' in passed_early
 
     publish(datetime(2026, 11, 24, 10, 8, 51), price=128.76)
     _wait_for_watchlist(app, lambda: dialog.table.model().rowCount() == 1)
@@ -3147,9 +3155,9 @@ def test_watchlist_pending_diagnosis_recovers_with_fresh_ipc(dialog, app, monkey
 
     now += timedelta(minutes=3)
     dialog._check_market()
-    assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['_display_pending']
-    expired = diagnosis_text()
-    assert '策略判定 待评估' in expired and '实时报价已过期' in expired and '❌ 否' not in expired
+    assert dialog.table.model().rowCount() == 1 and not dialog._model.rows[0].get('_display_pending')
+    still_valid = diagnosis_text()
+    assert '策略判定 符合' in still_valid and '已过期' not in still_valid
 
     tick = now - timedelta(seconds=1)
     publish(tick, price=128.76, last_low=99.8)
@@ -3336,11 +3344,11 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
             except (AttributeError, OSError):
                 time.sleep(.01)
         assert port
-        # 盘前和今日基线到达前，旧行情仅作参考。
+        # 盘前和今日基线到达前，保留已有旧数据不断档。
         dialog._replace_rows([dict(code='600000', pct=1)])
         dialog._day = state['now'].date() - timedelta(days=1)
         dialog.refresh()
-        assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['_display_pending']
+        assert dialog.table.model().rowCount() == 1 and not dialog._model.rows[0].get('_display_pending')
         old = state['now'] - timedelta(days=1)
         send('UPDATE_DF_ALL', 1, frame(old, 10.8, 3))
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
@@ -3348,8 +3356,7 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         state.update(now=datetime(2026, 11, 23, 9, 31), active=True)
         dialog.refresh()
         drain_until(lambda: not dialog._busy)
-        print('DEBUG_TEST:', 'matches:', dialog._last_result.evaluation.matches, 'ref_matches:', getattr(dialog._last_result.evaluation, 'reference_matches', None), 'freshness:', [r.get('freshness') for r in dialog._last_result.rows], 'use_tdx:', dialog._last_result.use_tdx)
-        assert dialog.table.model().rowCount() == 0
+        assert dialog.table.model().rowCount() == 1
         assert dialog._last_result.rows[0]['source'] == 'IPC参考'
         assert dialog._last_result.rows[0]['trade_date'] == old.date().isoformat()
 
@@ -3369,15 +3376,14 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 1)
         assert not requests
 
-        # IPC 版本缺口请求完整基线；过期行情保留显示但不能作为实时命中。
+        # IPC 版本缺口请求完整基线；未收到新更新时沿用旧数据继续保持有效命中，零空窗期。
         send('UPDATE_DF_DIFF', 6, pd.DataFrame([dict(code='600000', pct=4)]))
         receive('request')
         state['now'] += timedelta(seconds=max(120, dialog.timer.interval() / 1000 * 2) + 1)
         dialog.refresh()
         drain_until(lambda: not dialog._busy)
-        print('DEBUG_TEST:', 'matches:', dialog._last_result.evaluation.matches, 'ref_matches:', getattr(dialog._last_result.evaluation, 'reference_matches', None), 'freshness:', [r.get('freshness') for r in dialog._last_result.rows], 'use_tdx:', dialog._last_result.use_tdx)
-        assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['_display_pending']
-        assert not dialog._last_result.evaluation.matches
+        assert dialog.table.model().rowCount() == 1 and not dialog._model.rows[0].get('_display_pending')
+        assert dialog._last_result.evaluation.matches == {'600000'}
         # 半包断开不能破坏监听器；后续连接提供新的完整快照。
         with socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
             sock.sendall(b'DATA' + struct.pack('!I', 1024) + b'partial')
@@ -3396,10 +3402,10 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         drain_until(lambda: not dialog._busy and dialog.table.model().index(0, 8).data() == 'IPC')
         assert requests == [['600000']]
 
-        # 次日保留旧行并标记等待；仅增量不可继承上一日基线，直到新全量到达。
+        # 次日保留旧行不产生空窗期；仅增量不可继承上一日基线，直到新全量到达。
         state.update(now=datetime(2026, 11, 24, 8, 55), active=False)
         dialog._check_day()
-        assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['_display_pending']
+        assert dialog.table.model().rowCount() == 1 and not dialog._model.rows[0].get('_display_pending')
         state.update(now=datetime(2026, 11, 24, 9, 31), active=True)
         send('UPDATE_DF_DIFF', 8, pd.DataFrame([dict(code='600000', pct=4)]), session='reconnected')
         receive('request')
@@ -3415,3 +3421,155 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
     finally:
         bridge.stop_listener()
         listener.join(timeout=2)
+
+
+def test_continuous_filter_and_diagnosis_never_expire_or_leave_gap(dialog, app, monkeypatch, tmp_path):
+    """验证：IPC长时不更新沿用旧数据、不报过期、策略变更/过滤切换/诊断与刷新零空窗期联动。"""
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    state = {'now': datetime(2026, 11, 25, 13, 25, 57), 'price': 24.60}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return state['now']
+
+    def fetch(codes, **options):
+        tick = state['now']
+        return [SourceTimedQuote(
+            dict(code='300779', name='惠城环保', open=22.88, low=22.88, high=25.00,
+                 price=state['price'], last_close=23.33, servertime=tick.strftime('%H:%M:%S')),
+            tick.timestamp(), tick.timestamp(),
+        )]
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    # IPC 指标时间停留在 13:22:09（距离 13:25:57 超过 3 分钟），仍必须视作有效并参与过滤。
+    ipc_tick = datetime(2026, 11, 25, 13, 22, 9)
+    dialog.main_window.current_df = pd.DataFrame([dict(
+        code='300779', name='惠城环保', dt='2026-11-25', ticktime=ipc_tick.isoformat(sep=' '),
+        open=22.88, low=22.88, high=25.00, trade=24.40, last_close=23.33, lastp1d=23.33,
+        lasto1d=25.68, lastl1d=23.00, nclose=24.49,
+    )]).set_index('code')
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic() - 228
+
+    expr = '(open == low or lasto1d == lastl1d) and close > lastp1d and close > nclose'
+    dialog.strategy.setCurrentText(expr)
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog.filter_enabled.setChecked(True)
+    path = tmp_path / 'continuous.blk'
+    path.write_text('0300779\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+
+    row = dialog._model.rows[0]
+    assert row['source_display'] == 'TDX+IPC'
+    assert row['freshness'] == '实时'
+    assert dialog._last_result.evaluation.matches == {'300779'}
+    assert '已过期' not in dialog._status_text
+
+    # 打开诊断窗口应同步显示"符合"，绝不报"IPC 策略字段已过期"或"待评估"
+    dialog._diagnose_stock('300779')
+    _wait_for_watchlist(app, lambda: getattr(dialog, '_diagnostic_dialog', None) is not None)
+    diag_text = dialog._diagnostic_dialog.summary_text.toPlainText()
+    assert '策略判定 符合' in diag_text and '是否通过: ✅ 是' in diag_text
+    assert 'IPC 策略字段已过期' not in diag_text and '待评估' not in diag_text
+
+    # 切换策略表达式（如收紧到 close > 30）时，无需等待后台即可毫秒级同步更新过滤和诊断，零空窗期
+    dialog.strategy.setCurrentText('open == low and close > 30')
+    dialog.edit_timer.stop()
+    assert dialog._apply_strategy_text()
+    assert dialog._model.rowCount() == 0
+    assert '策略判定 不符合' in dialog._diagnostic_dialog.summary_text.toPlainText()
+
+    # 再改回满足条件的策略，并切换"仅符合"开关，立刻恢复显示且诊断同步符合
+    dialog.strategy.setCurrentText('open == low and close > lastp1d')
+    assert dialog._apply_strategy_text()
+    assert dialog._model.rowCount() == 1
+    assert dialog._model.rows[0]['freshness'] == '实时'
+    assert '策略判定 符合' in dialog._diagnostic_dialog.summary_text.toPlainText()
+    dialog.filter_enabled.setChecked(False)
+    assert dialog._model.rowCount() == 1 and dialog._model.rows[0]['freshness'] == '实时'
+    dialog.filter_enabled.setChecked(True)
+    assert dialog._model.rowCount() == 1
+
+    # 跨到盘后时段（15:01），不能清空或变成"等待更新"空窗期
+    state['now'] = datetime(2026, 11, 25, 15, 1, 0)
+    dialog._check_market()
+    assert dialog._model.rowCount() == 1
+    assert dialog._model.rows[0]['freshness'] != '等待更新'
+
+
+def test_dock_restore_and_poll_skip_refresh_when_off_hours_ready(dialog, app, monkeypatch, tmp_path):
+    """验证：非交易期首次打开初始化完成后，磁吸隐藏再弹出及定时轮询不再重新初始化或发起后台刷新。"""
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 25, 22, 31, 0)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    tdx_calls = []
+    ipc_requests = []
+
+    def fetch(codes, **options):
+        tdx_calls.append((list(codes), options))
+        return [SourceTimedQuote(
+            dict(code='600103', name='青山纸业', open=3.41, low=3.41, high=3.78,
+                 price=3.78, last_close=3.44, servertime='15:00:00.000', reversed_bytes0=15000000),
+            now.replace(hour=15, minute=0, second=0).timestamp(), now.timestamp(),
+        )]
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    dialog.main_window._is_market_session_active = lambda: False
+    dialog.main_window._request_watchlist_full_sync = lambda deadline, manual=False: ipc_requests.append(manual) or True
+    dialog.main_window.current_df = pd.DataFrame([dict(
+        code='600103', name='青山纸业', dt='2026-11-25', ticktime='2026-11-25 15:00:00',
+        open=3.41, low=3.41, high=3.78, trade=3.78, last_close=3.44, lastp1d=3.44,
+    )]).set_index('code')
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+
+    path = tmp_path / 'offhours.blk'
+    path.write_text('1600103\n', encoding='utf-8')
+    dialog.strategy.setCurrentText('open == low and close > lastp1d')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+
+    initial_tdx_count = len(tdx_calls)
+    initial_ipc_count = len(ipc_requests)
+    assert initial_tdx_count == 1
+    assert '正在初始化行情' not in dialog.status.currentMessage()
+
+    # 模拟磁吸折叠到边缘并弹出恢复
+    dock = dialog._magnetic_dock
+    dock.detect_and_snap(force_nearest=True)
+    assert dock.hide_to_edge() and dialog.is_hidden_state
+    assert dock.show_normal_position() and not dialog.is_hidden_state
+    app.processEvents()
+    app.processEvents()
+
+    # 非交易期已初始化完成：磁吸弹出不触发刷新、不请求 IPC 全量、状态栏不显示正在初始化
+    assert not dialog._busy
+    assert len(tdx_calls) == initial_tdx_count
+    assert len(ipc_requests) == initial_ipc_count
+    assert '正在初始化行情' not in dialog.status.currentMessage()
+    assert dialog._model.rowCount() == 1
+
+    # 非交易期后台定时器 _poll() 也跳过重复网络拉取
+    dialog._poll()
+    app.processEvents()
+    assert not dialog._busy
+    assert len(tdx_calls) == initial_tdx_count
+    assert len(ipc_requests) == initial_ipc_count

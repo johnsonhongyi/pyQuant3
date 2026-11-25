@@ -125,9 +125,9 @@ def test_live_tdx_does_not_merge_undated_ipc_or_use_expired_indicators():
     frame = _ipc_frame(now - timedelta(minutes=5))
     rows, _ = live_watchlist(['600000'], [quote], frame, 300, now, True)
     assert rows[0]['nclose'] == 10.4
-    assert rows[0]['source_display'] == 'TDX+IPC（指标过期）'
+    assert rows[0]['source_display'] == 'TDX+IPC'
     result = evaluate_watchlist(rows, frame, 'close > nclose', live_only=True, now=now)
-    assert not result.matches and result.issues['600000'] == 'IPC 策略字段已过期'
+    assert result.matches == {'600000'} and not result.issues
     assert evaluate_watchlist(rows, frame, 'close > 10', live_only=True, now=now).matches == {'600000'}
 
 

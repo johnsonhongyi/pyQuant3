@@ -2006,10 +2006,14 @@ class QtMagneticDockAdapter:
 
         self._stop_window_anim(w)
         self._arm_move_guard(500, expected_rect=fixed_rect)
-        if w.isMinimized():
-            w.showNormal()
-        else:
-            w.show()
+        w._dock_restoring_from_handle = bool(was_hidden)
+        try:
+            if w.isMinimized():
+                w.showNormal()
+            else:
+                w.show()
+        finally:
+            w._dock_restoring_from_handle = False
         w.setGeometry(*fixed_rect)
         w.setWindowOpacity(1.0)
         self._flush_programmatic_move_events(w)
