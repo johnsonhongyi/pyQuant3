@@ -65,9 +65,37 @@ def compact_checkpoints(evaluation):
     return removed
 
 
+def _actual_archive_path(path):
+    gz_path = path + '.gz'
+    if os.path.exists(gz_path):
+        return gz_path
+    if os.path.exists(path):
+        return path
+    return None
+
+
+def _merge_dict_from_disk(path, value):
+    if not isinstance(value, dict):
+        return None
+    actual = _actual_archive_path(path)
+    if not actual:
+        return None
+    try:
+        opener = gzip.open if actual.endswith('.gz') else open
+        with opener(actual, 'rt', encoding='utf-8') as sf:
+            disk_val = json.load(sf)
+        if isinstance(disk_val, dict):
+            merged = dict(disk_val)
+            merged.update(value)
+            return merged
+    except Exception:
+        pass
+    return None
+
+
 def _version(path):
     try:
-        actual = path + '.gz' if os.path.exists(path + '.gz') else path
+        actual = _actual_archive_path(path) or path
         stat = os.stat(actual)
         return actual, stat.st_mtime_ns, stat.st_size
     except OSError:
@@ -418,27 +446,19 @@ class EvaluationStore:
                 if not os.path.isabs(raw_path) or 'value' not in item:
                     raise ValueError('invalid recovery entry')
                 path = os.path.abspath(raw_path)
+                value = item['value']
                 expected = item.get('base_version')
                 current = _version(path)
                 expected = tuple(expected) if expected is not None else None
                 if current != expected:
-                    # 🛡️ 尝试自愈已变更的字典类型缓存 (如 stock_name_cache.json, latest.json)
-                    if isinstance(value, dict) and os.path.exists(path):
-                        try:
-                            opener = gzip.open if path.endswith('.gz') else open
-                            with opener(path, 'rt', encoding='utf-8') as sf:
-                                disk_val = json.load(sf)
-                            if isinstance(disk_val, dict):
-                                disk_val.update(value)
-                                value = disk_val
-                                expected = current
-                        except Exception:
-                            pass
-                    if current != expected:
+                    merged = _merge_dict_from_disk(path, value)
+                    if merged is not None:
+                        value = merged
+                        expected = current
+                    else:
                         stale_entry = True
                         unresolved.append(item)
                         continue
-                value = item['value']
                 with self._lock:
                     existing = self._cache.get(path)
                     if existing and existing.get('dirty'):
@@ -501,7 +521,7 @@ class EvaluationStore:
 
     def _flush_pending(self, force=False):
         success = True
-        if not force and archive_window()[0] != 'close':
+        if archive_window()[0] != 'close':
             return False
         for path, value in self.pending(force=force):
             if not force and archive_window()[0] is None:
@@ -510,6 +530,8 @@ class EvaluationStore:
                 entry = self._cache.get(path, {})
                 writer = entry.get('writer')
                 on_commit = entry.get('on_commit')
+                expected_version = entry.get('version')
+                entry_kind = entry.get('kind')
             if writer is None:
                 success = False
                 continue
@@ -517,56 +539,46 @@ class EvaluationStore:
                 from ats.persistence_lock import directory_write_lock
                 with directory_write_lock(os.path.join(os.path.dirname(path), '.archive-checkpoint')):
                     window, day = archive_window()
-                    if window is None and not force:
+                    if window != 'close':
+                        success = False
                         break
-                    current_ver = _version(path)
-                    if (entry.get('kind') != 'append'
-                            and not os.path.basename(path).startswith('next_day_anomaly_eval_')
-                            and current_ver != entry.get('version')):
-                        # 🛡️ 尝试自愈字典类型文件 (如 stock_name_cache.json, latest.json)
-                        resolved = False
-                        if isinstance(value, dict) and os.path.exists(path):
-                            try:
-                                opener = gzip.open if path.endswith('.gz') else open
-                                with opener(path, 'rt', encoding='utf-8') as sf:
-                                    disk_val = json.load(sf)
-                                if isinstance(disk_val, dict):
-                                    disk_val.update(value)
-                                    value = disk_val
-                                    written = writer(path, value)
-                                    if written is not False:
-                                        self.committed(path, value, written=True)
-                                        resolved = True
-                            except Exception:
-                                pass
-                        if not resolved:
-                            import logging
-                            now_mono = time.monotonic()
-                            last_warn = entry.get('_last_conflict_warn', 0)
-                            if now_mono - last_warn >= 300:
-                                entry['_last_conflict_warn'] = now_mono
-                                logging.getLogger('ATS.ArchiveCache').error(
-                                    'Archive conflict retained for recovery: %s', path)
-                            success = False
-                            continue
-                    if window == 'close':
+                    if not force:
                         stamp = self._latest_write_ts(path)
                         if stamp and time.time() - stamp < WRITE_INTERVAL:
                             continue
-                    if not force and window == 'market':
-                        stamp = self._latest_write_ts(path)
-                        elapsed = max(0.0, time.time() - stamp)
-                        if stamp and elapsed < WRITE_INTERVAL:
+                    current_ver = _version(path)
+                    resolved_from = None
+                    if (entry_kind != 'append'
+                            and not os.path.basename(path).startswith('next_day_anomaly_eval_')
+                            and current_ver != expected_version):
+                        merged = _merge_dict_from_disk(path, value)
+                        if merged is not None:
+                            resolved_from = value
+                            value = merged
+                        else:
+                            import logging
+                            now_mono = time.monotonic()
+                            should_warn = False
                             with self._lock:
-                                if path in self._cache:
-                                    self._cache[path]['last_write'] = time.monotonic() - elapsed
+                                cached_entry = self._cache.get(path)
+                                if cached_entry is not None:
+                                    last_warn = cached_entry.get('_last_conflict_warn', 0)
+                                    if now_mono - last_warn >= 300:
+                                        cached_entry['_last_conflict_warn'] = now_mono
+                                        should_warn = True
+                                else:
+                                    should_warn = True
+                            if should_warn:
+                                logging.getLogger('ATS.ArchiveCache').error(
+                                    'Archive conflict retained for recovery: %s', path)
+                            success = False
                             continue
                     original = safe_deepcopy(value) if os.path.basename(path).startswith('next_day_anomaly_eval_') else None
                     written = writer(path, value)
                     if written is False:
                         success = False
                         continue  # Keep dirty data and receipts available for retry.
-                    self.committed(path, value, written is not False, original=original)
+                    self.committed(path, value, written is not False, original=original, resolved_from=resolved_from)
                 if on_commit is not None and written is not False:
                     on_commit(value)
             except Exception:
@@ -575,7 +587,7 @@ class EvaluationStore:
                 logging.getLogger('ATS.ArchiveCache').exception('Archive deferred: %s', path)
         return success
 
-    def committed(self, path, value, written=True, original=None):
+    def committed(self, path, value, written=True, original=None, resolved_from=None):
         path = os.path.abspath(path)
         new_version = _version(path)
         while True:
@@ -604,6 +616,12 @@ class EvaluationStore:
                 else:
                     new_value = safe_deepcopy(current_value)
                     merge_evaluations(value, new_value)
+                compare_value = value
+            elif resolved_from is not None:
+                if current_value == resolved_from:
+                    new_value = safe_deepcopy(value)
+                else:
+                    new_value = current_value
                 compare_value = value
             else:
                 new_value = current_value

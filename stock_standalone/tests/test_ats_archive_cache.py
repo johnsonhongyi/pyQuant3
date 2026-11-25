@@ -786,3 +786,77 @@ def test_pioneer_single_and_double_click_dispatch_once():
     CapitalDragonPanel._on_pioneer_clicked(panel, '688185', '测试')
     CapitalDragonPanel._on_pioneer_double_clicked(panel, '688185', '测试')
     assert linked == opened == notified == [('688185', '测试')]
+
+
+def test_dict_conflict_auto_heals_from_gzip_disk_and_clears_dirty(tmp_path, monkeypatch, caplog):
+    clock = [2000.0]
+    wall = [10000.0]
+    monkeypatch.setattr(cache.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(cache.time, 'time', lambda: wall[0])
+    monkeypatch.setattr(cache, 'archive_window', lambda: ('close', '2026-11-25'))
+    path = str(tmp_path / 'stock_name_cache.json')
+    archive.write_json_gzip(path, {'000001': '平安银行'})
+    os.utime(path + '.gz', (wall[0] - cache.WRITE_INTERVAL - 5, wall[0] - cache.WRITE_INTERVAL - 5))
+
+    store = cache.EvaluationStore()
+    store._started = True
+    store.put(path, {'833873': '中设咨询'}, archive.write_json_gzip)
+
+    # Simulate external process updating .json.gz before flush
+    archive.write_json_gzip(path, {'000001': '平安银行', '835368': '连城数控'})
+    os.utime(path + '.gz', (wall[0] - cache.WRITE_INTERVAL - 1, wall[0] - cache.WRITE_INTERVAL - 1))
+    clock[0] += cache.WRITE_INTERVAL
+
+    with caplog.at_level('ERROR', logger='ATS.ArchiveCache'):
+        assert store.flush() is True
+    assert not any('Archive conflict retained for recovery' in r.message for r in caplog.records)
+    assert store._cache[path]['dirty'] is False
+    with gzip.open(path + '.gz', 'rt', encoding='utf-8') as stream:
+        assert json.load(stream) == {'000001': '平安银行', '835368': '连城数控', '833873': '中设咨询'}
+    assert store.read(path, {}) == {'000001': '平安银行', '835368': '连城数控', '833873': '中设咨询'}
+
+
+def test_restore_recovery_heals_dict_conflict_without_unbound_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache, 'archive_window', lambda: ('close', '2026-11-25'))
+    path = str(tmp_path / 'latest.json')
+    recovery_path = str(tmp_path / '.ats_archive_recovery.json.gz')
+    archive.write_json_gzip(path, {'k1': 1})
+
+    store = cache.EvaluationStore()
+    store._started = True
+    store.put(path, {'k2': 2}, archive.write_json_gzip)
+    assert store.persist_recovery(recovery_path) is True
+
+    # Peer modifies .json.gz on disk after recovery journal was persisted
+    archive.write_json_gzip(path, {'k1': 1, 'k3': 3})
+
+    restored_store = cache.EvaluationStore()
+    restored_store._started = True
+    assert restored_store.restore_recovery(recovery_path) == 1
+    assert restored_store._recovery_unresolved == []
+    assert restored_store.peek(path) == {'k1': 1, 'k3': 3, 'k2': 2}
+
+
+def test_non_dict_conflict_throttles_error_log_to_300s(tmp_path, monkeypatch, caplog):
+    clock = [2000.0]
+    wall = [10000.0]
+    monkeypatch.setattr(cache.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(cache.time, 'time', lambda: wall[0])
+    monkeypatch.setattr(cache, 'archive_window', lambda: ('close', '2026-11-25'))
+    path = str(tmp_path / 'list_data.json')
+
+    store = cache.EvaluationStore()
+    store._started = True
+    store.put(path, [1, 2], archive.write_json_gzip)
+    archive.write_json_gzip(path, [9, 9])
+    os.utime(path + '.gz', (wall[0] - cache.WRITE_INTERVAL - 10, wall[0] - cache.WRITE_INTERVAL - 10))
+    clock[0] += cache.WRITE_INTERVAL
+
+    with caplog.at_level('ERROR', logger='ATS.ArchiveCache'):
+        assert store.flush(force=True) is False
+        clock[0] += 30
+        assert store.flush(force=True) is False
+        assert sum('Archive conflict retained for recovery' in r.message for r in caplog.records) == 1
+        clock[0] += 301
+        assert store.flush(force=True) is False
+        assert sum('Archive conflict retained for recovery' in r.message for r in caplog.records) == 2
