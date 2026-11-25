@@ -2951,8 +2951,8 @@ class AntigravityAccountManagerDialog(QDialog):
     def __init__(self, parent=None, auto_fetch: bool = True):
         super().__init__(parent)
         self.setWindowTitle("🚀 Antigravity 多账户极速管理与 AI 配额总览")
-        self.resize(820, 680)
-        self.setMinimumSize(700, 560)
+        self.resize(900, 700)
+        self.setMinimumSize(520, 520)
         self.quota_worker = None
         self._quota_request_id = 0
         self._switch_request_id = 0
@@ -2961,6 +2961,9 @@ class AntigravityAccountManagerDialog(QDialog):
         self._active_workers = set()
         self._force_closing = False
         self.account_cards = {} # email -> {widgets}
+        self._app_cards_list = []
+        self._ide_cards_list = []
+        self._grid_cols_cache = {"app": 0, "ide": 0}
         self._countdown_timer = QtCore.QTimer(self)
         self._countdown_timer.timeout.connect(self._update_all_card_countdowns)
         self.init_ui()
@@ -3046,6 +3049,57 @@ class AntigravityAccountManagerDialog(QDialog):
         self._update_all_card_countdowns()
         if hasattr(self, '_countdown_timer') and not self._countdown_timer.isActive():
             self._countdown_timer.start(15000)
+        QtCore.QTimer.singleShot(0, self._relayout_all_grids)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout_all_grids()
+        QtCore.QTimer.singleShot(0, self._relayout_all_grids)
+
+    def _calc_grid_columns(self, scroll_area: QScrollArea) -> int:
+        """根据滚动区可用宽度自适应计算卡片列数（1 / 2 / 3 列）"""
+        avail_w = 0
+        if self.isVisible():
+            try:
+                if scroll_area is not None and scroll_area.viewport() is not None:
+                    avail_w = scroll_area.viewport().width()
+            except Exception:
+                avail_w = 0
+        if avail_w <= 100:
+            avail_w = max(360, self.width() - 80)
+        card_min_w = 340
+        spacing = 14
+        if avail_w >= card_min_w * 3 + spacing * 2:
+            return 3
+        if avail_w >= card_min_w * 2 + spacing:
+            return 2
+        return 1
+
+    def _relayout_grid(self, grid_layout: QGridLayout, cards: list, cols: int):
+        """按目标列数无损重排既有卡片（不销毁重建控件）"""
+        if not cards or grid_layout is None:
+            return
+        while grid_layout.count():
+            grid_layout.takeAt(0)
+        for c in range(max(4, cols + 1)):
+            grid_layout.setColumnStretch(c, 0)
+        for c in range(cols):
+            grid_layout.setColumnStretch(c, 1)
+        for idx, card in enumerate(cards):
+            grid_layout.addWidget(card, idx // cols, idx % cols)
+
+    def _relayout_all_grids(self, force: bool = False):
+        """窗口尺寸或 Tab 切换时自适应更新卡片网格列数"""
+        if not hasattr(self, "scroll_area_app"):
+            return
+        for role, scroll_area, grid_layout, cards in (
+            ("app", self.scroll_area_app, self.grid_layout_app, getattr(self, "_app_cards_list", [])),
+            ("ide", self.scroll_area_ide, self.grid_layout_ide, getattr(self, "_ide_cards_list", [])),
+        ):
+            cols = self._calc_grid_columns(scroll_area)
+            if force or cols != self._grid_cols_cache.get(role):
+                self._grid_cols_cache[role] = cols
+                self._relayout_grid(grid_layout, cards, cols)
 
     def init_ui(self):
         self.setStyleSheet("""
@@ -3108,19 +3162,24 @@ class AntigravityAccountManagerDialog(QDialog):
 
         self.lbl_probe_info = QLabel("⚡ 探针待命中...")
         self.lbl_probe_info.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_probe_info.setWordWrap(True)
+        self.lbl_probe_info.setMinimumWidth(0)
+        self.lbl_probe_info.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         top_bar.addWidget(self.lbl_probe_info, stretch=1)
 
         self.btn_refresh_quotas = QPushButton("🔄 极速刷新配额")
         self.btn_refresh_quotas.setStyleSheet("background-color: #0284c7; color: white; font-weight: bold; padding: 4px 10px; font-size: 11px;")
         self.btn_refresh_quotas.setToolTip("通过本地 127.0.0.1 探针极速拉取活跃账户最新配额与重置时间 (10~30ms)")
+        self.btn_refresh_quotas.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_refresh_quotas.clicked.connect(self.refresh_quotas_async)
-        top_bar.addWidget(self.btn_refresh_quotas)
+        top_bar.addWidget(self.btn_refresh_quotas, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
 
         self.btn_open_dir = QPushButton("📂 账户目录")
         self.btn_open_dir.setStyleSheet("padding: 4px 10px; font-size: 11px;")
         self.btn_open_dir.setToolTip("打开本地账户 JSON 文件存储目录")
+        self.btn_open_dir.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_open_dir.clicked.connect(self._open_accounts_dir)
-        top_bar.addWidget(self.btn_open_dir)
+        top_bar.addWidget(self.btn_open_dir, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
 
         layout.addLayout(top_bar)
 
@@ -3166,6 +3225,7 @@ class AntigravityAccountManagerDialog(QDialog):
 
         self.lbl_app_current = QLabel("当前使用: 检测中...")
         self.lbl_app_current.setStyleSheet("font-size: 12px; color: #cbd5e1; font-weight: 500;")
+        self.lbl_app_current.setMinimumWidth(0)
         app_header.addWidget(self.lbl_app_current, stretch=1)
 
         self.btn_backup_app = QPushButton("💾 备份客户端当前")
@@ -3178,10 +3238,12 @@ class AntigravityAccountManagerDialog(QDialog):
 
         self.scroll_area_app = QScrollArea()
         self.scroll_area_app.setWidgetResizable(True)
+        self.scroll_area_app.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll_content_app = QWidget()
         self.grid_layout_app = QGridLayout(self.scroll_content_app)
         self.grid_layout_app.setContentsMargins(4, 4, 4, 4)
         self.grid_layout_app.setSpacing(14)
+        self.grid_layout_app.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self.scroll_area_app.setWidget(self.scroll_content_app)
         tab_app_layout.addWidget(self.scroll_area_app, stretch=1)
 
@@ -3200,6 +3262,7 @@ class AntigravityAccountManagerDialog(QDialog):
 
         self.lbl_ide_current = QLabel("当前使用: 检测中...")
         self.lbl_ide_current.setStyleSheet("font-size: 12px; color: #cbd5e1; font-weight: 500;")
+        self.lbl_ide_current.setMinimumWidth(0)
         ide_header.addWidget(self.lbl_ide_current, stretch=1)
 
         self.btn_backup_ide = QPushButton("💾 备份 IDE 当前")
@@ -3212,14 +3275,17 @@ class AntigravityAccountManagerDialog(QDialog):
 
         self.scroll_area_ide = QScrollArea()
         self.scroll_area_ide.setWidgetResizable(True)
+        self.scroll_area_ide.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll_content_ide = QWidget()
         self.grid_layout_ide = QGridLayout(self.scroll_content_ide)
         self.grid_layout_ide.setContentsMargins(4, 4, 4, 4)
         self.grid_layout_ide.setSpacing(14)
+        self.grid_layout_ide.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self.scroll_area_ide.setWidget(self.scroll_content_ide)
         tab_ide_layout.addWidget(self.scroll_area_ide, stretch=1)
 
         self.tab_widget.addTab(self.tab_ide, "💻 Antigravity IDE")
+        self.tab_widget.currentChanged.connect(lambda _: QtCore.QTimer.singleShot(0, self._relayout_all_grids))
 
         layout.addWidget(self.tab_widget, stretch=1)
 
@@ -3245,6 +3311,8 @@ class AntigravityAccountManagerDialog(QDialog):
         btm_layout = QHBoxLayout()
         lbl_tip = QLabel("💡 提示：Antigravity 客户端 与 IDE 编辑器 已彻底解耦为独立 Tab。在对应 Tab 内切换账户将仅影响该端环境，互不干扰。")
         lbl_tip.setStyleSheet("color: #64748b; font-size: 11px;")
+        lbl_tip.setWordWrap(True)
+        lbl_tip.setMinimumWidth(0)
         btm_layout.addWidget(lbl_tip, stretch=1)
 
         self.btn_toggle_details = QPushButton("🔍 查看明细 ▼")
@@ -3264,8 +3332,9 @@ class AntigravityAccountManagerDialog(QDialog):
         按 target_role ("app" 或 "ide") 渲染各自的在用状态与专属切换按钮
         """
         frame = QFrame()
+        frame.setObjectName("agAccountCard")
         frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        frame.setMinimumWidth(320)
+        frame.setMinimumWidth(280)
 
         email = acc.get("email", "")
         masked_email = acc.get("masked_email", "")
@@ -3291,7 +3360,7 @@ class AntigravityAccountManagerDialog(QDialog):
                 badge_qss = "background-color: #27272a; color: #a1a1aa; font-weight: bold; border-radius: 4px; padding: 2px 6px; font-size: 11px;"
 
         frame.setStyleSheet(f"""
-            QFrame {{
+            QFrame#agAccountCard {{
                 {border_qss}
                 border-radius: 12px;
             }}
@@ -3325,9 +3394,11 @@ class AntigravityAccountManagerDialog(QDialog):
 
         name = acc.get("name") or "Antigravity User"
         lbl_name = QLabel(name)
-        lbl_name.setStyleSheet("font-size: 14px; font-weight: bold; color: #f8fafc;")
+        lbl_name.setStyleSheet("font-size: 14px; font-weight: bold; color: #f8fafc; border: none; background: transparent;")
+        lbl_name.setMinimumWidth(0)
         lbl_mail = QLabel(masked_email)
-        lbl_mail.setStyleSheet("font-size: 11px; color: #94a3b8;")
+        lbl_mail.setStyleSheet("font-size: 11px; color: #94a3b8; border: none; background: transparent;")
+        lbl_mail.setMinimumWidth(0)
         name_vbox.addWidget(lbl_name)
         name_vbox.addWidget(lbl_mail)
         header_layout.addLayout(name_vbox, stretch=1)
@@ -3335,6 +3406,7 @@ class AntigravityAccountManagerDialog(QDialog):
         # 右上角徽章
         lbl_badge = QLabel(badge_text)
         lbl_badge.setStyleSheet(badge_qss)
+        lbl_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         header_layout.addWidget(lbl_badge)
 
         card_vbox.addLayout(header_layout)
@@ -3342,26 +3414,27 @@ class AntigravityAccountManagerDialog(QDialog):
         # 分割线
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("background-color: #273349; max-height: 1px;")
+        sep.setStyleSheet("background-color: #273349; max-height: 1px; border: none;")
         card_vbox.addWidget(sep)
 
         # --- 1.5 官方原生共享池周限额监控面板 (Weekly Remaining) ---
         weekly_frame = QFrame()
+        weekly_frame.setObjectName("agWeeklyFrame")
         weekly_frame.setStyleSheet("""
-            QFrame {
+            QFrame#agWeeklyFrame {
                 background-color: #0b1120;
                 border: 1px solid #1e293b;
                 border-radius: 8px;
-                padding: 4px 8px;
             }
         """)
         weekly_vbox = QVBoxLayout(weekly_frame)
-        weekly_vbox.setContentsMargins(6, 4, 6, 4)
-        weekly_vbox.setSpacing(4)
+        weekly_vbox.setContentsMargins(10, 6, 10, 6)
+        weekly_vbox.setSpacing(5)
 
         weekly_title_box = QHBoxLayout()
         lbl_w_title = QLabel("📅 共享池周限额 (Weekly Remaining)")
         lbl_w_title.setStyleSheet("font-size: 11px; font-weight: bold; color: #38bdf8;")
+        lbl_w_title.setMinimumWidth(0)
         weekly_title_box.addWidget(lbl_w_title)
         weekly_title_box.addStretch()
         weekly_vbox.addLayout(weekly_title_box)
@@ -3376,17 +3449,21 @@ class AntigravityAccountManagerDialog(QDialog):
 
             lbl_tag = QLabel(f"{w_icon} {w_name}:")
             lbl_tag.setStyleSheet("font-size: 11px; color: #94a3b8; font-weight: 500;")
+            lbl_tag.setMinimumWidth(0)
             w_row.addWidget(lbl_tag)
+
+            w_row.addStretch()
 
             lbl_val = QLabel("-- %")
             lbl_val.setStyleSheet("font-size: 11px; color: #e2e8f0; font-weight: bold;")
+            lbl_val.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            lbl_val.setMinimumWidth(0)
             w_row.addWidget(lbl_val)
-            w_row.addStretch()
 
             w_bar = QProgressBar()
             w_bar.setRange(0, 100)
             w_bar.setValue(0)
-            w_bar.setFixedSize(65, 7)
+            w_bar.setFixedSize(56, 7)
             w_bar.setTextVisible(False)
             w_row.addWidget(w_bar)
 
@@ -3406,31 +3483,34 @@ class AntigravityAccountManagerDialog(QDialog):
         model_widgets = {}
         for m_key, m_label in model_rows:
             row_frame = QFrame()
+            row_frame.setObjectName("agModelRowFrame")
             row_frame.setStyleSheet("""
-                QFrame {
+                QFrame#agModelRowFrame {
                     background-color: #0f172a;
                     border: 1px solid #1e293b;
                     border-radius: 6px;
-                    padding: 3px 6px;
                 }
             """)
             row_h = QHBoxLayout(row_frame)
-            row_h.setContentsMargins(6, 4, 6, 4)
-            row_h.setSpacing(8)
+            row_h.setContentsMargins(10, 6, 10, 6)
+            row_h.setSpacing(6)
 
             lbl_m = QLabel(m_label)
             lbl_m.setStyleSheet("font-size: 11px; color: #cbd5e1; font-weight: 500;")
+            lbl_m.setMinimumWidth(0)
             row_h.addWidget(lbl_m)
             row_h.addStretch()
 
             lbl_quota = QLabel("-- %")
             lbl_quota.setStyleSheet("font-size: 11px; color: #94a3b8; font-weight: bold;")
+            lbl_quota.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            lbl_quota.setMinimumWidth(0)
             row_h.addWidget(lbl_quota)
 
             bar = QProgressBar()
             bar.setRange(0, 100)
             bar.setValue(0)
-            bar.setFixedSize(70, 8)
+            bar.setFixedSize(56, 8)
             bar.setTextVisible(False)
             row_h.addWidget(bar)
 
@@ -3653,11 +3733,12 @@ class AntigravityAccountManagerDialog(QDialog):
                 item.widget().deleteLater()
 
         self.account_cards.clear()
-        cols = 2
+        self._app_cards_list = []
+        self._ide_cards_list = []
 
         # 3. 渲染 Tab 1: Antigravity 独立客户端
         sorted_app = sorted(accounts, key=lambda a: (0 if a.get("email", "").lower() == (app_email or "").lower() else 1, -a.get("mtime", 0)))
-        for idx, acc in enumerate(sorted_app):
+        for acc in sorted_app:
             email = acc.get("email", "")
             is_active = bool(app_email and email.lower() == app_email.lower())
             acc_entry = cached_quotas.get(email.lower(), {})
@@ -3666,11 +3747,11 @@ class AntigravityAccountManagerDialog(QDialog):
                 quota_summary=acc_entry.get("quota_summary", {}),
                 target_role="app"
             )
-            self.grid_layout_app.addWidget(card, idx // cols, idx % cols)
+            self._app_cards_list.append(card)
 
         # 4. 渲染 Tab 2: Antigravity IDE 编辑器
         sorted_ide = sorted(accounts, key=lambda a: (0 if a.get("email", "").lower() == (ide_email or "").lower() else 1, -a.get("mtime", 0)))
-        for idx, acc in enumerate(sorted_ide):
+        for acc in sorted_ide:
             email = acc.get("email", "")
             is_active = bool(ide_email and email.lower() == ide_email.lower())
             acc_entry = cached_quotas.get(email.lower(), {})
@@ -3679,7 +3760,9 @@ class AntigravityAccountManagerDialog(QDialog):
                 quota_summary=acc_entry.get("quota_summary", {}),
                 target_role="ide"
             )
-            self.grid_layout_ide.addWidget(card, idx // cols, idx % cols)
+            self._ide_cards_list.append(card)
+
+        self._relayout_all_grids(force=True)
 
         # 5. 更新两端状态栏与运行态指示
         app_run = runtime_info.get("app_running", False)
@@ -3806,7 +3889,10 @@ class AntigravityAccountManagerDialog(QDialog):
                 self.reload_accounts(preferred_ide_email=email)
 
         masked_em = mask_email(email) if email else "已就绪"
-        self.lbl_probe_info.setText(f"✅ 探针极速探测成功 · 耗时: {latency}ms · 本地端口: {port} · 匹配账户: {masked_em}")
+        if res.get("mode") == "standalone_snapshot":
+            self.lbl_probe_info.setText(f"✅ Standalone 配额同步成功 · 耗时: {latency}ms · 匹配账户: {masked_em}（本地状态快照）")
+        else:
+            self.lbl_probe_info.setText(f"✅ 探针极速探测成功 · 耗时: {latency}ms · 本地端口: {port} · 匹配账户: {masked_em}")
 
         # 1. 批量同步刷新所有在线探测到的账户卡片
         if all_quotas:

@@ -470,10 +470,88 @@ def _pid_belongs_to_app(pid: int) -> bool:
     return False
 
 
-def _probe_app_live_email(timeout: float = 0.5) -> str:
-    """从 App 自己的 LanguageServer GetUserStatus 回读真实在线邮箱。"""
+def _has_app_standalone_language_server() -> bool:
+    """检测 Antigravity App 是否已拉起新版 --standalone LanguageServer 进程。"""
     try:
+        import psutil
+        for p in psutil.process_iter(['pid', 'name', 'cmdline']):
+            try:
+                pname = (p.info.get('name') or '').lower()
+                if 'language_server' not in pname:
+                    continue
+                cmd = p.info.get('cmdline') or []
+                has_csrf = any(
+                    c == '--csrf_token' or c.startswith('--csrf_token=')
+                    for c in cmd
+                )
+                if not has_csrf and '--standalone' in cmd and _pid_belongs_to_app(p.info['pid']):
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def _verify_app_standalone_session(expected_email: str = "") -> str:
+    """
+    校验新版 Antigravity App (2.35.1+ --standalone) 的真实在线会话：
+    1. Antigravity.exe 主进程运行中；
+    2. 其子进程 language_server.exe --standalone 已拉起；
+    3. app_storage.json 登录邮箱非空（state.vscdb 仅做宽松辅助验证，不强制一致）；
+    4. 若指定 expected_email 则 app_storage 邮箱必须匹配。
+
+    注意：不再强制要求 Windows Credential Manager 凭据可读（凭据不存在不代表账户离线，
+    只是无法备份；备份与在线校验是两个独立关注点）。
+    """
+    if not _is_antigravity_app_running():
+        return ""
+    if not _has_app_standalone_language_server():
+        return ""
+
+    app_login = _get_app_login_username()
+    if not app_login:
+        return ""
+
+    # state.vscdb 邮箱仅做宽松一致性检查：若 DB 有值且与 app_storage 不符才拒绝，
+    # DB 无值（App 刚启动/切换后 vscdb 尚未写入）时不阻断。
+    try:
+        db_data = read_db_data(OLD_DB_PATH) if os.path.exists(OLD_DB_PATH) else {}
+        db_detail = parse_account_detail(db_data.get("antigravityAuthStatus"))
+        db_email = (db_detail.get("email") or "").strip().lower()
+        if db_email and db_email != app_login:
+            logger.debug(
+                f"_verify_app_standalone_session: vscdb email {db_email!r} != app_login {app_login!r}"
+            )
+            return ""
+    except Exception:
+        pass  # vscdb 不可读时不阻断
+
+    exp = str(expected_email or "").strip().lower()
+    if exp and app_login != exp:
+        return ""
+    return app_login
+
+
+def _probe_app_live_email(timeout: float = 0.5) -> str:
+    """从 App 自己的 LanguageServer GetUserStatus 回读真实在线邮箱（兼容 Standalone 模式）。
+
+    优先路径：Standalone 模式下直接走多因子会话校验（快速，< 100ms），
+    避免 fetch_antigravity_quotas 耗时 1-2s 拖慢切换与备份流程。
+    """
+    try:
+        # 快速路径：App 在线且已拉起 standalone LS，直接多因子校验，不走慢速 RPC 探针
+        if _is_antigravity_app_running() and _has_app_standalone_language_server():
+            standalone_email = _verify_app_standalone_session()
+            if standalone_email:
+                return standalone_email
+
         result = fetch_antigravity_quotas(target_email="", timeout=timeout)
+        # 若 quotas 探针返回非 running 状态，再尝试 standalone 多因子校验（作为兜底）
+        if result.get("mode") in ("not_running", "standalone_no_csrf", "standalone_snapshot"):
+            standalone_email = _verify_app_standalone_session()
+            if standalone_email:
+                return standalone_email
         discovered = result.get("all_accounts_quotas") or {}
         for email, info in discovered.items():
             pid = info.get("target_pid")
@@ -604,14 +682,37 @@ def _launch_antigravity_app() -> bool:
 
 
 def _wait_for_app_live_email(expected_email: str, timeout: float = 10.0) -> str:
+    """等待 App 在线并返回当前登录邮箱。
+
+    Standalone 模式优化：直接走 _verify_app_standalone_session（< 100ms/次），
+    避免每次轮询都调用耗时 ~1s 的 _probe_app_live_email（内含 fetch_antigravity_quotas）。
+    仅在 App 进程不满足 standalone 检测条件时，才降级使用慢速 _probe_app_live_email。
+    """
     expected = str(expected_email or "").strip().lower()
     deadline = time.monotonic() + max(1.0, timeout)
     last_email = ""
+    standalone_first_ok_at = None
     while time.monotonic() < deadline:
-        last_email = _probe_app_live_email(timeout=0.45)
+        # Standalone 模式快速路径：直接多因子校验，不走慢速 quotas RPC
+        if _has_app_standalone_language_server():
+            last_email = _verify_app_standalone_session(expected)
+        else:
+            last_email = _probe_app_live_email(timeout=0.45)
+
         if last_email and (not expected or last_email == expected):
-            return last_email
-        time.sleep(0.4)
+            if _has_app_standalone_language_server():
+                # Standalone 模式额外确认稳定存活 1.2s，防止 App 刚起来瞬间崩溃
+                if standalone_first_ok_at is None:
+                    standalone_first_ok_at = time.monotonic()
+                elif time.monotonic() - standalone_first_ok_at >= 1.2:
+                    return last_email
+            else:
+                return last_email
+        else:
+            standalone_first_ok_at = None
+        time.sleep(0.3)
+    if last_email and (not expected or last_email == expected) and standalone_first_ok_at is not None:
+        return last_email
     return last_email
 
 
@@ -1391,6 +1492,7 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
         return False, "目标账户缺少有效邮箱"
 
     app_running_before = _is_antigravity_app_running()
+    # Standalone 模式下 _probe_app_live_email 直接走快速多因子校验，< 100ms
     live_before = (
         _probe_app_live_email(timeout=0.45)
         if app_running_before
@@ -1398,11 +1500,23 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
     )
     profile = _load_app_profile(email, accounts_dir)
 
-    # 当前真实在线账户可以就地补建 App Profile；其它账户必须已有安全凭据快照。
-    if live_before == email and not _has_app_credential_snapshot(profile):
-        ok, msg, _ = backup_current_app_account(accounts_dir=accounts_dir)
-        return ok, msg
-    if live_before == email and _has_app_credential_snapshot(profile):
+    # 当前已是目标账户，直接就地确保凭据已建档（不走慢速 backup_current_app_account）。
+    if live_before == email:
+        if not _has_app_credential_snapshot(profile):
+            # 尝试快速建档：直接捕获当前凭据并保存 profile（不重启 App）
+            cred_snap = _capture_app_credential_snapshot()
+            if cred_snap:
+                db_data = read_db_data(OLD_DB_PATH) if os.path.exists(OLD_DB_PATH) else {}
+                _save_app_profile(
+                    email, db_data, accounts_dir,
+                    credential_snapshot=cred_snap, live_verified=True,
+                )
+                return True, (
+                    f"{mask_email(email)} 已是当前在线账户，已就地建立 App Profile 安全凭据。"
+                )
+            # 凭据无法捕获时才走完整备份（不常见）
+            ok, msg, _ = backup_current_app_account(accounts_dir=accounts_dir)
+            return ok, msg
         return True, f"{mask_email(email)} 已是 Antigravity App 当前真实在线账户"
 
     if not _has_app_credential_snapshot(profile):
@@ -1429,13 +1543,8 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
             f"认证快照属于 {mask_email(auth_email)}"
         )
 
-    # 回滚必须也能恢复当前 Windows 凭据，否则不执行风险切换。
-    previous_credential = _capture_app_credential_snapshot()
-    if not previous_credential:
-        return False, (
-            "当前 gemini:antigravity 系统凭据无法安全备份，已取消切换；"
-            "未对 App 或 IDE 做任何修改。"
-        )
+    # 若当前系统存在 Windows 凭据则采集用于失败回滚；若不存在（如未登录/已被清理）不阻断切换。
+    previous_credential = _capture_app_credential_snapshot() or {}
 
     # 切换前重新确认运行态：已打开则必须先完整退出；未打开则直接准备新状态。
     was_running = _is_antigravity_app_running()
@@ -1537,7 +1646,7 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
         except Exception:
             rollback_ok = False
 
-        if not _restore_app_credential_snapshot(previous_credential):
+        if previous_credential and not _restore_app_credential_snapshot(previous_credential):
             rollback_ok = False
 
         if was_running:
@@ -1992,6 +2101,217 @@ def parse_quota_summary(summary_data: dict) -> dict:
     return res if has_valid_data else {}
 
 
+def _extract_quotas_from_user_status_b64(b64_str: str) -> dict:
+    """从 state.vscdb / 账户 JSON 的 userStatusProtoBinaryBase64 中无依赖解析模型配额快照。"""
+    if not b64_str or not isinstance(b64_str, str):
+        return {}
+    import base64
+    import struct
+    from datetime import datetime as _dt, timezone as _tz
+
+    def _read_varint(buf: bytes, pos: int):
+        res, shift = 0, 0
+        while pos < len(buf):
+            b = buf[pos]
+            pos += 1
+            res |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        return res, pos
+
+    def _parse_fields(buf: bytes):
+        pos, fields = 0, []
+        n = len(buf)
+        while pos < n:
+            tag, pos = _read_varint(buf, pos)
+            fn, wt = tag >> 3, tag & 7
+            if wt == 0:
+                v, pos = _read_varint(buf, pos)
+                fields.append((fn, wt, v))
+            elif wt == 1:
+                if pos + 8 > n:
+                    break
+                fields.append((fn, wt, buf[pos:pos + 8]))
+                pos += 8
+            elif wt == 2:
+                ln, pos = _read_varint(buf, pos)
+                if ln < 0 or pos + ln > n:
+                    break
+                fields.append((fn, wt, buf[pos:pos + ln]))
+                pos += ln
+            elif wt == 5:
+                if pos + 4 > n:
+                    break
+                fields.append((fn, wt, buf[pos:pos + 4]))
+                pos += 4
+            else:
+                break
+        return fields
+
+    try:
+        raw = base64.b64decode(b64_str)
+    except Exception:
+        return {}
+
+    parsed_models = []
+    seen_labels = set()
+
+    def _scan(buf: bytes, depth: int = 0):
+        if depth > 6:
+            return
+        try:
+            fs = _parse_fields(buf)
+        except Exception:
+            return
+        strs = [v.decode("utf-8", "ignore") for _, wt, v in fs if wt == 2 and 3 <= len(v) < 80]
+        label = next((s for s in strs if any(k in s for k in ("Gemini", "Claude", "GPT-")) and s.isprintable()), None)
+        if label and label not in seen_labels:
+            for _, wt, v in fs:
+                if wt == 2 and 2 <= len(v) <= 48:
+                    sub = _parse_fields(v)
+                    f32s = [struct.unpack("<f", sv)[0] for _, swt, sv in sub if swt == 5 and len(sv) == 4]
+                    ts_iso = ""
+                    for _, swt, sv in sub:
+                        if swt == 2 and 4 <= len(sv) <= 16:
+                            tf = _parse_fields(sv)
+                            secs = next((tv for tfn, twt, tv in tf if tfn == 1 and twt == 0), None)
+                            if secs and 1700000000 < secs < 2100000000:
+                                ts_iso = _dt.fromtimestamp(secs, _tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                break
+                    if f32s or ts_iso:
+                        rem_frac = float(f32s[0]) if f32s else 1.0
+                        rem_frac = max(0.0, min(1.0, rem_frac))
+                        diff_sec, reset_desc = format_time_until_reset(ts_iso)
+                        if ts_iso and diff_sec <= 0:
+                            rem_frac = 1.0
+                        rem_pct = round(rem_frac * 100.0, 1)
+                        seen_labels.add(label)
+                        parsed_models.append({
+                            "label": label,
+                            "remaining_fraction": rem_frac,
+                            "remaining_pct": rem_pct,
+                            "reset_time": ts_iso,
+                            "reset_desc": reset_desc,
+                            "diff_sec": diff_sec,
+                        })
+                        return
+        for _, wt, v in fs:
+            if wt == 2 and len(v) > 4:
+                _scan(v, depth + 1)
+
+    _scan(raw)
+    if not parsed_models:
+        return {}
+
+    groups = {
+        "Claude": {"remaining_fraction": 1.0, "remaining_pct": 100.0, "reset_time": "", "reset_desc": "未知", "models": []},
+        "Gemini Pro": {"remaining_fraction": 1.0, "remaining_pct": 100.0, "reset_time": "", "reset_desc": "未知", "models": []},
+        "Gemini Flash": {"remaining_fraction": 1.0, "remaining_pct": 100.0, "reset_time": "", "reset_desc": "未知", "models": []},
+        "GPT-OSS": {"remaining_fraction": 1.0, "remaining_pct": 100.0, "reset_time": "", "reset_desc": "未知", "models": []},
+    }
+    for m_entry in parsed_models:
+        cat = categorize_model_label(m_entry["label"])
+        if cat in groups:
+            grp = groups[cat]
+            grp["models"].append(m_entry)
+            if len(grp["models"]) == 1 or m_entry["remaining_fraction"] < grp["remaining_fraction"]:
+                grp["remaining_fraction"] = m_entry["remaining_fraction"]
+                grp["remaining_pct"] = m_entry["remaining_pct"]
+                grp["reset_time"] = m_entry["reset_time"]
+                grp["reset_desc"] = m_entry["reset_desc"]
+
+    quota_summary = {
+        "gemini": {
+            "displayName": "Gemini Models",
+            "models_desc": "Gemini Flash / Gemini Pro",
+            "weekly": dict(groups["Gemini Pro"], diff_sec=0.0),
+            "5h": dict(groups["Gemini Pro"], diff_sec=0.0),
+        },
+        "claude_gpt": {
+            "displayName": "Claude and GPT models",
+            "models_desc": "Claude Opus / Sonnet / GPT-OSS",
+            "weekly": dict(groups["Claude"], diff_sec=0.0),
+            "5h": dict(groups["Claude"], diff_sec=0.0),
+        },
+    }
+    for m_key in ("Gemini Pro", "Gemini Flash"):
+        groups[m_key]["weekly"] = quota_summary["gemini"]["weekly"]
+        groups[m_key]["5h"] = quota_summary["gemini"]["5h"]
+    for m_key in ("Claude", "GPT-OSS"):
+        groups[m_key]["weekly"] = quota_summary["claude_gpt"]["weekly"]
+        groups[m_key]["5h"] = quota_summary["claude_gpt"]["5h"]
+
+    return {
+        "groups": groups,
+        "quota_summary": quota_summary,
+        "models": parsed_models,
+    }
+
+
+def _collect_standalone_quotas(wanted_email: str, curr_email: str) -> dict:
+    """在 Standalone 模式无 CLI CSRF Token 时，从本地 state.vscdb 与已保存账户解析最新配额快照。"""
+    discovered = {}
+    cached = get_cached_quotas()
+
+    # 1. 从所有已备份账户提取 userStatusProtoBinaryBase64（作为缺省缓存补齐）
+    for acc in list_accounts(auto_discover=False):
+        em = (acc.get("email") or "").strip().lower()
+        if not em:
+            continue
+        auth_raw = (acc.get("data") or {}).get("antigravityAuthStatus")
+        detail = parse_account_detail(auth_raw) if auth_raw else {}
+        b64 = detail.get("userStatusProtoBinaryBase64") or ""
+        if not b64:
+            # 旧账户 JSON 无配额快照时，回退读取 App Profile（切换/备份成功后会写入最新快照）
+            prof_auth = _load_app_profile(em).get("antigravityAuthStatus")
+            b64 = (parse_account_detail(prof_auth) if prof_auth else {}).get(
+                "userStatusProtoBinaryBase64"
+            ) or ""
+        parsed = _extract_quotas_from_user_status_b64(b64) if b64 else {}
+        if parsed:
+            discovered[em] = {
+                "server_email": em,
+                "groups": parsed["groups"],
+                "quota_summary": parsed["quota_summary"],
+                "models": parsed["models"],
+            }
+            if em not in cached:
+                save_cached_quota(em, parsed["groups"], quota_summary=parsed["quota_summary"])
+        elif em in cached:
+            c_entry = cached[em]
+            discovered[em] = {
+                "server_email": em,
+                "groups": c_entry.get("groups", {}),
+                "quota_summary": c_entry.get("quota_summary", {}),
+                "models": [
+                    mo
+                    for g in (c_entry.get("groups") or {}).values()
+                    if isinstance(g, dict)
+                    for mo in (g.get("models") or [])
+                ],
+            }
+
+    # 2. 优先用当前 App state.vscdb 的最新快照覆盖对应账户
+    if os.path.exists(OLD_DB_PATH):
+        db_data = read_db_data(OLD_DB_PATH)
+        auth_raw = db_data.get("antigravityAuthStatus")
+        detail = parse_account_detail(auth_raw) if auth_raw else {}
+        db_email = (detail.get("email") or _get_app_login_username() or "").strip().lower()
+        b64 = detail.get("userStatusProtoBinaryBase64") or ""
+        parsed = _extract_quotas_from_user_status_b64(b64) if b64 else {}
+        if db_email and parsed:
+            discovered[db_email] = {
+                "server_email": db_email,
+                "groups": parsed["groups"],
+                "quota_summary": parsed["quota_summary"],
+                "models": parsed["models"],
+            }
+            save_cached_quota(db_email, parsed["groups"], quota_summary=parsed["quota_summary"])
+
+    return discovered
+
+
 def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> dict:
     """
     【极速探针】：通过本地 Connect-RPC 探测运行中的 LanguageServer，
@@ -2013,6 +2333,7 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
 
     # 1. 搜寻系统中所有运行中的 language_server 进程及其 csrf_token，按创建时间倒序排查
     pids_tokens = []
+    standalone_app_ls_found = False
     try:
         import psutil
         for p in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
@@ -2029,6 +2350,8 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
                             csrf = c.split('=', 1)[1]
                     if csrf:
                         pids_tokens.append((pid, csrf, p.info.get('create_time', 0)))
+                    elif '--standalone' in cmd and _pid_belongs_to_app(pid):
+                        standalone_app_ls_found = True
             except Exception:
                 pass
         pids_tokens.sort(key=lambda x: x[2], reverse=True)
@@ -2036,6 +2359,45 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
         logger.debug(f"psutil 检测进程异常: {e}")
 
     if not pids_tokens:
+        if standalone_app_ls_found:
+            discovered = _collect_standalone_quotas(wanted_email, curr_email)
+            # 显式指定目标账户时按目标；否则以 App 自身登录账户为准（而非 IDE 当前账户）
+            app_login = (_get_app_login_username() or "").strip().lower()
+            active_app_email = (
+                (wanted_email if explicit_target and wanted_email in discovered else "")
+                or (app_login if app_login in discovered else "")
+                or (wanted_email if wanted_email in discovered else "")
+                or app_login
+                or wanted_email
+                or curr_email
+            )
+            target_match = discovered.get(active_app_email) or (
+                next(iter(discovered.values()), None) if discovered else None
+            )
+            if target_match:
+                return {
+                    "success": True,
+                    "mode": "standalone_snapshot",
+                    "error": None,
+                    "account_email": target_match.get("server_email", active_app_email),
+                    "target_pid": None,
+                    "target_port": None,
+                    "latency_ms": int((time.time() - t0) * 1000),
+                    "groups": target_match.get("groups", {}),
+                    "quota_summary": target_match.get("quota_summary", {}),
+                    "models": target_match.get("models", []),
+                    "all_accounts_quotas": discovered,
+                }
+            return {
+                "success": False,
+                "mode": "standalone_no_csrf",
+                "error": "Antigravity 客户端运行中（Standalone 模式未暴露 CLI Token，且本地暂无可用配额快照）",
+                "account_email": wanted_email or curr_email,
+                "latency_ms": int((time.time() - t0) * 1000),
+                "groups": {},
+                "models": [],
+                "all_accounts_quotas": {}
+            }
         return {
             "success": False,
             "mode": "not_running",
