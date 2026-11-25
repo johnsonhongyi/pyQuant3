@@ -38,6 +38,7 @@ class MarketStateBus:
         self._df_filtered_res = pd.DataFrame() # 过滤后的 UI DataFrame (Resampled, 用于展示)
         self._version = 0
         self._timestamp = 0
+        self._resample_ui = None
         self._observers = []
 
     def register_observer(self, callback):
@@ -48,7 +49,7 @@ class MarketStateBus:
         self._initialized = True
     
     def publish(self, df_all, df_filtered=None, df_all_res=None, df_filtered_res=None,
-                copy_data=True):
+                copy_data=True, resample_ui=None):
         """
         生产者调用（通常在 update_tree 或 fetch_and_process 线程中）
         覆盖式发布。默认复制以隔离调用方；独占快照的生产者可转移所有权以避免重复深拷贝。
@@ -81,6 +82,7 @@ class MarketStateBus:
                 self._df_all_res, self._df_filtered_res = frozen_res, frozen_filtered_res
                 self._version += 1
                 self._timestamp = time.time()
+                self._resample_ui = resample_ui
                 current_version = self._version
             
         # ⚠️ 【死锁修复】将观察者回调移出 data_lock 锁范围 (AB-BA Deadlock Fix)
@@ -117,6 +119,14 @@ class MarketStateBus:
     def get_latest_version(self):
         with self._data_lock:
             return self._version
+
+    def get_latest_dual_with_context(self, since_version=0):
+        """Return both tracks and their producing period under the same lock."""
+        with self._data_lock:
+            if self._version <= since_version:
+                return None
+            return (self._version, self._df_all, self._df_filtered, self._timestamp,
+                    self._df_all_res, self._df_filtered_res, self._resample_ui)
 
 class AtomicStateStore:
     """

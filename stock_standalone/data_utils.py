@@ -3341,7 +3341,8 @@ def fetch_and_process(
     duration_sleep_time: int = 120,
     ramdisk_dir: str = cct.get_ramdisk_dir(),
     status_callback: Callable[[], Any] = None,  # 新增回调参数
-    single = False
+    single = False,
+    ordered_delivery = False
 ) -> None:
     """
     fetch_and_process 任务函数
@@ -3377,6 +3378,9 @@ def fetch_and_process(
     logger.info(f"子进程开始，日志等级: {log_level.value if hasattr(log_level, 'value') else log_level} duration_sleep_time:{duration_sleep_time}")
     print(f'single:{single}')
     START_INIT = 0
+    import uuid
+    quote_session_id = uuid.uuid4().hex
+    quote_batch_sequence = 0
     g_values = cct.GlobalValues(shared_dict)
     resample = g_values.getkey("resample") or "d"
     market = g_values.getkey("market", marketInit)
@@ -3411,6 +3415,7 @@ def fetch_and_process(
     last_market_source_audit = None
     last_market_source_audit_at = 0.0
     last_queue_backpressure_log = 0.0
+    last_rank_diagnostic = float('-inf')
     parent_pid = os.getppid()
     from sys_utils import is_process_alive
 
@@ -3585,6 +3590,10 @@ def fetch_and_process(
                                 failure_reason = f"persisted table missing: {table}"
                                 logger.error(f"[INIT-PERSIST-FAILED] {res_m} 表 {table} 未落盘")
                                 break
+                            # 已完成落盘验证，不让非当前周期的宽表占据整个盘前批次。
+                            del persisted
+                            if res_m != resample:
+                                tdd.release_tdx_static_memory_table(table)
                         except Exception as init_error:
                             init_persisted = False
                             failed_resample = res_m
@@ -3811,6 +3820,11 @@ def fetch_and_process(
 
             with timed_ctx("complete_indicators_pipeline", warn_ms=3000):
                 top_all = complete_indicators_pipeline(top_all, logger, resample, status_callback)
+            quote_batch_sequence += 1
+            quote_batch_id = (quote_session_id, cct.get_today(), str(market), quote_batch_sequence)
+            if top_all is not None:
+                top_all.attrs['quote_batch_id'] = quote_batch_id
+                top_all.attrs['quote_track'] = str(resample)
             df_allDF[resample] = top_all
 
             if top_all is not None and not top_all.empty:
@@ -3877,6 +3891,9 @@ def fetch_and_process(
 
                 with timed_ctx("complete_indicators_pipeline", warn_ms=3000):
                     top_all_res = complete_indicators_pipeline(top_all_res, logger, resample_res, status_callback)
+                if top_all_res is not None:
+                    top_all_res.attrs['quote_batch_id'] = quote_batch_id
+                    top_all_res.attrs['quote_track'] = str(resample_res)
                 df_allDF[resample_res] = top_all_res
 
                 if top_all_res is not None and not top_all_res.empty:
@@ -3963,10 +3980,25 @@ def fetch_and_process(
                 'linkage_quote_statuses': linkage_statuses,
                 'linkage_favorites_revision': linkage_favorites_revision,
             }
+            if ordered_delivery:
+                data_packet['_ordered_shadow_enabled'] = True
             try:
-                # Snapshots are latest-value state. Never stall the market worker for
-                # seconds behind a Tk consumer that is already falling behind.
-                queue.put_nowait(data_packet)
+                if ordered_delivery:
+                    # Serialise synchronously: Queue's feeder must not observe a
+                    # later mutation of the market or its cached dataframes.
+                    import pickle
+                    payload = pickle.dumps(data_packet, protocol=pickle.HIGHEST_PROTOCOL)
+                    if len(payload) > 128 * 1024 * 1024:
+                        logger.error('[MarketIPC] continuity gap batch=%s reason=packet_too_large bytes=%s',
+                                     quote_batch_id, len(payload))
+                    else:
+                        try:
+                            queue.put(payload, block=True, timeout=2.0)
+                        except Full:
+                            logger.error('[MarketIPC] continuity gap batch=%s reason=backpressure_timeout', quote_batch_id)
+                else:
+                    # Legacy callers retain latest-value semantics.
+                    queue.put_nowait(data_packet)
             except Full:
                 # Replace the stale pending snapshot with the newest one. Queue
                 # feeder delivery can lag briefly, so both drain and retry are bounded.
@@ -3989,9 +4021,22 @@ def fetch_and_process(
             # cct.print_timing_summary()
             cct.df_memory_usage(df_all)
 
-            logger.debug(f"code: 920427 : {top_all.loc['920427',['win_upper','win_upper1','win_upper2','w_upper','wm5_upper','gem_score','gem_tops','w_upper']]}")
-            logger.info(f"gem_score: {top_all.sort_values(by='gem_score', ascending=False).loc[:,['name','gem_tops','gem_score','w_upper']][:5]}")
-            logger.info(f"gem_tops: {top_all.sort_values(by='gem_tops', ascending=False).loc[:,['name','gem_tops','gem_score','w_upper']][:5]}")
+            if logger.isEnabledFor(LoggerFactory.DEBUG) and '920427' in top_all.index:
+                debug_cols = [c for c in ['win_upper', 'win_upper1', 'win_upper2', 'w_upper',
+                                          'wm5_upper', 'gem_score', 'gem_tops'] if c in top_all.columns]
+                logger.debug("code: 920427 : %s", top_all.loc['920427', debug_cols])
+            diagnostic_cols = [c for c in ['name', 'gem_tops', 'gem_score', 'w_upper'] if c in top_all.columns]
+            diagnostics = {}
+            diagnostic_now = time.monotonic()
+            if (diagnostic_now - last_rank_diagnostic >= 60 and
+                    (logger.isEnabledFor(LoggerFactory.INFO) or logger.level > LoggerFactory.INFO)):
+                last_rank_diagnostic = diagnostic_now
+                for key in ('gem_score', 'gem_tops'):
+                    if key in top_all.columns:
+                        diagnostics[key] = top_all.loc[:, diagnostic_cols].sort_values(by=key, ascending=False).head(5)
+            if logger.isEnabledFor(LoggerFactory.INFO):
+                for key, sample in diagnostics.items():
+                    logger.info("%s: %s", key, sample)
 
             extra_cols = ['win','sum_perc', 'slope', 'vol_ratio', 'power_idx']
             df_show = top_temp.loc[:, ["name"] + sort_cols[:7] + extra_cols].head(10)
@@ -4043,8 +4088,8 @@ def fetch_and_process(
                 logger.info(f'resample: {resample} top_temp :  {df_show.to_string()} shape : {top_temp.shape} detect_calc_support:{detect_val}')
                 logger.info(f'process now: {cct.get_now_time_int()} resample_ui:{resample_ui} Main:{len(df_all)} looptime: {loop_sleep_time / sleep_step} keep_all:{keep_all}  sleep_time:{duration_sleep_time}  用时: {round(time.time() - time_s,1)/(len(df_all)+1):.2f} elapsed time: {round(time.time() - time_s,1)}s  START_INIT : {START_INIT} {cct.get_now_time()} fetch_and_process sleep:{duration_sleep_time} resample:{resample}')
             else:
-                print(f"gem_score: {top_all.sort_values(by='gem_score', ascending=False).loc[:,['name','gem_tops','gem_score','w_upper']][:5]}")
-                print(f"gem_tops: {top_all.sort_values(by='gem_tops', ascending=False).loc[:,['name','gem_tops','gem_score','w_upper']][:5]}")
+                for key, sample in diagnostics.items():
+                    print(f"{key}: {sample}")
                 print(f'sort_cols : {sort_cols[:3]} sort_keys : {sort_keys[:3]}  st_key_sort : {st_key_sort[:3]}')
                 # print(f'resample: {resample} top_temp :  {top_temp.loc[:,["name"] + sort_cols[:7]][:10]} shape : {top_temp.shape} detect_calc_support:{detect_val}')
                 print(

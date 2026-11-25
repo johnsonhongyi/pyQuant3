@@ -7614,6 +7614,13 @@ def clear_tdx_static_memory_cache():
     _TDX_STATIC_MEMORY_CACHE.clear()
 
 
+def release_tdx_static_memory_table(table):
+    """释放指定表的盘前缓存，不影响其他周期或旧读者。"""
+    for key in list(_TDX_STATIC_MEMORY_CACHE):
+        if key[0] == 'tdx_last_df' and key[1] == table:
+            _TDX_STATIC_MEMORY_CACHE.pop(key, None)
+
+
 def get_append_lastp_to_df(top_all=None, lastpTDX_DF=None, dl=ct.Resample_LABELS_Days['d'], end=None, ptype='low', filter='y', power=True, lastp=False, newdays=None, checknew=True, resample='d',showtable=False,detect_calc_support=False,readonly=False):
     time_s = time.time()
     if end is not None:

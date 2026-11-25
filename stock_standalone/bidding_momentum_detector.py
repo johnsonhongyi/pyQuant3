@@ -808,6 +808,7 @@ class BiddingMomentumDetector:
 
         # 已注册到 realtime_service 的 code set（防重复订阅）
         self._subscribed: Set[str] = set()
+        self._subscription_retry: Set[str] = set()
 
         # 板块图：sector → set(codes)
         self.sector_map: Dict[str, Set[str]] = defaultdict(set)
@@ -1368,6 +1369,9 @@ class BiddingMomentumDetector:
                     new_codes.append(code)
                     ts.update_meta(row_data, configured_custom_columns)
                 else:
+                    if code in self._subscription_retry:
+                        self._subscription_retry.discard(code)
+                        new_codes.append(code)
                     # Prices normally change every live frame; update once,
                     # without full-market hashing and state-signature scans.
                     ts.update_meta(row, configured_custom_columns)
@@ -1399,6 +1403,16 @@ class BiddingMomentumDetector:
             self._start_register_workers()
             self._register_worker_started = True
 
+    def wait_for_subscriptions(self, timeout=2.0):
+        """Wait until registrations queued by earlier batches are installed."""
+        if self.in_history_mode:
+            return True
+        if not self._register_worker_started or self._stop_event.is_set():
+            return False
+        barrier = {'event': threading.Event(), 'success': False}
+        self._subscribe_queue.put(('barrier', barrier))
+        return barrier['event'].wait(timeout) and barrier['success']
+
     def _start_register_workers(self):
 
         # =========================
@@ -1406,16 +1420,29 @@ class BiddingMomentumDetector:
         # =========================
         def subscribe_worker():
             import queue
+            failed = False
             while not self._stop_event.is_set():
                 try:
                     code = self._subscribe_queue.get(timeout=1.0)
                     if code is None:
                         break
+                    if isinstance(code, tuple) and code[0] == 'barrier':
+                        code[1]['success'] = not failed
+                        failed = False
+                        code[1]['event'].set()
+                        continue
                     try:
                         if self.realtime_service and code not in self._subscribed:
                             self.realtime_service.subscribe(code, self._on_tick_from_batch)
                             self._subscribed.add(code)
+                        elif not self.realtime_service:
+                            failed = True
+                            with self._lock:
+                                self._subscription_retry.add(code)
                     except Exception as e:
+                        failed = True
+                        with self._lock:
+                            self._subscription_retry.add(code)
                         logger.warning(f"[SubscribeWorker] {code} failed: {e}")
                 except queue.Empty:
                     continue
@@ -2179,7 +2206,6 @@ class BiddingMomentumDetector:
                 daily_watchlist_snap = self.daily_watchlist.copy()
                 stock_selector_seeds_snap = self.stock_selector_seeds.copy()
                 active_sectors_snap = self.active_sectors.copy()
-                dragon_history_snap = list(self.dragon_3day_history)
                 
                 # 预提取所有相关代码的元数据，避免在锁外访问可能变动的 ts 对象属性
                 relevant_codes = (
@@ -2242,20 +2268,30 @@ class BiddingMomentumDetector:
                     return obj
                 
                 sector_data_snap = {name: _clean_data(info) for name, info in active_sectors_snap.items()}
+                from copy import deepcopy
+                daily_watchlist_snap = deepcopy(daily_watchlist_snap)
+                stock_selector_seeds_snap = deepcopy(stock_selector_seeds_snap)
+                dragon_history_snap = deepcopy(self.dragon_3day_history)
                 stock_scores_snap = {code: round(ts.score, 2) for code, ts in significant_stocks.items()}
                 momentum_scores_snap = {code: round(ts.momentum_score, 2) for code, ts in significant_stocks.items() if ts.momentum_score > 0}
+                stock_score_anchors_snap = {code: round(ts.score_anchor, 2) for code, ts in significant_stocks.items() if ts.score_anchor != 0.0}
+                stock_price_anchors_snap = {code: round(ts.price_anchor, 4) for code, ts in significant_stocks.items() if ts.price_anchor > 0}
+                sector_anchors_snap = {name: round(s, 2) for name, s in self.sector_anchors.items()}
+                data_date_snap = self._last_data_date or now.strftime('%Y-%m-%d')
+                last_data_ts_snap = self.last_data_ts
+                baseline_time_snap = self.baseline_time
 
             data = {
-                'data_date': self._last_data_date or now.strftime('%Y-%m-%d'),
+                'data_date': data_date_snap,
                 'timestamp': round(time.time(), 2),
-                'last_data_ts': self.last_data_ts, # [🚀 FIX] 持久化最后行情时间，确保 UI 进度条连续
+                'last_data_ts': last_data_ts_snap, # [🚀 FIX] 持久化最后行情时间，确保 UI 进度条连续
                 'stock_scores': stock_scores_snap,
                 'momentum_scores': momentum_scores_snap,
                 'sector_data': sector_data_snap,
-                'stock_score_anchors': {code: round(ts.score_anchor, 2) for code, ts in significant_stocks.items() if ts.score_anchor != 0.0},
-                'baseline_time': round(self.baseline_time, 2),
-                'sector_anchors': {name: round(s, 2) for name, s in self.sector_anchors.items()},
-                'stock_price_anchors': {code: round(ts.price_anchor, 4) for code, ts in significant_stocks.items() if ts.price_anchor > 0},
+                'stock_score_anchors': stock_score_anchors_snap,
+                'baseline_time': round(baseline_time_snap, 2),
+                'sector_anchors': sector_anchors_snap,
+                'stock_price_anchors': stock_price_anchors_snap,
                 'meta_cols': meta_cols,
                 'watchlist': daily_watchlist_snap,
                 'stock_selector_seeds': stock_selector_seeds_snap,

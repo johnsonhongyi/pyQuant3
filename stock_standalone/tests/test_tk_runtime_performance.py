@@ -14,6 +14,123 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_sanitize_frame_preserves_original_and_filters_names():
+    sanitize = method('instock_MonitorTK.py', 'StockMonitorApp', '_sanitize_market_frame')
+    frame = pd.DataFrame({'code': ['000001', '000002'], 'name': ['one', 'two']})
+    assert sanitize(frame) is not frame
+    bad = frame.copy()
+    bad.loc[1, 'name'] = ''
+    result = sanitize(bad)
+    assert result['code'].tolist() == ['000001']
+
+
+def test_emotion_projection_matches_original_dynamic_mapping_and_events(monkeypatch):
+    import copy
+    import realtime_data_service as rds
+    import signal_bus
+    import strategy_config
+
+    tree = source_tree('realtime_data_service.py')
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'IntradayEmotionTracker')
+    fn = copy.deepcopy(next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'update_batch'))
+    class RemoveProjection(ast.NodeTransformer):
+        removed = 0
+
+        def visit_If(self, node):
+            if (node.body and isinstance(node.body[0], ast.Assign) and
+                    any(isinstance(t, ast.Name) and t.id == 'tracker_columns'
+                        for t in node.body[0].targets)):
+                self.removed += 1
+                return None
+            return self.generic_visit(node)
+
+    transform = RemoveProjection()
+    fn = transform.visit(fn)
+    assert transform.removed == 1
+    namespace = dict(vars(rds))
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[])), 'reference', 'exec'), namespace)
+    old = namespace['update_batch']
+    monkeypatch.setattr(rds, 'logger', Mock())
+    monkeypatch.setitem(strategy_config.COLUMN_MAPPING, 'REALTIME',
+                        {'trade': 'mapped_price', 'vol': 'mapped_volume',
+                         'volume': 'mapped_ratio', 'percent': 'mapped_percent'})
+    bus = Mock()
+    bus_type = Mock(return_value=bus)
+    bus_type.EVENT_PATTERN = 'PATTERN'
+    monkeypatch.setattr(signal_bus, 'SignalBus', bus_type)
+    baseline = rds.DailyEmotionBaseline()
+    codes = ['000001', '000002', '000003', '000004']
+    baseline._baselines = dict.fromkeys(codes, 55.)
+    baseline._structural_anchors = {c: {'last_close': 9., 'last_low': 8.8,
+                                         'ma60': 9., 'hmax': 9.8, 'max5': 9.7,
+                                         'y_high': 9.5, 'p_high': 9.4} for c in codes}
+    reference, actual = rds.IntradayEmotionTracker(), rds.IntradayEmotionTracker()
+    frame = pd.DataFrame({'code': codes, 'mapped_price': [10., 0., 10.1, -1.],
+                          'mapped_volume': [100., 500., 200., 999.],
+                          'mapped_ratio': [2.1, 2., 2.2, 2.],
+                          'mapped_percent': [6., 1., 6., 1.], 'percent': [6., 1., 6., 1.],
+                          'open': [9.5] * 4, 'avg_price': [9.9] * 4, 'ma60': [9.] * 4,
+                          'high': [10.2] * 4, 'low': [9.5] * 4,
+                          'time': ['2026-11-25 10:01:00'] * 4,
+                          '_v_avg': [123.] * 4, 'unrelated': [1.] * 4})
+    for price in (10., 10.2, 9.6):
+        frame.loc[0, 'mapped_price'] = price
+        bus.reset_mock()
+        expected = old(reference, frame, baseline)
+        events = bus.publish.call_args_list.copy()
+        if price == 10.:
+            assert any(call.kwargs['payload']['action'] == 'BUY' for call in events)
+        bus.reset_mock()
+        assert actual.update_batch(frame, baseline) == expected
+        assert bus.publish.call_args_list == events
+        for key in ('scores', '_intraday_high', '_opt_states', '_last_sbc_status',
+                    '_sbc_alert_set', '_last_date', '_signal_start_price'):
+            assert getattr(reference, key) == getattr(actual, key), key
+        for code in reference._sbc_signals_registry:
+            left = dict(reference._sbc_signals_registry[code]); left.pop('ts', None)
+            right = dict(actual._sbc_signals_registry[code]); right.pop('ts', None)
+            assert left == right
+    no_volume = frame.drop(columns='mapped_volume')
+    bus.reset_mock()
+    expected = old(reference, no_volume, baseline)
+    events = bus.publish.call_args_list.copy()
+    bus.reset_mock()
+    assert actual.update_batch(no_volume, baseline) == expected
+    assert bus.publish.call_args_list == events
+    assert reference._opt_states == actual._opt_states
+    duplicate = pd.concat([frame, frame[['unrelated']]], axis=1)
+    reference, actual = rds.IntradayEmotionTracker(), rds.IntradayEmotionTracker()
+    bus.reset_mock()
+    expected = old(reference, duplicate, baseline)
+    events = bus.publish.call_args_list.copy()
+    bus.reset_mock()
+    assert actual.update_batch(duplicate, baseline) == expected
+    assert bus.publish.call_args_list == events
+    assert reference.scores == actual.scores
+
+
+def test_baseline_skips_empty_mask_and_still_builds_new_anchor():
+    import realtime_data_service as rds
+
+    class CheckEmptyMask(pd.DataFrame):
+        def __getitem__(self, key):
+            if isinstance(key, pd.Series) and key.dtype == bool and not key.any():
+                raise AssertionError('empty mask materialized')
+            return super().__getitem__(key)
+
+    baseline = rds.DailyEmotionBaseline()
+    baseline._initial_calc_done = True
+    baseline._last_calc_date = datetime.date.today().isoformat()
+    baseline._structural_anchors = {'000001': {'last_close': 9.}}
+    frame = CheckEmptyMask({'code': ['000001'], 'trade': [10.], 'lastp1d': [9.],
+                            'max5': [11.], 'hmax': [12.]})
+    baseline.calculate_baseline(frame)
+    assert baseline._structural_anchors == {'000001': {'last_close': 9.}}
+    baseline.calculate_baseline(pd.DataFrame({'code': ['000002'], 'trade': [10.],
+                                             'lastp1d': [9.], 'max5': [11.], 'hmax': [12.]}))
+    assert '000002' in baseline._structural_anchors
+
+
 @lru_cache(maxsize=8)
 def source_tree(path):
     return ast.parse((ROOT / path).read_text(encoding='utf-8'))
@@ -42,6 +159,7 @@ def pump_owner():
         return fut
     owner.compute_executor.submit.side_effect = submit_mock
     owner._on_compute_done.side_effect = lambda f, v, frc=False: setattr(owner, '_compute_inflight', 0)
+    owner._sanitize_market_frame = method('instock_MonitorTK.py', 'StockMonitorApp', '_sanitize_market_frame')
     pump = method('instock_MonitorTK.py', 'StockMonitorApp', '_process_tree_data_async',
                   same_fingerprint=same_fingerprint,
                   frame_fingerprint=Mock(side_effect=AssertionError('full-table hash in pump')))
@@ -112,6 +230,38 @@ def test_market_bus_copies_each_distinct_input_once_without_mutating_source():
     bus.publish(df, df, df, df)
     assert bus.get_latest_dual()[0] == version + 1
     assert bus.get_latest_dual()[1].iloc[0, 0] == 20.
+
+
+def test_bus_period_is_atomic_and_pump_uses_producing_period():
+    from market_state_bus import MarketStateBus
+    frame = packet()['full_snapshot']
+    bus = MarketStateBus()
+    bus.publish(frame, resample_ui='w')
+    old = bus.get_latest_dual_with_context()
+    bus.publish(frame, resample_ui='d')
+    assert old[-1] == 'w'
+    assert bus.get_latest_dual_with_context()[-1] == 'd'
+    owner, pump = pump_owner()
+    data = packet()
+    data['resample_ui'] = 'w'
+    pump(data)
+    assert owner.compute_executor.submit.call_args.args[4] == 'w'
+    assert not getattr(owner, '_first_market_frame_shown', False)
+
+
+def test_three_frame_pump_overload_currently_coalesces_before_business():
+    submit = method('instock_MonitorTK.py', 'StockMonitorApp', '_submit_latest_pump_task')
+    drain = method('instock_MonitorTK.py', 'StockMonitorApp', '_drain_latest_pump_task')
+    owner = SimpleNamespace(_pump_queue_lock=threading.Lock(), _pending_pump_task=None,
+                            _pump_runner_scheduled=False, pump_executor=Mock(),
+                            _process_tree_data_async=Mock())
+    owner._drain_latest_pump_task = MethodType(drain, owner)
+    for price in (9., 11., 9.):
+        submit(owner, {'price': price})
+    assert owner.pump_executor.submit.call_count == 1
+    owner._drain_latest_pump_task()
+    assert owner._process_tree_data_async.call_args.args[0] == {'price': 9.}
+    assert owner._process_tree_data_async.call_count == 1
 
 
 def test_binary_send_fingerprint_covers_objects_late_columns_and_schema(monkeypatch):
@@ -548,6 +698,328 @@ def test_emotion_daily_reset_preserves_other_codes_and_avoids_full_set_scans():
     assert not tracker._sbc_alert_set and not tracker._sbc_alert_codes
 
 
+def test_signal_batch_identity_reuses_by_code_and_advances_for_new_high():
+    from stock_logic_utils import RealtimeSignalManager
+    manager = RealtimeSignalManager()
+    frame = pd.DataFrame({'code': ['000001', '000002'], 'now': [10., 20.],
+                          'volume': [100., 200.], 'high': [10., 20.], 'low': [9., 19.]})
+    frame.attrs.update(quote_batch_id=('session', '2026-11-25', 'all', 1), quote_track='d')
+    manager.update_signals(frame.iloc[:1].copy())
+    manager.update_signals(frame.iloc[::-1].copy())
+    assert (manager.state_df['vol_ptr'] == 2).all()
+    frame.attrs['quote_batch_id'] = ('session', '2026-11-25', 'all', 2)
+    frame.loc[0, 'high'] = 11.
+    manager.update_signals(frame.copy())
+    assert manager.state_df.loc['000001', 'today_high'] == 11.
+    assert (manager.state_df['vol_ptr'] == 3).all()
+
+
+def test_signal_batch_identity_keeps_period_tracks_separate():
+    from stock_logic_utils import RealtimeSignalManager
+    manager = RealtimeSignalManager()
+    frame = pd.DataFrame({'code': ['000001'], 'now': [10.], 'volume': [100.],
+                          'high': [10.], 'low': [9.]})
+    frame.attrs.update(quote_batch_id=('session', '2026-11-25', 'all', 1), quote_track='d')
+    manager.update_signals(frame.copy())
+    frame.attrs['quote_track'] = 'w'
+    frame['high'] = 12.
+    manager.update_signals(frame.copy())
+    assert manager._state_dfs['d'].loc['000001', 'today_high'] == 10.
+    assert manager._state_dfs['w'].loc['000001', 'today_high'] == 12.
+
+
+def test_signal_batch_rejects_late_same_session():
+    import pytest
+    from stock_logic_utils import RealtimeSignalManager
+    manager = RealtimeSignalManager()
+    frame = pd.DataFrame({'code': ['000001'], 'now': [10.], 'volume': [100.],
+                          'high': [10.], 'low': [9.]})
+    frame.attrs.update(quote_batch_id=('session', '2026-11-25', 'all', 2), quote_track='d')
+    manager.update_signals(frame.copy())
+    frame.attrs['quote_batch_id'] = ('session', '2026-11-25', 'all', 1)
+    with pytest.raises(ValueError, match='out-of-order signal batch'):
+        manager.update_signals(frame.copy())
+    assert manager.state_df.loc['000001', 'vol_ptr'] == 2
+
+
+def test_publisher_distinguishes_batch_identity_and_unmarked_inputs(monkeypatch):
+    import realtime_data_service as rds
+    monkeypatch.setattr(rds.cct, 'get_work_time_duration', lambda: True)
+    monkeypatch.setattr(rds.cct, 'get_trade_date_status', lambda: True)
+    pub = rds.DataPublisher.__new__(rds.DataPublisher)
+    pub.simulation_mode = True
+    pub._code_to_name = {}
+    pub.emotion_tracker = Mock()
+    pub.emotion_baseline = Mock()
+    pub.emotion_baseline.get_last_calc_date.return_value = '2026-11-25'
+    pub.emotion_baseline._initial_calc_done = True
+    pub.kline_cache = Mock()
+    pub.kline_cache.get_v_reversal_pool.return_value = set()
+    pub.subscribers = {}
+    pub.racing_detector = None
+    pub._last_update_date = None
+    pub.update_count = pub.data_version = pub.total_rows_processed = 0
+    pub.verbose = False
+    pub.batch_rates_dq = deque(maxlen=10)
+    pub.save_cache = Mock()
+    frame = pd.DataFrame({'code': ['000001'], 'name': ['stock'], 'trade': [10.],
+                          'volume': [100.], 'high': [10.]})
+    frame.attrs['quote_batch_id'] = ('session', '2026-11-25', 'all', 1)
+    pub._apply_batch(frame.copy())
+    pub._apply_batch(frame.copy())
+    frame.attrs['quote_batch_id'] = ('session', '2026-11-25', 'all', 2)
+    frame['high'] = 11.
+    pub._apply_batch(frame.copy())
+    frame.attrs.clear()
+    pub._apply_batch(frame.copy())
+    pub._apply_batch(frame.copy())
+    assert pub.update_count == 4
+    assert pub.kline_cache.update_batch.call_count == 4
+    frame.attrs['quote_batch_id'] = ('session', '2026-11-25', 'all', 3)
+    pub.emotion_tracker.update_batch.side_effect = RuntimeError('injected partial failure')
+    before = pub.emotion_tracker.update_batch.call_count
+    assert pub._apply_batch(frame.copy()) is False
+    assert pub._apply_batch(frame.copy()) is False
+    assert pub.emotion_tracker.update_batch.call_count == before + 1
+
+
+def test_ordered_business_associates_results_without_mutating_raw_frame():
+    queue = object()
+    owner = SimpleNamespace(queue=queue, _market_business_lock=threading.Lock(),
+                            _market_business_results_lock=threading.Lock(),
+                            _market_business_results={})
+    owner._sanitize_market_frame = method('instock_MonitorTK.py', 'StockMonitorApp', '_sanitize_market_frame')
+    def detect(frame):
+        frame = frame.set_index('code', drop=False)
+        frame['signal_strength'] = 7
+        frame['signal'] = 'BUY_N'
+        frame['emotion'] = '乐观'
+        return frame
+    process = method('instock_MonitorTK.py', 'StockMonitorApp', '_process_ordered_market_frame',
+                     detect_signals=detect)
+    service = SimpleNamespace(is_ready=True, update_batch=Mock(return_value=True),
+                              get_emotion_scores=lambda codes: {code: 65 for code in codes})
+    raw = pd.DataFrame({'code': ['000001'], 'name': ['test'], 'trade': [10.]})
+    raw.attrs['quote_batch_id'] = ('session', '2026-11-25', 'all', 1)
+    original = raw.copy(deep=True)
+    assert process(owner, raw, service, queue)
+    pd.testing.assert_frame_equal(raw, original)
+    result = owner._market_business_results[raw.attrs['quote_batch_id']]
+    assert result.loc['000001', 'emotion'] == '乐观'
+    assert result.loc['000001', 'emotion_status'] == 65
+    assert not process(owner, raw, service, object())
+
+
+def test_ordered_pause_is_skipped_without_changing_legacy_result():
+    from realtime_data_service import DataPublisher
+    pub = DataPublisher.__new__(DataPublisher)
+    pub.simulation_mode = False
+    pub.paused = True
+    pub.emotion_baseline = SimpleNamespace(get_last_calc_date=lambda: '2026-11-25')
+    raw = pd.DataFrame({'code': ['000001'], 'trade': [10.]})
+    assert pub._apply_batch(raw) is False
+    raw.attrs.update(ordered_recovery_input=True, quote_batch_id=('s', '2026-11-25', 'all', 1))
+    assert pub._apply_batch(raw) == 'skipped'
+
+
+def test_ordered_skipped_frame_is_acknowledged_and_failure_is_not():
+    owner = SimpleNamespace(queue=object(), _market_business_lock=threading.Lock(),
+                            _market_business_results_lock=threading.Lock(), _market_business_results={})
+    owner._sanitize_market_frame = method('instock_MonitorTK.py', 'StockMonitorApp', '_sanitize_market_frame')
+    def detect(frame):
+        frame = frame.set_index('code', drop=False)
+        frame['signal_strength'], frame['signal'], frame['emotion'] = 0, '', '中性'
+        return frame
+    process = method('instock_MonitorTK.py', 'StockMonitorApp', '_process_ordered_market_frame',
+                     detect_signals=detect)
+    service = SimpleNamespace(update_batch=Mock(side_effect=['skipped', False]),
+                              get_emotion_scores=lambda codes: {code: 50 for code in codes})
+    frame = pd.DataFrame({'code': ['000001'], 'trade': [10.]})
+    frame.attrs['quote_batch_id'] = ('s', '2026-11-25', 'all', 1)
+    assert process(owner, frame, service, owner.queue)
+    assert owner._market_business_watermark == frame.attrs['quote_batch_id']
+    frame.attrs['quote_batch_id'] = ('s', '2026-11-25', 'all', 2)
+    assert not process(owner, frame, service, owner.queue)
+    assert owner._market_business_watermark[-1] == 1
+    assert owner._market_business_continuity_broken
+
+
+def test_ordered_restart_waits_for_inflight_business():
+    lock = threading.Lock()
+    lock.acquire()
+    old_queue = object()
+    owner = SimpleNamespace(proc=None, queue=old_queue, _market_business_lock=lock)
+    start = method('instock_MonitorTK.py', 'StockMonitorApp', '_start_process')
+    try:
+        import pytest
+        with pytest.raises(RuntimeError, match='restart deferred'):
+            start(owner)
+        assert owner.queue is old_queue
+    finally:
+        lock.release()
+
+
+def test_ordered_cold_subscription_waits_before_next_tick():
+    from bidding_momentum_detector import BiddingMomentumDetector
+    entered, release, completed = threading.Event(), threading.Event(), threading.Event()
+    callbacks = {}
+    def subscribe(code, callback):
+        entered.set()
+        assert release.wait(2)
+        callbacks[code] = callback
+    service = SimpleNamespace(subscribe=subscribe)
+    detector = BiddingMomentumDetector(service, lazy_load=True, silent_mode=True)
+    detector._evaluate_code = Mock()
+    detector.register_codes(pd.DataFrame({'code': ['000001'], 'name': ['test'], 'trade': [10.]}))
+    assert entered.wait(1)
+    result = []
+    def wait():
+        result.append(detector.wait_for_subscriptions(timeout=2))
+        completed.set()
+    worker = threading.Thread(target=wait)
+    worker.start()
+    assert not completed.wait(0.05)
+    release.set()
+    worker.join(2)
+    try:
+        assert result == [True]
+        callbacks['000001']('000001', {'close': 11., 'high': 11., 'low': 10., 'volume': 100., 'time': 1})
+        detector._evaluate_code.assert_called_once_with('000001')
+    finally:
+        detector._stop_event.set()
+        detector._subscribe_queue.put(None)
+        detector._async_sector_agg_queue.put(None)
+        detector._subscribe_thread.join(2)
+        detector._async_sector_agg_thread.join(2)
+
+
+def test_ordered_subscription_failure_is_reported():
+    from bidding_momentum_detector import BiddingMomentumDetector
+    service = SimpleNamespace(subscribe=Mock(side_effect=[RuntimeError('subscription failed'), None]))
+    detector = BiddingMomentumDetector(service, lazy_load=True, silent_mode=True)
+    frame = pd.DataFrame({'code': ['000001'], 'name': ['test'], 'trade': [10.]})
+    detector.register_codes(frame)
+    try:
+        assert detector.wait_for_subscriptions(timeout=2) is False
+        detector.register_codes(frame)
+        assert detector.wait_for_subscriptions(timeout=2) is True
+        assert service.subscribe.call_count == 2
+        assert '000001' in detector._subscribed
+    finally:
+        detector._stop_event.set()
+        detector._subscribe_queue.put(None)
+        detector._async_sector_agg_queue.put(None)
+        detector._subscribe_thread.join(2)
+        detector._async_sector_agg_thread.join(2)
+
+
+def test_business_completion_forces_reread_when_ui_refresh_already_pending():
+    from queue import Queue
+    owner = SimpleNamespace(_bus_ui_refresh_lock=threading.Lock(),
+                            _bus_ui_refresh_pending=False, _last_ui_bus_version=7,
+                            tk_dispatch_queue=Queue())
+    versions = []
+    owner.update_tree = lambda: versions.append(owner._last_ui_bus_version)
+    callback = method('instock_MonitorTK.py', 'StockMonitorApp', '_on_bus_data_ready')
+    callback(owner, 7)
+    callback(owner, 7, force=True)
+    assert owner.tk_dispatch_queue.qsize() == 1
+    owner.tk_dispatch_queue.get_nowait()()
+    assert versions == [0]
+
+
+def test_ordered_signal_projection_matches_full_frame():
+    from stock_logic_utils import RealtimeSignalManager
+    wide_manager, narrow_manager = RealtimeSignalManager(), RealtimeSignalManager()
+    def detect(manager, frame):
+        frame = manager.update_signals(frame.copy())
+        frame['emotion'] = '中性'
+        frame.loc[frame['volume'] > 1.2, 'emotion'] = '乐观'
+        frame.loc[frame['volume'] < 0.8, 'emotion'] = '悲观'
+        return frame
+    owner = SimpleNamespace(queue=object(), _market_business_lock=threading.Lock(),
+                            _market_business_results_lock=threading.Lock(), _market_business_results={})
+    owner._sanitize_market_frame = method('instock_MonitorTK.py', 'StockMonitorApp', '_sanitize_market_frame')
+    process = method('instock_MonitorTK.py', 'StockMonitorApp', '_process_ordered_market_frame',
+                     detect_signals=lambda frame: detect(narrow_manager, frame))
+    service = SimpleNamespace(update_batch=Mock(return_value=True),
+                              get_emotion_scores=lambda codes: {code: 65 for code in codes})
+    for seq, price in enumerate((10., 10.5, 10.1), 1):
+        raw = pd.DataFrame({'code': ['000001'], 'name': ['test'], 'now': [price],
+                            'open': [10.], 'high': [price], 'low': [9.9], 'volume': [1.5],
+                            'lastp1d': [10.], 'ratio': [1.1], 'prev_signal': ['BUY_N'],
+                            'unrelated': [seq]})
+        raw.attrs.update(quote_batch_id=('session', '2026-11-25', 'all', seq), quote_track='d')
+        full = owner._sanitize_market_frame(raw)
+        full['emotion_status'] = pd.Series(65, index=full.index).astype(int)
+        expected = detect(wide_manager, full)[['signal_strength', 'signal', 'emotion_status', 'emotion']]
+        assert process(owner, raw, service, owner.queue)
+        assert service.update_batch.call_args.args[0]['unrelated'].iloc[0] == seq
+        pd.testing.assert_frame_equal(owner._market_business_results[raw.attrs['quote_batch_id']], expected)
+    pd.testing.assert_frame_equal(wide_manager.state_df, narrow_manager.state_df)
+
+
+def test_twap_cache_retains_private_narrow_generation_on_failure(monkeypatch):
+    import realtime_data_service as rds
+    cache = rds.MinuteKlineCache.__new__(rds.MinuteKlineCache)
+    cache._lock = threading.RLock()
+    cache._v_reversal_pool = set()
+    cache.verbose = False
+    cache.enable_auto_cleanup = cache.enable_auto_channel_add = False
+    def derive(frame, strict=False):
+        assert frame.attrs['metadata'] == {'value': [1]}
+        frame['nclose'] = frame['close'] + 1
+        return frame
+    monkeypatch.setattr(cache, '_attach_multiday_twap_to_df', derive)
+    raw = pd.DataFrame({'code': ['000001'], 'close': [10.], 'category': [['original']],
+                        'unrelated_wide': [42.]})
+    raw.attrs['metadata'] = {'value': [1]}
+    cache.set_df_all_cache(raw)
+    previous = cache._df_all_cache
+    assert raw.loc[0, 'nclose'] == 11.
+    assert 'unrelated_wide' not in previous.columns
+    raw.at[0, 'category'].append('changed')
+    raw.attrs['metadata']['value'].append(2)
+    raw.index.name = 'changed'
+    assert previous.at[0, 'category'] == ['original']
+    assert previous.attrs['metadata']['value'] == [1]
+    assert previous.index.name is None
+    def fail(frame, strict=False):
+        raise ValueError('injected')
+    monkeypatch.setattr(cache, '_attach_multiday_twap_to_df', fail)
+    cache.set_df_all_cache(raw)
+    assert cache._df_all_cache is previous
+
+
+def test_twap_cache_older_completion_cannot_replace_newer(monkeypatch):
+    import realtime_data_service as rds
+    cache = rds.MinuteKlineCache.__new__(rds.MinuteKlineCache)
+    cache._lock = threading.RLock()
+    cache._v_reversal_pool = set()
+    cache.verbose = False
+    cache.enable_auto_cleanup = cache.enable_auto_channel_add = False
+    entered, release = threading.Event(), threading.Event()
+    def derive(frame, strict=False):
+        if frame['close'].iloc[0] == 10.:
+            entered.set()
+            assert release.wait(2)
+        frame['nclose'] = frame['close']
+        return frame
+    monkeypatch.setattr(cache, '_attach_multiday_twap_to_df', derive)
+    older = pd.DataFrame({'code': ['000001'], 'close': [10.]})
+    newer = pd.DataFrame({'code': ['000001'], 'close': [20.]})
+    worker = threading.Thread(target=cache.set_df_all_cache, args=(older,))
+    try:
+        worker.start()
+        assert entered.wait(1)
+        cache.set_df_all_cache(newer)
+    finally:
+        release.set()
+        worker.join(2)
+    assert not worker.is_alive()
+    assert cache._df_all_cache['close'].iloc[0] == 20.
+
+
 def test_emotion_daily_reset_uses_index_and_preserves_other_alerts():
     from typing import Optional
 
@@ -635,3 +1107,236 @@ def test_emotion_alert_dedupe_tracks_signals_and_next_day_reset(monkeypatch):
     update(tracker, frame(10., '2026-11-17 10:00:00'), baseline)
     log.error.assert_not_called()
     assert not tracker._sbc_alert_set and not tracker._sbc_alert_codes
+
+
+
+
+def test_emotion_mapping_snapshot_during_concurrent_change(monkeypatch):
+    import realtime_data_service as rds
+    import strategy_config
+
+    mapping = {'trade': 'trade', 'percent': 'old_pct'}
+    monkeypatch.setitem(strategy_config.COLUMN_MAPPING, 'REALTIME', mapping)
+    frame = pd.DataFrame({'code': ['000001'], 'trade': [10.], 'volume': [1.],
+                          'old_pct': [1.], 'new_pct': [7.]})
+    selected, changed = threading.Event(), threading.Event()
+    original_getitem = pd.DataFrame.__getitem__
+    worker_id = []
+    def blocked_getitem(self, key):
+        if threading.get_ident() in worker_id and isinstance(key, str) and key == 'trade' and not selected.is_set():
+            selected.set()
+            assert changed.wait(5)
+        return original_getitem(self, key)
+    monkeypatch.setattr(pd.DataFrame, '__getitem__', blocked_getitem)
+    actual = rds.IntradayEmotionTracker()
+    results = []
+    def run():
+        worker_id.append(threading.get_ident())
+        results.append(actual.update_batch(frame))
+    worker = threading.Thread(target=run)
+    worker.start()
+    assert selected.wait(5)
+    mapping['percent'] = 'new_pct'
+    changed.set()
+    worker.join(5)
+    assert not worker.is_alive() and results == [True]
+    first_score = actual.scores.copy()
+    reference = rds.IntradayEmotionTracker()
+    mapping['percent'] = 'old_pct'
+    assert reference.update_batch(frame)
+    assert first_score == reference.scores
+    mapping['percent'] = 'new_pct'
+    assert actual.update_batch(frame)
+    assert reference.update_batch(frame)
+    assert actual.scores == reference.scores
+    assert actual.scores != first_score
+
+
+def test_ordered_source_time_naive_is_shanghai_and_priority():
+    import realtime_data_service as rds
+    frame = pd.DataFrame({'time': ['2026-11-25 09:31:02'],
+                          'ticktime': ['2026-11-25 10:31:02']})
+    frame.attrs['quote_batch_id'] = ('s', '2026-11-25', 'all', 1)
+    assert rds._ordered_source_times(frame) == [pd.Timestamp('2026-11-25 09:31:02', tz='Asia/Shanghai').timestamp()]
+
+
+def test_ordered_ticktime_drives_per_stock_tracker_events(monkeypatch):
+    import realtime_data_service as rds
+    import signal_bus
+    import strategy_config
+    monkeypatch.setitem(strategy_config.COLUMN_MAPPING, 'REALTIME', {})
+    bus = Mock()
+    bus_type = Mock(return_value=bus)
+    bus_type.EVENT_PATTERN = 'PATTERN'
+    monkeypatch.setattr(signal_bus, 'SignalBus', bus_type)
+    codes = ['000001', '000002']
+    baseline = rds.DailyEmotionBaseline()
+    baseline._baselines = dict.fromkeys(codes, 55.)
+    baseline._structural_anchors = {c: {'last_close': 9., 'last_low': 8.8, 'ma60': 9.,
+                                        'hmax': 9.8, 'max5': 9.7, 'y_high': 9.5,
+                                        'p_high': 9.4} for c in codes}
+    raw = pd.DataFrame({'code': codes, 'trade': [10., 10.1], 'vol': [100., 200.],
+                        'volume': [2.1, 2.2], 'percent': [6., 6.], 'open': [9.5]*2,
+                        'avg_price': [9.9]*2, 'ma60': [9.]*2, 'high': [10.2]*2,
+                        'low': [9.5]*2, 'ticktime': ['2026-11-25 10:01:00', '2026-11-25 10:02:00']})
+    raw.attrs.update(ordered_recovery_input=True, quote_batch_id=('s', '2026-11-25', 'all', 1))
+    source = rds._ordered_source_times(raw)
+    frame = raw.copy()
+    frame['ordered_source_timestamp'] = source
+    tracker = rds.IntradayEmotionTracker()
+    assert tracker.update_batch(frame, baseline)
+    events = {c.kwargs['payload']['code']: c.kwargs['payload']['ts'] for c in bus.publish.call_args_list}
+    assert events == dict(zip(codes, source))
+    assert 'ordered_source_timestamp' not in raw
+
+
+def test_ordered_source_time_rejects_missing_cross_day_and_unproven_clock():
+    import pytest
+    import realtime_data_service as rds
+    frame = pd.DataFrame({'ticktime': ['2026-11-25 09:30:00', None]})
+    frame.attrs['quote_batch_id'] = ('s', '2026-11-25', 'all', 1)
+    for values in (['2026-11-25 09:30:00', None], ['2026-11-25 09:30:00', '2026-11-24 09:30:00'],
+                   ['2026-11-25 09:30:00', '09:30:00']):
+        frame['ticktime'] = values
+        with pytest.raises(ValueError):
+            rds._ordered_source_times(frame)
+    frame['dt'] = ['2026-11-25', '2026-11-25']
+    assert len(rds._ordered_source_times(frame)) == 2
+
+
+def test_ordered_publisher_source_time_is_shared_and_raw_unchanged(monkeypatch):
+    import realtime_data_service as rds
+    monkeypatch.setattr(rds.cct, 'get_work_time_duration', lambda: True)
+    monkeypatch.setattr(rds.cct, 'get_trade_date_status', lambda: True)
+    pub = rds.DataPublisher.__new__(rds.DataPublisher)
+    pub.simulation_mode = True
+    pub._code_to_name = {}
+    pub.emotion_tracker = Mock()
+    pub.emotion_baseline = Mock()
+    pub.emotion_baseline.get_last_calc_date.return_value = '2026-11-25'
+    pub.emotion_baseline._initial_calc_done = True
+    pub.kline_cache = Mock()
+    pub.kline_cache.get_v_reversal_pool.return_value = set()
+    pub.subscribers = {}
+    pub.racing_detector = None
+    pub._last_update_date = None
+    pub.update_count = pub.data_version = pub.total_rows_processed = 0
+    pub.verbose = False
+    pub.batch_rates_dq = deque(maxlen=10)
+    pub.save_cache = Mock()
+    raw = pd.DataFrame({'code': ['000001', '000002'], 'name': ['a', 'b'], 'trade': [10., 11.],
+                        'ticktime': ['2026-11-25 09:31:01', '2026-11-25 09:32:02']})
+    raw['extension'] = pd.array([1, None], dtype='Int64')
+    raw.attrs.update(ordered_recovery_input=True, quote_batch_id=('s', '2026-11-25', 'all', 1))
+    original = raw.copy(deep=True)
+    assert pub._apply_batch(raw) is True
+    emotion = pub.emotion_tracker.update_batch.call_args.args[0]
+    kline = pub.kline_cache.update_batch.call_args.args[0]
+    assert emotion['ordered_source_timestamp'].tolist() == rds._ordered_source_times(raw)
+    assert emotion is kline
+    pd.testing.assert_frame_equal(raw, original)
+    assert pub._apply_batch(raw) is True
+    assert pub.emotion_tracker.update_batch.call_count == 1
+    pd.testing.assert_frame_equal(raw, original)
+    bad = raw.copy()
+    bad.attrs['quote_batch_id'] = ('s', '2026-11-25', 'all', 2)
+    bad.loc[1, 'ticktime'] = None
+    assert pub._apply_batch(bad) is True
+    assert pub.emotion_tracker.update_batch.call_count == 2
+    assert pub.emotion_tracker.update_batch.call_args.args[0]['code'].tolist() == ['000001']
+    assert pub._ordered_source_exclusions[2] == (('000002', 'missing'),)
+    bad.attrs['quote_batch_id'] = ('s', '2026-11-25', 'all', 3)
+    bad['ticktime'] = None
+    assert pub._apply_batch(bad) is False
+
+
+def test_ordered_kline_uses_per_stock_source_time(monkeypatch):
+    import realtime_data_service as rds
+    cache = rds.MinuteKlineCache(max_len=10, simulation_mode=True)
+    monkeypatch.setattr(cache, 'set_df_all_cache', Mock(return_value=True))
+    update = Mock()
+    monkeypatch.setattr(cache, '_update_internal', update)
+    raw = pd.DataFrame({'code': ['000001', '000002'], 'trade': [10., 11.], 'volume': [100., 200.],
+                        'ticktime': ['2026-11-25 09:31:01', '2026-11-25 10:32:02']})
+    raw.attrs.update(ordered_recovery_input=True, quote_batch_id=('s', '2026-11-25', 'all', 1))
+    expected = rds._ordered_source_times(raw)
+    frame = raw.copy()
+    frame['ordered_source_timestamp'] = expected
+    assert cache.update_batch(frame, {}) is True
+    assert [call.args[3] for call in update.call_args_list] == [int(t - t % 60) for t in expected]
+    assert [call.kwargs['hhmm'] for call in update.call_args_list] == [931, 1032]
+
+
+def test_ordered_display_does_not_replace_cache():
+    tree = source_tree('instock_MonitorTK.py')
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'StockMonitorApp')
+    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == '_run_compute_async')
+    conditions = [node for node in ast.walk(fn) if isinstance(node, ast.If)]
+    cache_if = next(node for node in conditions if ast.unparse(node.test) == 'cache is not None'
+                    and 'set_df_all_cache' in ast.unparse(node))
+    strategy_if = next(node for node in conditions if ast.unparse(node.test) == 'not full_df.empty'
+                       and '_run_live_strategy_process' in ast.unparse(node))
+    old = pd.DataFrame({'code': ['000001', '000002'], 'trade': [10., 11.]})
+    old.attrs['quote_batch_id'] = ('s', '2026-11-25', 'all', 1)
+    old.attrs['quote_track'] = 'd'
+    newer = old.copy()
+    newer.attrs['quote_batch_id'] = ('s', '2026-11-25', 'all', 2)
+    cache = SimpleNamespace(_lock=threading.RLock(), _df_all_cache=newer,
+                            attach_multiday_twap_to_df=Mock(), set_df_all_cache=Mock())
+    result = pd.DataFrame(index=['000001'])
+    result.attrs['ordered_excluded_codes'] = (('000002', 'cross_day'),)
+    owner = SimpleNamespace(_run_live_strategy_process=Mock())
+    namespace = {'cache': cache, 'full_df': old, 'full_df_res': None, 'pd': pd,
+                 'self': owner, 'ordered_business_complete': True, 'business_result': result,
+                 'logger': Mock()}
+    for statement in (cache_if, strategy_if):
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[statement], type_ignores=[])),
+                     'actual_compute_branch', 'exec'), namespace)
+    cache.set_df_all_cache.assert_not_called()
+    cache.attach_multiday_twap_to_df.assert_called_once_with(old)
+    assert cache._df_all_cache is newer
+    assert owner._run_live_strategy_process.call_args.args[0] is old
+
+
+def test_ordered_manual_strategy_dispatch_excludes_invalid_codes():
+    dispatch = method('instock_MonitorTK.py', 'StockMonitorApp', '_run_live_strategy_process')
+    frame = pd.DataFrame({'code': ['000001', '000002'], 'trade': [10., 11.]})
+    frame.attrs['ordered_excluded_codes'] = (('000002', 'cross_day'),)
+    original = frame.copy(deep=True)
+    engine = SimpleNamespace(process_data=Mock())
+    owner = SimpleNamespace(df_all=frame, live_strategy=engine, executor=None)
+    dispatch(owner, manual_scan=True)
+    sent = engine.process_data.call_args
+    assert sent.args[0]['code'].tolist() == ['000001']
+    assert sent.kwargs['manual_scan'] is True
+    pd.testing.assert_frame_equal(frame, original)
+    frame.attrs.clear()
+    dispatch(owner, manual_scan=True)
+    assert engine.process_data.call_args.args[0]['code'].tolist() == ['000001', '000002']
+
+
+def test_ordered_partial_signal_projection_preserves_raw_and_watermark():
+    q = object()
+    owner = SimpleNamespace(queue=q, _market_business_lock=threading.Lock(),
+                            _market_business_results_lock=threading.Lock(), _market_business_results={})
+    owner._sanitize_market_frame = method('instock_MonitorTK.py', 'StockMonitorApp', '_sanitize_market_frame')
+    batch = ('s', '2026-11-25', 'all', 1)
+    service = SimpleNamespace(update_batch=Mock(return_value=True),
+                              _ordered_source_exclusions=(batch, (1,), (('000002', 'cross_day'),)),
+                              get_emotion_scores=lambda codes: dict.fromkeys(codes, 65))
+    def detect(frame):
+        assert frame['code'].tolist() == ['000001']
+        frame = frame.set_index('code', drop=False)
+        frame['signal_strength'], frame['signal'], frame['emotion'] = 7, 'BUY_N', '中性'
+        return frame
+    process = method('instock_MonitorTK.py', 'StockMonitorApp', '_process_ordered_market_frame',
+                     detect_signals=detect)
+    raw = pd.DataFrame({'code': ['000001', '000002'], 'name': ['a', 'b'], 'trade': [10., 11.],
+                        'extra': pd.array([1, None], dtype='Int64')})
+    raw.attrs['quote_batch_id'] = batch
+    original = raw.copy(deep=True)
+    assert process(owner, raw, service, q)
+    pd.testing.assert_frame_equal(raw, original)
+    assert owner._market_business_watermark == batch
+    assert not owner._market_business_continuity_broken
+    assert owner._market_business_results[batch].attrs['ordered_excluded_codes'] == (('000002', 'cross_day'),)

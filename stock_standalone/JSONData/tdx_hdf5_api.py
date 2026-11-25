@@ -2632,14 +2632,21 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                         if hist_df is not None and not hist_df.empty:
                             # --- 1. 合并 + 强制规范 ---
                             idx_names = list(hist_df.index.names)
-                            full_df = (
-                                pd.concat([hist_df, df])
-                                .sort_index(level=idx_names)
-                                .reset_index()
-                                .drop_duplicates(subset=idx_names, keep='last')
-                                .set_index(idx_names)
-                                .sort_index()
+                            sorted_df = pd.concat([hist_df, df]).sort_index(level=idx_names)
+                            # 缺失索引经 reset/set 后的排序位置不同；复杂索引保留旧路径。
+                            simple_index = (
+                                len(set(idx_names)) == len(idx_names)
+                                and not any(name in sorted_df.columns for name in idx_names)
+                                and not any((codes == -1).any() for codes in sorted_df.index.codes)
+                                and not any(isinstance(level, pd.CategoricalIndex) for level in sorted_df.index.levels)
                             )
+                            if simple_index:
+                                full_df = sorted_df.loc[~sorted_df.index.duplicated(keep='last')]
+                            else:
+                                full_df = (sorted_df.reset_index()
+                                           .drop_duplicates(subset=idx_names, keep='last')
+                                           .set_index(idx_names).sort_index())
+                            del sorted_df
 
                             # --- 2. 分组统计与动态裁切参数 ---
                             # [FIX] ⚡ 移动分组统计至参数计算前，避免 NameError
@@ -2658,23 +2665,24 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                             # --- 4. 判断是否需要裁切（按code，而不是全局）---
                             if (group_sizes > safe_rows * trigger_ratio).any():
 
-                                result = []
-
-                                for code, sub_df in full_df.groupby(level='code'):
-                                    n = len(sub_df)
-
-                                    if n > safe_rows * trigger_ratio:
-                                        # 👉 触发裁切：保留80%
-                                        keep_n = max(min_rows, int(n * shrink_ratio))
-                                        sub_df = sub_df.tail(keep_n)
-
-                                    # 未超限的不动
-                                    result.append(sub_df)
-
-                                truncated_df = (
-                                    pd.concat(result)
-                                    .sort_index(level=idx_names)
-                                )
+                                if simple_index:
+                                    # 常规索引只构造掩码，避免逐股票复制宽表。
+                                    groups = full_df.groupby(level='code', sort=False)
+                                    reverse_pos = groups.cumcount(ascending=False)
+                                    sizes = groups.cumcount() + reverse_pos + 1
+                                    keep_rows = np.maximum(min_rows, (sizes * shrink_ratio).astype(int))
+                                    keep_mask = (sizes <= safe_rows * trigger_ratio) | (reverse_pos < keep_rows)
+                                    truncated_df = full_df.loc[keep_mask]
+                                    del groups, reverse_pos, sizes, keep_rows, keep_mask
+                                else:
+                                    # 缺失值和分类索引保留原分组及最终排序语义。
+                                    result = []
+                                    for code, sub_df in full_df.groupby(level='code'):
+                                        n = len(sub_df)
+                                        if n > safe_rows * trigger_ratio:
+                                            sub_df = sub_df.tail(max(min_rows, int(n * shrink_ratio)))
+                                        result.append(sub_df)
+                                    truncated_df = pd.concat(result).sort_index(level=idx_names)
 
                                 # --- 5. 写入 ---
                                 # 保留兄弟表及文件元数据，只重写需要裁切的目标表。

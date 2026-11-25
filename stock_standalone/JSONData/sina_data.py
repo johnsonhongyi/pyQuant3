@@ -645,7 +645,13 @@ class Sina:
                 h5_mi_table = 'all_' + str(limit_time_int)
                 if cct.get_work_time() and not self.readonly:
                     mi_cols = ['code', 'ticktime', 'close', 'high', 'low', 'llastp', 'volume', 'lastbuy']
-                    mi_df = df_final.copy()
+                    # 索引名冲突时保留旧路径的 reset_index 行为。
+                    if (not df_final.columns.is_unique or
+                            (not isinstance(df_final.index, pd.RangeIndex) and
+                             any(name is None or name in df_final.columns for name in df_final.index.names))):
+                        mi_df = df_final.copy()
+                    else:
+                        mi_df = df_final.loc[:, [c for c in mi_cols if c in df_final.columns]].copy()
                     if not isinstance(mi_df.index, pd.RangeIndex):
                         mi_df = mi_df.reset_index()
                     if 'code' in mi_df.columns and 'ticktime' in mi_df.columns:
@@ -1695,11 +1701,17 @@ class Sina:
                     else:
                         df = self.combine_lastbuy(df)
                             
-            df_mi = df.copy()
+            mi_cols = ['code', 'ticktime', 'close', 'high', 'low', 'llastp', 'volume', 'lastbuy']
+            # 避免复制不参与持久化的盘口宽列；异常索引仍遵循原路径。
+            if (not df.columns.is_unique or
+                    ('code' not in df.columns and
+                     any(name is None or name in df.columns for name in df.index.names))):
+                df_mi = df.copy()
+            else:
+                df_mi = df.loc[:, [c for c in mi_cols if c in df.columns]].copy()
             if 'code' not in df_mi.columns:
                 df_mi = df_mi.reset_index()
             
-            mi_cols = ['code', 'ticktime', 'close', 'high', 'low', 'llastp', 'volume', 'lastbuy']
             # mi_cols = ['code', 'ticktime', 'open', 'close', 'high', 'low', 'llastp', 'volume', 'lastbuy']
 
             if 'lastbuy' not in df_mi.columns:

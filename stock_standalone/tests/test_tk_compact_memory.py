@@ -7,6 +7,60 @@ import pandas as pd
 import pytest
 
 
+def test_premarket_releases_only_validated_inactive_tables_and_clears_next_day(monkeypatch):
+    import ast
+    import textwrap
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from JSONData import tdx_data_Day as tdd
+
+    source = (Path(__file__).resolve().parents[1] / 'data_utils.py').read_text(encoding='utf-8-sig')
+    start = source.index('                init_res_m = resample\n', source.index('base_resamples') - 600)
+    end = source.index('                top_all = pd.DataFrame()', start)
+    block = compile(ast.parse(textwrap.dedent(source[start:end])), '<premarket-init>', 'exec')
+    cache = {}
+    monkeypatch.setattr(tdd, '_TDX_STATIC_MEMORY_CACHE', cache)
+    labels = {r: 120 for r in ['d', '2d', '3d', 'w', 'm', '45d', '3M']}
+    tables = {}
+    day = ['2026-10-08']
+    failed = [None]
+    old_reader = pd.DataFrame({'value': [1]})
+
+    def build(top, dl, resample):
+        table = f'low_{resample}_{dl}_y_all'
+        cache[('tdx_last_df', table, day[0])] = old_reader
+        if resample != failed[0]:
+            tables[table] = old_reader
+
+    fake_tdd = SimpleNamespace(clear_tdx_static_memory_cache=tdd.clear_tdx_static_memory_cache,
+        release_tdx_static_memory_table=tdd.release_tdx_static_memory_table,
+        get_append_lastp_to_df=build,
+        h5a=SimpleNamespace(load_hdf_db=lambda fname, table, **kw: tables.get(table)))
+
+    def run():
+        values = {}
+        env = dict(resample='d', now_time=810, today=day[0], top_now=object(),
+                   time=SimpleNamespace(time=lambda: 0), logger=Mock(),
+                   cct=SimpleNamespace(get_now_time_int=lambda: 810),
+                   ct=SimpleNamespace(Resample_LABELS_Days=labels), tdd=fake_tdd,
+                   g_values=SimpleNamespace(setkey=values.__setitem__))
+        exec(block, env)
+        assert env['force_init_latch'] is False and env['START_INIT'] == 0
+        return values
+
+    assert run()['tdx.init.done'] is True
+    assert set(cache) == {('tdx_last_df', 'low_d_120_y_all', day[0])}
+    assert old_reader.iloc[0, 0] == 1
+    day[0] = '2026-10-09'
+    failed[0] = '3d'
+    tables.clear()
+    values = run()
+    assert values['tdx.init.done'] is False and values['tdx.init.status'] == 'failed'
+    assert 'tdx.init.date' not in values
+    assert set(cache) == {('tdx_last_df', 'low_3d_120_y_all', day[0])}
+
+
 def test_sqlite_thread_budgets_keep_wal_and_committed_data(tmp_path):
     from db_utils import SQLiteConnectionManager
     manager = SQLiteConnectionManager(str(tmp_path / 'budget.db'))
@@ -946,6 +1000,27 @@ def test_capacity_prune_preserves_sibling_tables_and_attributes(native_sina_stor
     pd.testing.assert_frame_equal(cold.sort_index(), expected.sort_index())
     pd.testing.assert_frame_equal(cold.sort_index(), disk[~disk.index.duplicated(keep='last')].sort_index())
     assert not path.with_name(path.name + '.lock').exists()
+
+
+def test_capacity_prune_preserves_nat_index_legacy_order(native_sina_store, monkeypatch):
+    h5a, fname, path, _ = native_sina_store
+    times = list(pd.date_range('2026-10-15 09:30', periods=100, freq='s')) + [pd.NaT]
+    index = pd.MultiIndex.from_product([['000001', '600000'], times], names=['code', 'ticktime'])
+    history = pd.DataFrame({'close': np.arange(len(index), dtype=float)}, index=index)
+    with pd.HDFStore(path, 'w') as store:
+        store.put('all_30', history, format='table')
+    update = history.iloc[[1, 102]].copy()
+    update['close'] += 1000
+    monkeypatch.setattr(h5a, 'repack_hdf_db', lambda *args, **kwargs: True)
+    expected = (pd.concat([history, update]).sort_index(level=['code', 'ticktime'])
+                .reset_index().drop_duplicates(['code', 'ticktime'], keep='last')
+                .set_index(['code', 'ticktime']).sort_index())
+    expected = pd.concat([group.tail(80) for _, group in expected.groupby(level='code')])
+    expected = expected.sort_index(level=['code', 'ticktime'])
+    assert h5a.write_hdf_db(fname, update, table='all_30', MultiIndex=True, sizelimit=0.001)
+    with pd.HDFStore(path, 'r') as store:
+        actual = store['all_30']
+    pd.testing.assert_frame_equal(actual, expected)
 
 
 @pytest.mark.parametrize('work_time', [True, False])

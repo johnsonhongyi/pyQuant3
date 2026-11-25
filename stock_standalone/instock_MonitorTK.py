@@ -534,7 +534,7 @@ def send_with_visualizer(func):
             #  [PHASE 2 FIX] Removed hazardous event pump to enforce thread sovereignty
 #                     import time
 #                     time.sleep(0.05)
-        
+
 #         yield
 
 #     finally:
@@ -630,7 +630,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     def __init__(self):
         global _global_app_instance
         _global_app_instance = self
-        
+
         # 🛡️ [RECOVERY] 提升 Windows 定时器精度，减少线程切换时的调度抖动 (解决 0x18 访问冲突的先决条件)
         if sys.platform.startswith('win'):
             try:
@@ -814,7 +814,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         try:
             logger.info("🚀 [PERF] 启用跨进程状态存储 (SyncManager + mp.Queue)...")
             from multiprocessing.managers import SyncManager
-            
+
             self._sync_manager = SyncManager()
             self._sync_manager.start(initializer=init_manager_process)
             self.global_dict = self._sync_manager.dict()
@@ -1027,6 +1027,15 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         # 行情包是覆盖式快照，只保留一个待处理帧；大容量队列会积压数百个宽 DataFrame。
         self.queue = mp.Queue(maxsize=1)
+        self._market_business_lock = threading.Lock()
+        self._market_business_results_lock = threading.Lock()
+        self._market_business_results = {}
+        self._market_business_watermark = None
+        self._market_business_stream_session = None
+        self._market_business_last_observed = None
+        self._market_business_last_received = None
+        self._market_business_continuity_broken = False
+        self._ordered_business_queue = None
         self.signal_bridge_queue = mp.Queue(maxsize=50)  # ⭐ [NEW] 跨进程信号桥接队列
         self.viz_conn = mp.Pipe()           # ⭐ [NEW] 跨进程指令 Pipe (parent_conn, child_conn)
 
@@ -4595,6 +4604,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if getattr(self, '_is_closing', False):
             return
         self._is_closing = True
+        restart_timer = getattr(self, '_market_restart_timer', None)
+        if restart_timer is not None:
+            try:
+                self.after_cancel(restart_timer)
+            except Exception:
+                logger.debug('Failed to cancel market restart timer', exc_info=True)
+            self._market_restart_timer = None
+        self._market_restart_pending = False
         if hasattr(self, '_app_exiting'):
             self._app_exiting.set()
         self._runtime_shutdown_workers = []
@@ -4716,6 +4733,18 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 if self.proc.is_alive():
                     self.proc.kill()
             self.proc = None
+            if getattr(self, '_ordered_delivery_enabled', False):
+                lock = getattr(self, '_market_business_results_lock', None)
+                if lock is not None and lock.acquire(blocking=False):
+                    try:
+                        confirmed = getattr(self, '_market_business_watermark', None)
+                        received = getattr(self, '_market_business_last_received', None)
+                        logger.warning('[MarketIPC] shutdown confirmed=%s last_received=%s; producer tail unknown',
+                                       confirmed, received)
+                    finally:
+                        lock.release()
+                else:
+                    logger.warning('[MarketIPC] shutdown ordered status unavailable; producer tail unknown')
 
             # ---------------------------------------------------------
             # 2.2 停止线程池
@@ -6584,6 +6613,15 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if full_df is None or full_df.empty:
             logger.warning("Strategy process skipped: df_all is empty or None")
             return
+
+        exclusions = full_df.attrs.get('ordered_excluded_codes')
+        if exclusions:
+            excluded_codes = {code for code, _ in exclusions}
+            codes = full_df['code'] if 'code' in full_df.columns else full_df.index
+            full_df = full_df.loc[~pd.Index(codes).astype(str).isin(excluded_codes)]
+            if full_df.empty:
+                logger.warning('Strategy process skipped: no valid ordered source times')
+                return
             
         # 2. 策略引擎检查
         strategy_engine = getattr(self, 'live_strategy', None)
@@ -6765,6 +6803,61 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self.status_var.set(f"手动刷新: resample={resample}")
 
 
+    def _request_market_process_restart(self, terminate=False):
+        """Start one non-blocking, GUI-owned recovery of the current process."""
+        if getattr(self, '_is_closing', False) or getattr(self, '_market_restart_pending', False):
+            return
+        proc = getattr(self, 'proc', None)
+        if proc is None:
+            return
+        self._market_restart_pending = True
+        try:
+            if terminate and proc.is_alive():
+                proc.terminate()
+            self._poll_market_process_restart(proc, time.monotonic() + 3.0)
+        except Exception:
+            self._market_restart_pending = False
+            logger.exception('Failed to request market process restart')
+
+    def _poll_market_process_restart(self, proc, deadline):
+        self._market_restart_timer = None
+        if getattr(self, '_is_closing', False) or getattr(self, 'proc', None) is not proc:
+            self._market_restart_pending = False
+            return
+        try:
+            if proc.is_alive():
+                if deadline is not None and time.monotonic() >= deadline:
+                    logger.error('Market process did not exit; continue checking before restart')
+                    deadline = None
+                delay = 5000 if deadline is None else 100
+                self._market_restart_timer = self.after(
+                    delay, lambda: self._poll_market_process_restart(proc, deadline))
+                return
+            proc.join(timeout=0)
+            self.proc = None
+            self._market_restart_pending = False
+            self._market_restart_preserve_refresh = True
+            try:
+                self._start_process()
+            except Exception as exc:
+                if isinstance(exc, RuntimeError) and str(exc) == 'ordered business still in flight; restart deferred':
+                    self.proc = proc
+                    self._market_restart_pending = True
+                    self._market_restart_timer = self.after(
+                        100, lambda: self._poll_market_process_restart(proc, deadline))
+                    return
+                # Keep the reaped identity for the watchdog's next retry when
+                # startup failed before a replacement process was assigned.
+                replacement = getattr(self, 'proc', None)
+                if replacement is None or getattr(replacement, 'pid', None) is None:
+                    self.proc = proc
+                raise
+            finally:
+                self._market_restart_preserve_refresh = False
+        except Exception:
+            self._market_restart_pending = False
+            logger.exception('Market process restart failed')
+
     def _start_process(self):
         # 🛡️ [RECOVERY] 启动前强力清理旧子进程，防范 Windows 句柄/僵尸进程泄露
         if hasattr(self, 'proc') and self.proc is not None:
@@ -6778,7 +6871,37 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 logger.warning(f"⚠️ 清理旧数据进程失败: {e_proc_clean}")
             self.proc = None
 
-        self.refresh_flag = mp.Value('b', True)
+        # A terminated Windows producer can leave its Queue locks unusable.
+        # Never attach the next producer to that queue.
+        if not self._market_business_lock.acquire(blocking=False):
+            logger.error('[MarketIPC] restart deferred: ordered business still in flight')
+            raise RuntimeError('ordered business still in flight; restart deferred')
+        try:
+            with self._market_business_results_lock:
+                confirmed = getattr(self, '_market_business_watermark', None)
+                received = getattr(self, '_market_business_last_received', None)
+                if received is not None:
+                    logger.info('[MarketIPC] stopping ordered generation confirmed=%s last_received=%s',
+                                confirmed, received)
+                    if confirmed != received:
+                        logger.warning('[MarketIPC] ordered generation incomplete after=%s through=%s',
+                                       confirmed, received)
+                self.queue = mp.Queue(maxsize=1)
+                self._ordered_business_queue = (Queue(maxsize=1)
+                                                if getattr(self, '_ordered_delivery_enabled', False) else None)
+                self._market_business_results.clear()
+                self._market_business_watermark = None
+                self._market_business_stream_session = None
+                self._market_business_last_observed = None
+                self._market_business_last_received = None
+                self._market_business_continuity_broken = False
+        finally:
+            self._market_business_lock.release()
+
+        refresh_enabled = True
+        if getattr(self, '_market_restart_preserve_refresh', False):
+            refresh_enabled = bool(getattr(getattr(self, 'refresh_flag', None), 'value', True))
+        self.refresh_flag = mp.Value('b', refresh_enabled)
         self.log_level = mp.Value('i', log_level)  # 'i' 表示整数
         self.detect_calc_support = mp.Value('b', detect_calc_support)  # 'i' 表示整数
         
@@ -6788,26 +6911,29 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                   self.refresh_flag, self.log_level, self.detect_calc_support, 
                   marketInit, marketblk, duration_sleep_time),
             kwargs={
-                "status_callback": tip_var_status_flag  # 注意不用括号，传函数
+                "status_callback": tip_var_status_flag,
+                "ordered_delivery": bool(getattr(self, '_ordered_delivery_enabled', False)),
             },
             name="DataFetchProcess",
             daemon=False # 🚀 [FIX] 必须为 False，否则内部无法调用 to_mp_run_async (daemonic processes cannot have children)
         )
         self.proc.start()
+
+        if getattr(self, '_ordered_delivery_enabled', False):
+            self._ordered_business_thread = threading.Thread(
+                target=self._ordered_business_worker,
+                args=(self.queue, self._ordered_business_queue),
+                name='OrderedMarketBusiness', daemon=True)
+            self._ordered_business_thread.start()
         
         # 🚀 [NEW] 启动行情总线监听线程 (P0-3)
         # 职责：将 Queue 中的数据包瞬间转移到 MarketStateBus，释放 Queue 积压
         # 🛡️ [RECOVERY] 复用已有常驻监听线程，杜绝高频重启下的线程泄露与 CPU 占满
-        if not hasattr(self, '_bus_worker_thread') or self._bus_worker_thread is None or not self._bus_worker_thread.is_alive():
-            self._bus_worker_thread = threading.Thread(
-                target=self._market_bus_worker_loop,
-                name="MarketBusWorker",
-                daemon=True
-            )
-            self._bus_worker_thread.start()
-            logger.info("✅ [PERF] MarketBusWorker thread started.")
-        else:
-            logger.info("📡 MarketBusWorker thread is already running, reuse it.")
+        self._bus_worker_thread = threading.Thread(
+            target=self._market_bus_worker_loop, args=(self.queue,),
+            name="MarketBusWorker", daemon=True)
+        self._bus_worker_thread.start()
+        logger.info("✅ [PERF] MarketBusWorker thread started.")
 
 
     def stop_refresh(self):
@@ -6821,20 +6947,125 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if hasattr(self, 'refresh_flag'):
             self.refresh_flag.value = True
 
-    def _market_bus_worker_loop(self):
+    def _process_ordered_market_frame(self, raw_frame, service, market_queue=None):
+        """Process one experimental FIFO frame; retain the original IPC frame."""
+        batch_id = raw_frame.attrs.get('quote_batch_id')
+        if not (isinstance(batch_id, tuple) and len(batch_id) == 4 and isinstance(batch_id[3], int)):
+            logger.error('[MarketIPC] ordered input missing batch identity')
+            return False
+        result = None
+        with self._market_business_lock:
+            if market_queue is not None and market_queue is not self.queue:
+                return False
+            with self._market_business_results_lock:
+                observed = getattr(self, '_market_business_last_observed', None)
+                if (isinstance(observed, tuple) and observed[0] == batch_id[0]
+                        and batch_id[3] <= observed[3]):
+                    logger.error('[MarketIPC] duplicate or stale ordered batch=%s last=%s', batch_id, observed)
+                    return False
+            if not getattr(self, '_is_closing', False):
+                try:
+                    frame = self._sanitize_market_frame(raw_frame)
+                    frame.attrs['ordered_recovery_input'] = True
+                    disposition = service.update_batch(frame)
+                    if disposition is True or disposition == 'skipped':
+                        excluded = getattr(service, '_ordered_source_exclusions', None)
+                        rejected, excluded_codes = set(), ()
+                        if isinstance(excluded, tuple) and len(excluded) == 3 and excluded[0] == batch_id and excluded[1]:
+                            rejected = set(excluded[1])
+                            excluded_codes = excluded[2]
+                        # SignalManager's input contract is independent of the
+                        # publisher's wider baseline and bidding inputs.
+                        signal_columns = ('code', 'resample', 'now', 'trade', 'price', 'close',
+                                          'high', 'low', 'volume', 'ma51d', 'ma10d',
+                                          'lastp1d', 'lastp2d', 'lastp3d', 'macddif', 'macddea',
+                                          'macd', 'macdlast1', 'macdlast2', 'macdlast3', 'rsi',
+                                          'kdj_j', 'kdj_k', 'kdj_d', 'open', 'avg_price',
+                                          'average', 'ratio', 'prev_signal', 'emotion_status')
+                        if frame.columns.is_unique:
+                            signal_frame = pd.DataFrame(
+                                {col: frame[col] for col in signal_columns if col in frame.columns},
+                                index=frame.index, copy=True)
+                            signal_frame.attrs = frame.attrs.copy()
+                        else:
+                            signal_frame = frame
+                        if rejected:
+                            signal_frame = signal_frame.iloc[[i for i in range(len(signal_frame)) if i not in rejected]]
+                            signal_frame.attrs['ordered_excluded_codes'] = excluded_codes
+                        scores = service.get_emotion_scores(signal_frame['code'].tolist())
+                        signal_frame['emotion_status'] = signal_frame['code'].map(scores).fillna(50).astype(int)
+                        signal_frame = detect_signals(signal_frame)
+                        result = signal_frame[['signal_strength', 'signal', 'emotion_status', 'emotion']].copy()
+                        if excluded_codes:
+                            result.attrs['ordered_excluded_codes'] = excluded_codes
+                except Exception:
+                    logger.exception('[MarketIPC] continuity gap batch=%s reason=business_error', batch_id)
+            with self._market_business_results_lock:
+                if market_queue is not None and market_queue is not self.queue:
+                    return False
+                watermark = getattr(self, '_market_business_watermark', None)
+                if getattr(self, '_market_business_stream_session', None) != batch_id[0]:
+                    self._market_business_stream_session = batch_id[0]
+                    self._market_business_watermark = None
+                    if batch_id[3] != 1:
+                        logger.error('[MarketIPC] continuity gap session=%s missing=1..%s', batch_id[0], batch_id[3] - 1)
+                        self._market_business_continuity_broken = True
+                    else:
+                        self._market_business_continuity_broken = False
+                elif watermark is None or batch_id[3] != watermark[3] + 1:
+                    logger.error('[MarketIPC] continuity gap or duplicate batch=%s watermark=%s', batch_id, watermark)
+                    self._market_business_continuity_broken = True
+                if result is None:
+                    self._market_business_continuity_broken = True
+                elif result.attrs.get('ordered_excluded_codes'):
+                    logger.warning('[MarketIPC] ordered batch partial batch=%s excluded=%s',
+                                   batch_id, result.attrs['ordered_excluded_codes'])
+                if not self._market_business_continuity_broken:
+                    self._market_business_watermark = batch_id
+                self._market_business_last_observed = batch_id
+                self._market_business_results[batch_id] = result
+                while len(self._market_business_results) > 4:
+                    self._market_business_results.pop(next(iter(self._market_business_results)))
+            if result is None:
+                logger.warning('[MarketIPC] ordered batch incomplete: %s', batch_id)
+            return result is not None
+
+    def _ordered_business_worker(self, market_queue, business_queue):
+        while not getattr(self, '_is_closing', False) and market_queue is self.queue:
+            try:
+                frame = business_queue.get(timeout=0.2)
+            except Empty:
+                continue
+            try:
+                service = getattr(self, 'realtime_service', None)
+                if service is not None and market_queue is self.queue:
+                    self._process_ordered_market_frame(frame, service, market_queue)
+                    if market_queue is self.queue:
+                        self._on_bus_data_ready(None, force=True)
+            except Exception:
+                logger.exception('[MarketIPC] ordered business worker failed')
+            finally:
+                business_queue.task_done()
+
+    def _market_bus_worker_loop(self, market_queue=None):
         """
         [PERF] 行情总线监听循环 (P0-3)
         在后台线程中高速清空 Queue，将全量快照存入 MarketStateBus。
         好处：UI 线程不再负责 get_nowait()，彻底消除 unpickle 引起的主线程卡顿。
         """
         logger.info("📡 MarketBusWorker loop started.")
-        while not getattr(self, "_is_closing", False):
+        market_queue = market_queue if market_queue is not None else self.queue
+        business_queue = self._ordered_business_queue
+        while not getattr(self, "_is_closing", False) and market_queue is self.queue:
             try:
                 # 1. 按最新值语义单帧消费；Queue.empty() 不可靠，且无界反序列化积压会拖垮全进程。
                 try:
-                    latest_p = self.queue.get(timeout=0.2)
+                    latest_p = market_queue.get(timeout=0.2)
                 except Empty:
                     continue
+                if isinstance(latest_p, bytes):
+                    import pickle
+                    latest_p = pickle.loads(latest_p)
                 
                 if latest_p is not None:
                     # 2. 发布到行情总线
@@ -6875,11 +7106,38 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         full_df = latest_p
                     
                     if full_df is not None:
+                        service = getattr(self, 'realtime_service', None)
+                        ordered = service is not None and isinstance(latest_p, dict) and latest_p.get('_ordered_shadow_enabled', False)
+                        if ordered:
+                            full_df.attrs['ordered_business_expected'] = True
                         # multiprocessing.Queue 已反序列化为本线程独占快照；直接移交总线，
                         # 避免对 5k×数百列行情再做一轮深拷贝。后续消费者必须只读或先隔离拷贝。
-                        self.market_bus.publish(
-                            full_df, df_filtered, full_df_res, df_filtered_res, copy_data=False
-                        )
+                        with self._market_business_results_lock:
+                            if market_queue is not self.queue:
+                                continue
+                            if ordered:
+                                self._market_business_last_received = full_df.attrs.get('quote_batch_id')
+                            self.market_bus.publish(
+                                full_df, df_filtered, full_df_res, df_filtered_res, copy_data=False,
+                                resample_ui=latest_p.get('resample_ui') if isinstance(latest_p, dict) else None,
+                            )
+                        if ordered:
+                            try:
+                                if market_queue is not self.queue:
+                                    continue
+                                business_queue.put(full_df, timeout=2.0)
+                            except Full:
+                                logger.error('[MarketIPC] continuity gap batch=%s reason=business_queue_full',
+                                             full_df.attrs.get('quote_batch_id'))
+                                with self._market_business_results_lock:
+                                    if market_queue is self.queue:
+                                        failed_batch = full_df.attrs.get('quote_batch_id')
+                                        self._market_business_results[failed_batch] = None
+                                        self._market_business_continuity_broken = True
+                                        if isinstance(failed_batch, tuple) and len(failed_batch) == 4:
+                                            self._market_business_stream_session = failed_batch[0]
+                                        while len(self._market_business_results) > 4:
+                                            self._market_business_results.pop(next(iter(self._market_business_results)))
                         if linkage_receipt is not None:
                             self._record_system_linkage_consumer_snapshot(*linkage_receipt)
                         self._last_snapshot_recv_time = time.time()
@@ -6917,18 +7175,19 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     
     
     # ----------------- 数据刷新 ----------------- #
-    def _on_bus_data_ready(self, version):
+    def _on_bus_data_ready(self, version, force=False):
         """事件驱动回调：当总线发布新数据时触发 (后台线程)"""
         now = time.time()
         # 控制 UI 最大刷新率（防抖：每 1.0 秒最多触发一次）
         last_trigger = getattr(self, '_last_bus_trigger_ts', 0)
-        if now - last_trigger < 1.0:
+        if not force and now - last_trigger < 1.0:
             return
         self._last_bus_trigger_ts = now
 
         # 主线程卡顿时只保留一个 UI 拉取任务；行情总线是覆盖式快照，
         # 排队多个 update_tree 只会重复读取旧版本并延长恢复时间。
         with self._bus_ui_refresh_lock:
+            self._bus_ui_force_refresh = bool(force or getattr(self, '_bus_ui_force_refresh', False))
             if self._bus_ui_refresh_pending:
                 return
             self._bus_ui_refresh_pending = True
@@ -6936,7 +7195,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         def refresh_latest():
             with self._bus_ui_refresh_lock:
                 self._bus_ui_refresh_pending = False
+                force_refresh = self._bus_ui_force_refresh
+                self._bus_ui_force_refresh = False
             if not getattr(self, '_is_closing', False):
+                if force_refresh:
+                    self._last_ui_bus_version = 0
                 self.update_tree()
         
         try:
@@ -6948,6 +7211,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         except Exception:
             with self._bus_ui_refresh_lock:
                 self._bus_ui_refresh_pending = False
+                self._bus_ui_force_refresh = False
             logger.debug("Could not queue latest market snapshot refresh", exc_info=True)
 
     def _submit_latest_pump_task(self, data_packet, sync_ui=True, query="", force=False):
@@ -7088,10 +7352,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
                 # 🔄 [PERF] 架构重构：改为从 MarketStateBus "拉取" 最新快照 (Snapshot Pull)
                 # 优点：不阻塞 Queue，不处理中间积压包，永远只处理当前最新帧
-                bus_data = self.market_bus.get_latest_dual(since_version=getattr(self, '_last_ui_bus_version', 0))
+                context_reader = getattr(self.market_bus, 'get_latest_dual_with_context', None)
+                bus_data = (context_reader if context_reader is not None else self.market_bus.get_latest_dual)(
+                    since_version=getattr(self, '_last_ui_bus_version', 0))
                 
                 if bus_data:
-                    version, full_df, df_filtered, snap_time, full_df_res, df_filtered_res = bus_data
+                    version, full_df, df_filtered, snap_time, full_df_res, df_filtered_res, *context = bus_data
                     self._last_ui_bus_version = version
                     latest_p = {
                         'full_snapshot': full_df,
@@ -7100,6 +7366,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         'filtered_ui_data_res': df_filtered_res,
                         'timestamp': snap_time,
                         'source_version': version,
+                        'resample_ui': context[0] if context else None,
                     }
 
 
@@ -7131,7 +7398,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     if hasattr(self, 'proc') and self.proc is not None:
                         if not self.proc.is_alive():
                             logger.error("🛑 Subprocess fetch_and_process is DEAD. Attempting to restart...")
-                            self._start_process()
+                            self._request_market_process_restart()
                         else:
                             # 🌟 [PROACTIVE WATCHDOG] 子进程虽然存活，但在活跃交易时间内如果已经超过 5 分钟没有新数据包进来，判定为行情卡死，强制拉起自愈
                             now_time = time.time()
@@ -7163,13 +7430,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             if is_active_trading and _active_secs > 300:  # 累计有效交易时间超过 5 分钟
                                 logger.error(f"🛑 [DataWatchdog] Subprocess alive but no data received for {now_time - last_recv:.0f}s "
                                              f"(active {_active_secs:.0f}s). Forcing restart of fetch_and_process...")
-                                try:
-                                    self.proc.terminate()
-                                    self.proc.join(timeout=3)
-                                except Exception as e_term:
-                                    logger.warning(f"Failed to terminate stale subprocess: {e_term}")
                                 self._last_snapshot_recv_time = now_time # 重置时间戳，防止频繁重启
-                                self._start_process()
+                                self._request_market_process_restart(terminate=True)
                             elif is_active_trading and (now_time - last_recv > 300):
                                 # 刚开盘/刚过午休：跨过了非交易时段，重置基线而不是重启
                                 self._last_snapshot_recv_time = now_time
@@ -7185,6 +7447,43 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 except Exception:
                     pass
             self._update_tree_timer = self.after(5000, self.update_tree)
+
+    @staticmethod
+    def _sanitize_market_frame(d):
+        if d is None:
+            return None
+        d = d.copy()
+        if d.index.name == 'code': d.index.name = None
+        if 'code' not in d.columns:
+            d['code'] = d.index.astype(str)
+        if d['code'].dtype == 'object':
+            # 快速通道：如果前10个代码已是标准6位纯数字，直接跳过正则提取
+            sample_codes = d['code'].iloc[:10] if len(d) >= 10 else d['code']
+            needs_extract = not all(isinstance(x, str) and len(x) == 6 and x.isdigit() for x in sample_codes)
+            if needs_extract:
+                ext = d['code'].str.extract(r'(\d{6})')[0]
+                if ext.isna().any():
+                    ext = ext.fillna(d['code'].str.extract(r'(\d+)')[0])
+                d['code'] = ext.fillna(d['code'])
+
+        # 过滤掉无效数据（空名称、无效代码等），确保 df_all 仅包含有效个股
+        if 'name' in d.columns:
+            sample_names = d['name'].iloc[:10] if len(d) >= 10 else d['name']
+            needs_strip = not all(isinstance(x, str) and x.strip() == x for x in sample_names)
+            if needs_strip:
+                d['name'] = d['name'].astype(str).str.strip()
+            valid_name_mask = (~d['name'].isna()) & (d['name'] != '') & (~d['name'].isin(['nan', 'NaN', 'None', 'null', 'δ֪', '未知']))
+            if not valid_name_mask.all():
+                d = d[valid_name_mask]
+
+        if 'code' in d.columns:
+            sample_codes = d['code'].iloc[:10] if len(d) >= 10 else d['code']
+            needs_match_check = not all(isinstance(x, str) and len(x) == 6 and x.isdigit() and x != '000000' for x in sample_codes)
+            if needs_match_check:
+                valid_code_mask = d['code'].astype(str).str.match(r'^\d{6}$') & (d['code'] != '000000')
+                d = d[valid_code_mask]
+
+        return d
 
     def _process_tree_data_async(self, data_packet, sync_ui=True, query="", force=False):
         """
@@ -7238,42 +7537,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             # 2. 代码与数据净化 (轻量)
             sanitized = {}
             def _sanitize(d):
-                if d is None: return None
+                if d is None:
+                    return None
                 source_id = id(d)
-                if source_id in sanitized:
-                    return sanitized[source_id]
-                d = d.copy()
-                if d.index.name == 'code': d.index.name = None
-                if 'code' not in d.columns:
-                    d['code'] = d.index.astype(str)
-                if d['code'].dtype == 'object':
-                    # 快速通道：如果前10个代码已是标准6位纯数字，直接跳过正则提取
-                    sample_codes = d['code'].iloc[:10] if len(d) >= 10 else d['code']
-                    needs_extract = not all(isinstance(x, str) and len(x) == 6 and x.isdigit() for x in sample_codes)
-                    if needs_extract:
-                        ext = d['code'].str.extract(r'(\d{6})')[0]
-                        if ext.isna().any():
-                            ext = ext.fillna(d['code'].str.extract(r'(\d+)')[0])
-                        d['code'] = ext.fillna(d['code'])
-                
-                # 过滤掉无效数据（空名称、无效代码等），确保 df_all 仅包含有效个股
-                if 'name' in d.columns:
-                    sample_names = d['name'].iloc[:10] if len(d) >= 10 else d['name']
-                    needs_strip = not all(isinstance(x, str) and x.strip() == x for x in sample_names)
-                    if needs_strip:
-                        d['name'] = d['name'].astype(str).str.strip()
-                    valid_name_mask = (~d['name'].isna()) & (d['name'] != '') & (~d['name'].isin(['nan', 'NaN', 'None', 'null', 'δ֪', '未知']))
-                    d = d[valid_name_mask]
-                
-                if 'code' in d.columns:
-                    sample_codes = d['code'].iloc[:10] if len(d) >= 10 else d['code']
-                    needs_match_check = not all(isinstance(x, str) and len(x) == 6 and x.isdigit() and x != '000000' for x in sample_codes)
-                    if needs_match_check:
-                        valid_code_mask = d['code'].astype(str).str.match(r'^\d{6}$') & (d['code'] != '000000')
-                        d = d[valid_code_mask]
-                    
-                sanitized[source_id] = d
-                return d
+                if source_id not in sanitized:
+                    sanitized[source_id] = self._sanitize_market_frame(d)
+                return sanitized[source_id]
 
             full_df = _sanitize(full_df)
             if full_df_res is not None and not full_df_res.empty:
@@ -7304,7 +7573,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             t_filter = time.time()
 
             # 5. 排序 (轻量)
-            cur_res = self.global_values.getkey("resample") or 'd'
+            requested_res = self.global_values.getkey("resample") or 'd'
+            cur_res = (data_packet.get('resample_ui') if isinstance(data_packet, dict) else None) or requested_res
             if df is not None and not df.empty:
                 if 'resample' not in df.columns:
                     df = df.copy()
@@ -7336,7 +7606,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._compute_view_context = view_context
 
             # 首批行情交付基础内存和显示，不等待指标计算，也不提前驱动交易。
-            if sync_ui and df is not None and not getattr(self, '_first_market_frame_shown', False):
+            if sync_ui and cur_res == requested_res and df is not None and not getattr(self, '_first_market_frame_shown', False):
                 initial_full_df = full_df.copy()
                 initial_full_res = (initial_full_df if full_df_res is None or full_df_res is full_df
                                     else full_df_res.copy())
@@ -7415,7 +7685,29 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 full_df_res = full_df_res.copy(deep=False)
 
             # 1. 情绪评分 (heavy)
-            if hasattr(self, 'realtime_service') and self.realtime_service:
+            ordered_business_complete = False
+            batch_id = full_df.attrs.get('quote_batch_id') if full_df is not None else None
+            if (batch_id is not None and full_df.attrs.get('ordered_business_expected')
+                    and hasattr(self, '_market_business_results_lock')):
+                with self._market_business_results_lock:
+                    expected = bool(full_df.attrs.get('ordered_business_expected'))
+                    present = batch_id in self._market_business_results
+                    business_result = self._market_business_results.get(batch_id)
+                    observed = getattr(self, '_market_business_last_observed', None)
+                    expired = (isinstance(observed, tuple) and observed[0] == batch_id[0]
+                               and observed[3] >= batch_id[3])
+                if expected:
+                    if business_result is None:
+                        self._ordered_business_display_status = ('failed' if present or expired else 'pending', batch_id)
+                        return None
+                    self._ordered_business_display_status = (
+                        'partial' if business_result.attrs.get('ordered_excluded_codes') else 'ready', batch_id)
+                    full_df.attrs['ordered_excluded_codes'] = business_result.attrs.get('ordered_excluded_codes', ())
+                    codes = full_df['code'] if 'code' in full_df.columns else full_df.index
+                    for column in ('signal_strength', 'signal', 'emotion_status', 'emotion'):
+                        full_df[column] = pd.Series(codes, index=full_df.index).map(business_result[column])
+                    ordered_business_complete = True
+            if not ordered_business_complete and hasattr(self, 'realtime_service') and self.realtime_service:
                 try:
                     self.realtime_service.update_batch(full_df)
                     codes  = full_df['code'].tolist()
@@ -7430,7 +7722,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
             # 2. 信号检测 (最重的 CPU 操作)
             try:
-                full_df = detect_signals(full_df)
+                if not ordered_business_complete:
+                    full_df = detect_signals(full_df)
             except Exception as e:
                 logger.error(f"[Compute] detect_signals failed: {e}")
 
@@ -7475,7 +7768,18 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             cache = getattr(getattr(self, 'realtime_service', None), 'kline_cache', None)
             if cache is not None:
                 try:
-                    cache.set_df_all_cache(full_df)
+                    batch_id = full_df.attrs.get('quote_batch_id')
+                    with cache._lock:
+                        cached_frame = getattr(cache, '_df_all_cache', None)
+                        same_batch = (batch_id is not None and cached_frame is not None
+                                      and cached_frame.attrs.get('quote_batch_id') == batch_id
+                                      and cached_frame.attrs.get('quote_track') == full_df.attrs.get('quote_track'))
+                    if ordered_business_complete or same_batch:
+                        # The minute update already installed this source batch.
+                        # Ordered display must not replace a newer business cache.
+                        cache.attach_multiday_twap_to_df(full_df)
+                    else:
+                        cache.set_df_all_cache(full_df)
                     if full_df_res is not None and not full_df_res.empty and full_df_res is not full_df:
                         cache.attach_multiday_twap_to_df(full_df_res)
                 except Exception as ex:
@@ -7600,12 +7904,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                    bool(getattr(self, 'sortby_col_ascend', False)),
                                    tuple(vars(self._capture_sort_state()).items()))
                 if view_context is not None and current_context != view_context:
-                    self._last_ui_bus_version = 0
                     if current_context[1] != cur_res:
                         # 旧周期结果不能覆盖当前周期视图，日线缓存仍然有效。
                         self._sync_market_frame_state(full_df, full_df_res, cur_res)
                         self._last_applied_compute_version = version
                         return
+                    self._last_ui_bus_version = 0
                     # 历史条件/排序切换不应丢弃完整指标或等待下一轮重计算。
                     if display_df is not None:
                         self._sync_market_frame_state(full_df, full_df_res, cur_res)
@@ -9848,7 +10152,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 # Stage 2b: 完成延迟初始化并 show()
                 def _finalize_and_show_in_main(panel):
                     try:
-                        if getattr(self, '_is_closing', False) or build_gen != getattr(self, '_bidding_panel_build_gen', 0):
+                        if getattr(panel, '_panel_closing', False):
+                            return
+                        if (getattr(self, '_is_closing', False)
+                                or build_gen != getattr(self, '_bidding_panel_build_gen', 0)):
                             try:
                                 if hasattr(panel, 'close'):
                                     panel._allow_real_close = True
@@ -9897,7 +10204,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         logger.warning(f"⏱️ [SectorBidding][BUILD-Main] Step 2a Done: 壳体构建耗时 {(_clock()-t1)*1000:.1f}ms")
 
                         if callable(getattr(panel, 'finalize_deferred_init', None)):
-                            self.tk_dispatch_queue.put(lambda p=panel: _finalize_and_show_in_main(p))
+                            # Return to Tk before constructing the remaining UI.
+                            self.after(1, lambda p=panel: _finalize_and_show_in_main(p))
                         else:
                             _finalize_and_show_in_main(panel)
                     except Exception as e:
@@ -10689,7 +10997,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     continue
 
                 cur_resample = str(self.global_values.getkey("resample") or 'd').lower().strip()
-                df_to_check = self.df_all_res if (cur_resample != 'd' and hasattr(self, 'df_all_res')) else getattr(self, 'df_all', None)
+                df_to_check = getattr(self, 'df_all', None)
                 if df_to_check is None or df_to_check.empty:
                     if empty_wait_count < 3:
                         empty_wait_count += 1
@@ -10712,7 +11020,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     
                     # 动态调整发送频率：数据量越大，发送越稀疏，防止 GIL 挤占
                     cur_resample = str(self.global_values.getkey("resample") or 'd').lower().strip()
-                    df_to_check = self.df_all_res if (cur_resample != 'd' and hasattr(self, 'df_all_res')) else getattr(self, 'df_all', None)
+                    df_to_check = getattr(self, 'df_all', None)
                     if df_to_check is None: 
                         time.sleep(2)
                         continue
@@ -10739,7 +11047,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     # 彻底消除 send_df 线程在 Queue 上的竞争与主线程锁 (_df_lock) 竞争
                     market_read_start = time.perf_counter()
                     try:
-                        bus_data = self.market_bus.get_latest_dual(
+                        context_reader = getattr(self.market_bus, 'get_latest_dual_with_context', None)
+                        bus_data = (context_reader if context_reader is not None else self.market_bus.get_latest_dual)(
                             since_version=-1 if pending_full_sync else getattr(self, '_last_vis_bus_version', 0)
                         )
                     finally:
@@ -10752,7 +11061,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         time.sleep(0.5)
                         continue
 
-                    version, df_bus_all, _, snap_time, df_bus_all_res, _ = bus_data
+                    version, df_bus_all, _, snap_time, df_bus_all_res, _, *context = bus_data
+                    source_resample = context[0] if context else None
+                    if source_resample is not None and source_resample != cur_resample:
+                        # Keep the daily stream and full-sync recovery available.
+                        # A stale display track is replaced by an honestly labelled daily track.
+                        cur_resample = 'd'
                     self._last_vis_bus_version = version
                     
                     if df_bus_all is None or df_bus_all.empty:
@@ -10859,8 +11173,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     is_cold = self._cold_start
                     ui_prev = getattr(self, 'df_ui_prev', None)
                     daily_prev = getattr(self, 'df_daily_prev', None)
+                    period_changed = getattr(self, '_df_ui_prev_resample', None) != cur_resample
                     shares_daily_diff = cur_resample == 'd' and (is_cold or ui_prev is daily_prev)
-                    if hasattr(self, 'df_ui_prev') and not is_cold and self.df_ui_prev is not None and not self.df_ui_prev.empty:
+                    if hasattr(self, 'df_ui_prev') and not is_cold and not period_changed and self.df_ui_prev is not None and not self.df_ui_prev.empty:
                         try:
                             ui_prev_aligned = _align_prev_index(self.df_ui_prev, df_ui)
                             # 1. 结构兼容性检查 (增删行或列配置变动直接回退全量包，免除 compare 抛 ValueError 开销)
@@ -10920,6 +11235,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     snapshot_copy_start = time.perf_counter()
                     try:
                         self.df_ui_prev = df_ui.copy()
+                        self._df_ui_prev_resample = cur_resample
                         self._df_ui_source_nulls = ui_source_nulls
                     finally:
                         self._record_latency_sample(

@@ -1815,7 +1815,6 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         self._favorites_poll_timer = QTimer(self)
         self._favorites_poll_timer.setInterval(500)
         self._favorites_poll_timer.timeout.connect(self._poll_favorites_loop)
-        self._favorites_poll_timer.start()
         # 立即对齐 DPI 感知的配置路径，确保 GlobalFavoriteManager 与 _save_ui_state 读写同一个文件
         try:
             _scale = self._get_dpi_scale_factor()
@@ -1935,7 +1934,11 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         self._worker.data_updated.connect(self._on_worker_finished)
 
         self._is_initializing = True
-        self._init_ui()
+        self._ui_init_steps = self._init_ui()
+        if defer_finalize:
+            next(self._ui_init_steps)
+        else:
+            self.finish_ui_construction()
 
         # UI 刷新计时器 (保持定义但默认不启动，作为 fallback 或数据中断时的兜底)
         self._refresh_timer = QTimer(self)
@@ -1959,10 +1962,20 @@ class SectorBiddingPanel(QWidget, WindowMixin):
              if hasattr(self, 'status_lbl'):
                  self.status_lbl.setText("⏳ 等待主窗口数据或手动刷新...")
 
+    def finish_ui_construction(self):
+        """Complete the remaining UI stage on the GUI thread."""
+        steps = getattr(self, '_ui_init_steps', None)
+        if steps is not None:
+            for _ in steps:
+                pass
+            self._ui_init_steps = None
+            self._favorites_poll_timer.start()
+
     def finalize_deferred_init(self):
         """完成延迟初始化：恢复布局与 UI 状态，再订阅 detector 回调并启动后台工作线程（幂等）。"""
-        if getattr(self, '_finalize_completed', False):
+        if getattr(self, '_finalize_completed', False) or getattr(self, '_panel_closing', False):
             return
+        self.finish_ui_construction()
         bundle = getattr(self, '_preloaded_bundle', None)
         try:
             self._is_initializing = True
@@ -2123,6 +2136,14 @@ class SectorBiddingPanel(QWidget, WindowMixin):
                     thread.terminate()
                     thread.wait(500)
             self._worker = None
+
+        # A cancelled cold open has never subscribed or restored a layout.
+        # Do not save incomplete controls or clear the shared detector callback.
+        if getattr(self, '_ui_init_steps', None) is not None:
+            self._ui_init_steps.close()
+            self._ui_init_steps = None
+            event.accept()
+            return
             
         # 4. 安全清理 SBC 测试线程
         if hasattr(self, '_sbc_thread') and self._sbc_thread.isRunning():
@@ -2620,6 +2641,10 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         bar_lay_main.addLayout(bar_lay_3)
 
         root.addWidget(bar)
+
+        # The normal constructor consumes both stages synchronously.  The TK
+        # cold-open path yields here so its event loop can service pending input.
+        yield
 
         # ── 主体：Splitter ───────────────────────────────────────────────
         self.splitter = QSplitter(Qt.Orientation.Horizontal)

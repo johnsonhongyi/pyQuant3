@@ -24,15 +24,77 @@ try:
     from JohnsonUtil import LoggerFactory
     from JohnsonUtil import commonTips as cct
     from JohnsonUtil.commonTips import timed_ctx
-    from cache_utils import DataFrameCacheSlot, df_fingerprint
+    from cache_utils import DataFrameCacheSlot
 except ImportError:
     from stock_standalone.JohnsonUtil import LoggerFactory
     from stock_standalone.JohnsonUtil import commonTips as cct
     from stock_standalone.JohnsonUtil.commonTips import timed_ctx
-    from stock_standalone.cache_utils import DataFrameCacheSlot, df_fingerprint
+    from stock_standalone.cache_utils import DataFrameCacheSlot
 logger = LoggerFactory.getLogger()
 h5a = cct.LazyModule('JSONData.tdx_hdf5_api')
 from scraper_55188 import Scraper55188
+
+
+def _ordered_source_times(df, allow_invalid=False):
+    """Resolve quote times against their batch date, optionally reporting bad rows."""
+    import re
+    batch = df.attrs.get('quote_batch_id')
+    if not isinstance(batch, tuple) or len(batch) != 4:
+        raise ValueError('missing ordered batch identity')
+    trade_day = pd.Timestamp(batch[1]).date()
+    source = next((c for c in ('timestamp', 'time', 'ticktime') if c in df.columns), None)
+    if source is None or 'ordered_source_timestamp' in df.columns:
+        raise ValueError('missing source time or reserved column collision')
+    dates = df['trade_date'] if 'trade_date' in df.columns else (df['dt'] if 'dt' in df.columns else None)
+    result, errors, cache, date_cache, row_cache = [], [], {}, {}, {}
+    date_values = dates if dates is not None else [None] * len(df)
+    for pos, (value, date_value) in enumerate(zip(df[source], date_values)):
+        try:
+            row_key = (type(value), value, type(date_value), date_value)
+            if row_key in row_cache:
+                cached_value, cached_error = row_cache[row_key]
+                if cached_error is not None:
+                    raise ValueError(cached_error)
+                result.append(cached_value)
+                continue
+            if pd.isna(value):
+                raise ValueError('missing')
+            if isinstance(value, str) and re.fullmatch(r'\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?', value.strip()):
+                if date_value not in date_cache:
+                    date_cache[date_value] = (not pd.isna(date_value) and
+                                              pd.Timestamp(date_value).date() == trade_day)
+                if not date_cache[date_value]:
+                    raise ValueError('unproven_date')
+                value = '%s %s' % (trade_day.isoformat(), value.strip())
+            elif isinstance(value, str) and not re.match(r'^\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}', value.strip()):
+                raise ValueError('invalid_format')
+            key = (type(value), value)
+            if key not in cache:
+                if isinstance(value, (int, float, np.integer, np.floating)):
+                    if not np.isfinite(value) or value < 100000000:
+                        raise ValueError('invalid_numeric')
+                    stamp = pd.Timestamp(value, unit='s', tz='UTC').tz_convert('Asia/Shanghai')
+                else:
+                    stamp = pd.Timestamp(value)
+                    if pd.isna(stamp):
+                        raise ValueError('invalid_time')
+                    stamp = stamp.tz_localize('Asia/Shanghai') if stamp.tzinfo is None else stamp.tz_convert('Asia/Shanghai')
+                if stamp.date() != trade_day:
+                    raise ValueError('cross_day')
+                cache[key] = stamp.timestamp()
+            result.append(cache[key])
+            row_cache[row_key] = (cache[key], None)
+        except (ValueError, TypeError, OverflowError) as exc:
+            if not allow_invalid:
+                raise ValueError('invalid source time at row %s: %s' % (pos, exc)) from exc
+            result.append(None)
+            errors.append((pos, str(exc)))
+            try:
+                row_cache[row_key] = (None, str(exc))
+            except (TypeError, UnboundLocalError):
+                pass
+    return (result, errors) if allow_invalid else result
+
 
 # CFG = cct.GlobalConfig()
 # win10_ramdisk_triton = CFG.get_path("win10_ramdisk_triton")
@@ -1289,6 +1351,10 @@ class MinuteKlineCache:
         return res
 
     def attach_multiday_twap_to_df(self, df: pd.DataFrame) -> pd.DataFrame:
+        strict = getattr(getattr(self, '_twap_strict_local', None), 'enabled', False)
+        return self._attach_multiday_twap_to_df(df, strict=strict)
+
+    def _attach_multiday_twap_to_df(self, df: pd.DataFrame, strict: bool = False) -> pd.DataFrame:
         """
         [底层自动计算注入] 自动将 MinuteKlineCache 内存中计算出的多日 TWAP/VWAP 均线指标
         (nclose, last_nclose, last_nclose1d, nclose1d, nclose2d, last_nclose2d, nclose3d...)
@@ -1390,6 +1456,8 @@ class MinuteKlineCache:
                         df[key] = 0.0
 
         except Exception as e:
+            if strict:
+                raise
             if hasattr(self, 'verbose') and self.verbose:
                 logger.warning(f"attach_multiday_twap_to_df error: {e}")
 
@@ -1401,6 +1469,10 @@ class MinuteKlineCache:
         return df
 
     def attach_multiday_twap_for_non_trading_day(self, df: pd.DataFrame) -> pd.DataFrame:
+        strict = getattr(getattr(self, '_twap_strict_local', None), 'enabled', False)
+        return self._attach_multiday_twap_for_non_trading_day(df, strict=strict)
+
+    def _attach_multiday_twap_for_non_trading_day(self, df: pd.DataFrame, strict: bool = False) -> pd.DataFrame:
         """
         [独立 Func：非交易日复盘专享] 仅用于周末/节假日非交易日冷启动时的策略复盘与诊断。
         在无实盘分钟Bar的情况下，智能推算 nclose 均价及多日 VWAP 机构成本线，
@@ -1523,6 +1595,8 @@ class MinuteKlineCache:
                         df[key] = 0.0
 
         except Exception as e:
+            if strict:
+                raise
             if hasattr(self, 'verbose') and self.verbose:
                 logger.warning(f"attach_multiday_twap_for_non_trading_day error: {e}")
 
@@ -1541,7 +1615,7 @@ class MinuteKlineCache:
             return
             
         # 实时数据更新时，自动计算多日 TWAP/VWAP 指标写入 df 并更新 _df_all_cache
-        self.set_df_all_cache(df)
+        batch_ok = self.set_df_all_cache(df) is not False
             
         # [REMOVED] Automatic supplemental fetch removed per user feedback.
         # Regular refreshes now handle all codes via dual-snapshot (Full + Filtered).
@@ -1572,7 +1646,8 @@ class MinuteKlineCache:
         core_cols.extend(vol_cols_found)
         # 识别时间列
         time_col_found = None
-        for tc in ['timestamp', 'time', 'ticktime']:
+        time_columns = (['ordered_source_timestamp'] if df.attrs.get('ordered_recovery_input') else [])
+        for tc in time_columns + ['timestamp', 'time', 'ticktime']:
             if tc in df.columns:
                 time_col_found = tc
                 core_cols.append(tc)
@@ -1665,6 +1740,7 @@ class MinuteKlineCache:
                         hhmm = _cached_hhmm
                         minute_ts = _cached_minute_ts
                     except Exception as e:
+                        batch_ok = False
                         logger.error(f"❌ [{code}] Time parse error: col={time_col_found}, val={val}, err={e}")
                         continue
                 
@@ -1685,8 +1761,13 @@ class MinuteKlineCache:
                             continue
                     
                     # --- [FIX] 日期一致性校验 (确保是当日数据，防止 H5 脏数据注入) ---
-                    dt_obj = datetime.fromtimestamp(ts)
-                    now_dt = datetime.fromtimestamp(now_ts)
+                    if df.attrs.get('ordered_recovery_input'):
+                        from datetime import timezone
+                        dt_obj = datetime.fromtimestamp(ts, timezone(timedelta(hours=8)))
+                        now_dt = datetime.fromtimestamp(now_ts, timezone(timedelta(hours=8)))
+                    else:
+                        dt_obj = datetime.fromtimestamp(ts)
+                        now_dt = datetime.fromtimestamp(now_ts)
                     if dt_obj.date() != now_dt.date():
                         # [NEW] 限频日志打印逻辑
                         if self._day_log_cycle_count < 3 and cycle_err_count < 3:
@@ -1717,6 +1798,10 @@ class MinuteKlineCache:
                 
                 
             except Exception:
+                batch_ok = False
+                if not cycle_err_logged:
+                    logger.exception('Minute K-line row update failed at row %s', idx)
+                    cycle_err_logged = True
                 continue
 
         # [NEW] 如果本周期有打印过错误，增加每日周期计数
@@ -1732,9 +1817,11 @@ class MinuteKlineCache:
                         try:
                             callback(code, klines[0])
                         except Exception as e:
+                            batch_ok = False
                             logger.error(f"Callback error for {code}: {e}")
 
         # [REMOVED] Premature DataHub publish (moved to Signal calculation points)
+        return batch_ok
 
     def update(self, code: str, tick: dict):
         """
@@ -2024,18 +2111,74 @@ class MinuteKlineCache:
         """设置完整的 df_all 缓存快照，用于高频内存补齐 (自动注入多日 VWAP/TWAP 列)"""
         if df is None or df.empty:
             return
+        with self._lock:
+            generation = getattr(self, '_df_all_cache_generation', 0) + 1
+            self._df_all_cache_generation = generation
+            if not hasattr(self, '_twap_strict_local'):
+                self._twap_strict_local = threading.local()
         try:
-            self.attach_multiday_twap_to_df(df)
+            # All three cache readers use only these named aliases. The caller
+            # retains the full enriched frame and may continue to mutate it.
+            cache_columns = (
+                'code', 'name', 'ma5d', 'ma5', 'ma10d', 'ma10', 'ma20d', 'ma20', 'ma60d', 'ma60',
+                'close', 'trade', 'now', 'price', 'low', 'llow', 'dff2', 'dff3',
+                'ch_dir', 'channel_dir', 'ch_supp_slope_deg', 'supp_slope_deg', 'supp_deg',
+                'ch_supp_price', 'supp_price', 'support_price', 'ch_supp_pos', 'supp_pos', 'supp_bias',
+                'ch_upper1', 'ch_upper', 'ch_mid', 'Rank', 'rank', 'vol_ratio', 'ratio',
+                'changepercent', 'percent', 'pct_chg', 'category', 'industry', 'block', 'hy',
+            )
+            import copy
+            snapshot = pd.DataFrame({col: df[col] for col in cache_columns if col in df.columns},
+                                    index=df.index.copy(deep=True), copy=True)
+            for col in snapshot.select_dtypes(include=['object']).columns:
+                kind = pd.api.types.infer_dtype(snapshot[col], skipna=True)
+                if kind not in ('string', 'unicode', 'bytes', 'empty', 'integer', 'floating',
+                                'mixed-integer-float', 'boolean', 'datetime', 'datetime64',
+                                'timedelta', 'timedelta64', 'date', 'decimal', 'complex'):
+                    snapshot[col] = snapshot[col].map(copy.deepcopy)
+            snapshot.attrs = copy.deepcopy(df.attrs)
+            # TWAP reads a small, documented input set and writes only its
+            # derived aliases; calculate on private columns before installing.
+            try:
+                trade_day = datetime.now().weekday() < 5 and cct.get_trade_date_status()
+            except Exception:
+                trade_day = datetime.now().weekday() < 5
+            default_attach = getattr(self.attach_multiday_twap_to_df, '__func__', None) is MinuteKlineCache.attach_multiday_twap_to_df
+            twap_ready = (default_attach and trade_day and all(k in df.columns for k in ('nclose', 'vwap_cum_2d', 'last_nclose'))
+                          and df['vwap_cum_2d'].notna().any())
+            if not twap_ready:
+                twap_inputs = {'code', 'close', 'trade', 'open', 'high', 'low', 'volume', 'vol',
+                               'lastp1d', 'lastp2d', 'lastp3d', 'lastp4d',
+                               'lastv1d', 'lastv2d', 'lastv3d', 'lastv4d'}
+                twap_prefixes = ('nclose', 'last_nclose', 'vwap', 'last_vwap',
+                                 'cum_vwap', 'last_cum_vwap', 'm_vwap')
+                twap_cols = [col for col in df.columns if col in twap_inputs or
+                             (isinstance(col, str) and col.startswith(twap_prefixes))]
+                twap_frame = pd.DataFrame({col: df[col] for col in twap_cols},
+                                          index=df.index.copy(deep=True), copy=True)
+                twap_frame.attrs = copy.deepcopy(df.attrs)
+                previous_strict = getattr(self._twap_strict_local, 'enabled', False)
+                self._twap_strict_local.enabled = True
+                try:
+                    twap_frame = self.attach_multiday_twap_to_df(twap_frame)
+                finally:
+                    self._twap_strict_local.enabled = previous_strict
+                for col in twap_frame.columns:
+                    if isinstance(col, str) and col.startswith(twap_prefixes):
+                        df[col] = twap_frame[col]
             # [🚀 LIGHTWEIGHT FAST-FINGERPRINT] 仅基于首尾采样与形状生成指纹，避免 5000+ 行全量 to_csv 产生的数秒 I/O 阻塞
-            old_fp = getattr(self, '_df_all_cache_fp', None)
             n_rows = len(df)
             sample_idx = [0, n_rows // 2, n_rows - 1] if n_rows >= 3 else list(range(n_rows))
             p_sample = tuple(df['close'].iloc[sample_idx]) if 'close' in df.columns else ()
             new_fp = (n_rows, tuple(df.columns[:8]), p_sample)
-            self._df_all_cache = df
+            with self._lock:
+                if generation != self._df_all_cache_generation:
+                    return False
+                old_fp = getattr(self, '_df_all_cache_fp', None)
+                self._df_all_cache = snapshot
+                self._df_all_cache_fp = new_fp
             if old_fp == new_fp:
-                return
-            self._df_all_cache_fp = new_fp
+                return True
             if self.verbose:
                 logger.info(f"💾 [df_all缓存更新] 数据发生实际变更，更新缓存快照")
 
@@ -2062,8 +2205,10 @@ class MinuteKlineCache:
                         self.scan_and_auto_add_uptrend_channel_stocks(df=df, max_add=30, max_pool_limit=150, force_replace=False)
                     except Exception as add_err:
                         logger.error(f"❌ [自动通道纳标] 扫描纳标异常: {add_err}")
-        except Exception as e:
-            self._df_all_cache = df
+            return True
+        except Exception:
+            logger.exception('Failed to build df_all cache generation %s', generation)
+            return False
 
     def calculate_stock_daily_indicators(self, code: str, recent_avg_vol: float = 0.0, df: Optional[pd.DataFrame] = None) -> Optional[dict[str, Any]]:
         """
@@ -3558,6 +3703,8 @@ class DailyEmotionBaseline:
                     mask = ~df['code'].astype(str).str.strip().str.zfill(6).isin(self._structural_anchors)
                 else:
                     mask = ~df.index.astype(str).str.strip().str.zfill(6).isin(self._structural_anchors)
+                if not mask.any():
+                    return
                 df_to_calc = df[mask]
             else:
                 df_to_calc = df
@@ -3838,6 +3985,7 @@ class DailyEmotionBaseline:
             logger.info(f"✅ Daily Emotion Baseline Calculated for {count} new stocks (Valid in batch: {valid_anchor_count}, Total anchors: {len(self._structural_anchors)}).")
         except Exception as e:
             logger.error(f"Calculate Baseline Error: {e}")
+            return False
 
     def get_baseline(self, code: str) -> float:
         code_str = str(code).zfill(6)
@@ -3914,8 +4062,9 @@ class IntradayEmotionTracker:
         批量更新情绪分及信号判定（全量业务逻辑修复版）
         """
         self.breakdown_details = []
+        batch_ok = True
         try:
-            if df.empty: return
+            if df.empty: return True
             
             # --- Config & Column Mapping ---
             try:
@@ -3923,15 +4072,26 @@ class IntradayEmotionTracker:
             except ImportError:
                 from stock_standalone.strategy_config import COLUMN_MAPPING, STRUCTURAL_THRESHOLD
             
-            c_mapping = COLUMN_MAPPING.get('REALTIME', {})
+            c_mapping = dict(COLUMN_MAPPING.get('REALTIME', {}))
             active_trade_col = c_mapping.get('trade', 'trade') if c_mapping.get('trade', 'trade') in df.columns else ('now' if 'now' in df.columns else 'trade')
             active_ratio_col = c_mapping.get('volume', 'volume') if c_mapping.get('volume', 'volume') in df.columns else 'ratio'
             active_vol_col = c_mapping.get('vol', 'vol') if c_mapping.get('vol', 'vol') in df.columns else ('volume' if 'volume' in df.columns else 'vol')
             vwap_support_val = STRUCTURAL_THRESHOLD.get('SBC_RISING', {}).get('vwap_support', 1.002)
 
+            # This tracker consumes only these inputs. Preserve dynamic mapping
+            # and precomputed acceleration columns, including fallback cases.
+            # Duplicate columns retain the legacy path and its behavior.
+            if type(df) is pd.DataFrame and df.columns.is_unique:
+                tracker_columns = {'code', 'trade', 'now', 'volume', 'vol', 'ratio',
+                                   'percent', 'pct', 'open', 'avg_price', 'ma60',
+                                   'high', 'low', 'time', 'timestamp', 'ordered_source_timestamp', 'scan_score_emotion',
+                                   '_p_fast', '_v_avg', active_trade_col, active_ratio_col,
+                                   active_vol_col, c_mapping.get('percent', 'percent')}
+                df = df.loc[:, [col for col in df.columns if col in tracker_columns]]
+
             # Filtering & Pre-calc
             df = df[(df.get(active_trade_col, 0) > 0)]
-            if df.empty: return
+            if df.empty: return True
 
             # [TREND INDICATORS] 恢复趋势加速指标
             if active_trade_col in df.columns:
@@ -4026,6 +4186,7 @@ class IntradayEmotionTracker:
                 _sample_r_day_num = int((_sample_r_ts + 28800) // 86400)
                 _sample_is_morning = "09:30" <= _sample_t_str <= "11:35"
                 _sample_is_early = "09:30" <= _sample_t_str <= "10:15"
+                ordered_input = bool(df.attrs.get('ordered_recovery_input'))
                 alert_keys_by_code = None
 
                 for i, tup in enumerate(df.itertuples(index=False, name=None)):
@@ -4035,8 +4196,14 @@ class IntradayEmotionTracker:
                     name_display = f" {name_str}" if name_str else ""
                     
                     # [RESTORED] Day Reset Logic & Cleanup (复用预解析时间)
-                    r_ts = _sample_r_ts
-                    r_day_num = _sample_r_day_num
+                    if ordered_input:
+                        r_ts = float(row['ordered_source_timestamp'])
+                        r_day_num = int((r_ts + 28800) // 86400)
+                        seconds = int((r_ts + 28800) % 86400)
+                        ordered_time = '%02d:%02d' % (seconds // 3600, (seconds % 3600) // 60)
+                    else:
+                        r_ts = _sample_r_ts
+                        r_day_num = _sample_r_day_num
                     if r_day_num > self._last_date.get(code_str, 0):
                         self._opt_states[code_str] = {
                             "down_vwap": False, "up_last_close": False, "pullback": False,
@@ -4075,9 +4242,14 @@ class IntradayEmotionTracker:
                         vol_r = float(row.get(active_ratio_col, 1.0))
                         cur_vol = float(row.get(active_vol_col, 0))
                         r_high = float(row.get('high', price))
-                        t_str = _sample_t_str
-                        is_morning = _sample_is_morning
-                        is_early = _sample_is_early
+                        if ordered_input:
+                            t_str = ordered_time
+                            is_morning = '09:30' <= t_str <= '11:35'
+                            is_early = '09:30' <= t_str <= '10:15'
+                        else:
+                            t_str = _sample_t_str
+                            is_morning = _sample_is_morning
+                            is_early = _sample_is_early
                         
                         # [RESTORED] 统一使用 _intraday_high 逻辑 (FIX: 先比对后更新)
                         prev_i_high = self._intraday_high.get(code_str, 0.0)
@@ -4236,7 +4408,11 @@ class IntradayEmotionTracker:
 
                                 # [FIX] 动态去重 Key：采用逻辑时间 (Simulation-friendly) 而非物理时间
                                 # 这解决了回测/重录模式下由于 datetime.now() 导致的节流失效或过度节流问题
-                                dt_sim = datetime.fromtimestamp(r_ts)
+                                if ordered_input:
+                                    from datetime import timezone
+                                    dt_sim = datetime.fromtimestamp(r_ts, timezone(timedelta(hours=8)))
+                                else:
+                                    dt_sim = datetime.fromtimestamp(r_ts)
                                 hour_str = dt_sim.strftime("%H")
                                 alert_key = f"{code_str}_{dt_sim.strftime('%Y%m%d')}_{hour_str}_{cur_action}_{sig_grade}"
                                 
@@ -4249,7 +4425,8 @@ class IntradayEmotionTracker:
                                 if alert_key not in self._sbc_alert_set or is_price_breakthrough:
                                     self._sbc_alert_set.add(alert_key)
                                     self._sbc_alert_codes.add(code_str)
-                                    r_time_str = str(row.get("time", str(row.get("timestamp", "")))).split(" ")[-1]
+                                    r_time_str = (dt_sim.strftime('%H:%M:%S') if ordered_input
+                                                  else str(row.get("time", str(row.get("timestamp", "")))).split(" ")[-1])
                                     
                                     # [RESTORED] 评分奖励与控制台详细日志输出
                                     if cur_action == "BUY":
@@ -4302,7 +4479,8 @@ class IntradayEmotionTracker:
                                         )
                                         # 注意：中枢通过总线监听自动获取信号，不再需要此处的手动旁路调用
                                     except Exception as e:
-                                        logger.debug(f"Signal publishing error: {e}")
+                                        batch_ok = False
+                                        logger.error(f"Signal publishing error for {code_str}: {e}")
                         else:
                             if prev_sbc and code_str in self._sbc_signals_registry:
                                 if price > avg_p * 1.003: del self._sbc_signals_registry[code_str]
@@ -4348,10 +4526,12 @@ class IntradayEmotionTracker:
                     logger.info(log_msg)
                 else:
                     logger.warning(log_msg)
+            return batch_ok
         except Exception as e:
             import traceback
             traceback.print_exc()
             logger.error(f"IntradayEmotionTracker update error: {str(e)}")
+            return False
 
     def get_score(self, code: str) -> float:
         return self.scores.get(code, 50.0)
@@ -4423,7 +4603,6 @@ class DataPublisher:
     total_rows_processed: int
     last_batch_time: float
     max_batch_time: float
-    _last_batch_fp: str
     _enable_backup: bool
     racing_detector: Optional[Any] # [NEW] 挂载赛道/赛马探测器逻辑
     def __init__(self, high_performance: bool = True, scraper_interval: int = 3600, 
@@ -4435,6 +4614,7 @@ class DataPublisher:
         self.verbose = verbose
         self._save_lock = threading.Lock()
         self._pending_batch_lock = threading.Lock()
+        self._pending_batch_condition = threading.Condition(self._pending_batch_lock)
         self._batch_update_lock = threading.RLock()
         # 核心缓存组件 (传递 verbose)
         self.kline_cache = MinuteKlineCache(
@@ -4468,12 +4648,13 @@ class DataPublisher:
         self.db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "concept_pg_data.db")
         self.sector_cache = {} # {name: score}
         self.last_db_check = 0.0
-        self._last_batch_fp = "" # 上次批次数据的指纹
         self._last_save_status = "N/A" # 上次保存状态
         self._last_update_date: Optional[str] = None # 最近处理的数据日期 (YYYY-MM-DD)
         self._is_recovered_empty = False # 是否处于“加载失败导致空数据”的危险状态
         self.is_ready = False # 🚀 [ASYNC] 异步加载就绪状态
-        self._pending_batches = {} # 恢复期间每分钟仅保留最新快照，保留分钟历史
+        self._pending_batches = deque()
+        self._pending_batch_bytes = 0
+        self._pending_batch_inflight = 0
         # Interval Settings
         self.expected_interval = 60 # 默认 1分钟
         self.last_batch_clock = 0.0
@@ -4645,16 +4826,28 @@ class DataPublisher:
                 # across the entire recovery backlog or publish ready too early.
                 while not self._stop_event.is_set():
                     with self._batch_update_lock:
-                        with self._pending_batch_lock:
+                        with self._pending_batch_condition:
                             if not self._pending_batches:
                                 self.is_ready = True
+                                self._pending_batch_condition.notify_all()
                                 break
-                            minute = min(self._pending_batches)
-                            pending_df = self._pending_batches.pop(minute)
+                            pending_df, pending_bytes, completion = self._pending_batches.popleft()
+                            self._pending_batch_inflight += 1
+                        success = False
                         try:
-                            self._apply_batch(pending_df)
+                            success = self._apply_batch(pending_df) is not False
+                            if not success:
+                                logger.error('Recovery batch incomplete: %s', pending_df.attrs.get('quote_batch_id'))
                         except Exception:
-                            logger.exception("Error processing recovery minute %s", minute)
+                            logger.exception("Error processing recovery batch %s", pending_df.attrs.get('quote_batch_id'))
+                        finally:
+                            with self._pending_batch_condition:
+                                self._pending_batch_inflight -= 1
+                                self._pending_batch_bytes -= pending_bytes
+                                self._pending_batch_condition.notify_all()
+                            if completion is not None:
+                                completion['success'] = success
+                                completion['event'].set()
                     time.sleep(0)
 
         threading.Thread(target=run_recovery, name="DataPublisher_Recovery", daemon=True).start()
@@ -4755,7 +4948,7 @@ class DataPublisher:
         self.update_count = 0
         self.total_rows_processed = 0
         self.batch_rates_dq.clear()
-        self._last_batch_fp = ""
+        self._last_applied_batch_id = None
         self._time_source_logged = False
         
         # 2. 清理陈旧 K 线缓存 (恢复旧逻辑：1天未更新即视为陈旧)
@@ -5288,20 +5481,50 @@ class DataPublisher:
         """
         if df is None or df.empty or self._stop_event.is_set():
             return
-        # Copy before taking the coordination lock; recovery never waits for a
-        # full-market copy while transitioning to ready.
-        buffered_df = df.copy() if not self.is_ready else None
-        with self._pending_batch_lock:
+        completion = None
+        with self._pending_batch_condition:
             if not self.is_ready:
-                minute = int(time.time() // 60)
-                is_new_minute = minute not in self._pending_batches
-                self._pending_batches[minute] = buffered_df
-                if is_new_minute:
-                    logger.info(f"⏳ Background recovery in progress. Buffered minute snapshot ({len(df)} rows).")
-                return
+                size = int(df.memory_usage(index=True, deep=True).sum())
+                ordered = bool(df.attrs.get('ordered_recovery_input'))
+                deadline = time.monotonic() + (2.0 if ordered else 0.0)
+                while not self.is_ready and not self._stop_event.is_set():
+                    count = len(self._pending_batches) + self._pending_batch_inflight
+                    if size <= 128 * 1024 * 1024 and count < 8 and self._pending_batch_bytes + size <= 128 * 1024 * 1024:
+                        try:
+                            import copy
+                            buffered_df = df.copy(deep=True)
+                            for col in buffered_df.select_dtypes(include=['object']).columns:
+                                kind = pd.api.types.infer_dtype(buffered_df[col], skipna=True)
+                                if kind not in ('string', 'unicode', 'bytes', 'empty', 'integer', 'floating',
+                                                'mixed-integer-float', 'boolean', 'datetime', 'datetime64',
+                                                'timedelta', 'timedelta64', 'date', 'decimal', 'complex'):
+                                    buffered_df[col] = buffered_df[col].map(copy.deepcopy)
+                            buffered_df.attrs = copy.deepcopy(df.attrs)
+                        except Exception:
+                            logger.exception('Recovery continuity gap batch=%s reason=freeze_failed',
+                                             df.attrs.get('quote_batch_id'))
+                            return False
+                        if ordered:
+                            completion = {'event': threading.Event(), 'success': False}
+                        self._pending_batches.append((buffered_df, size, completion))
+                        self._pending_batch_bytes += size
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        logger.error('Recovery continuity gap batch=%s bytes=%s reason=backpressure_timeout',
+                                     df.attrs.get('quote_batch_id'), size)
+                        return False
+                    self._pending_batch_condition.wait(min(remaining, 0.1))
+                if completion is None and not self.is_ready:
+                    return None
+        if completion is not None:
+            if not completion['event'].wait(30.0):
+                logger.error('Recovery completion uncertain batch=%s reason=ack_timeout', df.attrs.get('quote_batch_id'))
+                return False
+            return completion['success']
         with self._batch_update_lock:
             if not self._stop_event.is_set():
-                self._apply_batch(df)
+                return self._apply_batch(df)
 
     def _apply_batch(self, df: pd.DataFrame):
         t0 = time.time()
@@ -5313,10 +5536,53 @@ class DataPublisher:
                 if self.emotion_baseline.get_last_calc_date() is None:
                     pass
                 else:
-                    return
+                    if df.attrs.get('ordered_recovery_input'):
+                        logger.info('Ordered batch skipped batch=%s reason=%s', df.attrs.get('quote_batch_id'),
+                                    'paused' if self.paused else 'outside_trading_window')
+                        self._last_applied_batch_id = df.attrs.get('quote_batch_id')
+                        self._last_batch_complete = True
+                        return 'skipped'
+                    return False
 
         try:
-            if df.empty: return
+            if df.empty: return False
+
+            if df.attrs.get('ordered_recovery_input'):
+                self._ordered_source_exclusions = (df.attrs.get('quote_batch_id'), (), ())
+                try:
+                    source_times, excluded = _ordered_source_times(df, allow_invalid=True)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    logger.error('Ordered batch incomplete batch=%s reason=invalid_source_time detail=%s',
+                                 df.attrs.get('quote_batch_id'), exc)
+                    return False
+                if not self.simulation_mode:
+                    from datetime import timezone
+                    current_ts = time.time()
+                    today = datetime.fromtimestamp(current_ts, timezone(timedelta(hours=8))).date()
+                    for pos, ts in enumerate(source_times):
+                        if ts is not None and (ts > current_ts + 600 or
+                                datetime.fromtimestamp(ts, timezone(timedelta(hours=8))).date() != today):
+                            source_times[pos] = None
+                            excluded.append((pos, 'outside_kline_guard'))
+                excluded.sort()
+                if excluded:
+                    codes = df['code'].tolist() if 'code' in df.columns else df.index.tolist()
+                    audit = [(str(codes[pos]), reason) for pos, reason in excluded]
+                    self._ordered_source_exclusions = (df.attrs.get('quote_batch_id'),
+                                                       tuple(pos for pos, _ in excluded), tuple(audit))
+                    logger.warning('Ordered batch source-time exclusions batch=%s count=%s rows=%s',
+                                   df.attrs.get('quote_batch_id'), len(audit), audit)
+                    keep = [pos for pos, ts in enumerate(source_times) if ts is not None]
+                    if not keep:
+                        logger.error('Ordered batch incomplete batch=%s reason=no_valid_source_time',
+                                     df.attrs.get('quote_batch_id'))
+                        return False
+                    df = df.iloc[keep]
+                    source_times = [source_times[pos] for pos in keep]
+                # New manager only: upstream already owns the sealed/sanitized values.
+                # This protects the source column set, not against mutations of shared values.
+                df = df.copy(deep=False)
+                df['ordered_source_timestamp'] = source_times
 
             # Fix: Ensure 'code' exists as a column (often in index)
             # if 'code' not in df.columns:
@@ -5342,7 +5608,8 @@ class DataPublisher:
                     mask = (df['name'].notna()) & (df['name'].astype(str) != df['code'].astype(str))
                     if mask.any():
                         # Cast to str to satisfy type checker
-                        new_names = {str(k): str(v) for k, v in df[mask].set_index('code')['name'].to_dict().items()}
+                        names = df.loc[mask, ['code', 'name']].set_index('code')['name']
+                        new_names = {str(k): str(v) for k, v in names.to_dict().items()}
                         if new_names:
                             self._code_to_name.update(new_names)
                             self.emotion_tracker.register_names(new_names)
@@ -5354,21 +5621,20 @@ class DataPublisher:
                 df['name'] = df['code'].map(self._code_to_name).fillna(df['code'])
             elif 'name' not in df.columns:
                 df['name'] = df['code'] # 兜底防止后续 KeyError
-            # --- 🚀 批次指纹校验：防止重复推送同一秒的数据 ---
-            check_sample = df.head(5).copy()
-            
-
             # 1. 抓取元信息并计算时间戳 (更宽的准入窗口: 9:10 - 15:10)
             # 🚦 指纹校验优化：采用前 50 行以防止首行静止导致整个批次被跳过
             check_sample = df.head(50)
             raw_ts = time.time()
             time_source = "system_clock"
             
-            for col in ['timestamp', 'time', 'ticktime']:
+            time_columns = (['ordered_source_timestamp'] if df.attrs.get('ordered_recovery_input')
+                            else ['timestamp', 'time', 'ticktime'])
+            for col in time_columns:
                 if col in check_sample.columns:
                     try:
                         val = check_sample[col].iloc[0]
-                        converted_ts = pd.to_datetime(val).timestamp()
+                        converted_ts = (float(val) if col == 'ordered_source_timestamp'
+                                        else pd.to_datetime(val).timestamp())
                         raw_ts = float(converted_ts)
                         time_source = col
                         break
@@ -5376,7 +5642,11 @@ class DataPublisher:
                         logger.warning(f"⚠️ Failed to parse {col}: {e}")
 
             # 仅在非交易活跃期或第一次收到批次时记录诊断信息
-            dt_now = datetime.fromtimestamp(raw_ts)
+            if df.attrs.get('ordered_recovery_input'):
+                from datetime import timezone
+                dt_now = datetime.fromtimestamp(raw_ts, timezone(timedelta(hours=8)))
+            else:
+                dt_now = datetime.fromtimestamp(raw_ts)
             hhmm = int(dt_now.strftime('%H%M'))
             
             if not getattr(self, '_time_source_logged', False):
@@ -5397,54 +5667,46 @@ class DataPublisher:
                 # self.reset_state()
             self._last_update_date = incoming_date
 
-            # 3. [CRITICAL FIX] 指纹校验优化：防止局部静态个股屏蔽全场更新
-            # [REFINED] 扩大采样范围，确保大盘个股变动能实时触发批次更新
-            total_count = len(df)
-            # 头 50 + 尾 50 + 均匀采样，充分覆盖 5000+ 个股
-            indices = list(range(0, min(total_count, 50))) # 头部 50 只
-            if total_count > 100:
-                # 每隔 5% 采样一个点
-                indices.extend([int(total_count * i / 20) for i in range(1, 20)])
-                indices.extend(list(range(max(0, total_count - 50), total_count))) # 尾部 50 只
-            
-            # 提取指纹特征列
-            fp_cols = ['code']
-            for c in ['trade', 'now', 'price']:
-                if c in df.columns:
-                    fp_cols.append(c)
-                    break
-            if 'volume' in df.columns:
-                fp_cols.append('volume')
-            
-            # 仅对采样行进行指纹计算，确保覆盖全场
-            check_sample = df.iloc[list(set(indices))]
-            
-            # [REFINED] 将分钟级时间加入指纹，并增加首尾及中间全场采样
-            # 确保即使前 50 只个股不跳动，整批次数据更新也能正常驱动
-            batch_fp = f"{hhmm}_" + df_fingerprint(check_sample, cols=fp_cols)
-            
-            # [HEARTBEAT] Force update every 30s even if fingerprint matches, to keep UI heartbeat alive
-            time_since_last = time.time() - getattr(self, '_last_update_wall_time', 0)
-            is_new_batch = (batch_fp != self._last_batch_fp) or (time_since_last > 30)
-            if is_new_batch:
-                self._last_update_wall_time = time.time()
+            # 只有可靠的源批次身份可判定重复；旧调用逐次处理。
+            batch_id = df.attrs.get('quote_batch_id')
+            previous_batch = getattr(self, '_last_applied_batch_id', None)
+            if (isinstance(batch_id, tuple) and len(batch_id) == 4 and
+                    isinstance(previous_batch, tuple) and len(previous_batch) == 4 and
+                    batch_id[0] == previous_batch[0]):
+                if batch_id[3] < previous_batch[3]:
+                    logger.error('Out-of-order publisher batch=%s watermark=%s', batch_id, previous_batch)
+                    return False
+                if batch_id[3] > previous_batch[3] + 1:
+                    logger.error('Publisher continuity gap session=%s missing=%s..%s',
+                                 batch_id[0], previous_batch[3] + 1, batch_id[3] - 1)
+            is_new_batch = batch_id is None or batch_id != previous_batch
+            batch_complete = bool(not is_new_batch and getattr(self, '_last_batch_complete', False))
 
             # 无论是否实时，若基准尚未计算或未完整初始化，优先尝试一次
+            baseline_complete = True
             if self.emotion_baseline.get_last_calc_date() is None or not getattr(self.emotion_baseline, '_initial_calc_done', False):
-                self.emotion_baseline.calculate_baseline(df)
+                baseline_complete = self.emotion_baseline.calculate_baseline(df) is not False
+                baseline_complete = baseline_complete and getattr(self.emotion_baseline, '_initial_calc_done', False)
                 if not is_trading and not self.simulation_mode:
-                    self.emotion_tracker.update_batch(df, self.emotion_baseline)
-                    return
+                    baseline_complete = (self.emotion_tracker.update_batch(df, self.emotion_baseline) is not False
+                                         and baseline_complete)
+                    if baseline_complete and df.attrs.get('ordered_recovery_input'):
+                        logger.info('Ordered batch skipped batch=%s reason=outside_trading_window', batch_id)
+                        self._last_applied_batch_id = batch_id
+                        self._last_batch_complete = True
+                        return 'skipped'
+                    return False
                 # Trading/replay batches update emotions once in the core branch below.
             # 4. 核心数据更新 (Simulation 模式下跳过 is_realtime 检查)
             if (self.simulation_mode or is_realtime or hhmm >= 1500) and is_new_batch:
+                batch_complete = baseline_complete
+                self._last_applied_batch_id = batch_id
+                self._last_batch_complete = False
                 if self.update_count == 0:
                     logger.info(f"🚦 First realtime batch. Time: {hhmm}, Columns: {list(df.columns)[:5]}")
                 
                 if self.verbose:
                     logger.info(f"💾 Processing batch: {hhmm} ({len(df)} stocks)")
-                
-                self._last_batch_fp = batch_fp
                 
                 # [REMOVED] DataHubService publishing block (service removed from system)
                 # Legacy code for enriched_df and detect_signals has been safely removed to prevent synchronous deep copy overhead.
@@ -5456,12 +5718,15 @@ class DataPublisher:
                 
                 # 情绪与 KLine 更新
                 if not self.simulation_mode:
-                    self.emotion_baseline.calculate_baseline(df)
+                    if self.emotion_baseline.calculate_baseline(df) is False:
+                        batch_complete = False
                     
-                self.emotion_tracker.update_batch(df, self.emotion_baseline)
+                if self.emotion_tracker.update_batch(df, self.emotion_baseline) is False:
+                    batch_complete = False
                 
                 if any(col in df.columns for col in ['trade', 'now', 'price', 'close', 'hq_last', 'llastp']):
-                    self.kline_cache.update_batch(df, self.subscribers)
+                    if self.kline_cache.update_batch(df, self.subscribers) is False:
+                        batch_complete = False
                     
                     # [🚀 PERFORMANCE FIX] 反向遍历 pool 集合，彻底消除 5500+ 次 Python 循环与字符串格式化
                     pool = self.kline_cache.get_v_reversal_pool()
@@ -5472,6 +5737,7 @@ class DataPublisher:
                                 try:
                                     self.kline_cache.update_wave_structure_state(code=pool_code, df=df)
                                 except Exception as e:
+                                    batch_complete = False
                                     logger.error(f"Failed to update real-time wave state for pool stock {pool_code}: {e}")
                 
                 # [NEW] ⚡ 赛马/赛道探测逻辑嵌入 (One Calculation, Global Availability)
@@ -5483,6 +5749,11 @@ class DataPublisher:
                         last_racing_t = getattr(self, '_last_racing_t', 0)
                         
                         self.racing_detector.register_codes(df)
+                        if df.attrs.get('ordered_recovery_input'):
+                            wait_subscriptions = getattr(self.racing_detector, 'wait_for_subscriptions', None)
+                            if not callable(wait_subscriptions) or not wait_subscriptions(timeout=2.0):
+                                batch_complete = False
+                                logger.error('[MarketIPC] ordered subscription handoff failed batch=%s', batch_id)
                         
                         # 强制节流：1.0s 内仅执行一次核心评分与聚合
                         if now_t - last_racing_t > 1.0 or self.simulation_mode:
@@ -5496,6 +5767,7 @@ class DataPublisher:
                             pass
                             
                     except Exception as rd_err:
+                        batch_complete = False
                         logger.error(f"[RacingDetector] Error in DataPublisher flow: {rd_err}")
                 
                 # 3. 性能统计
@@ -5505,6 +5777,15 @@ class DataPublisher:
                 if duration > 0:
                     self.batch_rates_dq.append(len(df) / duration)
                 self.last_batch_time = t1
+                self._last_applied_batch_id = batch_id
+                self._last_batch_complete = batch_complete
+                self._last_update_wall_time = t1
+
+            elif is_new_batch and baseline_complete and df.attrs.get('ordered_recovery_input'):
+                logger.info('Ordered batch skipped batch=%s reason=outside_quote_window', batch_id)
+                self._last_applied_batch_id = batch_id
+                self._last_batch_complete = True
+                return 'skipped'
 
                 # 🔌 [REFINED] Periodic metadata logging
                 if self.update_count % 500 == 0:
@@ -5515,9 +5796,11 @@ class DataPublisher:
             # Snapshot Cache (Periodic Check)
             # =========================
             self.save_cache(force=False)
+            return batch_complete
                 
         except Exception as e:
             logger.error(f"DataPublisher update_batch error: {e}")
+            return False
 
     def save_cache(self, force: bool = False):
         """

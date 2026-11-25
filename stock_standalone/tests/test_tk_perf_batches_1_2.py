@@ -580,7 +580,8 @@ def test_batch1b_hdf_prune_state_machine_budgets_invalidation_and_resets(tmp_pat
 # 3. Batch 1a: send_df Alias Preservation, Rollover Digest Reuse & Shared Baseline
 # ---------------------------------------------------------------------------
 
-def _run_send_df_once(resample: str, same_bus_object: bool, trade_day_rollover: bool = False):
+def _run_send_df_once(resample: str, same_bus_object: bool, trade_day_rollover: bool = False,
+                      period_sequence=False, force_second=False):
     from tk_frame_fingerprint import (
         content_requires_send,
         has_sync_consumer,
@@ -659,11 +660,27 @@ def _run_send_df_once(resample: str, same_bus_object: bool, trade_day_rollover: 
 
             def send(self, payload):
                 self.sent.append(payload)
-                self.owner._df_sync_running = False
+                if period_sequence and len(self.sent) < 3:
+                    if force_second and len(self.sent) == 1:
+                        self.owner._force_full_sync_pending = True
+                else:
+                    self.owner._df_sync_running = False
 
         conn = FakeConn(owner)
         owner.viz_conn = (conn, None)
         owner.qt_process = StopLoop(owner)
+        if period_sequence:
+            changed_res = df_res.copy()
+            changed_res.loc['000001', 'trade'] += 1
+            frames = [(df_daily, 'd'), (df_res, resample), (changed_res, resample)]
+            def read_period_frame(since_version=0):
+                i = min(len(conn.sent), len(frames) - 1)
+                frame, period = frames[i]
+                version = 42 + i
+                if version <= since_version:
+                    return None
+                return (version, df_daily, df_daily, time.time(), frame, frame, period)
+            owner.market_bus.get_latest_dual_with_context = read_period_frame
 
         import contextlib
         import pickle
@@ -674,6 +691,21 @@ def _run_send_df_once(resample: str, same_bus_object: bool, trade_day_rollover: 
         def noop_ctx(*_a, **_kw):
             yield
 
+        fake_clock = time
+        if period_sequence:
+            ticks = iter(range(int(time.time()), int(time.time()) + 1000000, 400))
+            class SenderStalled(BaseException):
+                pass
+            def no_sleep(_seconds):
+                raise SenderStalled('sender unexpectedly stalled')
+            waits = []
+            def bounded_wait(timeout=None):
+                waits.append(timeout)
+                if len(waits) > 5:
+                    raise SenderStalled('sender exceeded bounded waits')
+            fake_clock = SimpleNamespace(time=lambda: next(ticks), monotonic=time.monotonic,
+                                         perf_counter=time.perf_counter, sleep=no_sleep)
+            owner._send_df_wake_event = SimpleNamespace(wait=bounded_wait, clear=lambda: None)
         send_df_fn = _extract_method(
             "instock_MonitorTK.py",
             "StockMonitorApp",
@@ -690,6 +722,8 @@ def _run_send_df_once(resample: str, same_bus_object: bool, trade_day_rollover: 
             pickle=pickle,
             struct=struct,
             timed_ctx=noop_ctx,
+            _ats_perf_enabled=False,
+            time=fake_clock,
             has_sync_consumer=has_sync_consumer,
             recover_blocked_sync_ports=recover_blocked_sync_ports,
             is_new_trade_snapshot=is_new_trade_snapshot,
@@ -697,6 +731,10 @@ def _run_send_df_once(resample: str, same_bus_object: bool, trade_day_rollover: 
             needs_full_for_null_or_rows=needs_full_for_null_or_rows,
             content_requires_send=content_requires_send,
         )
+        if period_sequence:
+            send_df_fn.__globals__['logger'].exception.side_effect = (
+                lambda *args, **kwargs: (_ for _ in ()).throw(SenderStalled(str(args)))
+            )
         send_df_fn(owner)
         return owner, df_daily, df_res, twap_calls, fp_calls, conn.sent
     finally:
@@ -704,6 +742,19 @@ def _run_send_df_once(resample: str, same_bus_object: bool, trade_day_rollover: 
             sys.modules.pop("realtime_data_service", None)
         else:
             sys.modules["realtime_data_service"] = orig_rds
+
+
+@pytest.mark.parametrize('force_second', [False, True])
+def test_send_df_period_fallback_full_then_diff(force_second):
+    _, _, _, _, _, sent = _run_send_df_once('w', False, period_sequence=True,
+                                             force_second=force_second)
+    packages = [item[1] for item in sent]
+    assert [(p['resample'], p['type']) for p in packages] == [
+        ('d', 'UPDATE_DF_ALL'), ('w', 'UPDATE_DF_ALL'), ('w', 'UPDATE_DF_DIFF')]
+    assert packages[0]['data'].loc['000001', 'trade'] == 10.
+    assert packages[1]['data'].loc['000001', 'trade'] == 11.
+    assert packages[2]['data'].loc['000001', 'trade'] == 12.
+    assert [p['ver'] for p in packages] == [0, 1, 2]
 
 
 def test_batch1a_send_df_alias_preservation_shared_baseline_and_rollover_digest_reuse():
@@ -1319,9 +1370,11 @@ def test_batch3_refresh_tree_stage_timings_and_bidding_panel_staged_init(tmp_pat
         assert fake_detector.ensure_data_ready_async.call_count == 0
         assert not panel._worker.isRunning()
         assert opened_paths == []
+        assert not hasattr(panel, 'watchlist_table')
 
         panel.finalize_deferred_init()
         assert panel._finalize_completed is True
+        assert hasattr(panel, 'watchlist_table')
         assert panel._is_initializing is False
         assert opened_paths == []  # zero redundant synchronous disk reads
         assert panel._search_history == ["AI"]
@@ -1347,6 +1400,20 @@ def test_batch3_refresh_tree_stage_timings_and_bidding_panel_staged_init(tmp_pat
             pass
         panel.close()
         app.processEvents()
+
+    # Closing between stages must not save incomplete state or unsubscribe the
+    # shared detector, and a late finalize must not restart the panel.
+    callback = Mock()
+    fake_detector.on_score_finished = callback
+    pending = sbp_mod.SectorBiddingPanel(
+        main_window=fake_main_win, allow_real_close=True,
+        defer_finalize=True, preloaded_bundle=bundle,
+    )
+    pending.close()
+    assert pending._panel_closing
+    assert fake_detector.on_score_finished is callback
+    pending.finalize_deferred_init()
+    assert not pending._finalize_completed
 
 
 # ---------------------------------------------------------------------------
@@ -1754,6 +1821,7 @@ def test_batch2_ipc_full_payload_reuse_and_port_sync_reasons():
             uuid=real_uuid,
             cct=fake_cct,
             timed_ctx=FakeTimedCtx,
+            _ats_perf_enabled=False,
             send_content_fingerprint=lambda _df: b"fp_daily_v1",
             is_new_trade_snapshot=is_new_trade_snapshot,
             needs_full_for_null_or_rows=needs_full_for_null_or_rows,
@@ -3169,6 +3237,7 @@ def gap_publisher(monkeypatch, tmp_path):
     pub._gap_retry_codes = set()
     pub._backfill_lock = threading.Lock()
     pub._pending_batch_lock = threading.Lock()
+    pub._pending_batch_condition = threading.Condition(pub._pending_batch_lock)
     clock = [1000.0]
     monkeypatch.setattr(rds, "time", SimpleNamespace(time=lambda: clock[0]))
     pub._apply_batch = lambda frame: pub._schedule_gap_check(frame, clock[0])
@@ -3443,3 +3512,45 @@ def test_tk_gap_merge_rebases_in_place_realtime_edits(gap_publisher, monkeypatch
             release.set()
         assert future.result(timeout=3)
     assert list(cache._shared_cache["000001"].raw_array["close"]) == [12.5, 11.0]
+
+
+@pytest.mark.parametrize('field,value', [('high', 11.), ('volume', 101.)])
+def test_publisher_deduplicates_batch_identity_and_handles_unsampled_changes(monkeypatch, field, value):
+    import realtime_data_service as rds
+
+    monkeypatch.setattr(rds.cct, 'get_work_time_duration', lambda: True)
+    monkeypatch.setattr(rds.cct, 'get_trade_date_status', lambda: True)
+    monkeypatch.setattr(rds, 'datetime', SimpleNamespace(
+        fromtimestamp=lambda _value: datetime.datetime(2026, 11, 25, 9, 30)))
+    publisher = rds.DataPublisher.__new__(rds.DataPublisher)
+    publisher.simulation_mode = True
+    publisher._code_to_name = {}
+    publisher.emotion_tracker = Mock()
+    publisher.emotion_baseline = Mock()
+    publisher.emotion_baseline.get_last_calc_date.return_value = '2026-11-25'
+    publisher.emotion_baseline._initial_calc_done = True
+    publisher.kline_cache = Mock()
+    publisher.kline_cache.get_v_reversal_pool.return_value = set()
+    publisher.subscribers = {}
+    publisher.racing_detector = None
+    publisher._last_update_date = None
+    publisher._last_batch_fp = ''
+    publisher.update_count = 0
+    publisher.data_version = 0
+    publisher.verbose = False
+    publisher.total_rows_processed = 0
+    publisher.batch_rates_dq = deque(maxlen=10)
+    publisher.save_cache = Mock()
+    frame = pd.DataFrame({'code': [f'{i:06d}' for i in range(200)],
+                          'name': ['stock'] * 200, 'trade': [10.] * 200,
+                          'volume': [100.] * 200, 'high': [10.] * 200})
+    frame.attrs['quote_batch_id'] = ('session', '2026-11-25', 'all', 1)
+    publisher._apply_batch(frame)
+    publisher._apply_batch(frame.copy())
+    assert publisher.update_count == 1
+    changed = frame.copy()
+    changed.attrs['quote_batch_id'] = ('session', '2026-11-25', 'all', 2)
+    changed.loc[77, field] = value
+    publisher._apply_batch(changed)
+    assert publisher.update_count == 2, f'{field} change on an unsampled stock was dropped'
+    assert publisher.kline_cache.update_batch.call_count == 2

@@ -34,6 +34,141 @@ def load_node(path, name, class_name=None, **extra):
     return ns[name]
 
 
+def test_market_restart_polls_one_owner_and_honors_close():
+    request = load_node('instock_MonitorTK.py', '_request_market_process_restart', 'StockMonitorApp')
+    poll = load_node('instock_MonitorTK.py', '_poll_market_process_restart', 'StockMonitorApp')
+    callbacks = []
+    proc = SimpleNamespace(is_alive=Mock(return_value=True), terminate=Mock(), join=Mock())
+    owner = SimpleNamespace(proc=proc, _is_closing=False, _start_process=Mock(),
+                            after=lambda delay, fn: callbacks.append((delay, fn)) or len(callbacks))
+    owner._poll_market_process_restart = MethodType(poll, owner)
+    request(owner, terminate=True)
+    request(owner, terminate=True)
+    proc.terminate.assert_called_once()
+    assert len(callbacks) == 1 and callbacks[0][0] == 100
+    proc.is_alive.return_value = False
+    callbacks.pop()[1]()
+    proc.join.assert_called_once_with(timeout=0)
+    owner._start_process.assert_called_once()
+    assert owner.proc is None and not owner._market_restart_pending
+
+    owner.proc = proc
+    proc.is_alive.return_value = True
+    request(owner, terminate=True)
+    owner._is_closing = True
+    callbacks.pop()[1]()
+    owner._start_process.assert_called_once()
+    assert not owner._market_restart_pending
+
+
+def test_market_restart_timeout_keeps_single_process():
+    poll = load_node('instock_MonitorTK.py', '_poll_market_process_restart', 'StockMonitorApp')
+    callbacks = []
+    proc = SimpleNamespace(is_alive=Mock(return_value=True), join=Mock())
+    owner = SimpleNamespace(proc=proc, _is_closing=False, _market_restart_pending=True,
+                            _start_process=Mock(),
+                            after=lambda delay, fn: callbacks.append((delay, fn)) or 1)
+    owner._poll_market_process_restart = MethodType(poll, owner)
+    poll(owner, proc, time.monotonic() - 1)
+    assert callbacks[0][0] == 5000 and owner._market_restart_pending
+    owner._start_process.assert_not_called()
+    proc.is_alive.return_value = False
+    callbacks[0][1]()
+    owner._start_process.assert_called_once()
+
+
+def test_market_restart_waits_for_real_child_exit():
+    import subprocess
+
+    request = load_node('instock_MonitorTK.py', '_request_market_process_restart', 'StockMonitorApp')
+    poll = load_node('instock_MonitorTK.py', '_poll_market_process_restart', 'StockMonitorApp')
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    proc = SimpleNamespace(is_alive=lambda: child.poll() is None, terminate=child.terminate,
+                           join=lambda timeout: child.wait(timeout=timeout))
+    callbacks = []
+    owner = SimpleNamespace(proc=proc, _is_closing=False, _start_process=Mock(),
+                            after=lambda delay, fn: callbacks.append(fn) or 1)
+    owner._poll_market_process_restart = MethodType(poll, owner)
+    try:
+        request(owner, terminate=True)
+        until = time.monotonic() + 5
+        while callbacks and not owner._start_process.called and time.monotonic() < until:
+            time.sleep(0.01)
+            callbacks.pop(0)()
+        assert child.poll() is not None
+        owner._start_process.assert_called_once()
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=3)
+
+
+def test_market_restart_preserves_pause_during_poll():
+    request = load_node('instock_MonitorTK.py', '_request_market_process_restart', 'StockMonitorApp')
+    poll = load_node('instock_MonitorTK.py', '_poll_market_process_restart', 'StockMonitorApp')
+    replacement = SimpleNamespace(start=Mock())
+    fake_mp = SimpleNamespace(Value=lambda kind, value: SimpleNamespace(value=value),
+                              Queue=Mock(side_effect=lambda **kwargs: object()),
+                              Process=Mock(return_value=replacement))
+    start = load_node('instock_MonitorTK.py', '_start_process', 'StockMonitorApp',
+                      mp=fake_mp, log_level=1, detect_calc_support=False,
+                      Queue=queue.Queue,
+                      fetch_and_process=Mock(), marketInit='x', marketblk='x',
+                      duration_sleep_time=1, tip_var_status_flag=Mock())
+    old = SimpleNamespace(is_alive=Mock(return_value=True), terminate=Mock(), join=Mock())
+    callbacks = []
+    owner = SimpleNamespace(proc=old, refresh_flag=SimpleNamespace(value=True),
+                            global_dict={}, queue=Mock(), blkname='', _is_closing=False,
+                            _market_business_lock=threading.Lock(),
+                            _market_business_results_lock=threading.Lock(), _market_business_results={},
+                            _market_bus_worker_loop=Mock(),
+                            _bus_worker_thread=SimpleNamespace(is_alive=lambda: True),
+                            after=lambda delay, fn: callbacks.append(fn) or 1)
+    owner._poll_market_process_restart = MethodType(poll, owner)
+    owner._start_process = MethodType(start, owner)
+    request(owner, terminate=True)
+    owner.refresh_flag.value = False  # stop_refresh between the two callbacks
+    old.is_alive.return_value = False
+    callbacks.pop()()
+    assert owner.refresh_flag.value is False
+    replacement.start.assert_called_once()
+
+
+def test_market_restart_start_failure_retains_retry_identity():
+    request = load_node('instock_MonitorTK.py', '_request_market_process_restart', 'StockMonitorApp')
+    poll = load_node('instock_MonitorTK.py', '_poll_market_process_restart', 'StockMonitorApp')
+    old = SimpleNamespace(is_alive=Mock(return_value=False), join=Mock())
+    start = Mock(side_effect=[RuntimeError('startup failed'), None])
+    owner = SimpleNamespace(proc=old, _is_closing=False, _start_process=start)
+    owner._poll_market_process_restart = MethodType(poll, owner)
+    request(owner)
+    assert owner.proc is old and not owner._market_restart_pending
+    request(owner)
+    assert start.call_count == 2 and owner.proc is None
+
+
+def test_market_restart_distinguishes_unstarted_and_started_replacements():
+    request = load_node('instock_MonitorTK.py', '_request_market_process_restart', 'StockMonitorApp')
+    poll = load_node('instock_MonitorTK.py', '_poll_market_process_restart', 'StockMonitorApp')
+    old = SimpleNamespace(is_alive=Mock(return_value=False), join=Mock())
+    unstarted = SimpleNamespace(pid=None)
+    started = SimpleNamespace(pid=1234)
+    owner = SimpleNamespace(proc=old, _is_closing=False)
+    owner._poll_market_process_restart = MethodType(poll, owner)
+
+    def fail_with(replacement):
+        owner.proc = replacement
+        raise RuntimeError('injected start failure')
+
+    owner._start_process = lambda: fail_with(unstarted)
+    request(owner)
+    assert owner.proc is old and not owner._market_restart_pending
+
+    owner._start_process = lambda: fail_with(started)
+    request(owner)
+    assert owner.proc is started and not owner._market_restart_pending
+
+
 @pytest.fixture
 def root():
     try:

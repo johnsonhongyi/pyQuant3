@@ -69,6 +69,29 @@ def test_panel_open_coalesces_until_gui_delivery_and_releases_gate_after_failure
             assert not owner._auto_bidding_panel_requested
 
 
+def test_cold_open_yields_before_finalize(monkeypatch):
+    import queue
+    import sys
+
+    panel = SimpleNamespace(finalize_deferred_init=Mock(), show=Mock())
+    monkeypatch.setitem(sys.modules, 'sector_bidding_panel',
+                        SimpleNamespace(SectorBiddingPanel=lambda **kwargs: panel))
+    owner = GuiOwner(tk_dispatch_queue=queue.Queue(), after=Mock())
+    open_panel = load_method('instock_MonitorTK.py', 'StockMonitorApp',
+                             'open_sector_bidding_panel', threading=threading,
+                             time=time, toast_message=Mock())
+    open_panel(owner)
+    owner.tk_dispatch_queue.get(timeout=2)()
+    assert owner._bidding_panel_build_pending
+    panel.finalize_deferred_init.assert_not_called()
+    delay, callback = owner.after.call_args.args
+    assert delay == 1
+    callback()
+    panel.finalize_deferred_init.assert_called_once()
+    panel.show.assert_called_once()
+    assert not owner._bidding_panel_build_pending
+
+
 def panel_owner():
     scheduled = []
     timer = SimpleNamespace(singleShot=lambda delay, callback: scheduled.append((delay, callback)))
@@ -585,13 +608,16 @@ def test_slow_quote_request_is_single_flight_and_old_revision_is_discarded():
 
 
 def test_recovery_does_not_block_live_compute_or_publish_ready_before_replay():
+    from collections import deque
     entered, release, delivered = threading.Event(), threading.Event(), threading.Event()
     applied = []
     owner = SimpleNamespace(
         simulation_mode=True, is_ready=False, _stop_event=threading.Event(),
         _batch_update_lock=threading.RLock(), _pending_batch_lock=threading.Lock(),
-        _pending_batches={int(time.time() // 60) - 1: pd.DataFrame({'value': [1]})},
+        _pending_batches=deque([(pd.DataFrame({'value': [1]}), 1, None)]),
+        _pending_batch_bytes=1, _pending_batch_inflight=0,
     )
+    owner._pending_batch_condition = threading.Condition(owner._pending_batch_lock)
     def apply(frame):
         applied.append(int(frame['value'].iloc[0]))
         if len(applied) == 1:
@@ -604,22 +630,53 @@ def test_recovery_does_not_block_live_compute_or_publish_ready_before_replay():
     node = next(n for n in ast.walk(init) if isinstance(n, ast.FunctionDef) and n.name == 'run_recovery')
     ns = dict(self=owner, time=time, logger=Mock())
     exec(compile(ast.Module(body=[node], type_ignores=[]), 'recovery', 'exec'), ns)
-    update = load_method('realtime_data_service.py', 'DataPublisher', 'update_batch', pd=pd)
+    update = load_method('realtime_data_service.py', 'DataPublisher', 'update_batch', pd=pd, threading=threading)
     replay = threading.Thread(target=ns['run_recovery'])
-    live = threading.Thread(target=lambda: (update(owner, pd.DataFrame({'value': [2]})), delivered.set()))
+    def enqueue_live():
+        update(owner, pd.DataFrame({'value': [2]}))
+        update(owner, pd.DataFrame({'value': [3]}))
+        delivered.set()
+    live = threading.Thread(target=enqueue_live)
+    ordered_done, ordered_result = threading.Event(), []
+    ordered_frame = pd.DataFrame({'value': [4]})
+    ordered_frame.attrs['ordered_recovery_input'] = True
+    ordered = threading.Thread(target=lambda: (ordered_result.append(update(owner, ordered_frame)), ordered_done.set()))
     try:
         replay.start()
         assert entered.wait(1)
         live.start()
         assert delivered.wait(.5), 'live compute waited on recovery writer'
+        ordered.start()
+        assert not ordered_done.wait(.1), 'ordered batch acknowledged before replay'
         assert not owner.is_ready
     finally:
         release.set()
         replay.join(2)
         if live.ident is not None:
             live.join(2)
+        if ordered.ident is not None:
+            ordered.join(2)
     assert not replay.is_alive() and owner.is_ready
-    assert applied == [1, 2]
+    assert applied == [1, 2, 3, 4]
+    assert ordered_result == [True]
+
+
+def test_ordered_recovery_timeout_reports_uncertain_without_replay():
+    from collections import deque
+    owner = SimpleNamespace(is_ready=False, _stop_event=threading.Event(),
+                            _pending_batch_lock=threading.Lock(), _pending_batches=deque(),
+                            _pending_batch_bytes=0, _pending_batch_inflight=0,
+                            _batch_update_lock=threading.RLock())
+    owner._pending_batch_condition = threading.Condition(owner._pending_batch_lock)
+    owner._apply_batch = Mock()
+    fake_threading = SimpleNamespace(Event=lambda: SimpleNamespace(wait=lambda timeout: False))
+    update = load_method('realtime_data_service.py', 'DataPublisher', 'update_batch',
+                         pd=pd, threading=fake_threading)
+    frame = pd.DataFrame({'value': [4]})
+    frame.attrs.update(ordered_recovery_input=True, quote_batch_id=('s', '2026-11-25', 'all', 1))
+    assert update(owner, frame) is False
+    assert len(owner._pending_batches) == 1
+    owner._apply_batch.assert_not_called()
 
 
 def test_stock_row_preparation_preserves_filter_and_favorite_priority_without_widgets():

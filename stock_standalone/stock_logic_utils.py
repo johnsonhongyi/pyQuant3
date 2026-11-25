@@ -1301,7 +1301,7 @@ def toast_messageQT(parent, text, duration=1500):
 class RealtimeSignalManager:
     def __init__(self) -> None:
         # [FIX] 增加线程锁，确保跨线程计算信号时的状态一致性，防止 GIL 冲突
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.vol_cols = ['vol_h0', 'vol_h1', 'vol_h2', 'vol_h3', 'vol_h4']
         # 统一使用按周期 (resample) 隔离的 state_df
         self._state_dfs = {}
@@ -1326,6 +1326,11 @@ class RealtimeSignalManager:
         self._state_dfs['d'] = value
 
     def update_signals(self, df: pd.DataFrame) -> pd.DataFrame:
+        # 状态读取、计算和提交必须由同一写者串行推进。
+        with self._lock:
+            return self._update_signals_locked(df)
+
+    def _update_signals_locked(self, df: pd.DataFrame) -> pd.DataFrame:
         if df.empty:
             return df
             
@@ -1347,8 +1352,8 @@ class RealtimeSignalManager:
             df.set_index('code', inplace=True, drop=False)
 
         # 提取当前周期 resample 标识，默认为 'd'
-        resample = 'd'
-        if 'resample' in df.columns and len(df) > 0:
+        resample = df.attrs.get('quote_track', 'd')
+        if 'quote_track' not in df.attrs and 'resample' in df.columns and len(df) > 0:
             resample = str(df['resample'].iloc[0]).strip()
 
         cache = self._cached_data.setdefault(resample, {
@@ -1357,15 +1362,27 @@ class RealtimeSignalManager:
             'cached_signal': None
         })
 
-        try:
-            current_hash = hash(tuple(safe_values(df[price_col]))) ^ hash(tuple(safe_values(df['volume'])))
-            if cache['last_hash'] == current_hash and cache['cached_signal'] is not None and len(cache['cached_signal']) == len(df):
-                df['signal_strength'] = cache['cached_signal_strength']
-                df['signal'] = cache['cached_signal']
+        # 仅复用同一源批次的完整结果；无身份时保守地重新计算。
+        batch_id = df.attrs.get('quote_batch_id')
+        if batch_id is None:
+            cache.pop('batch_id', None)
+            cache.pop('batch_result', None)
+        elif isinstance(batch_id, tuple) and len(batch_id) == 4:
+            watermark = cache.get('batch_watermark')
+            if (watermark is not None and watermark[0] == batch_id[0]
+                    and batch_id[3] < watermark[3]):
+                raise ValueError(f'out-of-order signal batch: {batch_id}, watermark={watermark}')
+        cached_result = cache.get('batch_result')
+        if batch_id is not None and cache.get('batch_id') == batch_id and cached_result is not None:
+            known = df.index.isin(cached_result.index)
+            if known.any():
+                if not known.all():
+                    self._update_signals_locked(df.loc[~known].copy())
+                    cached_result = cache['batch_result']
+                aligned = cached_result.reindex(df.index)
+                df['signal_strength'] = aligned['signal_strength'].to_numpy()
+                df['signal'] = aligned['signal'].to_numpy()
                 return df
-            cache['last_hash'] = current_hash
-        except Exception:
-            pass
 
         codes = df.index
         
@@ -1543,6 +1560,14 @@ class RealtimeSignalManager:
             
             self._state_dfs[resample] = state_df
 
+        if batch_id is not None:
+            result = df[['signal_strength', 'signal']].copy()
+            if cache.get('batch_id') == batch_id and cache.get('batch_result') is not None:
+                result = pd.concat([cache['batch_result'], result])
+            cache['batch_id'] = batch_id
+            cache['batch_result'] = result
+            if isinstance(batch_id, tuple) and len(batch_id) == 4:
+                cache['batch_watermark'] = batch_id
         return df
 
 def calc_support_resistance(df: pd.DataFrame) -> pd.DataFrame:
