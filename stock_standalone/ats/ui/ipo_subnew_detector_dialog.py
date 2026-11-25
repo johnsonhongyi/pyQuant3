@@ -1875,9 +1875,17 @@ class IPOSubnewDetectorDialog(QMainWindow):
             return True, 0
         return False, 0
 
+    def show_normal_position(self):
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
+
+    def hide_to_edge(self):
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
+
     def _restore_docked_window(self):
         if not self._closing:
-            self._magnetic_dock.show_normal_position()
+            self.show_normal_position()
 
     def _restore_initial_header_layout(self):
         self._initial_header_layout_restore_scheduled = False

@@ -1202,6 +1202,10 @@ class SignalDashboardPanel(QWidget, WindowMixin):
 
         # ⭐ [NEW] 统一将主仪表盘内部的所有水平和垂直滚动条调整为极窄样式，消除厚重感
         self.setStyleSheet("""
+            SignalDashboardPanel {
+                background-color: #0d121f;
+                color: #e2e8f0;
+            }
             QScrollBar:vertical {
                 width: 6px;
                 background: transparent;
@@ -1242,6 +1246,16 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             }
         """)
 
+        # ⭐ [NEW] 在 setStyleSheet 之后设置深色 QPalette 与 autoFillBackground，杜绝磁吸弹出或系统繁忙时先闪白屏
+        pal = self.palette()
+        pal.setColor(pal.ColorRole.Window, QColor("#0d121f"))
+        pal.setColor(pal.ColorRole.Base, QColor("#0d121f"))
+        pal.setColor(pal.ColorRole.WindowText, QColor("#e2e8f0"))
+        pal.setColor(pal.ColorRole.Text, QColor("#e2e8f0"))
+        self.setPalette(pal)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAutoFillBackground(True)
+
         # 3. 磁吸与隐藏状态初始化
         self.anchor_edge = None
         self.is_hidden_state = False
@@ -1276,6 +1290,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             allow_bottom=True,
             min_width=420,
             min_height=260,
+            on_after_show=lambda was_hidden: (
+                QTimer.singleShot(0, self._on_render_timer_timeout) if was_hidden else None
+            ),
         )
         from ats.ui.styles import load_config_node
 
@@ -2738,8 +2755,8 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         if getattr(self, '_query_today', today) != today:
             self._refresh_signal_query()
         self._query_today = today
-        # 1. 处理引擎视图刷新
-        if self._engine_dirty:
+        # 1. 处理引擎视图刷新（隐藏态不丢弃脏位，待恢复显示时立即补刷）
+        if self._engine_dirty and self.isVisible():
             self._engine_dirty = False
             self._update_engine_views()
 

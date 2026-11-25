@@ -226,7 +226,9 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
 
             # 边缘磁吸收起 (Magnetic Snap Auto Hide) 展开
             if getattr(target_p, 'is_hidden_state', False):
-                if hasattr(target_p, '_expand_window'):
+                if hasattr(target_p, 'show_normal_position'):
+                    target_p.show_normal_position()
+                elif hasattr(target_p, '_expand_window'):
                     target_p._expand_window()
                 elif hasattr(target_p, '_expand_from_snap'):
                     target_p._expand_from_snap()

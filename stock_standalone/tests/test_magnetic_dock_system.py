@@ -975,3 +975,315 @@ def test_all_ats_magnetic_dialogs_top_and_bottom_dock_handles(qapp, dock_config)
                 pass
         qapp.processEvents()
 
+
+def test_bring_win32_window_to_front_non_topmost_pulse_and_foreground(monkeypatch):
+    from ctypes import wintypes
+    from tk_gui_modules import magnetic_dock
+
+    monkeypatch.setattr(magnetic_dock.sys, "platform", "win32")
+    calls = []
+    ex_style = {"val": 0x00000008}  # WS_EX_TOPMOST initially set
+
+    class FakeUser32:
+        def GetAncestor(self, hwnd, flags):
+            calls.append(("GetAncestor", int(hwnd.value), flags))
+            return wintypes.HWND(9001)
+
+        def IsWindow(self, hwnd):
+            return int(hwnd.value) == 9001
+
+        def IsIconic(self, hwnd):
+            return False
+
+        def IsWindowVisible(self, hwnd):
+            return True
+
+        def ShowWindow(self, hwnd, cmd):
+            calls.append(("ShowWindow", int(hwnd.value), cmd))
+            return True
+
+        def SetWindowPos(self, hwnd, insert_after, x, y, cx, cy, flags):
+            after_val = ctypes_signed_hwnd(insert_after)
+            calls.append(("SetWindowPos", int(hwnd.value), after_val, flags))
+            if after_val == -1:
+                ex_style["val"] |= 0x00000008
+            elif after_val == -2:
+                # 模拟某些窗口保留了一位 WS_EX_TOPMOST，需要由代码显式清除
+                pass
+            return True
+
+        def BringWindowToTop(self, hwnd):
+            calls.append(("BringWindowToTop", int(hwnd.value)))
+            return True
+
+        def SetForegroundWindow(self, hwnd):
+            calls.append(("SetForegroundWindow", int(hwnd.value)))
+            return True
+
+        def GetForegroundWindow(self):
+            return wintypes.HWND(7777)
+
+        def GetWindowThreadProcessId(self, hwnd, _pid):
+            return 2222
+
+        def AttachThreadInput(self, id_attach, id_attach_to, attach):
+            calls.append(("AttachThreadInput", id_attach, id_attach_to, bool(attach)))
+            return True
+
+    def ctypes_signed_hwnd(val):
+        import ctypes
+        return ctypes.c_ssize_t(int(val.value or 0)).value
+
+    class FakeKernel32:
+        def GetCurrentThreadId(self):
+            return 1111
+
+    def fake_get_long(hwnd, idx):
+        return ex_style["val"]
+
+    def fake_set_long(hwnd, idx, val):
+        ex_style["val"] = int(val)
+        calls.append(("SetWindowLong", int(hwnd.value), int(val)))
+        return int(val)
+
+    monkeypatch.setattr(
+        magnetic_dock,
+        "_win32_front_api",
+        lambda: (FakeUser32(), FakeKernel32(), wintypes, fake_get_long, fake_set_long),
+    )
+
+    # 1. 非置顶弹出（如悬停）：必须执行 HWND_TOPMOST -> HWND_NOTOPMOST -> HWND_TOP，剥离 WS_EX_TOPMOST，不强抢线程输入
+    assert magnetic_dock.bring_win32_window_to_front(1234, keep_topmost=False, activate=True, force_foreground=False) is True
+    assert (ex_style["val"] & 0x00000008) == 0
+    z_seq = [c[2] for c in calls if c[0] == "SetWindowPos"]
+    assert z_seq[:2] == [-1, -2]
+    assert z_seq[-1] == 0
+    assert not any(c[0] == "AttachThreadInput" for c in calls)
+
+    # 2. 点击/按键强唤醒：AttachThreadInput 成对挂载与解绑
+    calls.clear()
+    assert magnetic_dock.bring_win32_window_to_front(1234, keep_topmost=False, activate=True, force_foreground=True) is True
+    assert ("AttachThreadInput", 1111, 2222, True) in calls
+    assert ("AttachThreadInput", 1111, 2222, False) in calls
+    assert (ex_style["val"] & 0x00000008) == 0
+
+    # 3. 远程同步 Q (activate=False)：仍执行最前显示 Z-Order 脉冲，但不激活焦点
+    calls.clear()
+    assert magnetic_dock.bring_win32_window_to_front(1234, keep_topmost=False, activate=False, force_foreground=False) is True
+    assert [c[2] for c in calls if c[0] == "SetWindowPos"][:2] == [-1, -2]
+    assert not any(c[0] == "SetForegroundWindow" for c in calls)
+
+
+def test_qt_and_tk_magnetic_popout_triggers_bring_to_front_without_topmost(qapp, monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from tk_gui_modules import magnetic_dock
+
+    recorded = []
+    monkeypatch.setattr(
+        magnetic_dock,
+        "_bring_qt_window_to_front",
+        lambda w, *, keep_topmost=False, activate=True, force_foreground=False: (
+            recorded.append(("qt", w.windowTitle(), keep_topmost, activate, force_foreground)) or True
+        ),
+    )
+
+    w1 = _make_dummy_dock_widget("信号面板")
+    w2 = _make_dummy_dock_widget("龙头追踪")
+    try:
+        area = w1._magnetic_dock.get_screen_area()
+        sx, sy, _, _ = area.safe_rect
+        for w in (w1, w2):
+            w.show()
+            w.setGeometry(sx + 60, sy + 6, 420, 260)
+            w._detect_and_snap()
+            w.hide_to_edge()
+
+        # 悬停触发弹出：最前显示、非置顶、非强抢焦点
+        recorded.clear()
+        w1._magnetic_dock.handle._hovered = True
+        w1._magnetic_dock.handle._on_hover_expand_timeout()
+        assert recorded == [("qt", "信号面板", False, True, False)]
+        assert w1.stays_on_top is False
+
+        # 单击把手弹出：最前显示、非置顶、强制前置激活
+        w1.hide_to_edge()
+        recorded.clear()
+        QTest.mouseClick(w1._magnetic_dock.handle, Qt.MouseButton.LeftButton)
+        assert recorded == [("qt", "信号面板", False, True, True)]
+        assert w1.stays_on_top is False
+
+        # Q 键整组弹出（含远程 broadcast=False 场景）：所有窗口均最前显示、非置顶
+        w1.hide_to_edge()
+        recorded.clear()
+        mgr = w1._magnetic_dock.manager
+        mgr._show_group_members(area.screen_id, "top", [w1._magnetic_dock, w2._magnetic_dock], broadcast=False)
+        assert len(recorded) == 2
+        assert all(item[2] is False and item[3] is False and item[4] is False for item in recorded)
+    finally:
+        for w in (w1, w2):
+            w.close()
+            w.deleteLater()
+        qapp.processEvents()
+
+    # TkMagneticDockAdapter + TkMagneticDockHandle 验证（非置顶与置顶两种模式）
+    tk_front_calls = []
+    monkeypatch.setattr(
+        magnetic_dock,
+        "bring_win32_window_to_front",
+        lambda hwnd, *, keep_topmost=False, activate=True, force_foreground=False: (
+            tk_front_calls.append((hwnd, keep_topmost, activate, force_foreground)) or True
+        ),
+    )
+
+    class FakeVar:
+        def __init__(self, val):
+            self._v = val
+
+        def get(self):
+            return self._v
+
+    class FakeTkWin:
+        def __init__(self, on_top: bool):
+            self.anchor_edge = "right"
+            self.collapsed = True
+            self.is_hidden_state = True
+            self.normal_geom = (1200, 120, 480, 320)
+            self.on_top_var = FakeVar(on_top)
+            self.attrs = {}
+
+        def winfo_exists(self):
+            return True
+
+        def state(self):
+            return "normal"
+
+        def winfo_id(self):
+            return 5566
+
+        def winfo_screenwidth(self):
+            return 1920
+
+        def deiconify(self):
+            pass
+
+        def geometry(self, *_args):
+            pass
+
+        def attributes(self, k, v=None):
+            if v is not None:
+                self.attrs[k] = v
+            return self.attrs.get(k)
+
+        def update_idletasks(self):
+            pass
+
+        def lift(self):
+            pass
+
+        def focus_force(self):
+            pass
+
+        def _root(self):
+            return self
+
+        def after(self, *_args):
+            return "after_id"
+
+        def after_cancel(self, *_args):
+            pass
+
+    mgr = MagneticDockManager(CrossProcessDockRegistry(None))
+    tk_win = FakeTkWin(on_top=False)
+    tk_ad = magnetic_dock.TkMagneticDockAdapter(tk_win, mgr, title="TK龙头")
+    tk_ad.handle = SimpleNamespace(hide_handle=lambda: None)
+    tk_handle = magnetic_dock.TkMagneticDockHandle(tk_ad)
+    tk_handle._hovered = True
+    tk_handle._on_hover_expand()
+    assert tk_front_calls[-1] == (5566, False, True, False)
+    assert tk_win.attrs.get("-topmost") is False
+
+    tk_handle._on_left_click(None)
+    assert tk_front_calls[-1] == (5566, False, True, True)
+    assert tk_win.attrs.get("-topmost") is False
+
+    tk_win_top = FakeTkWin(on_top=True)
+    tk_ad_top = magnetic_dock.TkMagneticDockAdapter(tk_win_top, mgr, title="TK置顶龙头")
+    tk_ad_top.handle = SimpleNamespace(hide_handle=lambda: None)
+    tk_ad_top.show_normal_position(from_group_toggle=False)
+    assert tk_front_calls[-1] == (5566, True, True, True)
+    assert tk_win_top.attrs.get("-topmost") is True
+
+
+def test_alert_notifier_prefers_show_normal_position(monkeypatch):
+    from ats import alert_notifier
+
+    called = []
+
+    class SignalDashboardPanel:
+        is_hidden_state = True
+
+        def show_normal_position(self):
+            called.append("show_normal_position")
+
+        def _expand_window(self):
+            called.append("_expand_window")
+
+        def showNormal(self):
+            called.append("showNormal")
+
+        def show(self):
+            called.append("show")
+
+        def raise_(self):
+            called.append("raise_")
+
+        def activateWindow(self):
+            called.append("activateWindow")
+
+        def winId(self):
+            return 0
+
+    target = SignalDashboardPanel()
+    alert_notifier.activate_and_locate_target_window(target, code="", reason="")
+    assert called[0] == "show_normal_position"
+    assert "_expand_window" not in called
+
+
+def test_signal_dashboard_dark_surface_dirty_preserved_and_paint_flushed(qapp, monkeypatch, dock_config):
+    import signal_dashboard_panel as sdp_mod
+    from tk_gui_modules import magnetic_dock
+
+    monkeypatch.setattr(sdp_mod, "WINDOW_CONFIG_FILE", dock_config)
+    for name in ("_load_alert_history", "_save_alert_history", "_setup_bus_connection", "_restore_ui_state"):
+        monkeypatch.setattr(sdp_mod.SignalDashboardPanel, name, lambda *a, **kw: None)
+
+    flushed = []
+    monkeypatch.setattr(magnetic_dock, "_flush_qt_window_paint", lambda w: flushed.append(w.windowTitle()))
+
+    panel = sdp_mod.SignalDashboardPanel()
+    try:
+        assert panel.autoFillBackground() is True
+        assert panel.palette().color(panel.palette().ColorRole.Window).name().lower() == "#0d121f"
+
+        # 隐藏期间到达的心跳脏标记不得被丢弃
+        panel._engine_dirty = True
+        panel._on_render_timer_timeout()
+        assert panel._engine_dirty is True
+
+        panel.show()
+        area = panel._magnetic_dock.get_screen_area()
+        sx, sy, _, _ = area.safe_rect
+        panel.setGeometry(sx + 40, sy + 4, 520, 320)
+        panel._detect_and_snap()
+        panel.hide_to_edge()
+
+        flushed.clear()
+        panel.show_normal_position()
+        assert flushed == [panel.windowTitle()]
+    finally:
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+

@@ -346,6 +346,188 @@ def ensure_win32_topmost_noactivate(hwnd: int) -> None:
 
 
 @lru_cache(maxsize=1)
+def _win32_front_api():
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    kernel32 = ctypes.WinDLL("kernel32")
+    is_64bit = sys.maxsize > 2**32
+
+    user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.IsWindow.argtypes = (wintypes.HWND,)
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = (wintypes.HWND,)
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = (
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    )
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.GetForegroundWindow.argtypes = ()
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    user32.AttachThreadInput.restype = wintypes.BOOL
+
+    if is_64bit:
+        get_long = user32.GetWindowLongPtrW
+        set_long = user32.SetWindowLongPtrW
+        get_long.argtypes = (wintypes.HWND, ctypes.c_int)
+        get_long.restype = ctypes.c_ssize_t
+        set_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+        set_long.restype = ctypes.c_ssize_t
+    else:
+        get_long = user32.GetWindowLongW
+        set_long = user32.SetWindowLongW
+        get_long.argtypes = (wintypes.HWND, ctypes.c_int)
+        get_long.restype = wintypes.LONG
+        set_long.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.LONG)
+        set_long.restype = wintypes.LONG
+
+    kernel32.GetCurrentThreadId.argtypes = ()
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    return user32, kernel32, wintypes, get_long, set_long
+
+
+def bring_win32_window_to_front(
+    hwnd: int,
+    *,
+    keep_topmost: bool = False,
+    activate: bool = True,
+    force_foreground: bool = False,
+) -> bool:
+    """
+    将窗口在触发弹出后自动显示到最前面（非置顶态，除非 keep_topmost=True）。
+    - 通过 HWND_TOPMOST -> HWND_NOTOPMOST -> HWND_TOP 无闪烁 Z-Order 脉冲，
+      解决悬停/无焦点把手点击/跨进程 Q 唤出时被前景窗口遮挡的问题；
+    - keep_topmost=False 时显式确保清除 WS_EX_TOPMOST，避免弹出后变成永久置顶。
+    """
+    if not hwnd or sys.platform != "win32":
+        return False
+    try:
+        user32, kernel32, wintypes, get_long, set_long = _win32_front_api()
+        raw_hwnd = wintypes.HWND(int(hwnd))
+        root = user32.GetAncestor(raw_hwnd, 2) or raw_hwnd  # GA_ROOT = 2 (含 Tk 外壳)
+        if not user32.IsWindow(root):
+            return False
+
+        SW_SHOWNOACTIVATE = 4
+        SW_RESTORE = 9
+        if user32.IsIconic(root):
+            user32.ShowWindow(root, SW_RESTORE if activate else SW_SHOWNOACTIVATE)
+        elif not user32.IsWindowVisible(root):
+            user32.ShowWindow(root, SW_SHOWNOACTIVATE)
+
+        HWND_TOP = wintypes.HWND(0)
+        HWND_TOPMOST = wintypes.HWND(-1)
+        HWND_NOTOPMOST = wintypes.HWND(-2)
+        GWL_EXSTYLE = -20
+        WS_EX_TOPMOST = 0x00000008
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+        SWP_SHOWWINDOW = 0x0040
+        base_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+
+        if keep_topmost:
+            ex_style = get_long(root, GWL_EXSTYLE)
+            if not (ex_style & WS_EX_TOPMOST):
+                set_long(root, GWL_EXSTYLE, ex_style | WS_EX_TOPMOST)
+            user32.SetWindowPos(root, HWND_TOPMOST, 0, 0, 0, 0, base_flags)
+        else:
+            # Z-Order 最前显示脉冲：先提至桌面最前，再立即恢复为非置顶最前（绝不常驻置顶）
+            user32.SetWindowPos(root, HWND_TOPMOST, 0, 0, 0, 0, base_flags)
+            user32.SetWindowPos(root, HWND_NOTOPMOST, 0, 0, 0, 0, base_flags)
+            ex_style = get_long(root, GWL_EXSTYLE)
+            if ex_style & WS_EX_TOPMOST:
+                set_long(root, GWL_EXSTYLE, ex_style & ~WS_EX_TOPMOST)
+                user32.SetWindowPos(root, HWND_NOTOPMOST, 0, 0, 0, 0, base_flags | SWP_FRAMECHANGED)
+            user32.SetWindowPos(root, HWND_TOP, 0, 0, 0, 0, base_flags)
+
+        if activate:
+            user32.BringWindowToTop(root)
+            user32.SetForegroundWindow(root)
+            if force_foreground and user32.GetForegroundWindow() != root:
+                fore_hwnd = user32.GetForegroundWindow()
+                fore_tid = user32.GetWindowThreadProcessId(fore_hwnd, None) if fore_hwnd else 0
+                curr_tid = kernel32.GetCurrentThreadId()
+                if fore_tid and curr_tid and fore_tid != curr_tid:
+                    attached = bool(user32.AttachThreadInput(curr_tid, fore_tid, True))
+                    try:
+                        user32.BringWindowToTop(root)
+                        user32.SetForegroundWindow(root)
+                    finally:
+                        if attached:
+                            user32.AttachThreadInput(curr_tid, fore_tid, False)
+        return True
+    except Exception as exc:
+        logger.debug("[MagneticDock] bring_win32_window_to_front fallback: %s", exc)
+        return False
+
+
+def _bring_qt_window_to_front(
+    widget: Any,
+    *,
+    keep_topmost: bool = False,
+    activate: bool = True,
+    force_foreground: bool = False,
+) -> bool:
+    """触发弹出后将 Qt 窗口提到普通窗口最前（非置顶），Windows 下同步修正 Z-Order。"""
+    if widget is None or _is_qt_deleted(widget):
+        return False
+    widget.raise_()
+    if activate:
+        widget.activateWindow()
+    if sys.platform == "win32":
+        from PyQt6.QtWidgets import QApplication
+
+        if QApplication.platformName() == "windows":
+            return bring_win32_window_to_front(
+                int(widget.winId()),
+                keep_topmost=keep_topmost,
+                activate=activate,
+                force_foreground=force_foreground,
+            )
+    return True
+
+
+def _flush_qt_window_paint(widget: Any) -> None:
+    """磁吸弹出后同步激活布局并刷出 Qt 绘制缓冲，防止繁忙时先现白屏再刷新。"""
+    if widget is None or _is_qt_deleted(widget):
+        return
+    try:
+        from PyQt6.QtCore import QCoreApplication, QEvent
+        from PyQt6.QtWidgets import QApplication
+
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen" or QApplication.platformName() == "offscreen":
+            return
+        lay = widget.layout()
+        if lay is not None:
+            lay.activate()
+        QCoreApplication.sendPostedEvents(widget, QEvent.Type.LayoutRequest)
+        QCoreApplication.sendPostedEvents(widget, QEvent.Type.UpdateRequest)
+        widget.repaint()
+    except Exception:
+        pass
+
+
+@lru_cache(maxsize=1)
 def _win32_handle_queries():
     from ctypes import wintypes
 
@@ -1092,7 +1274,7 @@ def _create_qt_dock_handle_class():
         def _on_hover_expand_timeout(self) -> None:
             adapter = self._adapter_ref()
             if adapter is not None and self._hovered:
-                adapter.show_normal_position(from_group_toggle=False)
+                adapter.show_normal_position(from_group_toggle=False, activate=True, force_foreground=False)
 
         def enterEvent(self, event) -> None:  # noqa: N802
             self._hovered = True
@@ -1122,7 +1304,7 @@ def _create_qt_dock_handle_class():
             if event.button() == Qt.MouseButton.LeftButton:
                 self._hover_expand_timer.stop()
                 if adapter is not None:
-                    adapter.show_normal_position(from_group_toggle=False)
+                    adapter.show_normal_position(from_group_toggle=False, activate=True, force_foreground=True)
                 event.accept()
                 return
             if event.button() == Qt.MouseButton.RightButton:
@@ -1153,7 +1335,7 @@ def _create_qt_dock_handle_class():
 
             chosen = menu.exec(global_pos)
             if chosen == act_open:
-                adapter.show_normal_position(from_group_toggle=False)
+                adapter.show_normal_position(from_group_toggle=False, activate=True, force_foreground=True)
             elif chosen == act_group_q:
                 adapter.manager.toggle_group_for_adapter(adapter)
             elif chosen == act_group_f:
@@ -1755,13 +1937,21 @@ class QtMagneticDockAdapter:
         self._trigger_save_state()
         return True
 
-    def show_normal_position(self, *, from_group_toggle: bool = False, activate: bool = True) -> bool:
-        """从磁吸把手平滑恢复展开至原位置；支持组内批量展开时锁定不误收起。"""
+    def show_normal_position(
+        self,
+        *,
+        from_group_toggle: bool = False,
+        activate: bool = True,
+        force_foreground: Optional[bool] = None,
+    ) -> bool:
+        """从磁吸把手平滑恢复展开至原位置并自动在最前显示（非置顶）；支持组内批量展开。"""
         from PyQt6.QtCore import QRect, QTimer
 
         w = self.widget
         if w is None:
             return False
+        if force_foreground is None:
+            force_foreground = bool(activate)
 
         if self._restore_hide_timer is not None:
             self._restore_hide_timer.stop()
@@ -1829,9 +2019,13 @@ class QtMagneticDockAdapter:
             return False
         self.hide_handle_only()
 
-        w.raise_()
-        if activate:
-            w.activateWindow()
+        _bring_qt_window_to_front(
+            w,
+            keep_topmost=self.is_stays_on_top(),
+            activate=activate,
+            force_foreground=bool(force_foreground),
+        )
+        _flush_qt_window_paint(w)
 
         hover_timer = getattr(w, "hover_timer", None)
         if hover_timer is not None:
@@ -2317,13 +2511,13 @@ class TkMagneticDockHandle:
         self._hover_after_id = None
         adapter = self._adapter_ref()
         if adapter is not None and self._hovered:
-            adapter.show_normal_position(from_group_toggle=False)
+            adapter.show_normal_position(from_group_toggle=False, activate=True, force_foreground=False)
 
     def _on_left_click(self, _event) -> None:
         self._cancel_hover_timer()
         adapter = self._adapter_ref()
         if adapter is not None:
-            adapter.show_normal_position(from_group_toggle=False)
+            adapter.show_normal_position(from_group_toggle=False, activate=True, force_foreground=True)
 
     def _on_right_click(self, event) -> None:
         self._cancel_hover_timer()
@@ -2333,7 +2527,10 @@ class TkMagneticDockHandle:
         tk = self._tk
         edge_cn = EDGE_LABELS.get(self._edge, self._edge)
         menu = tk.Menu(self._top, tearoff=0)
-        menu.add_command(label=f"🔓 展开「{self._full_title}」", command=lambda: adapter.show_normal_position(from_group_toggle=False))
+        menu.add_command(
+            label=f"🔓 展开「{self._full_title}」",
+            command=lambda: adapter.show_normal_position(from_group_toggle=False, activate=True, force_foreground=True),
+        )
         menu.add_command(
             label=f"⚡ {edge_cn}整组展开 / 收回把手 (Q) [{self._group_count}窗]",
             command=lambda: adapter.manager.toggle_group_for_adapter(adapter),
@@ -2552,10 +2749,18 @@ class TkMagneticDockAdapter:
         self.manager.refresh_group(area.screen_id, edge, sync_remote=not from_group_toggle)
         return True
 
-    def show_normal_position(self, *, from_group_toggle: bool = False, activate: bool = True) -> bool:
+    def show_normal_position(
+        self,
+        *,
+        from_group_toggle: bool = False,
+        activate: bool = True,
+        force_foreground: Optional[bool] = None,
+    ) -> bool:
         w = self.widget
         if w is None:
             return False
+        if force_foreground is None:
+            force_foreground = bool(activate)
         edge = self.get_anchor_edge()
         area = self.get_screen_area()
         sx, sy, sw, sh = area.safe_rect
@@ -2581,15 +2786,23 @@ class TkMagneticDockAdapter:
         w._last_show_time = time.time()
         w._has_hovered_since_show = False
         self.group_pinned_open = bool(from_group_toggle)
+        keep_topmost = bool(w.on_top_var.get()) if hasattr(w, "on_top_var") else bool(getattr(w, "stays_on_top", False))
         try:
             w.deiconify()
             w.geometry(f"{nw}x{nh}+{nx}+{ny}")
             w.attributes("-alpha", 1.0)
             if hasattr(w, "on_top_var"):
-                w.attributes("-topmost", bool(w.on_top_var.get()))
+                w.attributes("-topmost", keep_topmost)
+            w.update_idletasks()
             w.lift()
             if activate:
                 w.focus_force()
+            bring_win32_window_to_front(
+                self.get_hwnd(),
+                keep_topmost=keep_topmost,
+                activate=activate,
+                force_foreground=bool(force_foreground),
+            )
         except Exception:
             pass
         if edge in VALID_EDGES and not from_group_toggle:
@@ -2827,7 +3040,7 @@ class MagneticDockManager:
         for ad in docked:
             if isinstance(ad, QtMagneticDockAdapter) and ad.is_hidden() and not ad.ensure_handle_visible():
                 logger.warning("磁吸把手不可用，恢复窗口: %s", ad.get_handle_title())
-                ad.show_normal_position(activate=False)
+                ad.show_normal_position(activate=False, force_foreground=False)
 
     def get_group_members(self, screen_id: str, edge: str) -> List[Any]:
         self._prune_dead_adapters()
@@ -3082,7 +3295,11 @@ class MagneticDockManager:
             ordered.append(focus_adapter)
         for idx, m in enumerate(ordered):
             is_last = idx == len(ordered) - 1
-            m.show_normal_position(from_group_toggle=True, activate=is_last and broadcast)
+            m.show_normal_position(
+                from_group_toggle=True,
+                activate=is_last and broadcast,
+                force_foreground=is_last and broadcast,
+            )
         self._last_active_group = group
         self.refresh_group(screen_id, edge, show_handles=True, sync_remote=True)
         if broadcast:
