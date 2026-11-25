@@ -617,14 +617,97 @@ class IntradayStrategyEngine:
             }
         }
 
-    def get_timeline_nodes_def(self, code: Optional[str] = None) -> List[Dict[str, Any]]:
-        """获取 7 节点标准时序定义列表"""
-        c_clean = "".join(filter(str.isdigit, str(code))).zfill(6) if code else "688826"
+    def _get_stock_limit_pct(self, code: str) -> float:
+        """根据股票代码获取常规日内涨跌幅限制比例 (科创/创业 0.20, 北交所 0.30, 主板 0.10)"""
+        c_clean = "".join(filter(str.isdigit, str(code))).zfill(6) if code else ""
+        if c_clean.startswith(("688", "689", "300", "301")):
+            return 0.20
+        if c_clean.startswith(("8", "4", "920")):
+            return 0.30
+        return 0.10
+
+    def _resolve_stock_ref_price(self, code: str, last_close: Optional[float] = None) -> Tuple[float, bool]:
+        """
+        解析标的参考基准价与是否处于新股首日/待上市模式。
+        返回: (base_price, is_new_stock_mode)
+        """
+        c_clean = "".join(filter(str.isdigit, str(code))).zfill(6) if code else ""
+        is_new_stock_mode = self.is_stock_first_listing_day(c_clean) or self.is_stock_unlisted(c_clean)
+        spec = self.get_stock_ladder_spec(c_clean)
+
+        if is_new_stock_mode:
+            issue_p = float(spec.get("issue_price", 0.0) or 0.0)
+            if issue_p <= 0:
+                try:
+                    from ats.new_stock_fetcher import NewStockFetcher
+                    ipo_dict = NewStockFetcher.get_cached_ipo_calendar()
+                    if c_clean in ipo_dict:
+                        issue_p = float(ipo_dict[c_clean].get("issue_price", 0.0) or 0.0)
+                except Exception:
+                    pass
+            if issue_p > 0:
+                return issue_p, True
+
+        if last_close is not None and last_close > 0:
+            return float(last_close), is_new_stock_mode
+
+        ref_p = 0.0
+        if not is_new_stock_mode:
+            try:
+                from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
+                fetcher = TDXRealtimeFetcher.get_instance()
+                if fetcher:
+                    y_ohlc = fetcher.get_yesterday_ohlc(c_clean)
+                    if y_ohlc and float(y_ohlc.get("close", 0.0) or 0.0) > 0:
+                        ref_p = float(y_ohlc["close"])
+                    if ref_p <= 0:
+                        snap = fetcher.fetch_stock_snapshot(c_clean)
+                        if snap:
+                            ref_p = float(snap.get("last_close", snap.get("price", 0.0)) or 0.0)
+            except Exception:
+                pass
+
+        if ref_p <= 0:
+            ref_p = float(spec.get("reference_price", spec.get("issue_price", 0.0)) or 0.0)
+        return (ref_p if ref_p > 0 else 10.0), is_new_stock_mode
+
+    def get_timeline_nodes_def(self, code: Optional[str] = None, last_close: Optional[float] = None) -> List[Dict[str, Any]]:
+        """获取 7 节点标准时序定义列表（按个股发行价/基准价与板块涨跌幅动态适配）"""
+        c_clean = "".join(filter(str.isdigit, str(code))).zfill(6) if code else (self.get_default_target_code() or "000001")
         st = self.auto_select_strategy(0.0, code=c_clean)
         if st and "timeline_nodes" in st:
             return st["timeline_nodes"]
 
-        # 默认回退 7 节点标准定义
+        base_p, is_new_stock_mode = self._resolve_stock_ref_price(c_clean, last_close=last_close)
+        spec = self.get_stock_ladder_spec(c_clean)
+        sector_tags = spec.get("sector_tags") or []
+        custom_tags = [str(t) for t in sector_tags if t and str(t) not in ("新股上市", "次新热点")]
+        sector_desc = "/".join(custom_tags[:2]) if custom_tags else "关联热点板块"
+
+        if is_new_stock_mode:
+            p_200 = round(base_p * 3.0, 2) if base_p > 0 else 0.0
+            p_100 = round(base_p * 2.0, 2) if base_p > 0 else 0.0
+            p_200_hint = f"(>{p_200:.2f}元)" if p_200 > 0 else ""
+            p_200_val = f">{p_200:.2f}元" if p_200 > 0 else ">=+200%"
+            p_100_val = f"{p_100:.2f}元" if p_100 > 0 else "+100%翻倍线"
+            node1_strong = f"高开+200%以上{p_200_hint}；买一量>>卖一量；买单持续堆积"
+            node1_guide = f"若高开{p_200_val}且买盘充沛，启动强势持有/冲高阶梯卖出；若远低于{p_100_val}谨慎对待"
+            node2_guide = "冲高较开盘涨10%以上挂买一价*1.02卖出首批50%；跌破开盘价且无反弹果断减仓"
+            node3_strong = "持续换手且价格抬升；10min换手>15%；低点不断抬高"
+        else:
+            limit_pct = self._get_stock_limit_pct(c_clean)
+            p_high_open = round(base_p * (1.0 + limit_pct * 0.15), 2) if base_p > 0 else 0.0
+            p_low_open = round(base_p * 0.99, 2) if base_p > 0 else 0.0
+            open_pct_label = f"+{limit_pct * 15:.1f}%"
+            p_high_hint = f"(>{p_high_open:.2f}元)" if p_high_open > 0 else ""
+            p_high_val = f">{p_high_open:.2f}元" if p_high_open > 0 else f">={open_pct_label}"
+            p_low_val = f"{p_low_open:.2f}元" if p_low_open > 0 else "昨收下方-1%"
+            surge_pct = f"{max(3.0, limit_pct * 25.0):.0f}%"
+            node1_strong = f"高开{open_pct_label}以上{p_high_hint}；买一量>>卖一量；竞价承接积极"
+            node1_guide = f"若高开{p_high_val}且买盘充沛，关注早盘顺势突破；若低开低于{p_low_val}谨慎对待"
+            node2_guide = f"冲高较开盘涨{surge_pct}以上可分批止盈；跌破开盘价且无反弹果断减仓"
+            node3_strong = "持续换手且价格抬升；早盘换手>3%；低点不断抬高"
+
         return [
             {
                 "node_id": "node_1_auction",
@@ -634,9 +717,9 @@ class IntradayStrategyEngine:
                 "name": "集合竞价定盘",
                 "weight": 0.15,
                 "focus": "开盘价/涨幅、买卖盘口厚度",
-                "strong_signals": "高开+200%以上(>560.64元)；买一量>>卖一量；买单持续堆积",
+                "strong_signals": node1_strong,
                 "risk_signals": "高开后买单快速撤单；卖盘压单沉重；开盘价远低于预期",
-                "action_guide": "若高开>560元且买盘充沛，启动强势持有/冲高阶梯卖出；若远低于373元谨慎对待"
+                "action_guide": node1_guide
             },
             {
                 "node_id": "node_2_first_wave",
@@ -648,7 +731,7 @@ class IntradayStrategyEngine:
                 "focus": "开盘后第一波放量方向",
                 "strong_signals": "放量上攻突破开盘价；量价齐升；快速脱离成本区",
                 "risk_signals": "放量砸盘跌破开盘价；高开低走；量增价跌",
-                "action_guide": "冲高较开盘涨10%以上挂买一价*1.02卖出首批50%；跌破开盘价且无反弹果断减仓"
+                "action_guide": node2_guide
             },
             {
                 "node_id": "node_3_turnover",
@@ -658,7 +741,7 @@ class IntradayStrategyEngine:
                 "name": "换手质量检验",
                 "weight": 0.20,
                 "focus": "换手率进度、价格是否抬升",
-                "strong_signals": "持续换手且价格抬升；10min换手>15%；低点不断抬高",
+                "strong_signals": node3_strong,
                 "risk_signals": "巨量但价格不涨；放量滞涨；低点下移",
                 "action_guide": "10:00前未触发冲高则10:00市价卖30%；若量缩价稳低点抬高则持有等待分歧承接"
             },
@@ -682,7 +765,7 @@ class IntradayStrategyEngine:
                 "name": "午后突破验证",
                 "weight": 0.10,
                 "focus": "午后是否再创新高、板块联动",
-                "strong_signals": "突破上午最高价；午后放量上涨；激光/半导体设备板块同步走强",
+                "strong_signals": f"突破上午最高价；午后放量上涨；{sector_desc}同步走强",
                 "risk_signals": "午后弱势缩量；冲高回落；板块分化",
                 "action_guide": "突破上午最高价继续持有；若冲高回落且板块走弱逢高派发剩余仓位"
             },
@@ -1603,7 +1686,7 @@ class IntradayStrategyEngine:
         """
         c_clean = str(code).zfill(6)
         spec = self.get_stock_ladder_spec(c_clean)
-        nodes_def = self.get_timeline_nodes_def(c_clean)
+        nodes_def = self.get_timeline_nodes_def(c_clean, last_close=last_close)
         state = self._get_stock_state(c_clean, open_price)
         custom_params = state.setdefault("node_custom_params", {})
 
@@ -1686,7 +1769,22 @@ class IntradayStrategyEngine:
                     return v
             return default_val
 
-        # 动态锁死已过节点参数，防止随后续实时行情浮动
+        # 动态锁死已过节点参数，防止随后续实时行情浮动（待上市无真实分时不锁死；异常脏值自动刷新）
+        is_unlisted_now = self.is_stock_unlisted(c_clean)
+        ref_valid_p = open_price if open_price > 0 else price
+
+        def _should_lock_or_refresh(lock_key: str, snap_time: str, val: float) -> bool:
+            if val <= 0 or is_unlisted_now:
+                return False
+            if lock_key not in node_locked_params:
+                return True
+            prev_v = float(node_locked_params.get(lock_key, 0.0) or 0.0)
+            if snap_time in time_snapshots and abs(prev_v - val) > 0.01:
+                return True
+            if snap_time not in time_snapshots and ref_valid_p > 1.5 and (prev_v < ref_valid_p * 0.2 or prev_v > ref_valid_p * 5.0):
+                return True
+            return False
+
         if clean_t >= "09:25" and open_price > 1.0:
             if ("node_1" not in node_locked_params or abs(node_locked_params.get("node_1", 0.0) - open_price) > 0.01) and "node_1" not in custom_params and "node_1_auction" not in custom_params:
                 node_locked_params["node_1"] = open_price
@@ -1694,7 +1792,7 @@ class IntradayStrategyEngine:
 
         if clean_t >= "09:40":
             v_0940 = get_best_historical_val("09:40", "price", price)
-            if v_0940 > 0 and ("node_2" not in node_locked_params or ("09:40" in time_snapshots and abs(node_locked_params.get("node_2", 0.0) - v_0940) > 0.01)):
+            if _should_lock_or_refresh("node_2", "09:40", v_0940):
                 node_locked_params["node_2"] = v_0940
                 node_locked_params["node_2_first_attack"] = v_0940
 
@@ -1704,31 +1802,31 @@ class IntradayStrategyEngine:
                 v_1000 = get_snap_field("10:00", "turnover_rate", 0.0)
             if v_1000 <= 0.0 and turnover_rate > 0:
                 v_1000 = turnover_rate
-            if v_1000 > 0 and ("node_3" not in node_locked_params or ("10:00" in time_snapshots and abs(node_locked_params.get("node_3", 0.0) - v_1000) > 0.01)):
+            if v_1000 > 0 and not is_unlisted_now and ("node_3" not in node_locked_params or ("10:00" in time_snapshots and abs(node_locked_params.get("node_3", 0.0) - v_1000) > 0.01)):
                 node_locked_params["node_3"] = v_1000
                 node_locked_params["node_3_turnover_check"] = v_1000
 
         if clean_t >= "11:00":
             v_1100 = get_best_historical_val("11:00", "price", price)
-            if v_1100 > 0 and ("node_4" not in node_locked_params or ("11:00" in time_snapshots and abs(node_locked_params.get("node_4", 0.0) - v_1100) > 0.01)):
+            if _should_lock_or_refresh("node_4", "11:00", v_1100):
                 node_locked_params["node_4"] = v_1100
                 node_locked_params["node_4_vwap_test"] = v_1100
 
         if clean_t >= "14:00":
             v_1400 = get_best_historical_val("14:00", "price", price)
-            if v_1400 > 0 and ("node_5" not in node_locked_params or ("14:00" in time_snapshots and abs(node_locked_params.get("node_5", 0.0) - v_1400) > 0.01)):
+            if _should_lock_or_refresh("node_5", "14:00", v_1400):
                 node_locked_params["node_5"] = v_1400
                 node_locked_params["node_5_afternoon_breakout"] = v_1400
 
         if clean_t >= "14:50":
             v_1450 = get_best_historical_val("14:50", "price", price)
-            if v_1450 > 0 and ("node_6" not in node_locked_params or ("14:50" in time_snapshots and abs(node_locked_params.get("node_6", 0.0) - v_1450) > 0.01)):
+            if _should_lock_or_refresh("node_6", "14:50", v_1450):
                 node_locked_params["node_6"] = v_1450
                 node_locked_params["node_6_tail_buy"] = v_1450
 
         if clean_t >= "15:00":
             v_1500 = get_best_historical_val("15:00", "price", price)
-            if v_1500 > 0 and ("node_7" not in node_locked_params or ("15:00" in time_snapshots and abs(node_locked_params.get("node_7", 0.0) - v_1500) > 0.01)):
+            if _should_lock_or_refresh("node_7", "15:00", v_1500):
                 node_locked_params["node_7"] = v_1500
                 node_locked_params["node_7_close_structure"] = v_1500
 
@@ -2206,7 +2304,7 @@ class IntradayStrategyEngine:
             elif "13:00" <= clean_t < "14:30":
                 current_status_diagnosis = f"当前处于【午后突破验证阶段】。现价 {price:.2f} 元，上午最高价 {high_am:.2f} 元。"
                 if price >= high_am:
-                    action_execution_text = f"【操作建议 🔥 突破新高】午后成功突破上午最高价 {high_am:.2f} 元！主力做多趋势强化，保持锁仓，关注激光/半导体板块协同性。"
+                    action_execution_text = f"【操作建议 🔥 突破新高】午后成功突破上午最高价 {high_am:.2f} 元！主力做多趋势强化，保持锁仓，关注关联板块协同性。"
                 else:
                     action_execution_text = f"【操作建议 ⏳ 震荡观察】午后尚未突破上午高点 ({high_am:.2f}元)，若缩量横盘维持在均线上方可继续观察，破均线则分批派发。"
 
@@ -2226,7 +2324,7 @@ class IntradayStrategyEngine:
 
         eval_result = {
             "code": c_clean,
-            "name": spec.get("name", "频准激光"),
+            "name": spec.get("name") or resolve_stock_name(c_clean) or c_clean,
             "current_time": clean_t,
             "open_price": open_price,
             "price": price,
@@ -2686,22 +2784,104 @@ class IntradayStrategyEngine:
 
         return res
 
-    def generate_scenario_intraday_df(self, scenario_type: str = "A_SUPER_TREND", code: str = "688826") -> pd.DataFrame:
+    def get_scenario_specs(self, code: Optional[str] = None, last_close: Optional[float] = None) -> List[Dict[str, Any]]:
         """
-        生成全天分时模拟回测情景数据（9:15 到 15:00 精确时间对齐，共 241 根分时记录）
-        100% 动态自适应任何股票代码及其专属发行价与流通盘！
-        情景可选:
-        - 'A_SUPER_TREND': A型·超强主升主线 (+336% 超强封板锁仓，得分 > 8.0)
-        - 'B_STRONG_TURNOVER': B型·强势换手洗盘 (+189% 强势换手承接，得分 6.5~8.0)
-        - 'C_SURGE_AND_CASH': C型·冲高兑现回落 (+105% 冲高回落走弱，得分 5.0~6.5)
-        - 'D_WEAK_EXHAUSTION': D/E型·弱势衰竭走弱 (+60% 高开低走破位，得分 < 5.0)
+        根据个股当前发行价/昨收基准价与所属板块涨跌幅，动态生成 4 大情景演练参数与下拉展示文案。
+        彻底消除硬编码的新股绝对价格与过时日期。
         """
-        c_clean = str(code).zfill(6) if code else "688826"
+        c_clean = "".join(filter(str.isdigit, str(code))).zfill(6) if code else (self.get_default_target_code() or "000001")
+        base_p, is_new_stock_mode = self._resolve_stock_ref_price(c_clean, last_close=last_close)
+
+        if is_new_stock_mode:
+            a_open, a_close = round(base_p * 3.10, 2), round(base_p * 4.36, 2)
+            b_open, b_close = round(base_p * 2.62, 2), round(base_p * 2.62 * 1.10, 2)
+            c_open, c_close = round(base_p * 2.11, 2), round(base_p * 2.11 * 0.90, 2)
+            d_open, d_close = round(base_p * 2.25, 2), round(base_p * 2.25 * 0.74, 2)
+            return [
+                {
+                    "key": "A_SUPER_TREND",
+                    "label": f"🚀 情景1: A型·超强主升主线 (+210%高开{a_open:.2f}元 -> 冲高+30%临停 -> {a_close:.2f}元锁仓)",
+                    "open_price": a_open, "target_close": a_close, "is_new_stock": True, "limit_pct": None,
+                },
+                {
+                    "key": "B_STRONG_TURNOVER",
+                    "label": f"📈 情景2: B型·强势换手洗盘 (+162%高开{b_open:.2f}元 -> 冲高 -> 均线强承接 -> {b_close:.2f}元健康收盘)",
+                    "open_price": b_open, "target_close": b_close, "is_new_stock": True, "limit_pct": None,
+                },
+                {
+                    "key": "C_SURGE_AND_CASH",
+                    "label": f"📉 情景3: C型·冲高兑现回落 (+111%高开{c_open:.2f}元 -> 冲高卖出50% -> 破均线兑现 -> {c_close:.2f}元回落)",
+                    "open_price": c_open, "target_close": c_close, "is_new_stock": True, "limit_pct": None,
+                },
+                {
+                    "key": "D_WEAK_EXHAUSTION",
+                    "label": f"⚠️ 情景4: D/E型·高开低走衰竭 (+125%开盘{d_open:.2f}元 -> 放量砸盘破位 -> 阴跌跳水 -> {d_close:.2f}元清仓)",
+                    "open_price": d_open, "target_close": d_close, "is_new_stock": True, "limit_pct": None,
+                },
+            ]
+
+        limit_pct = self._get_stock_limit_pct(c_clean)
+        lim_pct_100 = int(round(limit_pct * 100))
+        a_open_pct = round(limit_pct * 0.25 * 100, 1)
+        a_open = round(base_p * (1.0 + limit_pct * 0.25), 2)
+        a_close = round(base_p * (1.0 + limit_pct), 2)
+
+        b_open_pct = round(limit_pct * 0.15 * 100, 1)
+        b_open = round(base_p * (1.0 + limit_pct * 0.15), 2)
+        b_close_pct = round(limit_pct * 0.45 * 100, 1)
+        b_close = round(base_p * (1.0 + limit_pct * 0.45), 2)
+
+        c_open_pct = round(limit_pct * 0.10 * 100, 1)
+        c_open = round(base_p * (1.0 + limit_pct * 0.10), 2)
+        c_close_pct = round(-limit_pct * 0.10 * 100, 1)
+        c_close = round(base_p * (1.0 - limit_pct * 0.10), 2)
+
+        d_open_pct = round(limit_pct * 0.20 * 100, 1)
+        d_open = round(base_p * (1.0 + limit_pct * 0.20), 2)
+        d_close_pct = round(-limit_pct * 0.45 * 100, 1)
+        d_close = round(base_p * (1.0 - limit_pct * 0.45), 2)
+
+        return [
+            {
+                "key": "A_SUPER_TREND",
+                "label": f"🚀 情景1: A型·超强主升主线 (+{a_open_pct:.1f}%高开{a_open:.2f}元 -> 放量主升 -> +{lim_pct_100}%涨停 {a_close:.2f}元锁仓)",
+                "open_price": a_open, "target_close": a_close, "is_new_stock": False, "limit_pct": limit_pct, "base_price": base_p,
+            },
+            {
+                "key": "B_STRONG_TURNOVER",
+                "label": f"📈 情景2: B型·强势换手洗盘 (+{b_open_pct:.1f}%高开{b_open:.2f}元 -> 均线强承接 -> +{b_close_pct:.1f}% {b_close:.2f}元收盘)",
+                "open_price": b_open, "target_close": b_close, "is_new_stock": False, "limit_pct": limit_pct, "base_price": base_p,
+            },
+            {
+                "key": "C_SURGE_AND_CASH",
+                "label": f"📉 情景3: C型·冲高兑现回落 (+{c_open_pct:.1f}%高开{c_open:.2f}元 -> 冲高卖出50% -> {c_close_pct:+.1f}% {c_close:.2f}元回落)",
+                "open_price": c_open, "target_close": c_close, "is_new_stock": False, "limit_pct": limit_pct, "base_price": base_p,
+            },
+            {
+                "key": "D_WEAK_EXHAUSTION",
+                "label": f"⚠️ 情景4: D/E型·高开低走衰竭 (+{d_open_pct:.1f}%高开{d_open:.2f}元 -> 放量砸盘破位 -> {d_close_pct:+.1f}% {d_close:.2f}元清仓)",
+                "open_price": d_open, "target_close": d_close, "is_new_stock": False, "limit_pct": limit_pct, "base_price": base_p,
+            },
+        ]
+
+    def generate_scenario_intraday_df(self, scenario_type: str = "A_SUPER_TREND", code: Optional[str] = None) -> pd.DataFrame:
+        """
+        生成全天分时模拟回测情景数据（9:15 到 15:00 精确时间对齐，共 253 根分时记录）
+        100% 动态自适应个股的发行价/昨收基准价、流通盘与板块涨跌幅限制！
+        """
+        c_clean = "".join(filter(str.isdigit, str(code))).zfill(6) if code else (self.get_default_target_code() or "000001")
         spec = self.get_stock_ladder_spec(c_clean)
-        issue_p = float(spec.get("issue_price", 100.0))
         float_shares_wan = float(spec.get("float_shares_wan", 1000.0))
         float_shares = float_shares_wan * 10000.0
-        float_mv = float(spec.get("float_mv_yi", 15.0)) * 1e8
+
+        sc_list = self.get_scenario_specs(c_clean)
+        sc_map = {item["key"]: item for item in sc_list}
+        sc_cfg = sc_map.get(scenario_type, sc_list[-1])
+        is_new_stock = bool(sc_cfg.get("is_new_stock", False))
+        open_p = float(sc_cfg["open_price"])
+        target_close = float(sc_cfg["target_close"])
+        limit_pct = sc_cfg.get("limit_pct")
+        base_p = float(sc_cfg.get("base_price", open_p))
 
         times = []
         # 1. 集合竞价 09:15 ~ 09:25 (11 min)
@@ -2727,128 +2907,86 @@ class IntradayStrategyEngine:
         running_high = 0.0
         running_low = 999999.0
 
-        if scenario_type == "A_SUPER_TREND":
-            open_p = round(issue_p * 3.10, 2) # +210% 强势高开
-            target_close = round(issue_p * 4.36, 2) # 冲高至 +336%
-            for i, t in enumerate(times):
+        p_min = round(base_p * (1.0 - limit_pct), 2) if (not is_new_stock and limit_pct) else 0.01
+        p_max = round(base_p * (1.0 + limit_pct), 2) if (not is_new_stock and limit_pct) else 999999.0
+
+        def _clamp_p(val: float) -> float:
+            return round(max(p_min, min(p_max, val)), 2)
+
+        vol_ratio_map = {
+            "A_SUPER_TREND": 0.65 if is_new_stock else 0.12,
+            "B_STRONG_TURNOVER": 0.62 if is_new_stock else 0.10,
+            "C_SURGE_AND_CASH": 0.52 if is_new_stock else 0.08,
+            "D_WEAK_EXHAUSTION": 0.42 if is_new_stock else 0.07,
+        }
+        day_to_ratio = vol_ratio_map.get(scenario_type, 0.08)
+
+        for i, t in enumerate(times):
+            if scenario_type == "A_SUPER_TREND":
                 if t <= "09:25":
                     p = open_p
                 elif "09:30" <= t <= "09:45":
-                    p = open_p + (i - 11) * (open_p * 0.010) + np.sin(i)*1.5
+                    p = open_p + (target_close - open_p) * ((i - 10) / 16.0) * 0.25 + np.sin(i) * (open_p * 0.003)
                 elif "09:45" < t <= "10:30":
-                    p = open_p * 1.10 + np.sin(i*0.3)*(open_p * 0.01)
+                    p = open_p + (target_close - open_p) * (0.25 + ((i - 26) / 45.0) * 0.20) + np.sin(i * 0.3) * (open_p * 0.004)
                 elif "10:30" < t <= "11:30":
-                    p = open_p * 1.17 + (i - 70) * (open_p * 0.002)
+                    p = open_p + (target_close - open_p) * (0.45 + ((i - 71) / 60.0) * 0.25)
                 elif "13:00" <= t <= "14:00":
-                    p = open_p * 1.28 + (i - 130) * (open_p * 0.0015)
+                    p = open_p + (target_close - open_p) * (0.70 + ((i - 131) / 60.0) * 0.22)
                 elif "14:00" < t <= "14:50":
-                    p = target_close * 0.98 + (i - 190) * (open_p * 0.001)
+                    p = target_close * 0.995 + (target_close * 0.005) * ((i - 191) / 50.0)
                 else:
-                    p = target_close - (i - 230) * (open_p * 0.0005)
-                
-                running_high = max(running_high, p)
-                running_low = min(running_low, p)
-                step_vol = int(float_shares * 0.65 / n * (1.5 if t < "10:00" or t > "14:30" else 0.8))
-                cum_volume += step_vol
-                cum_amount += step_vol * p
-                vwap = cum_amount / cum_volume if cum_volume > 0 else p
-                turnover = (cum_volume / float_shares) * 100.0
-
-                records.append({
-                    "time": t, "open": open_p, "close": round(p, 2), "trade": round(p, 2),
-                    "high": round(running_high, 2), "low": round(running_low, 2),
-                    "vwap": round(vwap, 2), "turnover": round(turnover, 2),
-                    "amount": round(cum_amount, 2), "volume": cum_volume,
-                    "buy": round(p * 0.998, 2), "sell": round(p * 1.002, 2)
-                })
-
-        elif scenario_type == "B_STRONG_TURNOVER":
-            open_p = round(issue_p * 2.62, 2) # +162% 乐观下沿
-            for i, t in enumerate(times):
+                    p = target_close
+            elif scenario_type == "B_STRONG_TURNOVER":
                 if t <= "09:25":
                     p = open_p
                 elif "09:30" <= t <= "09:40":
-                    p = open_p + (i - 11) * (open_p * 0.008)
+                    p = open_p + (target_close - open_p) * ((i - 10) / 11.0) * 0.70
                 elif "09:40" < t <= "10:30":
-                    p = open_p * 1.08 - (i - 21) * (open_p * 0.0012)
+                    p = open_p + (target_close - open_p) * (0.70 - ((i - 21) / 50.0) * 0.30)
                 elif "10:30" < t <= "11:30":
-                    p = open_p * 1.04 + np.sin(i*0.2)*(open_p * 0.008)
+                    p = open_p + (target_close - open_p) * 0.45 + np.sin(i * 0.2) * (open_p * 0.004)
                 elif "13:00" <= t <= "14:30":
-                    p = open_p * 1.07 + (i - 130) * (open_p * 0.0006)
+                    p = open_p + (target_close - open_p) * (0.50 + ((i - 131) / 90.0) * 0.45)
                 else:
-                    p = round(open_p * 1.10 + np.sin(i)*(open_p * 0.004), 2)
-                
-                running_high = max(running_high, p)
-                running_low = min(running_low, p)
-                step_vol = int(float_shares * 0.62 / n)
-                cum_volume += step_vol
-                cum_amount += step_vol * p
-                vwap = cum_amount / cum_volume if cum_volume > 0 else p
-                turnover = (cum_volume / float_shares) * 100.0
-
-                records.append({
-                    "time": t, "open": open_p, "close": round(p, 2), "trade": round(p, 2),
-                    "high": round(running_high, 2), "low": round(running_low, 2),
-                    "vwap": round(vwap, 2), "turnover": round(turnover, 2),
-                    "amount": round(cum_amount, 2), "volume": cum_volume,
-                    "buy": round(p * 0.998, 2), "sell": round(p * 1.002, 2)
-                })
-
-        elif scenario_type == "C_SURGE_AND_CASH":
-            open_p = round(issue_p * 2.11, 2) # +111% 翻倍中性档
-            for i, t in enumerate(times):
+                    p = target_close + np.sin(i) * (open_p * 0.002)
+            elif scenario_type == "C_SURGE_AND_CASH":
+                peak_p = round(min(p_max, open_p * (1.11 if is_new_stock else (1.0 + (limit_pct or 0.10) * 0.35))), 2)
                 if t <= "09:25":
                     p = open_p
                 elif "09:30" <= t <= "09:40":
-                    p = open_p + (i - 11) * (open_p * 0.011)
+                    p = open_p + (peak_p - open_p) * ((i - 10) / 11.0)
                 elif "09:40" < t <= "11:30":
-                    p = open_p * 1.11 - (i - 21) * (open_p * 0.001)
+                    p = peak_p - (peak_p - open_p * 0.99) * ((i - 21) / 110.0)
                 else:
-                    p = open_p * 0.99 - (i - 130) * (open_p * 0.0003)
-                
-                running_high = max(running_high, p)
-                running_low = min(running_low, p)
-                step_vol = int(float_shares * 0.52 / n)
-                cum_volume += step_vol
-                cum_amount += step_vol * p
-                vwap = cum_amount / cum_volume if cum_volume > 0 else p
-                turnover = (cum_volume / float_shares) * 100.0
-
-                records.append({
-                    "time": t, "open": open_p, "close": round(p, 2), "trade": round(p, 2),
-                    "high": round(running_high, 2), "low": round(running_low, 2),
-                    "vwap": round(vwap, 2), "turnover": round(turnover, 2),
-                    "amount": round(cum_amount, 2), "volume": cum_volume,
-                    "buy": round(p * 0.998, 2), "sell": round(p * 1.002, 2)
-                })
-
-        else: # D_WEAK_EXHAUSTION
-            open_p = round(issue_p * 2.25, 2)
-            for i, t in enumerate(times):
+                    p = open_p * 0.99 - (open_p * 0.99 - target_close) * ((i - 131) / max(1, n - 131))
+            else:  # D_WEAK_EXHAUSTION
                 if t <= "09:25":
                     p = open_p
                 elif "09:30" <= t <= "09:45":
-                    p = open_p - (i - 11) * (open_p * 0.008)
+                    p = open_p - (open_p - target_close) * 0.40 * ((i - 10) / 16.0)
                 elif "09:45" < t <= "11:30":
-                    p = open_p * 0.88 - (i - 26) * (open_p * 0.0012)
+                    p = open_p - (open_p - target_close) * (0.40 + 0.35 * ((i - 26) / 105.0))
                 else:
-                    p = open_p * 0.78 - (i - 130) * (open_p * 0.0005)
-                
-                running_high = max(running_high, p)
-                running_low = min(running_low, p)
-                step_vol = int(float_shares * 0.42 / n)
-                cum_volume += step_vol
-                cum_amount += step_vol * p
-                vwap = cum_amount / cum_volume if cum_volume > 0 else p
-                turnover = (cum_volume / float_shares) * 100.0
+                    p = open_p - (open_p - target_close) * (0.75 + 0.25 * ((i - 131) / max(1, n - 131)))
 
-                records.append({
-                    "time": t, "open": open_p, "close": round(p, 2), "trade": round(p, 2),
-                    "high": round(running_high, 2), "low": round(running_low, 2),
-                    "vwap": round(vwap, 2), "turnover": round(turnover, 2),
-                    "amount": round(cum_amount, 2), "volume": cum_volume,
-                    "buy": round(p * 0.998, 2), "sell": round(p * 1.002, 2)
-                })
+            p = _clamp_p(p)
+            running_high = max(running_high, p)
+            running_low = min(running_low, p)
+            mult = (1.5 if (scenario_type == "A_SUPER_TREND" and (t < "10:00" or t > "14:30")) else (0.8 if scenario_type == "A_SUPER_TREND" else 1.0))
+            step_vol = max(100, int(float_shares * day_to_ratio / n * mult))
+            cum_volume += step_vol
+            cum_amount += step_vol * p
+            vwap = cum_amount / cum_volume if cum_volume > 0 else p
+            turnover = (cum_volume / float_shares) * 100.0 if float_shares > 0 else 0.0
+
+            records.append({
+                "time": t, "open": open_p, "close": p, "trade": p,
+                "high": round(running_high, 2), "low": round(running_low, 2),
+                "vwap": round(vwap, 2), "turnover": round(turnover, 2),
+                "amount": round(cum_amount, 2), "volume": cum_volume,
+                "buy": round(p * 0.998, 2), "sell": round(p * 1.002, 2)
+            })
 
         df_res = pd.DataFrame(records)
         df_res.set_index("time", drop=False, inplace=True)

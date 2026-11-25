@@ -14280,7 +14280,7 @@ class PinzhunLadderStandaloneWindow(QMainWindow):
         lbl_open_p.setStyleSheet("color: #aad4ff; font-size: 8.5pt;")
         self.spin_eval_open = QDoubleSpinBox()
         self.spin_eval_open.setRange(1.0, 5000.0)
-        self.spin_eval_open.setValue(565.0)
+        self.spin_eval_open.setValue(10.0)
         self.spin_eval_open.setSingleStep(5.0)
         self.spin_eval_open.setSuffix(" 元")
         self.spin_eval_open.setStyleSheet("background-color: #1a1a24; color: #ffd700; font-weight: bold; border: 1px solid #ffd700; border-radius: 3px; padding: 2px;")
@@ -14291,7 +14291,7 @@ class PinzhunLadderStandaloneWindow(QMainWindow):
         lbl_curr_p.setStyleSheet("color: #aad4ff; font-size: 8.5pt;")
         self.spin_eval_price = QDoubleSpinBox()
         self.spin_eval_price.setRange(1.0, 5000.0)
-        self.spin_eval_price.setValue(625.0)
+        self.spin_eval_price.setValue(11.0)
         self.spin_eval_price.setSingleStep(5.0)
         self.spin_eval_price.setSuffix(" 元")
         self.spin_eval_price.setStyleSheet("background-color: #1a1a24; color: #00ff88; font-weight: bold; border: 1px solid #00ff88; border-radius: 3px; padding: 2px;")
@@ -14393,6 +14393,11 @@ class PinzhunLadderStandaloneWindow(QMainWindow):
         self.timer.setInterval(3000)
         self.timer.timeout.connect(self._on_tick_update)
         self.timer.start()
+
+        # 初始化时按当前标的同步估价控件与 Tab2/Tab3 视图
+        self._sync_eval_spins_for_current_stock()
+        self.sim_panel.set_stock_code(self.code)
+        self.pinzhun_monitor_panel.set_stock_code(self.code)
 
         # 5. 快捷键 T 置顶支持
         bind_top_shortcut(self, self._toggle_stay_on_top)
@@ -14773,11 +14778,15 @@ class PinzhunLadderStandaloneWindow(QMainWindow):
             # 刷新并同步标的下拉框
             self._populate_code_combo()
 
-            # 动态重置估价输入框为当前标的基准价格
+            # 动态重置估价输入框为当前标的基准价格，并联动刷新 Tab2 / Tab3
             self._sync_eval_spins_for_current_stock()
+            if hasattr(self, 'sim_panel'):
+                self.sim_panel.set_stock_code(self.code)
+            if hasattr(self, 'pinzhun_monitor_panel'):
+                self.pinzhun_monitor_panel.set_stock_code(self.code)
 
             if hasattr(self, 'tab_widget') and self.tab_widget.count() > 2:
-                self.tab_widget.setTabText(2, f"📋 【{self.name}】专属盯盘模板 & 综合评分明细汇总")
+                self.tab_widget.setTabText(2, f"📋 【{self.name}】专属盯盘模板 & 综合评分汇总")
 
         self._load_mock_or_live_data()
 
@@ -14815,11 +14824,15 @@ class PinzhunLadderStandaloneWindow(QMainWindow):
                         break
                 self.combo_strategy.blockSignals(False)
 
-            # 动态重置估价输入框为当前标的基准价格
+            # 动态重置估价输入框为当前标的基准价格，并联动刷新 Tab2 / Tab3
             self._sync_eval_spins_for_current_stock()
+            if hasattr(self, 'sim_panel'):
+                self.sim_panel.set_stock_code(self.code)
+            if hasattr(self, 'pinzhun_monitor_panel'):
+                self.pinzhun_monitor_panel.set_stock_code(self.code)
 
             if hasattr(self, 'tab_widget') and self.tab_widget.count() > 2:
-                self.tab_widget.setTabText(2, f"📋 【{self.name}】专属盯盘模板 & 综合评分明细汇总")
+                self.tab_widget.setTabText(2, f"📋 【{self.name}】专属盯盘模板 & 综合评分汇总")
 
             self._load_mock_or_live_data()
 
@@ -15122,7 +15135,8 @@ class PinzhunLadderStandaloneWindow(QMainWindow):
                 vwap=vwap_price,
                 turnover_rate=to_rate,
                 amount=amt_val,
-                current_time_str=now_str
+                current_time_str=now_str,
+                last_close=last_close
             )
 
             # 主线程安全更新估价框与状态 Badge
@@ -16331,7 +16345,8 @@ class PinzhunLaserMonitorWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.engine = IntradayStrategyEngine.get_instance()
-        self.code = "688826"
+        p_code = getattr(parent, 'code', None) if parent else None
+        self.code = str(p_code).zfill(6) if p_code else (self.engine.get_default_target_code() or "000001")
         self._current_spec_code = None
         self._is_updating = False
         self._init_ui()
@@ -16523,6 +16538,19 @@ class PinzhunLaserMonitorWidget(QWidget):
         )
         self.lbl_guide.setText(guide_txt)
 
+    def set_stock_code(self, code: str):
+        """切换当前盯盘标的，即时刷新阈值卡片与指南文案"""
+        c_clean = str(code).zfill(6) if code else self.code
+        changed = (c_clean != getattr(self, "_current_spec_code", None))
+        self.code = c_clean
+        if changed:
+            self._refresh_spec_card(c_clean)
+            self._refresh_guide_text(c_clean)
+            if hasattr(self, "table_nodes"):
+                self.table_nodes.setRowCount(0)
+            if hasattr(self, "table_summary"):
+                self.table_summary.setRowCount(0)
+
     def _on_reset_scores(self):
         state = self.engine._get_stock_state(self.code, 0.0)
         state["manual_scores"].clear()
@@ -16538,7 +16566,8 @@ class PinzhunLaserMonitorWidget(QWidget):
         vwap: float,
         turnover_rate: float,
         amount: float,
-        current_time_str: str
+        current_time_str: str,
+        last_close: Optional[float] = None
     ):
         """全面刷新盯盘看板数据（带全局滚动条锁定保护）"""
         self.code = code
@@ -16560,11 +16589,12 @@ class PinzhunLaserMonitorWidget(QWidget):
             low_price=low_price,
             vwap=vwap,
             turnover_rate=turnover_rate,
-            amount=amount
+            amount=amount,
+            last_close=last_close
         )
 
         spec = self.engine.get_stock_ladder_spec(code)
-        float_mv = float(spec.get("float_mv_yi", 14.24))
+        float_mv = float(spec.get("float_mv_yi", 15.0))
         intensity_val = res.get("intensity_ratio", 0.0)
         int_str = f"{intensity_val:.2f}x"
         int_color = "#00ff88" if intensity_val >= 2.5 else "#38bdf8"
@@ -16674,8 +16704,8 @@ class PinzhunLaserMonitorWidget(QWidget):
 
 class IntradaySimulationWidget(QWidget):
     """
-    8/18 开盘实盘全天分时模拟回测与情景演练面板 (Tab 2)
-    支持 A/B/C/D 4大情景、一键秒级全天回测与分时动态逐帧回放
+    全天分时模拟回测与情景演练面板 (Tab 2)
+    支持 A/B/C/D 4大情景、一键秒级全天回测与分时动态逐帧回放（100% 自适应当前个股价格与板块涨跌幅）
     """
     tick_emitted_signal = pyqtSignal(dict)
 
@@ -16694,20 +16724,17 @@ class IntradaySimulationWidget(QWidget):
         layout.setSpacing(8)
 
         # 1. 顶部情景选择与操作控制栏
-        ctrl_group = QGroupBox("🎮 8/18 开盘分时模拟情景演练与全天回测控制")
-        ctrl_group.setStyleSheet("QGroupBox { border: 1px solid #38bdf8; border-radius: 6px; margin-top: 6px; font-weight: bold; color: #38bdf8; background-color: #14141d; }")
-        ctrl_layout = QHBoxLayout(ctrl_group)
+        self.ctrl_group = QGroupBox("🎮 全天分时模拟情景演练与回测控制")
+        self.ctrl_group.setStyleSheet("QGroupBox { border: 1px solid #38bdf8; border-radius: 6px; margin-top: 6px; font-weight: bold; color: #38bdf8; background-color: #14141d; }")
+        ctrl_layout = QHBoxLayout(self.ctrl_group)
         ctrl_layout.setContentsMargins(10, 14, 10, 10)
         ctrl_layout.setSpacing(10)
 
         lbl_sc = QLabel("🎯 演练情景:")
         lbl_sc.setStyleSheet("color: #ffd700; font-weight: bold;")
         self.combo_scenario = QComboBox()
-        self.combo_scenario.setStyleSheet("background-color: #1e1e2d; color: #00ff88; font-weight: bold; min-width: 320px; padding: 4px;")
-        self.combo_scenario.addItem("🚀 情景1: A型·超强主升主线 (+210%高开 -> 冲高 -> +30%临停 -> 815元锁仓)", "A_SUPER_TREND")
-        self.combo_scenario.addItem("📈 情景2: B型·强势换手洗盘 (+162%高开 -> 冲高 -> 均线强承接 -> 540元健康收盘)", "B_STRONG_TURNOVER")
-        self.combo_scenario.addItem("📉 情景3: C型·冲高兑现回落 (+108%开盘 -> 冲高卖出50% -> 破均线兑现 -> 355元回落)", "C_SURGE_AND_CASH")
-        self.combo_scenario.addItem("⚠️ 情景4: D/E型·高开低走衰竭 (+125%开盘 -> 放量砸盘破位 -> 阴跌跳水 -> 310元清仓)", "D_WEAK_EXHAUSTION")
+        self.combo_scenario.setStyleSheet("background-color: #1e1e2d; color: #00ff88; font-weight: bold; min-width: 340px; padding: 4px;")
+        self._refresh_scenario_combo(self._get_current_code())
 
         btn_run_full = QPushButton("⚡ 一键全天秒级回测")
         btn_run_full.setStyleSheet("background-color: #007acc; color: white; font-weight: bold; padding: 5px 14px; border-radius: 4px;")
@@ -16735,14 +16762,14 @@ class IntradaySimulationWidget(QWidget):
         ctrl_layout.addWidget(self.combo_speed)
         ctrl_layout.addStretch()
 
-        layout.addWidget(ctrl_group)
+        layout.addWidget(self.ctrl_group)
 
         # 2. 进度条与当前回放状态
         prog_box = QHBoxLayout()
-        self.lbl_replay_status = QLabel("⏱️ 回放进度: 0 / 241 分钟 (待开始)")
+        self.lbl_replay_status = QLabel("⏱️ 回放进度: 0 / 253 分钟 (待开始)")
         self.lbl_replay_status.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 9.5pt;")
         self.slider_progress = QSlider(Qt.Orientation.Horizontal)
-        self.slider_progress.setRange(0, 241)
+        self.slider_progress.setRange(0, 252)
         self.slider_progress.setValue(0)
         self.slider_progress.sliderMoved.connect(self._on_slider_moved)
         self.slider_progress.setStyleSheet("""
@@ -16766,7 +16793,7 @@ class IntradaySimulationWidget(QWidget):
         self.txt_backtest_report = QTextEdit()
         self.txt_backtest_report.setReadOnly(True)
         self.txt_backtest_report.setStyleSheet("background-color: #0e0e14; color: #38bdf8; font-family: Consolas, Monospace; font-size: 9.5pt;")
-        left_layout.addWidget(QLabel("📊 8/18 模拟回测总览与评分诊断报告:"))
+        left_layout.addWidget(QLabel("📊 模拟回测总览与评分诊断报告:"))
         left_layout.addWidget(self.txt_backtest_report)
         splitter.addWidget(left_widget)
 
@@ -16796,13 +16823,52 @@ class IntradaySimulationWidget(QWidget):
         splitter.setSizes([500, 650])
         layout.addWidget(splitter, 1)
 
+    def _refresh_scenario_combo(self, code: str):
+        """根据当前个股发行价/昨收基准价及涨跌幅，动态刷新 4 大情景下拉框文案"""
+        if not hasattr(self, "combo_scenario"):
+            return
+        cur_key = self.combo_scenario.currentData() or "A_SUPER_TREND"
+        specs = self.engine.get_scenario_specs(code)
+        self.combo_scenario.blockSignals(True)
+        self.combo_scenario.clear()
+        sel_idx = 0
+        for idx, item in enumerate(specs):
+            self.combo_scenario.addItem(item["label"], item["key"])
+            if item["key"] == cur_key:
+                sel_idx = idx
+        self.combo_scenario.setCurrentIndex(sel_idx)
+        self.combo_scenario.blockSignals(False)
+
+    def set_stock_code(self, code: str):
+        """切换个股时刷新标题、动态情景文案并清理旧股回测缓存"""
+        c_clean = str(code).zfill(6) if code else self._get_current_code()
+        spec = self.engine.get_stock_ladder_spec(c_clean)
+        stock_name = spec.get("name") or resolve_stock_name(c_clean) or c_clean
+        if hasattr(self, "ctrl_group"):
+            self.ctrl_group.setTitle(f"🎮 【{c_clean} {stock_name}】全天分时模拟情景演练与回测控制")
+        self._refresh_scenario_combo(c_clean)
+        self.sim_df = None
+        self._last_code = c_clean
+        self.replay_timer.stop()
+        self.current_frame_idx = 0
+        if hasattr(self, "slider_progress"):
+            self.slider_progress.setValue(0)
+        if hasattr(self, "btn_play"):
+            self.btn_play.setText("▶️ 分时动态逐帧回放")
+        if hasattr(self, "lbl_replay_status"):
+            self.lbl_replay_status.setText("⏱️ 回放进度: 0 / 253 分钟 (待开始)")
+        if hasattr(self, "table_sim_signals"):
+            self.table_sim_signals.setRowCount(0)
+        if hasattr(self, "txt_backtest_report"):
+            self.txt_backtest_report.clear()
+
     def _get_current_code(self) -> str:
         parent = self.parent()
         while parent:
             if hasattr(parent, 'code') and getattr(parent, 'code'):
                 return str(getattr(parent, 'code')).zfill(6)
             parent = parent.parent()
-        return "688826"
+        return self.engine.get_default_target_code() or "000001"
 
     def _ensure_scenario_df(self):
         sc_type = self.combo_scenario.currentData()
@@ -16882,7 +16948,8 @@ class IntradaySimulationWidget(QWidget):
         self.table_sim_signals.resizeRowsToContents()
         self.current_frame_idx = len(df) - 1
         self.slider_progress.setValue(self.current_frame_idx)
-        self.lbl_replay_status.setText(f"⏱️ 回测完成: 241 / 241 分钟 (15:00 收盘)")
+        total_bars = len(df)
+        self.lbl_replay_status.setText(f"⏱️ 回测完成: {total_bars} / {total_bars} 分钟 (15:00 收盘)")
 
     def _on_toggle_play(self):
         if self.replay_timer.isActive():
@@ -16903,8 +16970,9 @@ class IntradaySimulationWidget(QWidget):
         self.current_frame_idx = 0
         self.slider_progress.setValue(0)
         self.btn_play.setText("▶️ 分时动态逐帧回放")
-        self.lbl_replay_status.setText("⏱️ 回放进度: 0 / 241 分钟 (已重置)")
-        self.engine.reset_state("688826")
+        total_bars = len(self.sim_df) if self.sim_df is not None else 253
+        self.lbl_replay_status.setText(f"⏱️ 回放进度: 0 / {total_bars} 分钟 (已重置)")
+        self.engine.reset_state(self._get_current_code())
         self.table_sim_signals.setRowCount(0)
         self.txt_backtest_report.clear()
 
