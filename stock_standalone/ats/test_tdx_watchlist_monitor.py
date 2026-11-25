@@ -32,6 +32,19 @@ def test_read_block_deduplicates_and_rejects_indexes(tmp_path):
     assert read_watchlist(path) == ['600000', '000001']
 
 
+def test_bse_switched_codes_are_ignored_without_adding_replacements(tmp_path):
+    from ats.bse_2025_legacy_codes import BSE_2025_SWITCHED_CODES
+
+    assert len(BSE_2025_SWITCHED_CODES) == 248
+    path = tmp_path / 'old-bse.blk'
+    path.write_text('1600000\n2837174\n2835174\n2839998\n2920274\n', encoding='utf-8')
+    rejected, legacy = [], []
+    stocks = read_watchlist(path, rejected=rejected, legacy=legacy)
+    assert stocks == ['600000', '839998', '920274']
+    assert legacy == ['2837174', '2835174'] and not rejected
+    assert '920174' not in stocks
+
+
 def test_watchlist_market_codes_and_malformed_ipc_dates(tmp_path, market):
     from ats.tdx_watchlist_monitor import reference_watchlist
 
@@ -58,7 +71,8 @@ def test_tdx_receipt_cannot_promote_a_stale_exchange_clock(market):
     rows, _ = live_watchlist(['600000'], [raw], frame, 1, now, True)
     assert rows[0]['source'] == 'IPC'
     raw['servertime'] = '10:00:00.000'
-    rows, _ = live_watchlist(['600000'], [raw], None, 1, now, True)
+    assert live_watchlist(['600000'], [raw], None, 1, now, True) == ([], 1)
+    rows, _ = live_watchlist(['600000'], [raw], frame, 1, now, True)
     assert rows[0]['source'] == 'TDX' and rows[0]['_quote_ts'] == receipt
     del raw['servertime']
     assert live_watchlist(['600000'], [raw], None, 1, now, True) == ([], 1)
@@ -191,6 +205,7 @@ def dialog(app, monkeypatch):
     monkeypatch.setattr(mod.cct, 'get_day_istrade_date', lambda *args: True)
     monkeypatch.setattr(monitor, '_local_daily_quote', lambda *args: None)
     monkeypatch.setattr(mod, 'load_config_snapshot', lambda *args: {})
+    monkeypatch.setattr(mod, 'request_delisted_refresh', lambda callback: False)
     monkeypatch.setattr(mod, 'save_config_nodes_async', lambda *args, **kwargs: True)
     monkeypatch.setattr(mod, 'setup_header_persistence', lambda *args, **kwargs: None)
     parent = SimpleNamespace(search_histories={}, current_df=None,
@@ -201,6 +216,128 @@ def dialog(app, monkeypatch):
     yield window
     window.close()
     app.processEvents()
+
+
+def test_monitor_repairs_switched_bse_entries_before_requesting_tdx(dialog, app, monkeypatch, tmp_path, market):
+    from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
+
+    _, _, frame = market
+    calls = []
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(
+        get_security_quotes_safe=lambda codes, **kwargs: calls.append(list(codes)) or []))
+    dialog.main_window.current_df = frame
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    dialog.filter_enabled.setChecked(False)
+    path = tmp_path / 'old-bse-monitor.blk'
+    path.write_text('1600000\n2837174\n2839998\n', encoding='utf-8')
+    dialog._append_path(str(path), checked=True)
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result is not None)
+    assert calls and calls[-1] == ['600000', '920274', '839998']
+    assert {row['code'] for row in dialog._last_result.rows} == {'600000', '920274', '839998'}
+    assert path.read_text(encoding='utf-8') == '1600000\n2920274\n2839998\n'
+    assert len(list(tmp_path.glob('*.codex-backup-*'))) == 1
+    count = len(calls)
+    dialog._poll()
+    _wait_for_watchlist(app, lambda: not dialog._busy and len(calls) > count)
+    assert calls[-1] == ['600000', '920274', '839998']
+    assert '已忽略' not in dialog.status.currentMessage()
+
+
+def test_menu_removes_only_selected_block_and_keeps_current_rows(dialog, app, monkeypatch, tmp_path):
+    import global_favorites
+
+    monkeypatch.setattr(global_favorites, 'GlobalFavoriteManager',
+                        lambda: SimpleNamespace(is_favorite_stock=lambda code: False))
+    monkeypatch.setattr(dialog, 'refresh', lambda *args, **kwargs: None)
+    first, second = tmp_path / '090.blk', tmp_path / '099.blk'
+    first.write_bytes(b'1600000\r\n0000001\r\n')
+    second.write_bytes(b'1600000\r\n12#CNY0\r\n')
+    for path in (first, second):
+        dialog._append_path(str(path), checked=True)
+    dialog._block_members = {str(first): ['600000', '000001'], str(second): ['600000']}
+    dialog._block_labels = {str(first): 'Now090', str(second): '持仓股'}
+    row = dict(code='600000', name='甲', pct=1, block_paths=(str(first), str(second)))
+    dialog._replace_rows([row])
+    menu = dialog._build_stock_menu(row, '', None)
+    submenu = next(action.menu() for action in menu.actions() if action.menu() and '移除' in action.text())
+    assert [action.text() for action in submenu.actions()] == ['Now090 (090.blk)', '持仓股 (099.blk)']
+    next(action for action in submenu.actions() if '持仓股' in action.text()).trigger()
+    _wait_for_watchlist(app, lambda: not dialog._editing_block)
+    assert first.read_bytes() == b'1600000\r\n0000001\r\n'
+    assert second.read_bytes() == b'12#CNY0\r\n'
+    assert list(tmp_path.glob('099.blk.codex-backup-*'))[0].read_bytes() == b'1600000\r\n12#CNY0\r\n'
+    assert dialog._model.rowCount() == 1
+
+
+def test_blank_area_menu_can_remove_hidden_skipped_record_from_one_block(dialog, app, monkeypatch, tmp_path):
+    monkeypatch.setattr(dialog, 'refresh', lambda *args, **kwargs: None)
+    path = tmp_path / '090.blk'
+    path.write_bytes(b'12#CNY0\r\n27#HSI\r\n')
+    dialog._append_path(str(path), checked=True)
+    dialog._last_result = SimpleNamespace(blocks={str(path): (None, [], ['12#CNY0', '27#HSI'], [])})
+    dialog._block_labels = {str(path): 'Now090'}
+    menu = dialog._build_stock_menu({}, '', None)
+    skipped = next(action.menu() for action in menu.actions() if action.menu() and '已跳过' in action.text())
+    board = skipped.actions()[0].menu()
+    assert [action.text() for action in board.actions()] == ['12#CNY0', '27#HSI']
+    board.actions()[0].trigger()
+    _wait_for_watchlist(app, lambda: not dialog._editing_block)
+    assert path.read_bytes() == b'27#HSI\r\n'
+    assert list(tmp_path.glob('*.codex-backup-*'))[0].read_bytes() == b'12#CNY0\r\n27#HSI\r\n'
+
+
+def test_delisted_cleanup_refreshes_membership_after_ipc_and_tdx_confirmation(dialog, app, monkeypatch, tmp_path, market):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+
+    now, _, base = market
+    quote = SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                   last_close=10, servertime='10:00:00.000', reversed_bytes0=10000000),
+                             now.timestamp(), now.timestamp())
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(
+        get_security_quotes_safe=lambda codes, **kwargs: [quote]))
+    extra = pd.DataFrame({'code': [f'{i:06}' for i in range(100000, 101000)], 'close': 1}).set_index('code')
+    frame = pd.concat([base, extra])
+    dialog.main_window.current_df = frame
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    dialog._latest_ipc_full = frame, time.monotonic()
+    dialog.filter_enabled.setChecked(False)
+    path = tmp_path / 'delisted.blk'
+    path.write_bytes(b'1600000\r\n1600260\r\n12#CNY0\r\n')
+    dialog._append_path(str(path), checked=True)
+    resets = []
+    dialog._model.modelReset.connect(lambda: resets.append(True))
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and path.read_bytes() == b'1600000\r\n12#CNY0\r\n'
+                        and dialog._last_result is not None and dialog._last_result.total == 1)
+    assert list(tmp_path.glob('*.codex-backup-*'))[0].read_bytes() == b'1600000\r\n1600260\r\n12#CNY0\r\n'
+    assert [row['code'] for row in dialog._last_result.rows] == ['600000']
+    assert not resets
+
+
+def test_hidden_old_bse_code_of_delisted_security_can_be_cleaned(dialog, app, monkeypatch, tmp_path, market):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+
+    now, _, base = market
+    control = SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                     last_close=10, servertime='10:00:00.000', reversed_bytes0=10000000),
+                               now.timestamp(), now.timestamp())
+    requests = []
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(
+        get_security_quotes_safe=lambda codes, **kwargs: requests.append(list(codes)) or [control]))
+    extra = pd.DataFrame({'code': [f'{i:06}' for i in range(100000, 101000)], 'close': 1}).set_index('code')
+    frame = pd.concat([base, extra])
+    dialog.main_window.current_df = frame
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    dialog._latest_ipc_full = frame, time.monotonic()
+    path = tmp_path / 'hidden-delisted.blk'
+    path.write_bytes(b'2835305\r\n')  # 835305 -> 920305，后者已摘牌。
+    dialog._append_path(str(path), checked=True)
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and path.read_bytes() == b''
+                        and dialog._last_result is not None)
+    assert ['920305', '600000'] in requests
+    assert list(tmp_path.glob('*.codex-backup-*'))[0].read_bytes() == b'2835305\r\n'
 
 
 def test_ui_sort_cross_day_and_dynamic_column_alias(dialog, app, monkeypatch):
@@ -225,6 +362,672 @@ def test_ui_sort_cross_day_and_dynamic_column_alias(dialog, app, monkeypatch):
     dialog._day = datetime.now().date() - timedelta(days=1)
     dialog._check_day()
     assert dialog.table.model().rowCount() == 0
+
+
+def test_model_updates_membership_without_reset_and_keeps_selection(dialog):
+    from PyQt6.QtCore import Qt
+
+    dialog._replace_rows([dict(code='600000', pct=3), dict(code='000001', pct=2)])
+    selected = next(i for i, row in enumerate(dialog._model.rows) if row['code'] == '600000')
+    dialog.table.setCurrentIndex(dialog._model.index(selected, 0))
+    resets, inserted, removed = [], [], []
+    dialog._model.modelReset.connect(lambda: resets.append(True))
+    dialog._model.rowsInserted.connect(lambda *args: inserted.append(True))
+    dialog._model.rowsRemoved.connect(lambda *args: removed.append(True))
+    dialog._replace_rows([dict(code='600000', pct=1), dict(code='000002', pct=4)])
+    assert [row['code'] for row in dialog._model.rows] == ['000002', '600000']
+    assert dialog.table.currentIndex().data(Qt.ItemDataRole.DisplayRole) == '600000'
+    assert not resets and inserted and removed
+    columns = [('新涨速' if key == 'tdx_velocity_pct' else label, key)
+               for label, key in dialog._model.columns]
+    dialog._model.replace_rows(dialog._model.rows, columns, {})
+    assert dialog.table.currentIndex().data(Qt.ItemDataRole.DisplayRole) == '600000'
+    assert not resets
+
+
+def test_model_refresh_notifies_only_changed_visible_cells(dialog, monkeypatch):
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    monkeypatch.setattr(mod.cct, 'ats_col', ['DFF'], raising=False)
+    first = dict(code='600000', pct=1, price=10.8, source='TDX', freshness='实时', DFF=float('nan'))
+    dialog._replace_rows([first])
+    changed, resets = [], []
+    dialog._model.dataChanged.connect(lambda left, right, *_: changed.append((left.column(), right.column())))
+    dialog._model.modelReset.connect(lambda: resets.append(True))
+    dialog._replace_rows([dict(first, DFF=float('nan'))])
+    assert not changed and not resets
+
+    updated = dict(first, price=10.9, DFF=float('nan'))
+    dialog._replace_rows([updated])
+    price_column = next(i for i, (_, key) in enumerate(dialog._model.columns) if key == 'price')
+    assert changed == [(price_column, price_column)]
+    changed.clear()
+    updated['source_display'] = 'TDX（等待更新）'
+    dialog._replace_rows([updated])
+    source_column = next(i for i, (_, key) in enumerate(dialog._model.columns) if key == 'source')
+    assert changed == [(source_column, source_column)] and not resets
+    changed.clear()
+    dialog._model.pinned_codes.add('600000')
+    dialog._replace_rows([updated])
+    name_column = next(i for i, (_, key) in enumerate(dialog._model.columns) if key == 'name')
+    assert changed == [(name_column, name_column)]
+
+
+def test_full_refresh_keeps_filtered_rows_during_request_and_failure(dialog, app, monkeypatch, tmp_path):
+    import threading
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def fetch(codes, **options):
+        calls.append(options)
+        if len(calls) > 1:
+            entered.set()
+            assert release.wait(3)
+            return []
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, servertime='10:00:18.000', reversed_bytes0=10003000),
+                                 now.timestamp(), now.timestamp())]
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.main_window.current_df = pd.DataFrame([dict(
+        code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(),
+        open=10, low=9, high=11, trade=10.4, last_close=10, nclose=10.3)]).set_index('code')
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    dialog.strategy.setCurrentText('close > nclose')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog.filter_enabled.setChecked(True)
+    path = tmp_path / 'refresh-stable.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+    dialog.table.setCurrentIndex(dialog._model.index(0, 0))
+    resets = []
+    dialog._model.modelReset.connect(lambda: resets.append(True))
+    try:
+        dialog._refresh_all()
+        assert entered.wait(2)
+        app.processEvents()
+        assert dialog._model.rowCount() == 1 and dialog._model.rows[0]['price'] == 10.8
+        assert dialog.table.currentIndex().data() == '600000'
+    finally:
+        release.set()
+    _wait_for_watchlist(app, lambda: not dialog._busy)
+    assert dialog._model.rowCount() == 1 and dialog._model.rows[0]['price'] == 10.8
+    assert dialog.table.currentIndex().data() == '600000'
+    assert 'TDX 未返回盘口' in dialog._last_result.error
+    assert not resets
+
+
+def test_ipc_updates_reuse_tdx_quote_without_network_or_filter_flicker(dialog, app, monkeypatch, tmp_path):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def fetch(codes, **options):
+        calls.append(options)
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, servertime='10:00:18.000', reversed_bytes0=10003000),
+                                 now.timestamp(), now.timestamp())]
+
+    def publish(nclose, dff, *, notify=True):
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(),
+            open=10, low=9, high=11, trade=10.4, last_close=10, nclose=nclose, DFF=dff)]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        if notify:
+            dialog.on_ipc_frame_updated()
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.strategy.setCurrentText('close > nclose')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog.filter_enabled.setChecked(True)
+    publish(10.3, 1.0, notify=False)
+    path = tmp_path / 'ipc-rate.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+    count, resets = len(calls), []
+    dialog._model.modelReset.connect(lambda: resets.append(True))
+    publish(10.4, 3.0)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('DFF') == 3.0)
+    assert dialog._model.rows[0]['price'] == 10.8 and len(calls) == count
+    assert dialog._last_result.evaluation.matches == {'600000'}
+
+    publish(10.9, 4.0)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 0)
+    assert not dialog._last_result.evaluation.matches and len(calls) == count
+    publish(10.4, 5.0)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+    assert dialog._model.rows[0]['DFF'] == 5.0 and len(calls) == count
+    assert not resets
+
+
+def test_missing_ipc_strategy_field_keeps_last_value_until_valid_update(dialog, app, monkeypatch, tmp_path):
+    import data_utils
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+    state = {'price': 10.8}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def fetch(codes, **options):
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=state['price'],
+                                      last_close=10, servertime='10:00:18.000', reversed_bytes0=10003000),
+                                 now.timestamp(), now.timestamp())]
+
+    def publish(nclose, dff, *, notify=True):
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(),
+            open=10, low=9, high=11, trade=10.4, last_close=10, nclose=nclose, DFF=dff)]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        if notify:
+            dialog.on_ipc_frame_updated()
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.strategy.setCurrentText('close > nclose')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog.filter_enabled.setChecked(True)
+    publish(10.3, 1.0, notify=False)
+    path = tmp_path / 'pending-field.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+
+    publish(None, 3.0)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('_display_pending'))
+    assert dialog._model.rows[0]['nclose'] == 10.3 and dialog._model.rows[0]['DFF'] == 1.0
+    assert not dialog._last_result.evaluation.matches
+    assert '缺失策略字段 nclose' in dialog._last_result.evaluation.issues['600000']
+    save_dialog_calls = []
+    monkeypatch.setattr(mod.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: save_dialog_calls.append(True))
+    dialog._save_block_as()
+    assert not save_dialog_calls and '待评估' in dialog._status_text
+    payloads = []
+    monkeypatch.setattr(data_utils, 'send_code_via_pipe', lambda payload, **kwargs: payloads.append(payload) or True)
+    dialog._send_pipe_linkage(dialog._model.rows[0])
+    _wait_for_watchlist(app, lambda: not dialog._pipe_busy)
+    assert payloads[0]['price'] == 0
+    state['price'] = 10.9
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['price'] == 10.9)
+    assert dialog._model.rows[0]['nclose'] == 10.3 and dialog._model.rows[0]['_display_pending']
+    publish(10.4, 5.0)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('DFF') == 5.0)
+    assert dialog._model.rows[0]['nclose'] == 10.4 and not dialog._model.rows[0].get('_display_pending')
+    assert dialog._last_result.evaluation.matches == {'600000'}
+
+
+def test_ipc_updates_coalesce_while_tdx_request_is_in_flight(dialog, app, monkeypatch, tmp_path):
+    import threading
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def fetch(codes, **options):
+        calls.append(options)
+        if len(calls) == 2:
+            entered.set()
+            assert release.wait(3)
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11,
+                                      price=10.9 if len(calls) > 1 else 10.8,
+                                      last_close=10, servertime='10:00:18.000', reversed_bytes0=10003000),
+                                 now.timestamp(), now.timestamp())]
+
+    def publish(dff):
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(),
+            open=10, low=9, high=11, trade=10.4, last_close=10, nclose=10.3, DFF=dff)]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.filter_enabled.setChecked(False)
+    publish(1.0)
+    path = tmp_path / 'coalesced.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+    try:
+        dialog.refresh()
+        assert entered.wait(2)
+        for value in (2.0, 3.0, 4.0):
+            publish(value)
+            dialog.on_ipc_frame_updated()
+        deadline = time.monotonic() + 2
+        while not dialog._pending_refresh and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(.01)
+        assert dialog._pending_refresh and dialog._pending_ipc_only and len(calls) == 2
+        publish(5.0)
+        dialog.on_ipc_frame_updated()
+    finally:
+        release.set()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('DFF') == 5.0)
+    assert dialog._model.rows[0]['price'] == 10.9 and len(calls) == 2
+
+
+def test_reopen_keeps_old_row_marked_expired_until_new_quote_arrives(dialog, app, monkeypatch, tmp_path):
+    import threading
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    state = {'now': datetime(2026, 11, 24, 10, 0, 18)}
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return state['now']
+    def fetch(codes, **options):
+        calls.append(options)
+        if len(calls) > 1:
+            entered.set()
+            assert release.wait(3)
+        tick = state['now']
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11,
+                                      price=10.9 if len(calls) > 1 else 10.8,
+                                      last_close=10, servertime=tick.strftime('%H:%M:%S')),
+                                 tick.timestamp(), tick.timestamp())]
+    def publish():
+        tick = state['now']
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='600000', dt=tick.date().isoformat(), ticktime=tick.isoformat(),
+            open=10, low=9, high=11, trade=10.4, last_close=10, nclose=10.3)]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.filter_enabled.setChecked(False)
+    publish()
+    path = tmp_path / 'reopen.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+    dialog.hide()
+    app.processEvents()
+    state['now'] += timedelta(minutes=3)
+    publish()
+    try:
+        dialog.show()
+        app.processEvents()
+        assert entered.wait(2)
+        assert dialog._model.rowCount() == 1 and dialog._model.rows[0]['price'] == 10.8
+        assert dialog._model.rows[0]['_display_pending'] and dialog._model.rows[0]['freshness'] == '已过期'
+        assert not dialog._accept_result(dialog._last_result)
+    finally:
+        release.set()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['price'] == 10.9)
+    assert not dialog._model.rows[0].get('_display_pending')
+
+
+@pytest.mark.parametrize('hour,minute', [(8, 55), (12, 0), (17, 0)])
+def test_tdx_window_cold_start_requests_both_sources_outside_trading(dialog, app, monkeypatch, tmp_path, hour, minute):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, hour, minute)
+    calls, full_requests = [], []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def fetch(codes, **options):
+        calls.append((list(codes), options))
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, servertime=now.strftime('%H:%M:%S')),
+                                 now.timestamp(), now.timestamp())]
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.main_window._is_market_session_active = lambda: False
+    dialog.main_window._request_watchlist_full_sync = (
+        lambda deadline, manual=False: full_requests.append((deadline, manual)) or True)
+    dialog.main_window.current_df = pd.DataFrame([dict(
+        code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(),
+        open=10, low=9, high=11, trade=10.1, last_close=10, DFF=2.3)]).set_index('code')
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    dialog._day = now.date()
+    dialog.filter_enabled.setChecked(False)
+    path = tmp_path / 'cold-start.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path), checked=True)
+    dialog._finish_open()
+    _wait_for_watchlist(app, lambda: not dialog._busy and bool(dialog._model.rows))
+    assert calls and calls[0] == (['600000'], {'refresh': True})
+    assert len(full_requests) == 1 and full_requests[0][1] is True
+    assert dialog._model.rows[0]['source_display'] == 'TDX+IPC参考'
+    assert (dialog._model.rows[0]['price'], dialog._model.rows[0]['DFF']) == (10.8, 2.3)
+
+
+def test_tdx_cold_start_retries_ipc_baseline_outside_trading(dialog, monkeypatch, tmp_path):
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 17)
+    attempts = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def request(deadline, manual=False):
+        attempts.append(manual)
+        return len(attempts) > 1
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    dialog.main_window._is_market_session_active = lambda: False
+    dialog.main_window._request_watchlist_full_sync = request
+    dialog._day = now.date()
+    path = tmp_path / 'ipc-retry.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path), checked=True)
+    dialog._request_tdx_ipc_baseline()
+    assert attempts == [True] and dialog._ipc_sync_status == 'IPC 全量请求暂不可用'
+    dialog._check_market()
+    assert attempts == [True]
+    dialog._next_ipc_recovery_at = time.monotonic() - 1
+    dialog._check_market()
+    assert attempts == [True, True] and dialog._ipc_sync_status == '等待 IPC 全量'
+    dialog._ipc_full_deadline = time.monotonic() - 1
+    dialog._next_ipc_recovery_at = time.monotonic() - 1
+    dialog._check_market()
+    assert attempts == [True, True, True]
+    full = pd.DataFrame([dict(code='600000', dt='2026-11-24')])
+    dialog.on_ipc_full_snapshot(full, dialog._ipc_full_requested_at - 1)
+    assert dialog._ipc_sync_status == '等待 IPC 全量' and dialog._ipc_full_deadline
+    dialog.on_ipc_full_snapshot(full, time.monotonic())
+    dialog._next_ipc_recovery_at = time.monotonic() - 1
+    dialog._check_market()
+    assert attempts == [True, True, True] and dialog._ipc_sync_status == 'IPC 全量已接收'
+
+
+def test_fund_cold_start_fetches_tdx_even_with_ready_daily_reference(dialog, app, monkeypatch, tmp_path):
+    from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 17)
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(mod, 'fund_index_tdx_roots', lambda paths: ())
+    monkeypatch.setattr(mod, 'fund_index_names', lambda codes, roots: {})
+    monkeypatch.setattr(mod, 'fill_fund_index_daily', lambda rows, *args, **kwargs: rows)
+    monkeypatch.setattr(mod, 'reference_watchlist', lambda codes, *args, **kwargs: [
+        dict(code=code, name='测试基金', source='本地日线', trade_date=now.date().isoformat(),
+             freshness='参考', open=1, low=1, high=1.1, price=1.05, last_close=1) for code in codes])
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(
+        get_security_quotes_safe=lambda codes, **kwargs: calls.append((list(codes), kwargs)) or []))
+    dialog.main_window._is_market_session_active = lambda: False
+    dialog.instrument_tabs.setCurrentIndex(1)
+    dialog.filter_enabled.setChecked(False)
+    path = tmp_path / 'fund-cold-start.blk'
+    path.write_text('1510300\n', encoding='utf-8')
+    dialog._append_path(str(path), checked=True)
+    dialog._finish_open()
+    _wait_for_watchlist(app, lambda: not dialog._busy and bool(dialog._model.rows))
+    assert calls and calls[0] == (['1510300'], {'market_codes': True, 'refresh': True})
+
+
+def test_after_close_failed_tdx_refresh_retains_row_as_pending_until_recovered(dialog, app, monkeypatch, tmp_path):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 17)
+    state = {'available': True}
+    calls = []
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    def fetch(codes, **options):
+        calls.append(options)
+        if not state['available']:
+            return []
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, servertime='15:29:10.326', reversed_bytes0=15291721),
+                                 now.timestamp(), now.timestamp())]
+    def publish(dff, *, notify=True):
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='600000', dt=now.date().isoformat(), ticktime='15:00:00',
+            open=10, low=9, high=11, trade=10.4, last_close=10, nclose=10.3, DFF=dff)]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        if notify:
+            dialog.on_ipc_frame_updated()
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.strategy.setCurrentText('close > nclose')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog.filter_enabled.setChecked(True)
+    publish(1.0, notify=False)
+    path = tmp_path / 'after-close-failure.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+    assert dialog._last_result.evaluation.matches == {'600000'}
+    state['available'] = False
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and 'TDX 未返回盘口' in dialog._last_result.error)
+    assert dialog._model.rows[0]['price'] == 10.8 and dialog._model.rows[0]['_display_unsafe_filter']
+    assert not dialog._last_result.evaluation.matches
+    assert 'TDX 未返回盘口' in dialog.status.currentMessage()
+    assert 'TDX报价 0/1' in dialog.status.currentMessage()
+    count = len(calls)
+    publish(3.0)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result.frame is dialog.main_window.current_df)
+    assert len(calls) == count and dialog._model.rows[0]['_display_unsafe_filter']
+    assert 'TDX报价 0/1' in dialog.status.currentMessage()
+    state['available'] = True
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and not dialog._model.rows[0].get('_display_pending'))
+    assert dialog._last_result.evaluation.matches == {'600000'}
+    assert 'TDX报价 1/1' in dialog.status.currentMessage()
+
+
+@pytest.mark.parametrize('filtered', [False, True])
+def test_missing_non_strategy_column_keeps_previous_value_until_ipc_recovers(dialog, app, monkeypatch, tmp_path, filtered):
+    import data_utils
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def fetch(codes, **options):
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, servertime='10:00:18.000', reversed_bytes0=10003000),
+                                 now.timestamp(), now.timestamp())]
+
+    def publish(dff, *, notify=True):
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(),
+            open=10, low=9, high=11, trade=10.4, last_close=10, nclose=10.3, DFF=dff)]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        if notify:
+            dialog.on_ipc_frame_updated()
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(mod.cct, 'ats_col', ['DFF'], raising=False)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.strategy.setCurrentText('close > nclose')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog.filter_enabled.setChecked(filtered)
+    publish(1.0, notify=False)
+    path = tmp_path / 'optional-field.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+
+    publish(None)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('_display_pending'))
+    assert dialog._model.rows[0]['DFF'] == 1.0 and dialog._model.rows[0]['price'] == 10.8
+    assert dialog._last_result.evaluation.matches == {'600000'}
+    payloads = []
+    monkeypatch.setattr(data_utils, 'send_code_via_pipe', lambda payload, **kwargs: payloads.append(payload) or True)
+    dialog._send_pipe_linkage(dialog._model.rows[0])
+    _wait_for_watchlist(app, lambda: not dialog._pipe_busy)
+    assert payloads[0]['price'] == 10.8
+    publish(4.0)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('DFF') == 4.0)
+    assert not dialog._model.rows[0].get('_display_pending')
+
+
+def test_missing_tdx_volume_and_amount_preserve_last_values(dialog, app, monkeypatch, tmp_path):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+    state = {'vol': 100, 'amount': 1000}
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    def fetch(codes, **options):
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, vol=state['vol'], amount=state['amount'],
+                                      servertime='10:00:18.000', reversed_bytes0=10003000),
+                                 now.timestamp(), now.timestamp())]
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(mod.cct, 'ats_col', ['vol', 'amount'], raising=False)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.strategy.setCurrentText('close > 10')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog.filter_enabled.setChecked(False)
+    dialog.main_window.current_df = pd.DataFrame([dict(
+        code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(),
+        open=10, low=9, high=11, trade=10.4, last_close=10)]).set_index('code')
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    path = tmp_path / 'partial-tdx.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+    state.update(vol=None, amount=None)
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('_display_pending'))
+    assert dialog._model.rows[0]['vol'] == 100 and dialog._model.rows[0]['amount'] == 1000
+    state.update(vol=200, amount=2000)
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['vol'] == 200)
+    assert dialog._model.rows[0]['amount'] == 2000 and not dialog._model.rows[0].get('_display_pending')
+
+
+def test_after_close_filter_keeps_all_matching_reference_sources(dialog):
+    from ats.tdx_watchlist_monitor import evaluate_watchlist
+    from ats.ui.tdx_watchlist_dialog import _RefreshResult
+
+    now = datetime.now().replace(hour=16, minute=0, second=0, microsecond=0)
+    expression = 'close > 10'
+    rows = [dict(code='600000', source='IPC参考', freshness='参考', trade_date=now.date().isoformat(),
+                 close=11, price=11),
+            dict(code='000001', source='TDX参考', freshness='日期未知', trade_date='未知', close=11, price=11)]
+    evaluation = evaluate_watchlist(rows, None, expression)
+    assert evaluation.matches == {'600000'} and evaluation.reference_matches == {'000001'}
+    dialog._applied_expression = expression
+    dialog.filter_enabled.setChecked(True)
+    dialog._present_result(_RefreshResult(dialog._generation, now.date(), False, rows, 0, 2, '',
+                                          expression=expression, evaluation=evaluation))
+    assert {row['code'] for row in dialog._model.rows} == {'600000', '000001'}
+
+
+def test_enabling_filter_keeps_rows_when_strategy_is_not_yet_decidable(dialog, app, monkeypatch, tmp_path):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    quote = SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                   last_close=10, servertime='10:00:18.000', reversed_bytes0=10003000),
+                             now.timestamp(), now.timestamp())
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=lambda *args, **kwargs: [quote]))
+    dialog.strategy.setCurrentText('close > nclose')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    dialog.filter_enabled.setChecked(False)
+    dialog.main_window.current_df = pd.DataFrame([dict(
+        code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(),
+        open=10, low=9, high=11, trade=10.4, last_close=10, nclose=None)]).set_index('code')
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    path = tmp_path / 'pending-filter.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 1)
+    assert dialog._last_result.evaluation.issues['600000']
+    dialog.filter_enabled.setChecked(True)
+    assert dialog._model.rowCount() == 1 and dialog._model.rows[0]['_display_unsafe_filter']
+    assert not dialog._last_result.evaluation.matches
 
 
 def test_watchlist_stock_menu_and_linkage_use_own_state_and_ats_dispatch(dialog, app, monkeypatch):
@@ -613,7 +1416,7 @@ def test_only_explicit_file_selection_starts_monitor(app, monkeypatch, tmp_path)
     saved = {'tdx_watchlist_paths': [str(path)]}
     entered, release = threading.Event(), threading.Event()
 
-    def fetch(codes):
+    def fetch(codes, **kwargs):
         assert codes == ['600000']
         entered.set()
         release.wait(2)
@@ -684,7 +1487,7 @@ def test_checked_blocks_initialize_with_dated_local_and_undated_tdx(dialog, app,
     requests = []
     release = threading.Event()
 
-    def fetch(codes):
+    def fetch(codes, **kwargs):
         requests.append(codes)
         if len(codes) == 3:
             release.wait(4)
@@ -806,7 +1609,7 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
     reads = []
     monkeypatch.setattr(monitor, '_local_daily_quote', lambda code, day: reads.append(code))
     class Fetcher:
-        def get_security_quotes_safe(self, codes):
+        def get_security_quotes_safe(self, codes, **kwargs):
             entered.set()
             assert gate.wait(2)
             raise RuntimeError('test TDX failure')
@@ -826,21 +1629,19 @@ def test_background_multiple_files_fallback_strategy_and_refresh(dialog, app, mo
     dialog.strategy.setCurrentText('pct > 2.5')
     assert dialog._expression() == applied and dialog._generation == generation
     gate.set()
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        app.processEvents()
-        if not dialog._busy and dialog.table.model().rowCount() == 1:
-            break
-        time.sleep(0.01)
-    assert dialog.table.model().rowCount() == 1
-    assert dialog.table.model().index(0, 0).data() == '600000'
-    assert dialog.table.model().index(0, 8).data() == 'IPC'
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._last_result is not None)
+    assert dialog.table.model().rowCount() == 0
+    assert {row['source'] for row in dialog._last_result.rows} == {'IPC参考'}
+    assert 'TDX请求失败' in dialog._last_result.error
+    dialog.filter_enabled.setChecked(False)
+    assert dialog.table.model().rowCount() == 2
+    row = next(row for row in dialog._model.rows if row['code'] == '600000')
     assert not reads
-    assert 'one.blk' in dialog.table.model().index(0, 9).data()
-    assert 'two.blk' in dialog.table.model().index(0, 9).data()
+    assert 'one.blk' in row['watchlist'] and 'two.blk' in row['watchlist']
     one.write_text('0000001\n', encoding='utf-8')
     two.write_text('0000001\n', encoding='utf-8')
     dialog.strategy.setCurrentText('')
+    dialog.refresh()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         app.processEvents()
@@ -858,7 +1659,7 @@ def test_tdx_quote_switch_persists_and_leaves_ipc_refresh_available(dialog, app,
     saved = {}
     requests = []
 
-    def fetch(codes):
+    def fetch(codes, **kwargs):
         requests.append(codes)
         return [quote]
 
@@ -908,7 +1709,7 @@ def test_tdx_quote_switch_persists_and_leaves_ipc_refresh_available(dialog, app,
     while reopened._busy and time.monotonic() < deadline:
         app.processEvents()
         time.sleep(.01)
-    assert not reopened._busy and not reopened._model.rows
+    assert not reopened._busy and reopened._model.rows[0]['_display_pending']
     assert not local_reads and requests == [['600000']]
     reopened.close()
 
@@ -961,7 +1762,7 @@ def test_fund_index_tab_uses_tdx_with_stock_ipc_and_exports_filtered_results(dia
     stock_expression = dialog._expression()
     dialog.instrument_tabs.setCurrentIndex(1)
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rowCount() == 2)
-    assert calls == [(targets, {'market_codes': True})]
+    assert calls == [(targets, {'market_codes': True, 'refresh': True})]
     assert dialog._last_result.evaluation.matches == {'1000001', '1510300'}
     assert all(row['source'] == 'TDX' and row['price'] == 1.003 for row in dialog._model.rows)
     assert all(dialog._model.index(row, 3).data() == '1.003' for row in range(2))
@@ -1050,7 +1851,8 @@ def test_fund_index_tab_uses_dated_timeline_when_live_quotes_are_empty(dialog, a
                for row in rows.values())
     assert not dialog._last_result.evaluation.matches
     dialog.filter_enabled.setChecked(True)
-    assert dialog._model.rowCount() == 0 and '3 只待评估' in dialog._status_text
+    assert dialog._model.rowCount() == 3 and '3 只待评估' in dialog._status_text
+    assert all(row['_display_unsafe_filter'] for row in dialog._model.rows)
 
 
 def test_fund_index_tab_names_and_dated_reference_when_tdx_returns_no_quotes(dialog, app, monkeypatch, tmp_path, market):
@@ -1137,7 +1939,7 @@ def test_ipc_takes_over_while_tdx_is_busy_and_expires_each_tick(dialog, app, mon
     entered, release = threading.Event(), threading.Event()
     requests = []
 
-    def fetch(codes):
+    def fetch(codes, **kwargs):
         requests.append(codes)
         if len(requests) > 1:
             entered.set()
@@ -1154,23 +1956,24 @@ def test_ipc_takes_over_while_tdx_is_busy_and_expires_each_tick(dialog, app, mon
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'TDX')
     result = dialog._last_result
     assert dialog._expire_quotes(result, state['now'] + timedelta(seconds=15))
-    assert result.rows[0]['source'] == 'TDX' and 'nhigh' not in result.rows[0]
+    assert result.rows[0]['source'] == 'TDX' and result.rows[0]['nhigh'] == 10.9
+    assert result.rows[0]['_indicator_stale']
     assert result.evaluation.issues['600000'] == 'IPC 策略字段已过期'
     dialog.refresh()
     assert entered.wait(2)
     try:
         dialog.tdx_quotes_enabled.click()
-        assert not dialog._model.rows
+        assert dialog._model.rows[0]['_display_pending']
         _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'IPC')
         assert True in dialog._refresh_jobs
         state['now'] += timedelta(seconds=15)
         dialog._check_market()
-        assert not dialog._model.rows
+        assert dialog._model.rows[0]['_display_pending']
         assert dialog._last_result.evaluation.issues['600000'] == '实时报价已过期'
     finally:
         release.set()
     _wait_for_watchlist(app, lambda: not dialog._refresh_jobs)
-    assert not dialog._model.rows and len(requests) == 2
+    assert dialog._model.rows[0]['_display_pending'] and len(requests) == 2
 
 
 def test_tdx_structure_and_velocity_use_actual_history_and_follow_selected_mode(dialog, app, monkeypatch, tmp_path):
@@ -1248,7 +2051,7 @@ def test_tdx_structure_and_velocity_use_actual_history_and_follow_selected_mode(
     state.update(now=datetime(2026, 11, 23, 13, 1), price=11.8)
     dialog.refresh()
     _wait_for_watchlist(app, lambda: not dialog._busy)
-    assert not dialog._model.rows
+    assert dialog._model.rows[0]['_display_pending'] and dialog._model.rows[0]['price'] == 11.8
     row, = dialog._last_result.rows
     assert 'tdx_velocity_pct' not in row and 'tdx_velocity_pct' in dialog._last_result.evaluation.issues['600000']
     path.write_text('1600000\n2920274\n', encoding='utf-8')
@@ -1275,7 +2078,7 @@ def test_after_close_older_reference_does_not_block_new_daily_or_block_edits(dia
     monkeypatch.setattr(monitor, '_local_daily_quote', lambda code, day: dict(
         trade_date=state['date'], open=10, low=10, high=11, close=10.8, last_close=10.5))
     monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
-                        lambda: SimpleNamespace(get_security_quotes_safe=lambda codes: []))
+                        lambda: SimpleNamespace(get_security_quotes_safe=lambda codes, **kwargs: []))
     dialog.filter_enabled.setChecked(False)
     path = tmp_path / 'settled.blk'
     path.write_text('1600000\n', encoding='utf-8')
@@ -1289,6 +2092,515 @@ def test_after_close_older_reference_does_not_block_new_daily_or_block_edits(dia
     path.write_text('2920274\n', encoding='utf-8')
     dialog._poll()
     _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['code'] == '920274')
+
+
+def test_tdx_selected_fetches_and_merges_in_live_and_after_close(dialog, app, monkeypatch, tmp_path):
+    from ats import tdx_watchlist_monitor as monitor
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    state = {'now': datetime(2026, 11, 24, 17), 'available': True}
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return state['now']
+
+    def fetch(codes, **options):
+        calls.append((list(codes), options))
+        if not state['available']:
+            return []
+        live = state['now'].hour == 10
+        data = dict(code='600000', open=10, low=9, high=11, price=10.8,
+                    last_close=10, vol=200, amount=2200,
+                    servertime='10:00:18.000' if live else '15:29:10.326',
+                    reversed_bytes0=10003000 if live else 15291721)
+        return [SourceTimedQuote(data, state['now'].timestamp(), state['now'].timestamp())]
+
+    def publish(tick):
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='600000', name='测试', dt=tick.date().isoformat(), ticktime=tick.isoformat(),
+            open=10, low=9, high=11, trade=10.1, last_close=10,
+            nclose=10.4, DFF=2.3, vol=100, volume=100, amount=1000)]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    monkeypatch.setattr(monitor, '_local_daily_quote', lambda code, day: dict(
+        trade_date='2026-11-24', open=10, low=9, high=11, close=10.2, last_close=10))
+    dialog.filter_enabled.setChecked(False)
+    publish(datetime(2026, 11, 24, 15))
+    path = tmp_path / 'tdx-ipc.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and bool(dialog._model.rows))
+
+    row, = dialog._model.rows
+    assert row['source_display'] == 'TDX+IPC参考' and row['freshness'] == '参考'
+    assert (row['price'], row['nclose'], row['DFF'], row['volume']) == (10.8, 10.4, 2.3, 200)
+    assert calls[-1] == (['600000'], {'refresh': True})
+    count = len(calls)
+    dialog._poll()
+    _wait_for_watchlist(app, lambda: not dialog._busy and len(calls) > count)
+    assert dialog._model.rows[0]['source_display'] == 'TDX+IPC参考'
+
+    dialog.tdx_quotes_enabled.click()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'IPC参考')
+    count = len(calls)
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy)
+    assert len(calls) == count
+
+    state['now'] = datetime(2026, 11, 24, 10, 0, 18)
+    publish(state['now'])
+    dialog.tdx_quotes_enabled.click()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'TDX')
+    row, = dialog._model.rows
+    assert row['source_display'] == 'TDX+IPC' and row['freshness'] == '实时'
+    assert (row['price'], row['nclose'], row['DFF'], row['volume']) == (10.8, 10.4, 2.3, 200)
+
+    state['available'] = False
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and 'TDX 未返回盘口' in dialog._last_result.error)
+    assert dialog._model.rows[0]['source'] == 'TDX' and dialog._model.rows[0]['price'] == 10.8
+    assert 'TDX 未返回盘口' in dialog._last_result.error
+    assert not dialog._last_result.evaluation.matches
+
+
+def test_ipc_cache_only_copies_selected_stocks(dialog, tmp_path):
+    path = tmp_path / 'selected-only.blk'
+    path.write_text('1600000\n0000001\n', encoding='utf-8')
+    dialog._append_path(str(path), checked=True)
+    dialog._block_members = {str(path): ['600000', '000001']}
+    frame = pd.DataFrame([dict(code=code, DFF=i) for i, code in enumerate(
+        ['600000', '000001', '000002', '000003'])]).set_index('code')
+    dialog._accumulate_ipc_cache(frame)
+    assert set(dialog._ipc_stock_cache) == {'600000', '000001'}
+    dialog._ipc_stock_cache['600000']['DFF'] = 9
+    dialog._accumulate_ipc_cache(frame)
+    assert dialog._ipc_stock_cache['600000']['DFF'] == 9
+
+
+def test_cold_start_uses_linkage_rows_before_block_cache_is_ready(dialog, app, monkeypatch, tmp_path):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    quote = SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                  last_close=10, servertime='10:00:18'), now.timestamp(), now.timestamp())
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(
+        get_security_quotes_safe=lambda *args, **kwargs: [quote]))
+    dialog.main_window.current_df = pd.DataFrame([dict(code='000001', dt=now.date().isoformat())]).set_index('code')
+    dialog.main_window._linkage_quote_frame = pd.DataFrame([dict(
+        code='600000', dt=now.date().isoformat(), ticktime=now.isoformat(), open=10,
+        low=9, high=11, trade=10.1, last_close=10, DFF=3)]).set_index('code')
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+    dialog.filter_enabled.setChecked(False)
+    path = tmp_path / 'cold-linkage.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path), checked=True)
+    assert not dialog._block_members and not dialog._ipc_stock_cache
+    dialog.refresh()
+    _wait_for_watchlist(app, lambda: not dialog._busy and bool(dialog._model.rows))
+    assert dialog._model.rows[0]['source_display'] == 'TDX+IPC'
+    assert (dialog._model.rows[0]['price'], dialog._model.rows[0]['DFF']) == (10.8, 3)
+
+
+def test_older_linkage_frame_does_not_replace_newer_ipc_full_cache(dialog, tmp_path, market):
+    now, _, _ = market
+    def frame(tick, value):
+        return pd.DataFrame([dict(code='600000', dt=tick.date().isoformat(),
+                                  ticktime=tick.isoformat(), DFF=value)]).set_index('code')
+
+    path = tmp_path / 'ipc-cache.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path), checked=True)
+    dialog._block_members = {str(path): ['600000']}
+    dialog.main_window.current_df = frame(now, 3)
+    dialog.main_window._linkage_quote_frame = frame(now - timedelta(days=1), 9)
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic() - 1
+    dialog.on_ipc_frame_updated()
+    assert dialog._ipc_stock_cache['600000']['DFF'] == 3
+
+    dialog.on_ipc_full_snapshot(frame(now, 8), time.monotonic())
+    assert dialog._ipc_stock_cache['600000']['DFF'] == 8
+    dialog.on_ipc_frame_updated()
+    assert dialog._ipc_stock_cache['600000']['DFF'] == 8
+    dialog.main_window.current_df = pd.DataFrame()
+    dialog.main_window._linkage_quote_frame = frame(now, 9)
+    dialog.on_ipc_frame_updated()
+    assert dialog._ipc_stock_cache['600000']['DFF'] == 8
+    dialog._ipc_stock_cache.clear()
+    dialog._accumulate_ipc_cache(frame(now + timedelta(days=1), 9), fallback=True)
+    assert '600000' not in dialog._ipc_stock_cache
+
+
+def test_tdx_batch_ipc_loopback_filter_reconnect_and_next_day(dialog, app, monkeypatch, tmp_path):
+    import pickle
+    import queue
+    import socket
+    import struct
+    import threading
+    from collections import defaultdict
+    from types import MethodType
+    from ats import ipc_bridge, tdx_realtime_fetcher as tdx
+    from ats.request_gate import SingleFlight
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    state = {'now': datetime(2026, 11, 24, 10, 0, 18), 'active': True, 'price': 10.8}
+    calls, events = [], queue.Queue()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return state['now']
+
+    class TimeProxy:
+        def time(self):
+            return state['now'].timestamp()
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    def batch(command):
+        calls.append(state['now'])
+        clock = state['now'].strftime('%H:%M:%S') if state['active'] else '15:29:10.326'
+        def quote(code, market, price, server_time):
+            return dict(code=code, market=market, open=10, low=9, high=12, price=price,
+                        last_close=10, vol=200, amount=2200, servertime=server_time)
+        return [quote('600000', 1, state['price'], clock), quote('000001', 0, 11.2, clock),
+                quote('000002', 0, 10.7, command._format_time('0'))]
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(ipc_bridge, 'datetime', Clock)
+    monkeypatch.setattr(tdx, 'time', TimeProxy())
+    monkeypatch.setattr(tdx, 'is_tdx_trading_allowed',
+                        lambda *args: (state['active'], '', {'is_server_init': False}))
+    monkeypatch.setattr(tdx, 'is_trading_time', lambda: (state['active'], 'test'))
+    monkeypatch.setattr(tdx.cct, 'filter_delisted_stocks', lambda codes: codes)
+    monkeypatch.setattr(tdx._ClockTolerantQuotesCmd, 'call_api', batch)
+    fetcher = SimpleNamespace(
+        _quote_flight=SingleFlight(), _conn_lock=threading.RLock(), _is_connected=True,
+        api=tdx.TdxHq_API(heartbeat=False, raise_exception=True), current_host=None,
+        _off_hours_settled_codes=set(), _off_hours_cached_quotes={},
+        _off_hours_success_counts=defaultdict(int), _unlisted_or_dormant_codes=set(),
+        _no_quote_counts=defaultdict(int), _no_quote_last_attempt=defaultdict(float),
+        _consecutive_empty_batches=0, _record_request_feedback=lambda *args, **kwargs: None,
+        add_log=lambda *args, **kwargs: None, record_and_evaluate_bidding_surge=lambda quote: {})
+    fetcher._get_security_quotes_safe = MethodType(tdx.TDXRealtimeFetcher._get_security_quotes_safe, fetcher)
+    fetcher.get_security_quotes_safe = MethodType(tdx.TDXRealtimeFetcher.get_security_quotes_safe, fetcher)
+    monkeypatch.setattr(tdx.TDXRealtimeFetcher, 'get_instance', lambda: fetcher)
+    bridge = ipc_bridge.IPCBridge.__new__(ipc_bridge.IPCBridge)
+    bridge._ack_data_frame = lambda body: None
+    bridge._request_full_baseline = lambda: events.put(('request', None)) or True
+    listener = bridge.start_realtime_listener(port=0, data_callback=lambda frame: events.put(('frame', frame)))
+    dialog.main_window._is_market_session_active = lambda: state['active']
+    dialog.main_window._request_watchlist_full_sync = lambda deadline, manual=False: True
+    dialog._day = state['now'].date()
+    dialog.filter_enabled.setChecked(False)
+    dialog.strategy.setCurrentText('DFF >= 3 and close > nclose')
+    dialog.edit_timer.stop()
+    dialog._apply_strategy_text()
+    path = tmp_path / 'batch-loopback.blk'
+    path.write_text('1600000\n0000001\n0000002\n', encoding='utf-8')
+    dialog._append_path(str(path), checked=True)
+
+    def send(kind, version, frame, session='a'):
+        body = dict(type=kind, data=frame, sync_session=session, ver=version)
+        payload = pickle.dumps(('UPDATE_DF_DATA', body))
+        with socket.create_connection(('127.0.0.1', bridge.server_socket.getsockname()[1]), timeout=2) as sock:
+            sock.sendall(b'DATA' + struct.pack('!I', len(payload)) + payload)
+
+    def receive(kind):
+        got, value = events.get(timeout=3)
+        assert got == kind
+        return value
+
+    def publish(frame):
+        dialog.main_window.current_df = frame
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        dialog.on_ipc_frame_updated()
+
+    def baseline():
+        return pd.DataFrame([dict(code=code, dt=state['now'].date().isoformat(),
+                                  ticktime=state['now'].isoformat(), open=10, low=9, high=12,
+                                  trade=10.1, last_close=10, nclose=10.3, DFF=dff)
+                             for code, dff in [('600000', 1), ('000001', 2), ('000002', 9)]])
+
+    try:
+        _wait_for_watchlist(app, lambda: bool(getattr(bridge, 'server_socket', None)))
+        send('UPDATE_DF_ALL', 1, baseline())
+        publish(receive('frame'))
+        dialog.refresh()
+        _wait_for_watchlist(app, lambda: not dialog._busy and len(dialog._model.rows) == 3)
+        rows = {row['code']: row for row in dialog._model.rows}
+        assert (rows['600000']['source_display'], rows['600000']['price'], rows['600000']['DFF']) == ('TDX+IPC', 10.8, 1)
+        assert rows['000001']['source'] == 'TDX' and rows['000002']['source'] != 'TDX'
+        assert '000002' in dialog._last_result.evaluation.issues
+
+        resets = []
+        dialog._model.modelReset.connect(lambda: resets.append(True))
+        count = len(calls)
+        send('UPDATE_DF_DIFF', 2, pd.DataFrame([dict(code='600000', trade=10.2, DFF=5)]))
+        publish(receive('frame'))
+        _wait_for_watchlist(app, lambda: not dialog._busy and any(row.get('DFF') == 5 for row in dialog._model.rows))
+        row = next(row for row in dialog._model.rows if row['code'] == '600000')
+        assert row['price'] == 10.8 and len(calls) == count
+        dialog.filter_enabled.setChecked(True)
+        shown = {row['code']: row for row in dialog._model.rows}
+        assert set(shown) == {'600000', '000002'} and shown['000002']['_display_unsafe_filter']
+        assert dialog._last_result.evaluation.matches == {'600000'}
+        state['price'] = 10.6
+        dialog.refresh()
+        _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['price'] == 10.6)
+        assert dialog._model.rows[0]['DFF'] == 5 and not resets
+
+        send('UPDATE_DF_DIFF', 4, pd.DataFrame([dict(code='600000', DFF=9)]))
+        receive('request')
+        assert dialog._model.rows[0]['DFF'] == 5
+        restored = baseline()
+        restored.loc[restored['code'] == '600000', 'DFF'] = 5
+        send('UPDATE_DF_ALL', 5, restored, session='b')
+        publish(receive('frame'))
+        _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['DFF'] == 5)
+
+        state.update(now=datetime(2026, 11, 24, 17), active=False)
+        dialog._check_market()
+        _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('source_display') == 'TDX+IPC参考')
+        assert dialog._model.rows[0]['price'] == 10.6 and not resets
+
+        state.update(now=datetime(2026, 11, 25, 10, 0, 18), active=True)
+        dialog._check_day()
+        dialog.refresh()
+        _wait_for_watchlist(app, lambda: not dialog._busy)
+        assert dialog._model.rows[0]['_display_pending'] and not dialog._last_result.evaluation.matches
+        send('UPDATE_DF_DIFF', 6, pd.DataFrame([dict(code='600000', DFF=9)]), session='b')
+        receive('request')
+        fresh = baseline()
+        fresh.loc[fresh['code'] == '600000', 'DFF'] = 5
+        send('UPDATE_DF_ALL', 1, fresh, session='c')
+        publish(receive('frame'))
+        _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0].get('source_display') == 'TDX+IPC')
+        assert dialog._model.rows[0]['trade_date'] == '2026-11-25'
+        assert (dialog._model.rows[0]['price'], dialog._model.rows[0]['DFF']) == (10.6, 5)
+        assert not resets
+    finally:
+        bridge.stop_listener()
+        listener.join(timeout=2)
+
+
+def test_tdx_fusion_with_local_ipc_full_diff_and_recovery(dialog, app, monkeypatch, tmp_path):
+    import pickle
+    import queue
+    import socket
+    import struct
+    from ats.ipc_bridge import IPCBridge
+    from ats import tdx_realtime_fetcher as tdx
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 10, 0, 18)
+    state = {'available': True}
+    calls, received = [], queue.Queue()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def fetch(codes, **options):
+        calls.append(options)
+        if not state['available']:
+            return []
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, vol=200, amount=2200,
+                                      servertime='10:00:18.000', reversed_bytes0=10003000),
+                                 now.timestamp(), now.timestamp())]
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(tdx, 'is_trading_time', lambda: (True, 'test'))
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    monkeypatch.setattr(IPCBridge, '_ack_data_frame', staticmethod(lambda body: None))
+    bridge = IPCBridge.__new__(IPCBridge)
+    listener = bridge.start_realtime_listener(port=0, data_callback=received.put)
+    dialog.filter_enabled.setChecked(False)
+    path = tmp_path / 'ipc-tdx.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+
+    def send(kind, version, data):
+        payload = pickle.dumps(('UPDATE_DF_DATA', {'type': kind, 'data': data,
+                                                  'sync_session': 'tdx-fusion', 'ver': version}))
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
+            sock.sendall(b'DATA' + struct.pack('!I', len(payload)) + payload)
+        return received.get(timeout=3)
+
+    try:
+        deadline, port = time.monotonic() + 3, 0
+        while time.monotonic() < deadline and not port:
+            try:
+                port = bridge.server_socket.getsockname()[1]
+            except (AttributeError, OSError):
+                time.sleep(.01)
+        assert port
+        base = pd.DataFrame([dict(code='600000', name='测试', dt='2026-11-24',
+                                  ticktime=now.isoformat(), open=10, low=9, high=11,
+                                  trade=10.1, last_close=10, nclose=10.4, DFF=1.0)])
+        dialog.main_window.current_df = send('UPDATE_DF_ALL', 1, base)
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        dialog._append_path(str(path))
+        dialog._block_actions[str(path)].setChecked(True)
+        _wait_for_watchlist(app, lambda: not dialog._busy and bool(dialog._model.rows))
+        row, = dialog._model.rows
+        assert row['source_display'] == 'TDX+IPC' and (row['price'], row['DFF']) == (10.8, 1.0)
+
+        delta = pd.DataFrame([dict(code='600000', trade=10.3, DFF=3.0)])
+        dialog.main_window.current_df = send('UPDATE_DF_DIFF', 2, delta)
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        dialog.on_ipc_frame_updated()
+        dialog._poll()
+        _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['DFF'] == 3.0)
+        assert dialog._model.rows[0]['price'] == 10.8
+        assert all(options == {'refresh': True} for options in calls)
+
+        state['available'] = False
+        dialog.refresh()
+        _wait_for_watchlist(app, lambda: not dialog._busy and 'TDX 未返回盘口' in dialog._last_result.error)
+        assert dialog._model.rows[0]['source'] == 'TDX' and dialog._model.rows[0]['price'] == 10.8
+        assert not dialog._last_result.evaluation.matches
+        state['available'] = True
+        dialog.refresh()
+        _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'TDX')
+        assert (dialog._model.rows[0]['price'], dialog._model.rows[0]['DFF']) == (10.8, 3.0)
+    finally:
+        bridge.stop_listener()
+        listener.join(timeout=2)
+
+
+@pytest.mark.parametrize('after_close', [False, True])
+@pytest.mark.parametrize('ipc_full', [False, True])
+def test_tdx_fetch_uses_latest_ipc_arriving_while_request_is_in_flight(dialog, app, monkeypatch, tmp_path, after_close, ipc_full):
+    import threading
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 24, 17) if after_close else datetime(2026, 11, 24, 10, 0, 18)
+    entered, release = threading.Event(), threading.Event()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def fetch(codes, **options):
+        entered.set()
+        assert release.wait(3)
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, vol=200, amount=2200,
+                                      servertime='15:29:10.326' if after_close else '10:00:18.000',
+                                      reversed_bytes0=15291721 if after_close else 10003000),
+                                 now.timestamp(), now.timestamp())]
+
+    def frame(dff):
+        tick = now.replace(hour=15, minute=0, second=0) if after_close else now
+        return pd.DataFrame([dict(code='600000', dt=now.date().isoformat(), ticktime=tick.isoformat(),
+                                  open=10, low=9, high=11, trade=10.1, last_close=10,
+                                  nclose=10.4, DFF=dff)]).set_index('code')
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    committed = []
+    present = dialog._present_result
+    def observe(result, **kwargs):
+        if result.tdx_quotes and not kwargs.get('loading'):
+            committed.append(next(row.get('DFF') for row in result.rows if row['code'] == '600000'))
+        return present(result, **kwargs)
+    monkeypatch.setattr(dialog, '_present_result', observe)
+    dialog.filter_enabled.setChecked(False)
+    dialog.main_window.current_df = frame(1.0)
+    dialog.main_window._last_linkage_market_frame_at = time.monotonic() - 1
+    path = tmp_path / 'in-flight.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    try:
+        assert entered.wait(2)
+        if ipc_full:
+            dialog.on_ipc_full_snapshot(frame(3.0), time.monotonic())
+        else:
+            dialog.main_window.current_df = frame(3.0)
+            dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+            dialog.on_ipc_frame_updated()
+    finally:
+        release.set()
+    _wait_for_watchlist(app, lambda: not dialog._busy and bool(dialog._model.rows))
+    row, = dialog._model.rows
+    assert row['source_display'] == ('TDX+IPC参考' if after_close else 'TDX+IPC')
+    assert (row['price'], row['DFF']) == (10.8, 3.0)
+    assert committed and committed[0] == 3.0
+
+
+def test_tdx_clock_only_waits_for_same_day_ipc_and_recovers_next_day(dialog, app, monkeypatch, tmp_path):
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    state = {'now': datetime(2026, 11, 24, 10, 0, 18)}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return state['now']
+
+    def fetch(codes, **options):
+        return [SourceTimedQuote(dict(code='600000', open=10, low=9, high=11, price=10.8,
+                                      last_close=10, servertime='10:00:18.000', reversed_bytes0=10003000),
+                                 state['now'].timestamp(), state['now'].timestamp())]
+
+    def publish(day, dff):
+        dialog.main_window.current_df = pd.DataFrame([dict(
+            code='600000', dt=day.date().isoformat(), ticktime=day.isoformat(),
+            open=10, low=9, high=11, trade=10.1, last_close=10, DFF=dff)]).set_index('code')
+        dialog.main_window._last_linkage_market_frame_at = time.monotonic()
+        dialog.on_ipc_frame_updated()
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance',
+                        lambda: SimpleNamespace(get_security_quotes_safe=fetch))
+    dialog.filter_enabled.setChecked(False)
+    path = tmp_path / 'same-day.blk'
+    path.write_text('1600000\n', encoding='utf-8')
+    dialog._append_path(str(path))
+    dialog._block_actions[str(path)].setChecked(True)
+    _wait_for_watchlist(app, lambda: not dialog._busy and bool(dialog._model.rows))
+    assert dialog._model.rows[0]['source'] == 'TDX参考'
+    assert dialog._model.rows[0]['freshness'] == '日期未知'
+
+    publish(state['now'], 2.0)
+    dialog._poll()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'TDX')
+    assert dialog._model.rows[0]['source_display'] == 'TDX+IPC'
+    assert dialog._model.rows[0]['DFF'] == 2.0
+
+    state['now'] += timedelta(days=1)
+    dialog._check_market()
+    _wait_for_watchlist(app, lambda: not dialog._busy and bool(dialog._model.rows))
+    assert dialog._model.rows[0]['freshness'] != '实时'
+    assert not dialog._last_result.evaluation.matches
+    publish(state['now'], 3.0)
+    dialog._poll()
+    _wait_for_watchlist(app, lambda: not dialog._busy and dialog._model.rows[0]['source'] == 'TDX')
+    assert dialog._model.rows[0]['source_display'] == 'TDX+IPC'
+    assert dialog._model.rows[0]['DFF'] == 3.0
 
 
 def test_manual_ipc_full_refresh_survives_coalesced_diff_and_lunch(dialog, app, monkeypatch, tmp_path):
@@ -1728,7 +3040,8 @@ def test_loopback_ipc_full_and_incremental_feed_watchlist(dialog, app, monkeypat
             return now
     monkeypatch.setattr(mod, 'datetime', Clock)
     monkeypatch.setattr(tdx, 'is_trading_time', lambda: (True, 'test'))
-    monkeypatch.setattr(tdx.TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(get_security_quotes_safe=lambda codes: []))
+    monkeypatch.setattr(tdx.TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(get_security_quotes_safe=lambda codes, **kwargs: []))
+    dialog.tdx_quotes_enabled.setChecked(False)
     monkeypatch.setattr(IPCBridge, '_ack_data_frame', lambda body: None)
     received = queue.Queue()
     bridge = IPCBridge.__new__(IPCBridge)
@@ -1834,7 +3147,7 @@ def test_watchlist_pending_diagnosis_recovers_with_fresh_ipc(dialog, app, monkey
 
     now += timedelta(minutes=3)
     dialog._check_market()
-    assert dialog.table.model().rowCount() == 0
+    assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['_display_pending']
     expired = diagnosis_text()
     assert '策略判定 待评估' in expired and '实时报价已过期' in expired and '❌ 否' not in expired
 
@@ -1880,7 +3193,7 @@ def test_async_quote_returns_after_day_change_before_timer(dialog, app, monkeypa
     monkeypatch.setattr(mod, 'datetime', Clock)
     entered, release = threading.Event(), threading.Event()
     class Fetcher:
-        def get_security_quotes_safe(self, codes):
+        def get_security_quotes_safe(self, codes, **kwargs):
             entered.set()
             assert release.wait(3)
             quote = Quote(code='600000', open=10, low=10, high=11, last_close=10.5, price=10.9)
@@ -1918,7 +3231,7 @@ def test_ipc_age_remains_monotonic_when_wall_clock_moves_back(dialog, app, monke
         def now(cls, tz=None):
             return state['now']
     class Fetcher:
-        def get_security_quotes_safe(self, codes):
+        def get_security_quotes_safe(self, codes, **kwargs):
             state['now'] -= timedelta(seconds=30)
             return []
     def check_age(codes, quotes, frame, age, now, active, maximum):
@@ -1960,7 +3273,7 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
     monkeypatch.setattr(tdx, 'is_trading_time', lambda: (state['active'], 'test'))
     requests = []
 
-    def fetch(codes):
+    def fetch(codes, **kwargs):
         requests.append(codes)
         return state['quotes']
 
@@ -2027,7 +3340,7 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         dialog._replace_rows([dict(code='600000', pct=1)])
         dialog._day = state['now'].date() - timedelta(days=1)
         dialog.refresh()
-        assert dialog.table.model().rowCount() == 0
+        assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['_display_pending']
         old = state['now'] - timedelta(days=1)
         send('UPDATE_DF_ALL', 1, frame(old, 10.8, 3))
         ATSMainWindow._handle_realtime_data(parent, receive('frame'))
@@ -2056,14 +3369,15 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         drain_until(lambda: not dialog._busy and dialog.table.model().rowCount() == 1)
         assert not requests
 
-        # IPC 版本缺口请求完整基线；行情超过有效期后禁止继续显示。
+        # IPC 版本缺口请求完整基线；过期行情保留显示但不能作为实时命中。
         send('UPDATE_DF_DIFF', 6, pd.DataFrame([dict(code='600000', pct=4)]))
         receive('request')
         state['now'] += timedelta(seconds=max(120, dialog.timer.interval() / 1000 * 2) + 1)
         dialog.refresh()
         drain_until(lambda: not dialog._busy)
         print('DEBUG_TEST:', 'matches:', dialog._last_result.evaluation.matches, 'ref_matches:', getattr(dialog._last_result.evaluation, 'reference_matches', None), 'freshness:', [r.get('freshness') for r in dialog._last_result.rows], 'use_tdx:', dialog._last_result.use_tdx)
-        assert dialog.table.model().rowCount() == 0
+        assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['_display_pending']
+        assert not dialog._last_result.evaluation.matches
         # 半包断开不能破坏监听器；后续连接提供新的完整快照。
         with socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
             sock.sendall(b'DATA' + struct.pack('!I', 1024) + b'partial')
@@ -2075,17 +3389,17 @@ def test_isolated_loopback_reconnect_next_day_and_strategy(dialog, app, monkeypa
         quote.source_ts = state['now'].timestamp()
         state['quotes'] = [quote]
         dialog.tdx_quotes_enabled.click()
-        drain_until(lambda: not dialog._busy and dialog.table.model().index(0, 8).data() == 'TDX')
+        drain_until(lambda: not dialog._busy and dialog.table.model().index(0, 8).data() == 'TDX+IPC')
         assert dialog.table.model().index(0, 3).data() == '10.95'
         state['quotes'] = []
         dialog.tdx_quotes_enabled.click()
         drain_until(lambda: not dialog._busy and dialog.table.model().index(0, 8).data() == 'IPC')
         assert requests == [['600000']]
 
-        # 次日盘前清空；仅增量不可继承上一日基线，直到新全量到达。
+        # 次日保留旧行并标记等待；仅增量不可继承上一日基线，直到新全量到达。
         state.update(now=datetime(2026, 11, 24, 8, 55), active=False)
         dialog._check_day()
-        assert dialog.table.model().rowCount() == 0
+        assert dialog.table.model().rowCount() == 1 and dialog._model.rows[0]['_display_pending']
         state.update(now=datetime(2026, 11, 24, 9, 31), active=True)
         send('UPDATE_DF_DIFF', 8, pd.DataFrame([dict(code='600000', pct=4)]), session='reconnected')
         receive('request')

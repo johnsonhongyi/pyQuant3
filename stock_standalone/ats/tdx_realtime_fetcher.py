@@ -25,6 +25,8 @@ import numpy as np
 from typing import Dict, List, Tuple, Optional, Any, Callable
 from pytdx.hq import TdxHq_API
 from pytdx.errors import TdxConnectionError
+from pytdx.base_socket_client import update_last_ack_time
+from pytdx.parser.get_security_quotes import GetSecurityQuotesCmd
 
 from logger_utils import LoggerFactory
 from JohnsonUtil import commonTips as cct
@@ -445,6 +447,30 @@ class SourceTimedQuote(dict):
         super().__init__(values)
         self.source_ts = float(source_ts or 0.0)
         self.received_ts = received_ts
+
+
+class _ClockTolerantQuotesCmd(GetSecurityQuotesCmd):
+    def _format_time(self, time_stamp):
+        try:
+            return super()._format_time(time_stamp)
+        except (ValueError, TypeError, IndexError, OverflowError):
+            # A missing clock on one security must not discard the entire batch.
+            # Keep it unknown; the watchlist must not treat receipt as tick time.
+            return ''
+
+
+@update_last_ack_time
+def _pytdx_quotes_with_safe_clock(api, targets):
+    cmd = _ClockTolerantQuotesCmd(api.client, lock=api.lock)
+    cmd.setParams(targets)
+    return cmd.call_api()
+
+
+def _request_security_quotes(api, targets):
+    get_quotes = api.get_security_quotes
+    if getattr(get_quotes, '__func__', None) is getattr(TdxHq_API, 'get_security_quotes', None):
+        return _pytdx_quotes_with_safe_clock(api, targets)
+    return get_quotes(targets)
 
 
 def _quote_source_ts(quote, fallback_ts):
@@ -2991,7 +3017,7 @@ class TDXRealtimeFetcher:
             if test_api.connect(ip, port, time_out=0.8):
                 cost = (time.time() - t0) * 1000
                 # 盘中拉取行情快照验证，非交易时段兼容证券总数握手校验 (防假活/拒绝服务节点)
-                quotes = test_api.get_security_quotes([(0, "000001"), (1, "600519")])
+                quotes = _request_security_quotes(test_api, [(0, "000001"), (1, "600519")])
                 if quotes and len(quotes) >= 1:
                     for q_item in quotes:
                         p = safe_float(q_item.get("price", 0.0))
@@ -3145,7 +3171,7 @@ class TDXRealtimeFetcher:
         """轻量探针：验证连接的主站是否能真实通信 (盘中严格校验五档盘口，杜绝假活节点；非交易时段/夜间清算兼容证券总数)"""
         try:
             # 盘中同时验证深市 000001 与 沪市 600519，任一核心标的返回有效盘口即判定主站通信正常
-            q = api.get_security_quotes([(0, "000001"), (1, "600519")])
+            q = _request_security_quotes(api, [(0, "000001"), (1, "600519")])
             if q and len(q) >= 1:
                 for q_item in q:
                     p = safe_float(q_item.get("price", 0.0))
@@ -3728,9 +3754,16 @@ class TDXRealtimeFetcher:
         key = (tuple(codes), bool(force), bool(refresh), bool(market_codes))
         def fetch():
             with measure('network.tdx_quotes', codes=len(codes)):
-                return self._get_security_quotes_safe(codes, force, refresh=refresh, market_codes=market_codes)
+                quotes = self._get_security_quotes_safe(codes, force, refresh=refresh, market_codes=market_codes)
+                # SingleFlight copies containers; keep subclass timestamps as
+                # separate values so the copy cannot silently discard them.
+                return [(dict(quote), getattr(quote, 'source_ts', 0.0),
+                         getattr(quote, 'received_ts', None), isinstance(quote, SourceTimedQuote))
+                        for quote in quotes]
         try:
-            return self._quote_flight.run(key, fetch)
+            quotes = self._quote_flight.run(key, fetch)
+            return [SourceTimedQuote(values, source_ts, received_ts) if timed else values
+                    for values, source_ts, received_ts, timed in quotes]
         except (RuntimeError, TimeoutError) as exc:
             logger.warning('TDX quote request deferred: %s', exc)
             return []
@@ -3762,6 +3795,9 @@ class TDXRealtimeFetcher:
                     code = f'{row.get("market", "")}{raw_code}'
                     if code not in targets:
                         continue
+                elif (raw_code not in targets or (row.get('market') is not None
+                      and row.get('market') != get_market_code(raw_code))):
+                    continue
                 values = normalize_quote_unit(dict(row))
                 if market_codes:
                     values['code'] = code
@@ -3771,8 +3807,6 @@ class TDXRealtimeFetcher:
         deadline = time.monotonic() + 30.0
         now_t = time.time()
         is_allowed, stage_desc, stage_meta = is_tdx_trading_allowed()
-        if refresh and stage_meta.get("is_server_init", False):
-            return []
         is_trading = is_allowed
         cooldown_sec = 60.0 if is_trading else 180.0
         session_start = 0.0
@@ -3841,7 +3875,7 @@ class TDXRealtimeFetcher:
                 codes_str = ",".join(c for _, c in req_params)
                 t_start = time.time()
                 try:
-                    quotes = self.api.get_security_quotes(req_params)
+                    quotes = _request_security_quotes(self.api, req_params)
                     quote_received_ts = time.time()
                     cost_ms = (time.time() - t_start) * 1000.0
                     host_info = f"{self.current_host[0]}" if self.current_host else "TDX"
@@ -3880,7 +3914,7 @@ class TDXRealtimeFetcher:
                         if missing_in_chunk and time.monotonic() < deadline:
                             retry_batch = missing_in_chunk[:12]
                             try:
-                                retry_quotes = self.api.get_security_quotes(retry_batch) or []
+                                retry_quotes = _request_security_quotes(self.api, retry_batch) or []
                                 retry_received_ts = time.time()
                                 retry_quotes = timed_quotes(retry_quotes, retry_received_ts,
                                                             {request_keys[target] for target in retry_batch})
@@ -3943,7 +3977,7 @@ class TDXRealtimeFetcher:
                                 self.add_log(f"⚠️ [TDX故障自愈] 主站 [{host_info}] 探针无响应，确认节点假死，立即自动故障转移！", level="WARN")
                                 if self.auto_failover():
                                     try:
-                                        retry_quotes = self.api.get_security_quotes(req_params)
+                                        retry_quotes = _request_security_quotes(self.api, req_params)
                                         if retry_quotes:
                                             retry_received_ts = time.time()
                                             retry_quotes = timed_quotes(retry_quotes, retry_received_ts, targets)
@@ -3982,7 +4016,7 @@ class TDXRealtimeFetcher:
                                 if not cur_b:
                                     continue
                                 try:
-                                    cur_q = self.api.get_security_quotes(cur_b)
+                                    cur_q = _request_security_quotes(self.api, cur_b)
                                     if cur_q and len(cur_q) > 0:
                                         batch_received_ts = time.time()
                                         cur_q = timed_quotes(cur_q, batch_received_ts,
