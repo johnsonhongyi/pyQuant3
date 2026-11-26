@@ -49,14 +49,32 @@ def reap_multiprocessing_children(deadline):
 
     children = multiprocessing.active_children()
     descendants = []
+    seen_desc_pids = set()
     if psutil is not None:
         for child in children:
             try:
                 if child.is_alive():
                     p = psutil.Process(child.pid)
-                    descendants.extend(p.children(recursive=True))
+                    for d in p.children(recursive=True):
+                        if d.pid not in seen_desc_pids:
+                            seen_desc_pids.add(d.pid)
+                            descendants.append(d)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
+        # 兜底清扫 Nuitka/spawn 下可能已脱离 active_children 跟踪的 --multiprocessing-fork 后代
+        try:
+            child_pids = {c.pid for c in children}
+            for d in psutil.Process(os.getpid()).children(recursive=True):
+                if d.pid in seen_desc_pids or d.pid in child_pids:
+                    continue
+                try:
+                    if any(arg == "--multiprocessing-fork" for arg in (d.cmdline() or [])):
+                        seen_desc_pids.add(d.pid)
+                        descendants.append(d)
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
 
         # 1. 先递归终止所有孙子孤儿后代进程 (例如 Nuitka Onefile bootstrap 派生的 worker payload)
         for desc in descendants:

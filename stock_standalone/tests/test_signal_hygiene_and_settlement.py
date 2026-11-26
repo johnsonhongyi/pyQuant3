@@ -357,3 +357,105 @@ def test_hygiene_vacuum_graceful_skip_when_db_locked(tmp_path, monkeypatch):
     res = dhs.run_hygiene_and_settlement(str(tmp_path), apply=True, vacuum=True, skip_iterations=True)
     assert res["trading_signals_db_vacuum"]["skipped"] is True
     assert res["trading_signals_db_vacuum"]["reason"] == "database_locked_by_running_process"
+
+
+def test_hygiene_prunes_signal_strategy_and_trading_history_and_truncates_db(tmp_path):
+    from datetime import timedelta
+    from tools.db_hygiene_and_settlement import run_hygiene_and_settlement
+
+    ts_db = tmp_path / "trading_signals.db"
+    ss_db = tmp_path / "signal_strategy.db"
+    StrategySelfEvolution(ts_db)
+    TradingLogger(str(ts_db))
+
+    old_day = (datetime.now() - timedelta(days=120)).strftime("%Y-%m-%d")
+    very_old_day = (datetime.now() - timedelta(days=240)).strftime("%Y-%m-%d")
+    recent_day = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
+
+    with sqlite3.connect(ts_db) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        # 插入大量旧历史填充体积（复用 TradingLogger 已建好的真实表结构）
+        pad = "X" * 1024
+        conn.executemany(
+            "INSERT INTO signal_history (date, code, name, price, action, reason, indicators, resample) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [(old_day, f"60{i:04d}", "测试", 10.0, "BUY", "old", pad, "d") for i in range(600)],
+        )
+        conn.execute(
+            "INSERT INTO signal_history (date, code, name, price, action, reason, indicators, resample) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (recent_day, "600001", "近期", 12.0, "BUY", "recent", "ok", "d"),
+        )
+        conn.executemany(
+            "INSERT INTO selection_history (date, code, name, score, resample) VALUES (?, ?, ?, ?, ?)",
+            [(old_day, f"00{i:04d}", "旧选股", 70.0, "d") for i in range(200)] + [(recent_day, "000001", "新选股", 85.0, "d")],
+        )
+        conn.executemany(
+            "INSERT INTO live_signal_history (timestamp, code, name, price, action, reason) VALUES (?, ?, ?, ?, ?, ?)",
+            [(f"{very_old_day} 10:00:00", "600001", "极旧", 9.0, "ALERT", pad) for _ in range(50)],
+        )
+        # 永久保留表：即使日期很旧也绝不能删除
+        conn.execute("INSERT INTO trade_records (buy_date, code, buy_price) VALUES (?, ?, ?)", (very_old_day, "600519", 1400.0))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    with sqlite3.connect(ss_db) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS signal_message (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, code TEXT, name TEXT,
+                signal_type TEXT, source TEXT, reason TEXT, created_date TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mock_trade_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT, code TEXT, action TEXT, price REAL
+            )
+            """
+        )
+        conn.execute("CREATE TABLE IF NOT EXISTS follow_record (id INTEGER PRIMARY KEY, code TEXT)")
+        conn.execute("INSERT INTO follow_record (id, code) VALUES (1, '600519')")
+        pad = "Y" * 1024
+        conn.executemany(
+            "INSERT INTO signal_message (timestamp, code, name, signal_type, source, reason, created_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [(f"{old_day} 10:00:00", "600001", "旧消息", "ALERT", "test", pad, old_day) for _ in range(600)],
+        )
+        conn.execute(
+            "INSERT INTO signal_message (timestamp, code, name, signal_type, source, reason, created_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (f"{recent_day} 10:00:00", "600001", "新消息", "open_is_low", "test", "keep", recent_day),
+        )
+        conn.executemany(
+            "INSERT INTO mock_trade_log (date, code, action, price) VALUES (?, ?, ?, ?)",
+            [(old_day, "600001", "BUY", 10.0) for _ in range(100)] + [(recent_day, "600001", "BUY", 11.0)],
+        )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    dry = run_hygiene_and_settlement(str(tmp_path), apply=False, keep_days=60, skip_iterations=True)
+    assert dry["signal_history_prune"]["older_rows"] == 600
+    assert dry["selection_history_prune"]["older_rows"] == 200
+    assert dry["live_signal_history_hard_prune"]["older_rows"] == 50
+    assert dry["signal_message_prune"]["older_rows"] == 600
+    assert dry["mock_trade_log_prune"]["older_rows"] == 100
+
+    res = run_hygiene_and_settlement(str(tmp_path), apply=True, vacuum=True, keep_days=60, skip_iterations=True)
+    assert res["signal_history_prune"]["deleted_rows"] == 600
+    assert res["selection_history_prune"]["deleted_rows"] == 200
+    assert res["live_signal_history"]["deleted_rows"] + res["live_signal_history_hard_prune"]["deleted_rows"] == 50
+    assert res["signal_message_prune"]["deleted_rows"] == 600
+    assert res["mock_trade_log_prune"]["deleted_rows"] == 100
+    assert res["trading_signals_db_vacuum"]["after_mb"] <= res["trading_signals_db_vacuum"]["before_mb"]
+    assert res["signal_strategy_db_vacuum"]["after_mb"] <= res["signal_strategy_db_vacuum"]["before_mb"]
+    assert "unreclaimed_tail_mb" not in res["trading_signals_db_vacuum"]
+    assert "unreclaimed_tail_mb" not in res["signal_strategy_db_vacuum"]
+
+    # 验证核心表数据 100% 完整保留，近期记录完好
+    with sqlite3.connect(ts_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM trade_records").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM signal_history").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM selection_history").fetchone()[0] == 1
+    with sqlite3.connect(ss_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM follow_record").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM signal_message").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM mock_trade_log").fetchone()[0] == 1

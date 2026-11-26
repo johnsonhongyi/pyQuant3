@@ -18,7 +18,7 @@ import shutil
 import sqlite3
 import sys
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -116,6 +116,110 @@ def _fix_signal_message_timestamps(ss_db: Path, dry_run: bool) -> Dict[str, Any]
         return {"present": True, "dirty_short_timestamps": 0, "fixed": 0}
 
 
+def _prune_table_by_date(
+    db_path: Path,
+    table: str,
+    date_col: str,
+    cutoff_day: str,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    """按日期列清理超期历史流水表（表或列不存在时安全跳过）。"""
+    if not db_path.is_file():
+        return {"present": False}
+    mode = f"file:{db_path}?mode=ro" if dry_run else str(db_path)
+    try:
+        with sqlite3.connect(mode, uri=dry_run, timeout=5.0) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).fetchone()
+            if not exists:
+                return {"present": False}
+            cols = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()}
+            if date_col not in cols:
+                return {"present": True, "skipped": True, "reason": f"missing_col:{date_col}"}
+
+            total = int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+            old_cnt = int(
+                conn.execute(
+                    f'SELECT COUNT(*) FROM "{table}" WHERE length(trim(COALESCE("{date_col}", \'\'))) >= 10 '
+                    f'AND substr(trim("{date_col}"), 1, 10) < ?',
+                    (cutoff_day,),
+                ).fetchone()[0]
+            )
+            deleted = 0
+            if not dry_run and old_cnt > 0:
+                conn.execute(
+                    f'DELETE FROM "{table}" WHERE length(trim(COALESCE("{date_col}", \'\'))) >= 10 '
+                    f'AND substr(trim("{date_col}"), 1, 10) < ?',
+                    (cutoff_day,),
+                )
+                conn.commit()
+                deleted = old_cnt
+            return {
+                "present": True,
+                "cutoff_day": cutoff_day,
+                "before_rows": total,
+                "older_rows": old_cnt,
+                "deleted_rows": deleted,
+                "after_rows": total - deleted,
+            }
+    except sqlite3.OperationalError as exc:
+        return {"present": True, "skipped": True, "reason": str(exc)}
+
+
+def _vacuum_and_truncate_sqlite(db_path: Path) -> Dict[str, Any]:
+    """先切 DELETE 模式执行 VACUUM 以真正截断 Windows 主文件尾部死空间，再恢复原日志模式。"""
+    if not db_path.is_file():
+        return {"present": False}
+    size_before = db_path.stat().st_size
+    try:
+        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+            orig_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
+            if orig_mode == "wal":
+                try:
+                    conn.execute("PRAGMA journal_mode=DELETE")
+                except sqlite3.OperationalError:
+                    pass
+            conn.execute("VACUUM")
+            if orig_mode == "wal":
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.OperationalError:
+                    pass
+    except sqlite3.OperationalError as exc:
+        return {
+            "skipped": True,
+            "reason": "database_locked_by_running_process",
+            "detail": str(exc),
+            "hint": "检测到主程序或衍生子进程仍在运行占用WAL，已完成事务内清理；彻底退出全部关联进程后重跑 --vacuum 可释放尾部空间",
+        }
+
+    size_after = db_path.stat().st_size
+    after_mb = round(size_after / 1048576.0, 2)
+    res: Dict[str, Any] = {
+        "before_mb": round(size_before / 1048576.0, 2),
+        "after_mb": after_mb,
+    }
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0) as conn:
+            pc = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
+            ps = int(conn.execute("PRAGMA page_size").fetchone()[0] or 4096)
+            logical_mb = round((pc * ps) / 1048576.0, 2)
+            res["logical_mb"] = logical_mb
+            if after_mb - logical_mb > 5.0:
+                res["unreclaimed_tail_mb"] = round(after_mb - logical_mb, 2)
+                res["hint"] = "文件尾部仍有未截断死空间，说明仍有其他进程（如 TK/ATS 及其子进程）持有文件句柄，退出后重跑即可截断"
+    except Exception:
+        pass
+    return res
+
+
 def run_hygiene_and_settlement(
     root_dir: str,
     *,
@@ -200,7 +304,6 @@ def run_hygiene_and_settlement(
         # 2. live_signal_history 清理
         if not apply:
             with sqlite3.connect(f"file:{ts_db}?mode=ro", uri=True, timeout=5.0) as conn:
-                from datetime import timedelta
                 cutoff_day = (datetime.now() - timedelta(days=max(1, int(keep_days)))).strftime("%Y-%m-%d")
                 tot = int(conn.execute("SELECT COUNT(*) FROM live_signal_history").fetchone()[0])
                 old_tot = int(conn.execute(
@@ -219,30 +322,35 @@ def run_hygiene_and_settlement(
                 keep_full_days=keep_days, dry_run=False
             )
 
-        if apply and vacuum:
-            size_before = ts_db.stat().st_size
-            try:
-                with sqlite3.connect(str(ts_db), timeout=5.0) as conn:
-                    try:
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    except sqlite3.OperationalError:
-                        pass
-                    conn.execute("VACUUM")
-                size_after = ts_db.stat().st_size
-                report["trading_signals_db_vacuum"] = {
-                    "before_mb": round(size_before / 1e6, 2),
-                    "after_mb": round(size_after / 1e6, 2),
-                }
-            except sqlite3.OperationalError as exc:
-                report["trading_signals_db_vacuum"] = {
-                    "skipped": True,
-                    "reason": "database_locked_by_running_process",
-                    "detail": str(exc),
-                    "hint": "检测到主程序正在运行占用WAL，已完成事务内清理结算；关闭主程序后重跑 --vacuum 可回收物理磁盘空间",
-                }
+        # 2b. 彻底瘦身超期流水表（永久保留 trade_records / signal_performance_journal / live_blacklist / voice_alerts）
+        cutoff_keep = (datetime.now() - timedelta(days=max(1, int(keep_days)))).strftime("%Y-%m-%d")
+        cutoff_live_hard = (datetime.now() - timedelta(days=max(180, int(keep_days) * 3))).strftime("%Y-%m-%d")
+        report["live_signal_history_hard_prune"] = _prune_table_by_date(
+            ts_db, "live_signal_history", "timestamp", cutoff_live_hard, dry_run=not apply
+        )
+        report["signal_history_prune"] = _prune_table_by_date(
+            ts_db, "signal_history", "date", cutoff_keep, dry_run=not apply
+        )
+        report["selection_history_prune"] = _prune_table_by_date(
+            ts_db, "selection_history", "date", cutoff_keep, dry_run=not apply
+        )
 
-    # 3. signal_message 脏时间戳修复
+        if apply and vacuum:
+            report["trading_signals_db_vacuum"] = _vacuum_and_truncate_sqlite(ts_db)
+
+    # 3. signal_message 脏时间戳修复 + signal_strategy.db 超期历史清理与压缩
+    # （永久保留 follow_record / hot_stock_watchlist / follow_queue / signal_counts）
     report["signal_message"] = _fix_signal_message_timestamps(ss_db, dry_run=not apply)
+    if ss_db.is_file():
+        cutoff_keep_ss = (datetime.now() - timedelta(days=max(1, int(keep_days)))).strftime("%Y-%m-%d")
+        report["signal_message_prune"] = _prune_table_by_date(
+            ss_db, "signal_message", "timestamp", cutoff_keep_ss, dry_run=not apply
+        )
+        report["mock_trade_log_prune"] = _prune_table_by_date(
+            ss_db, "mock_trade_log", "date", cutoff_keep_ss, dry_run=not apply
+        )
+        if apply and vacuum:
+            report["signal_strategy_db_vacuum"] = _vacuum_and_truncate_sqlite(ss_db)
 
     # 4. fusion_iterations 次日结算与僵尸 running 清理
     if not skip_iterations and iter_root.is_dir():

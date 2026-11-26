@@ -57,10 +57,17 @@ class LinkageService:
 
     def run(self):
         logger.info(f"🚀 Linkage Service process started (PID: {os.getpid()})")
-        
+        parent = multiprocessing.parent_process()
+
         while self._running:
             try:
-                # 0. 更新共享的活跃时间戳，表明本子进程没有挂起
+                # 0a. 父进程已死亡/崩溃退场时立即自杀，绝不沦为跨目录 --multiprocessing-fork 孤儿残留
+                if parent is not None and not parent.is_alive():
+                    logger.info("🛑 Parent process exited; LinkageService auto-terminating.")
+                    self._running = False
+                    break
+
+                # 0b. 更新共享的活跃时间戳，表明本子进程没有挂起
                 if self.last_active_val is not None:
                     try:
                         self.last_active_val.value = time.time()
@@ -141,6 +148,17 @@ def _start_linkage_worker(q, last_active_val):
     except KeyboardInterrupt:
         # 子进程静默退出
         pass
+    finally:
+        try:
+            LoggerFactory.stopLogger()
+        except Exception:
+            pass
+        try:
+            from sys_utils import is_packaged_env
+            if is_packaged_env():
+                os._exit(0)
+        except Exception:
+            pass
 
 class LinkageManagerProxy:
     """管理后台进程的生命周期与通讯接口"""

@@ -7,6 +7,14 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-26 22:35 【根治ATS多进程孤儿残留Bug + 补齐两库陈年流水清理与WAL物理截断】(`stock_standalone/linkage_service.py`, `stock_standalone/ats/ui/sbc_launcher.py`, `stock_standalone/ats/shutdown.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_ats_orphan_process_fix.py`, `stock_standalone/tests/test_signal_hygiene_and_settlement.py`)
+- [x] **【根因破案并三层封死 `ATS_Terminal_Nuitka.exe --multiprocessing-fork` 后台僵尸残留（PID 32604）】**：
+  - 现场 `sbc_holdings_20261126.log` 与 `psutil` 证实现象：`run_sbc.py` 在 `strategy-cache` 阶段发生 `Windows fatal exception: stack overflow` 崩溃后，其派生的 `LinkageService`（`--multiprocessing-fork`，打开 `sbc_holdings_20261126.log` 句柄）无父进程存活监测死等；同时 `sbc_launcher._sbc_bootloader_children()` 以 `child.exe() == proc.args[0]` 精确比对路径，在 Nuitka Onefile（外层 `D:\...` vs 内层 `G:\Temp\ATS_Nuitka\...`）跨目录模式下漏杀全部后代进程。
+  - **三层防线**：`linkage_service.py` 轮询检测 `multiprocessing.parent_process().is_alive()` 死亡即自杀并于打包环境 `os._exit(0)`；`sbc_launcher.py` 按 exe 基名 + `--multiprocessing-fork` 匹配全量衍生子孙并 `kill()+wait()`；`ats/shutdown.py` 兜底清扫漏网 `--multiprocessing-fork` 后代。
+- [x] **【补齐 `signal_strategy.db` + `trading_signals.db` 历史流水瘦身与真正物理截断】**：
+  - `db_hygiene_and_settlement.py` 保留全部交易/绩效/自选核心表，新增 `signal_message`（可清 ~38.9 万）、`mock_trade_log`、`signal_history`、`selection_history` 及超 180 天 `live_signal_history` 清理；`_vacuum_and_truncate_sqlite()` 通过 `wal_checkpoint(TRUNCATE) → DELETE → VACUUM → WAL` 释放尾部 180MB 未截断死空间并检出残余句柄锁定。
+- [x] **【28 项非 Qt 单测全部 PASS + 生产只读预估验收通过】**。
+
 ## 2026-11-26 21:25 【Node 3：买后 T+1 退出诊断与持仓 P0 报警闭环接通】(`stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/instock_MonitorTK.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`)
 - [x] **【纯旁路只读持仓退出诊断巡检与 P0 弹窗/语音唤醒（绝不自动下单）】**：
   - `UnifiedSignalLedger` 模块新增 `_resolve_days_held()` 与 `inspect_positions_for_exit_alerts()`：严格保守拦截 T+0（当日仓/`sellable_volume<=0`/缺失日期），放行 T+1 及以上持仓进入 `evaluate_post_entry_exit_advice()`（`09:30~09:44` 防盲割保护、`-3.5%` 硬止损、早盘高开破 VWAP 止盈、低开弱势止损、`+5%` 保本、`+10%` 追踪止盈、`T+2 14:30` 时间止损）；

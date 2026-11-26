@@ -631,11 +631,12 @@ class SBCProcessManager:
                         pipe.close()
             except Exception:
                 pass
-            # 确保所有衍生子进程（包括 LinkageProcess）均已被彻底回收，杜绝后台孤儿句柄持有 _MEI 目录
+            # 确保所有衍生子进程（包括 LinkageProcess）均已被彻底回收，杜绝后台孤儿句柄持有 _MEI/Nuitka 目录
             for child in children:
                 try:
                     if child.is_running():
                         child.kill()
+                        child.wait(timeout=0.5)
                 except Exception:
                     pass
             alive = proc.poll() is None or any(child.is_running() for child in children)
@@ -779,19 +780,28 @@ class SBCProcessManager:
 
     @staticmethod
     def _sbc_bootloader_children(proc):
-        """识别归属于该 SBC 进程的所有衍生子进程（包含 onefile 工作子进程与 --multiprocessing-fork 子进程，坚决杜绝孤儿进程与 _MEI 锁）。"""
+        """识别归属于该 SBC 进程的所有衍生子进程（含 Nuitka Onefile 跨临时目录 payload 及 --multiprocessing-fork 子孙进程）。"""
         if sys.platform != 'win32' or not is_packaged_env():
             return []
         try:
             import psutil
             expected_exe = os.path.normcase(os.path.abspath(proc.args[0]))
+            expected_name = os.path.basename(expected_exe)
             matches = []
             for child in psutil.Process(proc.pid).children(recursive=True):
                 try:
-                    if os.path.normcase(child.exe()) == expected_exe:
-                        matches.append(child)
+                    child_exe = os.path.normcase(child.exe())
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
+                    child_exe = ""
+                try:
+                    cmdline = child.cmdline() or []
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    cmdline = []
+                if (
+                    (child_exe and (child_exe == expected_exe or os.path.basename(child_exe) == expected_name))
+                    or any(arg == "--multiprocessing-fork" for arg in cmdline)
+                ):
+                    matches.append(child)
             return matches
         except Exception:
             return []
