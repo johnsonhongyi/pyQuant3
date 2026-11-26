@@ -359,7 +359,10 @@ class UnifiedLedgerTabWidget(QWidget):
 
         table_style = (
             "QTableWidget { background-color: #0d121f; color: #e8eef7; gridline-color: #2a2d42; border: 1px solid #2a2d42; }"
+            "QHeaderView { background-color: #1a1e2b; border: none; }"
             "QHeaderView::section { background-color: #1a1e2b; color: #cfd8dc; border: 1px solid #2a2d42; padding: 4px; }"
+            "QTableCornerButton::section { background-color: #1a1e2b; border: 1px solid #2a2d42; }"
+            "QAbstractScrollArea::corner { background-color: #121725; border: none; }"
             "QScrollBar:horizontal { height: 10px; background: #121725; margin: 0px; }"
             "QScrollBar::handle:horizontal { background: rgba(110, 150, 210, 140); min-width: 36px; border-radius: 4px; }"
             "QScrollBar::handle:horizontal:hover { background: rgba(140, 190, 255, 200); }"
