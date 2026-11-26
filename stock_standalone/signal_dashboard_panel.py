@@ -2271,6 +2271,16 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             self._reapply_table_stretch_mode(tab_name, table)
             self.tabs.addTab(table, tab_name)
 
+        # [UnifiedLedger V2] 末尾只读挂载「一票一主卡 + 红黑榜」（不放入 self.tables 避免干扰既有 QTableWidget 遍历）
+        self.unified_ledger_tab = None
+        try:
+            from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget
+            self.unified_ledger_tab = UnifiedLedgerTabWidget(self)
+            self.unified_ledger_tab.code_clicked.connect(self.code_clicked.emit)
+            self.tabs.addTab(self.unified_ledger_tab, "🎯 统一主卡/红黑榜")
+        except Exception as _ul_tab_e:
+            logger.debug(f"[SignalDashboardPanel] UnifiedLedgerTabWidget mount skipped: {_ul_tab_e}")
+
         # Apply the tab style once after adding pages; doing it first repeatedly
         # repolishes the growing widget tree on each addTab during startup.
         self.tabs.setStyleSheet("QTabWidget::pane { border: 1px solid #333; background: #0d121f; } QTabBar::tab { background: #1a1c2c; color: #888; padding: 4px 12px; font-size: 9pt; border: 1px solid #333; } QTabBar::tab:selected { background: #2a2d42; color: #fff; border-bottom-color: #00ff88; font-weight: bold; }")
@@ -5630,6 +5640,10 @@ class SignalDashboardPanel(QWidget, WindowMixin):
 
     def _on_tab_changed(self, index):
         """[MANUAL] 手动切换 Tab 时，应用搜索并回到顶部，同时检查是否需要补做延迟排序"""
+        widget = self.tabs.widget(index)
+        if widget is not None and widget is getattr(self, "unified_ledger_tab", None):
+            widget.refresh_async(ingest=True)
+            return
         self._apply_filter() # 先根据搜索框内容过滤
         table = self.tabs.widget(index)
         if isinstance(table, QTableWidget):

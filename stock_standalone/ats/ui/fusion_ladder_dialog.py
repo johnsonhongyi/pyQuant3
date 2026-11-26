@@ -2462,6 +2462,17 @@ class FusionLadderDialog(QWidget, WindowMixin):
             self.tbl_paper_follow.setItemDelegateForColumn(column, ColorPreservingItemDelegate(self.tbl_paper_follow))
         self.tabs.addTab(paper_page, "交易中心 PAPER 全程")
 
+        # [UnifiedLedger V2] 末尾挂载只读「一票一主卡 + 实证红黑榜」Tab，不改变 0..8 既有索引
+        self.unified_ledger_tab = None
+        self._unified_ledger_tab_index = -1
+        try:
+            from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget
+            self.unified_ledger_tab = UnifiedLedgerTabWidget(self)
+            self.unified_ledger_tab.code_clicked.connect(self._link_main_stock)
+            self._unified_ledger_tab_index = self.tabs.addTab(self.unified_ledger_tab, "🎯 统一台账与红黑榜")
+        except Exception as _ul_tab_exc:
+            logger.debug("[FusionLadder] UnifiedLedgerTabWidget mount skipped: %s", _ul_tab_exc)
+
         # ---- 选项卡右上角搜索栏 (代码/名称模糊查询 + 右键黏贴) ----
         search_box = QWidget(self.tabs)
         search_box.setStyleSheet("background: transparent;")
@@ -6157,6 +6168,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 "信号面板由回放统计生成。实盘阶段可先看[实时梯度]与[赛马跟踪]；"
                 "收盘后点 [▶ 跑回放] 即可得到完整统计。"
             )
+        elif index == getattr(self, "_unified_ledger_tab_index", -1):
+            ul_tab = getattr(self, "unified_ledger_tab", None)
+            if ul_tab is not None:
+                ul_tab.refresh_async(ingest=True)
         self._apply_search_filter()
 
     # ------------------------------------------------------------------

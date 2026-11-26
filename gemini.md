@@ -7,6 +7,16 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-26 21:20 【Node 2：统一主卡（一票一卡）与实证红黑榜共享面板 + Spool 节流归并 + 生产台账初始化】(`stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
+- [x] **【统一台账只读聚合 DTO 与节流 Spool 归并】**：
+  - `UnifiedSignalLedger` 新增 `ingest_spools_throttled()`（15s 节流 + 仅清理超 7 天历史旧 Spool，绝不删当日活跃文件）、`query_primary_stock_cards()`（`P0_PROTECT > P1_ACTION > P2_WATCH` 按股聚合为一票一主卡 + 去重 `confluence_badges`）与 `query_route_scorecard()`（按建议分级与 T+1 收益排序）。
+- [x] **【TK + ATS 双端无侵入共享只读面板】**：
+  - 新建 `ats/ui/unified_ledger_tab.py`（`UnifiedLedgerTabWidget`，后台 daemon 线程查询并通过 `pyqtSignal` 渲染、单击联动个股、支持 `全部级别 / 仅 P0+P1 / 仅 P1` 过滤与显式 Spool 归并）；
+  - 末尾安全挂载至 TK `SignalDashboardPanel`（不污染 `self.tables`）与 ATS `FusionLadderDialog`（不改动既有 Tab 0..8 索引），并同步纳入 5 份 Nuitka/PyInstaller 打包脚本。
+- [x] **【生产台账初始化与全绿验收】**：
+  - 只读运行 `db_hygiene_and_settlement.py --root D:\JohnsonProgram\instockMonitorTK --dry-run --skip-iterations --scorecard` 成功落库 `logs/signal_tracking/unified_ledger.db`（14 条 14 日实证红黑榜），未改动 `paper_account_state.json`；
+  - 22 项非 Qt 测试 + 1 项 Qt 独立进程测试（23 项）100% PASS。
+
 ## 2026-11-26 21:12 【Node 1：盘前 80 股核心潜伏池 × 09:25 竞价狙击 + 14:30 尾盘潜伏高胜率共振漏斗】(`stock_standalone/ats/resonance_funnel.py`, `stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/stock_live_strategy.py`, `stock_standalone/tests/test_resonance_funnel.py`, `stock_standalone/nuitka_build_console_onlyClang.bat`, `stock_standalone/nuitka_build_console.bat`, `stock_standalone/instock_MonitorTK.spec`, `stock_standalone/instock_MonitorTK-ondir.spec`)
 - [x] **【新建多源盘前 80 股潜伏池与双黄金窗口漏斗 `ats/resonance_funnel.py`】**：
   - 融合 `HotPool` 强势席位（`CORE_LEADER`/`TREND_WATCH`/`BOTTOM_WATCH`）、`InStock(9988)` 7 大策略表（同步缓存 + 离线/超时静默降级）及 `StockSelector` 选股，剔除 ST、5 日过热及低流动性标的并按共振分截断 Top 80；

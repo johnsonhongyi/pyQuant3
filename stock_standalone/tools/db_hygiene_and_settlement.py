@@ -309,12 +309,14 @@ def run_hygiene_and_settlement(
     # 6. paper_account_state.json 只读体检
     report["paper_account_audit"] = _audit_paper_account_readonly(root)
 
-    # 7. 统一台账 V2 信号红黑榜记分卡刷新
-    if with_scorecard and ss_db.is_file():
-        from ats.unified_signal_ledger import UnifiedSignalLedger
+    # 7. 统一台账 V2 信号红黑榜记分卡刷新 & Spool 归并
+    if with_scorecard:
+        from ats.unified_signal_ledger import UnifiedSignalLedger, _is_pytest as _ul_is_pytest
         ledger_db = root / "logs" / "signal_tracking" / "unified_ledger.db"
-        ledger = UnifiedSignalLedger(db_path=ledger_db) if apply else UnifiedSignalLedger()
-        report["route_scorecard"] = ledger.refresh_route_scorecard_from_signal_db(ss_db, root)
+        ledger = UnifiedSignalLedger() if (_ul_is_pytest() and not apply) else UnifiedSignalLedger(db_path=ledger_db)
+        report["spool_ingest"] = ledger.ingest_spools()
+        if ss_db.is_file():
+            report["route_scorecard"] = ledger.refresh_route_scorecard_from_signal_db(ss_db, root)
     return report
 
 

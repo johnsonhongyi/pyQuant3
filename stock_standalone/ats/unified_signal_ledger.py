@@ -234,6 +234,7 @@ class UnifiedSignalLedger:
             self.db_path = Path(db_path)
             self.spool_dir = Path(spool_dir) if spool_dir else (self.db_path.parent / "spool")
         self._lock = threading.Lock()
+        self._last_ingest_ts: float = 0.0
         self._init_schema()
 
     def _connect(self, timeout: float = 0.05) -> sqlite3.Connection:
@@ -411,6 +412,205 @@ class UnifiedSignalLedger:
             conn.commit()
             inserted = conn.total_changes - before
         return {"files": len(files), "inserted": inserted, "duplicates": max(0, len(rows) - inserted)}
+
+    def ingest_spools_throttled(
+        self,
+        min_interval_sec: float = 15.0,
+        max_files: int = 30,
+        prune_older_days: int = 7,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, int]:
+        """带节流保护的 Spool 归并，并清理超过保留天数的历史旧 Spool 文件（绝不删当日活跃文件）。"""
+        now_v = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            if (now_v - self._last_ingest_ts) < max(0.0, float(min_interval_sec)):
+                return {"skipped": 1, "files": 0, "inserted": 0, "duplicates": 0, "pruned": 0}
+            self._last_ingest_ts = now_v
+
+        res = self.ingest_spools(max_files=max_files)
+        pruned = 0
+        try:
+            keep_days = max(1, int(prune_older_days))
+            cutoff_day = time.strftime("%Y-%m-%d", time.localtime(now_v - keep_days * 86400))
+            today_str = time.strftime("%Y-%m-%d", time.localtime(now_v))
+            if self.spool_dir.is_dir():
+                for fp in self.spool_dir.glob("spool_*.jsonl"):
+                    stem = fp.stem
+                    day_part = stem.rsplit("_", 1)[-1]
+                    if (
+                        len(day_part) == 10
+                        and day_part[4] == "-"
+                        and day_part[7] == "-"
+                        and day_part < cutoff_day
+                        and day_part != today_str
+                    ):
+                        try:
+                            fp.unlink()
+                            pruned += 1
+                        except OSError:
+                            pass
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] prune old spools skipped: %s", exc)
+        res["skipped"] = 0
+        res["pruned"] = pruned
+        return res
+
+    def query_primary_stock_cards(
+        self,
+        trade_date: Optional[str] = None,
+        limit: int = 100,
+        tier_filter: Optional[str] = None,
+        auto_ingest: bool = False,
+    ) -> Dict[str, Any]:
+        """只读聚合当日事件为「一票一主卡 + 共振标签」，按分级与共振数排序。"""
+        if auto_ingest:
+            self.ingest_spools_throttled()
+
+        day = str(trade_date or "").strip()
+        try:
+            if not self.db_path.is_file():
+                return {"trade_date": day or time.strftime("%Y-%m-%d"), "total_events": 0, "total_stocks": 0, "cards": []}
+            with sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0) as conn:
+                if not day:
+                    row = conn.execute("SELECT MAX(trade_date) FROM events").fetchone()
+                    day = str((row[0] if row and row[0] else "") or time.strftime("%Y-%m-%d"))
+                ev_rows = conn.execute(
+                    """
+                    SELECT event_id, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json
+                    FROM events
+                    WHERE trade_date = ?
+                    ORDER BY ts ASC
+                    """,
+                    (day,),
+                ).fetchall()
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] query_primary_stock_cards skipped: %s", exc)
+            return {"trade_date": day or time.strftime("%Y-%m-%d"), "total_events": 0, "total_stocks": 0, "cards": []}
+
+        tier_rank_map = {"P0_PROTECT": 3, "P1_ACTION": 2, "P2_WATCH": 1}
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for _eid, ts_v, src, raw_code, raw_name, route_id, sig_kind, tier, price_v, detail_raw in ev_rows:
+            code = str(raw_code or "").strip().zfill(6)
+            if not code:
+                continue
+            tier_s = str(tier or "P2_WATCH").strip()
+            trank = tier_rank_map.get(tier_s, 1)
+            ts_f = float(ts_v or 0.0)
+            detail: Dict[str, Any] = {}
+            if detail_raw:
+                try:
+                    parsed = json.loads(detail_raw)
+                    if isinstance(parsed, dict):
+                        detail = parsed
+                except Exception:
+                    detail = {}
+
+            badge = str(sig_kind or route_id or "").strip()
+            src_s = str(src or "").strip()
+            summary = str(
+                detail.get("reason")
+                or detail.get("tier_reason")
+                or detail.get("action")
+                or route_id
+                or badge
+            ).strip()
+
+            ent = grouped.get(code)
+            if ent is None:
+                grouped[code] = {
+                    "code": code,
+                    "name": str(raw_name or code),
+                    "priority_tier": tier_s,
+                    "tier_rank": trank,
+                    "primary_signal": badge or str(route_id or ""),
+                    "route_id": str(route_id or ""),
+                    "last_ts": ts_f,
+                    "price": float(price_v or 0.0),
+                    "confluence_badges": [badge] if badge else [],
+                    "sources": [src_s] if src_s else [],
+                    "event_count": 1,
+                    "summary": summary,
+                }
+            else:
+                ent["event_count"] += 1
+                if raw_name and ent["name"] == code:
+                    ent["name"] = str(raw_name)
+                if badge and badge not in ent["confluence_badges"] and len(ent["confluence_badges"]) < 8:
+                    ent["confluence_badges"].append(badge)
+                if src_s and src_s not in ent["sources"]:
+                    ent["sources"].append(src_s)
+                if float(price_v or 0.0) > 0.0 and ts_f >= ent["last_ts"]:
+                    ent["price"] = float(price_v or 0.0)
+                if (trank, ts_f) >= (ent["tier_rank"], ent["last_ts"]):
+                    ent["priority_tier"] = tier_s
+                    ent["tier_rank"] = trank
+                    ent["primary_signal"] = badge or str(route_id or ent["primary_signal"])
+                    ent["route_id"] = str(route_id or ent["route_id"])
+                    ent["last_ts"] = ts_f
+                    if summary:
+                        ent["summary"] = summary
+
+        cards = list(grouped.values())
+        tf = str(tier_filter or "").strip().upper()
+        if tf == "P0_P1":
+            cards = [c for c in cards if c["priority_tier"] in ("P0_PROTECT", "P1_ACTION")]
+        elif tf == "P1_ONLY":
+            cards = [c for c in cards if c["priority_tier"] == "P1_ACTION"]
+
+        cards.sort(key=lambda c: (-c["tier_rank"], -len(c["confluence_badges"]), -c["last_ts"], c["code"]))
+        if limit > 0:
+            cards = cards[: int(limit)]
+
+        for c in cards:
+            c["time_str"] = time.strftime("%H:%M:%S", time.localtime(c["last_ts"])) if c["last_ts"] > 0 else "--:--:--"
+
+        return {
+            "trade_date": day,
+            "total_events": len(ev_rows),
+            "total_stocks": len(grouped),
+            "cards": cards,
+        }
+
+    def query_route_scorecard(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """只读返回实证红黑榜记分卡，按建议分级(P0>P1>P2)与 T+1 平均收益降序排列。"""
+        try:
+            if not self.db_path.is_file():
+                return []
+            with sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT route_id, window_days, sample_count, win_rate, avg_t1_high_pct,
+                           avg_t1_close_pct, avg_t3_close_pct, profit_factor, recommended_tier, updated_at
+                    FROM route_scorecard
+                    """
+                ).fetchall()
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] query_route_scorecard skipped: %s", exc)
+            return []
+
+        tier_rank_map = {"P0_PROTECT": 3, "P1_ACTION": 2, "P2_WATCH": 1}
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            out.append({
+                "route_id": str(r[0] or ""),
+                "window_days": int(r[1] or 0),
+                "sample_count": int(r[2] or 0),
+                "win_rate": float(r[3] or 0.0),
+                "avg_t1_high_pct": float(r[4] or 0.0),
+                "avg_t1_close_pct": float(r[5] or 0.0),
+                "avg_t3_close_pct": float(r[6]) if r[6] is not None else None,
+                "profit_factor": float(r[7] or 0.0),
+                "recommended_tier": str(r[8] or "P2_WATCH"),
+                "updated_at": str(r[9] or ""),
+            })
+        out.sort(
+            key=lambda x: (
+                -tier_rank_map.get(x["recommended_tier"], 0),
+                -(x["avg_t1_close_pct"] or 0.0),
+                -(x["win_rate"] or 0.0),
+            )
+        )
+        return out[: int(limit)] if limit > 0 else out
 
     def refresh_route_scorecard_from_signal_db(
         self,

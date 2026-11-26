@@ -150,3 +150,126 @@ def test_unified_ledger_atomic_claim_spool_and_ingest(tmp_path):
     assert res1["duplicates"] == 1
     res2 = ledger_ats.ingest_spools()
     assert res2["inserted"] == 0
+
+
+def test_unified_ledger_primary_stock_cards_scorecard_and_throttled_ingest(tmp_path):
+    db_file = tmp_path / "unified_ledger.db"
+    spool_dir = tmp_path / "spool"
+    ledger = UnifiedSignalLedger(db_path=db_file, spool_dir=spool_dir)
+    t0 = 1795658400.0
+
+    # 制造多只股票多源事件（同股聚合为一票一主卡，保留共振标签与最高优先级）
+    events = [
+        {
+            "event_id": "tk:600001:open_is_low:1",
+            "trade_date": "2026-11-26",
+            "ts": t0,
+            "source": "live_strategy",
+            "code": "600001",
+            "name": "龙头甲",
+            "route_id": "live_strategy:open_is_low",
+            "signal_kind": "open_is_low",
+            "priority_tier": "P1_ACTION",
+            "price": 12.10,
+            "detail": {"reason": "开盘即最低买点"},
+        },
+        {
+            "event_id": "ats:600001:top_signal:2",
+            "trade_date": "2026-11-26",
+            "ts": t0 + 60.0,
+            "source": "ats_hot_pool",
+            "code": "600001",
+            "name": "龙头甲",
+            "route_id": "ats:top_signal",
+            "signal_kind": "top_signal",
+            "priority_tier": "P0_PROTECT",
+            "price": 12.60,
+            "detail": {"reason": "顶部风险保护"},
+        },
+        {
+            "event_id": "tk:000002:gap_up:1",
+            "trade_date": "2026-11-26",
+            "ts": t0 + 10.0,
+            "source": "live_strategy",
+            "code": "000002",
+            "name": "杂毛乙",
+            "route_id": "live_strategy:gap_up",
+            "signal_kind": "gap_up",
+            "priority_tier": "P2_WATCH",
+            "price": 8.40,
+            "detail": {"tier_reason": "empirical_blacklist"},
+        },
+        {
+            "event_id": "tk:300003:AUCTION_SNIPER:1",
+            "trade_date": "2026-11-26",
+            "ts": t0 + 20.0,
+            "source": "live_strategy",
+            "code": "300003",
+            "name": "狙击丙",
+            "route_id": "funnel:auction_sniper",
+            "signal_kind": "AUCTION_SNIPER",
+            "priority_tier": "P1_ACTION",
+            "price": 21.50,
+            "detail": {"reason": "09:25竞价狙击"},
+        },
+    ]
+    for ev in events:
+        assert ledger.append_spool_event("tk", ev) is True
+
+    # 创建一份 15 天前的旧 spool，验证只清理超期旧文件并保留当日 spool
+    old_spool = spool_dir / "spool_tk_2026-11-01.jsonl"
+    old_spool.write_text("", encoding="utf-8")
+    today_str = time.strftime("%Y-%m-%d", time.localtime(t0))
+    cur_spool = spool_dir / f"spool_tk_{today_str}.jsonl"
+    assert cur_spool.exists()
+
+    ing1 = ledger.ingest_spools_throttled(min_interval_sec=30.0, prune_older_days=7, now_ts=t0)
+    assert ing1["skipped"] == 0
+    assert ing1["inserted"] == 4
+    assert ing1["pruned"] == 1
+    assert not old_spool.exists()
+    assert cur_spool.exists()
+
+    # 节流期内再次归并应跳过
+    ing2 = ledger.ingest_spools_throttled(min_interval_sec=30.0, now_ts=t0 + 5.0)
+    assert ing2["skipped"] == 1
+
+    # 未传 trade_date 时自动取最新日期 2026-11-26
+    dto_all = ledger.query_primary_stock_cards()
+    assert dto_all["trade_date"] == "2026-11-26"
+    assert dto_all["total_events"] == 4
+    assert dto_all["total_stocks"] == 3
+    cards = dto_all["cards"]
+    assert [c["code"] for c in cards] == ["600001", "300003", "000002"]
+    assert cards[0]["priority_tier"] == "P0_PROTECT"
+    assert cards[0]["event_count"] == 2
+    assert set(cards[0]["confluence_badges"]) == {"open_is_low", "top_signal"}
+    assert "顶部风险保护" in cards[0]["summary"]
+
+    dto_p1 = ledger.query_primary_stock_cards(tier_filter="P1_ONLY")
+    assert [c["code"] for c in dto_p1["cards"]] == ["300003"]
+
+    # 写入 scorecard 并验证排序输出
+    import sqlite3
+    with sqlite3.connect(str(db_file)) as conn:
+        conn.executemany(
+            """
+            INSERT INTO route_scorecard
+            (route_id, window_days, sample_count, win_rate, avg_t1_high_pct, avg_t1_close_pct,
+             avg_t3_close_pct, profit_factor, recommended_tier, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("live_strategy:gap_up", 14, 28, 0.357, 1.1, -2.48, -2.83, 0.55, "P2_WATCH", "2026-11-26T15:10:00"),
+                ("live_strategy:open_is_low", 14, 26, 0.615, 4.2, 1.60, 2.76, 1.38, "P1_ACTION", "2026-11-26T15:10:00"),
+                ("live_strategy:top_signal", 14, 15, 0.300, 0.5, -1.20, -2.82, 0.40, "P0_PROTECT", "2026-11-26T15:10:00"),
+            ],
+        )
+        conn.commit()
+
+    sc = ledger.query_route_scorecard()
+    assert [r["route_id"] for r in sc] == [
+        "live_strategy:top_signal",
+        "live_strategy:open_is_low",
+        "live_strategy:gap_up",
+    ]
