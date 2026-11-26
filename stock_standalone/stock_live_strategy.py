@@ -6173,6 +6173,55 @@ class StockLiveStrategy:
                     except Exception as e:
                         logger.debug("Could not track throttled alert for %s: %s", code, e)
 
+            # --- B2. 统一台账 V2：红黑榜分级 + FusionShadow 否决前移 + 原子防重播 + Spool 留痕 ---
+            _tier = "P1_ACTION"
+            _tier_reason = ""
+            try:
+                from ats.unified_signal_ledger import classify_signal_tier, get_unified_ledger
+                _fusion_veto = ""
+                _fs = getattr(self, "_fusion_shadow", None)
+                if _fs is not None:
+                    _lv = getattr(_fs, "last_veto_by_code", {}).get(str(code).zfill(6))
+                    if _lv and (time.time() - float(_lv[0] or 0.0)) <= 120.0:
+                        _fusion_veto = str(_lv[1] or "")
+                _is_holding = bool(
+                    self.trading_logger
+                    and hasattr(self.trading_logger, "_open_positions_cache")
+                    and (str(code), str(resample)) in self.trading_logger._open_positions_cache
+                )
+                _tier, _tier_reason = classify_signal_tier(
+                    sig_type, action=action, message=message,
+                    fusion_veto_reason=_fusion_veto, is_holding=_is_holding,
+                )
+                if present and _tier == "P2_WATCH" and (
+                    _tier_reason.startswith("fusion_veto:") or _tier_reason == "empirical_blacklist"
+                ) and not is_priority:
+                    present = False
+                    logger.debug("🔇 [UnifiedLedger] 降噪静音 %s (%s): %s", code, sig_type, _tier_reason)
+
+                import sys as _sys
+                _in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in _sys.modules)
+                _ledger = get_unified_ledger()
+                if not _in_pytest:
+                    _ledger.append_spool_event("tk", {
+                        "event_id": f"tk:{code}:{sig_type}:{int(time.time())}",
+                        "ts": time.time(),
+                        "source": "live_strategy",
+                        "code": code,
+                        "name": name,
+                        "route_id": f"live_strategy:{sig_type}",
+                        "signal_kind": sig_type,
+                        "priority_tier": _tier,
+                        "price": float(price or 0.0),
+                        "detail": {"action": action, "tier_reason": _tier_reason, "present": present},
+                    })
+                    if present:
+                        _ttl = 180.0 if _tier == "P0_PROTECT" else 600.0
+                        if not _ledger.claim_alert(code, f"tk:{sig_type}", channel="voice", owner="TK", priority_tier=_tier, ttl_sec=_ttl):
+                            present = False
+            except Exception as _ul_e:
+                logger.debug("UnifiedLedger bypass skipped: %s", _ul_e)
+
             # --- C. UI 回调 (执行外部注册函数) ---
             if self.alert_callback and not should_skip_ui and present:
                 try:

@@ -224,6 +224,27 @@ def _legacy_read_guard(local):
             close(handle)
 
 
+def _prune_migration_backups(local: Path, keep: int = 3) -> int:
+    """仅保留最新 keep 份 migration-backup 副本，防止每日磁盘无限堆积。"""
+    pattern = local.name + ".migration-backup-*.sqlite3"
+    try:
+        candidates = sorted(
+            local.parent.glob(pattern),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+    except OSError:
+        return 0
+    removed = 0
+    for stale in candidates[max(0, int(keep)):]:
+        try:
+            stale.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def runtime_database(local_path):
     from sys_utils import is_packaged_env
     environment = 'packaged' if is_packaged_env() else 'development'
@@ -259,6 +280,7 @@ def runtime_database(local_path):
                             finally:
                                 if backup_temporary.exists():
                                     backup_temporary.unlink()
+                            _prune_migration_backups(local, keep=3)
                             logger.info('Legacy linkage recovery backup saved: %s', backup)
                             # Migrate only bounded live context, retaining reliable
                             # operations/outbox. Do not copy the 100MB snapshot history.

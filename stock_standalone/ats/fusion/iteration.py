@@ -184,7 +184,8 @@ def _completed_auto_close(output_root, day):
 
 
 def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
-                   history_root=None, progress=None, replay=None, *, should_cancel=None, auto_close_day=""):
+                   history_root=None, progress=None, replay=None, *, should_cancel=None, auto_close_day="",
+                   settle_prior=True):
     """逐日运行并写入独立目录；结果仅供观察和人工决策。"""
     root = history_root or _app_root()
     rp = replay or DayReplay(config=ReplayConfig(top_n=top_n, step=step, track=True, max_records=100000,
@@ -335,7 +336,162 @@ def run_iterations(days=None, top_n=600, step=1, focus=(), output_root=None,
     finally:
         if hasattr(rp, "_day_cache"):
             rp._day_cache.clear()
-    return {"run_dir": run_dir, "manifest": manifest, "last_result": result}
+
+    out_payload = {"run_dir": run_dir, "manifest": manifest, "last_result": result}
+    if settle_prior and not (should_cancel and should_cancel()):
+        try:
+            settlement = settle_pending_iterations(
+                output_root=out,
+                replay=rp,
+                should_cancel=should_cancel,
+            )
+            if settlement.get("settled_days") or settlement.get("marked_aborted"):
+                out_payload["prior_settlement"] = settlement
+        except Exception:
+            pass
+    return out_payload
+
+
+def settle_pending_iterations(
+    output_root=None,
+    replay=None,
+    *,
+    max_days=20,
+    should_cancel=None,
+    mark_stale_running_hours=24.0,
+):
+    """回填历史已完成迭代中 next_day 为空的次日结算结果，并标记过期僵尸 running 目录。"""
+    from ats.fusion.replay import ReplayResult
+
+    out = Path(output_root or _iteration_output_root())
+    if not out.is_dir():
+        return {"settled_days": [], "marked_aborted": [], "skipped": 0, "errors": []}
+
+    available = replay.days() if (replay is not None and getattr(replay, "cache", None)) else []
+    avail_index = {d: i for i, d in enumerate(available)}
+
+    settled_days = []
+    marked_aborted = []
+    skipped = 0
+    errors = []
+    now_ts = time.time()
+    stale_sec = max(0.0, float(mark_stale_running_hours)) * 3600.0
+
+    _PRESERVE_SUMMARY_KEYS = (
+        "production_compare",
+        "previous_observations",
+        "prior_day_advice",
+        "approximations",
+        "records_truncated",
+        "paper_review",
+    )
+
+    for run_dir in sorted(out.iterdir(), reverse=True):
+        if should_cancel and should_cancel():
+            break
+        if not run_dir.is_dir():
+            continue
+        manifest_path = run_dir / "manifest.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            with manifest_path.open("r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as exc:
+            errors.append(f"{run_dir.name}: manifest读取失败 ({exc})")
+            continue
+
+        status = manifest.get("status")
+        if status == "running":
+            gz_files = list(run_dir.glob("*.json.gz"))
+            age_sec = max(0.0, now_ts - manifest_path.stat().st_mtime)
+            if not gz_files and stale_sec >= 0 and age_sec >= stale_sec:
+                manifest["status"] = "aborted"
+                manifest["aborted_reason"] = "stale_unfinished_run"
+                manifest["aborted_at"] = datetime.now().isoformat(timespec="seconds")
+                try:
+                    _atomic_json(str(manifest_path), manifest)
+                    marked_aborted.append(run_dir.name)
+                except Exception as exc:
+                    errors.append(f"{run_dir.name}: 标记aborted失败 ({exc})")
+            continue
+
+        if status != "complete" or not available:
+            continue
+
+        completed = manifest.get("completed") or []
+        manifest_dirty = False
+        for item in completed:
+            if should_cancel and should_cancel():
+                break
+            if len(settled_days) >= int(max_days):
+                break
+            day = item.get("day") or (item.get("summary") or {}).get("day")
+            if not day:
+                continue
+            old_summary = item.get("summary") or {}
+            if old_summary.get("next_day"):
+                skipped += 1
+                continue
+            if day not in avail_index:
+                skipped += 1
+                continue
+            next_day = _next_cached_session(available, avail_index[day])
+            if not next_day:
+                skipped += 1
+                continue
+            file_name = item.get("file") or f"{day}.json.gz"
+            art_path = run_dir / file_name
+            if not art_path.is_file():
+                errors.append(f"{run_dir.name}/{file_name}: 缺失产物文件")
+                continue
+
+            try:
+                with gzip.open(art_path, "rt", encoding="utf-8") as f:
+                    artifact = json.load(f)
+                res_dict = artifact.get("result") or {}
+                res_obj = ReplayResult(
+                    day=res_dict.get("day") or day,
+                    records=res_dict.get("records") or [],
+                    meta=res_dict.get("meta") or {},
+                )
+                focus_codes = tuple((old_summary.get("focus") or {}).keys())
+                new_summary = summarize_result(replay, res_obj, next_day, focus_codes)
+                for keep_k in _PRESERVE_SUMMARY_KEYS:
+                    if keep_k in old_summary:
+                        new_summary[keep_k] = old_summary[keep_k]
+                new_summary["settled_at"] = datetime.now().isoformat(timespec="seconds")
+
+                res_meta = res_dict.setdefault("meta", {})
+                res_meta["focus_selection"] = new_summary.get("focus_selection", {})
+                artifact["summary"] = new_summary
+                _atomic_json(str(art_path), artifact, compressed=True)
+
+                item["summary"] = new_summary
+                manifest_dirty = True
+                settled_days.append({
+                    "run_id": run_dir.name,
+                    "day": day,
+                    "next_day": next_day,
+                    "outcome_samples": new_summary.get("outcome_samples", 0),
+                    "false_positive_count": new_summary.get("false_positive_count", 0),
+                    "miss_rate": new_summary.get("miss_rate"),
+                })
+            except Exception as exc:
+                errors.append(f"{run_dir.name}/{file_name}: 结算失败 ({exc})")
+
+        if manifest_dirty:
+            try:
+                _atomic_json(str(manifest_path), manifest)
+            except Exception as exc:
+                errors.append(f"{run_dir.name}: manifest写回失败 ({exc})")
+
+    return {
+        "settled_days": settled_days,
+        "marked_aborted": marked_aborted,
+        "skipped": skipped,
+        "errors": errors,
+    }
 
 
 def render_iteration(output):

@@ -252,6 +252,11 @@ class SignalMessageQueue:
 
     def push(self, msg: SignalMessage) -> None:
         """推送新信号 (严格去重: 同股票+同策略只保留一条)"""
+        ts_raw = str(msg.timestamp or "").strip()
+        if len(ts_raw) <= 8 and ":" in ts_raw:
+            msg.timestamp = f"{datetime.now().strftime('%Y-%m-%d')} {ts_raw}"[:19]
+        elif not ts_raw:
+            msg.timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         # push 的主职责是维护 signal_message。只有上游显式携带有效
         # 价格时才兼容记录 live history；缺省 extra.price 不再伪造 0 价。
         explicit_price = msg.extra.get('price')

@@ -489,41 +489,50 @@ class TradingLogger:
             # --- [Deduplication] ---
             now_ts = time.time()
             cache_key = (code, action)
-            
-            # 清理过期的 cache (简单起见，每次随机清理或按阈值清理，这里每次检查当前key即可，另加定期清理)
-            # 简单清理：如果有 1000 个缓存，清除超过 600s 的 (因为最大窗口变为了 600s)
-            if len(self._signal_cache) > 1000:
-                self._signal_cache = {k: v for k, v in self._signal_cache.items() if now_ts - v[0] < 600}
-            
-            last_ts, last_price = self._signal_cache.get(cache_key, (0, 0.0))
-            
-            dt = now_ts - last_ts
-            # 计算价格变动幅度
-            price_change_pct = abs(price - last_price) / last_price if last_price > 0 else 1.0
-            
-            # 策略 A: 极速冷却 (60秒内，无论价格怎么变都屏蔽，防止高频刷屏)
-            if dt < 60:
-                return
 
-            # 策略 B: 滞涨冷却 (10分钟内，如果价格变动小于 0.5%，则视为无价值重复信号)
-            # 只有当价格出现显著波动 (>=0.5%) 或时间超过 10分钟，才记录下一次
-            if dt < 600 and price_change_pct < 0.005: 
+            if len(self._signal_cache) > 1000:
+                self._signal_cache = {k: v for k, v in self._signal_cache.items() if now_ts - v[0] < 900}
+
+            cached = self._signal_cache.get(cache_key)
+            last_ts = cached[0] if cached else 0
+            last_price = cached[1] if cached else 0.0
+            last_reason_sig = cached[2] if (cached and len(cached) > 2) else ""
+
+            dt = now_ts - last_ts
+            price_change_pct = abs(price - last_price) / last_price if last_price > 0 else 1.0
+            action_upper = str(action or "").upper()
+            is_high_value = any(
+                k in action_upper or k in str(action or "")
+                for k in ("BUY", "SELL", "ADD", "EXIT", "BREAKOUT", "买入", "卖出", "止损", "止盈", "突破")
+            )
+
+            # 高优交易/突破信号保持 60s / (600s & 0.5%) 灵敏度；
+            # 常规 ALERT/MOMENTUM 高频信号收紧为 180s 硬冷却 + 900s 内价差 < 1.2% 去重
+            min_cooldown = 60 if is_high_value else 180
+            flat_window = 600 if is_high_value else 900
+            min_price_delta = 0.005 if is_high_value else 0.012
+            if dt < min_cooldown:
+                return
+            if dt < flat_window and price_change_pct < min_price_delta:
+                return
+            reason_sig = str(reason or "")[:40]
+            if not is_high_value and dt < 1800 and reason_sig == last_reason_sig and price_change_pct < 0.018:
                 return
 
             now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            
+
             # 处理指标快照
             indicators_json = "{}"
             if indicators:
                 indicators_json = json.dumps(indicators, ensure_ascii=False, cls=NumpyEncoder)
-            
+
             self.db_manager.execute_update("""
                 INSERT INTO live_signal_history (timestamp, code, name, price, action, reason, indicators, resample)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (now_str, code, name, price, action, reason, indicators_json, resample))
-            
-            # 更新缓存: (时间, 价格)
-            self._signal_cache[cache_key] = (now_ts, price)
+
+            # 更新缓存: (时间, 价格, 理由签名)
+            self._signal_cache[cache_key] = (now_ts, price, reason_sig)
             # logger.debug(f"LiveSignal: Recorded {code} {action} at {price}")
         except Exception as e:
             logger.error(f"Error in log_live_signal: {e}")
@@ -566,6 +575,99 @@ class TradingLogger:
         except Exception as e:
             logger.error(f"Error get_live_signal_history_df: {e}")
             return pd.DataFrame()
+
+    def cleanup_live_signal_history(self, keep_full_days: int = 60, dry_run: bool = False) -> dict[str, Any]:
+        """压缩超过 keep_full_days 天的 live_signal_history：每日同股同动作仅保留首尾 2 条，消除历史刷屏冗余。"""
+        from datetime import timedelta
+        cutoff_day = (datetime.now() - timedelta(days=max(1, int(keep_full_days)))).strftime('%Y-%m-%d')
+        try:
+            conn = self.db_manager.get_connection()
+            cur = conn.cursor()
+            total_before = int(cur.execute("SELECT COUNT(*) FROM live_signal_history").fetchone()[0])
+            old_total = int(cur.execute(
+                "SELECT COUNT(*) FROM live_signal_history WHERE substr(timestamp, 1, 10) < ?",
+                (cutoff_day,),
+            ).fetchone()[0])
+            if old_total == 0:
+                cur.close()
+                return {
+                    "cutoff_day": cutoff_day,
+                    "before_rows": total_before,
+                    "old_rows": 0,
+                    "deleted_rows": 0,
+                    "after_rows": total_before,
+                    "dry_run": dry_run,
+                }
+            candidates_to_delete = int(cur.execute(
+                """
+                WITH grouped AS (
+                    SELECT substr(timestamp, 1, 10) AS d, code, action,
+                           MIN(id) AS first_id, MAX(id) AS last_id
+                    FROM live_signal_history
+                    WHERE substr(timestamp, 1, 10) < ?
+                    GROUP BY d, code, action
+                )
+                SELECT COUNT(*) FROM live_signal_history l
+                WHERE substr(l.timestamp, 1, 10) < ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM grouped g
+                      WHERE g.d = substr(l.timestamp, 1, 10)
+                        AND g.code = l.code
+                        AND g.action = l.action
+                        AND (l.id = g.first_id OR l.id = g.last_id)
+                  )
+                """,
+                (cutoff_day, cutoff_day),
+            ).fetchone()[0])
+            if not dry_run and candidates_to_delete > 0:
+                cur.execute(
+                    """
+                    CREATE TEMP TABLE IF NOT EXISTS _lsh_keep_old_ids (id INTEGER PRIMARY KEY)
+                    """
+                )
+                cur.execute("DELETE FROM _lsh_keep_old_ids")
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO _lsh_keep_old_ids(id)
+                    SELECT MIN(id) FROM live_signal_history WHERE substr(timestamp, 1, 10) < ?
+                    GROUP BY substr(timestamp, 1, 10), code, action
+                    """,
+                    (cutoff_day,),
+                )
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO _lsh_keep_old_ids(id)
+                    SELECT MAX(id) FROM live_signal_history WHERE substr(timestamp, 1, 10) < ?
+                    GROUP BY substr(timestamp, 1, 10), code, action
+                    """,
+                    (cutoff_day,),
+                )
+                cur.execute(
+                    """
+                    DELETE FROM live_signal_history
+                    WHERE substr(timestamp, 1, 10) < ?
+                      AND id NOT IN (SELECT id FROM _lsh_keep_old_ids)
+                    """,
+                    (cutoff_day,),
+                )
+                deleted = int(cur.rowcount or 0)
+                cur.execute("DROP TABLE IF EXISTS _lsh_keep_old_ids")
+                conn.commit()
+            else:
+                deleted = candidates_to_delete
+            after_rows = int(cur.execute("SELECT COUNT(*) FROM live_signal_history").fetchone()[0]) if not dry_run else (total_before - deleted)
+            cur.close()
+            return {
+                "cutoff_day": cutoff_day,
+                "before_rows": total_before,
+                "old_rows": old_total,
+                "deleted_rows": deleted,
+                "after_rows": after_rows,
+                "dry_run": dry_run,
+            }
+        except Exception as e:
+            logger.error(f"cleanup_live_signal_history error: {e}")
+            return {"cutoff_day": cutoff_day, "error": str(e), "deleted_rows": 0}
 
     def record_trade(self, code: str, name: str, action: str, price: float, amount: float, fee_rate: float = 0.0003, reason: str = "", resample: str = 'd') -> None:
         """

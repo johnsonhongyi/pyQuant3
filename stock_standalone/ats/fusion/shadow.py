@@ -251,6 +251,7 @@ class FusionShadow:
                 pass
         self._rar_samples: List[float] = []
         self._latest_rar_by_code: Dict[str, float] = {}
+        self.last_veto_by_code: Dict[str, Tuple[float, str]] = {}
         self._cuts: Optional[tuple] = None
         self._last_cut_n = 0
 
@@ -834,6 +835,9 @@ class FusionShadow:
                     del self._rar_samples[:1000]
                 if code:
                     self._latest_rar_by_code[code] = float(fusion.rar)
+                    if len(self.last_veto_by_code) > 6000:
+                        self.last_veto_by_code.clear()
+                    self.last_veto_by_code[code] = (now, str(fusion.veto_reason or ""))
                 self.bus.update(event, regime, decision=fusion, cuts=active_cuts, tier_floor=_floor)
                 if now - self._last_rebalance >= 60.0:
                     try:

@@ -1,0 +1,570 @@
+# -*- coding: utf-8 -*-
+"""
+ats/unified_signal_ledger.py — 异动统一台账 V2（精简 3 表 + 独占 Spool + <1ms 原子去重 + T+1 退出引擎）
+
+核心工程设计：
+1. 3 张核心 SQLite 表 (WAL 模式 + 50ms busy_timeout):
+   - events: 唯一事实时间线 (TK / ATS / HotPool / InStock / 交易回执)
+   - alert_claims: 跨进程 <1ms 原子防重播租约表 (TK 与 ATS 双开每种渠道最多报一次)
+   - route_scorecard: 基于真实历史 T+1/T+3 结算的信号源红黑榜记分卡
+2. 进程独占追加 Spool (spool_{owner}_{trade_date}.jsonl):
+   - 写事件不争抢 SQLite 写锁，绝不阻塞 UI 与实时行情计算
+3. 实证红黑榜分级 (classify_signal_tier) 与 T+1 买后退出诊断 (evaluate_post_entry_exit_advice):
+   - P0_PROTECT: 持仓止盈止损 / 顶部风险 / 逃顶风控（锁超时直接放行，绝不漏报）
+   - P1_ACTION:  实证正期望红榜 (strong_auction_open / open_is_low / low_open_breakout / BREAKOUT_STAR / MINED_MA5_BREAKOUT_BUY 等)
+   - P2_WATCH:   实证黑榜 (gap_up / pullback_upper / DEMOTED_TO_TREND) 与被 FusionShadow 硬否决的诱多/退潮杂毛（静默留痕不发声）
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from logger_utils import LoggerFactory
+
+logger = LoggerFactory.getLogger("UnifiedSignalLedger")
+
+# ---------------------------------------------------------------------------
+# 1. 实证红黑榜分类与 Fusion 否决前移规则
+# ---------------------------------------------------------------------------
+P0_PROTECT_KINDS = frozenset({
+    "SELL", "EXIT", "STOP_LOSS", "TAKE_PROFIT", "TIME_STOP",
+    "top_signal", "bull_trap_exit", "RISK", "MARKET_ALERT",
+    "卖出", "止损", "止盈", "清仓", "回撤止损", "VWAP_ESCAPE_SELL", "MA5_BREAKDOWN_STOP",
+})
+
+P1_REDLIST_KINDS = frozenset({
+    "strong_auction_open",
+    "open_is_low",
+    "low_open_breakout",
+    "BREAKOUT_STAR",
+    "MINED_MA5_BREAKOUT_BUY",
+    "MINED_MA5_SUPER_TREND",
+    "OPEN_LOW_VWAP_CONFIRMED",
+    "PROMOTED_TO_CORE_LEADER",
+    "FIRST_OBSERVED_TREND",
+    "FIRST_OBSERVED_BOTTOM",
+    "BUY",
+    "ADD",
+    "买入",
+    "加仓",
+})
+
+P2_BLACKLIST_KINDS = frozenset({
+    "gap_up",
+    "pullback_upper",
+    "DEMOTED_TO_TREND",
+})
+
+FUSION_HARD_VETO_KEYWORDS = (
+    "均线空头排列下行",
+    "水下诱多",
+    "退潮期非龙头",
+    "低开破位杀跌",
+    "严重水下",
+    "禁止接飞刀",
+    "禁止赌博",
+)
+
+
+def classify_signal_tier(
+    signal_kind: str,
+    action: str = "",
+    message: str = "",
+    fusion_veto_reason: str = "",
+    is_holding: bool = False,
+) -> Tuple[str, str]:
+    """将各类信号实时划分为 P0_PROTECT / P1_ACTION / P2_WATCH 三个行动级别。"""
+    sk = str(signal_kind or "").strip()
+    act = str(action or "").strip()
+    act_u = act.upper()
+    msg = str(message or "")
+    veto = str(fusion_veto_reason or "").strip()
+
+    # 1. 保护/风控/逃顶/持仓卖出：最高优先级 P0
+    if (
+        sk in P0_PROTECT_KINDS
+        or act_u in ("SELL", "EXIT", "STOP_LOSS", "TAKE_PROFIT")
+        or any(k in act for k in ("卖", "止损", "止盈", "清仓"))
+        or any(k in msg for k in ("顶部风险", "破位止损", "回撤止损", "逃荒", "强砍"))
+    ):
+        return "P0_PROTECT", "protect_or_exit"
+
+    # 2. 非持仓多头信号命中 FusionShadow 硬否决：强行降噪为 P2_WATCH
+    if not is_holding and veto and any(kw in veto for kw in FUSION_HARD_VETO_KEYWORDS):
+        return "P2_WATCH", f"fusion_veto:{veto[:24]}"
+
+    # 3. 实证黑榜 / 非行动转移：降为 P2_WATCH
+    if sk in P2_BLACKLIST_KINDS:
+        return "P2_WATCH", "empirical_blacklist"
+
+    # 4. 实证红榜与高确定性买入动作：放行 P1_ACTION
+    if sk in P1_REDLIST_KINDS or act_u in ("BUY", "ADD") or any(k in act for k in ("买入", "加仓")):
+        return "P1_ACTION", "empirical_redlist"
+
+    # 5. 默认普通观察 (ALERT / MOMENTUM 等无明确共振增强)
+    return "P2_WATCH", "default_watch"
+
+
+# ---------------------------------------------------------------------------
+# 2. T+1 买后退出诊断引擎 (纯函数，不直接触发交易)
+# ---------------------------------------------------------------------------
+def evaluate_post_entry_exit_advice(
+    code: str,
+    entry_price: float,
+    current_price: float,
+    open_price: float = 0.0,
+    vwap: float = 0.0,
+    max_high_since_entry: float = 0.0,
+    days_held: int = 1,
+    hhmm_int: int = 1000,
+    prev_close: float = 0.0,
+) -> Dict[str, Any]:
+    """基于 A 股 T+1 实盘约束与历史实证，输出买后持仓退出诊断建议。"""
+    entry = float(entry_price or 0.0)
+    curr = float(current_price or 0.0)
+    if entry <= 0.0 or curr <= 0.0:
+        return {
+            "code": str(code).zfill(6),
+            "action": "HOLD",
+            "priority": "P2_WATCH",
+            "reason": "invalid_price",
+            "pnl_pct": 0.0,
+            "max_pnl_pct": 0.0,
+        }
+
+    pnl_pct = round((curr / entry - 1.0) * 100.0, 2)
+    peak = max(float(max_high_since_entry or 0.0), curr, entry)
+    max_pnl_pct = round((peak / entry - 1.0) * 100.0, 2)
+    open_px = float(open_price or 0.0)
+    vwap_px = float(vwap or 0.0)
+    prev_c = float(prev_close or 0.0)
+    open_pct = ((open_px / prev_c - 1.0) * 100.0) if (prev_c > 0.0 and open_px > 0.0) else 0.0
+
+    def _res(action: str, priority: str, reason: str) -> Dict[str, Any]:
+        return {
+            "code": str(code).zfill(6),
+            "action": action,
+            "priority": priority,
+            "reason": reason,
+            "pnl_pct": pnl_pct,
+            "max_pnl_pct": max_pnl_pct,
+        }
+
+    # 当日买入 T+0 锁定，绝不生成可卖指令
+    if int(days_held) <= 0:
+        return _res("HOLD", "P2_WATCH", "t1_locked_same_day")
+
+    # 极端硬止损随时保护（即使在 09:30~09:44）
+    if pnl_pct <= -3.5:
+        return _res("STOP_LOSS", "P0_PROTECT", "hard_stop_loss")
+
+    # 09:30~09:44 开盘剧烈波动保护窗，杜绝 09:30:02 瞬间盲目割肉
+    if 925 <= int(hhmm_int) < 945:
+        return _res("HOLD", "P2_WATCH", "open_volatility_guard_0930_0945")
+
+    # 1. 高浮盈移动追踪止盈（最高浮盈 >= 10%：从最高浮盈回撤 35% 或跌破分时均线）
+    if max_pnl_pct >= 10.0:
+        if pnl_pct <= round(max_pnl_pct * 0.65, 2) or (vwap_px > 0.0 and curr < vwap_px):
+            return _res("TAKE_PROFIT", "P0_PROTECT", "trailing_tp_high_gain")
+
+    # 2. 中浮盈保本保护（曾浮盈 >= 5% 后回落至 <= +1.0%）
+    if max_pnl_pct >= 5.0 and pnl_pct <= 1.0:
+        return _res("TAKE_PROFIT", "P0_PROTECT", "breakeven_protect_tp")
+
+    # 3. 09:45~10:15 早盘分流窗口
+    if 945 <= int(hhmm_int) <= 1015:
+        if open_pct >= 3.0 and vwap_px > 0.0 and curr < vwap_px and pnl_pct >= 1.5:
+            return _res("TAKE_PROFIT", "P0_PROTECT", "high_open_break_vwap_tp")
+        if (
+            open_pct < 0.0
+            and open_px > 0.0
+            and curr < open_px
+            and (vwap_px <= 0.0 or curr < vwap_px)
+            and pnl_pct <= -2.0
+        ):
+            return _res("STOP_LOSS", "P0_PROTECT", "weak_low_open_stop")
+
+    # 4. T+2 尾盘时间止损（持有 >= 2 天至 14:30 仍未脱离成本区 < +1.5%）
+    if int(days_held) >= 2 and int(hhmm_int) >= 1430 and pnl_pct < 1.5:
+        return _res("TIME_STOP", "P0_PROTECT", "t2_stagnation_time_stop")
+
+    return _res("HOLD", "P2_WATCH", "hold_structure_intact")
+
+
+# ---------------------------------------------------------------------------
+# 3. 精简 3 表统一台账 + 原子防重播 + 独占 Spool
+# ---------------------------------------------------------------------------
+def _is_pytest() -> bool:
+    import sys
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+
+
+def _default_ledger_root() -> Path:
+    if _is_pytest():
+        return Path(tempfile.gettempdir()) / "ats_test_signal_tracking"
+    try:
+        from sys_utils import get_app_root
+        return Path(get_app_root()) / "logs" / "signal_tracking"
+    except Exception:
+        return Path.cwd() / "logs" / "signal_tracking"
+
+
+class UnifiedSignalLedger:
+    """精简 3 表异动统一台账，支持 <1ms 原子去重与零锁独占 Spool 追加。"""
+
+    def __init__(self, db_path: Optional[str | Path] = None, spool_dir: Optional[str | Path] = None):
+        if db_path is None:
+            base = _default_ledger_root()
+            self.db_path = base / "unified_ledger.db"
+            self.spool_dir = Path(spool_dir) if spool_dir else (base / "spool")
+        else:
+            self.db_path = Path(db_path)
+            self.spool_dir = Path(spool_dir) if spool_dir else (self.db_path.parent / "spool")
+        self._lock = threading.Lock()
+        self._init_schema()
+
+    def _connect(self, timeout: float = 0.05) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=timeout)
+        conn.execute("PRAGMA busy_timeout=50")
+        return conn
+
+    def _init_schema(self) -> None:
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(str(self.db_path), timeout=2.0) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.executescript("""
+                    CREATE TABLE IF NOT EXISTS events (
+                        event_id TEXT PRIMARY KEY,
+                        trade_date TEXT NOT NULL,
+                        ts REAL NOT NULL,
+                        source TEXT NOT NULL,
+                        code TEXT NOT NULL,
+                        name TEXT,
+                        route_id TEXT,
+                        signal_kind TEXT,
+                        priority_tier TEXT,
+                        price REAL,
+                        detail_json TEXT,
+                        t1_close_pnl_pct REAL,
+                        t3_close_pnl_pct REAL,
+                        settled_status TEXT DEFAULT 'PENDING'
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_ul_events_day_code ON events(trade_date, code);
+                    CREATE INDEX IF NOT EXISTS idx_ul_events_route ON events(route_id, settled_status);
+
+                    CREATE TABLE IF NOT EXISTS alert_claims (
+                        trade_date TEXT NOT NULL,
+                        code TEXT NOT NULL,
+                        group_key TEXT NOT NULL,
+                        channel TEXT NOT NULL,
+                        owner TEXT NOT NULL,
+                        priority_tier TEXT,
+                        claimed_at REAL NOT NULL,
+                        expires_at REAL NOT NULL,
+                        PRIMARY KEY (trade_date, code, group_key, channel)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS route_scorecard (
+                        route_id TEXT PRIMARY KEY,
+                        window_days INTEGER,
+                        sample_count INTEGER,
+                        win_rate REAL,
+                        avg_t1_high_pct REAL,
+                        avg_t1_close_pct REAL,
+                        avg_t3_close_pct REAL,
+                        profit_factor REAL,
+                        recommended_tier TEXT,
+                        updated_at TEXT
+                    );
+                """)
+                conn.commit()
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] init schema skipped: %s", exc)
+
+    def claim_alert(
+        self,
+        code: str,
+        group_key: str,
+        channel: str,
+        owner: str,
+        priority_tier: str = "P1_ACTION",
+        ttl_sec: float = 600.0,
+        trade_date: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> bool:
+        """<1ms 跨进程原子抢占同股同渠道通知权；P0 保护组遇锁超时兜底放行，绝不漏报风控。"""
+        now_v = float(now_ts if now_ts is not None else time.time())
+        day = trade_date or time.strftime("%Y-%m-%d", time.localtime(now_v))
+        code_norm = str(code or "").strip().zfill(6)
+        gkey = str(group_key or "default").strip()[:64]
+        chan = str(channel or "voice").strip().lower()
+        exp_ts = now_v + max(1.0, float(ttl_sec))
+
+        try:
+            with self._connect(timeout=0.05) as conn:
+                conn.execute(
+                    """
+                    DELETE FROM alert_claims
+                    WHERE trade_date = ? AND code = ? AND group_key = ? AND channel = ?
+                      AND expires_at <= ?
+                    """,
+                    (day, code_norm, gkey, chan, now_v),
+                )
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO alert_claims
+                    (trade_date, code, group_key, channel, owner, priority_tier, claimed_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (day, code_norm, gkey, chan, owner, priority_tier, now_v, exp_ts),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0) == 1
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] claim_alert fallback (%s/%s): %s", code_norm, chan, exc)
+            return priority_tier == "P0_PROTECT"
+
+    def append_spool_event(self, owner: str, event: Dict[str, Any]) -> bool:
+        """向本进程/本端独占 Spool JSONL 文件追加最小事实，零 SQLite 写锁竞争。"""
+        try:
+            self.spool_dir.mkdir(parents=True, exist_ok=True)
+            ts_val = float(event.get("ts") or time.time())
+            day = str(event.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_val)))
+            safe_owner = "".join(ch for ch in str(owner or "app").lower() if ch.isalnum() or ch in ("_", "-"))
+            path = self.spool_dir / f"spool_{safe_owner}_{day}.jsonl"
+            line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+            with self._lock:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(line)
+            return True
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] append_spool_event skipped: %s", exc)
+            return False
+
+    def ingest_spools(self, max_files: int = 30) -> Dict[str, int]:
+        """单线程将独占 Spool 归并写入 events 表（幂等 INSERT OR IGNORE）。"""
+        if not self.spool_dir.is_dir():
+            return {"files": 0, "inserted": 0, "duplicates": 0}
+        files = sorted(self.spool_dir.glob("spool_*.jsonl"))[:max_files]
+        rows: List[Tuple[Any, ...]] = []
+        for fp in files:
+            try:
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw in f:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            ev = json.loads(raw)
+                        except Exception:
+                            continue
+                        eid = str(ev.get("event_id") or "")
+                        if not eid:
+                            continue
+                        ts_v = float(ev.get("ts") or 0.0)
+                        day = str(ev.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_v or time.time())))
+                        rows.append((
+                            eid,
+                            day,
+                            ts_v,
+                            str(ev.get("source") or ""),
+                            str(ev.get("code") or "").zfill(6),
+                            str(ev.get("name") or ""),
+                            str(ev.get("route_id") or ""),
+                            str(ev.get("signal_kind") or ""),
+                            str(ev.get("priority_tier") or "P2_WATCH"),
+                            float(ev.get("price") or 0.0),
+                            json.dumps(ev.get("detail") or {}, ensure_ascii=False, separators=(",", ":")),
+                        ))
+            except OSError:
+                continue
+
+        if not rows:
+            return {"files": len(files), "inserted": 0, "duplicates": 0}
+
+        inserted = 0
+        with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
+            before = conn.total_changes
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO events
+                (event_id, trade_date, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            conn.commit()
+            inserted = conn.total_changes - before
+        return {"files": len(files), "inserted": inserted, "duplicates": max(0, len(rows) - inserted)}
+
+    def refresh_route_scorecard_from_signal_db(
+        self,
+        signal_strategy_db: str | Path,
+        minute_cache_root: str | Path,
+        *,
+        lookback_days: int = 14,
+        min_samples: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """只读扫描 signal_strategy.db 与本地分钟缓存，生成近 N 日信号源红黑榜记分卡。"""
+        ss_path = Path(signal_strategy_db)
+        if not ss_path.is_file():
+            return []
+
+        from ats.fusion.replay import DayReplay, ReplayConfig
+        rp = DayReplay(config=ReplayConfig(
+            top_n=10,
+            step=5,
+            persist_context=False,
+            market_path=os.devnull,
+            use_production_history=False,
+            history_root=str(minute_cache_root),
+        ))
+        if not rp.cache:
+            return []
+
+        day_ohlc: Dict[str, Tuple[List[str], Dict[str, Tuple[float, float]]]] = {}
+        all_days: set[str] = set()
+        for raw_code, arr in rp.cache.items():
+            if arr is None or len(arr) == 0:
+                continue
+            code = str(raw_code).zfill(6)
+            dm: Dict[str, Tuple[float, float]] = {}
+            for ts_v, hi_v, cl_v in zip(arr["time"].astype("int64"), arr["high"], arr["close"]):
+                if cl_v <= 0 or hi_v <= 0:
+                    continue
+                ds = time.strftime("%Y-%m-%d", time.localtime(int(ts_v)))
+                all_days.add(ds)
+                prev = dm.get(ds)
+                if prev is None:
+                    dm[ds] = (float(hi_v), float(cl_v))
+                else:
+                    dm[ds] = (max(prev[0], float(hi_v)), float(cl_v))
+            if dm:
+                day_ohlc[code] = (sorted(dm.keys()), dm)
+
+        sorted_days = sorted(all_days)
+        if len(sorted_days) < 2:
+            return []
+        start_day = sorted_days[max(0, len(sorted_days) - max(2, int(lookback_days)))]
+        end_day = sorted_days[-1]
+
+        with sqlite3.connect(f"file:{ss_path}?mode=ro", uri=True, timeout=5.0) as conn:
+            sig_rows = conn.execute(
+                """
+                SELECT substr(timestamp, 1, 10) AS d, code, signal_type, source
+                FROM signal_message
+                WHERE timestamp >= ? AND timestamp < ?
+                GROUP BY d, code, signal_type, source
+                """,
+                (start_day, end_day),
+            ).fetchall()
+
+        buckets: Dict[str, Dict[str, Any]] = defaultdict(
+            lambda: {"n": 0, "wins": 0, "t1_hi": [], "t1_cl": [], "t3_cl": []}
+        )
+        for d, code, stype, src in sig_rows:
+            c = str(code or "").strip().zfill(6)
+            ent = day_ohlc.get(c)
+            if not ent or d not in ent[1]:
+                continue
+            days_s, dm = ent
+            idx = days_s.index(d)
+            if idx + 1 >= len(days_s):
+                continue
+            p0 = dm[d][1]
+            if p0 <= 0:
+                continue
+            t1_h, t1_c = dm[days_s[idx + 1]]
+            r_hi = (t1_h / p0 - 1.0) * 100.0
+            r_cl = (t1_c / p0 - 1.0) * 100.0
+            r_t3 = ((dm[days_s[idx + 3]][1] / p0 - 1.0) * 100.0) if (idx + 3 < len(days_s)) else None
+
+            route_id = f"{src}:{stype}"
+            b = buckets[route_id]
+            b["n"] += 1
+            if r_cl >= 0.15 or (r_hi >= 2.0 and r_cl > -1.0):
+                b["wins"] += 1
+            b["t1_hi"].append(r_hi)
+            b["t1_cl"].append(r_cl)
+            if r_t3 is not None:
+                b["t3_cl"].append(r_t3)
+
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        cards: List[Dict[str, Any]] = []
+        db_rows: List[Tuple[Any, ...]] = []
+        for route_id, b in buckets.items():
+            n = b["n"]
+            if n < int(min_samples):
+                continue
+            wr = round(b["wins"] / n, 4)
+            avg_hi = round(sum(b["t1_hi"]) / n, 2)
+            avg_cl = round(sum(b["t1_cl"]) / n, 2)
+            avg_t3 = round(sum(b["t3_cl"]) / len(b["t3_cl"]), 2) if b["t3_cl"] else None
+            pos = [x for x in b["t1_cl"] if x > 0]
+            neg = [x for x in b["t1_cl"] if x < 0]
+            pf = round((sum(pos) / len(pos)) / abs(sum(neg) / len(neg)), 2) if (pos and neg) else 0.0
+            stype_only = route_id.split(":", 1)[-1]
+            if stype_only in P0_PROTECT_KINDS:
+                rec_tier = "P0_PROTECT"
+            elif avg_cl >= 0.0 and (avg_t3 is None or avg_t3 >= 0.5) and wr >= 0.48:
+                rec_tier = "P1_ACTION"
+            else:
+                rec_tier = "P2_WATCH"
+            card = {
+                "route_id": route_id,
+                "window_days": len(sorted_days),
+                "sample_count": n,
+                "win_rate": wr,
+                "avg_t1_high_pct": avg_hi,
+                "avg_t1_close_pct": avg_cl,
+                "avg_t3_close_pct": avg_t3,
+                "profit_factor": pf,
+                "recommended_tier": rec_tier,
+                "updated_at": now_iso,
+            }
+            cards.append(card)
+            db_rows.append((
+                route_id, len(sorted_days), n, wr, avg_hi, avg_cl, avg_t3, pf, rec_tier, now_iso
+            ))
+
+        cards.sort(key=lambda x: (x["avg_t1_close_pct"], x["win_rate"]), reverse=True)
+        if db_rows:
+            with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO route_scorecard
+                    (route_id, window_days, sample_count, win_rate, avg_t1_high_pct, avg_t1_close_pct,
+                     avg_t3_close_pct, profit_factor, recommended_tier, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    db_rows,
+                )
+                conn.commit()
+        return cards
+
+
+_SINGLETON_LOCK = threading.Lock()
+_SINGLETON: Optional[UnifiedSignalLedger] = None
+
+
+def get_unified_ledger(db_path: Optional[str | Path] = None) -> UnifiedSignalLedger:
+    """获取默认全局单例（传入自定义 db_path 时返回独立实例）。"""
+    if db_path is not None:
+        return UnifiedSignalLedger(db_path=db_path)
+    global _SINGLETON
+    if _SINGLETON is None:
+        with _SINGLETON_LOCK:
+            if _SINGLETON is None:
+                _SINGLETON = UnifiedSignalLedger()
+    return _SINGLETON

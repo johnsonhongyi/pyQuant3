@@ -860,7 +860,7 @@ def _publish_mining_and_trade_alerts(signal: StrategySignal, intent: Any, ctx: d
             return
         _published_alert_cache[cache_key] = now_ts
 
-        now_str = datetime.now().strftime("%H:%M:%S")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         reason_obj = getattr(intent, "reason", None)
         if isinstance(reason_obj, str):
             setup_raw = reason_obj
@@ -945,8 +945,20 @@ def _publish_mining_and_trade_alerts(signal: StrategySignal, intent: Any, ctx: d
 def decide(signal: StrategySignal, state: str) -> DecisionIntent:
     # ── 1. 手工干预或强制平仓与买入逻辑，直接走绿色通道无条件执行 ──
     raw_action = str(signal.features.get("action", "")).upper()
-    is_manual_sell = (raw_action in {"SELL", "REDUCE"} or signal.signal_type in {"手工平仓", "手工减仓"} or "手工平仓" in str(signal.features.get("raw_reason", "")))
-    is_manual_buy = (raw_action in {"BUY", "ADD"} and (signal.signal_type == "手动买入" or "手动买入" in str(signal.features.get("raw_reason", "")) or "Confirm:" in str(signal.features.get("raw_reason", ""))))
+    raw_reason_l = str(signal.features.get("raw_reason", "") or "").lower()
+    req_id_u = str(signal.features.get("request_id", "") or "").upper()
+    sig_type_str = str(signal.signal_type or "")
+    has_manual_marker = (
+        sig_type_str in {"手工平仓", "手工减仓", "手动平仓", "手动减仓", "手动买入"}
+        or any(k in raw_reason_l for k in ("手工", "手动", "manual", "一键全平", "操盘手", "confirm:"))
+        or req_id_u.startswith("MANUAL_")
+        or bool(signal.features.get("force_manual", False))
+    )
+    is_manual_sell = (
+        sig_type_str in {"手工平仓", "手工减仓", "手动平仓", "手动减仓"}
+        or (raw_action in {"SELL", "REDUCE"} and has_manual_marker)
+    )
+    is_manual_buy = (raw_action in {"BUY", "ADD"} and (sig_type_str == "手动买入" or "手动买入" in raw_reason_l or "confirm:" in raw_reason_l))
     
     if is_manual_sell or is_manual_buy:
         action = "BUY" if is_manual_buy else ("REDUCE" if raw_action == "REDUCE" else "SELL")

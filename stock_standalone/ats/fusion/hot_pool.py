@@ -786,6 +786,10 @@ class HotPoolState:
         self._recovery_warmup_until = 0.0
         self._recovery_needs_warmup = False
         self._frame_alerts = None
+        # 信号降噪与防抖状态（不影响 alerts_log / events_log 审计留痕）
+        self._alert_deliver_cooldown_ts: Dict[Tuple[str, str], float] = {}
+        self._rearm_deliver_count_by_code: Dict[str, int] = {}
+        self._noisy_alert_trade_date: str = ""
 
     # -----------------------------------------------------------------
     # 路径 1: 盘前日线种子 (premarket_seed) — 精确收敛至 ~150–450 只
@@ -2046,6 +2050,36 @@ class HotPoolState:
 
     def _deliver_alert(self, alert, st):
         transition, reason = alert["transition"], alert["reason"]
+        # 降噪门禁：常规席位降级、同股高频 REARMED / LEADER_SWITCH 仅留痕 alerts_log，不反复弹窗语音轰炸
+        cur_day = str(alert.get("trade_date") or st.trade_date or "")
+        if cur_day and cur_day != getattr(self, "_noisy_alert_trade_date", ""):
+            self._noisy_alert_trade_date = cur_day
+            self._rearm_deliver_count_by_code = {}
+            self._alert_deliver_cooldown_ts = {}
+        alert_ts = _finite(alert.get("ts"), time.time())
+        is_open_low_event = (
+            transition == "OPEN_LOW_VWAP_CONFIRMED"
+            or alert.get("merged_open_low_vwap") is True
+        )
+        if not is_open_low_event:
+            if transition == "DEMOTED_TO_TREND":
+                alert["notification_suppressed"] = "non_actionable_transition"
+                alert["notification_delivered"] = None
+                return
+            if transition == "REARMED":
+                rearm_cnt = int(getattr(self, "_rearm_deliver_count_by_code", {}).get(st.code, 0))
+                last_ts = float(getattr(self, "_alert_deliver_cooldown_ts", {}).get((st.code, transition), 0.0))
+                if rearm_cnt >= 1 or (last_ts > 0.0 and (alert_ts - last_ts) < 900.0):
+                    alert["notification_suppressed"] = "rearm_cooldown"
+                    alert["notification_delivered"] = None
+                    return
+            elif transition == "LEADER_SWITCH":
+                last_ts = float(getattr(self, "_alert_deliver_cooldown_ts", {}).get((st.code, transition), 0.0))
+                if last_ts > 0.0 and (alert_ts - last_ts) < 900.0:
+                    alert["notification_suppressed"] = "leader_switch_cooldown"
+                    alert["notification_delivered"] = None
+                    return
+
         shape_key = (alert.get("trade_date", st.trade_date), st.code,
                      "OPEN_LOW_VWAP_CONFIRMED", str(alert.get("pulse_id") or "0")
                      if transition == "OPEN_LOW_VWAP_CONFIRMED" else "0")
@@ -2114,7 +2148,29 @@ class HotPoolState:
             alert["notification_retry_after"] = time.time() + 5.0
             return
 
-        # 3. 统一系统级回调投递 (直连 instock_MonitorTK._safe_on_voice_alert，进入弹窗与时间队列)
+        # 3. 跨进程 <1ms 原子防重播检查（仅在非 pytest 真实运行环境下防止 TK 与 ATS 双开重复弹窗/发声）
+        from ats.unified_signal_ledger import _is_pytest as _ul_is_pytest
+        if not _is_running_pytest() and not _ul_is_pytest():
+            try:
+                from ats.unified_signal_ledger import get_unified_ledger
+                _ledger = get_unified_ledger()
+                if not _ledger.claim_alert(
+                    st.code,
+                    f"hotpool:{transition}",
+                    channel="toast",
+                    owner="ATS",
+                    priority_tier="P1_ACTION",
+                    ttl_sec=300.0,
+                    trade_date=cur_day or None,
+                    now_ts=alert_ts,
+                ):
+                    alert["notification_suppressed"] = "cross_process_claimed"
+                    alert["notification_delivered"] = None
+                    return
+            except Exception:
+                pass
+
+        # 4. 统一系统级回调投递 (直连 instock_MonitorTK._safe_on_voice_alert，进入弹窗与时间队列)
         if getattr(self, 'alert_callback', None) is not None and not alert.get("callback_acceptance_unknown"):
             try:
                 result = self.alert_callback(st.code, stock_name, alert_reason)
@@ -2158,6 +2214,34 @@ class HotPoolState:
             delay = min(300.0, 30.0 * (2 ** min(attempts - 1, 4)))
         alert["notification_retry_after"] = time.time() + delay
         if delivered:
+            from ats.unified_signal_ledger import _is_pytest as _ul_is_pytest
+            if not _is_running_pytest() and not _ul_is_pytest():
+                try:
+                    from ats.unified_signal_ledger import get_unified_ledger
+                    get_unified_ledger().append_spool_event("ats", {
+                        "event_id": f"hp:{cur_day}:{st.code}:{transition}:{alert.get('pulse_id') or '0'}",
+                        "trade_date": cur_day,
+                        "ts": alert_ts,
+                        "source": "hot_pool",
+                        "code": st.code,
+                        "name": stock_name,
+                        "route_id": f"hot_pool:{transition}",
+                        "signal_kind": transition,
+                        "priority_tier": "P1_ACTION",
+                        "price": float(alert.get("price") or 0.0),
+                        "detail": {"seat": st.seat, "reason": str(reason)},
+                    })
+                except Exception:
+                    pass
+            if not hasattr(self, "_alert_deliver_cooldown_ts"):
+                self._alert_deliver_cooldown_ts = {}
+            if not hasattr(self, "_rearm_deliver_count_by_code"):
+                self._rearm_deliver_count_by_code = {}
+            self._alert_deliver_cooldown_ts[(st.code, transition)] = alert_ts
+            if transition == "REARMED":
+                self._rearm_deliver_count_by_code[st.code] = (
+                    int(self._rearm_deliver_count_by_code.get(st.code, 0)) + 1
+                )
             if is_shape:
                 self._uncertain_callback_keys.discard(shape_key)
             if transition == "OPEN_LOW_VWAP_CONFIRMED":
@@ -2477,6 +2561,26 @@ class HotPoolState:
         # 恢复板块脉冲
         for k, p_d in (data.get("pulses") or {}).items():
             instance.sector_engine.pulses[k] = SectorPulse.from_dict(p_d)
+
+        # 从当日已投递历史重建 REARMED 冷却计数，防止重启后重复播报
+        cur_td = instance.current_trade_date or max(
+            (str(al.get("trade_date") or "") for al in instance.alerts_log),
+            default="",
+        )
+        instance._noisy_alert_trade_date = cur_td
+        for al in instance.alerts_log:
+            if (not cur_td or al.get("trade_date") == cur_td) and al.get("notification_delivered") is True:
+                tr = str(al.get("transition") or "")
+                cd = str(al.get("code") or "")
+                ts_al = _finite(al.get("ts"))
+                if cd and tr in ("REARMED", "LEADER_SWITCH"):
+                    prev_ts = instance._alert_deliver_cooldown_ts.get((cd, tr), 0.0)
+                    if ts_al > prev_ts:
+                        instance._alert_deliver_cooldown_ts[(cd, tr)] = ts_al
+                if cd and tr == "REARMED":
+                    instance._rearm_deliver_count_by_code[cd] = (
+                        instance._rearm_deliver_count_by_code.get(cd, 0) + 1
+                    )
 
         return instance
 

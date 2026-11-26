@@ -7,6 +7,25 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-26 20:30 【修复09:30误判强卖漏洞、精简统一台账V2、实证红黑榜降噪与买后退出引擎上线】(`stock_standalone/docs/tasks/2026-11-26_2030_异动统一台账与T+1共振盈利闭环精简实施方案V2.md`, `stock_standalone/trading_kernel/engine/decision_engine.py`, `stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/fusion/shadow.py`, `stock_standalone/stock_live_strategy.py`, `stock_standalone/ats/fusion/hot_pool.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`)
+- [x] **【根治 09:30 误判强卖（4.76% 胜率失真真因）】**：
+  - 修复 `decision_engine.py:L946` 将任意 `action in {"SELL", "REDUCE"}` 普通策略信号一律误判为 `MANUAL_OVERRIDE`（绕过风控与 T+1 校验）的严重缺陷，现严格校验手工标识（`手工平仓`/`手工减仓`/`raw_reason`/`MANUAL_` 前缀/`force_manual`）。
+- [x] **【落地精简 3 表统一台账 V2 + `<1ms` 原子防重播 + 红黑榜降噪 + T+1 买后退出引擎】**：
+  - 新建 `ats/unified_signal_ledger.py`（`events` / `alert_claims` / `route_scorecard` 3 张 WAL 轻量表 + 进程独占 JSONL Spool）；
+  - 基于生产 4,033 条近 14 日信号真实 T+1/T+3 盈亏实证（`open_is_low` 胜率 61.5%、`strong_auction_open` T+3 +10.12%、`low_open_breakout` T+3 +3.52%；对比 `gap_up` -2.48%、`pullback_upper` -1.15%），上线 `classify_signal_tier()` 并结合 `FusionShadow.last_veto_by_code` 将否决及黑榜信号在 TK/ATS 播报前静默降噪；
+  - `claim_alert()` 为 TK 语音与 ATS 热榜提供 `<1ms` 跨进程防重播（P0 保护组遇锁超时兜底放行绝不漏报风控）；
+  - 新增纯函数 `evaluate_post_entry_exit_advice()`（T+0 锁定、09:30~09:44 开盘防盲卖保护窗、极端硬止损 `-3.5%`、高开破 VWAP 止盈、低开弱势止损、+5% 保本 / +10% 移动追踪止盈、T+2 时间止损）。
+- [x] **【全量 9 大回归与专项测试套件 100% PASS，生产只读红黑榜记分卡验算通过】**。
+
+## 2026-11-26 19:55 【TK与ATS数据黑洞治理、自动清理结算与信号降噪优化】(`stock_standalone/docs/tasks/2026-11-26_1955_TK与ATS数据黑洞治理_自动清理结算与信号质量优化.md`, `stock_standalone/trading_kernel/engine/strategy_self_evolution.py`, `stock_standalone/trading_kernel/engine/decision_engine.py`, `stock_standalone/ats/fusion/iteration.py`, `stock_standalone/ats/fusion/hot_pool.py`, `stock_standalone/trading_logger.py`, `stock_standalone/signal_message_queue.py`, `stock_standalone/linkage_storage.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_signal_hygiene_and_settlement.py`)
+- [x] **【彻底根治 Write-Only 数据黑洞与高频写盘风暴】**：
+  - `strategy_self_evolution.py`：`record_signal()` 新增同日同股同策略内存+DB双重去重；新增 `cleanup_duplicates()`、严格交易日对齐+除权校准的 `settle_pending_signals()`（`PENDING -> T1_EVALUATED -> EVALUATED`）及 60s TTL 缓存 `evaluate_strategy_win_rates()`；
+  - `ats/fusion/iteration.py`：新增 `settle_pending_iterations()` 自动回填历史 `next_day=None` 迭代次日收盘评价并标记僵尸 `running` 目录为 `aborted`，`run_iterations()` 完成后自动触发前日回填；
+  - `ats/fusion/hot_pool.py` / `trading_logger.py` / `signal_message_queue.py` / `linkage_storage.py`：`DEMOTED_TO_TREND` 静音、`REARMED` 单股当日最多播报 1 次+900s 冷却、`LEADER_SWITCH` 900s 冷却；`live_signal_history` 常规信号收紧至 180s/1.2% 防刷屏并支持超 60 天历史首尾压缩；修复 `HH:MM:SS` 短时间戳；`migration-backup` 仅保留最新 3 份；
+- [x] **【全量测试与生产目录 `D:\JohnsonProgram\instockMonitorTK` 安全备份清理结算验收通过】**：
+  - 69 项非 Qt 测试（含 8 项新增专项单测）与 `test_ats_alert_notifier_hot_pool_closed_loop.py`（6 项）100% PASS；
+  - 生产清理结算实绩：`signal_performance_journal` 从 293,955 行去重为 **889 行（删 293,066 重复）并 100% 完成 T+1/T+3 结算**（实测 11 月 T+1 胜率 59.8%、全期胜率 46.91%/盈亏比 1.23，反证买点有效、亏损根源在 `09:30` 盲卖）；`live_signal_history` 从 779,182 压至 185,070 行；`signal_message` 修复 1,608 条短时间；`fusion_iterations` 回填 6 个历史空评估日并清理 3 个僵尸目录；`migration-backup` 从 39 份清至 3 份。
+
 ## 2026-11-20 01:35 【TK信号面板与ATS全量磁吸窗口自适应把手分组、F/Q快捷协同与顶部隐藏条可见性修复】(`stock_standalone/docs/tasks/2026-11-20_0135_TK信号面板与ATS磁吸窗口自适应把手分组与顶部可见性修复.md`, `stock_standalone/tk_gui_modules/magnetic_dock.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/standalone_multi_period_tester.py`, `stock_standalone/tk_gui_modules/window_mixin.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/ats/ui/daily_limit_up_dialog.py`, `stock_standalone/ats/ui/dragon_monitor.py`, `stock_standalone/ats/ui/hot_sector_leaderboard.py`, `stock_standalone/ats/ui/chart_widgets.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/ats/ui/sector_rotation_miner_dialog.py`, `stock_standalone/ats/ui/intraday_strategy_dialog.py`, `stock_standalone/ats/ui/ats_window_manager.py`, `stock_standalone/nuitka_build_ats_console_onlyClang.bat`, `stock_standalone/tests/test_magnetic_dock_system.py`)
 - [x] **【新建统一磁吸把手与屏幕边框分组协调引擎 `tk_gui_modules/magnetic_dock.py`（全量 10 个磁吸窗净减 1,379 行重复代码）】**：
   - **彻底修复顶部隐藏条不可见 & 双屏穿屏缺陷**：隐藏态不再把大窗口强行推向屏幕外负坐标，而是在对应屏幕安全工作区内侧显示独立、无边框、始终置顶（`WindowStaysOnTopHint` + Win32 `HWND_TOPMOST`）的高辨识度自适应胶囊把手（`QtMagneticDockHandle` / `TkMagneticDockHandle`），仅以把手区域作为隐藏态磁吸触发区，同侧多窗自动缩放长度且严格不重叠；
