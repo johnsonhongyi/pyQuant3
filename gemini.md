@@ -7,6 +7,13 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 00:28 【修复统一主卡/红黑榜信号触发价缺失并上线4表自动补价引擎】(`stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
+- [x] **【全链路补齐历史与当日信号触发价】**：
+  - `UnifiedSignalLedger` 新增 `_resolve_sibling_trading_db()`、`_build_price_resolver()` 与 `repair_missing_prices_from_trading_db()`：按 `(trade_date, code)` 自动关联只读查询 `trading_signals.db` 四表（`live_signal_history` 最近时刻 → `signal_history` → `selection_history` → `signal_performance_journal`），并支持从 `reason` 显式标签（`现价=/触发价=/最新价=/价格=`）兜底解析；
+  - `backfill_events_from_signal_db()` 回填时直接写入真实触发价，并对已存在但 `price<=0` 的历史与 Spool 事件同步补价；`query_primary_stock_cards()` 确保不丢弃同日正值价格；
+  - UI `UnifiedLedgerTabWidget` 第 5 列表头改为 **`触发价`**（附 ToolTip），后台切换任意历史日期或刷新时如发现 `price<=0` 自动触发线程安全补价（60s 同日节流、`force` 绕过）；`db_hygiene_and_settlement.py` 同步接入补价；
+  - 实测 `pytest` **27 非 Qt + 6 Qt (33 passed)**，生产 `unified_ledger.db` **3,957 / 3,957** 条事件全部补齐触发价。
+
 ## 2026-11-27 00:12 【强化「🔄 同步并刷新」按钮点击即时感知与强制绕过节流】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
 - [x] **【点击即刻可见响应与强制同步】**：
   - 按钮更名为 `🔄 同步并刷新`，点击瞬间立即禁用防连击并切为 `⏳ 同步刷新中...`，状态栏亮青提示 `⏳ 正在强制归并 Spool...`；

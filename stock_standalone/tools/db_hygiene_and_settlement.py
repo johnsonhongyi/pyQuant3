@@ -539,7 +539,16 @@ def run_hygiene_and_settlement(
         report["spool_ingest"] = ledger.ingest_spools()
         if ss_db.is_file():
             report["route_scorecard"] = ledger.refresh_route_scorecard_from_signal_db(ss_db, root)
-            report["events_backfill"] = ledger.backfill_events_from_signal_db(ss_db, lookback_days=14)
+            ts_arg = ts_db if ts_db.is_file() else None
+            report["events_backfill"] = ledger.backfill_events_from_signal_db(
+                ss_db,
+                lookback_days=14,
+                trading_signals_db=ts_arg,
+            )
+            if ts_arg is not None:
+                report["price_repair"] = ledger.repair_missing_prices_from_trading_db(
+                    trading_signals_db=ts_arg,
+                )
     return report
 
 

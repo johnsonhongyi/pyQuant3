@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -720,16 +721,265 @@ class UnifiedSignalLedger:
         res["pruned"] = pruned
         return res
 
+    def _resolve_sibling_trading_db(
+        self,
+        trading_signals_db: Optional[str | Path] = None,
+        ss_path: Optional[Path] = None,
+    ) -> Optional[Path]:
+        """按显式路径、同目录兄弟库、台账上级目录及运行根目录顺序只读探测 trading_signals.db。"""
+        candidates: List[Path] = []
+        if trading_signals_db:
+            candidates.append(Path(trading_signals_db))
+        if ss_path is not None:
+            candidates.append(Path(ss_path).parent / "trading_signals.db")
+        if self.db_path.parent.name == "signal_tracking" and self.db_path.parent.parent.name == "logs":
+            candidates.append(self.db_path.parent.parent.parent / "trading_signals.db")
+        if not _is_pytest():
+            try:
+                from sys_utils import get_app_root
+                candidates.append(Path(get_app_root()) / "trading_signals.db")
+            except Exception:
+                pass
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    return cand
+            except Exception:
+                continue
+        return None
+
+    def _build_price_resolver(
+        self,
+        ts_path: Optional[Path],
+        min_day: str,
+        max_day: str = "",
+    ):
+        """从 trading_signals.db 只读构建 (day, code, ts_unix, ts_str, reason) -> price 解析器。"""
+        _explicit_price_re = re.compile(r"(?:现价|触发价|最新价|价格)[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+        live_map: Dict[Tuple[str, str], List[Tuple[int, float]]] = defaultdict(list)
+        static_map: Dict[Tuple[str, str], float] = {}
+
+        def _hhmmss_to_sec(s: str) -> int:
+            txt = str(s or "").strip()
+            if len(txt) >= 19 and txt[10] in (" ", "T"):
+                txt = txt[11:19]
+            elif len(txt) > 8:
+                txt = txt[:8]
+            parts = txt.split(":")
+            if len(parts) != 3:
+                return -1
+            try:
+                return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+            except Exception:
+                return -1
+
+        if ts_path is not None and ts_path.is_file() and min_day:
+            ts_conn: Optional[sqlite3.Connection] = None
+            try:
+                ts_conn = sqlite3.connect(f"file:{ts_path}?mode=ro", uri=True, timeout=2.0)
+                existing_tables = {
+                    str(r[0])
+                    for r in ts_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                    if r and r[0]
+                }
+                upper_bound = max_day or "9999-12-31"
+                if "live_signal_history" in existing_tables:
+                    rows = ts_conn.execute(
+                        """
+                        SELECT substr(timestamp, 1, 10) AS d,
+                               code,
+                               substr(timestamp, 12, 8) AS hms,
+                               price
+                        FROM live_signal_history
+                        WHERE price > 0
+                          AND length(COALESCE(timestamp, '')) >= 10
+                          AND substr(timestamp, 1, 10) BETWEEN ? AND ?
+                        """,
+                        (min_day, upper_bound),
+                    ).fetchall()
+                    for d, c, hms, p in rows:
+                        code6 = str(c or "").strip().zfill(6)
+                        if not code6 or not d:
+                            continue
+                        sec = _hhmmss_to_sec(str(hms or ""))
+                        px = float(p or 0.0)
+                        if px > 0.0:
+                            live_map[(str(d), code6)].append((sec, px))
+
+                for tbl_sql in (
+                    (
+                        "signal_history",
+                        "SELECT substr(date, 1, 10) AS d, code, price FROM signal_history "
+                        "WHERE price > 0 AND length(COALESCE(date, '')) >= 10 AND substr(date, 1, 10) BETWEEN ? AND ?",
+                    ),
+                    (
+                        "selection_history",
+                        "SELECT substr(date, 1, 10) AS d, code, price FROM selection_history "
+                        "WHERE price > 0 AND length(COALESCE(date, '')) >= 10 AND substr(date, 1, 10) BETWEEN ? AND ?",
+                    ),
+                    (
+                        "signal_performance_journal",
+                        "SELECT substr(timestamp, 1, 10) AS d, code, entry_price FROM signal_performance_journal "
+                        "WHERE entry_price > 0 AND length(COALESCE(timestamp, '')) >= 10 AND substr(timestamp, 1, 10) BETWEEN ? AND ?",
+                    ),
+                ):
+                    tname, sql = tbl_sql
+                    if tname not in existing_tables:
+                        continue
+                    for d, c, p in ts_conn.execute(sql, (min_day, upper_bound)).fetchall():
+                        code6 = str(c or "").strip().zfill(6)
+                        px = float(p or 0.0)
+                        if d and code6 and px > 0.0:
+                            static_map.setdefault((str(d), code6), px)
+            except Exception as exc:
+                logger.debug("[UnifiedLedger] load trading_signals price map skipped: %s", exc)
+            finally:
+                if ts_conn is not None:
+                    try:
+                        ts_conn.close()
+                    except Exception:
+                        pass
+
+        def _resolve(
+            day: str,
+            code: str,
+            ts_unix: float = 0.0,
+            ts_str: str = "",
+            reason: str = "",
+        ) -> float:
+            d = str(day or "").strip()[:10]
+            c6 = str(code or "").strip().zfill(6)
+            pts = live_map.get((d, c6))
+            if pts:
+                target_sec = _hhmmss_to_sec(ts_str)
+                if target_sec < 0 and ts_unix > 0.0:
+                    try:
+                        lt = time.localtime(ts_unix)
+                        target_sec = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+                    except Exception:
+                        target_sec = -1
+                if target_sec >= 0:
+                    return min(pts, key=lambda item: abs(item[0] - target_sec) if item[0] >= 0 else 86400)[1]
+                return pts[-1][1]
+            st_px = static_map.get((d, c6))
+            if st_px and st_px > 0.0:
+                return st_px
+            if reason:
+                m = _explicit_price_re.search(reason)
+                if m:
+                    try:
+                        val = float(m.group(1))
+                        if 0.0 < val < 10000.0:
+                            return val
+                    except Exception:
+                        pass
+            return 0.0
+
+        return _resolve
+
+    def repair_missing_prices_from_trading_db(
+        self,
+        trading_signals_db: Optional[str | Path] = None,
+        min_day: Optional[str] = None,
+        trade_date: Optional[str] = None,
+        limit_rows: int = 10000,
+    ) -> Dict[str, int]:
+        """按日期与股票代码为 events 表中 price<=0 的历史/当日记录补全触发参考价。"""
+        if not self.db_path.is_file():
+            return {"checked": 0, "updated": 0}
+
+        ro_conn: Optional[sqlite3.Connection] = None
+        missing_rows: List[Tuple[Any, ...]] = []
+        try:
+            ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
+            where_parts = ["(price IS NULL OR price <= 0)"]
+            params: List[Any] = []
+            if trade_date:
+                where_parts.append("trade_date = ?")
+                params.append(str(trade_date).strip()[:10])
+            elif min_day:
+                where_parts.append("trade_date >= ?")
+                params.append(str(min_day).strip()[:10])
+            params.append(max(1, int(limit_rows)))
+            missing_rows = ro_conn.execute(
+                f"""
+                SELECT event_id, trade_date, ts, code, detail_json
+                FROM events
+                WHERE {' AND '.join(where_parts)}
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] repair missing price scan skipped: %s", exc)
+            return {"checked": 0, "updated": 0}
+        finally:
+            if ro_conn is not None:
+                try:
+                    ro_conn.close()
+                except Exception:
+                    pass
+
+        if not missing_rows:
+            return {"checked": 0, "updated": 0}
+
+        days = [str(r[1]) for r in missing_rows if r and r[1]]
+        if not days:
+            return {"checked": len(missing_rows), "updated": 0}
+        ts_path = self._resolve_sibling_trading_db(trading_signals_db)
+        resolver = self._build_price_resolver(ts_path, min_day=min(days), max_day=max(days))
+
+        updates: List[Tuple[float, str]] = []
+        for eid, ev_day, ts_v, code, detail_raw in missing_rows:
+            reason_s = ""
+            if detail_raw:
+                try:
+                    parsed = json.loads(detail_raw)
+                    if isinstance(parsed, dict):
+                        reason_s = str(parsed.get("reason") or "")
+                except Exception:
+                    pass
+            px = resolver(str(ev_day or ""), str(code or ""), ts_unix=float(ts_v or 0.0), reason=reason_s)
+            if px > 0.0:
+                updates.append((px, str(eid)))
+
+        if not updates:
+            return {"checked": len(missing_rows), "updated": 0}
+
+        updated = 0
+        w_conn: Optional[sqlite3.Connection] = None
+        try:
+            w_conn = sqlite3.connect(str(self.db_path), timeout=3.0)
+            before = w_conn.total_changes
+            w_conn.executemany(
+                "UPDATE events SET price = ? WHERE event_id = ? AND (price IS NULL OR price <= 0)",
+                updates,
+            )
+            w_conn.commit()
+            updated = max(0, w_conn.total_changes - before)
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] repair missing price write skipped: %s", exc)
+        finally:
+            if w_conn is not None:
+                try:
+                    w_conn.close()
+                except Exception:
+                    pass
+        return {"checked": len(missing_rows), "updated": updated}
+
     def backfill_events_from_signal_db(
         self,
         signal_strategy_db: str | Path,
         lookback_days: int = 14,
         limit_rows: int = 5000,
+        trading_signals_db: Optional[str | Path] = None,
     ) -> Dict[str, int]:
-        """从 signal_strategy.db 的 signal_message 幂等回填最近 N 个交易日异动至 events 表。"""
+        """从 signal_strategy.db 的 signal_message 幂等回填最近 N 个交易日异动至 events 表，并关联补全触发价。"""
         ss_path = Path(signal_strategy_db)
         if not ss_path.is_file():
-            return {"scanned": 0, "inserted": 0, "days": 0}
+            return {"scanned": 0, "inserted": 0, "updated": 0, "days": 0}
 
         ro_conn: Optional[sqlite3.Connection] = None
         day_list: List[str] = []
@@ -748,7 +998,7 @@ class UnifiedSignalLedger:
             ).fetchall()
             day_list = [str(r[0]) for r in days_q if r and r[0]]
             if not day_list:
-                return {"scanned": 0, "inserted": 0, "days": 0}
+                return {"scanned": 0, "inserted": 0, "updated": 0, "days": 0}
             min_day = min(day_list)
             raw_rows = ro_conn.execute(
                 """
@@ -763,7 +1013,7 @@ class UnifiedSignalLedger:
             ).fetchall()
         except Exception as exc:
             logger.debug("[UnifiedLedger] backfill read skipped: %s", exc)
-            return {"scanned": 0, "inserted": 0, "days": 0}
+            return {"scanned": 0, "inserted": 0, "updated": 0, "days": 0}
         finally:
             if ro_conn is not None:
                 try:
@@ -771,7 +1021,13 @@ class UnifiedSignalLedger:
                 except Exception:
                     pass
 
+        min_day = min(day_list)
+        max_day = max(day_list)
+        ts_path = self._resolve_sibling_trading_db(trading_signals_db, ss_path=ss_path)
+        price_resolver = self._build_price_resolver(ts_path, min_day=min_day, max_day=max_day)
+
         to_insert: List[Tuple[Any, ...]] = []
+        price_updates: List[Tuple[float, str]] = []
         for row_id, ts_str, code, name, stype, src, reason, score_v in raw_rows:
             ts_clean = str(ts_str or "").strip()
             day = ts_clean[:10]
@@ -784,6 +1040,7 @@ class UnifiedSignalLedger:
             except Exception:
                 ts_unix = 0.0
 
+            code6 = str(code or "").strip().zfill(6)
             src_s = str(src or "live_strategy").strip() or "live_strategy"
             st_s = str(stype or "ALERT").strip() or "ALERT"
             reason_s = str(reason or "").strip()
@@ -795,24 +1052,30 @@ class UnifiedSignalLedger:
                 except Exception:
                     pass
 
+            px = price_resolver(day, code6, ts_unix=ts_unix, ts_str=ts_clean, reason=reason_s)
+            eid = f"sm:{row_id}"
+            if px > 0.0:
+                price_updates.append((px, eid))
+
             to_insert.append((
-                f"sm:{row_id}",
+                eid,
                 day,
                 ts_unix,
                 src_s,
-                str(code or "").strip().zfill(6),
+                code6,
                 str(name or "").strip(),
                 f"{src_s}:{st_s}",
                 st_s,
                 tier,
-                0.0,
+                px,
                 json.dumps(detail, ensure_ascii=False, separators=(",", ":")),
             ))
 
         if not to_insert:
-            return {"scanned": len(raw_rows), "inserted": 0, "days": len(day_list)}
+            return {"scanned": len(raw_rows), "inserted": 0, "updated": 0, "days": len(day_list)}
 
         inserted = 0
+        updated = 0
         w_conn: Optional[sqlite3.Connection] = None
         try:
             w_conn = sqlite3.connect(str(self.db_path), timeout=3.0)
@@ -825,8 +1088,47 @@ class UnifiedSignalLedger:
                 """,
                 to_insert,
             )
-            w_conn.commit()
             inserted = max(0, w_conn.total_changes - before)
+
+            if price_updates:
+                before_u = w_conn.total_changes
+                w_conn.executemany(
+                    "UPDATE events SET price = ? WHERE event_id = ? AND (price IS NULL OR price <= 0)",
+                    price_updates,
+                )
+                updated += max(0, w_conn.total_changes - before_u)
+
+            # 对同一时间窗内来自 Spool 或其他来源但缺少 price 的记录同步补全
+            orphan_missing = w_conn.execute(
+                """
+                SELECT event_id, trade_date, ts, code, detail_json
+                FROM events
+                WHERE trade_date >= ? AND (price IS NULL OR price <= 0)
+                """,
+                (min_day,),
+            ).fetchall()
+            orphan_updates: List[Tuple[float, str]] = []
+            for o_eid, o_day, o_ts, o_code, o_detail in orphan_missing:
+                o_reason = ""
+                if o_detail:
+                    try:
+                        parsed = json.loads(o_detail)
+                        if isinstance(parsed, dict):
+                            o_reason = str(parsed.get("reason") or "")
+                    except Exception:
+                        pass
+                o_px = price_resolver(str(o_day or ""), str(o_code or ""), ts_unix=float(o_ts or 0.0), reason=o_reason)
+                if o_px > 0.0:
+                    orphan_updates.append((o_px, str(o_eid)))
+            if orphan_updates:
+                before_ou = w_conn.total_changes
+                w_conn.executemany(
+                    "UPDATE events SET price = ? WHERE event_id = ? AND (price IS NULL OR price <= 0)",
+                    orphan_updates,
+                )
+                updated += max(0, w_conn.total_changes - before_ou)
+
+            w_conn.commit()
         except Exception as exc:
             logger.debug("[UnifiedLedger] backfill write skipped: %s", exc)
         finally:
@@ -835,7 +1137,7 @@ class UnifiedSignalLedger:
                     w_conn.close()
                 except Exception:
                     pass
-        return {"scanned": len(raw_rows), "inserted": inserted, "days": len(day_list)}
+        return {"scanned": len(raw_rows), "inserted": inserted, "updated": updated, "days": len(day_list)}
 
     def ensure_recent_events_synced(
         self,
@@ -847,7 +1149,7 @@ class UnifiedSignalLedger:
         now_v = time.time()
         with self._lock:
             if (now_v - self._last_sync_ts) < max(0.0, float(min_interval_sec)):
-                return {"skipped": 1, "scanned": 0, "inserted": 0}
+                return {"skipped": 1, "scanned": 0, "inserted": 0, "updated": 0}
             self._last_sync_ts = now_v
 
         ss_candidates: List[Path] = []
@@ -865,10 +1167,15 @@ class UnifiedSignalLedger:
 
         for cand in ss_candidates:
             if cand.is_file():
-                res = self.backfill_events_from_signal_db(cand, lookback_days=lookback_days)
+                ts_cand = self._resolve_sibling_trading_db(ss_path=cand)
+                res = self.backfill_events_from_signal_db(
+                    cand,
+                    lookback_days=lookback_days,
+                    trading_signals_db=ts_cand,
+                )
                 res["skipped"] = 0
                 return res
-        return {"skipped": 0, "scanned": 0, "inserted": 0}
+        return {"skipped": 0, "scanned": 0, "inserted": 0, "updated": 0}
 
     def query_available_dates(self, limit: int = 14) -> List[str]:
         """只读返回 events 表中有记录的最近交易日列表（降序）。"""
@@ -1032,8 +1339,9 @@ class UnifiedSignalLedger:
                     ent["confluence_badges"].append(badge)
                 if src_s and src_s not in ent["sources"]:
                     ent["sources"].append(src_s)
-                if float(price_v or 0.0) > 0.0 and ts_f >= ent["last_ts"]:
-                    ent["price"] = float(price_v or 0.0)
+                px_f = float(price_v or 0.0)
+                if px_f > 0.0 and (ent["price"] <= 0.0 or ts_f >= ent["last_ts"]):
+                    ent["price"] = px_f
                 if (trank, ts_f) >= (ent["tier_rank"], ent["last_ts"]):
                     ent["priority_tier"] = tier_s
                     ent["tier_rank"] = trank

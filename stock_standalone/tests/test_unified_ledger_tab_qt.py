@@ -390,4 +390,23 @@ def test_signal_dashboard_panel_unified_tab_dna_and_search(tmp_path):
     assert ul_tab.btn_refresh.isEnabled() is True
     assert ul_tab.btn_refresh.text() == "🔄 同步并刷新"
     assert "已同步(+3, 18ms)" in ul_tab.lbl_status.text()
+
+    # 4. 校验表头为“触发价”且能正确格式化显示正值价格，后台日期切换自动补价无异常
+    assert ul_tab.tbl_cards.horizontalHeaderItem(5).text() == "触发价"
+    ul_tab.render_payload({
+        "cards_dto": {
+            "trade_date": "2026-09-15",
+            "total_events": 1,
+            "total_stocks": 1,
+            "cards": [
+                {"code": "002084", "name": "海鸥住工", "priority_tier": "P0_PROTECT", "primary_signal": "bull_trap_exit", "event_count": 1, "price": 5.19, "time_str": "14:59:25", "confluence_badges": ["bull_trap_exit"], "summary": "冲高回落"},
+            ],
+        },
+        "scorecard": [],
+        "manual": True,
+        "repair_updated": 1,
+        "elapsed_ms": 12,
+    })
+    assert ul_tab.tbl_cards.item(0, 5).text() == "5.19"
+    assert "补价1" in ul_tab.lbl_status.text()
     ul_tab.close()

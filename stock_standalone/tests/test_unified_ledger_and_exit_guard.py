@@ -472,3 +472,100 @@ def test_backfill_events_from_signal_db_and_route_filter_fallback(tmp_path):
     assert dto_hist["scope"].startswith("recent_")
     assert [c["code"] for c in dto_hist["cards"]] == ["300003"]
     assert dto_hist["cards"][0]["priority_tier"] == "P1_ACTION"
+
+
+def test_backfill_and_repair_prices_from_trading_signals_db(tmp_path):
+    """验证从 trading_signals.db 四表精准匹配触发价，并自动更新已存在但 price=0 的历史/Spool 事件。"""
+    import sqlite3
+    import pytest
+
+    ss_db = tmp_path / "signal_strategy.db"
+    ts_db = tmp_path / "trading_signals.db"
+    ledger_db = tmp_path / "logs" / "signal_tracking" / "unified_ledger.db"
+
+    with sqlite3.connect(str(ss_db)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE signal_message (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT, code TEXT, name TEXT,
+                signal_type TEXT, source TEXT, reason TEXT, score REAL
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO signal_message (timestamp, code, name, signal_type, source, reason, score) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("2026-11-26 14:30:10", "600001", "多点分时甲", "top_signal", "live_strategy", "冲高回落", 85.0),
+                ("2026-11-25 10:05:00", "000002", "历史信号乙", "open_is_low", "live_strategy", "开盘即最低", 92.0),
+                ("2026-09-15 14:59:25", "002084", "海鸥住工", "bull_trap_exit", "live_strategy", "冲高回落 现价=5.21", 80.0),
+                ("2026-11-26 09:35:00", "300003", "自选兜底丙", "low_open_breakout", "live_strategy", "低开高走", 88.0),
+            ],
+        )
+        conn.commit()
+
+    with sqlite3.connect(str(ts_db)) as conn:
+        conn.execute("CREATE TABLE live_signal_history (timestamp TEXT, code TEXT, price REAL)")
+        conn.execute("CREATE TABLE signal_history (date TEXT, code TEXT, price REAL)")
+        conn.execute("CREATE TABLE selection_history (date TEXT, code TEXT, price REAL)")
+        conn.execute("CREATE TABLE signal_performance_journal (timestamp TEXT, code TEXT, entry_price REAL)")
+        conn.executemany(
+            "INSERT INTO live_signal_history VALUES (?, ?, ?)",
+            [
+                ("2026-11-26 10:00:00", "600001", 11.11),
+                ("2026-11-26 14:30:05", "600001", 12.34),  # 距离 14:30:10 最近
+            ],
+        )
+        conn.execute("INSERT INTO signal_history VALUES (?, ?, ?)", ("2026-11-25", "000002", 23.45))
+        conn.execute("INSERT INTO selection_history VALUES (?, ?, ?)", ("2026-11-26", "300003", 34.56))
+        conn.execute("INSERT INTO signal_performance_journal VALUES (?, ?, ?)", ("2026-09-15 14:59:00", "002084", 5.19))
+        conn.commit()
+
+    # 先模拟旧版台账：已有 price=0.0 的历史事件与 Spool 事件
+    ledger = UnifiedSignalLedger(db_path=ledger_db, spool_dir=tmp_path / "logs" / "signal_tracking" / "spool")
+    with sqlite3.connect(str(ledger_db)) as conn:
+        conn.executemany(
+            """
+            INSERT INTO events (event_id, trade_date, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                ("sm:1", "2026-11-26", 0.0, "live_strategy", "600001", "多点分时甲", "live_strategy:top_signal", "top_signal", "P0_PROTECT", 0.0, "{}"),
+                ("spool:old", "2026-09-15", 0.0, "live_strategy", "002084", "海鸥住工", "live_strategy:bull_trap_exit", "bull_trap_exit", "P0_PROTECT", 0.0, "{}"),
+            ],
+        )
+        conn.commit()
+
+    bf = ledger.backfill_events_from_signal_db(ss_db, lookback_days=2, trading_signals_db=ts_db)
+    assert bf["inserted"] == 2  # sm:2(11-25), sm:4(11-26) 插入；sm:1 已存在但 price 被更新
+    assert bf["updated"] >= 1
+
+    # 旧日期如 2026-09-15 不在最近 2 日回填窗口内，切换历史日期时由 repair_missing_prices_from_trading_db 自动补全
+    rep = ledger.repair_missing_prices_from_trading_db(trading_signals_db=ts_db, trade_date="2026-09-15")
+    assert rep["updated"] >= 1
+
+    # 同时验证无 trading_signals.db 记录时，可从 reason 中的 "现价=..." 兜底提取触发价
+    with sqlite3.connect(str(ledger_db)) as conn:
+        conn.execute(
+            """
+            INSERT INTO events (event_id, trade_date, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("spool:regex", "2026-09-14", 0.0, "live_strategy", "600371", "万向德农", "live_strategy:bull_trap_exit", "bull_trap_exit", "P0_PROTECT", 0.0, '{"reason":"冲高回落 现价=13.95"}'),
+        )
+        conn.commit()
+    rep_regex = ledger.repair_missing_prices_from_trading_db(trading_signals_db=ts_db, trade_date="2026-09-14")
+    assert rep_regex["updated"] == 1
+
+    cards_26 = {c["code"]: c for c in ledger.query_primary_stock_cards("2026-11-26")["cards"]}
+    assert cards_26["600001"]["price"] == pytest.approx(12.34, rel=1e-4)
+    assert cards_26["300003"]["price"] == pytest.approx(34.56, rel=1e-4)
+
+    cards_25 = {c["code"]: c for c in ledger.query_primary_stock_cards("2026-11-25")["cards"]}
+    assert cards_25["000002"]["price"] == pytest.approx(23.45, rel=1e-4)
+
+    cards_0915 = {c["code"]: c for c in ledger.query_primary_stock_cards("2026-09-15")["cards"]}
+    assert cards_0915["002084"]["price"] == pytest.approx(5.19, rel=1e-4)
+
+    cards_0914 = {c["code"]: c for c in ledger.query_primary_stock_cards("2026-09-14")["cards"]}
+    assert cards_0914["600371"]["price"] == pytest.approx(13.95, rel=1e-4)

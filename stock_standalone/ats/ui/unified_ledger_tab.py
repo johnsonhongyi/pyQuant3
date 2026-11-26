@@ -252,6 +252,7 @@ class UnifiedLedgerTabWidget(QWidget):
         self._search_keyword: str = ""
         self._last_linked_card_key: Tuple[int, str] = (-1, "")
         self._custom_cards_menu_handler = None
+        self._repaired_days_ts: Dict[str, float] = {}
 
         self._route_nav_timer = QTimer(self)
         self._route_nav_timer.setSingleShot(True)
@@ -377,8 +378,11 @@ class UnifiedLedgerTabWidget(QWidget):
 
         self.tbl_cards = QTableWidget(0, 8)
         self.tbl_cards.setHorizontalHeaderLabels(
-            ["代码", "名称", "分级", "主信号", "共振数", "最新价", "时间", "摘要 / 共振标签 (Shift+滚轮横移)"]
+            ["代码", "名称", "分级", "主信号", "共振数", "触发价", "时间", "摘要 / 共振标签 (Shift+滚轮横移)"]
         )
+        hdr_px_item = self.tbl_cards.horizontalHeaderItem(5)
+        if hdr_px_item is not None:
+            hdr_px_item.setToolTip("信号触发时的参考成交价（自动匹配当日/历史信号行情）")
         self.tbl_cards.setStyleSheet(table_style)
         self._configure_table_common(self.tbl_cards, _DEFAULT_CARDS_WIDTHS)
         self.tbl_cards.itemClicked.connect(self._on_card_item_activated)
@@ -772,12 +776,30 @@ class UnifiedLedgerTabWidget(QWidget):
                     tier_filter=tier_filter,
                     route_filter=route_filter or None,
                 )
+                repair_updated = 0
+                cur_cards = cards_dto.get("cards") or []
+                target_day = str(cards_dto.get("trade_date") or trade_date or "").strip()
+                if target_day and any(float(c.get("price") or 0.0) <= 0.0 for c in cur_cards):
+                    now_r = time.time()
+                    last_r = float(self._repaired_days_ts.get(target_day, 0.0))
+                    if force or (now_r - last_r) >= 60.0:
+                        self._repaired_days_ts[target_day] = now_r
+                        rep_stats = ledger.repair_missing_prices_from_trading_db(trade_date=target_day)
+                        repair_updated = int(rep_stats.get("updated") or 0)
+                        if repair_updated > 0:
+                            cards_dto = ledger.query_primary_stock_cards(
+                                trade_date=trade_date or None,
+                                limit=120,
+                                tier_filter=tier_filter,
+                                route_filter=route_filter or None,
+                            )
                 scorecard = ledger.query_route_scorecard(limit=50)
                 payload = {
                     "cards_dto": cards_dto,
                     "scorecard": scorecard,
                     "ingest_stats": ingest_stats,
                     "sync_stats": sync_stats,
+                    "repair_updated": repair_updated,
                     "avail_dates": avail_dates,
                     "manual": bool(force),
                     "elapsed_ms": int((time.perf_counter() - t0) * 1000),
@@ -932,7 +954,9 @@ class UnifiedLedgerTabWidget(QWidget):
         n_ev = cards_dto.get("total_events") or 0
         n_stk = cards_dto.get("total_stocks") or 0
         ins = int(ingest_stats.get("inserted") or 0)
-        sync_ins = int((payload.get("sync_stats") or {}).get("inserted") or 0)
+        sync_stats = payload.get("sync_stats") or {}
+        sync_ins = int(sync_stats.get("inserted") or 0)
+        repaired_total = int(sync_stats.get("updated") or 0) + int(payload.get("repair_updated") or 0)
         added_total = ins + sync_ins
         rfilter = cards_dto.get("route_filter") or ""
         scope = cards_dto.get("scope") or "day"
@@ -941,9 +965,10 @@ class UnifiedLedgerTabWidget(QWidget):
         if payload.get("manual"):
             now_hms = time.strftime("%H:%M:%S")
             ms = int(payload.get("elapsed_ms") or 0)
+            rep_txt = f", 补价{repaired_total}" if repaired_total > 0 else ""
             self.lbl_status.setStyleSheet("color: #00E676; font-size: 11px; font-weight: bold;")
             self.lbl_status.setText(
-                f"✅ {now_hms} 已同步(+{added_total}, {ms}ms) | 日期:{day} | 主卡:{n_stk}股(事件:{n_ev}) | 红黑榜:{len(scorecard)}条{rf_txt}"
+                f"✅ {now_hms} 已同步(+{added_total}{rep_txt}, {ms}ms) | 日期:{day} | 主卡:{n_stk}股(事件:{n_ev}) | 红黑榜:{len(scorecard)}条{rf_txt}"
             )
             QTimer.singleShot(
                 2200,
