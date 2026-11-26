@@ -3986,9 +3986,13 @@ class ATSMainWindow(QMainWindow):
                 try:
                     effective_batch = batch_codes or getattr(self, "_last_batch_signal_codes", None)
                     self._detail_dialog.switch_to_code(code_clean, name, batch_codes=effective_batch)
-                    self._detail_dialog.show()
-                    self._detail_dialog.raise_()
-                    self._detail_dialog.activateWindow()
+                    try:
+                        from ats.alert_notifier import _bring_window_only_to_front
+                        _bring_window_only_to_front(self._detail_dialog)
+                    except Exception:
+                        self._detail_dialog.show()
+                        self._detail_dialog.raise_()
+                        self._detail_dialog.activateWindow()
                     return
                 except RuntimeError:
                     self._detail_dialog = None
@@ -4024,9 +4028,13 @@ class ATSMainWindow(QMainWindow):
                 
         # Launch detail dialog as non-modal so it can snap and auto-hide
         self._detail_dialog = StockDetailDialog(code, name, df_row, context_info, parent=self, batch_codes=batch_codes)
-        self._detail_dialog.show()
-        self._detail_dialog.raise_()
-        self._detail_dialog.activateWindow()
+        try:
+            from ats.alert_notifier import _bring_window_only_to_front
+            _bring_window_only_to_front(self._detail_dialog)
+        except Exception:
+            self._detail_dialog.show()
+            self._detail_dialog.raise_()
+            self._detail_dialog.activateWindow()
 
     def on_sector_clicked(self, name, member_codes=None):
         try:

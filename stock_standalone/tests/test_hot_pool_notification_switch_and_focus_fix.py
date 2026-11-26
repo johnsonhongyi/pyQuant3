@@ -435,3 +435,87 @@ def test_desktop_header_sort_pages_and_mouse_navigation(qapp, monkeypatch):
     assert dlg._hp_page == 0 and page.count() == 1 and codes() == ["000001"]
     dlg._hp_options_timer.stop()
     dlg.close()
+
+
+def test_toast_click_never_raises_ats_main_window(qapp, monkeypatch):
+    """验证点击语音报警弹窗（龙头突击/每日天梯/梯度热榜/主窗信号）只唤醒详情窗口，绝不拉起或置前 ATSMainWindow。"""
+    from PyQt6.QtWidgets import QWidget
+
+    main_raised = []
+
+    class ATSMainWindow(QWidget):
+        def __init__(self):
+            super().__init__(None)
+            self.located = []
+            self.daily_limit_up_dialog = None
+            self.hot_sector_dialog = None
+
+        def showNormal(self):
+            main_raised.append("showNormal")
+
+        def show(self):
+            main_raised.append("show")
+
+        def raise_(self):
+            main_raised.append("raise_")
+
+        def activateWindow(self):
+            main_raised.append("activateWindow")
+
+        def locate_stock_in_tree(self, code, auto_popup=False):
+            self.located.append((code, auto_popup))
+
+    class DailyLimitUpDialog(QWidget):
+        def __init__(self):
+            super().__init__(None)
+            self.located = []
+
+        def locate_stock_in_table(self, code, auto_popup=False, reason=""):
+            self.located.append((code, auto_popup, reason))
+
+    class HotSectorLeaderboardDialog(QWidget):
+        def __init__(self):
+            super().__init__(None)
+            self.located = []
+
+        def locate_stock_in_table(self, code, auto_popup=False):
+            self.located.append((code, auto_popup))
+
+    main_win = ATSMainWindow()
+    ladder_dlg = DailyLimitUpDialog()
+    leader_dlg = HotSectorLeaderboardDialog()
+
+    # 1. Toast 默认带 WindowDoesNotAcceptFocus，避免点击/关闭产生焦点真空激活主窗
+    toast = InAppToastWidget("⭐ 每日天梯", "【逻辑】: 测试", code="600519", parent=None, source="每日天梯")
+    assert bool(toast.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+    assert toast.source_text == "每日天梯"
+    toast.close()
+
+    # 2. 即使 parent 误传入 ATSMainWindow 或 None，source="每日天梯" 仍精确路由到 DailyLimitUpDialog，不拉起主窗
+    activate_and_locate_target_window(main_win, "600519", "双加速", source="每日天梯")
+    assert ladder_dlg.located == [("600519", True, "双加速")]
+    assert main_raised == []
+
+    # 3. source="龙头突击" 精确路由到 HotSectorLeaderboardDialog（修正类名拼写后），不拉起主窗
+    activate_and_locate_target_window(None, "000001", "龙头先手", source="龙头突击")
+    assert leader_dlg.located == [("000001", True)]
+    assert main_raised == []
+
+    # 4. 即便目标确为 ATSMainWindow（如主窗触发的赛马/通达信详情弹窗），仅静默定位并弹出 StockDetailDialog，绝不拉起主窗
+    activate_and_locate_target_window(main_win, "300750", "赛马异动", source="")
+    assert main_win.located == [("300750", True)]
+    assert main_raised == []
+
+    # 5. DragonLeaderMonitorDialog 与主窗口 Win32 Owner 解耦
+    from ats.ui.dragon_monitor import DragonLeaderMonitorDialog
+    monkeypatch.setattr(DragonLeaderMonitorDialog, "_save_window_states", lambda self, **kw: None)
+    dragon_dlg = DragonLeaderMonitorDialog(parent=main_win)
+    dragon_dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
+    assert dragon_dlg.parent() is None
+    assert getattr(dragon_dlg, "_py_parent", None) is main_win
+    dragon_dlg.close()
+
+    leader_dlg.close()
+    ladder_dlg.close()
+    main_win.close()
+    qapp.processEvents()

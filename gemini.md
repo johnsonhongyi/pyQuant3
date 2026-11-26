@@ -7,6 +7,12 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 00:43 【修复ATS语音报警弹窗点击后顺带拉起ATSMainWindow的问题】(`stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/dragon_monitor.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/tests/test_hot_pool_notification_switch_and_focus_fix.py`)
+- [x] **【只显示详情/看板窗口，杜绝主窗口被动弹出或置前】**：
+  - `InAppToastWidget` 新增 `Qt.WindowType.WindowDoesNotAcceptFocus` 并透传 `source`，消除点击与关闭 Toast 瞬间 Windows 因焦点真空自动把 `ATSMainWindow` 提至前台的缺陷；
+  - `activate_and_locate_target_window` 精确按 `source` / `reason` 路由至 `DailyLimitUpDialog` / `HotSectorLeaderboardDialog`（同步修正 `"HotSectorLeaderboard"` 类名拼写错漏）/ `FusionLadderDialog`，且当目标解析为 `ATSMainWindow` 时严格禁止执行 `showNormal/show/raise_/activateWindow/SetForegroundWindow`，仅静默定位并由 `_bring_window_only_to_front` 仅拉起独立 `StockDetailDialog` 详情小窗；
+  - `DragonLeaderMonitorDialog` 改为 `super().__init__(None)` 独立顶层窗口，剥离 `ATSMainWindow` 的 Win32 Owner 依附；`pytest` 靶向聚焦与 Toast 回归（`test_hot_pool_notification_switch_and_focus_fix.py -k toast` 2 passed + `test_magnetic_dock_system.py -k alert_notifier` 1 passed）通过。
+
 ## 2026-11-27 00:28 【修复统一主卡/红黑榜信号触发价缺失并上线4表自动补价引擎】(`stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
 - [x] **【全链路补齐历史与当日信号触发价】**：
   - `UnifiedSignalLedger` 新增 `_resolve_sibling_trading_db()`、`_build_price_resolver()` 与 `repair_missing_prices_from_trading_db()`：按 `(trade_date, code)` 自动关联只读查询 `trading_signals.db` 四表（`live_signal_history` 最近时刻 → `signal_history` → `selection_history` → `signal_performance_journal`），并支持从 `reason` 显式标签（`现价=/触发价=/最新价=/价格=`）兜底解析；

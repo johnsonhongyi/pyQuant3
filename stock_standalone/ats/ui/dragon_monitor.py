@@ -80,7 +80,8 @@ class DragonLeaderMonitorDialog(QDialog, WindowMixin):
     code_clicked = pyqtSignal(str, str) # linkage
 
     def __init__(self, parent=None, restore_state=None):
-        super().__init__(parent)
+        super().__init__(None)  # [独立顶层解耦] 传入 None 剥离 Win32 HWND Owner 从属关系，防止弹出时拉起 ATSMainWindow
+        self._py_parent = parent
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle("🐉 2D/3D 加速龙头追踪器")
         self.setMinimumWidth(250)
@@ -798,18 +799,18 @@ class DragonLeaderMonitorDialog(QDialog, WindowMixin):
             return app.main_window
 
         # 1. Prioritize parent widgets possessing engine & _period_dfs
-        curr = self.parent()
+        curr = getattr(self, "_py_parent", None) or (self.parent() if hasattr(self, "parent") else None)
         while curr:
             if hasattr(curr, 'engine') and hasattr(curr.engine, '_period_dfs'):
                 return curr
-            curr = curr.parent()
+            curr = getattr(curr, "_py_parent", None) or (curr.parent() if hasattr(curr, "parent") else None)
             
         # 2. Check general parent linkage-capable widgets
-        curr = self.parent()
+        curr = getattr(self, "_py_parent", None) or (self.parent() if hasattr(self, "parent") else None)
         while curr:
             if hasattr(curr, 'link_stock') or hasattr(curr, 'on_stock_clicked'):
                 return curr
-            curr = curr.parent()
+            curr = getattr(curr, "_py_parent", None) or (curr.parent() if hasattr(curr, "parent") else None)
 
         # 3. Check top-level widgets, prioritize MultiPeriodDialog (possessing engine)
         app = QApplication.instance()
@@ -1044,13 +1045,13 @@ class DragonLeaderMonitorDialog(QDialog, WindowMixin):
             self._magnetic_dock.hide_to_edge()
 
     def _get_main_app(self):
-        curr = self.parent() if hasattr(self, 'parent') else None
+        curr = getattr(self, "_py_parent", None) or (self.parent() if hasattr(self, "parent") else None)
         from PyQt6.sip import isdeleted
         try:
             while curr:
                 if not isdeleted(curr) and curr.__class__.__name__ == 'ATSMainWindow':
                     return curr
-                curr = curr.parent() if hasattr(curr, 'parent') else None
+                curr = getattr(curr, "_py_parent", None) or (curr.parent() if hasattr(curr, "parent") else None)
         except Exception:
             pass
         from PyQt6.QtWidgets import QApplication

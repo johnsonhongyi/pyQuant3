@@ -161,17 +161,114 @@ def save_toast_screen_config(target_screen_index: Any = _UNSET_VAL, custom_pos: 
         logger.warning(f"Save toast config failed: {e}")
 
 
-def activate_and_locate_target_window(parent: Optional[Any], code: str = "", reason: str = ""):
-    """物理级唤醒、还原、展开并置顶目标通知窗口，并在其中高亮定位股票标的并触发联动"""
+def _find_or_open_dialog(app, cls_name: str, opener_method: str = "", attr_name: str = ""):
+    """只读查找已打开的独立详情窗口；必要时通过 ATSMainWindow 打开且绝不拉起主窗口。"""
+    if not app:
+        return None
+    try:
+        from PyQt6.sip import isdeleted
+    except Exception:
+        isdeleted = lambda _w: False
+
+    for w in app.topLevelWidgets():
+        try:
+            if not isdeleted(w) and getattr(getattr(w, "__class__", None), "__name__", "") == cls_name:
+                return w
+        except Exception:
+            continue
+
+    if not opener_method:
+        return None
+
+    for w in app.topLevelWidgets():
+        try:
+            if not isdeleted(w) and getattr(getattr(w, "__class__", None), "__name__", "") == "ATSMainWindow":
+                opener = getattr(w, opener_method, None)
+                if callable(opener):
+                    ret = opener()
+                    if ret is not None and not isdeleted(ret):
+                        return ret
+                    if attr_name:
+                        cand = getattr(w, attr_name, None)
+                        if cand is not None and not isdeleted(cand):
+                            return cand
+                break
+        except Exception:
+            continue
+
+    for w in app.topLevelWidgets():
+        try:
+            if not isdeleted(w) and getattr(getattr(w, "__class__", None), "__name__", "") == cls_name:
+                return w
+        except Exception:
+            continue
+    return None
+
+
+def _bring_window_only_to_front(target_p: Any) -> None:
+    """仅唤醒并置前目标详情/看板窗口本身，绝不附带拉起主窗口。"""
+    if target_p is None:
+        return
+    try:
+        # 最小化还原
+        if hasattr(target_p, 'isMinimized') and target_p.isMinimized():
+            target_p.showNormal()
+
+        # 隐藏恢复
+        if hasattr(target_p, 'isHidden') and target_p.isHidden():
+            target_p.show()
+        elif hasattr(target_p, 'isVisible') and not target_p.isVisible():
+            target_p.show()
+
+        # 边缘磁吸收起 (Magnetic Snap Auto Hide) 展开
+        if getattr(target_p, 'is_hidden_state', False):
+            if hasattr(target_p, 'show_normal_position'):
+                target_p.show_normal_position()
+            elif hasattr(target_p, '_expand_window'):
+                target_p._expand_window()
+            elif hasattr(target_p, '_expand_from_snap'):
+                target_p._expand_from_snap()
+            else:
+                target_p.showNormal()
+
+        target_p.show()
+        target_p.raise_()
+        target_p.activateWindow()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                hwnd = int(target_p.winId())
+                user32 = ctypes.windll.user32
+                fore_hwnd = user32.GetForegroundWindow()
+                fore_thread = user32.GetWindowThreadProcessId(fore_hwnd, None)
+                curr_thread = ctypes.windll.kernel32.GetCurrentThreadId()
+                if fore_thread and fore_thread != curr_thread:
+                    user32.AttachThreadInput(curr_thread, fore_thread, True)
+                    try:
+                        user32.BringWindowToTop(hwnd)
+                        user32.SetForegroundWindow(hwnd)
+                        user32.SetFocus(hwnd)
+                    finally:
+                        user32.AttachThreadInput(curr_thread, fore_thread, False)
+                else:
+                    user32.BringWindowToTop(hwnd)
+                    user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+    except Exception as e_w:
+        logger.debug(f"Activate target window error: {e_w}")
+
+
+def activate_and_locate_target_window(parent: Optional[Any], code: str = "", reason: str = "", source: str = ""):
+    """精确唤醒目标详情/看板窗口并在其中高亮定位股票，绝不把 ATS 主窗口拉起或提到最前。"""
     if not HAS_PYQT:
         return
-    
-    app = QApplication.instance()
-    target_p = parent
-    if "梯度热榜" in str(reason) and getattr(target_p, '__class__', None).__name__ != "FusionLadderDialog":
-        target_p = None
 
-    # 1. 如果没有 parent 或已被 C++ 销毁，尝试在活跃顶层窗口中寻找
+    app = QApplication.instance()
+    src_s = str(source or "").strip()
+    rsn_s = str(reason or "").strip()
+    target_p = parent
+
     if target_p is not None:
         try:
             from PyQt6.sip import isdeleted
@@ -180,96 +277,64 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
         except Exception:
             pass
 
+    def _cls_name(w: Any) -> str:
+        return getattr(getattr(w, "__class__", None), "__name__", "") if w is not None else ""
+
+    is_hot_pool = (src_s == "梯度热榜") or ("梯度热榜" in rsn_s)
+    is_fusion_launch = (src_s == "融合梯度主升")
+    is_ladder = (src_s == "每日天梯") or ("每日天梯" in rsn_s)
+    is_hot_sector = (src_s in ("龙头突击", "赛道热榜")) or ("龙头突击" in rsn_s)
+
+    if is_hot_pool and _cls_name(target_p) != "FusionLadderDialog":
+        target_p = _find_or_open_dialog(app, "FusionLadderDialog", "open_fusion_ladder")
+    elif is_fusion_launch and _cls_name(target_p) != "FusionLadderDialog":
+        existing_fusion = _find_or_open_dialog(app, "FusionLadderDialog")
+        if existing_fusion is not None:
+            target_p = existing_fusion
+    elif is_ladder and _cls_name(target_p) != "DailyLimitUpDialog":
+        target_p = _find_or_open_dialog(
+            app, "DailyLimitUpDialog", "open_daily_limit_up_analyzer", attr_name="daily_limit_up_dialog"
+        )
+    elif is_hot_sector and _cls_name(target_p) != "HotSectorLeaderboardDialog":
+        target_p = _find_or_open_dialog(
+            app, "HotSectorLeaderboardDialog", "open_hot_sector_leaderboard", attr_name="hot_sector_dialog"
+        )
+
+    # 1. 若仍无目标窗口，优先在已打开的非主控详情看板中寻找，绝不主动用 ATSMainWindow 顶替详情窗抢占前台
     if target_p is None and app:
-        # 梯度热榜信号：优先精准定向检索 FusionLadderDialog
-        is_hp = ("梯度热榜" in str(reason))
-        if is_hp:
+        active_w = app.activeWindow()
+        active_cls = _cls_name(active_w)
+        if active_w and active_cls not in ("InAppToastWidget", "ATSMainWindow"):
+            target_p = active_w
+        else:
             for w in app.topLevelWidgets():
-                if getattr(w, '__class__', None).__name__ == "FusionLadderDialog":
+                if w.isVisible() and _cls_name(w) in (
+                    "DailyLimitUpDialog", "HotSectorLeaderboardDialog", "MultiPeriodDialog",
+                    "IPOSubnewDetectorDialog", "IPOCommandRoomDialog", "FusionLadderDialog",
+                    "DragonLeaderMonitorDialog",
+                ):
                     target_p = w
                     break
             if target_p is None:
-                for w in app.topLevelWidgets():
-                    if getattr(w, '__class__', None).__name__ == "ATSMainWindow":
-                        if hasattr(w, "open_fusion_ladder"):
-                            try:
-                                target_p = w.open_fusion_ladder()
-                            except Exception:
-                                pass
-                        break
+                target_p = _find_or_open_dialog(app, "ATSMainWindow")
 
-        if target_p is None:
-            active_w = app.activeWindow()
-            if active_w and getattr(active_w, '__class__', None).__name__ != "InAppToastWidget":
-                target_p = active_w
-            else:
-                for w in app.topLevelWidgets():
-                    if w.isVisible() and getattr(w, '__class__', None).__name__ in (
-                        "DailyLimitUpDialog", "HotSectorLeaderboard", "MultiPeriodDialog", "ATSMainWindow",
-                        "IPOSubnewDetectorDialog", "IPOCommandRoomDialog", "FusionLadderDialog"
-                    ):
-                        target_p = w
-                        break
-
-    # 2. 物理级唤醒与置顶展示
-    if target_p is not None:
-        try:
-            # 最小化还原
-            if hasattr(target_p, 'isMinimized') and target_p.isMinimized():
-                target_p.showNormal()
-            
-            # 隐藏恢复
-            if hasattr(target_p, 'isHidden') and target_p.isHidden():
-                target_p.show()
-            elif hasattr(target_p, 'isVisible') and not target_p.isVisible():
-                target_p.show()
-
-            # 边缘磁吸收起 (Magnetic Snap Auto Hide) 展开
-            if getattr(target_p, 'is_hidden_state', False):
-                if hasattr(target_p, 'show_normal_position'):
-                    target_p.show_normal_position()
-                elif hasattr(target_p, '_expand_window'):
-                    target_p._expand_window()
-                elif hasattr(target_p, '_expand_from_snap'):
-                    target_p._expand_from_snap()
-                else:
-                    target_p.showNormal()
-
-            target_p.show()
-            target_p.raise_()
-            target_p.activateWindow()
-            if sys.platform == "win32":
-                try:
-                    import ctypes
-                    hwnd = int(target_p.winId())
-                    user32 = ctypes.windll.user32
-                    fore_hwnd = user32.GetForegroundWindow()
-                    fore_thread = user32.GetWindowThreadProcessId(fore_hwnd, None)
-                    curr_thread = ctypes.windll.kernel32.GetCurrentThreadId()
-                    if fore_thread != curr_thread:
-                        user32.AttachThreadInput(curr_thread, fore_thread, True)
-                        user32.SetForegroundWindow(hwnd)
-                        user32.SetFocus(hwnd)
-                        user32.AttachThreadInput(curr_thread, fore_thread, False)
-                    else:
-                        user32.SetForegroundWindow(hwnd)
-                except Exception:
-                    pass
-        except Exception as e_w:
-            logger.debug(f"Activate target window error: {e_w}")
+    # 2. 物理级唤醒与置顶展示：仅唤醒独立详情/看板窗口；若目标为 ATSMainWindow，禁止拉起或置前主窗口！
+    is_main_window = (_cls_name(target_p) == "ATSMainWindow")
+    if target_p is not None and not is_main_window:
+        _bring_window_only_to_front(target_p)
 
     # 3. 股票联动与定位
     if code:
         code_str = str(code).strip().zfill(6)
-        p_name = getattr(target_p, '__class__', None).__name__ if target_p else "None"
+        p_name = _cls_name(target_p) or "None"
         logger.info(f"🎯 [TOAST_LINK] 直达唤醒来源窗口 [{p_name}] 并高亮定位标的: {code_str}")
 
         if target_p is not None:
             # 若目标为天梯热榜对话框且无 locate_stock_in_table 时兜底切换 Tab 1
-            if getattr(target_p, '__class__', None).__name__ == "FusionLadderDialog" and not hasattr(target_p, 'locate_stock_in_table'):
+            if p_name == "FusionLadderDialog" and not hasattr(target_p, 'locate_stock_in_table'):
                 if hasattr(target_p, "tabs") and hasattr(target_p.tabs, "setCurrentIndex"):
                     target_p.tabs.setCurrentIndex(1)
-            # 优先 locate_stock_in_table (DailyLimitUpDialog, HotSectorLeaderboard, MultiPeriodDialog, FusionLadderDialog)
+            # 优先 locate_stock_in_table (DailyLimitUpDialog, HotSectorLeaderboardDialog, MultiPeriodDialog, FusionLadderDialog)
             if hasattr(target_p, 'locate_stock_in_table'):
                 try:
                     target_p.locate_stock_in_table(code_str, auto_popup=True, reason=reason)
@@ -281,7 +346,7 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
                 except Exception as e_loc:
                     logger.warning(f"locate_stock_in_table error: {e_loc}")
 
-            # ATS 主窗口使用 locate_stock_in_tree
+            # ATS 主窗口：仅静默定位并弹出独立 StockDetailDialog 详情小窗，绝不拉起 ATSMainWindow 本身
             elif hasattr(target_p, 'locate_stock_in_tree'):
                 try:
                     target_p.locate_stock_in_tree(code_str, auto_popup=True)
@@ -301,7 +366,7 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
     _custom_pos: Optional[Tuple[int, int]] = None  # 跨屏幕自定义持久化坐标 (全局记忆)
     _target_screen_index: Optional[int] = None
 
-    def __init__(self, title, message, code="", parent=None):
+    def __init__(self, title, message, code="", parent=None, source: str = ""):
         if not HAS_PYQT:
             return
         super().__init__(None) # 使用独立 Tool 浮窗，全屏幕弹出，支持自由跨屏拖动
@@ -314,7 +379,13 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         self.target_parent = parent
         self.title_text = title
         self.message_text = message
-        self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.source_text = str(source or "").strip()
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         
@@ -504,8 +575,9 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
             parent = getattr(self, 'target_parent', None) or self.parent()
             code = self.code
             reason = getattr(self, 'message_text', '')
+            source = getattr(self, 'source_text', '')
 
-            # 🛡️ 先隐藏自身并关闭释放 Windows 焦点栈，杜绝关闭 Tool 浮窗时的操作系统焦点竞争与失焦卡顿
+            # 🛡️ Toast 已配置 WindowDoesNotAcceptFocus，不会抢占/回落焦点；先关闭自身并释放队列，20ms 后激活目标详情窗口
             try:
                 self.hide()
                 self.close()
@@ -518,11 +590,11 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
                 notifier._current_toast = None
                 notifier._is_busy = False
 
-            # 异步调度 20ms：待 Toast 完全退出 Windows 焦点栈后，激活目标窗口并定位联动
+            # 异步调度 20ms：激活目标详情窗口并定位联动
             if HAS_PYQT:
-                QTimer.singleShot(20, lambda: activate_and_locate_target_window(parent, code, reason))
+                QTimer.singleShot(20, lambda: activate_and_locate_target_window(parent, code, reason, source=source))
             else:
-                activate_and_locate_target_window(parent, code, reason)
+                activate_and_locate_target_window(parent, code, reason, source=source)
         super().mouseReleaseEvent(event)
 
 
@@ -577,6 +649,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._last_global_ts = 0.0 # 全局冷却
         self._last_notified_code = None
         self._last_parent = None
+        self._last_source = ""
         
         # 串行轮播通知队列
         import collections
@@ -932,7 +1005,12 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             return
         code = self._last_notified_code
         logger.info(f"🎯 [TRAY_CLICK] 用户点击 Windows 托盘 Toast 弹窗，直达唤醒并定位股票: {code}")
-        activate_and_locate_target_window(self._last_parent, code, "")
+        activate_and_locate_target_window(
+            self._last_parent,
+            code,
+            "",
+            source=getattr(self, "_last_source", ""),
+        )
 
     def notify_market_volume(self, summary: Dict[str, Any], parent=None):
         """统一推送大盘全市成交量与较同期变化定时播报 (右下角 Toast 弹窗与语音播报)
@@ -1297,8 +1375,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
             if self.is_toast_enabled() and HAS_PYQT and QApplication.instance():
                 try:
-                    target_p = parent if parent else QApplication.activeWindow()
-                    self._current_toast = InAppToastWidget(title, message, code='', parent=target_p)
+                    self._current_toast = InAppToastWidget(title, message, code='', parent=parent)
                     shown = True
                 except Exception as exc:
                     logger.warning(f"InAppToastWidget info failed: {exc}")
@@ -1339,8 +1416,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             toast_success = False
             if self.is_toast_enabled() and HAS_PYQT and QApplication.instance():
                 try:
-                    target_p = parent if parent else QApplication.activeWindow()
-                    self._current_toast = InAppToastWidget(title, message, code="", parent=target_p)
+                    self._current_toast = InAppToastWidget(title, message, code="", parent=parent)
                     toast_success = True
                 except Exception as e_toast:
                     logger.warning(f"InAppToastWidget market volume failed: {e_toast}")
@@ -1393,6 +1469,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
         self._last_notified_code = code_str
         self._last_parent = parent
+        self._last_source = str(source or "").strip()
 
         source_label = f" [{source}]" if source else ""
         title = f"⭐ 黄金特异信号{source_label}: {name} ({code_str})"
@@ -1404,8 +1481,9 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         toast_success = False
         if self.is_toast_enabled() and HAS_PYQT and QApplication.instance():
             try:
-                target_p = parent if parent else QApplication.activeWindow()
-                self._current_toast = InAppToastWidget(title, message, code=code_str, parent=target_p)
+                self._current_toast = InAppToastWidget(
+                    title, message, code=code_str, parent=parent, source=source
+                )
                 toast_success = True
             except Exception as e_toast:
                 logger.warning(f"InAppToastWidget failed: {e_toast}")
