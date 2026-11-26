@@ -1419,12 +1419,22 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         if hasattr(self, '_magnetic_dock') and self._magnetic_dock:
             self._magnetic_dock.on_window_closed()
         
+        if hasattr(self, 'unified_ledger_tab') and self.unified_ledger_tab is not None:
+            try:
+                self.unified_ledger_tab.save_layout_state(sync=False)
+            except Exception:
+                pass
         self._save_window_states(is_open=False)
         self._save_ui_state()
         self.stop()
         event.accept()
 
     def hideEvent(self, event):
+        if hasattr(self, 'unified_ledger_tab') and self.unified_ledger_tab is not None:
+            try:
+                self.unified_ledger_tab.save_layout_state(sync=False)
+            except Exception:
+                pass
         if getattr(self, "_dock_hiding_to_handle", False):
             super().hideEvent(event)
             return
@@ -2275,7 +2285,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.unified_ledger_tab = None
         try:
             from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget
-            self.unified_ledger_tab = UnifiedLedgerTabWidget(self)
+            self.unified_ledger_tab = UnifiedLedgerTabWidget(self, persist_prefix="tk_unified_ledger")
             self.unified_ledger_tab.code_clicked.connect(self.code_clicked.emit)
             self.tabs.addTab(self.unified_ledger_tab, "🎯 统一主卡/红黑榜")
         except Exception as _ul_tab_e:
@@ -5577,6 +5587,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                     break
                     
         table = self.tabs.currentWidget()
+        if table is not None and table is getattr(self, "unified_ledger_tab", None):
+            table.apply_text_filter(search_text)
+            return
         if not isinstance(table, QTableWidget): return
 
         # [PERF] 锁定渲染，防止 setRowHidden 触发联排重算

@@ -5,17 +5,22 @@ ats/ui/unified_ledger_tab.py — TK / ATS 共享只读「一票一主卡 + 实�
 工程原则：
 - 绝不在 Qt 主线程执行任何阻塞式 SQLite 读取或 Spool 归并；
 - 统一在后台 daemon 线程调用 UnifiedSignalLedger 只读 DTO 查询，再通过 pyqtSignal 回投主线程渲染；
+- 支持全列自由拖拽并跨会话自动持久化（独立配置文件，不被 window_config 覆盖，刷新数据绝不重置列宽）；
+- 支持像素级横向滚动、滚轮查看超长摘要/共振标签，并将中文关键信息优先置前展示；
 - 支持点击下方实证红黑榜路径联动过滤上方对应股票明细，双击/单击股票行发射 code_clicked 联动主界面；
 - 单一组件供 SignalDashboardPanel（TK）与 FusionLadderDialog（ATS）共用（DRY）。
 """
 
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -39,6 +44,135 @@ _TIER_COLORS = {
     "P2_WATCH": "#90A4AE",
 }
 
+_DEFAULT_CARDS_WIDTHS: List[int] = [68, 84, 96, 155, 68, 68, 92, 920]
+_DEFAULT_SCORECARD_WIDTHS: List[int] = [260, 96, 68, 78, 78, 78, 78, 68]
+
+_SIGNAL_CN_MAP: Dict[str, str] = {
+    "top_signal": "顶部信号",
+    "bull_trap_exit": "诱多离场",
+    "open_is_low": "开盘即低",
+    "strong_auction_open": "强力竞价",
+    "low_open_breakout": "低开突破",
+    "low_open_high_walk": "低开高走",
+    "BREAKOUT_STAR": "起跳新星",
+    "AUCTION_SNIPER": "竞价狙击",
+    "TAIL_LURKING": "尾盘潜伏",
+    "auction_high_open": "竞价高开",
+    "high_drop": "冲高回落",
+    "bear_trap_reversal": "陷阱反转",
+    "master_momentum": "主力动能",
+    "pullback_upper": "回踩上沿",
+    "gap_up": "跳空高开",
+    "MOMENTUM": "动能",
+    "ALERT": "预警",
+    "PATTERN": "形态",
+    "TAKE_PROFIT": "持仓止盈",
+    "STOP_LOSS": "持仓止损",
+    "TIME_STOP": "时间止损",
+}
+
+
+def _is_pytest() -> bool:
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+
+
+def _default_layout_config_path() -> str:
+    if _is_pytest():
+        return str(Path(tempfile.gettempdir()) / "ats_test_unified_ledger_layout.json")
+    try:
+        from sys_utils import get_app_root, get_conf_path
+
+        return get_conf_path("unified_ledger_layout.json", get_app_root())
+    except Exception:
+        return "unified_ledger_layout.json"
+
+
+def format_card_summary_and_badges(
+    summary: str,
+    badges: List[str],
+    stock_name: str = "",
+) -> Tuple[str, str]:
+    """将核心中文摘要放在最前面，其次附带中文可读化共振标签，返回 (display_text, tooltip_text)。"""
+    clean_sum = str(summary or "").strip()
+    name_s = str(stock_name or "").strip()
+    if name_s and clean_sum.startswith(name_s + " "):
+        clean_sum = clean_sum[len(name_s) + 1 :].strip()
+
+    raw_badges = [str(b).strip() for b in (badges or []) if str(b).strip()]
+    cn_badges: List[str] = []
+    seen: set = set()
+    for b in raw_badges:
+        label = _SIGNAL_CN_MAP.get(b, b)
+        if label not in seen:
+            seen.add(label)
+            cn_badges.append(label)
+
+    badges_str = ", ".join(cn_badges)
+    if clean_sum and cn_badges:
+        # 若摘要本身仅等于单一标签文本则不重复拼接
+        if clean_sum in raw_badges or clean_sum in cn_badges:
+            display = f"{clean_sum}  |  共振({len(cn_badges)}): {badges_str}" if len(cn_badges) > 1 else clean_sum
+        else:
+            display = f"{clean_sum}  |  共振({len(cn_badges)}): {badges_str}"
+    elif clean_sum:
+        display = clean_sum
+    elif cn_badges:
+        display = f"共振({len(cn_badges)}): {badges_str}"
+    else:
+        display = "--"
+
+    tip_lines: List[str] = []
+    if clean_sum:
+        tip_lines.append(clean_sum)
+    if raw_badges:
+        pairs = [f"{_SIGNAL_CN_MAP[b]}({b})" if b in _SIGNAL_CN_MAP else b for b in raw_badges]
+        tip_lines.append(f"共振信号({len(raw_badges)}): " + ", ".join(pairs))
+    tooltip = "\n".join(tip_lines) if tip_lines else display
+    return display, tooltip
+
+
+class _HorizontalWheelFilter(QObject):
+    """增强表格水平滚轮：支持原生水平滚轮、Shift+滚轮、表头滚轮及无垂直溢出时普通滚轮横向平滑滚动。"""
+
+    def __init__(self, table: QTableWidget):
+        super().__init__(table)
+        self._table = table
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() != QEvent.Type.Wheel:
+            return False
+        hbar = self._table.horizontalScrollBar()
+        if hbar is None or hbar.maximum() <= 0:
+            return False
+
+        pixel_delta = event.pixelDelta()
+        angle_delta = event.angleDelta()
+        mods = event.modifiers()
+
+        dx = int(pixel_delta.x()) if not pixel_delta.isNull() else int(angle_delta.x())
+        dy = int(pixel_delta.y()) if not pixel_delta.isNull() else int(angle_delta.y())
+
+        # 1. 原生触控板/横向滚轮明确触发横移
+        if abs(dx) > 0 and abs(dx) >= abs(dy):
+            hbar.setValue(hbar.value() - int(dx / 2 if pixel_delta.isNull() else dx))
+            event.accept()
+            return True
+
+        vbar = self._table.verticalScrollBar()
+        no_vertical_scroll = (vbar is None) or (vbar.maximum() <= 0)
+        on_header = obj is self._table.horizontalHeader()
+        shift_held = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+
+        # 2. 按住 Shift+滚轮、鼠标在表头滚动，或行较少无需竖直滚动时，普通滚轮直接控制水平滚动
+        if dy != 0 and (shift_held or on_header or no_vertical_scroll):
+            step = int(dy / 2) if pixel_delta.isNull() else int(dy)
+            if step == 0:
+                step = 24 if dy > 0 else -24
+            hbar.setValue(hbar.value() - step)
+            event.accept()
+            return True
+        return False
+
 
 class UnifiedLedgerTabWidget(QWidget):
     """只读「一票一主卡 + 实证红黑榜」共享视图。"""
@@ -51,9 +185,13 @@ class UnifiedLedgerTabWidget(QWidget):
         parent: Optional[QWidget] = None,
         db_path: Optional[str | Path] = None,
         auto_refresh_ms: int = 30000,
+        persist_prefix: str = "unified_ledger",
+        layout_config_path: Optional[str | Path] = None,
     ):
         super().__init__(parent)
         self._db_path = db_path
+        self._persist_prefix = str(persist_prefix or "unified_ledger").strip()
+        self._layout_config_path = str(layout_config_path) if layout_config_path else _default_layout_config_path()
         self._load_lock = threading.Lock()
         self._loading = False
         self._pending_refresh = False
@@ -61,8 +199,16 @@ class UnifiedLedgerTabWidget(QWidget):
         self._selected_route: str = ""
         self._updating_dates = False
         self._is_closing = False
+        self._splitter_restored = False
+        self._search_keyword: str = ""
+
+        self._splitter_save_timer = QTimer(self)
+        self._splitter_save_timer.setSingleShot(True)
+        self._splitter_save_timer.setInterval(350)
+        self._splitter_save_timer.timeout.connect(self._save_splitter_state)
 
         self._build_ui()
+        self._setup_persistence()
         self._data_ready.connect(self._apply_payload)
 
         self._timer = QTimer(self)
@@ -75,6 +221,29 @@ class UnifiedLedgerTabWidget(QWidget):
         if self._db_path is not None:
             return get_unified_ledger(self._db_path)
         return get_unified_ledger()
+
+    def _configure_table_common(self, tbl: QTableWidget, default_widths: List[int]) -> None:
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.verticalHeader().setVisible(False)
+        tbl.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        tbl.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        tbl.setTextElideMode(Qt.TextElideMode.ElideNone)
+        tbl.setWordWrap(False)
+
+        hdr = tbl.horizontalHeader()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionsMovable(True)
+        for col, w in enumerate(default_widths):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            tbl.setColumnWidth(col, w)
+
+        wfilter = _HorizontalWheelFilter(tbl)
+        tbl._hwheel_filter = wfilter
+        tbl.installEventFilter(wfilter)
+        tbl.viewport().installEventFilter(wfilter)
+        hdr.installEventFilter(wfilter)
 
     def _build_ui(self) -> None:
         root_layout = QVBoxLayout(self)
@@ -124,7 +293,7 @@ class UnifiedLedgerTabWidget(QWidget):
         bar.addWidget(self.btn_clear_route)
 
         bar.addStretch()
-        self.lbl_status = QLabel("就绪（点击下方红黑榜可联动查看个股）")
+        self.lbl_status = QLabel("就绪（点击下方红黑榜筛选个股 | Shift+滚轮/表头滚轮可横向看长摘要）")
         self.lbl_status.setStyleSheet("color: #aaa; font-size: 11px;")
         bar.addWidget(self.lbl_status)
         root_layout.addLayout(bar)
@@ -132,49 +301,145 @@ class UnifiedLedgerTabWidget(QWidget):
         table_style = (
             "QTableWidget { background-color: #0d121f; color: #e8eef7; gridline-color: #2a2d42; border: 1px solid #2a2d42; }"
             "QHeaderView::section { background-color: #1a1e2b; color: #cfd8dc; border: 1px solid #2a2d42; padding: 4px; }"
+            "QScrollBar:horizontal { height: 10px; background: #121725; margin: 0px; }"
+            "QScrollBar::handle:horizontal { background: rgba(110, 150, 210, 140); min-width: 36px; border-radius: 4px; }"
+            "QScrollBar::handle:horizontal:hover { background: rgba(140, 190, 255, 200); }"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }"
+            "QScrollBar:vertical { width: 8px; background: #121725; margin: 0px; }"
+            "QScrollBar::handle:vertical { background: rgba(160, 175, 200, 110); min-height: 28px; border-radius: 4px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
         )
 
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.setHandleWidth(4)
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.setHandleWidth(5)
 
         self.tbl_cards = QTableWidget(0, 8)
         self.tbl_cards.setHorizontalHeaderLabels(
-            ["代码", "名称", "分级", "主信号", "共振数", "最新价", "时间", "共振标签 / 摘要"]
+            ["代码", "名称", "分级", "主信号", "共振数", "最新价", "时间", "摘要 / 共振标签 (Shift+滚轮横移)"]
         )
-        self.tbl_cards.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tbl_cards.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_cards.verticalHeader().setVisible(False)
         self.tbl_cards.setStyleSheet(table_style)
-        h_cards = self.tbl_cards.horizontalHeader()
-        h_cards.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        h_cards.setStretchLastSection(True)
-        for col, w in enumerate((68, 82, 92, 160, 58, 70, 96)):
-            self.tbl_cards.setColumnWidth(col, w)
+        self._configure_table_common(self.tbl_cards, _DEFAULT_CARDS_WIDTHS)
         self.tbl_cards.itemClicked.connect(self._on_card_item_activated)
         self.tbl_cards.itemDoubleClicked.connect(self._on_card_item_activated)
-        splitter.addWidget(self.tbl_cards)
+        self.splitter.addWidget(self.tbl_cards)
 
         self.tbl_scorecard = QTableWidget(0, 8)
         self.tbl_scorecard.setHorizontalHeaderLabels(
             ["信号路径 (点击筛选个股)", "建议分级", "样本数", "T+1胜率%", "T+1均高%", "T+1均收%", "T+3均收%", "盈亏比"]
         )
-        self.tbl_scorecard.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.tbl_scorecard.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.tbl_scorecard.verticalHeader().setVisible(False)
         self.tbl_scorecard.setStyleSheet(table_style)
-        h_sc = self.tbl_scorecard.horizontalHeader()
-        h_sc.setStretchLastSection(False)
-        h_sc.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col, w in enumerate((96, 62, 74, 74, 74, 74, 66), start=1):
-            h_sc.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
-            self.tbl_scorecard.setColumnWidth(col, w)
+        self._configure_table_common(self.tbl_scorecard, _DEFAULT_SCORECARD_WIDTHS)
         self.tbl_scorecard.itemClicked.connect(self._on_scorecard_row_clicked)
         self.tbl_scorecard.itemDoubleClicked.connect(self._on_scorecard_row_clicked)
-        splitter.addWidget(self.tbl_scorecard)
+        self.splitter.addWidget(self.tbl_scorecard)
 
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        root_layout.addWidget(splitter)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        self.splitter.splitterMoved.connect(lambda *_: self._splitter_save_timer.start())
+        root_layout.addWidget(self.splitter)
+
+    def _setup_persistence(self) -> None:
+        """复用系统统一的 setup_header_persistence 持久化两张表列宽与列序，不与 window_config 互斥覆盖。"""
+        try:
+            from ats.ui.styles import setup_header_persistence
+
+            setup_header_persistence(
+                self.tbl_cards,
+                config_key=f"{self._persist_prefix}_cards_state",
+                default_widths=list(_DEFAULT_CARDS_WIDTHS),
+                storage_path=self._layout_config_path,
+                save_on_change=True,
+            )
+            setup_header_persistence(
+                self.tbl_scorecard,
+                config_key=f"{self._persist_prefix}_scorecard_state",
+                default_widths=list(_DEFAULT_SCORECARD_WIDTHS),
+                storage_path=self._layout_config_path,
+                save_on_change=True,
+            )
+        except Exception:
+            pass
+
+    def _save_splitter_state(self) -> None:
+        if self._is_closing or not self._splitter_restored:
+            return
+        try:
+            from ats.ui.styles import save_config_nodes_async
+
+            sizes = self.splitter.sizes()
+            if sizes and sum(sizes) > 0:
+                save_config_nodes_async(
+                    {f"{self._persist_prefix}_splitter_sizes": sizes},
+                    config_path=self._layout_config_path,
+                )
+        except Exception:
+            pass
+
+    def _restore_splitter_state(self) -> None:
+        if self._splitter_restored:
+            return
+        self._splitter_restored = True
+        try:
+            from ats.ui.styles import load_config_node
+
+            sizes = load_config_node(
+                f"{self._persist_prefix}_splitter_sizes",
+                None,
+                config_path=self._layout_config_path,
+            )
+            if isinstance(sizes, list) and len(sizes) == 2 and all(isinstance(x, int) and x > 20 for x in sizes):
+                self.splitter.setSizes(sizes)
+        except Exception:
+            pass
+
+    def save_layout_state(self, sync: bool = False) -> None:
+        """主动保存当前两张表列宽与上下分栏比例。"""
+        for tbl in (self.tbl_cards, self.tbl_scorecard):
+            fn = getattr(tbl, "save_header_state", None)
+            if callable(fn):
+                try:
+                    fn(sync=sync)
+                except Exception:
+                    pass
+        if self._splitter_restored:
+            try:
+                from ats.ui.styles import save_config_nodes_async
+
+                sizes = self.splitter.sizes()
+                if sizes and sum(sizes) > 0:
+                    save_config_nodes_async(
+                        {f"{self._persist_prefix}_splitter_sizes": sizes},
+                        config_path=self._layout_config_path,
+                    )
+            except Exception:
+                pass
+
+    def apply_text_filter(self, keyword: str) -> int:
+        """按代码/名称/主信号/中文摘要关键词对上方主卡表格执行行级过滤，返回命中行数。"""
+        kw = str(keyword or "").strip().lower()
+        self._search_keyword = kw
+        pure_kw = kw.replace("sh", "").replace("sz", "").replace("bj", "")
+        matched = 0
+        for r in range(self.tbl_cards.rowCount()):
+            if not kw:
+                self.tbl_cards.setRowHidden(r, False)
+                matched += 1
+                continue
+            code = (self.tbl_cards.item(r, 0).text() if self.tbl_cards.item(r, 0) else "").lower()
+            name = (self.tbl_cards.item(r, 1).text() if self.tbl_cards.item(r, 1) else "").lower()
+            sig = (self.tbl_cards.item(r, 3).text() if self.tbl_cards.item(r, 3) else "").lower()
+            desc = (self.tbl_cards.item(r, 7).text() if self.tbl_cards.item(r, 7) else "").lower()
+            ok = bool(
+                (pure_kw and pure_kw in code)
+                or (kw in code)
+                or (kw in name)
+                or (kw in sig)
+                or (kw in desc)
+            )
+            self.tbl_cards.setRowHidden(r, not ok)
+            if ok:
+                matched += 1
+        return matched
 
     def _on_date_changed(self, _index: int) -> None:
         if not self._updating_dates:
@@ -219,17 +484,21 @@ class UnifiedLedgerTabWidget(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._restore_splitter_state()
         if not self._timer.isActive() and self._timer.interval() > 0:
             self._timer.start()
         self.refresh_async(ingest=True)
 
     def hideEvent(self, event) -> None:
+        self.save_layout_state(sync=False)
         if self._timer.isActive():
             self._timer.stop()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
         self._is_closing = True
+        self._splitter_save_timer.stop()
+        self.save_layout_state(sync=False)
         if self._timer.isActive():
             self._timer.stop()
         super().closeEvent(event)
@@ -314,7 +583,7 @@ class UnifiedLedgerTabWidget(QWidget):
             self._updating_dates = False
 
     def render_payload(self, payload: Dict[str, Any]) -> None:
-        """将已查询的 DTO 批量落表（可在主线程及单元测试直接调用）。"""
+        """将已查询的 DTO 批量落表（不改动列宽，确保用户手动调节的列宽持久保留）。"""
         if payload.get("error"):
             self.lbl_status.setText(f"加载失败: {payload['error']}")
             return
@@ -336,16 +605,20 @@ class UnifiedLedgerTabWidget(QWidget):
             for r, c in enumerate(cards):
                 tier = str(c.get("priority_tier") or "P2_WATCH")
                 color = QColor(_TIER_COLORS.get(tier, "#CFD8DC"))
-                badges = ",".join(c.get("confluence_badges") or [])
-                summary = str(c.get("summary") or "")
-                desc = f"[{badges}] {summary}".strip() if badges else summary
+                stock_name = str(c.get("name") or "")
+                desc, tip = format_card_summary_and_badges(
+                    summary=str(c.get("summary") or ""),
+                    badges=list(c.get("confluence_badges") or []),
+                    stock_name=stock_name,
+                )
                 px = float(c.get("price") or 0.0)
                 px_txt = f"{px:.2f}" if px > 0 else "--"
+                primary_sig = str(c.get("primary_signal") or "")
                 vals = (
                     str(c.get("code") or ""),
-                    str(c.get("name") or ""),
+                    stock_name,
                     tier,
-                    str(c.get("primary_signal") or ""),
+                    primary_sig,
                     str(c.get("event_count") or 1),
                     px_txt,
                     str(c.get("time_str") or "--:--:--"),
@@ -355,12 +628,19 @@ class UnifiedLedgerTabWidget(QWidget):
                     it = QTableWidgetItem(text)
                     if col in (0, 2):
                         it.setForeground(QBrush(color))
+                    if col == 3 and primary_sig in _SIGNAL_CN_MAP:
+                        it.setToolTip(f"{_SIGNAL_CN_MAP[primary_sig]} ({primary_sig})")
+                    if col == 7:
+                        it.setToolTip(tip)
                     if col in (4, 5, 6):
                         it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     self.tbl_cards.setItem(r, col, it)
         finally:
             self.tbl_cards.blockSignals(False)
             self.tbl_cards.setUpdatesEnabled(True)
+
+        if self._search_keyword:
+            self.apply_text_filter(self._search_keyword)
 
         # 2. 渲染红黑榜
         self.tbl_scorecard.setUpdatesEnabled(False)
@@ -372,8 +652,9 @@ class UnifiedLedgerTabWidget(QWidget):
                 color = QColor(_TIER_COLORS.get(tier, "#CFD8DC"))
                 t3 = s.get("avg_t3_close_pct")
                 t3_str = f"{float(t3):+.2f}" if t3 is not None else "--"
+                route_id = str(s.get("route_id") or "")
                 vals = (
-                    str(s.get("route_id") or ""),
+                    route_id,
                     tier,
                     str(s.get("sample_count") or 0),
                     f"{float(s.get('win_rate') or 0.0) * 100.0:.1f}",
@@ -386,6 +667,11 @@ class UnifiedLedgerTabWidget(QWidget):
                     it = QTableWidgetItem(text)
                     if col in (0, 1):
                         it.setForeground(QBrush(color))
+                    if col == 0:
+                        sig_part = route_id.split(":", 1)[-1]
+                        cn = _SIGNAL_CN_MAP.get(sig_part)
+                        if cn:
+                            it.setToolTip(f"{cn} | {route_id}\n单击此行可筛选上方对应个股")
                     if col >= 2:
                         it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     self.tbl_scorecard.setItem(r, col, it)

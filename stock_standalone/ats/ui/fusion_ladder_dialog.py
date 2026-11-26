@@ -2467,7 +2467,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._unified_ledger_tab_index = -1
         try:
             from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget
-            self.unified_ledger_tab = UnifiedLedgerTabWidget(self)
+            self.unified_ledger_tab = UnifiedLedgerTabWidget(self, persist_prefix="ats_unified_ledger")
             self.unified_ledger_tab.code_clicked.connect(self._link_main_stock)
             self._unified_ledger_tab_index = self.tabs.addTab(self.unified_ledger_tab, "🎯 统一台账与红黑榜")
         except Exception as _ul_tab_exc:
@@ -2643,6 +2643,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
             return self.tbl_cross_day
         elif idx == 8:
             return self.tbl_paper_follow
+        elif idx == getattr(self, "_unified_ledger_tab_index", -1) and getattr(self, "unified_ledger_tab", None) is not None:
+            return self.unified_ledger_tab.tbl_cards
         return None
 
     def _apply_search_filter(self, target_tbl: Optional[QTableWidget] = None) -> None:
@@ -6748,6 +6750,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._is_closing = True
         if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
             self._magnetic_dock.on_window_closed()
+        if getattr(self, "unified_ledger_tab", None) is not None:
+            try:
+                self.unified_ledger_tab.save_layout_state(sync=False)
+            except Exception:
+                pass
         flush_options = getattr(self, "_flush_hot_pool_options", None)
         if flush_options is not None:
             flush_options()

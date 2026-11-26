@@ -7,6 +7,14 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-26 23:55 【统一主卡/红黑榜双端升级：全列自动持久化、滚轮横向查看长摘要及中文信息置前】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
+- [x] **【全列可拖拽 + 独立文件自动持久化（TK 与 ATS 统一设计且互不覆盖）】**：
+  - 取消原 `Stretch` / `setStretchLastSection(True)` 锁死，上下两张表全部列设为 `Interactive`，通过 `setup_header_persistence()` 分别以 `tk_unified_ledger` / `ats_unified_ledger` 前缀持久化至独立 `unified_ledger_layout.json`（含 `QSplitter` 上下高度比例），并在 `hideEvent`/`closeEvent` 显式保存、刷新数据时不再重置列宽；同步加宽 `共振数` 默认列宽避免截断。
+- [x] **【滚轮横向平滑查看长信息 + 中文关键摘要置前】**：
+  - 新增 `format_card_summary_and_badges()` 将核心中文理由放在最前面（去除重复股票名），常用英文 `signal_kind` 转为中文可读标签并配置完整 `ToolTip`；
+  - 开启 `ScrollPerPixel` + `ElideNone` + 默认 `920px` 摘要列宽触发横向滚动条，新增 `_HorizontalWheelFilter` 支持原生横向滚轮、`Shift+滚轮`、表头滚轮及无垂直溢出时普通滚轮横向查看，同步打通 TK 与 ATS 顶部搜索框文本过滤。
+- [x] **【Qt 面板测试 3 passed + 非 Qt 回归 26 passed（共 29 项）全部通过】**。
+
 ## 2026-11-26 23:15 【补齐近14日信号回填主卡、红黑榜点击联动过滤及列宽优化】(`stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
 - [x] **【打通盘后与实时主卡数据源断档】**：
   - `UnifiedSignalLedger` 新增 `backfill_events_from_signal_db()`、`ensure_recent_events_synced()`、`query_available_dates()`，并扩展 `query_primary_stock_cards(..., route_filter=..., fallback_recent_days=14)`；
