@@ -303,7 +303,8 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=psutil ^
     --include-module=tk_gil_monitor ^
     --include-module=tools.db_hygiene_and_settlement ^
-    --include-module=ats.unified_signal_ledger
+    --include-module=ats.unified_signal_ledger ^
+    --include-module=ats.resonance_funnel
 
 
 :: ===== Execute compilation =====

@@ -3718,10 +3718,84 @@ class StockLiveStrategy:
                 except Exception:
                     pass
             self._fusion_cross_map = cross_map
+            # 3. 高胜率共振漏斗旁路评估（仅 09:15-09:30 / 14:30-14:55 窗口激活，其余时段 <0.05ms）
+            self._step_resonance_funnel(df_all_data, cross_map, _fusion, now_ts)
         except Exception as e:
             logger.debug(f"[FUSION] 横截面刷新失败: {e}")
         finally:
             self._fusion_cross_lock.release()
+
+    def _step_resonance_funnel(
+        self,
+        df_all_data: pd.DataFrame,
+        cross_map: Dict[str, Dict[str, Any]],
+        fusion_shadow: Any,
+        now_ts: float,
+    ) -> None:
+        """旁路运行盘前80股潜伏池 + 09:25竞价狙击 + 14:30尾盘潜伏共振漏斗（绝不阻塞主链路）。"""
+        try:
+            from ats.resonance_funnel import ResonanceFunnelController
+
+            ctrl = getattr(self, "_resonance_funnel", None)
+            if ctrl is None:
+                ctrl = ResonanceFunnelController()
+                self._resonance_funnel = ctrl
+
+            hot_pool = getattr(fusion_shadow, "_hot_pool", None)
+            hot_pool_seats = getattr(hot_pool, "seats", None) if hot_pool is not None else None
+            regime = fusion_shadow.current_regime(now_ts) if hasattr(fusion_shadow, "current_regime") else None
+            last_veto = getattr(fusion_shadow, "last_veto_by_code", None)
+
+            selector_df = None
+            if not ctrl.get_core_pool() and getattr(self, "trading_logger", None) is not None:
+                try:
+                    day_str = time.strftime("%Y-%m-%d", time.localtime(now_ts))
+                    selector_df = self.trading_logger.get_selections_df(date=day_str)
+                except Exception:
+                    selector_df = None
+
+            cands = ctrl.step(
+                df_snap=df_all_data,
+                cross_map=cross_map,
+                regime=regime,
+                hot_pool_seats=hot_pool_seats,
+                selector_df=selector_df,
+                last_veto_by_code=last_veto,
+                now_ts=now_ts,
+            )
+            for cand in cands:
+                self._submit_resonance_alert(cand, now_ts=now_ts)
+        except Exception as exc:
+            logger.debug("[ResonanceFunnel] step skipped: %s", exc)
+
+    def _submit_resonance_alert(self, cand: Any, now_ts: Optional[float] = None) -> None:
+        """将共振漏斗核心 P1 候选投递至现有异步报警管道，统一复用防重播、UI 与语音。"""
+        try:
+            tag_label = "竞价狙击" if cand.window == "AUCTION_SNIPER" else "尾盘潜伏"
+            msg = f"🎯 [{tag_label}] {cand.name}({cand.code}) 分={cand.score:.0f} | {cand.reason}"
+            ts_str = datetime.datetime.fromtimestamp(float(now_ts or time.time())).strftime("%Y-%m-%d %H:%M:%S")
+            alert_ctx = {
+                "code": cand.code,
+                "name": cand.name,
+                "message": msg,
+                "action": "买入",
+                "price": float(cand.price or 0.0),
+                "resample": "d",
+                "is_priority": True,
+                "should_skip_ui": False,
+                "silent": False,
+                "grade": "S",
+                "score": float(cand.score or 0.0),
+                "timestamp_str": ts_str,
+                "sig_type_override": str(cand.signal_kind or cand.window),
+            }
+            if hasattr(self, "_io_executor") and self._io_executor:
+                if not getattr(self, "_is_stopping", False):
+                    self._io_executor.submit(self._async_alert_worker, alert_ctx)
+                return
+            self._async_alert_worker(alert_ctx)
+        except Exception as exc:
+            logger.debug("[ResonanceFunnel] submit alert skipped: %s", exc)
 
     def _fusion_refresh_depth(self, fetch_list) -> None:
         """兼容保留旧签名：不再发起 TDX 批量 TCP 快照请求，五档直接取自 df_all_data 内存行。"""
@@ -6112,10 +6186,12 @@ class StockLiveStrategy:
             # --- A. 信号持久化 (Log/DB/Queue) ---
             try:
                 from signal_message_queue import SignalMessageQueue, SignalMessage
-                sig_type = "ALERT"
-                if "起跳新星" in message: sig_type = "BREAKOUT_STAR"
-                elif "形态" in message or "PATTERN" in message: sig_type = "PATTERN"
-                elif is_priority: sig_type = "MOMENTUM"
+                sig_type = str(ctx.get('sig_type_override') or '').strip()
+                if not sig_type:
+                    sig_type = "ALERT"
+                    if "起跳新星" in message: sig_type = "BREAKOUT_STAR"
+                    elif "形态" in message or "PATTERN" in message: sig_type = "PATTERN"
+                    elif is_priority: sig_type = "MOMENTUM"
 
                 # ⭐ [PERF MOVED TO DB_QUEUE] 
                 # 写入策略数据库与交易日志库 改为异步队列投递，彻底不阻塞 Worker 线程

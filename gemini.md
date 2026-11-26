@@ -7,6 +7,14 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-26 21:12 【Node 1：盘前 80 股核心潜伏池 × 09:25 竞价狙击 + 14:30 尾盘潜伏高胜率共振漏斗】(`stock_standalone/ats/resonance_funnel.py`, `stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/stock_live_strategy.py`, `stock_standalone/tests/test_resonance_funnel.py`, `stock_standalone/nuitka_build_console_onlyClang.bat`, `stock_standalone/nuitka_build_console.bat`, `stock_standalone/instock_MonitorTK.spec`, `stock_standalone/instock_MonitorTK-ondir.spec`)
+- [x] **【新建多源盘前 80 股潜伏池与双黄金窗口漏斗 `ats/resonance_funnel.py`】**：
+  - 融合 `HotPool` 强势席位（`CORE_LEADER`/`TREND_WATCH`/`BOTTOM_WATCH`）、`InStock(9988)` 7 大策略表（同步缓存 + 离线/超时静默降级）及 `StockSelector` 选股，剔除 ST、5 日过热及低流动性标的并按共振分截断 Top 80；
+  - 上线 `check_regime_gate()` 大盘温度门控（`COOLING_EBB`/`OVERHEATED` 仅放行核心龙头，`ICE_COLD` 仅放行核心龙头/`Open≈Low`）与 `check_funnel_hard_veto()` 硬否决（封死涨停、远离 VWAP 追高、破位及 `FusionShadow` 120s 近期否决）；
+  - 落地 `evaluate_auction_sniper_candidates`（09:25–09:30）与 `evaluate_tail_lurking_candidates`（14:30–14:55）两大纯函数评估器及 `ResonanceFunnelController`（每日 P1 上限 10、每窗 Top 5、同股同窗去重、非阻塞后台补全）；
+  - `stock_live_strategy.py` 在 `_fusion_update_cross_section()` 旁路接入 `_step_resonance_funnel()` 并在 `_async_alert_worker()` 支持 `sig_type_override`，`P1_REDLIST_KINDS` 同步纳入 `AUCTION_SNIPER`/`TAIL_LURKING`，4 份 Nuitka/PyInstaller 脚本已同步注册 `ats.resonance_funnel`。
+- [x] **【自动化验证通过（21 passed in 27.62s）】**。
+
 ## 2026-11-26 20:30 【修复09:30误判强卖漏洞、精简统一台账V2、实证红黑榜降噪与买后退出引擎上线】(`stock_standalone/docs/tasks/2026-11-26_2030_异动统一台账与T+1共振盈利闭环精简实施方案V2.md`, `stock_standalone/trading_kernel/engine/decision_engine.py`, `stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/fusion/shadow.py`, `stock_standalone/stock_live_strategy.py`, `stock_standalone/ats/fusion/hot_pool.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`)
 - [x] **【根治 09:30 误判强卖（4.76% 胜率失真真因）】**：
   - 修复 `decision_engine.py:L946` 将任意 `action in {"SELL", "REDUCE"}` 普通策略信号一律误判为 `MANUAL_OVERRIDE`（绕过风控与 T+1 校验）的严重缺陷，现严格校验手工标识（`手工平仓`/`手工减仓`/`raw_reason`/`MANUAL_` 前缀/`force_manual`）。
