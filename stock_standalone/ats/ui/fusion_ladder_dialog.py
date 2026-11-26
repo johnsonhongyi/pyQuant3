@@ -2467,7 +2467,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
         self._unified_ledger_tab_index = -1
         try:
             from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget
-            self.unified_ledger_tab = UnifiedLedgerTabWidget(self, persist_prefix="ats_unified_ledger")
+            self.unified_ledger_tab = UnifiedLedgerTabWidget(
+                self,
+                persist_prefix="ats_unified_ledger",
+                df_provider=self._get_unified_ledger_live_df,
+                quote_provider=self._get_batch_quotes_snapshot,
+            )
             self.unified_ledger_tab.code_clicked.connect(self._link_main_stock)
             self.unified_ledger_tab.code_double_clicked.connect(self.open_sbc_chart)
             self.unified_ledger_tab.install_cards_context_menu(
@@ -3454,6 +3459,32 @@ class FusionLadderDialog(QWidget, WindowMixin):
         except Exception:
             pass
         return 0.0, 0.0, 0.0
+
+    def _get_unified_ledger_live_df(self):
+        """无锁只读获取 ATS 当前可用的最新内存行情 DataFrame（df_realtime / current_df）。"""
+        candidates = [
+            getattr(self, "_py_parent", None),
+            getattr(self, "parent_window", None),
+        ]
+        get_main = getattr(self, "_get_main_app", None)
+        if callable(get_main):
+            try:
+                mw = get_main()
+                if mw is not None and mw not in candidates:
+                    candidates.append(mw)
+            except Exception:
+                pass
+        for p_obj in candidates:
+            if p_obj is None:
+                continue
+            for attr in ("df_realtime", "current_df"):
+                try:
+                    df = getattr(p_obj, attr, None)
+                    if df is not None and not getattr(df, "empty", True):
+                        return df
+                except Exception:
+                    continue
+        return None
 
     def _get_batch_quotes_snapshot(self, codes: List[str]) -> Dict[str, Dict[str, float]]:
         """批量获取标的权威行情快照（通达信实时/收盘对齐），包含 price, high, low, last_close, day_pct"""

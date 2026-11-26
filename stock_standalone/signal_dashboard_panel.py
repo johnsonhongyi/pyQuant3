@@ -2285,7 +2285,11 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.unified_ledger_tab = None
         try:
             from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget
-            self.unified_ledger_tab = UnifiedLedgerTabWidget(self, persist_prefix="tk_unified_ledger")
+            self.unified_ledger_tab = UnifiedLedgerTabWidget(
+                self,
+                persist_prefix="tk_unified_ledger",
+                df_provider=self._get_unified_ledger_live_df,
+            )
             self.unified_ledger_tab.code_clicked.connect(self.code_clicked.emit)
             self.unified_ledger_tab.code_double_clicked.connect(lambda c, _n: self._show_stock_signal_details(c))
             # 复用信号面板标准右键菜单（查看信号明细 / 复制代码 / 设重点关注 / DNA 审计 / 战略关注）
@@ -5493,6 +5497,16 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         if hasattr(main_win, 'df_all'):
             return main_win.df_all
             
+        return None
+
+    def _get_unified_ledger_live_df(self):
+        """[DATA] 无锁只读获取当前最新内存行情 df（优先 df_all_realtime，回退 df_all）。"""
+        df_rt = self._get_df_all_realtime()
+        if df_rt is not None and not getattr(df_rt, 'empty', True):
+            return df_rt
+        df_snap = self._get_snapshot_df()
+        if df_snap is not None and not getattr(df_snap, 'empty', True):
+            return df_snap
         return None
 
     def _refresh_signal_dates(self, new_date=None):

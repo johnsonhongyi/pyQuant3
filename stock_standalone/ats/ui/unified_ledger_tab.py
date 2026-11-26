@@ -13,6 +13,7 @@ ats/ui/unified_ledger_tab.py — TK / ATS 共享只读「一票一主卡 + 实�
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import tempfile
@@ -47,8 +48,118 @@ _TIER_COLORS = {
     "P2_WATCH": "#90A4AE",
 }
 
-_DEFAULT_CARDS_WIDTHS: List[int] = [68, 84, 96, 155, 68, 68, 92, 920]
+_COL_CODE = 0
+_COL_NAME = 1
+_COL_TIER = 2
+_COL_SIG = 3
+_COL_COUNT = 4
+_COL_TRIGGER_PX = 5
+_COL_LIVE_PX = 6
+_COL_SINCE_PCT = 7
+_COL_TIME = 8
+_COL_DESC = 9
+
+_DEFAULT_CARDS_WIDTHS: List[int] = [68, 84, 96, 155, 68, 68, 68, 78, 92, 920]
 _DEFAULT_SCORECARD_WIDTHS: List[int] = [260, 96, 68, 78, 78, 78, 78, 68]
+
+_CARDS_HEADERS: List[str] = [
+    "代码", "名称", "分级", "主信号", "共振数", "触发价", "现价", "距今涨跌%", "时间",
+    "摘要 / 共振标签 (Shift+滚轮横移)",
+]
+
+
+def _norm_quote_code(raw: Any) -> str:
+    s = str(raw or "").strip().split(".")[0]
+    low = s.lower()
+    if len(low) >= 8 and low[:2] in ("sh", "sz", "bj") and low[2:].isdigit():
+        return low[2:].zfill(6)
+    return s.zfill(6) if s.isdigit() else s
+
+
+def extract_live_quotes_from_df(df: Any, codes: List[str]) -> Dict[str, Dict[str, float]]:
+    """无锁只读地从 TK/ATS 实时行情 DataFrame 提取现价与当日涨跌幅。"""
+    out: Dict[str, Dict[str, float]] = {}
+    if df is None or getattr(df, "empty", True) or not codes:
+        return out
+
+    unique_codes: List[str] = []
+    seen_codes: set = set()
+    for c in codes:
+        cd = _norm_quote_code(c)
+        if cd and cd not in seen_codes:
+            seen_codes.add(cd)
+            unique_codes.append(cd)
+    if not unique_codes:
+        return out
+
+    try:
+        df_index = df.index
+        code_lookup: Optional[Dict[str, Any]] = None
+        missing_from_idx = [cd for cd in unique_codes if cd not in df_index]
+        if missing_from_idx and hasattr(df, "columns") and "code" in df.columns:
+            try:
+                col_s = df["code"].astype(str).str.strip().str.zfill(6)
+                mask = col_s.isin(missing_from_idx)
+                sub = df.loc[mask]
+                if not getattr(sub, "empty", True):
+                    code_lookup = {}
+                    for i in range(len(sub)):
+                        r_obj = sub.iloc[i]
+                        r_cd = _norm_quote_code(r_obj.get("code", ""))
+                        if r_cd and r_cd not in code_lookup:
+                            code_lookup[r_cd] = r_obj
+            except Exception:
+                code_lookup = None
+
+        for cd in unique_codes:
+            row = None
+            try:
+                if cd in df_index:
+                    row = df.loc[cd]
+                    if hasattr(row, "iloc") and getattr(row, "ndim", 1) > 1:
+                        row = row.iloc[0]
+                elif code_lookup is not None and cd in code_lookup:
+                    row = code_lookup[cd]
+            except Exception:
+                row = None
+            if row is None:
+                continue
+
+            px = 0.0
+            for col_k in ("trade", "price", "close", "now"):
+                try:
+                    val = row.get(col_k) if hasattr(row, "get") else row[col_k]
+                except Exception:
+                    val = None
+                if val is not None:
+                    try:
+                        fv = float(val)
+                        if math.isfinite(fv) and fv > 0.0:
+                            px = fv
+                            break
+                    except Exception:
+                        continue
+            if px <= 0.0:
+                continue
+
+            entry: Dict[str, float] = {"price": px}
+            for pct_k in ("percent", "pct", "change_pct", "chg", "day_pct"):
+                try:
+                    pval = row.get(pct_k) if hasattr(row, "get") else row[pct_k]
+                except Exception:
+                    pval = None
+                if pval is not None:
+                    try:
+                        fp = float(pval)
+                        if math.isfinite(fp):
+                            entry["day_pct"] = fp
+                            break
+                    except Exception:
+                        continue
+            out[cd] = entry
+    except Exception:
+        return out
+    return out
 
 _SIGNAL_CN_MAP: Dict[str, str] = {
     "top_signal": "顶部信号",
@@ -235,11 +346,15 @@ class UnifiedLedgerTabWidget(QWidget):
         auto_refresh_ms: int = 30000,
         persist_prefix: str = "unified_ledger",
         layout_config_path: Optional[str | Path] = None,
+        df_provider: Optional[Any] = None,
+        quote_provider: Optional[Any] = None,
     ):
         super().__init__(parent)
         self._db_path = db_path
         self._persist_prefix = str(persist_prefix or "unified_ledger").strip()
         self._layout_config_path = str(layout_config_path) if layout_config_path else _default_layout_config_path()
+        self._df_provider = df_provider
+        self._quote_provider = quote_provider
         self._load_lock = threading.Lock()
         self._loading = False
         self._pending_refresh = False
@@ -253,6 +368,7 @@ class UnifiedLedgerTabWidget(QWidget):
         self._last_linked_card_key: Tuple[int, str] = (-1, "")
         self._custom_cards_menu_handler = None
         self._repaired_days_ts: Dict[str, float] = {}
+        self._render_seq: int = 0
 
         self._route_nav_timer = QTimer(self)
         self._route_nav_timer.setSingleShot(True)
@@ -274,6 +390,43 @@ class UnifiedLedgerTabWidget(QWidget):
             self._timer.setInterval(int(auto_refresh_ms))
             self._timer.timeout.connect(self._on_timer_tick)
             self._timer.start()
+
+    def set_quote_providers(self, df_provider: Optional[Any] = None, quote_provider: Optional[Any] = None) -> None:
+        """动态注入或更新实时行情 df / 批量快照获取回调（供宿主窗口按需绑定）。"""
+        if df_provider is not None:
+            self._df_provider = df_provider
+        if quote_provider is not None:
+            self._quote_provider = quote_provider
+
+    def _capture_live_df_ref(self) -> Any:
+        """在 UI 主线程无锁只读抓取当前宿主可用的实时行情 DataFrame 引用。"""
+        if callable(self._df_provider):
+            try:
+                df = self._df_provider()
+                if df is not None and not getattr(df, "empty", True):
+                    return df
+            except Exception:
+                pass
+        for host in (self.parent(), self.window()):
+            if host is None or host is self:
+                continue
+            for m_name in ("_get_unified_ledger_live_df", "_get_df_all_realtime", "_get_snapshot_df"):
+                fn = getattr(host, m_name, None)
+                if callable(fn):
+                    try:
+                        df = fn()
+                        if df is not None and not getattr(df, "empty", True):
+                            return df
+                    except Exception:
+                        pass
+            for attr in ("df_realtime", "current_df", "df_all_realtime", "df_all"):
+                try:
+                    df = getattr(host, attr, None)
+                    if df is not None and not getattr(df, "empty", True):
+                        return df
+                except Exception:
+                    pass
+        return None
 
     def _get_ledger(self) -> UnifiedSignalLedger:
         if self._db_path is not None:
@@ -376,13 +529,16 @@ class UnifiedLedgerTabWidget(QWidget):
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.setHandleWidth(5)
 
-        self.tbl_cards = QTableWidget(0, 8)
-        self.tbl_cards.setHorizontalHeaderLabels(
-            ["代码", "名称", "分级", "主信号", "共振数", "触发价", "时间", "摘要 / 共振标签 (Shift+滚轮横移)"]
-        )
-        hdr_px_item = self.tbl_cards.horizontalHeaderItem(5)
-        if hdr_px_item is not None:
-            hdr_px_item.setToolTip("信号触发时的参考成交价（自动匹配当日/历史信号行情）")
+        self.tbl_cards = QTableWidget(0, len(_CARDS_HEADERS))
+        self.tbl_cards.setHorizontalHeaderLabels(list(_CARDS_HEADERS))
+        for col_idx, tip_text in (
+            (_COL_TRIGGER_PX, "信号触发时的参考成交价（自动匹配当日/历史信号行情）"),
+            (_COL_LIVE_PX, "取自当前内存实时行情 df 的最新成交价"),
+            (_COL_SINCE_PCT, "相对当时信号触发价的涨跌幅：(现价 - 触发价) / 触发价 × 100%"),
+        ):
+            hdr_item = self.tbl_cards.horizontalHeaderItem(col_idx)
+            if hdr_item is not None:
+                hdr_item.setToolTip(tip_text)
         self.tbl_cards.setStyleSheet(table_style)
         self._configure_table_common(self.tbl_cards, _DEFAULT_CARDS_WIDTHS)
         self.tbl_cards.itemClicked.connect(self._on_card_item_activated)
@@ -428,15 +584,51 @@ class UnifiedLedgerTabWidget(QWidget):
         self.splitter.splitterMoved.connect(lambda *_: self._splitter_save_timer.start())
         root_layout.addWidget(self.splitter)
 
+    def _build_migrated_cards_widths(self) -> List[int]:
+        """当首次升级至 10 列 v2 持久化键时，按列名继承旧 8 列定制列宽且保持新列位于触发价与时间之间。"""
+        widths = list(_DEFAULT_CARDS_WIDTHS)
+        try:
+            from ats.ui.styles import load_config_node
+
+            v2_key = f"{self._persist_prefix}_cards_state_v2"
+            if load_config_node(v2_key, None, config_path=self._layout_config_path) is not None:
+                return widths
+            legacy_layout = load_config_node(
+                f"{self._persist_prefix}_cards_state_layout_v1",
+                None,
+                config_path=self._layout_config_path,
+            )
+            if isinstance(legacy_layout, list):
+                by_label: Dict[str, int] = {}
+                for entry in legacy_layout:
+                    if not isinstance(entry, dict):
+                        continue
+                    raw_id = str(entry.get("id") or "")
+                    label = raw_id.split("|", 1)[0].strip()
+                    w = entry.get("width")
+                    if label and isinstance(w, int) and w > 0:
+                        if label == "最新价":
+                            label = "触发价"
+                        elif label.startswith("摘要"):
+                            label = _CARDS_HEADERS[_COL_DESC]
+                        by_label[label] = w
+                for idx, header_lbl in enumerate(_CARDS_HEADERS):
+                    if header_lbl in by_label:
+                        widths[idx] = by_label[header_lbl]
+        except Exception:
+            pass
+        return widths
+
     def _setup_persistence(self) -> None:
         """复用系统统一的 setup_header_persistence 持久化两张表列宽与列序，不与 window_config 互斥覆盖。"""
         try:
             from ats.ui.styles import setup_header_persistence
 
+            cards_widths = self._build_migrated_cards_widths()
             setup_header_persistence(
                 self.tbl_cards,
-                config_key=f"{self._persist_prefix}_cards_state",
-                default_widths=list(_DEFAULT_CARDS_WIDTHS),
+                config_key=f"{self._persist_prefix}_cards_state_v2",
+                default_widths=cards_widths,
                 storage_path=self._layout_config_path,
                 save_on_change=True,
             )
@@ -515,10 +707,10 @@ class UnifiedLedgerTabWidget(QWidget):
                 self.tbl_cards.setRowHidden(r, False)
                 matched += 1
                 continue
-            code = (self.tbl_cards.item(r, 0).text() if self.tbl_cards.item(r, 0) else "").lower()
-            name = (self.tbl_cards.item(r, 1).text() if self.tbl_cards.item(r, 1) else "").lower()
-            sig = (self.tbl_cards.item(r, 3).text() if self.tbl_cards.item(r, 3) else "").lower()
-            desc = (self.tbl_cards.item(r, 7).text() if self.tbl_cards.item(r, 7) else "").lower()
+            code = (self.tbl_cards.item(r, _COL_CODE).text() if self.tbl_cards.item(r, _COL_CODE) else "").lower()
+            name = (self.tbl_cards.item(r, _COL_NAME).text() if self.tbl_cards.item(r, _COL_NAME) else "").lower()
+            sig = (self.tbl_cards.item(r, _COL_SIG).text() if self.tbl_cards.item(r, _COL_SIG) else "").lower()
+            desc = (self.tbl_cards.item(r, _COL_DESC).text() if self.tbl_cards.item(r, _COL_DESC) else "").lower()
             ok = bool(
                 (pure_kw and pure_kw in code)
                 or (kw in code)
@@ -651,7 +843,7 @@ class UnifiedLedgerTabWidget(QWidget):
                 act_link.triggered.connect(lambda: self._on_card_row_selected(row, force=True))
                 act_copy = menu.addAction(f"📋 复制代码: {code}")
                 act_copy.triggered.connect(lambda: QApplication.clipboard().setText(code))
-                desc_it = self.tbl_cards.item(row, 7)
+                desc_it = self.tbl_cards.item(row, _COL_DESC)
                 if desc_it and desc_it.text().strip():
                     full_txt = f"{code} {name} | {desc_it.toolTip() or desc_it.text()}"
                     act_sum = menu.addAction("📋 复制完整信号摘要")
@@ -746,10 +938,12 @@ class UnifiedLedgerTabWidget(QWidget):
         self.btn_refresh.setText("🔄 同步并刷新")
 
     def refresh_async(self, ingest: bool = False, force: bool = False) -> None:
-        """在后台线程同步近期信号、加载主卡与红黑榜 DTO，绝不阻塞 UI 主线程。"""
+        """在后台线程同步近期信号、加载主卡与红黑榜 DTO 并关联内存 df 实时行情，绝不阻塞 UI 主线程。"""
         tier_filter = str(self.cmb_filter.currentData() or "")
         trade_date = str(self.cmb_date.currentData() or "")
         route_filter = str(self._selected_route or "")
+        df_ref = self._capture_live_df_ref()
+        quote_fn = self._quote_provider if callable(self._quote_provider) else None
         with self._load_lock:
             if self._loading:
                 self._pending_refresh = True
@@ -760,6 +954,8 @@ class UnifiedLedgerTabWidget(QWidget):
             self._pending_refresh = False
             self._pending_ingest = False
             self._pending_force = False
+            self._render_seq += 1
+            req_seq = self._render_seq
 
         def _worker() -> None:
             payload: Dict[str, Any] = {}
@@ -793,10 +989,36 @@ class UnifiedLedgerTabWidget(QWidget):
                                 tier_filter=tier_filter,
                                 route_filter=route_filter or None,
                             )
+                final_cards = cards_dto.get("cards") or []
+                card_codes = [_norm_quote_code(c.get("code")) for c in final_cards if c.get("code")]
+                live_quotes = extract_live_quotes_from_df(df_ref, card_codes)
+                if quote_fn is not None and card_codes:
+                    missing_codes = [cd for cd in card_codes if cd not in live_quotes]
+                    if missing_codes:
+                        try:
+                            extra_q = quote_fn(missing_codes)
+                            if isinstance(extra_q, dict):
+                                for k, v in extra_q.items():
+                                    if not isinstance(v, dict):
+                                        continue
+                                    ep = float(v.get("price") or 0.0)
+                                    if ep > 0.0:
+                                        nk = _norm_quote_code(k)
+                                        ent_q: Dict[str, float] = {"price": ep}
+                                        if v.get("day_pct") is not None:
+                                            try:
+                                                ent_q["day_pct"] = float(v["day_pct"])
+                                            except Exception:
+                                                pass
+                                        live_quotes[nk] = ent_q
+                        except Exception:
+                            pass
                 scorecard = ledger.query_route_scorecard(limit=50)
                 payload = {
+                    "_seq": req_seq,
                     "cards_dto": cards_dto,
                     "scorecard": scorecard,
+                    "live_quotes": live_quotes,
                     "ingest_stats": ingest_stats,
                     "sync_stats": sync_stats,
                     "repair_updated": repair_updated,
@@ -805,7 +1027,7 @@ class UnifiedLedgerTabWidget(QWidget):
                     "elapsed_ms": int((time.perf_counter() - t0) * 1000),
                 }
             except Exception as exc:
-                payload = {"error": str(exc), "manual": bool(force)}
+                payload = {"_seq": req_seq, "error": str(exc), "manual": bool(force)}
             finally:
                 with self._load_lock:
                     self._loading = False
@@ -828,6 +1050,11 @@ class UnifiedLedgerTabWidget(QWidget):
     def _apply_payload(self, payload: Any) -> None:
         self._restore_refresh_button_ui()
         if isinstance(payload, dict):
+            seq = payload.get("_seq")
+            with self._load_lock:
+                cur_seq = self._render_seq
+            if isinstance(seq, int) and seq < cur_seq:
+                return
             self.render_payload(payload)
 
     def _sync_date_combo(self, avail_dates: List[str]) -> None:
@@ -854,6 +1081,9 @@ class UnifiedLedgerTabWidget(QWidget):
     def render_payload(self, payload: Dict[str, Any]) -> None:
         """将已查询的 DTO 批量落表（不改动列宽，确保用户手动调节的列宽持久保留）。"""
         self._restore_refresh_button_ui()
+        if "_seq" not in payload:
+            with self._load_lock:
+                self._render_seq += 1
         if payload.get("error"):
             self.lbl_status.setStyleSheet("color: #FF5252; font-size: 11px; font-weight: bold;")
             self.lbl_status.setText(f"加载失败: {payload['error']}")
@@ -868,6 +1098,11 @@ class UnifiedLedgerTabWidget(QWidget):
         scorecard: List[Dict[str, Any]] = payload.get("scorecard") or []
         ingest_stats = payload.get("ingest_stats") or {}
 
+        live_quotes = payload.get("live_quotes")
+        if not isinstance(live_quotes, dict):
+            card_codes = [_norm_quote_code(c.get("code")) for c in cards if c.get("code")]
+            live_quotes = extract_live_quotes_from_df(self._capture_live_df_ref(), card_codes)
+
         # 1. 渲染主卡表
         self.tbl_cards.setUpdatesEnabled(False)
         self.tbl_cards.blockSignals(True)
@@ -876,6 +1111,8 @@ class UnifiedLedgerTabWidget(QWidget):
             for r, c in enumerate(cards):
                 tier = str(c.get("priority_tier") or "P2_WATCH")
                 color = QColor(_TIER_COLORS.get(tier, "#CFD8DC"))
+                code_s = str(c.get("code") or "")
+                code6 = _norm_quote_code(code_s)
                 stock_name = str(c.get("name") or "")
                 desc, tip = format_card_summary_and_badges(
                     summary=str(c.get("summary") or ""),
@@ -884,26 +1121,60 @@ class UnifiedLedgerTabWidget(QWidget):
                 )
                 px = float(c.get("price") or 0.0)
                 px_txt = f"{px:.2f}" if px > 0 else "--"
+
+                q = live_quotes.get(code6) or live_quotes.get(code_s) or {}
+                cur_px = float(q.get("price") or 0.0)
+                cur_px_txt = f"{cur_px:.2f}" if cur_px > 0 else "--"
+                since_pct: Optional[float] = (
+                    ((cur_px - px) / px * 100.0) if (px > 0.0 and cur_px > 0.0) else None
+                )
+                since_txt = f"{since_pct:+.2f}%" if since_pct is not None else "--"
+                if since_pct is None or abs(since_pct) < 1e-9:
+                    since_color = QColor("#90A4AE")
+                elif since_pct > 0.0:
+                    since_color = QColor("#FF5252")
+                else:
+                    since_color = QColor("#00E676")
+
+                day_pct = q.get("day_pct")
+                px_tip_lines = [
+                    f"触发价: {px_txt}",
+                    f"当前价(df): {cur_px_txt}",
+                    f"触发后涨跌: {since_txt}",
+                ]
+                if day_pct is not None:
+                    try:
+                        px_tip_lines.append(f"今日涨跌幅(df): {float(day_pct):+.2f}%")
+                    except Exception:
+                        pass
+                px_tip = "\n".join(px_tip_lines)
+
                 primary_sig = str(c.get("primary_signal") or "")
                 vals = (
-                    str(c.get("code") or ""),
+                    code_s,
                     stock_name,
                     tier,
                     primary_sig,
                     str(c.get("event_count") or 1),
                     px_txt,
+                    cur_px_txt,
+                    since_txt,
                     str(c.get("time_str") or "--:--:--"),
                     desc,
                 )
                 for col, text in enumerate(vals):
                     it = QTableWidgetItem(text)
-                    if col in (0, 2):
+                    if col in (_COL_CODE, _COL_TIER):
                         it.setForeground(QBrush(color))
-                    if col == 3 and primary_sig in _SIGNAL_CN_MAP:
+                    elif col == _COL_SINCE_PCT:
+                        it.setForeground(QBrush(since_color))
+                    if col == _COL_SIG and primary_sig in _SIGNAL_CN_MAP:
                         it.setToolTip(f"{_SIGNAL_CN_MAP[primary_sig]} ({primary_sig})")
-                    if col == 7:
+                    elif col in (_COL_LIVE_PX, _COL_SINCE_PCT):
+                        it.setToolTip(px_tip)
+                    elif col == _COL_DESC:
                         it.setToolTip(tip)
-                    if col in (4, 5, 6):
+                    if col in (_COL_COUNT, _COL_TRIGGER_PX, _COL_LIVE_PX, _COL_SINCE_PCT, _COL_TIME):
                         it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     self.tbl_cards.setItem(r, col, it)
         finally:

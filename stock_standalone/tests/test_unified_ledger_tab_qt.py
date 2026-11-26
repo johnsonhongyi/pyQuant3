@@ -18,7 +18,11 @@ from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import QApplication
 
 from ats.ui.styles import flush_config_writer
-from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget, format_card_summary_and_badges
+from ats.ui.unified_ledger_tab import (
+    UnifiedLedgerTabWidget,
+    extract_live_quotes_from_df,
+    format_card_summary_and_badges,
+)
 
 
 def test_format_card_summary_and_badges_chinese_first():
@@ -101,8 +105,8 @@ def test_unified_ledger_tab_render_filter_click_and_wheel(tmp_path):
     assert w.tbl_scorecard.rowCount() == 1
     assert "2026-11-26" in w.lbl_status.text()
     assert "Spool+2" in w.lbl_status.text()
-    # 验证第 7 列中文摘要置前
-    cell_txt = w.tbl_cards.item(0, 7).text()
+    # 验证第 9 列中文摘要置前
+    cell_txt = w.tbl_cards.item(0, 9).text()
     assert cell_txt.startswith("早盘竞价强结构")
     assert "共振(3): 竞价狙击, 开盘即低, 强力竞价" in cell_txt
 
@@ -161,7 +165,7 @@ def test_unified_ledger_tab_persists_column_widths_across_instances(tmp_path):
     # 用户手动调整上下两张表多列列宽
     w1.tbl_cards.setColumnWidth(0, 111)
     w1.tbl_cards.setColumnWidth(3, 215)
-    w1.tbl_cards.setColumnWidth(7, 640)
+    w1.tbl_cards.setColumnWidth(9, 640)
     w1.tbl_scorecard.setColumnWidth(0, 333)
     w1.tbl_scorecard.setColumnWidth(2, 99)
     app.processEvents()
@@ -184,7 +188,7 @@ def test_unified_ledger_tab_persists_column_widths_across_instances(tmp_path):
 
     assert w2.tbl_cards.columnWidth(0) == 111
     assert w2.tbl_cards.columnWidth(3) == 215
-    assert w2.tbl_cards.columnWidth(7) == 640
+    assert w2.tbl_cards.columnWidth(9) == 640
     assert w2.tbl_scorecard.columnWidth(0) == 333
     assert w2.tbl_scorecard.columnWidth(2) == 99
     w2.close()
@@ -410,3 +414,161 @@ def test_signal_dashboard_panel_unified_tab_dna_and_search(tmp_path):
     assert ul_tab.tbl_cards.item(0, 5).text() == "5.19"
     assert "补价1" in ul_tab.lbl_status.text()
     ul_tab.close()
+
+
+def test_extract_live_quotes_from_df_handles_index_column_and_edge_cases():
+    import pandas as pd
+
+    df_idx = pd.DataFrame(
+        [
+            {"trade": 11.0, "price": 10.5, "percent": 3.5},
+            {"trade": 0.0, "price": 0.0, "close": 9.8, "pct": -1.2},
+            {"trade": float("nan"), "price": float("nan"), "close": 0.0},
+            {"trade": 22.2, "price": 22.0, "percent": 5.0},
+            {"trade": 99.9, "price": 99.0, "percent": 1.0},  # 重复索引只取首行
+        ],
+        index=["600001", "000002", "300003", "600888", "600888"],
+    )
+    res = extract_live_quotes_from_df(df_idx, ["600001", "000002", "300003", "600888", "999999"])
+    assert res["600001"] == {"price": 11.0, "day_pct": 3.5}
+    assert res["000002"] == {"price": 9.8, "day_pct": -1.2}
+    assert "300003" not in res
+    assert res["600888"] == {"price": 22.2, "day_pct": 5.0}
+    assert "999999" not in res
+
+    # code 列回退（含 sh/sz 前缀）
+    df_col = pd.DataFrame(
+        [{"code": "000001", "price": 12.45, "change_pct": 2.1}],
+        index=[0],
+    )
+    res_col = extract_live_quotes_from_df(df_col, ["sz000001"])
+    assert res_col["000001"] == {"price": 12.45, "day_pct": 2.1}
+
+
+def test_unified_ledger_tab_live_price_and_since_pct_display(tmp_path):
+    import pandas as pd
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    live_df = pd.DataFrame(
+        [
+            {"trade": 11.00, "percent": 3.50},
+            {"trade": 9.50, "percent": -2.10},
+            {"trade": 20.00, "percent": 1.25},
+        ],
+        index=["600001", "000002", "300003"],
+    )
+    w = UnifiedLedgerTabWidget(
+        db_path=tmp_path / "unified_ledger.db",
+        auto_refresh_ms=0,
+        persist_prefix="live_pct_test",
+        layout_config_path=tmp_path / "live_pct_layout.json",
+        df_provider=lambda: live_df,
+    )
+    w.render_payload({
+        "cards_dto": {
+            "trade_date": "2026-10-09",
+            "total_events": 4,
+            "total_stocks": 4,
+            "cards": [
+                {"code": "600001", "name": "涨股甲", "priority_tier": "P1_ACTION", "primary_signal": "open_is_low", "event_count": 1, "price": 10.00, "time_str": "09:35:00", "confluence_badges": ["open_is_low"], "summary": "主升"},
+                {"code": "000002", "name": "跌股乙", "priority_tier": "P0_PROTECT", "primary_signal": "top_signal", "event_count": 1, "price": 10.00, "time_str": "14:50:00", "confluence_badges": ["top_signal"], "summary": "顶部"},
+                {"code": "300003", "name": "无触发价丙", "priority_tier": "P2_WATCH", "primary_signal": "ALERT", "event_count": 1, "price": 0.0, "time_str": "11:00:00", "confluence_badges": ["ALERT"], "summary": "观察"},
+                {"code": "600999", "name": "不在DF丁", "priority_tier": "P2_WATCH", "primary_signal": "ALERT", "event_count": 1, "price": 15.00, "time_str": "13:00:00", "confluence_badges": ["ALERT"], "summary": "缺失"},
+            ],
+        },
+        "scorecard": [],
+    })
+    headers = [w.tbl_cards.horizontalHeaderItem(i).text() for i in range(w.tbl_cards.columnCount())]
+    assert headers[:9] == ["代码", "名称", "分级", "主信号", "共振数", "触发价", "现价", "距今涨跌%", "时间"]
+    assert w.tbl_cards.item(0, 6).text() == "11.00"
+    assert w.tbl_cards.item(0, 7).text() == "+10.00%"
+    assert w.tbl_cards.item(0, 7).foreground().color().name().upper() == "#FF5252"
+    assert "今日涨跌幅(df): +3.50%" in w.tbl_cards.item(0, 7).toolTip()
+
+    assert w.tbl_cards.item(1, 6).text() == "9.50"
+    assert w.tbl_cards.item(1, 7).text() == "-5.00%"
+    assert w.tbl_cards.item(1, 7).foreground().color().name().upper() == "#00E676"
+
+    assert w.tbl_cards.item(2, 5).text() == "--"
+    assert w.tbl_cards.item(2, 6).text() == "20.00"
+    assert w.tbl_cards.item(2, 7).text() == "--"
+
+    assert w.tbl_cards.item(3, 5).text() == "15.00"
+    assert w.tbl_cards.item(3, 6).text() == "--"
+    assert w.tbl_cards.item(3, 7).text() == "--"
+    w.close()
+
+
+def test_host_df_providers_and_legacy_layout_migration(tmp_path):
+    import json
+    from types import SimpleNamespace
+    import pandas as pd
+    from PyQt6.QtWidgets import QWidget
+    from signal_dashboard_panel import SignalDashboardPanel
+    from ats.ui.fusion_ladder_dialog import FusionLadderDialog
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    # 1. 验证 TK SignalDashboardPanel._get_unified_ledger_live_df
+    panel = SignalDashboardPanel.__new__(SignalDashboardPanel)
+    QWidget.__init__(panel)
+    df_rt = pd.DataFrame([{"trade": 10.5}], index=["600001"])
+    df_all = pd.DataFrame([{"trade": 9.9}], index=["600001"])
+
+    parent_app = SimpleNamespace(
+        selector=SimpleNamespace(df_all_realtime=df_rt),
+        df_all=df_all,
+    )
+    panel.parent_app = parent_app
+    assert panel._get_unified_ledger_live_df() is df_rt
+    parent_app.selector = None
+    assert panel._get_unified_ledger_live_df() is df_all
+
+    # 2. 验证 ATS FusionLadderDialog._get_unified_ledger_live_df
+    dlg = FusionLadderDialog.__new__(FusionLadderDialog)
+    QWidget.__init__(dlg)
+
+    dlg._py_parent = SimpleNamespace(df_realtime=df_rt)
+    assert dlg._get_unified_ledger_live_df() is df_rt
+
+    # 3. 验证旧 8 列 layout_v1 迁移至 10 列 v2：继承列宽，且新列位于触发价与时间之间
+    cfg_path = tmp_path / "legacy_layout.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "tk_unified_ledger_cards_state": "000000ff",
+                "tk_unified_ledger_cards_state_layout_v1": [
+                    {"id": "代码|0", "visual": 0, "width": 118, "hidden": False},
+                    {"id": "名称|0", "visual": 1, "width": 84, "hidden": False},
+                    {"id": "分级|0", "visual": 2, "width": 96, "hidden": False},
+                    {"id": "主信号|0", "visual": 3, "width": 188, "hidden": False},
+                    {"id": "共振数|0", "visual": 4, "width": 68, "hidden": False},
+                    {"id": "最新价|0", "visual": 5, "width": 77, "hidden": False},
+                    {"id": "时间|0", "visual": 6, "width": 92, "hidden": False},
+                    {"id": "摘要 / 共振标签 (Shift+滚轮横移)|0", "visual": 7, "width": 555, "hidden": False},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    w_mig = UnifiedLedgerTabWidget(
+        db_path=tmp_path / "mig.db",
+        auto_refresh_ms=0,
+        persist_prefix="tk_unified_ledger",
+        layout_config_path=cfg_path,
+    )
+    w_mig.resize(960, 480)
+    w_mig.show()
+    app.processEvents()
+    hdr = w_mig.tbl_cards.horizontalHeader()
+    assert w_mig.tbl_cards.columnCount() == 10
+    assert [hdr.visualIndex(i) for i in range(10)] == list(range(10))
+    assert w_mig.tbl_cards.columnWidth(0) == 118
+    assert w_mig.tbl_cards.columnWidth(3) == 188
+    assert w_mig.tbl_cards.columnWidth(5) == 77
+    assert w_mig.tbl_cards.columnWidth(9) == 555
+    w_mig.close()

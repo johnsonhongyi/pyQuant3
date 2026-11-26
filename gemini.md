@@ -7,6 +7,13 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 01:08 【统一台账与红黑榜新增内存df「现价」与「距今涨跌%」实时对比列】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
+- [x] **【复用 TK / ATS 内存实时行情 df 展示信号触发后最新涨跌】**：
+  - `UnifiedLedgerTabWidget` 主卡表（`tbl_cards`）在 **`触发价`** 与 **`时间`** 之间新增 **`现价`**（第 6 列）与 **`距今涨跌%`**（第 7 列），严格在 UI 主线程无锁获取宿主 `df` 引用、在后台 `_worker` 调用 `extract_live_quotes_from_df` 提取现价（`trade/price/close/now`）与当日涨幅（`percent/pct/change_pct/chg/day_pct`），按 `(现价 - 触发价) / 触发价 * 100%` 计算并呈现 A 股红/绿/灰配色与对比 ToolTip（缺值显示 `--`）；
+  - `SignalDashboardPanel._get_unified_ledger_live_df()` 复用 TK `df_all_realtime` / `df_all`，`FusionLadderDialog._get_unified_ledger_live_df()` 复用 ATS `df_realtime` / `current_df` 及 `_get_batch_quotes_snapshot` 兜底；
+  - 将 `tbl_cards` 持久化键升级为 `*_cards_state_v2` 并支持从旧 8 列 `layout_v1` 按列名继承列宽，保证新列稳定插在 `触发价` 与 `时间` 之间，同时新增 `_render_seq` 防止异步刷新覆盖显式渲染；
+  - 实测 `py_compile` 退出码 0、`test_unified_ledger_tab_qt.py` **9 passed**、`test_unified_ledger_and_exit_guard.py` **10 passed**。
+
 ## 2026-11-27 00:43 【修复ATS语音报警弹窗点击后顺带拉起ATSMainWindow的问题】(`stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/dragon_monitor.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/tests/test_hot_pool_notification_switch_and_focus_fix.py`)
 - [x] **【只显示详情/看板窗口，杜绝主窗口被动弹出或置前】**：
   - `InAppToastWidget` 新增 `Qt.WindowType.WindowDoesNotAcceptFocus` 并透传 `source`，消除点击与关闭 Toast 瞬间 Windows 因焦点真空自动把 `ATSMainWindow` 提至前台的缺陷；
