@@ -606,15 +606,39 @@ class UnifiedSignalLedger:
             logger.debug("[UnifiedLedger] claim_alert fallback (%s/%s): %s", code_norm, chan, exc)
             return priority_tier == "P0_PROTECT"
 
+    _EXPLICIT_PRICE_RE = re.compile(r"(?:现价|触发价|最新价|价格)[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+
+    @classmethod
+    def _extract_explicit_price(cls, text: str) -> float:
+        """从文本描述中提取显式价格标签，未命中返回 0.0。"""
+        if not text:
+            return 0.0
+        m = cls._EXPLICIT_PRICE_RE.search(str(text))
+        if m:
+            try:
+                v = float(m.group(1))
+                return v if v > 0.0 else 0.0
+            except Exception:
+                return 0.0
+        return 0.0
+
     def append_spool_event(self, owner: str, event: Dict[str, Any]) -> bool:
         """向本进程/本端独占 Spool JSONL 文件追加最小事实，零 SQLite 写锁竞争。"""
         try:
             self.spool_dir.mkdir(parents=True, exist_ok=True)
-            ts_val = float(event.get("ts") or time.time())
-            day = str(event.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_val)))
+            ev_out = dict(event)
+            if float(ev_out.get("price") or 0.0) <= 0.0:
+                det = ev_out.get("detail") if isinstance(ev_out.get("detail"), dict) else {}
+                px_fallback = self._extract_explicit_price(
+                    f"{det.get('reason') or ''} {det.get('tier_reason') or ''}"
+                )
+                if px_fallback > 0.0:
+                    ev_out["price"] = px_fallback
+            ts_val = float(ev_out.get("ts") or time.time())
+            day = str(ev_out.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_val)))
             safe_owner = "".join(ch for ch in str(owner or "app").lower() if ch.isalnum() or ch in ("_", "-"))
             path = self.spool_dir / f"spool_{safe_owner}_{day}.jsonl"
-            line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+            line = json.dumps(ev_out, ensure_ascii=False, separators=(",", ":")) + "\n"
             with self._lock:
                 with open(path, "a", encoding="utf-8") as f:
                     f.write(line)
@@ -624,11 +648,11 @@ class UnifiedSignalLedger:
             return False
 
     def ingest_spools(self, max_files: int = 30) -> Dict[str, int]:
-        """单线程将独占 Spool 归并写入 events 表（幂等 INSERT OR IGNORE）。"""
+        """单线程将独占 Spool 归并写入 events 表（幂等 INSERT OR IGNORE，缺价时自动补全触发价）。"""
         if not self.spool_dir.is_dir():
             return {"files": 0, "inserted": 0, "duplicates": 0}
         files = sorted(self.spool_dir.glob("spool_*.jsonl"))[:max_files]
-        rows: List[Tuple[Any, ...]] = []
+        parsed_items: List[Dict[str, Any]] = []
         for fp in files:
             try:
                 with open(fp, "r", encoding="utf-8", errors="ignore") as f:
@@ -645,24 +669,58 @@ class UnifiedSignalLedger:
                             continue
                         ts_v = float(ev.get("ts") or 0.0)
                         day = str(ev.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_v or time.time())))
-                        rows.append((
-                            eid,
-                            day,
-                            ts_v,
-                            str(ev.get("source") or ""),
-                            str(ev.get("code") or "").zfill(6),
-                            str(ev.get("name") or ""),
-                            str(ev.get("route_id") or ""),
-                            str(ev.get("signal_kind") or ""),
-                            str(ev.get("priority_tier") or "P2_WATCH"),
-                            float(ev.get("price") or 0.0),
-                            json.dumps(ev.get("detail") or {}, ensure_ascii=False, separators=(",", ":")),
-                        ))
+                        det = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+                        px_v = float(ev.get("price") or 0.0)
+                        reason_txt = f"{det.get('reason') or ''} {det.get('tier_reason') or ''}".strip()
+                        if px_v <= 0.0 and reason_txt:
+                            px_v = self._extract_explicit_price(reason_txt)
+                        parsed_items.append({
+                            "eid": eid,
+                            "day": day,
+                            "ts": ts_v,
+                            "source": str(ev.get("source") or ""),
+                            "code": str(ev.get("code") or "").zfill(6),
+                            "name": str(ev.get("name") or ""),
+                            "route_id": str(ev.get("route_id") or ""),
+                            "signal_kind": str(ev.get("signal_kind") or ""),
+                            "priority_tier": str(ev.get("priority_tier") or "P2_WATCH"),
+                            "price": px_v,
+                            "reason": reason_txt,
+                            "detail_json": json.dumps(det, ensure_ascii=False, separators=(",", ":")),
+                        })
             except OSError:
                 continue
 
-        if not rows:
+        if not parsed_items:
             return {"files": len(files), "inserted": 0, "duplicates": 0}
+
+        missing_days = sorted({it["day"] for it in parsed_items if it["price"] <= 0.0 and it["day"]})
+        if missing_days:
+            ts_path = self._resolve_sibling_trading_db()
+            if ts_path is not None:
+                resolver = self._build_price_resolver(ts_path, min_day=missing_days[0], max_day=missing_days[-1])
+                for it in parsed_items:
+                    if it["price"] <= 0.0:
+                        px_r = resolver(it["day"], it["code"], ts_unix=it["ts"], reason=it["reason"])
+                        if px_r > 0.0:
+                            it["price"] = px_r
+
+        rows: List[Tuple[Any, ...]] = [
+            (
+                it["eid"],
+                it["day"],
+                it["ts"],
+                it["source"],
+                it["code"],
+                it["name"],
+                it["route_id"],
+                it["signal_kind"],
+                it["priority_tier"],
+                it["price"],
+                it["detail_json"],
+            )
+            for it in parsed_items
+        ]
 
         inserted = 0
         with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:

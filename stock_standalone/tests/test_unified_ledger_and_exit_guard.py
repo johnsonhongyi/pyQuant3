@@ -569,3 +569,52 @@ def test_backfill_and_repair_prices_from_trading_signals_db(tmp_path):
 
     cards_0914 = {c["code"]: c for c in ledger.query_primary_stock_cards("2026-09-14")["cards"]}
     assert cards_0914["600371"]["price"] == pytest.approx(13.95, rel=1e-4)
+
+
+def test_spool_append_and_ingest_auto_fill_prices(tmp_path):
+    """验证实时 Spool 写入与归并入库均能全自动补全缺失触发价。"""
+    import sqlite3
+    import pytest
+    ledger_db = tmp_path / "logs" / "signal_tracking" / "unified_ledger.db"
+    spool_dir = tmp_path / "logs" / "signal_tracking" / "spool"
+    ts_db = tmp_path / "trading_signals.db"
+    with sqlite3.connect(str(ts_db)) as conn:
+        conn.execute("CREATE TABLE signal_history (date TEXT, code TEXT, price REAL)")
+        conn.execute("INSERT INTO signal_history VALUES (?, ?, ?)", ("2026-11-27", "600519", 1520.5))
+        conn.commit()
+
+    ledger = UnifiedSignalLedger(db_path=ledger_db, spool_dir=spool_dir)
+    # 1) append_spool_event 从 detail.reason 自动提取显式价格
+    assert ledger.append_spool_event("tk", {
+        "event_id": "sp:reason",
+        "trade_date": "2026-11-27",
+        "ts": 1764201600.0,
+        "source": "live_strategy",
+        "code": "000001",
+        "name": "平安银行",
+        "route_id": "live_strategy:open_is_low",
+        "signal_kind": "open_is_low",
+        "priority_tier": "P1_ACTION",
+        "price": 0.0,
+        "detail": {"reason": "早盘强势 触发价=11.88"},
+    })
+    # 2) 无 reason 价格的 Spool 事件在 ingest_spools 归并入库时自动关联兄弟 trading_signals.db 补价
+    assert ledger.append_spool_event("ats", {
+        "event_id": "sp:db",
+        "trade_date": "2026-11-27",
+        "ts": 1764201610.0,
+        "source": "hot_pool",
+        "code": "600519",
+        "name": "贵州茅台",
+        "route_id": "hot_pool:LEADER_SWITCH",
+        "signal_kind": "LEADER_SWITCH",
+        "priority_tier": "P1_ACTION",
+        "price": 0.0,
+        "detail": {"reason": "龙头切换"},
+    })
+
+    stats = ledger.ingest_spools()
+    assert stats["inserted"] == 2
+    cards = {c["code"]: c for c in ledger.query_primary_stock_cards("2026-11-27")["cards"]}
+    assert cards["000001"]["price"] == pytest.approx(11.88, rel=1e-4)
+    assert cards["600519"]["price"] == pytest.approx(1520.5, rel=1e-4)
