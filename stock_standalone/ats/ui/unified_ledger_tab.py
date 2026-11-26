@@ -272,13 +272,11 @@ class _HorizontalWheelFilter(QObject):
             event.accept()
             return True
 
-        vbar = self._table.verticalScrollBar()
-        no_vertical_scroll = (vbar is None) or (vbar.maximum() <= 0)
         on_header = obj is self._table.horizontalHeader()
         shift_held = bool(mods & Qt.KeyboardModifier.ShiftModifier)
 
-        # 2. 按住 Shift+滚轮、鼠标在表头滚动，或行较少无需竖直滚动时，普通滚轮直接控制水平滚动
-        if dy != 0 and (shift_held or on_header or no_vertical_scroll):
+        # 2. 仅在按住 Shift+滚轮或鼠标位于表头滚动时才驱动水平滚动，防止普通上下滚轮误触发横移
+        if dy != 0 and (shift_held or on_header):
             step = int(dy / 2) if pixel_delta.isNull() else int(dy)
             if step == 0:
                 step = 24 if dy > 0 else -24
@@ -286,6 +284,44 @@ class _HorizontalWheelFilter(QObject):
             event.accept()
             return True
         return False
+
+
+class _SortableTableItem(QTableWidgetItem):
+    """支持按数值/时间戳/分级优先级排序，且缺失值（--）在升降序下始终沉底的单元格项。"""
+
+    def __init__(self, text: str, sort_key: Any = None, is_missing: bool = False):
+        super().__init__(text)
+        self._sort_key = text if sort_key is None else sort_key
+        self._is_missing = bool(is_missing)
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if not isinstance(other, _SortableTableItem):
+            return super().__lt__(other)
+        tbl = self.tableWidget()
+        order = getattr(tbl, "_sort_order_active", Qt.SortOrder.DescendingOrder) if tbl is not None else Qt.SortOrder.DescendingOrder
+        if self._is_missing != other._is_missing:
+            return self._is_missing if order == Qt.SortOrder.DescendingOrder else (not self._is_missing)
+        if self._is_missing and other._is_missing:
+            return False
+        a_k = self._sort_key
+        b_k = other._sort_key
+        if type(a_k) is type(b_k) or (isinstance(a_k, (int, float)) and isinstance(b_k, (int, float))):
+            try:
+                return bool(a_k < b_k)
+            except Exception:
+                pass
+        return str(a_k) < str(b_k)
+
+
+class _NoHAutoScrollTableWidget(QTableWidget):
+    """禁止点击超宽摘要单元格或切换行时触发 Qt 自动水平滚动，同时保留纵向定位与手动横向滚动。"""
+
+    def scrollTo(self, index, hint=QAbstractItemView.ScrollHint.EnsureVisible):
+        hbar = self.horizontalScrollBar()
+        saved_h = hbar.value() if hbar is not None else 0
+        super().scrollTo(index, hint)
+        if hbar is not None and hbar.value() != saved_h:
+            hbar.setValue(saved_h)
 
 
 class _TableKeyNavFilter(QObject):
@@ -433,9 +469,16 @@ class UnifiedLedgerTabWidget(QWidget):
             return get_unified_ledger(self._db_path)
         return get_unified_ledger()
 
-    def _configure_table_common(self, tbl: QTableWidget, default_widths: List[int]) -> None:
+    def _configure_table_common(
+        self,
+        tbl: QTableWidget,
+        default_widths: List[int],
+        desc_default_cols: Optional[set] = None,
+    ) -> None:
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setAutoScroll(False)
+        tbl.setSortingEnabled(False)
         tbl.verticalHeader().setVisible(False)
         tbl.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         tbl.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -446,15 +489,59 @@ class UnifiedLedgerTabWidget(QWidget):
         hdr = tbl.horizontalHeader()
         hdr.setStretchLastSection(False)
         hdr.setSectionsMovable(True)
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(True)
+        hdr.setSortIndicator(-1, Qt.SortOrder.DescendingOrder)
         for col, w in enumerate(default_widths):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             tbl.setColumnWidth(col, w)
+
+        tbl._active_sort = None
+        tbl._sort_order_active = Qt.SortOrder.DescendingOrder
+        tbl._desc_default_cols = set(desc_default_cols or ())
+        hdr.sectionClicked.connect(lambda col, t=tbl: self._on_table_header_clicked(t, col))
 
         wfilter = _HorizontalWheelFilter(tbl)
         tbl._hwheel_filter = wfilter
         tbl.installEventFilter(wfilter)
         tbl.viewport().installEventFilter(wfilter)
         hdr.installEventFilter(wfilter)
+
+    def _on_table_header_clicked(self, tbl: QTableWidget, col: int) -> None:
+        """表头点击排序：数值/分级/时间默认首次降序，再次点击在降序与升序间切换。"""
+        active = getattr(tbl, "_active_sort", None)
+        if active is not None and active[0] == col:
+            order = (
+                Qt.SortOrder.AscendingOrder
+                if active[1] == Qt.SortOrder.DescendingOrder
+                else Qt.SortOrder.DescendingOrder
+            )
+        else:
+            desc_cols = getattr(tbl, "_desc_default_cols", ())
+            order = Qt.SortOrder.DescendingOrder if col in desc_cols else Qt.SortOrder.AscendingOrder
+        tbl._active_sort = (col, order)
+        self._apply_table_sort(tbl)
+
+    def _apply_table_sort(self, tbl: QTableWidget) -> None:
+        """执行单次排序并保持表头指示器与当前水平滚动条位置。"""
+        active = getattr(tbl, "_active_sort", None)
+        if not active:
+            return
+        col, order = active
+        if col < 0 or col >= tbl.columnCount():
+            return
+        hbar = tbl.horizontalScrollBar()
+        saved_h = hbar.value() if hbar is not None else 0
+        tbl._sort_order_active = order
+        hdr = tbl.horizontalHeader()
+        hdr.blockSignals(True)
+        try:
+            hdr.setSortIndicator(col, order)
+        finally:
+            hdr.blockSignals(False)
+        tbl.sortItems(col, order)
+        if hbar is not None and hbar.value() != saved_h:
+            hbar.setValue(saved_h)
 
     def _build_ui(self) -> None:
         root_layout = QVBoxLayout(self)
@@ -506,7 +593,7 @@ class UnifiedLedgerTabWidget(QWidget):
         bar.addWidget(self.btn_clear_route)
 
         bar.addStretch()
-        self.lbl_status = QLabel("就绪（点击下方红黑榜筛选个股 | Shift+滚轮/表头滚轮可横向看长摘要）")
+        self.lbl_status = QLabel("就绪（点击下方红黑榜筛选个股 | 点击表头可排序 | Shift+滚轮/表头滚轮可横移）")
         self.lbl_status.setStyleSheet("color: #aaa; font-size: 11px;")
         bar.addWidget(self.lbl_status)
         root_layout.addLayout(bar)
@@ -529,7 +616,7 @@ class UnifiedLedgerTabWidget(QWidget):
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.splitter.setHandleWidth(5)
 
-        self.tbl_cards = QTableWidget(0, len(_CARDS_HEADERS))
+        self.tbl_cards = _NoHAutoScrollTableWidget(0, len(_CARDS_HEADERS))
         self.tbl_cards.setHorizontalHeaderLabels(list(_CARDS_HEADERS))
         for col_idx, tip_text in (
             (_COL_TRIGGER_PX, "信号触发时的参考成交价（自动匹配当日/历史信号行情）"),
@@ -540,7 +627,11 @@ class UnifiedLedgerTabWidget(QWidget):
             if hdr_item is not None:
                 hdr_item.setToolTip(tip_text)
         self.tbl_cards.setStyleSheet(table_style)
-        self._configure_table_common(self.tbl_cards, _DEFAULT_CARDS_WIDTHS)
+        self._configure_table_common(
+            self.tbl_cards,
+            _DEFAULT_CARDS_WIDTHS,
+            desc_default_cols={_COL_TIER, _COL_COUNT, _COL_TRIGGER_PX, _COL_LIVE_PX, _COL_SINCE_PCT, _COL_TIME},
+        )
         self.tbl_cards.itemClicked.connect(self._on_card_item_activated)
         self.tbl_cards.itemDoubleClicked.connect(self._on_card_item_double_clicked)
         self.tbl_cards.selectionModel().currentChanged.connect(
@@ -557,12 +648,16 @@ class UnifiedLedgerTabWidget(QWidget):
         self.tbl_cards.customContextMenuRequested.connect(self._on_cards_context_menu_dispatch)
         self.splitter.addWidget(self.tbl_cards)
 
-        self.tbl_scorecard = QTableWidget(0, 8)
+        self.tbl_scorecard = _NoHAutoScrollTableWidget(0, 8)
         self.tbl_scorecard.setHorizontalHeaderLabels(
             ["信号路径 (点击/上下键筛选个股)", "建议分级", "样本数", "T+1胜率%", "T+1均高%", "T+1均收%", "T+3均收%", "盈亏比"]
         )
         self.tbl_scorecard.setStyleSheet(table_style)
-        self._configure_table_common(self.tbl_scorecard, _DEFAULT_SCORECARD_WIDTHS)
+        self._configure_table_common(
+            self.tbl_scorecard,
+            _DEFAULT_SCORECARD_WIDTHS,
+            desc_default_cols={1, 2, 3, 4, 5, 6, 7},
+        )
         self.tbl_scorecard.itemClicked.connect(self._on_scorecard_row_clicked)
         self.tbl_scorecard.itemDoubleClicked.connect(self._on_scorecard_row_clicked)
         self.tbl_scorecard.selectionModel().currentChanged.connect(
@@ -1104,6 +1199,7 @@ class UnifiedLedgerTabWidget(QWidget):
             live_quotes = extract_live_quotes_from_df(self._capture_live_df_ref(), card_codes)
 
         # 1. 渲染主卡表
+        tier_rank_map = {"P0_PROTECT": 3, "P1_ACTION": 2, "P2_WATCH": 1}
         self.tbl_cards.setUpdatesEnabled(False)
         self.tbl_cards.blockSignals(True)
         try:
@@ -1150,20 +1246,23 @@ class UnifiedLedgerTabWidget(QWidget):
                 px_tip = "\n".join(px_tip_lines)
 
                 primary_sig = str(c.get("primary_signal") or "")
-                vals = (
-                    code_s,
-                    stock_name,
-                    tier,
-                    primary_sig,
-                    str(c.get("event_count") or 1),
-                    px_txt,
-                    cur_px_txt,
-                    since_txt,
-                    str(c.get("time_str") or "--:--:--"),
-                    desc,
+                ev_cnt = int(c.get("event_count") or 1)
+                time_s = str(c.get("time_str") or "--:--:--")
+                last_ts_v = float(c.get("last_ts") or 0.0)
+                col_specs = (
+                    (code_s, code_s, False),
+                    (stock_name, stock_name, False),
+                    (tier, tier_rank_map.get(tier, 0), False),
+                    (primary_sig, primary_sig, False),
+                    (str(ev_cnt), ev_cnt, False),
+                    (px_txt, px, px <= 0.0),
+                    (cur_px_txt, cur_px, cur_px <= 0.0),
+                    (since_txt, since_pct if since_pct is not None else 0.0, since_pct is None),
+                    (time_s, last_ts_v if last_ts_v > 0.0 else time_s, last_ts_v <= 0.0 and time_s in ("", "--:--:--")),
+                    (desc, desc, False),
                 )
-                for col, text in enumerate(vals):
-                    it = QTableWidgetItem(text)
+                for col, (text, sort_key, is_miss) in enumerate(col_specs):
+                    it = _SortableTableItem(text, sort_key=sort_key, is_missing=is_miss)
                     if col in (_COL_CODE, _COL_TIER):
                         it.setForeground(QBrush(color))
                     elif col == _COL_SINCE_PCT:
@@ -1177,6 +1276,7 @@ class UnifiedLedgerTabWidget(QWidget):
                     if col in (_COL_COUNT, _COL_TRIGGER_PX, _COL_LIVE_PX, _COL_SINCE_PCT, _COL_TIME):
                         it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     self.tbl_cards.setItem(r, col, it)
+            self._apply_table_sort(self.tbl_cards)
         finally:
             self.tbl_cards.blockSignals(False)
             self.tbl_cards.setUpdatesEnabled(True)
@@ -1193,20 +1293,26 @@ class UnifiedLedgerTabWidget(QWidget):
                 tier = str(s.get("recommended_tier") or "P2_WATCH")
                 color = QColor(_TIER_COLORS.get(tier, "#CFD8DC"))
                 t3 = s.get("avg_t3_close_pct")
-                t3_str = f"{float(t3):+.2f}" if t3 is not None else "--"
+                t3_val = float(t3) if t3 is not None else 0.0
+                t3_str = f"{t3_val:+.2f}" if t3 is not None else "--"
                 route_id = str(s.get("route_id") or "")
-                vals = (
-                    route_id,
-                    tier,
-                    str(s.get("sample_count") or 0),
-                    f"{float(s.get('win_rate') or 0.0) * 100.0:.1f}",
-                    f"{float(s.get('avg_t1_high_pct') or 0.0):+.2f}",
-                    f"{float(s.get('avg_t1_close_pct') or 0.0):+.2f}",
-                    t3_str,
-                    f"{float(s.get('profit_factor') or 0.0):.2f}",
+                sample_cnt = int(s.get("sample_count") or 0)
+                win_pct = float(s.get("win_rate") or 0.0) * 100.0
+                t1_hi = float(s.get("avg_t1_high_pct") or 0.0)
+                t1_cls = float(s.get("avg_t1_close_pct") or 0.0)
+                pf = float(s.get("profit_factor") or 0.0)
+                sc_specs = (
+                    (route_id, route_id, False),
+                    (tier, tier_rank_map.get(tier, 0), False),
+                    (str(sample_cnt), sample_cnt, False),
+                    (f"{win_pct:.1f}", win_pct, False),
+                    (f"{t1_hi:+.2f}", t1_hi, False),
+                    (f"{t1_cls:+.2f}", t1_cls, False),
+                    (t3_str, t3_val, t3 is None),
+                    (f"{pf:.2f}", pf, False),
                 )
-                for col, text in enumerate(vals):
-                    it = QTableWidgetItem(text)
+                for col, (text, sort_key, is_miss) in enumerate(sc_specs):
+                    it = _SortableTableItem(text, sort_key=sort_key, is_missing=is_miss)
                     if col in (0, 1):
                         it.setForeground(QBrush(color))
                     if col == 0:
@@ -1217,6 +1323,7 @@ class UnifiedLedgerTabWidget(QWidget):
                     if col >= 2:
                         it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     self.tbl_scorecard.setItem(r, col, it)
+            self._apply_table_sort(self.tbl_scorecard)
         finally:
             self.tbl_scorecard.blockSignals(False)
             self.tbl_scorecard.setUpdatesEnabled(True)

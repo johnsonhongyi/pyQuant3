@@ -572,3 +572,109 @@ def test_host_df_providers_and_legacy_layout_migration(tmp_path):
     assert w_mig.tbl_cards.columnWidth(5) == 77
     assert w_mig.tbl_cards.columnWidth(9) == 555
     w_mig.close()
+
+
+def test_unified_ledger_tab_sorting_and_no_horizontal_autoscroll(tmp_path):
+    import pandas as pd
+    from PyQt6.QtWidgets import QAbstractItemView
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    live_df = pd.DataFrame(
+        [
+            {"trade": 11.00, "percent": 3.5},
+            {"trade": 9.50, "percent": -2.1},
+            {"trade": 23.75, "percent": -4.0},
+        ],
+        index=["600001", "000002", "601899"],
+    )
+    w = UnifiedLedgerTabWidget(
+        db_path=tmp_path / "sort_ledger.db",
+        auto_refresh_ms=0,
+        persist_prefix="sort_test",
+        layout_config_path=tmp_path / "sort_layout.json",
+        df_provider=lambda: live_df,
+    )
+    w.resize(720, 520)
+    w.show()
+    app.processEvents()
+
+    base_payload = {
+        "cards_dto": {
+            "trade_date": "2026-10-09",
+            "total_events": 4,
+            "total_stocks": 4,
+            "cards": [
+                {"code": "601899", "name": "紫金矿业", "priority_tier": "P1_ACTION", "primary_signal": "low_open_breakout", "event_count": 2, "price": 30.82, "last_ts": 100.0, "time_str": "14:59:18", "confluence_badges": ["MOMENTUM"], "summary": "紫金矿业 低开高走突破昨高(29.84)" * 4},
+                {"code": "600001", "name": "涨股甲", "priority_tier": "P1_ACTION", "primary_signal": "open_is_low", "event_count": 5, "price": 10.00, "last_ts": 300.0, "time_str": "14:53:32", "confluence_badges": ["open_is_low"], "summary": "强势主升"},
+                {"code": "000002", "name": "跌股乙", "priority_tier": "P0_PROTECT", "primary_signal": "top_signal", "event_count": 1, "price": 10.00, "last_ts": 200.0, "time_str": "14:55:00", "confluence_badges": ["top_signal"], "summary": "顶部风险"},
+                {"code": "300999", "name": "缺价丁", "priority_tier": "P2_WATCH", "primary_signal": "ALERT", "event_count": 3, "price": 0.0, "last_ts": 400.0, "time_str": "15:00:00", "confluence_badges": ["ALERT"], "summary": "缺触发价"},
+            ],
+        },
+        "scorecard": [
+            {"route_id": "live_strategy:bull_trap_exit", "recommended_tier": "P0_PROTECT", "sample_count": 48, "win_rate": 0.479, "avg_t1_high_pct": 4.12, "avg_t1_close_pct": -0.83, "avg_t3_close_pct": -2.54, "profit_factor": 1.04},
+            {"route_id": "live_strategy:open_is_low", "recommended_tier": "P1_ACTION", "sample_count": 26, "win_rate": 0.615, "avg_t1_high_pct": 4.83, "avg_t1_close_pct": 1.60, "avg_t3_close_pct": 2.76, "profit_factor": 1.38},
+            {"route_id": "live_strategy:no_t3_route", "recommended_tier": "P2_WATCH", "sample_count": 12, "win_rate": 0.500, "avg_t1_high_pct": 1.20, "avg_t1_close_pct": 0.20, "avg_t3_close_pct": None, "profit_factor": 0.90},
+        ],
+    }
+    w.render_payload(base_payload)
+    app.processEvents()
+
+    # 1. 上表按「距今涨跌%」(col 7) 首次点击降序、二次升序，缺失项(--)始终沉底
+    w._on_table_header_clicked(w.tbl_cards, 7)
+    assert [w.tbl_cards.item(r, 0).text() for r in range(4)] == ["600001", "000002", "601899", "300999"]
+    w._on_table_header_clicked(w.tbl_cards, 7)
+    assert [w.tbl_cards.item(r, 0).text() for r in range(4)] == ["601899", "000002", "600001", "300999"]
+
+    # 刷新数据后自动保持升序状态
+    w.render_payload(base_payload)
+    assert [w.tbl_cards.item(r, 0).text() for r in range(4)] == ["601899", "000002", "600001", "300999"]
+
+    # 2. 上表按「时间」(col 8) 降序 / 升序
+    w._on_table_header_clicked(w.tbl_cards, 8)
+    assert [w.tbl_cards.item(r, 0).text() for r in range(4)] == ["300999", "600001", "000002", "601899"]
+
+    # 3. 下表红黑榜按「T+1胜率%」(col 3) 与「T+3均收%」(col 6，含 None/--) 排序且 -- 沉底
+    w._on_table_header_clicked(w.tbl_scorecard, 3)
+    assert [w.tbl_scorecard.item(r, 0).text() for r in range(3)] == [
+        "live_strategy:open_is_low",
+        "live_strategy:no_t3_route",
+        "live_strategy:bull_trap_exit",
+    ]
+    w._on_table_header_clicked(w.tbl_scorecard, 6)  # 降序：2.76, -2.54, --
+    assert [w.tbl_scorecard.item(r, 0).text() for r in range(3)] == [
+        "live_strategy:open_is_low",
+        "live_strategy:bull_trap_exit",
+        "live_strategy:no_t3_route",
+    ]
+    w._on_table_header_clicked(w.tbl_scorecard, 6)  # 升序：-2.54, 2.76, --
+    assert [w.tbl_scorecard.item(r, 0).text() for r in range(3)] == [
+        "live_strategy:bull_trap_exit",
+        "live_strategy:open_is_low",
+        "live_strategy:no_t3_route",
+    ]
+
+    # 4. 点击超宽第 9 列摘要后，水平滚动条严格保持 0，不被自动拉向右侧；Shift+滚轮仍可手动横移
+    hbar = w.tbl_cards.horizontalScrollBar()
+    assert hbar.maximum() > 0
+    hbar.setValue(0)
+    desc_idx = w.tbl_cards.model().index(0, 9)
+    w.tbl_cards.setCurrentIndex(desc_idx)
+    w.tbl_cards.scrollTo(desc_idx, QAbstractItemView.ScrollHint.EnsureVisible)
+    app.processEvents()
+    assert hbar.value() == 0
+
+    wheel_ev = QWheelEvent(
+        QPointF(300.0, 20.0),
+        QPointF(300.0, 20.0),
+        QPoint(0, 0),
+        QPoint(0, -120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.ShiftModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    assert w.tbl_cards._hwheel_filter.eventFilter(w.tbl_cards.viewport(), wheel_ev) is True
+    assert hbar.value() > 0
+    w.close()

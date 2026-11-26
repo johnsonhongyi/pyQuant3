@@ -7,6 +7,12 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 01:15 【统一台账与红黑榜双表全列排序及禁止点击摘要自动横移修复】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
+- [x] **【全列数值/分级/时间智能排序 + 缺失沉底 + 锁住点击摘要横向视角】**：
+  - 新增 `_SortableTableItem`（数值/时间戳/分级优先级真实排序，缺失项 `--` 在升/降序下始终沉底）及表头点击排序控制器（`_on_table_header_clicked` / `_apply_table_sort`），全面支持 `tbl_cards`（10 列）与 `tbl_scorecard`（8 列）表头升降序切换，并在 `render_payload()` 数据刷新后自动保留用户排序状态；
+  - 新增 `_NoHAutoScrollTableWidget` 重写 `scrollTo()` 锁定水平滚动位置并设置 `setAutoScroll(False)`，彻底消除点击超宽摘要列时表格整体自动右移导致左侧股票列滚出视野的问题；同时收敛 `_HorizontalWheelFilter`，仅原生横向滚轮、`Shift+滚轮` 或表头滚轮触发横移；
+  - 实测 `py_compile` 退出码 `0`、`test_unified_ledger_tab_qt.py` **10 passed in 2.00s**。
+
 ## 2026-11-27 01:08 【统一台账与红黑榜新增内存df「现价」与「距今涨跌%」实时对比列】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
 - [x] **【复用 TK / ATS 内存实时行情 df 展示信号触发后最新涨跌】**：
   - `UnifiedLedgerTabWidget` 主卡表（`tbl_cards`）在 **`触发价`** 与 **`时间`** 之间新增 **`现价`**（第 6 列）与 **`距今涨跌%`**（第 7 列），严格在 UI 主线程无锁获取宿主 `df` 引用、在后台 `_worker` 调用 `extract_live_quotes_from_df` 提取现价（`trade/price/close/now`）与当日涨幅（`percent/pct/change_pct/chg/day_pct`），按 `(现价 - 触发价) / 触发价 * 100%` 计算并呈现 A 股红/绿/灰配色与对比 ToolTip（缺值显示 `--`）；
