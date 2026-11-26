@@ -427,3 +427,48 @@ def test_tk_bg_inspect_holding_exit_alerts_only_notifies_never_orders(tmp_path):
     assert len(popups) == 1 and popups[0][0] == "600001"
     assert len(app.live_strategy.voice_announcer.spoken) == 1
     assert app.live_strategy.voice_announcer.spoken[0][0] == "600001"
+
+
+def test_backfill_events_from_signal_db_and_route_filter_fallback(tmp_path):
+    import sqlite3
+    ss_db = tmp_path / "signal_strategy.db"
+    with sqlite3.connect(str(ss_db)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE signal_message (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT, code TEXT, name TEXT,
+                signal_type TEXT, source TEXT, reason TEXT, score REAL
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO signal_message (timestamp, code, name, signal_type, source, reason, score) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("2026-11-26 14:30:00", "600001", "龙头甲", "top_signal", "live_strategy", "顶部 risk", 90.0),
+                ("2026-11-26 14:31:00", "000002", "普通乙", "ALERT", "live_strategy", "普通放量", 60.0),
+                ("2026-11-24 09:31:00", "300003", "低开突破丙", "open_is_low", "live_strategy", "Open=Low强结构", 95.0),
+            ],
+        )
+        conn.commit()
+
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "logs" / "signal_tracking" / "unified_ledger.db")
+    bf1 = ledger.backfill_events_from_signal_db(ss_db, lookback_days=14)
+    assert bf1["inserted"] == 3
+    # 幂等去重，二次回填不再插入
+    bf2 = ledger.backfill_events_from_signal_db(ss_db, lookback_days=14)
+    assert bf2["inserted"] == 0
+
+    assert ledger.query_available_dates() == ["2026-11-26", "2026-11-24"]
+
+    # 1. 点击当日有命中的路径 live_strategy:top_signal
+    dto_top = ledger.query_primary_stock_cards(route_filter="live_strategy:top_signal")
+    assert dto_top["scope"] == "day"
+    assert [c["code"] for c in dto_top["cards"]] == ["600001"]
+    assert dto_top["cards"][0]["priority_tier"] == "P0_PROTECT"
+
+    # 2. 点击当日未触发的历史红榜路径 live_strategy:open_is_low -> 自动回退最近14日显示历史个股
+    dto_hist = ledger.query_primary_stock_cards(route_filter="live_strategy:open_is_low")
+    assert dto_hist["scope"].startswith("recent_")
+    assert [c["code"] for c in dto_hist["cards"]] == ["300003"]
+    assert dto_hist["cards"][0]["priority_tier"] == "P1_ACTION"

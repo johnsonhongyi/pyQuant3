@@ -539,6 +539,7 @@ def run_hygiene_and_settlement(
         report["spool_ingest"] = ledger.ingest_spools()
         if ss_db.is_file():
             report["route_scorecard"] = ledger.refresh_route_scorecard_from_signal_db(ss_db, root)
+            report["events_backfill"] = ledger.backfill_events_from_signal_db(ss_db, lookback_days=14)
     return report
 
 

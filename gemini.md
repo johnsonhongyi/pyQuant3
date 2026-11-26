@@ -7,6 +7,13 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-26 23:15 【补齐近14日信号回填主卡、红黑榜点击联动过滤及列宽优化】(`stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
+- [x] **【打通盘后与实时主卡数据源断档】**：
+  - `UnifiedSignalLedger` 新增 `backfill_events_from_signal_db()`、`ensure_recent_events_synced()`、`query_available_dates()`，并扩展 `query_primary_stock_cards(..., route_filter=..., fallback_recent_days=14)`；
+  - 已在 `D:\JohnsonProgram\instockMonitorTK\logs\signal_tracking\unified_ledger.db` 完成近 14 日信号全量幂等回填（**3,957 条信号**，今日 `2026-11-26` **55 只股票 / 224 条事件**）。
+- [x] **【红黑榜点击联动筛选个股 & ATS 列宽优化】**：
+  - `UnifiedLedgerTabWidget` 绑定下表红黑榜点击过滤上方对应股票明细（当日未触发则自动回退展示近 14 日命中个股）、新增日期切换与路径过滤清除芯片；`tbl_scorecard` 第 0 列改为 `Stretch` 避免路径截断，并补齐关闭窗口后台信号安全守卫。
+
 ## 2026-11-26 22:45 【修复清理进程内 SQLiteConnectionManager WAL+mmap 自锁导致 trading_signals.db 无法物理缩容 Bug】(`stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_signal_hygiene_and_settlement.py`)
 - [x] **【根因定位与物理截断彻底闭环】**：
   - `db_hygiene_and_settlement` 内调用 `TradingLogger(str(ts_db))` 时会在同一进程内注册 `SQLiteConnectionManager` 并开启 32MB `mmap_size` + WAL 长连接；Windows 下进程内未释放 mmap 句柄会阻断自身随后的 `VACUUM` 截断尾部死空间（导致逻辑仅 34.8 MB 却物理占用 281.45 MB）；

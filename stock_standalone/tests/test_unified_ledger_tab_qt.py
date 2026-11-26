@@ -79,4 +79,12 @@ def test_unified_ledger_tab_render_and_code_clicked(tmp_path):
 
     w._on_card_item_activated(w.tbl_cards.item(0, 0))
     assert clicked == [("600001", "龙头甲")]
+
+    # 验证点击下方红黑榜行会切换到对应路径过滤并显示清除按钮，再点击一次恢复
+    w._on_scorecard_row_clicked(w.tbl_scorecard.item(0, 0))
+    assert w._selected_route == "live_strategy:open_is_low"
+    assert w.btn_clear_route.isHidden() is False
+    w._on_scorecard_row_clicked(w.tbl_scorecard.item(0, 0))
+    assert w._selected_route == ""
+    assert w.btn_clear_route.isHidden() is True
     w.close()

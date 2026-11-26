@@ -499,6 +499,7 @@ class UnifiedSignalLedger:
             self.spool_dir = Path(spool_dir) if spool_dir else (self.db_path.parent / "spool")
         self._lock = threading.Lock()
         self._last_ingest_ts: float = 0.0
+        self._last_sync_ts: float = 0.0
         self._init_schema()
 
     def _connect(self, timeout: float = 0.05) -> sqlite3.Connection:
@@ -719,28 +720,242 @@ class UnifiedSignalLedger:
         res["pruned"] = pruned
         return res
 
+    def backfill_events_from_signal_db(
+        self,
+        signal_strategy_db: str | Path,
+        lookback_days: int = 14,
+        limit_rows: int = 5000,
+    ) -> Dict[str, int]:
+        """从 signal_strategy.db 的 signal_message 幂等回填最近 N 个交易日异动至 events 表。"""
+        ss_path = Path(signal_strategy_db)
+        if not ss_path.is_file():
+            return {"scanned": 0, "inserted": 0, "days": 0}
+
+        ro_conn: Optional[sqlite3.Connection] = None
+        day_list: List[str] = []
+        raw_rows: List[Tuple[Any, ...]] = []
+        try:
+            ro_conn = sqlite3.connect(f"file:{ss_path}?mode=ro", uri=True, timeout=2.0)
+            days_q = ro_conn.execute(
+                """
+                SELECT DISTINCT substr(timestamp, 1, 10) AS d
+                FROM signal_message
+                WHERE length(trim(COALESCE(timestamp, ''))) >= 10
+                ORDER BY d DESC
+                LIMIT ?
+                """,
+                (max(1, int(lookback_days)),),
+            ).fetchall()
+            day_list = [str(r[0]) for r in days_q if r and r[0]]
+            if not day_list:
+                return {"scanned": 0, "inserted": 0, "days": 0}
+            min_day = min(day_list)
+            raw_rows = ro_conn.execute(
+                """
+                SELECT id, timestamp, code, name, signal_type, source, reason, score
+                FROM signal_message
+                WHERE length(trim(COALESCE(timestamp, ''))) >= 10
+                  AND substr(timestamp, 1, 10) >= ?
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """,
+                (min_day, max(100, int(limit_rows))),
+            ).fetchall()
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] backfill read skipped: %s", exc)
+            return {"scanned": 0, "inserted": 0, "days": 0}
+        finally:
+            if ro_conn is not None:
+                try:
+                    ro_conn.close()
+                except Exception:
+                    pass
+
+        to_insert: List[Tuple[Any, ...]] = []
+        for row_id, ts_str, code, name, stype, src, reason, score_v in raw_rows:
+            ts_clean = str(ts_str or "").strip()
+            day = ts_clean[:10]
+            ts_unix = 0.0
+            try:
+                if len(ts_clean) >= 19:
+                    ts_unix = datetime.strptime(ts_clean[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+                elif len(ts_clean) >= 10:
+                    ts_unix = datetime.strptime(ts_clean[:10], "%Y-%m-%d").timestamp()
+            except Exception:
+                ts_unix = 0.0
+
+            src_s = str(src or "live_strategy").strip() or "live_strategy"
+            st_s = str(stype or "ALERT").strip() or "ALERT"
+            reason_s = str(reason or "").strip()
+            tier, tier_reason = classify_signal_tier(st_s, message=reason_s)
+            detail = {"reason": reason_s or st_s, "tier_reason": tier_reason}
+            if score_v is not None:
+                try:
+                    detail["score"] = float(score_v)
+                except Exception:
+                    pass
+
+            to_insert.append((
+                f"sm:{row_id}",
+                day,
+                ts_unix,
+                src_s,
+                str(code or "").strip().zfill(6),
+                str(name or "").strip(),
+                f"{src_s}:{st_s}",
+                st_s,
+                tier,
+                0.0,
+                json.dumps(detail, ensure_ascii=False, separators=(",", ":")),
+            ))
+
+        if not to_insert:
+            return {"scanned": len(raw_rows), "inserted": 0, "days": len(day_list)}
+
+        inserted = 0
+        w_conn: Optional[sqlite3.Connection] = None
+        try:
+            w_conn = sqlite3.connect(str(self.db_path), timeout=3.0)
+            before = w_conn.total_changes
+            w_conn.executemany(
+                """
+                INSERT OR IGNORE INTO events
+                (event_id, trade_date, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                to_insert,
+            )
+            w_conn.commit()
+            inserted = max(0, w_conn.total_changes - before)
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] backfill write skipped: %s", exc)
+        finally:
+            if w_conn is not None:
+                try:
+                    w_conn.close()
+                except Exception:
+                    pass
+        return {"scanned": len(raw_rows), "inserted": inserted, "days": len(day_list)}
+
+    def ensure_recent_events_synced(
+        self,
+        root_dir: Optional[str | Path] = None,
+        lookback_days: int = 14,
+        min_interval_sec: float = 15.0,
+    ) -> Dict[str, int]:
+        """自动定位同根目录下 signal_strategy.db 并将最近 N 天实时信号同步至 events（带节流保护）。"""
+        now_v = time.time()
+        with self._lock:
+            if (now_v - self._last_sync_ts) < max(0.0, float(min_interval_sec)):
+                return {"skipped": 1, "scanned": 0, "inserted": 0}
+            self._last_sync_ts = now_v
+
+        ss_candidates: List[Path] = []
+        if root_dir:
+            ss_candidates.append(Path(root_dir) / "signal_strategy.db")
+        # 默认 db_path 位于 <root>/logs/signal_tracking/unified_ledger.db
+        if self.db_path.parent.name == "signal_tracking" and self.db_path.parent.parent.name == "logs":
+            ss_candidates.append(self.db_path.parent.parent.parent / "signal_strategy.db")
+        if not _is_pytest():
+            try:
+                from sys_utils import get_app_root
+                ss_candidates.append(Path(get_app_root()) / "signal_strategy.db")
+            except Exception:
+                pass
+
+        for cand in ss_candidates:
+            if cand.is_file():
+                res = self.backfill_events_from_signal_db(cand, lookback_days=lookback_days)
+                res["skipped"] = 0
+                return res
+        return {"skipped": 0, "scanned": 0, "inserted": 0}
+
+    def query_available_dates(self, limit: int = 14) -> List[str]:
+        """只读返回 events 表中有记录的最近交易日列表（降序）。"""
+        if not self.db_path.is_file():
+            return []
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0)
+            rows = conn.execute(
+                "SELECT DISTINCT trade_date FROM events WHERE trade_date != '' ORDER BY trade_date DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [str(r[0]) for r in rows if r and r[0]]
+        except Exception:
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def query_primary_stock_cards(
         self,
         trade_date: Optional[str] = None,
         limit: int = 100,
         tier_filter: Optional[str] = None,
         auto_ingest: bool = False,
+        route_filter: Optional[str] = None,
+        fallback_recent_days: int = 14,
     ) -> Dict[str, Any]:
-        """只读聚合当日事件为「一票一主卡 + 共振标签」，按分级与共振数排序。"""
+        """只读聚合当日事件为「一票一主卡 + 共振标签」，支持按红黑榜 route_id 联动过滤与近14日回退。"""
         if auto_ingest:
             self.ingest_spools_throttled()
 
         day = str(trade_date or "").strip()
+        rfilter = str(route_filter or "").strip()
+        scope = "day"
+        ev_rows: List[Tuple[Any, ...]] = []
+        conn: Optional[sqlite3.Connection] = None
         try:
             if not self.db_path.is_file():
-                return {"trade_date": day or time.strftime("%Y-%m-%d"), "total_events": 0, "total_stocks": 0, "cards": []}
-            with sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0) as conn:
-                if not day:
-                    row = conn.execute("SELECT MAX(trade_date) FROM events").fetchone()
-                    day = str((row[0] if row and row[0] else "") or time.strftime("%Y-%m-%d"))
+                return {
+                    "trade_date": day or time.strftime("%Y-%m-%d"),
+                    "total_events": 0,
+                    "total_stocks": 0,
+                    "route_filter": rfilter,
+                    "scope": scope,
+                    "cards": [],
+                }
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0)
+            if not day:
+                row = conn.execute("SELECT MAX(trade_date) FROM events").fetchone()
+                day = str((row[0] if row and row[0] else "") or time.strftime("%Y-%m-%d"))
+
+            if rfilter:
                 ev_rows = conn.execute(
                     """
-                    SELECT event_id, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json
+                    SELECT event_id, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json, trade_date
+                    FROM events
+                    WHERE trade_date = ? AND route_id = ?
+                    ORDER BY ts ASC
+                    """,
+                    (day, rfilter),
+                ).fetchall()
+                if not ev_rows and int(fallback_recent_days) > 0:
+                    min_day_rows = conn.execute(
+                        "SELECT DISTINCT trade_date FROM events WHERE trade_date != '' ORDER BY trade_date DESC LIMIT ?",
+                        (max(1, int(fallback_recent_days)),),
+                    ).fetchall()
+                    if min_day_rows:
+                        cutoff_d = min(str(x[0]) for x in min_day_rows if x and x[0])
+                        ev_rows = conn.execute(
+                            """
+                            SELECT event_id, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json, trade_date
+                            FROM events
+                            WHERE trade_date >= ? AND route_id = ?
+                            ORDER BY ts ASC
+                            """,
+                            (cutoff_d, rfilter),
+                        ).fetchall()
+                        if ev_rows:
+                            scope = f"recent_{len(min_day_rows)}d"
+            else:
+                ev_rows = conn.execute(
+                    """
+                    SELECT event_id, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json, trade_date
                     FROM events
                     WHERE trade_date = ?
                     ORDER BY ts ASC
@@ -749,11 +964,24 @@ class UnifiedSignalLedger:
                 ).fetchall()
         except Exception as exc:
             logger.debug("[UnifiedLedger] query_primary_stock_cards skipped: %s", exc)
-            return {"trade_date": day or time.strftime("%Y-%m-%d"), "total_events": 0, "total_stocks": 0, "cards": []}
+            return {
+                "trade_date": day or time.strftime("%Y-%m-%d"),
+                "total_events": 0,
+                "total_stocks": 0,
+                "route_filter": rfilter,
+                "scope": scope,
+                "cards": [],
+            }
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         tier_rank_map = {"P0_PROTECT": 3, "P1_ACTION": 2, "P2_WATCH": 1}
         grouped: Dict[str, Dict[str, Any]] = {}
-        for _eid, ts_v, src, raw_code, raw_name, route_id, sig_kind, tier, price_v, detail_raw in ev_rows:
+        for _eid, ts_v, src, raw_code, raw_name, route_id, sig_kind, tier, price_v, detail_raw, ev_day in ev_rows:
             code = str(raw_code or "").strip().zfill(6)
             if not code:
                 continue
@@ -789,6 +1017,7 @@ class UnifiedSignalLedger:
                     "primary_signal": badge or str(route_id or ""),
                     "route_id": str(route_id or ""),
                     "last_ts": ts_f,
+                    "trade_date": str(ev_day or day),
                     "price": float(price_v or 0.0),
                     "confluence_badges": [badge] if badge else [],
                     "sources": [src_s] if src_s else [],
@@ -811,6 +1040,7 @@ class UnifiedSignalLedger:
                     ent["primary_signal"] = badge or str(route_id or ent["primary_signal"])
                     ent["route_id"] = str(route_id or ent["route_id"])
                     ent["last_ts"] = ts_f
+                    ent["trade_date"] = str(ev_day or day)
                     if summary:
                         ent["summary"] = summary
 
@@ -826,12 +1056,18 @@ class UnifiedSignalLedger:
             cards = cards[: int(limit)]
 
         for c in cards:
-            c["time_str"] = time.strftime("%H:%M:%S", time.localtime(c["last_ts"])) if c["last_ts"] > 0 else "--:--:--"
+            if c["last_ts"] > 0:
+                fmt = "%m-%d %H:%M" if scope != "day" else "%H:%M:%S"
+                c["time_str"] = time.strftime(fmt, time.localtime(c["last_ts"]))
+            else:
+                c["time_str"] = c.get("trade_date") or "--:--:--"
 
         return {
             "trade_date": day,
             "total_events": len(ev_rows),
             "total_stocks": len(grouped),
+            "route_filter": rfilter,
+            "scope": scope,
             "cards": cards,
         }
 

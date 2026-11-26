@@ -5,6 +5,7 @@ ats/ui/unified_ledger_tab.py — TK / ATS 共享只读「一票一主卡 + 实�
 工程原则：
 - 绝不在 Qt 主线程执行任何阻塞式 SQLite 读取或 Spool 归并；
 - 统一在后台 daemon 线程调用 UnifiedSignalLedger 只读 DTO 查询，再通过 pyqtSignal 回投主线程渲染；
+- 支持点击下方实证红黑榜路径联动过滤上方对应股票明细，双击/单击股票行发射 code_clicked 联动主界面；
 - 单一组件供 SignalDashboardPanel（TK）与 FusionLadderDialog（ATS）共用（DRY）。
 """
 
@@ -57,6 +58,9 @@ class UnifiedLedgerTabWidget(QWidget):
         self._loading = False
         self._pending_refresh = False
         self._pending_ingest = False
+        self._selected_route: str = ""
+        self._updating_dates = False
+        self._is_closing = False
 
         self._build_ui()
         self._data_ready.connect(self._apply_payload)
@@ -83,6 +87,15 @@ class UnifiedLedgerTabWidget(QWidget):
         self.lbl_title.setStyleSheet("color: #00FFCC; font-weight: bold; font-size: 12px;")
         bar.addWidget(self.lbl_title)
 
+        self.cmb_date = QComboBox()
+        self.cmb_date.addItem("最新交易日", "")
+        self.cmb_date.setMinimumWidth(105)
+        self.cmb_date.setStyleSheet(
+            "QComboBox { background: #1a1e2b; color: #eee; border: 1px solid #333; padding: 2px 6px; }"
+        )
+        self.cmb_date.currentIndexChanged.connect(self._on_date_changed)
+        bar.addWidget(self.cmb_date)
+
         self.cmb_filter = QComboBox()
         self.cmb_filter.addItem("全部级别", "")
         self.cmb_filter.addItem("仅 P0+P1 行动", "P0_P1")
@@ -101,8 +114,17 @@ class UnifiedLedgerTabWidget(QWidget):
         self.btn_refresh.clicked.connect(lambda: self.refresh_async(ingest=True))
         bar.addWidget(self.btn_refresh)
 
+        self.btn_clear_route = QPushButton("✖ 清除路径过滤")
+        self.btn_clear_route.setStyleSheet(
+            "QPushButton { background: #3b2634; color: #ffd54f; border: 1px solid #7d4a6a; padding: 3px 8px; border-radius: 3px; font-weight: bold; }"
+            "QPushButton:hover { background: #523347; }"
+        )
+        self.btn_clear_route.hide()
+        self.btn_clear_route.clicked.connect(self.clear_route_filter)
+        bar.addWidget(self.btn_clear_route)
+
         bar.addStretch()
-        self.lbl_status = QLabel("就绪（点击刷新加载）")
+        self.lbl_status = QLabel("就绪（点击下方红黑榜可联动查看个股）")
         self.lbl_status.setStyleSheet("color: #aaa; font-size: 11px;")
         bar.addWidget(self.lbl_status)
         root_layout.addLayout(bar)
@@ -126,7 +148,7 @@ class UnifiedLedgerTabWidget(QWidget):
         h_cards = self.tbl_cards.horizontalHeader()
         h_cards.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         h_cards.setStretchLastSection(True)
-        for col, w in enumerate((68, 82, 92, 145, 58, 70, 72)):
+        for col, w in enumerate((68, 82, 92, 160, 58, 70, 96)):
             self.tbl_cards.setColumnWidth(col, w)
         self.tbl_cards.itemClicked.connect(self._on_card_item_activated)
         self.tbl_cards.itemDoubleClicked.connect(self._on_card_item_activated)
@@ -134,22 +156,53 @@ class UnifiedLedgerTabWidget(QWidget):
 
         self.tbl_scorecard = QTableWidget(0, 8)
         self.tbl_scorecard.setHorizontalHeaderLabels(
-            ["信号路径", "建议分级", "样本数", "T+1胜率%", "T+1均高%", "T+1均收%", "T+3均收%", "盈亏比"]
+            ["信号路径 (点击筛选个股)", "建议分级", "样本数", "T+1胜率%", "T+1均高%", "T+1均收%", "T+3均收%", "盈亏比"]
         )
         self.tbl_scorecard.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_scorecard.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_scorecard.verticalHeader().setVisible(False)
         self.tbl_scorecard.setStyleSheet(table_style)
         h_sc = self.tbl_scorecard.horizontalHeader()
-        h_sc.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        h_sc.setStretchLastSection(True)
-        for col, w in enumerate((210, 95, 65, 82, 82, 82, 82)):
+        h_sc.setStretchLastSection(False)
+        h_sc.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, w in enumerate((96, 62, 74, 74, 74, 74, 66), start=1):
+            h_sc.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.tbl_scorecard.setColumnWidth(col, w)
+        self.tbl_scorecard.itemClicked.connect(self._on_scorecard_row_clicked)
+        self.tbl_scorecard.itemDoubleClicked.connect(self._on_scorecard_row_clicked)
         splitter.addWidget(self.tbl_scorecard)
 
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         root_layout.addWidget(splitter)
+
+    def _on_date_changed(self, _index: int) -> None:
+        if not self._updating_dates:
+            self.refresh_async(ingest=False)
+
+    def clear_route_filter(self) -> None:
+        self._selected_route = ""
+        self.btn_clear_route.hide()
+        self.tbl_scorecard.clearSelection()
+        self.refresh_async(ingest=False)
+
+    def _on_scorecard_row_clicked(self, item: QTableWidgetItem) -> None:
+        if item is None:
+            return
+        row = item.row()
+        route_it = self.tbl_scorecard.item(row, 0)
+        if route_it is None:
+            return
+        route_id = route_it.text().strip()
+        if not route_id:
+            return
+        if self._selected_route == route_id:
+            self.clear_route_filter()
+            return
+        self._selected_route = route_id
+        self.btn_clear_route.setText(f"✖ 路径: {route_id}")
+        self.btn_clear_route.show()
+        self.refresh_async(ingest=False)
 
     def _on_card_item_activated(self, item: QTableWidgetItem) -> None:
         if item is None:
@@ -176,13 +229,16 @@ class UnifiedLedgerTabWidget(QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
+        self._is_closing = True
         if self._timer.isActive():
             self._timer.stop()
         super().closeEvent(event)
 
     def refresh_async(self, ingest: bool = False) -> None:
-        """在后台线程加载主卡与红黑榜 DTO，绝不阻塞 UI 主线程。"""
+        """在后台线程同步近期信号、加载主卡与红黑榜 DTO，绝不阻塞 UI 主线程。"""
         tier_filter = str(self.cmb_filter.currentData() or "")
+        trade_date = str(self.cmb_date.currentData() or "")
+        route_filter = str(self._selected_route or "")
         with self._load_lock:
             if self._loading:
                 self._pending_refresh = True
@@ -197,12 +253,21 @@ class UnifiedLedgerTabWidget(QWidget):
             try:
                 ledger = self._get_ledger()
                 ingest_stats = ledger.ingest_spools_throttled() if ingest else {"skipped": 1}
-                cards_dto = ledger.query_primary_stock_cards(limit=120, tier_filter=tier_filter)
+                if ingest:
+                    ledger.ensure_recent_events_synced()
+                avail_dates = ledger.query_available_dates(limit=14)
+                cards_dto = ledger.query_primary_stock_cards(
+                    trade_date=trade_date or None,
+                    limit=120,
+                    tier_filter=tier_filter,
+                    route_filter=route_filter or None,
+                )
                 scorecard = ledger.query_route_scorecard(limit=50)
                 payload = {
                     "cards_dto": cards_dto,
                     "scorecard": scorecard,
                     "ingest_stats": ingest_stats,
+                    "avail_dates": avail_dates,
                 }
             except Exception as exc:
                 payload = {"error": str(exc)}
@@ -213,9 +278,13 @@ class UnifiedLedgerTabWidget(QWidget):
                     again_ingest = self._pending_ingest
                     self._pending_refresh = False
                     self._pending_ingest = False
-                self._data_ready.emit(payload)
-                if again:
-                    self.refresh_async(ingest=again_ingest)
+                if not self._is_closing:
+                    try:
+                        self._data_ready.emit(payload)
+                    except RuntimeError:
+                        pass
+                    if again and not self._is_closing:
+                        self.refresh_async(ingest=again_ingest)
 
         threading.Thread(target=_worker, daemon=True, name="UnifiedLedgerTabLoader").start()
 
@@ -223,11 +292,36 @@ class UnifiedLedgerTabWidget(QWidget):
         if isinstance(payload, dict):
             self.render_payload(payload)
 
+    def _sync_date_combo(self, avail_dates: List[str]) -> None:
+        if not avail_dates:
+            return
+        cur_data = str(self.cmb_date.currentData() or "")
+        existing = [str(self.cmb_date.itemData(i) or "") for i in range(self.cmb_date.count())]
+        desired = [""] + list(avail_dates)
+        if existing == desired:
+            return
+        self._updating_dates = True
+        try:
+            self.cmb_date.blockSignals(True)
+            self.cmb_date.clear()
+            self.cmb_date.addItem("最新交易日", "")
+            for d in avail_dates:
+                self.cmb_date.addItem(d, d)
+            idx = self.cmb_date.findData(cur_data)
+            self.cmb_date.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self.cmb_date.blockSignals(False)
+            self._updating_dates = False
+
     def render_payload(self, payload: Dict[str, Any]) -> None:
         """将已查询的 DTO 批量落表（可在主线程及单元测试直接调用）。"""
         if payload.get("error"):
             self.lbl_status.setText(f"加载失败: {payload['error']}")
             return
+
+        avail_dates = payload.get("avail_dates")
+        if isinstance(avail_dates, list):
+            self._sync_date_combo(avail_dates)
 
         cards_dto = payload.get("cards_dto") or {}
         cards: List[Dict[str, Any]] = cards_dto.get("cards") or []
@@ -245,13 +339,15 @@ class UnifiedLedgerTabWidget(QWidget):
                 badges = ",".join(c.get("confluence_badges") or [])
                 summary = str(c.get("summary") or "")
                 desc = f"[{badges}] {summary}".strip() if badges else summary
+                px = float(c.get("price") or 0.0)
+                px_txt = f"{px:.2f}" if px > 0 else "--"
                 vals = (
                     str(c.get("code") or ""),
                     str(c.get("name") or ""),
                     tier,
                     str(c.get("primary_signal") or ""),
                     str(c.get("event_count") or 1),
-                    f"{float(c.get('price') or 0.0):.2f}",
+                    px_txt,
                     str(c.get("time_str") or "--:--:--"),
                     desc,
                 )
@@ -302,4 +398,7 @@ class UnifiedLedgerTabWidget(QWidget):
         n_stk = cards_dto.get("total_stocks") or 0
         ins = ingest_stats.get("inserted")
         sp_txt = f" | Spool+{ins}" if ins is not None else ""
-        self.lbl_status.setText(f"日期:{day} | 主卡:{n_stk}股(事件:{n_ev}) | 红黑榜:{len(scorecard)}条{sp_txt}")
+        rfilter = cards_dto.get("route_filter") or ""
+        scope = cards_dto.get("scope") or "day"
+        rf_txt = f" | 路径:{rfilter}({scope})" if rfilter else ""
+        self.lbl_status.setText(f"日期:{day} | 主卡:{n_stk}股(事件:{n_ev}) | 红黑榜:{len(scorecard)}条{rf_txt}{sp_txt}")
