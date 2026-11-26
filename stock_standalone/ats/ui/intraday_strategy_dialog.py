@@ -79,7 +79,7 @@ def _slice_cached_preview_frame(code: str, frame: pd.DataFrame, mode: str) -> Op
             latest_day = str(dates.iloc[-1])
             visible = frame[dates == latest_day].copy()
     else:
-        days = {"3d": 3, "5d": 5, "10d": 10}.get(mode, 10)
+        days = {"3d": 3, "5d": 5, "10d": 10, "20d": 20}.get(mode, 10)
         visible = slice_intraday_horizon(frame, days, is_index=normalize_tdx_target(code)[0])
     if visible is None or visible.empty:
         return None
@@ -1811,7 +1811,7 @@ class SBCChartCanvas(QWidget):
 
             # ── 2. 极致复用：若当前画布为多日分时 (2d/3d/5d/10d)，直接从本地分钟数据分组提取 ──
             history_df = getattr(self, "_amplitude_history_df", None) if p_mode == "1m" else None
-            if not days_detail and p_mode in ("1m", "2d", "3d", "5d", "10d"):
+            if not days_detail and p_mode in ("1m", "2d", "3d", "5d", "10d", "20d"):
                 df_src = history_df if history_df is not None and not history_df.empty else self.df_intraday
                 if df_src is None:
                     df_src = pd.DataFrame()
@@ -3541,7 +3541,7 @@ class SBCChartCanvas(QWidget):
         # 📅 多日分时 (2d / 3d / 5d / 10d) 各交易日垂直虚线分割线与日期角标标注
         current_day_start_idx = 0
         previous_day_start_idx = 0
-        if self.period_mode in ["2d", "3d", "5d", "10d"] and len(times) > 1:
+        if self.period_mode in ["2d", "3d", "5d", "10d", "20d"] and len(times) > 1:
             dates_list = []
             if "date" in df_view.columns:
                 dates_list = list(df_view["date"].astype(str))
@@ -3551,6 +3551,7 @@ class SBCChartCanvas(QWidget):
                     dates_list.append(parts[0] if len(parts) > 1 else str(t)[:10])
 
             prev_d = None
+            last_date_label_x = float("-inf")
             for idx_t, d_cur in enumerate(dates_list):
                 if idx_t == 0 or d_cur != prev_d:
                     previous_day_start_idx = current_day_start_idx
@@ -3564,12 +3565,15 @@ class SBCChartCanvas(QWidget):
                     d_short = d_cur[-5:] if len(d_cur) >= 5 else d_cur
                     painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
                     painter.setPen(QPen(QColor("#8899bb")))
-                    painter.drawText(int(dx + 4), int(margin_top + 14), d_short)
+                    if dx + 4 >= last_date_label_x + 48:
+                        painter.drawText(int(dx + 4), int(margin_top + 14), d_short)
+                        last_date_label_x = dx + 4
                 elif prev_d is None and d_cur:
                     d_short = d_cur[-5:] if len(d_cur) >= 5 else d_cur
                     painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
                     painter.setPen(QPen(QColor("#8899bb")))
                     painter.drawText(int(margin_left + 4), int(margin_top + 14), d_short)
+                    last_date_label_x = margin_left + 4
                 prev_d = d_cur
 
         # 🛡️ 严格视口裁切保护：确保折线与均价线绝不出界穿透顶部工具栏
@@ -5720,7 +5724,7 @@ class SBCChartCanvas(QWidget):
         painter.restore()
 
 
-VALID_SBC_PERIODS = ["1m", "2d", "3d", "5d", "10d", "5m", "15m", "30m", "60m", "day", "2k", "3k", "week", "month"]
+VALID_SBC_PERIODS = ["1m", "2d", "3d", "5d", "10d", "20d", "5m", "15m", "30m", "60m", "day", "2k", "3k", "week", "month"]
 
 
 class SBCQuickCodeLineEdit(QLineEdit):
@@ -6350,7 +6354,7 @@ class SBCGlobalDispatcher(QObject):
                 batch = {code: {"snapshot": snapshots.get(code, {})} for code in codes}
                 modes_by_code = {code: {mode for c, mode, _ in subscriptions if c == code} for code in codes}
                 kline_reqs_by_code = {
-                    code: {(mode, k_src) for c, mode, k_src in subscriptions if c == code and mode not in {"1m", "3d", "5d", "10d"}}
+                    code: {(mode, k_src) for c, mode, k_src in subscriptions if c == code and mode not in {"1m", "3d", "5d", "10d", "20d"}}
                     for code in codes
                 }
                 for code in codes:
@@ -6367,12 +6371,12 @@ class SBCGlobalDispatcher(QObject):
                         if not cur_subs:
                             continue
                         modes = {m for _, m, _ in cur_subs}
-                        kline_reqs = {(m, ks) for _, m, ks in cur_subs if m not in {"1m", "3d", "5d", "10d"}}
+                        kline_reqs = {(m, ks) for _, m, ks in cur_subs if m not in {"1m", "3d", "5d", "10d", "20d"}}
                     batch[code]["modes"] = modes
                     code_start = time.perf_counter() if perf_on else 0.0
-                    if modes.intersection({"1m", "3d", "5d", "10d"}):
+                    if modes.intersection({"1m", "3d", "5d", "10d", "20d"}):
                         try:
-                            days = 10 if "1m" in modes or "10d" in modes else (5 if "5d" in modes else 3)
+                            days = 20 if "20d" in modes else (10 if "1m" in modes or "10d" in modes else (5 if "5d" in modes else 3))
                             batch[code]["multi"] = fetcher.fetch_multi_horizon_vwap(
                                 code, days=days, allow_timeline_fallback=True
                             )
@@ -6422,6 +6426,11 @@ class SBCScrollableToolbar(QScrollArea):
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("QScrollArea { background: transparent; border: none; } QWidget#tb_container { background: transparent; }")
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() > event.size().width():
+            self.horizontalScrollBar().setValue(0)
+
     def wheelEvent(self, event):
         delta = event.angleDelta().y() or event.angleDelta().x()
         if delta:
@@ -6458,7 +6467,7 @@ class SBCIntradayChartDialog(QWidget):
     _global_alt_closing: bool = False  # 💡 全局批量关闭防重入保护
     _async_chart_data_ready = pyqtSignal(int, str, str, object)  # epoch, code, mode, payload
 
-    def __init__(self, parent=None, code: str = "688826", engine: Optional[IntradayStrategyEngine] = None, initial_period_mode: Optional[str] = None, target_screen: Optional[Any] = None):
+    def __init__(self, parent=None, code: str = "688826", engine: Optional[IntradayStrategyEngine] = None, initial_period_mode: Optional[str] = None, target_screen: Optional[Any] = None, auto_strategy_enabled: bool = True):
         # 💡 保存主工作台引用用于边缘磁吸对齐，但向 Qt 构造函数传递 None
         # 彻底切断 Windows 属主窗口层级约束，使其表现为 100% 独立的桌面顶级 Window，绝不上浮置顶或遮挡主窗口！
         self.main_workbench = parent.window() if parent else None
@@ -6474,7 +6483,7 @@ class SBCIntradayChartDialog(QWidget):
         self.auto_eval_enabled: bool = SBCIntradayChartDialog._global_auto_eval
 
         # 🤖 挂载全自动分时多周期交易执行系统 (VWAP进攻端 + ProactiveExit 8层防守端守护 + ConsensusArbiter 双组共识)
-        self.vwap_auto_strategy_enabled: bool = True
+        self.vwap_auto_strategy_enabled: bool = bool(auto_strategy_enabled)
         self.vwap_engine = VWAPTradingEngine() if VWAPTradingEngine else None
         rule_model = self.vwap_engine.rule_model if self.vwap_engine else None
         self.exit_engine = ProactiveExitEngine(rule_model=rule_model) if ProactiveExitEngine else None
@@ -6558,6 +6567,7 @@ class SBCIntradayChartDialog(QWidget):
             ("3日", "3d"),
             ("5日", "5d"),
             ("10日", "10d"),
+            ("20日", "20d"),
             ("5分K", "5m"),
             ("30分K", "30m"),
             ("60分K", "60m"),
@@ -6582,6 +6592,7 @@ class SBCIntradayChartDialog(QWidget):
                 QPushButton {
                     background-color: #141420; color: #8888aa; border: 1px solid #2a2a3c;
                     border-radius: 3px; padding: 2px 5px; font-size: 8pt; font-weight: bold;
+                    text-align: left;
                 }
                 QPushButton:checked {
                     background-color: #1e3a2e; color: #00ff88; border: 1px solid #00ff88;
@@ -6654,10 +6665,10 @@ class SBCIntradayChartDialog(QWidget):
         self._update_toggle_hud_btn_style()
 
         # 🤖 自动策略开关按钮 (VWAP进攻 + 8层防守主动守护)
-        self.btn_auto_strategy = QPushButton("🤖 自动策略 (开)")
+        self.btn_auto_strategy = QPushButton("🤖 自动策略 (开)" if self.vwap_auto_strategy_enabled else "🤖 自动策略 (关)")
         self.btn_auto_strategy.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_auto_strategy.setCheckable(True)
-        self.btn_auto_strategy.setChecked(True)
+        self.btn_auto_strategy.setChecked(self.vwap_auto_strategy_enabled)
         self.btn_auto_strategy.setStyleSheet("""
             QPushButton {
                 background-color: #1a2e22; color: #00ff88; font-weight: bold; border: 1px solid #00ff88;
@@ -6670,7 +6681,7 @@ class SBCIntradayChartDialog(QWidget):
                 background-color: #1e1e28; color: #888899; border: 1px solid #3a3a4c;
             }
         """)
-        self.btn_auto_strategy.setToolTip("基于 VWAP 突破进攻与 ProactiveExit 8层防守的主动交易策略。点击开启/关闭，并在分时图上所见即所得标记买卖点与单笔收益")
+        self.btn_auto_strategy.setToolTip("快捷键: E 键切换当前窗口自动策略；按住 Alt 点击按钮联动所有窗口。\n基于 VWAP 突破进攻与 ProactiveExit 8层防守，标记买卖点与单笔收益。")
         self.btn_auto_strategy.clicked.connect(self._toggle_auto_strategy)
 
         # ⚙️ 策略调参按钮 (可视化配置 8层防守参数与双组投票门槛)
@@ -6740,7 +6751,7 @@ class SBCIntradayChartDialog(QWidget):
 
         self.tb_scroll.setWidget(self.tb_container)
         layout.addWidget(self.tb_scroll)
-        QTimer.singleShot(50, lambda: self.tb_scroll.ensure_button_visible(self._period_buttons.get(getattr(self, "_current_period_mode", "1m"))))
+        QTimer.singleShot(50, lambda: self.tb_scroll.horizontalScrollBar().setValue(0))
 
         # 1.5 ⚡ SBC 异动时刻窗口级注意力提醒横幅 (平时隐藏0占高，触发特异加速/B点企稳/过热出局时高亮闪烁提醒)
         self._last_attention_sig = None
@@ -6940,6 +6951,8 @@ class SBCIntradayChartDialog(QWidget):
 
         # 挂载窗口级 F、S、A、D、V 快捷键，确保焦点在任意非文本输入控件时均能灵敏响应
         from PyQt6.QtGui import QShortcut, QKeySequence
+        self._shortcut_e = QShortcut(QKeySequence("E"), self)
+        self._shortcut_e.activated.connect(self._on_shortcut_e_activated)
         self._shortcut_f = QShortcut(QKeySequence("F"), self)
         self._shortcut_f.activated.connect(self._on_shortcut_f_activated)
         self._shortcut_s = QShortcut(QKeySequence("S"), self)
@@ -7065,12 +7078,12 @@ class SBCIntradayChartDialog(QWidget):
         if hasattr(self, 'lbl_info') and self.lbl_info:
             self.lbl_info.setText("💡 正在通过独立高速通道载入数据...")
         pool = TDXGlobalCachePool._instance
-        if pool is None or mode not in ("1m", "3d", "5d", "10d"):
+        if pool is None or mode not in ("1m", "3d", "5d", "10d", "20d"):
             return
         try:
-            days = {"1m": 10, "3d": 3, "5d": 5, "10d": 10}[mode]
+            days = {"1m": 10, "3d": 3, "5d": 5, "10d": 10, "20d": 20}[mode]
             frame = pool.peek_multi_day_df(self.code, days)
-            if frame is None and days != 10:
+            if frame is None and days < 10:
                 frame = pool.peek_multi_day_df(self.code, 10)
             if frame is None or frame.empty or "date" not in frame:
                 return
@@ -7215,14 +7228,10 @@ class SBCIntradayChartDialog(QWidget):
                 btn_mode = (btn.property("period_mode") or "").strip().lower()
                 is_match = (btn_mode == mode_clean)
                 btn.setChecked(is_match)
-                if is_match:
-                    btn.setFocus()
-                    if hasattr(self, 'tb_scroll') and self.tb_scroll:
-                        self.tb_scroll.ensure_button_visible(btn)
 
         if reload:
             self._last_rendered_fp = None
-            if mode_clean in ("1m", "3d", "5d", "10d") and TDXGlobalCachePool._instance is not None:
+            if mode_clean in ("1m", "3d", "5d", "10d", "20d") and TDXGlobalCachePool._instance is not None:
                 self._render_skeleton_or_cached_frame()
             self.reload_chart()
             self._save_sbc_geometry()
@@ -7462,7 +7471,7 @@ class SBCIntradayChartDialog(QWidget):
 
     def rotate_period(self, step: int = 1):
         """环形顺时针/逆时针轮转切换 SBC 周期 (按住 Alt 同步同组所有窗口)"""
-        period_list = ["1m", "3d", "5d", "10d", "5m", "30m", "60m", "day", "2d", "week", "month"]
+        period_list = ["1m", "3d", "5d", "10d", "20d", "5m", "30m", "60m", "day", "2d", "week", "month"]
         curr = getattr(self, "_current_period_mode", "1m").lower()
         if curr in ("2k",):
             curr = "2d"
@@ -7791,6 +7800,12 @@ class SBCIntradayChartDialog(QWidget):
             if app:
                 app.quit()
 
+    def _on_shortcut_e_activated(self):
+        """E 切换当前窗口的自动策略，编辑文字时不触发。"""
+        from ats.ui.styles import is_editing_text
+        if not is_editing_text(self):
+            self._toggle_auto_strategy()
+
     def _on_shortcut_f_activated(self):
         """窗口级 F 入口与贴边窗口使用同一整理逻辑。"""
         from ats.ui.styles import is_editing_text
@@ -7875,7 +7890,7 @@ class SBCIntradayChartDialog(QWidget):
             except Exception:
                 pass
             self._update_channel_overlay_btn_style()
-            if self._channel_overlay_enabled and getattr(self, "_current_period_mode", "1m") in ("1m", "3d", "5d", "10d"):
+            if self._channel_overlay_enabled and getattr(self, "_current_period_mode", "1m") in ("1m", "3d", "5d", "10d", "20d"):
                 self.reload_chart()
             self._save_sbc_geometry()
 
@@ -9115,7 +9130,7 @@ class SBCIntradayChartDialog(QWidget):
         last_time = str(last_row.get("time_only", frame.index[-1]))
         last_close = float(last_row.get("close", 0.0) or 0.0)
         missing_today = bool(payload.get("cache_refresh_missing_today", False))
-        if not missing_today and mode in ("1m", "3d", "5d", "10d") and TDXGlobalCachePool.has_continuous_session():
+        if not missing_today and mode in ("1m", "3d", "5d", "10d", "20d") and TDXGlobalCachePool.has_continuous_session():
             missing_today = last_date != datetime.now().strftime("%Y-%m-%d")
 
         if missing_today:
@@ -9404,7 +9419,7 @@ class SBCIntradayChartDialog(QWidget):
 
         cur_period = getattr(self, '_current_period_mode', '1m')
         main_win = getattr(self, "main_workbench", None) or (self.parent().window() if (self.parent() and hasattr(self.parent(), 'window')) else None)
-        new_dlg = open_sbc_chart_dialog(parent_win=main_win, code=c_clean, period_mode=cur_period, target_screen=cur_screen)
+        new_dlg = open_sbc_chart_dialog(parent_win=main_win, code=c_clean, period_mode=cur_period, target_screen=cur_screen, auto_strategy_enabled=False)
         if new_dlg:
             if cur_screen:
                 try:
@@ -9492,10 +9507,10 @@ class SBCIntradayChartDialog(QWidget):
 
         fetcher = TDXRealtimeFetcher.get_instance()
         # Resident history is delivered before quote/finance requests can delay the first frame.
-        if on_preview and preloaded is None and mode in ("1m", "3d", "5d", "10d"):
+        if on_preview and preloaded is None and mode in ("1m", "3d", "5d", "10d", "20d"):
             pool = getattr(fetcher, "cache_pool", None)
-            req_days = {"1m": 1, "3d": 3, "5d": 5, "10d": 10}[mode]
-            cached = pool.peek_multi_day_df(code, 10) if pool is not None else None
+            req_days = {"1m": 1, "3d": 3, "5d": 5, "10d": 10, "20d": 20}[mode]
+            cached = pool.peek_multi_day_df(code, max(10, req_days)) if pool is not None else None
             if (cached is None or cached.empty) and pool is not None and req_days < 10:
                 cached = pool.peek_multi_day_df(code, req_days)
             sliced = _slice_cached_preview_frame(code, cached, mode) if isinstance(cached, pd.DataFrame) else None
@@ -9530,7 +9545,7 @@ class SBCIntradayChartDialog(QWidget):
         t_max = op * 1.05 if op > 1.0 else 0.0
 
         # 分时/多日分时复用日线缓存；关闭叠加时不额外读取或提取通道指标。
-        if mode in ("1m", "3d", "5d", "10d") and getattr(self, "_channel_overlay_enabled", True):
+        if mode in ("1m", "3d", "5d", "10d", "20d") and getattr(self, "_channel_overlay_enabled", True):
             channel_info = SBCIndicatorCache.get(code, "day")
         else:
             channel_info = None
@@ -9542,11 +9557,11 @@ class SBCIntradayChartDialog(QWidget):
         df_target = pd.DataFrame()
         auto_sigs = []
 
-        if mode in ["3d", "5d", "10d"]:
-            days = 3 if mode == "3d" else (5 if mode == "5d" else 10)
+        if mode in ["3d", "5d", "10d", "20d"]:
+            days = {"3d": 3, "5d": 5, "10d": 10, "20d": 20}[mode]
             df_multi, multi_vwap_snapshot = (preloaded["multi"] if preloaded is not None and "multi" in preloaded
-                                             else fetcher.fetch_multi_horizon_vwap(code, allow_timeline_fallback=True))
-            if not df_multi.empty and days < 10 and "date" in df_multi.columns:
+                                             else fetcher.fetch_multi_horizon_vwap(code, days=days, allow_timeline_fallback=True))
+            if not df_multi.empty and "date" in df_multi.columns and df_multi["date"].nunique() > days:
                 available_dates = sorted(df_multi["date"].astype(str).unique())
                 visible_dates = available_dates[-days:]
                 df_multi = df_multi[df_multi["date"].astype(str).isin(visible_dates)].copy()
@@ -9746,7 +9761,7 @@ class SBCIntradayChartDialog(QWidget):
         from ats.new_stock_fetcher import NewStockFetcher
         NewStockFetcher.refresh_ipo_calendar_background()
         resolve_stock_name(code)
-        if mode in ("1m", "3d", "5d", "10d") and getattr(self, "_channel_overlay_enabled", True) and not channel_info:
+        if mode in ("1m", "3d", "5d", "10d", "20d") and getattr(self, "_channel_overlay_enabled", True) and not channel_info:
             channel_info = self._fetch_channel_info_static(fetcher, code)
             if self.engine is not None:
                 self.engine.invalidate_listing_metadata(code)
@@ -9760,7 +9775,7 @@ class SBCIntradayChartDialog(QWidget):
                 vwap=vw, turnover_rate=to_rate, amount=amt,
             )
             sigs = list(state.get("signals", [])) or eval_res.get("signals", [])
-        if mode in ("1m", "3d", "5d", "10d"):
+        if mode in ("1m", "3d", "5d", "10d", "20d"):
             if n_bars and vwap_auto_strategy_enabled and not custom_signals:
                 auto_sigs = self._eval_vwap_proactive_strategy(df_target, period_mode=mode)
                 if auto_sigs:
@@ -9916,7 +9931,7 @@ class SBCIntradayChartDialog(QWidget):
             if target_flash_p > 0.001:
                 canvas.trigger_open_flash(target_flash_p)
         cache_refresh_missing_today = False
-        if cache_refresh_pending and df_target is not None and not df_target.empty and mode in ("1m", "3d", "5d", "10d"):
+        if cache_refresh_pending and df_target is not None and not df_target.empty and mode in ("1m", "3d", "5d", "10d", "20d"):
             if "date" in df_target.columns:
                 cache_refresh_missing_today = str(df_target.iloc[-1].get("date", ""))[:10] != datetime.now().strftime("%Y-%m-%d")
             elif mode != "1m":
@@ -9945,7 +9960,7 @@ class SBCIntradayChartDialog(QWidget):
                 return
         if (df_target is not None and not df_target.empty and canvas is not None
                 and not cache_refresh_pending
-                and mode in ("1m", "3d", "5d", "10d")
+                and mode in ("1m", "3d", "5d", "10d", "20d")
                 and "date" in df_target.columns
                 and TDXGlobalCachePool.has_continuous_session()):
             today_str = datetime.now().strftime("%Y-%m-%d")
@@ -9977,7 +9992,7 @@ class SBCIntradayChartDialog(QWidget):
             self.canvas.channel_info_code = self.code
             self.canvas.channel_info_period = "day"
 
-        if mode in ["3d", "5d", "10d"]:
+        if mode in ["3d", "5d", "10d", "20d"]:
             df_multi = df_target
             if df_multi is not None and not df_multi.empty:
                 cl_last = float(df_multi.iloc[-1].get("close", p))
@@ -11636,10 +11651,6 @@ def sync_all_open_sbc_period(target_mode: str, trigger_dlg: Optional[SBCIntraday
                     btn_mode = (btn.property("period_mode") or "").strip().lower()
                     is_match = (btn_mode == mode_clean)
                     btn.setChecked(is_match)
-                    if is_match and (w is trigger_dlg or w.isActiveWindow()):
-                        btn.setFocus()
-                    if is_match and hasattr(w, "tb_scroll") and w.tb_scroll:
-                        w.tb_scroll.ensure_button_visible(btn)
         except Exception:
             pass
 
@@ -11870,7 +11881,7 @@ def open_sbc_chart_dialog(parent_win: Optional[QWidget] = None, code: str = "688
 
     from PyQt6.sip import isdeleted
     if dlg is None or isdeleted(dlg) or getattr(dlg, '_is_closing', False):
-        dlg = SBCIntradayChartDialog(parent=target_win, code=c_clean, engine=engine, initial_period_mode=period_mode, target_screen=target_screen)
+        dlg = SBCIntradayChartDialog(parent=target_win, code=c_clean, engine=engine, initial_period_mode=period_mode, target_screen=target_screen, auto_strategy_enabled=kwargs.get("auto_strategy_enabled", True))
         sbc_dict[c_clean] = dlg
     else:
         # 已有实例但此前未在 topLevelWidgets 中命中，置顶激活它

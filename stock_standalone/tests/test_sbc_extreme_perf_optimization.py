@@ -1276,3 +1276,19 @@ def test_resident_history_preview_precedes_slow_quote_and_finance_requests(monke
     assert result["is_cancelled"] and previews[0]["is_cached_preview"]
     assert previews[0]["df_target"]["date"].nunique() == 10
     fetcher.fetch_stock_snapshot.assert_not_called()
+
+
+def test_twenty_day_sbc_history_pages_and_short_view(monkeypatch, tmp_path):
+    from ats.vwap_factory import VWAPFactory
+    fetcher, pool, clock, rows = _phase_fetcher(monkeypatch, tmp_path)
+    older = [dict(row, datetime=(pd.Timestamp(row["datetime"]) - pd.Timedelta(days=14)).strftime("%Y-%m-%d %H:%M")) for row in rows]
+    rows[:0] = older
+    monkeypatch.setattr(VWAPFactory, "_instance", VWAPFactory())
+    frame, snapshot = fetcher.fetch_multi_horizon_vwap("600108", days=20)
+    assert frame["date"].nunique() == 20
+    assert len(frame) == 20 * 242
+    assert fetcher.api.get_security_bars.call_count >= 6
+    from ats.ui.intraday_strategy_dialog import _slice_cached_preview_frame
+    short, *_ = _slice_cached_preview_frame("600108", frame, "10d")
+    assert short["date"].nunique() == 10
+    assert snapshot.complete_10d

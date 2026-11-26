@@ -1753,7 +1753,7 @@ class TDXGlobalCachePool:
                     )
                     # IPO 的历史窗口随实际上市天数增长，避免第一天 key=(code,1)
                     # 在次日按默认 10 日查找而被漏掉。
-                    days = min(10, max(2, base_days + 1)) if base_days < 10 else 10
+                    days = min(max(10, requested_days), max(2, base_days + 1))
 
                     # 从该标的最新的增量分时提取前一交易日数据；IPO 会使用实际可用天数对应的 key。
                     yesterday_records = []
@@ -4734,7 +4734,7 @@ class TDXRealtimeFetcher:
                 try:
                     if is_idx:
                         bars = self.api.get_index_bars(category, mkt, c_target, 0, 800) or []
-                        needed_batches = min(4, (fetch_days * 242 + 240 + 799) // 800)
+                        needed_batches = min(7, (fetch_days * 242 + 240 + 799) // 800)
                         for b_idx in range(1, needed_batches):
                             offset = b_idx * 800
                             bars_prev = self.api.get_index_bars(category, mkt, c_target, offset, 800) or []
@@ -4744,7 +4744,7 @@ class TDXRealtimeFetcher:
                                 break
                     else:
                         bars = self.api.get_security_bars(category, mkt, c_clean, 0, 800) or []
-                        needed_batches = min(4, (fetch_days * 242 + 240 + 799) // 800)
+                        needed_batches = min(7, (fetch_days * 242 + 240 + 799) // 800)
                         for b_idx in range(1, needed_batches):
                             offset = b_idx * 800
                             bars_prev = self.api.get_security_bars(category, mkt, c_clean, offset, 800) or []
@@ -4763,7 +4763,7 @@ class TDXRealtimeFetcher:
                         try:
                             if is_idx:
                                 bars = self.api.get_index_bars(category, mkt, c_target, 0, 800) or []
-                                needed_batches = min(4, (fetch_days * 242 + 240 + 799) // 800)
+                                needed_batches = min(7, (fetch_days * 242 + 240 + 799) // 800)
                                 for b_idx in range(1, needed_batches):
                                     offset = b_idx * 800
                                     bars_prev = self.api.get_index_bars(category, mkt, c_target, offset, 800) or []
@@ -4773,7 +4773,7 @@ class TDXRealtimeFetcher:
                                         break
                             else:
                                 bars = self.api.get_security_bars(category, mkt, c_clean, 0, 800) or []
-                                needed_batches = min(4, (fetch_days * 242 + 240 + 799) // 800)
+                                needed_batches = min(7, (fetch_days * 242 + 240 + 799) // 800)
                                 for b_idx in range(1, needed_batches):
                                     offset = b_idx * 800
                                     bars_prev = self.api.get_security_bars(category, mkt, c_clean, offset, 800) or []
@@ -5209,16 +5209,16 @@ class TDXRealtimeFetcher:
         from ats.vwap_factory import VWAPFactory
 
         clean_code = str(code).zfill(6)
-        days = max(1, min(10, int(days)))
-        frame = self.fetch_multi_day_intraday_bars(clean_code, days=10)
+        days = max(1, min(20, int(days)))
+        frame = self.fetch_multi_day_intraday_bars(clean_code, days=max(10, days))
         is_index = normalize_tdx_target(clean_code)[0]
         if allow_timeline_fallback:
             now = datetime.now()
             today = now.date()
             end = today if now.time() >= dtime(9, 31) else today - timedelta(days=1)
             sessions = self.cache_pool._listing_session_dates(
-                (end - timedelta(days=30)).isoformat(), end.isoformat()
-            )[-10:]
+                (end - timedelta(days=60 if days > 10 else 30)).isoformat(), end.isoformat()
+            )[-max(10, days):]
             if sessions:
                 latest = ("", "")
                 if frame is not None and not frame.empty:
