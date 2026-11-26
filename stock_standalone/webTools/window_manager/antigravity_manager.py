@@ -2249,6 +2249,15 @@ def _extract_quotas_from_user_status_b64(b64_str: str) -> dict:
     }
 
 
+def _extract_proto_b64(auth_raw) -> str:
+    """直接从 antigravityAuthStatus JSON 取 userStatusProtoBinaryBase64（parse_account_detail 不返回该字段）。"""
+    try:
+        obj = json.loads(auth_raw) if isinstance(auth_raw, (str, bytes)) else (auth_raw or {})
+        return str(obj.get("userStatusProtoBinaryBase64") or "") if isinstance(obj, dict) else ""
+    except Exception:
+        return ""
+
+
 def _collect_standalone_quotas(wanted_email: str, curr_email: str) -> dict:
     """在 Standalone 模式无 CLI CSRF Token 时，从本地 state.vscdb 与已保存账户解析最新配额快照。"""
     discovered = {}
@@ -2261,13 +2270,10 @@ def _collect_standalone_quotas(wanted_email: str, curr_email: str) -> dict:
             continue
         auth_raw = (acc.get("data") or {}).get("antigravityAuthStatus")
         detail = parse_account_detail(auth_raw) if auth_raw else {}
-        b64 = detail.get("userStatusProtoBinaryBase64") or ""
+        b64 = _extract_proto_b64(auth_raw)
         if not b64:
-            # 旧账户 JSON 无配额快照时，回退读取 App Profile（切换/备份成功后会写入最新快照）
-            prof_auth = _load_app_profile(em).get("antigravityAuthStatus")
-            b64 = (parse_account_detail(prof_auth) if prof_auth else {}).get(
-                "userStatusProtoBinaryBase64"
-            ) or ""
+            # 旧账户 JSON 无配额快照时，回退读取 App Profile
+            b64 = _extract_proto_b64(_load_app_profile(em).get("antigravityAuthStatus"))
         parsed = _extract_quotas_from_user_status_b64(b64) if b64 else {}
         if parsed:
             discovered[em] = {
@@ -2298,7 +2304,7 @@ def _collect_standalone_quotas(wanted_email: str, curr_email: str) -> dict:
         auth_raw = db_data.get("antigravityAuthStatus")
         detail = parse_account_detail(auth_raw) if auth_raw else {}
         db_email = (detail.get("email") or _get_app_login_username() or "").strip().lower()
-        b64 = detail.get("userStatusProtoBinaryBase64") or ""
+        b64 = _extract_proto_b64(auth_raw)
         parsed = _extract_quotas_from_user_status_b64(b64) if b64 else {}
         if db_email and parsed:
             discovered[db_email] = {
