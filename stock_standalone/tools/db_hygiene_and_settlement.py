@@ -22,9 +22,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-_ROOT_REPO = str(Path(__file__).resolve().parent.parent)
-if _ROOT_REPO not in sys.path:
-    sys.path.insert(0, _ROOT_REPO)
+if not getattr(sys, "frozen", False) and "__compiled__" not in globals():
+    _ROOT_REPO = str(Path(__file__).resolve().parent.parent)
+    if _ROOT_REPO not in sys.path:
+        sys.path.insert(0, _ROOT_REPO)
 
 
 def _backup_sqlite_safe(src_db: Path, backup_dir: Path) -> Optional[Path]:
@@ -220,17 +221,25 @@ def run_hygiene_and_settlement(
 
         if apply and vacuum:
             size_before = ts_db.stat().st_size
-            with sqlite3.connect(str(ts_db), timeout=15.0) as conn:
-                try:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except Exception:
-                    pass
-                conn.execute("VACUUM")
-            size_after = ts_db.stat().st_size
-            report["trading_signals_db_vacuum"] = {
-                "before_mb": round(size_before / 1e6, 2),
-                "after_mb": round(size_after / 1e6, 2),
-            }
+            try:
+                with sqlite3.connect(str(ts_db), timeout=5.0) as conn:
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.OperationalError:
+                        pass
+                    conn.execute("VACUUM")
+                size_after = ts_db.stat().st_size
+                report["trading_signals_db_vacuum"] = {
+                    "before_mb": round(size_before / 1e6, 2),
+                    "after_mb": round(size_after / 1e6, 2),
+                }
+            except sqlite3.OperationalError as exc:
+                report["trading_signals_db_vacuum"] = {
+                    "skipped": True,
+                    "reason": "database_locked_by_running_process",
+                    "detail": str(exc),
+                    "hint": "检测到主程序正在运行占用WAL，已完成事务内清理结算；关闭主程序后重跑 --vacuum 可回收物理磁盘空间",
+                }
 
     # 3. signal_message 脏时间戳修复
     report["signal_message"] = _fix_signal_message_timestamps(ss_db, dry_run=not apply)
@@ -309,7 +318,7 @@ def run_hygiene_and_settlement(
     return report
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="TK/ATS 数据黑洞清理与 T+1/T+3 自动结算工具")
     parser.add_argument("--root", default="", help="目标运行根目录（默认自动探测 get_app_root()）")
     parser.add_argument("--apply", action="store_true", help="真正执行修改（未传此参数时默认 dry-run 只读预览）")
@@ -319,7 +328,7 @@ def main() -> int:
     parser.add_argument("--skip-iterations", action="store_true", help="跳过 fusion_iterations 结算")
     parser.add_argument("--force-resettle", action="store_true", help="强制按校准后的严格T+1逻辑重算全部历史绩效")
     parser.add_argument("--scorecard", action="store_true", help="计算并输出近14日信号源T+1/T+3红黑榜记分卡")
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args(argv)
 
     target_root = args.root.strip()
     if not target_root:
@@ -338,6 +347,29 @@ def main() -> int:
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
+
+
+_HYGIENE_CLI_FLAGS = frozenset({"--db-hygiene", "-db-hygiene"})
+_HYGIENE_QUICK_FLAGS = frozenset({"--hygiene-clean", "-hygiene-clean"})
+
+
+def dispatch_tk_cli(argv: List[str]) -> Optional[int]:
+    """供 instock_MonitorTK EXE 极早期无 GUI 转发调用；未命中清理参数返回 None。"""
+    args_list = list(argv or ())
+    is_quick = any(a in _HYGIENE_QUICK_FLAGS for a in args_list)
+    is_full = any(a in _HYGIENE_CLI_FLAGS for a in args_list)
+    if not (is_quick or is_full):
+        return None
+
+    forwarded = [
+        a for a in args_list
+        if a not in _HYGIENE_CLI_FLAGS and a not in _HYGIENE_QUICK_FLAGS
+    ]
+    if is_quick and "--dry-run" not in forwarded:
+        for flag in ("--apply", "--vacuum", "--scorecard"):
+            if flag not in forwarded:
+                forwarded.append(flag)
+    return main(forwarded)
 
 
 if __name__ == "__main__":

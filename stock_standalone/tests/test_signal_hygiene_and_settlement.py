@@ -283,3 +283,77 @@ def test_prune_migration_backups_keeps_latest_three(tmp_path):
     remaining = sorted(p.name for p in tmp_path.glob("system_linkage.sqlite3.migration-backup-*.sqlite3"))
     assert len(remaining) == 3
     assert remaining == sorted(p.name for p in files[-3:])
+
+
+def test_dispatch_tk_cli_normal_args_returns_none():
+    from tools.db_hygiene_and_settlement import dispatch_tk_cli
+    assert dispatch_tk_cli([]) is None
+    assert dispatch_tk_cli(["--background", "-test"]) is None
+
+
+def test_dispatch_tk_cli_hygiene_dry_run_and_quick_clean(tmp_path, capsys):
+    from tools.db_hygiene_and_settlement import dispatch_tk_cli
+    db_path = tmp_path / "trading_signals.db"
+    sse = StrategySelfEvolution(db_path)
+    with sqlite3.connect(db_path) as conn:
+        for i in range(3):
+            conn.execute(
+                """INSERT INTO signal_performance_journal
+                   (timestamp, code, name, setup, mining_score, entry_price, status)
+                   VALUES (?, ?, ?, ?, ?, ?, 'PENDING')""",
+                (f"2026-11-24 10:00:0{i}", "603602", "纵横通信", "MINED_MA5_BREAKOUT_BUY", 80.0, 11.0),
+            )
+        conn.commit()
+    TradingLogger(str(db_path))  # 确保 live_signal_history 表存在
+
+    rc_dry = dispatch_tk_cli(["--db-hygiene", "--root", str(tmp_path), "--dry-run", "--skip-iterations"])
+    assert rc_dry == 0
+    out_dry = json.loads(capsys.readouterr().out)
+    assert out_dry["mode"] == "dry-run"
+    assert out_dry["signal_performance_journal"]["estimated_delete_rows"] == 2
+
+    rc_clean = dispatch_tk_cli(["--hygiene-clean", "--root", str(tmp_path), "--skip-iterations"])
+    assert rc_clean == 0
+    out_clean = json.loads(capsys.readouterr().out)
+    assert out_clean["mode"] == "apply"
+    assert out_clean["signal_performance_journal"]["cleanup"]["deleted_rows"] == 2
+    assert "trading_signals_db_vacuum" in out_clean
+
+
+def test_hygiene_vacuum_graceful_skip_when_db_locked(tmp_path, monkeypatch):
+    from tools import db_hygiene_and_settlement as dhs
+    db_path = tmp_path / "trading_signals.db"
+    StrategySelfEvolution(db_path)
+    TradingLogger(str(db_path))
+
+    orig_connect = sqlite3.connect
+
+    class LockedVacuumConn:
+        def __init__(self, real):
+            self._real = real
+
+        def execute(self, sql, *args, **kwargs):
+            if "VACUUM" in str(sql).upper():
+                raise sqlite3.OperationalError("database is locked")
+            return self._real.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, item):
+            return getattr(self._real, item)
+
+        def __enter__(self):
+            self._real.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._real.__exit__(*args)
+
+    def fake_connect(target, *args, **kwargs):
+        real = orig_connect(target, *args, **kwargs)
+        if not str(target).startswith("file:") and str(target) == str(db_path) and kwargs.get("timeout") == 5.0:
+            return LockedVacuumConn(real)
+        return real
+
+    monkeypatch.setattr(dhs.sqlite3, "connect", fake_connect)
+    res = dhs.run_hygiene_and_settlement(str(tmp_path), apply=True, vacuum=True, skip_iterations=True)
+    assert res["trading_signals_db_vacuum"]["skipped"] is True
+    assert res["trading_signals_db_vacuum"]["reason"] == "database_locked_by_running_process"

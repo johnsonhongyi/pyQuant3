@@ -5,6 +5,15 @@ if __name__ == "__main__" and sys.argv[1:] == ["--snapshot-worker"]:
     from ats.snapshot_codec import worker_main
     sys.exit(worker_main())
 
+# Allow frozen TK EXE to run headless DB hygiene & T+1/T+3 settlement directly via CLI.
+if __name__ == "__main__" and any(
+    arg in ("--db-hygiene", "-db-hygiene", "--hygiene-clean", "-hygiene-clean")
+    for arg in sys.argv[1:]
+):
+    from tools.db_hygiene_and_settlement import dispatch_tk_cli
+    _rc = dispatch_tk_cli(sys.argv[1:])
+    sys.exit(0 if _rc is None else int(_rc))
+
 import os
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window=false"
 import threading
@@ -26977,6 +26986,19 @@ def parse_args():
         dest="background",
         action="store_true",
         help="以无界面(后台守护)模式启动运行"
+    )
+
+    parser.add_argument(
+        "-db-hygiene",
+        "--db-hygiene",
+        action="store_true",
+        help="无界面执行数据库去重清理、T+1/T+3结算与红黑榜刷新（透传 --root/--apply/--vacuum/--dry-run/--scorecard）"
+    )
+    parser.add_argument(
+        "-hygiene-clean",
+        "--hygiene-clean",
+        action="store_true",
+        help="快捷一键无界面执行数据库清理、结算、红黑榜刷新与VACUUM压缩（相当于 --db-hygiene --apply --vacuum --scorecard）"
     )
 
     args, _ = parser.parse_known_args()  # 忽略 multiprocessing 私有参数
