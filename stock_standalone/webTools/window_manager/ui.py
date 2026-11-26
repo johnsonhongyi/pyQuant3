@@ -2862,12 +2862,14 @@ class QuotaFetchWorker(QtCore.QThread):
         target_email: str = None,
         target_role: str = None,
         request_id: int = 0,
+        strict_target: bool = False,
         parent=None,
     ):
         super().__init__(parent)
         self.target_email = target_email
         self.target_role = target_role
         self.request_id = int(request_id or 0)
+        self.strict_target = bool(strict_target)
 
     def run(self):
         try:
@@ -2878,6 +2880,7 @@ class QuotaFetchWorker(QtCore.QThread):
             res["_request_id"] = self.request_id
             res["_target_role"] = self.target_role
             res["_requested_email"] = (self.target_email or "").lower()
+            res["_strict_target"] = self.strict_target
             self.quota_ready.emit(res)
         except Exception as e:
             self.quota_ready.emit({
@@ -2890,6 +2893,37 @@ class QuotaFetchWorker(QtCore.QThread):
                 "_request_id": self.request_id,
                 "_target_role": self.target_role,
                 "_requested_email": (self.target_email or "").lower(),
+                "_strict_target": self.strict_target,
+            })
+
+
+class BackupAccountWorker(QtCore.QThread):
+    """后台异步备份账户（避免在线验证/凭据读取/SQLite 写入阻塞 Qt 主线程）。"""
+    backup_finished = QtCore.pyqtSignal(dict)
+
+    def __init__(self, target_role: str = "app", parent=None):
+        super().__init__(parent)
+        self.target_role = target_role
+
+    def run(self):
+        try:
+            from . import antigravity_manager
+            if self.target_role == "app":
+                ok, msg, path = antigravity_manager.backup_current_app_account()
+            else:
+                ok, msg, path = antigravity_manager.backup_current_account()
+            self.backup_finished.emit({
+                "ok": bool(ok),
+                "msg": str(msg or ""),
+                "path": path,
+                "target_role": self.target_role,
+            })
+        except Exception as e:
+            self.backup_finished.emit({
+                "ok": False,
+                "msg": f"备份异常: {e}",
+                "path": None,
+                "target_role": self.target_role,
             })
 
 
@@ -3768,8 +3802,18 @@ class AntigravityAccountManagerDialog(QDialog):
         app_run = runtime_info.get("app_running", False)
         ide_run = runtime_info.get("ide_running", False)
 
-        app_display = "Johnson Zou" if "johnson" in (app_email or "").lower() else (app_email or "未配置")
-        ide_display = "弘逸" if "hongyi" in (ide_email or "").lower() else (ide_email or "未配置")
+        name_by_email = {
+            (a.get("email") or "").strip().lower(): (a.get("name") or "").strip()
+            for a in accounts
+        }
+        app_display = (
+            name_by_email.get((app_email or "").lower())
+            or ("Johnson Zou" if "johnson" in (app_email or "").lower() else (app_email or "未配置"))
+        )
+        ide_display = (
+            name_by_email.get((ide_email or "").lower())
+            or ("弘逸" if "hongyi" in (ide_email or "").lower() else (ide_email or "未配置"))
+        )
 
         self.lbl_app_badge.setText("🟢 客户端运行中" if app_run else "⚪ 客户端未运行")
         self.lbl_app_badge.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {'#34d399' if app_run else '#94a3b8'}; padding: 4px 10px; border-radius: 4px; background-color: {'#064e3b' if app_run else '#1e293b'}; border: 1px solid {'#059669' if app_run else '#334155'};")
@@ -3785,10 +3829,31 @@ class AntigravityAccountManagerDialog(QDialog):
         elif ide_run and not app_run:
             self.tab_widget.setCurrentIndex(1)
 
+    def _refresh_runtime_badges(self, app_email: str = None, ide_email: str = None):
+        """快速刷新客户端/IDE 运行态徽章与当前账户显示（不执行阻塞在线探针）。"""
+        from . import antigravity_manager
+        runtime_info = antigravity_manager.get_runtime_app_status(probe_live=False)
+        app_run = runtime_info.get("app_running", False)
+        ide_run = runtime_info.get("ide_running", False)
+
+        if app_email is not None:
+            app_display = "Johnson Zou" if "johnson" in (app_email or "").lower() else (app_email or "未配置")
+            self.lbl_app_current.setText(f"当前客户端使用: {app_display} <{antigravity_manager.mask_email(app_email)}>")
+        if ide_email is not None:
+            ide_display = "弘逸" if "hongyi" in (ide_email or "").lower() else (ide_email or "未配置")
+            self.lbl_ide_current.setText(f"当前 IDE 使用: {ide_display} <{antigravity_manager.mask_email(ide_email)}>")
+
+        self.lbl_app_badge.setText("🟢 客户端运行中" if app_run else "⚪ 客户端未运行")
+        self.lbl_app_badge.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {'#34d399' if app_run else '#94a3b8'}; padding: 4px 10px; border-radius: 4px; background-color: {'#064e3b' if app_run else '#1e293b'}; border: 1px solid {'#059669' if app_run else '#334155'};")
+        self.lbl_ide_badge.setText("🟢 IDE 运行中" if ide_run else "⚪ IDE 离线")
+        self.lbl_ide_badge.setStyleSheet(f"font-size: 11px; font-weight: bold; color: {'#a5b4fc' if ide_run else '#94a3b8'}; padding: 4px 10px; border-radius: 4px; background-color: {'#312e81' if ide_run else '#1e293b'}; border: 1px solid {'#4f46e5' if ide_run else '#334155'};")
+        return app_run, ide_run
+
     def refresh_quotas_async(
         self,
         target_email: str = None,
         target_role: str = None,
+        strict_target: bool = False,
     ):
         """启动最新 generation 的极速探针；旧 Worker 返回结果自动丢弃。"""
         from . import antigravity_manager
@@ -3808,8 +3873,7 @@ class AntigravityAccountManagerDialog(QDialog):
                     break
 
         if not target_email:
-            from . import antigravity_manager
-            app_email, ide_email = antigravity_manager.get_dual_target_active_accounts()
+            app_email, ide_email = antigravity_manager.get_dual_target_active_accounts(probe_live=False)
             target_email = app_email if role == "app" else ide_email
 
         target_email = (target_email or "").strip().lower()
@@ -3825,6 +3889,7 @@ class AntigravityAccountManagerDialog(QDialog):
             target_email=target_email,
             target_role=role,
             request_id=request_id,
+            strict_target=strict_target,
             parent=self,
         )
         self.quota_worker = worker
@@ -3833,6 +3898,7 @@ class AntigravityAccountManagerDialog(QDialog):
         worker.start()
 
     def _on_quotas_received(self, res: dict):
+        from . import antigravity_manager
         from .antigravity_manager import mask_email
 
         request_id = int(res.get("_request_id") or 0)
@@ -3843,6 +3909,9 @@ class AntigravityAccountManagerDialog(QDialog):
         self.btn_refresh_quotas.setEnabled(True)
         self.btn_refresh_quotas.setText("🔄 极速刷新配额")
 
+        # 无论探针成功与否，实时同步客户端/IDE 运行态徽章
+        self._refresh_runtime_badges()
+
         success = res.get("success", False)
         latency = res.get("latency_ms", 0)
         port = res.get("target_port")
@@ -3850,21 +3919,22 @@ class AntigravityAccountManagerDialog(QDialog):
         all_quotas = res.get("all_accounts_quotas", {})
         target_role = (res.get("_target_role") or "").strip().lower()
         requested_email = (res.get("_requested_email") or "").strip().lower()
+        strict_target = bool(res.get("_strict_target", False))
 
         if not success:
             err = res.get("error", "获取配额失败")
             self.lbl_probe_info.setText(f"❌ 探针未连接 ({err}) · 耗时: {latency}ms")
             return
 
-        if requested_email and email and requested_email != email:
+        if strict_target and requested_email and email and requested_email != email:
             self.lbl_probe_info.setText(
                 f"❌ 探针账户不一致：请求 {mask_email(requested_email)}，"
                 f"实际 {mask_email(email)}"
             )
             return
 
-        # 在线探针结果是当前窗口内最高权威。若卡片仍标记旧账号，立即原地重载，
-        # 无需关闭并重新打开管理器。
+        # 在线探针结果是当前窗口内最高权威。若检测到未建档的新账户或卡片仍标记旧账号，
+        # 自动同步数据库并原地重载，无需关闭并重新打开管理器。
         if target_role == "app" and email:
             current_app = next(
                 (
@@ -3874,7 +3944,13 @@ class AntigravityAccountManagerDialog(QDialog):
                 ),
                 "",
             )
-            if current_app != email:
+            known_app = f"{email}_app" in self.account_cards
+            if not known_app:
+                try:
+                    antigravity_manager.auto_backup_new_accounts_from_databases()
+                except Exception:
+                    pass
+            if not known_app or current_app != email:
                 self.reload_accounts(preferred_app_email=email)
         elif target_role == "ide" and email:
             current_ide = next(
@@ -3885,7 +3961,13 @@ class AntigravityAccountManagerDialog(QDialog):
                 ),
                 "",
             )
-            if current_ide != email:
+            known_ide = f"{email}_ide" in self.account_cards
+            if not known_ide:
+                try:
+                    antigravity_manager.auto_backup_new_accounts_from_databases()
+                except Exception:
+                    pass
+            if not known_ide or current_ide != email:
                 self.reload_accounts(preferred_ide_email=email)
 
         masked_em = mask_email(email) if email else "已就绪"
@@ -4034,6 +4116,7 @@ class AntigravityAccountManagerDialog(QDialog):
             self.refresh_quotas_async(
                 target_email=email,
                 target_role=sync_target,
+                strict_target=True,
             )
             self.account_switched.emit(email)
             if self.parent() and hasattr(self.parent(), "log"):
@@ -4061,24 +4144,48 @@ class AntigravityAccountManagerDialog(QDialog):
             else:
                 QMessageBox.warning(self, "操作失败", msg)
 
-    def _backup_current_app_account(self):
-        """仅备份 Antigravity 客户端；不经过 IDE legacy 备份路径。"""
-        from . import antigravity_manager
-        ok, msg, path = antigravity_manager.backup_current_app_account()
+    def _start_backup_worker(self, target_role: str):
+        if getattr(self, "_force_closing", False):
+            return
+        if hasattr(self, "btn_backup_app"):
+            self.btn_backup_app.setEnabled(False)
+        if hasattr(self, "btn_backup_ide"):
+            self.btn_backup_ide.setEnabled(False)
+        role_label = "Antigravity 客户端" if target_role == "app" else "Antigravity IDE"
+        if hasattr(self, "lbl_probe_info"):
+            self.lbl_probe_info.setText(f"⏳ 正在后台备份 [{role_label}] 当前账户...")
+        worker = BackupAccountWorker(target_role=target_role, parent=self)
+        self._track_worker(worker)
+        worker.backup_finished.connect(self._on_backup_finished)
+        worker.start()
+
+    def _on_backup_finished(self, res: dict):
+        if getattr(self, "_force_closing", False):
+            return
+        if hasattr(self, "btn_backup_app"):
+            self.btn_backup_app.setEnabled(True)
+        if hasattr(self, "btn_backup_ide"):
+            self.btn_backup_ide.setEnabled(True)
+        ok = bool(res.get("ok", False))
+        msg = str(res.get("msg") or "")
         if ok:
+            if hasattr(self, "lbl_probe_info"):
+                self.lbl_probe_info.setText(f"✅ {msg}")
             QMessageBox.information(self, "备份成功", f"✅ {msg}")
             self.reload_accounts()
+            self.refresh_quotas_async()
         else:
+            if hasattr(self, "lbl_probe_info"):
+                self.lbl_probe_info.setText(f"❌ 备份失败: {msg}")
             QMessageBox.warning(self, "备份失败", f"❌ {msg}")
 
+    def _backup_current_app_account(self):
+        """仅备份 Antigravity 客户端；后台线程执行，不阻塞 UI 主线程。"""
+        self._start_backup_worker("app")
+
     def _backup_current_account(self):
-        from . import antigravity_manager
-        ok, msg, path = antigravity_manager.backup_current_account()
-        if ok:
-            QMessageBox.information(self, "备份成功", f"✅ {msg}")
-            self.reload_accounts()
-        else:
-            QMessageBox.warning(self, "备份失败", f"❌ {msg}")
+        """备份 Antigravity IDE；后台线程执行，不阻塞 UI 主线程。"""
+        self._start_backup_worker("ide")
 
     def _sync_app_now(self):
         """立即定向同步配置至 Antigravity 桌面独立客户端"""

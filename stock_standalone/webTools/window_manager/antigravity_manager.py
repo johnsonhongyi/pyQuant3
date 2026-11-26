@@ -27,6 +27,7 @@ APP_EXE_PATH = os.path.expandvars(r"%LOCALAPPDATA%\Programs\antigravity\Antigrav
 APP_NAME = "Antigravity 客户端"
 APP_TITLE = "🚀 Antigravity (桌面端)"
 APP_STORAGE_PATH = os.path.expandvars(r"%APPDATA%\Antigravity\app_storage.json")
+APP_LOGIN_STORAGE_KEY_NEW = "agy.onboarding.lastLoginUsername"
 APP_LOGIN_STORAGE_KEY = "jetski.onboarding.lastLoginUsername"
 APP_PROFILE_LOGIN_KEY = "__app_last_login_username"
 
@@ -86,8 +87,10 @@ def _read_app_storage() -> dict:
 
 
 def _get_app_login_username() -> str:
-    value = _read_app_storage().get(APP_LOGIN_STORAGE_KEY, "")
-    return str(value or "").strip().lower()
+    """读取 App 当前登录邮箱：优先新版 agy.onboarding.lastLoginUsername，回退旧版 jetski 键。"""
+    st = _read_app_storage()
+    value = st.get(APP_LOGIN_STORAGE_KEY_NEW) or st.get(APP_LOGIN_STORAGE_KEY) or ""
+    return str(value).strip().lower()
 
 
 def _write_app_login_username(email: str) -> bool:
@@ -95,6 +98,7 @@ def _write_app_login_username(email: str) -> bool:
     if not email:
         return False
     data = _read_app_storage()
+    data[APP_LOGIN_STORAGE_KEY_NEW] = email
     data[APP_LOGIN_STORAGE_KEY] = email
     try:
         ensure_db_dir(APP_STORAGE_PATH)
@@ -470,16 +474,65 @@ def _pid_belongs_to_app(pid: int) -> bool:
     return False
 
 
+def _extract_unified_user_status_proto_b64(raw_val) -> str:
+    """从 antigravityUnifiedStateSync.userStatus 提取内层 userStatusProto 的 base64 串。"""
+    if not raw_val or not isinstance(raw_val, str):
+        return ""
+    try:
+        import base64, re
+        outer = base64.b64decode(raw_val)
+        runs = re.findall(rb"[A-Za-z0-9+/=]{100,}", outer)
+        if not runs:
+            return ""
+        # 取最长的一段内层 base64
+        best = max(runs, key=len)
+        return best.decode("ascii", errors="ignore")
+    except Exception:
+        return ""
+
+
+def _extract_db_app_email_and_b64(db_data: dict) -> tuple:
+    """从 state.vscdb 同时提取 (email, best_proto_b64)，兼容新版 UnifiedStateSync 与旧版 AuthStatus。"""
+    if not db_data or not isinstance(db_data, dict):
+        return "", ""
+    auth_raw = db_data.get("antigravityAuthStatus")
+    auth_detail = parse_account_detail(auth_raw) if auth_raw else {}
+    auth_email = (auth_detail.get("email") or "").strip().lower()
+    auth_b64 = _extract_proto_b64(auth_raw)
+
+    unified_raw = db_data.get("antigravityUnifiedStateSync.userStatus") or ""
+    unified_b64 = _extract_unified_user_status_proto_b64(unified_raw)
+    unified_email = ""
+    if unified_b64:
+        try:
+            import base64, re
+            raw_bytes = base64.b64decode(unified_b64)
+            m = re.search(rb"([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})", raw_bytes)
+            if m:
+                unified_email = m.group(1).decode("ascii", errors="ignore").strip().lower()
+        except Exception:
+            pass
+
+    email = unified_email or auth_email
+    # 优先使用含模型最多的 proto（新版 antigravityUnifiedStateSync.userStatus 通常更新更全）
+    best_b64 = unified_b64 if len(unified_b64) > len(auth_b64) else (auth_b64 or unified_b64)
+    return email, best_b64
+
+
 def _has_app_standalone_language_server() -> bool:
-    """检测 Antigravity App 是否已拉起新版 --standalone LanguageServer 进程。"""
+    """检测 Antigravity App 是否已拉起新版 --standalone LanguageServer 进程。
+
+    注意：Windows 下严禁在 psutil.process_iter 中传入 'cmdline'，否则会对全系统所有
+    进程逐一打开句柄读 PEB，遇到安全/挂起进程会在内核态长期卡死。必须先按 name 过滤。
+    """
     try:
         import psutil
-        for p in psutil.process_iter(['pid', 'name', 'cmdline']):
+        for p in psutil.process_iter(['pid', 'name']):
             try:
                 pname = (p.info.get('name') or '').lower()
                 if 'language_server' not in pname:
                     continue
-                cmd = p.info.get('cmdline') or []
+                cmd = p.info['cmdline'] if 'cmdline' in p.info else (p.cmdline() or [])
                 has_csrf = any(
                     c == '--csrf_token' or c.startswith('--csrf_token=')
                     for c in cmd
@@ -498,11 +551,10 @@ def _verify_app_standalone_session(expected_email: str = "") -> str:
     校验新版 Antigravity App (2.35.1+ --standalone) 的真实在线会话：
     1. Antigravity.exe 主进程运行中；
     2. 其子进程 language_server.exe --standalone 已拉起；
-    3. app_storage.json 登录邮箱非空（state.vscdb 仅做宽松辅助验证，不强制一致）；
-    4. 若指定 expected_email 则 app_storage 邮箱必须匹配。
-
-    注意：不再强制要求 Windows Credential Manager 凭据可读（凭据不存在不代表账户离线，
-    只是无法备份；备份与在线校验是两个独立关注点）。
+    3. 邮箱来源：app_storage.json (agy.onboarding.lastLoginUsername 优先) 为最高权威，
+       因新版 App 切号后 state.vscdb 的旧 antigravityAuthStatus 可能不更新；仅当
+       app_storage 无值时才回退 state.vscdb；
+    4. 若指定 expected_email 则识别出的邮箱必须匹配。
     """
     if not _is_antigravity_app_running():
         return ""
@@ -510,27 +562,22 @@ def _verify_app_standalone_session(expected_email: str = "") -> str:
         return ""
 
     app_login = _get_app_login_username()
+    db_email = ""
     if not app_login:
-        return ""
+        try:
+            db_data = read_db_data(OLD_DB_PATH) if os.path.exists(OLD_DB_PATH) else {}
+            db_email, _ = _extract_db_app_email_and_b64(db_data)
+        except Exception:
+            db_email = ""
 
-    # state.vscdb 邮箱仅做宽松一致性检查：若 DB 有值且与 app_storage 不符才拒绝，
-    # DB 无值（App 刚启动/切换后 vscdb 尚未写入）时不阻断。
-    try:
-        db_data = read_db_data(OLD_DB_PATH) if os.path.exists(OLD_DB_PATH) else {}
-        db_detail = parse_account_detail(db_data.get("antigravityAuthStatus"))
-        db_email = (db_detail.get("email") or "").strip().lower()
-        if db_email and db_email != app_login:
-            logger.debug(
-                f"_verify_app_standalone_session: vscdb email {db_email!r} != app_login {app_login!r}"
-            )
-            return ""
-    except Exception:
-        pass  # vscdb 不可读时不阻断
+    resolved = app_login or db_email
+    if not resolved:
+        return ""
 
     exp = str(expected_email or "").strip().lower()
-    if exp and app_login != exp:
+    if exp and resolved != exp:
         return ""
-    return app_login
+    return resolved
 
 
 def _probe_app_live_email(timeout: float = 0.5) -> str:
@@ -571,12 +618,19 @@ def _get_app_processes() -> list:
         result = []
         app_exe = os.path.normcase(os.path.normpath(APP_EXE_PATH))
         ide_exe = os.path.normcase(os.path.normpath(IDE_EXE_PATH))
-        for proc in psutil.process_iter(["pid", "name", "exe"]):
+        for proc in psutil.process_iter(["pid", "name"]):
             try:
                 name = (proc.info.get("name") or "").lower()
-                exe = proc.info.get("exe") or ""
+                if "antigravity" not in name:
+                    continue
+                if "antigravity ide" in name:
+                    continue
+                try:
+                    exe = proc.exe() or ""
+                except Exception:
+                    exe = ""
                 exe_norm = os.path.normcase(os.path.normpath(exe)) if exe else ""
-                if exe_norm == ide_exe or "antigravity ide" in name:
+                if exe_norm == ide_exe:
                     continue
                 if exe_norm == app_exe or name == "antigravity.exe":
                     result.append(proc)
@@ -893,6 +947,29 @@ def auto_backup_new_accounts_from_databases(accounts_dir: str = ACCOUNTS_DIR) ->
             except Exception as e:
                 logger.error(f"数据库自愈恢复异常: {e}")
 
+    # 3. 兼容新版 Antigravity App (agy.onboarding.lastLoginUsername)：若存在未建档的新登录邮箱，自动建档
+    try:
+        app_login_email = _get_app_login_username()
+        if app_login_email and "@" in app_login_email:
+            acc_file = os.path.join(accounts_dir, f"{app_login_email}.json")
+            if not os.path.exists(acc_file):
+                short_name = app_login_email.split("@")[0]
+                payload = {
+                    "antigravityAuthStatus": json.dumps(
+                        {"email": app_login_email, "name": short_name},
+                        ensure_ascii=False,
+                    )
+                }
+                temp_file = acc_file + f".tmp_{int(time.time() * 1000)}"
+                with open(temp_file, "w", encoding="utf-8") as fp:
+                    json.dump(payload, fp, indent=2, ensure_ascii=False)
+                os.replace(temp_file, acc_file)
+                msg = f"【容灾自愈】从 app_storage.json 自动识别新账户 [{app_login_email}] 并建立本地备份！"
+                logger.info(msg)
+                discovered.append((app_login_email, short_name, acc_file, msg))
+    except Exception as e:
+        logger.debug(f"从 app_storage 自动识别新账户异常: {e}")
+
     return discovered
 
 
@@ -1150,10 +1227,12 @@ def backup_current_app_account(accounts_dir: str = ACCOUNTS_DIR) -> tuple:
                 source_data[key] = value
 
     if not source_data.get("antigravityAuthStatus"):
-        return False, (
-            f"已在线确认 App 当前账户为 {mask_email(email)}，但缺少该账户基础认证快照；"
-            "请保持登录后刷新一次账户状态。"
-        ), None
+        # 新版 Standalone 切号/登录新账户可能只更新 app_storage 与 Windows 凭据，未回写旧版 state.vscdb；
+        # 允许以当前确认的邮箱合成基础认证占位，避免拒绝备份新账户。
+        source_data["antigravityAuthStatus"] = json.dumps(
+            {"email": email, "name": email.split("@")[0]},
+            ensure_ascii=False,
+        )
 
     credential_snapshot = _capture_app_credential_snapshot()
     if not credential_snapshot:
@@ -1175,12 +1254,13 @@ def backup_current_app_account(accounts_dir: str = ACCOUNTS_DIR) -> tuple:
             live_verified=True,
         )
 
-        # 共享 JSON 仍保持 IDE legacy 结构，不写入 App 的系统凭据。
+        # 共享 JSON 仍保持 IDE legacy 结构，不写入 App 的系统凭据；若已存在则同步最新状态字段。
         legacy_file = os.path.join(accounts_dir, f"{email}.json")
-        if not os.path.exists(legacy_file):
+        sync_payload = _collect_sync_data(source_data, SYNC_KEYS)
+        if sync_payload:
             temp_file = legacy_file + f".tmp_{int(time.time() * 1000)}"
             with open(temp_file, "w", encoding="utf-8") as fp:
-                json.dump(_collect_sync_data(source_data, SYNC_KEYS), fp, indent=2, ensure_ascii=False)
+                json.dump(sync_payload, fp, indent=2, ensure_ascii=False)
             os.replace(temp_file, legacy_file)
 
         msg = (
@@ -2298,13 +2378,12 @@ def _collect_standalone_quotas(wanted_email: str, curr_email: str) -> dict:
                 ],
             }
 
-    # 2. 优先用当前 App state.vscdb 的最新快照覆盖对应账户
+    # 2. 优先用当前 App state.vscdb 的最新快照覆盖对应账户（支持 UnifiedStateSync 与 AuthStatus）
     if os.path.exists(OLD_DB_PATH):
         db_data = read_db_data(OLD_DB_PATH)
-        auth_raw = db_data.get("antigravityAuthStatus")
-        detail = parse_account_detail(auth_raw) if auth_raw else {}
-        db_email = (detail.get("email") or _get_app_login_username() or "").strip().lower()
-        b64 = _extract_proto_b64(auth_raw)
+        db_email, b64 = _extract_db_app_email_and_b64(db_data or {})
+        if not db_email:
+            db_email = (_get_app_login_username() or "").strip().lower()
         parsed = _extract_quotas_from_user_status_b64(b64) if b64 else {}
         if db_email and parsed:
             discovered[db_email] = {
@@ -2338,16 +2417,17 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
     wanted_email = (target_email or curr_email).strip().lower()
 
     # 1. 搜寻系统中所有运行中的 language_server 进程及其 csrf_token，按创建时间倒序排查
+    # 注意：只传 ['pid', 'name']，命中 language_server 后再按需读 cmdline/create_time，防止 Windows 内核态卡死！
     pids_tokens = []
     standalone_app_ls_found = False
     try:
         import psutil
-        for p in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
+        for p in psutil.process_iter(['pid', 'name']):
             try:
                 pname = (p.info['name'] or '').lower()
                 if 'language_server' in pname:
                     pid = p.info['pid']
-                    cmd = p.info['cmdline'] or []
+                    cmd = p.info['cmdline'] if 'cmdline' in p.info else (p.cmdline() or [])
                     csrf = None
                     for i, c in enumerate(cmd):
                         if c == '--csrf_token' and i + 1 < len(cmd):
@@ -2355,7 +2435,14 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
                         elif c.startswith('--csrf_token='):
                             csrf = c.split('=', 1)[1]
                     if csrf:
-                        pids_tokens.append((pid, csrf, p.info.get('create_time', 0)))
+                        if 'create_time' in p.info:
+                            ctime = p.info['create_time']
+                        else:
+                            try:
+                                ctime = p.create_time()
+                            except Exception:
+                                ctime = 0
+                        pids_tokens.append((pid, csrf, ctime))
                     elif '--standalone' in cmd and _pid_belongs_to_app(pid):
                         standalone_app_ls_found = True
             except Exception:
@@ -2367,13 +2454,12 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
     if not pids_tokens:
         if standalone_app_ls_found:
             discovered = _collect_standalone_quotas(wanted_email, curr_email)
-            # 显式指定目标账户时按目标；否则以 App 自身登录账户为准（而非 IDE 当前账户）
-            app_login = (_get_app_login_username() or "").strip().lower()
+            # Standalone 模式下以当前 App 真实在线会话邮箱为最高权威（兼容外部手动切换账户）
+            app_live = (_verify_app_standalone_session() or _get_app_login_username() or "").strip().lower()
             active_app_email = (
-                (wanted_email if explicit_target and wanted_email in discovered else "")
-                or (app_login if app_login in discovered else "")
+                (app_live if app_live in discovered else "")
+                or app_live
                 or (wanted_email if wanted_email in discovered else "")
-                or app_login
                 or wanted_email
                 or curr_email
             )
