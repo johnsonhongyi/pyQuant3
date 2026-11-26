@@ -24,10 +24,12 @@ from PyQt6.QtCore import QEvent, QObject, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QPushButton,
     QSplitter,
     QTableWidget,
@@ -174,10 +176,55 @@ class _HorizontalWheelFilter(QObject):
         return False
 
 
+class _TableKeyNavFilter(QObject):
+    """表格键盘上下键联动：方向键/翻页键移动选中行后一拍读取当前行触发联动，Esc 键按需清除过滤。"""
+
+    _NAV_KEYS = frozenset({
+        Qt.Key.Key_Up,
+        Qt.Key.Key_Down,
+        Qt.Key.Key_PageUp,
+        Qt.Key.Key_PageDown,
+        Qt.Key.Key_Home,
+        Qt.Key.Key_End,
+    })
+
+    def __init__(self, table: QTableWidget, on_row_changed, on_enter=None, on_escape=None):
+        super().__init__(table)
+        self._table = table
+        self._on_row_changed = on_row_changed
+        self._on_enter = on_enter
+        self._on_escape = on_escape
+
+    def _emit_current(self) -> None:
+        row = self._table.currentRow()
+        if row >= 0 and callable(self._on_row_changed):
+            self._on_row_changed(row)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if event.type() != QEvent.Type.KeyPress:
+            return False
+        k = event.key()
+        if k in self._NAV_KEYS:
+            QTimer.singleShot(0, self._emit_current)
+            return False
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and callable(self._on_enter):
+            row = self._table.currentRow()
+            if row >= 0:
+                self._on_enter(row)
+                event.accept()
+                return True
+        if k == Qt.Key.Key_Escape and callable(self._on_escape):
+            if self._on_escape():
+                event.accept()
+                return True
+        return False
+
+
 class UnifiedLedgerTabWidget(QWidget):
     """只读「一票一主卡 + 实证红黑榜」共享视图。"""
 
     code_clicked = pyqtSignal(str, str)
+    code_double_clicked = pyqtSignal(str, str)
     _data_ready = pyqtSignal(object)
 
     def __init__(
@@ -201,6 +248,14 @@ class UnifiedLedgerTabWidget(QWidget):
         self._is_closing = False
         self._splitter_restored = False
         self._search_keyword: str = ""
+        self._last_linked_card_key: Tuple[int, str] = (-1, "")
+        self._custom_cards_menu_handler = None
+
+        self._route_nav_timer = QTimer(self)
+        self._route_nav_timer.setSingleShot(True)
+        self._route_nav_timer.setInterval(120)
+        self._pending_nav_route: str = ""
+        self._route_nav_timer.timeout.connect(self._commit_nav_route_filter)
 
         self._splitter_save_timer = QTimer(self)
         self._splitter_save_timer.setSingleShot(True)
@@ -320,17 +375,41 @@ class UnifiedLedgerTabWidget(QWidget):
         self.tbl_cards.setStyleSheet(table_style)
         self._configure_table_common(self.tbl_cards, _DEFAULT_CARDS_WIDTHS)
         self.tbl_cards.itemClicked.connect(self._on_card_item_activated)
-        self.tbl_cards.itemDoubleClicked.connect(self._on_card_item_activated)
+        self.tbl_cards.itemDoubleClicked.connect(self._on_card_item_double_clicked)
+        self.tbl_cards.selectionModel().currentChanged.connect(
+            lambda cur, _prev: self._on_card_row_selected(cur.row() if cur.isValid() else -1)
+        )
+        self._cards_key_nav = _TableKeyNavFilter(
+            self.tbl_cards,
+            on_row_changed=lambda row: self._on_card_row_selected(row),
+            on_enter=lambda row: self._on_card_row_double_activated(row),
+            on_escape=self._clear_route_if_active,
+        )
+        self.tbl_cards.installEventFilter(self._cards_key_nav)
+        self.tbl_cards.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tbl_cards.customContextMenuRequested.connect(self._on_cards_context_menu_dispatch)
         self.splitter.addWidget(self.tbl_cards)
 
         self.tbl_scorecard = QTableWidget(0, 8)
         self.tbl_scorecard.setHorizontalHeaderLabels(
-            ["信号路径 (点击筛选个股)", "建议分级", "样本数", "T+1胜率%", "T+1均高%", "T+1均收%", "T+3均收%", "盈亏比"]
+            ["信号路径 (点击/上下键筛选个股)", "建议分级", "样本数", "T+1胜率%", "T+1均高%", "T+1均收%", "T+3均收%", "盈亏比"]
         )
         self.tbl_scorecard.setStyleSheet(table_style)
         self._configure_table_common(self.tbl_scorecard, _DEFAULT_SCORECARD_WIDTHS)
         self.tbl_scorecard.itemClicked.connect(self._on_scorecard_row_clicked)
         self.tbl_scorecard.itemDoubleClicked.connect(self._on_scorecard_row_clicked)
+        self.tbl_scorecard.selectionModel().currentChanged.connect(
+            lambda cur, _prev: self._on_scorecard_nav_changed(cur.row() if cur.isValid() else -1)
+        )
+        self._scorecard_key_nav = _TableKeyNavFilter(
+            self.tbl_scorecard,
+            on_row_changed=lambda row: self._on_scorecard_nav_changed(row),
+            on_enter=lambda row: self._on_scorecard_nav_changed(row, immediate=True),
+            on_escape=self._clear_route_if_active,
+        )
+        self.tbl_scorecard.installEventFilter(self._scorecard_key_nav)
+        self.tbl_scorecard.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tbl_scorecard.customContextMenuRequested.connect(self._on_scorecard_context_menu)
         self.splitter.addWidget(self.tbl_scorecard)
 
         self.splitter.setStretchFactor(0, 3)
@@ -472,11 +551,149 @@ class UnifiedLedgerTabWidget(QWidget):
     def _on_card_item_activated(self, item: QTableWidgetItem) -> None:
         if item is None:
             return
-        row = item.row()
+        self._on_card_row_selected(item.row(), force=True)
+
+    def _on_card_item_double_clicked(self, item: QTableWidgetItem) -> None:
+        if item is None:
+            return
+        self._on_card_row_double_activated(item.row())
+
+    def _get_card_code_name(self, row: int) -> Tuple[str, str]:
+        if row < 0 or row >= self.tbl_cards.rowCount():
+            return "", ""
         c_it = self.tbl_cards.item(row, 0)
         n_it = self.tbl_cards.item(row, 1)
-        if c_it is not None:
-            self.code_clicked.emit(c_it.text().strip(), n_it.text().strip() if n_it else "")
+        code = c_it.text().strip() if c_it else ""
+        name = n_it.text().strip() if n_it else ""
+        return code, name
+
+    def _on_card_row_selected(self, row: int, force: bool = False) -> None:
+        code, name = self._get_card_code_name(row)
+        if not code:
+            return
+        key = (row, code)
+        if not force and self._last_linked_card_key == key:
+            return
+        self._last_linked_card_key = key
+        self.code_clicked.emit(code, name)
+
+    def _on_card_row_double_activated(self, row: int) -> None:
+        code, name = self._get_card_code_name(row)
+        if not code:
+            return
+        self.code_clicked.emit(code, name)
+        self.code_double_clicked.emit(code, name)
+
+    def _clear_route_if_active(self) -> bool:
+        if self._selected_route:
+            self.clear_route_filter()
+            return True
+        return False
+
+    def _on_scorecard_nav_changed(self, row: int, immediate: bool = False) -> None:
+        """键盘上下键在红黑榜切换当前行时，防抖联动过滤上方个股明细。"""
+        if row < 0 or row >= self.tbl_scorecard.rowCount():
+            return
+        route_it = self.tbl_scorecard.item(row, 0)
+        route_id = route_it.text().strip() if route_it else ""
+        if not route_id or route_id == self._selected_route:
+            return
+        self._pending_nav_route = route_id
+        if immediate:
+            self._route_nav_timer.stop()
+            self._commit_nav_route_filter()
+        else:
+            self._route_nav_timer.start()
+
+    def _commit_nav_route_filter(self) -> None:
+        route_id = str(self._pending_nav_route or "").strip()
+        if not route_id or route_id == self._selected_route:
+            return
+        self._selected_route = route_id
+        self.btn_clear_route.setText(f"✖ 路径: {route_id}")
+        self.btn_clear_route.show()
+        self.refresh_async(ingest=False)
+
+    def install_cards_context_menu(self, handler) -> None:
+        """由宿主（TK 信号面板 / ATS 梯度面板）注入统一的个股右键菜单处理器。"""
+        self._custom_cards_menu_handler = handler
+
+    def _on_cards_context_menu_dispatch(self, pos) -> None:
+        if callable(self._custom_cards_menu_handler):
+            self._custom_cards_menu_handler(pos)
+            return
+        self._show_default_cards_context_menu(pos)
+
+    def _show_default_cards_context_menu(self, pos) -> None:
+        """独立打开未注入宿主菜单时的兜底右键菜单。"""
+        item = self.tbl_cards.itemAt(pos)
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #1a1e2b; color: #e8eef7; border: 1px solid #3c5478; }"
+            "QMenu::item:selected { background-color: #2d405c; }"
+        )
+        if item is not None:
+            row = item.row()
+            code, name = self._get_card_code_name(row)
+            if code:
+                act_link = menu.addAction(f"⚡ 联动切股: {name}({code})")
+                act_link.triggered.connect(lambda: self._on_card_row_selected(row, force=True))
+                act_copy = menu.addAction(f"📋 复制代码: {code}")
+                act_copy.triggered.connect(lambda: QApplication.clipboard().setText(code))
+                desc_it = self.tbl_cards.item(row, 7)
+                if desc_it and desc_it.text().strip():
+                    full_txt = f"{code} {name} | {desc_it.toolTip() or desc_it.text()}"
+                    act_sum = menu.addAction("📋 复制完整信号摘要")
+                    act_sum.triggered.connect(lambda: QApplication.clipboard().setText(full_txt))
+                menu.addSeparator()
+        if self._selected_route:
+            act_clr = menu.addAction(f"✖ 清除路径过滤 ({self._selected_route})")
+            act_clr.triggered.connect(self.clear_route_filter)
+        act_ref = menu.addAction("🔄 归并 Spool 并刷新")
+        act_ref.triggered.connect(lambda: self.refresh_async(ingest=True))
+        menu.exec(self.tbl_cards.viewport().mapToGlobal(pos))
+
+    def _on_scorecard_context_menu(self, pos) -> None:
+        """下方红黑榜统一右键菜单（筛选个股 / 复制路径与统计 / 清除过滤）。"""
+        item = self.tbl_scorecard.itemAt(pos)
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #1a1e2b; color: #e8eef7; border: 1px solid #3c5478; }"
+            "QMenu::item:selected { background-color: #2d405c; }"
+        )
+        if item is not None:
+            row = item.row()
+            self.tbl_scorecard.selectRow(row)
+            r_it = self.tbl_scorecard.item(row, 0)
+            route_id = r_it.text().strip() if r_it else ""
+            if route_id:
+                act_filter = menu.addAction(f"🔍 筛选查看 [{route_id}] 命中个股")
+                act_filter.triggered.connect(
+                    lambda: (
+                        setattr(self, "_pending_nav_route", route_id),
+                        self._commit_nav_route_filter(),
+                    )
+                )
+                act_cp_route = menu.addAction(f"📋 复制信号路径: {route_id}")
+                act_cp_route.triggered.connect(lambda: QApplication.clipboard().setText(route_id))
+                row_vals = [
+                    self.tbl_scorecard.item(row, c).text().strip() if self.tbl_scorecard.item(row, c) else ""
+                    for c in range(self.tbl_scorecard.columnCount())
+                ]
+                stats_str = (
+                    f"{row_vals[0]} | 分级:{row_vals[1]} | 样本:{row_vals[2]} | "
+                    f"T+1胜率:{row_vals[3]}% | T+1均高:{row_vals[4]}% | T+1均收:{row_vals[5]}% | "
+                    f"T+3均收:{row_vals[6]}% | 盈亏比:{row_vals[7]}"
+                )
+                act_cp_stats = menu.addAction("📋 复制该路径实证统计")
+                act_cp_stats.triggered.connect(lambda: QApplication.clipboard().setText(stats_str))
+                menu.addSeparator()
+        if self._selected_route:
+            act_clr = menu.addAction("✖ 清除路径过滤（显示全部）")
+            act_clr.triggered.connect(self.clear_route_filter)
+        act_ref = menu.addAction("🔄 归并 Spool 并刷新")
+        act_ref.triggered.connect(lambda: self.refresh_async(ingest=True))
+        menu.exec(self.tbl_scorecard.viewport().mapToGlobal(pos))
 
     def _on_timer_tick(self) -> None:
         if self.isVisible():
@@ -490,6 +707,7 @@ class UnifiedLedgerTabWidget(QWidget):
         self.refresh_async(ingest=True)
 
     def hideEvent(self, event) -> None:
+        self._route_nav_timer.stop()
         self.save_layout_state(sync=False)
         if self._timer.isActive():
             self._timer.stop()
@@ -497,6 +715,7 @@ class UnifiedLedgerTabWidget(QWidget):
 
     def closeEvent(self, event) -> None:
         self._is_closing = True
+        self._route_nav_timer.stop()
         self._splitter_save_timer.stop()
         self.save_layout_state(sync=False)
         if self._timer.isActive():

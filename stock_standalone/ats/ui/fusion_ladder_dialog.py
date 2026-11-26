@@ -2469,6 +2469,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
             from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget
             self.unified_ledger_tab = UnifiedLedgerTabWidget(self, persist_prefix="ats_unified_ledger")
             self.unified_ledger_tab.code_clicked.connect(self._link_main_stock)
+            self.unified_ledger_tab.code_double_clicked.connect(self.open_sbc_chart)
+            self.unified_ledger_tab.install_cards_context_menu(
+                lambda pos: self._on_table_context_menu(self.unified_ledger_tab.tbl_cards, pos)
+            )
             self._unified_ledger_tab_index = self.tabs.addTab(self.unified_ledger_tab, "🎯 统一台账与红黑榜")
         except Exception as _ul_tab_exc:
             logger.debug("[FusionLadder] UnifiedLedgerTabWidget mount skipped: %s", _ul_tab_exc)

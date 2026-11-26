@@ -7,6 +7,15 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 00:01 【补齐统一主卡/红黑榜双端上下键联动与完整右键菜单】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
+- [x] **【全链路键盘上下键联动】**：
+  - 上表 `tbl_cards` 支持 `↑/↓/PgUp/PgDn/Home/End` 实时联动切股（`code_clicked`），`Enter` 双击动作（TK 查看历史信号明细 / ATS 打开 SBC 分时走势图）；
+  - 下表 `tbl_scorecard` 支持上下键 120ms 防抖自动切换红黑榜路径过滤上方个股，`Esc` 键一键取消过滤。
+- [x] **【双端原生完整右键菜单统一挂载】**：
+  - TK 端 `SignalDashboardPanel` 挂载 `_show_context_menu_for_table`（查看信号明细 / 复制代码 / 设重点关注 / DNA 审计 / 战略趋势关注）；
+  - ATS 端 `FusionLadderDialog` 挂载 `_on_table_context_menu`（复制代码 / 发送异动联动 / SBC 走势图 / 次新超短 / DNA 审计 / 全系统重点关注 / 天梯雷达深挖）；
+  - 下方红黑榜支持统一右键菜单（筛选查看命中个股 / 复制信号路径 / 复制实证统计 / 清除过滤 / 刷新）；`tests/test_unified_ledger_tab_qt.py` **4 passed**。
+
 ## 2026-11-26 23:55 【统一主卡/红黑榜双端升级：全列自动持久化、滚轮横向查看长摘要及中文信息置前】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
 - [x] **【全列可拖拽 + 独立文件自动持久化（TK 与 ATS 统一设计且互不覆盖）】**：
   - 取消原 `Stretch` / `setStretchLastSection(True)` 锁死，上下两张表全部列设为 `Interactive`，通过 `setup_header_persistence()` 分别以 `tk_unified_ledger` / `ats_unified_ledger` 前缀持久化至独立 `unified_ledger_layout.json`（含 `QSplitter` 上下高度比例），并在 `hideEvent`/`closeEvent` 显式保存、刷新数据时不再重置列宽；同步加宽 `共振数` 默认列宽避免截断。

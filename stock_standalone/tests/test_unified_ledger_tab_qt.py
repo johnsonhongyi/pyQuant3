@@ -188,3 +188,81 @@ def test_unified_ledger_tab_persists_column_widths_across_instances(tmp_path):
     assert w2.tbl_scorecard.columnWidth(0) == 333
     assert w2.tbl_scorecard.columnWidth(2) == 99
     w2.close()
+
+
+def test_unified_ledger_tab_key_nav_and_context_menu(tmp_path, monkeypatch):
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QMenu
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    w = UnifiedLedgerTabWidget(
+        db_path=tmp_path / "unified_ledger.db",
+        auto_refresh_ms=0,
+        persist_prefix="nav_test",
+        layout_config_path=tmp_path / "nav_layout.json",
+    )
+    w.resize(800, 500)
+    w.show()
+    app.processEvents()
+
+    clicked = []
+    dbl_clicked = []
+    w.code_clicked.connect(lambda c, n: clicked.append((c, n)))
+    w.code_double_clicked.connect(lambda c, n: dbl_clicked.append((c, n)))
+
+    w.render_payload({
+        "cards_dto": {
+            "trade_date": "2026-11-26",
+            "total_events": 2,
+            "total_stocks": 2,
+            "cards": [
+                {"code": "600001", "name": "龙头甲", "priority_tier": "P1_ACTION", "primary_signal": "open_is_low", "event_count": 1, "price": 10.0, "time_str": "09:31:00", "confluence_badges": ["open_is_low"], "summary": "强结构"},
+                {"code": "000002", "name": "跟随乙", "priority_tier": "P2_WATCH", "primary_signal": "ALERT", "event_count": 1, "price": 8.0, "time_str": "10:00:00", "confluence_badges": ["ALERT"], "summary": "观察"},
+            ],
+        },
+        "scorecard": [
+            {"route_id": "live_strategy:open_is_low", "recommended_tier": "P1_ACTION", "sample_count": 26, "win_rate": 0.615, "avg_t1_high_pct": 4.2, "avg_t1_close_pct": 1.6, "avg_t3_close_pct": 2.76, "profit_factor": 1.38},
+            {"route_id": "live_strategy:top_signal", "recommended_tier": "P0_PROTECT", "sample_count": 84, "win_rate": 0.512, "avg_t1_high_pct": 3.9, "avg_t1_close_pct": -0.83, "avg_t3_close_pct": -2.82, "profit_factor": 0.89},
+        ],
+    })
+    app.processEvents()
+
+    # 1. 上表：上下键移动当前行 -> 自动触发 code_clicked；回车 -> 触发 code_double_clicked
+    w.tbl_cards.setCurrentCell(0, 0)
+    app.processEvents()
+    w.tbl_cards.setCurrentCell(1, 0)
+    ev_down = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.NoModifier)
+    w._cards_key_nav.eventFilter(w.tbl_cards, ev_down)
+    app.processEvents()
+    assert ("000002", "跟随乙") in clicked
+
+    ev_enter = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+    w._cards_key_nav.eventFilter(w.tbl_cards, ev_enter)
+    assert ("000002", "跟随乙") in dbl_clicked
+
+    # 2. 下表：上下键切换红黑榜 -> 防抖联动更新路径过滤；Esc 一键清除过滤
+    w.tbl_scorecard.setCurrentCell(1, 0)
+    w._on_scorecard_nav_changed(1, immediate=True)
+    assert w._selected_route == "live_strategy:top_signal"
+    assert w.btn_clear_route.isHidden() is False
+
+    ev_esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+    assert w._scorecard_key_nav.eventFilter(w.tbl_scorecard, ev_esc) is True
+    assert w._selected_route == ""
+
+    # 3. 宿主右键菜单注入派发 & 下表红黑榜右键菜单安全构造
+    dispatched_pos = []
+    w.install_cards_context_menu(lambda p: dispatched_pos.append((p.x(), p.y())))
+    w._on_cards_context_menu_dispatch(QPoint(12, 18))
+    assert dispatched_pos == [(12, 18)]
+
+    menu_actions = []
+    monkeypatch.setattr(QMenu, "exec", lambda self_menu, *_args: menu_actions.extend(a.text() for a in self_menu.actions() if a.text()))
+    row_rect = w.tbl_scorecard.visualItemRect(w.tbl_scorecard.item(0, 0))
+    w._on_scorecard_context_menu(row_rect.center())
+    assert any("筛选查看" in t for t in menu_actions)
+    assert any("复制信号路径" in t for t in menu_actions)
+    w.close()

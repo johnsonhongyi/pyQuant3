@@ -2287,6 +2287,13 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             from ats.ui.unified_ledger_tab import UnifiedLedgerTabWidget
             self.unified_ledger_tab = UnifiedLedgerTabWidget(self, persist_prefix="tk_unified_ledger")
             self.unified_ledger_tab.code_clicked.connect(self.code_clicked.emit)
+            self.unified_ledger_tab.code_double_clicked.connect(lambda c, _n: self._show_stock_signal_details(c))
+            # 复用信号面板标准右键菜单（查看信号明细 / 复制代码 / 设重点关注 / DNA 审计 / 战略关注）
+            self.unified_ledger_tab.install_cards_context_menu(
+                lambda pos: self._show_context_menu_for_table(self.unified_ledger_tab.tbl_cards, pos)
+                if hasattr(self, "_show_context_menu_for_table")
+                else None
+            )
             self.tabs.addTab(self.unified_ledger_tab, "🎯 统一主卡/红黑榜")
         except Exception as _ul_tab_e:
             logger.debug(f"[SignalDashboardPanel] UnifiedLedgerTabWidget mount skipped: {_ul_tab_e}")
@@ -5133,9 +5140,17 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             if c_it and c_it.text():
                 self.code_clicked.emit(c_it.text(), n_it.text() if n_it else "")
 
+    def _show_context_menu_for_table(self, table: QTableWidget, pos):
+        """显式指定源表弹出信号面板标准右键菜单（供组合控件子表复用）。"""
+        self._override_menu_table = table
+        try:
+            self._show_context_menu(pos)
+        finally:
+            self._override_menu_table = None
+
     def _show_context_menu(self, pos):
         """通用右键菜单"""
-        table = self.sender()
+        table = getattr(self, "_override_menu_table", None) or self.sender()
         if not isinstance(table, QTableWidget): return
         
         index = table.indexAt(pos)
