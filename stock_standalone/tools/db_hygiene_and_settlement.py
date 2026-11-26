@@ -12,6 +12,7 @@ TK / ATS 数据黑洞治理、历史重复清理、T+1/T+3 自动结算与账务
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import shutil
@@ -34,9 +35,13 @@ def _backup_sqlite_safe(src_db: Path, backup_dir: Path) -> Optional[Path]:
         return None
     backup_dir.mkdir(parents=True, exist_ok=True)
     dst = backup_dir / src_db.name
-    with sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=5.0) as src:
-        with sqlite3.connect(str(dst)) as out:
-            src.backup(out)
+    src = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=5.0)
+    out = sqlite3.connect(str(dst))
+    try:
+        src.backup(out)
+    finally:
+        out.close()
+        src.close()
     return dst
 
 
@@ -168,30 +173,86 @@ def _prune_table_by_date(
         return {"present": True, "skipped": True, "reason": str(exc)}
 
 
+def _release_local_sqlite_handles(db_path: Path) -> None:
+    """释放当前进程内通过 SQLiteConnectionManager 等持有的 WAL/mmap 连接，解除自锁。"""
+    target = os.path.normcase(os.path.abspath(str(db_path)))
+    mgr_cls = None
+    try:
+        if "db_utils" in sys.modules:
+            mgr_cls = getattr(sys.modules["db_utils"], "SQLiteConnectionManager", None)
+        else:
+            from db_utils import SQLiteConnectionManager as mgr_cls
+    except Exception:
+        mgr_cls = None
+
+    if mgr_cls is not None and hasattr(mgr_cls, "_instances"):
+        lock = getattr(mgr_cls, "_lock", None)
+        keys_to_pop: List[str] = []
+        managers: List[Any] = []
+        if lock is not None:
+            lock.acquire()
+        try:
+            for k, mgr in list(mgr_cls._instances.items()):
+                try:
+                    m_path = os.path.normcase(os.path.abspath(str(getattr(mgr, "db_path", k))))
+                except Exception:
+                    m_path = ""
+                if m_path == target:
+                    keys_to_pop.append(k)
+                    managers.append(mgr)
+            for k in keys_to_pop:
+                mgr_cls._instances.pop(k, None)
+        finally:
+            if lock is not None:
+                lock.release()
+
+        for mgr in managers:
+            try:
+                loc = getattr(mgr, "local", None)
+                c = getattr(loc, "conn", None) if loc is not None else None
+                if c is not None:
+                    try:
+                        c.execute("PRAGMA mmap_size=0")
+                    except Exception:
+                        pass
+                if hasattr(mgr, "close_thread_connection"):
+                    mgr.close_thread_connection()
+            except Exception:
+                pass
+    gc.collect()
+
+
 def _vacuum_and_truncate_sqlite(db_path: Path) -> Dict[str, Any]:
-    """先切 DELETE 模式执行 VACUUM 以真正截断 Windows 主文件尾部死空间，再恢复原日志模式。"""
+    """先释放本进程 mmap/WAL 句柄并切 DELETE 执行 VACUUM 以真正截断 Windows 文件尾部死空间。"""
     if not db_path.is_file():
         return {"present": False}
+    _release_local_sqlite_handles(db_path)
     size_before = db_path.stat().st_size
+    conn: Optional[sqlite3.Connection] = None
+    orig_mode = "wal"
     try:
-        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
-            orig_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        try:
+            conn.execute("PRAGMA mmap_size=0")
+        except sqlite3.OperationalError:
+            pass
+        orig_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
+        if orig_mode == "wal":
             try:
+                conn.execute("PRAGMA journal_mode=DELETE")
+            except sqlite3.OperationalError:
+                pass
+        conn.execute("VACUUM")
+        if orig_mode == "wal":
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.OperationalError:
                 pass
-            if orig_mode == "wal":
-                try:
-                    conn.execute("PRAGMA journal_mode=DELETE")
-                except sqlite3.OperationalError:
-                    pass
-            conn.execute("VACUUM")
-            if orig_mode == "wal":
-                try:
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except sqlite3.OperationalError:
-                    pass
     except sqlite3.OperationalError as exc:
         return {
             "skipped": True,
@@ -199,24 +260,77 @@ def _vacuum_and_truncate_sqlite(db_path: Path) -> Dict[str, Any]:
             "detail": str(exc),
             "hint": "检测到主程序或衍生子进程仍在运行占用WAL，已完成事务内清理；彻底退出全部关联进程后重跑 --vacuum 可释放尾部空间",
         }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        gc.collect()
 
     size_after = db_path.stat().st_size
     after_mb = round(size_after / 1048576.0, 2)
+    logical_mb = after_mb
+    try:
+        ro = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            pc = int(ro.execute("PRAGMA page_count").fetchone()[0] or 0)
+            ps = int(ro.execute("PRAGMA page_size").fetchone()[0] or 4096)
+            logical_mb = round((pc * ps) / 1048576.0, 2)
+        finally:
+            ro.close()
+    except Exception:
+        pass
+
+    # 若主文件尾部仍有超过 5MB 未被原地截断的死空间，改用 VACUUM INTO 写出全新紧凑库后原子替换
+    if (after_mb - logical_mb) > 5.0:
+        tmp_compact = db_path.with_name(f".{db_path.name}.compact_tmp")
+        try:
+            if tmp_compact.exists():
+                tmp_compact.unlink()
+            c_into = sqlite3.connect(str(db_path), timeout=5.0)
+            try:
+                c_into.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                escaped = str(tmp_compact).replace("'", "''")
+                c_into.execute(f"VACUUM INTO '{escaped}'")
+            finally:
+                c_into.close()
+            gc.collect()
+
+            if orig_mode == "wal":
+                c_wal = sqlite3.connect(str(tmp_compact), timeout=5.0)
+                try:
+                    c_wal.execute("PRAGMA journal_mode=WAL")
+                finally:
+                    c_wal.close()
+
+            os.replace(tmp_compact, db_path)
+            for suffix in ("-wal", "-shm"):
+                side = Path(str(db_path) + suffix)
+                if side.is_file():
+                    try:
+                        side.unlink()
+                    except OSError:
+                        pass
+            size_after = db_path.stat().st_size
+            after_mb = round(size_after / 1048576.0, 2)
+        except Exception as exc:
+            logger.debug if "logger" in globals() else None
+            _ = exc
+            if tmp_compact.exists():
+                try:
+                    tmp_compact.unlink()
+                except OSError:
+                    pass
+
     res: Dict[str, Any] = {
         "before_mb": round(size_before / 1048576.0, 2),
         "after_mb": after_mb,
+        "logical_mb": logical_mb,
     }
-    try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0) as conn:
-            pc = int(conn.execute("PRAGMA page_count").fetchone()[0] or 0)
-            ps = int(conn.execute("PRAGMA page_size").fetchone()[0] or 4096)
-            logical_mb = round((pc * ps) / 1048576.0, 2)
-            res["logical_mb"] = logical_mb
-            if after_mb - logical_mb > 5.0:
-                res["unreclaimed_tail_mb"] = round(after_mb - logical_mb, 2)
-                res["hint"] = "文件尾部仍有未截断死空间，说明仍有其他进程（如 TK/ATS 及其子进程）持有文件句柄，退出后重跑即可截断"
-    except Exception:
-        pass
+    if (after_mb - logical_mb) > 5.0:
+        res["unreclaimed_tail_mb"] = round(after_mb - logical_mb, 2)
+        res["hint"] = "文件尾部仍有未截断死空间，说明仍有外部进程（如 TK/ATS 及其子进程）持有文件句柄，退出后重跑即可截断"
     return res
 
 

@@ -445,10 +445,17 @@ def test_hygiene_prunes_signal_strategy_and_trading_history_and_truncates_db(tmp
     assert res["live_signal_history"]["deleted_rows"] + res["live_signal_history_hard_prune"]["deleted_rows"] == 50
     assert res["signal_message_prune"]["deleted_rows"] == 600
     assert res["mock_trade_log_prune"]["deleted_rows"] == 100
-    assert res["trading_signals_db_vacuum"]["after_mb"] <= res["trading_signals_db_vacuum"]["before_mb"]
-    assert res["signal_strategy_db_vacuum"]["after_mb"] <= res["signal_strategy_db_vacuum"]["before_mb"]
+    assert res["trading_signals_db_vacuum"]["after_mb"] < res["trading_signals_db_vacuum"]["before_mb"]
+    assert res["signal_strategy_db_vacuum"]["after_mb"] < res["signal_strategy_db_vacuum"]["before_mb"]
     assert "unreclaimed_tail_mb" not in res["trading_signals_db_vacuum"]
     assert "unreclaimed_tail_mb" not in res["signal_strategy_db_vacuum"]
+    # 验证进程内 SQLiteConnectionManager 的 WAL+mmap 句柄已主动释放，绝不产生自锁
+    from db_utils import SQLiteConnectionManager
+    norm_ts = os.path.normcase(os.path.abspath(str(ts_db)))
+    assert all(
+        os.path.normcase(os.path.abspath(str(getattr(m, "db_path", k)))) != norm_ts
+        for k, m in SQLiteConnectionManager._instances.items()
+    )
 
     # 验证核心表数据 100% 完整保留，近期记录完好
     with sqlite3.connect(ts_db) as conn:

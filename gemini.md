@@ -7,6 +7,11 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-26 22:45 【修复清理进程内 SQLiteConnectionManager WAL+mmap 自锁导致 trading_signals.db 无法物理缩容 Bug】(`stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_signal_hygiene_and_settlement.py`)
+- [x] **【根因定位与物理截断彻底闭环】**：
+  - `db_hygiene_and_settlement` 内调用 `TradingLogger(str(ts_db))` 时会在同一进程内注册 `SQLiteConnectionManager` 并开启 32MB `mmap_size` + WAL 长连接；Windows 下进程内未释放 mmap 句柄会阻断自身随后的 `VACUUM` 截断尾部死空间（导致逻辑仅 34.8 MB 却物理占用 281.45 MB）；
+  - 新增 `_release_local_sqlite_handles()` 在压缩前卸载 `PRAGMA mmap_size=0`、关闭并销毁对应管理器实例、`gc.collect()`，并补齐 `VACUUM INTO` + `os.replace` 兜底截断与 `conn.close()` 显式收尾。
+
 ## 2026-11-26 22:35 【根治ATS多进程孤儿残留Bug + 补齐两库陈年流水清理与WAL物理截断】(`stock_standalone/linkage_service.py`, `stock_standalone/ats/ui/sbc_launcher.py`, `stock_standalone/ats/shutdown.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_ats_orphan_process_fix.py`, `stock_standalone/tests/test_signal_hygiene_and_settlement.py`)
 - [x] **【根因破案并三层封死 `ATS_Terminal_Nuitka.exe --multiprocessing-fork` 后台僵尸残留（PID 32604）】**：
   - 现场 `sbc_holdings_20261126.log` 与 `psutil` 证实现象：`run_sbc.py` 在 `strategy-cache` 阶段发生 `Windows fatal exception: stack overflow` 崩溃后，其派生的 `LinkageService`（`--multiprocessing-fork`，打开 `sbc_holdings_20261126.log` 句柄）无父进程存活监测死等；同时 `sbc_launcher._sbc_bootloader_children()` 以 `child.exe() == proc.args[0]` 精确比对路径，在 Nuitka Onefile（外层 `D:\...` vs 内层 `G:\Temp\ATS_Nuitka\...`）跨目录模式下漏杀全部后代进程。
