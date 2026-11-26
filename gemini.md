@@ -7,6 +7,13 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-26 21:25 【Node 3：买后 T+1 退出诊断与持仓 P0 报警闭环接通】(`stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/instock_MonitorTK.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`)
+- [x] **【纯旁路只读持仓退出诊断巡检与 P0 弹窗/语音唤醒（绝不自动下单）】**：
+  - `UnifiedSignalLedger` 模块新增 `_resolve_days_held()` 与 `inspect_positions_for_exit_alerts()`：严格保守拦截 T+0（当日仓/`sellable_volume<=0`/缺失日期），放行 T+1 及以上持仓进入 `evaluate_post_entry_exit_advice()`（`09:30~09:44` 防盲割保护、`-3.5%` 硬止损、早盘高开破 VWAP 止盈、低开弱势止损、`+5%` 保本、`+10%` 追踪止盈、`T+2 14:30` 时间止损）；
+  - 触发 `TAKE_PROFIT`/`STOP_LOSS`/`TIME_STOP` 时通过 `claim_alert(..., priority_tier="P0_PROTECT", ttl_sec=600)` 防刷屏，并落盘 `spool` 自动置顶于统一主卡；
+  - `instock_MonitorTK.py` 新增 `_bg_inspect_holding_exit_alerts()` 并在 `bg_kernel_auto_execute_once()` 交易时段旁路接入（读取 `trade_gw._positions` 完整 `entry_time` 与可选 `kernel_srv` `sellable_volume`），仅触发 `_safe_on_voice_alert` 与 `voice_announcer.announce`，严禁改动止损参数或调用下单接口。
+- [x] **【全链路 25 项自动化测试（24 项非 Qt + 1 项 Qt 独立进程）100% PASS】**。
+
 ## 2026-11-26 21:20 【Node 2：统一主卡（一票一卡）与实证红黑榜共享面板 + Spool 节流归并 + 生产台账初始化】(`stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/tools/db_hygiene_and_settlement.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
 - [x] **【统一台账只读聚合 DTO 与节流 Spool 归并】**：
   - `UnifiedSignalLedger` 新增 `ingest_spools_throttled()`（15s 节流 + 仅清理超 7 天历史旧 Spool，绝不删当日活跃文件）、`query_primary_stock_cards()`（`P0_PROTECT > P1_ACTION > P2_WATCH` 按股聚合为一票一主卡 + 去重 `confluence_badges`）与 `query_route_scorecard()`（按建议分级与 T+1 收益排序）。

@@ -204,6 +204,270 @@ def evaluate_post_entry_exit_advice(
     return _res("HOLD", "P2_WATCH", "hold_structure_intact")
 
 
+_EXIT_REASON_LABELS: Dict[str, str] = {
+    "hard_stop_loss": "硬止损保护(浮亏≤-3.5%)",
+    "high_open_break_vwap_tp": "早盘高开破分时均线止盈",
+    "weak_low_open_stop": "早盘低开破位弱势止损",
+    "breakeven_protect_tp": "曾盈≥5%回落保本止盈",
+    "trailing_tp_high_gain": "高浮盈≥10%移动追踪止盈",
+    "t2_stagnation_time_stop": "T+2尾盘滞涨时间止损",
+}
+
+
+def _resolve_days_held(pos: Dict[str, Any], today_str: str) -> int:
+    """保守推算持仓天数：优先显式 days_held / sellable_volume，日期缺失一律按 T+0 处理。"""
+    explicit = pos.get("days_held")
+    if explicit is not None and str(explicit).strip() != "":
+        try:
+            return max(0, int(explicit))
+        except Exception:
+            pass
+
+    if "sellable_volume" in pos or "t1_locked_volume" in pos:
+        try:
+            sellable = float(pos.get("sellable_volume") or 0.0)
+            if sellable <= 0.0:
+                return 0
+        except Exception:
+            return 0
+        day_diff = 1
+        for k in ("entry_date", "buy_date", "entry_time"):
+            raw = pos.get(k)
+            if raw is None:
+                continue
+            d_str = raw.strftime("%Y-%m-%d") if isinstance(raw, datetime) else str(raw).strip()[:10]
+            if len(d_str) == 10 and d_str[4] == "-" and d_str[7] == "-":
+                try:
+                    dt_entry = datetime.strptime(d_str, "%Y-%m-%d").date()
+                    dt_today = datetime.strptime(today_str[:10], "%Y-%m-%d").date()
+                    day_diff = max(1, (dt_today - dt_entry).days)
+                    break
+                except Exception:
+                    pass
+        return day_diff
+
+    for k in ("entry_date", "buy_date", "entry_time"):
+        raw = pos.get(k)
+        if raw is None:
+            continue
+        if isinstance(raw, datetime):
+            d_str = raw.strftime("%Y-%m-%d")
+        else:
+            s_val = str(raw).strip()
+            d_str = s_val[:10] if (len(s_val) >= 10 and s_val[4] == "-" and s_val[7] == "-") else ""
+        if d_str:
+            try:
+                dt_entry = datetime.strptime(d_str, "%Y-%m-%d").date()
+                dt_today = datetime.strptime(today_str[:10], "%Y-%m-%d").date()
+                diff = (dt_today - dt_entry).days
+                return max(0, diff)
+            except Exception:
+                return 0
+    return 0
+
+
+def _pos_to_dict(raw_pos: Any, fallback_code: str = "") -> Dict[str, Any]:
+    if isinstance(raw_pos, dict):
+        d = dict(raw_pos)
+    else:
+        d = {
+            "code": getattr(raw_pos, "code", fallback_code),
+            "name": getattr(raw_pos, "name", ""),
+            "entry_price": getattr(raw_pos, "entry_price", 0.0),
+            "entry_time": getattr(raw_pos, "entry_time", None),
+            "shares": getattr(raw_pos, "shares", 0),
+            "current_price": getattr(raw_pos, "current_price", 0.0),
+            "day_high": getattr(raw_pos, "day_high", 0.0),
+            "max_high": getattr(raw_pos, "max_high", 0.0),
+        }
+    if not d.get("code") and fallback_code:
+        d["code"] = fallback_code
+    return d
+
+
+def _extract_rt_fields(df_rt: Any, codes: set) -> Dict[str, Dict[str, Any]]:
+    """仅按持仓代码从 df_rt 提取必需行情字段，零全表复制。"""
+    if df_rt is None or not codes:
+        return {}
+    try:
+        if getattr(df_rt, "empty", True):
+            return {}
+        has_code_col = "code" in df_rt.columns
+        idx_vals = df_rt["code"].tolist() if has_code_col else df_rt.index.tolist()
+        out: Dict[str, Dict[str, Any]] = {}
+        for pos_i, raw_c in enumerate(idx_vals):
+            c6 = str(raw_c or "").split(".", 1)[0].strip()
+            digits = "".join(ch for ch in c6 if ch.isdigit())
+            c6 = digits.zfill(6)[-6:] if digits else c6[:6]
+            if c6 in codes and c6 not in out:
+                out[c6] = df_rt.iloc[pos_i].to_dict()
+                if len(out) == len(codes):
+                    break
+        return out
+    except Exception:
+        return {}
+
+
+def inspect_positions_for_exit_alerts(
+    positions: Dict[str, Any],
+    price_map: Optional[Dict[str, float]] = None,
+    df_rt: Any = None,
+    today_str: Optional[str] = None,
+    hhmm_int: Optional[int] = None,
+    ledger: Optional["UnifiedSignalLedger"] = None,
+    cooldown_sec: float = 600.0,
+    owner: str = "TK",
+    now_ts: Optional[float] = None,
+    write_spool: bool = True,
+) -> List[Dict[str, Any]]:
+    """巡检当前持仓，生成 P0_PROTECT 退出诊断报警与 Spool 留痕（仅提示，绝不自动下单）。"""
+    if not positions or not isinstance(positions, dict):
+        return []
+
+    ts_v = float(now_ts if now_ts is not None else time.time())
+    lt = time.localtime(ts_v)
+    day = str(today_str or time.strftime("%Y-%m-%d", lt))
+    hhmm = int(hhmm_int) if hhmm_int is not None else (lt.tm_hour * 100 + lt.tm_min)
+
+    norm_positions: List[Tuple[str, Dict[str, Any]]] = []
+    target_codes: set = set()
+    for raw_k, raw_v in positions.items():
+        pd_item = _pos_to_dict(raw_v, str(raw_k or ""))
+        c6 = str(pd_item.get("code") or raw_k or "").split(".", 1)[0].strip()
+        digits = "".join(ch for ch in c6 if ch.isdigit())
+        c6 = digits.zfill(6)[-6:] if digits else c6[:6]
+        if not c6:
+            continue
+        vol = float(pd_item.get("shares") or pd_item.get("volume") or 0.0)
+        ep = float(pd_item.get("entry_price") or pd_item.get("cost_price") or 0.0)
+        if vol <= 0.0 or ep <= 0.0:
+            continue
+        norm_positions.append((c6, pd_item))
+        target_codes.add(c6)
+
+    if not norm_positions:
+        return []
+
+    rt_map = _extract_rt_fields(df_rt, target_codes)
+    active_ledger = ledger
+    if active_ledger is None:
+        try:
+            active_ledger = get_unified_ledger()
+        except Exception:
+            active_ledger = None
+
+    alerts: List[Dict[str, Any]] = []
+    for c6, pos in norm_positions:
+        ep = float(pos.get("entry_price") or pos.get("cost_price") or 0.0)
+        rt_row = rt_map.get(c6) or {}
+        curr = float(
+            (price_map or {}).get(c6)
+            or rt_row.get("trade")
+            or rt_row.get("price")
+            or pos.get("current_price")
+            or 0.0
+        )
+        if curr <= 0.0:
+            continue
+
+        open_px = float(pos.get("open_price") or pos.get("open") or rt_row.get("open") or 0.0)
+        vwap_px = float(
+            pos.get("vwap") or rt_row.get("vwap") or rt_row.get("nclose") or rt_row.get("twap") or 0.0
+        )
+        prev_c = float(
+            pos.get("prev_close") or rt_row.get("lastp1d") or rt_row.get("llastp") or rt_row.get("pre_close") or 0.0
+        )
+        max_hi = max(
+            float(pos.get("max_high") or 0.0),
+            float(pos.get("day_high") or 0.0),
+            float(rt_row.get("high") or 0.0),
+            curr,
+            ep,
+        )
+        days_held = _resolve_days_held(pos, day)
+
+        advice = evaluate_post_entry_exit_advice(
+            code=c6,
+            entry_price=ep,
+            current_price=curr,
+            open_price=open_px,
+            vwap=vwap_px,
+            max_high_since_entry=max_hi,
+            days_held=days_held,
+            hhmm_int=hhmm,
+            prev_close=prev_c,
+        )
+        if advice.get("action") not in ("TAKE_PROFIT", "STOP_LOSS", "TIME_STOP") or advice.get("priority") != "P0_PROTECT":
+            continue
+
+        reason_code = str(advice.get("reason") or "")
+        group_key = f"exit:{reason_code}"
+        if active_ledger is not None:
+            if not active_ledger.claim_alert(
+                c6,
+                group_key,
+                channel="voice",
+                owner=owner,
+                priority_tier="P0_PROTECT",
+                ttl_sec=max(60.0, float(cooldown_sec)),
+                trade_date=day,
+                now_ts=ts_v,
+            ):
+                continue
+
+            if write_spool:
+                active_ledger.append_spool_event(
+                    owner.lower(),
+                    {
+                        "event_id": f"exit:{c6}:{reason_code}:{int(ts_v)}",
+                        "trade_date": day,
+                        "ts": ts_v,
+                        "source": "holding_exit_guard",
+                        "code": c6,
+                        "name": str(pos.get("name") or rt_row.get("name") or c6),
+                        "route_id": f"exit_guard:{reason_code}",
+                        "signal_kind": str(advice["action"]),
+                        "priority_tier": "P0_PROTECT",
+                        "price": curr,
+                        "detail": {
+                            "action": advice["action"],
+                            "reason": _EXIT_REASON_LABELS.get(reason_code, reason_code),
+                            "pnl_pct": advice["pnl_pct"],
+                            "max_pnl_pct": advice["max_pnl_pct"],
+                            "days_held": days_held,
+                        },
+                    },
+                )
+
+        name_str = str(pos.get("name") or rt_row.get("name") or c6).strip()
+        reason_cn = _EXIT_REASON_LABELS.get(reason_code, reason_code)
+        pnl_pct = float(advice.get("pnl_pct") or 0.0)
+        act_cn = "止盈" if advice["action"] == "TAKE_PROFIT" else ("时间止损" if advice["action"] == "TIME_STOP" else "止损")
+        msg = (
+            f"🛡️ [持仓P0诊断·仅提示不自动下单] {name_str}({c6}) 建议{act_cn}: "
+            f"{reason_cn} | 现价={curr:.2f} 成本={ep:.2f} 浮盈={pnl_pct:+.2f}% T+{days_held}"
+        )
+        voice_txt = f"持仓保护提醒，{name_str} {c6}，{reason_cn}，当前盈亏{pnl_pct:+.1f}%"
+
+        alerts.append({
+            "code": c6,
+            "name": name_str,
+            "action": advice["action"],
+            "priority": "P0_PROTECT",
+            "reason": reason_code,
+            "reason_cn": reason_cn,
+            "pnl_pct": pnl_pct,
+            "max_pnl_pct": float(advice.get("max_pnl_pct") or 0.0),
+            "price": curr,
+            "entry_price": ep,
+            "days_held": days_held,
+            "message": msg,
+            "voice_text": voice_txt,
+        })
+
+    return alerts
+
+
 # ---------------------------------------------------------------------------
 # 3. 精简 3 表统一台账 + 原子防重播 + 独占 Spool
 # ---------------------------------------------------------------------------

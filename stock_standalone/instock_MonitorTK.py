@@ -2109,6 +2109,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             import JohnsonUtil.commonTips as cct
             is_trade_day = cct.get_trade_date_status()
             now_time = cct.get_now_time_int()
+            if is_trade_day and is_active_trading:
+                try:
+                    self._bg_inspect_holding_exit_alerts(
+                        trade_gw,
+                        price_map,
+                        kernel_srv=locals().get("_kernel_srv"),
+                        today_str=today_str,
+                        hhmm_int=now_time,
+                    )
+                except Exception as _exit_guard_err:
+                    logger.debug(f"[BgKernel] 持仓T+1退出诊断巡检跳过: {_exit_guard_err}")
             if is_trade_day and 925 <= now_time <= 1030:
                 if getattr(self, "_bg_auction_gate_run_today", "") != today_str:
                     try:
@@ -15008,6 +15019,91 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             logger.info("✅ 实时监控策略模块已启动 (已挂载实时刷新回调)")
         except Exception as e:
             logger.error(f"Failed to init live strategy: {e}")
+
+    def _bg_inspect_holding_exit_alerts(
+        self,
+        trade_gw: Any,
+        price_map: Optional[Dict[str, float]] = None,
+        kernel_srv: Any = None,
+        today_str: str = "",
+        hhmm_int: Optional[int] = None,
+        *,
+        ledger: Any = None,
+        write_spool: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """只读持仓 T+1 退出诊断与 P0 报警（旁路弹窗+语音提示，严禁触碰下单或风控参数）。"""
+        import sys as _sys
+        from ats.unified_signal_ledger import inspect_positions_for_exit_alerts
+
+        merged_pos: Dict[str, Dict[str, Any]] = {}
+        raw_gw_pos = getattr(trade_gw, "_positions", None)
+        if isinstance(raw_gw_pos, dict) and raw_gw_pos:
+            for c, p in raw_gw_pos.items():
+                d = p.to_dict() if hasattr(p, "to_dict") else (dict(p) if isinstance(p, dict) else {})
+                et = getattr(p, "entry_time", None)
+                if isinstance(et, datetime) and not d.get("entry_date"):
+                    d["entry_date"] = et.strftime("%Y-%m-%d")
+                code_k = str(d.get("code") or c).zfill(6)
+                merged_pos[code_k] = d
+        elif hasattr(trade_gw, "get_positions"):
+            for p in (trade_gw.get_positions() or []):
+                if isinstance(p, dict) and p.get("code"):
+                    merged_pos[str(p["code"]).zfill(6)] = dict(p)
+
+        # 若存在交易内核实盘/模拟只读账户快照，合并 T+1 sellable_volume 与 entry_date（绝不回写原对象）
+        if kernel_srv is not None and hasattr(kernel_srv, "get_positions"):
+            try:
+                k_pos = kernel_srv.get_positions() or {}
+                items = k_pos.items() if isinstance(k_pos, dict) else [
+                    (str(x.get("code", "")).zfill(6), x) for x in k_pos if isinstance(x, dict)
+                ]
+                for kc, kv in items:
+                    c6 = str(kc or kv.get("code", "")).split(".", 1)[0].zfill(6)
+                    if not c6 or not isinstance(kv, dict):
+                        continue
+                    cur = merged_pos.get(c6)
+                    if cur is None:
+                        merged_pos[c6] = dict(kv, code=c6)
+                    else:
+                        if "sellable_volume" in kv and "sellable_volume" not in cur:
+                            cur["sellable_volume"] = kv.get("sellable_volume")
+                        if kv.get("entry_date") and not cur.get("entry_date"):
+                            cur["entry_date"] = kv.get("entry_date")
+            except Exception:
+                pass
+
+        if not merged_pos:
+            return []
+
+        if write_spool is None:
+            in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in _sys.modules)
+            write_spool = not in_pytest
+
+        alerts = inspect_positions_for_exit_alerts(
+            positions=merged_pos,
+            price_map=price_map,
+            df_rt=getattr(self, "df_all", None),
+            today_str=today_str or datetime.now().strftime("%Y-%m-%d"),
+            hhmm_int=hhmm_int,
+            ledger=ledger,
+            cooldown_sec=600.0,
+            owner="TK",
+            write_spool=bool(write_spool),
+        )
+        for al in alerts:
+            try:
+                if hasattr(self, "_safe_on_voice_alert"):
+                    self._safe_on_voice_alert(al["code"], al["name"], al["message"])
+            except Exception:
+                pass
+            try:
+                ls = getattr(self, "live_strategy", None)
+                va = getattr(ls, "voice_announcer", None) if ls is not None else None
+                if va is not None and hasattr(va, "announce"):
+                    va.announce(al["voice_text"], code=al["code"])
+            except Exception:
+                pass
+        return alerts
 
     def _safe_on_voice_alert(self, code, name, msg):
         """后台报警按股票合并；全批只投递一个 UI 消费任务。"""

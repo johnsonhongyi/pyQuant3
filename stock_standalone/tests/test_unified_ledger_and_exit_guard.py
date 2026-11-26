@@ -273,3 +273,157 @@ def test_unified_ledger_primary_stock_cards_scorecard_and_throttled_ingest(tmp_p
         "live_strategy:open_is_low",
         "live_strategy:gap_up",
     ]
+
+
+def test_inspect_positions_for_exit_alerts_t1_and_cooldown(tmp_path):
+    from ats.unified_signal_ledger import inspect_positions_for_exit_alerts
+
+    ledger = UnifiedSignalLedger(
+        db_path=tmp_path / "unified_ledger.db",
+        spool_dir=tmp_path / "spool",
+    )
+    t0 = 1795658400.0
+    today = "2026-11-26"
+
+    positions = {
+        # 1. T+0 当日买入：必须严格锁定，绝不误报
+        "000001": {
+            "code": "000001",
+            "name": "当日新仓",
+            "entry_price": 10.0,
+            "entry_date": "2026-11-26",
+            "shares": 1000,
+            "current_price": 9.40,
+        },
+        # 2. T+1 隔日仓，高开 >=3% 后跌破 VWAP：09:55 触发 P0 TAKE_PROFIT
+        "600519": {
+            "code": "600519",
+            "name": "隔日强势股",
+            "entry_price": 100.0,
+            "entry_date": "2026-11-25",
+            "shares": 500,
+            "current_price": 102.0,
+            "open_price": 103.5,
+            "vwap": 102.8,
+            "prev_close": 100.0,
+        },
+        # 3. T+1 微亏 -1.5%：09:35 在 09:30~09:44 保护窗内观望，09:55 仍未触发硬止损
+        "300001": {
+            "code": "300001",
+            "name": "正常波动股",
+            "entry_price": 20.0,
+            "entry_date": "2026-11-25",
+            "shares": 300,
+            "current_price": 19.70,
+        },
+    }
+
+    # 早盘波动保护窗 09:35 不应误报高开/普通止损
+    alerts_early = inspect_positions_for_exit_alerts(
+        positions=positions,
+        today_str=today,
+        hhmm_int=935,
+        ledger=ledger,
+        now_ts=t0,
+        write_spool=True,
+    )
+    assert alerts_early == []
+
+    # 09:55 分流窗口：仅 600519 触发 P0 退出告警，且落入 spool
+    alerts_split = inspect_positions_for_exit_alerts(
+        positions=positions,
+        today_str=today,
+        hhmm_int=955,
+        ledger=ledger,
+        cooldown_sec=600.0,
+        now_ts=t0 + 10.0,
+        write_spool=True,
+    )
+    assert len(alerts_split) == 1
+    al = alerts_split[0]
+    assert al["code"] == "600519"
+    assert al["action"] == "TAKE_PROFIT"
+    assert al["priority"] == "P0_PROTECT"
+    assert al["reason"] == "high_open_break_vwap_tp"
+    assert "仅提示不自动下单" in al["message"]
+
+    # Spool 归并后应出现在主卡顶部（P0_PROTECT）
+    ing = ledger.ingest_spools()
+    assert ing["inserted"] == 1
+    dto = ledger.query_primary_stock_cards(trade_date=today)
+    assert dto["cards"][0]["code"] == "600519"
+    assert dto["cards"][0]["priority_tier"] == "P0_PROTECT"
+
+    # 600s 冷却期内不重复刷屏，超过 600s 后允许再次提示
+    assert inspect_positions_for_exit_alerts(
+        positions=positions, today_str=today, hhmm_int=955, ledger=ledger, cooldown_sec=600.0, now_ts=t0 + 120.0
+    ) == []
+    assert len(inspect_positions_for_exit_alerts(
+        positions=positions, today_str=today, hhmm_int=955, ledger=ledger, cooldown_sec=600.0, now_ts=t0 + 700.0
+    )) == 1
+
+
+def test_tk_bg_inspect_holding_exit_alerts_only_notifies_never_orders(tmp_path):
+    from instock_MonitorTK import StockMonitorApp
+
+    class _FakePos:
+        code = "600001"
+        name = "持仓测试"
+        entry_price = 10.0
+        entry_time = datetime(2026, 11, 25, 14, 30, 0)
+        shares = 1000
+        current_price = 9.50
+        day_high = 10.0
+
+        def to_dict(self):
+            return {
+                "code": self.code,
+                "name": self.name,
+                "entry_price": self.entry_price,
+                "entry_time": self.entry_time.strftime("%H:%M:%S"),
+                "shares": self.shares,
+                "current_price": self.current_price,
+                "day_high": self.day_high,
+            }
+
+    class _FakeGW:
+        _positions = {"600001": _FakePos()}
+        sell_called = False
+
+        def sell(self, *args, **kwargs):
+            self.sell_called = True
+            raise AssertionError("巡检诊断绝不允许自动调用 sell() 下单！")
+
+    class _FakeVoice:
+        def __init__(self):
+            self.spoken = []
+
+        def announce(self, text, code=""):
+            self.spoken.append((code, text))
+
+    class _FakeLiveStrategy:
+        def __init__(self):
+            self.voice_announcer = _FakeVoice()
+
+    app = object.__new__(StockMonitorApp)
+    app.df_all = None
+    popups = []
+    app._safe_on_voice_alert = lambda c, n, m: popups.append((c, n, m))
+    app.live_strategy = _FakeLiveStrategy()
+
+    gw = _FakeGW()
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "tk_guard.db", spool_dir=tmp_path / "spool")
+    alerts = app._bg_inspect_holding_exit_alerts(
+        gw,
+        price_map={"600001": 9.50},
+        today_str="2026-11-26",
+        hhmm_int=950,
+        ledger=ledger,
+        write_spool=True,
+    )
+    assert gw.sell_called is False
+    assert len(alerts) == 1
+    assert alerts[0]["action"] == "STOP_LOSS"
+    assert len(popups) == 1 and popups[0][0] == "600001"
+    assert len(app.live_strategy.voice_announcer.spoken) == 1
+    assert app.live_strategy.voice_announcer.spoken[0][0] == "600001"
