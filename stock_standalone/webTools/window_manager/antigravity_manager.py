@@ -305,19 +305,16 @@ def _write_generic_credential_blob(target: str, username: str, blob: bytes, pers
         return False
 
 
-def _restore_app_credential_snapshot(profile: dict) -> bool:
-    if not profile or not profile.get(APP_PROFILE_CRED_BLOB_KEY):
-        return False
+def _unprotect_dpapi_blob(b64_str: str) -> bytes:
+    """使用 Windows DPAPI 解密保存的凭据密文（纯内存返回，绝不记录日志）。"""
+    if not b64_str:
+        return b""
     import base64
     try:
-        protected = base64.b64decode(profile[APP_PROFILE_CRED_BLOB_KEY])
-    except Exception as e:
-        logger.error(f"Base64 解码安全凭据快照失败: {e}")
-        return False
-
-    blob = None
-
-    # 1. 优先使用 Windows 原生 Crypt32.dll CryptUnprotectData (零外部模块依赖，打包最稳)
+        protected = base64.b64decode(b64_str)
+    except Exception:
+        return b""
+    blob = b""
     try:
         import ctypes
         from ctypes import wintypes
@@ -338,19 +335,37 @@ def _restore_app_credential_snapshot(profile: dict) -> bool:
         ):
             blob = ctypes.string_at(out_blob.pbData, out_blob.cbData)
             kernel32.LocalFree(out_blob.pbData)
-    except Exception as e:
-        logger.debug(f"Crypt32.CryptUnprotectData 解密异常: {e}")
-
-    # 2. 备用解密路径：win32crypt
+    except Exception:
+        pass
     if not blob:
         try:
             import win32crypt
-            _, blob = win32crypt.CryptUnprotectData(
-                protected, None, None, None, 0
-            )
-        except Exception as e:
-            logger.debug(f"win32crypt.CryptUnprotectData 备用解密失败: {e}")
+            _, blob = win32crypt.CryptUnprotectData(protected, None, None, None, 0)
+        except Exception:
+            pass
+    return blob or b""
 
+
+def _extract_credential_id_token_email(cred_or_profile: dict) -> str:
+    """从 DPAPI 凭据快照中读取 id_token_email（防张冠李戴污染校验）。"""
+    if not cred_or_profile or not cred_or_profile.get(APP_PROFILE_CRED_BLOB_KEY):
+        return ""
+    blob = _unprotect_dpapi_blob(cred_or_profile.get(APP_PROFILE_CRED_BLOB_KEY, ""))
+    if not blob:
+        return ""
+    try:
+        obj = json.loads(blob.decode("utf-8", errors="ignore"))
+        if isinstance(obj, dict):
+            return str(obj.get("id_token_email") or "").strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _restore_app_credential_snapshot(profile: dict) -> bool:
+    if not profile or not profile.get(APP_PROFILE_CRED_BLOB_KEY):
+        return False
+    blob = _unprotect_dpapi_blob(profile[APP_PROFILE_CRED_BLOB_KEY])
     if not blob:
         logger.error("解密 Antigravity App 安全凭据失败: DPAPI 未能解密数据")
         return False
@@ -581,24 +596,9 @@ def _verify_app_standalone_session(expected_email: str = "") -> str:
 
 
 def _probe_app_live_email(timeout: float = 0.5) -> str:
-    """从 App 自己的 LanguageServer GetUserStatus 回读真实在线邮箱（兼容 Standalone 模式）。
-
-    优先路径：Standalone 模式下直接走多因子会话校验（快速，< 100ms），
-    避免 fetch_antigravity_quotas 耗时 1-2s 拖慢切换与备份流程。
-    """
+    """从 App 自己的 LanguageServer GetUserStatus 回读真实在线邮箱（兼容 Standalone daemon 发现）。"""
     try:
-        # 快速路径：App 在线且已拉起 standalone LS，直接多因子校验，不走慢速 RPC 探针
-        if _is_antigravity_app_running() and _has_app_standalone_language_server():
-            standalone_email = _verify_app_standalone_session()
-            if standalone_email:
-                return standalone_email
-
         result = fetch_antigravity_quotas(target_email="", timeout=timeout)
-        # 若 quotas 探针返回非 running 状态，再尝试 standalone 多因子校验（作为兜底）
-        if result.get("mode") in ("not_running", "standalone_no_csrf", "standalone_snapshot"):
-            standalone_email = _verify_app_standalone_session()
-            if standalone_email:
-                return standalone_email
         discovered = result.get("all_accounts_quotas") or {}
         for email, info in discovered.items():
             pid = info.get("target_pid")
@@ -607,6 +607,11 @@ def _probe_app_live_email(timeout: float = 0.5) -> str:
         pid = result.get("target_pid")
         if result.get("success") and pid and _pid_belongs_to_app(pid):
             return str(result.get("account_email") or "").strip().lower()
+        # 仅当 RPC 未能直接返回有效 target_pid（例如 daemon 文件尚未写出）时，回退多因子会话校验
+        if result.get("mode") in ("not_running", "standalone_no_csrf", "standalone_snapshot"):
+            standalone_email = _verify_app_standalone_session()
+            if standalone_email:
+                return standalone_email
     except Exception as e:
         logger.debug(f"App 在线账户探针失败: {type(e).__name__}")
     return ""
@@ -736,37 +741,15 @@ def _launch_antigravity_app() -> bool:
 
 
 def _wait_for_app_live_email(expected_email: str, timeout: float = 10.0) -> str:
-    """等待 App 在线并返回当前登录邮箱。
-
-    Standalone 模式优化：直接走 _verify_app_standalone_session（< 100ms/次），
-    避免每次轮询都调用耗时 ~1s 的 _probe_app_live_email（内含 fetch_antigravity_quotas）。
-    仅在 App 进程不满足 standalone 检测条件时，才降级使用慢速 _probe_app_live_email。
-    """
+    """等待 App 在线并返回真实 LanguageServer 回读邮箱（优先 RPC，绝不盲信刚写入的本地文件）。"""
     expected = str(expected_email or "").strip().lower()
     deadline = time.monotonic() + max(1.0, timeout)
     last_email = ""
-    standalone_first_ok_at = None
     while time.monotonic() < deadline:
-        # Standalone 模式快速路径：直接多因子校验，不走慢速 quotas RPC
-        if _has_app_standalone_language_server():
-            last_email = _verify_app_standalone_session(expected)
-        else:
-            last_email = _probe_app_live_email(timeout=0.45)
-
+        last_email = _probe_app_live_email(timeout=0.45)
         if last_email and (not expected or last_email == expected):
-            if _has_app_standalone_language_server():
-                # Standalone 模式额外确认稳定存活 1.2s，防止 App 刚起来瞬间崩溃
-                if standalone_first_ok_at is None:
-                    standalone_first_ok_at = time.monotonic()
-                elif time.monotonic() - standalone_first_ok_at >= 1.2:
-                    return last_email
-            else:
-                return last_email
-        else:
-            standalone_first_ok_at = None
-        time.sleep(0.3)
-    if last_email and (not expected or last_email == expected) and standalone_first_ok_at is not None:
-        return last_email
+            return last_email
+        time.sleep(0.35)
     return last_email
 
 
@@ -1241,6 +1224,13 @@ def backup_current_app_account(accounts_dir: str = ACCOUNTS_DIR) -> tuple:
             f"{APP_CREDENTIAL_TARGET}，因此不能建立可恢复的 App Profile。"
         ), None
 
+    cred_email = _extract_credential_id_token_email(credential_snapshot)
+    if cred_email and cred_email != email:
+        return False, (
+            f"系统凭据 {APP_CREDENTIAL_TARGET} 属于 {mask_email(cred_email)}，"
+            f"与当前识别账户 {mask_email(email)} 不一致，已拒绝交叉备份污染。"
+        ), None
+
     try:
         # 只在真实在线邮箱已确认后修正 app_storage，避免历史假切换污染。
         if app_login_email != email:
@@ -1585,7 +1575,8 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
         if not _has_app_credential_snapshot(profile):
             # 尝试快速建档：直接捕获当前凭据并保存 profile（不重启 App）
             cred_snap = _capture_app_credential_snapshot()
-            if cred_snap:
+            cred_email = _extract_credential_id_token_email(cred_snap) if cred_snap else ""
+            if cred_snap and (not cred_email or cred_email == email):
                 db_data = read_db_data(OLD_DB_PATH) if os.path.exists(OLD_DB_PATH) else {}
                 _save_app_profile(
                     email, db_data, accounts_dir,
@@ -1604,6 +1595,14 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
             f"{mask_email(email)} 尚未建立可恢复的 Antigravity App 安全凭据。"
             "该账号需要先在 Antigravity App 中真实登录一次，然后点击“备份客户端当前”。"
             "仅有 IDE/历史 JSON 不能完成 App 切换。"
+        )
+
+    prof_cred_email = _extract_credential_id_token_email(profile)
+    if prof_cred_email and prof_cred_email != email:
+        return False, (
+            f"{mask_email(email)} 的安全凭据快照已被混淆（实际属于 {mask_email(prof_cred_email)}），"
+            "已拦截本次切换！请先在 Antigravity 客户端登录一次 "
+            f"{mask_email(email)}，再点击“备份客户端当前”重新建立该账户凭据。"
         )
 
     merged = dict(matched.get("data") or {})
@@ -2397,7 +2396,37 @@ def _collect_standalone_quotas(wanted_email: str, curr_email: str) -> dict:
     return discovered
 
 
-def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> dict:
+def _load_daemon_ls_discovery() -> dict:
+    """读取 ~/.gemini/antigravity/daemon/*.json，按 pid 映射 {csrf, ports}（兼容 Standalone 模式）。"""
+    daemon_dir = os.path.expandvars(r"%USERPROFILE%\.gemini\antigravity\daemon")
+    mapping = {}
+    if not os.path.isdir(daemon_dir):
+        return mapping
+    for fpath in glob.glob(os.path.join(daemon_dir, "*.json")):
+        try:
+            with open(fpath, "r", encoding="utf-8") as fp:
+                info = json.load(fp)
+            if not isinstance(info, dict):
+                continue
+            pid = int(info.get("pid") or 0)
+            csrf = str(info.get("csrfToken") or "").strip()
+            if pid <= 0 or not csrf:
+                continue
+            ports = []
+            for pk in ("httpsPort", "httpPort"):
+                pv = info.get(pk)
+                if pv:
+                    try:
+                        ports.append(int(pv))
+                    except Exception:
+                        pass
+            mapping[pid] = {"csrf": csrf, "ports": ports}
+        except Exception:
+            continue
+    return mapping
+
+
+def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8, target_role: str = None) -> dict:
     """
     【极速探针】：通过本地 Connect-RPC 探测运行中的 LanguageServer，
     秒级拉取指定（或当前活跃）账户的全部 AI 模型真实配额与精确重置时间。
@@ -2418,7 +2447,9 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
 
     # 1. 搜寻系统中所有运行中的 language_server 进程及其 csrf_token，按创建时间倒序排查
     # 注意：只传 ['pid', 'name']，命中 language_server 后再按需读 cmdline/create_time，防止 Windows 内核态卡死！
+    daemon_map = _load_daemon_ls_discovery()
     pids_tokens = []
+    daemon_ports_by_pid = {}
     standalone_app_ls_found = False
     try:
         import psutil
@@ -2434,6 +2465,11 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
                             csrf = cmd[i + 1]
                         elif c.startswith('--csrf_token='):
                             csrf = c.split('=', 1)[1]
+                    if not csrf and int(pid) in daemon_map:
+                        d_entry = daemon_map[int(pid)]
+                        csrf = d_entry.get("csrf")
+                        if d_entry.get("ports"):
+                            daemon_ports_by_pid[str(pid)] = list(d_entry["ports"])
                     if csrf:
                         if 'create_time' in p.info:
                             ctime = p.info['create_time']
@@ -2501,26 +2537,28 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
             "all_accounts_quotas": {}
         }
 
-    # 2. 获取监听端口 (通过 netstat 查找 LISTENING)
-    pid_ports = {}
-    try:
-        out = subprocess.check_output(
-            ['netstat', '-ano'], shell=False, text=True, errors='ignore', timeout=3,
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        for line in out.splitlines():
-            if 'LISTENING' in line:
-                parts = line.strip().split()
-                if len(parts) >= 5:
-                    addr = parts[1]
-                    p_id = parts[-1]
-                    if ':' in addr:
-                        try:
-                            port = int(addr.split(':')[-1])
-                            pid_ports.setdefault(p_id, []).append(port)
-                        except ValueError:
-                            pass
-    except Exception as e:
-        logger.debug(f"netstat 端口获取异常: {e}")
+    # 2. 获取监听端口 (优先使用 daemon 发现文件端口，缺失时再通过 netstat 查找 LISTENING)
+    pid_ports = dict(daemon_ports_by_pid)
+    missing_pids = [str(pid) for pid, _, _ in pids_tokens if str(pid) not in pid_ports]
+    if missing_pids:
+        try:
+            out = subprocess.check_output(
+                ['netstat', '-ano'], shell=False, text=True, errors='ignore', timeout=3,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            for line in out.splitlines():
+                if 'LISTENING' in line:
+                    parts = line.strip().split()
+                    if len(parts) >= 5:
+                        addr = parts[1]
+                        p_id = parts[-1]
+                        if ':' in addr:
+                            try:
+                                port = int(addr.split(':')[-1])
+                                pid_ports.setdefault(p_id, []).append(port)
+                            except ValueError:
+                                pass
+        except Exception as e:
+            logger.debug(f"netstat 端口获取异常: {e}")
 
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
@@ -2678,14 +2716,20 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
                             save_cached_quota(server_email, groups, quota_summary=quota_summary)
 
                         # 如果当前账户已发现，优先保留配置更详细或更新的
-                        if server_email not in discovered_accounts:
+                        is_app_proc = bool(_pid_belongs_to_app(pid))
+                        if server_email not in discovered_accounts or (
+                            target_role == "app" and is_app_proc and not discovered_accounts[server_email].get("is_app")
+                        ) or (
+                            target_role == "ide" and not is_app_proc and discovered_accounts[server_email].get("is_app")
+                        ):
                             discovered_accounts[server_email] = {
                                 "groups": groups,
                                 "quota_summary": quota_summary,
                                 "models": parsed_models,
                                 "target_pid": pid,
                                 "target_port": port,
-                                "server_email": server_email
+                                "server_email": server_email,
+                                "is_app": is_app_proc,
                             }
                         break
                 except Exception:
@@ -2694,15 +2738,29 @@ def fetch_antigravity_quotas(target_email: str = None, timeout: float = 0.8) -> 
     latency_ms = int((time.time() - t0) * 1000)
 
     # 5. 精准匹配主结果。显式请求某个邮箱时必须严格命中；
-    # 禁止退回旧账号/第一个 LanguageServer，否则切换后刷新会重新识别成旧账户。
+    # 若仅指定 target_role（app/ide），优先匹配归属该端进程的实时在线账户，防止被另一端抢占。
     target_match = None
-    if wanted_email and wanted_email in discovered_accounts:
+    role_norm = str(target_role or "").strip().lower()
+    if explicit_target and wanted_email and wanted_email in discovered_accounts:
         target_match = discovered_accounts[wanted_email]
-    elif not explicit_target and curr_email and curr_email in discovered_accounts:
-        target_match = discovered_accounts[curr_email]
-    elif not explicit_target and discovered_accounts:
-        first_key = list(discovered_accounts.keys())[0]
-        target_match = discovered_accounts[first_key]
+    elif not explicit_target and role_norm == "app":
+        for info in discovered_accounts.values():
+            if info.get("is_app"):
+                target_match = info
+                break
+    elif not explicit_target and role_norm == "ide":
+        for info in discovered_accounts.values():
+            if not info.get("is_app"):
+                target_match = info
+                break
+    if not target_match and not explicit_target:
+        if wanted_email and wanted_email in discovered_accounts:
+            target_match = discovered_accounts[wanted_email]
+        elif curr_email and curr_email in discovered_accounts:
+            target_match = discovered_accounts[curr_email]
+        elif discovered_accounts:
+            first_key = list(discovered_accounts.keys())[0]
+            target_match = discovered_accounts[first_key]
 
     if not target_match:
         return {

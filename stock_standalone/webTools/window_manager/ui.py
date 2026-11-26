@@ -2875,7 +2875,8 @@ class QuotaFetchWorker(QtCore.QThread):
         try:
             from . import antigravity_manager
             res = antigravity_manager.fetch_antigravity_quotas(
-                target_email=self.target_email
+                target_email=self.target_email,
+                target_role=self.target_role,
             )
             res["_request_id"] = self.request_id
             res["_target_role"] = self.target_role
@@ -3865,24 +3866,24 @@ class AntigravityAccountManagerDialog(QDialog):
         if role not in ("app", "ide"):
             role = "app" if self.tab_widget.currentIndex() == 0 else "ide"
 
-        # 只从指定端点寻找活跃账号，避免 App/IDE 两套卡片互相抢目标。
-        if not target_email:
+        # 仅在严格校验模式（如刚执行完切换）且未传 target_email 时，才从当前活跃卡片锁定目标；
+        # 常规刷新/重开探测一律传空 target_email，让后台探针按 target_role 自动发现最新真实账户！
+        if strict_target and not target_email:
             for card in self.account_cards.values():
                 if card.get("target_role") == role and card.get("is_active"):
                     target_email = card.get("email")
                     break
-
-        if not target_email:
-            app_email, ide_email = antigravity_manager.get_dual_target_active_accounts(probe_live=False)
-            target_email = app_email if role == "app" else ide_email
+            if not target_email:
+                app_email, ide_email = antigravity_manager.get_dual_target_active_accounts(probe_live=False)
+                target_email = app_email if role == "app" else ide_email
 
         target_email = (target_email or "").strip().lower()
 
         self.btn_refresh_quotas.setEnabled(False)
         self.btn_refresh_quotas.setText("⏳ 探测中...")
-        target_desc = antigravity_manager.mask_email(target_email) if target_email else role
+        target_desc = antigravity_manager.mask_email(target_email) if target_email else f"{role.upper()} 实时在线账户"
         self.lbl_probe_info.setText(
-            f"⚡ 正在探测 {role.upper()} 当前账户: {target_desc} ..."
+            f"⚡ 正在探测 {target_desc} ..."
         )
 
         worker = QuotaFetchWorker(
@@ -6193,8 +6194,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                     dlg.raise_()
                     dlg.activateWindow()
                     if was_hidden:
-                        # 先显示已有窗口，避免把卡片重建放在 show() 前阻塞用户。
-                        # 在线身份与配额由后台探针异步校正；需要时再原地 reload。
+                        # 先刷新运行态徽章，再异步探测真实在线身份并按需原地重载卡片
+                        dlg._refresh_runtime_badges()
                         QtCore.QTimer.singleShot(0, dlg.refresh_quotas_async)
                     hwnd = int(dlg.winId()) if hasattr(dlg, 'winId') else 0
                     if hwnd:
