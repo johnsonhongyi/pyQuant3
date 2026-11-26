@@ -7,6 +7,12 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 00:08 【修复ATS梯度面板link_stock崩溃并全量适配TK/ATS双端右键与联动功能】(`stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`, `stock_standalone/tests/test_signal_dashboard_query.py`)
+- [x] **【全面审核并根除双端右键/联动断点】**：
+  - 修复 `FusionLadderDialog._on_table_context_menu` 中 `_view_detail` 调用不存在的 `self.link_stock()` 导致的 `AttributeError`（全表右键查看个股详情均受此老 Bug 影响），补全兼容入口 `FusionLadderDialog.link_stock()` 并修复空白区右键刷新识别统一台账及多选 DNA 审计；
+  - 修复 `SignalDashboardPanel` 切到统一主卡 Tab 时顶部 **`🧬 DNA 审计`** 按钮因 `currentWidget()` 非 `QTableWidget` 而静默无响应的问题、底部状态栏行数显示、以及搜索框直接 0ms 过滤统一主卡；
+  - 全部关联回归通过：`test_unified_ledger_tab_qt.py`（**6 passed**）、`test_signal_dashboard_query.py` + `test_fusion_ladder_no_tk_dependency.py`（**22 passed**）。
+
 ## 2026-11-27 00:01 【补齐统一主卡/红黑榜双端上下键联动与完整右键菜单】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
 - [x] **【全链路键盘上下键联动】**：
   - 上表 `tbl_cards` 支持 `↑/↓/PgUp/PgDn/Home/End` 实时联动切股（`code_clicked`），`Enter` 双击动作（TK 查看历史信号明细 / ATS 打开 SBC 分时走势图）；

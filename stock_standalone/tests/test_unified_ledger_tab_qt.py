@@ -266,3 +266,103 @@ def test_unified_ledger_tab_key_nav_and_context_menu(tmp_path, monkeypatch):
     assert any("筛选查看" in t for t in menu_actions)
     assert any("复制信号路径" in t for t in menu_actions)
     w.close()
+
+
+def test_fusion_ladder_link_stock_and_context_menu_audit(monkeypatch):
+    from ats.ui.fusion_ladder_dialog import FusionLadderDialog
+    from PyQt6.QtWidgets import QMenu, QTableWidget, QTableWidgetItem, QWidget
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    # 轻量验证 link_stock 兼容方法与 _on_table_context_menu 的 "查看个股详情" 动作绝不触发 AttributeError
+    dlg = FusionLadderDialog.__new__(FusionLadderDialog)
+    QWidget.__init__(dlg)
+    linked = []
+    clicked_detail = []
+
+    class _FakeMain:
+        def link_stock(self, code, name, force=False):
+            linked.append((code, name, force))
+
+        def on_stock_clicked(self, code, name, info):
+            clicked_detail.append((code, name, info))
+
+    dlg._get_main_app = lambda: _FakeMain()
+    dlg._set_status = lambda *_a, **_kw: None
+    dlg.fav_manager = None
+    dlg._on_click_limit_up = lambda: None
+    dlg._on_click_hot_sector = lambda: None
+    dlg._on_click_miner = lambda: None
+    dlg.open_sbc_chart = lambda *_a, **_kw: None
+
+    # 1. link_stock 入口存在且正确转发
+    dlg.link_stock("600001", "龙头甲")
+    assert linked == [("600001", "龙头甲", True)]
+
+    # 2. 触发右键菜单里的 "查看 ... 个股详情" 动作，验证无 AttributeError
+    tbl = QTableWidget(1, 2)
+    tbl.setHorizontalHeaderLabels(["代码", "名称"])
+    tbl.setItem(0, 0, QTableWidgetItem("002418"))
+    tbl.setItem(0, 1, QTableWidgetItem("康盛股份"))
+
+    captured_actions = []
+
+    def _fake_exec(self_menu, *_args):
+        captured_actions.extend(self_menu.actions())
+
+    monkeypatch.setattr(QMenu, "exec", _fake_exec)
+    rect = tbl.visualItemRect(tbl.item(0, 0))
+    dlg._on_table_context_menu(tbl, rect.center())
+    detail_act = next(a for a in captured_actions if "个股详情" in a.text())
+    detail_act.trigger()
+    assert ("002418", "康盛股份", True) in linked
+    assert ("002418", "康盛股份", {}) in clicked_detail
+
+
+def test_signal_dashboard_panel_unified_tab_dna_and_search(tmp_path):
+    from signal_dashboard_panel import SignalDashboardPanel
+    from PyQt6.QtWidgets import QLineEdit, QLabel, QTabWidget, QWidget
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    panel = SignalDashboardPanel.__new__(SignalDashboardPanel)
+    QWidget.__init__(panel)
+    ul_tab = UnifiedLedgerTabWidget(
+        db_path=tmp_path / "unified_ledger.db",
+        auto_refresh_ms=0,
+        persist_prefix="sd_test",
+        layout_config_path=tmp_path / "sd_layout.json",
+    )
+    ul_tab.render_payload({
+        "cards_dto": {
+            "trade_date": "2026-11-26",
+            "cards": [
+                {"code": "600519", "name": "贵州茅台", "priority_tier": "P1_ACTION", "primary_signal": "open_is_low", "event_count": 1, "price": 1500.0, "time_str": "09:31:00", "confluence_badges": ["open_is_low"], "summary": "强结构"},
+            ],
+        },
+        "scorecard": [],
+    })
+    tabs = QTabWidget()
+    tabs.addTab(ul_tab, "🎯 统一主卡/红黑榜")
+    panel.tabs = tabs
+    panel.unified_ledger_tab = ul_tab
+    panel.search_input = QLineEdit("600519")
+    panel.status_label = QLabel()
+
+    # 1. _refresh_signal_query 直接在统一主卡上极速过滤
+    panel._refresh_signal_query()
+    assert "1 只" in panel.status_label.text()
+
+    # 2. _run_dna_audit_selected 识别 UnifiedLedgerTabWidget 并透传给 parent_app._run_dna_audit_batch
+    audited = []
+
+    class _FakeParentApp:
+        def _run_dna_audit_batch(self, code_to_name):
+            audited.append(dict(code_to_name))
+
+    panel.parent_app = _FakeParentApp()
+    panel._run_dna_audit_selected()
+    assert audited == [{"600519": "贵州茅台"}]
+    ul_tab.close()

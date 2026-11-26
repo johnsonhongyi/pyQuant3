@@ -2814,8 +2814,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     main_app.link_stock(code, name)
             except Exception as e:
                 logger.debug(f"[FusionLadderDialog] 联动异常: {e}")
-            except Exception as e:
-                logger.debug(f"[FusionLadderDialog] 联动异常: {e}")
+
+    def link_stock(self, code: str, name: str = "", force: bool = True) -> None:
+        """兼容公开联动入口：转调 _link_main_stock。"""
+        self._link_main_stock(code, name, force=force)
 
     def open_sbc_chart(self, code: str, name: str = "") -> None:
         """双击秒开通达信同款 SBC 分时走势图独立窗口"""
@@ -2886,8 +2888,14 @@ class FusionLadderDialog(QWidget, WindowMixin):
             act_miner.triggered.connect(self._on_click_miner)
 
             menu.addSeparator()
-            act_refresh = menu.addAction("🔄 手动刷新实时梯度数据")
-            act_refresh.triggered.connect(self.refresh_live)
+            is_ul_tbl = bool(
+                getattr(self, "unified_ledger_tab", None) is not None
+                and tbl is getattr(self.unified_ledger_tab, "tbl_cards", None)
+            )
+            act_refresh = menu.addAction("🔄 刷新统一主卡与红黑榜" if is_ul_tbl else "🔄 手动刷新实时梯度数据")
+            act_refresh.triggered.connect(
+                (lambda: self.unified_ledger_tab.refresh_async(ingest=True)) if is_ul_tbl else self.refresh_live
+            )
 
             menu.exec(tbl.viewport().mapToGlobal(pos))
             return
@@ -2929,13 +2937,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
         act_detail = menu.addAction(f"🔍 查看 {name}({code}) 个股详情")
 
         def _view_detail():
-            self.link_stock(code, name)
+            self._link_main_stock(code, name, force=True)
             mw = self._get_main_app()
             if mw and hasattr(mw, "on_stock_clicked"):
                 try:
                     mw.on_stock_clicked(code, name, {})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug(f"[FusionLadderDialog] 查看详情联动失败 {code}: {exc}")
 
         act_detail.triggered.connect(_view_detail)
 
@@ -2958,7 +2966,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
         def _on_dna_audit():
             try:
                 from ats.ui.multi_period_dialog import run_dna_audit_batch_qt
-                run_dna_audit_batch_qt({code: name}, parent=self.window())
+                codes_map = {}
+                sel_rows = sorted({i.row() for i in tbl.selectedItems()})
+                for r in (sel_rows[:50] if len(sel_rows) > 1 else [row]):
+                    c_r, n_r = self._get_row_code_name(tbl, r)
+                    if c_r:
+                        codes_map[c_r] = n_r
+                run_dna_audit_batch_qt(codes_map or {code: name}, parent=self.window())
             except Exception as e:
                 logger.error(f"[FusionLadderDialog] 调出 DNA 审计报告异常: {e}")
 

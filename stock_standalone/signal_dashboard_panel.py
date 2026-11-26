@@ -4891,7 +4891,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                     tab_stat_info = f"🐉 真龙:{d_counts.get('dragon', 0)} 候选:{d_counts.get('candidate', 0)} 预警:{d_counts.get('warning', 0)}"
             else:
                 table = self.tabs.currentWidget()
-                if isinstance(table, QTableWidget):
+                if table is not None and table is getattr(self, "unified_ledger_tab", None):
+                    tab_stat_info = f"📊 {current_tab_name.strip()}: {table.tbl_cards.rowCount()}只"
+                elif isinstance(table, QTableWidget):
                     tab_stat_info = f"📊 {current_tab_name.strip()}: {table.rowCount()}条"
 
             # 2. 组装展示文本 (固定模式，不再跳变)
@@ -5322,9 +5324,13 @@ class SignalDashboardPanel(QWidget, WindowMixin):
     def _run_dna_audit_selected(self, source_table=None):
         """🚀 [DNA-BATCH] 极限审计：当前 Tab 选区 / Top20"""
         table = source_table if source_table else self.tabs.currentWidget()
+        if table is not None and table is getattr(self, "unified_ledger_tab", None):
+            table = table.tbl_cards
         if not isinstance(table, QTableWidget): 
             # 兜底：如果是按钮触发且当前Tab没有Table（绝大多数Tab都有），则尝试获取当前
             table = self.tabs.currentWidget()
+            if table is not None and table is getattr(self, "unified_ledger_tab", None):
+                table = table.tbl_cards
         
         if not isinstance(table, QTableWidget): return
         
@@ -5548,6 +5554,12 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         return not text or text in blob.lower()
 
     def _refresh_signal_query(self, *_):
+        if hasattr(self, 'tabs') and self.tabs.currentWidget() is getattr(self, 'unified_ledger_tab', None):
+            kw = self.search_input.text() if hasattr(self, 'search_input') else ""
+            matched = self.unified_ledger_tab.apply_text_filter(kw)
+            if hasattr(self, 'status_label'):
+                self.status_label.setText(f"🎯 统一主卡筛选命中: {matched} 只")
+            return
         if not hasattr(self, 'tables'):
             return
         self._refresh_all_tables()

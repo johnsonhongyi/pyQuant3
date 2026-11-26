@@ -64,8 +64,10 @@ def test_full_dashboard_tabs_remain_available_after_deferred_tab_styling(qapp, m
         monkeypatch.setattr(SignalDashboardPanel, name, lambda *a, **k: None)
     panel = SignalDashboardPanel()
     try:
-        assert panel.tabs.count() == 14
-        assert [panel.tabs.tabText(i) for i in range(panel.tabs.count())] == list(panel.tables)
+        assert panel.tabs.count() == 15
+        assert [panel.tabs.tabText(i) for i in range(14)] == list(panel.tables)
+        assert panel.tabs.tabText(14) == "🎯 统一主卡/红黑榜"
+        assert panel.tabs.widget(14) is panel.unified_ledger_tab
         assert 'QTabBar::tab:selected' in panel.tabs.styleSheet()
         panel.show()
         qapp.processEvents()
