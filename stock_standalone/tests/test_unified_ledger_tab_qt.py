@@ -365,4 +365,29 @@ def test_signal_dashboard_panel_unified_tab_dna_and_search(tmp_path):
     panel.parent_app = _FakeParentApp()
     panel._run_dna_audit_selected()
     assert audited == [{"600519": "贵州茅台"}]
+
+    # 3. 手动点击同步刷新按钮 -> 立即禁用与提示 "同步刷新中"，渲染完成后恢复按钮并显示带时间戳 ✅ 已同步
+    called_force = []
+
+    def _spy_refresh(ingest=False, force=False):
+        called_force.append((ingest, force))
+
+    ul_tab.refresh_async = _spy_refresh
+    ul_tab._on_manual_refresh_clicked()
+    assert called_force == [(True, True)]
+    assert ul_tab.btn_refresh.isEnabled() is False
+    assert "同步刷新中" in ul_tab.btn_refresh.text()
+    assert "正在强制归并" in ul_tab.lbl_status.text()
+
+    ul_tab.render_payload({
+        "cards_dto": {"trade_date": "2026-11-26", "total_events": 2, "total_stocks": 1, "cards": []},
+        "scorecard": [],
+        "ingest_stats": {"inserted": 1},
+        "sync_stats": {"inserted": 2},
+        "manual": True,
+        "elapsed_ms": 18,
+    })
+    assert ul_tab.btn_refresh.isEnabled() is True
+    assert ul_tab.btn_refresh.text() == "🔄 同步并刷新"
+    assert "已同步(+3, 18ms)" in ul_tab.lbl_status.text()
     ul_tab.close()

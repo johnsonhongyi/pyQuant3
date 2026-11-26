@@ -17,6 +17,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -243,6 +244,7 @@ class UnifiedLedgerTabWidget(QWidget):
         self._loading = False
         self._pending_refresh = False
         self._pending_ingest = False
+        self._pending_force = False
         self._selected_route: str = ""
         self._updating_dates = False
         self._is_closing = False
@@ -330,12 +332,14 @@ class UnifiedLedgerTabWidget(QWidget):
         self.cmb_filter.currentIndexChanged.connect(lambda _i: self.refresh_async(ingest=False))
         bar.addWidget(self.cmb_filter)
 
-        self.btn_refresh = QPushButton("🔄 归并Spool并刷新")
+        self.btn_refresh = QPushButton("🔄 同步并刷新")
+        self.btn_refresh.setToolTip("立即强制归并实时 Spool 异动、同步近14日信号主卡并刷新红黑榜")
         self.btn_refresh.setStyleSheet(
             "QPushButton { background: #233044; color: #fff; border: 1px solid #3c5478; padding: 3px 10px; border-radius: 3px; }"
             "QPushButton:hover { background: #2d405c; }"
+            "QPushButton:disabled { background: #1c2533; color: #78909c; border-color: #2b3b4e; }"
         )
-        self.btn_refresh.clicked.connect(lambda: self.refresh_async(ingest=True))
+        self.btn_refresh.clicked.connect(self._on_manual_refresh_clicked)
         bar.addWidget(self.btn_refresh)
 
         self.btn_clear_route = QPushButton("✖ 清除路径过滤")
@@ -722,7 +726,19 @@ class UnifiedLedgerTabWidget(QWidget):
             self._timer.stop()
         super().closeEvent(event)
 
-    def refresh_async(self, ingest: bool = False) -> None:
+    def _on_manual_refresh_clicked(self) -> None:
+        """用户手动点击同步按钮：立即展示加载反馈，强制绕过 15s 节流执行真实同步并报告结果。"""
+        self.btn_refresh.setEnabled(False)
+        self.btn_refresh.setText("⏳ 同步刷新中...")
+        self.lbl_status.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: bold;")
+        self.lbl_status.setText("⏳ 正在强制归并 Spool 并同步最新信号主卡与红黑榜...")
+        self.refresh_async(ingest=True, force=True)
+
+    def _restore_refresh_button_ui(self) -> None:
+        self.btn_refresh.setEnabled(True)
+        self.btn_refresh.setText("🔄 同步并刷新")
+
+    def refresh_async(self, ingest: bool = False, force: bool = False) -> None:
         """在后台线程同步近期信号、加载主卡与红黑榜 DTO，绝不阻塞 UI 主线程。"""
         tier_filter = str(self.cmb_filter.currentData() or "")
         trade_date = str(self.cmb_date.currentData() or "")
@@ -731,18 +747,21 @@ class UnifiedLedgerTabWidget(QWidget):
             if self._loading:
                 self._pending_refresh = True
                 self._pending_ingest = self._pending_ingest or bool(ingest)
+                self._pending_force = self._pending_force or bool(force)
                 return
             self._loading = True
             self._pending_refresh = False
             self._pending_ingest = False
+            self._pending_force = False
 
         def _worker() -> None:
             payload: Dict[str, Any] = {}
             try:
+                t0 = time.perf_counter()
                 ledger = self._get_ledger()
-                ingest_stats = ledger.ingest_spools_throttled() if ingest else {"skipped": 1}
-                if ingest:
-                    ledger.ensure_recent_events_synced()
+                min_iv = 0.0 if force else 15.0
+                ingest_stats = ledger.ingest_spools_throttled(min_interval_sec=min_iv) if ingest else {"skipped": 1}
+                sync_stats = ledger.ensure_recent_events_synced(min_interval_sec=min_iv) if ingest else {"skipped": 1}
                 avail_dates = ledger.query_available_dates(limit=14)
                 cards_dto = ledger.query_primary_stock_cards(
                     trade_date=trade_date or None,
@@ -755,28 +774,34 @@ class UnifiedLedgerTabWidget(QWidget):
                     "cards_dto": cards_dto,
                     "scorecard": scorecard,
                     "ingest_stats": ingest_stats,
+                    "sync_stats": sync_stats,
                     "avail_dates": avail_dates,
+                    "manual": bool(force),
+                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
                 }
             except Exception as exc:
-                payload = {"error": str(exc)}
+                payload = {"error": str(exc), "manual": bool(force)}
             finally:
                 with self._load_lock:
                     self._loading = False
                     again = self._pending_refresh
                     again_ingest = self._pending_ingest
+                    again_force = self._pending_force
                     self._pending_refresh = False
                     self._pending_ingest = False
+                    self._pending_force = False
                 if not self._is_closing:
                     try:
                         self._data_ready.emit(payload)
                     except RuntimeError:
                         pass
                     if again and not self._is_closing:
-                        self.refresh_async(ingest=again_ingest)
+                        self.refresh_async(ingest=again_ingest, force=again_force)
 
         threading.Thread(target=_worker, daemon=True, name="UnifiedLedgerTabLoader").start()
 
     def _apply_payload(self, payload: Any) -> None:
+        self._restore_refresh_button_ui()
         if isinstance(payload, dict):
             self.render_payload(payload)
 
@@ -803,7 +828,9 @@ class UnifiedLedgerTabWidget(QWidget):
 
     def render_payload(self, payload: Dict[str, Any]) -> None:
         """将已查询的 DTO 批量落表（不改动列宽，确保用户手动调节的列宽持久保留）。"""
+        self._restore_refresh_button_ui()
         if payload.get("error"):
+            self.lbl_status.setStyleSheet("color: #FF5252; font-size: 11px; font-weight: bold;")
             self.lbl_status.setText(f"加载失败: {payload['error']}")
             return
 
@@ -901,9 +928,25 @@ class UnifiedLedgerTabWidget(QWidget):
         day = cards_dto.get("trade_date") or "--"
         n_ev = cards_dto.get("total_events") or 0
         n_stk = cards_dto.get("total_stocks") or 0
-        ins = ingest_stats.get("inserted")
-        sp_txt = f" | Spool+{ins}" if ins is not None else ""
+        ins = int(ingest_stats.get("inserted") or 0)
+        sync_ins = int((payload.get("sync_stats") or {}).get("inserted") or 0)
+        added_total = ins + sync_ins
         rfilter = cards_dto.get("route_filter") or ""
         scope = cards_dto.get("scope") or "day"
         rf_txt = f" | 路径:{rfilter}({scope})" if rfilter else ""
-        self.lbl_status.setText(f"日期:{day} | 主卡:{n_stk}股(事件:{n_ev}) | 红黑榜:{len(scorecard)}条{rf_txt}{sp_txt}")
+
+        if payload.get("manual"):
+            now_hms = time.strftime("%H:%M:%S")
+            ms = int(payload.get("elapsed_ms") or 0)
+            self.lbl_status.setStyleSheet("color: #00E676; font-size: 11px; font-weight: bold;")
+            self.lbl_status.setText(
+                f"✅ {now_hms} 已同步(+{added_total}, {ms}ms) | 日期:{day} | 主卡:{n_stk}股(事件:{n_ev}) | 红黑榜:{len(scorecard)}条{rf_txt}"
+            )
+            QTimer.singleShot(
+                2200,
+                lambda: (not self._is_closing) and self.lbl_status.setStyleSheet("color: #aaa; font-size: 11px;"),
+            )
+        else:
+            sp_txt = f" | Spool+{ins}" if "inserted" in ingest_stats else ""
+            self.lbl_status.setStyleSheet("color: #aaa; font-size: 11px;")
+            self.lbl_status.setText(f"日期:{day} | 主卡:{n_stk}股(事件:{n_ev}) | 红黑榜:{len(scorecard)}条{rf_txt}{sp_txt}")

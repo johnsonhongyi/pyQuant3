@@ -7,6 +7,11 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 00:12 【强化「🔄 同步并刷新」按钮点击即时感知与强制绕过节流】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
+- [x] **【点击即刻可见响应与强制同步】**：
+  - 按钮更名为 `🔄 同步并刷新`，点击瞬间立即禁用防连击并切为 `⏳ 同步刷新中...`，状态栏亮青提示 `⏳ 正在强制归并 Spool...`；
+  - `refresh_async(..., force=True)` 传入 `min_interval_sec=0.0` 彻底绕过 15s 节流，完成后状态栏绿色高亮显示精确时间戳、新增条数与耗时（如 `✅ 00:13:05 已同步(+3, 18ms)`）并在 2.2s 后柔顺恢复常规色；`test_unified_ledger_tab_qt.py` **6 passed**。
+
 ## 2026-11-27 00:08 【修复ATS梯度面板link_stock崩溃并全量适配TK/ATS双端右键与联动功能】(`stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/signal_dashboard_panel.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`, `stock_standalone/tests/test_signal_dashboard_query.py`)
 - [x] **【全面审核并根除双端右键/联动断点】**：
   - 修复 `FusionLadderDialog._on_table_context_menu` 中 `_view_detail` 调用不存在的 `self.link_stock()` 导致的 `AttributeError`（全表右键查看个股详情均受此老 Bug 影响），补全兼容入口 `FusionLadderDialog.link_stock()` 并修复空白区右键刷新识别统一台账及多选 DNA 审计；
