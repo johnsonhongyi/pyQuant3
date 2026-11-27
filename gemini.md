@@ -7,6 +7,19 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 20:10 【实施方案V3定稿 + 全局潮汐底座修复 + 20cm/10cm硬止损与热榜席位P2降噪】(`stock_standalone/docs/tasks/2026-11-27_2005_梯度擒龙与全局潮汐全面升级实施方案V3.md`, `stock_standalone/ats/fusion/market_tide.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/fusion/hot_pool.py`, `stock_standalone/tests/test_market_tide_foundation.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`)
+- [x] **【清理暂存并定稿《梯度擒龙与全局潮汐全面升级实施方案 V3》】**：
+  - 取消暂存脏文件 `count.ini`；在 `1938` 规范顶部挂载 V3 修订说明，统一收口 5 处系统级策略冲突、7 处草稿工程漏洞、全周期多日 VWAP + 多日分时记忆底座，并明确 `HotPool`（梯度热榜）与 `route_scorecard`（红黑榜）均为资源库与结构记忆素材，盘中仅放行清晰的三类高价值信号（`P0_PROTECT` / `P1_ACTION` / 轻提示 `HOLD_DIVERGENCE`）。
+- [x] **【包 A 数据底座修复：`ats/fusion/market_tide.py` & `market_tide_dialog.py`】**：
+  - 新增 `BROAD_CONCEPTS` 宽基过滤、行业（`[行业]...`）与概念（`concept`）独立分榜标记、`read_prev_anchors()`（提取昨收/昨高/昨低）；
+  - `TideDay` 导入真实 `volume` 与量纲自校准的 `amount`（非法置 `NaN`），增加全市场覆盖最低门槛并在覆盖率不足或午间窗显式清空旧 `heat/breadth/strength` 杜绝僵尸值；
+  - 修复 `TideSource` 快速切日空屏（`force_snapshot` + 切日强制取帧）、宿主原地修改 `current_df` 失灵、以及文件缓存重载清除旧值问题，并在 `MarketTideDialog.refresh()` 对 `current_df` 做必要列只读浅拷贝。
+- [x] **【20cm/10cm 差异化硬止损 + 持仓三态诊断 + 反未来价 + 热榜席位降回 `P2_WATCH`】**：
+  - `unified_signal_ledger.py` 将 `FIRST_OBSERVED_BOTTOM/TREND`、`PROMOTED_TO_TREND/CORE_LEADER`、`REARMED`、`LEADER_SWITCH` 移入 `P2_RESOURCE_POOL_KINDS` 统一归为 `P2_WATCH`；
+  - `evaluate_post_entry_exit_advice()` 区分 10cm（`-3.5%`）与 20cm/30cm 宽幅板（`-5.0%`）硬止损，并落地 `HOLD_STRONG`（持仓走强）、`HOLD_DIVERGENCE`（板块分歧观察，绝不误杀）、`EXIT_STRUCTURE_BROKEN`（连续 2 根失守承接位且反抽未收复）三态；`_build_price_resolver()` 严格拒绝取用事件时刻之后的未来价格；
+  - `hot_pool.py` 在生产配置 `HotPoolCalibratedConfig` 设 `notify_seat_transitions = False`，纯席位变动先记 Spool 资源库但不弹窗/发声，仅形态确认放行；
+  - 实测 `py_compile` 退出码 `0`；非 Qt 回归套件（5 个测试文件）**82 passed** + Qt 专项回归（`test_hot_pool_notification_switch_and_focus_fix.py`）**11 passed**，共 **93 passed，0 failed**。
+
 ## 2026-11-27 01:15 【统一台账与红黑榜双表全列排序及禁止点击摘要自动横移修复】(`stock_standalone/ats/ui/unified_ledger_tab.py`, `stock_standalone/tests/test_unified_ledger_tab_qt.py`)
 - [x] **【全列数值/分级/时间智能排序 + 缺失沉底 + 锁住点击摘要横向视角】**：
   - 新增 `_SortableTableItem`（数值/时间戳/分级优先级真实排序，缺失项 `--` 在升/降序下始终沉底）及表头点击排序控制器（`_on_table_header_clicked` / `_apply_table_sort`），全面支持 `tbl_cards`（10 列）与 `tbl_scorecard`（8 列）表头升降序切换，并在 `render_payload()` 数据刷新后自动保留用户排序状态；

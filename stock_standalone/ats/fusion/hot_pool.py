@@ -211,6 +211,7 @@ class HotPoolProvisionalConfig:
     open_low_max_confirm_gap_s: float = 240.0
     open_low_max_pullback_pct: float = 2.0
     open_low_min_alert_pct: float = 1.5
+    notify_seat_transitions: bool = True
 
 
 # =====================================================================
@@ -226,6 +227,7 @@ class HotPoolCalibratedConfig(HotPoolProvisionalConfig):
     max_trend_watch: int = 60
     max_bottom_watch: int = 60
     global_intraday_budget: int = 150
+    notify_seat_transitions: bool = False
 
 
 @dataclass
@@ -2134,9 +2136,51 @@ class HotPoolState:
         alert["reason_cn"] = clean_reason_str
         alert["alert_reason"] = alert_reason
 
+        from ats.unified_signal_ledger import _is_pytest as _ul_is_pytest, classify_signal_tier
+        event_kind = "OPEN_LOW_VWAP_CONFIRMED" if is_shape else transition
+        event_tier, event_tier_reason = classify_signal_tier(event_kind, message=str(reason))
+        alert["priority_tier"] = event_tier
+        alert["tier_reason"] = event_tier_reason
+
+        def _record_fact_spool(suppressed_tag: str = "") -> None:
+            if _is_running_pytest() or _ul_is_pytest():
+                return
+            if alert.get("_spool_recorded"):
+                return
+            try:
+                from ats.unified_signal_ledger import get_unified_ledger
+                detail_obj = {"seat": st.seat, "reason": str(reason), "tier_reason": event_tier_reason}
+                if suppressed_tag:
+                    detail_obj["notification_suppressed"] = suppressed_tag
+                get_unified_ledger().append_spool_event("ats", {
+                    "event_id": f"hp:{cur_day}:{st.code}:{transition}:{alert.get('pulse_id') or '0'}",
+                    "trade_date": cur_day,
+                    "ts": alert_ts,
+                    "source": "hot_pool",
+                    "code": st.code,
+                    "name": stock_name,
+                    "route_id": f"hot_pool:{transition}",
+                    "signal_kind": transition,
+                    "priority_tier": event_tier,
+                    "price": float(alert.get("price") or 0.0),
+                    "detail": detail_obj,
+                })
+                alert["_spool_recorded"] = True
+            except Exception:
+                pass
+
+        # 2.5 纯席位变动在生产校准配置下默认仅作为 P2_WATCH 资源库素材，不主动弹窗/发声
+        if not is_shape and not getattr(self.config, "notify_seat_transitions", True):
+            _record_fact_spool("seat_transition_p2_watch")
+            alert["notification_suppressed"] = "seat_transition_p2_watch"
+            alert["notification_delivered"] = False
+            alert["notification_delivery_state"] = "suppressed_p2_watch"
+            return
+
         try:
             from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
             if not is_hot_pool_notification_enabled():
+                _record_fact_spool("user_disabled")
                 alert["notification_suppressed"] = "user_disabled"
                 alert["notification_delivered"] = False
                 alert["notification_retry_after"] = time.time() + 5.0
@@ -2148,8 +2192,9 @@ class HotPoolState:
             alert["notification_retry_after"] = time.time() + 5.0
             return
 
+        _record_fact_spool()
+
         # 3. 跨进程 <1ms 原子防重播检查（仅在非 pytest 真实运行环境下防止 TK 与 ATS 双开重复弹窗/发声）
-        from ats.unified_signal_ledger import _is_pytest as _ul_is_pytest
         if not _is_running_pytest() and not _ul_is_pytest():
             try:
                 from ats.unified_signal_ledger import get_unified_ledger
@@ -2159,7 +2204,7 @@ class HotPoolState:
                     f"hotpool:{transition}",
                     channel="toast",
                     owner="ATS",
-                    priority_tier="P1_ACTION",
+                    priority_tier=event_tier,
                     ttl_sec=300.0,
                     trade_date=cur_day or None,
                     now_ts=alert_ts,
@@ -2214,25 +2259,7 @@ class HotPoolState:
             delay = min(300.0, 30.0 * (2 ** min(attempts - 1, 4)))
         alert["notification_retry_after"] = time.time() + delay
         if delivered:
-            from ats.unified_signal_ledger import _is_pytest as _ul_is_pytest
-            if not _is_running_pytest() and not _ul_is_pytest():
-                try:
-                    from ats.unified_signal_ledger import get_unified_ledger
-                    get_unified_ledger().append_spool_event("ats", {
-                        "event_id": f"hp:{cur_day}:{st.code}:{transition}:{alert.get('pulse_id') or '0'}",
-                        "trade_date": cur_day,
-                        "ts": alert_ts,
-                        "source": "hot_pool",
-                        "code": st.code,
-                        "name": stock_name,
-                        "route_id": f"hot_pool:{transition}",
-                        "signal_kind": transition,
-                        "priority_tier": "P1_ACTION",
-                        "price": float(alert.get("price") or 0.0),
-                        "detail": {"seat": st.seat, "reason": str(reason)},
-                    })
-                except Exception:
-                    pass
+            _record_fact_spool()
             if not hasattr(self, "_alert_deliver_cooldown_ts"):
                 self._alert_deliver_cooldown_ts = {}
             if not hasattr(self, "_rearm_deliver_count_by_code"):

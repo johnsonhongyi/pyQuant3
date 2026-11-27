@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 
 from ats.fusion.adapter import today_str
-from ats.fusion.hot_pool import HotPoolState, SectorPulseEngine
+from ats.fusion.hot_pool import HotPoolCalibratedConfig, HotPoolState, SectorPulseEngine
 from ats.fusion.hot_pool_history import (
     advance_open_low_streak,
     build_history,
@@ -901,7 +901,10 @@ def test_retry_suppresses_expired_shape_and_keeps_merged_transition(monkeypatch)
     monkeypatch.setattr(hp_module, "_is_running_pytest", lambda: False)
     enabled = [False]
     monkeypatch.setattr("ats.ui.fusion_ladder_dialog.is_hot_pool_notification_enabled", lambda: enabled[0])
-    state = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
+    state = HotPoolState(
+        config=HotPoolCalibratedConfig(notify_seat_transitions=True),
+        sector_engine=_make_sector_engine(["000001"]),
+    )
     state.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
     sent = []
     state.alert_callback = lambda *args: (sent.append(args), True)[1]
@@ -963,7 +966,10 @@ def test_pending_shape_seat_change_and_merged_expiry(monkeypatch):
     state.step_frame(DAY2, t + 80, {"000001": _live_quote(t + 80)}, lambda c, d: DAILY_OK)
     assert len(sent) == 1 and pending["notification_suppressed"] == "seat_changed"
 
-    state2 = HotPoolState(sector_engine=_make_sector_engine(["000001"]))
+    state2 = HotPoolState(
+        config=HotPoolCalibratedConfig(notify_seat_transitions=True),
+        sector_engine=_make_sector_engine(["000001"]),
+    )
     state2.carry_from_previous_day(DAY2, {"000001": StockSeatState(code="000001", trade_date=DAY1, seat="TREND_WATCH")}, _ts(DAY2, "09:25:00"))
     state2.alert_callback = lambda *args: (sent.append(args), True)[1]
     state2.step_frame(DAY2, t, {"000001": _live_quote(t)}, lambda c, d: DAILY_OK)

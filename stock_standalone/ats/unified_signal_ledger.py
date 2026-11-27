@@ -50,9 +50,9 @@ P1_REDLIST_KINDS = frozenset({
     "MINED_MA5_BREAKOUT_BUY",
     "MINED_MA5_SUPER_TREND",
     "OPEN_LOW_VWAP_CONFIRMED",
-    "PROMOTED_TO_CORE_LEADER",
-    "FIRST_OBSERVED_TREND",
-    "FIRST_OBSERVED_BOTTOM",
+    "HOLD_SUPPORT_CONFIRMED",
+    "RECLAIM_CONFIRMED",
+    "TIDE_VANGUARD_LAUNCH",
     "AUCTION_SNIPER",
     "TAIL_LURKING",
     "funnel:auction_sniper",
@@ -61,6 +61,16 @@ P1_REDLIST_KINDS = frozenset({
     "ADD",
     "买入",
     "加仓",
+})
+
+P2_RESOURCE_POOL_KINDS = frozenset({
+    "FIRST_OBSERVED_BOTTOM",
+    "FIRST_OBSERVED_TREND",
+    "PROMOTED_TO_TREND",
+    "PROMOTED_TO_CORE_LEADER",
+    "DEMOTED_TO_TREND",
+    "REARMED",
+    "LEADER_SWITCH",
 })
 
 P2_BLACKLIST_KINDS = frozenset({
@@ -107,9 +117,11 @@ def classify_signal_tier(
     if not is_holding and veto and any(kw in veto for kw in FUSION_HARD_VETO_KEYWORDS):
         return "P2_WATCH", f"fusion_veto:{veto[:24]}"
 
-    # 3. 实证黑榜 / 非行动转移：降为 P2_WATCH
+    # 3. 实证黑榜 / 资源池观察事件：降为 P2_WATCH
     if sk in P2_BLACKLIST_KINDS:
         return "P2_WATCH", "empirical_blacklist"
+    if sk in P2_RESOURCE_POOL_KINDS:
+        return "P2_WATCH", "resource_pool_observation"
 
     # 4. 实证红榜与高确定性买入动作：放行 P1_ACTION
     if sk in P1_REDLIST_KINDS or act_u in ("BUY", "ADD") or any(k in act for k in ("买入", "加仓")):
@@ -122,6 +134,12 @@ def classify_signal_tier(
 # ---------------------------------------------------------------------------
 # 2. T+1 买后退出诊断引擎 (纯函数，不直接触发交易)
 # ---------------------------------------------------------------------------
+def _is_wide_limit_board(code: str) -> bool:
+    """判定是否为 20cm/30cm 宽幅涨跌幅板块（创业板 300/301、科创板 688/689、北交所 920）。"""
+    c6 = str(code or "").strip().zfill(6)
+    return c6.startswith(("300", "301", "688", "689", "920"))
+
+
 def evaluate_post_entry_exit_advice(
     code: str,
     entry_price: float,
@@ -132,16 +150,30 @@ def evaluate_post_entry_exit_advice(
     days_held: int = 1,
     hhmm_int: int = 1000,
     prev_close: float = 0.0,
+    hard_stop_pct: Optional[float] = None,
+    support_anchor: float = 0.0,
+    prev_high: float = 0.0,
+    below_support_bars: int = 0,
+    rebound_failed: bool = False,
+    sector_weakening: bool = False,
 ) -> Dict[str, Any]:
-    """基于 A 股 T+1 实盘约束与历史实证，输出买后持仓退出诊断建议。"""
+    """基于 A 股 T+1 实盘约束与历史实证，输出买后持仓退出诊断与持仓三态建议。"""
+    c6 = str(code or "").strip().zfill(6)
     entry = float(entry_price or 0.0)
     curr = float(current_price or 0.0)
+    hard_stop_threshold = (
+        float(hard_stop_pct)
+        if hard_stop_pct is not None
+        else (-5.0 if _is_wide_limit_board(c6) else -3.5)
+    )
     if entry <= 0.0 or curr <= 0.0:
         return {
-            "code": str(code).zfill(6),
+            "code": c6,
             "action": "HOLD",
             "priority": "P2_WATCH",
             "reason": "invalid_price",
+            "holding_state": "HOLD_INTACT",
+            "hard_stop_threshold_pct": hard_stop_threshold,
             "pnl_pct": 0.0,
             "max_pnl_pct": 0.0,
         }
@@ -153,42 +185,46 @@ def evaluate_post_entry_exit_advice(
     vwap_px = float(vwap or 0.0)
     prev_c = float(prev_close or 0.0)
     open_pct = ((open_px / prev_c - 1.0) * 100.0) if (prev_c > 0.0 and open_px > 0.0) else 0.0
+    supp_px = float(support_anchor or 0.0)
+    prev_hi_px = float(prev_high or 0.0)
 
-    def _res(action: str, priority: str, reason: str) -> Dict[str, Any]:
+    def _res(action: str, priority: str, reason: str, holding_state: str = "HOLD_INTACT") -> Dict[str, Any]:
         return {
-            "code": str(code).zfill(6),
+            "code": c6,
             "action": action,
             "priority": priority,
             "reason": reason,
+            "holding_state": holding_state,
+            "hard_stop_threshold_pct": hard_stop_threshold,
             "pnl_pct": pnl_pct,
             "max_pnl_pct": max_pnl_pct,
         }
 
     # 当日买入 T+0 锁定，绝不生成可卖指令
     if int(days_held) <= 0:
-        return _res("HOLD", "P2_WATCH", "t1_locked_same_day")
+        return _res("HOLD", "P2_WATCH", "t1_locked_same_day", holding_state="T0_LOCKED")
 
-    # 极端硬止损随时保护（即使在 09:30~09:44）
-    if pnl_pct <= -3.5:
-        return _res("STOP_LOSS", "P0_PROTECT", "hard_stop_loss")
+    # 极端硬止损随时保护（即使在 09:30~09:44；区分 10cm -3.5% 与 20cm/30cm -5.0%）
+    if pnl_pct <= hard_stop_threshold:
+        return _res("STOP_LOSS", "P0_PROTECT", "hard_stop_loss", holding_state="HARD_STOP")
 
     # 09:30~09:44 开盘剧烈波动保护窗，杜绝 09:30:02 瞬间盲目割肉
     if 925 <= int(hhmm_int) < 945:
-        return _res("HOLD", "P2_WATCH", "open_volatility_guard_0930_0945")
+        return _res("HOLD", "P2_WATCH", "open_volatility_guard_0930_0945", holding_state="OPEN_GUARD")
 
     # 1. 高浮盈移动追踪止盈（最高浮盈 >= 10%：从最高浮盈回撤 35% 或跌破分时均线）
     if max_pnl_pct >= 10.0:
         if pnl_pct <= round(max_pnl_pct * 0.65, 2) or (vwap_px > 0.0 and curr < vwap_px):
-            return _res("TAKE_PROFIT", "P0_PROTECT", "trailing_tp_high_gain")
+            return _res("TAKE_PROFIT", "P0_PROTECT", "trailing_tp_high_gain", holding_state="EXIT_WARN")
 
     # 2. 中浮盈保本保护（曾浮盈 >= 5% 后回落至 <= +1.0%）
     if max_pnl_pct >= 5.0 and pnl_pct <= 1.0:
-        return _res("TAKE_PROFIT", "P0_PROTECT", "breakeven_protect_tp")
+        return _res("TAKE_PROFIT", "P0_PROTECT", "breakeven_protect_tp", holding_state="EXIT_WARN")
 
     # 3. 09:45~10:15 早盘分流窗口
     if 945 <= int(hhmm_int) <= 1015:
         if open_pct >= 3.0 and vwap_px > 0.0 and curr < vwap_px and pnl_pct >= 1.5:
-            return _res("TAKE_PROFIT", "P0_PROTECT", "high_open_break_vwap_tp")
+            return _res("TAKE_PROFIT", "P0_PROTECT", "high_open_break_vwap_tp", holding_state="EXIT_WARN")
         if (
             open_pct < 0.0
             and open_px > 0.0
@@ -196,22 +232,44 @@ def evaluate_post_entry_exit_advice(
             and (vwap_px <= 0.0 or curr < vwap_px)
             and pnl_pct <= -2.0
         ):
-            return _res("STOP_LOSS", "P0_PROTECT", "weak_low_open_stop")
+            return _res("STOP_LOSS", "P0_PROTECT", "weak_low_open_stop", holding_state="EXIT_WARN")
 
     # 4. T+2 尾盘时间止损（持有 >= 2 天至 14:30 仍未脱离成本区 < +1.5%）
     if int(days_held) >= 2 and int(hhmm_int) >= 1430 and pnl_pct < 1.5:
-        return _res("TIME_STOP", "P0_PROTECT", "t2_stagnation_time_stop")
+        return _res("TIME_STOP", "P0_PROTECT", "t2_stagnation_time_stop", holding_state="EXIT_WARN")
 
-    return _res("HOLD", "P2_WATCH", "hold_structure_intact")
+    # 5. 个股结构失守退出（连续 >=2 根完整分钟跌破承接位且反抽未收复，伴随板块转弱或破 VWAP）
+    if (
+        supp_px > 0.0
+        and curr < supp_px
+        and int(below_support_bars) >= 2
+        and bool(rebound_failed)
+        and (bool(sector_weakening) or (vwap_px > 0.0 and curr < vwap_px))
+    ):
+        exit_act = "TAKE_PROFIT" if pnl_pct > 0.0 else "STOP_LOSS"
+        return _res(exit_act, "P0_PROTECT", "structure_broken_exit", holding_state="EXIT_STRUCTURE_BROKEN")
+
+    # 6. 持仓分歧观察态（板块转弱但个股仍守承接且站在有效 VWAP 之上：只观察紧盯失效位，绝不误杀）
+    supp_intact = supp_px <= 0.0 or curr >= supp_px * 0.998
+    vwap_intact = vwap_px <= 0.0 or curr >= vwap_px * 0.998
+    if bool(sector_weakening) and supp_intact and vwap_intact:
+        return _res("HOLD", "P2_WATCH", "sector_divergence_watch", holding_state="HOLD_DIVERGENCE")
+
+    # 7. 持仓走强态（站稳昨高且站在有效 VWAP 之上，新开仓否决无权覆盖）
+    if prev_hi_px > 0.0 and curr >= prev_hi_px and vwap_intact:
+        return _res("HOLD", "P2_WATCH", "hold_structure_strong", holding_state="HOLD_STRONG")
+
+    return _res("HOLD", "P2_WATCH", "hold_structure_intact", holding_state="HOLD_INTACT")
 
 
 _EXIT_REASON_LABELS: Dict[str, str] = {
-    "hard_stop_loss": "硬止损保护(浮亏≤-3.5%)",
+    "hard_stop_loss": "硬止损保护(浮亏达阈值)",
     "high_open_break_vwap_tp": "早盘高开破分时均线止盈",
     "weak_low_open_stop": "早盘低开破位弱势止损",
     "breakeven_protect_tp": "曾盈≥5%回落保本止盈",
     "trailing_tp_high_gain": "高浮盈≥10%移动追踪止盈",
     "t2_stagnation_time_stop": "T+2尾盘滞涨时间止损",
+    "structure_broken_exit": "连续两分钟失守承接位且反抽未收复",
 }
 
 
@@ -441,7 +499,12 @@ def inspect_positions_for_exit_alerts(
                 )
 
         name_str = str(pos.get("name") or rt_row.get("name") or c6).strip()
-        reason_cn = _EXIT_REASON_LABELS.get(reason_code, reason_code)
+        if reason_code == "hard_stop_loss":
+            hs_th = float(advice.get("hard_stop_threshold_pct") or -3.5)
+            board_tag = "20cm" if _is_wide_limit_board(c6) else ""
+            reason_cn = f"硬止损保护({board_tag}浮亏≤{hs_th:.1f}%)"
+        else:
+            reason_cn = _EXIT_REASON_LABELS.get(reason_code, reason_code)
         pnl_pct = float(advice.get("pnl_pct") or 0.0)
         act_cn = "止盈" if advice["action"] == "TAKE_PROFIT" else ("时间止损" if advice["action"] == "TIME_STOP" else "止损")
         msg = (
@@ -919,8 +982,11 @@ class UnifiedSignalLedger:
                     except Exception:
                         target_sec = -1
                 if target_sec >= 0:
-                    return min(pts, key=lambda item: abs(item[0] - target_sec) if item[0] >= 0 else 86400)[1]
-                return pts[-1][1]
+                    past = [item for item in pts if 0 <= item[0] <= target_sec]
+                    if past:
+                        return max(past, key=lambda item: item[0])[1]
+                else:
+                    return pts[-1][1]
             st_px = static_map.get((d, c6))
             if st_px and st_px > 0.0:
                 return st_px

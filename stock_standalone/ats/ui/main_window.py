@@ -2372,6 +2372,12 @@ class ATSMainWindow(QMainWindow):
         self.btn_sector_miner.clicked.connect(self.open_sector_rotation_miner)
         toolbar.addWidget(self.btn_sector_miner)
 
+        self.btn_market_tide = QPushButton("潮汐 3D")
+        self.btn_market_tide.setToolTip("全市场分钟潮汐、板块 Top 5 与成分股强度回放")
+        self.btn_market_tide.setStyleSheet(self.btn_sector_miner.styleSheet())
+        self.btn_market_tide.clicked.connect(self.open_market_tide)
+        toolbar.addWidget(self.btn_market_tide)
+
         toolbar.addWidget(self._create_tdx_watchlist_button())
 
         self.btn_fusion_ladder = QPushButton("梯🧬")
@@ -9005,6 +9011,16 @@ class ATSMainWindow(QMainWindow):
         if not dialog.is_hidden_state:
             dialog.raise_()
             dialog.activateWindow()
+        return dialog
+
+    def open_market_tide(self):
+        from ats.ui.market_tide_dialog import MarketTideDialog
+        dialog = getattr(self, "market_tide_dialog", None)
+        if dialog is None:
+            dialog = self.market_tide_dialog = MarketTideDialog(self)
+        dialog.showNormal()
+        dialog.raise_()
+        dialog.activateWindow()
         return dialog
 
     def open_fusion_ladder(self):

@@ -618,3 +618,126 @@ def test_spool_append_and_ingest_auto_fill_prices(tmp_path):
     cards = {c["code"]: c for c in ledger.query_primary_stock_cards("2026-11-27")["cards"]}
     assert cards["000001"]["price"] == pytest.approx(11.88, rel=1e-4)
     assert cards["600519"]["price"] == pytest.approx(1520.5, rel=1e-4)
+
+
+def test_classify_signal_tier_hot_pool_seats_are_p2_watch():
+    for seat_kind in (
+        "FIRST_OBSERVED_BOTTOM",
+        "FIRST_OBSERVED_TREND",
+        "PROMOTED_TO_TREND",
+        "PROMOTED_TO_CORE_LEADER",
+        "REARMED",
+        "LEADER_SWITCH",
+    ):
+        tier, reason = classify_signal_tier(seat_kind)
+        assert tier == "P2_WATCH", seat_kind
+        assert reason == "resource_pool_observation"
+
+    for action_kind in (
+        "OPEN_LOW_VWAP_CONFIRMED",
+        "HOLD_SUPPORT_CONFIRMED",
+        "RECLAIM_CONFIRMED",
+        "TIDE_VANGUARD_LAUNCH",
+    ):
+        tier, reason = classify_signal_tier(action_kind)
+        assert tier == "P1_ACTION", action_kind
+        assert reason == "empirical_redlist"
+
+
+def test_evaluate_post_entry_exit_20cm_hard_stop_and_three_states():
+    # 10cm 主板：-3.6% 立即触发硬止损；20cm 宽幅板：-4.2% 不触发，-5.1% 触发
+    r_10 = evaluate_post_entry_exit_advice("000001", 10.0, 9.64, days_held=1, hhmm_int=935)
+    assert r_10["action"] == "STOP_LOSS" and r_10["priority"] == "P0_PROTECT"
+    assert r_10["hard_stop_threshold_pct"] == -3.5
+
+    r_20_ok = evaluate_post_entry_exit_advice("300502", 100.0, 95.8, days_held=1, hhmm_int=935)
+    assert r_20_ok["action"] == "HOLD" and r_20_ok["priority"] == "P2_WATCH"
+    assert r_20_ok["hard_stop_threshold_pct"] == -5.0
+
+    r_20_stop = evaluate_post_entry_exit_advice("688256", 100.0, 94.9, days_held=1, hhmm_int=935)
+    assert r_20_stop["action"] == "STOP_LOSS" and r_20_stop["priority"] == "P0_PROTECT"
+    assert r_20_stop["holding_state"] == "HARD_STOP"
+
+    # 持仓走强（站稳昨高与日内 VWAP）
+    r_strong = evaluate_post_entry_exit_advice(
+        "002281", 78.30, 81.55, vwap=80.80, prev_high=81.03, days_held=1, hhmm_int=946
+    )
+    assert r_strong["action"] == "HOLD" and r_strong["holding_state"] == "HOLD_STRONG"
+
+    # 板块转弱分歧但个股仍守承接与 VWAP：进入 HOLD_DIVERGENCE 观察，绝不发 P0 卖单
+    r_div = evaluate_post_entry_exit_advice(
+        "002281",
+        78.30,
+        85.29,
+        vwap=82.26,
+        support_anchor=81.03,
+        sector_weakening=True,
+        days_held=1,
+        hhmm_int=1127,
+    )
+    assert r_div["action"] == "HOLD" and r_div["priority"] == "P2_WATCH"
+    assert r_div["holding_state"] == "HOLD_DIVERGENCE"
+
+    # 连续两根跌破承接位且反抽未收复 + 板块转弱：升级 P0 结构失效退出
+    r_broken = evaluate_post_entry_exit_advice(
+        "002281",
+        78.30,
+        80.60,
+        vwap=81.50,
+        support_anchor=81.03,
+        below_support_bars=2,
+        rebound_failed=True,
+        sector_weakening=True,
+        days_held=1,
+        hhmm_int=1330,
+    )
+    assert r_broken["action"] == "TAKE_PROFIT" and r_broken["priority"] == "P0_PROTECT"
+    assert r_broken["holding_state"] == "EXIT_STRUCTURE_BROKEN"
+
+
+def test_price_resolver_rejects_future_live_signal_prices(tmp_path):
+    import sqlite3
+    import pytest
+
+    ts_db = tmp_path / "trading_signals.db"
+    with sqlite3.connect(str(ts_db)) as conn:
+        conn.execute("CREATE TABLE live_signal_history (timestamp TEXT, code TEXT, price REAL)")
+        conn.executemany(
+            "INSERT INTO live_signal_history VALUES (?, ?, ?)",
+            [
+                ("2026-11-26 14:30:05", "600001", 12.34),
+                ("2026-11-26 14:30:11", "600001", 13.99),  # 更近但发生在事件之后（未来价格）
+                ("2026-11-26 14:35:00", "600002", 20.00),  # 仅存在未来价格
+            ],
+        )
+        conn.commit()
+
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "unified_ledger.db", spool_dir=tmp_path / "spool")
+    resolver = ledger._build_price_resolver(ts_db, min_day="2026-11-26", max_day="2026-11-26")
+
+    assert resolver("2026-11-26", "600001", ts_str="2026-11-26 14:30:10") == pytest.approx(12.34, rel=1e-4)
+    assert resolver("2026-11-26", "600002", ts_str="2026-11-26 14:30:10") == 0.0
+
+
+def test_hot_pool_calibrated_config_suppresses_seat_transition_alerts(monkeypatch):
+    from ats.fusion.hot_pool import HotPoolCalibratedConfig, HotPoolState, StockSeatState
+
+    monkeypatch.setattr("ats.ui.fusion_ladder_dialog.is_hot_pool_notification_enabled", lambda: True)
+    hp_state = HotPoolState(config=HotPoolCalibratedConfig())
+    delivered = []
+    hp_state.alert_callback = lambda c, n, r: (delivered.append((c, n, r)), True)[1]
+    hp_state.current_trade_date = "2026-11-27"
+    st = StockSeatState(code="002281", seat="TREND_WATCH", trade_date="2026-11-27", price=78.5)
+
+    # 1. 纯席位变动在生产配置下静默降噪，不弹窗、不回调
+    hp_state._emit_alert("PROMOTED_TO_CORE_LEADER", st, time.time(), "lead_race_breakout", 78.5)
+    assert len(delivered) == 0
+    assert hp_state.alerts_log[-1]["notification_suppressed"] == "seat_transition_p2_watch"
+    assert hp_state.alerts_log[-1]["notification_delivered"] is False
+    assert hp_state.alerts_log[-1]["priority_tier"] == "P2_WATCH"
+
+    # 2. 真实形态确认 OPEN_LOW_VWAP_CONFIRMED 正常放行 P1_ACTION 回调
+    hp_state._emit_alert("OPEN_LOW_VWAP_CONFIRMED", st, time.time(), "open_low_vwap_confirmed", 79.1)
+    assert len(delivered) == 1
+    assert hp_state.alerts_log[-1]["notification_delivered"] is True
+    assert hp_state.alerts_log[-1]["priority_tier"] == "P1_ACTION"
