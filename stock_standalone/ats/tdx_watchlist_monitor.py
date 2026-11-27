@@ -129,21 +129,24 @@ def fund_index_names(codes, roots):
     return names
 
 
-def fill_fund_index_daily(rows, roots, target_day, *, after_close=False):
-    """使用日期匹配的 TDX 日线补充休市参考行情。"""
+def fill_fund_index_daily(rows, roots, target_day, *, after_close=False, allow_older=False):
+    """用本地 TDX 日线补充参考行情，休市预览可保留较早的实际交易日。"""
     if not target_day:
         return rows
     from ats.tdx_realtime_fetcher import is_fund_or_etf
+    from system_linkage_quotes import normalize_trade_date
 
     target = int(target_day.replace('-', ''))
     result = []
     for row in rows:
-        if reference_is_current(row, target_day, after_close=after_close):
+        if (reference_is_current(row, target_day, after_close=after_close)
+                and (not allow_older or row.get('source') != FUND_INDEX_TIMELINE_SOURCE)):
             result.append(row)
             continue
         market, code = _TDX_MARKETS[row['code'][0]], row['code'][1:]
         symbol = f'{market}{code}'
         scale = 1000 if is_fund_or_etf(code) else 100
+        best_day = _reference_date(row) if allow_older else ''
         for root in roots:
             path = root / 'Vipdoc' / market / 'lday' / f'{symbol}.day'
             try:
@@ -151,28 +154,35 @@ def fill_fund_index_daily(rows, roots, target_day, *, after_close=False):
                     size = stream.seek(0, 2)
                     if size < _TDX_DAY_ROW.size or size % _TDX_DAY_ROW.size:
                         continue
-                    stream.seek(max(0, size - 2 * _TDX_DAY_ROW.size))
-                    data = stream.read(2 * _TDX_DAY_ROW.size)
+                    stream.seek(max(0, size - 3 * _TDX_DAY_ROW.size))
+                    data = stream.read(3 * _TDX_DAY_ROW.size)
             except OSError:
                 continue
             if len(data) % _TDX_DAY_ROW.size:
                 continue
             records = list(_TDX_DAY_ROW.iter_unpack(data))
-            if not records or records[-1][0] != target:
-                continue
-            _, opening, high, low, close, amount, _, _ = records[-1]
-            previous = records[0][4] / scale if len(records) == 2 and records[0][0] < target else None
-            quote = dict(open=opening / scale, high=high / scale, low=low / scale, close=close / scale,
-                         amount=amount if math.isfinite(amount) and amount >= 0 else None, last_close=previous)
-            reference = _reference_row(row, quote, target_day, '本地日线')
-            if reference is not row:
-                row = reference
+            for index in range(len(records) - 1, -1, -1):
+                stamp, opening, high, low, close, amount, _, _ = records[index]
+                if stamp > target or (not allow_older and stamp != target):
+                    continue
+                day = normalize_trade_date(stamp)
+                if not day or day < best_day or (day == best_day and day != target_day):
+                    continue
+                previous = records[index - 1][4] / scale if index and records[index - 1][0] < stamp else None
+                quote = dict(open=opening / scale, high=high / scale, low=low / scale, close=close / scale,
+                             amount=amount if math.isfinite(amount) and amount >= 0 else None, last_close=previous)
+                reference = _reference_row(row, quote, day, '本地日线')
+                if reference is not row:
+                    row, best_day = reference, day
+                    break
+            if best_day == target_day and row.get('source') == '本地日线':
                 break
         result.append(row)
     return result
 
 
-def fill_fund_index_timelines(rows, roots, now, previous_day, fetch_timeline, *, cancelled):
+def fill_fund_index_timelines(rows, roots, now, previous_day, fetch_timeline, *, cancelled, after_close=False,
+                              refresh=False):
     """Use dated TDX minute prices for display while full quotes are unavailable."""
     from ats.tdx_realtime_fetcher import is_fund_or_etf
     from system_linkage_quotes import quote_row_time
@@ -180,18 +190,32 @@ def fill_fund_index_timelines(rows, roots, now, previous_day, fetch_timeline, *,
     today = now.date().isoformat()
     minute = now.hour * 60 + now.minute
     completed = min(120, max(0, minute - 570)) + min(120, max(0, minute - 780))
+
+    def read_timeline(code, day):
+        try:
+            return fetch_timeline(code, day) or []
+        except Exception as exc:
+            logger.debug('读取 %s %s TDX 分时失败: %s', code, day, exc)
+            return []
+
     result = []
     for row in rows:
         if cancelled():
             return rows
+        refresh_timeline = after_close and refresh and row.get('source') == FUND_INDEX_TIMELINE_SOURCE
+        if after_close and not refresh_timeline and reference_is_current(row, today, after_close=True):
+            result.append(row)
+            continue
         code = row['code']
         day, prior_tick = quote_row_time(row)
         previous = _positive(row, 'lastp1d') if day == today else None
         daily = None
+        if day == previous_day and row.get('source') == '本地日线':
+            previous = _positive(row, 'price')
         if previous is None and previous_day:
             daily = fill_fund_index_daily([dict(code=code)], roots, previous_day)[0]
             previous = _positive(daily, 'price')
-        samples = (fetch_timeline(code, today) or [])[:completed] if completed else []
+        samples = read_timeline(code, today)[:completed] if completed else []
         prices = [(i, price) for i, sample in enumerate(samples) if (price := _positive(sample, 'price'))]
         if not prices:
             result.append({**row, **daily} if daily and 'price' in daily and 'price' not in row else row)
@@ -200,7 +224,7 @@ def fill_fund_index_timelines(rows, roots, now, previous_day, fetch_timeline, *,
         index, price = prices[-1]
         start = datetime.combine(now.date(), time(9, 31) if index < 120 else time(13, 1))
         tick = start + timedelta(minutes=index if index < 120 else index - 120)
-        if day == today and prior_tick is not None and prior_tick >= tick:
+        if day == today and prior_tick is not None and (prior_tick > tick or (prior_tick == tick and not refresh_timeline)):
             result.append(row)
             continue
 
@@ -208,8 +232,8 @@ def fill_fund_index_timelines(rows, roots, now, previous_day, fetch_timeline, *,
         # Exchange-traded funds use a three-decimal price on this endpoint.
         price_scale = 10 if is_fund_or_etf(code[1:]) else 1
         price /= price_scale
-        if previous is None and previous_day:
-            previous_samples = fetch_timeline(code, previous_day) or []
+        if previous is None and previous_day and not cancelled():
+            previous_samples = read_timeline(code, previous_day)
             if len(previous_samples) == 240:
                 raw_close = _positive(previous_samples[-1], 'price')
                 if raw_close is not None:
@@ -217,7 +241,8 @@ def fill_fund_index_timelines(rows, roots, now, previous_day, fetch_timeline, *,
         volume = [sample.get('vol') for sample in samples[:index + 1]]
         total_volume = sum(volume) if all(isinstance(v, Real) and math.isfinite(v) and v >= 0 for v in volume) else None
         reference = {key: value for key, value in row.items()
-                     if key not in ('open', 'low', 'high', 'amount', 'ticktime')}
+                     if key not in ('open', 'low', 'high', 'amount', 'ticktime', 'source_display',
+                                    '_quote_ts', '_expires_at')}
         reference.update(_display_quote((None, None, None, previous, price), precision=3))
         reference.update(source=FUND_INDEX_TIMELINE_SOURCE, freshness='参考', trade_date=today,
                          ticktime=tick.isoformat(sep=' '), vol=total_volume, volume=total_volume)
@@ -354,8 +379,6 @@ def reference_is_current(row, target_day, *, after_close=False):
         return False
     if not after_close or row.get('source') == '本地日线' or row.get('freshness') == '实时':
         return True
-    if row.get('source') == FUND_INDEX_TIMELINE_SOURCE:
-        return False
     from system_linkage_quotes import quote_row_time
 
     _, tick = quote_row_time(row)
@@ -380,7 +403,7 @@ def fill_reference_daily(rows, now, *, target_day=None, after_close=False):
     return result
 
 
-def merge_reference_quotes(rows, quotes, now, *, frame=None, ipc_cache=None):
+def merge_reference_quotes(rows, quotes, now, *, frame=None, ipc_cache=None, require_date=False):
     """以 TDX 报价合并同日 IPC 指标；无日期时仅借用同日 IPC 日期。"""
     today = now.date().isoformat()
     from system_linkage_quotes import frame_quote_row, quote_row_time
@@ -414,6 +437,8 @@ def merge_reference_quotes(rows, quotes, now, *, frame=None, ipc_cache=None):
                 if (receipt_day == today and tick.date().isoformat() == today
                         and tick <= now + timedelta(seconds=30)):
                     day = ipc_day
+        if require_date and not day:
+            continue
         if tick is not None and (day and tick.date().isoformat() != day or tick > now + timedelta(seconds=30)):
             continue
         if tick is not None:

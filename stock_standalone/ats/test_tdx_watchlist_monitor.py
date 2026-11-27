@@ -1920,8 +1920,114 @@ def test_fund_index_tab_names_and_dated_reference_when_tdx_returns_no_quotes(dia
     amount_col = next(i for i, (_, key) in enumerate(dialog._model.columns) if key == 'amount')
     assert dialog._model.columns[amount_col][0] == '成交额(亿)'
     assert dialog._model.index(0, amount_col).data() == '0.37'
-    assert rows['1589020']['name'] == '测试ETF' and 'price' not in rows['1589020']
+    assert rows['1589020']['name'] == '测试ETF' and rows['1589020']['price'] == 1
+    assert rows['1589020']['source'] == '本地日线' and rows['1589020']['freshness'] == '参考'
+    assert rows['1589020']['trade_date'] == (close.date() - timedelta(days=1)).isoformat()
     assert lookup == ['1589020'] and 'TDX 未返回盘口' in dialog.status.currentMessage()
+
+
+def test_fund_after_close_preview_refresh_and_live_keep_quote_dates(dialog, app, monkeypatch, tmp_path):
+    from struct import pack
+    from threading import Event
+
+    from ats.tdx_realtime_fetcher import SourceTimedQuote, TDXRealtimeFetcher
+    from ats.tdx_watchlist_monitor import watchlist_quote_is_fresh
+    from ats.ui import tdx_watchlist_dialog as mod
+
+    now = datetime(2026, 11, 27, 15, 28, 46)
+    today, previous = '2026-11-27', '2026-11-26'
+    release = Event()
+    quote_requests = []
+    minute_requests = []
+    minute_price = 10.8
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    def quotes(codes, **kwargs):
+        quote_requests.append(kwargs)
+        assert release.wait(3)
+        clock = '15:30:00' if now.hour >= 15 else '10:00:00'
+        return [SourceTimedQuote(dict(code=code, price=1.1, open=1.0, low=0.9, high=1.2,
+                                      last_close=1.0, servertime=clock), now.timestamp(), now.timestamp())
+                for code in codes]
+
+    def timeline(code, day):
+        minute_requests.append((code, day))
+        return [dict(price=minute_price, vol=10)] * 240 if code == '1510300' and day == today else []
+
+    def bar(day, price):
+        return pack('<5IfII', day, price, price, price, price, 240, 10, 0)
+
+    block = tmp_path / 'T0002' / 'blocknew' / 'reference.blk'
+    block.parent.mkdir(parents=True)
+    block.write_text('1510300\n1510330\n1880885\n', encoding='utf-8')
+    daily = tmp_path / 'Vipdoc' / 'sh' / 'lday'
+    daily.mkdir(parents=True)
+    fund_file = daily / 'sh510300.day'
+    fund_file.write_bytes(bar(20261126, 1000))
+    (daily / 'sh510330.day').write_bytes(bar(20261125, 1050))
+    (daily / 'sh880885.day').write_bytes(bar(20261130, 1200))
+    other_root = tmp_path / 'other'
+    other_daily = other_root / 'Vipdoc' / 'sh' / 'lday'
+    other_daily.mkdir(parents=True)
+    (other_daily / 'sh510330.day').write_bytes(bar(20261126, 1060))
+
+    monkeypatch.setattr(mod, 'datetime', Clock)
+    monkeypatch.setattr(mod.cct, 'get_day_istrade_date', lambda _: True)
+    monkeypatch.setattr(mod.cct, 'get_last_trade_date', lambda _: previous)
+    monkeypatch.setattr(mod.cct, 'get_all_valid_tdx_dirs', lambda: [other_root])
+    monkeypatch.setattr(TDXRealtimeFetcher, 'get_instance', lambda: SimpleNamespace(
+        get_security_quotes_safe=quotes, fetch_market_timeline=timeline))
+    dialog.filter_enabled.setChecked(False)
+    dialog.instrument_tabs.setCurrentIndex(1)
+    dialog._append_path(str(block), checked=True)
+    dialog._finish_open()
+    try:
+        _wait_for_watchlist(app, lambda: dialog._model.rowCount() == 3 and dialog._busy)
+        rows = {row['code']: row for row in dialog._model.rows}
+        assert rows['1510300']['trade_date'] == previous and rows['1510300']['source'] == '本地日线'
+        assert rows['1510330']['price'] == 1.06 and rows['1510330']['trade_date'] == previous
+    finally:
+        release.set()
+
+    _wait_for_watchlist(app, lambda: not dialog._busy)
+    rows = {row['code']: row for row in dialog._model.rows}
+    assert (rows['1510300']['source'], rows['1510300']['trade_date']) == ('TDX分时参考', today)
+    assert (rows['1510300']['price'], rows['1510300']['lastp1d']) == (1.08, 1.0)
+    assert 'price' not in rows['1880885']
+    assert all(not watchlist_quote_is_fresh(row, now, 120, time.monotonic()) for row in rows.values())
+
+    minute_price = 10.85
+    minute_requests.clear()
+    dialog._refresh_all()
+    _wait_for_watchlist(app, lambda: not dialog._busy)
+    refreshed = next(row for row in dialog._model.rows if row['code'] == '1510300')
+    assert ('1510300', today) in minute_requests and refreshed['price'] == 1.085
+
+    fund_file.write_bytes(bar(20261126, 1000) + bar(20261127, 1090))
+    minute_requests.clear()
+    dialog._refresh_all()
+    _wait_for_watchlist(app, lambda: not dialog._busy)
+    rows = {row['code']: row for row in dialog._model.rows}
+    assert quote_requests[-1] == {'market_codes': True, 'refresh': True}
+    assert not any(code == '1510300' for code, _ in minute_requests)
+    assert (rows['1510300']['source'], rows['1510300']['trade_date'], rows['1510300']['price']) == (
+        '本地日线', today, 1.09)
+
+    now = now.replace(hour=10, minute=0, second=0)
+    dialog._check_market()
+    _wait_for_watchlist(app, lambda: not dialog._busy)
+    assert all(row['source'] == 'TDX' and row['price'] == 1.1 and row['trade_date'] == today
+               and watchlist_quote_is_fresh(row, now, 120, time.monotonic()) for row in dialog._model.rows)
+
+    now = now.replace(hour=15, minute=29)
+    dialog._check_market()
+    _wait_for_watchlist(app, lambda: not dialog._busy)
+    assert all(row['freshness'] == '参考' and row['trade_date'] == today
+               and not watchlist_quote_is_fresh(row, now, 120, time.monotonic()) for row in dialog._model.rows)
 
 
 def test_ipc_takes_over_while_tdx_is_busy_and_expires_each_tick(dialog, app, monkeypatch, tmp_path, market):

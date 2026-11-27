@@ -960,6 +960,17 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         return isinstance(price, Real) and isfinite(price) and price > 0
 
     @classmethod
+    def _fund_off_hours_reference(cls, row, day):
+        trade_date = normalize_trade_date(row.get('trade_date'))
+        if not cls._has_valid_price(row) or not trade_date or trade_date > day or not row.get('source'):
+            return None
+        reference = {key: value for key, value in row.items() if key not in ('_quote_ts', '_expires_at')}
+        reference.update(trade_date=trade_date, freshness='参考')
+        if row['source'] == 'TDX':
+            reference.update(source='TDX参考', source_display='TDX参考')
+        return reference
+
+    @classmethod
     def _merge_row_fields(cls, base, incoming, *, strict_newer=False):
         if base is None:
             return dict(incoming)
@@ -1638,6 +1649,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         selected = set(self._selected_paths())
         if not selected or set(result.block_members) != selected:
             return False
+        if self._nonstocks:
+            if result.missing:
+                return False
+            if now.hour >= 15 and cct.get_day_istrade_date(now.date()):
+                return all(reference_is_current(row, now.date().isoformat(), after_close=True)
+                           for row in result.rows)
         latest_frame = self._latest_available_frame(result.frame)
         if not self._nonstocks and latest_frame is not None and latest_frame is not result.frame:
             return False
@@ -1858,7 +1875,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 for item in rows_to_enrich:
                     code = item['code']
                     row = dict(item)
-                    if not self._has_valid_price(row):
+                    if (active or not nonstocks) and not self._has_valid_price(row):
                         prev_row = previous_rows_by_code.get(code)
                         if self._has_valid_price(prev_row):
                             row = dict(prev_row,
@@ -1972,15 +1989,20 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     instrument_names.update(fund_index_names(codes, roots))
                 references = (reference_watchlist(codes, frame, now, load_daily=False, ipc_cache=ipc_cache)
                               if nonstocks or not active or show_preview else [])
-                if nonstocks and previous is not None:
-                    known = {row['code']: dict(row, source='TDX参考', freshness='参考')
-                             for row in previous.rows if row.get('source') in ('TDX', 'TDX参考')
-                             and row.get('trade_date') not in (None, '', '未知')}
-                    known.update((row['code'], row) for row in previous.rows
-                                 if row.get('source') == FUND_INDEX_TIMELINE_SOURCE)
-                    if not active:
-                        known.update((row['code'], row) for row in previous.rows if row.get('source') == '本地日线')
+                if nonstocks and previous_rows_by_code:
+                    if active:
+                        known = {row['code']: dict(row, source='TDX参考', freshness='参考')
+                                 for row in previous_rows_by_code.values() if row.get('source') in ('TDX', 'TDX参考')
+                                 and row.get('trade_date') not in (None, '', '未知')}
+                        known.update((row['code'], row) for row in previous_rows_by_code.values()
+                                     if row.get('source') == FUND_INDEX_TIMELINE_SOURCE)
+                    else:
+                        known = {code: reference for code, row in previous_rows_by_code.items()
+                                 if (reference := self._fund_off_hours_reference(row, target_day or day_text)) is not None}
                     references = [known.get(row['code'], row) for row in references]
+                if nonstocks and not active:
+                    references = fill_fund_index_daily(references, roots, target_day, after_close=after_close,
+                                                       allow_older=True)
                 loaded_daily = use_tdx and not nonstocks and (
                     not active or (show_preview and not any('price' in row for row in references)))
                 if loaded_daily:
@@ -2145,18 +2167,18 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 if quotes and references:
                     references = merge_reference_quotes(references.copy(), quotes, current,
                                                         frame=frame if not nonstocks else None,
-                                                        ipc_cache=ipc_cache if not nonstocks else None)
+                                                        ipc_cache=ipc_cache if not nonstocks else None,
+                                                        require_date=nonstocks and not active)
                 if nonstocks:
-                    if active and references:
+                    if (active or after_close) and references and current.date() == day:
                         fetch_timeline = getattr(fetcher, 'fetch_market_timeline', None)
                         if fetch_timeline is not None:
                             previous_day = normalize_trade_date(cct.get_last_trade_date(day_text))
                             references = fill_fund_index_timelines(
                                 references, roots, current, previous_day, fetch_timeline,
-                                cancelled=lambda: generation != self._generation,
+                                cancelled=lambda: generation != self._generation, after_close=after_close,
+                                refresh=full_refresh,
                             )
-                    elif references:
-                        references = fill_fund_index_daily(references, roots, target_day, after_close=after_close)
                     if codes and generation == self._generation:
                         instrument_names.update((quote['code'], quote['name']) for quote in quotes
                                                 if quote.get('code') and quote.get('name'))
@@ -2203,7 +2225,9 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def _on_preview(self, result):
         if self._accept_result(result):
             self._preview_generation = result.generation
-            if not self._displayed_rows():
+            shown = self._displayed_rows()
+            if not shown or (result.nonstocks and not result.active
+                             and any(row.get('freshness') == '实时' for row in shown)):
                 self._expire_quotes(result, datetime.now())
                 self._present_result(result, loading=True)
 
@@ -2260,6 +2284,10 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             incoming = {row['code']: row for row in result.rows}
             unread_paths = set(self._selected_paths()).difference(result.block_members)
             for old in previous_rows:
+                if result.nonstocks and not result.active:
+                    old = self._fund_off_hours_reference(old, result.day.isoformat())
+                    if old is None:
+                        continue
                 code = old['code']
                 row = incoming.get(code)
                 if row is None:
@@ -2292,7 +2320,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             elif 'TDX请求失败' in result.error:
                 mode = 'TDX请求失败 · ' + mode
         elif result.full_refresh and not loading:
-            mode = 'TDX 全量请求完成 · ' + mode
+            mode = ('TDX 全量刷新 · ' if result.missing or result.error else 'TDX 全量刷新完成 · ') + mode
         if result.nonstocks and not result.total and not result.error:
             self._set_status('选中板块中没有 ETF、场内基金或指数')
             return
