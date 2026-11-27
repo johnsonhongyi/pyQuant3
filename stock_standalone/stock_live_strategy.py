@@ -3741,7 +3741,7 @@ class StockLiveStrategy:
                 ctrl = ResonanceFunnelController()
                 self._resonance_funnel = ctrl
 
-            hot_pool = getattr(fusion_shadow, "_hot_pool", None)
+            hot_pool = getattr(fusion_shadow, "hot_pool", None) or getattr(fusion_shadow, "_hot_pool", None)
             hot_pool_seats = getattr(hot_pool, "seats", None) if hot_pool is not None else None
             regime = fusion_shadow.current_regime(now_ts) if hasattr(fusion_shadow, "current_regime") else None
             last_veto = getattr(fusion_shadow, "last_veto_by_code", None)

@@ -493,7 +493,7 @@ def check_regime_gate(
 
 
 def _is_20cm(code: str) -> bool:
-    return str(code).startswith(("300", "301", "688", "689"))
+    return str(code).startswith(("300", "301", "688", "689", "920"))
 
 
 def check_funnel_hard_veto(
@@ -999,3 +999,426 @@ class ResonanceFunnelController:
                 self._emitted_today.append(cand)
                 accepted.append(cand)
         return accepted
+
+    def step_v3_routes(
+        self,
+        df_snap: Optional[pd.DataFrame],
+        stock_contexts: Dict[str, Dict[str, Any]],
+        regime: Any = None,
+        last_veto_by_code: Optional[Dict[str, Tuple[float, str]]] = None,
+        now_ts: Optional[float] = None,
+        hhmm_override: Optional[int] = None,
+        trade_date: Optional[str] = None,
+        shadow_only: bool = True,
+        ledger: Any = None,
+    ) -> List["V3RouteDecision"]:
+        """V3 统一路由步进器：默认全量记录影子决策（观察/可参与/错过/撤销/否决），受预算去重管控。"""
+        ts_val = float(now_ts if now_ts is not None else time.time())
+        lt = time.localtime(ts_val)
+        day = trade_date or time.strftime("%Y-%m-%d", lt)
+        hhmm = int(hhmm_override) if hhmm_override is not None else (lt.tm_hour * 100 + lt.tm_min)
+
+        decisions = evaluate_v3_entry_routes(
+            df_snap=df_snap,
+            stock_contexts=stock_contexts,
+            regime=regime,
+            last_veto_by_code=last_veto_by_code,
+            now_ts=ts_val,
+            hhmm_int=hhmm,
+        )
+        if not decisions:
+            return []
+
+        record_v3_shadow_decisions(decisions, trade_date=day, ledger=ledger, now_ts=ts_val)
+        if shadow_only:
+            return []
+
+        accepted: List[V3RouteDecision] = []
+        with self._lock:
+            self._reset_day_if_needed(day)
+            for dec in decisions:
+                if dec.state != "ACTIONABLE":
+                    continue
+                if self._emitted_count >= self.max_daily_p1:
+                    break
+                key = (dec.code, f"v3:{dec.wave_id or dec.route_type}")
+                if key in self._emitted_keys:
+                    continue
+                self._emitted_keys.add(key)
+                self._emitted_count += 1
+                accepted.append(dec)
+        return accepted
+
+
+# ---------------------------------------------------------------------------
+# 5. V3 三条正交买点路线（强股守位 / 破位收复 / 潮汐首发与首回踩）+ 动态买区
+# ---------------------------------------------------------------------------
+_STATE_PRIORITY = {
+    "ACTIONABLE": 5,
+    "PRE_ARMED": 4,
+    "MISSED": 3,
+    "REVOKED": 2,
+    "VETOED": 1,
+}
+
+_V3_ROUTE_KINDS = {
+    "hold_support": "HOLD_SUPPORT_CONFIRMED",
+    "reclaim": "RECLAIM_CONFIRMED",
+    "tide_launch": "TIDE_VANGUARD_LAUNCH",
+}
+
+_ALLOWED_LAUNCH_ROLES = frozenset({"排头兵", "容量核心", "总龙头", "夺旗", "VANGUARD", "CAPACITY_CORE"})
+
+
+@dataclass
+class V3RouteDecision:
+    code: str
+    name: str
+    route_type: str  # "hold_support" | "reclaim" | "tide_launch"
+    signal_kind: str
+    state: str       # "PRE_ARMED" | "ACTIONABLE" | "MISSED" | "REVOKED" | "VETOED"
+    priority_tier: str  # "P1_ACTION" | "P2_WATCH"
+    trigger_price: float
+    buy_lo: float
+    buy_hi: float
+    invalid_price: float
+    expire_min: int
+    ask1: float = 0.0
+    ask1_vol: float = 0.0
+    bid1: float = 0.0
+    vwap: float = 0.0
+    role_label: str = ""
+    wave_id: str = ""
+    reason: str = ""
+    veto_reason: str = ""
+    quote_depth_missing: bool = False
+    wait_first_pullback: bool = False
+    fast_confirm_shadow: bool = False
+    sources: List[str] = field(default_factory=list)
+
+
+def _ceil_cent(val: float) -> float:
+    return math.ceil(float(val) * 100.0 - 1e-9) / 100.0
+
+
+def _floor_cent(val: float) -> float:
+    return math.floor(float(val) * 100.0 + 1e-9) / 100.0
+
+
+def compute_dynamic_buy_zone(
+    code: str,
+    anchor: float,
+    vwap: float = 0.0,
+    invalid_price: float = 0.0,
+    route_type: str = "hold_support",
+) -> Dict[str, Any]:
+    """按板别(10cm vs 20cm/30cm)与风险距/VWAP偏离约束计算向内取分的有效动态买区。"""
+    c6 = _norm_code(code)
+    wide = _is_20cm(c6)
+    anc = float(anchor or 0.0)
+    if anc <= 0.0:
+        return {"buy_lo": 0.0, "buy_hi": 0.0, "valid": False, "is_wide_board": wide}
+
+    vwap_v = float(vwap or 0.0)
+    inv_v = float(invalid_price or 0.0)
+    rt = str(route_type or "hold_support").strip().lower()
+
+    if rt in ("hold_support", "reclaim"):
+        lo_mult = 0.995 if wide else 0.997
+        hi_mult = 1.012 if wide else 1.008
+        raw_lo = anc * lo_mult
+        raw_hi = anc * hi_mult
+        if vwap_v > 0.0:
+            raw_hi = min(raw_hi, vwap_v * (1.018 if wide else 1.012))
+    else:
+        raw_lo = anc
+        caps = [anc * (1.015 if wide else 1.010)]
+        if inv_v > 0.0:
+            caps.append(inv_v * (1.035 if wide else 1.025))
+        if vwap_v > 0.0:
+            caps.append(vwap_v * (1.018 if wide else 1.012))
+        raw_hi = min(caps)
+
+    buy_lo = _ceil_cent(raw_lo)
+    buy_hi = _floor_cent(raw_hi)
+    return {
+        "buy_lo": buy_lo,
+        "buy_hi": buy_hi,
+        "valid": buy_lo > 0.0 and buy_lo <= buy_hi,
+        "is_wide_board": wide,
+    }
+
+
+def _extract_l1_depth(row: Dict[str, Any], fallback_price: float) -> Tuple[float, float, float, bool]:
+    ask1 = _safe_float(row.get("ask1") or row.get("s1_p") or row.get("a1_p"), 0.0)
+    ask1_vol = _safe_float(row.get("ask1_vol") or row.get("s1_v") or row.get("a1_v"), 0.0)
+    bid1 = _safe_float(row.get("bid1") or row.get("b1_p"), 0.0)
+    missing = ask1 <= 0.0
+    if missing:
+        ask1 = float(fallback_price or 0.0)
+    return ask1, ask1_vol, bid1, missing
+
+
+def _evaluate_single_v3_route(
+    code: str,
+    name: str,
+    route_type: str,
+    ctx: Dict[str, Any],
+    price: float,
+    day_low: float,
+    pct: float,
+    vwap: float,
+    ask1: float,
+    ask1_vol: float,
+    bid1: float,
+    depth_missing: bool,
+    regime: Any,
+    last_veto_by_code: Optional[Dict[str, Tuple[float, str]]],
+    now_ts: float,
+) -> V3RouteDecision:
+    sig_kind = _V3_ROUTE_KINDS[route_type]
+    wave_id = str(ctx.get("wave_id") or f"{route_type}:{code}")
+    role_label = str(ctx.get("role_label") or "")
+    supp = _safe_float(ctx.get("support_anchor") or ctx.get("prev_low"), 0.0)
+    inv_px = _safe_float(ctx.get("invalid_price") or (supp * 0.995 if supp > 0 else 0.0), 0.0)
+    anchor = _safe_float(ctx.get("breakout_price") or ctx.get("platform_high") or supp, 0.0)
+    d0_ok = bool(ctx.get("d0_anomaly") or ctx.get("is_capacity_core") or ctx.get("is_leader"))
+    amt_ratio = _safe_float(ctx.get("same_clock_amt_ratio"), 1.0)
+
+    def _mk(
+        state: str,
+        reason: str,
+        veto_reason: str = "",
+        zone: Optional[Dict[str, Any]] = None,
+        expire_min: int = 3,
+        wait_pullback: bool = False,
+        fast_shadow: bool = False,
+    ) -> V3RouteDecision:
+        z = zone or {"buy_lo": 0.0, "buy_hi": 0.0}
+        return V3RouteDecision(
+            code=code,
+            name=name,
+            route_type=route_type,
+            signal_kind=sig_kind,
+            state=state,
+            priority_tier="P1_ACTION" if state == "ACTIONABLE" else "P2_WATCH",
+            trigger_price=price,
+            buy_lo=float(z.get("buy_lo") or 0.0),
+            buy_hi=float(z.get("buy_hi") or 0.0),
+            invalid_price=inv_px,
+            expire_min=expire_min,
+            ask1=ask1,
+            ask1_vol=ask1_vol,
+            bid1=bid1,
+            vwap=vwap,
+            role_label=role_label,
+            wave_id=wave_id,
+            reason=reason,
+            veto_reason=veto_reason,
+            quote_depth_missing=depth_missing,
+            wait_first_pullback=wait_pullback,
+            fast_confirm_shadow=fast_shadow,
+            sources=[route_type],
+        )
+
+    # 通用硬否决（涨停封死/严重跌破/过热/最近融合否决）
+    vetoed, v_reason = check_funnel_hard_veto(
+        code, pct=pct, price=price, vwap=vwap, last_veto_by_code=last_veto_by_code, now_ts=now_ts
+    )
+    if vetoed:
+        return _mk("VETOED", f"hard_veto:{v_reason}", veto_reason=v_reason)
+
+    zone = compute_dynamic_buy_zone(code, anchor or price, vwap=vwap, invalid_price=inv_px, route_type=route_type)
+    exec_px = ask1 if ask1 > 0.0 else price
+
+    if route_type == "hold_support":
+        if not d0_ok:
+            return _mk("VETOED", "missing_d0_or_core_qualification", veto_reason="missing_d0_or_core")
+        if supp <= 0.0:
+            return _mk("VETOED", "missing_support_anchor", veto_reason="missing_support_anchor")
+        if (day_low > 0.0 and day_low < supp * 0.995) or price < supp * 0.995:
+            return _mk("REVOKED", "support_broken", veto_reason="support_broken", zone=zone)
+        if amt_ratio > 0.85:
+            return _mk("VETOED", f"volume_not_shrunk:{amt_ratio:.2f}", veto_reason="volume_not_shrunk", zone=zone)
+        if _safe_float(ctx.get("rel_vs_sector"), 0.0) < 0.0:
+            return _mk("VETOED", "weaker_than_sector", veto_reason="weaker_than_sector", zone=zone)
+
+        confirmed = bool(ctx.get("support_confirmed", False))
+        if not confirmed:
+            if (price - supp) / supp <= 0.015:
+                return _mk("PRE_ARMED", "near_support_pre_armed", zone=zone)
+            return _mk("VETOED", "awaiting_support_confirmation", veto_reason="unconfirmed", zone=zone)
+        if zone["valid"] and zone["buy_lo"] <= exec_px <= zone["buy_hi"]:
+            return _mk("ACTIONABLE", f"强股守位确认(缩量{amt_ratio:.0%})", zone=zone)
+        return _mk("MISSED", "price_outside_buy_zone", zone=zone, wait_pullback=True)
+
+    if route_type == "reclaim":
+        if not d0_ok:
+            return _mk("VETOED", "missing_d0_or_core_qualification", veto_reason="missing_d0_or_core")
+        if supp <= 0.0:
+            return _mk("VETOED", "missing_support_anchor", veto_reason="missing_support_anchor")
+        if bool(ctx.get("reclaim_cooled")) or bool(ctx.get("rebroken_unrecovered")):
+            return _mk("REVOKED", "second_breach_cooldown", veto_reason="second_breach_cooldown", zone=zone)
+        if _safe_float(ctx.get("max_breach_pct"), 0.0) > 3.5:
+            return _mk("REVOKED", "breach_too_deep", veto_reason="breach_too_deep", zone=zone)
+        if amt_ratio > 0.85:
+            return _mk("VETOED", f"volume_not_shrunk:{amt_ratio:.2f}", veto_reason="volume_not_shrunk", zone=zone)
+
+        bars = int(ctx.get("reclaim_confirm_bars") or 0)
+        higher_low = bool(ctx.get("higher_low", False))
+        fast_shadow = bool(bars >= 1 and ctx.get("fast_30s_held"))
+        if bars < 2 or not higher_low:
+            if price >= supp * 0.998:
+                return _mk("PRE_ARMED", "reclaim_forming_pre_armed", zone=zone, fast_shadow=fast_shadow)
+            return _mk("VETOED", "awaiting_two_bar_reclaim", veto_reason="unconfirmed", zone=zone, fast_shadow=fast_shadow)
+        if zone["valid"] and zone["buy_lo"] <= exec_px <= zone["buy_hi"]:
+            return _mk("ACTIONABLE", f"破位收复两根确认(缩量{amt_ratio:.0%})", zone=zone, fast_shadow=fast_shadow)
+        return _mk("MISSED", "reclaim_outside_buy_zone", zone=zone, wait_pullback=True, fast_shadow=fast_shadow)
+
+    # route_type == "tide_launch"
+    if not bool(ctx.get("tide_confirmed")):
+        return _mk("VETOED", "tide_not_confirmed", veto_reason="tide_not_confirmed", zone=zone, expire_min=2)
+    if role_label not in _ALLOWED_LAUNCH_ROLES and not bool(ctx.get("is_capacity_core")) and not bool(ctx.get("is_leader")):
+        return _mk("VETOED", "follower_blocked", veto_reason="follower_blocked", zone=zone, expire_min=2)
+    gate_ok, gate_msg = check_regime_gate(
+        regime,
+        is_core_leader=bool(ctx.get("is_leader") or ctx.get("is_capacity_core") or role_label in ("排头兵", "总龙头", "容量核心")),
+        open_low_confirmed=bool(ctx.get("open_low_confirmed")),
+    )
+    if not gate_ok:
+        return _mk("VETOED", gate_msg, veto_reason=gate_msg, zone=zone, expire_min=2)
+    if zone["valid"] and zone["buy_lo"] <= exec_px <= zone["buy_hi"]:
+        return _mk("ACTIONABLE", f"潮汐首发[{role_label or '核心'}]", zone=zone, expire_min=2)
+    return _mk("MISSED", "tide_launch_outside_buy_zone", zone=zone, expire_min=2, wait_pullback=True)
+
+
+def evaluate_v3_entry_routes(
+    df_snap: Optional[pd.DataFrame],
+    stock_contexts: Dict[str, Dict[str, Any]],
+    regime: Any = None,
+    last_veto_by_code: Optional[Dict[str, Tuple[float, str]]] = None,
+    now_ts: Optional[float] = None,
+    hhmm_int: int = 1435,
+) -> List[V3RouteDecision]:
+    """评估 V3 三条正交买点路线，并在同股同波次内归并为唯一主卡。"""
+    if not stock_contexts or df_snap is None or getattr(df_snap, "empty", True):
+        return []
+
+    norm_contexts = {_norm_code(k): (v or {}) for k, v in stock_contexts.items() if _norm_code(k)}
+    rows_map = _build_snap_lookup(df_snap, norm_contexts.keys())
+    if not rows_map:
+        return []
+
+    ts_val = float(now_ts if now_ts is not None else time.time())
+    merged: Dict[Tuple[str, str], V3RouteDecision] = {}
+
+    for code, ctx in norm_contexts.items():
+        row = rows_map.get(code)
+        if not row:
+            continue
+        price, _open_px, day_low, _high_px, pct, vwap, _vol, _amt, row_name = _extract_row_quote(row)
+        if price <= 0.0:
+            continue
+        vwap_eff = vwap if vwap > 0.0 else _safe_float(ctx.get("vwap"), 0.0)
+        ask1, ask1_vol, bid1, depth_missing = _extract_l1_depth(row, price)
+        name = row_name or str(ctx.get("name") or code)
+
+        routes = ctx.get("routes")
+        if not routes:
+            rt_single = str(ctx.get("route_type") or "").strip().lower()
+            routes = [rt_single] if rt_single in _V3_ROUTE_KINDS else ["hold_support"]
+
+        for rt in routes:
+            rt_norm = str(rt).strip().lower()
+            if rt_norm not in _V3_ROUTE_KINDS:
+                continue
+            dec = _evaluate_single_v3_route(
+                code=code,
+                name=name,
+                route_type=rt_norm,
+                ctx=ctx,
+                price=price,
+                day_low=day_low,
+                pct=pct,
+                vwap=vwap_eff,
+                ask1=ask1,
+                ask1_vol=ask1_vol,
+                bid1=bid1,
+                depth_missing=depth_missing,
+                regime=regime,
+                last_veto_by_code=last_veto_by_code,
+                now_ts=ts_val,
+            )
+            key = (code, dec.wave_id)
+            prev = merged.get(key)
+            if prev is None:
+                merged[key] = dec
+            else:
+                all_sources = list(dict.fromkeys(prev.sources + dec.sources))
+                if _STATE_PRIORITY.get(dec.state, 0) > _STATE_PRIORITY.get(prev.state, 0):
+                    dec.sources = all_sources
+                    merged[key] = dec
+                else:
+                    prev.sources = all_sources
+
+    out = list(merged.values())
+    out.sort(key=lambda d: (-_STATE_PRIORITY.get(d.state, 0), d.code))
+    return out
+
+
+def record_v3_shadow_decisions(
+    decisions: Iterable[V3RouteDecision],
+    trade_date: str,
+    ledger: Any = None,
+    owner: str = "ats",
+    now_ts: Optional[float] = None,
+) -> int:
+    """将 V3 路由决策（含观察/错过/撤销/否决及瞬时盘口 ask1/ask1_vol）幂等写入 Spool 留痕。"""
+    items = list(decisions or ())
+    if not items:
+        return 0
+    try:
+        from ats.unified_signal_ledger import get_unified_ledger
+
+        active_ledger = ledger or get_unified_ledger()
+    except Exception:
+        return 0
+
+    ts_val = float(now_ts if now_ts is not None else time.time())
+    written = 0
+    for dec in items:
+        ev = {
+            "event_id": f"v3:{trade_date}:{dec.code}:{dec.wave_id}:{dec.state}",
+            "trade_date": trade_date,
+            "ts": ts_val,
+            "source": "v3_strategy",
+            "code": dec.code,
+            "name": dec.name,
+            "route_id": f"v3:{dec.route_type}",
+            "signal_kind": dec.signal_kind,
+            "priority_tier": dec.priority_tier,
+            "price": float(dec.trigger_price or 0.0),
+            "detail": {
+                "state": dec.state,
+                "route_type": dec.route_type,
+                "sources": list(dec.sources),
+                "buy_lo": dec.buy_lo,
+                "buy_hi": dec.buy_hi,
+                "invalid_price": dec.invalid_price,
+                "expire_min": dec.expire_min,
+                "ask1": dec.ask1,
+                "ask1_vol": dec.ask1_vol,
+                "bid1": dec.bid1,
+                "vwap": dec.vwap,
+                "quote_depth_missing": dec.quote_depth_missing,
+                "wait_first_pullback": dec.wait_first_pullback,
+                "fast_confirm_shadow": dec.fast_confirm_shadow,
+                "role_label": dec.role_label,
+                "wave_id": dec.wave_id,
+                "reason": dec.reason,
+                "veto_reason": dec.veto_reason,
+            },
+        }
+        if active_ledger.append_spool_event(owner, ev):
+            written += 1
+    return written

@@ -7,6 +7,18 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 20:24 【V3方案第3步(工作包B)：双层否决+双角色判定+A1/A2/B三路线及盘口影子留痕落地】(`stock_standalone/ats/fusion/engine.py`, `stock_standalone/ats/fusion/vanguard.py`, `stock_standalone/ats/resonance_funnel.py`, `stock_standalone/stock_live_strategy.py`, `stock_standalone/tests/test_v3_strategy_package_b.py`)
+- [x] **【先期中文版本提交已完成】**：已提交本地版本 `0aafd8cc`（13 个文件，含 V3 方案定稿、包 A 潮汐底座、20cm/10cm 差异化硬止损与热榜席位 `P2_WATCH` 降噪）。
+- [x] **【拆分 `FusionEngine.veto_of` 双层否决器（解放 A1/A2 路线）】**：
+  - 拆出 `common_veto_of`（通用底线）、`momentum_veto_of`（追强专用：`3V<10V`、低开杀跌、水下诱多等）与 `pullback_route_veto_of`（回撤守位/破位收复专用：校验 D0 异动/容量核心前置资格、冻结支撑位、二次破位冷却、刺破深度 `<=3.5%`、均价偏离 `<=2.5%`）；默认追强兼容原行为，`hold_support` / `reclaim` 彻底不再被 `3V<10V` 误杀。
+- [x] **【升级 `ats/fusion/vanguard.py` 先锋与容量核心双角色判定】**：
+  - 新增 `LABEL_CAPACITY_CORE`（`90.0`）与 `classify_wave_role()` / `SectorClock.evaluate_wave_role()`：实现“先锋”（`rank<=2`, `gap<=5m`, 同伴响应 `>=3`, 去自身正超额）与“容量核心”（板块事前成交额前 20% + 两次独立承接 + 同伴响应，不要求进尾段 Top 5）分离判定，跟风股禁升 P1。
+- [x] **【落地 `ats/resonance_funnel.py` V3 三路线、动态买区与盘口影子留痕】**：
+  - 新增 `compute_dynamic_buy_zone()`（按 10cm vs 20cm/30cm 分档、向内取分、结合风险距与 VWAP 偏离约束）与 `V3RouteDecision`；
+  - 新增 `evaluate_v3_entry_routes()` 落地 **A1 强股守位 (`HOLD_SUPPORT_CONFIRMED`)**、**A2 破位收复 (`RECLAIM_CONFIRMED`)**、**B 潮汐首发 (`TIDE_VANGUARD_LAUNCH`)** 与 `PRE_ARMED / ACTIONABLE / MISSED / REVOKED / VETOED` 状态机，支持同股同波次双路线去重归并并输出单主卡；
+  - 新增 `record_v3_shadow_decisions()` 与 `ResonanceFunnelController.step_v3_routes(shadow_only=True)` 全量留痕触发瞬时 `ask1 / ask1_vol / bid1 / vwap` 到台账 Spool，并顺手修复 `stock_live_strategy.py` `_step_resonance_funnel` 优先读取 `fusion_shadow.hot_pool`。
+- [x] **【实测验证】**：`py_compile` 退出码 `0`；`test_v3_strategy_package_b.py` 等 5 个测试文件（排除 `test_structure_opportunity_model.py` 中 1 个既有旧失修测试 `test_end_to_end_pipeline_penetration`）**42 passed, 0 failed**。
+
 ## 2026-11-27 20:10 【实施方案V3定稿 + 全局潮汐底座修复 + 20cm/10cm硬止损与热榜席位P2降噪】(`stock_standalone/docs/tasks/2026-11-27_2005_梯度擒龙与全局潮汐全面升级实施方案V3.md`, `stock_standalone/ats/fusion/market_tide.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/unified_signal_ledger.py`, `stock_standalone/ats/fusion/hot_pool.py`, `stock_standalone/tests/test_market_tide_foundation.py`, `stock_standalone/tests/test_unified_ledger_and_exit_guard.py`)
 - [x] **【清理暂存并定稿《梯度擒龙与全局潮汐全面升级实施方案 V3》】**：
   - 取消暂存脏文件 `count.ini`；在 `1938` 规范顶部挂载 V3 修订说明，统一收口 5 处系统级策略冲突、7 处草稿工程漏洞、全周期多日 VWAP + 多日分时记忆底座，并明确 `HotPool`（梯度热榜）与 `route_scorecard`（红黑榜）均为资源库与结构记忆素材，盘中仅放行清晰的三类高价值信号（`P0_PROTECT` / `P1_ACTION` / 轻提示 `HOLD_DIVERGENCE`）。

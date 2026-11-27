@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Tuple
 
 LABEL_PRIME = "总龙头"
 LABEL_VANGUARD = "排头兵"
+LABEL_CAPACITY_CORE = "容量核心"
 LABEL_STRIKE = "冲锋队"
 LABEL_FLAG = "夺旗"
 LABEL_FOLLOW = "跟风"
@@ -40,6 +41,7 @@ LAUNCH_PCT = 1.0
 LABEL_SCORE = {
     LABEL_PRIME: 98.0,
     LABEL_VANGUARD: 92.0,
+    LABEL_CAPACITY_CORE: 90.0,
     LABEL_FLAG: 88.0,
     LABEL_STRIKE: 78.0,
     LABEL_LONE: 55.0,
@@ -59,6 +61,9 @@ class LeadInfo:
     temporal_strength: float = 1.0 # 时间结构强度 0.0~1.0 (启动早=1.0，滞后跟风衰减)
     label: str = LABEL_LONE
     score: float = 50.0
+    is_capacity_core: bool = False
+    peer_response_n: int = 0
+    peer_ex_self_alpha: float = 0.0
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -67,6 +72,9 @@ class LeadInfo:
             "is_prime_leader": self.is_prime_leader,
             "temporal_strength": round(self.temporal_strength, 2),
             "label": self.label, "lead_score": round(self.score, 1),
+            "is_capacity_core": self.is_capacity_core,
+            "peer_response_n": self.peer_response_n,
+            "peer_ex_self_alpha": round(self.peer_ex_self_alpha, 3),
         }
 
 
@@ -141,6 +149,117 @@ class SectorClock:
         info.is_prime_leader = is_prime_leader
         info.label, info.score, info.temporal_strength = classify(rank, lead_gap, len(order), is_flag, is_prime_leader)
         return info
+
+    def evaluate_wave_role(
+        self,
+        code: str,
+        sector: str,
+        peer_response_n: int,
+        peer_ex_self_alpha: float,
+        is_prime_leader: bool = False,
+        sector_amount_pct_rank: float = 1.0,
+        prev_amount_yuan: float = 0.0,
+        support_holds: int = 0,
+        is_sector_top20_amount: bool = False,
+    ) -> LeadInfo:
+        """结合板块内启动顺序、同伴响应、去自身超额与事前流动性，判定波次双角色。"""
+        c6 = str(code).zfill(6)
+        sec = sector or ""
+        order = self._order.get(sec) or []
+        first_ts = self._launch.get((sec, c6))
+        rank = self._rank.get(sec, {}).get(c6, 0)
+        sector_first_ts = order[0][0] if order else (first_ts or 0.0)
+        lead_gap = max(0.0, (first_ts - sector_first_ts) / 60.0) if (first_ts is not None and order) else 999.0
+        is_flag = self._flag.get(sec) == c6
+        info = classify_wave_role(
+            code=c6,
+            sector=sec,
+            rank=rank,
+            lead_gap_min=lead_gap,
+            peer_response_n=peer_response_n,
+            peer_ex_self_alpha=peer_ex_self_alpha,
+            is_flag=is_flag,
+            is_prime_leader=is_prime_leader,
+            sector_amount_pct_rank=sector_amount_pct_rank,
+            prev_amount_yuan=prev_amount_yuan,
+            support_holds=support_holds,
+            is_sector_top20_amount=is_sector_top20_amount,
+        )
+        info.sector_n = len(order)
+        return info
+
+
+def classify_wave_role(
+    code: str,
+    sector: str,
+    rank: int,
+    lead_gap_min: float,
+    peer_response_n: int,
+    peer_ex_self_alpha: float,
+    is_flag: bool = False,
+    is_prime_leader: bool = False,
+    sector_amount_pct_rank: float = 1.0,
+    prev_amount_yuan: float = 0.0,
+    support_holds: int = 0,
+    is_sector_top20_amount: bool = False,
+) -> LeadInfo:
+    """波次双角色判定（与尾段涨幅 Top 5 解耦）：分离先锋、容量核心、冲锋与跟风。"""
+    c6 = str(code).zfill(6)
+    p_resp = int(peer_response_n or 0)
+    ex_alpha = float(peer_ex_self_alpha or 0.0)
+    rk = int(rank or 0)
+    gap = float(lead_gap_min if lead_gap_min is not None else 999.0)
+
+    is_cap_core = bool(
+        (is_sector_top20_amount or (0.0 < float(sector_amount_pct_rank or 1.0) <= 0.20 and float(prev_amount_yuan or 0.0) >= 5e8))
+        and int(support_holds or 0) >= 2
+        and p_resp >= 2
+        and ex_alpha > 0.0
+    )
+
+    if rk == 1 and gap <= 2.0:
+        t_str = 1.0
+    elif rk > 0 and rk <= 2 and gap <= 5.0:
+        t_str = 0.90
+    elif rk > 0 and rk <= 5 and gap <= 10.0:
+        t_str = 0.72
+    elif is_cap_core:
+        t_str = 0.85
+    elif gap <= 30.0:
+        t_str = 0.45
+    else:
+        t_str = 0.25
+
+    if is_prime_leader:
+        label, score, t_str = LABEL_PRIME, LABEL_SCORE[LABEL_PRIME], 1.0
+    elif 0 < rk <= 2 and gap <= 5.0 and p_resp >= 3 and ex_alpha > 0.0:
+        label, score, t_str = LABEL_VANGUARD, LABEL_SCORE[LABEL_VANGUARD], max(0.90, t_str)
+    elif is_cap_core:
+        label, score, t_str = LABEL_CAPACITY_CORE, LABEL_SCORE[LABEL_CAPACITY_CORE], max(0.85, t_str)
+    elif is_flag and 0 < rk <= 3 and p_resp >= 3 and ex_alpha > 0.0:
+        label, score, t_str = LABEL_FLAG, LABEL_SCORE[LABEL_FLAG], max(0.85, t_str)
+    elif 0 < rk <= 5 and gap <= 10.0 and p_resp >= 3 and ex_alpha > 0.0:
+        label, score = LABEL_STRIKE, LABEL_SCORE[LABEL_STRIKE]
+    elif gap > 10.0 or rk > 5:
+        label, score, t_str = LABEL_FOLLOW, LABEL_SCORE[LABEL_FOLLOW], min(0.35, t_str)
+    else:
+        label = LABEL_LONE
+        score = LABEL_SCORE[LABEL_LONE] + (8.0 if is_flag else 0.0)
+
+    return LeadInfo(
+        code=c6,
+        sector=sector or "",
+        rank=rk,
+        lead_gap_min=gap,
+        is_flag=bool(is_flag),
+        is_prime_leader=bool(is_prime_leader),
+        temporal_strength=t_str,
+        label=label,
+        score=min(100.0, score),
+        is_capacity_core=is_cap_core,
+        peer_response_n=p_resp,
+        peer_ex_self_alpha=ex_alpha,
+    )
 
 
 def classify(rank: int, lead_gap_min: float, sector_n: int, is_flag: bool, is_prime_leader: bool = False) -> Tuple[str, float, float]:

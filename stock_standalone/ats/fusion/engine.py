@@ -524,15 +524,15 @@ def penalty_of(event: SignalEvent, regime: Optional[MarketRegime], params: Optio
 
 
 # ---------------------------------------------------------------------------
-# 否决器
+# 否决器（双层拆分：通用底线 vs 追强专用 vs 回撤守位/破位收复专用）
 # ---------------------------------------------------------------------------
-def veto_of(
+def common_veto_of(
     event: SignalEvent,
     regime: Optional[MarketRegime],
     today: str = "",
     params: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """硬否决：直接 L0，不参与打分。"""
+    """通用底线硬否决：行情有效性、结构失效线、极端偏差与流动性，全路线共用。"""
     v_cfg = dict(DEFAULT_VETO)
     v_cfg.update(params or {})
 
@@ -549,7 +549,21 @@ def veto_of(
         return "跌破底台{:.2f}".format(event.base_support)
     if event.sbc_supp > 0 and event.price < event.sbc_supp * 0.995:
         return "跌破SBC支撑{:.2f}".format(event.sbc_supp)
+    if event.bias_pct() > v_cfg["max_bias_pct"]:
+        return "追高透支(偏离均价{:+.1f}%)".format(event.bias_pct())
+    if regime is not None and regime.stage == STAGE_EBB and not event.is_leader:
+        return "退潮期非龙头"
+    if 0 < event.amount_wan < v_cfg["min_amount_wan"]:
+        return "流动性不足({:.0f}万)".format(event.amount_wan)
+    return ""
 
+
+def momentum_veto_of(
+    event: SignalEvent,
+    regime: Optional[MarketRegime],
+    params: Optional[Dict[str, Any]] = None,
+) -> str:
+    """追强路线专用否决：均线空头排列、低开杀跌、水下诱多、10V/前高受阻与水下运行。"""
     vwap10_val = float(event.vwap_10d or event.extra.get("vwap10") or 0.0)
     day_high_val = max(float(event.day_high or 0.0), float(event.extra.get("day_high") or 0.0), float(event.price))
 
@@ -586,13 +600,57 @@ def veto_of(
 
     if event.price < event.vwap * 0.998:
         return "水下运行(现价{:.2f}低于均价{:.2f})".format(event.price, event.vwap)
-    if event.bias_pct() > v_cfg["max_bias_pct"]:
-        return "追高透支(偏离均价{:+.1f}%)".format(event.bias_pct())
-    if regime is not None and regime.stage == STAGE_EBB and not event.is_leader:
-        return "退潮期非龙头"
-    if 0 < event.amount_wan < v_cfg["min_amount_wan"]:
-        return "流动性不足({:.0f}万)".format(event.amount_wan)
     return ""
+
+
+def pullback_route_veto_of(
+    event: SignalEvent,
+    regime: Optional[MarketRegime],
+    route_mode: str = "hold_support",
+    params: Optional[Dict[str, Any]] = None,
+) -> str:
+    """回撤守位/破位收复路线专用门禁：不被 3V<10V 误杀，但严控前置资格、支撑与二次破位。"""
+    has_qual = bool(
+        event.extra.get("d0_anomaly")
+        or event.extra.get("is_capacity_core")
+        or event.is_leader
+    )
+    if not has_qual:
+        return "缺少D0异动或容量核心前置资格"
+
+    supp = float(event.extra.get("support_anchor") or event.base_support or event.sbc_supp or 0.0)
+    if supp <= 0.0:
+        return "缺少冻结支撑位"
+    if event.price < supp * 0.995:
+        return "跌破冻结支撑位{:.2f}".format(supp)
+
+    if route_mode == "reclaim":
+        if bool(event.extra.get("reclaim_cooled")):
+            return "二次破位冷却锁定"
+        if float(event.extra.get("max_breach_pct") or 0.0) > 3.5:
+            return "破位刺破深度过大(>3.5%)"
+
+    if event.bias_pct() > 2.5:
+        return "回撤承接路线偏离均价过热"
+    return ""
+
+
+def veto_of(
+    event: SignalEvent,
+    regime: Optional[MarketRegime],
+    today: str = "",
+    params: Optional[Dict[str, Any]] = None,
+    route_mode: Optional[str] = None,
+) -> str:
+    """硬否决：按 route_mode 分流（momentum 默认走追强全检；hold_support/reclaim 走回撤承接门禁）。"""
+    common_msg = common_veto_of(event, regime, today=today, params=params)
+    if common_msg:
+        return common_msg
+
+    mode = str(route_mode or event.extra.get("route_mode") or "momentum").strip().lower()
+    if mode in ("hold_support", "reclaim"):
+        return pullback_route_veto_of(event, regime, route_mode=mode, params=params)
+    return momentum_veto_of(event, regime, params=params)
 
 
 # ---------------------------------------------------------------------------
@@ -974,6 +1032,12 @@ class FusionEngine:
             struct_evs.append("🧭首动先锋(早盘领先全板块)")
         elif not is_prime_leader and lead_gap_v >= 10.0 and lead_lbl_v in ("冲锋队", "跟风", "无导向"):
             struct_evs.append("⚠️同板块滞后跟风(落后龙头{:.0f}min·防回落)".format(lead_gap_v))
+
+        route_mode_v = str(event.extra.get("route_mode") or "momentum").strip().lower()
+        if route_mode_v == "hold_support":
+            struct_evs.append("路线:强股守位")
+        elif route_mode_v == "reclaim":
+            struct_evs.append("路线:破位收复")
 
         evidence = (struct_evs + n_pos + n_sup + n_itn + n_reg + n_rel + n_pen)[:8]
 
