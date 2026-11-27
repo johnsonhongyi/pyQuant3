@@ -7,6 +7,21 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 20:39 【V3方案第4-5步(工作包C+D)：3D潮汐极限性能渲染+独立顶层窗+5份打包注册+四大零容忍门禁验收】(\stock_standalone/ats/fusion/market_tide.py\, \stock_standalone/ats/ui/market_tide_dialog.py\, \stock_standalone/ats/ui/main_window.py\, \stock_standalone/tests/test_market_tide_ui_and_perf.py\, \stock_standalone/tests/test_v3_package_d_gate.py\, 5份打包脚本)
+- [x] **【先期 Commit #2 已完成】**：工作包 B 已提交本地版本 d3dd20b\（6 个文件，含双层否决、双角色与 A1/A2/B 三路线）。
+- [x] **【全局实时 3D 潮汐极限性能优化（工作包 C）】**：
+  - \ts/fusion/market_tide.py\：aw_vol\ / aw_amt\ 改为 \loat32\，预计算全天防抖纵轴 \day_peak\，\snapshot()\ 按 \ersion\ 复用只读大矩阵副本并新增 \TideSource.release_memory()\ 释放大缓存。
+  - \ts/ui/market_tide_dialog.py\ 落地 4 级加速架构：① \O(1)\ 向量化 p.cumsum\ 前缀和缺测断线切片缓存；② 拖拽旋转/滑块拖轴 \LOD\（背景抽样 96 线×40 点，静态 180 线×80 点，松手 80ms 恢复全精度，Top 5 与选中板块始终 100% 全精度）；③ 背景网格+背景线离屏 \QPixmap\ 缓存，\_proj_cache\ 与 \selected\ 彻底解耦；④ 两阶段前景优先碰撞检测，并新增行业/概念分榜过滤与成分股双击 \link_stock_cb\ 联动及红绿涨跌配色。
+  - \ts/ui/main_window.py\ 将 \MarketTideDialog\ 解耦为 \parent=None\ 独立顶层窗并补齐主窗退出清理；5 份打包脚本（\instock_MonitorTK*.spec\ ×2、uitka_build_*.bat\ ×3）全部注册 \ts.fusion.market_tide\ 与 \ts.ui.market_tide_dialog\。
+- [x] **【5,500 股 × 388 板块 × 242 分钟真机可见窗口满载压测实测】**（\	ests/test_market_tide_ui_and_perf.py\，**2 passed**）：
+  - 全天冷构建：**409.3ms** | 首帧全精度：**45.08ms** | 松手恢复全精度：**23.88ms** | 总内存增量：**64.6MB**
+  - 单分钟 5,500 股全市场增量+重算+snapshot：\p50=0.51ms\, **\p95=0.75ms\**, \p99=0.87ms\（预算 \<=1000ms\）
+  - 3D 连续旋转（LOD）：\p50=12.79ms\, **\p95=16.66ms\**, \p99=18.12ms\（预算 \<=33ms\）
+  - 拖轴游标 + 双表联动刷新：\p50=19.29ms\, **\p95=23.91ms\**, \p99=26.86ms\（预算 \<=33ms\）
+  - 点击前景优先碰撞命中 + 明细表切换：\p50=16.06ms\, **\p95=32.01ms\**, \p99=38.95ms\（预算 \<=100ms\）
+- [x] **【四大零容忍放行门禁验收（工作包 D）】**（\	ests/test_v3_package_d_gate.py\ 等 5 个非 Qt 套件 **29 passed, 0 failed**）：
+  - 零时间穿越（拒收 \observed > seconds\、午休断窗不拼、补价严格拒未来价）、零区外可买（\ACTIONABLE\ 必满足 \uy_lo <= ask1 <= buy_hi\）、零同波双端重播、零原 P0 漏报（10cm \-3.5%\ / 20cm \-5.0%\）及热榜席位降噪（100 席位变动 + 2 形态确认仅放行 2 次，降噪 ~98%）。
+
 ## 2026-11-27 20:24 【V3方案第3步(工作包B)：双层否决+双角色判定+A1/A2/B三路线及盘口影子留痕落地】(`stock_standalone/ats/fusion/engine.py`, `stock_standalone/ats/fusion/vanguard.py`, `stock_standalone/ats/resonance_funnel.py`, `stock_standalone/stock_live_strategy.py`, `stock_standalone/tests/test_v3_strategy_package_b.py`)
 - [x] **【先期中文版本提交已完成】**：已提交本地版本 `0aafd8cc`（13 个文件，含 V3 方案定稿、包 A 潮汐底座、20cm/10cm 差异化硬止损与热榜席位 `P2_WATCH` 降噪）。
 - [x] **【拆分 `FusionEngine.veto_of` 双层否决器（解放 A1/A2 路线）】**：

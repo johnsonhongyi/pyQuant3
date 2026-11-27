@@ -8273,6 +8273,13 @@ class ATSMainWindow(QMainWindow):
             except Exception:
                 pass
 
+        tide_win = getattr(self, 'market_tide_dialog', None)
+        if tide_win and not isdeleted(tide_win):
+            try:
+                tide_win.close()
+            except Exception:
+                pass
+
         if hasattr(self, 'daily_limit_up_dialog') and self.daily_limit_up_dialog and not isdeleted(self.daily_limit_up_dialog):
             try:
                 self.daily_limit_up_dialog.close()
@@ -9014,10 +9021,17 @@ class ATSMainWindow(QMainWindow):
         return dialog
 
     def open_market_tide(self):
+        if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return None
+        from PyQt6.sip import isdeleted
         from ats.ui.market_tide_dialog import MarketTideDialog
         dialog = getattr(self, "market_tide_dialog", None)
-        if dialog is None:
-            dialog = self.market_tide_dialog = MarketTideDialog(self)
+        if dialog is None or isdeleted(dialog):
+            dialog = self.market_tide_dialog = MarketTideDialog(
+                parent=None,
+                df_provider=lambda: getattr(self, "current_df", None),
+                link_stock_cb=lambda c, n="": self.link_stock(c, n),
+            )
         dialog.showNormal()
         dialog.raise_()
         dialog.activateWindow()

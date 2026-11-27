@@ -187,14 +187,17 @@ class TideDay:
 
         shape = (len(MINUTES), len(self.codes))
         self.raw = np.full(shape, np.nan, dtype=np.float32)
-        self.raw_vol = np.full(shape, np.nan, dtype=np.float64)
-        self.raw_amt = np.full(shape, np.nan, dtype=np.float64)
+        self.raw_vol = np.full(shape, np.nan, dtype=np.float32)
+        self.raw_amt = np.full(shape, np.nan, dtype=np.float32)
         self.stamps = np.full(shape, -1, dtype=np.int32)
         self.latest = -1
         self.last_quote = -1
         self.live_count = 0
         self.dirty = set()
         self.version = 0
+        self.day_peak = 0.8
+        self._cached_snap_version = -1
+        self._cached_heavy_mats: Optional[Dict[str, np.ndarray]] = None
 
         self.strength = np.full(shape, np.nan, dtype=np.float32)
         self.prices = self.raw.copy()
@@ -377,11 +380,30 @@ class TideDay:
             self.heat[t] = np.where(eligible, sums / np.maximum(n, 1), np.nan)
             self.breadth[t] = np.where(eligible, 100 * up / np.maximum(n, 1), np.nan)
             self.count[t] = n
+        finite_heat = np.abs(self.heat[np.isfinite(self.heat)])
+        if finite_heat.size:
+            q995 = float(np.percentile(finite_heat, 99.5))
+            hmax = float(finite_heat.max())
+            self.day_peak = max(0.8, min(hmax, max(q995 * 1.05, 0.8)))
+        else:
+            self.day_peak = 0.8
         self.version += 1
         return True
 
-    def snapshot(self):
-        # 独立发布，Qt 拖轴时后台不会改写该帧。
+    def snapshot(self, include_heavy: bool = True):
+        # 轻量热表每次安全拷贝 (<0.5MB)；只读大矩阵按 version 复用只读副本，避免无谓拷贝 ~25MB。
+        if include_heavy and (self._cached_heavy_mats is None or self._cached_snap_version != self.version):
+            mats = {
+                'strength': self.strength.copy(),
+                'prices': self.prices.copy(),
+                'volumes': self.raw_vol.copy(),
+                'amounts': self.raw_amt.copy(),
+            }
+            for arr in mats.values():
+                arr.setflags(write=False)
+            self._cached_heavy_mats = mats
+            self._cached_snap_version = self.version
+        heavy = self._cached_heavy_mats if include_heavy and self._cached_heavy_mats is not None else {}
         return dict(
             day=self.day,
             roster=self.roster,
@@ -396,14 +418,15 @@ class TideDay:
             live=self.live_count,
             start=self.start,
             version=self.version,
+            day_peak=self.day_peak,
             market_valid=self.market_valid.copy(),
             heat=self.heat.copy(),
             breadth=self.breadth.copy(),
             count=self.count.copy(),
-            strength=self.strength.copy(),
-            prices=self.prices.copy(),
-            volumes=self.raw_vol.copy(),
-            amounts=self.raw_amt.copy(),
+            strength=heavy.get('strength'),
+            prices=heavy.get('prices'),
+            volumes=heavy.get('volumes'),
+            amounts=heavy.get('amounts'),
         )
 
 
@@ -430,6 +453,14 @@ class TideSource:
         self.days = ()
         self._industry_map: Optional[Dict[str, str]] = None
         self._live_frames_by_day: Dict[str, List[Tuple[pd.DataFrame, float]]] = {}
+
+    def release_memory(self) -> None:
+        """关闭窗口时释放大矩阵与缓存引用，下次打开自动重新加载。"""
+        self.cache = {}
+        self.signature = None
+        self.model = None
+        self.last_frame = None
+        self._live_frames_by_day.clear()
 
     def _get_industry_map(self) -> Dict[str, str]:
         if not self.include_industry:
