@@ -1,17 +1,20 @@
 """Bound diagnostic checkpoints and coalesce noncritical evaluation writes."""
 import gzip
 import json
+import logging
 import os
 import tempfile
 import threading
 import time
 from collections import OrderedDict
 from ats.archive_policy import ARCHIVE_INTERVAL, archive_window
+from ats.persistence_lock import DirectoryBusy, directory_write_lock
 from safe_copy import safe_deepcopy
 
 CHECKPOINT_LIMIT = 64
 WRITE_INTERVAL = ARCHIVE_INTERVAL
 RECOVERY_JOURNAL_NAME = '.ats_archive_recovery.json.gz'
+_archive_logger = logging.getLogger('ATS.ArchiveCache')
 
 
 def recovery_journal_path(root):
@@ -143,6 +146,7 @@ class EvaluationStore:
         self._recovery_active = False
         self._recovery_unresolved = []
         self._recovery_load_error = False
+        self._last_busy_warning = {}
 
     @staticmethod
     def _latest_write_ts(path):
@@ -523,9 +527,18 @@ class EvaluationStore:
         success = True
         if archive_window()[0] != 'close':
             return False
+        busy_checkpoints = set()
         for path, value in self.pending(force=force):
             if not force and archive_window()[0] is None:
                 break
+            checkpoint_dir = os.path.join(os.path.dirname(path), '.archive-checkpoint')
+            checkpoint_key = os.path.normcase(checkpoint_dir)
+            if checkpoint_key in busy_checkpoints:
+                continue
+            if not force:
+                stamp = self._latest_write_ts(path)
+                if stamp and time.time() - stamp < WRITE_INTERVAL:
+                    continue
             with self._lock:
                 entry = self._cache.get(path, {})
                 writer = entry.get('writer')
@@ -535,9 +548,10 @@ class EvaluationStore:
             if writer is None:
                 success = False
                 continue
+            checkpoint_acquired = False
             try:
-                from ats.persistence_lock import directory_write_lock
-                with directory_write_lock(os.path.join(os.path.dirname(path), '.archive-checkpoint')):
+                with directory_write_lock(checkpoint_dir):
+                    checkpoint_acquired = True
                     window, day = archive_window()
                     if window != 'close':
                         success = False
@@ -556,7 +570,6 @@ class EvaluationStore:
                             resolved_from = value
                             value = merged
                         else:
-                            import logging
                             now_mono = time.monotonic()
                             should_warn = False
                             with self._lock:
@@ -569,7 +582,7 @@ class EvaluationStore:
                                 else:
                                     should_warn = True
                             if should_warn:
-                                logging.getLogger('ATS.ArchiveCache').error(
+                                _archive_logger.error(
                                     'Archive conflict retained for recovery: %s', path)
                             success = False
                             continue
@@ -581,10 +594,19 @@ class EvaluationStore:
                     self.committed(path, value, written is not False, original=original, resolved_from=resolved_from)
                 if on_commit is not None and written is not False:
                     on_commit(value)
+            except DirectoryBusy:
+                success = False
+                busy_dir = os.path.dirname(path) if checkpoint_acquired else checkpoint_dir
+                if not checkpoint_acquired:
+                    busy_checkpoints.add(checkpoint_key)
+                busy_key = os.path.normcase(busy_dir)
+                now = time.monotonic()
+                if now - self._last_busy_warning.get(busy_key, float('-inf')) >= 300:
+                    self._last_busy_warning[busy_key] = now
+                    _archive_logger.warning('Archive deferred (write lock busy): directory=%s path=%s', busy_dir, path)
             except Exception:
                 success = False
-                import logging
-                logging.getLogger('ATS.ArchiveCache').exception('Archive deferred: %s', path)
+                _archive_logger.exception('Archive deferred: %s', path)
         return success
 
     def committed(self, path, value, written=True, original=None, resolved_from=None):

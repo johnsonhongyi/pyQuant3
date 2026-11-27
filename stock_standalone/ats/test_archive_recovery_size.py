@@ -123,19 +123,20 @@ def test_concurrent_version_conflict_keeps_pending_journal(tmp_path, monkeypatch
     monkeypatch.setattr(cache.EvaluationStore, '_latest_write_ts', staticmethod(lambda path: 0))
     path = str(tmp_path / 'state.json')
     journal = str(tmp_path / 'recovery.json.gz')
-    write_json_gzip(path, {'value': 'base'})
+    # Dictionary conflicts are mergeable. Use a snapshot that cannot be merged.
+    write_json_gzip(path, ['base'])
     original = _store()
-    original.put(path, {'value': 'pending'}, write_json_gzip)
-    write_json_gzip(path, {'value': 'peer'})
+    original.put(path, ['pending'], write_json_gzip)
+    write_json_gzip(path, ['peer', 'other'])
     assert not original.flush(require_clean=True)
     assert original.persist_recovery(journal)
     restored = _store()
     assert restored.restore_recovery(journal) == 0
     assert restored.persist_recovery(journal)
     with gzip.open(journal, 'rt', encoding='utf-8') as source:
-        assert json.load(source)['entries'][0]['value'] == {'value': 'pending'}
+        assert json.load(source)['entries'][0]['value'] == ['pending']
     with gzip.open(path + '.gz', 'rt', encoding='utf-8') as source:
-        assert json.load(source) == {'value': 'peer'}
+        assert json.load(source) == ['peer', 'other']
 
 
 def test_invalid_recovery_entry_survives_other_entry_commit(tmp_path, monkeypatch):

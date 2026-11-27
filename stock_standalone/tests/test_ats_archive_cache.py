@@ -3,6 +3,8 @@ import builtins
 import gzip
 import json
 import os
+import subprocess
+import sys
 import threading
 from datetime import date
 from datetime import datetime, timezone, timedelta
@@ -50,6 +52,65 @@ def test_cache_defers_compresses_and_obeys_closing_gate(tmp_path, monkeypatch):
     clock[0] += module.WRITE_INTERVAL; wall[0] += module.WRITE_INTERVAL
     restarted.flush()
     with gzip.open(path + '.gz', 'rt', encoding='utf-8') as stream: assert json.load(stream) == {'value': 4}
+
+
+def test_busy_checkpoint_retries_once_per_directory_and_preserves_pending(tmp_path, monkeypatch, caplog):
+    from next_day_anomaly_watch import _persist_archive
+
+    monkeypatch.setattr(module, 'archive_window', lambda: ('close', '2026-11-27'))
+    store = module.EvaluationStore()
+    store._started = True
+    checkpoint_dir = str(tmp_path / 'shared' / '.archive-checkpoint')
+    paths = [str(tmp_path / folder / filename) for folder, filename in (
+        ('shared', 'next_day_anomaly_watch_2026-11-27.json'),
+        ('shared', 'next_day_anomaly_stats_2026-11-27.json'),
+        ('other', 'next_day_anomaly_stats_2026-11-27.json'),
+    )]
+    recent_path = str(tmp_path / 'recent' / 'archive.json')
+    receipts = []
+    for index, path in enumerate(paths):
+        store.put(path, {'record': index}, _persist_archive, receipts.append)
+    store.put(recent_path, {'record': 3}, write_json_gzip, receipts.append)
+    write_json_gzip(recent_path, {'peer': 1})
+
+    lock_attempts = []
+    lock = module.directory_write_lock
+
+    def track_lock(directory):
+        lock_attempts.append(directory)
+        return lock(directory)
+
+    monkeypatch.setattr(module, 'directory_write_lock', track_lock)
+    holder_script = (
+        'import sys\n'
+        'from ats.persistence_lock import directory_write_lock\n'
+        'with directory_write_lock(sys.argv[1]):\n'
+        '    print("ready", flush=True)\n'
+        '    sys.stdin.read()\n'
+    )
+    with subprocess.Popen([sys.executable, '-c', holder_script, checkpoint_dir],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+        try:
+            assert holder.stdout.readline().strip() == 'ready'
+            for _ in range(2):
+                lock_attempts.clear()
+                assert store.flush() is False
+                assert lock_attempts.count(checkpoint_dir) == 1
+                assert not any(Path(path).parent.name == 'recent' for path in lock_attempts)
+            assert receipts == [{'record': 2}]
+            assert all(store._cache[path]['dirty'] for path in paths[:2])
+            warnings = [record for record in caplog.records if 'write lock busy' in record.message]
+            assert len(warnings) == 1 and warnings[0].exc_info is None
+        finally:
+            holder.stdin.close()
+    assert holder.returncode == 0
+
+    assert store.flush() is True
+    assert receipts == [{'record': 2}, {'record': 0}, {'record': 1}]
+    assert not any(store._cache[path]['dirty'] for path in paths)
+    for index, path in enumerate(paths):
+        with gzip.open(path + '.gz', 'rt', encoding='utf-8') as stream:
+            assert json.load(stream) == {'record': index}
 
 
 def test_coalesced_record_changed_during_checkpoint_remains_pending(tmp_path, monkeypatch):
