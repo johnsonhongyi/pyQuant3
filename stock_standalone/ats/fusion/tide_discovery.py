@@ -143,15 +143,15 @@ class TideStructure:
         with np.errstate(divide='ignore', invalid='ignore'):
             moves = np.diff(model.prices[short_start:t + 1], axis=0) / model.prices[short_start:t] * 100
         moves = np.where(np.isfinite(moves), moves, 0)
-        efficiency = np.clip(moves.sum(axis=0) / np.maximum(np.abs(moves).sum(axis=0), pulse_scale), 0, 1)
+        efficiency = np.minimum(np.maximum(moves.sum(axis=0) / np.maximum(np.abs(moves).sum(axis=0), pulse_scale), 0.0), 1.0)
         risk_distance = np.where(tracked & (support > 0), (px / support - 1) * 100, np.maximum(vb, 0))
         local_distance = np.where(np.isfinite(local_floor), (px / local_floor - 1) * 100, np.maximum(vb, 0))
         compact = 1 / (1 + np.maximum(risk_distance, 0) / max(0.7, 1.35 * pulse_scale))
-        healthy = 1 / (1 + np.nan_to_num(drawdown, nan=1.5) / max(0.6, 1.5 * pulse_scale))
+        healthy = 1 / (1 + np.where(np.isfinite(drawdown), drawdown, 1.5) / max(0.6, 1.5 * pulse_scale))
         structure = (
             25 * _positive_score(short_alpha, pulse_scale) + 16 * _positive_score(relative, max(0.6, relative_scale))
             + 18 * efficiency + 16 * healthy + 15 * compact
-            + 10 * np.clip((vb + 0.3) / 0.6, 0, 1)
+            + 10 * np.minimum(np.maximum((vb + 0.3) / 0.6, 0.0), 1.0)
         )
         wave_age = t - self.stock_wave[t]
         early = tracked & (self.stock_wave[t] >= session_start) & (wave_age <= 5)
@@ -161,12 +161,12 @@ class TideStructure:
                                                | (local_distance >= max(2.5, 3.4 * pulse_scale))))
         timing = (
             26 * _positive_score(pulse, pulse_scale) + 14 * _positive_score(short_alpha, pulse_scale)
-            + 22 * early * np.clip(1 - wave_age / 9, 0, 1)
+            + 22 * early * np.minimum(np.maximum(1 - wave_age / 9, 0.0), 1.0)
             + 20 * np.where(tracked, (wins + 1) / (samples + 3), 0)
             + 18 * np.where(rebound_good, 1.0, compact)
         )
         # 报价过旧不会继续抬高时间分；失效留在复盘表，退出进场梯队。
-        timing *= np.clip(1 - np.maximum(0, now_sec - seen - 180) / 480, 0, 1)
+        timing *= np.minimum(np.maximum(1 - np.maximum(0, now_sec - seen - 180) / 480, 0.0), 1.0)
         self.stock_tier[t] = np.select(
             [tracked & broken, extended, rebound_good, early, tracked & (self.stock_phase[t] == 3),
              tracked & (samples >= 2)],
@@ -183,24 +183,36 @@ class TideStructure:
         relative, vb = model.cum_strength[t], model.vwap_bias_stock[t]
         # 需要独立股票响应，最大贡献股从扩散超额中剔除。
         responders = fresh & (relative > max(0.12, relative_scale * 0.48)) & (vb >= 0.12)
-        if hasattr(model, 'sector_sum'):
+        alpha_stk = np.where(fresh, np.where(np.isfinite(relative), relative, 0.0), 0.0).astype(np.float32)
+        alpha = alpha_stk[stock]
+        started_stk = (setup | (new & responders & (pulse >= pulse_scale)))
+        if hasattr(model, 'sector_sum_batch'):
+            X4 = np.column_stack((
+                responders.astype(np.float32),
+                fresh.astype(np.float32),
+                alpha_stk,
+                started_stk.astype(np.float32),
+            ))
+            S4 = model.sector_sum_batch(X4)
+            peers = S4[:, 0]
+            fresh_n = S4[:, 1]
+            total = S4[:, 2]
+            started = S4[:, 3]
+        elif hasattr(model, 'sector_sum'):
             peers = model.sector_sum(responders[stock].astype(np.float64))
             fresh_n = model.sector_sum(fresh[stock].astype(np.float64))
-            alpha_stk = np.where(fresh, np.where(np.isfinite(relative), relative, 0.0), 0.0).astype(np.float32)
-            alpha = alpha_stk[stock]
             total = model.sector_sum(alpha.astype(np.float64))
+            started = model.sector_sum(started_stk[stock].astype(np.float64))
         else:
             peers = np.bincount(sid, weights=responders[stock], minlength=n)
             fresh_n = np.bincount(sid, weights=fresh[stock], minlength=n)
-            alpha = np.where(fresh[stock], relative[stock], 0).astype(np.float32, copy=False)
             total = np.bincount(sid, weights=alpha, minlength=n)
+            started = np.bincount(sid, weights=started_stk[stock], minlength=n)
         alpha_inf = np.where(fresh[stock], alpha, np.float32(-np.inf))
         highest = model.sector_max(alpha_inf, default=-np.inf) if hasattr(model, 'sector_max') else np.full(n, -np.inf, dtype=np.float32)
         if not hasattr(model, 'sector_max'):
             np.maximum.at(highest, sid, alpha_inf)
         ex_lead = (total - highest) / np.maximum(fresh_n - 1, 1)
-        started_stk = (setup | (new & responders & (pulse >= pulse_scale)))
-        started = model.sector_sum(started_stk[stock].astype(np.float64)) if hasattr(model, 'sector_sum') else np.bincount(sid, weights=started_stk[stock], minlength=n)
         breadth = peers / np.maximum(fresh_n, 1)
         eligible = (fresh_n >= 8) & (fresh_n >= 0.70 * model.sizes)
         market_response = responders.sum() / max(1, fresh.sum())
@@ -235,10 +247,14 @@ class TideStructure:
             [2, 3, 1, 4],
         )
         s_st = self.stock_structure[t]
-        structure_stk = np.where(np.isfinite(s_st), s_st, 0.0)
+        structure_stk = np.where(np.isfinite(s_st), s_st, 0.0).astype(np.float32)
         active = np.isin(self.stock_tier[t], (1, 2, 3))
-        if hasattr(model, 'sector_sum'):
-            collective = model.sector_sum(structure_stk[stock]) / np.maximum(fresh_n, 1)
+        if hasattr(model, 'sector_sum_batch'):
+            S2 = model.sector_sum_batch(np.column_stack((structure_stk, active.astype(np.float32))))
+            collective = S2[:, 0] / np.maximum(fresh_n, 1)
+            available = S2[:, 1] / np.maximum(fresh_n, 1)
+        elif hasattr(model, 'sector_sum'):
+            collective = model.sector_sum(structure_stk[stock].astype(np.float64)) / np.maximum(fresh_n, 1)
             available = model.sector_sum(active[stock].astype(np.float64)) / np.maximum(fresh_n, 1)
         else:
             collective = np.bincount(sid, weights=structure_stk[stock], minlength=n) / np.maximum(fresh_n, 1)

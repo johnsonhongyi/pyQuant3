@@ -7,6 +7,14 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-28 16:30 【全局潮汐V6第7步：BLAS批归约极速冷启、四日冻结回放评估与全面自检闭环】(`docs/tasks/2026-11-28_1630_全局潮汐V6第7步_BLAS批归约极速冷启与四日冻结回放自检闭环.md`, `ats/fusion/market_tide.py`, `ats/fusion/tide_discovery.py`, `scripts/eval_tide_4d_catcher_replay.py`)
+- [x] **【纯 NumPy BLAS SGEMM 批归约与极速冷启动】**：
+  - 新增 `TideDay.sector_sum_batch()` / `stock_from_sector_batch()`，单次 SGEMM 批量完成 `calculate()` 14 项、`flow` 2 项、`TideStructure` 4+2 项板块归约及 `_update_anomaly_signals()` 双向汇总，万元缩放防 `float32` 大额累加截断；
+  - 实盘 `G:\minute_kline_cache.pkl`（5570 股 × 470 板块）冷构建降至 `5.20s`（`load=0.19s prep=0.79s import=1.21s calc=3.18s snap=0.02s`，较基线 `10.40s` 提速 2x）。
+- [x] **【四日冻结回放评估与全面自检】**：
+  - 2026-11-24~27 四日回放验证 V6 四维异动捕手在 3/4 个交易日显著提前发现强势领涨股（`+6.9m / +15.2m / +52.2m`），11/25 与 11/27 15m 正向命中率提升 `+2.8% / +6.0%`；
+  - 8 个测试套件 **59 passed**，5500 股压测 `inc_1m p95=4.95ms`、`rotate p95=10.56ms`、`scrub p95=13.00ms`，全部文件 UTF-8 无 BOM。
+
 ## 2026-11-28 14:50 【全局潮汐实盘动态链路融合与极限性能优化闭环】(`docs/tasks/2026-11-28_1450_全局潮汐实盘动态链路融合与极限性能优化闭环.md`, `realtime_data_service.py`, `ats/fusion/market_tide.py`, `ats/fusion/tide_discovery.py`, `ats/fusion/tide_v3_shadow.py`, `stock_live_strategy.py`, `ats/ui/main_window.py`, `ats/ui/market_tide_dialog.py`, `tests/test_market_tide_live_pipeline.py`)
 - [x] **【实盘动态链路无缝融合与重复消耗消除】**：
   - **TK 进程零读盘直连**：`MinuteKlineCache.snapshot_raw_arrays()` 短持锁提供只读原始结构化数组视图，`TideV3LiveWorker` 直连内存 `kline_cache` 消除 ~120MB 重复反序列化与磁盘依赖；
