@@ -183,20 +183,28 @@ class TideStructure:
         relative, vb = model.cum_strength[t], model.vwap_bias_stock[t]
         # 需要独立股票响应，最大贡献股从扩散超额中剔除。
         responders = fresh & (relative > max(0.12, relative_scale * 0.48)) & (vb >= 0.12)
-        peers = np.bincount(sid, weights=responders[stock], minlength=n)
-        fresh_n = np.bincount(sid, weights=fresh[stock], minlength=n)
-        alpha = np.where(fresh[stock], relative[stock], 0).astype(np.float32, copy=False)
-        total = np.bincount(sid, weights=alpha, minlength=n)
+        if hasattr(model, 'sector_sum'):
+            peers = model.sector_sum(responders[stock].astype(np.float64))
+            fresh_n = model.sector_sum(fresh[stock].astype(np.float64))
+            alpha_stk = np.where(fresh, np.where(np.isfinite(relative), relative, 0.0), 0.0).astype(np.float32)
+            alpha = alpha_stk[stock]
+            total = model.sector_sum(alpha.astype(np.float64))
+        else:
+            peers = np.bincount(sid, weights=responders[stock], minlength=n)
+            fresh_n = np.bincount(sid, weights=fresh[stock], minlength=n)
+            alpha = np.where(fresh[stock], relative[stock], 0).astype(np.float32, copy=False)
+            total = np.bincount(sid, weights=alpha, minlength=n)
         alpha_inf = np.where(fresh[stock], alpha, np.float32(-np.inf))
         highest = model.sector_max(alpha_inf, default=-np.inf) if hasattr(model, 'sector_max') else np.full(n, -np.inf, dtype=np.float32)
         if not hasattr(model, 'sector_max'):
             np.maximum.at(highest, sid, alpha_inf)
         ex_lead = (total - highest) / np.maximum(fresh_n - 1, 1)
-        started = np.bincount(sid, weights=(setup | (new & responders & (pulse >= pulse_scale)))[stock], minlength=n)
+        started_stk = (setup | (new & responders & (pulse >= pulse_scale)))
+        started = model.sector_sum(started_stk[stock].astype(np.float64)) if hasattr(model, 'sector_sum') else np.bincount(sid, weights=started_stk[stock], minlength=n)
         breadth = peers / np.maximum(fresh_n, 1)
         eligible = (fresh_n >= 8) & (fresh_n >= 0.70 * model.sizes)
         market_response = responders.sum() / max(1, fresh.sum())
-        spread_floor = float(np.clip(market_response + 0.08, 0.33, 0.52))
+        spread_floor = min(0.52, max(0.33, float(market_response) + 0.08))
         spreads = eligible & (peers >= 4) & (breadth >= spread_floor) & (ex_lead > 0.12)
         prev = max(0, t - 1)
         old_coverage = self._coverage[max(session_start, t - 5)]
@@ -226,10 +234,15 @@ class TideStructure:
              ignition | (spreads & (first >= 0)), eligible & ~spreads & (previous_phase >= 2)],
             [2, 3, 1, 4],
         )
-        structure_stock = np.nan_to_num(self.stock_structure[t, stock], nan=0.0)
-        collective = np.bincount(sid, weights=structure_stock, minlength=n) / np.maximum(fresh_n, 1)
+        s_st = self.stock_structure[t]
+        structure_stk = np.where(np.isfinite(s_st), s_st, 0.0)
         active = np.isin(self.stock_tier[t], (1, 2, 3))
-        available = np.bincount(sid, weights=active[stock], minlength=n) / np.maximum(fresh_n, 1)
+        if hasattr(model, 'sector_sum'):
+            collective = model.sector_sum(structure_stk[stock]) / np.maximum(fresh_n, 1)
+            available = model.sector_sum(active[stock].astype(np.float64)) / np.maximum(fresh_n, 1)
+        else:
+            collective = np.bincount(sid, weights=structure_stk[stock], minlength=n) / np.maximum(fresh_n, 1)
+            available = np.bincount(sid, weights=active[stock], minlength=n) / np.maximum(fresh_n, 1)
         act_timing = np.where(active[stock], self.stock_timing[t, stock], np.float32(0.0)).astype(np.float32, copy=False)
         if hasattr(model, 'sector_max'):
             leader = model.sector_max(act_timing, default=0.0)
@@ -238,12 +251,12 @@ class TideStructure:
             np.maximum.at(leader, sid, act_timing)
         structure = (
             0.47 * collective + 23 * _positive_score(ex_lead, max(0.7, relative_scale))
-            + 18 * breadth + 12 * np.clip(available / 0.4, 0, 1)
+            + 18 * breadth + 12 * np.minimum(np.maximum(available / 0.4, 0.0), 1.0)
         )
         timing = (
-            0.35 * leader + 23 * np.clip(expansion / 0.25, 0, 1)
-            + 21 * np.clip(started / np.maximum(3, 0.15 * fresh_n), 0, 1)
-            + 21 * np.clip((9 - (t - np.maximum(clock, ignition_clock))) / 9, 0, 1)
+            0.35 * leader + 23 * np.minimum(np.maximum(expansion / 0.25, 0.0), 1.0)
+            + 21 * np.minimum(np.maximum(started / np.maximum(3, 0.15 * fresh_n), 0.0), 1.0)
+            + 21 * np.minimum(np.maximum((9 - (t - np.maximum(clock, ignition_clock))) / 9, 0.0), 1.0)
             * ((spreads & (clock > 0)) | ignition)
         )
         self.sector_tier[t] = np.select(

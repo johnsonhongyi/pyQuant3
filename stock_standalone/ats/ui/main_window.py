@@ -5089,6 +5089,9 @@ class ATSMainWindow(QMainWindow):
             if watchlist is not None:
                 supply_watchlist_full(self.current_df)
                 watchlist.on_ipc_frame_updated()
+            tide_dlg = getattr(self, 'market_tide_dialog', None)
+            if tide_dlg is not None and not isdeleted(tide_dlg):
+                tide_dlg.on_ipc_frame_updated(self._market_ui_revision)
             self.lbl_ipc_status.setText("⚡IPC")
             self.lbl_ipc_status.setToolTip("IPC 通道: 🔌 实时接入中 (行情流就绪)")
             self.lbl_ipc_status.setStyleSheet("color: #00ff88; font-weight: bold; font-size: 8.5pt; padding: 0 1px;")
@@ -9032,6 +9035,7 @@ class ATSMainWindow(QMainWindow):
                 df_provider=lambda: getattr(self, "current_df", None),
                 link_stock_cb=lambda c, n="": self.link_stock(c, n),
                 detail_stock_cb=lambda c, n="": self.on_stock_clicked(c, n),
+                revision_provider=lambda: int(getattr(self, "_market_ui_revision", 0)),
             )
         dialog.showNormal()
         dialog.raise_()

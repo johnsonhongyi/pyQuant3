@@ -32,7 +32,7 @@ try:
 except Exception:
     get_app_root = get_conf_path = None
 
-from ats.fusion.market_tide import MINUTES, SPLIT, TideSource, minute_label
+from ats.fusion.market_tide import MINUTES, SPLIT, TideSource, _LiveQuoteBatch, minute_label
 from ats.fusion.tide_discovery import (
     SECTOR_TIERS, SIGNAL_LABELS, STOCK_PHASES, STOCK_TIERS,
     discovery_rank, industry_launch_candidates, recent_launches, signal_at, signals_at,
@@ -184,13 +184,24 @@ def _thermal_color(norm_val: float, alpha: int = 235) -> QColor:
     return c
 
 
+_KIND_MASK_CACHE: Dict[Tuple[int, str], Optional[np.ndarray]] = {}
+
+
 def _kind_mask(data: Optional[dict], filter_mode: str) -> Optional[np.ndarray]:
     if not data or filter_mode == 'all':
         return None
+    key = (id(data), filter_mode)
+    cached = _KIND_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
     kinds = data.get('sector_kinds')
     if not kinds:
         return None
-    return np.array([k == filter_mode for k in kinds], dtype=bool)
+    mask = np.array([k == filter_mode for k in kinds], dtype=bool)
+    if len(_KIND_MASK_CACHE) >= 16:
+        _KIND_MASK_CACHE.clear()
+    _KIND_MASK_CACHE[key] = mask
+    return mask
 
 
 def _metric_matrix(data: dict, metric_mode: str, slot: Optional[int] = None) -> Tuple[np.ndarray, float]:
@@ -1105,6 +1116,7 @@ class TidePlot(QWidget):
         filter_mode: str = 'all',
         metric_mode: str = 'vwap_bias',
         render_style: str = 'surface',
+        highlighted_sectors=None,
     ):
         data_changed = data is not self.data or (
             data is not None and self.data is not None and data.get('version') != self.data.get('version')
@@ -1122,6 +1134,10 @@ class TidePlot(QWidget):
         self.filter_mode = filter_mode or 'all'
         self.metric_mode = metric_mode or 'vwap_bias'
         self.render_style = render_style or 'surface'
+        if highlighted_sectors is not None:
+            values = [int(raw) for raw in highlighted_sectors if int(raw) >= 0]
+            if values != self.highlighted_sector_ids:
+                self.highlighted_sector_ids = values
         if data_changed:
             self._slice_key = None
             self._slice_cache = None
@@ -2497,12 +2513,17 @@ class MarketTideDialog(QDialog):
         link_stock_cb: Optional[Callable[[str, str], Any]] = None,
         detail_stock_cb: Optional[Callable[[str, str], Any]] = None,
         config_storage_path: Optional[str] = None,
+        revision_provider: Optional[Callable[[], int]] = None,
     ):
         super().__init__(None)
         self._host_ref = parent
         self._df_provider = df_provider
         self._link_stock_cb = link_stock_cb
         self._detail_stock_cb = detail_stock_cb
+        self._revision_provider = revision_provider
+        self._last_ingested_rev: Optional[int] = None
+        self._last_heartbeat_ts: float = 0.0
+        self._last_window_title: str = ''
         if config_storage_path:
             self._config_storage_path = str(config_storage_path)
         elif get_conf_path is not None and get_app_root is not None:
@@ -2524,7 +2545,7 @@ class MarketTideDialog(QDialog):
         self.resize(1360, 800)
         self.setStyleSheet(_DARK_QSS)
 
-        self.source = source or TideSource()
+        self.source = source or TideSource(reuse_snapshot_buffers=True)
         self.result = _Result()
         self.result.ready.connect(self._received)
         self.busy = False
@@ -2749,6 +2770,10 @@ class MarketTideDialog(QDialog):
         self.timer = QTimer(self)
         self.timer.setInterval(3000)
         self.timer.timeout.connect(self.refresh)
+        self._ipc_debounce_timer = QTimer(self)
+        self._ipc_debounce_timer.setSingleShot(True)
+        self._ipc_debounce_timer.setInterval(1200)
+        self._ipc_debounce_timer.timeout.connect(self.refresh)
         self.animation = QTimer(self)
         self.animation.setInterval(250)
         self.animation.timeout.connect(self._step)
@@ -2781,6 +2806,7 @@ class MarketTideDialog(QDialog):
         self.follow.toggled.connect(self._follow)
         self.play.toggled.connect(self._play)
         self.slider.sliderPressed.connect(self.plot.begin_lod_interaction)
+        self.slider.sliderReleased.connect(self.plot._finish_lod_interaction)
         self.slider.valueChanged.connect(self._draw)
         self.slider.actionTriggered.connect(self._on_slider_action)
         self.plot.lod_finished.connect(self._draw)
@@ -3495,6 +3521,8 @@ class MarketTideDialog(QDialog):
     def closeEvent(self, event):
         self._closing = True
         self.timer.stop()
+        if hasattr(self, '_ipc_debounce_timer'):
+            self._ipc_debounce_timer.stop()
         self.animation.stop()
         self.plot._lod_timer.stop()
         self.snap_timer.stop()
@@ -3580,7 +3608,41 @@ class MarketTideDialog(QDialog):
                 raw_df = None
         elif self._host_ref is not None:
             raw_df = getattr(self._host_ref, 'current_df', None)
-        if raw_df is not None and not getattr(raw_df, 'empty', True) and 'ticktime' in raw_df.columns:
+        if raw_df is None or getattr(raw_df, 'empty', True) or 'ticktime' not in raw_df.columns:
+            return None
+        p_col = next((c for c in ('trade', 'close', 'price') if c in raw_df.columns), None)
+        if p_col is None:
+            return None
+        # 提取 1D NumPy 轻量快照，免除主线程 5560×15 DataFrame BlockManager 复制开销
+        try:
+            codes = raw_df.index.astype(str).to_numpy(copy=True)
+            ticks = raw_df['ticktime'].to_numpy(copy=True)
+            price = np.asarray(raw_df[p_col].to_numpy(copy=True), dtype=np.float64)
+            t_date = str((getattr(raw_df, 'attrs', {}) or {}).get('trade_date', '') or '')[:10]
+            if not t_date and 'trade_date' in raw_df.columns:
+                try:
+                    t_date = str(raw_df['trade_date'].iloc[0])[:10]
+                except Exception:
+                    t_date = ''
+            op_arr = np.asarray(raw_df['open'].to_numpy(copy=True), dtype=np.float64) if 'open' in raw_df.columns else None
+            lo_arr = np.asarray(raw_df['low'].to_numpy(copy=True), dtype=np.float64) if 'low' in raw_df.columns else None
+            v_col = next((c for c in ('volume', 'vol') if c in raw_df.columns), None)
+            vo_arr = np.asarray(raw_df[v_col].to_numpy(copy=True), dtype=np.float64) if v_col else None
+            am_arr = np.asarray(raw_df['amount'].to_numpy(copy=True), dtype=np.float64) if 'amount' in raw_df.columns else None
+            lc_col = next((c for c in ('last_close', 'lastp1d', 'llastp', 'pre_close') if c in raw_df.columns), None)
+            lc_arr = np.asarray(raw_df[lc_col].to_numpy(copy=True), dtype=np.float64) if lc_col else None
+            return _LiveQuoteBatch(
+                codes=codes,
+                ticktime=ticks,
+                price=price,
+                trade_date=t_date,
+                open=op_arr,
+                low=lo_arr,
+                volume=vo_arr,
+                amount=am_arr,
+                last_close=lc_arr,
+            )
+        except Exception:
             cols = [
                 c
                 for c in (
@@ -3592,9 +3654,17 @@ class MarketTideDialog(QDialog):
             safe_df = raw_df[cols].copy()
             safe_df.attrs = dict(getattr(raw_df, 'attrs', {}) or {})
             return safe_df
-        return None
 
-    def refresh(self):
+    def on_ipc_frame_updated(self, revision: Optional[int] = None) -> None:
+        """事件驱动接收 IPC 新帧通知：版本号未变化或隐藏停靠时不触发主线程拷贝。"""
+        if self._closing or not self.isVisible() or bool(getattr(self, 'is_hidden_state', False)):
+            return
+        if revision is not None and self.frame is not None and revision == self._last_ingested_rev:
+            return
+        if not self._ipc_debounce_timer.isActive():
+            self._ipc_debounce_timer.start()
+
+    def refresh(self, *, force: bool = False):
         docked = bool(getattr(self, 'is_hidden_state', False))
         if docked and not self._closing:
             target_ms = self._docked_refresh_interval_ms()
@@ -3602,9 +3672,34 @@ class MarketTideDialog(QDialog):
                 self.timer.setInterval(target_ms)
         if self._closing or self.busy or (not self.isVisible() and not docked):
             return
+
+        cur_rev = None
+        if self._revision_provider is not None:
+            try:
+                cur_rev = int(self._revision_provider())
+            except Exception:
+                cur_rev = None
+
+        now_mono = time.monotonic()
+        if (
+            self.frame is not None
+            and not force
+            and cur_rev is not None
+            and cur_rev == self._last_ingested_rev
+        ):
+            # 帧版本未变更：绝对零拷贝跳过 _read_host_df()，仅每 15s 允许一次轻量信号/缓存心跳
+            if (now_mono - self._last_heartbeat_ts) < 15.0:
+                return
+            safe_df = None
+            self._last_heartbeat_ts = now_mono
+        else:
+            safe_df = self._read_host_df()
+            if safe_df is not None:
+                self._last_ingested_rev = cur_rev
+            self._last_heartbeat_ts = now_mono
+
         self.busy = True
         self.active_request = self.epoch
-        safe_df = self._read_host_df()
         self._job = _Read(
             self.source,
             self.day.currentData() or '',
@@ -3687,23 +3782,27 @@ class MarketTideDialog(QDialog):
         if mv is None:
             mv = int(d['market_valid'][slot]) if d.get('market_valid') is not None and 0 <= slot < len(d['market_valid']) else 0
         summary_parts: List[str] = []
-        dp_mat = d.get('day_pct_stock')
-        if dp_mat is not None and 0 <= slot < dp_mat.shape[0]:
-            dp_row = dp_mat[slot]
-            fin = dp_row[np.isfinite(dp_row)]
-            if len(fin):
-                up_pct = float((fin > 0.0).mean() * 100.0)
-                avg_dp = float(fin.mean())
-                summary_parts.append(f"涨{up_pct:.0f}% 均{avg_dp:+.2f}%")
-        if not summary_parts:
-            up_r = d.get('market_up_ratio')
-            if up_r is not None and 0 <= slot < len(up_r) and np.isfinite(up_r[slot]):
-                summary_parts.append(f"涨{float(up_r[slot]):.0f}%")
+        up_r = d.get('market_up_ratio')
+        avg_r = d.get('market_avg_pct')
+        up_v = float(up_r[slot]) if up_r is not None and 0 <= slot < len(up_r) and np.isfinite(up_r[slot]) else float('nan')
+        avg_v = float(avg_r[slot]) if avg_r is not None and 0 <= slot < len(avg_r) and np.isfinite(avg_r[slot]) else float('nan')
+        if np.isfinite(up_v) and np.isfinite(avg_v):
+            summary_parts.append(f"涨{up_v:.0f}% 均{avg_v:+.2f}%")
+        elif np.isfinite(up_v):
+            summary_parts.append(f"涨{up_v:.0f}%")
+        else:
+            dp_mat = d.get('day_pct_stock')
+            if dp_mat is not None and 0 <= slot < dp_mat.shape[0]:
+                dp_row = dp_mat[slot]
+                fin = dp_row[np.isfinite(dp_row)]
+                if len(fin):
+                    summary_parts.append(f"涨{float((fin > 0.0).mean() * 100.0):.0f}% 均{float(fin.mean()):+.2f}%")
         if not summary_parts:
             summary_parts.append(mode or '行情')
-        self.setWindowTitle(
-            f"全局资金潮汐 · VWAP水平尺 3D 地形与板块轮动雷达 | {' '.join(summary_parts)} (共 {mv} 只)"
-        )
+        new_title = f"全局资金潮汐 · VWAP水平尺 3D 地形与板块轮动雷达 | {' '.join(summary_parts)} (共 {mv} 只)"
+        if new_title != self._last_window_title:
+            self._last_window_title = new_title
+            self.setWindowTitle(new_title)
 
     def _follow(self, checked):
         if checked:
@@ -3812,14 +3911,14 @@ class MarketTideDialog(QDialog):
         render_style = self.style_box.currentData() or 'surface'
 
         self.clock.setText(minute_label(t))
-        self._update_market_window_title(d, t)
         self.plot.show_frame(d, t, k, mode, metric_mode, render_style)
         self._sync_plot_overlays(d)
 
-        now_ts = time.monotonic()
-        if not force_tables and self.plot._interacting and (now_ts - self._last_table_sync_ts) < 0.35:
+        # 交互拖拽（3D 旋转 / 时间轴滑块）期间优先保障 60fps 渲染，重型标题/捕手/双表推迟至 lod_finished 瞬间同步
+        if not force_tables and self.plot._interacting:
             return
-        self._last_table_sync_ts = now_ts
+        self._update_market_window_title(d, t)
+        self._last_table_sync_ts = time.monotonic()
 
         self.catch_strip.set_frame(d, t, k, _kind_mask(d, mode), pinned_tracks=self.pinned_tracks)
         auto_highlights = [

@@ -325,8 +325,8 @@ class TideV3Workflow:
 
 
 class TideV3LiveWorker:
-    def __init__(self, state_path=None):
-        self.source = TideSource(include_signals=False)
+    def __init__(self, state_path=None, memory_cache_provider=None):
+        self.source = TideSource(include_signals=False, memory_cache_provider=memory_cache_provider)
         self.workflow = TideV3Workflow()
         if state_path is None:
             from sys_utils import get_app_root

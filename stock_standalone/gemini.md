@@ -7,6 +7,15 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-28 14:50 【全局潮汐实盘动态链路融合与极限性能优化闭环】(`docs/tasks/2026-11-28_1450_全局潮汐实盘动态链路融合与极限性能优化闭环.md`, `realtime_data_service.py`, `ats/fusion/market_tide.py`, `ats/fusion/tide_discovery.py`, `ats/fusion/tide_v3_shadow.py`, `stock_live_strategy.py`, `ats/ui/main_window.py`, `ats/ui/market_tide_dialog.py`, `tests/test_market_tide_live_pipeline.py`)
+- [x] **【实盘动态链路无缝融合与重复消耗消除】**：
+  - **TK 进程零读盘直连**：`MinuteKlineCache.snapshot_raw_arrays()` 短持锁提供只读原始结构化数组视图，`TideV3LiveWorker` 直连内存 `kline_cache` 消除 ~120MB 重复反序列化与磁盘依赖；
+  - **盘中 `pkl` 落盘免重建与同分钟量额修复**：`TideSource.refresh()` 在同日盘中 `minute_kline_cache.pkl` 更新或内存缓存延迟就绪时仅执行 `import_cache(..., gap_fill_only=True)` 增量补洞，绝不销毁模型或丢失已累积 `raw_amt`；`import_frame()` 全矢量化并修复同分钟多帧量额增量漏算；
+  - **ATS 事件驱动与版本号防重**：`ATSMainWindow._handle_realtime_data()` 触发 `MarketTideDialog.on_ipc_frame_updated`，配合 `revision_provider` 门禁实现未变更 0 拷贝，变更时提取轻量 `_LiveQuoteBatch`；
+- [x] **【O(1) 增量计算、C 级 `sector_sum` 与 `scrub p95 < 33ms` 收敛】**：
+  - `_advance_cum_state()` 消除每帧 13 张 `float64` 全天临时阵（`-133MB`）；`sector_sum`（`np.add.reduceat`）替代 12 万元素 `np.bincount`；`snapshot(reuse_buffers=True)` 2 槽乒乓脏行拷贝；
+  - **自动化验证全绿（39/39 PASS）**：`5500` 股压测 `inc_1m p95=3.47ms`、`rotate p95=11.11ms`、`scrub p95=16.76ms`；实盘 `G:\minute_kline_cache.pkl`（5570 股×470 板块）冷构建 `10.40s → 5.84s`，全部文件 UTF-8 无 BOM。
+
 ## 2026-11-28 14:25 【全局潮汐V6第6步：3D扁平化双基线、四维异动捕手与磁吸后台保鲜提速闭环】(`docs/tasks/2026-11-28_1425_全局潮汐V6第6步_3D扁平化双基线_四维异动捕手与磁吸提速闭环.md`, `ats/fusion/market_tide.py`, `ats/fusion/tide_discovery.py`, `ats/fusion/tide_v3_shadow.py`, `ats/ui/market_tide_dialog.py`, `ats/ui/daily_limit_up_dialog.py`, `tests/test_market_tide_ui_and_perf.py`)
 - [x] **【3D地形扁平化去留白、3槽视角持久化与个股双基线】**：
   - `_get_slice()` 改用非对称 Z 轴 `(z_min, z_max)`，`_project_fn()` 居中压缩并按截面强弱分位数排序分桶；新增右键「常用视图位置 (持久化)」3 槽位；

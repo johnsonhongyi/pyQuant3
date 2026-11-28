@@ -5,12 +5,14 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import threading
 import time
 import warnings
 import zlib
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -21,11 +23,43 @@ from sys_utils import get_app_root
 
 
 MINUTES = np.r_[570:691, 780:901]
+_MINUTE_TO_SLOT = np.full(1440, -1, dtype=np.int16)
+_MINUTE_TO_SLOT[MINUTES] = np.arange(len(MINUTES), dtype=np.int16)
 SPLIT = 121
 WINDOW = 5
 HOLD_AGE = 540  # 适配生产 3 分钟采样间隔(中位180s/p90=240s) + 发布滞后，同时满足10分钟过期边界
 MAX_AGE = HOLD_AGE  # 向后兼容别名
 EQUITY = re.compile(r'(?:00[0-3]|30[01]|60[0135]|68[89]|920)\d{3}$')
+
+
+@dataclass
+class _LiveQuoteBatch:
+    """轻量 1D NumPy 实时行情快照容器，免除主线程 DataFrame 拷贝开销。"""
+    codes: np.ndarray
+    ticktime: Any
+    price: np.ndarray
+    trade_date: str = ''
+    open: Optional[np.ndarray] = None
+    low: Optional[np.ndarray] = None
+    volume: Optional[np.ndarray] = None
+    amount: Optional[np.ndarray] = None
+    last_close: Optional[np.ndarray] = None
+
+    @property
+    def empty(self) -> bool:
+        return len(self.codes) == 0
+
+
+_BIDDING_CACHE_LOCK = threading.Lock()
+_BIDDING_CACHE: Dict[Tuple[str, str, str, int, int], Tuple[Dict[str, Tuple[str, str]], str, Dict[str, Dict[str, float]]]] = {}
+
+
+def _slots_from_minutes(minutes: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """O(1) 将当日分钟整数数组映射为 MINUTES 槽位索引，返回 (slots, valid_mask)。"""
+    in_range = (minutes >= 0) & (minutes < 1440)
+    safe_min = np.clip(minutes, 0, 1439)
+    slots = np.where(in_range, _MINUTE_TO_SLOT[safe_min], -1)
+    return slots.astype(np.int64, copy=False), slots >= 0
 
 try:
     from ats.fusion.sector import ThemeMap as _ThemeMap
@@ -64,68 +98,109 @@ def minute_label(index: int) -> str:
     return f'{minute // 60:02d}:{minute % 60:02d}'
 
 
-def _load_bidding_payload(root, day):
+def _load_bidding_payload_with_stat(root, day):
     files = sorted((Path(root) / 'snapshots').glob('bidding_[0-9]' + '[0-9]' * 7 + '.json.gz'))
     target = day.replace('-', '')
     for path in reversed(files):
         stamp = path.name[8:16]
         if stamp >= target:
             continue
+        st = path.stat()
         raw = path.read_bytes()
         data = json.loads(gzip.decompress(raw) if raw.startswith(b'\x1f\x8b') else zlib.decompress(raw))
         actual = str(data.get('data_date', '')).replace('-', '')
         if actual != stamp:
             continue
-        return data, f'{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}'
-    return None, ''
+        return data, f'{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}', (str(path), int(st.st_size), int(st.st_mtime_ns))
+    return None, '', None
+
+
+def _load_bidding_payload(root, day):
+    data, roster, _meta = _load_bidding_payload_with_stat(root, day)
+    return data, roster
+
+
+def read_roster_and_anchors(
+    root, day
+) -> Tuple[Dict[str, Tuple[str, str]], str, Dict[str, Dict[str, float]]]:
+    """单次解压 bidding 快照同时提取成员名册与前日高低/昨收锚点，并做进程级缓存。"""
+    files = sorted((Path(root) / 'snapshots').glob('bidding_[0-9]' + '[0-9]' * 7 + '.json.gz'))
+    target = day.replace('-', '')
+    root_key = str(Path(root))
+    for path in reversed(files):
+        stamp = path.name[8:16]
+        if stamp >= target:
+            continue
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        ckey = (root_key, day, str(path), int(st.st_size), int(st.st_mtime_ns))
+        with _BIDDING_CACHE_LOCK:
+            cached = _BIDDING_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+        try:
+            raw = path.read_bytes()
+            data = json.loads(gzip.decompress(raw) if raw.startswith(b'\x1f\x8b') else zlib.decompress(raw))
+        except Exception:
+            continue
+        actual = str(data.get('data_date', '')).replace('-', '')
+        if actual != stamp:
+            continue
+        roster = f'{stamp[:4]}-{stamp[4:6]}-{stamp[6:]}'
+        meta = data.get('meta_cols') or {}
+        codes = meta.get('code') or ()
+        names = meta.get('n') or ()
+        cats = meta.get('c') or ()
+        lcs = meta.get('lc') or ()
+        lhs = meta.get('lh') or ()
+        lls = meta.get('ll') or ()
+        rows: Dict[str, Tuple[str, str]] = {}
+        anchors: Dict[str, Dict[str, float]] = {}
+        n_lcs, n_lhs, n_lls = len(lcs), len(lhs), len(lls)
+        for idx, raw_code in enumerate(codes):
+            code = str(raw_code).zfill(6)
+            if not EQUITY.fullmatch(code):
+                continue
+            nm = names[idx] if idx < len(names) else code
+            ct = cats[idx] if idx < len(cats) else ''
+            rows[code] = (str(nm or code), str(ct or ''))
+            try:
+                lc = float(lcs[idx]) if idx < n_lcs and lcs[idx] is not None else 0.0
+            except Exception:
+                lc = 0.0
+            try:
+                lh = float(lhs[idx]) if idx < n_lhs and lhs[idx] is not None else 0.0
+            except Exception:
+                lh = 0.0
+            try:
+                ll = float(lls[idx]) if idx < n_lls and lls[idx] is not None else 0.0
+            except Exception:
+                ll = 0.0
+            if lc > 0.0 or lh > 0.0 or ll > 0.0:
+                anchors[code] = {'prev_close': lc, 'prev_high': lh, 'prev_low': ll}
+        if rows:
+            res = (rows, roster, anchors)
+            with _BIDDING_CACHE_LOCK:
+                if len(_BIDDING_CACHE) >= 8:
+                    _BIDDING_CACHE.pop(next(iter(_BIDDING_CACHE)))
+                _BIDDING_CACHE[ckey] = res
+            return res
+    raise ValueError(f'{day} 缺少此前交易日的板块名册')
 
 
 def read_members(root, day):
     # 只使用已经结束的交易日发布的成员名册。
-    data, roster = _load_bidding_payload(root, day)
-    if data is not None:
-        meta = data.get('meta_cols') or {}
-        rows = {}
-        for code, name, category in zip(meta.get('code', ()), meta.get('n', ()), meta.get('c', ())):
-            code = str(code).zfill(6)
-            if EQUITY.fullmatch(code):
-                rows[code] = (str(name or code), str(category or ''))
-        if rows:
-            return rows, roster
-    raise ValueError(f'{day} 缺少此前交易日的板块名册')
+    rows, roster, _anchors = read_roster_and_anchors(root, day)
+    return rows, roster
 
 
 def read_prev_anchors(root, day) -> Dict[str, Dict[str, float]]:
     """提取前一日收盘归档的昨收/昨高/昨低锚点（lc/lh/ll），缺失返回空字典。"""
     try:
-        data, _ = _load_bidding_payload(root, day)
-        if data is None:
-            return {}
-        meta = data.get('meta_cols') or {}
-        codes = meta.get('code') or ()
-        lcs = meta.get('lc') or ()
-        lhs = meta.get('lh') or ()
-        lls = meta.get('ll') or ()
-        out: Dict[str, Dict[str, float]] = {}
-        for idx, raw_code in enumerate(codes):
-            code = str(raw_code).zfill(6)
-            if not EQUITY.fullmatch(code):
-                continue
-            try:
-                lc = float(lcs[idx]) if idx < len(lcs) and lcs[idx] is not None else 0.0
-            except Exception:
-                lc = 0.0
-            try:
-                lh = float(lhs[idx]) if idx < len(lhs) and lhs[idx] is not None else 0.0
-            except Exception:
-                lh = 0.0
-            try:
-                ll = float(lls[idx]) if idx < len(lls) and lls[idx] is not None else 0.0
-            except Exception:
-                ll = 0.0
-            if lc > 0.0 or lh > 0.0 or ll > 0.0:
-                out[code] = {'prev_close': lc, 'prev_high': lh, 'prev_low': ll}
-        return out
+        _rows, _roster, anchors = read_roster_and_anchors(root, day)
+        return dict(anchors)
     except Exception:
         return {}
 
@@ -194,29 +269,51 @@ class TideDay:
         self.sizes = np.array([len(ix) for ix in self.groups])
         self.stock_ids = np.concatenate(self.groups)
         self.sector_ids = np.repeat(np.arange(len(self.groups)), self.sizes)
+        self._stk_sec_cnt = np.maximum(np.bincount(self.stock_ids, minlength=len(self.codes)), 1).astype(np.float64)
         self._non_empty_sec = np.flatnonzero(self.sizes > 0)
         self._sec_offsets = np.r_[0, np.cumsum(self.sizes[:-1])][self._non_empty_sec] if len(self._non_empty_sec) else np.array([], dtype=np.int64)
 
         shape = (len(MINUTES), len(self.codes))
+        n_stk = len(self.codes)
         self.raw = np.full(shape, np.nan, dtype=np.float32)
         self.raw_low = np.full(shape, np.nan, dtype=np.float32)
         self.raw_vol = np.full(shape, np.nan, dtype=np.float32)
         self.raw_amt = np.full(shape, np.nan, dtype=np.float32)
         self.stamps = np.full(shape, -1, dtype=np.int32)
         self.completed_cache_stamps = np.full(shape, -1, dtype=np.int32)
-        self.prev_close = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self.prev_high = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self.prev_low = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self.vwap_3d = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self.vwap_5d = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self.first_price = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self.day_open = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self._first_bar_low = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self.prev_tail_vr = np.full(len(self.codes), np.nan, dtype=np.float32)
-        self.prev_avg_bar_vol = np.full(len(self.codes), np.nan, dtype=np.float32)
+        self.prev_close = np.full(n_stk, np.nan, dtype=np.float32)
+        self.prev_high = np.full(n_stk, np.nan, dtype=np.float32)
+        self.prev_low = np.full(n_stk, np.nan, dtype=np.float32)
+        self.vwap_3d = np.full(n_stk, np.nan, dtype=np.float32)
+        self.vwap_5d = np.full(n_stk, np.nan, dtype=np.float32)
+        self.first_price = np.full(n_stk, np.nan, dtype=np.float32)
+        self.day_open = np.full(n_stk, np.nan, dtype=np.float32)
+        self._first_bar_low = np.full(n_stk, np.nan, dtype=np.float32)
+        self.prev_tail_vr = np.full(n_stk, np.nan, dtype=np.float32)
+        self.prev_avg_bar_vol = np.full(n_stk, np.nan, dtype=np.float32)
         self.prev_tail_shrink_ratio = np.full(len(self.groups), np.nan, dtype=np.float32)
-        self._live_cum_vol = np.full(len(self.codes), np.nan, dtype=np.float64)
-        self._live_cum_amt = np.full(len(self.codes), np.nan, dtype=np.float64)
+        self._live_cum_vol = np.full(n_stk, np.nan, dtype=np.float64)
+        self._live_cum_amt = np.full(n_stk, np.nan, dtype=np.float64)
+        self._live_vol_slot = np.full(n_stk, -1, dtype=np.int16)
+        self._live_amt_slot = np.full(n_stk, -1, dtype=np.int16)
+
+        # 真 O(1) 增量滚动状态（避免每帧分配 13 张 float64 全天矩阵）
+        self._cum_v = np.zeros(shape, dtype=np.float32)
+        self._cum_v_bars = np.zeros(shape, dtype=np.uint16)
+        self._run_low_ohlc = np.full(shape, np.inf, dtype=np.float32)
+        self._acc_v = np.zeros(n_stk, dtype=np.float64)
+        self._acc_v_bars = np.zeros(n_stk, dtype=np.float64)
+        self._acc_a = np.zeros(n_stk, dtype=np.float64)
+        self._acc_p = np.zeros(n_stk, dtype=np.float64)
+        self._acc_c = np.zeros(n_stk, dtype=np.float64)
+        self._acc_run_low = np.full(n_stk, np.inf, dtype=np.float64)
+        self._acc_run_high = np.full(n_stk, -np.inf, dtype=np.float64)
+        self._acc_run_low_ohlc = np.full(n_stk, np.inf, dtype=np.float64)
+        self._prev_acc_slot = -1
+        self._prev_acc_state: Optional[Tuple[np.ndarray, ...]] = None
+        self._cum_valid_through = -1
+        self._prev_tail_shrink_ready = False
+        self._mv_only_anchor: Optional[np.ndarray] = None
         if prev_anchors:
             for i, code in enumerate(self.codes):
                 anc = prev_anchors.get(code)
@@ -281,7 +378,30 @@ class TideDay:
         self.count = np.zeros(small, dtype=np.int32)
         self.market_valid = np.zeros(len(MINUTES), dtype=np.int32)
         self.market_up_ratio = np.full(len(MINUTES), np.nan, dtype=np.float32)
+        self.market_avg_pct = np.full(len(MINUTES), np.nan, dtype=np.float32)
+        self._run_min_day_pct = np.full(small, np.nan, dtype=np.float32)
+        self._sec_turn_sum = np.zeros(small, dtype=np.float64)
+        self._sec_turn_cnt = np.zeros(small, dtype=np.int16)
+        self._sec_turn_med_cache: Optional[np.ndarray] = None
+        self._sec_turn_med_slot = -1
+        self._peak_calc_slot = -1
+        self._pp_bufs: List[Optional[Dict[str, np.ndarray]]] = [None, None]
+        self._pp_idx = 0
+        self._pp_dirty: List[set] = [set(), set()]
+        self._last_calc_slots: Tuple[int, ...] = ()
         self.structure = TideStructure(shape, small, self.codes)
+
+    def _invalidate_cum_from(self, min_slot: int) -> None:
+        if min_slot <= self._cum_valid_through:
+            if min_slot == self._cum_valid_through and self._prev_acc_slot == min_slot - 1 and self._prev_acc_state is not None:
+                self._cum_valid_through = min_slot - 1
+            else:
+                self._cum_valid_through = -1
+                self._prev_acc_slot = -1
+                self._prev_acc_state = None
+        if min_slot <= self._sec_turn_med_slot:
+            self._sec_turn_med_cache = None
+            self._sec_turn_med_slot = -1
 
     def insert(self, stock, seconds, prices, observed=None, volumes=None, amounts=None, lows=None, opens=None):
         # seconds 是可见时刻。严格拒收未来观察(seconds < observed)、超期报价(>HOLD_AGE)与跨午休拼窗。
@@ -292,10 +412,10 @@ class TideDay:
         observed = np.asarray(observed, dtype=np.int64)
 
         minutes = seconds // 60
-        slots = np.searchsorted(MINUTES, minutes).clip(max=len(MINUTES) - 1)
+        slots, slot_ok = _slots_from_minutes(minutes)
         valid = (
             (stock >= 0)
-            & (MINUTES[slots] == minutes)
+            & slot_ok
             & np.isfinite(prices)
             & (prices > 0)
             & (seconds >= observed)
@@ -315,12 +435,13 @@ class TideDay:
             return 0
         self.raw[slots, stock], self.stamps[slots, stock] = px, obs
 
-        # 记录个股当日首笔有效价格作为缺昨收时的日内开盘基准兜底
+        # 矢量化记录个股当日首笔有效价格作为缺昨收时的日内开盘基准兜底
         need_first = ~np.isfinite(self.first_price[stock])
         if need_first.any():
-            for st_id, p_val in zip(stock[need_first], px[need_first]):
-                if not np.isfinite(self.first_price[st_id]):
-                    self.first_price[st_id] = float(p_val)
+            fs_stk = stock[need_first]
+            fs_px = px[need_first]
+            uniq_s, first_pos = np.unique(fs_stk, return_index=True)
+            self.first_price[uniq_s] = fs_px[first_pos].astype(np.float32)
 
         if low_arr is not None:
             l_chg = low_arr[changed]
@@ -332,9 +453,10 @@ class TideDay:
             o_chg = open_arr[changed]
             o_ok = np.isfinite(o_chg) & (o_chg > 0.0) & (~np.isfinite(self.day_open[stock]))
             if o_ok.any():
-                for st_id, o_val in zip(stock[o_ok], o_chg[o_ok]):
-                    if not np.isfinite(self.day_open[st_id]):
-                        self.day_open[st_id] = float(o_val)
+                os_stk = stock[o_ok]
+                os_val = o_chg[o_ok]
+                uniq_o, first_o = np.unique(os_stk, return_index=True)
+                self.day_open[uniq_o] = os_val[first_o].astype(np.float32)
 
         v_written = None
         if vol_arr is not None:
@@ -356,12 +478,23 @@ class TideDay:
             if a_ok.any():
                 self.raw_amt[slots[a_ok], stock[a_ok]] = a_chg[a_ok]
 
+        min_slot = int(slots.min())
+        self._invalidate_cum_from(min_slot)
         self.latest = max(self.latest, int(slots.max()))
         self.last_quote = max(self.last_quote, int(obs.max()))
         self.dirty.update(np.unique(slots).tolist())
         return len(slots)
 
-    def import_cache(self, cache):
+    def import_cache(self, cache, *, gap_fill_only: bool = False):
+        if not cache:
+            return 0
+        min_mod_slot = len(MINUTES)
+        dirty_mask = np.zeros(len(MINUTES), dtype=bool)
+        max_slot = self.latest
+        max_obs = self.last_quote
+        total_added = 0
+        anchors_updated = False
+
         for i, code in enumerate(self.codes):
             arr = cache.get(code)
             if arr is None or len(arr) == 0:
@@ -370,181 +503,385 @@ class TideDay:
             a, b = np.searchsorted(times, (self.start, self.start + 86400))
             if a > 0:
                 # 只要分钟缓存有严格早于当日 00:00 的记录，即以昨日最后一根有效收盘覆盖旧名册基准，避免跨多日失真
-                pc = float(arr['close'][a - 1])
-                if np.isfinite(pc) and pc > 0.0:
-                    self.prev_close[i] = pc
+                if not gap_fill_only or not np.isfinite(self.prev_close[i]):
+                    pc = float(arr['close'][a - 1])
+                    if np.isfinite(pc) and pc > 0.0:
+                        self.prev_close[i] = pc
                 tail_a = max(0, a - 1200)
                 day_ids = (times[tail_a:a].astype(np.int64) + 28800) // 86400
-                uniq_d = np.unique(day_ids)
-                if len(uniq_d):
+                n_tail = len(day_ids)
+                if n_tail:
                     sub_names = arr.dtype.names or ()
-                    m1 = day_ids == uniq_d[-1]
-                    if 'high' in sub_names and m1.any():
-                        hv = float(np.nanmax(arr['high'][tail_a:a][m1]))
+                    # times 有序，直接用差分切点定位近 1 / 3 / 5 日起始位置，避免 np.r_ / np.unique / np.isin
+                    chg = np.flatnonzero(day_ids[1:] != day_ids[:-1]) + 1
+                    n_chg = len(chg)
+                    s1 = int(chg[-1]) if n_chg else 0
+                    d_last = int(day_ids[s1])
+                    if 'high' in sub_names and (not gap_fill_only or not np.isfinite(self.prev_high[i])):
+                        h_sub = arr['high'][tail_a + s1:a]
+                        hv = float(h_sub.max())
+                        if not np.isfinite(hv):
+                            h_fin = h_sub[np.isfinite(h_sub)]
+                            hv = float(h_fin.max()) if len(h_fin) else float('nan')
                         if np.isfinite(hv) and hv > 0.0:
                             self.prev_high[i] = hv
-                    if 'low' in sub_names and m1.any():
-                        lv = float(np.nanmin(arr['low'][tail_a:a][m1]))
+                    if 'low' in sub_names and (not gap_fill_only or not np.isfinite(self.prev_low[i])):
+                        l_sub = arr['low'][tail_a + s1:a]
+                        lv = float(l_sub.min())
+                        if not np.isfinite(lv):
+                            l_fin = l_sub[np.isfinite(l_sub)]
+                            lv = float(l_fin.min()) if len(l_fin) else float('nan')
                         if np.isfinite(lv) and lv > 0.0:
                             self.prev_low[i] = lv
-                    if 'volume' in sub_names and m1.any():
-                        p_day_start = int(uniq_d[-1]) * 86400 - 28800
-                        p_secs = times[tail_a:a][m1].astype(np.int64) - p_day_start
-                        v_p1 = arr['volume'][tail_a:a][m1].astype(np.float64)
-                        tail_v = v_p1[p_secs >= 14 * 3600 + 30 * 60]
+                    if 'volume' in sub_names and (
+                        not gap_fill_only
+                        or not np.isfinite(self.prev_avg_bar_vol[i])
+                        or not np.isfinite(self.prev_tail_vr[i])
+                    ):
+                        p_day_start = d_last * 86400 - 28800
+                        p_secs = times[tail_a + s1:a].astype(np.int64) - p_day_start
+                        v_p1 = arr['volume'][tail_a + s1:a].astype(np.float64)
                         pos_v = v_p1[np.isfinite(v_p1) & (v_p1 > 0.0)]
-                        if len(pos_v):
-                            pv_m = float(np.nanmedian(pos_v))
-                            pa_m = float(np.nanmean(pos_v))
-                            if np.isfinite(pa_m) and pa_m > 0.0:
+                        n_pv = len(pos_v)
+                        if n_pv:
+                            mid = n_pv // 2
+                            if n_pv & 1:
+                                pv_m = float(np.partition(pos_v, mid)[mid])
+                            else:
+                                part = np.partition(pos_v, (mid - 1, mid))
+                                pv_m = 0.5 * (float(part[mid - 1]) + float(part[mid]))
+                            pa_m = float(pos_v.mean())
+                            if np.isfinite(pa_m) and pa_m > 0.0 and (not gap_fill_only or not np.isfinite(self.prev_avg_bar_vol[i])):
                                 self.prev_avg_bar_vol[i] = pa_m
-                            if len(tail_v) and np.isfinite(pv_m) and pv_m > 0.0:
-                                tv_m = float(np.nanmean(tail_v))
-                                if np.isfinite(tv_m):
-                                    self.prev_tail_vr[i] = float(np.clip(tv_m / pv_m, 0.0, 5.0))
+                            if np.isfinite(pv_m) and pv_m > 0.0 and (not gap_fill_only or not np.isfinite(self.prev_tail_vr[i])):
+                                tail_v = v_p1[p_secs >= 14 * 3600 + 30 * 60]
+                                tail_fin = tail_v[np.isfinite(tail_v)] if len(tail_v) else tail_v
+                                if len(tail_fin):
+                                    tv_m = float(tail_fin.mean())
+                                    if np.isfinite(tv_m):
+                                        self.prev_tail_vr[i] = min(5.0, max(0.0, tv_m / pv_m))
+                                        anchors_updated = True
                     c_tail = arr['close'][tail_a:a].astype(np.float64)
-                    v_tail = np.maximum(arr['volume'][tail_a:a].astype(np.float64), 0.0) if 'volume' in sub_names else None
+                    if 'volume' in sub_names:
+                        v_raw = arr['volume'][tail_a:a].astype(np.float64)
+                        v_tail = np.where(np.isfinite(v_raw) & (v_raw > 0.0), v_raw, 0.0)
+                    else:
+                        v_tail = None
+                    n_days = n_chg + 1
                     for k_days, target_arr in ((3, self.vwap_3d), (5, self.vwap_5d)):
-                        mk = np.isin(day_ids, uniq_d[-k_days:])
-                        if mk.any():
-                            if v_tail is not None:
-                                sv = float(v_tail[mk].sum())
-                                if sv > 0.0:
-                                    target_arr[i] = float((c_tail[mk] * v_tail[mk]).sum() / sv)
-                                    continue
-                            target_arr[i] = float(np.nanmean(c_tail[mk]))
+                        if gap_fill_only and np.isfinite(target_arr[i]):
+                            continue
+                        day_idx = max(0, n_days - k_days)
+                        sk = 0 if day_idx == 0 else int(chg[day_idx - 1])
+                        if v_tail is not None:
+                            v_sub = v_tail[sk:]
+                            sv = float(v_sub.sum())
+                            if sv > 0.0:
+                                target_arr[i] = float((c_tail[sk:] * v_sub).sum() / sv)
+                                anchors_updated = True
+                                continue
+                        c_sub = c_tail[sk:]
+                        c_fin = c_sub[np.isfinite(c_sub)]
+                        if len(c_fin):
+                            target_arr[i] = float(c_fin.mean())
+                            anchors_updated = True
             if b - a < 2:
                 continue
             secs = times[a:b].astype(np.int64) - self.start
             names = arr.dtype.names or ()
             if secs[0] <= 9 * 3600 + 40 * 60:
-                o0 = float(arr['open'][a]) if 'open' in names else float(arr['close'][a])
-                if np.isfinite(o0) and o0 > 0.0 and not np.isfinite(self.day_open[i]):
-                    self.day_open[i] = o0
-                if secs[0] <= 9 * 3600 + 31 * 60:
+                if not np.isfinite(self.day_open[i]):
+                    o0 = float(arr['open'][a]) if 'open' in names else float(arr['close'][a])
+                    if np.isfinite(o0) and o0 > 0.0:
+                        self.day_open[i] = o0
+                if secs[0] <= 9 * 3600 + 31 * 60 and not np.isfinite(self._first_bar_low[i]):
                     l0 = float(arr['low'][a]) if 'low' in names else float(arr['close'][a])
                     if np.isfinite(l0) and l0 > 0.0:
                         self._first_bar_low[i] = l0
-            lows = arr['low'][a:b - 1].astype(np.float64) if 'low' in names else None
-            vols = arr['volume'][a:b - 1].astype(np.float64) if 'volume' in names else None
-            amts = None
-            amt_field = 'amount_yuan' if 'amount_yuan' in names else ('amount' if 'amount' in names else None)
-            if amt_field:
-                raw_amts = arr[amt_field][a:b - 1].astype(np.float64)
-                valid_amt = np.isfinite(raw_amts) & (raw_amts >= 0.0)
-                if amt_field == 'amount' and vols is not None and 'low' in names and 'high' in names:
-                    lows_chk = arr['low'][a:b - 1].astype(np.float64)
-                    highs = arr['high'][a:b - 1].astype(np.float64)
-                    unit_px = np.divide(raw_amts, np.maximum(vols, 1e-9))
-                    valid_amt &= ((vols == 0.0) & (raw_amts == 0.0)) | (
-                        (vols > 0.0) & (unit_px >= lows_chk * 0.95) & (unit_px <= highs * 1.05)
-                    )
-                amts = np.where(valid_amt, raw_amts, np.nan)
             # 同一交易日后续采样才确认上一根；不在午后重放早盘尾笔。
             available = secs[1:] + MINUTE_PUBLICATION_LAG
             observed = secs[:-1] + 59
-            self.insert(
-                np.full(b - a - 1, i),
-                available,
-                arr['close'][a:b - 1],
-                observed,
-                volumes=vols,
-                amounts=amts,
-                lows=lows,
+            minutes = available // 60
+            px_all = arr['close'][a:b - 1].astype(np.float64)
+            slots_all, slot_ok = _slots_from_minutes(minutes)
+            valid = (
+                slot_ok
+                & np.isfinite(px_all)
+                & (px_all > 0.0)
+                & (available >= observed)
+                & (available - observed <= HOLD_AGE)
+                & ((minutes < 720) == (observed // 60 < 720))
             )
-            if lows is not None:
-                slots = np.searchsorted(MINUTES, available // 60).clip(max=len(MINUTES) - 1)
-                accepted = (MINUTES[slots] == available // 60) & (self.stamps[slots, i] == observed)
-                self.completed_cache_stamps[slots[accepted], i] = observed[accepted]
+            if not valid.any():
+                continue
+
+            v_slots = slots_all[valid]
+            v_obs = observed[valid]
+            v_px = px_all[valid]
+            has_low = 'low' in names
+            v_lows = arr['low'][a:b - 1].astype(np.float64)[valid] if has_low else None
+            v_vols = arr['volume'][a:b - 1].astype(np.float64)[valid] if 'volume' in names else None
+            v_amts = None
+            amt_field = 'amount_yuan' if 'amount_yuan' in names else ('amount' if 'amount' in names else None)
+            if amt_field:
+                raw_amts = arr[amt_field][a:b - 1].astype(np.float64)[valid]
+                valid_amt = np.isfinite(raw_amts) & (raw_amts >= 0.0)
+                if amt_field == 'amount' and v_vols is not None and has_low and 'high' in names:
+                    lows_chk = v_lows
+                    highs = arr['high'][a:b - 1].astype(np.float64)[valid]
+                    unit_px = np.divide(raw_amts, np.maximum(v_vols, 1e-9))
+                    valid_amt &= ((v_vols == 0.0) & (raw_amts == 0.0)) | (
+                        (v_vols > 0.0) & (unit_px >= lows_chk * 0.95) & (unit_px <= highs * 1.05)
+                    )
+                v_amts = np.where(valid_amt, raw_amts, np.nan)
+
+            cur_stamps = self.stamps[v_slots, i]
+            if gap_fill_only:
+                # 盘中增量补洞：绝不覆盖已有实时报价/成交额，仅填补 stamps < 0 的空洞槽
+                chg_mask = cur_stamps < 0
+                if has_low:
+                    comp_mask = (cur_stamps == v_obs) & (self.completed_cache_stamps[v_slots, i] < 0)
+                    if comp_mask.any():
+                        c_slots = v_slots[comp_mask]
+                        self.completed_cache_stamps[c_slots, i] = v_obs[comp_mask]
+                        c_lows = v_lows[comp_mask]
+                        need_l = np.isfinite(c_lows) & (c_lows > 0.0) & (~np.isfinite(self.raw_low[c_slots, i]))
+                        if need_l.any():
+                            self.raw_low[c_slots[need_l], i] = c_lows[need_l]
+            else:
+                chg_mask = v_obs > cur_stamps
+
+            if not chg_mask.any():
+                continue
+
+            c_slots = v_slots[chg_mask]
+            c_obs = v_obs[chg_mask]
+            c_px = v_px[chg_mask]
+            # 同一槽位若存在多条 bar，保持最后一个较大观测胜出
+            if len(c_slots) > 1 and not np.all(c_slots[1:] > c_slots[:-1]):
+                uniq_sl, rev_idx = np.unique(c_slots[::-1], return_index=True)
+                keep = len(c_slots) - 1 - rev_idx
+                keep.sort()
+                c_slots = c_slots[keep]
+                c_obs = c_obs[keep]
+                c_px = c_px[keep]
+                c_lows = v_lows[chg_mask][keep] if v_lows is not None else None
+                c_vols = v_vols[chg_mask][keep] if v_vols is not None else None
+                c_amts = v_amts[chg_mask][keep] if v_amts is not None else None
+            else:
+                c_lows = v_lows[chg_mask] if v_lows is not None else None
+                c_vols = v_vols[chg_mask] if v_vols is not None else None
+                c_amts = v_amts[chg_mask] if v_amts is not None else None
+
+            self.raw[c_slots, i] = c_px
+            self.stamps[c_slots, i] = c_obs
+            if not np.isfinite(self.first_price[i]):
+                self.first_price[i] = float(c_px[0])
+            if c_lows is not None:
+                l_ok = np.isfinite(c_lows) & (c_lows > 0.0)
+                if l_ok.any():
+                    self.raw_low[c_slots[l_ok], i] = c_lows[l_ok]
+                self.completed_cache_stamps[c_slots, i] = c_obs
+            c_v_written = None
+            if c_vols is not None:
+                v_ok = np.isfinite(c_vols) & (c_vols >= 0.0)
+                if v_ok.any():
+                    self.raw_vol[c_slots[v_ok], i] = c_vols[v_ok]
+                c_v_written = np.where(v_ok, c_vols, np.nan)
+            if c_amts is not None:
+                a_ok = np.isfinite(c_amts) & (c_amts >= 0.0)
+                if c_v_written is not None:
+                    both_pos = a_ok & np.isfinite(c_v_written) & (c_v_written > 0.0)
+                    if both_pos.any():
+                        unit_px = np.divide(c_amts, np.maximum(c_v_written, 1e-9))
+                        a_ok &= ~(both_pos & ((unit_px < c_px * 0.70) | (unit_px > c_px * 1.30)))
+                if a_ok.any():
+                    self.raw_amt[c_slots[a_ok], i] = c_amts[a_ok]
+
+            s_min = int(c_slots[0])
+            s_max = int(c_slots[-1])
+            if s_min < min_mod_slot:
+                min_mod_slot = s_min
+            if s_max > max_slot:
+                max_slot = s_max
+            o_max = int(c_obs.max())
+            if o_max > max_obs:
+                max_obs = o_max
+            dirty_mask[c_slots] = True
+            total_added += len(c_slots)
+
+        if total_added:
+            self._invalidate_cum_from(min_mod_slot)
+            self.latest = max_slot
+            self.last_quote = max_obs
+            self.dirty.update(np.flatnonzero(dirty_mask).tolist())
+        if not gap_fill_only or anchors_updated:
+            self._prev_tail_shrink_ready = False
+            self._mv_only_anchor = None
+        return total_added
+
+    @staticmethod
+    def _parse_tick_seconds(ticks, day_str: str, start_ts: int, trade_dates=None) -> np.ndarray:
+        if isinstance(ticks, np.ndarray) and np.issubdtype(ticks.dtype, np.number):
+            nums = ticks.astype(np.float64, copy=False)
+            secs = np.where(nums < 1e12, nums, nums / 1000.0) - start_ts
+            return np.where(np.isfinite(secs), secs, -1.0).astype(np.int64)
+        if isinstance(ticks, pd.Series) and pd.api.types.is_numeric_dtype(ticks):
+            nums = pd.to_numeric(ticks, errors='coerce').to_numpy(dtype=np.float64)
+            secs = np.where(nums < 1e12, nums, nums / 1000.0) - start_ts
+            return np.where(np.isfinite(secs), secs, -1.0).astype(np.int64)
+
+        arr_str = np.asarray(ticks, dtype=object)
+        n = len(arr_str)
+        if n == 0:
+            return np.empty(0, dtype=np.int64)
+        # 批内大量股票共享相同 ticktime 字符串，按 unique 映射可将 5560 次解析降至 1~5 次
+        texts = [str(v).strip() if v is not None else '' for v in arr_str.tolist()]
+        if trade_dates is not None:
+            if isinstance(trade_dates, pd.Series):
+                td_vals = [str(v)[:10] if v is not None else '' for v in trade_dates.tolist()]
+                texts = [f'{d} {t}' if (d and len(t) <= 12 and ':' in t and ' ' not in t) else t for t, d in zip(texts, td_vals)]
+            else:
+                d_str = str(trade_dates)[:10]
+                if d_str:
+                    texts = [f'{d_str} {t}' if (len(t) <= 12 and ':' in t and ' ' not in t) else t for t in texts]
+        uniq_texts = list(dict.fromkeys(texts))
+        day_base = pd.Timestamp(day_str)
+        parsed = pd.to_datetime(uniq_texts, errors='coerce')
+        if isinstance(parsed, pd.DatetimeIndex) and parsed.tz is not None:
+            parsed = parsed.tz_convert('Asia/Shanghai').tz_localize(None)
+        sec_vals = (parsed - day_base).total_seconds().to_numpy(dtype=np.float64)
+        lut = {
+            ut: (int(sv) if np.isfinite(sv) else -1)
+            for ut, sv in zip(uniq_texts, sec_vals)
+        }
+        return np.fromiter((lut[t] for t in texts), dtype=np.int64, count=n)
 
     def import_frame(self, frame, now):
-        if frame is None or frame.empty or 'ticktime' not in frame:
+        if frame is None or getattr(frame, 'empty', True):
             return 0
-        col = next((c for c in ('trade', 'close', 'price') if c in frame), None)
-        if not col:
-            return 0
-        ticks = frame['ticktime']
-        if pd.api.types.is_numeric_dtype(ticks):
-            nums = pd.to_numeric(ticks, errors='coerce')
-            seconds = nums.where(nums < 1e12, nums / 1000) - self.start
+        is_batch = isinstance(frame, _LiveQuoteBatch)
+        if is_batch:
+            ticks = frame.ticktime
+            px = np.asarray(frame.price, dtype=np.float64)
+            trade_dates = frame.trade_date
+            raw_codes = frame.codes
+            lc_arr = frame.last_close
+            open_arr = frame.open
+            low_arr = frame.low
+            vol_arr = frame.volume
+            amt_arr = frame.amount
         else:
-            text = ticks.astype(str).str.strip()
-            clock_only = text.str.fullmatch(r'\d{2}:\d{2}:\d{2}(?:\.\d+)?')
-            if clock_only.any():
-                dates = frame.get('trade_date', frame.attrs.get('trade_date', ''))
-                if isinstance(dates, pd.Series):
-                    text = text.mask(clock_only, dates.astype(str).str[:10] + ' ' + text)
-                else:
-                    text = text.mask(clock_only, str(dates)[:10] + ' ' + text if dates else '')
-            parsed = pd.to_datetime(text, errors='coerce')
-            if isinstance(parsed.dtype, pd.DatetimeTZDtype):
-                parsed = parsed.dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)
-            seconds = (parsed - pd.Timestamp(self.day)).dt.total_seconds()
-        secs = seconds.fillna(-1).to_numpy(dtype=np.int64)
+            if 'ticktime' not in frame:
+                return 0
+            col = next((c for c in ('trade', 'close', 'price') if c in frame), None)
+            if not col:
+                return 0
+            ticks = frame['ticktime']
+            px = pd.to_numeric(frame[col], errors='coerce').to_numpy(dtype=np.float64)
+            trade_dates = frame.get('trade_date', frame.attrs.get('trade_date', ''))
+            raw_codes = frame.index.astype(str)
+            lc_col = next((c for c in ('last_close', 'lastp1d', 'llastp', 'pre_close') if c in frame), None)
+            lc_arr = pd.to_numeric(frame[lc_col], errors='coerce').to_numpy(dtype=np.float64) if lc_col else None
+            open_arr = pd.to_numeric(frame['open'], errors='coerce').to_numpy(dtype=np.float64) if 'open' in frame else None
+            low_arr = pd.to_numeric(frame['low'], errors='coerce').to_numpy(dtype=np.float64) if 'low' in frame else None
+            vol_col = next((c for c in ('volume', 'vol') if c in frame), None)
+            vol_arr = pd.to_numeric(frame[vol_col], errors='coerce').to_numpy(dtype=np.float64) if vol_col else None
+            amt_arr = pd.to_numeric(frame['amount'], errors='coerce').to_numpy(dtype=np.float64) if 'amount' in frame else None
+
+        secs = self._parse_tick_seconds(ticks, self.day, self.start, trade_dates=trade_dates)
         good = (secs >= 0) & (secs < 86400) & (secs + self.start <= now)
         if not good.any():
             return 0
-        indices = self.index.get_indexer(frame.index.astype(str))
-        px = pd.to_numeric(frame[col], errors='coerce').to_numpy()
-        # 若实时表带昨收列(last_close / lastp1d / pre_close)，补齐尚缺的 prev_close
-        lc_col = next((c for c in ('last_close', 'lastp1d', 'llastp', 'pre_close') if c in frame), None)
-        if lc_col:
-            lcs = pd.to_numeric(frame[lc_col], errors='coerce').to_numpy()
-            valid_idx = indices[good]
-            valid_lc = lcs[good]
-            ok_lc = (valid_idx >= 0) & np.isfinite(valid_lc) & (valid_lc > 0.0)
-            if ok_lc.any():
-                for ii, lcv in zip(valid_idx[ok_lc], valid_lc[ok_lc]):
-                    if not np.isfinite(self.prev_close[ii]):
-                        self.prev_close[ii] = float(lcv)
+        indices = self.index.get_indexer(raw_codes)
+        good &= indices >= 0
+        if not good.any():
+            return 0
 
         good_idx = indices[good]
         good_secs = secs[good]
         good_px = px[good]
-        if 'open' in frame:
-            opens = pd.to_numeric(frame['open'], errors='coerce').to_numpy()[good]
-            ok_o = (good_idx >= 0) & np.isfinite(opens) & (opens > 0.0)
+        good_slots, slot_ok = _slots_from_minutes(good_secs // 60)
+
+        # 矢量化补齐尚缺的 prev_close 与 day_open
+        if lc_arr is not None:
+            valid_lc = lc_arr[good]
+            ok_lc = np.isfinite(valid_lc) & (valid_lc > 0.0) & (~np.isfinite(self.prev_close[good_idx]))
+            if ok_lc.any():
+                self.prev_close[good_idx[ok_lc]] = valid_lc[ok_lc].astype(np.float32)
+
+        if open_arr is not None:
+            valid_op = open_arr[good]
+            ok_o = np.isfinite(valid_op) & (valid_op > 0.0) & (~np.isfinite(self.day_open[good_idx]))
             if ok_o.any():
-                for ii, ov in zip(good_idx[ok_o], opens[ok_o]):
-                    if not np.isfinite(self.day_open[ii]):
-                        self.day_open[ii] = float(ov)
-        good_lows = pd.to_numeric(frame['low'], errors='coerce').to_numpy(dtype=np.float64)[good] if 'low' in frame else None
-        vol_col = next((c for c in ('volume', 'vol') if c in frame), None)
+                self.day_open[good_idx[ok_o]] = valid_op[ok_o].astype(np.float32)
+
+        good_lows = low_arr[good] if low_arr is not None else None
+
         d_vols = None
-        if vol_col:
-            raw_v = pd.to_numeric(frame[vol_col], errors='coerce').to_numpy(dtype=np.float64)[good]
+        if vol_arr is not None:
+            raw_v = vol_arr[good]
             d_vols = np.full(len(good_idx), np.nan, dtype=np.float64)
-            # 实时快照量均为当日全天累计值：只取严格递增的两次快照差分作为本分钟增量，首次见基线只记录不写入单分钟槽
-            good_slots = np.searchsorted(MINUTES, good_secs // 60).clip(max=len(MINUTES) - 1)
-            for k_i, (stk_i, sl_i, v_cum) in enumerate(zip(good_idx.tolist(), good_slots.tolist(), raw_v.tolist())):
-                if stk_i < 0 or not np.isfinite(v_cum) or v_cum < 0.0:
-                    continue
-                prev_cum = self._live_cum_vol[stk_i]
-                if not np.isfinite(prev_cum) or v_cum < prev_cum:
-                    self._live_cum_vol[stk_i] = v_cum
-                elif v_cum > prev_cum:
-                    delta_v = v_cum - prev_cum
-                    self._live_cum_vol[stk_i] = v_cum
-                    # 若当前分钟槽尚无分钟缓存写入的量，才补充实时差分增量
-                    if not (np.isfinite(self.raw_vol[sl_i, stk_i]) and self.raw_vol[sl_i, stk_i] > 0.0):
-                        d_vols[k_i] = delta_v
+            v_valid = slot_ok & np.isfinite(raw_v) & (raw_v >= 0.0)
+            if v_valid.any():
+                vi = good_idx[v_valid]
+                vs = good_slots[v_valid]
+                vv = raw_v[v_valid]
+                prev_v = self._live_cum_vol[vi]
+                is_reset = (~np.isfinite(prev_v)) | (vv < prev_v)
+                is_inc = (~is_reset) & (vv > prev_v)
+                if is_reset.any():
+                    self._live_cum_vol[vi[is_reset]] = vv[is_reset]
+                if is_inc.any():
+                    inc_pos = np.flatnonzero(v_valid)[is_inc]
+                    inc_i = vi[is_inc]
+                    inc_s = vs[is_inc]
+                    delta_v = vv[is_inc] - prev_v[is_inc]
+                    self._live_cum_vol[inc_i] = vv[is_inc]
+                    cur_rv = self.raw_vol[inc_s, inc_i]
+                    same_live = self._live_vol_slot[inc_i] == inc_s
+                    no_cache_vol = ~(np.isfinite(cur_rv) & (cur_rv > 0.0))
+                    # 同分钟多次实时快照到达时累加增量，绝不丢弃第 2 次以后的差分
+                    can_write = same_live | no_cache_vol
+                    if can_write.any():
+                        w_pos = inc_pos[can_write]
+                        w_i = inc_i[can_write]
+                        w_s = inc_s[can_write]
+                        base_rv = np.where(same_live[can_write] & np.isfinite(cur_rv[can_write]), cur_rv[can_write], 0.0)
+                        d_vols[w_pos] = base_rv + delta_v[can_write]
+                        self._live_vol_slot[w_i] = w_s.astype(np.int16)
 
         d_amts = None
-        if 'amount' in frame:
-            raw_a = pd.to_numeric(frame['amount'], errors='coerce').to_numpy(dtype=np.float64)[good]
+        if amt_arr is not None:
+            raw_a = amt_arr[good]
             d_amts = np.full(len(good_idx), np.nan, dtype=np.float64)
-            good_slots = np.searchsorted(MINUTES, good_secs // 60).clip(max=len(MINUTES) - 1)
-            for k_i, (stk_i, sl_i, a_cum) in enumerate(zip(good_idx.tolist(), good_slots.tolist(), raw_a.tolist())):
-                if stk_i < 0 or not np.isfinite(a_cum) or a_cum < 0.0:
-                    continue
-                prev_a = self._live_cum_amt[stk_i]
-                if not np.isfinite(prev_a) or a_cum < prev_a:
-                    self._live_cum_amt[stk_i] = a_cum
-                elif a_cum > prev_a:
-                    delta_a = a_cum - prev_a
-                    self._live_cum_amt[stk_i] = a_cum
-                    if not (np.isfinite(self.raw_amt[sl_i, stk_i]) and self.raw_amt[sl_i, stk_i] > 0.0):
-                        d_amts[k_i] = delta_a
+            a_valid = slot_ok & np.isfinite(raw_a) & (raw_a >= 0.0)
+            if a_valid.any():
+                ai = good_idx[a_valid]
+                as_ = good_slots[a_valid]
+                aa = raw_a[a_valid]
+                prev_a = self._live_cum_amt[ai]
+                is_reset = (~np.isfinite(prev_a)) | (aa < prev_a)
+                is_inc = (~is_reset) & (aa > prev_a)
+                if is_reset.any():
+                    self._live_cum_amt[ai[is_reset]] = aa[is_reset]
+                if is_inc.any():
+                    inc_pos = np.flatnonzero(a_valid)[is_inc]
+                    inc_i = ai[is_inc]
+                    inc_s = as_[is_inc]
+                    delta_a = aa[is_inc] - prev_a[is_inc]
+                    self._live_cum_amt[inc_i] = aa[is_inc]
+                    cur_ra = self.raw_amt[inc_s, inc_i]
+                    same_live = self._live_amt_slot[inc_i] == inc_s
+                    no_cache_amt = ~(np.isfinite(cur_ra) & (cur_ra > 0.0))
+                    can_write = same_live | no_cache_amt
+                    if can_write.any():
+                        w_pos = inc_pos[can_write]
+                        w_i = inc_i[can_write]
+                        w_s = inc_s[can_write]
+                        base_ra = np.where(same_live[can_write] & np.isfinite(cur_ra[can_write]), cur_ra[can_write], 0.0)
+                        d_amts[w_pos] = base_ra + delta_a[can_write]
+                        self._live_amt_slot[w_i] = w_s.astype(np.int16)
 
         added = self.insert(good_idx, good_secs, good_px, volumes=d_vols, amounts=d_amts, lows=good_lows)
         self.live_count += added
@@ -617,6 +954,13 @@ class TideDay:
             out[self._non_empty_sec] = np.maximum.reduceat(stock_mapped_values, self._sec_offsets)
         return out
 
+    def sector_sum(self, stock_mapped_values: np.ndarray) -> np.ndarray:
+        """按预分组连续切片执行 C 级 add.reduceat 求和归约，替代 12 万长度 np.bincount。"""
+        out = np.zeros(len(self.groups), dtype=np.float64)
+        if len(self._non_empty_sec):
+            out[self._non_empty_sec] = np.add.reduceat(stock_mapped_values, self._sec_offsets)
+        return out
+
     def _min_market_coverage(self) -> int:
         n_total = len(self.codes)
         if n_total < 30:
@@ -654,6 +998,109 @@ class TideDay:
         self.count[slot] = 0
         self.market_valid[slot] = int(valid_cnt)
         self.market_up_ratio[slot] = np.nan
+        self.market_avg_pct[slot] = np.nan
+        if slot > 0:
+            self._run_min_day_pct[slot] = self._run_min_day_pct[slot - 1]
+            self._sec_turn_sum[slot] = self._sec_turn_sum[slot - 1]
+            self._sec_turn_cnt[slot] = self._sec_turn_cnt[slot - 1]
+        else:
+            self._run_min_day_pct[slot] = np.nan
+            self._sec_turn_sum[slot] = 0.0
+            self._sec_turn_cnt[slot] = 0
+
+    def _advance_cum_state(self, s_end: int) -> None:
+        """O(1) 逐槽推进因果累计 VWAP 与日内运行最低价，消除 133MB float64 全天临时矩阵。"""
+        if s_end <= 0 or self._cum_valid_through >= s_end - 1:
+            return
+        if self._cum_valid_through < 0:
+            self._acc_v.fill(0.0)
+            self._acc_v_bars.fill(0.0)
+            self._acc_a.fill(0.0)
+            self._acc_p.fill(0.0)
+            self._acc_c.fill(0.0)
+            self._acc_run_low.fill(np.inf)
+            self._acc_run_high.fill(-np.inf)
+            if np.isfinite(self._first_bar_low).any():
+                self._acc_run_low_ohlc = np.where(
+                    np.isfinite(self._first_bar_low) & (self._first_bar_low > 0.0),
+                    self._first_bar_low.astype(np.float64),
+                    np.inf,
+                )
+            else:
+                self._acc_run_low_ohlc.fill(np.inf)
+            start_k = 0
+        elif (
+            self._cum_valid_through == self._prev_acc_slot
+            and self._prev_acc_state is not None
+        ):
+            (
+                acc_v, acc_vb, acc_a, acc_p, acc_c, acc_rl, acc_rh, acc_rlo
+            ) = self._prev_acc_state
+            self._acc_v[:] = acc_v
+            self._acc_v_bars[:] = acc_vb
+            self._acc_a[:] = acc_a
+            self._acc_p[:] = acc_p
+            self._acc_c[:] = acc_c
+            self._acc_run_low[:] = acc_rl
+            self._acc_run_high[:] = acc_rh
+            self._acc_run_low_ohlc[:] = acc_rlo
+            start_k = self._cum_valid_through + 1
+        else:
+            start_k = self._cum_valid_through + 1
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            for k in range(start_k, s_end):
+                if k == s_end - 1:
+                    # 保存 s_end - 2 末态快照，供同分钟后续高频快照 O(1) 恢复重算最新 1 槽
+                    self._prev_acc_state = (
+                        self._acc_v.copy(),
+                        self._acc_v_bars.copy(),
+                        self._acc_a.copy(),
+                        self._acc_p.copy(),
+                        self._acc_c.copy(),
+                        self._acc_run_low.copy(),
+                        self._acc_run_high.copy(),
+                        self._acc_run_low_ohlc.copy(),
+                    )
+                    self._prev_acc_slot = k - 1
+                rp = self.raw[k].astype(np.float64)
+                rv = self.raw_vol[k].astype(np.float64)
+                ra = self.raw_amt[k].astype(np.float64)
+                rl = self.raw_low[k].astype(np.float64)
+
+                p_ok = np.isfinite(rp) & (rp > 0.0)
+                v_ok = p_ok & np.isfinite(rv) & (rv > 0.0)
+                a_ok = p_ok & np.isfinite(ra) & (ra > 0.0)
+
+                if v_ok.any():
+                    self._acc_v[v_ok] += rv[v_ok]
+                    self._acc_v_bars[v_ok] += 1.0
+                if a_ok.any():
+                    self._acc_a[a_ok] += ra[a_ok]
+                va_fb = (~a_ok) & v_ok
+                if va_fb.any():
+                    self._acc_a[va_fb] += rv[va_fb] * rp[va_fb]
+                if p_ok.any():
+                    self._acc_p[p_ok] += rp[p_ok]
+                    self._acc_c[p_ok] += 1.0
+                    self._acc_run_low = np.minimum(self._acc_run_low, np.where(p_ok, rp, np.inf))
+                    self._acc_run_high = np.maximum(self._acc_run_high, np.where(p_ok, rp, -np.inf))
+
+                eff_l = np.where(np.isfinite(rl) & (rl > 0.0), rl, np.where(p_ok, rp, np.inf))
+                self._acc_run_low_ohlc = np.minimum(self._acc_run_low_ohlc, eff_l)
+
+                self._cum_v[k] = self._acc_v.astype(np.float32)
+                self._cum_v_bars[k] = np.minimum(self._acc_v_bars, 65535.0).astype(np.uint16)
+                self._run_low_ohlc[k] = self._acc_run_low_ohlc.astype(np.float32)
+
+                twap_k = np.where(self._acc_c > 0.0, self._acc_p / np.maximum(self._acc_c, 1.0), np.nan)
+                vwap_k = np.where(self._acc_v > 0.0, self._acc_a / np.maximum(self._acc_v, 1e-9), twap_k)
+                has_bounds = np.isfinite(self._acc_run_low) & np.isfinite(self._acc_run_high) & (self._acc_run_low > 0.0)
+                bad_vwap = has_bounds & np.isfinite(vwap_k) & (
+                    (vwap_k < self._acc_run_low * 0.99) | (vwap_k > self._acc_run_high * 1.01)
+                )
+                self.vwap_today[k] = np.where(bad_vwap, twap_k, vwap_k).astype(np.float32)
+        self._cum_valid_through = s_end - 1
 
     def calculate(self):
         if not self.dirty:
@@ -682,71 +1129,30 @@ class TideDay:
             self.prev_close,
             self.first_price,
         )
-        # 多日水平尺锚：优先 max(3V, 5V)，缺失则退回 prev_close
-        with np.errstate(all='ignore'):
-            has_3v = np.isfinite(self.vwap_3d) & (self.vwap_3d > 0.0)
-            has_5v = np.isfinite(self.vwap_5d) & (self.vwap_5d > 0.0)
-            multi_anchor = np.where(
-                has_3v & has_5v,
-                np.maximum(self.vwap_3d, self.vwap_5d),
-                np.where(has_3v, self.vwap_3d, np.where(has_5v, self.vwap_5d, ref_base)),
-            )
-
-        # 基于截至 self.latest 的真实 bar 成交量/额做因果累计 VWAP（未收到新 bar 的槽为 0 避免重复累加）
-        if self.latest >= 0:
-            s_end = self.latest + 1
-            raw_p_sl = self.raw[:s_end]
-            raw_v_sl = self.raw_vol[:s_end]
-            raw_a_sl = self.raw_amt[:s_end]
-            p_ok_sl = np.isfinite(raw_p_sl) & (raw_p_sl > 0.0)
-            v_ok_sl = p_ok_sl & np.isfinite(raw_v_sl) & (raw_v_sl > 0.0)
-            a_ok_sl = p_ok_sl & np.isfinite(raw_a_sl) & (raw_a_sl > 0.0)
-
-            v_bar = np.where(v_ok_sl, raw_v_sl, 0.0).astype(np.float64)
-            a_bar = np.where(a_ok_sl, raw_a_sl, np.where(v_ok_sl, raw_v_sl * raw_p_sl, 0.0)).astype(np.float64)
-            cum_v = np.cumsum(v_bar, axis=0)
-            cum_v_bars = np.cumsum(v_ok_sl.astype(np.float64), axis=0)
-            cum_a = np.cumsum(a_bar, axis=0)
-
-            cum_p = np.cumsum(np.where(p_ok_sl, raw_p_sl, 0.0).astype(np.float64), axis=0)
-            cum_c = np.cumsum(p_ok_sl.astype(np.float64), axis=0)
-            with np.errstate(divide='ignore', invalid='ignore'):
-                twap_sl = np.where(cum_c > 0.0, cum_p / np.maximum(cum_c, 1.0), np.nan)
-                vwap_sl = np.where(cum_v > 0.0, cum_a / np.maximum(cum_v, 1e-9), twap_sl)
-                # 数学物理铁闸：正权重成交均价必在当日截至 t 的 [最低价, 最高价] 区间内，超界立即安全退回 twap_sl
-                run_low = np.minimum.accumulate(np.where(p_ok_sl, raw_p_sl.astype(np.float64), np.inf), axis=0)
-                run_high = np.maximum.accumulate(np.where(p_ok_sl, raw_p_sl.astype(np.float64), -np.inf), axis=0)
-                has_bounds = np.isfinite(run_low) & np.isfinite(run_high) & (run_low > 0.0)
-                bad_vwap = has_bounds & np.isfinite(vwap_sl) & ((vwap_sl < run_low * 0.99) | (vwap_sl > run_high * 1.01))
-                vwap_sl = np.where(bad_vwap, twap_sl, vwap_sl)
-            self.vwap_today[:s_end] = vwap_sl.astype(np.float32)
+        # 多日水平尺锚：严格分离纯 3V/5V 锚点（缺失为 0.0）与带 ref_base 兜底的展示对比锚
+        if self._mv_only_anchor is None:
+            v3_safe = np.where(np.isfinite(self.vwap_3d) & (self.vwap_3d > 0.0), self.vwap_3d, 0.0)
+            v5_safe = np.where(np.isfinite(self.vwap_5d) & (self.vwap_5d > 0.0), self.vwap_5d, 0.0)
+            self._mv_only_anchor = np.maximum(v3_safe, v5_safe)
+        mv_only = self._mv_only_anchor
+        multi_anchor = np.where(mv_only > 0.0, mv_only, ref_base)
 
         n_sec = len(self.groups)
         n_stk = len(self.codes)
-        run_low_ohlc = None
         if self.latest >= 0:
-            eff_low_sl = np.where(
-                np.isfinite(self.raw_low[:s_end]) & (self.raw_low[:s_end] > 0.0),
-                self.raw_low[:s_end].astype(np.float64),
-                np.where(p_ok_sl, raw_p_sl.astype(np.float64), np.inf),
-            )
-            run_low_ohlc = np.minimum.accumulate(np.where(eff_low_sl > 0.0, eff_low_sl, np.inf), axis=0)
-            if np.isfinite(self._first_bar_low).any():
-                fb_l = np.where(
-                    np.isfinite(self._first_bar_low) & (self._first_bar_low > 0.0),
-                    self._first_bar_low.astype(np.float64),
-                    np.inf,
-                )
-                run_low_ohlc = np.minimum(run_low_ohlc, fb_l[None, :])
-            pt_vals = self.prev_tail_vr[self.stock_ids]
-            pt_m = np.isfinite(pt_vals) & (pt_vals >= 0.0)
-            if pt_m.any():
-                pt_ids = self.sector_ids[pt_m]
-                pt_n = np.bincount(pt_ids, minlength=n_sec)
-                pt_shr = np.bincount(pt_ids, weights=(pt_vals[pt_m] <= 0.85), minlength=n_sec)
-                self.prev_tail_shrink_ratio = np.where(
-                    pt_n >= 4, 100.0 * pt_shr / np.maximum(pt_n, 1), np.nan
-                ).astype(np.float32)
+            s_end = self.latest + 1
+            self._advance_cum_state(s_end)
+            if not self._prev_tail_shrink_ready:
+                pt_vals = self.prev_tail_vr[self.stock_ids]
+                pt_m = np.isfinite(pt_vals) & (pt_vals >= 0.0)
+                if pt_m.any():
+                    pt_ids = self.sector_ids[pt_m]
+                    pt_n = np.bincount(pt_ids, minlength=n_sec)
+                    pt_shr = np.bincount(pt_ids, weights=(pt_vals[pt_m] <= 0.85), minlength=n_sec)
+                    self.prev_tail_shrink_ratio = np.where(
+                        pt_n >= 4, 100.0 * pt_shr / np.maximum(pt_n, 1), np.nan
+                    ).astype(np.float32)
+                self._prev_tail_shrink_ready = True
 
         for t in slots:
             p, seen, v_asof, a_asof = self._asof_with_vol_amt(t)
@@ -796,15 +1202,19 @@ class TideDay:
             self.strength[t] = relative
 
             if day_valid_cnt >= min_market:
-                cum_rel = day_chg - day_chg[day_valid].mean(dtype=np.float64)
+                day_valid_vals = day_chg[day_valid]
+                day_mean = float(day_valid_vals.mean(dtype=np.float64))
+                cum_rel = day_chg - day_mean
                 self.day_pct_stock[t] = day_chg
                 self.cum_strength[t] = cum_rel
-                self.market_up_ratio[t] = float((day_chg[day_valid] > 0.0).mean() * 100.0)
+                self.market_up_ratio[t] = float((day_valid_vals > 0.0).mean() * 100.0)
+                self.market_avg_pct[t] = day_mean
             else:
                 cum_rel = np.full(n_stk, np.nan, dtype=np.float64)
                 self.day_pct_stock[t] = np.nan
                 self.cum_strength[t] = np.nan
                 self.market_up_ratio[t] = np.nan
+                self.market_avg_pct[t] = np.nan
 
             self.market_valid[t] = max(valid_cnt, day_valid_cnt)
 
@@ -822,22 +1232,24 @@ class TideDay:
                 np.nan,
             )
 
-            # 板块级聚合：优先基于更连续的 day_valid 口径计算成员覆盖与上涨家数
+            # 板块级聚合：先在 5570 个股向量归零，再通过 C 级 add.reduceat 一次归约，替代 12 万元素 bincount
             use_chg = day_chg if day_valid_cnt >= min_market else cum_rel
             use_rel = cum_rel
 
-            vals_rel = use_rel[self.stock_ids]
-            mask_c = np.isfinite(vals_rel)
-            ids_c = self.sector_ids[mask_c]
-            n = np.bincount(ids_c, minlength=n_sec)
+            ok_c_stk = np.isfinite(use_rel)
+            c_cnt_stk = ok_c_stk.astype(np.float64)
+            rel_z_stk = np.where(ok_c_stk, use_rel, 0.0)
+            chg_z_stk = np.where(ok_c_stk, use_chg, 0.0)
+            up_z_stk = np.where(ok_c_stk & (use_chg > 0.0), 1.0, 0.0)
+
+            sids = self.stock_ids
+            n = self.sector_sum(c_cnt_stk[sids])
             eligible = (n >= 8) & (n >= self.sizes * 0.7)
 
             # 1) 5m 脉冲超额 (heat 保持兼容，heat_smooth 做半日因果 EMA 供 3D 展示)
-            vals_5m = relative[self.stock_ids]
-            mask_5m = np.isfinite(vals_5m)
-            ids_5m = self.sector_ids[mask_5m]
-            n_5m = np.bincount(ids_5m, minlength=n_sec)
-            sums_5m = np.bincount(ids_5m, weights=vals_5m[mask_5m], minlength=n_sec)
+            ok_5m_stk = np.isfinite(relative)
+            n_5m = self.sector_sum(ok_5m_stk.astype(np.float64)[sids])
+            sums_5m = self.sector_sum(np.where(ok_5m_stk, relative, 0.0)[sids])
             elig_5m = (n_5m >= 8) & (n_5m >= self.sizes * 0.7)
             heat_now = np.where(elig_5m, sums_5m / np.maximum(n_5m, 1), np.nan)
             self.heat[t] = heat_now
@@ -852,9 +1264,9 @@ class TideDay:
                 self.heat_smooth[t] = heat_now
 
             # 2) 当日累计超额 (cum_heat)、当日平均涨幅 (day_pct)、海平面连续潮汐 (tide_level) 与上涨家数比
-            sums_cum = np.bincount(ids_c, weights=vals_rel[mask_c], minlength=n_sec)
-            sums_day = np.bincount(ids_c, weights=use_chg[self.stock_ids[mask_c]], minlength=n_sec)
-            up_cnt = np.bincount(ids_c, weights=(use_chg[self.stock_ids[mask_c]] > 0.0), minlength=n_sec)
+            sums_cum = self.sector_sum(rel_z_stk[sids])
+            sums_day = self.sector_sum(chg_z_stk[sids])
+            up_cnt = self.sector_sum(up_z_stk[sids])
 
             self.cum_heat[t] = np.where(eligible, sums_cum / np.maximum(n, 1), np.nan)
             day_now = np.where(eligible, sums_day / np.maximum(n, 1), np.nan)
@@ -873,25 +1285,21 @@ class TideDay:
                 self.tide_level[t] = day_now
 
             # 2.1) VWAP 水平尺偏离、水尺上方占比、多日水平尺突破占比
-            vb_vals = vb_stock[self.stock_ids]
-            vb_mask = np.isfinite(vb_vals)
-            vb_ids = self.sector_ids[vb_mask]
-            vb_n = np.bincount(vb_ids, minlength=n_sec)
-            vb_sum = np.bincount(vb_ids, weights=vb_vals[vb_mask], minlength=n_sec)
-            vb_abv = np.bincount(vb_ids, weights=(vb_vals[vb_mask] > 0.0), minlength=n_sec)
+            vb_ok_stk = np.isfinite(vb_stock)
+            vb_n = self.sector_sum(vb_ok_stk.astype(np.float64)[sids])
+            vb_sum = self.sector_sum(np.where(vb_ok_stk, vb_stock, 0.0)[sids])
+            vb_abv = self.sector_sum((vb_ok_stk & (vb_stock > 0.0)).astype(np.float64)[sids])
             self.vwap_bias[t] = np.where(eligible & (vb_n >= 4), vb_sum / np.maximum(vb_n, 1), np.nan)
             self.above_vwap_ratio[t] = np.where(eligible & (vb_n >= 4), 100.0 * vb_abv / np.maximum(vb_n, 1), np.nan)
 
-            am_vals = above_multi_stk[self.stock_ids]
-            am_mask = np.isfinite(am_vals)
-            am_ids = self.sector_ids[am_mask]
-            am_n = np.bincount(am_ids, minlength=n_sec)
-            am_sum = np.bincount(am_ids, weights=am_vals[am_mask], minlength=n_sec)
+            am_ok_stk = np.isfinite(above_multi_stk)
+            am_n = self.sector_sum(am_ok_stk.astype(np.float64)[sids])
+            am_sum = self.sector_sum(np.where(am_ok_stk, above_multi_stk, 0.0)[sids])
             self.above_multi_vwap[t] = np.where(eligible & (am_n >= 4), 100.0 * am_sum / np.maximum(am_n, 1), np.nan)
 
             # 2.1b) 严格因果 Open≈Low 守低特征与高开高走识别
             d_open = np.where(np.isfinite(self.day_open) & (self.day_open > 0.0), self.day_open, self.first_price)
-            rl_t = run_low_ohlc[t] if run_low_ohlc is not None else p
+            rl_t = self._run_low_ohlc[t] if self.latest >= 0 else p
             tol = np.maximum(0.015, d_open * 0.0018)
             is_ol = (
                 np.isfinite(p)
@@ -909,14 +1317,15 @@ class TideDay:
                 & np.isfinite(rl_t) & (rl_t >= ref_base * 0.998)
             )
             self.open_low_stock[t] = (is_ol.astype(np.uint8) | (is_gap_run.astype(np.uint8) << 1))
-            ol_vals = is_ol[self.stock_ids]
-            ol_cnt = np.bincount(ids_c, weights=ol_vals[mask_c].astype(np.float64), minlength=n_sec)
+            ol_cnt = self.sector_sum((ok_c_stk & is_ol).astype(np.float64)[sids])
             self.open_low_ratio[t] = np.where(eligible, 100.0 * ol_cnt / np.maximum(n, 1), np.nan)
 
-            # 2.2) 谷底弹升跨度 lift (严格因果只看 0..t)
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore', RuntimeWarning)
-                rmin = np.nanmin(self.day_pct[:t + 1], axis=0)
+            # 2.2) 谷底弹升跨度 lift (O(1) 严格因果递推最小值)
+            if t > 0:
+                rmin = np.fmin(self._run_min_day_pct[t - 1], day_now)
+            else:
+                rmin = day_now
+            self._run_min_day_pct[t] = rmin
             self.lift[t] = np.where(
                 eligible & np.isfinite(day_now) & np.isfinite(rmin),
                 np.maximum(0.0, day_now - rmin),
@@ -932,32 +1341,50 @@ class TideDay:
                 raw_a_t,
                 np.where(np.isfinite(raw_v_t) & (raw_v_t > 0.0) & np.isfinite(raw_p_t), raw_v_t * raw_p_t, np.nan),
             )
-            bt_vals = bar_turn[self.stock_ids]
-            bt_mask = np.isfinite(bt_vals) & (bt_vals > 0.0)
-            if bt_mask.any():
-                bt_ids = self.sector_ids[bt_mask]
-                bt_n = np.bincount(bt_ids, minlength=n_sec)
-                bt_sum = np.bincount(bt_ids, weights=bt_vals[bt_mask], minlength=n_sec)
+            bt_ok_stk = np.isfinite(bar_turn) & (bar_turn > 0.0)
+            if bt_ok_stk.any():
+                bt_n = self.sector_sum(bt_ok_stk.astype(np.float64)[sids])
+                bt_sum = self.sector_sum(np.where(bt_ok_stk, bar_turn, 0.0)[sids])
                 turn_now = np.where(eligible & (bt_n >= 3), bt_sum / np.maximum(bt_n, 1), np.nan)
                 if t > WINDOW:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter('ignore', RuntimeWarning)
-                        prev_med = np.nanmedian(self._sec_turn[:t], axis=0)
+                    if t <= 20 or self._sec_turn_med_cache is None or (t - self._sec_turn_med_slot) >= 4:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter('ignore', RuntimeWarning)
+                            prev_med = np.nanmedian(self._sec_turn[:t], axis=0)
+                        self._sec_turn_med_cache = prev_med
+                        self._sec_turn_med_slot = t
+                    else:
+                        prev_med = self._sec_turn_med_cache
+                        cand_out = np.flatnonzero(
+                            np.isfinite(turn_now) & np.isfinite(prev_med) & (prev_med > 0.0) & (turn_now > prev_med * 8.0)
+                        )
+                        if len(cand_out):
+                            prev_med = prev_med.copy()
+                            with warnings.catch_warnings():
+                                warnings.simplefilter('ignore', RuntimeWarning)
+                                prev_med[cand_out] = np.nanmedian(self._sec_turn[:t, cand_out], axis=0)
                     outlier = np.isfinite(turn_now) & np.isfinite(prev_med) & (prev_med > 0.0) & (turn_now > prev_med * 12.0)
                     turn_now = np.where(outlier, np.nan, turn_now)
                 self._sec_turn[t] = turn_now
             else:
+                turn_now = np.full(n_sec, np.nan, dtype=np.float32)
                 self._sec_turn[t] = np.nan
 
-            turn_hist = self._sec_turn[:t + 1]
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore', RuntimeWarning)
-                turn_cnt = np.sum(np.isfinite(turn_hist), axis=0)
-                day_avg_turn = np.nanmean(turn_hist, axis=0)
-                rec_turn = np.nanmean(self._sec_turn[max(0, t - 5):t + 1], axis=0)
+            prev_tsum = self._sec_turn_sum[t - 1] if t > 0 else 0.0
+            prev_tcnt = self._sec_turn_cnt[t - 1] if t > 0 else 0
+            t_ok = np.isfinite(turn_now)
+            turn_sum = np.where(t_ok, prev_tsum + np.where(t_ok, turn_now, 0.0), prev_tsum)
+            turn_cnt = np.where(t_ok, prev_tcnt + 1, prev_tcnt).astype(np.int16)
+            self._sec_turn_sum[t] = turn_sum
+            self._sec_turn_cnt[t] = turn_cnt
+            with np.errstate(divide='ignore', invalid='ignore'):
+                day_avg_turn = np.where(turn_cnt > 0, turn_sum / np.maximum(turn_cnt, 1), np.nan)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', RuntimeWarning)
+                    rec_turn = np.nanmean(self._sec_turn[max(0, t - 5):t + 1], axis=0)
             self.vol_ratio[t] = np.where(
                 eligible & (turn_cnt >= 3) & np.isfinite(rec_turn) & np.isfinite(day_avg_turn) & (day_avg_turn > 0.0),
-                np.clip(rec_turn / np.maximum(day_avg_turn, 1e-9), 0.05, 6.0),
+                np.minimum(np.maximum(rec_turn / np.maximum(day_avg_turn, 1e-9), 0.05), 6.0),
                 np.nan,
             )
 
@@ -969,20 +1396,18 @@ class TideDay:
             )
             has_turn = np.isfinite(turn_est) & (turn_est > 0.0) & np.isfinite(change)
             if int(has_turn.sum()) >= min_market:
-                signed_flow = np.where(
+                signed_flow_z = np.where(
                     has_turn,
                     np.sign(change) * np.log1p(np.maximum(turn_est, 0.0) / 1e5) * np.minimum(np.abs(change) + 0.3, 4.0),
-                    np.nan,
+                    0.0,
                 )
-                fvals = signed_flow[self.stock_ids]
-                fmask = np.isfinite(fvals)
-                f_ids = self.sector_ids[fmask]
-                f_n = np.bincount(f_ids, minlength=n_sec)
-                f_sum = np.bincount(f_ids, weights=fvals[fmask], minlength=n_sec)
+                f_n = self.sector_sum(has_turn.astype(np.float64)[sids])
+                f_sum = self.sector_sum(signed_flow_z[sids])
                 self.flow[t] = np.where(eligible & (f_n >= 4), f_sum / np.maximum(f_n, 1), np.nan)
             else:
                 br_bias = (self.breadth[t] - 50.0) / 25.0
-                self.flow[t] = np.where(eligible, np.nan_to_num(self.heat[t], nan=0.0) * 0.8 + br_bias * 0.5, np.nan)
+                heat_z = np.where(np.isfinite(self.heat[t]), self.heat[t], 0.0)
+                self.flow[t] = np.where(eligible, heat_z * 0.8 + br_bias * 0.5, np.nan)
 
             # 5) 迭代增速 accel (5 分钟 tide_level 或 cum_heat 差值，午后顺延早盘)
             prev_t = max(WINDOW, t - WINDOW)
@@ -1007,24 +1432,54 @@ class TideDay:
             self.structure.update(self, t, SPLIT if t >= SPLIT else 0, seen, MINUTES[t] * 60 + 59)
             self._update_anomaly_signals(
                 t, p, d_open, day_chg, cum_rel, vb_stock, is_ol, is_gap_run,
-                day_now, eligible, cum_v, cum_v_bars, v_asof, a_asof,
+                day_now, eligible, self._cum_v, self._cum_v_bars, v_asof, a_asof,
             )
 
         def _robust_peak(mat: np.ndarray, floor: float) -> float:
-            fin = np.abs(mat[np.isfinite(mat)])
+            sub = mat[:max(1, self.latest + 1)]
+            fin = np.abs(sub[np.isfinite(sub)])
             if not fin.size:
                 return floor
             q995 = float(np.percentile(fin, 99.5))
             hmax = float(fin.max())
             return max(floor, min(hmax, max(q995 * 1.05, floor)))
 
-        self.day_peak = _robust_peak(self.heat, 0.8)
-        self.heat_smooth_peak = _robust_peak(self.heat_smooth, 0.8)
-        self.cum_peak = _robust_peak(self.cum_heat, 0.8)
-        self.flow_peak = _robust_peak(self.flow, 1.0)
-        self.vwap_peak = _robust_peak(self.vwap_bias, 1.5)
-        self.tide_peak = _robust_peak(self.tide_level, 2.0)
-        self.lift_peak = _robust_peak(self.lift, 1.5)
+        need_full_peak = (
+            self.version == 0
+            or len(slots) > 5
+            or self._peak_calc_slot < 0
+            or (self.latest - self._peak_calc_slot) >= 5
+        )
+        if not need_full_peak and slots:
+            ls = slots[-1]
+            for mat, cur_pk in (
+                (self.heat, self.day_peak),
+                (self.heat_smooth, self.heat_smooth_peak),
+                (self.cum_heat, self.cum_peak),
+                (self.flow, self.flow_peak),
+                (self.vwap_bias, self.vwap_peak),
+                (self.tide_level, self.tide_peak),
+                (self.lift, self.lift_peak),
+            ):
+                row = mat[ls]
+                fin_r = np.abs(row[np.isfinite(row)])
+                if fin_r.size and float(fin_r.max()) > cur_pk * 1.05:
+                    need_full_peak = True
+                    break
+
+        if need_full_peak:
+            self.day_peak = _robust_peak(self.heat, 0.8)
+            self.heat_smooth_peak = _robust_peak(self.heat_smooth, 0.8)
+            self.cum_peak = _robust_peak(self.cum_heat, 0.8)
+            self.flow_peak = _robust_peak(self.flow, 1.0)
+            self.vwap_peak = _robust_peak(self.vwap_bias, 1.5)
+            self.tide_peak = _robust_peak(self.tide_level, 2.0)
+            self.lift_peak = _robust_peak(self.lift, 1.5)
+            self._peak_calc_slot = self.latest
+
+        self._last_calc_slots = tuple(slots)
+        self._pp_dirty[0].update(slots)
+        self._pp_dirty[1].update(slots)
         self._calculated_through = self.latest
         self.dirty.clear()
         self.version += 1
@@ -1118,11 +1573,11 @@ class TideDay:
         )
 
         # 5. 情绪维（max 18）+ 跨日多日水尺/破前高共振（max 8，与全系统融合/热点池口径贯通）
-        stk_sec_cnt = np.bincount(self.stock_ids, minlength=n_stk)
+        stk_sec_cnt = self._stk_sec_cnt
         sec_dp_safe = np.nan_to_num(day_now, nan=0.0)
         sec_olr_safe = np.nan_to_num(self.open_low_ratio[t], nan=0.0)
-        stk_sec_dp = np.bincount(self.stock_ids, weights=sec_dp_safe[self.sector_ids], minlength=n_stk) / np.maximum(stk_sec_cnt, 1)
-        stk_sec_olr = np.bincount(self.stock_ids, weights=sec_olr_safe[self.sector_ids], minlength=n_stk) / np.maximum(stk_sec_cnt, 1)
+        stk_sec_dp = np.bincount(self.stock_ids, weights=sec_dp_safe[self.sector_ids], minlength=n_stk) / stk_sec_cnt
+        stk_sec_olr = np.bincount(self.stock_ids, weights=sec_olr_safe[self.sector_ids], minlength=n_stk) / stk_sec_cnt
         rel_sec = np.where(valid_stk, day_chg - stk_sec_dp, 0.0)
         mkt_up = float(self.market_up_ratio[t]) if np.isfinite(self.market_up_ratio[t]) else 50.0
         is_sent_lead = valid_stk & (
@@ -1134,7 +1589,11 @@ class TideDay:
             + np.clip(stk_sec_olr / 25.0, 0.0, 1.0) * 5.0
             + np.where(is_sent_lead, 5.0, 0.0)
         )
-        mv_anchor = np.maximum(np.nan_to_num(self.vwap_3d, nan=0.0), np.nan_to_num(self.vwap_5d, nan=0.0))
+        mv_anchor = self._mv_only_anchor
+        if mv_anchor is None:
+            v3_safe = np.where(np.isfinite(self.vwap_3d) & (self.vwap_3d > 0.0), self.vwap_3d, 0.0)
+            v5_safe = np.where(np.isfinite(self.vwap_5d) & (self.vwap_5d > 0.0), self.vwap_5d, 0.0)
+            mv_anchor = np.maximum(v3_safe, v5_safe)
         above_mv = valid_stk & (mv_anchor > 0.0) & (p >= mv_anchor)
         break_ph = valid_stk & np.isfinite(self.prev_high) & (self.prev_high > 0.0) & (p >= self.prev_high)
         struct_cross_pts = np.where(above_mv, 4.0, 0.0) + np.where(break_ph, 4.0, 0.0)
@@ -1173,28 +1632,73 @@ class TideDay:
         )
         self.sector_anomaly[t] = np.where(eligible, np.clip(sec_anom, 0.0, 100.0), np.nan).astype(np.float32)
 
-    def snapshot(self, include_heavy: bool = True):
+    def _heavy_source_map(self) -> Dict[str, np.ndarray]:
+        mats: Dict[str, np.ndarray] = {
+            'strength': self.strength,
+            'cum_strength': self.cum_strength,
+            'day_pct_stock': self.day_pct_stock,
+            'vwap_bias_stock': self.vwap_bias_stock,
+            'open_low_stock': self.open_low_stock,
+            'stock_vol_ratio': self.stock_vol_ratio,
+            'stock_anomaly': self.stock_anomaly,
+            'stock_anomaly_flags': self.stock_anomaly_flags,
+            'prices': self.prices,
+            'volumes': self.volumes,
+            'amounts': self.amounts,
+        }
+        for key, value in vars(self.structure).items():
+            if not key.startswith('_'):
+                mats[key] = value
+        return mats
+
+    def snapshot(self, include_heavy: bool = True, *, reuse_buffers: bool = False):
         # 轻量矩阵每次安全拷贝；只读大矩阵按 version 复用只读副本。
-        if include_heavy and (self._cached_heavy_mats is None or self._cached_snap_version != self.version):
-            mats = {
-                **self.structure.snapshot(),
-                'strength': self.strength.copy(),
-                'cum_strength': self.cum_strength.copy(),
-                'day_pct_stock': self.day_pct_stock.copy(),
-                'vwap_bias_stock': self.vwap_bias_stock.copy(),
-                'open_low_stock': self.open_low_stock.copy(),
-                'stock_vol_ratio': self.stock_vol_ratio.copy(),
-                'stock_anomaly': self.stock_anomaly.copy(),
-                'stock_anomaly_flags': self.stock_anomaly_flags.copy(),
-                'prices': self.prices.copy(),
-                'volumes': self.volumes.copy(),
-                'amounts': self.amounts.copy(),
-            }
-            for arr in mats.values():
-                arr.setflags(write=False)
-            self._cached_heavy_mats = mats
-            self._cached_snap_version = self.version
-        heavy = self._cached_heavy_mats if include_heavy and self._cached_heavy_mats is not None else {}
+        # reuse_buffers=True（实盘单消费者 UI 专用）：使用 2 槽乒乓缓冲，仅原地拷贝脏行，消除每帧 95MB 内存分配抖动。
+        if include_heavy and reuse_buffers:
+            src_map = self._heavy_source_map()
+            idx = self._pp_idx ^ 1
+            buf = self._pp_bufs[idx]
+            if buf is None:
+                buf = {k: v.copy() for k, v in src_map.items()}
+                for arr in buf.values():
+                    arr.setflags(write=False)
+                self._pp_bufs[idx] = buf
+                self._pp_dirty[idx].clear()
+            else:
+                dirty_rows = sorted(self._pp_dirty[idx])
+                if dirty_rows:
+                    rows_arr = np.asarray(dirty_rows, dtype=np.int64)
+                    for k, src in src_map.items():
+                        dst = buf[k]
+                        dst.setflags(write=True)
+                        dst[rows_arr] = src[rows_arr]
+                        dst.setflags(write=False)
+                    self._pp_dirty[idx].clear()
+            self._pp_idx = idx
+            heavy = buf
+        elif include_heavy:
+            if self._cached_heavy_mats is None or self._cached_snap_version != self.version:
+                mats = {
+                    **self.structure.snapshot(),
+                    'strength': self.strength.copy(),
+                    'cum_strength': self.cum_strength.copy(),
+                    'day_pct_stock': self.day_pct_stock.copy(),
+                    'vwap_bias_stock': self.vwap_bias_stock.copy(),
+                    'open_low_stock': self.open_low_stock.copy(),
+                    'stock_vol_ratio': self.stock_vol_ratio.copy(),
+                    'stock_anomaly': self.stock_anomaly.copy(),
+                    'stock_anomaly_flags': self.stock_anomaly_flags.copy(),
+                    'prices': self.prices.copy(),
+                    'volumes': self.volumes.copy(),
+                    'amounts': self.amounts.copy(),
+                }
+                for arr in mats.values():
+                    arr.setflags(write=False)
+                self._cached_heavy_mats = mats
+                self._cached_snap_version = self.version
+            heavy = self._cached_heavy_mats
+        else:
+            heavy = {}
         return dict(
             day=self.day,
             roster=self.roster,
@@ -1226,6 +1730,7 @@ class TideDay:
             prev_tail_shrink_ratio=self.prev_tail_shrink_ratio.copy(),
             market_valid=self.market_valid.copy(),
             market_up_ratio=self.market_up_ratio.copy(),
+            market_avg_pct=self.market_avg_pct.copy(),
             heat=self.heat.copy(),
             heat_smooth=self.heat_smooth.copy(),
             cum_heat=self.cum_heat.copy(),
@@ -1266,9 +1771,11 @@ class TideDay:
         )
 
 
-def _extract_frame_subset(frame: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+def _extract_frame_subset(frame: Any) -> Any:
     if frame is None or getattr(frame, 'empty', True):
         return None
+    if isinstance(frame, _LiveQuoteBatch):
+        return frame
     cols = [
         c
         for c in (
@@ -1284,20 +1791,67 @@ def _extract_frame_subset(frame: Optional[pd.DataFrame]) -> Optional[pd.DataFram
     return sub
 
 
-class TideSource:
-    """一个窗口一个工作者。文件版本与行情版本各自去重。"""
+def _extract_cache_days(cache: Dict[str, np.ndarray]) -> Tuple[str, ...]:
+    """优先抽样前 32 只非空活跃股提取交易日集合，避免冷启动遍历 5560 股做 np.unique。"""
+    if not cache:
+        return ()
+    dates: set = set()
+    sampled = 0
+    for arr in cache.values():
+        if arr is not None and len(arr) > 1:
+            dates.update(np.unique((arr['time'].astype(np.int64) + 28800) // 86400).tolist())
+            sampled += 1
+            if sampled >= 32:
+                break
+    if not dates:
+        for arr in cache.values():
+            if arr is not None and len(arr) > 1:
+                dates.update(np.unique((arr['time'].astype(np.int64) + 28800) // 86400).tolist())
+    return tuple((date(1970, 1, 1) + timedelta(days=d)).isoformat() for d in sorted(dates, reverse=True))
 
-    def __init__(self, root=None, cache_path=None, include_industry: bool = True, include_signals: bool = True):
+
+def _frame_has_today(frame: Any, today: str) -> bool:
+    if frame is None or getattr(frame, 'empty', True):
+        return False
+    if isinstance(frame, _LiveQuoteBatch):
+        if str(frame.trade_date)[:10] == today:
+            return True
+        ticks = frame.ticktime
+        if len(ticks) and str(ticks[0]).startswith(today):
+            return True
+        return False
+    if 'ticktime' not in frame:
+        return False
+    declared = str(frame.attrs.get('trade_date', ''))[:10]
+    if declared == today:
+        return True
+    return bool(pd.Series(frame['ticktime']).astype(str).str.startswith(today).any())
+
+
+class TideSource:
+    """一个窗口一个工作者。文件版本与行情版本各自去重，支持内存缓存直连与盘中免重建。"""
+
+    def __init__(
+        self,
+        root=None,
+        cache_path=None,
+        include_industry: bool = True,
+        include_signals: bool = True,
+        memory_cache_provider: Optional[Callable[[], Dict[str, np.ndarray]]] = None,
+        reuse_snapshot_buffers: bool = False,
+    ):
         self.root = root
         self.path = cache_path
         self.include_industry = bool(include_industry)
         self.include_signals = bool(include_signals)
+        self.memory_cache_provider = memory_cache_provider
+        self.reuse_snapshot_buffers = bool(reuse_snapshot_buffers)
         self.signature = self.model = self.last_frame = None
         self.cache = {}
         self.days = ()
         self._industry_map: Optional[Dict[str, str]] = None
         self._signals = TideSignalSource()
-        self._live_frames_by_day: Dict[str, List[Tuple[pd.DataFrame, float]]] = {}
+        self._live_frames_by_day: Dict[str, List[Tuple[Any, float]]] = {}
 
     def release_memory(self) -> None:
         """关闭窗口时释放大矩阵与缓存引用，下次打开自动重新加载。"""
@@ -1315,7 +1869,7 @@ class TideSource:
             self._industry_map = read_industry_map()
         return self._industry_map
 
-    def _remember_live_frame(self, day: str, frame: pd.DataFrame, now: float) -> None:
+    def _remember_live_frame(self, day: str, frame: Any, now: float) -> None:
         sub = _extract_frame_subset(frame)
         if sub is None:
             return
@@ -1339,41 +1893,57 @@ class TideSource:
                 raise ValueError(f'无效的系统最近交易日: {latest_trade_day!r}')
         except Exception as exc:
             raise RuntimeError(f'系统交易日历判定失败: {exc}') from exc
-        path = self.path or default_cache_path()
-        signature = None
-        if path and Path(path).is_file():
-            stat = Path(path).stat()
-            signature = (path, stat.st_size, stat.st_mtime_ns)
-        reload = signature != self.signature
-        if reload:
-            cache = load_minute_cache(path) if signature else {}
-            if signature and not cache:
-                raise ValueError('分钟缓存暂不可读，等待刷新')
-            dates = set()
-            for arr in cache.values():
-                if len(arr) > 1:
-                    dates.update(np.unique((arr['time'].astype(np.int64) + 28800) // 86400).tolist())
-            self.cache = cache
-            self.days = tuple((date(1970, 1, 1) + timedelta(days=d)).isoformat() for d in sorted(dates, reverse=True))
-            self.signature = signature
+
+        reload = False
+        using_mem = False
+        if self.memory_cache_provider is not None:
+            # TK 同进程内存直连：冷启动/跨日拉取一次浅视图；若首次返回空，后续就绪时自动补洞绝不重建
+            if self.model is None or not self.cache or (requested and self.model.day != requested) or (not requested and self.model.day != latest_trade_day):
+                mem_cache = self.memory_cache_provider() or {}
+                if mem_cache:
+                    was_empty = not self.cache
+                    self.cache = mem_cache
+                    self.days = _extract_cache_days(mem_cache)
+                    self.signature = ('memory', len(mem_cache))
+                    using_mem = True
+                    reload = (self.model is None) or (was_empty and self.model is not None)
+        if not using_mem and self.memory_cache_provider is None:
+            path = self.path or default_cache_path()
+            signature = None
+            if path and Path(path).is_file():
+                stat = Path(path).stat()
+                signature = (path, stat.st_size, stat.st_mtime_ns)
+            reload = signature != self.signature
+            if reload:
+                cache = load_minute_cache(path) if signature else {}
+                if signature and not cache:
+                    raise ValueError('分钟缓存暂不可读，等待刷新')
+                self.cache = cache
+                self.days = _extract_cache_days(cache)
+                self.signature = signature
+
         dates = tuple(
             day for day in self.days
             if day <= latest_trade_day and cct.get_day_istrade_date(day)
         )
-        if today_is_trade_day and frame is not None and not frame.empty and 'ticktime' in frame and today not in dates:
-            declared = str(frame.attrs.get('trade_date', ''))[:10]
-            dated = pd.Series(frame['ticktime']).astype(str).str.startswith(today).any()
-            if declared == today or dated:
-                dates = (today, *dates)
-        if today_is_trade_day and frame is not None and not frame.empty and 'ticktime' in frame:
+        has_live_frame = frame is not None and not getattr(frame, 'empty', True) and (isinstance(frame, _LiveQuoteBatch) or 'ticktime' in frame)
+        if today_is_trade_day and has_live_frame and today not in dates and _frame_has_today(frame, today):
+            dates = (today, *dates)
+        if today_is_trade_day and has_live_frame:
             self._remember_live_frame(today, frame, now)
 
         day = requested if requested in dates else (dates[0] if dates else latest_trade_day)
-        new = self.model is None or day != self.model.day or reload
+        # 实盘免重建保护：同日盘中 pkl 写盘更新时，保留当前 TideDay 完整内存态与精准 raw_amt，只做增量补洞！
+        if self.model is not None and day == self.model.day and reload:
+            new = False
+            if day == today and self.cache:
+                self.model.import_cache(self.cache, gap_fill_only=True)
+        else:
+            new = self.model is None or day != self.model.day
+
         if new:
             app_root = self.root or get_app_root()
-            members, roster = read_members(app_root, day)
-            prev_anchors = read_prev_anchors(app_root, day)
+            members, roster, prev_anchors = read_roster_and_anchors(app_root, day)
             self.model = TideDay(
                 day,
                 members,
@@ -1401,7 +1971,7 @@ class TideSource:
             warnings.warn(f'潮汐信号分片暂不可读 {day}: {exc}', RuntimeWarning)
             signals = prior_signals if self._signals.day == day else {}
         if new or changed or force_snapshot or signals is not prior_signals:
-            snapshot = model.snapshot()
+            snapshot = model.snapshot(reuse_buffers=self.reuse_snapshot_buffers)
             snapshot['signals'] = signals
             return dates, snapshot
         return dates, None

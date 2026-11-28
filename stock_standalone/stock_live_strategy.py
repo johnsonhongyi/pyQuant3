@@ -3772,8 +3772,21 @@ class StockLiveStrategy:
         except Exception as exc:
             logger.debug("[ResonanceFunnel] step skipped: %s", exc)
 
+    def _get_tide_memory_cache(self):
+        svc = getattr(self, "realtime_service", None)
+        kc = getattr(svc, "kline_cache", None) if svc is not None else None
+        if kc is None:
+            try:
+                from realtime_data_service import get_global_kline_cache
+                kc = get_global_kline_cache()
+            except Exception:
+                kc = None
+        if kc is not None and hasattr(kc, "snapshot_raw_arrays"):
+            return kc.snapshot_raw_arrays()
+        return {}
+
     def _queue_tide_v3_shadow(self, frame, cross_map, regime, veto, now):
-        """复用 TK 横截面入口与 IO 池，同一时刻只允许一个潮汐影子任务。"""
+        """复用 TK 横截面入口与 IO 池，同一时刻只允许一个潮汐影子任务，直连内存 kline_cache 零读盘。"""
         if self._is_stopping or 'ticktime' not in frame:
             return
         local = time.localtime(now)
@@ -3783,11 +3796,22 @@ class StockLiveStrategy:
         pending = getattr(self, '_tide_v3_future', None)
         if (pending is not None and not pending.done()) or now - getattr(self, '_tide_v3_submitted', 0) < 12:
             return
+        # 帧签名去重：若连续周期内同一 frame 对象且末尾 ticktime 未推进，跳过重复提交
+        try:
+            ticks = frame['ticktime']
+            sig = (id(frame), len(frame), ticks.iloc[0] if len(ticks) else None, ticks.iloc[-1] if len(ticks) else None)
+            if sig == getattr(self, '_tide_v3_last_frame_sig', None):
+                return
+            self._tide_v3_last_frame_sig = sig
+        except Exception:
+            pass
         from ats.fusion.tide_v3_shadow import TideV3LiveWorker
 
         worker = getattr(self, '_tide_v3_worker', None)
         if worker is None:
-            worker = self._tide_v3_worker = TideV3LiveWorker()
+            worker = self._tide_v3_worker = TideV3LiveWorker(
+                memory_cache_provider=self._get_tide_memory_cache,
+            )
         columns = (
             'ticktime', 'trade_date', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',
             'amount', 'last_close', 'lastp1d', 'llastp', 'pre_close',

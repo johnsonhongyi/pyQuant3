@@ -888,6 +888,19 @@ class MinuteKlineCache:
             self._is_restored = True
             logger.info(f"♻️ MinuteKlineCache Restored from dict: {len(self._shared_cache)} stocks.")
 
+    def snapshot_raw_arrays(self, lock_timeout: float = 0.25) -> dict[str, np.ndarray]:
+        """短持锁提取只读原始结构化数组引用视图，供同进程旁路零拷贝读取历史与已完成 bar。"""
+        if not self._lock.acquire(timeout=lock_timeout):
+            return {}
+        try:
+            return {
+                code: series.raw_array
+                for code, series in self._shared_cache.items()
+                if len(series) > 0
+            }
+        finally:
+            self._lock.release()
+
     def save_cache(self, filepath: Optional[str] = None, compression: str = 'zstd', lock_timeout: Optional[float] = None) -> bool:
         """
         [NEW ARCHITECTURE PERSISTENCE] 新架构极致压缩持久化：
