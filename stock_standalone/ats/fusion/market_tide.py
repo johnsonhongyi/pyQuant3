@@ -703,7 +703,13 @@ class TideDay:
                         c_lows = v_lows[comp_mask]
                         need_l = np.isfinite(c_lows) & (c_lows > 0.0) & (~np.isfinite(self.raw_low[c_slots, i]))
                         if need_l.any():
-                            self.raw_low[c_slots[need_l], i] = c_lows[need_l]
+                            upd_slots = c_slots[need_l]
+                            self.raw_low[upd_slots, i] = c_lows[need_l]
+                            dirty_mask[upd_slots] = True
+                            s_min_l = int(upd_slots.min())
+                            if s_min_l < min_mod_slot:
+                                min_mod_slot = s_min_l
+                            total_added += len(upd_slots)
             else:
                 chg_mask = v_obs > cur_stamps
 
@@ -801,11 +807,12 @@ class TideDay:
         if trade_dates is not None:
             if isinstance(trade_dates, (pd.Series, np.ndarray, list, tuple)):
                 td_vals = [str(v)[:10] if v is not None else '' for v in list(trade_dates)]
-                texts = [f'{d} {t}' if (d and len(t) <= 12 and ':' in t and ' ' not in t) else t for t, d in zip(texts, td_vals)]
+                texts = [(f'{d} {t}' if d else '') if len(t) <= 12 and ':' in t and ' ' not in t else t
+                         for t, d in zip(texts, td_vals)]
             else:
                 d_str = str(trade_dates)[:10]
-                if d_str:
-                    texts = [f'{d_str} {t}' if (len(t) <= 12 and ':' in t and ' ' not in t) else t for t in texts]
+                texts = [(f'{d_str} {t}' if d_str else '') if len(t) <= 12 and ':' in t and ' ' not in t else t
+                         for t in texts]
         uniq_texts = list(dict.fromkeys(texts))
         day_base = pd.Timestamp(day_str)
         parsed = pd.to_datetime(uniq_texts, errors='coerce')
@@ -1940,28 +1947,25 @@ def _extract_cache_days(cache: Dict[str, np.ndarray]) -> Tuple[str, ...]:
     return tuple((date(1970, 1, 1) + timedelta(days=d)).isoformat() for d in sorted(dates, reverse=True))
 
 
-def _frame_has_today(frame: Any, today: str) -> bool:
+def _frame_has_today(frame: Any, today: str, now: float) -> bool:
+    # 与入槽共用解析规则：完整 ticktime 自带日期，纯时分秒才需要逐股/整包日期。
     if frame is None or getattr(frame, 'empty', True):
         return False
     if isinstance(frame, _LiveQuoteBatch):
-        td = frame.trade_date
-        if isinstance(td, np.ndarray):
-            if any(str(d)[:10] == today for d in td.tolist()):
-                return True
-        elif str(td)[:10] == today:
-            return True
-        ticks = frame.ticktime
-        if len(ticks) and any(str(t).startswith(today) for t in (ticks[:5] if len(ticks) > 5 else ticks)):
-            return True
-        return False
-    if 'ticktime' not in frame:
-        return False
-    declared = str(frame.attrs.get('trade_date', ''))[:10]
-    if declared == today:
-        return True
-    if 'trade_date' in frame and frame['trade_date'].astype(str).str.slice(0, 10).eq(today).any():
-        return True
-    return bool(pd.Series(frame['ticktime']).astype(str).str.startswith(today).any())
+        ticks, dates, price = frame.ticktime, frame.trade_date, frame.price
+    else:
+        if 'ticktime' not in frame:
+            return False
+        ticks = frame['ticktime']
+        dates = frame.get('trade_date', frame.attrs.get('trade_date', ''))
+        col = next((name for name in ('trade', 'close', 'price') if name in frame), None)
+        if col is None:
+            return False
+        price = pd.to_numeric(frame[col], errors='coerce').to_numpy(dtype=np.float64)
+    start = day_bounds(today)[0]
+    secs = TideDay._parse_tick_seconds(ticks, today, start, trade_dates=dates)
+    _, trading_slot = _slots_from_minutes(secs // 60)
+    return bool(np.any(trading_slot & (secs + start <= now) & np.isfinite(price) & (price > 0)))
 
 
 class TideSource:
@@ -2072,18 +2076,19 @@ class TideSource:
             if day <= latest_trade_day and cct.get_day_istrade_date(day)
         )
         has_live_frame = frame is not None and not getattr(frame, 'empty', True) and (isinstance(frame, _LiveQuoteBatch) or 'ticktime' in frame)
+        has_today_quote = today_is_trade_day and has_live_frame and _frame_has_today(frame, today, now)
         keep_today = (
             today_is_trade_day
             and today not in dates
             and (
-                (has_live_frame and _frame_has_today(frame, today))
+                has_today_quote
                 or (self.model is not None and self.model.day == today)
                 or (today in self._live_frames_by_day)
             )
         )
         if keep_today:
             dates = (today, *dates)
-        if today_is_trade_day and has_live_frame and _frame_has_today(frame, today):
+        if has_today_quote:
             self._remember_live_frame(today, frame, now)
 
         day = requested if requested in dates else (dates[0] if dates else latest_trade_day)

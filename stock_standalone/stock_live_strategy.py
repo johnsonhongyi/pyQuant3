@@ -3796,35 +3796,25 @@ class StockLiveStrategy:
         pending = getattr(self, '_tide_v3_future', None)
         if (pending is not None and not pending.done()) or now - getattr(self, '_tide_v3_submitted', 0) < 12:
             return
-        # 帧签名去重：优先使用上游单调批次版本号；否则使用全表轻量指纹（含中间行报价/量变化），避免漏掉局部更新
-        try:
-            ver_meta = None
-            attrs = getattr(frame, 'attrs', None)
-            if isinstance(attrs, dict):
-                for key in ('quote_batch_id', 'source_version', 'ver'):
-                    val = attrs.get(key)
-                    if val is not None:
-                        ver_meta = (key, val)
-                        break
-            if ver_meta is not None:
-                sig = ('meta', len(frame), ver_meta)
-            else:
-                ticks = frame['ticktime'].astype(str)
-                max_tick = ticks.max() if len(ticks) else ''
-                px_col = next((c for c in ('trade', 'close', 'price', 'now') if c in frame), None)
-                sum_px = float(pd.to_numeric(frame[px_col], errors='coerce').sum(skipna=True)) if px_col else 0.0
-                vol_col = 'vol' if 'vol' in frame else ('volume' if 'volume' in frame else None)
-                sum_vol = float(pd.to_numeric(frame[vol_col], errors='coerce').sum(skipna=True)) if vol_col else 0.0
-                ask_col = next((c for c in ('ask1', 'a1_p', 's1_p') if c in frame), None)
-                sum_ask = float(pd.to_numeric(frame[ask_col], errors='coerce').sum(skipna=True)) if ask_col else 0.0
-                bid_col = next((c for c in ('bid1', 'b1_p') if c in frame), None)
-                sum_bid = float(pd.to_numeric(frame[bid_col], errors='coerce').sum(skipna=True)) if bid_col else 0.0
-                sig = ('fp', len(frame), max_tick, round(sum_px, 4), round(sum_vol, 2), round(sum_ask, 4), round(sum_bid, 4))
-            if sig == getattr(self, '_tide_v3_last_frame_sig', None):
+        columns = (
+            'ticktime', 'trade_date', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',
+            'vol_ratio', 'amount', 'amount_yuan', 'last_close', 'lastp1d', 'llastp', 'pre_close',
+            'ask1', 'ask1_vol', 's1_p', 's1_v', 'a1_p', 'a1_v', 'bid1', 'bid1_vol', 'b1_p', 'b1_v',
+        )
+        columns = [col for col in columns if col in frame]
+        day = time.strftime('%Y-%m-%d', local)
+        attrs = getattr(frame, 'attrs', None) or {}
+        version = next(((key, attrs[key]) for key in ('quote_batch_id', 'source_version', 'ver')
+                        if attrs.get(key) is not None), None)
+        sig = (day, attrs.get('trade_date'), version)
+        if sig == getattr(self, '_tide_v3_last_frame_sig', None):
+            if version is not None:
                 return
-            self._tide_v3_last_frame_sig = sig
-        except Exception:
-            pass
+            # 复用上次提交的独立快照；逐列比较含股票索引，盘口数量、别名和等量反向变动都可辨别。
+            previous = getattr(self, '_tide_v3_unversioned_frame', None)
+            if (previous is not None and list(previous.columns) == columns
+                    and all(previous[col].equals(frame[col]) for col in columns)):
+                return
         from ats.fusion.tide_v3_shadow import TideV3LiveWorker
 
         worker = getattr(self, '_tide_v3_worker', None)
@@ -3832,15 +3822,13 @@ class StockLiveStrategy:
             worker = self._tide_v3_worker = TideV3LiveWorker(
                 memory_cache_provider=self._get_tide_memory_cache,
             )
-        columns = (
-            'ticktime', 'trade_date', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',
-            'vol_ratio', 'amount', 'amount_yuan', 'last_close', 'lastp1d', 'llastp', 'pre_close',
-            'ask1', 'ask1_vol', 's1_p', 's1_v', 'a1_p', 'a1_v', 'bid1', 'bid1_vol', 'b1_p', 'b1_v',
-        )
-        snapshot = frame.loc[:, [c for c in columns if c in frame]].copy()
+        snapshot = pd.DataFrame({col: frame[col] for col in columns}, index=frame.index.copy(), copy=True)
+        snapshot.attrs = dict(attrs)
         self._tide_v3_future = self._io_executor.submit(
-            worker.run, snapshot, now, time.strftime('%Y-%m-%d', local), cross_map, regime, dict(veto or {}),
+            worker.run, snapshot, now, day, cross_map, regime, dict(veto or {}),
         )
+        self._tide_v3_last_frame_sig = sig
+        self._tide_v3_unversioned_frame = snapshot if version is None else None
         self._tide_v3_submitted = now
 
     def _submit_resonance_alert(self, cand: Any, now_ts: Optional[float] = None) -> None:

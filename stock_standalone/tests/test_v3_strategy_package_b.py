@@ -336,27 +336,68 @@ def test_a_routes_require_verified_same_clock_amount_and_completed_reclaim_bars(
     workflow = TideV3Workflow()
     slot = 34
     seconds = MINUTES[slot] * 60
-    prior = (np.array([seconds - 180, seconds]), np.array([900, 1000]))
-    workflow.qualification = {0: (True, [prior, prior]), 1: (True, [prior, prior])}
-    model.prev_low[:] = 10
-    model.day_pct[slot - 1:slot + 1, 0] = [-0.5, -0.8]
-    rows = {}
-    contexts = {}
-    bars = [slot - 3, slot - 2, slot - 1, slot]
+    # 真实分钟缓存：前两日提供同钟参照，当日最后一根等待下一笔才封口。
+    dtype = [('time', 'i8'), ('close', 'f8'), ('low', 'f8'), ('high', 'f8'),
+             ('volume', 'f8'), ('amount_yuan', 'f8')]
+    cache = {}
     for index, code in enumerate(model.codes):
-        model.raw_amt[bars, index] = 100
-        model.raw[bars, index] = 10.04
-        if index == 1:
-            model.raw[bars[:2], index] = 9.98
-        model.raw_low[bars, index] = [10, 10, 10.01, 10.02] if index == 0 else [9.94, 9.97, 10.01, 10.02]
-        model.stamps[bars, index] = MINUTES[bars] * 60 + 59
-        model.completed_cache_stamps[bars, index] = model.stamps[bars, index]
+        bars = []
+        for days_ago in (2, 1, 0):
+            for k in range(5):
+                close = 10.04
+                low = 10.0
+                if not days_ago:
+                    low = ([10, 10, 10.01, 10.02, 10] if index == 0
+                           else [9.94, 9.97, 10.01, 10.02, 10])[k]
+                    if index == 1 and k < 2:
+                        close = 9.98
+                volume = 100 if days_ago else 10
+                ts = model.start - days_ago * 86400 + int(MINUTES[slot - 5 + k]) * 60
+                bars.append((ts, close, low, 10.05, volume, close * volume))
+        cache[code] = np.array(bars, dtype=dtype)
+    roles = {'is_capacity_core': True}
+    model.import_cache(cache)
+    model.day_pct[slot - 1:slot + 1, 0] = [-0.5, -0.8]
+    rows, contexts = {}, {}
+    for index, code in enumerate(model.codes):
         rows[code] = dict(trade=10.04, pct=0.2, vwap=10.02, ask1=10.04, ask1_vol=30)
         contexts[code] = {'routes': []}
-        workflow._support_context(model, {}, slot, index, 0, rows[code], contexts[code], {}, seconds)
+        workflow._support_context(model, cache, slot, index, 0, rows[code], contexts[code], roles, seconds)
     decisions = evaluate_v3_entry_routes(pd.DataFrame.from_dict(rows, orient='index'), contexts)
     assert {(d.route_type, d.state) for d in decisions} == {('hold_support', 'ACTIONABLE'), ('reclaim', 'ACTIONABLE')}
+
+    # 最新 tick 已覆盖同一发布槽：两条路线与完整 bar 的金额/收复判断必须与冷启一致。
+    hot = TideDay(day, {c: (c, '行业') for c in model.codes}, '2026-11-26')
+    for k in range(slot - 4, slot + 1):
+        ts = hot.start + int(MINUTES[k]) * 60 + 10
+        frame = pd.DataFrame(dict(ticktime=ts, trade=10.04, low=10.0,
+                                  vol=1000 * k, amount_yuan=10040 * k), index=hot.codes)
+        hot.import_frame(frame, ts)
+    hot.import_cache(cache, gap_fill_only=True)
+    hot.day_pct[slot - 1:slot + 1, 0] = [-0.5, -0.8]
+    hot_ctx = {}
+    for index, code in enumerate(hot.codes):
+        assert hot.stamps[slot, index] > hot.completed_cache_stamps[slot, index] >= 0
+        assert hot.raw_amt[slot, index] > 10000
+        row = dict(rows[code], low=10.0)
+        hot_ctx[code] = {'routes': []}
+        workflow._support_context(hot, cache, slot, index, 0, row, hot_ctx[code], roles, seconds)
+        assert hot_ctx[code] == contexts[code]
+        rows[code] = row
+    hot_decisions = evaluate_v3_entry_routes(pd.DataFrame.from_dict(rows, orient='index'), hot_ctx)
+    assert hot_decisions == decisions
     model.completed_cache_stamps[slot, 1] = -1
     ctx = {'routes': []}
-    workflow._support_context(model, {}, slot, 1, 0, rows['688652'], ctx, {}, seconds)
+    workflow._support_context(model, cache, slot, 1, 0, rows['688652'], ctx, roles, seconds)
     assert ctx.get('reclaim_confirm_bars', 0) < 2
+
+    # 缓存缺失或缺少成交额字段时应安全早退，不抛异常
+    c0 = model.codes[0]
+    empty_ctx = {'routes': []}
+    workflow._support_context(model, {}, slot, 0, 0, rows[c0], empty_ctx, roles, seconds)
+    assert empty_ctx['routes'] == []
+    no_amt_dtype = [('time', 'i8'), ('close', 'f8'), ('low', 'f8'), ('volume', 'f8')]
+    no_amt_cache = {c0: np.array([(r['time'], r['close'], r['low'], r['volume']) for r in cache[c0]], dtype=no_amt_dtype)}
+    no_amt_ctx = {'routes': []}
+    workflow._support_context(model, no_amt_cache, slot, 0, 0, rows[c0], no_amt_ctx, roles, seconds)
+    assert no_amt_ctx['routes'] == []

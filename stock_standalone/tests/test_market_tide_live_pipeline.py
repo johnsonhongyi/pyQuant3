@@ -548,6 +548,29 @@ def test_codex_p2_tk_frame_signature_detects_middle_row_edit():
     StockLiveStrategy._queue_tide_v3_shadow(dummy, df, {}, None, {}, t1 + 15.0)
     assert queued == [20.0, 20.8]
 
+    # 无版本号：两股价格反向移动且总和不变；单独改变盘口数量也必须提交。
+    df['ask1'] = [10., 20., 30.]
+    df['bid1'] = [9., 19., 29.]
+    df['ask1_vol'] = df['bid1_vol'] = 100.
+    for step, col in enumerate(('ask1', 'bid1', 'ask1_vol', 'bid1_vol'), start=1):
+        StockLiveStrategy._queue_tide_v3_shadow(dummy, df, {}, None, {}, t1 + step * 40)
+        before = len(queued)
+        df.loc['000001', col] += 1
+        df.loc['000002', col] -= 1
+        StockLiveStrategy._queue_tide_v3_shadow(dummy, df, {}, None, {}, t1 + step * 40 + 15)
+        assert len(queued) == before + 1
+        StockLiveStrategy._queue_tide_v3_shadow(dummy, df, {}, None, {}, t1 + step * 40 + 30)
+        assert len(queued) == before + 1
+
+    # 无版本号：仅单股 ask1_vol 从 0 -> 200 也不漏触发
+    df.loc['000001', 'ask1_vol'] = 0.0
+    StockLiveStrategy._queue_tide_v3_shadow(dummy, df, {}, None, {}, t1 + 300)
+    before = len(queued)
+    df.loc['000001', 'ask1_vol'] = 200.0
+    StockLiveStrategy._queue_tide_v3_shadow(dummy, df, {}, None, {}, t1 + 315)
+    assert len(queued) == before + 1
+
+
 
 def test_codex_p2_memory_cache_growth_and_historical_pkl_gap_fill(tmp_path, monkeypatch):
     """P2-2: 内存缓存增长时持续同步补全；历史日 pkl 增长时同样原地增量补洞至最新 bar 且不销毁模型。"""
@@ -732,3 +755,40 @@ def test_codex_followup_v3_prior_recovers_after_history_backfill():
     )
     d0_new, prof_new = wf._prior(td, {"000001": bars}, 0)
     assert d0_new is True and len(prof_new) == 2
+
+
+def test_tide_packet_date_conflict_uses_quote_date_through_heartbeat(tmp_path):
+    from types import SimpleNamespace
+
+    day, previous = '2026-11-27', '2026-11-26'
+    start, _ = day_bounds(day)
+    yesterday, _ = day_bounds(previous)
+    codes = ['000001', '000002']
+    for stamp in ('20261125', '20261126'):
+        _write_bidding_snapshot(tmp_path, stamp, codes)
+    bars = np.array([(yesterday + m * 60, 10.) for m in (570, 571, 572)],
+                    dtype=[('time', 'i8'), ('close', 'f8')])
+    path = tmp_path / 'minute.pkl'
+    _save_cache_pkl(path, {code: bars for code in codes})
+    for use_batch in (False, True):
+        source = TideSource(root=tmp_path, cache_path=path, include_industry=False, include_signals=False)
+        now = start + 575 * 60 + 30
+        source.refresh('', now_ts=now)
+        prior_model = source.model
+        frame = pd.DataFrame({'ticktime': [previous + ' 14:58:10'] * 2, 'trade': 10.}, index=codes)
+        frame.attrs['trade_date'] = day
+        host = SimpleNamespace(_df_provider=lambda: frame)
+        def deliver():
+            payload = MarketTideDialog._read_host_df(host) if use_batch else frame
+            return source.refresh('', payload, now_ts=now)
+        dates, _ = deliver()
+        assert dates == (previous,)
+        dates, _ = source.refresh('', now_ts=now + 15)
+        assert source.model is prior_model and prior_model.latest >= 0 and dates == (previous,)
+        frame.loc[codes[1], 'ticktime'] = '09:35:10'
+        dates, _ = deliver()
+        assert dates[0] == day and source.model.day == day
+        assert np.isnan(source.model.raw[5, 0]) and source.model.raw[5, 1] == 10.
+        current_model = source.model
+        source.refresh('', now_ts=now + 15)
+        assert source.model is current_model

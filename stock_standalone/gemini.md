@@ -7,6 +7,16 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-28 21:00 【全局潮汐V6第7步收尾：Codex二次复核3项业务边界闭环】(`ats/fusion/market_tide.py`, `ats/fusion/tide_v3_shadow.py`, `stock_live_strategy.py`, `tests/test_market_tide_live_pipeline.py`, `tests/test_v3_strategy_package_b.py`)
+- [x] **【方案阶段：全局潮汐 V6 第 7 步收尾加固（接续 `a96800ed`）】**：
+  - **P2-2 (V3 已完成 bar 与冷启/实时补洞完全一致)**：`TideV3Workflow._support_context()` 改用 `completed_cache_stamps` 反查缓存原 bar，增加 `slots`/`cache.get`/`names`/`bars` 防御早退，并优先采用已完成 bar 精确 `float64` 最低价消除 `float32` 截断漂移；`market_tide.py` `import_cache(gap_fill_only=True)` 补齐缺失 `raw_low` 时同步标脏触发下游重算；
+  - **P2-1 (TK 无版本号盘口逐股去重)**：`StockLiveStrategy._queue_tide_v3_shadow()` 复用独立列级快照对比（含 `ask1/bid1/ask1_vol/bid1_vol` 及等和反向变动与单边 `0→200` 变动），`attrs` 增加空值兜底；
+  - **P1-2 (ATS 包日期与逐笔日期冲突防护)**：`_frame_has_today()` 与入槽共用逐行/完整日期解析规则并保留判空防御，防止昨日逐笔因整包 `trade_date` 为今日而切入今日空模型；
+  - **验证通过**：`py_compile` + UTF-8（无 BOM）通过；4 套必要测试 **34 passed in 4.25s**。
+- [ ] **【后续推进（进入 V6 第 8 步）】**：
+  - 打包双 EXE（TK/ATS）盘中真实端到端延迟 P95 实测与观测埋点；
+  - 基于真实盘中日志校准 V6 四维异动捕手权重与 V3 支撑/启动路线实盘命中率。
+
 ## 2026-11-28 18:45 【全局潮汐实盘链路 Codex 审核缺陷修复与真增量压测闭环】(`docs/tasks/2026-11-28_1845_全局潮汐实盘链路Codex审核缺陷修复与真增量压测闭环.md`, `ats/fusion/market_tide.py`, `ats/ui/market_tide_dialog.py`, `stock_live_strategy.py`, `tests/test_market_tide_live_pipeline.py`, `tests/test_market_tide_ui_and_perf.py`)
 - [x] **【修复 Codex 只读审核指出的全部 7 项实盘链路缺陷（4× P1 + 3× P2）】**：
   - **P1-1 (`vol`/`volume` 与合成 `amount`)**：新增 `_select_live_vol_and_amt()` 统一优先取真实成交量 `vol`，并在 `vol_ratio` 存在或同时存在 `vol`/`volume` 且无 `amount_yuan` 时屏蔽 `calc_indicators` 生成的合成 `amount`；同步接入 TK 白名单与 ATS `_read_host_df()`；

@@ -141,6 +141,22 @@ class TideV3Workflow:
         self.by_code = {}
         self.qualification = {}
 
+    @staticmethod
+    def _bar_amounts(bars, field):
+        names = bars.dtype.names or ()
+        if field not in names:
+            return np.full(len(bars), np.nan, dtype=np.float64)
+        amounts = bars[field].astype(np.float64, copy=False)
+        valid = np.isfinite(amounts) & (amounts >= 0)
+        if field == 'amount':
+            if not {'volume', 'low', 'high'}.issubset(names):
+                return np.full(len(bars), np.nan, dtype=np.float64)
+            volume = bars['volume']
+            unit = amounts / np.maximum(volume, 1e-9)
+            valid &= ((volume == 0) & (amounts == 0)) | (
+                (volume > 0) & (unit >= bars['low'] * 0.95) & (unit <= bars['high'] * 1.05))
+        return np.where(valid, amounts, np.nan)
+
     def _prior(self, model, cache, index):
         arr = cache.get(model.codes[index])
         arr_sig = (len(arr), int(arr['time'][-1])) if arr is not None and len(arr) > 0 else (0, 0)
@@ -164,15 +180,8 @@ class TideV3Workflow:
                 for day in days[-3:]:
                     bars = prior[dates == day]
                     seconds = (bars['time'][1:] + 28800 + MINUTE_PUBLICATION_LAG) % 86400
-                    amount = bars[amount_field][:-1]
-                    valid = np.isfinite(amount) & (amount >= 0)
-                    if amount_field == 'amount':
-                        volume = bars['volume'][:-1]
-                        unit = amount / np.maximum(volume, 1e-9)
-                        valid &= ((volume == 0) & (amount == 0)) | (
-                            (volume > 0) & (unit >= bars['low'][:-1] * 0.95) & (unit <= bars['high'][:-1] * 1.05)
-                        )
-                    if len(amount) and valid.all():
+                    amount = self._bar_amounts(bars[:-1], amount_field)
+                    if len(amount) and np.isfinite(amount).all():
                         profiles.append((seconds, np.cumsum(amount)))
         result = (d0, tuple(profiles))
         self.qualification[index] = (arr_sig, result)
@@ -280,19 +289,52 @@ class TideV3Workflow:
             return
         history = [(count, cum[count - 1]) for stamps, cum in profiles
                    if (count := np.searchsorted(stamps, seconds, side='right')) > 0]
-        amounts = model.raw_amt[:slot + 1, index]
-        completed = model.completed_cache_stamps[:slot + 1, index]
-        known = np.isfinite(amounts) & (completed >= 0) & (completed == model.stamps[:slot + 1, index])
         if len(history) < 2:
             return
+        # 槽记录的是可见时刻。按已封口的观测戳取回原 bar，不混用该槽较新 tick 的量额或价格。
+        completed = model.completed_cache_stamps[:slot + 1, index]
+        slots = np.flatnonzero(completed >= 0)
+        if not len(slots):
+            return
+        series = cache.get(model.codes[index])
+        if series is None or not len(series):
+            return
+        names = series.dtype.names or ()
+        amount_field = 'amount_yuan' if 'amount_yuan' in names else ('amount' if 'amount' in names else None)
+        if amount_field is None or not {'time', 'close', 'low', 'volume'}.issubset(names):
+            return
+        times = series['time']
+        bar_times = model.start + completed[slots].astype(np.int64) - 59
+        positions = np.searchsorted(times, bar_times)
+        present = positions < len(series)
+        slots, positions, bar_times = slots[present], positions[present], bar_times[present]
+        exact = times[positions] == bar_times
+        slots = slots[exact]
+        bars = series[positions[exact]]
+        if not len(bars):
+            return
+        amounts = self._bar_amounts(bars, amount_field)
+        volume = bars['volume']
+        unit_px = amounts / np.maximum(volume, 1e-9)
+        known = np.isfinite(amounts) & ~((volume > 0) & (
+            (unit_px < bars['close'] * 0.70) | (unit_px > bars['close'] * 1.30)))
         samples, references = zip(*history)
         if min(references) <= 0 or np.count_nonzero(known) < max(3, 0.7 * np.median(samples)):
             return
         ratio = float(amounts[known].sum() / np.median(references))
         if ratio > 0.85:
             return
-        lows = model.raw_low[:slot + 1, index]
-        valid_lows = lows[np.isfinite(lows)]
+        slot_lows = model.raw_low[:slot + 1, index].astype(np.float64, copy=True)
+        bar_lows_all = bars['low'].astype(np.float64, copy=False)
+        ok_bar_low = np.isfinite(bar_lows_all) & (bar_lows_all > 0)
+        if ok_bar_low.any():
+            s_ok = slots[ok_bar_low]
+            bl_ok = bar_lows_all[ok_bar_low]
+            cur_ok = slot_lows[s_ok]
+            # 优先采用完整 bar 的精确 float64 最低价；仅当同槽实时报价严格创出更低价（超过 float32 截断噪声 1e-4）时保留实时更低价
+            keep_live_lower = np.isfinite(cur_ok) & (cur_ok > 0) & (cur_ok < bl_ok - 1e-4)
+            slot_lows[s_ok] = np.where(keep_live_lower, cur_ok, bl_ok)
+        valid_lows = slot_lows[np.isfinite(slot_lows) & (slot_lows > 0)]
         if not len(valid_lows):
             return
         low = float(valid_lows.min())
@@ -315,15 +357,14 @@ class TideV3Workflow:
             ctx['routes'].append('reclaim')
             ctx.setdefault('wave_id', f'{model.day}:A2')
             ctx['max_breach_pct'] = (1 - low / support) * 100
-            completed = model.completed_cache_stamps[half_start:slot + 1, index]
-            observed = model.stamps[half_start:slot + 1, index]
-            bars = np.flatnonzero((completed >= 0) & (completed == observed))[-2:] + half_start
-            if len(bars) == 2:
-                marks = model.stamps[bars, index]
-                bar_lows = model.raw_low[bars, index]
+            last_two = np.flatnonzero(slots >= half_start)[-2:]
+            if len(last_two) == 2:
+                marks = completed[slots[last_two]]
+                bar_lows = bars['low'][last_two]
                 confirmed = (marks[1] - marks[0] == 60 and (marks % 60 == 59).all()
-                             and (model.raw[bars, index] >= support).all()
-                             and np.isfinite(bar_lows).all() and bar_lows[1] > bar_lows[0])
+                             and (bars['close'][last_two] >= support).all()
+                             and np.isfinite(bar_lows).all() and (bar_lows > 0).all()
+                             and bar_lows[1] > bar_lows[0])
                 ctx.update(reclaim_confirm_bars=2 if confirmed else 0, higher_low=bool(confirmed))
 
 
