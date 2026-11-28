@@ -2,13 +2,13 @@
 import gzip
 import json
 import pickle
-import time
 
 import numpy as np
 import pandas as pd
 
 from ats.fusion.market_tide import MINUTES, TideDay, TideSource, read_prev_anchors
 from ats.fusion.replay import day_bounds
+from ats.fusion.tide_discovery import TideSignalSource, discovery_rank, recent_launches, signal_at
 
 
 def _make_members(n=12):
@@ -37,6 +37,83 @@ def _write_bidding_snapshot(root, day_stamp, codes):
     p = snap_dir / f"bidding_{day_stamp}.json.gz"
     p.write_bytes(gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8")))
     return p
+
+
+def test_discovery_prefix_and_frozen_wave_survive_later_break():
+    members = {f'300{i:03d}': (str(i), '主线' if i < 10 else '对照') for i in range(20)}
+    tide = TideDay('2026-11-27', members, '2026-11-26')
+    tide.prev_close[:] = 10
+    ids = np.arange(20)
+
+    def put(slot, leader_price, peer_price):
+        quotes = np.r_[leader_price, np.full(9, peer_price), np.full(10, 10)]
+        tide.insert(ids, np.full(20, int(MINUTES[slot]) * 60 + 59), quotes, volumes=np.full(20, 1000.0))
+
+    for slot, lead, peer in ((5, 10.01, 10.01), (8, 10.30, 10.20), (11, 10.38, 10.28), (14, 10.42, 10.32)):
+        put(slot, lead, peer)
+    tide.calculate()
+    prefix = tide.snapshot()
+    assert prefix['stock_first'][14, 0] == 8
+    assert recent_launches(prefix, 8)[0]
+    assert not recent_launches(prefix, 14)[0]
+    put(17, 9.75, 10.35)
+    tide.calculate()
+    final = tide.snapshot()
+    for field in ('stock_score', 'stock_first', 'stock_phase', 'stock_support', 'stock_trigger',
+                  'stock_setup_vwap', 'stock_structure', 'stock_timing', 'stock_tier',
+                  'sector_score', 'sector_phase', 'sector_first', 'sector_structure', 'sector_timing',
+                  'sector_tier', 'sector_lead', 'sector_follow'):
+        np.testing.assert_array_equal(prefix[field][:15], final[field][:15])
+    assert final['stock_phase'][17, 0] == 4
+    assert final['stock_first'][17, 0] == 8
+    assert final['stock_trigger'][17, 0] == prefix['stock_trigger'][14, 0]
+
+
+def test_discovery_prefers_fresh_relative_acceleration_and_confirmed_pullback():
+    members = {f'600{i:03d}': (str(i), '主线' if i < 10 else '对照') for i in range(24)}
+    tide = TideDay('2026-11-27', members, '2026-11-26')
+    tide.prev_close[:] = 10
+    ids = np.arange(len(members))
+    schedule = ((5, 10.0), (8, 10.0), (22, 10.0), (25, 10.0), (28, 10.0), (31, 10.0), (34, 10.13),
+                (37, 10.21), (40, 10.09), (43, 10.115), (46, 10.125))
+    for slot, lead in schedule:
+        quotes = np.r_[10.99, lead, np.full(8, 10 + (lead - 10) * 0.65), np.full(14, 10)]
+        tide.insert(ids, np.full(len(ids), int(MINUTES[slot]) * 60 + 59), quotes,
+                    volumes=np.full(len(ids), 1000.0))
+    tide.calculate()
+    d = tide.snapshot()
+    assert d['day_pct_stock'][34, 0] > d['day_pct_stock'][34, 1]
+    assert d['stock_tier'][34, 0] == 4 and d['stock_tier'][34, 1] == 1
+    assert np.argmax(discovery_rank(d, 'stock', 34, np.array([0, 1]))) == 1
+    assert d['stock_tier'][40, 1] == 6
+    assert d['stock_tier'][46, 1] == 2
+    assert d['stock_tier'][44, 1] == d['stock_tier'][43, 1]
+
+
+def test_signal_projection_excludes_future_replay_and_keeps_same_time_protection(tmp_path):
+    day = '2026-11-27'
+    start, end = day_bounds(day)
+    ts = start + int(MINUTES[8]) * 60 + 1
+    spool = tmp_path / 'logs' / 'signal_tracking' / 'spool'
+    spool.mkdir(parents=True)
+    events = [
+        dict(event_id='entry', code='300001', priority_tier='P1_ACTION', source='TK'),
+        dict(event_id='exit', code='300001', priority_tier='P0_PROTECT', source='TK'),
+        dict(event_id='replay', code='300002', priority_tier='P1_ACTION', source='backfill_replay'),
+        dict(event_id='shadow', code='300003', priority_tier='P1_ACTION', source='v3_strategy'),
+    ]
+    file = spool / f'spool_tk_{day}.jsonl'
+    file.write_text(''.join(json.dumps(dict(event, ts=ts, trade_date=day)) + '\n' for event in events), encoding='utf-8')
+    source = TideSignalSource()
+    projected = source.read(tmp_path, day, end)
+    frame = dict(start=start, minutes=MINUTES, signals=projected)
+    assert source.read(tmp_path, day, end) is projected
+    assert signal_at(frame, 7, '300001') is None
+    assert signal_at(frame, 8, '300001')[2] == 'P0_PROTECT'
+    assert signal_at(frame, 8, '300002') is None
+    assert signal_at(frame, 8, '300003')[2] == 'SHADOW'
+    assert signal_at(frame, 13, '300001') is None
+    assert file.is_file()
 
 
 def test_tide_day_filters_broad_concepts_and_splits_industry():
@@ -127,25 +204,18 @@ def test_tide_source_handles_day_switch_in_place_frame_and_cache_amounts(tmp_pat
     assert snap_back is not None and snap_back["day"] == "2026-11-26"
 
     # 验证宿主原地修改同一个 DataFrame 对象引用时，TideSource 仍能吸收新报价
-    today_str = time.strftime("%Y-%m-%d")
+    today_str = "2026-11-27"
     _write_bidding_snapshot(tmp_path, "20261126", codes)
-    now_t = time.localtime()
-    # 只要在连续竞价内或构造一个落在当天 10:00 的时间戳（且 <= now）
     t0_ts = day_bounds(today_str)[0] + 600 * 60  # 10:00:00
-    if t0_ts <= time.time():
-        df_live = pd.DataFrame(
-            {
-                "ticktime": [f"{today_str} 10:00:10"] * len(codes),
-                "trade": [10.5] * len(codes),
-                "volume": [2000.0] * len(codes),
-            },
-            index=codes,
-        )
-        df_live.attrs["trade_date"] = today_str
-        src.refresh(today_str, frame=df_live, force_snapshot=True)
-        # 原地修改同一 df_live 对象
-        df_live["ticktime"] = f"{today_str} 10:05:10"
-        df_live["trade"] = 10.8
-        _, snap_live2 = src.refresh(today_str, frame=df_live)
-        assert snap_live2 is not None
-        assert snap_live2["live"] >= len(codes) * 2
+    df_live = pd.DataFrame(
+        {"ticktime": [f"{today_str} 10:00:10"] * len(codes), "trade": [10.5] * len(codes),
+         "volume": [2000.0] * len(codes)},
+        index=codes,
+    )
+    df_live.attrs["trade_date"] = today_str
+    src.refresh(today_str, frame=df_live, force_snapshot=True, now_ts=t0_ts + 11)
+    df_live["ticktime"] = f"{today_str} 10:05:10"
+    df_live["trade"] = 10.8
+    _, snap_live2 = src.refresh(today_str, frame=df_live, now_ts=t0_ts + 311)
+    assert snap_live2 is not None
+    assert snap_live2["live"] >= len(codes) * 2

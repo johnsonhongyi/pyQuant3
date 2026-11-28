@@ -3745,6 +3745,10 @@ class StockLiveStrategy:
             hot_pool_seats = getattr(hot_pool, "seats", None) if hot_pool is not None else None
             regime = fusion_shadow.current_regime(now_ts) if hasattr(fusion_shadow, "current_regime") else None
             last_veto = getattr(fusion_shadow, "last_veto_by_code", None)
+            try:
+                self._queue_tide_v3_shadow(df_all_data, cross_map, regime, last_veto, now_ts)
+            except Exception:
+                logger.warning("[TideV3Shadow] 影子任务调度失败", exc_info=True)
 
             selector_df = None
             if not ctrl.get_core_pool() and getattr(self, "trading_logger", None) is not None:
@@ -3767,6 +3771,33 @@ class StockLiveStrategy:
                 self._submit_resonance_alert(cand, now_ts=now_ts)
         except Exception as exc:
             logger.debug("[ResonanceFunnel] step skipped: %s", exc)
+
+    def _queue_tide_v3_shadow(self, frame, cross_map, regime, veto, now):
+        """复用 TK 横截面入口与 IO 池，同一时刻只允许一个潮汐影子任务。"""
+        if self._is_stopping or 'ticktime' not in frame:
+            return
+        local = time.localtime(now)
+        hhmm = local.tm_hour * 100 + local.tm_min
+        if not (930 <= hhmm <= 1132 or 1300 <= hhmm <= 1502):
+            return
+        pending = getattr(self, '_tide_v3_future', None)
+        if (pending is not None and not pending.done()) or now - getattr(self, '_tide_v3_submitted', 0) < 12:
+            return
+        from ats.fusion.tide_v3_shadow import TideV3LiveWorker
+
+        worker = getattr(self, '_tide_v3_worker', None)
+        if worker is None:
+            worker = self._tide_v3_worker = TideV3LiveWorker()
+        columns = (
+            'ticktime', 'trade_date', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',
+            'amount', 'last_close', 'lastp1d', 'llastp', 'pre_close',
+            'ask1', 'ask1_vol', 's1_p', 's1_v', 'a1_p', 'a1_v', 'bid1', 'bid1_vol', 'b1_p', 'b1_v',
+        )
+        snapshot = frame.loc[:, [c for c in columns if c in frame]].copy()
+        self._tide_v3_future = self._io_executor.submit(
+            worker.run, snapshot, now, time.strftime('%Y-%m-%d', local), cross_map, regime, dict(veto or {}),
+        )
+        self._tide_v3_submitted = now
 
     def _submit_resonance_alert(self, cand: Any, now_ts: Optional[float] = None) -> None:
         """将共振漏斗核心 P1 候选投递至现有异步报警管道，统一复用防重播、UI 与语音。"""

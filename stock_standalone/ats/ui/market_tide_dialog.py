@@ -9,7 +9,7 @@ import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from PyQt6.QtCore import (QAbstractTableModel, QByteArray, QItemSelectionModel, QModelIndex, QObject, QPointF, QRect, QRectF,
+from PyQt6.QtCore import (QAbstractTableModel, QByteArray, QEvent, QItemSelectionModel, QModelIndex, QObject, QPointF, QRect, QRectF,
                           QRunnable, Qt, QThreadPool, QTimer, pyqtSignal)
 from PyQt6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton,
@@ -33,6 +33,10 @@ except Exception:
     get_app_root = get_conf_path = None
 
 from ats.fusion.market_tide import MINUTES, SPLIT, TideSource, minute_label
+from ats.fusion.tide_discovery import (
+    SECTOR_TIERS, SIGNAL_LABELS, STOCK_PHASES, STOCK_TIERS,
+    discovery_rank, industry_launch_candidates, recent_launches, signal_at, signals_at,
+)
 from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
 
 log = logging.getLogger(__name__)
@@ -189,32 +193,35 @@ def _kind_mask(data: Optional[dict], filter_mode: str) -> Optional[np.ndarray]:
     return np.array([k == filter_mode for k in kinds], dtype=bool)
 
 
-def _metric_matrix(data: dict, metric_mode: str) -> Tuple[np.ndarray, float]:
+def _metric_matrix(data: dict, metric_mode: str, slot: Optional[int] = None) -> Tuple[np.ndarray, float]:
+    def has_data(matrix):
+        return matrix is not None and np.isfinite(matrix if slot is None else matrix[:slot + 1]).any()
+
     def _fallback_base():
         m = data.get('cum_heat')
-        if m is not None and np.isfinite(m).any():
+        if has_data(m):
             return m, float(data.get('cum_peak') or data.get('day_peak') or 0.8)
         m = data.get('heat')
         return m, float(data.get('day_peak') or 0.8)
 
     if metric_mode == 'tide_level':
         mat = data.get('tide_level')
-        if mat is not None and np.isfinite(mat).any():
+        if has_data(mat):
             return mat, max(1.5, float(data.get('tide_peak') or 2.0))
         mat = data.get('day_pct')
-        if mat is not None and np.isfinite(mat).any():
+        if has_data(mat):
             return mat, max(1.5, float(data.get('tide_peak') or 2.0))
         m, pk = _fallback_base()
         return m, max(0.8, pk)
     if metric_mode == 'lift':
         mat = data.get('lift')
-        if mat is not None and np.isfinite(mat).any():
+        if has_data(mat):
             return mat, max(1.5, float(data.get('lift_peak') or 1.5))
         m, pk = _fallback_base()
         return m, max(0.8, pk)
     if metric_mode in ('heat_smooth', 'heat'):
         mat = data.get('heat_smooth') if metric_mode == 'heat_smooth' else None
-        if mat is None or not np.isfinite(mat).any():
+        if not has_data(mat):
             mat = data.get('heat')
         pk = float(data.get('heat_smooth_peak') or data.get('day_peak') or 0.8)
         return mat, max(0.8, pk)
@@ -228,443 +235,260 @@ def _metric_matrix(data: dict, metric_mode: str) -> Tuple[np.ndarray, float]:
         return mat, max(1.0, float(data.get('flow_peak') or 1.0))
     # 默认 vwap_bias：以当日 VWAP 为 0.0% 水平尺
     mat = data.get('vwap_bias')
-    if mat is not None and np.isfinite(mat).any():
+    if has_data(mat):
         return mat, max(1.5, float(data.get('vwap_peak') or 1.5))
     m, pk = _fallback_base()
     return m, max(0.8, pk)
 
 
-def _stock_limit_pct(code: str) -> float:
-    c = str(code).strip()
-    if c.startswith(('300', '301', '688', '689')):
-        return 19.2
-    if c.startswith(('920', '8', '4')):
-        return 29.0
-    return 9.3
+def _metric_value(frame, key, slot, index, fallback=float('nan')):
+    matrix = frame.get(key)
+    if matrix is None:
+        return fallback
+    value = matrix[slot, index]
+    return value if np.isfinite(value) else fallback
+
+
+def _structure_text(frame, prefix, slot, index):
+    score = _metric_value(frame, f'{prefix}_score', slot, index)
+    first = int(_metric_value(frame, f'{prefix}_first', slot, index, -1))
+    if not np.isfinite(score):
+        return '—'
+    when = minute_label(first) if first >= 0 else '—'
+    return f'{score:.0f} · {when}'
+
+
+def _score_text(frame, key, slot, index):
+    value = _metric_value(frame, key, slot, index)
+    return f'{value:.0f}' if np.isfinite(value) else '—'
+
+
+def _tide_signal_label(event):
+    if event[2] == 'SHADOW':
+        return {
+            'V3_SHADOW_PRE_ARMED': '影子预备', 'V3_SHADOW_WAIT_PULLBACK': '等首回踩',
+            'V3_SHADOW_PRICE_ONLY': '分钟触带', 'V3_SHADOW_SHADOW_ENTRY': '盘口影子确认',
+            'V3_SHADOW_EXPIRED': '影子超时', 'V3_SHADOW_REVOKED': '影子撤销',
+            'V3_SHADOW_EXIT_WATCH': '影子离场观察', 'V3_SHADOW_SHADOW_EXIT': '影子离场',
+        }.get(event[4], SIGNAL_LABELS['SHADOW'])
+    return SIGNAL_LABELS[event[2]]
+
+
+def _stock_state(d, slot, index):
+    code = d['codes'][index]
+    phase = int(_metric_value(d, 'stock_phase', slot, index, 0))
+    event = signal_at(d, slot, code)
+    if event and event[2] in ('P0_PROTECT', 'VETO'):
+        return SIGNAL_LABELS[event[2]]
+    tier = int(_metric_value(d, 'stock_tier', slot, index, 0))
+    if tier in (2, 4, 5, 6) and phase != 5:
+        return STOCK_TIERS[tier]
+    return STOCK_PHASES[phase]
+
+
+def _stock_tip(d, slot, index):
+    code = d['codes'][index]
+    active_signal = signal_at(d, slot, code)
+    blocked = active_signal and active_signal[2] in ('P0_PROTECT', 'VETO')
+    phase = int(_metric_value(d, 'stock_phase', slot, index, 0))
+    support = _metric_value(d, 'stock_support', slot, index)
+    trigger = _metric_value(d, 'stock_trigger', slot, index)
+    drawdown = _metric_value(d, 'stock_drawdown', slot, index)
+    tier = int(_metric_value(d, 'stock_tier', slot, index, 0))
+    parts = [f"{d['names'][index]} · {STOCK_TIERS[tier]} · {STOCK_PHASES[phase]}",
+             f"结构 {_score_text(d, 'stock_structure', slot, index)} · 时序 {_score_text(d, 'stock_timing', slot, index)}",
+             f"综合分 / 首见 {_structure_text(d, 'stock', slot, index)}"]
+    amount = _metric_value(d, 'amounts', slot, index)
+    if np.isfinite(amount) and amount > 0:
+        parts.append(f'采样额 {amount / 1e4:.0f} 万')
+    if np.isfinite(drawdown):
+        parts.append(f'本轮回撤 {drawdown:.2f}%')
+    if np.isfinite(support) and np.isfinite(trigger):
+        parts.append(f'启动参考 {trigger:.2f} · 结构失效位 {support:.2f}')
+        px = _metric_value(d, 'prices', slot, index)
+        entry_vwap = _metric_value(d, 'stock_setup_vwap', slot, index)
+        wave = int(_metric_value(d, 'stock_wave', slot, index, -1))
+        if np.isfinite(px) and np.isfinite(entry_vwap) and phase in (1, 2, 3) and not blocked:
+            from ats.resonance_funnel import compute_dynamic_buy_zone
+            zone = compute_dynamic_buy_zone(code, trigger, entry_vwap, support, 'tide_launch')
+            if zone['valid']:
+                minutes = d['minutes']
+                if px > zone['buy_hi']:
+                    timing = '已越上沿 · 等回踩'
+                elif px < zone['buy_lo']:
+                    timing = '低于启动位 · 等收复'
+                elif wave >= 0 and int(minutes[slot]) - int(minutes[wave]) <= 2:
+                    timing = '启动窗内 · 待盘口确认'
+                else:
+                    timing = '启动窗已过 · 回踩观察'
+                parts.append(f"研究价带 {zone['buy_lo']:.2f}–{zone['buy_hi']:.2f} · {timing}")
+    recent = sorted(signals_at(d, slot, code), key=lambda event: (event[1], event[0]), reverse=True)
+    shown = set()
+    for event in recent:
+        ts, _, tier, source, detail = event
+        key = tier, source
+        if key in shown:
+            continue
+        shown.add(key)
+        minute = int((ts - d['start']) // 60)
+        parts.append(f'{minute // 60:02d}:{minute % 60:02d} {_tide_signal_label(event)} · {source} · {detail}')
+        if len(shown) == 3:
+            break
+    return '\n'.join(parts)
+
+
+def _stock_order(d, slot, group, sid=None):
+    scores = d.get('stock_score')
+    if scores is None:
+        return np.array([], dtype=int)
+    values = discovery_rank(d, 'stock', slot, group)
+    leaders = d.get('sector_lead')
+    if leaders is not None and sid is not None:
+        values += 10 * (group == leaders[slot, sid])
+    valid = np.isfinite(values)
+    # 同一板块内的结构领跑与盘口状态分开。既有信号只用于有行情证据的同组候选。
+    signals = d.get('signals')
+    if signals and valid.any():
+        codes = d['codes']
+        for i in np.flatnonzero(valid):
+            code = codes[group[i]]
+            evidence = signal_at(d, slot, code) if code in signals else None
+            if evidence and evidence[2] in ('P0_PROTECT', 'VETO'):
+                values[i] -= 40
+            elif evidence and evidence[2] in ('P1_ACTION', 'FUSION'):
+                values[i] += 5 if evidence[2] == 'P1_ACTION' else 3
+    return group[valid][np.argsort(-values[valid], kind='stable')]
+
+
+def _lead_at(d, slot, index):
+    return (str(d['codes'][index]), str(d['names'][index]),
+            float(_metric_value(d, 'day_pct_stock', slot, index)),
+            float(_metric_value(d, 'prices', slot, index)), _stock_state(d, slot, index))
 
 
 def _pick_actionable_lead(d: dict, sid: int, slot: int) -> Tuple[str, str, float, float, str]:
-    """为板块优选兼具“未封板可操作性 + 开盘即最低/高开高走 + 站稳VWAP水尺 + 流动承接”的跟单核心股。"""
     groups = d.get('groups') or ()
-    if not (0 <= sid < len(groups)) or not len(groups[sid]):
-        return '', '', float('nan'), float('nan'), '偏高'
-    g = groups[sid]
-    dps_mat = d.get('day_pct_stock')
-    vbs_mat = d.get('vwap_bias_stock')
-    str_mat = d.get('strength')
-    ol_mat = d.get('open_low_stock')
-    pt_vr = d.get('prev_tail_vr')
-    px_mat = d.get('prices')
-    vol_mat = d.get('volumes')
-    amt_mat = d.get('amounts')
-    codes = d.get('codes') or ()
-    names = d.get('names') or ()
-
-    if dps_mat is None:
-        return '', '', float('nan'), float('nan'), '偏高'
-    st_dp = dps_mat[slot, g]
-    if not np.isfinite(st_dp).any():
-        return '', '', float('nan'), float('nan'), '偏高'
-    st_vb = vbs_mat[slot, g] if vbs_mat is not None else np.zeros(len(g))
-    st_str = str_mat[slot, g] if str_mat is not None else np.zeros(len(g))
-    st_px = px_mat[slot, g] if px_mat is not None else np.full(len(g), np.nan)
-    st_vol = vol_mat[slot, g] if vol_mat is not None else np.full(len(g), np.nan)
-    st_amt = amt_mat[slot, g] if amt_mat is not None else np.full(len(g), np.nan)
-
-    best_follow = (-1e18, -1, '可跟')
-    best_high = (-1e18, -1, '偏高')
-    best_limit = (-1e18, -1, '封板')
-
-    for j, k_int in enumerate(g.tolist()):
-        pct = float(st_dp[j])
-        if not np.isfinite(pct):
-            continue
-        vb = float(st_vb[j]) if np.isfinite(st_vb[j]) else 0.0
-        sv = float(st_str[j]) if np.isfinite(st_str[j]) else 0.0
-        px = float(st_px[j]) if np.isfinite(st_px[j]) else 0.0
-        amt = float(st_amt[j]) if np.isfinite(st_amt[j]) and st_amt[j] > 0 else (
-            float(st_vol[j]) * px if np.isfinite(st_vol[j]) and st_vol[j] > 0 and px > 0 else 1e5
-        )
-        liq_bonus = math.log1p(max(0.0, amt) / 1e5) * 0.6
-        ol_flags = int(ol_mat[slot, k_int]) if ol_mat is not None else 0
-        is_ol = bool(ol_flags & 1)
-        is_gap = bool(ol_flags & 2)
-        is_prev_shr = bool(pt_vr is not None and np.isfinite(pt_vr[k_int]) and 0.05 <= float(pt_vr[k_int]) <= 0.85)
-        pattern_bonus = (2.4 if is_ol else 0.0) + (1.2 if is_gap else 0.0) + (0.8 if is_prev_shr else 0.0)
-
-        lim = _stock_limit_pct(codes[k_int])
-        if pct >= lim:
-            sc = pct + liq_bonus * 0.3 + pattern_bonus * 0.5
-            if sc > best_limit[0]:
-                best_limit = (sc, k_int, '封板')
-        elif 1.0 <= pct < (lim - 1.8) and -0.25 <= vb <= 4.8:
-            sc = liq_bonus + max(0.0, min(vb, 4.0)) * 0.7 + pct * 0.35 + sv * 0.25 + pattern_bonus
-            if sc > best_follow[0]:
-                best_follow = (sc, k_int, '可跟')
-        else:
-            sc = pct * 0.5 + liq_bonus * 0.4 + max(-2.0, min(vb, 4.0)) * 0.3 + pattern_bonus * 0.6
-            if sc > best_high[0]:
-                best_high = (sc, k_int, '偏高')
-
-    chosen = best_follow if best_follow[1] >= 0 else (best_high if best_high[1] >= 0 else best_limit)
-    if chosen[1] < 0:
-        return '', '', float('nan'), float('nan'), '偏高'
-    bk = chosen[1]
-    bpx = float(px_mat[slot, bk]) if px_mat is not None and np.isfinite(px_mat[slot, bk]) else float('nan')
-    return str(codes[bk]), str(names[bk]), float(dps_mat[slot, bk]), bpx, chosen[2]
+    if 0 <= sid < len(groups):
+        order = _stock_order(d, slot, groups[sid], sid)
+        if len(order):
+            return _lead_at(d, slot, int(order[0]))
+    return '', '', float('nan'), float('nan'), '—'
 
 
 def _sector_jaccard(groups: tuple, s1: int, s2: int) -> float:
-    if s1 == s2:
-        return 1.0
     g1, g2 = groups[s1], groups[s2]
-    if not len(g1) or not len(g2):
-        return 0.0
-    inter = int(np.isin(g1, g2, assume_unique=False).sum())
-    union = len(g1) + len(g2) - inter
-    return float(inter / max(1, union))
+    intersection = int(np.isin(g1, g2, assume_unique=True).sum())
+    return intersection / max(1, len(g1) + len(g2) - intersection)
+
+
+def _sector_label(name):
+    name = str(name)
+    return name.removeprefix('[行业]').rsplit('-', 1)[-1] if name.startswith('[行业]') else name
+
+
+def _catch_item(d, slot, sid, lead, *, pin=None):
+    phase = int(_metric_value(d, 'sector_phase', slot, sid, 0))
+    tier = int(_metric_value(d, 'sector_tier', slot, sid, phase))
+    first = int(_metric_value(d, 'sector_first', slot, sid, -1))
+    score = _metric_value(d, 'sector_score', slot, sid)
+    peers = int(_metric_value(d, 'sector_peers', slot, sid, 0))
+    vb = _metric_value(d, 'vwap_bias', slot, sid)
+    dp = _metric_value(d, 'day_pct', slot, sid)
+    vr = _metric_value(d, 'vol_ratio', slot, sid)
+    badge = ('观察', '起势', '扩散', '延续', '降温', '失效')[tier]
+    color = ('#38bdf8', '#f7b731', '#fb9062', '#ff6b6b', '#91a4b7', '#91a4b7')[tier]
+    tau = first if first >= 0 else slot
+    note = f"{_score_text(d, 'sector_structure', slot, sid)}/{_score_text(d, 'sector_timing', slot, sid)} · {peers}股"
+    code, name, pct, price, state = lead
+    if pin:
+        tau = int(pin.get('pin_slot', slot))
+        old_px = float(pin.get('pin_lead_px', float('nan')))
+        delta = f' {100 * (price / old_px - 1):+.1f}%' if np.isfinite(price) and old_px > 0 else ''
+        badge, color, note = '📌追踪', '#fbbf24', f'标{minute_label(tau)}{delta}'
+    ticks = np.unique(np.r_[np.arange(0, slot + 1, max(1, (slot + 47) // 48)), slot])
+    curve = d.get('tide_level')
+    if curve is None:
+        curve = d.get('vwap_bias')
+    vr_mat = d.get('vol_ratio')
+    return dict(
+        sid=sid, sector=d['sectors'][sid], kind='PIN' if pin else 'STRUCT',
+        badge=badge, color=color, tau=tau, note=note, day_pct=dp, vwap_bias=vb, vol_ratio=vr,
+        lead_code=code, lead_name=name, lead_pct=pct, lead_px=price, op_state=state,
+        struct_score=score, pinned=bool(pin), pin_slot=tau,
+        curve=curve[ticks, sid] if curve is not None else np.full(len(ticks), np.nan),
+        vr_curve=vr_mat[ticks, sid] if vr_mat is not None else None, ticks=ticks,
+    )
 
 
 def compute_v3_catch_items(
-    d: Optional[dict],
-    slot: int,
-    kmask: Optional[np.ndarray] = None,
-    pinned_tracks: Optional[Dict[int, dict]] = None,
-    pinned_only: bool = False,
+    d: Optional[dict], slot: int, kmask: Optional[np.ndarray] = None,
+    pinned_tracks: Optional[Dict[int, dict]] = None, pinned_only: bool = False,
 ) -> List[dict]:
-    """扫描截至 slot 的严格因果轨迹（零未来函数）：手动📌追踪优先 + 4D结构强度与四大经典模式自动盯盘。"""
     if not d or slot < 0 or not d.get('sectors'):
         return []
-    n_sec = len(d['sectors'])
-    vb_mat = d.get('vwap_bias')
-    if vb_mat is None or not np.isfinite(vb_mat[slot]).any():
-        vb_mat, _ = _metric_matrix(d, 'cum_heat')
-    if vb_mat is None:
-        return []
-    dp_mat = d.get('day_pct')
-    if dp_mat is None:
-        dp_mat = vb_mat
-    lift_mat = d.get('lift')
-    vr_mat = d.get('vol_ratio')
-    abv_mat = d.get('above_vwap_ratio')
-    sus_mat = d.get('sustain')
-    br_mat = d.get('breadth')
-    am_mat = d.get('above_multi_vwap')
-    ol_mat = d.get('open_low_ratio')
-    pt_mat = d.get('prev_tail_shrink_ratio')
-    ol_stk_mat = d.get('open_low_stock')
-    groups = d.get('groups') or ()
+    groups = d['groups']
+    allowed = kmask if kmask is not None else np.ones(len(groups), dtype=bool)
+    code_index = {code: index for index, code in enumerate(d['codes'])} if pinned_tracks else {}
+    pins = []
+    for sid, pin in (pinned_tracks or {}).items():
+        if not (0 <= sid < len(groups)) or not allowed[sid] or int(pin.get('pin_slot', slot)) > slot:
+            continue
+        lead = code_index.get(pin.get('lead_code'))
+        quote = _lead_at(d, slot, lead) if lead is not None else _pick_actionable_lead(d, sid, slot)
+        pins.append(_catch_item(d, slot, sid, quote, pin=pin))
+    if pinned_only or len(pins) >= 5:
+        return pins[:5]
+    seats = list(pins[:3])
+    score = d.get('sector_score')
+    if score is None:
+        return seats
+    values = discovery_rank(d, 'sector', slot, slice(None))
+    candidates = np.flatnonzero(allowed & np.isfinite(values) & (values >= 12))
+    used_sectors = {item['sid'] for item in pins}
+    used_codes = {item['lead_code'] for item in pins}
+    automatic = []
+    structure_order = candidates[np.argsort(-values[candidates], kind='stable')]
+    tiers = d.get('stock_tier')
+    early = (tiers[slot] == 1) if tiers is not None else recent_launches(d, slot)
+    active = np.isin(tiers[slot], (1, 2, 3, 6)) if tiers is not None else np.ones(len(d['codes']), dtype=bool)
+    stock_ids, sector_ids = d.get('stock_ids'), d.get('sector_ids')
+    def sector_order(mask):
+        if stock_ids is None or sector_ids is None or not mask.any():
+            return np.array([], dtype=int)
+        members = mask[stock_ids]
+        lead_scores = np.full(len(groups), -np.inf, dtype=np.float32)
+        np.maximum.at(lead_scores, sector_ids[members], discovery_rank(d, 'stock', slot, stock_ids[members]))
+        eligible = candidates[np.isfinite(lead_scores[candidates])]
+        return eligible[np.argsort(-lead_scores[eligible] - 0.50 * values[eligible], kind='stable')]
 
-    step = max(1, (int(slot) + 47) // 48) if slot > 0 else 1
-    curve_ticks = np.unique(np.r_[np.arange(0, int(slot) + 1, step), int(slot)])
-    curve_src = d.get('tide_level')
-    if curve_src is None or not np.isfinite(curve_src[slot]).any():
-        curve_src = vb_mat
-
-    codes = d.get('codes') or ()
-    code_to_idx = {str(c): i for i, c in enumerate(codes)}
-    px_mat = d.get('prices')
-    dps_mat = d.get('day_pct_stock')
-
-    def _build_pin_item(sid: int, trk: dict) -> dict:
-        dp_now = float(dp_mat[slot, sid]) if np.isfinite(dp_mat[slot, sid]) else 0.0
-        vb_now = float(vb_mat[slot, sid]) if np.isfinite(vb_mat[slot, sid]) else 0.0
-        vr_now = float(vr_mat[slot, sid]) if vr_mat is not None and np.isfinite(vr_mat[slot, sid]) else float('nan')
-        pin_sec_pct = float(trk.get('pin_sec_pct', dp_now))
-        delta_sec = dp_now - pin_sec_pct
-        hold_vwap = vb_now >= -0.10
-        pin_t_lbl = str(trk.get('pin_time_str') or minute_label(int(trk.get('pin_slot', slot))))
-
-        l_code = str(trk.get('lead_code') or '')
-        l_name = str(trk.get('lead_name') or '')
-        l_pct = float('nan')
-        l_px_now = float('nan')
-        op_state = str(trk.get('op_state') or '可跟')
-        k_lead = code_to_idx.get(l_code, -1)
-        lead_ol = False
-        if k_lead >= 0:
-            if dps_mat is not None and np.isfinite(dps_mat[slot, k_lead]):
-                l_pct = float(dps_mat[slot, k_lead])
-            if px_mat is not None and np.isfinite(px_mat[slot, k_lead]):
-                l_px_now = float(px_mat[slot, k_lead])
-            if ol_stk_mat is not None:
-                lead_ol = bool(int(ol_stk_mat[slot, k_lead]) & 1)
-            lim = _stock_limit_pct(l_code)
-            if np.isfinite(l_pct):
-                op_state = '封板' if l_pct >= lim else ('可跟' if l_pct < lim - 1.5 else '偏高')
-
-        pin_l_px = float(trk.get('pin_lead_px', float('nan')))
-        if np.isfinite(l_px_now) and np.isfinite(pin_l_px) and pin_l_px > 0.0:
-            delta_lead = (l_px_now / pin_l_px - 1.0) * 100.0
-            note_s = f"标{pin_t_lbl} 股{delta_lead:+.1f}% {'守✓' if hold_vwap else '破⚠'}"
-        else:
-            note_s = f"标{pin_t_lbl} 板块{delta_sec:+.1f}% {'守✓' if hold_vwap else '破⚠'}"
-
-        ol_pct = float(ol_mat[slot, sid]) if ol_mat is not None and np.isfinite(ol_mat[slot, sid]) else 0.0
-        return dict(
-            sid=int(sid),
-            sector=str(d['sectors'][sid]),
-            kind='PIN',
-            badge='📌追踪',
-            color='#fbbf24',
-            tau=int(trk.get('pin_slot', slot)),
-            note=note_s,
-            day_pct=dp_now,
-            vwap_bias=vb_now,
-            vol_ratio=vr_now,
-            lead_code=l_code,
-            lead_name=l_name,
-            lead_pct=l_pct,
-            lead_px=l_px_now,
-            op_state=op_state,
-            lead_open_low=lead_ol,
-            struct_score=100.0,
-            max_dd=0.0,
-            open_low_pct=ol_pct,
-            pinned=True,
-            pin_slot=int(trk.get('pin_slot', slot)),
-            delta_sec_pct=delta_sec,
-            curve=curve_src[curve_ticks, sid].astype(np.float64, copy=False),
-            vr_curve=vr_mat[curve_ticks, sid].astype(np.float64, copy=False) if vr_mat is not None else None,
-            ticks=curve_ticks,
-        )
-
-    out: List[dict] = []
-    deferred_pins: List[dict] = []
-    used_sids = set()
-    pin_limit = 5 if pinned_only else 3
-
-    # 1. 手动 📌 标记优先置顶：仅看追踪最多 5 条；混合模式保底前 3 席，剩余留给自动盯盘
-    if pinned_tracks:
-        for sid, trk in list(pinned_tracks.items()):
-            if not (0 <= sid < n_sec):
+    def fill(order, limit, mask, badge=None):
+        for sid in order:
+            if len(seats) + len(automatic) >= limit:
+                return
+            sid = int(sid)
+            if sid in used_sectors or any(_sector_jaccard(groups, sid, it['sid']) > 0.55 for it in automatic):
                 continue
-            if kmask is not None and len(kmask) == n_sec and not kmask[sid]:
-                continue
-            pin_item = _build_pin_item(int(sid), trk)
-            if len(out) < pin_limit:
-                out.append(pin_item)
-                used_sids.add(int(sid))
-            elif len(out) + len(deferred_pins) < 5:
-                deferred_pins.append(pin_item)
-
-    if pinned_only or len(out) >= 5:
-        return out
-
-    # 2. 向量化 4D 结构强度评估（只切 0..slot，严格因果）
-    cur_valid = np.isfinite(vb_mat[slot]) & np.isfinite(dp_mat[slot])
-    if kmask is not None and len(kmask) == n_sec:
-        cur_valid &= kmask
-    cands = np.flatnonzero(cur_valid)
-    cands = np.array([sid for sid in cands.tolist() if sid not in used_sids], dtype=np.int32)
-    if not len(cands):
-        out.extend(deferred_pins[: 5 - len(out)])
-        return out
-
-    t_end = int(slot) + 1
-    vb_sub = vb_mat[:t_end, cands].astype(np.float64, copy=False)
-    dp_sub = dp_mat[:t_end, cands].astype(np.float64, copy=False)
-    abv_sub = abv_mat[:t_end, cands].astype(np.float64, copy=False) if abv_mat is not None else np.full((t_end, len(cands)), 60.0)
-
-    ign = np.isfinite(vb_sub) & (vb_sub > 0.15) & np.isfinite(dp_sub) & (dp_sub > 0.5) & np.isfinite(abv_sub) & (abv_sub >= 55.0)
-    has_ign = ign.any(axis=0)
-    t_start = np.where(has_ign, np.argmax(ign, axis=0), int(slot))
-
-    row_idx = np.arange(t_end)[:, None]
-    post_mask = (row_idx >= t_start[None, :]) & np.isfinite(dp_sub)
-    dp_for_cum = np.where(post_mask, dp_sub, -1e9)
-    run_max = np.maximum.accumulate(dp_for_cum, axis=0)
-    dd_mat = np.where(post_mask, np.maximum(0.0, run_max - dp_sub), 0.0)
-    max_dd_arr = dd_mat.max(axis=0)
-
-    post_vb = (row_idx >= t_start[None, :]) & np.isfinite(vb_sub)
-    hold_cnt = (post_vb & (vb_sub >= -0.10)).sum(axis=0)
-    post_cnt = np.maximum(1, post_vb.sum(axis=0))
-    hold_ratio = np.where(has_ign, hold_cnt / post_cnt, 0.0)
-
-    if t_end > 1:
-        dp_fill = np.where(np.isfinite(dp_sub), dp_sub, 0.0)
-        diffs = np.diff(dp_fill, axis=0)
-        step_mask = (np.arange(t_end - 1)[:, None] >= t_start[None, :]) & np.isfinite(dp_sub[1:]) & np.isfinite(dp_sub[:-1])
-        neg_steps = np.where(step_mask & (diffs < 0.0), -diffs, 0.0).sum(axis=0)
-    else:
-        neg_steps = np.zeros(len(cands), dtype=np.float64)
-
-    dp_cur = np.nan_to_num(dp_mat[slot, cands].astype(np.float64, copy=False), nan=0.0)
-    vb_cur = np.nan_to_num(vb_mat[slot, cands].astype(np.float64, copy=False), nan=0.0)
-    abv_cur = np.nan_to_num(abv_mat[slot, cands].astype(np.float64, copy=False), nan=55.0) if abv_mat is not None else np.full(len(cands), 55.0)
-    br_cur = np.nan_to_num(br_mat[slot, cands].astype(np.float64, copy=False), nan=50.0) if br_mat is not None else abv_cur
-    am_cur = np.nan_to_num(am_mat[slot, cands].astype(np.float64, copy=False), nan=0.0) if am_mat is not None else np.zeros(len(cands))
-    ol_cur = np.nan_to_num(ol_mat[slot, cands].astype(np.float64, copy=False), nan=0.0) if ol_mat is not None else np.zeros(len(cands))
-    pt_cur = np.nan_to_num(pt_mat[cands].astype(np.float64, copy=False), nan=0.0) if pt_mat is not None else np.zeros(len(cands))
-    vr_cur = vr_mat[slot, cands].astype(np.float64, copy=False) if vr_mat is not None else np.full(len(cands), np.nan)
-    lf_cur = np.nan_to_num(lift_mat[slot, cands].astype(np.float64, copy=False), nan=0.0) if lift_mat is not None else np.zeros(len(cands))
-    sus_cur = sus_mat[slot, cands].astype(np.float64, copy=False) if sus_mat is not None else np.zeros(len(cands))
-    dp5_cur = np.nan_to_num(dp_mat[max(0, int(slot) - 5), cands].astype(np.float64, copy=False), nan=dp_cur)
-    d_dp_cur = dp_cur - dp5_cur
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        hi_to_t = np.nan_to_num(np.nanmax(dp_sub, axis=0), nan=dp_cur)
-
-    # D1 涨得早 + 早盘守低 (0..28) | D2 带动强 (0..25) | D3 回撤少 (0..25) | D4 拉升果决稳定 (0..22)
-    d1 = (
-        np.where(has_ign, np.clip((140.0 - t_start) / 135.0, 0.0, 1.0) * 18.0, 0.0)
-        + np.clip(ol_cur / 30.0, 0.0, 1.0) * 8.0
-        + np.clip(pt_cur / 40.0, 0.0, 1.0) * 2.0
-    )
-    d2 = (
-        np.clip((br_cur - 45.0) / 55.0, 0.0, 1.0) * 11.0
-        + np.clip((abv_cur - 45.0) / 55.0, 0.0, 1.0) * 9.0
-        + np.clip(am_cur / 100.0, 0.0, 1.0) * 5.0
-    )
-    d3 = np.where(has_ign | (dp_cur > 0.3), np.clip(1.0 - max_dd_arr / 3.2, 0.0, 1.0) * 19.0 + hold_ratio * 6.0, 0.0)
-    d4 = (
-        np.clip(sus_cur / 90.0, 0.0, 1.0) * 7.0
-        + np.clip(np.maximum(0.0, dp_cur) / np.maximum(0.5, neg_steps) / 2.5, 0.0, 1.0) * 8.0
-        + np.clip(vb_cur / 3.5, 0.0, 1.0) * 7.0
-    )
-    ss_arr = np.where(dp_cur > 0.0, d1 + d2 + d3 + d4, np.clip(vb_cur * 5.0, 0.0, 25.0))
-
-    # 四大建仓/异动候选分类（每板块赋予主特征模式与对应注记）
-    cand_by_kind: Dict[str, List[Tuple[float, int, int, str]]] = {'STRUCT': [], 'OPEN_LOW': [], 'SHRINK': [], 'VREV': [], 'EARLY': []}
-    meta_by_sid: Dict[int, Tuple[float, float, float]] = {}
-
-    vrev_boost = 1.25 if int(slot) >= SPLIT else 1.0
-    for j, sid in enumerate(cands.tolist()):
-        ss = float(ss_arr[j])
-        dd = float(max_dd_arr[j])
-        dp_s = float(dp_cur[j])
-        vb_s = float(vb_cur[j])
-        abv_s = float(abv_cur[j])
-        vr_s = float(vr_cur[j]) if np.isfinite(vr_cur[j]) else float('nan')
-        lf_s = float(lf_cur[j])
-        ol_s = float(ol_cur[j])
-        pt_s = float(pt_cur[j])
-        hi_s = float(hi_to_t[j])
-        ddp_s = float(d_dp_cur[j])
-        t_st = int(t_start[j])
-        meta_by_sid[sid] = (ss, dd, ol_s)
-
-        if dp_s > 0.6 and vb_s > 0.15 and ss >= 42.0:
-            note = f"强{ss:.0f} 早{minute_label(t_st)} 撤{dd:.1f}%"
-            cand_by_kind['STRUCT'].append((ss, sid, t_st, note))
-
-        if dp_s > 0.4 and vb_s >= -0.05 and ol_s >= 10.0:
-            sc_ol = ss + ol_s * 0.45
-            note = f"守低{ol_s:.0f}% 强{ss:.0f} {dp_s:+.1f}%"
-            cand_by_kind['OPEN_LOW'].append((sc_ol, sid, t_st, note))
-
-        is_shr_ratio = np.isfinite(vr_s) and (0.20 <= vr_s <= 0.82)
-        if (dp_s >= 0.6 or hi_s >= 1.5) and vb_s >= -0.20 and abv_s >= 50.0 and (is_shr_ratio or pt_s >= 30.0):
-            vr_txt = f"缩{vr_s:.2f}x" if is_shr_ratio else f"尾缩{pt_s:.0f}%"
-            sc_shr = ss * 0.55 + (max(0.0, 1.0 - (vr_s if is_shr_ratio else 0.70)) * 24.0) + max(0.0, 2.5 - dd) * 4.0
-            note = f"{vr_txt} 撤{dd:.1f}% {dp_s:+.1f}%"
-            cand_by_kind['SHRINK'].append((sc_shr, sid, int(slot), note))
-
-        if lf_s >= 1.8 and vb_s > 0.15 and abv_s >= 54.0 and ddp_s >= 0.20:
-            sc_v = (lf_s * 6.5 + ddp_s * 5.0 + vb_s * 3.5 + ss * 0.35) * vrev_boost
-            note = f"V反+{lf_s:.1f}% {dp_s:+.1f}%"
-            cand_by_kind['VREV'].append((sc_v, sid, int(slot), note))
-
-        if vb_s > 0.05 or dp_s > 0.2:
-            cand_by_kind['EARLY'].append((ss + vb_s * 2.0, sid, int(slot), f"强{ss:.0f} 水尺{vb_s:+.1f}%"))
-
-    picked: List[Tuple[str, int, float, int, str]] = []
-    auto_sids: List[int] = []
-
-    def _not_overlapping(cand_sid: int) -> bool:
-        if cand_sid in used_sids:
-            return False
-        if not groups:
-            return True
-        return all(_sector_jaccard(groups, cand_sid, prev_sid) <= 0.55 for prev_sid in auto_sids)
-
-    # 先保底各精选代表：结构强 -> 早盘守低 -> 缩量回踩 -> 午后V反
-    for kind in ('STRUCT', 'OPEN_LOW', 'SHRINK', 'VREV'):
-        cand_by_kind[kind].sort(key=lambda it: it[0], reverse=True)
-        for sc, sid, tau, note in cand_by_kind[kind]:
-            if len(out) + len(picked) >= 5:
-                break
-            if _not_overlapping(sid):
-                picked.append((kind, sid, sc, tau, note))
-                used_sids.add(sid)
-                auto_sids.append(sid)
-                break
-
-    # 再按结构强为主补满 5 条（Jaccard > 0.55 不重复刷屏）
-    if len(out) + len(picked) < 5:
-        merged = []
-        for kind in ('STRUCT', 'OPEN_LOW', 'SHRINK', 'VREV', 'EARLY'):
-            for item in cand_by_kind[kind]:
-                merged.append((kind, item[1], item[0], item[2], item[3]))
-        merged.sort(key=lambda x: x[2], reverse=True)
-        for kind, sid, sc, tau, note in merged:
-            if len(out) + len(picked) >= 5:
-                break
-            if _not_overlapping(sid):
-                picked.append((kind, sid, sc, tau, note))
-                used_sids.add(sid)
-                auto_sids.append(sid)
-
-    if len(out) + len(picked) < min(4, len(cands)):
-        cur_order = cands[np.argsort(-ss_arr, kind='stable')]
-        for check_ov in (True, False):
-            for sid in cur_order.tolist():
-                if len(out) + len(picked) >= 4:
-                    break
-                if sid in used_sids or (check_ov and not _not_overlapping(sid)):
+            members = groups[sid][mask[groups[sid]]]
+            for index in _stock_order(d, slot, members, sid)[:3]:
+                lead = _lead_at(d, slot, int(index))
+                if lead[0] in used_codes or lead[-1] in ('系统保护', '融合否决'):
                     continue
-                v_s = float(vb_mat[slot, sid])
-                picked.append(('EARLY', sid, float(meta_by_sid.get(sid, (0.0,))[0]), int(slot), f"水尺{v_s:+.1f}%"))
-                used_sids.add(sid)
-                auto_sids.append(sid)
+                item = _catch_item(d, slot, sid, lead)
+                if badge:
+                    item.update(kind='EARLY', badge=badge, color='#fbbf24',
+                                tau=int(d['stock_wave'][slot, index]))
+                item['lead_open_low'] = bool(int(_metric_value(d, 'open_low_stock', slot, index, 0)) & 1)
+                automatic.append(item)
+                used_codes.add(lead[0])
+                used_sectors.add(sid)
+                break
 
-    badge_map = {
-        'STRUCT': ('🔥结构强', '#ff6b6b'),
-        'OPEN_LOW': ('🌅早守低', '#f59e0b'),
-        'SHRINK': ('💧缩量回', '#22d3ee'),
-        'VREV': ('⚡V反弹', '#38bdf8'),
-        'EARLY': ('⚡起势', '#f7b731'),
-    }
-    for kind, sid, _sc, tau, note in picked:
-        badge_txt, badge_col = badge_map[kind]
-        dp_now = float(dp_mat[slot, sid]) if np.isfinite(dp_mat[slot, sid]) else 0.0
-        vb_now = float(vb_mat[slot, sid]) if np.isfinite(vb_mat[slot, sid]) else 0.0
-        vr_now = float(vr_mat[slot, sid]) if vr_mat is not None and np.isfinite(vr_mat[slot, sid]) else float('nan')
-        lead_code, lead_name, lead_pct, lead_px, op_state = _pick_actionable_lead(d, sid, slot)
-        k_lead_chk = code_to_idx.get(lead_code, -1)
-        lead_ol = bool(ol_stk_mat is not None and k_lead_chk >= 0 and (int(ol_stk_mat[slot, k_lead_chk]) & 1))
-        ss_v, dd_v, ol_v = meta_by_sid.get(sid, (0.0, 0.0, 0.0))
-        out.append(
-            dict(
-                sid=int(sid),
-                sector=str(d['sectors'][sid]),
-                kind=kind,
-                badge=badge_txt,
-                color=badge_col,
-                tau=int(tau),
-                note=note,
-                day_pct=dp_now,
-                vwap_bias=vb_now,
-                vol_ratio=vr_now,
-                lead_code=lead_code,
-                lead_name=lead_name,
-                lead_pct=lead_pct,
-                lead_px=lead_px,
-                op_state=op_state,
-                lead_open_low=lead_ol,
-                struct_score=ss_v,
-                max_dd=dd_v,
-                open_low_pct=ol_v,
-                pinned=False,
-                curve=curve_src[curve_ticks, sid].astype(np.float64, copy=False),
-                vr_curve=vr_mat[curve_ticks, sid].astype(np.float64, copy=False) if vr_mat is not None else None,
-                ticks=curve_ticks,
-            )
-        )
-    if len(out) < 5 and deferred_pins:
-        out.extend(deferred_pins[: 5 - len(out)])
-    return out
+    fill(sector_order(early), len(seats) + 1, early, '起势')
+    if tiers is not None:
+        recovery = tiers[slot] == 2
+        fill(sector_order(recovery), min(5, len(seats) + len(automatic) + 1), recovery, '承接')
+    fill(structure_order, 5, active)
+    return (seats + automatic + pins[3:])[:5]
 
 
 class TideCatchStrip(QWidget):
@@ -704,6 +528,8 @@ class TideCatchStrip(QWidget):
         self._sig = None
         self._pm_key = None
         self._pm_cache: Optional[QPixmap] = None
+        self._frame = None
+        self._slot = 0
 
     def set_collapsed(self, collapsed: bool, emit_sig: bool = False):
         self._collapsed = bool(collapsed)
@@ -743,6 +569,7 @@ class TideCatchStrip(QWidget):
     ):
         sel_changed = self.selected_sid != int(selected_sid)
         self.selected_sid = int(selected_sid)
+        self._frame, self._slot = d, int(slot)
         p_cnt = len(pinned_tracks) if pinned_tracks else 0
         self.pinned_count = p_cnt
         pin_sig = tuple(sorted(
@@ -750,70 +577,13 @@ class TideCatchStrip(QWidget):
             for k, v in (pinned_tracks or {}).items()
         ))
         mask_sig = None if kmask is None else np.asarray(kmask, dtype=np.uint8).tobytes()
-        sig = (id(d), d.get('version', 0) if d else -1, int(slot), mask_sig, pin_sig, self.pinned_only, int(selected_sid))
+        sig = (id(d), d.get('version', 0) if d else -1, int(slot), mask_sig, pin_sig, self.pinned_only)
         if sig != self._sig:
             self._sig = sig
             self.items = compute_v3_catch_items(d, int(slot), kmask, pinned_tracks=pinned_tracks, pinned_only=self.pinned_only)
-            if not self.pinned_only and d is not None and 0 <= int(selected_sid) < len(d.get('sectors') or ()):
-                selected_sid = int(selected_sid)
-                pinned = [it for it in self.items if it.get('pinned')]
-                automatic = [it for it in self.items if not it.get('pinned')]
-                chosen = next((it for it in automatic if int(it.get('sid', -1)) == selected_sid), None)
-                if chosen is None:
-                    chosen = self._build_selected_item(d, int(slot), selected_sid)
-                if chosen is not None:
-                    automatic = [it for it in automatic if int(it.get('sid', -1)) != selected_sid]
-                    self.items = (pinned + [chosen] + automatic)[:5]
             self.update()
         elif sel_changed:
             self.update()
-
-    @staticmethod
-    def _build_selected_item(d: dict, slot: int, sid: int) -> Optional[dict]:
-        """为表格选中项提供即时焦点行；候选强度和排序仍由现有捕手算法负责。"""
-        sectors = d.get('sectors') or ()
-        if not (0 <= sid < len(sectors)):
-            return None
-        vb_mat = d.get('vwap_bias')
-        if vb_mat is None or not np.isfinite(vb_mat[slot]).any():
-            vb_mat, _ = _metric_matrix(d, 'cum_heat')
-        if vb_mat is None:
-            return None
-        dp_mat = d.get('day_pct')
-        if dp_mat is None:
-            dp_mat = vb_mat
-        vb = float(vb_mat[slot, sid]) if np.isfinite(vb_mat[slot, sid]) else float('nan')
-        dp = float(dp_mat[slot, sid]) if np.isfinite(dp_mat[slot, sid]) else float('nan')
-        vr_mat = d.get('vol_ratio')
-        vr = float(vr_mat[slot, sid]) if vr_mat is not None and np.isfinite(vr_mat[slot, sid]) else float('nan')
-        sus_mat = d.get('sustain')
-        sus = int(sus_mat[slot, sid]) if sus_mat is not None else 0
-        curve_src = d.get('tide_level')
-        if curve_src is None or not np.isfinite(curve_src[slot]).any():
-            curve_src = vb_mat
-        step = max(1, (int(slot) + 47) // 48) if slot > 0 else 1
-        ticks = np.unique(np.r_[np.arange(0, int(slot) + 1, step), int(slot)])
-        lead_code, lead_name, lead_pct, lead_px, op_state = _pick_actionable_lead(d, sid, slot)
-        codes = d.get('codes') or ()
-        lead_idx = next((i for i, code in enumerate(codes) if str(code) == lead_code), -1)
-        ol_mat = d.get('open_low_stock')
-        lead_open_low = bool(ol_mat is not None and lead_idx >= 0 and (int(ol_mat[slot, lead_idx]) & 1))
-        note_parts = [f'选{minute_label(slot)}']
-        if np.isfinite(vb):
-            note_parts.append(f'尺{vb:+.1f}')
-        if np.isfinite(vr):
-            note_parts.append(f'量{vr:.2f}x')
-        note_parts.append(f'持{sus}m')
-        return dict(
-            sid=sid, sector=str(sectors[sid]), kind='SELECTED', badge='🎯已选', color='#38bdf8',
-            tau=int(slot), note=' '.join(note_parts), day_pct=dp, vwap_bias=vb, vol_ratio=vr,
-            lead_code=lead_code, lead_name=lead_name, lead_pct=lead_pct, lead_px=lead_px,
-            op_state=op_state, lead_open_low=lead_open_low, struct_score=float('nan'),
-            max_dd=float('nan'), open_low_pct=float('nan'), pinned=False,
-            curve=curve_src[ticks, sid].astype(np.float64, copy=False),
-            vr_curve=vr_mat[ticks, sid].astype(np.float64, copy=False) if vr_mat is not None else None,
-            ticks=ticks,
-        )
 
     def _hit_test(self, pos: QPointF) -> Tuple[str, int]:
         if self._collapse_btn_rect is not None and self._collapse_btn_rect.contains(pos):
@@ -861,6 +631,16 @@ class TideCatchStrip(QWidget):
             self.setCursor(Qt.CursorShape.ArrowCursor)
         if hr != self._hover_row or hp != self._hover_pin or hl != self._hover_lead:
             self._hover_row, self._hover_pin, self._hover_lead = hr, hp, hl
+            tooltip = ''
+            if hr >= 0 and self._frame is not None:
+                item = self.items[hr]
+                code = item['lead_code']
+                scope = '手动追踪' if item.get('pinned') else '板块内领跑候选'
+                detail = item['note'] if item.get('pinned') else f"板块结构/时序 {item['note']}"
+                tooltip = f"{item['sector']} · {scope}\n{detail}"
+                if code in self._frame['codes']:
+                    tooltip += '\n' + _stock_tip(self._frame, self._slot, self._frame['codes'].index(code))
+            self.setToolTip(tooltip)
             self.update()
 
     def leaveEvent(self, event):
@@ -947,7 +727,8 @@ class TideCatchStrip(QWidget):
         f_hdr.setBold(True)
         p.setFont(f_hdr)
         p.setPen(QColor('#7dd3fc'))
-        p.drawText(8, 17, '✥ V3 潮汐捕手 · 手动📌优先 + 自动盯盘(点📌/点龙头)')
+        clock = minute_label(self._slot) if self._frame is not None else '—'
+        p.drawText(8, 17, f'潮汐捕手 · {clock} · 板块内领跑')
 
         f_btn = p.font()
         f_btn.setPointSize(7)
@@ -991,7 +772,7 @@ class TideCatchStrip(QWidget):
         if not self._collapsed:
             if not self.items:
                 p.setPen(QColor('#64748b'))
-                msg = '暂无📌标记跟踪项，点击板块右侧📌即可加入回放跟踪' if self.pinned_only else '等待满足 VWAP 水平尺的捕捉信号…'
+                msg = '暂无📌标记跟踪项，点击板块右侧📌即可加入回放跟踪' if self.pinned_only else '等待起势、承接或延续证据…'
                 p.drawText(self.rect().adjusted(8, 24, -8, -4), Qt.AlignmentFlag.AlignCenter, msg)
             else:
                 self._paint_rows(p, w, h)
@@ -1048,22 +829,23 @@ class TideCatchStrip(QWidget):
             p.setPen(b_col)
             p.drawText(b_rect, Qt.AlignmentFlag.AlignCenter, it['badge'])
 
-            # 可操作龙头胶囊（🌅守低可跟 / 🟢可跟 / 🟡偏高 / 🔴封板，点击直达个股详情）
+            # 结构领跑股，点击直达个股详情。
             lead_rect: Optional[QRectF] = None
             lead_right = split_x - 4.0
             if it['lead_code']:
-                op = it.get('op_state', '可跟')
-                dot = '🌅' if (op == '可跟' and it.get('lead_open_low')) else ('🟢' if op == '可跟' else ('🔴' if op == '封板' else '🟡'))
-                lp_s = f"{it['lead_pct']:+.1f}%" if np.isfinite(it['lead_pct']) else ''
-                lead_txt = f"{dot}{it['lead_name']} {lp_s}".strip()
-                ltw = min(116.0, float(fm.horizontalAdvance(lead_txt)) + 10.0)
+                op = it.get('op_state', '—')
+                danger = op in ('结构转弱', '系统保护', '融合否决')
+                short = {'起势观察': '起势', '强势延续': '延续', '回踩观察': '回踩',
+                         '结构转弱': '转弱', '近涨幅边界': '近板', '系统保护': '保护', '融合否决': '否决'}
+                lead_txt = f"{it['lead_name']} {short.get(op, op)}"
+                ltw = min(140.0, float(fm.horizontalAdvance(lead_txt)) + 10.0)
                 lead_rect = QRectF(lead_right - ltw, rect.top() + 3.0, ltw, rect.height() - 6.0)
                 is_lhov = i == self._hover_lead
-                l_bd = '#22c55e' if op == '可跟' else ('#ef4444' if op == '封板' else '#eab308')
+                l_bd = '#ef4444' if danger else '#38bdf8'
                 p.setPen(QPen(QColor('#fbbf24' if is_lhov else l_bd), 0.9))
                 p.setBrush(QColor('#1e3d52' if is_lhov else '#112536'))
                 p.drawRoundedRect(lead_rect, 3, 3)
-                p.setPen(QColor('#bbf7d0' if op == '可跟' else ('#fca5a5' if op == '封板' else '#fde68a')))
+                p.setPen(QColor('#fca5a5' if danger else '#bae6fd'))
                 p.drawText(lead_rect.adjusted(3, 0, -3, 0), Qt.AlignmentFlag.AlignCenter, fm.elidedText(lead_txt, Qt.TextElideMode.ElideRight, int(ltw - 4)))
                 lead_right = lead_rect.left() - 4.0
             self._lead_rects.append(lead_rect)
@@ -1072,11 +854,12 @@ class TideCatchStrip(QWidget):
             note_txt = str(it['note'])
             ntw = min(112.0, float(fm.horizontalAdvance(note_txt)) + 4.0)
             name_x = b_rect.right() + 5.0
-            name_max_w = max(42.0, lead_right - name_x - ntw - 2.0)
+            name_max_w = max(0.0, lead_right - name_x - ntw - 2.0)
             p.setPen(QColor('#f1f5f9'))
-            p.drawText(QRectF(name_x, rect.top(), name_max_w, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, fm.elidedText(it['sector'], Qt.TextElideMode.ElideRight, int(name_max_w)))
+            p.drawText(QRectF(name_x, rect.top(), name_max_w, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, fm.elidedText(_sector_label(it['sector']), Qt.TextElideMode.ElideRight, int(name_max_w)))
             p.setPen(b_col)
-            p.drawText(QRectF(lead_right - ntw, rect.top(), ntw, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, note_txt)
+            note_w = min(ntw, max(0.0, lead_right - name_x - 36.0))
+            p.drawText(QRectF(lead_right - note_w, rect.top(), note_w, rect.height()), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, fm.elidedText(note_txt, Qt.TextElideMode.ElideRight, int(note_w)))
 
             # 右半区：缩量/放量柱 + 0%=VWAP水尺虚线 + 走势折线 + 标记竖线
             gx0 = split_x + 4.0
@@ -1312,7 +1095,8 @@ class TidePlot(QWidget):
         if self._slice_key == key and self._slice_cache is not None:
             return self._slice_cache
 
-        mat, peak = _metric_matrix(d, self.metric_mode)
+        mat, _ = _metric_matrix(d, self.metric_mode, end)
+        floor = {'vwap_bias': 1.5, 'tide_level': 2.0, 'lift': 1.5, 'flow': 1.0}.get(self.metric_mode, 0.8)
         kmask = _kind_mask(d, self.filter_mode)
         cur_vals = mat[end]
         current_valid = np.isfinite(cur_vals)
@@ -1343,6 +1127,10 @@ class TidePlot(QWidget):
                 [x for x in (SPLIT - 1, SPLIT, end) if x <= end],
             ]
         ).astype(int)
+        visible = mat[ticks]
+        magnitudes = np.abs(visible[np.isfinite(visible)])
+        peak = (max(floor, min(float(magnitudes.max()), float(np.percentile(magnitudes, 99.5)) * 1.05))
+                if len(magnitudes) else floor)
 
         lane_cap = (16 if lod else 26) if self.render_style == 'surface' else (20 if lod else 34)
         sizes = d.get('sizes')
@@ -1350,7 +1138,7 @@ class TidePlot(QWidget):
             buckets = np.array_split(ordered, lane_cap)
             lane_sids_list = []
             z_rows = []
-            sub_mat = mat[ticks]
+            sub_mat = visible
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', RuntimeWarning)
                 for b in buckets:
@@ -1824,7 +1612,7 @@ class TidePlot(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         # 1. 自动高亮潮汐捕手当前捕获的强势板块；右侧手动选择只控制明细表。
-        mat, _ = _metric_matrix(self.data, self.metric_mode)
+        mat, _ = _metric_matrix(self.data, self.metric_mode, self.slot)
         sel_ln = 0.5
         sx = sy = sval = None
         highlighted = [sid for sid in self.highlighted_sector_ids if 0 <= sid < len(self.data['sectors'])]
@@ -1984,13 +1772,13 @@ class TidePlot(QWidget):
             markers: List[Tuple[int, str, str]] = []
             if len(top5) >= 1 and int(top5[0]) in sid_to_lane:
                 s0 = int(top5[0])
-                markers.append((s0, f"🔥 {self.data['sectors'][s0]} {mat[self.slot, s0]:+.2f}", '#ff5e57'))
+                markers.append((s0, f"{_sector_label(self.data['sectors'][s0])} {mat[self.slot, s0]:+.2f}", '#ff5e57'))
             if fast_id >= 0 and fast_id != (int(top5[0]) if len(top5) else -1) and fast_id in sid_to_lane:
                 acc = self.data.get('accel')
                 av = float(acc[self.slot, fast_id]) if acc is not None else 0.0
-                markers.append((fast_id, f"⚡ {self.data['sectors'][fast_id]} Δ{av:+.2f}", '#f7b731'))
+                markers.append((fast_id, f"⚡ {_sector_label(self.data['sectors'][fast_id])} Δ{av:+.2f}", '#f7b731'))
             if trough_id >= 0 and trough_id in sid_to_lane:
-                markers.append((trough_id, f"🌊 低洼:{self.data['sectors'][trough_id]} {mat[self.slot, trough_id]:+.2f}", '#38bdf8'))
+                markers.append((trough_id, f"低洼 {_sector_label(self.data['sectors'][trough_id])} {mat[self.slot, trough_id]:+.2f}", '#38bdf8'))
             for sid, lbl, col in markers:
                 if sid in highlighted:
                     continue
@@ -2034,7 +1822,7 @@ class TidePlot(QWidget):
                 p.drawPolygon(diamond)
                 dp_cur = float(dp_m[self.slot, p_sid]) if dp_m is not None and np.isfinite(dp_m[self.slot, p_sid]) else 0.0
                 delta_p = dp_cur - float(trk.get('pin_sec_pct', dp_cur))
-                pin_lbl = f"📌{trk.get('pin_time_str', '')} {self.data['sectors'][p_sid][:6]} {delta_p:+.1f}%"
+                pin_lbl = f"📌{trk.get('pin_time_str', '')} {_sector_label(self.data['sectors'][p_sid])[:6]} {delta_p:+.1f}%"
                 self._draw_callout(p, float(px_m), float(py_m) - 6.0, pin_lbl, '#f59e0b', fill_alpha=225)
 
         # 3. 鼠标悬停即时浮窗提示
@@ -2042,12 +1830,7 @@ class TidePlot(QWidget):
             hx, hy, h_sid = self._hover_info
             if 0 <= h_sid < len(self.data['sectors']):
                 val = float(mat[self.slot, h_sid]) if np.isfinite(mat[self.slot, h_sid]) else 0.0
-                lf = float(self.data['lift'][self.slot, h_sid]) if self.data.get('lift') is not None and np.isfinite(self.data['lift'][self.slot, h_sid]) else 0.0
-                vr = float(self.data['vol_ratio'][self.slot, h_sid]) if self.data.get('vol_ratio') is not None and np.isfinite(self.data['vol_ratio'][self.slot, h_sid]) else float('nan')
-                br = float(self.data['breadth'][self.slot, h_sid]) if np.isfinite(self.data['breadth'][self.slot, h_sid]) else 0.0
-                sus = int(self.data['sustain'][self.slot, h_sid]) if self.data.get('sustain') is not None else 0
-                vr_s = f' · 量比 {vr:.2f}x' if np.isfinite(vr) else ''
-                tip = f"{self.data['sectors'][h_sid]} | 值 {val:+.2f} | 弹升 +{lf:.1f}% | 持续 {sus}m{vr_s} | 涨家 {br:.0f}%"
+                tip = f"{_sector_label(self.data['sectors'][h_sid])} {val:+.2f}"
                 self._draw_callout(p, hx, hy, tip, '#38bdf8', fill_alpha=235)
 
         # 4. 右下角热力色谱图例尺（留足文字边距不重叠）
@@ -2080,36 +1863,17 @@ class TidePlot(QWidget):
         up_r = self.data.get('market_up_ratio')
         mkt_up = float(up_r[self.slot]) if up_r is not None and np.isfinite(up_r[self.slot]) else float('nan')
         up_txt = f' · 全市场涨家 {mkt_up:.0f}%' if np.isfinite(mkt_up) else ''
-        hud_line1 = f'{metric_cn} | 有效板块 {n_vis} | 时刻 {minute_label(self.slot)}{up_txt}'
-        if highlighted:
-            capture_names = []
-            for sid in highlighted[:4]:
-                value = float(mat[self.slot, sid]) if np.isfinite(mat[self.slot, sid]) else float('nan')
-                value_txt = f' {value:+.1f}' if np.isfinite(value) else ''
-                capture_names.append(f"{self.data['sectors'][sid]}{value_txt}")
-            capture_txt = '自动捕获: ' + '、'.join(capture_names)
-            if len(highlighted) > 4:
-                capture_txt += '…'
-        else:
-            capture_txt = '自动捕获: 等待潮汐捕手发现强势板块'
-        overlay_codes = [str(self.data['codes'][k]) for k in self.selected_stocks if 0 <= k < len(self.data.get('codes') or ())]
-        if overlay_codes:
-            capture_txt += f" · 个股叠加({len(overlay_codes)}):{','.join(overlay_codes[:3])}"
-            if len(overlay_codes) > 3:
-                capture_txt += '…'
-        hud_line2 = f"{capture_txt} · 渲染 {self._last_draw_ms:.1f}ms · {'热力地形' if self.render_style=='surface' else '霓虹波浪'}"
+        hud_line = f'{metric_cn} · {n_vis} 板块{up_txt}'
 
         fm = p.fontMetrics()
-        hud_w = min(max(120, w - 78), max(fm.horizontalAdvance(hud_line1), fm.horizontalAdvance(hud_line2)) + 24)
-        hud_y = max(8, h - 50)
+        hud_w = min(max(120, w - 78), fm.horizontalAdvance(hud_line) + 24)
+        hud_y = max(8, h - 30)
         p.setPen(QPen(QColor('#1e3a52'), 1))
         p.setBrush(QColor(8, 18, 28, 210))
-        p.drawRoundedRect(8, hud_y, int(hud_w), 42, 5, 5)
+        p.drawRoundedRect(8, hud_y, int(hud_w), 22, 5, 5)
         max_txt_w = max(80, int(hud_w) - 16)
         p.setPen(QColor('#e2f1fa'))
-        p.drawText(16, hud_y + 17, fm.elidedText(hud_line1, Qt.TextElideMode.ElideRight, max_txt_w))
-        p.setPen(QColor('#7dd3fc'))
-        p.drawText(16, hud_y + 35, fm.elidedText(hud_line2, Qt.TextElideMode.ElideRight, max_txt_w))
+        p.drawText(16, hud_y + 16, fm.elidedText(hud_line, Qt.TextElideMode.ElideRight, max_txt_w))
 
     def _hit_lane(self, px: float, py: float) -> Tuple[int, float]:
         if self._mesh_cache is None:
@@ -2229,7 +1993,7 @@ class TidePlot(QWidget):
 class TideSectorModel(QAbstractTableModel):
     """全量板块雷达表：Top 5 置顶高亮展示，并支持查看 VWAP水尺、谷底弹升、缩量与低洼板块。"""
 
-    HEADERS = ('#', '板块', '水尺%', '当日%', '弹升%', '持续m', '量比x', '涨家%')
+    HEADERS = ('#', '板块', '水尺%', '当日%', '弹升%', '持续m', '采样量比', '涨家%', '结构 / 时序', '梯队')
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2237,6 +2001,7 @@ class TideSectorModel(QAbstractTableModel):
         self.slot = 0
         self.rows: List[Tuple[int, int]] = []  # (sector_id, global_rank_1_based)
         self.metric_mode = 'vwap_bias'
+        self.metric = None
 
     def set_frame(self, frame: Optional[dict], slot: int, rows: List[Tuple[int, int]], metric_mode: str = 'vwap_bias'):
         self.beginResetModel()
@@ -2244,6 +2009,7 @@ class TideSectorModel(QAbstractTableModel):
         self.slot = int(slot)
         self.rows = rows
         self.metric_mode = metric_mode or 'vwap_bias'
+        self.metric = _metric_matrix(frame, self.metric_mode, self.slot)[0] if frame is not None else None
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -2263,6 +2029,7 @@ class TideSectorModel(QAbstractTableModel):
             Qt.ItemDataRole.ForegroundRole,
             Qt.ItemDataRole.BackgroundRole,
             Qt.ItemDataRole.TextAlignmentRole,
+            Qt.ItemDataRole.ToolTipRole,
         ):
             return None
         if not index.isValid() or self.data_frame is None:
@@ -2277,7 +2044,21 @@ class TideSectorModel(QAbstractTableModel):
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter) if col == 1 else int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         d, t = self.data_frame, self.slot
+        tier = int(_metric_value(d, 'sector_tier', t, sid, 0))
+        if role == Qt.ItemDataRole.ToolTipRole:
+            peers = int(_metric_value(d, 'sector_peers', t, sid, 0))
+            details = []
+            for key, label, fmt in (('lift', '弹升', '+.1f'), ('sustain', '持续分钟', '.0f'),
+                                    ('vol_ratio', '采样量比', '.2f'), ('breadth', '涨家%', '.0f')):
+                value = _metric_value(d, key, t, sid)
+                if np.isfinite(value):
+                    details.append(f'{label} {value:{fmt}}')
+            return (f"{d['sectors'][sid]} · {SECTOR_TIERS[tier]}\n"
+                    f"综合分 / 首见 {_structure_text(d, 'sector', t, sid)}\n"
+                    f"响应 {peers} 股\n" + ' · '.join(details)).rstrip()
         if role == Qt.ItemDataRole.ForegroundRole:
+            if col == 9 and tier:
+                return _CLR_NEG if tier in (4, 5) else _CLR_SUS_HI
             if col in (0, 1) and 1 <= global_rk <= 5:
                 return _TOP_QCOLORS[global_rk - 1]
             if col == 0:
@@ -2294,7 +2075,7 @@ class TideSectorModel(QAbstractTableModel):
                 return _CLR_MUTED
             val_m = None
             if col == 2:
-                val_m, _ = _metric_matrix(d, self.metric_mode)
+                val_m = self.metric
             elif col == 3:
                 val_m = d.get('day_pct')
             elif col == 4:
@@ -2306,12 +2087,11 @@ class TideSectorModel(QAbstractTableModel):
             return None
 
         if col == 0:
-            return f'★{global_rk}' if 1 <= global_rk <= 5 else str(global_rk)
+            return f'★{global_rk}' if 1 <= global_rk <= 5 else str(index.row() + 1)
         if col == 1:
-            return d['sectors'][sid]
+            return _sector_label(d['sectors'][sid])
         if col == 2:
-            mat, _ = _metric_matrix(d, self.metric_mode)
-            v = float(mat[t, sid]) if mat is not None else float('nan')
+            v = float(self.metric[t, sid]) if self.metric is not None else float('nan')
             return f'{v:+.2f}' if np.isfinite(v) else '—'
         if col == 3:
             m = d.get('day_pct')
@@ -2333,13 +2113,17 @@ class TideSectorModel(QAbstractTableModel):
             m = d.get('breadth')
             v = float(m[t, sid]) if m is not None else float('nan')
             return f'{v:.0f}%' if np.isfinite(v) else '—'
+        if col == 8:
+            return f"{_score_text(d, 'sector_structure', t, sid)} / {_score_text(d, 'sector_timing', t, sid)}"
+        if col == 9:
+            return SECTOR_TIERS[tier]
         return None
 
 
 class TideStockModel(QAbstractTableModel):
     """板块成分股明细表：展示现价、当日涨幅、VWAP水尺偏离%、量额。"""
 
-    HEADERS = ('代码', '名称', '现价', '当日%', '水尺%', '量额')
+    HEADERS = ('代码', '名称', '现价', '当日%', '水尺%', '采样额', '结构 / 时序', '梯队 / 信号')
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2370,6 +2154,7 @@ class TideStockModel(QAbstractTableModel):
             Qt.ItemDataRole.DisplayRole,
             Qt.ItemDataRole.ForegroundRole,
             Qt.ItemDataRole.TextAlignmentRole,
+            Qt.ItemDataRole.ToolTipRole,
         ):
             return None
         if not index.isValid() or self.data_frame is None:
@@ -2380,6 +2165,8 @@ class TideStockModel(QAbstractTableModel):
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter) if col < 2 else int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         d, t = self.data_frame, self.slot
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return _stock_tip(d, t, k)
         if role == Qt.ItemDataRole.ForegroundRole:
             m = d.get('day_pct_stock') if col in (2, 3) else ((d.get('vwap_bias_stock') if d.get('vwap_bias_stock') is not None else d.get('strength')) if col == 4 else None)
             if m is not None:
@@ -2402,8 +2189,6 @@ class TideStockModel(QAbstractTableModel):
             return f'{dp_v:+.2f}%' if np.isfinite(dp_v) else '—'
         if col == 4:
             m = d.get('vwap_bias_stock')
-            if m is None or not np.isfinite(m[t, k]):
-                m = d.get('strength')
             st_v = float(m[t, k]) if m is not None else float('nan')
             return f'{st_v:+.2f}%' if np.isfinite(st_v) else '—'
         if col == 5:
@@ -2419,6 +2204,14 @@ class TideStockModel(QAbstractTableModel):
                 est = vol_v * px_v
                 return f'~{est / 1e8:.1f}亿' if est >= 1e8 else f'~{est / 1e4:.0f}万'
             return '—'
+        if col == 6:
+            return f"{_score_text(d, 'stock_structure', t, k)} / {_score_text(d, 'stock_timing', t, k)}"
+        if col == 7:
+            event = signal_at(d, t, d['codes'][k])
+            tier = int(_metric_value(d, 'stock_tier', t, k, 0))
+            if event and (not tier or event[2] in ('P0_PROTECT', 'VETO')):
+                return _tide_signal_label(event)
+            return STOCK_TIERS[tier]
         return None
 
 
@@ -2491,15 +2284,18 @@ class MarketTideDialog(QDialog):
 
         # 排序与快捷视图状态
         self._sector_preset = 'all'  # 'all' | 'hot' | 'lift' | 'shrink' | 'trough' | ''
-        self._sector_sort_col = 2
+        self._sector_sort_col = 8
         self._sector_sort_desc = True
-        self._stock_sort_col = 3
+        self._stock_sort_col = 6
         self._stock_sort_desc = True
         self._last_table_sync_ts = 0.0
         self._last_sector_sig = None
         self._last_stock_sig = None
         self._selected_stock_code: str = ''
+        self._preview_stock_code: str = ''
         self._overlay_stock_codes: List[str] = []
+        self._stock_press_preview: Optional[Tuple[str, str]] = None
+        self._stock_double_click_code: str = ''
         self._syncing_table_sel: bool = False
 
         # 顶部控制条（完整展示日期不截断）
@@ -2561,7 +2357,7 @@ class MarketTideDialog(QDialog):
         preset_bar.setSpacing(4)
         self._preset_btns = {}
         for key, label in (
-            ('all', 'Top5置顶'),
+            ('all', '结构领跑'),
             ('hot', '🔥高热'),
             ('lift', '🌊弹升'),
             ('shrink', '💧缩量'),
@@ -2576,7 +2372,7 @@ class MarketTideDialog(QDialog):
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText('搜板块…')
         self.search_edit.setMaximumWidth(96)
-        self.search_edit.textChanged.connect(self._draw)
+        self.search_edit.textChanged.connect(lambda _text: self._redraw_from_top(self.top_view))
         preset_bar.addWidget(self.search_edit)
         self.auto_col_btn = QPushButton('自动列')
         self.auto_col_btn.setMaximumWidth(58)
@@ -2584,8 +2380,9 @@ class MarketTideDialog(QDialog):
         preset_bar.addWidget(self.auto_col_btn)
         right.addLayout(preset_bar)
 
-        self._sector_default_widths = [34, 114, 54, 56, 56, 46, 52, 50]
-        self._stock_default_widths = [58, 72, 56, 62, 58, 70]
+        self._sector_default_widths = [32, 104, 48, 49, 49, 44, 46, 46, 82, 72]
+        self._stock_default_widths = [56, 70, 52, 55, 52, 65, 82, 76]
+        self._show_auxiliary_columns = False
 
         self.top_view = QTableView()
         self.top_view.setModel(self.top)
@@ -2629,7 +2426,7 @@ class MarketTideDialog(QDialog):
         self.stocks_view.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.stocks_view.setSelectionMode(QTableView.SelectionMode.SingleSelection)
         self.stocks_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.stocks_view.setToolTip('单击联动；双击叠加到 3D；右键查看 ATS 自选监控相关操作')
+        self.stocks_view.setToolTip('单击切换走势预览并联动；双击保留一条叠加走势')
         self.stocks_view.horizontalHeader().setStretchLastSection(True)
         self.stocks_view.horizontalHeader().sectionClicked.connect(self._on_stock_header_clicked)
         self.stocks_view.horizontalHeader().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -2659,6 +2456,7 @@ class MarketTideDialog(QDialog):
 
         self.top_view.clicked.connect(self._on_sector_row_clicked)
         self.top_view.selectionModel().currentRowChanged.connect(self._on_sector_current_changed)
+        self.stocks_view.viewport().installEventFilter(self)
         self.stocks_view.clicked.connect(self._on_stock_clicked)
         self.stocks_view.doubleClicked.connect(self._on_stock_double_clicked)
         self.stocks_view.customContextMenuRequested.connect(self._show_stock_context_menu)
@@ -2732,7 +2530,7 @@ class MarketTideDialog(QDialog):
         self.slider.valueChanged.connect(self._draw)
         self.slider.actionTriggered.connect(self._on_slider_action)
         self.plot.lod_finished.connect(self._draw)
-        self.sector.currentIndexChanged.connect(self._draw)
+        self.sector.currentIndexChanged.connect(lambda _index: self._redraw_from_top(self.stocks_view))
 
     def _on_slider_action(self, _action):
         self.follow.setChecked(False)
@@ -2753,8 +2551,8 @@ class MarketTideDialog(QDialog):
         elif preset == 'trough':
             self._sector_sort_col, self._sector_sort_desc = 2, False
         else:
-            self._sector_sort_col, self._sector_sort_desc = 2, True
-        self._draw()
+            self._sector_sort_col, self._sector_sort_desc = 8, True
+        self._redraw_from_top(self.top_view)
 
     def _on_sector_header_clicked(self, col: int):
         if col == 0:
@@ -2771,7 +2569,7 @@ class MarketTideDialog(QDialog):
         else:
             self._sector_sort_col = col
             self._sector_sort_desc = col != 6
-        self._draw()
+        self._redraw_from_top(self.top_view)
 
     def _on_stock_header_clicked(self, col: int):
         if self._stock_sort_col == col:
@@ -2779,7 +2577,19 @@ class MarketTideDialog(QDialog):
         else:
             self._stock_sort_col = col
             self._stock_sort_desc = col >= 2
-        self._draw()
+        self._redraw_from_top(self.stocks_view)
+
+    def _redraw_from_top(self, table):
+        if table is self.top_view:
+            col, desc = self._sector_sort_col, self._sector_sort_desc
+        else:
+            col, desc = self._stock_sort_col, self._stock_sort_desc
+        header = table.horizontalHeader()
+        header.setSortIndicator(col, Qt.SortOrder.DescendingOrder if desc else Qt.SortOrder.AscendingOrder)
+        header.setSortIndicatorShown(True)
+        self._apply_column_policy()
+        self._draw(force_tables=True)
+        table.scrollToTop()
 
     def _on_sector_row_clicked(self, index: QModelIndex):
         if not index.isValid() or not (0 <= index.row() < len(self.top.rows)):
@@ -2820,13 +2630,35 @@ class MarketTideDialog(QDialog):
             log.debug('打开个股详情失败，回退联动: %s', exc)
             self._emit_link_stock(code, name)
 
+    def eventFilter(self, watched, event):
+        view = getattr(self, 'stocks_view', None)
+        if view is not None and watched is view.viewport() and event.type() in (
+            QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
+        ) and event.button() == Qt.MouseButton.LeftButton:
+            target = self._stock_context_row(view.indexAt(event.position().toPoint()))
+            code = target[1] if target else ''
+            if event.type() == QEvent.Type.MouseButtonPress:
+                self._stock_double_click_code = ''
+                self._stock_press_preview = (code, self._preview_stock_code)
+            else:
+                # Qt 已派发双击的第一下单击，恢复这次手势之前的预览。
+                if code and self._stock_press_preview and self._stock_press_preview[0] == code:
+                    self._preview_stock_code = self._stock_press_preview[1]
+                self._stock_double_click_code = code
+                self._stock_press_preview = None
+        return super().eventFilter(watched, event)
+
     def _on_stock_clicked(self, index: QModelIndex):
-        if not index.isValid() or self.frame is None or not (0 <= index.row() < len(self.stocks.ids)):
+        target = self._stock_context_row(index)
+        if target is None:
             return
-        k = int(self.stocks.ids[index.row()])
-        code = str(self.frame['codes'][k])
-        name = str(self.frame['names'][k])
+        _, code, name = target
         self._selected_stock_code = code
+        if code != self._stock_double_click_code:
+            self._stock_double_click_code = ''
+            if code != self._preview_stock_code:
+                self._preview_stock_code = code
+                self._sync_plot_overlays()
         self._emit_link_stock(code, name)
 
     def _on_stock_current_changed(self, current: QModelIndex, _prev: QModelIndex):
@@ -2836,7 +2668,10 @@ class MarketTideDialog(QDialog):
 
     def _on_clear_stock_overlay(self):
         self._selected_stock_code = ''
+        self._preview_stock_code = ''
         self._overlay_stock_codes.clear()
+        self._stock_press_preview = None
+        self._stock_double_click_code = ''
         self.plot.set_selected_stocks(())
         self._syncing_table_sel = True
         try:
@@ -2851,15 +2686,15 @@ class MarketTideDialog(QDialog):
         self._save_ui_layout()
 
     def _on_stock_double_clicked(self, index: QModelIndex):
-        if not index.isValid() or self.frame is None or not (0 <= index.row() < len(self.stocks.ids)):
+        target = self._stock_context_row(index)
+        if target is None:
             return
-        k = int(self.stocks.ids[index.row()])
-        code = str(self.frame['codes'][k])
+        _, code, _ = target
         self._selected_stock_code = code
         if code not in self._overlay_stock_codes:
             self._overlay_stock_codes.append(code)
         self._sync_plot_overlays(self.frame)
-        self.status.setText(f'已叠加 {code} · 当前 3D 个股线 {len(self._overlay_stock_codes)} 条；右键行可打开详情及 ATS 操作')
+        self.status.setText(f'已保留 {code} · 叠加 {len(self._overlay_stock_codes)} 条')
 
     def _sync_plot_overlays(self, frame: Optional[dict] = None):
         frame = frame or self.frame
@@ -2867,7 +2702,8 @@ class MarketTideDialog(QDialog):
             self.plot.set_selected_stocks(())
             return
         code_to_idx = {str(code): i for i, code in enumerate(frame.get('codes') or ())}
-        stock_ids = [code_to_idx[code] for code in self._overlay_stock_codes if code in code_to_idx]
+        codes = (*self._overlay_stock_codes, self._preview_stock_code)
+        stock_ids = [code_to_idx[code] for code in dict.fromkeys(codes) if code in code_to_idx]
         self.plot.set_selected_stocks(stock_ids)
 
     def _on_stock_overlay_removed(self, stock_idx: int):
@@ -2875,6 +2711,8 @@ class MarketTideDialog(QDialog):
             return
         removed_code = str(self.frame['codes'][int(stock_idx)])
         self._overlay_stock_codes = [code for code in self._overlay_stock_codes if code != removed_code]
+        if self._preview_stock_code == removed_code:
+            self._preview_stock_code = ''
         self._sync_plot_overlays(self.frame)
 
     def _stock_context_row(self, index: QModelIndex):
@@ -3041,7 +2879,7 @@ class MarketTideDialog(QDialog):
                 lead_code=str(item.get('lead_code') or ''),
                 lead_name=str(item.get('lead_name') or ''),
                 pin_lead_px=float(item.get('lead_px', float('nan'))),
-                op_state=str(item.get('op_state') or '可跟'),
+                op_state=str(item.get('op_state') or '—'),
             )
         self.plot.set_pinned_tracks(self.pinned_tracks)
         self._refresh_pin_views()
@@ -3059,21 +2897,18 @@ class MarketTideDialog(QDialog):
             t = int(self.slider.value())
             dp_m = self.frame.get('day_pct')
             sec_pct = float(dp_m[t, sid]) if dp_m is not None and np.isfinite(dp_m[t, sid]) else 0.0
-            # 若用户在右下角选中了某只成分股，优先用用户选中的股作为跟踪标的，否则用智能可跟股
+            # 标记优先沿用用户选中的成分股。
             idx = self.stocks_view.currentIndex()
             l_code = l_name = ''
             l_px = float('nan')
-            op_state = '可跟'
+            op_state = '—'
             if idx.isValid() and 0 <= idx.row() < len(self.stocks.ids):
                 sk = int(self.stocks.ids[idx.row()])
                 l_code = str(self.frame['codes'][sk])
                 l_name = str(self.frame['names'][sk])
                 px_m = self.frame.get('prices')
-                dp_sm = self.frame.get('day_pct_stock')
                 l_px = float(px_m[t, sk]) if px_m is not None and np.isfinite(px_m[t, sk]) else float('nan')
-                pct_s = float(dp_sm[t, sk]) if dp_sm is not None and np.isfinite(dp_sm[t, sk]) else 0.0
-                lim = _stock_limit_pct(l_code)
-                op_state = '封板' if pct_s >= lim else ('可跟' if pct_s < lim - 1.5 else '偏高')
+                op_state = _stock_state(self.frame, t, sk)
             else:
                 l_code, l_name, _lpct, l_px, op_state = _pick_actionable_lead(self.frame, sid, t)
             self.pinned_tracks[sid] = dict(
@@ -3108,23 +2943,34 @@ class MarketTideDialog(QDialog):
 
     def _auto_fit_tables(self, save: bool = True):
         """按当前面板视口宽度自动均分各列权重，消除截断与横向滚动条并持久化。"""
-        vw_top = max(460, self.top_view.viewport().width() - 4)
-        top_weights = (0.068, 0.252, 0.115, 0.125, 0.125, 0.100, 0.115, 0.100)
-        top_mins = (30, 100, 48, 52, 52, 42, 48, 44)
-        for col, (wt, mw) in enumerate(zip(top_weights, top_mins)):
-            self.top_view.setColumnWidth(col, max(mw, int(vw_top * wt)))
+        vw_top = max(1, self.top_view.viewport().width() - 4)
+        top_weights = (0.055, 0.18, 0.08, 0.08, 0.08, 0.07, 0.075, 0.075, 0.165, 0.14)
+        top_mins = (28, 70, 42, 44, 44, 38, 41, 40, 74, 60)
+        self._fit_visible_columns(self.top_view, vw_top, top_weights, top_mins)
 
-        vw_stk = max(400, self.stocks_view.viewport().width() - 4)
-        stk_weights = (0.145, 0.195, 0.155, 0.175, 0.165, 0.165)
-        stk_mins = (54, 66, 52, 56, 54, 58)
-        for col, (wt, mw) in enumerate(zip(stk_weights, stk_mins)):
-            self.stocks_view.setColumnWidth(col, max(mw, int(vw_stk * wt)))
+        vw_stk = max(1, self.stocks_view.viewport().width() - 4)
+        stk_weights = (0.11, 0.145, 0.10, 0.11, 0.10, 0.10, 0.175, 0.16)
+        stk_mins = (49, 61, 44, 46, 44, 49, 74, 66)
+        self._fit_visible_columns(self.stocks_view, vw_stk, stk_weights, stk_mins)
 
         if save:
             for tbl in (self.top_view, self.stocks_view):
                 fn = getattr(tbl, 'save_header_state', None)
                 if callable(fn):
                     fn(sync=True)
+
+    @staticmethod
+    def _fit_visible_columns(table, viewport, weights, minimums):
+        columns = [col for col in range(len(weights)) if not table.isColumnHidden(col)]
+        total = sum(weights[col] for col in columns)
+        remaining = max(0, viewport - sum(minimums[col] for col in columns))
+        for col in columns:
+            table.setColumnWidth(col, minimums[col] + int(remaining * weights[col] / total))
+
+    def _apply_column_policy(self):
+        for col in (4, 5, 6, 7):
+            self.top_view.setColumnHidden(col, not self._show_auxiliary_columns and col != self._sector_sort_col)
+        self.stocks_view.setColumnHidden(5, not self._show_auxiliary_columns and self._stock_sort_col != 5)
 
     def _reset_default_widths(self):
         for col, w_px in enumerate(self._sector_default_widths):
@@ -3140,11 +2986,17 @@ class MarketTideDialog(QDialog):
         menu = QMenu(table_view)
         act_auto = menu.addAction('自动适配列宽')
         act_reset = menu.addAction('恢复默认列宽')
+        act_auxiliary = menu.addAction('显示辅助列')
+        act_auxiliary.setCheckable(True)
+        act_auxiliary.setChecked(self._show_auxiliary_columns)
         chosen = menu.exec(table_view.horizontalHeader().mapToGlobal(pos))
         if chosen == act_auto:
             self._auto_fit_tables(save=True)
         elif chosen == act_reset:
             self._reset_default_widths()
+        elif chosen == act_auxiliary:
+            self._show_auxiliary_columns = act_auxiliary.isChecked()
+            self._apply_column_policy()
 
     def _schedule_save_layout(self):
         if not hasattr(self, '_layout_save_timer'):
@@ -3267,6 +3119,7 @@ class MarketTideDialog(QDialog):
         self._closing = False
         super().showEvent(event)
         self._restore_ui_layout()
+        self._apply_column_policy()
         if self.isVisible() and not self.is_hidden_state:
             self.timer.start()
             if self.anchor_edge and not self.hover_timer.isActive():
@@ -3296,11 +3149,15 @@ class MarketTideDialog(QDialog):
                     fn(sync=True)
                 except Exception:
                     pass
+        self.epoch += 1
         self.frame = None
-        try:
+        self._last_stock_sig = self._last_sector_sig = None
+        self.catch_strip.set_frame(None, 0, -1)
+        self.plot.show_frame(None, 0, -1)
+        self.top.set_frame(None, 0, [])
+        self.stocks.set_frame(None, 0, np.array([], dtype=int))
+        if not self.busy:
             self.source.release_memory()
-        except Exception:
-            pass
         self._magnetic_dock.on_window_closed()
         super().closeEvent(event)
 
@@ -3310,6 +3167,9 @@ class MarketTideDialog(QDialog):
         self._last_sector_sig = None
         self._last_stock_sig = None
         self._selected_stock_code = ''
+        self._preview_stock_code = ''
+        self._stock_press_preview = None
+        self._stock_double_click_code = ''
         self._overlay_stock_codes.clear()
         self.pinned_tracks.clear()
         self.plot.set_pinned_tracks(self.pinned_tracks)
@@ -3327,7 +3187,8 @@ class MarketTideDialog(QDialog):
 
     def _kind_filter_changed(self):
         self._rebuild_sector_combo()
-        self._draw()
+        self._redraw_from_top(self.top_view)
+        self.stocks_view.scrollToTop()
 
     def _rebuild_sector_combo(self):
         if self.frame is None:
@@ -3338,17 +3199,16 @@ class MarketTideDialog(QDialog):
         selected_id = self.sector.currentData()
         self.sector.blockSignals(True)
         self.sector.clear()
+        self.sector.addItem('全市场梯队', -3)
+        self.sector.addItem('行业起势捕手', -2)
+        self.sector.addItem('全市场候选', -1)
         for sid, sec_name in enumerate(d['sectors']):
             if kmask is not None and not kmask[sid]:
                 continue
-            self.sector.addItem(sec_name, sid)
-        idx = self.sector.findData(selected_id) if selected_id is not None else -1
-        if idx < 0:
-            mat, _ = _metric_matrix(d, self.metric_box.currentData() or 'vwap_bias')
-            last = ranked(mat[max(0, d['latest'])], kmask, top_n=5)
-            if len(last):
-                idx = self.sector.findData(int(last[0]))
-        self.sector.setCurrentIndex(idx if idx >= 0 else 0)
+            self.sector.addItem(_sector_label(sec_name), sid)
+            self.sector.setItemData(self.sector.count() - 1, sec_name, Qt.ItemDataRole.ToolTipRole)
+        idx = self.sector.findData(selected_id) if selected_id is not None else 0
+        self.sector.setCurrentIndex(max(0, idx))
         self.sector.blockSignals(False)
 
     def _read_host_df(self):
@@ -3392,7 +3252,10 @@ class MarketTideDialog(QDialog):
     def _received(self, payload):
         self.busy = False
         self._job = None
-        if self._closing or not self.isVisible():
+        if self._closing:
+            self.source.release_memory()
+            return
+        if not self.isVisible():
             return
         requested, dates, frame, error = payload
         if self.active_request != self.epoch:
@@ -3431,18 +3294,19 @@ class MarketTideDialog(QDialog):
             return
         quote = d['start'] + d['last_quote']
         lag = int(time.time() - quote)
+        replay = self.slider.value() < d['latest']
         mode = (
             '盘后回放'
             if d['day'] != time.strftime('%Y-%m-%d') or time.strftime('%H:%M') >= '15:00'
-            else ('行情滞后' if lag > 300 else '盘中行情')
+            else ('盘中回放' if replay else '行情滞后' if lag > 300 else '盘中行情')
         )
         mv = int(d['market_valid'][self.slider.value()]) if d.get('market_valid') is not None else 0
         self.status.setText(
             f"{d['day']} · {mode} · 分钟缓存{' + ATS 实时' if d['live'] else ''} · "
             f"最近报价 {time.strftime('%H:%M:%S', time.localtime(quote))} · "
-            f"有效全市场 {mv} 股 · 名册 {d['roster']} · 拖拽旋转/上下调俯仰 · Shift+上下移图 · "
-            f"滚轮缩放/窗口拖至屏幕边缘磁吸 · F整理/Q显隐 · 右键Reset/上下键切股并叠加3D走势"
+            f"有效 {mv} 股"
         )
+        self.status.setToolTip(f"名册 {d['roster']} · 拖拽旋转 · 滚轮缩放 · Shift+上下移图 · F整理/Q显隐")
 
     def _follow(self, checked):
         if checked:
@@ -3466,20 +3330,22 @@ class MarketTideDialog(QDialog):
             self.slider.setValue(self.slider.value() + 1)
 
     def _build_sector_rows(self, d: dict, t: int, mode: str, metric_mode: str) -> List[Tuple[int, int]]:
-        mat, _ = _metric_matrix(d, metric_mode)
+        mat, _ = _metric_matrix(d, metric_mode, t)
         kmask = _kind_mask(d, mode)
         vals = mat[t]
+        smat = d.get('sector_score')
+        scores = discovery_rank(d, 'sector', t, slice(None)) if smat is not None else vals
+        by_structure = self._sector_sort_col in (8, 9)
+        base = np.where(np.isfinite(scores), scores, -np.inf) if by_structure else vals
+        valid = np.isfinite(vals) | (by_structure & np.isfinite(scores))
         if kmask is not None:
-            valid_ids = np.flatnonzero(np.isfinite(vals) & kmask)
+            valid_ids = np.flatnonzero(valid & kmask)
         else:
-            valid_ids = np.flatnonzero(np.isfinite(vals))
+            valid_ids = np.flatnonzero(valid)
         if not len(valid_ids):
             return []
 
-        # 全局按当前维度向量化计算基准名次 (1-based)，确保 Top 5 徽标稳定一致
-        rank_order = valid_ids[np.argsort(-vals[valid_ids], kind='stable')]
-        rank_arr = np.empty(len(vals), dtype=np.int32)
-        rank_arr[rank_order] = np.arange(1, len(rank_order) + 1, dtype=np.int32)
+        rank_order = valid_ids[np.argsort(-base[valid_ids], kind='stable')]
 
         kw = self.search_edit.text().strip().lower()
         if kw:
@@ -3504,11 +3370,11 @@ class MarketTideDialog(QDialog):
                 if strong_mask.any():
                     cand = cand[strong_mask]
 
-        if col == 2 and desc:
+        if col in (2, 8) and desc:
             sorted_cand = cand
         elif col == 1:
             secs = d['sectors']
-            keys = np.array([secs[int(sid)] for sid in cand])
+            keys = np.array([_sector_label(secs[int(sid)]) for sid in cand])
             order = np.argsort(keys, kind='stable')
             if desc:
                 order = order[::-1]
@@ -3521,23 +3387,23 @@ class MarketTideDialog(QDialog):
                 5: d.get('sustain'),
                 6: d.get('vol_ratio'),
                 7: d.get('breadth'),
+                8: d.get('sector_score'),
+                9: d.get('sector_tier'),
             }
             smat = smat_map.get(col, mat)
             if smat is not None:
-                raw_v = smat[t, cand].astype(np.float64, copy=False)
+                raw_v = scores[cand] if col == 8 else smat[t, cand].astype(np.float64, copy=False)
+                if col == 9:
+                    raw_v = np.array([0, 5, 6, 4, 2, 1])[raw_v.astype(int)]
                 safe_v = np.where(np.isfinite(raw_v), raw_v, -1e9 if desc else 1e9)
                 order = np.argsort(-safe_v if desc else safe_v, kind='stable')
                 sorted_cand = cand[order]
             else:
                 sorted_cand = cand
 
-        # 在默认全量降序状态下，rank_order[:5] 已经在最前面，其余板块紧随其后
-        ordered = sorted_cand.tolist()
-        if self._sector_preset == 'all' and col == 2 and desc and not kw:
-            return [(sid, int(rank_arr[sid])) for sid in ordered]
-        return [(sid, int(rank_arr[sid])) for sid in ordered]
+        return [(sid, rank if col != 1 else 0) for rank, sid in enumerate(sorted_cand.tolist(), 1)]
 
-    def _draw(self, *args):
+    def _draw(self, *args, force_tables=False):
         if self.frame is None:
             return
         d = self.frame
@@ -3553,14 +3419,14 @@ class MarketTideDialog(QDialog):
         self._sync_plot_overlays(d)
 
         now_ts = time.monotonic()
-        if self.plot._interacting and (now_ts - self._last_table_sync_ts) < 0.35:
+        if not force_tables and self.plot._interacting and (now_ts - self._last_table_sync_ts) < 0.35:
             return
         self._last_table_sync_ts = now_ts
 
         self.catch_strip.set_frame(d, t, k, _kind_mask(d, mode), pinned_tracks=self.pinned_tracks)
         auto_highlights = [
             int(item['sid']) for item in self.catch_strip.items
-            if item.get('kind') != 'SELECTED' and 0 <= int(item.get('sid', -1)) < len(d['sectors'])
+            if 0 <= int(item.get('sid', -1)) < len(d['sectors'])
         ]
         self.plot.set_highlighted_sectors(auto_highlights[:5])
 
@@ -3584,14 +3450,14 @@ class MarketTideDialog(QDialog):
                 self._syncing_table_sel = False
             self._last_sector_sig = sector_sig
 
-        stock_sig = (id(d), d.get('version', 0), t, k, metric_mode, self._stock_sort_col, self._stock_sort_desc)
+        stock_sig = (id(d), d.get('version', 0), t, k, mode, self._stock_sort_col, self._stock_sort_desc)
         if stock_sig == self._last_stock_sig:
             return
         self._last_stock_sig = stock_sig
 
         # 选中板块摘要胶囊
         if 0 <= k < len(d['sectors']):
-            mat, _ = _metric_matrix(d, metric_mode)
+            mat, _ = _metric_matrix(d, metric_mode, t)
             hv = float(mat[t, k]) if np.isfinite(mat[t, k]) else float('nan')
             lf = float(d['lift'][t, k]) if d.get('lift') is not None and np.isfinite(d['lift'][t, k]) else float('nan')
             vr = float(d['vol_ratio'][t, k]) if d.get('vol_ratio') is not None and np.isfinite(d['vol_ratio'][t, k]) else float('nan')
@@ -3603,9 +3469,36 @@ class MarketTideDialog(QDialog):
             l_s = f'+{lf:.1f}%' if np.isfinite(lf) else '—'
             v_s = f'{vr:.2f}x' if np.isfinite(vr) else '—'
             b_s = f'{br:.0f}%' if np.isfinite(br) else '—'
-            self.sector_summary.setText(f'尺 {h_s} · 弹 {l_s} · 量 {v_s} · 持 {sus}m · 涨 {b_s} ({cnt}/{sz})')
+            tier = int(_metric_value(d, 'sector_tier', t, k, 0))
+            self.sector_summary.setText(f"{SECTOR_TIERS[tier]} · {cnt}/{sz}")
+            self.sector_summary.setToolTip(f'尺 {h_s} · 弹 {l_s} · 采样活跃比 {v_s} · 持 {sus}m · 涨 {b_s}')
+        else:
+            summary = {-3: '起势 / 承接 / 延续', -2: '行业独立席位 · 近5分钟'}
+            self.sector_summary.setText(summary.get(k, '全市场观察'))
+            self.sector_summary.setToolTip('')
 
-        ids = d['groups'][k] if 0 <= k < len(d['groups']) else np.array([], dtype=int)
+        if 0 <= k < len(d['groups']):
+            ids = d['groups'][k]
+        elif d.get('stock_first') is not None:
+            if k == -3 and d.get('stock_tier') is not None:
+                ids = np.flatnonzero(np.isin(d['stock_tier'][t], (1, 2, 3, 6)))
+            elif k == -2 and mode != 'concept':
+                lanes = industry_launch_candidates(d, t)
+                if lanes:
+                    ids = np.unique(np.concatenate(list(lanes.values())))
+                else:
+                    ids = np.flatnonzero((d['stock_first'][t] >= 0) & np.isfinite(d['stock_score'][t]))
+                    self.sector_summary.setText('等待新起势 · 市场候选')
+            else:
+                active = recent_launches(d, t) if k == -2 else d['stock_first'][t] >= 0
+                ids = np.flatnonzero(active & np.isfinite(d['stock_score'][t]))
+            mask = _kind_mask(d, mode)
+            if mask is not None:
+                groups = [g for g, keep in zip(d['groups'], mask) if keep]
+                members = np.unique(np.concatenate(groups)) if groups else np.array([], dtype=int)
+                ids = ids[np.isin(ids, members, assume_unique=True)]
+        else:
+            ids = np.array([], dtype=int)
         if len(ids):
             scol = self._stock_sort_col
             sdesc = self._stock_sort_desc
@@ -3615,12 +3508,19 @@ class MarketTideDialog(QDialog):
             elif scol == 1:
                 keys = np.array([d['names'][int(i)] for i in ids])
                 order = np.argsort(keys, kind='stable')
+            elif scol == 6:
+                ranked_ids = _stock_order(d, t, ids, k if k >= 0 else None)
+                if not sdesc:
+                    ranked_ids = ranked_ids[::-1]
+                ids = np.r_[ranked_ids, ids[~np.isin(ids, ranked_ids, assume_unique=True)]]
+                order = np.arange(len(ids))
             else:
                 mat_map = {
                     2: d.get('prices'),
                     3: d.get('day_pct_stock'),
-                    4: d.get('vwap_bias_stock') if d.get('vwap_bias_stock') is not None else d.get('strength'),
+                    4: d.get('vwap_bias_stock'),
                     5: d.get('amounts'),
+                    7: d.get('stock_tier'),
                 }
                 smat = mat_map.get(scol)
                 if smat is None or (scol == 5 and not np.isfinite(smat[t, ids]).any()):
@@ -3631,6 +3531,8 @@ class MarketTideDialog(QDialog):
                     smat = d.get('strength')
                 if smat is not None:
                     vals = smat[t, ids]
+                    if scol == 7 and smat is d.get('stock_tier'):
+                        vals = np.array([0, 6, 7, 4, 2, 1, 3])[vals.astype(int)]
                     safe_vals = np.where(np.isfinite(vals), vals, -1e9 if sdesc else 1e9)
                     order = np.argsort(-safe_vals if sdesc else safe_vals, kind='stable')
                 else:

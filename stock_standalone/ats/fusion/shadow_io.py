@@ -132,6 +132,8 @@ def record_key(row):
     名称、追加 _source_ 标记后重新序列化，字节不同但仍是同一条观测，因此
     再用 (code, ts, source) 兜一层。采样间隔远大于 1ms，不会误合并。
     """
+    if row.get("event_id"):
+        return ("event_id", str(row["event_id"]))
     try:
         ts = round(float(row.get("ts") or 0.0), 3)
     except (TypeError, ValueError, OverflowError):
@@ -332,9 +334,9 @@ class DayLogCursor:
     """
 
     __slots__ = ("_max", "_rows", "_seen", "_seen_keys", "_states", "_tails", "_errors",
-                 "_version", "_compact")
+                 "_version", "_compact", "_project")
 
-    def __init__(self, max_records=None, compact=True):
+    def __init__(self, max_records=None, compact=True, project=None):
         self._max = int(max_records) if max_records else None
         self._rows = deque(maxlen=self._max)
         self._seen = set()
@@ -344,6 +346,7 @@ class DayLogCursor:
         self._errors = []
         self._version = 0
         self._compact = bool(compact)
+        self._project = project
 
     @property
     def version(self):
@@ -367,6 +370,10 @@ class DayLogCursor:
         key = record_key(row)
         if digest in self._seen or key in self._seen_keys:
             return False
+        if self._project is not None:
+            row = self._project(row)
+            if row is None:
+                return False
         self._seen.add(digest)
         self._seen_keys.add(key)
         if self._compact:

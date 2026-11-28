@@ -1332,11 +1332,12 @@ def evaluate_v3_entry_routes(
             rt_norm = str(rt).strip().lower()
             if rt_norm not in _V3_ROUTE_KINDS:
                 continue
+            route_ctx = {**ctx, **(ctx.get("route_contexts") or {}).get(rt_norm, {})}
             dec = _evaluate_single_v3_route(
                 code=code,
                 name=name,
                 route_type=rt_norm,
-                ctx=ctx,
+                ctx=route_ctx,
                 price=price,
                 day_low=day_low,
                 pct=pct,
@@ -1395,11 +1396,12 @@ def record_v3_shadow_decisions(
             "code": dec.code,
             "name": dec.name,
             "route_id": f"v3:{dec.route_type}",
-            "signal_kind": dec.signal_kind,
-            "priority_tier": dec.priority_tier,
+            "signal_kind": f"V3_SHADOW_{dec.state}",
+            "priority_tier": "P2_WATCH",
             "price": float(dec.trigger_price or 0.0),
             "detail": {
                 "state": dec.state,
+                "strategy_signal_kind": dec.signal_kind,
                 "route_type": dec.route_type,
                 "sources": list(dec.sources),
                 "buy_lo": dec.buy_lo,

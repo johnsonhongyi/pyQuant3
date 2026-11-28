@@ -1,0 +1,382 @@
+# -*- coding: utf-8 -*-
+"""潮汐 V3 单写者影子生命周期，供 TK 行情旁路与离线回放共用。"""
+from dataclasses import asdict, dataclass, replace
+import json
+import logging
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from ats.fusion.market_tide import MINUTES, SPLIT, TideSource
+from ats.fusion.replay import MINUTE_PUBLICATION_LAG
+from ats.persistence_lock import DirectoryBusy
+from ats.resonance_funnel import V3RouteDecision, evaluate_v3_entry_routes, record_v3_shadow_decisions
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Wave:
+    decision: object
+    expires: float
+    day: str
+    entered: bool = False
+    exit_pending: bool = False
+    price_seen: bool = False
+    above_band: bool = False
+    launch_amount: float = 0.0
+
+
+class TideV3Lifecycle:
+    def __init__(self):
+        self.waves = {}
+        self.closed = set()
+        self.day = ''
+
+    def snapshot(self):
+        return {'day': self.day, 'closed': [list(key) for key in sorted(self.closed)],
+                'waves': [asdict(wave) for wave in self.waves.values()]}
+
+    def restore(self, state):
+        self.day = state.get('day', '')
+        self.closed = {tuple(key) for key in state.get('closed', ())}
+        self.waves = {}
+        for saved in state.get('waves', ()):
+            fields = dict(saved)
+            decision = V3RouteDecision(**fields.pop('decision'))
+            self.waves[(decision.code, decision.wave_id)] = Wave(decision, **fields)
+
+    def advance(self, day, ts, decisions, quotes, breaks=()):
+        """只推进新证据，冻结原买区。未见真实卖一时只记录价格触带。"""
+        if day != self.day:
+            self.day = day
+            self.closed.clear()
+        events = []
+        incoming = {(d.code, d.wave_id): d for d in decisions}
+        for key, wave in list(self.waves.items()):
+            old = wave.decision
+            code = old.code
+            row = quotes.get(code, {})
+            px = row.get('trade', 0)
+            invalid = (code in breaks or (0 < px < old.invalid_price)
+                       or incoming.get(key, old).state in ('REVOKED', 'VETOED'))
+            if wave.entered:
+                if invalid and not wave.exit_pending:
+                    wave.exit_pending = True
+                    events.append(replace(old, state='EXIT_WATCH', reason='结构失效 · 持仓保护观察'))
+                if wave.exit_pending and day > wave.day and row.get('bid1', 0) > 0 and row.get('bid1_vol', 0) > 0:
+                    events.append(replace(old, state='SHADOW_EXIT', trigger_price=row['bid1'],
+                                          reason='次交易日买一有量 · 影子离场'))
+                    self.waves.pop(key)
+                    self.closed.add(key)
+                continue
+            # 先撤销，再看触价。超时的同一波次不得在下一帧重新开启。
+            if invalid or ts >= wave.expires or day != wave.day:
+                state = 'REVOKED' if invalid else 'EXPIRED'
+                events.append(replace(old, state=state, reason='结构失效' if invalid else '进场窗口到期'))
+                self.waves.pop(key)
+                self.closed.add(key)
+
+        for key, decision in incoming.items():
+            if key in self.closed or decision.code in breaks or decision.state in ('VETOED', 'REVOKED'):
+                continue
+            wave = self.waves.get(key)
+            if wave is None:
+                if decision.state == 'MISSED' and not (0 < decision.buy_lo <= decision.buy_hi):
+                    continue
+                row = quotes.get(decision.code, {})
+                wave = self.waves[key] = Wave(decision, ts + 60 * decision.expire_min, day,
+                                              above_band=row.get('trade', 0) > decision.buy_hi,
+                                              launch_amount=row.get('sample_amount', 0))
+                if decision.state in ('PRE_ARMED', 'MISSED'):
+                    events.append(replace(decision, state='WAIT_PULLBACK' if decision.wait_first_pullback else decision.state))
+            if wave.entered:
+                continue
+            old = wave.decision
+            if old.state == 'PRE_ARMED' and decision.state in ('ACTIONABLE', 'MISSED'):
+                wave.decision = old = replace(decision, buy_lo=old.buy_lo, buy_hi=old.buy_hi,
+                                              invalid_price=old.invalid_price)
+                wave.expires = ts + 60 * decision.expire_min
+                wave.launch_amount = quotes.get(old.code, {}).get('sample_amount', 0)
+                if decision.state == 'MISSED':
+                    events.append(replace(old, state='WAIT_PULLBACK'))
+            if decision.state == 'PRE_ARMED' or old.state not in ('MISSED', 'ACTIONABLE'):
+                continue
+            row = quotes.get(old.code, {})
+            price, ask = row.get('trade', 0), row.get('ask1', 0)
+            wave.above_band |= price > old.buy_hi
+            has_book = ask > 0 and row.get('ask1_vol', 0) > 0
+            shrink = 0 < row.get('sample_amount', 0) < wave.launch_amount
+            verified = has_book and (old.state != 'MISSED' or old.route_type != 'tide_launch' or shrink)
+            candidate = ask if has_book else price
+            if old.buy_lo <= candidate <= old.buy_hi and candidate > 0:
+                state = 'SHADOW_ENTRY' if verified else 'PRICE_ONLY'
+                if verified and any(other.entered and k[0] == old.code for k, other in self.waves.items()):
+                    continue
+                if verified or not wave.price_seen:
+                    wave.price_seen = True
+                    wave.entered = verified
+                    band = ('首回踩' if wave.above_band else '返回') if old.state == 'MISSED' else '确认'
+                    evidence = '卖一有量' if verified else '缩量待验证' if has_book else '分钟价触带'
+                    events.append(replace(old, state=state, trigger_price=candidate, ask1=ask,
+                                          ask1_vol=row.get('ask1_vol', 0), quote_depth_missing=not has_book,
+                                          reason=f'{band}价带 · {evidence}'))
+        return events
+
+
+def _positive(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if np.isfinite(value) and value > 0 else 0.0
+
+
+class TideV3Workflow:
+    def __init__(self):
+        self.lifecycle = TideV3Lifecycle()
+        self.day = ''
+        self.sectors = {}
+        self.by_code = {}
+        self.qualification = {}
+
+    def _prior(self, model, cache, index):
+        if index in self.qualification:
+            return self.qualification[index]
+        arr = cache.get(model.codes[index])
+        d0, profiles = False, []
+        if arr is not None:
+            end = np.searchsorted(arr['time'], model.start)
+            prior = arr[max(0, end - 1200):end]
+            dates = (prior['time'] + 28800) // 86400
+            days = np.unique(dates)
+            if len(days) >= 2:
+                d1 = prior[dates == days[-1]]
+                d2 = prior[dates == days[-2]]
+                base, close = _positive(d2['close'][-1]), _positive(d1['close'][-1])
+                d0 = bool(base and close / base >= 1.035)
+            names = arr.dtype.names or ()
+            amount_field = next((k for k in ('amount_yuan', 'amount') if k in names), None)
+            if amount_field:
+                for day in days[-3:]:
+                    bars = prior[dates == day]
+                    seconds = (bars['time'][1:] + 28800 + MINUTE_PUBLICATION_LAG) % 86400
+                    amount = bars[amount_field][:-1]
+                    valid = np.isfinite(amount) & (amount >= 0)
+                    if amount_field == 'amount':
+                        volume = bars['volume'][:-1]
+                        unit = amount / np.maximum(volume, 1e-9)
+                        valid &= ((volume == 0) & (amount == 0)) | (
+                            (volume > 0) & (unit >= bars['low'][:-1] * 0.95) & (unit <= bars['high'][:-1] * 1.05)
+                        )
+                    if len(amount) and valid.all():
+                        profiles.append((seconds, np.cumsum(amount)))
+        self.qualification[index] = d0, profiles
+        return d0, profiles
+
+    def step(self, model, cache, slot, *, now=None, book=None, roles=None, regime=None, veto=None):
+        ts = float(now if now is not None else model.start + int(MINUTES[slot]) * 60 + 59)
+        if model.day != self.day:
+            self.day = model.day
+            self.sectors, self.qualification = {}, {}
+            self.by_code = {c: i for i, c in enumerate(model.codes)}
+            for sid, group in enumerate(model.groups):
+                for index in group:
+                    self.sectors.setdefault(int(index), sid)
+        structure = model.structure
+        minute = int((ts - model.start) // 60)
+        hhmm = minute // 60 * 100 + minute % 60
+        continuous = 935 <= hhmm <= 1130 or 1300 <= hhmm <= 1456
+        pq = structure.stock_wave[slot]
+        price = model.prices[slot]
+        pct = model.day_pct_stock[slot]
+        current = np.isfinite(price) & np.isfinite(pct) & (ts - model.start - structure._seen[slot] <= 540)
+        fresh = current & (structure._seen[slot] >= int(MINUTES[slot]) * 60 - 240)
+        seconds = MINUTES[slot] * 60
+        recent = (pq >= 0) & (MINUTES[slot] - MINUTES[np.maximum(pq, 0)] <= 8)
+        active = {self.by_code[c] for c, _ in self.lifecycle.waves if c in self.by_code}
+        candidates = set(np.flatnonzero(fresh & recent & (structure.stock_score[slot] >= 22))) | active
+        if hhmm >= 1000 and continuous:
+            supp = model.prev_low
+            candidates.update(np.flatnonzero(fresh & np.isfinite(supp) & (supp > 0)
+                                             & (price >= supp * 0.985) & (price <= supp * 1.015)))
+        quotes, contexts, broken = {}, {}, set()
+        for index in sorted(candidates):
+            code = model.codes[index]
+            veto_ts, veto_reason = (veto or {}).get(code, (0, ''))
+            if structure.stock_phase[slot, index] == 4 or (veto_reason and 0 <= ts - veto_ts <= 120):
+                broken.add(code)
+            if not current[index] or (model.stamps[slot, index] < 0 and not (book and code in book)):
+                continue
+            row = quotes[code] = dict(trade=float(price[index]), pct=float(pct[index]), name=model.names[index],
+                                      vwap=_positive(model.vwap_today[slot, index]),
+                                      sample_amount=_positive(model.raw_amt[slot, index]))
+            seen = int(structure._seen[slot, index])
+            if book and code in book:
+                depth = book[code]
+                if 0 <= ts - depth['ts'] <= 25 and abs(depth['ts'] - model.start - seen) < 1:
+                    row.update({k: depth[k] for k in ('ask1', 'ask1_vol', 'bid1', 'bid1_vol')})
+            if not continuous or not fresh[index]:
+                continue
+            sid = self.sectors.get(index)
+            if sid is None:
+                continue
+            phase = int(structure.stock_phase[slot, index])
+            role = (roles or {}).get(code, {})
+            group = model.groups[sid]
+            wave = int(pq[index])
+            routes = []
+            ctx = {'routes': routes, 'name': model.names[index]}
+            if wave >= 0 and recent[index] and phase != 4:
+                sector_phase = int(structure.sector_phase[slot, sid])
+                times = pq[group[group != index]]
+                times = times[times >= 0]
+                gap = MINUTES[times] - MINUTES[wave]
+                peers = int(((gap >= 0) & (gap <= 5)).sum())
+                ahead = int(((gap >= -5) & (gap <= 0)).sum())
+                # 同采样时刻无法证明先后，超过两个并列时保留观察，不授予先锋。
+                pioneer = peers >= 3 and ahead <= 1
+                capacity = bool(role.get('is_capacity_core'))
+                if (pioneer or capacity) and sector_phase in (2, 3):
+                    routes.append('tide_launch')
+                    ctx.update(tide_confirmed=True, role_label='容量核心' if capacity else '排头兵',
+                               breakout_price=float(structure.stock_trigger[slot, index]),
+                               invalid_price=float(structure.stock_support[slot, index]),
+                               wave_id=f'{model.day}:B:{wave}')
+            if hhmm >= 1000:
+                support_ctx = {'routes': []}
+                self._support_context(model, cache, slot, index, sid, row, support_ctx, role, seconds)
+                for route in support_ctx['routes']:
+                    routes.append(route)
+                    if routes[0] == 'tide_launch':
+                        support_ctx['wave_id'] = ctx['wave_id']
+                    support_ctx['breakout_price'] = support_ctx['support_anchor']
+                    support_ctx['invalid_price'] = support_ctx['support_anchor'] * 0.995
+                    ctx.setdefault('route_contexts', {})[route] = support_ctx
+            if routes:
+                contexts[code] = ctx
+        decisions = evaluate_v3_entry_routes(pd.DataFrame.from_dict(quotes, orient='index'), contexts,
+                                              regime, veto, ts, hhmm) if contexts else []
+        return self.lifecycle.advance(model.day, ts, decisions, quotes, broken)
+
+    def _support_context(self, model, cache, slot, index, sid, row, ctx, role, seconds):
+        support = _positive(model.prev_low[index])
+        if not support or not support * 0.965 <= row['trade'] <= support * 1.015:
+            return
+        d0, profiles = self._prior(model, cache, index)
+        if not (d0 or role.get('is_capacity_core')) or len(profiles) < 2:
+            return
+        history = [(count, cum[count - 1]) for stamps, cum in profiles
+                   if (count := np.searchsorted(stamps, seconds, side='right')) > 0]
+        amounts = model.raw_amt[:slot + 1, index]
+        completed = model.completed_cache_stamps[:slot + 1, index]
+        known = np.isfinite(amounts) & (completed >= 0) & (completed == model.stamps[:slot + 1, index])
+        if len(history) < 2:
+            return
+        samples, references = zip(*history)
+        if min(references) <= 0 or np.count_nonzero(known) < max(3, 0.7 * np.median(samples)):
+            return
+        ratio = float(amounts[known].sum() / np.median(references))
+        if ratio > 0.85:
+            return
+        lows = model.raw_low[:slot + 1, index]
+        valid_lows = lows[np.isfinite(lows)]
+        if not len(valid_lows):
+            return
+        low = float(valid_lows.min())
+        row['low'] = low
+        relative = row['pct'] - model.day_pct[slot, sid]
+        if not np.isfinite(relative):
+            return
+        ctx.update(support_anchor=support, d0_anomaly=d0, is_capacity_core=bool(role.get('is_capacity_core')),
+                   same_clock_amt_ratio=ratio, rel_vs_sector=relative)
+        half_start = SPLIT if slot >= SPLIT else 0
+        if low >= support * 0.995:
+            ctx['routes'].append('hold_support')
+            ctx.setdefault('wave_id', f'{model.day}:A1')
+            ctx['support_confirmed'] = (
+                relative >= 0 and slot > half_start and np.isfinite(model.day_pct[slot - 1, sid])
+                and model.day_pct[slot, sid] < model.day_pct[slot - 1, sid]
+                and row['trade'] >= support
+            )
+        else:
+            ctx['routes'].append('reclaim')
+            ctx.setdefault('wave_id', f'{model.day}:A2')
+            ctx['max_breach_pct'] = (1 - low / support) * 100
+            completed = model.completed_cache_stamps[half_start:slot + 1, index]
+            observed = model.stamps[half_start:slot + 1, index]
+            bars = np.flatnonzero((completed >= 0) & (completed == observed))[-2:] + half_start
+            if len(bars) == 2:
+                marks = model.stamps[bars, index]
+                bar_lows = model.raw_low[bars, index]
+                confirmed = (marks[1] - marks[0] == 60 and (marks % 60 == 59).all()
+                             and (model.raw[bars, index] >= support).all()
+                             and np.isfinite(bar_lows).all() and bar_lows[1] > bar_lows[0])
+                ctx.update(reclaim_confirm_bars=2 if confirmed else 0, higher_low=bool(confirmed))
+
+
+class TideV3LiveWorker:
+    def __init__(self, state_path=None):
+        self.source = TideSource(include_signals=False)
+        self.workflow = TideV3Workflow()
+        if state_path is None:
+            from sys_utils import get_app_root
+            state_path = Path(get_app_root()) / 'logs' / 'signal_tracking' / 'v3-shadow' / 'tk-state.json'
+        self.state_path = Path(state_path)
+
+    def _step_and_record(self, model, now, day, book, roles, regime, veto):
+        from ats.fusion.iteration import _atomic_json
+        from ats.persistence_lock import directory_write_lock
+
+        with directory_write_lock(self.state_path.parent, timeout=0.05):
+            state = json.loads(self.state_path.read_text(encoding='utf-8')) if self.state_path.is_file() else {}
+            pending = state.get('pending', [])
+            if now > state.get('ts', 0):
+                self.workflow.lifecycle.restore(state.get('lifecycle', {}))
+                decisions = self.workflow.step(model, self.source.cache, model.latest, now=now,
+                                               book=book, roles=roles, regime=regime, veto=veto)
+                lifecycle = self.workflow.lifecycle.snapshot()
+                if decisions:
+                    pending.append({'day': day, 'ts': now, 'events': [asdict(decision) for decision in decisions]})
+                if decisions or lifecycle != state.get('lifecycle'):
+                    state = {'ts': now, 'lifecycle': lifecycle, 'pending': pending}
+                    _atomic_json(str(self.state_path), state)
+            # 先保留待写事件，再追加台账。中断后用相同事件 ID 重试。
+            remaining = []
+            for item in pending:
+                events = [V3RouteDecision(**event) for event in item['events']]
+                written = record_v3_shadow_decisions(events, item['day'], owner='tk_v3_shadow', now_ts=item['ts'])
+                if written != len(events):
+                    remaining.append(item)
+            if remaining != pending:
+                state['pending'] = remaining
+                _atomic_json(str(self.state_path), state)
+
+    def run(self, frame, now, day, roles, regime, veto):
+        try:
+            self.source.refresh(day, frame, now_ts=now, publish=False)
+            model = self.source.model
+            if model is None or model.day != day or model.latest < 0:
+                return
+            book = {}
+            timestamps = frame['ticktime']
+            if pd.api.types.is_numeric_dtype(timestamps):
+                stamps = timestamps.where(timestamps < 1e12, timestamps / 1000)
+            else:
+                parsed = pd.to_datetime(timestamps, errors='coerce')
+                if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+                    parsed = parsed.dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)
+                stamps = model.start + (parsed - pd.Timestamp(day)).dt.total_seconds()
+            fields = (('ask1', 's1_p', 'a1_p'), ('ask1_vol', 's1_v', 'a1_v'),
+                      ('bid1', 'b1_p'), ('bid1_vol', 'b1_v'))
+            arrays = [frame[next(k for k in keys if k in frame)].to_numpy()
+                      if any(k in frame for k in keys) else np.zeros(len(frame)) for keys in fields]
+            for code, stamp, *values in zip(frame.index, stamps, *arrays):
+                if np.isfinite(stamp) and 0 <= now - stamp <= 25:
+                    book[str(code)] = dict(ts=stamp, **{keys[0]: _positive(v) for keys, v in zip(fields, values)})
+            self._step_and_record(model, now, day, book, roles, regime, veto)
+        except DirectoryBusy:
+            return
+        except Exception:
+            log.exception('V3 影子旁路刷新失败')

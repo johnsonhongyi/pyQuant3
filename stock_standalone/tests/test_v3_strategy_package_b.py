@@ -1,9 +1,15 @@
 # -*- coding: utf-8 -*-
+import json
 import time
+from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import pytest
 
+from ats.fusion import tide_v3_shadow
+from ats.fusion.market_tide import MINUTES, TideDay
+from ats.fusion.tide_v3_shadow import TideV3Lifecycle, TideV3LiveWorker, TideV3Workflow
 from ats.fusion.contract import SignalEvent
 from ats.fusion.engine import FusionEngine, veto_of
 from ats.fusion.vanguard import (
@@ -16,6 +22,7 @@ from ats.fusion.vanguard import (
 )
 from ats.resonance_funnel import (
     ResonanceFunnelController,
+    V3RouteDecision,
     compute_dynamic_buy_zone,
     evaluate_v3_entry_routes,
     record_v3_shadow_decisions,
@@ -247,3 +254,109 @@ def test_v3_routes_a1_a2_b_dynamic_buy_zone_dedup_and_shadow_spool(tmp_path):
     assert [d.code for d in emitted] == ["300570"]
     # 同日同波不重复排放
     assert ctrl.step_v3_routes(df_snap, contexts, shadow_only=False, ledger=ledger, trade_date="2026-11-27") == []
+
+
+def _decision(state='MISSED'):
+    return V3RouteDecision('688037', '芯源微', 'tide_launch', 'TIDE_VANGUARD_LAUNCH', state,
+                           'P1_ACTION', 10.20, 10.00, 10.10, 9.90, 2,
+                           wave_id='B:8', wait_first_pullback=state == 'MISSED')
+
+
+def test_frozen_pullback_depth_and_t1_shadow_exit():
+    life = TideV3Lifecycle()
+    day = '2026-11-27'
+    dec = _decision()
+    quote = lambda **row: {dec.code: row}
+    assert [e.state for e in life.advance(day, 10, [dec], quote(trade=10.2, sample_amount=1000))] == ['WAIT_PULLBACK']
+    assert [e.state for e in life.advance(day, 25, [dec], quote(trade=10.05))] == ['PRICE_ONLY']
+    assert life.advance(day, 40, [dec], quote(trade=10.05, ask1=10.12, ask1_vol=50, sample_amount=500)) == []
+    assert life.advance(day, 50, [dec], quote(trade=10.05, ask1=10.05, ask1_vol=50, sample_amount=1200)) == []
+    states = life.advance(day, 60, [dec], quote(trade=10.05, ask1=10.05, ask1_vol=50, sample_amount=500))
+    assert [e.state for e in states] == ['SHADOW_ENTRY']
+    assert [e.state for e in life.advance(day, 75, [], quote(trade=9.8, bid1=9.79, bid1_vol=90))] == ['EXIT_WATCH']
+    assert life.advance(day, 80, [], quote(trade=9.8, bid1=9.79, bid1_vol=90)) == []
+    assert life.advance('2026-11-30', 86500, [], quote(trade=9.8)) == []
+    assert [e.state for e in life.advance('2026-11-30', 86510, [], quote(trade=9.8, bid1=9.79, bid1_vol=90))] == ['SHADOW_EXIT']
+
+
+def test_timeout_and_shadow_spool_never_become_p1():
+    life = TideV3Lifecycle()
+    day = '2026-11-27'
+    dec = _decision()
+    quote = {dec.code: dict(trade=10.2)}
+    life.advance(day, 10, [dec], quote)
+    events = life.advance(day, 130, [dec], {dec.code: dict(trade=10.05, ask1=10.05, ask1_vol=100)})
+    assert [event.state for event in events] == ['EXPIRED']
+    assert life.advance(day, 131, [dec], quote) == []
+
+    class Ledger:
+        def append_spool_event(self, owner, event):
+            copied = json.loads(json.dumps(event))
+            assert copied['priority_tier'] == 'P2_WATCH'
+            assert copied['signal_kind'] == 'V3_SHADOW_EXPIRED'
+            return True
+
+    assert record_v3_shadow_decisions(events, day, ledger=Ledger()) == 1
+
+
+def test_shadow_checkpoint_retries_after_restart(tmp_path, monkeypatch):
+    path = tmp_path / 'state.json'
+    day = '2026-11-27'
+    dec = _decision('ACTIONABLE')
+    worker = TideV3LiveWorker(path)
+    model = SimpleNamespace(latest=20)
+    monkeypatch.setattr(tide_v3_shadow, 'record_v3_shadow_decisions', lambda *args, **kwargs: 0)
+    worker.workflow.step = lambda *args, **kwargs: worker.workflow.lifecycle.advance(
+        day, 100, [dec], {dec.code: dict(trade=10.05, ask1=10.05, ask1_vol=20)},
+    )
+    worker._step_and_record(model, 100, day, {}, {}, None, {})
+    saved = json.loads(path.read_text(encoding='utf-8'))
+    assert saved['pending'][0]['events'][0]['state'] == 'SHADOW_ENTRY'
+
+    worker = TideV3LiveWorker(path)
+    next_day = '2026-11-30'
+    worker.workflow.step = lambda *args, **kwargs: worker.workflow.lifecycle.advance(
+        next_day, 90000, [], {dec.code: dict(trade=9.8, bid1=9.79, bid1_vol=60)},
+    )
+    written = []
+
+    def sink(events, day, **kwargs):
+        written.extend((day, e.state) for e in events)
+        return len(events)
+
+    monkeypatch.setattr(tide_v3_shadow, 'record_v3_shadow_decisions', sink)
+    worker._step_and_record(model, 90000, next_day, {}, {}, None, {})
+    assert written == [(day, 'SHADOW_ENTRY'), (next_day, 'EXIT_WATCH'), (next_day, 'SHADOW_EXIT')]
+    assert json.loads(path.read_text(encoding='utf-8'))['pending'] == []
+
+
+def test_a_routes_require_verified_same_clock_amount_and_completed_reclaim_bars():
+    day = '2026-11-27'
+    model = TideDay(day, {'688037': ('A1', '行业'), '688652': ('A2', '行业')}, '2026-11-26')
+    workflow = TideV3Workflow()
+    slot = 34
+    seconds = MINUTES[slot] * 60
+    prior = (np.array([seconds - 180, seconds]), np.array([900, 1000]))
+    workflow.qualification = {0: (True, [prior, prior]), 1: (True, [prior, prior])}
+    model.prev_low[:] = 10
+    model.day_pct[slot - 1:slot + 1, 0] = [-0.5, -0.8]
+    rows = {}
+    contexts = {}
+    bars = [slot - 3, slot - 2, slot - 1, slot]
+    for index, code in enumerate(model.codes):
+        model.raw_amt[bars, index] = 100
+        model.raw[bars, index] = 10.04
+        if index == 1:
+            model.raw[bars[:2], index] = 9.98
+        model.raw_low[bars, index] = [10, 10, 10.01, 10.02] if index == 0 else [9.94, 9.97, 10.01, 10.02]
+        model.stamps[bars, index] = MINUTES[bars] * 60 + 59
+        model.completed_cache_stamps[bars, index] = model.stamps[bars, index]
+        rows[code] = dict(trade=10.04, pct=0.2, vwap=10.02, ask1=10.04, ask1_vol=30)
+        contexts[code] = {'routes': []}
+        workflow._support_context(model, {}, slot, index, 0, rows[code], contexts[code], {}, seconds)
+    decisions = evaluate_v3_entry_routes(pd.DataFrame.from_dict(rows, orient='index'), contexts)
+    assert {(d.route_type, d.state) for d in decisions} == {('hold_support', 'ACTIONABLE'), ('reclaim', 'ACTIONABLE')}
+    model.completed_cache_stamps[slot, 1] = -1
+    ctx = {'routes': []}
+    workflow._support_context(model, {}, slot, 1, 0, rows['688652'], ctx, {}, seconds)
+    assert ctx.get('reclaim_confirm_bars', 0) < 2

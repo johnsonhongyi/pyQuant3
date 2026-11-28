@@ -138,6 +138,7 @@ def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
         members[c] = (f"股{i}", f"概念{i % 6}")
     ind_map = {f"300{i:03d}": f"行业{i % 3}" for i in range(60)}
     td = TideDay("2026-11-26", members, "2026-11-25", industry_map=ind_map)
+    td.prev_close[:] = 10
     idx = np.arange(60)
     # 构造 概念0 同时拥有 封板先锋(300000: +20%) 与 未封板贴尺可跟核心(300006: +6.5%)
     for step_idx, (slot_i, px_base, vol_base) in enumerate(
@@ -147,18 +148,19 @@ def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
         px_arr = np.where(idx % 6 == 0, px_base * (1.01 + 0.008 * step_idx), px_base * (0.995 - 0.002 * step_idx))
         if slot_i == 14:
             px_arr[0] = 12.02  # +20.2% 已封板
-            px_arr[6] = 10.55  # +5.5% 稳步推高
+            px_arr[6] = 10.30
         elif slot_i == 17:
             px_arr[0] = 12.02  # +20.2% 已封板
-            px_arr[6] = 10.78  # +7.8% 贴尺(vwap_bias约+3.9% <= 4.8%)高流动性可跟核心
+            px_arr[6] = 10.36
         td.insert(idx, np.full(60, sec), px_arr, volumes=np.where(idx == 6, vol_base * 8.0, vol_base))
     td.calculate()
     snap = td.snapshot()
 
-    # 校验“可操作跟单”选股优先挑出未封板可跟核心 300006 而非已封板 300000
+    # 封板股可复盘，自动领跑优先显示仍在梯队的标的。
     c0_sid = snap["sectors"].index("概念0")
     l_code, _l_name, _l_pct, _l_px, l_op = _pick_actionable_lead(snap, c0_sid, snap["latest"])
-    assert l_code == "300006" and l_op == "可跟"
+    assert snap['stock_tier'][snap['latest'], 0] == 4
+    assert l_code != "300000" and l_op != "近涨幅边界"
 
     cfg_path = str(tmp_path / "tide_ui_persist.json")
     linked = []
@@ -193,6 +195,25 @@ def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
     first_item = dlg.catch_strip.items[0]
     dlg.catch_strip.stock_detail_requested.emit(first_item["lead_code"], first_item["lead_name"])
     assert len(detailed) == 1 and detailed[0][0] == first_item["lead_code"]
+    assert dlg.top_view.isColumnHidden(5) and dlg.stocks_view.isColumnHidden(5)
+    automatic = [(item["sid"], item["lead_code"]) for item in dlg.catch_strip.items]
+    dlg._select_sector_by_id(c0_sid)
+    assert [(item["sid"], item["lead_code"]) for item in dlg.catch_strip.items] == automatic
+    dlg._select_sector_by_id(-1)
+
+    # 表头排序后归零滚动条，右侧同步保留选股联动。
+    for view, col in ((dlg.top_view, 3), (dlg.stocks_view, 3)):
+        max_height = view.maximumHeight()
+        view.setMaximumHeight(70)
+        app.processEvents()
+        bar = view.verticalScrollBar()
+        assert bar.maximum() > 0
+        bar.setValue(bar.maximum())
+        header = view.horizontalHeader()
+        header.sectionClicked.emit(col)
+        assert bar.value() == 0
+        assert header.sortIndicatorSection() == col
+        view.setMaximumHeight(max_height)
 
     dlg.slider.setValue(11)
     dlg._draw()
@@ -221,8 +242,10 @@ def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
 
     dlg._set_sector_preset("shrink")
     assert dlg._preset_btns["shrink"].isChecked()
+    assert not dlg.top_view.isColumnHidden(6)
     dlg._on_sector_header_clicked(3)
     assert not any(btn.isChecked() for btn in dlg._preset_btns.values())
+    assert dlg.top_view.isColumnHidden(6)
 
     dlg._auto_fit_tables(save=True)
     dlg.top_view.setColumnWidth(1, 177)
@@ -230,9 +253,10 @@ def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
 
     dlg.kind_filter.setCurrentIndex(dlg.kind_filter.findData("industry"))
     assert dlg.top.rowCount() == 3
-    assert "[行业]" in str(dlg.top.data(dlg.top.index(0, 1)))
+    assert "[行业]" not in str(dlg.top.data(dlg.top.index(0, 1)))
+    assert "[行业]" in dlg.top.data(dlg.top.index(0, 1), Qt.ItemDataRole.ToolTipRole)
 
-    # 3. 霓虹波浪 / 热力地形双模切换 + 成分股单击联动 / 双击直达详情
+    # 3. 霓虹波浪 / 热力地形双模切换 + 成分股单击联动 / 双击叠加
     dlg.style_box.setCurrentIndex(dlg.style_box.findData("wave"))
     dlg.plot.repaint()
     dlg.style_box.setCurrentIndex(dlg.style_box.findData("surface"))
@@ -241,7 +265,7 @@ def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
     dlg._on_stock_clicked(dlg.stocks.index(0, 0))
     assert len(linked) == 1 and linked[0][0].startswith("300")
     dlg._on_stock_double_clicked(dlg.stocks.index(0, 0))
-    assert len(detailed) == 2 and detailed[1][0].startswith("300")
+    assert dlg.plot.selected_stock == int(dlg.stocks.ids[0])
 
     # 4. 点击 3D 地形节点直接命中对应板块
     dlg.kind_filter.setCurrentIndex(0)
@@ -471,22 +495,23 @@ def test_open_low_and_4d_structural_strength_catch_strip():
     assert snap["open_low_ratio"][76, s0] == 100.0
     assert snap["prev_tail_shrink_ratio"][s0] == 100.0
 
-    # 龙头筛选：002000 与其余守低主升股同处可跟区间时，流动性更强的 002000 胜出
+    # 领跑股可保持在结构席位，阶段随分时连续更新。
     lc, _ln, _lp, _px, op = _pick_actionable_lead(snap, s0, 76)
-    assert lc == "002000" and op == "可跟"
+    assert lc == "002000" and op == "偏离"
 
     items = compute_v3_catch_items(snap, 76)
     sids_out = [it["sid"] for it in items]
-    assert s0 in sids_out
-    # Jaccard 重叠 > 0.55 的 同门影子 不应与 守低主升 同时刷屏（总候选中非重复制胜）
-    assert not (s0 in sids_out and s1 in sids_out)
-    item_s0 = next(it for it in items if it["sid"] == s0)
-    assert item_s0["struct_score"] >= 55.0
-    assert item_s0["lead_open_low"] is True
-    # 冲高回落杂毛 结构分必须显著低于 守低主升
-    if s2 in sids_out:
-        item_s2 = next(it for it in items if it["sid"] == s2)
-        assert item_s0["struct_score"] > item_s2["struct_score"]
+    # 过热和冲高转弱仍保留结构分，自动席位只跟踪有效梯队。
+    assert s0 not in sids_out and s2 not in sids_out
+    assert snap["sector_structure"][76, s0] > snap["sector_structure"][76, s2]
+    assert np.all(snap["stock_tier"][76, snap["groups"][s0]] == 4)
+    # 重叠板块可以按时间接力，同刻保留一个。
+    observed = False
+    for slot in range(8, 77):
+        selected = {it["sid"] for it in compute_v3_catch_items(snap, slot)}
+        assert len(selected & {s0, s1}) <= 1
+        observed |= bool(selected & {s0, s1})
+    assert observed
 
     # 手动 📌 置顶优先级验证
     pin = {s2: {"sid": s2, "pin_slot": 6, "pin_time_str": "09:36", "pin_sec_pct": 1.0, "lead_code": "002012", "lead_name": "标12", "pin_lead_px": 10.2, "op_state": "可跟"}}
@@ -525,17 +550,39 @@ def test_3d_camera_persistence_right_click_reset_and_keyboard_stock_overlay(tmp_
     dlg.show()
     app.processEvents()
 
-    # 1. 上下键切换成分股联动回调 + 左侧 3D 个股叠加
-    dlg.stocks_view.setFocus()
-    row0_idx = dlg.stocks.index(0, 0)
-    dlg.stocks_view.setCurrentIndex(row0_idx)
-    app.processEvents()
-    first_stk = dlg.plot.selected_stock
-    assert first_stk >= 0
+    # 1. 实际单击切换一条预览，双击再保留叠加，键盘继续预览。
+    dlg._select_sector_by_id(0)
+    view = dlg.stocks_view
+    view.setFocus()
+    viewport = view.viewport()
+    ids = [int(i) for i in dlg.stocks.ids[:4]]
+
+    def click(row, double=False):
+        pos = view.visualRect(dlg.stocks.index(row, 0)).center()
+        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=pos)
+        if double:
+            QTest.mouseDClick(viewport, Qt.MouseButton.LeftButton, pos=pos)
+        app.processEvents()
+
+    click(0)
+    assert dlg.plot.selected_stocks == [ids[0]]
+    click(1)
+    assert dlg.plot.selected_stocks == [ids[1]]
+    assert not dlg._overlay_stock_codes
+    click(2, double=True)
+    assert dlg.plot.selected_stocks == [ids[2], ids[1]]
+    click(3)
+    assert dlg.plot.selected_stocks == [ids[2], ids[3]]
+    click(0, double=True)
+    assert dlg.plot.selected_stocks == [ids[2], ids[0], ids[3]]
+    click(2, double=True)
+    assert dlg.plot.selected_stocks == [ids[2], ids[0], ids[3]]
+    assert len(dlg._overlay_stock_codes) == 2
+
+    click(0)
     QTest.keyClick(dlg.stocks_view, Qt.Key.Key_Down)
     app.processEvents()
-    second_stk = dlg.plot.selected_stock
-    assert second_stk >= 0 and second_stk != first_stk
+    assert dlg.plot.selected_stocks == [ids[2], ids[0], ids[1]]
     assert len(linked) >= 2
     dlg.plot.repaint()
 

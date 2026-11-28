@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from ats.fusion.replay import MINUTE_PUBLICATION_LAG, day_bounds, default_cache_path, load_minute_cache
+from ats.fusion.tide_discovery import TideSignalSource, TideStructure
 from sys_utils import get_app_root
 
 
@@ -200,6 +201,7 @@ class TideDay:
         self.raw_vol = np.full(shape, np.nan, dtype=np.float32)
         self.raw_amt = np.full(shape, np.nan, dtype=np.float32)
         self.stamps = np.full(shape, -1, dtype=np.int32)
+        self.completed_cache_stamps = np.full(shape, -1, dtype=np.int32)
         self.prev_close = np.full(len(self.codes), np.nan, dtype=np.float32)
         self.prev_high = np.full(len(self.codes), np.nan, dtype=np.float32)
         self.prev_low = np.full(len(self.codes), np.nan, dtype=np.float32)
@@ -227,6 +229,7 @@ class TideDay:
                         self.prev_low[i] = pl
 
         self.latest = -1
+        self._calculated_through = -1
         self.last_quote = -1
         self.live_count = 0
         self.dirty = set()
@@ -271,6 +274,7 @@ class TideDay:
         self.count = np.zeros(small, dtype=np.int32)
         self.market_valid = np.zeros(len(MINUTES), dtype=np.int32)
         self.market_up_ratio = np.full(len(MINUTES), np.nan, dtype=np.float32)
+        self.structure = TideStructure(shape, small, self.codes)
 
     def insert(self, stock, seconds, prices, observed=None, volumes=None, amounts=None, lows=None, opens=None):
         # seconds 是可见时刻。严格拒收未来观察(seconds < observed)、超期报价(>HOLD_AGE)与跨午休拼窗。
@@ -426,15 +430,21 @@ class TideDay:
                     )
                 amts = np.where(valid_amt, raw_amts, np.nan)
             # 同一交易日后续采样才确认上一根；不在午后重放早盘尾笔。
+            available = secs[1:] + MINUTE_PUBLICATION_LAG
+            observed = secs[:-1] + 59
             self.insert(
                 np.full(b - a - 1, i),
-                secs[1:] + MINUTE_PUBLICATION_LAG,
+                available,
                 arr['close'][a:b - 1],
-                secs[:-1] + 59,
+                observed,
                 volumes=vols,
                 amounts=amts,
                 lows=lows,
             )
+            if lows is not None:
+                slots = np.searchsorted(MINUTES, available // 60).clip(max=len(MINUTES) - 1)
+                accepted = (MINUTES[slots] == available // 60) & (self.stamps[slots, i] == observed)
+                self.completed_cache_stamps[slots[accepted], i] = observed[accepted]
 
     def import_frame(self, frame, now):
         if frame is None or frame.empty or 'ticktime' not in frame:
@@ -633,6 +643,8 @@ class TideDay:
             for s in self.dirty
             for t in range(s, min(self.latest + 1, s + max_expand))
         }
+        # 新报价跳过若干分钟时也补齐中间 as-of 槽，时间结构从上次状态连续推进。
+        slots_set.update(range(self._calculated_through + 1, self.latest + 1))
         # 若持续天数/增速需向下游传递，则从最小脏槽延伸到对应半日末尾
         if slots_set:
             min_s = min(slots_set)
@@ -641,7 +653,6 @@ class TideDay:
             if self.latest >= SPLIT:
                 slots_set.update(range(max(SPLIT, min_s), self.latest + 1))
         slots = sorted(slots_set)
-        self.dirty.clear()
 
         min_market = self._min_market_coverage()
         ref_base = np.where(
@@ -751,6 +762,7 @@ class TideDay:
 
             if day_valid_cnt < min_market and valid_cnt < min_market:
                 self._clear_slot_outputs(t, max(valid_cnt, day_valid_cnt))
+                self.structure.update(self, t, SPLIT if t >= SPLIT else 0, seen, MINUTES[t] * 60 + 59)
                 continue
 
             # 若短窗 5m 样本达标则计算 5m 相对超额；否则使用有效集合
@@ -766,11 +778,10 @@ class TideDay:
                 self.cum_strength[t] = cum_rel
                 self.market_up_ratio[t] = float((day_chg[day_valid] > 0.0).mean() * 100.0)
             else:
-                cum_rel = relative
-                self.day_pct_stock[t] = change
-                self.cum_strength[t] = relative
-                if valid_cnt > 0:
-                    self.market_up_ratio[t] = float((change[valid] > 0.0).mean() * 100.0)
+                cum_rel = np.full(n_stk, np.nan, dtype=np.float64)
+                self.day_pct_stock[t] = np.nan
+                self.cum_strength[t] = np.nan
+                self.market_up_ratio[t] = np.nan
 
             self.market_valid[t] = max(valid_cnt, day_valid_cnt)
 
@@ -789,8 +800,8 @@ class TideDay:
             )
 
             # 板块级聚合：优先基于更连续的 day_valid 口径计算成员覆盖与上涨家数
-            use_chg = day_chg if day_valid_cnt >= min_market else change
-            use_rel = cum_rel if day_valid_cnt >= min_market else relative
+            use_chg = day_chg if day_valid_cnt >= min_market else cum_rel
+            use_rel = cum_rel
 
             vals_rel = use_rel[self.stock_ids]
             mask_c = np.isfinite(vals_rel)
@@ -970,6 +981,7 @@ class TideDay:
                 & (self.above_vwap_ratio[t] >= 55.0)
             )
             self.sustain[t] = np.where(pos_now, np.minimum(prev_sust + 1, 300), 0).astype(np.int16)
+            self.structure.update(self, t, SPLIT if t >= SPLIT else 0, seen, MINUTES[t] * 60 + 59)
 
         def _robust_peak(mat: np.ndarray, floor: float) -> float:
             fin = np.abs(mat[np.isfinite(mat)])
@@ -986,6 +998,8 @@ class TideDay:
         self.vwap_peak = _robust_peak(self.vwap_bias, 1.5)
         self.tide_peak = _robust_peak(self.tide_level, 2.0)
         self.lift_peak = _robust_peak(self.lift, 1.5)
+        self._calculated_through = self.latest
+        self.dirty.clear()
         self.version += 1
         return True
 
@@ -993,6 +1007,7 @@ class TideDay:
         # 轻量矩阵每次安全拷贝；只读大矩阵按 version 复用只读副本。
         if include_heavy and (self._cached_heavy_mats is None or self._cached_snap_version != self.version):
             mats = {
+                **self.structure.snapshot(),
                 'strength': self.strength.copy(),
                 'cum_strength': self.cum_strength.copy(),
                 'day_pct_stock': self.day_pct_stock.copy(),
@@ -1013,6 +1028,8 @@ class TideDay:
             sectors=self.sectors,
             sector_kinds=self.sector_kinds,
             groups=self.groups,
+            stock_ids=self.stock_ids,
+            sector_ids=self.sector_ids,
             codes=self.codes,
             names=self.names,
             sizes=self.sizes,
@@ -1060,6 +1077,15 @@ class TideDay:
             prices=heavy.get('prices'),
             volumes=heavy.get('volumes'),
             amounts=heavy.get('amounts'),
+            minutes=MINUTES,
+            **{key: heavy.get(key) for key in (
+                'stock_score', 'stock_first', 'stock_phase', 'stock_support', 'stock_trigger',
+                'stock_drawdown', 'stock_setup_vwap', 'stock_wave',
+                'sector_score', 'sector_first', 'sector_phase', 'sector_peers',
+                'stock_structure', 'stock_timing', 'stock_tier',
+                'sector_structure', 'sector_timing', 'sector_tier',
+                'sector_lead', 'sector_follow',
+            )},
         )
 
 
@@ -1084,14 +1110,16 @@ def _extract_frame_subset(frame: Optional[pd.DataFrame]) -> Optional[pd.DataFram
 class TideSource:
     """一个窗口一个工作者。文件版本与行情版本各自去重。"""
 
-    def __init__(self, root=None, cache_path=None, include_industry: bool = True):
+    def __init__(self, root=None, cache_path=None, include_industry: bool = True, include_signals: bool = True):
         self.root = root
         self.path = cache_path
         self.include_industry = bool(include_industry)
+        self.include_signals = bool(include_signals)
         self.signature = self.model = self.last_frame = None
         self.cache = {}
         self.days = ()
         self._industry_map: Optional[Dict[str, str]] = None
+        self._signals = TideSignalSource()
         self._live_frames_by_day: Dict[str, List[Tuple[pd.DataFrame, float]]] = {}
 
     def release_memory(self) -> None:
@@ -1100,6 +1128,7 @@ class TideSource:
         self.signature = None
         self.model = None
         self.last_frame = None
+        self._signals = TideSignalSource()
         self._live_frames_by_day.clear()
 
     def _get_industry_map(self) -> Dict[str, str]:
@@ -1118,8 +1147,8 @@ class TideSource:
         if len(buf) > 4:
             del buf[:-4]
 
-    def refresh(self, requested, frame=None, force_snapshot: bool = False):
-        now = time.time()
+    def refresh(self, requested, frame=None, force_snapshot: bool = False, *, now_ts=None, publish=True):
+        now = time.time() if now_ts is None else float(now_ts)
         today = time.strftime('%Y-%m-%d', time.localtime(now))
         try:
             from JohnsonUtil import commonTips as cct
@@ -1185,4 +1214,17 @@ class TideSource:
             model.import_frame(frame, now)
             self.last_frame = frame
         changed = model.calculate()
-        return dates, model.snapshot() if (new or changed or force_snapshot) else None
+        if not publish:
+            return dates, None
+        prior_signals = self._signals.events
+        try:
+            signals = (self._signals.read(self.root or get_app_root(), day, model.start + 86400)
+                       if self.include_signals else {})
+        except OSError as exc:
+            warnings.warn(f'潮汐信号分片暂不可读 {day}: {exc}', RuntimeWarning)
+            signals = prior_signals if self._signals.day == day else {}
+        if new or changed or force_snapshot or signals is not prior_signals:
+            snapshot = model.snapshot()
+            snapshot['signals'] = signals
+            return dates, snapshot
+        return dates, None
