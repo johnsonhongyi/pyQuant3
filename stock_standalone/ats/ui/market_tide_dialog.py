@@ -366,6 +366,38 @@ def _lead_at(d, slot, index):
             float(_metric_value(d, 'prices', slot, index)), _stock_state(d, slot, index))
 
 
+def _structural_lead_order(d, slot, group, sid=None):
+    """板块内结构强度龙头排序：优先结构分与综合评分，剔除失效(tier==5)及保护/否决标的。"""
+    struct = d.get('stock_structure')
+    scores = d.get('stock_score')
+    if struct is None and scores is None:
+        return np.array([], dtype=int)
+    s_val = np.nan_to_num(struct[slot, group], nan=-1e6) if struct is not None else np.zeros(len(group), dtype=np.float32)
+    c_val = np.nan_to_num(scores[slot, group], nan=-1e6) if scores is not None else np.zeros(len(group), dtype=np.float32)
+    values = 0.65 * s_val + 0.35 * c_val
+    tiers = d.get('stock_tier')
+    base_arr = struct[slot, group] if struct is not None else scores[slot, group]
+    valid = np.isfinite(base_arr)
+    if tiers is not None:
+        t_arr = tiers[slot, group]
+        valid &= (t_arr != 5)
+        values = values + np.where(np.isin(t_arr, (1, 2, 3)), 4.0, 0.0)
+    leaders = d.get('sector_lead')
+    if leaders is not None and sid is not None:
+        values = values + 6.0 * (group == leaders[slot, sid])
+    signals = d.get('signals')
+    if signals and valid.any():
+        codes = d['codes']
+        for i in np.flatnonzero(valid):
+            code = codes[group[i]]
+            evidence = signal_at(d, slot, code) if code in signals else None
+            if evidence and evidence[2] in ('P0_PROTECT', 'VETO'):
+                values[i] -= 100.0
+            elif evidence and evidence[2] in ('P1_ACTION', 'FUSION'):
+                values[i] += 5.0 if evidence[2] == 'P1_ACTION' else 3.0
+    return group[valid][np.argsort(-values[valid], kind='stable')]
+
+
 def _pick_actionable_lead(d: dict, sid: int, slot: int) -> Tuple[str, str, float, float, str]:
     groups = d.get('groups') or ()
     if 0 <= sid < len(groups):
@@ -468,15 +500,21 @@ def compute_v3_catch_items(
             sid = int(sid)
             if sid in used_sectors or any(_sector_jaccard(groups, sid, it['sid']) > 0.55 for it in automatic):
                 continue
-            members = groups[sid][mask[groups[sid]]]
-            for index in _stock_order(d, slot, members, sid)[:3]:
+            if not mask[groups[sid]].any():
+                continue
+            # 板块席位按对应梯队准入，但展示的重点个股必须取该板块真正的结构强度龙头
+            lead_candidates = _structural_lead_order(d, slot, groups[sid], sid)
+            if not len(lead_candidates):
+                lead_candidates = _stock_order(d, slot, groups[sid][mask[groups[sid]]], sid)
+            for index in lead_candidates[:3]:
                 lead = _lead_at(d, slot, int(index))
                 if lead[0] in used_codes or lead[-1] in ('系统保护', '融合否决'):
                     continue
                 item = _catch_item(d, slot, sid, lead)
                 if badge:
+                    wave_t = int(d['stock_wave'][slot, index]) if d.get('stock_wave') is not None else -1
                     item.update(kind='EARLY', badge=badge, color='#fbbf24',
-                                tau=int(d['stock_wave'][slot, index]))
+                                tau=wave_t if wave_t >= 0 else item['tau'])
                 item['lead_open_low'] = bool(int(_metric_value(d, 'open_low_stock', slot, index, 0)) & 1)
                 automatic.append(item)
                 used_codes.add(lead[0])
@@ -935,9 +973,13 @@ def ranked(values: np.ndarray, mask: Optional[np.ndarray] = None, top_n: int = 5
 
 
 class TidePlot(QWidget):
+    DEFAULT_CAMERA = (-0.68, 0.44, 1.15, 0.02)
+    VIEW_PRESET_SLOTS = (1, 2, 3)
+
     picked = pyqtSignal(int)
     lod_finished = pyqtSignal()
     camera_changed = pyqtSignal(float, float, float)
+    view_presets_changed = pyqtSignal(dict)
     clear_stock_overlay_requested = pyqtSignal()
     stock_overlay_removed = pyqtSignal(int)
     reset_catch_pos_requested = pyqtSignal()
@@ -947,8 +989,8 @@ class TidePlot(QWidget):
         self.setMinimumSize(360, 260)
         self.setMouseTracking(True)
         self.data: Optional[dict] = None
-        self.angle, self.tilt, self.zoom = -0.68, 0.56, 1.08
-        self.vertical_pan = 0.0
+        self.angle, self.tilt, self.zoom, self.vertical_pan = self.DEFAULT_CAMERA
+        self.view_presets: Dict[str, dict] = {}
         self.slot, self.selected = 0, -1
         self.selected_stock: int = -1
         self.selected_stocks: List[int] = []
@@ -1117,8 +1159,12 @@ class TidePlot(QWidget):
             else:
                 cand = np.arange(len(d['sectors']), dtype=np.int32)
 
-        # 按板块原始分类+名称稳定分桶（不再每分钟跳换代表股），每桶沿时间计算平稳聚合曲面，呈现连续海平面演进
-        ordered = cand
+        # 按当前截面的指标强弱分位数排序后再分桶，避免随机平均抹平市场真实的高低分化与低洼结构
+        if len(cand):
+            sort_vals = np.nan_to_num(cur_vals[cand], nan=-1e9)
+            ordered = cand[np.argsort(sort_vals, kind='stable')]
+        else:
+            ordered = cand
         max_t = 16 if lod else 28
         step_t = max(1, (end + max_t - 1) // max_t) if end > 0 else 1
         ticks = np.unique(
@@ -1128,12 +1174,26 @@ class TidePlot(QWidget):
             ]
         ).astype(int)
         visible = mat[ticks]
-        magnitudes = np.abs(visible[np.isfinite(visible)])
-        peak = (max(floor, min(float(magnitudes.max()), float(np.percentile(magnitudes, 99.5)) * 1.05))
-                if len(magnitudes) else floor)
+        finite_vis = visible[np.isfinite(visible)]
+        if len(finite_vis):
+            lo = float(np.percentile(finite_vis, 0.5))
+            hi = float(np.percentile(finite_vis, 99.5))
+            v_min = min(float(finite_vis.min()), lo)
+            v_max = max(float(finite_vis.max()), hi)
+            pos_top = max(0.0, min(v_max, hi * 1.05))
+            neg_bot = min(0.0, max(v_min, lo * 1.05))
+            span = max(floor, pos_top - neg_bot)
+            pad_bot = max(0.25, span * 0.06)
+            pad_top = max(0.25, span * 0.05)
+            z_min = min(-0.35, neg_bot - pad_bot) if neg_bot < 0.0 else min(-0.35, lo - pad_bot)
+            z_max = max(floor * 0.6, pos_top + pad_top)
+            peak = max(floor, abs(z_min), abs(z_max))
+        else:
+            z_min, z_max, peak = -floor * 0.5, floor, floor
 
         lane_cap = (16 if lod else 26) if self.render_style == 'surface' else (20 if lod else 34)
         sizes = d.get('sizes')
+        lane_pos_by_sid: Dict[int, int] = {}
         if len(ordered) > lane_cap:
             buckets = np.array_split(ordered, lane_cap)
             lane_sids_list = []
@@ -1141,7 +1201,9 @@ class TidePlot(QWidget):
             sub_mat = visible
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', RuntimeWarning)
-                for b in buckets:
+                for lane_i, b in enumerate(buckets):
+                    for s_item in b.tolist():
+                        lane_pos_by_sid[int(s_item)] = lane_i
                     # 稳定锚定代表板块：优先选桶内成员规模最大或居中的板块，避免每分钟跳变
                     if sizes is not None and len(sizes) > int(b[-1]):
                         rep_sid = int(b[int(np.argmax(sizes[b]))])
@@ -1153,6 +1215,8 @@ class TidePlot(QWidget):
             z = np.vstack(z_rows)
         else:
             lane_sids = ordered
+            for lane_i, s_item in enumerate(lane_sids.tolist()):
+                lane_pos_by_sid[int(s_item)] = lane_i
             z = mat[np.ix_(ticks, lane_sids)].T  # shape: (n_lanes, n_ticks)
 
         valid = np.isfinite(z)
@@ -1166,27 +1230,17 @@ class TidePlot(QWidget):
             pair_valid = valid[:, c] & valid[:, c + 1]
             lunch_jumps[:, c] = pair_valid & (np.abs(z[:, c + 1] - z[:, c]) > gap_thr)
         if z_safe.shape[0] >= 3 and z_safe.shape[1] >= 3:
-            for _ in range(2):
-                prior = z_safe.copy()
-                left_ok = valid[:-2] & valid[1:-1]
-                right_ok = valid[2:] & valid[1:-1]
-                weights = 0.22 * left_ok + 0.56 * valid[1:-1] + 0.22 * right_ok
-                smooth = (
-                    0.22 * left_ok * prior[:-2]
-                    + 0.56 * valid[1:-1] * prior[1:-1]
-                    + 0.22 * right_ok * prior[2:]
-                )
-                z_safe[1:-1] = np.where(valid[1:-1], smooth / np.maximum(weights, 1e-9), 0.0)
-                prior = z_safe.copy()
-                left_ok = valid[:, :-2] & valid[:, 1:-1] & ~lunch_jumps[:, :-1]
-                right_ok = valid[:, 2:] & valid[:, 1:-1] & ~lunch_jumps[:, 1:]
-                weights = 0.20 * left_ok + 0.60 * valid[:, 1:-1] + 0.20 * right_ok
-                smooth = (
-                    0.20 * left_ok * prior[:, :-2]
-                    + 0.60 * valid[:, 1:-1] * prior[:, 1:-1]
-                    + 0.20 * right_ok * prior[:, 2:]
-                )
-                z_safe[:, 1:-1] = np.where(valid[:, 1:-1], smooth / np.maximum(weights, 1e-9), 0.0)
+            # 轻度单轮时间方向平滑，保留板块间真实强弱落差与低洼地形
+            prior = z_safe.copy()
+            left_ok = valid[:, :-2] & valid[:, 1:-1] & ~lunch_jumps[:, :-1]
+            right_ok = valid[:, 2:] & valid[:, 1:-1] & ~lunch_jumps[:, 1:]
+            weights = 0.15 * left_ok + 0.70 * valid[:, 1:-1] + 0.15 * right_ok
+            smooth = (
+                0.15 * left_ok * prior[:, :-2]
+                + 0.70 * valid[:, 1:-1] * prior[:, 1:-1]
+                + 0.15 * right_ok * prior[:, 2:]
+            )
+            z_safe[:, 1:-1] = np.where(valid[:, 1:-1], smooth / np.maximum(weights, 1e-9), 0.0)
 
         top5 = ranked(cur_vals, kmask, top_n=5).tolist()
         # 寻找最深低洼与最快增速标牌点
@@ -1200,7 +1254,7 @@ class TidePlot(QWidget):
                 fast_id = int(finite_cand[int(np.nanargmax(av))])
 
         self._slice_key = key
-        self._slice_cache = (ticks, lane_sids, z, z_safe, valid, peak, top5, trough_id, fast_id, n_vis)
+        self._slice_cache = (ticks, lane_sids, z, z_safe, valid, peak, top5, trough_id, fast_id, n_vis, z_min, z_max, lane_pos_by_sid)
         return self._slice_cache
 
     @staticmethod
@@ -1234,7 +1288,12 @@ class TidePlot(QWidget):
             )
         return jumps
 
-    def _project_fn(self, w: int, h: int, peak: float):
+    def _project_fn(self, w: int, h: int, z_min: float, z_max: Optional[float] = None):
+        if z_max is None:
+            z_max = float(z_min)
+            z_min = -z_max
+        z_mid = 0.5 * (float(z_min) + float(z_max))
+        z_half = max(0.5, 0.5 * (float(z_max) - float(z_min)))
         a, b = math.cos(self.angle), math.sin(self.angle)
         denom = abs(a) + abs(b) * 0.65
         z_scale = self.zoom
@@ -1244,7 +1303,11 @@ class TidePlot(QWidget):
             x = t_norm - 0.5
             y = l_norm - 0.5
             px = w * (0.49 + 0.80 * z_scale * (a * x - b * y * 0.72) / denom)
-            py = h * (0.57 + self.vertical_pan + 0.48 * z_scale * tilt * (b * x + a * y * 0.72) - 0.21 * z_scale * val / peak)
+            py = h * (
+                0.56 + self.vertical_pan
+                + 0.44 * z_scale * tilt * (b * x + a * y * 0.72)
+                - 0.155 * z_scale * (val - z_mid) / z_half
+            )
             depth = b * x + a * y * 0.72
             return px, py, depth
 
@@ -1254,13 +1317,13 @@ class TidePlot(QWidget):
         """构建 3D 地形投影网格与多边形深度排序（同时兼容点击命中测试）。"""
         d = self.data
         w, h = max(1, self.width()), max(1, self.height())
-        ticks, lane_sids, z, z_safe, valid, peak, top5, trough_id, fast_id, n_vis = self._get_slice()
+        ticks, lane_sids, z, z_safe, valid, peak, top5, trough_id, fast_id, n_vis, z_min, z_max, lane_pos_by_sid = self._get_slice()
 
         mesh_key = (self._slice_key, w, h, round(self.angle, 4), round(self.tilt, 4), round(self.zoom, 3), round(self.vertical_pan, 4), self.render_style)
         if self._mesh_key == mesh_key and self._mesh_cache is not None:
             return self._mesh_cache
 
-        project = self._project_fn(w, h, peak)
+        project = self._project_fn(w, h, z_min, z_max)
         n_lanes, n_ticks = z.shape
         t_norms = ticks.astype(np.float32) / float(max(1, len(MINUTES) - 1))
         l_norms = np.linspace(0.0, 1.0, max(1, n_lanes), dtype=np.float32)
@@ -1270,10 +1333,10 @@ class TidePlot(QWidget):
         yy = np.broadcast_to(yy, z.shape)
         dd = np.broadcast_to(dd, z.shape)
 
-        # 底面投影坐标 (z = -peak)，LOD 交互期间跳过以减少 50% 投影与多边形开销
+        # 底面投影坐标 (z = z_min)，紧贴数据下沿避免底部大片空白；LOD 拖曳期间跳过以保流畅
         lod = bool(self._interacting)
         if self.render_style == 'surface' and not lod:
-            bx, by, _ = project(t_norms[None, :], l_norms[:, None], np.full_like(z_safe, -peak))
+            bx, by, _ = project(t_norms[None, :], l_norms[:, None], np.full_like(z_safe, z_min))
             bx = np.broadcast_to(bx, z.shape)
             by = np.broadcast_to(by, z.shape)
         else:
@@ -1317,6 +1380,9 @@ class TidePlot(QWidget):
             trough_id,
             fast_id,
             n_vis,
+            z_min,
+            z_max,
+            lane_pos_by_sid,
         )
         return self._mesh_cache
 
@@ -1325,7 +1391,7 @@ class TidePlot(QWidget):
         if self._bg_pixmap is not None and self._bg_pixmap_key == bg_key:
             return self._bg_pixmap
 
-        xx, yy, z, z_safe, valid, ticks, lane_sids, project, peak, quad_meta, lane_order, _top5, _tr, _fa, _nv = geom
+        xx, yy, z, z_safe, valid, ticks, lane_sids, project, peak, quad_meta, lane_order, _top5, _tr, _fa, _nv, z_min, z_max, _lpos = geom
         pm = QPixmap(w, h)
         pm.fill(QColor('#071018'))
         bp = QPainter(pm)
@@ -1336,16 +1402,16 @@ class TidePlot(QWidget):
             px, py, _ = project(t_norm, l_norm, zval)
             return QPointF(float(px), float(py))
 
-        # 1. 底部立体坐标基盘与刻度网格 (Z = -peak)
+        # 1. 底部立体坐标基盘与刻度网格 (Z = z_min)
         bp.setPen(QPen(QColor('#1c3347'), 1))
         for t in (0, 60, 120, 121, 181, 241):
             tn = t / float(len(MINUTES) - 1)
-            bp.drawLine(pt3(tn, 0.0, -peak), pt3(tn, 1.0, -peak))
+            bp.drawLine(pt3(tn, 0.0, z_min), pt3(tn, 1.0, z_min))
         for ln in np.linspace(0.0, 1.0, 6):
-            bp.drawLine(pt3(0.0, ln, -peak), pt3(1.0, ln, -peak))
+            bp.drawLine(pt3(0.0, ln, z_min), pt3(1.0, ln, z_min))
         # Z 轴标尺立柱与海平面/VWAP水尺(Z=0.0)参考框
         bp.setPen(QPen(QColor('#2c5270'), 1.2))
-        bp.drawLine(pt3(0.0, 0.0, -peak), pt3(0.0, 0.0, peak))
+        bp.drawLine(pt3(0.0, 0.0, z_min), pt3(0.0, 0.0, z_max))
         bp.setPen(QPen(QColor(56, 189, 248, 130), 1.0, Qt.PenStyle.DashLine))
         p00, p10, p11, p01 = pt3(0.0, 0.0, 0.0), pt3(1.0, 0.0, 0.0), pt3(1.0, 1.0, 0.0), pt3(0.0, 1.0, 0.0)
         bp.setBrush(QColor(14, 116, 144, 24))
@@ -1462,8 +1528,8 @@ class TidePlot(QWidget):
                 same_half = self._connect_edges(ticks, z[r], valid[r], gap_thr=max(2.2, peak * 0.65))
                 if n_ticks > 1:
                     poly_pts = [QPointF(xr[c], yr[c]) for c in range(n_ticks)]
-                    _, by_end, _ = project(t1_n, float(r) / n_ls, -peak)
-                    _, by_beg, _ = project(t0_n, float(r) / n_ls, -peak)
+                    _, by_end, _ = project(t1_n, float(r) / n_ls, z_min)
+                    _, by_beg, _ = project(t0_n, float(r) / n_ls, z_min)
                     poly_pts.append(QPointF(xr[-1], float(by_end)))
                     poly_pts.append(QPointF(xr[0], float(by_beg)))
                     bp.setPen(Qt.PenStyle.NoPen)
@@ -1499,9 +1565,13 @@ class TidePlot(QWidget):
         f_axis.setPointSize(8)
         bp.setFont(f_axis)
         for t, lbl in ((0, '09:30'), (60, '10:30'), (120, '午休'), (181, '14:00'), (241, '15:00')):
-            q = pt3(t / float(len(MINUTES) - 1), 1.0, -peak)
+            q = pt3(t / float(len(MINUTES) - 1), 1.0, z_min)
             bp.drawText(q + QPointF(-15, 16), lbl)
-        for zv, lbl in ((peak, f'+{peak:.1f}'), (0.0, '0.0'), (-peak, f'-{peak:.1f}')):
+        z_ticks = [(z_max, f'{z_max:+.1f}'), (z_min, f'{z_min:+.1f}')]
+        if z_min < -0.25 and z_max > 0.25:
+            zero_lbl = '0.0(尺)' if self.metric_mode == 'vwap_bias' else ('0.0(昨收)' if self.metric_mode == 'tide_level' else '0.0')
+            z_ticks.insert(1, (0.0, zero_lbl))
+        for zv, lbl in z_ticks:
             q = pt3(0.0, 0.0, zv)
             bp.drawText(q + QPointF(-36, 4), lbl)
 
@@ -1590,6 +1660,24 @@ class TidePlot(QWidget):
                 series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
         return series
 
+    def _stock_dual_baseline(self, stock_idx: int, ticks: np.ndarray) -> Tuple[Optional[np.ndarray], str]:
+        """返回与当前主视图互补的个股第二参考基线（VWAP水平尺下为昨收基线，当日潮汐下为VWAP基线）。"""
+        if self.data is None or self.metric_mode not in ('vwap_bias', 'tide_level'):
+            return None, ''
+        vb_mat = self.data.get('vwap_bias_stock')
+        dp_mat = self.data.get('day_pct_stock')
+        if vb_mat is None or dp_mat is None:
+            return None, ''
+        vb = vb_mat[ticks, stock_idx].astype(np.float64)
+        dp = dp_mat[ticks, stock_idx].astype(np.float64)
+        if self.metric_mode == 'vwap_bias':
+            ok = np.isfinite(vb) & np.isfinite(dp) & (1.0 + dp / 100.0 > 0.05)
+            base = np.where(ok, ((1.0 + vb / 100.0) / np.maximum(1.0 + dp / 100.0, 0.05) - 1.0) * 100.0, np.nan)
+            return (base if np.isfinite(base).any() else None), '昨收基线'
+        ok = np.isfinite(vb) & np.isfinite(dp) & (1.0 + vb / 100.0 > 0.05)
+        base = np.where(ok, ((1.0 + dp / 100.0) / np.maximum(1.0 + vb / 100.0, 0.05) - 1.0) * 100.0, np.nan)
+        return (base if np.isfinite(base).any() else None), 'VWAP基线'
+
     def paintEvent(self, event):
         t_start = time.perf_counter()
         p = QPainter(self)
@@ -1606,7 +1694,7 @@ class TidePlot(QWidget):
             if isinstance(child, QWidget) and child.isVisible() and child.width() > 0 and child.height() > 0
         ]
         geom = self._geometry()
-        xx, yy, z, z_safe, valid, ticks, lane_sids, project, peak, _quads, _lo, top5, trough_id, fast_id, n_vis = geom
+        xx, yy, z, z_safe, valid, ticks, lane_sids, project, peak, _quads, _lo, top5, trough_id, fast_id, n_vis, z_min, z_max, lane_pos_by_sid = geom
         bg_pm = self._ensure_bg_pixmap(w, h, geom)
         p.drawPixmap(0, 0, bg_pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1616,20 +1704,6 @@ class TidePlot(QWidget):
         sel_ln = 0.5
         sx = sy = sval = None
         highlighted = [sid for sid in self.highlighted_sector_ids if 0 <= sid < len(self.data['sectors'])]
-        lane_pos_by_sid = {}
-        if len(lane_sids):
-            kind_mask = _kind_mask(self.data, self.filter_mode)
-            history_valid = np.isfinite(mat[:self.slot + 1]).any(axis=0)
-            if kind_mask is not None:
-                history_valid &= kind_mask
-            ordered_sids = np.flatnonzero(history_valid)
-            if not len(ordered_sids):
-                ordered_sids = np.flatnonzero(kind_mask) if kind_mask is not None else np.arange(len(self.data['sectors']))
-            if len(ordered_sids) <= len(lane_sids):
-                lane_pos_by_sid = {int(sid): i for i, sid in enumerate(ordered_sids)}
-            else:
-                for lane_i, bucket in enumerate(np.array_split(ordered_sids, len(lane_sids))):
-                    lane_pos_by_sid.update((int(sid), lane_i) for sid in bucket.tolist())
         lane_values = mat[self.slot, lane_sids] if len(lane_sids) else np.array([], dtype=np.float32)
         time_norms = ticks.astype(np.float32) / float(len(MINUTES) - 1)
         for highlight_i, sid in enumerate(highlighted):
@@ -1706,14 +1780,44 @@ class TidePlot(QWidget):
                     continue
                 overlay_color = STOCK_OVERLAY_COLORS[st_k % len(STOCK_OVERLAY_COLORS)]
                 kval = np.isfinite(stk_z)
-                stk_disp = np.clip(np.nan_to_num(stk_z, nan=0.0).astype(np.float64), -peak * 1.45, peak * 1.45)
+                z_span = max(1.0, float(z_max - z_min))
+                clip_lo, clip_hi = z_min - 0.18 * z_span, z_max + 0.18 * z_span
+                stk_disp = np.clip(np.nan_to_num(stk_z, nan=0.0).astype(np.float64), clip_lo, clip_hi)
                 same_half = self._connect_edges(ticks, stk_disp, kval, gap_thr=max(2.5, peak * 0.75))
                 if len(stk_disp) >= 3:
                     tmp_k = stk_disp.copy()
                     for c in range(1, len(stk_disp) - 1):
                         if kval[c - 1] and kval[c] and kval[c + 1] and same_half[c - 1] and same_half[c]:
                             stk_disp[c] = 0.25 * tmp_k[c - 1] + 0.50 * tmp_k[c] + 0.25 * tmp_k[c + 1]
-                kx, ky, _ = project(ticks.astype(np.float32) / float(len(MINUTES) - 1), sel_ln, stk_disp)
+                t_norm_arr = ticks.astype(np.float32) / float(len(MINUTES) - 1)
+                kx, ky, _ = project(t_norm_arr, sel_ln, stk_disp)
+
+                # 绘制个股第二参考基线（如 VWAP水平尺模式下的 昨收基线，避免高开回落误判为破位）
+                base_series, base_name = self._stock_dual_baseline(st_k, ticks)
+                if base_series is not None:
+                    bval = np.isfinite(base_series)
+                    b_disp = np.clip(np.nan_to_num(base_series, nan=0.0), clip_lo, clip_hi)
+                    bx_arr, by_arr, _ = project(t_norm_arr, sel_ln, b_disp)
+                    base_path = QPainterPath()
+                    in_b = False
+                    for c in range(len(ticks)):
+                        if not bval[c] or (c > 0 and not same_half[c - 1]):
+                            in_b = False
+                        if bval[c]:
+                            if not in_b:
+                                base_path.moveTo(float(bx_arr[c]), float(by_arr[c]))
+                                in_b = True
+                            else:
+                                base_path.lineTo(float(bx_arr[c]), float(by_arr[c]))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QPen(QColor(226, 232, 240, 175), 1.35, Qt.PenStyle.DashLine))
+                    p.drawPath(base_path)
+                    fin_b = np.flatnonzero(bval)
+                    if len(fin_b):
+                        b_end = int(fin_b[-1])
+                        b_raw = float(base_series[b_end])
+                        p.setPen(QColor('#cbd5e1'))
+                        p.drawText(QPointF(float(bx_arr[b_end]) + 6.0, float(by_arr[b_end]) + 4.0), f'{base_name}({b_raw:+.1f}%)')
                 stk_path = QPainterPath()
                 in_k = False
                 for c in range(len(ticks)):
@@ -1949,13 +2053,55 @@ class TidePlot(QWidget):
         self.origin = None
 
     def reset_camera(self):
-        self.angle, self.tilt, self.zoom = -0.68, 0.56, 1.08
-        self.vertical_pan = 0.0
+        self.angle, self.tilt, self.zoom, self.vertical_pan = self.DEFAULT_CAMERA
         self._interacting = False
         self._mesh_cache = None
         self._bg_pixmap = None
         self.update()
         self.camera_changed.emit(self.angle, self.tilt, self.zoom)
+
+    def set_view_presets(self, presets: Optional[dict]):
+        cleaned: Dict[str, dict] = {}
+        if isinstance(presets, dict):
+            for slot_i in self.VIEW_PRESET_SLOTS:
+                raw = presets.get(str(slot_i))
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    cleaned[str(slot_i)] = {
+                        'angle': round(float(raw.get('angle', self.DEFAULT_CAMERA[0])), 4),
+                        'tilt': round(max(-0.95, min(0.95, float(raw.get('tilt', self.DEFAULT_CAMERA[1])))), 4),
+                        'zoom': round(max(0.65, min(1.85, float(raw.get('zoom', self.DEFAULT_CAMERA[2])))), 4),
+                        'vertical_pan': round(max(-0.32, min(0.32, float(raw.get('vertical_pan', self.DEFAULT_CAMERA[3])))), 4),
+                    }
+                except (TypeError, ValueError):
+                    continue
+        self.view_presets = cleaned
+
+    def save_view_preset(self, slot_idx: int):
+        key = str(int(slot_idx))
+        if int(slot_idx) not in self.VIEW_PRESET_SLOTS:
+            return
+        self.view_presets[key] = {
+            'angle': round(float(self.angle), 4),
+            'tilt': round(float(self.tilt), 4),
+            'zoom': round(float(self.zoom), 4),
+            'vertical_pan': round(float(self.vertical_pan), 4),
+        }
+        self.view_presets_changed.emit(dict(self.view_presets))
+
+    def load_view_preset(self, slot_idx: int) -> bool:
+        preset = self.view_presets.get(str(int(slot_idx)))
+        if not isinstance(preset, dict):
+            return False
+        self.set_camera(
+            preset.get('angle', self.DEFAULT_CAMERA[0]),
+            preset.get('tilt', self.DEFAULT_CAMERA[1]),
+            preset.get('zoom', self.DEFAULT_CAMERA[2]),
+            preset.get('vertical_pan', self.DEFAULT_CAMERA[3]),
+        )
+        self.camera_changed.emit(self.angle, self.tilt, self.zoom)
+        return True
 
     def mouseDoubleClickEvent(self, event):
         self.reset_camera()
@@ -1964,6 +2110,22 @@ class TidePlot(QWidget):
         menu = QMenu(self)
         act_reset = menu.addAction('复位 3D 视角与缩放 (Reset)')
         act_catch = menu.addAction('重置捕手悬浮窗位置')
+        preset_menu = menu.addMenu('常用视图位置 (持久化)')
+        load_actions = {}
+        save_actions = {}
+        for slot_i in self.VIEW_PRESET_SLOTS:
+            saved = self.view_presets.get(str(slot_i))
+            if isinstance(saved, dict):
+                desc = f"俯角{saved.get('tilt', 0.0):.2f} 缩放{saved.get('zoom', 1.0):.2f}"
+                act_load = preset_menu.addAction(f'加载 视图位置 {slot_i} ({desc})')
+            else:
+                act_load = preset_menu.addAction(f'加载 视图位置 {slot_i} (未保存)')
+                act_load.setEnabled(False)
+            load_actions[act_load] = slot_i
+        preset_menu.addSeparator()
+        for slot_i in self.VIEW_PRESET_SLOTS:
+            act_save = preset_menu.addAction(f'保存当前视角到 视图位置 {slot_i}')
+            save_actions[act_save] = slot_i
         remove_actions = {}
         if self.selected_stocks:
             remove_menu = menu.addMenu(f'移除单条叠加 ({len(self.selected_stocks)})')
@@ -1981,6 +2143,10 @@ class TidePlot(QWidget):
             self.reset_camera()
         elif chosen == act_catch:
             self.reset_catch_pos_requested.emit()
+        elif chosen in load_actions:
+            self.load_view_preset(load_actions[chosen])
+        elif chosen in save_actions:
+            self.save_view_preset(save_actions[chosen])
         elif chosen == act_clr_stk:
             self.set_selected_stock(-1)
             self.clear_stock_overlay_requested.emit()
@@ -2463,6 +2629,7 @@ class MarketTideDialog(QDialog):
         self.stocks_view.selectionModel().currentRowChanged.connect(self._on_stock_current_changed)
         self.plot.picked.connect(self._select_sector_by_id)
         self.plot.camera_changed.connect(lambda *_a: self._schedule_save_layout())
+        self.plot.view_presets_changed.connect(lambda *_a: self._save_ui_layout())
         self.plot.clear_stock_overlay_requested.connect(self._on_clear_stock_overlay)
         self.plot.stock_overlay_removed.connect(self._on_stock_overlay_removed)
         self.plot.reset_catch_pos_requested.connect(self._on_reset_catch_pos)
@@ -3030,7 +3197,13 @@ class MarketTideDialog(QDialog):
                 'is_hidden_state': bool(self.is_hidden_state),
                 'is_maximized': bool(self.isMaximized()),
             }
-            _save_cfg_nodes({'market_tide_ui_layout_v1': payload}, config_path=self._config_storage_path)
+            _save_cfg_nodes(
+                {
+                    'market_tide_ui_layout_v1': payload,
+                    'market_tide_view_presets_v1': dict(self.plot.view_presets),
+                },
+                config_path=self._config_storage_path,
+            )
         except Exception as exc:
             log.debug('保存潮汐UI布局失败: %s', exc)
 
@@ -3081,6 +3254,9 @@ class MarketTideDialog(QDialog):
                 if isinstance(c_pos, (list, tuple)) and len(c_pos) == 2:
                     self.catch_strip.move(int(c_pos[0]), int(c_pos[1]))
                 self.catch_strip.clamp_to_parent()
+            saved_presets = _load_cfg_node('market_tide_view_presets_v1', {}, config_path=self._config_storage_path)
+            if isinstance(saved_presets, dict):
+                self.plot.set_view_presets(saved_presets)
             # 若首次运行尚无历史列宽记录，自动贴合当前视口一次
             saved_hdr = _load_cfg_node('market_tide_sector_header_v1', None, config_path=self._config_storage_path)
             if not saved_hdr:
@@ -3307,6 +3483,7 @@ class MarketTideDialog(QDialog):
             f"有效 {mv} 股"
         )
         self.status.setToolTip(f"名册 {d['roster']} · 拖拽旋转 · 滚轮缩放 · Shift+上下移图 · F整理/Q显隐")
+        self.setWindowTitle(f"全局资金潮汐 · VWAP水平尺 3D 地形与板块轮动雷达 | {mode} (共 {mv} 只)")
 
     def _follow(self, checked):
         if checked:

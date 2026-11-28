@@ -1180,6 +1180,7 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
         """渲染下半区回踩启动个股表格"""
         self.candidates_table.setSortingEnabled(False)
         self.candidates_table.setRowCount(len(candidates))
+        self.setWindowTitle(f"🔥 板块轮动前排引导与资金主线回踩启动深挖工作台 | 轮动挖掘 (共 {len(candidates)} 只)")
         fav_mgr = GlobalFavoriteManager()
 
         for row, c in enumerate(candidates):

@@ -1287,3 +1287,38 @@ def test_signal_dashboard_dark_surface_dirty_preserved_and_paint_flushed(qapp, m
         qapp.processEvents()
 
 
+def test_dock_handle_live_title_stats_sync_for_all_dialogs(qapp, dock_config):
+    from tk_gui_modules.magnetic_dock import _handle_caption
+
+    cases = [
+        ("TDX自选监控", "TDX自选股监控 | 自选·股票 (过滤后 6 只 / 共 20 只)", ("自选·股票", "6/20")),
+        ("TDX自选监控", "TDX自选股监控 | 自选·ETF/指数 (共 15 只)", ("自选·ETF/指数", "15只")),
+        ("龙头追踪", "🐉 2D/3D 加速龙头追踪器 | 龙头追踪 (共 12 只)", ("龙头追踪", "12只")),
+        ("热门板块", "🔥 Top 3 强势板块龙头突击跟单榜 (Hot Alpha Leaderboard) | 热门板块 (过滤后 5 只 / 共 38 只)", ("热门板块", "5/38")),
+        ("轮动挖掘", "🔥 板块轮动前排引导与资金主线回踩启动深挖工作台 | 轮动挖掘 (共 18 只)", ("轮动挖掘", "18只")),
+        ("新股检测", "新股次新股超短检测工具 (SBC 极限 10日 VWAP 预判与异动引擎) | 新股检测 (共 22 只)", ("新股检测", "22只")),
+        ("融合梯队", "🧬 融合梯度监视器 · SFL | 梯度热榜 (共 24 只)", ("梯度热榜", "24只")),
+        ("全局潮汐 3D", "全局资金潮汐 · VWAP水平尺 3D 地形与板块轮动雷达 | 盘中行情 (共 5120 只)", ("盘中行情", "5120只")),
+    ]
+    for default_title, full_title, expected in cases:
+        assert _handle_caption(default_title, full_title) == expected
+
+    win = _make_dummy_dock_widget("龙头追踪")
+    try:
+        win.show()
+        dock = win._magnetic_dock
+        sx, sy, _, _ = dock.get_screen_area().safe_rect
+        win.setGeometry(sx + 40, sy + 4, 420, 260)
+        win._detect_and_snap()
+        win.hide_to_edge()
+        qapp.processEvents()
+        win.setWindowTitle("🐉 2D/3D 加速龙头追踪器 | 龙头追踪 (共 12 只)")
+        qapp.processEvents()
+        assert (dock.handle._title, dock.handle._stats) == ("龙头追踪", "12只")
+    finally:
+        win.close()
+        win.deleteLater()
+        qapp.processEvents()
+
+
+

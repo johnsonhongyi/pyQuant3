@@ -2674,6 +2674,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
             if hasattr(self, "lbl_search_count"):
                 self.lbl_search_count.setText("")
                 self.lbl_search_count.hide()
+            self._sync_window_title_stats()
             return
 
         kw = raw_kw.lower()
@@ -2723,6 +2724,30 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     "font-size: 8.5pt; color: #ffa64d; font-weight: bold; background: transparent;"
                 )
             self.lbl_search_count.show()
+        self._sync_window_title_stats()
+
+    def _sync_window_title_stats(self) -> None:
+        """同步当前页签名称与有效条数到窗口标题，供磁吸把手实时展示。"""
+        if not hasattr(self, "tabs"):
+            return
+        idx = self.tabs.currentIndex()
+        raw_tab = str(self.tabs.tabText(idx) or "").strip()
+        tab_label = raw_tab.split("（", 1)[0].split("(", 1)[0].strip() or "融合梯队"
+        tbl = self._get_active_table()
+        if tbl is None:
+            self.setWindowTitle(f"🧬 融合梯度监视器 · SFL | {tab_label}")
+            return
+        n_rows = tbl.rowCount()
+        if n_rows == 1:
+            c0, n0 = self._get_row_code_name(tbl, 0)
+            if not c0 and not n0:
+                self.setWindowTitle(f"🧬 融合梯度监视器 · SFL | {tab_label} (共 0 只)")
+                return
+        visible_cnt = sum(1 for r in range(n_rows) if not tbl.isRowHidden(r))
+        if visible_cnt != n_rows:
+            self.setWindowTitle(f"🧬 融合梯度监视器 · SFL | {tab_label} (过滤后 {visible_cnt} 只 / 共 {n_rows} 只)")
+        else:
+            self.setWindowTitle(f"🧬 融合梯度监视器 · SFL | {tab_label} (共 {n_rows} 只)")
 
     def _on_search_text_changed(self, text: str) -> None:
         """输入框内容变化实时响应过滤。"""
@@ -4570,6 +4595,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self.tbl_hot_pool.setSortingEnabled(False)
                 self.tbl_hot_pool.clearSpans()
                 self.tbl_hot_pool.setRowCount(len(target_seats))
+                self._sync_window_title_stats()
 
                 for row_idx, (st, info) in enumerate(projected):
                     vals, source_tip, history, tracking_reserve, alpha_tip, ladder_tip, posthoc_tip = build_hot_pool_row(st, info)

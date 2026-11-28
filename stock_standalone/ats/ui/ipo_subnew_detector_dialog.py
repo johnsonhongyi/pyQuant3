@@ -1947,6 +1947,7 @@ class IPOSubnewDetectorDialog(QMainWindow):
                 headers = get_ipo_detector_table_headers(self.extra_cols)
                 self.table.setHorizontalHeaderLabels(headers)
             self.table.setRowCount(len(self.monitored_codes))
+            self.setWindowTitle(f"新股次新股超短检测工具 (SBC 极限 10日 VWAP 预判与异动引擎) | 新股检测 (共 {len(self.monitored_codes)} 只)")
 
             manual_set = set(getattr(self, "manual_codes", []))
             for row, code in enumerate(self.monitored_codes):

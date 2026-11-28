@@ -685,6 +685,7 @@ class DragonLeaderMonitorDialog(QDialog, WindowMixin):
             target_row_count = len(rows_data)
             if self.table.rowCount() != target_row_count:
                 self.table.setRowCount(target_row_count)
+            self.setWindowTitle(f"🐉 2D/3D 加速龙头追踪器 | 龙头追踪 (共 {target_row_count} 只)")
 
             def _set_cell(r, c, text, is_numeric=False, align=Qt.AlignmentFlag.AlignCenter, fg=None, bg=None, bold=False):
                 item = self.table.item(r, c)

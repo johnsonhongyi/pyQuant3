@@ -651,8 +651,8 @@ def compute_adaptive_handles(
     *,
     horizontal_thickness: int = 18,
     vertical_thickness: int = 20,
-    preferred_horizontal_len: int = 148,
-    preferred_vertical_len: int = 126,
+    preferred_horizontal_len: int = 196,
+    preferred_vertical_len: int = 196,
     min_handle_len: int = 56,
     gap: int = 8,
     corner_pad: int = 28,
@@ -1471,6 +1471,11 @@ class QtMagneticDockAdapter:
             widget.destroyed.connect(self._on_widget_destroyed)
         except Exception:
             pass
+        try:
+            if hasattr(widget, "windowTitleChanged"):
+                widget.windowTitleChanged.connect(self._on_window_title_changed)
+        except Exception:
+            pass
 
     def _install_move_guard_filter(self, widget: Any) -> None:
         """保护贴边位置及已收回的窗口，避免系统事件改变磁吸状态。"""
@@ -2195,6 +2200,24 @@ class QtMagneticDockAdapter:
     def hide_handle_only(self) -> None:
         if self.handle is not None and not _is_qt_deleted(self.handle):
             self.handle.hide_handle()
+
+    def _on_window_title_changed(self, new_title: str = "") -> None:
+        if not self.is_hidden() or self.handle is None or _is_qt_deleted(self.handle):
+            return
+        try:
+            if not self.handle.isVisible():
+                return
+            w = self.widget
+            edge = self.get_anchor_edge() or "top"
+            geo = self.handle.geometry()
+            rect = (geo.x(), geo.y(), geo.width(), geo.height())
+            group_count = getattr(self.handle, "_group_count", 1)
+            full_title = str(new_title or (w.windowTitle() if w is not None else ""))
+            self.handle.update_presentation(
+                edge, rect, self.get_handle_title(), group_count=group_count, full_title=full_title
+            )
+        except Exception:
+            pass
 
     def ensure_handle_visible(self) -> bool:
         handle = self.handle

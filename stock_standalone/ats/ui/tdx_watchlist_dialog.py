@@ -2321,14 +2321,22 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 mode = 'TDX请求失败 · ' + mode
         elif result.full_refresh and not loading:
             mode = ('TDX 全量刷新 · ' if result.missing or result.error else 'TDX 全量刷新完成 · ') + mode
+        tab_name = 'ETF/指数' if result.nonstocks else '股票'
         if result.nonstocks and not result.total and not result.error:
+            self.setWindowTitle(f'TDX自选股监控 | 自选·{tab_name} (共 0 只)')
             self._set_status('选中板块中没有 ETF、场内基金或指数')
             return
         if result.nonstocks and not mode.startswith('TDX'):
             mode = 'TDX · ' + mode
         legacy_count = sum(len(block[3]) for block in result.blocks.values())
         legacy_status = f' · 已忽略 {legacy_count} 条北交所换码旧记录' if legacy_count else ''
-        status = f'{mode}{legacy_status} · 显示 {self._model.rowCount()}/{result.total} 只'
+        shown_cnt = self._model.rowCount()
+        total_cnt = int(result.total or 0)
+        if self.filter_enabled.isChecked() and shown_cnt != total_cnt:
+            self.setWindowTitle(f'TDX自选股监控 | 自选·{tab_name} (过滤后 {shown_cnt} 只 / 共 {total_cnt} 只)')
+        else:
+            self.setWindowTitle(f'TDX自选股监控 | 自选·{tab_name} (共 {shown_cnt} 只)' if self.filter_enabled.isChecked() else f'TDX自选股监控 | 自选·{tab_name} (共 {total_cnt} 只)')
+        status = f'{mode}{legacy_status} · 显示 {shown_cnt}/{total_cnt} 只'
         source_counts = {}
         for row in result.rows:
             source = row.get('source')

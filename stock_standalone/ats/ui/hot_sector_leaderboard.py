@@ -2287,6 +2287,10 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
 
         if self.table.rowCount() != len(filtered):
             self.table.setRowCount(len(filtered))
+        if is_strat_on or getattr(self, "filter_mode", "ALL") != "ALL":
+            self.setWindowTitle(f"🔥 Top 3 强势板块龙头突击跟单榜 (Hot Alpha Leaderboard) | 热门板块 (过滤后 {len(filtered)} 只 / 共 {total_before_strat} 只)")
+        else:
+            self.setWindowTitle(f"🔥 Top 3 强势板块龙头突击跟单榜 (Hot Alpha Leaderboard) | 热门板块 (共 {len(filtered)} 只)")
 
         font_bold = QFont()
         font_bold.setBold(True)
