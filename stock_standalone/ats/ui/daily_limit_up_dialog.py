@@ -1566,6 +1566,34 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                 btn.setStyleSheet(self._get_btn_style(False))
             self._refresh_data_for_mode()
 
+    def _update_docked_handle_title(self, df: Optional[pd.DataFrame]) -> None:
+        """磁吸停靠时极轻量（<1ms）后台跟随 cct.duration_sleep_time 刷新把手上的涨停计数，无需手动展开窗口。"""
+        if df is None or getattr(df, 'empty', True) or getattr(self, 'current_mode', 'TODAY') != 'TODAY':
+            return
+        now = time.time()
+        try:
+            throttle_sec = max(10.0, float(getattr(cct, 'duration_sleep_time', getattr(getattr(cct, 'CFG', None), 'duration_sleep_time', 45)) or 45))
+        except Exception:
+            throttle_sec = 45.0
+        if (now - getattr(self, '_last_dock_title_ts', 0.0)) < throttle_sec:
+            return
+        self._last_dock_title_ts = now
+        try:
+            pct_col = 'percent' if 'percent' in df.columns else ('per1d' if 'per1d' in df.columns else None)
+            if pct_col is None:
+                return
+            pct = pd.to_numeric(df[pct_col], errors='coerce').to_numpy()
+            codes = df.index.astype(str)
+            is_20 = codes.str.startswith(('300', '301', '688', '689'))
+            is_30 = codes.str.startswith(('920', '8', '4'))
+            is_st = df['name'].astype(str).str.contains('ST', na=False) if 'name' in df.columns else False
+            thr = np.where(is_st, 4.85, np.where(is_30, 29.5, np.where(is_20, 19.6, 9.75)))
+            cnt = int(np.count_nonzero(np.isfinite(pct) & (pct >= thr)))
+            base_title = "🔥 每日涨停分析与强势股天梯 (Limit-Up & Multi-Day Momentum)"
+            self.setWindowTitle(f"{base_title} | 【今日涨停】 (共 {cnt} 只)")
+        except Exception:
+            pass
+
     def update_data_payload(self, current_df: Optional[pd.DataFrame] = None, sh_pct: float = 0.0):
         """【外部实时数据注入入口】由 ATS 主窗口在收到 IPC 或轮询数据时驱动，内置节流合并"""
         if current_df is not None and not current_df.empty:
@@ -1577,6 +1605,8 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         # 如果窗口未显示且未隐藏贴边，仅缓存数据并标记脏挂起，跳过耗时计算与 UI 渲染
         if not self.isVisible() or self.isMinimized() or getattr(self, 'is_hidden_state', False):
             self._needs_render = True
+            if getattr(self, 'is_hidden_state', False) and not self.isMinimized():
+                self._update_docked_handle_title(current_df)
             return
 
         self._needs_render = False
@@ -2314,6 +2344,15 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
             if fav_only and code not in fav_set:
                 continue
 
+            # 0.1 今日涨停视图默认仅展示真实涨停标的 (避免 7%+ 非涨停大阳线/炸板股混入导致数量与 KPI 涨停家数不一致)
+            if (
+                getattr(self, "current_mode", "TODAY") == "TODAY"
+                and not self.active_kpi_filters
+                and tier_filter not in ("大阳冲板未封", "💔 炸板未回封")
+            ):
+                if not bool(r.get("is_limit_up", False)):
+                    continue
+
             # 1. 关键词搜索
             if kw:
                 c = code.lower()
@@ -2461,7 +2500,7 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         tot_cnt = len(filtered)
         base_title = "🔥 每日涨停分析与强势股天梯 (Limit-Up & Multi-Day Momentum)"
 
-        self.lbl_status.setText(f"{kpi_tag_desc}数据已过滤:{fav_str} 视图【{self.current_mode}】时间片【{time_slice}】精选 Top {top_focus_cnt}/{tot_cnt} 核心标的")
+        self.lbl_status.setText(f"{kpi_tag_desc}数据已过滤:{fav_str} 视图【{self.current_mode}】时间片【{time_slice}】精选 Top {top_focus_cnt} / 共 {tot_cnt} 只")
 
         if hasattr(self, 'lbl_filter_info') and self.lbl_filter_info:
             if is_strat_on:

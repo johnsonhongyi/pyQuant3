@@ -74,3 +74,53 @@ def test_today_scan_failure_does_not_clear_records():
     assert widget.current_records == ['old']
     assert not widget._scan_worker_busy
     widget.lbl_status.setText.assert_called_once()
+
+
+def _make_filter_widget(mode='TODAY', kpi_filters=None, tier_filter='全部梯队'):
+    populated = []
+    widget = SimpleNamespace(
+        current_mode=mode,
+        current_records=[
+            {'code': '688836', 'name': '宇树', 'pct': 19.92, 'is_limit_up': True, 'is_broken': False, 'tier_tag': '💎 冰点反身性龙'},
+            {'code': '920346', 'name': '威贸', 'pct': 10.92, 'is_limit_up': False, 'is_broken': False, 'tier_tag': '💎 冰点反身潜伏'},
+            {'code': '605277', 'name': '新亚', 'pct': 7.75, 'is_limit_up': False, 'is_broken': False, 'tier_tag': '💎 冰点反身潜伏'},
+            {'code': '000001', 'name': '炸板股', 'pct': 4.50, 'is_limit_up': False, 'is_broken': True, 'tier_tag': '💔 炸板未回封'},
+        ],
+        active_kpi_filters=set(kpi_filters or ()),
+        combo_time_slice=SimpleNamespace(currentText=lambda: '⏱️ 全天全时段'),
+        combo_tier_filter=SimpleNamespace(currentText=lambda: tier_filter),
+        lbl_status=SimpleNamespace(setText=Mock()),
+        lbl_filter_info=SimpleNamespace(setText=Mock()),
+        btn_kpi_total=SimpleNamespace(setText=Mock()),
+        table=SimpleNamespace(setColumnHidden=Mock()),
+        setWindowTitle=Mock(),
+        _compute_since_pct_for_records=Mock(),
+        _get_active_query_expr=lambda: '',
+        _populate_table_rows=lambda rows: populated.extend(rows),
+        _update_time_label=Mock(),
+        _get_active_history_date_if_not_latest=lambda: '',
+        _check_and_notify_slice_highlights=Mock(),
+    )
+    return widget, populated
+
+
+def test_today_mode_only_shows_limit_up_records_by_default():
+    widget, populated = _make_filter_widget(mode='TODAY')
+    dialog.DailyLimitUpDialog._apply_filter(widget)
+    assert [r['code'] for r in populated] == ['688836']
+    title_arg = widget.setWindowTitle.call_args[0][0]
+    assert '【今日涨停】 (共 1 只)' in title_arg
+    status_arg = widget.lbl_status.setText.call_args[0][0]
+    assert '精选 Top 1 / 共 1 只' in status_arg
+
+
+def test_today_mode_broken_kpi_filter_still_shows_broken_records():
+    widget, populated = _make_filter_widget(mode='TODAY', kpi_filters={'BROKEN'})
+    dialog.DailyLimitUpDialog._apply_filter(widget)
+    assert [r['code'] for r in populated] == ['000001']
+
+
+def test_radar_mode_keeps_non_limit_up_strong_records():
+    widget, populated = _make_filter_widget(mode='RADAR')
+    dialog.DailyLimitUpDialog._apply_filter(widget)
+    assert [r['code'] for r in populated] == ['688836', '920346', '605277', '000001']

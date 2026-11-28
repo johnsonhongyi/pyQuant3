@@ -7,6 +7,19 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-28 14:25 【全局潮汐V6第6步：3D扁平化双基线、四维异动捕手与磁吸后台保鲜提速闭环】(`docs/tasks/2026-11-28_1425_全局潮汐V6第6步_3D扁平化双基线_四维异动捕手与磁吸提速闭环.md`, `ats/fusion/market_tide.py`, `ats/fusion/tide_discovery.py`, `ats/fusion/tide_v3_shadow.py`, `ats/ui/market_tide_dialog.py`, `ats/ui/daily_limit_up_dialog.py`, `tests/test_market_tide_ui_and_perf.py`)
+- [x] **【3D地形扁平化去留白、3槽视角持久化与个股双基线】**：
+  - `_get_slice()` 改用非对称 Z 轴 `(z_min, z_max)`，`_project_fn()` 居中压缩并按截面强弱分位数排序分桶；新增右键「常用视图位置 (持久化)」3 槽位；
+  - 新增 `_stock_dual_baseline()` 在 `VWAP水平尺` 下叠加 `昨收基线`、在 `当日潮汐%` 下叠加 `VWAP基线`，解决高开回踩误判破位问题。
+- [x] **【四维预判异动特征捕捉与全系统信号贯通】**：
+  - `TideDay` 因果计算 `stock_vol_ratio`、`stock_anomaly`、`stock_anomaly_flags`、`sector_anomaly`，贯通时间（`Open≈Low`、先手）、力度（超额、锁仓零回撤）、量能（放量比、前缩今放）与情绪（板块共振、逆势领航、多日 VWAP/破前高），并与 `TideSignalSource` / `TideV3Workflow` 打通；
+  - 捕手领涨点击联动右侧选中锁定，重排/ESC 取消锁定回顶不追踪，屏蔽 `Esc` 误关闭窗口。
+- [x] **【磁吸停靠后台自动刷新与 C 级归约提速】**：
+  - 潮汐（跟随 `cct.duration_sleep_time` 后台保鲜）与天梯（跟随 `cct.duration_sleep_time` 节流轻量涨停计数）在磁吸停靠态均后台自动更新把手标签（`涨XX% 均±X.XX% · XXXX只` / `【今日涨停】· XXX只`）；
+  - `TideDay.sector_max()` 用 `np.maximum.reduceat` 替代 `np.maximum.at`（`calculate()` `8.96s → 5.12s`），常规关窗保留源缓存实现二次重开秒开（`snap=0.03s`）；
+  - **自动化验证**：32 项专项与回归测试全绿（`1` 项压测按 `-k` 排除），全部文件 UTF-8 无 BOM。
+- [ ] **【第 7 步后续推进】**：四日冻结回放对比四维异动捕手 15 分钟正向命中率；矢量化 `import_cache` 将冷加载压至 `5s` 内；收敛 `5500` 股压测 `scrub p95`。
+
 ## 2026-11-24 15:45 【自选监控IPC与TDX数据无缝融合、ETF数据修复、防失焦与筛选全链路闭环】(`docs/tasks/2026-11-24_1545_自选监控IPC与TDX数据融合_ETF修复与防失焦闭环.md`, `ats/tdx_watchlist_monitor.py`, `ats/ui/tdx_watchlist_dialog.py`, `tests/test_watchlist_ipc_tdx_fusion.py`, `ats/test_tdx_watchlist_monitor.py`)
 - [x] **【彻底解决数据合成与 Col 保护、ETF 无 OHLC、关闭实时走 IPC 筛选全空、诊断窗口失焦等全量缺陷】**：
   - **ETF / 指数 9 位微秒时钟智能纠偏**：在 `_tdx_quote_time` 中从 `reversed_bytes0` 直接提取原始 9 位 `HHMMSSmmm` 时钟，容错 pytdx 错位切片 `135:05:08.712` 畸变，全面恢复 56 只 ETF 及指数的完整 OHLC 与成交量额；

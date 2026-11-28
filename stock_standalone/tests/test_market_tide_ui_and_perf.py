@@ -619,6 +619,245 @@ def test_3d_camera_persistence_right_click_reset_and_keyboard_stock_overlay(tmp_
 
     dlg2.plot.reset_camera()
     assert abs(dlg2.plot.angle - (-0.68)) < 1e-3
-    assert abs(dlg2.plot.tilt - 0.56) < 1e-3
-    assert abs(dlg2.plot.zoom - 1.08) < 1e-3
+    assert abs(dlg2.plot.tilt - 0.44) < 1e-3
+    assert abs(dlg2.plot.zoom - 1.15) < 1e-3
+    assert abs(dlg2.plot.vertical_pan - 0.02) < 1e-3
     dlg2.close()
+
+
+def test_3d_asymmetric_z_bounds_view_presets_and_structural_catch_lead(tmp_path):
+    """验证 3D 非对称Z轴压缩底部留白、右键3个视图位置持久化、以及潮汐捕手展示结构强度龙头。"""
+    app = _get_qapp()
+    members = {f"600{i:03d}": (f"测试{i}", "算力租赁" if i < 12 else "其他概念") for i in range(24)}
+    td = TideDay("2026-11-27", members, "2026-11-26")
+    idx = np.arange(24)
+    for step_idx, s in enumerate((5, 8, 11, 14, 17)):
+        sec = int(MINUTES[s]) * 60 + 59
+        prices = np.full(24, 10.0) * (1.0 + 0.015 * step_idx + (idx % 4) * 0.004)
+        td.insert(idx, np.full(24, sec), prices)
+    td.calculate()
+    snap = td.snapshot()
+
+    cfg_path = str(tmp_path / "tide_presets.json")
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+
+    dlg = MarketTideDialog(parent=None, source=src, config_storage_path=cfg_path)
+    dlg.frame = snap
+    dlg._rebuild_sector_combo()
+    dlg.slider.setMaximum(snap["latest"])
+    dlg.slider.setValue(snap["latest"])
+    dlg._draw()
+    dlg.show()
+    app.processEvents()
+
+    # 1. 非对称 Z 轴：全正值走势时 z_min 不应被镜像拉到 -peak，底部不再大面积留白
+    geom = dlg.plot._geometry()
+    z_min, z_max = geom[-3], geom[-2]
+    peak = geom[8]
+    assert z_max > 0.0
+    assert z_min > -peak * 0.65
+
+    # 2. 3 个持久化视图位置保存与加载
+    dlg.plot.set_camera(-0.35, 0.30, 1.32, -0.05)
+    dlg.plot.save_view_preset(1)
+    dlg.plot.set_camera(-1.10, 0.62, 0.92, 0.08)
+    dlg.plot.save_view_preset(2)
+    dlg.plot.set_camera(0.15, 0.40, 1.50, 0.00)
+    dlg.plot.save_view_preset(3)
+    dlg.close()
+
+    dlg2 = MarketTideDialog(parent=None, source=src, config_storage_path=cfg_path)
+    dlg2.show()
+    app.processEvents()
+    assert dlg2.plot.load_view_preset(1) is True
+    assert abs(dlg2.plot.angle - (-0.35)) < 1e-3
+    assert abs(dlg2.plot.tilt - 0.30) < 1e-3
+    assert abs(dlg2.plot.zoom - 1.32) < 1e-3
+    assert abs(dlg2.plot.vertical_pan - (-0.05)) < 1e-3
+    assert dlg2.plot.load_view_preset(2) is True
+    assert abs(dlg2.plot.angle - (-1.10)) < 1e-3
+    assert dlg2.plot.load_view_preset(3) is True
+    assert abs(dlg2.plot.zoom - 1.50) < 1e-3
+    dlg2.close()
+
+    # 3. 潮汐捕手：即使板块由 承接(tier==2) 触发入席，展示的重点个股必须是结构强度龙头而非低分承接股
+    slot = 20
+    s_rec = 0
+    g0 = snap["groups"][s_rec]
+    mut_snap = dict(snap)
+    for k in ("sector_score", "stock_tier", "stock_structure", "stock_score", "sector_lead"):
+        mut_snap[k] = snap[k].copy()
+    mut_snap["sector_score"][slot, s_rec] = 65.0
+    mut_snap["stock_tier"][slot, g0] = 3  # 延续
+    mut_snap["stock_tier"][slot, g0[0]] = 4  # 强结构龙头(偏离)
+    mut_snap["stock_tier"][slot, g0[1]] = 2  # 弱承接股
+    mut_snap["stock_structure"][slot, g0] = 30.0
+    mut_snap["stock_score"][slot, g0] = 28.0
+    mut_snap["stock_structure"][slot, g0[0]] = 82.0
+    mut_snap["stock_score"][slot, g0[0]] = 62.0
+    mut_snap["stock_structure"][slot, g0[1]] = 25.0
+    mut_snap["stock_score"][slot, g0[1]] = 24.0
+    mut_snap["sector_lead"][slot, s_rec] = g0[0]
+
+    items = compute_v3_catch_items(mut_snap, slot)
+    matched = [it for it in items if it["sid"] == s_rec]
+    assert matched, "算力租赁应入席潮汐捕手"
+    assert matched[0]["lead_code"] == mut_snap["codes"][g0[0]]
+
+    # 4. 个股双基线：VWAP水平尺下提供昨收基线，当日潮汐下提供VWAP基线
+    mut_snap["day_pct_stock"] = snap["day_pct_stock"].copy()
+    mut_snap["vwap_bias_stock"] = snap["vwap_bias_stock"].copy()
+    mut_snap["day_pct_stock"][slot, g0[0]] = 6.2
+    mut_snap["vwap_bias_stock"][slot, g0[0]] = -2.3
+    dlg.plot.show_frame(mut_snap, slot, -1, metric_mode="vwap_bias")
+    base_pc, label_pc = dlg.plot._stock_dual_baseline(int(g0[0]), np.array([slot]))
+    assert label_pc == "昨收基线" and base_pc is not None
+    # prev_close 在 VWAP 尺上的位置 ≈ (0.977 / 1.062 - 1)*100 ≈ -8.00%，说明现价仍在昨收之上
+    assert abs(float(base_pc[0]) - ((1.0 - 0.023) / (1.0 + 0.062) - 1.0) * 100.0) < 1e-2
+
+    dlg.plot.show_frame(mut_snap, slot, -1, metric_mode="tide_level")
+    base_vw, label_vw = dlg.plot._stock_dual_baseline(int(g0[0]), np.array([slot]))
+    assert label_vw == "VWAP基线" and base_vw is not None
+    assert float(base_vw[0]) > 6.2  # 现价低于 VWAP 时，VWAP 基线高于当前涨幅 6.2%
+    dlg.close()
+
+
+def test_preemptive_4d_anomaly_capture_open_low_and_signal_fusion():
+    """验证早盘预判与封板回放场景下，时间(Open==Low)/力度/量能(放量+前缩今放)/情绪四维异动直接定位真正龙头。"""
+    members = {}
+    for i in range(12):
+        code = f"9200{i:02d}" if i == 0 else f"3000{i:02d}"
+        name = "汉鑫科技" if i == 0 else ("万达信息" if i == 1 else f"算力{i}")
+        members[code] = (name, "算力租赁")
+    for i in range(12, 24):
+        members[f"6001{i:02d}"] = (f"传统{i}", "传统行业")
+
+    anchors = {c: {"prev_close": 10.0, "prev_high": 10.2, "prev_low": 9.8} for c in members}
+    anchors["920000"] = {"prev_close": 19.0, "prev_high": 19.3, "prev_low": 18.6}
+    td = TideDay("2026-11-27", members, "2026-11-26", prev_anchors=anchors)
+    idx_hx = td.index.get_loc("920000")
+    idx_wd = td.index.get_loc("300001")
+    sid_sl = td.sectors.index("算力租赁")
+    td.prev_avg_bar_vol[:] = 1000.0
+    td.prev_tail_vr[idx_hx] = 0.68  # 汉鑫科技昨日尾盘缩量蓄势
+
+    idx = np.arange(24)
+    # 模拟早盘 09:30~09:42：汉鑫科技 开盘 19.27 == 最低 19.27，放量 3.0x，仅涨 +3.3%（尚未暴涨）
+    # 万达信息 涨 +3.6%，但先跌破开盘(low=9.85 < open=10.05)且缩量
+    for s in range(0, 14):
+        sec = int(MINUTES[s]) * 60 + 59
+        px = np.full(24, 10.08 + 0.005 * s)
+        lows = np.full(24, 9.95)
+        opens = np.full(24, 10.02)
+        vols = np.full(24, 900.0)
+        # 汉鑫科技: 开盘即最低价 19.27，稳步上攻到 +3.3%，放量 3.0x
+        px[idx_hx] = 19.27 * (1.0 + 0.0018 * s)
+        opens[idx_hx] = 19.27
+        lows[idx_hx] = 19.27
+        vols[idx_hx] = 3000.0
+        # 万达信息: 涨幅略高(+3.6%)，但盘中曾跌破开盘且量能一般
+        px[idx_wd] = 10.05 + 0.024 * s
+        opens[idx_wd] = 10.05
+        lows[idx_wd] = 9.85
+        vols[idx_wd] = 800.0
+        td.insert(idx, np.full(24, sec), px, volumes=vols, lows=lows, opens=opens)
+
+    td.calculate()
+    snap = td.snapshot()
+    early_slot = 13
+
+    # 1. 在早盘未暴涨阶段，数据层已直接定位到汉鑫科技的四维异动与量比
+    assert snap["open_low_stock"][early_slot, idx_hx] & 1
+    assert snap["stock_vol_ratio"][early_slot, idx_hx] >= 2.5
+    assert snap["stock_anomaly"][early_slot, idx_hx] > snap["stock_anomaly"][early_slot, idx_wd] + 20.0
+    flags0 = int(snap["stock_anomaly_flags"][early_slot, idx_hx])
+    assert (flags0 & 1) and (flags0 & 2) and (flags0 & 4)  # 光脚 + 放量 + 前缩今放
+
+    # 2. 即使后续汉鑫科技封板进入偏离(tier==4)且时序(stock_timing)衰减，潮汐捕手仍锁定汉鑫科技而非万达信息
+    mut = dict(snap)
+    for k in ("stock_tier", "stock_structure", "stock_score", "sector_score"):
+        mut[k] = snap[k].copy()
+    g_sl = snap["groups"][sid_sl]
+    mut["sector_score"][early_slot, sid_sl] = 65.0
+    mut["stock_tier"][early_slot, g_sl] = 3
+    mut["stock_tier"][early_slot, idx_hx] = 4  # 封板偏离
+    mut["stock_tier"][early_slot, idx_wd] = 2  # 万达信息走成承接
+    mut["stock_structure"][early_slot, idx_hx] = 42.0
+    mut["stock_score"][early_slot, idx_hx] = 25.0  # 模拟封板后结构/时序低分 (42/2)
+    mut["stock_structure"][early_slot, idx_wd] = 56.0
+    mut["stock_score"][early_slot, idx_wd] = 44.0
+
+    items = compute_v3_catch_items(mut, early_slot)
+    matched = [it for it in items if it["sid"] == sid_sl]
+    assert matched and matched[0]["lead_code"] == "920000"
+    assert matched[0]["lead_open_low"] is True
+
+    # 3. 系统信号贯通：若同板块某候选被 P0_PROTECT/VETO 否决，不得入席
+    sig_ts = td.start + int(MINUTES[early_slot]) * 60 + 10
+    mut["signals"] = {"920000": ((sig_ts, 5, "P0_PROTECT", "TK", "破位保护"),)}
+    items_veto = compute_v3_catch_items(mut, early_slot)
+    matched_v = [it for it in items_veto if it["sid"] == sid_sl]
+    assert matched_v and matched_v[0]["lead_code"] != "920000"
+
+
+def test_catch_lead_lock_resort_no_track_esc_ignored_and_magnetic_handle_stats(tmp_path):
+    """验证捕手点击领涨锁定右侧、重排取消锁定回顶不跟踪、ESC不关闭窗口、以及磁吸把手显示全市场涨跌情况。"""
+    app = _get_qapp()
+    members = {f"600{i:03d}": (f"标的{i}", "算力租赁" if i < 12 else "算力芯片") for i in range(24)}
+    td = TideDay("2026-11-27", members, "2026-11-26")
+    idx = np.arange(24)
+    for step_idx, s in enumerate((5, 8, 11, 14, 17)):
+        sec = int(MINUTES[s]) * 60 + 59
+        td.insert(idx, np.full(24, sec), np.full(24, 10.0) * (1.0 + 0.01 * step_idx + (idx % 6) * 0.004))
+    td.calculate()
+    snap = td.snapshot()
+
+    details = []
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+    dlg = MarketTideDialog(
+        parent=None,
+        source=src,
+        detail_stock_cb=lambda c, n: details.append((c, n)),
+        config_storage_path=str(tmp_path / "tide_ui_lock.json"),
+    )
+    dlg.frame = snap
+    dlg._rebuild_sector_combo()
+    dlg.slider.setMaximum(snap["latest"])
+    dlg.slider.setValue(snap["latest"])
+    dlg._draw()
+    dlg.show()
+    app.processEvents()
+
+    # 1. 点击捕手领涨股：同步选中并锁定右侧 stocks_view 对应行
+    target_sid = 0
+    target_idx = int(snap["groups"][target_sid][3])
+    target_code = snap["codes"][target_idx]
+    target_name = snap["names"][target_idx]
+    dlg.catch_strip.lead_clicked.emit(target_sid, target_code, target_name)
+    app.processEvents()
+    assert dlg._selected_stock_code == target_code
+    assert details and details[-1] == (target_code, target_name)
+    sel_rows = dlg.stocks_view.selectionModel().selectedRows()
+    assert sel_rows and snap["codes"][int(dlg.stocks.ids[sel_rows[0].row()])] == target_code
+
+    # 2. 右侧表头重新排序后，自动取消选中锁定并回顶，不再定位/跟踪旧代码
+    dlg._on_stock_header_clicked(3)
+    app.processEvents()
+    assert dlg._selected_stock_code == ""
+    assert not dlg.stocks_view.selectionModel().selectedRows()
+    assert dlg.stocks_view.verticalScrollBar().value() == 0
+
+    # 3. ESC 键不再关闭潮汐窗口
+    QTest.keyClick(dlg, Qt.Key.Key_Escape)
+    app.processEvents()
+    assert dlg.isVisible() is True
+
+    # 4. 磁吸把手标题解析全市场整体涨跌比例与均幅
+    from tk_gui_modules.magnetic_dock import _handle_caption
+    title_str = dlg.windowTitle()
+    assert "涨" in title_str and "均" in title_str
+    detail, stats = _handle_caption("全局潮汐 3D", title_str)
+    assert detail.startswith("涨") and "均" in detail and "24只" in stats
+    dlg.close()

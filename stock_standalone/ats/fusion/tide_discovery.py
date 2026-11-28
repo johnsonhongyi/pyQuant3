@@ -185,10 +185,12 @@ class TideStructure:
         responders = fresh & (relative > max(0.12, relative_scale * 0.48)) & (vb >= 0.12)
         peers = np.bincount(sid, weights=responders[stock], minlength=n)
         fresh_n = np.bincount(sid, weights=fresh[stock], minlength=n)
-        alpha = np.where(fresh[stock], relative[stock], 0)
+        alpha = np.where(fresh[stock], relative[stock], 0).astype(np.float32, copy=False)
         total = np.bincount(sid, weights=alpha, minlength=n)
-        highest = np.full(n, -np.inf, dtype=np.float32)
-        np.maximum.at(highest, sid, np.where(fresh[stock], alpha, -np.inf))
+        alpha_inf = np.where(fresh[stock], alpha, np.float32(-np.inf))
+        highest = model.sector_max(alpha_inf, default=-np.inf) if hasattr(model, 'sector_max') else np.full(n, -np.inf, dtype=np.float32)
+        if not hasattr(model, 'sector_max'):
+            np.maximum.at(highest, sid, alpha_inf)
         ex_lead = (total - highest) / np.maximum(fresh_n - 1, 1)
         started = np.bincount(sid, weights=(setup | (new & responders & (pulse >= pulse_scale)))[stock], minlength=n)
         breadth = peers / np.maximum(fresh_n, 1)
@@ -228,8 +230,12 @@ class TideStructure:
         collective = np.bincount(sid, weights=structure_stock, minlength=n) / np.maximum(fresh_n, 1)
         active = np.isin(self.stock_tier[t], (1, 2, 3))
         available = np.bincount(sid, weights=active[stock], minlength=n) / np.maximum(fresh_n, 1)
-        leader = np.zeros(n, dtype=np.float32)
-        np.maximum.at(leader, sid, np.where(active[stock], self.stock_timing[t, stock], 0))
+        act_timing = np.where(active[stock], self.stock_timing[t, stock], np.float32(0.0)).astype(np.float32, copy=False)
+        if hasattr(model, 'sector_max'):
+            leader = model.sector_max(act_timing, default=0.0)
+        else:
+            leader = np.zeros(n, dtype=np.float32)
+            np.maximum.at(leader, sid, act_timing)
         structure = (
             0.47 * collective + 23 * _positive_score(ex_lead, max(0.7, relative_scale))
             + 18 * breadth + 12 * np.clip(available / 0.4, 0, 1)
@@ -255,9 +261,12 @@ class TideStructure:
         stock, sid = model.stock_ids, model.sector_ids
         n = len(model.groups)
         ranks = self.stock_score[t] + _STOCK_RANK_ADJUST[self.stock_tier[t]]
-        ranks = np.where(active & np.isfinite(ranks), ranks, -np.inf)
-        best = np.full(n, -np.inf, dtype=np.float32)
-        np.maximum.at(best, sid, ranks[stock])
+        ranks = np.where(active & np.isfinite(ranks), ranks, np.float32(-np.inf)).astype(np.float32, copy=False)
+        if hasattr(model, 'sector_max'):
+            best = model.sector_max(ranks[stock], default=-np.inf)
+        else:
+            best = np.full(n, -np.inf, dtype=np.float32)
+            np.maximum.at(best, sid, ranks[stock])
         leaders = np.full(n, len(ranks), dtype=np.int32)
         top = np.isfinite(best[sid]) & (ranks[stock] == best[sid])
         np.minimum.at(leaders, sid[top], stock[top])
@@ -360,7 +369,13 @@ class TideSignalSource:
         if veto:
             event = 4, 'VETO', veto
         elif tier.isdecimal() and int(tier) >= 2 and not row.get('price_only'):
-            event = 1, 'FUSION', str(row.get('lead_label') or '')
+            tags = [str(row.get('lead_label') or '')]
+            if row.get('open_low_vwap_confirmed') or fusion.get('open_low_vwap_confirmed'):
+                tags.append('光脚VWAP主升')
+            if row.get('d0_anomaly') or fusion.get('d0_anomaly'):
+                tags.append('D0异动')
+            detail = '·'.join(t for t in tags if t)
+            event = 1, 'FUSION', detail
         else:
             return None
         return dict(ts=row.get('ts'), code=row.get('code'), source=row.get('source'), event=event)

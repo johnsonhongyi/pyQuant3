@@ -211,7 +211,9 @@ class TideV3Workflow:
                 continue
             row = quotes[code] = dict(trade=float(price[index]), pct=float(pct[index]), name=model.names[index],
                                       vwap=_positive(model.vwap_today[slot, index]),
-                                      sample_amount=_positive(model.raw_amt[slot, index]))
+                                      sample_amount=_positive(model.raw_amt[slot, index]),
+                                      open=_positive(model.day_open[index]),
+                                      vol_ratio=_positive(model.stock_vol_ratio[slot, index]))
             seen = int(structure._seen[slot, index])
             if book and code in book:
                 depth = book[code]
@@ -227,7 +229,13 @@ class TideV3Workflow:
             group = model.groups[sid]
             wave = int(pq[index])
             routes = []
-            ctx = {'routes': routes, 'name': model.names[index]}
+            ctx = {
+                'routes': routes,
+                'name': model.names[index],
+                'open_low': bool(int(model.open_low_stock[slot, index]) & 1),
+                'stock_anomaly': float(model.stock_anomaly[slot, index]) if np.isfinite(model.stock_anomaly[slot, index]) else 0.0,
+                'stock_anomaly_flags': int(model.stock_anomaly_flags[slot, index]),
+            }
             if wave >= 0 and recent[index] and phase != 4:
                 sector_phase = int(structure.sector_phase[slot, sid])
                 times = pq[group[group != index]]

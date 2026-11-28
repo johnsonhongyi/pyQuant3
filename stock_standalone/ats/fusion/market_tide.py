@@ -194,6 +194,8 @@ class TideDay:
         self.sizes = np.array([len(ix) for ix in self.groups])
         self.stock_ids = np.concatenate(self.groups)
         self.sector_ids = np.repeat(np.arange(len(self.groups)), self.sizes)
+        self._non_empty_sec = np.flatnonzero(self.sizes > 0)
+        self._sec_offsets = np.r_[0, np.cumsum(self.sizes[:-1])][self._non_empty_sec] if len(self._non_empty_sec) else np.array([], dtype=np.int64)
 
         shape = (len(MINUTES), len(self.codes))
         self.raw = np.full(shape, np.nan, dtype=np.float32)
@@ -211,6 +213,7 @@ class TideDay:
         self.day_open = np.full(len(self.codes), np.nan, dtype=np.float32)
         self._first_bar_low = np.full(len(self.codes), np.nan, dtype=np.float32)
         self.prev_tail_vr = np.full(len(self.codes), np.nan, dtype=np.float32)
+        self.prev_avg_bar_vol = np.full(len(self.codes), np.nan, dtype=np.float32)
         self.prev_tail_shrink_ratio = np.full(len(self.groups), np.nan, dtype=np.float32)
         self._live_cum_vol = np.full(len(self.codes), np.nan, dtype=np.float64)
         self._live_cum_amt = np.full(len(self.codes), np.nan, dtype=np.float64)
@@ -250,6 +253,9 @@ class TideDay:
         self.vwap_today = np.full(shape, np.nan, dtype=np.float32)
         self.vwap_bias_stock = np.full(shape, np.nan, dtype=np.float32)
         self.open_low_stock = np.zeros(shape, dtype=np.uint8)
+        self.stock_vol_ratio = np.full(shape, np.nan, dtype=np.float32)
+        self.stock_anomaly = np.full(shape, np.nan, dtype=np.float32)
+        self.stock_anomaly_flags = np.zeros(shape, dtype=np.uint8)
         self.prices = self.raw.copy()
         self.volumes = np.full(shape, np.nan, dtype=np.float32)
         self.amounts = np.full(shape, np.nan, dtype=np.float32)
@@ -264,6 +270,7 @@ class TideDay:
         self.above_vwap_ratio = np.full(small, np.nan, dtype=np.float32)
         self.above_multi_vwap = np.full(small, np.nan, dtype=np.float32)
         self.open_low_ratio = np.full(small, np.nan, dtype=np.float32)
+        self.sector_anomaly = np.full(small, np.nan, dtype=np.float32)
         self.lift = np.full(small, np.nan, dtype=np.float32)
         self.vol_ratio = np.full(small, np.nan, dtype=np.float32)
         self._sec_turn = np.full(small, np.nan, dtype=np.float32)
@@ -386,11 +393,15 @@ class TideDay:
                         v_p1 = arr['volume'][tail_a:a][m1].astype(np.float64)
                         tail_v = v_p1[p_secs >= 14 * 3600 + 30 * 60]
                         pos_v = v_p1[np.isfinite(v_p1) & (v_p1 > 0.0)]
-                        if len(tail_v) and len(pos_v):
-                            tv_m = float(np.nanmean(tail_v))
+                        if len(pos_v):
                             pv_m = float(np.nanmedian(pos_v))
-                            if np.isfinite(tv_m) and np.isfinite(pv_m) and pv_m > 0.0:
-                                self.prev_tail_vr[i] = float(np.clip(tv_m / pv_m, 0.0, 5.0))
+                            pa_m = float(np.nanmean(pos_v))
+                            if np.isfinite(pa_m) and pa_m > 0.0:
+                                self.prev_avg_bar_vol[i] = pa_m
+                            if len(tail_v) and np.isfinite(pv_m) and pv_m > 0.0:
+                                tv_m = float(np.nanmean(tail_v))
+                                if np.isfinite(tv_m):
+                                    self.prev_tail_vr[i] = float(np.clip(tv_m / pv_m, 0.0, 5.0))
                     c_tail = arr['close'][tail_a:a].astype(np.float64)
                     v_tail = np.maximum(arr['volume'][tail_a:a].astype(np.float64), 0.0) if 'volume' in sub_names else None
                     for k_days, target_arr in ((3, self.vwap_3d), (5, self.vwap_5d)):
@@ -410,7 +421,7 @@ class TideDay:
                 o0 = float(arr['open'][a]) if 'open' in names else float(arr['close'][a])
                 if np.isfinite(o0) and o0 > 0.0 and not np.isfinite(self.day_open[i]):
                     self.day_open[i] = o0
-                if secs[0] < 9 * 3600 + 30 * 60:
+                if secs[0] <= 9 * 3600 + 31 * 60:
                     l0 = float(arr['low'][a]) if 'low' in names else float(arr['close'][a])
                     if np.isfinite(l0) and l0 > 0.0:
                         self._first_bar_low[i] = l0
@@ -599,6 +610,13 @@ class TideDay:
             np.where(ok, amts, np.nan),
         )
 
+    def sector_max(self, stock_mapped_values: np.ndarray, default: float = -np.inf) -> np.ndarray:
+        """按预分组连续切片执行 C 级 reduceat 最大值归约，替代高开销的 np.maximum.at。"""
+        out = np.full(len(self.groups), default, dtype=np.float32)
+        if len(self._non_empty_sec):
+            out[self._non_empty_sec] = np.maximum.reduceat(stock_mapped_values, self._sec_offsets)
+        return out
+
     def _min_market_coverage(self) -> int:
         n_total = len(self.codes)
         if n_total < 30:
@@ -611,6 +629,9 @@ class TideDay:
         self.day_pct_stock[slot] = np.nan
         self.vwap_bias_stock[slot] = np.nan
         self.open_low_stock[slot] = 0
+        self.stock_vol_ratio[slot] = np.nan
+        self.stock_anomaly[slot] = np.nan
+        self.stock_anomaly_flags[slot] = 0
         self.volumes[slot] = np.nan
         self.amounts[slot] = np.nan
         self.heat[slot] = np.nan
@@ -622,6 +643,7 @@ class TideDay:
         self.above_vwap_ratio[slot] = np.nan
         self.above_multi_vwap[slot] = np.nan
         self.open_low_ratio[slot] = np.nan
+        self.sector_anomaly[slot] = np.nan
         self.lift[slot] = np.nan
         self.vol_ratio[slot] = np.nan
         self._sec_turn[slot] = np.nan
@@ -683,6 +705,7 @@ class TideDay:
             v_bar = np.where(v_ok_sl, raw_v_sl, 0.0).astype(np.float64)
             a_bar = np.where(a_ok_sl, raw_a_sl, np.where(v_ok_sl, raw_v_sl * raw_p_sl, 0.0)).astype(np.float64)
             cum_v = np.cumsum(v_bar, axis=0)
+            cum_v_bars = np.cumsum(v_ok_sl.astype(np.float64), axis=0)
             cum_a = np.cumsum(a_bar, axis=0)
 
             cum_p = np.cumsum(np.where(p_ok_sl, raw_p_sl, 0.0).astype(np.float64), axis=0)
@@ -982,6 +1005,10 @@ class TideDay:
             )
             self.sustain[t] = np.where(pos_now, np.minimum(prev_sust + 1, 300), 0).astype(np.int16)
             self.structure.update(self, t, SPLIT if t >= SPLIT else 0, seen, MINUTES[t] * 60 + 59)
+            self._update_anomaly_signals(
+                t, p, d_open, day_chg, cum_rel, vb_stock, is_ol, is_gap_run,
+                day_now, eligible, cum_v, cum_v_bars, v_asof, a_asof,
+            )
 
         def _robust_peak(mat: np.ndarray, floor: float) -> float:
             fin = np.abs(mat[np.isfinite(mat)])
@@ -1003,6 +1030,149 @@ class TideDay:
         self.version += 1
         return True
 
+    def _update_anomaly_signals(
+        self, t, p, d_open, day_chg, cum_rel, vb_stock, is_ol, is_gap_run,
+        day_now, eligible, cum_v, cum_v_bars, v_asof, a_asof,
+    ) -> None:
+        """在数据层因果定位四维异动特征：时间(光脚先手)+力度(超额锁仓)+量能(放量/前缩今放)+情绪(领航共振)。"""
+        n_stk = len(self.codes)
+        n_sec = len(self.groups)
+        valid_stk = np.isfinite(p) & (p > 0.0) & np.isfinite(day_chg)
+
+        # 1. 量能维：严格因果计算个股量比 stock_vol_ratio
+        with np.errstate(divide='ignore', invalid='ignore'):
+            bars_t = cum_v_bars[t]
+            avg_v_today = np.where(bars_t > 0.0, cum_v[t] / np.maximum(bars_t, 1.0), np.nan)
+            w0 = max(0, t - 6)
+            if w0 > 0:
+                rec_bars = bars_t - cum_v_bars[w0]
+                rec_v = np.where(rec_bars > 0.0, (cum_v[t] - cum_v[w0]) / np.maximum(rec_bars, 1.0), np.nan)
+            else:
+                rec_v = avg_v_today
+            prev_base = np.where(np.isfinite(self.prev_avg_bar_vol) & (self.prev_avg_bar_vol > 0.0), self.prev_avg_bar_vol, np.nan)
+            if w0 >= 3:
+                prior_bars = cum_v_bars[w0]
+                prior_avg = np.where(prior_bars >= 2.0, cum_v[w0] / np.maximum(prior_bars, 1.0), np.nan)
+                base_v = np.where(np.isfinite(prev_base), prev_base, prior_avg)
+            else:
+                base_v = prev_base
+            svr_prev = np.where(
+                np.isfinite(base_v) & (base_v > 0.0) & np.isfinite(avg_v_today),
+                np.maximum(avg_v_today, np.nan_to_num(rec_v, nan=0.0)) / np.maximum(base_v, 1e-9),
+                np.nan,
+            )
+            # 无昨日基准且早盘刚起步时，兜底用同槽相对量/额横截面中位数比
+            turn_est = np.where(
+                np.isfinite(v_asof) & (v_asof > 0.0),
+                v_asof,
+                np.where(np.isfinite(a_asof) & (a_asof > 0.0) & np.isfinite(p), a_asof / np.maximum(p, 1e-6), np.nan),
+            )
+            pos_turn = turn_est[np.isfinite(turn_est) & (turn_est > 0.0)]
+            med_turn = float(np.median(pos_turn)) if len(pos_turn) >= 8 else float('nan')
+            svr_cross = np.where(
+                np.isfinite(turn_est) & np.isfinite(med_turn) & (med_turn > 0.0),
+                turn_est / med_turn,
+                np.nan,
+            )
+            svr = np.where(np.isfinite(svr_prev), svr_prev, svr_cross)
+            svr = np.where(np.isfinite(svr), np.clip(svr, 0.1, 15.0), np.nan)
+        self.stock_vol_ratio[t] = svr.astype(np.float32)
+
+        # 2. 时间维（max 30）：光脚守低(Open≈Low) + 高开不回踩 + 板块内先发启动
+        sf = self.structure.stock_first[t]
+        broken_t = self.structure._broken[t]
+        tier_t = self.structure.stock_tier[t]
+        is_early = valid_stk & (sf >= 0) & (~broken_t) & ((sf <= 18) | (tier_t == 1))
+        time_pts = (
+            np.where(is_ol, 18.0, 0.0)
+            + np.where(is_gap_run, 6.0, 0.0)
+            + np.where(is_early, 6.0, 0.0)
+        )
+
+        # 3. 力度维（max 30）：相对市场超额 + 实体推升 + 站稳VWAP + 强势锁仓零回撤
+        cum_alpha_safe = np.maximum(0.0, np.nan_to_num(cum_rel, nan=0.0))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            intraday_body = np.where(np.isfinite(d_open) & (d_open > 0.0), (p / d_open - 1.0) * 100.0, 0.0)
+        vb_safe = np.nan_to_num(vb_stock, nan=0.0)
+        dd_t = np.nan_to_num(self.structure.stock_drawdown[t], nan=5.0)
+        is_lock = valid_stk & (day_chg >= 6.5) & (dd_t <= 0.9) & (vb_safe > 0.0)
+        lock_pts = np.where(is_lock, 6.0, np.where(valid_stk & (day_chg >= 2.0) & (dd_t <= 0.6) & (vb_safe >= 0.0), 3.5, 0.0))
+        force_pts = (
+            np.clip(cum_alpha_safe / 4.5, 0.0, 1.0) * 10.0
+            + np.clip(np.maximum(0.0, intraday_body) / 4.0, 0.0, 1.0) * 8.0
+            + np.clip((vb_safe + 0.1) / 1.5, 0.0, 1.0) * 6.0
+            + lock_pts
+        )
+
+        # 4. 量能维得分（max 22）：放量异动 + 前尾盘缩量次日放量突破
+        svr_safe = np.nan_to_num(svr, nan=1.0)
+        is_vol_surge = valid_stk & np.isfinite(svr) & (svr >= 1.5)
+        is_tail_shrink_break = (
+            valid_stk
+            & np.isfinite(self.prev_tail_vr) & (self.prev_tail_vr <= 0.85)
+            & np.isfinite(svr) & (svr >= 1.3) & (day_chg > 0.3)
+        )
+        vol_pts = (
+            np.where(np.isfinite(svr), np.clip((svr_safe - 1.0) / 2.2, 0.0, 1.0) * 14.0, 0.0)
+            + np.where(is_tail_shrink_break, 8.0, 0.0)
+        )
+
+        # 5. 情绪维（max 18）+ 跨日多日水尺/破前高共振（max 8，与全系统融合/热点池口径贯通）
+        stk_sec_cnt = np.bincount(self.stock_ids, minlength=n_stk)
+        sec_dp_safe = np.nan_to_num(day_now, nan=0.0)
+        sec_olr_safe = np.nan_to_num(self.open_low_ratio[t], nan=0.0)
+        stk_sec_dp = np.bincount(self.stock_ids, weights=sec_dp_safe[self.sector_ids], minlength=n_stk) / np.maximum(stk_sec_cnt, 1)
+        stk_sec_olr = np.bincount(self.stock_ids, weights=sec_olr_safe[self.sector_ids], minlength=n_stk) / np.maximum(stk_sec_cnt, 1)
+        rel_sec = np.where(valid_stk, day_chg - stk_sec_dp, 0.0)
+        mkt_up = float(self.market_up_ratio[t]) if np.isfinite(self.market_up_ratio[t]) else 50.0
+        is_sent_lead = valid_stk & (
+            ((mkt_up < 55.0) & is_ol & (day_chg >= 1.0) & (vb_safe > 0.0))
+            | ((rel_sec >= 2.0) & (is_ol | is_lock) & (stk_sec_olr >= 8.0))
+        )
+        sent_pts = (
+            np.clip(np.maximum(0.0, rel_sec) / 4.0, 0.0, 1.0) * 8.0
+            + np.clip(stk_sec_olr / 25.0, 0.0, 1.0) * 5.0
+            + np.where(is_sent_lead, 5.0, 0.0)
+        )
+        mv_anchor = np.maximum(np.nan_to_num(self.vwap_3d, nan=0.0), np.nan_to_num(self.vwap_5d, nan=0.0))
+        above_mv = valid_stk & (mv_anchor > 0.0) & (p >= mv_anchor)
+        break_ph = valid_stk & np.isfinite(self.prev_high) & (self.prev_high > 0.0) & (p >= self.prev_high)
+        struct_cross_pts = np.where(above_mv, 4.0, 0.0) + np.where(break_ph, 4.0, 0.0)
+
+        raw_anom = time_pts + force_pts + vol_pts + sent_pts + struct_cross_pts
+        weak_break = broken_t | (tier_t == 5) | (np.isfinite(d_open) & (d_open > 0.0) & (p < d_open * 0.992) & (vb_safe < -0.5))
+        raw_anom = np.where(weak_break, raw_anom * 0.25, raw_anom)
+        self.stock_anomaly[t] = np.where(valid_stk, np.clip(raw_anom, 0.0, 100.0), np.nan).astype(np.float32)
+
+        flags = (
+            is_ol.astype(np.uint8)
+            | (is_vol_surge.astype(np.uint8) << 1)
+            | (is_tail_shrink_break.astype(np.uint8) << 2)
+            | (is_early.astype(np.uint8) << 3)
+            | (is_lock.astype(np.uint8) << 4)
+            | (is_sent_lead.astype(np.uint8) << 5)
+            | ((above_mv | break_ph).astype(np.uint8) << 6)
+        )
+        self.stock_anomaly_flags[t] = np.where(valid_stk, flags, 0).astype(np.uint8)
+
+        # 6. 板块四维异动聚集分 sector_anomaly (光脚共振 + 板块放量 + 前尾盘缩量 + 站稳水尺 + 龙头异动强度)
+        anom_vals = np.where(valid_stk, self.stock_anomaly[t], np.float32(-np.inf))
+        max_anom = self.sector_max(anom_vals[self.stock_ids], default=-np.inf)
+        max_anom = np.where(np.isfinite(max_anom), max_anom, 0.0)
+        vr_s = np.nan_to_num(self.vol_ratio[t], nan=1.0)
+        abv_s = np.nan_to_num(self.above_vwap_ratio[t], nan=50.0)
+        pt_s = np.nan_to_num(self.prev_tail_shrink_ratio, nan=0.0)
+        acc_s = np.nan_to_num(self.accel[t], nan=0.0)
+        sec_anom = (
+            0.38 * max_anom
+            + 20.0 * np.clip(sec_olr_safe / 28.0, 0.0, 1.0)
+            + 16.0 * np.clip((vr_s - 0.9) / 1.8, 0.0, 1.0)
+            + 10.0 * np.clip(pt_s / 55.0, 0.0, 1.0)
+            + 8.0 * np.clip((abv_s - 45.0) / 45.0, 0.0, 1.0)
+            + 8.0 * np.clip(acc_s / 1.2, 0.0, 1.0)
+        )
+        self.sector_anomaly[t] = np.where(eligible, np.clip(sec_anom, 0.0, 100.0), np.nan).astype(np.float32)
+
     def snapshot(self, include_heavy: bool = True):
         # 轻量矩阵每次安全拷贝；只读大矩阵按 version 复用只读副本。
         if include_heavy and (self._cached_heavy_mats is None or self._cached_snap_version != self.version):
@@ -1013,6 +1183,9 @@ class TideDay:
                 'day_pct_stock': self.day_pct_stock.copy(),
                 'vwap_bias_stock': self.vwap_bias_stock.copy(),
                 'open_low_stock': self.open_low_stock.copy(),
+                'stock_vol_ratio': self.stock_vol_ratio.copy(),
+                'stock_anomaly': self.stock_anomaly.copy(),
+                'stock_anomaly_flags': self.stock_anomaly_flags.copy(),
                 'prices': self.prices.copy(),
                 'volumes': self.volumes.copy(),
                 'amounts': self.amounts.copy(),
@@ -1062,6 +1235,7 @@ class TideDay:
             above_vwap_ratio=self.above_vwap_ratio.copy(),
             above_multi_vwap=self.above_multi_vwap.copy(),
             open_low_ratio=self.open_low_ratio.copy(),
+            sector_anomaly=self.sector_anomaly.copy(),
             lift=self.lift.copy(),
             vol_ratio=self.vol_ratio.copy(),
             breadth=self.breadth.copy(),
@@ -1074,6 +1248,9 @@ class TideDay:
             day_pct_stock=heavy.get('day_pct_stock'),
             vwap_bias_stock=heavy.get('vwap_bias_stock'),
             open_low_stock=heavy.get('open_low_stock'),
+            stock_vol_ratio=heavy.get('stock_vol_ratio'),
+            stock_anomaly=heavy.get('stock_anomaly'),
+            stock_anomaly_flags=heavy.get('stock_anomaly_flags'),
             prices=heavy.get('prices'),
             volumes=heavy.get('volumes'),
             amounts=heavy.get('amounts'),

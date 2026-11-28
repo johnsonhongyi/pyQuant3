@@ -286,6 +286,25 @@ def _stock_state(d, slot, index):
     return STOCK_PHASES[phase]
 
 
+def _anomaly_flag_labels(flags: int) -> List[str]:
+    labels: List[str] = []
+    if flags & 1:
+        labels.append('光脚守低')
+    if flags & 2:
+        labels.append('放量异动')
+    if flags & 4:
+        labels.append('前缩今放')
+    if flags & 8:
+        labels.append('早盘先手')
+    if flags & 16:
+        labels.append('强锁领涨')
+    if flags & 32:
+        labels.append('情绪领航')
+    if flags & 64:
+        labels.append('破前高/多日尺')
+    return labels
+
+
 def _stock_tip(d, slot, index):
     code = d['codes'][index]
     active_signal = signal_at(d, slot, code)
@@ -298,6 +317,14 @@ def _stock_tip(d, slot, index):
     parts = [f"{d['names'][index]} · {STOCK_TIERS[tier]} · {STOCK_PHASES[phase]}",
              f"结构 {_score_text(d, 'stock_structure', slot, index)} · 时序 {_score_text(d, 'stock_timing', slot, index)}",
              f"综合分 / 首见 {_structure_text(d, 'stock', slot, index)}"]
+    anom = _metric_value(d, 'stock_anomaly', slot, index)
+    a_flags = int(_metric_value(d, 'stock_anomaly_flags', slot, index, 0))
+    svr = _metric_value(d, 'stock_vol_ratio', slot, index)
+    if np.isfinite(anom) or a_flags:
+        tag_txt = '·'.join(_anomaly_flag_labels(a_flags)) or '常规'
+        svr_txt = f' · 量比 {svr:.2f}' if np.isfinite(svr) else ''
+        anom_txt = f'{anom:.0f}' if np.isfinite(anom) else '—'
+        parts.append(f'四维异动 {anom_txt} ({tag_txt}){svr_txt}')
     amount = _metric_value(d, 'amounts', slot, index)
     if np.isfinite(amount) and amount > 0:
         parts.append(f'采样额 {amount / 1e4:.0f} 万')
@@ -367,34 +394,59 @@ def _lead_at(d, slot, index):
 
 
 def _structural_lead_order(d, slot, group, sid=None):
-    """板块内结构强度龙头排序：优先结构分与综合评分，剔除失效(tier==5)及保护/否决标的。"""
+    """板块内四维异动+结构强度龙头排序：融合时间(光脚先手)/力度(超额锁仓)/量能(放量)/情绪(共振)与系统台账信号。"""
     struct = d.get('stock_structure')
     scores = d.get('stock_score')
-    if struct is None and scores is None:
+    anom_mat = d.get('stock_anomaly')
+    if struct is None and scores is None and anom_mat is None:
         return np.array([], dtype=int)
     s_val = np.nan_to_num(struct[slot, group], nan=-1e6) if struct is not None else np.zeros(len(group), dtype=np.float32)
     c_val = np.nan_to_num(scores[slot, group], nan=-1e6) if scores is not None else np.zeros(len(group), dtype=np.float32)
-    values = 0.65 * s_val + 0.35 * c_val
-    tiers = d.get('stock_tier')
-    base_arr = struct[slot, group] if struct is not None else scores[slot, group]
+    if anom_mat is not None:
+        a_val = np.nan_to_num(anom_mat[slot, group], nan=0.0)
+        values = 0.50 * a_val + 0.30 * s_val + 0.20 * c_val
+    else:
+        values = 0.65 * s_val + 0.35 * c_val
+    base_arr = anom_mat[slot, group] if anom_mat is not None else (struct[slot, group] if struct is not None else scores[slot, group])
     valid = np.isfinite(base_arr)
+    if not valid.any() and (struct is not None or scores is not None):
+        alt_arr = struct[slot, group] if struct is not None else scores[slot, group]
+        valid = np.isfinite(alt_arr)
+    tiers = d.get('stock_tier')
     if tiers is not None:
         t_arr = tiers[slot, group]
         valid &= (t_arr != 5)
-        values = values + np.where(np.isin(t_arr, (1, 2, 3)), 4.0, 0.0)
+        values = values + np.where(np.isin(t_arr, (1, 2, 3)), 3.0, 0.0)
+    ol_mat = d.get('open_low_stock')
+    if ol_mat is not None:
+        ol_arr = ol_mat[slot, group].astype(np.int32)
+        values = values + np.where((ol_arr & 1) > 0, 6.0, 0.0)
+    svr_mat = d.get('stock_vol_ratio')
+    if svr_mat is not None:
+        svr_arr = np.nan_to_num(svr_mat[slot, group], nan=1.0)
+        values = values + np.where(svr_arr >= 1.6, 4.0, 0.0)
     leaders = d.get('sector_lead')
     if leaders is not None and sid is not None:
-        values = values + 6.0 * (group == leaders[slot, sid])
+        values = values + 5.0 * (group == leaders[slot, sid])
     signals = d.get('signals')
     if signals and valid.any():
         codes = d['codes']
         for i in np.flatnonzero(valid):
             code = codes[group[i]]
             evidence = signal_at(d, slot, code) if code in signals else None
-            if evidence and evidence[2] in ('P0_PROTECT', 'VETO'):
+            if not evidence:
+                continue
+            tier_lbl = evidence[2]
+            if tier_lbl in ('P0_PROTECT', 'VETO'):
                 values[i] -= 100.0
-            elif evidence and evidence[2] in ('P1_ACTION', 'FUSION'):
-                values[i] += 5.0 if evidence[2] == 'P1_ACTION' else 3.0
+            elif tier_lbl == 'P1_ACTION':
+                values[i] += 12.0
+            elif tier_lbl == 'FUSION':
+                values[i] += 10.0
+            elif tier_lbl == 'SHADOW':
+                values[i] += 8.0
+            elif tier_lbl == 'P2_WATCH':
+                values[i] += 5.0
     return group[valid][np.argsort(-values[valid], kind='stable')]
 
 
@@ -475,23 +527,34 @@ def compute_v3_catch_items(
     if score is None:
         return seats
     values = discovery_rank(d, 'sector', slot, slice(None))
+    sec_anom = d.get('sector_anomaly')
+    if sec_anom is not None:
+        sec_a_vals = np.nan_to_num(sec_anom[slot], nan=0.0)
+        catch_sec = np.where(np.isfinite(values), 0.60 * values + 0.40 * sec_a_vals, values)
+    else:
+        catch_sec = values
     candidates = np.flatnonzero(allowed & np.isfinite(values) & (values >= 12))
     used_sectors = {item['sid'] for item in pins}
     used_codes = {item['lead_code'] for item in pins}
     automatic = []
-    structure_order = candidates[np.argsort(-values[candidates], kind='stable')]
+    structure_order = candidates[np.argsort(-catch_sec[candidates], kind='stable')]
     tiers = d.get('stock_tier')
     early = (tiers[slot] == 1) if tiers is not None else recent_launches(d, slot)
     active = np.isin(tiers[slot], (1, 2, 3, 6)) if tiers is not None else np.ones(len(d['codes']), dtype=bool)
     stock_ids, sector_ids = d.get('stock_ids'), d.get('sector_ids')
+    stk_anom = d.get('stock_anomaly')
     def sector_order(mask):
         if stock_ids is None or sector_ids is None or not mask.any():
             return np.array([], dtype=int)
         members = mask[stock_ids]
         lead_scores = np.full(len(groups), -np.inf, dtype=np.float32)
-        np.maximum.at(lead_scores, sector_ids[members], discovery_rank(d, 'stock', slot, stock_ids[members]))
+        member_ranks = discovery_rank(d, 'stock', slot, stock_ids[members])
+        if stk_anom is not None:
+            member_anom = np.nan_to_num(stk_anom[slot, stock_ids[members]], nan=0.0)
+            member_ranks = 0.55 * member_ranks + 0.45 * member_anom
+        np.maximum.at(lead_scores, sector_ids[members], member_ranks)
         eligible = candidates[np.isfinite(lead_scores[candidates])]
-        return eligible[np.argsort(-lead_scores[eligible] - 0.50 * values[eligible], kind='stable')]
+        return eligible[np.argsort(-lead_scores[eligible] - 0.50 * catch_sec[eligible], kind='stable')]
 
     def fill(order, limit, mask, badge=None):
         for sid in order:
@@ -516,6 +579,9 @@ def compute_v3_catch_items(
                     item.update(kind='EARLY', badge=badge, color='#fbbf24',
                                 tau=wave_t if wave_t >= 0 else item['tau'])
                 item['lead_open_low'] = bool(int(_metric_value(d, 'open_low_stock', slot, index, 0)) & 1)
+                item['lead_anomaly'] = float(_metric_value(d, 'stock_anomaly', slot, index, 0.0))
+                item['lead_anomaly_flags'] = int(_metric_value(d, 'stock_anomaly_flags', slot, index, 0))
+                item['lead_vol_ratio'] = float(_metric_value(d, 'stock_vol_ratio', slot, index))
                 automatic.append(item)
                 used_codes.add(lead[0])
                 used_sectors.add(sid)
@@ -534,6 +600,7 @@ class TideCatchStrip(QWidget):
 
     sector_clicked = pyqtSignal(int)
     stock_detail_requested = pyqtSignal(str, str)
+    lead_clicked = pyqtSignal(int, str, str)
     pin_toggled = pyqtSignal(dict)
     filter_pinned_toggled = pyqtSignal(bool)
     clear_pins_requested = pyqtSignal()
@@ -721,7 +788,7 @@ class TideCatchStrip(QWidget):
         if kind == 'lead' and 0 <= idx < len(self.items):
             it = self.items[idx]
             if it['lead_code']:
-                self.stock_detail_requested.emit(it['lead_code'], it['lead_name'])
+                self.lead_clicked.emit(int(it['sid']), it['lead_code'], it['lead_name'])
                 event.accept()
                 return
         if kind == 'row' and 0 <= idx < len(self.items):
@@ -875,8 +942,20 @@ class TideCatchStrip(QWidget):
                 danger = op in ('结构转弱', '系统保护', '融合否决')
                 short = {'起势观察': '起势', '强势延续': '延续', '回踩观察': '回踩',
                          '结构转弱': '转弱', '近涨幅边界': '近板', '系统保护': '保护', '融合否决': '否决'}
-                lead_txt = f"{it['lead_name']} {short.get(op, op)}"
-                ltw = min(140.0, float(fm.horizontalAdvance(lead_txt)) + 10.0)
+                a_flags = int(it.get('lead_anomaly_flags', 0) or 0)
+                if it.get('lead_open_low') or (a_flags & 1):
+                    anom_tag = '光脚'
+                elif a_flags & 4:
+                    anom_tag = '缩转放'
+                elif a_flags & 2:
+                    anom_tag = '放量'
+                elif a_flags & 32:
+                    anom_tag = '领航'
+                else:
+                    anom_tag = short.get(op, op)
+                prefix = '⚡' if (it.get('lead_open_low') or a_flags & (1 | 2 | 4)) else ''
+                lead_txt = f"{prefix}{it['lead_name']} {anom_tag}"
+                ltw = min(145.0, float(fm.horizontalAdvance(lead_txt)) + 10.0)
                 lead_rect = QRectF(lead_right - ltw, rect.top() + 3.0, ltw, rect.height() - 6.0)
                 is_lhov = i == self._hover_lead
                 l_bd = '#ef4444' if danger else '#38bdf8'
@@ -2377,7 +2456,12 @@ class TideStockModel(QAbstractTableModel):
             tier = int(_metric_value(d, 'stock_tier', t, k, 0))
             if event and (not tier or event[2] in ('P0_PROTECT', 'VETO')):
                 return _tide_signal_label(event)
-            return STOCK_TIERS[tier]
+            base_lbl = STOCK_TIERS[tier]
+            a_flags = int(_metric_value(d, 'stock_anomaly_flags', t, k, 0))
+            tags = _anomaly_flag_labels(a_flags)
+            if tags and tier != 5:
+                return f"{base_lbl}·{tags[0]}"
+            return base_lbl
         return None
 
 
@@ -2458,6 +2542,7 @@ class MarketTideDialog(QDialog):
         self._last_sector_sig = None
         self._last_stock_sig = None
         self._selected_stock_code: str = ''
+        self._pending_scroll_to_selected: bool = False
         self._preview_stock_code: str = ''
         self._overlay_stock_codes: List[str] = []
         self._stock_press_preview: Optional[Tuple[str, str]] = None
@@ -2623,6 +2708,7 @@ class MarketTideDialog(QDialog):
         self.top_view.clicked.connect(self._on_sector_row_clicked)
         self.top_view.selectionModel().currentRowChanged.connect(self._on_sector_current_changed)
         self.stocks_view.viewport().installEventFilter(self)
+        self.stocks_view.installEventFilter(self)
         self.stocks_view.clicked.connect(self._on_stock_clicked)
         self.stocks_view.doubleClicked.connect(self._on_stock_double_clicked)
         self.stocks_view.customContextMenuRequested.connect(self._show_stock_context_menu)
@@ -2635,6 +2721,7 @@ class MarketTideDialog(QDialog):
         self.plot.reset_catch_pos_requested.connect(self._on_reset_catch_pos)
         self.catch_strip.sector_clicked.connect(self._select_sector_by_id)
         self.catch_strip.stock_detail_requested.connect(self._emit_detail_stock)
+        self.catch_strip.lead_clicked.connect(self._on_catch_lead_clicked)
         self.catch_strip.pin_toggled.connect(self._toggle_pin_from_item)
         self.catch_strip.filter_pinned_toggled.connect(self._on_filter_pinned_toggled)
         self.catch_strip.clear_pins_requested.connect(self._on_clear_pins)
@@ -2744,6 +2831,8 @@ class MarketTideDialog(QDialog):
         else:
             self._stock_sort_col = col
             self._stock_sort_desc = col >= 2
+        # 重新排序后取消右侧代码选中锁定并回到顶部，不再跟踪定位旧代码
+        self._clear_stock_selection_lock(clear_preview=False)
         self._redraw_from_top(self.stocks_view)
 
     def _redraw_from_top(self, table):
@@ -2755,8 +2844,10 @@ class MarketTideDialog(QDialog):
         header.setSortIndicator(col, Qt.SortOrder.DescendingOrder if desc else Qt.SortOrder.AscendingOrder)
         header.setSortIndicatorShown(True)
         self._apply_column_policy()
+        keep_scroll = bool(table is self.stocks_view and self._pending_scroll_to_selected)
         self._draw(force_tables=True)
-        table.scrollToTop()
+        if not keep_scroll:
+            table.scrollToTop()
 
     def _on_sector_row_clicked(self, index: QModelIndex):
         if not index.isValid() or not (0 <= index.row() < len(self.top.rows)):
@@ -2797,8 +2888,62 @@ class MarketTideDialog(QDialog):
             log.debug('打开个股详情失败，回退联动: %s', exc)
             self._emit_link_stock(code, name)
 
+    def _clear_stock_selection_lock(self, *, clear_preview: bool = True):
+        self._selected_stock_code = ''
+        self._pending_scroll_to_selected = False
+        if clear_preview:
+            self._preview_stock_code = ''
+            self._sync_plot_overlays(self.frame)
+        self._syncing_table_sel = True
+        try:
+            self.stocks_view.clearSelection()
+            self.stocks_view.selectionModel().setCurrentIndex(QModelIndex(), QItemSelectionModel.SelectionFlag.NoUpdate)
+        finally:
+            self._syncing_table_sel = False
+
+    def _select_stock_in_view(self, code: str, *, scroll: bool = False) -> bool:
+        if self.frame is None or not code or not len(self.stocks.ids):
+            return False
+        codes_arr = self.frame.get('codes') or ()
+        for r_i, sk in enumerate(self.stocks.ids.tolist()):
+            if str(codes_arr[int(sk)]) == code:
+                idx_st = self.stocks.index(r_i, 0)
+                self._syncing_table_sel = True
+                try:
+                    self.stocks_view.selectionModel().setCurrentIndex(
+                        idx_st,
+                        QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+                finally:
+                    self._syncing_table_sel = False
+                if scroll:
+                    self.stocks_view.scrollTo(idx_st, QTableView.ScrollHint.PositionAtCenter)
+                return True
+        return False
+
+    def _on_catch_lead_clicked(self, sid: int, code: str, name: str):
+        code_str = str(code or '')
+        if not code_str:
+            return
+        self._selected_stock_code = code_str
+        self._preview_stock_code = code_str
+        self._pending_scroll_to_selected = True
+        codes_arr = (self.frame or {}).get('codes') or ()
+        in_current = any(str(codes_arr[int(k)]) == code_str for k in self.stocks.ids.tolist()) if len(self.stocks.ids) else False
+        if not in_current and sid >= 0:
+            self._select_sector_by_id(sid)
+        else:
+            if self._select_stock_in_view(code_str, scroll=True):
+                self._pending_scroll_to_selected = False
+            self._sync_plot_overlays(self.frame)
+        self._emit_detail_stock(code_str, name)
+
     def eventFilter(self, watched, event):
         view = getattr(self, 'stocks_view', None)
+        if view is not None and watched is view and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self._clear_stock_selection_lock()
+            event.accept()
+            return True
         if view is not None and watched is view.viewport() and event.type() in (
             QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
         ) and event.button() == Qt.MouseButton.LeftButton:
@@ -2807,6 +2952,8 @@ class MarketTideDialog(QDialog):
             if event.type() == QEvent.Type.MouseButtonPress:
                 self._stock_double_click_code = ''
                 self._stock_press_preview = (code, self._preview_stock_code)
+                if not code:
+                    self._clear_stock_selection_lock()
             else:
                 # Qt 已派发双击的第一下单击，恢复这次手势之前的预览。
                 if code and self._stock_press_preview and self._stock_press_preview[0] == code:
@@ -2909,6 +3056,8 @@ class MarketTideDialog(QDialog):
         menu.setObjectName('marketTideStockMenu')
         menu.setToolTipsVisible(True)
         overlay_action = menu.addAction(('移除' if code in self._overlay_stock_codes else '叠加') + f' {code} 的 3D 走势')
+        if self._selected_stock_code:
+            menu.addAction('🔓 取消右侧选中锁定', lambda _checked=False: self._clear_stock_selection_lock())
         if self._overlay_stock_codes:
             menu.addAction(f'清除全部 3D 个股叠加 ({len(self._overlay_stock_codes)})', self._on_clear_stock_overlay)
         menu.addSeparator()
@@ -3283,6 +3432,12 @@ class MarketTideDialog(QDialog):
             self.snap_timer.start(300)
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            # 取消 QDialog 默认 ESC 关闭窗口，避免操盘时误触关闭；若右侧有锁定则顺便解除
+            if getattr(self, '_selected_stock_code', ''):
+                self._clear_stock_selection_lock()
+            event.accept()
+            return
         if self._magnetic_dock.handle_key_press(event):
             return
         super().keyPressEvent(event)
@@ -3291,19 +3446,47 @@ class MarketTideDialog(QDialog):
         if hasattr(self, 'status'):
             self.status.setText(str(message))
 
+    @staticmethod
+    def _docked_refresh_interval_ms() -> int:
+        try:
+            from JohnsonUtil import commonTips as cct
+            sec = float(getattr(cct, 'duration_sleep_time', getattr(getattr(cct, 'CFG', None), 'duration_sleep_time', 45)))
+        except Exception:
+            sec = 45.0
+        return max(10000, int(round(max(10.0, sec) * 1000.0)))
+
     def showEvent(self, event):
         self._closing = False
         super().showEvent(event)
         self._restore_ui_layout()
         self._apply_column_policy()
-        if self.isVisible() and not self.is_hidden_state:
+        if self.frame is None and not self.status.text():
+            self.status.setText('正在读取全局潮汐行情…')
+        docked = bool(getattr(self, 'is_hidden_state', False))
+        if self.isVisible() and not docked:
+            self.timer.setInterval(3000)
             self.timer.start()
             if self.anchor_edge and not self.hover_timer.isActive():
                 self.hover_timer.start()
+            if self.frame is not None:
+                self._draw(force_tables=True)
+                self._status()
             self.refresh()
+        elif docked:
+            # 启动即磁吸停靠时也在后台跟随系统 cct.duration_sleep_time 低频加载/保鲜，更新磁吸把手
+            self.timer.setInterval(self._docked_refresh_interval_ms())
+            self.timer.start()
+            if self.frame is None:
+                self.refresh()
 
     def hideEvent(self, event):
-        self.timer.stop()
+        docked = bool(getattr(self, 'is_hidden_state', False)) and not self._closing
+        if docked:
+            self.timer.setInterval(self._docked_refresh_interval_ms())
+            if not self.timer.isActive():
+                self.timer.start()
+        else:
+            self.timer.stop()
         self.snap_timer.stop()
         self.hover_timer.stop()
         self.play.setChecked(False)
@@ -3332,7 +3515,8 @@ class MarketTideDialog(QDialog):
         self.plot.show_frame(None, 0, -1)
         self.top.set_frame(None, 0, [])
         self.stocks.set_frame(None, 0, np.array([], dtype=int))
-        if not self.busy:
+        if self.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose) and not self.busy:
+            # 正常关闭仅清空 UI 视图引用，保留 TideSource 模型与缓存以便二次打开 0.03s 秒开
             self.source.release_memory()
         self._magnetic_dock.on_window_closed()
         super().closeEvent(event)
@@ -3411,7 +3595,12 @@ class MarketTideDialog(QDialog):
         return None
 
     def refresh(self):
-        if self._closing or self.busy or not self.isVisible():
+        docked = bool(getattr(self, 'is_hidden_state', False))
+        if docked and not self._closing:
+            target_ms = self._docked_refresh_interval_ms()
+            if self.timer.interval() != target_ms:
+                self.timer.setInterval(target_ms)
+        if self._closing or self.busy or (not self.isVisible() and not docked):
             return
         self.busy = True
         self.active_request = self.epoch
@@ -3429,9 +3618,11 @@ class MarketTideDialog(QDialog):
         self.busy = False
         self._job = None
         if self._closing:
-            self.source.release_memory()
+            if self.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose):
+                self.source.release_memory()
             return
-        if not self.isVisible():
+        docked = bool(getattr(self, 'is_hidden_state', False))
+        if not self.isVisible() and not docked:
             return
         requested, dates, frame, error = payload
         if self.active_request != self.epoch:
@@ -3458,8 +3649,15 @@ class MarketTideDialog(QDialog):
             if self.follow.isChecked():
                 self.slider.setValue(self.slider.maximum())
             self.slider.blockSignals(False)
-            self._draw()
-        self._status()
+            if self.isVisible() and not docked:
+                self._draw()
+            else:
+                # 磁吸隐藏态跳过重绘，只刷新标题与把手的全市场涨跌摘要
+                self._update_market_window_title(frame, self.slider.value())
+        if self.isVisible() and not docked:
+            self._status()
+        elif frame is not None:
+            self._update_market_window_title(frame, self.slider.value())
 
     def _status(self):
         if self.frame is None:
@@ -3483,7 +3681,29 @@ class MarketTideDialog(QDialog):
             f"有效 {mv} 股"
         )
         self.status.setToolTip(f"名册 {d['roster']} · 拖拽旋转 · 滚轮缩放 · Shift+上下移图 · F整理/Q显隐")
-        self.setWindowTitle(f"全局资金潮汐 · VWAP水平尺 3D 地形与板块轮动雷达 | {mode} (共 {mv} 只)")
+        self._update_market_window_title(d, self.slider.value(), mode=mode, mv=mv)
+
+    def _update_market_window_title(self, d: dict, slot: int, *, mode: Optional[str] = None, mv: Optional[int] = None):
+        if mv is None:
+            mv = int(d['market_valid'][slot]) if d.get('market_valid') is not None and 0 <= slot < len(d['market_valid']) else 0
+        summary_parts: List[str] = []
+        dp_mat = d.get('day_pct_stock')
+        if dp_mat is not None and 0 <= slot < dp_mat.shape[0]:
+            dp_row = dp_mat[slot]
+            fin = dp_row[np.isfinite(dp_row)]
+            if len(fin):
+                up_pct = float((fin > 0.0).mean() * 100.0)
+                avg_dp = float(fin.mean())
+                summary_parts.append(f"涨{up_pct:.0f}% 均{avg_dp:+.2f}%")
+        if not summary_parts:
+            up_r = d.get('market_up_ratio')
+            if up_r is not None and 0 <= slot < len(up_r) and np.isfinite(up_r[slot]):
+                summary_parts.append(f"涨{float(up_r[slot]):.0f}%")
+        if not summary_parts:
+            summary_parts.append(mode or '行情')
+        self.setWindowTitle(
+            f"全局资金潮汐 · VWAP水平尺 3D 地形与板块轮动雷达 | {' '.join(summary_parts)} (共 {mv} 只)"
+        )
 
     def _follow(self, checked):
         if checked:
@@ -3592,6 +3812,7 @@ class MarketTideDialog(QDialog):
         render_style = self.style_box.currentData() or 'surface'
 
         self.clock.setText(minute_label(t))
+        self._update_market_window_title(d, t)
         self.plot.show_frame(d, t, k, mode, metric_mode, render_style)
         self._sync_plot_overlays(d)
 
@@ -3730,12 +3951,25 @@ class MarketTideDialog(QDialog):
                     if str(codes_arr[int(sk)]) == self._selected_stock_code:
                         matched_stk = int(sk)
                         idx_st = self.stocks.index(r_i, 0)
-                        self.stocks_view.selectionModel().setCurrentIndex(
-                            idx_st,
-                            QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
-                        )
+                        if self._pending_scroll_to_selected:
+                            self.stocks_view.selectionModel().setCurrentIndex(
+                                idx_st,
+                                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                            )
+                            self.stocks_view.scrollTo(idx_st, QTableView.ScrollHint.PositionAtCenter)
+                            self._pending_scroll_to_selected = False
+                        else:
+                            self.stocks_view.selectionModel().select(
+                                idx_st,
+                                QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                            )
+                            self.stocks_view.selectionModel().setCurrentIndex(
+                                idx_st,
+                                QItemSelectionModel.SelectionFlag.NoUpdate,
+                            )
                         break
             if matched_stk < 0 and self._selected_stock_code:
                 self._selected_stock_code = ''
+                self._pending_scroll_to_selected = False
         finally:
             self._syncing_table_sel = False
