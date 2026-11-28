@@ -27,7 +27,7 @@ def _get_qapp():
     return app
 
 
-def _build_full_scale_snapshot(n_stocks=5500, n_sectors=388):
+def _build_full_scale_snapshot(n_stocks=5500, n_sectors=388, n_slots=None):
     rng = np.random.default_rng(20261127)
     members = {}
     for i in range(n_stocks):
@@ -39,7 +39,7 @@ def _build_full_scale_snapshot(n_stocks=5500, n_sectors=388):
 
     t0 = time.perf_counter()
     td = TideDay("2026-11-26", members, "2026-11-25", industry_map=ind_map)
-    n_t = len(MINUTES)
+    n_t = len(MINUTES) if n_slots is None else min(int(n_slots), len(MINUTES))
     base_px = rng.uniform(8.0, 60.0, size=(1, n_stocks)).astype(np.float32)
     drift = rng.normal(0.0002, 0.004, size=(n_t, n_stocks)).astype(np.float32)
     px_mat = np.cumprod(1.0 + drift, axis=0) * base_px
@@ -312,29 +312,32 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance(tmp_path):
     proc = psutil.Process()
     rss_before = proc.memory_info().rss
 
-    td, snap, build_ms = _build_full_scale_snapshot(n_stocks=5500, n_sectors=388)
-    n_sec = len(snap["sectors"])
-    assert len(snap["codes"]) == 5500
-    assert n_sec >= 380
+    td, _, build_ms = _build_full_scale_snapshot(n_stocks=5500, n_sectors=388, n_slots=220)
 
-    # 1. 后台单分钟全市场 5500 股增量更新 + 重算 + snapshot
+    # 1. 后台单分钟全市场 5500 股真新帧增量更新 + 重算 + snapshot（220..239 全量新槽接纳）
     inc_times = []
     idx_stocks = np.arange(5500, dtype=np.int64)
     base_px = np.full(5500, 15.0, dtype=np.float64)
+    vol_vec = np.full(5500, 12000.0, dtype=np.float64)
     for k in range(20):
-        slot = 220 + (k % 20)
+        slot = 220 + k
         sec = int(MINUTES[slot]) * 60 + 59
-        obs = sec + k - 10
         t0 = time.perf_counter()
-        td.insert(
+        added = td.insert(
             idx_stocks,
             np.full(5500, sec, dtype=np.int64),
             base_px * (1.0 + 0.001 * (k + 1)),
-            observed=np.full(5500, obs, dtype=np.int64),
+            volumes=vol_vec,
         )
-        td.calculate()
-        _ = td.snapshot()
+        changed = td.calculate()
+        snap = td.snapshot(reuse_buffers=True)
         inc_times.append((time.perf_counter() - t0) * 1000.0)
+        assert added == 5500
+        assert changed is True
+
+    n_sec = len(snap["sectors"])
+    assert len(snap["codes"]) == 5500
+    assert n_sec >= 380
 
     iso_src = TideSource(include_industry=False)
     iso_src.refresh = lambda *a, **kw: ((), None)
@@ -415,7 +418,7 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance(tmp_path):
         f"  click_detail(命中):  p50={clk_p50:.2f}ms, p95={clk_p95:.2f}ms, p99={clk_p99:.2f}ms"
     )
 
-    assert inc_p95 <= 1000.0
+    assert inc_p95 <= 80.0
     assert rot_p95 <= 33.0
     assert scr_p95 <= 33.0
     assert clk_p95 <= 100.0

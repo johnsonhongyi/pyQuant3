@@ -8,11 +8,12 @@ import re
 import threading
 import time
 import warnings
+import weakref
 import zlib
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -38,7 +39,7 @@ class _LiveQuoteBatch:
     codes: np.ndarray
     ticktime: Any
     price: np.ndarray
-    trade_date: str = ''
+    trade_date: Union[str, np.ndarray] = ''
     open: Optional[np.ndarray] = None
     low: Optional[np.ndarray] = None
     volume: Optional[np.ndarray] = None
@@ -48,6 +49,49 @@ class _LiveQuoteBatch:
     @property
     def empty(self) -> bool:
         return len(self.codes) == 0
+
+
+class _SnapshotLease:
+    """弱引用租约：只要调用方仍持有快照字典，底层乒乓槽位就不会被原地覆写。"""
+
+
+def _select_live_vol_and_amt(
+    columns_or_frame: Any,
+) -> Tuple[Optional[str], Optional[str]]:
+    """统一挑选实盘原始成交量列与真实成交额列，过滤 calc_indicators 虚拟量比与合成额。"""
+    has_vol = 'vol' in columns_or_frame
+    has_volume = 'volume' in columns_or_frame
+    has_vol_ratio = 'vol_ratio' in columns_or_frame
+    has_amount_yuan = 'amount_yuan' in columns_or_frame
+    has_amount = 'amount' in columns_or_frame
+
+    vol_col = 'vol' if has_vol else ('volume' if has_volume else None)
+    # data_utils.calc_indicators 会将原始量存于 vol、volume 改为量比、amount 改为 vol*close 合成额
+    if has_amount_yuan:
+        amt_col = 'amount_yuan'
+    elif has_amount and not (has_vol_ratio or (has_vol and has_volume)):
+        amt_col = 'amount'
+    else:
+        amt_col = None
+    return vol_col, amt_col
+
+
+def _cache_growth_sig(cache: Dict[str, Any]) -> Tuple[int, int, int]:
+    """轻量计算分钟缓存签名（键数 + 各股 bar 总数 + 末根时间戳和），O(N_stocks) 无拷贝。"""
+    if not cache:
+        return (0, 0, 0)
+    total_bars = 0
+    tail_ts_sum = 0
+    for arr in cache.values():
+        if arr is not None:
+            try:
+                n = len(arr)
+                total_bars += n
+                if n > 0:
+                    tail_ts_sum += int(arr['time'][-1])
+            except (TypeError, KeyError, IndexError):
+                pass
+    return (len(cache), total_bars, tail_ts_sum)
 
 
 _BIDDING_CACHE_LOCK = threading.Lock()
@@ -305,6 +349,7 @@ class TideDay:
         self._live_cum_amt = np.full(n_stk, np.nan, dtype=np.float64)
         self._live_vol_slot = np.full(n_stk, -1, dtype=np.int16)
         self._live_amt_slot = np.full(n_stk, -1, dtype=np.int16)
+        self._live_last_sec = np.full(n_stk, -1, dtype=np.int64)
 
         # 真 O(1) 增量滚动状态（避免每帧分配 13 张 float64 全天矩阵）
         self._cum_v = np.zeros(shape, dtype=np.float32)
@@ -394,7 +439,7 @@ class TideDay:
         self._sec_turn_med_cache: Optional[np.ndarray] = None
         self._sec_turn_med_slot = -1
         self._peak_calc_slot = -1
-        self._pp_bufs: List[Optional[Dict[str, np.ndarray]]] = [None, None]
+        self._pp_bufs: List[Tuple[Optional[Dict[str, np.ndarray]], Optional[weakref.ref]]] = [(None, None), (None, None)]
         self._pp_idx = 0
         self._pp_dirty: List[set] = [set(), set()]
         self._last_calc_slots: Tuple[int, ...] = ()
@@ -646,13 +691,15 @@ class TideDay:
 
             cur_stamps = self.stamps[v_slots, i]
             if gap_fill_only:
-                # 盘中增量补洞：绝不覆盖已有实时报价/成交额，仅填补 stamps < 0 的空洞槽
-                chg_mask = cur_stamps < 0
-                if has_low:
-                    comp_mask = (cur_stamps == v_obs) & (self.completed_cache_stamps[v_slots, i] < 0)
-                    if comp_mask.any():
-                        c_slots = v_slots[comp_mask]
-                        self.completed_cache_stamps[c_slots, i] = v_obs[comp_mask]
+                # 盘中增量补洞：填补空洞槽，并允许未封口实时槽升级至完整 :59 bar（同时绝不覆盖已有实时 raw_amt/raw_vol）
+                chg_mask = (cur_stamps < 0) | (
+                    (cur_stamps >= 0) & (v_obs > cur_stamps) & (self.completed_cache_stamps[v_slots, i] < 0)
+                )
+                comp_mask = (cur_stamps >= 0) & (cur_stamps >= v_obs) & (self.completed_cache_stamps[v_slots, i] < 0)
+                if comp_mask.any():
+                    c_slots = v_slots[comp_mask]
+                    self.completed_cache_stamps[c_slots, i] = v_obs[comp_mask]
+                    if has_low:
                         c_lows = v_lows[comp_mask]
                         need_l = np.isfinite(c_lows) & (c_lows > 0.0) & (~np.isfinite(self.raw_low[c_slots, i]))
                         if need_l.any():
@@ -682,6 +729,7 @@ class TideDay:
                 c_vols = v_vols[chg_mask] if v_vols is not None else None
                 c_amts = v_amts[chg_mask] if v_amts is not None else None
 
+            had_live = self.stamps[c_slots, i] >= 0
             self.raw[c_slots, i] = c_px
             self.stamps[c_slots, i] = c_obs
             if not np.isfinite(self.first_price[i]):
@@ -694,11 +742,15 @@ class TideDay:
             c_v_written = None
             if c_vols is not None:
                 v_ok = np.isfinite(c_vols) & (c_vols >= 0.0)
+                if gap_fill_only:
+                    v_ok &= (~had_live) | (~np.isfinite(self.raw_vol[c_slots, i]))
                 if v_ok.any():
                     self.raw_vol[c_slots[v_ok], i] = c_vols[v_ok]
                 c_v_written = np.where(v_ok, c_vols, np.nan)
             if c_amts is not None:
                 a_ok = np.isfinite(c_amts) & (c_amts >= 0.0)
+                if gap_fill_only:
+                    a_ok &= (~had_live) | (~np.isfinite(self.raw_amt[c_slots, i]))
                 if c_v_written is not None:
                     both_pos = a_ok & np.isfinite(c_v_written) & (c_v_written > 0.0)
                     if both_pos.any():
@@ -747,8 +799,8 @@ class TideDay:
         # 批内大量股票共享相同 ticktime 字符串，按 unique 映射可将 5560 次解析降至 1~5 次
         texts = [str(v).strip() if v is not None else '' for v in arr_str.tolist()]
         if trade_dates is not None:
-            if isinstance(trade_dates, pd.Series):
-                td_vals = [str(v)[:10] if v is not None else '' for v in trade_dates.tolist()]
+            if isinstance(trade_dates, (pd.Series, np.ndarray, list, tuple)):
+                td_vals = [str(v)[:10] if v is not None else '' for v in list(trade_dates)]
                 texts = [f'{d} {t}' if (d and len(t) <= 12 and ':' in t and ' ' not in t) else t for t, d in zip(texts, td_vals)]
             else:
                 d_str = str(trade_dates)[:10]
@@ -794,12 +846,12 @@ class TideDay:
             lc_arr = pd.to_numeric(frame[lc_col], errors='coerce').to_numpy(dtype=np.float64) if lc_col else None
             open_arr = pd.to_numeric(frame['open'], errors='coerce').to_numpy(dtype=np.float64) if 'open' in frame else None
             low_arr = pd.to_numeric(frame['low'], errors='coerce').to_numpy(dtype=np.float64) if 'low' in frame else None
-            vol_col = next((c for c in ('volume', 'vol') if c in frame), None)
+            vol_col, amt_col = _select_live_vol_and_amt(frame)
             vol_arr = pd.to_numeric(frame[vol_col], errors='coerce').to_numpy(dtype=np.float64) if vol_col else None
-            amt_arr = pd.to_numeric(frame['amount'], errors='coerce').to_numpy(dtype=np.float64) if 'amount' in frame else None
+            amt_arr = pd.to_numeric(frame[amt_col], errors='coerce').to_numpy(dtype=np.float64) if amt_col else None
 
         secs = self._parse_tick_seconds(ticks, self.day, self.start, trade_dates=trade_dates)
-        good = (secs >= 0) & (secs < 86400) & (secs + self.start <= now)
+        good = (secs >= 0) & (secs < 86400) & (secs + self.start <= now) & np.isfinite(px) & (px > 0.0)
         if not good.any():
             return 0
         indices = self.index.get_indexer(raw_codes)
@@ -807,29 +859,47 @@ class TideDay:
         if not good.any():
             return 0
 
-        good_idx = indices[good]
-        good_secs = secs[good]
-        good_px = px[good]
+        good_pos = np.flatnonzero(good)
+        good_idx = indices[good_pos]
+        good_secs = secs[good_pos]
+        good_px = px[good_pos]
         good_slots, slot_ok = _slots_from_minutes(good_secs // 60)
+
+        # 严格单调门禁：在更新任何基线（prev_close / day_open / _live_cum_vol / _live_cum_amt）之前拦截乱序或重复帧
+        fresh = good_secs > self._live_last_sec[good_idx]
+        if slot_ok.any():
+            slot_fresh = np.ones(len(good_idx), dtype=bool)
+            slot_fresh[slot_ok] = good_secs[slot_ok] > self.stamps[good_slots[slot_ok], good_idx[slot_ok]]
+            fresh &= slot_fresh
+        if not fresh.any():
+            return 0
+
+        good_pos = good_pos[fresh]
+        good_idx = good_idx[fresh]
+        good_secs = good_secs[fresh]
+        good_px = good_px[fresh]
+        good_slots = good_slots[fresh]
+        slot_ok = slot_ok[fresh]
+        self._live_last_sec[good_idx] = np.maximum(self._live_last_sec[good_idx], good_secs)
 
         # 矢量化补齐尚缺的 prev_close 与 day_open
         if lc_arr is not None:
-            valid_lc = lc_arr[good]
+            valid_lc = lc_arr[good_pos]
             ok_lc = np.isfinite(valid_lc) & (valid_lc > 0.0) & (~np.isfinite(self.prev_close[good_idx]))
             if ok_lc.any():
                 self.prev_close[good_idx[ok_lc]] = valid_lc[ok_lc].astype(np.float32)
 
         if open_arr is not None:
-            valid_op = open_arr[good]
+            valid_op = open_arr[good_pos]
             ok_o = np.isfinite(valid_op) & (valid_op > 0.0) & (~np.isfinite(self.day_open[good_idx]))
             if ok_o.any():
                 self.day_open[good_idx[ok_o]] = valid_op[ok_o].astype(np.float32)
 
-        good_lows = low_arr[good] if low_arr is not None else None
+        good_lows = low_arr[good_pos] if low_arr is not None else None
 
         d_vols = None
         if vol_arr is not None:
-            raw_v = vol_arr[good]
+            raw_v = vol_arr[good_pos]
             d_vols = np.full(len(good_idx), np.nan, dtype=np.float64)
             v_valid = slot_ok & np.isfinite(raw_v) & (raw_v >= 0.0)
             if v_valid.any():
@@ -862,7 +932,7 @@ class TideDay:
 
         d_amts = None
         if amt_arr is not None:
-            raw_a = amt_arr[good]
+            raw_a = amt_arr[good_pos]
             d_amts = np.full(len(good_idx), np.nan, dtype=np.float64)
             a_valid = slot_ok & np.isfinite(raw_a) & (raw_a >= 0.0)
             if a_valid.any():
@@ -1698,29 +1768,42 @@ class TideDay:
 
     def snapshot(self, include_heavy: bool = True, *, reuse_buffers: bool = False):
         # 轻量矩阵每次安全拷贝；只读大矩阵按 version 复用只读副本。
-        # reuse_buffers=True（实盘单消费者 UI 专用）：使用 2 槽乒乓缓冲，仅原地拷贝脏行，消除每帧 95MB 内存分配抖动。
+        # reuse_buffers=True（实盘单消费者 UI 专用）：结合 _SnapshotLease 弱引用租约使用 2 槽乒乓缓冲；
+        # 若两槽均仍被外部旧快照引用，自动降级新建独立只读副本，绝不原地覆写仍在读取中的旧快照。
+        lease: Optional[_SnapshotLease] = None
         if include_heavy and reuse_buffers:
             src_map = self._heavy_source_map()
-            idx = self._pp_idx ^ 1
-            buf = self._pp_bufs[idx]
-            if buf is None:
-                buf = {k: v.copy() for k, v in src_map.items()}
-                for arr in buf.values():
-                    arr.setflags(write=False)
-                self._pp_bufs[idx] = buf
-                self._pp_dirty[idx].clear()
+            chosen: Optional[int] = None
+            for cand in (self._pp_idx ^ 1, self._pp_idx):
+                _, lease_ref = self._pp_bufs[cand]
+                if lease_ref is None or lease_ref() is None:
+                    chosen = cand
+                    break
+            if chosen is not None:
+                buf, _ = self._pp_bufs[chosen]
+                if buf is None:
+                    buf = {k: v.copy() for k, v in src_map.items()}
+                    for arr in buf.values():
+                        arr.setflags(write=False)
+                    self._pp_dirty[chosen].clear()
+                else:
+                    dirty_rows = sorted(self._pp_dirty[chosen])
+                    if dirty_rows:
+                        rows_arr = np.asarray(dirty_rows, dtype=np.int64)
+                        for k, src in src_map.items():
+                            dst = buf[k]
+                            dst.setflags(write=True)
+                            dst[rows_arr] = src[rows_arr]
+                            dst.setflags(write=False)
+                        self._pp_dirty[chosen].clear()
+                lease = _SnapshotLease()
+                self._pp_bufs[chosen] = (buf, weakref.ref(lease))
+                self._pp_idx = chosen
+                heavy = buf
             else:
-                dirty_rows = sorted(self._pp_dirty[idx])
-                if dirty_rows:
-                    rows_arr = np.asarray(dirty_rows, dtype=np.int64)
-                    for k, src in src_map.items():
-                        dst = buf[k]
-                        dst.setflags(write=True)
-                        dst[rows_arr] = src[rows_arr]
-                        dst.setflags(write=False)
-                    self._pp_dirty[idx].clear()
-            self._pp_idx = idx
-            heavy = buf
+                heavy = {k: v.copy() for k, v in src_map.items()}
+                for arr in heavy.values():
+                    arr.setflags(write=False)
         elif include_heavy:
             if self._cached_heavy_mats is None or self._cached_snap_version != self.version:
                 mats = {
@@ -1793,6 +1876,7 @@ class TideDay:
             flow=self.flow.copy(),
             sustain=self.sustain.copy(),
             count=self.count.copy(),
+            _lease=lease,
             strength=heavy.get('strength'),
             cum_strength=heavy.get('cum_strength'),
             day_pct_stock=heavy.get('day_pct_stock'),
@@ -1825,7 +1909,8 @@ def _extract_frame_subset(frame: Any) -> Any:
         c
         for c in (
             'ticktime', 'trade', 'close', 'price', 'open', 'low', 'high',
-            'volume', 'vol', 'amount', 'trade_date', 'last_close', 'lastp1d', 'llastp', 'pre_close',
+            'volume', 'vol', 'vol_ratio', 'amount', 'amount_yuan', 'trade_date',
+            'last_close', 'lastp1d', 'llastp', 'pre_close',
         )
         if c in frame.columns
     ]
@@ -1859,16 +1944,22 @@ def _frame_has_today(frame: Any, today: str) -> bool:
     if frame is None or getattr(frame, 'empty', True):
         return False
     if isinstance(frame, _LiveQuoteBatch):
-        if str(frame.trade_date)[:10] == today:
+        td = frame.trade_date
+        if isinstance(td, np.ndarray):
+            if any(str(d)[:10] == today for d in td.tolist()):
+                return True
+        elif str(td)[:10] == today:
             return True
         ticks = frame.ticktime
-        if len(ticks) and str(ticks[0]).startswith(today):
+        if len(ticks) and any(str(t).startswith(today) for t in (ticks[:5] if len(ticks) > 5 else ticks)):
             return True
         return False
     if 'ticktime' not in frame:
         return False
     declared = str(frame.attrs.get('trade_date', ''))[:10]
     if declared == today:
+        return True
+    if 'trade_date' in frame and frame['trade_date'].astype(str).str.slice(0, 10).eq(today).any():
         return True
     return bool(pd.Series(frame['ticktime']).astype(str).str.startswith(today).any())
 
@@ -1894,6 +1985,7 @@ class TideSource:
         self.signature = self.model = self.last_frame = None
         self.cache = {}
         self.days = ()
+        self._mem_cache_sig: Optional[Tuple[int, int]] = None
         self._industry_map: Optional[Dict[str, str]] = None
         self._signals = TideSignalSource()
         self._live_frames_by_day: Dict[str, List[Tuple[Any, float]]] = {}
@@ -1902,6 +1994,7 @@ class TideSource:
         """关闭窗口时释放大矩阵与缓存引用，下次打开自动重新加载。"""
         self.cache = {}
         self.signature = None
+        self._mem_cache_sig = None
         self.model = None
         self.last_frame = None
         self._signals = TideSignalSource()
@@ -1942,16 +2035,23 @@ class TideSource:
         reload = False
         using_mem = False
         if self.memory_cache_provider is not None:
-            # TK 同进程内存直连：冷启动/跨日拉取一次浅视图；若首次返回空，后续就绪时自动补洞绝不重建
-            if self.model is None or not self.cache or (requested and self.model.day != requested) or (not requested and self.model.day != latest_trade_day):
-                mem_cache = self.memory_cache_provider() or {}
-                if mem_cache:
-                    was_empty = not self.cache
-                    self.cache = mem_cache
-                    self.days = _extract_cache_days(mem_cache)
-                    self.signature = ('memory', len(mem_cache))
-                    using_mem = True
-                    reload = (self.model is None) or (was_empty and self.model is not None)
+            # TK 同进程内存直连：持续检测轻量增长签名；缓存增长时触发增量补洞，绝不重建已有日模型
+            mem_cache = self.memory_cache_provider() or {}
+            mem_sig = _cache_growth_sig(mem_cache)
+            if mem_cache and (
+                self.model is None
+                or not self.cache
+                or mem_sig != self._mem_cache_sig
+                or (requested and self.model.day != requested)
+                or (not requested and self.model.day != latest_trade_day and today not in self._live_frames_by_day)
+            ):
+                old_sig = self._mem_cache_sig
+                self.cache = mem_cache
+                self.days = _extract_cache_days(mem_cache)
+                self._mem_cache_sig = mem_sig
+                self.signature = ('memory', mem_sig)
+                using_mem = True
+                reload = (self.model is None) or (old_sig is None) or (mem_sig != old_sig)
         if not using_mem and self.memory_cache_provider is None:
             path = self.path or default_cache_path()
             signature = None
@@ -1972,16 +2072,25 @@ class TideSource:
             if day <= latest_trade_day and cct.get_day_istrade_date(day)
         )
         has_live_frame = frame is not None and not getattr(frame, 'empty', True) and (isinstance(frame, _LiveQuoteBatch) or 'ticktime' in frame)
-        if today_is_trade_day and has_live_frame and today not in dates and _frame_has_today(frame, today):
+        keep_today = (
+            today_is_trade_day
+            and today not in dates
+            and (
+                (has_live_frame and _frame_has_today(frame, today))
+                or (self.model is not None and self.model.day == today)
+                or (today in self._live_frames_by_day)
+            )
+        )
+        if keep_today:
             dates = (today, *dates)
-        if today_is_trade_day and has_live_frame:
+        if today_is_trade_day and has_live_frame and _frame_has_today(frame, today):
             self._remember_live_frame(today, frame, now)
 
         day = requested if requested in dates else (dates[0] if dates else latest_trade_day)
-        # 实盘免重建保护：同日盘中 pkl 写盘更新时，保留当前 TideDay 完整内存态与精准 raw_amt，只做增量补洞！
+        # 实盘/历史免重建保护：同日缓存更新时保留当前 TideDay 内存态与精准 raw_amt，仅增量补洞或补齐 :59 完整 bar
         if self.model is not None and day == self.model.day and reload:
             new = False
-            if day == today and self.cache:
+            if self.cache:
                 self.model.import_cache(self.cache, gap_fill_only=True)
         else:
             new = self.model is None or day != self.model.day

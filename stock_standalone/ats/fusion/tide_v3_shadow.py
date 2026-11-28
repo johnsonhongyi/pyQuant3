@@ -142,9 +142,11 @@ class TideV3Workflow:
         self.qualification = {}
 
     def _prior(self, model, cache, index):
-        if index in self.qualification:
-            return self.qualification[index]
         arr = cache.get(model.codes[index])
+        arr_sig = (len(arr), int(arr['time'][-1])) if arr is not None and len(arr) > 0 else (0, 0)
+        cached = self.qualification.get(index)
+        if cached is not None and cached[0] == arr_sig:
+            return cached[1]
         d0, profiles = False, []
         if arr is not None:
             end = np.searchsorted(arr['time'], model.start)
@@ -172,8 +174,9 @@ class TideV3Workflow:
                         )
                     if len(amount) and valid.all():
                         profiles.append((seconds, np.cumsum(amount)))
-        self.qualification[index] = d0, profiles
-        return d0, profiles
+        result = (d0, tuple(profiles))
+        self.qualification[index] = (arr_sig, result)
+        return result
 
     def step(self, model, cache, slot, *, now=None, book=None, roles=None, regime=None, veto=None):
         ts = float(now if now is not None else model.start + int(MINUTES[slot]) * 60 + 59)

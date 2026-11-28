@@ -2809,8 +2809,14 @@ class MarketTideDialog(QDialog):
         self.slider.sliderReleased.connect(self.plot._finish_lod_interaction)
         self.slider.valueChanged.connect(self._draw)
         self.slider.actionTriggered.connect(self._on_slider_action)
-        self.plot.lod_finished.connect(self._draw)
+        self.plot.lod_finished.connect(self._on_lod_finished)
         self.sector.currentIndexChanged.connect(lambda _index: self._redraw_from_top(self.stocks_view))
+
+    def _on_lod_finished(self):
+        self._draw()
+        if getattr(self, '_refresh_pending_after_lod', False):
+            self._refresh_pending_after_lod = False
+            self.refresh()
 
     def _on_slider_action(self, _action):
         self.follow.setChecked(False)
@@ -3618,17 +3624,17 @@ class MarketTideDialog(QDialog):
             codes = raw_df.index.astype(str).to_numpy(copy=True)
             ticks = raw_df['ticktime'].to_numpy(copy=True)
             price = np.asarray(raw_df[p_col].to_numpy(copy=True), dtype=np.float64)
-            t_date = str((getattr(raw_df, 'attrs', {}) or {}).get('trade_date', '') or '')[:10]
-            if not t_date and 'trade_date' in raw_df.columns:
-                try:
-                    t_date = str(raw_df['trade_date'].iloc[0])[:10]
-                except Exception:
-                    t_date = ''
+            if 'trade_date' in raw_df.columns:
+                t_date = raw_df['trade_date'].astype(str).str[:10].to_numpy(copy=True)
+            else:
+                t_date = str((getattr(raw_df, 'attrs', {}) or {}).get('trade_date', '') or '')[:10]
             op_arr = np.asarray(raw_df['open'].to_numpy(copy=True), dtype=np.float64) if 'open' in raw_df.columns else None
             lo_arr = np.asarray(raw_df['low'].to_numpy(copy=True), dtype=np.float64) if 'low' in raw_df.columns else None
-            v_col = next((c for c in ('volume', 'vol') if c in raw_df.columns), None)
+            # 优先读取真实成交量列 vol，避免把 calc_indicators 虚拟量比 volume 当作成交量
+            from ats.fusion.market_tide import _select_live_vol_and_amt
+            v_col, a_col = _select_live_vol_and_amt(raw_df.columns)
             vo_arr = np.asarray(raw_df[v_col].to_numpy(copy=True), dtype=np.float64) if v_col else None
-            am_arr = np.asarray(raw_df['amount'].to_numpy(copy=True), dtype=np.float64) if 'amount' in raw_df.columns else None
+            am_arr = np.asarray(raw_df[a_col].to_numpy(copy=True), dtype=np.float64) if a_col else None
             lc_col = next((c for c in ('last_close', 'lastp1d', 'llastp', 'pre_close') if c in raw_df.columns), None)
             lc_arr = np.asarray(raw_df[lc_col].to_numpy(copy=True), dtype=np.float64) if lc_col else None
             return _LiveQuoteBatch(
@@ -3647,7 +3653,8 @@ class MarketTideDialog(QDialog):
                 c
                 for c in (
                     'ticktime', 'trade', 'close', 'price', 'open', 'low', 'high',
-                    'volume', 'vol', 'amount', 'trade_date', 'last_close', 'lastp1d', 'llastp', 'pre_close',
+                    'volume', 'vol', 'vol_ratio', 'amount', 'amount_yuan',
+                    'trade_date', 'last_close', 'lastp1d', 'llastp', 'pre_close',
                 )
                 if c in raw_df.columns
             ]
@@ -3745,7 +3752,10 @@ class MarketTideDialog(QDialog):
                 self.slider.setValue(self.slider.maximum())
             self.slider.blockSignals(False)
             if self.isVisible() and not docked:
-                self._draw()
+                if getattr(self.plot, '_interacting', False):
+                    self._refresh_pending_after_lod = True
+                else:
+                    self._draw()
             else:
                 # 磁吸隐藏态跳过重绘，只刷新标题与把手的全市场涨跌摘要
                 self._update_market_window_title(frame, self.slider.value())

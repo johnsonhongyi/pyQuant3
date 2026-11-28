@@ -7,13 +7,26 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 - **动态裁量**：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-28 18:45 【全局潮汐实盘链路 Codex 审核缺陷修复与真增量压测闭环】(`docs/tasks/2026-11-28_1845_全局潮汐实盘链路Codex审核缺陷修复与真增量压测闭环.md`, `ats/fusion/market_tide.py`, `ats/ui/market_tide_dialog.py`, `stock_live_strategy.py`, `tests/test_market_tide_live_pipeline.py`, `tests/test_market_tide_ui_and_perf.py`)
+- [x] **【修复 Codex 只读审核指出的全部 7 项实盘链路缺陷（4× P1 + 3× P2）】**：
+  - **P1-1 (`vol`/`volume` 与合成 `amount`)**：新增 `_select_live_vol_and_amt()` 统一优先取真实成交量 `vol`，并在 `vol_ratio` 存在或同时存在 `vol`/`volume` 且无 `amount_yuan` 时屏蔽 `calc_indicators` 生成的合成 `amount`；同步接入 TK 白名单与 ATS `_read_host_df()`；
+  - **P1-2 (`frame=None` 心跳防回退昨日)**：`TideSource.refresh()` 在今日为交易日且 `model.day == today` 或 `today in _live_frames_by_day` 时保留 `today` 不切回昨日并保护内存缓存不重建；
+  - **P1-3 (逐股 `trade_date` 保留)**：`MarketTideDialog._read_host_df()`、`_LiveQuoteBatch.trade_date`、`_parse_tick_seconds()` 与 `_frame_has_today()` 完整支持逐行 `np.ndarray` 交易日提取与解析，防止昨日停牌股混入今日槽；
+  - **P1-4 (乱序帧基线保护)**：新增 `_live_last_sec`，`import_frame()` 在更新 `prev_close` / `day_open` / `_live_cum_vol` / `_live_cum_amt` 前先以严格单调门禁 `fresh` 拦截迟到/重复帧；
+  - **P2-1 (TK 帧签名全表指纹)**：`_queue_tide_v3_shadow()` 改用上游单调批次版本号或 `(len, max_tick, sum_px, sum_vol)` 轻量指纹，彻底捕获原地局部更新；
+  - **P2-2 (内存缓存增长同步与历史日补洞)**：新增 `_cache_growth_sig()` 每次 `refresh()` 监测缓存增长；`import_cache(gap_fill_only=True)` 允许未封口实时槽升级至 `:59` bar 且绝不覆写已有有限 `raw_amt`/`raw_vol`，同时放开历史日 `pkl` 更新原地补洞；
+  - **P2-3 (双缓冲弱引用租约)**：引入 `_SnapshotLease` + `weakref.ref`，在外部仍持有旧快照时自动降级返回独立只读副本；`MarketTideDialog.refresh()` 于 `plot._interacting` 期间推迟至 `lod_finished`。
+- [x] **【压测口径更正与 7 套件全绿验收】**：
+  - 修正此前 `inc_1m p95=4.95ms / 3.47ms` 因预填满全天 242 槽导致空转失真的口径；改为 `220` 槽建底后插入 `220..239` 全新分钟槽并强断言 `added == 5500` & `changed is True`，实测 5500 股 × 388 板块真新帧 `inc_1m p50=19.91ms / p95=42.14ms / p99=44.39ms`、`rotate p95=11.02ms`、`scrub p95=13.27ms`、`click_detail p95=37.64ms`；
+  - 7 个关联测试套件 **55 passed in 10.65s**（含新增 7 项 Codex 复现回归测试），全部文件 UTF-8 无 BOM。
+
 ## 2026-11-28 16:30 【全局潮汐V6第7步：BLAS批归约极速冷启、四日冻结回放评估与全面自检闭环】(`docs/tasks/2026-11-28_1630_全局潮汐V6第7步_BLAS批归约极速冷启与四日冻结回放自检闭环.md`, `ats/fusion/market_tide.py`, `ats/fusion/tide_discovery.py`, `scripts/eval_tide_4d_catcher_replay.py`)
 - [x] **【纯 NumPy BLAS SGEMM 批归约与极速冷启动】**：
   - 新增 `TideDay.sector_sum_batch()` / `stock_from_sector_batch()`，单次 SGEMM 批量完成 `calculate()` 14 项、`flow` 2 项、`TideStructure` 4+2 项板块归约及 `_update_anomaly_signals()` 双向汇总，万元缩放防 `float32` 大额累加截断；
   - 实盘 `G:\minute_kline_cache.pkl`（5570 股 × 470 板块）冷构建降至 `5.20s`（`load=0.19s prep=0.79s import=1.21s calc=3.18s snap=0.02s`，较基线 `10.40s` 提速 2x）。
 - [x] **【四日冻结回放评估与全面自检】**：
   - 2026-11-24~27 四日回放验证 V6 四维异动捕手在 3/4 个交易日显著提前发现强势领涨股（`+6.9m / +15.2m / +52.2m`），11/25 与 11/27 15m 正向命中率提升 `+2.8% / +6.0%`；
-  - 8 个测试套件 **59 passed**，5500 股压测 `inc_1m p95=4.95ms`、`rotate p95=10.56ms`、`scrub p95=13.00ms`，全部文件 UTF-8 无 BOM。
+  - 8 个测试套件 **59 passed**，5500 股压测原记录 `inc_1m p95=4.95ms`（口径已于 18:45 更正为真新帧 `p95=42.14ms`）、`rotate p95=10.56ms`、`scrub p95=13.00ms`，全部文件 UTF-8 无 BOM。
 
 ## 2026-11-28 14:50 【全局潮汐实盘动态链路融合与极限性能优化闭环】(`docs/tasks/2026-11-28_1450_全局潮汐实盘动态链路融合与极限性能优化闭环.md`, `realtime_data_service.py`, `ats/fusion/market_tide.py`, `ats/fusion/tide_discovery.py`, `ats/fusion/tide_v3_shadow.py`, `stock_live_strategy.py`, `ats/ui/main_window.py`, `ats/ui/market_tide_dialog.py`, `tests/test_market_tide_live_pipeline.py`)
 - [x] **【实盘动态链路无缝融合与重复消耗消除】**：

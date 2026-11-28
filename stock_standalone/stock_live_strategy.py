@@ -3796,10 +3796,30 @@ class StockLiveStrategy:
         pending = getattr(self, '_tide_v3_future', None)
         if (pending is not None and not pending.done()) or now - getattr(self, '_tide_v3_submitted', 0) < 12:
             return
-        # 帧签名去重：若连续周期内同一 frame 对象且末尾 ticktime 未推进，跳过重复提交
+        # 帧签名去重：优先使用上游单调批次版本号；否则使用全表轻量指纹（含中间行报价/量变化），避免漏掉局部更新
         try:
-            ticks = frame['ticktime']
-            sig = (id(frame), len(frame), ticks.iloc[0] if len(ticks) else None, ticks.iloc[-1] if len(ticks) else None)
+            ver_meta = None
+            attrs = getattr(frame, 'attrs', None)
+            if isinstance(attrs, dict):
+                for key in ('quote_batch_id', 'source_version', 'ver'):
+                    val = attrs.get(key)
+                    if val is not None:
+                        ver_meta = (key, val)
+                        break
+            if ver_meta is not None:
+                sig = ('meta', len(frame), ver_meta)
+            else:
+                ticks = frame['ticktime'].astype(str)
+                max_tick = ticks.max() if len(ticks) else ''
+                px_col = next((c for c in ('trade', 'close', 'price', 'now') if c in frame), None)
+                sum_px = float(pd.to_numeric(frame[px_col], errors='coerce').sum(skipna=True)) if px_col else 0.0
+                vol_col = 'vol' if 'vol' in frame else ('volume' if 'volume' in frame else None)
+                sum_vol = float(pd.to_numeric(frame[vol_col], errors='coerce').sum(skipna=True)) if vol_col else 0.0
+                ask_col = next((c for c in ('ask1', 'a1_p', 's1_p') if c in frame), None)
+                sum_ask = float(pd.to_numeric(frame[ask_col], errors='coerce').sum(skipna=True)) if ask_col else 0.0
+                bid_col = next((c for c in ('bid1', 'b1_p') if c in frame), None)
+                sum_bid = float(pd.to_numeric(frame[bid_col], errors='coerce').sum(skipna=True)) if bid_col else 0.0
+                sig = ('fp', len(frame), max_tick, round(sum_px, 4), round(sum_vol, 2), round(sum_ask, 4), round(sum_bid, 4))
             if sig == getattr(self, '_tide_v3_last_frame_sig', None):
                 return
             self._tide_v3_last_frame_sig = sig
@@ -3814,7 +3834,7 @@ class StockLiveStrategy:
             )
         columns = (
             'ticktime', 'trade_date', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',
-            'amount', 'last_close', 'lastp1d', 'llastp', 'pre_close',
+            'vol_ratio', 'amount', 'amount_yuan', 'last_close', 'lastp1d', 'llastp', 'pre_close',
             'ask1', 'ask1_vol', 's1_p', 's1_v', 'a1_p', 'a1_v', 'bid1', 'bid1_vol', 'b1_p', 'b1_v',
         )
         snapshot = frame.loc[:, [c for c in columns if c in frame]].copy()

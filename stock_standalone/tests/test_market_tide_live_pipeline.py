@@ -338,3 +338,397 @@ def test_mv_anchor_isolation_and_delayed_memory_cache_gap_fill(tmp_path):
     assert src.model.stamps[4, 0] > 0
     assert abs(float(src.model.vwap_3d[0]) - 9.9) < 1e-4
 
+
+def test_codex_p1_vol_preferred_over_volume_ratio_and_synthetic_amount_ignored():
+    """P1-1: 上游 calc_indicators 把原始量放 vol、量比放 volume、合成额放 amount 时，潮汐优先取 vol 且不把合成额当真实成交额。"""
+    from ats.fusion.market_tide import MINUTES, TideDay, _LiveQuoteBatch, _select_live_vol_and_amt
+    from ats.fusion.replay import day_bounds
+
+    day = "2026-11-26"
+    d_start, _ = day_bounds(day)
+    members = {"000001": ("平安银行", "银行"), "000002": ("万科A", "地产")}
+    td = TideDay(day, members, "2026-11-25")
+    s35 = int(np.flatnonzero(MINUTES == 575)[0])
+
+    df1 = pd.DataFrame(
+        {
+            "ticktime": [f"{day} 09:35:05"],
+            "trade": [10.0],
+            "vol": [1000.0],
+            "volume": [0.1],
+            "vol_ratio": [0.1],
+            "amount": [10000.0],
+        },
+        index=["000001"],
+    )
+    df2 = pd.DataFrame(
+        {
+            "ticktime": [f"{day} 09:35:25"],
+            "trade": [10.0],
+            "vol": [2000.0],
+            "volume": [0.2],
+            "vol_ratio": [0.2],
+            "amount": [20000.0],
+        },
+        index=["000001"],
+    )
+    assert td.import_frame(df1, d_start + 575 * 60 + 6) == 1
+    assert td.import_frame(df2, d_start + 575 * 60 + 26) == 1
+    assert abs(float(td.raw_vol[s35, 0]) - 1000.0) < 1e-3
+    assert np.isnan(td.raw_amt[s35, 0])
+
+    # 验证 _select_live_vol_and_amt 对 _LiveQuoteBatch 链路同样生效
+    v_col, a_col = _select_live_vol_and_amt(df1.columns)
+    assert v_col == "vol"
+    assert a_col is None
+    batch = _LiveQuoteBatch(
+        codes=np.asarray(["000002"]),
+        ticktime=np.asarray([f"{day} 09:35:05"], dtype=object),
+        price=np.asarray([10.0]),
+        trade_date=np.asarray([day], dtype=object),
+        volume=np.asarray([1000.0]),
+        amount=None,
+    )
+    batch2 = _LiveQuoteBatch(
+        codes=np.asarray(["000002"]),
+        ticktime=np.asarray([f"{day} 09:35:25"], dtype=object),
+        price=np.asarray([10.0]),
+        trade_date=np.asarray([day], dtype=object),
+        volume=np.asarray([2000.0]),
+        amount=None,
+    )
+    assert td.import_frame(batch, d_start + 575 * 60 + 6) == 1
+    assert td.import_frame(batch2, d_start + 575 * 60 + 26) == 1
+    assert abs(float(td.raw_vol[s35, 1]) - 1000.0) < 1e-3
+    assert np.isnan(td.raw_amt[s35, 1])
+
+
+def test_codex_p1_heartbeat_none_keeps_today_model_without_rollback(tmp_path, monkeypatch):
+    """P1-2: 默认最新交易日、pkl 仅含昨日时，今日实时帧建模后收到 frame=None 心跳绝不回退昨日或销毁模型。"""
+    import pickle
+    import time as time_mod
+    from datetime import datetime
+    from JohnsonUtil import commonTips as cct
+    from ats.fusion.market_tide import MINUTES, TideSource
+    from ats.fusion.replay import day_bounds
+
+    yday = "2026-11-26"
+    today = "2026-11-27"
+    y_start, _ = day_bounds(yday)
+    t_start, _ = day_bounds(today)
+
+    _write_bidding_snapshot(tmp_path, "20261126", ["000001"])
+
+    dt_y = np.dtype([("time", "i8"), ("open", "f8"), ("high", "f8"), ("low", "f8"), ("close", "f8"), ("volume", "f8")])
+    arr_y = np.array([(y_start + 570 * 60 + 59, 10.0, 10.1, 9.9, 10.0, 500.0)], dtype=dt_y)
+    pkl_path = tmp_path / "minute_kline_cache.pkl"
+    _save_cache_pkl(pkl_path, {"000001": arr_y})
+
+    monkeypatch.setattr(cct, "get_last_trade_date", lambda *_a, **_kw: today)
+    monkeypatch.setattr(cct, "get_day_istrade_date", lambda d: True)
+
+    src = TideSource(root=tmp_path, cache_path=pkl_path, include_industry=False)
+    df1 = pd.DataFrame({"ticktime": [f"{today} 09:35:05"], "trade": [10.0], "volume": [1000.0], "amount": [10000.0]}, index=["000001"])
+    df1.attrs["trade_date"] = today
+    df2 = pd.DataFrame({"ticktime": [f"{today} 09:35:25"], "trade": [10.0], "volume": [1200.0], "amount": [12000.0]}, index=["000001"])
+    df2.attrs["trade_date"] = today
+
+    src.refresh("", frame=df1, now_ts=t_start + 575 * 60 + 6)
+    src.refresh("", frame=df2, now_ts=t_start + 575 * 60 + 26)
+    model_ref = src.model
+    s35 = int(np.flatnonzero(MINUTES == 575)[0])
+    assert model_ref.day == today
+    assert abs(float(model_ref.raw_amt[s35, 0]) - 2000.0) < 1e-3
+
+    # 发送 frame=None 心跳，绝不回退昨日 yday
+    _, snap_hb = src.refresh("", frame=None, force_snapshot=True, now_ts=t_start + 575 * 60 + 40)
+    assert src.model is model_ref
+    assert src.model.day == today
+    assert snap_hb is not None
+    assert snap_hb["day"] == today
+    assert abs(float(src.model.raw_amt[s35, 0]) - 2000.0) < 1e-3
+
+
+def test_codex_p1_live_batch_preserves_per_row_trade_date():
+    """P1-3: _LiveQuoteBatch 保留逐股 trade_date 数组，昨日报价（仅带 HH:MM:SS）绝不混入今日槽。"""
+    from ats.fusion.market_tide import TideDay, _LiveQuoteBatch
+    from ats.fusion.replay import day_bounds
+
+    today = "2026-11-27"
+    yday = "2026-11-26"
+    t_start, _ = day_bounds(today)
+    members = {"000001": ("今日股", "银行"), "000002": ("昨日停牌股", "地产")}
+    td = TideDay(today, members, yday)
+
+    batch = _LiveQuoteBatch(
+        codes=np.asarray(["000001", "000002"]),
+        ticktime=np.asarray(["09:35:10", "09:35:10"], dtype=object),
+        price=np.asarray([10.5, 9.8]),
+        trade_date=np.asarray([today, yday], dtype=object),
+    )
+    added = td.import_frame(batch, t_start + 575 * 60 + 15)
+    assert added == 1
+    assert np.isfinite(td.raw[5, 0])
+    assert np.isnan(td.raw[5, 1])
+
+
+def test_codex_p1_out_of_order_frame_does_not_regress_volume_baseline():
+    """P1-4: 乱序/迟到帧先被严格单调门禁拦截，绝不回退 _live_cum_vol/_live_cum_amt 导致重复累计。"""
+    from ats.fusion.market_tide import MINUTES, TideDay
+    from ats.fusion.replay import day_bounds
+
+    day = "2026-11-27"
+    d_start, _ = day_bounds(day)
+    td = TideDay(day, {"000001": ("平安银行", "银行")}, "2026-11-26")
+    s35 = int(np.flatnonzero(MINUTES == 575)[0])
+
+    frames = [
+        ("09:35:10", 1000.0, 10000.0, 11),
+        ("09:35:20", 1200.0, 12000.0, 21),
+        ("09:35:15", 1100.0, 11000.0, 25),  # 迟到乱序旧帧
+        ("09:35:30", 1300.0, 13000.0, 31),
+    ]
+    for tm, vol, amt, now_off in frames:
+        df = pd.DataFrame(
+            {"ticktime": [f"{day} {tm}"], "trade": [10.0], "volume": [vol], "amount": [amt]},
+            index=["000001"],
+        )
+        td.import_frame(df, d_start + 575 * 60 + now_off)
+
+    assert abs(float(td.raw_vol[s35, 0]) - 300.0) < 1e-3
+    assert abs(float(td.raw_amt[s35, 0]) - 3000.0) < 1e-3
+
+
+def test_codex_p2_tk_frame_signature_detects_middle_row_edit():
+    """P2-1: TK _queue_tide_v3_shadow 同一 DataFrame 对象仅改中间行报价与时间时，签名变化不被漏判。"""
+    from ats.fusion.replay import day_bounds
+    from stock_live_strategy import StockLiveStrategy
+
+    queued = []
+    d_start, _ = day_bounds("2026-11-27")
+
+    class _DoneFuture:
+        def done(self):
+            return True
+
+    class _DummyExec:
+        def submit(self, _fn, snap, *_a):
+            queued.append(float(snap.loc["000002", "trade"]))
+            return _DoneFuture()
+
+    class _DummyWorker:
+        def run(self, *_a, **_kw):
+            return None
+
+    class _DummyStrategy:
+        _is_stopping = False
+        _tide_v3_worker = _DummyWorker()
+        _tide_v3_future = None
+        _tide_v3_submitted = 0.0
+        _tide_v3_last_frame_sig = None
+        _io_executor = _DummyExec()
+
+        def _get_tide_memory_cache(self):
+            return {}
+
+    dummy = _DummyStrategy()
+    df = pd.DataFrame(
+        {
+            "ticktime": ["2026-11-27 09:35:00", "2026-11-27 09:35:00", "2026-11-27 09:35:00"],
+            "trade": [10.0, 20.0, 30.0],
+            "vol": [100.0, 200.0, 300.0],
+        },
+        index=["000001", "000002", "000003"],
+    )
+    t1 = d_start + 575 * 60 + 10
+    StockLiveStrategy._queue_tide_v3_shadow(dummy, df, {}, None, {}, t1)
+    # 原地只更新中间行并在 12s 冷却后提交
+    df.loc["000002", "trade"] = 20.8
+    df.loc["000002", "ticktime"] = "2026-11-27 09:35:30"
+    StockLiveStrategy._queue_tide_v3_shadow(dummy, df, {}, None, {}, t1 + 15.0)
+    assert queued == [20.0, 20.8]
+
+
+def test_codex_p2_memory_cache_growth_and_historical_pkl_gap_fill(tmp_path, monkeypatch):
+    """P2-2: 内存缓存增长时持续同步补全；历史日 pkl 增长时同样原地增量补洞至最新 bar 且不销毁模型。"""
+    import pickle
+    from JohnsonUtil import commonTips as cct
+    from ats.fusion.market_tide import MINUTES, TideSource
+    from ats.fusion.replay import day_bounds
+
+    day = "2026-11-26"
+    d_start, _ = day_bounds(day)
+    _write_bidding_snapshot(tmp_path, "20261125", ["000001"])
+
+    dt = np.dtype([("time", "i8"), ("open", "f8"), ("high", "f8"), ("low", "f8"), ("close", "f8"), ("volume", "f8"), ("amount", "f8")])
+    bars = [
+        (d_start + int(MINUTES[k]) * 60 + 59, 10.0, 10.2, 9.9, 10.0 + 0.05 * k, 100.0, 1000.0)
+        for k in range(6)
+    ]
+
+    monkeypatch.setattr(cct, "get_last_trade_date", lambda *_a, **_kw: day)
+    monkeypatch.setattr(cct, "get_day_istrade_date", lambda d: True)
+
+    # 1) 内存缓存从 2 根增长到 6 根（import_cache 含 2m 发布滞后与末尾丢弃，2 根入槽 2，6 根入槽 2..6）
+    mem_box = [{"000001": np.array(bars[:2], dtype=dt)}]
+    src_mem = TideSource(root=tmp_path, include_industry=False, memory_cache_provider=lambda: mem_box[0])
+    src_mem.refresh(day, now_ts=d_start + int(MINUTES[8]) * 60 + 60)
+    m_ref = src_mem.model
+    assert m_ref.latest == 2
+    # 模拟第 2 槽存在实盘累计成交额 5555，后续补全不可覆写
+    m_ref.raw_amt[2, 0] = 5555.0
+    m_ref.completed_cache_stamps[2, 0] = -1
+
+    mem_box[0] = {"000001": np.array(bars, dtype=dt)}
+    src_mem.refresh(day, now_ts=d_start + int(MINUTES[8]) * 60 + 60)
+    assert src_mem.model is m_ref
+    assert src_mem.model.latest == 6
+    assert abs(float(src_mem.model.raw_amt[2, 0]) - 5555.0) < 1e-3
+
+    # 2) 历史日 pkl 从 2 根增长到 6 根（模拟周末查看周五更新）
+    pkl_path = tmp_path / "minute_kline_cache.pkl"
+    _save_cache_pkl(pkl_path, {"000001": np.array(bars[:2], dtype=dt)})
+    src_hist = TideSource(root=tmp_path, cache_path=pkl_path, include_industry=False)
+    src_hist.refresh(day, now_ts=d_start + int(MINUTES[10]) * 60 + 60)
+    h_ref = src_hist.model
+    assert h_ref.latest == 2
+
+    _save_cache_pkl(pkl_path, {"000001": np.array(bars, dtype=dt)})
+    src_hist.refresh(day, now_ts=d_start + int(MINUTES[10]) * 60 + 60)
+    assert src_hist.model is h_ref
+    assert src_hist.model.latest == 6
+
+
+def test_codex_p2_snapshot_lease_prevents_overwrite_while_held():
+    """P2-3: _SnapshotLease 弱引用租约保障 UI 仍持有旧快照时，后续连续发布绝不原地覆写其底层矩阵。"""
+    import gc
+    from ats.fusion.market_tide import MINUTES, TideDay
+    from ats.fusion.replay import day_bounds
+
+    day = "2026-11-26"
+    d_start, _ = day_bounds(day)
+    td = TideDay(day, {"000001": ("平安银行", "银行")}, "2026-11-25")
+
+    td.insert(np.asarray([0]), np.asarray([int(MINUTES[0]) * 60 + 59]), np.asarray([10.0]))
+    td.calculate()
+    snap_v1 = td.snapshot(reuse_buffers=True)
+    v1_ver = snap_v1["version"]
+    assert abs(float(snap_v1["prices"][0, 0]) - 10.0) < 1e-4
+
+    for k in range(1, 4):
+        td.insert(np.asarray([0]), np.asarray([int(MINUTES[k]) * 60 + 59]), np.asarray([10.0 + k]))
+        td.calculate()
+        _ = td.snapshot(reuse_buffers=True)
+
+    # 旧快照仍被持有期间，version=1 且其底层价格矩阵绝未被覆盖为 12/13
+    assert snap_v1["version"] == v1_ver
+    assert abs(float(snap_v1["prices"][0, 0]) - 10.0) < 1e-4
+    assert np.isnan(snap_v1["prices"][1, 0])
+
+    # 释放旧快照后可恢复双槽乒乓复用
+    del snap_v1
+    gc.collect()
+    td.insert(np.asarray([0]), np.asarray([int(MINUTES[4]) * 60 + 59]), np.asarray([14.0]))
+    td.calculate()
+    snap_v5 = td.snapshot(reuse_buffers=True)
+    assert abs(float(snap_v5["prices"][4, 0]) - 14.0) < 1e-4
+
+
+
+
+def test_codex_followup_amount_yuan_with_vol_ratio_and_subset():
+    """P1-1 复核：vol_ratio 与 amount_yuan 共存时保留真实金额，且 _extract_frame_subset 保留 amount_yuan。"""
+    from ats.fusion.market_tide import _extract_frame_subset, _select_live_vol_and_amt
+
+    df = pd.DataFrame(
+        {
+            "ticktime": ["09:35:05"],
+            "trade": [10.0],
+            "vol": [200.0],
+            "volume": [1.5],
+            "vol_ratio": [1.5],
+            "amount": [2000.0],
+            "amount_yuan": [2000.0],
+        },
+        index=["000001"],
+    )
+    vol_col, amt_col = _select_live_vol_and_amt(df)
+    assert vol_col == "vol"
+    assert amt_col == "amount_yuan"
+    sub = _extract_frame_subset(df)
+    assert "amount_yuan" in sub.columns
+    assert "vol_ratio" in sub.columns
+
+
+def test_codex_followup_invalid_price_does_not_advance_last_sec():
+    """P1-4 复核：价格无效的帧不推进 _live_last_sec，同秒修正帧与后续增量均可正常入槽。"""
+    from ats.fusion.market_tide import MINUTES, TideDay
+    from ats.fusion.replay import day_bounds
+
+    day = "2026-11-27"
+    t_start, _ = day_bounds(day)
+    td = TideDay(day, {"000001": ("测试", "银行")}, "2026-11-26")
+    s35 = int(np.where(MINUTES == 575)[0][0])
+
+    df1 = pd.DataFrame({"ticktime": ["09:35:05"], "trade_date": [day], "trade": [10.0], "vol": [1000.0], "amount_yuan": [10000.0]}, index=["000001"])
+    assert td.import_frame(df1, t_start + 575 * 60 + 6) == 1
+
+    df_bad = pd.DataFrame({"ticktime": ["09:35:10"], "trade_date": [day], "trade": [np.nan], "vol": [1200.0], "amount_yuan": [12000.0]}, index=["000001"])
+    assert td.import_frame(df_bad, t_start + 575 * 60 + 11) == 0
+
+    df_fix = pd.DataFrame({"ticktime": ["09:35:10"], "trade_date": [day], "trade": [10.2], "vol": [1200.0], "amount_yuan": [12000.0]}, index=["000001"])
+    assert td.import_frame(df_fix, t_start + 575 * 60 + 12) == 1
+
+    df3 = pd.DataFrame({"ticktime": ["09:35:20"], "trade_date": [day], "trade": [10.3], "vol": [1300.0], "amount_yuan": [13000.0]}, index=["000001"])
+    assert td.import_frame(df3, t_start + 575 * 60 + 21) == 1
+    assert abs(float(td.raw_vol[s35, 0]) - 300.0) < 1e-3
+
+
+def test_codex_followup_cache_rolling_sig_and_completed_stamps():
+    """P2-2 复核：等长滚动缓存签名可识别；先导实时帧再补缓存时 completed_cache_stamps 正确落盘。"""
+    from ats.fusion.market_tide import MINUTES, TideDay, _cache_growth_sig
+    from ats.fusion.replay import day_bounds
+
+    day = "2026-11-27"
+    t_start, _ = day_bounds(day)
+    dtype = np.dtype([("time", "<i8"), ("open", "<f8"), ("high", "<f8"), ("low", "<f8"), ("close", "<f8"), ("volume", "<f8"), ("amount_yuan", "<f8")])
+    arr1 = np.array([(t_start + 575 * 60, 10.0, 10.1, 9.9, 10.0, 100.0, 1000.0), (t_start + 576 * 60, 10.0, 10.2, 10.0, 10.1, 100.0, 1000.0)], dtype=dtype)
+    arr2 = np.array([(t_start + 576 * 60, 10.0, 10.2, 10.0, 10.1, 100.0, 1000.0), (t_start + 577 * 60, 10.1, 10.3, 10.1, 10.2, 100.0, 1000.0)], dtype=dtype)
+    assert _cache_growth_sig({"000001": arr1}) != _cache_growth_sig({"000001": arr2})
+
+    td = TideDay(day, {"000001": ("测试", "银行")}, "2026-11-26")
+    s35 = int(np.where(MINUTES == 575)[0][0])
+    df_rt = pd.DataFrame({"ticktime": ["09:35:59"], "trade_date": [day], "trade": [10.0], "vol": [100.0], "amount_yuan": [1000.0]}, index=["000001"])
+    td.import_frame(df_rt, t_start + 576 * 60)
+    assert td.completed_cache_stamps[s35, 0] < 0
+    td.import_cache({"000001": arr1}, gap_fill_only=True)
+    assert np.any(td.completed_cache_stamps[:, 0] >= 0)
+
+
+def test_codex_followup_v3_prior_recovers_after_history_backfill():
+    """V3 复核：首次缺历史缓存空资格后，补入两天有效历史，同一工作流可恢复资格。"""
+    from ats.fusion.market_tide import TideDay
+    from ats.fusion.replay import day_bounds
+    from ats.fusion.tide_v3_shadow import TideV3Workflow
+
+    day = "2026-11-27"
+    t_start, _ = day_bounds(day)
+    td = TideDay(day, {"000001": ("测试", "银行")}, "2026-11-26")
+    wf = TideV3Workflow()
+    d0, prof0 = wf._prior(td, {}, 0)
+    assert d0 is False and len(prof0) == 0
+
+    d2, _ = day_bounds("2026-11-25")
+    d1, _ = day_bounds("2026-11-26")
+    dtype = np.dtype([("time", "<i8"), ("open", "<f8"), ("high", "<f8"), ("low", "<f8"), ("close", "<f8"), ("volume", "<f8"), ("amount_yuan", "<f8")])
+    bars = np.array(
+        [
+            (d2 + 575 * 60, 10.0, 10.0, 10.0, 10.0, 100.0, 1000.0),
+            (d2 + 576 * 60, 10.0, 10.0, 10.0, 10.0, 100.0, 1000.0),
+            (d1 + 575 * 60, 10.5, 10.5, 10.5, 10.5, 100.0, 1050.0),
+            (d1 + 576 * 60, 10.5, 10.5, 10.5, 10.5, 100.0, 1050.0),
+        ],
+        dtype=dtype,
+    )
+    d0_new, prof_new = wf._prior(td, {"000001": bars}, 0)
+    assert d0_new is True and len(prof_new) == 2
