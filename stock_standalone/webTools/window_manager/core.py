@@ -520,18 +520,33 @@ def detect_display_config_name(config_manager=None) -> str:
     - 优先级 3：临近相近多屏历史方案；
     - 优先级 4：自动规范生成符合当前物理排布的最佳新方案名称。
     """
+    single_keys = set()
+    multi_keys = set()
+    special_keys = set()
     existing_keys = set()
     if config_manager:
         try:
-            existing_keys = set(config_manager.get_resolutions())
+            single_keys = set(config_manager.get_resolutions_by_category("single_display"))
+            multi_keys = set(config_manager.get_resolutions_by_category("multi_display"))
+            special_keys = set(config_manager.get_resolutions_by_category("custom_special"))
+            existing_keys = single_keys | multi_keys | special_keys
         except Exception:
-            pass
+            try:
+                existing_keys = set(config_manager.get_resolutions())
+            except Exception:
+                pass
     if not existing_keys:
         try:
             cfg_path = get_conf_path("window_layout_config.json")
             if os.path.exists(cfg_path):
                 with open(cfg_path, "r", encoding="utf-8") as f:
                     d = json.load(f)
+                    if isinstance(d.get("single_display"), dict):
+                        single_keys.update(d["single_display"].keys())
+                    if isinstance(d.get("multi_display"), dict):
+                        multi_keys.update(d["multi_display"].keys())
+                    if isinstance(d.get("custom_special"), dict):
+                        special_keys.update(d["custom_special"].keys())
                     for cat in d.values():
                         if isinstance(cat, dict):
                             existing_keys.update(cat.keys())
@@ -547,19 +562,21 @@ def detect_display_config_name(config_manager=None) -> str:
     primary_log_w = summary["primary_logical_width"]
     ori_tag = get_screen_topology_orientation_tag(summary["monitors"])
 
-    # 1. 单屏场景 (display_num <= 1)
+    # 1. 单屏场景 (display_num <= 1)：严格限定在 single_display / custom_special 中匹配，绝不误选 multi_display
     if display_num <= 1:
+        single_pool = (single_keys | special_keys) if (single_keys or special_keys) else existing_keys
         candidates = [
             f"tdx_ths_position{primary_w}",
             f"tdx_ths_position{primary_log_w}",
             "tdx_ths_position"
         ]
         for c in candidates:
-            if c in existing_keys:
+            if c in single_pool:
                 return c
         return f"tdx_ths_position{primary_w}"
 
-    # 2. 多屏场景 (2 屏、3 屏、4 屏及以上)
+    # 2. 多屏场景 (2 屏、3 屏、4 屏及以上)：优先在 multi_display / custom_special 中匹配
+    multi_pool = (multi_keys | special_keys) if (multi_keys or special_keys) else existing_keys
     # --- [第一梯队：专属方位新配置优先] ---
     if ori_tag:
         orientation_candidates = [
@@ -581,11 +598,11 @@ def detect_display_config_name(config_manager=None) -> str:
             ])
             
         for cand in orientation_candidates:
-            if cand in existing_keys:
+            if cand in multi_pool:
                 return cand
 
         # 检查库中是否有同时包含当前分辨率数字与当前方位关键字的自定义方案
-        for key in existing_keys:
+        for key in multi_pool:
             key_lower = key.lower()
             if (str(total_log_w) in key or str(total_w) in key) and ori_tag.lower() in key_lower:
                 return key
@@ -601,14 +618,14 @@ def detect_display_config_name(config_manager=None) -> str:
     standard_candidates = [c for c in standard_candidates if c]
 
     for cand in standard_candidates:
-        if cand in existing_keys:
+        if cand in multi_pool:
             return cand
 
     # --- [第三梯队：智能容差贴合已有相近多屏方案] ---
     best_match = None
     min_diff = float("inf")
     
-    for key in existing_keys:
+    for key in multi_pool:
         m = re.search(r"(\d{4,5})", key)
         if m:
             num = int(m.group(1))
@@ -1778,14 +1795,25 @@ import pywintypes
 
 def is_same_display_config(current, saved):
     """
-    判断当前显示器配置与已保存配置是否一致
-    支持逻辑分辨率 + scale 自动匹配
+    判断当前显示器配置与已保存配置是否一致。
+    除分辨率、坐标、主屏外，必须校验缩放比例与显示器硬件标识 (pnp_id / hardware_id / model_name)，
+    防止同分辨率同缩放的不同物理显示器（如 32寸 4K 与 27寸 LG 4K）互相误匹配。
     """
     if len(current) != len(saved):
         return False
 
     def build_key(m):
-        return (m.get("width"), m.get("height"), m.get("x"), m.get("y"), bool(m.get("is_primary")))
+        return (
+            int(m.get("width", 0)),
+            int(m.get("height", 0)),
+            int(round(float(m.get("scale", 1.0)) * 100)),
+            int(m.get("x", 0)),
+            int(m.get("y", 0)),
+            bool(m.get("is_primary")),
+            str(m.get("pnp_id") or "").strip().upper(),
+            str(m.get("hardware_id") or "").strip().upper(),
+            str(m.get("model_name") or "").strip().lower(),
+        )
 
     cur_set = [build_key(m) for m in current]
     sav_set = [build_key(m) for m in saved]

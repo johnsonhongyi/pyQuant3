@@ -7317,12 +7317,20 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self._last_topology_signature = core.get_screen_topology_signature()
         rec_name = core.detect_display_config_name(self.config_manager)
         
+        info = core.get_screen_resolution_summary()
+        preferred_cat = "single_display" if info.get("display_num", 1) <= 1 else "multi_display"
         matched_index = -1
+        fallback_index = -1
         for i in range(self.cb_resolutions.count()):
             data = self.cb_resolutions.itemData(i)
             if data and data[1] == rec_name:
-                matched_index = i
-                break
+                if data[0] == preferred_cat:
+                    matched_index = i
+                    break
+                if fallback_index == -1 and data[0] in ("custom_special", preferred_cat):
+                    fallback_index = i
+        if matched_index == -1:
+            matched_index = fallback_index
                 
         if matched_index >= 0:
             self.cb_resolutions.setCurrentIndex(matched_index)
