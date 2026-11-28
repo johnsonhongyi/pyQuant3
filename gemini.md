@@ -7,6 +7,61 @@
   - **Hydrogen / Flash（执行者）**：当 **Gemini 4 Hydrogen** 可用时优先使用 Hydrogen 作为 Worker（通过 `swarm(action="add", model="gemini-4-hydrogen-high")` 或 `invoke_subagent(..., Model="flash")`），承接写代码、跑测试、批量扫描等高 Token 消耗的具体事务。
 ## 动态裁量：以质量为主、价格为辅；质量第一、效率第二。轻微修改与极高难度核心问题由 Argon 亲自操刀。
 
+## 2026-11-27 23:50 【全局潮汐V6：早盘Open≈Low/前日尾盘缩量底座+4D结构强度V3捕手(手动📌优先/四大模式)+3D右键Reset/视角持久化/个股3D叠加/双表↑↓联动】(`stock_standalone/ats/fusion/market_tide.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/tests/test_market_tide_ui_and_perf.py`)
+- [x] **【严格因果开盘守低 (Open≈Low)、高开高走与前日尾盘缩量特征底座】**（`ats/fusion/market_tide.py`）：
+  - `TideDay.insert()` 新增可选 `lows` / `opens`，`import_cache()` 自动捕获 `09:25` 集合竞价/`09:30` 首根真实开盘价与最低价（`day_open`, `_first_bar_low`），并统计前一日 `14:30` 后均量相对前日非零中位量之比（`prev_tail_vr`, `prev_tail_shrink_ratio`）；`import_frame()` 与 `_extract_frame_subset()` 同步传入实时 `open`/`low`/`high`。
+  - `calculate()` 在 `[:s_end]` 严格因果窗口计算 `run_low_ohlc`，输出逐分钟股票级 bitmask `open_low_stock`（`bit0`: `day_open - run_low <= tol` 且未破开盘且红盘；`bit1`: 高开高走）与板块占比 `open_low_ratio`，跌破开盘价即因果清零、零未来函数泄露。
+- [x] **【V3 潮汐捕手升级：手动 📌 优先 + 4D 结构强度与四大经典建仓模式】**（`ats/ui/market_tide_dialog.py`）：
+  - `compute_v3_catch_items()` 将手动 `📌` 追踪永久置顶（混合模式最多保底 3 席，仅看追踪模式 5 席），其余席位采用全向量化 **4D 结构强度打分 `SS` (0..100)**（D1 涨得早+早盘守低 + D2 带动强 + D3 走势回撤少 + D4 拉升果决稳定）识别 **🔥结构强**、**🌅早守低**、**💧缩量回**、**⚡V反弹** 四大模式，并以成分股 Jaccard `> 0.55` 自动排重；`_pick_actionable_lead()` 对 `open_low_stock` / 高开高走 / 前日尾盘缩量标的加权并在胶囊中以 `🌅` 醒目标识。
+  - 2026-11-27 真实全市场（5570 股 × 470 板块）验证：`10:05` 捕获 `电子身份证 (ss=81.5, ol=69.2%)`、`华为欧拉 (ss=80.5, ol=78.3%, 软通动力 +13.32%)`、`华为盘古 (ol=69.0%, 汉鑫科技 +20.88%)`；`13:30`/`15:00` 捕获 `华为数字能源 (ss=93.0)`、`华为欧拉 (ss=92.4)`、`华为海思概念股 (ss=90.9)`，全部零未来函数。
+- [x] **【左侧 3D 右键 Reset + 视角/模式/窗口持久化 + 双表 ↑↓ 联动与 3D 个股走势叠加】**（`ats/ui/market_tide_dialog.py`）：
+  - `TidePlot` 新增 `selected_stock` 品红发光曲线（`#ff4d94`）同车道叠加、`reset_camera()` 及深色右键菜单（`复位 3D 视角与缩放 (Reset)` / `重置捕手悬浮窗位置` / `清除叠加个股走势`）；`market_tide_ui_layout_v1` 扩展保存与恢复 `plot_angle`、`plot_tilt`、`plot_zoom`、`metric_mode`、`render_style`、`kind_filter` 及 `win_size`。
+  - `top_view` 与 `stocks_view` 接入 `currentRowChanged`（`_syncing_table_sel` 防重入锁护航），支持键盘 `↑/↓` 切换板块与成分股，同步回调 `link_stock_cb` 并在左侧 3D 画布实时叠加对应个股分时相对走势。
+- [x] **【全链路最终验证（最后一次编辑后全绿）】**：
+  - `py_compile` 与 3 个涉及文件 **UTF-8（无 BOM）** 校验通过；非 Qt 5 套件回归：**29 passed**。
+  - Qt UI + Open≈Low 因果检验 + 视角持久化 + `↑/↓` 3D 叠加 + `5,500股 × 388板块 × 242分钟` 极限压测（`tests/test_market_tide_ui_and_perf.py`）：**6 passed**（全天构建 `2101.6ms`、首帧 `77.73ms`、松手恢复 `19.36ms`、`inc_1m p95=5.01ms`、`rotate p95=8.88ms`、`scrub p95=11.64ms`、`click_detail p95=2.48ms`）。
+- [x] **【根治 3D 午休人为断层与 13:00–13:04 回放全部空白】**（`ats/fusion/market_tide.py`, `ats/ui/market_tide_dialog.py`）：
+  - `TideDay._asof()` / `_asof_with_vol_amt()` 在 `13:00` 后首个 3m 采样波段到来前无缝承接 `11:30` 前有效上午收盘价；`calculate()` 取消 `t % SPLIT < WINDOW`（`13:00–13:04`）整槽清空逻辑，5m 基准、`heat_smooth`、`tide_level`、`accel`、`sustain` 全部跨午休自然延续，不再出现 `13:00–13:04` 回放全白屏；
+  - `TidePlot._connect_edges()` 替代 4 处固定 `same_half` 断线（3D 曲面面片、网格纬线、霓虹波浪、选中板块白线与个股品红叠加线），默认跨 `11:30 → 13:00` 连续成面，仅在真实跳空超过 `max(2.2, peak * 0.65)`（个股 `max(2.5, peak * 0.75)`）时断开；实测 2026-11-27 `slot 119..128 (11:29..13:07)` 全程 `5349..5561` 股 / `465..466` 板块连续无空档，`cross_lunch_connected=[True]`，基础套件 `3 passed`。
+
+## 2026-11-27 22:55 【全局潮汐V5实战闭环：根治15点科创板VWAP断崖+悬浮可拖/可折叠捕手+可操作跟单+3D回放标记锚点+列持久化】(`stock_standalone/ats/fusion/market_tide.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/tests/test_market_tide_ui_and_perf.py`)
+- [x] **【根治 15:00 收盘瞬间断崖下杀与量比爆表（三重铁闸）】**（`ats/fusion/market_tide.py`）：
+  - **定位真因**：实时快照 `import_frame(current_df)` 将当日全天累计 `volume/amount` 当作单分钟增量写入，且 `688` 科创板实时量额存在单位错位，导致 `15:00` 槽 VWAP 瞬间翻倍（`-48%` 断崖）及 `量比 6.00x`。
+  - **三重防线落地**：① `insert()` 增加单价量纲守门员（校验 `0.70*px <= a/v <= 1.30*px`）；② `import_frame()` 引入 `_live_cum_vol / _live_cum_amt` 基线，首帧仅记基线、后续仅写单分钟严格增量差分且不覆盖分钟缓存槽；③ `calculate()` 增加 `VWAP ∈ [run_low*0.99, run_high*1.01]` 数学区间铁闸及 `_sec_turn` 12 倍离群值过滤、`vol_ratio` 稳态裁剪 `[0.05, 6.0]`。实盘 `15:00` 叠加测试 `688195` 水尺从 `-48.26%` 稳回 `+7.54%`，`光刻机` 稳守 `+5.81` 且可跟股精准挑出 `久日新材 (+12.24%)`。
+- [x] **【悬浮可拖动/可折叠 V3 捕手 + 可操作跟单筛选 + 高级标记持续跟踪】**（`ats/ui/market_tide_dialog.py`）：
+  - `TideCatchStrip` 改造为悬浮于满高 3D `TidePlot` 之上的可拖拽/可折叠卡片，内建离屏 `QPixmap` 缓存，并将 HUD 状态卡下移至左下角彻底避让。
+  - 优选核心跟单股 `_pick_actionable_lead()` 按 `🟢可跟`（未涨停、贴近 VWAP 水尺 `[-0.25%, +4.8%]`、具承接）>`🟡偏高`>`🔴封板` 分级优选；支持点击行左侧 **`📌`** 或右下 **`📌标记`** 钉住板块+标时价与核心股，拖动回放或实时演进时置顶追踪标后涨跌幅与 `守✓/破⚠` 状态，并在 3D 地形对应时刻渲染金色引导柱、菱形锚点及浮标。
+- [x] **【右侧双表跨会话列持久化 + 自动列 + 布局状态记忆】**：
+  - `top_view`（`market_tide_sector_header_v1`）与 `stocks_view`（`market_tide_stock_header_v1`）全面接入 `ats.ui.styles.setup_header_persistence`，新增顶部 **`自动列`** 按钮、表头右键菜单（自动适配列宽 / 恢复默认）以及 `market_tide_ui_layout_v1`（分割条比例、悬浮捕手坐标与折叠态跨会话恢复）。
+- [x] **【最终全量验收（最后一次编辑后全绿）】**：
+  - 非 Qt 回归（5 份套件）：**29 passed**；`py_compile` 与全部 4 个文件 **UTF-8（无 BOM）** 校验通过。
+  - Qt UI + 15:00 防断崖 + 持久化重开 + `5,500股 × 388板块 × 242分钟` 满载压测（`tests/test_market_tide_ui_and_perf.py`）：**4 passed**（全天构建 `1841.5ms`、首帧 `108.56ms`、松手恢复 `16.14ms`、`inc_1m p95=5.07ms`、`rotate p95=8.24ms`、`scrub p95=9.49ms`、`click p95=3.27ms`）。
+
+## 2026-11-27 22:26 【全局实时3D潮汐升级V4：精确昨收与VWAP水平尺底座+15m滞留V3捕手+缩量可观测线+海平面连续地形+详情直达】(`stock_standalone/ats/fusion/market_tide.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/tests/test_market_tide_ui_and_perf.py`)
+- [x] **【根治昨收锚点覆盖 Bug 与多维 VWAP 水平尺底座】**（`ats/fusion/market_tide.py`）：
+  - `TideDay.import_cache()` 改为优先以分钟缓存中前一日最后一根有效收盘覆盖旧名册 `prev_anchors`，并直接提取昨高 `prev_high` / 昨低 `prev_low` / 3日加权均价 `vwap_3d (3V)` / 5日加权均价 `vwap_5d (5V)`，根治 11/27 读到 11/25 旧锚导致早盘涨幅与强弱失真的缺陷（如 `300502 新易盛` 昨收由 `180.01` 恢复为 `189.03`、`688702 盛科通信` 恢复为 `163.60`、`002281 光迅科技` 恢复为 `79.14`）。
+  - 在 `calculate()` 与 `snapshot()` 新增全向量化因果指标：`vwap_today` / `vwap_bias_stock` / `vwap_bias`（0.0% 水平尺）、`above_vwap_ratio`、`above_multi_vwap`、`tide_level`、`lift`（谷底弹升跨度）、`vol_ratio`（按活跃成员均额消除 3m 采样错峰）、`heat_smooth`，并将 `volumes` / `amounts` 前向保鲜以填平量额 3m 空洞；基于站稳水尺+占比重算 `sustain`。
+- [x] **【左上角常驻「V3 潮汐捕手 + 缩量可观测线」与 3D 海平面连续山脉】**（`ats/ui/market_tide_dialog.py`, `ats/ui/main_window.py`）：
+  - 左上方常驻 148px `TideCatchStrip` 面板：扫描截至 `slot` 最近 15 分钟窗口生成带滞留记忆的 `💧缩量 (A1)`、`🌊弹升 (A2)`、`🔥主升 (B)` 与早盘起势捕捉，左半区带板块指标+可点击真龙头胶囊按钮（直达 `StockDetailDialog`），右半区自绘双轨可观测线（`0.0%` VWAP 水平尺虚线 + 平滑走势 + 青色缩量柱/橙色放量柱）。
+  - 3D 地形默认切换为 `VWAP水平尺 (%)`（可选 `当日潮汐% / 低洼弹升% / 5m 动能`），采用固定语义分桶稳态车道与显式 `Z=0.0` 半透明海平面，并平滑选中板块白线及标注高/低/现位点；移除 3D 区中心遮挡白条并修复暗黑 `QToolTip`。
+  - 修复表头点击排序未清除胶囊激活态的错位 Bug；更新右侧 5 胶囊（`Top5置顶 / 🔥高热 / 🌊弹升 / 💧缩量 / 📉低洼`）与 `水尺% / 当日% / 弹升% / 持续m / 量比x / 涨家%` 列，打通右下角成分股单击 `link_stock_cb` + 双击/按钮 `detail_stock_cb` (`ATSMainWindow.on_stock_clicked`) 直达。
+- [x] **【全链路验收】**（独立进程，无任何警告或跳过）：
+  - 非 Qt 回归（`test_market_tide_foundation.py` + `test_v3_package_d_gate.py` + `test_v3_strategy_package_b.py` + `test_unified_ledger_and_exit_guard.py` + `test_resonance_funnel.py`）：**29 passed**。
+  - Qt UI + 5,500 股 × 388 板块 × 242 分钟有量满载压测（`tests/test_market_tide_ui_and_perf.py`）：**3 passed**（全天构建 `1195.0ms`、首帧 `80.03ms`、松手恢复 `16.26ms`、`inc_1m p95=4.97ms`、`rotate p95=8.86ms`、`scrub p95=14.89ms`、`click p95=92.10ms`，内存增量 `109.7MB`）。
+  - 全部改动文件均校验为 **UTF-8（无 BOM）**。
+
+## 2026-11-27 21:20 【全局实时 3D 潮汐图全数据底座平滑修复、Top5 置顶+增速/持续/资金流/低洼高热交互雷达及渲染性能优化】(`stock_standalone/ats/fusion/market_tide.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/tests/test_market_tide_ui_and_perf.py`)
+- [x] **【全数据连续底座与实盘 3 分钟采样间隔防闪烁闭环】**：
+  - `ats/fusion/market_tide.py` 针对生产 `G:\minute_kline_cache.pkl` 中位 180s / p90 240s 的真实采样间隔，将保鲜窗口 `HOLD_AGE`（`MAX_AGE` 别名）收敛为 `540s`（9 分钟），彻底消除盘中跨分钟槽闪烁黑屏（`2026-11-27` 连续活跃 `232/232` 槽、`2026-11-26` `230/232` 槽，`13:44` 有效全市场 `5,561` 股 / `466` 板块），同时严守 10 分钟陈旧报价过期边界与严格无未来函数校验。
+  - 实时构建 6 维板块矩阵（`cum_heat`、`heat`、`day_pct`、`breadth`、`accel` 增速Δ5m、`flow` 资金流、`sustain` 持续m），并以 `prev_close` / `first_price` 基线统一补全 `day_pct_stock`、`amounts`、`volumes`。
+- [x] **【暗黑双模 3D 地形引擎（热力地形 + 霓虹波浪）与 Top5 置顶全交互板块雷达】**：
+  - `ats/ui/market_tide_dialog.py` 落地双渲染模式（3D 连续热力地形含底部热力投影与经纬网、霓虹波浪荧光脊线），引入 2 轮 3×3 空间平滑与 `0.21` 纵轴高度系数、最深低洼与最快增速标牌、鼠标悬停即显浮标。
+  - 右侧雷达保留**全量有效板块**并将 **Top 5 始终置顶高亮**，提供 `Top5置顶 / 🔥高热 / ⚡增速 / ⏳持续 / 🌊低洼` 快捷胶囊、板块检索与表头排序，双击成分股直接联动主窗切股。
+- [x] **【全链路性能压测达标与编码验证】**（独立进程分别验证）：
+  - 非 Qt 底座与 V3 策略门禁（`test_market_tide_foundation.py` + `test_v3_package_d_gate.py` + `test_v3_strategy_package_b.py` + `test_unified_ledger_and_exit_guard.py` + `test_resonance_funnel.py`）：**29 passed**。
+  - `5,500 股 × 388 板块 × 242 分钟` 真机可见窗口压测（`tests/test_market_tide_ui_and_perf.py`）：**2 passed**（全天构建 `574.9ms`、首帧 `86.48ms`、松手恢复 `22.45ms`、`inc_1m p95=2.47ms`、`rotate p95=11.29ms`、`scrub p95=29.94ms`、`click p95=2.96ms`，内存增量 `80.3MB`）。
+  - 全部修改文件均已核验为 **UTF-8（无 BOM）**。
+
 ## 2026-11-27 20:39 【V3方案第4-5步(工作包C+D)：3D潮汐极限性能渲染+独立顶层窗+5份打包注册+四大零容忍门禁验收】(\stock_standalone/ats/fusion/market_tide.py\, \stock_standalone/ats/ui/market_tide_dialog.py\, \stock_standalone/ats/ui/main_window.py\, \stock_standalone/tests/test_market_tide_ui_and_perf.py\, \stock_standalone/tests/test_v3_package_d_gate.py\, 5份打包脚本)
 - [x] **【先期 Commit #2 已完成】**：工作包 B 已提交本地版本 d3dd20b\（6 个文件，含双层否决、双角色与 A1/A2/B 三路线）。
 - [x] **【全局实时 3D 潮汐极限性能优化（工作包 C）】**：

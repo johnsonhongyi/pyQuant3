@@ -5,12 +5,15 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
+import pandas as pd
 from PyQt6.QtCore import QPointF, Qt
 from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from ats.fusion.market_tide import MINUTES, TideDay, TideSource
-from ats.ui.market_tide_dialog import MarketTideDialog
+from ats.fusion.replay import day_bounds
+from ats.ui.market_tide_dialog import MarketTideDialog, _metric_matrix, _pick_actionable_lead, compute_v3_catch_items
 
 _QAPP = None
 
@@ -40,58 +43,217 @@ def _build_full_scale_snapshot(n_stocks=5500, n_sectors=388):
     base_px = rng.uniform(8.0, 60.0, size=(1, n_stocks)).astype(np.float32)
     drift = rng.normal(0.0002, 0.004, size=(n_t, n_stocks)).astype(np.float32)
     px_mat = np.cumprod(1.0 + drift, axis=0) * base_px
+    vol_vec = rng.uniform(5000.0, 50000.0, size=n_stocks).astype(np.float64)
     idx_stocks = np.arange(n_stocks, dtype=np.int64)
     for t in range(n_t):
         sec = int(MINUTES[t]) * 60 + 59
-        td.insert(idx_stocks, np.full(n_stocks, sec, dtype=np.int64), px_mat[t])
+        td.insert(idx_stocks, np.full(n_stocks, sec, dtype=np.int64), px_mat[t], volumes=vol_vec)
     td.calculate()
     build_ms = (time.perf_counter() - t0) * 1000.0
     return td, td.snapshot(), build_ms
 
 
-def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
-    _get_qapp()
-    members = {f"300{i:03d}": (f"股{i}", "CPO" if i < 10 else "芯片") for i in range(20)}
-    ind_map = {f"300{i:03d}": "通信-通信设备" for i in range(10)}
-    td = TideDay("2026-11-26", members, "2026-11-25", industry_map=ind_map)
-    s5 = int(MINUTES[5]) * 60 + 59
-    s10 = int(MINUTES[10]) * 60 + 59
-    idx = np.arange(20)
-    td.insert(idx, np.full(20, s5), np.full(20, 10.0))
-    td.insert(idx, np.full(20, s10), np.where(idx < 10, 10.4, 10.1))
+def test_import_cache_overrides_stale_anchors_and_computes_vwap_rulers():
+    members = {f"300{i:03d}": (f"测试{i}", "CPO") for i in range(10)}
+    # 故意传一个过期旧昨收 8.0，验证分钟缓存有前日记录时能自动覆盖为真实昨收 10.0 并算出 3V/5V/prev_high
+    stale_anchors = {f"300{i:03d}": {"prev_close": 8.0, "prev_high": 8.5, "prev_low": 7.8} for i in range(10)}
+    td = TideDay("2026-11-27", members, "2026-11-25", prev_anchors=stale_anchors)
+
+    d_prev, _ = day_bounds("2026-11-26")
+    d_cur, _ = day_bounds("2026-11-27")
+    dtype = [("time", "i8"), ("open", "f8"), ("high", "f8"), ("low", "f8"), ("close", "f8"), ("volume", "f8")]
+    cache = {}
+    for code in members:
+        rows = [
+            (d_prev + 575 * 60, 9.8, 10.2, 9.7, 9.9, 1000.0),
+            (d_prev + 600 * 60, 9.9, 10.3, 9.8, 10.0, 2000.0),  # 真实昨收 10.0, 昨高 10.3
+            (d_cur + 572 * 60, 10.1, 10.3, 10.0, 10.2, 1200.0),
+            (d_cur + 575 * 60, 10.2, 10.5, 10.1, 10.4, 2400.0),
+            (d_cur + 578 * 60, 10.4, 10.6, 10.3, 10.5, 600.0),
+            (d_cur + 581 * 60, 10.5, 10.7, 10.4, 10.6, 500.0),
+        ]
+        cache[code] = np.array(rows, dtype=dtype)
+    td.import_cache(cache)
     td.calculate()
     snap = td.snapshot()
 
+    assert abs(float(td.prev_close[0]) - 10.0) < 1e-4
+    assert abs(float(td.prev_high[0]) - 10.3) < 1e-4
+    assert np.isfinite(snap["vwap_3d"][0]) and snap["vwap_3d"][0] > 9.8
+    # 3 分钟间隙处(slot 7, 8)应前向保持成交量 1200.0，避免出现量额空洞
+    assert snap["volumes"][7, 0] == 1200.0
+    assert snap["volumes"][8, 0] == 1200.0
+
+
+def test_live_frame_cumulative_volume_and_star_unit_mismatch_never_crash_vwap():
+    """复现 15:00 收盘注入全天累计量额与科创板错位量纲时，绝不产生 VWAP 翻倍断崖(-48%)或量比爆表。"""
+    members = {f"688{i:03d}": (f"科创{i}", "光刻机") for i in range(10)}
+    td = TideDay("2026-11-27", members, "2026-11-26")
+    d_prev, _ = day_bounds("2026-11-26")
+    d_cur, _ = day_bounds("2026-11-27")
+    dtype = [("time", "i8"), ("open", "f8"), ("high", "f8"), ("low", "f8"), ("close", "f8"), ("volume", "f8")]
+    cache = {}
+    for code in members:
+        rows = [
+            (d_prev + 895 * 60, 85.0, 86.0, 84.5, 85.28, 1000.0),
+            (d_cur + 885 * 60, 88.0, 92.0, 88.0, 90.0, 4000.0),
+            (d_cur + 888 * 60, 92.0, 96.0, 91.5, 95.0, 5000.0),
+            (d_cur + 891 * 60, 95.0, 98.5, 94.5, 98.0, 3000.0),
+            (d_cur + 894 * 60, 98.0, 101.0, 97.5, 100.5, 2500.0),
+            (d_cur + 897 * 60, 100.5, 102.34, 100.0, 102.34, 2000.0),
+        ]
+        cache[code] = np.array(rows, dtype=dtype)
+    td.import_cache(cache)
+
+    # 15:00 收到实时快照：volume 是全天累计巨量 (11518382)，且 amount 量纲故意放大 20 倍
+    codes = list(members.keys())
+    live_df = pd.DataFrame(
+        {
+            "ticktime": ["2026-11-27 15:00:00"] * len(codes),
+            "trade": [102.34] * len(codes),
+            "volume": [11518382.0] * len(codes),
+            "amount": [11518382.0 * 102.34 * 20.0] * len(codes),
+        },
+        index=codes,
+    )
+    live_df.attrs["trade_date"] = "2026-11-27"
+    td.import_frame(live_df, d_cur + 900 * 60 + 59)
+    td.calculate()
+    snap = td.snapshot()
+
+    last_slot = 241
+    vwap_last = float(td.vwap_today[last_slot, 0])
+    vb_last = float(snap["vwap_bias_stock"][last_slot, 0])
+    # VWAP 严格落在 [90.0, 102.34] 区间内，且水尺偏离仍为正，绝不会变成 -48%
+    assert 90.0 <= vwap_last <= 102.34
+    assert vb_last > 0.0
+    assert float(snap["vol_ratio"][last_slot, 0]) < 3.0
+
+
+def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
+    app = _get_qapp()
+    members = {}
+    for i in range(60):
+        c = f"300{i:03d}"
+        members[c] = (f"股{i}", f"概念{i % 6}")
+    ind_map = {f"300{i:03d}": f"行业{i % 3}" for i in range(60)}
+    td = TideDay("2026-11-26", members, "2026-11-25", industry_map=ind_map)
+    idx = np.arange(60)
+    # 构造 概念0 同时拥有 封板先锋(300000: +20%) 与 未封板贴尺可跟核心(300006: +6.5%)
+    for step_idx, (slot_i, px_base, vol_base) in enumerate(
+        ((5, 10.0, 1000.0), (8, 10.1, 1400.0), (11, 10.05, 1600.0), (14, 10.2, 800.0), (17, 10.35, 700.0))
+    ):
+        sec = int(MINUTES[slot_i]) * 60 + 59
+        px_arr = np.where(idx % 6 == 0, px_base * (1.01 + 0.008 * step_idx), px_base * (0.995 - 0.002 * step_idx))
+        if slot_i == 14:
+            px_arr[0] = 12.02  # +20.2% 已封板
+            px_arr[6] = 10.55  # +5.5% 稳步推高
+        elif slot_i == 17:
+            px_arr[0] = 12.02  # +20.2% 已封板
+            px_arr[6] = 10.78  # +7.8% 贴尺(vwap_bias约+3.9% <= 4.8%)高流动性可跟核心
+        td.insert(idx, np.full(60, sec), px_arr, volumes=np.where(idx == 6, vol_base * 8.0, vol_base))
+    td.calculate()
+    snap = td.snapshot()
+
+    # 校验“可操作跟单”选股优先挑出未封板可跟核心 300006 而非已封板 300000
+    c0_sid = snap["sectors"].index("概念0")
+    l_code, _l_name, _l_pct, _l_px, l_op = _pick_actionable_lead(snap, c0_sid, snap["latest"])
+    assert l_code == "300006" and l_op == "可跟"
+
+    cfg_path = str(tmp_path / "tide_ui_persist.json")
     linked = []
+    detailed = []
     fake_host = object()
     src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
     dlg = MarketTideDialog(
         parent=fake_host,
         source=src,
         link_stock_cb=lambda c, n: linked.append((c, n)),
+        detail_stock_cb=lambda c, n: detailed.append((c, n)),
+        config_storage_path=cfg_path,
     )
     assert dlg.parent() is None
+    # 悬浮捕手父控件应为 3D 画布，且支持折叠和拖拽位置保持
+    assert dlg.catch_strip.parent() is dlg.plot
 
     dlg.frame = snap
     dlg._rebuild_sector_combo()
     dlg.slider.setMaximum(max(0, snap["latest"]))
     dlg.slider.setValue(snap["latest"])
     dlg._draw()
-    assert dlg.top.rowCount() >= 2
+    dlg.show()
+    app.processEvents()
+
+    # 1. 不再只显示 Top5，而是全部可见板块且 Top5 置顶高亮
+    assert dlg.top.rowCount() == len(snap["sectors"])
+    assert str(dlg.top.data(dlg.top.index(0, 0))).startswith("★1")
+    # 悬浮 V3 潮汐捕手应捕捉到至少 1 条记录，点 📌 标记可在拖动时间轴后持续跟踪
+    assert len(dlg.catch_strip.items) >= 1
+    first_item = dlg.catch_strip.items[0]
+    dlg.catch_strip.stock_detail_requested.emit(first_item["lead_code"], first_item["lead_name"])
+    assert len(detailed) == 1 and detailed[0][0] == first_item["lead_code"]
+
+    dlg.slider.setValue(11)
+    dlg._draw()
+    pin_target = dict(dlg.catch_strip.items[0])
+    dlg._toggle_pin_from_item(pin_target)
+    assert pin_target["sid"] in dlg.pinned_tracks
+    assert dlg.catch_strip.items[0]["pinned"] is True
+    # 拖回到 17 槽后标记仍然置顶跟踪且 3D 渲染锚点正常工作
+    dlg.slider.setValue(17)
+    dlg._draw()
+    dlg.plot.repaint()
+    assert dlg.catch_strip.items[0]["sid"] == pin_target["sid"] and dlg.catch_strip.items[0]["pinned"] is True
+
+    # 拖拽移动 & 折叠
+    dlg.catch_strip.move(48, 36)
+    dlg.catch_strip.set_collapsed(True, emit_sig=True)
+    assert dlg.catch_strip.height() == dlg.catch_strip.COLLAPSED_H
+    dlg.catch_strip.set_collapsed(False, emit_sig=True)
+
+    # 2. 低洼 / 缩量预设切换 + 自动列 + 关闭后跨会话持久化恢复
+    dlg._set_sector_preset("trough")
+    cur_mat, _ = _metric_matrix(snap, dlg.metric_box.currentData() or "vwap_bias")
+    v_first = float(cur_mat[snap["latest"], dlg.top.rows[0][0]])
+    v_last = float(cur_mat[snap["latest"], dlg.top.rows[-1][0]])
+    assert v_first <= v_last
+
+    dlg._set_sector_preset("shrink")
+    assert dlg._preset_btns["shrink"].isChecked()
+    dlg._on_sector_header_clicked(3)
+    assert not any(btn.isChecked() for btn in dlg._preset_btns.values())
+
+    dlg._auto_fit_tables(save=True)
+    dlg.top_view.setColumnWidth(1, 177)
+    dlg.stocks_view.setColumnWidth(1, 111)
 
     dlg.kind_filter.setCurrentIndex(dlg.kind_filter.findData("industry"))
-    assert dlg.top.rowCount() == 1
-    assert "[行业]通信-通信设备" in str(dlg.top.data(dlg.top.index(0, 0)))
+    assert dlg.top.rowCount() == 3
+    assert "[行业]" in str(dlg.top.data(dlg.top.index(0, 1)))
 
-    dlg._on_stock_double_clicked(dlg.stocks.index(0, 0))
+    # 3. 霓虹波浪 / 热力地形双模切换 + 成分股单击联动 / 双击直达详情
+    dlg.style_box.setCurrentIndex(dlg.style_box.findData("wave"))
+    dlg.plot.repaint()
+    dlg.style_box.setCurrentIndex(dlg.style_box.findData("surface"))
+    dlg.plot.repaint()
+
+    dlg._on_stock_clicked(dlg.stocks.index(0, 0))
     assert len(linked) == 1 and linked[0][0].startswith("300")
+    dlg._on_stock_double_clicked(dlg.stocks.index(0, 0))
+    assert len(detailed) == 2 and detailed[1][0].startswith("300")
 
+    # 4. 点击 3D 地形节点直接命中对应板块
     dlg.kind_filter.setCurrentIndex(0)
-    dlg.plot.resize(700, 500)
-    xx, yy, _ys, _c, _pr, _pk, _vi, _bi, top_ids, _lines = dlg.plot._geometry()
-    assert len(top_ids) >= 1
-    target_k = int(top_ids[0])
-    pt = QPointF(float(xx[target_k, -1]), float(yy[target_k, -1]))
+    dlg._set_sector_preset("all")
+    dlg.plot.resize(760, 600)
+    dlg.plot.repaint()
+    geom = dlg.plot._geometry()
+    xx, yy, _z, _zs, valid, _tk, lane_sids, *_ = geom
+    r0 = 0
+    c0 = int(np.flatnonzero(valid[r0])[-1])
+    target_sid = int(lane_sids[r0])
+    pt = QPointF(float(xx[r0, c0]), float(yy[r0, c0]))
     picked = []
     dlg.plot.picked.connect(picked.append)
     ev_press = QMouseEvent(
@@ -102,15 +264,24 @@ def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
     )
     dlg.plot.mousePressEvent(ev_press)
     dlg.plot.mouseReleaseEvent(ev_rel)
-    assert picked == [target_k]
+    assert picked == [target_sid]
 
     dlg.close()
     assert dlg._closing is True
     assert not dlg.timer.isActive()
     assert dlg.frame is None
 
+    # 5. 验证二次打开窗口自动恢复用户调整的列宽与悬浮捕手坐标
+    dlg2 = MarketTideDialog(parent=fake_host, source=src, config_storage_path=cfg_path)
+    dlg2.show()
+    app.processEvents()
+    assert dlg2.top_view.columnWidth(1) == 177
+    assert dlg2.stocks_view.columnWidth(1) == 111
+    assert dlg2.catch_strip.x() == 48 and dlg2.catch_strip.y() == 36
+    dlg2.close()
 
-def test_market_tide_5500_stocks_388_sectors_extreme_performance():
+
+def test_market_tide_5500_stocks_388_sectors_extreme_performance(tmp_path):
     app = _get_qapp()
     import psutil
 
@@ -122,7 +293,7 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance():
     assert len(snap["codes"]) == 5500
     assert n_sec >= 380
 
-    # 1. 后台单分钟全市场 5500 股增量更新 + 重算 + snapshot（严格递增 observed 确保每次真实计算）
+    # 1. 后台单分钟全市场 5500 股增量更新 + 重算 + snapshot
     inc_times = []
     idx_stocks = np.arange(5500, dtype=np.int64)
     base_px = np.full(5500, 15.0, dtype=np.float64)
@@ -141,11 +312,10 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance():
         _ = td.snapshot()
         inc_times.append((time.perf_counter() - t0) * 1000.0)
 
-    # 2. 真实显示 Qt 窗口（使用隔离空 TideSource 防止后台加载生产大缓存干扰帧率计时）
     iso_src = TideSource(include_industry=False)
     iso_src.refresh = lambda *a, **kw: ((), None)
-    dlg = MarketTideDialog(parent=None, source=iso_src)
-    dlg.resize(1100, 660)
+    dlg = MarketTideDialog(parent=None, source=iso_src, config_storage_path=str(tmp_path / "perf_ui.json"))
+    dlg.resize(1320, 780)
     dlg.show()
     app.processEvents()
 
@@ -160,14 +330,14 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance():
     app.processEvents()
     cold_first_frame_ms = (time.perf_counter() - t_cold0) * 1000.0
 
-    # 3. 拖拽旋转 30 帧（真实 LOD 投影 + QPixmap 背景光栅化 + 前景加亮）
+    # 2. 拖拽旋转 30 帧（3D 地形曲面 LOD）
     rot_times = []
     for i in range(30):
         t0 = time.perf_counter()
         dlg.plot.begin_lod_interaction()
         dlg.plot.angle += 0.025
         dlg.plot.tilt = 0.45 + 0.005 * (i % 10)
-        dlg.plot._proj_cache = None
+        dlg.plot._mesh_cache = None
         dlg.plot.repaint()
         rot_times.append((time.perf_counter() - t0) * 1000.0)
 
@@ -176,7 +346,7 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance():
     dlg.plot.repaint()
     restore_full_ms = (time.perf_counter() - t_rest0) * 1000.0
 
-    # 4. 连续拖轴时间游标 25 帧（模拟滑块拖动 LOD 联动 + Top 5 + 成分股表重排 + 3D 绘制）
+    # 3. 连续拖轴时间游标 25 帧（含 Top5 置顶全板块表 + 成分股表 + 3D 地形）
     scrub_times = []
     for slot in range(180, 205):
         t0 = time.perf_counter()
@@ -186,14 +356,16 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance():
         app.processEvents()
         scrub_times.append((time.perf_counter() - t0) * 1000.0)
 
-    # 5. 点击命中测试 + 切换板块成分股明细表 15 次
+    # 4. 点击命中测试 + 切换板块成分股明细表 15 次
     click_times = []
-    xx, yy, _ys, conn, _pr, _pk, _vi, _bi, top_ids, _lines = dlg.plot._geometry()
-    target_pt = QPointF(float(xx[int(top_ids[0]), -1]), float(yy[int(top_ids[0]), -1]))
+    geom = dlg.plot._geometry()
+    xx, yy, _z, _zs, valid, *_ = geom
+    c_last = int(np.flatnonzero(valid[0])[-1])
+    tx, ty = float(xx[0, c_last]), float(yy[0, c_last])
     for i in range(15):
         sec_id = (i * 19) % n_sec
         t0 = time.perf_counter()
-        _ = dlg.plot._hit_test_indices(xx, yy, conn, np.arange(n_sec, dtype=np.int32), target_pt.x(), target_pt.y(), 81.0)
+        _ = dlg.plot._hit_lane(tx, ty)
         dlg._select_sector_by_id(sec_id)
         dlg.plot.repaint()
         app.processEvents()
@@ -211,11 +383,11 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance():
     clk_p50, clk_p95, clk_p99 = _stats(click_times)
 
     print(
-        f"\n[MarketTide 实测基准 5500股x{n_sec}板块x242分钟] "
-        f"全天构建={build_ms:.1f}ms | 首帧全精度={cold_first_frame_ms:.2f}ms | 松手恢复={restore_full_ms:.2f}ms | 内存增量={rss_delta_mb:.1f}MB\n"
+        f"\n[MarketTide 3D地形实测基准 5500股x{n_sec}板块x242分钟] "
+        f"全天构建={build_ms:.1f}ms | 首帧={cold_first_frame_ms:.2f}ms | 松手恢复={restore_full_ms:.2f}ms | 内存增量={rss_delta_mb:.1f}MB\n"
         f"  inc_1m(5500股增量):   p50={inc_p50:.2f}ms, p95={inc_p95:.2f}ms, p99={inc_p99:.2f}ms\n"
-        f"  rotate(LOD旋转):     p50={rot_p50:.2f}ms, p95={rot_p95:.2f}ms, p99={rot_p99:.2f}ms\n"
-        f"  scrub(拖轴+双表):    p50={scr_p50:.2f}ms, p95={scr_p95:.2f}ms, p99={scr_p99:.2f}ms\n"
+        f"  rotate(3D地形LOD):   p50={rot_p50:.2f}ms, p95={rot_p95:.2f}ms, p99={rot_p99:.2f}ms\n"
+        f"  scrub(拖轴+全板块表): p50={scr_p50:.2f}ms, p95={scr_p95:.2f}ms, p99={scr_p99:.2f}ms\n"
         f"  click_detail(命中):  p50={clk_p50:.2f}ms, p95={clk_p95:.2f}ms, p99={clk_p99:.2f}ms"
     )
 
@@ -224,3 +396,182 @@ def test_market_tide_5500_stocks_388_sectors_extreme_performance():
     assert scr_p95 <= 33.0
     assert clk_p95 <= 100.0
     dlg.close()
+
+
+def test_open_low_and_4d_structural_strength_catch_strip():
+    """验证 Open≈Low 严格因果性（跌破即失效）、前日尾盘缩量、4D 结构强度排序、手动📌置顶及重叠去重。"""
+    members = {}
+    # 构造 5 个板块：
+    # S0 守低主升(0..9): 09:25 开盘=最低，早盘稳步推高，极低回撤，前日尾盘缩量
+    # S1 同门影子(0..7 + 10..11): 与 S0 共享 8 股(Jaccard = 8/12 = 0.67 > 0.55)验证重叠去重
+    # S2 冲高杂毛(12..21): 早盘拉高后大幅回撤破位(先守低后破开盘价)
+    # S3 尾缩蓄势(22..31): 昨日尾盘明显缩量 + 日内温和抬升
+    # S4 独立支线(32..41): 独立抬升主线
+    for i in range(42):
+        c = f"002{i:03d}"
+        if i < 10:
+            tags = ["守低主升", "同门影子"] if i < 8 else ["守低主升"]
+        elif i < 12:
+            tags = ["同门影子"]
+        elif i < 22:
+            tags = ["冲高杂毛"]
+        elif i < 32:
+            tags = ["尾缩蓄势"]
+        else:
+            tags = ["独立支线"]
+        members[c] = (f"标{i}", ";".join(tags))
+
+    td = TideDay("2026-11-27", members, "2026-11-26")
+    d_prev, _ = day_bounds("2026-11-26")
+    d_cur, _ = day_bounds("2026-11-27")
+    dtype = [("time", "i8"), ("open", "f8"), ("high", "f8"), ("low", "f8"), ("close", "f8"), ("volume", "f8")]
+    cache = {}
+    slots_m = [565] + list(range(570, 655, 3))
+    for i, c in enumerate(td.codes):
+        rows = [
+            (d_prev + 600 * 60, 10.0, 10.1, 9.9, 10.0, 2000.0),
+            (d_prev + 885 * 60, 10.0, 10.05, 9.95, 10.0, 700.0 if (i < 10 or i >= 22) else 3200.0),
+        ]
+        for st_idx, m in enumerate(slots_m):
+            if i < 10:
+                # 09:25 开盘=最低=10.08 且一路稳步抬升无明显回撤
+                px = 10.08 + st_idx * 0.025
+                lo = px if st_idx == 0 else px - 0.005
+                vol = 3000.0 if i == 0 else 1500.0
+            elif i < 12:
+                px = 10.02 + st_idx * 0.012
+                lo = px - 0.02
+                vol = 1200.0
+            elif i < 22:
+                # 前 6 根守低拉升，之后深回撤跌破开盘价 10.10 到 9.65
+                px = 10.10 + st_idx * 0.08 if st_idx <= 5 else 10.50 - (st_idx - 5) * 0.045
+                lo = px if st_idx <= 5 else min(px, 9.65)
+                vol = 1800.0
+            elif i < 32:
+                px = 10.05 + st_idx * 0.014
+                lo = px - 0.04
+                vol = 900.0
+            else:
+                px = 10.04 + st_idx * 0.016
+                lo = px - 0.03
+                vol = 1100.0
+            rows.append((d_cur + m * 60, px, px + 0.02, lo, px, vol))
+        cache[c] = np.array(rows, dtype=dtype)
+
+    td.import_cache(cache)
+    td.calculate()
+    snap = td.snapshot()
+
+    s0 = snap["sectors"].index("守低主升")
+    s1 = snap["sectors"].index("同门影子")
+    s2 = snap["sectors"].index("冲高杂毛")
+    # S2 在早盘 slot 6 曾满足 open≈low，到 slot 76(10:46) 跌破开盘价后必须因果清零
+    assert snap["open_low_ratio"][6, s2] > 50.0
+    assert snap["open_low_ratio"][76, s2] == 0.0
+    assert snap["open_low_ratio"][76, s0] == 100.0
+    assert snap["prev_tail_shrink_ratio"][s0] == 100.0
+
+    # 龙头筛选：002000 与其余守低主升股同处可跟区间时，流动性更强的 002000 胜出
+    lc, _ln, _lp, _px, op = _pick_actionable_lead(snap, s0, 76)
+    assert lc == "002000" and op == "可跟"
+
+    items = compute_v3_catch_items(snap, 76)
+    sids_out = [it["sid"] for it in items]
+    assert s0 in sids_out
+    # Jaccard 重叠 > 0.55 的 同门影子 不应与 守低主升 同时刷屏（总候选中非重复制胜）
+    assert not (s0 in sids_out and s1 in sids_out)
+    item_s0 = next(it for it in items if it["sid"] == s0)
+    assert item_s0["struct_score"] >= 55.0
+    assert item_s0["lead_open_low"] is True
+    # 冲高回落杂毛 结构分必须显著低于 守低主升
+    if s2 in sids_out:
+        item_s2 = next(it for it in items if it["sid"] == s2)
+        assert item_s0["struct_score"] > item_s2["struct_score"]
+
+    # 手动 📌 置顶优先级验证
+    pin = {s2: {"sid": s2, "pin_slot": 6, "pin_time_str": "09:36", "pin_sec_pct": 1.0, "lead_code": "002012", "lead_name": "标12", "pin_lead_px": 10.2, "op_state": "可跟"}}
+    items_pin = compute_v3_catch_items(snap, 76, pinned_tracks=pin)
+    assert items_pin[0]["sid"] == s2 and items_pin[0]["pinned"] is True
+
+
+def test_3d_camera_persistence_right_click_reset_and_keyboard_stock_overlay(tmp_path):
+    """验证 3D 相机/模式/窗口持久化、右键 Reset 菜单及右侧双表上下键联动 + 3D 个股曲线叠加。"""
+    app = _get_qapp()
+    members = {f"600{i:03d}": (f"测试{i}", f"主线{i % 3}") for i in range(30)}
+    td = TideDay("2026-11-27", members, "2026-11-26")
+    idx = np.arange(30)
+    for step_idx, s in enumerate((5, 8, 11, 14, 17)):
+        sec = int(MINUTES[s]) * 60 + 59
+        td.insert(idx, np.full(30, sec), np.full(30, 10.0) * (1.0 + 0.01 * step_idx + (idx % 3) * 0.005))
+    td.calculate()
+    snap = td.snapshot()
+
+    cfg_path = str(tmp_path / "tide_cam_persist.json")
+    linked = []
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+
+    dlg = MarketTideDialog(
+        parent=None,
+        source=src,
+        link_stock_cb=lambda c, n: linked.append((c, n)),
+        config_storage_path=cfg_path,
+    )
+    dlg.frame = snap
+    dlg._rebuild_sector_combo()
+    dlg.slider.setMaximum(snap["latest"])
+    dlg.slider.setValue(snap["latest"])
+    dlg._draw()
+    dlg.show()
+    app.processEvents()
+
+    # 1. 上下键切换成分股联动回调 + 左侧 3D 个股叠加
+    dlg.stocks_view.setFocus()
+    row0_idx = dlg.stocks.index(0, 0)
+    dlg.stocks_view.setCurrentIndex(row0_idx)
+    app.processEvents()
+    first_stk = dlg.plot.selected_stock
+    assert first_stk >= 0
+    QTest.keyClick(dlg.stocks_view, Qt.Key.Key_Down)
+    app.processEvents()
+    second_stk = dlg.plot.selected_stock
+    assert second_stk >= 0 and second_stk != first_stk
+    assert len(linked) >= 2
+    dlg.plot.repaint()
+
+    # 清除叠加个股后清空选中
+    dlg._on_clear_stock_overlay()
+    assert dlg.plot.selected_stock == -1
+
+    # 上下键切换板块表
+    sec_before = dlg.sector.currentData()
+    dlg.top_view.setFocus()
+    dlg.top_view.setCurrentIndex(dlg.top.index(0, 0))
+    QTest.keyClick(dlg.top_view, Qt.Key.Key_Down)
+    app.processEvents()
+    assert dlg.sector.currentData() != sec_before
+
+    # 2. 修改 3D 视角/缩放、显示模式与窗口大小并关闭
+    dlg.plot.set_camera(-1.05, 0.72, 1.42)
+    dlg.style_box.setCurrentIndex(dlg.style_box.findData("wave"))
+    dlg.metric_box.setCurrentIndex(dlg.metric_box.findData("lift"))
+    dlg.resize(1460, 860)
+    app.processEvents()
+    dlg.close()
+
+    # 3. 二次打开自动加载 3D 相机视角/模式/窗口尺寸，并验证 reset_camera 复位
+    dlg2 = MarketTideDialog(parent=None, source=src, config_storage_path=cfg_path)
+    dlg2.show()
+    app.processEvents()
+    assert abs(dlg2.plot.angle - (-1.05)) < 1e-3
+    assert abs(dlg2.plot.tilt - 0.72) < 1e-3
+    assert abs(dlg2.plot.zoom - 1.42) < 1e-3
+    assert dlg2.style_box.currentData() == "wave"
+    assert dlg2.metric_box.currentData() == "lift"
+    assert dlg2.width() == 1460 and dlg2.height() == 860
+
+    dlg2.plot.reset_camera()
+    assert abs(dlg2.plot.angle - (-0.68)) < 1e-3
+    assert abs(dlg2.plot.tilt - 0.56) < 1e-3
+    assert abs(dlg2.plot.zoom - 1.08) < 1e-3
+    dlg2.close()

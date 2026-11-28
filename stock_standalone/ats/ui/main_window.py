@@ -9031,6 +9031,7 @@ class ATSMainWindow(QMainWindow):
                 parent=None,
                 df_provider=lambda: getattr(self, "current_df", None),
                 link_stock_cb=lambda c, n="": self.link_stock(c, n),
+                detail_stock_cb=lambda c, n="": self.on_stock_clicked(c, n),
             )
         dialog.showNormal()
         dialog.raise_()
