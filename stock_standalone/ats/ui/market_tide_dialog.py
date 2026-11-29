@@ -4592,7 +4592,20 @@ class MarketTideDialog(QDialog):
         elif frame is not None:
             self._update_market_window_title(frame, self.slider.value())
         if frame is not None:
+            self._push_frame_to_multiday(frame)
             self.day_ready.emit(str(frame.get('day', '')))
+
+    def _push_frame_to_multiday(self, frame):
+        existing = getattr(self, '_multiday_dialog', None)
+        if existing is None or frame is None:
+            return
+        try:
+            from PyQt6.sip import isdeleted
+            if isdeleted(existing) or not existing.isVisible():
+                return
+            existing.ingest_live_frame(frame)
+        except Exception:
+            pass
 
     def _status(self):
         if self.frame is None:

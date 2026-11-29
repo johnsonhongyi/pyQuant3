@@ -121,14 +121,22 @@ class _Result(QObject):
 
 
 class _Loader(QRunnable):
-    def __init__(self, days, root, path, industry, tdx, result, cancelled):
+    def __init__(self, days, root, path, industry, tdx, result, cancelled, memory_cache_provider=None):
         super().__init__()
         self.days, self.root, self.path = days, root, path
         self.industry, self.tdx, self.result, self.cancelled = industry, tdx, result, cancelled
+        self.memory_cache_provider = memory_cache_provider
 
     def run(self):
         try:
-            cache = load_minute_cache(self.path or default_cache_path())
+            cache = {}
+            if self.memory_cache_provider is not None:
+                try:
+                    cache = self.memory_cache_provider() or {}
+                except Exception:
+                    cache = {}
+            if not cache:
+                cache = load_minute_cache(self.path or default_cache_path())
             if not cache:
                 raise ValueError('分钟缓存为空或不可读取')
             rows = load_days(self.days, cache, self.root, self.industry, self.tdx, self.cancelled,
@@ -419,6 +427,7 @@ class MultiDayDialog(QDialog):
                            'QPushButton:checked{background:#194466;border-color:#38bdf8;color:#ffffff;}')
         self.days = tuple(sorted(set(days)))
         self.source_config = (source.root or get_app_root(), source.path, source.include_industry, source.enable_tdx)
+        self._memory_cache_provider = getattr(source, 'memory_cache_provider', None)
         self._config_storage_path = config_storage_path or getattr(parent, '_config_storage_path', None)
         self._cancel = threading.Event()
         self._loading = False
@@ -585,7 +594,8 @@ class MultiDayDialog(QDialog):
         self.plot.set_view([], self._current_sector_key(), self.metric.currentData(), 0,
                            continuous=self.continuous_btn.isChecked())
         self.status.setText('正在读取多日分钟缓存…')
-        self._job = _Loader(days, *self.source_config, self.result, self._cancel)
+        self._job = _Loader(days, *self.source_config, self.result, self._cancel,
+                            memory_cache_provider=self._memory_cache_provider)
         QThreadPool.globalInstance().start(self._job)
 
     def _loaded(self, payload):
@@ -625,7 +635,80 @@ class MultiDayDialog(QDialog):
         self.slider.blockSignals(False)
         self._update_view()
 
-    def _update_view(self, *_args):
+    def ingest_live_frame(self, frame):
+        """
+        接收主视图实盘/最新帧增量更新：
+        - 若对应交易日已在 rows 中，O(1) 刷新该日矩阵与有效分钟数；
+        - 若是新开盘日（如 09:25/09:30 首帧到达），自动追加到多日序列末尾；
+        - 若用户当前停在最新末尾（跟随实盘态），游标自动推进，且不反向触发 _link_timer 避免打断主视图 follow。
+        """
+        if not frame or self._loading:
+            return
+        day = str(frame.get('day') or '').strip()
+        if not day:
+            return
+        sectors = tuple(frame.get('sectors') or ())
+        arrays = {key: frame[key].copy() for key in _ARRAY_KEYS if key in frame and frame[key] is not None}
+        if not arrays:
+            return
+        market = {key: _market_mean_series(mat) for key, mat in arrays.items()}
+        latest = int(frame.get('latest', -1))
+        new_row = dict(
+            day=day,
+            sectors=sectors,
+            arrays=arrays,
+            market=market,
+            latest=latest,
+            samples=int(frame.get('sample_minutes', max(0, latest + 1) if latest >= 0 else 0)),
+            stocks=int(frame.get('sample_stocks', 0)),
+            total=int(frame.get('sample_total', len(frame.get('codes') or ()))),
+            roster=str(frame.get('roster', '')),
+            error='' if latest >= 0 else '等待分钟采样',
+        )
+
+        # 记录更新前是否处于“跟随最新有效点”状态
+        old_total = max(0, len(self.rows) * len(MINUTES) - 1)
+        old_tail = old_total
+        for i in range(len(self.rows) - 1, -1, -1):
+            if self.rows[i]['latest'] >= 0:
+                old_tail = i * len(MINUTES) + int(self.rows[i]['latest'])
+                break
+        at_live_tail = (not self.play.isChecked()) and (self.slider.value() >= max(0, old_tail - 1))
+
+        replaced = False
+        for i, row in enumerate(self.rows):
+            if row['day'] == day:
+                self.rows[i] = new_row
+                replaced = True
+                break
+        if not replaced:
+            if not self.rows or day > self.rows[-1]['day']:
+                self.rows.append(new_row)
+            else:
+                # 非末尾历史日仅在已存在时更新，避免打乱既有排序
+                return
+            if day not in self.days:
+                self.days = tuple(sorted(set(self.days) | {day}))
+                cur_start = self.start_day.currentData()
+                self.start_day.blockSignals(True)
+                self.start_day.clear()
+                for d in reversed(self.days):
+                    self.start_day.addItem(d, d)
+                idx = self.start_day.findData(cur_start)
+                if idx >= 0:
+                    self.start_day.setCurrentIndex(idx)
+                self.start_day.blockSignals(False)
+
+        total_slots = max(0, len(self.rows) * len(MINUTES) - 1)
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, total_slots)
+        if at_live_tail and latest >= 0:
+            new_tail = (len(self.rows) - 1) * len(MINUTES) + latest
+            self.slider.setValue(min(max(0, new_tail), total_slots))
+        self.slider.blockSignals(False)
+        self._update_view(emit_link=False)
+
+    def _update_view(self, *_args, emit_link=True):
         if not self.rows:
             return
         index = self.slider.value()
@@ -644,7 +727,8 @@ class MultiDayDialog(QDialog):
                                '仅用历史缓存，不含实时盘口；开启「连续梯度」时跨日链式累计展现多日潮汐梯度。')
         self.plot.set_view(self.rows, sec_key, self.metric.currentData(), index,
                            continuous=self.continuous_btn.isChecked())
-        self._link_timer.start()
+        if emit_link:
+            self._link_timer.start()
 
     def _emit_position(self):
         if self.rows:

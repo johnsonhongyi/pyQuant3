@@ -1582,3 +1582,56 @@ def test_multiday_seamless_cross_day_sync_no_blanking(tmp_path):
 
     md.close()
     main_dlg.close()
+
+
+def test_multiday_live_open_and_incremental_append(tmp_path):
+    from types import SimpleNamespace
+    from ats.fusion.market_tide import MINUTES
+    from ats.ui.market_tide_multiday import MultiDayDialog
+
+    app = _get_qapp()
+    _, snap_hist, _ = _build_full_scale_snapshot(n_stocks=40, n_sectors=12, n_slots=15)
+    snap_hist = dict(snap_hist, day="2026-11-26", latest=14)
+    snap_live_1 = dict(snap_hist, day="2026-11-27", latest=2)
+    snap_live_2 = dict(snap_hist, day="2026-11-27", latest=8)
+
+    src_md = SimpleNamespace(root=str(tmp_path), path=None, include_industry=False, enable_tdx=False)
+    md = MultiDayDialog(("2026-11-26",), src_md, "", "vwap_bias", config_storage_path=str(tmp_path / "ui.json"))
+    linked = []
+    md.position_selected.connect(lambda *a: linked.append(a))
+
+    # 1. 盘前已加载历史日 2026-11-26，游标停在历史日末尾
+    md._loaded(([dict(
+        day="2026-11-26",
+        sectors=tuple(snap_hist["sectors"]),
+        arrays={k: snap_hist[k].copy() for k in ("vwap_bias", "tide_level", "lift", "heat_smooth", "flow", "day_pct")},
+        market={},
+        latest=14,
+        samples=15,
+        stocks=40,
+        total=40,
+        roster="2026-11-25",
+        error="",
+    )], ""))
+    assert len(md.rows) == 1 and md.slider.value() == 14
+
+    # 2. 开盘后收到今日 2026-11-27 首帧：自动追加为最新交易日，游标自动跟随且不反向触发联动
+    linked.clear()
+    md.ingest_live_frame(snap_live_1)
+    assert len(md.rows) == 2 and md.rows[-1]["day"] == "2026-11-27"
+    assert md.slider.value() == len(MINUTES) + 2
+    app.processEvents()
+    assert not linked
+
+    # 3. 盘中增量更新 latest=8：自动向前推进游标
+    md.ingest_live_frame(snap_live_2)
+    assert md.rows[-1]["latest"] == 8
+    assert md.slider.value() == len(MINUTES) + 8
+
+    # 4. 用户手动拖回历史回放时，新实盘帧到来仅更新数据，不强行拉走游标
+    md.slider.setValue(3)
+    snap_live_3 = dict(snap_hist, day="2026-11-27", latest=12)
+    md.ingest_live_frame(snap_live_3)
+    assert md.rows[-1]["latest"] == 12
+    assert md.slider.value() == 3
+    md.close()
