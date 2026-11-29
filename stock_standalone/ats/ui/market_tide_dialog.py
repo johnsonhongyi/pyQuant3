@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -22,9 +23,10 @@ except Exception:
 try:
     from ats.ui.styles import load_config_node as _load_cfg_node
     from ats.ui.styles import save_config_nodes as _save_cfg_nodes
+    from ats.ui.styles import save_config_nested_nodes as _save_cfg_nested
     from ats.ui.styles import setup_header_persistence as _setup_hdr_persist
 except Exception:
-    _load_cfg_node = _save_cfg_nodes = _setup_hdr_persist = None
+    _load_cfg_node = _save_cfg_nodes = _save_cfg_nested = _setup_hdr_persist = None
 
 try:
     from sys_utils import get_app_root, get_conf_path
@@ -36,12 +38,19 @@ from ats.fusion.tide_discovery import (
     SECTOR_TIERS, SIGNAL_LABELS, STOCK_PHASES, STOCK_TIERS,
     discovery_rank, industry_launch_candidates, recent_launches, signal_at, signals_at,
 )
-from ats.ui.market_tide_multiday import REPLAY_OPENING_MINUTES, STOCK_TRACK_KEYS, chain_stock_series, opening_bridges
+from ats.ui.market_tide_multiday import (
+    LIVE_WATER_DEFAULT_DAYS, LIVE_WATER_MAX_DAYS, LIVE_WATER_METRICS,
+    REPLAY_OPENING_MINUTES, STOCK_TRACK_KEYS, LiveWaterHistory,
+    chain_stock_series, opening_bridges,
+)
+from ats.ui.market_tide_stock_catch import StockCatchDialog
 from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
 
 log = logging.getLogger(__name__)
 TOP_COLORS = ('#ff5e57', '#ff9f43', '#38bdf8', '#2ecc71', '#c084fc')
 STOCK_OVERLAY_COLORS = ('#ff4d94', '#a78bfa', '#f59e0b', '#22d3ee', '#34d399', '#fb7185', '#60a5fa')
+_TIDE_FAVORITES_NODE = 'market_tide_stock_favorites_v1'
+_STOCK_CODE_PATTERN = re.compile(r'(?<![0-9])[0-9]{6}(?![0-9])')
 
 
 def _replay_previous_day(terrain, slot):
@@ -1201,6 +1210,7 @@ class TidePlot(QWidget):
     picked = pyqtSignal(int)
     stock_picked = pyqtSignal(int)
     stock_double_picked = pyqtSignal(int)
+    tide_favorite_toggled = pyqtSignal(str)
     lod_finished = pyqtSignal()
     camera_changed = pyqtSignal(float, float, float)
     view_presets_changed = pyqtSignal(dict)
@@ -1211,6 +1221,7 @@ class TidePlot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(360, 260)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.setMouseTracking(True)
         self.data: Optional[dict] = None
         self.replay = None
@@ -1220,6 +1231,7 @@ class TidePlot(QWidget):
         self.selected_stock: int = -1
         self.selected_stocks: List[int] = []
         self._pinned_stock_codes = set()
+        self._tide_favorite_codes = set()
         self._stock_color_slots = {}
         self.highlighted_sector_ids: List[int] = []
         self.reference_sector_ids = set()
@@ -1368,7 +1380,12 @@ class TidePlot(QWidget):
             bias_text = f'{bias:+.2f}%' if np.isfinite(bias) else '—'
             structure = _score_text(self.data, 'stock_structure', self.slot, index)
             timing = _score_text(self.data, 'stock_timing', self.slot, index)
-            labels.append(f'{name} 日{day} 距均{bias_text} 构/序{structure}/{timing}')
+            label = f'{name} 日{day} 距均{bias_text} 构/序{structure}/{timing}'
+            if self.replay is not None and self.replay.live_overlay:
+                price = _metric_value(self.data, 'prices', self.slot, index)
+                if not np.isfinite(price) or price <= 0:
+                    label += f" · {self.data['day']} 缺样（停牌未核验）"
+            labels.append(label)
         text = ' · '.join(labels)
         detail = ''
         if len(indices) == 1:
@@ -2284,8 +2301,22 @@ class TidePlot(QWidget):
     def _stock_replay_time(self, tick):
         day, slot = divmod(int(tick), len(MINUTES))
         if tick < self._day_start:
+            if self.replay.live_overlay:
+                return self.replay.water_source(tick)
             return f'{self.replay.days[day][5:]} {minute_label(slot)}'
         return minute_label(slot)
+
+    def _stock_tooltip(self, stock_idx):
+        tooltip = _stock_tip(self.data, self.slot, stock_idx)
+        if self.replay is None or not self.replay.live_overlay:
+            return tooltip
+        price = _metric_value(self.data, 'prices', self.slot, stock_idx)
+        if np.isfinite(price) and price > 0:
+            return f'{tooltip}\n{self.replay.water_source(self._plot_slot)}'
+        values = self._stock_columns(stock_idx).get('day_pct_stock')
+        historical = np.flatnonzero(np.isfinite(values[:self._day_start])) if values is not None else ()
+        source = self.replay.water_source(int(historical[-1])) if len(historical) else '历史分钟缓存未覆盖'
+        return f"{tooltip}\n{self.data['day']} · 该分钟缺样，停牌未核验\n来源：{source}"
 
     def _paint_flat(self, p):
         """与 3D 共享截面的板块时序图，红涨绿跌。"""
@@ -2316,7 +2347,8 @@ class TidePlot(QWidget):
         if actual_mode and actual_mode != self.metric_mode:
             metric_name += ' · 回退指标'
         if self.replay is not None:
-            metric_name = f'连续梯度 · {metric_names[self.metric_mode]}'
+            tag = '历史水位' if self.replay.live_overlay else '连续梯度'
+            metric_name = f'{tag} · {metric_names[self.metric_mode]}'
             mat = self.replay.values
         note = ' · 午前参考' if self.reference_sector_ids else ''
         explanation = ' · 午休缺样虚线 · 5m非涨幅' if self.metric_mode in ('heat', 'heat_smooth') else ''
@@ -2899,7 +2931,8 @@ class TidePlot(QWidget):
             'flow': '量价资金流向',
         }.get(self.metric_mode, '板块强度')
         if self.replay is not None:
-            metric_cn = '连续梯度 · ' + metric_cn
+            tag = '历史水位' if self.replay.live_overlay else '连续梯度'
+            metric_cn = tag + ' · ' + metric_cn
         if (_replay_previous_day(self.replay, self.slot) and n_vis == 0
                 and valid[:, (ticks >= start - REPLAY_OPENING_MINUTES) & (ticks < start)].any()):
             metric_cn += ' · 虚线为前日参考'
@@ -2939,6 +2972,7 @@ class TidePlot(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
             if self.render_style == 'flat' and self._flat_nav_hover:
                 action = next((name for name, rect in self._flat_nav_rects if rect.contains(event.position())), None)
                 if action:
@@ -2954,6 +2988,19 @@ class TidePlot(QWidget):
             self.dragged = False
             self._callout_drag = any(rect.contains(self.origin) for rect in self._fixed_callout_rects.values())
 
+    def keyPressEvent(self, event):
+        key = event.key() - Qt.Key.Key_0
+        if key in self.VIEW_PRESET_SLOTS:
+            mods = event.modifiers()
+            if mods in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.KeypadModifier) and self.load_view_preset(key):
+                event.accept()
+                return
+            if mods == Qt.KeyboardModifier.ControlModifier:
+                self.save_view_preset(key)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def mouseMoveEvent(self, event):
         if self.origin is None:
             if self.render_style == 'flat':
@@ -2967,7 +3014,7 @@ class TidePlot(QWidget):
                             if key[0] == 'stock' and rect.contains(event.position())), None)
                 hit = next((sid for rect, sid in self._flat_tiles if rect.contains(event.position())), None)
                 if key and key[1] in codes:
-                    self.setToolTip(_stock_tip(self.data, self.slot, codes.index(key[1])))
+                    self.setToolTip(self._stock_tooltip(codes.index(key[1])))
                 elif hit is None:
                     self.setToolTip('')
                 else:
@@ -2981,7 +3028,7 @@ class TidePlot(QWidget):
             key = next((key for key, rect in self._fixed_callout_rects.items()
                         if key[0] == 'stock' and rect.contains(event.position())), None)
             if key and key[1] in codes:
-                self.setToolTip(_stock_tip(self.data, self.slot, codes.index(key[1])))
+                self.setToolTip(self._stock_tooltip(codes.index(key[1])))
             else:
                 self.setToolTip('')
             if self._mesh_cache is not None and not self._interacting:
@@ -3145,6 +3192,13 @@ class TidePlot(QWidget):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
+        stock_key = next((key for key, rect in self._fixed_callout_rects.items()
+                          if key[0] == 'stock' and rect.contains(QPointF(event.pos()))), None)
+        focus_action = None
+        if stock_key is not None:
+            code = stock_key[1]
+            text = '取消潮汐重点关注' if code in self._tide_favorite_codes else '设为潮汐重点关注'
+            focus_action = menu.addAction(f'{text} {code}')
         menu.addAction('拖动标签移动整体 · Ctrl+滚轮缩放标签').setEnabled(False)
         act_reset_labels = menu.addAction('复位标签位置与大小')
         act_reset = menu.addAction('复位 3D 视角与缩放 (Reset)')
@@ -3166,19 +3220,22 @@ class TidePlot(QWidget):
             act_save = preset_menu.addAction(f'保存当前视角到 视图位置 {slot_i}')
             save_actions[act_save] = slot_i
         remove_actions = {}
-        if self.selected_stocks:
-            remove_menu = menu.addMenu(f'移除单条叠加 ({len(self.selected_stocks)})')
-            codes = self.data.get('codes') or () if self.data is not None else ()
+        codes = (self.data.get('codes') or ()) if self.data is not None else ()
+        removable = [idx for idx in self.selected_stocks if 0 <= idx < len(codes) and codes[idx] not in self._tide_favorite_codes]
+        if removable:
+            remove_menu = menu.addMenu(f'移除单条叠加 ({len(removable)})')
             names = self.data.get('names') or () if self.data is not None else ()
-            for stock_idx in self.selected_stocks:
+            for stock_idx in removable:
                 code = str(codes[stock_idx]) if 0 <= stock_idx < len(codes) else str(stock_idx)
                 name = str(names[stock_idx]) if 0 <= stock_idx < len(names) else ''
                 action = remove_menu.addAction(f'{code} {name}'.strip())
                 remove_actions[action] = stock_idx
-        act_clr_stk = menu.addAction(f'清空全部叠加个股走势 ({len(self.selected_stocks)})')
-        act_clr_stk.setEnabled(bool(self.selected_stocks))
+        act_clr_stk = menu.addAction(f'清空临时叠加个股走势 ({len(removable)})')
+        act_clr_stk.setEnabled(bool(removable))
         chosen = menu.exec(event.globalPos())
-        if chosen == act_reset_labels:
+        if focus_action is not None and chosen == focus_action:
+            self.tide_favorite_toggled.emit(stock_key[1])
+        elif chosen == act_reset_labels:
             self.callout_offset_x = self.callout_offset_y = 0.0
             self.callout_scale = 1.0
             self.camera_changed.emit(self.angle, self.tilt, self.zoom)
@@ -3203,7 +3260,8 @@ class TidePlot(QWidget):
 class TideSectorModel(QAbstractTableModel):
     """全量板块雷达表：Top 5 置顶高亮展示，并支持查看 VWAP水尺、谷底弹升、缩量与低洼板块。"""
 
-    HEADERS = ('#', '板块', '水尺%', '均涨%', '弹升%', '持续m', '采样量比', '涨家%', '结构 / 时序', '梯队', '量价强度', '采样额')
+    HEADERS = ('#', '板块', '水尺%', '均涨%', '弹升%', '持续m', '采样量比', '涨家%', '结构 / 时序', '梯队', '量价强度', '采样额', '连续水位%')
+    WATER_COLUMN = len(HEADERS) - 1
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3212,14 +3270,16 @@ class TideSectorModel(QAbstractTableModel):
         self.rows: List[Tuple[int, int]] = []  # (sector_id, global_rank_1_based)
         self.metric_mode = 'vwap_bias'
         self.metric = None
+        self.water = None
 
-    def set_frame(self, frame: Optional[dict], slot: int, rows: List[Tuple[int, int]], metric_mode: str = 'vwap_bias'):
+    def set_frame(self, frame: Optional[dict], slot: int, rows: List[Tuple[int, int]], metric_mode: str = 'vwap_bias', water=None):
         self.beginResetModel()
         self.data_frame = frame
         self.slot = int(slot)
         self.rows = rows
         self.metric_mode = metric_mode or 'vwap_bias'
         self.metric = _metric_matrix(frame, self.metric_mode, self.slot)[0] if frame is not None else None
+        self.water = water
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -3254,6 +3314,8 @@ class TideSectorModel(QAbstractTableModel):
             return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter) if col == 1 else int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         d, t = self.data_frame, self.slot
+        if col == self.WATER_COLUMN:
+            return self._water_data(sid, role)
         tier = int(_metric_value(d, 'sector_tier', t, sid, 0))
         if role == Qt.ItemDataRole.ToolTipRole:
             if col == 3:
@@ -3344,6 +3406,30 @@ class TideSectorModel(QAbstractTableModel):
             return f'{value:+.2f}' if np.isfinite(value) else '—'
         if col == 11:
             return _sample_amount_text(_sector_sample_amount(d, t, sid))
+        return None
+
+    def _water_data(self, sector, role):
+        if self.water is None:
+            if role == Qt.ItemDataRole.ToolTipRole:
+                return f"{self.data_frame['day']} · 未载入可用的前序分钟缓存"
+            return '—' if role == Qt.ItemDataRole.DisplayRole else None
+        value, reference = self.water.water_at(self.slot, sector)
+        if role == Qt.ItemDataRole.DisplayRole:
+            return (f'{value:+.2f} 参考' if reference else f'{value:+.2f}') if np.isfinite(value) else '—'
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if reference or not np.isfinite(value):
+                return _CLR_MUTED
+            return _CLR_POS if value > 0 else (_CLR_NEG if value < 0 else _CLR_NEU)
+        if role == Qt.ItemDataRole.ToolTipRole:
+            day = self.data_frame['day']
+            if reference:
+                source = self.water.water_source(int(self.water.reference_ticks[sector]))
+                return f'{day} · 当日板块水位缺样\n历史参考 {source}'
+            if not np.isfinite(value):
+                return f'{day} · 当日或前序板块水位缺样\n来源：当前截面及历史分钟缓存'
+            current = self.water.water_source(self.water.start + self.slot)
+            basis = self.water.water_source(int(self.water.basis_ticks[sector]))
+            return f'{current}\n累计基准最后来源 {basis}'
         return None
 
 
@@ -3519,11 +3605,14 @@ class MarketTideDialog(QDialog):
         self.setStyleSheet(_DARK_QSS)
 
         self.source = source or TideSource(reuse_snapshot_buffers=True, enable_tdx=True)
+        self._live_water_history = LiveWaterHistory(self.source, self)
+        self._live_water_history.changed.connect(self._refresh_live_water)
         self.result = _Result()
         self.result.ready.connect(self._received)
         self.busy = False
         self.frame: Optional[dict] = None
         self._multiday_dialog = None
+        self._stock_catch_window = None
         self._multiday_pending = None
         self._multiday_linked = False
         self._multiday_prefetching = False
@@ -3544,6 +3633,8 @@ class MarketTideDialog(QDialog):
         self._pending_scroll_to_selected: bool = False
         self._preview_stock_code: str = ''
         self._overlay_stock_codes: List[str] = []
+        self._tide_favorite_codes: List[str] = []
+        self._located_stock_code = ''
         self._stock_press_preview: Optional[Tuple[str, str]] = None
         self._stock_double_click_code: str = ''
         self._syncing_table_sel: bool = False
@@ -3641,8 +3732,13 @@ class MarketTideDialog(QDialog):
         self._sector_replay_status.setStyleSheet('color: #e4be7a;')
         self._sector_replay_status.hide()
         right.addWidget(self._sector_replay_status)
+        self._live_water_status = QLabel()
+        self._live_water_status.setWordWrap(True)
+        self._live_water_status.setStyleSheet('color: #8ed2e8;')
+        self._live_water_status.hide()
+        right.addWidget(self._live_water_status)
 
-        self._sector_default_widths = [32, 104, 48, 49, 49, 44, 46, 46, 82, 72, 70, 70]
+        self._sector_default_widths = [32, 104, 48, 49, 49, 44, 46, 46, 82, 72, 70, 70, 86]
         self._stock_default_widths = [56, 70, 52, 55, 52, 65, 82, 76]
         self._show_auxiliary_columns = False
 
@@ -3668,6 +3764,21 @@ class MarketTideDialog(QDialog):
         self.sector_summary = QLabel('点击山峰/低洼或列表行查看成分股')
         self.sector_summary.setStyleSheet('color: #7dd3fc; font-size: 8.5pt;')
         sec_hdr.addWidget(self.sector_summary, 3)
+        self.stock_lookup = QLineEdit()
+        self.stock_lookup.setPlaceholderText('代码 / 回车')
+        self.stock_lookup.setToolTip('输入代码后回车定位。右键粘贴剪贴板代码并定位。')
+        self.stock_lookup.setMaximumWidth(96)
+        self.stock_lookup.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.stock_lookup.customContextMenuRequested.connect(self._paste_stock_lookup)
+        self.stock_lookup.returnPressed.connect(self._locate_stock_code)
+        self.stock_lookup.textChanged.connect(self._update_tide_favorite_button)
+        sec_hdr.addWidget(self.stock_lookup)
+        self.tide_favorite_btn = QPushButton('重点')
+        self.tide_favorite_btn.setCheckable(True)
+        self.tide_favorite_btn.setEnabled(False)
+        self.tide_favorite_btn.setMaximumWidth(54)
+        self.tide_favorite_btn.clicked.connect(self._toggle_lookup_favorite)
+        sec_hdr.addWidget(self.tide_favorite_btn)
         self.pin_cur_btn = QPushButton('📌标记')
         self.pin_cur_btn.setMaximumWidth(64)
         self.pin_cur_btn.clicked.connect(self._toggle_pin_current)
@@ -3727,6 +3838,7 @@ class MarketTideDialog(QDialog):
         self.plot.picked.connect(self._select_sector_by_id)
         self.plot.stock_picked.connect(self._on_plot_stock_picked)
         self.plot.stock_double_picked.connect(self._on_plot_stock_double_picked)
+        self.plot.tide_favorite_toggled.connect(self._toggle_tide_favorite)
         self.plot.camera_changed.connect(lambda *_a: self._schedule_save_layout())
         self.plot.view_presets_changed.connect(lambda *_a: self._save_ui_layout())
         self.plot.clear_stock_overlay_requested.connect(self._on_clear_stock_overlay)
@@ -3749,8 +3861,24 @@ class MarketTideDialog(QDialog):
 
         bar = QHBoxLayout()
         bar.setSpacing(6)
-        for widget in (self.day, self.multi_day_btn, self.metric_box, self.style_box, self.kind_filter, self.follow, self.play, self.slider, self.clock):
+        self.live_water_btn = QPushButton('历史水位')
+        self.live_water_btn.setCheckable(True)
+        self.live_water_btn.setToolTip('叠加所选前序交易日的连续水位。雷达保留当日列，VWAP 或当日潮汐视图显示叠加曲面。')
+        self.live_water_btn.toggled.connect(self._on_live_water_toggled)
+        self.live_water_days_box = QComboBox()
+        for days in range(1, LIVE_WATER_MAX_DAYS + 1):
+            self.live_water_days_box.addItem(f'{days} 交易日', days)
+        self.live_water_days_box.setCurrentIndex(self.live_water_days_box.findData(LIVE_WATER_DEFAULT_DAYS))
+        self.live_water_days_box.setToolTip('按系统交易日历向前计数，跳过非交易日，当前交易日另计。')
+        self.live_water_days_box.currentIndexChanged.connect(self._on_live_water_days_changed)
+        self.stock_catch_btn = QPushButton('个股捕手')
+        self.stock_catch_btn.setToolTip('打开全市场个股 Top 10 和独立观察信号池，跟随当前实盘或回放游标。')
+        self.stock_catch_btn.clicked.connect(self._open_stock_catch)
+        for widget in (self.day, self.multi_day_btn, self.metric_box, self.style_box, self.kind_filter,
+                       self.live_water_btn, self.live_water_days_box, self.stock_catch_btn,
+                       self.follow, self.play, self.slider, self.clock):
             bar.addWidget(widget)
+        self.top_view.setColumnHidden(self.top.WATER_COLUMN, True)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 6)
@@ -3837,6 +3965,8 @@ class MarketTideDialog(QDialog):
         self._redraw_from_top(self.top_view)
 
     def _on_sector_header_clicked(self, col: int):
+        if col == self.top.WATER_COLUMN:
+            return
         if col == 0:
             self._set_sector_preset('all')
             return
@@ -3924,6 +4054,7 @@ class MarketTideDialog(QDialog):
 
     def _clear_stock_selection_lock(self, *, clear_preview: bool = True):
         self._selected_stock_code = ''
+        self._located_stock_code = ''
         self._pending_scroll_to_selected = False
         if clear_preview:
             self._preview_stock_code = ''
@@ -3934,9 +4065,10 @@ class MarketTideDialog(QDialog):
             self.stocks_view.selectionModel().setCurrentIndex(QModelIndex(), QItemSelectionModel.SelectionFlag.NoUpdate)
         finally:
             self._syncing_table_sel = False
+        self._update_tide_favorite_button()
 
     def _select_stock_in_view(self, code: str, *, scroll: bool = False) -> bool:
-        if self.frame is None or not code or not len(self.stocks.ids):
+        if self.frame is None or self.stocks.data_frame is not self.frame or not code or not len(self.stocks.ids):
             return False
         codes_arr = self.frame.get('codes') or ()
         for r_i, sk in enumerate(self.stocks.ids.tolist()):
@@ -3970,7 +4102,7 @@ class MarketTideDialog(QDialog):
             if self._select_stock_in_view(code_str, scroll=True):
                 self._pending_scroll_to_selected = False
             self._sync_plot_overlays(self.frame)
-        self._emit_detail_stock(code_str, name)
+        self._emit_link_stock(code_str, name)
 
     def _on_plot_stock_picked(self, stock_idx: int):
         d = self.frame
@@ -3997,6 +4129,9 @@ class MarketTideDialog(QDialog):
 
     def eventFilter(self, watched, event):
         view = getattr(self, 'stocks_view', None)
+        stock_catch = getattr(self, '_stock_catch_window', None)
+        if stock_catch is not None and watched in (stock_catch.view, stock_catch.view.viewport()):
+            view = stock_catch.view
         if view is not None and watched is view and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
             self._clear_stock_selection_lock()
             event.accept()
@@ -4004,7 +4139,7 @@ class MarketTideDialog(QDialog):
         if view is not None and watched is view.viewport() and event.type() in (
             QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick,
         ) and event.button() == Qt.MouseButton.LeftButton:
-            target = self._stock_context_row(view.indexAt(event.position().toPoint()))
+            target = self._stock_context_row(view.indexAt(event.position().toPoint()), view)
             code = target[1] if target else ''
             if event.type() == QEvent.Type.MouseButtonPress:
                 self._stock_double_click_code = ''
@@ -4019,23 +4154,32 @@ class MarketTideDialog(QDialog):
                 self._stock_press_preview = None
         return super().eventFilter(watched, event)
 
-    def _on_stock_clicked(self, index: QModelIndex):
-        target = self._stock_context_row(index)
+    def _on_stock_clicked(self, index: QModelIndex, view=None):
+        target = self._stock_context_row(index, view)
         if target is None:
             return
         _, code, name = target
+        if self.stock_lookup.text() and self.stock_lookup.text() != code:
+            self.stock_lookup.clear()
+        if code != self._located_stock_code:
+            self._located_stock_code = ''
         self._selected_stock_code = code
         if code != self._stock_double_click_code:
             self._stock_double_click_code = ''
             if code != self._preview_stock_code:
                 self._preview_stock_code = code
                 self._sync_plot_overlays()
+        self._update_tide_favorite_button()
+        if view is not None:
+            self._located_stock_code = code
+            self._pending_scroll_to_selected = True
+            self._draw(force_tables=True)
         self._emit_link_stock(code, name)
 
-    def _on_stock_current_changed(self, current: QModelIndex, _prev: QModelIndex):
+    def _on_stock_current_changed(self, current: QModelIndex, _prev: QModelIndex = None, view=None):
         if self._syncing_table_sel:
             return
-        self._on_stock_clicked(current)
+        self._on_stock_clicked(current, view)
 
     def _on_clear_stock_overlay(self):
         self._selected_stock_code = ''
@@ -4043,7 +4187,7 @@ class MarketTideDialog(QDialog):
         self._overlay_stock_codes.clear()
         self._stock_press_preview = None
         self._stock_double_click_code = ''
-        self.plot.set_selected_stocks((), pinned_codes=())
+        self._sync_plot_overlays()
         self._syncing_table_sel = True
         try:
             self.stocks_view.clearSelection()
@@ -4056,8 +4200,8 @@ class MarketTideDialog(QDialog):
         self.catch_strip.clamp_to_parent()
         self._save_ui_layout()
 
-    def _on_stock_double_clicked(self, index: QModelIndex):
-        target = self._stock_context_row(index)
+    def _on_stock_double_clicked(self, index: QModelIndex, view=None):
+        target = self._stock_context_row(index, view)
         if target is None:
             return
         _, code, _ = target
@@ -4065,17 +4209,99 @@ class MarketTideDialog(QDialog):
         if code not in self._overlay_stock_codes:
             self._overlay_stock_codes.append(code)
         self._sync_plot_overlays(self.frame)
+        if view is not None:
+            self._located_stock_code = code
+            self._pending_scroll_to_selected = True
+            self._draw(force_tables=True)
         self.status.setText(f'已保留 {code} · 叠加 {len(self._overlay_stock_codes)} 条')
 
     def _sync_plot_overlays(self, frame: Optional[dict] = None):
         frame = frame or self.frame
+        self.plot._tide_favorite_codes = set(self._tide_favorite_codes)
         if frame is None:
             self.plot.set_selected_stocks((), pinned_codes=())
             return
         code_to_idx = {str(code): i for i, code in enumerate(frame.get('codes') or ())}
-        codes = (*self._overlay_stock_codes, self._preview_stock_code)
+        pinned = (*self._tide_favorite_codes, *self._overlay_stock_codes)
+        codes = (*pinned, self._preview_stock_code)
         stock_ids = [code_to_idx[code] for code in dict.fromkeys(codes) if code in code_to_idx]
-        self.plot.set_selected_stocks(stock_ids, pinned_codes=self._overlay_stock_codes)
+        self.plot.set_selected_stocks(stock_ids, pinned_codes=pinned)
+
+    @staticmethod
+    def _parse_lookup_code(text):
+        codes = list(dict.fromkeys(_STOCK_CODE_PATTERN.findall(text)))
+        return codes[0] if len(codes) == 1 else ''
+
+    def _paste_stock_lookup(self):
+        code = self._parse_lookup_code(QApplication.clipboard().text())
+        if not code:
+            self.status.setText('剪贴板需包含一个六位股票代码')
+            return
+        self.stock_lookup.setText(code)
+        self._locate_stock_code()
+
+    def _locate_stock_code(self):
+        code = self._parse_lookup_code(self.stock_lookup.text())
+        if not code:
+            self.status.setText('请输入一个六位股票代码')
+            return
+        frame = self.frame or {}
+        if code not in (frame.get('codes') or ()):
+            self.status.setText(f"{code} · {frame.get('day', '当前')}潮汐名册未覆盖")
+            return
+        self.stock_lookup.setText(code)
+        self._located_stock_code = self._selected_stock_code = self._preview_stock_code = code
+        self._pending_scroll_to_selected = True
+        self._draw(force_tables=True)
+        self._update_tide_favorite_button()
+
+    def _favorite_target(self):
+        text = self.stock_lookup.text().strip()
+        return self._parse_lookup_code(text) if text else self._selected_stock_code
+
+    def _update_tide_favorite_button(self):
+        code = self._favorite_target()
+        focused = code in self._tide_favorite_codes
+        self.tide_favorite_btn.setChecked(focused)
+        available = code in ((self.frame or {}).get('codes') or ())
+        self.tide_favorite_btn.setEnabled(bool(focused or available))
+        tip = '取消潮汐重点关注' if focused else '设为潮汐重点关注'
+        if focused and not available and self.frame:
+            tip += f"\n{self.frame['day']} · 当日潮汐名册未覆盖 {code}"
+        self.tide_favorite_btn.setToolTip(tip)
+
+    def _toggle_lookup_favorite(self):
+        self._toggle_tide_favorite(self._favorite_target())
+
+    def _load_tide_favorites(self):
+        if _load_cfg_node is None:
+            return
+        saved = _load_cfg_node(_TIDE_FAVORITES_NODE, {}, config_path=self._config_storage_path)
+        if isinstance(saved, dict):
+            self._tide_favorite_codes = [code for code, selected in saved.items()
+                                         if selected is True and _STOCK_CODE_PATTERN.fullmatch(code)]
+
+    def _toggle_tide_favorite(self, code):
+        if not code:
+            self._update_tide_favorite_button()
+            return
+        enabled = code not in self._tide_favorite_codes
+        if (_save_cfg_nested is None or self._config_storage_path is None
+                or not _save_cfg_nested(_TIDE_FAVORITES_NODE, {code: enabled}, self._config_storage_path)):
+            self.status.setText(f'{code} · 潮汐重点关注保存失败')
+            self._update_tide_favorite_button()
+            return
+        self._load_tide_favorites()
+        if not enabled:
+            self._overlay_stock_codes = [item for item in self._overlay_stock_codes if item != code]
+            if self._preview_stock_code == code:
+                self._preview_stock_code = ''
+        self._sync_plot_overlays()
+        self._update_tide_favorite_button()
+        if self._stock_catch_window is not None:
+            self._stock_catch_window.model.set_favorites(self._tide_favorite_codes)
+            self._stock_catch_window.update_favorite_button()
+        self.status.setText(f"{code} · {'已设为' if enabled else '已取消'}潮汐重点关注")
 
     def _on_stock_overlay_removed(self, stock_idx: int):
         if self.frame is None or not (0 <= int(stock_idx) < len(self.frame.get('codes') or ())):
@@ -4086,11 +4312,12 @@ class MarketTideDialog(QDialog):
             self._preview_stock_code = ''
         self._sync_plot_overlays(self.frame)
 
-    def _stock_context_row(self, index: QModelIndex):
-        if (not index.isValid() or self.frame is None or self.stocks.data_frame is not self.frame
-                or not (0 <= index.row() < len(self.stocks.ids))):
+    def _stock_context_row(self, index: QModelIndex, view=None):
+        model = self.stocks if view is None else view.model()
+        if (not index.isValid() or self.frame is None or model.data_frame is not self.frame
+                or not (0 <= index.row() < len(model.ids))):
             return None
-        stock_idx = int(self.stocks.ids[index.row()])
+        stock_idx = int(model.ids[index.row()])
         codes = self.frame.get('codes') or ()
         names = self.frame.get('names') or ()
         if not (0 <= stock_idx < len(codes)):
@@ -4099,9 +4326,10 @@ class MarketTideDialog(QDialog):
         name = str(names[stock_idx]) if stock_idx < len(names) else code
         return stock_idx, code, name
 
-    def _show_stock_context_menu(self, pos):
-        index = self.stocks_view.indexAt(pos)
-        target = self._stock_context_row(index)
+    def _show_stock_context_menu(self, pos, view=None):
+        view = self.stocks_view if view is None else view
+        index = view.indexAt(pos)
+        target = self._stock_context_row(index, view)
         if target is None:
             return
         stock_idx, code, name = target
@@ -4110,9 +4338,11 @@ class MarketTideDialog(QDialog):
         sector_idx = int(sector_value) if sector_value is not None else -1
         sector_name = str(self.frame['sectors'][sector_idx]) if 0 <= sector_idx < len(self.frame['sectors']) else ''
 
-        menu = QMenu(self.stocks_view)
+        menu = QMenu(view)
         menu.setObjectName('marketTideStockMenu')
         menu.setToolTipsVisible(True)
+        tide_action = '取消潮汐重点关注' if code in self._tide_favorite_codes else '设为潮汐重点关注'
+        menu.addAction(tide_action, lambda _checked=False: self._toggle_tide_favorite(code))
         overlay_action = menu.addAction(('移除' if code in self._overlay_stock_codes else '叠加') + f' {code} 的 3D 走势')
         if self._selected_stock_code:
             menu.addAction('🔓 取消右侧选中锁定', lambda _checked=False: self._clear_stock_selection_lock())
@@ -4157,7 +4387,7 @@ class MarketTideDialog(QDialog):
             if callable(callback):
                 menu.addAction(label, callback)
         try:
-            chosen = menu.exec(self.stocks_view.viewport().mapToGlobal(pos))
+            chosen = menu.exec(view.viewport().mapToGlobal(pos))
         finally:
             menu.deleteLater()
         if chosen == overlay_action:
@@ -4314,14 +4544,72 @@ class MarketTideDialog(QDialog):
         k = int(k_val) if k_val is not None else -1
         mode = self.kind_filter.currentData() or 'all'
         self.catch_strip.set_frame(self.frame, t, k, _kind_mask(self.frame, mode), pinned_tracks=self.pinned_tracks,
-                                   reference_day=_replay_previous_day(self.plot.replay, t))
+                                   reference_day=_replay_previous_day(self.plot.replay, t) if self._multiday_linked else None)
+
+    def _on_live_water_toggled(self, checked):
+        if not checked:
+            self._live_water_history.clear()
+        self._refresh_live_water()
+
+    def _on_live_water_days_changed(self):
+        self._schedule_save_layout()
+        if self.live_water_btn.isChecked():
+            self._refresh_live_water()
+
+    def _open_stock_catch(self):
+        window = self._stock_catch_window
+        if window is None:
+            window = StockCatchDialog(_stock_state, self._config_storage_path, self)
+            self._stock_catch_window = window
+            view = window.view
+            view.installEventFilter(self)
+            view.viewport().installEventFilter(self)
+            view.clicked.connect(lambda index: self._on_stock_clicked(index, view))
+            view.doubleClicked.connect(lambda index: self._on_stock_double_clicked(index, view))
+            view.customContextMenuRequested.connect(lambda pos: self._show_stock_context_menu(pos, view))
+            window.favorite_toggled.connect(self._toggle_tide_favorite)
+            window.current_row_changed.connect(lambda index: self._on_stock_current_changed(index, None, view))
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        window.model.set_favorites(self._tide_favorite_codes)
+        self._update_stock_catch()
+        window.save()
+
+    def _update_stock_catch(self):
+        window = self._stock_catch_window
+        if window is None or not window.isVisible():
+            return
+        if self._multiday_linked:
+            mode = '多日回放'
+        elif self.follow.isChecked() and not self.day.currentData():
+            mode = '跟随最新'
+        else:
+            mode = '单日回放'
+        window.update_frame(self.frame, self.slider.value(), mode)
+
+    def _refresh_live_water(self):
+        if self._closing:
+            return
+        if self.frame is not None:
+            self._draw(force_tables=True)
+        else:
+            self._show_live_water_status(self.live_water_btn.isChecked(), '历史水位 · 等待当前交易日')
+
+    def _show_live_water_status(self, show, message=''):
+        if show and self._live_water_status.text() != message:
+            self._live_water_status.setText(message)
+        if self._live_water_status.isHidden() == show:
+            self._live_water_status.setVisible(show)
+        if self.top_view.isColumnHidden(self.top.WATER_COLUMN) == show:
+            self.top_view.setColumnHidden(self.top.WATER_COLUMN, not show)
 
     def _auto_fit_tables(self, save: bool = True):
         """按当前面板视口宽度自动均分各列权重，消除截断与横向滚动条并持久化。"""
         vw_top = max(1, self.top_view.viewport().width() - 4)
         top_weights = (0.055, 0.18, 0.08, 0.08, 0.08, 0.07, 0.075, 0.075, 0.165, 0.14, 0.11, 0.11)
         top_mins = (28, 70, 42, 44, 44, 38, 41, 40, 74, 60, 60, 60)
-        self._fit_visible_columns(self.top_view, vw_top, top_weights, top_mins)
+        self._fit_visible_columns(self.top_view, vw_top, (*top_weights, 0.12), (*top_mins, 80))
 
         vw_stk = max(1, self.stocks_view.viewport().width() - 4)
         stk_weights = (0.11, 0.145, 0.10, 0.11, 0.10, 0.10, 0.175, 0.16)
@@ -4402,6 +4690,7 @@ class MarketTideDialog(QDialog):
                 'metric_mode': str(self.metric_box.currentData() or 'vwap_bias'),
                 'render_style': str(self.style_box.currentData() or 'surface'),
                 'kind_filter': str(self.kind_filter.currentData() or 'all'),
+                'live_water_days': self.live_water_days_box.currentData(),
                 'win_size': [int(rect.width()), int(rect.height())],
                 'window_rect': [int(rect.x()), int(rect.y()), int(rect.width()), int(rect.height())],
                 'anchor_edge': self._magnetic_dock.get_anchor_edge(),
@@ -4425,6 +4714,9 @@ class MarketTideDialog(QDialog):
         if _load_cfg_node is None:
             return
         try:
+            self._load_tide_favorites()
+            self._sync_plot_overlays()
+            self._update_tide_favorite_button()
             cfg = _load_cfg_node('market_tide_ui_layout_v1', {}, config_path=self._config_storage_path)
             if isinstance(cfg, dict):
                 w_sz = cfg.get('win_size')
@@ -4454,7 +4746,8 @@ class MarketTideDialog(QDialog):
                 self.plot.callout_offset_x = max(-1.0, min(1.0, float(cfg.get('callout_x', 0.0))))
                 self.plot.callout_offset_y = max(-1.0, min(1.0, float(cfg.get('callout_y', 0.0))))
                 self.plot.callout_scale = max(0.7, min(1.6, float(cfg.get('callout_scale', 1.0))))
-                for box, key in ((self.metric_box, 'metric_mode'), (self.style_box, 'render_style'), (self.kind_filter, 'kind_filter')):
+                for box, key in ((self.metric_box, 'metric_mode'), (self.style_box, 'render_style'),
+                                 (self.kind_filter, 'kind_filter'), (self.live_water_days_box, 'live_water_days')):
                     val = cfg.get(key)
                     if val is not None:
                         b_idx = box.findData(val)
@@ -4555,6 +4848,8 @@ class MarketTideDialog(QDialog):
             self.status.setText('正在读取全局潮汐行情…')
         docked = bool(getattr(self, 'is_hidden_state', False))
         if self.isVisible() and not docked:
+            if (was_closed or self._stock_catch_window is None) and StockCatchDialog.restore_visible(self._config_storage_path):
+                self._open_stock_catch()
             self.timer.setInterval(3000)
             self.timer.start()
             if self.anchor_edge and not self.hover_timer.isActive():
@@ -4585,6 +4880,11 @@ class MarketTideDialog(QDialog):
 
     def closeEvent(self, event):
         self._closing = True
+        if self._stock_catch_window is not None:
+            self._stock_catch_window.save()
+            self._stock_catch_window.hide()
+            self._stock_catch_window.update_frame(None, 0, '')
+        self.live_water_btn.setChecked(False)
         if self._multiday_dialog is not None:
             self._multiday_dialog.close()
         self.timer.stop()
@@ -4625,9 +4925,11 @@ class MarketTideDialog(QDialog):
         self._multiday_prefetched = None
         self.epoch += 1
         self.frame = None
+        self._update_stock_catch()
         self._last_sector_sig = None
         self._last_stock_sig = None
         self._selected_stock_code = ''
+        self._located_stock_code = ''
         self._preview_stock_code = ''
         self._stock_press_preview = None
         self._stock_double_click_code = ''
@@ -4668,11 +4970,26 @@ class MarketTideDialog(QDialog):
                                 config_storage_path=self._config_storage_path)
         dialog.position_selected.connect(self._multiday_position)
         dialog.metric_changed.connect(self._on_multiday_metric_changed)
+        dialog.play_toggled.connect(self._on_multiday_play_toggled)
         dialog.continuous_btn.toggled.connect(self._draw)
         dialog.finished.connect(lambda _result: self._multiday_closed(dialog))
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._multiday_dialog = dialog
         dialog.show()
+
+    def _sync_play_button(self, checked: bool):
+        prev = self.play.blockSignals(True)
+        try:
+            self.play.setChecked(bool(checked))
+            self.play.setText('暂停' if checked else '播放')
+        finally:
+            self.play.blockSignals(prev)
+
+    def _on_multiday_play_toggled(self, checked: bool):
+        self.animation.stop()
+        if checked:
+            self.follow.setChecked(False)
+        self._sync_play_button(bool(checked))
 
     def _multiday_closed(self, dialog):
         if self._multiday_dialog is dialog:
@@ -4680,6 +4997,8 @@ class MarketTideDialog(QDialog):
             self._multiday_pending = None
             self._multiday_linked = False
             self._multiday_prefetched = None
+            if not self.animation.isActive():
+                self._sync_play_button(False)
             if not self._closing:
                 self._draw()
 
@@ -4715,7 +5034,16 @@ class MarketTideDialog(QDialog):
         self._multiday_pending = (day, int(slot), sector)
         # 无黑屏跨日切换：保留当前帧直到新日 frame 到位，避免清空 3D 画布与雷达表
         self.follow.setChecked(False)
-        self.play.setChecked(False)
+        self.animation.stop()
+        replay = getattr(self, '_multiday_dialog', None)
+        replay_playing = False
+        if replay is not None:
+            try:
+                from PyQt6.sip import isdeleted
+                replay_playing = (not isdeleted(replay)) and replay.play.isChecked()
+            except Exception:
+                replay_playing = False
+        self._sync_play_button(replay_playing)
         if self.day.currentIndex() != index:
             self.day.blockSignals(True)
             self.day.setCurrentIndex(index)
@@ -5059,14 +5387,36 @@ class MarketTideDialog(QDialog):
             self._multiday_pending = None
             self._multiday_linked = False
             self._multiday_prefetched = None
+            replay = getattr(self, '_multiday_dialog', None)
+            if replay is not None:
+                try:
+                    from PyQt6.sip import isdeleted
+                    if not isdeleted(replay) and replay.play.isChecked():
+                        replay.play.setChecked(False)
+                except Exception:
+                    pass
             self.play.setChecked(False)
             at_tail = self.slider.value() == self.slider.maximum()
             self.slider.setValue(self.slider.maximum())
             if linked and at_tail:
                 self._draw()
+        self._update_stock_catch()
 
     def _play(self, checked):
         self.play.setText('暂停' if checked else '播放')
+        replay = getattr(self, '_multiday_dialog', None)
+        if replay is not None and (self._multiday_linked or (not checked and replay.play.isChecked())):
+            try:
+                from PyQt6.sip import isdeleted
+                if not isdeleted(replay) and replay.isVisible():
+                    self.animation.stop()
+                    if checked:
+                        self.follow.setChecked(False)
+                    if replay.play.isChecked() != bool(checked):
+                        replay.play.setChecked(bool(checked))
+                    return
+            except Exception:
+                pass
         if checked:
             self.follow.setChecked(False)
             if self.slider.value() == self.slider.maximum():
@@ -5092,8 +5442,14 @@ class MarketTideDialog(QDialog):
         smat = d.get('sector_score')
         scores = discovery_rank(d, 'sector', t, slice(None)) if smat is not None else vals
         by_structure = self._sector_sort_col in (8, 9)
-        base = np.where(np.isfinite(scores), scores, -np.inf) if by_structure else vals
-        valid = np.isfinite(vals) | (by_structure & np.isfinite(scores))
+        day_vals = d['day_pct'][t] if d.get('day_pct') is not None else None
+        heat_vals = d['heat'][t] if d.get('heat') is not None else None
+        fallback_vals = day_vals if (day_vals is not None and np.isfinite(day_vals).any()) else heat_vals
+        base = np.where(np.isfinite(scores), scores, -np.inf) if by_structure else (
+            np.where(np.isfinite(vals), vals, fallback_vals) if fallback_vals is not None else vals
+        )
+        has_fallback = np.isfinite(fallback_vals) if fallback_vals is not None else False
+        valid = np.isfinite(vals) | has_fallback | (by_structure & np.isfinite(scores))
         if kmask is not None:
             valid_ids = np.flatnonzero(valid & kmask)
         else:
@@ -5178,11 +5534,27 @@ class MarketTideDialog(QDialog):
         self.clock.setText(minute_label(t))
         replay = self._multiday_dialog if self._multiday_linked else None
         terrain = replay.terrain(d, metric_mode) if replay is not None else None
-        previous_day = _replay_previous_day(terrain, t)
+        previous_day = _replay_previous_day(terrain, t) if replay is not None else None
         market_counts = d.get('market_valid')
         opening_gap = previous_day is not None and market_counts is not None and market_counts[t] <= 0
+        show_live_water = self.live_water_btn.isChecked() and replay is None
+        water = None
+        if show_live_water:
+            water_metric = metric_mode if metric_mode in LIVE_WATER_METRICS else 'vwap_bias'
+            water = self._live_water_history.terrain(d, water_metric, self.live_water_days_box.currentData())
+            if metric_mode in LIVE_WATER_METRICS:
+                terrain = water
+            message = self._live_water_history.status(water)
+            if metric_mode not in LIVE_WATER_METRICS:
+                message += ' · 地形叠加请切换 VWAP 或当日潮汐'
+            if market_counts is not None and market_counts[t] <= 0:
+                message += f" · {d['day']} 当日缺样"
+            self._show_live_water_status(True, message)
+        else:
+            self._show_live_water_status(False)
         self.plot.show_frame(d, t, k, mode, metric_mode, render_style, replay=terrain)
         self._sync_plot_overlays(d)
+        self._update_stock_catch()
 
         # 交互拖拽（3D 旋转 / 时间轴滑块）期间优先保障 60fps 渲染，重型标题/捕手/双表推迟至 lod_finished 瞬间同步
         if not force_tables and self.plot._interacting:
@@ -5192,7 +5564,7 @@ class MarketTideDialog(QDialog):
 
         self.catch_strip.set_frame(d, t, k, _kind_mask(d, mode), pinned_tracks=self.pinned_tracks,
                                    reference_day=previous_day)
-        self.catch_strip.set_replay(replay.terrain(d, 'tide_level') if terrain is not None else None)
+        self.catch_strip.set_replay(replay.terrain(d, 'tide_level') if replay is not None and terrain is not None else None)
         self.plot.reference_sector_ids = {int(item['sid']) for item in self.catch_strip.items if item.get('reference')}
         auto_highlights = [
             int(item['sid']) for item in self.catch_strip.items
@@ -5203,9 +5575,14 @@ class MarketTideDialog(QDialog):
         kw = self.search_edit.text().strip().lower()
         catch_sig = tuple(item['sid'] for item in self.catch_strip.items) if self._sector_preset == 'catch' else ()
         sector_sig = (id(d), d.get('version', 0), t, mode, metric_mode, self._sector_preset,
-                      self._sector_sort_col, self._sector_sort_desc, kw, catch_sig, previous_day)
+                      self._sector_sort_col, self._sector_sort_desc, kw, catch_sig, previous_day, id(water))
         if sector_sig != self._last_sector_sig:
             sector_rows = self._build_sector_rows(d, t, mode, metric_mode)
+            if (water is not None and not sector_rows and self._sector_preset in ('all', '')
+                    and market_counts is not None and market_counts[t] <= 0):
+                keep = _kind_mask(d, mode)
+                sector_rows = [(int(sid), 0) for sid in np.flatnonzero(water.reference_ticks >= 0)
+                               if (keep is None or keep[sid]) and (not kw or kw in d['sectors'][sid].lower())]
             ref_time = ''
             if not kw and self.top.rows and self.top.metric_mode == metric_mode and (opening_gap or not sector_rows):
                 ref_time = _replay_reference_time(self.top.data_frame, self.top.slot, previous_day)
@@ -5217,7 +5594,7 @@ class MarketTideDialog(QDialog):
             self._syncing_table_sel = True
             try:
                 if sector_rows is not None:
-                    self.top.set_frame(d, t, sector_rows, metric_mode)
+                    self.top.set_frame(d, t, sector_rows, metric_mode, water=water)
                 if k >= 0 and sector_rows:
                     for r_i, (r_sid, _rk) in enumerate(sector_rows):
                         if r_sid == k:
@@ -5234,7 +5611,8 @@ class MarketTideDialog(QDialog):
             if self.plot.render_style == 'flat':
                 self.plot.update()
 
-        stock_sig = (id(d), d.get('version', 0), t, k, mode, self._stock_sort_col, self._stock_sort_desc, previous_day)
+        stock_sig = (id(d), d.get('version', 0), t, k, mode, self._stock_sort_col, self._stock_sort_desc,
+                     previous_day, self._located_stock_code)
         if stock_sig == self._last_stock_sig:
             return
         self._last_stock_sig = stock_sig
@@ -5290,7 +5668,7 @@ class MarketTideDialog(QDialog):
         else:
             ids = np.array([], dtype=int)
         ref_time = ''
-        if len(self.stocks.ids) and (opening_gap or (k < 0 and not len(ids))):
+        if len(self.stocks.ids) and not self._located_stock_code and (opening_gap or (k < 0 and not len(ids))):
             ref_time = _replay_reference_time(self.stocks.data_frame, self.stocks.slot, previous_day)
         self.stocks_view.setEnabled(not ref_time)
         self.pin_cur_btn.setEnabled(not ref_time)
@@ -5342,6 +5720,11 @@ class MarketTideDialog(QDialog):
             new_ids = ids[order]
         else:
             new_ids = ids
+        codes = d.get('codes') or ()
+        if self._located_stock_code and self._located_stock_code in codes:
+            located = codes.index(self._located_stock_code)
+            if located not in new_ids:
+                new_ids = np.r_[located, new_ids]
 
         self._syncing_table_sel = True
         try:
@@ -5384,3 +5767,4 @@ class MarketTideDialog(QDialog):
                 self._pending_scroll_to_selected = False
         finally:
             self._syncing_table_sel = False
+        self._update_tide_favorite_button()

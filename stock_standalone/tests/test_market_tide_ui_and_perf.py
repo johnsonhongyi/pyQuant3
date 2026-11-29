@@ -1447,6 +1447,345 @@ def test_catch_lead_lock_resort_no_track_esc_ignored_and_magnetic_handle_stats(t
     dlg.close()
 
 
+def test_tide_plot_click_focus_restores_saved_numbered_presets(tmp_path):
+    app = _get_qapp()
+    source = TideSource(root=tmp_path, include_industry=False)
+    source.refresh = lambda *args, **kwargs: ((), None)
+    config = str(tmp_path / 'view_preset.json')
+    dialog = MarketTideDialog(source=source, config_storage_path=config)
+    angles = {1: -0.3, 2: 0.2, 3: 0.9}
+    for slot, angle in angles.items():
+        dialog.plot.set_camera(angle, 0.45, 1.1)
+        dialog.plot.save_view_preset(slot)
+    dialog.close()
+    reopened = MarketTideDialog(source=source, config_storage_path=config)
+    reopened.show()
+    reopened.activateWindow()
+    app.processEvents()
+    try:
+        QTest.mouseClick(reopened.plot, Qt.MouseButton.LeftButton, pos=QPoint(160, 220))
+        assert reopened.plot.hasFocus()
+        for slot, key in enumerate((Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3), 1):
+            QTest.keyClick(reopened.plot, key)
+            assert reopened.plot.angle == pytest.approx(angles[slot])
+        reopened.stock_lookup.setFocus()
+        QTest.keyClicks(reopened.stock_lookup, '123')
+        assert reopened.stock_lookup.text() == '123'
+        assert reopened.plot.angle == pytest.approx(angles[3])
+    finally:
+        reopened.close()
+
+
+def test_independent_stock_catch_top10_pool_and_stock_actions(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QMenu
+    from ats.fusion.tide_discovery import stock_catch_timeline
+    import global_favorites
+
+    _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=43, n_slots=12)
+    for key in ('stock_score', 'stock_structure', 'stock_timing', 'prices',
+                'cum_strength', 'day_pct_stock', 'vwap_bias_stock'):
+        matrix = np.full_like(frame[key], np.nan)
+        matrix[2:5, :2] = [80.0, 75.0] if key.startswith('stock_') else [2.0, 1.5]
+        matrix[5:12, :3] = [80.0, 76.0, 74.0] if key.startswith('stock_') else [2.0, 1.5, 1.4]
+        frame[key] = matrix
+    frame['stock_first'] = np.full_like(frame['stock_first'], -1)
+    frame['stock_first'][2:, :2] = 2
+    frame['stock_first'][5:, 2] = 5
+    frame['stock_tier'] = np.zeros_like(frame['stock_tier'])
+    frame['stock_tier'][2:, 0] = 1
+    frame['stock_tier'][2:, 1] = 4  # 高偏离股票仍可作为强势观察
+    frame['stock_tier'][5:, 2] = 2
+    frame['sector_score'] = np.full_like(frame['sector_score'], np.nan)
+    frame['market_valid'] = np.full_like(frame['market_valid'], 60)
+    rankings, first, entered = stock_catch_timeline(frame)
+    assert rankings[1].size == 0
+    assert set(rankings[2]) == {0, 1}
+    assert first[:3].tolist() == entered[:3].tolist() == [2, 2, 5]
+
+    source = TideSource(root=tmp_path, include_industry=False)
+    source.refresh = lambda *args, **kwargs: ((frame['day'],), frame)
+    config = str(tmp_path / 'stock_catch.json')
+    preview, pinned, later = frame['codes'][:3]
+    links = []
+    dialog = MarketTideDialog(source=source, config_storage_path=config,
+                              link_stock_cb=lambda code, name: links.append(code))
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert condition()
+
+    dialog.show()
+    try:
+        wait_for(lambda: dialog.frame is frame)
+        dialog.stock_catch_btn.click()
+        window = dialog._stock_catch_window
+        wait_for(lambda: window.model.data_frame is frame)
+        assert '跟随最新' in window.status.text() and set(window.model.ids) == {0, 1, 2}
+        dialog.follow.setChecked(False)
+        dialog.slider.setValue(2)
+        assert set(window.model.ids) == {0, 1} and '单日回放' in window.status.text()
+        window.pool_button.setChecked(True)
+        window.search.setText(later)
+        assert window.model.rowCount() == 0
+        window.search.clear()
+        assert set(window.model.ids) == {0, 1}
+
+        def point(code):
+            row = next(i for i, sid in enumerate(window.model.ids) if frame['codes'][sid] == code)
+            return window.view.visualRect(window.model.index(row, 0)).center()
+
+        QTest.mouseClick(window.view.viewport(), Qt.MouseButton.LeftButton, pos=point(preview))
+        assert dialog._preview_stock_code == preview and links[-1] == preview
+        pin_point = point(pinned)
+        QTest.mouseClick(window.view.viewport(), Qt.MouseButton.LeftButton, pos=pin_point)
+        QTest.mouseDClick(window.view.viewport(), Qt.MouseButton.LeftButton, pos=pin_point)
+        assert dialog._overlay_stock_codes == [pinned]
+        assert dialog._preview_stock_code == preview
+        assert set(dialog.plot.selected_stocks) == {0, 1}
+        monkeypatch.setattr(global_favorites, 'GlobalFavoriteManager',
+                            lambda: SimpleNamespace(is_favorite_stock=lambda code: False))
+
+        def choose_favorite(menu, *_args):
+            action = next(a for a in menu.actions() if a.text() == '设为潮汐重点关注')
+            action.trigger()
+            return action
+
+        monkeypatch.setattr(QMenu, 'exec', choose_favorite)
+        window.view.customContextMenuRequested.emit(point(pinned))
+        assert pinned in dialog._tide_favorite_codes
+        assert window.favorite_button.isChecked()
+        window.favorite_button.click()
+        assert pinned not in dialog._tide_favorite_codes
+        assert not window.favorite_button.isChecked()
+        window.favorite_button.click()
+        assert pinned in dialog._tide_favorite_codes
+
+        window.view.setFocus()
+        window.view.setCurrentIndex(window.model.index(0, 0))
+        first_code = frame['codes'][int(window.model.ids[0])]
+        second_code = frame['codes'][int(window.model.ids[1])]
+        QTest.keyClick(window.view, Qt.Key.Key_Down)
+        assert dialog._preview_stock_code == second_code
+        assert links[-1] == second_code
+        assert first_code != second_code
+
+        dialog._multiday_linked = True
+        dialog.slider.setValue(5)
+        assert later in [frame['codes'][sid] for sid in window.model.ids]
+        assert '多日回放' in window.status.text()
+        window.resize(680, 360)
+        window.move(80, 90)
+        QTest.qWait(260)
+        saved_pos = (window.x(), window.y(), window.width(), window.height())
+        # 自适应整体缩放：窄窗口下 12 列总宽贴合视口不溢出
+        total_w = sum(window.view.columnWidth(c) for c in range(window.model.columnCount()))
+        assert total_w <= window.view.viewport().width() + 2
+        # 手动调整列宽后关闭自定义缩放并持久化
+        window.view.setColumnWidth(1, 145)
+        QTest.qWait(260)
+        assert not window._auto_fit_enabled
+    finally:
+        dialog.close()
+
+    reopened = MarketTideDialog(source=source, config_storage_path=config)
+    reopened.show()
+    try:
+        wait_for(lambda: reopened._stock_catch_window is not None and reopened._stock_catch_window.model.data_frame is frame)
+        assert reopened._stock_catch_window.pool_button.isChecked()
+        assert pinned in reopened._stock_catch_window.model.favorites
+        restored_win = reopened._stock_catch_window
+        assert (restored_win.x(), restored_win.y(), restored_win.width(), restored_win.height()) == saved_pos
+        QTest.qWait(80)
+        assert restored_win.view.columnWidth(1) == 145
+    finally:
+        reopened.close()
+
+
+def test_tide_stock_lookup_and_favorite_persist(tmp_path, monkeypatch):
+    from PyQt6.QtGui import QContextMenuEvent
+    from PyQt6.QtWidgets import QMenu
+
+    _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=50, n_sectors=43, n_slots=15)
+    source = TideSource(root=tmp_path, include_industry=False)
+    path = str(tmp_path / 'tide_ui.json')
+
+    def open_dialog():
+        dialog = MarketTideDialog(source=source, config_storage_path=path)
+        dialog._restore_ui_layout()
+        dialog.frame = frame
+        dialog.slider.setRange(0, frame['latest'])
+        dialog.slider.setValue(frame['latest'])
+        dialog._draw(force_tables=True)
+        return dialog
+
+    dialog = open_dialog()
+    code = next(code for idx, code in enumerate(frame['codes']) if idx not in dialog.stocks.ids)
+    other = next(value for value in frame['codes'] if value != code)
+    try:
+        QTest.keyClicks(dialog.stock_lookup, code)
+        QTest.keyClick(dialog.stock_lookup, Qt.Key.Key_Return)
+        assert dialog._selected_stock_code == code
+        assert dialog.stocks.data(dialog.stocks_view.currentIndex()) == code
+        assert frame['codes'].index(code) in dialog.plot.selected_stocks
+        assert dialog.tide_favorite_btn.text() == '重点'
+        dialog.tide_favorite_btn.click()
+        assert dialog.tide_favorite_btn.isChecked()
+        dialog._on_clear_stock_overlay()
+        assert frame['codes'].index(code) in dialog.plot.selected_stocks
+    finally:
+        dialog.close()
+
+    dialog = open_dialog()
+    try:
+        assert frame['codes'].index(code) in dialog.plot.selected_stocks
+        assert not dialog.live_water_btn.isChecked()
+        from types import SimpleNamespace
+        monkeypatch.setattr(QApplication, 'clipboard', lambda: SimpleNamespace(text=lambda: f'SZ{other} 新目标'))
+        dialog.stock_lookup.customContextMenuRequested.emit(QPoint(5, 5))
+        assert dialog.stock_lookup.text() == other
+        assert dialog.stocks.data(dialog.stocks_view.currentIndex()) == other
+        assert not dialog.tide_favorite_btn.isChecked()
+        dialog.stock_lookup.setText(code)
+        assert dialog.tide_favorite_btn.isChecked()
+        assert not dialog.plot.grab().isNull()
+        rect = dialog.plot._fixed_callout_rects[('stock', code)]
+        monkeypatch.setattr(QMenu, 'exec', lambda menu, *_args: next(
+            action for action in menu.actions() if action.text() == f'取消潮汐重点关注 {code}'))
+        dialog.plot.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, rect.center().toPoint()))
+        assert not dialog.tide_favorite_btn.isChecked()
+        assert frame['codes'].index(code) not in dialog.plot.selected_stocks
+        dialog.tide_favorite_btn.click()
+        assert frame['codes'].index(code) in dialog.plot.selected_stocks
+        dialog.tide_favorite_btn.click()
+        assert not dialog.tide_favorite_btn.isChecked()
+        assert frame['codes'].index(code) not in dialog.plot.selected_stocks
+    finally:
+        dialog.close()
+    dialog = open_dialog()
+    try:
+        assert not dialog.plot.selected_stocks
+    finally:
+        dialog.close()
+
+
+def test_live_water_overlay_preopen_source_and_incremental_handoff(tmp_path, monkeypatch):
+    from threading import Event
+    from JohnsonUtil import commonTips as cct
+    from ats.ui import market_tide_multiday as multiday
+
+    _get_qapp()
+    _, raw, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=43, n_slots=12)
+    old = '2026-11-26'
+    missing = '2026-11-27'
+    day, next_day = '2026-11-30', '2026-12-01'
+    shape = raw['vwap_bias'].shape
+    old_vwap, old_tide = (np.full(shape, np.nan, dtype=np.float32) for _ in range(2))
+    old_vwap[8], old_tide[8] = 0.1, 2.0
+    row = dict(day=old, sectors=raw['sectors'], sector_kinds=raw['sector_kinds'],
+               arrays={'vwap_bias': old_vwap, 'tide_level': old_tide}, latest=8, error='')
+    gap = dict(day=missing, latest=-1, error='无分钟采样')
+    requests = []
+    release_first = Event()
+
+    def history(days, *_args):
+        requests.append(tuple(days))
+        if len(requests) == 1:
+            release_first.wait(5)
+        return [row if key == old else gap for key in days]
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert predicate()
+
+    monkeypatch.setattr(multiday, 'load_days', history)
+    previous_days = {missing: old, day: missing, next_day: day}
+    monkeypatch.setattr(cct, 'get_last_trade_date', previous_days.__getitem__)
+    source = TideSource(root=tmp_path, include_industry=False, memory_cache_provider=lambda: {'stub': None})
+    path = str(tmp_path / 'water_ui.json')
+    dialog = MarketTideDialog(source=source, config_storage_path=path)
+    signal_data = {'test': ('original',)}
+    vwap = old_vwap.copy()
+    vwap[5:12] = 0.5
+    tides = old_tide.copy()
+    tides[5:12] = 3.0
+    market = np.ones(len(MINUTES), dtype=int)
+    market[:5] = 0
+    intraday = dict(raw, day=day, vwap_bias=vwap, tide_level=tides, market_valid=market,
+                    signals=signal_data, latest=11)
+
+    def display(frame, slot):
+        dialog.slider.blockSignals(True)
+        dialog.frame = frame
+        dialog.slider.setRange(0, max(0, frame['latest']))
+        dialog.slider.setValue(slot)
+        dialog.slider.blockSignals(False)
+        dialog._draw(force_tables=True)
+
+    try:
+        display(intraday, 5)
+        assert not dialog.live_water_btn.isChecked()
+        assert dialog.live_water_days_box.currentData() == 4
+        assert dialog.top_view.isColumnHidden(dialog.top.WATER_COLUMN)
+        dialog.live_water_days_box.setCurrentIndex(dialog.live_water_days_box.findData(2))
+        assert requests == []
+        base_ranking = dialog.top.rows.copy()
+        dialog.live_water_btn.click()
+        wait_for(lambda: bool(requests))
+        assert requests == [(old, missing)]
+        dialog.live_water_days_box.setCurrentIndex(dialog.live_water_days_box.findData(1))
+        release_first.set()
+        wait_for(lambda: dialog._live_water_history._job is None)
+        assert dialog.plot.replay is None and dialog.top.water is None
+        assert requests == [(old, missing)]
+        dialog.live_water_days_box.setCurrentIndex(dialog.live_water_days_box.findData(2))
+        wait_for(lambda: dialog.top.water is not None)
+        assert requests == [(old, missing), (old,)]
+        assert dialog.top.rows == base_ranking and dialog.top.metric is vwap
+        assert dialog.frame['signals'] is signal_data
+        assert float(dialog.plot.replay.values[2 * len(MINUTES) + 5, 0]) == pytest.approx(2.5)
+        assert missing in dialog._live_water_status.text()
+
+        preopen = dict(intraday, day=next_day, latest=-1, market_valid=np.zeros_like(market),
+                       vwap_bias=np.full_like(vwap, np.nan), tide_level=np.full_like(tides, np.nan),
+                       prices=np.full_like(raw['prices'], np.nan))
+        display(preopen, 0)
+        assert requests == [(old, missing), (old,)]  # 前一日已就绪，跨日无需重读
+        assert dialog.top.water.days == (missing, day, next_day)
+        first = dialog.top.index(0, dialog.top.WATER_COLUMN)
+        assert '参考' in dialog.top.data(first)
+        tip = dialog.top.data(first, Qt.ItemDataRole.ToolTipRole)
+        assert f'{next_day} · 当日板块水位缺样' in tip and day in tip and '分钟缓存' in tip
+        assert np.isnan(dialog.top.metric[0]).all()
+        stock_tip = dialog.plot._stock_tooltip(0)
+        assert next_day in stock_tip and '停牌未核验' in stock_tip and '分钟缓存' in stock_tip
+
+        new_vwap = np.full_like(vwap, np.nan)
+        new_vwap[5] = -0.25
+        display(dict(preopen, latest=5, vwap_bias=new_vwap, market_valid=market), 5)
+        assert dialog.top.water.water_at(5, 0) == (pytest.approx(2.75), False)
+        assert dialog.top.metric is new_vwap and dialog.frame['signals'] is signal_data
+        dialog.live_water_btn.click()
+        assert dialog.plot.replay is None and dialog.top.water is None
+        assert dialog.top_view.isColumnHidden(dialog.top.WATER_COLUMN)
+    finally:
+        release_first.set()
+        dialog.close()
+    reopened = MarketTideDialog(source=source, config_storage_path=path)
+    try:
+        reopened._restore_ui_layout()
+        assert reopened.live_water_days_box.currentData() == 2
+        assert not reopened.live_water_btn.isChecked()
+    finally:
+        reopened.close()
+
+
 def test_multiday_start_date_requires_load_button(tmp_path, monkeypatch):
     from threading import Event
     from types import SimpleNamespace
@@ -1808,6 +2147,19 @@ def test_multiday_seamless_cross_day_sync_no_blanking(tmp_path, monkeypatch):
         replay._step()
         assert main.frame is frame2 and main.slider.value() == 0
         assert len(requests) == previous_requests
+
+        # 双向播放/暂停状态对齐同步
+        replay.play.setChecked(True)
+        assert main.play.isChecked() and main.play.text() == '暂停' and not main.animation.isActive()
+        replay._step()
+        assert main.play.isChecked() and main.play.text() == '暂停'
+        main.play.setChecked(False)
+        assert not replay.play.isChecked() and replay.play.text() == '播放'
+        main.play.setChecked(True)
+        assert replay.play.isChecked() and replay.play.text() == '暂停' and not main.animation.isActive()
+        main.follow.setChecked(True)
+        assert not replay.play.isChecked() and not main.play.isChecked()
+
         replay.close()
         assert main.plot.replay is None
     finally:

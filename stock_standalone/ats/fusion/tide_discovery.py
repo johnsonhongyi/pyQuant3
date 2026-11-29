@@ -357,6 +357,62 @@ def discovery_rank(frame, prefix, slot, indices):
     return rank
 
 
+def stock_catch_timeline(frame, limit=10):
+    """全市场个股观察席位。每个截面仅用自身及此前已确认的证据。"""
+    size = len(frame.get('codes') or ())
+    first = np.full(size, -1, dtype=np.int16)
+    entered = first.copy()
+    scores = frame.get('stock_score')
+    prices = frame.get('prices')
+    relative = frame.get('cum_strength')
+    pct = frame.get('day_pct_stock')
+    bias = frame.get('vwap_bias_stock')
+    tiers = frame.get('stock_tier')
+    seen = frame.get('stock_first')
+    if any(matrix is None for matrix in (scores, prices, relative, pct, bias, tiers, seen)):
+        return (), first, entered
+    latest = min(int(frame.get('latest', -1)), len(scores) - 1)
+    structure = frame.get('stock_structure')
+    timing = frame.get('stock_timing')
+    momentum = frame.get('strength')
+    anomaly = frame.get('stock_anomaly')
+    volume_ratio = frame.get('stock_vol_ratio')
+    market_valid = frame.get('market_valid')
+    rankings = []
+    for slot in range(latest + 1):
+        started = ((seen[slot] >= 0) & (seen[slot] <= slot)) | (tiers[slot] == 4)
+        bias_ok = (~np.isfinite(bias[slot])) | (bias[slot] >= 0)
+        valid = (started & (tiers[slot] != 5) & np.isfinite(scores[slot])
+                 & np.isfinite(prices[slot]) & (prices[slot] > 0)
+                 & np.isfinite(relative[slot]) & (relative[slot] > 0)
+                 & np.isfinite(pct[slot]) & (pct[slot] > 0)
+                 & bias_ok)
+        candidates = np.flatnonzero(valid) if market_valid is None or market_valid[slot] > 0 else np.empty(0, dtype=int)
+        new = candidates[first[candidates] < 0]
+        first[new] = slot
+        if not len(candidates):
+            rankings.append(candidates)
+            continue
+        strength = relative[slot, candidates]
+        change = pct[slot, candidates]
+        structure_score = structure[slot, candidates] if structure is not None else scores[slot, candidates]
+        timing_score = timing[slot, candidates] if timing is not None else scores[slot, candidates]
+        rank = (0.34 * np.nan_to_num(structure_score) + 0.18 * np.nan_to_num(timing_score)
+                + 18 * _positive_score(strength, 2.0) + 10 * _positive_score(change, 5.0))
+        if anomaly is not None:
+            rank += 0.12 * np.nan_to_num(anomaly[slot, candidates])
+        if momentum is not None:
+            rank += 6 * _positive_score(momentum[slot, candidates], 0.7)
+        if volume_ratio is not None:
+            ratio = volume_ratio[slot, candidates]
+            # 缩量只给已确认承接/延续的收益。缺失采样量比没有加分。
+            rank += 2 * (np.isin(tiers[slot, candidates], (2, 3)) & (ratio > 0) & (ratio < 0.8))
+        ranked = candidates[np.argsort(-rank, kind='stable')[:limit]]
+        entered[ranked[entered[ranked] < 0]] = slot
+        rankings.append(ranked)
+    return tuple(rankings), first, entered
+
+
 def industry_launch_candidates(frame, slot):
     """各行业独立保留近期起势席位，避免同市场的大热概念挤掉细分行业。"""
     early = recent_launches(frame, slot)

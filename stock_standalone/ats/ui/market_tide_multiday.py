@@ -42,6 +42,9 @@ _ARRAY_KEYS = tuple(dict.fromkeys([key for _, key in METRICS] + ['day_pct', 'tid
 _CHAIN_METRICS = {'vwap_bias', 'tide_level', 'day_pct'}
 STOCK_TRACK_KEYS = ('day_pct_stock', 'vwap_bias_stock', 'strength', 'cum_strength')
 REPLAY_OPENING_MINUTES = 15
+LIVE_WATER_METRICS = ('vwap_bias', 'tide_level')
+LIVE_WATER_DEFAULT_DAYS = 4
+LIVE_WATER_MAX_DAYS = 10
 
 
 def opening_bridges(ticks, values, cursor):
@@ -243,6 +246,10 @@ class ReplayTerrain:
     timeline: tuple
     values: np.ndarray
     stock_rows: tuple = ()
+    live_overlay: bool = False
+    basis_ticks: np.ndarray = None
+    reference_ticks: np.ndarray = None
+    sources: tuple = ()
 
     @property
     def start(self):
@@ -271,6 +278,19 @@ class ReplayTerrain:
             columns[key][self.start:self.start + len(values)] = values
         return columns
 
+    def water_at(self, slot, sector):
+        value = float(self.values[self.start + slot, sector])
+        if np.isfinite(value):
+            return value, False
+        tick = int(self.reference_ticks[sector])
+        return (float(self.values[tick, sector]), True) if tick >= 0 else (float('nan'), False)
+
+    def water_source(self, tick):
+        if tick < 0:
+            return '前序分钟缓存缺样'
+        day, slot = divmod(int(tick), len(MINUTES))
+        return f'{self.sources[day]} · {self.days[day]} {minute_label(slot)}'
+
 
 def chain_stock_series(values, day_pct, metric):
     """个股与板块共用前日累计基准，缺失日期沿用已有基准。"""
@@ -287,13 +307,15 @@ def chain_stock_series(values, day_pct, metric):
     return result
 
 
-def _build_terrain(rows, timeline, frame, metric):
+def _build_terrain(rows, timeline, frame, metric, *, live_overlay=False):
     """对齐主视图当日板块，构造独立的多日展示矩阵。"""
     names = tuple(frame['sectors'])
     kinds = tuple(frame.get('sector_kinds', ()))
     n = len(MINUTES)
     terrain = np.full((len(rows) * n, len(names)), np.nan, dtype=np.float32)
     base = np.zeros(len(names), dtype=np.float64)
+    basis_ticks = np.full(len(names), -1, dtype=int)
+    reference_ticks = np.full(len(names), -1, dtype=int)
     for i, row in enumerate(rows[:-1]):
         count = min(n, int(row['latest']) + 1)
         if count <= 0 or row['error']:
@@ -318,21 +340,159 @@ def _build_terrain(rows, timeline, frame, metric):
             terrain[i * n:i * n + len(values), dst] = (
                 _chain_values(values, base[dst], metric) if metric in _CHAIN_METRICS else values
             )
+            if live_overlay and len(values):
+                observed = np.isfinite(values)
+                seen = observed.any(axis=0)
+                reference_ticks[dst[seen]] = i * n + len(values) - 1 - np.argmax(observed[::-1, seen], axis=0)
         if metric in _CHAIN_METRICS:
             closes = arrays.get('tide_level', arrays.get('day_pct')) if metric == 'vwap_bias' else raw
             if closes is not None:
-                base[dst] = _closing_base(closes[:count, src], base[dst])
+                closes = closes[:count, src]
+                base[dst] = _closing_base(closes, base[dst])
+                if live_overlay and len(closes):
+                    observed = np.isfinite(closes)
+                    seen = observed.any(axis=0)
+                    basis_ticks[dst[seen]] = i * n + len(closes) - 1 - np.argmax(observed[::-1, seen], axis=0)
     current = frame.get(metric)
     if current is not None:
         count = min(n, len(current), int(frame['latest']) + 1)
         if count > 0:
             values = current[:count]
-            terrain[(len(rows) - 1) * n: (len(rows) - 1) * n + count] = (
-                _chain_values(values, base, metric) if metric in _CHAIN_METRICS else values
-            )
+            plotted = _chain_values(values, base, metric) if metric in _CHAIN_METRICS else values
+            if live_overlay:
+                plotted = np.where(basis_ticks >= 0, plotted, np.nan)
+            terrain[(len(rows) - 1) * n: (len(rows) - 1) * n + count] = plotted
     terrain.setflags(write=False)
     stock_rows = tuple(row.get('stock_history') for row in rows[:-1])
-    return ReplayTerrain(tuple(row['day'] for row in rows), timeline, terrain, stock_rows)
+    sources = tuple(row.get('source', '历史分钟缓存') for row in rows)
+    return ReplayTerrain(tuple(row['day'] for row in rows), timeline, terrain, stock_rows, live_overlay,
+                         basis_ticks, reference_ticks, sources)
+
+
+def _stock_frame_history(frame):
+    """保留只读切片及租约，避免历史引用被后续实时帧覆盖。"""
+    end = int(frame.get('latest', -1)) + 1
+    arrays = {key: frame[key][:end] for key in STOCK_TRACK_KEYS if frame.get(key) is not None}
+    return tuple(frame.get('codes') or ()), arrays, frame.get('_lease')
+
+
+class LiveWaterHistory(QObject):
+    """为主视图按交易日后台准备水位，跨日复用已读缓存和上一日快照。"""
+
+    changed = pyqtSignal()
+
+    def __init__(self, source, parent=None):
+        super().__init__(parent)
+        self.source = source
+        self._result = _Result(self)
+        self._result.ready.connect(self._loaded)
+        self._cancel = threading.Event()
+        self._job = None
+        self._requested = ()
+        self._dates = ()
+        self._rows = {}
+        self._frame = None
+        self._history_days = LIVE_WATER_DEFAULT_DAYS
+        self._discard_result = False
+        self._cache = {}
+        self.error = ''
+
+    def clear(self):
+        self._cancel.set()
+        self._discard_result = True
+        self._dates = ()
+        self._rows.clear()
+        self._frame = None
+        self._cache.clear()
+        self.error = ''
+
+    def _dates_before(self, day, history_days):
+        from JohnsonUtil import commonTips as cct
+        dates = []
+        for _ in range(history_days):
+            previous = str(cct.get_last_trade_date(day))[:10]
+            if previous >= day or not previous:
+                break
+            dates.append(previous)
+            day = previous
+        return tuple(reversed(dates))
+
+    def _start_missing(self):
+        days = [day for day in self._dates if day not in self._rows]
+        if self._job is not None or not days or self.error:
+            return
+        src = self.source
+        self._cancel.clear()
+        self._discard_result = False
+        self._requested = tuple(days)
+        self._job = _Loader(days, src.root or get_app_root(), src.path, src.include_industry, src.enable_tdx,
+                            self._result, self._cancel, getattr(src, 'memory_cache_provider', None))
+        QThreadPool.globalInstance().start(self._job)
+
+    def _loaded(self, payload):
+        self._job = None
+        rows, error = payload
+        if not self._discard_result:
+            for row in rows:
+                if row['day'] in self._dates:
+                    self._rows.setdefault(row['day'], row)
+            if error and not self._cancel.is_set() and any(
+                day in self._dates and day not in self._rows for day in self._requested
+            ):
+                self.error = error
+            self._cache.clear()
+        self._start_missing()
+        self.changed.emit()
+
+    def terrain(self, frame, metric, history_days=LIVE_WATER_DEFAULT_DAYS):
+        previous = self._frame
+        self._frame = frame
+        day = frame['day']
+        if previous is None or previous['day'] != day or history_days != self._history_days:
+            self._history_days = history_days
+            self.error = ''
+            self._cache.clear()
+            try:
+                self._dates = self._dates_before(day, history_days)
+            except (RuntimeError, ValueError) as exc:
+                self._dates = ()
+                self.error = f'交易日历不可用 · {exc}'
+            self._rows = {key: row for key, row in self._rows.items() if key in self._dates}
+            if self._job is not None and any(key not in self._dates for key in self._requested):
+                self._cancel.set()
+            if previous is not None and previous['day'] in self._dates and previous['latest'] >= 0:
+                source = '前日主视图（分钟缓存与 ATS 行情）' if previous.get('live') else '前日主视图（分钟缓存）'
+                self._rows[previous['day']] = dict(
+                    day=previous['day'], latest=previous['latest'], error='', source=source,
+                    sectors=previous['sectors'], sector_kinds=previous.get('sector_kinds', ()),
+                    arrays={key: previous[key] for key in LIVE_WATER_METRICS if previous.get(key) is not None},
+                    stock_history=_stock_frame_history(previous),
+                )
+        self._start_missing()
+        if not any(not row['error'] for row in self._rows.values()):
+            return None
+        cached = self._cache.get(metric)
+        if cached is None or cached[0] is not frame:
+            rows = [self._rows.get(key, dict(day=key, latest=-1, error='未载入')) for key in self._dates]
+            rows.append(dict(day=day, source='当日潮汐截面（分钟缓存与 ATS 行情）' if frame.get('live') else '当日分钟缓存'))
+            cached = (frame, _build_terrain(rows, (*self._dates, day), frame, metric, live_overlay=True))
+            self._cache[metric] = cached
+        return cached[1]
+
+    def status(self, terrain):
+        if not self._dates:
+            return self.error or '历史水位 · 等待当前交易日'
+        period = f'历史水位 · {self._dates[0]} 至 {self._dates[-1]}'
+        missing = [day for day, row in self._rows.items() if row['error']]
+        if missing:
+            period += ' · 缺样 ' + '、'.join(sorted(missing))
+        if self.error:
+            return f'{period} · {self.error}'
+        if self._job is not None and any(day not in self._rows for day in self._dates):
+            return f'{period} · 补读分钟缓存…'
+        if terrain is None or not np.any(terrain.basis_ticks >= 0):
+            return f'{period} · 无可用前序水位'
+        return period
 
 
 def build_continuous_series(rows, sector, metric, cursor, continuous=True, causal_mask=False):
@@ -561,6 +721,7 @@ class MultiDayPlot(QWidget):
 class MultiDayDialog(QDialog):
     position_selected = pyqtSignal(str, int, str)
     metric_changed = pyqtSignal(str)
+    play_toggled = pyqtSignal(bool)
 
     def __init__(self, days, source, selected_sector='', metric='vwap_bias', parent=None,
                  config_storage_path=None):
@@ -844,9 +1005,7 @@ class MultiDayDialog(QDialog):
             return
         market = {key: _market_mean_series(mat) for key, mat in arrays.items()}
         latest = int(frame.get('latest', -1))
-        # 缓冲租约必须和只读矩阵一起保留，防止后续帧覆盖已归档的分钟序列。
-        stock_arrays = {key: frame[key][:latest + 1] for key in STOCK_TRACK_KEYS if frame.get(key) is not None}
-        stock_history = (tuple(frame.get('codes') or ()), stock_arrays, frame.get('_lease'))
+        stock_history = _stock_frame_history(frame)
         new_row = dict(
             day=day,
             sectors=sectors,
@@ -874,7 +1033,7 @@ class MultiDayDialog(QDialog):
         replaced = False
         for i, row in enumerate(self.rows):
             if row['day'] == day:
-                if not stock_arrays or latest < 0:
+                if not stock_history[1] or latest < 0:
                     new_row['stock_history'] = row.get('stock_history')
                 self.rows[i] = new_row
                 replaced = True
@@ -964,6 +1123,7 @@ class MultiDayDialog(QDialog):
             self.timer.start()
         else:
             self.timer.stop()
+        self.play_toggled.emit(bool(checked))
 
     def _step(self):
         parent = self.parent()

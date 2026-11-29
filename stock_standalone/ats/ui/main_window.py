@@ -795,17 +795,9 @@ class StockDetailDialog(QDialog):
         self.resize(550, 650)
         self.setMinimumSize(450, 550)
 
-        # 1. 继承/应用统一 ATS 暗黑风格
+        # 1. 应用统一 ATS 暗黑风格（避免拼接主窗巨型 QSS 引发全控件树重复解析卡顿）
         from ats.ui.styles import apply_dark_theme
         apply_dark_theme(self)
-        p = self._py_parent or self.parent()
-        if p and hasattr(p, 'styleSheet') and callable(p.styleSheet):
-            try:
-                p_qss = p.styleSheet()
-                if p_qss:
-                    self.setStyleSheet(self.styleSheet() + "\n" + p_qss)
-            except Exception:
-                pass
         
         # 2. 自动扫描最新交易内核 Trace 记录
         self._scan_kernel_trace()
@@ -910,7 +902,7 @@ class StockDetailDialog(QDialog):
         threading.Thread(target=load, daemon=True, name='ATS-StockTrace').start()
 
     def _on_trace_ready(self, data):
-        if not self._trace_closed and isinstance(data, dict):
+        if not self._trace_closed and isinstance(data, dict) and data:
             self.kernel_info = data
             self.update_data(self.df_row)
 
@@ -1276,7 +1268,8 @@ class StockDetailDialog(QDialog):
         self.table = QTableWidget()
         self.table.setColumnCount(2)
         self.table.setHorizontalHeaderLabels(["指标核心特征", "特征实盘数据值"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(0, 165)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.table.setAlternatingRowColors(True)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -1519,19 +1512,33 @@ class StockDetailDialog(QDialog):
         self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(features))
+            default_fg = QColor("#e2e2e5")
             for row, (lbl, val) in enumerate(features):
-                item_lbl = QTableWidgetItem(lbl)
-                item_lbl.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-                self.table.setItem(row, 0, item_lbl)
-                
-                item_val = QTableWidgetItem(val)
-                item_val.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                item_lbl = self.table.item(row, 0)
+                if item_lbl is None:
+                    item_lbl = QTableWidgetItem(lbl)
+                    item_lbl.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    self.table.setItem(row, 0, item_lbl)
+                elif item_lbl.text() != lbl:
+                    item_lbl.setText(lbl)
+
+                item_val = self.table.item(row, 1)
+                if item_val is None:
+                    item_val = QTableWidgetItem(val)
+                    item_val.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    self.table.setItem(row, 1, item_val)
+                elif item_val.text() != val:
+                    item_val.setText(val)
+
                 if "涨幅" in lbl or "Percent" in lbl:
                     if val.startswith("+"):
                         item_val.setForeground(QColor("#ff4444"))
                     elif val.startswith("-"):
                         item_val.setForeground(QColor("#33cc5a"))
-                self.table.setItem(row, 1, item_val)
+                    else:
+                        item_val.setForeground(default_fg)
+                else:
+                    item_val.setForeground(default_fg)
         finally:
             self.table.setUpdatesEnabled(True)
             
@@ -1576,32 +1583,13 @@ class StockDetailDialog(QDialog):
         return ""
 
     def _refresh_combo_signals_pct(self):
-        """同步刷新下拉框 combo_signals 中每一项的涨跌幅文本后缀 (0毫秒极速字典查找)"""
+        """同步刷新下拉框 combo_signals 中每一项的涨跌幅文本后缀 (按需 O(k) 查找，避免全量 DataFrame 字符串扫描)"""
         if not hasattr(self, 'combo_signals') or self.combo_signals is None:
             return
-        
         parent_mw = self._get_parent_mw()
-        if not parent_mw:
+        if not parent_mw or self.combo_signals.count() <= 0:
             return
 
-        # 1. 一次性向量化提取全量代码->涨跌幅字典 (耗时 0.01ms，替代 M*N 循环扫描)
-        pct_map = {}
-        for attr in ("current_df", "df_realtime"):
-            if hasattr(parent_mw, attr):
-                df = getattr(parent_mw, attr)
-                if df is not None and not df.empty and 'percent' in df.columns:
-                    try:
-                        if 'code' in df.columns:
-                            pct_map.update(dict(zip(df['code'].astype(str).str.strip().str.zfill(6), df['percent'])))
-                        else:
-                            pct_map.update(dict(zip(df.index.astype(str).str.strip().str.zfill(6), df['percent'])))
-                    except Exception:
-                        pass
-        
-        if not pct_map:
-            return
-
-        # 2. 下拉框极速 O(1) 字典查表匹配
         self.combo_signals.blockSignals(True)
         try:
             for idx in range(self.combo_signals.count()):
@@ -1609,21 +1597,14 @@ class StockDetailDialog(QDialog):
                 if not c:
                     continue
                 c_str = str(c).strip().zfill(6)
-                p_val = pct_map.get(c_str)
-                pct_lbl = ""
-                if p_val is not None and p_val != '':
-                    try:
-                        pct_lbl = f" ({float(p_val):+.2f}%)"
-                    except Exception:
-                        pass
-                
+                pct_lbl = self._get_pct_str_for_code(parent_mw, c_str)
+                if not pct_lbl:
+                    continue
                 cur_text = self.combo_signals.itemText(idx)
-                if pct_lbl and not cur_text.endswith(pct_lbl):
-                    # 仅在文本变动时才调用 setItemText
+                if not cur_text.endswith(pct_lbl):
                     parts = cur_text.split(" ")
                     c_part = parts[0] if len(parts) > 0 else c_str
                     n_part = parts[1] if len(parts) > 1 else ""
-                    # 剥离旧括号
                     if "(" in n_part and ")" in n_part:
                         n_part = n_part.split("(")[0]
                     new_text = f"{c_part} {n_part}{pct_lbl}".strip()
