@@ -168,7 +168,7 @@ def _load_bidding_payload(root, day):
 def read_roster_and_anchors(
     root, day
 ) -> Tuple[Dict[str, Tuple[str, str]], str, Dict[str, Dict[str, float]]]:
-    """单次解压 bidding 快照同时提取成员名册与前日高低/昨收锚点，并做进程级缓存。"""
+    """读取目标交易日前的板块名册；旧快照的昨收属于快照日期，不能当作目标日锚点。"""
     files = sorted((Path(root) / 'snapshots').glob('bidding_[0-9]' + '[0-9]' * 7 + '.json.gz'))
     target = day.replace('-', '')
     root_key = str(Path(root))
@@ -198,12 +198,8 @@ def read_roster_and_anchors(
         codes = meta.get('code') or ()
         names = meta.get('n') or ()
         cats = meta.get('c') or ()
-        lcs = meta.get('lc') or ()
-        lhs = meta.get('lh') or ()
-        lls = meta.get('ll') or ()
         rows: Dict[str, Tuple[str, str]] = {}
         anchors: Dict[str, Dict[str, float]] = {}
-        n_lcs, n_lhs, n_lls = len(lcs), len(lhs), len(lls)
         for idx, raw_code in enumerate(codes):
             code = str(raw_code).zfill(6)
             if not EQUITY.fullmatch(code):
@@ -211,20 +207,6 @@ def read_roster_and_anchors(
             nm = names[idx] if idx < len(names) else code
             ct = cats[idx] if idx < len(cats) else ''
             rows[code] = (str(nm or code), str(ct or ''))
-            try:
-                lc = float(lcs[idx]) if idx < n_lcs and lcs[idx] is not None else 0.0
-            except Exception:
-                lc = 0.0
-            try:
-                lh = float(lhs[idx]) if idx < n_lhs and lhs[idx] is not None else 0.0
-            except Exception:
-                lh = 0.0
-            try:
-                ll = float(lls[idx]) if idx < n_lls and lls[idx] is not None else 0.0
-            except Exception:
-                ll = 0.0
-            if lc > 0.0 or lh > 0.0 or ll > 0.0:
-                anchors[code] = {'prev_close': lc, 'prev_high': lh, 'prev_low': ll}
         if rows:
             res = (rows, roster, anchors)
             with _BIDDING_CACHE_LOCK:
@@ -242,7 +224,7 @@ def read_members(root, day):
 
 
 def read_prev_anchors(root, day) -> Dict[str, Dict[str, float]]:
-    """提取前一日收盘归档的昨收/昨高/昨低锚点（lc/lh/ll），缺失返回空字典。"""
+    """兼容旧接口；历史名册不能证明目标交易日的前日行情。"""
     try:
         _rows, _roster, anchors = read_roster_and_anchors(root, day)
         return dict(anchors)
@@ -251,11 +233,11 @@ def read_prev_anchors(root, day) -> Dict[str, Dict[str, float]]:
 
 
 def read_industry_map() -> Dict[str, str]:
-    """安全获取只读二级行业映射（hangye），不可用时静默返回空字典。"""
+    """按交易日创建模型时重新读取宽表行业，避免沿用进程级旧单例。"""
     try:
-        from ats.fusion.sector import get_sector_map
+        from ats.fusion.sector import SectorMap
 
-        smap = get_sector_map()
+        smap = SectorMap()
         if smap is not None and getattr(smap, 'ok', False):
             return dict(getattr(smap, 'code2sector', {}) or {})
     except Exception:
@@ -271,6 +253,7 @@ class TideDay:
         roster,
         industry_map: Optional[Dict[str, str]] = None,
         prev_anchors: Optional[Dict[str, Dict[str, float]]] = None,
+        tdx_roster: Optional[Dict[str, Any]] = None,
     ):
         self.day, self.roster = day, roster
         self.start = day_bounds(day)[0]
@@ -299,6 +282,17 @@ class TideDay:
         if not concept_groups and raw_concept_groups:
             concept_groups = raw_concept_groups
 
+        tdx_names = set()
+        if tdx_roster:
+            code_to_index = {code: i for i, code in enumerate(self.codes)}
+            for name, codes in tdx_roster.get('groups', {}).items():
+                if name in BROAD_CONCEPTS:
+                    continue
+                indices = sorted({code_to_index[code] for code in codes if code in code_to_index})
+                if indices:
+                    concept_groups[name] = indices
+                    tdx_names.add(name)
+
         sector_entries: List[Tuple[str, str, List[int]]] = []
         for name in sorted(industry_groups):
             sector_entries.append((name, 'industry', industry_groups[name]))
@@ -310,6 +304,14 @@ class TideDay:
 
         self.sectors = tuple(name for name, _kind, _ix in sector_entries)
         self.sector_kinds = tuple(kind for _name, kind, _ix in sector_entries)
+        self.sector_sources = tuple(
+            '当前宽表行业（历史版本未确认）' if kind == 'industry' else
+            (f"通达信概念 · {tdx_roster['captured_at']}采集（服务端生效日期未确认） · "
+             f"{tdx_roster.get('name_source', '名称来源未确认')}" if name in tdx_names else f'竞价快照概念 · {roster}')
+            for name, kind, _ix in sector_entries
+        )
+        self.tdx_captured_at = str(tdx_roster.get('captured_at', '')) if tdx_roster else ''
+        self.tdx_capped = tuple(tdx_roster.get('capped', ())) if tdx_roster else ()
         self.groups = tuple(np.array(ix, dtype=np.int32) for _name, _kind, ix in sector_entries)
         self.sizes = np.array([len(ix) for ix in self.groups])
         self.stock_ids = np.concatenate(self.groups)
@@ -652,9 +654,12 @@ class TideDay:
                     l0 = float(arr['low'][a]) if 'low' in names else float(arr['close'][a])
                     if np.isfinite(l0) and l0 > 0.0:
                         self._first_bar_low[i] = l0
-            # 同一交易日后续采样才确认上一根；不在午后重放早盘尾笔。
+            # 午间跨段时，上午最后一根已完成的 bar 在午休起点确认，
+            # 不能等到下午下一根才确认，否则会丢失上午尾段。
             available = secs[1:] + MINUTE_PUBLICATION_LAG
             observed = secs[:-1] + 59
+            lunch_tail = (secs[:-1] <= 690 * 60) & (secs[1:] >= 780 * 60)
+            available = np.where(lunch_tail, np.maximum(observed, 690 * 60), available)
             minutes = available // 60
             px_all = arr['close'][a:b - 1].astype(np.float64)
             slots_all, slot_ok = _slots_from_minutes(minutes)
@@ -889,7 +894,7 @@ class TideDay:
         slot_ok = slot_ok[fresh]
         self._live_last_sec[good_idx] = np.maximum(self._live_last_sec[good_idx], good_secs)
 
-        # 矢量化补齐尚缺的 prev_close 与 day_open
+        # 仅补齐缺失的昨收；不将较晚收到的行情覆盖历史回放基准。
         if lc_arr is not None:
             valid_lc = lc_arr[good_pos]
             ok_lc = np.isfinite(valid_lc) & (valid_lc > 0.0) & (~np.isfinite(self.prev_close[good_idx]))
@@ -1221,7 +1226,7 @@ class TideDay:
         ref_base = np.where(
             np.isfinite(self.prev_close) & (self.prev_close > 0.0),
             self.prev_close,
-            self.first_price,
+            np.nan,
         )
         # 多日水平尺锚：严格分离纯 3V/5V 锚点（缺失为 0.0）与带 ref_base 兜底的展示对比锚
         if self._mv_only_anchor is None:
@@ -1267,7 +1272,8 @@ class TideDay:
                 prev = np.where(use_fb, prev_fb, prev)
 
             change = np.where(
-                (seen > prev) & np.isfinite(p) & np.isfinite(base) & (base > 0),
+                (seen > prev) & np.isfinite(p) & np.isfinite(base) & (base > 0)
+                & ((t < SPLIT) | ((seen >= MINUTES[SPLIT] * 60) & (prev >= MINUTES[SPLIT] * 60))),
                 (p / base - 1.0) * 100.0,
                 np.nan,
             )
@@ -1837,6 +1843,15 @@ class TideDay:
         return dict(
             day=self.day,
             roster=self.roster,
+            sector_source=(f'通达信概念 {self.tdx_captured_at} 采集（服务端生效日期未确认）；'
+                           f'超限板块不采用截断名单，其他参考源为竞价快照 {self.roster}'
+                           if self.tdx_captured_at else f'竞价快照概念名册 {self.roster}'),
+            industry_source='当前宽表行业（历史版本未确认）' if 'industry' in self.sector_kinds else '行业分类不可用',
+            sector_change_basis='有效成分股等权平均',
+            sector_sources=self.sector_sources,
+            tdx_captured_at=self.tdx_captured_at,
+            tdx_capped=self.tdx_capped,
+            tdx_enabled=getattr(self, 'tdx_enabled', False),
             sectors=self.sectors,
             sector_kinds=self.sector_kinds,
             groups=self.groups,
@@ -1979,6 +1994,7 @@ class TideSource:
         include_signals: bool = True,
         memory_cache_provider: Optional[Callable[[], Dict[str, np.ndarray]]] = None,
         reuse_snapshot_buffers: bool = False,
+        enable_tdx: bool = False,
     ):
         self.root = root
         self.path = cache_path
@@ -1986,11 +2002,13 @@ class TideSource:
         self.include_signals = bool(include_signals)
         self.memory_cache_provider = memory_cache_provider
         self.reuse_snapshot_buffers = bool(reuse_snapshot_buffers)
+        self.enable_tdx = bool(enable_tdx)
         self.signature = self.model = self.last_frame = None
         self.cache = {}
         self.days = ()
         self._mem_cache_sig: Optional[Tuple[int, int]] = None
         self._industry_map: Optional[Dict[str, str]] = None
+        self._industry_day: Optional[str] = None
         self._signals = TideSignalSource()
         self._live_frames_by_day: Dict[str, List[Tuple[Any, float]]] = {}
 
@@ -1999,16 +2017,19 @@ class TideSource:
         self.cache = {}
         self.signature = None
         self._mem_cache_sig = None
+        self._industry_map = None
+        self._industry_day = None
         self.model = None
         self.last_frame = None
         self._signals = TideSignalSource()
         self._live_frames_by_day.clear()
 
-    def _get_industry_map(self) -> Dict[str, str]:
+    def _get_industry_map(self, day: Optional[str] = None) -> Dict[str, str]:
         if not self.include_industry:
             return {}
-        if self._industry_map is None:
+        if self._industry_map is None or (day is not None and day != self._industry_day):
             self._industry_map = read_industry_map()
+            self._industry_day = day
         return self._industry_map
 
     def _remember_live_frame(self, day: str, frame: Any, now: float) -> None:
@@ -2092,6 +2113,10 @@ class TideSource:
             self._remember_live_frame(today, frame, now)
 
         day = requested if requested in dates else (dates[0] if dates else latest_trade_day)
+        app_root = self.root or get_app_root()
+        if self.enable_tdx:
+            from ats.fusion.tdx_sector_roster import schedule_refresh
+            schedule_refresh(app_root)
         # 实盘/历史免重建保护：同日缓存更新时保留当前 TideDay 内存态与精准 raw_amt，仅增量补洞或补齐 :59 完整 bar
         if self.model is not None and day == self.model.day and reload:
             new = False
@@ -2101,15 +2126,26 @@ class TideSource:
             new = self.model is None or day != self.model.day
 
         if new:
-            app_root = self.root or get_app_root()
             members, roster, prev_anchors = read_roster_and_anchors(app_root, day)
+            tdx_roster = None
+            if self.enable_tdx:
+                from ats.fusion.tdx_sector_roster import load_prior_roster
+                tdx_roster = load_prior_roster(app_root, day)
+                if tdx_roster:
+                    members = dict(members)
+                    for group in tdx_roster['groups'].values():
+                        for code in group:
+                            if code not in members:
+                                members[code] = (code, '')
             self.model = TideDay(
                 day,
                 members,
                 roster,
-                industry_map=self._get_industry_map(),
+                industry_map=self._get_industry_map(day),
                 prev_anchors=prev_anchors,
+                tdx_roster=tdx_roster,
             )
+            self.model.tdx_enabled = self.enable_tdx
             self.last_frame = None
         model = self.model
         if new:

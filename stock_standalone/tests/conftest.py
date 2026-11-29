@@ -1,7 +1,33 @@
 import os
 import shutil
+import sys
 
 import pytest
+
+
+@pytest.fixture(scope="session", autouse=True)
+def cleanup_qt_session():
+    """在 Python 解释器卸载 SIP 前结束测试创建的 Qt 对象与线程。"""
+    yield
+    if "PyQt6.QtWidgets" not in sys.modules:
+        return
+    from PyQt6 import sip
+    from PyQt6.QtCore import QCoreApplication, QEvent, QThreadPool
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        return
+    app.closeAllWindows()
+    pool = QThreadPool.globalInstance()
+    if not pool.waitForDone(10000):
+        pytest.fail("Qt 线程池未在 10 秒内结束，保留 QApplication 以避免释放仍被使用的对象")
+    for widget in app.topLevelWidgets():
+        if widget.parent() is None:
+            widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+    sip.delete(app)
 
 
 @pytest.fixture(scope="session", autouse=True)

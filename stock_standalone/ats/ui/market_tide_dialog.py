@@ -481,6 +481,22 @@ def _sector_label(name):
     return name.removeprefix('[行业]').rsplit('-', 1)[-1] if name.startswith('[行业]') else name
 
 
+def _sector_sample_amount(data, slot, sid):
+    amounts = data.get('amounts')
+    groups = data.get('groups') or ()
+    if amounts is None or not 0 <= sid < len(groups):
+        return float('nan')
+    values = amounts[slot, groups[sid]]
+    valid = np.isfinite(values) & (values > 0)
+    return float(values[valid].sum(dtype=np.float64)) if valid.any() else float('nan')
+
+
+def _sample_amount_text(amount):
+    if not np.isfinite(amount):
+        return '—'
+    return f'{amount / 1e8:.2f}亿' if amount >= 1e8 else f'{amount / 1e4:.0f}万'
+
+
 def _catch_item(d, slot, sid, lead, *, pin=None):
     phase = int(_metric_value(d, 'sector_phase', slot, sid, 0))
     tier = int(_metric_value(d, 'sector_tier', slot, sid, phase))
@@ -603,7 +619,17 @@ def compute_v3_catch_items(
         recovery = tiers[slot] == 2
         fill(sector_order(recovery), min(5, len(seats) + len(automatic) + 1), recovery, '承接')
     fill(structure_order, 5, active)
-    return (seats + automatic + pins[3:])[:5]
+    result = (seats + automatic + pins[3:])[:5]
+    stock_scores = d.get('stock_score')
+    if (not result and SPLIT <= slot < SPLIT + 5 and stock_scores is not None
+            and not np.isfinite(stock_scores[slot]).any()):
+        # 午后首批报价未到：保留上午捕手作为明确标注的历史参考，
+        # 不把午前信号升级为午后实时机会。
+        result = compute_v3_catch_items(d, SPLIT - 1, kmask)
+        for item in result:
+            item.update(badge='午前参考', note='11:30参考 · ' + item['note'],
+                        op_state='午前参考', reference=True)
+    return result
 
 
 class TideCatchStrip(QWidget):
@@ -1067,6 +1093,8 @@ class TidePlot(QWidget):
     VIEW_PRESET_SLOTS = (1, 2, 3)
 
     picked = pyqtSignal(int)
+    stock_picked = pyqtSignal(int)
+    stock_double_picked = pyqtSignal(int)
     lod_finished = pyqtSignal()
     camera_changed = pyqtSignal(float, float, float)
     view_presets_changed = pyqtSignal(dict)
@@ -1085,6 +1113,7 @@ class TidePlot(QWidget):
         self.selected_stock: int = -1
         self.selected_stocks: List[int] = []
         self.highlighted_sector_ids: List[int] = []
+        self.reference_sector_ids = set()
         self.filter_mode = 'all'
         self.metric_mode = 'vwap_bias'
         self.render_style = 'surface'  # 'surface' | 'wave'
@@ -1094,6 +1123,21 @@ class TidePlot(QWidget):
         self._hover_info: Optional[Tuple[float, float, int]] = None
         self.pinned_tracks: Dict[int, dict] = {}
         self._callout_rects: List[QRectF] = []
+        self._sector_callouts = []
+        self._flat_tiles = []
+        self.flat_sector_ids = []
+        self.flat_page = 0  # 平面列表首行索引
+        self._flat_nav_rects = []
+        self._flat_nav_hover = False
+        self._callout_leaders = []
+        self._fixed_callout_slots = {}
+        self._fixed_callout_rects = {}
+        self._fixed_callout_day = None
+        self._sector_color_slots = {}
+        self.callout_offset_x = 0.0
+        self.callout_offset_y = 0.0
+        self.callout_scale = 1.0
+        self._callout_drag = False
 
         self._slice_key = None
         self._slice_cache = None
@@ -1128,12 +1172,28 @@ class TidePlot(QWidget):
             or self.metric_mode != (metric_mode or 'vwap_bias')
         )
         style_changed = self.render_style != (render_style or 'surface')
+        if style_changed:
+            self._flat_nav_hover = False
         self.data = data
+        day = data.get('day') if data is not None else None
+        if day != self._fixed_callout_day:
+            self._fixed_callout_slots.clear()
+            self._sector_color_slots.clear()
+            self._fixed_callout_day = day
         self.slot = int(slot)
+        selection_changed = self.selected != int(selected)
         self.selected = int(selected)
         self.filter_mode = filter_mode or 'all'
         self.metric_mode = metric_mode or 'vwap_bias'
         self.render_style = render_style or 'surface'
+        if (selection_changed and self.render_style == 'flat'
+                and self.selected in self.flat_sector_ids):
+            index = self.flat_sector_ids.index(self.selected)
+            count = max(1, getattr(self, '_flat_page_size', 24))
+            if index < self.flat_page:
+                self.flat_page = index
+            elif index >= self.flat_page + count:
+                self.flat_page = index - count + 1
         if highlighted_sectors is not None:
             values = [int(raw) for raw in highlighted_sectors if int(raw) >= 0]
             if values != self.highlighted_sector_ids:
@@ -1675,7 +1735,7 @@ class TidePlot(QWidget):
         self._bg_pixmap = pm
         return pm
 
-    def _draw_callout(self, p: QPainter, x: float, y: float, text: str, border_color: str, fill_alpha: int = 210):
+    def _draw_callout(self, p: QPainter, x: float, y: float, text: str, border_color: str, fill_alpha: int = 210, sector_id=None, draw_leader=False):
         metrics = p.fontMetrics()
         max_w = max(40.0, float(self.width() - 76))
         tw = min(max_w, float(metrics.horizontalAdvance(text)) + 14.0)
@@ -1710,14 +1770,113 @@ class TidePlot(QWidget):
             return
         rx, ry = placed.x(), placed.y()
         self._callout_rects.append(placed)
+        if sector_id is not None:
+            self._sector_callouts.append((QRectF(placed), int(sector_id)))
         edge = QPointF(min(max(x, rx), rx + tw), min(max(y, ry), ry + th))
         p.setPen(QPen(QColor(border_color), 1.2))
-        p.drawLine(QPointF(x, y), edge)
+        if draw_leader:
+            p.drawLine(QPointF(x, y), edge)
+            self._callout_leaders.append(sector_id)
         p.setBrush(QColor(10, 22, 34, fill_alpha))
         p.drawRoundedRect(placed, 4, 4)
         p.setPen(QColor('#f1f5f9'))
         label = metrics.elidedText(str(text), Qt.TextElideMode.ElideRight, max(20, int(tw - 14)))
         p.drawText(placed.adjusted(7, 0, -7, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+        return placed
+
+    def _callout_direction(self, matrix, index):
+        """比较当前和前一分钟的有效值；缺失或持平时不显示方向。"""
+        if matrix is None or self.slot <= 0:
+            return 0
+        current, previous = float(matrix[self.slot, index]), float(matrix[self.slot - 1, index])
+        if not (np.isfinite(current) and np.isfinite(previous)):
+            return 0
+        delta = current - previous
+        return 1 if delta > 1e-8 else (-1 if delta < -1e-8 else 0)
+
+    def _paint_fixed_callouts(self, p, items):
+        """按对象分配固定行，行情变化只更新文字和引线。"""
+        p.save()
+        font = p.font()
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() * self.callout_scale)
+        p.setFont(font)
+        keys = {item['key'] for item in items}
+        self._fixed_callout_slots = {k: v for k, v in self._fixed_callout_slots.items() if k in keys}
+        metrics = p.fontMetrics()
+        row_h = metrics.height() + 9
+        occupied_bottom = max((r.bottom() for r in self._callout_rects), default=42.0)
+        top = max(42.0, occupied_bottom + 8.0)
+        bottom = max(top + row_h, float(self.height() - 42))
+        rows = max(1, int((bottom - top) // row_h))
+        col_w = min(250.0 * self.callout_scale, max(150.0, (self.width() - 88.0) / 2.0))
+        columns = max(1, int((self.width() - 76.0) // (col_w + 6.0)))
+        capacity = rows * columns
+        self._fixed_callout_slots = {k: v for k, v in self._fixed_callout_slots.items() if v < capacity}
+        self._fixed_callout_rects = {}
+        used = set(self._fixed_callout_slots.values())
+        for item in items:
+            key = item['key']
+            if key not in self._fixed_callout_slots:
+                slot = next((i for i in range(capacity) if i not in used), None)
+                if slot is not None:
+                    self._fixed_callout_slots[key] = slot
+                    used.add(slot)
+        positions = [v for v in self._fixed_callout_slots.values() if v < capacity]
+        if positions:
+            left = min(self.width() - 64.0 - col_w - (v // rows) * (col_w + 6.0) for v in positions)
+            right = max(self.width() - 64.0 - (v // rows) * (col_w + 6.0) for v in positions)
+            upper = min(top + (v % rows) * row_h for v in positions)
+            lower = max(top + (v % rows) * row_h + row_h - 3.0 for v in positions)
+            dx = max(-left, min(self.width() - right, self.callout_offset_x * self.width()))
+            dy = max(-upper, min(self.height() - lower, self.callout_offset_y * self.height()))
+        else:
+            dx = dy = 0.0
+        for item in items:
+            pos = self._fixed_callout_slots.get(item['key'])
+            if pos is None or pos >= capacity:
+                sid = item.get('sid')
+                rect = self._draw_callout(p, item['x'], item['y'], item['title'] + ' ' + item['value'], item['color'], sector_id=sid,
+                                          draw_leader=self.render_style != 'flat' and sid is not None and sid == self.selected)
+                if rect is not None:
+                    self._fixed_callout_rects[item['key']] = QRectF(rect)
+                continue
+            col, row = divmod(pos, rows)
+            rx = self.width() - 64.0 - col_w - col * (col_w + 6.0) + dx
+            ry = top + row * row_h + dy
+            rect = QRectF(rx, ry, col_w, row_h - 3.0)
+            self._fixed_callout_rects[item['key']] = QRectF(rect)
+            self._callout_rects.append(rect)
+            if item.get('sid') is not None:
+                self._sector_callouts.append((QRectF(rect), int(item['sid'])))
+            x, y = item['x'], item['y']
+            edge = QPointF(min(max(x, rect.left()), rect.right()), min(max(y, rect.top()), rect.bottom()))
+            p.setPen(QPen(QColor(item['color']), 1.2))
+            sid = item.get('sid')
+            if self.render_style != 'flat' and sid is not None and sid == self.selected:
+                p.drawLine(QPointF(x, y), edge)
+                self._callout_leaders.append(sid)
+            p.setBrush(QColor(10, 22, 34, 230))
+            p.drawRoundedRect(rect, 4, 4)
+            direction = item['direction']
+            arrow = '▲' if direction > 0 else ('▼' if direction < 0 else '—')
+            arrow_w = metrics.horizontalAdvance(arrow) + 5
+            arrow_rect = QRectF(rect.right() - arrow_w - 5, rect.top(), arrow_w, rect.height())
+            p.setPen(QColor('#ff5e57' if direction > 0 else ('#2ecc71' if direction < 0 else '#91a4b7')))
+            p.drawText(arrow_rect, Qt.AlignmentFlag.AlignCenter, arrow)
+            value = item['value']
+            title_required = float(metrics.horizontalAdvance(item['title']) + 12)
+            value_w = min(max(20.0, arrow_rect.left() - rect.left() - title_required),
+                          float(metrics.horizontalAdvance(value) + 7))
+            value_rect = QRectF(arrow_rect.left() - value_w, rect.top(), value_w, rect.height())
+            p.setPen(QColor('#f1f5f9'))
+            value = metrics.elidedText(value, Qt.TextElideMode.ElideRight, max(1, int(value_w)))
+            p.drawText(value_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, value)
+            title_width = max(0, int(value_rect.left() - rect.left() - 12))
+            title = metrics.elidedText(item['title'], Qt.TextElideMode.ElideRight, title_width)
+            p.drawText(QRectF(rect.left() + 6, rect.top(), title_width, rect.height()),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+        p.restore()
 
     def _stock_overlay_series(self, stock_idx: int, ticks: np.ndarray):
         if self.data is None:
@@ -1773,16 +1932,229 @@ class TidePlot(QWidget):
         base = np.where(ok, ((1.0 + dp / 100.0) / np.maximum(1.0 + vb / 100.0, 0.05) - 1.0) * 100.0, np.nan)
         return (base if np.isfinite(base).any() else None), 'VWAP基线'
 
+    def _paint_flat(self, p):
+        """与 3D 共享截面的板块时序图，红涨绿跌。"""
+        d, t = self.data, self.slot
+        p.fillRect(self.rect(), QColor('#071018'))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._flat_tiles, self._sector_callouts = [], []
+        self._callout_rects = [QRectF(child.geometry()) for child in self.children()
+                               if isinstance(child, QWidget) and child.isVisible()]
+        occupied = max((rect.bottom() for rect in self._callout_rects), default=10.0)
+        base_top = min(max(40.0, occupied + 35.0), max(40.0, self.height() - 180.0))
+        stock_mat = d.get('day_pct_stock')
+        stocks = [stock for stock in self.selected_stocks if stock_mat is not None
+                  and 0 <= stock < stock_mat.shape[1] and np.isfinite(stock_mat[:t + 1, stock]).any()]
+        stock_h = min(70.0, max(0.0, self.height() - base_top - 180.0)) if stocks else 0.0
+        top = base_top + stock_h
+        mat, _ = _metric_matrix(d, self.metric_mode, t)
+        metric_names = {'vwap_bias': 'VWAP水尺偏离 (%)', 'tide_level': '当日潮汐 (%)', 'day_pct': '成分均涨 (%)',
+                        'lift': '低洼弹升 (%)', 'heat_smooth': '5分钟动能 (pp)',
+                        'heat': '5分钟动能 (pp)', 'cum_heat': '累计超额 (pp)',
+                        'flow': '量价方向强度（代理）'}
+        actual_mode = next((key for key in metric_names if mat is not None and mat is d.get(key)), '')
+        metric_name = metric_names.get(actual_mode, '板块指标缺失')
+        if actual_mode and actual_mode != self.metric_mode:
+            metric_name += ' · 回退指标'
+        note = ' · 午前参考' if self.reference_sector_ids else ''
+        header = f'{metric_name} · 红涨绿跌 · 非主力净流入 · 滚轮缩放{note}'
+        p.setPen(QColor('#9cc0d6'))
+        p.drawText(QRectF(12, max(8.0, base_top - 28), self.width() - 24, 22),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   p.fontMetrics().elidedText(header, Qt.TextElideMode.ElideRight, max(1, self.width() - 24)))
+
+        endpoints = {}
+        ticks = np.arange(t + 1)
+        if stock_h >= 24.0:
+            finite = stock_mat[:t + 1, stocks]
+            finite = finite[np.isfinite(finite)]
+            low, high = min(0.0, float(finite.min())), max(0.0, float(finite.max()))
+            span = max(1.0, high - low)
+            chart = QRectF(12, base_top, max(1, self.width() - 24), stock_h - 4)
+            p.setPen(QPen(QColor('#28475d'), 1))
+            p.setBrush(QColor('#0b1925'))
+            p.drawRoundedRect(chart, 4, 4)
+            p.setPen(QColor('#9cc0d6'))
+            p.drawText(chart.adjusted(5, 2, -5, -2), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, '个股当日%')
+            for stock in stocks:
+                values = stock_mat[:t + 1, stock]
+                valid = np.isfinite(values)
+                edges = self._connect_edges(ticks, values, valid)
+                path, started = QPainterPath(), False
+                for i in range(t + 1):
+                    if not valid[i] or (i > 0 and not edges[i - 1]):
+                        started = False
+                    if valid[i]:
+                        x = chart.left() + chart.width() * i / max(1, len(MINUTES) - 1)
+                        y = chart.bottom() - 4 - (chart.height() - 8) * (float(values[i]) - low) / span
+                        if started:
+                            path.lineTo(x, y)
+                        else:
+                            path.moveTo(x, y)
+                            started = True
+                        endpoints[stock] = QPointF(x, y)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(STOCK_OVERLAY_COLORS[stock % len(STOCK_OVERLAY_COLORS)]), 1.8))
+                p.drawPath(path)
+
+        font = p.font()
+        if font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() * self.callout_scale)
+        p.setFont(font)
+        fm = p.fontMetrics()
+        row_h = max(16, fm.height() + 3)
+        bottom = max(top + row_h, self.height() - 39.0)
+        chart_height = max(1.0, bottom - top)
+        capacity = max(1, int(chart_height // row_h))
+        self._flat_page_size = capacity
+        ids = self.flat_sector_ids
+        self.flat_page = max(0, min(self.flat_page, max(0, len(ids) - capacity)))
+        visible = ids[self.flat_page:self.flat_page + capacity]
+        label_w = min(250.0 * self.callout_scale, max(125.0, self.width() * 0.38))
+        label_x = self.width() - label_w - 10.0
+        nav_y = max(0.0, top - 27.0)
+        nav_w = label_w / 4.0
+        self._flat_nav_rects = [(name, QRectF(label_x + i * nav_w, nav_y, nav_w - 2, 23))
+                                for i, name in enumerate(('顶部', '上翻', '下翻', '底部'))]
+        if self._flat_nav_hover:
+            for name, rect in self._flat_nav_rects:
+                p.setPen(QPen(QColor('#387395'), 1))
+                p.setBrush(QColor('#102738'))
+                p.drawRoundedRect(rect, 3, 3)
+                p.setPen(QColor('#d5eaf5'))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, name)
+        left, right = 49.0, max(60.0, label_x - 16.0)
+        graph_w = max(1.0, right - left)
+        series_by_sid = {}
+        for sid in visible:
+            if not 0 <= sid < len(d['sectors']):
+                continue
+            values = np.asarray(mat[:t + 1, sid], dtype=np.float64) if mat is not None else np.full(t + 1, np.nan)
+            if sid in self.reference_sector_ids:
+                values = values.copy()
+                values[SPLIT:] = np.nan
+            series_by_sid[sid] = values
+        finite_parts = [v[np.isfinite(v)] for v in series_by_sid.values() if np.isfinite(v).any()]
+        if finite_parts:
+            finite = np.concatenate(finite_parts)
+            low, high = min(0.0, float(finite.min())), max(0.0, float(finite.max()))
+        else:
+            low, high = -1.0, 1.0
+        span = max(0.5, high - low)
+        low, high = low - span * 0.05, high + span * 0.05
+        center = (low + high) / 2.0
+        half = (high - low) / (2.0 * self.zoom)
+        low, high = center - half, center + half
+        span = high - low
+
+        def project(index, value):
+            return QPointF(left + graph_w * index / max(1, len(MINUTES) - 1),
+                           bottom - chart_height * (float(value) - low) / span)
+
+        for value in np.linspace(low, high, 5):
+            point = project(0, value)
+            p.setPen(QPen(QColor('#233f52'), 0.8))
+            p.drawLine(QPointF(left, point.y()), QPointF(right, point.y()))
+            p.setPen(QColor('#86a8bb'))
+            p.drawText(QRectF(0, point.y() - row_h / 2, left - 4, row_h),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f'{value:+.1f}')
+        for slot_i, label in ((0, '09:30'), (60, '10:30'), (120, '11:30'), (181, '14:00'), (241, '15:00')):
+            x = left + graph_w * slot_i / max(1, len(MINUTES) - 1)
+            p.setPen(QColor('#86a8bb'))
+            p.drawText(QRectF(x - 23, bottom + 3, 46, 19), Qt.AlignmentFlag.AlignCenter, label)
+
+        for row, sid in enumerate(visible):
+            if sid not in series_by_sid:
+                continue
+            values = series_by_sid[sid]
+            valid = np.isfinite(values)
+            change = _metric_value(d, 'day_pct', t, sid)
+            color = QColor('#8a9ca8' if not np.isfinite(change) else
+                           '#ff665e' if change > 0 else '#32cf86' if change < 0 else '#a8bac5')
+            edges = self._connect_edges(ticks, values, valid)
+            path, started, last = QPainterPath(), False, None
+            for i in range(t + 1):
+                if not valid[i] or (i > 0 and not edges[i - 1]):
+                    started = False
+                if valid[i]:
+                    point = project(i, values[i])
+                    if started:
+                        path.lineTo(point)
+                    else:
+                        path.moveTo(point)
+                        started = True
+                    last = point
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(color, 2.1 if sid == self.selected else 1.1))
+            p.save()
+            p.setClipRect(QRectF(left, top, graph_w, chart_height))
+            p.drawPath(path)
+            p.restore()
+            rect = QRectF(label_x, top + row * row_h, label_w, row_h - 2)
+            self._flat_tiles.append((rect, sid))
+            if last is not None:
+                last.setY(max(top, min(bottom, last.y())))
+                p.setPen(QPen(color, 0.7))
+                p.drawLine(last, QPointF(rect.left(), rect.center().y()))
+                p.setBrush(color)
+                p.drawEllipse(last, 2.7, 2.7)
+            p.setPen(QPen(color, 1.4 if sid == self.selected else 0.8))
+            p.setBrush(QColor('#10202e'))
+            p.drawRoundedRect(rect, 3, 3)
+            p.setPen(color)
+            ref = sid in self.reference_sector_ids
+            value = float(values[min(t, SPLIT - 1)]) if ref and len(values) >= SPLIT else float(values[t])
+            unit = '' if actual_mode == 'flow' else ('pp' if actual_mode in ('heat', 'heat_smooth', 'cum_heat') else '%')
+            number = f'{value:+.2f}{unit}' if np.isfinite(value) else '—'
+            title = _sector_label(d['sectors'][sid]) + (' · 午前' if ref else '')
+            number_w = fm.horizontalAdvance(number) + 8
+            title_w = max(0, int(rect.width() - number_w - 12))
+            p.drawText(QRectF(rect.left() + 5, rect.top(), title_w, rect.height()),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                       fm.elidedText(title, Qt.TextElideMode.ElideRight, title_w))
+            p.drawText(QRectF(rect.right() - number_w - 4, rect.top(), number_w, rect.height()),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, number)
+
+        p.setPen(QColor('#9cc0d6'))
+        last_row = min(len(ids), self.flat_page + len(visible))
+        p.drawText(QRectF(label_x, bottom + 4, label_w, 20),
+                   Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                   f'{self.flat_page + 1 if ids else 0}–{last_row} / {len(ids)}')
+        items = []
+        codes, names_arr = d.get('codes') or (), d.get('names') or ()
+        for stock in self.selected_stocks:
+            if not 0 <= stock < len(codes):
+                continue
+            price = _metric_value(d, 'prices', t, stock)
+            pct = _metric_value(d, 'day_pct_stock', t, stock)
+            vb = _metric_value(d, 'vwap_bias_stock', t, stock)
+            price_text = f'{price:.2f}' if np.isfinite(price) else '—'
+            pct_text = f'{pct:+.1f}%' if np.isfinite(pct) else '—'
+            vb_text = f' 尺{vb:+.1f}%' if np.isfinite(vb) else ''
+            point = endpoints.get(stock, QPointF(self.width() * 0.5, base_top))
+            items.append(dict(key=('stock', str(codes[stock])), x=point.x(), y=point.y(),
+                              title=f'⚡{names_arr[stock]}', value=f'{price_text} {pct_text}{vb_text}',
+                              color=STOCK_OVERLAY_COLORS[stock % len(STOCK_OVERLAY_COLORS)],
+                              direction=self._callout_direction(d.get('prices'), stock)))
+        self._paint_fixed_callouts(p, items)
+
     def paintEvent(self, event):
         t_start = time.perf_counter()
         p = QPainter(self)
+        self._callout_leaders = []
         if self.data is None:
             p.fillRect(self.rect(), QColor('#071018'))
             p.setPen(QColor('#7da5be'))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '正在加载全局潮汐地形截面…')
             return
 
+        if self.render_style == 'flat':
+            self._paint_flat(p)
+            self._last_draw_ms = (time.perf_counter() - t_start) * 1000.0
+            return
+
         w, h = max(1, self.width()), max(1, self.height())
+        self._sector_callouts = []
         self._callout_rects = [
             QRectF(child.geometry())
             for child in self.children()
@@ -1793,17 +2165,30 @@ class TidePlot(QWidget):
         bg_pm = self._ensure_bg_pixmap(w, h, geom)
         p.drawPixmap(0, 0, bg_pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        fixed_callouts = []
 
         # 1. 自动高亮潮汐捕手当前捕获的强势板块；右侧手动选择只控制明细表。
         mat, _ = _metric_matrix(self.data, self.metric_mode, self.slot)
         sel_ln = 0.5
         sx = sy = sval = None
         highlighted = [sid for sid in self.highlighted_sector_ids if 0 <= sid < len(self.data['sectors'])]
+        if 0 <= self.selected < len(self.data['sectors']) and self.selected not in highlighted:
+            highlighted.append(self.selected)
+        self._sector_color_slots = {sid: color for sid, color in self._sector_color_slots.items() if sid in highlighted}
+        used_colors = set(self._sector_color_slots.values())
+        for sid in highlighted:
+            if sid not in self._sector_color_slots:
+                color_idx = next((i for i in range(len(TOP_COLORS)) if i not in used_colors), sid % len(TOP_COLORS))
+                self._sector_color_slots[sid] = color_idx
+                used_colors.add(color_idx)
         lane_values = mat[self.slot, lane_sids] if len(lane_sids) else np.array([], dtype=np.float32)
         time_norms = ticks.astype(np.float32) / float(len(MINUTES) - 1)
         for highlight_i, sid in enumerate(highlighted):
             sel_z = mat[ticks, sid]
             path_valid = np.isfinite(sel_z)
+            is_reference = sid in self.reference_sector_ids
+            if is_reference:
+                path_valid &= ticks < SPLIT
             if not path_valid.any():
                 continue
             sel_safe = np.nan_to_num(sel_z, nan=0.0).astype(np.float64)
@@ -1826,7 +2211,7 @@ class TidePlot(QWidget):
                         lane_idx = int(lane_valid[len(lane_valid) // 2])
             lane_idx = int(lane_idx) if lane_idx is not None else max(0, len(lane_sids) // 2)
             lane_norm = float(lane_idx) / max(1, len(lane_sids) - 1)
-            color = TOP_COLORS[highlight_i % len(TOP_COLORS)]
+            color = TOP_COLORS[self._sector_color_slots[sid]]
             hx, hy, _ = project(time_norms, lane_norm, sel_safe)
             same_half = self._connect_edges(ticks, sel_z, path_valid, gap_thr=max(2.2, peak * 0.65))
             sector_path = QPainterPath()
@@ -1857,9 +2242,12 @@ class TidePlot(QWidget):
             p.setBrush(QColor(color))
             p.drawEllipse(QPointF(float(hx[end_i]), float(hy[end_i])), 4.0, 4.0)
             current_val = float(sel_z[end_i])
-            time_note = '' if end_i == len(ticks) - 1 else f' {minute_label(int(ticks[end_i]))}'
-            label = f'🔥 {self.data["sectors"][sid]} {current_val:+.2f}{time_note}'
-            self._draw_callout(p, float(hx[end_i]), float(hy[end_i]) - 4.0, label, color)
+            time_note = ' 午前' if is_reference else ('' if end_i == len(ticks) - 1 else f' {minute_label(int(ticks[end_i]))}')
+            fixed_callouts.append(dict(key=('sector', self.data['sectors'][sid]), sid=sid,
+                                       x=float(hx[end_i]), y=float(hy[end_i]) - 4.0,
+                                       title=f'🔥 {_sector_label(self.data["sectors"][sid])}',
+                                       value=f'{current_val:+.2f}{time_note}', color=color,
+                                       direction=self._callout_direction(mat, sid) if not time_note else 0))
             if sx is None:
                 sel_ln = lane_norm
                 sx, sy, sval = hx, hy, path_valid
@@ -1924,16 +2312,6 @@ class TidePlot(QWidget):
                             in_k = True
                         else:
                             stk_path.lineTo(float(kx[c]), float(ky[c]))
-                # 个股与板块同车道落差竖线（仅抽取约 8 个采样点展示剪刀差）
-                if sx is not None and sy is not None and sval is not None:
-                    connector_color = QColor(overlay_color)
-                    connector_color.setAlpha(95)
-                    p.setPen(QPen(connector_color, 0.9, Qt.PenStyle.DotLine))
-                    step_d = max(1, len(ticks) // 8)
-                    for c in range(0, len(ticks), step_d):
-                        if kval[c] and sval[c]:
-                            p.drawLine(QPointF(float(sx[c]), float(sy[c])), QPointF(float(kx[c]), float(ky[c])))
-
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 glow_color = QColor(overlay_color)
                 glow_color.setAlpha(85)
@@ -1959,11 +2337,19 @@ class TidePlot(QWidget):
                     vb_sm = self.data.get('vwap_bias_stock')
                     dp_v = float(dp_sm[self.slot, st_k]) if dp_sm is not None and np.isfinite(dp_sm[self.slot, st_k]) else float('nan')
                     vb_v = float(vb_sm[self.slot, st_k]) if vb_sm is not None and np.isfinite(vb_sm[self.slot, st_k]) else float('nan')
+                    price_sm = self.data.get('prices')
+                    price_v = float(price_sm[self.slot, st_k]) if price_sm is not None and np.isfinite(price_sm[self.slot, st_k]) else float('nan')
                     names_arr = self.data.get('names') or ()
                     nm_s = str(names_arr[st_k]) if st_k < len(names_arr) else str(codes_arr[st_k])
                     dp_txt = f"{dp_v:+.1f}%" if np.isfinite(dp_v) else "—"
-                    vb_txt = f" 尺{vb_v:+.1f}%" if np.isfinite(vb_v) else ""
-                    self._draw_callout(p, float(kx[k_end]), float(ky[k_end]) - 4.0, f"⚡{codes_arr[st_k]} {nm_s} {dp_txt}{vb_txt}", overlay_color, fill_alpha=230)
+                    price_txt = f'{price_v:.2f}' if np.isfinite(price_v) else '—'
+                    vb_txt = f' 尺{vb_v:+.1f}%' if np.isfinite(vb_v) else ''
+                    fixed_callouts.append(dict(key=('stock', str(codes_arr[st_k])), x=float(kx[k_end]),
+                                               y=float(ky[k_end]) - 4.0, title=f'⚡{nm_s}',
+                                               value=f'{price_txt} {dp_txt}{vb_txt}', color=overlay_color,
+                                               direction=self._callout_direction(price_sm, st_k)))
+
+        self._paint_fixed_callouts(p, fixed_callouts)
 
         # 2. 绘制关键山峰(Top2) / 增速峰 / 低洼谷地 悬浮标牌
         if len(lane_sids) and len(ticks):
@@ -2093,11 +2479,39 @@ class TidePlot(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            if self.render_style == 'flat' and self._flat_nav_hover:
+                action = next((name for name, rect in self._flat_nav_rects if rect.contains(event.position())), None)
+                if action:
+                    size = max(1, getattr(self, '_flat_page_size', 24))
+                    last = max(0, len(self.flat_sector_ids) - size)
+                    self.flat_page = {'顶部': 0, '上翻': max(0, self.flat_page - size),
+                                      '下翻': min(last, self.flat_page + size), '底部': last}[action]
+                    self.origin = None
+                    self.update()
+                    event.accept()
+                    return
             self.origin = event.position()
             self.dragged = False
+            self._callout_drag = any(rect.contains(self.origin) for rect in self._fixed_callout_rects.values())
 
     def mouseMoveEvent(self, event):
         if self.origin is None:
+            if self.render_style == 'flat':
+                hover = any(rect.adjusted(-2, -3, 2, 3).contains(event.position())
+                            for _, rect in self._flat_nav_rects)
+                if hover != self._flat_nav_hover:
+                    self._flat_nav_hover = hover
+                    self.update()
+                hit = next((sid for rect, sid in self._flat_tiles if rect.contains(event.position())), None)
+                if hit is None:
+                    self.setToolTip('')
+                else:
+                    change = _metric_value(self.data, 'day_pct', self.slot, hit)
+                    flow = _metric_value(self.data, 'flow', self.slot, hit)
+                    change_text = f'{change:+.2f}%' if np.isfinite(change) else '缺失'
+                    flow_text = f'{flow:+.2f}' if np.isfinite(flow) else '缺失'
+                    self.setToolTip(f"{self.data['sectors'][hit]} · 当日 {change_text}\n量价代理 {flow_text}，不是主力净流入")
+                return
             if self._mesh_cache is not None and not self._interacting:
                 sid, d2 = self._hit_lane(float(event.position().x()), float(event.position().y()))
                 new_hover = (float(event.position().x()), float(event.position().y()), sid) if (sid >= 0 and d2 <= 256.0) else None
@@ -2110,6 +2524,15 @@ class TidePlot(QWidget):
             return
         self.dragged = True
         self._hover_info = None
+        if self._callout_drag:
+            self.callout_offset_x = max(-1.0, min(1.0, self.callout_offset_x + delta.x() / max(1, self.width())))
+            self.callout_offset_y = max(-1.0, min(1.0, self.callout_offset_y + delta.y() / max(1, self.height())))
+            self.origin = event.position()
+            self.update()
+            return
+        if self.render_style == 'flat':
+            self.origin = event.position()
+            return
         self.begin_lod_interaction()
         self.angle += delta.x() * 0.008
         if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
@@ -2121,6 +2544,9 @@ class TidePlot(QWidget):
         self.update()
 
     def leaveEvent(self, event):
+        if self._flat_nav_hover:
+            self._flat_nav_hover = False
+            self.update()
         if self._hover_info is not None:
             self._hover_info = None
             self.update()
@@ -2129,6 +2555,12 @@ class TidePlot(QWidget):
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
         if delta != 0:
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.callout_scale = max(0.7, min(1.6, self.callout_scale * (1.08 if delta > 0 else 1 / 1.08)))
+                self.camera_changed.emit(self.angle, self.tilt, self.zoom)
+                self.update()
+                event.accept()
+                return
             factor = 1.08 if delta > 0 else 0.92
             self.zoom = max(0.65, min(1.85, self.zoom * factor))
             self._mesh_cache = None
@@ -2139,13 +2571,33 @@ class TidePlot(QWidget):
     def mouseReleaseEvent(self, event):
         if self.origin is not None:
             if self.dragged:
-                self._lod_timer.start()
+                if not self._callout_drag and self.render_style != 'flat':
+                    self._lod_timer.start()
                 self.camera_changed.emit(self.angle, self.tilt, self.zoom)
-            elif self._mesh_cache is not None:
-                hit_sid, _ = self._hit_lane(float(event.position().x()), float(event.position().y()))
+            elif self._mesh_cache is not None or self.render_style == 'flat':
+                stock_key = next((key for key, rect in reversed(list(self._fixed_callout_rects.items()))
+                                  if key[0] == 'stock' and rect.contains(event.position())), None)
+                if stock_key is not None and self.data is not None:
+                    codes = self.data.get('codes') or ()
+                    if stock_key[1] in codes:
+                        self.stock_picked.emit(codes.index(stock_key[1]))
+                    self.origin = None
+                    self._callout_drag = False
+                    return
+                if self.render_style == 'flat':
+                    hit_sid = next((sid for rect, sid in self._flat_tiles if rect.contains(event.position())), -1)
+                    if hit_sid >= 0:
+                        self.picked.emit(hit_sid)
+                    self.origin = None
+                    self._callout_drag = False
+                    return
+                hit_sid = next((sid for rect, sid in reversed(self._sector_callouts) if rect.contains(event.position())), -1)
+                if hit_sid < 0:
+                    hit_sid, _ = self._hit_lane(float(event.position().x()), float(event.position().y()))
                 if hit_sid >= 0:
                     self.picked.emit(hit_sid)
         self.origin = None
+        self._callout_drag = False
 
     def reset_camera(self):
         self.angle, self.tilt, self.zoom, self.vertical_pan = self.DEFAULT_CAMERA
@@ -2168,6 +2620,9 @@ class TidePlot(QWidget):
                         'tilt': round(max(-0.95, min(0.95, float(raw.get('tilt', self.DEFAULT_CAMERA[1])))), 4),
                         'zoom': round(max(0.65, min(1.85, float(raw.get('zoom', self.DEFAULT_CAMERA[2])))), 4),
                         'vertical_pan': round(max(-0.32, min(0.32, float(raw.get('vertical_pan', self.DEFAULT_CAMERA[3])))), 4),
+                        'callout_x': round(max(-1.0, min(1.0, float(raw.get('callout_x', 0.0)))), 4),
+                        'callout_y': round(max(-1.0, min(1.0, float(raw.get('callout_y', 0.0)))), 4),
+                        'callout_scale': round(max(0.7, min(1.6, float(raw.get('callout_scale', 1.0)))), 4),
                     }
                 except (TypeError, ValueError):
                     continue
@@ -2182,6 +2637,9 @@ class TidePlot(QWidget):
             'tilt': round(float(self.tilt), 4),
             'zoom': round(float(self.zoom), 4),
             'vertical_pan': round(float(self.vertical_pan), 4),
+            'callout_x': round(float(self.callout_offset_x), 4),
+            'callout_y': round(float(self.callout_offset_y), 4),
+            'callout_scale': round(float(self.callout_scale), 4),
         }
         self.view_presets_changed.emit(dict(self.view_presets))
 
@@ -2189,6 +2647,9 @@ class TidePlot(QWidget):
         preset = self.view_presets.get(str(int(slot_idx)))
         if not isinstance(preset, dict):
             return False
+        self.callout_offset_x = preset.get('callout_x', 0.0)
+        self.callout_offset_y = preset.get('callout_y', 0.0)
+        self.callout_scale = preset.get('callout_scale', 1.0)
         self.set_camera(
             preset.get('angle', self.DEFAULT_CAMERA[0]),
             preset.get('tilt', self.DEFAULT_CAMERA[1]),
@@ -2199,10 +2660,21 @@ class TidePlot(QWidget):
         return True
 
     def mouseDoubleClickEvent(self, event):
+        stock_key = next((key for key, rect in reversed(list(self._fixed_callout_rects.items()))
+                          if key[0] == 'stock' and rect.contains(event.position())), None)
+        if stock_key is not None and self.data is not None:
+            codes = self.data.get('codes') or ()
+            if stock_key[1] in codes:
+                self.stock_double_picked.emit(codes.index(stock_key[1]))
+            return
+        if self.render_style == 'flat':
+            return
         self.reset_camera()
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
+        menu.addAction('拖动标签移动整体 · Ctrl+滚轮缩放标签').setEnabled(False)
+        act_reset_labels = menu.addAction('复位标签位置与大小')
         act_reset = menu.addAction('复位 3D 视角与缩放 (Reset)')
         act_catch = menu.addAction('重置捕手悬浮窗位置')
         preset_menu = menu.addMenu('常用视图位置 (持久化)')
@@ -2234,7 +2706,12 @@ class TidePlot(QWidget):
         act_clr_stk = menu.addAction(f'清空全部叠加个股走势 ({len(self.selected_stocks)})')
         act_clr_stk.setEnabled(bool(self.selected_stocks))
         chosen = menu.exec(event.globalPos())
-        if chosen == act_reset:
+        if chosen == act_reset_labels:
+            self.callout_offset_x = self.callout_offset_y = 0.0
+            self.callout_scale = 1.0
+            self.camera_changed.emit(self.angle, self.tilt, self.zoom)
+            self.update()
+        elif chosen == act_reset:
             self.reset_camera()
         elif chosen == act_catch:
             self.reset_catch_pos_requested.emit()
@@ -2254,7 +2731,7 @@ class TidePlot(QWidget):
 class TideSectorModel(QAbstractTableModel):
     """全量板块雷达表：Top 5 置顶高亮展示，并支持查看 VWAP水尺、谷底弹升、缩量与低洼板块。"""
 
-    HEADERS = ('#', '板块', '水尺%', '当日%', '弹升%', '持续m', '采样量比', '涨家%', '结构 / 时序', '梯队')
+    HEADERS = ('#', '板块', '水尺%', '均涨%', '弹升%', '持续m', '采样量比', '涨家%', '结构 / 时序', '梯队', '量价强度', '采样额')
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2307,14 +2784,24 @@ class TideSectorModel(QAbstractTableModel):
         d, t = self.data_frame, self.slot
         tier = int(_metric_value(d, 'sector_tier', t, sid, 0))
         if role == Qt.ItemDataRole.ToolTipRole:
+            if col == 3:
+                return '当前有效成分股的当日涨跌幅等权平均，非交易所或行情平台发布的板块指数。'
+            if col == 10:
+                return '量价方向强度：采样量额与价格变化的综合指标；缺量额时使用广度代理，不是主力净流入。'
+            if col == 11:
+                return '板块成分股当前可用采样成交额之和；采样时间可能不同，不是全天成交额或资金净流入。'
             peers = int(_metric_value(d, 'sector_peers', t, sid, 0))
+            sources = d.get('sector_sources') or ()
+            source = sources[sid] if sid < len(sources) else '板块来源未确认'
+            if d['sectors'][sid] in (d.get('tdx_capped') or ()):
+                source += ' · 通达信接口达到400股上限，当前使用参考名册'
             details = []
             for key, label, fmt in (('lift', '弹升', '+.1f'), ('sustain', '持续分钟', '.0f'),
                                     ('vol_ratio', '采样量比', '.2f'), ('breadth', '涨家%', '.0f')):
                 value = _metric_value(d, key, t, sid)
                 if np.isfinite(value):
                     details.append(f'{label} {value:{fmt}}')
-            return (f"{d['sectors'][sid]} · {SECTOR_TIERS[tier]}\n"
+            return (f"{d['sectors'][sid]} · {SECTOR_TIERS[tier]}\n来源：{source}\n"
                     f"综合分 / 首见 {_structure_text(d, 'sector', t, sid)}\n"
                     f"响应 {peers} 股\n" + ' · '.join(details)).rstrip()
         if role == Qt.ItemDataRole.ForegroundRole:
@@ -2341,6 +2828,8 @@ class TideSectorModel(QAbstractTableModel):
                 val_m = d.get('day_pct')
             elif col == 4:
                 val_m = d.get('lift')
+            elif col == 10:
+                val_m = d.get('flow')
             if val_m is not None:
                 v = float(val_m[t, sid])
                 if np.isfinite(v):
@@ -2378,6 +2867,11 @@ class TideSectorModel(QAbstractTableModel):
             return f"{_score_text(d, 'sector_structure', t, sid)} / {_score_text(d, 'sector_timing', t, sid)}"
         if col == 9:
             return SECTOR_TIERS[tier]
+        if col == 10:
+            value = _metric_value(d, 'flow', t, sid)
+            return f'{value:+.2f}' if np.isfinite(value) else '—'
+        if col == 11:
+            return _sample_amount_text(_sector_sample_amount(d, t, sid))
         return None
 
 
@@ -2391,12 +2885,14 @@ class TideStockModel(QAbstractTableModel):
         self.data_frame: Optional[dict] = None
         self.slot = 0
         self.ids = np.array([], dtype=int)
+        self.candidate_ids = frozenset()
 
-    def set_frame(self, frame: Optional[dict], slot: int, ids):
+    def set_frame(self, frame: Optional[dict], slot: int, ids, candidate_ids=()):
         self.beginResetModel()
         self.data_frame = frame
         self.slot = int(slot)
         self.ids = ids
+        self.candidate_ids = frozenset(candidate_ids)
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -2427,8 +2923,11 @@ class TideStockModel(QAbstractTableModel):
 
         d, t = self.data_frame, self.slot
         if role == Qt.ItemDataRole.ToolTipRole:
-            return _stock_tip(d, t, k)
+            tip = _stock_tip(d, t, k)
+            return ('板块结构领跑候选；颜色不代表可成交或买入许可\n' + tip) if k in self.candidate_ids else tip
         if role == Qt.ItemDataRole.ForegroundRole:
+            if col in (0, 1) and k in self.candidate_ids:
+                return QColor('#fbbf24')
             m = d.get('day_pct_stock') if col in (2, 3) else ((d.get('vwap_bias_stock') if d.get('vwap_bias_stock') is not None else d.get('strength')) if col == 4 else None)
             if m is not None:
                 v = float(m[t, k])
@@ -2439,7 +2938,7 @@ class TideStockModel(QAbstractTableModel):
         if col == 0:
             return d['codes'][k]
         if col == 1:
-            return d['names'][k]
+            return ('★ ' if k in self.candidate_ids else '') + d['names'][k]
         if col == 2:
             m = d.get('prices')
             px_v = float(m[t, k]) if m is not None else float('nan')
@@ -2536,6 +3035,7 @@ class MarketTideDialog(QDialog):
         self.normal_geometry: Optional[QRect] = None
         self.is_hidden_state = False
         self.stays_on_top = False
+        self._top_restore_dock = None
         self._in_snap_action = False
         self._has_hovered_since_show = False
         self.leave_ticks = 0
@@ -2545,7 +3045,7 @@ class MarketTideDialog(QDialog):
         self.resize(1360, 800)
         self.setStyleSheet(_DARK_QSS)
 
-        self.source = source or TideSource(reuse_snapshot_buffers=True)
+        self.source = source or TideSource(reuse_snapshot_buffers=True, enable_tdx=True)
         self.result = _Result()
         self.result.ready.connect(self._received)
         self.busy = False
@@ -2580,10 +3080,12 @@ class MarketTideDialog(QDialog):
         self.metric_box.addItem('当日潮汐%', 'tide_level')
         self.metric_box.addItem('低洼弹升%', 'lift')
         self.metric_box.addItem('5m 动能', 'heat_smooth')
+        self.metric_box.addItem('量价方向（代理）', 'flow')
 
         self.style_box = QComboBox()
         self.style_box.addItem('热力地形', 'surface')
         self.style_box.addItem('霓虹波浪', 'wave')
+        self.style_box.addItem('板块平面', 'flat')
 
         self.kind_filter = QComboBox()
         self.kind_filter.addItem('全部板块', 'all')
@@ -2608,6 +3110,7 @@ class MarketTideDialog(QDialog):
         self.plot = TidePlot()
         # 悬浮可拖动/可折叠的 V3 潮汐捕手挂在 3D 画布之上，释放 100% 地形视野高度
         self.catch_strip = TideCatchStrip(self.plot)
+        self.catch_strip.setToolTip('捕手按结构、时序及个股异动选席；高热按当前水尺排序。点击右侧“捕手”可对齐席位。')
         self.catch_strip.move(10, 10)
         self.catch_strip.raise_()
 
@@ -2630,6 +3133,7 @@ class MarketTideDialog(QDialog):
         self._preset_btns = {}
         for key, label in (
             ('all', '结构领跑'),
+            ('catch', '捕手'),
             ('hot', '🔥高热'),
             ('lift', '🌊弹升'),
             ('shrink', '💧缩量'),
@@ -2652,7 +3156,7 @@ class MarketTideDialog(QDialog):
         preset_bar.addWidget(self.auto_col_btn)
         right.addLayout(preset_bar)
 
-        self._sector_default_widths = [32, 104, 48, 49, 49, 44, 46, 46, 82, 72]
+        self._sector_default_widths = [32, 104, 48, 49, 49, 44, 46, 46, 82, 72, 70, 70]
         self._stock_default_widths = [56, 70, 52, 55, 52, 65, 82, 76]
         self._show_auxiliary_columns = False
 
@@ -2735,6 +3239,8 @@ class MarketTideDialog(QDialog):
         self.stocks_view.customContextMenuRequested.connect(self._show_stock_context_menu)
         self.stocks_view.selectionModel().currentRowChanged.connect(self._on_stock_current_changed)
         self.plot.picked.connect(self._select_sector_by_id)
+        self.plot.stock_picked.connect(self._on_plot_stock_picked)
+        self.plot.stock_double_picked.connect(self._on_plot_stock_double_picked)
         self.plot.camera_changed.connect(lambda *_a: self._schedule_save_layout())
         self.plot.view_presets_changed.connect(lambda *_a: self._save_ui_layout())
         self.plot.clear_stock_overlay_requested.connect(self._on_clear_stock_overlay)
@@ -2795,6 +3301,8 @@ class MarketTideDialog(QDialog):
         self.hover_timer = QTimer(self)
         self.hover_timer.setInterval(100)
         self.hover_timer.timeout.connect(self._magnetic_dock.check_hover)
+        from ats.ui.styles import bind_top_shortcut
+        bind_top_shortcut(self, self._toggle_stay_on_top)
 
         self.day.currentIndexChanged.connect(self._day_changed)
         self.metric_box.currentIndexChanged.connect(self._draw)
@@ -2896,6 +3404,12 @@ class MarketTideDialog(QDialog):
         idx = self.sector.findData(int(sector_idx))
         if idx >= 0:
             self.sector.setCurrentIndex(idx)
+            for row, (sid, _) in enumerate(self.top.rows):
+                if sid == int(sector_idx):
+                    index = self.top.index(row, 0)
+                    self.top_view.selectionModel().setCurrentIndex(index, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows)
+                    self.top_view.scrollTo(index)
+                    break
 
     def _emit_link_stock(self, code: str, name: str):
         cb = self._link_stock_cb
@@ -2969,6 +3483,29 @@ class MarketTideDialog(QDialog):
                 self._pending_scroll_to_selected = False
             self._sync_plot_overlays(self.frame)
         self._emit_detail_stock(code_str, name)
+
+    def _on_plot_stock_picked(self, stock_idx: int):
+        d = self.frame
+        if not d or not 0 <= stock_idx < len(d['codes']):
+            return
+        code = str(d['codes'][stock_idx])
+        current = self.sector.currentData()
+        candidates = [sid for sid, group in enumerate(d['groups']) if stock_idx in group]
+        sid = int(current) if current in candidates else next(
+            (s for s in self.plot.highlighted_sector_ids if s in candidates), candidates[0] if candidates else -1)
+        self._selected_stock_code = self._preview_stock_code = code
+        self._pending_scroll_to_selected = True
+        if sid >= 0 and current != sid:
+            self._select_sector_by_id(sid)
+        if self._select_stock_in_view(code, scroll=True):
+            self._pending_scroll_to_selected = False
+        self._sync_plot_overlays(d)
+
+    def _on_plot_stock_double_picked(self, stock_idx: int):
+        self._on_plot_stock_picked(stock_idx)
+        index = self.stocks_view.currentIndex()
+        if index.isValid():
+            self._on_stock_double_clicked(index)
 
     def eventFilter(self, watched, event):
         view = getattr(self, 'stocks_view', None)
@@ -3292,8 +3829,8 @@ class MarketTideDialog(QDialog):
     def _auto_fit_tables(self, save: bool = True):
         """按当前面板视口宽度自动均分各列权重，消除截断与横向滚动条并持久化。"""
         vw_top = max(1, self.top_view.viewport().width() - 4)
-        top_weights = (0.055, 0.18, 0.08, 0.08, 0.08, 0.07, 0.075, 0.075, 0.165, 0.14)
-        top_mins = (28, 70, 42, 44, 44, 38, 41, 40, 74, 60)
+        top_weights = (0.055, 0.18, 0.08, 0.08, 0.08, 0.07, 0.075, 0.075, 0.165, 0.14, 0.11, 0.11)
+        top_mins = (28, 70, 42, 44, 44, 38, 41, 40, 74, 60, 60, 60)
         self._fit_visible_columns(self.top_view, vw_top, top_weights, top_mins)
 
         vw_stk = max(1, self.stocks_view.viewport().width() - 4)
@@ -3369,6 +3906,9 @@ class MarketTideDialog(QDialog):
                 'plot_tilt': round(float(self.plot.tilt), 4),
                 'plot_zoom': round(float(self.plot.zoom), 4),
                 'plot_vertical_pan': round(float(self.plot.vertical_pan), 4),
+                'callout_x': round(float(self.plot.callout_offset_x), 4),
+                'callout_y': round(float(self.plot.callout_offset_y), 4),
+                'callout_scale': round(float(self.plot.callout_scale), 4),
                 'metric_mode': str(self.metric_box.currentData() or 'vwap_bias'),
                 'render_style': str(self.style_box.currentData() or 'surface'),
                 'kind_filter': str(self.kind_filter.currentData() or 'all'),
@@ -3421,6 +3961,9 @@ class MarketTideDialog(QDialog):
                     pz = max(0.65, min(1.85, float(cfg.get('plot_zoom', self.plot.zoom))))
                     pvp = max(-0.32, min(0.32, float(cfg.get('plot_vertical_pan', self.plot.vertical_pan))))
                     self.plot.set_camera(pa, pt, pz, pvp)
+                self.plot.callout_offset_x = max(-1.0, min(1.0, float(cfg.get('callout_x', 0.0))))
+                self.plot.callout_offset_y = max(-1.0, min(1.0, float(cfg.get('callout_y', 0.0))))
+                self.plot.callout_scale = max(0.7, min(1.6, float(cfg.get('callout_scale', 1.0))))
                 for box, key in ((self.metric_box, 'metric_mode'), (self.style_box, 'render_style'), (self.kind_filter, 'kind_filter')):
                     val = cfg.get(key)
                     if val is not None:
@@ -3441,7 +3984,11 @@ class MarketTideDialog(QDialog):
             # 若首次运行尚无历史列宽记录，自动贴合当前视口一次
             saved_hdr = _load_cfg_node('market_tide_sector_header_v1', None, config_path=self._config_storage_path)
             if not saved_hdr:
-                QTimer.singleShot(40, lambda: self._auto_fit_tables(save=False))
+                if not hasattr(self, '_auto_fit_timer'):
+                    self._auto_fit_timer = QTimer(self)
+                    self._auto_fit_timer.setSingleShot(True)
+                    self._auto_fit_timer.timeout.connect(lambda: self._auto_fit_tables(save=False))
+                self._auto_fit_timer.start(40)
         except Exception as exc:
             log.debug('恢复潮汐UI布局失败: %s', exc)
 
@@ -3478,6 +4025,25 @@ class MarketTideDialog(QDialog):
         if hasattr(self, 'status'):
             self.status.setText(str(message))
 
+    def _toggle_stay_on_top(self):
+        from ats.ui.styles import set_seamless_stay_on_top
+        enable = not self.stays_on_top
+        if enable:
+            edge = self._magnetic_dock.get_anchor_edge()
+            rect = QRect(self.normal_geometry or self.geometry())
+            self._top_restore_dock = (edge, rect, bool(self.is_hidden_state)) if edge else None
+            self.snap_timer.stop()
+            self.hover_timer.stop()
+            self._magnetic_dock.on_stays_on_top_changed(True)
+        set_seamless_stay_on_top(self, enable)
+        if not enable and self._top_restore_dock:
+            edge, rect, was_hidden = self._top_restore_dock
+            self._top_restore_dock = None
+            self._magnetic_dock.apply_arranged_geometry(edge, (rect.x(), rect.y(), rect.width(), rect.height()))
+            if was_hidden:
+                self._magnetic_dock.hide_to_edge()
+        self._schedule_save_layout()
+
     @staticmethod
     def _docked_refresh_interval_ms() -> int:
         try:
@@ -3488,7 +4054,10 @@ class MarketTideDialog(QDialog):
         return max(10000, int(round(max(10.0, sec) * 1000.0)))
 
     def showEvent(self, event):
+        was_closed = self._closing
         self._closing = False
+        if was_closed:
+            self._magnetic_dock.on_window_reopened()
         super().showEvent(event)
         self._restore_ui_layout()
         self._apply_column_policy()
@@ -3527,6 +4096,8 @@ class MarketTideDialog(QDialog):
     def closeEvent(self, event):
         self._closing = True
         self.timer.stop()
+        if hasattr(self, '_auto_fit_timer'):
+            self._auto_fit_timer.stop()
         if hasattr(self, '_ipc_debounce_timer'):
             self._ipc_debounce_timer.stop()
         self.animation.stop()
@@ -3780,12 +4351,16 @@ class MarketTideDialog(QDialog):
             else ('盘中回放' if replay else '行情滞后' if lag > 300 else '盘中行情')
         )
         mv = int(d['market_valid'][self.slider.value()]) if d.get('market_valid') is not None else 0
+        tdx_label = (f" · TDX {str(d.get('tdx_captured_at'))[:10]}" if d.get('tdx_captured_at') else
+                     ' · 通达信名册等待可用于该日的快照' if d.get('tdx_enabled') else '')
         self.status.setText(
             f"{d['day']} · {mode} · 分钟缓存{' + ATS 实时' if d['live'] else ''} · "
             f"最近报价 {time.strftime('%H:%M:%S', time.localtime(quote))} · "
-            f"有效 {mv} 股"
+            f"有效 {mv} 股 · 参考名册 {d['roster']}{tdx_label}"
         )
-        self.status.setToolTip(f"名册 {d['roster']} · 拖拽旋转 · 滚轮缩放 · Shift+上下移图 · F整理/Q显隐")
+        self.status.setToolTip(f"{d.get('sector_source', '竞价快照概念名册')} · "
+                               f"{d.get('industry_source', '行业来源未确认')} · "
+                               f"{d.get('sector_change_basis', '有效成分股等权平均')} · F整理/Q显隐")
         self._update_market_window_title(d, self.slider.value(), mode=mode, mv=mv)
 
     def _update_market_window_title(self, d: dict, slot: int, *, mode: Optional[str] = None, mv: Optional[int] = None):
@@ -3836,6 +4411,10 @@ class MarketTideDialog(QDialog):
             self.slider.setValue(self.slider.value() + 1)
 
     def _build_sector_rows(self, d: dict, t: int, mode: str, metric_mode: str) -> List[Tuple[int, int]]:
+        if self._sector_preset == 'catch':
+            kw = self.search_edit.text().strip().lower()
+            return [(int(item['sid']), rank) for rank, item in enumerate(self.catch_strip.items, 1)
+                    if not kw or kw in d['sectors'][int(item['sid'])].lower()]
         mat, _ = _metric_matrix(d, metric_mode, t)
         kmask = _kind_mask(d, mode)
         vals = mat[t]
@@ -3885,6 +4464,10 @@ class MarketTideDialog(QDialog):
             if desc:
                 order = order[::-1]
             sorted_cand = cand[order]
+        elif col == 11:
+            raw_v = np.array([_sector_sample_amount(d, t, int(sid)) for sid in cand])
+            safe_v = np.where(np.isfinite(raw_v), raw_v, -1e9 if desc else 1e9)
+            sorted_cand = cand[np.argsort(-safe_v if desc else safe_v, kind='stable')]
         else:
             smat_map = {
                 2: mat,
@@ -3895,6 +4478,7 @@ class MarketTideDialog(QDialog):
                 7: d.get('breadth'),
                 8: d.get('sector_score'),
                 9: d.get('sector_tier'),
+                10: d.get('flow'),
             }
             smat = smat_map.get(col, mat)
             if smat is not None:
@@ -3931,6 +4515,7 @@ class MarketTideDialog(QDialog):
         self._last_table_sync_ts = time.monotonic()
 
         self.catch_strip.set_frame(d, t, k, _kind_mask(d, mode), pinned_tracks=self.pinned_tracks)
+        self.plot.reference_sector_ids = {int(item['sid']) for item in self.catch_strip.items if item.get('reference')}
         auto_highlights = [
             int(item['sid']) for item in self.catch_strip.items
             if 0 <= int(item.get('sid', -1)) < len(d['sectors'])
@@ -3938,7 +4523,8 @@ class MarketTideDialog(QDialog):
         self.plot.set_highlighted_sectors(auto_highlights[:5])
 
         kw = self.search_edit.text().strip().lower()
-        sector_sig = (id(d), d.get('version', 0), t, mode, metric_mode, self._sector_preset, self._sector_sort_col, self._sector_sort_desc, kw)
+        catch_sig = tuple(item['sid'] for item in self.catch_strip.items) if self._sector_preset == 'catch' else ()
+        sector_sig = (id(d), d.get('version', 0), t, mode, metric_mode, self._sector_preset, self._sector_sort_col, self._sector_sort_desc, kw, catch_sig)
         if sector_sig != self._last_sector_sig:
             sector_rows = self._build_sector_rows(d, t, mode, metric_mode)
             self._syncing_table_sel = True
@@ -3956,6 +4542,9 @@ class MarketTideDialog(QDialog):
             finally:
                 self._syncing_table_sel = False
             self._last_sector_sig = sector_sig
+            self.plot.flat_sector_ids = [sid for sid, _ in sector_rows]
+            if self.plot.render_style == 'flat':
+                self.plot.update()
 
         stock_sig = (id(d), d.get('version', 0), t, k, mode, self._stock_sort_col, self._stock_sort_desc)
         if stock_sig == self._last_stock_sig:
@@ -4052,7 +4641,16 @@ class MarketTideDialog(QDialog):
 
         self._syncing_table_sel = True
         try:
-            self.stocks.set_frame(d, t, new_ids)
+            candidate_ids = []
+            if 0 <= k < len(d['sectors']):
+                for stock_id in _structural_lead_order(d, t, d['groups'][k], k):
+                    stock_id = int(stock_id)
+                    tier = int(_metric_value(d, 'stock_tier', t, stock_id, 0))
+                    if tier in (1, 2, 3, 6) and _stock_state(d, t, stock_id) not in ('系统保护', '融合否决'):
+                        candidate_ids.append(stock_id)
+                        if len(candidate_ids) == 3:
+                            break
+            self.stocks.set_frame(d, t, new_ids, candidate_ids)
             matched_stk = -1
             if self._selected_stock_code and len(new_ids):
                 codes_arr = d.get('codes') or ()

@@ -2272,6 +2272,13 @@ class QtMagneticDockAdapter:
         if old_group[1]:
             self.manager.refresh_group(*old_group)
 
+    def on_window_reopened(self) -> None:
+        """同一窗口对象关闭后再次打开时恢复磁吸管理。"""
+        if not self._closed:
+            return
+        self._closed = False
+        self.manager.register_adapter(self)
+
     def prepare_restored_dock(self, hidden: bool, delay_ms: int = 80) -> None:
         """保护初次显示时投递的 Move，并允许显式唤醒取消延迟收起。"""
         from PyQt6.QtCore import QTimer

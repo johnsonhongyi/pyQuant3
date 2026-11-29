@@ -7043,6 +7043,7 @@ class ATSMainWindow(QMainWindow):
             from PyQt6.QtCore import QTimer
             QTimer.singleShot(80, self._apply_unified_layout_on_ready)
             QTimer.singleShot(1700, self._restore_tdx_watchlist_on_startup)
+            QTimer.singleShot(1900, self._restore_market_tide_on_startup)
         if self._ipo_detector_enabled and not getattr(
             self, '_ipo_detector_autostart_scheduled', False
         ):
@@ -9023,7 +9024,18 @@ class ATSMainWindow(QMainWindow):
             dialog.activateWindow()
         return dialog
 
-    def open_market_tide(self):
+    def _restore_market_tide_on_startup(self):
+        if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return
+        if getattr(self, '_close_requested', False):
+            QTimer.singleShot(250, self._restore_market_tide_on_startup)
+            return
+        # 启动等待期间若用户已操作过窗口，不覆盖用户意图。
+        if getattr(self, 'market_tide_dialog', None) is not None:
+            return
+        self.open_market_tide(startup=True)
+
+    def open_market_tide(self, *, startup=False):
         if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
             return None
         from PyQt6.sip import isdeleted
@@ -9031,15 +9043,35 @@ class ATSMainWindow(QMainWindow):
         dialog = getattr(self, "market_tide_dialog", None)
         if dialog is None or isdeleted(dialog):
             dialog = self.market_tide_dialog = MarketTideDialog(
-                parent=None,
+                parent=self,
                 df_provider=lambda: getattr(self, "current_df", None),
                 link_stock_cb=lambda c, n="": self.link_stock(c, n),
                 detail_stock_cb=lambda c, n="": self.on_stock_clicked(c, n),
                 revision_provider=lambda: int(getattr(self, "_market_ui_revision", 0)),
             )
-        dialog.showNormal()
-        dialog.raise_()
-        dialog.activateWindow()
+            # 先恢复布局；保存为隐藏的窗口直接生成把手，避免启动白屏闪现。
+            dialog._restore_ui_layout()
+        if startup and dialog.is_hidden_state:
+            if not dialog._magnetic_dock.ensure_handle_visible():
+                logger.warning('[ATSMainWindow] 潮汐磁吸把手恢复失败，尝试展开窗口')
+                dialog._magnetic_dock.show_normal_position(from_group_toggle=False)
+                return dialog
+            dialog.timer.setInterval(dialog._docked_refresh_interval_ms())
+            dialog.timer.start()
+            dialog.refresh()
+            return dialog
+        if dialog.is_hidden_state:
+            if not dialog._magnetic_dock.show_normal_position(from_group_toggle=False):
+                logger.warning('[ATSMainWindow] 潮汐磁吸窗口展开失败，保留把手供重试')
+                dialog._magnetic_dock.ensure_handle_visible()
+            return dialog
+        if dialog.isMinimized():
+            dialog.showNormal()
+        else:
+            dialog.show()
+        if not startup and not dialog.is_hidden_state:
+            dialog.raise_()
+            dialog.activateWindow()
         return dialog
 
     def open_fusion_ladder(self):

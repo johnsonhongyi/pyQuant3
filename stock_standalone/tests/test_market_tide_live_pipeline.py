@@ -55,6 +55,43 @@ def _save_cache_pkl(path, cache_dict):
     os.replace(tmp, path)
 
 
+def test_missing_previous_close_is_not_open_price_and_live_quote_fills_current():
+    day = '2026-11-27'
+    codes = [f'300{i:03d}' for i in range(10)]
+    td = TideDay(day, {code: (code, '测试板块') for code in codes}, '2026-11-26')
+    ids = np.arange(len(codes))
+    for slot, price in ((10, 11.0), (15, 11.1)):
+        td.insert(ids, np.full(len(ids), int(MINUTES[slot]) * 60 + 59), np.full(len(ids), price))
+    td.calculate()
+    assert np.isnan(td.day_pct_stock[15]).all()
+    assert np.isnan(td.day_pct[15]).all()
+    start, _ = day_bounds(day)
+    frame = pd.DataFrame({'ticktime': [f'{day} 09:50:10'] * len(codes),
+                          'trade': [11.2] * len(codes), 'last_close': [10.0] * len(codes)}, index=codes)
+    assert td.import_frame(frame, start + 20 * 60 + 9 * 3600 + 31 * 60) == len(codes)
+    td.calculate()
+    assert np.isnan(td.day_pct_stock[15]).all()
+    assert np.allclose(td.day_pct_stock[20], 12.0, atol=0.01)
+    corrected = frame.copy()
+    corrected['ticktime'] = f'{day} 09:51:10'
+    corrected['last_close'] = 10.5
+    assert td.import_frame(corrected, start + 10 * 3600) == len(codes)
+    td.calculate()
+    assert np.allclose(td.prev_close, 10.0)
+
+
+def test_industry_map_is_refreshed_at_day_boundary(monkeypatch):
+    import ats.fusion.market_tide as module
+    reads = []
+    monkeypatch.setattr(module, 'read_industry_map', lambda: reads.append(len(reads)) or {'300000': str(len(reads))})
+    source = TideSource(include_industry=True)
+    assert source._get_industry_map('2026-11-26')['300000'] == '1'
+    assert source._get_industry_map('2026-11-26')['300000'] == '1'
+    assert source._get_industry_map('2026-11-27')['300000'] == '2'
+    source.release_memory()
+    assert source._get_industry_map('2026-11-27')['300000'] == '3'
+
+
 def test_live_pipeline_pkl_reload_never_destroys_model_or_live_amounts(tmp_path):
     """盘中 minute_kline_cache.pkl 多次写盘，TideSource 绝不销毁模型且完整保留实时 raw_amt 并增量补洞。"""
     codes = [f"300{i:03d}" for i in range(12)]
@@ -176,6 +213,7 @@ def test_tk_memory_cache_provider_zero_disk_read(tmp_path):
     worker = TideV3LiveWorker(
         state_path=tmp_path / "v3_state.json",
         memory_cache_provider=mkc.snapshot_raw_arrays,
+        enable_tdx=False,
     )
     worker.source.root = tmp_path
     worker.source.include_industry = False

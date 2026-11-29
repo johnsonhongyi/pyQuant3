@@ -165,7 +165,7 @@ def test_tide_source_handles_day_switch_in_place_frame_and_cache_amounts(tmp_pat
     _write_bidding_snapshot(tmp_path, "20261125", codes)
 
     anchors = read_prev_anchors(tmp_path, "2026-11-26")
-    assert anchors["300000"]["prev_low"] == 9.6
+    assert anchors == {}  # 快照中 lc/lh/ll 属于快照日期，不是目标日的前日行情
 
     # 构建两天分钟缓存，含 1 笔非法量纲成交额（第 1 根 572m -> 发布至 576m 即 slot=6）与多笔合法成交额（间隔 3m，滞后 60s <= MAX_AGE 300）
     dtype = [("time", "i8"), ("open", "f8"), ("high", "f8"), ("low", "f8"), ("close", "f8"), ("volume", "f8"), ("amount", "f8")]

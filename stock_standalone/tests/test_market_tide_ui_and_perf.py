@@ -6,14 +6,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pandas as pd
-from PyQt6.QtCore import QPointF, Qt
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QMouseEvent, QWheelEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from ats.fusion.market_tide import MINUTES, TideDay, TideSource
 from ats.fusion.replay import day_bounds
-from ats.ui.market_tide_dialog import MarketTideDialog, _metric_matrix, _pick_actionable_lead, compute_v3_catch_items
+from ats.ui.market_tide_dialog import MarketTideDialog, TidePlot, _metric_matrix, _pick_actionable_lead, compute_v3_catch_items
 
 _QAPP = None
 
@@ -41,6 +41,7 @@ def _build_full_scale_snapshot(n_stocks=5500, n_sectors=388, n_slots=None):
     td = TideDay("2026-11-26", members, "2026-11-25", industry_map=ind_map)
     n_t = len(MINUTES) if n_slots is None else min(int(n_slots), len(MINUTES))
     base_px = rng.uniform(8.0, 60.0, size=(1, n_stocks)).astype(np.float32)
+    td.prev_close[:] = base_px[0]
     drift = rng.normal(0.0002, 0.004, size=(n_t, n_stocks)).astype(np.float32)
     px_mat = np.cumprod(1.0 + drift, axis=0) * base_px
     vol_vec = rng.uniform(5000.0, 50000.0, size=n_stocks).astype(np.float64)
@@ -83,6 +84,311 @@ def test_import_cache_overrides_stale_anchors_and_computes_vwap_rulers():
     # 3 分钟间隙处(slot 7, 8)应前向保持成交量 1200.0，避免出现量额空洞
     assert snap["volumes"][7, 0] == 1200.0
     assert snap["volumes"][8, 0] == 1200.0
+
+
+def test_lunch_cache_tail_bridges_quotes_without_cross_session_pulse():
+    members = {f"300{i:03d}": (f"测试{i}", "CPO") for i in range(10)}
+    anchors = {code: {"prev_close": 10.0} for code in members}
+    td = TideDay("2026-11-27", members, "2026-11-26", prev_anchors=anchors)
+    start, _ = day_bounds("2026-11-27")
+    dtype = [("time", "i8"), ("close", "f8"), ("volume", "f8")]
+    bars = np.array([(start + m * 60, p, 1000.0) for m, p in
+                     ((684, 10.0), (687, 10.1), (783, 10.2), (786, 10.3))], dtype=dtype)
+    td.import_cache({code: bars for code in members})
+    td.calculate()
+    assert np.isclose(td.prices[120, 0], 10.1)
+    assert np.isclose(td.prices[124, 0], 10.1)
+    assert np.isnan(td.heat[123, 0])
+    assert td.stamps[120, 0] == 687 * 60 + 59
+
+
+def test_fixed_callouts_keep_positions_on_updates_and_reordering():
+    app = _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
+    frame['vwap_bias'] = frame['vwap_bias'].copy()
+    frame['vwap_bias'][:20, :2] = np.linspace(0.1, 1.0, 20)[:, None]
+    plot = TidePlot()
+    plot.resize(1000, 700)
+    plot.show_frame(frame, 18, -1, highlighted_sectors=[0, 1])
+    plot.set_selected_stocks([0])
+    plot.show()
+    app.processEvents()
+    plot.repaint()
+    before = dict(plot._fixed_callout_rects)
+    colors = dict(plot._sector_color_slots)
+    assert len(before) == 3
+    assert not plot._callout_leaders
+    assert all(rect.width() <= 250 for rect in before.values())
+    rects = list(before.values())
+    assert all(not rects[i].intersects(rects[j]) for i in range(len(rects)) for j in range(i))
+    plot.show_frame(frame, 19, -1, highlighted_sectors=[1, 0])
+    plot.repaint()
+    assert before == plot._fixed_callout_rects
+    assert colors == plot._sector_color_slots
+    plot.picked.connect(lambda sid: plot.show_frame(frame, 19, sid, highlighted_sectors=[1, 0]))
+    sector_rect, sector_id = plot._sector_callouts[0]
+    QTest.mouseClick(plot, Qt.MouseButton.LeftButton, pos=sector_rect.center().toPoint())
+    plot.repaint()
+    assert plot._callout_leaders == [sector_id]
+    plot.show_frame(frame, 19, -1, highlighted_sectors=[1, 0])
+    plot.repaint()
+    assert not plot._callout_leaders
+    point = next(iter(before.values())).center()
+    moved = point + QPointF(-30, 35)
+    angle = plot.angle
+    plot.mousePressEvent(QMouseEvent(QMouseEvent.Type.MouseButtonPress, point, point, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    plot.mouseMoveEvent(QMouseEvent(QMouseEvent.Type.MouseMove, moved, moved, Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    plot.mouseReleaseEvent(QMouseEvent(QMouseEvent.Type.MouseButtonRelease, moved, moved, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    assert plot.callout_offset_x < 0 and plot.callout_offset_y > 0 and plot.angle == angle
+    plot.wheelEvent(QWheelEvent(point, point, QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    assert plot.callout_scale > 1.0
+    values = np.full((20, 1), np.nan)
+    values[18, 0], values[19, 0] = 10.0, 10.1
+    assert plot._callout_direction(values, 0) == 1
+    values[19, 0] = 9.9
+    assert plot._callout_direction(values, 0) == -1
+    values[19, 0] = np.nan
+    assert plot._callout_direction(values, 0) == 0
+    plot.resize(700, 480)
+    plot.repaint()
+    assert all(plot.rect().contains(rect.toRect()) for rect in plot._fixed_callout_rects.values())
+    plot.close()
+
+
+def test_flat_curves_scroll_all_boards_and_keep_red_green_direction():
+    app = _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=300, n_sectors=100, n_slots=20)
+    sectors = len(frame['sectors'])
+    frame['vwap_bias'] = frame['vwap_bias'].copy()
+    frame['day_pct'] = frame['day_pct'].copy()
+    for sid in range(sectors):
+        sign = 1 if sid % 2 == 0 else -1
+        frame['vwap_bias'][:20, sid] = np.linspace(0, sign * 2, 20)
+        frame['day_pct'][:20, sid] = sign * 2
+    plot = TidePlot()
+    plot.resize(1100, 800)
+    plot.flat_sector_ids = list(range(sectors))
+    plot.show_frame(frame, 19, -1, render_style='flat')
+    plot.show()
+    app.processEvents()
+    plot.repaint()
+    assert 15 < len(plot._flat_tiles) < sectors
+    rect_up, sid_up = plot._flat_tiles[0]
+    rect_down, sid_down = plot._flat_tiles[1]
+    assert sid_up == 0 and sid_down == 1
+    img = plot.grab().toImage()
+    up = img.pixelColor(int(rect_up.left()), int(rect_up.center().y()))
+    down = img.pixelColor(int(rect_down.left()), int(rect_down.center().y()))
+    assert up.red() > up.green() and down.green() > down.red()
+    frame['vwap_bias'][20:, :] = 9999
+    plot.show_frame(frame, 19, -1, render_style='flat')
+    plot.repaint()
+    assert img == plot.grab().toImage()  # 播放到 19 时，之后的数据不得影响图形或缩放
+    point = rect_up.center()
+    old_zoom = plot.zoom
+    plot.wheelEvent(QWheelEvent(point, point, QPoint(), QPoint(0, -120), Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    plot.repaint()
+    assert plot.flat_page == 0 and plot.zoom < old_zoom
+    assert img != plot.grab().toImage()
+    def nav(name):
+        rect = dict(plot._flat_nav_rects)[name]
+        QTest.mouseMove(plot, rect.center().toPoint())
+        assert plot._flat_nav_hover
+        QTest.mouseClick(plot, Qt.MouseButton.LeftButton, pos=rect.center().toPoint())
+        plot.repaint()
+    nav('下翻')
+    assert plot.flat_page == plot._flat_page_size
+    nav('上翻')
+    assert plot.flat_page == 0
+    nav('底部')
+    plot.repaint()
+    assert plot._flat_tiles[-1][1] == sectors - 1
+    nav('顶部')
+    assert plot.flat_page == 0
+    nav('底部')
+    QTest.mouseMove(plot, QPoint(10, 200))
+    assert not plot._flat_nav_hover
+    chosen = []
+    plot.picked.connect(chosen.append)
+    last_rect, last_sid = plot._flat_tiles[-1]
+    QTest.mouseClick(plot, Qt.MouseButton.LeftButton, pos=last_rect.center().toPoint())
+    assert chosen == [last_sid]
+    plot.close()
+
+
+def test_t_shortcut_restores_previous_dock_and_respects_text_input(tmp_path, monkeypatch):
+    app = _get_qapp()
+    import ats.ui.styles as styles
+    monkeypatch.setattr(styles, 'set_seamless_stay_on_top', lambda widget, value: setattr(widget, 'stays_on_top', value))
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+    dlg = MarketTideDialog(source=src, config_storage_path=str(tmp_path / 'ui.json'))
+    dlg.show()
+    dlg.activateWindow()
+    app.processEvents()
+    dlg.anchor_edge = 'left'
+    dlg.normal_geometry = dlg.geometry()
+    restored = []
+    monkeypatch.setattr(dlg._magnetic_dock, 'apply_arranged_geometry', lambda edge, rect: restored.append((edge, rect)))
+    dlg.stocks_view.setFocus()
+    QTest.keyClick(dlg.stocks_view, Qt.Key.Key_T)
+    assert dlg.stays_on_top and dlg.anchor_edge is None
+    QTest.keyClick(dlg.stocks_view, Qt.Key.Key_T)
+    assert not dlg.stays_on_top and restored and restored[-1][0] == 'left'
+    dlg.search_edit.setFocus()
+    QTest.keyClick(dlg.search_edit, Qt.Key.Key_T)
+    assert not dlg.stays_on_top and dlg.search_edit.text().lower() == 't'
+    dlg.anchor_edge = 'left'
+    dlg.normal_geometry = dlg.geometry()
+    dlg.is_hidden_state = True
+    hidden = []
+    monkeypatch.setattr(dlg._magnetic_dock, 'hide_to_edge', lambda: hidden.append(True))
+    dlg._toggle_stay_on_top()
+    dlg._toggle_stay_on_top()
+    assert hidden == [True]
+    dlg.close()
+
+
+def test_ats_tide_startup_dock_button_wakeup_and_reopen(tmp_path, monkeypatch):
+    from PyQt6.QtCore import QThreadPool, QTimer
+    from PyQt6.QtWidgets import QMainWindow, QPushButton
+    import ats.performance
+    from ats.ui import market_tide_dialog as tide_module
+    from ats.ui.main_window import ATSMainWindow
+    from tk_gui_modules import magnetic_dock
+
+    app = _get_qapp()
+    registry = magnetic_dock.CrossProcessDockRegistry('')
+    monkeypatch.setattr(magnetic_dock, '_GLOBAL_MANAGER', magnetic_dock.MagneticDockManager(registry))
+    saved = {'market_tide_ui_layout_v1': {'window_rect': [20, 20, 960, 640],
+              'anchor_edge': 'top', 'is_hidden_state': True, 'render_style': 'flat'}}
+    monkeypatch.setattr(tide_module, '_load_cfg_node', lambda key, default, **kw: saved.get(key, default))
+    monkeypatch.setattr(tide_module, '_save_cfg_nodes', lambda nodes, **kw: saved.update(nodes))
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
+    source = TideSource(root=tmp_path, include_industry=False)
+    source.refresh = lambda *a, **kw: (('2026-11-26',), frame)
+    original = tide_module.MarketTideDialog
+
+    def factory(**kwargs):
+        return original(source=source, config_storage_path=str(tmp_path / 'ui.json'), **kwargs)
+
+    monkeypatch.setattr(tide_module, 'MarketTideDialog', factory)
+    monkeypatch.setattr(ats.performance, 'ENABLED', False)
+
+    class StartupHost(ATSMainWindow):
+        def __init__(self):
+            QMainWindow.__init__(self)
+            self._is_closing = self._is_exiting = False
+            self._ipo_detector_enabled = False
+            self.current_df = None
+            self._market_ui_revision = 0
+
+        def link_stock(self, *args):
+            pass
+
+        def on_stock_clicked(self, *args):
+            pass
+
+        def _apply_unified_layout_on_ready(self):
+            pass
+
+        def _restore_tdx_watchlist_on_startup(self):
+            pass
+
+        def closeEvent(self, event):
+            event.accept()
+
+    host = StartupHost()
+    scheduled = []
+    with monkeypatch.context() as context:
+        context.setattr(QTimer, 'singleShot', lambda delay, callback: scheduled.append((delay, callback)))
+        host.show()
+    restore = next(callback for delay, callback in scheduled if delay == 1900)
+    restore()
+    dlg = host.market_tide_dialog
+    QThreadPool.globalInstance().waitForDone(3000)
+    app.processEvents()
+    assert dlg.is_hidden_state and not dlg.isVisible()
+    assert dlg._magnetic_dock.handle is not None and dlg._magnetic_dock.handle.isVisible()
+    assert dlg.frame is frame
+
+    QTest.mouseClick(dlg._magnetic_dock.handle, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    assert not dlg.is_hidden_state and dlg.isVisible() and dlg.plot.data is frame
+    assert dlg._magnetic_dock.hide_to_edge()
+    assert dlg.is_hidden_state and dlg._magnetic_dock.handle.isVisible()
+    button = QPushButton('潮汐 3D')
+    button.clicked.connect(host.open_market_tide)
+    button.show()
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    assert not dlg.is_hidden_state and dlg.isVisible() and dlg.plot.data is frame
+    assert not dlg._magnetic_dock.handle.isVisible()
+    assert dlg.plot.grab().toImage().pixelColor(5, 5).lightness() < 100
+    dlg.close()
+    assert dlg._magnetic_dock._closed
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    app.processEvents()
+    assert dlg.isVisible() and not dlg._magnetic_dock._closed
+    assert dlg._magnetic_dock.entry_id in magnetic_dock._GLOBAL_MANAGER._adapters
+    assert dlg._magnetic_dock.hide_to_edge()
+    assert dlg._magnetic_dock.handle.isVisible()
+    dlg.close()
+    host._restore_market_tide_on_startup()
+    assert dlg._closing and not dlg.isVisible()  # 启动延时期间的手动关闭不能被重开
+    button.close()
+    host.close()
+
+
+def test_flat_view_selection_stock_overlay_and_style_persistence(tmp_path):
+    app = _get_qapp()
+    members = {f'600{i:03d}': (f'测试{i}', f'板块{i % 3}') for i in range(30)}
+    td = TideDay('2026-11-27', members, '2026-11-26')
+    idx = np.arange(30)
+    for step, slot in enumerate((5, 8, 11, 14, 17)):
+        td.insert(idx, np.full(30, int(MINUTES[slot]) * 60 + 59),
+                  10.0 + step * 0.1 + (idx % 3) * 0.05)
+    td.calculate()
+    frame = td.snapshot()
+    path = str(tmp_path / 'flat_ui.json')
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+    dlg = MarketTideDialog(source=src, config_storage_path=path)
+    dlg.frame = frame
+    dlg._rebuild_sector_combo()
+    dlg.slider.setMaximum(frame['latest'])
+    dlg.slider.setValue(frame['latest'])
+    dlg.style_box.setCurrentIndex(dlg.style_box.findData('flat'))
+    dlg.show()
+    app.processEvents()
+    dlg._draw(force_tables=True)
+    dlg.plot.repaint()
+    assert dlg.plot._flat_tiles
+    rect, sid = dlg.plot._flat_tiles[0]
+    QTest.mouseClick(dlg.plot, Qt.MouseButton.LeftButton, pos=rect.center().toPoint())
+    assert dlg.sector.currentData() == sid
+    first = int(dlg.stocks.ids[0])
+    dlg._on_stock_clicked(dlg.stocks.index(0, 0))
+    dlg.plot.repaint()
+    key = ('stock', frame['codes'][first])
+    assert key in dlg.plot._fixed_callout_rects
+    QTest.mouseDClick(dlg.plot, Qt.MouseButton.LeftButton, pos=dlg.plot._fixed_callout_rects[key].center().toPoint())
+    assert frame['codes'][first] in dlg._overlay_stock_codes
+    flow_col = dlg.top.HEADERS.index('量价强度')
+    assert '不是主力净流入' in dlg.top.data(dlg.top.index(0, flow_col), Qt.ItemDataRole.ToolTipRole)
+    amount_col = dlg.top.HEADERS.index('采样额')
+    assert '不是全天成交额' in dlg.top.data(dlg.top.index(0, amount_col), Qt.ItemDataRole.ToolTipRole)
+    assert dlg.top.data(dlg.top.index(0, amount_col)) == '—'
+    frame['amounts'] = frame['amounts'].copy()
+    target_sid = dlg.top.rows[0][0]
+    frame['amounts'][frame['latest'], frame['groups'][target_sid]] = 20000
+    assert dlg.top.data(dlg.top.index(0, amount_col)) == '20万'
+    dlg.close()
+    dlg2 = MarketTideDialog(source=src, config_storage_path=path)
+    dlg2.show()
+    app.processEvents()
+    assert dlg2.style_box.currentData() == 'flat'
+    dlg2.close()
 
 
 def test_live_frame_cumulative_volume_and_star_unit_mismatch_never_crash_vwap():
@@ -193,6 +499,36 @@ def test_market_tide_dialog_interaction_and_lifecycle(tmp_path):
     # 悬浮 V3 潮汐捕手应捕捉到至少 1 条记录，点 📌 标记可在拖动时间轴后持续跟踪
     assert len(dlg.catch_strip.items) >= 1
     first_item = dlg.catch_strip.items[0]
+    lunch_frame = dict(snap)
+    for key, value in snap.items():
+        if isinstance(value, np.ndarray) and value.ndim == 2 and value.shape[0] == len(MINUTES):
+            lunch_frame[key] = value.copy()
+            lunch_frame[key][120] = value[snap['latest']]
+    lunch_frame['stock_score'][121] = np.nan
+    lunch_frame['sector_score'][121] = np.nan
+    reference = compute_v3_catch_items(lunch_frame, 121)
+    assert reference and all(item.get('reference') and item['badge'] == '午前参考' for item in reference)
+    dlg.frame = lunch_frame
+    dlg.slider.setMaximum(121)
+    dlg.slider.setValue(121)
+    dlg._draw(force_tables=True)
+    assert set(dlg.plot.highlighted_sector_ids) == {item['sid'] for item in reference}
+    assert dlg.plot.reference_sector_ids == set(dlg.plot.highlighted_sector_ids)
+    dlg.plot.repaint()
+    assert dlg.plot._sector_callouts
+    dlg.frame = snap
+    dlg.slider.setMaximum(snap['latest'])
+    dlg.slider.setValue(snap['latest'])
+    dlg._draw(force_tables=True)
+    dlg._set_sector_preset('catch')
+    assert [sid for sid, _ in dlg.top.rows] == [item['sid'] for item in dlg.catch_strip.items]
+    dlg.plot.repaint()
+    app.processEvents()
+    rect, label_sid = dlg.plot._sector_callouts[0]
+    QTest.mouseClick(dlg.plot, Qt.MouseButton.LeftButton, pos=rect.center().toPoint())
+    assert dlg.sector.currentData() == label_sid
+    assert dlg.top.rows[dlg.top_view.currentIndex().row()][0] == label_sid
+    dlg._set_sector_preset('all')
     dlg.catch_strip.stock_detail_requested.emit(first_item["lead_code"], first_item["lead_name"])
     assert len(detailed) == 1 and detailed[0][0] == first_item["lead_code"]
     assert dlg.top_view.isColumnHidden(5) and dlg.stocks_view.isColumnHidden(5)
@@ -588,6 +924,12 @@ def test_3d_camera_persistence_right_click_reset_and_keyboard_stock_overlay(tmp_
     assert dlg.plot.selected_stocks == [ids[2], ids[0], ids[1]]
     assert len(linked) >= 2
     dlg.plot.repaint()
+    stock_key = ('stock', snap['codes'][ids[2]])
+    assert stock_key in dlg.plot._fixed_callout_rects
+    dlg._select_sector_by_id(1)
+    QTest.mouseClick(dlg.plot, Qt.MouseButton.LeftButton, pos=dlg.plot._fixed_callout_rects[stock_key].center().toPoint())
+    assert dlg._selected_stock_code == stock_key[1]
+    assert int(dlg.stocks.ids[dlg.stocks_view.currentIndex().row()]) == ids[2]
 
     # 清除叠加个股后清空选中
     dlg._on_clear_stock_overlay()
@@ -603,6 +945,7 @@ def test_3d_camera_persistence_right_click_reset_and_keyboard_stock_overlay(tmp_
 
     # 2. 修改 3D 视角/缩放、显示模式与窗口大小并关闭
     dlg.plot.set_camera(-1.05, 0.72, 1.42)
+    dlg.plot.callout_offset_x, dlg.plot.callout_offset_y, dlg.plot.callout_scale = -0.12, 0.08, 1.2
     dlg.style_box.setCurrentIndex(dlg.style_box.findData("wave"))
     dlg.metric_box.setCurrentIndex(dlg.metric_box.findData("lift"))
     dlg.resize(1460, 860)
@@ -616,6 +959,7 @@ def test_3d_camera_persistence_right_click_reset_and_keyboard_stock_overlay(tmp_
     assert abs(dlg2.plot.angle - (-1.05)) < 1e-3
     assert abs(dlg2.plot.tilt - 0.72) < 1e-3
     assert abs(dlg2.plot.zoom - 1.42) < 1e-3
+    assert (dlg2.plot.callout_offset_x, dlg2.plot.callout_offset_y, dlg2.plot.callout_scale) == (-0.12, 0.08, 1.2)
     assert dlg2.style_box.currentData() == "wave"
     assert dlg2.metric_box.currentData() == "lift"
     assert dlg2.width() == 1460 and dlg2.height() == 860
@@ -663,7 +1007,9 @@ def test_3d_asymmetric_z_bounds_view_presets_and_structural_catch_lead(tmp_path)
 
     # 2. 3 个持久化视图位置保存与加载
     dlg.plot.set_camera(-0.35, 0.30, 1.32, -0.05)
+    dlg.plot.callout_offset_x, dlg.plot.callout_offset_y, dlg.plot.callout_scale = -0.15, 0.1, 1.25
     dlg.plot.save_view_preset(1)
+    dlg.plot.callout_offset_x, dlg.plot.callout_offset_y, dlg.plot.callout_scale = 0.0, 0.0, 1.0
     dlg.plot.set_camera(-1.10, 0.62, 0.92, 0.08)
     dlg.plot.save_view_preset(2)
     dlg.plot.set_camera(0.15, 0.40, 1.50, 0.00)
@@ -678,6 +1024,7 @@ def test_3d_asymmetric_z_bounds_view_presets_and_structural_catch_lead(tmp_path)
     assert abs(dlg2.plot.tilt - 0.30) < 1e-3
     assert abs(dlg2.plot.zoom - 1.32) < 1e-3
     assert abs(dlg2.plot.vertical_pan - (-0.05)) < 1e-3
+    assert (dlg2.plot.callout_offset_x, dlg2.plot.callout_offset_y, dlg2.plot.callout_scale) == (-0.15, 0.1, 1.25)
     assert dlg2.plot.load_view_preset(2) is True
     assert abs(dlg2.plot.angle - (-1.10)) < 1e-3
     assert dlg2.plot.load_view_preset(3) is True
@@ -809,6 +1156,7 @@ def test_catch_lead_lock_resort_no_track_esc_ignored_and_magnetic_handle_stats(t
     app = _get_qapp()
     members = {f"600{i:03d}": (f"标的{i}", "算力租赁" if i < 12 else "算力芯片") for i in range(24)}
     td = TideDay("2026-11-27", members, "2026-11-26")
+    td.prev_close[:] = 10.0
     idx = np.arange(24)
     for step_idx, s in enumerate((5, 8, 11, 14, 17)):
         sec = int(MINUTES[s]) * 60 + 59
