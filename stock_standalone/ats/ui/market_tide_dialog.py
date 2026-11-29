@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import math
 import time
-import warnings
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -37,11 +36,24 @@ from ats.fusion.tide_discovery import (
     SECTOR_TIERS, SIGNAL_LABELS, STOCK_PHASES, STOCK_TIERS,
     discovery_rank, industry_launch_candidates, recent_launches, signal_at, signals_at,
 )
+from ats.ui.market_tide_multiday import REPLAY_OPENING_MINUTES, STOCK_TRACK_KEYS, chain_stock_series, opening_bridges
 from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
 
 log = logging.getLogger(__name__)
 TOP_COLORS = ('#ff5e57', '#ff9f43', '#38bdf8', '#2ecc71', '#c084fc')
 STOCK_OVERLAY_COLORS = ('#ff4d94', '#a78bfa', '#f59e0b', '#22d3ee', '#34d399', '#fb7185', '#60a5fa')
+
+
+def _replay_previous_day(terrain, slot):
+    if terrain is not None and len(terrain.days) > 1 and slot < REPLAY_OPENING_MINUTES:
+        return terrain.days[-2]
+    return None
+
+
+def _replay_reference_time(frame, slot, previous_day):
+    if previous_day and frame and frame['day'] == previous_day and slot >= len(MINUTES) - REPLAY_OPENING_MINUTES:
+        return f'{previous_day[5:]} {minute_label(slot)}'
+    return ''
 
 _DARK_QSS = """
 QDialog, QWidget {
@@ -713,6 +725,8 @@ class TideCatchStrip(QWidget):
         self._pm_cache: Optional[QPixmap] = None
         self._frame = None
         self._slot = 0
+        self._replay = None
+        self._reference = None
 
     def set_collapsed(self, collapsed: bool, emit_sig: bool = False):
         self._collapsed = bool(collapsed)
@@ -749,7 +763,13 @@ class TideCatchStrip(QWidget):
         selected_sid: int,
         kmask: Optional[np.ndarray] = None,
         pinned_tracks: Optional[Dict[int, dict]] = None,
+        reference_day=None,
     ):
+        ref_time = _replay_reference_time(self._frame, self._slot, reference_day)
+        if ref_time and self.items:
+            self._reference = (reference_day, ref_time, self.items)
+        elif self._reference and self._reference[0] != reference_day:
+            self._reference = None
         sel_changed = self.selected_sid != int(selected_sid)
         self.selected_sid = int(selected_sid)
         self._frame, self._slot = d, int(slot)
@@ -766,6 +786,15 @@ class TideCatchStrip(QWidget):
             self.items = compute_v3_catch_items(d, int(slot), kmask, pinned_tracks=pinned_tracks, pinned_only=self.pinned_only)
             self.update()
         elif sel_changed:
+            self.update()
+        if self.items:
+            self._reference = None
+        self.setEnabled(self._reference is None)
+
+    def set_replay(self, replay):
+        if replay is not self._replay:
+            self._replay = replay
+            self._pm_key = None
             self.update()
 
     def _hit_test(self, pos: QPointF) -> Tuple[str, int]:
@@ -886,7 +915,8 @@ class TideCatchStrip(QWidget):
 
     def paintEvent(self, event):
         w, h = max(1, self.width()), max(1, self.height())
-        pm_key = (w, h, self._sig, self.selected_sid, self._hover_row, self._hover_pin, self._hover_lead, self._collapsed, self.pinned_only, self.pinned_count)
+        pm_key = (w, h, self._sig, id(self._reference), self.selected_sid, self._hover_row, self._hover_pin,
+                  self._hover_lead, self._collapsed, self.pinned_only, self.pinned_count)
         if self._pm_cache is not None and self._pm_key == pm_key:
             qp = QPainter(self)
             qp.drawPixmap(0, 0, self._pm_cache)
@@ -913,7 +943,10 @@ class TideCatchStrip(QWidget):
         p.setFont(f_hdr)
         p.setPen(QColor('#7dd3fc'))
         clock = minute_label(self._slot) if self._frame is not None else '—'
-        p.drawText(8, 17, f'潮汐捕手 · {clock} · 板块内领跑候选 · 小图:当日潮汐')
+        curve_label = '连续梯度' if self._replay is not None else '当日潮汐'
+        heading = (f'潮汐捕手 · {clock} · 前日参考 {self._reference[1]}' if self._reference else
+                   f'潮汐捕手 · {clock} · 板块内领跑候选 · 小图:{curve_label}')
+        p.drawText(8, 17, heading)
 
         f_btn = p.font()
         f_btn.setPointSize(7)
@@ -955,12 +988,13 @@ class TideCatchStrip(QWidget):
         self._pin_rects = []
         self._lead_rects = []
         if not self._collapsed:
-            if not self.items:
+            items = self._reference[2] if self._reference else self.items
+            if not items:
                 p.setPen(QColor('#64748b'))
                 msg = '暂无📌标记跟踪项，点击板块右侧📌即可加入回放跟踪' if self.pinned_only else '等待起势、承接或延续证据…'
                 p.drawText(self.rect().adjusted(8, 24, -8, -4), Qt.AlignmentFlag.AlignCenter, msg)
             else:
-                self._paint_rows(p, w, h)
+                self._paint_rows(p, w, h, items)
 
         p.end()
         self._pm_key = pm_key
@@ -969,7 +1003,7 @@ class TideCatchStrip(QWidget):
         qp.drawPixmap(0, 0, pm)
         qp.end()
 
-    def _paint_rows(self, p: QPainter, w: int, h: int):
+    def _paint_rows(self, p: QPainter, w: int, h: int, items):
         y0 = 27.0
         row_h = (h - y0 - 4.0) / 5.0
         split_x = min(max(180.0, w * 0.61), max(180.0, w - 30.0))
@@ -980,7 +1014,7 @@ class TideCatchStrip(QWidget):
         p.setFont(f_row)
         fm = p.fontMetrics()
 
-        for i, it in enumerate(self.items[:5]):
+        for i, it in enumerate(items[:5]):
             ry = y0 + i * row_h
             rect = QRectF(4.0, ry + 1.0, w - 8.0, row_h - 2.0)
             self._row_rects.append(rect)
@@ -1055,6 +1089,10 @@ class TideCatchStrip(QWidget):
             gy1 = rect.bottom() - 3.0
             gw = max(20.0, gx1 - gx0)
             gh = max(10.0, gy1 - gy0)
+            if self._replay is not None and self._reference is None:
+                pin = int(it.get('pin_slot', -1)) if is_pin else -1
+                self._paint_replay_curve(p, int(it['sid']), QRectF(gx0, gy0, gw, gh), pin)
+                continue
             curve = it['curve']
             vr_c = it['vr_curve']
             ticks_c = it['ticks']
@@ -1108,6 +1146,41 @@ class TideCatchStrip(QWidget):
                 p.setBrush(QColor('#ffffff'))
                 p.drawEllipse(QPointF(gx0 + c_end * dx, py_end), 2.2, 2.2)
 
+    def _paint_replay_curve(self, painter, sid, rect, pin):
+        replay = self._replay
+        matrix = replay.values[:, sid:sid + 1]
+        end = replay.start + self._slot
+        ticks = TidePlot._replay_ticks(matrix, end, 18)
+        values = matrix[ticks, 0]
+        observed = np.flatnonzero(np.isfinite(values))
+        if not len(observed):
+            return
+        scale = max(1.0, float(np.max(np.abs(values[observed]))))
+        center = rect.center().y()
+        width_per_minute = rect.width() / (len(replay.timeline) * len(MINUTES) - 1)
+
+        def point(i):
+            return QPointF(rect.left() + ticks[i] * width_per_minute,
+                           center - values[i] / scale * rect.height() * 0.46)
+
+        painter.setPen(QPen(QColor('#2c5270'), 0.85, Qt.PenStyle.DashLine))
+        painter.drawLine(QPointF(rect.left(), center), QPointF(rect.right(), center))
+        for left, right in zip(observed[:-1], observed[1:]):
+            days_apart = ticks[right] // len(MINUTES) - ticks[left] // len(MINUTES)
+            if days_apart > 1:
+                continue
+            color = QColor('#ff7b54' if values[left] + values[right] >= 0 else '#38bdf8')
+            style = Qt.PenStyle.DashLine if days_apart else Qt.PenStyle.SolidLine
+            painter.setPen(QPen(color, 1.45, style))
+            painter.drawLine(point(left), point(right))
+        if 0 <= pin <= self._slot:
+            x = rect.left() + (replay.start + pin) * width_per_minute
+            painter.setPen(QPen(QColor('#fbbf24'), 1.1, Qt.PenStyle.DotLine))
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor('#ffffff'))
+        painter.drawEllipse(point(observed[-1]), 2.2, 2.2)
+
 
 def ranked(values: np.ndarray, mask: Optional[np.ndarray] = None, top_n: int = 5) -> np.ndarray:
     if values is None:
@@ -1140,11 +1213,14 @@ class TidePlot(QWidget):
         self.setMinimumSize(360, 260)
         self.setMouseTracking(True)
         self.data: Optional[dict] = None
+        self.replay = None
         self.angle, self.tilt, self.zoom, self.vertical_pan = self.DEFAULT_CAMERA
         self.view_presets: Dict[str, dict] = {}
         self.slot, self.selected = 0, -1
         self.selected_stock: int = -1
         self.selected_stocks: List[int] = []
+        self._pinned_stock_codes = set()
+        self._stock_color_slots = {}
         self.highlighted_sector_ids: List[int] = []
         self.reference_sector_ids = set()
         self.filter_mode = 'all'
@@ -1194,12 +1270,15 @@ class TidePlot(QWidget):
         metric_mode: str = 'vwap_bias',
         render_style: str = 'surface',
         highlighted_sectors=None,
+        *,
+        replay=None,
     ):
         data_changed = data is not self.data or (
             data is not None and self.data is not None and data.get('version') != self.data.get('version')
         )
         key_changed = (
             data_changed
+            or replay is not self.replay
             or self.slot != int(slot)
             or self.filter_mode != (filter_mode or 'all')
             or self.metric_mode != (metric_mode or 'vwap_bias')
@@ -1208,6 +1287,7 @@ class TidePlot(QWidget):
         if style_changed:
             self._flat_nav_hover = False
         self.data = data
+        self.replay = replay
         day = data.get('day') if data is not None else None
         if day != self._fixed_callout_day:
             self._fixed_callout_slots.clear()
@@ -1312,7 +1392,7 @@ class TidePlot(QWidget):
                    flags, full_text)
         p.restore()
 
-    def set_selected_stocks(self, stock_indices):
+    def set_selected_stocks(self, stock_indices, *, pinned_codes=None):
         values = []
         for raw in (() if stock_indices is None else stock_indices):
             try:
@@ -1321,10 +1401,32 @@ class TidePlot(QWidget):
                 continue
             if stock_idx >= 0 and stock_idx not in values:
                 values.append(stock_idx)
-        if values != self.selected_stocks:
+        pins = self._pinned_stock_codes if pinned_codes is None else set(pinned_codes)
+        if values != self.selected_stocks or pins != self._pinned_stock_codes:
             self.selected_stocks = values
             self.selected_stock = values[0] if values else -1
+            self._pinned_stock_codes = pins
             self.update()
+
+    def _assign_stock_colors(self):
+        codes = self.data.get('codes') or ()
+        visible = [codes[index] for index in self.selected_stocks if 0 <= index < len(codes)]
+        active = self._pinned_stock_codes.union(visible)
+        self._stock_color_slots = {code: slot for code, slot in self._stock_color_slots.items() if code in active}
+        used = set(self._stock_color_slots.values())
+        for code in visible:
+            if code in self._stock_color_slots:
+                continue
+            slot = next(i for i in range(len(used) + 1) if i not in used)
+            self._stock_color_slots[code] = slot
+            used.add(slot)
+
+    def _stock_overlay_style(self, stock_idx):
+        code = self.data['codes'][stock_idx]
+        slot = self._stock_color_slots[code]
+        color = (STOCK_OVERLAY_COLORS[slot] if slot < len(STOCK_OVERLAY_COLORS)
+                 else QColor.fromHsv((slot * 137) % 360, 170, 245).name())
+        return color, code in self._pinned_stock_codes
 
     def remove_selected_stock(self, stock_idx: int):
         stock_idx = int(stock_idx)
@@ -1374,13 +1476,15 @@ class TidePlot(QWidget):
 
     def _get_slice(self):
         d = self.data
-        end = max(0, int(self.slot))
+        end = self._plot_slot
         lod = bool(self._interacting)
-        key = (id(d), d.get('version', 0), end, self.filter_mode, self.metric_mode, lod)
+        replay_stocks = tuple(self.selected_stocks) if self._day_start else ()
+        key = (id(d), d.get('version', 0), id(self.replay), end, self.filter_mode, self.metric_mode,
+               self.render_style, lod, replay_stocks)
         if self._slice_key == key and self._slice_cache is not None:
             return self._slice_cache
 
-        mat, _ = _metric_matrix(d, self.metric_mode, end)
+        mat = self._plot_matrix()
         floor = {'vwap_bias': 1.5, 'tide_level': 2.0, 'lift': 1.5, 'flow': 1.0}.get(self.metric_mode, 0.8)
         kmask = _kind_mask(d, self.filter_mode)
         cur_vals = mat[end]
@@ -1410,12 +1514,15 @@ class TidePlot(QWidget):
             ordered = cand
         max_t = 16 if lod else 28
         step_t = max(1, (end + max_t - 1) // max_t) if end > 0 else 1
-        ticks = np.unique(
-            np.r_[
-                np.arange(0, end + 1, step_t),
-                [x for x in (SPLIT - 1, SPLIT, end) if x <= end],
-            ]
-        ).astype(int)
+        if self.replay is None:
+            ticks = np.unique(np.r_[np.arange(0, end + 1, step_t),
+                                    [x for x in (SPLIT - 1, SPLIT, end) if x <= end]]).astype(int)
+        else:
+            ticks = self._replay_ticks(mat, end, 8 if lod else 14)
+            if self.metric_mode in ('heat', 'heat_smooth'):
+                starts = np.arange(0, end + 1, len(MINUTES))
+                lunch_ticks = (starts[:, None] + [SPLIT - 1, SPLIT]).ravel()
+                ticks = np.union1d(ticks, lunch_ticks[lunch_ticks <= end])
         visible = mat[ticks]
         finite_vis = visible[np.isfinite(visible)]
         if len(finite_vis):
@@ -1433,6 +1540,16 @@ class TidePlot(QWidget):
             peak = max(floor, abs(z_min), abs(z_max))
         else:
             z_min, z_max, peak = -floor * 0.5, floor, floor
+        if replay_stocks:
+            stock_slots = np.arange(end + 1)
+            for index in replay_stocks:
+                series = self._stock_overlay_series(index, stock_slots)
+                if series is None:
+                    continue
+                finite = series[np.isfinite(series)]
+                if len(finite):
+                    z_min = min(z_min, float(finite.min()) - 0.25)
+                    z_max = max(z_max, float(finite.max()) + 0.25)
 
         lane_cap = (16 if lod else 26) if self.render_style == 'surface' else (20 if lod else 34)
         sizes = d.get('sizes')
@@ -1442,18 +1559,19 @@ class TidePlot(QWidget):
             lane_sids_list = []
             z_rows = []
             sub_mat = visible
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore', RuntimeWarning)
-                for lane_i, b in enumerate(buckets):
-                    for s_item in b.tolist():
-                        lane_pos_by_sid[int(s_item)] = lane_i
-                    # 稳定锚定代表板块：优先选桶内成员规模最大或居中的板块，避免每分钟跳变
-                    if sizes is not None and len(sizes) > int(b[-1]):
-                        rep_sid = int(b[int(np.argmax(sizes[b]))])
-                    else:
-                        rep_sid = int(b[len(b) // 2])
-                    lane_sids_list.append(rep_sid)
-                    z_rows.append(np.nanmean(sub_mat[:, b], axis=1))
+            for lane_i, b in enumerate(buckets):
+                for s_item in b.tolist():
+                    lane_pos_by_sid[int(s_item)] = lane_i
+                # 稳定锚定代表板块：优先选桶内成员规模最大或居中的板块，避免每分钟跳变
+                if sizes is not None and len(sizes) > int(b[-1]):
+                    rep_sid = int(b[int(np.argmax(sizes[b]))])
+                else:
+                    rep_sid = int(b[len(b) // 2])
+                lane_sids_list.append(rep_sid)
+                values = sub_mat[:, b]
+                count = np.count_nonzero(~np.isnan(values), axis=1)
+                total = np.nansum(values, axis=1)
+                z_rows.append(np.divide(total, count, out=np.full_like(total, np.nan), where=count > 0))
             lane_sids = np.array(lane_sids_list, dtype=np.int32)
             z = np.vstack(z_rows)
         else:
@@ -1468,15 +1586,17 @@ class TidePlot(QWidget):
         z_safe = z_raw.copy()
         gap_thr = max(2.2, peak * 0.65)
         lunch_jumps = np.zeros((len(lane_sids), max(0, len(ticks) - 1)), dtype=bool)
-        lunch_edges = np.flatnonzero((ticks[:-1] < SPLIT) & (ticks[1:] >= SPLIT))
+        lunch_edges = np.flatnonzero(self._lunch_edges(ticks))
+        overnight = self._overnight_edges(ticks)
         for c in lunch_edges.tolist():
             pair_valid = valid[:, c] & valid[:, c + 1]
             lunch_jumps[:, c] = pair_valid & (np.abs(z[:, c + 1] - z[:, c]) > gap_thr)
         if z_safe.shape[0] >= 3 and z_safe.shape[1] >= 3:
             # 轻度单轮时间方向平滑，保留板块间真实强弱落差与低洼地形
             prior = z_safe.copy()
-            left_ok = valid[:, :-2] & valid[:, 1:-1] & ~lunch_jumps[:, :-1]
-            right_ok = valid[:, 2:] & valid[:, 1:-1] & ~lunch_jumps[:, 1:]
+            breaks = lunch_jumps | overnight
+            left_ok = valid[:, :-2] & valid[:, 1:-1] & ~breaks[:, :-1]
+            right_ok = valid[:, 2:] & valid[:, 1:-1] & ~breaks[:, 1:]
             weights = 0.15 * left_ok + 0.70 * valid[:, 1:-1] + 0.15 * right_ok
             smooth = (
                 0.15 * left_ok * prior[:, :-2]
@@ -1492,13 +1612,66 @@ class TidePlot(QWidget):
         accel_mat = d.get('accel')
         fast_id = -1
         if accel_mat is not None and len(finite_cand):
-            av = accel_mat[end, finite_cand]
+            av = accel_mat[self.slot, finite_cand]
             if np.isfinite(av).any():
                 fast_id = int(finite_cand[int(np.nanargmax(av))])
 
         self._slice_key = key
         self._slice_cache = (ticks, lane_sids, z, z_safe, valid, peak, top5, trough_id, fast_id, n_vis, z_min, z_max, lane_pos_by_sid)
         return self._slice_cache
+
+    @property
+    def _day_start(self):
+        return self.replay.start if self.replay is not None else 0
+
+    @property
+    def _plot_slot(self):
+        return self._day_start + self.slot
+
+    @property
+    def _time_span(self):
+        days = len(self.replay.timeline) if self.replay else 1
+        return days * len(MINUTES) - 1
+
+    def _plot_matrix(self):
+        if self.replay is not None:
+            return self.replay.values
+        return _metric_matrix(self.data, self.metric_mode, self.slot)[0]
+
+    def _time_labels(self):
+        if self._time_span > len(MINUTES) - 1:
+            days = self.replay.timeline
+            indices = np.linspace(0, len(days) - 1, min(len(days), 5), dtype=int)
+            return [(i * len(MINUTES) + len(MINUTES) // 2, days[i][5:]) for i in indices]
+        return ((0, '09:30'), (60, '10:30'), (120, '午休'), (181, '14:00'), (241, '15:00'))
+
+    @staticmethod
+    def _replay_ticks(matrix, end, per_day):
+        n = len(MINUTES)
+        observed = np.isfinite(matrix[:end + 1]).any(axis=1)
+        ticks = [np.array([end])]
+        for start in range(0, end + 1, n):
+            if start:
+                ticks.append(np.array([start]))
+            opening = np.flatnonzero(observed[start:start + REPLAY_OPENING_MINUTES]) + start
+            if len(opening):
+                ticks.append(opening[[0, -1]])
+            for left, right in ((start, start + SPLIT), (start + SPLIT, start + n)):
+                slots = np.flatnonzero(observed[left:right]) + left
+                if len(slots):
+                    indices = np.linspace(0, len(slots) - 1, min(len(slots), per_day // 2), dtype=int)
+                    ticks.append(slots[indices])
+        return np.unique(np.concatenate(ticks))
+
+    @staticmethod
+    def _overnight_edges(ticks):
+        days = ticks // len(MINUTES)
+        return days[:-1] != days[1:]
+
+    @classmethod
+    def _lunch_edges(cls, ticks):
+        slots = ticks % len(MINUTES)
+        return (slots[:-1] < SPLIT) & (slots[1:] >= SPLIT) & ~cls._overnight_edges(ticks)
 
     @staticmethod
     def _lunch_gap_pair(ticks: np.ndarray, valid: np.ndarray):
@@ -1509,8 +1682,9 @@ class TidePlot(QWidget):
         left, right = int(morning[-1]), int(afternoon[0])
         return (left, right) if right - left > 1 else None
 
-    @staticmethod
+    @classmethod
     def _connect_edges(
+        cls,
         ticks: np.ndarray,
         vals: np.ndarray,
         valid_cols: Optional[np.ndarray] = None,
@@ -1519,8 +1693,8 @@ class TidePlot(QWidget):
         """判断相邻时间点是否连线：午休前后默认连续连接，仅当真实大幅跳空时才断开。"""
         if len(ticks) < 2:
             return np.array([], dtype=bool)
-        conn = np.ones(len(ticks) - 1, dtype=bool)
-        cross = np.flatnonzero((ticks[:-1] < SPLIT) & (ticks[1:] >= SPLIT))
+        conn = ~cls._overnight_edges(ticks)
+        cross = np.flatnonzero(cls._lunch_edges(ticks))
         for c in cross.tolist():
             if valid_cols is not None and not (valid_cols[c] and valid_cols[c + 1]):
                 continue
@@ -1529,10 +1703,10 @@ class TidePlot(QWidget):
                 conn[c] = False
         return conn
 
-    @staticmethod
-    def _lunch_jump_edges(ticks: np.ndarray, vals: np.ndarray, valid: np.ndarray, gap_thr: float) -> np.ndarray:
+    @classmethod
+    def _lunch_jump_edges(cls, ticks: np.ndarray, vals: np.ndarray, valid: np.ndarray, gap_thr: float) -> np.ndarray:
         jumps = np.zeros((vals.shape[0], max(0, len(ticks) - 1)), dtype=bool)
-        cross = np.flatnonzero((ticks[:-1] < SPLIT) & (ticks[1:] >= SPLIT))
+        cross = np.flatnonzero(cls._lunch_edges(ticks))
         for c in cross.tolist():
             ok = valid[:, c] & valid[:, c + 1]
             jumps[:, c] = ok & np.isfinite(vals[:, c]) & np.isfinite(vals[:, c + 1]) & (
@@ -1565,6 +1739,16 @@ class TidePlot(QWidget):
 
         return project
 
+    @staticmethod
+    def _fill_mesh_gap(ticks, heights, visible, bridge, start, end):
+        left, za = start
+        right, zb = end
+        middle = slice(left + 1, right + int(not visible[right]))
+        weight = (ticks[middle] - ticks[left]) / float(ticks[right] - ticks[left])
+        heights[middle] = za + (zb - za) * weight
+        visible[middle] = True
+        bridge[middle] = True
+
     def _geometry(self):
         """构建 3D 地形投影网格与多边形深度排序（同时兼容点击命中测试）。"""
         d = self.data
@@ -1577,26 +1761,35 @@ class TidePlot(QWidget):
 
         project = self._project_fn(w, h, z_min, z_max)
         n_lanes, n_ticks = z.shape
-        t_norms = ticks.astype(np.float32) / float(max(1, len(MINUTES) - 1))
+        t_norms = ticks.astype(np.float32) / self._time_span
         l_norms = np.linspace(0.0, 1.0, max(1, n_lanes), dtype=np.float32)
 
         # 仅补渲染网格：真实值、有效掩码、提示和策略输入保持不变。
         draw_z = z_safe.copy()
         draw_valid = valid.copy()
         bridge_mask = np.zeros_like(valid)
+        bridge_edges = np.zeros((n_lanes, max(0, n_ticks - 1)), dtype=bool)
+        if self._day_start:
+            for lane, values in enumerate(z):
+                for a, za, b, zb in opening_bridges(ticks, values, self._plot_slot):
+                    left, right = np.searchsorted(ticks, [a, b])
+                    bridge_edges[lane, left:right] = True
+                    self._fill_mesh_gap(ticks, draw_z[lane], draw_valid[lane], bridge_mask[lane],
+                                        (left, za), (right, zb))
         if self.metric_mode in ('heat', 'heat_smooth'):
-            for row in range(n_lanes):
-                pair = self._lunch_gap_pair(ticks, valid[row])
-                if pair is None:
-                    continue
-                left, right = pair
-                if ticks[left] < SPLIT - 5 or ticks[right] > SPLIT + 10:
-                    continue
-                middle = np.arange(left + 1, right)
-                weight = (ticks[middle] - ticks[left]) / float(ticks[right] - ticks[left])
-                draw_z[row, middle] = draw_z[row, left] + weight * (draw_z[row, right] - draw_z[row, left])
-                draw_valid[row, middle] = True
-                bridge_mask[row, middle] = True
+            for start in range(0, self._plot_slot + 1, len(MINUTES)):
+                first, stop = np.searchsorted(ticks, [start, start + len(MINUTES)])
+                local_ticks = ticks[first:stop] - start
+                for lane in range(n_lanes):
+                    pair = self._lunch_gap_pair(local_ticks, valid[lane, first:stop])
+                    if pair is None:
+                        continue
+                    a, b = pair
+                    if local_ticks[a] < SPLIT - 5 or local_ticks[b] > SPLIT + 10:
+                        continue
+                    left, right = first + a, first + b
+                    self._fill_mesh_gap(ticks, draw_z[lane], draw_valid[lane], bridge_mask[lane],
+                                        (left, z_safe[lane, left]), (right, z_safe[lane, right]))
 
         xx, yy, dd = project(t_norms[None, :], l_norms[:, None], draw_z)
         xx = np.broadcast_to(xx, z.shape)
@@ -1618,9 +1811,12 @@ class TidePlot(QWidget):
             q_depth = 0.25 * (dd[:-1, :-1] + dd[1:, :-1] + dd[1:, 1:] + dd[:-1, 1:])
             q_val = 0.25 * (draw_z[:-1, :-1] + draw_z[1:, :-1] + draw_z[1:, 1:] + draw_z[:-1, 1:])
             q_ok = draw_valid[:-1, :-1] & draw_valid[1:, :-1] & draw_valid[1:, 1:] & draw_valid[:-1, 1:]
+            overnight = self._overnight_edges(ticks)
+            q_ok[:, overnight] &= (bridge_edges[:-1] & bridge_edges[1:])[:, overnight]
             q_bridge = bridge_mask[:-1, :-1] | bridge_mask[1:, :-1] | bridge_mask[1:, 1:] | bridge_mask[:-1, 1:]
+            q_bridge |= bridge_edges[:-1] | bridge_edges[1:]
             lunch_jumps = self._lunch_jump_edges(ticks, z, valid, gap_thr=max(2.2, peak * 0.65))
-            for c in np.flatnonzero((ticks[:-1] < SPLIT) & (ticks[1:] >= SPLIT)).tolist():
+            for c in np.flatnonzero(self._lunch_edges(ticks)).tolist():
                 q_ok[:, c] &= ~(lunch_jumps[:-1, c] | lunch_jumps[1:, c])
             rows, cols = np.nonzero(q_ok)
             if len(rows):
@@ -1675,8 +1871,10 @@ class TidePlot(QWidget):
 
         # 1. 底部立体坐标基盘与刻度网格 (Z = z_min)
         bp.setPen(QPen(QColor('#1c3347'), 1))
-        for t in (0, 60, 120, 121, 181, 241):
-            tn = t / float(len(MINUTES) - 1)
+        grid = ((*range(0, self._time_span, len(MINUTES)), self._time_span)
+                if self._time_span > len(MINUTES) - 1 else (0, 60, 120, 121, 181, 241))
+        for t in grid:
+            tn = t / self._time_span
             bp.drawLine(pt3(tn, 0.0, z_min), pt3(tn, 1.0, z_min))
         for ln in np.linspace(0.0, 1.0, 6):
             bp.drawLine(pt3(0.0, ln, z_min), pt3(1.0, ln, z_min))
@@ -1789,15 +1987,15 @@ class TidePlot(QWidget):
             yy_list = yy.tolist()
             val_list = valid.tolist()
             n_ls = max(1, len(lane_sids) - 1)
-            t0_n = float(ticks[0]) / 241.0 if n_ticks else 0.0
-            t1_n = float(ticks[-1]) / 241.0 if n_ticks else 1.0
+            t0_n = float(ticks[0]) / self._time_span if n_ticks else 0.0
+            t1_n = float(ticks[-1]) / self._time_span if n_ticks else 1.0
             base_brush = QBrush(QColor(7, 18, 28, 130))
             for r in lane_order.tolist():
                 xr = xx_list[r]
                 yr = yy_list[r]
                 vr = val_list[r]
                 same_half = self._connect_edges(ticks, z[r], valid[r], gap_thr=max(2.2, peak * 0.65))
-                if n_ticks > 1:
+                if n_ticks > 1 and not self._day_start:
                     poly_pts = [QPointF(xr[c], yr[c]) for c in range(n_ticks)]
                     _, by_end, _ = project(t1_n, float(r) / n_ls, z_min)
                     _, by_beg, _ = project(t0_n, float(r) / n_ls, z_min)
@@ -1830,13 +2028,20 @@ class TidePlot(QWidget):
                 bp.setPen(QPen(col, 1.75))
                 bp.drawPath(ridge_path)
 
+        if self._day_start:
+            bp.setPen(QPen(QColor(138, 191, 213, 165), 1.3, Qt.PenStyle.DashLine))
+            for lane, values in enumerate(z):
+                lane_norm = lane / max(1, len(lane_sids) - 1)
+                for a, za, b, zb in opening_bridges(ticks, values, self._plot_slot):
+                    bp.drawLine(pt3(a / self._time_span, lane_norm, za), pt3(b / self._time_span, lane_norm, zb))
+
         # 3. 坐标刻度标注
         bp.setPen(QColor('#8bb4cc'))
         f_axis = bp.font()
         f_axis.setPointSize(8)
         bp.setFont(f_axis)
-        for t, lbl in ((0, '09:30'), (60, '10:30'), (120, '午休'), (181, '14:00'), (241, '15:00')):
-            q = pt3(t / float(len(MINUTES) - 1), 1.0, z_min)
+        for t, lbl in self._time_labels():
+            q = pt3(t / self._time_span, 1.0, z_min)
             bp.drawText(q + QPointF(-15, 16), lbl)
         z_ticks = [(z_max, f'{z_max:+.1f}'), (z_min, f'{z_min:+.1f}')]
         if z_min < -0.25 and z_max > 0.25:
@@ -1900,15 +2105,28 @@ class TidePlot(QWidget):
         p.drawText(placed.adjusted(7, 0, -7, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
         return placed
 
-    def _callout_direction(self, matrix, index):
+    def _callout_direction(self, matrix, index, *, slot=None):
         """比较当前和前一分钟的有效值；缺失或持平时不显示方向。"""
-        if matrix is None or self.slot <= 0:
+        slot = self.slot if slot is None else slot
+        if matrix is None or not (0 < slot < matrix.shape[0] and 0 <= index < matrix.shape[1]):
             return 0
-        current, previous = float(matrix[self.slot, index]), float(matrix[self.slot - 1, index])
+        current, previous = float(matrix[slot, index]), float(matrix[slot - 1, index])
         if not (np.isfinite(current) and np.isfinite(previous)):
             return 0
         delta = current - previous
         return 1 if delta > 1e-8 else (-1 if delta < -1e-8 else 0)
+
+    def _paint_stock_leader(self, p, item, rect):
+        style = item.get('leader')
+        if style is None:
+            return
+        x, y = item['x'], item['y']
+        edge = QPointF(min(max(x, rect.left()), rect.right()), min(max(y, rect.top()), rect.bottom()))
+        p.save()
+        p.setPen(QPen(QColor(item['color']), 1.5, style))
+        p.drawLine(QPointF(x, y), edge)
+        p.restore()
+        self._callout_leaders.append(item['key'])
 
     def _paint_fixed_callouts(self, p, items):
         """按对象分配固定行，行情变化只更新文字和引线。"""
@@ -1956,6 +2174,7 @@ class TidePlot(QWidget):
                                           draw_leader=self.render_style != 'flat' and sid is not None and sid == self.selected)
                 if rect is not None:
                     self._fixed_callout_rects[item['key']] = QRectF(rect)
+                    self._paint_stock_leader(p, item, rect)
                 continue
             col, row = divmod(pos, rows)
             rx = self.width() - 64.0 - col_w - col * (col_w + 6.0) + dx
@@ -1972,6 +2191,7 @@ class TidePlot(QWidget):
             if self.render_style != 'flat' and sid is not None and sid == self.selected:
                 p.drawLine(QPointF(x, y), edge)
                 self._callout_leaders.append(sid)
+            self._paint_stock_leader(p, item, rect)
             p.setBrush(QColor(10, 22, 34, 230))
             p.drawRoundedRect(rect, 4, 4)
             direction = item['direction']
@@ -1996,49 +2216,63 @@ class TidePlot(QWidget):
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
         p.restore()
 
-    def _stock_overlay_series(self, stock_idx: int, ticks: np.ndarray):
-        if self.data is None:
+    def _stock_columns(self, stock_idx):
+        codes = (self.data.get('codes') or ()) if self.data is not None else ()
+        if not 0 <= stock_idx < len(codes):
+            return {}
+        current = {}
+        for key in STOCK_TRACK_KEYS:
+            matrix = self.data.get(key)
+            if matrix is not None and stock_idx < matrix.shape[1]:
+                current[key] = matrix[:self.slot + 1, stock_idx]
+        if not self._day_start:
+            return current
+        return self.replay.stock_columns(codes[stock_idx], current, self.slot)
+
+    def _stock_daily_pct(self, columns):
+        values = columns.get('day_pct_stock')
+        return chain_stock_series(values, values, 'day_pct') if self._day_start else values
+
+    def _stock_overlay_series(self, stock_idx: int, ticks: np.ndarray, columns=None):
+        columns = self._stock_columns(stock_idx) if columns is None else columns
+        if not columns:
             return None
         if self.metric_mode == 'vwap_bias':
-            stock_mat = self.data.get('vwap_bias_stock')
-            series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
+            series = columns.get('vwap_bias_stock')
+            if self._day_start:
+                series = chain_stock_series(series, columns.get('day_pct_stock'), 'vwap_bias')
         elif self.metric_mode == 'tide_level':
-            stock_mat = self.data.get('day_pct_stock')
-            series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
+            series = self._stock_daily_pct(columns)
         elif self.metric_mode == 'lift':
-            stock_mat = self.data.get('day_pct_stock')
-            if stock_mat is None:
+            day_pct = columns.get('day_pct_stock')
+            if day_pct is None:
                 return None
-            dp_col = stock_mat[:self.slot + 1, stock_idx]
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore', RuntimeWarning)
-                run_min = np.minimum.accumulate(np.where(np.isfinite(dp_col), dp_col, np.inf))
-            series = np.where(
-                np.isfinite(dp_col[ticks]) & np.isfinite(run_min[ticks]),
-                np.maximum(0.0, dp_col[ticks] - run_min[ticks]),
-                np.nan,
-            )
+            series = np.full_like(day_pct, np.nan)
+            for start in range(0, len(day_pct), len(MINUTES)):
+                part = slice(start, start + len(MINUTES))
+                values = day_pct[part]
+                valid = np.isfinite(values)
+                low = np.minimum.accumulate(np.where(valid, values, np.inf))
+                series[part] = np.where(valid, np.maximum(0.0, values - low), np.nan)
         elif self.metric_mode in ('heat_smooth', 'heat'):
-            stock_mat = self.data.get('strength')
-            series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
+            series = columns.get('strength')
         else:
-            stock_mat = self.data.get('cum_strength')
-            series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
-            if series is None or not np.isfinite(series).any():
-                stock_mat = self.data.get('day_pct_stock')
-                series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
-        return series
+            series = columns.get('cum_strength')
+            if series is None or not np.isfinite(series[ticks]).any():
+                series = columns.get('day_pct_stock')
+        return series[ticks] if series is not None else None
 
-    def _stock_dual_baseline(self, stock_idx: int, ticks: np.ndarray) -> Tuple[Optional[np.ndarray], str]:
+    def _stock_dual_baseline(self, stock_idx: int, ticks: np.ndarray, columns=None) -> Tuple[Optional[np.ndarray], str]:
         """返回与当前主视图互补的个股第二参考基线（VWAP水平尺下为昨收基线，当日潮汐下为VWAP基线）。"""
         if self.data is None or self.metric_mode not in ('vwap_bias', 'tide_level'):
             return None, ''
-        vb_mat = self.data.get('vwap_bias_stock')
-        dp_mat = self.data.get('day_pct_stock')
-        if vb_mat is None or dp_mat is None:
+        columns = self._stock_columns(stock_idx) if columns is None else columns
+        vb = columns.get('vwap_bias_stock')
+        dp = columns.get('day_pct_stock')
+        if vb is None or dp is None:
             return None, ''
-        vb = vb_mat[ticks, stock_idx].astype(np.float64)
-        dp = dp_mat[ticks, stock_idx].astype(np.float64)
+        vb = vb[ticks].astype(np.float64)
+        dp = dp[ticks].astype(np.float64)
         if self.metric_mode == 'vwap_bias':
             ok = np.isfinite(vb) & np.isfinite(dp) & (1.0 + dp / 100.0 > 0.05)
             base = np.where(ok, ((1.0 + vb / 100.0) / np.maximum(1.0 + dp / 100.0, 0.05) - 1.0) * 100.0, np.nan)
@@ -2046,6 +2280,12 @@ class TidePlot(QWidget):
         ok = np.isfinite(vb) & np.isfinite(dp) & (1.0 + vb / 100.0 > 0.05)
         base = np.where(ok, ((1.0 + dp / 100.0) / np.maximum(1.0 + vb / 100.0, 0.05) - 1.0) * 100.0, np.nan)
         return (base if np.isfinite(base).any() else None), '模型均价相对昨收'
+
+    def _stock_replay_time(self, tick):
+        day, slot = divmod(int(tick), len(MINUTES))
+        if tick < self._day_start:
+            return f'{self.replay.days[day][5:]} {minute_label(slot)}'
+        return minute_label(slot)
 
     def _paint_flat(self, p):
         """与 3D 共享截面的板块时序图，红涨绿跌。"""
@@ -2057,9 +2297,11 @@ class TidePlot(QWidget):
                                if isinstance(child, QWidget) and child.isVisible()]
         occupied = max((rect.bottom() for rect in self._callout_rects), default=10.0)
         base_top = min(max(40.0, occupied + 35.0), max(40.0, self.height() - 180.0))
-        stock_mat = d.get('day_pct_stock')
-        stocks = [stock for stock in self.selected_stocks if stock_mat is not None
-                  and 0 <= stock < stock_mat.shape[1] and np.isfinite(stock_mat[:t + 1, stock]).any()]
+        stock_curves = {}
+        for stock in self.selected_stocks:
+            values = self._stock_daily_pct(self._stock_columns(stock))
+            if values is not None and np.isfinite(values).any():
+                stock_curves[stock] = values
         stock_h = min(70.0, max(0.0, self.height() - base_top - 180.0)) if self._stock_day_summary() else 0.0
         top = base_top + stock_h
         mat, _ = _metric_matrix(d, self.metric_mode, t)
@@ -2073,6 +2315,9 @@ class TidePlot(QWidget):
             metric_name += ' · 当前水尺缺失'
         if actual_mode and actual_mode != self.metric_mode:
             metric_name += ' · 回退指标'
+        if self.replay is not None:
+            metric_name = f'连续梯度 · {metric_names[self.metric_mode]}'
+            mat = self.replay.values
         note = ' · 午前参考' if self.reference_sector_ids else ''
         explanation = ' · 午休缺样虚线 · 5m非涨幅' if self.metric_mode in ('heat', 'heat_smooth') else ''
         header = f'{metric_name} · 红涨绿跌 · 非主力净流入 · 滚轮缩放{explanation}{note}'
@@ -2082,10 +2327,9 @@ class TidePlot(QWidget):
                    p.fontMetrics().elidedText(header, Qt.TextElideMode.ElideRight, max(1, self.width() - 24)))
 
         endpoints = {}
-        ticks = np.arange(t + 1)
         if stock_h >= 24.0:
-            finite = stock_mat[:t + 1, stocks] if stocks else np.array([])
-            finite = finite[np.isfinite(finite)]
+            finite = (np.concatenate([values[np.isfinite(values)] for values in stock_curves.values()])
+                      if stock_curves else np.array([]))
             low = min(0.0, float(finite.min())) if len(finite) else -1.0
             high = max(0.0, float(finite.max())) if len(finite) else 1.0
             span = max(1.0, high - low)
@@ -2093,26 +2337,41 @@ class TidePlot(QWidget):
             p.setPen(QPen(QColor('#28475d'), 1))
             p.setBrush(QColor('#0b1925'))
             p.drawRoundedRect(chart, 4, 4)
-            for stock in stocks:
-                values = stock_mat[:t + 1, stock]
+            def point(tick, value):
+                return QPointF(chart.left() + chart.width() * tick / self._time_span,
+                               chart.bottom() - 4 - (chart.height() - 8) * (float(value) - low) / span)
+
+            for stock, values in stock_curves.items():
+                stock_ticks = (self._replay_ticks(values[:, None], self._plot_slot, 28)
+                               if self._day_start else np.arange(t + 1))
+                values = values[stock_ticks]
                 valid = np.isfinite(values)
-                edges = self._connect_edges(ticks, values, valid)
+                edges = self._connect_edges(stock_ticks, values, valid)
                 path, started = QPainterPath(), False
-                for i in range(t + 1):
+                for i, tick in enumerate(stock_ticks):
                     if not valid[i] or (i > 0 and not edges[i - 1]):
                         started = False
                     if valid[i]:
-                        x = chart.left() + chart.width() * i / max(1, len(MINUTES) - 1)
-                        y = chart.bottom() - 4 - (chart.height() - 8) * (float(values[i]) - low) / span
+                        current = point(tick, values[i])
                         if started:
-                            path.lineTo(x, y)
+                            path.lineTo(current)
                         else:
-                            path.moveTo(x, y)
+                            path.moveTo(current)
                             started = True
-                        endpoints[stock] = QPointF(x, y)
+                        endpoints[stock] = (current, tick)
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                p.setPen(QPen(QColor(STOCK_OVERLAY_COLORS[stock % len(STOCK_OVERLAY_COLORS)]), 1.8))
+                color, pinned = self._stock_overlay_style(stock)
+                color = QColor(color)
+                p.setPen(QPen(color, 2.4 if pinned else 1.8))
                 p.drawPath(path)
+                if self._day_start:
+                    p.setPen(QPen(color, 1.1, Qt.PenStyle.DashLine))
+                    for a, za, b, zb in opening_bridges(stock_ticks, values, self._plot_slot):
+                        p.drawLine(point(a, za), point(b, zb))
+                if stock in endpoints:
+                    p.setPen(QPen(QColor('#ffffff'), 1.0))
+                    p.setBrush(color)
+                    p.drawEllipse(endpoints[stock][0], 3.5, 3.5)
             self._paint_stock_day_summary(p, chart.adjusted(5, 2, -5, -2))
 
         font = p.font()
@@ -2143,14 +2402,14 @@ class TidePlot(QWidget):
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, name)
         left, right = 49.0, max(60.0, label_x - 16.0)
         graph_w = max(1.0, right - left)
+        ticks = np.arange(self._plot_slot + 1) if self.replay is None else self._replay_ticks(mat, self._plot_slot, 30)
         series_by_sid = {}
         for sid in visible:
             if not 0 <= sid < len(d['sectors']):
                 continue
-            values = np.asarray(mat[:t + 1, sid], dtype=np.float64) if mat is not None else np.full(t + 1, np.nan)
+            values = np.asarray(mat[ticks, sid], dtype=np.float64) if mat is not None else np.full(len(ticks), np.nan)
             if sid in self.reference_sector_ids:
-                values = values.copy()
-                values[SPLIT:] = np.nan
+                values[ticks >= self._day_start + SPLIT] = np.nan
             series_by_sid[sid] = values
         finite_parts = [v[np.isfinite(v)] for v in series_by_sid.values() if np.isfinite(v).any()]
         if finite_parts:
@@ -2166,7 +2425,7 @@ class TidePlot(QWidget):
         span = high - low
 
         def project(index, value):
-            return QPointF(left + graph_w * index / max(1, len(MINUTES) - 1),
+            return QPointF(left + graph_w * index / self._time_span,
                            bottom - chart_height * (float(value) - low) / span)
 
         for value in np.linspace(low, high, 5):
@@ -2176,8 +2435,9 @@ class TidePlot(QWidget):
             p.setPen(QColor('#86a8bb'))
             p.drawText(QRectF(0, point.y() - row_h / 2, left - 4, row_h),
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f'{value:+.1f}')
-        for slot_i, label in ((0, '09:30'), (60, '10:30'), (120, '11:30'), (181, '14:00'), (241, '15:00')):
-            x = left + graph_w * slot_i / max(1, len(MINUTES) - 1)
+        labels = self._time_labels() if self._time_span > len(MINUTES) - 1 else ((0, '09:30'), (60, '10:30'), (120, '11:30'), (181, '14:00'), (241, '15:00'))
+        for slot_i, label in labels:
+            x = left + graph_w * slot_i / self._time_span
             p.setPen(QColor('#86a8bb'))
             p.drawText(QRectF(x - 23, bottom + 3, 46, 19), Qt.AlignmentFlag.AlignCenter, label)
 
@@ -2191,11 +2451,11 @@ class TidePlot(QWidget):
                            '#ff665e' if change > 0 else '#32cf86' if change < 0 else '#a8bac5')
             edges = self._connect_edges(ticks, values, valid)
             path, started, last = QPainterPath(), False, None
-            for i in range(t + 1):
+            for i, tick in enumerate(ticks):
                 if not valid[i] or (i > 0 and not edges[i - 1]):
                     started = False
                 if valid[i]:
-                    point = project(i, values[i])
+                    point = project(tick, values[i])
                     if started:
                         path.lineTo(point)
                     else:
@@ -2207,11 +2467,15 @@ class TidePlot(QWidget):
             p.save()
             p.setClipRect(QRectF(left, top, graph_w, chart_height))
             p.drawPath(path)
-            gap = self._lunch_gap_pair(ticks, valid) if self.metric_mode in ('heat', 'heat_smooth') else None
-            if gap:
-                a, b = gap
-                p.setPen(QPen(color, 1.0, Qt.PenStyle.DashLine))
-                p.drawLine(project(int(ticks[a]), values[a]), project(int(ticks[b]), values[b]))
+            p.setPen(QPen(color, 1.0, Qt.PenStyle.DashLine))
+            if self._day_start:
+                for a, za, b, zb in opening_bridges(ticks, values, self._plot_slot):
+                    p.drawLine(project(a, za), project(b, zb))
+            if not self._day_start and self.metric_mode in ('heat', 'heat_smooth'):
+                gap = self._lunch_gap_pair(ticks, valid)
+                if gap:
+                    a, b = gap
+                    p.drawLine(project(int(ticks[a]), values[a]), project(int(ticks[b]), values[b]))
             p.restore()
             rect = QRectF(label_x, top + row * row_h, label_w, row_h - 2)
             self._flat_tiles.append((rect, sid))
@@ -2226,7 +2490,8 @@ class TidePlot(QWidget):
             p.drawRoundedRect(rect, 3, 3)
             p.setPen(color)
             ref = sid in self.reference_sector_ids
-            value = float(values[min(t, SPLIT - 1)]) if ref and len(values) >= SPLIT else float(values[t])
+            value_slot = self._day_start + (min(t, SPLIT - 1) if ref else t)
+            value = float(mat[value_slot, sid]) if mat is not None else float('nan')
             unit = '' if actual_mode == 'flow' else ('pp' if actual_mode in ('heat', 'heat_smooth', 'cum_heat') else '%')
             number = f'{value:+.2f}{unit}' if np.isfinite(value) else '—'
             if self.metric_mode in ('heat', 'heat_smooth'):
@@ -2256,22 +2521,33 @@ class TidePlot(QWidget):
             price_text = f'{price:.2f}' if np.isfinite(price) else '—'
             pct_text = f'{pct:+.1f}%' if np.isfinite(pct) else '—'
             vb_text = f' 距均{vb:+.1f}%' if np.isfinite(vb) else ' 距均—'
-            point = endpoints.get(stock, QPointF(self.width() * 0.5, base_top))
+            point, tick = endpoints.get(stock, (QPointF(self.width() * 0.5, base_top), self._plot_slot))
+            history = f' · 参考 {self._stock_replay_time(tick)}' if tick < self._day_start else ''
+            color, pinned = self._stock_overlay_style(stock)
+            mark = '📌' if pinned else '⚡'
+            leader = (Qt.PenStyle.SolidLine if pinned else Qt.PenStyle.DotLine) if stock in endpoints else None
             items.append(dict(key=('stock', str(codes[stock])), x=point.x(), y=point.y(),
-                              title=f'⚡{names_arr[stock]}', value=f'{price_text} {pct_text}{vb_text}',
-                              color=STOCK_OVERLAY_COLORS[stock % len(STOCK_OVERLAY_COLORS)],
+                              title=f'{mark}{names_arr[stock]}', value=f'{price_text} {pct_text}{vb_text}{history}',
+                              color=color, leader=leader,
                               direction=self._callout_direction(d.get('prices'), stock)))
         self._paint_fixed_callouts(p, items)
 
     def paintEvent(self, event):
-        t_start = time.perf_counter()
         p = QPainter(self)
+        try:
+            self._paint(p)
+        finally:
+            p.end()
+
+    def _paint(self, p):
+        t_start = time.perf_counter()
         self._callout_leaders = []
         if self.data is None:
             p.fillRect(self.rect(), QColor('#071018'))
             p.setPen(QColor('#7da5be'))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '正在加载全局潮汐地形截面…')
             return
+        self._assign_stock_colors()
 
         if self.render_style == 'flat':
             self._paint_flat(p)
@@ -2293,7 +2569,9 @@ class TidePlot(QWidget):
         fixed_callouts = []
 
         # 1. 自动高亮潮汐捕手当前捕获的强势板块；右侧手动选择只控制明细表。
-        mat, _ = _metric_matrix(self.data, self.metric_mode, self.slot)
+        mat = self._plot_matrix()
+        end = self._plot_slot
+        start = self._day_start
         sel_ln = 0.5
         sx = sy = sval = None
         highlighted = [sid for sid in self.highlighted_sector_ids if 0 <= sid < len(self.data['sectors'])]
@@ -2306,26 +2584,26 @@ class TidePlot(QWidget):
                 color_idx = next((i for i in range(len(TOP_COLORS)) if i not in used_colors), sid % len(TOP_COLORS))
                 self._sector_color_slots[sid] = color_idx
                 used_colors.add(color_idx)
-        lane_values = mat[self.slot, lane_sids] if len(lane_sids) else np.array([], dtype=np.float32)
-        time_norms = ticks.astype(np.float32) / float(len(MINUTES) - 1)
+        lane_values = mat[end, lane_sids] if len(lane_sids) else np.array([], dtype=np.float32)
+        time_norms = ticks.astype(np.float32) / self._time_span
         for highlight_i, sid in enumerate(highlighted):
             sel_z = mat[ticks, sid]
             path_valid = np.isfinite(sel_z)
             is_reference = sid in self.reference_sector_ids
             if is_reference:
-                path_valid &= ticks < SPLIT
+                path_valid &= ticks < start + SPLIT
             if not path_valid.any():
                 continue
             sel_safe = np.nan_to_num(sel_z, nan=0.0).astype(np.float64)
-            if len(sel_safe) >= 3 and self.metric_mode not in ('vwap_bias', 'tide_level', 'heat_smooth'):
+            if not start and len(sel_safe) >= 3 and self.metric_mode not in ('vwap_bias', 'tide_level', 'heat_smooth'):
                 tmp_s = sel_safe.copy()
                 sel_safe[1:-1] = 0.25 * tmp_s[:-2] + 0.50 * tmp_s[1:-1] + 0.25 * tmp_s[2:]
 
             lane_idx = lane_pos_by_sid.get(int(sid))
             if lane_idx is None and len(lane_sids):
-                ref_value = float(mat[self.slot, sid]) if np.isfinite(mat[self.slot, sid]) else float('nan')
+                ref_value = float(mat[end, sid])
                 if not np.isfinite(ref_value):
-                    hist_valid = np.flatnonzero(np.isfinite(mat[:self.slot + 1, sid]))
+                    hist_valid = np.flatnonzero(np.isfinite(mat[:end + 1, sid]))
                     if len(hist_valid):
                         ref_value = float(mat[int(hist_valid[-1]), sid])
                 lane_valid = np.flatnonzero(np.isfinite(lane_values))
@@ -2353,11 +2631,17 @@ class TidePlot(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(color), 2.3))
             p.drawPath(sector_path)
-            gap = self._lunch_gap_pair(ticks, path_valid) if self.metric_mode in ('heat', 'heat_smooth') else None
-            if gap:
-                a, b = gap
-                p.setPen(QPen(QColor(color), 1.3, Qt.PenStyle.DashLine))
-                p.drawLine(QPointF(float(hx[a]), float(hy[a])), QPointF(float(hx[b]), float(hy[b])))
+            p.setPen(QPen(QColor(color), 1.3, Qt.PenStyle.DashLine))
+            if start:
+                for a, za, b, zb in opening_bridges(ticks, np.where(path_valid, sel_z, np.nan), end):
+                    ax, ay, _ = project(a / self._time_span, lane_norm, za)
+                    bx, by, _ = project(b / self._time_span, lane_norm, zb)
+                    p.drawLine(QPointF(float(ax), float(ay)), QPointF(float(bx), float(by)))
+            if not start and self.metric_mode in ('heat', 'heat_smooth'):
+                gap = self._lunch_gap_pair(ticks, path_valid)
+                if gap:
+                    a, b = gap
+                    p.drawLine(QPointF(float(hx[a]), float(hy[a])), QPointF(float(hx[b]), float(hy[b])))
             finite_path = np.flatnonzero(path_valid)
             if len(finite_path) >= 2:
                 high_i = int(finite_path[int(np.argmax(sel_safe[finite_path]))])
@@ -2372,7 +2656,10 @@ class TidePlot(QWidget):
             p.setBrush(QColor(color))
             p.drawEllipse(QPointF(float(hx[end_i]), float(hy[end_i])), 4.0, 4.0)
             current_val = float(sel_z[end_i])
-            time_note = ' 午前' if is_reference else ('' if end_i == len(ticks) - 1 else f' {minute_label(int(ticks[end_i]))}')
+            tick_day, tick_slot = divmod(int(ticks[end_i]), len(MINUTES))
+            time_note = ' 午前' if is_reference else ('' if ticks[end_i] == end else f' {minute_label(tick_slot)}')
+            if ticks[end_i] < start:
+                time_note = f' {self.replay.days[tick_day][5:]} {minute_label(tick_slot)}'
             if self.metric_mode in ('heat', 'heat_smooth') and not is_reference:
                 current_momentum = _metric_value(self.data, 'heat_smooth' if self.metric_mode == 'heat_smooth' else 'heat', self.slot, sid)
                 value_text = _momentum_value_text(self.data, self.slot, sid, current_momentum)
@@ -2380,48 +2667,53 @@ class TidePlot(QWidget):
                 value_text += time_note
             else:
                 value_text = (f'{current_val:+.2f}{time_note}' if self.metric_mode not in ('heat', 'heat_smooth') else
-                              _momentum_value_text(self.data, int(ticks[end_i]), sid, current_val) + time_note)
+                              _momentum_value_text(self.data, tick_slot, sid, current_val) + time_note)
             fixed_callouts.append(dict(key=('sector', self.data['sectors'][sid]), sid=sid,
                                        x=float(hx[end_i]), y=float(hy[end_i]) - 4.0,
                                        title=f'🔥 {_sector_label(self.data["sectors"][sid])}',
                                        value=value_text, color=color,
-                                       direction=self._callout_direction(mat, sid) if not time_note else 0))
+                                       direction=self._callout_direction(mat, sid, slot=end) if self.slot > 0 and not time_note else 0))
             if sx is None:
                 sel_ln = lane_norm
                 sx, sy, sval = hx, hy, path_valid
 
         # 1.5 多只个股走势叠加（沿用原有因果指标、午休断线和板块同车道对比）
         codes_arr = self.data.get('codes') or ()
-        if len(ticks) > 1:
+        if len(ticks) > 1 or start:
             for st_k in self.selected_stocks:
                 if not (0 <= st_k < len(codes_arr)):
                     continue
-                stk_z = self._stock_overlay_series(st_k, ticks)
+                columns = self._stock_columns(st_k)
+                stock_ticks = np.arange(end + 1) if start else ticks
+                stk_z = self._stock_overlay_series(st_k, stock_ticks, columns)
                 if stk_z is None or not np.isfinite(stk_z).any():
                     continue
-                overlay_color = STOCK_OVERLAY_COLORS[st_k % len(STOCK_OVERLAY_COLORS)]
+                if start:
+                    stock_ticks = self._replay_ticks(stk_z[:, None], end, 24)
+                    stk_z = stk_z[stock_ticks]
+                overlay_color, pinned = self._stock_overlay_style(st_k)
                 kval = np.isfinite(stk_z)
                 z_span = max(1.0, float(z_max - z_min))
                 clip_lo, clip_hi = z_min - 0.18 * z_span, z_max + 0.18 * z_span
                 stk_disp = np.clip(np.nan_to_num(stk_z, nan=0.0).astype(np.float64), clip_lo, clip_hi)
-                same_half = self._connect_edges(ticks, stk_disp, kval, gap_thr=max(2.5, peak * 0.75))
+                same_half = self._connect_edges(stock_ticks, stk_disp, kval, gap_thr=max(2.5, peak * 0.75))
                 if len(stk_disp) >= 3:
                     tmp_k = stk_disp.copy()
                     for c in range(1, len(stk_disp) - 1):
                         if kval[c - 1] and kval[c] and kval[c + 1] and same_half[c - 1] and same_half[c]:
                             stk_disp[c] = 0.25 * tmp_k[c - 1] + 0.50 * tmp_k[c] + 0.25 * tmp_k[c + 1]
-                t_norm_arr = ticks.astype(np.float32) / float(len(MINUTES) - 1)
+                t_norm_arr = stock_ticks.astype(np.float32) / self._time_span
                 kx, ky, _ = project(t_norm_arr, sel_ln, stk_disp)
 
                 # 绘制个股第二参考基线（如 VWAP水平尺模式下的 昨收基线，避免高开回落误判为破位）
-                base_series, base_name = self._stock_dual_baseline(st_k, ticks)
+                base_series, base_name = self._stock_dual_baseline(st_k, stock_ticks, columns)
                 if base_series is not None:
                     bval = np.isfinite(base_series)
                     b_disp = np.clip(np.nan_to_num(base_series, nan=0.0), clip_lo, clip_hi)
                     bx_arr, by_arr, _ = project(t_norm_arr, sel_ln, b_disp)
                     base_path = QPainterPath()
                     in_b = False
-                    for c in range(len(ticks)):
+                    for c in range(len(stock_ticks)):
                         if not bval[c] or (c > 0 and not same_half[c - 1]):
                             in_b = False
                         if bval[c]:
@@ -2439,15 +2731,16 @@ class TidePlot(QWidget):
                         b_raw = float(base_series[b_end])
                         p.setPen(QColor('#cbd5e1'))
                         clipped = ' · 超界' if b_raw < clip_lo or b_raw > clip_hi else ''
-                        at_slot = int(ticks[b_end])
-                        stale = f' · {minute_label(at_slot)}' if at_slot != self.slot else ''
-                        label = _ruler_baseline_text(self.data, at_slot, st_k, self.metric_mode, b_raw)
+                        at_tick = int(stock_ticks[b_end])
+                        stale = f' · {self._stock_replay_time(at_tick)}' if at_tick != end else ''
+                        label = (f'{base_name} {b_raw:+.2f}%' if at_tick < start else
+                                 _ruler_baseline_text(self.data, at_tick - start, st_k, self.metric_mode, b_raw))
                         text = f'{label}{stale}{clipped}'
                         x = min(float(bx_arr[b_end]) + 6.0, max(0.0, self.width() - p.fontMetrics().horizontalAdvance(text) - 6.0))
                         p.drawText(QPointF(x, float(by_arr[b_end]) + 4.0), text)
                 stk_path = QPainterPath()
                 in_k = False
-                for c in range(len(ticks)):
+                for c in range(len(stock_ticks)):
                     if not kval[c] or (c > 0 and not same_half[c - 1]):
                         in_k = False
                     if kval[c]:
@@ -2461,8 +2754,14 @@ class TidePlot(QWidget):
                 glow_color.setAlpha(85)
                 p.setPen(QPen(glow_color, 5.0))
                 p.drawPath(stk_path)
-                p.setPen(QPen(QColor(overlay_color), 2.3))
+                p.setPen(QPen(QColor(overlay_color), 2.8 if pinned else 2.3))
                 p.drawPath(stk_path)
+                if start:
+                    p.setPen(QPen(QColor(overlay_color), 1.35, Qt.PenStyle.DashLine))
+                    for a, za, b, zb in opening_bridges(stock_ticks, np.where(kval, stk_disp, np.nan), end):
+                        ax, ay, _ = project(a / self._time_span, sel_ln, za)
+                        bx, by, _ = project(b / self._time_span, sel_ln, zb)
+                        p.drawLine(QPointF(float(ax), float(ay)), QPointF(float(bx), float(by)))
                 fin_k = np.flatnonzero(kval)
                 if len(fin_k) >= 2:
                     k_hi = int(fin_k[int(np.argmax(stk_disp[fin_k]))])
@@ -2488,9 +2787,13 @@ class TidePlot(QWidget):
                     dp_txt = f"{dp_v:+.1f}%" if np.isfinite(dp_v) else "—"
                     price_txt = f'{price_v:.2f}' if np.isfinite(price_v) else '—'
                     vb_txt = f' 距均{vb_v:+.1f}%' if np.isfinite(vb_v) else ' 距均—'
+                    tick = stock_ticks[k_end]
+                    history = f' · 参考 {self._stock_replay_time(tick)}' if tick < start else ''
+                    mark = '📌' if pinned else '⚡'
                     fixed_callouts.append(dict(key=('stock', str(codes_arr[st_k])), x=float(kx[k_end]),
-                                               y=float(ky[k_end]) - 4.0, title=f'⚡{nm_s}',
-                                               value=f'{price_txt} {dp_txt}{vb_txt}', color=overlay_color,
+                                               y=float(ky[k_end]), title=f'{mark}{nm_s}',
+                                               value=f'{price_txt} {dp_txt}{vb_txt}{history}', color=overlay_color,
+                                               leader=Qt.PenStyle.SolidLine if pinned else Qt.PenStyle.DotLine,
                                                direction=self._callout_direction(price_sm, st_k)))
 
         self._paint_fixed_callouts(p, fixed_callouts)
@@ -2505,13 +2808,13 @@ class TidePlot(QWidget):
             markers: List[Tuple[int, str, str]] = []
             if len(top5) >= 1 and int(top5[0]) in sid_to_lane:
                 s0 = int(top5[0])
-                markers.append((s0, f"{_sector_label(self.data['sectors'][s0])} {mat[self.slot, s0]:+.2f}", '#ff5e57'))
+                markers.append((s0, f"{_sector_label(self.data['sectors'][s0])} {mat[end, s0]:+.2f}", '#ff5e57'))
             if fast_id >= 0 and fast_id != (int(top5[0]) if len(top5) else -1) and fast_id in sid_to_lane:
                 acc = self.data.get('accel')
                 av = float(acc[self.slot, fast_id]) if acc is not None else 0.0
                 markers.append((fast_id, f"⚡ {_sector_label(self.data['sectors'][fast_id])} Δ{av:+.2f}", '#f7b731'))
             if trough_id >= 0 and trough_id in sid_to_lane:
-                markers.append((trough_id, f"低洼 {_sector_label(self.data['sectors'][trough_id])} {mat[self.slot, trough_id]:+.2f}", '#38bdf8'))
+                markers.append((trough_id, f"低洼 {_sector_label(self.data['sectors'][trough_id])} {mat[end, trough_id]:+.2f}", '#38bdf8'))
             for sid, lbl, col in markers:
                 if sid in highlighted:
                     continue
@@ -2522,7 +2825,7 @@ class TidePlot(QWidget):
         # 2.5 高级回放标记锚点（显示用户在 3D 地形上 📌 钉住的时间点与标后涨跌幅）
         if self.pinned_tracks and len(lane_sids) and len(ticks):
             dp_m = self.data.get('day_pct')
-            end_vals_m = np.nan_to_num(mat[self.slot, lane_sids], nan=0.0)
+            end_vals_m = np.nan_to_num(mat[end, lane_sids], nan=0.0)
             for p_sid, trk in list(self.pinned_tracks.items()):
                 if not (0 <= p_sid < len(self.data['sectors'])):
                     continue
@@ -2533,11 +2836,12 @@ class TidePlot(QWidget):
                 if len(sel_pos_p):
                     ln_p = float(int(sel_pos_p[0])) / max(1, len(lane_sids) - 1)
                 else:
-                    cur_vp = mat[self.slot, p_sid]
+                    cur_vp = mat[end, p_sid]
                     cur_lp = float(cur_vp) if np.isfinite(cur_vp) else 0.0
                     ln_p = float(np.searchsorted(end_vals_m, cur_lp)) / max(1, len(lane_sids) - 1)
-                z_pin = float(mat[pin_slot, p_sid]) if np.isfinite(mat[pin_slot, p_sid]) else 0.0
-                t_norm_p = float(pin_slot) / float(max(1, len(MINUTES) - 1))
+                plot_pin = start + pin_slot
+                z_pin = float(mat[plot_pin, p_sid]) if np.isfinite(mat[plot_pin, p_sid]) else 0.0
+                t_norm_p = float(plot_pin) / self._time_span
                 px_m, py_m, _ = project(t_norm_p, ln_p, z_pin)
                 px_b, py_b, _ = project(t_norm_p, ln_p, 0.0)
                 p.setPen(QPen(QColor(251, 191, 36, 200), 1.4, Qt.PenStyle.DashLine))
@@ -2562,8 +2866,9 @@ class TidePlot(QWidget):
         if self._hover_info is not None:
             hx, hy, h_sid = self._hover_info
             if 0 <= h_sid < len(self.data['sectors']):
-                val = float(mat[self.slot, h_sid]) if np.isfinite(mat[self.slot, h_sid]) else 0.0
-                tip = f"{_sector_label(self.data['sectors'][h_sid])} {val:+.2f}"
+                val = float(mat[end, h_sid])
+                value = f'{val:+.2f}' if np.isfinite(val) else '—'
+                tip = f"{_sector_label(self.data['sectors'][h_sid])} {value}"
                 self._draw_callout(p, hx, hy, tip, '#38bdf8', fill_alpha=235)
 
         # 4. 右下角热力色谱图例尺（留足文字边距不重叠）
@@ -2593,6 +2898,11 @@ class TidePlot(QWidget):
             'heat': '5m 爆发动能 (pp)',
             'flow': '量价资金流向',
         }.get(self.metric_mode, '板块强度')
+        if self.replay is not None:
+            metric_cn = '连续梯度 · ' + metric_cn
+        if (_replay_previous_day(self.replay, self.slot) and n_vis == 0
+                and valid[:, (ticks >= start - REPLAY_OPENING_MINUTES) & (ticks < start)].any()):
+            metric_cn += ' · 虚线为前日参考'
         up_r = self.data.get('market_up_ratio')
         mkt_up = float(up_r[self.slot]) if up_r is not None and np.isfinite(up_r[self.slot]) else float('nan')
         up_txt = f' · 全市场涨家 {mkt_up:.0f}%' if np.isfinite(mkt_up) else ''
@@ -3213,6 +3523,11 @@ class MarketTideDialog(QDialog):
         self.result.ready.connect(self._received)
         self.busy = False
         self.frame: Optional[dict] = None
+        self._multiday_dialog = None
+        self._multiday_pending = None
+        self._multiday_linked = False
+        self._multiday_prefetching = False
+        self._multiday_prefetched = None
         self.epoch = 0
         self.active_request = 0
 
@@ -3322,6 +3637,10 @@ class MarketTideDialog(QDialog):
         self.auto_col_btn.clicked.connect(lambda: self._auto_fit_tables(save=True))
         preset_bar.addWidget(self.auto_col_btn)
         right.addLayout(preset_bar)
+        self._sector_replay_status = QLabel()
+        self._sector_replay_status.setStyleSheet('color: #e4be7a;')
+        self._sector_replay_status.hide()
+        right.addWidget(self._sector_replay_status)
 
         self._sector_default_widths = [32, 104, 48, 49, 49, 44, 46, 46, 82, 72, 70, 70]
         self._stock_default_widths = [56, 70, 52, 55, 52, 65, 82, 76]
@@ -3559,7 +3878,7 @@ class MarketTideDialog(QDialog):
             table.scrollToTop()
 
     def _on_sector_row_clicked(self, index: QModelIndex):
-        if not index.isValid() or not (0 <= index.row() < len(self.top.rows)):
+        if self.top.data_frame is not self.frame or not index.isValid() or not (0 <= index.row() < len(self.top.rows)):
             return
         sid, _rk = self.top.rows[index.row()]
         self._select_sector_by_id(sid)
@@ -3724,7 +4043,7 @@ class MarketTideDialog(QDialog):
         self._overlay_stock_codes.clear()
         self._stock_press_preview = None
         self._stock_double_click_code = ''
-        self.plot.set_selected_stocks(())
+        self.plot.set_selected_stocks((), pinned_codes=())
         self._syncing_table_sel = True
         try:
             self.stocks_view.clearSelection()
@@ -3751,12 +4070,12 @@ class MarketTideDialog(QDialog):
     def _sync_plot_overlays(self, frame: Optional[dict] = None):
         frame = frame or self.frame
         if frame is None:
-            self.plot.set_selected_stocks(())
+            self.plot.set_selected_stocks((), pinned_codes=())
             return
         code_to_idx = {str(code): i for i, code in enumerate(frame.get('codes') or ())}
         codes = (*self._overlay_stock_codes, self._preview_stock_code)
         stock_ids = [code_to_idx[code] for code in dict.fromkeys(codes) if code in code_to_idx]
-        self.plot.set_selected_stocks(stock_ids)
+        self.plot.set_selected_stocks(stock_ids, pinned_codes=self._overlay_stock_codes)
 
     def _on_stock_overlay_removed(self, stock_idx: int):
         if self.frame is None or not (0 <= int(stock_idx) < len(self.frame.get('codes') or ())):
@@ -3768,7 +4087,8 @@ class MarketTideDialog(QDialog):
         self._sync_plot_overlays(self.frame)
 
     def _stock_context_row(self, index: QModelIndex):
-        if not index.isValid() or self.frame is None or not (0 <= index.row() < len(self.stocks.ids)):
+        if (not index.isValid() or self.frame is None or self.stocks.data_frame is not self.frame
+                or not (0 <= index.row() < len(self.stocks.ids))):
             return None
         stock_idx = int(self.stocks.ids[index.row()])
         codes = self.frame.get('codes') or ()
@@ -3910,7 +4230,7 @@ class MarketTideDialog(QDialog):
             self.status.setText(f'全系统重点关注切换失败 · {code}')
 
     def _on_detail_button_clicked(self):
-        if self.frame is None or not len(self.stocks.ids):
+        if self.frame is None or self.stocks.data_frame is not self.frame or not len(self.stocks.ids):
             return
         idx = self.stocks_view.currentIndex()
         row = idx.row() if idx.isValid() and 0 <= idx.row() < len(self.stocks.ids) else 0
@@ -3993,7 +4313,8 @@ class MarketTideDialog(QDialog):
         k_val = self.sector.currentData()
         k = int(k_val) if k_val is not None else -1
         mode = self.kind_filter.currentData() or 'all'
-        self.catch_strip.set_frame(self.frame, t, k, _kind_mask(self.frame, mode), pinned_tracks=self.pinned_tracks)
+        self.catch_strip.set_frame(self.frame, t, k, _kind_mask(self.frame, mode), pinned_tracks=self.pinned_tracks,
+                                   reference_day=_replay_previous_day(self.plot.replay, t))
 
     def _auto_fit_tables(self, save: bool = True):
         """按当前面板视口宽度自动均分各列权重，消除截断与横向滚动条并持久化。"""
@@ -4264,6 +4585,8 @@ class MarketTideDialog(QDialog):
 
     def closeEvent(self, event):
         self._closing = True
+        if self._multiday_dialog is not None:
+            self._multiday_dialog.close()
         self.timer.stop()
         if hasattr(self, '_auto_fit_timer'):
             self._auto_fit_timer.stop()
@@ -4285,6 +4608,7 @@ class MarketTideDialog(QDialog):
         self.epoch += 1
         self.frame = None
         self._last_stock_sig = self._last_sector_sig = None
+        self.catch_strip.set_replay(None)
         self.catch_strip.set_frame(None, 0, -1)
         self.plot.show_frame(None, 0, -1)
         self.top.set_frame(None, 0, [])
@@ -4296,6 +4620,9 @@ class MarketTideDialog(QDialog):
         super().closeEvent(event)
 
     def _day_changed(self):
+        self._multiday_pending = None
+        self._multiday_linked = False
+        self._multiday_prefetched = None
         self.epoch += 1
         self.frame = None
         self._last_sector_sig = None
@@ -4307,12 +4634,15 @@ class MarketTideDialog(QDialog):
         self._overlay_stock_codes.clear()
         self.pinned_tracks.clear()
         self.plot.set_pinned_tracks(self.pinned_tracks)
-        self.plot.set_selected_stocks(())
+        self.plot.set_selected_stocks((), pinned_codes=())
         self.plot.set_highlighted_sectors(())
+        self.catch_strip.set_replay(None)
         self.catch_strip.set_frame(None, 0, -1, pinned_tracks=self.pinned_tracks)
         self.plot.show_frame(None, 0, -1)
         self.top.set_frame(None, 0, [])
         self.stocks.set_frame(None, 0, np.array([], dtype=int))
+        self._sector_replay_status.hide()
+        self.sector_summary.setText('读取所选交易日…')
         self.clock.setText('—')
         self.status.setText('读取所选交易日…')
         self.play.setChecked(False)
@@ -4338,10 +4668,20 @@ class MarketTideDialog(QDialog):
                                 config_storage_path=self._config_storage_path)
         dialog.position_selected.connect(self._multiday_position)
         dialog.metric_changed.connect(self._on_multiday_metric_changed)
+        dialog.continuous_btn.toggled.connect(self._draw)
+        dialog.finished.connect(lambda _result: self._multiday_closed(dialog))
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._multiday_dialog = dialog
         dialog.show()
-        QTimer.singleShot(0, dialog.load)
+
+    def _multiday_closed(self, dialog):
+        if self._multiday_dialog is dialog:
+            self._multiday_dialog = None
+            self._multiday_pending = None
+            self._multiday_linked = False
+            self._multiday_prefetched = None
+            if not self._closing:
+                self._draw()
 
     def _sync_metric_to_multiday(self, *_args):
         existing = getattr(self, '_multiday_dialog', None)
@@ -4373,26 +4713,28 @@ class MarketTideDialog(QDialog):
         if index < 0:
             return
         self._multiday_pending = (day, int(slot), sector)
-        if self.frame is not None and self.frame.get('day') == day:
-            self._apply_multiday_position()
-            return
         # 无黑屏跨日切换：保留当前帧直到新日 frame 到位，避免清空 3D 画布与雷达表
         self.follow.setChecked(False)
+        self.play.setChecked(False)
         if self.day.currentIndex() != index:
             self.day.blockSignals(True)
             self.day.setCurrentIndex(index)
             self.day.blockSignals(False)
             self.epoch += 1
-            self.status.setText(f'无缝切换至 {day}…')
-        if not self.busy:
+            self.status.setText(f'切换至 {day}…')
+        if self._apply_multiday_position():
+            self._prefetch_multiday_next()
+        elif not self.busy:
             self.refresh(force=True)
 
     def _apply_multiday_position(self):
-        pending = getattr(self, '_multiday_pending', None)
+        pending = self._multiday_pending
         if not pending or self.frame is None or self.frame.get('day') != pending[0]:
-            return
+            return False
         self._multiday_pending = None
         _day, slot, sector = pending
+        self._multiday_linked = True
+        prev_sector_block = self.sector.blockSignals(True)
         if sector in self.frame['sectors']:
             sid = self.frame['sectors'].index(sector)
             index = self.sector.findData(sid)
@@ -4400,9 +4742,31 @@ class MarketTideDialog(QDialog):
                 self.sector.setCurrentIndex(index)
         else:
             self.sector.setCurrentIndex(max(0, self.sector.findData(-3)))
+        self.sector.blockSignals(prev_sector_block)
         self.follow.setChecked(False)
+        prev_slider_block = self.slider.blockSignals(True)
         self.slider.setValue(min(max(0, slot), self.slider.maximum()))
+        self.slider.blockSignals(prev_slider_block)
         self._draw(force_tables=True)
+        self._status()
+        return True
+
+    def _prefetch_multiday_next(self):
+        replay = self._multiday_dialog
+        if self.busy or not self._multiday_linked or replay is None or not self.frame:
+            return
+        day = self.frame['day']
+        for current, following in zip(replay.rows[:-1], replay.rows[1:]):
+            if current['day'] == day:
+                if following['error'] or following['day'] >= time.strftime('%Y-%m-%d'):
+                    return
+                target = following['day']
+                if self._multiday_prefetched and self._multiday_prefetched[0] == target:
+                    return
+                self._multiday_prefetched = None
+                self._multiday_prefetching = True
+                self._start_read(target, None, True)
+                return
 
     def _kind_filter_changed(self):
         self._rebuild_sector_combo()
@@ -4505,6 +4869,18 @@ class MarketTideDialog(QDialog):
         if self._closing or self.busy or (not self.isVisible() and not docked):
             return
 
+        req_day = self.day.currentData() or ''
+        if not force and self._multiday_linked and req_day and req_day < time.strftime('%Y-%m-%d'):
+            # 回放历史日只由游标请求帧，避免定时刷新占用跨日预读所用的同一数据源。
+            return
+        prefetched = self._multiday_prefetched
+        if self._multiday_pending and prefetched and prefetched[0] == req_day:
+            self._multiday_prefetched = None
+            if prefetched[2] is not None and prefetched[2].get('day') == req_day and not prefetched[3]:
+                self.active_request = self.epoch
+                self._received(prefetched)
+                return
+
         cur_rev = None
         if self._revision_provider is not None:
             try:
@@ -4530,10 +4906,12 @@ class MarketTideDialog(QDialog):
                 self._last_ingested_rev = cur_rev
             self._last_heartbeat_ts = now_mono
 
+        need_snapshot = self.frame is None or (req_day and self.frame.get('day') != req_day)
+        self._start_read(req_day, safe_df, need_snapshot)
+
+    def _start_read(self, req_day, safe_df, need_snapshot):
         self.busy = True
         self.active_request = self.epoch
-        req_day = self.day.currentData() or ''
-        need_snapshot = self.frame is None or (req_day and self.frame.get('day') != req_day)
         self._job = _Read(
             self.source,
             req_day,
@@ -4546,6 +4924,8 @@ class MarketTideDialog(QDialog):
     def _received(self, payload):
         self.busy = False
         self._job = None
+        prefetching = self._multiday_prefetching
+        self._multiday_prefetching = False
         if self._closing:
             if self.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose):
                 self.source.release_memory()
@@ -4554,6 +4934,13 @@ class MarketTideDialog(QDialog):
         if not self.isVisible() and not docked:
             return
         requested, dates, frame, error = payload
+        if prefetching:
+            pending = self._multiday_pending
+            if self._multiday_linked or pending:
+                self._multiday_prefetched = payload
+            if pending or self.active_request != self.epoch:
+                self.refresh(force=True)
+            return
         if self.active_request != self.epoch:
             self.refresh(force=True)
             return
@@ -4578,11 +4965,11 @@ class MarketTideDialog(QDialog):
             if self.follow.isChecked():
                 self.slider.setValue(self.slider.maximum())
             self.slider.blockSignals(False)
-            self._apply_multiday_position()
+            applied = self._apply_multiday_position()
             if self.isVisible() and not docked:
                 if getattr(self.plot, '_interacting', False):
                     self._refresh_pending_after_lod = True
-                else:
+                elif not applied:
                     self._draw()
             else:
                 # 磁吸隐藏态跳过重绘，只刷新标题与把手的全市场涨跌摘要
@@ -4592,8 +4979,11 @@ class MarketTideDialog(QDialog):
         elif frame is not None:
             self._update_market_window_title(frame, self.slider.value())
         if frame is not None:
-            self._push_frame_to_multiday(frame)
+            if not requested or (self.follow.isChecked() and dates and frame.get('day') == dates[0]):
+                self._push_frame_to_multiday(frame)
             self.day_ready.emit(str(frame.get('day', '')))
+        if frame is not None and applied:
+            self._prefetch_multiday_next()
 
     def _push_frame_to_multiday(self, frame):
         existing = getattr(self, '_multiday_dialog', None)
@@ -4623,12 +5013,13 @@ class MarketTideDialog(QDialog):
             else ('盘中回放' if replay else '行情滞后' if lag > 300 else '盘中行情')
         )
         mv = int(d['market_valid'][self.slider.value()]) if d.get('market_valid') is not None else 0
+        opening_note = ' · 等待当日采样' if self._multiday_linked and not mv and self.slider.value() < REPLAY_OPENING_MINUTES else ''
         tdx_label = (f" · TDX {str(d.get('tdx_captured_at'))[:10]}" if d.get('tdx_captured_at') else
                      ' · 通达信名册等待可用于该日的快照' if d.get('tdx_enabled') else '')
         self.status.setText(
             f"{d['day']} · {mode} · 分钟缓存{' + ATS 实时' if d['live'] else ''} · "
             f"最近报价 {time.strftime('%H:%M:%S', time.localtime(quote))} · "
-            f"有效 {mv} 股 · 当日采样 {d.get('sample_minutes', '—')}/{len(MINUTES)}分 "
+            f"有效 {mv} 股{opening_note} · 当日采样 {d.get('sample_minutes', '—')}/{len(MINUTES)}分 "
             f"{d.get('sample_stocks', '—')}/{d.get('sample_total', '—')}股 · 参考名册 {d['roster']}{tdx_label}"
         )
         self.status.setToolTip(f"{d.get('sector_source', '竞价快照概念名册')} · "
@@ -4664,8 +5055,15 @@ class MarketTideDialog(QDialog):
 
     def _follow(self, checked):
         if checked:
+            linked = self._multiday_linked
+            self._multiday_pending = None
+            self._multiday_linked = False
+            self._multiday_prefetched = None
             self.play.setChecked(False)
+            at_tail = self.slider.value() == self.slider.maximum()
             self.slider.setValue(self.slider.maximum())
+            if linked and at_tail:
+                self._draw()
 
     def _play(self, checked):
         self.play.setText('暂停' if checked else '播放')
@@ -4778,7 +5176,12 @@ class MarketTideDialog(QDialog):
         render_style = self.style_box.currentData() or 'surface'
 
         self.clock.setText(minute_label(t))
-        self.plot.show_frame(d, t, k, mode, metric_mode, render_style)
+        replay = self._multiday_dialog if self._multiday_linked else None
+        terrain = replay.terrain(d, metric_mode) if replay is not None else None
+        previous_day = _replay_previous_day(terrain, t)
+        market_counts = d.get('market_valid')
+        opening_gap = previous_day is not None and market_counts is not None and market_counts[t] <= 0
+        self.plot.show_frame(d, t, k, mode, metric_mode, render_style, replay=terrain)
         self._sync_plot_overlays(d)
 
         # 交互拖拽（3D 旋转 / 时间轴滑块）期间优先保障 60fps 渲染，重型标题/捕手/双表推迟至 lod_finished 瞬间同步
@@ -4787,7 +5190,9 @@ class MarketTideDialog(QDialog):
         self._update_market_window_title(d, t)
         self._last_table_sync_ts = time.monotonic()
 
-        self.catch_strip.set_frame(d, t, k, _kind_mask(d, mode), pinned_tracks=self.pinned_tracks)
+        self.catch_strip.set_frame(d, t, k, _kind_mask(d, mode), pinned_tracks=self.pinned_tracks,
+                                   reference_day=previous_day)
+        self.catch_strip.set_replay(replay.terrain(d, 'tide_level') if terrain is not None else None)
         self.plot.reference_sector_ids = {int(item['sid']) for item in self.catch_strip.items if item.get('reference')}
         auto_highlights = [
             int(item['sid']) for item in self.catch_strip.items
@@ -4797,13 +5202,23 @@ class MarketTideDialog(QDialog):
 
         kw = self.search_edit.text().strip().lower()
         catch_sig = tuple(item['sid'] for item in self.catch_strip.items) if self._sector_preset == 'catch' else ()
-        sector_sig = (id(d), d.get('version', 0), t, mode, metric_mode, self._sector_preset, self._sector_sort_col, self._sector_sort_desc, kw, catch_sig)
+        sector_sig = (id(d), d.get('version', 0), t, mode, metric_mode, self._sector_preset,
+                      self._sector_sort_col, self._sector_sort_desc, kw, catch_sig, previous_day)
         if sector_sig != self._last_sector_sig:
             sector_rows = self._build_sector_rows(d, t, mode, metric_mode)
+            ref_time = ''
+            if not kw and self.top.rows and self.top.metric_mode == metric_mode and (opening_gap or not sector_rows):
+                ref_time = _replay_reference_time(self.top.data_frame, self.top.slot, previous_day)
+            self._sector_replay_status.setText(f'板块雷达 · 前日参考 {ref_time}' if ref_time else '')
+            self._sector_replay_status.setVisible(bool(ref_time))
+            self.top_view.setEnabled(not ref_time)
+            if ref_time:
+                sector_rows = None
             self._syncing_table_sel = True
             try:
-                self.top.set_frame(d, t, sector_rows, metric_mode)
-                if k >= 0:
+                if sector_rows is not None:
+                    self.top.set_frame(d, t, sector_rows, metric_mode)
+                if k >= 0 and sector_rows:
                     for r_i, (r_sid, _rk) in enumerate(sector_rows):
                         if r_sid == k:
                             idx_s = self.top.index(r_i, 0)
@@ -4815,11 +5230,11 @@ class MarketTideDialog(QDialog):
             finally:
                 self._syncing_table_sel = False
             self._last_sector_sig = sector_sig
-            self.plot.flat_sector_ids = [sid for sid, _ in sector_rows]
+            self.plot.flat_sector_ids = [sid for sid, _ in (sector_rows or ())]
             if self.plot.render_style == 'flat':
                 self.plot.update()
 
-        stock_sig = (id(d), d.get('version', 0), t, k, mode, self._stock_sort_col, self._stock_sort_desc)
+        stock_sig = (id(d), d.get('version', 0), t, k, mode, self._stock_sort_col, self._stock_sort_desc, previous_day)
         if stock_sig == self._last_stock_sig:
             return
         self._last_stock_sig = stock_sig
@@ -4874,6 +5289,16 @@ class MarketTideDialog(QDialog):
                 ids = ids[np.isin(ids, members, assume_unique=True)]
         else:
             ids = np.array([], dtype=int)
+        ref_time = ''
+        if len(self.stocks.ids) and (opening_gap or (k < 0 and not len(ids))):
+            ref_time = _replay_reference_time(self.stocks.data_frame, self.stocks.slot, previous_day)
+        self.stocks_view.setEnabled(not ref_time)
+        self.pin_cur_btn.setEnabled(not ref_time)
+        self.detail_btn.setEnabled(not ref_time)
+        if ref_time:
+            self.sector_summary.setText(f'前日参考 {ref_time}')
+            self.sector_summary.setToolTip('')
+            return
         if len(ids):
             scol = self._stock_sort_col
             sdesc = self._stock_sort_desc

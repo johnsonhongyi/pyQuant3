@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime
 import logging
 import threading
+from collections import Counter
+from dataclasses import dataclass
 
 import numpy as np
 from PyQt6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
@@ -38,6 +40,26 @@ METRICS = (
 )
 _ARRAY_KEYS = tuple(dict.fromkeys([key for _, key in METRICS] + ['day_pct', 'tide_level']))
 _CHAIN_METRICS = {'vwap_bias', 'tide_level', 'day_pct'}
+STOCK_TRACK_KEYS = ('day_pct_stock', 'vwap_bias_stock', 'strength', 'cum_strength')
+REPLAY_OPENING_MINUTES = 15
+
+
+def opening_bridges(ticks, values, cursor):
+    """仅生成跨日绘图虚线，开盘缺样期间沿用相邻交易日尾部的观测值。"""
+    n = len(MINUTES)
+    observed = np.isfinite(values) & (ticks <= cursor)
+    slots, levels = ticks[observed], values[observed]
+    if not len(slots):
+        return
+    days, minutes = np.divmod(slots, n)
+    boundary = (np.diff(days) == 1) & (minutes[:-1] >= n - REPLAY_OPENING_MINUTES)
+    boundary &= minutes[1:] < REPLAY_OPENING_MINUTES
+    for i in np.flatnonzero(boundary):
+        yield slots[i], levels[i], slots[i + 1], levels[i + 1]
+    day, minute = divmod(int(cursor), n)
+    if (day == days[-1] + 1 and minute < REPLAY_OPENING_MINUTES
+            and minutes[-1] >= n - REPLAY_OPENING_MINUTES):
+        yield slots[-1], levels[-1], cursor, levels[-1]
 
 
 def trading_days(start, end, is_trade_day):
@@ -77,7 +99,7 @@ def _market_mean_series(matrix):
 
 
 def load_days(days, cache, root, include_industry=True, enable_tdx=False, cancelled=None, progress=None):
-    """逐日独立计算，仅返回板块矩阵与全市场均值；不写策略状态或信号。"""
+    """逐日独立计算，保留板块和个股展示所需的矩阵。"""
     result = []
     industry = read_industry_map() if include_industry else {}
     for index, day in enumerate(days):
@@ -104,7 +126,12 @@ def load_days(days, cache, root, include_industry=True, enable_tdx=False, cancel
             sample_slots, stocks, total = sample_quality(model)
             arrays = {key: getattr(model, key).copy() for key in _ARRAY_KEYS if hasattr(model, key)}
             market = {key: _market_mean_series(mat) for key, mat in arrays.items()}
-            result.append(dict(day=day, sectors=tuple(model.sectors), arrays=arrays, market=market,
+            stock_arrays = {key: getattr(model, key)[:model.latest + 1] for key in STOCK_TRACK_KEYS} if model.latest >= 0 else {}
+            for mat in stock_arrays.values():
+                mat.setflags(write=False)
+            result.append(dict(day=day, sectors=tuple(model.sectors), sector_kinds=model.sector_kinds,
+                               arrays=arrays, market=market,
+                               stock_history=(model.codes, stock_arrays, None),
                                latest=int(model.latest), samples=sample_slots, stocks=stocks, total=total,
                                roster=roster, error='' if model.latest >= 0 else '无分钟采样'))
             del model
@@ -189,7 +216,123 @@ def _fill_intraday_gaps(values, limit):
         padded = np.pad(seg, (2, 2), mode='edge')
         kernel = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float64)
         out[first:last + 1] = np.convolve(padded, kernel, mode='valid')
+        out[first], out[last] = values[first], values[last]
     return out
+
+
+def _chain_values(values, base, metric):
+    if metric == 'vwap_bias':
+        return base + values
+    return base + (1.0 + base / 100.0) * values
+
+
+def _closing_base(values, base):
+    """用每列最后一个有效样本接续水位，缺样板块沿用已有基准。"""
+    if not len(values):
+        return base
+    matrix = np.asarray(values)
+    finite = np.isfinite(matrix)
+    last = len(matrix) - 1 - np.argmax(finite[::-1], axis=0)
+    close = np.take_along_axis(matrix, np.expand_dims(last, 0), axis=0)[0]
+    return np.where(finite.any(axis=0), _chain_values(close, base, 'tide_level'), base)
+
+
+@dataclass(frozen=True, eq=False)
+class ReplayTerrain:
+    days: tuple
+    timeline: tuple
+    values: np.ndarray
+    stock_rows: tuple = ()
+
+    @property
+    def start(self):
+        return (len(self.days) - 1) * len(MINUTES)
+
+    def stock_columns(self, code, current, slot):
+        """按股票代码对齐不同日的列，只拼接游标之前的指标。"""
+        n = len(MINUTES)
+        end = self.start + slot + 1
+        columns = {}
+        for i, history in enumerate(self.stock_rows):
+            if history is None:
+                continue
+            codes, matrices, _lease = history
+            try:
+                index = codes.index(code)
+            except ValueError:
+                continue
+            for key, matrix in matrices.items():
+                if key not in columns:
+                    columns[key] = np.full(end, np.nan, dtype=np.float32)
+                columns[key][i * n:i * n + len(matrix)] = matrix[:, index]
+        for key, values in current.items():
+            if key not in columns:
+                columns[key] = np.full(end, np.nan, dtype=np.float32)
+            columns[key][self.start:self.start + len(values)] = values
+        return columns
+
+
+def chain_stock_series(values, day_pct, metric):
+    """个股与板块共用前日累计基准，缺失日期沿用已有基准。"""
+    if values is None:
+        return None
+    result = values.copy()
+    base = 0.0
+    n = len(MINUTES)
+    for start in range(0, len(result), n):
+        sl = slice(start, start + n)
+        result[sl] = _chain_values(values[sl], base, metric)
+        if day_pct is not None:
+            base = float(_closing_base(day_pct[sl], base))
+    return result
+
+
+def _build_terrain(rows, timeline, frame, metric):
+    """对齐主视图当日板块，构造独立的多日展示矩阵。"""
+    names = tuple(frame['sectors'])
+    kinds = tuple(frame.get('sector_kinds', ()))
+    n = len(MINUTES)
+    terrain = np.full((len(rows) * n, len(names)), np.nan, dtype=np.float32)
+    base = np.zeros(len(names), dtype=np.float64)
+    for i, row in enumerate(rows[:-1]):
+        count = min(n, int(row['latest']) + 1)
+        if count <= 0 or row['error']:
+            continue
+        row_names = row['sectors']
+        row_kinds = row.get('sector_kinds', ())
+        if kinds and row_kinds:
+            lookup = {key: sid for sid, key in enumerate(zip(row_names, row_kinds))}
+            pairs = [(dst, lookup[key]) for dst, key in enumerate(zip(names, kinds)) if key in lookup]
+        else:
+            source_counts, target_counts = Counter(row_names), Counter(names)
+            lookup = {name: sid for sid, name in enumerate(row_names) if source_counts[name] == 1}
+            pairs = [(dst, lookup[name]) for dst, name in enumerate(names)
+                     if name in lookup and target_counts[name] == 1]
+        if not pairs:
+            continue
+        dst, src = np.asarray(pairs).T
+        arrays = row['arrays']
+        raw = arrays.get(metric)
+        if raw is not None:
+            values = raw[:count, src]
+            terrain[i * n:i * n + len(values), dst] = (
+                _chain_values(values, base[dst], metric) if metric in _CHAIN_METRICS else values
+            )
+        if metric in _CHAIN_METRICS:
+            closes = arrays.get('tide_level', arrays.get('day_pct')) if metric == 'vwap_bias' else raw
+            if closes is not None:
+                base[dst] = _closing_base(closes[:count, src], base[dst])
+    current = frame.get(metric)
+    if current is not None:
+        count = min(n, len(current), int(frame['latest']) + 1)
+        if count > 0:
+            values = current[:count]
+            terrain[(len(rows) - 1) * n: (len(rows) - 1) * n + count] = (
+                _chain_values(values, base, metric) if metric in _CHAIN_METRICS else values
+            )
+    terrain.setflags(write=False)
+    stock_rows = tuple(row.get('stock_history') for row in rows[:-1])
+    return ReplayTerrain(tuple(row['day'] for row in rows), timeline, terrain, stock_rows)
 
 
 def build_continuous_series(rows, sector, metric, cursor, continuous=True, causal_mask=False):
@@ -212,23 +355,12 @@ def build_continuous_series(rows, sector, metric, cursor, continuous=True, causa
         raw_missing = ~np.isfinite(raw)
         filled = _fill_intraday_gaps(raw, count)
         if continuous and metric in _CHAIN_METRICS:
-            if metric in ('tide_level', 'day_pct'):
-                # 复利链式累计：((1 + prev/100) * (1 + cur/100) - 1) * 100
-                factor = 1.0 + cum_base / 100.0
-                vals = np.where(np.isfinite(filled), (factor * (1.0 + filled / 100.0) - 1.0) * 100.0, np.nan)
-                finite_idx = np.flatnonzero(np.isfinite(vals))
-                if len(finite_idx) > 0:
-                    cum_base = float(vals[finite_idx[-1]])
-            else:
-                # vwap_bias：以累计 tide_level 为日间潮汐基准水位，叠加当日 VWAP 偏离
-                vals = np.where(np.isfinite(filled), cum_base + filled, np.nan)
+            vals = _chain_values(filled, cum_base, metric)
+            closes = raw
+            if metric == 'vwap_bias':
                 tide_key = 'tide_level' if 'tide_level' in row.get('arrays', {}) or 'tide_level' in row.get('market', {}) else 'day_pct'
-                tide_raw = _extract_row_series(row, sector, tide_key)[:count]
-                tide_filled = _fill_intraday_gaps(tide_raw, count)
-                finite_tide = np.flatnonzero(np.isfinite(tide_filled))
-                if len(finite_tide) > 0:
-                    day_ret = float(tide_filled[finite_tide[-1]])
-                    cum_base = ((1.0 + cum_base / 100.0) * (1.0 + day_ret / 100.0) - 1.0) * 100.0
+                closes = _extract_row_series(row, sector, tide_key)[:count]
+            cum_base = float(_closing_base(closes, cum_base))
         else:
             vals = filled
         day_series.append((count, vals, raw_missing))
@@ -266,23 +398,33 @@ class MultiDayPlot(QWidget):
                     pts.append((offset + t, point(offset + t, v), float(v)))
         if not pts:
             return None
-        path = QPainterPath()
+        path, cross_day = QPainterPath(), QPainterPath()
         path.moveTo(pts[0][1])
-        for k in range(1, len(pts)):
-            path.lineTo(pts[k][1])
+        for previous, current in zip(pts, pts[1:]):
+            days_apart = current[0] // len(MINUTES) - previous[0] // len(MINUTES)
+            if days_apart:
+                if days_apart == 1:
+                    cross_day.moveTo(previous[1])
+                    cross_day.lineTo(current[1])
+                path.moveTo(current[1])
+            else:
+                path.lineTo(current[1])
         pen = QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         c = pen.color()
         c.setAlpha(alpha)
         pen.setColor(c)
         p.setPen(pen)
         p.drawPath(path)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        p.drawPath(cross_day)
         return pts
 
     def _value_at_cursor(self, pts):
         if not pts:
             return None
         target = int(self.cursor)
-        best = pts[0]
+        best = None
         for item in pts:
             if item[0] <= target:
                 best = item
@@ -295,7 +437,7 @@ class MultiDayPlot(QWidget):
         p.fillRect(self.rect(), QColor('#08141e'))
         if not self.rows:
             p.setPen(QColor('#9cbccd'))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '选择起始日期后加载')
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '选择起始日期后点击「加载」')
             return
         area = QRectF(56, 28, max(1, self.width() - 74), max(1, self.height() - 78))
 
@@ -396,6 +538,9 @@ class MultiDayPlot(QWidget):
         mode_tag = '连续梯度' if self.continuous else '单日归零'
         val_txt = f'{cur_val:+.2f}%' if np.isfinite(cur_val) else '--'
         legend = f'{label_name}: {val_txt} ({mode_tag})'
+        if cur_item is not None and cur_item[0] // len(MINUTES) != self.cursor // len(MINUTES):
+            day, slot = divmod(cur_item[0], len(MINUTES))
+            legend += f" · 参考 {self.rows[day]['day'][5:]} {minute_label(slot)}"
         if market_pts is not None:
             mkt_item = self._value_at_cursor(market_pts)
             mkt_val = mkt_item[2] if mkt_item is not None else np.nan
@@ -431,13 +576,15 @@ class MultiDayDialog(QDialog):
         self._config_storage_path = config_storage_path or getattr(parent, '_config_storage_path', None)
         self._cancel = threading.Event()
         self._loading = False
+        self._pending_days = None
         self._syncing_metric = False
         self._layout_restored = False
         self.rows = []
+        self._terrain_cache = {}
         self._initial_sector = selected_sector or MARKET_SECTOR_KEY
         self.result = _Result(self)
         self.result.ready.connect(self._loaded)
-        self.result.progress.connect(lambda i, n, day: self.status.setText(f'加载 {i + 1}/{n} · {day}'))
+        self.result.progress.connect(self._load_progress)
 
         self.start_day = QComboBox()
         # 倒序排列：最新日期在最上方
@@ -467,7 +614,7 @@ class MultiDayDialog(QDialog):
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
         self.clock = QLabel('—')
-        self.status = QLabel('采样分钟≠完整逐分钟；跨日虚线衔接')
+        self.status = QLabel('等待加载')
         self.plot = MultiDayPlot()
 
         bar = QHBoxLayout()
@@ -486,6 +633,7 @@ class MultiDayDialog(QDialog):
         self.timer.setInterval(250)
         self.timer.timeout.connect(self._step)
         self.load_btn.clicked.connect(self.load)
+        self.start_day.currentIndexChanged.connect(self._start_day_changed)
         self.slider.valueChanged.connect(self._update_view)
         self.plot.selected.connect(self.slider.setValue)
         self.sector.currentIndexChanged.connect(self._update_view)
@@ -581,26 +729,64 @@ class MultiDayDialog(QDialog):
             self._save_timer.start()
 
     def load(self):
-        if self._loading or not self.days:
+        start = self.start_day.currentData()
+        if not start or not self.days:
             return
         from JohnsonUtil import commonTips as cct
-        days = trading_days(self.start_day.currentText(), self.days[-1], cct.get_day_istrade_date)
-        self._cancel.clear()
-        self._loading = True
-        self.load_btn.setEnabled(False)
+        days = trading_days(start, self.days[-1], cct.get_day_istrade_date)
+        if self._loading:
+            if self._cancel.is_set():
+                self._pending_days = days
+                self.load_btn.setEnabled(False)
+                self.status.setText(f'等待上一任务结束 · 0/{len(days)} · {start}')
+            return
+        self._start_load(days)
+
+    def _start_day_changed(self):
+        self._pending_days = None
+        if self._loading:
+            self._cancel.set()
+        self._clear_replay()
+        self.load_btn.setEnabled(self.start_day.currentData() is not None)
+        self.status.setText('等待加载')
+
+    def _clear_replay(self):
         self.play.setChecked(False)
         self._link_timer.stop()
         self.rows = []
+        self._terrain_cache.clear()
+        self.slider.setRange(0, 0)
+        self.clock.setText('—')
+        self.status.setToolTip('')
         self.plot.set_view([], self._current_sector_key(), self.metric.currentData(), 0,
                            continuous=self.continuous_btn.isChecked())
-        self.status.setText('正在读取多日分钟缓存…')
+
+    def _start_load(self, days):
+        self._cancel.clear()
+        self._clear_replay()
+        if not days:
+            self.status.setText('所选区间没有交易日')
+            self.load_btn.setEnabled(True)
+            return
+        self._loading = True
+        self.load_btn.setEnabled(False)
+        self.status.setText(f'读取分钟缓存 · 0/{len(days)} · {days[0]}')
         self._job = _Loader(days, *self.source_config, self.result, self._cancel,
                             memory_cache_provider=self._memory_cache_provider)
         QThreadPool.globalInstance().start(self._job)
 
+    def _load_progress(self, index, total, day):
+        if self._loading and not self._cancel.is_set():
+            self.status.setText(f'加载 {index + 1}/{total} · {day}')
+
     def _loaded(self, payload):
         self._loading = False
         self._job = None
+        pending_days = self._pending_days
+        self._pending_days = None
+        if pending_days is not None:
+            self._start_load(pending_days)
+            return
         self.load_btn.setEnabled(True)
         if self._cancel.is_set():
             return
@@ -609,6 +795,7 @@ class MultiDayDialog(QDialog):
             self.status.setText('加载失败 · ' + error)
             return
         self.rows = rows
+        self._terrain_cache.clear()
         sectors = sorted({name for row in rows for name in row['sectors'] if name and name != '--'})
         self.sector.blockSignals(True)
         self.sector.clear()
@@ -647,17 +834,26 @@ class MultiDayDialog(QDialog):
         day = str(frame.get('day') or '').strip()
         if not day:
             return
+        if not self.rows:
+            if not self.days or day > self.days[-1]:
+                self._add_start_day(day)
+            return
         sectors = tuple(frame.get('sectors') or ())
         arrays = {key: frame[key].copy() for key in _ARRAY_KEYS if key in frame and frame[key] is not None}
         if not arrays:
             return
         market = {key: _market_mean_series(mat) for key, mat in arrays.items()}
         latest = int(frame.get('latest', -1))
+        # 缓冲租约必须和只读矩阵一起保留，防止后续帧覆盖已归档的分钟序列。
+        stock_arrays = {key: frame[key][:latest + 1] for key in STOCK_TRACK_KEYS if frame.get(key) is not None}
+        stock_history = (tuple(frame.get('codes') or ()), stock_arrays, frame.get('_lease'))
         new_row = dict(
             day=day,
             sectors=sectors,
+            sector_kinds=tuple(frame.get('sector_kinds', ())),
             arrays=arrays,
             market=market,
+            stock_history=stock_history,
             latest=latest,
             samples=int(frame.get('sample_minutes', max(0, latest + 1) if latest >= 0 else 0)),
             stocks=int(frame.get('sample_stocks', 0)),
@@ -673,40 +869,58 @@ class MultiDayDialog(QDialog):
             if self.rows[i]['latest'] >= 0:
                 old_tail = i * len(MINUTES) + int(self.rows[i]['latest'])
                 break
-        at_live_tail = (not self.play.isChecked()) and (self.slider.value() >= max(0, old_tail - 1))
+        at_live_tail = (not self.play.isChecked()) and (self.slider.value() >= old_tail)
 
         replaced = False
         for i, row in enumerate(self.rows):
             if row['day'] == day:
+                if not stock_arrays or latest < 0:
+                    new_row['stock_history'] = row.get('stock_history')
                 self.rows[i] = new_row
                 replaced = True
                 break
         if not replaced:
-            if not self.rows or day > self.rows[-1]['day']:
+            if day > self.rows[-1]['day']:
                 self.rows.append(new_row)
+                self._add_start_day(day)
             else:
                 # 非末尾历史日仅在已存在时更新，避免打乱既有排序
                 return
-            if day not in self.days:
-                self.days = tuple(sorted(set(self.days) | {day}))
-                cur_start = self.start_day.currentData()
-                self.start_day.blockSignals(True)
-                self.start_day.clear()
-                for d in reversed(self.days):
-                    self.start_day.addItem(d, d)
-                idx = self.start_day.findData(cur_start)
-                if idx >= 0:
-                    self.start_day.setCurrentIndex(idx)
-                self.start_day.blockSignals(False)
 
         total_slots = max(0, len(self.rows) * len(MINUTES) - 1)
         self.slider.blockSignals(True)
         self.slider.setRange(0, total_slots)
-        if at_live_tail and latest >= 0:
+        if at_live_tail and latest >= 0 and day == self.rows[-1]['day']:
             new_tail = (len(self.rows) - 1) * len(MINUTES) + latest
             self.slider.setValue(min(max(0, new_tail), total_slots))
         self.slider.blockSignals(False)
         self._update_view(emit_link=False)
+
+    def _add_start_day(self, day):
+        if day in self.days:
+            return
+        self.days = tuple(sorted((*self.days, day)))
+        index = len(self.days) - 1 - self.days.index(day)
+        blocked = self.start_day.blockSignals(True)
+        self.start_day.insertItem(index, day, day)
+        self.start_day.blockSignals(blocked)
+
+    def terrain(self, frame, metric):
+        if not self.continuous_btn.isChecked():
+            return None
+        day = frame['day']
+        index = next((i for i, row in enumerate(self.rows) if row['day'] == day), -1)
+        if index < 0:
+            return None
+        rows = self.rows[:index + 1]
+        timeline = tuple(row['day'] for row in self.rows)
+        key = (id(frame), frame.get('version'), tuple(map(id, rows[:-1])), timeline)
+        cached = self._terrain_cache.get(metric)
+        if cached is None or cached[0] != key:
+            # 持有源对象，避免行/帧替换后对象 ID 被复用。
+            cached = key, frame, rows, _build_terrain(rows, timeline, frame, metric)
+            self._terrain_cache[metric] = cached
+        return cached[3]
 
     def _update_view(self, *_args, emit_link=True):
         if not self.rows:
@@ -718,14 +932,17 @@ class MultiDayDialog(QDialog):
         sec_key = self._current_sector_key()
         unavailable = bool(row['error']) or slot > row['latest']
         no_sector = sec_key != MARKET_SECTOR_KEY and sec_key not in row['sectors']
+        metric = self.metric.currentData()
+        metric_missing = not unavailable and not no_sector and not np.isfinite(_extract_row_series(row, sec_key, metric)[slot])
         missing = (f" · 缺失 {row['error']} · 单日明细未联动" if row['error'] else
                    ' · 当前时刻缺样 · 单日明细未联动' if unavailable else
-                   ' · 当日无此板块 · 单日明细未联动' if no_sector else ' · 浅红缺样 · 虚线衔接')
+                   ' · 当日无此板块 · 单日明细未联动' if no_sector else
+                   ' · 当前指标缺样 · 虚线衔接' if metric_missing else ' · 浅红缺样 · 虚线衔接')
         self.status.setText(f"{row['day']} · 当日缓存采样 {row['samples']}/{len(MINUTES)}分 · 股票 {row['stocks']}/{row['total']}"
                             + missing)
         self.status.setToolTip(f"名册 {row['roster'] or '缺失'}；统计实际有报价的分钟及股票，采样分钟不足不等于缺少同等数量的逐笔数据；"
                                '仅用历史缓存，不含实时盘口；开启「连续梯度」时跨日链式累计展现多日潮汐梯度。')
-        self.plot.set_view(self.rows, sec_key, self.metric.currentData(), index,
+        self.plot.set_view(self.rows, sec_key, metric, index,
                            continuous=self.continuous_btn.isChecked())
         if emit_link:
             self._link_timer.start()
@@ -750,7 +967,9 @@ class MultiDayDialog(QDialog):
 
     def _step(self):
         parent = self.parent()
-        if parent is not None and bool(getattr(parent, 'busy', False)):
+        if (parent is not None and getattr(parent, 'busy', False)
+                and (not getattr(parent, '_multiday_prefetching', False)
+                     or getattr(parent, '_multiday_pending', None))):
             # 等待主视图完成当前跨日加载，确保左右双窗严格帧同步，不黑屏跑飞
             return
         cur = self.slider.value()
@@ -768,8 +987,11 @@ class MultiDayDialog(QDialog):
                     # 当日有效采样结束，直接无缝跳转到下一交易日开盘
                     nxt = (day_idx + 1) * len(MINUTES)
         self.slider.setValue(min(mx, nxt))
+        self._link_timer.stop()
+        self._emit_position()
 
     def closeEvent(self, event):
+        self._pending_days = None
         self._cancel.set()
         self.timer.stop()
         self._link_timer.stop()

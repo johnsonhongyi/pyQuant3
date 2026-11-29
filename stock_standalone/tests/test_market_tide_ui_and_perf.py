@@ -139,6 +139,8 @@ def test_lunch_sparse_quotes_bridge_after_first_observation():
 
 
 def test_heat_surface_bridges_missing_lunch_visually_without_data_changes():
+    from ats.ui.market_tide_multiday import ReplayTerrain
+
     app = _get_qapp()
     _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
     values = np.full((len(MINUTES), len(frame['sectors'])), 0.5, dtype=np.float32)
@@ -158,6 +160,13 @@ def test_heat_surface_bridges_missing_lunch_visually_without_data_changes():
     plot.show_frame(frame, 123, -1, metric_mode='heat_smooth', render_style='surface')
     geom_before = plot._geometry()
     assert geom_before[9] is None or not geom_before[9][5].any()  # 不使用未来报价
+    replay_days = ('2026-11-25', '2026-11-26')
+    replay = ReplayTerrain(replay_days, replay_days, np.tile(values, (2, 1)))
+    plot.show_frame(frame, 5, -1, metric_mode='heat_smooth', render_style='surface', replay=replay)
+    mesh = plot._geometry()
+    _, columns, _, _, _, bridges = mesh[9]
+    assert bridges[mesh[5][columns + 1] == 121].any()  # 换日后仍保留前一日午休的过渡面片
+    assert np.isnan(replay.values[121:124]).all()
     plot.close()
 
 
@@ -340,7 +349,8 @@ def test_fixed_callouts_keep_positions_on_updates_and_reordering():
     before = dict(plot._fixed_callout_rects)
     colors = dict(plot._sector_color_slots)
     assert len(before) == 3
-    assert not plot._callout_leaders
+    stock_leader = ('stock', frame['codes'][0])
+    assert plot._callout_leaders == [stock_leader]
     assert all(rect.width() <= 250 for rect in before.values())
     rects = list(before.values())
     assert all(not rects[i].intersects(rects[j]) for i in range(len(rects)) for j in range(i))
@@ -352,10 +362,10 @@ def test_fixed_callouts_keep_positions_on_updates_and_reordering():
     sector_rect, sector_id = plot._sector_callouts[0]
     QTest.mouseClick(plot, Qt.MouseButton.LeftButton, pos=sector_rect.center().toPoint())
     plot.repaint()
-    assert plot._callout_leaders == [sector_id]
+    assert plot._callout_leaders == [sector_id, stock_leader]
     plot.show_frame(frame, 19, -1, highlighted_sectors=[1, 0])
     plot.repaint()
-    assert not plot._callout_leaders
+    assert plot._callout_leaders == [stock_leader]
     point = next(iter(before.values())).center()
     moved = point + QPointF(-30, 35)
     angle = plot.angle
@@ -1437,6 +1447,80 @@ def test_catch_lead_lock_resort_no_track_esc_ignored_and_magnetic_handle_stats(t
     dlg.close()
 
 
+def test_multiday_start_date_requires_load_button(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QThreadPool
+    from JohnsonUtil import commonTips as cct
+    from ats.ui import market_tide_multiday as multiday
+
+    app = _get_qapp()
+    days = tuple(f'2026-11-{day}' for day in range(23, 28))
+    release_old, release_new = Event(), Event()
+    requests = []
+
+    def load_days(request, _cache, _root, _industry, _tdx, _cancelled, progress):
+        requests.append(request)
+        progress(0, len(request), request[0])
+        if request == days:
+            release_old.wait(5)
+            progress(1, len(request), request[1])
+        else:
+            release_new.wait(5)
+        return [dict(day=day, sectors=(), arrays={}, latest=0, samples=1,
+                     stocks=1, total=1, roster='', error='') for day in request]
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert condition()
+
+    monkeypatch.setattr(multiday, 'load_days', load_days)
+    monkeypatch.setattr(cct, 'get_day_istrade_date', lambda day: day in days)
+    source = SimpleNamespace(root=str(tmp_path), path=None, include_industry=False,
+                             enable_tdx=False, memory_cache_provider=lambda: {'test': None})
+    dialog = multiday.MultiDayDialog(days, source, config_storage_path=str(tmp_path / 'ui.json'))
+    try:
+        dialog.show()
+        dialog.start_day.setCurrentIndex(dialog.start_day.findData(days[2]))
+        app.processEvents()
+        assert not dialog._loading and requests == [] and dialog.rows == []
+        dialog.start_day.setCurrentIndex(dialog.start_day.findData(days[0]))
+        dialog.load_btn.click()
+        wait_for(lambda: dialog.status.text() == '加载 1/5 · 2026-11-23')
+        dialog.start_day.setCurrentIndex(dialog.start_day.findData(days[3]))
+        dialog.start_day.setCurrentIndex(dialog.start_day.findData(days[2]))
+        assert dialog.status.text() == '等待加载'
+        assert dialog._pending_days is None and requests == [days]
+        dialog.load_btn.click()
+        assert dialog.status.text() == '等待上一任务结束 · 0/3 · 2026-11-25'
+        release_old.set()
+        wait_for(lambda: dialog.status.text() == '加载 1/3 · 2026-11-25')
+        assert dialog.rows == [] and dialog.clock.text() == '—'
+        assert requests == [days, days[2:]]
+        release_new.set()
+        wait_for(lambda: not dialog._loading)
+        assert tuple(row['day'] for row in dialog.rows) == days[2:]
+        assert dialog.slider.maximum() == 3 * len(MINUTES) - 1
+        dialog.slider.setValue(0)
+        assert dialog.clock.text() == '11-25 09:30'
+        assert dialog.status.text().startswith(days[2])
+        dialog.start_day.setCurrentIndex(dialog.start_day.findData(days[-1]))
+        assert dialog.rows == [] and dialog.clock.text() == '—'
+        app.processEvents()
+        assert not dialog._loading and requests == [days, days[2:]]
+        dialog.load_btn.click()
+        wait_for(lambda: not dialog._loading)
+        assert [row['day'] for row in dialog.rows] == [days[-1]]
+    finally:
+        dialog.close()
+        release_old.set()
+        release_new.set()
+        assert QThreadPool.globalInstance().waitForDone(5000)
+        app.processEvents()
+
+
 def test_multiday_persistence_sort_and_metric_sync(tmp_path):
     from types import SimpleNamespace
     from ats.ui.market_tide_multiday import MARKET_SECTOR_KEY, MultiDayDialog
@@ -1535,53 +1619,201 @@ def test_multiday_continuous_gradient_and_market_line():
     assert abs(flat[1][1][3] - 2.0) < 1e-4
 
 
-def test_multiday_seamless_cross_day_sync_no_blanking(tmp_path):
-    from types import SimpleNamespace
-    from ats.ui.market_tide_multiday import MultiDayDialog
+def test_multiday_opening_bridges_keep_reference_causal():
+    from ats.ui.market_tide_multiday import REPLAY_OPENING_MINUTES, opening_bridges
 
-    app = _get_qapp()
-    _, frame1, _ = _build_full_scale_snapshot(n_stocks=40, n_sectors=12, n_slots=15)
-    frame1 = dict(frame1, day="2026-11-26")
-    frame2 = dict(frame1, day="2026-11-27")
+    n = len(MINUTES)
+    ticks = np.array([n - 3, n, n + 1, n + 5, 2 * n, 3 * n + 5])
+    values = np.array([-2.1, np.nan, np.nan, 0.2, np.nan, 0.9])
+    assert list(opening_bridges(ticks, values, n + 1)) == [(n - 3, -2.1, n + 1, -2.1)]
+    stitched = [(n - 3, -2.1, n + 5, 0.2)]
+    assert list(opening_bridges(ticks, values, n + 5)) == stitched
+    assert list(opening_bridges(ticks, values, 3 * n + 5)) == stitched
+    assert list(opening_bridges(ticks[:3], values[:3], n + REPLAY_OPENING_MINUTES)) == []
+    assert np.isnan(values[1:3]).all()
 
-    refresh_calls = []
+
+def test_multiday_selected_stock_uses_code_and_local_callout_slot(monkeypatch):
+    from ats.ui.market_tide_multiday import ReplayTerrain
+
+    _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=80, n_sectors=43, n_slots=len(MINUTES))
+    n = len(MINUTES)
+    code = frame['codes'][0]
+    pinned_code = frame['codes'][7]
+    days = ('2026-11-24', '2026-11-25', '2026-11-26')
+    board_values = np.tile(frame['vwap_bias'], (len(days), 1))
+    frame['day_pct_stock'] = frame['day_pct_stock'].copy()
+    frame['vwap_bias_stock'] = frame['vwap_bias_stock'].copy()
+    frame['prices'] = frame['prices'].copy()
+    frame['day_pct_stock'][:, 0] = 0.5
+    frame['vwap_bias_stock'][:, 0] = 0.7
+    frame['prices'][-2:, 0] = (10.0, 10.2)
+    earlier = {'day_pct_stock': np.tile([9.0, 2.0], (n, 1)),
+               'vwap_bias_stock': np.tile([8.0, 0.2], (n, 1))}
+    prior = {'day_pct_stock': np.tile([3.0, -9.0], (n, 1)),
+             'vwap_bias_stock': np.tile([0.4, -8.0], (n, 1))}
+    history = (((pinned_code, code), earlier, None), ((code, pinned_code), prior, None))
+    replay = ReplayTerrain(days, days, board_values, history)
+    plot = TidePlot()
+    plot.resize(1000, 700)
+    drawn = []
+    paint_callouts = plot._paint_fixed_callouts
+
+    def capture(painter, items):
+        drawn.extend(item for item in items if item['key'][0] == 'stock')
+        paint_callouts(painter, items)
+
+    monkeypatch.setattr(plot, '_paint_fixed_callouts', capture)
+    try:
+        plot.show_frame(frame, n - 1, -1, replay=replay)
+        plot.set_selected_stocks([0, 7], pinned_codes=[pinned_code])
+        ticks = np.array([0, n, 3 * n - 1])  # 全局 725 对应当日 241
+        assert plot._stock_overlay_series(0, ticks) == pytest.approx([0.2, 2.4, 5.76], abs=1e-5)
+        assert np.isfinite(plot._stock_dual_baseline(0, ticks)[0]).all()
+        for style in ('surface', 'wave', 'flat'):
+            drawn.clear()
+            plot.show_frame(frame, n - 1, -1, render_style=style, replay=replay)
+            assert not plot.grab().isNull()
+            overlays = {item['key'][1]: item for item in drawn}
+            assert overlays[code]['direction'] == 1
+            assert overlays[code]['color'] != overlays[pinned_code]['color']
+            assert overlays[code]['leader'] == Qt.PenStyle.DotLine
+            assert overlays[pinned_code]['leader'] == Qt.PenStyle.SolidLine
+            assert ('stock', code) in plot._callout_leaders
+            assert ('stock', pinned_code) in plot._callout_leaders
+        plot.show_frame(frame, 5, -1, metric_mode='tide_level', replay=replay)
+        assert len(plot._stock_columns(0)['day_pct_stock']) == 2 * n + 6
+        assert plot._stock_overlay_series(0, np.array([0, n, 2 * n + 5])) == pytest.approx([2.0, 5.06, 5.5853])
+        reordered = list(frame['codes'])
+        reordered[0], reordered[7] = reordered[7], reordered[0]
+        earlier_frame = dict(frame, day=days[1], codes=tuple(reordered))
+        earlier_replay = ReplayTerrain(days[:2], days, board_values[:2 * n], history[:1])
+        plot.show_frame(earlier_frame, n - 1, -1, replay=earlier_replay)
+        plot.set_selected_stocks([7, 0], pinned_codes=[pinned_code])
+        assert not plot.grab().isNull()
+        assert plot._stock_overlay_style(7)[0] == overlays[code]['color']
+        assert plot._stock_overlay_style(0) == (overlays[pinned_code]['color'], True)
+    finally:
+        plot.close()
+
+
+def test_multiday_seamless_cross_day_sync_no_blanking(tmp_path, monkeypatch):
+    from threading import Event
+    from ats.ui import market_tide_multiday as multiday
+
+    _get_qapp()
+    _, snapshot, _ = _build_full_scale_snapshot(n_stocks=80, n_sectors=43, n_slots=15)
+    dates = ('2026-11-27', '2026-11-26')
+    n = len(MINUTES)
+    shape = snapshot['vwap_bias'].shape
+    vwap1, vwap2 = (np.full(shape, np.nan, dtype=np.float32) for _ in range(2))
+    vwap1[:15] = np.linspace(0.0, 1.0, 15)[:, None]
+    vwap1[-1] = vwap1[14]
+    vwap2[:15] = np.linspace(0.25, 1.0, 15)[:, None]
+    market2 = snapshot['market_valid'].copy()
+    market2[0] = 80
+    stock_tier2 = snapshot['stock_tier'].copy()
+    stock_tier2[0] = 0
+    stock_tier2[10, 0] = 1
+    frame1 = dict(snapshot, day=dates[1], latest=n - 1, vwap_bias=vwap1, tide_level=vwap1 * 2)
+    frame2 = dict(snapshot, day=dates[0], latest=14, vwap_bias=vwap2, tide_level=vwap2,
+                  market_valid=market2, stock_tier=stock_tier2)
+    rows = [dict(day=frame['day'], sectors=frame['sectors'], sector_kinds=frame['sector_kinds'],
+                 arrays={key: frame[key] for key in multiday._ARRAY_KEYS},
+                 latest=frame['latest'], samples=15, stocks=80, total=80, roster='', error='')
+            for frame in (frame1, frame2)]
+    monkeypatch.setattr(multiday, 'load_days', lambda *_args: rows)
+
+    def wait_for(condition):
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert condition()
+
     source = TideSource(root=tmp_path, include_industry=False)
-    source.refresh = lambda req, *args, **kwargs: (
-        refresh_calls.append(req),
-        (("2026-11-27", "2026-11-26"), frame2 if req == "2026-11-27" else frame1),
-    )[1]
+    source.memory_cache_provider = lambda: {'test': np.empty(0)}
+    allow_second_day = Event()
+    requests = []
 
-    main_dlg = MarketTideDialog(source=source, config_storage_path=str(tmp_path / "ui.json"))
-    main_dlg.day.addItem("2026-11-27", "2026-11-27")
-    main_dlg.day.addItem("2026-11-26", "2026-11-26")
-    main_dlg.day.setCurrentIndex(2)  # 2026-11-26
-    main_dlg.frame = frame1
-    main_dlg._rebuild_sector_combo()
-    main_dlg.show()
-    app.processEvents()
+    def refresh(requested, *_args, **_kwargs):
+        requests.append(requested)
+        if requested == dates[0]:
+            allow_second_day.wait(5)
+            return dates, frame2
+        return dates, frame1
 
-    # 跨日联动：切换至 2026-11-27 时，不得把 self.frame 清空成 None（无黑屏），且关闭 follow
-    main_dlg.follow.setChecked(True)
-    main_dlg._multiday_position("2026-11-27", 8, "")
-    assert main_dlg.frame is not None  # 跨日过渡期保留旧帧，不黑屏初始化
-    assert main_dlg.follow.isChecked() is False
-    assert main_dlg.day.currentData() == "2026-11-27"
+    source.refresh = refresh
+    main = MarketTideDialog(source=source, config_storage_path=str(tmp_path / 'ui.json'))
+    main.show()
+    try:
+        wait_for(lambda: main.frame is frame1)
+        main.timer.stop()
+        main.multi_day_btn.click()
+        replay = main._multiday_dialog
+        QTest.qWait(30)
+        assert not replay._loading and replay.rows == []
+        replay.load_btn.click()
+        wait_for(lambda: bool(replay.rows))
+        replay.slider.setValue(n - 1)
+        wait_for(lambda: main.plot.replay is not None and main.day.currentData() == dates[1])
+        before = main.plot.replay
+        assert main.plot._time_span == 2 * n - 1
+        replay._step()
+        wait_for(lambda: main.busy)
+        assert replay.slider.value() == n
+        assert main.frame is frame1 and main.plot.replay is before
+        assert not main.follow.isChecked()
+        replay._step()
+        assert replay.slider.value() == n
 
-    # 模拟主视图 busy 时，多日回放 _step() 自动等待不跑飞
-    src_md = SimpleNamespace(root=str(tmp_path), path=None, include_industry=False, enable_tdx=False)
-    md = MultiDayDialog(("2026-11-26", "2026-11-27"), src_md, "", "vwap_bias", parent=main_dlg,
-                        config_storage_path=str(tmp_path / "ui.json"))
-    md.slider.setRange(0, 100)
-    md.slider.setValue(10)
-    main_dlg.busy = True
-    md._step()
-    assert md.slider.value() == 10  # 主视图 busy 时暂不超前步进
-    main_dlg.busy = False
-    md._step()
-    assert md.slider.value() == 11
+        allow_second_day.set()
+        wait_for(lambda: main.frame is frame2 and not main.busy)
+        assert main.slider.value() == 0 and replay.slider.value() == n
+        assert main.plot.replay.days == dates[::-1]
+        assert main.plot._time_span == 2 * n - 1
+        assert main.plot.replay.values[14, 0] == pytest.approx(1.0)
+        assert main.plot.replay.values[n, 0] == pytest.approx(2.25)
+        catch_value = float(main.catch_strip._replay.values[n, 0])
+        assert catch_value == pytest.approx(2.255), catch_value
+        assert main.top.metric[0, 0] == pytest.approx(0.25)
+        assert main.stocks.data_frame is frame1 and not main.stocks_view.isEnabled()
+        assert main.sector_summary.text() == '前日参考 11-26 15:00'
+        ticks, _, terrain, *_ = main.plot._get_slice()
+        assert n - 1 in ticks and ticks[-1] == n
+        assert terrain[0, -1] == pytest.approx(2.25)
+        _, columns, _, _, _, bridges = main.plot._geometry()[9]
+        assert bridges[ticks[columns + 1] == n].any()
+        assert not main.plot.grab().isNull()
+        for style in ('wave', 'flat'):
+            main.style_box.setCurrentIndex(main.style_box.findData(style))
+            assert not main.plot.grab().isNull()
 
-    md.close()
-    main_dlg.close()
+        replay.slider.setValue(n + 10)
+        wait_for(lambda: main.slider.value() == 10)
+        assert main.stocks.data_frame is frame2 and main.stocks_view.isEnabled()
+        assert main.plot._get_slice()[0][-1] == n + 10
+        replay.continuous_btn.click()
+        assert main.plot.replay is None and main.catch_strip._replay is None
+        assert main.plot._get_slice()[0][-1] == 10
+        replay.continuous_btn.click()
+        assert main.plot.replay is not None
+        replay.slider.setValue(n - 1)
+        wait_for(lambda: main.frame is frame1)
+        assert main.plot.replay.days == (dates[1],)
+        wait_for(lambda: main._multiday_prefetched is not None and not main.busy)
+        previous_requests = len(requests)
+        main.refresh()
+        assert not main.busy and len(requests) == previous_requests
+        replay._step()
+        assert main.frame is frame2 and main.slider.value() == 0
+        assert len(requests) == previous_requests
+        replay.close()
+        assert main.plot.replay is None
+    finally:
+        allow_second_day.set()
+        main.close()
+
 
 
 def test_multiday_live_open_and_incremental_append(tmp_path):
@@ -1599,6 +1831,9 @@ def test_multiday_live_open_and_incremental_append(tmp_path):
     md = MultiDayDialog(("2026-11-26",), src_md, "", "vwap_bias", config_storage_path=str(tmp_path / "ui.json"))
     linked = []
     md.position_selected.connect(lambda *a: linked.append(a))
+    md.ingest_live_frame(snap_live_1)
+    assert md.rows == [] and md.start_day.currentData() == '2026-11-26'
+    assert md.start_day.findData('2026-11-27') >= 0
 
     # 1. 盘前已加载历史日 2026-11-26，游标停在历史日末尾
     md._loaded(([dict(
