@@ -6,6 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pandas as pd
+import pytest
 from PyQt6.QtCore import QPoint, QPointF, Qt
 from PyQt6.QtGui import QMouseEvent, QWheelEvent
 from PyQt6.QtTest import QTest
@@ -99,7 +100,157 @@ def test_lunch_cache_tail_bridges_quotes_without_cross_session_pulse():
     assert np.isclose(td.prices[120, 0], 10.1)
     assert np.isclose(td.prices[124, 0], 10.1)
     assert np.isnan(td.heat[123, 0])
+    sid = td.sectors.index('CPO')
+    assert np.isnan(td.heat_smooth[123, sid])  # 13:02 前尚无午后新报价
+    assert np.isnan(td.heat_smooth[124, sid])  # 完成分钟需等下一分钟发布
+    assert np.isnan(td.heat_smooth[125, sid])  # 下一根分钟线尚未发布，不能提前使用
     assert td.stamps[120, 0] == 687 * 60 + 59
+
+
+def test_lunch_live_quote_bridges_display_without_changing_strategy():
+    members = {f'300{i:03d}': (f'测试{i}', 'CPO') for i in range(10)}
+    anchors = {code: {'prev_close': 10.0} for code in members}
+    td = TideDay('2026-11-27', members, '2026-11-26', prev_anchors=anchors)
+    indices = np.arange(10)
+    for minute, value in ((685, 10.0), (690, 10.1), (780, 10.2)):
+        td.insert(indices, np.full(10, minute * 60 + 10), np.full(10, value))
+    td.calculate()
+    sid = td.sectors.index('CPO')
+    assert np.isfinite(td.heat_smooth[120, sid])
+    assert np.isfinite(td.heat_smooth[121, sid])
+    assert np.isnan(td.heat[121, sid])
+    assert np.isnan(td.strength[121]).all()
+
+
+def test_lunch_sparse_quotes_bridge_after_first_observation():
+    members = {f'300{i:03d}': (f'测试{i}', 'CPO') for i in range(10)}
+    td = TideDay('2026-11-27', members, '2026-11-26',
+                 prev_anchors={code: {'prev_close': 10.0} for code in members})
+    indices = np.arange(10)
+    for minute, value in ((685, 10.0), (690, 10.1), (783, 10.2), (786, 10.3)):
+        td.insert(indices, np.full(10, minute * 60 + 10), np.full(10, value))
+    td.calculate()
+    sid = td.sectors.index('CPO')
+    assert np.isnan(td.heat_smooth[121:124, sid]).all()
+    assert np.isfinite(td.heat_smooth[124:128, sid]).all()
+    assert np.isnan(td.heat[124:128, sid]).all()
+    ticks = np.arange(128)
+    assert TidePlot._lunch_gap_pair(ticks, np.isfinite(td.heat_smooth[:128, sid])) == (120, 124)
+
+
+def test_heat_surface_bridges_missing_lunch_visually_without_data_changes():
+    app = _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
+    values = np.full((len(MINUTES), len(frame['sectors'])), 0.5, dtype=np.float32)
+    values[121:124] = np.nan
+    frame['heat_smooth'] = values
+    plot = TidePlot()
+    plot.resize(1000, 700)
+    plot.show_frame(frame, 140, -1, metric_mode='heat_smooth', render_style='surface')
+    plot.show()
+    app.processEvents()
+    geom = plot._geometry()
+    ticks, valid, quads = geom[5], geom[4], geom[9]
+    lunch_col = int(np.flatnonzero(ticks == 121)[0])
+    assert not valid[:, lunch_col].any()  # 数据和命中测试仍然缺样
+    assert quads is not None and quads[5].any()  # 曲面与底面存在专用缺样连接片
+    assert np.isnan(values[121:124]).all()
+    plot.show_frame(frame, 123, -1, metric_mode='heat_smooth', render_style='surface')
+    geom_before = plot._geometry()
+    assert geom_before[9] is None or not geom_before[9][5].any()  # 不使用未来报价
+    plot.close()
+
+
+def test_momentum_and_catcher_show_distinct_evidence():
+    from ats.ui.market_tide_dialog import _catch_item, _momentum_value_text
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
+    slot, sid = 14, 0
+    stock = int(frame['groups'][sid][0])
+    code = frame['codes'][stock]
+    lead = (code, frame['names'][stock], 1.0, 10.0, '起势观察')
+    frame['day_pct'] = frame['day_pct'].copy()
+    frame['day_pct'][slot, sid] = 8.0
+    assert _momentum_value_text(frame, slot, sid, 0.02) == '5m +0.02 · 日 +8.00%'
+    assert _momentum_value_text(frame, slot, sid, np.nan) == '5m — · 日 +8.00%'
+    frame['signals'] = {code: [(frame['start'] + int(frame['minutes'][slot]) * 60 + 1,
+                                 2, 'SHADOW', 'v3_strategy', 'V3_SHADOW_PRICE_ONLY')]}
+    assert not _catch_item(frame, slot - 1, sid, lead)['shadow_label']
+    assert _catch_item(frame, slot, sid, lead)['shadow_label'] == '分钟触带'
+    assert not _catch_item(frame, slot + 5, sid, lead)['shadow_label']
+
+
+def test_stock_day_summary_in_flat_and_surface(tmp_path, monkeypatch):
+    app = _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
+    frame['day_pct_stock'] = frame['day_pct_stock'].copy()
+    frame['day_pct_stock'][19, 0] = 13.9
+    frame['day_pct_stock'][19, 1] = np.nan
+    plot = TidePlot()
+    plot.resize(1000, 700)
+    plot.set_selected_stocks([0, 1])
+    calls = []
+    original = TidePlot._paint_stock_day_summary
+    def record(widget, painter, rect):
+        calls.append(widget._stock_day_summary())
+        return original(widget, painter, rect)
+    monkeypatch.setattr(TidePlot, '_paint_stock_day_summary', record)
+    plot.show_frame(frame, 19, -1, render_style='flat')
+    plot.show()
+    app.processEvents()
+    plot.repaint()
+    assert calls and calls[-1][0] == (frame['names'][0], pytest.approx(13.9))
+    assert np.isnan(calls[-1][1][1])
+    calls.clear()
+    plot.show_frame(frame, 19, -1, render_style='surface')
+    plot.repaint()
+    assert calls and calls[-1][0][1] == pytest.approx(13.9)
+    plot.set_selected_stocks([])
+    assert plot._stock_day_summary() == []
+    plot.close()
+
+
+def test_vwap_ruler_labels_and_missing_values():
+    from ats.ui.market_tide_dialog import _stock_tip, _stock_ruler_prices, _ruler_baseline_text
+    _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
+    slot, stock = 19, 0
+    for key in ('prices', 'day_pct_stock', 'vwap_bias_stock'):
+        frame[key] = frame[key].copy()
+    frame['prices'][slot, stock] = 48.68
+    frame['day_pct_stock'][slot, stock] = 6.8
+    frame['vwap_bias_stock'][slot, stock] = 3.0
+    plot = TidePlot()
+    plot.show_frame(frame, slot, -1, metric_mode='vwap_bias')
+    baseline, label = plot._stock_dual_baseline(stock, np.array([slot]))
+    assert label == '昨收相对模型均价'
+    assert baseline[0] == pytest.approx(-3.56, abs=0.02)
+    tip = _stock_tip(frame, slot, stock)
+    assert '模型均价约 47.26' in tip and '当日 +6.80%' in tip
+    assert '昨收相对模型均价 -3.56%' in tip
+    frame['prices'][slot, stock] = 27.83
+    frame['day_pct_stock'][slot, stock] = 16.93
+    frame['vwap_bias_stock'][slot, stock] = 6.02
+    _, previous, average = _stock_ruler_prices(frame, slot, stock)
+    baseline, _ = plot._stock_dual_baseline(stock, np.array([slot]))
+    assert previous == pytest.approx(23.80, abs=0.01)
+    assert average == pytest.approx(26.25, abs=0.01)
+    assert baseline[0] == pytest.approx(-9.33, abs=0.02)
+    assert _ruler_baseline_text(frame, slot, stock, 'vwap_bias', baseline[0]) == '昨收≈23.80 · 低均9.3%'
+    assert _ruler_baseline_text(dict(frame, prices=None), slot, stock, 'vwap_bias', -10.8) == '昨收/均 -10.8%'
+    missing = dict(frame, vwap_bias_stock=None, vwap_bias=None)
+    plot.show_frame(missing, slot, -1, metric_mode='vwap_bias')
+    assert plot._stock_overlay_series(stock, np.array([slot])) is None
+    matrix, _ = _metric_matrix(missing, 'vwap_bias', slot)
+    assert not np.isfinite(matrix).any()
+    assert '无法判断相对均价位置' in _stock_tip(missing, slot, stock)
+    plot.resize(900, 700)
+    plot.set_selected_stocks([stock])
+    plot.show()
+    _get_qapp().processEvents()
+    plot.repaint()
+    plot.show_frame(missing, slot, -1, metric_mode='vwap_bias', render_style='flat')
+    plot.repaint()
+    plot.close()
 
 
 def test_fixed_callouts_keep_positions_on_updates_and_reordering():
@@ -1062,13 +1213,13 @@ def test_3d_asymmetric_z_bounds_view_presets_and_structural_catch_lead(tmp_path)
     mut_snap["vwap_bias_stock"][slot, g0[0]] = -2.3
     dlg.plot.show_frame(mut_snap, slot, -1, metric_mode="vwap_bias")
     base_pc, label_pc = dlg.plot._stock_dual_baseline(int(g0[0]), np.array([slot]))
-    assert label_pc == "昨收基线" and base_pc is not None
+    assert label_pc == "昨收相对模型均价" and base_pc is not None
     # prev_close 在 VWAP 尺上的位置 ≈ (0.977 / 1.062 - 1)*100 ≈ -8.00%，说明现价仍在昨收之上
     assert abs(float(base_pc[0]) - ((1.0 - 0.023) / (1.0 + 0.062) - 1.0) * 100.0) < 1e-2
 
     dlg.plot.show_frame(mut_snap, slot, -1, metric_mode="tide_level")
     base_vw, label_vw = dlg.plot._stock_dual_baseline(int(g0[0]), np.array([slot]))
-    assert label_vw == "VWAP基线" and base_vw is not None
+    assert label_vw == "模型均价相对昨收" and base_vw is not None
     assert float(base_vw[0]) > 6.2  # 现价低于 VWAP 时，VWAP 基线高于当前涨幅 6.2%
     dlg.close()
 

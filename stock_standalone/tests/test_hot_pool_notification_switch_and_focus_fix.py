@@ -296,6 +296,34 @@ def test_purge_hot_pool_alerts_and_last_mile_gate(qapp, monkeypatch):
     notifier.clear_queue()
 
 
+def test_notification_queue_defers_input_and_keeps_order(qapp, monkeypatch):
+    from collections import deque
+    from types import SimpleNamespace
+    from PyQt6.QtCore import Qt
+    import ats.alert_notifier as module
+
+    scheduled, shown = [], []
+    buttons = [Qt.MouseButton.LeftButton]
+    monkeypatch.setattr(module.QTimer, 'singleShot', lambda delay, callback: scheduled.append((delay, callback)))
+    monkeypatch.setattr(module.QApplication, 'mouseButtons', lambda: buttons[0])
+    monkeypatch.setattr(module, 'InAppToastWidget', lambda *args, **kwargs: shown.append(args) or object())
+    obj = SimpleNamespace(_notify_queue=deque(), _is_busy=False, _current_toast=None,
+                          tray_icon=None, is_toast_enabled=lambda: True,
+                          _on_current_item_finished=lambda: None)
+    obj._process_queue = lambda: module.AlertNotifier._process_queue(obj)
+    enqueue = lambda title: module.AlertNotifier._enqueue_notification_item(
+        obj, {'type': 'info', 'title': title, 'message': 'test', 'duration_ms': 1000})
+    enqueue('first')
+    enqueue('second')
+    assert not shown and len(scheduled) == 1
+    scheduled.pop(0)[1]()
+    assert not shown and len(obj._notify_queue) == 2 and scheduled[0][0] == 100
+    buttons[0] = Qt.MouseButton.NoButton
+    scheduled.pop(0)[1]()
+    assert len(shown) == 1 and shown[0][0] == 'first'
+    assert len(obj._notify_queue) == 1 and obj._notify_queue[0]['title'] == 'second'
+
+
 def test_consume_hot_pool_alerts_preserves_fresh_keys_when_disabled(qapp, monkeypatch):
     """测试 9：通知关闭期间不把鲜活告警置为已见，重新开启后能敏捷放行。"""
     import time

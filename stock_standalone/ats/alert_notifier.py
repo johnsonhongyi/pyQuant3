@@ -1310,13 +1310,29 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
         self._enqueue_notification_item(item)
 
+    def _schedule_queue_processing(self, delay_ms=0):
+        """退出当前输入回调后再处理队列，合并重复调度。"""
+        if not (HAS_PYQT and QApplication.instance()):
+            self._process_queue()
+            return
+        if getattr(self, '_queue_callback_scheduled', False):
+            return
+        self._queue_callback_scheduled = True
+
+        def resume():
+            self._queue_callback_scheduled = False
+            if not getattr(self, '_shutting_down', False):
+                self._process_queue()
+
+        QTimer.singleShot(delay_ms, resume)
+
     def _enqueue_notification_item(self, item: dict):
         """在 Qt 主线程中安全压入通知队列并启动串行轮播处理 (带队列内单股防重复保护)"""
         if getattr(self, '_shutting_down', False):
             return False
         if item.get('type') in ('market_volume', 'info'):
             self._notify_queue.append(item)
-            self._process_queue()
+            AlertNotifier._schedule_queue_processing(self)
             return
 
         code_to_add = str(item.get('code', '')).zfill(6)
@@ -1334,12 +1350,15 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             first_observer = next((i for i, queued in enumerate(self._notify_queue)
                                    if queued.get('alert_only')), len(self._notify_queue))
             self._notify_queue.insert(first_observer, item)
-        self._process_queue()
+        AlertNotifier._schedule_queue_processing(self)
         return True
 
     def _process_queue(self):
         """串行轮播队列处理：前一个信号弹窗+语音播报完毕后再弹出下一个"""
         if getattr(self, '_shutting_down', False):
+            return
+        if HAS_PYQT and QApplication.instance() and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            AlertNotifier._schedule_queue_processing(self, 100)
             return
 
         # 🛡️ 队列卡死自愈看门狗：若 _is_busy 持续超过 12.0 秒未被重置，强制复位以防卡死

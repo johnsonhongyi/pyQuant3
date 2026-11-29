@@ -1410,19 +1410,35 @@ class TideDay:
 
             eligible = (n >= 8) & (n >= self.sizes * 0.7)
 
-            # 1) 5m 脉冲超额 (heat 保持兼容，heat_smooth 做半日因果 EMA 供 3D 展示)
+            # 1) heat 保持策略口径；午休衔接仅用于展示平滑线。
             elig_5m = (n_5m >= 8) & (n_5m >= self.sizes * 0.7)
             heat_now = np.where(elig_5m, sums_5m / np.maximum(n_5m, 1), np.nan)
             self.heat[t] = heat_now
+            display_heat = heat_now
+            if SPLIT <= t < SPLIT + WINDOW + HOLD_AGE // 60 + 3:
+                # 使用午前交易分钟作基准，但必须有午后新报价；不把午前续价当午后动能。
+                bridge_ok = ((seen >= MINUTES[SPLIT] * 60) & (seen > prev)
+                             & np.isfinite(p) & np.isfinite(base) & (base > 0))
+                needs_bridge = bridge_ok & (prev < MINUTES[SPLIT] * 60)
+                if needs_bridge.any() and int(bridge_ok.sum()) >= min_market:
+                    bridge_change = np.zeros(n_stk, dtype=np.float64)
+                    bridge_change[bridge_ok] = (p[bridge_ok] / base[bridge_ok] - 1.0) * 100.0
+                    bridge_change[bridge_ok] -= bridge_change[bridge_ok].mean(dtype=np.float64)
+                    self._agg_buf2[:, 0] = bridge_ok
+                    self._agg_buf2[:, 1] = bridge_change
+                    bridge_sum = self.sector_sum_batch(self._agg_buf2)
+                    bridge_n = bridge_sum[:, 0]
+                    bridge_eligible = (bridge_n >= 8) & (bridge_n >= self.sizes * 0.7)
+                    display_heat = np.where(bridge_eligible, bridge_sum[:, 1] / np.maximum(bridge_n, 1), np.nan)
             if t > WINDOW:
                 prev_hs = self.heat_smooth[t - 1]
                 self.heat_smooth[t] = np.where(
-                    np.isfinite(heat_now) & np.isfinite(prev_hs),
-                    0.45 * heat_now + 0.55 * prev_hs,
-                    heat_now,
+                    np.isfinite(display_heat) & np.isfinite(prev_hs),
+                    0.45 * display_heat + 0.55 * prev_hs,
+                    display_heat,
                 )
             else:
-                self.heat_smooth[t] = heat_now
+                self.heat_smooth[t] = display_heat
 
             # 2) 当日累计超额 (cum_heat)、当日平均涨幅 (day_pct)、海平面连续潮汐 (tide_level) 与上涨家数比
             self.cum_heat[t] = np.where(eligible, sums_cum / np.maximum(n, 1), np.nan)

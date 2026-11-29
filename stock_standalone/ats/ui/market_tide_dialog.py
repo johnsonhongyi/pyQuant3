@@ -246,10 +246,9 @@ def _metric_matrix(data: dict, metric_mode: str, slot: Optional[int] = None) -> 
         return mat, max(1.0, float(data.get('flow_peak') or 1.0))
     # 默认 vwap_bias：以当日 VWAP 为 0.0% 水平尺
     mat = data.get('vwap_bias')
-    if has_data(mat):
-        return mat, max(1.5, float(data.get('vwap_peak') or 1.5))
-    m, pk = _fallback_base()
-    return m, max(0.8, pk)
+    if mat is None:
+        mat = np.full((len(data.get('minutes', MINUTES)), len(data.get('sectors', ()))), np.nan, dtype=np.float32)
+    return mat, max(1.5, float(data.get('vwap_peak') or 1.5))
 
 
 def _metric_value(frame, key, slot, index, fallback=float('nan')):
@@ -258,6 +257,33 @@ def _metric_value(frame, key, slot, index, fallback=float('nan')):
         return fallback
     value = matrix[slot, index]
     return value if np.isfinite(value) else fallback
+
+
+def _stock_ruler_prices(frame, slot, index):
+    """从同一时点的现价及百分比反推价格，不把推算值当作原始报价。"""
+    price = _metric_value(frame, 'prices', slot, index)
+    day = _metric_value(frame, 'day_pct_stock', slot, index)
+    bias = _metric_value(frame, 'vwap_bias_stock', slot, index)
+    previous = price / (1 + day / 100) if np.isfinite(price) and price > 0 and np.isfinite(day) and 1 + day / 100 > 0 else float('nan')
+    average = price / (1 + bias / 100) if np.isfinite(price) and price > 0 and np.isfinite(bias) and 1 + bias / 100 > 0 else float('nan')
+    return price, previous, average
+
+
+def _ruler_baseline_text(frame, slot, index, mode, value):
+    _, previous, average = _stock_ruler_prices(frame, slot, index)
+    if mode == 'vwap_bias' and np.isfinite(previous) and np.isfinite(average):
+        relation = '低' if value < 0 else ('高' if value > 0 else '等于')
+        return f'昨收≈{previous:.2f} · {relation}均{abs(value):.1f}%'
+    label = '昨收/均' if mode == 'vwap_bias' else '均/昨收'
+    return f'{label} {value:+.1f}%'
+
+
+def _momentum_value_text(frame, slot, index, momentum):
+    """动能与当日涨幅同屏；两者单位和含义不同。"""
+    change = _metric_value(frame, 'day_pct', slot, index)
+    m = f'{momentum:+.2f}' if np.isfinite(momentum) else '—'
+    d = f'{change:+.2f}%' if np.isfinite(change) else '—'
+    return f'5m {m} · 日 {d}'
 
 
 def _structure_text(frame, prefix, slot, index):
@@ -328,6 +354,18 @@ def _stock_tip(d, slot, index):
     parts = [f"{d['names'][index]} · {STOCK_TIERS[tier]} · {STOCK_PHASES[phase]}",
              f"结构 {_score_text(d, 'stock_structure', slot, index)} · 时序 {_score_text(d, 'stock_timing', slot, index)}",
              f"综合分 / 首见 {_structure_text(d, 'stock', slot, index)}"]
+    px = _metric_value(d, 'prices', slot, index)
+    day = _metric_value(d, 'day_pct_stock', slot, index)
+    bias = _metric_value(d, 'vwap_bias_stock', slot, index)
+    if np.isfinite(px) and px > 0 and np.isfinite(bias) and 1 + bias / 100 > 0:
+        model_vwap = px / (1 + bias / 100)
+        parts.append(f'现价 {px:.2f} · 模型均价约 {model_vwap:.2f} · 距均 {bias:+.2f}%')
+        parts.append('模型均价可能含采样估算或降级均价，不等同交易软件逐笔均价')
+        if np.isfinite(day) and 1 + day / 100 > 0:
+            previous = px / (1 + day / 100)
+            parts.append(f'昨收约 {previous:.2f} · 昨收相对模型均价 {(previous / model_vwap - 1) * 100:+.2f}% · 当日 {day:+.2f}%')
+    else:
+        parts.append('水尺或现价缺失，无法判断相对均价位置')
     anom = _metric_value(d, 'stock_anomaly', slot, index)
     a_flags = int(_metric_value(d, 'stock_anomaly_flags', slot, index, 0))
     svr = _metric_value(d, 'stock_vol_ratio', slot, index)
@@ -511,6 +549,8 @@ def _catch_item(d, slot, sid, lead, *, pin=None):
     tau = first if first >= 0 else slot
     note = f"{_score_text(d, 'sector_structure', slot, sid)}/{_score_text(d, 'sector_timing', slot, sid)} · {peers}股"
     code, name, pct, price, state = lead
+    shadow = max((event for event in signals_at(d, slot, code) if event[2] == 'SHADOW'),
+                 key=lambda event: event[0], default=None) if code else None
     if pin:
         tau = int(pin.get('pin_slot', slot))
         old_px = float(pin.get('pin_lead_px', float('nan')))
@@ -525,6 +565,7 @@ def _catch_item(d, slot, sid, lead, *, pin=None):
         sid=sid, sector=d['sectors'][sid], kind='PIN' if pin else 'STRUCT',
         badge=badge, color=color, tau=tau, note=note, day_pct=dp, vwap_bias=vb, vol_ratio=vr,
         lead_code=code, lead_name=name, lead_pct=pct, lead_px=price, op_state=state,
+        shadow_label=_tide_signal_label(shadow) if shadow else '',
         struct_score=score, pinned=bool(pin), pin_slot=tau,
         curve=curve[ticks, sid] if curve is not None else np.full(len(ticks), np.nan),
         vr_curve=vr_mat[ticks, sid] if vr_mat is not None else None, ticks=ticks,
@@ -779,7 +820,9 @@ class TideCatchStrip(QWidget):
                 code = item['lead_code']
                 scope = '手动追踪' if item.get('pinned') else '板块内领跑候选'
                 detail = item['note'] if item.get('pinned') else f"板块结构/时序 {item['note']}"
-                tooltip = f"{item['sector']} · {scope}\n{detail}"
+                state = item.get('op_state', '')
+                status = state if state in ('系统保护', '融合否决') else (item.get('shadow_label') or '近5分钟无影子信号')
+                tooltip = f"{item['sector']} · {scope}\n{detail}\n{item['lead_name']} ({code}) · {status}"
                 if code in self._frame['codes']:
                     tooltip += '\n' + _stock_tip(self._frame, self._slot, self._frame['codes'].index(code))
             self.setToolTip(tooltip)
@@ -870,7 +913,7 @@ class TideCatchStrip(QWidget):
         p.setFont(f_hdr)
         p.setPen(QColor('#7dd3fc'))
         clock = minute_label(self._slot) if self._frame is not None else '—'
-        p.drawText(8, 17, f'潮汐捕手 · {clock} · 板块内领跑')
+        p.drawText(8, 17, f'潮汐捕手 · {clock} · 板块内领跑候选 · 小图:当日潮汐')
 
         f_btn = p.font()
         f_btn.setPointSize(7)
@@ -977,25 +1020,15 @@ class TideCatchStrip(QWidget):
             if it['lead_code']:
                 op = it.get('op_state', '—')
                 danger = op in ('结构转弱', '系统保护', '融合否决')
-                short = {'起势观察': '起势', '强势延续': '延续', '回踩观察': '回踩',
-                         '结构转弱': '转弱', '近涨幅边界': '近板', '系统保护': '保护', '融合否决': '否决'}
                 a_flags = int(it.get('lead_anomaly_flags', 0) or 0)
-                if it.get('lead_open_low') or (a_flags & 1):
-                    anom_tag = '光脚'
-                elif a_flags & 4:
-                    anom_tag = '缩转放'
-                elif a_flags & 2:
-                    anom_tag = '放量'
-                elif a_flags & 32:
-                    anom_tag = '领航'
-                else:
-                    anom_tag = short.get(op, op)
                 prefix = '⚡' if (it.get('lead_open_low') or a_flags & (1 | 2 | 4)) else ''
-                lead_txt = f"{prefix}{it['lead_name']} {anom_tag}"
+                shadow_label = it.get('shadow_label')
+                display_state = op if danger else (shadow_label or '候选')
+                lead_txt = f"{prefix}{it['lead_name']} {display_state}"
                 ltw = min(145.0, float(fm.horizontalAdvance(lead_txt)) + 10.0)
                 lead_rect = QRectF(lead_right - ltw, rect.top() + 3.0, ltw, rect.height() - 6.0)
                 is_lhov = i == self._hover_lead
-                l_bd = '#ef4444' if danger else '#38bdf8'
+                l_bd = '#ef4444' if danger else ('#fbbf24' if shadow_label else '#38bdf8')
                 p.setPen(QPen(QColor('#fbbf24' if is_lhov else l_bd), 0.9))
                 p.setBrush(QColor('#1e3d52' if is_lhov else '#112536'))
                 p.drawRoundedRect(lead_rect, 3, 3)
@@ -1224,6 +1257,62 @@ class TidePlot(QWidget):
     def set_selected_stock(self, stock_idx: int):
         self.set_selected_stocks(() if int(stock_idx) < 0 else (int(stock_idx),))
 
+    def _stock_day_summary(self):
+        if self.data is None:
+            return []
+        codes = self.data.get('codes') or ()
+        names = self.data.get('names') or ()
+        matrix = self.data.get('day_pct_stock')
+        result = []
+        for index in self.selected_stocks:
+            if not 0 <= index < len(codes):
+                continue
+            value = (float(matrix[self.slot, index]) if matrix is not None
+                     and self.slot < matrix.shape[0] and index < matrix.shape[1] else float('nan'))
+            name = str(names[index]) if index < len(names) and names[index] else str(codes[index])
+            result.append((name, value))
+        return result
+
+    def _paint_stock_day_summary(self, p, rect):
+        entries = self._stock_day_summary()
+        if not entries or rect.width() <= 0:
+            return
+        p.save()
+        fm = p.fontMetrics()
+        codes = self.data.get('codes') or ()
+        indices = [i for i in self.selected_stocks if 0 <= i < len(codes)]
+        labels = []
+        for (name, value), index in zip(entries, indices):
+            day = f'{value:+.2f}%' if np.isfinite(value) else '—'
+            bias = _metric_value(self.data, 'vwap_bias_stock', self.slot, index)
+            bias_text = f'{bias:+.2f}%' if np.isfinite(bias) else '—'
+            structure = _score_text(self.data, 'stock_structure', self.slot, index)
+            timing = _score_text(self.data, 'stock_timing', self.slot, index)
+            labels.append(f'{name} 日{day} 距均{bias_text} 结构/时序{structure}/{timing}')
+        text = '  ·  '.join(labels)
+        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(1, int(rect.width()) - 12))
+        width = min(rect.width(), float(fm.horizontalAdvance(text) + 12))
+        detail = ''
+        if len(indices) == 1:
+            price, previous, average = _stock_ruler_prices(self.data, self.slot, indices[0])
+            def fmt(value):
+                return f'{value:.2f}' if np.isfinite(value) else '—'
+            detail = f'现价 {fmt(price)} · 模型均价约 {fmt(average)} · 昨收约 {fmt(previous)}'
+            detail = fm.elidedText(detail, Qt.TextElideMode.ElideRight, max(1, int(rect.width()) - 12))
+            width = min(rect.width(), max(width, float(fm.horizontalAdvance(detail) + 12)))
+        row_h = fm.height() + 3.0
+        panel = QRectF(rect.left(), rect.top(), width, min(rect.height(), row_h * (2 if detail else 1) + 3.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(7, 16, 24, 225))
+        p.drawRoundedRect(panel, 3, 3)
+        p.setPen(QColor('#c7e7f7'))
+        p.drawText(QRectF(panel.left() + 6, panel.top(), panel.width() - 12, row_h),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        if detail and panel.height() >= row_h * 2:
+            p.drawText(QRectF(panel.left() + 6, panel.top() + row_h, panel.width() - 12, row_h),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, detail)
+        p.restore()
+
     def set_selected_stocks(self, stock_indices):
         values = []
         for raw in (() if stock_indices is None else stock_indices):
@@ -1413,6 +1502,15 @@ class TidePlot(QWidget):
         return self._slice_cache
 
     @staticmethod
+    def _lunch_gap_pair(ticks: np.ndarray, valid: np.ndarray):
+        morning = np.flatnonzero(valid & (ticks < SPLIT))
+        afternoon = np.flatnonzero(valid & (ticks >= SPLIT))
+        if not len(morning) or not len(afternoon):
+            return None
+        left, right = int(morning[-1]), int(afternoon[0])
+        return (left, right) if right - left > 1 else None
+
+    @staticmethod
     def _connect_edges(
         ticks: np.ndarray,
         vals: np.ndarray,
@@ -1483,7 +1581,25 @@ class TidePlot(QWidget):
         t_norms = ticks.astype(np.float32) / float(max(1, len(MINUTES) - 1))
         l_norms = np.linspace(0.0, 1.0, max(1, n_lanes), dtype=np.float32)
 
-        xx, yy, dd = project(t_norms[None, :], l_norms[:, None], z_safe)
+        # 仅补渲染网格：真实值、有效掩码、提示和策略输入保持不变。
+        draw_z = z_safe.copy()
+        draw_valid = valid.copy()
+        bridge_mask = np.zeros_like(valid)
+        if self.metric_mode in ('heat', 'heat_smooth'):
+            for row in range(n_lanes):
+                pair = self._lunch_gap_pair(ticks, valid[row])
+                if pair is None:
+                    continue
+                left, right = pair
+                if ticks[left] < SPLIT - 5 or ticks[right] > SPLIT + 10:
+                    continue
+                middle = np.arange(left + 1, right)
+                weight = (ticks[middle] - ticks[left]) / float(ticks[right] - ticks[left])
+                draw_z[row, middle] = draw_z[row, left] + weight * (draw_z[row, right] - draw_z[row, left])
+                draw_valid[row, middle] = True
+                bridge_mask[row, middle] = True
+
+        xx, yy, dd = project(t_norms[None, :], l_norms[:, None], draw_z)
         xx = np.broadcast_to(xx, z.shape)
         yy = np.broadcast_to(yy, z.shape)
         dd = np.broadcast_to(dd, z.shape)
@@ -1501,8 +1617,9 @@ class TidePlot(QWidget):
         if self.render_style == 'surface' and n_lanes > 1 and n_ticks > 1:
             # 向量化构建全部面片深度索引并由远到近排序 (Painter's Algorithm)
             q_depth = 0.25 * (dd[:-1, :-1] + dd[1:, :-1] + dd[1:, 1:] + dd[:-1, 1:])
-            q_val = 0.25 * (z_safe[:-1, :-1] + z_safe[1:, :-1] + z_safe[1:, 1:] + z_safe[:-1, 1:])
-            q_ok = valid[:-1, :-1] & valid[1:, :-1] & valid[1:, 1:] & valid[:-1, 1:]
+            q_val = 0.25 * (draw_z[:-1, :-1] + draw_z[1:, :-1] + draw_z[1:, 1:] + draw_z[:-1, 1:])
+            q_ok = draw_valid[:-1, :-1] & draw_valid[1:, :-1] & draw_valid[1:, 1:] & draw_valid[:-1, 1:]
+            q_bridge = bridge_mask[:-1, :-1] | bridge_mask[1:, :-1] | bridge_mask[1:, 1:] | bridge_mask[:-1, 1:]
             lunch_jumps = self._lunch_jump_edges(ticks, z, valid, gap_thr=max(2.2, peak * 0.65))
             for c in np.flatnonzero((ticks[:-1] < SPLIT) & (ticks[1:] >= SPLIT)).tolist():
                 q_ok[:, c] &= ~(lunch_jumps[:-1, c] | lunch_jumps[1:, c])
@@ -1513,7 +1630,7 @@ class TidePlot(QWidget):
                 cols = cols[order]
                 nv = np.clip((q_val[rows, cols] + peak) / (2.0 * peak), 0.0, 1.0)
                 q_cidx = np.clip(np.rint(nv * 255.0), 0, 255).astype(np.int32)
-                quad_meta = (rows, cols, q_cidx, bx, by)
+                quad_meta = (rows, cols, q_cidx, bx, by, q_bridge[rows, cols])
 
         # 通道从远到近排序（供霓虹波浪模式使用）
         lane_order = np.argsort(dd.mean(axis=1), kind='stable') if n_lanes else np.array([], dtype=int)
@@ -1576,7 +1693,7 @@ class TidePlot(QWidget):
         # 2. 渲染主地形
         n_lanes, n_ticks = xx.shape
         if self.render_style == 'surface' and quad_meta is not None:
-            rows, cols, q_cidx, bx, by = quad_meta
+            rows, cols, q_cidx, bx, by, q_bridge = quad_meta
             x00 = xx[rows, cols].tolist()
             y00 = yy[rows, cols].tolist()
             x10 = xx[rows + 1, cols].tolist()
@@ -1601,7 +1718,7 @@ class TidePlot(QWidget):
                 by01 = by[rows, cols + 1].tolist()
                 base_brushes = _BASE_BRUSHES
                 for i in range(len(cidxs)):
-                    bp.setBrush(base_brushes[cidxs[i]])
+                    bp.setBrush(QColor(100, 125, 140, 100) if q_bridge[i] else base_brushes[cidxs[i]])
                     bp.drawPolygon(
                         QPolygonF(
                             (
@@ -1616,7 +1733,7 @@ class TidePlot(QWidget):
             # 2.2 3D 热力地形无边填充 + 批量绘制经纬网格（1 次 drawPath 替代上千次描边）
             surf_brushes = _SURFACE_BRUSHES
             for i in range(len(cidxs)):
-                bp.setBrush(surf_brushes[cidxs[i]])
+                bp.setBrush(QColor(115, 145, 160, 155) if q_bridge[i] else surf_brushes[cidxs[i]])
                 bp.drawPolygon(
                     QPolygonF(
                         (
@@ -1866,6 +1983,8 @@ class TidePlot(QWidget):
             p.drawText(arrow_rect, Qt.AlignmentFlag.AlignCenter, arrow)
             value = item['value']
             title_required = float(metrics.horizontalAdvance(item['title']) + 12)
+            if item.get('sid') is not None and self.metric_mode in ('heat', 'heat_smooth'):
+                title_required = min(title_required, 55.0)
             value_w = min(max(20.0, arrow_rect.left() - rect.left() - title_required),
                           float(metrics.horizontalAdvance(value) + 7))
             value_rect = QRectF(arrow_rect.left() - value_w, rect.top(), value_w, rect.height())
@@ -1884,9 +2003,6 @@ class TidePlot(QWidget):
         if self.metric_mode == 'vwap_bias':
             stock_mat = self.data.get('vwap_bias_stock')
             series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
-            if series is None or not np.isfinite(series).any():
-                stock_mat = self.data.get('day_pct_stock')
-                series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
         elif self.metric_mode == 'tide_level':
             stock_mat = self.data.get('day_pct_stock')
             series = stock_mat[ticks, stock_idx] if stock_mat is not None else None
@@ -1927,10 +2043,10 @@ class TidePlot(QWidget):
         if self.metric_mode == 'vwap_bias':
             ok = np.isfinite(vb) & np.isfinite(dp) & (1.0 + dp / 100.0 > 0.05)
             base = np.where(ok, ((1.0 + vb / 100.0) / np.maximum(1.0 + dp / 100.0, 0.05) - 1.0) * 100.0, np.nan)
-            return (base if np.isfinite(base).any() else None), '昨收基线'
+            return (base if np.isfinite(base).any() else None), '昨收相对模型均价'
         ok = np.isfinite(vb) & np.isfinite(dp) & (1.0 + vb / 100.0 > 0.05)
         base = np.where(ok, ((1.0 + dp / 100.0) / np.maximum(1.0 + vb / 100.0, 0.05) - 1.0) * 100.0, np.nan)
-        return (base if np.isfinite(base).any() else None), 'VWAP基线'
+        return (base if np.isfinite(base).any() else None), '模型均价相对昨收'
 
     def _paint_flat(self, p):
         """与 3D 共享截面的板块时序图，红涨绿跌。"""
@@ -1945,7 +2061,7 @@ class TidePlot(QWidget):
         stock_mat = d.get('day_pct_stock')
         stocks = [stock for stock in self.selected_stocks if stock_mat is not None
                   and 0 <= stock < stock_mat.shape[1] and np.isfinite(stock_mat[:t + 1, stock]).any()]
-        stock_h = min(70.0, max(0.0, self.height() - base_top - 180.0)) if stocks else 0.0
+        stock_h = min(70.0, max(0.0, self.height() - base_top - 180.0)) if self._stock_day_summary() else 0.0
         top = base_top + stock_h
         mat, _ = _metric_matrix(d, self.metric_mode, t)
         metric_names = {'vwap_bias': 'VWAP水尺偏离 (%)', 'tide_level': '当日潮汐 (%)', 'day_pct': '成分均涨 (%)',
@@ -1954,10 +2070,13 @@ class TidePlot(QWidget):
                         'flow': '量价方向强度（代理）'}
         actual_mode = next((key for key in metric_names if mat is not None and mat is d.get(key)), '')
         metric_name = metric_names.get(actual_mode, '板块指标缺失')
+        if self.metric_mode == 'vwap_bias' and not np.isfinite(mat[t]).any():
+            metric_name += ' · 当前水尺缺失'
         if actual_mode and actual_mode != self.metric_mode:
             metric_name += ' · 回退指标'
         note = ' · 午前参考' if self.reference_sector_ids else ''
-        header = f'{metric_name} · 红涨绿跌 · 非主力净流入 · 滚轮缩放{note}'
+        explanation = ' · 午休缺样虚线 · 5m非涨幅' if self.metric_mode in ('heat', 'heat_smooth') else ''
+        header = f'{metric_name} · 红涨绿跌 · 非主力净流入 · 滚轮缩放{explanation}{note}'
         p.setPen(QColor('#9cc0d6'))
         p.drawText(QRectF(12, max(8.0, base_top - 28), self.width() - 24, 22),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -1966,16 +2085,15 @@ class TidePlot(QWidget):
         endpoints = {}
         ticks = np.arange(t + 1)
         if stock_h >= 24.0:
-            finite = stock_mat[:t + 1, stocks]
+            finite = stock_mat[:t + 1, stocks] if stocks else np.array([])
             finite = finite[np.isfinite(finite)]
-            low, high = min(0.0, float(finite.min())), max(0.0, float(finite.max()))
+            low = min(0.0, float(finite.min())) if len(finite) else -1.0
+            high = max(0.0, float(finite.max())) if len(finite) else 1.0
             span = max(1.0, high - low)
             chart = QRectF(12, base_top, max(1, self.width() - 24), stock_h - 4)
             p.setPen(QPen(QColor('#28475d'), 1))
             p.setBrush(QColor('#0b1925'))
             p.drawRoundedRect(chart, 4, 4)
-            p.setPen(QColor('#9cc0d6'))
-            p.drawText(chart.adjusted(5, 2, -5, -2), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, '个股当日%')
             for stock in stocks:
                 values = stock_mat[:t + 1, stock]
                 valid = np.isfinite(values)
@@ -1996,6 +2114,7 @@ class TidePlot(QWidget):
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.setPen(QPen(QColor(STOCK_OVERLAY_COLORS[stock % len(STOCK_OVERLAY_COLORS)]), 1.8))
                 p.drawPath(path)
+            self._paint_stock_day_summary(p, chart.adjusted(5, 2, -5, -2))
 
         font = p.font()
         if font.pointSizeF() > 0:
@@ -2089,6 +2208,11 @@ class TidePlot(QWidget):
             p.save()
             p.setClipRect(QRectF(left, top, graph_w, chart_height))
             p.drawPath(path)
+            gap = self._lunch_gap_pair(ticks, valid) if self.metric_mode in ('heat', 'heat_smooth') else None
+            if gap:
+                a, b = gap
+                p.setPen(QPen(color, 1.0, Qt.PenStyle.DashLine))
+                p.drawLine(project(int(ticks[a]), values[a]), project(int(ticks[b]), values[b]))
             p.restore()
             rect = QRectF(label_x, top + row * row_h, label_w, row_h - 2)
             self._flat_tiles.append((rect, sid))
@@ -2106,6 +2230,8 @@ class TidePlot(QWidget):
             value = float(values[min(t, SPLIT - 1)]) if ref and len(values) >= SPLIT else float(values[t])
             unit = '' if actual_mode == 'flow' else ('pp' if actual_mode in ('heat', 'heat_smooth', 'cum_heat') else '%')
             number = f'{value:+.2f}{unit}' if np.isfinite(value) else '—'
+            if self.metric_mode in ('heat', 'heat_smooth'):
+                number = _momentum_value_text(d, min(t, SPLIT - 1) if ref else t, sid, value)
             title = _sector_label(d['sectors'][sid]) + (' · 午前' if ref else '')
             number_w = fm.horizontalAdvance(number) + 8
             title_w = max(0, int(rect.width() - number_w - 12))
@@ -2130,7 +2256,7 @@ class TidePlot(QWidget):
             vb = _metric_value(d, 'vwap_bias_stock', t, stock)
             price_text = f'{price:.2f}' if np.isfinite(price) else '—'
             pct_text = f'{pct:+.1f}%' if np.isfinite(pct) else '—'
-            vb_text = f' 尺{vb:+.1f}%' if np.isfinite(vb) else ''
+            vb_text = f' 距均{vb:+.1f}%' if np.isfinite(vb) else ' 距均—'
             point = endpoints.get(stock, QPointF(self.width() * 0.5, base_top))
             items.append(dict(key=('stock', str(codes[stock])), x=point.x(), y=point.y(),
                               title=f'⚡{names_arr[stock]}', value=f'{price_text} {pct_text}{vb_text}',
@@ -2228,6 +2354,11 @@ class TidePlot(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(color), 2.3))
             p.drawPath(sector_path)
+            gap = self._lunch_gap_pair(ticks, path_valid) if self.metric_mode in ('heat', 'heat_smooth') else None
+            if gap:
+                a, b = gap
+                p.setPen(QPen(QColor(color), 1.3, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(float(hx[a]), float(hy[a])), QPointF(float(hx[b]), float(hy[b])))
             finite_path = np.flatnonzero(path_valid)
             if len(finite_path) >= 2:
                 high_i = int(finite_path[int(np.argmax(sel_safe[finite_path]))])
@@ -2243,10 +2374,18 @@ class TidePlot(QWidget):
             p.drawEllipse(QPointF(float(hx[end_i]), float(hy[end_i])), 4.0, 4.0)
             current_val = float(sel_z[end_i])
             time_note = ' 午前' if is_reference else ('' if end_i == len(ticks) - 1 else f' {minute_label(int(ticks[end_i]))}')
+            if self.metric_mode in ('heat', 'heat_smooth') and not is_reference:
+                current_momentum = _metric_value(self.data, 'heat_smooth' if self.metric_mode == 'heat_smooth' else 'heat', self.slot, sid)
+                value_text = _momentum_value_text(self.data, self.slot, sid, current_momentum)
+                time_note = '' if np.isfinite(current_momentum) else ' 动能缺样'
+                value_text += time_note
+            else:
+                value_text = (f'{current_val:+.2f}{time_note}' if self.metric_mode not in ('heat', 'heat_smooth') else
+                              _momentum_value_text(self.data, int(ticks[end_i]), sid, current_val) + time_note)
             fixed_callouts.append(dict(key=('sector', self.data['sectors'][sid]), sid=sid,
                                        x=float(hx[end_i]), y=float(hy[end_i]) - 4.0,
                                        title=f'🔥 {_sector_label(self.data["sectors"][sid])}',
-                                       value=f'{current_val:+.2f}{time_note}', color=color,
+                                       value=value_text, color=color,
                                        direction=self._callout_direction(mat, sid) if not time_note else 0))
             if sx is None:
                 sel_ln = lane_norm
@@ -2300,7 +2439,13 @@ class TidePlot(QWidget):
                         b_end = int(fin_b[-1])
                         b_raw = float(base_series[b_end])
                         p.setPen(QColor('#cbd5e1'))
-                        p.drawText(QPointF(float(bx_arr[b_end]) + 6.0, float(by_arr[b_end]) + 4.0), f'{base_name}({b_raw:+.1f}%)')
+                        clipped = ' · 超界' if b_raw < clip_lo or b_raw > clip_hi else ''
+                        at_slot = int(ticks[b_end])
+                        stale = f' · {minute_label(at_slot)}' if at_slot != self.slot else ''
+                        label = _ruler_baseline_text(self.data, at_slot, st_k, self.metric_mode, b_raw)
+                        text = f'{label}{stale}{clipped}'
+                        x = min(float(bx_arr[b_end]) + 6.0, max(0.0, self.width() - p.fontMetrics().horizontalAdvance(text) - 6.0))
+                        p.drawText(QPointF(x, float(by_arr[b_end]) + 4.0), text)
                 stk_path = QPainterPath()
                 in_k = False
                 for c in range(len(ticks)):
@@ -2343,13 +2488,17 @@ class TidePlot(QWidget):
                     nm_s = str(names_arr[st_k]) if st_k < len(names_arr) else str(codes_arr[st_k])
                     dp_txt = f"{dp_v:+.1f}%" if np.isfinite(dp_v) else "—"
                     price_txt = f'{price_v:.2f}' if np.isfinite(price_v) else '—'
-                    vb_txt = f' 尺{vb_v:+.1f}%' if np.isfinite(vb_v) else ''
+                    vb_txt = f' 距均{vb_v:+.1f}%' if np.isfinite(vb_v) else ' 距均—'
                     fixed_callouts.append(dict(key=('stock', str(codes_arr[st_k])), x=float(kx[k_end]),
                                                y=float(ky[k_end]) - 4.0, title=f'⚡{nm_s}',
                                                value=f'{price_txt} {dp_txt}{vb_txt}', color=overlay_color,
                                                direction=self._callout_direction(price_sm, st_k)))
 
         self._paint_fixed_callouts(p, fixed_callouts)
+        occupied_bottom = max((QRectF(child.geometry()).bottom() for child in self.children()
+                               if isinstance(child, QWidget) and child.isVisible()), default=10.0)
+        self._paint_stock_day_summary(p, QRectF(12, min(occupied_bottom + 8, max(8, h - 54)),
+                                               max(1, w * 0.48 - 12), 46))
 
         # 2. 绘制关键山峰(Top2) / 增速峰 / 低洼谷地 悬浮标牌
         if len(lane_sids) and len(ticks):
@@ -2437,10 +2586,10 @@ class TidePlot(QWidget):
         # 5. 左下角半透明 HUD 状态卡（彻底避让左上角悬浮捕手卡片）
         self._last_draw_ms = (time.perf_counter() - t_start) * 1000.0
         metric_cn = {
-            'vwap_bias': 'VWAP水平尺 (%)',
+            'vwap_bias': '模型均价水尺 (%)',
             'tide_level': '当日潮汐 (海平面%)',
             'lift': '低洼弹升 (谷底拉升%)',
-            'heat_smooth': '5m 爆发动能 (平滑)',
+            'heat_smooth': '5m动能 · 灰色/虚线为缺样连接 · 非涨幅',
             'cum_heat': '当日累计超额 (pp)',
             'heat': '5m 爆发动能 (pp)',
             'flow': '量价资金流向',
@@ -2449,6 +2598,8 @@ class TidePlot(QWidget):
         mkt_up = float(up_r[self.slot]) if up_r is not None and np.isfinite(up_r[self.slot]) else float('nan')
         up_txt = f' · 全市场涨家 {mkt_up:.0f}%' if np.isfinite(mkt_up) else ''
         hud_line = f'{metric_cn} · {n_vis} 板块{up_txt}'
+        if self.metric_mode == 'vwap_bias' and n_vis == 0:
+            hud_line += ' · 当前水尺缺失'
 
         fm = p.fontMetrics()
         hud_w = min(max(120, w - 78), fm.horizontalAdvance(hud_line) + 24)
@@ -2502,8 +2653,13 @@ class TidePlot(QWidget):
                 if hover != self._flat_nav_hover:
                     self._flat_nav_hover = hover
                     self.update()
+                codes = (self.data.get('codes') or ()) if self.data else ()
+                key = next((key for key, rect in self._fixed_callout_rects.items()
+                            if key[0] == 'stock' and rect.contains(event.position())), None)
                 hit = next((sid for rect, sid in self._flat_tiles if rect.contains(event.position())), None)
-                if hit is None:
+                if key and key[1] in codes:
+                    self.setToolTip(_stock_tip(self.data, self.slot, codes.index(key[1])))
+                elif hit is None:
                     self.setToolTip('')
                 else:
                     change = _metric_value(self.data, 'day_pct', self.slot, hit)
@@ -2512,6 +2668,13 @@ class TidePlot(QWidget):
                     flow_text = f'{flow:+.2f}' if np.isfinite(flow) else '缺失'
                     self.setToolTip(f"{self.data['sectors'][hit]} · 当日 {change_text}\n量价代理 {flow_text}，不是主力净流入")
                 return
+            codes = self.data.get('codes') or () if self.data else ()
+            key = next((key for key, rect in self._fixed_callout_rects.items()
+                        if key[0] == 'stock' and rect.contains(event.position())), None)
+            if key and key[1] in codes:
+                self.setToolTip(_stock_tip(self.data, self.slot, codes.index(key[1])))
+            else:
+                self.setToolTip('')
             if self._mesh_cache is not None and not self._interacting:
                 sid, d2 = self._hit_lane(float(event.position().x()), float(event.position().y()))
                 new_hover = (float(event.position().x()), float(event.position().y()), sid) if (sid >= 0 and d2 <= 256.0) else None
@@ -2928,7 +3091,7 @@ class TideStockModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ForegroundRole:
             if col in (0, 1) and k in self.candidate_ids:
                 return QColor('#fbbf24')
-            m = d.get('day_pct_stock') if col in (2, 3) else ((d.get('vwap_bias_stock') if d.get('vwap_bias_stock') is not None else d.get('strength')) if col == 4 else None)
+            m = d.get('day_pct_stock') if col in (2, 3) else (d.get('vwap_bias_stock') if col == 4 else None)
             if m is not None:
                 v = float(m[t, k])
                 if np.isfinite(v):
@@ -3080,6 +3243,8 @@ class MarketTideDialog(QDialog):
         self.metric_box.addItem('当日潮汐%', 'tide_level')
         self.metric_box.addItem('低洼弹升%', 'lift')
         self.metric_box.addItem('5m 动能', 'heat_smooth')
+        self.metric_box.setToolTip('水尺=(现价/模型均价-1)×100%；模型均价可能含采样估算或降级均价。'
+                                   '5m 动能按交易分钟计算，午后须有新报价；回落不等于板块下跌。')
         self.metric_box.addItem('量价方向（代理）', 'flow')
 
         self.style_box = QComboBox()
