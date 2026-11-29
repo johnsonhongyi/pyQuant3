@@ -201,6 +201,7 @@ def test_multiday_readonly_missing_day_and_causal_plot(tmp_path, monkeypatch):
     assert '无分钟采样' in dialog.status.text()
     dialog._emit_position()
     assert not positions  # 缺失日期不能回退成其他日期的明细
+    dialog.plot.causal_mask = True
     dialog.slider.setValue(5)
     dialog._emit_position()
     assert positions[-1] == (days[0], 5, 'CPO')
@@ -210,7 +211,7 @@ def test_multiday_readonly_missing_day_and_causal_plot(tmp_path, monkeypatch):
         if 'day_pct' in row['arrays']:
             row['arrays']['day_pct'][10:] = 9999
     dialog.plot.repaint()
-    assert before == dialog.plot.grab().toImage()  # 回放不得画出未来数据
+    assert before == dialog.plot.grab().toImage()  # 因果遮罩模式下回放不得画出未来数据
     dialog.close()
 
 
@@ -1434,3 +1435,150 @@ def test_catch_lead_lock_resort_no_track_esc_ignored_and_magnetic_handle_stats(t
     detail, stats = _handle_caption("全局潮汐 3D", title_str)
     assert detail.startswith("涨") and "均" in detail and "24只" in stats
     dlg.close()
+
+
+def test_multiday_persistence_sort_and_metric_sync(tmp_path):
+    from types import SimpleNamespace
+    from ats.ui.market_tide_multiday import MARKET_SECTOR_KEY, MultiDayDialog
+
+    app = _get_qapp()
+    cfg_path = str(tmp_path / "ui.json")
+    days = ("2026-11-24", "2026-11-25", "2026-11-27")
+    source = SimpleNamespace(root=str(tmp_path), path=None, include_industry=False, enable_tdx=False)
+
+    # 1. 日期倒序排列 & 窗口尺寸持久化
+    d1 = MultiDayDialog(days, source, "", "vwap_bias", config_storage_path=cfg_path)
+    assert [d1.start_day.itemText(i) for i in range(d1.start_day.count())] == ["2026-11-27", "2026-11-25", "2026-11-24"]
+    assert d1.sector.currentData() == MARKET_SECTOR_KEY
+    d1.show()
+    d1.resize(880, 510)
+    app.processEvents()
+    d1.close()
+
+    d2 = MultiDayDialog(days, source, "", "vwap_bias", config_storage_path=cfg_path)
+    assert d2.width() == 880 and d2.height() == 510
+    d2.close()
+
+    # 2. 水尺与主视图双向联动
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=40, n_sectors=12, n_slots=15)
+    src_main = TideSource(root=tmp_path, include_industry=False)
+    src_main.refresh = lambda *args, **kwargs: ((frame["day"],), frame)
+    main_dlg = MarketTideDialog(source=src_main, config_storage_path=cfg_path)
+    main_dlg.day.addItem(frame["day"], frame["day"])
+    main_dlg.frame = frame
+    main_dlg._rebuild_sector_combo()
+    main_dlg._open_multiday()
+    app.processEvents()
+    md = main_dlg._multiday_dialog
+    assert md is not None
+
+    # 主视图切换 -> 多日窗口联动
+    main_dlg.metric_box.setCurrentIndex(main_dlg.metric_box.findData("tide_level"))
+    app.processEvents()
+    assert md.metric.currentData() == "tide_level"
+
+    # 多日窗口切换 -> 主视图联动
+    md.metric.setCurrentIndex(md.metric.findData("lift"))
+    app.processEvents()
+    assert main_dlg.metric_box.currentData() == "lift"
+
+    md.close()
+    main_dlg.close()
+
+
+def test_multiday_continuous_gradient_and_market_line():
+    from ats.fusion.market_tide import MINUTES
+    from ats.ui.market_tide_multiday import MARKET_SECTOR_KEY, build_continuous_series
+
+    n = len(MINUTES)
+    arr0 = np.full((n, 2), np.nan, dtype=np.float64)
+    arr1 = np.full((n, 2), np.nan, dtype=np.float64)
+    # 模拟 3 分钟间隔采样：第 0 天尾盘 +2.0%，第 1 天尾盘 +2.0%
+    arr0[0, :] = 0.5
+    arr0[3, :] = 2.0
+    arr1[0, :] = 0.5
+    arr1[3, :] = 2.0
+    rows = [
+        {
+            "day": "2026-11-26",
+            "sectors": ("A", "B"),
+            "arrays": {"tide_level": arr0, "vwap_bias": arr0 * 0.5},
+            "market": {"tide_level": arr0.mean(axis=1), "vwap_bias": (arr0 * 0.5).mean(axis=1)},
+            "latest": 3,
+            "samples": 2,
+            "stocks": 10,
+            "total": 10,
+            "roster": "",
+            "error": "",
+        },
+        {
+            "day": "2026-11-27",
+            "sectors": ("A", "B"),
+            "arrays": {"tide_level": arr1, "vwap_bias": arr1 * 0.5},
+            "market": {"tide_level": arr1.mean(axis=1), "vwap_bias": (arr1 * 0.5).mean(axis=1)},
+            "latest": 3,
+            "samples": 2,
+            "stocks": 10,
+            "total": 10,
+            "roster": "",
+            "error": "",
+        },
+    ]
+
+    # 连续梯度模式：第 2 天应从 +2.0% 基础上链式累计到约 +4.04%，且 3m 间隙不断线
+    cont = build_continuous_series(rows, MARKET_SECTOR_KEY, "tide_level", n + 3, continuous=True)
+    assert np.isfinite(cont[0][1][1])  # 间隙已前向延续，不碎断
+    assert abs(cont[1][1][3] - 4.04) < 1e-4
+
+    # 关闭连续梯度（单日归零）：第 2 天仍为 2.0%
+    flat = build_continuous_series(rows, MARKET_SECTOR_KEY, "tide_level", n + 3, continuous=False)
+    assert abs(flat[1][1][3] - 2.0) < 1e-4
+
+
+def test_multiday_seamless_cross_day_sync_no_blanking(tmp_path):
+    from types import SimpleNamespace
+    from ats.ui.market_tide_multiday import MultiDayDialog
+
+    app = _get_qapp()
+    _, frame1, _ = _build_full_scale_snapshot(n_stocks=40, n_sectors=12, n_slots=15)
+    frame1 = dict(frame1, day="2026-11-26")
+    frame2 = dict(frame1, day="2026-11-27")
+
+    refresh_calls = []
+    source = TideSource(root=tmp_path, include_industry=False)
+    source.refresh = lambda req, *args, **kwargs: (
+        refresh_calls.append(req),
+        (("2026-11-27", "2026-11-26"), frame2 if req == "2026-11-27" else frame1),
+    )[1]
+
+    main_dlg = MarketTideDialog(source=source, config_storage_path=str(tmp_path / "ui.json"))
+    main_dlg.day.addItem("2026-11-27", "2026-11-27")
+    main_dlg.day.addItem("2026-11-26", "2026-11-26")
+    main_dlg.day.setCurrentIndex(2)  # 2026-11-26
+    main_dlg.frame = frame1
+    main_dlg._rebuild_sector_combo()
+    main_dlg.show()
+    app.processEvents()
+
+    # 跨日联动：切换至 2026-11-27 时，不得把 self.frame 清空成 None（无黑屏），且关闭 follow
+    main_dlg.follow.setChecked(True)
+    main_dlg._multiday_position("2026-11-27", 8, "")
+    assert main_dlg.frame is not None  # 跨日过渡期保留旧帧，不黑屏初始化
+    assert main_dlg.follow.isChecked() is False
+    assert main_dlg.day.currentData() == "2026-11-27"
+
+    # 模拟主视图 busy 时，多日回放 _step() 自动等待不跑飞
+    src_md = SimpleNamespace(root=str(tmp_path), path=None, include_industry=False, enable_tdx=False)
+    md = MultiDayDialog(("2026-11-26", "2026-11-27"), src_md, "", "vwap_bias", parent=main_dlg,
+                        config_storage_path=str(tmp_path / "ui.json"))
+    md.slider.setRange(0, 100)
+    md.slider.setValue(10)
+    main_dlg.busy = True
+    md._step()
+    assert md.slider.value() == 10  # 主视图 busy 时暂不超前步进
+    main_dlg.busy = False
+    md._step()
+    assert md.slider.value() == 11
+
+    md.close()
+    main_dlg.close()

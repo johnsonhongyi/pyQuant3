@@ -2058,6 +2058,7 @@ class TideSource:
         self._industry_day: Optional[str] = None
         self._signals = TideSignalSource()
         self._live_frames_by_day: Dict[str, List[Tuple[Any, float]]] = {}
+        self._day_models: Dict[str, TideDay] = {}
 
     def release_memory(self) -> None:
         """关闭窗口时释放大矩阵与缓存引用，下次打开自动重新加载。"""
@@ -2070,6 +2071,7 @@ class TideSource:
         self.last_frame = None
         self._signals = TideSignalSource()
         self._live_frames_by_day.clear()
+        self._day_models.clear()
 
     def _get_industry_map(self, day: Optional[str] = None) -> Dict[str, str]:
         if not self.include_industry:
@@ -2165,12 +2167,21 @@ class TideSource:
             from ats.fusion.tdx_sector_roster import schedule_refresh
             schedule_refresh(app_root)
         # 实盘/历史免重建保护：同日缓存更新时保留当前 TideDay 内存态与精准 raw_amt，仅增量补洞或补齐 :59 完整 bar
-        if self.model is not None and day == self.model.day and reload:
+        switched_cached = False
+        if self.model is not None and day == self.model.day:
             new = False
-            if self.cache:
+            if reload and self.cache:
+                self.model.import_cache(self.cache, gap_fill_only=True)
+        elif day in self._day_models:
+            self.model = self._day_models.pop(day)
+            self._day_models[day] = self.model
+            self.last_frame = None
+            new = False
+            switched_cached = True
+            if reload and self.cache:
                 self.model.import_cache(self.cache, gap_fill_only=True)
         else:
-            new = self.model is None or day != self.model.day
+            new = True
 
         if new:
             members, roster, prev_anchors = read_roster_and_anchors(app_root, day)
@@ -2195,6 +2206,12 @@ class TideSource:
             self.model.tdx_enabled = self.enable_tdx
             self.last_frame = None
         model = self.model
+        self._day_models[day] = model
+        while len(self._day_models) > 8:
+            oldest_day = next(iter(self._day_models))
+            if oldest_day == day:
+                break
+            self._day_models.pop(oldest_day, None)
         if new:
             model.import_cache(self.cache)
             for hist_frame, hist_now in self._live_frames_by_day.get(day, ()):
@@ -2212,7 +2229,7 @@ class TideSource:
         except OSError as exc:
             warnings.warn(f'潮汐信号分片暂不可读 {day}: {exc}', RuntimeWarning)
             signals = prior_signals if self._signals.day == day else {}
-        if new or changed or force_snapshot or signals is not prior_signals:
+        if new or switched_cached or changed or force_snapshot or signals is not prior_signals:
             snapshot = model.snapshot(reuse_buffers=self.reuse_snapshot_buffers)
             snapshot['signals'] = signals
             observed = model.stamps[:max(0, model.latest + 1)] >= 0

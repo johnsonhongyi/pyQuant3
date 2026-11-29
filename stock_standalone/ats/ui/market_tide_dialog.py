@@ -3166,6 +3166,7 @@ class _Read(QRunnable):
 
 
 class MarketTideDialog(QDialog):
+    day_ready = pyqtSignal(str)
     def __init__(
         self,
         parent=None,
@@ -3473,6 +3474,7 @@ class MarketTideDialog(QDialog):
         self.day.currentIndexChanged.connect(self._day_changed)
         self.multi_day_btn.clicked.connect(self._open_multiday)
         self.metric_box.currentIndexChanged.connect(self._draw)
+        self.metric_box.currentIndexChanged.connect(self._sync_metric_to_multiday)
         self.metric_box.currentIndexChanged.connect(lambda *_a: self._schedule_save_layout())
         self.style_box.currentIndexChanged.connect(self._draw)
         self.style_box.currentIndexChanged.connect(lambda *_a: self._schedule_save_layout())
@@ -4332,11 +4334,39 @@ class MarketTideDialog(QDialog):
             return
         idx = self.sector.currentData()
         selected = self.frame['sectors'][int(idx)] if self.frame is not None and idx is not None and 0 <= int(idx) < len(self.frame['sectors']) else ''
-        dialog = MultiDayDialog(days, self.source, selected, self.metric_box.currentData() or 'vwap_bias', self)
+        dialog = MultiDayDialog(days, self.source, selected, self.metric_box.currentData() or 'vwap_bias', self,
+                                config_storage_path=self._config_storage_path)
         dialog.position_selected.connect(self._multiday_position)
+        dialog.metric_changed.connect(self._on_multiday_metric_changed)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._multiday_dialog = dialog
         dialog.show()
+        QTimer.singleShot(0, dialog.load)
+
+    def _sync_metric_to_multiday(self, *_args):
+        existing = getattr(self, '_multiday_dialog', None)
+        if existing is None:
+            return
+        try:
+            from PyQt6.sip import isdeleted
+            if isdeleted(existing) or not existing.isVisible():
+                return
+            key = self.metric_box.currentData() or 'vwap_bias'
+            existing.set_metric(str(key))
+        except Exception:
+            pass
+
+    def _on_multiday_metric_changed(self, metric_key):
+        idx = self.metric_box.findData(metric_key)
+        if idx < 0 or idx == self.metric_box.currentIndex():
+            return
+        self.metric_box.blockSignals(True)
+        try:
+            self.metric_box.setCurrentIndex(idx)
+        finally:
+            self.metric_box.blockSignals(False)
+        self._draw()
+        self._schedule_save_layout()
 
     def _multiday_position(self, day, slot, sector):
         index = self.day.findData(day)
@@ -4345,9 +4375,16 @@ class MarketTideDialog(QDialog):
         self._multiday_pending = (day, int(slot), sector)
         if self.frame is not None and self.frame.get('day') == day:
             self._apply_multiday_position()
-        elif self.day.currentIndex() != index:
+            return
+        # 无黑屏跨日切换：保留当前帧直到新日 frame 到位，避免清空 3D 画布与雷达表
+        self.follow.setChecked(False)
+        if self.day.currentIndex() != index:
+            self.day.blockSignals(True)
             self.day.setCurrentIndex(index)
-        elif not self.busy:
+            self.day.blockSignals(False)
+            self.epoch += 1
+            self.status.setText(f'无缝切换至 {day}…')
+        if not self.busy:
             self.refresh(force=True)
 
     def _apply_multiday_position(self):
@@ -4495,12 +4532,14 @@ class MarketTideDialog(QDialog):
 
         self.busy = True
         self.active_request = self.epoch
+        req_day = self.day.currentData() or ''
+        need_snapshot = self.frame is None or (req_day and self.frame.get('day') != req_day)
         self._job = _Read(
             self.source,
-            self.day.currentData() or '',
+            req_day,
             safe_df,
             self.result,
-            force_snapshot=(self.frame is None),
+            force_snapshot=bool(need_snapshot),
         )
         QThreadPool.globalInstance().start(self._job)
 
@@ -4516,7 +4555,7 @@ class MarketTideDialog(QDialog):
             return
         requested, dates, frame, error = payload
         if self.active_request != self.epoch:
-            self.refresh()
+            self.refresh(force=True)
             return
         if error:
             self.status.setText('行情读取失败 · ' + error)
@@ -4552,6 +4591,8 @@ class MarketTideDialog(QDialog):
             self._status()
         elif frame is not None:
             self._update_market_window_title(frame, self.slider.value())
+        if frame is not None:
+            self.day_ready.emit(str(frame.get('day', '')))
 
     def _status(self):
         if self.frame is None:

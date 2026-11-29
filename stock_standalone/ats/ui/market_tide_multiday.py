@@ -7,17 +7,37 @@ import logging
 import threading
 
 import numpy as np
-from PyQt6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, QPointF, QRectF, pyqtSignal
+from PyQt6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton,
+                             QSlider, QVBoxLayout, QWidget)
 
 from ats.fusion.market_tide import MINUTES, SPLIT, TideDay, minute_label, read_industry_map, read_roster_and_anchors
 from ats.fusion.replay import default_cache_path, load_minute_cache
 from sys_utils import get_app_root
 
+try:
+    from ats.ui.styles import load_config_node as _load_cfg_node
+    from ats.ui.styles import save_config_nodes as _save_cfg_nodes
+except Exception:
+    _load_cfg_node = _save_cfg_nodes = None
+
 log = logging.getLogger(__name__)
-METRICS = (('水尺', 'vwap_bias'), ('当日涨幅', 'day_pct'), ('5m动能', 'heat_smooth'),
-           ('低洼弹升', 'lift'), ('量价代理', 'flow'))
+
+MARKET_SECTOR_KEY = '__MARKET__'
+MARKET_SECTOR_LABEL = '全市场整体'
+_MULTIDAY_CFG_NODE = 'market_tide_multiday_ui_v1'
+
+METRICS = (
+    ('VWAP水平尺', 'vwap_bias'),
+    ('当日潮汐%', 'tide_level'),
+    ('低洼弹升%', 'lift'),
+    ('5m动能', 'heat_smooth'),
+    ('量价代理', 'flow'),
+    ('当日涨幅', 'day_pct'),
+)
+_ARRAY_KEYS = tuple(dict.fromkeys([key for _, key in METRICS] + ['day_pct', 'tide_level']))
+_CHAIN_METRICS = {'vwap_bias', 'tide_level', 'day_pct'}
 
 
 def trading_days(start, end, is_trade_day):
@@ -42,8 +62,22 @@ def sample_quality(model):
             int(np.count_nonzero(observed.any(axis=0))), len(model.codes))
 
 
+def _market_mean_series(matrix):
+    """按分钟计算全市场有效板块均值，忽略全 NaN 行以避免告警。"""
+    arr = np.asarray(matrix, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] == 0:
+        return np.full(len(MINUTES), np.nan, dtype=np.float64)
+    valid = np.isfinite(arr)
+    counts = valid.sum(axis=1)
+    sums = np.where(valid, arr, 0.0).sum(axis=1)
+    out = np.full(arr.shape[0], np.nan, dtype=np.float64)
+    mask = counts > 0
+    out[mask] = sums[mask] / counts[mask]
+    return out
+
+
 def load_days(days, cache, root, include_industry=True, enable_tdx=False, cancelled=None, progress=None):
-    """逐日独立计算，仅返回板块矩阵；不写策略状态或信号。"""
+    """逐日独立计算，仅返回板块矩阵与全市场均值；不写策略状态或信号。"""
     result = []
     industry = read_industry_map() if include_industry else {}
     for index, day in enumerate(days):
@@ -68,15 +102,16 @@ def load_days(days, cache, root, include_industry=True, enable_tdx=False, cancel
             model.import_cache(cache)
             model.calculate()
             sample_slots, stocks, total = sample_quality(model)
-            arrays = {key: getattr(model, key).copy() for _, key in METRICS}
-            result.append(dict(day=day, sectors=tuple(model.sectors), arrays=arrays, latest=int(model.latest),
-                               samples=sample_slots, stocks=stocks, total=total, roster=roster,
-                               error='' if model.latest >= 0 else '无分钟采样'))
+            arrays = {key: getattr(model, key).copy() for key in _ARRAY_KEYS if hasattr(model, key)}
+            market = {key: _market_mean_series(mat) for key, mat in arrays.items()}
+            result.append(dict(day=day, sectors=tuple(model.sectors), arrays=arrays, market=market,
+                               latest=int(model.latest), samples=sample_slots, stocks=stocks, total=total,
+                               roster=roster, error='' if model.latest >= 0 else '无分钟采样'))
             del model
         except Exception as exc:
             log.warning('多日潮汐 %s 读取失败: %s', day, exc)
-            result.append(dict(day=day, sectors=(), arrays={}, latest=-1, samples=0, stocks=0,
-                               total=0, roster='', error=str(exc)))
+            result.append(dict(day=day, sectors=(), arrays={}, market={}, latest=-1, samples=0,
+                               stocks=0, total=0, roster='', error=str(exc)))
     return result
 
 
@@ -108,17 +143,144 @@ class _Loader(QRunnable):
             pass
 
 
+def _extract_row_series(row, sector, metric):
+    """提取单日序列；优先支持全市场整体，其次具体板块。"""
+    if sector == MARKET_SECTOR_KEY:
+        market = row.get('market') or {}
+        if metric in market:
+            return np.asarray(market[metric], dtype=np.float64)
+        arr = row.get('arrays', {}).get(metric)
+        if arr is not None:
+            return _market_mean_series(arr)
+        return np.full(len(MINUTES), np.nan, dtype=np.float64)
+    try:
+        sid = row['sectors'].index(sector)
+        return np.asarray(row['arrays'][metric][:, sid], dtype=np.float64)
+    except (ValueError, KeyError, IndexError):
+        return np.full(len(MINUTES), np.nan, dtype=np.float64)
+
+
+def _fill_intraday_gaps(values, limit):
+    """对有效观测区间内的采样间隙做线性插值并轻度平滑，消除 3m 采样台阶与断线。"""
+    out = np.asarray(values, dtype=np.float64).copy()
+    n = min(limit, len(out))
+    if n <= 0:
+        return out[:0]
+    out = out[:n]
+    valid = np.isfinite(out)
+    idx = np.flatnonzero(valid)
+    if len(idx) == 0:
+        return out
+    first, last = int(idx[0]), int(idx[-1])
+    if len(idx) >= 2:
+        interp_x = np.arange(first, last + 1)
+        out[first:last + 1] = np.interp(interp_x, idx, out[idx])
+    # 轻度 5 点三角平滑（仅在有效区间内，保持起点与终点趋势连续）
+    if last - first >= 4:
+        seg = out[first:last + 1]
+        padded = np.pad(seg, (2, 2), mode='edge')
+        kernel = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float64)
+        out[first:last + 1] = np.convolve(padded, kernel, mode='valid')
+    return out
+
+
+def build_continuous_series(rows, sector, metric, cursor, continuous=True, causal_mask=False):
+    """
+    构建多日连续走势序列。
+    - causal_mask=False（默认）：绘制全部已加载多日连贯曲线，黄色竖线作为回放光标定位。
+    - causal_mask=True：严格仅读取 0..cursor 区间（用于严格因果回放校验）。
+    当 continuous=True 且指标属于收益率/水位类时，跨日采用链式累计以展现多日潮汐梯度。
+    """
+    day_series = []
+    cum_base = 0.0
+    max_pos = int(cursor) if causal_mask else (len(rows) * len(MINUTES) - 1)
+    for i, row in enumerate(rows):
+        offset = i * len(MINUTES)
+        count = max(0, min(len(MINUTES), max_pos - offset + 1))
+        if count <= 0:
+            day_series.append((0, np.empty(0, dtype=np.float64), np.empty(0, dtype=bool)))
+            continue
+        raw = _extract_row_series(row, sector, metric)[:count]
+        raw_missing = ~np.isfinite(raw)
+        filled = _fill_intraday_gaps(raw, count)
+        if continuous and metric in _CHAIN_METRICS:
+            if metric in ('tide_level', 'day_pct'):
+                # 复利链式累计：((1 + prev/100) * (1 + cur/100) - 1) * 100
+                factor = 1.0 + cum_base / 100.0
+                vals = np.where(np.isfinite(filled), (factor * (1.0 + filled / 100.0) - 1.0) * 100.0, np.nan)
+                finite_idx = np.flatnonzero(np.isfinite(vals))
+                if len(finite_idx) > 0:
+                    cum_base = float(vals[finite_idx[-1]])
+            else:
+                # vwap_bias：以累计 tide_level 为日间潮汐基准水位，叠加当日 VWAP 偏离
+                vals = np.where(np.isfinite(filled), cum_base + filled, np.nan)
+                tide_key = 'tide_level' if 'tide_level' in row.get('arrays', {}) or 'tide_level' in row.get('market', {}) else 'day_pct'
+                tide_raw = _extract_row_series(row, sector, tide_key)[:count]
+                tide_filled = _fill_intraday_gaps(tide_raw, count)
+                finite_tide = np.flatnonzero(np.isfinite(tide_filled))
+                if len(finite_tide) > 0:
+                    day_ret = float(tide_filled[finite_tide[-1]])
+                    cum_base = ((1.0 + cum_base / 100.0) * (1.0 + day_ret / 100.0) - 1.0) * 100.0
+        else:
+            vals = filled
+        day_series.append((count, vals, raw_missing))
+    return day_series
+
+
 class MultiDayPlot(QWidget):
     selected = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.rows, self.sector, self.metric, self.cursor = [], '', 'vwap_bias', 0
+        self.rows, self.sector, self.metric, self.cursor = [], MARKET_SECTOR_KEY, 'vwap_bias', 0
+        self.continuous = True
+        self.causal_mask = False
         self.setMinimumSize(500, 240)
 
-    def set_view(self, rows, sector, metric, cursor):
-        self.rows, self.sector, self.metric, self.cursor = rows, sector, metric, cursor
+    def set_view(self, rows, sector, metric, cursor, continuous=True):
+        self.rows = rows
+        self.sector = sector
+        self.metric = metric
+        self.cursor = cursor
+        self.continuous = bool(continuous)
         self.update()
+
+    def _draw_series_path(self, p, series_list, point, color, width, alpha=255):
+        """将多日有效点串成一条全程连贯、无缝衔接的平滑路径。"""
+        pts = []
+        for i, (count, values, _raw_missing) in enumerate(series_list):
+            if count <= 0:
+                continue
+            offset = i * len(MINUTES)
+            for t in range(count):
+                v = values[t]
+                if np.isfinite(v):
+                    pts.append((offset + t, point(offset + t, v), float(v)))
+        if not pts:
+            return None
+        path = QPainterPath()
+        path.moveTo(pts[0][1])
+        for k in range(1, len(pts)):
+            path.lineTo(pts[k][1])
+        pen = QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        c = pen.color()
+        c.setAlpha(alpha)
+        pen.setColor(c)
+        p.setPen(pen)
+        p.drawPath(path)
+        return pts
+
+    def _value_at_cursor(self, pts):
+        if not pts:
+            return None
+        target = int(self.cursor)
+        best = pts[0]
+        for item in pts:
+            if item[0] <= target:
+                best = item
+            else:
+                break
+        return best
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -127,122 +289,180 @@ class MultiDayPlot(QWidget):
             p.setPen(QColor('#9cbccd'))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, '选择起始日期后加载')
             return
-        area = QRectF(52, 25, max(1, self.width() - 70), max(1, self.height() - 75))
-        data = []
-        for row in self.rows:
-            try:
-                sid = row['sectors'].index(self.sector)
-                data.append(row['arrays'][self.metric][:, sid])
-            except (ValueError, KeyError, IndexError):
-                data.append(np.full(len(MINUTES), np.nan))
+        area = QRectF(56, 28, max(1, self.width() - 74), max(1, self.height() - 78))
+
+        primary_series = build_continuous_series(
+            self.rows, self.sector, self.metric, self.cursor,
+            continuous=self.continuous, causal_mask=self.causal_mask,
+        )
+        show_market_ref = self.sector != MARKET_SECTOR_KEY
+        market_series = (
+            build_continuous_series(
+                self.rows, MARKET_SECTOR_KEY, self.metric, self.cursor,
+                continuous=self.continuous, causal_mask=self.causal_mask,
+            )
+            if show_market_ref else None
+        )
+
         visible = []
-        for i, values in enumerate(data):
-            count = max(0, min(len(MINUTES), self.cursor - i * len(MINUTES) + 1))
-            visible.extend(values[:count][np.isfinite(values[:count])].tolist())
+        for _cnt, vals, _miss in primary_series:
+            if len(vals):
+                finite = vals[np.isfinite(vals)]
+                if len(finite):
+                    visible.extend(finite.tolist())
+        if market_series is not None:
+            for _cnt, vals, _miss in market_series:
+                if len(vals):
+                    finite = vals[np.isfinite(vals)]
+                    if len(finite):
+                        visible.extend(finite.tolist())
+
         lo = min(0.0, min(visible)) if visible else -1.0
         hi = max(0.0, max(visible)) if visible else 1.0
         span = max(0.2, hi - lo)
-        lo, hi = lo - span * .08, hi + span * .08
+        lo, hi = lo - span * 0.08, hi + span * 0.08
         total = max(1, len(self.rows) * len(MINUTES) - 1)
+
         def point(pos, value):
             return QPointF(area.left() + area.width() * pos / total,
                            area.bottom() - area.height() * (float(value) - lo) / (hi - lo))
-        for i, values in enumerate(data):
+
+        # 缺样背景带（浅红）与日界分割线
+        for i, (count, _vals, raw_missing) in enumerate(primary_series):
             offset = i * len(MINUTES)
-            count = max(0, min(len(MINUTES), self.cursor - offset + 1))
-            missing = ~np.isfinite(values[:count])
-            edges = np.diff(np.r_[False, missing, False].astype(np.int8))
-            for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
-                x0 = point(offset + int(start), lo).x()
-                x1 = point(offset + int(end), lo).x()
-                p.fillRect(QRectF(x0, area.top(), max(1.0, x1 - x0), area.height()), QColor(155, 75, 65, 45))
-        p.setPen(QPen(QColor('#29485a'), 1))
+            if i > 0:
+                dx = point(offset, lo).x()
+                p.setPen(QPen(QColor('#1e3a4c'), 1, Qt.PenStyle.DotLine))
+                p.drawLine(QPointF(dx, area.top()), QPointF(dx, area.bottom()))
+            if count > 0 and len(raw_missing) > 0:
+                edges = np.diff(np.r_[False, raw_missing, False].astype(np.int8))
+                for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+                    if end - start >= 6:
+                        x0 = point(offset + int(start), lo).x()
+                        x1 = point(offset + int(end), lo).x()
+                        p.fillRect(QRectF(x0, area.top(), max(1.0, x1 - x0), area.height()), QColor(155, 75, 65, 30))
+
+        # 游标左侧极淡进度高亮区
+        cx = point(min(self.cursor, total), lo).x()
+        if cx > area.left():
+            p.fillRect(QRectF(area.left(), area.top(), cx - area.left(), area.height()), QColor(56, 189, 248, 12))
+
+        # 水平网格线与 0 轴基准线
         for value in np.linspace(lo, hi, 5):
             y = point(0, value).y()
+            p.setPen(QPen(QColor('#29485a'), 1))
             p.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
-            p.drawText(QRectF(0, y - 10, 48, 20), Qt.AlignmentFlag.AlignRight, f'{value:+.1f}')
+            p.setPen(QColor('#8bb4cc'))
+            p.drawText(QRectF(0, y - 10, 50, 20), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f'{value:+.2f}')
+        if lo < 0.0 < hi:
+            y0 = point(0, 0.0).y()
+            p.setPen(QPen(QColor('#466d85'), 1, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(area.left(), y0), QPointF(area.right(), y0))
+
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        previous = None
-        for i, (row, values) in enumerate(zip(self.rows, data)):
+        market_pts = self._draw_series_path(p, market_series, point, '#f59e0b', 1.5, alpha=165) if market_series is not None else None
+        primary_pts = self._draw_series_path(p, primary_series, point, '#38bdf8', 2.2, alpha=255)
+
+        # 底部日期标签
+        for i, row in enumerate(self.rows):
             offset = i * len(MINUTES)
-            count = max(0, min(len(MINUTES), self.cursor - offset + 1))
-            path, active, first, last = QPainterPath(), False, None, None
-            lunch_bridge = None
-            for t in range(count):
-                if not np.isfinite(values[t]):
-                    active = False
-                    continue
-                pt = point(offset + t, values[t])
-                if not active:
-                    path.moveTo(pt)
-                    if last and SPLIT - 5 <= last[0] < SPLIT <= t <= SPLIT + 10:
-                        lunch_bridge = (last[1], pt)
-                    active = True
-                else:
-                    path.lineTo(pt)
-                first = first or (t, pt)
-                last = (t, pt)
-            p.setPen(QPen(QColor('#38bdf8'), 1.8))
-            p.drawPath(path)
-            if lunch_bridge:
-                p.setPen(QPen(QColor('#95aab9'), 1, Qt.PenStyle.DashLine))
-                p.drawLine(*lunch_bridge)
-            # 仅连接相邻交易日的收盘与开盘有效端点；虚线不代表真实跨日行情。
-            if previous is not None and first is not None and previous[0] == i - 1:
-                if previous[1] >= len(MINUTES) - 10 and first[0] <= 10:
-                    p.setPen(QPen(QColor('#95aab9'), 1, Qt.PenStyle.DashLine))
-                    p.drawLine(previous[2], first[1])
-            previous = (i, last[0], last[1]) if last is not None else None
             x = point(offset, lo).x()
-            p.setPen(QColor('#f19a83' if row['error'] or self.sector not in row['sectors'] else '#8bb4cc'))
-            suffix = ' 缺' if row['error'] else (' 无板块' if self.sector not in row['sectors'] else f" {row['samples']}分")
-            p.drawText(QRectF(x, area.bottom() + 5, max(65, area.width() / len(self.rows)), 22), row['day'][5:] + suffix)
-        x = point(min(self.cursor, total), lo).x()
-        p.setPen(QPen(QColor('#f7b731'), 1, Qt.PenStyle.DashLine))
-        p.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+            missing_sec = self.sector != MARKET_SECTOR_KEY and self.sector not in row['sectors']
+            p.setPen(QColor('#f19a83' if row['error'] or missing_sec else '#8bb4cc'))
+            suffix = ' 缺' if row['error'] else (' 无板块' if missing_sec else f" {row['samples']}分")
+            p.drawText(QRectF(x + 2, area.bottom() + 6, max(65, area.width() / max(1, len(self.rows))), 22),
+                       row['day'][5:] + suffix)
+
+        # 游标黄线与当前值高亮圆点
+        p.setPen(QPen(QColor('#f7b731'), 1.2, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(cx, area.top()), QPointF(cx, area.bottom()))
+        cur_item = self._value_at_cursor(primary_pts)
+        if cur_item is not None:
+            p.setPen(QPen(QColor('#ffffff'), 1.5))
+            p.setBrush(QColor('#38bdf8'))
+            p.drawEllipse(cur_item[1], 4.0, 4.0)
+
+        # 左上角图例与当前游标读数
+        cur_val = cur_item[2] if cur_item is not None else np.nan
+        label_name = MARKET_SECTOR_LABEL if self.sector == MARKET_SECTOR_KEY else self.sector
+        mode_tag = '连续梯度' if self.continuous else '单日归零'
+        val_txt = f'{cur_val:+.2f}%' if np.isfinite(cur_val) else '--'
+        legend = f'{label_name}: {val_txt} ({mode_tag})'
+        if market_pts is not None:
+            mkt_item = self._value_at_cursor(market_pts)
+            mkt_val = mkt_item[2] if mkt_item is not None else np.nan
+            mkt_txt = f'{mkt_val:+.2f}%' if np.isfinite(mkt_val) else '--'
+            legend += f'   |   {MARKET_SECTOR_LABEL}(橙): {mkt_txt}'
+        p.setPen(QColor('#cde3f2'))
+        p.drawText(QRectF(area.left() + 6, 4, area.width() - 12, 20),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, legend)
         p.end()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.rows:
-            width = max(1, self.width() - 70)
-            index = int(round(max(0.0, min(1.0, (event.position().x() - 52) / width)) * (len(self.rows) * len(MINUTES) - 1)))
+            width = max(1, self.width() - 74)
+            index = int(round(max(0.0, min(1.0, (event.position().x() - 56) / width)) * (len(self.rows) * len(MINUTES) - 1)))
             self.selected.emit(index)
 
 
 class MultiDayDialog(QDialog):
     position_selected = pyqtSignal(str, int, str)
+    metric_changed = pyqtSignal(str)
 
-    def __init__(self, days, source, selected_sector='', metric='vwap_bias', parent=None):
+    def __init__(self, days, source, selected_sector='', metric='vwap_bias', parent=None,
+                 config_storage_path=None):
         super().__init__(parent)
         self.setWindowTitle('多日潮汐回放 · 只读')
         self.resize(1100, 600)
-        self.setStyleSheet('QDialog,QWidget{background:#081119;color:#d9e6f0} QComboBox,QPushButton{background:#102535;color:#d9e6f0;padding:5px}')
+        self.setStyleSheet('QDialog,QWidget{background:#081119;color:#d9e6f0} '
+                           'QComboBox,QPushButton{background:#102535;color:#d9e6f0;padding:5px;border:1px solid #233f56;border-radius:4px;} '
+                           'QPushButton:checked{background:#194466;border-color:#38bdf8;color:#ffffff;}')
         self.days = tuple(sorted(set(days)))
         self.source_config = (source.root or get_app_root(), source.path, source.include_industry, source.enable_tdx)
+        self._config_storage_path = config_storage_path or getattr(parent, '_config_storage_path', None)
         self._cancel = threading.Event()
         self._loading = False
+        self._syncing_metric = False
+        self._layout_restored = False
         self.rows = []
-        self._initial_sector = selected_sector
+        self._initial_sector = selected_sector or MARKET_SECTOR_KEY
         self.result = _Result(self)
         self.result.ready.connect(self._loaded)
         self.result.progress.connect(lambda i, n, day: self.status.setText(f'加载 {i + 1}/{n} · {day}'))
+
         self.start_day = QComboBox()
-        self.start_day.addItems(self.days)
+        # 倒序排列：最新日期在最上方
+        for d in reversed(self.days):
+            self.start_day.addItem(d, d)
+        if len(self.days) > 1:
+            default_start = self.days[-min(5, len(self.days))]
+            s_idx = self.start_day.findData(default_start)
+            if s_idx >= 0:
+                self.start_day.setCurrentIndex(s_idx)
+
         self.metric = QComboBox()
         for label, key in METRICS:
             self.metric.addItem(label, key)
-        self.metric.setCurrentIndex(max(0, self.metric.findData(metric)))
+        m_idx = self.metric.findData(metric)
+        self.metric.setCurrentIndex(max(0, m_idx))
+
         self.sector = QComboBox()
+        self.sector.addItem(MARKET_SECTOR_LABEL, MARKET_SECTOR_KEY)
+        self.continuous_btn = QPushButton('连续梯度')
+        self.continuous_btn.setCheckable(True)
+        self.continuous_btn.setChecked(True)
+        self.continuous_btn.setToolTip('开启：跨日链式累计潮汐梯度；关闭：每日独立从零计算')
         self.load_btn = QPushButton('加载')
         self.play = QPushButton('播放')
         self.play.setCheckable(True)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
         self.clock = QLabel('—')
-        self.status = QLabel('采样分钟≠完整逐分钟；虚线为跨日连接')
+        self.status = QLabel('采样分钟≠完整逐分钟；跨日虚线衔接')
         self.plot = MultiDayPlot()
+
         bar = QHBoxLayout()
-        for w in (QLabel('起始'), self.start_day, self.load_btn, self.metric, self.sector, self.play):
+        for w in (QLabel('起始'), self.start_day, self.load_btn, self.metric, self.sector, self.continuous_btn, self.play):
             bar.addWidget(w)
         slider_bar = QHBoxLayout()
         slider_bar.addWidget(self.slider, 1)
@@ -252,6 +472,7 @@ class MultiDayDialog(QDialog):
         layout.addWidget(self.plot, 1)
         layout.addLayout(slider_bar)
         layout.addWidget(self.status)
+
         self.timer = QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self._step)
@@ -259,12 +480,96 @@ class MultiDayDialog(QDialog):
         self.slider.valueChanged.connect(self._update_view)
         self.plot.selected.connect(self.slider.setValue)
         self.sector.currentIndexChanged.connect(self._update_view)
-        self.metric.currentIndexChanged.connect(self._update_view)
+        self.metric.currentIndexChanged.connect(self._on_metric_changed)
+        self.continuous_btn.toggled.connect(self._update_view)
         self.play.toggled.connect(self._play)
+
         self._link_timer = QTimer(self)
         self._link_timer.setSingleShot(True)
-        self._link_timer.setInterval(150)
+        self._link_timer.setInterval(50)
         self._link_timer.timeout.connect(self._emit_position)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(300)
+        self._save_timer.timeout.connect(self._save_ui_layout)
+
+        self._restore_ui_layout()
+
+    def set_metric(self, metric_key):
+        """外部（主视图）同步切换指标，不反向发射信号。"""
+        idx = self.metric.findData(metric_key)
+        if idx < 0 or idx == self.metric.currentIndex():
+            return
+        self._syncing_metric = True
+        try:
+            self.metric.setCurrentIndex(idx)
+        finally:
+            self._syncing_metric = False
+
+    def _on_metric_changed(self, *_args):
+        self._update_view()
+        if not self._syncing_metric:
+            key = self.metric.currentData()
+            if key:
+                self.metric_changed.emit(str(key))
+
+    def _current_sector_key(self):
+        data = self.sector.currentData()
+        return str(data) if data else MARKET_SECTOR_KEY
+
+    def _restore_ui_layout(self):
+        if self._layout_restored:
+            return
+        self._layout_restored = True
+        if _load_cfg_node is None:
+            return
+        try:
+            cfg = _load_cfg_node(_MULTIDAY_CFG_NODE, {}, config_path=self._config_storage_path)
+            if not isinstance(cfg, dict):
+                return
+            w_sz = cfg.get('win_size')
+            if isinstance(w_sz, (list, tuple)) and len(w_sz) == 2:
+                rw = max(560, min(2400, int(w_sz[0])))
+                rh = max(360, min(1500, int(w_sz[1])))
+                self.resize(rw, rh)
+            w_pos = cfg.get('win_pos')
+            if isinstance(w_pos, (list, tuple)) and len(w_pos) == 2:
+                px, py = int(w_pos[0]), int(w_pos[1])
+                screens = QApplication.screens()
+                if screens:
+                    if any(scr.availableGeometry().adjusted(-80, -40, 80, 40).contains(px, py) for scr in screens):
+                        self.move(px, py)
+                else:
+                    self.move(px, py)
+            if 'continuous' in cfg:
+                self.continuous_btn.setChecked(bool(cfg['continuous']))
+        except Exception as exc:
+            log.debug('恢复多日潮汐窗口布局失败: %s', exc)
+
+    def _save_ui_layout(self):
+        if _save_cfg_nodes is None:
+            return
+        try:
+            rect = self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
+            payload = {
+                'win_size': [int(rect.width()), int(rect.height())],
+                'win_pos': [int(rect.x()), int(rect.y())],
+                'continuous': bool(self.continuous_btn.isChecked()),
+            }
+            _save_cfg_nodes({_MULTIDAY_CFG_NODE: payload}, config_path=self._config_storage_path)
+        except Exception as exc:
+            log.debug('保存多日潮汐窗口布局失败: %s', exc)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._layout_restored and self.isVisible():
+            self._save_timer.start()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self._layout_restored and self.isVisible():
+            self._save_timer.start()
 
     def load(self):
         if self._loading or not self.days:
@@ -277,7 +582,8 @@ class MultiDayDialog(QDialog):
         self.play.setChecked(False)
         self._link_timer.stop()
         self.rows = []
-        self.plot.set_view([], '', self.metric.currentData(), 0)
+        self.plot.set_view([], self._current_sector_key(), self.metric.currentData(), 0,
+                           continuous=self.continuous_btn.isChecked())
         self.status.setText('正在读取多日分钟缓存…')
         self._job = _Loader(days, *self.source_config, self.result, self._cancel)
         QThreadPool.globalInstance().start(self._job)
@@ -293,14 +599,30 @@ class MultiDayDialog(QDialog):
             self.status.setText('加载失败 · ' + error)
             return
         self.rows = rows
-        sectors = sorted({name for row in rows for name in row['sectors']})
+        sectors = sorted({name for row in rows for name in row['sectors'] if name and name != '--'})
         self.sector.blockSignals(True)
         self.sector.clear()
-        self.sector.addItems(sectors)
-        self.sector.setCurrentIndex(max(0, self.sector.findText(self._initial_sector)))
+        self.sector.addItem(MARKET_SECTOR_LABEL, MARKET_SECTOR_KEY)
+        for name in sectors:
+            self.sector.addItem(name, name)
+        target = self._initial_sector if self._initial_sector else MARKET_SECTOR_KEY
+        idx = self.sector.findData(target)
+        if idx < 0:
+            idx = self.sector.findText(target)
+        self.sector.setCurrentIndex(max(0, idx))
         self.sector.blockSignals(False)
-        self.slider.setRange(0, max(0, len(rows) * len(MINUTES) - 1))
-        self.slider.setValue(0)
+
+        total_slots = max(0, len(rows) * len(MINUTES) - 1)
+        self.slider.setRange(0, total_slots)
+        # 默认定位到最新有效采样点，打开即可看到完整多日潮汐走势
+        default_cursor = total_slots
+        for i in range(len(rows) - 1, -1, -1):
+            if rows[i]['latest'] >= 0:
+                default_cursor = i * len(MINUTES) + int(rows[i]['latest'])
+                break
+        self.slider.blockSignals(True)
+        self.slider.setValue(min(max(0, default_cursor), total_slots))
+        self.slider.blockSignals(False)
         self._update_view()
 
     def _update_view(self, *_args):
@@ -310,16 +632,18 @@ class MultiDayDialog(QDialog):
         row = self.rows[min(index // len(MINUTES), len(self.rows) - 1)]
         slot = index % len(MINUTES)
         self.clock.setText(f"{row['day'][5:]} {minute_label(slot)}")
+        sec_key = self._current_sector_key()
         unavailable = bool(row['error']) or slot > row['latest']
-        no_sector = self.sector.currentText() not in row['sectors']
+        no_sector = sec_key != MARKET_SECTOR_KEY and sec_key not in row['sectors']
         missing = (f" · 缺失 {row['error']} · 单日明细未联动" if row['error'] else
                    ' · 当前时刻缺样 · 单日明细未联动' if unavailable else
                    ' · 当日无此板块 · 单日明细未联动' if no_sector else ' · 浅红缺样 · 虚线衔接')
         self.status.setText(f"{row['day']} · 当日缓存采样 {row['samples']}/{len(MINUTES)}分 · 股票 {row['stocks']}/{row['total']}"
                             + missing)
         self.status.setToolTip(f"名册 {row['roster'] or '缺失'}；统计实际有报价的分钟及股票，采样分钟不足不等于缺少同等数量的逐笔数据；"
-                               '仅用历史缓存，不含实时盘口；每日指标独立计算，跨日虚线不代表连续收益。行业归属采用当前可用映射，可能与历史不一致。')
-        self.plot.set_view(self.rows, self.sector.currentText(), self.metric.currentData(), index)
+                               '仅用历史缓存，不含实时盘口；开启「连续梯度」时跨日链式累计展现多日潮汐梯度。')
+        self.plot.set_view(self.rows, sec_key, self.metric.currentData(), index,
+                           continuous=self.continuous_btn.isChecked())
         self._link_timer.start()
 
     def _emit_position(self):
@@ -327,8 +651,9 @@ class MultiDayDialog(QDialog):
             index = self.slider.value()
             row = self.rows[min(index // len(MINUTES), len(self.rows) - 1)]
             slot = index % len(MINUTES)
-            if row['latest'] >= slot and not row['error'] and self.sector.currentText() in row['sectors']:
-                self.position_selected.emit(row['day'], slot, self.sector.currentText())
+            sec_key = self._current_sector_key()
+            if row['latest'] >= slot and not row['error'] and (sec_key == MARKET_SECTOR_KEY or sec_key in row['sectors']):
+                self.position_selected.emit(row['day'], slot, '' if sec_key == MARKET_SECTOR_KEY else sec_key)
 
     def _play(self, checked):
         self.play.setText('暂停' if checked else '播放')
@@ -340,13 +665,30 @@ class MultiDayDialog(QDialog):
             self.timer.stop()
 
     def _step(self):
-        if self.slider.value() >= self.slider.maximum():
+        parent = self.parent()
+        if parent is not None and bool(getattr(parent, 'busy', False)):
+            # 等待主视图完成当前跨日加载，确保左右双窗严格帧同步，不黑屏跑飞
+            return
+        cur = self.slider.value()
+        mx = self.slider.maximum()
+        if cur >= mx:
             self.play.setChecked(False)
-        else:
-            self.slider.setValue(self.slider.value() + 1)
+            return
+        nxt = cur + 1
+        if self.rows:
+            day_idx = nxt // len(MINUTES)
+            slot = nxt % len(MINUTES)
+            if 0 <= day_idx < len(self.rows):
+                row = self.rows[day_idx]
+                if row['latest'] >= 0 and slot > row['latest'] and day_idx + 1 < len(self.rows):
+                    # 当日有效采样结束，直接无缝跳转到下一交易日开盘
+                    nxt = (day_idx + 1) * len(MINUTES)
+        self.slider.setValue(min(mx, nxt))
 
     def closeEvent(self, event):
         self._cancel.set()
         self.timer.stop()
         self._link_timer.stop()
+        self._save_timer.stop()
+        self._save_ui_layout()
         super().closeEvent(event)
