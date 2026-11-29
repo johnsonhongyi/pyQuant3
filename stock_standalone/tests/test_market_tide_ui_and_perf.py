@@ -161,6 +161,77 @@ def test_heat_surface_bridges_missing_lunch_visually_without_data_changes():
     plot.close()
 
 
+def test_multiday_readonly_missing_day_and_causal_plot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QThreadPool
+    from JohnsonUtil import commonTips as cct
+    from ats.ui.market_tide_multiday import MultiDayDialog, load_days, trading_days
+    app = _get_qapp()
+    days = trading_days('2026-11-25', '2026-11-27', lambda _day: True)
+    members = {f'300{i:03d}': (f'测试{i}', 'CPO') for i in range(10)}
+    monkeypatch.setattr('ats.ui.market_tide_multiday.read_roster_and_anchors',
+                        lambda root, day: (members, '2026-11-24', {}))
+    dtype = [('time', 'i8'), ('close', 'f8'), ('volume', 'f8')]
+    bars = []
+    for day in (days[0], days[2]):
+        start, _ = day_bounds(day)
+        bars.extend((start + minute * 60, 10.0 + i * .01, 1000.0)
+                    for i, minute in enumerate((575, 576, 577, 578)))
+    cache = {code: np.array(bars, dtype=dtype) for code in members}
+    rows = load_days(days, cache, str(tmp_path), include_industry=False)
+    assert len(rows) == 3 and rows[0]['samples'] > 0 and rows[2]['samples'] > 0
+    assert rows[1]['latest'] < 0 and rows[1]['error'] == '无分钟采样'
+    assert rows[0]['stocks'] == 10 and rows[0]['total'] == 10
+    source = SimpleNamespace(root=str(tmp_path), path=None, include_industry=False, enable_tdx=False)
+    dialog = MultiDayDialog(days, source, 'CPO', 'day_pct')
+    positions = []
+    dialog.position_selected.connect(lambda *args: positions.append(args))
+    monkeypatch.setattr('ats.ui.market_tide_multiday.load_minute_cache', lambda _path: cache)
+    monkeypatch.setattr(cct, 'get_day_istrade_date', lambda _day: True)
+    dialog.load()
+    assert QThreadPool.globalInstance().waitForDone(10000)
+    app.processEvents()
+    assert not dialog._loading and len(dialog.rows) == 3
+    rows = dialog.rows
+    dialog.show()
+    app.processEvents()
+    dialog.slider.setValue(len(MINUTES) - 1)
+    dialog._step()
+    assert dialog.slider.value() == len(MINUTES)  # 自动跨到下一交易日
+    assert '无分钟采样' in dialog.status.text()
+    dialog._emit_position()
+    assert not positions  # 缺失日期不能回退成其他日期的明细
+    dialog.slider.setValue(5)
+    dialog._emit_position()
+    assert positions[-1] == (days[0], 5, 'CPO')
+    dialog.plot.repaint()
+    before = dialog.plot.grab().toImage()
+    for row in rows:
+        if 'day_pct' in row['arrays']:
+            row['arrays']['day_pct'][10:] = 9999
+    dialog.plot.repaint()
+    assert before == dialog.plot.grab().toImage()  # 回放不得画出未来数据
+    dialog.close()
+
+
+def test_multiday_position_links_to_single_day_details(tmp_path):
+    _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
+    source = TideSource(root=tmp_path, include_industry=False)
+    source.refresh = lambda *args, **kwargs: ((frame['day'],), frame)
+    dialog = MarketTideDialog(source=source, config_storage_path=str(tmp_path / 'ui.json'))
+    dialog.day.addItem(frame['day'], frame['day'])
+    dialog.frame = frame
+    dialog.slider.setMaximum(frame['latest'])
+    dialog._rebuild_sector_combo()
+    sector = frame['sectors'][0]
+    dialog._multiday_position(frame['day'], 10, sector)
+    assert dialog.slider.value() == 10 and not dialog.follow.isChecked()
+    assert frame['sectors'][dialog.sector.currentData()] == sector
+    assert dialog.stocks.data_frame is frame
+    dialog.close()
+
+
 def test_momentum_and_catcher_show_distinct_evidence():
     from ats.ui.market_tide_dialog import _catch_item, _momentum_value_text
     _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)

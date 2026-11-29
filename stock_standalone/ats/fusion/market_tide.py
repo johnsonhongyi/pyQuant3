@@ -1107,6 +1107,37 @@ class TideDay:
             self._sec_turn_sum[slot] = 0.0
             self._sec_turn_cnt[slot] = 0
 
+    def _copy_slot_outputs(self, slot: int, src: int) -> None:
+        """无新报价分钟沿用上一有效槽位输出，保证交易期数据流连续不断档。"""
+        for arr in (
+            self.strength, self.cum_strength, self.day_pct_stock, self.vwap_bias_stock,
+            self.open_low_stock, self.stock_vol_ratio, self.stock_anomaly, self.stock_anomaly_flags,
+            self.volumes, self.amounts, self.heat, self.heat_smooth, self.cum_heat,
+            self.day_pct, self.tide_level, self.vwap_bias, self.above_vwap_ratio,
+            self.above_multi_vwap, self.open_low_ratio, self.sector_anomaly, self.lift,
+            self.vol_ratio, self._sec_turn, self.breadth, self.accel, self.flow,
+        ):
+            arr[slot] = arr[src]
+        self.count[slot] = self.count[src]
+        self.market_valid[slot] = self.market_valid[src]
+        self.market_up_ratio[slot] = self.market_up_ratio[src]
+        self.market_avg_pct[slot] = self.market_avg_pct[src]
+
+    def _copy_structure_slot(self, slot: int, src: int) -> None:
+        """当前时间片结构/梯队数据为空或严重不足时，沿用上一有效时间片，杜绝断档。"""
+        n_slots = len(MINUTES)
+        for value in vars(self.structure).values():
+            if isinstance(value, np.ndarray) and value.ndim >= 1 and value.shape[0] == n_slots:
+                value[slot] = value[src]
+
+    def _ensure_structure_continuity(self, t: int) -> None:
+        if t <= 0:
+            return
+        cur_sec = int(np.isfinite(self.structure.sector_score[t]).sum())
+        prev_sec = int(np.isfinite(self.structure.sector_score[t - 1]).sum())
+        if prev_sec > 0 and cur_sec < max(3, prev_sec // 4):
+            self._copy_structure_slot(t, t - 1)
+
     def _advance_cum_state(self, s_end: int) -> None:
         """O(1) 逐槽推进因果累计 VWAP 与日内运行最低价，消除 133MB float64 全天临时矩阵。"""
         if s_end <= 0 or self._cum_valid_through >= s_end - 1:
@@ -1254,7 +1285,7 @@ class TideDay:
                 self._prev_tail_shrink_ready = True
 
         for t in slots:
-            p, seen, v_asof, a_asof = self._asof_with_vol_amt(t)
+            p, seen, v_asof, a_asof = self._asof_with_vol_amt(t, max_age_sec=14400)
             self.prices[t] = p
             self.volumes[t] = v_asof
             self.amounts[t] = a_asof
@@ -1262,14 +1293,20 @@ class TideDay:
                 self._clear_slot_outputs(t, 0)
                 continue
 
-            base, prev = self._asof(t - WINDOW)
-            # 对 3 分钟采样间隙(seen == prev)允许向前再找 1~3 分钟基准（午后初段自然跨午休对接 11:25 前后）
+            base, prev = self._asof(t - WINDOW, max_age_sec=14400)
+            # 对 3~10 分钟采样间隙(seen == prev)允许向前再找基准，适配 cct.duration_sleep_time 调大为 5m/10m 的场景
             same_mask = (seen <= prev) & np.isfinite(p) & (t - WINDOW - 3 >= 0)
             if same_mask.any():
-                base_fb, prev_fb = self._asof(max(0, t - WINDOW - 3))
+                base_fb, prev_fb = self._asof(max(0, t - WINDOW - 3), max_age_sec=14400)
                 use_fb = same_mask & (seen > prev_fb) & np.isfinite(base_fb) & (base_fb > 0)
                 base = np.where(use_fb, base_fb, base)
                 prev = np.where(use_fb, prev_fb, prev)
+            still_same = (seen <= prev) & np.isfinite(p) & (t - WINDOW - 10 >= 0)
+            if still_same.any():
+                base_fb2, prev_fb2 = self._asof(max(0, t - WINDOW - 10), max_age_sec=14400)
+                use_fb2 = still_same & (seen > prev_fb2) & np.isfinite(base_fb2) & (base_fb2 > 0)
+                base = np.where(use_fb2, base_fb2, base)
+                prev = np.where(use_fb2, prev_fb2, prev)
 
             change = np.where(
                 (seen > prev) & np.isfinite(p) & np.isfinite(base) & (base > 0)
@@ -1290,8 +1327,12 @@ class TideDay:
             day_valid_cnt = int(day_valid.sum())
 
             if day_valid_cnt < min_market and valid_cnt < min_market:
-                self._clear_slot_outputs(t, max(valid_cnt, day_valid_cnt))
+                if t > WINDOW and self.market_valid[t - 1] >= min_market:
+                    self._copy_slot_outputs(t, t - 1)
+                else:
+                    self._clear_slot_outputs(t, max(valid_cnt, day_valid_cnt))
                 self.structure.update(self, t, SPLIT if t >= SPLIT else 0, seen, MINUTES[t] * 60 + 59)
+                self._ensure_structure_continuity(t)
                 continue
 
             # 若短窗 5m 样本达标则计算 5m 相对超额；否则使用有效集合
@@ -1410,32 +1451,21 @@ class TideDay:
 
             eligible = (n >= 8) & (n >= self.sizes * 0.7)
 
-            # 1) heat 保持策略口径；午休衔接仅用于展示平滑线。
+            # 1) heat 保持策略口径；无新报价分钟沿用上一有效值，保证数据流连续不出现 NaN 断层与午后初段跳档。
             elig_5m = (n_5m >= 8) & (n_5m >= self.sizes * 0.7)
             heat_now = np.where(elig_5m, sums_5m / np.maximum(n_5m, 1), np.nan)
-            self.heat[t] = heat_now
+            if t > WINDOW:
+                prev_heat = self.heat[t - 1]
+                self.heat[t] = np.where(np.isfinite(heat_now), heat_now, prev_heat)
+            else:
+                self.heat[t] = heat_now
             display_heat = heat_now
-            if SPLIT <= t < SPLIT + WINDOW + HOLD_AGE // 60 + 3:
-                # 使用午前交易分钟作基准，但必须有午后新报价；不把午前续价当午后动能。
-                bridge_ok = ((seen >= MINUTES[SPLIT] * 60) & (seen > prev)
-                             & np.isfinite(p) & np.isfinite(base) & (base > 0))
-                needs_bridge = bridge_ok & (prev < MINUTES[SPLIT] * 60)
-                if needs_bridge.any() and int(bridge_ok.sum()) >= min_market:
-                    bridge_change = np.zeros(n_stk, dtype=np.float64)
-                    bridge_change[bridge_ok] = (p[bridge_ok] / base[bridge_ok] - 1.0) * 100.0
-                    bridge_change[bridge_ok] -= bridge_change[bridge_ok].mean(dtype=np.float64)
-                    self._agg_buf2[:, 0] = bridge_ok
-                    self._agg_buf2[:, 1] = bridge_change
-                    bridge_sum = self.sector_sum_batch(self._agg_buf2)
-                    bridge_n = bridge_sum[:, 0]
-                    bridge_eligible = (bridge_n >= 8) & (bridge_n >= self.sizes * 0.7)
-                    display_heat = np.where(bridge_eligible, bridge_sum[:, 1] / np.maximum(bridge_n, 1), np.nan)
             if t > WINDOW:
                 prev_hs = self.heat_smooth[t - 1]
                 self.heat_smooth[t] = np.where(
                     np.isfinite(display_heat) & np.isfinite(prev_hs),
                     0.45 * display_heat + 0.55 * prev_hs,
-                    display_heat,
+                    np.where(np.isfinite(display_heat), display_heat, prev_hs),
                 )
             else:
                 self.heat_smooth[t] = display_heat
@@ -1567,6 +1597,7 @@ class TideDay:
             )
             self.sustain[t] = np.where(pos_now, np.minimum(prev_sust + 1, 300), 0).astype(np.int16)
             self.structure.update(self, t, SPLIT if t >= SPLIT else 0, seen, MINUTES[t] * 60 + 59)
+            self._ensure_structure_continuity(t)
             self._update_anomaly_signals(
                 t, p, d_open, day_chg, cum_rel, vb_stock, is_ol, is_gap_run,
                 day_now, eligible, self._cum_v, self._cum_v_bars, v_asof, a_asof,
@@ -2184,5 +2215,9 @@ class TideSource:
         if new or changed or force_snapshot or signals is not prior_signals:
             snapshot = model.snapshot(reuse_buffers=self.reuse_snapshot_buffers)
             snapshot['signals'] = signals
+            observed = model.stamps[:max(0, model.latest + 1)] >= 0
+            snapshot['sample_minutes'] = int(np.count_nonzero(observed.any(axis=1)))
+            snapshot['sample_stocks'] = int(np.count_nonzero(observed.any(axis=0)))
+            snapshot['sample_total'] = len(model.codes)
             return dates, snapshot
         return dates, None

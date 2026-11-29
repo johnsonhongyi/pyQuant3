@@ -1288,29 +1288,28 @@ class TidePlot(QWidget):
             bias_text = f'{bias:+.2f}%' if np.isfinite(bias) else '—'
             structure = _score_text(self.data, 'stock_structure', self.slot, index)
             timing = _score_text(self.data, 'stock_timing', self.slot, index)
-            labels.append(f'{name} 日{day} 距均{bias_text} 结构/时序{structure}/{timing}')
-        text = '  ·  '.join(labels)
-        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(1, int(rect.width()) - 12))
-        width = min(rect.width(), float(fm.horizontalAdvance(text) + 12))
+            labels.append(f'{name} 日{day} 距均{bias_text} 构/序{structure}/{timing}')
+        text = ' · '.join(labels)
         detail = ''
         if len(indices) == 1:
             price, previous, average = _stock_ruler_prices(self.data, self.slot, indices[0])
             def fmt(value):
                 return f'{value:.2f}' if np.isfinite(value) else '—'
-            detail = f'现价 {fmt(price)} · 模型均价约 {fmt(average)} · 昨收约 {fmt(previous)}'
-            detail = fm.elidedText(detail, Qt.TextElideMode.ElideRight, max(1, int(rect.width()) - 12))
-            width = min(rect.width(), max(width, float(fm.horizontalAdvance(detail) + 12)))
-        row_h = fm.height() + 3.0
-        panel = QRectF(rect.left(), rect.top(), width, min(rect.height(), row_h * (2 if detail else 1) + 3.0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(7, 16, 24, 225))
-        p.drawRoundedRect(panel, 3, 3)
+            detail = f'现{fmt(price)} · 均{fmt(average)} · 昨{fmt(previous)}'
+        full_text = f'{text}\n{detail}' if detail else text
+        max_w = max(80, int(rect.width()) - 14)
+        flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap
+        bound = fm.boundingRect(QRect(0, 0, max_w, max(40, int(rect.height()))), flags, full_text)
+        panel_w = min(rect.width(), float(bound.width() + 14))
+        panel_h = min(rect.height(), float(bound.height() + 10))
+        panel = QRectF(rect.left(), rect.top(), panel_w, panel_h)
+        alpha = int(getattr(self, 'overlay_alpha', 135))
+        p.setPen(QPen(QColor(80, 140, 180, min(255, alpha)), 0.8))
+        p.setBrush(QColor(7, 16, 24, max(40, min(240, alpha))))
+        p.drawRoundedRect(panel, 4, 4)
         p.setPen(QColor('#c7e7f7'))
-        p.drawText(QRectF(panel.left() + 6, panel.top(), panel.width() - 12, row_h),
-                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
-        if detail and panel.height() >= row_h * 2:
-            p.drawText(QRectF(panel.left() + 6, panel.top() + row_h, panel.width() - 12, row_h),
-                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, detail)
+        p.drawText(QRectF(panel.left() + 7, panel.top() + 5, panel.width() - 14, panel.height() - 10),
+                   flags, full_text)
         p.restore()
 
     def set_selected_stocks(self, stock_indices):
@@ -3237,6 +3236,8 @@ class MarketTideDialog(QDialog):
         self.day = QComboBox()
         self.day.setMinimumWidth(118)
         self.day.addItem('最新交易日', '')
+        self.multi_day_btn = QPushButton('多日回放')
+        self.multi_day_btn.setToolTip('选择起始交易日，打开只读多日回放')
 
         self.metric_box = QComboBox()
         self.metric_box.addItem('VWAP水平尺', 'vwap_bias')
@@ -3428,7 +3429,7 @@ class MarketTideDialog(QDialog):
 
         bar = QHBoxLayout()
         bar.setSpacing(6)
-        for widget in (self.day, self.metric_box, self.style_box, self.kind_filter, self.follow, self.play, self.slider, self.clock):
+        for widget in (self.day, self.multi_day_btn, self.metric_box, self.style_box, self.kind_filter, self.follow, self.play, self.slider, self.clock):
             bar.addWidget(widget)
 
         layout = QVBoxLayout(self)
@@ -3470,6 +3471,7 @@ class MarketTideDialog(QDialog):
         bind_top_shortcut(self, self._toggle_stay_on_top)
 
         self.day.currentIndexChanged.connect(self._day_changed)
+        self.multi_day_btn.clicked.connect(self._open_multiday)
         self.metric_box.currentIndexChanged.connect(self._draw)
         self.metric_box.currentIndexChanged.connect(lambda *_a: self._schedule_save_layout())
         self.style_box.currentIndexChanged.connect(self._draw)
@@ -4315,6 +4317,56 @@ class MarketTideDialog(QDialog):
         self.follow.setChecked(True)
         self.refresh()
 
+    def _open_multiday(self):
+        from ats.ui.market_tide_multiday import MultiDayDialog
+        existing = getattr(self, '_multiday_dialog', None)
+        if existing is not None:
+            from PyQt6.sip import isdeleted
+            if not isdeleted(existing) and existing.isVisible():
+                existing.raise_()
+                existing.activateWindow()
+                return
+        days = [self.day.itemData(i) for i in range(1, self.day.count())]
+        if not days:
+            self.status.setText('尚无可回放交易日')
+            return
+        idx = self.sector.currentData()
+        selected = self.frame['sectors'][int(idx)] if self.frame is not None and idx is not None and 0 <= int(idx) < len(self.frame['sectors']) else ''
+        dialog = MultiDayDialog(days, self.source, selected, self.metric_box.currentData() or 'vwap_bias', self)
+        dialog.position_selected.connect(self._multiday_position)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._multiday_dialog = dialog
+        dialog.show()
+
+    def _multiday_position(self, day, slot, sector):
+        index = self.day.findData(day)
+        if index < 0:
+            return
+        self._multiday_pending = (day, int(slot), sector)
+        if self.frame is not None and self.frame.get('day') == day:
+            self._apply_multiday_position()
+        elif self.day.currentIndex() != index:
+            self.day.setCurrentIndex(index)
+        elif not self.busy:
+            self.refresh(force=True)
+
+    def _apply_multiday_position(self):
+        pending = getattr(self, '_multiday_pending', None)
+        if not pending or self.frame is None or self.frame.get('day') != pending[0]:
+            return
+        self._multiday_pending = None
+        _day, slot, sector = pending
+        if sector in self.frame['sectors']:
+            sid = self.frame['sectors'].index(sector)
+            index = self.sector.findData(sid)
+            if index >= 0:
+                self.sector.setCurrentIndex(index)
+        else:
+            self.sector.setCurrentIndex(max(0, self.sector.findData(-3)))
+        self.follow.setChecked(False)
+        self.slider.setValue(min(max(0, slot), self.slider.maximum()))
+        self._draw(force_tables=True)
+
     def _kind_filter_changed(self):
         self._rebuild_sector_combo()
         self._redraw_from_top(self.top_view)
@@ -4487,6 +4539,7 @@ class MarketTideDialog(QDialog):
             if self.follow.isChecked():
                 self.slider.setValue(self.slider.maximum())
             self.slider.blockSignals(False)
+            self._apply_multiday_position()
             if self.isVisible() and not docked:
                 if getattr(self.plot, '_interacting', False):
                     self._refresh_pending_after_lod = True
@@ -4521,11 +4574,12 @@ class MarketTideDialog(QDialog):
         self.status.setText(
             f"{d['day']} · {mode} · 分钟缓存{' + ATS 实时' if d['live'] else ''} · "
             f"最近报价 {time.strftime('%H:%M:%S', time.localtime(quote))} · "
-            f"有效 {mv} 股 · 参考名册 {d['roster']}{tdx_label}"
+            f"有效 {mv} 股 · 当日采样 {d.get('sample_minutes', '—')}/{len(MINUTES)}分 "
+            f"{d.get('sample_stocks', '—')}/{d.get('sample_total', '—')}股 · 参考名册 {d['roster']}{tdx_label}"
         )
         self.status.setToolTip(f"{d.get('sector_source', '竞价快照概念名册')} · "
                                f"{d.get('industry_source', '行业来源未确认')} · "
-                               f"{d.get('sector_change_basis', '有效成分股等权平均')} · F整理/Q显隐")
+                               f"{d.get('sector_change_basis', '有效成分股等权平均')} · 采样为实际有记录的分钟/股票，非逐笔完整率 · F整理/Q显隐")
         self._update_market_window_title(d, self.slider.value(), mode=mode, mv=mv)
 
     def _update_market_window_title(self, d: dict, slot: int, *, mode: Optional[str] = None, mv: Optional[int] = None):
@@ -4743,6 +4797,12 @@ class MarketTideDialog(QDialog):
         elif d.get('stock_first') is not None:
             if k == -3 and d.get('stock_tier') is not None:
                 ids = np.flatnonzero(np.isin(d['stock_tier'][t], (1, 2, 3, 6)))
+                if len(ids) == 0 and t > 0:
+                    for back in range(t - 1, -1, -1):
+                        prev_ids = np.flatnonzero(np.isin(d['stock_tier'][back], (1, 2, 3, 6)))
+                        if len(prev_ids):
+                            ids = prev_ids
+                            break
             elif k == -2 and mode != 'concept':
                 lanes = industry_launch_candidates(d, t)
                 if lanes:

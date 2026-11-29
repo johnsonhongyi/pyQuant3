@@ -830,3 +830,31 @@ def test_tide_packet_date_conflict_uses_quote_date_through_heartbeat(tmp_path):
         current_model = source.model
         source.refresh('', now_ts=now + 15)
         assert source.model is current_model
+
+
+def test_long_sleep_interval_5m_10m_continuity_no_nan_gaps():
+    """验证采集周期为 5m/10m 及午休后 13:01/13:03 无新报价时，heat/heat_smooth/day_pct/vwap_bias 连续不断层。"""
+    from ats.fusion.market_tide import MINUTES, SPLIT, TideDay
+
+    day = "2026-11-27"
+    members = {f"600{i:03d}": (f"测试{i}", "半导体") for i in range(12)}
+    td = TideDay(day, members, "2026-11-26")
+    td.prev_close[:] = 10.0
+    idx = np.arange(12)
+
+    # 模拟 10m 采集周期：09:35(slot 5), 09:45(slot 15), 09:55(slot 25), 11:25(slot 115), 13:05(slot 125)
+    for slot, price in ((5, 10.1), (15, 10.2), (25, 10.35), (115, 10.5), (125, 10.6)):
+        td.insert(idx, np.full(12, int(MINUTES[slot]) * 60 + 59), np.full(12, price))
+    td.calculate()
+
+    # 从 slot 5 到 slot 125 期间，day_pct / tide_level 连续无 NaN；从首个有效 5m 动能(slot 15)起 heat / heat_smooth 连续无 NaN
+    for s in range(5, 126):
+        assert np.isfinite(td.day_pct[s, 0]), f"day_pct NaN at slot {s}"
+        assert np.isfinite(td.tide_level[s, 0]), f"tide_level NaN at slot {s}"
+        if s >= 15:
+            assert np.isfinite(td.heat[s, 0]), f"heat NaN at slot {s}"
+            assert np.isfinite(td.heat_smooth[s, 0]), f"heat_smooth NaN at slot {s}"
+
+    # 特别验证午休后 13:01(SPLIT+1) 与 13:03(SPLIT+3) 即使无新报价也沿用上一有效动能值
+    assert np.isfinite(td.heat_smooth[SPLIT + 1, 0])
+    assert np.isfinite(td.heat_smooth[SPLIT + 3, 0])
