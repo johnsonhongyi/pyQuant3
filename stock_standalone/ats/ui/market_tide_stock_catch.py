@@ -431,7 +431,7 @@ class StockCatchDialog(QDialog):
                     self._updating_model = False
             self.view.setEnabled(False)
             self.update_favorite_button()
-            self.status.setText('等待潮汐行情')
+            self.status.setText(f'等待潮汐行情 · {mode}' if mode else '等待潮汐行情')
             return
         query = self.search.text().strip().casefold()
         req_key = self._frame_key(frame)

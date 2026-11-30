@@ -256,6 +256,7 @@ class TideDay:
         tdx_roster: Optional[Dict[str, Any]] = None,
     ):
         self.day, self.roster = day, roster
+        self._cache_signature = None
         self.start = day_bounds(day)[0]
         self.codes = tuple(sorted(members))
         self.index = pd.Index(self.codes)
@@ -386,7 +387,7 @@ class TideDay:
 
         self.latest = -1
         self._calculated_through = -1
-        self.last_quote = -1
+        self.last_quote = self.last_live_quote = -1
         self.live_count = 0
         self.dirty = set()
         self.version = 0
@@ -794,6 +795,12 @@ class TideDay:
 
     @staticmethod
     def _parse_tick_seconds(ticks, day_str: str, start_ts: int, trade_dates=None) -> np.ndarray:
+        if pd.api.types.is_datetime64_any_dtype(ticks):
+            parsed = pd.DatetimeIndex(ticks)
+            if parsed.tz is not None:
+                parsed = parsed.tz_convert('Asia/Shanghai').tz_localize(None)
+            secs = (parsed - pd.Timestamp(day_str)).total_seconds().to_numpy()
+            return np.where(np.isfinite(secs), np.floor(secs), -1.0).astype(np.int64)
         if isinstance(ticks, np.ndarray) and np.issubdtype(ticks.dtype, np.number):
             nums = ticks.astype(np.float64, copy=False)
             secs = np.where(nums < 1e12, nums, nums / 1000.0) - start_ts
@@ -809,19 +816,23 @@ class TideDay:
             return np.empty(0, dtype=np.int64)
         # 批内大量股票共享相同 ticktime 字符串，按 unique 映射可将 5560 次解析降至 1~5 次
         texts = [str(v).strip() if v is not None else '' for v in arr_str.tolist()]
-        if trade_dates is not None:
-            if isinstance(trade_dates, (pd.Series, np.ndarray, list, tuple)):
-                td_vals = [str(v)[:10] if v is not None else '' for v in list(trade_dates)]
-                texts = [(f'{d} {t}' if d else '') if len(t) <= 12 and ':' in t and ' ' not in t else t
-                         for t, d in zip(texts, td_vals)]
-            else:
-                d_str = str(trade_dates)[:10]
-                texts = [(f'{d_str} {t}' if d_str else '') if len(t) <= 12 and ':' in t and ' ' not in t else t
-                         for t in texts]
+        # 无日期的时钟（包括带小数秒）不能交给 pandas 用系统日期补齐。
+        if isinstance(trade_dates, (pd.Series, np.ndarray, list, tuple)):
+            date_hints = [str(v)[:10] if v is not None else '' for v in trade_dates]
+            texts = [(f'{d} {t}' if d else '') if t.find(':', 0, 3) >= 0 else t
+                     for t, d in zip(texts, date_hints)]
+        else:
+            d = str(trade_dates or '')[:10]
+            texts = [(f'{d} {t}' if d else '') if t.find(':', 0, 3) >= 0 else t for t in texts]
         uniq_texts = list(dict.fromkeys(texts))
         day_base = pd.Timestamp(day_str)
         parsed = pd.to_datetime(uniq_texts, errors='coerce')
-        if isinstance(parsed, pd.DatetimeIndex) and parsed.tz is not None:
+        if not isinstance(parsed, pd.DatetimeIndex):
+            parsed = pd.DatetimeIndex(
+                pd.Timestamp(v).tz_convert('Asia/Shanghai').tz_localize(None) if getattr(v, 'tzinfo', None) else v
+                for v in parsed
+            )
+        elif parsed.tz is not None:
             parsed = parsed.tz_convert('Asia/Shanghai').tz_localize(None)
         sec_vals = (parsed - day_base).total_seconds().to_numpy(dtype=np.float64)
         lut = {
@@ -852,7 +863,7 @@ class TideDay:
                 return 0
             ticks = frame['ticktime']
             px = pd.to_numeric(frame[col], errors='coerce').to_numpy(dtype=np.float64)
-            trade_dates = frame.get('trade_date', frame.attrs.get('trade_date', ''))
+            trade_dates = _frame_trade_dates(frame)
             raw_codes = frame.index.astype(str)
             lc_col = next((c for c in ('last_close', 'lastp1d', 'llastp', 'pre_close') if c in frame), None)
             lc_arr = pd.to_numeric(frame[lc_col], errors='coerce').to_numpy(dtype=np.float64) if lc_col else None
@@ -876,6 +887,9 @@ class TideDay:
         good_secs = secs[good_pos]
         good_px = px[good_pos]
         good_slots, slot_ok = _slots_from_minutes(good_secs // 60)
+        if slot_ok.any():
+            # 先记实时报价时钟，分钟缓存内已有较新 bar 也不会掩盖实盘连接状态。
+            self.last_live_quote = max(self.last_live_quote, int(good_secs[slot_ok].max()))
 
         # 严格单调门禁：在更新任何基线（prev_close / day_open / _live_cum_vol / _live_cum_amt）之前拦截乱序或重复帧
         fresh = good_secs > self._live_last_sec[good_idx]
@@ -1909,6 +1923,7 @@ class TideDay:
             sizes=self.sizes,
             latest=self.latest,
             last_quote=self.last_quote,
+            last_live_quote=self.last_live_quote,
             live=self.live_count,
             start=self.start,
             version=self.version,
@@ -1969,6 +1984,21 @@ class TideDay:
         )
 
 
+def _frame_trade_dates(frame):
+    """纯时分秒只采用逐股日期或来源声明的日期。"""
+    attrs = frame.attrs
+    packet_date = str(attrs.get('_ipc_quote_trade_date', attrs.get('trade_date')) or '')[:10]
+    dates = None
+    for col in ('trade_date', 'dt'):
+        if col in frame:
+            values = frame[col].astype(str).str.strip().str[:10]
+            values = values.where(values.str.fullmatch(r'\d{4}-\d{2}-\d{2}'))
+            dates = values if dates is None else dates.fillna(values)
+            if not dates.hasnans:
+                return dates
+    return packet_date if dates is None else dates.fillna(packet_date)
+
+
 def _extract_frame_subset(frame: Any) -> Any:
     if frame is None or getattr(frame, 'empty', True):
         return None
@@ -1978,7 +2008,7 @@ def _extract_frame_subset(frame: Any) -> Any:
         c
         for c in (
             'ticktime', 'trade', 'close', 'price', 'open', 'low', 'high',
-            'volume', 'vol', 'vol_ratio', 'amount', 'amount_yuan', 'trade_date',
+            'volume', 'vol', 'vol_ratio', 'amount', 'amount_yuan', 'trade_date', 'dt',
             'last_close', 'lastp1d', 'llastp', 'pre_close',
         )
         if c in frame.columns
@@ -2019,7 +2049,7 @@ def _frame_has_today(frame: Any, today: str, now: float) -> bool:
         if 'ticktime' not in frame:
             return False
         ticks = frame['ticktime']
-        dates = frame.get('trade_date', frame.attrs.get('trade_date', ''))
+        dates = _frame_trade_dates(frame)
         col = next((name for name in ('trade', 'close', 'price') if name in frame), None)
         if col is None:
             return False
@@ -2053,6 +2083,7 @@ class TideSource:
         self.signature = self.model = self.last_frame = None
         self.cache = {}
         self.days = ()
+        self.cache_error = ''
         self._mem_cache_sig: Optional[Tuple[int, int]] = None
         self._industry_map: Optional[Dict[str, str]] = None
         self._industry_day: Optional[str] = None
@@ -2063,6 +2094,7 @@ class TideSource:
     def release_memory(self) -> None:
         """关闭窗口时释放大矩阵与缓存引用，下次打开自动重新加载。"""
         self.cache = {}
+        self.cache_error = ''
         self.signature = None
         self._mem_cache_sig = None
         self._industry_map = None
@@ -2106,7 +2138,7 @@ class TideSource:
         except Exception as exc:
             raise RuntimeError(f'系统交易日历判定失败: {exc}') from exc
 
-        reload = False
+        previous_cache_error = self.cache_error
         using_mem = False
         if self.memory_cache_provider is not None:
             # TK 同进程内存直连：持续检测轻量增长签名；缓存增长时触发增量补洞，绝不重建已有日模型
@@ -2119,27 +2151,35 @@ class TideSource:
                 or (requested and self.model.day != requested)
                 or (not requested and self.model.day != latest_trade_day and today not in self._live_frames_by_day)
             ):
-                old_sig = self._mem_cache_sig
                 self.cache = mem_cache
                 self.days = _extract_cache_days(mem_cache)
                 self._mem_cache_sig = mem_sig
                 self.signature = ('memory', mem_sig)
                 using_mem = True
-                reload = (self.model is None) or (old_sig is None) or (mem_sig != old_sig)
         if not using_mem and self.memory_cache_provider is None:
             path = self.path or default_cache_path()
-            signature = None
-            if path and Path(path).is_file():
-                stat = Path(path).stat()
-                signature = (path, stat.st_size, stat.st_mtime_ns)
-            reload = signature != self.signature
-            if reload:
-                cache = load_minute_cache(path) if signature else {}
-                if signature and not cache:
-                    raise ValueError('分钟缓存暂不可读，等待刷新')
-                self.cache = cache
-                self.days = _extract_cache_days(cache)
-                self.signature = signature
+            self.cache_error = ''
+            try:
+                if path:
+                    stat = Path(path).stat()
+                    signature = (path, stat.st_size, stat.st_mtime_ns, stat.st_ino)
+                    if signature != self.signature:
+                        cache = load_minute_cache(path)
+                        if cache and all(arr.ndim == 1 and {'time', 'close'}.issubset(arr.dtype.names or ())
+                                         for arr in cache.values()):
+                            days = _extract_cache_days(cache)
+                            self.cache = cache
+                            self.days = days
+                            self.signature = signature
+                        else:
+                            self.cache_error = '分钟缓存暂不可读'
+                elif self.signature is not None:
+                    self.cache_error = '分钟缓存暂不可用'
+            except FileNotFoundError:
+                if self.signature is not None:
+                    self.cache_error = '分钟缓存暂不可用'
+            except (OSError, TypeError, ValueError, OverflowError):
+                self.cache_error = '分钟缓存暂不可读'
 
         dates = tuple(
             day for day in self.days
@@ -2170,16 +2210,12 @@ class TideSource:
         switched_cached = False
         if self.model is not None and day == self.model.day:
             new = False
-            if reload and self.cache:
-                self.model.import_cache(self.cache, gap_fill_only=True)
         elif day in self._day_models:
             self.model = self._day_models.pop(day)
             self._day_models[day] = self.model
             self.last_frame = None
             new = False
             switched_cached = True
-            if reload and self.cache:
-                self.model.import_cache(self.cache, gap_fill_only=True)
         else:
             new = True
 
@@ -2212,8 +2248,11 @@ class TideSource:
             if oldest_day == day:
                 break
             self._day_models.pop(oldest_day, None)
-        if new:
-            model.import_cache(self.cache)
+        if self.cache and model._cache_signature != self.signature:
+            model.import_cache(self.cache, gap_fill_only=not new)
+            model._cache_signature = self.signature
+        last_live_quote = model.last_live_quote
+        if new or switched_cached:
             for hist_frame, hist_now in self._live_frames_by_day.get(day, ()):
                 model.import_frame(hist_frame, hist_now)
         if day == today and frame is not None:
@@ -2229,9 +2268,11 @@ class TideSource:
         except OSError as exc:
             warnings.warn(f'潮汐信号分片暂不可读 {day}: {exc}', RuntimeWarning)
             signals = prior_signals if self._signals.day == day else {}
-        if new or switched_cached or changed or force_snapshot or signals is not prior_signals:
+        if (new or switched_cached or changed or force_snapshot or signals is not prior_signals
+                or last_live_quote != model.last_live_quote or previous_cache_error != self.cache_error):
             snapshot = model.snapshot(reuse_buffers=self.reuse_snapshot_buffers)
             snapshot['signals'] = signals
+            snapshot['cache_error'] = self.cache_error
             observed = model.stamps[:max(0, model.latest + 1)] >= 0
             snapshot['sample_minutes'] = int(np.count_nonzero(observed.any(axis=1)))
             snapshot['sample_stocks'] = int(np.count_nonzero(observed.any(axis=0)))

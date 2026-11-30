@@ -9037,7 +9037,8 @@ class ATSMainWindow(QMainWindow):
                 logger.warning('[ATSMainWindow] 潮汐磁吸把手恢复失败，尝试展开窗口')
                 dialog._magnetic_dock.show_normal_position(from_group_toggle=False)
                 return dialog
-            dialog.timer.setInterval(dialog._docked_refresh_interval_ms())
+            dialog._restore_stock_catch()
+            dialog.timer.setInterval(dialog._refresh_interval_ms())
             dialog.timer.start()
             dialog.refresh()
             return dialog

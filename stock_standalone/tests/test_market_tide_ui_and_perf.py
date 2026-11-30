@@ -487,6 +487,7 @@ def test_ats_tide_startup_dock_button_wakeup_and_reopen(tmp_path, monkeypatch):
     from PyQt6.QtWidgets import QMainWindow, QPushButton
     import ats.performance
     from ats.ui import market_tide_dialog as tide_module
+    from ats.ui import market_tide_stock_catch as catch_module
     from ats.ui.main_window import ATSMainWindow
     from tk_gui_modules import magnetic_dock
 
@@ -501,9 +502,11 @@ def test_ats_tide_startup_dock_button_wakeup_and_reopen(tmp_path, monkeypatch):
     source = TideSource(root=tmp_path, include_industry=False)
     source.refresh = lambda *a, **kw: (('2026-11-26',), frame)
     original = tide_module.MarketTideDialog
+    config_path = str(tmp_path / 'ui.json')
+    catch_module.save_config_node(catch_module._CONFIG_NODE, {'visible': True}, config_path=config_path)
 
     def factory(**kwargs):
-        return original(source=source, config_storage_path=str(tmp_path / 'ui.json'), **kwargs)
+        return original(source=source, config_storage_path=config_path, **kwargs)
 
     monkeypatch.setattr(tide_module, 'MarketTideDialog', factory)
     monkeypatch.setattr(ats.performance, 'ENABLED', False)
@@ -544,6 +547,7 @@ def test_ats_tide_startup_dock_button_wakeup_and_reopen(tmp_path, monkeypatch):
     assert dlg.is_hidden_state and not dlg.isVisible()
     assert dlg._magnetic_dock.handle is not None and dlg._magnetic_dock.handle.isVisible()
     assert dlg.frame is frame
+    assert dlg._stock_catch_window.isVisible() and dlg.timer.interval() == 3000
 
     QTest.mouseClick(dlg._magnetic_dock.handle, Qt.MouseButton.LeftButton)
     app.processEvents()

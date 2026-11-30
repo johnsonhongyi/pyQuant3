@@ -33,7 +33,7 @@ try:
 except Exception:
     get_app_root = get_conf_path = None
 
-from ats.fusion.market_tide import MINUTES, SPLIT, TideSource, _LiveQuoteBatch, minute_label
+from ats.fusion.market_tide import MINUTES, SPLIT, TideSource, _LiveQuoteBatch, _frame_trade_dates, minute_label
 from ats.fusion.tide_discovery import (
     SECTOR_TIERS, SIGNAL_LABELS, STOCK_PHASES, STOCK_TIERS,
     discovery_rank, industry_launch_candidates, recent_launches, signal_at, signals_at,
@@ -3580,7 +3580,10 @@ class MarketTideDialog(QDialog):
         self._detail_stock_cb = detail_stock_cb
         self._revision_provider = revision_provider
         self._last_ingested_rev: Optional[int] = None
+        self._active_read_revision: Optional[int] = None
+        self._ipc_refresh_pending = False
         self._last_heartbeat_ts: float = 0.0
+        self._read_error = ''
         self._last_window_title: str = ''
         if config_storage_path:
             self._config_storage_path = str(config_storage_path)
@@ -4556,7 +4559,7 @@ class MarketTideDialog(QDialog):
         if self.live_water_btn.isChecked():
             self._refresh_live_water()
 
-    def _open_stock_catch(self):
+    def _open_stock_catch(self, *, activate=True):
         window = self._stock_catch_window
         if window is None:
             window = StockCatchDialog(_stock_state, self._config_storage_path, self)
@@ -4569,24 +4572,41 @@ class MarketTideDialog(QDialog):
             view.customContextMenuRequested.connect(lambda pos: self._show_stock_context_menu(pos, view))
             window.favorite_toggled.connect(self._toggle_tide_favorite)
             window.current_row_changed.connect(lambda index: self._on_stock_current_changed(index, None, view))
+        window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate)
         window.show()
-        window.raise_()
-        window.activateWindow()
+        if activate:
+            window.raise_()
+            window.activateWindow()
         window.model.set_favorites(self._tide_favorite_codes)
         self._update_stock_catch()
         window.save()
 
+    def _restore_stock_catch(self, *, reopening=False):
+        if (reopening or self._stock_catch_window is None) and StockCatchDialog.restore_visible(self._config_storage_path):
+            self._open_stock_catch(activate=False)
+
+    def _stock_catch_visible(self):
+        return self._stock_catch_window is not None and self._stock_catch_window.isVisible()
+
     def _update_stock_catch(self):
-        window = self._stock_catch_window
-        if window is None or not window.isVisible():
+        if not self._stock_catch_visible():
             return
-        if self._multiday_linked:
+        frame = self.frame
+        if frame is None:
+            mode = ''
+        elif self._multiday_linked:
             mode = '多日回放'
         elif self.follow.isChecked() and not self.day.currentData():
             mode = '跟随最新'
+            freshness = self._quote_mode(frame, self.slider.value())
+            if freshness != '盘中行情':
+                mode += ' · ' + freshness
         else:
             mode = '单日回放'
-        window.update_frame(self.frame, self.slider.value(), mode)
+        problem = '行情读取失败' if self._read_error else (frame or {}).get('cache_error', '')
+        if problem:
+            mode = f'{mode} · {problem}' if mode else problem
+        self._stock_catch_window.update_frame(frame, self.slider.value(), mode)
 
     def _refresh_live_water(self):
         if self._closing:
@@ -4836,6 +4856,11 @@ class MarketTideDialog(QDialog):
             sec = 45.0
         return max(10000, int(round(max(10.0, sec) * 1000.0)))
 
+    def _refresh_interval_ms(self):
+        if self.is_hidden_state and not self._stock_catch_visible():
+            return self._docked_refresh_interval_ms()
+        return 3000
+
     def showEvent(self, event):
         was_closed = self._closing
         self._closing = False
@@ -4848,9 +4873,8 @@ class MarketTideDialog(QDialog):
             self.status.setText('正在读取全局潮汐行情…')
         docked = bool(getattr(self, 'is_hidden_state', False))
         if self.isVisible() and not docked:
-            if (was_closed or self._stock_catch_window is None) and StockCatchDialog.restore_visible(self._config_storage_path):
-                self._open_stock_catch()
-            self.timer.setInterval(3000)
+            self._restore_stock_catch(reopening=was_closed)
+            self.timer.setInterval(self._refresh_interval_ms())
             self.timer.start()
             if self.anchor_edge and not self.hover_timer.isActive():
                 self.hover_timer.start()
@@ -4860,15 +4884,15 @@ class MarketTideDialog(QDialog):
             self.refresh()
         elif docked:
             # 启动即磁吸停靠时也在后台跟随系统 cct.duration_sleep_time 低频加载/保鲜，更新磁吸把手
-            self.timer.setInterval(self._docked_refresh_interval_ms())
+            self.timer.setInterval(self._refresh_interval_ms())
             self.timer.start()
             if self.frame is None:
                 self.refresh()
 
     def hideEvent(self, event):
         docked = bool(getattr(self, 'is_hidden_state', False)) and not self._closing
-        if docked:
-            self.timer.setInterval(self._docked_refresh_interval_ms())
+        if docked or (not self._closing and self._stock_catch_visible()):
+            self.timer.setInterval(self._refresh_interval_ms())
             if not self.timer.isActive():
                 self.timer.start()
         else:
@@ -4880,6 +4904,8 @@ class MarketTideDialog(QDialog):
 
     def closeEvent(self, event):
         self._closing = True
+        self._ipc_refresh_pending = False
+        self._read_error = ''
         if self._stock_catch_window is not None:
             self._stock_catch_window.save()
             self._stock_catch_window.hide()
@@ -4925,6 +4951,7 @@ class MarketTideDialog(QDialog):
         self._multiday_prefetched = None
         self.epoch += 1
         self.frame = None
+        self._read_error = ''
         self._update_stock_catch()
         self._last_sector_sig = None
         self._last_stock_sig = None
@@ -4948,7 +4975,7 @@ class MarketTideDialog(QDialog):
         self.clock.setText('—')
         self.status.setText('读取所选交易日…')
         self.play.setChecked(False)
-        self.follow.setChecked(True)
+        self.follow.setChecked(not self.day.currentData())
         self.refresh()
 
     def _open_multiday(self):
@@ -5141,10 +5168,8 @@ class MarketTideDialog(QDialog):
             codes = raw_df.index.astype(str).to_numpy(copy=True)
             ticks = raw_df['ticktime'].to_numpy(copy=True)
             price = np.asarray(raw_df[p_col].to_numpy(copy=True), dtype=np.float64)
-            if 'trade_date' in raw_df.columns:
-                t_date = raw_df['trade_date'].astype(str).str[:10].to_numpy(copy=True)
-            else:
-                t_date = str((getattr(raw_df, 'attrs', {}) or {}).get('trade_date', '') or '')[:10]
+            dates = '' if np.issubdtype(ticks.dtype, np.datetime64) else _frame_trade_dates(raw_df)
+            t_date = dates if isinstance(dates, str) else dates.to_numpy(copy=True)
             op_arr = np.asarray(raw_df['open'].to_numpy(copy=True), dtype=np.float64) if 'open' in raw_df.columns else None
             lo_arr = np.asarray(raw_df['low'].to_numpy(copy=True), dtype=np.float64) if 'low' in raw_df.columns else None
             # 优先读取真实成交量列 vol，避免把 calc_indicators 虚拟量比 volume 当作成交量
@@ -5171,7 +5196,7 @@ class MarketTideDialog(QDialog):
                 for c in (
                     'ticktime', 'trade', 'close', 'price', 'open', 'low', 'high',
                     'volume', 'vol', 'vol_ratio', 'amount', 'amount_yuan',
-                    'trade_date', 'last_close', 'lastp1d', 'llastp', 'pre_close',
+                    'trade_date', 'dt', 'last_close', 'lastp1d', 'llastp', 'pre_close',
                 )
                 if c in raw_df.columns
             ]
@@ -5180,22 +5205,22 @@ class MarketTideDialog(QDialog):
             return safe_df
 
     def on_ipc_frame_updated(self, revision: Optional[int] = None) -> None:
-        """事件驱动接收 IPC 新帧通知：版本号未变化或隐藏停靠时不触发主线程拷贝。"""
-        if self._closing or not self.isVisible() or bool(getattr(self, 'is_hidden_state', False)):
+        """合并最新版本通知，读任务繁忙时保留下一次刷新。"""
+        if self._closing or ((not self.isVisible() or self.is_hidden_state) and not self._stock_catch_visible()):
             return
         if revision is not None and self.frame is not None and revision == self._last_ingested_rev:
             return
-        if not self._ipc_debounce_timer.isActive():
+        self._ipc_refresh_pending = True
+        if not self.busy and not self._ipc_debounce_timer.isActive():
             self._ipc_debounce_timer.start()
 
     def refresh(self, *, force: bool = False):
-        docked = bool(getattr(self, 'is_hidden_state', False))
-        if docked and not self._closing:
-            target_ms = self._docked_refresh_interval_ms()
-            if self.timer.interval() != target_ms:
-                self.timer.setInterval(target_ms)
-        if self._closing or self.busy or (not self.isVisible() and not docked):
+        if self._closing or self.busy or not (self.isVisible() or self.is_hidden_state or self._stock_catch_visible()):
             return
+        target_ms = self._refresh_interval_ms()
+        if self.timer.interval() != target_ms:
+            self.timer.setInterval(target_ms)
+        self._ipc_refresh_pending = False
 
         req_day = self.day.currentData() or ''
         if not force and self._multiday_linked and req_day and req_day < time.strftime('%Y-%m-%d'):
@@ -5225,21 +5250,23 @@ class MarketTideDialog(QDialog):
         ):
             # 帧版本未变更：绝对零拷贝跳过 _read_host_df()，仅每 15s 允许一次轻量信号/缓存心跳
             if (now_mono - self._last_heartbeat_ts) < 15.0:
+                if self.isVisible() and not self.is_hidden_state:
+                    self._status()
+                self._update_stock_catch()
                 return
             safe_df = None
             self._last_heartbeat_ts = now_mono
         else:
             safe_df = self._read_host_df()
-            if safe_df is not None:
-                self._last_ingested_rev = cur_rev
             self._last_heartbeat_ts = now_mono
 
-        need_snapshot = self.frame is None or (req_day and self.frame.get('day') != req_day)
-        self._start_read(req_day, safe_df, need_snapshot)
+        need_snapshot = bool(self._read_error) or self.frame is None or (req_day and self.frame.get('day') != req_day)
+        self._start_read(req_day, safe_df, need_snapshot, revision=cur_rev if safe_df is not None else None)
 
-    def _start_read(self, req_day, safe_df, need_snapshot):
+    def _start_read(self, req_day, safe_df, need_snapshot, *, revision=None):
         self.busy = True
         self.active_request = self.epoch
+        self._active_read_revision = revision
         self._job = _Read(
             self.source,
             req_day,
@@ -5252,15 +5279,18 @@ class MarketTideDialog(QDialog):
     def _received(self, payload):
         self.busy = False
         self._job = None
+        revision, self._active_read_revision = self._active_read_revision, None
         prefetching = self._multiday_prefetching
         self._multiday_prefetching = False
         if self._closing:
             if self.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose):
                 self.source.release_memory()
             return
-        docked = bool(getattr(self, 'is_hidden_state', False))
-        if not self.isVisible() and not docked:
+        docked = self.is_hidden_state
+        if not (self.isVisible() or docked or self._stock_catch_visible()):
             return
+        if self._ipc_refresh_pending and not self._ipc_debounce_timer.isActive():
+            self._ipc_debounce_timer.start()
         requested, dates, frame, error = payload
         if prefetching:
             pending = self._multiday_pending
@@ -5272,9 +5302,13 @@ class MarketTideDialog(QDialog):
         if self.active_request != self.epoch:
             self.refresh(force=True)
             return
+        self._read_error = error
         if error:
-            self.status.setText('行情读取失败 · ' + error)
+            self._status()
+            self._update_stock_catch()
             return
+        if revision is not None:
+            self._last_ingested_rev = revision
         if tuple(self.day.itemData(i) for i in range(1, self.day.count())) != dates:
             self.day.blockSignals(True)
             self.day.clear()
@@ -5290,7 +5324,7 @@ class MarketTideDialog(QDialog):
                 self._rebuild_sector_combo()
             self.slider.blockSignals(True)
             self.slider.setMaximum(max(0, frame['latest']))
-            if self.follow.isChecked():
+            if prior is None or self.follow.isChecked():
                 self.slider.setValue(self.slider.maximum())
             self.slider.blockSignals(False)
             applied = self._apply_multiday_position()
@@ -5300,8 +5334,9 @@ class MarketTideDialog(QDialog):
                 elif not applied:
                     self._draw()
             else:
-                # 磁吸隐藏态跳过重绘，只刷新标题与把手的全市场涨跌摘要
-                self._update_market_window_title(frame, self.slider.value())
+                self._update_stock_catch()
+        else:
+            self._update_stock_catch()
         if self.isVisible() and not docked:
             self._status()
         elif frame is not None:
@@ -5325,28 +5360,44 @@ class MarketTideDialog(QDialog):
         except Exception:
             pass
 
+    @staticmethod
+    def _quote_mode(frame, slot):
+        if frame['latest'] < 0:
+            return '等待分钟行情'
+        now = time.time()
+        local_now = time.localtime(now)
+        if frame['day'] != time.strftime('%Y-%m-%d', local_now) or time.strftime('%H:%M', local_now) >= '15:00':
+            return '盘后回放'
+        if slot < frame['latest']:
+            return '盘中回放'
+        live_quote = frame.get('last_live_quote', frame['last_quote'] if frame.get('live') else -1)
+        if live_quote < 0:
+            return '等待实时行情'
+        return '行情滞后' if now - frame['start'] - live_quote > 300 else '盘中行情'
+
     def _status(self):
+        if self._read_error:
+            self.status.setText('行情读取失败 · ' + self._read_error)
+            return
         if self.frame is None:
             return
         d = self.frame
+        cache_note = f" · {d['cache_error']}" if d.get('cache_error') else ''
         if d['latest'] < 0:
-            self.status.setText(d['day'] + ' · 缺少可见分钟行情')
+            self.status.setText(d['day'] + ' · 缺少可见分钟行情' + cache_note)
             return
         quote = d['start'] + d['last_quote']
-        lag = int(time.time() - quote)
-        replay = self.slider.value() < d['latest']
-        mode = (
-            '盘后回放'
-            if d['day'] != time.strftime('%Y-%m-%d') or time.strftime('%H:%M') >= '15:00'
-            else ('盘中回放' if replay else '行情滞后' if lag > 300 else '盘中行情')
-        )
+        mode = self._quote_mode(d, self.slider.value())
+        live_quote = d.get('last_live_quote', -1)
+        live_note = (f" · 实时报价 {time.strftime('%H:%M:%S', time.localtime(d['start'] + live_quote))}"
+                     if live_quote >= 0 and live_quote != d['last_quote'] else '')
         mv = int(d['market_valid'][self.slider.value()]) if d.get('market_valid') is not None else 0
         opening_note = ' · 等待当日采样' if self._multiday_linked and not mv and self.slider.value() < REPLAY_OPENING_MINUTES else ''
         tdx_label = (f" · TDX {str(d.get('tdx_captured_at'))[:10]}" if d.get('tdx_captured_at') else
                      ' · 通达信名册等待可用于该日的快照' if d.get('tdx_enabled') else '')
         self.status.setText(
-            f"{d['day']} · {mode} · 分钟缓存{' + ATS 实时' if d['live'] else ''} · "
-            f"最近报价 {time.strftime('%H:%M:%S', time.localtime(quote))} · "
+            f"{d['day']} · {mode} · 分钟缓存{' + ATS 报价' if live_quote >= 0 or d['live'] else ''}{cache_note} · "
+            f"最近报价 {time.strftime('%H:%M:%S', time.localtime(quote))}{live_note} · "
             f"有效 {mv} 股{opening_note} · 当日采样 {d.get('sample_minutes', '—')}/{len(MINUTES)}分 "
             f"{d.get('sample_stocks', '—')}/{d.get('sample_total', '—')}股 · 参考名册 {d['roster']}{tdx_label}"
         )
@@ -5396,6 +5447,9 @@ class MarketTideDialog(QDialog):
                 except Exception:
                     pass
             self.play.setChecked(False)
+            if self.day.currentData():
+                self.day.setCurrentIndex(0)
+                return
             at_tail = self.slider.value() == self.slider.maximum()
             self.slider.setValue(self.slider.maximum())
             if linked and at_tail:

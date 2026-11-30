@@ -458,6 +458,7 @@ class IPCBridge:
                                         "source_version": body.get("source_version"),
                                         "sync_session": body.get("sync_session"),
                                         "trade_date": body.get("trade_date") or today_str,
+                                        "_ipc_quote_trade_date": body.get("trade_date") or df_payload.attrs.get("trade_date"),
                                         "sector_version": body.get("sector_version"),
                                         "sector_data": body.get("sector_data"),
                                         "next_day_watch": body.get("next_day_watch"),

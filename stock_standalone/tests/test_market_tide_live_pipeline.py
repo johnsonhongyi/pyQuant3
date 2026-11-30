@@ -142,8 +142,9 @@ def test_live_pipeline_pkl_reload_never_destroys_model_or_live_amounts(tmp_path)
         index=codes,
     )
     df2.attrs["trade_date"] = day
+    pkl_path.write_bytes(b'unreadable minute cache')
     _, snap2 = src.refresh(day, frame=df2, now_ts=d_cur + 578 * 60 + 45)
-    assert snap2 is not None
+    assert snap2['cache_error'] and snap2['last_live_quote'] == 578 * 60 + 40
     amt_slot8 = float(src.model.raw_amt[8, 0])
     assert abs(amt_slot8 - 20700.0) < 1e-3
 
@@ -165,7 +166,7 @@ def test_live_pipeline_pkl_reload_never_destroys_model_or_live_amounts(tmp_path)
     assert src.model is model_ref  # 绝未销毁重建！
     assert abs(float(src.model.raw_amt[8, 0]) - 20700.0) < 1e-3  # 实盘精准成交额完整保留
     assert src.model.stamps[6, 0] > 0  # 空洞槽已被补齐
-    assert snap3 is not None
+    assert not snap3['cache_error'] and snap3['last_live_quote'] == snap2['last_live_quote']
 
 
 def test_same_minute_multi_frame_accumulates_volume_and_amount():
@@ -271,10 +272,22 @@ def test_ats_dialog_revision_gate_skips_redundant_copies(tmp_path):
     assert provider_calls[0] == calls_after_init  # 同版本号 0 拷贝跳过
 
     rev_box[0] = 2
+
+    def temporarily_unavailable(*_args, **_kwargs):
+        raise OSError('temporary tide read error')
+
+    startup_refresh = src.refresh
+    src.refresh = temporarily_unavailable
     dlg.refresh()
     QThreadPool.globalInstance().waitForDone(2000)
     app.processEvents()
     assert provider_calls[0] == calls_after_init + 1  # 新版本触发 1 次读取
+    assert dlg._last_ingested_rev == 1
+    src.refresh = startup_refresh
+    dlg.refresh()
+    QThreadPool.globalInstance().waitForDone(2000)
+    app.processEvents()
+    assert dlg._last_ingested_rev == 2 and provider_calls[0] == calls_after_init + 2
     dlg.close()
 
 
@@ -824,6 +837,16 @@ def test_tide_packet_date_conflict_uses_quote_date_through_heartbeat(tmp_path):
         dates, _ = source.refresh('', now_ts=now + 15)
         assert source.model is prior_model and prior_model.latest >= 0 and dates == (previous,)
         frame.loc[codes[1], 'ticktime'] = '09:35:10'
+        frame['dt'] = [previous, previous]
+        dates, _ = deliver()
+        assert dates == (previous,)
+        del frame['dt']
+        frame.attrs['_ipc_quote_trade_date'] = None  # IPC 仅填充了接收日期
+        frame.loc[codes[1], 'ticktime'] = '09:35:10.123456'
+        dates, _ = deliver()
+        assert dates == (previous,)
+        frame.loc[codes[1], 'ticktime'] = day + ' 09:35:10'
+        frame['ticktime'] = pd.to_datetime(frame['ticktime'])
         dates, _ = deliver()
         assert dates[0] == day and source.model.day == day
         assert np.isnan(source.model.raw[5, 0]) and source.model.raw[5, 1] == 10.
