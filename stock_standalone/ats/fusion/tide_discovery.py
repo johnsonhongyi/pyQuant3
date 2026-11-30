@@ -332,7 +332,38 @@ def signals_at(frame, slot, code):
 
 
 def signal_at(frame, slot, code):
-    return max(signals_at(frame, slot, code), key=lambda event: (event[1], event[0]), default=None)
+    return max((event for event in signals_at(frame, slot, code) if event[1] > 0),
+               key=lambda event: (event[1], event[0]), default=None)
+
+
+TIDE_CONFIRMED_LABEL = '盘口影子确认'
+TIDE_CONFIRMED_KIND = 'V3_SHADOW_SHADOW_ENTRY'
+
+
+def latest_shadow_signal(frame, slot, code):
+    return max((event for event in signals_at(frame, slot, code) if event[2] == 'SHADOW'),
+               key=lambda event: event[0], default=None)
+
+
+def tide_voice_played_at(frame, slot, code):
+    start = frame.get('start')
+    minutes = frame.get('minutes')
+    if start is None or minutes is None:
+        return None
+    cutoff = start + int(minutes[slot]) * 60 + 59
+    entries = frame.get('signals', {}).get(code, ())
+    end = bisect_right(entries, (cutoff, 99))
+    window = entries[:end]
+    voice_ts = next((event[0] for event in reversed(window) if event[2] == 'TIDE_VOICE'), None)
+    if voice_ts is None:
+        return None
+    confirm_ts = next(
+        (event[0] for event in reversed(window) if event[2] == 'SHADOW' and event[4] == TIDE_CONFIRMED_KIND),
+        None,
+    )
+    if confirm_ts is not None and voice_ts < confirm_ts - 1.0:
+        return None
+    return voice_ts
 
 
 def recent_launches(frame, slot):
@@ -473,6 +504,8 @@ class TideSignalSource:
             return None
         if str(source).lower() == 'v3_strategy':
             tier = 'SHADOW'
+        if source == 'tide_voice' and tier == 'VOICE_RECEIPT' and kind == 'SUCCESS':
+            return 0, 'TIDE_VOICE', '已播报'
         return (SIGNAL_ORDER[tier], tier, str(kind or '')) if tier in SIGNAL_ORDER else None
 
     def _project_spool(self, row):

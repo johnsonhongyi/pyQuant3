@@ -279,6 +279,44 @@ def test_frozen_pullback_depth_and_t1_shadow_exit():
     assert [e.state for e in life.advance('2026-11-30', 86510, [], quote(trade=9.8, bid1=9.79, bid1_vol=90))] == ['SHADOW_EXIT']
 
 
+def test_tide_pullback_without_prior_price_above_band_stays_unconfirmed():
+    life = TideV3Lifecycle()
+    day = '2026-11-27'
+    dec = _decision()
+    rows = {dec.code: dict(trade=9.89, ask1=10.05, ask1_vol=50, sample_amount=1000)}
+    assert life.advance(day, 10, [dec], rows) == []
+    rows[dec.code]['trade'] = 10.05
+    assert [e.state for e in life.advance(day, 20, [dec], rows)] == ['WAIT_PULLBACK', 'PRICE_ONLY']
+    rows[dec.code]['sample_amount'] = 500
+    assert life.advance(day, 30, [dec], rows) == []
+
+
+def test_tide_launch_checks_secondary_sector(monkeypatch):
+    day = '2026-11-27'
+    model = TideDay(day, {'688037': ('芯源微', '板块一'), '688652': ('京仪装备', '板块二')}, '2026-11-26')
+    model.groups = (np.array([0, 1]), np.array([0]))
+    slot = 8
+    sec = int(MINUTES[slot]) * 60 + 1
+    model.prices[slot, 0] = 10.05
+    model.day_pct_stock[slot, 0] = 2
+    model.stamps[slot, 0] = sec
+    structure = model.structure
+    structure._seen[slot, 0] = sec
+    structure.stock_wave[slot, 0] = slot - 1
+    structure.stock_score[slot, 0] = 30
+    structure.sector_phase[slot, :2] = [0, 2]
+    captured = {}
+
+    def capture(quotes, contexts, *args):
+        captured.update(contexts)
+        return []
+
+    monkeypatch.setattr(tide_v3_shadow, 'evaluate_v3_entry_routes', capture)
+    TideV3Workflow().step(model, {}, slot, now=model.start + sec,
+                          roles={'688037': {'is_capacity_core': True}})
+    assert captured['688037']['routes'] == ['tide_launch']
+
+
 def test_timeout_and_shadow_spool_never_become_p1():
     life = TideV3Lifecycle()
     day = '2026-11-27'
@@ -303,7 +341,9 @@ def test_shadow_checkpoint_retries_after_restart(tmp_path, monkeypatch):
     path = tmp_path / 'state.json'
     day = '2026-11-27'
     dec = _decision('ACTIONABLE')
-    worker = TideV3LiveWorker(path)
+    notified = []
+    notify = lambda event, ts: notified.append((event.state, ts))
+    worker = TideV3LiveWorker(path, on_confirmed=notify)
     model = SimpleNamespace(latest=20)
     monkeypatch.setattr(tide_v3_shadow, 'record_v3_shadow_decisions', lambda *args, **kwargs: 0)
     worker.workflow.step = lambda *args, **kwargs: worker.workflow.lifecycle.advance(
@@ -313,7 +353,7 @@ def test_shadow_checkpoint_retries_after_restart(tmp_path, monkeypatch):
     saved = json.loads(path.read_text(encoding='utf-8'))
     assert saved['pending'][0]['events'][0]['state'] == 'SHADOW_ENTRY'
 
-    worker = TideV3LiveWorker(path)
+    worker = TideV3LiveWorker(path, on_confirmed=notify)
     next_day = '2026-11-30'
     worker.workflow.step = lambda *args, **kwargs: worker.workflow.lifecycle.advance(
         next_day, 90000, [], {dec.code: dict(trade=9.8, bid1=9.79, bid1_vol=60)},
@@ -327,7 +367,26 @@ def test_shadow_checkpoint_retries_after_restart(tmp_path, monkeypatch):
     monkeypatch.setattr(tide_v3_shadow, 'record_v3_shadow_decisions', sink)
     worker._step_and_record(model, 90000, next_day, {}, {}, None, {})
     assert written == [(day, 'SHADOW_ENTRY'), (next_day, 'EXIT_WATCH'), (next_day, 'SHADOW_EXIT')]
+    assert notified == []
     assert json.loads(path.read_text(encoding='utf-8'))['pending'] == []
+
+
+def test_tide_voice_uses_only_new_persisted_confirmation(tmp_path, monkeypatch):
+    notified = []
+    day = '2026-11-27'
+    now = time.mktime(time.strptime(day + ' 10:00', '%Y-%m-%d %H:%M'))
+    worker = TideV3LiveWorker(
+        tmp_path / 'state.json',
+        on_confirmed=lambda event, ts: notified.append((event.state, event.code, ts)),
+    )
+    monkeypatch.setattr(tide_v3_shadow, 'record_v3_shadow_decisions', lambda events, *a, **kw: len(events))
+    decision = _decision('SHADOW_ENTRY')
+    model = SimpleNamespace(latest=20)
+    worker.workflow.step = lambda *a, **kw: [_decision('PRICE_ONLY'), decision]
+    book = {decision.code: {'ts': now - 3}}
+    worker._step_and_record(model, now, day, book, {}, None, {})
+    worker._step_and_record(model, now, day, book, {}, None, {})
+    assert notified == [('SHADOW_ENTRY', decision.code, now - 3)]
 
 
 def test_a_routes_require_verified_same_clock_amount_and_completed_reclaim_bars():
@@ -401,3 +460,213 @@ def test_a_routes_require_verified_same_clock_amount_and_completed_reclaim_bars(
     no_amt_ctx = {'routes': []}
     workflow._support_context(model, no_amt_cache, slot, 0, 0, rows[c0], no_amt_ctx, roles, seconds)
     assert no_amt_ctx['routes'] == []
+
+
+@pytest.mark.parametrize('outcome', ['SUCCESS', 'FAILED', 'TIMEOUT'])
+def test_tide_voice_event_claim_and_playback_receipt(monkeypatch, tmp_path, outcome):
+    import win32com.client
+
+    import alert_manager
+    from ats.fusion import tide_voice
+    class Speaker:
+        def Speak(self, text, flags):
+            if outcome == 'FAILED':
+                raise RuntimeError('no audio output')
+
+        def WaitUntilDone(self, timeout):
+            return outcome == 'SUCCESS' or timeout == 150
+
+        def GetAudioOutputs(self):
+            return SimpleNamespace(Count=0)
+
+    ledger = UnifiedSignalLedger(tmp_path / 'ledger.db')
+    monkeypatch.setattr(tide_voice, 'get_unified_ledger', lambda: ledger)
+    monkeypatch.setattr(win32com.client, 'Dispatch', lambda name: Speaker())
+    monkeypatch.setattr(alert_manager.AlertManager, '_instance', None)
+    speak = alert_manager._speak_sapi
+    monkeypatch.setattr(alert_manager, '_speak_sapi', lambda *args: speak(*args, max_timeout=0))
+    manager = alert_manager.AlertManager()
+    ids = [f'v3:2026-11-30:688037:B:{wave}:SHADOW_ENTRY' for wave in (8, 9)]
+    late_id = 'v3:2026-11-30:688037:B:10:SHADOW_ENTRY'
+    path = ledger.spool_dir / 'spool_tk_tide_voice_2026-11-30.jsonl'
+    try:
+        for event_id in (ids[0], ids[0], ids[1]):
+            tide_voice.announce_event(manager, '潮汐语音测试', '688037', event_id, '2026-11-30', time.time() + 10)
+        tide_voice.announce_event(manager, '潮汐语音测试', '688037', late_id, '2026-11-30', time.time() - 1)
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+            if sum(row['signal_kind'] == outcome and row['detail']['signal_event_id'] in ids
+                   for row in rows) == 2:
+                break
+            time.sleep(.02)
+        for event_id in ids:
+            records = [row for row in rows if row['detail']['signal_event_id'] == event_id]
+            assert [row['signal_kind'] for row in records] == ['QUEUED', 'START', outcome]
+            assert [row['ts'] for row in records] == sorted(row['ts'] for row in records)
+            assert records[-1]['detail']['reason'] == {
+                'SUCCESS': None, 'FAILED': 'no audio output', 'TIMEOUT': 'sapi_wait_timeout',
+            }[outcome]
+        stale = [row for row in rows if row['detail']['signal_event_id'] == late_id]
+        assert [row['signal_kind'] for row in stale] == ['TIMEOUT']
+        assert stale[0]['detail']['reason'] == 'enqueue_deadline'
+    finally:
+        manager.stop()
+
+
+def test_tide_capture_round_trips_source_clock_and_l1(tmp_path):
+    from ats.fusion.tide_l1_capture import read_batch, write_batch
+
+    day, now = '2026-11-30', 1796014801.25
+    code = '688037'
+    book = {code: {'ask1': 10.02, 'ask1_vol': 31, 'bid1': 10.01, 'bid1_vol': 21, 'ts': now - 0.5}}
+    frame = pd.DataFrame({'ticktime': [now - 0.5], 'trade_date': [day], 'ask1': [10.02],
+                          'ask1_vol': [31]}, index=[code])
+    path = write_batch(tmp_path, frame, now, day, book, {code: {'is_capacity_core': True}},
+                       None, {}, 'test')
+    batch = read_batch(path)
+    pd.testing.assert_frame_equal(batch['frame'], frame)
+    assert batch['book'] == book
+    assert batch['received_at'] == now
+    assert batch['capacity_core'] == [code]
+
+
+def test_tide_live_worker_uses_native_sina_l1_and_explicit_trade_date(tmp_path):
+    from ats.fusion.tide_l1_capture import read_batch
+
+    day = '2026-11-30'
+    start = time.mktime(time.strptime(day, '%Y-%m-%d'))
+    model = SimpleNamespace(day=day, start=start, latest=33, _parse_tick_seconds=TideDay._parse_tick_seconds)
+    worker = TideV3LiveWorker(tmp_path / 'state.json', enable_tdx=False, capture_l1=True)
+    worker.source = SimpleNamespace(refresh=lambda *args, **kwargs: None, model=model)
+    observed = []
+    worker._step_and_record = lambda model, now, day, book, *args: observed.append(book)
+    frame = pd.DataFrame({'ticktime': ['10:03:00', '10:03:00'], 'dt': [day, '2026-11-27'],
+                          'a1': [10.02, 9.02], 'a1_v': [31, 21], 'b1': [10.01, 9.01], 'b1_v': [21, 11]},
+                         index=['688037', '688652'])
+    worker.run(frame, start + 36185, day, {}, None, {})
+    book = {'688037': {'ts': start + 36180, 'ask1': 10.02, 'ask1_vol': 31,
+                       'bid1': 10.01, 'bid1_vol': 21}}
+    assert observed == [book]
+    path = next((tmp_path / 'l1' / day).glob('*.json.gz'))
+    assert read_batch(path)['book'] == book
+
+
+def test_tide_bus_recorder_covers_both_sessions_without_strategy(tmp_path, monkeypatch):
+    from ats.fusion.tide_l1_capture import TideL1Recorder, read_batch
+    from JohnsonUtil import commonTips as cct
+
+    day = '2026-11-30'
+    monkeypatch.setattr(cct, 'get_day_istrade_date', lambda value: value == day)
+    recorder = TideL1Recorder(tmp_path)
+    try:
+        for clock in ('09:29:59', '09:30:00', '11:30:59', '12:00:00', '13:00:00', '15:00:59', '15:01:00'):
+            now = time.mktime(time.strptime(f'{day} {clock}', '%Y-%m-%d %H:%M:%S'))
+            frame = pd.DataFrame({'ticktime': [now], 'a1': [10.02], 'a1_v': [31]}, index=['688037'])
+            recorder.offer(frame, now)
+            if recorder.pending is not None:
+                recorder.pending.result(timeout=5)
+    finally:
+        recorder.close()
+    batches = [read_batch(path) for path in sorted((tmp_path / day).glob('*.json.gz'))]
+    clocks = [time.strftime('%H:%M:%S', time.localtime(batch['received_at'])) for batch in batches]
+    assert clocks == ['09:30:00', '11:30:59', '13:00:00', '15:00:59']
+    assert all(batch['book']['688037']['ask1_vol'] == 31 for batch in batches)
+
+
+def test_tide_alert_poller_filters_stale_replay_and_respects_tk_voice_silent(tmp_path):
+    from ats.fusion.tide_alerts import TideAlertPoller
+
+    day = '2026-11-30'
+    now = time.mktime(time.strptime(f'{day} 10:05:00', '%Y-%m-%d %H:%M:%S'))
+    shadow_spool = tmp_path / f'spool_tk_v3_shadow_{day}.jsonl'
+    voice_spool = tmp_path / f'spool_tk_tide_voice_{day}.jsonl'
+
+    ev_silent = 'v3:2026-11-30:688037:B:10:SHADOW_ENTRY'
+    ev_fallback = 'v3:2026-11-30:300502:A1:11:SHADOW_ENTRY'
+    voice_spool.write_text(
+        json.dumps({
+            'event_id': f'{ev_silent}:voice:QUEUED',
+            'trade_date': day,
+            'source': 'tide_voice',
+            'priority_tier': 'VOICE_RECEIPT',
+            'signal_kind': 'QUEUED',
+            'detail': {'signal_event_id': ev_silent},
+        }) + '\n',
+        encoding='utf-8',
+    )
+    rows = [
+        {'event_id': ev_silent, 'trade_date': day, 'ts': now - 2.0, 'source': 'v3_strategy',
+         'code': '688037', 'name': '芯源微', 'signal_kind': 'V3_SHADOW_SHADOW_ENTRY', 'price': 99.5, 'detail': {}},
+        {'event_id': ev_fallback, 'trade_date': day, 'ts': now - 1.0, 'source': 'v3_strategy',
+         'code': '300502', 'name': '新易盛', 'signal_kind': 'V3_SHADOW_SHADOW_ENTRY', 'price': 190.0, 'detail': {}},
+        {'event_id': 'stale-1', 'trade_date': day, 'ts': now - 30.0, 'source': 'v3_strategy',
+         'code': '002281', 'name': '光迅科技', 'signal_kind': 'V3_SHADOW_SHADOW_ENTRY', 'price': 80.0, 'detail': {}},
+        {'event_id': 'replay-1', 'trade_date': day, 'ts': now - 1.0, 'source': 'replay_audit',
+         'code': '000001', 'name': '平安银行', 'signal_kind': 'V3_SHADOW_SHADOW_ENTRY', 'price': 10.0, 'detail': {}},
+        {'event_id': 'price-only-1', 'trade_date': day, 'ts': now - 1.0, 'source': 'v3_strategy',
+         'code': '600000', 'name': '浦发银行', 'signal_kind': 'V3_SHADOW_PRICE_ONLY', 'price': 9.0, 'detail': {}},
+    ]
+    shadow_spool.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n', encoding='utf-8')
+
+    received = []
+    poller = TideAlertPoller(lambda rec, *, silent=False: received.append((rec['event_id'], silent)),
+                             spool_dir=str(tmp_path))
+    assert poller.poll(now=now) == 2
+    assert received == [(ev_silent, True), (ev_fallback, False)]
+    assert poller.poll(now=now + 1.0) == 0
+
+
+def test_alert_notifier_silent_skips_voice_but_keeps_toast(monkeypatch):
+    from ats.alert_notifier import AlertNotifier
+
+    notifier = AlertNotifier.get_instance()
+    spoken = []
+    monkeypatch.setattr(notifier, 'is_voice_enabled', lambda: True)
+    monkeypatch.setattr(notifier, 'is_toast_enabled', lambda: False)
+    monkeypatch.setattr(notifier, '_speak_text', lambda text: spoken.append(text))
+
+    notifier._notify_queue.clear()
+    notifier._is_busy = False
+    notifier.notify_special_signal(
+        code='688037', name='芯源微', reason='潮汐影子确认 | 卖一有量',
+        is_force=True, source='潮汐捕手', alert_only=True, silent=True,
+    )
+    if notifier._notify_queue:
+        notifier._process_queue()
+    assert spoken == []
+
+    notifier._is_busy = False
+    notifier.notify_special_signal(
+        code='300502', name='新易盛', reason='潮汐影子确认 | 卖一有量',
+        is_force=True, source='潮汐捕手', alert_only=True, silent=False,
+    )
+    if notifier._notify_queue:
+        notifier._process_queue()
+    assert spoken == ['潮汐影子确认，新易盛，卖一有量']
+    notifier._is_busy = False
+    notifier._notify_queue.clear()
+
+
+def test_tide_voice_played_at_isolates_later_unplayed_confirmation():
+    from ats.fusion.tide_discovery import TIDE_CONFIRMED_KIND, tide_voice_played_at
+
+    day = '2026-11-30'
+    start = time.mktime(time.strptime(f'{day} 00:00:00', '%Y-%m-%d %H:%M:%S'))
+    minutes = [570, 580, 780]  # 09:30, 09:40, 13:00
+    t_am_confirm = start + 570 * 60 + 10
+    t_am_voice = start + 570 * 60 + 15
+    t_pm_confirm = start + 780 * 60 + 10
+    frame = {
+        'start': start,
+        'minutes': minutes,
+        'signals': {
+            '688037': (
+                (t_am_confirm, 2, 'SHADOW', 'v3_strategy', TIDE_CONFIRMED_KIND),
+                (t_am_voice, 0, 'TIDE_VOICE', 'tide_voice', '已播报'),
+                (t_pm_confirm, 2, 'SHADOW', 'v3_strategy', TIDE_CONFIRMED_KIND),
+            ),
+        },
+    }
+    assert tide_voice_played_at(frame, 1, '688037') == t_am_voice
+    assert tide_voice_played_at(frame, 2, '688037') is None

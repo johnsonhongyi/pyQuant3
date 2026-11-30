@@ -243,7 +243,8 @@ def test_multiday_position_links_to_single_day_details(tmp_path):
 
 
 def test_momentum_and_catcher_show_distinct_evidence():
-    from ats.ui.market_tide_dialog import _catch_item, _momentum_value_text
+    from ats.ui.market_tide_dialog import _catch_item, _momentum_value_text, _stock_catch_state
+    from ats.fusion.tide_discovery import TideSignalSource, tide_voice_played_at
     _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=42, n_slots=20)
     slot, sid = 14, 0
     stock = int(frame['groups'][sid][0])
@@ -256,7 +257,28 @@ def test_momentum_and_catcher_show_distinct_evidence():
     frame['signals'] = {code: [(frame['start'] + int(frame['minutes'][slot]) * 60 + 1,
                                  2, 'SHADOW', 'v3_strategy', 'V3_SHADOW_PRICE_ONLY')]}
     assert not _catch_item(frame, slot - 1, sid, lead)['shadow_label']
-    assert _catch_item(frame, slot, sid, lead)['shadow_label'] == '分钟触带'
+    assert _catch_item(frame, slot, sid, lead)['shadow_label'] == '触带待确认'
+    assert _stock_catch_state(frame, slot, stock) == '触带待确认'
+    ts = frame['signals'][code][0][0]
+    frame['signals'][code].append((ts + 1, 2, 'SHADOW', 'v3_strategy', 'V3_SHADOW_SHADOW_ENTRY'))
+    assert _catch_item(frame, slot, sid, lead)['shadow_label'] == '盘口影子确认'
+    assert _stock_catch_state(frame, slot, stock) == '盘口影子确认'
+    assert TideSignalSource._ledger_event('VOICE_RECEIPT', 'tide_voice', 'FAILED') is None
+    receipt = TideSignalSource._ledger_event('VOICE_RECEIPT', 'tide_voice', 'SUCCESS')
+    frame['signals'][code].append((ts + 1.5, receipt[0], receipt[1], 'tide_voice', receipt[2]))
+    assert tide_voice_played_at(frame, slot - 1, code) is None
+    assert tide_voice_played_at(frame, slot, code) == ts + 1.5
+    assert _catch_item(frame, slot, sid, lead)['voice_played']
+    from ats.ui.market_tide_stock_catch import StockCatchModel
+
+    _get_qapp()
+    model = StockCatchModel(_stock_catch_state)
+    empty_times = np.full(len(frame['codes']), -1, dtype=int)
+    model.set_frame(frame, slot, np.array([stock]), empty_times, empty_times)
+    assert model.data(model.index(0, 0)) == code
+    assert model.data(model.index(0, 1)).startswith('🔊 ')
+    frame['signals'][code].append((ts + 2, 9, 'VETO', 'fusion', 'VETO'))
+    assert _stock_catch_state(frame, slot, stock) == '融合否决'
     assert not _catch_item(frame, slot + 5, sid, lead)['shadow_label']
 
 
@@ -1517,6 +1539,11 @@ def test_independent_stock_catch_top10_pool_and_stock_actions(tmp_path, monkeypa
     source.refresh = lambda *args, **kwargs: ((frame['day'],), frame)
     config = str(tmp_path / 'stock_catch.json')
     preview, pinned, later = frame['codes'][:3]
+    confirmed = frame['codes'][3]
+    frame['stock_phase'] = frame['stock_phase'].copy()
+    frame['stock_phase'][:, 3] = 0
+    stamp = frame['start'] + int(frame['minutes'][5]) * 60 + 1
+    frame['signals'] = {confirmed: [(stamp, 2, 'SHADOW', 'v3_strategy', 'V3_SHADOW_SHADOW_ENTRY')]}
     links = []
     dialog = MarketTideDialog(source=source, config_storage_path=config,
                               link_stock_cb=lambda code, name: links.append(code))
@@ -1585,6 +1612,8 @@ def test_independent_stock_catch_top10_pool_and_stock_actions(tmp_path, monkeypa
         dialog._multiday_linked = True
         dialog.slider.setValue(5)
         assert later in [frame['codes'][sid] for sid in window.model.ids]
+        assert frame['codes'][window.model.ids[0]] == confirmed
+        assert window.model.data(window.model.index(0, 11)) == '盘口影子确认'
         assert '多日回放' in window.status.text()
         window.resize(680, 360)
         window.move(80, 90)
@@ -2231,3 +2260,38 @@ def test_multiday_live_open_and_incremental_append(tmp_path):
     assert md.rows[-1]["latest"] == 12
     assert md.slider.value() == 3
     md.close()
+
+
+def test_tide_toast_click_locates_tide_dialog_and_links_tdx(monkeypatch):
+    from PyQt6.QtWidgets import QApplication
+    from ats.alert_notifier import activate_and_locate_target_window
+    from ats.ui.market_tide_dialog import MarketTideDialog
+
+    app = QApplication.instance() or QApplication([])
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=60, n_sectors=12, n_slots=20)
+    target_sid = 2
+    target_idx = int(frame["groups"][target_sid][0])
+    target_code = str(frame["codes"][target_idx]).zfill(6)
+    target_name = str(frame["names"][target_idx])
+
+    linked = []
+    dialog = MarketTideDialog(source=None, link_stock_cb=lambda c, n="": linked.append((c, n)))
+    dialog.day.addItem(frame["day"], frame["day"])
+    dialog.frame = frame
+    dialog.slider.setMaximum(frame["latest"])
+    dialog._rebuild_sector_combo()
+    dialog.show()
+    app.processEvents()
+
+    # 模拟点击“潮汐捕手”Toast弹窗时，路由到 MarketTideDialog 并触发 locate_stock_in_table
+    class FakeMain:
+        market_tide_dialog = dialog
+
+    monkeypatch.setattr(app, "topLevelWidgets", lambda: [dialog])
+    activate_and_locate_target_window(FakeMain(), target_code, reason="潮汐影子确认 | 卖一有量", source="潮汐捕手")
+    app.processEvents()
+
+    assert dialog.sector.currentData() == target_sid
+    assert dialog._selected_stock_code == target_code
+    assert linked == [(target_code, target_name)]
+    dialog.close()

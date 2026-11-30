@@ -2010,7 +2010,9 @@ class ATSMainWindow(QMainWindow):
         # 不依赖梯度窗口开启；只提示人工确认，不向交易网关发指令。
         try:
             from ats.fusion.launch_alerts import LaunchAlertPoller
+            from ats.fusion.tide_alerts import TideAlertPoller
             self._launch_alert_poller = LaunchAlertPoller(self._notify_fusion_launch)
+            self._tide_alert_poller = TideAlertPoller(self._notify_tide_confirmation)
             self._launch_alert_timer = QTimer(self)
             self._launch_alert_timer.setInterval(3000)
             self._launch_alert_timer.timeout.connect(self._poll_fusion_launch_alerts)
@@ -2121,8 +2123,11 @@ class ATSMainWindow(QMainWindow):
             poller = getattr(self, "_launch_alert_poller", None)
             if poller is not None:
                 poller.poll()
+            tide_poller = getattr(self, "_tide_alert_poller", None)
+            if tide_poller is not None:
+                tide_poller.poll()
         except Exception:
-            logger.exception("[ATS] 融合梯度主升提示轮询失败")
+            logger.exception("[ATS] 融合梯度/潮汐提示轮询失败")
 
     def _notify_fusion_launch(self, record):
         """现有 AlertNotifier 统一去重/弹窗/语音；绝不调用订单执行接口。"""
@@ -2152,6 +2157,27 @@ class ATSMainWindow(QMainWindow):
             code=record["code"], name=record.get("name") or record["code"],
             reason=reason, score=90.0 if int(fusion.get("tier") or 0) >= 3 else 82.0,
             win_rate="未验证", parent=self, source="融合梯度主升", alert_only=True,
+        )
+
+    def _notify_tide_confirmation(self, record, *, silent: bool = False):
+        """潮汐 V3 盘口影子确认：复用 AlertNotifier 弹窗与防重音机制，仅作人工观察提示。"""
+        from ats.alert_notifier import AlertNotifier
+        detail = record.get("detail") or {}
+        code = str(record.get("code") or "").strip().zfill(6)
+        name = str(record.get("name") or code).strip()
+        px = float(detail.get("ask1") or record.get("price") or 0.0)
+        lo = float(detail.get("buy_lo") or 0.0)
+        hi = float(detail.get("buy_hi") or 0.0)
+        inv = float(detail.get("invalid_price") or 0.0)
+        band_hint = f" | 观察带{lo:.2f}~{hi:.2f}" if lo > 0 and hi > 0 else ""
+        inv_hint = f" | 失效<{inv:.2f}" if inv > 0 else ""
+        role_hint = f" | {detail['role_label']}" if detail.get("role_label") else ""
+        reason_txt = str(detail.get("reason") or "卖一有量").strip()
+        reason = f"潮汐影子确认 | 现价{px:.2f}{band_hint}{inv_hint}{role_hint} | {reason_txt} | 仅供人工观察"
+        AlertNotifier.get_instance().notify_special_signal(
+            code=code, name=name, reason=reason, score=88.0,
+            win_rate="影子观察", parent=self, source="潮汐捕手",
+            alert_only=True, silent=silent,
         )
 
     def _prepopulate_name_cache(self):

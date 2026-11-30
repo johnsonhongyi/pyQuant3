@@ -3745,10 +3745,12 @@ class StockLiveStrategy:
             hot_pool_seats = getattr(hot_pool, "seats", None) if hot_pool is not None else None
             regime = fusion_shadow.current_regime(now_ts) if hasattr(fusion_shadow, "current_regime") else None
             last_veto = getattr(fusion_shadow, "last_veto_by_code", None)
-            try:
-                self._queue_tide_v3_shadow(df_all_data, cross_map, regime, last_veto, now_ts)
-            except Exception:
-                logger.warning("[TideV3Shadow] 影子任务调度失败", exc_info=True)
+            self._tide_market_context = (now_ts, cross_map, regime, dict(last_veto or {}))
+            if now_ts - getattr(self, '_last_tide_bus_at', 0.0) > 12.0:
+                try:
+                    self._queue_tide_v3_shadow(df_all_data, cross_map, regime, last_veto, now_ts)
+                except Exception:
+                    logger.warning("[TideV3Shadow] 影子任务调度失败", exc_info=True)
 
             selector_df = None
             if not ctrl.get_core_pool() and getattr(self, "trading_logger", None) is not None:
@@ -3785,6 +3787,17 @@ class StockLiveStrategy:
             return kc.snapshot_raw_arrays()
         return {}
 
+    def on_tide_market_frame(self, frame, now):
+        self._last_tide_bus_at = float(now)
+        if not self.enabled:
+            return
+        context = getattr(self, '_tide_market_context', None)
+        if context is None or now - context[0] > 30:
+            cross_map, regime, veto = {}, None, {}
+        else:
+            cross_map, regime, veto = context[1:]
+        self._queue_tide_v3_shadow(frame, cross_map, regime, veto, now)
+
     def _queue_tide_v3_shadow(self, frame, cross_map, regime, veto, now):
         """复用 TK 横截面入口与 IO 池，同一时刻只允许一个潮汐影子任务，直连内存 kline_cache 零读盘。"""
         if self._is_stopping or 'ticktime' not in frame:
@@ -3797,9 +3810,10 @@ class StockLiveStrategy:
         if (pending is not None and not pending.done()) or now - getattr(self, '_tide_v3_submitted', 0) < 12:
             return
         columns = (
-            'ticktime', 'trade_date', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',
+            'ticktime', 'trade_date', 'dt', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',
             'vol_ratio', 'amount', 'amount_yuan', 'last_close', 'lastp1d', 'llastp', 'pre_close',
             'ask1', 'ask1_vol', 's1_p', 's1_v', 'a1_p', 'a1_v', 'bid1', 'bid1_vol', 'b1_p', 'b1_v',
+            'ask_vol1', 'ask1_volume', 'bid_vol1', 'bid1_volume', 'a1', 'b1',
         )
         columns = [col for col in columns if col in frame]
         day = time.strftime('%Y-%m-%d', local)
@@ -3821,6 +3835,7 @@ class StockLiveStrategy:
         if worker is None:
             worker = self._tide_v3_worker = TideV3LiveWorker(
                 memory_cache_provider=self._get_tide_memory_cache,
+                on_confirmed=self._announce_tide_confirmation,
             )
         snapshot = pd.DataFrame({col: frame[col] for col in columns}, index=frame.index.copy(), copy=True)
         snapshot.attrs = dict(attrs)
@@ -3830,6 +3845,23 @@ class StockLiveStrategy:
         self._tide_v3_last_frame_sig = sig
         self._tide_v3_unversioned_frame = snapshot if version is None else None
         self._tide_v3_submitted = now
+
+    def _announce_tide_confirmation(self, decision, sampled_at):
+        now = time.time()
+        if self._is_stopping or not self.voice_enabled or not 0 <= now - sampled_at <= 25:
+            logger.debug(
+                "[TideVoice] skip %s: stopping=%s voice_enabled=%s age=%.1fs",
+                getattr(decision, "code", ""), self._is_stopping, self.voice_enabled, now - sampled_at,
+            )
+            return
+        local = time.localtime(now)
+        clock = local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec
+        if not (34200 <= clock < 41400 or 46800 <= clock < 54000):
+            return
+        from ats.fusion.tide_voice import announce_confirmation
+
+        day = time.strftime('%Y-%m-%d', local)
+        announce_confirmation(self.voice_announcer.manager, decision, day, sampled_at)
 
     def _submit_resonance_alert(self, cand: Any, now_ts: Optional[float] = None) -> None:
         """将共振漏斗核心 P1 候选投递至现有异步报警管道，统一复用防重播、UI 与语音。"""

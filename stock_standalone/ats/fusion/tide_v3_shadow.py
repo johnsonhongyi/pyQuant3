@@ -3,12 +3,14 @@
 from dataclasses import asdict, dataclass, replace
 import json
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from ats.fusion.market_tide import MINUTES, SPLIT, TideSource
+from ats.fusion.tide_l1_capture import extract_book
 from ats.fusion.replay import MINUTE_PUBLICATION_LAG
 from ats.persistence_lock import DirectoryBusy
 from ats.resonance_funnel import V3RouteDecision, evaluate_v3_entry_routes, record_v3_shadow_decisions
@@ -81,11 +83,13 @@ class TideV3Lifecycle:
         for key, decision in incoming.items():
             if key in self.closed or decision.code in breaks or decision.state in ('VETOED', 'REVOKED'):
                 continue
+            row = quotes.get(decision.code, {})
             wave = self.waves.get(key)
             if wave is None:
+                if 0 < row.get('trade', 0) < decision.invalid_price:
+                    continue
                 if decision.state == 'MISSED' and not (0 < decision.buy_lo <= decision.buy_hi):
                     continue
-                row = quotes.get(decision.code, {})
                 wave = self.waves[key] = Wave(decision, ts + 60 * decision.expire_min, day,
                                               above_band=row.get('trade', 0) > decision.buy_hi,
                                               launch_amount=row.get('sample_amount', 0))
@@ -103,12 +107,12 @@ class TideV3Lifecycle:
                     events.append(replace(old, state='WAIT_PULLBACK'))
             if decision.state == 'PRE_ARMED' or old.state not in ('MISSED', 'ACTIONABLE'):
                 continue
-            row = quotes.get(old.code, {})
             price, ask = row.get('trade', 0), row.get('ask1', 0)
             wave.above_band |= price > old.buy_hi
             has_book = ask > 0 and row.get('ask1_vol', 0) > 0
             shrink = 0 < row.get('sample_amount', 0) < wave.launch_amount
-            verified = has_book and (old.state != 'MISSED' or old.route_type != 'tide_launch' or shrink)
+            verified = has_book and (old.state != 'MISSED' or old.route_type != 'tide_launch'
+                                     or (wave.above_band and shrink))
             candidate = ask if has_book else price
             if old.buy_lo <= candidate <= old.buy_hi and candidate > 0:
                 state = 'SHADOW_ENTRY' if verified else 'PRICE_ONLY'
@@ -195,7 +199,7 @@ class TideV3Workflow:
             self.by_code = {c: i for i, c in enumerate(model.codes)}
             for sid, group in enumerate(model.groups):
                 for index in group:
-                    self.sectors.setdefault(int(index), sid)
+                    self.sectors.setdefault(int(index), []).append(sid)
         structure = model.structure
         minute = int((ts - model.start) // 60)
         hhmm = minute // 60 * 100 + minute % 60
@@ -233,12 +237,12 @@ class TideV3Workflow:
                     row.update({k: depth[k] for k in ('ask1', 'ask1_vol', 'bid1', 'bid1_vol')})
             if not continuous or not fresh[index]:
                 continue
-            sid = self.sectors.get(index)
-            if sid is None:
+            memberships = self.sectors.get(index)
+            if not memberships:
                 continue
+            sid = memberships[0]
             phase = int(structure.stock_phase[slot, index])
             role = (roles or {}).get(code, {})
-            group = model.groups[sid]
             wave = int(pq[index])
             routes = []
             ctx = {
@@ -249,21 +253,23 @@ class TideV3Workflow:
                 'stock_anomaly_flags': int(model.stock_anomaly_flags[slot, index]),
             }
             if wave >= 0 and recent[index] and phase != 4:
-                sector_phase = int(structure.sector_phase[slot, sid])
-                times = pq[group[group != index]]
-                times = times[times >= 0]
-                gap = MINUTES[times] - MINUTES[wave]
-                peers = int(((gap >= 0) & (gap <= 5)).sum())
-                ahead = int(((gap >= -5) & (gap <= 0)).sum())
-                # 同采样时刻无法证明先后，超过两个并列时保留观察，不授予先锋。
-                pioneer = peers >= 3 and ahead <= 1
                 capacity = bool(role.get('is_capacity_core'))
-                if (pioneer or capacity) and sector_phase in (2, 3):
+                for launch_sid in memberships:
+                    if structure.sector_phase[slot, launch_sid] not in (2, 3):
+                        continue
+                    group = model.groups[launch_sid]
+                    times = pq[group[group != index]]
+                    gap = MINUTES[times[times >= 0]] - MINUTES[wave]
+                    peers = int(((gap >= 0) & (gap <= 5)).sum())
+                    ahead = int(((gap >= -5) & (gap <= 0)).sum())
+                    if not capacity and (peers < 3 or ahead > 1):
+                        continue
                     routes.append('tide_launch')
                     ctx.update(tide_confirmed=True, role_label='容量核心' if capacity else '排头兵',
                                breakout_price=float(structure.stock_trigger[slot, index]),
                                invalid_price=float(structure.stock_support[slot, index]),
                                wave_id=f'{model.day}:B:{wave}')
+                    break
             if hhmm >= 1000:
                 support_ctx = {'routes': []}
                 self._support_context(model, cache, slot, index, sid, row, support_ctx, role, seconds)
@@ -369,18 +375,23 @@ class TideV3Workflow:
 
 
 class TideV3LiveWorker:
-    def __init__(self, state_path=None, memory_cache_provider=None, enable_tdx=True):
+    def __init__(self, state_path=None, memory_cache_provider=None, enable_tdx=True, on_confirmed=None,
+                 capture_l1=False):
         self.source = TideSource(include_signals=False, memory_cache_provider=memory_cache_provider, enable_tdx=enable_tdx)
         self.workflow = TideV3Workflow()
         if state_path is None:
             from sys_utils import get_app_root
             state_path = Path(get_app_root()) / 'logs' / 'signal_tracking' / 'v3-shadow' / 'tk-state.json'
         self.state_path = Path(state_path)
+        self.on_confirmed = on_confirmed
+        self.capture_l1 = capture_l1
 
     def _step_and_record(self, model, now, day, book, roles, regime, veto):
         from ats.fusion.iteration import _atomic_json
         from ats.persistence_lock import directory_write_lock
 
+        confirmed = []
+        fresh_batch = None
         with directory_write_lock(self.state_path.parent, timeout=0.05):
             state = json.loads(self.state_path.read_text(encoding='utf-8')) if self.state_path.is_file() else {}
             pending = state.get('pending', [])
@@ -390,7 +401,8 @@ class TideV3LiveWorker:
                                                book=book, roles=roles, regime=regime, veto=veto)
                 lifecycle = self.workflow.lifecycle.snapshot()
                 if decisions:
-                    pending.append({'day': day, 'ts': now, 'events': [asdict(decision) for decision in decisions]})
+                    fresh_batch = {'day': day, 'ts': now, 'events': [asdict(decision) for decision in decisions]}
+                    pending.append(fresh_batch)
                 if decisions or lifecycle != state.get('lifecycle'):
                     state = {'ts': now, 'lifecycle': lifecycle, 'pending': pending}
                     _atomic_json(str(self.state_path), state)
@@ -401,9 +413,16 @@ class TideV3LiveWorker:
                 written = record_v3_shadow_decisions(events, item['day'], owner='tk_v3_shadow', now_ts=item['ts'])
                 if written != len(events):
                     remaining.append(item)
+                elif item is fresh_batch:
+                    confirmed.extend(event for event in events if event.state == 'SHADOW_ENTRY')
             if remaining != pending:
                 state['pending'] = remaining
                 _atomic_json(str(self.state_path), state)
+        if self.on_confirmed:
+            for event in confirmed:
+                depth = book.get(event.code)
+                if depth:
+                    self.on_confirmed(event, depth['ts'])
 
     def run(self, frame, now, day, roles, regime, veto):
         try:
@@ -411,23 +430,15 @@ class TideV3LiveWorker:
             model = self.source.model
             if model is None or model.day != day or model.latest < 0:
                 return
-            book = {}
-            timestamps = frame['ticktime']
-            if pd.api.types.is_numeric_dtype(timestamps):
-                stamps = timestamps.where(timestamps < 1e12, timestamps / 1000)
-            else:
-                parsed = pd.to_datetime(timestamps, errors='coerce')
-                if isinstance(parsed.dtype, pd.DatetimeTZDtype):
-                    parsed = parsed.dt.tz_convert('Asia/Shanghai').dt.tz_localize(None)
-                stamps = model.start + (parsed - pd.Timestamp(day)).dt.total_seconds()
-            fields = (('ask1', 's1_p', 'a1_p'), ('ask1_vol', 's1_v', 'a1_v'),
-                      ('bid1', 'b1_p'), ('bid1_vol', 'b1_v'))
-            arrays = [frame[next(k for k in keys if k in frame)].to_numpy()
-                      if any(k in frame for k in keys) else np.zeros(len(frame)) for keys in fields]
-            for code, stamp, *values in zip(frame.index, stamps, *arrays):
-                if np.isfinite(stamp) and 0 <= now - stamp <= 25:
-                    book[str(code)] = dict(ts=stamp, **{keys[0]: _positive(v) for keys, v in zip(fields, values)})
-            self._step_and_record(model, now, day, book, roles, regime, veto)
+            book = extract_book(frame, now, day, model.start)
+            try:
+                self._step_and_record(model, now, day, book, roles, regime, veto)
+            finally:
+                if self.capture_l1:
+                    from ats.fusion.tide_l1_capture import write_batch
+
+                    write_batch(self.state_path.parent / 'l1', frame, now, day, book, roles, regime, veto,
+                                f'tk-{os.getpid()}')
         except DirectoryBusy:
             return
         except Exception:

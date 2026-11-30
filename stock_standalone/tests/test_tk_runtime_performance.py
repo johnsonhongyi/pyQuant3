@@ -24,6 +24,34 @@ def test_sanitize_frame_preserves_original_and_filters_names():
     assert result['code'].tolist() == ['000001']
 
 
+def test_market_bus_offers_raw_quote_before_strategy(monkeypatch):
+    import logging
+    from queue import Empty, Queue
+
+    from ats.fusion import tide_l1_capture
+
+    loop = method('instock_MonitorTK.py', 'StockMonitorApp', '_market_bus_worker_loop',
+                  time=SimpleNamespace(time=lambda: 10, sleep=lambda _: None),
+                  logger=logging.getLogger(__name__), Empty=Empty)
+    frame = pd.DataFrame({'ticktime': [1], 'a1': [10.02], 'a1_v': [31]}, index=['688037'])
+    owner = SimpleNamespace(queue=Queue(), _market_business_results_lock=threading.Lock(),
+                            _ordered_business_queue=None, _last_name_bulk_ts=10,
+                            live_strategy=SimpleNamespace(on_tide_market_frame=Mock()))
+    recorder = SimpleNamespace(offer=Mock(), close=Mock(), is_trading_day=True)
+    monkeypatch.setattr(tide_l1_capture, 'TideL1Recorder', lambda: recorder)
+
+    def publish(*args, **kwargs):
+        assert args[0] is frame
+        owner._is_closing = True
+
+    owner.market_bus = SimpleNamespace(publish=publish)
+    owner.queue.put({'full_snapshot': frame})
+    loop(owner)
+    assert recorder.offer.call_args.args[0] is frame
+    assert owner.live_strategy.on_tide_market_frame.call_args.args == (frame, 10)
+    recorder.close.assert_called_once()
+
+
 def test_emotion_projection_matches_original_dynamic_mapping_and_events(monkeypatch):
     import copy
     import realtime_data_service as rds

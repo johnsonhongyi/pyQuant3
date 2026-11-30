@@ -284,6 +284,7 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
     is_fusion_launch = (src_s == "融合梯度主升")
     is_ladder = (src_s == "每日天梯") or ("每日天梯" in rsn_s)
     is_hot_sector = (src_s in ("龙头突击", "赛道热榜")) or ("龙头突击" in rsn_s)
+    is_tide_catch = (src_s == "潮汐捕手") or ("潮汐影子确认" in rsn_s)
 
     if is_hot_pool and _cls_name(target_p) != "FusionLadderDialog":
         target_p = _find_or_open_dialog(app, "FusionLadderDialog", "open_fusion_ladder")
@@ -291,6 +292,10 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
         existing_fusion = _find_or_open_dialog(app, "FusionLadderDialog")
         if existing_fusion is not None:
             target_p = existing_fusion
+    elif is_tide_catch and _cls_name(target_p) != "MarketTideDialog":
+        target_p = _find_or_open_dialog(
+            app, "MarketTideDialog", "open_market_tide", attr_name="market_tide_dialog"
+        )
     elif is_ladder and _cls_name(target_p) != "DailyLimitUpDialog":
         target_p = _find_or_open_dialog(
             app, "DailyLimitUpDialog", "open_daily_limit_up_analyzer", attr_name="daily_limit_up_dialog"
@@ -1145,7 +1150,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             source="集中交易指挥室" if "集中" in target_window_title else "新股次新超短检测"
         )
 
-    def notify_special_signal(self, code, name, reason, score=90.0, win_rate="85.0%", parent=None, is_force=False, source: str = "", alert_only: bool = False):
+    def notify_special_signal(self, code, name, reason, score=90.0, win_rate="85.0%", parent=None, is_force=False, source: str = "", alert_only: bool = False, silent: bool = False):
         """推送信信号弹窗与语音 (具备跨线程投递、全自动限频与去重保护、单股冷却与异动突变即时放行)
         
         
@@ -1182,7 +1187,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         if alert_only:
             item = dict(code=code_str, name=name, reason=reason_str, score=score,
                         win_rate=win_rate, parent=parent, source=source, ts=now,
-                        alert_only=True)
+                        alert_only=True, silent=bool(silent))
             if HAS_PYQT and QApplication.instance():
                 from PyQt6.QtCore import QThread
                 if QThread.currentThread() != QApplication.instance().thread():
@@ -1297,7 +1302,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             'win_rate': win_rate,
             'parent': parent,
             'source': source,
-            'ts': now
+            'ts': now,
+            'silent': bool(silent),
         }
 
         # 跨线程安全检测：如果在 Qt 子工作线程中，安全投递至主事件循环处理
@@ -1563,6 +1569,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             voice_text = f"光脚加速买点，{name}，开盘即最低"
         elif "缺口加速" in reason:
             voice_text = f"缺口加速买点，{name}，跳空高开未补缺"
+        elif source == "潮汐捕手" or "潮汐影子确认" in reason:
+            voice_text = f"潮汐影子确认，{name}，卖一有量"
         elif "梯度热榜" in reason or source == "梯度热榜":
             # 专有梯度热榜自然语音播报：彻底消除下划线与英文，实现 100% 自然纯中文播报
   
@@ -1605,7 +1613,9 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             voice_text = re.sub(r'标的[零一二三四五六七八九]{6}', str(name), voice_text)
         # 3. 全局硬防护：彻底杜绝任何下划线被 TTS 朗读
         voice_text = voice_text.replace("_", " ")
-        if self.is_voice_enabled():
+        if item.get('silent'):
+            logger.debug(f"🔇 [ALERT_NOTIFY] 静默弹窗模式(已由上游播报)，跳过重复发声: {voice_text}")
+        elif self.is_voice_enabled():
             self._speak_text(voice_text)
         else:
             logger.debug(f"🔇 [ALERT_NOTIFY] 全局语音已关闭，跳过发声: {voice_text}")

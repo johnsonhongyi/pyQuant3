@@ -36,7 +36,8 @@ except Exception:
 from ats.fusion.market_tide import MINUTES, SPLIT, TideSource, _LiveQuoteBatch, _frame_trade_dates, minute_label
 from ats.fusion.tide_discovery import (
     SECTOR_TIERS, SIGNAL_LABELS, STOCK_PHASES, STOCK_TIERS,
-    discovery_rank, industry_launch_candidates, recent_launches, signal_at, signals_at,
+    discovery_rank, industry_launch_candidates, latest_shadow_signal, recent_launches, signal_at, signals_at,
+    TIDE_CONFIRMED_KIND, TIDE_CONFIRMED_LABEL, tide_voice_played_at,
 )
 from ats.ui.market_tide_multiday import (
     LIVE_WATER_DEFAULT_DAYS, LIVE_WATER_MAX_DAYS, LIVE_WATER_METRICS,
@@ -325,7 +326,7 @@ def _tide_signal_label(event):
     if event[2] == 'SHADOW':
         return {
             'V3_SHADOW_PRE_ARMED': '影子预备', 'V3_SHADOW_WAIT_PULLBACK': '等首回踩',
-            'V3_SHADOW_PRICE_ONLY': '分钟触带', 'V3_SHADOW_SHADOW_ENTRY': '盘口影子确认',
+            'V3_SHADOW_PRICE_ONLY': '触带待确认', TIDE_CONFIRMED_KIND: TIDE_CONFIRMED_LABEL,
             'V3_SHADOW_EXPIRED': '影子超时', 'V3_SHADOW_REVOKED': '影子撤销',
             'V3_SHADOW_EXIT_WATCH': '影子离场观察', 'V3_SHADOW_SHADOW_EXIT': '影子离场',
         }.get(event[4], SIGNAL_LABELS['SHADOW'])
@@ -342,6 +343,14 @@ def _stock_state(d, slot, index):
     if tier in (2, 4, 5, 6) and phase != 5:
         return STOCK_TIERS[tier]
     return STOCK_PHASES[phase]
+
+
+def _stock_catch_state(d, slot, index):
+    state = _stock_state(d, slot, index)
+    if state in ('系统保护', '融合否决', '结构转弱'):
+        return state
+    shadow = latest_shadow_signal(d, slot, d['codes'][index])
+    return _tide_signal_label(shadow) if shadow else state
 
 
 def _anomaly_flag_labels(flags: int) -> List[str]:
@@ -570,8 +579,7 @@ def _catch_item(d, slot, sid, lead, *, pin=None):
     tau = first if first >= 0 else slot
     note = f"{_score_text(d, 'sector_structure', slot, sid)}/{_score_text(d, 'sector_timing', slot, sid)} · {peers}股"
     code, name, pct, price, state = lead
-    shadow = max((event for event in signals_at(d, slot, code) if event[2] == 'SHADOW'),
-                 key=lambda event: event[0], default=None) if code else None
+    shadow = latest_shadow_signal(d, slot, code) if code else None
     if pin:
         tau = int(pin.get('pin_slot', slot))
         old_px = float(pin.get('pin_lead_px', float('nan')))
@@ -587,6 +595,7 @@ def _catch_item(d, slot, sid, lead, *, pin=None):
         badge=badge, color=color, tau=tau, note=note, day_pct=dp, vwap_bias=vb, vol_ratio=vr,
         lead_code=code, lead_name=name, lead_pct=pct, lead_px=price, op_state=state,
         shadow_label=_tide_signal_label(shadow) if shadow else '',
+        voice_played=bool(code and tide_voice_played_at(d, slot, code) is not None),
         struct_score=score, pinned=bool(pin), pin_slot=tau,
         curve=curve[ticks, sid] if curve is not None else np.full(len(ticks), np.nan),
         vr_curve=vr_mat[ticks, sid] if vr_mat is not None else None, ticks=ticks,
@@ -859,7 +868,7 @@ class TideCatchStrip(QWidget):
                 scope = '手动追踪' if item.get('pinned') else '板块内领跑候选'
                 detail = item['note'] if item.get('pinned') else f"板块结构/时序 {item['note']}"
                 state = item.get('op_state', '')
-                status = state if state in ('系统保护', '融合否决') else (item.get('shadow_label') or '近5分钟无影子信号')
+                status = state if state in ('系统保护', '融合否决', '结构转弱') else (item.get('shadow_label') or '近5分钟无影子信号')
                 tooltip = f"{item['sector']} · {scope}\n{detail}\n{item['lead_name']} ({code}) · {status}"
                 if code in self._frame['codes']:
                     tooltip += '\n' + _stock_tip(self._frame, self._slot, self._frame['codes'].index(code))
@@ -1064,14 +1073,16 @@ class TideCatchStrip(QWidget):
                 op = it.get('op_state', '—')
                 danger = op in ('结构转弱', '系统保护', '融合否决')
                 a_flags = int(it.get('lead_anomaly_flags', 0) or 0)
-                prefix = '⚡' if (it.get('lead_open_low') or a_flags & (1 | 2 | 4)) else ''
+                prefix = '🔊' if it.get('voice_played') else (
+                    '⚡' if (it.get('lead_open_low') or a_flags & (1 | 2 | 4)) else ''
+                )
                 shadow_label = it.get('shadow_label')
                 display_state = op if danger else (shadow_label or '候选')
                 lead_txt = f"{prefix}{it['lead_name']} {display_state}"
                 ltw = min(145.0, float(fm.horizontalAdvance(lead_txt)) + 10.0)
                 lead_rect = QRectF(lead_right - ltw, rect.top() + 3.0, ltw, rect.height() - 6.0)
                 is_lhov = i == self._hover_lead
-                l_bd = '#ef4444' if danger else ('#fbbf24' if shadow_label else '#38bdf8')
+                l_bd = '#ef4444' if danger else ('#4ade80' if shadow_label == TIDE_CONFIRMED_LABEL else '#38bdf8')
                 p.setPen(QPen(QColor('#fbbf24' if is_lhov else l_bd), 0.9))
                 p.setBrush(QColor('#1e3d52' if is_lhov else '#112536'))
                 p.drawRoundedRect(lead_rect, 3, 3)
@@ -4110,6 +4121,30 @@ class MarketTideDialog(QDialog):
             self._sync_plot_overlays(self.frame)
         self._emit_link_stock(code_str, name)
 
+    def locate_stock_in_table(self, code: str, auto_popup: bool = False, reason: str = ""):
+        """AlertNotifier 点击跳转协议：在潮汐 3D 中定位板块与个股，并联动 TDX。"""
+        code_str = str(code or '').strip().zfill(6)
+        if not code_str:
+            return
+        d = self.frame
+        if not d or not d.get('codes'):
+            self._emit_link_stock(code_str, code_str)
+            return
+        codes = d['codes']
+        try:
+            stock_idx = next(i for i, c in enumerate(codes) if str(c).strip().zfill(6) == code_str)
+        except StopIteration:
+            self._emit_link_stock(code_str, code_str)
+            return
+        name = str((d.get('names') or ())[stock_idx] if stock_idx < len(d.get('names') or ()) else code_str)
+        current = self.sector.currentData()
+        candidates = [sid for sid, group in enumerate(d.get('groups') or ()) if stock_idx in group]
+        sid = int(current) if current in candidates else next(
+            (s for s in self.plot.highlighted_sector_ids if s in candidates),
+            candidates[0] if candidates else -1,
+        )
+        self._on_catch_lead_clicked(sid, code_str, name)
+
     def _on_plot_stock_picked(self, stock_idx: int):
         d = self.frame
         if not d or not 0 <= stock_idx < len(d['codes']):
@@ -4565,7 +4600,7 @@ class MarketTideDialog(QDialog):
     def _open_stock_catch(self, *, activate=True):
         window = self._stock_catch_window
         if window is None:
-            window = StockCatchDialog(_stock_state, self._config_storage_path, self)
+            window = StockCatchDialog(_stock_catch_state, self._config_storage_path, self)
             self._stock_catch_window = window
             view = window.view
             view.installEventFilter(self)

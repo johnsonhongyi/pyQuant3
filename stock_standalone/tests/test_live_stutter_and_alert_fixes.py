@@ -32,6 +32,30 @@ def _extract_method(rel_path: str, class_name: str, method_name: str, **extra_ns
     return fn.__func__ if isinstance(fn, staticmethod) else fn
 
 
+def test_tide_voice_respects_mute_quote_age_and_trading_session(monkeypatch):
+    from ats.fusion import tide_voice
+
+    now = time.mktime(time.strptime('2026-11-27 10:00', '%Y-%m-%d %H:%M'))
+    clock = SimpleNamespace(time=lambda: now, localtime=time.localtime, strftime=time.strftime)
+    announce = _extract_method('stock_live_strategy.py', 'StockLiveStrategy', '_announce_tide_confirmation',
+                               time=clock)
+    sent = []
+    manager = SimpleNamespace()
+    monkeypatch.setattr(tide_voice, 'announce_confirmation', lambda *args: sent.append(args))
+    strategy = SimpleNamespace(_is_stopping=False, voice_enabled=True,
+                               voice_announcer=SimpleNamespace(manager=manager))
+    event = SimpleNamespace(code='688037', name='芯源微', trigger_price=10.05,
+                            wave_id='B:8', state='SHADOW_ENTRY')
+    announce(strategy, event, now - 5)
+    announce(strategy, event, now - 26)
+    strategy.voice_enabled = False
+    announce(strategy, event, now)
+    strategy.voice_enabled = True
+    now += 90 * 60
+    announce(strategy, event, now)
+    assert sent == [(manager, event, '2026-11-27', now - 90 * 60 - 5)]
+
+
 def test_next_day_watch_history_index_caches_trade_day_intervals(tmp_path, monkeypatch):
     import next_day_anomaly_watch as watch
     from JohnsonUtil import commonTips as cct

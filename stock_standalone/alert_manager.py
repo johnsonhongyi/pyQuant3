@@ -56,17 +56,26 @@ def _speak_sapi(speaker, text, stop_event, interrupt_event=None, max_timeout=8.0
     """Keep COM calls on the voice thread with a hard deadline to prevent deadlocks."""
     import time
     if stop_event.is_set():
-        return
+        return 'CANCELLED'
     speaker.Speak(text, 1)  # SVSFlagsAsync
     deadline = time.monotonic() + max_timeout
     while not speaker.WaitUntilDone(50):
-        if time.monotonic() > deadline or stop_event.is_set() or (interrupt_event is not None and interrupt_event.is_set()):
+        cancelled = stop_event.is_set() or (interrupt_event is not None and interrupt_event.is_set())
+        if cancelled or time.monotonic() > deadline:
             try:
                 speaker.Speak('', 3)  # SVSFlagsAsync | SVSFPurgeBeforeSpeak
                 speaker.WaitUntilDone(150)
             except Exception:
                 pass
-            return
+            return 'CANCELLED' if cancelled else 'TIMEOUT'
+    return 'SUCCESS'
+
+
+def _voice_receipt(queue, item, status, key=None, started=False, reason=None):
+    receipt = item.get('receipt') if isinstance(item, dict) else None
+    if queue is not None and (receipt or (key and (started or status == 'START'))):
+        deadline = item.get('deadline') if isinstance(item, dict) else None
+        queue.put((status, key, receipt, time.time(), started, deadline, reason))
 
 
 def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: threading.Event, cancel_q: Queue, current_state: dict, feedback_queue: Queue = None, debug_enabled: bool = False):
@@ -82,8 +91,8 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
     try:
         import pythoncom
     except ImportError:
-        logger.exception("Voice worker cannot start: pythoncom unavailable")
-        return
+        pythoncom = None
+        logger.exception("Voice worker cannot initialize COM: pythoncom unavailable")
     import time
     
     # 默认不创建独立语音日志；仅 TK 显式开启 debug 时写盘。
@@ -210,8 +219,10 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
             now_ts = time.time()
             if msg_t > 0:
                 max_age = 45.0 if priority <= 1 else 20.0
-                if (now_ts - msg_t) > max_age:
+                deadline = item.get('deadline') if isinstance(item, dict) else None
+                if (now_ts - msg_t) > max_age or (deadline is not None and now_ts > deadline):
                     worker_log(f"Stale voice skipped ({now_ts - msg_t:.1f}s): {key}")
+                    _voice_receipt(feedback_queue, item, 'TIMEOUT', key, reason='queue_deadline')
                     continue
 
             safe_msg = normalize_speech_text(message)
@@ -241,7 +252,7 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                 continue
 
             # ⭐ 联动核心 2：存在性核验 (若窗口同步明确晚于入队且该股已不在活跃窗口，跳过过期播报)
-            if current_state and key:
+            if current_state and key and not (isinstance(item, dict) and item.get('receipt')):
                 try:
                     active_str = current_state.get('active_codes', '')
                     last_sync_t = float(current_state.get('last_sync_time', 0.0) or 0.0)
@@ -258,6 +269,7 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                 except Exception as e:
                     worker_log(f"Skip Check Error: {e}")
 
+            status, started, reason = 'CANCELLED', False, None
             try:
                 # 确保进入播放阶段时先清空中断标记，以免影响后续播放
                 if interrupt_event.is_set():
@@ -271,9 +283,12 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                     worker_log("Voice disabled in state, skipping pyttsx3 init")
 
                 global _cached_valid_audio_output_idx
-                sp_voice_success = False
                 if is_voice_on:
+                    status = 'FAILED'
                     try:
+                        if not com_initialized:
+                            reason = 'com_unavailable'
+                            continue
                         import win32com.client
                         # 线程内持久化复用 SAPI.SpVoice COM 实例，消除每条语音重建/释放 COM 的开销
                         if speaker is None:
@@ -294,10 +309,6 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                             speaker.Volume = sp_vol
                             last_sp_vol = sp_vol
 
-                        if feedback_queue and key:
-                            try: feedback_queue.put(('START', key))
-                            except: pass
-
                         # 优先绑定已知有效的音频输出设备
                         if not audio_output_bound and _cached_valid_audio_output_idx is not None:
                             try:
@@ -309,10 +320,12 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                                 pass
 
                         if not stop_event.is_set():
+                            _voice_receipt(feedback_queue, item, 'START', key)
+                            started = True
                             try:
-                                _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
-                                sp_voice_success = True
+                                status = _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
                             except Exception as ex_dev:
+                                reason = str(ex_dev)
                                 worker_log(f"SpVoice default audio output failed ({ex_dev}), auto-scanning outputs...")
                                 try:
                                     speaker = win32com.client.Dispatch("SAPI.SpVoice")
@@ -324,33 +337,34 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                                             continue
                                         try:
                                             speaker.AudioOutput = outputs.Item(idx)
-                                            _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
+                                            status = _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
                                             _cached_valid_audio_output_idx = idx
                                             audio_output_bound = True
                                             worker_log(f"SpVoice switched to valid AudioOutput [{idx}]: {outputs.Item(idx).GetDescription()}")
-                                            sp_voice_success = True
                                             break
                                         except Exception as ex_try:
+                                            reason = str(ex_try)
                                             worker_log(f"SpVoice AudioOutput [{idx}] failed: {ex_try}")
                                 except Exception:
                                     speaker = None
 
                         last_speech_end_ts = time.time()
 
-                        if feedback_queue and key:
-                            try: feedback_queue.put(('END', key))
-                            except: pass
-
-                        if sp_voice_success:
+                        if status == 'SUCCESS':
                             worker_log("SpVoice Utterance finished successfully.")
                     except Exception as ex:
+                        reason = str(ex)
                         worker_log(f"SpVoice cycle error: {ex}")
-                        sp_voice_success = False
                         speaker = None
             except Exception as e:
+                status = 'FAILED'
+                reason = str(e)
                 worker_log(f"Engine Cycle Error: {e}")
                 logger.exception("Voice playback failed for %s", key)
             finally:
+                if status == 'TIMEOUT':
+                    reason = 'sapi_wait_timeout'
+                _voice_receipt(feedback_queue, item, status, key, started, reason if status != 'SUCCESS' else None)
                 if current_state:
                     try: current_state['key'] = ""
                     except: pass
@@ -471,12 +485,14 @@ class AlertManager:
         while not self.stop_event.is_set():
             try:
                 msg = self.feedback_queue.get(timeout=1.0)
-                etype, key = msg
+                etype, key, *meta = msg
+                if meta and meta[0]:
+                    meta[0](etype, meta[1], meta[3], meta[4])
                 if etype == 'START':
                     if self.on_speak_start:
                         try: self.on_speak_start(key)
                         except Exception as e: logger.error(f"Callback Start Error: {e}")
-                elif etype == 'END':
+                elif etype == 'END' or (meta and meta[2]):
                     if self.on_speak_end:
                         try: self.on_speak_end(key)
                         except Exception as e: logger.error(f"Callback End Error: {e}")
@@ -533,7 +549,8 @@ class AlertManager:
                 self.message_cooldowns.clear()
             logger.debug("✅ AlertManager: 全局报警历史及冷却记录已清空")
 
-    def speak(self, message: str, priority: int = 0, interrupt: bool = False):
+    def speak(self, message: str, priority: int = 0, interrupt: bool = False, *,
+              key=None, deadline=None, receipt=None):
         """
         [NEW] 便捷播报接口，支持插播与中断 (已关闭打断，自动完整播放)
         :param message: 播报文本
@@ -543,8 +560,12 @@ class AlertManager:
         if not message:
             return
             
-        # 发送新的报警 (高优先级)
-        self.send_alert(message, priority=priority)
+        if receipt is not None:
+            if self.enabled and self.voice_enabled:
+                self._track_session_code(message, key)
+                self._do_send_alert(message, priority, key, deadline=deadline, receipt=receipt)
+        else:
+            self.send_alert(message, priority=priority)
 
     def stop_current_speech(self, key=None):
         """非破坏式中断"""
@@ -772,11 +793,15 @@ class AlertManager:
         logger.warning("Voice queue full; %s: %s; suppressed=%d in previous interval",
                        action, key, suppressed)
 
-    def _do_send_alert(self, message: str, priority: int = 2, key: Optional[str] = None, cooldown: int = 0):
+    def _do_send_alert(self, message: str, priority: int = 2, key: Optional[str] = None, cooldown: int = 0,
+                       *, deadline=None, receipt=None):
         """实际的消息分发与记录逻辑"""
         if self.stop_event.is_set():
             return
         now = time.time()
+        if receipt is not None and deadline is not None and now > deadline:
+            receipt('TIMEOUT', now, deadline, 'enqueue_deadline')
+            return
         
         # 2. 日志记录
         is_high = (priority <= 1)
@@ -804,6 +829,8 @@ class AlertManager:
                 self.start()
             except Exception:
                 logger.exception("Voice worker restart failed for %s", key)
+                if receipt is not None:
+                    receipt('FAILED', now, deadline, 'worker_restart')
                 return
         if self.voice_enabled and self.process and self.process.is_alive():
             try:
@@ -830,9 +857,14 @@ class AlertManager:
                     'key': key,
                     'timestamp': now
                 }
+                if receipt is not None:
+                    item.update(receipt=receipt, deadline=deadline)
+                    receipt('QUEUED', now, deadline, None)
                 self.voice_queue.put(item, block=False)
-            except:
-                pass
+            except Exception:
+                if receipt is not None:
+                    receipt('FAILED', now, deadline, 'enqueue_error')
+                logger.exception("Voice enqueue failed for %s", key)
 
 # 单例助手
 def get_alert_manager():

@@ -7074,6 +7074,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         好处：UI 线程不再负责 get_nowait()，彻底消除 unpickle 引起的主线程卡顿。
         """
         logger.info("📡 MarketBusWorker loop started.")
+        tide_recorder = None
         market_queue = market_queue if market_queue is not None else self.queue
         business_queue = self._ordered_business_queue
         while not getattr(self, "_is_closing", False) and market_queue is self.queue:
@@ -7141,6 +7142,20 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 full_df, df_filtered, full_df_res, df_filtered_res, copy_data=False,
                                 resample_ui=latest_p.get('resample_ui') if isinstance(latest_p, dict) else None,
                             )
+                        try:
+                            if tide_recorder is None:
+                                from ats.fusion.tide_l1_capture import TideL1Recorder
+
+                                tide_recorder = TideL1Recorder()
+                            tide_recorder.offer(full_df)
+                        except Exception:
+                            logger.exception('潮汐 L1 行情总线采样失败')
+                        strategy = getattr(self, 'live_strategy', None)
+                        if strategy is not None and tide_recorder is not None and tide_recorder.is_trading_day:
+                            try:
+                                strategy.on_tide_market_frame(full_df, time.time())
+                            except Exception:
+                                logger.exception('潮汐影子行情分发失败')
                         if ordered:
                             try:
                                 if market_queue is not self.queue:
@@ -7182,6 +7197,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 time.sleep(1)
 
             # logger.info(f'refresh_flag.value : {self.refresh_flag.value}')
+        if tide_recorder is not None:
+            tide_recorder.close()
         logger.info("📡 MarketBusWorker loop exited.")
 
     def format_next_time(self,delay_ms=None):

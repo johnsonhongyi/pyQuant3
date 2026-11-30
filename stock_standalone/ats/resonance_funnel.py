@@ -1367,6 +1367,10 @@ def evaluate_v3_entry_routes(
     return out
 
 
+def v3_shadow_event_id(trade_date, decision):
+    return f"v3:{trade_date}:{decision.code}:{decision.wave_id}:{decision.state}"
+
+
 def record_v3_shadow_decisions(
     decisions: Iterable[V3RouteDecision],
     trade_date: str,
@@ -1389,7 +1393,7 @@ def record_v3_shadow_decisions(
     written = 0
     for dec in items:
         ev = {
-            "event_id": f"v3:{trade_date}:{dec.code}:{dec.wave_id}:{dec.state}",
+            "event_id": v3_shadow_event_id(trade_date, dec),
             "trade_date": trade_date,
             "ts": ts_val,
             "source": "v3_strategy",

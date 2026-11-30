@@ -10,7 +10,7 @@ from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QTableView, QVBoxLayout
 
 from ats.fusion.market_tide import minute_label
-from ats.fusion.tide_discovery import stock_catch_timeline
+from ats.fusion.tide_discovery import TIDE_CONFIRMED_LABEL, stock_catch_timeline, tide_voice_played_at
 from ats.ui.styles import load_config_node, save_config_node, setup_header_persistence
 
 _CONFIG_NODE = 'market_tide_stock_catch_v1'
@@ -64,6 +64,7 @@ class StockCatchModel(QAbstractTableModel):
             return None
         d, t, sid = self.data_frame, self.slot, int(self.ids[index.row()])
         code = d['codes'][sid]
+        voice_played = tide_voice_played_at(d, t, code) is not None
 
         def clock(slot):
             return minute_label(int(slot)) if 0 <= slot <= t else '—'
@@ -76,11 +77,12 @@ class StockCatchModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             return (f"{d['day']} {minute_label(t)} · {code} {d['names'][sid]}\n"
                     f"入池 {clock(self.first[sid])} · 首次 Top 10 {clock(self.entered[sid])}\n"
-                    "来源：当前潮汐截面。入池和进榜是观察记录，状态沿用现有信号口径。")
+                    f"状态 {self.state_label(d, t, sid)} · 入池、进榜均为观察记录"
+                    + ('\n语音已播报' if voice_played else ''))
         if col == 0:
             return code
         if col == 1:
-            return ('★ ' if code in self.favorites else '') + d['names'][sid]
+            return ('🔊 ' if voice_played else '') + ('★ ' if code in self.favorites else '') + d['names'][sid]
         if col == 2:
             return clock(d['stock_first'][t, sid])
         if col == 3:
@@ -468,7 +470,14 @@ class StockCatchDialog(QDialog):
         if self.pool_button.isChecked():
             ids = np.flatnonzero((first >= 0) & (first <= slot))
             ids = ids[np.argsort(-first[ids], kind='stable')]
-            summary = f'信号池 {len(ids)} 只'
+            signals = frame.get('signals', {})
+            confirmed = np.array([
+                sid for sid, code in enumerate(frame['codes'])
+                if code in signals and self.model.state_label(frame, slot, sid) == TIDE_CONFIRMED_LABEL
+            ], dtype=int) if signals else np.empty(0, dtype=int)
+            if len(confirmed):
+                ids = np.r_[confirmed, ids[~np.isin(ids, confirmed)]]
+            summary = f'信号池 {len(ids)} 只 · 近5分钟确认 {len(confirmed)} 只'
         else:
             ids = rankings[slot] if 0 <= slot < len(rankings) else np.empty(0, dtype=int)
             summary = f'Top 10 · {len(ids)} 只'
