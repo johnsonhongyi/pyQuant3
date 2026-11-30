@@ -1221,6 +1221,7 @@ class TidePlot(QWidget):
 
     picked = pyqtSignal(int)
     stock_picked = pyqtSignal(int)
+    stock_leader_picked = pyqtSignal(int)
     stock_double_picked = pyqtSignal(int)
     tide_favorite_toggled = pyqtSignal(str)
     lod_finished = pyqtSignal()
@@ -1254,8 +1255,11 @@ class TidePlot(QWidget):
         self.dragged = False
         self._interacting = False
         self._hover_info: Optional[Tuple[float, float, int]] = None
+        self._hover_target = None
+        self._hover_paths = []
         self.pinned_tracks: Dict[int, dict] = {}
         self._callout_rects: List[QRectF] = []
+        self._stock_leader_segments: Dict[Tuple[str, str], Tuple[QPointF, QPointF]] = {}
         self._sector_callouts = []
         self._flat_tiles = []
         self.flat_sector_ids = []
@@ -1318,6 +1322,10 @@ class TidePlot(QWidget):
             self._sector_color_slots.clear()
             self._fixed_callout_day = day
         self.slot = int(slot)
+        if key_changed or style_changed:
+            self._hover_target = None
+            self._hover_info = None
+            self._hover_paths = []
         selection_changed = self.selected != int(selected)
         self.selected = int(selected)
         self.filter_mode = filter_mode or 'all'
@@ -1435,6 +1443,8 @@ class TidePlot(QWidget):
             self.selected_stocks = values
             self.selected_stock = values[0] if values else -1
             self._pinned_stock_codes = pins
+            self._hover_target = None
+            self._hover_paths = []
             self.update()
 
     def _assign_stock_colors(self):
@@ -1479,6 +1489,8 @@ class TidePlot(QWidget):
                 values.append(sid)
         if values != self.highlighted_sector_ids:
             self.highlighted_sector_ids = values
+            self._hover_target = None
+            self._hover_paths = []
             self.update()
 
     def set_camera(self, angle: float, tilt: float, zoom: float, vertical_pan: Optional[float] = None):
@@ -1489,6 +1501,8 @@ class TidePlot(QWidget):
             self.vertical_pan = max(-0.32, min(0.32, float(vertical_pan)))
         self._mesh_cache = None
         self._bg_pixmap = None
+        self._hover_target = None
+        self._hover_paths = []
         self.update()
         self.update()
 
@@ -1496,6 +1510,8 @@ class TidePlot(QWidget):
         self._mesh_cache = None
         self._bg_pixmap = None
         self._bg_pixmap_key = None
+        self._hover_target = None
+        self._hover_paths = []
         super().resizeEvent(event)
         for ch in self.children():
             if hasattr(ch, 'adapt_to_parent'):
@@ -2151,6 +2167,9 @@ class TidePlot(QWidget):
             return
         x, y = item['x'], item['y']
         edge = QPointF(min(max(x, rect.left()), rect.right()), min(max(y, rect.top()), rect.bottom()))
+        key = item.get('key')
+        if key is not None:
+            self._stock_leader_segments[key] = (QPointF(x, y), QPointF(edge))
         p.save()
         p.setPen(QPen(QColor(item['color']), 1.5, style))
         p.drawLine(QPointF(x, y), edge)
@@ -2159,6 +2178,7 @@ class TidePlot(QWidget):
 
     def _paint_fixed_callouts(self, p, items):
         """按对象分配固定行，行情变化只更新文字和引线。"""
+        self._stock_leader_segments = {}
         p.save()
         font = p.font()
         if font.pointSizeF() > 0:
@@ -2341,10 +2361,13 @@ class TidePlot(QWidget):
         occupied = max((rect.bottom() for rect in self._callout_rects), default=10.0)
         base_top = min(max(40.0, occupied + 35.0), max(40.0, self.height() - 180.0))
         stock_curves = {}
+        stock_columns = {}
         for stock in self.selected_stocks:
-            values = self._stock_daily_pct(self._stock_columns(stock))
+            columns = self._stock_columns(stock)
+            values = self._stock_daily_pct(columns)
             if values is not None and np.isfinite(values).any():
                 stock_curves[stock] = values
+                stock_columns[stock] = columns
         stock_h = min(70.0, max(0.0, self.height() - base_top - 180.0)) if self._stock_day_summary() else 0.0
         top = base_top + stock_h
         mat, _ = _metric_matrix(d, self.metric_mode, t)
@@ -2391,6 +2414,8 @@ class TidePlot(QWidget):
                 values = values[stock_ticks]
                 valid = np.isfinite(values)
                 edges = self._connect_edges(stock_ticks, values, valid)
+                screen_x = chart.left() + chart.width() * stock_ticks / self._time_span
+                screen_y = chart.bottom() - 4 - (chart.height() - 8) * (values - low) / span
                 path, started = QPainterPath(), False
                 for i, tick in enumerate(stock_ticks):
                     if not valid[i] or (i > 0 and not edges[i - 1]):
@@ -2406,6 +2431,11 @@ class TidePlot(QWidget):
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 color, pinned = self._stock_overlay_style(stock)
                 color = QColor(color)
+                codes = d.get('codes') or ()
+                names = d.get('names') or ()
+                stock_name = str(names[stock]) if stock < len(names) and names[stock] else str(codes[stock])
+                self._cache_hover_path('stock', stock, stock_name, color.name(), screen_x, screen_y,
+                                       stock_ticks, valid, edges, values, stock_columns.get(stock))
                 p.setPen(QPen(color, 2.4 if pinned else 1.8))
                 p.drawPath(path)
                 if self._day_start:
@@ -2494,6 +2524,10 @@ class TidePlot(QWidget):
             color = QColor('#8a9ca8' if not np.isfinite(change) else
                            '#ff665e' if change > 0 else '#32cf86' if change < 0 else '#a8bac5')
             edges = self._connect_edges(ticks, values, valid)
+            screen_x = left + graph_w * ticks / self._time_span
+            screen_y = bottom - chart_height * (values - low) / span
+            self._cache_hover_path('sector', sid, _sector_label(d['sectors'][sid]), color.name(),
+                                   screen_x, screen_y, ticks, valid, edges, values)
             path, started, last = QPainterPath(), False, None
             for i, tick in enumerate(ticks):
                 if not valid[i] or (i > 0 and not edges[i - 1]):
@@ -2575,6 +2609,7 @@ class TidePlot(QWidget):
                               color=color, leader=leader,
                               direction=self._callout_direction(d.get('prices'), stock)))
         self._paint_fixed_callouts(p, items)
+        self._paint_hover_card(p, self._hover_target)
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -2586,6 +2621,8 @@ class TidePlot(QWidget):
     def _paint(self, p):
         t_start = time.perf_counter()
         self._callout_leaders = []
+        self._stock_leader_segments = {}
+        self._hover_paths = []
         if self.data is None:
             p.fillRect(self.rect(), QColor('#071018'))
             p.setPen(QColor('#7da5be'))
@@ -2672,6 +2709,8 @@ class TidePlot(QWidget):
                         in_seg = True
                     else:
                         sector_path.lineTo(float(hx[c]), float(hy[c]))
+            self._cache_hover_path('sector', sid, _sector_label(self.data['sectors'][sid]),
+                                   QColor(color).name(), hx, hy, ticks, path_valid, same_half, sel_z)
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(color), 2.3))
             p.drawPath(sector_path)
@@ -2748,6 +2787,10 @@ class TidePlot(QWidget):
                             stk_disp[c] = 0.25 * tmp_k[c - 1] + 0.50 * tmp_k[c] + 0.25 * tmp_k[c + 1]
                 t_norm_arr = stock_ticks.astype(np.float32) / self._time_span
                 kx, ky, _ = project(t_norm_arr, sel_ln, stk_disp)
+                names_arr = self.data.get('names') or ()
+                stock_name = str(names_arr[st_k]) if st_k < len(names_arr) and names_arr[st_k] else str(codes_arr[st_k])
+                self._cache_hover_path('stock', st_k, stock_name, overlay_color, kx, ky,
+                                       stock_ticks, kval, same_half, stk_z, columns)
 
                 # 绘制个股第二参考基线（如 VWAP水平尺模式下的 昨收基线，避免高开回落误判为破位）
                 base_series, base_name = self._stock_dual_baseline(st_k, stock_ticks, columns)
@@ -2906,15 +2949,6 @@ class TidePlot(QWidget):
                 pin_lbl = f"📌{trk.get('pin_time_str', '')} {_sector_label(self.data['sectors'][p_sid])[:6]} {delta_p:+.1f}%"
                 self._draw_callout(p, float(px_m), float(py_m) - 6.0, pin_lbl, '#f59e0b', fill_alpha=225)
 
-        # 3. 鼠标悬停即时浮窗提示
-        if self._hover_info is not None:
-            hx, hy, h_sid = self._hover_info
-            if 0 <= h_sid < len(self.data['sectors']):
-                val = float(mat[end, h_sid])
-                value = f'{val:+.2f}' if np.isfinite(val) else '—'
-                tip = f"{_sector_label(self.data['sectors'][h_sid])} {value}"
-                self._draw_callout(p, hx, hy, tip, '#38bdf8', fill_alpha=235)
-
         # 4. 右下角热力色谱图例尺（留足文字边距不重叠）
         bar_x, bar_y, bar_w, bar_h = w - 52, h - 140, 10, 108
         grad = QLinearGradient(bar_x, bar_y, bar_x, bar_y + bar_h)
@@ -2964,23 +2998,230 @@ class TidePlot(QWidget):
         max_txt_w = max(80, int(hud_w) - 16)
         p.setPen(QColor('#e2f1fa'))
         p.drawText(16, hud_y + 16, fm.elidedText(hud_line, Qt.TextElideMode.ElideRight, max_txt_w))
+        self._paint_hover_card(p, self._hover_target)
 
-    def _hit_lane(self, px: float, py: float) -> Tuple[int, float]:
+    def _hit_lane_detail(self, px: float, py: float) -> Tuple[int, float, int]:
         if self._mesh_cache is None:
-            return -1, 1e9
-        xx, yy, _z, _zs, valid, _tk, lane_sids, *_ = self._mesh_cache
+            return -1, 1e9, self._plot_slot
+        xx, yy, _z, _zs, valid, ticks, lane_sids, *_ = self._mesh_cache
         if not len(lane_sids) or xx.shape[1] == 0:
-            return -1, 1e9
+            return -1, 1e9, self._plot_slot
         dx = xx - px
         dy = yy - py
         dist2 = np.where(valid, dx * dx + dy * dy, np.inf)
         if not np.isfinite(dist2).any():
-            return -1, 1e9
+            return -1, 1e9, self._plot_slot
         r, c = np.unravel_index(int(np.argmin(dist2)), dist2.shape)
         min_d2 = float(dist2[r, c])
         if min_d2 <= 625.0:  # 25px 容差，方便直接点中山峰与低洼面片
-            return int(lane_sids[r]), min_d2
-        return -1, min_d2
+            return int(lane_sids[r]), min_d2, int(ticks[c])
+        return -1, min_d2, self._plot_slot
+
+    def _hit_lane(self, px: float, py: float) -> Tuple[int, float]:
+        sid, distance2, _tick = self._hit_lane_detail(px, py)
+        return sid, distance2
+
+    def _hit_stock_leader_detail(self, pos: QPointF, tolerance: float = 9.0):
+        """返回命中的个股指引线及屏幕距离平方。"""
+        best_key = None
+        best_d2 = tolerance * tolerance
+        px, py = float(pos.x()), float(pos.y())
+        for key, (start, end) in reversed(tuple(self._stock_leader_segments.items())):
+            dx, dy = end.x() - start.x(), end.y() - start.y()
+            length2 = dx * dx + dy * dy
+            if length2 <= 1e-8:
+                t = 0.0
+            else:
+                t = max(0.0, min(1.0, ((px - start.x()) * dx + (py - start.y()) * dy) / length2))
+            qx, qy = start.x() + t * dx, start.y() + t * dy
+            d2 = (px - qx) ** 2 + (py - qy) ** 2
+            if d2 <= best_d2:
+                best_key, best_d2 = key, d2
+        return best_key, best_d2 if best_key is not None else float('inf')
+
+    def _hit_stock_leader(self, pos: QPointF, tolerance: float = 9.0):
+        return self._hit_stock_leader_detail(pos, tolerance)[0]
+
+    def _stock_callout_at(self, pos: QPointF):
+        key = next((key for key, rect in reversed(list(self._fixed_callout_rects.items()))
+                    if key[0] == 'stock' and rect.contains(pos)), None)
+        return key if key is not None else self._hit_stock_leader(pos)
+
+    def _cache_hover_path(self, kind, index, name, color, xs, ys, ticks, valid,
+                          connected=None, values=None, columns=None):
+        count = min(len(xs), len(ys), len(ticks), len(valid))
+        if count < 2:
+            return
+        points = np.column_stack((np.asarray(xs[:count], dtype=np.float64),
+                                  np.asarray(ys[:count], dtype=np.float64)))
+        valid_points = np.asarray(valid[:count], dtype=bool) & np.isfinite(points).all(axis=1)
+        connected_edges = valid_points[:-1] & valid_points[1:]
+        if connected is not None:
+            connected_edges &= np.asarray(connected[:count - 1], dtype=bool)
+        edge_ids = np.flatnonzero(connected_edges)
+        if not len(edge_ids):
+            return
+        value_array = (np.asarray(values[:count], dtype=np.float64) if values is not None
+                       else np.full(count, np.nan, dtype=np.float64))
+        tick_array = np.asarray(ticks[:count], dtype=np.int32)
+        self._hover_paths.append({
+            'kind': kind, 'index': int(index), 'name': str(name), 'color': color,
+            'start': points[edge_ids], 'end': points[edge_ids + 1],
+            'tick_start': tick_array[edge_ids], 'tick_end': tick_array[edge_ids + 1],
+            'value_start': value_array[edge_ids], 'value_end': value_array[edge_ids + 1],
+            'columns': columns,
+        })
+
+    def _hit_hover_paths(self, pos: QPointF, tolerance: float = 10.0):
+        px, py = float(pos.x()), float(pos.y())
+        best_d2 = tolerance * tolerance
+        best = None
+        for path in reversed(self._hover_paths):
+            starts, ends = path['start'], path['end']
+            delta = ends - starts
+            length2 = np.einsum('ij,ij->i', delta, delta)
+            rel = np.array((px, py), dtype=np.float64) - starts
+            t = np.divide(np.einsum('ij,ij->i', rel, delta), length2,
+                          out=np.zeros_like(length2), where=length2 > 1e-8)
+            t = np.clip(t, 0.0, 1.0)
+            nearest = starts + delta * t[:, None]
+            residual = np.array((px, py), dtype=np.float64) - nearest
+            dist2 = np.einsum('ij,ij->i', residual, residual)
+            segment = int(np.argmin(dist2))
+            if float(dist2[segment]) > best_d2 or (best is not None and float(dist2[segment]) >= best_d2):
+                continue
+            use_end = t[segment] >= 0.5
+            best_d2 = float(dist2[segment])
+            best = {
+                'kind': path['kind'], 'index': path['index'], 'name': path['name'],
+                'color': path['color'], 'tick': int(path['tick_end' if use_end else 'tick_start'][segment]),
+                'value': float(path['value_end' if use_end else 'value_start'][segment]),
+                'columns': path['columns'], 'x': float(nearest[segment, 0]), 'y': float(nearest[segment, 1]),
+                'distance2': float(dist2[segment]),
+            }
+        return best
+
+    def _hover_target_at(self, pos: QPointF):
+        if self.data is None:
+            return None
+        codes = (self.data.get('codes') or ()) if self.data is not None else ()
+        rect_key = next((key for key, rect in reversed(list(self._fixed_callout_rects.items()))
+                         if key[0] == 'stock' and rect.contains(pos)), None)
+        curve_target = self._hit_hover_paths(pos)
+        leader_key, leader_d2 = self._hit_stock_leader_detail(pos)
+        key = rect_key
+        if key is None and leader_key is not None and (
+                curve_target is None or leader_d2 < curve_target.get('distance2', float('inf'))):
+            key = leader_key
+        if key is not None and key[1] in codes:
+            stock = codes.index(key[1])
+            path = next((p for p in self._hover_paths if p['kind'] == 'stock' and p['index'] == stock), None)
+            names = self.data.get('names') or ()
+            return {
+                'kind': 'stock', 'index': stock,
+                'name': str(names[stock]) if stock < len(names) and names[stock] else str(codes[stock]),
+                'color': path['color'] if path else '#38bdf8',
+                'tick': self._plot_slot, 'value': float('nan'),
+                'columns': path['columns'] if path else None,
+                'x': float(pos.x()), 'y': float(pos.y()),
+            }
+        if curve_target is not None:
+            return curve_target
+        if self.render_style == 'flat':
+            sid = next((sid for rect, sid in self._flat_tiles if rect.contains(pos)), -1)
+            if sid >= 0:
+                mat = self._plot_matrix()
+                tick = self._plot_slot
+                value = float(mat[tick, sid]) if mat is not None and tick < mat.shape[0] else float('nan')
+                return {'kind': 'sector', 'index': sid, 'name': _sector_label(self.data['sectors'][sid]),
+                        'color': '#38bdf8', 'tick': tick, 'value': value,
+                        'x': float(pos.x()), 'y': float(pos.y())}
+            return None
+        sid, d2, tick = self._hit_lane_detail(float(pos.x()), float(pos.y()))
+        if sid >= 0 and d2 <= 256.0:
+            mat = self._plot_matrix()
+            value = float(mat[tick, sid]) if mat is not None and tick < mat.shape[0] else float('nan')
+            color_index = self._sector_color_slots.get(sid)
+            color = TOP_COLORS[color_index] if color_index is not None else '#38bdf8'
+            return {'kind': 'sector', 'index': sid, 'name': _sector_label(self.data['sectors'][sid]),
+                    'color': color, 'tick': tick, 'value': value,
+                    'x': float(pos.x()), 'y': float(pos.y())}
+        return None
+
+    def _hover_card_text(self, target):
+        tick = max(0, int(target.get('tick', self._plot_slot)))
+        day_idx, minute_idx = divmod(tick, len(MINUTES))
+        time_text = minute_label(minute_idx)
+        if self.replay is not None and tick < self._day_start and day_idx < len(self.replay.days):
+            time_text = f"{self.replay.days[day_idx][5:]} {time_text}"
+        if target['kind'] == 'stock':
+            index = target['index']
+            columns = target.get('columns') or {}
+
+            def value_at(key):
+                values = columns.get(key)
+                if values is None or tick >= len(values):
+                    return float('nan')
+                value = float(values[tick])
+                return value if np.isfinite(value) else float('nan')
+
+            price = float('nan')
+            prices = self.data.get('prices') if self.data is not None else None
+            price_slot = tick - self._day_start
+            if (prices is not None and self._day_start <= tick <= self._plot_slot
+                    and 0 <= price_slot < prices.shape[0] and index < prices.shape[1]):
+                candidate = float(prices[price_slot, index])
+                if np.isfinite(candidate) and candidate > 0:
+                    price = candidate
+            day_pct = value_at('day_pct_stock')
+            bias = value_at('vwap_bias_stock')
+            price_text = f'{price:.2f}' if np.isfinite(price) else '—'
+            pct_text = f'{day_pct:+.1f}%' if np.isfinite(day_pct) else '—'
+            bias_text = f'{bias:+.2f}%' if np.isfinite(bias) else '—'
+            return f"股 · {target['name']}", f'{time_text} · 现价 {price_text} · 当日 {pct_text} · 距均 {bias_text}'
+
+        value = float(target.get('value', float('nan')))
+        value_text = f'{value:+.2f}' if np.isfinite(value) else '—'
+        metric_labels = {
+            'vwap_bias': '水尺', 'tide_level': '潮汐', 'lift': '弹升',
+            'heat': '动能', 'heat_smooth': '动能', 'cum_heat': '累计', 'flow': '量价',
+        }
+        unit = '' if self.metric_mode == 'flow' else ('pp' if self.metric_mode in ('heat', 'heat_smooth', 'cum_heat') else '%')
+        metric = metric_labels.get(self.metric_mode, '指标')
+        return f"板 · {target['name']}", f'{time_text} · {metric} {value_text}{unit}'
+
+    def _paint_hover_card(self, p, target):
+        if not target:
+            return
+        title, detail = self._hover_card_text(target)
+        metrics = p.fontMetrics()
+        max_width = max(120.0, float(self.width() - 16))
+        card_w = min(max_width, max(metrics.horizontalAdvance(title), metrics.horizontalAdvance(detail)) + 16.0)
+        line_h = metrics.height() + 2.0
+        card_h = line_h * 2 + 10.0
+        anchor_x, anchor_y = float(target['x']), float(target['y'])
+        x = anchor_x + 12.0
+        y = anchor_y + 12.0
+        if x + card_w > self.width() - 6.0:
+            x = anchor_x - card_w - 12.0
+        if y + card_h > self.height() - 6.0:
+            y = anchor_y - card_h - 12.0
+        x = max(6.0, min(float(self.width()) - card_w - 6.0, x))
+        y = max(6.0, min(float(self.height()) - card_h - 6.0, y))
+        rect = QRectF(x, y, card_w, card_h)
+        p.save()
+        p.setPen(QPen(QColor(target.get('color', '#38bdf8')), 1.0))
+        p.setBrush(QColor(7, 16, 24, 238))
+        p.drawRoundedRect(rect, 4.0, 4.0)
+        p.setPen(QColor('#f1f5f9'))
+        p.drawText(QRectF(rect.left() + 8, rect.top() + 4, rect.width() - 16, line_h),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   metrics.elidedText(title, Qt.TextElideMode.ElideRight, int(rect.width() - 16)))
+        p.setPen(QColor('#c7e7f7'))
+        p.drawText(QRectF(rect.left() + 8, rect.top() + 4 + line_h, rect.width() - 16, line_h),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   metrics.elidedText(detail, Qt.TextElideMode.ElideRight, int(rect.width() - 16)))
+        p.restore()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -3015,46 +3256,36 @@ class TidePlot(QWidget):
 
     def mouseMoveEvent(self, event):
         if self.origin is None:
+            nav_changed = False
             if self.render_style == 'flat':
                 hover = any(rect.adjusted(-2, -3, 2, 3).contains(event.position())
                             for _, rect in self._flat_nav_rects)
-                if hover != self._flat_nav_hover:
-                    self._flat_nav_hover = hover
-                    self.update()
-                codes = (self.data.get('codes') or ()) if self.data else ()
-                key = next((key for key, rect in self._fixed_callout_rects.items()
-                            if key[0] == 'stock' and rect.contains(event.position())), None)
-                hit = next((sid for rect, sid in self._flat_tiles if rect.contains(event.position())), None)
-                if key and key[1] in codes:
-                    self.setToolTip(self._stock_tooltip(codes.index(key[1])))
-                elif hit is None:
-                    self.setToolTip('')
-                else:
-                    change = _metric_value(self.data, 'day_pct', self.slot, hit)
-                    flow = _metric_value(self.data, 'flow', self.slot, hit)
-                    change_text = f'{change:+.2f}%' if np.isfinite(change) else '缺失'
-                    flow_text = f'{flow:+.2f}' if np.isfinite(flow) else '缺失'
-                    self.setToolTip(f"{self.data['sectors'][hit]} · 当日 {change_text}\n量价代理 {flow_text}，不是主力净流入")
-                return
-            codes = self.data.get('codes') or () if self.data else ()
-            key = next((key for key, rect in self._fixed_callout_rects.items()
-                        if key[0] == 'stock' and rect.contains(event.position())), None)
-            if key and key[1] in codes:
-                self.setToolTip(self._stock_tooltip(codes.index(key[1])))
+                nav_changed = hover != self._flat_nav_hover
+                self._flat_nav_hover = hover
+            old = self._hover_target
+            target = self._hover_target_at(event.position())
+            self._hover_target = target
+            self._hover_info = None
+            self.setToolTip('')
+            if target is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
             else:
-                self.setToolTip('')
-            if self._mesh_cache is not None and not self._interacting:
-                sid, d2 = self._hit_lane(float(event.position().x()), float(event.position().y()))
-                new_hover = (float(event.position().x()), float(event.position().y()), sid) if (sid >= 0 and d2 <= 256.0) else None
-                if new_hover != self._hover_info:
-                    self._hover_info = new_hover
-                    self.update()
+                self.unsetCursor()
+            changed = (old is None) != (target is None)
+            if old is not None and target is not None:
+                changed = any(old.get(key) != target.get(key) for key in ('kind', 'index', 'tick', 'name'))
+                changed = changed or abs(old.get('x', 0.0) - target.get('x', 0.0)) >= 3.0
+                changed = changed or abs(old.get('y', 0.0) - target.get('y', 0.0)) >= 3.0
+            if changed or nav_changed:
+                self.update()
             return
         delta = event.position() - self.origin
         if not self.dragged and delta.manhattanLength() < 4:
             return
         self.dragged = True
         self._hover_info = None
+        self._hover_target = None
+        self._hover_paths = []
         if self._callout_drag:
             self.callout_offset_x = max(-1.0, min(1.0, self.callout_offset_x + delta.x() / max(1, self.width())))
             self.callout_offset_y = max(-1.0, min(1.0, self.callout_offset_y + delta.y() / max(1, self.height())))
@@ -3075,12 +3306,16 @@ class TidePlot(QWidget):
         self.update()
 
     def leaveEvent(self, event):
+        nav_was_hovered = self._flat_nav_hover
         if self._flat_nav_hover:
             self._flat_nav_hover = False
+        had_hover = self._hover_info is not None or self._hover_target is not None
+        self._hover_info = None
+        self._hover_target = None
+        if had_hover or nav_was_hovered:
             self.update()
-        if self._hover_info is not None:
-            self._hover_info = None
-            self.update()
+        self.setToolTip('')
+        self.unsetCursor()
         super().leaveEvent(event)
 
     def wheelEvent(self, event):
@@ -3095,6 +3330,8 @@ class TidePlot(QWidget):
             factor = 1.08 if delta > 0 else 0.92
             self.zoom = max(0.65, min(1.85, self.zoom * factor))
             self._mesh_cache = None
+            self._hover_target = None
+            self._hover_paths = []
             self.update()
             self.camera_changed.emit(self.angle, self.tilt, self.zoom)
             event.accept()
@@ -3105,13 +3342,30 @@ class TidePlot(QWidget):
                 if not self._callout_drag and self.render_style != 'flat':
                     self._lod_timer.start()
                 self.camera_changed.emit(self.angle, self.tilt, self.zoom)
-            elif self._mesh_cache is not None or self.render_style == 'flat':
+            else:
                 stock_key = next((key for key, rect in reversed(list(self._fixed_callout_rects.items()))
                                   if key[0] == 'stock' and rect.contains(event.position())), None)
                 if stock_key is not None and self.data is not None:
                     codes = self.data.get('codes') or ()
                     if stock_key[1] in codes:
                         self.stock_picked.emit(codes.index(stock_key[1]))
+                    self.origin = None
+                    self._callout_drag = False
+                    return
+                path_target = self._hit_hover_paths(event.position())
+                leader_key, leader_d2 = self._hit_stock_leader_detail(event.position())
+                if path_target is not None and path_target['distance2'] <= leader_d2:
+                    if path_target['kind'] == 'stock':
+                        self.stock_leader_picked.emit(path_target['index'])
+                    else:
+                        self.picked.emit(path_target['index'])
+                    self.origin = None
+                    self._callout_drag = False
+                    return
+                if leader_key is not None and self.data is not None:
+                    codes = self.data.get('codes') or ()
+                    if leader_key[1] in codes:
+                        self.stock_leader_picked.emit(codes.index(leader_key[1]))
                     self.origin = None
                     self._callout_drag = False
                     return
@@ -3122,11 +3376,12 @@ class TidePlot(QWidget):
                     self.origin = None
                     self._callout_drag = False
                     return
-                hit_sid = next((sid for rect, sid in reversed(self._sector_callouts) if rect.contains(event.position())), -1)
-                if hit_sid < 0:
-                    hit_sid, _ = self._hit_lane(float(event.position().x()), float(event.position().y()))
-                if hit_sid >= 0:
-                    self.picked.emit(hit_sid)
+                if self._mesh_cache is not None:
+                    hit_sid = next((sid for rect, sid in reversed(self._sector_callouts) if rect.contains(event.position())), -1)
+                    if hit_sid < 0:
+                        hit_sid, _ = self._hit_lane(float(event.position().x()), float(event.position().y()))
+                    if hit_sid >= 0:
+                        self.picked.emit(hit_sid)
         self.origin = None
         self._callout_drag = False
 
@@ -3135,6 +3390,8 @@ class TidePlot(QWidget):
         self._interacting = False
         self._mesh_cache = None
         self._bg_pixmap = None
+        self._hover_target = None
+        self._hover_paths = []
         self.update()
         self.camera_changed.emit(self.angle, self.tilt, self.zoom)
 
@@ -3191,12 +3448,24 @@ class TidePlot(QWidget):
         return True
 
     def mouseDoubleClickEvent(self, event):
-        stock_key = next((key for key, rect in reversed(list(self._fixed_callout_rects.items()))
-                          if key[0] == 'stock' and rect.contains(event.position())), None)
+        stock_key = self._stock_callout_at(event.position())
         if stock_key is not None and self.data is not None:
             codes = self.data.get('codes') or ()
             if stock_key[1] in codes:
                 self.stock_double_picked.emit(codes.index(stock_key[1]))
+            return
+        path_target = self._hit_hover_paths(event.position())
+        leader_key, leader_d2 = self._hit_stock_leader_detail(event.position())
+        if path_target is not None and path_target['distance2'] <= leader_d2:
+            if path_target['kind'] == 'stock':
+                self.stock_double_picked.emit(path_target['index'])
+            else:
+                self.picked.emit(path_target['index'])
+            return
+        if leader_key is not None and self.data is not None:
+            codes = self.data.get('codes') or ()
+            if leader_key[1] in codes:
+                self.stock_double_picked.emit(codes.index(leader_key[1]))
             return
         if self.render_style == 'flat':
             return
@@ -3204,8 +3473,7 @@ class TidePlot(QWidget):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
-        stock_key = next((key for key, rect in self._fixed_callout_rects.items()
-                          if key[0] == 'stock' and rect.contains(QPointF(event.pos()))), None)
+        stock_key = self._stock_callout_at(QPointF(event.pos()))
         focus_action = None
         if stock_key is not None:
             code = stock_key[1]
@@ -3862,6 +4130,7 @@ class MarketTideDialog(QDialog):
         self.stocks_view.selectionModel().currentRowChanged.connect(self._on_stock_current_changed)
         self.plot.picked.connect(self._select_sector_by_id)
         self.plot.stock_picked.connect(self._on_plot_stock_picked)
+        self.plot.stock_leader_picked.connect(self._on_plot_stock_leader_picked)
         self.plot.stock_double_picked.connect(self._on_plot_stock_double_picked)
         self.plot.tide_favorite_toggled.connect(self._toggle_tide_favorite)
         self.plot.camera_changed.connect(lambda *_a: self._schedule_save_layout())
@@ -4169,6 +4438,15 @@ class MarketTideDialog(QDialog):
         if self._select_stock_in_view(code, scroll=True):
             self._pending_scroll_to_selected = False
         self._sync_plot_overlays(d)
+
+    def _on_plot_stock_leader_picked(self, stock_idx: int):
+        d = self.frame
+        if not d or not 0 <= stock_idx < len(d.get('codes') or ()):
+            return
+        self._on_plot_stock_picked(stock_idx)
+        names = d.get('names') or ()
+        name = str(names[stock_idx]) if stock_idx < len(names) and names[stock_idx] else str(d['codes'][stock_idx])
+        self._emit_link_stock(str(d['codes'][stock_idx]), name)
 
     def _on_plot_stock_double_picked(self, stock_idx: int):
         self._on_plot_stock_picked(stock_idx)
