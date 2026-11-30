@@ -4863,16 +4863,20 @@ class MarketTideDialog(QDialog):
         self._magnetic_dock.show_normal_position(from_group_toggle=False)
 
     def nativeEvent(self, event_type, message):
-        if os.name == 'nt':
+        if os.name == 'nt' and event_type == b'windows_generic_MSG':
             try:
                 from ctypes import wintypes
                 msg = wintypes.MSG.from_address(int(message))
-                if self._activate_message and msg.message == self._activate_message:
+                if (
+                    self._activate_message
+                    and msg.message == self._activate_message
+                    and not getattr(self, '_closing', False)
+                ):
                     QTimer.singleShot(0, self.show_normal_position)
                     return True, 0
             except (AttributeError, TypeError, ValueError, OSError):
                 log.debug('处理潮汐3D激活消息失败', exc_info=True)
-        return super().nativeEvent(event_type, message)
+        return False, 0
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_R and event.modifiers() & Qt.KeyboardModifier.AltModifier:
