@@ -2966,6 +2966,8 @@ def _commit_hot_pool_snapshot(state, log_dir=None, ramdisk_dir=None, force_local
 
 
 def _drain_hot_pool_saves():
+    from ats.snapshot_codec import SnapshotBusy
+
     while True:
         with _SAVE_DISPATCH_LOCK:
             if not _pending_hot_pool_saves:
@@ -2975,6 +2977,11 @@ def _drain_hot_pool_saves():
         try:
             state, log_dir, ramdisk_dir = job
             success = _commit_hot_pool_snapshot(state, log_dir, ramdisk_dir)
+        except SnapshotBusy as exc:
+            with _SAVE_DISPATCH_LOCK:
+                _pending_hot_pool_saves.setdefault(key, job)
+            logger.debug("[HotPool] 状态高频更新中，快照延迟落盘: %s", exc)
+            return False
         except Exception:
             logger.exception("[HotPool] 后台快照写入失败")
             success = False

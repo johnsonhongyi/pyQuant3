@@ -18098,9 +18098,25 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         break
                 result[key] = hwnd
                 break
+        if not result.get('market_tide'):
+            try:
+                from tk_gui_modules.magnetic_dock import CrossProcessDockRegistry
+                registry = CrossProcessDockRegistry()
+                entries = registry._prune_stale(registry._read_raw().get('entries', {}), time.time())
+                for info in entries.values():
+                    if not isinstance(info, dict):
+                        continue
+                    cand_hwnd = int(info.get('hwnd', 0) or 0)
+                    if not cand_hwnd or not user32.IsWindow(cand_hwnd):
+                        continue
+                    if info.get('title') == '全局潮汐 3D':
+                        result['market_tide'] = cand_hwnd
+                        break
+            except (OSError, TypeError, ValueError):
+                logger.warning('读取潮汐3D磁吸状态失败', exc_info=True)
         for key, hwnd in tuple(result.items()):
             if hwnd and not (user32.IsWindow(hwnd) and user32.IsWindowVisible(hwnd)):
-                if key == 'tdx_watchlist' and user32.IsWindow(hwnd):
+                if key in ('tdx_watchlist', 'market_tide') and user32.IsWindow(hwnd):
                     try:
                         from tk_gui_modules.magnetic_dock import CrossProcessDockRegistry
                         registry = CrossProcessDockRegistry()
@@ -18110,7 +18126,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                if isinstance(info, dict)):
                             continue
                     except (OSError, TypeError, ValueError):
-                        logger.warning('读取自选监控磁吸状态失败', exc_info=True)
+                        logger.warning('读取磁吸窗口状态失败', exc_info=True)
                 result[key] = 0
         return result
 
@@ -18119,7 +18135,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         import threading
         import time
 
-        cache = getattr(self, '_win_cache', {"visualizer": 0, "stock_monitor": 0, "fusion_ladder": 0, "ipo_detector": 0})
+        cache = getattr(self, '_win_cache', {"visualizer": 0, "stock_monitor": 0, "fusion_ladder": 0, "ipo_detector": 0, "market_tide": 0})
         if getattr(self, '_is_closing', False):
             return cache
         now = time.monotonic()
@@ -18168,7 +18184,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         now = time.time()
 
         if not hasattr(self, "_win_cache"):
-            self._win_cache = {"visualizer": 0, "stock_monitor": 0, "fusion_ladder": 0, "ipo_detector": 0}
+            self._win_cache = {"visualizer": 0, "stock_monitor": 0, "fusion_ladder": 0, "ipo_detector": 0, "market_tide": 0}
             self._win_cache_t = 0
             self._win_cache_valid = False
             self._win_negative_until = 0.0
@@ -18191,11 +18207,19 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if not force and self._win_cache_t > 0:
             needs_rescan = False
             has_missing = False
-            for key in ("visualizer", "stock_monitor", "fusion_ladder", "ipo_detector"):
+            for key in ("visualizer", "stock_monitor", "fusion_ladder", "ipo_detector", "market_tide"):
                 hwnd = self._win_cache.get(key, 0)
                 if hwnd:
                     try:
                         still_valid = bool(is_valid_hwnd(hwnd) and user32.IsWindowVisible(hwnd))
+                        if not still_valid and key == "market_tide" and is_valid_hwnd(hwnd):
+                            from tk_gui_modules.magnetic_dock import CrossProcessDockRegistry
+                            registry = CrossProcessDockRegistry()
+                            entries = registry._prune_stale(registry._read_raw().get('entries', {}), now)
+                            still_valid = any(
+                                int(info.get('hwnd', 0) or 0) == int(hwnd) and info.get('is_hidden')
+                                for info in entries.values() if isinstance(info, dict)
+                            )
                     except Exception:
                         still_valid = False
                     if not still_valid:
@@ -18219,7 +18243,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             "visualizer": 0,
             "stock_monitor": 0,
             "fusion_ladder": 0,
-            "ipo_detector": 0
+            "ipo_detector": 0,
+            "market_tide": 0,
         }
 
         # -----------------------------
@@ -18255,9 +18280,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 if result.get("ipo_detector", 0) == 0 and any(k in title for k in ("新股次新", "次新超短", "IPO Detector", "SBC 极限 10日 VWAP")):
                     result["ipo_detector"] = hwnd
 
+                if result.get("market_tide", 0) == 0 and "全局资金潮汐" in title:
+                    result["market_tide"] = hwnd
+
                 # 全部命中时提前终止枚举
                 if (result["visualizer"] != 0 and result["stock_monitor"] != 0
-                        and result["fusion_ladder"] != 0 and result["ipo_detector"] != 0):
+                        and result["fusion_ladder"] != 0 and result["ipo_detector"] != 0
+                        and result["market_tide"] != 0):
                     return False
 
             except Exception:
@@ -18558,6 +18587,23 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             current_visible_hwnds.append(external_hwnd)
             name_map[external_hwnd] = 'TDX自选股监控'
 
+        # 9.5. 全局资金潮汐 3D (PyQt6 独立进程或同进程实例，含磁吸收缩态)
+        if hasattr(self, 'market_tide_dialog') and self.market_tide_dialog is not None:
+            try:
+                win = self.market_tide_dialog
+                if is_qt_win_alive(win) and (win.isVisible() or getattr(win, 'is_hidden_state', False)):
+                    h = int(win.winId())
+                    if h not in current_visible_hwnds:
+                        current_visible_hwnds.append(h)
+                        name_map[h] = "🌊 全局资金潮汐 3D (MarketTide)"
+            except Exception:
+                pass
+
+        external_hwnd = external.get('market_tide', 0)
+        if external_hwnd and external_hwnd not in current_visible_hwnds:
+            current_visible_hwnds.append(external_hwnd)
+            name_map[external_hwnd] = "🌊 全局资金潮汐 3D (MarketTide)"
+
         # 10. 概念放量监控子窗口 (Tk - self.monitor_windows 中的所有有效 toplevel 窗口)
         if hasattr(self, 'monitor_windows') and self.monitor_windows:
             for win_id, win_info in self.monitor_windows.items():
@@ -18688,6 +18734,25 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         import ctypes
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+
+        # 隐藏态磁吸窗口必须由其 Qt 线程展开，不能用 SW_SHOW 绕过把手状态
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, buf, len(buf))
+                title = buf.value or ''
+                if '全局资金潮汐' in title:
+                    msg = user32.RegisterWindowMessageW('PyQuant.MarketTide.Activate.v1')
+                    if msg:
+                        user32.PostMessageW(hwnd, msg, 0, 0)
+                        return
+                elif title == 'TDX自选股监控':
+                    msg = user32.RegisterWindowMessageW('PyQuant.TdxWatchlist.Activate.v1')
+                    if msg:
+                        user32.PostMessageW(hwnd, msg, 0, 0)
+                        return
+        except Exception:
+            logger.exception('[Rotator] 发送磁吸窗口展开消息失败')
         
         fore_hwnd = user32.GetForegroundWindow()
         fore_thread = user32.GetWindowThreadProcessId(fore_hwnd, None) if fore_hwnd else 0

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -3616,6 +3617,13 @@ class MarketTideDialog(QDialog):
         self._has_hovered_since_show = False
         self.leave_ticks = 0
         self.pinned_tracks: Dict[int, dict] = {}
+        self._activate_message = 0
+        if os.name == 'nt':
+            try:
+                import ctypes
+                self._activate_message = ctypes.windll.user32.RegisterWindowMessageW('PyQuant.MarketTide.Activate.v1')
+            except Exception:
+                self._activate_message = 0
 
         self.setWindowTitle('全局资金潮汐 · VWAP水平尺 3D 地形与板块轮动雷达')
         self.resize(1360, 800)
@@ -4851,7 +4859,25 @@ class MarketTideDialog(QDialog):
         elif self.isVisible():
             self.snap_timer.start(300)
 
+    def show_normal_position(self):
+        self._magnetic_dock.show_normal_position(from_group_toggle=False)
+
+    def nativeEvent(self, event_type, message):
+        if os.name == 'nt':
+            try:
+                from ctypes import wintypes
+                msg = wintypes.MSG.from_address(int(message))
+                if self._activate_message and msg.message == self._activate_message:
+                    QTimer.singleShot(0, self.show_normal_position)
+                    return True, 0
+            except (AttributeError, TypeError, ValueError, OSError):
+                log.debug('处理潮汐3D激活消息失败', exc_info=True)
+        return super().nativeEvent(event_type, message)
+
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_R and event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            event.ignore()
+            return
         if event.key() == Qt.Key.Key_Escape:
             # 取消 QDialog 默认 ESC 关闭窗口，避免操盘时误触关闭；若右侧有锁定则顺便解除
             if getattr(self, '_selected_stock_code', ''):

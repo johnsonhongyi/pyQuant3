@@ -81,13 +81,20 @@ def force_focus_hwnd(hwnd):
 
     # 隐藏态磁吸窗口必须由其 Qt 线程展开，不能用 SW_SHOW 绕过把手状态。
     try:
-        if not user32.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd) == 'TDX自选股监控':
-            message = user32.RegisterWindowMessageW('PyQuant.TdxWatchlist.Activate.v1')
-            if message:
-                user32.PostMessageW(hwnd, message, 0, 0)
-                return
+        if not user32.IsWindowVisible(hwnd):
+            title = win32gui.GetWindowText(hwnd) or ''
+            if title == 'TDX自选股监控':
+                message = user32.RegisterWindowMessageW('PyQuant.TdxWatchlist.Activate.v1')
+                if message:
+                    user32.PostMessageW(hwnd, message, 0, 0)
+                    return
+            elif '全局资金潮汐' in title:
+                message = user32.RegisterWindowMessageW('PyQuant.MarketTide.Activate.v1')
+                if message:
+                    user32.PostMessageW(hwnd, message, 0, 0)
+                    return
     except Exception:
-        logger.exception('发送自选监控展开消息失败')
+        logger.exception('发送磁吸窗口展开消息失败')
 
     fore_hwnd = user32.GetForegroundWindow()
     fore_thread = user32.GetWindowThreadProcessId(fore_hwnd, None) if fore_hwnd else 0
