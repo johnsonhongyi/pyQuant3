@@ -307,7 +307,10 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=ats.resonance_funnel ^
     --include-module=ats.ui.unified_ledger_tab ^
     --include-module=ats.fusion.market_tide ^
-    --include-module=ats.ui.market_tide_dialog
+    --include-module=ats.fusion.tide_discovery ^
+    --include-module=ats.ui.market_tide_dialog ^
+    --include-module=ats.ui.market_tide_multiday ^
+    --include-module=ats.ui.market_tide_stock_catch
 
 
 :: ===== Execute compilation =====

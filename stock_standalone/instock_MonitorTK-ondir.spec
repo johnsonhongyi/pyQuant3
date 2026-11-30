@@ -54,7 +54,7 @@ a = Analysis(
          ],
     hiddenimports=['a_trade_calendar','JSONData.sina_data','JSONData.tdx_hdf5_api',  'JSONData.realdatajson',
                     'JSONData.wencaiData',  'JSONData.tdxbk', 'pandas','JohnsonUtil.johnson_cons', 'configobj',
-                    'numpy', 'tushare',  'pandas_ta','talib.stream', 'talib.abstract','realtime_data_service','stock_live_strategy','sys_performance_analyzer', 'tools.db_hygiene_and_settlement', 'ats.unified_signal_ledger', 'ats.resonance_funnel', 'ats.ui.unified_ledger_tab', 'ats.fusion.market_tide', 'ats.ui.market_tide_dialog'] + tk_hiddenimports,
+                    'numpy', 'tushare',  'pandas_ta','talib.stream', 'talib.abstract','realtime_data_service','stock_live_strategy','sys_performance_analyzer', 'tools.db_hygiene_and_settlement', 'ats.unified_signal_ledger', 'ats.resonance_funnel', 'ats.ui.unified_ledger_tab', 'ats.fusion.market_tide', 'ats.fusion.tide_discovery', 'ats.ui.market_tide_dialog', 'ats.ui.market_tide_multiday', 'ats.ui.market_tide_stock_catch'] + tk_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
