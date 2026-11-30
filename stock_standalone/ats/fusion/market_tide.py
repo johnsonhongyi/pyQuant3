@@ -24,6 +24,8 @@ from sys_utils import get_app_root
 
 
 MINUTES = np.r_[570:691, 780:901]
+AUCTION_FINAL_START = (9 * 60 + 25) * 60
+CONTINUOUS_OPEN = int(MINUTES[0]) * 60
 _MINUTE_TO_SLOT = np.full(1440, -1, dtype=np.int16)
 _MINUTE_TO_SLOT[MINUTES] = np.arange(len(MINUTES), dtype=np.int16)
 SPLIT = 121
@@ -388,6 +390,7 @@ class TideDay:
         self.latest = -1
         self._calculated_through = -1
         self.last_quote = self.last_live_quote = -1
+        self.auction_quote = (-1, 0)
         self.live_count = 0
         self.dirty = set()
         self.version = 0
@@ -886,6 +889,11 @@ class TideDay:
         good_idx = indices[good_pos]
         good_secs = secs[good_pos]
         good_px = px[good_pos]
+        auction = (good_secs >= AUCTION_FINAL_START) & (good_secs < CONTINUOUS_OPEN)
+        if auction.any():
+            stamp = int(good_secs[auction].max())
+            if stamp >= self.auction_quote[0]:
+                self.auction_quote = (stamp, int(auction.sum()))
         good_slots, slot_ok = _slots_from_minutes(good_secs // 60)
         if slot_ok.any():
             # 先记实时报价时钟，分钟缓存内已有较新 bar 也不会掩盖实盘连接状态。
@@ -1924,6 +1932,7 @@ class TideDay:
             latest=self.latest,
             last_quote=self.last_quote,
             last_live_quote=self.last_live_quote,
+            auction_quote=self.auction_quote,
             live=self.live_count,
             start=self.start,
             version=self.version,
@@ -2057,7 +2066,8 @@ def _frame_has_today(frame: Any, today: str, now: float) -> bool:
     start = day_bounds(today)[0]
     secs = TideDay._parse_tick_seconds(ticks, today, start, trade_dates=dates)
     _, trading_slot = _slots_from_minutes(secs // 60)
-    return bool(np.any(trading_slot & (secs + start <= now) & np.isfinite(price) & (price > 0)))
+    auction = (secs >= AUCTION_FINAL_START) & (secs < CONTINUOUS_OPEN)
+    return bool(np.any((trading_slot | auction) & (secs + start <= now) & np.isfinite(price) & (price > 0)))
 
 
 class TideSource:
@@ -2252,6 +2262,7 @@ class TideSource:
             model.import_cache(self.cache, gap_fill_only=not new)
             model._cache_signature = self.signature
         last_live_quote = model.last_live_quote
+        auction_quote = model.auction_quote
         if new or switched_cached:
             for hist_frame, hist_now in self._live_frames_by_day.get(day, ()):
                 model.import_frame(hist_frame, hist_now)
@@ -2269,7 +2280,8 @@ class TideSource:
             warnings.warn(f'潮汐信号分片暂不可读 {day}: {exc}', RuntimeWarning)
             signals = prior_signals if self._signals.day == day else {}
         if (new or switched_cached or changed or force_snapshot or signals is not prior_signals
-                or last_live_quote != model.last_live_quote or previous_cache_error != self.cache_error):
+                or last_live_quote != model.last_live_quote or auction_quote != model.auction_quote
+                or previous_cache_error != self.cache_error):
             snapshot = model.snapshot(reuse_buffers=self.reuse_snapshot_buffers)
             snapshot['signals'] = signals
             snapshot['cache_error'] = self.cache_error

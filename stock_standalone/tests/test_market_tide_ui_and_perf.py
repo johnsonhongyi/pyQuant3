@@ -483,7 +483,8 @@ def test_t_shortcut_restores_previous_dock_and_respects_text_input(tmp_path, mon
 
 
 def test_ats_tide_startup_dock_button_wakeup_and_reopen(tmp_path, monkeypatch):
-    from PyQt6.QtCore import QThreadPool, QTimer
+    from PyQt6.QtCore import QCoreApplication, QEvent, QThreadPool, QTimer
+    from PyQt6.sip import isdeleted
     from PyQt6.QtWidgets import QMainWindow, QPushButton
     import ats.performance
     from ats.ui import market_tide_dialog as tide_module
@@ -564,15 +565,19 @@ def test_ats_tide_startup_dock_button_wakeup_and_reopen(tmp_path, monkeypatch):
     assert dlg.plot.grab().toImage().pixelColor(5, 5).lightness() < 100
     dlg.close()
     assert dlg._magnetic_dock._closed
+    assert host.market_tide_dialog is None
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    assert isdeleted(dlg)
     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
     app.processEvents()
+    dlg = host.market_tide_dialog
     assert dlg.isVisible() and not dlg._magnetic_dock._closed
     assert dlg._magnetic_dock.entry_id in magnetic_dock._GLOBAL_MANAGER._adapters
     assert dlg._magnetic_dock.hide_to_edge()
     assert dlg._magnetic_dock.handle.isVisible()
     dlg.close()
     host._restore_market_tide_on_startup()
-    assert dlg._closing and not dlg.isVisible()  # 启动延时期间的手动关闭不能被重开
+    assert host.market_tide_dialog is None  # 启动延时期间的手动关闭不能被重开
     button.close()
     host.close()
 

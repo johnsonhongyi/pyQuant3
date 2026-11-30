@@ -7,6 +7,7 @@ for historical signals, transaction flows, and portfolio positions.
 
 import os
 import json
+import logging
 import sqlite3
 import socket
 import threading
@@ -363,12 +364,13 @@ class IPCBridge:
                                         self._cached_df = None
                                         self._cache_sync_session = None
                                         self._cache_sync_version = None
-                                        if not getattr(self, '_full_baseline_requested', False):
+                                        now = time.monotonic()
+                                        if now >= getattr(self, '_full_baseline_retry_at', 0):
+                                            self._full_baseline_retry_at = now + 15.0
                                             try:
-                                                requested = self._request_full_baseline()
-                                                self._full_baseline_requested = requested is not False
+                                                self._request_full_baseline()
                                             except Exception:
-                                                self._full_baseline_requested = False
+                                                logging.getLogger('ATS_Bridge').exception('盘中全量行情基线请求失败')
                                         self._ack_data_frame(body)
                                         return
                                     if versioned:
@@ -480,7 +482,7 @@ class IPCBridge:
                                     self._cache_sync_version = None
                                 if msg_type != 'UPDATE_DF_DIFF':
                                     self._cache_requires_full_baseline = False
-                                    self._full_baseline_requested = False
+                                    self._full_baseline_retry_at = 0
                                 # ACK means the frame was validated, merged into the cache,
                                 # and accepted by the receiver callback.
                                 with measure('ipc.ack', trace):

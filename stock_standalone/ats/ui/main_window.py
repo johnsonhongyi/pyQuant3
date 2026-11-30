@@ -4087,7 +4087,7 @@ class ATSMainWindow(QMainWindow):
         if hasattr(self, '_refresh_statusbar_time_display'):
             self._refresh_statusbar_time_display()
 
-    def _maintain_ipc_subscription(self):
+    def _maintain_ipc_subscription(self, *, quote_stalled=False):
         """Transport recovery is independent of UI refresh and never performs UI-thread I/O."""
         if (not getattr(self, '_listener_started', False) or getattr(self, '_is_closing', False)
                 or getattr(self, '_is_exiting', False)):
@@ -4105,7 +4105,7 @@ class ATSMainWindow(QMainWindow):
                 return
         stale_after = 600.0 if has_frame else 5.0
         min_sync_interval = 60.0 if has_frame else 5.0
-        if now - getattr(self, '_last_recv_t', 0) < stale_after:
+        if not quote_stalled and now - getattr(self, '_last_recv_t', 0) < stale_after:
             return
         if now - getattr(self, '_last_pipe_sync_t', 0) < min_sync_interval:
             return
@@ -9012,7 +9012,7 @@ class ATSMainWindow(QMainWindow):
             QTimer.singleShot(250, self._restore_market_tide_on_startup)
             return
         # 启动等待期间若用户已操作过窗口，不覆盖用户意图。
-        if getattr(self, 'market_tide_dialog', None) is not None:
+        if getattr(self, '_market_tide_opened', False) or getattr(self, 'market_tide_dialog', None) is not None:
             return
         self.open_market_tide(startup=True)
 
@@ -9029,7 +9029,11 @@ class ATSMainWindow(QMainWindow):
                 link_stock_cb=lambda c, n="": self.link_stock(c, n),
                 detail_stock_cb=lambda c, n="": self.on_stock_clicked(c, n),
                 revision_provider=lambda: int(getattr(self, "_market_ui_revision", 0)),
+                recover_quotes_cb=lambda: self._maintain_ipc_subscription(quote_stalled=True),
             )
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dialog.closed.connect(lambda: self._forget_market_tide(dialog))
+            self._market_tide_opened = True
             # 先恢复布局；保存为隐藏的窗口直接生成把手，避免启动白屏闪现。
             dialog._restore_ui_layout()
         if startup and dialog.is_hidden_state:
@@ -9055,6 +9059,10 @@ class ATSMainWindow(QMainWindow):
             dialog.raise_()
             dialog.activateWindow()
         return dialog
+
+    def _forget_market_tide(self, dialog):
+        if self.market_tide_dialog is dialog:
+            self.market_tide_dialog = None
 
     def open_fusion_ladder(self):
         """调起【🧬 融合梯度监视器】：实时影子梯度 / 按日回放 / 验收复盘 (独立非模态)"""

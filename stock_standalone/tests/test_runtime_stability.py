@@ -213,6 +213,15 @@ def test_ipc_off_hours_drop_requires_one_active_full_baseline(monkeypatch):
     assert len(acknowledged) == 3
     assert delivered == []
 
+    bridge._full_baseline_retry_at = 0
+    receive({
+        "type": "UPDATE_DF_DIFF",
+        "data": pd.DataFrame({"trade": [12.0]}, index=["000001"]),
+        "ver": 13,
+        "sync_session": "session-a",
+    })
+    assert len(requests) == 2 and delivered == []
+
     receive({
         "type": "UPDATE_DF_ALL",
         "data": pd.DataFrame({"trade": [12.0, 8.0]}, index=["000001", "000002"]),
@@ -220,11 +229,11 @@ def test_ipc_off_hours_drop_requires_one_active_full_baseline(monkeypatch):
         "sync_session": "session-a",
     })
     assert bridge._cache_requires_full_baseline is False
-    assert bridge._full_baseline_requested is False
+    assert bridge._full_baseline_retry_at == 0
     assert bridge._cache_sync_version == 20
     assert bridge._cached_df.index.tolist() == ["000001", "000002"]
     assert len(delivered) == 1
-    assert len(acknowledged) == 4
+    assert len(acknowledged) == 5
 
 
 def test_ipc_version_gap_during_market_requests_new_baseline(monkeypatch):

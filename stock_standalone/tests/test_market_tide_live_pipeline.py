@@ -855,6 +855,51 @@ def test_tide_packet_date_conflict_uses_quote_date_through_heartbeat(tmp_path):
         assert source.model is current_model
 
 
+def test_tide_final_auction_is_visible_before_the_first_continuous_slot(tmp_path):
+    from PyQt6.QtCore import QThreadPool
+    from PyQt6.QtTest import QTest
+
+    app = _get_qapp()
+    day = '2026-11-27'
+    start, _ = day_bounds(day)
+    codes = ['000001', '000002']
+    _write_bidding_snapshot(tmp_path, '20261126', codes)
+    src = TideSource(root=tmp_path, include_industry=False, include_signals=False,
+                     cache_path=tmp_path / 'absent.pkl')
+    quotes = pd.DataFrame({'ticktime': [day + ' 09:25:10'] * 2, 'trade': [10., 11.],
+                           'last_close': [9.9, 10.9]}, index=codes)
+    now = start + 565 * 60 + 11
+    revision = 1
+    refresh = src.refresh
+    src.refresh = lambda *args, **kwargs: refresh(*args, now_ts=now, **kwargs)
+    dlg = MarketTideDialog(source=src, df_provider=lambda: quotes,
+                           revision_provider=lambda: revision,
+                           config_storage_path=str(tmp_path / 'ui.json'))
+    try:
+        dlg.show()
+        assert QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        auction = dlg.frame
+        assert '集合竞价参考' in dlg.status.text() and '09:25:10' in dlg.status.text()
+        assert auction['auction_quote'] == (565 * 60 + 10, 2)
+        assert auction['latest'] == -1 and auction['sample_minutes'] == 0
+        assert auction['last_live_quote'] == -1
+
+        for minute, slot in ((570, 0), (571, 1)):
+            now = start + minute * 60 + 6
+            quotes['ticktime'] = f'{day} 09:{minute % 60:02d}:05'
+            revision += 1
+            dlg.on_ipc_frame_updated(revision)
+            QTest.qWait(250)
+            assert QThreadPool.globalInstance().waitForDone(3000)
+            app.processEvents()
+            assert dlg.slider.value() == dlg.frame['latest'] == slot
+            assert dlg.frame['sample_minutes'] == slot + 1
+            assert dlg.frame['last_live_quote'] == minute * 60 + 5
+    finally:
+        dlg.close()
+
+
 def test_long_sleep_interval_5m_10m_continuity_no_nan_gaps():
     """验证采集周期为 5m/10m 及午休后 13:01/13:03 无新报价时，heat/heat_smooth/day_pct/vwap_bias 连续不断层。"""
     from ats.fusion.market_tide import MINUTES, SPLIT, TideDay

@@ -3563,6 +3563,7 @@ class _Read(QRunnable):
 
 class MarketTideDialog(QDialog):
     day_ready = pyqtSignal(str)
+    closed = pyqtSignal()
     def __init__(
         self,
         parent=None,
@@ -3572,6 +3573,7 @@ class MarketTideDialog(QDialog):
         detail_stock_cb: Optional[Callable[[str, str], Any]] = None,
         config_storage_path: Optional[str] = None,
         revision_provider: Optional[Callable[[], int]] = None,
+        recover_quotes_cb: Optional[Callable[[], Any]] = None,
     ):
         super().__init__(None)
         self._host_ref = parent
@@ -3579,6 +3581,7 @@ class MarketTideDialog(QDialog):
         self._link_stock_cb = link_stock_cb
         self._detail_stock_cb = detail_stock_cb
         self._revision_provider = revision_provider
+        self._recover_quotes_cb = recover_quotes_cb
         self._last_ingested_rev: Optional[int] = None
         self._active_read_revision: Optional[int] = None
         self._ipc_refresh_pending = False
@@ -3895,7 +3898,7 @@ class MarketTideDialog(QDialog):
         self.timer.timeout.connect(self.refresh)
         self._ipc_debounce_timer = QTimer(self)
         self._ipc_debounce_timer.setSingleShot(True)
-        self._ipc_debounce_timer.setInterval(1200)
+        self._ipc_debounce_timer.setInterval(150)
         self._ipc_debounce_timer.timeout.connect(self.refresh)
         self.animation = QTimer(self)
         self.animation.setInterval(250)
@@ -4940,10 +4943,11 @@ class MarketTideDialog(QDialog):
         self.top.set_frame(None, 0, [])
         self.stocks.set_frame(None, 0, np.array([], dtype=int))
         if self.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose) and not self.busy:
-            # 正常关闭仅清空 UI 视图引用，保留 TideSource 模型与缓存以便二次打开 0.03s 秒开
             self.source.release_memory()
         self._magnetic_dock.on_window_closed()
         super().closeEvent(event)
+        if event.isAccepted():
+            self.closed.emit()
 
     def _day_changed(self):
         self._multiday_pending = None
@@ -5223,6 +5227,7 @@ class MarketTideDialog(QDialog):
         self._ipc_refresh_pending = False
 
         req_day = self.day.currentData() or ''
+        self._recover_stalled_quotes(req_day)
         if not force and self._multiday_linked and req_day and req_day < time.strftime('%Y-%m-%d'):
             # 回放历史日只由游标请求帧，避免定时刷新占用跨日预读所用的同一数据源。
             return
@@ -5262,6 +5267,24 @@ class MarketTideDialog(QDialog):
 
         need_snapshot = bool(self._read_error) or self.frame is None or (req_day and self.frame.get('day') != req_day)
         self._start_read(req_day, safe_df, need_snapshot, revision=cur_rev if safe_df is not None else None)
+
+    def _recover_stalled_quotes(self, requested_day):
+        frame = self.frame
+        if self._recover_quotes_cb is None or requested_day or not self.follow.isChecked():
+            return
+        now = time.time()
+        local = time.localtime(now)
+        clock = time.strftime('%H:%M:%S', local)
+        current_day = frame is not None and frame['day'] == time.strftime('%Y-%m-%d', local)
+        if '09:25:30' <= clock < '09:30:00':
+            if not current_day or frame.get('auction_quote', (-1, 0))[0] < 0:
+                self._recover_quotes_cb()
+            return
+        if not ('09:31:30' <= clock <= '11:30:00' or '13:01:30' <= clock < '15:00:00'):
+            return
+        last_quote = frame.get('last_live_quote', -1) if current_day else -1
+        if last_quote < 0 or now - frame['start'] - last_quote >= 90:
+            self._recover_quotes_cb()
 
     def _start_read(self, req_day, safe_df, need_snapshot, *, revision=None):
         self.busy = True
@@ -5384,6 +5407,12 @@ class MarketTideDialog(QDialog):
         d = self.frame
         cache_note = f" · {d['cache_error']}" if d.get('cache_error') else ''
         if d['latest'] < 0:
+            auction_stamp, auction_count = d.get('auction_quote', (-1, 0))
+            if auction_stamp >= 0:
+                clock = time.strftime('%H:%M:%S', time.localtime(d['start'] + auction_stamp))
+                self.status.setText(f"{d['day']} · 集合竞价参考 · ATS 报价 {clock} · {auction_count} 股 · 等待连续竞价分钟行情{cache_note}")
+                self._update_market_window_title(d, 0, mode='集合竞价参考')
+                return
             self.status.setText(d['day'] + ' · 缺少可见分钟行情' + cache_note)
             return
         quote = d['start'] + d['last_quote']
