@@ -880,10 +880,11 @@ def test_tide_final_auction_is_visible_before_the_first_continuous_slot(tmp_path
         assert QThreadPool.globalInstance().waitForDone(3000)
         app.processEvents()
         auction = dlg.frame
-        assert '集合竞价参考' in dlg.status.text() and '09:25:10' in dlg.status.text()
+        assert '09:25:10' in dlg.status.text()
         assert auction['auction_quote'] == (565 * 60 + 10, 2)
-        assert auction['latest'] == -1 and auction['sample_minutes'] == 0
-        assert auction['last_live_quote'] == -1
+        assert auction['latest'] == 0 and auction['sample_minutes'] == 1
+        assert auction['last_live_quote'] == 565 * 60 + 10
+        assert dlg.clock.text() == '09:25 竞价'
 
         for minute, slot in ((570, 0), (571, 1)):
             now = start + minute * 60 + 6
@@ -926,3 +927,105 @@ def test_long_sleep_interval_5m_10m_continuity_no_nan_gaps():
     # 特别验证午休后 13:01(SPLIT+1) 与 13:03(SPLIT+3) 即使无新报价也沿用上一有效动能值
     assert np.isfinite(td.heat_smooth[SPLIT + 1, 0])
     assert np.isfinite(td.heat_smooth[SPLIT + 3, 0])
+
+
+def test_tide_opening_0925_to_0935_immediate_data_without_10m_delay(tmp_path):
+    """验证 09:25 集合竞价缓存底价 -> 09:30 首分钟即刻出数 -> 09:31 成面 -> 09:35 无缝衔接，不再拖到 09:36/09:40。"""
+    from PyQt6.QtCore import QThreadPool
+    from PyQt6.QtTest import QTest
+
+    app = _get_qapp()
+    day = '2026-11-27'
+    start, _ = day_bounds(day)
+    codes = [f'300{i:03d}' for i in range(12)]
+    _write_bidding_snapshot(tmp_path, '20261126', codes)
+    src = TideSource(root=tmp_path, include_industry=False, include_signals=False,
+                     cache_path=tmp_path / 'absent.pkl')
+    quotes = pd.DataFrame({
+        'ticktime': [day + ' 09:25:10'] * len(codes),
+        'trade': [10.20 + 0.02 * i for i in range(len(codes))],
+        'open': [10.20 + 0.02 * i for i in range(len(codes))],
+        'low': [10.20 + 0.02 * i for i in range(len(codes))],
+        'last_close': [10.0] * len(codes),
+        'vol': [1000.0] * len(codes),
+        'amount': [10200.0] * len(codes),
+    }, index=codes)
+
+    now = start + 565 * 60 + 12  # 09:25:12
+    revision = 1
+    orig_refresh = src.refresh
+    src.refresh = lambda *args, **kwargs: orig_refresh(*args, now_ts=now, **kwargs)
+
+    dlg = MarketTideDialog(source=src, df_provider=lambda: quotes,
+                           revision_provider=lambda: revision,
+                           config_storage_path=str(tmp_path / 'ui.json'))
+    try:
+        dlg.show()
+        assert QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        f_auc = dlg.frame
+        assert f_auc['latest'] == 0
+        assert int(f_auc['market_valid'][0]) == 12
+        assert np.all(np.isfinite(f_auc['day_pct'][0]))
+        assert np.all(np.isfinite(f_auc['tide_level'][0]))
+        assert len(dlg.top.rows) > 0
+        assert dlg.clock.text() == '09:25 竞价'
+        assert '09:25:10' in dlg.status.text()
+
+        # 09:30:05 仅前 3 只股票产生连续竞价新成交，其余 9 只仍停留在 09:25:10
+        now = start + 570 * 60 + 5
+        ticks_0930 = [day + ' 09:30:05'] * 3 + [day + ' 09:25:10'] * 9
+        quotes['ticktime'] = ticks_0930
+        quotes.iloc[:3, quotes.columns.get_loc('trade')] = [10.35, 10.38, 10.40]
+        quotes.iloc[:3, quotes.columns.get_loc('vol')] = [1500.0, 1600.0, 1700.0]
+        quotes.iloc[:3, quotes.columns.get_loc('amount')] = [15375.0, 16448.0, 17520.0]
+        revision += 1
+        dlg.on_ipc_frame_updated(revision)
+        QTest.qWait(250)
+        assert QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+
+        f0 = dlg.frame
+        assert f0['latest'] == 0
+        assert int(f0['market_valid'][0]) == 12
+        assert np.all(np.isfinite(f0['day_pct'][0]))
+        assert np.all(np.isfinite(f0['vwap_bias'][0]))
+        assert np.all(np.isfinite(f0['tide_level'][0]))
+        assert len(dlg.top.rows) > 0
+
+        # 09:31:05 全部进入第 2 槽，短窗 heat[1] 与 3D 地形面片立即就绪
+        now = start + 571 * 60 + 5
+        quotes['ticktime'] = [day + ' 09:31:05'] * len(codes)
+        quotes['trade'] = [10.30 + 0.03 * i for i in range(len(codes))]
+        quotes['vol'] = [2200.0] * len(codes)
+        quotes['amount'] = [22800.0] * len(codes)
+        revision += 1
+        dlg.on_ipc_frame_updated(revision)
+        QTest.qWait(250)
+        assert QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+
+        f1 = dlg.frame
+        assert f1['latest'] == 1
+        assert np.all(np.isfinite(f1['heat'][1]))
+        assert np.all(np.isfinite(f1['vwap_bias'][1]))
+        assert np.all(np.isfinite(f1['tide_level'][1]))
+
+        # 09:35:05 正常衔接 WINDOW=5 窗口
+        now = start + 575 * 60 + 5
+        quotes['ticktime'] = [day + ' 09:35:05'] * len(codes)
+        quotes['trade'] = [10.42 + 0.03 * i for i in range(len(codes))]
+        quotes['vol'] = [3500.0] * len(codes)
+        quotes['amount'] = [36800.0] * len(codes)
+        revision += 1
+        dlg.on_ipc_frame_updated(revision)
+        QTest.qWait(250)
+        assert QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+
+        f5 = dlg.frame
+        assert f5['latest'] == 5
+        assert np.all(np.isfinite(f5['heat'][5]))
+        assert np.all(np.isfinite(f5['accel'][5]))
+    finally:
+        dlg.close()

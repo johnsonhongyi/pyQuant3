@@ -10,11 +10,11 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-from PyQt6.QtCore import (QAbstractTableModel, QByteArray, QEvent, QItemSelectionModel, QModelIndex, QObject, QPointF, QRect, QRectF,
+from PyQt6.QtCore import (QAbstractTableModel, QByteArray, QEvent, QItemSelectionModel, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF,
                           QRunnable, Qt, QThreadPool, QTimer, pyqtSignal)
 from PyQt6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton,
-                             QSlider, QSplitter, QTableView, QVBoxLayout, QWidget)
+                             QSlider, QSplitter, QTableView, QToolTip, QVBoxLayout, QWidget)
 
 try:
     from pyqtgraph.functions import arrayToQPath as _array_to_qpath
@@ -34,7 +34,7 @@ try:
 except Exception:
     get_app_root = get_conf_path = None
 
-from ats.fusion.market_tide import MINUTES, SPLIT, TideSource, _LiveQuoteBatch, _frame_trade_dates, minute_label
+from ats.fusion.market_tide import CONTINUOUS_OPEN, MINUTES, SPLIT, TideSource, _LiveQuoteBatch, _frame_trade_dates, minute_label
 from ats.fusion.tide_discovery import (
     SECTOR_TIERS, SIGNAL_LABELS, STOCK_PHASES, STOCK_TIERS,
     discovery_rank, industry_launch_candidates, latest_shadow_signal, recent_launches, signal_at, signals_at,
@@ -2693,6 +2693,30 @@ class TidePlot(QWidget):
                 bp.setBrush(Qt.BrushStyle.NoBrush)
                 bp.setPen(QPen(QColor(18, 42, 62, 130), 0.75))
                 bp.drawPath(wire_path)
+        elif n_ticks == 1 and n_lanes >= 1:
+            # 09:30 开盘首分钟仅 1 个时间列时，绘制横向截面脊线与节点，避免 3D 画布空白
+            sec_path = QPainterPath()
+            in_sec = False
+            for r in range(n_lanes):
+                if valid[r, 0]:
+                    px_r, py_r = float(xx[r, 0]), float(yy[r, 0])
+                    if not in_sec:
+                        sec_path.moveTo(px_r, py_r)
+                        in_sec = True
+                    else:
+                        sec_path.lineTo(px_r, py_r)
+                else:
+                    in_sec = False
+            bp.setBrush(Qt.BrushStyle.NoBrush)
+            bp.setPen(QPen(QColor(56, 189, 248, 210), 2.0))
+            bp.drawPath(sec_path)
+            bp.setPen(Qt.PenStyle.NoPen)
+            for r in range(n_lanes):
+                if valid[r, 0]:
+                    nv = float(np.clip((float(z_safe[r, 0]) + peak) / max(1e-6, 2.0 * peak), 0.0, 1.0))
+                    cidx = int(np.clip(round(nv * 255.0), 0, 255))
+                    bp.setBrush(_SURFACE_BRUSHES[cidx].color())
+                    bp.drawEllipse(QPointF(float(xx[r, 0]), float(yy[r, 0])), 2.6, 2.6)
         else:
             # 模式 B：霓虹波浪线框（柔和深海遮挡底衬 + QPainterPath 批量荧光脊线）
             xx_list = xx.tolist()
@@ -6359,9 +6383,17 @@ class MarketTideDialog(QDialog):
                 cur_rev = None
 
         now_mono = time.monotonic()
+        opening_auction_ready = (
+            self.frame is not None
+            and not req_day
+            and int(self.frame.get('latest', -1)) < 0
+            and int(self.frame.get('auction_quote', (-1, 0))[0]) >= 0
+            and (time.time() - float(self.frame.get('start', 0))) >= CONTINUOUS_OPEN
+        )
         if (
             self.frame is not None
             and not force
+            and not opening_auction_ready
             and cur_rev is not None
             and cur_rev == self._last_ingested_rev
         ):
@@ -6520,6 +6552,8 @@ class MarketTideDialog(QDialog):
         live_quote = frame.get('last_live_quote', frame['last_quote'] if frame.get('live') else -1)
         if live_quote < 0:
             return '等待实时行情'
+        if slot == 0 and 0 <= int(frame.get('last_quote', -1)) < CONTINUOUS_OPEN:
+            return '集合竞价参考'
         return '行情滞后' if now - frame['start'] - live_quote > 300 else '盘中行情'
 
     def _status(self):
@@ -6740,7 +6774,12 @@ class MarketTideDialog(QDialog):
         metric_mode = self.metric_box.currentData() or 'vwap_bias'
         render_style = self.style_box.currentData() or 'surface'
 
-        self.clock.setText(minute_label(t))
+        last_q = int(d.get('last_quote', -1))
+        if t == 0 and int(d.get('latest', -1)) == 0 and 0 <= last_q < CONTINUOUS_OPEN:
+            auc_clock = time.strftime('%H:%M', time.localtime(float(d['start']) + last_q))
+            self.clock.setText(f'{auc_clock} 竞价')
+        else:
+            self.clock.setText(minute_label(t))
         replay = self._multiday_dialog if self._multiday_linked else None
         terrain = replay.terrain(d, metric_mode) if replay is not None else None
         previous_day = _replay_previous_day(terrain, t) if replay is not None else None

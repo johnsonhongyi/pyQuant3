@@ -2594,6 +2594,14 @@ def test_flat_stock_overlay_float_resize_double_zoom_and_persist(tmp_path):
         ov = dlg.plot.flat_stock_overlay
         assert ov.isVisible()
 
+        # 0. 悬停曲线区与离开窗口，验证 Tooltip 与十字准线不抛 NameError
+        if ov._chart_rect is not None:
+            QTest.mouseMove(ov, pos=ov._chart_rect.center().toPoint())
+            app.processEvents()
+            QTest.mouseMove(ov, pos=QPoint(ov.width() // 2, 12))
+            app.processEvents()
+            ov.leaveEvent(None)
+
         # 1. 拖动标题栏改变放置位置
         hdr_pt = QPoint(ov.width() // 2, 12)
         QTest.mousePress(ov, Qt.MouseButton.LeftButton, pos=hdr_pt)

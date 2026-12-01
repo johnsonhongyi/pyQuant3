@@ -396,6 +396,9 @@ class TideDay:
         self._calculated_through = -1
         self.last_quote = self.last_live_quote = -1
         self.auction_quote = (-1, 0)
+        self._auction_px = np.full(n_stk, np.nan, dtype=np.float32)
+        self._auction_obs = np.full(n_stk, -1, dtype=np.int64)
+        self._auction_seeded = False
         self.live_count = 0
         self.dirty = set()
         self.version = 0
@@ -468,7 +471,7 @@ class TideDay:
             self._sec_turn_med_cache = None
             self._sec_turn_med_slot = -1
 
-    def insert(self, stock, seconds, prices, observed=None, volumes=None, amounts=None, lows=None, opens=None):
+    def insert(self, stock, seconds, prices, observed=None, volumes=None, amounts=None, lows=None, opens=None, *, allow_auction_slot0: bool = False):
         # seconds 是可见时刻。严格拒收未来观察(seconds < observed)、超期报价(>HOLD_AGE)与跨午休拼窗。
         observed = seconds if observed is None else observed
         stock = np.asarray(stock, dtype=np.int64)
@@ -478,6 +481,13 @@ class TideDay:
 
         minutes = seconds // 60
         slots, slot_ok = _slots_from_minutes(minutes)
+        if allow_auction_slot0:
+            auc_mask = (seconds >= AUCTION_FINAL_START) & (seconds < CONTINUOUS_OPEN)
+            if auc_mask.any():
+                slots = slots.copy()
+                slot_ok = slot_ok.copy()
+                slots[auc_mask] = 0
+                slot_ok[auc_mask] = True
         valid = (
             (stock >= 0)
             & slot_ok
@@ -910,7 +920,21 @@ class TideDay:
             stamp = int(good_secs[auction].max())
             if stamp >= self.auction_quote[0]:
                 self.auction_quote = (stamp, int(auction.sum()))
+            auc_idx = good_idx[auction]
+            auc_secs = good_secs[auction]
+            auc_px = good_px[auction]
+            newer_auc = auc_secs >= self._auction_obs[auc_idx]
+            if newer_auc.any():
+                ui = auc_idx[newer_auc]
+                self._auction_obs[ui] = auc_secs[newer_auc]
+                self._auction_px[ui] = auc_px[newer_auc].astype(np.float32)
+                self._auction_seeded = False
         good_slots, slot_ok = _slots_from_minutes(good_secs // 60)
+        if auction.any():
+            good_slots = good_slots.copy()
+            slot_ok = slot_ok.copy()
+            good_slots[auction] = 0
+            slot_ok[auction] = True
         if slot_ok.any():
             # 先记实时报价时钟，分钟缓存内已有较新 bar 也不会掩盖实盘连接状态。
             self.last_live_quote = max(self.last_live_quote, int(good_secs[slot_ok].max()))
@@ -922,7 +946,7 @@ class TideDay:
             slot_fresh[slot_ok] = good_secs[slot_ok] > self.stamps[good_slots[slot_ok], good_idx[slot_ok]]
             fresh &= slot_fresh
         if not fresh.any():
-            return 0
+            return self._seed_slot0_from_auction(now)
 
         good_pos = good_pos[fresh]
         good_idx = good_idx[fresh]
@@ -1012,9 +1036,34 @@ class TideDay:
                         d_amts[w_pos] = base_ra + delta_a[can_write]
                         self._live_amt_slot[w_i] = w_s.astype(np.int16)
 
-        added = self.insert(good_idx, good_secs, good_px, volumes=d_vols, amounts=d_amts, lows=good_lows)
+        added = self.insert(
+            good_idx, good_secs, good_px,
+            volumes=d_vols, amounts=d_amts, lows=good_lows,
+            allow_auction_slot0=True,
+        )
+        seeded = self._seed_slot0_from_auction(now)
         self.live_count += added
-        return added
+        return added + seeded
+
+    def _seed_slot0_from_auction(self, now: float) -> int:
+        """进入连续竞价后，将 09:25 集合竞价最终价作为 slot 0 开盘兜底（仅填补尚无连续竞价成交的股票）。"""
+        if self._auction_seeded or (now - self.start) < CONTINUOUS_OPEN:
+            return 0
+        need = (
+            (self._auction_obs >= AUCTION_FINAL_START)
+            & np.isfinite(self._auction_px)
+            & (self._auction_px > 0.0)
+            & (self.stamps[0] < 0)
+        )
+        if not need.any():
+            if np.any(self._auction_obs >= AUCTION_FINAL_START):
+                self._auction_seeded = True
+            return 0
+        idx = np.flatnonzero(need)
+        sec0 = np.full(len(idx), CONTINUOUS_OPEN, dtype=np.int64)
+        seeded = self.insert(idx, sec0, self._auction_px[idx].astype(np.float64), observed=sec0)
+        self._auction_seeded = True
+        return seeded
 
     def _asof(self, slot: int, max_age_sec: int = HOLD_AGE) -> Tuple[np.ndarray, np.ndarray]:
         begin = max(0 if slot < SPLIT else SPLIT, slot - max_age_sec // 60)
@@ -1327,31 +1376,31 @@ class TideDay:
             self.prices[t] = p
             self.volumes[t] = v_asof
             self.amounts[t] = a_asof
-            if t < WINDOW:
-                self._clear_slot_outputs(t, 0)
-                continue
+            if t == 0:
+                change = np.full(n_stk, np.nan, dtype=np.float64)
+            else:
+                base_t = max(0, t - WINDOW)
+                base, prev = self._asof(base_t, max_age_sec=14400)
+                # 对 3~10 分钟采样间隙(seen == prev)允许向前再找基准，适配 cct.duration_sleep_time 调大为 5m/10m 的场景
+                same_mask = (seen <= prev) & np.isfinite(p) & (base_t - 3 >= 0)
+                if same_mask.any():
+                    base_fb, prev_fb = self._asof(max(0, base_t - 3), max_age_sec=14400)
+                    use_fb = same_mask & (seen > prev_fb) & np.isfinite(base_fb) & (base_fb > 0)
+                    base = np.where(use_fb, base_fb, base)
+                    prev = np.where(use_fb, prev_fb, prev)
+                still_same = (seen <= prev) & np.isfinite(p) & (base_t - 10 >= 0)
+                if still_same.any():
+                    base_fb2, prev_fb2 = self._asof(max(0, base_t - 10), max_age_sec=14400)
+                    use_fb2 = still_same & (seen > prev_fb2) & np.isfinite(base_fb2) & (base_fb2 > 0)
+                    base = np.where(use_fb2, base_fb2, base)
+                    prev = np.where(use_fb2, prev_fb2, prev)
 
-            base, prev = self._asof(t - WINDOW, max_age_sec=14400)
-            # 对 3~10 分钟采样间隙(seen == prev)允许向前再找基准，适配 cct.duration_sleep_time 调大为 5m/10m 的场景
-            same_mask = (seen <= prev) & np.isfinite(p) & (t - WINDOW - 3 >= 0)
-            if same_mask.any():
-                base_fb, prev_fb = self._asof(max(0, t - WINDOW - 3), max_age_sec=14400)
-                use_fb = same_mask & (seen > prev_fb) & np.isfinite(base_fb) & (base_fb > 0)
-                base = np.where(use_fb, base_fb, base)
-                prev = np.where(use_fb, prev_fb, prev)
-            still_same = (seen <= prev) & np.isfinite(p) & (t - WINDOW - 10 >= 0)
-            if still_same.any():
-                base_fb2, prev_fb2 = self._asof(max(0, t - WINDOW - 10), max_age_sec=14400)
-                use_fb2 = still_same & (seen > prev_fb2) & np.isfinite(base_fb2) & (base_fb2 > 0)
-                base = np.where(use_fb2, base_fb2, base)
-                prev = np.where(use_fb2, prev_fb2, prev)
-
-            change = np.where(
-                (seen > prev) & np.isfinite(p) & np.isfinite(base) & (base > 0)
-                & ((t < SPLIT) | ((seen >= MINUTES[SPLIT] * 60) & (prev >= MINUTES[SPLIT] * 60))),
-                (p / base - 1.0) * 100.0,
-                np.nan,
-            )
+                change = np.where(
+                    (seen > prev) & np.isfinite(p) & np.isfinite(base) & (base > 0)
+                    & ((t < SPLIT) | ((seen >= MINUTES[SPLIT] * 60) & (prev >= MINUTES[SPLIT] * 60))),
+                    (p / base - 1.0) * 100.0,
+                    np.nan,
+                )
             valid = np.isfinite(change)
             valid_cnt = int(valid.sum())
 
@@ -1365,7 +1414,7 @@ class TideDay:
             day_valid_cnt = int(day_valid.sum())
 
             if day_valid_cnt < min_market and valid_cnt < min_market:
-                if t > WINDOW and self.market_valid[t - 1] >= min_market:
+                if t > 0 and self.market_valid[t - 1] >= min_market:
                     self._copy_slot_outputs(t, t - 1)
                 else:
                     self._clear_slot_outputs(t, max(valid_cnt, day_valid_cnt))
@@ -1492,13 +1541,13 @@ class TideDay:
             # 1) heat 保持策略口径；无新报价分钟沿用上一有效值，保证数据流连续不出现 NaN 断层与午后初段跳档。
             elig_5m = (n_5m >= 8) & (n_5m >= self.sizes * 0.7)
             heat_now = np.where(elig_5m, sums_5m / np.maximum(n_5m, 1), np.nan)
-            if t > WINDOW:
+            if t > 0:
                 prev_heat = self.heat[t - 1]
                 self.heat[t] = np.where(np.isfinite(heat_now), heat_now, prev_heat)
             else:
                 self.heat[t] = heat_now
             display_heat = heat_now
-            if t > WINDOW:
+            if t > 0:
                 prev_hs = self.heat_smooth[t - 1]
                 self.heat_smooth[t] = np.where(
                     np.isfinite(display_heat) & np.isfinite(prev_hs),
@@ -1515,7 +1564,7 @@ class TideDay:
             self.breadth[t] = np.where(eligible, 100.0 * up_cnt / np.maximum(n, 1), np.nan)
             self.count[t] = n
 
-            if t > WINDOW:
+            if t > 0:
                 prev_tl = self.tide_level[t - 1]
                 self.tide_level[t] = np.where(
                     eligible & np.isfinite(day_now) & np.isfinite(prev_tl),
@@ -1548,7 +1597,7 @@ class TideDay:
             # 3) 真实分钟成交额与缩量/放量比 vol_ratio（按当槽实际采样到 bar 的活跃成员均额，消除 3 分钟错峰采样毛刺）
             if has_bt:
                 turn_now = np.where(eligible & (bt_n >= 3), bt_sum / np.maximum(bt_n, 1), np.nan)
-                if t > WINDOW:
+                if t > 0:
                     if t <= 20 or self._sec_turn_med_cache is None or (t - self._sec_turn_med_slot) >= 4:
                         with warnings.catch_warnings():
                             warnings.simplefilter('ignore', RuntimeWarning)
@@ -1615,14 +1664,14 @@ class TideDay:
                 self.flow[t] = np.where(eligible, heat_z * 0.8 + br_bias * 0.5, np.nan)
 
             # 5) 迭代增速 accel (5 分钟 tide_level 或 cum_heat 差值，午后顺延早盘)
-            prev_t = max(WINDOW, t - WINDOW)
+            prev_t = max(0, t - WINDOW)
             if prev_t < t:
                 self.accel[t] = self.cum_heat[t] - self.cum_heat[prev_t]
             else:
                 self.accel[t] = np.where(eligible, 0.0, np.nan)
 
             # 6) 持续能力 sustain（基于 VWAP 水平尺偏离>0.15% 且站上水尺占比>=55%，跨午休连续累计）
-            if t > WINDOW:
+            if t > 0:
                 prev_sust = self.sustain[t - 1]
             else:
                 prev_sust = np.zeros(n_sec, dtype=np.int16)
@@ -2301,9 +2350,12 @@ class TideSource:
         if new or switched_cached:
             for hist_frame, hist_now in self._live_frames_by_day.get(day, ()):
                 model.import_frame(hist_frame, hist_now)
-        if day == today and frame is not None:
-            model.import_frame(frame, now)
-            self.last_frame = frame
+        if day == today:
+            if frame is not None:
+                model.import_frame(frame, now)
+                self.last_frame = frame
+            else:
+                model._seed_slot0_from_auction(now)
         changed = model.calculate()
         if not publish:
             return dates, None
