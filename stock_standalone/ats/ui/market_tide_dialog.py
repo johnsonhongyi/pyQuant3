@@ -1243,6 +1243,7 @@ class TidePlot(QWidget):
         self.view_presets: Dict[str, dict] = {}
         self.slot, self.selected = 0, -1
         self.selected_stock: int = -1
+        self.focus_stock: int = -1
         self.selected_stocks: List[int] = []
         self._pinned_stock_codes = set()
         self._tide_favorite_codes = set()
@@ -1430,7 +1431,7 @@ class TidePlot(QWidget):
                    flags, full_text)
         p.restore()
 
-    def set_selected_stocks(self, stock_indices, *, pinned_codes=None):
+    def set_selected_stocks(self, stock_indices, *, pinned_codes=None, focus_stock: Optional[int] = None):
         values = []
         for raw in (() if stock_indices is None else stock_indices):
             try:
@@ -1440,9 +1441,14 @@ class TidePlot(QWidget):
             if stock_idx >= 0 and stock_idx not in values:
                 values.append(stock_idx)
         pins = self._pinned_stock_codes if pinned_codes is None else set(pinned_codes)
-        if values != self.selected_stocks or pins != self._pinned_stock_codes:
+        if focus_stock is not None and int(focus_stock) in values:
+            new_focus = int(focus_stock)
+        else:
+            new_focus = values[-1] if values else -1
+        if values != self.selected_stocks or pins != self._pinned_stock_codes or new_focus != self.focus_stock:
             self.selected_stocks = values
             self.selected_stock = values[0] if values else -1
+            self.focus_stock = new_focus
             self._pinned_stock_codes = pins
             self._hover_target = None
             self._hover_paths = []
@@ -2793,8 +2799,14 @@ class TidePlot(QWidget):
                 self._cache_hover_path('stock', st_k, stock_name, overlay_color, kx, ky,
                                        stock_ticks, kval, same_half, stk_z, columns)
 
-                # 绘制个股第二参考基线（如 VWAP水平尺模式下的 昨收基线，避免高开回落误判为破位）
-                base_series, base_name = self._stock_dual_baseline(st_k, stock_ticks, columns)
+                # 仅绘制当前聚焦个股的参考基线（并标注股票名称），避免多只叠加/重点股的昨收虚线互相重叠误导
+                focus_idx = self.focus_stock if self.focus_stock in self.selected_stocks else (
+                    self.selected_stocks[-1] if self.selected_stocks else -1
+                )
+                base_series, base_name = (
+                    self._stock_dual_baseline(st_k, stock_ticks, columns)
+                    if st_k == focus_idx else (None, '')
+                )
                 if base_series is not None:
                     bval = np.isfinite(base_series)
                     b_disp = np.clip(np.nan_to_num(base_series, nan=0.0), clip_lo, clip_hi)
@@ -2823,7 +2835,7 @@ class TidePlot(QWidget):
                         stale = f' · {self._stock_replay_time(at_tick)}' if at_tick != end else ''
                         label = (f'{base_name} {b_raw:+.2f}%' if at_tick < start else
                                  _ruler_baseline_text(self.data, at_tick - start, st_k, self.metric_mode, b_raw))
-                        text = f'{label}{stale}{clipped}'
+                        text = f'{stock_name} {label}{stale}{clipped}'
                         x = min(float(bx_arr[b_end]) + 6.0, max(0.0, self.width() - p.fontMetrics().horizontalAdvance(text) - 6.0))
                         p.drawText(QPointF(x, float(by_arr[b_end]) + 4.0), text)
                 stk_path = QPainterPath()
@@ -4573,7 +4585,9 @@ class MarketTideDialog(QDialog):
         pinned = (*self._tide_favorite_codes, *self._overlay_stock_codes)
         codes = (*pinned, self._preview_stock_code)
         stock_ids = [code_to_idx[code] for code in dict.fromkeys(codes) if code in code_to_idx]
-        self.plot.set_selected_stocks(stock_ids, pinned_codes=pinned)
+        focus_code = self._preview_stock_code or self._selected_stock_code
+        focus_id = code_to_idx.get(focus_code, -1)
+        self.plot.set_selected_stocks(stock_ids, pinned_codes=pinned, focus_stock=focus_id)
 
     @staticmethod
     def _parse_lookup_code(text):

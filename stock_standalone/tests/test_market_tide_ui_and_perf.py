@@ -2417,3 +2417,49 @@ def test_market_tide_play_and_multiday_suppress_magnetic_dock(tmp_path):
     assert dlg._is_dock_suppressed() is False
     assert dlg.hover_timer.isActive() is True
     dlg.close()
+
+
+def test_market_tide_baseline_tracks_only_focused_stock(tmp_path, monkeypatch):
+    """验证存在多个重点/叠加股时，昨收参考线仅跟随当前点击选中的个股并切换。"""
+    app = _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=24, n_sectors=4, n_slots=20)
+    c0, c1, c2 = frame["codes"][0], frame["codes"][1], frame["codes"][2]
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+
+    dlg = MarketTideDialog(parent=None, source=src, config_storage_path=str(tmp_path / "tide_focus_base.json"))
+    dlg.frame = frame
+    dlg.slider.setMaximum(frame["latest"])
+    dlg.slider.setValue(frame["latest"])
+    dlg._rebuild_sector_combo()
+    dlg._tide_favorite_codes = [c0, c1]
+    dlg._preview_stock_code = c2
+    dlg._selected_stock_code = c2
+    dlg._sync_plot_overlays(frame)
+    dlg._draw()
+    dlg.show()
+    app.processEvents()
+
+    assert dlg.plot.focus_stock == 2
+    called_baselines = []
+    orig_fn = dlg.plot._stock_dual_baseline
+
+    def _spy(stock_idx, ticks, columns=None):
+        called_baselines.append(int(stock_idx))
+        return orig_fn(stock_idx, ticks, columns)
+
+    monkeypatch.setattr(dlg.plot, "_stock_dual_baseline", _spy)
+    dlg.plot.grab()
+    app.processEvents()
+    assert set(called_baselines) == {2}
+
+    # 切换选中个股 c1 -> focus_stock 与昨收参考线立即切换为 1
+    called_baselines.clear()
+    dlg._preview_stock_code = c1
+    dlg._selected_stock_code = c1
+    dlg._sync_plot_overlays(frame)
+    assert dlg.plot.focus_stock == 1
+    dlg.plot.grab()
+    app.processEvents()
+    assert set(called_baselines) == {1}
+    dlg.close()
