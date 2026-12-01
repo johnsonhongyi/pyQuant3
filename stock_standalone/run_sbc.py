@@ -10,6 +10,8 @@ SBC 分时图独立启动器 (专门用来盯持仓的盘)
 
 import sys
 import os
+for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 import time
 import json
 import signal

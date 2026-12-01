@@ -441,15 +441,23 @@ class RaceTracker:
         "patterns_seen", "traps_seen", "day_summaries",
     )
 
-    def save(self, path: str, keep_days: int = 3, metadata: Optional[Dict[str, Any]] = None) -> int:
-        """把状态落到磁盘。只保留有历史价值的字段，不存临时证据链。"""
+    def build_payload(self, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """构建可独立序列化的持久化载荷快照，供持锁快取后锁外写盘。"""
         payload = {"version": 1, "saved_at": time.time(), "states": []}
         if metadata is not None:
             payload["metadata"] = metadata
         for st in self._states.values():
             d = {k: getattr(st, k) for k in self._PERSIST_FIELDS}
-            d["evidence"] = list(st.evidence)
+            d["patterns_seen"] = dict(st.patterns_seen)
+            d["traps_seen"] = dict(st.traps_seen)
+            d["day_summaries"] = [dict(x) for x in st.day_summaries]
+            d["evidence"] = [dict(x) for x in st.evidence]
             payload["states"].append(d)
+        return payload
+
+    @staticmethod
+    def write_payload(path: str, payload: Dict[str, Any]) -> int:
+        """将已构建的载荷原子落盘。"""
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         from ats.persistence_lock import directory_write_lock, replace_with_retry
 
@@ -473,6 +481,11 @@ class RaceTracker:
                 pass
             raise
         return len(payload["states"])
+
+    def save(self, path: str, keep_days: int = 3, metadata: Optional[Dict[str, Any]] = None) -> int:
+        """把状态落到磁盘。只保留有历史价值的字段，不存临时证据链。"""
+        payload = self.build_payload(metadata=metadata)
+        return self.write_payload(path, payload)
 
     def load(
         self, path: str, keep_days: int = 3, asof_day: Optional[str] = None,

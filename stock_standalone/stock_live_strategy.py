@@ -4043,6 +4043,9 @@ class StockLiveStrategy:
             c6 = str(raw_code).split(".")[0].zfill(6)
             if c6 in evaluated or len(c6) != 6 or not c6.isdigit():
                 continue
+            should_skip = getattr(_fusion, "should_skip_observation_enrich", None)
+            if callable(should_skip) and should_skip(c6, observation_row, now):
+                continue
             try:
                 observation_snap = self._fusion_enrich_snap(c6, {}, observation_row, all_klines=all_klines)
                 record = _fusion.observe(code=c6, row=observation_row, snap=observation_snap,

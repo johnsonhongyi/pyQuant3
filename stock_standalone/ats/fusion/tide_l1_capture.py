@@ -48,9 +48,14 @@ def extract_book(frame, now, day, start):
 class TideL1Recorder:
     """Keep capture off the strategy and bus threads with one write in flight."""
 
-    def __init__(self, root=None):
+    def __init__(self, root=None, *, enabled=None):
         self.root = root
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='TideL1Recorder')
+        if enabled is None:
+            env_flag = os.environ.get('PYQUANT_TIDE_L1_CAPTURE', '').strip().lower()
+            self.enabled = (root is not None) or (env_flag in ('1', 'true', 'yes', 'on'))
+        else:
+            self.enabled = bool(enabled)
+        self.executor = None
         self.pending = None
         self.last_sample = float('-inf')
         self.last_warning = float('-inf')
@@ -74,12 +79,17 @@ class TideL1Recorder:
             self.day = day
         if not self.is_trading_day:
             return
+        if not self.enabled:
+            self.last_sample = now
+            return
         if 'ticktime' not in frame or (self.pending is not None and not self.pending.done()):
             if now - self.last_warning >= 60:
                 log.warning('潮汐 L1 采样缺口 day=%s ticktime=%s writer_busy=%s',
                             day, 'ticktime' in frame, bool(self.pending and not self.pending.done()))
                 self.last_warning = now
             return
+        if self.executor is None:
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='TideL1Recorder')
         snapshot = frame.loc[:, [col for col in CAPTURE_COLUMNS if col in frame]].copy()
         self.pending = self.executor.submit(self._write, snapshot, now, day)
         self.last_sample = now
@@ -100,7 +110,8 @@ class TideL1Recorder:
             log.exception('潮汐 L1 写入失败 day=%s', day)
 
     def close(self):
-        self.executor.shutdown(wait=False)
+        if self.executor is not None:
+            self.executor.shutdown(wait=False)
 
 
 def write_batch(root, frame, now, day, book, roles, regime, veto, source):

@@ -388,11 +388,9 @@ def discovery_rank(frame, prefix, slot, indices):
     return rank
 
 
-def stock_catch_timeline(frame, limit=10):
-    """全市场个股观察席位。每个截面仅用自身及此前已确认的证据。"""
+def stock_catch_timeline(frame, limit=10, *, prev_timeline=None, start_slot=0, checkpoint_out=None):
+    """全市场个股观察席位。每个截面仅用自身及此前已确认的证据；支持严格因果增量追加。"""
     size = len(frame.get('codes') or ())
-    first = np.full(size, -1, dtype=np.int16)
-    entered = first.copy()
     scores = frame.get('stock_score')
     prices = frame.get('prices')
     relative = frame.get('cum_strength')
@@ -401,7 +399,8 @@ def stock_catch_timeline(frame, limit=10):
     tiers = frame.get('stock_tier')
     seen = frame.get('stock_first')
     if any(matrix is None for matrix in (scores, prices, relative, pct, bias, tiers, seen)):
-        return (), first, entered
+        first = np.full(size, -1, dtype=np.int16)
+        return (), first, first.copy()
     latest = min(int(frame.get('latest', -1)), len(scores) - 1)
     structure = frame.get('stock_structure')
     timing = frame.get('stock_timing')
@@ -409,8 +408,35 @@ def stock_catch_timeline(frame, limit=10):
     anomaly = frame.get('stock_anomaly')
     volume_ratio = frame.get('stock_vol_ratio')
     market_valid = frame.get('market_valid')
-    rankings = []
-    for slot in range(latest + 1):
+
+    can_resume = (
+        prev_timeline is not None
+        and isinstance(prev_timeline, tuple)
+        and len(prev_timeline) == 3
+        and 0 <= int(start_slot) == len(prev_timeline[0]) <= latest + 1
+        and (int(start_slot) > 0 or int(start_slot) == latest + 1)
+        and len(prev_timeline[1]) == size
+        and len(prev_timeline[2]) == size
+    )
+    if can_resume:
+        prev_rankings, prev_first, prev_entered = prev_timeline
+        if int(start_slot) == latest + 1:
+            return prev_rankings, prev_first, prev_entered
+        first = prev_first.copy()
+        entered = prev_entered.copy()
+        rankings = list(prev_rankings)
+        begin_slot = int(start_slot)
+    else:
+        first = np.full(size, -1, dtype=np.int16)
+        entered = first.copy()
+        rankings = []
+        begin_slot = 0
+
+    for slot in range(begin_slot, latest + 1):
+        if checkpoint_out is not None and slot == latest:
+            checkpoint_out['slot'] = latest
+            checkpoint_out['first'] = first.copy()
+            checkpoint_out['entered'] = entered.copy()
         started = ((seen[slot] >= 0) & (seen[slot] <= slot)) | (tiers[slot] == 4)
         bias_ok = (~np.isfinite(bias[slot])) | (bias[slot] >= 0)
         valid = (started & (tiers[slot] != 5) & np.isfinite(scores[slot])

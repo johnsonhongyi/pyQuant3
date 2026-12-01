@@ -220,7 +220,19 @@ class FusionShadow:
         self._observation_state: Dict[str, tuple] = {}
         self._observation_last_ts: Dict[str, float] = {}
         self._observation_active: Dict[str, bool] = {}
+        self._observation_high_tier: Dict[str, bool] = {}
+        self._observation_last_probe: Dict[str, tuple] = {}
         self._observation_heartbeat = max(60.0, float(self.cfg.get("observation_state_heartbeat_s", 600.0) or 600.0))
+        self._observation_low_tier_heartbeat = max(
+            self._observation_heartbeat,
+            float(self.cfg.get("observation_low_tier_heartbeat_s", 3600.0) or 3600.0),
+        )
+        self._observation_recheck_interval = max(
+            10.0, float(self.cfg.get("observation_recheck_interval_s", 300.0) or 300.0)
+        )
+        self._tracker_save_lock = threading.Lock()
+        self._tracker_save_seq = 0
+        self._last_flushed_tracker_seq = 0
 
         self._fh = None
         self._fh_day = ""
@@ -455,6 +467,9 @@ class FusionShadow:
                         self._observation_state.clear()
                         self._observation_last_ts.clear()
                         self._observation_active.clear()
+                        self._observation_high_tier.clear()
+                        self._observation_last_probe.clear()
+                        self._prune_observation_days_locked(day)
                         self._rar_samples.clear()
                         self._latest_rar_by_code.clear()
                         self._cuts = None
@@ -829,6 +844,7 @@ class FusionShadow:
                         fusion.evidence.append(ltag)
 
             # 更新组合 Bus（直接复用当次 fusion，消除二次无参重评）
+            prepared_tracker = None
             with self._lock:
                 self._rar_samples.append(float(fusion.rar))
                 if len(self._rar_samples) > 4000:
@@ -861,9 +877,11 @@ class FusionShadow:
                         )
                         track_dict = _st.to_dict()
                         self._tracker_dirty = True
-                        self._save_tracker_locked()
+                        prepared_tracker = self._prepare_tracker_save_locked()
                 except Exception:
                     track_dict = {}
+            if prepared_tracker is not None:
+                self._flush_tracker_payload(prepared_tracker)
 
             # 展示证据在既有评分与跟踪完成后单独计算，允许主评分因缺 VWAP 否决。
             if event.extra.get("open_low_display_source_valid") is True:
@@ -912,18 +930,24 @@ class FusionShadow:
                     launch_signal.get("permission", "") if isinstance(launch_signal, dict) else "",
                     PATTERN_OPEN_LOW_VWAP_SURGE in patterns,
                 )
-                if reason or fusion.tier >= 2:
-                    self._observation_active[code] = True
-                if self._observation_state.get(code) != state_key:
-                    self._observation_state[code] = state_key
-                    self._observation_last_ts[code] = now
-                elif (self._observation_active.get(code)
-                      and (now - self._observation_last_ts.get(code, 0.0)) >= self._observation_heartbeat):
-                    self._observation_last_ts[code] = now
-                else:
-                    with self._lock:
+                probe_pct, probe_sig_bits = self._extract_observation_probe(row)
+                with self._lock:
+                    if reason or fusion.tier >= 2:
+                        self._observation_active[code] = True
+                    if fusion.tier >= 2:
+                        self._observation_high_tier[code] = True
+                    hb = self._observation_heartbeat if self._observation_high_tier.get(code) else self._observation_low_tier_heartbeat
+                    if self._observation_state.get(code) != state_key:
+                        self._observation_state[code] = state_key
+                        self._observation_last_ts[code] = now
+                        self._observation_last_probe[code] = (now, probe_pct, probe_sig_bits)
+                    elif (self._observation_active.get(code)
+                          and (now - self._observation_last_ts.get(code, 0.0)) >= hb):
+                        self._observation_last_ts[code] = now
+                        self._observation_last_probe[code] = (now, probe_pct, probe_sig_bits)
+                    else:
                         self._stats["skipped_state"] = self._stats.get("skipped_state", 0) + 1
-                    return None
+                        return None
 
             with self._lock:
                 self._seq_no += 1
@@ -1015,12 +1039,13 @@ class FusionShadow:
                 "missing": event.extra.get("missing", []),
             }
 
+            prepared_obs_tracker = None
             with self._lock:
                 from ats.fusion.observation import observation_reason
                 if observation_reason(record.get("observation_evidence")):
                     self._strategy_observation_days[code] = day
                     self._tracker_dirty = True
-                    self._save_tracker_locked()
+                    prepared_obs_tracker = self._prepare_tracker_save_locked()
                 self._stats["records"] += 1
                 self._stats["tier_counts"][fusion.tier] = (
                     self._stats["tier_counts"].get(fusion.tier, 0) + 1
@@ -1028,6 +1053,8 @@ class FusionShadow:
                 self._stats["divergence"][divergence] += 1
                 for key in record["missing"]:
                     self._stats["missing"][key] = self._stats["missing"].get(key, 0) + 1
+            if prepared_obs_tracker is not None:
+                self._flush_tracker_payload(prepared_obs_tracker)
 
             self._append(record, day)
             return record
@@ -1082,6 +1109,7 @@ class FusionShadow:
         self._fh = open_writer(self._log_dir, day)
 
     def flush(self) -> None:
+        prepared = None
         with self._lock:
             try:
                 if self._fh is not None:
@@ -1089,7 +1117,9 @@ class FusionShadow:
                     self._buf.clear()
             except Exception:
                 logger.exception("[fusion] 影子 flush 失败")
-            self._save_tracker_locked(force=True)
+            prepared = self._prepare_tracker_save_locked(force=True)
+        if prepared is not None:
+            self._flush_tracker_payload(prepared)
 
     def close(self) -> None:
         self.stop_hot_pool_observer()
@@ -1118,6 +1148,7 @@ class FusionShadow:
             self.write_checkpoint("EOF_CHECKPOINT")
         except Exception:
             pass
+        prepared = None
         with self._lock:
             try:
                 if self._fh is not None:
@@ -1128,7 +1159,9 @@ class FusionShadow:
                 logger.exception("[fusion] 影子退出落盘失败，保留待重试 writer")
             else:
                 self._fh = None
-            self._save_tracker_locked(force=True)
+            prepared = self._prepare_tracker_save_locked(force=True)
+        if prepared is not None:
+            self._flush_tracker_payload(prepared)
 
     @staticmethod
     def _is_offhours_snapshot_ts(ts: float) -> bool:
@@ -1145,32 +1178,85 @@ class FusionShadow:
         except Exception:
             return False
 
-    def _save_tracker_locked(self, force: bool = False) -> None:
-        if not self._tracker_loaded or not self._tracker_dirty:
+    def _prune_observation_days_locked(self, asof_day: str) -> None:
+        if not asof_day or not self._strategy_observation_days:
             return
+        from datetime import date
+        try:
+            cur = date.fromisoformat(asof_day)
+        except ValueError:
+            return
+        stale = []
+        for code, observed_day in self._strategy_observation_days.items():
+            try:
+                age = (cur - date.fromisoformat(str(observed_day))).days
+            except (TypeError, ValueError):
+                stale.append(code)
+                continue
+            if age < 0 or age > 9:
+                stale.append(code)
+        for code in stale:
+            self._strategy_observation_days.pop(code, None)
+
+    def _prepare_tracker_save_locked(self, force: bool = False) -> Optional[Tuple[int, Dict[str, Any]]]:
+        if not self._tracker_loaded or not self._tracker_dirty:
+            return None
         now = time.monotonic()
         offhours = self._is_offhours_snapshot_ts(time.time())
         if not force:
             if offhours:
                 if getattr(self, "_tracker_post_close_saved_day", "") == self._day:
-                    return
+                    return None
             elif now - self._last_tracker_save < self._tracker_save_interval:
-                return
+                return None
+        self._prune_observation_days_locked(self._day)
+        payload = self.tracker.build_payload(
+            metadata={
+                "day": self._day,
+                "counter_reclaim_first": dict(self._counter_reclaim_first),
+                "strategy_observation_days": dict(self._strategy_observation_days),
+            }
+        )
+        self._tracker_save_seq += 1
+        seq = self._tracker_save_seq
+        self._last_tracker_save = now
+        self._tracker_dirty = False
+        if offhours:
+            self._tracker_post_close_saved_day = self._day
+        return seq, payload
+
+    def _flush_tracker_payload(self, prepared: Tuple[int, Dict[str, Any]]) -> None:
+        seq, payload = prepared
         try:
-            self.tracker.save(
-                self._tracker_state_path,
-                metadata={
-                    "day": self._day,
-                    "counter_reclaim_first": dict(self._counter_reclaim_first),
-                    "strategy_observation_days": dict(self._strategy_observation_days),
-                },
-            )
-            self._last_tracker_save = now
-            self._tracker_dirty = False
-            if offhours:
-                self._tracker_post_close_saved_day = self._day
+            with self._tracker_save_lock:
+                if seq <= self._last_flushed_tracker_seq:
+                    return
+                self.tracker.write_payload(self._tracker_state_path, payload)
+                self._last_flushed_tracker_seq = seq
+        except Exception as exc:
+            with self._tracker_save_lock:
+                still_latest = seq > self._last_flushed_tracker_seq
+            with self._lock:
+                self._stats["errors"] += 1
+                if still_latest:
+                    self._tracker_dirty = True
+            logger.warning("[fusion] 跟踪状态保存失败: %s", exc)
+
+    def _save_tracker_locked(self, force: bool = False) -> None:
+        prepared = self._prepare_tracker_save_locked(force=force)
+        if prepared is None:
+            return
+        seq, payload = prepared
+        try:
+            with self._tracker_save_lock:
+                if seq <= self._last_flushed_tracker_seq:
+                    return
+                self.tracker.write_payload(self._tracker_state_path, payload)
+                self._last_flushed_tracker_seq = seq
         except Exception as exc:
             self._stats["errors"] += 1
+            if seq > self._last_flushed_tracker_seq:
+                self._tracker_dirty = True
             logger.warning("[fusion] 跟踪状态保存失败: %s", exc)
 
     def _load_tracker_states(self, asof_day: str) -> int:
@@ -1232,6 +1318,51 @@ class FusionShadow:
                 self._tracker_loaded = True
             return {code for code, observed_day in self._strategy_observation_days.items()
                     if 0 <= (date.fromisoformat(asof_day) - date.fromisoformat(observed_day)).days <= 9}
+
+    @staticmethod
+    def _extract_observation_probe(row: Dict[str, Any]) -> Tuple[float, int]:
+        if not isinstance(row, dict):
+            return 0.0, 0
+        raw_pct = row.get("percent")
+        if raw_pct is None or (isinstance(raw_pct, float) and not (raw_pct == raw_pct)):
+            raw_pct = row.get("change_pct")
+        try:
+            pct = float(raw_pct if raw_pct is not None else 0.0)
+        except (TypeError, ValueError):
+            pct = 0.0
+        if not (pct == pct):  # NaN
+            pct = 0.0
+        sig_bits = 0
+        for idx, key in enumerate(("sig_bottom", "sig_launch", "sig_start", "has_bottom_base")):
+            val = row.get(key)
+            if val == 1 or val is True:
+                sig_bits |= (1 << idx)
+        return pct, sig_bits
+
+    def should_skip_observation_enrich(self, code: str, row: Dict[str, Any], now: float) -> bool:
+        """纯低阶静止观察股在重评间隔内且涨幅/信号位未变时，跳过昂贵的特征富化与重复评估。"""
+        if not code:
+            return False
+        day = today_str(now)
+        pct, sig_bits = self._extract_observation_probe(row)
+        with self._lock:
+            if day != self._day or code not in self._observation_state or self._observation_high_tier.get(code):
+                self._observation_last_probe[code] = (now, pct, sig_bits)
+                return False
+            prev = self._observation_last_probe.get(code)
+            if prev is not None and sig_bits == prev[2] and abs(pct - prev[1]) < 0.6:
+                if pct < 2.0:
+                    if (now - prev[0]) < self._observation_recheck_interval:
+                        self._stats["skipped_precheck"] = self._stats.get("skipped_precheck", 0) + 1
+                        return True
+                elif prev[1] >= 2.0:
+                    # 已处于 >=2.0% 横盘状态的低阶股采用 60s 冷却，避免普涨行情下每轮穿透全量富化；
+                    # 由 <2.0% 向上突破 >=2.0% 或涨幅变动 >=0.6% 时仍立即放行。
+                    if (now - prev[0]) < min(60.0, self._observation_recheck_interval):
+                        self._stats["skipped_precheck"] = self._stats.get("skipped_precheck", 0) + 1
+                        return True
+            self._observation_last_probe[code] = (now, pct, sig_bits)
+            return False
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:

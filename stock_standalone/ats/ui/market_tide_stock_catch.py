@@ -108,16 +108,29 @@ class _CatchResult(QObject):
 
 
 class _CatchJob(QRunnable):
-    def __init__(self, frame, result):
+    def __init__(self, frame, result, prev_timeline=None, start_slot=0):
         super().__init__()
         self.frame, self.result = frame, result
+        self.prev_timeline = prev_timeline
+        self.start_slot = int(start_slot)
 
     def run(self):
+        checkpoint = {}
         try:
-            payload = (self.frame, stock_catch_timeline(self.frame), '')
+            payload = (
+                self.frame,
+                stock_catch_timeline(
+                    self.frame,
+                    prev_timeline=self.prev_timeline,
+                    start_slot=self.start_slot,
+                    checkpoint_out=checkpoint,
+                ),
+                '',
+                checkpoint if checkpoint else None,
+            )
         except (KeyError, ValueError, TypeError, IndexError) as exc:
             log.warning('潮汐个股候选计算失败: %s', exc)
-            payload = (self.frame, None, str(exc))
+            payload = (self.frame, None, str(exc), None)
         try:
             self.result.ready.emit(payload)
         except RuntimeError:  # 被关闭的窗口不接收后台结果
@@ -138,6 +151,7 @@ class StockCatchDialog(QDialog):
         self.config_path = config_path
         self._requested = (None, 0, '')
         self._completed = (None, None, '', None)
+        self._completed_checkpoint = None
         self._job = None
         self._stamp = None
         self._updating_model = False
@@ -414,17 +428,65 @@ class StockCatchDialog(QDialog):
     def _worker_ready(self, payload):
         self._job = None
         self._stamp = None
-        frame, timeline, error = payload
+        if len(payload) == 4:
+            frame, timeline, error, checkpoint = payload
+        else:
+            frame, timeline, error = payload
+            checkpoint = None
         if self.isVisible() and self._frame_key(self._requested[0]) == self._frame_key(frame):
             self._completed = (frame, timeline, error, self._frame_key(frame))
+            self._completed_checkpoint = checkpoint
         if self.isVisible():
             self._render()
+
+    @staticmethod
+    def _min_dirty_slot_since(prev_frame, frame) -> int:
+        """计算自 prev_frame 以来跨版本的最小脏槽，防止跳帧时漏算历史回填。"""
+        if (
+            prev_frame is None
+            or frame is None
+            or prev_frame.get('day') != frame.get('day')
+            or len(prev_frame.get('codes') or ()) != len(frame.get('codes') or ())
+        ):
+            return 0
+        prev_ver = prev_frame.get('version')
+        cur_ver = frame.get('version')
+        if prev_ver is None or cur_ver is None:
+            return 0
+        prev_ver = int(prev_ver)
+        cur_ver = int(cur_ver)
+        if cur_ver < prev_ver:
+            return 0
+        if cur_ver == prev_ver:
+            return int(frame.get('latest', -1)) + 1
+        history = frame.get('dirty_history')
+        if history:
+            min_slot = None
+            expected_v = prev_ver + 1
+            for ver, slot in history:
+                v = int(ver)
+                if v <= prev_ver:
+                    continue
+                if v != expected_v:
+                    return 0
+                s = int(slot)
+                min_slot = s if min_slot is None else min(min_slot, s)
+                expected_v += 1
+                if expected_v > cur_ver:
+                    break
+            if expected_v == cur_ver + 1 and min_slot is not None:
+                return min_slot
+            return 0
+        if cur_ver == prev_ver + 1 and 'last_calc_min_slot' in frame:
+            return int(frame.get('last_calc_min_slot', 0))
+        return 0
 
     def _render(self):
         frame, slot, mode = self._requested
         if frame is None:
             self._stamp = None
             self._completed = (None, None, '', None)
+            self._completed_checkpoint = None
             if self.model.data_frame is not None:
                 self._updating_model = True
                 try:
@@ -438,6 +500,16 @@ class StockCatchDialog(QDialog):
         query = self.search.text().strip().casefold()
         req_key = self._frame_key(frame)
         ready = (self._completed[0] is frame and self._completed[3] == req_key)
+        min_dirty = 0
+        if not ready:
+            prev_frame, prev_timeline, _prev_err, _prev_key = self._completed
+            if prev_frame is not None and prev_timeline is not None:
+                prev_len = len(prev_timeline[0])
+                min_dirty = self._min_dirty_slot_since(prev_frame, frame)
+                cur_latest = int(frame.get('latest', -1))
+                if prev_len > 0 and min_dirty >= prev_len and cur_latest == prev_len - 1:
+                    self._completed = (frame, prev_timeline, '', req_key)
+                    ready = True
         stamp = (req_key, slot, mode, self.pool_button.isChecked(), query, ready)
         if self._stamp == stamp:
             return
@@ -459,7 +531,29 @@ class StockCatchDialog(QDialog):
                 self.view.setEnabled(False)
                 self.update_favorite_button()
             if self._job is None and self.isVisible():
-                self._job = _CatchJob(frame, self._result)
+                prev_frame, prev_timeline, _prev_err, _prev_key = self._completed
+                start_slot = 0
+                resume_tl = None
+                if prev_frame is not None and prev_timeline is not None:
+                    prev_len = len(prev_timeline[0])
+                    cur_latest = int(frame.get('latest', -1))
+                    if prev_len > 0 and min_dirty >= prev_len and cur_latest >= prev_len:
+                        resume_tl = prev_timeline
+                        start_slot = prev_len
+                    elif (
+                        prev_len > 0
+                        and min_dirty == prev_len - 1
+                        and cur_latest >= prev_len - 1
+                        and isinstance(self._completed_checkpoint, dict)
+                        and self._completed_checkpoint.get('slot') == prev_len - 1
+                    ):
+                        resume_tl = (
+                            prev_timeline[0][:-1],
+                            self._completed_checkpoint['first'],
+                            self._completed_checkpoint['entered'],
+                        )
+                        start_slot = prev_len - 1
+                self._job = _CatchJob(frame, self._result, prev_timeline=resume_tl, start_slot=start_slot)
                 QThreadPool.globalInstance().start(self._job)
             return
         _, timeline, error, _ = self._completed

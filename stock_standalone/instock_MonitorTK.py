@@ -1,4 +1,8 @@
+import os
 import sys
+
+for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 
 # Frozen TK is also a FusionShadow producer: route its codec child before importing the GUI.
 if __name__ == "__main__" and sys.argv[1:] == ["--snapshot-worker"]:
@@ -14,7 +18,6 @@ if __name__ == "__main__" and any(
     _rc = dispatch_tk_cli(sys.argv[1:])
     sys.exit(0 if _rc is None else int(_rc))
 
-import os
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.window=false"
 import threading
 try:

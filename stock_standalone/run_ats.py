@@ -6,6 +6,8 @@ Runs the Autonomous Trading System dashboard.
 
 import sys
 import os
+for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 import multiprocessing
 import threading
 import argparse

@@ -10,6 +10,7 @@ import time
 import warnings
 import weakref
 import zlib
+from collections import deque
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -373,6 +374,10 @@ class TideDay:
         self._cum_valid_through = -1
         self._prev_tail_shrink_ready = False
         self._mv_only_anchor: Optional[np.ndarray] = None
+        self._imported_arr_sig: Dict[int, Tuple[int, int, float]] = {}
+        self._anchors_loaded = np.zeros(n_stk, dtype=bool)
+        self._last_calc_min_slot: int = 0
+        self._version_dirty_history: deque = deque(maxlen=64)
         if prev_anchors:
             for i, code in enumerate(self.codes):
                 anc = prev_anchors.get(code)
@@ -560,8 +565,17 @@ class TideDay:
             if arr is None or len(arr) == 0:
                 continue
             times = arr['time']
+            n_arr = len(times)
+            _c_ref = float(arr['close'][-2]) if n_arr >= 2 else float(arr['close'][-1])
+            arr_sig = (
+                n_arr,
+                int(times[-1]),
+                _c_ref if np.isfinite(_c_ref) else -1.0,
+            )
+            if gap_fill_only and self._imported_arr_sig.get(i) == arr_sig:
+                continue
             a, b = np.searchsorted(times, (self.start, self.start + 86400))
-            if a > 0:
+            if a > 0 and (not gap_fill_only or not self._anchors_loaded[i]):
                 # 只要分钟缓存有严格早于当日 00:00 的记录，即以昨日最后一根有效收盘覆盖旧名册基准，避免跨多日失真
                 if not gap_fill_only or not np.isfinite(self.prev_close[i]):
                     pc = float(arr['close'][a - 1])
@@ -645,6 +659,8 @@ class TideDay:
                         if len(c_fin):
                             target_arr[i] = float(c_fin.sum()) / len(c_fin)
                             anchors_updated = True
+                self._anchors_loaded[i] = True
+            self._imported_arr_sig[i] = arr_sig
             if b - a < 2:
                 continue
             secs = times[a:b].astype(np.int64) - self.start
@@ -1668,11 +1684,13 @@ class TideDay:
             self._peak_calc_slot = self.latest
 
         self._last_calc_slots = tuple(slots)
+        self._last_calc_min_slot = int(slots[0]) if slots else (self.latest + 1)
         self._pp_dirty[0].update(slots)
         self._pp_dirty[1].update(slots)
         self._calculated_through = self.latest
         self.dirty.clear()
         self.version += 1
+        self._version_dirty_history.append((self.version, self._last_calc_min_slot))
         return True
 
     def _update_anomaly_signals(
@@ -1932,6 +1950,8 @@ class TideDay:
             latest=self.latest,
             last_quote=self.last_quote,
             last_live_quote=self.last_live_quote,
+            last_calc_min_slot=self._last_calc_min_slot,
+            dirty_history=tuple(self._version_dirty_history),
             auction_quote=self.auction_quote,
             live=self.live_count,
             start=self.start,
@@ -2082,6 +2102,7 @@ class TideSource:
         memory_cache_provider: Optional[Callable[[], Dict[str, np.ndarray]]] = None,
         reuse_snapshot_buffers: bool = False,
         enable_tdx: bool = False,
+        max_cached_days: int = 2,
     ):
         self.root = root
         self.path = cache_path
@@ -2090,6 +2111,7 @@ class TideSource:
         self.memory_cache_provider = memory_cache_provider
         self.reuse_snapshot_buffers = bool(reuse_snapshot_buffers)
         self.enable_tdx = bool(enable_tdx)
+        self.max_cached_days = max(1, int(max_cached_days))
         self.signature = self.model = self.last_frame = None
         self.cache = {}
         self.days = ()
@@ -2114,6 +2136,19 @@ class TideSource:
         self._signals = TideSignalSource()
         self._live_frames_by_day.clear()
         self._day_models.clear()
+
+    def prune_day_models(self, keep_day: Optional[str] = None) -> int:
+        """裁剪历史日 TideDay 模型，仅保留当前活跃日以释放多日回放占用的内存。"""
+        target = keep_day or (self.model.day if self.model is not None else None)
+        if not self._day_models:
+            return 0
+        removed = 0
+        for d in list(self._day_models.keys()):
+            if target is not None and d == target:
+                continue
+            self._day_models.pop(d, None)
+            removed += 1
+        return removed
 
     def _get_industry_map(self, day: Optional[str] = None) -> Dict[str, str]:
         if not self.include_industry:
@@ -2253,7 +2288,7 @@ class TideSource:
             self.last_frame = None
         model = self.model
         self._day_models[day] = model
-        while len(self._day_models) > 8:
+        while len(self._day_models) > self.max_cached_days:
             oldest_day = next(iter(self._day_models))
             if oldest_day == day:
                 break

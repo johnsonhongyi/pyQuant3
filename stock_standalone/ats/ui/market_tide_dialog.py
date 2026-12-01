@@ -3910,6 +3910,7 @@ class MarketTideDialog(QDialog):
         self._multiday_linked = False
         self._multiday_prefetching = False
         self._multiday_prefetched = None
+        self._pending_prune_day_models = False
         self.epoch = 0
         self.active_request = 0
 
@@ -5349,6 +5350,7 @@ class MarketTideDialog(QDialog):
         dialog.finished.connect(lambda _result: self._multiday_closed(dialog))
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._multiday_dialog = dialog
+        self._pending_prune_day_models = False
         dialog.show()
 
     def _sync_play_button(self, checked: bool):
@@ -5373,6 +5375,12 @@ class MarketTideDialog(QDialog):
             self._multiday_prefetched = None
             if not self.animation.isActive():
                 self._sync_play_button(False)
+            if hasattr(self.source, 'prune_day_models'):
+                if self.busy:
+                    self._pending_prune_day_models = True
+                else:
+                    self._pending_prune_day_models = False
+                    self.source.prune_day_models()
             if not self._closing:
                 self._draw()
 
@@ -5596,11 +5604,16 @@ class MarketTideDialog(QDialog):
             and cur_rev is not None
             and cur_rev == self._last_ingested_rev
         ):
-            # 帧版本未变更：绝对零拷贝跳过 _read_host_df()，仅每 15s 允许一次轻量信号/缓存心跳
-            if (now_mono - self._last_heartbeat_ts) < 15.0:
+            # 帧版本未变更：绝对零拷贝跳过 _read_host_df()，隐藏态放宽心跳穿透避免频繁唤醒后台线程池
+            hb_sec = (
+                max(45.0, self._docked_refresh_interval_ms() / 1000.0)
+                if self.is_hidden_state
+                else 30.0
+            )
+            if (now_mono - self._last_heartbeat_ts) < hb_sec:
                 if self.isVisible() and not self.is_hidden_state:
                     self._status()
-                self._update_stock_catch()
+                    self._update_stock_catch()
                 return
             safe_df = None
             self._last_heartbeat_ts = now_mono
@@ -5652,6 +5665,13 @@ class MarketTideDialog(QDialog):
             if self.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose):
                 self.source.release_memory()
             return
+        if (
+            getattr(self, '_pending_prune_day_models', False)
+            and self._multiday_dialog is None
+            and hasattr(self.source, 'prune_day_models')
+        ):
+            self._pending_prune_day_models = False
+            self.source.prune_day_models()
         docked = self.is_hidden_state
         if not (self.isVisible() or docked or self._stock_catch_visible()):
             return

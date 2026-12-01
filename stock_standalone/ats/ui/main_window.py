@@ -9070,7 +9070,8 @@ class ATSMainWindow(QMainWindow):
             dialog._restore_stock_catch()
             dialog.timer.setInterval(dialog._refresh_interval_ms())
             dialog.timer.start()
-            dialog.refresh()
+            if dialog._stock_catch_visible():
+                dialog.refresh()
             return dialog
         if dialog.is_hidden_state:
             if not dialog._magnetic_dock.show_normal_position(from_group_toggle=False):
