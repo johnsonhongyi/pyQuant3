@@ -2562,3 +2562,94 @@ def test_flat_and_3d_opening_gap_with_multiday_ref_not_black_screen(tmp_path):
         dlg._multiday_dialog = None
         dlg._multiday_linked = False
         dlg.close()
+
+
+def test_flat_stock_overlay_float_resize_double_zoom_and_persist(tmp_path):
+    """验证平面模式独立个股悬浮窗：可拖拽移动、调整宽高、双击变大/还原、折叠，并自动持久化恢复。"""
+    from ats.fusion.market_tide import TideSource
+
+    app = _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=30, n_sectors=8, n_slots=25)
+    frame["day_pct_stock"] = frame["day_pct_stock"].copy()
+    frame["day_pct_stock"][:, 0] = np.linspace(0.2, 4.5, frame["day_pct_stock"].shape[0])
+    frame["day_pct_stock"][:, 1] = np.linspace(-0.5, 2.1, frame["day_pct_stock"].shape[0])
+    cfg_path = str(tmp_path / "flat_stock_overlay_persist.json")
+
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+    dlg = MarketTideDialog(parent=None, source=src, config_storage_path=cfg_path)
+    try:
+        dlg.resize(1200, 760)
+        dlg.frame = frame
+        dlg._rebuild_sector_combo()
+        dlg.slider.setMaximum(frame["latest"])
+        dlg.slider.setValue(frame["latest"])
+        dlg.style_box.setCurrentIndex(dlg.style_box.findData("flat"))
+        dlg._overlay_stock_codes = [frame["codes"][0], frame["codes"][1]]
+        dlg.show()
+        app.processEvents()
+        dlg._draw(force_tables=True)
+        app.processEvents()
+
+        ov = dlg.plot.flat_stock_overlay
+        assert ov.isVisible()
+
+        # 1. 拖动标题栏改变放置位置
+        hdr_pt = QPoint(ov.width() // 2, 12)
+        QTest.mousePress(ov, Qt.MouseButton.LeftButton, pos=hdr_pt)
+        QTest.mouseMove(ov, pos=QPoint(ov.width() // 2 - 80, 52))
+        QTest.mouseRelease(ov, Qt.MouseButton.LeftButton, pos=QPoint(ov.width() // 2 - 80, 52))
+        app.processEvents()
+        moved_pos = (ov.x(), ov.y())
+
+        # 2. 拖拽右下角调整宽度和高度
+        old_w, old_h = ov.width(), ov.height()
+        br_pt = QPoint(ov.width() - 3, ov.height() - 3)
+        QTest.mousePress(ov, Qt.MouseButton.LeftButton, pos=br_pt)
+        QTest.mouseMove(ov, pos=QPoint(ov.width() + 77, ov.height() + 57))
+        QTest.mouseRelease(ov, Qt.MouseButton.LeftButton, pos=QPoint(ov.width() + 77, ov.height() + 57))
+        app.processEvents()
+        assert ov.width() > old_w and ov.height() > old_h
+        resized = (ov.width(), ov.height())
+
+        # 3. 双击标题栏变大，再双击精准还原
+        QTest.mouseDClick(ov, Qt.MouseButton.LeftButton, pos=QPoint(40, 12))
+        app.processEvents()
+        assert ov._zoomed is True
+        assert ov.width() > resized[0] and ov.height() > resized[1]
+
+        QTest.mouseDClick(ov, Qt.MouseButton.LeftButton, pos=QPoint(40, 12))
+        app.processEvents()
+        assert ov._zoomed is False
+        assert (ov.width(), ov.height()) == resized
+        assert (ov.x(), ov.y()) == moved_pos
+
+        # 4. 折叠状态与关闭持久化
+        ov.set_collapsed(True, emit_sig=True)
+        assert ov._collapsed is True and ov.height() == ov.COLLAPSED_H
+        ov.set_collapsed(False, emit_sig=True)
+        assert ov._collapsed is False and ov.height() == resized[1]
+        dlg._save_ui_layout()
+    finally:
+        dlg.close()
+
+    # 5. 重开窗口自动恢复位置与宽高
+    dlg2 = MarketTideDialog(parent=None, source=src, config_storage_path=cfg_path)
+    try:
+        dlg2.resize(1200, 760)
+        dlg2.frame = frame
+        dlg2._rebuild_sector_combo()
+        dlg2.slider.setMaximum(frame["latest"])
+        dlg2.slider.setValue(frame["latest"])
+        dlg2._overlay_stock_codes = [frame["codes"][0], frame["codes"][1]]
+        dlg2.show()
+        app.processEvents()
+        dlg2._draw(force_tables=True)
+        app.processEvents()
+        ov2 = dlg2.plot.flat_stock_overlay
+        assert ov2.isVisible()
+        assert (ov2.x(), ov2.y()) == moved_pos
+        assert (ov2.width(), ov2.height()) == resized
+        assert ov2._collapsed is False
+    finally:
+        dlg2.close()

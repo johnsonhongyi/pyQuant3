@@ -1215,6 +1215,624 @@ def ranked(values: np.ndarray, mask: Optional[np.ndarray] = None, top_n: int = 5
     return good[np.argsort(-values[good], kind='stable')[:top_n]]
 
 
+class FlatStockOverlayWidget(QWidget):
+    """平面模式独立个股走势悬浮窗：支持拖拽位置、边缘/角点调整宽高、双击变大/还原、折叠与持久化。"""
+
+    DEFAULT_W = 480
+    DEFAULT_H = 220
+    MIN_W = 280
+    MIN_H = 120
+    HEADER_H = 26
+    COLLAPSED_H = 26
+    EDGE_MARGIN = 6
+    CORNER_MARGIN = 12
+
+    geometry_changed = pyqtSignal(int, int, int, int, bool)
+    stock_picked = pyqtSignal(int)
+    stock_double_picked = pyqtSignal(int)
+    clear_requested = pyqtSignal()
+
+    def __init__(self, plot_owner: 'TidePlot'):
+        super().__init__(plot_owner)
+        self._plot = plot_owner
+        self.setMouseTracking(True)
+        self.resize(self.DEFAULT_W, self.DEFAULT_H)
+        self._placed = False
+        self._collapsed = False
+        self._zoomed = False
+        self._expanded_h = self.DEFAULT_H
+        self._normal_rect: Optional[Tuple[int, int, int, int]] = None
+        self._drag_mode: str = ''
+        self._drag_start_global: Optional[QPointF] = None
+        self._drag_start_geom: Optional[QRect] = None
+        self._zoom_btn_rect: Optional[QRectF] = None
+        self._collapse_btn_rect: Optional[QRectF] = None
+        self._close_btn_rect: Optional[QRectF] = None
+        self._chart_rect: Optional[QRectF] = None
+        self._hover_tick_x: Optional[float] = None
+        self._hover_idx: Optional[int] = None
+        self._stock_hit_items: List[Tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+
+    def ensure_initial_placement(self):
+        if self._placed:
+            return
+        par = self.parentWidget()
+        if par is None or par.width() <= 0 or par.height() <= 0:
+            return
+        w = min(self.DEFAULT_W, max(self.MIN_W, par.width() - 24))
+        h = self.COLLAPSED_H if self._collapsed else min(self.DEFAULT_H, max(self.MIN_H, par.height() - 48))
+        x = max(8, par.width() - w - 12)
+        y = 38
+        self.setGeometry(x, y, w, h)
+        if not self._collapsed:
+            self._expanded_h = h
+        self._placed = True
+        self.clamp_to_parent()
+
+    def set_collapsed(self, collapsed: bool, emit_sig: bool = False):
+        collapsed = bool(collapsed)
+        if collapsed == self._collapsed:
+            return
+        if collapsed:
+            if not self._zoomed:
+                self._expanded_h = max(self.MIN_H, self.height())
+            self._collapsed = True
+            self.resize(self.width(), self.COLLAPSED_H)
+        else:
+            self._collapsed = False
+            par = self.parentWidget()
+            max_h = max(self.MIN_H, par.height() - 16) if par is not None else 600
+            self.resize(self.width(), max(self.MIN_H, min(self._expanded_h, max_h)))
+        self.clamp_to_parent()
+        self.update()
+        if emit_sig:
+            self._emit_geometry_changed()
+
+    def toggle_zoom_double(self):
+        par = self.parentWidget()
+        if par is None or par.width() <= 0 or par.height() <= 0:
+            return
+        if self._collapsed:
+            self.set_collapsed(False, emit_sig=False)
+        if not self._zoomed:
+            self._normal_rect = (self.x(), self.y(), self.width(), max(self.MIN_H, self.height()))
+            max_w = max(self.MIN_W, par.width() - 16)
+            max_h = max(self.MIN_H, par.height() - 16)
+            bw = max(self.MIN_W, min(max_w, max(int(par.width() * 0.88), self.width() + 120)))
+            bh = max(self.MIN_H, min(max_h, max(int(par.height() * 0.64), self.height() + 90)))
+            bx = max(8, (par.width() - bw) // 2)
+            by = max(8, (par.height() - bh) // 2)
+            self._zoomed = True
+            self.setGeometry(bx, by, bw, bh)
+        else:
+            self._zoomed = False
+            if self._normal_rect is not None:
+                nx, ny, nw, nh = self._normal_rect
+                self._expanded_h = max(self.MIN_H, nh)
+                self.setGeometry(nx, ny, nw, nh)
+            else:
+                self.resize(self.DEFAULT_W, self.DEFAULT_H)
+            self._normal_rect = None
+            self.clamp_to_parent()
+        self.update()
+
+    def reset_layout(self):
+        self._zoomed = False
+        self._normal_rect = None
+        self._collapsed = False
+        self._placed = False
+        self._expanded_h = self.DEFAULT_H
+        self.ensure_initial_placement()
+        self.update()
+        self._emit_geometry_changed()
+
+    def restore_layout(self, pos=None, size=None, collapsed: bool = False):
+        self._zoomed = False
+        self._normal_rect = None
+        par = self.parentWidget()
+        max_w = max(self.MIN_W, par.width() - 12) if par is not None and par.width() > 0 else 1600
+        max_h = max(self.MIN_H, par.height() - 12) if par is not None and par.height() > 0 else 1000
+        w, h = self.DEFAULT_W, self.DEFAULT_H
+        if isinstance(size, (list, tuple)) and len(size) == 2:
+            w = max(self.MIN_W, min(max_w, int(size[0])))
+            h = max(self.MIN_H, min(max_h, int(size[1])))
+        self._expanded_h = h
+        self._collapsed = bool(collapsed)
+        real_h = self.COLLAPSED_H if self._collapsed else h
+        self.resize(w, real_h)
+        if isinstance(pos, (list, tuple)) and len(pos) == 2:
+            self.move(int(pos[0]), int(pos[1]))
+            self._placed = True
+        else:
+            self._placed = False
+            self.ensure_initial_placement()
+        self.clamp_to_parent()
+        self.update()
+
+    def export_layout(self) -> Tuple[int, int, int, int, bool]:
+        if self._zoomed and self._normal_rect is not None:
+            nx, ny, nw, nh = self._normal_rect
+            return int(nx), int(ny), int(nw), int(nh), bool(self._collapsed)
+        exp_h = self._expanded_h if self._collapsed else max(self.MIN_H, self.height())
+        return int(self.x()), int(self.y()), int(self.width()), int(exp_h), bool(self._collapsed)
+
+    def _emit_geometry_changed(self):
+        x, y, w, h, col = self.export_layout()
+        self.geometry_changed.emit(x, y, w, h, col)
+
+    def adapt_to_parent(self):
+        if not self._placed:
+            self.ensure_initial_placement()
+            return
+        par = self.parentWidget()
+        if par is None or par.width() <= 0 or par.height() <= 0:
+            return
+        max_w = max(self.MIN_W, par.width() - 12)
+        max_h = max(self.MIN_H, par.height() - 12)
+        nw = min(self.width(), max_w)
+        nh = self.COLLAPSED_H if self._collapsed else min(self.height(), max_h)
+        if nw != self.width() or nh != self.height():
+            self.resize(max(self.MIN_W, nw), self.COLLAPSED_H if self._collapsed else max(self.MIN_H, nh))
+        self.clamp_to_parent()
+
+    def clamp_to_parent(self):
+        par = self.parentWidget()
+        if par is None or par.width() <= 0 or par.height() <= 0:
+            return
+        max_x = max(0, par.width() - self.width() - 6)
+        max_y = max(0, par.height() - self.height() - 6)
+        nx = max(6, min(self.x(), max_x)) if max_x >= 6 else 0
+        ny = max(6, min(self.y(), max_y)) if max_y >= 6 else 0
+        if nx != self.x() or ny != self.y():
+            self.move(nx, ny)
+
+    def _edge_hit(self, pos: QPointF) -> str:
+        if self._collapsed:
+            w = self.width()
+            if pos.x() <= self.EDGE_MARGIN:
+                return 'left'
+            if pos.x() >= w - self.EDGE_MARGIN:
+                return 'right'
+            return ''
+        x, y, w, h = pos.x(), pos.y(), self.width(), self.height()
+        if x >= w - self.CORNER_MARGIN and y >= h - self.CORNER_MARGIN:
+            return 'bottom_right'
+        if x <= self.CORNER_MARGIN and y >= h - self.CORNER_MARGIN:
+            return 'bottom_left'
+        if x >= w - self.CORNER_MARGIN and y <= self.CORNER_MARGIN:
+            return 'top_right'
+        if x <= self.CORNER_MARGIN and y <= self.CORNER_MARGIN:
+            return 'top_left'
+        if x <= self.EDGE_MARGIN:
+            return 'left'
+        if x >= w - self.EDGE_MARGIN:
+            return 'right'
+        if y >= h - self.EDGE_MARGIN:
+            return 'bottom'
+        if y <= self.EDGE_MARGIN and x < w - 90:
+            return 'top'
+        return ''
+
+    @staticmethod
+    def _cursor_for_edge(edge: str) -> Qt.CursorShape:
+        if edge in ('left', 'right'):
+            return Qt.CursorShape.SizeHorCursor
+        if edge in ('top', 'bottom'):
+            return Qt.CursorShape.SizeVerCursor
+        if edge in ('bottom_right', 'top_left'):
+            return Qt.CursorShape.SizeFDiagCursor
+        if edge in ('bottom_left', 'top_right'):
+            return Qt.CursorShape.SizeBDiagCursor
+        return Qt.CursorShape.ArrowCursor
+
+    def _hit_header_btn(self, pos: QPointF) -> str:
+        for name, rect in (('close', self._close_btn_rect),
+                           ('collapse', self._collapse_btn_rect),
+                           ('zoom', self._zoom_btn_rect)):
+            if rect is not None and rect.contains(pos):
+                return name
+        return ''
+
+    def _nearest_stock(self, pos: QPointF) -> Optional[int]:
+        best_stock, best_dist = None, 18.0
+        px, py = pos.x(), pos.y()
+        for stock_idx, sx, sy, valid, _vals in self._stock_hit_items:
+            ok = valid & np.isfinite(sx) & np.isfinite(sy)
+            if not ok.any():
+                continue
+            d2 = (sx[ok] - px) ** 2 + (sy[ok] - py) ** 2
+            dist = float(np.sqrt(d2.min()))
+            if dist <= best_dist:
+                best_dist = dist
+                best_stock = stock_idx
+        return best_stock
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        pos = event.position()
+        btn = self._hit_header_btn(pos)
+        if btn == 'zoom':
+            self.toggle_zoom_double()
+            event.accept()
+            return
+        if btn == 'collapse':
+            self.set_collapsed(not self._collapsed, emit_sig=True)
+            event.accept()
+            return
+        if btn == 'close':
+            self.clear_requested.emit()
+            event.accept()
+            return
+        edge = self._edge_hit(pos)
+        if edge:
+            self._drag_mode = f'resize:{edge}'
+            self._drag_start_global = event.globalPosition()
+            self._drag_start_geom = QRect(self.geometry())
+            event.accept()
+            return
+        if pos.y() <= self.HEADER_H:
+            self._drag_mode = 'move'
+            self._drag_start_global = event.globalPosition()
+            self._drag_start_geom = QRect(self.geometry())
+            event.accept()
+            return
+        if self._chart_rect is not None and self._chart_rect.contains(pos):
+            hit_stk = self._nearest_stock(pos)
+            if hit_stk is not None:
+                self.stock_picked.emit(hit_stk)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        if self._drag_mode and self._drag_start_global is not None and self._drag_start_geom is not None:
+            delta = event.globalPosition() - self._drag_start_global
+            dx, dy = int(round(delta.x())), int(round(delta.y()))
+            par = self.parentWidget()
+            pw = par.width() if par is not None else 1920
+            ph = par.height() if par is not None else 1080
+            g = QRect(self._drag_start_geom)
+            if self._drag_mode == 'move':
+                nx = max(6, min(g.x() + dx, max(6, pw - g.width() - 6)))
+                ny = max(6, min(g.y() + dy, max(6, ph - g.height() - 6)))
+                self.move(nx, ny)
+                self._placed = True
+            else:
+                edge = self._drag_mode.split(':', 1)[1]
+                l, t, r, b = g.left(), g.top(), g.right(), g.bottom()
+                if 'left' in edge:
+                    l = min(r - self.MIN_W + 1, max(6, g.left() + dx))
+                if 'right' in edge:
+                    r = max(l + self.MIN_W - 1, min(pw - 7, g.right() + dx))
+                if 'top' in edge and not self._collapsed:
+                    t = min(b - self.MIN_H + 1, max(6, g.top() + dy))
+                if 'bottom' in edge and not self._collapsed:
+                    b = max(t + self.MIN_H - 1, min(ph - 7, g.bottom() + dy))
+                self.setGeometry(l, t, r - l + 1, b - t + 1)
+                if not self._collapsed:
+                    self._expanded_h = self.height()
+                self._zoomed = False
+                self._normal_rect = None
+                self._placed = True
+            self.update()
+            event.accept()
+            return
+
+        edge = self._edge_hit(pos)
+        if edge:
+            self.setCursor(self._cursor_for_edge(edge))
+            self._hover_tick_x = None
+            QToolTip.hideText()
+        elif pos.y() <= self.HEADER_H:
+            self.setCursor(Qt.CursorShape.OpenHandCursor if not self._hit_header_btn(pos) else Qt.CursorShape.PointingHandCursor)
+            self._hover_tick_x = None
+            QToolTip.hideText()
+        elif self._chart_rect is not None and self._chart_rect.contains(pos) and self._stock_hit_items:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            self._hover_tick_x = float(pos.x())
+            self._show_hover_tooltip(event.globalPosition().toPoint(), pos)
+            self.update()
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            if self._hover_tick_x is not None:
+                self._hover_tick_x = None
+                self.update()
+            QToolTip.hideText()
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_mode:
+            self._drag_mode = ''
+            self._drag_start_global = None
+            self._drag_start_geom = None
+            self.clamp_to_parent()
+            self._emit_geometry_changed()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
+        pos = event.position()
+        if pos.y() <= self.HEADER_H and not self._hit_header_btn(pos):
+            self.toggle_zoom_double()
+            event.accept()
+            return
+        if self._chart_rect is not None and self._chart_rect.contains(pos):
+            hit_stk = self._nearest_stock(pos)
+            plot = self._plot
+            if hit_stk is None and plot.data is not None:
+                codes = plot.data.get('codes') or ()
+                plot_pos = QPointF(pos.x() + self.x(), pos.y() + self.y())
+                for stock_idx in plot.selected_stocks:
+                    if 0 <= stock_idx < len(codes):
+                        rect = plot._fixed_callout_rects.get(('stock', str(codes[stock_idx])))
+                        if rect is not None and rect.contains(plot_pos):
+                            hit_stk = stock_idx
+                            break
+            if hit_stk is not None:
+                self.stock_double_picked.emit(hit_stk)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hover_tick_x is not None:
+            self._hover_tick_x = None
+            self.update()
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+    def _show_hover_tooltip(self, global_pt: QPoint, pos: QPointF):
+        plot = self._plot
+        if plot.data is None or self._chart_rect is None or not self._stock_hit_items:
+            return
+        d = plot.data
+        codes = d.get('codes') or ()
+        names = d.get('names') or ()
+        lines = []
+        best_label = ''
+        for stock_idx, sx, sy, valid, vals in self._stock_hit_items:
+            ok = np.flatnonzero(valid & np.isfinite(sx))
+            if not len(ok):
+                continue
+            nearest = int(ok[int(np.argmin(np.abs(sx[ok] - pos.x())))])
+            val = float(vals[nearest]) if np.isfinite(vals[nearest]) else float('nan')
+            if not best_label:
+                ticks = (plot._replay_ticks(vals[:, None], plot._plot_slot, 28)
+                         if plot._day_start else np.arange(plot.slot + 1))
+                if nearest < len(ticks):
+                    tk = int(ticks[nearest])
+                    best_label = plot._stock_replay_time(tk) if tk < plot._day_start else minute_label(tk - plot._day_start)
+            name = str(names[stock_idx]) if 0 <= stock_idx < len(names) and names[stock_idx] else str(codes[stock_idx])
+            v_str = f'{val:+.2f}%' if np.isfinite(val) else '—'
+            lines.append(f'{name}: {v_str}')
+        if lines:
+            head = f'时刻 {best_label}\n' if best_label else ''
+            QToolTip.showText(global_pt, head + '\n'.join(lines), self)
+
+    def paintEvent(self, event):
+        plot = self._plot
+        d = plot.data
+        if d is None or not plot.selected_stocks:
+            return
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            w, h = max(1, self.width()), max(1, self.height())
+            rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+            p.setPen(QPen(QColor('#2d5873'), 1.2))
+            p.setBrush(QColor(8, 19, 29, 236))
+            p.drawRoundedRect(rect, 6, 6)
+
+            hdr = QRectF(1.0, 1.0, w - 2.0, self.HEADER_H - 1.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(16, 40, 58, 240))
+            p.drawRoundedRect(hdr, 5, 5)
+            p.setPen(QPen(QColor('#1e445c'), 1.0))
+            p.drawLine(QPointF(1.0, self.HEADER_H), QPointF(w - 1.0, self.HEADER_H))
+
+            # 标题栏按钮（放大/还原、折叠、清除）
+            btn_w, btn_h, gap = 22.0, 18.0, 4.0
+            bx = w - 6.0 - btn_w
+            by = (self.HEADER_H - btn_h) / 2.0
+            self._close_btn_rect = QRectF(bx, by, btn_w, btn_h)
+            bx -= (btn_w + gap)
+            self._collapse_btn_rect = QRectF(bx, by, btn_w, btn_h)
+            bx -= (btn_w + gap)
+            self._zoom_btn_rect = QRectF(bx, by, btn_w, btn_h)
+
+            for r_btn, txt, tip_col in (
+                (self._zoom_btn_rect, '⤡' if self._zoomed else '⤢', '#8fd3f4'),
+                (self._collapse_btn_rect, '▾' if self._collapsed else '▴', '#8fd3f4'),
+                (self._close_btn_rect, '✕', '#fca5a5'),
+            ):
+                p.setPen(QPen(QColor('#2d5873'), 0.9))
+                p.setBrush(QColor('#112a3d'))
+                p.drawRoundedRect(r_btn, 3, 3)
+                p.setPen(QColor(tip_col))
+                p.drawText(r_btn, Qt.AlignmentFlag.AlignCenter, txt)
+
+            n_stk = len(plot.selected_stocks)
+            title = f'⚡ 个股走势 ({n_stk}只) · 拖动标题/边框 · 双击变大'
+            title_rect = QRectF(8.0, 1.0, max(20.0, self._zoom_btn_rect.left() - 12.0), self.HEADER_H - 1.0)
+            p.setPen(QColor('#d5ecfa'))
+            fm = p.fontMetrics()
+            p.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                       fm.elidedText(title, Qt.TextElideMode.ElideRight, int(title_rect.width())))
+
+            if self._collapsed or h <= self.HEADER_H + 36:
+                self._chart_rect = None
+                self._stock_hit_items = []
+                return
+
+            # 1. 顶部独立摘要信息区（不压住下方曲线）
+            summary_top = self.HEADER_H + 4.0
+            summary_rect = QRectF(8.0, summary_top, max(40.0, w - 16.0), min(56.0, max(24.0, h * 0.28)))
+            plot._paint_stock_day_summary(p, summary_rect)
+
+            entries = plot._stock_day_summary()
+            codes = d.get('codes') or ()
+            names = d.get('names') or ()
+            indices = [i for i in plot.selected_stocks if 0 <= i < len(codes)]
+            # 计算实际摘要文本占用高度，确保曲线区紧贴其下不重叠
+            summary_h = 26.0
+            if entries and indices:
+                line_count = 1 + (1 if len(indices) == 1 else 0) + (1 if len(indices) > 2 else 0)
+                summary_h = min(56.0, max(24.0, line_count * (fm.height() + 4) + 6.0))
+
+            chart_top = summary_top + summary_h + 4.0
+            chart_bottom = h - 22.0
+            if chart_bottom - chart_top < 36.0:
+                self._chart_rect = None
+                return
+            chart = QRectF(42.0, chart_top, max(40.0, w - 54.0), chart_bottom - chart_top)
+            self._chart_rect = chart
+            p.setPen(QPen(QColor('#214056'), 1.0))
+            p.setBrush(QColor('#07121c'))
+            p.drawRoundedRect(chart, 4, 4)
+
+            stock_curves = {}
+            stock_columns = {}
+            for stock in plot.selected_stocks:
+                columns = plot._stock_columns(stock)
+                values = plot._stock_daily_pct(columns)
+                if values is not None and np.isfinite(values).any():
+                    stock_curves[stock] = values
+                    stock_columns[stock] = columns
+
+            finite = (np.concatenate([vals[np.isfinite(vals)] for vals in stock_curves.values()])
+                      if stock_curves else np.array([]))
+            low = min(0.0, float(finite.min())) if len(finite) else -1.0
+            high = max(0.0, float(finite.max())) if len(finite) else 1.0
+            span = max(1.0, high - low)
+            low -= span * 0.06
+            high += span * 0.06
+            span = high - low
+
+            def point(tick, value):
+                return QPointF(
+                    chart.left() + chart.width() * tick / max(1, plot._time_span),
+                    chart.bottom() - 4.0 - (chart.height() - 8.0) * (float(value) - low) / span,
+                )
+
+            # 网格与左轴百分比刻度
+            f_axis = p.font()
+            f_axis.setPointSize(max(7, f_axis.pointSize() - 1) if f_axis.pointSize() > 0 else 8)
+            p.setFont(f_axis)
+            fm_axis = p.fontMetrics()
+            for gv in np.linspace(low, high, 5):
+                gy = chart.bottom() - 4.0 - (chart.height() - 8.0) * (float(gv) - low) / span
+                p.setPen(QPen(QColor('#1c3649'), 0.8))
+                p.drawLine(QPointF(chart.left(), gy), QPointF(chart.right(), gy))
+                p.setPen(QColor('#7ea3b8'))
+                p.drawText(QRectF(2.0, gy - 9.0, chart.left() - 6.0, 18.0),
+                           Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f'{gv:+.1f}%')
+            if low < 0.0 < high:
+                zy = chart.bottom() - 4.0 - (chart.height() - 8.0) * (0.0 - low) / span
+                p.setPen(QPen(QColor(56, 189, 248, 125), 1.0, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(chart.left(), zy), QPointF(chart.right(), zy))
+
+            # 底部时间刻度
+            labels = (plot._time_labels() if plot._time_span > len(MINUTES) - 1
+                      else ((0, '09:30'), (60, '10:30'), (120, '11:30'), (181, '14:00'), (241, '15:00')))
+            for slot_i, lbl in labels:
+                tx = chart.left() + chart.width() * slot_i / max(1, plot._time_span)
+                p.setPen(QColor('#7ea3b8'))
+                p.drawText(QRectF(tx - 22.0, chart.bottom() + 2.0, 44.0, 16.0),
+                           Qt.AlignmentFlag.AlignCenter, lbl)
+
+            # 曲线绘制
+            self._stock_hit_items = []
+            endpoints = {}
+            p.save()
+            p.setClipRect(chart.adjusted(1, 1, -1, -1))
+            for stock, full_values in stock_curves.items():
+                stock_ticks = (plot._replay_ticks(full_values[:, None], plot._plot_slot, 36)
+                               if plot._day_start else np.arange(plot.slot + 1))
+                values = full_values[stock_ticks]
+                valid = np.isfinite(values)
+                edges = plot._connect_edges(stock_ticks, values, valid)
+                sx = chart.left() + chart.width() * stock_ticks / max(1, plot._time_span)
+                sy = chart.bottom() - 4.0 - (chart.height() - 8.0) * (values - low) / span
+                self._stock_hit_items.append((stock, sx, sy, valid, values))
+                path, started = QPainterPath(), False
+                for i, tick in enumerate(stock_ticks):
+                    if not valid[i] or (i > 0 and not edges[i - 1]):
+                        started = False
+                    if valid[i]:
+                        pt = point(tick, values[i])
+                        if started:
+                            path.lineTo(pt)
+                        else:
+                            path.moveTo(pt)
+                            started = True
+                        endpoints[stock] = (pt, int(tick), float(values[i]))
+                color_hex, pinned = plot._stock_overlay_style(stock)
+                color = QColor(color_hex)
+                is_focus = stock == plot.focus_stock
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(color, 2.5 if (pinned or is_focus) else 1.8))
+                p.drawPath(path)
+                if plot._day_start:
+                    p.setPen(QPen(color, 1.1, Qt.PenStyle.DashLine))
+                    for a, za, b, zb in opening_bridges(stock_ticks, values, plot._plot_slot):
+                        p.drawLine(point(a, za), point(b, zb))
+                if stock in endpoints:
+                    pt_end, _tk_end, _v_end = endpoints[stock]
+                    p.setPen(QPen(QColor('#ffffff'), 1.0))
+                    p.setBrush(color)
+                    p.drawEllipse(pt_end, 3.5, 3.5)
+
+            if self._hover_tick_x is not None and chart.left() <= self._hover_tick_x <= chart.right():
+                p.setPen(QPen(QColor(148, 197, 224, 150), 1.0, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(self._hover_tick_x, chart.top()), QPointF(self._hover_tick_x, chart.bottom()))
+            p.restore()
+
+            # 尾端股名徽标：通过 plot._paint_fixed_callouts 统一渲染并映射坐标到 plot，保持联动与测试兼容
+            items = []
+            for stock in plot.selected_stocks:
+                if not 0 <= stock < len(codes):
+                    continue
+                pt_end, _tk_end, v_end = endpoints.get(
+                    stock, (QPointF(chart.center().x(), chart.center().y()), plot._plot_slot, float('nan'))
+                )
+                color_hex, pinned = plot._stock_overlay_style(stock)
+                name = str(names[stock]) if 0 <= stock < len(names) and names[stock] else str(codes[stock])
+                mark = '📌' if pinned else '⚡'
+                items.append(dict(
+                    key=('stock', str(codes[stock])),
+                    x=float(min(chart.right() - 120.0, max(chart.left() + 8.0, pt_end.x()))),
+                    y=float(pt_end.y()),
+                    title=f'{mark}{name}',
+                    value=f'{v_end:+.1f}%' if np.isfinite(v_end) else '—',
+                    color=color_hex,
+                    leader=(Qt.PenStyle.SolidLine if pinned else Qt.PenStyle.DotLine) if stock in endpoints else None,
+                    direction=plot._callout_direction(d.get('prices'), stock),
+                ))
+            if items:
+                prev_rects = plot._callout_rects
+                plot._callout_rects = []
+                try:
+                    plot._paint_fixed_callouts(p, items)
+                finally:
+                    plot._callout_rects = prev_rects
+                for it in items:
+                    r_fix = plot._fixed_callout_rects.get(it['key'])
+                    if r_fix is not None:
+                        plot._fixed_callout_rects[it['key']] = r_fix.translated(self.x(), self.y())
+
+            # 右下角拖拽调整大小抓手
+            p.setPen(QPen(QColor('#4a7e9e'), 1.3))
+            for off in (4.0, 8.0, 12.0):
+                p.drawLine(QPointF(w - off, h - 2.0), QPointF(w - 2.0, h - off))
+        finally:
+            p.end()
+
+
 class TidePlot(QWidget):
     DEFAULT_CAMERA = (-0.68, 0.44, 1.15, 0.02)
     VIEW_PRESET_SLOTS = (1, 2, 3)
@@ -1291,6 +1909,32 @@ class TidePlot(QWidget):
         self._lod_timer.setInterval(80)
         self._lod_timer.timeout.connect(self._finish_lod_interaction)
 
+        self.flat_stock_overlay = FlatStockOverlayWidget(self)
+        self.flat_stock_overlay.hide()
+        self.flat_stock_overlay.stock_picked.connect(self.stock_picked)
+        self.flat_stock_overlay.stock_double_picked.connect(self.stock_double_picked)
+        self.flat_stock_overlay.clear_requested.connect(self._on_flat_overlay_clear)
+
+    def _on_flat_overlay_clear(self):
+        self.set_selected_stock(-1)
+        self.clear_stock_overlay_requested.emit()
+
+    def _sync_flat_stock_overlay(self):
+        show = (
+            self.render_style == 'flat'
+            and self.data is not None
+            and bool(self.selected_stocks)
+        )
+        if show:
+            self.flat_stock_overlay.adapt_to_parent()
+            if not self.flat_stock_overlay.isVisible():
+                self.flat_stock_overlay.show()
+            self.flat_stock_overlay.raise_()
+            self.flat_stock_overlay.repaint()
+        else:
+            if self.flat_stock_overlay.isVisible():
+                self.flat_stock_overlay.hide()
+
     def show_frame(
         self,
         data,
@@ -1350,6 +1994,7 @@ class TidePlot(QWidget):
             self._slice_cache = None
         if key_changed or style_changed:
             self._mesh_cache = None
+        self._sync_flat_stock_overlay()
         self.update()
 
     def begin_lod_interaction(self):
@@ -1452,6 +2097,7 @@ class TidePlot(QWidget):
             self._pinned_stock_codes = pins
             self._hover_target = None
             self._hover_paths = []
+            self._sync_flat_stock_overlay()
             self.update()
 
     def _assign_stock_colors(self):
@@ -1498,6 +2144,7 @@ class TidePlot(QWidget):
             self.highlighted_sector_ids = values
             self._hover_target = None
             self._hover_paths = []
+            self._sync_flat_stock_overlay()
             self.update()
 
     def set_camera(self, angle: float, tilt: float, zoom: float, vertical_pan: Optional[float] = None):
@@ -1525,6 +2172,7 @@ class TidePlot(QWidget):
                 ch.adapt_to_parent()
             elif hasattr(ch, 'clamp_to_parent'):
                 ch.clamp_to_parent()
+        self._sync_flat_stock_overlay()
 
     def _get_slice(self):
         d = self.data
@@ -2376,19 +3024,11 @@ class TidePlot(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         self._flat_tiles, self._sector_callouts = [], []
         self._callout_rects = [QRectF(child.geometry()) for child in self.children()
-                               if isinstance(child, QWidget) and child.isVisible()]
+                               if isinstance(child, QWidget) and child.isVisible()
+                               and child is not self.flat_stock_overlay]
         occupied = max((rect.bottom() for rect in self._callout_rects), default=10.0)
         base_top = min(max(40.0, occupied + 35.0), max(40.0, self.height() - 180.0))
-        stock_curves = {}
-        stock_columns = {}
-        for stock in self.selected_stocks:
-            columns = self._stock_columns(stock)
-            values = self._stock_daily_pct(columns)
-            if values is not None and np.isfinite(values).any():
-                stock_curves[stock] = values
-                stock_columns[stock] = columns
-        stock_h = min(70.0, max(0.0, self.height() - base_top - 180.0)) if self._stock_day_summary() else 0.0
-        top = base_top + stock_h
+        top = base_top
         mat, _ = _metric_matrix(d, self.metric_mode, t)
         metric_names = {'vwap_bias': 'VWAP水尺偏离 (%)', 'tide_level': '当日潮汐 (%)', 'day_pct': '成分均涨 (%)',
                         'lift': '低洼弹升 (%)', 'heat_smooth': '5分钟动能 (pp)',
@@ -2411,61 +3051,6 @@ class TidePlot(QWidget):
         p.drawText(QRectF(12, max(8.0, base_top - 28), self.width() - 24, 22),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    p.fontMetrics().elidedText(header, Qt.TextElideMode.ElideRight, max(1, self.width() - 24)))
-
-        endpoints = {}
-        if stock_h >= 24.0:
-            finite = (np.concatenate([values[np.isfinite(values)] for values in stock_curves.values()])
-                      if stock_curves else np.array([]))
-            low = min(0.0, float(finite.min())) if len(finite) else -1.0
-            high = max(0.0, float(finite.max())) if len(finite) else 1.0
-            span = max(1.0, high - low)
-            chart = QRectF(12, base_top, max(1, self.width() - 24), stock_h - 4)
-            p.setPen(QPen(QColor('#28475d'), 1))
-            p.setBrush(QColor('#0b1925'))
-            p.drawRoundedRect(chart, 4, 4)
-            def point(tick, value):
-                return QPointF(chart.left() + chart.width() * tick / self._time_span,
-                               chart.bottom() - 4 - (chart.height() - 8) * (float(value) - low) / span)
-
-            for stock, values in stock_curves.items():
-                stock_ticks = (self._replay_ticks(values[:, None], self._plot_slot, 28)
-                               if self._day_start else np.arange(t + 1))
-                values = values[stock_ticks]
-                valid = np.isfinite(values)
-                edges = self._connect_edges(stock_ticks, values, valid)
-                screen_x = chart.left() + chart.width() * stock_ticks / self._time_span
-                screen_y = chart.bottom() - 4 - (chart.height() - 8) * (values - low) / span
-                path, started = QPainterPath(), False
-                for i, tick in enumerate(stock_ticks):
-                    if not valid[i] or (i > 0 and not edges[i - 1]):
-                        started = False
-                    if valid[i]:
-                        current = point(tick, values[i])
-                        if started:
-                            path.lineTo(current)
-                        else:
-                            path.moveTo(current)
-                            started = True
-                        endpoints[stock] = (current, tick)
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                color, pinned = self._stock_overlay_style(stock)
-                color = QColor(color)
-                codes = d.get('codes') or ()
-                names = d.get('names') or ()
-                stock_name = str(names[stock]) if stock < len(names) and names[stock] else str(codes[stock])
-                self._cache_hover_path('stock', stock, stock_name, color.name(), screen_x, screen_y,
-                                       stock_ticks, valid, edges, values, stock_columns.get(stock))
-                p.setPen(QPen(color, 2.4 if pinned else 1.8))
-                p.drawPath(path)
-                if self._day_start:
-                    p.setPen(QPen(color, 1.1, Qt.PenStyle.DashLine))
-                    for a, za, b, zb in opening_bridges(stock_ticks, values, self._plot_slot):
-                        p.drawLine(point(a, za), point(b, zb))
-                if stock in endpoints:
-                    p.setPen(QPen(QColor('#ffffff'), 1.0))
-                    p.setBrush(color)
-                    p.drawEllipse(endpoints[stock][0], 3.5, 3.5)
-            self._paint_stock_day_summary(p, chart.adjusted(5, 2, -5, -2))
 
         font = p.font()
         if font.pointSizeF() > 0:
@@ -2607,27 +3192,6 @@ class TidePlot(QWidget):
         p.drawText(QRectF(label_x, bottom + 4, label_w, 20),
                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                    f'{self.flat_page + 1 if ids else 0}–{last_row} / {len(ids)}')
-        items = []
-        codes, names_arr = d.get('codes') or (), d.get('names') or ()
-        for stock in self.selected_stocks:
-            if not 0 <= stock < len(codes):
-                continue
-            price = _metric_value(d, 'prices', t, stock)
-            pct = _metric_value(d, 'day_pct_stock', t, stock)
-            vb = _metric_value(d, 'vwap_bias_stock', t, stock)
-            price_text = f'{price:.2f}' if np.isfinite(price) else '—'
-            pct_text = f'{pct:+.1f}%' if np.isfinite(pct) else '—'
-            vb_text = f' 距均{vb:+.1f}%' if np.isfinite(vb) else ' 距均—'
-            point, tick = endpoints.get(stock, (QPointF(self.width() * 0.5, base_top), self._plot_slot))
-            history = f' · 参考 {self._stock_replay_time(tick)}' if tick < self._day_start else ''
-            color, pinned = self._stock_overlay_style(stock)
-            mark = '📌' if pinned else '⚡'
-            leader = (Qt.PenStyle.SolidLine if pinned else Qt.PenStyle.DotLine) if stock in endpoints else None
-            items.append(dict(key=('stock', str(codes[stock])), x=point.x(), y=point.y(),
-                              title=f'{mark}{names_arr[stock]}', value=f'{price_text} {pct_text}{vb_text}{history}',
-                              color=color, leader=leader,
-                              direction=self._callout_direction(d.get('prices'), stock)))
-        self._paint_fixed_callouts(p, items)
         self._paint_hover_card(p, self._hover_target)
 
     def paintEvent(self, event):
@@ -3368,6 +3932,7 @@ class TidePlot(QWidget):
             self._mesh_cache = None
             self._hover_target = None
             self._hover_paths = []
+            self._sync_flat_stock_overlay()
             self.update()
             self.camera_changed.emit(self.angle, self.tilt, self.zoom)
             event.accept()
@@ -3519,6 +4084,7 @@ class TidePlot(QWidget):
         act_reset_labels = menu.addAction('复位标签位置与大小')
         act_reset = menu.addAction('复位 3D 视角与缩放 (Reset)')
         act_catch = menu.addAction('重置捕手悬浮窗位置')
+        act_flat_stk = menu.addAction('重置个股悬浮窗位置与大小')
         preset_menu = menu.addMenu('常用视图位置 (持久化)')
         load_actions = {}
         save_actions = {}
@@ -3560,6 +4126,8 @@ class TidePlot(QWidget):
             self.reset_camera()
         elif chosen == act_catch:
             self.reset_catch_pos_requested.emit()
+        elif chosen == act_flat_stk:
+            self.flat_stock_overlay.reset_layout()
         elif chosen in load_actions:
             self.load_view_preset(load_actions[chosen])
         elif chosen in save_actions:
@@ -4182,6 +4750,7 @@ class MarketTideDialog(QDialog):
         self.plot.clear_stock_overlay_requested.connect(self._on_clear_stock_overlay)
         self.plot.stock_overlay_removed.connect(self._on_stock_overlay_removed)
         self.plot.reset_catch_pos_requested.connect(self._on_reset_catch_pos)
+        self.plot.flat_stock_overlay.geometry_changed.connect(lambda *_a: self._schedule_save_layout())
         self.plot.double_size_requested.connect(self.double_size_btn.toggle)
         self.catch_strip.sector_clicked.connect(self._select_sector_by_id)
         self.catch_strip.stock_detail_requested.connect(self._emit_detail_stock)
@@ -5074,10 +5643,14 @@ class MarketTideDialog(QDialog):
                     self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
                 )
                 is_max = bool(self.isMaximized())
+            fs_x, fs_y, fs_w, fs_h, fs_col = self.plot.flat_stock_overlay.export_layout()
             payload = {
                 'splitter_hex': self.split.saveState().toHex().data().decode('utf-8'),
                 'catch_pos': [int(self.catch_strip.x()), int(self.catch_strip.y())],
                 'catch_collapsed': bool(self.catch_strip._collapsed),
+                'flat_stock_pos': [int(fs_x), int(fs_y)],
+                'flat_stock_size': [int(fs_w), int(fs_h)],
+                'flat_stock_collapsed': bool(fs_col),
                 'plot_angle': round(float(self.plot.angle), 4),
                 'plot_tilt': round(float(self.plot.tilt), 4),
                 'plot_zoom': round(float(self.plot.zoom), 4),
@@ -5159,6 +5732,12 @@ class MarketTideDialog(QDialog):
                 if isinstance(c_pos, (list, tuple)) and len(c_pos) == 2:
                     self.catch_strip.move(int(c_pos[0]), int(c_pos[1]))
                 self.catch_strip.clamp_to_parent()
+                if any(k in cfg for k in ('flat_stock_pos', 'flat_stock_size', 'flat_stock_collapsed')):
+                    self.plot.flat_stock_overlay.restore_layout(
+                        pos=cfg.get('flat_stock_pos'),
+                        size=cfg.get('flat_stock_size'),
+                        collapsed=bool(cfg.get('flat_stock_collapsed', False)),
+                    )
             saved_presets = _load_cfg_node('market_tide_view_presets_v1', {}, config_path=self._config_storage_path)
             if isinstance(saved_presets, dict):
                 self.plot.set_view_presets(saved_presets)
