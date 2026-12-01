@@ -15,8 +15,8 @@ from ats.resonance_funnel import _extract_regime_stage
 
 log = logging.getLogger(__name__)
 DEPTH_FIELDS = (
-    ('ask1', 's1_p', 'a1_p', 'a1'), ('ask1_vol', 'ask_vol1', 'ask1_volume', 's1_v', 'a1_v'),
-    ('bid1', 'b1_p', 'b1'), ('bid1_vol', 'bid_vol1', 'bid1_volume', 'b1_v'),
+    ('ask1', 's1_p', 'a1_p', 'a1', 'sell'), ('ask1_vol', 'ask_vol1', 'ask1_volume', 's1_v', 'a1_v'),
+    ('bid1', 'b1_p', 'b1', 'buy'), ('bid1_vol', 'bid_vol1', 'bid1_volume', 'b1_v'),
 )
 CAPTURE_COLUMNS = (
     'ticktime', 'trade_date', 'dt', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',

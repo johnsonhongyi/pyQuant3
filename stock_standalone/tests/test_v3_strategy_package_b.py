@@ -670,3 +670,108 @@ def test_tide_voice_played_at_isolates_later_unplayed_confirmation():
     }
     assert tide_voice_played_at(frame, 1, '688037') == t_am_voice
     assert tide_voice_played_at(frame, 2, '688037') is None
+
+
+def test_extract_book_accepts_sina_sell_buy_aliases():
+    from ats.fusion.tide_l1_capture import extract_book
+
+    day = '2026-12-01'
+    start = time.mktime(time.strptime(f'{day} 00:00:00', '%Y-%m-%d %H:%M:%S'))
+    now = start + 36185.0
+    frame = pd.DataFrame(
+        {
+            'ticktime': ['10:03:00'],
+            'dt': [day],
+            'sell': [12.34],
+            'a1_v': [45],
+            'buy': [12.33],
+            'b1_v': [20],
+        },
+        index=['688037'],
+    )
+    book = extract_book(frame, now, day, start)
+    assert book == {
+        '688037': {
+            'ts': start + 36180.0,
+            'ask1': 12.34,
+            'ask1_vol': 45.0,
+            'bid1': 12.33,
+            'bid1_vol': 20.0,
+        }
+    }
+
+
+def test_tide_workflow_accepts_fresh_l1_book_across_minute_bar_end():
+    day = '2026-12-01'
+    start = time.mktime(time.strptime(f'{day} 00:00:00', '%Y-%m-%d %H:%M:%S'))
+    slot = 35
+    seen_sec = int(MINUTES[slot]) * 60 + 59
+    now = start + seen_sec + 10.0
+
+    codes = ['688037', '300502', '002281', '688702']
+    n_slots = slot + 2
+    n_stk = len(codes)
+    prices = np.full((n_slots, n_stk), np.nan, dtype=np.float32)
+    prices[slot] = [10.0, 10.0, 10.0, 10.0]
+    day_pct = np.full((n_slots, n_stk), np.nan, dtype=np.float32)
+    day_pct[slot] = [3.0, 2.0, 2.0, 2.0]
+    vwap = np.full((n_slots, n_stk), 9.9, dtype=np.float32)
+    raw_amt = np.full((n_slots, n_stk), 1e6, dtype=np.float32)
+    vol_ratio = np.full((n_slots, n_stk), 1.5, dtype=np.float32)
+    stamps = np.full((n_slots, n_stk), seen_sec, dtype=np.int32)
+    seen = np.full((n_slots, n_stk), seen_sec, dtype=np.int32)
+
+    stock_wave = np.full((n_slots, n_stk), slot, dtype=np.int16)
+    stock_wave[slot, 0] = slot - 1
+    stock_score = np.full((n_slots, n_stk), 35.0, dtype=np.float32)
+    stock_phase = np.full((n_slots, n_stk), 2, dtype=np.uint8)
+    stock_trigger = np.full((n_slots, n_stk), 9.98, dtype=np.float32)
+    stock_support = np.full((n_slots, n_stk), 9.75, dtype=np.float32)
+    sector_phase = np.full((n_slots, 1), 2, dtype=np.uint8)
+    open_low_stock = np.zeros((n_slots, n_stk), dtype=np.uint8)
+    stock_anomaly = np.zeros((n_slots, n_stk), dtype=np.float32)
+    stock_anomaly_flags = np.zeros((n_slots, n_stk), dtype=np.uint8)
+
+    structure = SimpleNamespace(
+        stock_wave=stock_wave,
+        stock_score=stock_score,
+        stock_phase=stock_phase,
+        stock_trigger=stock_trigger,
+        stock_support=stock_support,
+        sector_phase=sector_phase,
+        _seen=seen,
+    )
+    model = SimpleNamespace(
+        day=day,
+        start=start,
+        codes=codes,
+        names=codes,
+        groups=[np.arange(n_stk)],
+        prices=prices,
+        day_pct_stock=day_pct,
+        vwap_today=vwap,
+        raw_amt=raw_amt,
+        day_open=np.full(n_stk, 9.8, dtype=np.float32),
+        stock_vol_ratio=vol_ratio,
+        prev_low=np.full(n_stk, np.nan, dtype=np.float32),
+        stamps=stamps,
+        open_low_stock=open_low_stock,
+        stock_anomaly=stock_anomaly,
+        stock_anomaly_flags=stock_anomaly_flags,
+        structure=structure,
+    )
+    wf = TideV3Workflow()
+    # 模拟盘口时间戳比 :59 bar 尾戳早 15 秒，但距 now 仅 25 秒内
+    book = {
+        '688037': {
+            'ts': float(start + seen_sec - 15),
+            'ask1': 10.0,
+            'ask1_vol': 50.0,
+            'bid1': 9.99,
+            'bid1_vol': 30.0,
+        }
+    }
+    events = wf.step(model, {}, slot, now=now, book=book)
+    confirmed = [e for e in events if e.code == '688037' and e.state == 'SHADOW_ENTRY']
+    assert len(confirmed) == 1
+    assert confirmed[0].ask1 == 10.0

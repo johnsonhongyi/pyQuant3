@@ -231,9 +231,11 @@ class TideV3Workflow:
                                       open=_positive(model.day_open[index]),
                                       vol_ratio=_positive(model.stock_vol_ratio[slot, index]))
             seen = int(structure._seen[slot, index])
-            if book and code in book:
+            if book and code in book and seen >= 0:
                 depth = book[code]
-                if 0 <= ts - depth['ts'] <= 25 and abs(depth['ts'] - model.start - seen) < 1:
+                if (0 <= ts - depth['ts'] <= 25
+                        and ts - model.start - seen <= 60
+                        and abs(depth['ts'] - model.start - seen) <= 60):
                     row.update({k: depth[k] for k in ('ask1', 'ask1_vol', 'bid1', 'bid1_vol')})
             if not continuous or not fresh[index]:
                 continue

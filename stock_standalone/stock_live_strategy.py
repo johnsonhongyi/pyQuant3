@@ -3813,7 +3813,7 @@ class StockLiveStrategy:
             'ticktime', 'trade_date', 'dt', 'trade', 'close', 'price', 'open', 'low', 'high', 'volume', 'vol',
             'vol_ratio', 'amount', 'amount_yuan', 'last_close', 'lastp1d', 'llastp', 'pre_close',
             'ask1', 'ask1_vol', 's1_p', 's1_v', 'a1_p', 'a1_v', 'bid1', 'bid1_vol', 'b1_p', 'b1_v',
-            'ask_vol1', 'ask1_volume', 'bid_vol1', 'bid1_volume', 'a1', 'b1',
+            'ask_vol1', 'ask1_volume', 'bid_vol1', 'bid1_volume', 'a1', 'b1', 'sell', 'buy',
         )
         columns = [col for col in columns if col in frame]
         day = time.strftime('%Y-%m-%d', local)
