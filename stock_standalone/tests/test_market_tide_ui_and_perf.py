@@ -2295,3 +2295,125 @@ def test_tide_toast_click_locates_tide_dialog_and_links_tdx(monkeypatch):
     assert dialog._selected_stock_code == target_code
     assert linked == [(target_code, target_name)]
     dialog.close()
+
+
+def test_market_tide_double_size_toggle_not_persisted(tmp_path):
+    """验证 2x 双倍窗口大小切换、再次点击还原，以及双倍尺寸绝不持久化。"""
+    app = _get_qapp()
+    cfg_path = str(tmp_path / "tide_double_size.json")
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+
+    dlg = MarketTideDialog(parent=None, source=src, config_storage_path=cfg_path)
+    dlg.resize(980, 650)
+    dlg.move(40, 40)
+    dlg.show()
+    app.processEvents()
+
+    orig_w, orig_h = dlg.width(), dlg.height()
+    dlg.double_size_btn.setChecked(True)
+    app.processEvents()
+    assert dlg._double_size_active is True
+    assert dlg._is_dock_suppressed() is True
+    assert dlg.width() > orig_w or dlg.height() > orig_h
+
+    # 在双倍状态下保存布局与关闭，持久化文件仍只记录原始尺寸
+    dlg._save_ui_layout()
+    from ats.ui.styles import load_config_node
+    saved = load_config_node("market_tide_ui_layout_v1", {}, config_path=cfg_path)
+    assert saved["win_size"] == [orig_w, orig_h]
+
+    # 再次点击返回原始大小
+    dlg.double_size_btn.setChecked(False)
+    app.processEvents()
+    assert dlg._double_size_active is False
+    assert (dlg.width(), dlg.height()) == (orig_w, orig_h)
+
+    # 再次开启双倍后直接关闭，重开窗口仍为原始大小而非双倍大小
+    dlg.double_size_btn.setChecked(True)
+    app.processEvents()
+    dlg.close()
+    app.processEvents()
+
+    saved_after_close = load_config_node("market_tide_ui_layout_v1", {}, config_path=cfg_path)
+    assert saved_after_close["win_size"] == [orig_w, orig_h]
+
+    dlg2 = MarketTideDialog(parent=None, source=src, config_storage_path=cfg_path)
+    dlg2.show()
+    app.processEvents()
+    assert dlg2.double_size_btn.isChecked() is False
+    assert (dlg2.width(), dlg2.height()) == (orig_w, orig_h)
+
+    # 验证仅在潮汐图 TidePlot 上按 X 快捷键切换放大与还原，对话框级/非潮汐图不触发
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtCore import QEvent
+    ev_x_ignored = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier, "x")
+    dlg2.keyPressEvent(ev_x_ignored)
+    app.processEvents()
+    assert dlg2.double_size_btn.isChecked() is False
+    assert dlg2._double_size_active is False
+
+    ev_x = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier, "x")
+    dlg2.plot.keyPressEvent(ev_x)
+    app.processEvents()
+    assert dlg2.double_size_btn.isChecked() is True
+    assert dlg2._double_size_active is True
+    assert dlg2.width() > orig_w or dlg2.height() > orig_h
+
+    ev_x2 = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier, "x")
+    dlg2.plot.keyPressEvent(ev_x2)
+    app.processEvents()
+    assert dlg2.double_size_btn.isChecked() is False
+    assert dlg2._double_size_active is False
+    assert (dlg2.width(), dlg2.height()) == (orig_w, orig_h)
+    dlg2.close()
+
+
+def test_market_tide_play_and_multiday_suppress_magnetic_dock(tmp_path):
+    """验证单日播放及多日潮汐回放期间停用磁吸，结束后恢复可磁吸。"""
+    app = _get_qapp()
+    cfg_path = str(tmp_path / "tide_dock_suppress.json")
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+
+    dlg = MarketTideDialog(parent=None, source=src, config_storage_path=cfg_path)
+    dlg.slider.setRange(0, 10)
+    dlg.show()
+    app.processEvents()
+
+    # 模拟已贴边停靠展开态
+    dlg.anchor_edge = "right"
+    dlg.is_hidden_state = False
+    dlg._sync_dock_suppression()
+    assert dlg._is_dock_suppressed() is False
+    assert dlg.hover_timer.isActive() is True
+
+    # 1. 开始播放 -> 停用磁吸，hover_timer 与 snap_timer 停止且 detect_and_snap/check_hover 不生效
+    dlg.play.setChecked(True)
+    app.processEvents()
+    assert dlg._is_dock_suppressed() is True
+    assert dlg._dock_suppressed is True
+    assert dlg.hover_timer.isActive() is False
+    assert dlg.snap_timer.isActive() is False
+    assert dlg._magnetic_dock.detect_and_snap() is None
+    dlg._magnetic_dock.check_hover()
+    assert dlg.is_hidden_state is False
+
+    # 2. 播放结束 -> 恢复可以磁吸，hover_timer 自动恢复启动
+    dlg.play.setChecked(False)
+    app.processEvents()
+    assert dlg._is_dock_suppressed() is False
+    assert dlg._dock_suppressed is False
+    assert dlg.hover_timer.isActive() is True
+
+    # 3. 多日潮汐回放联动期间 -> 停用磁吸；退出多日联动后恢复可磁吸
+    dlg._multiday_linked = True
+    dlg._sync_dock_suppression()
+    assert dlg._is_dock_suppressed() is True
+    assert dlg.hover_timer.isActive() is False
+
+    dlg._multiday_linked = False
+    dlg._sync_dock_suppression()
+    assert dlg._is_dock_suppressed() is False
+    assert dlg.hover_timer.isActive() is True
+    dlg.close()

@@ -1230,6 +1230,7 @@ class TidePlot(QWidget):
     clear_stock_overlay_requested = pyqtSignal()
     stock_overlay_removed = pyqtSignal(int)
     reset_catch_pos_requested = pyqtSignal()
+    double_size_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3242,6 +3243,17 @@ class TidePlot(QWidget):
             self._callout_drag = any(rect.contains(self.origin) for rect in self._fixed_callout_rects.values())
 
     def keyPressEvent(self, event):
+        if (
+            event.key() == Qt.Key.Key_X
+            and not (event.modifiers() & (
+                Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.AltModifier
+                | Qt.KeyboardModifier.MetaModifier
+            ))
+        ):
+            self.double_size_requested.emit()
+            event.accept()
+            return
         key = event.key() - Qt.Key.Key_0
         if key in self.VIEW_PRESET_SLOTS:
             mods = event.modifiers()
@@ -3932,6 +3944,8 @@ class MarketTideDialog(QDialog):
         self._stock_press_preview: Optional[Tuple[str, str]] = None
         self._stock_double_click_code: str = ''
         self._syncing_table_sel: bool = False
+        self._double_size_active: bool = False
+        self._double_size_orig_rect: Optional[QRect] = None
 
         # 顶部控制条（完整展示日期不截断）
         self.day = QComboBox()
@@ -3964,6 +3978,11 @@ class MarketTideDialog(QDialog):
         self.follow.setChecked(True)
         self.play = QPushButton('播放')
         self.play.setCheckable(True)
+        self.double_size_btn = QPushButton('2x')
+        self.double_size_btn.setCheckable(True)
+        self.double_size_btn.setMaximumWidth(38)
+        self.double_size_btn.setToolTip('切换双倍/自适应放大窗口（快捷键 X，不持久化，再次点击或按 X 恢复原大小）')
+        self.double_size_btn.toggled.connect(self._toggle_double_size)
 
         self.clock = QLabel('—')
         self.clock.setMinimumWidth(52)
@@ -4139,6 +4158,7 @@ class MarketTideDialog(QDialog):
         self.plot.clear_stock_overlay_requested.connect(self._on_clear_stock_overlay)
         self.plot.stock_overlay_removed.connect(self._on_stock_overlay_removed)
         self.plot.reset_catch_pos_requested.connect(self._on_reset_catch_pos)
+        self.plot.double_size_requested.connect(self.double_size_btn.toggle)
         self.catch_strip.sector_clicked.connect(self._select_sector_by_id)
         self.catch_strip.stock_detail_requested.connect(self._emit_detail_stock)
         self.catch_strip.lead_clicked.connect(self._on_catch_lead_clicked)
@@ -4171,7 +4191,7 @@ class MarketTideDialog(QDialog):
         self.stock_catch_btn.clicked.connect(self._open_stock_catch)
         for widget in (self.day, self.multi_day_btn, self.metric_box, self.style_box, self.kind_filter,
                        self.live_water_btn, self.live_water_days_box, self.stock_catch_btn,
-                       self.follow, self.play, self.slider, self.clock):
+                       self.follow, self.play, self.double_size_btn, self.slider, self.clock):
             bar.addWidget(widget)
         self.top_view.setColumnHidden(self.top.WATER_COLUMN, True)
 
@@ -4206,10 +4226,10 @@ class MarketTideDialog(QDialog):
         )
         self.snap_timer = QTimer(self)
         self.snap_timer.setSingleShot(True)
-        self.snap_timer.timeout.connect(self._magnetic_dock.detect_and_snap)
+        self.snap_timer.timeout.connect(self._on_snap_timer_timeout)
         self.hover_timer = QTimer(self)
         self.hover_timer.setInterval(100)
-        self.hover_timer.timeout.connect(self._magnetic_dock.check_hover)
+        self.hover_timer.timeout.connect(self._on_hover_timer_timeout)
         from ats.ui.styles import bind_top_shortcut
         bind_top_shortcut(self, self._toggle_stay_on_top)
 
@@ -5018,9 +5038,16 @@ class MarketTideDialog(QDialog):
         if _save_cfg_nodes is None:
             return
         try:
-            rect = self.normal_geometry if self.normal_geometry is not None else (
-                self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
-            )
+            double_active = bool(getattr(self, '_double_size_active', False))
+            orig_rect = getattr(self, '_double_size_orig_rect', None)
+            if double_active and orig_rect is not None and orig_rect.isValid():
+                rect = QRect(orig_rect)
+                is_max = False
+            else:
+                rect = self.normal_geometry if self.normal_geometry is not None else (
+                    self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
+                )
+                is_max = bool(self.isMaximized())
             payload = {
                 'splitter_hex': self.split.saveState().toHex().data().decode('utf-8'),
                 'catch_pos': [int(self.catch_strip.x()), int(self.catch_strip.y())],
@@ -5040,7 +5067,7 @@ class MarketTideDialog(QDialog):
                 'window_rect': [int(rect.x()), int(rect.y()), int(rect.width()), int(rect.height())],
                 'anchor_edge': self._magnetic_dock.get_anchor_edge(),
                 'is_hidden_state': bool(self.is_hidden_state),
-                'is_maximized': bool(self.isMaximized()),
+                'is_maximized': is_max,
             }
             _save_cfg_nodes(
                 {
@@ -5120,20 +5147,135 @@ class MarketTideDialog(QDialog):
         except Exception as exc:
             log.debug('恢复潮汐UI布局失败: %s', exc)
 
+    def _is_dock_suppressed(self) -> bool:
+        if (
+            self.play.isChecked()
+            or self.animation.isActive()
+            or self._multiday_linked
+            or getattr(self, '_double_size_active', False)
+        ):
+            return True
+        replay = getattr(self, '_multiday_dialog', None)
+        if replay is not None:
+            try:
+                from PyQt6.sip import isdeleted
+                if not isdeleted(replay) and replay.isVisible():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _sync_dock_suppression(self):
+        suppressed = self._is_dock_suppressed()
+        self._dock_suppressed = suppressed
+        if suppressed:
+            if hasattr(self, 'snap_timer'):
+                self.snap_timer.stop()
+            if hasattr(self, 'hover_timer'):
+                self.hover_timer.stop()
+        elif (
+            self.isVisible()
+            and self.anchor_edge
+            and not self.is_hidden_state
+            and not self.isMaximized()
+            and not self.isFullScreen()
+            and not self.stays_on_top
+            and not getattr(self, '_closing', False)
+            and hasattr(self, 'hover_timer')
+        ):
+            self.leave_ticks = 0
+            if not self.hover_timer.isActive():
+                self.hover_timer.start()
+
+    def _on_snap_timer_timeout(self):
+        if self._is_dock_suppressed():
+            self.snap_timer.stop()
+            return
+        self._magnetic_dock.detect_and_snap()
+
+    def _on_hover_timer_timeout(self):
+        if self._is_dock_suppressed():
+            self.hover_timer.stop()
+            return
+        self._magnetic_dock.check_hover()
+
+    def _toggle_double_size(self, checked: bool):
+        checked = bool(checked)
+        if checked:
+            if self._double_size_active and self._double_size_orig_rect is not None:
+                return
+            if self.is_hidden_state:
+                self.show_normal_position()
+            if self.isMaximized() or self.isFullScreen():
+                orig = QRect(self.normal_geometry if self.normal_geometry is not None else self.normalGeometry())
+                self.showNormal()
+            else:
+                orig = QRect(self.geometry())
+                if (not orig.isValid() or orig.width() <= 0 or orig.height() <= 0) and self.normal_geometry is not None:
+                    orig = QRect(self.normal_geometry)
+            if not orig.isValid() or orig.width() <= 0 or orig.height() <= 0:
+                orig = QRect(self.geometry())
+            self._double_size_orig_rect = QRect(orig)
+            self._double_size_active = True
+            screen = self.screen() or QApplication.primaryScreen()
+            avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+            cg = self.geometry()
+            fg = self.frameGeometry()
+            left_pad = max(0, cg.left() - fg.left()) if fg.isValid() and cg.isValid() else 0
+            top_pad = max(0, cg.top() - fg.top()) if fg.isValid() and cg.isValid() else 0
+            frame_dx = max(0, fg.width() - cg.width()) if fg.isValid() and cg.isValid() else 0
+            frame_dy = max(0, fg.height() - cg.height()) if fg.isValid() and cg.isValid() else 0
+            max_w = max(960, avail.width() - frame_dx)
+            max_h = max(640, avail.height() - frame_dy)
+            target_w = min(max_w, max(960, orig.width() * 2))
+            target_h = min(max_h, max(640, orig.height() * 2))
+            min_x = avail.left() + left_pad
+            max_x = avail.left() + left_pad + max(0, max_w - target_w)
+            min_y = avail.top() + top_pad
+            max_y = avail.top() + top_pad + max(0, max_h - target_h)
+            nx = max(min_x, min(orig.x(), max_x))
+            ny = max(min_y, min(orig.y(), max_y))
+            self._is_programmatic_move = True
+            try:
+                self.setGeometry(nx, ny, target_w, target_h)
+            finally:
+                self._is_programmatic_move = False
+            self._sync_dock_suppression()
+        else:
+            orig = self._double_size_orig_rect
+            self._double_size_active = False
+            self._double_size_orig_rect = None
+            if orig is not None and orig.isValid():
+                self._is_programmatic_move = True
+                try:
+                    self.setGeometry(orig)
+                finally:
+                    self._is_programmatic_move = False
+                if self.anchor_edge and not (self.is_hidden_state or self.isMaximized() or self.isFullScreen()):
+                    self.normal_geometry = QRect(orig)
+            self._sync_dock_suppression()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.catch_strip.clamp_to_parent()
-        if self.anchor_edge and not (self.is_hidden_state or self.isMaximized() or self.isFullScreen()
-                                     or self._in_snap_action):
-            self.normal_geometry = self.geometry()
-        if self._layout_restored:
-            self._schedule_save_layout()
+        if not getattr(self, '_double_size_active', False):
+            if self.anchor_edge and not (self.is_hidden_state or self.isMaximized() or self.isFullScreen()
+                                         or self._in_snap_action):
+                self.normal_geometry = self.geometry()
+            if self._layout_restored:
+                self._schedule_save_layout()
 
     def moveEvent(self, event):
         super().moveEvent(event)
         if not hasattr(self, 'snap_timer'):
             return
-        if self.is_hidden_state or self.isMaximized() or self.isFullScreen() or self._in_snap_action:
+        if (
+            self.is_hidden_state
+            or self.isMaximized()
+            or self.isFullScreen()
+            or self._in_snap_action
+            or self._is_dock_suppressed()
+        ):
             self.snap_timer.stop()
         elif self.isVisible():
             self.snap_timer.start(300)
@@ -5223,7 +5365,7 @@ class MarketTideDialog(QDialog):
             self._restore_stock_catch(reopening=was_closed)
             self.timer.setInterval(self._refresh_interval_ms())
             self.timer.start()
-            if self.anchor_edge and not self.hover_timer.isActive():
+            if self.anchor_edge and not self._is_dock_suppressed() and not self.hover_timer.isActive():
                 self.hover_timer.start()
             if self.frame is not None:
                 self._draw(force_tables=True)
@@ -5271,6 +5413,15 @@ class MarketTideDialog(QDialog):
         self.hover_timer.stop()
         self.play.setChecked(False)
         self._save_ui_layout()
+        if getattr(self, '_double_size_active', False):
+            self._double_size_active = False
+            self._double_size_orig_rect = None
+            prev_blk = self.double_size_btn.blockSignals(True)
+            try:
+                self.double_size_btn.setChecked(False)
+            finally:
+                self.double_size_btn.blockSignals(prev_blk)
+            self._sync_dock_suppression()
         for tbl in (self.top_view, self.stocks_view):
             fn = getattr(tbl, 'save_header_state', None)
             if callable(fn):
@@ -5324,6 +5475,7 @@ class MarketTideDialog(QDialog):
         self.status.setText('读取所选交易日…')
         self.play.setChecked(False)
         self.follow.setChecked(not self.day.currentData())
+        self._sync_dock_suppression()
         self.refresh()
 
     def _open_multiday(self):
@@ -5352,6 +5504,7 @@ class MarketTideDialog(QDialog):
         self._multiday_dialog = dialog
         self._pending_prune_day_models = False
         dialog.show()
+        self._sync_dock_suppression()
 
     def _sync_play_button(self, checked: bool):
         prev = self.play.blockSignals(True)
@@ -5360,6 +5513,7 @@ class MarketTideDialog(QDialog):
             self.play.setText('暂停' if checked else '播放')
         finally:
             self.play.blockSignals(prev)
+        self._sync_dock_suppression()
 
     def _on_multiday_play_toggled(self, checked: bool):
         self.animation.stop()
@@ -5375,6 +5529,7 @@ class MarketTideDialog(QDialog):
             self._multiday_prefetched = None
             if not self.animation.isActive():
                 self._sync_play_button(False)
+            self._sync_dock_suppression()
             if hasattr(self.source, 'prune_day_models'):
                 if self.busy:
                     self._pending_prune_day_models = True
@@ -5444,6 +5599,7 @@ class MarketTideDialog(QDialog):
         self._multiday_pending = None
         _day, slot, sector = pending
         self._multiday_linked = True
+        self._sync_dock_suppression()
         prev_sector_block = self.sector.blockSignals(True)
         if sector in self.frame['sectors']:
             sid = self.frame['sectors'].index(sector)
@@ -5846,6 +6002,7 @@ class MarketTideDialog(QDialog):
             self.slider.setValue(self.slider.maximum())
             if linked and at_tail:
                 self._draw()
+            self._sync_dock_suppression()
         self._update_stock_catch()
 
     def _play(self, checked):
@@ -5870,6 +6027,7 @@ class MarketTideDialog(QDialog):
             self.animation.start()
         else:
             self.animation.stop()
+        self._sync_dock_suppression()
 
     def _step(self):
         if self.slider.value() >= self.slider.maximum():

@@ -1783,6 +1783,11 @@ class QtMagneticDockAdapter:
         w = self.widget
         if w is None:
             return None
+        if getattr(w, "_dock_suppressed", False):
+            snap_timer = getattr(w, "snap_timer", None)
+            if snap_timer is not None:
+                snap_timer.stop()
+            return None
         if getattr(w, "is_hidden_state", False):
             return self.get_anchor_edge()
         try:
@@ -2069,7 +2074,7 @@ class QtMagneticDockAdapter:
         if w is None:
             return
 
-        if self.group_pinned_open or self.is_stays_on_top() or self.is_hidden():
+        if getattr(w, "_dock_suppressed", False) or self.group_pinned_open or self.is_stays_on_top() or self.is_hidden():
             hover_timer = getattr(w, "hover_timer", None)
             if hover_timer is not None and hover_timer.isActive():
                 hover_timer.stop()
