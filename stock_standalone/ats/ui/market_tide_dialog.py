@@ -4469,6 +4469,74 @@ class _Read(QRunnable):
             pass
 
 
+_TIDE_VOICE_ALERT_ENABLED: Optional[bool] = None
+_MARKET_TIDE_INSTANCE: Optional["MarketTideDialog"] = None
+
+
+def is_tide_voice_alert_enabled(config_path: Optional[str] = None) -> bool:
+    """查询潮汐 3D 语音报警开关（优先存活窗口控件，其次内存缓存，兜底磁盘持久化，默认开启）。"""
+    global _TIDE_VOICE_ALERT_ENABLED
+    inst = _MARKET_TIDE_INSTANCE
+    if inst is not None:
+        try:
+            from PyQt6.sip import isdeleted
+            if not isdeleted(inst) and hasattr(inst, 'voice_alert_btn'):
+                val = bool(inst.voice_alert_btn.isChecked())
+                _TIDE_VOICE_ALERT_ENABLED = val
+                return val
+        except Exception:
+            pass
+    if config_path is None and _TIDE_VOICE_ALERT_ENABLED is not None:
+        return bool(_TIDE_VOICE_ALERT_ENABLED)
+    if _load_cfg_node is not None:
+        try:
+            path = config_path
+            if path is None and get_conf_path is not None and get_app_root is not None:
+                path = str(get_conf_path('market_tide_ui.json', get_app_root()))
+            cfg = _load_cfg_node('market_tide_ui_layout_v1', {}, config_path=path)
+            if isinstance(cfg, dict) and 'voice_alert_enabled' in cfg:
+                val = bool(cfg.get('voice_alert_enabled', True))
+                if config_path is None:
+                    _TIDE_VOICE_ALERT_ENABLED = val
+                return val
+        except Exception:
+            pass
+    return True
+
+
+def set_tide_voice_alert_enabled(enabled: bool, config_path: Optional[str] = None) -> None:
+    """同步更新潮汐 3D 语音报警内存态、存活 UI 控件与持久化配置。"""
+    global _TIDE_VOICE_ALERT_ENABLED
+    enabled = bool(enabled)
+    _TIDE_VOICE_ALERT_ENABLED = enabled
+    inst = _MARKET_TIDE_INSTANCE
+    if inst is not None:
+        try:
+            from PyQt6.sip import isdeleted
+            if not isdeleted(inst) and hasattr(inst, 'voice_alert_btn'):
+                if inst.voice_alert_btn.isChecked() != enabled:
+                    prev_blk = inst.voice_alert_btn.blockSignals(True)
+                    try:
+                        inst.voice_alert_btn.setChecked(enabled)
+                    finally:
+                        inst.voice_alert_btn.blockSignals(prev_blk)
+                inst._save_ui_layout()
+                return
+        except Exception:
+            pass
+    if _save_cfg_nodes is not None:
+        try:
+            path = config_path
+            if path is None and get_conf_path is not None and get_app_root is not None:
+                path = str(get_conf_path('market_tide_ui.json', get_app_root()))
+            cfg = _load_cfg_node('market_tide_ui_layout_v1', {}, config_path=path) if _load_cfg_node is not None else {}
+            payload = dict(cfg) if isinstance(cfg, dict) else {}
+            payload['voice_alert_enabled'] = enabled
+            _save_cfg_nodes({'market_tide_ui_layout_v1': payload}, config_path=path)
+        except Exception:
+            pass
+
+
 class MarketTideDialog(QDialog):
     day_ready = pyqtSignal(str)
     closed = pyqtSignal()
@@ -4504,6 +4572,9 @@ class MarketTideDialog(QDialog):
             self._config_storage_path = None
         self._closing = False
         self._layout_restored = False
+        self._multiday_alert_seen: Dict[Tuple[str, str], int] = {}
+        global _MARKET_TIDE_INSTANCE
+        _MARKET_TIDE_INSTANCE = self
         self.anchor_edge = None
         self.normal_geometry: Optional[QRect] = None
         self.is_hidden_state = False
@@ -4806,9 +4877,14 @@ class MarketTideDialog(QDialog):
         self.stock_catch_btn = QPushButton('个股捕手')
         self.stock_catch_btn.setToolTip('打开全市场个股 Top 10 和独立观察信号池，跟随当前实盘或回放游标。')
         self.stock_catch_btn.clicked.connect(self._open_stock_catch)
+        self.voice_alert_btn = QPushButton('语音报警')
+        self.voice_alert_btn.setCheckable(True)
+        self.voice_alert_btn.setChecked(True)
+        self.voice_alert_btn.setToolTip('开启/关闭潮汐 3D 语音报警（默认开启，持久化保存；关闭后仅保留静默弹窗）')
+        self.voice_alert_btn.toggled.connect(self._on_voice_alert_toggled)
         for widget in (self.day, self.multi_day_btn, self.metric_box, self.style_box, self.kind_filter,
                        self.live_water_btn, self.live_water_days_box, self.stock_catch_btn,
-                       self.follow, self.play, self.double_size_btn, self.slider, self.clock):
+                       self.voice_alert_btn, self.follow, self.play, self.double_size_btn, self.slider, self.clock):
             bar.addWidget(widget)
         self.top_view.setColumnHidden(self.top.WATER_COLUMN, True)
 
@@ -4867,6 +4943,15 @@ class MarketTideDialog(QDialog):
         self.slider.actionTriggered.connect(self._on_slider_action)
         self.plot.lod_finished.connect(self._on_lod_finished)
         self.sector.currentIndexChanged.connect(lambda _index: self._redraw_from_top(self.stocks_view))
+
+    def is_voice_alert_enabled(self) -> bool:
+        return bool(self.voice_alert_btn.isChecked())
+
+    def _on_voice_alert_toggled(self, checked: bool):
+        global _TIDE_VOICE_ALERT_ENABLED
+        _TIDE_VOICE_ALERT_ENABLED = bool(checked)
+        self._save_ui_layout()
+        self.status.setText(f"潮汐 3D 语音报警已{'开启' if checked else '关闭（仅保留静默弹窗）'}")
 
     def _on_lod_finished(self):
         self._draw()
@@ -5686,6 +5771,7 @@ class MarketTideDialog(QDialog):
                 'render_style': str(self.style_box.currentData() or 'surface'),
                 'kind_filter': str(self.kind_filter.currentData() or 'all'),
                 'live_water_days': self.live_water_days_box.currentData(),
+                'voice_alert_enabled': bool(self.voice_alert_btn.isChecked()),
                 'win_size': [int(rect.width()), int(rect.height())],
                 'window_rect': [int(rect.x()), int(rect.y()), int(rect.width()), int(rect.height())],
                 'anchor_edge': self._magnetic_dock.get_anchor_edge(),
@@ -5750,6 +5836,14 @@ class MarketTideDialog(QDialog):
                             box.blockSignals(True)
                             box.setCurrentIndex(b_idx)
                             box.blockSignals(False)
+                voice_enabled = bool(cfg.get('voice_alert_enabled', True))
+                prev_voice_blk = self.voice_alert_btn.blockSignals(True)
+                try:
+                    self.voice_alert_btn.setChecked(voice_enabled)
+                finally:
+                    self.voice_alert_btn.blockSignals(prev_voice_blk)
+                global _TIDE_VOICE_ALERT_ENABLED
+                _TIDE_VOICE_ALERT_ENABLED = voice_enabled
                 c_col = bool(cfg.get('catch_collapsed', False))
                 self.catch_strip.set_collapsed(c_col, emit_sig=False)
                 c_pos = cfg.get('catch_pos')
@@ -6022,6 +6116,10 @@ class MarketTideDialog(QDialog):
 
     def closeEvent(self, event):
         self._closing = True
+        self._multiday_alert_seen.clear()
+        global _MARKET_TIDE_INSTANCE
+        if _MARKET_TIDE_INSTANCE is self:
+            _MARKET_TIDE_INSTANCE = None
         self._ipc_refresh_pending = False
         self._read_error = ''
         if self._stock_catch_window is not None:
@@ -6127,13 +6225,97 @@ class MarketTideDialog(QDialog):
         dialog.position_selected.connect(self._multiday_position)
         dialog.metric_changed.connect(self._on_multiday_metric_changed)
         dialog.play_toggled.connect(self._on_multiday_play_toggled)
+        dialog.test_alert_toggled.connect(self._on_multiday_test_alert_toggled)
         dialog.continuous_btn.toggled.connect(self._draw)
         dialog.finished.connect(lambda _result: self._multiday_closed(dialog))
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._multiday_dialog = dialog
+        self._multiday_alert_seen.clear()
         self._pending_prune_day_models = False
         dialog.show()
         self._sync_dock_suppression()
+
+    def _on_multiday_test_alert_toggled(self, checked: bool):
+        self._multiday_alert_seen.clear()
+        if checked:
+            self.status.setText('已开启多日回放语音报警弹窗测试：播放过程中遇到捕手信号将自动触发弹窗')
+        else:
+            self.status.setText('已关闭多日回放语音报警弹窗测试')
+
+    def _maybe_trigger_multiday_test_alert(self, d: dict, slot: int) -> bool:
+        """多日回放播放时触发潮汐 3D 语音报警弹窗测试（受去重冷却及主窗“语音报警”开关控制）。"""
+        items = getattr(self.catch_strip, 'items', None) or ()
+        candidate = next(
+            (it for it in items if it.get('lead_code') and it.get('shadow_label')),
+            None,
+        )
+        if candidate is None:
+            candidate = next(
+                (it for it in items if it.get('lead_code') and it.get('kind') != 'PIN'),
+                None,
+            )
+        if candidate is None:
+            candidate = next((it for it in items if it.get('lead_code')), None)
+        if candidate is None:
+            return False
+
+        day = str(d.get('day') or '')
+        code = str(candidate['lead_code']).strip().zfill(6)
+        last_slot = self._multiday_alert_seen.get((day, code))
+        if last_slot is not None and abs(int(slot) - last_slot) < 30:
+            return False
+
+        try:
+            from ats.alert_notifier import AlertNotifier
+            notifier = AlertNotifier.get_instance()
+            if len(getattr(notifier, '_notify_queue', ())) >= 3:
+                return False
+            name = str(candidate.get('lead_name') or code).strip()
+            px = float(candidate.get('lead_px') or 0.0)
+            sector = str(candidate.get('sector') or '').strip()
+            badge = str(candidate.get('badge') or '潮汐捕手').strip()
+            shadow = str(candidate.get('shadow_label') or '').strip()
+            extra = f" · {shadow}" if shadow else ""
+            band_hint = ""
+            inv_hint = ""
+            if px > 0:
+                support = float('nan')
+                codes = d.get('codes') or ()
+                try:
+                    s_idx = next((i for i, c in enumerate(codes) if str(c).strip().zfill(6) == code), -1)
+                except Exception:
+                    s_idx = -1
+                if s_idx >= 0:
+                    support = _metric_value(d, 'stock_support', int(slot), s_idx)
+                if np.isfinite(support) and 0.85 * px <= support <= 1.02 * px:
+                    lo = min(px, support)
+                    hi = max(px * 1.008, lo)
+                    inv = support * 0.995
+                else:
+                    lo = px * 0.985
+                    hi = px * 1.008
+                    inv = px * 0.970
+                band_hint = f" | 观察带{lo:.2f}~{hi:.2f}"
+                inv_hint = f" | 失效<{inv:.2f}"
+            reason = (f"潮汐影子确认 | 现价{px:.2f}{band_hint}{inv_hint} | {sector} · {badge}{extra}"
+                      f" | 回放测试 {day} {minute_label(int(slot))} | 仅供测试观察")
+            notifier.notify_special_signal(
+                code=code,
+                name=name,
+                reason=reason,
+                score=88.0,
+                win_rate="回放测试",
+                parent=self,
+                source="潮汐捕手",
+                alert_only=True,
+                is_force=True,
+                silent=not self.is_voice_alert_enabled(),
+            )
+            self._multiday_alert_seen[(day, code)] = int(slot)
+            return True
+        except Exception as exc:
+            log.debug('多日回放测试报警触发失败: %s', exc)
+            return False
 
     def _sync_play_button(self, checked: bool):
         prev = self.play.blockSignals(True)
@@ -6148,6 +6330,8 @@ class MarketTideDialog(QDialog):
         self.animation.stop()
         if checked:
             self.follow.setChecked(False)
+        else:
+            self._multiday_alert_seen.clear()
         self._sync_play_button(bool(checked))
 
     def _multiday_closed(self, dialog):
@@ -6156,6 +6340,7 @@ class MarketTideDialog(QDialog):
             self._multiday_pending = None
             self._multiday_linked = False
             self._multiday_prefetched = None
+            self._multiday_alert_seen.clear()
             if not self.animation.isActive():
                 self._sync_play_button(False)
             self._sync_dock_suppression()
@@ -6813,6 +6998,9 @@ class MarketTideDialog(QDialog):
         self.catch_strip.set_frame(d, t, k, _kind_mask(d, mode), pinned_tracks=self.pinned_tracks,
                                    reference_day=previous_day)
         self.catch_strip.set_replay(replay.terrain(d, 'tide_level') if replay is not None and terrain is not None else None)
+        if (replay is not None and getattr(replay, 'play', None) is not None and replay.play.isChecked()
+                and getattr(replay, 'test_alert_btn', None) is not None and replay.test_alert_btn.isChecked()):
+            self._maybe_trigger_multiday_test_alert(d, t)
         self.plot.reference_sector_ids = {int(item['sid']) for item in self.catch_strip.items if item.get('reference')}
         auto_highlights = [
             int(item['sid']) for item in self.catch_strip.items

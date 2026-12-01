@@ -2162,6 +2162,11 @@ class ATSMainWindow(QMainWindow):
     def _notify_tide_confirmation(self, record, *, silent: bool = False):
         """潮汐 V3 盘口影子确认：复用 AlertNotifier 弹窗与防重音机制，仅作人工观察提示。"""
         from ats.alert_notifier import AlertNotifier
+        try:
+            from ats.ui.market_tide_dialog import is_tide_voice_alert_enabled
+            tide_voice_enabled = is_tide_voice_alert_enabled()
+        except Exception:
+            tide_voice_enabled = True
         detail = record.get("detail") or {}
         code = str(record.get("code") or "").strip().zfill(6)
         name = str(record.get("name") or code).strip()
@@ -2177,7 +2182,7 @@ class ATSMainWindow(QMainWindow):
         AlertNotifier.get_instance().notify_special_signal(
             code=code, name=name, reason=reason, score=88.0,
             win_rate="影子观察", parent=self, source="潮汐捕手",
-            alert_only=True, silent=silent,
+            alert_only=True, silent=bool(silent) or (not tide_voice_enabled),
         )
 
     def _prepopulate_name_cache(self):

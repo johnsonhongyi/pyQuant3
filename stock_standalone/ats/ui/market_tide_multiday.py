@@ -722,6 +722,7 @@ class MultiDayDialog(QDialog):
     position_selected = pyqtSignal(str, int, str)
     metric_changed = pyqtSignal(str)
     play_toggled = pyqtSignal(bool)
+    test_alert_toggled = pyqtSignal(bool)
 
     def __init__(self, days, source, selected_sector='', metric='vwap_bias', parent=None,
                  config_storage_path=None):
@@ -772,6 +773,10 @@ class MultiDayDialog(QDialog):
         self.load_btn = QPushButton('加载')
         self.play = QPushButton('播放')
         self.play.setCheckable(True)
+        self.test_alert_btn = QPushButton('测试报警')
+        self.test_alert_btn.setCheckable(True)
+        self.test_alert_btn.setChecked(False)
+        self.test_alert_btn.setToolTip('开启后，在多日回放播放过程中自动触发潮汐 3D 语音报警弹窗测试（受主窗“语音报警”开关控制）')
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(0, 0)
         self.clock = QLabel('—')
@@ -779,7 +784,7 @@ class MultiDayDialog(QDialog):
         self.plot = MultiDayPlot()
 
         bar = QHBoxLayout()
-        for w in (QLabel('起始'), self.start_day, self.load_btn, self.metric, self.sector, self.continuous_btn, self.play):
+        for w in (QLabel('起始'), self.start_day, self.load_btn, self.metric, self.sector, self.continuous_btn, self.play, self.test_alert_btn):
             bar.addWidget(w)
         slider_bar = QHBoxLayout()
         slider_bar.addWidget(self.slider, 1)
@@ -801,6 +806,7 @@ class MultiDayDialog(QDialog):
         self.metric.currentIndexChanged.connect(self._on_metric_changed)
         self.continuous_btn.toggled.connect(self._update_view)
         self.play.toggled.connect(self._play)
+        self.test_alert_btn.toggled.connect(self._on_test_alert_toggled)
 
         self._link_timer = QTimer(self)
         self._link_timer.setSingleShot(True)
@@ -862,8 +868,19 @@ class MultiDayDialog(QDialog):
                     self.move(px, py)
             if 'continuous' in cfg:
                 self.continuous_btn.setChecked(bool(cfg['continuous']))
+            if 'test_alert' in cfg:
+                prev_blk = self.test_alert_btn.blockSignals(True)
+                try:
+                    self.test_alert_btn.setChecked(bool(cfg['test_alert']))
+                finally:
+                    self.test_alert_btn.blockSignals(prev_blk)
         except Exception as exc:
             log.debug('恢复多日潮汐窗口布局失败: %s', exc)
+
+    def _on_test_alert_toggled(self, checked: bool):
+        if self._layout_restored:
+            self._save_timer.start()
+        self.test_alert_toggled.emit(bool(checked))
 
     def _save_ui_layout(self):
         if _save_cfg_nodes is None:
@@ -874,6 +891,7 @@ class MultiDayDialog(QDialog):
                 'win_size': [int(rect.width()), int(rect.height())],
                 'win_pos': [int(rect.x()), int(rect.y())],
                 'continuous': bool(self.continuous_btn.isChecked()),
+                'test_alert': bool(self.test_alert_btn.isChecked()),
             }
             _save_cfg_nodes({_MULTIDAY_CFG_NODE: payload}, config_path=self._config_storage_path)
         except Exception as exc:

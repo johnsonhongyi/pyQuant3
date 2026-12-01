@@ -603,6 +603,25 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         super().mouseReleaseEvent(event)
 
 
+def _format_tide_voice_text(name: str, reason: str) -> str:
+    """精简播报潮汐核心执行信息（标识、标的、现价、止损），最大化缩短 TTS 耗时。"""
+    reason_s = str(reason or "").strip()
+    is_replay_test = "回放测试" in reason_s
+    parts = ["回放" if is_replay_test else "潮汐", str(name or "").strip()]
+
+    m_px = re.search(r"现价\s*(\d+(?:\.\d+)?)", reason_s)
+    m_inv = re.search(r"失效<\s*(\d+(?:\.\d+)?)", reason_s)
+
+    if m_px:
+        parts.append(f"现价{m_px.group(1)}")
+    if m_inv:
+        parts.append(f"止损{m_inv.group(1)}")
+
+    if not (m_px or m_inv):
+        parts.append("卖一有量")
+    return "，".join(p for p in parts if p)
+
+
 class AlertNotifier(QObject if HAS_PYQT else object):
     """黄金特异信号桌面弹窗与语音通知器 (支持跨线程安全投递、串行轮播队列与全局开关)"""
     
@@ -1570,7 +1589,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         elif "缺口加速" in reason:
             voice_text = f"缺口加速买点，{name}，跳空高开未补缺"
         elif source == "潮汐捕手" or "潮汐影子确认" in reason:
-            voice_text = f"潮汐影子确认，{name}，卖一有量"
+            voice_text = _format_tide_voice_text(name, reason)
         elif "梯度热榜" in reason or source == "梯度热榜":
             # 专有梯度热榜自然语音播报：彻底消除下划线与英文，实现 100% 自然纯中文播报
   
