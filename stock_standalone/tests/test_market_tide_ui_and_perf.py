@@ -2463,3 +2463,102 @@ def test_market_tide_baseline_tracks_only_focused_stock(tmp_path, monkeypatch):
     app.processEvents()
     assert set(called_baselines) == {1}
     dlg.close()
+
+
+def test_flat_and_3d_opening_gap_with_multiday_ref_not_black_screen(tmp_path):
+    """回归：多日回放联动/前日参考(ref_time非空)且当日开盘缺样(09:33)时，板块平面不黑屏且3D分桶不塌缩。"""
+    from types import SimpleNamespace
+    from ats.fusion.market_tide import MINUTES, TideSource
+    from ats.ui.market_tide_dialog import MarketTideDialog
+    from ats.ui.market_tide_multiday import ReplayTerrain
+
+    app = _get_qapp()
+    _, snap_prev, _ = _build_full_scale_snapshot(n_stocks=48, n_sectors=12, n_slots=242)
+    snap_prev = dict(snap_prev, day="2026-11-27", latest=241)
+
+    # 构造次日 2026-11-30：09:30..09:35 全部缺样 (market_valid[0:6] == 0)，模拟 09:33 回放开盘无数据期
+    snap_cur = {
+        k: (v.copy() if isinstance(v, np.ndarray) else v)
+        for k, v in snap_prev.items()
+    }
+    snap_cur["day"] = "2026-11-30"
+    snap_cur["version"] = snap_prev.get("version", 1) + 1
+    for key in ("vwap_bias", "tide_level", "day_pct", "lift", "heat", "heat_smooth", "cum_heat", "flow", "breadth"):
+        if snap_cur.get(key) is not None:
+            snap_cur[key][:6, :] = np.nan
+    snap_cur["market_valid"][:6] = 0
+
+    n_min = len(MINUTES)
+    n_sec = len(snap_prev["sectors"])
+    terrain_vals = np.full((2 * n_min, n_sec), np.nan, dtype=np.float32)
+    terrain_vals[:n_min, :] = snap_prev["tide_level"][:n_min, :]
+    terrain_vals[n_min:n_min + n_min, :] = snap_cur["tide_level"][:n_min, :]
+    terrain_vals.setflags(write=False)
+    terrain = ReplayTerrain(
+        days=("2026-11-27", "2026-11-30"),
+        timeline=("2026-11-27", "2026-11-30"),
+        values=terrain_vals,
+        stock_rows=(None,),
+        live_overlay=False,
+        basis_ticks=np.full(n_sec, n_min - 1, dtype=int),
+        reference_ticks=np.full(n_sec, n_min - 1, dtype=int),
+        sources=("历史分钟缓存", "历史分钟缓存"),
+    )
+
+    src = TideSource(root=tmp_path, include_industry=False)
+    src.refresh = lambda *a, **kw: ((), None)
+    dlg = MarketTideDialog(parent=None, source=src, config_storage_path=str(tmp_path / "tide_flat_gap.json"))
+    try:
+        # 1. 先停留在前一日末尾，形成 self.top.rows（前日参考行）
+        dlg.frame = snap_prev
+        dlg._rebuild_sector_combo()
+        dlg.slider.setMaximum(241)
+        dlg.slider.setValue(241)
+        idx_tide = dlg.metric_box.findData("tide_level")
+        if idx_tide >= 0:
+            dlg.metric_box.setCurrentIndex(idx_tide)
+        idx_flat = dlg.style_box.findData("flat")
+        assert idx_flat >= 0
+        dlg.style_box.setCurrentIndex(idx_flat)
+        dlg._draw()
+        prev_rows_count = len(dlg.top.rows)
+        assert prev_rows_count >= 2
+        assert len(dlg.plot.flat_sector_ids) == prev_rows_count
+
+        # 2. 切到次日 09:33 (slot=3, opening_gap) 且开启多日回放联动 (replay 非空 -> water 为 None, ref_time 非空)
+        dlg._multiday_dialog = SimpleNamespace(terrain=lambda _f, _m: terrain)
+        dlg._multiday_linked = True
+        dlg.frame = snap_cur
+        dlg.slider.setValue(3)
+        dlg._draw()
+        dlg.show()
+        app.processEvents()
+
+        assert dlg._sector_replay_status.isVisible()
+        assert len(dlg.plot.flat_sector_ids) == prev_rows_count
+        # 验证 _paint_flat 真正绘制出了曲线与标签而非全黑屏
+        pm = dlg.plot.grab()
+        img = pm.toImage()
+        arr = np.frombuffer(img.constBits().asarray(img.sizeInBytes()), dtype=np.uint8).reshape(img.height(), img.width(), 4)
+        # 统计非背景像素（背景 #071018 -> R=7, G=16, B=24）
+        non_bg = np.count_nonzero((arr[:, :, 2] > 35) | (arr[:, :, 1] > 35) | (arr[:, :, 0] > 45))
+        assert non_bg > 500
+
+        # 3. 无 self.top.rows 时的冷切 opening_gap 也必须从 terrain 回退填充 flat_sector_ids
+        dlg.top.rows = []
+        dlg._last_sector_sig = None
+        dlg._draw()
+        assert len(dlg.plot.flat_sector_ids) >= prev_rows_count
+
+        # 4. 3D 模式在 opening_gap 时 _get_slice 按前日最近有效观测维持强弱分层（不塌缩）
+        idx_surf = dlg.style_box.findData("surface")
+        dlg.style_box.setCurrentIndex(idx_surf)
+        dlg._draw()
+        ticks, lane_sids, *_ = dlg.plot._get_slice()
+        assert len(ticks) >= 2 and len(lane_sids) >= 2
+        prev_last = terrain_vals[n_min - 1, lane_sids]
+        assert prev_last[-1] >= prev_last[0]
+    finally:
+        dlg._multiday_dialog = None
+        dlg._multiday_linked = False
+        dlg.close()

@@ -1560,7 +1560,18 @@ class TidePlot(QWidget):
 
         # 按当前截面的指标强弱分位数排序后再分桶，避免随机平均抹平市场真实的高低分化与低洼结构
         if len(cand):
-            sort_vals = np.nan_to_num(cur_vals[cand], nan=-1e9)
+            sort_vals = cur_vals[cand].astype(np.float64, copy=True)
+            miss_mask = ~np.isfinite(sort_vals)
+            if miss_mask.any() and end > 0:
+                hist_sub = mat[:end + 1, cand[miss_mask]]
+                hist_ok = np.isfinite(hist_sub)
+                has_hist = hist_ok.any(axis=0)
+                if has_hist.any():
+                    last_row = hist_sub.shape[0] - 1 - np.argmax(hist_ok[::-1, has_hist], axis=0)
+                    fallback = hist_sub[last_row, np.flatnonzero(has_hist)]
+                    miss_idx = np.flatnonzero(miss_mask)
+                    sort_vals[miss_idx[has_hist]] = fallback
+            sort_vals = np.nan_to_num(sort_vals, nan=-1e9)
             ordered = cand[np.argsort(sort_vals, kind='stable')]
         else:
             ordered = cand
@@ -1825,9 +1836,10 @@ class TidePlot(QWidget):
             for lane, values in enumerate(z):
                 for a, za, b, zb in opening_bridges(ticks, values, self._plot_slot):
                     left, right = np.searchsorted(ticks, [a, b])
-                    bridge_edges[lane, left:right] = True
-                    self._fill_mesh_gap(ticks, draw_z[lane], draw_valid[lane], bridge_mask[lane],
-                                        (left, za), (right, zb))
+                    if 0 <= left < right < n_ticks:
+                        bridge_edges[lane, left:right] = True
+                        self._fill_mesh_gap(ticks, draw_z[lane], draw_valid[lane], bridge_mask[lane],
+                                            (left, za), (right, zb))
         if self.metric_mode in ('heat', 'heat_smooth'):
             for start in range(0, self._plot_slot + 1, len(MINUTES)):
                 first, stop = np.searchsorted(ticks, [start, start + len(MINUTES)])
@@ -6193,14 +6205,39 @@ class MarketTideDialog(QDialog):
         kw = self.search_edit.text().strip().lower()
         catch_sig = tuple(item['sid'] for item in self.catch_strip.items) if self._sector_preset == 'catch' else ()
         sector_sig = (id(d), d.get('version', 0), t, mode, metric_mode, self._sector_preset,
-                      self._sector_sort_col, self._sector_sort_desc, kw, catch_sig, previous_day, id(water))
+                      self._sector_sort_col, self._sector_sort_desc, kw, catch_sig, previous_day,
+                      id(water), id(terrain))
         if sector_sig != self._last_sector_sig:
             sector_rows = self._build_sector_rows(d, t, mode, metric_mode)
-            if (water is not None and not sector_rows and self._sector_preset in ('all', '')
+            if (not sector_rows and self._sector_preset in ('all', '')
                     and market_counts is not None and market_counts[t] <= 0):
                 keep = _kind_mask(d, mode)
-                sector_rows = [(int(sid), 0) for sid in np.flatnonzero(water.reference_ticks >= 0)
-                               if (keep is None or keep[sid]) and (not kw or kw in d['sectors'][sid].lower())]
+                if water is not None and np.any(water.reference_ticks >= 0):
+                    cand_sids = np.flatnonzero(water.reference_ticks >= 0)
+                    sector_rows = [(int(sid), 0) for sid in cand_sids
+                                   if (keep is None or keep[sid]) and (not kw or kw in d['sectors'][sid].lower())]
+                else:
+                    fallback_mat = terrain.values if terrain is not None else _metric_matrix(d, metric_mode, t)[0]
+                    fallback_end = min(
+                        self.plot._plot_slot if terrain is not None else t,
+                        len(fallback_mat) - 1,
+                    )
+                    if fallback_mat is not None and fallback_end >= 0:
+                        hist_slice = fallback_mat[:fallback_end + 1]
+                        obs_mask = np.isfinite(hist_slice)
+                        seen_sids = obs_mask.any(axis=0)
+                        if keep is not None and len(keep) == len(seen_sids):
+                            seen_sids &= keep
+                        cand_sids = np.flatnonzero(seen_sids)
+                        if len(cand_sids):
+                            last_rows = hist_slice.shape[0] - 1 - np.argmax(obs_mask[::-1, cand_sids], axis=0)
+                            last_vals = hist_slice[last_rows, cand_sids]
+                            order = np.argsort(-np.nan_to_num(last_vals, nan=-1e9), kind='stable')
+                            sector_rows = [
+                                (int(cand_sids[idx]), 0)
+                                for idx in order
+                                if not kw or kw in d['sectors'][int(cand_sids[idx])].lower()
+                            ]
             ref_time = ''
             if not kw and self.top.rows and self.top.metric_mode == metric_mode and (opening_gap or not sector_rows):
                 ref_time = _replay_reference_time(self.top.data_frame, self.top.slot, previous_day)
@@ -6225,7 +6262,10 @@ class MarketTideDialog(QDialog):
             finally:
                 self._syncing_table_sel = False
             self._last_sector_sig = sector_sig
-            self.plot.flat_sector_ids = [sid for sid, _ in (sector_rows or ())]
+            if sector_rows is not None:
+                self.plot.flat_sector_ids = [sid for sid, _ in sector_rows]
+            elif self.top.rows:
+                self.plot.flat_sector_ids = [int(sid) for sid, _ in self.top.rows if 0 <= int(sid) < len(d['sectors'])]
             if self.plot.render_style == 'flat':
                 self.plot.update()
 
