@@ -395,6 +395,7 @@ def test_multiday_closed_defers_prune_when_busy_until_received():
         _multiday_linked=True,
         _multiday_prefetched=('2026-11-28', ('2026-12-01',), None, ''),
         _multiday_prefetching=True,
+        _multiday_alert_seen=set(),
         _pending_prune_day_models=False,
         _closing=False,
         busy=True,
@@ -403,6 +404,7 @@ def test_multiday_closed_defers_prune_when_busy_until_received():
         animation=_DummyAnim(),
         source=SimpleNamespace(prune_day_models=lambda: pruned.append('pruned')),
         _sync_play_button=lambda _v: None,
+        _sync_dock_suppression=lambda: None,
         _draw=lambda: None,
         is_hidden_state=False,
         isVisible=lambda: False,
@@ -416,3 +418,49 @@ def test_multiday_closed_defers_prune_when_busy_until_received():
     MarketTideDialog._received(fake, ('2026-11-28', ('2026-12-01',), None, ''))
     assert pruned == ['pruned']
     assert fake._pending_prune_day_models is False
+
+
+def test_visible_heartbeat_reads_host_df_every_6s():
+    import time
+    from types import SimpleNamespace
+    from ats.ui.market_tide_dialog import MarketTideDialog
+
+    calls = []
+    reads = []
+
+    class _Timer:
+        def interval(self):
+            return 3000
+
+        def setInterval(self, _v):
+            pass
+
+    fake = SimpleNamespace(
+        _closing=False,
+        busy=False,
+        isVisible=lambda: True,
+        is_hidden_state=False,
+        _stock_catch_visible=lambda: False,
+        _refresh_interval_ms=lambda: 3000,
+        _docked_refresh_interval_ms=lambda: 45000,
+        timer=_Timer(),
+        _ipc_refresh_pending=False,
+        day=SimpleNamespace(currentData=lambda: ''),
+        _recover_stalled_quotes=lambda _d: None,
+        _multiday_linked=False,
+        _multiday_prefetched=None,
+        _multiday_pending=None,
+        _revision_provider=lambda: 42,
+        _last_ingested_rev=42,
+        frame={'latest': 10, 'auction_quote': (-1, 0), 'start': 0, 'day': '2026-12-03'},
+        _last_heartbeat_ts=time.monotonic() - 7.0,
+        _read_error='',
+        _status=lambda: None,
+        _update_stock_catch=lambda: None,
+        _read_host_df=lambda: (reads.append('host_df') or 'SAFE_DF'),
+        _start_read=lambda req_day, safe_df, need_snapshot, revision=None: calls.append((req_day, safe_df, revision)),
+    )
+
+    MarketTideDialog.refresh(fake)
+    assert reads == ['host_df']
+    assert calls == [('', 'SAFE_DF', 42)]
