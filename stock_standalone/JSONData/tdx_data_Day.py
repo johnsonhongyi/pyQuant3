@@ -4105,7 +4105,7 @@ def get_tdx_append_now_df_api_tofile(code, dm=None, newdays=0, start=None, end=N
             else:
                 writedm = True
 
-    if not writedm and cct.get_now_time_int() > 1530 or cct.get_now_time_int() < 925:
+    if not writedm and (cct.get_now_time_int() > 1530 or cct.get_now_time_int() < 925):
         return df
 
     if dm is not None and not dm.empty:
