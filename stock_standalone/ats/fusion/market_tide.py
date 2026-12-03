@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import re
+import tempfile
 import threading
 import time
 import warnings
@@ -168,8 +170,160 @@ def _load_bidding_payload(root, day):
     return data, roster
 
 
+def _load_auto_roster_cache(root, day: str):
+    cache_path = Path(root) / 'snapshots' / 'auto_roster_cache.json.gz'
+    if not cache_path.is_file():
+        return None
+    try:
+        raw = gzip.decompress(cache_path.read_bytes())
+        data = json.loads(raw.decode('utf-8'))
+        if not isinstance(data, dict) or data.get('day') != day:
+            return None
+        rows_raw = data.get('rows') or {}
+        if not rows_raw:
+            return None
+        rows: Dict[str, Tuple[str, str]] = {}
+        for code, pair in rows_raw.items():
+            c = str(code).zfill(6)
+            if EQUITY.fullmatch(c) and isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                rows[c] = (str(pair[0] or c), str(pair[1] or ''))
+        if not rows:
+            return None
+        return rows, str(data.get('roster') or f'auto_rebuilt:{day}'), {}
+    except Exception:
+        return None
+
+
+def _save_auto_roster_cache(root, day: str, roster_label: str, rows: Dict[str, Tuple[str, str]]) -> None:
+    snap_dir = Path(root) / 'snapshots'
+    try:
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        target = snap_dir / 'auto_roster_cache.json.gz'
+        payload = json.dumps(
+            {'day': day, 'roster': roster_label, 'rows': {k: [v[0], v[1]] for k, v in rows.items()}},
+            ensure_ascii=False,
+            separators=(',', ':'),
+        ).encode('utf-8')
+        compressed = gzip.compress(payload)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=snap_dir, prefix='.roster-', suffix='.tmp', delete=False) as handle:
+                tmp_path = handle.name
+                handle.write(compressed)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+    except Exception:
+        pass
+
+
+def _rebuild_roster_and_anchors(
+    root, day: str, *, allow_network: bool = True
+) -> Optional[Tuple[Dict[str, Tuple[str, str]], str, Dict[str, Dict[str, float]]]]:
+    """当历史 bidding_*.json.gz 缺失（如程序迁移新环境）时，自适应多源自动重建板块名册并缓存。"""
+    cached = _load_auto_roster_cache(root, day)
+    if cached is not None:
+        return cached
+
+    name_map: Dict[str, str] = {}
+    try:
+        from ats.fusion.names import load_names
+        name_map = dict(load_names() or {})
+    except Exception:
+        pass
+
+    code_names: Dict[str, str] = {}
+    code_tags: Dict[str, List[str]] = {}
+    sources: List[str] = []
+
+    # 1. 盘前宽表 tdx_last_df.h5（通过自适应路径解析）
+    try:
+        from ats.fusion.sector import _find_last_df_path, _H5_LOCK
+        h5_path = _find_last_df_path()
+        if h5_path and os.path.isfile(h5_path):
+            with _H5_LOCK:
+                cols = ['category']
+                df_h5 = pd.read_hdf(h5_path, key='/low_d_120_y_all')
+                has_name = 'name' in df_h5.columns
+                has_cat = 'category' in df_h5.columns
+                if has_cat or has_name:
+                    for raw_code, row in df_h5.iterrows():
+                        code = str(raw_code).strip().split('.')[0].zfill(6)
+                        if not EQUITY.fullmatch(code):
+                            continue
+                        if has_name:
+                            nm = str(row.get('name') or '').strip()
+                            if nm and nm not in ('nan', 'None'):
+                                code_names.setdefault(code, nm)
+                        if has_cat:
+                            raw_cat = str(row.get('category') or '')
+                            tags = [
+                                t.strip() for t in re.split('[;；]', raw_cat)
+                                if t.strip() and t.strip().lower() not in ('nan', 'none') and t.strip() != '0'
+                            ]
+                            if tags:
+                                code_tags.setdefault(code, []).extend(tags)
+                    if code_tags or code_names:
+                        sources.append('tdx_last_df')
+    except Exception:
+        pass
+
+    # 2. 通达信板块名册（已有 tdx_concept_*.json -> 本地 TDX 目录自适应 -> 可选在线拉取）
+    try:
+        from ats.fusion.tdx_sector_roster import ensure_prior_roster
+        tdx_roster = ensure_prior_roster(root, day, allow_network=allow_network)
+        if tdx_roster and isinstance(tdx_roster.get('groups'), dict) and tdx_roster['groups']:
+            for sec_name, codes in tdx_roster['groups'].items():
+                if not sec_name or sec_name in BROAD_CONCEPTS:
+                    continue
+                for raw_code in codes:
+                    code = str(raw_code).zfill(6)
+                    if EQUITY.fullmatch(code):
+                        code_tags.setdefault(code, []).append(sec_name)
+            sources.append('tdx_local' if '本地通达信' in str(tdx_roster.get('name_source', '')) else 'tdx_roster')
+    except Exception:
+        pass
+
+    # 3. 行业映射兜底（tdx_last_df.h5 或本地通达信 tdxhy.cfg）
+    ind_map = read_industry_map()
+    if ind_map:
+        for code in ind_map:
+            c = str(code).zfill(6)
+            if EQUITY.fullmatch(c):
+                code_tags.setdefault(c, [])
+        if 'tdx_industry' not in sources and not code_tags:
+            sources.append('tdx_industry')
+        elif not any(s.startswith('tdx_') for s in sources):
+            sources.append('tdx_industry')
+
+    if not code_tags:
+        return None
+
+    has_sector = any(bool(v) for v in code_tags.values()) or bool(ind_map)
+    if not has_sector:
+        return None
+
+    rows: Dict[str, Tuple[str, str]] = {}
+    for code, tags in code_tags.items():
+        nm = code_names.get(code) or name_map.get(code) or code
+        uniq_tags = list(dict.fromkeys(t for t in tags if t and t not in BROAD_CONCEPTS))
+        if not uniq_tags and tags:
+            uniq_tags = list(dict.fromkeys(tags))
+        rows[code] = (nm, ';'.join(uniq_tags))
+
+    if not rows:
+        return None
+
+    roster_label = f"rebuilt:{'+'.join(sources) or 'auto'}({day})"
+    _save_auto_roster_cache(root, day, roster_label, rows)
+    return rows, roster_label, {}
+
+
 def read_roster_and_anchors(
-    root, day
+    root, day, *, allow_rebuild: bool = True
 ) -> Tuple[Dict[str, Tuple[str, str]], str, Dict[str, Dict[str, float]]]:
     """读取目标交易日前的板块名册；旧快照的昨收属于快照日期，不能当作目标日锚点。"""
     files = sorted((Path(root) / 'snapshots').glob('bidding_[0-9]' + '[0-9]' * 7 + '.json.gz'))
@@ -217,6 +371,10 @@ def read_roster_and_anchors(
                     _BIDDING_CACHE.pop(next(iter(_BIDDING_CACHE)))
                 _BIDDING_CACHE[ckey] = res
             return res
+    if allow_rebuild:
+        rebuilt = _rebuild_roster_and_anchors(root, day)
+        if rebuilt is not None:
+            return rebuilt
     raise ValueError(f'{day} 缺少此前交易日的板块名册')
 
 

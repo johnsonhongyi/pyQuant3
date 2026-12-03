@@ -2425,13 +2425,27 @@ def get_tdx_dir():
                 _TDX_DIR_LOGGED = True
         else:
             for root in win7rootList:
-                basedir = root.replace('/', path_sep).replace('\\', path_sep)  # 如果你的安装路径不同,请改这里
-                if os.path.exists(basedir):
+                if not root:
+                    continue
+                cand = root.replace('/', path_sep).replace('\\', path_sep)  # 如果你的安装路径不同,请改这里
+                if os.path.exists(cand):
+                    basedir = cand
                     if is_main_process() and not _TDX_DIR_LOGGED and log.isEnabledFor(10):
                         log.debug("%s : path:%s", os_platform, basedir)
                         _TDX_DIR_LOGGED = True
                     break
-    if not os.path.exists(basedir):
+            if not basedir or not os.path.exists(basedir):
+                try:
+                    paths_dict = getattr(CFG, 'paths', {}) if 'CFG' in globals() else {}
+                    for _k, v in paths_dict.items():
+                        if isinstance(v, str) and v.strip():
+                            cand = v.replace('/', path_sep).replace('\\', path_sep).strip()
+                            if os.path.isdir(cand) and os.path.isdir(os.path.join(cand, 'T0002')):
+                                basedir = cand
+                                break
+                except Exception:
+                    pass
+    if not basedir or not os.path.exists(basedir):
         if is_main_process():
             log.error("basedir not exists")
     return basedir

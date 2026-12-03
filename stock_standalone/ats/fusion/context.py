@@ -32,23 +32,13 @@ _DAILY_CANDIDATES = (
 
 def _find_daily_path() -> Optional[str]:
     try:
-        from sys_utils import get_app_root
-        cand = os.path.join(get_app_root(), "JSONData", "tdx_all_df_300.h5")
-        if os.path.exists(cand):
-            return cand
+        from ats.fusion.sector import resolve_h5_path
+        return resolve_h5_path("tdx_all_df_300", _DAILY_CANDIDATES)
     except Exception:
-        pass
-    try:
-        from JohnsonUtil import commonTips as cct  # type: ignore
-        p = cct.get_run_path_tdx_Path("tdx_all_df_300")
-        if p and os.path.exists(p):
-            return p
-    except Exception:
-        pass
-    for p in _DAILY_CANDIDATES:
-        if os.path.exists(p):
-            return p
-    return None
+        for p in _DAILY_CANDIDATES:
+            if os.path.exists(p):
+                return p
+        return None
 
 
 STRUCTURE_FIELDS = (

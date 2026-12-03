@@ -211,7 +211,13 @@ class MarketHistory:
             import pandas as pd
         except Exception:
             return 0
-        p = path or next((x for x in DAILY_CANDIDATES if os.path.exists(x)), None)
+        p = path
+        if not p:
+            try:
+                from ats.fusion.sector import resolve_h5_path
+                p = resolve_h5_path("tdx_all_df_300", DAILY_CANDIDATES) or resolve_h5_path("tdx_last_df", DAILY_CANDIDATES)
+            except Exception:
+                p = next((x for x in DAILY_CANDIDATES if os.path.exists(x)), None)
         if not p:
             return 0
         try:

@@ -31,22 +31,37 @@ _CANDIDATES = (
 )
 
 
-def _find_last_df_path() -> Optional[str]:
+def resolve_h5_path(name: str, fallback_candidates: tuple = ()) -> Optional[str]:
+    """统一自适应查找 H5 数据文件：优先 app_root/JSONData，其次 RAMDisk，再其次 tdx_all_df_path，最后兜底候选。"""
+    fname = name if name.endswith(".h5") else f"{name}.h5"
+    stem = name[:-3] if name.endswith(".h5") else name
     try:
         from sys_utils import get_app_root
-        cand = os.path.join(get_app_root(), "JSONData", "tdx_last_df.h5")
+        cand = os.path.join(get_app_root(), "JSONData", fname)
         if os.path.exists(cand):
             return cand
     except Exception:
         pass
     try:
         from JohnsonUtil import commonTips as cct  # type: ignore
-        p = cct.get_run_path_tdx_Path("tdx_last_df")
-        if p and os.path.exists(p):
-            return p
+        for resolver in (
+            lambda: cct.get_ramdisk_path(fname),
+            lambda: cct.get_run_path_tdx_Path(stem),
+            lambda: cct.get_run_path_tdx(stem),
+        ):
+            try:
+                p = resolver()
+                if p and os.path.exists(p):
+                    return p
+            except Exception:
+                continue
     except Exception:
         pass
-    return next((p for p in _CANDIDATES if os.path.exists(p)), None)
+    return next((p for p in fallback_candidates if p and os.path.exists(p)), None)
+
+
+def _find_last_df_path() -> Optional[str]:
+    return resolve_h5_path("tdx_last_df", _CANDIDATES)
 
 
 def _level2(name: str) -> str:
@@ -67,20 +82,29 @@ class SectorMap:
         self.path = path or _find_last_df_path()
         self.code2sector: Dict[str, str] = {}
         self.ok = False
-        if self.path:
-            self._load()
+        self._load()
 
     def _load(self) -> None:
-        with _H5_LOCK:
-            try:
-                import pandas as pd
+        if self.path:
+            with _H5_LOCK:
+                try:
+                    import pandas as pd
 
-                df = pd.read_hdf(self.path, key="/low_d_120_y_all", columns=["hangye"])
-                for code, row in df.iterrows():
-                    self.code2sector[str(code).zfill(6)] = _level2(row.get("hangye"))
-                self.ok = bool(self.code2sector)
+                    df = pd.read_hdf(self.path, key="/low_d_120_y_all", columns=["hangye"])
+                    for code, row in df.iterrows():
+                        self.code2sector[str(code).zfill(6)] = _level2(row.get("hangye"))
+                    self.ok = bool(self.code2sector)
+                except Exception:
+                    self.ok = False
+        if not self.ok:
+            try:
+                from ats.fusion.tdx_sector_roster import load_local_tdx_industry_map
+                local_hy = load_local_tdx_industry_map()
+                if local_hy:
+                    self.code2sector.update(local_hy)
+                    self.ok = True
             except Exception:
-                self.ok = False
+                pass
 
     def get(self, code: str) -> str:
         return self.code2sector.get(str(code).zfill(6), "未分类")

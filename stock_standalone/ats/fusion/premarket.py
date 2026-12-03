@@ -41,20 +41,10 @@ _CANDIDATES = (
 
 def _find_premarket_path() -> Optional[str]:
     try:
-        from sys_utils import get_app_root
-        cand = os.path.join(get_app_root(), "JSONData", "tdx_last_df.h5")
-        if os.path.exists(cand):
-            return cand
+        from ats.fusion.sector import resolve_h5_path
+        return resolve_h5_path("tdx_last_df", _CANDIDATES)
     except Exception:
-        pass
-    try:
-        from JohnsonUtil import commonTips as cct  # type: ignore
-        p = cct.get_run_path_tdx_Path("tdx_last_df")
-        if p and os.path.exists(p):
-            return p
-    except Exception:
-        pass
-    return next((p for p in _CANDIDATES if os.path.exists(p)), None)
+        return next((p for p in _CANDIDATES if os.path.exists(p)), None)
 
 
 class PremarketFeatures:

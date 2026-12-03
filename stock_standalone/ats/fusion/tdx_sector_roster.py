@@ -18,10 +18,27 @@ _LOCK = threading.Lock()
 _WORKERS = {}
 
 
-def download_roster(api):
-    """分块严格校验长度和服务端 MD5；400 股上限的板块不作为完整成分。"""
+def _parse_block_dat(data: bytes):
+    """解析通达信 block_gn.dat / block_fg.dat 二进制数据，返回 (groups, capped, sha256)。"""
     from pytdx.reader.block_reader import BlockReader, BlockReader_TYPE_GROUP
 
+    rows = BlockReader().get_data(bytearray(data), BlockReader_TYPE_GROUP)
+    groups, capped = {}, []
+    for row in rows:
+        sector = str(row['blockname']).strip()
+        count = int(row['stock_count'])
+        if not sector or sector in groups or sector in capped or not 0 <= count <= 400:
+            raise ValueError('通达信板块名册结构异常')
+        codes = [c for c in str(row['code_list']).split(',') if _CODE.fullmatch(c)]
+        if count >= 400:
+            capped.append(sector)
+        elif codes:
+            groups[sector] = sorted(set(codes))
+    return groups, sorted(capped), hashlib.sha256(data).hexdigest()
+
+
+def download_roster(api):
+    """分块严格校验长度和服务端 MD5；400 股上限的板块不作为完整成分。"""
     name = 'block_gn.dat'
     meta = api.get_block_info_meta(name)
     if not meta:
@@ -40,21 +57,10 @@ def download_roster(api):
     data = b''.join(pieces)
     if hashlib.md5(data).hexdigest() != digest:
         raise ValueError('通达信板块摘要不匹配')
-    rows = BlockReader().get_data(bytearray(data), BlockReader_TYPE_GROUP)
-    groups, capped = {}, []
-    for row in rows:
-        sector = str(row['blockname']).strip()
-        count = int(row['stock_count'])
-        if not sector or sector in groups or sector in capped or not 0 <= count <= 400:
-            raise ValueError('通达信板块名册结构异常')
-        codes = [c for c in str(row['code_list']).split(',') if _CODE.fullmatch(c)]
-        if count >= 400:
-            capped.append(sector)
-        elif codes:
-            groups[sector] = sorted(set(codes))
+    groups, capped, sha256_hex = _parse_block_dat(data)
     if len(groups) < _MIN_GROUPS or len({c for group in groups.values() for c in group}) < _MIN_EQUITIES:
         raise ValueError('通达信板块覆盖不足')
-    return {'groups': groups, 'capped': sorted(capped), 'sha256': hashlib.sha256(data).hexdigest()}
+    return {'groups': groups, 'capped': capped, 'sha256': sha256_hex}
 
 
 def _content_hash(groups, capped, captured_at, name_source):
@@ -144,6 +150,126 @@ def load_prior_roster(root, day):
     return None
 
 
+def find_tdx_hq_cache_dir():
+    """按 global.ini 自适应配置定位真实存在的通达信 T0002/hq_cache 目录。"""
+    try:
+        from JohnsonUtil import commonTips as cct
+        candidates = []
+        main_dir = cct.get_tdx_dir()
+        if main_dir:
+            candidates.append(main_dir)
+        for d in cct.get_all_valid_tdx_dirs():
+            if d and d not in candidates:
+                candidates.append(d)
+        for base in candidates:
+            hq = Path(base) / 'T0002' / 'hq_cache'
+            if hq.is_dir() and any((hq / fn).is_file() for fn in ('block_gn.dat', 'tdxzs3.cfg', 'tdxhy.cfg')):
+                return hq
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_names_from_cfg(data: dict, cfg_path: Path, source_label: str) -> dict:
+    """使用本地 tdxzs3.cfg 还原板块简称（不强制 14 天时效，适用于迁移自愈重建）。"""
+    try:
+        aliases = {}
+        for line in cfg_path.read_text(encoding='gbk', errors='ignore').splitlines():
+            parts = line.split('|')
+            if len(parts) >= 6 and parts[2] in ('4', '5') and parts[0].strip() and parts[5].strip():
+                aliases.setdefault(parts[5].strip(), set()).add(parts[0].strip())
+        old_names = set(data['groups']) | set(data['capped'])
+        proposed = {name: next(iter(aliases[name])) for name in old_names
+                    if name in aliases and len(aliases[name]) == 1}
+        reverse = {}
+        for name in old_names:
+            resolved = proposed.get(name, name)
+            reverse.setdefault(resolved, []).append(name)
+        resolved = {name: proposed.get(name, name) if len(reverse[proposed.get(name, name)]) == 1 else name
+                    for name in old_names}
+        return dict(
+            data,
+            groups={resolved[k]: v for k, v in data['groups'].items()},
+            capped=sorted(resolved[k] for k in data['capped']),
+            name_source=source_label,
+        )
+    except (OSError, UnicodeError, ValueError):
+        return dict(data, name_source=source_label)
+
+
+def load_local_tdx_block_roster(hq_cache_dir=None):
+    """直接从本地通达信 T0002/hq_cache/block_gn.dat（及 block_fg.dat）重建概念名册。"""
+    hq = Path(hq_cache_dir) if hq_cache_dir else find_tdx_hq_cache_dir()
+    if hq is None:
+        return None
+    gn_path = hq / 'block_gn.dat'
+    if not gn_path.is_file():
+        return None
+    try:
+        raw = gn_path.read_bytes()
+        groups, capped, sha256_hex = _parse_block_dat(raw)
+        fg_path = hq / 'block_fg.dat'
+        if fg_path.is_file():
+            try:
+                fg_groups, fg_capped, _ = _parse_block_dat(fg_path.read_bytes())
+                for k, v in fg_groups.items():
+                    if k not in groups and v:
+                        groups[k] = v
+                for k in fg_capped:
+                    if k not in capped and k not in groups:
+                        capped.append(k)
+                capped = sorted(set(capped))
+            except Exception:
+                pass
+        if not groups:
+            return None
+        captured = datetime.fromtimestamp(gn_path.stat().st_mtime)
+        data = {'groups': groups, 'capped': capped, 'sha256': sha256_hex}
+        cfg_path = hq / 'tdxzs3.cfg'
+        if cfg_path.is_file():
+            data = _resolve_names_from_cfg(data, cfg_path, f'本地通达信板块 ({hq})')
+        else:
+            data['name_source'] = f'本地通达信板块 ({hq})'
+        data['captured_at'] = captured.isoformat(timespec='seconds')
+        return data
+    except Exception:
+        return None
+
+
+def load_local_tdx_industry_map(hq_cache_dir=None) -> dict:
+    """从本地通达信 tdxhy.cfg + tdxzs3.cfg 解析 {code: 行业名称}。"""
+    hq = Path(hq_cache_dir) if hq_cache_dir else find_tdx_hq_cache_dir()
+    if hq is None:
+        return {}
+    hy_path = hq / 'tdxhy.cfg'
+    zs_path = hq / 'tdxzs3.cfg'
+    if not hy_path.is_file() or not zs_path.is_file():
+        return {}
+    try:
+        hy_names = {}
+        for line in zs_path.read_text(encoding='gbk', errors='ignore').splitlines():
+            parts = line.split('|')
+            if len(parts) >= 6 and parts[2] == '2' and parts[0].strip() and parts[5].strip():
+                hy_names[parts[5].strip()] = parts[0].strip()
+        out = {}
+        for line in hy_path.read_text(encoding='gbk', errors='ignore').splitlines():
+            parts = line.split('|')
+            if len(parts) < 3:
+                continue
+            code = str(parts[1]).strip().zfill(6)
+            if not _CODE.fullmatch(code):
+                continue
+            hy_code = str(parts[2]).strip()
+            if not hy_code:
+                continue
+            name = hy_names.get(hy_code) or hy_names.get(hy_code[:5]) or ''
+            if name:
+                out[code] = name
+        return out
+    except Exception:
+        return {}
+
+
 def _fetch_once(root):
     from pytdx.hq import TdxHq_API
     from ats.tdx_realtime_fetcher import FALLBACK_TDX_HOSTS
@@ -156,9 +282,11 @@ def _fetch_once(root):
                 data = download_roster(api)
                 captured = datetime.now()
                 try:
-                    from JohnsonUtil import commonTips as cct
-                    name_path = Path(cct.get_tdx_dir()) / 'T0002' / 'hq_cache' / 'tdxzs3.cfg'
-                    data = apply_local_names(data, name_path, captured)
+                    hq_dir = find_tdx_hq_cache_dir()
+                    if hq_dir is not None:
+                        data = apply_local_names(data, hq_dir / 'tdxzs3.cfg', captured)
+                    else:
+                        data['name_source'] = '通达信简称（名称表不可用）'
                 except Exception as exc:
                     import logging
                     logging.getLogger(__name__).debug('通达信名称表不可用: %s', exc)
@@ -175,6 +303,26 @@ def _fetch_once(root):
     if last_error:
         raise last_error
     raise ConnectionError('通达信板块主站不可用')
+
+
+def ensure_prior_roster(root, day, *, allow_network: bool = True):
+    """确保至少存在一份可用通达信概念名册：先查快照，再查本地 TDX 目录，最后按需联网拉取并落盘。"""
+    existing = load_prior_roster(root, day)
+    if existing:
+        return existing
+    local_data = load_local_tdx_block_roster()
+    if local_data and len(local_data.get('groups') or {}) >= _MIN_GROUPS:
+        return local_data
+    if allow_network:
+        try:
+            _fetch_once(root)
+            net_tomorrow = (datetime.now().date() + timedelta(days=1)).isoformat()
+            fetched = load_prior_roster(root, day) or load_prior_roster(root, net_tomorrow)
+            if fetched:
+                return fetched
+        except Exception:
+            pass
+    return local_data
 
 
 def schedule_refresh(root):
