@@ -155,7 +155,7 @@ def _quote_chunks(api: Any, stocks: Sequence[Mapping[str, Any]]) -> List[Dict[st
 def _connect_background_api() -> Any:
     """Create a dedicated TDX socket; never hold the live fetcher's lock during bulk I/O."""
     from pytdx.hq import TdxHq_API
-    from ats.tdx_realtime_fetcher import FALLBACK_TDX_HOSTS, TDXRealtimeFetcher
+    from ats.tdx_realtime_fetcher import FALLBACK_TDX_HOSTS, TDXRealtimeFetcher, get_all_tdx_hosts
 
     fetcher = TDXRealtimeFetcher.get_instance()
     with fetcher._conn_lock:
@@ -163,7 +163,11 @@ def _connect_background_api() -> Any:
     hosts = []
     if preferred:
         hosts.append(("当前活跃主站", preferred[1], preferred[2]))
-    hosts.extend(host for host in FALLBACK_TDX_HOSTS if host not in hosts)
+    try:
+        pool = get_all_tdx_hosts(include_full=False)[:8] or FALLBACK_TDX_HOSTS
+    except Exception:
+        pool = FALLBACK_TDX_HOSTS
+    hosts.extend(host for host in pool if host not in hosts)
     for _name, ip, port in hosts:
         api = TdxHq_API(heartbeat=False)
         try:

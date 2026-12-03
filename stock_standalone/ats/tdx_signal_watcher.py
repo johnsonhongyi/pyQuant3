@@ -54,13 +54,41 @@ TDX_PERIOD_MAP = {
 }
 
 
+def _resolve_adaptive_file(configured_path: str, filename: str) -> str:
+    """优先使用配置路径；迁移后若不存在，则在有效 TDX 目录、程序根目录及 RAMDisk 中自适应探测同名文件。"""
+    if configured_path and os.path.isfile(configured_path):
+        return configured_path
+    candidates = []
+    try:
+        for tdx_dir in cct.get_all_valid_tdx_dirs():
+            candidates.append(os.path.join(tdx_dir, filename))
+            candidates.append(os.path.join(tdx_dir, 'T0002', filename))
+    except Exception:
+        pass
+    try:
+        from sys_utils import get_app_root
+        candidates.append(os.path.join(get_app_root(), filename))
+    except Exception:
+        pass
+    try:
+        ram = cct.get_ramdisk_dir()
+        if ram:
+            candidates.append(os.path.join(ram, filename))
+    except Exception:
+        pass
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return os.path.normpath(cand)
+    return configured_path
+
+
 def load_ordermon_flag_map(ini_path=None) -> dict:
     """从 OrderMon.ini 读取 [FlagConfig] 信号代码与中文描述映射 (支持多编码与容错降级)"""
     flag_map = DEFAULT_FLAG_MAP.copy()
     if ini_path is None:
-        ini_path = cct.get_ordermon_ini_path()
+        ini_path = _resolve_adaptive_file(cct.get_ordermon_ini_path(), 'OrderMon.ini')
 
-    if not os.path.exists(ini_path):
+    if not ini_path or not os.path.exists(ini_path):
         return flag_map
 
     parsed_ok = False
@@ -216,7 +244,7 @@ class TdxSignalWatcher(QThread):
 
         while self.running:
             try:
-                sig_path = cct.get_tdx_signal_path()
+                sig_path = _resolve_adaptive_file(cct.get_tdx_signal_path(), 'TdxSignal.txt')
                 
                 # 若监听路径变动，重置 offset 与 initial_load 标记
                 if sig_path != self._last_file_path:

@@ -272,10 +272,14 @@ def load_local_tdx_industry_map(hq_cache_dir=None) -> dict:
 
 def _fetch_once(root):
     from pytdx.hq import TdxHq_API
-    from ats.tdx_realtime_fetcher import FALLBACK_TDX_HOSTS
+    from ats.tdx_realtime_fetcher import FALLBACK_TDX_HOSTS, get_all_tdx_hosts
 
+    try:
+        hosts = get_all_tdx_hosts(include_full=False)[:6] or FALLBACK_TDX_HOSTS[:3]
+    except Exception:
+        hosts = FALLBACK_TDX_HOSTS[:3]
     last_error = None
-    for _name, host, port in FALLBACK_TDX_HOSTS[:3]:
+    for _name, host, port in hosts:
         api = TdxHq_API(heartbeat=False, raise_exception=True)
         try:
             if api.connect(host, port, time_out=1.5):
