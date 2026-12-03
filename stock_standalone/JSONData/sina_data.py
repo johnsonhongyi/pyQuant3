@@ -274,6 +274,24 @@ class Sina:
     _MEM_CACHE = _get_shared_res('_HG_SINA_HDF5_MEM_CACHE', dict)
     _LOAD_LOCK = _get_shared_res('_HG_SINA_HDF5_LOAD_LOCK', threading.RLock)
     _LOADING_ST = _get_shared_res('_HG_SINA_HDF5_LOADING', dict)
+    _NET_FETCH_LOCK = _get_shared_res('_HG_SINA_NET_FETCH_LOCK', threading.RLock)
+    _BLOCK_STATE = _get_shared_res('_HG_SINA_BLOCK_STATE', lambda: {'blocked_until': 0.0, 'reason': ''})
+    _HTTP_CONCURRENCY = 4
+    _BLOCK_COOLDOWN_SEC = 60.0
+
+    @classmethod
+    def _is_circuit_open(cls) -> bool:
+        now = time.monotonic()
+        return now < float(cls._BLOCK_STATE.get('blocked_until', 0.0))
+
+    @classmethod
+    def _trip_circuit_breaker(cls, reason: str, cooldown_sec: Optional[float] = None) -> None:
+        sec = cls._BLOCK_COOLDOWN_SEC if cooldown_sec is None else float(cooldown_sec)
+        until = time.monotonic() + sec
+        if until > float(cls._BLOCK_STATE.get('blocked_until', 0.0)):
+            cls._BLOCK_STATE['blocked_until'] = until
+            cls._BLOCK_STATE['reason'] = reason
+            log.warning(f"[SINA-CIRCUIT-BREAKER] 触发风控/限流熔断 ({reason})，冷却 {sec:.0f}s 内跳过实时请求")
 
     grep_stock_detail: re.Pattern
     sina_stock_api: str
@@ -1099,17 +1117,51 @@ class Sina:
 
 
     # https://github.com/jinrongxiaoe/easyquotation
-    async def get_stocks_by_range(self, index: int, session: aiohttp.ClientSession, max_retries: int = 1) -> Optional[str]:
+    async def get_stocks_by_range(
+        self,
+        index: int,
+        session: aiohttp.ClientSession,
+        max_retries: int = 1,
+        sem: Optional[asyncio.Semaphore] = None,
+    ) -> Optional[str]:
         if index >= len(self.stock_list):
+            return None
+        if self._is_circuit_open():
             return None
         url = self.sina_stock_api + self.stock_list[index]
         for attempt in range(max_retries + 1):
+            if self._is_circuit_open():
+                return None
             try:
-                async with session.get(url=url, headers=self.sinaheader) as response:
-                    response.encoding = self.encoding
-                    result = await response.text()
-                    if result:
-                        return result
+                if sem is not None:
+                    async with sem:
+                        if index > 0 and attempt == 0:
+                            await asyncio.sleep(0.03 * (index % self._HTTP_CONCURRENCY))
+                        async with session.get(url=url, headers=self.sinaheader) as response:
+                            status = response.status
+                            if status in (403, 429, 456):
+                                self._trip_circuit_breaker(f"HTTP {status} on chunk {index}")
+                                return None
+                            if status != 200:
+                                log.warning("Sina chunk %d HTTP %d" % (index, status))
+                                return None
+                            response.encoding = self.encoding
+                            result = await response.text()
+                            if result:
+                                return result
+                else:
+                    async with session.get(url=url, headers=self.sinaheader) as response:
+                        status = response.status
+                        if status in (403, 429, 456):
+                            self._trip_circuit_breaker(f"HTTP {status} on chunk {index}")
+                            return None
+                        if status != 200:
+                            log.warning("Sina chunk %d HTTP %d" % (index, status))
+                            return None
+                        response.encoding = self.encoding
+                        result = await response.text()
+                        if result:
+                            return result
             except (aiohttp.ClientError, asyncio.TimeoutError, asyncio.CancelledError) as e:
                 clean_err = cct.format_clean_error(e)
                 if attempt < max_retries:
@@ -1124,9 +1176,10 @@ class Sina:
         return None
 
     async def _fetch_all_stocks(self, session: aiohttp.ClientSession):
-        tasks = [self.get_stocks_by_range(i, session) for i in range(self.request_num)]
+        sem = asyncio.Semaphore(self._HTTP_CONCURRENCY)
+        tasks = [self.get_stocks_by_range(i, session, sem=sem) for i in range(self.request_num)]
         if not tasks:
-            tasks = [self.get_stocks_by_range(0, session)]
+            tasks = [self.get_stocks_by_range(0, session, sem=sem)]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         valid_results = []
         err_count = 0
@@ -1139,6 +1192,8 @@ class Sina:
 
         self.stock_data = valid_results
         if len(valid_results) == 0 and len(tasks) > 0:
+            if self._is_circuit_open():
+                raise IOError(f"Sina rate-limited ({self._BLOCK_STATE.get('reason', 'blocked')})")
             raise IOError("All Sina quote chunks failed to respond")
 
     def _get_or_load_multiindex_hist(self, h5_mi_fname: str, h5_mi_table: str) -> pd.DataFrame:
@@ -1284,55 +1339,84 @@ class Sina:
         return df_final
 
     def get_stock_data(self, retry_count: int = 3, pause: float = 0.05) -> pd.DataFrame:
+        if self._is_circuit_open():
+            df_empty = pd.DataFrame()
+            df_empty.attrs['__error__'] = {
+                "code": "SINA_RATE_LIMITED",
+                "exc_type": "ConnectionAbortedError",
+                "exc_msg": str(self._BLOCK_STATE.get('reason', 'Sina circuit breaker open')),
+            }
+            return df_empty
+
         last_exc = None
-        for attempt in range(retry_count):
-            self.stock_data = []
-            if attempt > 0:
-                time.sleep(pause * (attempt + 1))
-            try:
+        with self._NET_FETCH_LOCK:
+            if self._is_circuit_open():
+                df_empty = pd.DataFrame()
+                df_empty.attrs['__error__'] = {
+                    "code": "SINA_RATE_LIMITED",
+                    "exc_type": "ConnectionAbortedError",
+                    "exc_msg": str(self._BLOCK_STATE.get('reason', 'Sina circuit breaker open')),
+                }
+                return df_empty
+
+            for attempt in range(retry_count):
+                self.stock_data = []
+                if attempt > 0:
+                    if self._is_circuit_open():
+                        break
+                    time.sleep(min(2.0, max(0.2, pause) * (2 ** attempt)))
                 try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_closed():
+                    try:
+                        loop = asyncio.get_event_loop()
+                        if loop.is_closed():
+                            loop = asyncio.new_event_loop()
+                            asyncio.set_event_loop(loop)
+                    except RuntimeError:
                         loop = asyncio.new_event_loop()
                         asyncio.set_event_loop(loop)
-                except RuntimeError:
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
 
-                remaining = max(1.0, getattr(self, '_task_deadline', time.monotonic() + 15) - time.monotonic())
-                timeout_cfg = aiohttp.ClientTimeout(
-                    total=min(15.0, remaining),
-                    connect=min(8.0, remaining),
-                    sock_read=min(12.0, remaining)
-                )
-                async def run():
-                    async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
-                        await self._fetch_all_stocks(session)
+                    remaining = max(1.0, getattr(self, '_task_deadline', time.monotonic() + 15) - time.monotonic())
+                    timeout_cfg = aiohttp.ClientTimeout(
+                        total=min(15.0, remaining),
+                        connect=min(8.0, remaining),
+                        sock_read=min(12.0, remaining)
+                    )
+                    async def run():
+                        connector = aiohttp.TCPConnector(limit=self._HTTP_CONCURRENCY)
+                        async with aiohttp.ClientSession(timeout=timeout_cfg, connector=connector) as session:
+                            await self._fetch_all_stocks(session)
 
-                loop.run_until_complete(run())
-                log.debug('get_stock_data_loop succeeded')
+                    loop.run_until_complete(run())
+                    log.debug('get_stock_data_loop succeeded')
 
-                df = self.format_response_data()
-                if df is not None:
-                    if not df.empty:
-                        df = self.fill_other_data(df)
-                        return self._filter_suspended(df)
-                    else:
-                        log.debug("get_stock_data attempt %d: format_response_data returned empty" % (attempt + 1))
-            except Exception as e:
-                last_exc = e
-                clean_err = cct.format_clean_error(e)
-                log.warning("get_stock_data attempt %d/%d failed: %s" % (attempt + 1, retry_count, clean_err))
+                    df = self.format_response_data()
+                    if df is not None:
+                        if not df.empty:
+                            df = self.fill_other_data(df)
+                            return self._filter_suspended(df)
+                        else:
+                            log.debug("get_stock_data attempt %d: format_response_data returned empty" % (attempt + 1))
+                            # 非空原始文本却解析出 0 条行情，大概率被返回风控/拦截页，触发短暂冷却避免死磕
+                            if self.stock_data:
+                                self._trip_circuit_breaker("empty parsed rows from non-empty response", cooldown_sec=30.0)
+                                break
+                except Exception as e:
+                    last_exc = e
+                    clean_err = cct.format_clean_error(e)
+                    log.warning("get_stock_data attempt %d/%d failed: %s" % (attempt + 1, retry_count, clean_err))
+                    if self._is_circuit_open():
+                        break
 
-        clean_last = cct.format_clean_error(last_exc) if last_exc else ct.NETWORK_URL_ERROR_MSG
+        clean_last = cct.format_clean_error(last_exc) if last_exc else (
+            str(self._BLOCK_STATE.get('reason')) if self._is_circuit_open() else ct.NETWORK_URL_ERROR_MSG
+        )
         log.error("get_stock_data: all %d attempts failed. Last error: %s" % (retry_count, clean_last))
         df_empty = pd.DataFrame()
-        if last_exc:
-            df_empty.attrs['__error__'] = {
-                "code": "SINA_NETWORK_TIMEOUT",
-                "exc_type": type(last_exc).__name__,
-                "exc_msg": clean_last,
-            }
+        df_empty.attrs['__error__'] = {
+            "code": "SINA_RATE_LIMITED" if self._is_circuit_open() else "SINA_NETWORK_TIMEOUT",
+            "exc_type": type(last_exc).__name__ if last_exc else "ConnectionAbortedError",
+            "exc_msg": clean_last,
+        }
         return df_empty
 
     def ensure_code_ticktime_index(self,df: pd.DataFrame, name='df'):
@@ -1534,7 +1618,8 @@ class Sina:
 #        print list_s
         # df = pd.DataFrame.from_dict(stock_dict,columns=ct.SINA_Total_Columns)
         if len(list_s) == 0:
-            log.error("Sina Url error:%s" % (self.sina_stock_api + ','.join(self.stock_codes[:2])))
+            sample_codes = self.stock_with_exchange_list[:2] if getattr(self, 'stock_with_exchange_list', None) else self.stock_codes[:2]
+            log.error("Sina Url error:%s" % (self.sina_stock_api + ','.join(sample_codes)))
             return pd.DataFrame() # Robust check for empty results
 
         df = pd.DataFrame(list_s, columns=ct.SINA_Total_Columns)
@@ -1957,10 +2042,27 @@ class Sina:
         if len(self.stock_codes) == 0:
             log.error("self.stock_codes is empty for code:%s" % code)
             return pd.DataFrame()
-            
+        if self._is_circuit_open():
+            df_empty = pd.DataFrame()
+            df_empty.attrs['__error__'] = {
+                "code": "SINA_RATE_LIMITED",
+                "exc_type": "ConnectionAbortedError",
+                "exc_msg": str(self._BLOCK_STATE.get('reason', 'Sina circuit breaker open')),
+            }
+            return df_empty
+
         self.url = self.sina_stock_api + ','.join(self.stock_codes)
         log.info("stock_list:%s" % self.url[:30])
         response = requests.get(self.url, headers=self.sinaheader, timeout=(3.0, 10.0))
+        if response.status_code in (403, 429, 456):
+            self._trip_circuit_breaker(f"HTTP {response.status_code} on get_stock_code_data")
+            df_empty = pd.DataFrame()
+            df_empty.attrs['__error__'] = {
+                "code": "SINA_RATE_LIMITED",
+                "exc_type": "HTTPError",
+                "exc_msg": f"HTTP {response.status_code}",
+            }
+            return df_empty
         response.encoding = self.encoding
         self.stock_data.append(response.text)
         self.dataframe = self.format_response_data(index)
@@ -2025,12 +2127,29 @@ class Sina:
 
             if len(self.stock_codes) == 0:
                 log.error("self.stock_codes is empty for ulist:%s" % ulist)
-            
+            if self._is_circuit_open():
+                df_empty = pd.DataFrame()
+                df_empty.attrs['__error__'] = {
+                    "code": "SINA_RATE_LIMITED",
+                    "exc_type": "ConnectionAbortedError",
+                    "exc_msg": str(self._BLOCK_STATE.get('reason', 'Sina circuit breaker open')),
+                }
+                return df_empty
+
             url_local = self.sina_stock_api + ','.join(self.stock_codes)
             log.info("stock_list:%s" % url_local[:30])
             response = requests.get(url_local, headers=self.sinaheader, timeout=(3.0, 10.0))
-            if force_network and getattr(response, 'status_code', None) == 429:
-                response.raise_for_status()
+            if getattr(response, 'status_code', None) in (403, 429, 456):
+                self._trip_circuit_breaker(f"HTTP {response.status_code} on get_stock_list_data")
+                if force_network and response.status_code == 429:
+                    response.raise_for_status()
+                df_empty = pd.DataFrame()
+                df_empty.attrs['__error__'] = {
+                    "code": "SINA_RATE_LIMITED",
+                    "exc_type": "HTTPError",
+                    "exc_msg": f"HTTP {response.status_code}",
+                }
+                return df_empty
             response.encoding = self.encoding
             self.stock_data.append(response.text)
             self.dataframe = self.format_response_data(index)
