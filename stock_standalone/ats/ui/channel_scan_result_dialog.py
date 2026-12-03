@@ -585,7 +585,16 @@ class ChannelReversalScanResultDialog(QWidget):
         except Exception:
             pass
 
-        # 尝试从 global.ini 或常用路径探测
+        try:
+            from JohnsonUtil import commonTips as cct
+            for root in cct.get_all_valid_tdx_dirs():
+                blk_dir = os.path.join(root, "T0002", "blocknew")
+                if os.path.exists(blk_dir):
+                    return blk_dir
+        except Exception:
+            pass
+
+        # 兜底常用路径探测
         candidate_paths = [
             r"D:\MacTools\WinTools\new_tdx2\T0002\blocknew",
             r"D:\Quant\new_tdx2\T0002\blocknew",

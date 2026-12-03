@@ -79,10 +79,11 @@ class StockSender:
         self._worker_start_lock = threading.Lock()
 
     def _discover_targets(self):
-        self.load_ths_code()
-        self.find_tdx_window()
-        self.find_ths_window()
-        self.find_dfcf_handle()
+        for fn in (self.load_ths_code, self.find_tdx_window, self.find_ths_window, self.find_dfcf_handle):
+            try:
+                fn()
+            except Exception:
+                pass
         self._discovery_pending = False
 
     def close(self):
@@ -405,17 +406,49 @@ class StockSender:
 
     # ----------------- 查找窗口 ----------------- #
     def find_tdx_window(self):
+        visible_hwnds = []
+        hidden_hwnds = []
+
         def enum_callback(hwnd, lparam):
-            title_buf = ctypes.create_unicode_buffer(256)
-            GetWindowTextW(hwnd, title_buf, 255)
-            cls_buf = ctypes.create_unicode_buffer(256)
-            GetClassNameW(hwnd, cls_buf, 255)
-            if "TdxW_MainFrame_Class" in cls_buf.value:
-                self.tdx_window_handle = hwnd
-                return False
+            try:
+                cls_buf = ctypes.create_unicode_buffer(256)
+                GetClassNameW(hwnd, cls_buf, 255)
+                if "TdxW_MainFrame_Class" in cls_buf.value:
+                    if win32gui.IsWindowVisible(hwnd):
+                        visible_hwnds.append(hwnd)
+                    else:
+                        hidden_hwnds.append(hwnd)
+            except Exception:
+                pass
             return True
-        enum_proc = WNDENUMPROC(enum_callback)
-        user32.EnumWindows(enum_proc, 0)
+
+        try:
+            enum_proc = WNDENUMPROC(enum_callback)
+            user32.EnumWindows(enum_proc, 0)
+        except Exception:
+            pass
+
+        candidates = visible_hwnds or hidden_hwnds
+        if not candidates:
+            return
+        if len(candidates) > 1:
+            try:
+                from JohnsonUtil import commonTips as cct
+                tdx_dir = cct.get_tdx_dir() if hasattr(cct, "get_tdx_dir") else ""
+                if tdx_dir:
+                    norm_tdx = os.path.normcase(os.path.normpath(tdx_dir))
+                    for hwnd in candidates:
+                        try:
+                            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                            exe_path = psutil.Process(pid).exe()
+                            if exe_path and os.path.normcase(os.path.normpath(exe_path)).startswith(norm_tdx):
+                                self.tdx_window_handle = hwnd
+                                return
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+        self.tdx_window_handle = candidates[0]
 
     def ths_prc_hwnd(self):
         """

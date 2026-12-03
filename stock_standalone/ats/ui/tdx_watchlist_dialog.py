@@ -593,9 +593,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             legacy = config.get('tdx_watchlist_selected_path')
             selected_paths = paths if legacy == '' and isinstance(paths, list) else [legacy]
         if isinstance(paths, list):
+            selected_set = {p for p in selected_paths if isinstance(p, str)}
             for path in paths:
                 if isinstance(path, str) and path:
-                    self._append_path(path, checked=path in selected_paths)
+                    resolved = self._remap_migrated_block_path(path)
+                    checked = (path in selected_set) or (resolved in selected_set)
+                    self._append_path(resolved, checked=checked)
         add = QPushButton('添加…')
         self.remove_path_button = QPushButton('移除已选')
         add.clicked.connect(self._add_path)
@@ -1217,6 +1220,32 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 self._reevaluate_current_result()
             else:
                 self._present_result(result)
+
+    @staticmethod
+    def _remap_migrated_block_path(path: str) -> str:
+        """迁移后若旧机器绝对 .blk 路径失效，自动按文件名重映射到当前 global.ini 自适应的 blocknew 目录。"""
+        if not path or os.path.isfile(path):
+            return path
+        fname = os.path.basename(path)
+        if not fname:
+            return path
+        candidates = []
+        try:
+            d = cct.get_tdx_dir_blocknew()
+            if d:
+                candidates.append(d)
+        except Exception:
+            pass
+        try:
+            for root in cct.get_all_valid_tdx_dirs():
+                candidates.append(os.path.join(root, 'T0002', 'blocknew'))
+        except Exception:
+            pass
+        for bdir in candidates:
+            cand = os.path.normpath(os.path.join(bdir, fname))
+            if os.path.isfile(cand):
+                return cand
+        return path
 
     def _append_path(self, path, *, checked=False):
         if path in self._block_actions:

@@ -3742,19 +3742,19 @@ class ATSMainWindow(QMainWindow):
         last_date = getattr(self, "_last_linked_date", None)
         
         # 遵循系统底层联动逻辑：同样的 code (且日期一致) 绝不重复触发物理联动 (除非 force=True)
-        if not force and last_code == code_clean and last_date == date:
+        if not force and last_code == c_digits and last_date == date:
             return
             
         # 150ms 快速时间防抖，防止多重绑定信号引起重复联动导致 TDX/THS 闪烁
         if not force and (now - last_time) < 0.15:
             return
             
-        self._last_linked_code = code_clean
+        self._last_linked_code = c_digits
         self._last_linked_time = now
         self._last_linked_date = date
         
         date_tip = f" (日期: {date})" if date else ""
-        self.status_bar.showMessage(f"🔗 [联动] 推送股票 {code_clean} {name}{date_tip} (已同步可视化及外部交易终端)")
+        self.status_bar.showMessage(f"🔗 [联动] 推送股票 {c_digits} {name}{date_tip} (已同步可视化及外部交易终端)")
         
         # 1. 异步向 26668 发送切换个股 socket 指令 (VIS 联动)
         if hasattr(self, 'cb_vis') and self.cb_vis.isChecked():
@@ -3767,15 +3767,15 @@ class ATSMainWindow(QMainWindow):
                 try:
                     from global_favorites import GlobalFavoriteManager
                     fav_mgr = GlobalFavoriteManager()
-                    if code_clean in fav_mgr.get_favorite_stocks():
-                        target_date = fav_mgr.get_favorite_stock_date(code_clean)
+                    if c_digits in fav_mgr.get_favorite_stocks():
+                        target_date = fav_mgr.get_favorite_stock_date(c_digits)
                 except Exception:
                     pass
             
             if target_date:
-                cmd_str = f"TIME_LINK|{code_clean}|{target_date}|label={label_tag}"
+                cmd_str = f"TIME_LINK|{c_digits}|{target_date}|label={label_tag}"
             else:
-                cmd_str = f"CODE|{code_clean}"
+                cmd_str = f"CODE|{c_digits}"
             
             def send_switch(msg):
                 try:
@@ -3795,7 +3795,7 @@ class ATSMainWindow(QMainWindow):
             try:
                 from linkage_service import get_link_manager
                 flags = {'tdx': is_tdx, 'ths': is_ths, 'dfcf': False}
-                get_link_manager().push(code_clean, flags=flags, auto=False)
+                get_link_manager().push(c_digits, flags=flags, auto=False)
             except Exception as e:
                 print(f"[Linkage] External linkage failed: {e}")
 
@@ -6202,13 +6202,23 @@ class ATSMainWindow(QMainWindow):
         if not code_clean:
             return
 
-        # 优先使用项目标准的 StockSender 发送通道 (基于句柄消息投递与进程 Proxy 防卡死)
+        # 优先使用项目标准的 StockSender 发送通道，若尚未延迟初始化则直接走统一联动管理器
         if hasattr(self, 'sender') and self.sender is not None:
             try:
                 self.sender.send(code_clean)
                 return
             except Exception as e:
                 print(f"[ATSMainWindow] Standard StockSender send failed: {e}")
+
+        is_tdx = self.cb_tdx.isChecked() if hasattr(self, 'cb_tdx') else True
+        is_ths = self.cb_ths.isChecked() if hasattr(self, 'cb_ths') else True
+        if is_tdx or is_ths:
+            try:
+                from linkage_service import get_link_manager
+                get_link_manager().push(code_clean, flags={'tdx': is_tdx, 'ths': is_ths, 'dfcf': False}, auto=False)
+                return
+            except Exception as e:
+                print(f"[ATSMainWindow] Fallback LinkageManager push failed: {e}")
 
         # 兜底静默剪贴板注入
         try:
