@@ -4687,6 +4687,20 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             logger.error(f"[UI] 全量队列强制清理失败: {e}\n{traceback.format_exc()}")
 
     def wait_all_threads(self, timeout=0.5):
+        # 优先释放 asyncio 默认线程池（aiohttp DNS 等留下的 asyncio_0 非守护线程），避免退出时白等超时
+        try:
+            import asyncio
+            loop = asyncio.get_event_loop_policy().get_event_loop()
+            executor = getattr(loop, "_default_executor", None)
+            if executor is not None:
+                try:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    executor.shutdown(wait=False)
+                loop._default_executor = None
+        except Exception:
+            pass
+
         current = threading.current_thread()
         main = threading.main_thread()
         deadline = time.monotonic() + timeout
@@ -4700,13 +4714,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             if isinstance(t, threading._DummyThread):
                 logger.warning(f"[SKIP DummyThread] {t.name}")
                 continue
+            is_asyncio_pool = str(t.name).startswith("asyncio_")
             logger.info(f"[WAIT] Non-daemon thread: {t.name}")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            t.join(max(0.01, remaining))
+            t.join(min(0.15, remaining) if is_asyncio_pool else max(0.01, remaining))
             if t.is_alive():
-                logger.error(f"[STILL ALIVE] {t.name}")
+                if is_asyncio_pool:
+                    logger.debug(f"[STILL ALIVE - asyncio pool] {t.name}")
+                else:
+                    logger.error(f"[STILL ALIVE] {t.name}")
 
         # 2. 协作式等待活跃的 daemon 线程退出（在 _app_exiting 已置位的条件下，给予短暂收尾窗口）
         daemon_deadline = time.monotonic() + min(0.3, max(0.05, timeout / 2))
