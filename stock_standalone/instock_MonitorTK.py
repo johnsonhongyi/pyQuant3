@@ -139,13 +139,14 @@ def _run_eod_close_core(market: str = "all", force: bool = False, rewrite: bool 
         try:
             sample_obj = tdd.get_tdx_Exp_day_to_df("000002", dl=1)
             latest_tdx_date = ""
-            if isinstance(sample_obj, pd.Series) and not sample_obj.empty:
-                latest_tdx_date = str(sample_obj.get("date") or sample_obj.name or "")[:10]
-            elif isinstance(sample_obj, pd.DataFrame) and not sample_obj.empty:
-                if "date" in sample_obj.columns:
-                    latest_tdx_date = str(sample_obj["date"].iloc[-1])[:10]
+            if sample_obj is not None and not getattr(sample_obj, "empty", True):
+                if hasattr(sample_obj, "columns"):
+                    if "date" in sample_obj.columns:
+                        latest_tdx_date = str(sample_obj["date"].iloc[-1])[:10]
+                    else:
+                        latest_tdx_date = str(sample_obj.index[-1])[:10]
                 else:
-                    latest_tdx_date = str(sample_obj.index[-1])[:10]
+                    latest_tdx_date = str(sample_obj.get("date") or getattr(sample_obj, "name", "") or "")[:10]
             if latest_tdx_date:
                 verified_date = latest_tdx_date
         except Exception as ver_exc:
