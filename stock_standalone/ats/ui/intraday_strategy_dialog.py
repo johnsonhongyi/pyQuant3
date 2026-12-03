@@ -6504,7 +6504,10 @@ class SBCIntradayChartDialog(QWidget):
             | Qt.WindowType.WindowMinMaxButtonsHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self.setWindowTitle(f"📈 【{self.code} {get_cached_stock_name(self.code)}】SBC 实盘分时走势与关键阶梯基准图")
+        init_name = get_cached_stock_name(self.code)
+        if not init_name or init_name.startswith("个股_") or init_name == self.code:
+            init_name = resolve_stock_name(self.code, allow_heavy=False) or init_name
+        self.setWindowTitle(f"📈 【{self.code} {init_name}】SBC 实盘分时走势与关键阶梯基准图")
         self.setMinimumSize(480, 320) # 💡 合理的最小窗口尺寸保护，确保顶栏按钮与图元不被挤爆
         self.setStyleSheet("""
             SBCIntradayChartDialog, QWidget {
@@ -6542,7 +6545,7 @@ class SBCIntradayChartDialog(QWidget):
         tb_layout.setContentsMargins(1, 0, 1, 0)
         tb_layout.setSpacing(2)
 
-        self.lbl_title = QLabel(f"📊 {self.code} {get_cached_stock_name(self.code)}")
+        self.lbl_title = QLabel(f"📊 {self.code} {init_name}")
         self.lbl_title.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_title.setStyleSheet("font-size: 9pt; font-weight: bold; padding-right: 4px;")
         self.lbl_title.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
@@ -9269,6 +9272,8 @@ class SBCIntradayChartDialog(QWidget):
 
         # 更新窗口标题与标题栏
         st_name = get_cached_stock_name(c_clean)
+        if not st_name or st_name.startswith("个股_") or st_name == c_clean:
+            st_name = resolve_stock_name(c_clean, allow_heavy=False) or st_name
         self.setWindowTitle(f"📈 【{c_clean} {st_name}】SBC 实盘分时走势与关键阶梯基准图")
         self.lbl_title.setText(f"📊 {c_clean} {st_name}")
 

@@ -1060,20 +1060,99 @@ def _queue_name_cache():
     globals()['_stock_names_cache_bytes'] = None
 
 
+def _adaptive_top_all_paths() -> list:
+    paths = []
+    try:
+        from JohnsonUtil import commonTips as cct
+        for resolver in (
+            lambda: cct.get_ramdisk_path("top_all.h5"),
+            lambda: cct.get_run_path_tdx_Path("top_all"),
+            lambda: cct.get_run_path_tdx("top_all"),
+        ):
+            try:
+                p = resolver()
+                if p and p not in paths:
+                    paths.append(p)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    base_dir = get_app_root()
+    for p in (os.path.join(base_dir, 'top_all.h5'), os.path.join(get_base_path(), 'top_all.h5'), os.path.join(os.getcwd(), 'top_all.h5'), r'g:\top_all.h5'):
+        if p and p not in paths:
+            paths.append(p)
+    return paths
+
+
+def _load_names_from_local_tdx() -> dict:
+    """从自适应本地通达信 T0002/hq_cache/{sh,sz,bj}m.tnf 读取全市场证券名称。"""
+    names = {}
+    try:
+        from JohnsonUtil import commonTips as cct
+        dirs = cct.get_all_valid_tdx_dirs() if hasattr(cct, 'get_all_valid_tdx_dirs') else []
+        if not dirs and hasattr(cct, 'get_tdx_dir'):
+            d = cct.get_tdx_dir()
+            if d:
+                dirs = [d]
+        header_size, record_size = 50, 314
+        for root in dirs:
+            hq = os.path.join(root, 'T0002', 'hq_cache')
+            if not os.path.isdir(hq):
+                continue
+            market_prefixes = {
+                'shm.tnf': ('60', '68'),
+                'szm.tnf': ('00', '30'),
+                'bjm.tnf': ('43', '83', '87', '88', '92'),
+            }
+            for fn, prefixes in market_prefixes.items():
+                fp = os.path.join(hq, fn)
+                if not os.path.isfile(fp):
+                    continue
+                try:
+                    with open(fp, 'rb') as f:
+                        data = f.read()
+                    size = len(data)
+                    if size < header_size or (size - header_size) % record_size:
+                        continue
+                    for offset in range(header_size, size, record_size):
+                        raw_code = data[offset:offset + 6]
+                        if raw_code.isdigit():
+                            c_str = raw_code.decode('ascii', errors='ignore')
+                            if not c_str.startswith(prefixes):
+                                continue
+                            nm = data[offset + 23:offset + 39].split(b'\0', 1)[0].decode('gbk', errors='ignore').strip()
+                            if nm and not nm.isdigit() and not nm.startswith('个股_') and nm != c_str:
+                                names.setdefault(c_str, nm)
+                except Exception:
+                    continue
+            if len(names) >= 4000:
+                break
+    except Exception:
+        pass
+    return names
+
+
 def _load_name_cache():
     global _resolved_name_cache
     try:
-        path = os.path.join(get_app_root(), "datacsv", "stock_name_cache.json")
         from ats.bounded_evaluation_store import evaluation_store
-        data = evaluation_store.read(path, {})
-        if isinstance(data, dict):
-            for k, v in data.items():
-                v_str = str(v).strip()
-                k_str = str(k).strip().zfill(6)
-                if is_delisted_stock(k_str):
-                    continue
-                if v_str and not v_str.isdigit() and v_str != k_str:
-                    _resolved_name_cache[k_str] = v_str
+        candidate_roots = []
+        for r in (get_app_root(), get_base_path(), os.path.dirname(os.path.abspath(__file__)), os.getcwd()):
+            if r and r not in candidate_roots:
+                candidate_roots.append(r)
+        for root in candidate_roots:
+            path = os.path.join(root, "datacsv", "stock_name_cache.json")
+            data = evaluation_store.read(path, {})
+            if isinstance(data, dict) and data:
+                for k, v in data.items():
+                    v_str = str(v).strip()
+                    k_str = str(k).strip().zfill(6)
+                    if is_delisted_stock(k_str):
+                        continue
+                    if v_str and not v_str.startswith("个股_") and not v_str.isdigit() and v_str != k_str:
+                        _resolved_name_cache.setdefault(k_str, v_str)
+            if len(_resolved_name_cache) >= 4500:
+                break
     except Exception as e:
         logger.error(f"Failed to load stock name cache: {e}")
 
@@ -1110,9 +1189,8 @@ def _load_name_cache():
         # 如果 Sina Engine 失败了，尝试通过 top_all.h5 数据库一次性提取
         if not boostrap_success:
             try:
-                base_dir = get_app_root()
                 import pandas as pd
-                for path in [r'g:\top_all.h5', os.path.join(base_dir, 'top_all.h5'), os.path.join(os.getcwd(), 'top_all.h5')]:
+                for path in _adaptive_top_all_paths():
                     if os.path.exists(path):
                         from JSONData.tdx_hdf5_api import read_hdf_safe
                         df_top = read_hdf_safe(path, 'top_all')
@@ -1139,6 +1217,15 @@ def _load_name_cache():
             except Exception as e:
                 logger.warning(f"⚠ [NameCache Bootstrap] top_all.h5 bootstrap failed: {e}")
                 
+        # 若仍不足，使用本地通达信 T0002/hq_cache/{sh,sz,bj}m.tnf 兜底灌入全市场名称
+        if len(_resolved_name_cache) < 4500:
+            tdx_names = _load_names_from_local_tdx()
+            if tdx_names:
+                for k_clean, v_clean in tdx_names.items():
+                    if not is_delisted_stock(k_clean) and k_clean not in _resolved_name_cache:
+                        _resolved_name_cache[k_clean] = v_clean
+                boostrap_success = True
+
         # 3. 如果成功灌入了新名字，一次性把全部名字持久化写入 stock_name_cache.json
         if boostrap_success:
             try:
@@ -1241,7 +1328,7 @@ def resolve_stock_name(code_clean: str, *, cached_only: bool = False, allow_heav
     # 1. 优先从 top_all.h5 里面解析
     base_dir = get_app_root()
     import pandas as pd
-    for path in ([r'g:\top_all.h5', os.path.join(base_dir, 'top_all.h5'), os.path.join(os.getcwd(), 'top_all.h5')] if allow_heavy else ()):
+    for path in (_adaptive_top_all_paths() if allow_heavy else ()):
         if os.path.exists(path):
             try:
                 from JSONData.tdx_hdf5_api import read_hdf_safe
@@ -1319,6 +1406,14 @@ def resolve_stock_name(code_clean: str, *, cached_only: bool = False, allow_heav
                                 return h_name_clean
         except Exception as e:
             logger.warning(f"[resolve_stock_name] premarket_diagnose failed: {e}", exc_info=True)
+
+    # 3.5 从本地通达信 .tnf 证券表快速兜底
+    if code_clean.isdigit() and len(code_clean) == 6:
+        tdx_names = _load_names_from_local_tdx()
+        if code_clean in tdx_names:
+            nm_tdx = tdx_names[code_clean]
+            _save_to_name_cache(code_clean, nm_tdx)
+            return nm_tdx
 
     # 4. 终极网络兜底：通过新浪 API 联网拉取 (使用纯 HTTPConnection 避开 urllib proxy_bypass/socket.getfqdn 死锁卡顿)
     if code_clean.isdigit() and len(code_clean) == 6:

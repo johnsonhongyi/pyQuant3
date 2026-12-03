@@ -6582,18 +6582,18 @@ class MarketTideDialog(QDialog):
             and cur_rev is not None
             and cur_rev == self._last_ingested_rev
         ):
-            # 帧版本未变更：绝对零拷贝跳过 _read_host_df()，隐藏态放宽心跳穿透避免频繁唤醒后台线程池
+            # 帧版本未变更：隐藏态放宽心跳穿透避免频繁唤醒后台线程池；可见态保持 6s 心跳并同步最新宿主帧
             hb_sec = (
                 max(45.0, self._docked_refresh_interval_ms() / 1000.0)
                 if self.is_hidden_state
-                else 30.0
+                else 6.0
             )
             if (now_mono - self._last_heartbeat_ts) < hb_sec:
                 if self.isVisible() and not self.is_hidden_state:
                     self._status()
                     self._update_stock_catch()
                 return
-            safe_df = None
+            safe_df = None if self.is_hidden_state else self._read_host_df()
             self._last_heartbeat_ts = now_mono
         else:
             safe_df = self._read_host_df()
