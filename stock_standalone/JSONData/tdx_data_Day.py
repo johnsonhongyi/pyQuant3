@@ -3929,14 +3929,14 @@ def is_suspended_tick(dm) -> bool:
         return False
 
 
-def get_tdx_append_now_df_api_tofile(code, dm=None, newdays=0, start=None, end=None, type='f', df=None, dl=10, power=True,detect_calc_support=False,rechecktushare=False):
+def get_tdx_append_now_df_api_tofile(code, dm=None, newdays=0, start=None, end=None, type='f', df=None, dl=10, power=True, detect_calc_support=False, rechecktushare=False, fastohlc=True):
     #补数据power = false
     start = cct.day8_to_day10(start)
     end = cct.day8_to_day10(end)
     if df is None:
-        log.debug(f'df is none get dl:{dl}')
+        log.debug(f'df is none get dl:{dl} fastohlc={fastohlc}')
         df = get_tdx_Exp_day_to_df(
-            code, start=start, end=end, dl=dl, newdays=newdays).sort_index(ascending=True)
+            code, start=start, end=end, dl=dl, newdays=newdays, fastohlc=fastohlc).sort_index(ascending=True)
     else:
         df = df.sort_index(ascending=True)
     index_status = False
@@ -4821,7 +4821,7 @@ def Write_market_all_day_mp(market='all', rewrite=False,recheck=True,detect_calc
 
             if len(dm) > 0:
                 results = cct.to_mp_run_async(
-                    get_tdx_append_now_df_api_tofile, code_list, dm=dm, newdays=0,detect_calc_support=detect_calc_support)
+                    get_tdx_append_now_df_api_tofile, code_list, dm=dm, newdays=0, detect_calc_support=detect_calc_support, fastohlc=True)
 
                 # for code in code_list:
                 #    print(code,)
@@ -4843,7 +4843,7 @@ def Write_market_all_day_mp(market='all', rewrite=False,recheck=True,detect_calc
                         log.info(f'recheck duration_code write:{len(duration_code)}: {duration_code[:5]}')
 
                     results = cct.to_mp_run_async(
-                        get_tdx_append_now_df_api_tofile, duration_code, dm=dm, newdays=0,detect_calc_support=detect_calc_support)
+                        get_tdx_append_now_df_api_tofile, duration_code, dm=dm, newdays=0, detect_calc_support=detect_calc_support, fastohlc=True)
                     print(("market:%s A:%s open_dm:%s" % (mk, len(df),len(dm))), end=' ')
                     log.info(("market:%s A:%s open_dm:%s" % (mk, len(df),len(dm))))
 
