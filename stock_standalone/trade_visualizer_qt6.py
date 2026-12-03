@@ -227,19 +227,64 @@ def normalize_speech_text(text: str) -> str:
     return text
 
 
+def _speak_sapi_worker(speaker, text: str, stop_flag, abort_event=None, pause_event=None, max_timeout: float = 30.0) -> str:
+    """使用 Win32 SAPI.SpVoice 异步播报，支持实时响应 stop/abort/pause。"""
+    speaker.Speak(text, 1)  # SVSFlagsAsync
+    deadline = time.monotonic() + max_timeout
+    while not speaker.WaitUntilDone(50):
+        aborted = (
+            (not stop_flag.value)
+            or (abort_event is not None and abort_event.is_set())
+            or (pause_event is not None and not pause_event.is_set())
+        )
+        if aborted or time.monotonic() > deadline:
+            try:
+                speaker.Speak('', 3)  # SVSFlagsAsync | SVSFPurgeBeforeSpeak
+                speaker.WaitUntilDone(150)
+            except Exception:
+                pass
+            return 'CANCELLED' if aborted else 'TIMEOUT'
+    return 'SUCCESS'
+
+
+def _clear_stale_comtypes_gen_cache() -> bool:
+    """清理损坏或跨系统版本残留的 comtypes.gen 缓存，供 pyttsx3 兜底重试使用。"""
+    try:
+        import glob
+        import comtypes.gen
+        gen_dir = os.path.dirname(comtypes.gen.__file__)
+        removed = False
+        for pattern in ('_C866CA3A_*.py', '*SpeechLib*.py'):
+            for path in glob.glob(os.path.join(gen_dir, pattern)):
+                try:
+                    os.remove(path)
+                    removed = True
+                except OSError:
+                    pass
+        return removed
+    except Exception:
+        return False
+
+
 def _voice_worker(queue, stop_flag, feedback_queue=None, abort_event=None, pause_event=None):
-    """语音播报工作者 (运行在独立进程)"""
-    import pyttsx3
+    """语音播报工作者 (优先复用 Win32 SAPI.SpVoice 绕开 comtypes TypeLib 缓存冲突，pyttsx3 兜底)"""
     import time
-    
+
     # 延迟加载，防止进程初始化时卡顿
     try:
         import pythoncom
     except ImportError:
         pythoncom = None
-    
+
+    try:
+        import win32com.client as win32_client
+    except ImportError:
+        win32_client = None
+
+    pyttsx3 = None
+
     logger.debug("[VoiceProcess] Worker started")
-    
+
     com_initialized = False
     if pythoncom:
         try:
@@ -247,26 +292,32 @@ def _voice_worker(queue, stop_flag, feedback_queue=None, abort_event=None, pause
             com_initialized = True
         except Exception as e:
             logger.error(f"[VoiceProcess] CoInitialize error: {e}")
-            
+
+    speaker = None
+    last_sp_rate = None
+    last_sp_vol = None
+    cached_audio_idx = None
+    sapi_unavailable = win32_client is None or not com_initialized
     engine = None
-    last_speech_end_ts = 0.0 # [FIX] Timestamp filtering
-    
+    last_speech_end_ts = 0.0  # [FIX] Timestamp filtering
+    pyttsx3_cache_cleaned = False
+
     while stop_flag.value:
         try:
             # ⚡ [NEW] 检查暂停状态 (阻塞直到恢复)
             if pause_event:
                 pause_event.wait()
-            
+
             # 获取消息（阻塞等待 1s）
             data = None
             try:
                 data = queue.get(timeout=1)
-            except:
+            except Exception:
                 continue
-            
+
             if not data or not stop_flag.value:
                 continue
-                
+
             # 兼容处理
             msg_ts = 0.0
             if isinstance(data, dict):
@@ -278,60 +329,136 @@ def _voice_worker(queue, stop_flag, feedback_queue=None, abort_event=None, pause
                 meta = None
                 msg_ts = time.time()
 
-            # [FIX] 移除错误的时间戳过滤逻辑。
-            # 原逻辑：if msg_ts > 0 and msg_ts < last_speech_end_ts: continue
-            # 这会导致在播报第一条期间入队的所有信号都被视为“陈旧”而丢弃。
-            # 我们只需要确保不播报启动之前的极老信号即可（可选）。
-            if msg_ts > 0 and time.time() - msg_ts > 300: # 超过5分钟的才视为陈旧
+            if msg_ts > 0 and time.time() - msg_ts > 300:  # 超过5分钟的才视为陈旧
                 continue
-
-
-
 
             # 执行播报
             speech_text = normalize_speech_text(msg)
             logger.debug(f"[VoiceProcess] 🔊 播报: {speech_text}")
-            
-            # ⚡ [STABILITY] 在每一条播报前初始化，确保 Windows 引擎状态正确
-            # --- [NEW] 播报前最后一次中止检查 ---
-            if not stop_flag.value:
+
+            # --- [NEW] 播报前最后一次中止/暂停检查 ---
+            if not stop_flag.value or (abort_event is not None and abort_event.is_set()):
+                continue
+            if pause_event is not None and not pause_event.is_set():
                 continue
 
+            # 1. 优先路径：Win32 SAPI.SpVoice（线程内持久化复用，完全绕过 comtypes.gen Typelib 校验）
+            sapi_spoken = False
+            feedback_sent = False
+            if not sapi_unavailable:
+                try:
+                    if speaker is None:
+                        speaker = win32_client.Dispatch("SAPI.SpVoice")
+                        last_sp_rate = None
+                        last_sp_vol = None
+                        if cached_audio_idx is not None:
+                            try:
+                                outputs = speaker.GetAudioOutputs()
+                                if cached_audio_idx < outputs.Count:
+                                    speaker.AudioOutput = outputs.Item(cached_audio_idx)
+                            except Exception:
+                                pass
+
+                    v_rate = getattr(cct, 'voice_rate', 220)
+                    sp_rate = max(-10, min(10, int((v_rate - 200) // 20)))
+                    if sp_rate != last_sp_rate:
+                        speaker.Rate = sp_rate
+                        last_sp_rate = sp_rate
+
+                    v_vol = getattr(cct, 'voice_volume', 1.2)
+                    sp_vol = max(0, min(100, int(v_vol * 100)))
+                    if sp_vol != last_sp_vol:
+                        speaker.Volume = sp_vol
+                        last_sp_vol = sp_vol
+
+                    if feedback_queue and meta and not feedback_sent:
+                        try:
+                            feedback_queue.put(meta)
+                            feedback_sent = True
+                        except Exception:
+                            pass
+
+                    try:
+                        _speak_sapi_worker(speaker, speech_text, stop_flag, abort_event, pause_event)
+                        sapi_spoken = True
+                    except Exception as ex_dev:
+                        logger.warning(f"[VoiceProcess] SAPI default audio output failed ({ex_dev}), scanning outputs...")
+                        try:
+                            speaker = win32_client.Dispatch("SAPI.SpVoice")
+                            speaker.Rate = sp_rate
+                            speaker.Volume = sp_vol
+                            outputs = speaker.GetAudioOutputs()
+                            for idx in range(outputs.Count):
+                                if idx == cached_audio_idx:
+                                    continue
+                                try:
+                                    speaker.AudioOutput = outputs.Item(idx)
+                                    _speak_sapi_worker(speaker, speech_text, stop_flag, abort_event, pause_event)
+                                    cached_audio_idx = idx
+                                    sapi_spoken = True
+                                    break
+                                except Exception:
+                                    continue
+                        except Exception:
+                            speaker = None
+
+                    if sapi_spoken:
+                        last_speech_end_ts = time.time()
+                        time.sleep(0.05)
+                        continue
+                except Exception as e:
+                    logger.warning(f"[VoiceProcess] SAPI.SpVoice error, falling back to pyttsx3: {e}")
+                    speaker = None
+
+            # 2. 兜底路径：pyttsx3（仅当 SAPI.SpVoice 不可用或失败时启用）
             engine = None
             try:
-                # [FIX] 强行清除 pyttsx3 的缓存引擎，确保独立实例化 COM 对象
+                if pyttsx3 is None:
+                    import pyttsx3 as _pyttsx3
+                    pyttsx3 = _pyttsx3
+
                 if hasattr(pyttsx3, '_activeEngines'):
                     pyttsx3._activeEngines.clear()
-                engine = pyttsx3.init()
+                try:
+                    engine = pyttsx3.init()
+                except Exception as init_err:
+                    if 'Typelib different than module' in str(init_err) and not pyttsx3_cache_cleaned:
+                        pyttsx3_cache_cleaned = True
+                        if _clear_stale_comtypes_gen_cache():
+                            if hasattr(pyttsx3, '_activeEngines'):
+                                pyttsx3._activeEngines.clear()
+                            engine = pyttsx3.init()
+                        else:
+                            raise
+                    else:
+                        raise
+
                 rate = engine.getProperty('rate')
                 logger.debug(f'rate:{rate}')
                 if isinstance(rate, (int, float)):
                     engine.setProperty('rate', getattr(cct, 'voice_rate', 220))
                     engine.setProperty('volume', getattr(cct, 'voice_volume', 1.2))
-                
+
                 def check_abort(name=None, location=None, length=None):
-                    if not stop_flag.value:
+                    if not stop_flag.value or (abort_event is not None and abort_event.is_set()):
                         try:
-                            # 仅在程序退出时停止
                             engine.stop()
-                        except:
+                        except Exception:
                             pass
 
                 engine.connect('started-utterance', check_abort)
                 engine.connect('started-word', check_abort)
 
-                # --- [NEW] 启动前检查 ---
                 if stop_flag.value:
-                    # 🎤 [SYNC LIGHT] 联动反馈 (100% 绝对稳定触发，避开 init 延时，实现良好声画同步)
-                    if feedback_queue and meta:
+                    if feedback_queue and meta and not feedback_sent:
                         try:
                             feedback_queue.put(meta)
-                        except:
+                            feedback_sent = True
+                        except Exception:
                             pass
                     engine.say(speech_text)
-                    engine.runAndWait() # ⭐ 稳健模式：等待当前语音播完
-                
-                # [FIX] Update completion timestamp
+                    engine.runAndWait()
+
                 last_speech_end_ts = time.time()
                 time.sleep(0.1)
             except Exception as e:
@@ -340,26 +467,33 @@ def _voice_worker(queue, stop_flag, feedback_queue=None, abort_event=None, pause
                 if engine:
                     try:
                         engine.stop()
-                    except:
+                    except Exception:
                         pass
                     del engine
                     engine = None
-                    
+
         except Exception as e:
             logger.debug(f"[VoiceProcess] Loop error: {e}")
-            
+
+    if speaker is not None:
+        try:
+            speaker.Speak('', 3)
+        except Exception:
+            pass
+        del speaker
+        speaker = None
     if engine:
         try:
             engine.stop()
             del engine
-        except:
+        except Exception:
             pass
     if com_initialized and pythoncom:
         try:
             pythoncom.CoUninitialize()
-        except:
+        except Exception:
             pass
-            
+
     logger.info("✅ Voice worker process exited cleanly")
     logger.debug("[VoiceProcess] Worker stopped")
 
