@@ -134,14 +134,20 @@ def _run_eod_close_core(market: str = "all", force: bool = False, rewrite: bool 
         res = tdd.Write_market_all_day_mp(market, rewrite=rewrite)
         elapsed = _time.time() - t0
 
-        # 校验写入后样本股日线是否确实推进到 target_eod_date（或至少不落后于原 recorded_date）
+        # 校验写入后样本股日线是否确实推进到 target_eod_date（兼容 dl=1 返回 Series 或 DataFrame）
         verified_date = target_eod_date
         try:
-            sample_df = tdd.get_tdx_Exp_day_to_df("000002", dl=1)
-            if sample_df is not None and not sample_df.empty and "date" in sample_df.columns:
-                latest_tdx_date = str(sample_df["date"].iloc[-1])[:10]
-                if latest_tdx_date:
-                    verified_date = latest_tdx_date
+            sample_obj = tdd.get_tdx_Exp_day_to_df("000002", dl=1)
+            latest_tdx_date = ""
+            if isinstance(sample_obj, pd.Series) and not sample_obj.empty:
+                latest_tdx_date = str(sample_obj.get("date") or sample_obj.name or "")[:10]
+            elif isinstance(sample_obj, pd.DataFrame) and not sample_obj.empty:
+                if "date" in sample_obj.columns:
+                    latest_tdx_date = str(sample_obj["date"].iloc[-1])[:10]
+                else:
+                    latest_tdx_date = str(sample_obj.index[-1])[:10]
+            if latest_tdx_date:
+                verified_date = latest_tdx_date
         except Exception as ver_exc:
             print(f"[EOD-Close] 校验样本日线日期异常（忽略并按目标日记录）: {ver_exc}", flush=True)
 
