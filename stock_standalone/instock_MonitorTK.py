@@ -66,11 +66,113 @@ if __name__ == "__parents_main__":
         sys.modules["__main__"] = sys.modules["__parents_main__"]
         multiprocessing.spawn.spawn_main(**_fork_kwargs)
 
+def _run_eod_close_core(market: str = "all", force: bool = False, rewrite: bool = False) -> int:
+    """无界面执行与 singleAnalyseUtil.py 一致的底层盘后收盘写入。"""
+    import traceback
+    try:
+        import sys_utils
+        sys_utils.ensure_all_configs_released()
+    except Exception as exc:
+        print(f"[EOD-Close] 配置自释放检查警告: {exc}", flush=True)
+
+    try:
+        from JohnsonUtil import commonTips as cct
+        from JSONData import tdx_data_Day as tdd
+
+        today = cct.get_today()
+        is_trade_day = bool(cct.get_trade_date_status())
+        tdx_dir = tdd.get_tdx_dir()
+        conf_path = cct.get_conf_path("global.ini")
+        cfg = cct.GlobalConfig(conf_path)
+        recorded_date = str(getattr(cfg, "write_all_day_date", "") or "")
+
+        print(
+            f"[EOD-Close] today={today} trade_day={is_trade_day} market={market} "
+            f"force={force} rewrite={rewrite}",
+            flush=True,
+        )
+        print(f"[EOD-Close] TDX路径: {tdx_dir}", flush=True)
+        print(f"[EOD-Close] 配置文件: {conf_path} (write_all_day_date={recorded_date})", flush=True)
+
+        if not is_trade_day and not force:
+            print(f"[EOD-Close] 今日 ({today}) 为非交易日，跳过自动收盘（如需强制执行请加 --force）。", flush=True)
+            return 0
+
+        if recorded_date == today and not force and not rewrite:
+            print(f"[EOD-Close] 今日 ({today}) 已完成收盘写入 (write_all_day_date={recorded_date})，跳过（如需重跑请加 --force）。", flush=True)
+            return 0
+
+        print(f"[EOD-Close] 开始执行 Write_market_all_day_mp(market={market!r}, rewrite={rewrite})...", flush=True)
+        import time as _time
+        t0 = _time.time()
+        tdd.Write_market_all_day_mp(market, rewrite=rewrite)
+        elapsed = _time.time() - t0
+
+        cfg.set_and_save("general", "write_all_day_date", today)
+        print(f"[EOD-Close] 收盘写入完成，耗时 {elapsed:.2f}s，已持久化 write_all_day_date={today}", flush=True)
+
+        if not cct.isMac():
+            ramdisk_h5 = r"D:\Ramdisk\sina_MultiIndex_data.h5"
+            ramdisk_bat = r"C:\Users\Johnson\Documents\1-ramdisk_back.bat"
+            if os.path.exists(ramdisk_h5) and os.path.exists(ramdisk_bat):
+                os.system(f'cmd /c start "" "{ramdisk_bat}"')
+                print("[EOD-Close] 已触发 RamDisk 备份脚本。", flush=True)
+        else:
+            ramdisk_h5 = "/Users/Johnson/Downloads/Temp/Ramdisk/sina_MultiIndex_data.h5"
+            ramdisk_sh = "/Users/Johnson/saveRamdisk.sh"
+            if os.path.exists(ramdisk_h5) and os.path.exists(ramdisk_sh):
+                os.system(f"/bin/sh {ramdisk_sh}")
+                print("[EOD-Close] 已触发 RamDisk 备份脚本。", flush=True)
+        return 0
+    except Exception as exc:
+        print(f"[EOD-Close] 收盘写入失败: {exc}\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+        return 1
+
+
+def _dispatch_eod_close_cli(argv):
+    """独立无 GUI 收盘 CLI 入口，兼容 Windows 多进程 spawn 打包环境。"""
+    import argparse
+
+    if sys.platform.startswith("win"):
+        try:
+            mp.set_start_method("spawn", force=True)
+        except RuntimeError:
+            pass
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--eod-close", "-eod-close", "--close-market", "-close-market", action="store_true")
+    parser.add_argument("-write_today_tdx", "--write-today-tdx", action="store_true")
+    parser.add_argument("--force", "-f", action="store_true")
+    parser.add_argument("--rewrite", action="store_true")
+    parser.add_argument("--market", type=str, default="all")
+    known, _ = parser.parse_known_args(argv)
+    return _run_eod_close_core(
+        market=known.market or "all",
+        force=bool(known.force),
+        rewrite=bool(known.rewrite),
+    )
+
+
 if __name__ == "__main__":
     # Frozen spawn workers must enter their target before importing the TK app.
     if len(sys.argv) > 1 and sys.argv[1] == "--multiprocessing-fork":
         _prepare_spawn_process_dpi()
     mp.freeze_support()
+    if (
+        any(
+            arg in (
+                "--eod-close",
+                "-eod-close",
+                "--close-market",
+                "-close-market",
+                "--write-today-tdx",
+                "-write_today_tdx",
+            )
+            for arg in sys.argv[1:]
+        )
+        and not any(arg in ("-h", "--help") for arg in sys.argv[1:])
+    ):
+        sys.exit(_dispatch_eod_close_cli(sys.argv[1:]))
 
 from safe_copy import safe_deepcopy
 import subprocess
@@ -4400,6 +4502,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         try:
             if cct.get_trade_date_status():
                 global write_all_day_date
+                try:
+                    CFG = cct.GlobalConfig(conf_ini)
+                    write_all_day_date = CFG.write_all_day_date
+                except Exception as e_cfg_read:
+                    logger.warning(f"[15:30 Task] STEP 4 刷新 global.ini 失败，使用内存态 write_all_day_date={write_all_day_date}: {e_cfg_read}")
                 if write_all_day_date == today:
                     logger.warning(f"[15:30 Task] STEP 4 skip: Write_market_all_day_mp already done for {today}")
                 else:
@@ -27081,11 +27188,39 @@ def parse_args():
         action="store_true",
         help="执行 write_to_hdf() 并退出"
     )
-    # TDX开关参数
+    # TDX开关参数 / 手动盘后收盘参数
     parser.add_argument(
         "-write_today_tdx",
+        "--write-today-tdx",
+        dest="write_today_tdx",
         action="store_true",
-        help="执行 write_today_tdx() 并退出"
+        help="无界面执行盘后收盘写入 (等价于 --eod-close) 并退出"
+    )
+    parser.add_argument(
+        "-eod-close",
+        "--eod-close",
+        "-close-market",
+        "--close-market",
+        dest="eod_close",
+        action="store_true",
+        help="无界面手动执行每日盘后收盘写入 (Write_market_all_day_mp) 并退出，可配合 --force/--market/--rewrite"
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="配合 --eod-close/-write_today_tdx 使用：忽略今日已收盘或非交易日限制，强制执行收盘写入"
+    )
+    parser.add_argument(
+        "--rewrite",
+        action="store_true",
+        help="配合 --eod-close/-write_today_tdx 使用：传给 Write_market_all_day_mp(rewrite=True)"
+    )
+    parser.add_argument(
+        "--market",
+        type=str,
+        default="all",
+        help="配合 --eod-close/-write_today_tdx 使用：指定写入市场，默认 all"
     )
     # 布尔开关参数
     parser.add_argument(
@@ -27201,25 +27336,12 @@ def test_get_tdx():
     except Exception as e:
         logger.error(f"获取 {code} 数据失败: {e}", exc_info=True)
 
-def write_today_tdx():
+def write_today_tdx(force: bool = False, market: str = "all", rewrite: bool = False):
     global write_all_day_date
-    today = cct.get_today('')
-    if write_all_day_date == today:
-        logger.info(f'Write_market_all_day_mp 已经完成')
-        return
-    try:
-        if  cct.get_trade_date_status():
-            logger.info(f'start Write_market_all_day_mp OK')
-            tdd.Write_market_all_day_mp('all')
-            logger.info(f'run Write_market_all_day_mp OK')
-            CFG = cct.GlobalConfig(conf_ini)
-            # cct.GlobalConfig(conf_ini, write_all_day_date=20251205)
-            CFG.set_and_save("general", "write_all_day_date", today)
-        else:
-            logger.info(f"today: {today} is trade_date :{cct.get_trade_date_status()} not to Write_market_all_day_mp")
-    finally:
-        # self._task_running = False
-        pass
+    rc = _run_eod_close_core(market=market, force=force, rewrite=rewrite)
+    if rc == 0:
+        write_all_day_date = cct.get_today()
+    return rc
 def write_to_hdf():
     while 1:
         market = cct.cct_raw_input("1Day-Today check Duration Single write all TDXdata append [all,sh,sz,cyb,alla,q,n] :")
@@ -27748,9 +27870,13 @@ if __name__ == "__main__":
         if args.write_to_hdf:
             write_to_hdf()
             sys.exit(0)
-        if args.write_today_tdx:
-            write_today_tdx()
-            sys.exit(0)
+        if getattr(args, 'write_today_tdx', False) or getattr(args, 'eod_close', False):
+            rc = write_today_tdx(
+                force=bool(getattr(args, 'force', False)),
+                market=getattr(args, 'market', 'all') or 'all',
+                rewrite=bool(getattr(args, 'rewrite', False)),
+            )
+            sys.exit(0 if rc is None else int(rc))
         if args.test_single:
             logger.info(f'b fetch_and_process')
             test_single_thread()
