@@ -66,8 +66,15 @@ if __name__ == "__parents_main__":
         sys.modules["__main__"] = sys.modules["__parents_main__"]
         multiprocessing.spawn.spawn_main(**_fork_kwargs)
 
+def _resolve_eod_target_date(today: str, now_int: int, is_trade_day: bool, last_trade_date: str) -> str:
+    """判定当前时刻对应的目标已收盘交易日：仅交易日 >=15:00 为当日，盘前/盘中/休市均为最近已收盘交易日。"""
+    if is_trade_day and int(now_int) >= 1500:
+        return today
+    return last_trade_date or today
+
+
 def _run_eod_close_core(market: str = "all", force: bool = False, rewrite: bool = False) -> int:
-    """无界面执行与 singleAnalyseUtil.py 一致的底层盘后收盘写入。"""
+    """无界面执行与 singleAnalyseUtil.py 一致的底层盘后收盘写入（支持跨日盘前/休市手动回补上一交易日）。"""
     import traceback
     try:
         import sys_utils
@@ -80,36 +87,79 @@ def _run_eod_close_core(market: str = "all", force: bool = False, rewrite: bool 
         from JSONData import tdx_data_Day as tdd
 
         today = cct.get_today()
+        now_int = cct.get_now_time_int()
         is_trade_day = bool(cct.get_trade_date_status())
+        last_trade_date = str(cct.get_last_trade_date() or today)
+        target_eod_date = _resolve_eod_target_date(today, now_int, is_trade_day, last_trade_date)
+
         tdx_dir = tdd.get_tdx_dir()
         conf_path = cct.get_conf_path("global.ini")
         cfg = cct.GlobalConfig(conf_path)
         recorded_date = str(getattr(cfg, "write_all_day_date", "") or "")
 
         print(
-            f"[EOD-Close] today={today} trade_day={is_trade_day} market={market} "
-            f"force={force} rewrite={rewrite}",
+            f"[EOD-Close] today={today} now={now_int:04d} trade_day={is_trade_day} "
+            f"target_eod_date={target_eod_date} market={market} force={force} rewrite={rewrite}",
             flush=True,
         )
         print(f"[EOD-Close] TDX路径: {tdx_dir}", flush=True)
         print(f"[EOD-Close] 配置文件: {conf_path} (write_all_day_date={recorded_date})", flush=True)
 
-        if not is_trade_day and not force:
-            print(f"[EOD-Close] 今日 ({today}) 为非交易日，跳过自动收盘（如需强制执行请加 --force）。", flush=True)
+        if is_trade_day and 925 <= int(now_int) < 1500 and not force:
+            print(
+                f"[EOD-Close] 当前处于交易盘中 ({now_int:04d})，今日 ({today}) 尚未收盘；"
+                f"若要强行执行请加 --force。",
+                flush=True,
+            )
             return 0
 
-        if recorded_date == today and not force and not rewrite:
-            print(f"[EOD-Close] 今日 ({today}) 已完成收盘写入 (write_all_day_date={recorded_date})，跳过（如需重跑请加 --force）。", flush=True)
+        if recorded_date == target_eod_date and not force and not rewrite:
+            print(
+                f"[EOD-Close] 目标交易日 ({target_eod_date}) 已完成收盘写入 "
+                f"(write_all_day_date={recorded_date})，跳过（如需重跑请加 --force）。",
+                flush=True,
+            )
             return 0
+
+        if target_eod_date != today:
+            print(
+                f"[EOD-Close] 检测到跨日/盘前/休市回补: 目标收盘日={target_eod_date} "
+                f"(上次记录={recorded_date or '无'})",
+                flush=True,
+            )
 
         print(f"[EOD-Close] 开始执行 Write_market_all_day_mp(market={market!r}, rewrite={rewrite})...", flush=True)
         import time as _time
         t0 = _time.time()
-        tdd.Write_market_all_day_mp(market, rewrite=rewrite)
+        res = tdd.Write_market_all_day_mp(market, rewrite=rewrite)
         elapsed = _time.time() - t0
 
-        cfg.set_and_save("general", "write_all_day_date", today)
-        print(f"[EOD-Close] 收盘写入完成，耗时 {elapsed:.2f}s，已持久化 write_all_day_date={today}", flush=True)
+        # 校验写入后样本股日线是否确实推进到 target_eod_date（或至少不落后于原 recorded_date）
+        verified_date = target_eod_date
+        try:
+            sample_df = tdd.get_tdx_Exp_day_to_df("000002", dl=1)
+            if sample_df is not None and not sample_df.empty and "date" in sample_df.columns:
+                latest_tdx_date = str(sample_df["date"].iloc[-1])[:10]
+                if latest_tdx_date:
+                    verified_date = latest_tdx_date
+        except Exception as ver_exc:
+            print(f"[EOD-Close] 校验样本日线日期异常（忽略并按目标日记录）: {ver_exc}", flush=True)
+
+        if res is False:
+            print(f"[EOD-Close] Write_market_all_day_mp 返回失败，耗时 {elapsed:.2f}s，未更新 write_all_day_date。", flush=True)
+            return 1
+
+        if verified_date < target_eod_date and not force:
+            print(
+                f"[EOD-Close] 警告: 回补后样本日线最新日期仍为 {verified_date} (< 目标 {target_eod_date})，"
+                f"暂不将 write_all_day_date 推进至 {target_eod_date}（请检查行情/TDX数据源）。",
+                flush=True,
+            )
+            return 1
+
+        persist_date = target_eod_date if verified_date >= target_eod_date else verified_date
+        cfg.set_and_save("general", "write_all_day_date", persist_date)
+        print(f"[EOD-Close] 收盘写入完成，耗时 {elapsed:.2f}s，已持久化 write_all_day_date={persist_date}", flush=True)
 
         if not cct.isMac():
             ramdisk_h5 = r"D:\Ramdisk\sina_MultiIndex_data.h5"
@@ -27358,7 +27408,14 @@ def write_today_tdx(force: bool = False, market: str = "all", rewrite: bool = Fa
     global write_all_day_date
     rc = _run_eod_close_core(market=market, force=force, rewrite=rewrite)
     if rc == 0:
-        write_all_day_date = cct.get_today()
+        try:
+            write_all_day_date = str(
+                cct.GlobalConfig(cct.get_conf_path("global.ini")).write_all_day_date or cct.get_today()
+            )
+        except Exception:
+            write_all_day_date = _resolve_eod_target_date(
+                cct.get_today(), cct.get_now_time_int(), bool(cct.get_trade_date_status()), cct.get_last_trade_date()
+            )
     return rc
 def write_to_hdf():
     while 1:
