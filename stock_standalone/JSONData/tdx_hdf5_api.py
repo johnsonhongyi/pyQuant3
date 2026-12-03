@@ -3078,6 +3078,20 @@ def _read_requested_hdf_codes(store, table, codes, multi_index=False, index=Fals
     return store.get(table)
 
 
+_missing_table_counts = {}
+
+
+def _log_missing_table(fname, table):
+    """限制同一 (fname, table) 缺失提示的 ERROR 频次，防止多进程冷启动刷屏。"""
+    err_key = (fname, table)
+    _missing_table_counts[err_key] = _missing_table_counts.get(err_key, 0) + 1
+    cnt = _missing_table_counts[err_key]
+    if cnt <= 3:
+        log.error("%s is not find %s (Occurrence: %d/3)", fname, table, cnt)
+    else:
+        log.debug("%s is not find %s (Occurrence: %d, throttled)", fname, table, cnt)
+
+
 def load_hdf_db(fname, table='all', code_l=None, timelimit=True, index=False,
                 limit_time=ct.h5_limit_time, dratio_limit=ct.dratio_limit,
                 MultiIndex=False, showtable=False, _share_cache=False, _cache_valid=None):
@@ -3371,7 +3385,7 @@ def load_hdf_db(fname, table='all', code_l=None, timelimit=True, index=False,
                     mask = dd.index.get_level_values('code').isin(code_l)
                     df = dd.loc[mask]
         else:
-            log.error("%s is not find %s", fname, table)
+            _log_missing_table(fname, table)
 
     # -------------------------
     # When not filtering by code list (code_l is None)
@@ -3380,7 +3394,7 @@ def load_hdf_db(fname, table='all', code_l=None, timelimit=True, index=False,
         if table is not None:
             dd = pd.DataFrame()
             try:
-                with timed_ctx('hdf_open_lock_%s' % table, warn_ms=500):
+                with timed_ctx('hdf_open_lock_%s' % table, warn_ms=1500):
                     store_context = SafeHDFStore(fname, mode='r')
                 with store_context as store:
                     if store is None:
@@ -3473,17 +3487,7 @@ def load_hdf_db(fname, table='all', code_l=None, timelimit=True, index=False,
                 else:
                     df = dd
             else:
-                # 🛡️ 错误日志频次限制：相同 (fname, table) 的未找到错误最多只输出 3 次 ERROR 提示，后续降级为 DEBUG
-                err_key = (fname, table)
-                if '_missing_table_counts' not in globals():
-                    globals()['_missing_table_counts'] = {}
-                counts_dict = globals()['_missing_table_counts']
-                
-                counts_dict[err_key] = counts_dict.get(err_key, 0) + 1
-                if counts_dict[err_key] <= 3:
-                    log.error("%s is not find %s (Occurrence: %d/3)", fname, table, counts_dict[err_key])
-                else:
-                    log.debug("%s is not find %s (Occurrence: %d, throttled)", fname, table, counts_dict[err_key])
+                _log_missing_table(fname, table)
         else:
             log.error("%s / table is Init None:%s", fname, table)
 

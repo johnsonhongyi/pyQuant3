@@ -2342,47 +2342,55 @@ def get_run_path_stock(fp=None):
 
 
 def get_run_path_tdx_Path(name):
-    from pathlib import Path
+    from sys_utils import get_app_root
     ramdisk = get_ramdisk_dir()
-
-    if ramdisk:
-        path = os.path.join(ramdisk, f"{name}.h5")
-        return path
-
-    base = Path(__file__).resolve().parents[2]
-
-    return str(base / f"{name}.h5")
+    if ramdisk and os.path.exists(ramdisk):
+        return os.path.join(ramdisk, f"{name}.h5")
+    return os.path.join(get_app_root(), f"{name}.h5")
 
 
 def get_run_path_tdx(fp=None):
-    # 1. 优先尝试从 global.ini 中配置的 tdx_all_df_path 读取
-    base = tdx_all_df_path
+    from sys_utils import get_app_root, get_base_path
+    ramdisk = get_ramdisk_dir()
+    app_root = get_app_root()
+    base_path = get_base_path()
+
+    # 候选基准目录（仅收集实际存在的有效目录，避免硬编码路径在打包/新机器上误报）
+    candidate_bases = []
+    if tdx_all_df_path and os.path.exists(tdx_all_df_path):
+        candidate_bases.append(tdx_all_df_path)
+        pyq_sub = os.path.join(tdx_all_df_path, 'pyQuant3')
+        if os.path.exists(pyq_sub):
+            candidate_bases.append(pyq_sub)
+    if ramdisk and os.path.exists(ramdisk):
+        candidate_bases.append(ramdisk)
+    for d in (
+        app_root,
+        os.path.join(app_root, 'JSONData'),
+        os.path.join(app_root, 'data'),
+        base_path,
+    ):
+        if d and os.path.exists(d) and d not in candidate_bases:
+            candidate_bases.append(d)
+
     if fp is not None:
-        path = os.path.join(base, fp + '.h5')
-        if os.path.exists(path):
-            return path
-            
-        # 2. 如果未找到，尝试在配置路径下的 pyQuant3 子目录寻找
-        alt_path = os.path.join(base, 'pyQuant3', fp + '.h5')
-        if os.path.exists(alt_path):
-            return alt_path
-            
-        # 3. 兜底：使用当前文件物理回溯 parents[2]（即 pyQuant3 目录）寻找
-        from pathlib import Path
-        try:
-            base_fallback = str(Path(__file__).resolve().parents[2])
-            fallback_path = os.path.join(base_fallback, fp + '.h5')
-            if os.path.exists(fallback_path):
-                return fallback_path
-        except Exception:
-            pass
-            
-        # 4. 极端兜底：如果全部没有找到，输出错误日志并返回默认路径
-        log.error(f'path not find : {path}')
-        return path
+        fname = fp if str(fp).endswith('.h5') else (str(fp) + '.h5')
+        for b in candidate_bases:
+            candidate = os.path.join(b, fname)
+            if os.path.exists(candidate):
+                return candidate
+
+        # 全部未找到时（如新电脑冷启动尚未生成），落点到真实存在的物理运行目录，不再返回不存在的硬编码路径
+        fallback_dir = (ramdisk if (ramdisk and os.path.exists(ramdisk)) else app_root)
+        fallback_path = os.path.join(fallback_dir, fname)
+        log.debug(f'tdx hdf path not initialized yet, using adaptive path: {fallback_path}')
+        return fallback_path
     else:
-        log.warn(f'fp is None base : {base}')
-    return base
+        default_base = tdx_all_df_path if (tdx_all_df_path and os.path.exists(tdx_all_df_path)) else (
+            ramdisk if (ramdisk and os.path.exists(ramdisk)) else app_root
+        )
+        log.debug(f'fp is None base : {default_base}')
+        return default_base
 
 tdx_hd5_name = r'tdx_all_df_%s' % (300)
 # tdx_hd5_path = get_run_path_tdx(tdx_hd5_name)
@@ -3786,6 +3794,19 @@ def get_cpu_count():
     return cpu_count()
 
 
+def get_optimal_mp_workers(data_count: int, max_cap: int = 8) -> int:
+    """计算 Windows 多进程池最优工作进程数，避免高核数主机(如 32 核)因 spawn 与 HDF5 锁竞争导致性能倒退。"""
+    env_cap = os.environ.get("PYQUANT_MP_WORKERS")
+    if env_cap and env_cap.isdigit():
+        cap = max(1, int(env_cap))
+    else:
+        logical_cores = cpu_count() or 4
+        # Windows 下 HDF5/Pandas 混合任务超过 8 进程后锁竞争急剧恶化
+        cap = min(max_cap, max(2, logical_cores // 3 if logical_cores <= 16 else logical_cores // 4))
+    by_data = max(2, int(data_count) // 100)
+    return max(1, min(cap, by_data))
+
+
 
 def day8_to_day10(start, sep='-'):
     if start:
@@ -4875,12 +4896,8 @@ def to_mp_run_async(cmd, urllist, *args, **kwargs):
     if data_count == 0:
         return []
 
-    # pool_count = min(int(cpu_count() // 1.3), max(4, data_count // 50)) #9
-    pool_count = max(
-        1,
-        min(int(cpu_count() // 1.3), max(4, data_count // 50))
-    )
-    # pool_count = min(cpu_count() // 2 + 1, max(4, data_count // 50)) #5
+    pool_count = get_optimal_mp_workers(data_count)
+    chunk_size = max(10, min(80, data_count // max(1, pool_count * 4)))
     log.info(f"Cpu_count: {pool_count}")
     # 少量任务直接单进程，最稳
     # if data_count <= 200:
@@ -4947,7 +4964,7 @@ def to_mp_run_async(cmd, urllist, *args, **kwargs):
 
             with Pool(processes=pool_count) as pool:
                 for r in tqdm(
-                    pool.imap_unordered(worker, urllist, chunksize=10),
+                    pool.imap_unordered(worker, urllist, chunksize=chunk_size),
                     total=data_count,
                     unit='it',
                     mininterval=ct.tqdm_mininterval,
@@ -5269,22 +5286,15 @@ def to_mp_run_async_me_ok(cmd, urllist, *args,**kwargs):
     urllist = list(set(urllist))
     data_count =len(urllist)
     global error_codes
-    cpu_used = int(cpu_count()/2)  + 1
-    pool_count = min(int(cpu_count() // 1.3), max(4, data_count // 50)) #9
+    cpu_used = get_optimal_mp_workers(data_count)
+    pool_count = cpu_used
+    chunk_size = max(10, min(80, data_count // max(1, pool_count * 4)))
     if data_count > 200:
         if int(round(data_count/100,0)) < 2:
             cpu_co = 1
         else:
             cpu_co = int(round(data_count/100,0))
-        # cpu_used = int(cpu_count()) - 2
-        # pool_count = min(cpu_count(), max(4, data_count // 50)) #5
-        # pool_count = min(cpu_count() // 2 + 1, max(4, data_count // 80)) #4
-        # pool_count = (cpu_used) if cpu_co > (cpu_used) else cpu_co
         log.info(f'count:{data_count} pool_count:{pool_count} cpu_co:{cpu_used}')
-        # pool_count = (cpu_count()-2) if cpu_co > (cpu_count()-2) else cpu_co
-        if  cpu_co > 1 and 1300 < get_now_time_int() < 1500:
-            pool_count = int(cpu_count() / 2) + 1
-            # pool_count = int(cpu_count()) - 3
         if len(kwargs) > 0 :
                 # pool = ThreadPool(12)
                 log.debug(f'cmd:{cmd} kwargs:{kwargs}')
@@ -5312,7 +5322,7 @@ def to_mp_run_async_me_ok(cmd, urllist, *args,**kwargs):
 
                     # tqdm.monitor_interval = 0
                     # results = process_map(partialfunc, urllist, unit='%',mininterval=ct.tqdm_mininterval,unit_scale=True,ncols=ct.ncols , total=data_count,max_workers=pool_count,chunksize=20,miniters=10)
-                    results = process_map(partialfunc, urllist, unit='%',mininterval=ct.tqdm_mininterval,unit_scale=True,chunksize=10,ncols=ct.ncols , total=data_count,max_workers=pool_count)
+                    results = process_map(partialfunc, urllist, unit='%',mininterval=ct.tqdm_mininterval,unit_scale=True,chunksize=chunk_size,ncols=ct.ncols , total=data_count,max_workers=pool_count)
                     result = []
                     # for data in results:
                     #     if isinstance(data, Exception):
