@@ -4164,7 +4164,7 @@ def get_tdx_append_now_df_api_tofile(code, dm=None, newdays=0, start=None, end=N
         df = df.sort_index(ascending=False)
 
     if writedm and len(df) > 0:
-        if cct.get_now_time_int() < 900 or cct.get_now_time_int() > 1505:
+        if cct.get_now_time_int() < 925 or cct.get_now_time_int() > 1505:
             df['amount'] = df['amount'].apply(lambda x: round(x, 2))
             sta = write_tdx_sina_data_to_file(code, df=df)
     return df
@@ -4591,7 +4591,7 @@ def Write_sina_to_tdx(market='all', h5_fname='tdx_all_df', h5_table='all', dl=30
     h5_fname = h5_fname + '_' + str(dl)
     h5_table = h5_table + '_' + str(dl)
     status = False
-    if cct.get_work_day_status() and (cct.get_now_time_int() > 1500 or cct.get_now_time_int() < 900):
+    if cct.get_work_day_status() and (cct.get_now_time_int() > 1500 or cct.get_now_time_int() < 925):
         if market == 'all':
             index = False
             # mlist = ['sh', 'sz', 'cyb' ,'kcb']
