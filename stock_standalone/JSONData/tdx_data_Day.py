@@ -5182,11 +5182,11 @@ def getSinaAlldf(market='kcb', vol=ct.json_countVol, vtype=ct.json_countType, fi
 
     if not market_all and market != 'index':
         dm = sina_data.Sina().get_stock_list_data(codelist)
-        if (dm is None or dm.empty or 'close' not in dm.columns) and isinstance(df, pd.DataFrame) and not df.empty and 'close' in df.columns:
+        if (dm is None or dm.empty or 'close' not in dm.columns) and isinstance(df, pd.DataFrame) and not df.empty and ('close' in df.columns or 'trade' in df.columns):
             log.warning("get_stock_list_data returned empty or invalid, fallback to get_sina_Market_json baseline (rows=%d)" % len(df))
-            dm = df
+            dm = df.copy()
     else:
-        dm = df
+        dm = df.copy() if isinstance(df, pd.DataFrame) else df
 
     if dm is None or not isinstance(dm, pd.DataFrame) or dm.empty:
         log.error("getSinaAlldf: neither sina network nor fallback df available")
@@ -5214,12 +5214,29 @@ def getSinaAlldf(market='kcb', vol=ct.json_countVol, vtype=ct.json_countType, fi
             }
             return empty_res
 
-    if 'llastp' not in dm.columns:
-        # Previous close is a required input for percent; do not invent a flat 0% move.
-        dm['llastp'] = np.nan
+    # 统一将核心数值列转为 float64，避免 object dtype 在 .round() 时触发 float.rint TypeError
+    for _num_col in ('close', 'llastp', 'settlement', 'now', 'trade', 'buy', 'open', 'high', 'low', 'b1', 'b1_v', 'b2_v', 'volume', 'percent'):
+        if _num_col in dm.columns:
+            dm[_num_col] = pd.to_numeric(dm[_num_col], errors='coerce')
+
+    has_valid_llastp = 'llastp' in dm.columns and dm['llastp'].notna().any()
+    if not has_valid_llastp:
+        if 'settlement' in dm.columns and dm['settlement'].notna().any():
+            dm['llastp'] = dm['settlement']
+        elif 'percent' in dm.columns and dm['percent'].notna().any():
+            # 回退自 get_sina_Market_json 时已有 percent，按 close / (1 + pct/100) 反推昨收，避免覆盖有效涨幅
+            denom = 1.0 + (dm['percent'] / 100.0)
+            dm['llastp'] = np.where((dm['close'] > 0) & (denom > 0), (dm['close'] / denom).round(3), np.nan)
+        else:
+            # Previous close is a required input for percent; do not invent a flat 0% move.
+            dm['llastp'] = np.nan
 
     valid_llastp = np.where(dm['llastp'] > 0, dm['llastp'], np.nan)
-    dm['percent'] = ((dm['close'] - dm['llastp']) / valid_llastp * 100).round(2)
+    computed_pct = pd.to_numeric((dm['close'] - dm['llastp']) / valid_llastp * 100, errors='coerce').round(2)
+    if 'percent' in dm.columns and dm['percent'].notna().any() and not has_valid_llastp:
+        dm['percent'] = dm['percent'].where(dm['percent'].notna(), computed_pct).round(2)
+    else:
+        dm['percent'] = computed_pct
     log.debug("dm percent:%s" % (dm[:1]))
 
     now_val = dm['now'] if 'now' in dm.columns else dm['close']
@@ -5235,15 +5252,15 @@ def getSinaAlldf(market='kcb', vol=ct.json_countVol, vtype=ct.json_countType, fi
         if now_time_int > 920 and now_time_int < 926:
             if 'b1_v' in dm.columns and 'b2_v' in dm.columns:
                 dm['volume'] = dm['b1_v'].values + dm['b2_v'].values
-                dm['b1_v'] = ((dm['b1_v'] + dm['b2_v']) / 1000000.0).round(1) + 0.01
+                dm['b1_v'] = pd.to_numeric((dm['b1_v'] + dm['b2_v']) / 1000000.0, errors='coerce').round(1) + 0.01
         elif 926 < now_time_int < 1502:
             if 'b1_v' in dm.columns and 'volume' in dm.columns:
                 valid_vol = np.where(dm['volume'] > 0, dm['volume'], np.nan)
-                dm['b1_v'] = (dm['b1_v'] / valid_vol * 100).round(1)
+                dm['b1_v'] = pd.to_numeric(dm['b1_v'] / valid_vol * 100, errors='coerce').round(1)
         else:
             if 'b1_v' in dm.columns and 'volume' in dm.columns:
                 valid_vol = np.where(dm['volume'] > 0, dm['volume'], np.nan)
-                dm['b1_v'] = (dm['b1_v'] / valid_vol * 100).round(1)
+                dm['b1_v'] = pd.to_numeric(dm['b1_v'] / valid_vol * 100, errors='coerce').round(1)
 
     dm['nvol'] = dm['volume']
 
