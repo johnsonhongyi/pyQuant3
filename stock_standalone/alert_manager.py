@@ -52,7 +52,7 @@ def normalize_speech_text(text: str) -> str:
 
 _cached_valid_audio_output_idx = None
 
-def _speak_sapi(speaker, text, stop_event, interrupt_event=None, max_timeout=8.0):
+def _speak_sapi(speaker, text, stop_event, interrupt_event=None, max_timeout=8.0, protect_from_interrupt=False):
     """Keep COM calls on the voice thread with a hard deadline to prevent deadlocks."""
     import time
     if stop_event.is_set():
@@ -60,7 +60,8 @@ def _speak_sapi(speaker, text, stop_event, interrupt_event=None, max_timeout=8.0
     speaker.Speak(text, 1)  # SVSFlagsAsync
     deadline = time.monotonic() + max_timeout
     while not speaker.WaitUntilDone(50):
-        cancelled = stop_event.is_set() or (interrupt_event is not None and interrupt_event.is_set())
+        interrupted = (not protect_from_interrupt) and (interrupt_event is not None and interrupt_event.is_set())
+        cancelled = stop_event.is_set() or interrupted
         if cancelled or time.monotonic() > deadline:
             try:
                 speaker.Speak('', 3)  # SVSFlagsAsync | SVSFPurgeBeforeSpeak
@@ -193,9 +194,12 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
 
             if message == "STOP_COMMAND": break
             
+            msg_s = str(message or "")
+            is_protected = (str(key or "").strip() == "MARKET_VOLUME") or ("全市成交额" in msg_s) or ("全市收盘总成交额" in msg_s)
+
             # 3. 检查是否已被取消
-            # ⚡ [FIX] 处理 __ALL__ 全局取消标记
-            if msg_t <= cancelled_before:
+            # ⚡ [FIX] 处理 __ALL__ 全局取消标记 (大盘整点播报豁免 __ALL__ 误杀)
+            if (not is_protected) and msg_t <= cancelled_before:
                 worker_log(f"Global cancel (__ALL__): skipping {key}")
                 # 只跳过关闭前入队的消息，下一轮无需等待队列空闲。
                 continue
@@ -207,7 +211,7 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
             # ⭐ JIT (Just-In-Time) Check: Drain again in case cancellation arrived while waiting
             drain_cancellations()
             # ⚡ [FIX] 再次检查 __ALL__
-            if msg_t <= cancelled_before:
+            if (not is_protected) and msg_t <= cancelled_before:
                 worker_log(f"JIT Global cancel: skipping {key}")
                 continue
             if key and key in cancelled_set:
@@ -235,19 +239,23 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                     
             worker_log(f"Handling: {safe_msg[:40]}... (Key: {key})")
 
-            # 标记当前播报品种
+            # 标记当前播报品种与保护状态
             if current_state is not None:
                 current_state['key'] = str(key) if key else ""
+                current_state['protected'] = bool(is_protected)
 
             # ⭐ Final JIT Check before Engine Start
             drain_cancellations()
-            if msg_t <= cancelled_before:
+            if (not is_protected) and msg_t <= cancelled_before:
                 if current_state:
                     current_state['key'] = ""
+                    current_state['protected'] = False
                 continue
             if key and key in cancelled_set:
                 worker_log(f"Final JIT Skip: {key}")
-                if current_state: current_state['key'] = ""
+                if current_state:
+                    current_state['key'] = ""
+                    current_state['protected'] = False
                 cancelled_set.discard(key)
                 continue
 
@@ -322,8 +330,12 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                         if not stop_event.is_set():
                             _voice_receipt(feedback_queue, item, 'START', key)
                             started = True
+                            speak_timeout = max(18.0, min(30.0, len(safe_msg) * 0.45 + 5.0)) if is_protected else 8.0
                             try:
-                                status = _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
+                                status = _speak_sapi(
+                                    speaker, safe_msg, stop_event, interrupt_event,
+                                    max_timeout=speak_timeout, protect_from_interrupt=is_protected
+                                )
                             except Exception as ex_dev:
                                 reason = str(ex_dev)
                                 worker_log(f"SpVoice default audio output failed ({ex_dev}), auto-scanning outputs...")
@@ -337,7 +349,10 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                                             continue
                                         try:
                                             speaker.AudioOutput = outputs.Item(idx)
-                                            status = _speak_sapi(speaker, safe_msg, stop_event, interrupt_event)
+                                            status = _speak_sapi(
+                                                speaker, safe_msg, stop_event, interrupt_event,
+                                                max_timeout=speak_timeout, protect_from_interrupt=is_protected
+                                            )
                                             _cached_valid_audio_output_idx = idx
                                             audio_output_bound = True
                                             worker_log(f"SpVoice switched to valid AudioOutput [{idx}]: {outputs.Item(idx).GetDescription()}")
@@ -366,7 +381,9 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                     reason = 'sapi_wait_timeout'
                 _voice_receipt(feedback_queue, item, status, key, started, reason if status != 'SUCCESS' else None)
                 if current_state:
-                    try: current_state['key'] = ""
+                    try:
+                        current_state['key'] = ""
+                        current_state['protected'] = False
                     except: pass
 
         except Exception as e:
@@ -584,7 +601,8 @@ class AlertManager:
             if timer is not None:
                 timer.cancel()
             self.cancel_queue.put(("__ALL__", time.time()))
-            self.interrupt_event.set() # 立即触发引擎中断
+            if not (getattr(self, 'current_state', None) and self.current_state.get('protected')):
+                self.interrupt_event.set() # 立即触发引擎中断 (大盘整点播报播完前不中断)
 
     def resume_voice(self):
         """恢复语音播报"""
@@ -860,7 +878,24 @@ class AlertManager:
                 if receipt is not None:
                     item.update(receipt=receipt, deadline=deadline)
                     receipt('QUEUED', now, deadline, None)
-                self.voice_queue.put(item, block=False)
+                msg_s = str(message or "")
+                is_protected = (str(key or "").strip() == "MARKET_VOLUME") or ("全市成交额" in msg_s) or ("全市收盘总成交额" in msg_s)
+                if is_protected:
+                    # 大盘整点播报优先置顶到待播报队首，避免被积压信号延后
+                    pending = []
+                    while True:
+                        try:
+                            pending.append(self.voice_queue.get_nowait())
+                        except Empty:
+                            break
+                    self.voice_queue.put(item, block=False)
+                    for old_item in pending:
+                        try:
+                            self.voice_queue.put_nowait(old_item)
+                        except Exception:
+                            break
+                else:
+                    self.voice_queue.put(item, block=False)
             except Exception:
                 if receipt is not None:
                     receipt('FAILED', now, deadline, 'enqueue_error')

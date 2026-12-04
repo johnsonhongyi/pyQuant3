@@ -3622,8 +3622,10 @@ class ATSMainWindow(QMainWindow):
         import time
         from datetime import datetime
 
+        now_dt = datetime.now()
         market_active = self._is_market_session_active()
-        desired_interval = 1000 if market_active else 60000
+        near_announce_slot = (now_dt.hour == 12 and now_dt.minute >= 58) or (now_dt.hour == 14 and now_dt.minute >= 59)
+        desired_interval = 1000 if (market_active or near_announce_slot) else 60000
         if self._status_clock_timer.interval() != desired_interval:
             self._status_clock_timer.setInterval(desired_interval)
 

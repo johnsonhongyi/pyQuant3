@@ -239,3 +239,111 @@ def test_speak_text_respects_alert_manager_voice_enabled(monkeypatch):
         if not (enabled and voice_enabled):
             manager.speak.assert_not_called()
     manager.speak.assert_called_once_with(message, priority=0)
+
+
+def test_market_volume_priority_and_complete_before_next_alert(qapp):
+    """验证大盘整点播报在 AlertNotifier 队列中置顶优先，且播完前不切换下一条信号。"""
+    notifier = AlertNotifier.get_instance()
+    notifier._notify_queue.clear()
+    notifier._is_busy = False
+    notifier._current_item = None
+    notifier._active_market_volume_token = None
+
+    normal_item = {
+        "type": "signal", "code": "600000", "name": "浦发银行",
+        "reason": "测试普通信号", "score": 85.0, "win_rate": "80%",
+        "parent": None, "source": "测试", "ts": time.time(), "alert_only": False,
+    }
+    mv_item = {
+        "type": "market_volume", "code": "MARKET", "name": "全市大盘",
+        "title": "📊 全市成交额播报 [盘中定时]", "message": "测试成交额",
+        "voice_text": "全市成交额1.50万亿元，较同期放量500.0亿元，全天预估2.10万亿。",
+        "parent": None, "ts": time.time(),
+    }
+
+    notifier._notify_queue.append(normal_item)
+    notifier._enqueue_notification_item(mv_item)
+    assert notifier._notify_queue[0]["type"] == "market_volume"
+
+    captured_callbacks = []
+
+    def fake_speak_text(text, key=None, on_finished=None):
+        captured_callbacks.append((key, on_finished))
+
+    with patch.object(notifier, "_speak_text", side_effect=fake_speak_text), \
+         patch.object(notifier, "is_toast_enabled", return_value=False), \
+         patch.object(notifier, "is_voice_enabled", return_value=True):
+        notifier._process_queue()
+        assert notifier._is_busy is True
+        assert notifier._current_item["type"] == "market_volume"
+        assert len(captured_callbacks) == 1
+        assert captured_callbacks[0][0] == "MARKET_VOLUME"
+
+        # 整点播报尚未结束时再次调度队列，不应切入下一条浦发银行
+        notifier._process_queue()
+        assert notifier._current_item["type"] == "market_volume"
+        assert len(notifier._notify_queue) == 1
+
+        # 模拟整点播报语音完全播放结束
+        captured_callbacks[0][1]()
+        for _ in range(15):
+            qapp.processEvents()
+            time.sleep(0.03)
+            if notifier._current_item and notifier._current_item.get("code") == "600000":
+                break
+        assert notifier._current_item is not None
+        assert notifier._current_item["code"] == "600000"
+    notifier._notify_queue.clear()
+    notifier._is_busy = False
+    notifier._current_item = None
+    notifier._active_market_volume_token = None
+
+
+def test_alert_manager_market_volume_protected_from_interrupt_and_timeout():
+    """验证 AlertManager 对大盘整点播报的防打断保护、队列置顶与自适应超时。"""
+    import queue
+    from types import SimpleNamespace
+    from alert_manager import AlertManager, _speak_sapi
+
+    # 1. _speak_sapi 在 protect_from_interrupt=True 时忽略 interrupt_event，完整播完返回 SUCCESS
+    wait_calls = {"n": 0}
+
+    class FakeSpeaker:
+        def Speak(self, text, flags):
+            self.last = (text, flags)
+
+        def WaitUntilDone(self, ms):
+            wait_calls["n"] += 1
+            return wait_calls["n"] >= 3
+
+    stop_ev = threading.Event()
+    int_ev = threading.Event()
+    int_ev.set()
+    res = _speak_sapi(FakeSpeaker(), "全市成交额播报", stop_ev, int_ev, max_timeout=18.0, protect_from_interrupt=True)
+    assert res == "SUCCESS"
+    assert wait_calls["n"] == 3
+
+    # 2. stop_current_speech 在 current_state['protected'] 为 True 时不触发 interrupt_event
+    owner = AlertManager.__new__(AlertManager)
+    owner.process = SimpleNamespace(is_alive=lambda: True)
+    owner.cancel_queue = queue.Queue()
+    owner.interrupt_event = threading.Event()
+    owner._batch_lock = threading.Lock()
+    owner._batch_data = {}
+    owner._batch_timer = None
+    owner.message_cooldowns = {}
+    owner.current_state = {"key": "MARKET_VOLUME", "protected": True}
+    owner.stop_current_speech(key=None)
+    assert not owner.interrupt_event.is_set()
+
+    # 3. _do_send_alert 将 MARKET_VOLUME 置入 voice_queue 队首
+    owner.stop_event = threading.Event()
+    owner.voice_enabled = True
+    owner.global_last_alert = 0.0
+    owner.voice_queue = queue.Queue()
+    owner.voice_queue.put({"priority": 2, "message": "普通个股信号", "key": "600000", "timestamp": time.time()})
+    owner._do_send_alert("全市成交额1.50万亿元", priority=0, key="MARKET_VOLUME")
+    first = owner.voice_queue.get_nowait()
+    second = owner.voice_queue.get_nowait()
+    assert first["key"] == "MARKET_VOLUME"
+    assert second["key"] == "600000"
