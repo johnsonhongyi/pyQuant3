@@ -2556,6 +2556,13 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
             buy_type = str(selected_cand.get("buy_type", ""))
             sec = str(selected_cand.get("sector", ""))
             reason = f"{buy_type} | {selected_cand.get('reason', '')}"
+            try:
+                from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                al = CatcherAlignmentEngine.get_instance().get_stock_alignment(c)
+                if al and al.get("resonance_count", 0) >= 2:
+                    reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
+            except Exception:
+                pass
 
             notifier.notify_special_signal(code=c, name=n, reason=reason, score=score, parent=self, source="龙头突击")
         except Exception as e:
@@ -2731,6 +2738,15 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
         if rev_d != 0.0 or per1d_v != 0.0:
             type_tip += f"• ⚡ 弱转强反差: 昨日{per1d_v:+.1f}% | 今日{pct:+.1f}% (反差动能: {rev_d:+.1f}%)\n"
         type_tip += f"• 🎯 决策依据: {reason}"
+        align_suffix = ""
+        try:
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            al = CatcherAlignmentEngine.get_instance().get_stock_alignment(code_clean)
+            if al:
+                align_suffix = f" | {al.get('gradient_label')}·{al.get('resonance_badge')}·跟踪{al.get('days_tracked', 1)}日({al.get('cum_return_pct', 0):+.1f}%)"
+                type_tip += f"\n• 🌊 捕手多维对齐: {al.get('gradient_label')} | 共振:{al.get('resonance_badge')} | 板块跟随{al.get('sector_follow_strength', 0):.0f} | 累计浮盈{al.get('cum_return_pct', 0):+.1f}%({al.get('profit_state', '')})"
+        except Exception:
+            pass
         buy_type_score = compute_buy_type_sort_score(r)
         it_type = NumericTableWidgetItem(buy_type, is_pinned=is_fav, pin_rank=pin_rank, raw_val=buy_type_score)
         it_type.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -2937,7 +2953,7 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
         self.table.setItem(row_idx, col_offset + 2, it_score)
 
         # 决策依据
-        it_rs = NumericTableWidgetItem(reason, is_pinned=is_fav, pin_rank=pin_rank)
+        it_rs = NumericTableWidgetItem(reason + align_suffix, is_pinned=is_fav, pin_rank=pin_rank)
         it_rs.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         it_rs.setForeground(QBrush(QColor("#cccccc")))
         if is_fav:

@@ -6,7 +6,7 @@ import logging
 
 import numpy as np
 from PyQt6.QtCore import QAbstractTableModel, QByteArray, QModelIndex, QObject, QPoint, QRect, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
-from PyQt6.QtGui import QGuiApplication
+from PyQt6.QtGui import QColor, QGuiApplication
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QTableView, QVBoxLayout
 
 from ats.fusion.market_tide import minute_label
@@ -18,8 +18,29 @@ _HEADER_NODE = 'market_tide_stock_catch_header_v1'
 log = logging.getLogger(__name__)
 
 
+def _gradient_fg_color(grade: int) -> Optional[QColor]:
+    if grade >= 4:
+        return QColor('#ffd700')
+    if grade == 3:
+        return QColor('#38bdf8')
+    if grade == 2:
+        return QColor('#4ade80')
+    if grade == 0:
+        return QColor('#64748b')
+    return None
+
+
+def _pct_fg_color(val: float) -> Optional[QColor]:
+    if not np.isfinite(val) or val == 0:
+        return None
+    return QColor('#ff5c5c' if val > 0 else '#22c55e')
+
+
 class StockCatchModel(QAbstractTableModel):
-    HEADERS = ('代码', '名称', '首见', '入池', '进前十', '结构/时序', '当日%', '市场超额', '5m动能', '异动强度', '采样量比', '状态')
+    HEADERS = (
+        '代码', '名称', '首见', '入池', '进前十', '结构/时序', '当日%', '市场超额', '5m动能', '异动强度', '采样量比', '状态',
+        '信号梯度', '板块跟随', '多维验证', '跟踪天数', '累计浮盈%', '最高/回撤%', '盈利状态',
+    )
 
     def __init__(self, state_label, parent=None):
         super().__init__(parent)
@@ -29,22 +50,37 @@ class StockCatchModel(QAbstractTableModel):
         self.ids = np.empty(0, dtype=int)
         self.first = self.entered = np.empty(0, dtype=int)
         self.favorites = set()
+        self.multiday_rows: Optional[List[dict]] = None
+        self._align_cache: Dict[str, dict] = {}
 
-    def set_frame(self, frame, slot, ids, first, entered):
+    def set_frame(self, frame, slot, ids, first, entered, *, align_cache: Optional[Dict[str, dict]] = None):
         self.beginResetModel()
         self.data_frame, self.slot, self.ids = frame, slot, ids
         self.first, self.entered = first, entered
+        self.multiday_rows = None
+        self._align_cache = dict(align_cache or {})
+        self.endResetModel()
+
+    def set_multiday_rows(self, rows: List[dict]):
+        self.beginResetModel()
+        self.multiday_rows = list(rows or ())
+        self.ids = np.empty(0, dtype=int)
         self.endResetModel()
 
     def set_favorites(self, codes):
         updated = set(codes)
         if updated != self.favorites:
             self.favorites = updated
-            if len(self.ids):
-                self.dataChanged.emit(self.index(0, 1), self.index(len(self.ids) - 1, 1), [Qt.ItemDataRole.DisplayRole])
+            rc = self.rowCount()
+            if rc > 0:
+                self.dataChanged.emit(self.index(0, 1), self.index(rc - 1, 1), [Qt.ItemDataRole.DisplayRole])
 
     def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.ids)
+        if parent.isValid():
+            return 0
+        if self.multiday_rows is not None:
+            return len(self.multiday_rows)
+        return len(self.ids)
 
     def columnCount(self, parent=QModelIndex()):
         return len(self.HEADERS)
@@ -54,16 +90,106 @@ class StockCatchModel(QAbstractTableModel):
             return self.HEADERS[section]
         return None
 
+    def _multiday_data(self, row_idx: int, col: int, role: int):
+        r = self.multiday_rows[row_idx]
+        code = str(r.get('code') or '').zfill(6)
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if col == 6:
+                return _pct_fg_color(float(r.get('last_seen_pct', 0.0)))
+            if col == 12:
+                return _gradient_fg_color(int(r.get('gradient', 1)))
+            if col == 16:
+                return _pct_fg_color(float(r.get('cum_return_pct', 0.0)))
+            if col == 18:
+                ps = str(r.get('profit_state', ''))
+                if '主升' in ps:
+                    return QColor('#ffd700')
+                if '浮盈' in ps:
+                    return QColor('#ff6b6b')
+                if '破位' in ps:
+                    return QColor('#22c55e')
+            return None
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return (
+                f"{code} {r.get('name', code)} | 首挖:{r.get('first_catch_date', '')} @{float(r.get('first_catch_price', 0)):.2f}\n"
+                f"最新:{r.get('last_seen_date', '')} @{float(r.get('last_seen_price', 0)):.2f} ({float(r.get('last_seen_pct', 0)):+.2f}%)\n"
+                f"板块:{r.get('current_sector', '—')} (跟随强度 {float(r.get('sector_follow_strength', 0)):.0f})\n"
+                f"梯度:{r.get('gradient_label', '—')} | 共振:{r.get('resonance_badge', '—')}\n"
+                f"累计浮盈:{float(r.get('cum_return_pct', 0)):+.2f}% | 最高:{float(r.get('mfe_pct', 0)):+.2f}% | 回撤:{float(r.get('drawdown_from_peak_pct', 0)):.2f}% | {r.get('profit_state', '')}"
+            )
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        if col == 0:
+            return code
+        if col == 1:
+            return ('★ ' if code in self.favorites else '') + str(r.get('name') or code)
+        if col == 2:
+            return str(r.get('first_catch_date', ''))[-5:] or '—'
+        if col == 3:
+            return f"{float(r.get('first_catch_price', 0.0)):.2f}"
+        if col == 4:
+            return f"{float(r.get('last_seen_price', 0.0)):.2f}"
+        if col == 5:
+            return '留强' if r.get('strong_keep') else '观察/淘汰'
+        if col == 6:
+            return f"{float(r.get('last_seen_pct', 0.0)):+.2f}"
+        if col in (7, 8, 9, 10):
+            return '—'
+        if col == 11:
+            return str(r.get('evict_reason') or ('跟踪中' if r.get('strong_keep') else '观察'))
+        if col == 12:
+            return str(r.get('gradient_label') or '—')
+        if col == 13:
+            sec = str(r.get('current_sector') or '')
+            fs = float(r.get('sector_follow_strength', 0.0))
+            return f"{sec[:6]}({fs:.0f})" if sec else f"{fs:.0f}"
+        if col == 14:
+            return str(r.get('resonance_badge') or '—')
+        if col == 15:
+            return f"{int(r.get('days_tracked', 1))}日(强{int(r.get('strong_days', 0))})"
+        if col == 16:
+            return f"{float(r.get('cum_return_pct', 0.0)):+.2f}%"
+        if col == 17:
+            return f"+{float(r.get('mfe_pct', 0.0)):.1f}/-{float(r.get('drawdown_from_peak_pct', 0.0)):.1f}%"
+        if col == 18:
+            return str(r.get('profit_state') or '—')
+        return '—'
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or self.data_frame is None:
+        if not index.isValid():
             return None
         col = index.column()
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return int(Qt.AlignmentFlag.AlignVCenter | (Qt.AlignmentFlag.AlignLeft if col <= 1 else Qt.AlignmentFlag.AlignCenter))
-        if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+        if self.multiday_rows is not None:
+            if not (0 <= index.row() < len(self.multiday_rows)):
+                return None
+            return self._multiday_data(index.row(), col, role)
+        if self.data_frame is None:
             return None
         d, t, sid = self.data_frame, self.slot, int(self.ids[index.row()])
-        code = d['codes'][sid]
+        code = str(d['codes'][sid]).zfill(6)
+        align = self._align_cache.get(code)
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if col == 6:
+                mat = d.get('day_pct_stock')
+                val = float(mat[t, sid]) if mat is not None else float('nan')
+                return _pct_fg_color(val)
+            if col == 12 and align:
+                return _gradient_fg_color(int(align.get('gradient', 1)))
+            if col == 16 and align:
+                return _pct_fg_color(float(align.get('cum_return_pct', 0.0)))
+            if col == 18 and align:
+                ps = str(align.get('profit_state', ''))
+                if '主升' in ps:
+                    return QColor('#ffd700')
+                if '浮盈' in ps:
+                    return QColor('#ff6b6b')
+                if '破位' in ps:
+                    return QColor('#22c55e')
+            return None
+        if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
+            return None
         voice_played = tide_voice_played_at(d, t, code) is not None
 
         def clock(slot):
@@ -75,10 +201,16 @@ class StockCatchModel(QAbstractTableModel):
             return format(value, fmt) if np.isfinite(value) else '—'
 
         if role == Qt.ItemDataRole.ToolTipRole:
-            return (f"{d['day']} {minute_label(t)} · {code} {d['names'][sid]}\n"
-                    f"入池 {clock(self.first[sid])} · 首次 Top 10 {clock(self.entered[sid])}\n"
-                    f"状态 {self.state_label(d, t, sid)} · 入池、进榜均为观察记录"
-                    + ('\n语音已播报' if voice_played else ''))
+            base_tip = (f"{d['day']} {minute_label(t)} · {code} {d['names'][sid]}\n"
+                        f"入池 {clock(self.first[sid])} · 首次 Top 10 {clock(self.entered[sid])}\n"
+                        f"状态 {self.state_label(d, t, sid)} · 入池、进榜均为观察记录"
+                        + ('\n语音已播报' if voice_played else ''))
+            if align:
+                base_tip += (
+                    f"\n梯度:{align.get('gradient_label', '—')} | 板块:{align.get('sector', '—')}({align.get('sector_follow_strength', 0):.0f})"
+                    f"\n多维:{align.get('resonance_badge', '—')} | 跟踪:{align.get('days_tracked', 1)}日 | 累计浮盈:{align.get('cum_return_pct', 0):+.2f}% ({align.get('profit_state', '')})"
+                )
+            return base_tip
         if col == 0:
             return code
         if col == 1:
@@ -98,6 +230,24 @@ class StockCatchModel(QAbstractTableModel):
             return f"缩量 {ratio}×" if 0 < float(ratio) < 0.8 else f'{ratio}×'
         if col == 11:
             return self.state_label(d, t, sid)
+        if col == 12:
+            return str(align.get('gradient_label', '—')) if align else '—'
+        if col == 13:
+            if not align:
+                return '—'
+            sec = str(align.get('sector') or '')
+            fs = float(align.get('sector_follow_strength', 0.0))
+            return f"{sec[:6]}({fs:.0f})" if sec else f"{fs:.0f}"
+        if col == 14:
+            return str(align.get('resonance_badge', '—')) if align else '—'
+        if col == 15:
+            return f"{int(align.get('days_tracked', 1))}日" if align else '—'
+        if col == 16:
+            return f"{float(align.get('cum_return_pct', 0.0)):+.2f}%" if align else '—'
+        if col == 17:
+            return f"+{float(align.get('mfe_pct', 0.0)):.1f}/-{float(align.get('drawdown_from_peak_pct', 0.0)):.1f}%" if align else '—'
+        if col == 18:
+            return str(align.get('profit_state', '—')) if align else '—'
         key, fmt = (('day_pct_stock', '+.2f'), ('cum_strength', '+.2f'), ('strength', '+.2f'),
                     ('stock_anomaly', '.0f'))[col - 6]
         return metric(key, fmt)
@@ -140,14 +290,17 @@ class _CatchJob(QRunnable):
 class StockCatchDialog(QDialog):
     favorite_toggled = pyqtSignal(str)
     current_row_changed = pyqtSignal(QModelIndex)
-    _COL_DEFAULT_WIDTHS = (64, 96, 50, 50, 54, 68, 64, 70, 62, 62, 68, 86)
-    _COL_MIN_WIDTHS = (50, 64, 42, 42, 44, 54, 50, 54, 48, 46, 52, 60)
-    _COL_WEIGHTS = (0.075, 0.125, 0.065, 0.065, 0.070, 0.085, 0.080, 0.085, 0.075, 0.075, 0.090, 0.115)
+    _COL_DEFAULT_WIDTHS = (62, 92, 48, 52, 54, 64, 60, 64, 58, 58, 64, 78, 86, 86, 78, 64, 68, 82, 82)
+    _COL_MIN_WIDTHS = (48, 60, 40, 42, 44, 50, 46, 48, 46, 44, 48, 56, 62, 62, 56, 48, 52, 60, 60)
+    _COL_WEIGHTS = (
+        0.050, 0.080, 0.040, 0.042, 0.045, 0.052, 0.050, 0.052, 0.048, 0.048, 0.055, 0.068,
+        0.070, 0.068, 0.062, 0.048, 0.054, 0.064, 0.064,
+    )
 
     def __init__(self, state_label, config_path, parent):
         super().__init__(parent, Qt.WindowType.Tool)
-        self.setWindowTitle('潮汐个股捕手 · 全市场')
-        self.resize(920, 380)
+        self.setWindowTitle('潮汐个股捕手 · 全市场多维对齐与多日跟踪')
+        self.resize(1240, 420)
         self.config_path = config_path
         self._requested = (None, 0, '')
         self._completed = (None, None, '', None)
@@ -172,6 +325,23 @@ class StockCatchDialog(QDialog):
         self.pool_button.setCheckable(True)
         self.pool_button.setToolTip('查看截至游标的全部独立个股捕获记录；关闭后显示当前 Top 10。')
         self.pool_button.toggled.connect(self._refresh_mode)
+        self.multiday_button = QPushButton('📅 多日跟踪')
+        self.multiday_button.setCheckable(True)
+        self.multiday_button.setToolTip('查看跨日持续跟踪账本（包含主升浪累计浮盈、跟踪天数与盈利状态）。')
+        self.multiday_button.toggled.connect(self._refresh_mode)
+        self.strong_only_button = QPushButton('去弱留强 G2+')
+        self.strong_only_button.setCheckable(True)
+        self.strong_only_button.setToolTip('仅保留板块跟随强劲且处于 G2/G3/G4 留强梯队的标的。')
+        self.strong_only_button.toggled.connect(self._refresh_mode)
+        self.voice_button = QPushButton('🔊 持续播报')
+        self.voice_button.setCheckable(True)
+        try:
+            from ats.ui.market_tide_dialog import is_tide_voice_alert_enabled
+            self.voice_button.setChecked(is_tide_voice_alert_enabled())
+        except Exception:
+            self.voice_button.setChecked(True)
+        self.voice_button.setToolTip('开启或关闭潮汐捕手、板块轮转与多日主升持续语音播报。')
+        self.voice_button.toggled.connect(self._on_voice_toggled)
         self.favorite_button = QPushButton('★ 重点')
         self.favorite_button.setCheckable(True)
         self.favorite_button.setEnabled(False)
@@ -183,6 +353,11 @@ class StockCatchDialog(QDialog):
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜代码 / 名称')
         self.search.textChanged.connect(self._render)
+        self.stats_bar = QLabel('📊 跟踪 0 只 | 等待信号对齐统计')
+        self.stats_bar.setStyleSheet(
+            'QLabel { background: #161b22; color: #cbd5e1; border: 1px solid #30363d; '
+            'border-radius: 4px; padding: 3px 8px; font-size: 11px; }'
+        )
         self.status = QLabel()
         self.view = QTableView()
         self.model = StockCatchModel(state_label, self)
@@ -210,11 +385,15 @@ class StockCatchDialog(QDialog):
         self.view.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
         controls = QHBoxLayout()
         controls.addWidget(self.pool_button)
+        controls.addWidget(self.multiday_button)
+        controls.addWidget(self.strong_only_button)
+        controls.addWidget(self.voice_button)
         controls.addWidget(self.favorite_button)
         controls.addWidget(self.search, 1)
         controls.addWidget(self.auto_col_button)
         layout = QVBoxLayout(self)
         layout.addLayout(controls)
+        layout.addWidget(self.stats_bar)
         layout.addWidget(self.status)
         layout.addWidget(self.view)
         config = load_config_node(_CONFIG_NODE, {}, config_path=self.config_path)
@@ -222,9 +401,14 @@ class StockCatchDialog(QDialog):
             self._restore_window_geometry(config)
             if 'auto_fit' in config:
                 self._auto_fit_enabled = bool(config.get('auto_fit'))
-            self.pool_button.blockSignals(True)
-            self.pool_button.setChecked(bool(config.get('pool')))
-            self.pool_button.blockSignals(False)
+            for btn, key in (
+                (self.pool_button, 'pool'),
+                (self.multiday_button, 'multiday'),
+                (self.strong_only_button, 'strong_only'),
+            ):
+                btn.blockSignals(True)
+                btn.setChecked(bool(config.get(key)))
+                btn.blockSignals(False)
 
     def _on_header_section_resized(self, *_args):
         if self._fitting_columns or getattr(self.view, '_is_restoring_header', False):
@@ -348,6 +532,8 @@ class StockCatchDialog(QDialog):
             geometry=self.saveGeometry().toHex().data().decode('ascii'),
             window_rect=[int(rect.x()), int(rect.y()), int(rect.width()), int(rect.height())],
             pool=self.pool_button.isChecked(),
+            multiday=self.multiday_button.isChecked(),
+            strong_only=self.strong_only_button.isChecked(),
             auto_fit=bool(self._auto_fit_enabled),
             visible=self.isVisible() if visible is None else visible,
         ), config_path=self.config_path)
@@ -392,6 +578,13 @@ class StockCatchDialog(QDialog):
         self._save_timer.start()
         self._render()
 
+    def _on_voice_toggled(self, checked: bool):
+        try:
+            from ats.ui.market_tide_dialog import set_tide_voice_alert_enabled
+            set_tide_voice_alert_enabled(bool(checked))
+        except Exception:
+            pass
+
     @staticmethod
     def _frame_key(frame):
         if frame is None:
@@ -400,7 +593,7 @@ class StockCatchDialog(QDialog):
 
     def _selected_code(self):
         index = self.view.currentIndex()
-        if not index.isValid() or not (0 <= index.row() < len(self.model.ids)):
+        if not index.isValid() or not (0 <= index.row() < self.model.rowCount()):
             return ''
         code = self.model.data(self.model.index(index.row(), 0))
         return str(code or '')
@@ -481,7 +674,49 @@ class StockCatchDialog(QDialog):
             return int(frame.get('last_calc_min_slot', 0))
         return 0
 
+    def _refresh_stats_bar(self):
+        try:
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            eng = CatcherAlignmentEngine.get_instance()
+            st = eng.get_stats()
+            rot = eng.get_latest_rotation_text()
+            txt = st.get('summary_text', '📊 跟踪 0 只')
+            if rot:
+                txt += f' | {rot}'
+            if self.stats_bar.text() != txt:
+                self.stats_bar.setText(txt)
+        except Exception:
+            pass
+
     def _render(self):
+        self._refresh_stats_bar()
+        query = self.search.text().strip().casefold()
+        if self.multiday_button.isChecked():
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            eng = CatcherAlignmentEngine.get_instance()
+            rows = eng.get_tracked_rows(only_strong=self.strong_only_button.isChecked())
+            if query:
+                rows = [
+                    r for r in rows
+                    if query in str(r.get('code', '')).casefold() or query in str(r.get('name', '')).casefold()
+                    or query in str(r.get('current_sector', '')).casefold()
+                ]
+            current = self.view.currentIndex()
+            selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
+            self._updating_model = True
+            try:
+                self.model.set_multiday_rows(rows)
+                self.view.setEnabled(True)
+                if selected:
+                    match = next((i for i, r in enumerate(rows) if str(r.get('code', '')).zfill(6) == selected), None)
+                    if match is not None:
+                        self.view.setCurrentIndex(self.model.index(match, 0))
+            finally:
+                self._updating_model = False
+            self.update_favorite_button()
+            self.status.setText(f'多日持续跟踪账本 · 共 {len(rows)} 只')
+            return
+
         frame, slot, mode = self._requested
         if frame is None:
             self._stamp = None
@@ -510,7 +745,7 @@ class StockCatchDialog(QDialog):
                 if prev_len > 0 and min_dirty >= prev_len and cur_latest == prev_len - 1:
                     self._completed = (frame, prev_timeline, '', req_key)
                     ready = True
-        stamp = (req_key, slot, mode, self.pool_button.isChecked(), query, ready)
+        stamp = (req_key, slot, mode, self.pool_button.isChecked(), self.strong_only_button.isChecked(), query, ready)
         if self._stamp == stamp:
             return
         self._stamp = stamp
@@ -579,11 +814,28 @@ class StockCatchDialog(QDialog):
             ids = np.array([sid for sid in ids if query in frame['codes'][sid].casefold()
                             or query in frame['names'][sid].casefold()], dtype=int)
             summary += f' · 匹配 {len(ids)} 只'
+        align_cache: Dict[str, dict] = {}
+        try:
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            eng = CatcherAlignmentEngine.get_instance()
+            for sid in ids:
+                c = str(frame['codes'][sid]).zfill(6)
+                al = eng.get_stock_alignment(c)
+                if al:
+                    align_cache[c] = al
+        except Exception:
+            pass
+        if self.strong_only_button.isChecked():
+            ids = np.array([
+                sid for sid in ids
+                if (align_cache.get(str(frame['codes'][sid]).zfill(6)) or {}).get('strong_keep', False)
+            ], dtype=int)
+            summary += f' · 留强 {len(ids)} 只'
         current = self.view.currentIndex()
         selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
         self._updating_model = True
         try:
-            self.model.set_frame(frame, slot, ids, first, entered)
+            self.model.set_frame(frame, slot, ids, first, entered, align_cache=align_cache)
             self.view.setEnabled(True)
             if selected:
                 codes = frame['codes']

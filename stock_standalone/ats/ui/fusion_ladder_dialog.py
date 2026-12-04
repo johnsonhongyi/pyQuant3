@@ -529,6 +529,11 @@ HEADER_TOOLTIPS: Dict[str, str] = {
     "龙头突击联动": _tip("🚀 ATS 龙头突击联动", "匹配已运行龙头突击榜的最近内存结果。", "报价时段、计算时间和逐股行情时间均有效时才显示名次；未纳入扫描、缺报价、过期与历史日期分别标记。"),
     "涨停天梯联动": _tip("👑 ATS 涨停天梯联动", "匹配已运行涨停天梯的最近内存扫描。", "仅在行情时段内且扫描时间、输入帧时间和逐股行情时间均有效时展示；未纳入、过期与历史日期分开标记。"),
     "55188后验题材": _tip("🧭 55188 后验题材", "展示本地55188快照中已记录的题材标签和可见时间。", "仅用于事后对照，不作为盘中催化、梯度准入或真实资金净流入证据。"),
+    "潮汐捕手联动": _tip("🌊 ATS 潮汐捕手联动", "匹配潮汐3D捕手实时内存快照的板块跟随强度与排位。", "展示该股在潮汐捕手中的Top名次与所属主线强度。"),
+    "信号梯度": _tip("📶 多维信号梯度 (G0~G4)", "综合潮汐、热榜、龙头突击、天梯共振与板块跟随强度的分级。", "G4主升领涨 > G3共振确认 > G2板块跟强 > G1首现观察 > G0走弱淘汰。"),
+    "跟踪天数": _tip("📅 跨日持续跟踪天数", "从首次挖掘日期起持续跟踪的交易日天数。", "支持多日优势股连续跟踪与主升浪验证。"),
+    "累计浮盈%": _tip("💰 捕手基准累计浮盈%", "以首次捕手挖掘基准价为起点计算的观测累计浮盈百分比。", "仅作客观观测收益统计，不代表实盘成交。"),
+    "盈利状态": _tip("🏆 多日盈利状态", "结合累计浮盈与峰值回撤判定当前趋势盈利阶段。", "🔥主升盈利 / 📈稳健浮盈 / ⚠️回撤观察 / 🛑破位止损。"),
 }
 
 
@@ -1189,6 +1194,7 @@ _HOT_POOL_HEADERS = [
     "优先级", "末次有效价", "数据更新于", "方向成交额估算(万)", "真实资金核验", "流通市值(亿)", "成交额(亿)",
     "近5次强度(时序)", "较前日Δ", "最近结构变化", "历史结构梯度",
     "近10日上榜", "龙头突击联动", "涨停天梯联动", "55188后验题材",
+    "潮汐捕手联动", "信号梯度", "跟踪天数", "累计浮盈%", "盈利状态",
 ]
 
 # 各表默认列宽（仅在从未保存过布局时使用；用户调整后由 ATS 表头持久化接管）
@@ -1198,7 +1204,8 @@ _DEFAULT_COL_WIDTHS: Dict[str, List[int]] = {
     "tbl_trades": [74, 104, 64, 76, 60, 64, 76, 72, 78, 78, 200],
     "tbl_track": [74, 104, 60, 76, 84, 76, 88, 72, 64, 60, 220, 74, 64, 64],
     "tbl_hot_pool": [112, 74, 94, 88, 110, 76, 76, 74, 74, 78, 100, 110, 100, 80, 100, 64, 74, 120,
-                     130, 90, 122, 132, 100, 112, 112, 250, 78, 130, 110, 112, 145, 135, 170],
+                     130, 90, 122, 132, 100, 112, 112, 250, 78, 130, 110, 112, 145, 135, 170,
+                     125, 96, 76, 84, 92],
 }
 
 
@@ -4462,8 +4469,21 @@ class FusionLadderDialog(QWidget, WindowMixin):
                             f"可见时间：{time.strftime('%m-%d %H:%M:%S', time.localtime(available_ts)) if available_ts else '未知'}。"
                             "仅作事后对照，不表示信号前已有催化或真实资金流入。") if posthoc else
                             "55188：当前本地证据中无可用匹配；这不表示题材或催化不存在。")
-                        vals += [info["listing_days_label"], alpha_value, ladder_value, posthoc_value][:
-                            max(0, self.tbl_hot_pool.columnCount() - len(vals))]
+                        tide_value, tide_tip = linkage_cell(linkage, "tide", st.code)
+                        align_info = None
+                        try:
+                            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                            align_info = CatcherAlignmentEngine.get_instance().get_stock_alignment(st.code)
+                        except Exception:
+                            align_info = None
+                        grad_val = str(align_info.get("gradient_label") or "--") if align_info else "--"
+                        days_val = f"{int(align_info.get('days_tracked', 1))}日" if align_info else "--"
+                        cum_val = f"{float(align_info.get('cum_return_pct', 0.0)):+.2f}%" if align_info else "--"
+                        pstate_val = str(align_info.get("profit_state") or "--") if align_info else "--"
+                        vals += [
+                            info["listing_days_label"], alpha_value, ladder_value, posthoc_value,
+                            tide_value, grad_val, days_val, cum_val, pstate_val,
+                        ][:max(0, self.tbl_hot_pool.columnCount() - len(vals))]
                 retained = st.evidence.get("retained_quote") or {}
                 retained_matches_price = retained.get("price") == info["last_price"]
                 if stale_quote and retained.get("percent") is not None and retained_matches_price:
@@ -4489,7 +4509,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     vals[6] = "无共振基准"
                 if vals[13] == "--:--:--":
                     vals[13] = "未提示"
-                return vals, source_tip, history, tracking_reserve, alpha_tip if len(vals) > 30 else "", ladder_tip if len(vals) > 31 else "", posthoc_tip if len(vals) > 32 else ""
+                return vals, source_tip, history, tracking_reserve, alpha_tip if len(vals) > 30 else "", ladder_tip if len(vals) > 31 else "", posthoc_tip if len(vals) > 32 else "", tide_tip if len(vals) > 33 else ""
 
             if header_sort:
                 column, descending = header_sort
@@ -4563,10 +4583,23 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 active_filters.append("搜索")
             if self.cb_hp_pulse.currentData():
                 active_filters.append("板块")
+            catcher_stat_txt = ""
+            try:
+                c_stats = (linkage.get("tide") or {}).get("stats") or {}
+                if c_stats.get("total", 0) > 0:
+                    gc = c_stats.get("gradient_counts") or {}
+                    catcher_stat_txt = (
+                        f" · 捕手跟踪{c_stats['total']}股(留强{c_stats['active_strong']} · "
+                        f"胜率{c_stats['win_rate']:.0f}% · 均盈{c_stats['avg_return_pct']:+.1f}% · "
+                        f"G4:{gc.get(4,0)} G3:{gc.get(3,0)} · 共振{c_stats['multi_resonance_count']})"
+                    )
+            except Exception:
+                pass
             self.lbl_hp_stats.setText(f"{source_label} · 当前席位{n_core+n_trend+n_bottom} · 趋势:{n_trend} · 候补:{n_reserve} · 留存席位{retained_seats} · 历史{len(hp_state.observation_history)}"
                 f" · 筛选{filtered_count}/展示{len(target_seats)} · 数据{updated} · 读取{read_time}"
                 f" · 条件:{'/'.join(active_filters) or '无'}"
-                + (f" · 旧写端已补齐{diag['legacy_enriched']}只" if diag.get("legacy_enriched") else ""))
+                + (f" · 旧写端已补齐{diag['legacy_enriched']}只" if diag.get("legacy_enriched") else "")
+                + catcher_stat_txt)
             FusionLadderDialog._set_status(self, stats, f"热榜 当前{n_core+n_trend+n_bottom} / 展示{len(target_seats)}")
             signature = (day, is_replay, hp_state.last_valid_ts, n_core, n_trend, n_bottom, n_reserve,
                          route_text, linkage["signature"], tuple(session_days),
@@ -4598,7 +4631,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self._sync_window_title_stats()
 
                 for row_idx, (st, info) in enumerate(projected):
-                    vals, source_tip, history, tracking_reserve, alpha_tip, ladder_tip, posthoc_tip = build_hot_pool_row(st, info)
+                    row_res = build_hot_pool_row(st, info)
+                    vals, source_tip, history, tracking_reserve, alpha_tip, ladder_tip, posthoc_tip = row_res[:7]
+                    tide_tip = row_res[7] if len(row_res) > 7 else ""
                     for col_idx, val in enumerate(vals):
                         item = self.tbl_hot_pool.item(row_idx, col_idx)
                         if item is None:
@@ -4630,6 +4665,28 @@ class FusionLadderDialog(QWidget, WindowMixin):
                             item.setToolTip(ladder_tip)
                         elif col_idx == 32:
                             item.setToolTip(posthoc_tip)
+                        elif col_idx == 33:
+                            item.setToolTip(tide_tip)
+                        elif col_idx == 34:
+                            if "G4" in str(val):
+                                item.setForeground(QColor("#ffd700"))
+                            elif "G3" in str(val):
+                                item.setForeground(QColor("#38bdf8"))
+                            elif "G2" in str(val):
+                                item.setForeground(QColor("#4ade80"))
+                            elif "G0" in str(val):
+                                item.setForeground(QColor("#64748b"))
+                        elif col_idx == 36:
+                            c_col = _change_color(str(val).replace("%", "").replace("+", ""))
+                            if c_col is not None:
+                                item.setForeground(c_col)
+                        elif col_idx == 37:
+                            if "主升" in str(val):
+                                item.setForeground(QColor("#ffd700"))
+                            elif "浮盈" in str(val):
+                                item.setForeground(QColor("#ff5c5c"))
+                            elif "破位" in str(val):
+                                item.setForeground(QColor("#22c55e"))
                         if col_idx == 0:
                             if tracking_reserve:
                                 item.setForeground(QColor("#69bfff"))

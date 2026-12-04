@@ -408,6 +408,19 @@ def stock_catch_timeline(frame, limit=10, *, prev_timeline=None, start_slot=0, c
     anomaly = frame.get('stock_anomaly')
     volume_ratio = frame.get('stock_vol_ratio')
     market_valid = frame.get('market_valid')
+    sector_score = frame.get('sector_score')
+    sector_tier = frame.get('sector_tier')
+    sector_follow = frame.get('sector_follow')
+    stock_ids = frame.get('stock_ids')
+    sector_ids = frame.get('sector_ids')
+    has_sector_linkage = (
+        sector_score is not None
+        and sector_tier is not None
+        and stock_ids is not None
+        and sector_ids is not None
+        and len(stock_ids) > 0
+        and len(sector_ids) == len(stock_ids)
+    )
 
     can_resume = (
         prev_timeline is not None
@@ -464,6 +477,18 @@ def stock_catch_timeline(frame, limit=10, *, prev_timeline=None, start_slot=0, c
             ratio = volume_ratio[slot, candidates]
             # 缩量只给已确认承接/延续的收益。缺失采样量比没有加分。
             rank += 2 * (np.isin(tiers[slot, candidates], (2, 3)) & (ratio > 0) & (ratio < 0.8))
+        if has_sector_linkage:
+            # 板块跟随强度去弱留强：主线扩散/延续板块加权，孤立退潮脉冲惩罚（严格只读当前 slot）
+            sec_base = np.nan_to_num(sector_score[slot], nan=0.0) + _SECTOR_RANK_ADJUST[sector_tier[slot]]
+            if sector_follow is not None:
+                sec_base = sec_base + 8.0 * sector_follow[slot]
+            best_sec = np.full(size, -999.0, dtype=np.float32)
+            np.maximum.at(best_sec, stock_ids, sec_base[sector_ids])
+            cand_sec = best_sec[candidates]
+            has_sec = cand_sec > -900.0
+            strong_boost = np.where(has_sec & (cand_sec >= 45.0), np.clip((cand_sec - 40.0) * 0.22, 0.0, 14.0), 0.0)
+            weak_penalty = np.where(has_sec & (cand_sec < 20.0), -10.0, 0.0)
+            rank += strong_boost + weak_penalty
         ranked = candidates[np.argsort(-rank, kind='stable')[:limit]]
         entered[ranked[entered[ranked] < 0]] = slot
         rankings.append(ranked)

@@ -220,9 +220,11 @@ def ats_linkage_snapshot(now, day, replay=False):
     """只读已经运行的 ATS 缓存，不创建引擎、不发起额外行情请求。"""
     alpha = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 龙头突击")
     ladder = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 涨停天梯")
+    tide = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 潮汐捕手",
+                expected_codes=set(), stale_codes=set(), stats={})
     if replay or day != time.strftime("%Y-%m-%d", time.localtime(now)):
-        alpha["status"] = ladder["status"] = "historical"
-        return dict(alpha=alpha, ladder=ladder, signature=("historical", day))
+        alpha["status"] = ladder["status"] = tide["status"] = "historical"
+        return dict(alpha=alpha, ladder=ladder, tide=tide, signature=("historical", day))
 
     quote_session_active = _tdx_quote_session_active()
 
@@ -293,19 +295,62 @@ def ats_linkage_snapshot(now, day, replay=False):
         logger.debug("读取 ATS 涨停天梯缓存失败", exc_info=True)
         ladder["status"] = "stale"
 
-    return dict(alpha=alpha, ladder=ladder,
+    try:
+        from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+        eng = CatcherAlignmentEngine.get_instance()
+        snap = eng.get_tide_snapshot()
+        stamp = finite(snap.get("ts")) or 0.0
+        snap_day = str(snap.get("day") or "")
+        tide["stats"] = eng.get_stats(day)
+        if snap_day == day and _same_day_fresh(stamp, now, 300):
+            tide["status"] = "fresh"
+            tide["ts"] = stamp
+            for code, row in (snap.get("stocks") or {}).items():
+                c = str(code).zfill(6)
+                tide["rows"][c] = row
+                tide["expected_codes"].add(c)
+                al = eng.get_stock_alignment(c) or {}
+                grad = al.get("gradient_label") or "观察"
+                fs = float(row.get("follow_strength") or al.get("sector_follow_strength") or 0.0)
+                rk = int(row.get("rank") or 0)
+                tide["details"][c] = (
+                    f"潮汐捕手{'Top' + str(rk) if rk > 0 else '活跃'}；板块 {escape(str(row.get('sector') or '未知'))}(强度{fs:.0f})；"
+                    f"梯度 {escape(str(grad))}；共振 {escape(str(al.get('resonance_badge') or '潮汐'))}"
+                )
+        elif stamp > 0:
+            tide["status"] = "stale"
+            tide["ts"] = stamp
+    except Exception:
+        logger.debug("读取潮汐捕手对齐快照失败", exc_info=True)
+
+    return dict(alpha=alpha, ladder=ladder, tide=tide,
                 signature=(alpha["status"], alpha["ts"], len(alpha["rows"]),
                            tuple(sorted(alpha.get("expected_codes", set()))),
                            tuple(sorted(alpha.get("stale_codes", set()))),
                            ladder["status"], ladder["ts"], len(ladder["rows"]),
                            tuple(sorted(ladder.get("scanned_codes", set()))),
-                           tuple(sorted(ladder.get("stale_codes", set())))))
+                           tuple(sorted(ladder.get("stale_codes", set()))),
+                           tide["status"], tide["ts"], len(tide["rows"])))
 
 
 def linkage_cell(snapshot, kind, code):
-    source = snapshot[kind]
+    source = snapshot.get(kind)
+    if not isinstance(source, dict):
+        return "未接入", f"{kind}：尚未接入对齐快照"
     clean_code = str(code).zfill(6)
     row = source["rows"].get(clean_code)
+    if kind == "tide":
+        if source["status"] == "historical":
+            return "历史日期未关联", "ATS 潮汐捕手：所选历史日期未关联实时潮汐内存快照。"
+        if source["status"] != "fresh":
+            return ("未接入" if source["status"] == "unavailable" else "未知/过期"), "ATS 潮汐捕手：尚未运行或快照已过期。"
+        if row is None:
+            return "未入潮汐Top", "ATS 潮汐捕手：该股未进入当前潮汐活跃/Top观察池。"
+        rk = int(row.get("rank") or 0)
+        fs = float(row.get("follow_strength") or 0.0)
+        sec = str(row.get("sector") or "")[:6]
+        val = f"Top{rk}·{sec}({fs:.0f})" if rk > 0 else f"强{fs:.0f}·{sec}"
+        return val, source["details"].get(clean_code, val)
     if source["status"] == "historical":
         value = "历史日期未关联"
     elif source["status"] == "empty":

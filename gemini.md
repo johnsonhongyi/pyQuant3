@@ -1,5 +1,24 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-04 12:36 【潮汐捕手+天梯+龙头突击+梯度热榜 全链路联动对齐、板块去弱留强、多日跟踪统计与持续语音轮转播报】(`stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/fusion/catcher_broadcaster.py`, `stock_standalone/ats/fusion/tide_discovery.py`, `stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/ats/ui/hot_pool_presenter.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/ats/ui/hot_sector_leaderboard.py`, `stock_standalone/ats/ui/daily_limit_up_dialog.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
+- [x] **【统一四维对齐、信号梯度与多日持续跟踪账本底座】**（`ats/fusion/catcher_alignment.py`）：
+  - 新建 `CatcherAlignmentEngine`（线程安全单例），只读消费潮汐 3D、梯度热榜、龙头突击（120s 新鲜度门禁）、涨停天梯（90s 新鲜度门禁）内存快照，严守当日时效门禁与 `pytest`/回放隔离。
+  - 落地 5 级信号梯度 `G0~G4`（`G4 主升领涨 / G3 共振确认 / G2 板块跟强 / G1 首现观察 / G0 走弱淘汰`）与基于首次挖掘基准价的观测盈利状态（`🔥主升盈利 / 📈稳健浮盈 / ⚠️回撤观察 / 🛑破位止损 / ➖盈亏平衡`）。
+  - 新建 `CatcherMultiDayLedger`（`logs/signal_tracking/catcher_multiday_ledger.json` 防抖异步原子写），冻结首次挖掘价，支持跨交易日持续追踪累计浮盈%、MFE/MAE、跟踪天数、连强天数，即使历史股当日未再异动也能通过实时价持续更新；提供全局 `compute_stats()`（胜率、均盈、主升浪占比、梯度分布、多维共振数、领跑股）。
+  - 新建 `SectorRotationTracker`（连续帧防抖确认），自动检测 `SECTOR_ROTATION`（新主线接力登顶+原主线降温分歧）与 `SECTOR_IGNITE`（新主线首次扩散起势）。
+- [x] **【五大通道持续语音弹窗与板块轮转播报引擎】**（`ats/fusion/catcher_broadcaster.py`, `ats/alert_notifier.py`, `ats/ui/main_window.py`）：
+  - 落地 `CatcherBroadcaster` 五大纯中文播报通道：① `FIRST_CATCH` 第一时间挖掘；② `GRADIENT_UPGRADE` 多维共振/梯度跃升；③ `MULTIDAY_CONTINUE` 多日优势股每日持续播报；④ `HOT_RANK_ROTATION` 每日强度热榜与留强池环形轮播；⑤ `SECTOR_ROTATION / SECTOR_IGNITE` 板块轮转语音报警。
+  - 扩展 `AlertNotifier.activate_and_locate_target_window()` 识别 `"潮汐板块轮转"` / `"多日捕手"`，点击弹窗直达潮汐 3D 定位目标新主线板块与领涨龙头；在 `ATSMainWindow._poll_fusion_launch_alerts()` 中接入每 9s 后台轻量对齐与持续播报轮询（不依赖潮汐窗口开启）。
+- [x] **【板块跟随去弱留强与四大看板双向联动落地】**：
+  - `ats/fusion/tide_discovery.py`：`stock_catch_timeline()` 融入向量化板块跟随强度加减分（主线扩散/延续板块加权、孤立退潮脉冲惩罚），严格因果仅读当前 `slot` 且兼容无板块矩阵精简帧。
+  - `ats/ui/market_tide_dialog.py` & `ats/ui/market_tide_stock_catch.py`：`MarketTideDialog._received()` 实盘当日帧实时驱动四维对齐与持续播报；`StockCatchDialog` 扩展至 19 列（追加 `信号梯度 / 板块跟随 / 多维验证 / 跟踪天数 / 累计浮盈% / 最高/回撤% / 盈利状态`），新增 `📅 多日跟踪`、`去弱留强 G2+`、`🔊 持续播报` 按钮与实时统计信息条。
+  - `ats/ui/hot_pool_presenter.py` & `ats/ui/fusion_ladder_dialog.py`：热榜联动新增 `tide` 快照及 `潮汐捕手联动 / 信号梯度 / 跟踪天数 / 累计浮盈% / 盈利状态` 5 列，并在状态栏追加多日捕手胜率/均盈/梯度统计。
+  - `ats/ui/hot_sector_leaderboard.py` & `ats/ui/daily_limit_up_dialog.py`：在表格悬停详情与语音播报理由中实时附加四维对齐梯度、多维共振与多日跟踪浮盈信息。
+- [x] **【全链路验收（最后一次编辑后）】**：
+  - 12 个新增/修改 `.py` 文件 UTF-8（无 BOM）与 `py_compile` 全部通过（`BOM_BAD: []`）。
+  - 新增专项测试 `tests/test_catcher_alignment_multiday_and_rotation.py`：**6 passed, 0 failed**。
+  - 核心回归通过：`test_market_tide_live_pipeline.py`、`test_unified_ledger_and_exit_guard.py`、`test_perf_bottleneck_fixes.py`、`test_tide_voice_alert_controls.py`、`test_hot_pool_notification_switch_and_focus_fix.py`、`test_fusion_tab_names_and_header_tips.py` 及 `test_market_tide_ui_and_perf.py -k "test_ats_tide_startup_dock_button_wakeup_and_reopen or test_open_low"`（**2 passed**）。
+
 ## 模型协同调度规范（Manager-Worker）
 - **触发条件**：主会话为 **Gemini 4 Argon** 等高阶模型时启用；主会话为 **Gemini 4 Hydrogen / Gemini Flash** 时直接自理，不触发派发。
 - **角色定位**：

@@ -284,7 +284,13 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
     is_fusion_launch = (src_s == "融合梯度主升")
     is_ladder = (src_s == "每日天梯") or ("每日天梯" in rsn_s)
     is_hot_sector = (src_s in ("龙头突击", "赛道热榜")) or ("龙头突击" in rsn_s)
-    is_tide_catch = (src_s == "潮汐捕手") or ("潮汐影子确认" in rsn_s)
+    is_tide_catch = (
+        (src_s in ("潮汐捕手", "潮汐板块轮转", "多日捕手"))
+        or ("潮汐影子确认" in rsn_s)
+        or ("板块轮转" in rsn_s)
+        or ("新主线起势" in rsn_s)
+        or ("多日主升" in rsn_s)
+    )
 
     if is_hot_pool and _cls_name(target_p) != "FusionLadderDialog":
         target_p = _find_or_open_dialog(app, "FusionLadderDialog", "open_fusion_ladder")

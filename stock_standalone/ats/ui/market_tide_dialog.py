@@ -591,6 +591,13 @@ def _catch_item(d, slot, sid, lead, *, pin=None):
     if curve is None:
         curve = d.get('vwap_bias')
     vr_mat = d.get('vol_ratio')
+    align = None
+    if code:
+        try:
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            align = CatcherAlignmentEngine.get_instance().get_stock_alignment(code)
+        except Exception:
+            align = None
     return dict(
         sid=sid, sector=d['sectors'][sid], kind='PIN' if pin else 'STRUCT',
         badge=badge, color=color, tau=tau, note=note, day_pct=dp, vwap_bias=vb, vol_ratio=vr,
@@ -598,6 +605,12 @@ def _catch_item(d, slot, sid, lead, *, pin=None):
         shadow_label=_tide_signal_label(shadow) if shadow else '',
         voice_played=bool(code and tide_voice_played_at(d, slot, code) is not None),
         struct_score=score, pinned=bool(pin), pin_slot=tau,
+        gradient_label=(align.get('gradient_label', '') if align else ''),
+        resonance_badge=(align.get('resonance_badge', '') if align else ''),
+        days_tracked=int(align.get('days_tracked', 1)) if align else 1,
+        cum_return_pct=float(align.get('cum_return_pct', 0.0)) if align else 0.0,
+        profit_state=(align.get('profit_state', '') if align else ''),
+        sector_follow_strength=float(align.get('sector_follow_strength', 0.0)) if align else 0.0,
         curve=curve[ticks, sid] if curve is not None else np.full(len(ticks), np.nan),
         vr_curve=vr_mat[ticks, sid] if vr_mat is not None else None, ticks=ticks,
     )
@@ -870,7 +883,15 @@ class TideCatchStrip(QWidget):
                 detail = item['note'] if item.get('pinned') else f"板块结构/时序 {item['note']}"
                 state = item.get('op_state', '')
                 status = state if state in ('系统保护', '融合否决', '结构转弱') else (item.get('shadow_label') or '近5分钟无影子信号')
-                tooltip = f"{item['sector']} · {scope}\n{detail}\n{item['lead_name']} ({code}) · {status}"
+                align_parts = []
+                if item.get('gradient_label'):
+                    align_parts.append(item['gradient_label'])
+                if item.get('resonance_badge') and item['resonance_badge'] != '—':
+                    align_parts.append(f"共振:{item['resonance_badge']}")
+                if item.get('days_tracked', 1) >= 2 or item.get('cum_return_pct', 0.0) != 0.0:
+                    align_parts.append(f"跟踪{item.get('days_tracked', 1)}日 {item.get('cum_return_pct', 0.0):+.1f}%({item.get('profit_state', '')})")
+                align_line = f"\n{' | '.join(align_parts)}" if align_parts else ''
+                tooltip = f"{item['sector']} · {scope}\n{detail}\n{item['lead_name']} ({code}) · {status}{align_line}"
                 if code in self._frame['codes']:
                     tooltip += '\n' + _stock_tip(self._frame, self._slot, self._frame['codes'].index(code))
             self.setToolTip(tooltip)
@@ -5123,10 +5144,20 @@ class MarketTideDialog(QDialog):
 
     def locate_stock_in_table(self, code: str, auto_popup: bool = False, reason: str = ""):
         """AlertNotifier 点击跳转协议：在潮汐 3D 中定位板块与个股，并联动 TDX。"""
+        d = self.frame
+        reason_str = str(reason or '')
+        if d and d.get('sectors') and ('新主线:' in reason_str or '板块轮转' in reason_str):
+            import re as _re
+            m = _re.search(r'新主线:([^|\s]+)', reason_str)
+            if m:
+                target_sec = m.group(1).strip()
+                sec_list = d['sectors']
+                sec_idx = next((i for i, s in enumerate(sec_list) if str(s).strip() == target_sec), -1)
+                if sec_idx >= 0:
+                    self._select_sector_by_id(sec_idx)
         code_str = str(code or '').strip().zfill(6)
         if not code_str:
             return
-        d = self.frame
         if not d or not d.get('codes'):
             self._emit_link_stock(code_str, code_str)
             return
@@ -6691,6 +6722,31 @@ class MarketTideDialog(QDialog):
             if prior is None or self.follow.isChecked():
                 self.slider.setValue(self.slider.maximum())
             self.slider.blockSignals(False)
+            try:
+                is_live_today = (
+                    str(frame.get('day') or '') == time.strftime('%Y-%m-%d')
+                    and (not self._multiday_linked)
+                    and (not requested or self.follow.isChecked())
+                )
+                from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                align_eng = CatcherAlignmentEngine.get_instance()
+                align_res = align_eng.update_tide_frame(
+                    frame,
+                    int(frame.get('latest', 0)),
+                    is_replay=not is_live_today,
+                )
+                if is_live_today:
+                    from ats.fusion.catcher_broadcaster import CatcherBroadcaster
+                    bc = CatcherBroadcaster.get_instance()
+                    bc.process_updates(
+                        align_res.get('rotation_events', ()),
+                        align_res.get('stock_transitions', ()),
+                        align_eng,
+                        parent=self,
+                    )
+                    bc.tick_hot_rank_broadcast(align_eng, parent=self)
+            except Exception:
+                log.debug('潮汐对齐与持续播报刷新异常', exc_info=True)
             applied = self._apply_multiday_position()
             if self.isVisible() and not docked:
                 if getattr(self.plot, '_interacting', False):
@@ -6767,11 +6823,23 @@ class MarketTideDialog(QDialog):
         opening_note = ' · 等待当日采样' if self._multiday_linked and not mv and self.slider.value() < REPLAY_OPENING_MINUTES else ''
         tdx_label = (f" · TDX {str(d.get('tdx_captured_at'))[:10]}" if d.get('tdx_captured_at') else
                      ' · 通达信名册等待可用于该日的快照' if d.get('tdx_enabled') else '')
+        rot_note = ''
+        try:
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            eng = CatcherAlignmentEngine.get_instance()
+            rot_txt = eng.get_latest_rotation_text()
+            st_info = eng.get_stats(d.get('day', ''))
+            if st_info.get('total', 0) > 0:
+                rot_note += f" · 跟踪{st_info['total']}股(留强{st_info['active_strong']} · 胜率{st_info['win_rate']:.0f}% · 均盈{st_info['avg_return_pct']:+.1f}%)"
+            if rot_txt:
+                rot_note += f" · {rot_txt}"
+        except Exception:
+            pass
         self.status.setText(
             f"{d['day']} · {mode} · 分钟缓存{' + ATS 报价' if live_quote >= 0 or d['live'] else ''}{cache_note} · "
             f"最近报价 {time.strftime('%H:%M:%S', time.localtime(quote))}{live_note} · "
             f"有效 {mv} 股{opening_note} · 当日采样 {d.get('sample_minutes', '—')}/{len(MINUTES)}分 "
-            f"{d.get('sample_stocks', '—')}/{d.get('sample_total', '—')}股 · 参考名册 {d['roster']}{tdx_label}"
+            f"{d.get('sample_stocks', '—')}/{d.get('sample_total', '—')}股 · 参考名册 {d['roster']}{tdx_label}{rot_note}"
         )
         self.status.setToolTip(f"{d.get('sector_source', '竞价快照概念名册')} · "
                                f"{d.get('industry_source', '行业来源未确认')} · "

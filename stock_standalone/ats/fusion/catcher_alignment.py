@@ -1,0 +1,1513 @@
+# -*- coding: utf-8 -*-
+"""ats/fusion/catcher_alignment.py — 潮汐捕手 + 天梯 + 龙头突击 + 梯度热榜 统一对齐、去弱留强与多日持续跟踪底座。
+
+职责边界：
+1. 只读消费四维内存/本地缓存，严格执行交易日与新鲜度门禁，不创建外部引擎、不发起网络请求、不触发下单。
+2. 统一计算板块跟随强度（去弱留强）、信号梯度（G0~G4）与基于首次捕手挖掘基准价的观测浮盈状态。
+3. 维护跨交易日持续跟踪账本（CatcherMultiDayLedger）与板块轮转检测器（SectorRotationTracker）。
+4. pytest / 回放模式下自动隔离持久化写入与实盘状态污染。
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import logging
+import math
+import os
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+import numpy as np
+
+from ats.fusion.adapter import today_str
+
+log = logging.getLogger(__name__)
+
+GRADIENT_LABELS: Dict[int, str] = {
+    4: "G4 主升领涨",
+    3: "G3 共振确认",
+    2: "G2 板块跟强",
+    1: "G1 首现观察",
+    0: "G0 走弱淘汰",
+}
+
+_SOURCE_SHORT: Dict[str, str] = {
+    "tide": "潮汐",
+    "hot_pool": "热榜",
+    "dragon": "突击",
+    "ladder": "天梯",
+    "v3_shadow": "影子",
+}
+_SOURCE_ORDER = ("tide", "hot_pool", "dragon", "ladder", "v3_shadow")
+
+
+def _is_running_pytest() -> bool:
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+
+
+def _finite(val: Any, default: float = 0.0) -> float:
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _norm_code(code: Any) -> str:
+    s = str(code or "").strip()
+    if "." in s:
+        s = s.split(".", 1)[0]
+    digits = "".join(ch for ch in s if ch.isdigit())
+    return digits.zfill(6) if digits else s.zfill(6)
+
+
+def _default_ledger_path() -> str:
+    try:
+        from sys_utils import get_app_root
+        root = get_app_root()
+    except Exception:
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.path.join(root, "logs", "signal_tracking", "catcher_multiday_ledger.json")
+
+
+def _same_day_fresh(ts: float, now: float, max_age: float, day: str) -> bool:
+    if not (math.isfinite(ts) and ts > 0 and math.isfinite(now)):
+        return False
+    age = now - ts
+    if not (0.0 <= age <= max_age):
+        return False
+    return time.strftime("%Y-%m-%d", time.localtime(ts)) == day
+
+
+def format_resonance_badge(sources: Iterable[str]) -> Tuple[int, str]:
+    ordered = [s for s in _SOURCE_ORDER if s in set(sources)]
+    if not ordered:
+        return 0, "—"
+    return len(ordered), "+".join(_SOURCE_SHORT[s] for s in ordered)
+
+
+def classify_profit_state(cum_return_pct: float, drawdown_from_peak_pct: float, broken: bool = False) -> str:
+    cum = _finite(cum_return_pct, 0.0)
+    dd = max(0.0, _finite(drawdown_from_peak_pct, 0.0))
+    if broken or cum <= -5.0:
+        return "🛑破位止损"
+    if cum >= 8.0 and dd < 5.5:
+        return "🔥主升盈利"
+    if cum >= 2.0 and dd < 6.0:
+        return "📈稳健浮盈"
+    if cum <= -2.0 or dd >= 5.5:
+        return "⚠️回撤观察"
+    return "➖盈亏平衡"
+
+
+def classify_signal_gradient(
+    *,
+    sector_follow_strength: float = 0.0,
+    resonance_count: int = 1,
+    strong_days: int = 1,
+    cum_return_pct: float = 0.0,
+    day_pct: float = 0.0,
+    vwap_bias: float = 0.0,
+    stock_tier: int = 0,
+    hot_pool_seat: str = "",
+    open_low: bool = False,
+    is_dual_accel: bool = False,
+    dragon_hit: bool = False,
+    ladder_hit: bool = False,
+    ladder_boards: int = 0,
+    v3_shadow_confirmed: bool = False,
+    broken: bool = False,
+    vetoed: bool = False,
+    evicted: bool = False,
+) -> Tuple[int, str, bool, str]:
+    """统一信号梯度判定 (G0~G4)。返回 (grade, label, strong_keep, reason)。"""
+    fs = _finite(sector_follow_strength, 0.0)
+    cum = _finite(cum_return_pct, 0.0)
+    dp = _finite(day_pct, 0.0)
+    vb = _finite(vwap_bias, 0.0)
+
+    if (
+        broken
+        or vetoed
+        or evicted
+        or (fs < 35.0 and resonance_count < 2 and vb < 0.0 and ladder_boards < 1)
+        or (cum <= -5.0 and dp < -2.0)
+    ):
+        reason = "破位/否决" if (broken or vetoed or evicted) else "板块走弱或深度回撤"
+        return 0, GRADIENT_LABELS[0], False, reason
+
+    if (fs >= 60.0 or ladder_boards >= 2) and (
+        strong_days >= 2
+        or resonance_count >= 3
+        or (resonance_count >= 2 and (cum >= 5.0 or open_low or is_dual_accel))
+    ):
+        return 4, GRADIENT_LABELS[4], True, f"板块强度{fs:.0f}·{resonance_count}维共振·跟踪强"
+
+    if (
+        (resonance_count >= 2 and fs >= 48.0)
+        or (v3_shadow_confirmed and fs >= 45.0)
+        or (fs >= 65.0 and (open_low or hot_pool_seat == "CORE_LEADER"))
+    ):
+        return 3, GRADIENT_LABELS[3], True, f"板块强度{fs:.0f}·多维确认"
+
+    if fs >= 50.0 and (
+        stock_tier in (1, 2, 3)
+        or hot_pool_seat in ("CORE_LEADER", "TREND_WATCH")
+        or dragon_hit
+        or ladder_hit
+    ):
+        return 2, GRADIENT_LABELS[2], True, f"板块跟随{fs:.0f}·结构有效"
+
+    return 1, GRADIENT_LABELS[1], False, f"首次/单源观察(板块{fs:.0f})"
+
+
+@dataclass
+class TrackedCatchItem:
+    code: str
+    name: str
+    first_catch_date: str
+    first_catch_ts: float
+    first_catch_price: float
+    first_catch_source: str
+    first_catch_sector: str = ""
+    last_seen_date: str = ""
+    last_seen_ts: float = 0.0
+    last_seen_price: float = 0.0
+    last_seen_pct: float = 0.0
+    current_sector: str = ""
+    sector_follow_strength: float = 0.0
+    days_tracked: int = 1
+    strong_days: int = 0
+    consecutive_strong_days: int = 0
+    peak_price: float = 0.0
+    trough_price: float = 0.0
+    cum_return_pct: float = 0.0
+    mfe_pct: float = 0.0
+    mae_pct: float = 0.0
+    drawdown_from_peak_pct: float = 0.0
+    profit_state: str = "➖盈亏平衡"
+    gradient: int = 1
+    gradient_label: str = GRADIENT_LABELS[1]
+    strong_keep: bool = False
+    evict_reason: str = ""
+    confirmed_sources: List[str] = field(default_factory=list)
+    resonance_count: int = 0
+    resonance_badge: str = "—"
+    daily_history: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    last_broadcast_ts: float = 0.0
+    last_broadcast_kind: str = ""
+    broadcast_count: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "TrackedCatchItem":
+        fields = cls.__dataclass_fields__
+        filtered = {k: v for k, v in data.items() if k in fields}
+        return cls(**filtered)
+
+
+class CatcherMultiDayLedger:
+    """跨交易日捕手持续跟踪账本与统计。"""
+
+    MAX_ITEMS = 400
+    MAX_DAYS_PER_ITEM = 15
+
+    def __init__(
+        self,
+        ledger_path: Optional[str] = None,
+        *,
+        persist_enabled: Optional[bool] = None,
+        save_interval_s: float = 5.0,
+    ):
+        self._lock = threading.RLock()
+        if ledger_path is None:
+            self.ledger_path = _default_ledger_path()
+            self.persist_enabled = (not _is_running_pytest()) if persist_enabled is None else bool(persist_enabled)
+        else:
+            self.ledger_path = str(ledger_path)
+            self.persist_enabled = True if persist_enabled is None else bool(persist_enabled)
+        self._save_interval_s = max(0.5, float(save_interval_s))
+        self._items: Dict[str, TrackedCatchItem] = {}
+        self._dirty = False
+        self._last_save_ts = 0.0
+        self._save_timer: Optional[threading.Timer] = None
+        if self.persist_enabled:
+            self.load()
+
+    def load(self) -> int:
+        if not self.ledger_path or not os.path.isfile(self.ledger_path):
+            return 0
+        try:
+            with open(self.ledger_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            rows = raw.get("items") if isinstance(raw, dict) else None
+            if not isinstance(rows, dict):
+                return 0
+            with self._lock:
+                self._items.clear()
+                for code, entry in rows.items():
+                    if isinstance(entry, dict) and entry.get("first_catch_price", 0) > 0:
+                        c = _norm_code(code)
+                        self._items[c] = TrackedCatchItem.from_dict(dict(entry, code=c))
+                return len(self._items)
+        except Exception as exc:
+            log.warning("[CatcherLedger] 加载多日账本失败: %s", exc)
+            return 0
+
+    def _prune_locked(self) -> None:
+        if len(self._items) <= self.MAX_ITEMS:
+            return
+        ordered = sorted(
+            self._items.values(),
+            key=lambda it: (it.strong_keep, it.gradient, it.last_seen_date, it.cum_return_pct),
+            reverse=True,
+        )
+        self._items = {it.code: it for it in ordered[: self.MAX_ITEMS]}
+
+    def _write_atomic(self) -> bool:
+        if not self.persist_enabled or not self.ledger_path:
+            return False
+        with self._lock:
+            self._prune_locked()
+            payload = {
+                "version": 1,
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "items": {k: v.to_dict() for k, v in self._items.items()},
+            }
+            self._dirty = False
+            self._last_save_ts = time.time()
+        try:
+            parent = os.path.dirname(self.ledger_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self.ledger_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, self.ledger_path)
+            return True
+        except Exception as exc:
+            log.warning("[CatcherLedger] 原子落盘失败: %s", exc)
+            return False
+
+    def save_async(self) -> None:
+        if not self.persist_enabled:
+            return
+        with self._lock:
+            self._dirty = True
+            now = time.time()
+            if now - self._last_save_ts >= self._save_interval_s:
+                t = threading.Thread(target=self._write_atomic, name="CatcherLedgerSave", daemon=True)
+                t.start()
+                return
+            if self._save_timer is None or not self._save_timer.is_alive():
+                delay = max(0.2, self._save_interval_s - (now - self._last_save_ts))
+                self._save_timer = threading.Timer(delay, self._write_atomic)
+                self._save_timer.daemon = True
+                self._save_timer.start()
+
+    def flush(self) -> bool:
+        with self._lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+        return self._write_atomic()
+
+    @staticmethod
+    def _recompute_metrics(item: TrackedCatchItem, price: float, broken: bool = False) -> None:
+        base = item.first_catch_price
+        if base <= 0 or price <= 0:
+            return
+        item.peak_price = max(item.peak_price or price, price)
+        item.trough_price = min(item.trough_price or price, price) if item.trough_price > 0 else price
+        item.cum_return_pct = round((price / base - 1.0) * 100.0, 2)
+        item.mfe_pct = round((item.peak_price / base - 1.0) * 100.0, 2)
+        item.mae_pct = round((item.trough_price / base - 1.0) * 100.0, 2)
+        item.drawdown_from_peak_pct = round(
+            max(0.0, (item.peak_price - price) / item.peak_price * 100.0) if item.peak_price > 0 else 0.0,
+            2,
+        )
+        item.profit_state = classify_profit_state(item.cum_return_pct, item.drawdown_from_peak_pct, broken=broken)
+
+    @staticmethod
+    def _recompute_day_counts(item: TrackedCatchItem) -> None:
+        days = sorted(item.daily_history.keys())
+        if len(days) > CatcherMultiDayLedger.MAX_DAYS_PER_ITEM:
+            for old_d in days[:-CatcherMultiDayLedger.MAX_DAYS_PER_ITEM]:
+                item.daily_history.pop(old_d, None)
+            days = days[-CatcherMultiDayLedger.MAX_DAYS_PER_ITEM:]
+        item.days_tracked = max(1, len(days))
+        item.strong_days = sum(1 for d in days if item.daily_history[d].get("strong"))
+        consec = 0
+        for d in reversed(days):
+            if item.daily_history[d].get("strong"):
+                consec += 1
+            else:
+                break
+        item.consecutive_strong_days = consec
+
+    def upsert_observation(
+        self,
+        *,
+        code: str,
+        name: str,
+        day: str,
+        ts: float,
+        price: float,
+        day_pct: float,
+        sector: str,
+        sector_follow_strength: float,
+        sources: Iterable[str],
+        gradient: int,
+        gradient_label: str,
+        strong_keep: bool,
+        evict_reason: str = "",
+        broken: bool = False,
+    ) -> Tuple[Optional[TrackedCatchItem], Dict[str, Any]]:
+        c = _norm_code(code)
+        px = _finite(price, 0.0)
+        if not c or px <= 0 or not day:
+            return None, {}
+        dp = _finite(day_pct, 0.0)
+        fs = round(_finite(sector_follow_strength, 0.0), 1)
+        src_list = [s for s in sources if s]
+        with self._lock:
+            existing = self._items.get(c)
+            transition: Dict[str, Any] = {
+                "code": c,
+                "is_new_item": existing is None,
+                "is_first_catch_today": False,
+                "is_new_multiday_carry_today": False,
+                "gradient_upgraded": False,
+                "prev_gradient": existing.gradient if existing else 0,
+                "new_sources_added": [],
+                "evicted_from_strong": False,
+            }
+            if existing is None:
+                res_cnt, res_badge = format_resonance_badge(src_list)
+                item = TrackedCatchItem(
+                    code=c,
+                    name=str(name or c),
+                    first_catch_date=day,
+                    first_catch_ts=float(ts),
+                    first_catch_price=px,
+                    first_catch_source=src_list[0] if src_list else "tide",
+                    first_catch_sector=str(sector or ""),
+                    last_seen_date=day,
+                    last_seen_ts=float(ts),
+                    last_seen_price=px,
+                    last_seen_pct=round(dp, 2),
+                    current_sector=str(sector or ""),
+                    sector_follow_strength=fs,
+                    peak_price=px,
+                    trough_price=px,
+                    gradient=int(gradient),
+                    gradient_label=gradient_label,
+                    strong_keep=bool(strong_keep),
+                    evict_reason=str(evict_reason or ""),
+                    confirmed_sources=sorted(set(src_list)),
+                    resonance_count=res_cnt,
+                    resonance_badge=res_badge,
+                )
+                item.daily_history[day] = {
+                    "close": px,
+                    "pct": round(dp, 2),
+                    "gradient": int(gradient),
+                    "strong": bool(strong_keep or dp >= 2.0),
+                    "sector": str(sector or ""),
+                    "fs": fs,
+                }
+                self._recompute_metrics(item, px, broken=broken)
+                self._recompute_day_counts(item)
+                self._items[c] = item
+                transition["is_first_catch_today"] = bool(strong_keep)
+                if self.persist_enabled:
+                    self.save_async()
+                return item, transition
+
+            prev_grad = int(existing.gradient)
+            prev_strong = bool(existing.strong_keep)
+            is_new_day = day not in existing.daily_history
+            if is_new_day and existing.first_catch_date < day and strong_keep:
+                transition["is_new_multiday_carry_today"] = True
+
+            if name and name != c:
+                existing.name = str(name)
+            if day >= existing.last_seen_date:
+                existing.last_seen_date = day
+                existing.last_seen_ts = float(ts)
+                existing.last_seen_price = px
+                existing.last_seen_pct = round(dp, 2)
+                if sector:
+                    existing.current_sector = str(sector)
+                existing.sector_follow_strength = fs
+
+            # 当日来源增量合并；跨日首见重置当日确认源，但保留历史多日履历
+            if is_new_day:
+                existing.confirmed_sources = sorted(set(src_list))
+            else:
+                added = sorted(set(src_list) - set(existing.confirmed_sources))
+                if added:
+                    transition["new_sources_added"] = added
+                existing.confirmed_sources = sorted(set(existing.confirmed_sources) | set(src_list))
+            existing.resonance_count, existing.resonance_badge = format_resonance_badge(existing.confirmed_sources)
+
+            # 同日内不因瞬时波动将已确认梯度轻率降级，除非明确破位淘汰
+            if not is_new_day and not broken and gradient > 0:
+                final_grad = max(prev_grad, int(gradient)) if strong_keep or prev_strong else int(gradient)
+            else:
+                final_grad = int(gradient)
+            existing.gradient = final_grad
+            existing.gradient_label = GRADIENT_LABELS.get(final_grad, gradient_label)
+            existing.strong_keep = bool(strong_keep) if (broken or final_grad == 0) else bool(strong_keep or final_grad >= 2)
+            existing.evict_reason = str(evict_reason or "") if not existing.strong_keep else ""
+
+            prev_day_rec = existing.daily_history.get(day, {})
+            existing.daily_history[day] = {
+                "close": px,
+                "pct": round(dp, 2),
+                "gradient": final_grad,
+                "strong": bool(prev_day_rec.get("strong") or existing.strong_keep or dp >= 2.0),
+                "sector": str(sector or existing.current_sector or ""),
+                "fs": fs,
+            }
+            self._recompute_metrics(existing, px, broken=broken)
+            self._recompute_day_counts(existing)
+
+            if final_grad > prev_grad and final_grad >= 2:
+                transition["gradient_upgraded"] = True
+            if prev_strong and not existing.strong_keep:
+                transition["evicted_from_strong"] = True
+            if is_new_day and existing.first_catch_date == day and existing.strong_keep:
+                transition["is_first_catch_today"] = True
+
+            if self.persist_enabled:
+                self.save_async()
+            return existing, transition
+
+    def update_prices_only(
+        self,
+        day: str,
+        ts: float,
+        quotes_by_code: Dict[str, Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """用当日实时价格更新历史多日跟踪股（即使今日未再次上榜也能持续计算累计浮盈与走势）。"""
+        if not day or not quotes_by_code:
+            return []
+        transitions: List[Dict[str, Any]] = []
+        with self._lock:
+            for code, item in self._items.items():
+                q = quotes_by_code.get(code)
+                if not q:
+                    continue
+                px = _finite(q.get("price"), 0.0)
+                if px <= 0:
+                    continue
+                dp = _finite(q.get("pct"), 0.0)
+                vb = _finite(q.get("vwap_bias"), 0.0)
+                fs = _finite(q.get("sector_follow_strength"), item.sector_follow_strength)
+                broken = bool(q.get("broken"))
+                is_new_day = day not in item.daily_history
+                item.last_seen_date = day
+                item.last_seen_ts = float(ts)
+                item.last_seen_price = px
+                item.last_seen_pct = round(dp, 2)
+                if q.get("sector"):
+                    item.current_sector = str(q["sector"])
+                item.sector_follow_strength = round(fs, 1)
+                self._recompute_metrics(item, px, broken=broken)
+                still_strong = (not broken) and (
+                    (dp >= 1.5 and vb >= -0.25)
+                    or (item.cum_return_pct >= 5.0 and item.drawdown_from_peak_pct < 5.0 and dp >= -1.0)
+                )
+                prev_day = item.daily_history.get(day, {})
+                item.daily_history[day] = {
+                    "close": px,
+                    "pct": round(dp, 2),
+                    "gradient": item.gradient,
+                    "strong": bool(prev_day.get("strong") or still_strong),
+                    "sector": item.current_sector,
+                    "fs": item.sector_follow_strength,
+                }
+                self._recompute_day_counts(item)
+                if broken or item.cum_return_pct <= -5.0:
+                    item.gradient = 0
+                    item.gradient_label = GRADIENT_LABELS[0]
+                    item.strong_keep = False
+                    item.evict_reason = "多日跟踪破位走弱"
+                elif still_strong and item.days_tracked >= 2 and fs >= 55.0:
+                    item.gradient = max(item.gradient, 4 if item.strong_days >= 2 else 3)
+                    item.gradient_label = GRADIENT_LABELS[item.gradient]
+                    item.strong_keep = True
+                    item.evict_reason = ""
+                    if is_new_day:
+                        transitions.append({
+                            "code": code,
+                            "is_new_item": False,
+                            "is_first_catch_today": False,
+                            "is_new_multiday_carry_today": True,
+                            "gradient_upgraded": False,
+                            "prev_gradient": item.gradient,
+                            "new_sources_added": [],
+                            "evicted_from_strong": False,
+                        })
+            if transitions and self.persist_enabled:
+                self.save_async()
+        return transitions
+
+    def get(self, code: str) -> Optional[TrackedCatchItem]:
+        c = _norm_code(code)
+        with self._lock:
+            return self._items.get(c)
+
+    def all_items(self) -> List[TrackedCatchItem]:
+        with self._lock:
+            return list(self._items.values())
+
+    def mark_broadcast(self, code: str, kind: str, ts: float) -> None:
+        c = _norm_code(code)
+        with self._lock:
+            item = self._items.get(c)
+            if item is not None:
+                item.last_broadcast_ts = float(ts)
+                item.last_broadcast_kind = str(kind)
+                item.broadcast_count += 1
+
+    def compute_stats(self, day: str = "") -> Dict[str, Any]:
+        with self._lock:
+            items = list(self._items.values())
+        if not items:
+            return {
+                "total": 0,
+                "active_strong": 0,
+                "multiday_count": 0,
+                "evicted_count": 0,
+                "win_count": 0,
+                "win_rate": 0.0,
+                "strong_wave_count": 0,
+                "strong_wave_rate": 0.0,
+                "avg_return_pct": 0.0,
+                "median_return_pct": 0.0,
+                "avg_mfe_pct": 0.0,
+                "avg_mae_pct": 0.0,
+                "gradient_counts": {4: 0, 3: 0, 2: 0, 1: 0, 0: 0},
+                "multi_resonance_count": 0,
+                "top_leader": None,
+                "summary_text": "📊 跟踪 0 只 | 尚无捕获样本",
+            }
+        rets = [it.cum_return_pct for it in items]
+        mfes = [it.mfe_pct for it in items]
+        maes = [it.mae_pct for it in items]
+        total = len(items)
+        active_strong = sum(1 for it in items if it.strong_keep and it.gradient >= 2)
+        multiday = sum(1 for it in items if it.days_tracked >= 2)
+        evicted = sum(1 for it in items if it.gradient == 0 or not it.strong_keep)
+        wins = sum(1 for r in rets if r > 0)
+        strong_waves = sum(1 for it in items if it.cum_return_pct >= 8.0 or it.mfe_pct >= 10.0)
+        gcounts = {g: 0 for g in range(5)}
+        for it in items:
+            gcounts[int(it.gradient)] = gcounts.get(int(it.gradient), 0) + 1
+        multi_res = sum(1 for it in items if it.resonance_count >= 2)
+        top = max(items, key=lambda it: (it.cum_return_pct, it.gradient, it.mfe_pct))
+        win_rate = round(wins / total * 100.0, 1)
+        strong_rate = round(strong_waves / total * 100.0, 1)
+        avg_ret = round(float(np.mean(rets)), 2)
+        med_ret = round(float(np.median(rets)), 2)
+        avg_mfe = round(float(np.mean(mfes)), 2)
+        avg_mae = round(float(np.mean(maes)), 2)
+        top_info = {
+            "code": top.code,
+            "name": top.name,
+            "cum_return_pct": top.cum_return_pct,
+            "days_tracked": top.days_tracked,
+            "gradient": top.gradient,
+        }
+        summary = (
+            f"📊 跟踪 {total} 只(留强 {active_strong} · 多日 {multiday}) | "
+            f"胜率 {win_rate:.1f}% | 均盈 {avg_ret:+.2f}% | 主升(≥8%) {strong_waves}只 | "
+            f"G4:{gcounts[4]} G3:{gcounts[3]} G2:{gcounts[2]} G1:{gcounts[1]} G0:{gcounts[0]} | "
+            f"共振 {multi_res}只 | 领跑 {top.name}({top.cum_return_pct:+.1f}%)"
+        )
+        return {
+            "total": total,
+            "active_strong": active_strong,
+            "multiday_count": multiday,
+            "evicted_count": evicted,
+            "win_count": wins,
+            "win_rate": win_rate,
+            "strong_wave_count": strong_waves,
+            "strong_wave_rate": strong_rate,
+            "avg_return_pct": avg_ret,
+            "median_return_pct": med_ret,
+            "avg_mfe_pct": avg_mfe,
+            "avg_mae_pct": avg_mae,
+            "gradient_counts": gcounts,
+            "multi_resonance_count": multi_res,
+            "top_leader": top_info,
+            "summary_text": summary,
+        }
+
+
+class SectorRotationTracker:
+    """板块轮转与新主线起势检测器（连续帧防抖确认，过滤单帧抖动）。"""
+
+    def __init__(self, confirm_ticks: int = 2, cooldown_sec: float = 600.0):
+        self.confirm_ticks = max(1, int(confirm_ticks))
+        self.cooldown_sec = float(cooldown_sec)
+        self._day = ""
+        self._prev_top_sectors: List[str] = []
+        self._seen_ignited: set[str] = set()
+        self._candidate_streaks: Dict[str, int] = {}
+        self._last_event_ts: Dict[Tuple[str, str], float] = {}
+        self.rotation_history: List[Dict[str, Any]] = []
+
+    def reset_day(self, day: str) -> None:
+        self._day = day
+        self._prev_top_sectors.clear()
+        self._seen_ignited.clear()
+        self._candidate_streaks.clear()
+        self._last_event_ts.clear()
+        self.rotation_history.clear()
+
+    def step(
+        self,
+        day: str,
+        ts: float,
+        ranked_sectors: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        if not day or not ranked_sectors:
+            return []
+        if day != self._day:
+            self.reset_day(day)
+
+        top3 = ranked_sectors[:3]
+        top3_names = [str(s["sector"]) for s in top3]
+        top5_names = {str(s["sector"]) for s in ranked_sectors[:5]}
+        by_name = {str(s["sector"]): s for s in ranked_sectors}
+
+        # 更新连续上榜防抖计数
+        for sec in list(self._candidate_streaks.keys()):
+            if sec not in top3_names:
+                self._candidate_streaks.pop(sec, None)
+        for sec in top3_names:
+            self._candidate_streaks[sec] = self._candidate_streaks.get(sec, 0) + 1
+
+        events: List[Dict[str, Any]] = []
+
+        # 首轮基准建立（若直接已有极端强势主线，待 confirm_ticks 后再触发轮转/起势）
+        if not self._prev_top_sectors:
+            self._prev_top_sectors = top3_names
+            return []
+
+        # 1. 检测板块轮转（新板块稳居 Top 2，且原前二中有板块跌出 Top 5 或降温/走弱）
+        for rank_idx, item in enumerate(ranked_sectors[:2]):
+            sec = str(item["sector"])
+            fs = _finite(item.get("follow_strength"), 0.0)
+            peers = int(item.get("peers") or 0)
+            tier = int(item.get("tier") or 0)
+            if (
+                self._candidate_streaks.get(sec, 0) >= self.confirm_ticks
+                and sec not in self._prev_top_sectors[:2]
+                and fs >= 58.0
+                and peers >= 4
+                and tier in (1, 2, 3)
+            ):
+                weakened_old = None
+                for old_sec in self._prev_top_sectors[:2]:
+                    if old_sec == sec:
+                        continue
+                    old_info = by_name.get(old_sec)
+                    if (
+                        old_sec not in top5_names
+                        or old_info is None
+                        or int(old_info.get("tier") or 0) in (4, 5)
+                        or _finite(old_info.get("follow_strength"), 0.0) < 45.0
+                    ):
+                        weakened_old = old_sec
+                        break
+                if weakened_old:
+                    cd_key = ("ROTATION", f"{sec}<-{weakened_old}")
+                    if ts - self._last_event_ts.get(cd_key, 0.0) >= self.cooldown_sec:
+                        self._last_event_ts[cd_key] = ts
+                        self._seen_ignited.add(sec)
+                        lead_name = str(item.get("lead_name") or item.get("lead_code") or "")
+                        lead_code = _norm_code(item.get("lead_code") or "")
+                        lead_pct = _finite(item.get("lead_pct"), 0.0)
+                        msg = (
+                            f"板块轮转提示，{sec}强势接力登顶，板块强度{fs:.0f}，"
+                            + (f"领涨龙头{lead_name}涨幅{lead_pct:+.1f}%，" if lead_name else "")
+                            + f"原主线{weakened_old}降温分歧"
+                        )
+                        evt = {
+                            "kind": "SECTOR_ROTATION",
+                            "day": day,
+                            "ts": float(ts),
+                            "new_sector": sec,
+                            "old_sector": weakened_old,
+                            "rank": rank_idx + 1,
+                            "follow_strength": fs,
+                            "peers": peers,
+                            "lead_code": lead_code,
+                            "lead_name": lead_name,
+                            "lead_pct": lead_pct,
+                            "lead_px": _finite(item.get("lead_px"), 0.0),
+                            "message": msg,
+                        }
+                        events.append(evt)
+                        self.rotation_history.append(evt)
+                        del self.rotation_history[:-20]
+
+        # 2. 检测新主线首次起势
+        for item in top3:
+            sec = str(item["sector"])
+            fs = _finite(item.get("follow_strength"), 0.0)
+            peers = int(item.get("peers") or 0)
+            dp = _finite(item.get("day_pct"), 0.0)
+            if (
+                sec not in self._seen_ignited
+                and self._candidate_streaks.get(sec, 0) >= self.confirm_ticks
+                and fs >= 60.0
+                and peers >= 4
+                and dp >= 1.0
+            ):
+                cd_key = ("IGNITE", sec)
+                if ts - self._last_event_ts.get(cd_key, 0.0) >= self.cooldown_sec:
+                    self._last_event_ts[cd_key] = ts
+                    self._seen_ignited.add(sec)
+                    lead_name = str(item.get("lead_name") or item.get("lead_code") or "")
+                    lead_code = _norm_code(item.get("lead_code") or "")
+                    lead_pct = _finite(item.get("lead_pct"), 0.0)
+                    msg = (
+                        f"新主线起势提示，{sec}扩散确认，{peers}只个股共振，板块强度{fs:.0f}"
+                        + (f"，领涨龙头{lead_name}涨幅{lead_pct:+.1f}%" if lead_name else "")
+                    )
+                    evt = {
+                        "kind": "SECTOR_IGNITE",
+                        "day": day,
+                        "ts": float(ts),
+                        "new_sector": sec,
+                        "old_sector": "",
+                        "rank": top3_names.index(sec) + 1,
+                        "follow_strength": fs,
+                        "peers": peers,
+                        "lead_code": lead_code,
+                        "lead_name": lead_name,
+                        "lead_pct": lead_pct,
+                        "lead_px": _finite(item.get("lead_px"), 0.0),
+                        "message": msg,
+                    }
+                    events.append(evt)
+                    self.rotation_history.append(evt)
+                    del self.rotation_history[:-20]
+
+        # 更新上一帧确认态 Top3（仅纳入已确认的板块，避免抖动冲掉基准）
+        confirmed = [s for s in top3_names if self._candidate_streaks.get(s, 0) >= self.confirm_ticks]
+        if confirmed:
+            self._prev_top_sectors = confirmed + [s for s in self._prev_top_sectors if s not in confirmed]
+            self._prev_top_sectors = self._prev_top_sectors[:3]
+        return events
+
+
+def compute_sector_follow_strength(
+    score: float,
+    tier: int,
+    peers: int,
+    vwap_bias: float,
+    in_follow: bool,
+) -> float:
+    """计算板块跟随强度 (0..100)。"""
+    base = _finite(score, 0.0) * 0.45
+    tier_bonus = {2: 20.0, 3: 15.0, 1: 10.0, 0: 0.0, 4: -18.0, 5: -35.0}.get(int(tier), 0.0)
+    peer_bonus = min(15.0, max(0.0, float(peers)) * 1.8)
+    vb_bonus = float(np.clip((_finite(vwap_bias, 0.0) + 0.3) * 8.0, -10.0, 15.0))
+    follow_bonus = 5.0 if in_follow else 0.0
+    return round(float(np.clip(base + tier_bonus + peer_bonus + vb_bonus + follow_bonus, 0.0, 100.0)), 1)
+
+
+class CatcherAlignmentEngine:
+    """跨 潮汐捕手 / 梯度热榜 / 龙头突击 / 涨停天梯 四维对齐核心引擎（线程安全单例）。"""
+
+    _instance: Optional["CatcherAlignmentEngine"] = None
+    _instance_lock = threading.Lock()
+
+    @classmethod
+    def get_instance(cls) -> "CatcherAlignmentEngine":
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    def __init__(self, ledger: Optional[CatcherMultiDayLedger] = None):
+        self._lock = threading.RLock()
+        self.ledger = ledger if ledger is not None else CatcherMultiDayLedger()
+        self.rotation_tracker = SectorRotationTracker()
+
+        self.tide_day: str = ""
+        self.tide_ts: float = 0.0
+        self.tide_slot: int = -1
+        self.tide_stocks: Dict[str, Dict[str, Any]] = {}
+        self.tide_sectors: Dict[str, Dict[str, Any]] = {}
+        self.tide_top_sectors: List[Dict[str, Any]] = []
+
+        self.hot_pool_ts: float = 0.0
+        self.hot_pool_day: str = ""
+        self.hot_pool_stocks: Dict[str, Dict[str, Any]] = {}
+        self._hot_pool_file_sig: Optional[Tuple[str, float, int]] = None
+
+        self.dragon_ts: float = 0.0
+        self.dragon_stocks: Dict[str, Dict[str, Any]] = {}
+
+        self.ladder_ts: float = 0.0
+        self.ladder_stocks: Dict[str, Dict[str, Any]] = {}
+
+        self._alignments: Dict[str, Dict[str, Any]] = {}
+        self._last_stats: Dict[str, Any] = self.ledger.compute_stats()
+
+    def _read_external_engines(self, now: float, day: str, *, allow_disk_hot_pool: bool = True) -> None:
+        # 1. 龙头突击 (HotSectorEngine) — 只读内存快照，120s 新鲜度门禁
+        try:
+            mod = sys.modules.get("ats.hot_sector_engine")
+            eng_cls = getattr(mod, "HotSectorEngine", None) if mod else None
+            eng = getattr(eng_cls, "_instance", None) if eng_cls else None
+            if eng is not None and hasattr(eng, "get_latest_results_snapshot"):
+                rows, stamp, _expected = eng.get_latest_results_snapshot()
+                if _same_day_fresh(_finite(stamp), now, 120.0, day):
+                    d_map: Dict[str, Dict[str, Any]] = {}
+                    for rank, r in enumerate(rows, 1):
+                        code = _norm_code(r.get("code"))
+                        qts = _finite(r.get("quote_ts"))
+                        if not code or (qts > 0 and not _same_day_fresh(qts, now, 120.0, day)):
+                            continue
+                        d_map[code] = {
+                            "code": code,
+                            "name": str(r.get("name") or code),
+                            "rank": rank,
+                            "sector": str(r.get("sector") or ""),
+                            "buy_type": str(r.get("buy_type") or ""),
+                            "buy_tag": str(r.get("buy_tag") or ""),
+                            "alpha_score": _finite(r.get("alpha_score"), 0.0),
+                            "is_dual_accel": bool(r.get("is_dual_accel")),
+                            "price": _finite(r.get("price"), 0.0),
+                            "pct": _finite(r.get("pct"), 0.0),
+                            "ts": qts or float(stamp),
+                        }
+                    self.dragon_stocks = d_map
+                    self.dragon_ts = float(stamp)
+        except Exception:
+            log.debug("[CatcherAlign] 读取 HotSectorEngine 失败", exc_info=True)
+
+        # 2. 涨停天梯 (LimitUpEngine) — 只读内存扫描记录，90s 新鲜度门禁
+        try:
+            mod = sys.modules.get("ats.limit_up_engine")
+            eng_cls = getattr(mod, "LimitUpEngine", None) if mod else None
+            eng = getattr(eng_cls, "_instance", None) if eng_cls else None
+            if eng is not None:
+                with eng._cache_lock:
+                    stamp = _finite(getattr(eng, "_last_scan_time", 0.0))
+                    input_ts = _finite(getattr(eng, "_last_scan_input_ts", 0.0))
+                    rows = list(getattr(eng, "_current_live_records", ()))
+                if _same_day_fresh(stamp, now, 90.0, day) and _same_day_fresh(input_ts, now, 90.0, day):
+                    l_map: Dict[str, Dict[str, Any]] = {}
+                    for r in rows:
+                        code = _norm_code(r.get("code"))
+                        qts = _finite(r.get("quote_ts"))
+                        if not code or (qts > 0 and not _same_day_fresh(qts, now, 90.0, day)):
+                            continue
+                        boards = int(_finite(r.get("consecutive_boards")) or _finite(r.get("max_consecutive")) or 0)
+                        l_map[code] = {
+                            "code": code,
+                            "name": str(r.get("name") or code),
+                            "boards": boards,
+                            "is_limit_up": bool(r.get("is_limit_up")),
+                            "tier_tag": str(r.get("tier_tag") or ""),
+                            "momentum_score": _finite(r.get("momentum_score", r.get("strong_score")), 0.0),
+                            "is_dual_accel": "双加速" in str(r.get("accel_tag") or r.get("buy_type") or ""),
+                            "price": _finite(r.get("price"), 0.0),
+                            "pct": _finite(r.get("pct"), 0.0),
+                            "ts": qts or stamp,
+                        }
+                    self.ladder_stocks = l_map
+                    self.ladder_ts = stamp
+        except Exception:
+            log.debug("[CatcherAlign] 读取 LimitUpEngine 失败", exc_info=True)
+
+        # 3. 梯度热榜 (HotPoolState) — 优先同进程 FusionShadow，其次按 mtime 缓存读盘
+        try:
+            hp_state = None
+            shadow_mod = sys.modules.get("ats.fusion.shadow")
+            shadow_cls = getattr(shadow_mod, "FusionShadow", None) if shadow_mod else None
+            shadow = shadow_cls.get_active_instance() if shadow_cls and hasattr(shadow_cls, "get_active_instance") else None
+            if shadow is not None:
+                cand_hp = getattr(shadow, "hot_pool", None)
+                if cand_hp is not None and getattr(cand_hp, "current_trade_date", "") == day:
+                    hp_state = cand_hp
+            if hp_state is None and allow_disk_hot_pool and not _is_running_pytest():
+                from sys_utils import get_app_root
+                from ats.fusion.hot_pool import hot_pool_state_path, load_hot_pool_ui_state
+                log_dir = os.path.join(get_app_root(), "logs", "fusion_shadow")
+                path = hot_pool_state_path(day, log_dir)
+                if os.path.isfile(path):
+                    st_stat = os.stat(path)
+                    sig = (path, st_stat.st_mtime, st_stat.st_size)
+                    if sig != self._hot_pool_file_sig:
+                        hp_state = load_hot_pool_ui_state(day, log_dir)
+                        self._hot_pool_file_sig = sig
+            if hp_state is not None:
+                stamp = _finite(getattr(hp_state, "last_valid_ts", 0.0))
+                if _same_day_fresh(stamp, now, 180.0, day):
+                    hp_map: Dict[str, Dict[str, Any]] = {}
+                    for code, st in getattr(hp_state, "seats", {}).items():
+                        c = _norm_code(code)
+                        qts = _finite((st.evidence or {}).get("last_quote_ts") or st.last_valid_ts)
+                        if not _same_day_fresh(qts, now, 180.0, day):
+                            continue
+                        strength = (st.evidence or {}).get("structure_strength") or {}
+                        hp_map[c] = {
+                            "code": c,
+                            "seat": str(st.seat),
+                            "watch_score": _finite(st.watch_score, 0.0),
+                            "price": _finite(st.price, 0.0),
+                            "pct": _finite(st.pct, 0.0),
+                            "sector": str(st.primary_sector or ""),
+                            "open_low": bool(strength.get("open_low_vwap_confirmed")),
+                            "evicted": st.seat == "EVICTED",
+                            "ts": qts,
+                        }
+                    self.hot_pool_stocks = hp_map
+                    self.hot_pool_ts = stamp
+                    self.hot_pool_day = day
+        except Exception:
+            log.debug("[CatcherAlign] 读取 HotPoolState 失败", exc_info=True)
+
+    def _build_and_record_alignment(
+        self,
+        *,
+        code: str,
+        name: str,
+        day: str,
+        ts: float,
+        price: float,
+        day_pct: float,
+        vwap_bias: float,
+        sector: str,
+        sector_follow_strength: float,
+        stock_tier: int,
+        open_low: bool,
+        broken: bool,
+        vetoed: bool,
+        v3_shadow_confirmed: bool,
+        tide_rank: int,
+        record_to_ledger: bool,
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        hp = self.hot_pool_stocks.get(code)
+        dg = self.dragon_stocks.get(code)
+        ld = self.ladder_stocks.get(code)
+
+        sources: List[str] = []
+        if tide_rank > 0 or code in self.tide_stocks:
+            sources.append("tide")
+        if hp and hp.get("seat") in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
+            sources.append("hot_pool")
+        if dg:
+            sources.append("dragon")
+        if ld and (ld.get("is_limit_up") or ld.get("boards", 0) >= 1 or ld.get("momentum_score", 0.0) >= 75.0):
+            sources.append("ladder")
+        if v3_shadow_confirmed:
+            sources.append("v3_shadow")
+
+        res_cnt, res_badge = format_resonance_badge(sources)
+        existing = self.ledger.get(code)
+        base_px = existing.first_catch_price if existing and existing.first_catch_price > 0 else price
+        est_cum = ((price / base_px - 1.0) * 100.0) if (base_px > 0 and price > 0) else 0.0
+        est_strong_days = (existing.strong_days + (1 if day not in existing.daily_history and day_pct > 0 else 0)) if existing else 1
+
+        evicted_flag = bool(hp and hp.get("evicted") and not dg and not ld and tide_rank == 0)
+        is_dual_accel = bool((dg and dg.get("is_dual_accel")) or (ld and ld.get("is_dual_accel")))
+        hp_seat = str(hp.get("seat") or "") if hp else ""
+        open_low_eff = bool(open_low or (hp and hp.get("open_low")))
+
+        grad, grad_label, strong_keep, grad_reason = classify_signal_gradient(
+            sector_follow_strength=sector_follow_strength,
+            resonance_count=res_cnt,
+            strong_days=est_strong_days,
+            cum_return_pct=est_cum,
+            day_pct=day_pct,
+            vwap_bias=vwap_bias,
+            stock_tier=stock_tier,
+            hot_pool_seat=hp_seat,
+            open_low=open_low_eff,
+            is_dual_accel=is_dual_accel,
+            dragon_hit=bool(dg),
+            ladder_hit=bool(ld),
+            ladder_boards=int(ld.get("boards", 0)) if ld else 0,
+            v3_shadow_confirmed=v3_shadow_confirmed,
+            broken=broken,
+            vetoed=vetoed,
+            evicted=evicted_flag,
+        )
+
+        transition = None
+        tracked_item = existing
+        should_upsert = record_to_ledger and (
+            existing is not None
+            or grad >= 2
+            or res_cnt >= 2
+            or (0 < tide_rank <= 10)
+        )
+        if should_upsert:
+            tracked_item, transition = self.ledger.upsert_observation(
+                code=code,
+                name=name,
+                day=day,
+                ts=ts,
+                price=price,
+                day_pct=day_pct,
+                sector=sector,
+                sector_follow_strength=sector_follow_strength,
+                sources=sources,
+                gradient=grad,
+                gradient_label=grad_label,
+                strong_keep=strong_keep,
+                evict_reason="" if strong_keep else grad_reason,
+                broken=broken or vetoed,
+            )
+
+        if tracked_item is not None:
+            align = {
+                "code": code,
+                "name": tracked_item.name,
+                "gradient": tracked_item.gradient,
+                "gradient_label": tracked_item.gradient_label,
+                "strong_keep": tracked_item.strong_keep,
+                "evict_reason": tracked_item.evict_reason,
+                "sector": tracked_item.current_sector or sector,
+                "sector_follow_strength": tracked_item.sector_follow_strength,
+                "resonance_count": tracked_item.resonance_count,
+                "resonance_badge": tracked_item.resonance_badge,
+                "confirmed_sources": list(tracked_item.confirmed_sources),
+                "days_tracked": tracked_item.days_tracked,
+                "strong_days": tracked_item.strong_days,
+                "first_catch_date": tracked_item.first_catch_date,
+                "first_catch_price": tracked_item.first_catch_price,
+                "last_seen_price": tracked_item.last_seen_price,
+                "last_seen_pct": tracked_item.last_seen_pct,
+                "cum_return_pct": tracked_item.cum_return_pct,
+                "mfe_pct": tracked_item.mfe_pct,
+                "mae_pct": tracked_item.mae_pct,
+                "drawdown_from_peak_pct": tracked_item.drawdown_from_peak_pct,
+                "profit_state": tracked_item.profit_state,
+                "tide_rank": tide_rank,
+                "dragon_rank": dg["rank"] if dg else 0,
+                "ladder_boards": ld["boards"] if ld else 0,
+                "hot_pool_seat": hp_seat,
+                "reason": grad_reason,
+            }
+        else:
+            align = {
+                "code": code,
+                "name": name,
+                "gradient": grad,
+                "gradient_label": grad_label,
+                "strong_keep": strong_keep,
+                "evict_reason": "" if strong_keep else grad_reason,
+                "sector": sector,
+                "sector_follow_strength": round(sector_follow_strength, 1),
+                "resonance_count": res_cnt,
+                "resonance_badge": res_badge,
+                "confirmed_sources": sources,
+                "days_tracked": 1,
+                "strong_days": 1 if strong_keep else 0,
+                "first_catch_date": day,
+                "first_catch_price": price,
+                "last_seen_price": price,
+                "last_seen_pct": round(day_pct, 2),
+                "cum_return_pct": 0.0,
+                "mfe_pct": 0.0,
+                "mae_pct": 0.0,
+                "drawdown_from_peak_pct": 0.0,
+                "profit_state": classify_profit_state(0.0, 0.0, broken=broken),
+                "tide_rank": tide_rank,
+                "dragon_rank": dg["rank"] if dg else 0,
+                "ladder_boards": ld["boards"] if ld else 0,
+                "hot_pool_seat": hp_seat,
+                "reason": grad_reason,
+            }
+        return align, transition
+
+    def update_tide_frame(
+        self,
+        frame: Dict[str, Any],
+        slot: int,
+        *,
+        is_replay: bool = False,
+        now: Optional[float] = None,
+        allow_disk_hot_pool: bool = True,
+    ) -> Dict[str, Any]:
+        """解析潮汐主帧：计算板块跟随强度、轮转、个股多维对齐与多日持续跟踪。"""
+        if not frame or slot < 0:
+            return {"rotation_events": [], "stock_transitions": [], "stats": self.get_stats()}
+        day = str(frame.get("day") or "")
+        codes = frame.get("codes") or ()
+        names = frame.get("names") or ()
+        sectors = frame.get("sectors") or ()
+        groups = frame.get("groups") or ()
+        if not day or not codes or not sectors:
+            return {"rotation_events": [], "stock_transitions": [], "stats": self.get_stats()}
+
+        now_ts = float(now if now is not None else time.time())
+        slot = min(int(slot), len(frame.get("prices", ())) - 1) if frame.get("prices") is not None else int(slot)
+        if slot < 0:
+            return {"rotation_events": [], "stock_transitions": [], "stats": self.get_stats()}
+
+        prices_m = frame.get("prices")
+        pct_m = frame.get("day_pct_stock")
+        vb_m = frame.get("vwap_bias_stock")
+        stk_score_m = frame.get("stock_score")
+        stk_tier_m = frame.get("stock_tier")
+        stk_phase_m = frame.get("stock_phase")
+        ol_m = frame.get("open_low_stock")
+        sec_score_m = frame.get("sector_score")
+        sec_tier_m = frame.get("sector_tier")
+        sec_peers_m = frame.get("sector_peers")
+        sec_follow_m = frame.get("sector_follow")
+        sec_pct_m = frame.get("day_pct")
+        sec_vb_m = frame.get("vwap_bias")
+        sec_lead_m = frame.get("sector_lead")
+
+        # 计算所有板块当前跟随强度，映射至每只股票所属最强有效板块
+        n_sec = len(sectors)
+        n_stk = len(codes)
+        sec_fs = np.zeros(n_sec, dtype=np.float32)
+        ranked_sectors: List[Dict[str, Any]] = []
+        for sid in range(n_sec):
+            s_score = float(sec_score_m[slot, sid]) if sec_score_m is not None else 0.0
+            if not math.isfinite(s_score):
+                continue
+            s_tier = int(sec_tier_m[slot, sid]) if sec_tier_m is not None else 0
+            s_peers = int(sec_peers_m[slot, sid]) if sec_peers_m is not None else 0
+            s_vb = float(sec_vb_m[slot, sid]) if sec_vb_m is not None else 0.0
+            s_dp = float(sec_pct_m[slot, sid]) if sec_pct_m is not None else 0.0
+            s_follow = bool(sec_follow_m[slot, sid]) if sec_follow_m is not None else False
+            fs = compute_sector_follow_strength(s_score, s_tier, s_peers, s_vb, s_follow)
+            sec_fs[sid] = fs
+            lead_idx = int(sec_lead_m[slot, sid]) if sec_lead_m is not None else -1
+            lead_code = _norm_code(codes[lead_idx]) if 0 <= lead_idx < n_stk else ""
+            lead_name = str(names[lead_idx]) if 0 <= lead_idx < len(names) else lead_code
+            lead_pct = _finite(pct_m[slot, lead_idx], 0.0) if (pct_m is not None and 0 <= lead_idx < n_stk) else 0.0
+            lead_px = _finite(prices_m[slot, lead_idx], 0.0) if (prices_m is not None and 0 <= lead_idx < n_stk) else 0.0
+            ranked_sectors.append({
+                "sid": sid,
+                "sector": str(sectors[sid]),
+                "score": round(s_score, 1),
+                "tier": s_tier,
+                "peers": s_peers,
+                "day_pct": round(s_dp, 2) if math.isfinite(s_dp) else 0.0,
+                "vwap_bias": round(s_vb, 2) if math.isfinite(s_vb) else 0.0,
+                "follow_strength": fs,
+                "lead_code": lead_code,
+                "lead_name": lead_name,
+                "lead_pct": round(lead_pct, 2),
+                "lead_px": lead_px,
+            })
+        ranked_sectors.sort(key=lambda x: (x["follow_strength"], x["score"]), reverse=True)
+
+        # 向量化映射每只个股所属最强有效板块
+        best_fs = np.full(n_stk, -1.0, dtype=np.float32)
+        best_sid = np.full(n_stk, -1, dtype=np.int32)
+        stock_ids = frame.get("stock_ids")
+        sector_ids = frame.get("sector_ids")
+        if stock_ids is not None and sector_ids is not None and len(stock_ids):
+            np.maximum.at(best_fs, stock_ids, sec_fs[sector_ids])
+            matched = sec_fs[sector_ids] == best_fs[stock_ids]
+            np.maximum.at(best_sid, stock_ids[matched], sector_ids[matched])
+        else:
+            for sid in range(n_sec):
+                if sec_fs[sid] <= 0:
+                    continue
+                grp = groups[sid]
+                if len(grp):
+                    better = sec_fs[sid] > best_fs[grp]
+                    best_fs[grp[better]] = sec_fs[sid]
+                    best_sid[grp[better]] = sid
+
+        # 提取当前槽位 Top 15 活跃捕手股 + 所有破位/高分股
+        from ats.fusion.tide_discovery import stock_catch_timeline
+        rankings, _, _ = stock_catch_timeline(frame, limit=15)
+        top_ids = list(rankings[slot]) if slot < len(rankings) else []
+        top_rank_by_idx = {int(idx): rk for rk, idx in enumerate(top_ids, 1)}
+
+        active_indices = set(int(i) for i in top_ids)
+        if stk_score_m is not None:
+            high_score_mask = np.isfinite(stk_score_m[slot]) & (stk_score_m[slot] >= 48.0)
+            active_indices.update(int(i) for i in np.flatnonzero(high_score_mask)[:40])
+
+        signals_map = frame.get("signals") or {}
+        live_today = (not is_replay) and (day == today_str(now_ts))
+
+        with self._lock:
+            if live_today:
+                self._read_external_engines(now_ts, day, allow_disk_hot_pool=allow_disk_hot_pool)
+
+            # 更新已有跟踪股在当日盘中的最新行情（如昨日捕获的光迅科技）
+            tracked_codes = {it.code for it in self.ledger.all_items()}
+            code_to_idx = {_norm_code(c): i for i, c in enumerate(codes)}
+            for tc in tracked_codes:
+                idx = code_to_idx.get(tc)
+                if idx is not None:
+                    active_indices.add(idx)
+
+            new_tide_stocks: Dict[str, Dict[str, Any]] = {}
+            transitions: List[Dict[str, Any]] = []
+
+            for idx in active_indices:
+                if not (0 <= idx < n_stk):
+                    continue
+                code = _norm_code(codes[idx])
+                name = str(names[idx]) if idx < len(names) else code
+                px = _finite(prices_m[slot, idx], 0.0) if prices_m is not None else 0.0
+                if px <= 0:
+                    continue
+                dp = _finite(pct_m[slot, idx], 0.0) if pct_m is not None else 0.0
+                vb = _finite(vb_m[slot, idx], 0.0) if vb_m is not None else 0.0
+                tier = int(stk_tier_m[slot, idx]) if stk_tier_m is not None else 0
+                phase = int(stk_phase_m[slot, idx]) if stk_phase_m is not None else 0
+                ol = bool(int(ol_m[slot, idx]) & 1) if ol_m is not None else False
+                sid = int(best_sid[idx])
+                sec_name = str(sectors[sid]) if 0 <= sid < n_sec else ""
+                fs = float(best_fs[idx]) if best_fs[idx] >= 0 else 0.0
+                rk = top_rank_by_idx.get(idx, 0)
+                broken = (phase == 4) or (tier == 5)
+                sig_entries = signals_map.get(code) or ()
+                vetoed = any(e[2] in ("P0_PROTECT", "VETO") for e in sig_entries[-3:])
+                v3_shadow = any(e[2] == "SHADOW" and e[4] == "V3_SHADOW_SHADOW_ENTRY" for e in sig_entries)
+
+                if rk > 0 or (tier in (1, 2, 3) and fs >= 45.0):
+                    new_tide_stocks[code] = {
+                        "code": code,
+                        "name": name,
+                        "rank": rk,
+                        "sector": sec_name,
+                        "follow_strength": round(fs, 1),
+                        "tier": tier,
+                        "phase": phase,
+                        "price": px,
+                        "pct": round(dp, 2),
+                        "ts": now_ts,
+                    }
+
+                align, trans = self._build_and_record_alignment(
+                    code=code,
+                    name=name,
+                    day=day,
+                    ts=now_ts,
+                    price=px,
+                    day_pct=dp,
+                    vwap_bias=vb,
+                    sector=sec_name,
+                    sector_follow_strength=fs,
+                    stock_tier=tier,
+                    open_low=ol,
+                    broken=broken,
+                    vetoed=vetoed,
+                    v3_shadow_confirmed=v3_shadow,
+                    tide_rank=rk,
+                    record_to_ledger=live_today,
+                )
+                self._alignments[code] = align
+                if trans and (
+                    trans.get("is_first_catch_today")
+                    or trans.get("is_new_multiday_carry_today")
+                    or trans.get("gradient_upgraded")
+                    or trans.get("new_sources_added")
+                    or trans.get("evicted_from_strong")
+                ):
+                    transitions.append(trans)
+
+            self.tide_day = day
+            self.tide_ts = now_ts
+            self.tide_slot = int(slot)
+            self.tide_stocks = new_tide_stocks
+            self.tide_sectors = {s["sector"]: s for s in ranked_sectors}
+            self.tide_top_sectors = ranked_sectors[:10]
+
+            rotation_events = self.rotation_tracker.step(day, now_ts, ranked_sectors) if live_today else []
+            self._last_stats = self.ledger.compute_stats(day)
+            return {
+                "rotation_events": rotation_events,
+                "stock_transitions": transitions,
+                "stats": dict(self._last_stats),
+            }
+
+    def sync_external_pillars(
+        self,
+        now: Optional[float] = None,
+        day: Optional[str] = None,
+        *,
+        allow_disk_hot_pool: bool = True,
+    ) -> Dict[str, Any]:
+        """不依赖潮汐 3D 窗口打开，同步热榜/龙头突击/天梯并推进多日账本。"""
+        now_ts = float(now if now is not None else time.time())
+        trade_day = str(day or today_str(now_ts))
+        with self._lock:
+            self._read_external_engines(now_ts, trade_day, allow_disk_hot_pool=allow_disk_hot_pool)
+            all_codes = (
+                set(self.hot_pool_stocks.keys())
+                | set(self.dragon_stocks.keys())
+                | set(self.ladder_stocks.keys())
+            )
+            transitions: List[Dict[str, Any]] = []
+            price_updates: Dict[str, Dict[str, Any]] = {}
+            for code in all_codes:
+                hp = self.hot_pool_stocks.get(code)
+                dg = self.dragon_stocks.get(code)
+                ld = self.ladder_stocks.get(code)
+                tide_info = self.tide_stocks.get(code)
+                existing = self.ledger.get(code)
+
+                name = (dg or {}).get("name") or (ld or {}).get("name") or (tide_info or {}).get("name") or (existing.name if existing else code)
+                px = _finite((dg or {}).get("price") or (ld or {}).get("price") or (hp or {}).get("price") or (tide_info or {}).get("price"), 0.0)
+                if px <= 0:
+                    continue
+                dp = _finite((dg or {}).get("pct") or (ld or {}).get("pct") or (hp or {}).get("pct") or (tide_info or {}).get("pct"), 0.0)
+                sec_name = (
+                    (tide_info or {}).get("sector")
+                    or (dg or {}).get("sector")
+                    or ((hp or {}).get("sector", "").split(":", 1)[-1])
+                    or (existing.current_sector if existing else "")
+                )
+                sec_info = self.tide_sectors.get(sec_name)
+                fs = _finite((sec_info or {}).get("follow_strength"), 0.0)
+                if fs <= 0.0:
+                    if dg and dg.get("alpha_score", 0.0) >= 82.0:
+                        fs = 62.0
+                    elif ld and ld.get("boards", 0) >= 2:
+                        fs = 65.0
+                    elif hp and hp.get("seat") == "CORE_LEADER":
+                        fs = 58.0
+                    elif existing:
+                        fs = existing.sector_follow_strength
+                price_updates[code] = {"price": px, "pct": dp, "sector": sec_name, "sector_follow_strength": fs}
+
+                align, trans = self._build_and_record_alignment(
+                    code=code,
+                    name=name,
+                    day=trade_day,
+                    ts=now_ts,
+                    price=px,
+                    day_pct=dp,
+                    vwap_bias=0.0,
+                    sector=sec_name,
+                    sector_follow_strength=fs,
+                    stock_tier=int((tide_info or {}).get("tier") or 0),
+                    open_low=bool(hp and hp.get("open_low")),
+                    broken=False,
+                    vetoed=False,
+                    v3_shadow_confirmed=False,
+                    tide_rank=int((tide_info or {}).get("rank") or 0),
+                    record_to_ledger=True,
+                )
+                self._alignments[code] = align
+                if trans and (
+                    trans.get("is_first_catch_today")
+                    or trans.get("is_new_multiday_carry_today")
+                    or trans.get("gradient_upgraded")
+                    or trans.get("new_sources_added")
+                    or trans.get("evicted_from_strong")
+                ):
+                    transitions.append(trans)
+
+            price_trans = self.ledger.update_prices_only(trade_day, now_ts, price_updates)
+            transitions.extend(price_trans)
+            self._last_stats = self.ledger.compute_stats(trade_day)
+            return {
+                "rotation_events": [],
+                "stock_transitions": transitions,
+                "stats": dict(self._last_stats),
+            }
+
+    def get_stock_alignment(self, code: str) -> Optional[Dict[str, Any]]:
+        c = _norm_code(code)
+        with self._lock:
+            if c in self._alignments:
+                return dict(self._alignments[c])
+            item = self.ledger.get(c)
+            if item is not None:
+                return {
+                    "code": item.code,
+                    "name": item.name,
+                    "gradient": item.gradient,
+                    "gradient_label": item.gradient_label,
+                    "strong_keep": item.strong_keep,
+                    "evict_reason": item.evict_reason,
+                    "sector": item.current_sector,
+                    "sector_follow_strength": item.sector_follow_strength,
+                    "resonance_count": item.resonance_count,
+                    "resonance_badge": item.resonance_badge,
+                    "confirmed_sources": list(item.confirmed_sources),
+                    "days_tracked": item.days_tracked,
+                    "strong_days": item.strong_days,
+                    "first_catch_date": item.first_catch_date,
+                    "first_catch_price": item.first_catch_price,
+                    "last_seen_price": item.last_seen_price,
+                    "last_seen_pct": item.last_seen_pct,
+                    "cum_return_pct": item.cum_return_pct,
+                    "mfe_pct": item.mfe_pct,
+                    "mae_pct": item.mae_pct,
+                    "drawdown_from_peak_pct": item.drawdown_from_peak_pct,
+                    "profit_state": item.profit_state,
+                    "tide_rank": 0,
+                    "dragon_rank": 0,
+                    "ladder_boards": 0,
+                    "hot_pool_seat": "",
+                    "reason": "",
+                }
+            return None
+
+    def get_tide_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "day": self.tide_day,
+                "ts": self.tide_ts,
+                "slot": self.tide_slot,
+                "stocks": {k: dict(v) for k, v in self.tide_stocks.items()},
+                "top_sectors": [dict(s) for s in self.tide_top_sectors],
+            }
+
+    def get_tracked_rows(self, *, only_strong: bool = False, multiday_only: bool = False) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        for item in self.ledger.all_items():
+            if only_strong and not (item.strong_keep and item.gradient >= 2):
+                continue
+            if multiday_only and item.days_tracked < 2:
+                continue
+            d = item.to_dict()
+            rows.append(d)
+        rows.sort(
+            key=lambda r: (
+                bool(r.get("strong_keep")),
+                int(r.get("gradient", 0)),
+                int(r.get("resonance_count", 0)),
+                float(r.get("cum_return_pct", 0.0)),
+                float(r.get("last_seen_ts", 0.0)),
+            ),
+            reverse=True,
+        )
+        return rows
+
+    def get_stats(self, day: str = "") -> Dict[str, Any]:
+        with self._lock:
+            return self.ledger.compute_stats(day)
+
+    def get_latest_rotation_text(self) -> str:
+        with self._lock:
+            hist = self.rotation_tracker.rotation_history
+            if not hist:
+                return ""
+            last = hist[-1]
+            clock = time.strftime("%H:%M", time.localtime(last["ts"]))
+            if last["kind"] == "SECTOR_ROTATION":
+                return f"🔄 {clock} 轮转:{last['new_sector']}(强{last['follow_strength']:.0f}) 接棒 {last['old_sector']}"
+            return f"🔥 {clock} 新主线:{last['new_sector']}(强{last['follow_strength']:.0f})"

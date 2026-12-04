@@ -2126,6 +2126,21 @@ class ATSMainWindow(QMainWindow):
             tide_poller = getattr(self, "_tide_alert_poller", None)
             if tide_poller is not None:
                 tide_poller.poll()
+            tick = getattr(self, "_catcher_poll_tick", 0) + 1
+            self._catcher_poll_tick = tick
+            if tick % 3 == 0:
+                from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                from ats.fusion.catcher_broadcaster import CatcherBroadcaster
+                engine = CatcherAlignmentEngine.get_instance()
+                res = engine.sync_external_pillars(allow_disk_hot_pool=True)
+                broadcaster = CatcherBroadcaster.get_instance()
+                broadcaster.process_updates(
+                    res.get("rotation_events", ()),
+                    res.get("stock_transitions", ()),
+                    engine,
+                    parent=self,
+                )
+                broadcaster.tick_hot_rank_broadcast(engine, parent=self)
         except Exception:
             logger.exception("[ATS] 融合梯度/潮汐提示轮询失败")
 
