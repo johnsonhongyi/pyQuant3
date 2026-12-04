@@ -4896,8 +4896,10 @@ def to_mp_run_async(cmd, urllist, *args, **kwargs):
     if data_count == 0:
         return []
 
-    pool_count = get_optimal_mp_workers(data_count)
-    chunk_size = max(10, min(80, data_count // max(1, pool_count * 4)))
+    pool_count = max(
+        1,
+        min(int(cpu_count() // 1.3), max(4, data_count // 50))
+    )
     log.info(f"Cpu_count: {pool_count}")
     # 少量任务直接单进程，最稳
     # if data_count <= 200:
@@ -4964,7 +4966,7 @@ def to_mp_run_async(cmd, urllist, *args, **kwargs):
 
             with Pool(processes=pool_count) as pool:
                 for r in tqdm(
-                    pool.imap_unordered(worker, urllist, chunksize=chunk_size),
+                    pool.imap_unordered(worker, urllist, chunksize=10),
                     total=data_count,
                     unit='it',
                     mininterval=ct.tqdm_mininterval,
@@ -5286,15 +5288,16 @@ def to_mp_run_async_me_ok(cmd, urllist, *args,**kwargs):
     urllist = list(set(urllist))
     data_count =len(urllist)
     global error_codes
-    cpu_used = get_optimal_mp_workers(data_count)
-    pool_count = cpu_used
-    chunk_size = max(10, min(80, data_count // max(1, pool_count * 4)))
+    cpu_used = int(cpu_count()/2)  + 1
+    pool_count = min(int(cpu_count() // 1.3), max(4, data_count // 50)) #9
     if data_count > 200:
         if int(round(data_count/100,0)) < 2:
             cpu_co = 1
         else:
             cpu_co = int(round(data_count/100,0))
         log.info(f'count:{data_count} pool_count:{pool_count} cpu_co:{cpu_used}')
+        if  cpu_co > 1 and 1300 < get_now_time_int() < 1500:
+            pool_count = int(cpu_count() / 2) + 1
         if len(kwargs) > 0 :
                 # pool = ThreadPool(12)
                 log.debug(f'cmd:{cmd} kwargs:{kwargs}')
@@ -5322,7 +5325,7 @@ def to_mp_run_async_me_ok(cmd, urllist, *args,**kwargs):
 
                     # tqdm.monitor_interval = 0
                     # results = process_map(partialfunc, urllist, unit='%',mininterval=ct.tqdm_mininterval,unit_scale=True,ncols=ct.ncols , total=data_count,max_workers=pool_count,chunksize=20,miniters=10)
-                    results = process_map(partialfunc, urllist, unit='%',mininterval=ct.tqdm_mininterval,unit_scale=True,chunksize=chunk_size,ncols=ct.ncols , total=data_count,max_workers=pool_count)
+                    results = process_map(partialfunc, urllist, unit='%',mininterval=ct.tqdm_mininterval,unit_scale=True,chunksize=10,ncols=ct.ncols , total=data_count,max_workers=pool_count)
                     result = []
                     # for data in results:
                     #     if isinstance(data, Exception):
