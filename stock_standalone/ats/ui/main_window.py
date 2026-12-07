@@ -2132,7 +2132,10 @@ class ATSMainWindow(QMainWindow):
                 from ats.fusion.catcher_alignment import CatcherAlignmentEngine
                 from ats.fusion.catcher_broadcaster import CatcherBroadcaster
                 engine = CatcherAlignmentEngine.get_instance()
-                res = engine.sync_external_pillars(allow_disk_hot_pool=True)
+                res = engine.sync_external_pillars(
+                    allow_disk_hot_pool=True,
+                    market_df=getattr(self, "current_df", None),
+                )
                 broadcaster = CatcherBroadcaster.get_instance()
                 broadcaster.process_updates(
                     res.get("rotation_events", ()),

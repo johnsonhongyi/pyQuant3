@@ -1618,8 +1618,42 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             voice_text = f"光脚加速买点，{name}，开盘即最低"
         elif "缺口加速" in reason:
             voice_text = f"缺口加速买点，{name}，跳空高开未补缺"
-        elif source == "潮汐捕手" or "潮汐影子确认" in reason:
+        elif (
+            "潮汐影子确认" in reason
+            or (source == "潮汐捕手" and ("观察带" in reason or "失效<" in reason or "回放测试" in reason))
+        ):
             voice_text = _format_tide_voice_text(name, reason)
+        elif source in ("潮汐板块轮转", "多日捕手", "潮汐捕手"):
+            # 捕手多日跟踪、强度热榜轮播与板块轮转：全中文自然语言播报，彻底清洗 G0~G4 / 下划线 / 英文字符
+            txt = str(reason or "")
+            for k_g, v_g in (
+                ("G4 主升领涨", "四级主升领涨"),
+                ("G3 共振确认", "三级共振确认"),
+                ("G2 板块跟强", "二级板块跟强"),
+                ("G1 首现观察", "一级观察"),
+                ("G0 走弱淘汰", "走弱淘汰"),
+                ("G4", "四级主升"),
+                ("G3", "三级共振"),
+                ("G2", "二级跟强"),
+                ("G1", "一级观察"),
+                ("G0", "走弱淘汰"),
+            ):
+                txt = txt.replace(k_g, v_g)
+            txt = txt.replace("仅供人工观察", "").replace("|", "，")
+            txt = re.sub(r'[（(]\s*\d{6}\s*[）)]', '', txt)
+            txt = re.sub(r'[【】]', ' ', txt)
+            txt = re.sub(r'[a-zA-Z]+', '', txt).replace("_", " ")
+            txt = re.sub(r'[^\w\s\u4e00-\u9fa5，。！、：:.%+-]', ' ', txt)
+            txt = re.sub(r'[:：]\s*(?=[，,\s]|$)', ' ', txt)
+            txt = ' '.join(txt.split()).strip(" ，：:")[:65]
+            _KNOWN_HEADS = (
+                "板块轮转", "新主线起势", "多日主升", "去弱淘汰预警",
+                "第一时间挖掘", "多维共振升级", "每日强度跟踪", "强度热榜持续播报",
+            )
+            if any(txt.startswith(h) for h in _KNOWN_HEADS):
+                voice_text = txt
+            else:
+                voice_text = f"{source}，{name}，{txt}" if txt else f"{source}，{name}"
         elif "梯度热榜" in reason or source == "梯度热榜":
             # 专有梯度热榜自然语音播报：彻底消除下划线与英文，实现 100% 自然纯中文播报
   

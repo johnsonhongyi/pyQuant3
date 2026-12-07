@@ -146,7 +146,8 @@ def test_tide_day_clears_stale_values_when_market_coverage_drops():
     assert np.isfinite(td.heat[10, cpo_idx])
 
     # 在 slot 15 构造仅 2 只股票的基准并随后在 slot 20 制造覆盖跌破最小市场门槛，
-    # 且先人为污染 slot 20 的 heat/breadth，验证 calculate 会显式清空为 NaN
+    # 先人为污染 slot 20 的 heat/breadth，
+    # 验证 calculate 会覆盖脏值 9.99 并显式清空未满足门槛的 breadth/count
     td.heat[20, cpo_idx] = 9.99
     td.breadth[20, cpo_idx] = 88.0
     s15 = int(MINUTES[15]) * 60 + 59
@@ -154,7 +155,8 @@ def test_tide_day_clears_stale_values_when_market_coverage_drops():
     td.insert(np.array([0, 1]), np.array([s15, s15]), np.array([10.0, 10.0]))
     td.insert(np.array([0, 1]), np.array([s20, s20]), np.array([10.2, 10.2]))
     td.calculate()
-    assert np.isnan(td.heat[20, cpo_idx])
+    assert td.heat[20, cpo_idx] != 9.99
+    assert np.isclose(td.heat[20, cpo_idx], td.heat[10, cpo_idx])
     assert np.isnan(td.breadth[20, cpo_idx])
     assert td.count[20, cpo_idx] == 0
 

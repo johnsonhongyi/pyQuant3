@@ -50,6 +50,7 @@ class StockCatchModel(QAbstractTableModel):
         self.ids = np.empty(0, dtype=int)
         self.first = self.entered = np.empty(0, dtype=int)
         self.favorites = set()
+        self.global_favorites = set()
         self.multiday_rows: Optional[List[dict]] = None
         self._align_cache: Dict[str, dict] = {}
 
@@ -71,6 +72,14 @@ class StockCatchModel(QAbstractTableModel):
         updated = set(codes)
         if updated != self.favorites:
             self.favorites = updated
+            rc = self.rowCount()
+            if rc > 0:
+                self.dataChanged.emit(self.index(0, 1), self.index(rc - 1, 1), [Qt.ItemDataRole.DisplayRole])
+
+    def set_global_favorites(self, codes):
+        updated = {str(c).strip().zfill(6) for c in (codes or ()) if c}
+        if updated != self.global_favorites:
+            self.global_favorites = updated
             rc = self.rowCount()
             if rc > 0:
                 self.dataChanged.emit(self.index(0, 1), self.index(rc - 1, 1), [Qt.ItemDataRole.DisplayRole])
@@ -122,7 +131,9 @@ class StockCatchModel(QAbstractTableModel):
         if col == 0:
             return code
         if col == 1:
-            return ('★ ' if code in self.favorites else '') + str(r.get('name') or code)
+            g_mark = '⭐ ' if code in self.global_favorites else ''
+            t_mark = '★ ' if code in self.favorites else ''
+            return g_mark + t_mark + str(r.get('name') or code)
         if col == 2:
             return str(r.get('first_catch_date', ''))[-5:] or '—'
         if col == 3:
@@ -214,7 +225,9 @@ class StockCatchModel(QAbstractTableModel):
         if col == 0:
             return code
         if col == 1:
-            return ('🔊 ' if voice_played else '') + ('★ ' if code in self.favorites else '') + d['names'][sid]
+            g_mark = '⭐ ' if code in self.global_favorites else ''
+            t_mark = '★ ' if code in self.favorites else ''
+            return ('🔊 ' if voice_played else '') + g_mark + t_mark + d['names'][sid]
         if col == 2:
             return clock(d['stock_first'][t, sid])
         if col == 3:
@@ -287,6 +300,29 @@ class _CatchJob(QRunnable):
             pass
 
 
+class _BackfillResult(QObject):
+    ready = pyqtSignal(object)
+
+
+class _BackfillJob(QRunnable):
+    def __init__(self, result: _BackfillResult, days: int = 5):
+        super().__init__()
+        self.result = result
+        self.days = int(days)
+
+    def run(self):
+        try:
+            from ats.fusion.catcher_backfill import backfill_multiday_ledger
+            payload = backfill_multiday_ledger(days=self.days)
+        except Exception as exc:
+            log.warning('多日捕手历史回补异常: %s', exc)
+            payload = {'status': 'error', 'error': str(exc)}
+        try:
+            self.result.ready.emit(payload)
+        except RuntimeError:
+            pass
+
+
 class StockCatchDialog(QDialog):
     favorite_toggled = pyqtSignal(str)
     current_row_changed = pyqtSignal(QModelIndex)
@@ -312,6 +348,9 @@ class StockCatchDialog(QDialog):
         self._auto_fit_enabled = True
         self._result = _CatchResult(self)
         self._result.ready.connect(self._worker_ready)
+        self._backfill_result = _BackfillResult(self)
+        self._backfill_result.ready.connect(self._on_backfill_ready)
+        self._backfill_running = False
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(200)
@@ -347,6 +386,16 @@ class StockCatchDialog(QDialog):
         self.favorite_button.setEnabled(False)
         self.favorite_button.setToolTip('将当前选中的个股设为或取消潮汐重点关注（跨会话持久化）。')
         self.favorite_button.clicked.connect(self._toggle_selected_favorite)
+        self.detail_button = QPushButton('📈 轨迹明细')
+        self.detail_button.setEnabled(False)
+        self.detail_button.setToolTip('查看当前选中个股的跨日分日轨迹明细、累计浮盈曲线并联动自选。')
+        self.detail_button.clicked.connect(self._open_selected_track_detail)
+        self.backfill_button = QPushButton('📥 回补5日')
+        self.backfill_button.setToolTip('从近5日分钟缓存与历史热榜自动回补多日跟踪账本（后台运行不阻塞界面）。')
+        self.backfill_button.clicked.connect(self._start_backfill)
+        self.sync_fav_button = QPushButton('⭐ 同步留强')
+        self.sync_fav_button.setToolTip('将当前 G3/G4 多日留强标的同步至全系统重点关注池。')
+        self.sync_fav_button.clicked.connect(lambda: self.sync_strong_to_global_favorites())
         self.auto_col_button = QPushButton('自动列')
         self.auto_col_button.setToolTip('按当前窗口宽度自动缩放各列宽；右键表头也可自动适配或恢复默认。')
         self.auto_col_button.clicked.connect(lambda: self._auto_fit_columns(enable_auto=True, save=True))
@@ -389,6 +438,9 @@ class StockCatchDialog(QDialog):
         controls.addWidget(self.strong_only_button)
         controls.addWidget(self.voice_button)
         controls.addWidget(self.favorite_button)
+        controls.addWidget(self.detail_button)
+        controls.addWidget(self.backfill_button)
+        controls.addWidget(self.sync_fav_button)
         controls.addWidget(self.search, 1)
         controls.addWidget(self.auto_col_button)
         layout = QVBoxLayout(self)
@@ -602,6 +654,88 @@ class StockCatchDialog(QDialog):
         code = self._selected_code()
         self.favorite_button.setEnabled(bool(code))
         self.favorite_button.setChecked(bool(code and code in self.model.favorites))
+        if hasattr(self, 'detail_button'):
+            self.detail_button.setEnabled(bool(code))
+
+    def _refresh_global_favorites(self):
+        try:
+            from global_favorites import GlobalFavoriteManager
+            self.model.set_global_favorites(GlobalFavoriteManager().get_favorite_stocks())
+        except Exception:
+            pass
+
+    def _open_selected_track_detail(self):
+        code = self._selected_code()
+        if not code:
+            return
+        from ats.ui.catcher_stock_detail_dialog import open_catcher_track_detail
+        par = self.parentWidget()
+        link_cb = getattr(par, '_emit_link_stock', None) if par is not None else None
+        open_catcher_track_detail(
+            code,
+            parent=self,
+            on_link_stock=link_cb,
+            on_favorite_changed=lambda _c, _f: self._refresh_global_favorites(),
+        )
+
+    def _start_backfill(self):
+        if getattr(self, '_backfill_running', False):
+            return
+        self._backfill_running = True
+        self.backfill_button.setEnabled(False)
+        self.backfill_button.setText('回补中...')
+        self.status.setText('正在后台回补近5日分钟缓存与热榜多日跟踪记录...')
+        QThreadPool.globalInstance().start(_BackfillJob(self._backfill_result, days=5))
+
+    def _on_backfill_ready(self, payload: dict):
+        self._backfill_running = False
+        self.backfill_button.setEnabled(True)
+        self.backfill_button.setText('📥 回补5日')
+        if not isinstance(payload, dict) or payload.get('status') != 'ok':
+            err = (payload or {}).get('error', '无可用缓存') if isinstance(payload, dict) else '失败'
+            self.status.setText(f'多日回补未完成：{err}')
+            return
+        self.multiday_button.setChecked(True)
+        self._render()
+        self.status.setText(
+            f"回补完成({len(payload.get('days', ()))}日) · 跟踪 {payload.get('tracked_total', 0)} 只 · "
+            f"留强 {payload.get('active_strong', 0)} 只 · 胜率 {payload.get('win_rate', 0):.1f}%"
+        )
+
+    def sync_strong_to_global_favorites(self, *, favorite_manager=None, min_gradient: int = 3) -> int:
+        """将当前 G3/G4 留强标的同步至全系统重点关注池（支持注入 favorite_manager 隔离测试）。"""
+        from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+        eng = CatcherAlignmentEngine.get_instance()
+        rows = [
+            r for r in eng.get_tracked_rows(only_strong=True)
+            if int(r.get('gradient', 0)) >= min_gradient
+        ]
+        if not rows:
+            self.status.setText('暂无 G3/G4 留强标的需要同步至自选重点池')
+            return 0
+        mgr = favorite_manager
+        if mgr is None:
+            from global_favorites import GlobalFavoriteManager
+            mgr = GlobalFavoriteManager()
+        codes = [str(r['code']).zfill(6) for r in rows]
+        added = 0
+        try:
+            if hasattr(mgr, 'add_favorites_batch'):
+                mgr.add_favorites_batch(codes)
+                added = len(codes)
+            elif hasattr(mgr, 'add_favorite_stock'):
+                for c in codes:
+                    mgr.add_favorite_stock(c)
+                    added += 1
+        except Exception as exc:
+            log.warning('同步留强股至全系统重点池失败: %s', exc)
+        if hasattr(mgr, 'get_favorite_stocks'):
+            try:
+                self.model.set_global_favorites(mgr.get_favorite_stocks())
+            except Exception:
+                pass
+        self.status.setText(f'⭐ 已将 {added} 只 G{min_gradient}+ 留强标的同步至全系统重点关注池')
+        return added
 
     def _toggle_selected_favorite(self):
         code = self._selected_code()

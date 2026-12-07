@@ -2800,12 +2800,63 @@ class FusionLadderDialog(QWidget, WindowMixin):
         if code:
             self._link_main_stock(code, name)
 
+    def _trigger_catcher_backfill(self) -> None:
+        if getattr(self, "_catcher_bf_running", False):
+            return
+        self._catcher_bf_running = True
+        self._set_status("正在后台回补近5日多日捕手跟踪账本...")
+        from PyQt6.QtCore import QRunnable, QThreadPool
+
+        class _HpBfResult(QObject):
+            ready = pyqtSignal(object)
+
+        res_obj = _HpBfResult(self)
+
+        def _on_done(payload):
+            self._catcher_bf_running = False
+            if getattr(self, "_is_closing", False):
+                return
+            if isinstance(payload, dict) and payload.get("status") == "ok":
+                self._set_status(
+                    f"多日回补完成({len(payload.get('days', ()))}日) · 跟踪{payload.get('tracked_total', 0)}股 · 胜率{payload.get('win_rate', 0):.1f}%"
+                )
+                self._hp_render_signature = None
+                self.refresh_hot_pool()
+            else:
+                self._set_status("多日回补未完成或无可用缓存")
+
+        res_obj.ready.connect(_on_done)
+
+        class _HpBfJob(QRunnable):
+            def run(self):
+                try:
+                    from ats.fusion.catcher_backfill import backfill_multiday_ledger
+                    out = backfill_multiday_ledger(days=5)
+                except Exception as exc:
+                    out = {"status": "error", "error": str(exc)}
+                try:
+                    res_obj.ready.emit(out)
+                except RuntimeError:
+                    pass
+
+        QThreadPool.globalInstance().start(_HpBfJob())
+
     def _on_table_item_double_clicked(self, item: QTableWidgetItem) -> None:
         if not item:
             return
         tbl = item.tableWidget()
         if not tbl:
             return
+        if tbl is getattr(self, "tbl_hot_pool", None) and item.column() in (35, 36, 37):
+            code, _ = self._get_row_code_name(tbl, item.row())
+            if code:
+                from ats.ui.catcher_stock_detail_dialog import open_catcher_track_detail
+                open_catcher_track_detail(
+                    code,
+                    parent=self,
+                    on_link_stock=lambda c, n: self._link_main_stock(c, n, force=True),
+                )
+                return
         if tbl is getattr(self, "tbl_hot_pool", None) and item.column() == 14:
             payload = item.data(Qt.ItemDataRole.UserRole + 101)
             if payload:
@@ -2915,6 +2966,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
         item = tbl.itemAt(pos)
         # 点击空白区域时的通用菜单
         if not item:
+            if tbl is getattr(self, "tbl_hot_pool", None):
+                act_bf_empty = menu.addAction("📥 回补近5日多日捕手账本")
+                act_bf_empty.triggered.connect(self._trigger_catcher_backfill)
+                menu.addSeparator()
             act_ladder = menu.addAction("🔥 打开每日涨停天梯看板")
             act_ladder.triggered.connect(self._on_click_limit_up)
 
@@ -2983,6 +3038,22 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     logger.debug(f"[FusionLadderDialog] 查看详情联动失败 {code}: {exc}")
 
         act_detail.triggered.connect(_view_detail)
+
+        act_track_curve = menu.addAction(f"📈 查看 {name}({code}) 多日轨迹与盈利曲线")
+
+        def _view_track_curve():
+            from ats.ui.catcher_stock_detail_dialog import open_catcher_track_detail
+            open_catcher_track_detail(
+                code,
+                parent=self,
+                on_link_stock=lambda c, n: self._link_main_stock(c, n, force=True),
+            )
+
+        act_track_curve.triggered.connect(_view_track_curve)
+
+        if tbl is getattr(self, "tbl_hot_pool", None):
+            act_bf = menu.addAction("📥 回补近5日多日捕手账本")
+            act_bf.triggered.connect(self._trigger_catcher_backfill)
 
         # 4. 🎯 发送到新股次新超短检测工具
         act_ipo = menu.addAction(f"🎯 发送到新股次新超短检测工具 ({code})")

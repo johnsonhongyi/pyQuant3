@@ -388,9 +388,111 @@ def discovery_rank(frame, prefix, slot, indices):
     return rank
 
 
+def _rank_candidates_at_slot(
+    slot, size, codes, is_10pct_mask, scores, prices, relative, pct, bias, tiers, seen,
+    structure, timing, momentum, anomaly, volume_ratio, market_valid,
+    sector_score, sector_tier, sector_follow, stock_ids, sector_ids, has_sector_linkage,
+    limit,
+):
+    started = ((seen[slot] >= 0) & (seen[slot] <= slot)) | (tiers[slot] == 4)
+    bias_ok = (~np.isfinite(bias[slot])) | (bias[slot] >= 0)
+    valid = (started & (tiers[slot] != 5) & np.isfinite(scores[slot])
+             & np.isfinite(prices[slot]) & (prices[slot] > 0)
+             & np.isfinite(relative[slot]) & (relative[slot] > 0)
+             & np.isfinite(pct[slot]) & (pct[slot] > 0)
+             & bias_ok)
+    candidates = np.flatnonzero(valid) if market_valid is None or market_valid[slot] > 0 else np.empty(0, dtype=int)
+    if not len(candidates):
+        return candidates, candidates
+    strength = relative[slot, candidates]
+    change = pct[slot, candidates]
+    structure_score = structure[slot, candidates] if structure is not None else scores[slot, candidates]
+    timing_score = timing[slot, candidates] if timing is not None else scores[slot, candidates]
+    rank = (0.34 * np.nan_to_num(structure_score) + 0.18 * np.nan_to_num(timing_score)
+            + 18 * _positive_score(strength, 2.0) + 10 * _positive_score(change, 5.0))
+    if is_10pct_mask is not None:
+        is_lu_10 = is_10pct_mask[candidates] & (change >= 9.4) & np.isin(tiers[slot, candidates], (1, 2, 3))
+        rank = rank + np.where(is_lu_10, 5.0, 0.0)
+    elif codes is not None and len(codes) == size:
+        cand_is_10 = np.array(
+            [
+                (lambda c: len(c) >= 6 and c.isdigit() and not c.startswith(('30', '68', '8', '4', '92')))(
+                    str(codes[i]).strip().split('.')[0].zfill(6)
+                )
+                for i in candidates
+            ],
+            dtype=bool,
+        )
+        is_lu_10 = cand_is_10 & (change >= 9.4) & np.isin(tiers[slot, candidates], (1, 2, 3))
+        rank = rank + np.where(is_lu_10, 5.0, 0.0)
+    if anomaly is not None:
+        rank += 0.12 * np.nan_to_num(anomaly[slot, candidates])
+    if momentum is not None:
+        rank += 6 * _positive_score(momentum[slot, candidates], 0.7)
+    if volume_ratio is not None:
+        ratio = volume_ratio[slot, candidates]
+        # 缩量只给已确认承接/延续的收益。缺失采样量比没有加分。
+        rank += 2 * (np.isin(tiers[slot, candidates], (2, 3)) & (ratio > 0) & (ratio < 0.8))
+    if has_sector_linkage:
+        # 板块跟随强度去弱留强：主线扩散/延续板块加权，孤立退潮脉冲惩罚（严格只读当前 slot）
+        sec_base = np.nan_to_num(sector_score[slot], nan=0.0) + _SECTOR_RANK_ADJUST[sector_tier[slot]]
+        if sector_follow is not None:
+            sec_base = sec_base + 8.0 * sector_follow[slot]
+        best_sec = np.full(size, -999.0, dtype=np.float32)
+        np.maximum.at(best_sec, stock_ids, sec_base[sector_ids])
+        cand_sec = best_sec[candidates]
+        has_sec = cand_sec > -900.0
+        strong_boost = np.where(has_sec & (cand_sec >= 45.0), np.clip((cand_sec - 40.0) * 0.22, 0.0, 14.0), 0.0)
+        weak_penalty = np.where(has_sec & (cand_sec < 20.0), -10.0, 0.0)
+        rank += strong_boost + weak_penalty
+    ranked = candidates[np.argsort(-rank, kind='stable')[:limit]]
+    return candidates, ranked
+
+
+def stock_catch_rank_at_slot(frame, slot, limit=15):
+    """O(1) 计算指定单个槽位的全市场个股捕手 Top N，避免主线程全天重算。"""
+    codes = frame.get('codes') or ()
+    size = len(codes)
+    scores = frame.get('stock_score')
+    prices = frame.get('prices')
+    relative = frame.get('cum_strength')
+    pct = frame.get('day_pct_stock')
+    bias = frame.get('vwap_bias_stock')
+    tiers = frame.get('stock_tier')
+    seen = frame.get('stock_first')
+    if size == 0 or any(matrix is None for matrix in (scores, prices, relative, pct, bias, tiers, seen)):
+        return np.empty(0, dtype=int)
+    latest = min(int(frame.get('latest', -1)), len(scores) - 1)
+    s = int(slot)
+    if s < 0 or s > latest:
+        return np.empty(0, dtype=int)
+    sector_score = frame.get('sector_score')
+    sector_tier = frame.get('sector_tier')
+    stock_ids = frame.get('stock_ids')
+    sector_ids = frame.get('sector_ids')
+    has_sector_linkage = (
+        sector_score is not None
+        and sector_tier is not None
+        and stock_ids is not None
+        and sector_ids is not None
+        and len(stock_ids) > 0
+        and len(sector_ids) == len(stock_ids)
+    )
+    _, ranked = _rank_candidates_at_slot(
+        s, size, codes, None, scores, prices, relative, pct, bias, tiers, seen,
+        frame.get('stock_structure'), frame.get('stock_timing'),
+        frame.get('strength'), frame.get('stock_anomaly'),
+        frame.get('stock_vol_ratio'), frame.get('market_valid'),
+        sector_score, sector_tier, frame.get('sector_follow'),
+        stock_ids, sector_ids, has_sector_linkage, limit,
+    )
+    return ranked
+
+
 def stock_catch_timeline(frame, limit=10, *, prev_timeline=None, start_slot=0, checkpoint_out=None):
     """全市场个股观察席位。每个截面仅用自身及此前已确认的证据；支持严格因果增量追加。"""
-    size = len(frame.get('codes') or ())
+    codes = frame.get('codes') or ()
+    size = len(codes)
     scores = frame.get('stock_score')
     prices = frame.get('prices')
     relative = frame.get('cum_strength')
@@ -421,6 +523,15 @@ def stock_catch_timeline(frame, limit=10, *, prev_timeline=None, start_slot=0, c
         and len(stock_ids) > 0
         and len(sector_ids) == len(stock_ids)
     )
+    is_10pct_mask = np.array(
+        [
+            (lambda c: len(c) >= 6 and c.isdigit() and not c.startswith(('30', '68', '8', '4', '92')))(
+                str(c).strip().split('.')[0].zfill(6)
+            )
+            for c in codes
+        ],
+        dtype=bool,
+    ) if len(codes) == size and size > 0 else None
 
     can_resume = (
         prev_timeline is not None
@@ -450,47 +561,17 @@ def stock_catch_timeline(frame, limit=10, *, prev_timeline=None, start_slot=0, c
             checkpoint_out['slot'] = latest
             checkpoint_out['first'] = first.copy()
             checkpoint_out['entered'] = entered.copy()
-        started = ((seen[slot] >= 0) & (seen[slot] <= slot)) | (tiers[slot] == 4)
-        bias_ok = (~np.isfinite(bias[slot])) | (bias[slot] >= 0)
-        valid = (started & (tiers[slot] != 5) & np.isfinite(scores[slot])
-                 & np.isfinite(prices[slot]) & (prices[slot] > 0)
-                 & np.isfinite(relative[slot]) & (relative[slot] > 0)
-                 & np.isfinite(pct[slot]) & (pct[slot] > 0)
-                 & bias_ok)
-        candidates = np.flatnonzero(valid) if market_valid is None or market_valid[slot] > 0 else np.empty(0, dtype=int)
-        new = candidates[first[candidates] < 0]
-        first[new] = slot
-        if not len(candidates):
-            rankings.append(candidates)
-            continue
-        strength = relative[slot, candidates]
-        change = pct[slot, candidates]
-        structure_score = structure[slot, candidates] if structure is not None else scores[slot, candidates]
-        timing_score = timing[slot, candidates] if timing is not None else scores[slot, candidates]
-        rank = (0.34 * np.nan_to_num(structure_score) + 0.18 * np.nan_to_num(timing_score)
-                + 18 * _positive_score(strength, 2.0) + 10 * _positive_score(change, 5.0))
-        if anomaly is not None:
-            rank += 0.12 * np.nan_to_num(anomaly[slot, candidates])
-        if momentum is not None:
-            rank += 6 * _positive_score(momentum[slot, candidates], 0.7)
-        if volume_ratio is not None:
-            ratio = volume_ratio[slot, candidates]
-            # 缩量只给已确认承接/延续的收益。缺失采样量比没有加分。
-            rank += 2 * (np.isin(tiers[slot, candidates], (2, 3)) & (ratio > 0) & (ratio < 0.8))
-        if has_sector_linkage:
-            # 板块跟随强度去弱留强：主线扩散/延续板块加权，孤立退潮脉冲惩罚（严格只读当前 slot）
-            sec_base = np.nan_to_num(sector_score[slot], nan=0.0) + _SECTOR_RANK_ADJUST[sector_tier[slot]]
-            if sector_follow is not None:
-                sec_base = sec_base + 8.0 * sector_follow[slot]
-            best_sec = np.full(size, -999.0, dtype=np.float32)
-            np.maximum.at(best_sec, stock_ids, sec_base[sector_ids])
-            cand_sec = best_sec[candidates]
-            has_sec = cand_sec > -900.0
-            strong_boost = np.where(has_sec & (cand_sec >= 45.0), np.clip((cand_sec - 40.0) * 0.22, 0.0, 14.0), 0.0)
-            weak_penalty = np.where(has_sec & (cand_sec < 20.0), -10.0, 0.0)
-            rank += strong_boost + weak_penalty
-        ranked = candidates[np.argsort(-rank, kind='stable')[:limit]]
-        entered[ranked[entered[ranked] < 0]] = slot
+        candidates, ranked = _rank_candidates_at_slot(
+            slot, size, codes, is_10pct_mask, scores, prices, relative, pct, bias, tiers, seen,
+            structure, timing, momentum, anomaly, volume_ratio, market_valid,
+            sector_score, sector_tier, sector_follow, stock_ids, sector_ids, has_sector_linkage,
+            limit,
+        )
+        if len(candidates):
+            new = candidates[first[candidates] < 0]
+            first[new] = slot
+        if len(ranked):
+            entered[ranked[entered[ranked] < 0]] = slot
         rankings.append(ranked)
     return tuple(rankings), first, entered
 

@@ -1380,7 +1380,7 @@ class TideDay:
             return
         cur_sec = int(np.isfinite(self.structure.sector_score[t]).sum())
         prev_sec = int(np.isfinite(self.structure.sector_score[t - 1]).sum())
-        if prev_sec > 0 and cur_sec < max(3, prev_sec // 4):
+        if prev_sec > 0 and (cur_sec == 0 or (prev_sec >= 4 and cur_sec < max(3, prev_sec // 4))):
             self._copy_structure_slot(t, t - 1)
 
     def _advance_cum_state(self, s_end: int) -> None:

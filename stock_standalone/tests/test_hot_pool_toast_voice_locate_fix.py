@@ -5,8 +5,22 @@ import os
 import re
 import sys
 import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 import pytest
 from PyQt6.QtWidgets import QApplication, QTableWidgetItem
+
+_QAPP = None
+
+
+def _get_app():
+    global _QAPP
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+    _QAPP = app
+    return app
 from ats.fusion.hot_pool import (
     HotPoolState,
     StockSeatState,
@@ -85,7 +99,10 @@ def test_production_voice_branch_cancels_english_and_broadcasts_pure_chinese(mon
     monkeypatch.setattr(notifier, "_speak_text", mock_speak)
     monkeypatch.setattr(notifier, "is_voice_enabled", lambda: True)
     monkeypatch.setattr(notifier, "is_toast_enabled", lambda: False)
+    import ats.ui.fusion_ladder_dialog as fld_mod
+    monkeypatch.setattr(fld_mod, "is_hot_pool_notification_enabled", lambda: True)
     notifier._is_busy = False
+    notifier._queue_callback_scheduled = False
     notifier._notify_queue.clear()
 
     # 1. 模拟梯度热榜产生带有英文枚举与下划线的原始提示
@@ -97,6 +114,9 @@ def test_production_voice_branch_cancels_english_and_broadcasts_pure_chinese(mon
         source="梯度热榜",
         is_force=True,
     )
+    app_inst = QApplication.instance()
+    if app_inst is not None:
+        app_inst.processEvents()
 
     assert len(spoken_texts) == 1
     voice_str = spoken_texts[0]
@@ -119,23 +139,31 @@ def test_production_voice_branch_cancels_english_and_broadcasts_pure_chinese(mon
     assert "600000" in dyn_reason_2 and "000001" in dyn_reason_2 and "_" not in dyn_reason_2
 
 
-def test_locate_stock_in_table_clears_seat_pulse_and_search_filters(monkeypatch, hot_pool_refresh):
+def test_locate_stock_in_table_clears_seat_pulse_and_search_filters(monkeypatch, hot_pool_refresh, tmp_path):
     """验证阻断项 4：Toast 点击直达定位在存在席位筛选、板块脉冲筛选与搜索框限制时，能全维度清除阻碍精准定位。"""
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = _get_app()
     from ats.ui.fusion_ladder_dialog import FusionLadderDialog
+    monkeypatch.setattr(FusionLadderDialog, "log_dir", property(lambda _self: str(tmp_path)))
+    monkeypatch.setattr(FusionLadderDialog, "_queue_shadow_refresh", lambda *a, **kw: None)
 
-    # 构造模拟热榜状态
+    # 构造模拟热榜状态（补齐新鲜时间戳以通过实时席位门禁）
+    now_ts = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now_ts))
     st_mock = HotPoolState()
-    st_mock.current_trade_date = "2026-11-05"
+    st_mock.current_trade_date = today
+    st_mock.last_valid_ts = now_ts
     st_mock.seats["000001"] = StockSeatState(
-        code="000001", trade_date="2026-11-05", seat="CORE_LEADER", primary_sector="industry:电子-半导体", price=15.0, pct=4.0
+        code="000001", trade_date=today, seat="CORE_LEADER", primary_sector="industry:电子-半导体",
+        price=15.0, pct=4.0, last_valid_ts=now_ts, first_observed_ts=now_ts,
     )
     st_mock.seats["600000"] = StockSeatState(
-        code="600000", trade_date="2026-11-05", seat="EVICTED", primary_sector="industry:通信-设备", price=10.0, pct=-2.0
+        code="600000", trade_date=today, seat="EVICTED", primary_sector="industry:通信-设备",
+        price=10.0, pct=-2.0, last_valid_ts=now_ts, first_observed_ts=now_ts,
     )
 
     import ats.fusion.hot_pool as hp_mod
     monkeypatch.setattr(hp_mod, "load_hot_pool_state", lambda day, log_dir=None, ramdisk_dir=None: st_mock)
+    monkeypatch.setattr(hp_mod, "load_hot_pool_ui_state", lambda day, log_dir=None, ramdisk_dir=None: st_mock)
     try:
         from ats.fusion.shadow import FusionShadow
         FusionShadow._ACTIVE_INSTANCE = None
@@ -176,6 +204,11 @@ def test_locate_stock_in_table_clears_seat_pulse_and_search_filters(monkeypatch,
     assert "600000" in final_codes
     assert tbl.currentRow() >= 0
     assert tbl.item(tbl.currentRow(), 1).text() == "600000"
+    dlg.close()
+    if hasattr(dlg, "_wait_worker_on_exit"):
+        dlg._wait_worker_on_exit()
+    dlg.deleteLater()
+    app.processEvents()
 
 
 def test_pytest_environment_strictly_isolates_physical_g_disk(tmp_path):

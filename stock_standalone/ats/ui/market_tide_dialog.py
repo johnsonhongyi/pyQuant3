@@ -5440,6 +5440,7 @@ class MarketTideDialog(QDialog):
         if callable(open_sbc):
             menu.addAction(f'📈 打开 {name} ({code}) SBC 通道走势图', lambda _checked=False, c=code, n=name, cb=open_sbc: cb(c, n))
         menu.addAction(f'🔍 查看 {name} ({code}) 个股详情', lambda _checked=False, c=code, n=name: self._emit_detail_stock(c, n))
+        menu.addAction(f'📈 查看 {name} ({code}) 多日轨迹与盈利曲线', lambda _checked=False, c=code: self._open_catcher_track_detail(c))
         open_dna = getattr(host, '_run_dna_audit_batch', None)
         if callable(open_dna):
             menu.addAction(f'🧬 调出 {name} DNA 特征审计报告', lambda _checked=False, c=code, n=name, cb=open_dna: cb({c: n}))
@@ -5479,6 +5480,16 @@ class MarketTideDialog(QDialog):
             else:
                 self._overlay_stock_codes.append(code)
             self._sync_plot_overlays(self.frame)
+
+    def _open_catcher_track_detail(self, code: str):
+        from ats.ui.catcher_stock_detail_dialog import open_catcher_track_detail
+        win = self._stock_catch_window
+        open_catcher_track_detail(
+            code,
+            parent=self,
+            on_link_stock=self._emit_link_stock,
+            on_favorite_changed=(lambda _c, _f: win._refresh_global_favorites()) if win is not None else None,
+        )
 
     def _copy_stock_code(self, code: str):
         QApplication.clipboard().setText(str(code))
@@ -5658,6 +5669,8 @@ class MarketTideDialog(QDialog):
             window.raise_()
             window.activateWindow()
         window.model.set_favorites(self._tide_favorite_codes)
+        if hasattr(window, '_refresh_global_favorites'):
+            window._refresh_global_favorites()
         self._update_stock_catch()
         window.save()
 
@@ -6665,6 +6678,12 @@ class MarketTideDialog(QDialog):
         QThreadPool.globalInstance().start(self._job)
 
     def _received(self, payload):
+        try:
+            from PyQt6.sip import isdeleted
+            if isdeleted(self):
+                return
+        except Exception:
+            pass
         self.busy = False
         self._job = None
         revision, self._active_read_revision = self._active_read_revision, None

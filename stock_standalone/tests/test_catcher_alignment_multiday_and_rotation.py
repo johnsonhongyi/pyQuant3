@@ -313,3 +313,384 @@ def test_qt_stock_catch_multiday_and_toast_locate(tmp_path):
     activate_and_locate_target_window(fake, code="002281", reason="【板块轮转】新主线:CPO", source="潮汐板块轮转")
     assert len(called) == 1
     assert called[0][0] == "002281"
+
+
+def test_backfill_multiday_ledger_with_mock_source_and_hot_pool(tmp_path):
+    import json
+    from ats.fusion.catcher_backfill import backfill_multiday_ledger
+
+    hp_dir = tmp_path / "hp"
+    hp_dir.mkdir()
+    # Day 2 写入热榜核心领涨记录，验证历史双维共振可还原
+    (hp_dir / "hot_pool_2026-12-02.json").write_text(
+        json.dumps({
+            "seats": {
+                "002281": {
+                    "seat": "CORE_LEADER",
+                    "watch_score": 88.0,
+                    "price": 44.0,
+                    "pct": 8.0,
+                    "primary_sector": "concept:CPO",
+                    "last_valid_ts": 1796191199.0,
+                    "evidence": {"structure_strength": {"open_low_vwap_confirmed": True}},
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    def _mk_frame(day, start_ts, px_lead, pct_lead):
+        return {
+            "day": day,
+            "start": start_ts,
+            "latest": 0,
+            "minutes": np.array([60], dtype=np.int16),
+            "codes": ("002281", "000999"),
+            "names": ("光迅科技", "杂毛股"),
+            "sectors": ("CPO", "弱势板块"),
+            "groups": (np.array([0], dtype=np.int32), np.array([1], dtype=np.int32)),
+            "stock_ids": np.array([0, 1], dtype=np.int32),
+            "sector_ids": np.array([0, 1], dtype=np.int32),
+            "prices": np.array([[px_lead, 10.0]], dtype=np.float32),
+            "day_pct_stock": np.array([[pct_lead, -1.0]], dtype=np.float32),
+            "vwap_bias_stock": np.array([[1.2, -0.8]], dtype=np.float32),
+            "cum_strength": np.array([[2.5, -1.2]], dtype=np.float32),
+            "stock_score": np.array([[85.0, 20.0]], dtype=np.float32),
+            "stock_structure": np.array([[82.0, 20.0]], dtype=np.float32),
+            "stock_timing": np.array([[80.0, 20.0]], dtype=np.float32),
+            "stock_tier": np.array([[2, 5]], dtype=np.uint8),
+            "stock_phase": np.array([[2, 4]], dtype=np.uint8),
+            "stock_first": np.array([[0, -1]], dtype=np.int16),
+            "open_low_stock": np.array([[1, 0]], dtype=np.uint8),
+            "sector_score": np.array([[82.0, 15.0]], dtype=np.float32),
+            "sector_tier": np.array([[2, 5]], dtype=np.uint8),
+            "sector_peers": np.array([[8, 1]], dtype=np.int16),
+            "sector_follow": np.array([[True, False]], dtype=bool),
+            "day_pct": np.array([[3.5, -1.2]], dtype=np.float32),
+            "vwap_bias": np.array([[1.0, -0.5]], dtype=np.float32),
+            "sector_lead": np.array([[0, 1]], dtype=np.int32),
+        }
+
+    frames = {
+        "2026-12-01": _mk_frame("2026-12-01", 1796083200.0, 40.0, 4.0),
+        "2026-12-02": _mk_frame("2026-12-02", 1796169600.0, 44.0, 10.0),
+        "2026-12-03": _mk_frame("2026-12-03", 1796256000.0, 46.0, 4.5),
+    }
+
+    class _FakeSource:
+        def refresh(self, req=""):
+            if not req:
+                return tuple(sorted(frames.keys())), None
+            return tuple(sorted(frames.keys())), frames.get(req)
+
+    ledger_path = tmp_path / "bf_ledger.json"
+    ledger = CatcherMultiDayLedger(ledger_path=str(ledger_path), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    res = backfill_multiday_ledger(
+        engine=eng,
+        days=3,
+        source=_FakeSource(),
+        hot_pool_log_dir=str(hp_dir),
+        include_hot_pool=True,
+    )
+    assert res["status"] == "ok"
+    assert res["days"] == ["2026-12-01", "2026-12-02", "2026-12-03"]
+    it = eng.ledger.get("002281")
+    assert it is not None
+    assert it.first_catch_price == 40.0
+    assert it.days_tracked == 3
+    assert it.cum_return_pct == pytest.approx(15.0, abs=0.1)
+    assert it.gradient == 4
+    assert "hot_pool" in it.daily_history["2026-12-02"]["sources"]
+
+    # 重建账本验证磁盘持久化一致
+    reloaded = CatcherMultiDayLedger(ledger_path=str(ledger_path), persist_enabled=True)
+    assert reloaded.get("002281").cum_return_pct == pytest.approx(15.0, abs=0.1)
+
+
+def test_broadcaster_weak_evict_warn_only_for_high_gradient(tmp_path):
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "evict.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    captured = []
+
+    class _FakeNotifier:
+        _notify_queue = ()
+
+        def notify_special_signal(self, **kwargs):
+            captured.append(kwargs)
+            return True
+
+    bc = CatcherBroadcaster(notifier_provider=lambda: _FakeNotifier(), bypass_session_check=True)
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+
+    # G3 高梯度标的破位跌出留强池 -> 必须触发 WEAK_EVICT_WARN
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day="2026-12-02", ts=now - 86400,
+        price=40.0, day_pct=6.0, sector="CPO", sector_follow_strength=78.0,
+        sources=["tide", "hot_pool"], gradient=3, gradient_label="G3 共振确认", strong_keep=True,
+    )
+    _, trans_g3_evict = ledger.upsert_observation(
+        code="002281", name="光迅科技", day=day, ts=now,
+        price=42.0, day_pct=-4.5, sector="CPO", sector_follow_strength=30.0,
+        sources=["tide"], gradient=0, gradient_label="G0 走弱淘汰", strong_keep=False,
+        evict_reason="破位跌破支撑", broken=True,
+    )
+    # G2 低梯度标的跌出留强池 -> 不得触发去弱预警噪音
+    ledger.upsert_observation(
+        code="000888", name="普通测试", day="2026-12-02", ts=now - 86400,
+        price=10.0, day_pct=2.0, sector="其他", sector_follow_strength=54.0,
+        sources=["tide"], gradient=2, gradient_label="G2 板块跟强", strong_keep=True,
+    )
+    _, trans_g2_evict = ledger.upsert_observation(
+        code="000888", name="普通测试", day=day, ts=now,
+        price=9.4, day_pct=-6.0, sector="其他", sector_follow_strength=25.0,
+        sources=["tide"], gradient=0, gradient_label="G0 走弱淘汰", strong_keep=False,
+        evict_reason="破位", broken=True,
+    )
+
+    sent = bc.process_updates([], [trans_g3_evict, trans_g2_evict], eng, now=now)
+    assert len(sent) == 1
+    assert sent[0]["kind"] == "WEAK_EVICT_WARN"
+    assert sent[0]["code"] == "002281"
+    assert "去弱淘汰预警" in captured[0]["reason"]
+    assert "_" not in captured[0]["reason"]
+
+
+def test_qt_catcher_track_detail_dialog_and_global_favorite_sync(tmp_path):
+    _get_app()
+    from ats.ui.catcher_stock_detail_dialog import CatcherTrackDetailDialog
+    from ats.ui.market_tide_stock_catch import StockCatchDialog
+
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "ui.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day="2026-12-02", ts=1796169600.0,
+        price=40.0, day_pct=5.0, sector="CPO", sector_follow_strength=75.0,
+        sources=["tide", "hot_pool"], gradient=3, gradient_label="G3 共振确认", strong_keep=True,
+    )
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day="2026-12-03", ts=1796256000.0,
+        price=45.0, day_pct=12.5, sector="CPO", sector_follow_strength=84.0,
+        sources=["tide", "hot_pool", "dragon"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+
+    class _FakeFavMgr:
+        def __init__(self):
+            self.favs = set()
+
+        def is_favorite_stock(self, code):
+            return str(code).zfill(6) in self.favs
+
+        def toggle_favorite_stock(self, code):
+            c = str(code).zfill(6)
+            if c in self.favs:
+                self.favs.remove(c)
+            else:
+                self.favs.add(c)
+
+        def add_favorites_batch(self, codes):
+            self.favs.update(str(c).zfill(6) for c in codes)
+
+        def get_favorite_stocks(self):
+            return set(self.favs)
+
+    fav_mgr = _FakeFavMgr()
+    linked = []
+    detail_dlg = CatcherTrackDetailDialog(
+        "002281",
+        engine=eng,
+        on_link_stock=lambda c, n: linked.append((c, n)),
+        favorite_manager=fav_mgr,
+    )
+    try:
+        detail_dlg.resize(780, 560)
+        detail_dlg.curve.repaint()
+        assert detail_dlg.table.rowCount() == 2
+        assert "40.00" in detail_dlg.lbl_kpi_line1.text()
+        detail_dlg.btn_fav.click()
+        assert "002281" in fav_mgr.favs
+        detail_dlg.btn_link.click()
+        assert linked == [("002281", "光迅科技")]
+    finally:
+        detail_dlg.close()
+
+    # 测试 StockCatchDialog 同步留强股到自选重点池（注入隔离后的 engine 到全局单例后恢复）
+    prev_inst = CatcherAlignmentEngine._instance
+    CatcherAlignmentEngine._instance = eng
+    catch_dlg = StockCatchDialog(lambda _d, _t, _i: "承接确认", str(tmp_path / "sc.json"), None)
+    try:
+        fav_mgr2 = _FakeFavMgr()
+        added = catch_dlg.sync_strong_to_global_favorites(favorite_manager=fav_mgr2, min_gradient=3)
+        assert added == 1
+        assert "002281" in fav_mgr2.favs
+        assert "002281" in catch_dlg.model.global_favorites
+    finally:
+        CatcherAlignmentEngine._instance = prev_inst
+        catch_dlg.close()
+
+
+def test_alert_notifier_voice_branches_for_catcher_and_rotation_pure_chinese(monkeypatch):
+    import re
+    from ats.alert_notifier import get_alert_notifier
+
+    app = _get_app()
+    notifier = get_alert_notifier()
+    notifier._is_shutdown = False
+    notifier._shutting_down = False
+    notifier._voice_stop_event.clear()
+
+    spoken = []
+    monkeypatch.setattr(notifier, "_speak_text", lambda txt, **_kw: spoken.append(txt))
+    monkeypatch.setattr(notifier, "is_voice_enabled", lambda: True)
+    monkeypatch.setattr(notifier, "is_toast_enabled", lambda: False)
+
+    cases = [
+        ("潮汐捕手", "光迅科技", "002281", "第一时间挖掘，光迅科技晋级G3 共振确认，所属芯片板块强度78，共振潮汐·热榜，现价42.00元，涨幅+6.5%"),
+        ("潮汐捕手", "光迅科技", "002281", "多维共振升级，光迅科技升至G4 主升领涨，潮汐·热榜·突击，累计浮盈+12.5%，芯片板块强度82，🔥主升盈利"),
+        ("多日捕手", "光迅科技", "002281", "多日主升持续跟踪第3日，光迅科技(002281)，累计浮盈+15.0%，今日涨幅+6.8%，所属CPO板块强度78，信号梯度G4 主升领涨，🔥主升盈利"),
+        ("多日捕手", "光迅科技", "002281", "去弱淘汰预警，光迅科技(002281)由G3 共振确认转弱跌出留强池，原因板块走弱，当前累计浮盈-4.5%，回撤8.0%，注意锁盈防守"),
+        ("潮汐板块轮转", "板块轮转·算力", "300502", "【板块轮转】新主线:算力 | 强度84 | 算力替代医药成为新主线 | 仅供人工观察"),
+    ]
+    for src, name, code, reason in cases:
+        notifier._is_busy = False
+        notifier._queue_callback_scheduled = False
+        notifier._notify_queue.clear()
+        notifier.notify_special_signal(
+            code=code, name=name, reason=reason, score=90.0, source=src, alert_only=True, is_force=True,
+        )
+        app.processEvents()
+
+    assert len(spoken) == len(cases)
+    for txt in spoken:
+        assert "_" not in txt
+        assert not re.search(r"[a-zA-Z]", txt), f"包含英文: {txt}"
+        assert "卖一有量" not in txt, f"误落入旧汐分支: {txt}"
+        assert len(txt) > 25, f"被异常截断: {txt}"
+
+    # 确认旧版潮汐影子确认仍走精简止损播报
+    notifier._is_busy = False
+    notifier._queue_callback_scheduled = False
+    notifier._notify_queue.clear()
+    notifier.notify_special_signal(
+        code="688702",
+        name="盛科通信",
+        reason="潮汐影子确认 | 现价165.00 | 观察带163.00~166.50 | 失效<161.00 | 仅供人工观察",
+        score=90.0,
+        source="潮汐捕手",
+        alert_only=True,
+        is_force=True,
+    )
+    app.processEvents()
+    assert len(spoken) == len(cases) + 1
+    assert spoken[-1] == "潮汐，盛科通信，现价165.00，止损161.00"
+
+
+def test_stock_catch_rank_at_slot_matches_timeline_and_mainboard_limit_up_fairness():
+    from ats.fusion.tide_discovery import stock_catch_rank_at_slot
+
+    frame = {
+        "latest": 1,
+        "codes": ("002281", "300502"),
+        "stock_score": np.array([[68.0, 68.0], [68.0, 68.0]], dtype=np.float32),
+        "stock_structure": np.array([[68.0, 68.0], [68.0, 68.0]], dtype=np.float32),
+        "stock_timing": np.array([[68.0, 68.0], [68.0, 68.0]], dtype=np.float32),
+        "prices": np.array([[80.0, 190.0], [88.0, 200.0]], dtype=np.float32),
+        "cum_strength": np.array([[2.0, 2.0], [2.5, 2.5]], dtype=np.float32),
+        "day_pct_stock": np.array([[4.0, 4.0], [10.0, 10.5]], dtype=np.float32),
+        "vwap_bias_stock": np.array([[0.5, 0.5], [1.2, 1.2]], dtype=np.float32),
+        "stock_tier": np.array([[2, 2], [2, 2]], dtype=np.uint8),
+        "stock_first": np.array([[0, 0], [0, 0]], dtype=np.int16),
+    }
+    rankings, _, _ = stock_catch_timeline(frame, limit=10)
+    for s in (0, 1):
+        single = stock_catch_rank_at_slot(frame, s, limit=10)
+        assert list(single) == list(rankings[s])
+    # slot 1 上同分同相对强度下，主板 10% 涨停 002281 应获公平加分并优于 300502 的 +10.5%
+    assert rankings[1][0] == 0
+
+
+def test_sync_external_pillars_no_double_overwrite_and_updates_history_from_market_df(tmp_path):
+    import pandas as pd
+
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "sync.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+
+    # 昨日跟踪股 002281 基准价 40.0
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day="2026-12-01", ts=now - 86400,
+        price=40.0, day_pct=5.0, sector="光通信", sector_follow_strength=78.0,
+        sources=["tide", "hot_pool"], gradient=3, gradient_label="G3 共振确认", strong_keep=True,
+    )
+    # 账本内存在另一只 stale 股 000999，其行 trade_date 为昨日应被拦截
+    ledger.upsert_observation(
+        code="000999", name="旧股", day="2026-12-01", ts=now - 86400,
+        price=10.0, day_pct=3.0, sector="其他", sector_follow_strength=55.0,
+        sources=["tide"], gradient=2, gradient_label="G2 板块跟强", strong_keep=True,
+    )
+
+    df = pd.DataFrame(
+        {
+            "trade": [44.0, 9.2],
+            "changepercent": [10.0, -5.0],
+            "trade_date": [today, "2026-12-01"],
+            "ts": [now, now],
+        },
+        index=["002281", "000999"],
+    )
+    res = eng.sync_external_pillars(now=now, day=today, allow_disk_hot_pool=False, market_df=df)
+
+    it_2281 = eng.ledger.get("002281")
+    assert it_2281 is not None
+    assert it_2281.last_seen_price == pytest.approx(44.0)
+    assert it_2281.cum_return_pct == pytest.approx(10.0, abs=0.1)
+    assert eng.get_stock_alignment("002281")["cum_return_pct"] == pytest.approx(10.0, abs=0.1)
+    assert any(tr.get("code") == "002281" and tr.get("is_new_multiday_carry_today") for tr in res["stock_transitions"])
+
+    # 昨日 trade_date 行不得覆盖今天价
+    assert eng.ledger.get("000999").last_seen_price == pytest.approx(10.0)
+
+
+def test_catcher_detail_dialog_preserves_g0_and_high_profit_pullback_tolerance(tmp_path):
+    from ats.ui.catcher_stock_detail_dialog import CatcherTrackDetailDialog
+
+    _get_app()
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "hp_tol.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    now = time.time()
+
+    # 1. 验证高浮盈(+25%)股温和洗盘回撤(-7%)不误出留强池
+    ledger.upsert_observation(
+        code="688629", name="华丰科技", day="2026-12-01", ts=now - 172800,
+        price=10.0, day_pct=10.0, sector="高速连接器", sector_follow_strength=80.0,
+        sources=["tide", "hot_pool"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+    ledger.upsert_observation(
+        code="688629", name="华丰科技", day="2026-12-02", ts=now - 86400,
+        price=12.5, day_pct=25.0, sector="高速连接器", sector_follow_strength=82.0,
+        sources=["tide", "hot_pool"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+    trans = ledger.update_prices_only(
+        "2026-12-03", now,
+        {"688629": {"price": 11.625, "pct": -7.0, "vwap_bias": -0.3, "sector": "高速连接器", "sector_follow_strength": 62.0, "broken": False}},
+    )
+    it_hf = ledger.get("688629")
+    assert it_hf.cum_return_pct == pytest.approx(16.25, abs=0.1)
+    assert it_hf.drawdown_from_peak_pct == pytest.approx(7.0, abs=0.1)
+    assert it_hf.strong_keep is True and it_hf.gradient >= 2
+    assert not any(t.get("evicted_from_strong") for t in trans)
+
+    # 2. 验证详情弹窗渲染 G0 不会误显示为 G1
+    ledger.upsert_observation(
+        code="000777", name="淘汰股", day="2026-12-03", ts=now,
+        price=9.0, day_pct=-6.0, sector="其他", sector_follow_strength=20.0,
+        sources=["tide"], gradient=0, gradient_label="G0 走弱淘汰", strong_keep=False, broken=True,
+    )
+    dlg = CatcherTrackDetailDialog("000777", engine=eng)
+    try:
+        assert dlg.table.rowCount() == 1
+        assert "G0" in dlg.table.item(0, 4).text()
+    finally:
+        dlg.close()

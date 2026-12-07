@@ -17,7 +17,7 @@ import os
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -102,6 +102,21 @@ def classify_profit_state(cum_return_pct: float, drawdown_from_peak_pct: float, 
     return "➖盈亏平衡"
 
 
+def _resolve_stock_name(code: str, candidate_name: str = "") -> str:
+    nm = str(candidate_name or "").strip()
+    c = _norm_code(code)
+    if nm and nm != c and not nm.isdigit():
+        return nm
+    try:
+        from ats.fusion.names import name_of
+        resolved = str(name_of(c) or "").strip()
+        if resolved and resolved != c:
+            return resolved
+    except Exception:
+        pass
+    return nm or c
+
+
 def classify_signal_gradient(
     *,
     sector_follow_strength: float = 0.0,
@@ -122,7 +137,7 @@ def classify_signal_gradient(
     vetoed: bool = False,
     evicted: bool = False,
 ) -> Tuple[int, str, bool, str]:
-    """统一信号梯度判定 (G0~G4)。返回 (grade, label, strong_keep, reason)。"""
+    """统一信号梯度判定 (G0~G4，经近4日实证校准)。返回 (grade, label, strong_keep, reason)。"""
     fs = _finite(sector_follow_strength, 0.0)
     cum = _finite(cum_return_pct, 0.0)
     dp = _finite(day_pct, 0.0)
@@ -132,32 +147,33 @@ def classify_signal_gradient(
         broken
         or vetoed
         or evicted
-        or (fs < 35.0 and resonance_count < 2 and vb < 0.0 and ladder_boards < 1)
+        or (fs < 36.0 and resonance_count < 2 and vb < 0.0 and ladder_boards < 1)
         or (cum <= -5.0 and dp < -2.0)
     ):
         reason = "破位/否决" if (broken or vetoed or evicted) else "板块走弱或深度回撤"
         return 0, GRADIENT_LABELS[0], False, reason
 
-    if (fs >= 60.0 or ladder_boards >= 2) and (
-        strong_days >= 2
+    if (fs >= 64.0 or ladder_boards >= 2) and (
+        (strong_days >= 2 and cum >= 2.5)
         or resonance_count >= 3
-        or (resonance_count >= 2 and (cum >= 5.0 or open_low or is_dual_accel))
+        or (resonance_count >= 2 and (cum >= 5.5 or (open_low and dp >= 2.0) or is_dual_accel))
     ):
-        return 4, GRADIENT_LABELS[4], True, f"板块强度{fs:.0f}·{resonance_count}维共振·跟踪强"
+        return 4, GRADIENT_LABELS[4], True, f"板块强度{fs:.0f}·{resonance_count}维共振·主升领涨"
 
     if (
-        (resonance_count >= 2 and fs >= 48.0)
-        or (v3_shadow_confirmed and fs >= 45.0)
-        or (fs >= 65.0 and (open_low or hot_pool_seat == "CORE_LEADER"))
+        (resonance_count >= 2 and fs >= 52.0)
+        or (v3_shadow_confirmed and fs >= 48.0)
+        or (fs >= 72.0 and (hot_pool_seat == "CORE_LEADER" or (open_low and dp >= 4.0) or (dp >= 9.3 and vb >= 1.0)))
     ):
         return 3, GRADIENT_LABELS[3], True, f"板块强度{fs:.0f}·多维确认"
 
-    if fs >= 50.0 and (
+    if fs >= 52.0 and (
         stock_tier in (1, 2, 3)
+        or (stock_tier == 4 and dp >= 5.0 and vb >= 0.5)
         or hot_pool_seat in ("CORE_LEADER", "TREND_WATCH")
         or dragon_hit
         or ladder_hit
-    ):
+    ) and (dp >= 0.3 or vb >= -0.1):
         return 2, GRADIENT_LABELS[2], True, f"板块跟随{fs:.0f}·结构有效"
 
     return 1, GRADIENT_LABELS[1], False, f"首次/单源观察(板块{fs:.0f})"
@@ -390,7 +406,7 @@ class CatcherMultiDayLedger:
                 res_cnt, res_badge = format_resonance_badge(src_list)
                 item = TrackedCatchItem(
                     code=c,
-                    name=str(name or c),
+                    name=_resolve_stock_name(c, name),
                     first_catch_date=day,
                     first_catch_ts=float(ts),
                     first_catch_price=px,
@@ -412,6 +428,7 @@ class CatcherMultiDayLedger:
                     resonance_count=res_cnt,
                     resonance_badge=res_badge,
                 )
+                self._recompute_metrics(item, px, broken=broken)
                 item.daily_history[day] = {
                     "close": px,
                     "pct": round(dp, 2),
@@ -419,8 +436,12 @@ class CatcherMultiDayLedger:
                     "strong": bool(strong_keep or dp >= 2.0),
                     "sector": str(sector or ""),
                     "fs": fs,
+                    "cum_return_pct": item.cum_return_pct,
+                    "mfe_pct": item.mfe_pct,
+                    "drawdown_pct": item.drawdown_from_peak_pct,
+                    "profit_state": item.profit_state,
+                    "sources": list(item.confirmed_sources),
                 }
-                self._recompute_metrics(item, px, broken=broken)
                 self._recompute_day_counts(item)
                 self._items[c] = item
                 transition["is_first_catch_today"] = bool(strong_keep)
@@ -434,8 +455,9 @@ class CatcherMultiDayLedger:
             if is_new_day and existing.first_catch_date < day and strong_keep:
                 transition["is_new_multiday_carry_today"] = True
 
-            if name and name != c:
-                existing.name = str(name)
+            resolved_nm = _resolve_stock_name(c, name)
+            if resolved_nm and resolved_nm != c:
+                existing.name = resolved_nm
             if day >= existing.last_seen_date:
                 existing.last_seen_date = day
                 existing.last_seen_ts = float(ts)
@@ -455,9 +477,13 @@ class CatcherMultiDayLedger:
                 existing.confirmed_sources = sorted(set(existing.confirmed_sources) | set(src_list))
             existing.resonance_count, existing.resonance_badge = format_resonance_badge(existing.confirmed_sources)
 
-            # 同日内不因瞬时波动将已确认梯度轻率降级，除非明确破位淘汰
+            # 同日内或跨日例行跟踪中，未破位且仍维持稳健浮盈的主升强股不因板块暂休轻率跌入 G0
             if not is_new_day and not broken and gradient > 0:
                 final_grad = max(prev_grad, int(gradient)) if strong_keep or prev_strong else int(gradient)
+            elif is_new_day and (not broken) and existing.cum_return_pct >= 5.0 and existing.drawdown_from_peak_pct < 6.0 and int(gradient) <= 1:
+                final_grad = max(2, prev_grad - 1)
+                strong_keep = True
+                gradient_label = GRADIENT_LABELS[final_grad]
             else:
                 final_grad = int(gradient)
             existing.gradient = final_grad
@@ -465,6 +491,7 @@ class CatcherMultiDayLedger:
             existing.strong_keep = bool(strong_keep) if (broken or final_grad == 0) else bool(strong_keep or final_grad >= 2)
             existing.evict_reason = str(evict_reason or "") if not existing.strong_keep else ""
 
+            self._recompute_metrics(existing, px, broken=broken)
             prev_day_rec = existing.daily_history.get(day, {})
             existing.daily_history[day] = {
                 "close": px,
@@ -473,8 +500,12 @@ class CatcherMultiDayLedger:
                 "strong": bool(prev_day_rec.get("strong") or existing.strong_keep or dp >= 2.0),
                 "sector": str(sector or existing.current_sector or ""),
                 "fs": fs,
+                "cum_return_pct": existing.cum_return_pct,
+                "mfe_pct": existing.mfe_pct,
+                "drawdown_pct": existing.drawdown_from_peak_pct,
+                "profit_state": existing.profit_state,
+                "sources": list(existing.confirmed_sources),
             }
-            self._recompute_metrics(existing, px, broken=broken)
             self._recompute_day_counts(existing)
 
             if final_grad > prev_grad and final_grad >= 2:
@@ -510,6 +541,8 @@ class CatcherMultiDayLedger:
                 vb = _finite(q.get("vwap_bias"), 0.0)
                 fs = _finite(q.get("sector_follow_strength"), item.sector_follow_strength)
                 broken = bool(q.get("broken"))
+                prev_grad = int(item.gradient)
+                prev_strong = bool(item.strong_keep)
                 is_new_day = day not in item.daily_history
                 item.last_seen_date = day
                 item.last_seen_ts = float(ts)
@@ -519,9 +552,12 @@ class CatcherMultiDayLedger:
                     item.current_sector = str(q["sector"])
                 item.sector_follow_strength = round(fs, 1)
                 self._recompute_metrics(item, px, broken=broken)
+                dd_observe = 10.5 if item.cum_return_pct >= 15.0 else 6.5
+                dd_evict = 14.0 if item.cum_return_pct >= 15.0 else 8.0
                 still_strong = (not broken) and (
                     (dp >= 1.5 and vb >= -0.25)
                     or (item.cum_return_pct >= 5.0 and item.drawdown_from_peak_pct < 5.0 and dp >= -1.0)
+                    or (item.cum_return_pct >= 15.0 and item.drawdown_from_peak_pct < 10.5 and dp >= -4.5)
                 )
                 prev_day = item.daily_history.get(day, {})
                 item.daily_history[day] = {
@@ -531,29 +567,61 @@ class CatcherMultiDayLedger:
                     "strong": bool(prev_day.get("strong") or still_strong),
                     "sector": item.current_sector,
                     "fs": item.sector_follow_strength,
+                    "cum_return_pct": item.cum_return_pct,
+                    "mfe_pct": item.mfe_pct,
+                    "drawdown_pct": item.drawdown_from_peak_pct,
+                    "profit_state": item.profit_state,
+                    "sources": list(item.confirmed_sources),
                 }
                 self._recompute_day_counts(item)
-                if broken or item.cum_return_pct <= -5.0:
+                if broken or item.cum_return_pct <= -4.5 or (item.drawdown_from_peak_pct >= dd_evict and item.cum_return_pct <= 0.0):
                     item.gradient = 0
                     item.gradient_label = GRADIENT_LABELS[0]
                     item.strong_keep = False
                     item.evict_reason = "多日跟踪破位走弱"
                 elif still_strong and item.days_tracked >= 2 and fs >= 55.0:
-                    item.gradient = max(item.gradient, 4 if item.strong_days >= 2 else 3)
-                    item.gradient_label = GRADIENT_LABELS[item.gradient]
+                    target_grad = 4 if (item.strong_days >= 2 and item.cum_return_pct >= 2.0) else 3
+                    item.gradient = max(item.gradient, target_grad)
                     item.strong_keep = True
                     item.evict_reason = ""
-                    if is_new_day:
-                        transitions.append({
-                            "code": code,
-                            "is_new_item": False,
-                            "is_first_catch_today": False,
-                            "is_new_multiday_carry_today": True,
-                            "gradient_upgraded": False,
-                            "prev_gradient": item.gradient,
-                            "new_sources_added": [],
-                            "evicted_from_strong": False,
-                        })
+                elif item.cum_return_pct < 0.0 or item.drawdown_from_peak_pct >= dd_observe:
+                    item.gradient = 1
+                    item.strong_keep = False
+                    item.evict_reason = "浮亏/回撤转观察"
+                elif item.cum_return_pct >= 15.0 and item.drawdown_from_peak_pct < dd_observe:
+                    item.gradient = max(2, min(item.gradient, 3)) if item.gradient >= 2 else 2
+                    item.strong_keep = True
+                    item.evict_reason = ""
+                elif item.gradient >= 4 and (item.cum_return_pct < 2.5 or dp <= -1.5):
+                    item.gradient = 3 if item.cum_return_pct >= 4.0 else 2
+                    item.strong_keep = True
+                    item.evict_reason = ""
+                item.gradient_label = GRADIENT_LABELS[item.gradient]
+                item.daily_history[day]["gradient"] = item.gradient
+                item.daily_history[day]["strong"] = bool(prev_day.get("strong") or still_strong or item.strong_keep)
+                self._recompute_day_counts(item)
+                if prev_strong and not item.strong_keep:
+                    transitions.append({
+                        "code": code,
+                        "is_new_item": False,
+                        "is_first_catch_today": False,
+                        "is_new_multiday_carry_today": False,
+                        "gradient_upgraded": False,
+                        "prev_gradient": prev_grad,
+                        "new_sources_added": [],
+                        "evicted_from_strong": True,
+                    })
+                elif still_strong and item.strong_keep and is_new_day and item.days_tracked >= 2 and fs >= 55.0:
+                    transitions.append({
+                        "code": code,
+                        "is_new_item": False,
+                        "is_first_catch_today": False,
+                        "is_new_multiday_carry_today": True,
+                        "gradient_upgraded": item.gradient > prev_grad,
+                        "prev_gradient": prev_grad,
+                        "new_sources_added": [],
+                        "evicted_from_strong": False,
+                    })
             if transitions and self.persist_enabled:
                 self.save_async()
         return transitions
@@ -711,8 +779,8 @@ class SectorRotationTracker:
             if (
                 self._candidate_streaks.get(sec, 0) >= self.confirm_ticks
                 and sec not in self._prev_top_sectors[:2]
-                and fs >= 58.0
-                and peers >= 4
+                and fs >= 62.0
+                and peers >= 5
                 and tier in (1, 2, 3)
             ):
                 weakened_old = None
@@ -769,9 +837,9 @@ class SectorRotationTracker:
             if (
                 sec not in self._seen_ignited
                 and self._candidate_streaks.get(sec, 0) >= self.confirm_ticks
-                and fs >= 60.0
-                and peers >= 4
-                and dp >= 1.0
+                and fs >= 65.0
+                and peers >= 5
+                and dp >= 1.2
             ):
                 cd_key = ("IGNITE", sec)
                 if ts - self._last_event_ts.get(cd_key, 0.0) >= self.cooldown_sec:
@@ -830,6 +898,11 @@ def compute_sector_follow_strength(
 class CatcherAlignmentEngine:
     """跨 潮汐捕手 / 梯度热榜 / 龙头突击 / 涨停天梯 四维对齐核心引擎（线程安全单例）。"""
 
+    MAX_TIDE_NEW_AM = 8
+    MAX_TIDE_NEW_PM = 4
+    MAX_MAINLINE_NEW_AM = 5
+    MAX_MAINLINE_NEW_PM = 5
+
     _instance: Optional["CatcherAlignmentEngine"] = None
     _instance_lock = threading.Lock()
 
@@ -865,6 +938,11 @@ class CatcherAlignmentEngine:
 
         self._alignments: Dict[str, Dict[str, Any]] = {}
         self._last_stats: Dict[str, Any] = self.ledger.compute_stats()
+        self._budget_day: str = ""
+        self._budget_tide_am: int = 0
+        self._budget_tide_pm: int = 0
+        self._budget_ml_am: int = 0
+        self._budget_ml_pm: int = 0
 
     def _read_external_engines(self, now: float, day: str, *, allow_disk_hot_pool: bool = True) -> None:
         # 1. 龙头突击 (HotSectorEngine) — 只读内存快照，120s 新鲜度门禁
@@ -946,15 +1024,30 @@ class CatcherAlignmentEngine:
                     hp_state = cand_hp
             if hp_state is None and allow_disk_hot_pool and not _is_running_pytest():
                 from sys_utils import get_app_root
-                from ats.fusion.hot_pool import hot_pool_state_path, load_hot_pool_ui_state
+                from ats.fusion.hot_pool import _resolve_hot_pool_dirs, load_hot_pool_ui_state
                 log_dir = os.path.join(get_app_root(), "logs", "fusion_shadow")
-                path = hot_pool_state_path(day, log_dir)
-                if os.path.isfile(path):
-                    st_stat = os.stat(path)
-                    sig = (path, st_stat.st_mtime, st_stat.st_size)
-                    if sig != self._hot_pool_file_sig:
+                write_dir, local_dir = _resolve_hot_pool_dirs(log_dir, None)
+                best_path = ""
+                best_stat = None
+                for d in (write_dir, local_dir):
+                    if not d:
+                        continue
+                    cand = os.path.join(d, f"hot_pool_{day}.json")
+                    if os.path.isfile(cand):
+                        try:
+                            st_stat = os.stat(cand)
+                            if best_stat is None or st_stat.st_mtime_ns > best_stat.st_mtime_ns:
+                                best_stat = st_stat
+                                best_path = cand
+                        except OSError:
+                            pass
+                if best_path and best_stat is not None:
+                    sig = (best_path, best_stat.st_mtime_ns, best_stat.st_size)
+                    if sig != self._hot_pool_file_sig or self.hot_pool_day != day:
                         hp_state = load_hot_pool_ui_state(day, log_dir)
                         self._hot_pool_file_sig = sig
+            if hp_state is None and self.hot_pool_stocks and (self.hot_pool_day != day or not _same_day_fresh(self.hot_pool_ts, now, 180.0, day)):
+                self.hot_pool_stocks = {}
             if hp_state is not None:
                 stamp = _finite(getattr(hp_state, "last_valid_ts", 0.0))
                 if _same_day_fresh(stamp, now, 180.0, day):
@@ -1001,6 +1094,11 @@ class CatcherAlignmentEngine:
         v3_shadow_confirmed: bool,
         tide_rank: int,
         record_to_ledger: bool,
+        stock_score: float = 0.0,
+        is_sector_lead: bool = False,
+        is_mainline_leader: bool = False,
+        allow_tide_new: bool = True,
+        allow_mainline_new: bool = True,
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         hp = self.hot_pool_stocks.get(code)
         dg = self.dragon_stocks.get(code)
@@ -1053,9 +1151,16 @@ class CatcherAlignmentEngine:
         tracked_item = existing
         should_upsert = record_to_ledger and (
             existing is not None
-            or grad >= 2
-            or res_cnt >= 2
-            or (0 < tide_rank <= 10)
+            or (res_cnt >= 2 and grad >= 3)
+            or v3_shadow_confirmed
+            or (
+                strong_keep
+                and grad >= 2
+                and (
+                    (allow_tide_new and 0 < tide_rank <= 3 and sector_follow_strength >= 64.0)
+                    or (allow_mainline_new and is_mainline_leader and sector_follow_strength >= 70.0)
+                )
+            )
         )
         if should_upsert:
             tracked_item, transition = self.ledger.upsert_observation(
@@ -1145,6 +1250,8 @@ class CatcherAlignmentEngine:
         is_replay: bool = False,
         now: Optional[float] = None,
         allow_disk_hot_pool: bool = True,
+        allow_backfill: bool = False,
+        precomputed_top_ids: Optional[Sequence[int]] = None,
     ) -> Dict[str, Any]:
         """解析潮汐主帧：计算板块跟随强度、轮转、个股多维对齐与多日持续跟踪。"""
         if not frame or slot < 0:
@@ -1233,40 +1340,134 @@ class CatcherAlignmentEngine:
                     best_fs[grp[better]] = sec_fs[sid]
                     best_sid[grp[better]] = sid
 
-        # 提取当前槽位 Top 15 活跃捕手股 + 所有破位/高分股
-        from ats.fusion.tide_discovery import stock_catch_timeline
-        rankings, _, _ = stock_catch_timeline(frame, limit=15)
-        top_ids = list(rankings[slot]) if slot < len(rankings) else []
+        # 提取当前槽位 Top 15 活跃捕手股 + 高分/板块领涨股（O(1) 单槽计算）
+        if precomputed_top_ids is not None:
+            top_ids = [int(i) for i in precomputed_top_ids]
+        else:
+            from ats.fusion.tide_discovery import stock_catch_rank_at_slot
+            top_ids = [int(i) for i in stock_catch_rank_at_slot(frame, slot, limit=15)]
         top_rank_by_idx = {int(idx): rk for rk, idx in enumerate(top_ids, 1)}
 
         active_indices = set(int(i) for i in top_ids)
+        sector_lead_codes = set()
+        if sec_lead_m is not None:
+            for s in ranked_sectors[:5]:
+                if s["follow_strength"] < 68.0:
+                    continue
+                if s.get("lead_code"):
+                    sector_lead_codes.add(s["lead_code"])
+                lidx = int(sec_lead_m[slot, s["sid"]])
+                if 0 <= lidx < n_stk:
+                    active_indices.add(lidx)
+        mainline_leader_codes = set()
+        mins_arr = frame.get("minutes")
+        if (slot >= 30 or (mins_arr is not None and len(mins_arr) <= 5)) and pct_m is not None and vb_m is not None:
+            dp_arr = pct_m[slot]
+            vb_arr = vb_m[slot]
+            tier_arr = stk_tier_m[slot] if stk_tier_m is not None else np.zeros(n_stk, dtype=np.uint8)
+            ph_arr = stk_phase_m[slot] if stk_phase_m is not None else np.zeros(n_stk, dtype=np.uint8)
+            anom_m = frame.get("stock_anomaly")
+            anom_ok = (np.nan_to_num(anom_m[slot], nan=0.0) >= 65.0) if anom_m is not None else np.ones(n_stk, dtype=bool)
+            surge_mask = (
+                (best_fs >= 70.0)
+                & np.isfinite(dp_arr) & (dp_arr >= 9.3)
+                & np.isfinite(vb_arr) & (vb_arr >= 0.5)
+                & (tier_arr != 5)
+                & (ph_arr != 4)
+                & anom_ok
+            )
+            surge_idx = np.flatnonzero(surge_mask)
+            if len(surge_idx):
+                amt_m = frame.get("amounts")
+                vol_m = frame.get("volumes")
+                vol_px = None
+                if amt_m is not None:
+                    amt_sum = np.nansum(np.nan_to_num(amt_m[: slot + 1, surge_idx], nan=0.0), axis=0)
+                    if np.any(amt_sum > 0):
+                        vol_px = amt_sum
+                if vol_px is None and vol_m is not None and prices_m is not None:
+                    vol_px = np.nansum(
+                        np.nan_to_num(vol_m[: slot + 1, surge_idx], nan=0.0)
+                        * np.nan_to_num(prices_m[: slot + 1, surge_idx], nan=0.0),
+                        axis=0,
+                    )
+                if vol_px is not None and len(vol_px):
+                    pos_mask = vol_px > 0
+                    if np.any(pos_mask):
+                        pos_idx = surge_idx[pos_mask]
+                        pos_vp = vol_px[pos_mask]
+                        top_vp = pos_idx[np.argsort(-pos_vp, kind="stable")[:5]]
+                        for i_vp in top_vp:
+                            active_indices.add(int(i_vp))
+                            mainline_leader_codes.add(_norm_code(codes[i_vp]))
         if stk_score_m is not None:
-            high_score_mask = np.isfinite(stk_score_m[slot]) & (stk_score_m[slot] >= 48.0)
-            active_indices.update(int(i) for i in np.flatnonzero(high_score_mask)[:40])
+            high_score_mask = np.isfinite(stk_score_m[slot]) & (stk_score_m[slot] >= 62.0)
+            cand_idx = np.flatnonzero(high_score_mask)
+            if len(cand_idx) > 15:
+                cand_idx = cand_idx[np.argsort(-stk_score_m[slot, cand_idx], kind="stable")[:15]]
+            active_indices.update(int(i) for i in cand_idx)
+        ordered_active = sorted(
+            active_indices,
+            key=lambda i_act: (
+                0 if i_act in top_rank_by_idx else (1 if _norm_code(codes[i_act]) in mainline_leader_codes else 2),
+                top_rank_by_idx.get(i_act, 999),
+                -float(_finite(stk_score_m[slot, i_act], 0.0)) if stk_score_m is not None else 0.0,
+            ),
+        )
 
         signals_map = frame.get("signals") or {}
-        live_today = (not is_replay) and (day == today_str(now_ts))
+        live_today = ((not is_replay) and (day == today_str(now_ts))) or bool(allow_backfill)
 
         with self._lock:
-            if live_today:
+            if live_today and not allow_backfill:
                 self._read_external_engines(now_ts, day, allow_disk_hot_pool=allow_disk_hot_pool)
 
-            # 更新已有跟踪股在当日盘中的最新行情（如昨日捕获的光迅科技）
+            # 将新发现与已有账本跟踪股分开：已有跟踪股但未新触发异动的走 update_prices_only，避免旧板块轮动导致误判 G0
             tracked_codes = {it.code for it in self.ledger.all_items()}
             code_to_idx = {_norm_code(c): i for i, c in enumerate(codes)}
+            active_codes_set = {_norm_code(codes[i]) for i in active_indices if 0 <= i < n_stk}
+            price_only_quotes: Dict[str, Dict[str, Any]] = {}
             for tc in tracked_codes:
+                if tc in active_codes_set:
+                    continue
                 idx = code_to_idx.get(tc)
-                if idx is not None:
-                    active_indices.add(idx)
+                if idx is None or not (0 <= idx < n_stk):
+                    continue
+                px = _finite(prices_m[slot, idx], 0.0) if prices_m is not None else 0.0
+                if px <= 0:
+                    continue
+                dp = _finite(pct_m[slot, idx], 0.0) if pct_m is not None else 0.0
+                vb = _finite(vb_m[slot, idx], 0.0) if vb_m is not None else 0.0
+                tier = int(stk_tier_m[slot, idx]) if stk_tier_m is not None else 0
+                phase = int(stk_phase_m[slot, idx]) if stk_phase_m is not None else 0
+                sid = int(best_sid[idx])
+                sec_name = str(sectors[sid]) if 0 <= sid < n_sec else ""
+                fs = float(best_fs[idx]) if best_fs[idx] >= 0 else 0.0
+                price_only_quotes[tc] = {
+                    "price": px,
+                    "pct": dp,
+                    "vwap_bias": vb,
+                    "sector": sec_name,
+                    "sector_follow_strength": fs,
+                    "broken": (phase == 4) or (tier == 5),
+                }
 
             new_tide_stocks: Dict[str, Dict[str, Any]] = {}
             transitions: List[Dict[str, Any]] = []
+            if day != self._budget_day or not self.ledger._items:
+                self._budget_day = day
+                self._budget_tide_am = 0
+                self._budget_tide_pm = 0
+                self._budget_ml_am = 0
+                self._budget_ml_pm = 0
+            is_pm = slot >= 120
 
-            for idx in active_indices:
+            for idx in ordered_active:
                 if not (0 <= idx < n_stk):
                     continue
                 code = _norm_code(codes[idx])
-                name = str(names[idx]) if idx < len(names) else code
+                raw_nm = str(names[idx]) if idx < len(names) else code
+                name = _resolve_stock_name(code, raw_nm)
                 px = _finite(prices_m[slot, idx], 0.0) if prices_m is not None else 0.0
                 if px <= 0:
                     continue
@@ -1279,6 +1480,7 @@ class CatcherAlignmentEngine:
                 sec_name = str(sectors[sid]) if 0 <= sid < n_sec else ""
                 fs = float(best_fs[idx]) if best_fs[idx] >= 0 else 0.0
                 rk = top_rank_by_idx.get(idx, 0)
+                s_val = _finite(stk_score_m[slot, idx], 0.0) if stk_score_m is not None else 0.0
                 broken = (phase == 4) or (tier == 5)
                 sig_entries = signals_map.get(code) or ()
                 vetoed = any(e[2] in ("P0_PROTECT", "VETO") for e in sig_entries[-3:])
@@ -1298,6 +1500,9 @@ class CatcherAlignmentEngine:
                         "ts": now_ts,
                     }
 
+                allow_tide_new = (self._budget_tide_pm < self.MAX_TIDE_NEW_PM) if is_pm else (self._budget_tide_am < self.MAX_TIDE_NEW_AM)
+                allow_mainline_new = (self._budget_ml_pm < self.MAX_MAINLINE_NEW_PM) if is_pm else (self._budget_ml_am < self.MAX_MAINLINE_NEW_AM)
+                is_ml = code in mainline_leader_codes
                 align, trans = self._build_and_record_alignment(
                     code=code,
                     name=name,
@@ -1315,8 +1520,24 @@ class CatcherAlignmentEngine:
                     v3_shadow_confirmed=v3_shadow,
                     tide_rank=rk,
                     record_to_ledger=live_today,
+                    stock_score=s_val,
+                    is_sector_lead=(code in sector_lead_codes),
+                    is_mainline_leader=is_ml,
+                    allow_tide_new=allow_tide_new,
+                    allow_mainline_new=allow_mainline_new,
                 )
                 self._alignments[code] = align
+                if trans and trans.get("is_new_item"):
+                    if is_ml and not (0 < rk <= 3):
+                        if is_pm:
+                            self._budget_ml_pm += 1
+                        else:
+                            self._budget_ml_am += 1
+                    else:
+                        if is_pm:
+                            self._budget_tide_pm += 1
+                        else:
+                            self._budget_tide_am += 1
                 if trans and (
                     trans.get("is_first_catch_today")
                     or trans.get("is_new_multiday_carry_today")
@@ -1325,6 +1546,15 @@ class CatcherAlignmentEngine:
                     or trans.get("evicted_from_strong")
                 ):
                     transitions.append(trans)
+
+            if live_today and price_only_quotes:
+                p_trans = self.ledger.update_prices_only(day, now_ts, price_only_quotes)
+                transitions.extend(p_trans)
+                for tc in price_only_quotes:
+                    self._alignments.pop(tc, None)
+                    al = self.get_stock_alignment(tc)
+                    if al is not None:
+                        self._alignments[tc] = al
 
             self.tide_day = day
             self.tide_ts = now_ts
@@ -1347,6 +1577,7 @@ class CatcherAlignmentEngine:
         day: Optional[str] = None,
         *,
         allow_disk_hot_pool: bool = True,
+        market_df: Any = None,
     ) -> Dict[str, Any]:
         """不依赖潮汐 3D 窗口打开，同步热榜/龙头突击/天梯并推进多日账本。"""
         now_ts = float(now if now is not None else time.time())
@@ -1359,7 +1590,6 @@ class CatcherAlignmentEngine:
                 | set(self.ladder_stocks.keys())
             )
             transitions: List[Dict[str, Any]] = []
-            price_updates: Dict[str, Dict[str, Any]] = {}
             for code in all_codes:
                 hp = self.hot_pool_stocks.get(code)
                 dg = self.dragon_stocks.get(code)
@@ -1367,7 +1597,10 @@ class CatcherAlignmentEngine:
                 tide_info = self.tide_stocks.get(code)
                 existing = self.ledger.get(code)
 
-                name = (dg or {}).get("name") or (ld or {}).get("name") or (tide_info or {}).get("name") or (existing.name if existing else code)
+                name = _resolve_stock_name(
+                    code,
+                    (dg or {}).get("name") or (ld or {}).get("name") or (tide_info or {}).get("name") or (existing.name if existing else code),
+                )
                 px = _finite((dg or {}).get("price") or (ld or {}).get("price") or (hp or {}).get("price") or (tide_info or {}).get("price"), 0.0)
                 if px <= 0:
                     continue
@@ -1389,7 +1622,6 @@ class CatcherAlignmentEngine:
                         fs = 58.0
                     elif existing:
                         fs = existing.sector_follow_strength
-                price_updates[code] = {"price": px, "pct": dp, "sector": sec_name, "sector_follow_strength": fs}
 
                 align, trans = self._build_and_record_alignment(
                     code=code,
@@ -1419,8 +1651,61 @@ class CatcherAlignmentEngine:
                 ):
                     transitions.append(trans)
 
-            price_trans = self.ledger.update_prices_only(trade_day, now_ts, price_updates)
-            transitions.extend(price_trans)
+            price_updates: Dict[str, Dict[str, Any]] = {}
+            remaining_tracked = {it.code for it in self.ledger.all_items()} - all_codes
+            if remaining_tracked and market_df is not None and not getattr(market_df, "empty", True):
+                attrs = getattr(market_df, "attrs", None) or {}
+                df_day = str(attrs.get("trade_date") or "").strip()
+                if not df_day or df_day == trade_day:
+                    cols = set(getattr(market_df, "columns", ()))
+                    px_col = next((c for c in ("trade", "close", "price") if c in cols), None)
+                    pct_col = next((c for c in ("changepercent", "pct", "percent") if c in cols), None)
+                    td_col = "trade_date" if "trade_date" in cols else None
+                    ts_col = next((c for c in ("ts", "timestamp") if c in cols), None)
+                    if px_col is not None:
+                        idx_pos: Dict[str, int] = {}
+                        for pos, raw_idx in enumerate(market_df.index):
+                            nc = _norm_code(raw_idx)
+                            if nc in remaining_tracked and nc not in idx_pos:
+                                idx_pos[nc] = pos
+                        if not idx_pos and "code" in cols:
+                            for pos, raw_c in enumerate(market_df["code"].tolist()):
+                                nc = _norm_code(raw_c)
+                                if nc in remaining_tracked and nc not in idx_pos:
+                                    idx_pos[nc] = pos
+                        for tc, pos in idx_pos.items():
+                            row_series = market_df.iloc[pos]
+                            if td_col is not None:
+                                r_day = str(row_series.get(td_col) or "").strip()
+                                if r_day and r_day != trade_day:
+                                    continue
+                            if ts_col is not None:
+                                r_ts = _finite(row_series.get(ts_col), 0.0)
+                                if r_ts > 0 and not _same_day_fresh(r_ts, now_ts, 300.0, trade_day):
+                                    continue
+                            px = _finite(row_series.get(px_col), 0.0)
+                            if px <= 0:
+                                continue
+                            dp = _finite(row_series.get(pct_col), 0.0) if pct_col else 0.0
+                            existing = self.ledger.get(tc)
+                            sec_name = existing.current_sector if existing else ""
+                            sec_info = self.tide_sectors.get(sec_name)
+                            fs = _finite((sec_info or {}).get("follow_strength"), existing.sector_follow_strength if existing else 0.0)
+                            price_updates[tc] = {
+                                "price": px,
+                                "pct": dp,
+                                "sector": sec_name,
+                                "sector_follow_strength": fs,
+                            }
+
+            if price_updates:
+                price_trans = self.ledger.update_prices_only(trade_day, now_ts, price_updates)
+                transitions.extend(price_trans)
+                for tc in price_updates:
+                    self._alignments.pop(tc, None)
+                    al = self.get_stock_alignment(tc)
+                    if al is not None:
+                        self._alignments[tc] = al
             self._last_stats = self.ledger.compute_stats(trade_day)
             return {
                 "rotation_events": [],

@@ -172,16 +172,50 @@ class CatcherBroadcaster:
                     record["kind"] = evt.get("kind")
                     sent.append(record)
 
-            # 2. 个股首次挖掘 / 多维共振升级 / 多日持续跟踪播报
+            # 2. 个股首次挖掘 / 多维共振升级 / 多日持续跟踪播报 / 高梯度去弱淘汰预警
             for trans in (stock_transitions or ()):
                 code = str(trans.get("code") or "").zfill(6)
                 item = eng.ledger.get(code)
-                if item is None or not item.strong_keep or item.gradient < 2:
+                if item is None:
                     continue
-                last_cd = self._last_stock_cd.get(code, 0.0)
+                item_bc_ts = float(getattr(item, "last_broadcast_ts", 0.0) or 0.0)
+                same_day_bc = item_bc_ts if (item_bc_ts > 0 and today_str(item_bc_ts) == day) else 0.0
+                last_cd = max(self._last_stock_cd.get(code, 0.0), same_day_bc)
                 sec_name = item.current_sector or "主线板块"
                 fs = item.sector_follow_strength
                 grad_cn = GRADIENT_LABELS.get(item.gradient, item.gradient_label)
+
+                if trans.get("evicted_from_strong") and int(trans.get("prev_gradient", 0)) >= 3:
+                    if now_ts - last_cd < 900.0:
+                        continue
+                    prev_grad = GRADIENT_LABELS.get(int(trans.get("prev_gradient", 3)), "高梯度")
+                    evict_rsn = str(item.evict_reason or "板块走弱或破位").replace("_", " ")
+                    reason = (
+                        f"去弱淘汰预警，{item.name}({code})由{prev_grad}转弱跌出留强池，"
+                        f"原因{evict_rsn}，当前累计浮盈{item.cum_return_pct:+.1f}%，"
+                        f"回撤{item.drawdown_from_peak_pct:.1f}%，注意锁盈防守"
+                    )
+                    rec = self._dispatch(
+                        code=code,
+                        name=item.name,
+                        reason=reason,
+                        score=91.0,
+                        source="多日捕手",
+                        win_rate="去弱预警",
+                        parent=parent,
+                        now_ts=now_ts,
+                        is_high_priority=True,
+                        is_force=is_force,
+                    )
+                    if rec is not None:
+                        rec["kind"] = "WEAK_EVICT_WARN"
+                        self._last_stock_cd[code] = now_ts
+                        eng.ledger.mark_broadcast(code, "WEAK_EVICT_WARN", now_ts)
+                        sent.append(rec)
+                    continue
+
+                if not item.strong_keep or item.gradient < 2:
+                    continue
 
                 if trans.get("is_new_multiday_carry_today") and item.days_tracked >= 2:
                     if now_ts - last_cd < 600.0:

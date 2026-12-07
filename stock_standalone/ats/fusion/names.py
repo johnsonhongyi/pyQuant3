@@ -79,6 +79,33 @@ def load_names() -> Dict[str, str]:
                 return _CACHE
         except Exception:
             continue
+
+    if len(_CACHE) <= 500:
+        try:
+            import sys_utils
+            raw_map = getattr(sys_utils, "_resolved_name_cache", None)
+            if not isinstance(raw_map, dict) or len(raw_map) <= 500:
+                cached = sys_utils.get_cached_stock_names()
+                if isinstance(cached, (bytes, bytearray)):
+                    raw_map = json.loads(cached.decode("utf-8", errors="replace"))
+                elif isinstance(cached, dict):
+                    raw_map = cached
+            if isinstance(raw_map, dict):
+                for k, v in raw_map.items():
+                    k_str = str(k).strip().split(".")[0]
+                    k_digits = "".join(c for c in k_str if c.isdigit()).zfill(6) if any(c.isdigit() for c in k_str) else k_str
+                    v_str = str(v).strip()
+                    if (
+                        k_digits
+                        and v_str
+                        and not v_str.isdigit()
+                        and v_str != k_digits
+                        and not v_str.startswith("个股_")
+                        and v_str != "未知"
+                    ):
+                        _CACHE[k_digits] = v_str
+        except Exception:
+            pass
     return _CACHE
 
 
