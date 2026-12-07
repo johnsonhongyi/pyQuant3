@@ -285,11 +285,14 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
     is_ladder = (src_s == "每日天梯") or ("每日天梯" in rsn_s)
     is_hot_sector = (src_s in ("龙头突击", "赛道热榜")) or ("龙头突击" in rsn_s)
     is_tide_catch = (
-        (src_s in ("潮汐捕手", "潮汐板块轮转", "多日捕手"))
+        (src_s in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警"))
         or ("潮汐影子确认" in rsn_s)
         or ("板块轮转" in rsn_s)
         or ("新主线起势" in rsn_s)
         or ("多日主升" in rsn_s)
+        or ("退潮警报" in rsn_s)
+        or ("退潮预警" in rsn_s)
+        or ("破位退潮" in rsn_s)
     )
 
     if is_hot_pool and _cls_name(target_p) != "FusionLadderDialog":
@@ -1623,8 +1626,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             or (source == "潮汐捕手" and ("观察带" in reason or "失效<" in reason or "回放测试" in reason))
         ):
             voice_text = _format_tide_voice_text(name, reason)
-        elif source in ("潮汐板块轮转", "多日捕手", "潮汐捕手"):
-            # 捕手多日跟踪、强度热榜轮播与板块轮转：全中文自然语言播报，彻底清洗 G0~G4 / 下划线 / 英文字符
+        elif source in ("潮汐板块轮转", "多日捕手", "潮汐捕手", "潮汐退潮预警"):
+            # 捕手多日跟踪、强度热榜轮播、板块轮转与后半场退潮预警：全中文自然语言播报，彻底清洗 G0~G4 / 下划线 / 英文字符
             txt = str(reason or "")
             for k_g, v_g in (
                 ("G4 主升领涨", "四级主升领涨"),
@@ -1649,6 +1652,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             _KNOWN_HEADS = (
                 "板块轮转", "新主线起势", "多日主升", "去弱淘汰预警",
                 "第一时间挖掘", "多维共振升级", "每日强度跟踪", "强度热榜持续播报",
+                "主线退潮警报", "主线群体退潮警报", "高位退潮预警", "退潮破位警报",
             )
             if any(txt.startswith(h) for h in _KNOWN_HEADS):
                 voice_text = txt

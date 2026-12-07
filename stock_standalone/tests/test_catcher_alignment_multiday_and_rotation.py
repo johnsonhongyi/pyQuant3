@@ -694,3 +694,234 @@ def test_catcher_detail_dialog_preserves_g0_and_high_profit_pullback_tolerance(t
         assert "G0" in dlg.table.item(0, 4).text()
     finally:
         dlg.close()
+
+
+def test_evaluate_stock_ebb_two_levels_and_no_false_positive_on_uptrend():
+    from ats.fusion.catcher_alignment import evaluate_stock_ebb
+
+    # 1. 主升洗盘未破均线 -> 零误报 (ebb_level == 0)
+    lvl0, lbl0, rsn0 = evaluate_stock_ebb(
+        day_pct=6.8, vwap_bias=1.2, structure=62.0, timing=45.0,
+        stock_tier=2, stock_phase=2, sector_follow_strength=75.0, sector_vwap_bias=0.8,
+        drawdown_from_peak_pct=2.0, intraday_pullback_pct=1.8,
+    )
+    assert lvl0 == 0 and lbl0 == "" and rsn0 == ""
+
+    # 2. 高位破均+构序转弱 (类似 12-04 早盘拐点) -> 一级黄灯预警 (ebb_level == 1)
+    lvl1, lbl1, rsn1 = evaluate_stock_ebb(
+        day_pct=-1.5, vwap_bias=-1.3, structure=40.0, timing=28.0,
+        stock_tier=6, stock_phase=3, sector_follow_strength=55.0, sector_vwap_bias=0.1,
+        drawdown_from_peak_pct=4.5, intraday_pullback_pct=3.2,
+    )
+    assert lvl1 == 1 and "退潮预警" in lbl1 and "均" in rsn1 and "_" not in rsn1
+
+    # 3. 破均线且结构破位 (tier=5/phase=4 或深跌破均) -> 二级红灯破位 (ebb_level == 2)
+    lvl2, lbl2, rsn2 = evaluate_stock_ebb(
+        day_pct=-5.8, vwap_bias=-2.8, structure=22.0, timing=18.0,
+        stock_tier=5, stock_phase=4, sector_follow_strength=22.0, sector_vwap_bias=-1.4,
+        drawdown_from_peak_pct=8.5, intraday_pullback_pct=6.1,
+    )
+    assert lvl2 == 2 and "退潮破位" in lbl2 and "结构破位" in rsn2 and "_" not in rsn2
+
+
+def test_sector_rotation_tracker_independent_sector_ebb_without_new_leader():
+    tracker = SectorRotationTracker(confirm_ticks=2, cooldown_sec=300.0)
+    base_ts = 1796600000.0
+    # 建立强势主线光通信 (强度 78)
+    s_strong = [
+        {"sector": "光通信", "score": 82.0, "tier": 2, "peers": 8, "follow_strength": 78.0, "vwap_bias": 1.6, "day_pct": 4.2, "lead_code": "002281", "lead_name": "光迅科技", "lead_pct": 8.0, "lead_px": 125.0},
+        {"sector": "算力", "score": 60.0, "tier": 3, "peers": 5, "follow_strength": 55.0, "vwap_bias": 0.4, "day_pct": 1.5, "lead_code": "300502", "lead_name": "新易盛", "lead_pct": 3.0, "lead_px": 220.0},
+    ]
+    assert tracker.step("2026-12-04", base_ts, s_strong) == []
+    tracker.step("2026-12-04", base_ts + 20, s_strong)
+
+    # 无新主线接力（全市场普跌），光通信连续两帧骤降至降温/失效 -> 必须独立触发 SECTOR_EBB
+    s_weak = [
+        {"sector": "银行", "score": 45.0, "tier": 3, "peers": 4, "follow_strength": 42.0, "vwap_bias": -0.2, "day_pct": -0.3, "lead_code": "600000", "lead_name": "浦发银行", "lead_pct": 0.5, "lead_px": 10.0},
+        {"sector": "光通信", "score": 25.0, "tier": 5, "peers": 2, "follow_strength": 24.0, "vwap_bias": -1.6, "day_pct": -3.8, "lead_code": "002281", "lead_name": "光迅科技", "lead_pct": -5.0, "lead_px": 115.0},
+    ]
+    assert tracker.step("2026-12-04", base_ts + 40, s_weak) == []
+    evts = tracker.step("2026-12-04", base_ts + 60, s_weak)
+    ebb_evts = [e for e in evts if e["kind"] == "SECTOR_EBB"]
+    assert len(ebb_evts) == 1
+    assert ebb_evts[0]["new_sector"] == "光通信"
+    assert "主线退潮警报" in ebb_evts[0]["message"]
+
+
+def test_group_ebb_and_watched_stocks_broadcast_pure_chinese_and_locate(monkeypatch, tmp_path):
+    import re
+    from ats.alert_notifier import activate_and_locate_target_window, get_alert_notifier
+
+    app = _get_app()
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "g_ebb.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+
+    # 3 只关注强股（光迅、天孚、盛科）即使分属不同子板块标签，在 watched_codes 中同步破均转弱 -> 触发 GROUP_EBB_WARN
+    frame = {
+        "day": today,
+        "codes": ("002281", "300394", "688702"),
+        "names": ("光迅科技", "天孚通信", "盛科通信"),
+        "sectors": ("量子科技", "光模块", "网络安全"),
+        "groups": (np.array([0], dtype=np.int32), np.array([1], dtype=np.int32), np.array([2], dtype=np.int32)),
+        "stock_ids": np.array([0, 1, 2], dtype=np.int32),
+        "sector_ids": np.array([0, 1, 2], dtype=np.int32),
+        "latest": 1,
+        "prices": np.array([[120.0, 150.0, 230.0], [111.0, 140.0, 221.0]], dtype=np.float32),
+        "day_pct_stock": np.array([[1.0, 1.0, 1.0], [-5.8, -6.2, -3.5]], dtype=np.float32),
+        "vwap_bias_stock": np.array([[0.3, 0.2, 0.1], [-2.8, -3.1, -2.0]], dtype=np.float32),
+        "cum_strength": np.array([[0.5, 0.4, 0.3], [-2.5, -2.9, -1.8]], dtype=np.float32),
+        "stock_score": np.array([[55.0, 52.0, 50.0], [20.0, 18.0, 25.0]], dtype=np.float32),
+        "stock_structure": np.array([[52.0, 50.0, 48.0], [20.0, 18.0, 26.0]], dtype=np.float32),
+        "stock_timing": np.array([[50.0, 48.0, 45.0], [18.0, 16.0, 22.0]], dtype=np.float32),
+        "stock_tier": np.array([[2, 2, 2], [5, 5, 5]], dtype=np.uint8),
+        "stock_phase": np.array([[2, 2, 2], [4, 4, 4]], dtype=np.uint8),
+        "stock_first": np.array([[0, 0, 0], [0, 0, 0]], dtype=np.int16),
+        "sector_score": np.array([[65.0, 62.0, 60.0], [22.0, 20.0, 25.0]], dtype=np.float32),
+        "sector_tier": np.array([[2, 2, 2], [5, 5, 5]], dtype=np.uint8),
+        "sector_peers": np.array([[6, 6, 5], [2, 1, 2]], dtype=np.int16),
+        "sector_follow": np.array([[True, True, True], [False, False, False]], dtype=bool),
+        "day_pct": np.array([[1.5, 1.2, 1.0], [-3.2, -3.5, -2.8]], dtype=np.float32),
+        "vwap_bias": np.array([[0.8, 0.6, 0.5], [-1.5, -1.8, -1.2]], dtype=np.float32),
+        "sector_lead": np.array([[0, 1, 2], [0, 1, 2]], dtype=np.int32),
+    }
+    res = eng.update_tide_frame(
+        frame, 1, now=now, allow_disk_hot_pool=False,
+        watched_codes={"002281", "300394", "688702"},
+    )
+    ebbs = res.get("ebb_events") or []
+    assert any(e["kind"] == "GROUP_EBB_WARN" and e["count"] == 3 for e in ebbs)
+
+    # 通过真实 AlertNotifier 验证纯中文播报 + 跳转定位 MarketTideDialog
+    notifier = get_alert_notifier()
+    notifier._is_shutdown = False
+    notifier._shutting_down = False
+    notifier._voice_stop_event.clear()
+    spoken = []
+    monkeypatch.setattr(notifier, "_speak_text", lambda txt, **_kw: spoken.append(txt))
+    monkeypatch.setattr(notifier, "is_voice_enabled", lambda: True)
+    monkeypatch.setattr(notifier, "is_toast_enabled", lambda: False)
+
+    bc = CatcherBroadcaster(notifier_provider=lambda: notifier, bypass_session_check=True)
+    notifier._is_busy = False
+    notifier._queue_callback_scheduled = False
+    notifier._notify_queue.clear()
+    sent = bc.process_updates([], [], eng, ebb_events=[ebbs[0]], now=now, is_force=True)
+    app.processEvents()
+    assert len(sent) == 1 and sent[0]["kind"] == "GROUP_EBB_WARN"
+    assert len(spoken) == 1
+    assert "群体退潮" in spoken[0] and "_" not in spoken[0]
+    assert not re.search(r"[a-zA-Z]", spoken[0]), f"含英文: {spoken[0]}"
+
+    called = []
+    class _FakeTideDlg:
+        def isVisible(self):
+            return True
+        def locate_stock_in_table(self, code, auto_popup=False, reason=""):
+            called.append((code, reason))
+    _FakeTideDlg.__name__ = "MarketTideDialog"
+    activate_and_locate_target_window(_FakeTideDlg(), code="002281", reason=sent[0]["reason"], source="潮汐退潮预警")
+    assert len(called) == 1 and called[0][0] == "002281"
+
+
+def test_broadcaster_ebb_early_upgrades_to_break_without_duplicate_evict(tmp_path):
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "upg_ebb.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    captured = []
+
+    class _FakeNotifier:
+        _notify_queue = ()
+        def notify_special_signal(self, **kwargs):
+            captured.append(kwargs)
+            return True
+
+    bc = CatcherBroadcaster(notifier_provider=lambda: _FakeNotifier(), bypass_session_check=True)
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day="2026-12-03", ts=now - 86400,
+        price=120.0, day_pct=6.8, sector="光通信", sector_follow_strength=76.0,
+        sources=["tide", "hot_pool"], gradient=3, gradient_label="G3 共振确认", strong_keep=True,
+    )
+
+    # 1. t=0 先发一级黄灯锁盈预警
+    s1 = bc.process_updates(
+        [], [], eng,
+        ebb_events=[{
+            "kind": "EBB_EARLY_WARN", "code": "002281", "name": "光迅科技",
+            "day": today, "ts": now, "vwap_bias": -1.3, "day_pct": -1.5, "ebb_reason": "高位破均-1.3%·构序转弱",
+        }],
+        now=now,
+    )
+    assert len(s1) == 1 and s1[0]["kind"] == "EBB_EARLY_WARN"
+
+    # 2. t+60s 恶化为二级红灯破位，且伴随 G3->G0 淘汰跃迁：红灯立即升级播报，同周期去重跳过 WEAK_EVICT_WARN
+    _, trans_evict = ledger.upsert_observation(
+        code="002281", name="光迅科技", day=today, ts=now + 60,
+        price=111.8, day_pct=-6.8, sector="光通信", sector_follow_strength=22.0,
+        sources=["tide"], gradient=0, gradient_label="G0 走弱淘汰", strong_keep=False, broken=True,
+    )
+    s2 = bc.process_updates(
+        [], [trans_evict], eng,
+        ebb_events=[{
+            "kind": "EBB_BREAK_WARN", "code": "002281", "name": "光迅科技",
+            "day": today, "ts": now + 60, "vwap_bias": -4.2, "day_pct": -6.8, "ebb_reason": "破均线-4.2%·结构破位",
+        }],
+        now=now + 60,
+    )
+    assert [x["kind"] for x in s2] == ["EBB_BREAK_WARN"]
+    assert "退潮破位警报" in captured[-1]["reason"]
+
+
+def test_multiday_replay_test_alert_triggers_ebb_warning_on_selected_stocks(tmp_path, monkeypatch):
+    from ats.ui.market_tide_dialog import MarketTideDialog
+    import ats.alert_notifier as an_mod
+
+    _get_app()
+    captured = []
+
+    class _FakeNotifier:
+        _notify_queue = ()
+        def notify_special_signal(self, **kwargs):
+            captured.append(kwargs)
+            return True
+
+    class _DummySource:
+        root = None
+        path = None
+        include_industry = True
+        enable_tdx = False
+        memory_cache_provider = None
+        def available_days(self):
+            return ("2026-12-04",)
+        def refresh(self, day="", frame=None, force_snapshot=False):
+            return ("2026-12-04",), frame
+        def release_memory(self):
+            pass
+
+    monkeypatch.setattr(an_mod.AlertNotifier, "get_instance", staticmethod(lambda: _FakeNotifier()))
+    dlg = MarketTideDialog(source=_DummySource(), config_storage_path=str(tmp_path / "mt_ebb.json"))
+    try:
+        dlg.voice_alert_btn.setChecked(True)
+        dlg.plot.selected_stocks = [0, 1]
+        d = {
+            "day": "2026-12-04",
+            "codes": ("002281", "300394"),
+            "names": ("光迅科技", "天孚通信"),
+            "sectors": ("光通信",),
+            "prices": np.array([[120.0, 160.0], [112.0, 144.0]], dtype=np.float32),
+            "day_pct_stock": np.array([[1.0, 2.0], [-6.5, -8.2]], dtype=np.float32),
+            "vwap_bias_stock": np.array([[0.4, 0.6], [-4.1, -5.0]], dtype=np.float32),
+            "stock_structure": np.array([[55.0, 58.0], [18.0, 16.0]], dtype=np.float32),
+            "stock_timing": np.array([[45.0, 48.0], [16.0, 17.0]], dtype=np.float32),
+            "stock_tier": np.array([[2, 2], [5, 5]], dtype=np.uint8),
+            "stock_phase": np.array([[2, 2], [4, 4]], dtype=np.uint8),
+        }
+        assert dlg._maybe_trigger_multiday_test_alert(d, 1) is True
+        assert len(captured) == 1
+        assert captured[0]["source"] == "潮汐退潮预警"
+        assert "群体退潮" in captured[0]["reason"]
+        assert captured[0]["silent"] is False
+    finally:
+        dlg.close()

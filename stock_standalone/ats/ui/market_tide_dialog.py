@@ -1273,6 +1273,7 @@ class FlatStockOverlayWidget(QWidget):
         self._hover_tick_x: Optional[float] = None
         self._hover_idx: Optional[int] = None
         self._stock_hit_items: List[Tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        self._ebb_marker_cache: Dict[Tuple[Any, ...], Tuple[Optional[int], int, int]] = {}
 
     def ensure_initial_placement(self):
         if self._placed:
@@ -1635,6 +1636,80 @@ class FlatStockOverlayWidget(QWidget):
             head = f'时刻 {best_label}\n' if best_label else ''
             QToolTip.showText(global_pt, head + '\n'.join(lines), self)
 
+    def _eval_stock_ebb_markers(
+        self, d: dict, plotOwner: 'TidePlot', stock: int, stock_ticks: np.ndarray
+    ) -> Tuple[Optional[int], int, int]:
+        """严格因果扫描当前日内拐点：返回 (首次退潮tick, 首次级别, 当前末端级别)。"""
+        if d is None or not len(stock_ticks):
+            return None, 0, 0
+        key = (
+            id(d),
+            int(d.get('version', 0)),
+            int(plotOwner.slot),
+            int(plotOwner._plot_slot),
+            int(plotOwner._day_start),
+            int(stock),
+        )
+        cached = self._ebb_marker_cache.get(key)
+        if cached is not None:
+            return cached
+        prices_m = d.get('prices')
+        pct_m = d.get('day_pct_stock')
+        vb_m = d.get('vwap_bias_stock')
+        if prices_m is None or pct_m is None or vb_m is None or stock >= prices_m.shape[1]:
+            return None, 0, 0
+        st_m = d.get('stock_structure')
+        tm_m = d.get('stock_timing')
+        tr_m = d.get('stock_tier')
+        ph_m = d.get('stock_phase')
+        day_start = int(plotOwner._day_start)
+        max_slot = min(int(plotOwner.slot), prices_m.shape[0] - 1)
+        from ats.fusion.catcher_alignment import evaluate_stock_ebb
+
+        first_tick: Optional[int] = None
+        first_lvl = 0
+        cur_lvl = 0
+        run_peak = 0.0
+        for tk in stock_ticks:
+            t_int = int(tk)
+            if t_int < day_start:
+                continue
+            ls = t_int - day_start
+            if ls < 0 or ls > max_slot:
+                continue
+            px = float(prices_m[ls, stock])
+            if not np.isfinite(px) or px <= 0.0:
+                continue
+            if px > run_peak:
+                run_peak = px
+            ipb = ((run_peak - px) / run_peak * 100.0) if (run_peak > px and run_peak > 0.0) else 0.0
+            dp = float(pct_m[ls, stock])
+            vb = float(vb_m[ls, stock])
+            if not (np.isfinite(dp) and np.isfinite(vb)):
+                continue
+            st = float(st_m[ls, stock]) if st_m is not None else 50.0
+            tm = float(tm_m[ls, stock]) if tm_m is not None else 50.0
+            tier = int(tr_m[ls, stock]) if tr_m is not None else 0
+            phase = int(ph_m[ls, stock]) if ph_m is not None else 0
+            lvl, _, _ = evaluate_stock_ebb(
+                day_pct=dp,
+                vwap_bias=vb,
+                structure=st,
+                timing=tm,
+                stock_tier=tier,
+                stock_phase=phase,
+                intraday_pullback_pct=ipb,
+            )
+            cur_lvl = lvl
+            if first_tick is None and lvl >= 1:
+                first_tick = t_int
+                first_lvl = lvl
+        if len(self._ebb_marker_cache) > 64:
+            self._ebb_marker_cache.clear()
+        res = (first_tick, first_lvl, cur_lvl)
+        self._ebb_marker_cache[key] = res
+        return res
+
     def paintEvent(self, event):
         plot = self._plot
         d = plot.data
@@ -1769,6 +1844,7 @@ class FlatStockOverlayWidget(QWidget):
             # 曲线绘制
             self._stock_hit_items = []
             endpoints = {}
+            stock_cur_ebb: Dict[int, int] = {}
             p.save()
             p.setClipRect(chart.adjusted(1, 1, -1, -1))
             for stock, full_values in stock_curves.items():
@@ -1780,6 +1856,9 @@ class FlatStockOverlayWidget(QWidget):
                 sx = chart.left() + chart.width() * stock_ticks / max(1, plot._time_span)
                 sy = chart.bottom() - 4.0 - (chart.height() - 8.0) * (values - low) / span
                 self._stock_hit_items.append((stock, sx, sy, valid, values))
+                ebb_tick, ebb_first_lvl, cur_ebb_lvl = self._eval_stock_ebb_markers(d, plot, stock, stock_ticks)
+                stock_cur_ebb[stock] = cur_ebb_lvl
+                ebb_pt = None
                 path, started = QPainterPath(), False
                 for i, tick in enumerate(stock_ticks):
                     if not valid[i] or (i > 0 and not edges[i - 1]):
@@ -1791,6 +1870,8 @@ class FlatStockOverlayWidget(QWidget):
                         else:
                             path.moveTo(pt)
                             started = True
+                        if ebb_tick is not None and int(tick) == ebb_tick:
+                            ebb_pt = pt
                         endpoints[stock] = (pt, int(tick), float(values[i]))
                 color_hex, pinned = plot._stock_overlay_style(stock)
                 color = QColor(color_hex)
@@ -1802,6 +1883,16 @@ class FlatStockOverlayWidget(QWidget):
                     p.setPen(QPen(color, 1.1, Qt.PenStyle.DashLine))
                     for a, za, b, zb in opening_bridges(stock_ticks, values, plot._plot_slot):
                         p.drawLine(point(a, za), point(b, zb))
+                if ebb_pt is not None:
+                    tri = QPainterPath()
+                    cx, cy = ebb_pt.x(), ebb_pt.y() - 5.0
+                    tri.moveTo(cx, cy + 5.0)
+                    tri.lineTo(cx - 4.5, cy - 3.5)
+                    tri.lineTo(cx + 4.5, cy - 3.5)
+                    tri.closeSubpath()
+                    p.setPen(QPen(QColor('#ffffff'), 0.9))
+                    p.setBrush(QColor('#ef4444' if ebb_first_lvl >= 2 else '#f59e0b'))
+                    p.drawPath(tri)
                 if stock in endpoints:
                     pt_end, _tk_end, _v_end = endpoints[stock]
                     p.setPen(QPen(QColor('#ffffff'), 1.0))
@@ -1824,11 +1915,13 @@ class FlatStockOverlayWidget(QWidget):
                 color_hex, pinned = plot._stock_overlay_style(stock)
                 name = str(names[stock]) if 0 <= stock < len(names) and names[stock] else str(codes[stock])
                 mark = '📌' if pinned else '⚡'
+                cur_ebb = stock_cur_ebb.get(stock, 0)
+                ebb_tag = ' 🔴破位' if cur_ebb >= 2 else (' 🟡退潮' if cur_ebb == 1 else '')
                 items.append(dict(
                     key=('stock', str(codes[stock])),
                     x=float(min(chart.right() - 120.0, max(chart.left() + 8.0, pt_end.x()))),
                     y=float(pt_end.y()),
-                    title=f'{mark}{name}',
+                    title=f'{mark}{name}{ebb_tag}',
                     value=f'{v_end:+.1f}%' if np.isfinite(v_end) else '—',
                     color=color_hex,
                     leader=(Qt.PenStyle.SolidLine if pinned else Qt.PenStyle.DotLine) if stock in endpoints else None,
@@ -6287,7 +6380,116 @@ class MarketTideDialog(QDialog):
             self.status.setText('已关闭多日回放语音报警弹窗测试')
 
     def _maybe_trigger_multiday_test_alert(self, d: dict, slot: int) -> bool:
-        """多日回放播放时触发潮汐 3D 语音报警弹窗测试（受去重冷却及主窗“语音报警”开关控制）。"""
+        """多日回放播放时触发潮汐 3D 语音报警弹窗测试（含起势买点与后半场退潮识别）。"""
+        day = str(d.get('day') or '')
+        codes = d.get('codes') or ()
+        names = d.get('names') or ()
+        prices_m = d.get('prices')
+        pct_m = d.get('day_pct_stock')
+        vb_m = d.get('vwap_bias_stock')
+        watch_indices: List[int] = []
+        seen_w = set()
+        for s_idx in getattr(self.plot, 'selected_stocks', ()):
+            si = int(s_idx)
+            if 0 <= si < len(codes) and si not in seen_w:
+                seen_w.add(si)
+                watch_indices.append(si)
+        fav_codes = {
+            str(c).strip().zfill(6)
+            for c in (*getattr(self, '_tide_favorite_codes', ()), *getattr(self, '_overlay_stock_codes', ()))
+            if c
+        }
+        if fav_codes and codes:
+            for si, raw_c in enumerate(codes):
+                if str(raw_c).strip().zfill(6) in fav_codes and si not in seen_w:
+                    seen_w.add(si)
+                    watch_indices.append(si)
+
+        if watch_indices and prices_m is not None and pct_m is not None and vb_m is not None and 0 <= int(slot) < len(prices_m):
+            try:
+                from ats.fusion.catcher_alignment import evaluate_stock_ebb
+                st_m = d.get('stock_structure')
+                tm_m = d.get('stock_timing')
+                tr_m = d.get('stock_tier')
+                ph_m = d.get('stock_phase')
+                s_slot = int(slot)
+                ebb_hits = []
+                for si in watch_indices:
+                    px = float(prices_m[s_slot, si])
+                    dp = float(pct_m[s_slot, si])
+                    vb = float(vb_m[s_slot, si])
+                    if not (np.isfinite(px) and px > 0.0 and np.isfinite(dp) and np.isfinite(vb)):
+                        continue
+                    col_slice = prices_m[: s_slot + 1, si]
+                    fin_m = np.isfinite(col_slice) & (col_slice > 0)
+                    pk_px = float(np.max(col_slice[fin_m])) if np.any(fin_m) else px
+                    ipb = ((pk_px - px) / pk_px * 100.0) if (pk_px > px and pk_px > 0.0) else 0.0
+                    st_v = float(st_m[s_slot, si]) if st_m is not None else 50.0
+                    tm_v = float(tm_m[s_slot, si]) if tm_m is not None else 50.0
+                    tr_v = int(tr_m[s_slot, si]) if tr_m is not None else 0
+                    ph_v = int(ph_m[s_slot, si]) if ph_m is not None else 0
+                    lvl, lbl, rsn = evaluate_stock_ebb(
+                        day_pct=dp, vwap_bias=vb, structure=st_v, timing=tm_v,
+                        stock_tier=tr_v, stock_phase=ph_v, intraday_pullback_pct=ipb,
+                    )
+                    if lvl >= 1:
+                        c_str = str(codes[si]).strip().zfill(6)
+                        n_str = str(names[si]).strip() if si < len(names) and names[si] else c_str
+                        ebb_hits.append((c_str, n_str, px, dp, vb, lvl, lbl, rsn))
+                if ebb_hits:
+                    from ats.alert_notifier import AlertNotifier
+                    notifier = AlertNotifier.get_instance()
+                    if len(getattr(notifier, '_notify_queue', ())) < 3:
+                        avg_vb = float(np.mean([h[4] for h in ebb_hits]))
+                        if len(ebb_hits) >= 2 and (any(h[5] >= 2 for h in ebb_hits) or avg_vb <= -1.2):
+                            last_g = self._multiday_alert_seen.get((day, 'GROUP_EBB'))
+                            if last_g is None or abs(s_slot - last_g) >= 30:
+                                ordered_h = sorted(ebb_hits, key=lambda h: (-h[5], h[4]))
+                                names_cn = '、'.join(h[1] for h in ordered_h[:3])
+                                reason = (
+                                    f"主线群体退潮警报，重点关注{len(ordered_h)}只同步破均转弱，"
+                                    f"包括{names_cn}，平均距均{avg_vb:+.1f}% | 回放测试 {day} {minute_label(s_slot)}"
+                                )
+                                notifier.notify_special_signal(
+                                    code=ordered_h[0][0],
+                                    name=f"群体退潮·{ordered_h[0][1]}",
+                                    reason=reason,
+                                    score=95.0,
+                                    win_rate='回放退潮',
+                                    parent=self,
+                                    source='潮汐退潮预警',
+                                    alert_only=True,
+                                    is_force=True,
+                                    silent=not self.is_voice_alert_enabled(),
+                                )
+                                self._multiday_alert_seen[(day, 'GROUP_EBB')] = s_slot
+                                return True
+                        worst = sorted(ebb_hits, key=lambda h: (-h[5], h[4]))[0]
+                        w_key = (day, f'EBB:{worst[0]}')
+                        last_w = self._multiday_alert_seen.get(w_key)
+                        if last_w is None or abs(s_slot - last_w) >= 30:
+                            prefix = '退潮破位警报' if worst[5] >= 2 else '高位退潮预警'
+                            reason = (
+                                f"{prefix}，{worst[1]}({worst[0]})距均{worst[4]:+.1f}%，"
+                                f"当日涨幅{worst[3]:+.1f}%，{worst[7]} | 回放测试 {day} {minute_label(s_slot)}"
+                            )
+                            notifier.notify_special_signal(
+                                code=worst[0],
+                                name=worst[1],
+                                reason=reason,
+                                score=93.0 if worst[5] >= 2 else 88.0,
+                                win_rate='回放退潮',
+                                parent=self,
+                                source='潮汐退潮预警',
+                                alert_only=True,
+                                is_force=True,
+                                silent=not self.is_voice_alert_enabled(),
+                            )
+                            self._multiday_alert_seen[w_key] = s_slot
+                            return True
+            except Exception as exc:
+                log.debug('多日回放退潮报警检测失败: %s', exc)
+
         items = getattr(self.catch_strip, 'items', None) or ()
         candidate = next(
             (it for it in items if it.get('lead_code') and it.get('shadow_label')),
@@ -6749,10 +6951,21 @@ class MarketTideDialog(QDialog):
                 )
                 from ats.fusion.catcher_alignment import CatcherAlignmentEngine
                 align_eng = CatcherAlignmentEngine.get_instance()
+                codes_d = frame.get('codes') or ()
+                watched_codes = {
+                    str(c).strip().zfill(6)
+                    for c in (*getattr(self, '_tide_favorite_codes', ()), *getattr(self, '_overlay_stock_codes', ()))
+                    if c
+                }
+                for s_idx in getattr(self.plot, 'selected_stocks', ()):
+                    si = int(s_idx)
+                    if 0 <= si < len(codes_d):
+                        watched_codes.add(str(codes_d[si]).strip().zfill(6))
                 align_res = align_eng.update_tide_frame(
                     frame,
                     int(frame.get('latest', 0)),
                     is_replay=not is_live_today,
+                    watched_codes=watched_codes,
                 )
                 if is_live_today:
                     from ats.fusion.catcher_broadcaster import CatcherBroadcaster
@@ -6761,6 +6974,7 @@ class MarketTideDialog(QDialog):
                         align_res.get('rotation_events', ()),
                         align_res.get('stock_transitions', ()),
                         align_eng,
+                        ebb_events=align_res.get('ebb_events', ()),
                         parent=self,
                     )
                     bc.tick_hot_rank_broadcast(align_eng, parent=self)

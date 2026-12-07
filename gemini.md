@@ -1,5 +1,22 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-07 15:15 【方案第34步：潮汐后半场退潮识别、两级锁盈/破位预警、主线群体退潮语音弹窗与多日回放闭环】(`stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/fusion/catcher_broadcaster.py`, `stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
+- [x] **【个股两级退潮因果识别与主线独立退潮通道】**（`ats/fusion/catcher_alignment.py`）：
+  - 新增纯因果判定 `evaluate_stock_ebb()`（`0` 正常 / `1 🟡退潮预警` / `2 🔴退潮破位`），并在 `TrackedCatchItem`、`get_stock_alignment()` 与 `CatcherMultiDayLedger.compute_stats()` 中记录退潮等级、标签、理由与 `ebb_warn_count`；
+  - `SectorRotationTracker` 新增独立主线退潮通道 `SECTOR_EBB`（无需等待新主线接力即可单独触发：前主线跌入 `tier in (4,5)` 或 `fs<=35.0` 且 `peak_fs - fs >= 22.0` 伴随 `vb <= -0.45` 或 `dp <= -1.2`，连续 `confirm_ticks` 帧确认）并更新 `get_latest_rotation_text()`；
+  - `CatcherAlignmentEngine.update_tide_frame(..., watched_codes=None)` 联合盯防 `tracked_codes | watch_set`，输出 `EBB_EARLY_WARN`、`EBB_BREAK_WARN` 及 `GROUP_EBB_WARN`（主线/关注组 `>=2` 只同步退潮）；`CatcherMultiDayLedger._write_atomic()` 增加 `_io_lock` 消除 Windows 并发 `os.replace` `[WinError 5]` 冲突。
+- [x] **【退潮分级冷却语音播报与点击定位路由】**（`ats/fusion/catcher_broadcaster.py`, `ats/alert_notifier.py`）：
+  - `CatcherBroadcaster` 新增按 `(code_or_group, level_key)` 独立冷却的 `_last_ebb_cd`（`EBB_EARLY_WARN` -> `EBB_BREAK_WARN` 升级即时播报；`GROUP_EBB_WARN` 冷却 600s；900s 内若已播 `EBB_BREAK_WARN` 则抑制重复 `WEAK_EVICT_WARN`），以 `source="潮汐退潮预警"` 播报纯中文预警/破位通知；
+  - `AlertNotifier` 扩充 `"潮汐退潮预警"` 与退潮中文前缀至纯中文捕手语音分支，并将点击定位接入 `MarketTideDialog`。
+- [x] **【个股走势叠加 ▼ 拐点标注、多日回放退潮播报与捕手列表展示】**（`ats/ui/market_tide_dialog.py`, `ats/ui/market_tide_stock_catch.py`）：
+  - `FlatStockOverlayWidget` 新增 `_eval_stock_ebb_markers()`（带 `_ebb_marker_cache` O(1) 缓存），在分时叠加图首个日内退潮拐点因果绘制倒三角 `▼` 并在尾部标签追加 `🟡退潮` / `🔴破位`；
+  - `MarketTideDialog._received()` 传入 `watched_codes`（自选重点池与叠加/选中股）与 `ebb_events`；`_maybe_trigger_multiday_test_alert()` 在多日回放时优先触发 `GROUP_EBB_WARN` / 单股退潮提醒（30 槽去重）；
+  - `StockCatchModel` 第 19 列（盈利状态）优先高亮显示退潮预警/破位标签及详情悬停提示。
+- [x] **【3日真实分钟缓存实证、单帧耗时与全链路回归验证（最后一次 `.py` 编辑后）】**：
+  - 实盘回测复现（`2026-12-03`~`12-07`，`watched_codes={'002281','300394','688702'}`）：`12-03` 白天主升零误报（仅 `14:49` 提示 `002281` `123.00`/`688702` 尾盘破位）；`12-04` 爆发前早盘即触发 `CPO概念` `SECTOR_EBB`、`300394 天孚通信` `09:56` `EBB_BREAK_WARN`（`158.10` vs `12-07` 收 `131.72`）、`002281 光迅科技` `10:41`/`10:44` 两级预警（`121.76`/`120.77` vs `105.94`）、`688702 盛科通信` `10:47` 破位（`232.71` vs `223.01`）及 `GROUP_EBB_WARN`；`12-07` 早盘继续及时跟进；
+  - 性能与静态检查：`update_tide_frame` 5,582 股实盘单帧含 `watched_codes` 耗时 **`24.34 ms`**；6 个涉及 `.py` 文件与 `gemini.md` UTF-8（无 BOM）及 `py_compile` 全部通过；
+  - 4 套回归（含新增 5 项单测）全部通过：`test_catcher_alignment_multiday_and_rotation.py` + `test_market_tide_foundation.py`（**24 passed**）、4 套 UI/通知套件（**25 passed**）、`test_market_tide_live_pipeline.py` + `test_unified_ledger_and_exit_guard.py` + `test_perf_bottleneck_fixes.py`（**49 passed**）、`test_market_tide_ui_and_perf.py -k "test_ats_tide_startup_dock_button_wakeup_and_reopen or test_open_low"`（**2 passed**），合计 **100 passed, 0 failed**。
+
 ## 2026-12-07 14:52 【方案第33步：潮汐捕手全链路真闭环修复与 10 日标杆股实证达标】(`stock_standalone/ats/fusion/tide_discovery.py`, `stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/fusion/catcher_backfill.py`, `stock_standalone/ats/fusion/catcher_broadcaster.py`, `stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/ats/ui/catcher_stock_detail_dialog.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
 - [x] **【修复 5 项全链路阻断缺陷】**：
   - **热榜跨进程读取断链**（`catcher_alignment.py`, `catcher_backfill.py`）：修复 `_read_external_engines` 导入不存在 `hot_pool_state_path` 导致 ATS 跨进程 `ImportError` 被吞的问题，改为 `_resolve_hot_pool_dirs` + `load_hot_pool_ui_state`；`catcher_backfill.py` 优先走 `load_hot_pool_ui_state`（兼容 RAMDisk 与 `snapshot_codec`）并保留 JSON 测试兜底；

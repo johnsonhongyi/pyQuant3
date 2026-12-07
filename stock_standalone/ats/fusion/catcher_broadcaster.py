@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ats.fusion.adapter import in_trading_session, today_str
 from ats.fusion.catcher_alignment import CatcherAlignmentEngine, GRADIENT_LABELS
@@ -50,6 +50,7 @@ class CatcherBroadcaster:
         self._last_rotation_global_ts: float = 0.0
         self._rotation_cursor: int = 0
         self._last_multiday_step: Dict[str, int] = {}
+        self._last_ebb_cd: Dict[Tuple[str, str], float] = {}
 
     def _get_notifier(self) -> Any:
         if self._notifier_provider is not None:
@@ -75,6 +76,7 @@ class CatcherBroadcaster:
             self._last_rotation_global_ts = 0.0
             self._rotation_cursor = 0
             self._last_multiday_step.clear()
+            self._last_ebb_cd.clear()
 
     def _dispatch(
         self,
@@ -131,6 +133,7 @@ class CatcherBroadcaster:
         stock_transitions: List[Dict[str, Any]],
         engine: Optional[CatcherAlignmentEngine] = None,
         *,
+        ebb_events: Optional[List[Dict[str, Any]]] = None,
         now: Optional[float] = None,
         parent: Any = None,
         is_force: bool = False,
@@ -145,32 +148,112 @@ class CatcherBroadcaster:
         with self._lock:
             self._reset_if_new_day(day)
 
-            # 1. 板块轮转与新主线起势语音报警（最高优先级）
+            # 1. 板块轮转、新主线起势与独立主线退潮语音报警（最高优先级）
             for evt in (rotation_events or ()):
                 new_sec = str(evt.get("new_sector") or "")
                 lead_code = str(evt.get("lead_code") or "000001").zfill(6)
-                lead_name = str(evt.get("lead_name") or new_sec)
                 fs = float(evt.get("follow_strength") or 0.0)
                 msg = str(evt.get("message") or "").strip()
                 if not new_sec or not msg:
                     continue
-                kind_tag = "板块轮转" if evt.get("kind") == "SECTOR_ROTATION" else "新主线起势"
-                reason = f"【{kind_tag}】新主线:{new_sec} | 强度{fs:.0f} | {msg} | 仅供人工观察"
+                evt_kind = str(evt.get("kind") or "")
+                if evt_kind == "SECTOR_EBB":
+                    kind_tag = "主线退潮"
+                    reason = msg if "主线退潮警报" in msg else f"【{kind_tag}】{new_sec} | 强度{fs:.0f} | {msg} | 仅供人工观察"
+                    src_name = "潮汐退潮预警"
+                    sc_val = 96.0
+                    wr_val = "主线退潮"
+                else:
+                    kind_tag = "板块轮转" if evt_kind == "SECTOR_ROTATION" else "新主线起势"
+                    reason = f"【{kind_tag}】新主线:{new_sec} | 强度{fs:.0f} | {msg} | 仅供人工观察"
+                    src_name = "潮汐板块轮转"
+                    sc_val = 95.0
+                    wr_val = "板块轮转"
                 record = self._dispatch(
                     code=lead_code,
                     name=f"{kind_tag}·{new_sec}",
                     reason=reason,
-                    score=95.0,
-                    source="潮汐板块轮转",
-                    win_rate="板块轮转",
+                    score=sc_val,
+                    source=src_name,
+                    win_rate=wr_val,
                     parent=parent,
                     now_ts=now_ts,
                     is_high_priority=True,
                     is_force=is_force,
                 )
                 if record is not None:
-                    record["kind"] = evt.get("kind")
+                    record["kind"] = evt_kind
                     sent.append(record)
+
+            # 1.5 后半场群体退潮与两级个股退潮（黄灯锁盈 / 红灯破位，允许同股由黄灯升级为红灯立即播报）
+            ordered_ebbs = sorted(
+                (ebb_events or ()),
+                key=lambda e: 0 if e.get("kind") == "GROUP_EBB_WARN" else (1 if e.get("kind") == "EBB_BREAK_WARN" else 2),
+            )
+            for evt in ordered_ebbs:
+                ekind = str(evt.get("kind") or "")
+                if ekind == "GROUP_EBB_WARN":
+                    grp_key = str(evt.get("group_key") or evt.get("sector") or "WATCH")
+                    last_ecd = self._last_ebb_cd.get((grp_key, "GROUP_EBB_WARN"), 0.0)
+                    if (now_ts - last_ecd) < 600.0:
+                        continue
+                    sec = str(evt.get("sector") or "主线关注")
+                    cnt = int(evt.get("count") or 2)
+                    names_cn = str(evt.get("names_cn") or evt.get("name") or "")
+                    avg_vb = float(evt.get("avg_vwap_bias") or 0.0)
+                    lead_code = str(evt.get("code") or "000001").zfill(6)
+                    reason = f"主线群体退潮警报，{sec}等{cnt}只关注强股同步破均转弱，包括{names_cn}，平均距均{avg_vb:+.1f}%，注意高位锁盈防守"
+                    rec = self._dispatch(
+                        code=lead_code,
+                        name=f"群体退潮·{sec}",
+                        reason=reason,
+                        score=95.0,
+                        source="潮汐退潮预警",
+                        win_rate="群体退潮",
+                        parent=parent,
+                        now_ts=now_ts,
+                        is_high_priority=True,
+                        is_force=is_force,
+                    )
+                    if rec is not None:
+                        rec["kind"] = "GROUP_EBB_WARN"
+                        self._last_ebb_cd[(grp_key, "GROUP_EBB_WARN")] = now_ts
+                        sent.append(rec)
+                elif ekind in ("EBB_BREAK_WARN", "EBB_EARLY_WARN"):
+                    ecode = str(evt.get("code") or "").zfill(6)
+                    if not ecode:
+                        continue
+                    last_ecd = self._last_ebb_cd.get((ecode, ekind), 0.0)
+                    if (now_ts - last_ecd) < 900.0:
+                        continue
+                    ename = str(evt.get("name") or ecode)
+                    vb = float(evt.get("vwap_bias") or 0.0)
+                    dp = float(evt.get("day_pct") or 0.0)
+                    ebb_rsn = str(evt.get("ebb_reason") or "破均转弱").replace("_", " ")
+                    if ekind == "EBB_BREAK_WARN":
+                        reason = f"退潮破位警报，{ename}({ecode})跌破均线{vb:+.1f}%，今日涨幅{dp:+.1f}%，{ebb_rsn}，注意及时防守"
+                        sc, wr, hi = 93.0, "破位退潮", True
+                    else:
+                        reason = f"高位退潮预警，{ename}({ecode})距均{vb:+.1f}%，{ebb_rsn}，注意分批锁盈"
+                        sc, wr, hi = 88.0, "锁盈预警", False
+                    rec = self._dispatch(
+                        code=ecode,
+                        name=ename,
+                        reason=reason,
+                        score=sc,
+                        source="潮汐退潮预警",
+                        win_rate=wr,
+                        parent=parent,
+                        now_ts=now_ts,
+                        is_high_priority=hi,
+                        is_force=is_force,
+                    )
+                    if rec is not None:
+                        rec["kind"] = ekind
+                        self._last_ebb_cd[(ecode, ekind)] = now_ts
+                        self._last_stock_cd[ecode] = now_ts
+                        eng.ledger.mark_broadcast(ecode, ekind, now_ts)
+                        sent.append(rec)
 
             # 2. 个股首次挖掘 / 多维共振升级 / 多日持续跟踪播报 / 高梯度去弱淘汰预警
             for trans in (stock_transitions or ()):
@@ -186,7 +269,7 @@ class CatcherBroadcaster:
                 grad_cn = GRADIENT_LABELS.get(item.gradient, item.gradient_label)
 
                 if trans.get("evicted_from_strong") and int(trans.get("prev_gradient", 0)) >= 3:
-                    if now_ts - last_cd < 900.0:
+                    if now_ts - last_cd < 900.0 or (now_ts - self._last_ebb_cd.get((code, "EBB_BREAK_WARN"), 0.0)) < 900.0:
                         continue
                     prev_grad = GRADIENT_LABELS.get(int(trans.get("prev_gradient", 3)), "高梯度")
                     evict_rsn = str(item.evict_reason or "板块走弱或破位").replace("_", " ")

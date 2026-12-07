@@ -179,6 +179,62 @@ def classify_signal_gradient(
     return 1, GRADIENT_LABELS[1], False, f"首次/单源观察(板块{fs:.0f})"
 
 
+def evaluate_stock_ebb(
+    *,
+    day_pct: float = 0.0,
+    vwap_bias: float = 0.0,
+    structure: float = 50.0,
+    timing: float = 50.0,
+    stock_tier: int = 0,
+    stock_phase: int = 0,
+    sector_follow_strength: float = 50.0,
+    sector_vwap_bias: float = 0.0,
+    drawdown_from_peak_pct: float = 0.0,
+    intraday_pullback_pct: float = 0.0,
+) -> Tuple[int, str, str]:
+    """严格因果个股退潮两级评估。返回 (ebb_level: 0|1|2, label, pure_cn_reason)。"""
+    dp = _finite(day_pct, 0.0)
+    vb = _finite(vwap_bias, 0.0)
+    st = _finite(structure, 50.0)
+    tm = _finite(timing, 50.0)
+    tier = int(_finite(stock_tier, 0))
+    phase = int(_finite(stock_phase, 0))
+    fs = _finite(sector_follow_strength, 50.0)
+    svb = _finite(sector_vwap_bias, 0.0)
+    dd = _finite(drawdown_from_peak_pct, 0.0)
+    ipb = _finite(intraday_pullback_pct, 0.0)
+
+    is_broken_struct = (tier == 5 or phase == 4)
+    if (
+        (is_broken_struct and (vb <= -1.8 or (vb <= -1.0 and (dp <= -2.0 or ipb >= 4.0))))
+        or (vb <= -3.0 and st < 45.0 and tm < 35.0)
+        or (dd >= 8.0 and vb <= -1.2)
+    ):
+        parts = [f"破均线{vb:+.1f}%"]
+        if st < 45.0 and tm < 35.0:
+            parts.append("构序双弱")
+        if is_broken_struct:
+            parts.append("结构破位")
+        if dd >= 8.0:
+            parts.append(f"回撤{dd:.1f}%")
+        elif ipb >= 4.0:
+            parts.append(f"日内回落{ipb:.1f}%")
+        return 2, "🔴退潮破位", "·".join(parts)
+
+    if (
+        (vb <= -1.0 and (st < 48.0 or phase == 4 or tier == 5) and (tm < 38.0 or dp <= -1.0 or ipb >= 3.0))
+        or (fs < 35.0 and svb <= -0.8 and vb <= -0.6 and dp <= -1.0)
+    ):
+        parts = [f"高位破均{vb:+.1f}%"]
+        if fs < 35.0 and svb <= -0.8:
+            parts.append("主线降温")
+        elif st < 48.0 or tm < 38.0:
+            parts.append("构序转弱")
+        return 1, "🟡退潮预警", "·".join(parts)
+
+    return 0, "", ""
+
+
 @dataclass
 class TrackedCatchItem:
     code: str
@@ -208,6 +264,9 @@ class TrackedCatchItem:
     gradient_label: str = GRADIENT_LABELS[1]
     strong_keep: bool = False
     evict_reason: str = ""
+    ebb_level: int = 0
+    ebb_label: str = ""
+    ebb_reason: str = ""
     confirmed_sources: List[str] = field(default_factory=list)
     resonance_count: int = 0
     resonance_badge: str = "—"
@@ -240,6 +299,7 @@ class CatcherMultiDayLedger:
         save_interval_s: float = 5.0,
     ):
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         if ledger_path is None:
             self.ledger_path = _default_ledger_path()
             self.persist_enabled = (not _is_running_pytest()) if persist_enabled is None else bool(persist_enabled)
@@ -287,27 +347,28 @@ class CatcherMultiDayLedger:
     def _write_atomic(self) -> bool:
         if not self.persist_enabled or not self.ledger_path:
             return False
-        with self._lock:
-            self._prune_locked()
-            payload = {
-                "version": 1,
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "items": {k: v.to_dict() for k, v in self._items.items()},
-            }
-            self._dirty = False
-            self._last_save_ts = time.time()
-        try:
-            parent = os.path.dirname(self.ledger_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            tmp = f"{self.ledger_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, self.ledger_path)
-            return True
-        except Exception as exc:
-            log.warning("[CatcherLedger] 原子落盘失败: %s", exc)
-            return False
+        with self._io_lock:
+            with self._lock:
+                self._prune_locked()
+                payload = {
+                    "version": 1,
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "items": {k: v.to_dict() for k, v in self._items.items()},
+                }
+                self._dirty = False
+                self._last_save_ts = time.time()
+            try:
+                parent = os.path.dirname(self.ledger_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                tmp = f"{self.ledger_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, self.ledger_path)
+                return True
+            except Exception as exc:
+                log.warning("[CatcherLedger] 原子落盘失败: %s", exc)
+                return False
 
     def save_async(self) -> None:
         if not self.persist_enabled:
@@ -663,6 +724,7 @@ class CatcherMultiDayLedger:
                 "avg_mae_pct": 0.0,
                 "gradient_counts": {4: 0, 3: 0, 2: 0, 1: 0, 0: 0},
                 "multi_resonance_count": 0,
+                "ebb_warn_count": 0,
                 "top_leader": None,
                 "summary_text": "📊 跟踪 0 只 | 尚无捕获样本",
             }
@@ -679,6 +741,7 @@ class CatcherMultiDayLedger:
         for it in items:
             gcounts[int(it.gradient)] = gcounts.get(int(it.gradient), 0) + 1
         multi_res = sum(1 for it in items if it.resonance_count >= 2)
+        ebb_warn_count = sum(1 for it in items if int(getattr(it, "ebb_level", 0) or 0) >= 1)
         top = max(items, key=lambda it: (it.cum_return_pct, it.gradient, it.mfe_pct))
         win_rate = round(wins / total * 100.0, 1)
         strong_rate = round(strong_waves / total * 100.0, 1)
@@ -699,6 +762,8 @@ class CatcherMultiDayLedger:
             f"G4:{gcounts[4]} G3:{gcounts[3]} G2:{gcounts[2]} G1:{gcounts[1]} G0:{gcounts[0]} | "
             f"共振 {multi_res}只 | 领跑 {top.name}({top.cum_return_pct:+.1f}%)"
         )
+        if ebb_warn_count > 0:
+            summary += f" | 🌊退潮预警 {ebb_warn_count}只"
         return {
             "total": total,
             "active_strong": active_strong,
@@ -714,13 +779,14 @@ class CatcherMultiDayLedger:
             "avg_mae_pct": avg_mae,
             "gradient_counts": gcounts,
             "multi_resonance_count": multi_res,
+            "ebb_warn_count": ebb_warn_count,
             "top_leader": top_info,
             "summary_text": summary,
         }
 
 
 class SectorRotationTracker:
-    """板块轮转与新主线起势检测器（连续帧防抖确认，过滤单帧抖动）。"""
+    """板块轮转、新主线起势与独立主线退潮检测器（连续帧防抖确认，过滤单帧抖动）。"""
 
     def __init__(self, confirm_ticks: int = 2, cooldown_sec: float = 600.0):
         self.confirm_ticks = max(1, int(confirm_ticks))
@@ -729,6 +795,8 @@ class SectorRotationTracker:
         self._prev_top_sectors: List[str] = []
         self._seen_ignited: set[str] = set()
         self._candidate_streaks: Dict[str, int] = {}
+        self._sector_peak_fs: Dict[str, float] = {}
+        self._ebb_streaks: Dict[str, int] = {}
         self._last_event_ts: Dict[Tuple[str, str], float] = {}
         self.rotation_history: List[Dict[str, Any]] = []
 
@@ -737,6 +805,8 @@ class SectorRotationTracker:
         self._prev_top_sectors.clear()
         self._seen_ignited.clear()
         self._candidate_streaks.clear()
+        self._sector_peak_fs.clear()
+        self._ebb_streaks.clear()
         self._last_event_ts.clear()
         self.rotation_history.clear()
 
@@ -756,7 +826,12 @@ class SectorRotationTracker:
         top5_names = {str(s["sector"]) for s in ranked_sectors[:5]}
         by_name = {str(s["sector"]): s for s in ranked_sectors}
 
-        # 更新连续上榜防抖计数
+        # 累计日内峰值强度并更新连续上榜防抖计数
+        for item in ranked_sectors:
+            s_nm = str(item["sector"])
+            s_fs = _finite(item.get("follow_strength"), 0.0)
+            if s_fs > self._sector_peak_fs.get(s_nm, 0.0):
+                self._sector_peak_fs[s_nm] = s_fs
         for sec in list(self._candidate_streaks.keys()):
             if sec not in top3_names:
                 self._candidate_streaks.pop(sec, None)
@@ -871,6 +946,58 @@ class SectorRotationTracker:
                     self.rotation_history.append(evt)
                     del self.rotation_history[:-20]
 
+        # 3. 独立主线退潮检测（不依赖新主线接力：曾经的主线转弱降温且强度骤降/破均）
+        for item in ranked_sectors:
+            sec = str(item["sector"])
+            fs = _finite(item.get("follow_strength"), 0.0)
+            tier = int(item.get("tier") or 0)
+            vb = _finite(item.get("vwap_bias"), 0.0)
+            dp = _finite(item.get("day_pct"), 0.0)
+            peak_fs = self._sector_peak_fs.get(sec, 0.0)
+            was_mainline = (peak_fs >= 60.0) or (sec in self._seen_ignited) or (sec in self._prev_top_sectors)
+            is_ebbing = (
+                was_mainline
+                and (tier in (4, 5) or fs <= 35.0)
+                and (peak_fs - fs >= 22.0)
+                and (vb <= -0.45 or dp <= -1.2)
+            )
+            if is_ebbing:
+                self._ebb_streaks[sec] = self._ebb_streaks.get(sec, 0) + 1
+            else:
+                self._ebb_streaks[sec] = 0
+                continue
+            if self._ebb_streaks[sec] >= self.confirm_ticks:
+                cd_key = ("EBB", sec)
+                if ts - self._last_event_ts.get(cd_key, 0.0) >= self.cooldown_sec:
+                    self._last_event_ts[cd_key] = ts
+                    lead_name = str(item.get("lead_name") or item.get("lead_code") or "")
+                    lead_code = _norm_code(item.get("lead_code") or "")
+                    lead_pct = _finite(item.get("lead_pct"), 0.0)
+                    msg = (
+                        f"主线退潮警报，{sec}由强转弱降温退潮，板块强度从{peak_fs:.0f}回落至{fs:.0f}，"
+                        f"板块距均{vb:+.1f}%，注意高位锁盈防守"
+                    )
+                    evt = {
+                        "kind": "SECTOR_EBB",
+                        "day": day,
+                        "ts": float(ts),
+                        "new_sector": sec,
+                        "old_sector": sec,
+                        "rank": 0,
+                        "peak_strength": round(peak_fs, 1),
+                        "follow_strength": fs,
+                        "vwap_bias": round(vb, 2),
+                        "peers": int(item.get("peers") or 0),
+                        "lead_code": lead_code,
+                        "lead_name": lead_name,
+                        "lead_pct": lead_pct,
+                        "lead_px": _finite(item.get("lead_px"), 0.0),
+                        "message": msg,
+                    }
+                    events.append(evt)
+                    self.rotation_history.append(evt)
+                    del self.rotation_history[:-20]
+
         # 更新上一帧确认态 Top3（仅纳入已确认的板块，避免抖动冲掉基准）
         confirmed = [s for s in top3_names if self._candidate_streaks.get(s, 0) >= self.confirm_ticks]
         if confirmed:
@@ -915,6 +1042,7 @@ class CatcherAlignmentEngine:
 
     def __init__(self, ledger: Optional[CatcherMultiDayLedger] = None):
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self.ledger = ledger if ledger is not None else CatcherMultiDayLedger()
         self.rotation_tracker = SectorRotationTracker()
 
@@ -1208,6 +1336,9 @@ class CatcherAlignmentEngine:
                 "dragon_rank": dg["rank"] if dg else 0,
                 "ladder_boards": ld["boards"] if ld else 0,
                 "hot_pool_seat": hp_seat,
+                "ebb_level": int(getattr(tracked_item, "ebb_level", 0) or 0),
+                "ebb_label": str(getattr(tracked_item, "ebb_label", "") or ""),
+                "ebb_reason": str(getattr(tracked_item, "ebb_reason", "") or ""),
                 "reason": grad_reason,
             }
         else:
@@ -1238,6 +1369,9 @@ class CatcherAlignmentEngine:
                 "dragon_rank": dg["rank"] if dg else 0,
                 "ladder_boards": ld["boards"] if ld else 0,
                 "hot_pool_seat": hp_seat,
+                "ebb_level": 0,
+                "ebb_label": "",
+                "ebb_reason": "",
                 "reason": grad_reason,
             }
         return align, transition
@@ -1252,17 +1386,18 @@ class CatcherAlignmentEngine:
         allow_disk_hot_pool: bool = True,
         allow_backfill: bool = False,
         precomputed_top_ids: Optional[Sequence[int]] = None,
+        watched_codes: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
-        """解析潮汐主帧：计算板块跟随强度、轮转、个股多维对齐与多日持续跟踪。"""
+        """解析潮汐主帧：计算板块跟随强度、轮转、个股多维对齐、后半场退潮识别与多日持续跟踪。"""
         if not frame or slot < 0:
-            return {"rotation_events": [], "stock_transitions": [], "stats": self.get_stats()}
+            return {"rotation_events": [], "stock_transitions": [], "ebb_events": [], "stats": self.get_stats()}
         day = str(frame.get("day") or "")
         codes = frame.get("codes") or ()
         names = frame.get("names") or ()
         sectors = frame.get("sectors") or ()
         groups = frame.get("groups") or ()
         if not day or not codes or not sectors:
-            return {"rotation_events": [], "stock_transitions": [], "stats": self.get_stats()}
+            return {"rotation_events": [], "stock_transitions": [], "ebb_events": [], "stats": self.get_stats()}
 
         now_ts = float(now if now is not None else time.time())
         slot = min(int(slot), len(frame.get("prices", ())) - 1) if frame.get("prices") is not None else int(slot)
@@ -1563,11 +1698,141 @@ class CatcherAlignmentEngine:
             self.tide_sectors = {s["sector"]: s for s in ranked_sectors}
             self.tide_top_sectors = ranked_sectors[:10]
 
+            # ── 严格因果个股退潮监测与群体共振退潮检测 ──
+            ebb_events: List[Dict[str, Any]] = []
+            watch_set = {_norm_code(c) for c in (watched_codes or ()) if c}
+            if live_today:
+                stk_struct_m = frame.get("stock_structure")
+                stk_time_m = frame.get("stock_timing")
+                monitor_codes = tracked_codes | watch_set
+                sector_ebb_hits: Dict[str, List[Dict[str, Any]]] = {}
+                watch_ebb_hits: List[Dict[str, Any]] = []
+                for mc in monitor_codes:
+                    idx = code_to_idx.get(mc)
+                    if idx is None or not (0 <= idx < n_stk):
+                        continue
+                    px = _finite(prices_m[slot, idx], 0.0) if prices_m is not None else 0.0
+                    if px <= 0:
+                        continue
+                    col_slice = prices_m[: slot + 1, idx]
+                    fin_mask = np.isfinite(col_slice) & (col_slice > 0)
+                    day_high_px = float(np.max(col_slice[fin_mask])) if np.any(fin_mask) else px
+                    ipb = ((day_high_px - px) / day_high_px * 100.0) if (day_high_px > 0 and day_high_px > px) else 0.0
+                    dp = _finite(pct_m[slot, idx], 0.0) if pct_m is not None else 0.0
+                    vb = _finite(vb_m[slot, idx], 0.0) if vb_m is not None else 0.0
+                    st = _finite(stk_struct_m[slot, idx], 50.0) if stk_struct_m is not None else 50.0
+                    tm = _finite(stk_time_m[slot, idx], 50.0) if stk_time_m is not None else 50.0
+                    tier = int(stk_tier_m[slot, idx]) if stk_tier_m is not None else 0
+                    phase = int(stk_phase_m[slot, idx]) if stk_phase_m is not None else 0
+                    sid = int(best_sid[idx])
+                    sec_name = str(sectors[sid]) if 0 <= sid < n_sec else ""
+                    fs = float(best_fs[idx]) if best_fs[idx] >= 0 else 50.0
+                    svb = _finite(sec_vb_m[slot, sid], 0.0) if (sec_vb_m is not None and 0 <= sid < n_sec) else 0.0
+                    existing_it = self.ledger.get(mc)
+                    dd_val = float(existing_it.drawdown_from_peak_pct) if existing_it is not None else ipb
+
+                    ebb_lvl, ebb_lbl, ebb_rsn = evaluate_stock_ebb(
+                        day_pct=dp,
+                        vwap_bias=vb,
+                        structure=st,
+                        timing=tm,
+                        stock_tier=tier,
+                        stock_phase=phase,
+                        sector_follow_strength=fs,
+                        sector_vwap_bias=svb,
+                        drawdown_from_peak_pct=dd_val,
+                        intraday_pullback_pct=ipb,
+                    )
+                    if existing_it is not None:
+                        existing_it.ebb_level = ebb_lvl
+                        existing_it.ebb_label = ebb_lbl
+                        existing_it.ebb_reason = ebb_rsn
+                    if mc in self._alignments:
+                        self._alignments[mc]["ebb_level"] = ebb_lvl
+                        self._alignments[mc]["ebb_label"] = ebb_lbl
+                        self._alignments[mc]["ebb_reason"] = ebb_rsn
+
+                    if ebb_lvl <= 0:
+                        continue
+                    is_watched = mc in watch_set
+                    is_qual_tracked = existing_it is not None and (
+                        existing_it.strong_keep or existing_it.gradient >= 2 or existing_it.days_tracked >= 2
+                    )
+                    if ebb_lvl == 1 and not (is_qual_tracked or is_watched):
+                        continue
+                    if ebb_lvl >= 2 and not (existing_it is not None or is_watched):
+                        continue
+                    raw_nm = str(names[idx]) if idx < len(names) else mc
+                    nm = _resolve_stock_name(mc, existing_it.name if existing_it is not None else raw_nm)
+                    evt_stk = {
+                        "kind": "EBB_BREAK_WARN" if ebb_lvl >= 2 else "EBB_EARLY_WARN",
+                        "code": mc,
+                        "name": nm,
+                        "day": day,
+                        "ts": now_ts,
+                        "price": px,
+                        "day_pct": round(dp, 2),
+                        "vwap_bias": round(vb, 2),
+                        "sector": sec_name or (existing_it.current_sector if existing_it is not None else ""),
+                        "sector_follow_strength": round(fs, 1),
+                        "ebb_level": ebb_lvl,
+                        "ebb_label": ebb_lbl,
+                        "ebb_reason": ebb_rsn,
+                        "is_watched": is_watched,
+                    }
+                    ebb_events.append(evt_stk)
+                    grp_sec = evt_stk["sector"] or "主线关注"
+                    sector_ebb_hits.setdefault(grp_sec, []).append(evt_stk)
+                    if is_watched:
+                        watch_ebb_hits.append(evt_stk)
+
+                emitted_groups: set[Tuple[str, ...]] = set()
+                group_candidates: List[Tuple[str, List[Dict[str, Any]]]] = []
+                if len(watch_ebb_hits) >= 2:
+                    group_candidates.append(("WATCH", watch_ebb_hits))
+                for grp_sec, grp_hits in sector_ebb_hits.items():
+                    if len(grp_hits) >= 2:
+                        group_candidates.append((f"SECTOR:{grp_sec}", grp_hits))
+
+                group_events: List[Dict[str, Any]] = []
+                for g_key, grp_hits in group_candidates:
+                    sig_codes = tuple(sorted(h["code"] for h in grp_hits))
+                    if sig_codes in emitted_groups:
+                        continue
+                    avg_vb = float(np.mean([h["vwap_bias"] for h in grp_hits]))
+                    if not (any(h["ebb_level"] >= 2 for h in grp_hits) or avg_vb <= -1.2):
+                        continue
+                    emitted_groups.add(sig_codes)
+                    ordered_hits = sorted(grp_hits, key=lambda h: (-h["ebb_level"], h["vwap_bias"]))
+                    lead_hit = ordered_hits[0]
+                    sec_label = lead_hit["sector"] or "主线关注"
+                    if g_key == "WATCH" and len({h["sector"] for h in ordered_hits if h["sector"]}) > 1:
+                        sec_label = "重点关注主线"
+                    names_cn = "、".join(h["name"] for h in ordered_hits[:3])
+                    group_events.append({
+                        "kind": "GROUP_EBB_WARN",
+                        "group_key": g_key,
+                        "code": lead_hit["code"],
+                        "name": lead_hit["name"],
+                        "day": day,
+                        "ts": now_ts,
+                        "sector": sec_label,
+                        "count": len(ordered_hits),
+                        "names": [h["name"] for h in ordered_hits[:4]],
+                        "codes": [h["code"] for h in ordered_hits],
+                        "names_cn": names_cn,
+                        "avg_vwap_bias": round(avg_vb, 2),
+                        "ebb_level": max(h["ebb_level"] for h in ordered_hits),
+                    })
+                if group_events:
+                    ebb_events = group_events + ebb_events
+
             rotation_events = self.rotation_tracker.step(day, now_ts, ranked_sectors) if live_today else []
             self._last_stats = self.ledger.compute_stats(day)
             return {
                 "rotation_events": rotation_events,
                 "stock_transitions": transitions,
+                "ebb_events": ebb_events,
                 "stats": dict(self._last_stats),
             }
 
@@ -1710,6 +1975,7 @@ class CatcherAlignmentEngine:
             return {
                 "rotation_events": [],
                 "stock_transitions": transitions,
+                "ebb_events": [],
                 "stats": dict(self._last_stats),
             }
 
@@ -1747,6 +2013,9 @@ class CatcherAlignmentEngine:
                     "dragon_rank": 0,
                     "ladder_boards": 0,
                     "hot_pool_seat": "",
+                    "ebb_level": int(getattr(item, "ebb_level", 0) or 0),
+                    "ebb_label": str(getattr(item, "ebb_label", "") or ""),
+                    "ebb_reason": str(getattr(item, "ebb_reason", "") or ""),
                     "reason": "",
                 }
             return None
@@ -1795,4 +2064,6 @@ class CatcherAlignmentEngine:
             clock = time.strftime("%H:%M", time.localtime(last["ts"]))
             if last["kind"] == "SECTOR_ROTATION":
                 return f"🔄 {clock} 轮转:{last['new_sector']}(强{last['follow_strength']:.0f}) 接棒 {last['old_sector']}"
+            if last["kind"] == "SECTOR_EBB":
+                return f"🌊 {clock} 主线退潮:{last['new_sector']}(强{last['follow_strength']:.0f})"
             return f"🔥 {clock} 新主线:{last['new_sector']}(强{last['follow_strength']:.0f})"

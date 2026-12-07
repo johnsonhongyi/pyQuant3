@@ -110,6 +110,11 @@ class StockCatchModel(QAbstractTableModel):
             if col == 16:
                 return _pct_fg_color(float(r.get('cum_return_pct', 0.0)))
             if col == 18:
+                ebb_lvl = int(r.get('ebb_level', 0) or 0)
+                if ebb_lvl >= 2:
+                    return QColor('#ef4444')
+                if ebb_lvl == 1:
+                    return QColor('#f59e0b')
                 ps = str(r.get('profit_state', ''))
                 if '主升' in ps:
                     return QColor('#ffd700')
@@ -119,12 +124,16 @@ class StockCatchModel(QAbstractTableModel):
                     return QColor('#22c55e')
             return None
         if role == Qt.ItemDataRole.ToolTipRole:
+            ebb_tip = ''
+            if r.get('ebb_label'):
+                ebb_tip = f"\n退潮监控:{r.get('ebb_label')} ({r.get('ebb_reason', '')})"
             return (
                 f"{code} {r.get('name', code)} | 首挖:{r.get('first_catch_date', '')} @{float(r.get('first_catch_price', 0)):.2f}\n"
                 f"最新:{r.get('last_seen_date', '')} @{float(r.get('last_seen_price', 0)):.2f} ({float(r.get('last_seen_pct', 0)):+.2f}%)\n"
                 f"板块:{r.get('current_sector', '—')} (跟随强度 {float(r.get('sector_follow_strength', 0)):.0f})\n"
                 f"梯度:{r.get('gradient_label', '—')} | 共振:{r.get('resonance_badge', '—')}\n"
                 f"累计浮盈:{float(r.get('cum_return_pct', 0)):+.2f}% | 最高:{float(r.get('mfe_pct', 0)):+.2f}% | 回撤:{float(r.get('drawdown_from_peak_pct', 0)):.2f}% | {r.get('profit_state', '')}"
+                + ebb_tip
             )
         if role != Qt.ItemDataRole.DisplayRole:
             return None
@@ -163,6 +172,9 @@ class StockCatchModel(QAbstractTableModel):
         if col == 17:
             return f"+{float(r.get('mfe_pct', 0.0)):.1f}/-{float(r.get('drawdown_from_peak_pct', 0.0)):.1f}%"
         if col == 18:
+            ebb_lbl = str(r.get('ebb_label') or '')
+            if ebb_lbl:
+                return ebb_lbl
             return str(r.get('profit_state') or '—')
         return '—'
 
@@ -191,6 +203,11 @@ class StockCatchModel(QAbstractTableModel):
             if col == 16 and align:
                 return _pct_fg_color(float(align.get('cum_return_pct', 0.0)))
             if col == 18 and align:
+                ebb_lvl = int(align.get('ebb_level', 0) or 0)
+                if ebb_lvl >= 2:
+                    return QColor('#ef4444')
+                if ebb_lvl == 1:
+                    return QColor('#f59e0b')
                 ps = str(align.get('profit_state', ''))
                 if '主升' in ps:
                     return QColor('#ffd700')
@@ -221,6 +238,8 @@ class StockCatchModel(QAbstractTableModel):
                     f"\n梯度:{align.get('gradient_label', '—')} | 板块:{align.get('sector', '—')}({align.get('sector_follow_strength', 0):.0f})"
                     f"\n多维:{align.get('resonance_badge', '—')} | 跟踪:{align.get('days_tracked', 1)}日 | 累计浮盈:{align.get('cum_return_pct', 0):+.2f}% ({align.get('profit_state', '')})"
                 )
+                if align.get('ebb_label'):
+                    base_tip += f"\n退潮监控:{align.get('ebb_label')} ({align.get('ebb_reason', '')})"
             return base_tip
         if col == 0:
             return code
@@ -260,7 +279,9 @@ class StockCatchModel(QAbstractTableModel):
         if col == 17:
             return f"+{float(align.get('mfe_pct', 0.0)):.1f}/-{float(align.get('drawdown_from_peak_pct', 0.0)):.1f}%" if align else '—'
         if col == 18:
-            return str(align.get('profit_state', '—')) if align else '—'
+            if not align:
+                return '—'
+            return str(align.get('ebb_label') or align.get('profit_state') or '—')
         key, fmt = (('day_pct_stock', '+.2f'), ('cum_strength', '+.2f'), ('strength', '+.2f'),
                     ('stock_anomaly', '.0f'))[col - 6]
         return metric(key, fmt)
