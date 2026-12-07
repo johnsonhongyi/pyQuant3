@@ -220,7 +220,7 @@ def ats_linkage_snapshot(now, day, replay=False):
     """只读已经运行的 ATS 缓存，不创建引擎、不发起额外行情请求。"""
     alpha = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 龙头突击")
     ladder = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 涨停天梯")
-    tide = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 潮汐捕手",
+    tide = dict(status="unavailable", ts=0.0, rows={}, details={}, ebb_labels={}, label="ATS 潮汐捕手",
                 expected_codes=set(), stale_codes=set(), stats={})
     if replay or day != time.strftime("%Y-%m-%d", time.localtime(now)):
         alpha["status"] = ladder["status"] = tide["status"] = "historical"
@@ -313,9 +313,16 @@ def ats_linkage_snapshot(now, day, replay=False):
                 grad = al.get("gradient_label") or "观察"
                 fs = float(row.get("follow_strength") or al.get("sector_follow_strength") or 0.0)
                 rk = int(row.get("rank") or 0)
+                ebb_lvl = int(al.get("ebb_level") or 0)
+                ebb_tag = ""
+                if ebb_lvl >= 1:
+                    ebb_tag = "🔴破位" if ebb_lvl >= 2 else "🟡退潮"
+                    tide["ebb_labels"][c] = ebb_tag
+                ebb_rsn = str(al.get("ebb_reason") or "").strip()
+                ebb_detail = f"；退潮 {escape(str(al.get('ebb_label') or ebb_tag))}" + (f"({escape(ebb_rsn)})" if ebb_rsn else "") if ebb_lvl >= 1 else ""
                 tide["details"][c] = (
                     f"潮汐捕手{'Top' + str(rk) if rk > 0 else '活跃'}；板块 {escape(str(row.get('sector') or '未知'))}(强度{fs:.0f})；"
-                    f"梯度 {escape(str(grad))}；共振 {escape(str(al.get('resonance_badge') or '潮汐'))}"
+                    f"梯度 {escape(str(grad))}；共振 {escape(str(al.get('resonance_badge') or '潮汐'))}{ebb_detail}"
                 )
         elif stamp > 0:
             tide["status"] = "stale"
@@ -350,6 +357,9 @@ def linkage_cell(snapshot, kind, code):
         fs = float(row.get("follow_strength") or 0.0)
         sec = str(row.get("sector") or "")[:6]
         val = f"Top{rk}·{sec}({fs:.0f})" if rk > 0 else f"强{fs:.0f}·{sec}"
+        ebb_lbl = (source.get("ebb_labels") or {}).get(clean_code)
+        if ebb_lbl:
+            val = f"{val}·{ebb_lbl}"
         return val, source["details"].get(clean_code, val)
     if source["status"] == "historical":
         value = "历史日期未关联"

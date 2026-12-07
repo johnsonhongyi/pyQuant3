@@ -2141,6 +2141,7 @@ class ATSMainWindow(QMainWindow):
                     res.get("rotation_events", ()),
                     res.get("stock_transitions", ()),
                     engine,
+                    ebb_events=res.get("ebb_events", ()),
                     parent=self,
                 )
                 broadcaster.tick_hot_rank_broadcast(engine, parent=self)

@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ats.fusion.catcher_alignment import CatcherAlignmentEngine, GRADIENT_LABELS
+from ats.fusion.catcher_alignment import CatcherAlignmentEngine, GRADIENT_LABELS, compute_ebb_attribution
 
 log = logging.getLogger(__name__)
 
@@ -68,10 +68,22 @@ class _ProfitCurveWidget(QWidget):
             self._hover_idx = best
             if best >= 0 and best < len(self._points):
                 p = self._points[best]
+                ebb_lvl = int(p.get("ebb_level") or 0)
+                ebb_tip = ""
+                if ebb_lvl >= 1:
+                    fep = float(p.get("first_ebb_price") or 0.0)
+                    av = float(p.get("ebb_avoided_dd_pct") or 0.0)
+                    ebb_lbl = str(p.get("ebb_label") or ("🔴退潮破位" if ebb_lvl >= 2 else "🟡退潮预警"))
+                    ebb_rsn = str(p.get("ebb_reason") or "")
+                    ebb_tip = f"\n{ebb_lbl}"
+                    if ebb_rsn:
+                        ebb_tip += f": {ebb_rsn}"
+                    if fep > 0:
+                        ebb_tip += f" | 首报退潮价:{fep:.2f} (规避后续:{av:+.2f}%)"
                 self.setToolTip(
                     f"{p['day']} | 价:{p['close']:.2f} ({p['pct']:+.2f}%)\n"
                     f"累计浮盈:{p['cum_return_pct']:+.2f}% | {GRADIENT_LABELS.get(p['gradient'], '')}\n"
-                    f"板块:{p.get('sector', '—')} (强度 {p.get('fs', 0):.0f})"
+                    f"板块:{p.get('sector', '—')} (强度 {p.get('fs', 0):.0f}){ebb_tip}"
                 )
             else:
                 self.setToolTip("")
@@ -142,7 +154,7 @@ class _ProfitCurveWidget(QWidget):
             p.setPen(QPen(QColor("#f97316") if last_v >= 0 else QColor("#22c55e"), 2.2))
             p.drawPath(line_path)
 
-        # 绘制节点与日期标签
+        # 绘制节点、退潮倒三角标记与日期标签
         step_lbl = max(1, len(pts) // 6)
         for i, pt in enumerate(pts):
             item = self._points[i]
@@ -152,6 +164,19 @@ class _ProfitCurveWidget(QWidget):
             p.setPen(QPen(QColor("#0d1117"), 1.2))
             p.drawEllipse(pt, r, r)
 
+            ebb_lvl = int(item.get("ebb_level") or 0)
+            if ebb_lvl >= 1:
+                tri_col = QColor("#ef4444") if ebb_lvl >= 2 else QColor("#f59e0b")
+                tri = QPainterPath()
+                cy = max(pad_t - 4.0, pt.y() - 9.0)
+                tri.moveTo(pt.x(), cy + 5.0)
+                tri.lineTo(pt.x() - 4.5, cy - 3.0)
+                tri.lineTo(pt.x() + 4.5, cy - 3.0)
+                tri.closeSubpath()
+                p.setBrush(tri_col)
+                p.setPen(QPen(QColor("#0d1117"), 0.8))
+                p.drawPath(tri)
+
             if i == 0 or i == len(pts) - 1 or i % step_lbl == 0:
                 p.setPen(QColor("#94a3b8"))
                 lbl = str(item.get("day", ""))[-5:]
@@ -159,7 +184,8 @@ class _ProfitCurveWidget(QWidget):
 
             if i == len(pts) - 1 or vals[i] == max(vals):
                 p.setPen(QColor("#ffd700") if vals[i] >= 0 else QColor("#22c55e"))
-                p.drawText(QRectF(pt.x() - 30, max(2.0, pt.y() - 20), 60, 16), Qt.AlignmentFlag.AlignCenter, f"{vals[i]:+.1f}%")
+                lbl_y = max(2.0, pt.y() - (28.0 if ebb_lvl >= 1 else 20.0))
+                p.drawText(QRectF(pt.x() - 30, lbl_y, 60, 16), Qt.AlignmentFlag.AlignCenter, f"{vals[i]:+.1f}%")
 
 
 class CatcherTrackDetailDialog(QDialog):
@@ -219,8 +245,11 @@ class CatcherTrackDetailDialog(QDialog):
         self.lbl_kpi_line1.setStyleSheet("font-size: 12px; color: #e2e8f0;")
         self.lbl_kpi_line2 = QLabel("")
         self.lbl_kpi_line2.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        self.lbl_kpi_ebb = QLabel("")
+        self.lbl_kpi_ebb.setStyleSheet("font-size: 12px; color: #f59e0b;")
         kpi_lay.addWidget(self.lbl_kpi_line1)
         kpi_lay.addWidget(self.lbl_kpi_line2)
+        kpi_lay.addWidget(self.lbl_kpi_ebb)
         root.addWidget(self.kpi_card)
 
         self.curve = _ProfitCurveWidget(self)
@@ -284,6 +313,8 @@ class CatcherTrackDetailDialog(QDialog):
             self.lbl_title.setText(f"📈 多日跟踪明细 · {self.code}（尚未进入多日跟踪账本）")
             self.lbl_kpi_line1.setText("当前尚无该股的捕手多日跟踪记录。")
             self.lbl_kpi_line2.setText("可先运行历史回补或在盘中达到 G2+ 留强条件后自动记入。")
+            self.lbl_kpi_ebb.setText("退潮归因: 尚无记录")
+            self.lbl_kpi_ebb.setStyleSheet("font-size: 12px; color: #94a3b8;")
             self.curve.set_points([])
             self.table.setRowCount(0)
             return
@@ -303,6 +334,30 @@ class CatcherTrackDetailDialog(QDialog):
                 f"板块: {item.current_sector or '—'}(强度 {item.sector_follow_strength:.0f}) | "
                 f"多维共振: {item.resonance_badge} | 状态: {'留强池' if item.strong_keep else item.evict_reason or '观察'}"
             )
+            attr = compute_ebb_attribution(item)
+            cur_lvl = int(attr["cur_ebb_level"] or 0)
+            max_lvl = int(attr["max_ebb_level"] or 0)
+            if cur_lvl >= 1 or max_lvl >= 1:
+                show_lbl = attr["cur_ebb_label"] or attr["max_ebb_label"] or ("🔴退潮破位" if max_lvl >= 2 else "🟡退潮预警")
+                rsn_part = f"({attr['cur_ebb_reason']})" if attr["cur_ebb_reason"] else ""
+                if attr["first_ebb_price"] > 0:
+                    t_part = f"{attr['first_ebb_date']} {attr['first_ebb_time']}".strip()
+                    ebb_txt = (
+                        f"退潮归因: {show_lbl}{rsn_part} | 首报: {t_part} @ {attr['first_ebb_price']:.2f} | "
+                        f"规避后续跌幅: {attr['avoided_dd_pct']:+.2f}% | 峰值已回吐: {attr['giveback_pct']:.2f}%"
+                    )
+                else:
+                    ebb_txt = (
+                        f"退潮归因: {show_lbl}{rsn_part} | 退潮天数: {attr['ebb_days']}日 | "
+                        f"峰值已回吐: {attr['giveback_pct']:.2f}%"
+                    )
+                ebb_col = "#ef4444" if max(cur_lvl, max_lvl) >= 2 else "#f59e0b"
+            else:
+                ebb_txt = f"退潮归因: 正常趋势中（未触发退潮警报） | 峰值回吐: {attr['giveback_pct']:.2f}%"
+                ebb_col = "#4ade80"
+            self.lbl_kpi_ebb.setText(ebb_txt)
+            self.lbl_kpi_ebb.setStyleSheet(f"font-size: 12px; color: {ebb_col};")
+
             days = sorted(item.daily_history.keys())
             pts: List[Dict[str, Any]] = []
             base = item.first_catch_price
@@ -321,10 +376,21 @@ class CatcherTrackDetailDialog(QDialog):
                     "sector": str(rec.get("sector") or item.current_sector or "—"),
                     "fs": float(rec.get("fs") or 0.0),
                     "strong": bool(rec.get("strong")),
+                    "ebb_level": int(rec.get("ebb_level") or 0),
+                    "ebb_label": str(rec.get("ebb_label") or ""),
+                    "ebb_reason": str(rec.get("ebb_reason") or ""),
+                    "first_ebb_price": float(rec.get("first_ebb_price") or 0.0),
+                    "first_ebb_time": str(rec.get("first_ebb_time") or ""),
+                    "ebb_avoided_dd_pct": float(rec.get("ebb_avoided_dd_pct") or 0.0),
                 })
             self.curve.set_points(pts)
             self.table.setRowCount(len(pts))
             for r_idx, pt in enumerate(reversed(pts)):
+                ebb_lvl_pt = int(pt.get("ebb_level") or 0)
+                if ebb_lvl_pt >= 1:
+                    status_str = str(pt.get("ebb_label") or ("🔴退潮破位" if ebb_lvl_pt >= 2 else "🟡退潮预警"))
+                else:
+                    status_str = "🔥 强势" if pt["strong"] else "观察/走弱"
                 vals = (
                     pt["day"],
                     f"{pt['close']:.2f}",
@@ -333,7 +399,7 @@ class CatcherTrackDetailDialog(QDialog):
                     GRADIENT_LABELS.get(pt["gradient"], f"G{pt['gradient']}"),
                     pt["sector"],
                     f"{pt['fs']:.0f}",
-                    "🔥 强势" if pt["strong"] else "观察/走弱",
+                    status_str,
                 )
                 for c_idx, txt in enumerate(vals):
                     cell = QTableWidgetItem(txt)
@@ -346,10 +412,28 @@ class CatcherTrackDetailDialog(QDialog):
                             cell.setForeground(QColor("#22c55e"))
                     elif c_idx == 4:
                         cell.setForeground(_gradient_color(pt["gradient"]))
+                    elif c_idx == 7 and ebb_lvl_pt >= 1:
+                        cell.setForeground(QColor("#ef4444") if ebb_lvl_pt >= 2 else QColor("#f59e0b"))
+                        tip_parts = [status_str]
+                        if pt.get("ebb_reason"):
+                            tip_parts.append(str(pt["ebb_reason"]))
+                        if pt.get("first_ebb_price", 0.0) > 0:
+                            tip_parts.append(
+                                f"首报@{pt['first_ebb_price']:.2f}({pt.get('first_ebb_time') or ''}) "
+                                f"规避:{pt.get('ebb_avoided_dd_pct', 0.0):+.2f}%"
+                            )
+                        cell.setToolTip(" | ".join(tip_parts))
                     self.table.setItem(r_idx, c_idx, cell)
         else:
             self.lbl_kpi_line1.setText(f"当日对齐: {(align or {}).get('gradient_label', '')} | 板块:{(align or {}).get('sector', '—')}")
             self.lbl_kpi_line2.setText("尚未进入跨日持续账本。")
+            al_ebb_lvl = int((align or {}).get("ebb_level") or 0)
+            if al_ebb_lvl >= 1:
+                self.lbl_kpi_ebb.setText(f"退潮状态: {(align or {}).get('ebb_label', '')} ({(align or {}).get('ebb_reason', '')})")
+                self.lbl_kpi_ebb.setStyleSheet(f"font-size: 12px; color: {'#ef4444' if al_ebb_lvl >= 2 else '#f59e0b'};")
+            else:
+                self.lbl_kpi_ebb.setText("退潮归因: 尚无跨日退潮记录")
+                self.lbl_kpi_ebb.setStyleSheet("font-size: 12px; color: #94a3b8;")
             self.curve.set_points([])
             self.table.setRowCount(0)
 

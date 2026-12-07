@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import csv
 import json
 import logging
 import math
@@ -70,6 +71,34 @@ def _default_ledger_path() -> str:
     except Exception:
         root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return os.path.join(root, "logs", "signal_tracking", "catcher_multiday_ledger.json")
+
+
+def _default_reports_dir() -> str:
+    try:
+        from sys_utils import get_app_root
+        root = get_app_root()
+    except Exception:
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.path.join(root, "logs", "signal_tracking", "reports")
+
+
+def _carry_daily_ebb(prev_day_rec: Dict[str, Any], rec: Dict[str, Any]) -> Dict[str, Any]:
+    """覆写当日轨迹记录时保留已触发的日内退潮拐点并刷新规避跌幅。"""
+    if not isinstance(prev_day_rec, dict):
+        return rec
+    prev_lvl = int(prev_day_rec.get("ebb_level") or 0)
+    if prev_lvl >= 1 and int(rec.get("ebb_level") or 0) < prev_lvl:
+        rec["ebb_level"] = prev_lvl
+        rec["ebb_label"] = str(prev_day_rec.get("ebb_label") or "")
+        rec["ebb_reason"] = str(prev_day_rec.get("ebb_reason") or "")
+    fep = _finite(rec.get("first_ebb_price") or prev_day_rec.get("first_ebb_price"), 0.0)
+    if fep > 0:
+        rec["first_ebb_price"] = round(fep, 2)
+        rec["first_ebb_time"] = str(rec.get("first_ebb_time") or prev_day_rec.get("first_ebb_time") or "")
+        close_px = _finite(rec.get("close"), 0.0)
+        if close_px > 0:
+            rec["ebb_avoided_dd_pct"] = round((fep - close_px) / fep * 100.0, 2)
+    return rec
 
 
 def _same_day_fresh(ts: float, now: float, max_age: float, day: str) -> bool:
@@ -233,6 +262,47 @@ def evaluate_stock_ebb(
         return 1, "🟡退潮预警", "·".join(parts)
 
     return 0, "", ""
+
+
+def compute_ebb_attribution(item: "TrackedCatchItem") -> Dict[str, Any]:
+    """计算单股跨日退潮首报拐点、规避后续跌幅与峰值回吐归因。"""
+    first_ebb_date = ""
+    first_ebb_time = ""
+    first_ebb_price = 0.0
+    max_ebb_level = int(getattr(item, "ebb_level", 0) or 0)
+    max_ebb_label = str(getattr(item, "ebb_label", "") or "")
+    ebb_days = 0
+    for d in sorted(item.daily_history.keys()):
+        rec = item.daily_history[d] or {}
+        lvl = int(rec.get("ebb_level") or 0)
+        if lvl >= 1:
+            ebb_days += 1
+            if lvl > max_ebb_level or (lvl == max_ebb_level and not max_ebb_label):
+                max_ebb_level = lvl
+                max_ebb_label = str(rec.get("ebb_label") or ("🔴退潮破位" if lvl >= 2 else "🟡退潮预警"))
+            fep = _finite(rec.get("first_ebb_price"), 0.0)
+            if not first_ebb_date and fep > 0:
+                first_ebb_date = str(d)
+                first_ebb_time = str(rec.get("first_ebb_time") or "")
+                first_ebb_price = round(fep, 2)
+    if first_ebb_price > 0 and item.last_seen_price > 0:
+        avoided_dd_pct = round((first_ebb_price - item.last_seen_price) / first_ebb_price * 100.0, 2)
+    else:
+        avoided_dd_pct = 0.0
+    giveback_pct = round(max(0.0, float(item.mfe_pct) - float(item.cum_return_pct)), 2)
+    return {
+        "first_ebb_date": first_ebb_date,
+        "first_ebb_time": first_ebb_time,
+        "first_ebb_price": first_ebb_price,
+        "max_ebb_level": max_ebb_level,
+        "max_ebb_label": max_ebb_label,
+        "ebb_days": ebb_days,
+        "avoided_dd_pct": avoided_dd_pct,
+        "giveback_pct": giveback_pct,
+        "cur_ebb_level": int(getattr(item, "ebb_level", 0) or 0),
+        "cur_ebb_label": str(getattr(item, "ebb_label", "") or ""),
+        "cur_ebb_reason": str(getattr(item, "ebb_reason", "") or ""),
+    }
 
 
 @dataclass
@@ -554,7 +624,7 @@ class CatcherMultiDayLedger:
 
             self._recompute_metrics(existing, px, broken=broken)
             prev_day_rec = existing.daily_history.get(day, {})
-            existing.daily_history[day] = {
+            existing.daily_history[day] = _carry_daily_ebb(prev_day_rec, {
                 "close": px,
                 "pct": round(dp, 2),
                 "gradient": final_grad,
@@ -566,7 +636,7 @@ class CatcherMultiDayLedger:
                 "drawdown_pct": existing.drawdown_from_peak_pct,
                 "profit_state": existing.profit_state,
                 "sources": list(existing.confirmed_sources),
-            }
+            })
             self._recompute_day_counts(existing)
 
             if final_grad > prev_grad and final_grad >= 2:
@@ -621,7 +691,7 @@ class CatcherMultiDayLedger:
                     or (item.cum_return_pct >= 15.0 and item.drawdown_from_peak_pct < 10.5 and dp >= -4.5)
                 )
                 prev_day = item.daily_history.get(day, {})
-                item.daily_history[day] = {
+                item.daily_history[day] = _carry_daily_ebb(prev_day, {
                     "close": px,
                     "pct": round(dp, 2),
                     "gradient": item.gradient,
@@ -633,7 +703,7 @@ class CatcherMultiDayLedger:
                     "drawdown_pct": item.drawdown_from_peak_pct,
                     "profit_state": item.profit_state,
                     "sources": list(item.confirmed_sources),
-                }
+                })
                 self._recompute_day_counts(item)
                 if broken or item.cum_return_pct <= -4.5 or (item.drawdown_from_peak_pct >= dd_evict and item.cum_return_pct <= 0.0):
                     item.gradient = 0
@@ -783,6 +853,247 @@ class CatcherMultiDayLedger:
             "top_leader": top_info,
             "summary_text": summary,
         }
+
+    @staticmethod
+    def _group_metrics(group_items: Sequence[TrackedCatchItem]) -> Dict[str, Any]:
+        n = len(group_items)
+        if n <= 0:
+            return {
+                "count": 0,
+                "win_rate": 0.0,
+                "avg_return_pct": 0.0,
+                "avg_mfe_pct": 0.0,
+                "avg_drawdown_pct": 0.0,
+            }
+        wins = sum(1 for it in group_items if it.cum_return_pct > 0)
+        return {
+            "count": n,
+            "win_rate": round(wins / n * 100.0, 1),
+            "avg_return_pct": round(float(np.mean([it.cum_return_pct for it in group_items])), 2),
+            "avg_mfe_pct": round(float(np.mean([it.mfe_pct for it in group_items])), 2),
+            "avg_drawdown_pct": round(float(np.mean([it.drawdown_from_peak_pct for it in group_items])), 2),
+        }
+
+    def build_review_report(self, day: str = "") -> Dict[str, Any]:
+        """构建多日捕手复盘归因报告：留强 vs 淘汰对比、退潮避险归因与板块维度统计。"""
+        with self._lock:
+            items = list(self._items.values())
+        stats = self.compute_stats(day)
+        strong_items = [it for it in items if it.strong_keep and it.gradient >= 2]
+        evicted_items = [it for it in items if not (it.strong_keep and it.gradient >= 2)]
+
+        rows: List[Dict[str, Any]] = []
+        ebb_cases: List[Dict[str, Any]] = []
+        sec_buckets: Dict[str, List[Tuple[TrackedCatchItem, Dict[str, Any]]]] = {}
+        ebb_triggered = 0
+        break_warn = 0
+
+        for it in items:
+            attr = compute_ebb_attribution(it)
+            if attr["max_ebb_level"] >= 1:
+                ebb_triggered += 1
+            if attr["max_ebb_level"] >= 2:
+                break_warn += 1
+            sec_key = str(it.current_sector or "未归类")
+            sec_buckets.setdefault(sec_key, []).append((it, attr))
+
+            row = {
+                "code": it.code,
+                "name": it.name,
+                "sector": sec_key,
+                "first_catch_date": it.first_catch_date,
+                "first_catch_price": round(float(it.first_catch_price), 2),
+                "last_seen_date": it.last_seen_date,
+                "last_seen_price": round(float(it.last_seen_price), 2),
+                "cum_return_pct": round(float(it.cum_return_pct), 2),
+                "mfe_pct": round(float(it.mfe_pct), 2),
+                "drawdown_from_peak_pct": round(float(it.drawdown_from_peak_pct), 2),
+                "days_tracked": int(it.days_tracked),
+                "strong_days": int(it.strong_days),
+                "gradient": int(it.gradient),
+                "gradient_label": it.gradient_label,
+                "strong_keep": bool(it.strong_keep),
+                "profit_state": it.profit_state,
+                "evict_reason": it.evict_reason,
+                **attr,
+            }
+            rows.append(row)
+            if attr["first_ebb_price"] > 0:
+                ebb_cases.append({
+                    "code": it.code,
+                    "name": it.name,
+                    "sector": sec_key,
+                    "first_ebb_date": attr["first_ebb_date"],
+                    "first_ebb_time": attr["first_ebb_time"],
+                    "first_ebb_price": attr["first_ebb_price"],
+                    "last_seen_price": round(float(it.last_seen_price), 2),
+                    "avoided_dd_pct": attr["avoided_dd_pct"],
+                    "max_ebb_label": attr["max_ebb_label"],
+                })
+
+        rows.sort(key=lambda r: (r["strong_keep"], r["gradient"], r["cum_return_pct"], r["mfe_pct"]), reverse=True)
+        ebb_cases.sort(key=lambda c: (c["avoided_dd_pct"], c["first_ebb_date"]), reverse=True)
+        avg_avoided = round(float(np.mean([c["avoided_dd_pct"] for c in ebb_cases])), 2) if ebb_cases else 0.0
+
+        sector_breakdown: List[Dict[str, Any]] = []
+        for sec_nm, pairs in sec_buckets.items():
+            sec_its = [p[0] for p in pairs]
+            n = len(sec_its)
+            s_cnt = sum(1 for it in sec_its if it.strong_keep and it.gradient >= 2)
+            e_cnt = sum(1 for _, at in pairs if at["max_ebb_level"] >= 1)
+            wins = sum(1 for it in sec_its if it.cum_return_pct > 0)
+            sector_breakdown.append({
+                "sector": sec_nm,
+                "count": n,
+                "strong_count": s_cnt,
+                "ebb_count": e_cnt,
+                "win_rate": round(wins / n * 100.0, 1) if n else 0.0,
+                "avg_return_pct": round(float(np.mean([it.cum_return_pct for it in sec_its])), 2) if n else 0.0,
+            })
+        sector_breakdown.sort(key=lambda s: (-s["count"], -s["avg_return_pct"], s["sector"]))
+
+        report_day = str(day or (max((it.last_seen_date for it in items if it.last_seen_date), default="")) or today_str())
+        return {
+            "day": report_day,
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "stats": stats,
+            "strong_vs_evicted": {
+                "strong": self._group_metrics(strong_items),
+                "evicted": self._group_metrics(evicted_items),
+            },
+            "ebb_attribution": {
+                "ebb_triggered_count": ebb_triggered,
+                "break_warn_count": break_warn,
+                "with_first_ebb_price_count": len(ebb_cases),
+                "avg_avoided_dd_pct": avg_avoided,
+                "top_avoided_cases": ebb_cases[:5],
+            },
+            "sector_breakdown": sector_breakdown,
+            "rows": rows,
+        }
+
+    def export_review_files(self, output_dir: Optional[str] = None, day: str = "") -> Dict[str, Any]:
+        """将多日复盘与退潮归因统计原子导出为 UTF-8（无 BOM）CSV 与 Markdown 报告。"""
+        report = self.build_review_report(day=day)
+        target_dir = str(output_dir or _default_reports_dir())
+        raw_day = str(day or report.get("day") or time.strftime("%Y-%m-%d"))
+        day_tag = "".join(ch for ch in raw_day if ch.isalnum() or ch in ("_", "-")) or time.strftime("%Y%m%d")
+        day_tag = day_tag.replace("-", "")
+        csv_path = os.path.join(target_dir, f"catcher_review_{day_tag}.csv")
+        md_path = os.path.join(target_dir, f"catcher_review_{day_tag}.md")
+
+        csv_headers = [
+            "代码", "名称", "板块", "首挖日期", "首挖价", "最新日期", "最新价",
+            "累计浮盈%", "最高MFE%", "峰值回撤%", "峰值回吐%", "跟踪天数", "强势天数",
+            "梯度", "梯度标签", "是否留强", "盈利状态", "淘汰原因",
+            "当前退潮级别", "历史最高退潮级别", "首报退潮日", "首报退潮时", "首报退潮价", "规避后续跌幅%",
+        ]
+
+        st = report["stats"]
+        sv = report["strong_vs_evicted"]
+        ea = report["ebb_attribution"]
+        md_lines = [
+            f"# 潮汐捕手多日复盘与退潮止盈归因报告 ({report['day']})",
+            "",
+            f"- 生成时间: `{report['generated_at']}`",
+            f"- 总体统计: {st.get('summary_text', '')}",
+            "",
+            "## 1. 留强池 vs 去弱淘汰池对比",
+            "",
+            "| 分类 | 数量 | 胜率 | 平均浮盈% | 平均最高MFE% | 平均峰值回撤% |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+            (
+                f"| 留强池 (G2+) | {sv['strong']['count']} | {sv['strong']['win_rate']:.1f}% | "
+                f"{sv['strong']['avg_return_pct']:+.2f}% | {sv['strong']['avg_mfe_pct']:+.2f}% | "
+                f"{sv['strong']['avg_drawdown_pct']:.2f}% |"
+            ),
+            (
+                f"| 去弱/观察淘汰池 | {sv['evicted']['count']} | {sv['evicted']['win_rate']:.1f}% | "
+                f"{sv['evicted']['avg_return_pct']:+.2f}% | {sv['evicted']['avg_mfe_pct']:+.2f}% | "
+                f"{sv['evicted']['avg_drawdown_pct']:.2f}% |"
+            ),
+            "",
+            "## 2. 退潮识别与锁盈避险归因",
+            "",
+            (
+                f"- 触发退潮股数: **{ea['ebb_triggered_count']}** 只（2级破位 **{ea['break_warn_count']}** 只，"
+                f"冻结首报退潮价 **{ea['with_first_ebb_price_count']}** 只，平均规避后续跌幅 **{ea['avg_avoided_dd_pct']:+.2f}%**）"
+            ),
+            "",
+        ]
+        if ea["top_avoided_cases"]:
+            md_lines.extend([
+                "| 代码 | 名称 | 板块 | 首报退潮 | 首报价 | 最新价 | 规避跌幅% | 最高退潮 |",
+                "| --- | --- | --- | --- | ---: | ---: | ---: | --- |",
+            ])
+            for c in ea["top_avoided_cases"]:
+                t_lbl = f"{c['first_ebb_date']} {c['first_ebb_time']}".strip()
+                md_lines.append(
+                    f"| {c['code']} | {c['name']} | {c['sector']} | {t_lbl} | "
+                    f"{c['first_ebb_price']:.2f} | {c['last_seen_price']:.2f} | "
+                    f"{c['avoided_dd_pct']:+.2f}% | {c['max_ebb_label']} |"
+                )
+            md_lines.append("")
+
+        if report["sector_breakdown"]:
+            md_lines.extend([
+                "## 3. 板块维度复盘统计",
+                "",
+                "| 板块 | 跟踪股数 | 留强数 | 退潮数 | 胜率 | 平均浮盈% |",
+                "| --- | ---: | ---: | ---: | ---: | ---: |",
+            ])
+            for sec in report["sector_breakdown"][:15]:
+                md_lines.append(
+                    f"| {sec['sector']} | {sec['count']} | {sec['strong_count']} | "
+                    f"{sec['ebb_count']} | {sec['win_rate']:.1f}% | {sec['avg_return_pct']:+.2f}% |"
+                )
+            md_lines.append("")
+
+        if report["rows"]:
+            md_lines.extend([
+                "## 4. 核心标的明细（前30只）",
+                "",
+                "| 代码 | 名称 | 板块 | 首挖价 | 最新价 | 累计浮盈% | MFE% | 梯度 | 状态 | 退潮归因 |",
+                "| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |",
+            ])
+            for r in report["rows"][:30]:
+                ebb_txt = (
+                    f"{r['max_ebb_label']}({r['first_ebb_price']:.2f} 避{r['avoided_dd_pct']:+.1f}%)"
+                    if r["first_ebb_price"] > 0
+                    else (r["max_ebb_label"] or "正常")
+                )
+                md_lines.append(
+                    f"| {r['code']} | {r['name']} | {r['sector']} | {r['first_catch_price']:.2f} | "
+                    f"{r['last_seen_price']:.2f} | {r['cum_return_pct']:+.2f}% | {r['mfe_pct']:+.2f}% | "
+                    f"{r['gradient_label']} | {r['profit_state']} | {ebb_txt} |"
+                )
+            md_lines.append("")
+
+        md_text = "\n".join(md_lines)
+        with self._io_lock:
+            os.makedirs(target_dir, exist_ok=True)
+            pid_tid = f"{os.getpid()}.{threading.get_ident()}"
+            tmp_csv = f"{csv_path}.{pid_tid}.tmp"
+            tmp_md = f"{md_path}.{pid_tid}.tmp"
+            with open(tmp_csv, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(csv_headers)
+                for r in report["rows"]:
+                    writer.writerow([
+                        r["code"], r["name"], r["sector"], r["first_catch_date"], r["first_catch_price"],
+                        r["last_seen_date"], r["last_seen_price"], r["cum_return_pct"], r["mfe_pct"],
+                        r["drawdown_from_peak_pct"], r["giveback_pct"], r["days_tracked"], r["strong_days"],
+                        r["gradient"], r["gradient_label"], "是" if r["strong_keep"] else "否",
+                        r["profit_state"], r["evict_reason"],
+                        r["cur_ebb_label"] or "正常", r["max_ebb_label"] or "正常",
+                        r["first_ebb_date"], r["first_ebb_time"], r["first_ebb_price"], r["avoided_dd_pct"],
+                    ])
+            os.replace(tmp_csv, csv_path)
+            with open(tmp_md, "w", encoding="utf-8", newline="\n") as f:
+                f.write(md_text)
+            os.replace(tmp_md, md_path)
+
+        return {"csv_path": csv_path, "md_path": md_path, "report": report}
 
 
 class SectorRotationTracker:
@@ -1402,7 +1713,7 @@ class CatcherAlignmentEngine:
         now_ts = float(now if now is not None else time.time())
         slot = min(int(slot), len(frame.get("prices", ())) - 1) if frame.get("prices") is not None else int(slot)
         if slot < 0:
-            return {"rotation_events": [], "stock_transitions": [], "stats": self.get_stats()}
+            return {"rotation_events": [], "stock_transitions": [], "ebb_events": [], "stats": self.get_stats()}
 
         prices_m = frame.get("prices")
         pct_m = frame.get("day_pct_stock")
@@ -1747,6 +2058,25 @@ class CatcherAlignmentEngine:
                         existing_it.ebb_level = ebb_lvl
                         existing_it.ebb_label = ebb_lbl
                         existing_it.ebb_reason = ebb_rsn
+                        drec = existing_it.daily_history.get(day)
+                        if isinstance(drec, dict):
+                            if ebb_lvl >= 1:
+                                prev_day_lvl = int(drec.get("ebb_level") or 0)
+                                if ebb_lvl >= prev_day_lvl:
+                                    drec["ebb_level"] = ebb_lvl
+                                    drec["ebb_label"] = ebb_lbl
+                                    drec["ebb_reason"] = ebb_rsn
+                                if _finite(drec.get("first_ebb_price"), 0.0) <= 0 and px > 0:
+                                    drec["first_ebb_price"] = round(px, 2)
+                                    slot_clock = ""
+                                    if mins_arr is not None and 0 <= slot < len(mins_arr):
+                                        m_val = int(mins_arr[slot])
+                                        slot_clock = f"{m_val // 60:02d}:{m_val % 60:02d}"
+                                    drec["first_ebb_time"] = slot_clock or time.strftime("%H:%M", time.localtime(now_ts))
+                            fep_day = _finite(drec.get("first_ebb_price"), 0.0)
+                            close_day = _finite(drec.get("close"), 0.0) or px
+                            if fep_day > 0 and close_day > 0:
+                                drec["ebb_avoided_dd_pct"] = round((fep_day - close_day) / fep_day * 100.0, 2)
                     if mc in self._alignments:
                         self._alignments[mc]["ebb_level"] = ebb_lvl
                         self._alignments[mc]["ebb_label"] = ebb_lbl
@@ -2054,6 +2384,12 @@ class CatcherAlignmentEngine:
     def get_stats(self, day: str = "") -> Dict[str, Any]:
         with self._lock:
             return self.ledger.compute_stats(day)
+
+    def get_review_report(self, day: str = "") -> Dict[str, Any]:
+        return self.ledger.build_review_report(day=day)
+
+    def export_review(self, output_dir: Optional[str] = None, day: str = "") -> Dict[str, Any]:
+        return self.ledger.export_review_files(output_dir=output_dir, day=day)
 
     def get_latest_rotation_text(self) -> str:
         with self._lock:

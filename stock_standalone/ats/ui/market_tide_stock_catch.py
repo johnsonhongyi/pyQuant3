@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, Dict, Optional
 
 import numpy as np
 from PyQt6.QtCore import QAbstractTableModel, QByteArray, QModelIndex, QObject, QPoint, QRect, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
@@ -393,6 +394,10 @@ class StockCatchDialog(QDialog):
         self.strong_only_button.setCheckable(True)
         self.strong_only_button.setToolTip('仅保留板块跟随强劲且处于 G2/G3/G4 留强梯队的标的。')
         self.strong_only_button.toggled.connect(self._refresh_mode)
+        self.ebb_only_button = QPushButton('🌊 仅看退潮')
+        self.ebb_only_button.setCheckable(True)
+        self.ebb_only_button.setToolTip('仅显示当前已触发退潮预警或退潮破位警报的标的。')
+        self.ebb_only_button.toggled.connect(self._refresh_mode)
         self.voice_button = QPushButton('🔊 持续播报')
         self.voice_button.setCheckable(True)
         try:
@@ -417,6 +422,9 @@ class StockCatchDialog(QDialog):
         self.sync_fav_button = QPushButton('⭐ 同步留强')
         self.sync_fav_button.setToolTip('将当前 G3/G4 多日留强标的同步至全系统重点关注池。')
         self.sync_fav_button.clicked.connect(lambda: self.sync_strong_to_global_favorites())
+        self.export_review_button = QPushButton('📊 导出复盘')
+        self.export_review_button.setToolTip('导出多日跟踪与退潮避险复盘统计报表（CSV 与 Markdown）。')
+        self.export_review_button.clicked.connect(lambda: self.export_review_report())
         self.auto_col_button = QPushButton('自动列')
         self.auto_col_button.setToolTip('按当前窗口宽度自动缩放各列宽；右键表头也可自动适配或恢复默认。')
         self.auto_col_button.clicked.connect(lambda: self._auto_fit_columns(enable_auto=True, save=True))
@@ -457,11 +465,13 @@ class StockCatchDialog(QDialog):
         controls.addWidget(self.pool_button)
         controls.addWidget(self.multiday_button)
         controls.addWidget(self.strong_only_button)
+        controls.addWidget(self.ebb_only_button)
         controls.addWidget(self.voice_button)
         controls.addWidget(self.favorite_button)
         controls.addWidget(self.detail_button)
         controls.addWidget(self.backfill_button)
         controls.addWidget(self.sync_fav_button)
+        controls.addWidget(self.export_review_button)
         controls.addWidget(self.search, 1)
         controls.addWidget(self.auto_col_button)
         layout = QVBoxLayout(self)
@@ -478,6 +488,7 @@ class StockCatchDialog(QDialog):
                 (self.pool_button, 'pool'),
                 (self.multiday_button, 'multiday'),
                 (self.strong_only_button, 'strong_only'),
+                (self.ebb_only_button, 'ebb_only'),
             ):
                 btn.blockSignals(True)
                 btn.setChecked(bool(config.get(key)))
@@ -607,6 +618,7 @@ class StockCatchDialog(QDialog):
             pool=self.pool_button.isChecked(),
             multiday=self.multiday_button.isChecked(),
             strong_only=self.strong_only_button.isChecked(),
+            ebb_only=self.ebb_only_button.isChecked(),
             auto_fit=bool(self._auto_fit_enabled),
             visible=self.isVisible() if visible is None else visible,
         ), config_path=self.config_path)
@@ -758,6 +770,24 @@ class StockCatchDialog(QDialog):
         self.status.setText(f'⭐ 已将 {added} 只 G{min_gradient}+ 留强标的同步至全系统重点关注池')
         return added
 
+    def export_review_report(self, *, output_dir: Optional[str] = None) -> Dict[str, Any]:
+        """导出多日捕手与退潮避险复盘报表（CSV + Markdown）。"""
+        from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+        eng = CatcherAlignmentEngine.get_instance()
+        try:
+            res = eng.export_review(output_dir=output_dir)
+            csv_p = str(res.get('csv_path') or '')
+            ea = (res.get('report') or {}).get('ebb_attribution') or {}
+            self.status.setText(
+                f"📊 复盘报告已导出 · 退潮{ea.get('ebb_triggered_count', 0)}只 · "
+                f"均避险{ea.get('avg_avoided_dd_pct', 0.0):+.2f}% -> {csv_p}"
+            )
+            return res
+        except Exception as exc:
+            log.warning('导出多日捕手复盘报告失败: %s', exc)
+            self.status.setText(f'导出复盘失败：{exc}')
+            return {'error': str(exc)}
+
     def _toggle_selected_favorite(self):
         code = self._selected_code()
         if code:
@@ -856,6 +886,9 @@ class StockCatchDialog(QDialog):
                     if query in str(r.get('code', '')).casefold() or query in str(r.get('name', '')).casefold()
                     or query in str(r.get('current_sector', '')).casefold()
                 ]
+            ebb_only = self.ebb_only_button.isChecked()
+            if ebb_only:
+                rows = [r for r in rows if int(r.get('ebb_level') or 0) >= 1]
             current = self.view.currentIndex()
             selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
             self._updating_model = True
@@ -869,7 +902,8 @@ class StockCatchDialog(QDialog):
             finally:
                 self._updating_model = False
             self.update_favorite_button()
-            self.status.setText(f'多日持续跟踪账本 · 共 {len(rows)} 只')
+            status_suffix = f' · 退潮 {len(rows)} 只' if ebb_only else ''
+            self.status.setText(f'多日持续跟踪账本 · 共 {len(rows)} 只{status_suffix}')
             return
 
         frame, slot, mode = self._requested
@@ -900,7 +934,7 @@ class StockCatchDialog(QDialog):
                 if prev_len > 0 and min_dirty >= prev_len and cur_latest == prev_len - 1:
                     self._completed = (frame, prev_timeline, '', req_key)
                     ready = True
-        stamp = (req_key, slot, mode, self.pool_button.isChecked(), self.strong_only_button.isChecked(), query, ready)
+        stamp = (req_key, slot, mode, self.pool_button.isChecked(), self.strong_only_button.isChecked(), self.ebb_only_button.isChecked(), query, ready)
         if self._stamp == stamp:
             return
         self._stamp = stamp
@@ -986,6 +1020,12 @@ class StockCatchDialog(QDialog):
                 if (align_cache.get(str(frame['codes'][sid]).zfill(6)) or {}).get('strong_keep', False)
             ], dtype=int)
             summary += f' · 留强 {len(ids)} 只'
+        if self.ebb_only_button.isChecked():
+            ids = np.array([
+                sid for sid in ids
+                if int((align_cache.get(str(frame['codes'][sid]).zfill(6)) or {}).get('ebb_level') or 0) >= 1
+            ], dtype=int)
+            summary += f' · 退潮 {len(ids)} 只'
         current = self.view.currentIndex()
         selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
         self._updating_model = True

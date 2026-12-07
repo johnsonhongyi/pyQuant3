@@ -533,7 +533,7 @@ HEADER_TOOLTIPS: Dict[str, str] = {
     "信号梯度": _tip("📶 多维信号梯度 (G0~G4)", "综合潮汐、热榜、龙头突击、天梯共振与板块跟随强度的分级。", "G4主升领涨 > G3共振确认 > G2板块跟强 > G1首现观察 > G0走弱淘汰。"),
     "跟踪天数": _tip("📅 跨日持续跟踪天数", "从首次挖掘日期起持续跟踪的交易日天数。", "支持多日优势股连续跟踪与主升浪验证。"),
     "累计浮盈%": _tip("💰 捕手基准累计浮盈%", "以首次捕手挖掘基准价为起点计算的观测累计浮盈百分比。", "仅作客观观测收益统计，不代表实盘成交。"),
-    "盈利状态": _tip("🏆 多日盈利状态", "结合累计浮盈与峰值回撤判定当前趋势盈利阶段。", "🔥主升盈利 / 📈稳健浮盈 / ⚠️回撤观察 / 🛑破位止损。"),
+    "盈利状态": _tip("🏆 多日盈利状态", "结合累计浮盈、峰值回撤与后半场退潮判定当前趋势盈利阶段。", "🔥主升盈利 / 📈稳健浮盈 / ⚠️回撤观察 / 🛑破位止损 / 🟡退潮预警 / 🔴退潮破位。"),
 }
 
 
@@ -4550,7 +4550,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         grad_val = str(align_info.get("gradient_label") or "--") if align_info else "--"
                         days_val = f"{int(align_info.get('days_tracked', 1))}日" if align_info else "--"
                         cum_val = f"{float(align_info.get('cum_return_pct', 0.0)):+.2f}%" if align_info else "--"
-                        pstate_val = str(align_info.get("profit_state") or "--") if align_info else "--"
+                        pstate_val = (
+                            str(align_info.get("ebb_label") or ("🔴退潮破位" if int(align_info.get("ebb_level") or 0) >= 2 else "🟡退潮预警"))
+                            if (align_info and int(align_info.get("ebb_level") or 0) >= 1)
+                            else (str(align_info.get("profit_state") or "--") if align_info else "--")
+                        )
                         vals += [
                             info["listing_days_label"], alpha_value, ladder_value, posthoc_value,
                             tide_value, grad_val, days_val, cum_val, pstate_val,
@@ -4659,10 +4663,12 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 c_stats = (linkage.get("tide") or {}).get("stats") or {}
                 if c_stats.get("total", 0) > 0:
                     gc = c_stats.get("gradient_counts") or {}
+                    ebb_cnt = int(c_stats.get("ebb_warn_count") or 0)
+                    ebb_part = f" · 🌊退潮{ebb_cnt}只" if ebb_cnt > 0 else ""
                     catcher_stat_txt = (
                         f" · 捕手跟踪{c_stats['total']}股(留强{c_stats['active_strong']} · "
                         f"胜率{c_stats['win_rate']:.0f}% · 均盈{c_stats['avg_return_pct']:+.1f}% · "
-                        f"G4:{gc.get(4,0)} G3:{gc.get(3,0)} · 共振{c_stats['multi_resonance_count']})"
+                        f"G4:{gc.get(4,0)} G3:{gc.get(3,0)} · 共振{c_stats['multi_resonance_count']}{ebb_part})"
                     )
             except Exception:
                 pass

@@ -1,5 +1,19 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-08 01:38 【方案第35步：多日复盘统计导出、退潮避险归因面板与跨看板退潮同步闭环】(`stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/ui/catcher_stock_detail_dialog.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/ats/ui/hot_pool_presenter.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
+- [x] **【分日退潮拐点保留、避险归因与 CSV/Markdown 复盘报表原子导出】**（`ats/fusion/catcher_alignment.py`）：
+  - 新增 `_carry_daily_ebb()`，在 `upsert_observation()` 与 `update_prices_only()` 覆写 `daily_history[day]` 时保留日内 `ebb_level` / `ebb_label` / `ebb_reason` / `first_ebb_price` / `first_ebb_time` 并实时刷新 `ebb_avoided_dd_pct`；`update_tide_frame()` 触发退潮时冻结当日首报退潮价与分时时间（早退同步补齐 `ebb_events`）；
+  - 新增 `compute_ebb_attribution()` 汇总首报退潮日期/时间/价格、最高退潮级别、规避后续跌幅 `avoided_dd_pct` 与峰值回吐 `giveback_pct`；
+  - `CatcherMultiDayLedger` 与 `CatcherAlignmentEngine` 新增 `build_review_report()` / `export_review_files()`（`get_review_report()` / `export_review()`），对比留强池与去弱淘汰池、统计板块维度表现与退潮避险 Top 5 案例，默认通过 `sys_utils.get_app_root()` 输出至 `logs/signal_tracking/reports/`，以 `_io_lock` + `.tmp` 原子替换写入 UTF-8（无 BOM）`catcher_review_<day>.csv` 与 `.md`。
+- [x] **【详情弹窗退潮归因与捕手窗仅看退潮/一键导出交互】**（`ats/ui/catcher_stock_detail_dialog.py`, `ats/ui/market_tide_stock_catch.py`）：
+  - `_ProfitCurveWidget` 在分日曲线退潮节点上方绘制 `▼` 警示标记（`#f59e0b` / `#ef4444`），悬停提示追加退潮理由与首报规避跌幅；`CatcherTrackDetailDialog` 新增 `lbl_kpi_ebb` 展示锁盈归因，8 列轨迹表第 8 列优先高亮退潮标签；
+  - `StockCatchDialog` 新增 `🌊 仅看退潮`（持久化键 `'ebb_only'`，覆盖多日与当日双模式）与 `📊 导出复盘`（非阻塞导出并回显路径与平均避险跌幅）。
+- [x] **【跨看板退潮同步与未开潮汐窗退潮事件转发】**（`ats/ui/hot_pool_presenter.py`, `ats/ui/fusion_ladder_dialog.py`, `ats/ui/main_window.py`）：
+  - `ats_linkage_snapshot()` 与 `linkage_cell("tide", code)` 透传 `·🟡退潮` / `·🔴破位` 后缀及退潮理由；`FusionLadderDialog` 第 19 列优先显示退潮标签、更新表头提示并在状态栏追加 `· 🌊退潮N只`；`ATSMainWindow._poll_fusion_launch_alerts()` 补齐转发 `ebb_events`。
+- [x] **【隔离 3 日实盘缓存复盘验证与全链路回归验收（最后一次 `.py` 编辑后）】**：
+  - 临时目录隔离回补 `2026-12-03~12-07` 生成复盘报告：留强池 `18` 只（胜率 `38.9%` · 均盈 `+1.50%` · 均回撤 `0.51%`）vs 去弱淘汰池 `38` 只（胜率 `13.2%` · 均盈 `-6.81%` · 均回撤 `9.23%`）；触发退潮 `39` 只（2 级破位 `36` 只 · 平均规避后续跌幅 **`+2.94%`**，Top 案例 `国仪公司 +19.67%` / `普源精电 +16.97%` / `国盾量子 +16.30%`），CSV/MD 均 UTF-8 无 BOM；
+  - 静态与回归全部通过：7 个 `.py` 文件 UTF-8 无 BOM + `py_compile` 全通；4 套主回归（`28 + 25 + 49 + 2 = 104 passed`）全部通过。
+
 ## 2026-12-07 15:15 【方案第34步：潮汐后半场退潮识别、两级锁盈/破位预警、主线群体退潮语音弹窗与多日回放闭环】(`stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/fusion/catcher_broadcaster.py`, `stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
 - [x] **【个股两级退潮因果识别与主线独立退潮通道】**（`ats/fusion/catcher_alignment.py`）：
   - 新增纯因果判定 `evaluate_stock_ebb()`（`0` 正常 / `1 🟡退潮预警` / `2 🔴退潮破位`），并在 `TrackedCatchItem`、`get_stock_alignment()` 与 `CatcherMultiDayLedger.compute_stats()` 中记录退潮等级、标签、理由与 `ebb_warn_count`；
