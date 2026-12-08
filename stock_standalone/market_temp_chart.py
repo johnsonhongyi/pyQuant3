@@ -39,11 +39,17 @@ class MarketTempHistoryManager:
         # 统一使用 get_app_root 或相对路径的 logs 目录
         from sys_utils import get_app_root
         try:
-            self.filepath = os.path.join(get_app_root(), "logs", "market_temp_history.json")
+            local_filepath = os.path.join(get_app_root(), "logs", "market_temp_history.json")
         except Exception:
-            self.filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "market_temp_history.json")
-            
-        os.makedirs(os.path.dirname(self.filepath), exist_ok=True)
+            local_filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "market_temp_history.json")
+
+        os.makedirs(os.path.dirname(local_filepath), exist_ok=True)
+        try:
+            from linkage_storage import runtime_file
+            self.filepath = runtime_file(local_filepath, max_bytes=8 * 1024 * 1024, archive=True)
+        except Exception as exc:
+            logger.debug(f"MarketTempHistoryManager RAMDisk unavailable, fallback to local: {exc}")
+            self.filepath = local_filepath
         self.load_history()
 
     def load_history(self):

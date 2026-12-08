@@ -1173,17 +1173,15 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.sig_manual_run_done.connect(self._on_manual_run_done, Qt.ConnectionType.QueuedConnection)
         self.sig_engine_data_fetched.connect(self._on_engine_data_fetched, Qt.ConnectionType.QueuedConnection)
         
-        # [NEW] 核心渲染调度器：彻底解决心跳堆积引发的“无限刷新”与卡死
+        # [NEW] 核心渲染调度器：彻底解决心跳堆积引发的“无限刷新”与卡死（交易时段 500ms，非交易时段自动降频至 5000ms）
         self._render_scheduler = QTimer(self)
-        self._render_scheduler.setInterval(500) # 500ms 刷新率
+        self._render_scheduler.setInterval(500 if (cct.get_trade_date_status() and cct.get_work_time()) else 5000)
         self._render_scheduler.timeout.connect(self._on_render_timer_timeout)
         self._render_scheduler.start()
         self._engine_dirty = False
+        self._stats_dirty = False
 
-
-        self._stats_timer = QTimer(self)
-        self._stats_timer.timeout.connect(self._update_stats_display)
-        self._stats_timer.start(2000)
+        # [FIX] 移除冗余的 2000ms _stats_timer：统计栏已完全由 _on_heartbeat_received_gui (_stats_dirty) 与 tabs.currentChanged 事件驱动
         
         self._batch_timer = QTimer(self)
         self._batch_timer.setSingleShot(True)
@@ -2773,6 +2771,19 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                 self._market_stats = event.payload
                 # 统计数据脏位（状态栏更新）
                 self._stats_dirty = True
+                # 仅在真实收到行情心跳且处于交易时段时记录市场温度历史，避免 UI 刷新误触发
+                prof_temp = self._market_stats.get('temperature')
+                if prof_temp is not None and cct.get_trade_date_status() and cct.get_work_time():
+                    try:
+                        from market_temp_chart import MarketTempHistoryManager
+                        MarketTempHistoryManager().add_record(
+                            prof_temp,
+                            self._market_stats.get('up', 0),
+                            self._market_stats.get('down', 0),
+                            self._market_stats.get('vol_up', 0),
+                        )
+                    except Exception as rec_err:
+                        logger.warning(f"Failed to record market temp history: {rec_err}")
             
             # 3. 设置引擎视图脏位
             self._engine_dirty = True
@@ -2782,6 +2793,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
 
     def _on_render_timer_timeout(self):
         """[GUI THREAD] 渲染调度器：以固定频率消费脏位，确保在大规模数据或心跳洪水时 UI 依然流畅"""
+        target_interval = 500 if (cct.get_trade_date_status() and cct.get_work_time()) else 5000
+        if self._render_scheduler.interval() != target_interval:
+            self._render_scheduler.setInterval(target_interval)
         today = datetime.now().date().isoformat()
         if getattr(self, '_query_today', today) != today:
             self._refresh_signal_query()
@@ -4785,15 +4799,6 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         market_up = self._market_stats.get('up', 0)
         market_down = self._market_stats.get('down', 0)
         prof_temp = self._market_stats.get('temperature')
-
-        # [NEW] 记录温度、涨跌及放量历史趋势，以便图表呈现
-        if prof_temp is not None:
-            try:
-                from market_temp_chart import MarketTempHistoryManager
-                vol_up = self._market_stats.get('vol_up', 0)
-                MarketTempHistoryManager().add_record(prof_temp, market_up, market_down, vol_up)
-            except Exception as e:
-                logger.warning(f"Failed to record market temp history: {e}")
 
         # [FIX] 不要因为没有信号就退出！市场温度和指数需要更新
         # [FIX] 无论当前窗口是否有新信号，都必须更新统计（确保清空或低频时 UI 准确）

@@ -80,6 +80,15 @@ def _resolve_app_root() -> str:
         return os.path.dirname(os.path.abspath(sys.executable))
 
 
+def _is_market_active_for_ledger() -> bool:
+    """非交易时段禁止默认账本自动异步落盘，避免夜间/休市空转写盘。"""
+    try:
+        from JohnsonUtil import commonTips as cct
+        return bool(cct.get_trade_date_status() and cct.get_work_time())
+    except Exception:
+        return True
+
+
 def _default_ledger_path() -> str:
     return _safe_path(os.path.join(_resolve_app_root(), "logs", "signal_tracking", "catcher_multiday_ledger.json"))
 
@@ -372,13 +381,23 @@ class CatcherMultiDayLedger:
         ledger_path: Optional[str] = None,
         *,
         persist_enabled: Optional[bool] = None,
-        save_interval_s: float = 5.0,
+        save_interval_s: float = 300.0,
     ):
         self._lock = threading.RLock()
         self._io_lock = threading.Lock()
+        self._is_default_ledger = (ledger_path is None)
         if ledger_path is None:
-            self.ledger_path = _default_ledger_path()
+            local_ledger = _default_ledger_path()
             self.persist_enabled = (not _is_running_pytest()) if persist_enabled is None else bool(persist_enabled)
+            if self.persist_enabled:
+                try:
+                    from linkage_storage import runtime_file
+                    self.ledger_path = runtime_file(local_ledger, max_bytes=8 * 1024 * 1024, archive=True)
+                except Exception as exc:
+                    log.debug("[CatcherLedger] RAMDisk 不可用，回退本地路径: %s", exc)
+                    self.ledger_path = local_ledger
+            else:
+                self.ledger_path = local_ledger
         else:
             self.ledger_path = str(ledger_path)
             self.persist_enabled = True if persist_enabled is None else bool(persist_enabled)
@@ -448,6 +467,8 @@ class CatcherMultiDayLedger:
 
     def save_async(self) -> None:
         if not self.persist_enabled:
+            return
+        if getattr(self, "_is_default_ledger", False) and not _is_market_active_for_ledger():
             return
         with self._lock:
             self._dirty = True
