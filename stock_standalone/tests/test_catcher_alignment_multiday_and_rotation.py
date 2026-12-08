@@ -1132,3 +1132,207 @@ def test_hot_pool_presenter_tide_linkage_displays_ebb_suffix(tmp_path, monkeypat
     assert "Top2·光通信(34)" in val
     assert val.endswith("·🔴破位")
     assert "🔴退潮破位" in detail and "破均线-4.2%" in detail
+
+
+def test_cross_day_resets_stale_ebb_and_recovery_clears_live_warning(tmp_path):
+    import pandas as pd
+
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    d1 = "2026-12-04"
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "xday_ebb.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day=d1, ts=now - 86400,
+        price=110.0, day_pct=-4.5, sector="光通信", sector_follow_strength=32.0,
+        sources=["tide"], gradient=1, gradient_label="G1 首现观察", strong_keep=False,
+    )
+    it = ledger.get("002281")
+    it.ebb_level = 2
+    it.ebb_label = "🔴退潮破位"
+    it.ebb_reason = "破均线-3.5%·结构破位"
+    it.daily_history[d1].update({"ebb_level": 2, "ebb_label": "🔴退潮破位", "first_ebb_price": 115.0})
+
+    # 跨日进入今日首帧：实时状态清空昨日退潮残留，历史日留痕完整保留
+    ledger.update_prices_only(
+        today, now,
+        {"002281": {"price": 112.0, "pct": 1.8, "vwap_bias": 0.4, "sector": "光通信", "sector_follow_strength": 62.0}},
+    )
+    assert it.ebb_level == 0
+    assert it.ebb_label == ""
+    assert it.daily_history[d1]["ebb_level"] == 2
+
+    # 盘中跳水触发退潮后，尾盘修复反包高于 VWAP：实时 ebb_level 解除归零
+    df_bad = pd.DataFrame(
+        [{"name": "光迅科技", "trade": 105.0, "changepercent": -4.2, "high": 112.0, "vwap": 109.5, "trade_date": today, "ts": now + 10}],
+        index=["002281"],
+    )
+    res1 = eng.sync_external_pillars(now=now + 10, day=today, allow_disk_hot_pool=False, market_df=df_bad)
+    assert any(e["kind"] == "EBB_BREAK_WARN" and e["code"] == "002281" for e in res1["ebb_events"])
+    assert ledger.get("002281").ebb_level == 2
+
+    df_rec = pd.DataFrame(
+        [{"name": "光迅科技", "trade": 114.5, "changepercent": 3.5, "high": 115.0, "vwap": 111.0, "trade_date": today, "ts": now + 60}],
+        index=["002281"],
+    )
+    eng.sync_external_pillars(now=now + 60, day=today, allow_disk_hot_pool=False, market_df=df_rec)
+    assert ledger.get("002281").ebb_level == 0
+    assert ledger.get("002281").ebb_label == ""
+    assert ledger.get("002281").daily_history[today]["ebb_level"] == 2
+
+
+def test_sync_external_pillars_without_tide_window_triggers_ebb_and_group_warn(tmp_path):
+    import pandas as pd
+
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "ext_ebb.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    eng.tide_sectors["光通信"] = {"sector": "光通信", "follow_strength": 32.0, "vwap_bias": -1.5}
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day="2026-12-03", ts=now - 86400,
+        price=120.0, day_pct=5.0, sector="光通信", sector_follow_strength=78.0,
+        sources=["tide", "hot_pool"], gradient=3, gradient_label="G3 共振确认", strong_keep=True,
+    )
+
+    df_fresh = pd.DataFrame(
+        [
+            {"name": "光迅科技", "trade": 113.0, "changepercent": -3.8, "high": 120.0, "vwap": 117.5, "trade_date": today, "ts": now},
+            {"name": "天孚通信", "trade": 148.0, "changepercent": -4.6, "high": 158.0, "vwap": 154.5, "trade_date": today, "ts": now},
+        ],
+        index=["002281", "300394"],
+    )
+    res = eng.sync_external_pillars(
+        now=now, day=today, allow_disk_hot_pool=False, market_df=df_fresh, watched_codes={"002281", "300394"},
+    )
+    kinds = {e["kind"] for e in res["ebb_events"]}
+    assert "EBB_BREAK_WARN" in kinds
+    assert "GROUP_EBB_WARN" in kinds
+    assert ledger.get("002281").daily_history[today].get("first_ebb_price") == 113.0
+
+    # 陈旧日期或超时 ts 必须被门禁拦截，绝不伪造退潮警报
+    df_stale = pd.DataFrame(
+        [
+            {"name": "光迅科技", "trade": 100.0, "changepercent": -8.0, "high": 115.0, "vwap": 110.0, "trade_date": "2026-12-01", "ts": now - 700},
+            {"name": "天孚通信", "trade": 130.0, "changepercent": -8.0, "high": 150.0, "vwap": 145.0, "trade_date": today, "ts": now - 700},
+        ],
+        index=["002281", "300394"],
+    )
+    res_stale = eng.sync_external_pillars(
+        now=now, day=today, allow_disk_hot_pool=False, market_df=df_stale, watched_codes={"300394"},
+    )
+    assert res_stale["ebb_events"] == []
+
+
+def test_telemetry_latency_and_path_adaptation_no_bare_file_root(tmp_path, monkeypatch):
+    import sys
+    import pathlib
+    import ats.fusion.catcher_alignment as ca_mod
+    import ats.fusion.catcher_backfill as cb_mod
+    from ats.fusion.catcher_broadcaster import CatcherBroadcaster
+
+    # 验证核心模块已清除裸 __file__ 路径推导
+    for mod_path in (
+        pathlib.Path(ca_mod.__file__),
+        pathlib.Path(cb_mod.__file__),
+    ):
+        assert "__file__" not in mod_path.read_text(encoding="utf-8")
+
+    fake_root = str(tmp_path / "frozen_app_root")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr("sys_utils.get_app_root", lambda: fake_root)
+    monkeypatch.setattr("sys_utils.safe_resolve_path", lambda p: str(p))
+    assert ca_mod._resolve_app_root() == fake_root
+    assert cb_mod._default_hot_pool_dir().startswith(fake_root)
+
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "tel.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    frame = {
+        "day": today,
+        "codes": ("002281",),
+        "names": ("光迅科技",),
+        "sectors": ("光通信",),
+        "groups": (np.array([0], dtype=np.int32),),
+        "minutes": np.array([585], dtype=np.int32),
+        "prices": np.array([[120.0]], dtype=np.float32),
+        "day_pct_stock": np.array([[5.2]], dtype=np.float32),
+        "vwap_bias_stock": np.array([[1.2]], dtype=np.float32),
+        "stock_score": np.array([[78.0]], dtype=np.float32),
+        "stock_structure": np.array([[72.0]], dtype=np.float32),
+        "stock_timing": np.array([[68.0]], dtype=np.float32),
+        "stock_tier": np.array([[2]], dtype=np.uint8),
+        "stock_phase": np.array([[2]], dtype=np.uint8),
+        "open_low_stock": np.array([[1]], dtype=np.uint8),
+        "sector_score": np.array([[80.0]], dtype=np.float32),
+        "sector_tier": np.array([[2]], dtype=np.uint8),
+        "sector_peers": np.array([[6]], dtype=np.int16),
+        "sector_follow": np.array([[True]], dtype=bool),
+        "day_pct": np.array([[3.4]], dtype=np.float32),
+        "vwap_bias": np.array([[1.1]], dtype=np.float32),
+        "sector_lead": np.array([[0]], dtype=np.int32),
+    }
+    eng.update_tide_frame(frame, 0, now=now)
+    tel = eng.get_telemetry(now=now)
+    assert tel["frame_latency_ms"]["count"] == 1
+    assert tel["frame_latency_ms"]["p95"] >= 0.0
+    assert tel["counts"]["tide_frames"] == 1
+    assert tel["pillar_freshness"]["tide"]["fresh"] is True
+    assert "reports" in tel["paths"]["reports_dir"]
+
+    class _FakeNotifier:
+        _notify_queue = ()
+        def notify_special_signal(self, **_kw):
+            return True
+
+    bc = CatcherBroadcaster(notifier_provider=lambda: _FakeNotifier(), bypass_session_check=True)
+    bc.process_updates(
+        [], [], eng,
+        ebb_events=[{"kind": "EBB_EARLY_WARN", "code": "002281", "name": "光迅科技", "day": today, "ts": now, "vwap_bias": -1.3, "day_pct": -1.5, "ebb_reason": "破均转弱"}],
+        now=now,
+    )
+    b_tel = bc.get_telemetry()
+    assert b_tel["channel_counts"].get("EBB_EARLY_WARN") == 1
+    assert b_tel["total_broadcasts"] == 1
+
+
+def test_four_boards_ebb_alignment_consistency(tmp_path, monkeypatch):
+    import ats.ui.hot_pool_presenter as hp_mod
+    from ats.ui.catcher_stock_detail_dialog import CatcherTrackDetailDialog
+
+    _get_app()
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "cons.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day=today, ts=now,
+        price=112.0, day_pct=-4.8, sector="光通信", sector_follow_strength=32.0,
+        sources=["tide"], gradient=0, gradient_label="G0 走弱淘汰", strong_keep=False, broken=True,
+    )
+    it = ledger.get("002281")
+    it.ebb_level = 2
+    it.ebb_label = "🔴退潮破位"
+    it.ebb_reason = "破均线-4.2%·结构破位"
+    eng.tide_day = today
+    eng.tide_ts = now
+    eng.tide_stocks = {"002281": {"rank": 1, "sector": "光通信", "follow_strength": 32.0}}
+
+    al = eng.get_stock_alignment("002281")
+    rows = eng.get_tracked_rows()
+    assert al["ebb_label"] == "🔴退潮破位"
+    assert rows[0]["ebb_label"] == "🔴退潮破位"
+
+    dlg = CatcherTrackDetailDialog("002281", engine=eng)
+    try:
+        assert "🔴退潮破位" in dlg.lbl_kpi_ebb.text()
+    finally:
+        dlg.close()
+
+    monkeypatch.setattr(CatcherAlignmentEngine, "get_instance", classmethod(lambda cls: eng))
+    monkeypatch.setattr(hp_mod, "_tdx_quote_session_active", lambda: True)
+    snap = hp_mod.ats_linkage_snapshot(now, today)
+    val, detail = hp_mod.linkage_cell(snap, "tide", "002281")
+    assert val.endswith("·🔴破位")
+    assert "破均线-4.2%·结构破位" in detail

@@ -2132,9 +2132,16 @@ class ATSMainWindow(QMainWindow):
                 from ats.fusion.catcher_alignment import CatcherAlignmentEngine
                 from ats.fusion.catcher_broadcaster import CatcherBroadcaster
                 engine = CatcherAlignmentEngine.get_instance()
+                fav_codes = None
+                try:
+                    from global_favorites import GlobalFavoriteManager
+                    fav_codes = GlobalFavoriteManager().get_favorite_stocks()
+                except Exception:
+                    fav_codes = None
                 res = engine.sync_external_pillars(
                     allow_disk_hot_pool=True,
                     market_df=getattr(self, "current_df", None),
+                    watched_codes=fav_codes,
                 )
                 broadcaster = CatcherBroadcaster.get_instance()
                 broadcaster.process_updates(

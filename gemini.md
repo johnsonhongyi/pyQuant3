@@ -1,5 +1,17 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-08 08:11 【方案第36~37步：挖掘-跟踪-退潮全流程逻辑闭环加固、遥测延迟观测与路径自适应验证】(`stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/fusion/catcher_broadcaster.py`, `stock_standalone/ats/fusion/catcher_backfill.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/ats/ui/hot_sector_leaderboard.py`, `stock_standalone/ats/ui/daily_limit_up_dialog.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
+- [x] **【方案第36步：跨日清零、未开潮汐窗退潮闭环与四大看板全一致】**：
+  - **跨日退潮自动清零与盘中修复解除**（`ats/fusion/catcher_alignment.py`）：`upsert_observation()` 与 `update_prices_only()` 在新交易日首帧自动清空昨日残留 `ebb_level / ebb_label / ebb_reason`（完整保留 `daily_history` 历史退潮留痕）；抽取 `_apply_stock_ebb_state()` 与 `_assemble_group_ebb_events()`，当盘中走强修复至 `ebb_level == 0` 时即时解除当前退潮警示。
+  - **未开潮汐窗退潮监测闭环**（`ats/fusion/catcher_alignment.py`, `ats/ui/main_window.py`）：扩展 `sync_external_pillars(..., watched_codes=...)`，严格校验包级与行级 `trade_date` / `ts`（300s 同日新鲜度）后利用当日真实均价（`vwap / twap / nclose`）与日内回撤触发单股 `EBB_EARLY_WARN / EBB_BREAK_WARN` 及 `GROUP_EBB_WARN`（严禁用 0 或昨日均价伪造）；`ATSMainWindow._poll_fusion_launch_alerts()` 传入 `GlobalFavoriteManager` 自选重点池联合盯防。
+  - **四大看板退潮全拉通**（`ats/ui/hot_sector_leaderboard.py`, `ats/ui/daily_limit_up_dialog.py`）：在龙头突击与每日天梯的悬停详情和语音播报理由中同步附加实时退潮预警，与潮汐 3D、梯度热榜形成 100% 退潮闭环一致。
+- [x] **【方案第37步：实盘遥测观测与打包路径自适应合规】**：
+  - **实盘遥测延迟与通道观测**（`ats/fusion/catcher_alignment.py`, `ats/fusion/catcher_broadcaster.py`）：新增 `CatcherAlignmentEngine.get_telemetry()`（最近 120 帧耗时 `last / p50 / p95 / max`、4 维源新鲜度、共振率、路径信息与事件计数）与 `CatcherBroadcaster.get_telemetry()`（11 个播报通道计数与冷却队列状态）。
+  - **零裸 `__file__` 路径自适应**（`ats/fusion/catcher_alignment.py`, `ats/fusion/catcher_backfill.py`）：新增 `_resolve_app_root()` / `_safe_path()` 统一经 `sys_utils.get_app_root()` + `sys_utils.safe_resolve_path()` 解析（兜底走 `sys.executable`），彻底消除相关模块裸 `__file__` 路径推导。
+- [x] **【实盘 5,581 股延迟压测与全链路回归验收（最后一次 `.py` 编辑后）】**：
+  - 隔离 `2026-12-04` 实盘分钟缓存（5,581 股、12 关键槽位含重点跟踪）：`frame_latency_ms` **`p50 = 33.423 ms`、`p95 = 38.429 ms`、`max = 40.646 ms`**（全部 `< 50 ms`），`ebb_events = 38`、`rotation_events = 144`；
+  - 静态检查全通（`BOM_BAD: [] PY_COMPILE_OK: 7 BARE_FILE_BAD: []`）；4 套主回归（含新增 4 项单测）串行全部通过：**`32 + 25 + 49 + 2 = 108 passed, 0 failed`**。
+
 ## 2026-12-08 01:38 【方案第35步：多日复盘统计导出、退潮避险归因面板与跨看板退潮同步闭环】(`stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/ui/catcher_stock_detail_dialog.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/ats/ui/hot_pool_presenter.py`, `stock_standalone/ats/ui/fusion_ladder_dialog.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
 - [x] **【分日退潮拐点保留、避险归因与 CSV/Markdown 复盘报表原子导出】**（`ats/fusion/catcher_alignment.py`）：
   - 新增 `_carry_daily_ebb()`，在 `upsert_observation()` 与 `update_prices_only()` 覆写 `daily_history[day]` 时保留日内 `ebb_level` / `ebb_label` / `ebb_reason` / `first_ebb_price` / `first_ebb_time` 并实时刷新 `ebb_avoided_dd_pct`；`update_tide_frame()` 触发退潮时冻结当日首报退潮价与分时时间（早退同步补齐 `ebb_events`）；

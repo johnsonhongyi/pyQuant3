@@ -2559,8 +2559,11 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
             try:
                 from ats.fusion.catcher_alignment import CatcherAlignmentEngine
                 al = CatcherAlignmentEngine.get_instance().get_stock_alignment(c)
-                if al and al.get("resonance_count", 0) >= 2:
-                    reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
+                if al:
+                    if al.get("resonance_count", 0) >= 2:
+                        reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
+                    if int(al.get("ebb_level") or 0) >= 1:
+                        reason += f" | 警示:{al.get('ebb_label')}"
             except Exception:
                 pass
 
@@ -2744,7 +2747,8 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
             al = CatcherAlignmentEngine.get_instance().get_stock_alignment(code_clean)
             if al:
                 align_suffix = f" | {al.get('gradient_label')}·{al.get('resonance_badge')}·跟踪{al.get('days_tracked', 1)}日({al.get('cum_return_pct', 0):+.1f}%)"
-                type_tip += f"\n• 🌊 捕手多维对齐: {al.get('gradient_label')} | 共振:{al.get('resonance_badge')} | 板块跟随{al.get('sector_follow_strength', 0):.0f} | 累计浮盈{al.get('cum_return_pct', 0):+.1f}%({al.get('profit_state', '')})"
+                ebb_note = f" | 退潮:{al.get('ebb_label')}({al.get('ebb_reason', '')})" if int(al.get("ebb_level") or 0) >= 1 else ""
+                type_tip += f"\n• 🌊 捕手多维对齐: {al.get('gradient_label')} | 共振:{al.get('resonance_badge')} | 板块跟随{al.get('sector_follow_strength', 0):.0f} | 累计浮盈{al.get('cum_return_pct', 0):+.1f}%({al.get('profit_state', '')}){ebb_note}"
         except Exception:
             pass
         buy_type_score = compute_buy_type_sort_score(r)

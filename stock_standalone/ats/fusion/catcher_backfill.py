@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ats.fusion.catcher_alignment import CatcherAlignmentEngine, _finite, _norm_code
+from ats.fusion.catcher_alignment import CatcherAlignmentEngine, _finite, _norm_code, _resolve_app_root, _safe_path
 
 log = logging.getLogger(__name__)
 
@@ -28,15 +28,7 @@ def _is_running_pytest() -> bool:
 
 
 def _default_hot_pool_dir() -> str:
-    try:
-        from sys_utils import get_app_root
-        return os.path.join(get_app_root(), "logs", "fusion_shadow")
-    except Exception:
-        return os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "logs",
-            "fusion_shadow",
-        )
+    return _safe_path(os.path.join(_resolve_app_root(), "logs", "fusion_shadow"))
 
 
 def _seat_entries_to_map(seats: Any) -> Dict[str, Dict[str, Any]]:

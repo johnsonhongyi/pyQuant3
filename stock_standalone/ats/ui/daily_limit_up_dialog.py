@@ -2701,8 +2701,11 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         try:
             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
             al = CatcherAlignmentEngine.get_instance().get_stock_alignment(c)
-            if al and al.get("resonance_count", 0) >= 2:
-                reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
+            if al:
+                if al.get("resonance_count", 0) >= 2:
+                    reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
+                if int(al.get("ebb_level") or 0) >= 1:
+                    reason += f" | 警示:{al.get('ebb_label')}"
         except Exception:
             pass
         notifier.notify_special_signal(code=c, name=n, reason=reason, score=score, parent=self, source="每日天梯")
@@ -3274,10 +3277,11 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                     from ats.fusion.catcher_alignment import CatcherAlignmentEngine
                     al = CatcherAlignmentEngine.get_instance().get_stock_alignment(code)
                     if al:
+                        ebb_note = f" | 退潮:{al.get('ebb_label')}({al.get('ebb_reason', '')})" if int(al.get("ebb_level") or 0) >= 1 else ""
                         tip += (
                             f"\n• 🌊 多维捕手对齐: {al.get('gradient_label')} | {al.get('resonance_badge')} "
                             f"| 板块跟随{al.get('sector_follow_strength', 0):.0f} | 跟踪{al.get('days_tracked', 1)}日 "
-                            f"浮盈{al.get('cum_return_pct', 0):+.1f}%({al.get('profit_state', '')})"
+                            f"浮盈{al.get('cum_return_pct', 0):+.1f}%({al.get('profit_state', '')}){ebb_note}"
                         )
                 except Exception:
                     pass

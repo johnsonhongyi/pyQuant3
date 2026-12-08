@@ -51,6 +51,7 @@ class CatcherBroadcaster:
         self._rotation_cursor: int = 0
         self._last_multiday_step: Dict[str, int] = {}
         self._last_ebb_cd: Dict[Tuple[str, str], float] = {}
+        self._channel_counts: Dict[str, int] = {}
 
     def _get_notifier(self) -> Any:
         if self._notifier_provider is not None:
@@ -77,6 +78,10 @@ class CatcherBroadcaster:
             self._rotation_cursor = 0
             self._last_multiday_step.clear()
             self._last_ebb_cd.clear()
+            self._channel_counts.clear()
+
+    def _bump_channel(self, kind: str) -> None:
+        self._channel_counts[kind] = self._channel_counts.get(kind, 0) + 1
 
     def _dispatch(
         self,
@@ -183,6 +188,7 @@ class CatcherBroadcaster:
                 )
                 if record is not None:
                     record["kind"] = evt_kind
+                    self._bump_channel(evt_kind)
                     sent.append(record)
 
             # 1.5 后半场群体退潮与两级个股退潮（黄灯锁盈 / 红灯破位，允许同股由黄灯升级为红灯立即播报）
@@ -218,6 +224,7 @@ class CatcherBroadcaster:
                     if rec is not None:
                         rec["kind"] = "GROUP_EBB_WARN"
                         self._last_ebb_cd[(grp_key, "GROUP_EBB_WARN")] = now_ts
+                        self._bump_channel("GROUP_EBB_WARN")
                         sent.append(rec)
                 elif ekind in ("EBB_BREAK_WARN", "EBB_EARLY_WARN"):
                     ecode = str(evt.get("code") or "").zfill(6)
@@ -253,6 +260,7 @@ class CatcherBroadcaster:
                         self._last_ebb_cd[(ecode, ekind)] = now_ts
                         self._last_stock_cd[ecode] = now_ts
                         eng.ledger.mark_broadcast(ecode, ekind, now_ts)
+                        self._bump_channel(ekind)
                         sent.append(rec)
 
             # 2. 个股首次挖掘 / 多维共振升级 / 多日持续跟踪播报 / 高梯度去弱淘汰预警
@@ -294,6 +302,7 @@ class CatcherBroadcaster:
                         rec["kind"] = "WEAK_EVICT_WARN"
                         self._last_stock_cd[code] = now_ts
                         eng.ledger.mark_broadcast(code, "WEAK_EVICT_WARN", now_ts)
+                        self._bump_channel("WEAK_EVICT_WARN")
                         sent.append(rec)
                     continue
 
@@ -324,6 +333,7 @@ class CatcherBroadcaster:
                         rec["kind"] = "MULTIDAY_CONTINUE"
                         self._last_stock_cd[code] = now_ts
                         eng.ledger.mark_broadcast(code, "MULTIDAY_CONTINUE", now_ts)
+                        self._bump_channel("MULTIDAY_CONTINUE")
                         sent.append(rec)
                 elif trans.get("is_first_catch_today"):
                     if now_ts - last_cd < 600.0:
@@ -349,6 +359,7 @@ class CatcherBroadcaster:
                         rec["kind"] = "FIRST_CATCH"
                         self._last_stock_cd[code] = now_ts
                         eng.ledger.mark_broadcast(code, "FIRST_CATCH", now_ts)
+                        self._bump_channel("FIRST_CATCH")
                         sent.append(rec)
                 elif trans.get("gradient_upgraded") or trans.get("new_sources_added"):
                     if now_ts - last_cd < 480.0:
@@ -373,6 +384,7 @@ class CatcherBroadcaster:
                         rec["kind"] = "GRADIENT_UPGRADE"
                         self._last_stock_cd[code] = now_ts
                         eng.ledger.mark_broadcast(code, "GRADIENT_UPGRADE", now_ts)
+                        self._bump_channel("GRADIENT_UPGRADE")
                         sent.append(rec)
         return sent
 
@@ -468,4 +480,22 @@ class CatcherBroadcaster:
                 self._last_stock_cd[code] = now_ts
                 self._last_rotation_global_ts = now_ts
                 eng.ledger.mark_broadcast(code, "HOT_RANK_ROTATION", now_ts)
+                self._bump_channel("HOT_RANK_ROTATION")
             return rec
+
+    def get_telemetry(self) -> Dict[str, Any]:
+        """返回各播报通道触发次数、冷却状态数量与通知队列深度。"""
+        with self._lock:
+            try:
+                notifier = self._get_notifier()
+            except Exception:
+                notifier = None
+            q_len = len(getattr(notifier, "_notify_queue", ()) or ()) if notifier is not None else 0
+            return {
+                "day": self._day,
+                "channel_counts": dict(self._channel_counts),
+                "total_broadcasts": int(sum(self._channel_counts.values())),
+                "stock_cooldown_keys": len(self._last_stock_cd),
+                "ebb_cooldown_keys": len(self._last_ebb_cd),
+                "notifier_queue_len": int(q_len),
+            }
