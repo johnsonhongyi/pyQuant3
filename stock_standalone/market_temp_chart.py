@@ -36,6 +36,7 @@ class MarketTempHistoryManager:
         self.records = []
         self.last_record_time = 0
         self.last_save_time = time.time()  # 初始化上次写盘时间
+        self._dirty = False
         # 统一使用 get_app_root 或相对路径的 logs 目录
         from sys_utils import get_app_root
         try:
@@ -44,12 +45,16 @@ class MarketTempHistoryManager:
             local_filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "market_temp_history.json")
 
         os.makedirs(os.path.dirname(local_filepath), exist_ok=True)
-        try:
-            from linkage_storage import runtime_file
-            self.filepath = runtime_file(local_filepath, max_bytes=8 * 1024 * 1024, archive=True)
-        except Exception as exc:
-            logger.debug(f"MarketTempHistoryManager RAMDisk unavailable, fallback to local: {exc}")
+        import sys
+        if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
             self.filepath = local_filepath
+        else:
+            try:
+                from linkage_storage import runtime_file
+                self.filepath = runtime_file(local_filepath, max_bytes=8 * 1024 * 1024, archive=True)
+            except Exception as exc:
+                logger.debug(f"MarketTempHistoryManager RAMDisk unavailable, fallback to local: {exc}")
+                self.filepath = local_filepath
         self.load_history()
 
     def load_history(self):
@@ -78,7 +83,9 @@ class MarketTempHistoryManager:
             self.records = []
 
     def save_history(self):
-        """保存历史记录"""
+        """保存历史记录（无脏数据且目标已存在时跳过写盘）"""
+        if not getattr(self, "_dirty", False) and os.path.exists(self.filepath):
+            return
         try:
             today_str = datetime.now().strftime("%Y-%m-%d")
             data = {
@@ -89,6 +96,7 @@ class MarketTempHistoryManager:
             with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             os.replace(tmp_file, self.filepath)
+            self._dirty = False
         except Exception as e:
             logger.error(f"Failed to save market temp history: {e}")
 
@@ -111,6 +119,7 @@ class MarketTempHistoryManager:
         }
         
         self.records.append(record)
+        self._dirty = True
         
         # 限制单日记录数量，避免内存泄露 (4小时交易时间，若5秒一次则共 2880 条)
         if len(self.records) > 5000:

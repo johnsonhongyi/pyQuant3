@@ -2014,7 +2014,7 @@ class ATSMainWindow(QMainWindow):
             self._launch_alert_poller = LaunchAlertPoller(self._notify_fusion_launch)
             self._tide_alert_poller = TideAlertPoller(self._notify_tide_confirmation)
             self._launch_alert_timer = QTimer(self)
-            self._launch_alert_timer.setInterval(3000)
+            self._launch_alert_timer.setInterval(3000 if market_active else 60000)
             self._launch_alert_timer.timeout.connect(self._poll_fusion_launch_alerts)
             self._launch_alert_timer.start()
         except Exception:
@@ -2049,7 +2049,7 @@ class ATSMainWindow(QMainWindow):
             threading.Thread(target=self._linkage_receipt_worker, name="ATSLinkageReceipt", daemon=True).start()
             QTimer.singleShot(1000, self._reconcile_linkage_favorites)
             self._linkage_heartbeat_timer = QTimer(self)
-            self._linkage_heartbeat_timer.setInterval(30000)
+            self._linkage_heartbeat_timer.setInterval(30000 if market_active else 120000)
             self._linkage_heartbeat_timer.timeout.connect(self._send_linkage_heartbeat)
             self._linkage_heartbeat_timer.start()
         except Exception:
@@ -2116,8 +2116,15 @@ class ATSMainWindow(QMainWindow):
             self.update_timer.start(60000)
 
     def _poll_fusion_launch_alerts(self):
-        """主线程轻量增量轮询；与交易、回放及影子写入线程隔离。"""
+        """主线程轻量增量轮询；非交易时段自动降频至 60s 并跳过磁盘/引擎空转。"""
         if getattr(self, "_is_closing", False):
+            return
+        market_active = self._is_market_session_active()
+        timer = getattr(self, "_launch_alert_timer", None)
+        desired_interval = 3000 if market_active else 60000
+        if timer is not None and timer.interval() != desired_interval:
+            timer.setInterval(desired_interval)
+        if not market_active:
             return
         try:
             poller = getattr(self, "_launch_alert_poller", None)
@@ -4406,7 +4413,7 @@ class ATSMainWindow(QMainWindow):
                 self._pending_linkage_quotes = None
                 self._ipc_frame_timer = QTimer(self)
                 self._ipc_frame_timer.timeout.connect(self._consume_latest_ipc_frame)
-                self._ipc_frame_timer.start(250)
+                self._ipc_frame_timer.start(250 if self._is_market_session_active() else 1000)
                 self.bridge.start_realtime_listener(
                     port=26670,
                     data_callback=self._queue_latest_ipc_frame,
@@ -4826,6 +4833,11 @@ class ATSMainWindow(QMainWindow):
                 watchlist.on_ipc_full_snapshot(watchlist_full, watchlist_full.attrs['_ats_queued_ns'] / 1e9)
         if linkage_quotes is not None:
             self._apply_linkage_quotes(linkage_quotes)
+        ipc_timer = getattr(self, '_ipc_frame_timer', None)
+        if ipc_timer is not None:
+            desired_ipc_ms = 250 if (frame is not None or self._is_market_session_active()) else 1000
+            if ipc_timer.interval() != desired_ipc_ms:
+                ipc_timer.setInterval(desired_ipc_ms)
 
     def _apply_linkage_quotes(self, package):
         """Store and display favorite-only quotes without adding them to market decisions."""
@@ -7892,12 +7904,36 @@ class ATSMainWindow(QMainWindow):
             threads.extend(SBCProcessManager.get_instance()._close_workers)
 
             def flush_archives():
-                if evaluation_store.flush(timeout_sec=max(0.0, deadline - time.monotonic()),
-                                          require_clean=True, force=True):
-                    return True
-                return evaluation_store.persist_recovery(
-                    recovery_journal_path(get_app_root()),
-                    timeout_sec=max(0.0, deadline - time.monotonic()))
+                ok = evaluation_store.flush(
+                    timeout_sec=max(0.0, deadline - time.monotonic()),
+                    require_clean=True, force=True,
+                )
+                if not ok:
+                    ok = evaluation_store.persist_recovery(
+                        recovery_journal_path(get_app_root()),
+                        timeout_sec=max(0.0, deadline - time.monotonic()),
+                    )
+                try:
+                    import sys as _sys
+                    ca_mod = _sys.modules.get('ats.fusion.catcher_alignment')
+                    eng_cls = getattr(ca_mod, 'CatcherAlignmentEngine', None)
+                    eng_inst = getattr(eng_cls, '_instance', None)
+                    if eng_inst is not None and getattr(eng_inst, 'ledger', None) is not None:
+                        if getattr(eng_inst.ledger, '_dirty', False):
+                            eng_inst.ledger.flush()
+                    mt_mod = _sys.modules.get('market_temp_chart')
+                    mt_cls = getattr(mt_mod, 'MarketTempHistoryManager', None)
+                    mt_inst = getattr(mt_cls, '_instance', None)
+                    if mt_inst is not None:
+                        mt_inst.save_history()
+                    ls_mod = _sys.modules.get('linkage_storage')
+                    if ls_mod is not None and getattr(ls_mod, '_archive_targets', None):
+                        ls_mod.persist_registered_runtime(
+                            timeout=min(10.0, max(1.0, deadline - time.monotonic()))
+                        )
+                except Exception:
+                    logger.debug("ATS RAMDisk/ledger shutdown archive skipped or partial", exc_info=True)
+                return ok
 
             def wait_for_child_cleanup():
                 if not wait_for_threads(threads, deadline):
@@ -8157,7 +8193,9 @@ class ATSMainWindow(QMainWindow):
             '_status_clock_timer', 'update_timer', '_favorites_poll_timer',
             '_history_load_timer', '_price_load_timer', '_auto_switch_timer',
             'pool_rotation_timer', 'rotation_timer', '_ipc_frame_timer',
-            '_realtime_refresh_gate', '_realtime_ui_debounce_timer'
+            '_realtime_refresh_gate', '_realtime_ui_debounce_timer',
+            '_launch_alert_timer', '_next_day_watch_timer',
+            '_ipc_subscription_timer', '_linkage_heartbeat_timer',
         ]
         for t_name in timers_to_stop:
             if hasattr(self, t_name):
@@ -8606,10 +8644,16 @@ class ATSMainWindow(QMainWindow):
     def _send_linkage_heartbeat(self):
         if getattr(self, '_is_closing', False) or not hasattr(self, '_linkage_receipt_queue'):
             return
+        market_active = self._is_market_session_active()
+        hb_timer = getattr(self, '_linkage_heartbeat_timer', None)
+        desired_hb_ms = 30000 if market_active else 120000
+        if hb_timer is not None and hb_timer.interval() != desired_hb_ms:
+            hb_timer.setInterval(desired_hb_ms)
         # 若 TK 管道已被证实不可达且距离上次尝试不足 30s，跳过心跳排队，避免无效工作与队列膨胀
         if getattr(self, '_linkage_pipe_available', None) is False:
             now = time.monotonic()
-            if now - getattr(self, '_linkage_pipe_last_attempt_at', 0.0) < 30.0:
+            min_retry = 30.0 if market_active else 120.0
+            if now - getattr(self, '_linkage_pipe_last_attempt_at', 0.0) < min_retry:
                 return
         try:
             from global_favorites import GlobalFavoriteManager

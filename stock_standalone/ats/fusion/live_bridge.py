@@ -42,7 +42,7 @@ from ats.fusion.tracker import (
     deploy_path,
 )
 from ats.fusion.ranking import score_entry
-from ats.fusion.session_ctx import SessionContextStore, TEMP_HISTORY_PATH
+from ats.fusion.session_ctx import SessionContextStore, TEMP_HISTORY_PATH, resolve_temp_history_path
 from ats.fusion.lifecycle import MarketLifecycle
 
 def _app_root() -> str:
@@ -143,11 +143,12 @@ class FusionLiveBridge:
         取不到就返回空——close_day 会把 temp 记进 missing，不用猜测值冒充。
         """
         try:
-            if not os.path.exists(TEMP_HISTORY_PATH):
+            temp_path = resolve_temp_history_path(TEMP_HISTORY_PATH)
+            if not os.path.exists(temp_path):
                 return []
-            mt = os.path.getmtime(TEMP_HISTORY_PATH)
+            mt = os.path.getmtime(temp_path)
             if self._temp_cache.get("mtime") != mt:
-                with open(TEMP_HISTORY_PATH, "r", encoding="utf-8") as f:
+                with open(temp_path, "r", encoding="utf-8") as f:
                     payload = json.load(f)
                 recs = [r for r in (payload.get("records") or []) if isinstance(r, dict)]
                 self._temp_cache = {"day": str(payload.get("date") or ""),

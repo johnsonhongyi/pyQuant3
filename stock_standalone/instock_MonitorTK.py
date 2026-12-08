@@ -2934,7 +2934,19 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._is_pumping_events = False
             if not getattr(self, '_is_closing', False):
                 try:
-                    self._qt_event_after_id = self.after(50, self._process_qt_events)
+                    next_qt_ms = 500
+                    qt_app_chk = QApplication.instance()
+                    if qt_app_chk is not None:
+                        try:
+                            has_visible_qt = any(w.isVisible() for w in qt_app_chk.topLevelWidgets())
+                        except Exception:
+                            has_visible_qt = True
+                        if has_visible_qt:
+                            try:
+                                next_qt_ms = 50 if cct.get_work_time() else 150
+                            except Exception:
+                                next_qt_ms = 100
+                    self._qt_event_after_id = self.after(next_qt_ms, self._process_qt_events)
                 except tk.TclError:
                     pass
 
@@ -13099,7 +13111,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         except Exception as e:
             logger.warning(f"Error in poll_favorites_loop: {e}")
         finally:
-            self.after(500, self._poll_favorites_loop)
+            try:
+                next_fav_ms = 2000 if cct.get_work_time() else 5000
+            except Exception:
+                next_fav_ms = 5000
+            self.after(next_fav_ms, self._poll_favorites_loop)
 
     def _drain_favorite_write_results(self):
         """在 Tk 主线程展示异步收藏写入回执。"""

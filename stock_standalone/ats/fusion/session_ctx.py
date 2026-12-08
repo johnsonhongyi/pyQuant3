@@ -50,6 +50,24 @@ TEMP_HISTORY_PATH = os.path.join(
     _app_root(),
     "logs", "market_temp_history.json",
 )
+
+
+def resolve_temp_history_path(local_path: str = TEMP_HISTORY_PATH) -> str:
+    """优先读取盘中 RAMDisk 运行时温度历史，不可用、测试态或不存在时回退本地归档路径。"""
+    import sys
+    if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+        return local_path
+    try:
+        from linkage_storage import runtime_file
+        rt_path = runtime_file(local_path, max_bytes=8 * 1024 * 1024, archive=False)
+        if rt_path and os.path.exists(rt_path):
+            if not os.path.exists(local_path) or os.path.getmtime(rt_path) >= os.path.getmtime(local_path):
+                return rt_path
+    except Exception:
+        pass
+    return local_path
+
+
 KEEP_DAYS = 120
 
 
