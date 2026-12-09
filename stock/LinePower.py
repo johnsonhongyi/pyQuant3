@@ -212,7 +212,11 @@ if __name__ == "__main__":
                 import pywencai
                 import datetime
                 # df  = pywencai.get(query=code.split()[0], sort_order='asc')
-                df  = pywencai.get(query=code.split()[0])
+                try:
+                    df  = pywencai.get(query=code.split()[0])
+                except Exception as e:
+                    print("pywencai.get error:%s" % (e))
+                    df = None
                 if not isinstance(df, pd.DataFrame):
                     print("pls run update: pip install -U --no-deps pywencai")
                     print("df is not ok:%s"%(df))

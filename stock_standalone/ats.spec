@@ -75,6 +75,12 @@ a = Analysis(
                     'ats.llm.offline_learning', 'ats.ui.ipo_learning_console',
                     'ats.llm.ipo_codex_chat', 'ats.ui.ipo_codex_dialogue',
                     'ats.ui.responsive_flow',
+                    # ATS 潮汐捕手 / 退潮闭环与多日复盘模块
+                    'csv', 'global_favorites',
+                    'ats.fusion.market_tide', 'ats.fusion.tide_discovery', 'ats.fusion.names',
+                    'ats.fusion.catcher_alignment', 'ats.fusion.catcher_broadcaster', 'ats.fusion.catcher_backfill',
+                    'ats.ui.market_tide_dialog', 'ats.ui.market_tide_multiday', 'ats.ui.market_tide_stock_catch',
+                    'ats.ui.catcher_stock_detail_dialog', 'ats.ui.hot_pool_presenter',
                     ] + tk_hiddenimports + yaml_hiddenimports,
     hookspath=[],
     hooksconfig={},

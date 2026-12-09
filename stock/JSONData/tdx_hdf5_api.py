@@ -5,6 +5,7 @@
 import os
 import sys
 import time
+import threading
 import pandas as pd
 from pandas import HDFStore
 sys.path.append("..")
@@ -25,6 +26,7 @@ Debug_is_not_find = 0
 # Compress_Count = 1
 BaseDir = cct.get_ramdisk_dir()
 import tables
+_HDF_GLOBAL_LOCK = threading.RLock()
 #import fcntl linux
 #lock：
 # fcntl.flock(f,fcntl.LOCK_EX)
