@@ -1067,6 +1067,14 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         sz_vr = float(summary.get('sz_vr', 1.0) or 1.0)
         cy_vr = float(summary.get('cy_vr', 1.0) or 1.0)
         bj_vr = float(summary.get('bj_vr', 1.0) or 1.0)
+        big_count = int(summary.get('big_count', 0) or 0)
+        big_count_wan = float(summary.get('big_count_wan', 0.0) or 0.0)
+        if big_count > 0 and big_count_wan <= 0.0:
+            big_count_wan = round(big_count / 10000.0, 2)
+        big_count_ratio = float(summary.get('big_count_ratio', 1.0) or 1.0)
+        big_count_v_wan = float(summary.get('big_count_v_wan', 0.0) or 0.0)
+        big_count_date = str(summary.get('big_count_date', '') or '')
+        big_is_current_td = bool(summary.get('big_count_is_current_trade_date', True))
 
         # 1. 语音与展示文案格式化
         if total_amt >= 10000.0:
@@ -1080,11 +1088,24 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         abs_diff_val = abs(diff_amt)
         abs_diff_voice = f"{abs_diff_val:.1f}亿元"
 
+        has_big = bool(big_is_current_td and big_count > 0 and big_count_wan > 0)
         if is_intraday:
             if proj_total_str:
-                voice_text = f"全市成交额{amt_voice}，{diff_label}{diff_action}{abs_diff_voice}，全天预估{proj_total_str}。"
+                base_voice = f"全市成交额{amt_voice}，{diff_label}{diff_action}{abs_diff_voice}，全天预估{proj_total_str}"
             else:
-                voice_text = f"全市成交额{amt_voice}，{diff_label}{diff_action}{abs_diff_voice}。"
+                base_voice = f"全市成交额{amt_voice}，{diff_label}{diff_action}{abs_diff_voice}"
+            if has_big:
+                big_proj_voice = (
+                    f"，预估全天{big_count_v_wan:.1f}万"
+                    if big_count_v_wan > 0
+                    else ""
+                )
+                voice_text = f"{base_voice}，大单{big_count_wan:.1f}万，量比{big_count_ratio:.2f}倍{big_proj_voice}。"
+                big_proj_msg = f" | 预估全天: {big_count_v_wan:.1f}万" if big_count_v_wan > 0 else ""
+                big_line = f"\n• 大单监控: {big_count_wan:.1f}万 ({big_count_ratio:.2f}x){big_proj_msg}"
+            else:
+                voice_text = f"{base_voice}。"
+                big_line = ""
             title = "📊 全市成交额播报 [盘中定时]"
             proj_line = f"• 全天预估: {proj_total_str}\n" if proj_total_str else ""
             message = (
@@ -1092,14 +1113,23 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 f"• {diff_label}: {diff_str} ({diff_action})\n"
                 f"{proj_line}"
                 f"• 指数量比: 沪{sh_vr:.2f}x | 深{sz_vr:.2f}x | 创{cy_vr:.2f}x | 北{bj_vr:.2f}x"
+                f"{big_line}"
             )
         else:
-            voice_text = f"全市收盘总成交额{amt_voice}，全天较昨{diff_action}{abs_diff_voice}。"
+            base_voice = f"全市收盘总成交额{amt_voice}，全天较昨{diff_action}{abs_diff_voice}"
+            if has_big:
+                voice_text = f"{base_voice}，大单{big_count_wan:.1f}万，量比{big_count_ratio:.2f}倍。"
+                date_tag = f" [{big_count_date}]" if big_count_date else ""
+                big_line = f"\n• 大单监控: {big_count_wan:.1f}万 ({big_count_ratio:.2f}x){date_tag}"
+            else:
+                voice_text = f"{base_voice}。"
+                big_line = ""
             title = "📊 全市成交额播报 [收盘播报]"
             message = (
                 f"• 全天收盘: {amt_display}\n"
                 f"• 全天较昨: {diff_str} ({diff_action})\n"
                 f"• 指数量比: 沪{sh_vr:.2f}x | 深{sz_vr:.2f}x | 创{cy_vr:.2f}x | 北{bj_vr:.2f}x"
+                f"{big_line}"
             )
 
         item = {

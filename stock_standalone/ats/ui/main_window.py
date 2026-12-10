@@ -3711,9 +3711,15 @@ class ATSMainWindow(QMainWindow):
             cur_hm = now_dt.strftime("%H:%M")
             SCHEDULE_SLOTS = {"10:00", "10:30", "11:00", "11:30", "13:00", "13:30", "14:00", "14:30", "15:00"}
 
+            today_str = now_dt.strftime("%Y-%m-%d")
             if not force:
-                # 1. 交易日校验 (非交易日不播报)
+                # 1. 交易日校验 (兼顾周末与法定节假日，非交易日不播报)
                 is_trade_day = cct.get_work_day_status() if hasattr(cct, 'get_work_day_status') else (now_dt.weekday() < 5)
+                if is_trade_day and hasattr(cct, 'get_day_istrade_date'):
+                    try:
+                        is_trade_day = bool(cct.get_day_istrade_date(today_str))
+                    except Exception:
+                        pass
                 if not is_trade_day:
                     return
 
@@ -3721,7 +3727,6 @@ class ATSMainWindow(QMainWindow):
                     return
 
                 # 2. 防抖校验：同一天同一个时间槽位仅播报一次
-                today_str = now_dt.strftime("%Y-%m-%d")
                 slot_key = (today_str, cur_hm)
                 if not hasattr(self, '_announced_market_volume_slots'):
                     self._announced_market_volume_slots = set()
@@ -3733,6 +3738,20 @@ class ATSMainWindow(QMainWindow):
             from ats.alert_notifier import AlertNotifier
             cde = CapitalDragonEngine.get_instance()
             summary = cde.get_market_indices_and_volume_summary()
+            enrich_fn = getattr(cde, 'enrich_summary_with_big_count', None)
+            if callable(enrich_fn) and isinstance(summary, dict) and float(summary.get('total_amt', 0.0) or 0.0) > 0:
+                enriched = enrich_fn(summary, now_dt=now_dt)
+                if isinstance(enriched, dict) and float(enriched.get('total_amt', 0.0) or 0.0) > 0:
+                    summary = enriched
+
+            # 4. 严格校验整点播报内的 BigCount 属于当日交易日数据，杜绝跨日旧数混入今日语音
+            if isinstance(summary, dict) and int(summary.get('big_count', 0) or 0) > 0:
+                bc_date = str(summary.get('big_count_date', '') or '')
+                if bc_date and bc_date != today_str:
+                    summary = dict(summary)
+                    summary['big_count'] = 0
+                    summary['big_count_wan'] = 0.0
+                    summary['big_count_is_current_trade_date'] = False
             
             # 若数据有效，触发统一通知播报，并在确认播报成功后才消耗令牌
             if summary and float(summary.get('total_amt', 0.0) or 0.0) > 0:

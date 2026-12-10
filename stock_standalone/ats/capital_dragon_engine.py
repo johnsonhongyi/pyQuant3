@@ -290,6 +290,8 @@ class CapitalDragonEngine:
         # _bg_market_summary_ts: 缓存写入时间戳
         self._bg_market_summary_cache: Dict[str, Any] = {}
         self._bg_market_summary_ts: float = 0.0
+        self._big_count_cache: Dict[str, Any] = {}
+        self._big_count_cache_ts: float = 0.0
         self._bg_updater_lock = threading.Lock()
         self._bg_updater_thread = None
         self._bg_updater_stop = threading.Event()
@@ -1350,7 +1352,7 @@ class CapitalDragonEngine:
                 with open(summary_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                 if data and float(data.get('total_amt', 0.0) or 0.0) > 0:
-                    return data
+                    return self.enrich_summary_with_big_count(data)
             except Exception:
                 pass
         return None
@@ -1556,6 +1558,8 @@ class CapitalDragonEngine:
             except Exception as e_bar:
                 logger.debug(f"[CapitalDragonEngine] 从通达信日线提取收盘大盘数据异常: {e_bar}")
 
+        big_count_info = self._fetch_big_count_info(now_dt=now_dt)
+
         if not extracted:
             # 🛡️ 守卫：若实时盘口未成交且处于开盘前/休市期，但昨日基准存在，构造盘前预备大盘快照 (不留白，彻底激活UI)
             if prev_data and float(prev_data.get('total', 0.0) or 0.0) > 0:
@@ -1565,16 +1569,172 @@ class CapitalDragonEngine:
                     'cy': {'amount_yi': round(float(prev_data.get('cy', 0.0) or 0.0), 1), 'vol_ratio': 1.0},
                     'bj': {'amount_yi': round(float(prev_data.get('bj', 0.0) or 0.0), 1), 'vol_ratio': 1.0},
                 }
-                res = self._build_summary_result(pre_extracted, prev_data, now_dt)
+                res = self._build_summary_result(pre_extracted, prev_data, now_dt, big_count_info=big_count_info)
                 self._bg_market_summary_cache = res
                 self._bg_market_summary_ts = time.time()
             return
 
         # ③ 写入后台缓存（原子覆盖，主线程下次读取即为最新值）
-        res = self._build_summary_result(extracted, prev_data, now_dt)
+        res = self._build_summary_result(extracted, prev_data, now_dt, big_count_info=big_count_info)
         self._bg_market_summary_cache = res
         self._bg_market_summary_ts = time.time()
         self._save_latest_market_summary(res)
+
+    def _fetch_big_count_info(
+        self, now_dt: Optional[Any] = None, *, force_refresh: bool = False
+    ) -> Dict[str, Any]:
+        """后台线程专属：拉取并持久化全市场 [BigCount] 大单统计（带日期与昨日基准隔离）。"""
+        import datetime
+        if now_dt is None:
+            now_dt = datetime.datetime.now()
+        try:
+            from JSONData import realdatajson as rd
+            near_slot = (now_dt.minute in (29, 30, 59, 0))
+            max_age = 25.0 if near_slot else 60.0
+            info = rd.get_big_count_info(
+                write=True,
+                force_refresh=force_refresh,
+                max_age=max_age,
+                now_dt=now_dt,
+            )
+            if info and int(info.get("big_now", 0) or 0) > 0:
+                self._big_count_cache = dict(info)
+                self._big_count_cache_ts = time.monotonic()
+            return dict(info) if info else {}
+        except Exception as exc:
+            logger.debug(f"[CapitalDragonEngine] 获取 BigCount 异常: {exc}")
+            return dict(self._big_count_cache) if self._big_count_cache else {}
+
+    @staticmethod
+    def _format_big_count_parts(bc: Optional[Dict[str, Any]], ratio_t: float) -> Tuple[Dict[str, Any], str, str, str]:
+        """将 BigCount 字典格式化为统一字段、状态栏 HTML 片段、纯文本片段与 Tooltip 片段。"""
+        is_current_td = bool((bc or {}).get("is_current_trade_date", True))
+        raw_count = int((bc or {}).get("big_now", 0) or 0)
+        big_count = raw_count if is_current_td else 0
+        big_count_wan = float(
+            (bc or {}).get("big_now_wan", round(big_count / 10000.0, 2) if big_count > 0 else 0.0) or 0.0
+        ) if is_current_td else 0.0
+        big_count_ratio = float((bc or {}).get("ratio", 1.0) or 1.0) if is_current_td else 1.0
+        big_count_v = int((bc or {}).get("big_v", 0) or 0) if is_current_td else 0
+        big_count_v_wan = float(
+            (bc or {}).get("big_v_wan", round(big_count_v / 10000.0, 2) if big_count_v > 0 else 0.0) or 0.0
+        ) if is_current_td else 0.0
+        big_count_date = str((bc or {}).get("date", "") or "") if is_current_td else ""
+        big_count_last = int((bc or {}).get("last_type2", 0) or 0)
+        big_count_last_wan = float(
+            (bc or {}).get("last_type2_wan", round(big_count_last / 10000.0, 2) if big_count_last > 0 else 0.0) or 0.0
+        )
+        big_count_last_date = str((bc or {}).get("last_date", "") or "")
+        big_is_intraday = bool((bc or {}).get("is_intraday", False)) if is_current_td else False
+
+        fields = {
+            "big_count": big_count,
+            "big_count_wan": big_count_wan,
+            "big_count_ratio": big_count_ratio,
+            "big_count_v": big_count_v,
+            "big_count_v_wan": big_count_v_wan,
+            "big_count_date": big_count_date,
+            "big_count_last": big_count_last,
+            "big_count_last_wan": big_count_last_wan,
+            "big_count_last_date": big_count_last_date,
+            "big_count_is_current_trade_date": is_current_td,
+        }
+        big_html_part = ""
+        big_plain_part = ""
+        big_tooltip_part = ""
+        if big_count > 0 and big_count_wan > 0:
+            big_ratio_color = "#ff5555" if big_count_ratio >= 1.0 else "#00ff88"
+            big_html_part = (
+                f" &nbsp;|&nbsp; <span style='color:#8e8e93;'>大单</span>"
+                f"<span style='color:#58a6ff; font-weight:bold;'>{big_count_wan:.1f}万</span>"
+                f"<span style='color:#8e8e93;'>,</span>"
+                f"<span style='color:{big_ratio_color}; font-weight:bold;'>量比{big_count_ratio:.1f}倍</span>"
+            )
+            big_plain_part = f" | 大单{big_count_wan:.1f}万,量比{big_count_ratio:.1f}倍"
+            big_date_tag = f" [{big_count_date}]" if big_count_date else ""
+            big_proj_line = (
+                f"  全天大单预估: {big_count_v_wan:.1f}万 ({big_count_v:,})\n"
+                if (big_is_intraday and big_count_v > 0)
+                else ""
+            )
+            big_last_line = (
+                f"  昨日大单基准: {big_count_last_wan:.1f}万 ({big_count_last:,})"
+                f"{f' [{big_count_last_date}]' if big_count_last_date else ''}"
+                if big_count_last > 0
+                else ""
+            )
+            big_tooltip_part = (
+                f"\n────────────────────────\n"
+                f"• 全市场大单监控 ([BigCount]):\n"
+                f"  当前大单总量: {big_count_wan:.1f}万 ({big_count:,}){big_date_tag}\n"
+                f"  虚拟量比(Ratio): {big_count_ratio:.2f}x (对齐交易进度 {ratio_t*100.0:.1f}%)\n"
+                f"{big_proj_line}"
+                f"{big_last_line}"
+            ).rstrip("\n")
+        return fields, big_html_part, big_plain_part, big_tooltip_part
+
+    def enrich_summary_with_big_count(self, summary: Dict[str, Any], now_dt: Optional[Any] = None) -> Dict[str, Any]:
+        """若摘要缺失 BigCount 或日期非当前有效交易日，零网络 IO 本地补齐或剔除过期大单。"""
+        if not isinstance(summary, dict):
+            return summary
+        expected_active_date = ""
+        try:
+            import datetime
+            from JSONData import realdatajson as rd
+            dt_ref = now_dt if now_dt is not None else datetime.datetime.now()
+            expected_active_date = rd._resolve_bigcount_trade_dates(dt_ref)[4]
+        except Exception:
+            expected_active_date = ""
+
+        cur_big = int(summary.get("big_count", 0) or 0)
+        cur_big_date = str(summary.get("big_count_date", "") or "")
+        is_stale_date = bool(expected_active_date and cur_big > 0 and cur_big_date != expected_active_date)
+        if cur_big > 0 and not is_stale_date:
+            return summary
+
+        bc = self._load_offline_big_count_info(now_dt=now_dt)
+        bc_valid = bool(
+            bc
+            and int(bc.get("big_now", 0) or 0) > 0
+            and bool(bc.get("is_current_trade_date", True))
+            and ((not expected_active_date) or str(bc.get("date", "") or "") == expected_active_date)
+        )
+        if not bc_valid:
+            if not is_stale_date:
+                return summary
+            # 当前摘要里携带的是跨日过期 BigCount 且本地暂无新交易日数据：清理旧字段防误播
+            out = dict(summary)
+            for k in ("big_count", "big_count_v", "big_count_last"):
+                out[k] = 0
+            for k in ("big_count_wan", "big_count_v_wan", "big_count_last_wan"):
+                out[k] = 0.0
+            out["big_count_ratio"] = 1.0
+            out["big_count_date"] = ""
+            out["big_count_is_current_trade_date"] = False
+            return out
+
+        out = dict(summary)
+        ratio_t = float(out.get("ratio_t", 1.0) or 1.0)
+        fields, big_html_part, big_plain_part, big_tooltip_part = self._format_big_count_parts(bc, ratio_t)
+        out.update(fields)
+        if big_html_part and ("大单:" not in str(out.get("formatted_html", "")) and "量比" not in str(out.get("formatted_html", "")).split("全市:")[-1]):
+            out["formatted_html"] = f"{out.get('formatted_html', '')}{big_html_part}"
+        if big_plain_part and ("大单:" not in str(out.get("plain_text", "")) and "量比" not in str(out.get("plain_text", "")).split("全市:")[-1]):
+            out["plain_text"] = f"{out.get('plain_text', '')}{big_plain_part}"
+        if big_tooltip_part and "[BigCount]" not in str(out.get("tooltip_text", "")):
+            out["tooltip_text"] = f"{out.get('tooltip_text', '')}{big_tooltip_part}"
+        return out
+
+    def _load_offline_big_count_info(self, now_dt: Optional[Any] = None) -> Dict[str, Any]:
+        """纯本地读取 count.ini 大单缓存（零网络 IO，供主线程/降级兜底安全复用）。"""
+        if self._big_count_cache and int(self._big_count_cache.get("big_now", 0) or 0) > 0:
+            return dict(self._big_count_cache)
+        try:
+            from JSONData import realdatajson as rd
+            info = rd.get_big_count_info(write=False, offline_only=True, now_dt=now_dt)
+            return dict(info) if info else {}
+        except Exception:
+            return {}
 
     def _get_or_load_yesterday_benchmark(self) -> dict:
         """获取或从本地持久化加载昨日指数基准数据，杜绝盘中出现较昨 0.0亿与量比假死"""
@@ -1613,8 +1773,14 @@ class CapitalDragonEngine:
         except Exception:
             pass
 
-    def _build_summary_result(self, extracted: Dict, prev_data: Dict, now_dt: Any) -> Dict[str, Any]:
-        """从 extracted 和 prev_data 组装大盘摘要结果字典（纯计算，无 IO，支持较昨同期对比与全天虚拟量预测）"""
+    def _build_summary_result(
+        self,
+        extracted: Dict,
+        prev_data: Dict,
+        now_dt: Any,
+        big_count_info: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """从 extracted 和 prev_data 组装大盘摘要结果字典（纯计算，无网络 IO，支持较昨同期对比、全天虚拟量预测与 BigCount 大单监控）"""
         import datetime
         if now_dt is None:
             now_dt = datetime.datetime.now()
@@ -1681,6 +1847,10 @@ class CapitalDragonEngine:
             diff_part_html = f"({diff_label} {diff_str})"
             diff_part_plain = f"({diff_label} {diff_str})"
 
+        # 融合 [BigCount] 全市场大单数据（万手/笔 + 对齐虚拟量比的 ratio）
+        bc = big_count_info if big_count_info is not None else self._load_offline_big_count_info(now_dt=now_dt)
+        big_fields, big_html_part, big_plain_part, big_tooltip_part = self._format_big_count_parts(bc, ratio_t)
+
         formatted_html = (
             f"<span style='color:#8e8e93;'>上证:</span> <span style='color:#ffffff; font-weight:bold;'>{sh_amt:.1f}亿</span> <span style='color:#00ff88;'>({sh_vr:.2f}x)</span> &nbsp;|&nbsp; "
             f"<span style='color:#8e8e93;'>深证:</span> <span style='color:#ffffff; font-weight:bold;'>{sz_amt:.1f}亿</span> <span style='color:#00ff88;'>({sz_vr:.2f}x)</span> &nbsp;|&nbsp; "
@@ -1688,11 +1858,12 @@ class CapitalDragonEngine:
             f"<span style='color:#8e8e93;'>北证:</span> <span style='color:#ffffff; font-weight:bold;'>{bj_amt:.1f}亿</span> <span style='color:#00ff88;'>({bj_vr:.2f}x)</span> &nbsp;|&nbsp; "
             f"<span style='color:#8e8e93;'>全市:</span> <span style='color:#e3b341; font-weight:bold;'>{total_amt:.1f}亿</span> "
             f"<span style='color:{diff_color}; font-weight:bold;'>{diff_part_html}</span>"
+            f"{big_html_part}"
         )
         plain_text = (
             f"上证: {sh_amt:.1f}亿 ({sh_vr:.2f}x) | 深证: {sz_amt:.1f}亿 ({sz_vr:.2f}x) | "
             f"创业板: {cy_amt:.1f}亿 ({cy_vr:.2f}x) | 北证: {bj_amt:.1f}亿 ({bj_vr:.2f}x) | "
-            f"全市: {total_amt:.1f}亿 {diff_part_plain}"
+            f"全市: {total_amt:.1f}亿 {diff_part_plain}{big_plain_part}"
         )
 
         if is_intraday:
@@ -1712,6 +1883,7 @@ class CapitalDragonEngine:
                 f"  深证成指: {sz_amt:.1f}亿 ({sz_vr:.2f}x)\n"
                 f"  创业板指: {cy_amt:.1f}亿 ({cy_vr:.2f}x)\n"
                 f"  北证50:   {bj_amt:.1f}亿 ({bj_vr:.2f}x)"
+                f"{big_tooltip_part}"
             )
         else:
             diff_pct = (diff_amt / max(prev_total, 1.0)) * 100.0 if prev_total > 0 else 0.0
@@ -1728,6 +1900,7 @@ class CapitalDragonEngine:
                 f"  深证成指: {sz_amt:.1f}亿 ({sz_vr:.2f}x)\n"
                 f"  创业板指: {cy_amt:.1f}亿 ({cy_vr:.2f}x)\n"
                 f"  北证50:   {bj_amt:.1f}亿 ({bj_vr:.2f}x)"
+                f"{big_tooltip_part}"
             )
 
         return {
@@ -1744,6 +1917,7 @@ class CapitalDragonEngine:
             "proj_total_str": proj_str,
             "is_intraday": is_intraday,
             "ratio_t": ratio_t,
+            **big_fields,
             "tooltip_text": tooltip_text,
             "formatted_html": formatted_html,
             "plain_text": plain_text
@@ -1775,7 +1949,16 @@ class CapitalDragonEngine:
                     try:
                         cur_intv = float(getattr(cct, 'ats_tdx_interval', interval_sec) or interval_sec)
                         is_trading, _ = is_trading_time()
-                        notify = notify or is_trading
+                        import datetime as _dt
+                        _now_dt = _dt.datetime.now()
+                        _hm_now = _now_dt.hour * 100 + _now_dt.minute
+                        _cur_cached = self.peek_market_summary()
+                        _need_close_settle = bool(
+                            1500 <= _hm_now <= 1502
+                            and bool((_cur_cached or {}).get("is_intraday", False))
+                            and getattr(cct, "get_day_istrade_date", lambda *_: True)(_now_dt.strftime("%Y-%m-%d"))
+                        )
+                        notify = notify or is_trading or _need_close_settle
                         if notify:
                             self._compute_market_summary_bg()
                     except Exception as exc:

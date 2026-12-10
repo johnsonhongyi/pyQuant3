@@ -330,68 +330,365 @@ BASE_DIR = get_app_root()
 
 
 from configobj import ConfigObj
+import datetime
 import os
 # http://www.cnblogs.com/qq78292959/archive/2013/07/25/3213939.html
-def getconfigBigCount(count=None,write=False):
 
-    # conf_ini = cct.get_work_path('stock','JSONData','count.ini')
-    conf_ini= get_conf_path('count.ini')
-    if not conf_ini:
-        log.critical("scount.ini 加载失败，程序无法继续运行")
-    fname = 'bigcount_logtime'
-    logtime = cct.get_config_value_ramfile(fname)
+_BIGCOUNT_LOCK = threading.RLock()
+_BIGCOUNT_MEM_CACHE = {}
 
-    # print os.chdir(os.path.dirname(sys.argv[0]))
-    # print (os.path.dirname(sys.argv[0]))
-    # log.setLevel(LoggerFactory.INFO)
-    if os.path.exists(conf_ini):
-        log.info("file ok:%s"%conf_ini)
-        config = ConfigObj(conf_ini,encoding='UTF8')
-        if int(config['BigCount']['type2']) > 0:
-            big_last= int(config['BigCount']['type2'])
-            if logtime != 0:
-                if (time.time() - float(cct.get_config_value_ramfile(fname)) > float(ct.bigcount_logtime)):
-                    duratime = cct.get_config_value_ramfile(fname,currvalue=time.time(),xtype='time',update=True)
-                    if count is None:
-                        big_now = int(sina_json_Big_Count())
-                    else:
-                        big_now = int(count)
-                else:
-                    write = False
-                    big_now = big_last
-            else:
-                duratime = cct.get_config_value_ramfile(fname,currvalue=time.time(),xtype='time',update=True)
-                write = False
-                big_now = big_last
 
-            ratio_t=cct.get_work_time_ratio()
-            bigRt=round( big_now / big_last / ratio_t, 1)
-            big_v=int(bigRt*int(config['BigCount']['type2']))
-            # print big_now,big_last,bigRt
-            int_time=cct.get_now_time_int()
-            # print int_time
-            if write and (int_time < 915 or int_time > 1500 ) and big_now > 0 and big_last != big_now :
-                # print write,not cct.get_work_time(),big_now > 0,big_last != big_now
-                log.info("big_now update:%s last:%s"%(big_now,big_last))
-                config['BigCount']['type2'] = big_now
-                rt=float(config['BigCount']['ratio'])
-                # if  rt != bigRt:
-                log.info("bigRt:%s"%bigRt)
-                config['BigCount']['ratio'] = bigRt
-                config.write()
-                return [big_now,bigRt,big_v]
-            else:
-                log.info("not work:%s ra:%s"%(big_now,bigRt))
-                return [big_now,bigRt,big_v]
+def _bigcount_safe_int(val, default=0):
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(str(val).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+def _bigcount_safe_float(val, default=0.0):
+    try:
+        if val is None or val == "":
+            return default
+        v = float(str(val).strip())
+        if math.isnan(v) or math.isinf(v):
+            return default
+        return v
+    except (TypeError, ValueError):
+        return default
+
+
+def _resolve_bigcount_trade_dates(now_dt):
+    """解析大单统计当前对应的有效交易日与上一交易日。"""
+    today_str = now_dt.strftime("%Y-%m-%d")
+    now_hm = now_dt.hour * 100 + now_dt.minute
+    try:
+        is_today_td = bool(cct.get_day_istrade_date(today_str))
+    except Exception:
+        is_today_td = now_dt.weekday() < 5
+
+    def _prev_td(base_date_str):
+        try:
+            prev = cct.get_lastdays_trade_date(1, base_date_str)
+            if prev:
+                return str(prev)[:10]
+        except Exception:
+            pass
+        dt = datetime.datetime.strptime(base_date_str, "%Y-%m-%d").date() - datetime.timedelta(days=1)
+        while dt.weekday() >= 5:
+            dt -= datetime.timedelta(days=1)
+        return dt.strftime("%Y-%m-%d")
+
+    is_pre_open = False
+    if is_today_td:
+        if now_hm >= 925:
+            active_trade_date = today_str
+            prev_trade_date = _prev_td(today_str)
+        else:
+            is_pre_open = True
+            active_trade_date = _prev_td(today_str)
+            prev_trade_date = _prev_td(active_trade_date)
     else:
-        config = ConfigObj(conf_ini,encoding='UTF8')
-        config['BigCount'] = {}
-        config['BigCount']['type2'] = sina_json_Big_Count()
-        config['BigCount']['ratio'] = 0
-        config.write()
-    big_v= 0
-    cl=[config['BigCount']['type2'],config['BigCount']['ratio'],0]
-    return cl
+        active_trade_date = _prev_td(today_str)
+        prev_trade_date = _prev_td(active_trade_date)
+
+    return today_str, now_hm, is_today_td, is_pre_open, active_trade_date, prev_trade_date
+
+
+def get_big_count_info(
+    count=None,
+    write=False,
+    force_refresh=False,
+    max_age=None,
+    now_dt=None,
+    offline_only=False,
+):
+    """
+    获取并维护全市场大单统计 ([BigCount])，对齐系统虚拟量比 (ratio_t) 并完整记录日期与昨日基准。
+
+    count.ini [BigCount] 字段契约:
+    - type2: 当前/最近交易日的大单数量（手/笔，原始整数）
+    - date: type2 所属交易日 (YYYY-MM-DD)
+    - ratio: 大单虚拟量比 (对齐 cct.get_work_time_ratio, 保留2位小数)
+    - big_v: 虚拟全天预估大单总量 (big_now / ratio_t)
+    - last_type2: 上一交易日收盘大单基准（盘中不可被覆盖）
+    - last_date: last_type2 所属上一交易日 (YYYY-MM-DD)
+    - updated_at: 最近更新时间戳
+    """
+    if now_dt is None:
+        now_dt = datetime.datetime.now()
+
+    today_str, now_hm, is_today_td, is_pre_open, active_trade_date, prev_trade_date = (
+        _resolve_bigcount_trade_dates(now_dt)
+    )
+
+    try:
+        ratio_t = float(cct.get_work_time_ratio(resample="d", now_time=now_dt))
+    except Exception:
+        ratio_t = 1.0
+    ratio_t = max(0.05, min(ratio_t, 1.0))
+
+    conf_ini = get_conf_path("count.ini")
+    if not conf_ini:
+        log.critical("count.ini 路径解析失败")
+        return {
+            "big_now": 0,
+            "big_now_wan": 0.0,
+            "ratio": 1.0,
+            "big_v": 0,
+            "big_v_wan": 0.0,
+            "last_type2": 0,
+            "last_type2_wan": 0.0,
+            "date": "",
+            "last_date": "",
+            "active_trade_date": active_trade_date,
+            "is_current_trade_date": False,
+            "ratio_t": ratio_t,
+            "is_intraday": False,
+            "updated_at": "",
+            "source": "missing",
+        }
+
+    ttl = float(max_age if max_age is not None else getattr(ct, "bigcount_logtime", 360) or 360)
+    conf_key = (os.path.normcase(os.path.abspath(conf_ini)), active_trade_date)
+
+    stored_type2 = 0
+    stored_date = ""
+    stored_ratio = 0.0
+    stored_big_v = 0
+    stored_last_type2 = 0
+    stored_last_date = ""
+    stored_updated_at = ""
+
+    with _BIGCOUNT_LOCK:
+        if os.path.exists(conf_ini) and os.path.getsize(conf_ini) > 0:
+            try:
+                cfg_read = ConfigObj(conf_ini, encoding="UTF8")
+                sec = cfg_read.get("BigCount", {}) if isinstance(cfg_read, dict) else {}
+                stored_type2 = _bigcount_safe_int(sec.get("type2", 0))
+                stored_date = str(sec.get("date", "") or "").strip()[:10]
+                stored_ratio = _bigcount_safe_float(sec.get("ratio", 0.0))
+                stored_big_v = _bigcount_safe_int(sec.get("big_v", 0))
+                stored_last_type2 = _bigcount_safe_int(sec.get("last_type2", 0))
+                stored_last_date = str(sec.get("last_date", "") or "").strip()[:10]
+                stored_updated_at = str(sec.get("updated_at", "") or "").strip()
+            except Exception as exc:
+                log.warning(f"读取 count.ini 异常: {exc}")
+
+        mem_entry = _BIGCOUNT_MEM_CACHE.get(conf_key)
+        mem_valid = bool(
+            mem_entry
+            and mem_entry.get("big_now", 0) > 0
+            and (time.monotonic() - float(mem_entry.get("ts", 0.0))) < ttl
+        )
+
+    fetched_now = 0
+    source = "ini"
+    if count is not None:
+        fetched_now = _bigcount_safe_int(count)
+        source = "param"
+    elif offline_only:
+        fetched_now = 0
+        source = "ini"
+    elif is_pre_open and stored_date == active_trade_date and stored_type2 > 0:
+        fetched_now = stored_type2
+        source = "ini"
+    elif (not force_refresh) and mem_valid:
+        fetched_now = int(mem_entry["big_now"])
+        source = "cache"
+    else:
+        # 锁外请求网络接口，避免阻塞并发读 ini 的调用方
+        try:
+            fetched_now = _bigcount_safe_int(sina_json_Big_Count())
+        except Exception as exc:
+            log.warning(f"获取新浪大单总数异常: {exc}")
+            fetched_now = 0
+        try:
+            cct.get_config_value_ramfile("bigcount_logtime", currvalue=time.time(), xtype="time", update=True)
+        except Exception:
+            pass
+        if fetched_now > 0:
+            source = "sina"
+            with _BIGCOUNT_LOCK:
+                _BIGCOUNT_MEM_CACHE[conf_key] = {
+                    "ts": time.monotonic(),
+                    "big_now": fetched_now,
+                }
+        else:
+            source = "fallback"
+
+    with _BIGCOUNT_LOCK:
+        cur_type2 = 0
+        cur_date = ""
+        last_type2 = 0
+        last_date = ""
+
+        if not stored_date:
+            # 历史遗留无日期 count.ini 智能迁移
+            if fetched_now > 0:
+                if stored_type2 > 0 and stored_type2 == fetched_now:
+                    cur_type2 = fetched_now
+                    cur_date = active_trade_date
+                    if stored_last_type2 > 0:
+                        last_type2 = stored_last_type2
+                        last_date = stored_last_date or prev_trade_date
+                    elif stored_ratio > 0 and abs(stored_ratio - 1.0) > 1e-6:
+                        last_type2 = max(1, int(round(stored_type2 / stored_ratio)))
+                        last_date = prev_trade_date
+                    else:
+                        last_type2 = stored_type2
+                        last_date = prev_trade_date
+                elif stored_type2 > 0:
+                    if (
+                        count is None
+                        and is_today_td
+                        and 925 <= now_hm < 935
+                        and now_hm < 931
+                        and fetched_now > stored_type2 * 0.5
+                    ):
+                        cur_type2 = stored_type2
+                        cur_date = prev_trade_date
+                        last_type2 = stored_last_type2
+                        last_date = stored_last_date
+                        source = "stale_guard"
+                    else:
+                        last_type2 = stored_type2
+                        last_date = prev_trade_date
+                        cur_type2 = fetched_now
+                        cur_date = active_trade_date
+                else:
+                    cur_type2 = fetched_now
+                    cur_date = active_trade_date
+            else:
+                cur_type2 = stored_type2
+                cur_date = active_trade_date if (stored_type2 > 0 and (is_pre_open or not is_today_td)) else ""
+                last_type2 = stored_last_type2
+                last_date = stored_last_date
+        elif stored_date == active_trade_date:
+            # 同交易日更新（严格锁定昨日基准 last_type2）
+            last_type2 = stored_last_type2 if stored_last_type2 > 0 else stored_type2
+            last_date = stored_last_date or prev_trade_date
+            cur_date = active_trade_date
+            if fetched_now > 0:
+                if count is None and is_today_td and 925 <= now_hm < 1500:
+                    cur_type2 = max(fetched_now, stored_type2)
+                else:
+                    cur_type2 = fetched_now
+            else:
+                cur_type2 = stored_type2
+        elif stored_date < active_trade_date:
+            # 跨交易日滚动：将上一有效记录晋升为 last_type2
+            rolled_last_type2 = stored_type2 if stored_type2 > 0 else stored_last_type2
+            rolled_last_date = stored_date if stored_type2 > 0 else stored_last_date
+
+            stale_open = bool(
+                count is None
+                and is_today_td
+                and 925 <= now_hm < 935
+                and fetched_now > 0
+                and rolled_last_type2 > 0
+                and (fetched_now == rolled_last_type2 or (now_hm < 931 and fetched_now > rolled_last_type2 * 0.5))
+            )
+            if stale_open:
+                fetched_now = 0
+                source = "stale_guard"
+
+            if fetched_now > 0:
+                cur_type2 = fetched_now
+                cur_date = active_trade_date
+                last_type2 = rolled_last_type2
+                last_date = rolled_last_date
+            else:
+                cur_type2 = stored_type2
+                cur_date = stored_date
+                last_type2 = stored_last_type2
+                last_date = stored_last_date
+        else:
+            # stored_date > active_trade_date（如回测模拟早期时间点或时钟回拨）：只读保护不覆盖
+            cur_type2 = stored_type2
+            cur_date = stored_date
+            last_type2 = stored_last_type2
+            last_date = stored_last_date
+
+        # 与系统虚拟量比对齐：仅当日有效盘中时段按 ratio_t 外推；非当日/盘后/休市基准比例为 1.0
+        is_live_today = bool(cur_date == today_str and is_today_td and now_hm >= 925)
+        effective_ratio_t = ratio_t if is_live_today else 1.0
+        is_intraday = bool(is_live_today and 925 <= now_hm < 1500 and effective_ratio_t < 1.0)
+
+        if cur_type2 > 0 and last_type2 > 0:
+            raw_ratio = cur_type2 / (float(last_type2) * effective_ratio_t)
+            bigRt = round(min(50.0, max(0.01, raw_ratio)), 2)
+        elif cur_type2 > 0 and stored_ratio > 0 and cur_date == stored_date:
+            bigRt = round(stored_ratio, 2)
+        elif cur_type2 > 0:
+            bigRt = 1.0
+        else:
+            bigRt = 0.0
+
+        big_v = int(round(cur_type2 / effective_ratio_t)) if cur_type2 > 0 else 0
+        updated_at = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        if write and cur_type2 > 0 and cur_date:
+            should_write = (
+                (not os.path.exists(conf_ini))
+                or stored_date != cur_date
+                or stored_type2 != cur_type2
+                or stored_last_type2 != last_type2
+                or stored_last_date != last_date
+                or abs(stored_ratio - bigRt) >= 0.005
+                or stored_big_v != big_v
+            )
+            if should_write:
+                try:
+                    conf_dir = os.path.dirname(os.path.abspath(conf_ini))
+                    if conf_dir:
+                        os.makedirs(conf_dir, exist_ok=True)
+                    cfg_write = ConfigObj(encoding="UTF8")
+                    cfg_write["BigCount"] = {
+                        "type2": str(cur_type2),
+                        "date": cur_date,
+                        "ratio": f"{bigRt:.2f}",
+                        "big_v": str(big_v),
+                        "last_type2": str(last_type2),
+                        "last_date": last_date,
+                        "updated_at": updated_at,
+                    }
+                    tmp_path = f"{conf_ini}.tmp_{os.getpid()}_{threading.get_ident()}"
+                    cfg_write.filename = tmp_path
+                    cfg_write.write()
+                    if os.path.exists(tmp_path):
+                        os.replace(tmp_path, conf_ini)
+                    stored_updated_at = updated_at
+                    log.info(
+                        f"[BigCount] 更新 count.ini: date={cur_date} type2={cur_type2} "
+                        f"ratio={bigRt:.2f} big_v={big_v} last={last_type2}({last_date})"
+                    )
+                except Exception as exc:
+                    log.warning(f"[BigCount] 写入 count.ini 失败: {exc}")
+
+        return {
+            "big_now": int(cur_type2),
+            "big_now_wan": round(cur_type2 / 10000.0, 2) if cur_type2 > 0 else 0.0,
+            "ratio": float(bigRt),
+            "big_v": int(big_v),
+            "big_v_wan": round(big_v / 10000.0, 2) if big_v > 0 else 0.0,
+            "last_type2": int(last_type2),
+            "last_type2_wan": round(last_type2 / 10000.0, 2) if last_type2 > 0 else 0.0,
+            "date": cur_date,
+            "last_date": last_date,
+            "active_trade_date": active_trade_date,
+            "is_current_trade_date": bool(cur_type2 > 0 and cur_date == active_trade_date),
+            "ratio_t": float(effective_ratio_t),
+            "is_intraday": is_intraday,
+            "updated_at": stored_updated_at or updated_at,
+            "source": source,
+        }
+
+
+def getconfigBigCount(count=None, write=False):
+    info = get_big_count_info(count=count, write=write)
+    return [info["big_now"], info["ratio"], info["big_v"]]
 
 
 # =========================

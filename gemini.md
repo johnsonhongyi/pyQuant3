@@ -1,5 +1,18 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-10 20:55 【方案第42步：`[BigCount]` 日期化跨日基准、`count.ini` 迁移与 ATS 状态栏/整点语音大单播报闭环】(`stock_standalone/JSONData/realdatajson.py`, `stock_standalone/ats/capital_dragon_engine.py`, `stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/count.ini`, `stock_standalone/tests/test_big_count_and_market_volume.py`)
+- [x] **【`count.ini` 日期化改造与 `[BigCount]` 状态机闭环】**（`JSONData/realdatajson.py`, `count.ini`）：
+  - 新增 `_resolve_bigcount_trade_dates()` 与 `get_big_count_info()`（保留 `getconfigBigCount(count, write)` `[big_now, ratio, big_v]` 兼容接口），将今日实时数值（`type2`、`date`）与昨日收盘基准（`last_type2`、`last_date`）分离持久化，解决无日期无法区分交易日及盘中/盘后覆写基准的缺陷；
+  - 对齐系统 `cct.get_work_time_ratio(resample='d', now_time=now_dt)` 计算 2 位小数虚拟量比 `ratio` 与全天虚拟预估 `big_v`，内置无日期历史 `count.ini` 智能迁移、盘前 `<09:25` 保护、开盘 `09:25~09:35` `stale_guard`、周末/节假日对齐、锁外 HTTP 拉取与 `.tmp` + `os.replace` 原子写盘，并明确输出 `active_trade_date` 与 `is_current_trade_date` 交易日新鲜度标识。
+- [x] **【ATS 底部状态栏、整点语音与 Toast 全链路融合】**（`ats/capital_dragon_engine.py`, `ats/alert_notifier.py`, `ats/ui/main_window.py`）：
+  - `CapitalDragonEngine` 在后台摘要线程拉取并持久化 `[BigCount]`（主线程与离线回退零网络 IO），状态栏追加 `| 大单XX.X万,量比X.X倍`，Tooltip 展示当日/昨日基准与日期，补充 `15:00~15:02` 交易日收盘结算触发窗口；
+  - `AlertNotifier.notify_market_volume()` 在整点/半点语音 `voice_text` 盘中追加 `，大单XX.X万，量比X.XX倍，预估全天XX.X万。`、盘后追加 `，大单XX.X万，量比X.XX倍。`，Toast `message` 追加 `• 大单监控: XX.X万 (X.XXx)...` 明细行；
+  - `ATSMainWindow._check_market_volume_announcement()` 结合 `get_day_istrade_date()` 过滤法定节假日并校验 `big_count_date == today_str`，杜绝跨日过期大单混入今日整点语音。
+- [x] **【静态检查与回归验收】**：
+  - `py_compile` 与 UTF-8（无 BOM）全通；`test_big_count_and_market_volume.py`（6 passed）+ `test_stack_overflow_and_cold_start_market_summary.py`（6 passed）+ `test_market_summary_and_sbc_screen_tile.py`（3 passed）+ `test_offhours_volume_and_alert_voice_robustness.py -k "not test_offhours_market_summary_from_current_df"`（7 passed）+ `test_ats_archive_cache.py -k "status"`（1 passed）共 **23 passed, 0 failed**。
+- [ ] **【后续推进】**：
+  - 重启（或随方案第41步一并重新编译 Nuitka 单文件 EXE 后启动）ATS，实盘交易时段观察底部状态栏 `| 大单XX.X万,量比X.X倍`、跨日 `count.ini` 自动滚动以及整点/半点（`10:00~15:00`）SAPI 真实语音播报效果。
+
 ## 2026-12-10 17:58 【方案第38~40步：RAMDisk 极限存储治理、fusion_shadow/HotPool 结构压缩与 24×7 自动清理转储闭环】(`stock_standalone/ramdisk_governor.py`, `stock_standalone/ats/fusion/shadow_compression.py`, `stock_standalone/ats/fusion/shadow.py`, `stock_standalone/ats/fusion/shadow_writer.py`, `stock_standalone/ats/fusion/shadow_io.py`, `stock_standalone/ats/fusion/shadow_archive.py`, `stock_standalone/ats/snapshot_codec.py`, `stock_standalone/ats/fusion/hot_pool.py`, `stock_standalone/JSONData/tdx_hdf5_api.py`, `stock_standalone/instock_MonitorTK.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/ats.spec`, `stock_standalone/instock_MonitorTK.spec`, `stock_standalone/nuitka_build_ats_console_onlyClang.bat`, `stock_standalone/nuitka_build_console_onlyClang.bat`, `stock_standalone/tests/test_ramdisk_storage_optimization.py`)
 - [x] **【方案第38步：shadow 结构瘦身、Zstd 分段流式转储与增量读取兼容】**（提交 `4cd73c47`）：
   - 新增 `ats/fusion/shadow_compression.py`（优先 Zstd level 3，`open_text_auto` / `read_bytes_auto` / `write_bytes_compressed` / `compress_file_verified` 带 SHA-256 校验）；
