@@ -64,6 +64,21 @@ def _norm_code(code: Any) -> str:
     return digits.zfill(6) if digits else s.zfill(6)
 
 
+def _limit_pct_for_code(code: str) -> float:
+    c = _norm_code(code)
+    if c.startswith(("920", "8", "4")):
+        return 29.0
+    if c.startswith(("300", "301", "688", "689")):
+        return 19.2
+    return 9.3
+
+
+def _is_limit_up_like(code: str, day_pct: float, vwap_bias: float) -> bool:
+    dp = _finite(day_pct, 0.0)
+    vb = _finite(vwap_bias, 0.0)
+    return dp >= _limit_pct_for_code(code) and vb >= -0.05
+
+
 def _safe_path(p: str) -> str:
     try:
         from sys_utils import safe_resolve_path
@@ -163,6 +178,7 @@ def _resolve_stock_name(code: str, candidate_name: str = "") -> str:
 
 def classify_signal_gradient(
     *,
+    code: str = "",
     sector_follow_strength: float = 0.0,
     resonance_count: int = 1,
     strong_days: int = 1,
@@ -186,12 +202,13 @@ def classify_signal_gradient(
     cum = _finite(cum_return_pct, 0.0)
     dp = _finite(day_pct, 0.0)
     vb = _finite(vwap_bias, 0.0)
+    lu_like = _is_limit_up_like(code, dp, vb) if code else (dp >= 9.3 and vb >= -0.05)
 
     if (
         broken
         or vetoed
         or evicted
-        or (fs < 36.0 and resonance_count < 2 and vb < 0.0 and ladder_boards < 1)
+        or (fs < 36.0 and resonance_count < 2 and vb < 0.0 and ladder_boards < 1 and not lu_like)
         or (cum <= -5.0 and dp < -2.0)
     ):
         reason = "破位/否决" if (broken or vetoed or evicted) else "板块走弱或深度回撤"
@@ -207,17 +224,25 @@ def classify_signal_gradient(
     if (
         (resonance_count >= 2 and fs >= 52.0)
         or (v3_shadow_confirmed and fs >= 48.0)
-        or (fs >= 72.0 and (hot_pool_seat == "CORE_LEADER" or (open_low and dp >= 4.0) or (dp >= 9.3 and vb >= 1.0)))
+        or (fs >= 72.0 and (hot_pool_seat == "CORE_LEADER" or (open_low and dp >= 4.0) or lu_like))
     ):
         return 3, GRADIENT_LABELS[3], True, f"板块强度{fs:.0f}·多维确认"
 
-    if fs >= 52.0 and (
-        stock_tier in (1, 2, 3)
-        or (stock_tier == 4 and dp >= 5.0 and vb >= 0.5)
-        or hot_pool_seat in ("CORE_LEADER", "TREND_WATCH")
-        or dragon_hit
-        or ladder_hit
-    ) and (dp >= 0.3 or vb >= -0.1):
+    if (
+        fs >= 52.0
+        and (
+            stock_tier in (1, 2, 3)
+            or (stock_tier == 4 and ((dp >= 5.0 and vb >= 0.5) or lu_like))
+            or hot_pool_seat in ("CORE_LEADER", "TREND_WATCH")
+            or dragon_hit
+            or ladder_hit
+        )
+        and (dp >= 0.3 or vb >= -0.1 or lu_like)
+    ) or (
+        fs >= 48.0
+        and lu_like
+        and (open_low or is_dual_accel or ladder_boards >= 1 or dp >= 19.2)
+    ):
         return 2, GRADIENT_LABELS[2], True, f"板块跟随{fs:.0f}·结构有效"
 
     return 1, GRADIENT_LABELS[1], False, f"首次/单源观察(板块{fs:.0f})"
@@ -1370,10 +1395,16 @@ def compute_sector_follow_strength(
 class CatcherAlignmentEngine:
     """跨 潮汐捕手 / 梯度热榜 / 龙头突击 / 涨停天梯 四维对齐核心引擎（线程安全单例）。"""
 
-    MAX_TIDE_NEW_AM = 8
-    MAX_TIDE_NEW_PM = 4
-    MAX_MAINLINE_NEW_AM = 5
-    MAX_MAINLINE_NEW_PM = 5
+    MAX_TIDE_NEW_AM = 11
+    MAX_TIDE_NEW_PM = 8
+    MAX_MAINLINE_NEW_AM = 7
+    MAX_MAINLINE_NEW_PM = 7
+    _BUCKET_LIMITS: Dict[int, Dict[str, int]] = {
+        0: {"tide": 5, "ml": 3, "elastic": 2},
+        1: {"tide": 6, "ml": 4, "elastic": 2},
+        2: {"tide": 4, "ml": 4, "elastic": 2},
+        3: {"tide": 4, "ml": 3, "elastic": 2},
+    }
 
     _instance: Optional["CatcherAlignmentEngine"] = None
     _instance_lock = threading.Lock()
@@ -1384,6 +1415,31 @@ class CatcherAlignmentEngine:
             if cls._instance is None:
                 cls._instance = cls()
             return cls._instance
+
+    @staticmethod
+    def _resolve_budget_bucket(slot: int, mins_arr: Any = None) -> Tuple[int, bool]:
+        """按分时分钟数/槽位映射至四时段预算桶: (bucket_id 0..3, is_pm)。"""
+        m_val = -1
+        if mins_arr is not None and 0 <= slot < len(mins_arr):
+            try:
+                m_val = int(mins_arr[slot])
+            except Exception:
+                m_val = -1
+        if m_val >= 0:
+            if m_val < 600:
+                return 0, False
+            if m_val <= 690:
+                return 1, False
+            if m_val < 840:
+                return 2, True
+            return 3, True
+        if slot < 30:
+            return 0, False
+        if slot <= 120:
+            return 1, False
+        if slot < 181:
+            return 2, True
+        return 3, True
 
     def __init__(self, ledger: Optional[CatcherMultiDayLedger] = None):
         self._lock = threading.RLock()
@@ -1416,6 +1472,7 @@ class CatcherAlignmentEngine:
         self._budget_tide_pm: int = 0
         self._budget_ml_am: int = 0
         self._budget_ml_pm: int = 0
+        self._budget_buckets: Dict[Tuple[int, str], int] = {}
 
         self._frame_ms_samples: List[float] = []
         self._tide_frame_count: int = 0
@@ -1578,6 +1635,7 @@ class CatcherAlignmentEngine:
         is_mainline_leader: bool = False,
         allow_tide_new: bool = True,
         allow_mainline_new: bool = True,
+        allow_elastic_new: bool = False,
     ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
         hp = self.hot_pool_stocks.get(code)
         dg = self.dragon_stocks.get(code)
@@ -1607,6 +1665,7 @@ class CatcherAlignmentEngine:
         open_low_eff = bool(open_low or (hp and hp.get("open_low")))
 
         grad, grad_label, strong_keep, grad_reason = classify_signal_gradient(
+            code=code,
             sector_follow_strength=sector_follow_strength,
             resonance_count=res_cnt,
             strong_days=est_strong_days,
@@ -1628,18 +1687,41 @@ class CatcherAlignmentEngine:
 
         transition = None
         tracked_item = existing
+        lu_like = _is_limit_up_like(code, day_pct, vwap_bias)
+        hit_tide_ch = bool(
+            strong_keep
+            and grad >= 2
+            and allow_tide_new
+            and (
+                (0 < tide_rank <= 3 and sector_follow_strength >= 56.0)
+                or (0 < tide_rank <= 2 and lu_like and sector_follow_strength >= 48.0)
+            )
+        )
+        hit_ml_ch = bool(
+            strong_keep
+            and grad >= 2
+            and allow_mainline_new
+            and is_mainline_leader
+            and sector_follow_strength >= 62.0
+        )
+        hit_elastic_ch = bool(
+            strong_keep
+            and grad >= 2
+            and allow_elastic_new
+            and 0 < tide_rank <= 2
+            and (
+                grad >= 3
+                or (lu_like and sector_follow_strength >= 56.0)
+                or (day_pct >= 12.0 and vwap_bias >= 1.5 and sector_follow_strength >= 52.0)
+            )
+        )
         should_upsert = record_to_ledger and (
             existing is not None
             or (res_cnt >= 2 and grad >= 3)
             or v3_shadow_confirmed
-            or (
-                strong_keep
-                and grad >= 2
-                and (
-                    (allow_tide_new and 0 < tide_rank <= 3 and sector_follow_strength >= 64.0)
-                    or (allow_mainline_new and is_mainline_leader and sector_follow_strength >= 70.0)
-                )
-            )
+            or hit_tide_ch
+            or hit_ml_ch
+            or hit_elastic_ch
         )
         if should_upsert:
             tracked_item, transition = self.ledger.upsert_observation(
@@ -1658,6 +1740,13 @@ class CatcherAlignmentEngine:
                 evict_reason="" if strong_keep else grad_reason,
                 broken=broken or vetoed,
             )
+            if transition is not None and transition.get("is_new_item"):
+                if hit_tide_ch:
+                    transition["budget_channel"] = "tide"
+                elif hit_ml_ch:
+                    transition["budget_channel"] = "ml"
+                elif hit_elastic_ch:
+                    transition["budget_channel"] = "elastic"
 
         if tracked_item is not None:
             align = {
@@ -1933,17 +2022,21 @@ class CatcherAlignmentEngine:
                     active_indices.add(lidx)
         mainline_leader_codes = set()
         mins_arr = frame.get("minutes")
-        if (slot >= 30 or (mins_arr is not None and len(mins_arr) <= 5)) and pct_m is not None and vb_m is not None:
+        if (slot >= 5 or (mins_arr is not None and len(mins_arr) <= 5)) and pct_m is not None and vb_m is not None:
             dp_arr = pct_m[slot]
             vb_arr = vb_m[slot]
             tier_arr = stk_tier_m[slot] if stk_tier_m is not None else np.zeros(n_stk, dtype=np.uint8)
             ph_arr = stk_phase_m[slot] if stk_phase_m is not None else np.zeros(n_stk, dtype=np.uint8)
             anom_m = frame.get("stock_anomaly")
-            anom_ok = (np.nan_to_num(anom_m[slot], nan=0.0) >= 65.0) if anom_m is not None else np.ones(n_stk, dtype=bool)
+            anom_ok = (
+                (np.nan_to_num(anom_m[slot], nan=0.0) >= 55.0) | (np.nan_to_num(dp_arr, nan=0.0) >= 9.8)
+                if anom_m is not None
+                else np.ones(n_stk, dtype=bool)
+            )
             surge_mask = (
-                (best_fs >= 70.0)
+                (best_fs >= 62.0)
                 & np.isfinite(dp_arr) & (dp_arr >= 9.3)
-                & np.isfinite(vb_arr) & (vb_arr >= 0.5)
+                & np.isfinite(vb_arr) & (vb_arr >= -0.05)
                 & (tier_arr != 5)
                 & (ph_arr != 4)
                 & anom_ok
@@ -1968,7 +2061,7 @@ class CatcherAlignmentEngine:
                     if np.any(pos_mask):
                         pos_idx = surge_idx[pos_mask]
                         pos_vp = vol_px[pos_mask]
-                        top_vp = pos_idx[np.argsort(-pos_vp, kind="stable")[:5]]
+                        top_vp = pos_idx[np.argsort(-pos_vp, kind="stable")[:6]]
                         for i_vp in top_vp:
                             active_indices.add(int(i_vp))
                             mainline_leader_codes.add(_norm_code(codes[i_vp]))
@@ -2032,7 +2125,9 @@ class CatcherAlignmentEngine:
                 self._budget_tide_pm = 0
                 self._budget_ml_am = 0
                 self._budget_ml_pm = 0
-            is_pm = slot >= 120
+                self._budget_buckets.clear()
+            bucket_id, is_pm = self._resolve_budget_bucket(slot, mins_arr)
+            bucket_lim = self._BUCKET_LIMITS.get(bucket_id, self._BUCKET_LIMITS[1])
 
             for idx in ordered_active:
                 if not (0 <= idx < n_stk):
@@ -2072,8 +2167,9 @@ class CatcherAlignmentEngine:
                         "ts": now_ts,
                     }
 
-                allow_tide_new = (self._budget_tide_pm < self.MAX_TIDE_NEW_PM) if is_pm else (self._budget_tide_am < self.MAX_TIDE_NEW_AM)
-                allow_mainline_new = (self._budget_ml_pm < self.MAX_MAINLINE_NEW_PM) if is_pm else (self._budget_ml_am < self.MAX_MAINLINE_NEW_AM)
+                allow_tide_new = self._budget_buckets.get((bucket_id, "tide"), 0) < bucket_lim["tide"]
+                allow_mainline_new = self._budget_buckets.get((bucket_id, "ml"), 0) < bucket_lim["ml"]
+                allow_elastic_new = self._budget_buckets.get((bucket_id, "elastic"), 0) < bucket_lim["elastic"]
                 is_ml = code in mainline_leader_codes
                 align, trans = self._build_and_record_alignment(
                     code=code,
@@ -2097,10 +2193,13 @@ class CatcherAlignmentEngine:
                     is_mainline_leader=is_ml,
                     allow_tide_new=allow_tide_new,
                     allow_mainline_new=allow_mainline_new,
+                    allow_elastic_new=allow_elastic_new,
                 )
                 self._alignments[code] = align
                 if trans and trans.get("is_new_item"):
-                    if is_ml and not (0 < rk <= 3):
+                    ch = str(trans.get("budget_channel") or ("ml" if (is_ml and not (0 < rk <= 3)) else "tide"))
+                    self._budget_buckets[(bucket_id, ch)] = self._budget_buckets.get((bucket_id, ch), 0) + 1
+                    if ch == "ml":
                         if is_pm:
                             self._budget_ml_pm += 1
                         else:

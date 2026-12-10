@@ -411,7 +411,7 @@ def _rank_candidates_at_slot(
     rank = (0.34 * np.nan_to_num(structure_score) + 0.18 * np.nan_to_num(timing_score)
             + 18 * _positive_score(strength, 2.0) + 10 * _positive_score(change, 5.0))
     if is_10pct_mask is not None:
-        is_lu_10 = is_10pct_mask[candidates] & (change >= 9.4) & np.isin(tiers[slot, candidates], (1, 2, 3))
+        is_lu_10 = is_10pct_mask[candidates] & (change >= 9.4) & (tiers[slot, candidates] != 5)
         rank = rank + np.where(is_lu_10, 5.0, 0.0)
     elif codes is not None and len(codes) == size:
         cand_is_10 = np.array(
@@ -423,7 +423,7 @@ def _rank_candidates_at_slot(
             ],
             dtype=bool,
         )
-        is_lu_10 = cand_is_10 & (change >= 9.4) & np.isin(tiers[slot, candidates], (1, 2, 3))
+        is_lu_10 = cand_is_10 & (change >= 9.4) & (tiers[slot, candidates] != 5)
         rank = rank + np.where(is_lu_10, 5.0, 0.0)
     if anomaly is not None:
         rank += 0.12 * np.nan_to_num(anomaly[slot, candidates])

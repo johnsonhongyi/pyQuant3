@@ -1336,3 +1336,164 @@ def test_four_boards_ebb_alignment_consistency(tmp_path, monkeypatch):
     val, detail = hp_mod.linkage_cell(snap, "tide", "002281")
     assert val.endswith("·🔴破位")
     assert "破均线-4.2%·结构破位" in detail
+
+
+def test_is_lu_10_bonus_applies_to_tier4_and_fast_board_enters_ledger(tmp_path):
+    from ats.fusion.tide_discovery import stock_catch_rank_at_slot
+
+    # stock_tier == 4 的主板 10% 涨停股 000521 必须拿到 +5.0 公平加分并排在 +10.2% 创业板之前
+    frame = {
+        "latest": 0,
+        "codes": ("300999", "000521"),
+        "stock_score": np.array([[68.0, 68.0]], dtype=np.float32),
+        "stock_structure": np.array([[68.0, 68.0]], dtype=np.float32),
+        "stock_timing": np.array([[68.0, 68.0]], dtype=np.float32),
+        "prices": np.array([[22.0, 8.80]], dtype=np.float32),
+        "cum_strength": np.array([[2.2, 2.2]], dtype=np.float32),
+        "day_pct_stock": np.array([[10.2, 10.0]], dtype=np.float32),
+        "vwap_bias_stock": np.array([[0.8, 0.0]], dtype=np.float32),
+        "stock_tier": np.array([[2, 4]], dtype=np.uint8),
+        "stock_first": np.array([[0, 0]], dtype=np.int16),
+    }
+    rankings, _, _ = stock_catch_timeline(frame, limit=10)
+    single = stock_catch_rank_at_slot(frame, 0, limit=10)
+    assert list(rankings[0]) == [1, 0]
+    assert list(single) == [1, 0]
+
+    # 一字板/秒板 (vb=0.0, stock_tier=4, pct=10.0) 在板块强度达标时不得被 vb>=0.5 挡在 G1
+    g, lbl, keep, _ = classify_signal_gradient(
+        code="000521",
+        sector_follow_strength=56.0,
+        resonance_count=1,
+        day_pct=10.0,
+        vwap_bias=0.0,
+        stock_tier=4,
+    )
+    assert g >= 2 and keep is True and "G" in lbl
+
+    # 验证通过 CatcherAlignmentEngine 一字/秒板可成功进入多日账本
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "fast_board.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    eng.update_tide_frame(
+        {
+            "day": today,
+            "latest": 0,
+            "codes": ("000521",),
+            "names": ("长虹美菱",),
+            "sectors": ("数字经济",),
+            "groups": (np.array([0], dtype=np.int32),),
+            "minutes": np.array([574], dtype=np.int16),
+            "prices": np.array([[8.80]], dtype=np.float32),
+            "day_pct_stock": np.array([[10.0]], dtype=np.float32),
+            "vwap_bias_stock": np.array([[0.0]], dtype=np.float32),
+            "cum_strength": np.array([[3.2]], dtype=np.float32),
+            "stock_score": np.array([[76.0]], dtype=np.float32),
+            "stock_structure": np.array([[75.0]], dtype=np.float32),
+            "stock_timing": np.array([[72.0]], dtype=np.float32),
+            "stock_tier": np.array([[4]], dtype=np.uint8),
+            "stock_phase": np.array([[5]], dtype=np.uint8),
+            "stock_first": np.array([[0]], dtype=np.int16),
+            "open_low_stock": np.array([[1]], dtype=np.uint8),
+            "sector_score": np.array([[62.0]], dtype=np.float32),
+            "sector_tier": np.array([[2]], dtype=np.uint8),
+            "sector_peers": np.array([[6]], dtype=np.int16),
+            "sector_follow": np.array([[True]], dtype=bool),
+            "day_pct": np.array([[2.8]], dtype=np.float32),
+            "vwap_bias": np.array([[0.9]], dtype=np.float32),
+            "sector_lead": np.array([[0]], dtype=np.int32),
+        },
+        0,
+        now=now,
+        allow_disk_hot_pool=False,
+    )
+    it = ledger.get("000521")
+    assert it is not None and it.strong_keep is True and it.gradient >= 2
+
+
+def test_four_window_budget_prevents_1130_pm_burn_and_allows_late_top1(tmp_path):
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "buckets.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+
+    # 1. 验证 slot=120 (11:30 / 690m) 仍属于上午桶1而非下午
+    b_1130, is_pm_1130 = eng._resolve_budget_bucket(120, np.array([690] * 121))
+    b_1300, is_pm_1300 = eng._resolve_budget_bucket(121, np.array([780] * 122))
+    assert b_1130 == 1 and is_pm_1130 is False
+    assert b_1300 == 2 and is_pm_1300 is True
+    assert eng._resolve_budget_bucket(120, None) == (1, False)
+    assert eng._resolve_budget_bucket(121, None) == (2, True)
+
+    # 2. 桶0 (09:40, 580m) 即使已用满全部名额，10:20 (桶1) 与 13:15 (桶2) 的 Top 1 强股仍应成功入池
+    codes = tuple(f"600{i:03d}" for i in range(12))
+    names = tuple(f"测试{i}" for i in range(12))
+    # 3 个时段槽：580m (桶0), 620m (桶1), 795m (桶2)
+    minutes = np.array([580, 620, 795], dtype=np.int16)
+    n_stk = len(codes)
+    prices = np.full((3, n_stk), 10.0, dtype=np.float32)
+    pct = np.full((3, n_stk), 0.2, dtype=np.float32)
+    vb = np.full((3, n_stk), 0.1, dtype=np.float32)
+    cum = np.full((3, n_stk), 0.2, dtype=np.float32)
+    score = np.full((3, n_stk), 40.0, dtype=np.float32)
+    tier = np.full((3, n_stk), 3, dtype=np.uint8)
+    phase = np.full((3, n_stk), 2, dtype=np.uint8)
+    first = np.full((3, n_stk), -1, dtype=np.int16)
+
+    # 桶0 (s=0)：0..9 共10只全部拉升，撑满桶0配额
+    pct[0, :10] = 6.5
+    vb[0, :10] = 1.6
+    cum[0, :10] = 2.8
+    score[0, :10] = 80.0
+    tier[0, :10] = 2
+    first[0, :10] = 0
+    # 桶1 (s=1)：股10 成为 Top 1
+    pct[1, 10] = 9.9
+    vb[1, 10] = 2.1
+    cum[1, 10] = 4.5
+    score[1, 10] = 92.0
+    tier[1, 10] = 2
+    first[1, 10] = 1
+    # 桶2 (s=2)：股11 成为 Top 1
+    pct[2, 11] = 10.0
+    vb[2, 11] = 1.8
+    cum[2, 11] = 4.8
+    score[2, 11] = 95.0
+    tier[2, 11] = 2
+    first[2, 11] = 2
+
+    frame = {
+        "day": today,
+        "codes": codes,
+        "names": names,
+        "sectors": ("主线测试",),
+        "groups": (np.arange(n_stk, dtype=np.int32),),
+        "stock_ids": np.arange(n_stk, dtype=np.int32),
+        "sector_ids": np.zeros(n_stk, dtype=np.int32),
+        "latest": 2,
+        "minutes": minutes,
+        "prices": prices,
+        "day_pct_stock": pct,
+        "vwap_bias_stock": vb,
+        "cum_strength": cum,
+        "stock_score": score,
+        "stock_structure": score,
+        "stock_timing": score,
+        "stock_tier": tier,
+        "stock_phase": phase,
+        "stock_first": first,
+        "open_low_stock": np.ones((3, n_stk), dtype=np.uint8),
+        "sector_score": np.full((3, 1), 80.0, dtype=np.float32),
+        "sector_tier": np.full((3, 1), 2, dtype=np.uint8),
+        "sector_peers": np.full((3, 1), 8, dtype=np.int16),
+        "sector_follow": np.ones((3, 1), dtype=bool),
+        "day_pct": np.full((3, 1), 3.0, dtype=np.float32),
+        "vwap_bias": np.full((3, 1), 1.0, dtype=np.float32),
+        "sector_lead": np.zeros((3, 1), dtype=np.int32),
+    }
+    for s in (0, 1, 2):
+        eng.update_tide_frame(frame, s, now=now + s * 60, allow_disk_hot_pool=False)
+
+    assert ledger.get("600010") is not None
+    assert ledger.get("600011") is not None
