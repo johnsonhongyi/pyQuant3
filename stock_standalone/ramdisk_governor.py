@@ -122,6 +122,29 @@ def _dir_newest_mtime(path: str) -> float:
     return newest
 
 
+def _dir_in_use(path: str) -> bool:
+    """判断解包目录是否被存活进程占用（同机 TK/ATS 双 EXE 并存时的安全闸）。
+
+    Windows 下已映射的 .dll/.pyd/.exe 拒绝写打开；任一原生模块被锁即视为存活进程仍在使用，
+    整个目录不得清理（即使其文件 mtime 很老）。
+    """
+    try:
+        for root, _dirs, files in os.walk(path):
+            for name in files:
+                if not name.lower().endswith((".dll", ".pyd", ".exe")):
+                    continue
+                try:
+                    with open(os.path.join(root, name), "r+b"):
+                        pass
+                except PermissionError:
+                    return True
+                except OSError:
+                    continue
+    except OSError:
+        return True
+    return False
+
+
 def _dir_total_bytes(path: str) -> int:
     total = 0
     try:
@@ -525,6 +548,9 @@ class RamDiskStorageGovernor:
             if not is_target:
                 continue
 
+            if entry.is_dir() and _dir_in_use(entry.path):
+                stats["skipped"] += 1
+                continue
             newest = _dir_newest_mtime(entry.path) if entry.is_dir() else 0.0
             if newest <= 0.0:
                 try:

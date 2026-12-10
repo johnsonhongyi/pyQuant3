@@ -407,6 +407,34 @@ def test_governor_cleans_orphan_hash_dirs_and_stale_mei_safely(tmp_path):
     assert any("2026-12-08" in p.name for p in persist_files)
 
 
+def test_cleanup_stale_temp_skips_dir_in_use_by_sibling_process(tmp_path, monkeypatch):
+    import ramdisk_governor as rg
+
+    ram_root = tmp_path / "ram"
+    app_root = tmp_path / "app"
+    ram_root.mkdir()
+    app_root.mkdir()
+    gov = rg.RamDiskStorageGovernor(str(ram_root), str(app_root), sync_global_bypass=False)
+    temp_dir = ram_root / "Temp"
+    live = temp_dir / "ats_nuitka"
+    live.mkdir(parents=True, exist_ok=True)
+    dll = live / "python3.dll"
+    dll.write_bytes(b"x" * 50)
+    now_ts = 2_000_000_000.0
+    for p in (dll, live):
+        os.utime(p, (now_ts - 7200.0, now_ts - 7200.0))
+
+    real = rg._dir_in_use
+    monkeypatch.setattr(rg, "_dir_in_use", lambda p: True)
+    res = gov.cleanup_stale_temp(now=now_ts, min_age_sec=600.0)
+    assert live.exists() and dll.exists()
+    assert res["removed_entries"] == 0
+
+    monkeypatch.setattr(rg, "_dir_in_use", real)
+    res = gov.cleanup_stale_temp(now=now_ts, min_age_sec=600.0)
+    assert not live.exists()
+
+
 def test_governor_hdf5_prune_ratio_tracks_watermark_and_no_bare_file(tmp_path):
     import inspect
     import ramdisk_governor as rg
