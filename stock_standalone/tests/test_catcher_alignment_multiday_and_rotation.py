@@ -1937,3 +1937,36 @@ def test_market_tide_dialog_today_opportunity_click_keys_context_menu_and_mode_s
         assert "Top 10" in win.status.text()
     finally:
         dialog.close()
+
+
+def test_limit_pct_distinguishes_st_and_seal_thresholds_consistent():
+    from ats.fusion import catcher_alignment as ca
+
+    assert ca._limit_pct_for_code("600000", "ST某某") == 4.6
+    assert ca._seal_pct_for_code("600000", "*ST某某") == 4.8
+    assert ca._limit_pct_for_code("600000", "浦发银行") == 9.3
+    assert ca._seal_pct_for_code("600000", "浦发银行") == 9.7
+    assert ca._limit_pct_for_code("300001", "ST创业") == 19.2  # 创业板 ST 仍按 20%
+    assert ca._seal_pct_for_code("688001", "x") == 19.7
+    assert ca._limit_pct_for_code("830001", "x") == 29.0
+    assert ca._seal_pct_for_code("830001", "x") == 29.5
+    assert ca._is_limit_up_like("600000", 4.8, 0.2, "ST某某") is True
+    assert ca._is_limit_up_like("600000", 4.8, 0.2, "浦发银行") is False
+
+
+def test_ebb_debounce_counts_distinct_slots_not_repeated_calls(tmp_path):
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "d.json"), persist_enabled=False)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    # 同一槽位重复喂入 5 次：不得被当作 2 帧确认
+    for _ in range(5):
+        lvl, _lbl, _r = eng._debounce_high_level_ebb("2026-12-10", "600000", 2, "x", "r", 5.0, 0.5, tick_key=("s", 100))
+    assert lvl == 1
+    # 下一槽位仍处于退潮 -> 第 2 帧确认放行 2 级
+    lvl, _lbl, _r = eng._debounce_high_level_ebb("2026-12-10", "600000", 2, "x", "r", 5.0, 0.5, tick_key=("s", 101))
+    assert lvl == 2
+    # dp>=7 首帧 2 级降为 1 级而非完全屏蔽
+    lvl, *_ = eng._debounce_high_level_ebb("2026-12-10", "600001", 2, "x", "r", 8.0, 0.5, tick_key=("s", 1))
+    assert lvl == 1
+    # 跨日清理
+    eng._purge_stale_ebb_streaks("2026-12-11")
+    assert not eng._ebb_high_streaks and not eng._ebb_high_streak_meta

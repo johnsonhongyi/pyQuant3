@@ -64,19 +64,53 @@ def _norm_code(code: Any) -> str:
     return digits.zfill(6) if digits else s.zfill(6)
 
 
-def _limit_pct_for_code(code: str) -> float:
+_ST_CACHE: Dict[str, bool] = {}
+_ST_CACHE_MAX = 8192
+
+
+def _is_st_code(code: str, name: str = "") -> bool:
+    """主板 ST/*ST（5% 涨跌幅）判定；名称缺省时经 ats.fusion.names 懒解析并缓存。"""
+    c = _norm_code(code)
+    if c.startswith(("300", "301", "688", "689", "920", "8", "4")):
+        return False  # 创业板/科创板/北交所不适用 5% 规则
+    nm = str(name or "").strip()
+    if nm and nm != c and not nm.isdigit():
+        return "ST" in nm.upper()
+    hit = _ST_CACHE.get(c)
+    if hit is None:
+        try:
+            from ats.fusion.names import name_of
+            hit = "ST" in str(name_of(c) or "").upper()
+        except Exception:
+            hit = False
+        if len(_ST_CACHE) >= _ST_CACHE_MAX:
+            _ST_CACHE.clear()
+        _ST_CACHE[c] = hit
+    return hit
+
+
+def _limit_pct_for_code(code: str, name: str = "") -> float:
+    """涨停判定阈值（略低于名义涨幅以容忍四舍五入/一字回封）。"""
     c = _norm_code(code)
     if c.startswith(("920", "8", "4")):
         return 29.0
     if c.startswith(("300", "301", "688", "689")):
         return 19.2
+    if _is_st_code(c, name):
+        return 4.6
     return 9.3
 
 
-def _is_limit_up_like(code: str, day_pct: float, vwap_bias: float) -> bool:
+def _seal_pct_for_code(code: str, name: str = "") -> float:
+    """封板判定阈值（用于距板空间/已封涨停），与 _limit_pct_for_code 同源按板块区分。"""
+    lim = _limit_pct_for_code(code, name)
+    return {29.0: 29.5, 19.2: 19.7, 4.6: 4.8}.get(lim, 9.7)
+
+
+def _is_limit_up_like(code: str, day_pct: float, vwap_bias: float, name: str = "") -> bool:
     dp = _finite(day_pct, 0.0)
     vb = _finite(vwap_bias, 0.0)
-    return dp >= _limit_pct_for_code(code) and vb >= -0.05
+    return dp >= _limit_pct_for_code(code, name) and vb >= -0.05
 
 
 def _safe_path(p: str) -> str:
@@ -1473,6 +1507,7 @@ class CatcherAlignmentEngine:
         self._budget_ml_pm: int = 0
         self._budget_buckets: Dict[Tuple[int, str], int] = {}
         self._ebb_high_streaks: Dict[Tuple[str, str], int] = {}
+        self._ebb_high_streak_meta: Dict[Tuple[str, str], Tuple[int, Any]] = {}
 
         self._frame_ms_samples: List[float] = []
         self._tide_frame_count: int = 0
@@ -1834,6 +1869,11 @@ class CatcherAlignmentEngine:
         except Exception:
             return False
 
+    def _purge_stale_ebb_streaks(self, day: str) -> None:
+        for store in (self._ebb_high_streaks, self._ebb_high_streak_meta):
+            for sk in [k for k in store if k[0] != day]:
+                store.pop(sk, None)
+
     def _debounce_high_level_ebb(
         self,
         day: str,
@@ -1843,22 +1883,30 @@ class CatcherAlignmentEngine:
         ebb_rsn: str,
         dp: float,
         vb: float,
+        tick_key: Any = None,
     ) -> Tuple[int, str, str]:
-        """对当日仍处于大涨态(dp>=3%)的短暂开板震荡做 2 帧防抖，翻绿/深破位则即时放行。"""
+        """对当日仍处于大涨态(dp>=3%)的短暂开板震荡做 2 帧防抖，翻绿/深破位则即时放行。
+
+        计数按 tick_key（分钟槽位/分钟）去重：同一槽位被 3s 定时器或回放拖动重复喂入不会重复累加。
+        """
         key = (day, code)
         if ebb_lvl <= 0:
             self._ebb_high_streaks.pop(key, None)
             return 0, "", ""
         if dp >= 3.0 and vb > -3.5:
-            streak = self._ebb_high_streaks.get(key, 0) + 1
+            streak, last_key = self._ebb_high_streak_meta.get(key, (0, None))
+            if tick_key is None or tick_key != last_key:
+                streak += 1
+                self._ebb_high_streak_meta[key] = (streak, tick_key)
             self._ebb_high_streaks[key] = streak
             if streak < 2:
-                if dp >= 7.0:
-                    return 0, "", ""
                 if ebb_lvl >= 2:
                     return 1, "🟡退潮预警", ebb_rsn
+                if dp >= 7.0:
+                    return 0, "", ""
         else:
             self._ebb_high_streaks.pop(key, None)
+            self._ebb_high_streak_meta.pop(key, None)
         return ebb_lvl, ebb_lbl, ebb_rsn
 
     @staticmethod
@@ -2292,10 +2340,7 @@ class CatcherAlignmentEngine:
             ebb_events: List[Dict[str, Any]] = []
             watch_set = {_norm_code(c) for c in (watched_codes or ()) if c}
             if live_today and not self._is_preopen_ebb_muted(now_ts, frame=frame, slot=slot):
-                if self._ebb_high_streaks:
-                    stale_keys = [k for k in self._ebb_high_streaks if k[0] != day]
-                    for sk in stale_keys:
-                        self._ebb_high_streaks.pop(sk, None)
+                self._purge_stale_ebb_streaks(day)
                 stk_struct_m = frame.get("stock_structure")
                 stk_time_m = frame.get("stock_timing")
                 monitor_codes = tracked_codes | watch_set
@@ -2338,7 +2383,7 @@ class CatcherAlignmentEngine:
                         intraday_pullback_pct=ipb,
                     )
                     ebb_lvl, ebb_lbl, ebb_rsn = self._debounce_high_level_ebb(
-                        day, mc, ebb_lvl, ebb_lbl, ebb_rsn, dp, vb,
+                        day, mc, ebb_lvl, ebb_lbl, ebb_rsn, dp, vb, tick_key=("s", int(slot)),
                     )
                     slot_clock = ""
                     if ebb_lvl >= 1 and mins_arr is not None and 0 <= slot < len(mins_arr):
@@ -2584,6 +2629,7 @@ class CatcherAlignmentEngine:
             # 未开潮汐窗下，利用当日新鲜 market_df 同步开展跟踪池 + 自选池退潮预警检测
             ebb_events: List[Dict[str, Any]] = []
             if df_quotes and not self._is_preopen_ebb_muted(now_ts):
+                self._purge_stale_ebb_streaks(trade_day)
                 sector_ebb_hits: Dict[str, List[Dict[str, Any]]] = {}
                 watch_ebb_hits: List[Dict[str, Any]] = []
                 for mc, q in df_quotes.items():
@@ -2612,7 +2658,7 @@ class CatcherAlignmentEngine:
                         intraday_pullback_pct=ipb,
                     )
                     ebb_lvl, ebb_lbl, ebb_rsn = self._debounce_high_level_ebb(
-                        trade_day, mc, ebb_lvl, ebb_lbl, ebb_rsn, dp, vb,
+                        trade_day, mc, ebb_lvl, ebb_lbl, ebb_rsn, dp, vb, tick_key=("m", int(now_ts // 60)),
                     )
                     self._apply_stock_ebb_state(
                         existing_it, self._alignments, mc, trade_day, now_ts, px,
@@ -2964,7 +3010,8 @@ class CatcherAlignmentEngine:
                 dd_pct = float(al.get("drawdown_from_peak_pct", 0.0))
                 profit_state = str(al.get("profit_state") or "➖盈亏平衡")
             else:
-                if it is not None:
+                is_replay = bool(has_frame and eff_slot < int(frame.get("latest", -1)))
+                if it is not None and not is_replay:
                     res_cnt = int(it.resonance_count)
                     res_badge = str(it.resonance_badge)
                     days_tracked = int(it.days_tracked)
@@ -2983,6 +3030,10 @@ class CatcherAlignmentEngine:
                         srcs.append("ladder")
                     res_cnt, res_badge = format_resonance_badge(srcs)
                     days_tracked, strong_days = 1, 0
+                    if is_replay and it is not None and str(it.first_catch_date or "") < str(target_day):
+                        # 回放历史槽位：仅沿用回放日之前已发生的多日跟踪天数，屏蔽回放时刻之后的账本盈亏
+                        days_tracked = max(1, int(it.days_tracked))
+                        strong_days = int(it.strong_days)
                     cum_ret, mfe_pct, dd_pct = 0.0, 0.0, 0.0
                     profit_state = "➖盈亏平衡"
                 grad, grad_label, strong_keep, _ = classify_signal_gradient(
@@ -3004,7 +3055,7 @@ class CatcherAlignmentEngine:
             if grad <= 0:
                 continue
 
-            limit_pct = 29.5 if code.startswith(("920", "8", "4")) else (19.7 if code.startswith(("300", "301", "688", "689")) else 9.7)
+            limit_pct = _seal_pct_for_code(code, raw_nm)
             headroom = max(0.0, round(limit_pct - dp, 2))
             is_sealed = headroom < 0.2
 
