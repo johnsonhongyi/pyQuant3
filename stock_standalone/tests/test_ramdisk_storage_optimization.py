@@ -165,3 +165,106 @@ def test_shadow_io_detects_corrupt_zst_without_breaking_siblings(tmp_path):
     cur.refresh([str(good), str(bad)])
     assert len(cur.rows()) == 1
     assert len(cur.errors) == 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 2 (方案第39步): HotPool 热冷物理分离、冷历史 Zstd 共享复用与本地镜像
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_hot_pool_cold_hot_split_lossless_roundtrip_and_cold_reuse(tmp_path):
+    import math
+    from ats.fusion import hot_pool as hp
+    from ats.fusion.shadow_compression import HAS_ZSTD, detect_compression
+
+    hp._LOADED_HOT_POOL_CACHE.clear()
+    day = "2026-12-10"
+    state = hp.HotPoolState()
+    state.current_trade_date = day
+    state.last_valid_ts = 1796868000.0
+    state.seats["002281"] = hp.StockSeatState(
+        "002281", day, seat="CORE_LEADER", price=122.5,
+        evidence={"freshness": "same_day", "structure_strength": {"score": 88.0}},
+    )
+    state.observation_history = {
+        "002281": [
+            {"trade_date": "2026-12-08", "last_ts": 100.0, "score": 80.0, "supported_buckets": [1, 2], "strength": {"score": 80.0, "val": float("nan")}},
+            {"trade_date": "2026-12-09", "last_ts": 200.0, "score": 84.0, "supported_buckets": [1, 2, 3], "strength": {"score": 84.0}},
+            {"trade_date": day, "last_ts": 300.0, "score": 88.0, "supported_buckets": [4], "strength": {"score": 88.0}},
+        ],
+        "300394": [
+            {"trade_date": "2026-12-08", "last_ts": 150.0, "score": 76.0, "strength": {"score": 76.0}},
+        ],
+    }
+
+    out_dir = tmp_path / "hp"
+    assert hp.save_hot_pool_state(state, str(out_dir))
+    manifest = json.loads((out_dir / f"hot_pool_{day}.json").read_text(encoding="utf-8"))
+    assert "cold_history" in manifest
+    cold_path = out_dir / manifest["cold_history"]
+    assert cold_path.is_file()
+    if HAS_ZSTD:
+        assert detect_compression(str(cold_path)) == "zst"
+
+    # 验证 checkpoint 中只包含当日 hot_obs，不含前两日冷记录
+    import gzip
+    with gzip.open(out_dir / manifest["checkpoint"], "rt", encoding="utf-8") as f:
+        cp_raw = json.load(f)
+    assert [r["trade_date"] for r in cp_raw["observation_history"]["002281"]] == [day]
+    assert "300394" not in cp_raw["observation_history"]
+
+    # 第二次仅当日报价变化再保存：cold_history mtime 不变（0 字节重写，直接复用！）
+    cold_mtime_1 = cold_path.stat().st_mtime_ns
+    state.last_valid_ts = 1796868060.0
+    state.observation_history["002281"][-1]["score"] = 90.0
+    assert hp.save_hot_pool_state(state, str(out_dir))
+    assert cold_path.stat().st_mtime_ns == cold_mtime_1
+
+    # 连续两次调用 load_hot_pool_state（覆盖缓存未命中与缓存命中双路径）均完整还原 3 日 + NaN
+    for _ in range(2):
+        restored = hp.load_hot_pool_state(day, str(out_dir))
+        assert restored is not None
+        assert len(restored.observation_history["002281"]) == 3
+        assert restored.observation_history["002281"][-1]["score"] == 90.0
+        assert math.isnan(restored.observation_history["002281"][0]["strength"]["val"])
+        assert len(restored.observation_history["300394"]) == 1
+
+    # load_hot_pool_ui_state 也完整保留 3 日（且非末行剥离 strength）
+    ui_state = hp.load_hot_pool_ui_state(day, str(out_dir))
+    assert len(ui_state.observation_history["002281"]) == 3
+    assert "strength" not in ui_state.observation_history["002281"][0]
+    assert "strength" in ui_state.observation_history["002281"][-1]
+    assert "strength" in ui_state.observation_history["300394"][-1]
+
+
+def test_hot_pool_mirror_to_local_copies_cold_history_once(tmp_path):
+    from ats.fusion import hot_pool as hp
+
+    day = "2026-12-10"
+    ram_dir = tmp_path / "ram"
+    local_dir = tmp_path / "local"
+    ram_dir.mkdir()
+    local_dir.mkdir()
+
+    state = hp.HotPoolState()
+    state.current_trade_date = day
+    state.last_valid_ts = 1796868000.0
+    state.observation_history = {
+        "002281": [
+            {"trade_date": "2026-12-09", "last_ts": 200.0, "score": 84.0},
+            {"trade_date": day, "last_ts": 300.0, "score": 88.0},
+        ]
+    }
+    assert hp.save_hot_pool_state(state, str(ram_dir))
+    assert hp._mirror_hot_pool_to_local(str(ram_dir), str(local_dir), day)
+    mf_local = json.loads((local_dir / f"hot_pool_{day}.json").read_text(encoding="utf-8"))
+    cold_local = local_dir / mf_local["cold_history"]
+    assert cold_local.is_file()
+    cold_mtime_1 = cold_local.stat().st_mtime_ns
+
+    # 当日更新后再镜像：冷历史未变，local cold_history mtime 保持不动
+    state.last_valid_ts = 1796868060.0
+    state.observation_history["002281"][-1]["score"] = 91.0
+    assert hp.save_hot_pool_state(state, str(ram_dir))
+    assert hp._mirror_hot_pool_to_local(str(ram_dir), str(local_dir), day)
+    assert cold_local.stat().st_mtime_ns == cold_mtime_1
+    assert hp.load_hot_pool_state(day, str(local_dir)).observation_history["002281"][-1]["score"] == 91.0

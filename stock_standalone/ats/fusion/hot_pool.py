@@ -2771,6 +2771,12 @@ def _resolve_hot_pool_dirs(
         return local_dir, local_dir
     if not _is_running_pytest() or _TEST_ALLOW_RAMDISK_MIRROR:
         try:
+            from ramdisk_governor import is_ramdisk_degraded
+            if is_ramdisk_degraded():
+                return local_dir, local_dir
+        except Exception:
+            pass
+        try:
             from ats.fusion.shadow_io import ram_directory
             ram_dir = ram_directory(local_dir)
             if ram_dir and os.path.normcase(os.path.abspath(ram_dir)) != os.path.normcase(os.path.abspath(local_dir)):
@@ -2801,28 +2807,59 @@ def _mirror_hot_pool_to_local(ram_dir: str, local_dir: str, day: str) -> bool:
                 return False
             ram_cp = os.path.join(ram_dir, os.path.basename(ram_manifest["checkpoint"]))
             ram_ui = os.path.join(ram_dir, os.path.basename(ram_manifest["ui"]))
+            cold_name = ram_manifest.get("cold_history")
+            ram_cold = (
+                os.path.join(ram_dir, os.path.basename(cold_name))
+                if isinstance(cold_name, str) and cold_name and os.path.basename(cold_name) == cold_name
+                else None
+            )
             local_slot = 0
+            local_manifest_prev = {}
             if os.path.exists(local_manifest_path):
                 try:
                     with open(local_manifest_path, "r", encoding="utf-8") as f:
-                        local_manifest = json.load(f)
-                    local_slot = 0 if local_manifest.get("slot") == 1 else 1
+                        local_manifest_prev = json.load(f)
+                    local_slot = 0 if local_manifest_prev.get("slot") == 1 else 1
                     if (
-                        local_manifest.get("snapshot_revision") == ram_manifest.get("snapshot_revision")
-                        and _slot_names_exist(local_dir, local_manifest)
+                        local_manifest_prev.get("snapshot_revision") == ram_manifest.get("snapshot_revision")
+                        and _slot_names_exist(local_dir, local_manifest_prev)
                     ):
                         return True
-                    if snapshot_order(local_manifest) > snapshot_order(ram_manifest):
-                        return local_manifest.get("schema_version") != 3 or _slot_names_exist(local_dir, local_manifest)
+                    if snapshot_order(local_manifest_prev) > snapshot_order(ram_manifest):
+                        return local_manifest_prev.get("schema_version") != 3 or _slot_names_exist(local_dir, local_manifest_prev)
                 except (OSError, ValueError, TypeError, AttributeError):
-                    pass
+                    local_manifest_prev = {}
 
             # RAMDisk and SSD can have different active slots after local recovery.
+            cp_ext = ".json.zst" if ram_cp.endswith(".zst") else ".json.gz"
+            ui_ext = ".json.zst" if ram_ui.endswith(".zst") else ".json.gz"
             ram_manifest.update(
                 slot=local_slot,
-                checkpoint=f"{base}.checkpoint.{local_slot}.json.gz",
-                ui=f"{base}.ui.{local_slot}.json.gz",
+                checkpoint=f"{base}.checkpoint.{local_slot}{cp_ext}",
+                ui=f"{base}.ui.{local_slot}{ui_ext}",
             )
+            if ram_cold and os.path.isfile(ram_cold):
+                local_cold = os.path.join(local_dir, cold_name)
+                need_cold = (
+                    not os.path.isfile(local_cold)
+                    or local_manifest_prev.get("cold_history_digest") != ram_manifest.get("cold_history_digest")
+                    or os.path.getsize(local_cold) != os.path.getsize(ram_cold)
+                )
+                if need_cold:
+                    fd_c, cold_tmp = tempfile.mkstemp(prefix=".hp-cold-", dir=local_dir)
+                    try:
+                        with os.fdopen(fd_c, "wb") as dst, open(ram_cold, "rb") as src:
+                            shutil.copyfileobj(src, dst)
+                            dst.flush()
+                            os.fsync(dst.fileno())
+                        replace_with_retry(cold_tmp, local_cold)
+                        cold_tmp = None
+                    finally:
+                        if cold_tmp and os.path.exists(cold_tmp):
+                            try:
+                                os.unlink(cold_tmp)
+                            except OSError:
+                                pass
             fd, cp_tmp = tempfile.mkstemp(prefix=".hp-cp-", dir=local_dir)
             with os.fdopen(fd, "wb") as dst, open(ram_cp, "rb") as src:
                 shutil.copyfileobj(src, dst)
@@ -2862,12 +2899,21 @@ def _mirror_hot_pool_to_local(ram_dir: str, local_dir: str, day: str) -> bool:
 def _slot_names_exist(directory: str, manifest: dict) -> bool:
     cp_name = manifest.get("checkpoint")
     ui_name = manifest.get("ui")
-    return (
+    ok = (
         isinstance(cp_name, str)
         and isinstance(ui_name, str)
         and os.path.exists(os.path.join(directory, os.path.basename(cp_name)))
         and os.path.exists(os.path.join(directory, os.path.basename(ui_name)))
     )
+    if not ok:
+        return False
+    cold_name = manifest.get("cold_history")
+    if cold_name:
+        if not isinstance(cold_name, str) or os.path.basename(cold_name) != cold_name:
+            return False
+        if not os.path.exists(os.path.join(directory, cold_name)):
+            return False
+    return True
 
 
 def _should_mirror_to_local(local_dir: str, day: str, revision: Optional[str], force: bool) -> bool:
@@ -3245,9 +3291,8 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
         if cached is not None and ui_only:
             return cached[2].create_ui_snapshot()
         if cached is not None:
-            raw = cached[1]
-            from ats.snapshot_codec import restore_nonfinite
-            data = restore_nonfinite(json.loads(raw))
+            import pickle
+            data = pickle.loads(cached[1])
         else:
             with open(p, "rb") as f:
                 raw = f.read()
@@ -3280,11 +3325,13 @@ def _load_hot_pool_state(day, log_dir, ramdisk_dir, ui_only, _retry=0):
 
         loaded = HotPoolState.from_dict(data)
         projection = cached[2] if cached else None
+        import pickle
+        cached_blob = cached[1] if cached is not None else pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
         with _IO_CACHE_LOCK:
             if len(_LOADED_HOT_POOL_CACHE) >= 2 and cache_key not in _LOADED_HOT_POOL_CACHE:
                 oldest = next(iter(_LOADED_HOT_POOL_CACHE))
                 _LOADED_HOT_POOL_CACHE.pop(oldest, None)
-            _LOADED_HOT_POOL_CACHE[cache_key] = (signature, raw, projection)
+            _LOADED_HOT_POOL_CACHE[cache_key] = (signature, cached_blob, projection)
         return loaded
     except Exception as exc:
         from ats.snapshot_codec import SnapshotBusy

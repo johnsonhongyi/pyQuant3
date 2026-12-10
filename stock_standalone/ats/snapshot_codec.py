@@ -93,6 +93,8 @@ def thaw(frozen, codec):
 
 _CHUNK_CODEC = "marshal-history-v1"
 _HISTORY_CACHE_BYTES = 64 * 1024 * 1024
+_COLD_HISTORY_CACHE = OrderedDict()
+_COLD_HISTORY_CACHE_LOCK = threading.Lock()
 
 
 class _FrozenRows:
@@ -442,6 +444,148 @@ def _json_blocks(data, nonfinite_paths=None, ui_obs_projection=False):
     yield b"}"
 
 
+def _split_cold_hot_observation_history(raw_oh, day):
+    """按当日 trade_date 拆分不可变冷历史（前 N 日）与当日热态（1 日）。"""
+    cold_obs = {}
+    hot_obs = {}
+    if not isinstance(raw_oh, dict):
+        return cold_obs, hot_obs
+    for code, rows in raw_oh.items():
+        if isinstance(rows, _FrozenRows):
+            try:
+                rows_list = marshal.loads(rows.data)
+            except Exception:
+                rows_list = rows
+        else:
+            rows_list = rows
+        if not isinstance(rows_list, list):
+            hot_obs[code] = rows_list
+            continue
+        cold_rows = []
+        hot_rows = []
+        for r in rows_list:
+            if isinstance(r, dict) and r.get("trade_date") != day:
+                cold_rows.append(r)
+            else:
+                hot_rows.append(r)
+        if cold_rows:
+            cold_obs[code] = cold_rows
+        if hot_rows:
+            hot_obs[code] = hot_rows
+    return cold_obs, hot_obs
+
+
+def _cold_obs_digest(cold_obs):
+    hasher = hashlib.blake2b(b"hot-pool-cold-v1", digest_size=16)
+    for code in sorted(cold_obs, key=str):
+        c_bytes = str(code).encode("utf-8", "surrogatepass")
+        hasher.update(struct.pack("!I", len(c_bytes)))
+        hasher.update(c_bytes)
+        try:
+            b = marshal.dumps(cold_obs[code], 4)
+        except (TypeError, ValueError):
+            b = json.dumps(cold_obs[code], ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        hasher.update(struct.pack("!I", len(b)))
+        hasher.update(b)
+    return hasher.hexdigest()
+
+
+def _compress_cold_temp(cold_obs, directory, *, use_zstd=True):
+    from ats.fusion.shadow_compression import HAS_ZSTD, zstd as _zstd
+
+    payload = {"observation_history": cold_obs}
+    try:
+        raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except ValueError as exc:
+        if str(exc) != "Out of range float values are not JSON compliant":
+            raise
+        sanitized, cold_nonfinite = _encode_nonfinite(payload)
+        raw_bytes = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+    fd, path = tempfile.mkstemp(prefix=".hot-pool-cold-", suffix=".tmp", dir=directory)
+    try:
+        file_hasher = hashlib.blake2b(digest_size=16)
+        want_zst = bool(use_zstd and HAS_ZSTD)
+        with os.fdopen(fd, "wb") as raw:
+            with _HashingWriter(raw, file_hasher) as hashed_raw:
+                if want_zst:
+                    cctx = _zstd.ZstdCompressor(level=5)
+                    with cctx.stream_writer(hashed_raw, closefd=False) as writer:
+                        writer.write(raw_bytes)
+                else:
+                    with gzip.GzipFile(fileobj=hashed_raw, mode="wb", compresslevel=5, mtime=0) as writer:
+                        writer.write(raw_bytes)
+            raw.flush()
+            os.fsync(raw.fileno())
+        return path, os.path.getsize(path), file_hasher.hexdigest()
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if os.path.exists(path):
+            os.unlink(path)
+        raise
+
+
+def _load_cold_history_cached(cold_path, ui_only):
+    st = os.stat(cold_path)
+    key = (os.path.abspath(cold_path), st.st_mtime_ns, st.st_size, bool(ui_only))
+    with _COLD_HISTORY_CACHE_LOCK:
+        hit = _COLD_HISTORY_CACHE.get(key)
+        if hit is not None:
+            _COLD_HISTORY_CACHE.move_to_end(key)
+            return hit
+    from ats.fusion.shadow_compression import read_bytes_auto
+    raw = read_bytes_auto(cold_path)
+    payload = restore_nonfinite(json.loads(raw))
+    cold_obs = payload.get("observation_history") or {}
+    if not isinstance(cold_obs, dict):
+        cold_obs = {}
+    with _COLD_HISTORY_CACHE_LOCK:
+        if len(_COLD_HISTORY_CACHE) >= 2 and key not in _COLD_HISTORY_CACHE:
+            _COLD_HISTORY_CACHE.popitem(last=False)
+        _COLD_HISTORY_CACHE[key] = cold_obs
+    return cold_obs
+
+
+def _merge_cold_and_hot_history(cold_obs, hot_obs, *, ui_only=False):
+    merged = {}
+    all_codes = set(cold_obs.keys()) | set(hot_obs.keys())
+    for code in all_codes:
+        c_rows = cold_obs.get(code) or ()
+        h_rows = hot_obs.get(code) or ()
+        if not c_rows:
+            combined = list(h_rows)
+        elif not h_rows:
+            combined = list(c_rows)
+        else:
+            by_day = {}
+            for r in c_rows:
+                d = r.get("trade_date") if isinstance(r, dict) else None
+                if d:
+                    by_day[d] = r
+            for r in h_rows:
+                d = r.get("trade_date") if isinstance(r, dict) else None
+                if d:
+                    by_day[d] = r
+            combined = sorted(by_day.values(), key=lambda x: str(x.get("trade_date", "")))
+        if ui_only and combined:
+            n = len(combined)
+            combined = [
+                {
+                    rk: rv
+                    for rk, rv in row.items()
+                    if rk != "supported_buckets" and (rk != "strength" or idx == n - 1)
+                }
+                if isinstance(row, dict)
+                else row
+                for idx, row in enumerate(combined)
+            ]
+        merged[code] = combined
+    return merged
+
+
 def _gzip_temp(data, directory, nonfinite_paths=None, ui_obs_projection=False):
     fd, path = tempfile.mkstemp(prefix=".hot-pool-", suffix=".tmp", dir=directory)
     try:
@@ -449,7 +593,7 @@ def _gzip_temp(data, directory, nonfinite_paths=None, ui_obs_projection=False):
         file_hasher = hashlib.blake2b(digest_size=16)
         with os.fdopen(fd, "wb") as raw:
             with _HashingWriter(raw, file_hasher) as hashed_raw:
-                with gzip.GzipFile(fileobj=hashed_raw, mode="wb", compresslevel=1, mtime=0) as stream:
+                with gzip.GzipFile(fileobj=hashed_raw, mode="wb", compresslevel=3, mtime=0) as stream:
                     for block in _json_blocks(
                         data,
                         nonfinite_paths=nonfinite_paths,
@@ -492,10 +636,13 @@ def _slot_files_intact(directory, previous):
     # Legacy slots need a one-time rewrite to bind their bytes to this manifest.
     if not previous.get("checkpoint_digest") or not previous.get("ui_digest"):
         return False
-    for key, dig_key, size_key in (
+    checks = [
         ("checkpoint", "checkpoint_digest", "checkpoint_bytes"),
         ("ui", "ui_digest", "ui_bytes"),
-    ):
+    ]
+    if previous.get("cold_history"):
+        checks.append(("cold_history", "cold_history_file_digest", "cold_history_bytes"))
+    for key, dig_key, size_key in checks:
         fname = previous.get(key, "")
         if not isinstance(fname, str) or not fname or os.path.basename(fname) != fname:
             return False
@@ -508,7 +655,7 @@ def _slot_files_intact(directory, previous):
             exp_size = previous.get(size_key)
             if exp_size is not None and len(raw_bytes) != int(exp_size):
                 return False
-            if hashlib.blake2b(raw_bytes, digest_size=16).hexdigest() != previous[dig_key]:
+            if dig_key in previous and hashlib.blake2b(raw_bytes, digest_size=16).hexdigest() != previous[dig_key]:
                 return False
         except Exception:
             return False
@@ -552,15 +699,51 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
                 error_category="none",
                 pipe_synced=True,
             )
-    checkpoint_temp = ui_temp = manifest_temp = None
+    checkpoint_temp = ui_temp = manifest_temp = cold_temp = None
     try:
+        from ats.fusion.shadow_compression import preferred_ext
+
+        raw_oh = data.get("observation_history") or {}
+        cold_obs, hot_obs = _split_cold_hot_observation_history(raw_oh, day)
+        hot_data = dict(data)
+        hot_data["observation_history"] = hot_obs if cold_obs else raw_oh
+
+        cold_name = None
+        cold_digest = None
+        cold_file_digest = None
+        cold_size = 0
+        if cold_obs:
+            cold_digest = _cold_obs_digest(cold_obs)
+            cold_ext = preferred_ext()
+            cold_name = f"hot_pool_{day}.history{cold_ext}"
+            cold_path = os.path.join(directory, cold_name)
+            prev_mf = {}
+            if os.path.exists(manifest_path):
+                try:
+                    with open(manifest_path, "r", encoding="utf-8") as stream:
+                        prev_mf = json.load(stream)
+                except Exception:
+                    prev_mf = {}
+            reuse_cold = (
+                isinstance(prev_mf, dict)
+                and prev_mf.get("cold_history") == cold_name
+                and prev_mf.get("cold_history_digest") == cold_digest
+                and os.path.isfile(cold_path)
+                and int(prev_mf.get("cold_history_bytes") or -1) == os.path.getsize(cold_path)
+            )
+            if reuse_cold:
+                cold_size = int(prev_mf.get("cold_history_bytes") or os.path.getsize(cold_path))
+                cold_file_digest = prev_mf.get("cold_history_file_digest")
+            else:
+                cold_temp, cold_size, cold_file_digest = _compress_cold_temp(cold_obs, directory, use_zstd=True)
+
         nonfinite_paths = []
         ui_nonfinite_paths = []
         checkpoint_temp, full_bytes, cp_digest = _gzip_temp(
-            data, directory, nonfinite_paths=nonfinite_paths
+            hot_data, directory, nonfinite_paths=nonfinite_paths
         )
         nonfinite_count = len(nonfinite_paths)
-        ui_data = dict(data)
+        ui_data = dict(hot_data)
         for key in ("price_windows", "quote_volume_windows", "quote_volume_references", "local_turnover_state"):
             ui_data[key] = {}
         ui_data["frame_diagnostics"] = dict(
@@ -584,6 +767,9 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
                         revision=previous.get("snapshot_revision") or revision,
                         pipe_synced=True,
                     )
+            if cold_temp is not None and cold_name:
+                replace_with_retry(cold_temp, os.path.join(directory, cold_name))
+                cold_temp = None
             slot = 1 - int(previous.get("slot", 1))
             base = "hot_pool_" + day
             checkpoint = base + ".checkpoint." + str(slot) + ".json.gz"
@@ -608,6 +794,13 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
                 checkpoint_digest=cp_digest,
                 ui_digest=ui_digest,
             )
+            if cold_name:
+                manifest.update(
+                    cold_history=cold_name,
+                    cold_history_digest=cold_digest,
+                    cold_history_file_digest=cold_file_digest,
+                    cold_history_bytes=cold_size,
+                )
             fd, manifest_temp = tempfile.mkstemp(prefix=".hot-pool-manifest-", dir=directory)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(manifest, stream, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -619,10 +812,12 @@ def commit_snapshot(data, directory, is_test, content_digest=None, force_rewrite
                     nonfinite_paths=[path for path, _ in nonfinite_paths[:3]],
                     full_json_bytes=full_bytes, ui_json_bytes=ui_bytes,
                     checkpoint_bytes=cp_size,
-                    ui_bytes=ui_size, revision=revision,
+                    ui_bytes=ui_size,
+                    cold_history_bytes=cold_size,
+                    revision=revision,
                     error_category="none", pipe_synced=True)
     finally:
-        for temporary in (checkpoint_temp, ui_temp, manifest_temp):
+        for temporary in (checkpoint_temp, ui_temp, manifest_temp, cold_temp):
             if temporary and os.path.exists(temporary):
                 os.unlink(temporary)
 
@@ -635,12 +830,23 @@ def read_snapshot(raw_manifest, directory, ui_only, return_data=False):
     prefix = "hot_pool_" + str(manifest.get("current_trade_date")) + "."
     if not isinstance(filename, str) or os.path.basename(filename) != filename or not filename.startswith(prefix):
         raise ValueError("invalid checkpoint reference")
-    with gzip.open(os.path.join(directory, filename), "rb") as stream:
-        raw = stream.read()
+    from ats.fusion.shadow_compression import read_bytes_auto
+    raw = read_bytes_auto(os.path.join(directory, filename))
     data = json.loads(raw)
     if any(data.get(key) != manifest.get(key) for key in ("snapshot_revision", "current_trade_date", "last_valid_ts", "environment")):
         raise SnapshotBusy("checkpoint generation changed during read")
-    return (raw, restore_nonfinite(data)) if return_data else raw
+    data = restore_nonfinite(data)
+    cold_name = manifest.get("cold_history")
+    if cold_name:
+        if not isinstance(cold_name, str) or os.path.basename(cold_name) != cold_name or not cold_name.startswith(prefix):
+            raise ValueError("invalid cold_history reference")
+        cold_path = os.path.join(directory, cold_name)
+        cold_obs = _load_cold_history_cached(cold_path, ui_only)
+        hot_obs = data.get("observation_history") or {}
+        data["observation_history"] = _merge_cold_and_hot_history(cold_obs, hot_obs, ui_only=ui_only)
+        if not return_data:
+            raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+    return (raw, data) if return_data else raw
 
 
 def _read_exact(stream, count):
