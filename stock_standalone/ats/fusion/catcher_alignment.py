@@ -2905,7 +2905,15 @@ class CatcherAlignmentEngine:
             if px <= 0:
                 continue
 
-            ebb_lvl = int(getattr(it, "ebb_level", 0) or (al or {}).get("ebb_level") or 0)
+            allow_ledger_ebb = (not has_frame) or (
+                eff_slot >= int(frame.get("latest", -1))
+                and (it is None or it.last_seen_date == target_day)
+            )
+            ebb_lvl = (
+                int(getattr(it, "ebb_level", 0) or (al or {}).get("ebb_level") or 0)
+                if allow_ledger_ebb
+                else 0
+            )
             broken = (phase == 4) or (tier == 5)
             if broken or ebb_lvl >= 1:
                 continue
@@ -2931,7 +2939,7 @@ class CatcherAlignmentEngine:
                 fs = _finite((ts_info or {}).get("follow_strength") or (al or {}).get("sector_follow_strength") or (it.sector_follow_strength if it else 0.0), 0.0)
 
             tide_rk = int(frame_top_ranks.get(code) or (ts_info or {}).get("rank") or (al or {}).get("tide_rank") or 0)
-            if it is not None:
+            if it is not None and (allow_ledger_ebb or idx is None):
                 grad = int(it.gradient)
                 grad_label = str(it.gradient_label)
                 strong_keep = bool(it.strong_keep)
@@ -2943,7 +2951,7 @@ class CatcherAlignmentEngine:
                 mfe_pct = float(it.mfe_pct)
                 dd_pct = float(it.drawdown_from_peak_pct)
                 profit_state = str(it.profit_state)
-            elif al is not None:
+            elif al is not None and (allow_ledger_ebb or idx is None):
                 grad = int(al.get("gradient", 1))
                 grad_label = str(al.get("gradient_label") or GRADIENT_LABELS.get(grad, ""))
                 strong_keep = bool(al.get("strong_keep"))
@@ -2956,18 +2964,32 @@ class CatcherAlignmentEngine:
                 dd_pct = float(al.get("drawdown_from_peak_pct", 0.0))
                 profit_state = str(al.get("profit_state") or "➖盈亏平衡")
             else:
-                srcs = ["tide"]
-                if code in hp_snap and hp_snap[code].get("seat") in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
-                    srcs.append("hot_pool")
-                if code in dg_snap:
-                    srcs.append("dragon")
-                if code in ld_snap:
-                    srcs.append("ladder")
-                res_cnt, res_badge = format_resonance_badge(srcs)
+                if it is not None:
+                    res_cnt = int(it.resonance_count)
+                    res_badge = str(it.resonance_badge)
+                    days_tracked = int(it.days_tracked)
+                    strong_days = int(it.strong_days)
+                    cum_ret = float(it.cum_return_pct)
+                    mfe_pct = float(it.mfe_pct)
+                    dd_pct = float(it.drawdown_from_peak_pct)
+                    profit_state = str(it.profit_state)
+                else:
+                    srcs = ["tide"]
+                    if code in hp_snap and hp_snap[code].get("seat") in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
+                        srcs.append("hot_pool")
+                    if code in dg_snap:
+                        srcs.append("dragon")
+                    if code in ld_snap:
+                        srcs.append("ladder")
+                    res_cnt, res_badge = format_resonance_badge(srcs)
+                    days_tracked, strong_days = 1, 0
+                    cum_ret, mfe_pct, dd_pct = 0.0, 0.0, 0.0
+                    profit_state = "➖盈亏平衡"
                 grad, grad_label, strong_keep, _ = classify_signal_gradient(
                     code=code,
                     sector_follow_strength=fs,
                     resonance_count=res_cnt,
+                    strong_days=max(1, strong_days),
                     day_pct=dp,
                     vwap_bias=vb,
                     stock_tier=tier,
@@ -2976,9 +2998,8 @@ class CatcherAlignmentEngine:
                     ladder_hit=(code in ld_snap),
                     ladder_boards=int(ld_snap[code].get("boards", 0)) if code in ld_snap else 0,
                 )
-                days_tracked, strong_days = 1, (1 if strong_keep else 0)
-                cum_ret, mfe_pct, dd_pct = 0.0, 0.0, 0.0
-                profit_state = "➖盈亏平衡"
+                if it is None:
+                    strong_days = 1 if strong_keep else 0
 
             if grad <= 0:
                 continue

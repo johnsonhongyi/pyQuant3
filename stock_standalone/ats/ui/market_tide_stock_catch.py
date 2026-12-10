@@ -518,7 +518,7 @@ class StockCatchDialog(QDialog):
         self.ebb_only_button = QPushButton('🌊 仅看退潮')
         self.ebb_only_button.setCheckable(True)
         self.ebb_only_button.setToolTip('仅显示当前已触发退潮预警或退潮破位警报的标的。')
-        self.ebb_only_button.toggled.connect(self._refresh_mode)
+        self.ebb_only_button.toggled.connect(self._on_ebb_only_toggled)
         self.voice_button = QPushButton('🔊 持续播报')
         self.voice_button.setCheckable(True)
         try:
@@ -551,7 +551,7 @@ class StockCatchDialog(QDialog):
         self.auto_col_button.clicked.connect(lambda: self._auto_fit_columns(enable_auto=True, save=True))
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜代码 / 名称')
-        self.search.textChanged.connect(self._render)
+        self.search.textChanged.connect(lambda *_args: self._render(force=True))
         self.stats_bar = QLabel('📊 跟踪 0 只 | 等待信号对齐统计')
         self.stats_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.stats_bar.setStyleSheet(
@@ -649,6 +649,10 @@ class StockCatchDialog(QDialog):
                 self.multiday_button.blockSignals(True)
                 self.multiday_button.setChecked(False)
                 self.multiday_button.blockSignals(False)
+            if self.opportunity_button.isChecked() and self.ebb_only_button.isChecked():
+                self.ebb_only_button.blockSignals(True)
+                self.ebb_only_button.setChecked(False)
+                self.ebb_only_button.blockSignals(False)
         self._sync_opportunity_controls()
 
     def _on_header_section_resized(self, *_args):
@@ -807,7 +811,7 @@ class StockCatchDialog(QDialog):
             self._fit_timer.start()
         if self.opportunity_button.isChecked():
             self._opp_live_timer.start()
-            self._render()
+            self._render(force=True)
 
     def hideEvent(self, event):
         self._opp_live_timer.stop()
@@ -846,10 +850,15 @@ class StockCatchDialog(QDialog):
             self._opp_live_timer.stop()
 
     def _on_opportunity_toggled(self, checked: bool):
-        if checked and self.multiday_button.isChecked():
-            self.multiday_button.blockSignals(True)
-            self.multiday_button.setChecked(False)
-            self.multiday_button.blockSignals(False)
+        if checked:
+            if self.multiday_button.isChecked():
+                self.multiday_button.blockSignals(True)
+                self.multiday_button.setChecked(False)
+                self.multiday_button.blockSignals(False)
+            if self.ebb_only_button.isChecked():
+                self.ebb_only_button.blockSignals(True)
+                self.ebb_only_button.setChecked(False)
+                self.ebb_only_button.blockSignals(False)
         self._sync_opportunity_controls()
         self._refresh_mode()
 
@@ -861,14 +870,22 @@ class StockCatchDialog(QDialog):
         self._sync_opportunity_controls()
         self._refresh_mode()
 
+    def _on_ebb_only_toggled(self, checked: bool):
+        if checked and self.opportunity_button.isChecked():
+            self.opportunity_button.blockSignals(True)
+            self.opportunity_button.setChecked(False)
+            self.opportunity_button.blockSignals(False)
+        self._sync_opportunity_controls()
+        self._refresh_mode()
+
     def _on_opp_timer_tick(self):
         if self.isVisible() and self.opportunity_button.isChecked():
-            self._render()
+            self._render(force=True)
 
     def _refresh_mode(self):
         self._sync_opportunity_controls()
         self._save_timer.start()
-        self._render()
+        self._render(force=True)
 
     def _on_voice_toggled(self, checked: bool):
         try:
@@ -936,7 +953,7 @@ class StockCatchDialog(QDialog):
             self.status.setText(f'多日回补未完成：{err}')
             return
         self.multiday_button.setChecked(True)
-        self._render()
+        self._render(force=True)
         self.status.setText(
             f"回补完成({len(payload.get('days', ()))}日) · 跟踪 {payload.get('tracked_total', 0)} 只 · "
             f"留强 {payload.get('active_strong', 0)} 只 · 胜率 {payload.get('win_rate', 0):.1f}%"
@@ -1080,19 +1097,25 @@ class StockCatchDialog(QDialog):
         except Exception:
             pass
 
-    def _render(self):
+    def _render(self, *, force: bool = False):
         self._refresh_stats_bar()
         query = self.search.text().strip().casefold()
         if self.opportunity_button.isChecked():
             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
             eng = CatcherAlignmentEngine.get_instance()
             req_frame, req_slot, _req_mode = self._requested
+            req_key = self._frame_key(req_frame)
             only_buy = self.buyable_only_button.isChecked()
+            strong_only = self.strong_only_button.isChecked()
+            opp_stamp = ('opportunity', req_key, req_slot, only_buy, strong_only, query)
+            if not force and self._stamp == opp_stamp:
+                return
+            self._stamp = opp_stamp
             res = eng.build_today_actionable_opportunities(
                 frame=req_frame,
                 slot=req_slot if req_frame is not None else None,
                 only_buyable=only_buy,
-                only_strong=self.strong_only_button.isChecked(),
+                only_strong=strong_only,
             )
             rows = list(res.get('rows') or ())
             if query:
@@ -1103,18 +1126,19 @@ class StockCatchDialog(QDialog):
                     or query in str(r.get('sector', '')).casefold()
                     or query in str(r.get('action_tag', '')).casefold()
                 ]
-            current = self.view.currentIndex()
-            selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
-            self._updating_model = True
-            try:
-                self.model.set_opportunity_rows(rows)
-                self.view.setEnabled(True)
-                if selected:
-                    match = next((i for i, r in enumerate(rows) if str(r.get('code', '')).zfill(6) == selected), None)
-                    if match is not None:
-                        self.view.setCurrentIndex(self.model.index(match, 0))
-            finally:
-                self._updating_model = False
+            if self.model.opportunity_rows != rows:
+                current = self.view.currentIndex()
+                selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
+                self._updating_model = True
+                try:
+                    self.model.set_opportunity_rows(rows)
+                    self.view.setEnabled(True)
+                    if selected:
+                        match = next((i for i, r in enumerate(rows) if str(r.get('code', '')).zfill(6) == selected), None)
+                        if match is not None:
+                            self.view.setCurrentIndex(self.model.index(match, 0))
+                finally:
+                    self._updating_model = False
             self.update_favorite_button()
             cnts = res.get('counts') or {}
             sealed_n = int(cnts.get('sealed', 0))
@@ -1129,28 +1153,36 @@ class StockCatchDialog(QDialog):
         if self.multiday_button.isChecked():
             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
             eng = CatcherAlignmentEngine.get_instance()
-            rows = eng.get_tracked_rows(only_strong=self.strong_only_button.isChecked())
+            req_frame, req_slot, _req_mode = self._requested
+            req_key = self._frame_key(req_frame)
+            strong_only = self.strong_only_button.isChecked()
+            ebb_only = self.ebb_only_button.isChecked()
+            md_stamp = ('multiday', req_key, req_slot, strong_only, ebb_only, query)
+            if not force and self._stamp == md_stamp:
+                return
+            self._stamp = md_stamp
+            rows = eng.get_tracked_rows(only_strong=strong_only)
             if query:
                 rows = [
                     r for r in rows
                     if query in str(r.get('code', '')).casefold() or query in str(r.get('name', '')).casefold()
                     or query in str(r.get('current_sector', '')).casefold()
                 ]
-            ebb_only = self.ebb_only_button.isChecked()
             if ebb_only:
                 rows = [r for r in rows if int(r.get('ebb_level') or 0) >= 1]
-            current = self.view.currentIndex()
-            selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
-            self._updating_model = True
-            try:
-                self.model.set_multiday_rows(rows)
-                self.view.setEnabled(True)
-                if selected:
-                    match = next((i for i, r in enumerate(rows) if str(r.get('code', '')).zfill(6) == selected), None)
-                    if match is not None:
-                        self.view.setCurrentIndex(self.model.index(match, 0))
-            finally:
-                self._updating_model = False
+            if self.model.multiday_rows != rows:
+                current = self.view.currentIndex()
+                selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
+                self._updating_model = True
+                try:
+                    self.model.set_multiday_rows(rows)
+                    self.view.setEnabled(True)
+                    if selected:
+                        match = next((i for i, r in enumerate(rows) if str(r.get('code', '')).zfill(6) == selected), None)
+                        if match is not None:
+                            self.view.setCurrentIndex(self.model.index(match, 0))
+                finally:
+                    self._updating_model = False
             self.update_favorite_button()
             status_suffix = f' · 退潮 {len(rows)} 只' if ebb_only else ''
             self.status.setText(f'多日持续跟踪账本 · 共 {len(rows)} 只{status_suffix}')
@@ -1161,7 +1193,11 @@ class StockCatchDialog(QDialog):
             self._stamp = None
             self._completed = (None, None, '', None)
             self._completed_checkpoint = None
-            if self.model.data_frame is not None:
+            if (
+                self.model.data_frame is not None
+                or self.model.opportunity_rows is not None
+                or self.model.multiday_rows is not None
+            ):
                 self._updating_model = True
                 try:
                     self.model.set_frame(None, 0, np.empty(0, dtype=int), (), ())
@@ -1184,8 +1220,9 @@ class StockCatchDialog(QDialog):
                 if prev_len > 0 and min_dirty >= prev_len and cur_latest == prev_len - 1:
                     self._completed = (frame, prev_timeline, '', req_key)
                     ready = True
-        stamp = (req_key, slot, mode, self.pool_button.isChecked(), self.strong_only_button.isChecked(), self.ebb_only_button.isChecked(), query, ready)
-        if self._stamp == stamp:
+        view_mode = 'pool' if self.pool_button.isChecked() else 'top10'
+        stamp = (view_mode, req_key, slot, mode, self.strong_only_button.isChecked(), self.ebb_only_button.isChecked(), query, ready)
+        if not force and self._stamp == stamp:
             return
         self._stamp = stamp
         label = f"{frame['day']} {minute_label(slot)} · {mode}"

@@ -1,5 +1,15 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-10 21:55 【方案第46步：打通「🎯 今日机会」与「📅 多日跟踪」模式下的潮汐点击、上下联动、右键菜单及模式回切闭环】(`stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
+- [x] **【全模式行解析与右键板块定位闭环】**（`ats/ui/market_tide_dialog.py`）：
+  - 重构 `_stock_context_row()` 支持 `StockCatchModel.opportunity_rows` 与 `multiday_rows`（不再强依赖 `model.ids`），打通两种视图下的左键预览定位、双击 3D 叠加、键盘 `Key_Up/Key_Down` 上下联动及左键按压锁；
+  - 新增 `_locate_sector_and_stock()` 并加固 `_show_stock_context_menu()`：`self.frame is None` 时自动禁用 `overlay_action` 防空指针异常，行记录自动反解所属板块并新增右键菜单「🎯 潮汐定位【板块】」一键切换主图板块定位。
+- [x] **【四模式 `_stamp` 统一、防重刷与互斥回切】**（`ats/ui/market_tide_stock_catch.py`, `ats/fusion/catcher_alignment.py`）：
+  - 统一 `opportunity` / `multiday` / `pool` / `top10` 四种视图的 `_stamp` 前缀与 `force=True` 刷新语义，修复切回 `Top 10` 卡死在旧视图及键盘上下联动触发主图 `_draw()` 重入 `beginResetModel()` 丢焦点问题；新增 `opportunity_rows != rows` / `multiday_rows != rows` 比对避免 3s 定时器空重置，新增「🎯 今日机会」与「🌊 仅看退潮」互斥；
+  - `build_today_actionable_opportunities()` 在 `eff_slot < latest` 回放历史槽位时按当前时刻因果重算梯度并屏蔽未来退潮/破位污染。
+- [x] **【端到端 Qt 联测与串行回归验收】**：
+  - 新增 `test_market_tide_dialog_today_opportunity_click_keys_context_menu_and_mode_switch` 验证 6 项交互与因果闭环；静态检查（`py_compile` + UTF-8 无 BOM）及 3 组回归全通。
+
 ## 2026-12-10 21:40 【方案第43~45步：潮汐捕手强势股漏捕根因修复、防退潮误报与「🎯 今日机会」实时可操作视图】(`stock_standalone/ats/fusion/tide_discovery.py`, `stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
 - [x] **【方案第43步：修复 10cm 涨停 `tier` 死锁、一字/秒板放行与四时段动态配额】**（提交 `98350940`）：
   - 修复 `ats/fusion/tide_discovery.py` 中 `is_lu_10` 要求 `stock_tier in (1, 2, 3)` 导致的数学永假死锁（涨停固定落入 `tier=4`），改为 `tiers[slot, candidates] != 5`；

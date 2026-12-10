@@ -1750,3 +1750,190 @@ def test_qt_stock_catch_dialog_today_opportunity_mode_and_buyable_toggle(tmp_pat
         assert dlg2.multiday_button.isChecked() is False
     finally:
         dlg2.close()
+
+
+def test_market_tide_dialog_today_opportunity_click_keys_context_menu_and_mode_switch(tmp_path, monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QMenu
+    from ats.ui.market_tide_dialog import MarketTideDialog
+
+    _get_app()
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "e2e_opp.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+
+    # 2个有效机会股：002281(光通信) 与 000721(旅游及酒店)（000721 在 slot 0 正常，在 slot 1 模拟尾盘退潮以验证严格因果）
+    ledger.upsert_observation(
+        code="002281", name="光迅科技", day=today, ts=now,
+        price=42.0, day_pct=5.2, sector="光通信", sector_follow_strength=80.0,
+        sources=["tide", "hot_pool"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+    ledger.upsert_observation(
+        code="000721", name="西安饮食", day="2026-12-09", ts=now - 86400,
+        price=7.5, day_pct=10.0, sector="旅游及酒店", sector_follow_strength=75.0,
+        sources=["tide", "hot_pool"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+    ledger.upsert_observation(
+        code="000721", name="西安饮食", day=today, ts=now,
+        price=7.65, day_pct=2.0, sector="旅游及酒店", sector_follow_strength=74.0,
+        sources=["tide", "hot_pool"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+    # 模拟 000721 在收盘(latest=1)已退潮，但 slot=0(早盘)尚未退潮
+    ledger.get("000721").ebb_level = 2
+
+    frame = {
+        "day": today,
+        "start": now - 36000,
+        "latest": 1,
+        "live": False,
+        "last_quote": 36000,
+        "last_live_quote": -1,
+        "roster": "测试名册",
+        "minutes": np.array([585, 900], dtype=np.int16),  # 09:45, 15:00
+        "codes": ("002281", "000721"),
+        "names": ("光迅科技", "西安饮食"),
+        "sectors": ("光通信", "旅游及酒店"),
+        "groups": (np.array([0], dtype=np.int32), np.array([1], dtype=np.int32)),
+        "stock_ids": np.array([0, 1], dtype=np.int32),
+        "sector_ids": np.array([0, 1], dtype=np.int32),
+        "market_valid": np.array([2, 2], dtype=np.int32),
+        "prices": np.array([[41.5, 7.65], [42.0, 7.10]], dtype=np.float32),
+        "day_pct_stock": np.array([[4.0, 2.0], [5.2, -5.3]], dtype=np.float32),
+        "vwap_bias_stock": np.array([[1.0, 0.3], [1.1, -3.2]], dtype=np.float32),
+        "cum_strength": np.array([[2.2, 1.2], [2.8, -2.5]], dtype=np.float32),
+        "stock_score": np.array([[84.0, 76.0], [86.0, 22.0]], dtype=np.float32),
+        "stock_structure": np.array([[84.0, 76.0], [86.0, 22.0]], dtype=np.float32),
+        "stock_timing": np.array([[82.0, 72.0], [84.0, 20.0]], dtype=np.float32),
+        "stock_tier": np.array([[1, 2], [1, 5]], dtype=np.uint8),
+        "stock_phase": np.array([[1, 2], [1, 4]], dtype=np.uint8),
+        "stock_support": np.array([[40.2, 7.52], [40.5, 7.20]], dtype=np.float32),
+        "strength": np.array([[0.8, 0.4], [0.9, -1.0]], dtype=np.float32),
+        "stock_anomaly": np.array([[85.0, 75.0], [88.0, 15.0]], dtype=np.float32),
+        "stock_vol_ratio": np.array([[1.4, 1.1], [1.5, 1.3]], dtype=np.float32),
+        "stock_first": np.array([[0, 0], [0, 0]], dtype=np.int16),
+        "open_low_stock": np.array([[1, 0], [1, 0]], dtype=np.uint8),
+        "sector_score": np.array([[78.0, 76.0], [80.0, 30.0]], dtype=np.float32),
+        "sector_tier": np.array([[2, 2], [2, 5]], dtype=np.uint8),
+        "sector_peers": np.array([[7, 6], [8, 2]], dtype=np.int16),
+        "sector_follow": np.array([[True, True], [True, False]], dtype=bool),
+        "day_pct": np.array([[2.5, 1.8], [3.0, -2.1]], dtype=np.float32),
+        "vwap_bias": np.array([[0.9, 0.5], [1.0, -1.2]], dtype=np.float32),
+        "sector_lead": np.array([[0, 1], [0, 1]], dtype=np.int32),
+    }
+
+    # 6. 时间轴严格因果：在 slot=0 (09:45 < latest) 时，000721 不受收盘退潮(ebb_level=2)污染；在 slot=1 时被排除
+    opp_early = eng.build_today_actionable_opportunities(frame=frame, slot=0, only_buyable=True)
+    assert [r["code"] for r in opp_early["rows"]] == ["002281", "000721"]
+    opp_late = eng.build_today_actionable_opportunities(frame=frame, slot=1, only_buyable=True)
+    assert [r["code"] for r in opp_late["rows"]] == ["002281"]
+
+    class _DummySource:
+        root = None
+        path = None
+        include_industry = True
+        enable_tdx = False
+        memory_cache_provider = None
+        def available_days(self):
+            return (today,)
+        def refresh(self, day="", frame=None, force_snapshot=False):
+            return (today,), globals_frame
+        def release_memory(self):
+            pass
+
+    globals_frame = frame
+    monkeypatch.setattr(CatcherAlignmentEngine, "get_instance", classmethod(lambda cls: eng))
+    links = []
+    dialog = MarketTideDialog(
+        source=_DummySource(),
+        config_storage_path=str(tmp_path / "mt_opp.json"),
+        link_stock_cb=lambda c, n: links.append((c, n)),
+    )
+
+    def wait_for(cond):
+        deadline = time.monotonic() + 5.0
+        while not cond() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert cond()
+
+    dialog.show()
+    try:
+        wait_for(lambda: dialog.frame is frame)
+        dialog.follow.setChecked(False)
+        dialog.slider.setValue(0)  # 停在 09:45 槽位，2 只机会股均可见
+        dialog.stock_catch_btn.click()
+        win = dialog._stock_catch_window
+        wait_for(lambda: win.model.data_frame is frame)
+
+        # 切入 🎯 今日机会
+        win.opportunity_button.setChecked(True)
+        assert win.model.opportunity_rows is not None
+        assert [win.model.data(win.model.index(i, 0)) for i in range(win.model.rowCount())] == ["002281", "000721"]
+
+        # 1. 左键单击第 0 行 (002281) -> 主图预览、定位、异动联动与主表选中同步
+        pt0 = win.view.visualRect(win.model.index(0, 0)).center()
+        QTest.mouseClick(win.view.viewport(), Qt.MouseButton.LeftButton, pos=pt0)
+        assert dialog._preview_stock_code == "002281"
+        assert dialog._located_stock_code == "002281"
+        assert links[-1][0] == "002281"
+
+        # 2. 键盘上下联动 (Key_Down -> 000721, Key_Up -> 002281)，不丢失模型或重置焦点
+        win.view.setFocus()
+        win.view.setCurrentIndex(win.model.index(0, 0))
+        QTest.keyClick(win.view, Qt.Key.Key_Down)
+        assert dialog._preview_stock_code == "000721"
+        assert links[-1][0] == "000721"
+        QTest.keyClick(win.view, Qt.Key.Key_Up)
+        assert dialog._preview_stock_code == "002281"
+        assert links[-1][0] == "002281"
+
+        # 3. 双击叠加 3D 走势
+        pt1 = win.view.visualRect(win.model.index(1, 0)).center()
+        QTest.mouseClick(win.view.viewport(), Qt.MouseButton.LeftButton, pos=pt1)
+        QTest.mouseDClick(win.view.viewport(), Qt.MouseButton.LeftButton, pos=pt1)
+        assert "000721" in dialog._overlay_stock_codes
+
+        # 4. 右键菜单验证（潮汐重点关注、叠加、潮汐定位板块、轨迹详情等），并在 frame=None 时无崩溃
+        seen_actions = []
+        def pick_menu_action(target_substr):
+            def _exec(menu, *_a):
+                nonlocal seen_actions
+                seen_actions = [a.text() for a in menu.actions() if a.text()]
+                act = next(a for a in menu.actions() if target_substr in a.text())
+                act.trigger()
+                return act
+            return _exec
+
+        monkeypatch.setattr(QMenu, "exec", pick_menu_action("潮汐定位"))
+        win.view.customContextMenuRequested.emit(pt1)
+        assert any("设为潮汐重点关注" in t for t in seen_actions)
+        assert any("3D 走势" in t for t in seen_actions)
+        assert any("多日轨迹与盈利曲线" in t for t in seen_actions)
+        assert any("潮汐定位【旅游及酒店】板块" in t for t in seen_actions)
+        assert dialog.sector.currentText().startswith("旅游及酒店")
+        assert dialog._selected_stock_code == "000721"
+
+        monkeypatch.setattr(QMenu, "exec", pick_menu_action("设为潮汐重点关注"))
+        win.view.customContextMenuRequested.emit(pt0)
+        assert "002281" in dialog._tide_favorite_codes
+
+        # frame=None 下右键安全降级不崩溃
+        saved_frame = dialog.frame
+        dialog.frame = None
+        try:
+            monkeypatch.setattr(QMenu, "exec", pick_menu_action("复制股票代码"))
+            win.view.customContextMenuRequested.emit(pt0)
+        finally:
+            dialog.frame = saved_frame
+
+        # 5. 模式互斥与回切闭环：勾选仅看退潮自动退出今日机会；取消后即时恢复 Top 10（不再卡死）
+        win.ebb_only_button.setChecked(True)
+        assert win.opportunity_button.isChecked() is False
+        win.ebb_only_button.setChecked(False)
+        assert win.model.opportunity_rows is None
+        assert win.model.multiday_rows is None
+        assert win.model.data_frame is frame
+        assert "Top 10" in win.status.text()
+    finally:
+        dialog.close()

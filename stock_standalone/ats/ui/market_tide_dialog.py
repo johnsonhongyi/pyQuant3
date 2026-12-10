@@ -5490,7 +5490,30 @@ class MarketTideDialog(QDialog):
 
     def _stock_context_row(self, index: QModelIndex, view=None):
         model = self.stocks if view is None else view.model()
-        if (not index.isValid() or self.frame is None or model.data_frame is not self.frame
+        if not index.isValid() or model is None:
+            return None
+        opp_rows = getattr(model, 'opportunity_rows', None)
+        md_rows = getattr(model, 'multiday_rows', None)
+        rows = opp_rows if opp_rows is not None else md_rows
+        if rows is not None:
+            row_i = index.row()
+            if not (0 <= row_i < len(rows)):
+                return None
+            rec = rows[row_i] or {}
+            code = str(rec.get('code') or '').strip().zfill(6)
+            if not code:
+                return None
+            name = str(rec.get('name') or code)
+            stock_idx = -1
+            if self.frame is not None:
+                codes = self.frame.get('codes') or ()
+                if code in codes:
+                    stock_idx = codes.index(code)
+                    names = self.frame.get('names') or ()
+                    if 0 <= stock_idx < len(names) and names[stock_idx]:
+                        name = str(names[stock_idx])
+            return stock_idx, code, name
+        if (self.frame is None or model.data_frame is not self.frame
                 or not (0 <= index.row() < len(model.ids))):
             return None
         stock_idx = int(model.ids[index.row()])
@@ -5502,6 +5525,19 @@ class MarketTideDialog(QDialog):
         name = str(names[stock_idx]) if stock_idx < len(names) else code
         return stock_idx, code, name
 
+    def _locate_sector_and_stock(self, sector_idx: int, code: str):
+        if self.frame is not None and 0 <= sector_idx < len(self.frame.get('sectors') or ()):
+            combo_idx = self.sector.findData(sector_idx)
+            if combo_idx >= 0 and self.sector.currentIndex() != combo_idx:
+                self.sector.blockSignals(True)
+                self.sector.setCurrentIndex(combo_idx)
+                self.sector.blockSignals(False)
+        self._located_stock_code = self._selected_stock_code = self._preview_stock_code = code
+        self._pending_scroll_to_selected = True
+        self._sync_plot_overlays(self.frame)
+        self._update_tide_favorite_button()
+        self._draw(force_tables=True)
+
     def _show_stock_context_menu(self, pos, view=None):
         view = self.stocks_view if view is None else view
         index = view.indexAt(pos)
@@ -5510,9 +5546,26 @@ class MarketTideDialog(QDialog):
             return
         stock_idx, code, name = target
         host = self._host_ref
+        sectors_seq = (self.frame.get('sectors') or ()) if self.frame is not None else ()
         sector_value = self.sector.currentData()
         sector_idx = int(sector_value) if sector_value is not None else -1
-        sector_name = str(self.frame['sectors'][sector_idx]) if 0 <= sector_idx < len(self.frame['sectors']) else ''
+        sector_name = str(sectors_seq[sector_idx]) if 0 <= sector_idx < len(sectors_seq) else ''
+        row_sector_idx = -1
+        row_sector_name = ''
+        model = view.model() if view is not None else None
+        row_list = (
+            getattr(model, 'opportunity_rows', None)
+            if getattr(model, 'opportunity_rows', None) is not None
+            else getattr(model, 'multiday_rows', None)
+        )
+        if row_list is not None and 0 <= index.row() < len(row_list):
+            rec = row_list[index.row()] or {}
+            row_sector_name = str(rec.get('sector') or rec.get('current_sector') or '').strip()
+            if row_sector_name and row_sector_name in sectors_seq:
+                row_sector_idx = sectors_seq.index(row_sector_name)
+                if sector_idx < 0:
+                    sector_idx = row_sector_idx
+                    sector_name = row_sector_name
 
         menu = QMenu(view)
         menu.setObjectName('marketTideStockMenu')
@@ -5520,6 +5573,13 @@ class MarketTideDialog(QDialog):
         tide_action = '取消潮汐重点关注' if code in self._tide_favorite_codes else '设为潮汐重点关注'
         menu.addAction(tide_action, lambda _checked=False: self._toggle_tide_favorite(code))
         overlay_action = menu.addAction(('移除' if code in self._overlay_stock_codes else '叠加') + f' {code} 的 3D 走势')
+        if self.frame is None or stock_idx < 0:
+            overlay_action.setEnabled(False)
+        if row_sector_idx >= 0 and row_sector_name:
+            menu.addAction(
+                f'🎯 潮汐定位【{row_sector_name}】板块',
+                lambda _checked=False, sidx=row_sector_idx, c=code: self._locate_sector_and_stock(sidx, c),
+            )
         if self._selected_stock_code:
             menu.addAction('🔓 取消右侧选中锁定', lambda _checked=False: self._clear_stock_selection_lock())
         if self._overlay_stock_codes:
@@ -5550,7 +5610,7 @@ class MarketTideDialog(QDialog):
         pinned_codes = getattr(watchlist_model, 'pinned_codes', set())
         pin_text = '⭐ 取消自选监控专属置顶' if code in pinned_codes else '⭐ 设为自选监控专属置顶'
         menu.addAction(f'{pin_text} {code}', lambda _checked=False, c=code: self._toggle_watchlist_pin(c))
-        if sector_name and callable(getattr(host, 'on_sector_clicked', None)):
+        if self.frame is not None and 0 <= sector_idx < len(sectors_seq) and sector_name and callable(getattr(host, 'on_sector_clicked', None)):
             member_codes = [str(self.frame['codes'][i]) for i in self.frame['groups'][sector_idx]]
             menu.addSeparator()
             menu.addAction(f'📊 查看【{sector_name}】板块成分股明细',
