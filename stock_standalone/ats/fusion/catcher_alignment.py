@@ -224,6 +224,7 @@ def classify_signal_gradient(
     if (
         (resonance_count >= 2 and fs >= 52.0)
         or (v3_shadow_confirmed and fs >= 48.0)
+        or (lu_like and resonance_count >= 2)
         or (fs >= 72.0 and (hot_pool_seat == "CORE_LEADER" or (open_low and dp >= 4.0) or lu_like))
     ):
         return 3, GRADIENT_LABELS[3], True, f"板块强度{fs:.0f}·多维确认"
@@ -239,9 +240,7 @@ def classify_signal_gradient(
         )
         and (dp >= 0.3 or vb >= -0.1 or lu_like)
     ) or (
-        fs >= 48.0
-        and lu_like
-        and (open_low or is_dual_accel or ladder_boards >= 1 or dp >= 19.2)
+        lu_like and fs >= 45.0
     ):
         return 2, GRADIENT_LABELS[2], True, f"板块跟随{fs:.0f}·结构有效"
 
@@ -1473,6 +1472,7 @@ class CatcherAlignmentEngine:
         self._budget_ml_am: int = 0
         self._budget_ml_pm: int = 0
         self._budget_buckets: Dict[Tuple[int, str], int] = {}
+        self._ebb_high_streaks: Dict[Tuple[str, str], int] = {}
 
         self._frame_ms_samples: List[float] = []
         self._tide_frame_count: int = 0
@@ -1817,6 +1817,51 @@ class CatcherAlignmentEngine:
         return align, transition
 
     @staticmethod
+    def _is_preopen_ebb_muted(now_ts: float, frame: Optional[Dict[str, Any]] = None, slot: int = -1) -> bool:
+        """09:35 前（含集合竞价阶段）禁用个股退潮预警，避免无真实成交均价导致误报。"""
+        if frame is not None:
+            mins = frame.get("minutes")
+            if mins is not None and 0 <= slot < len(mins):
+                try:
+                    return int(mins[slot]) < 575
+                except Exception:
+                    pass
+            return False
+        try:
+            lt = time.localtime(now_ts)
+            cur_min = lt.tm_hour * 60 + lt.tm_min
+            return 540 <= cur_min < 575
+        except Exception:
+            return False
+
+    def _debounce_high_level_ebb(
+        self,
+        day: str,
+        code: str,
+        ebb_lvl: int,
+        ebb_lbl: str,
+        ebb_rsn: str,
+        dp: float,
+        vb: float,
+    ) -> Tuple[int, str, str]:
+        """对当日仍处于大涨态(dp>=3%)的短暂开板震荡做 2 帧防抖，翻绿/深破位则即时放行。"""
+        key = (day, code)
+        if ebb_lvl <= 0:
+            self._ebb_high_streaks.pop(key, None)
+            return 0, "", ""
+        if dp >= 3.0 and vb > -3.5:
+            streak = self._ebb_high_streaks.get(key, 0) + 1
+            self._ebb_high_streaks[key] = streak
+            if streak < 2:
+                if dp >= 7.0:
+                    return 0, "", ""
+                if ebb_lvl >= 2:
+                    return 1, "🟡退潮预警", ebb_rsn
+        else:
+            self._ebb_high_streaks.pop(key, None)
+        return ebb_lvl, ebb_lbl, ebb_rsn
+
+    @staticmethod
     def _apply_stock_ebb_state(
         item: Optional[TrackedCatchItem],
         align_map: Dict[str, Dict[str, Any]],
@@ -1829,6 +1874,7 @@ class CatcherAlignmentEngine:
         ebb_rsn: str,
         *,
         slot_clock: str = "",
+        is_recovered_limit_up: bool = False,
     ) -> None:
         if item is not None:
             item.ebb_level = ebb_lvl
@@ -1845,6 +1891,8 @@ class CatcherAlignmentEngine:
                     if _finite(drec.get("first_ebb_price"), 0.0) <= 0 and px > 0:
                         drec["first_ebb_price"] = round(px, 2)
                         drec["first_ebb_time"] = slot_clock or time.strftime("%H:%M", time.localtime(now_ts))
+                elif is_recovered_limit_up and int(drec.get("ebb_level") or 0) >= 1:
+                    drec["ebb_recovered"] = True
                 fep_day = _finite(drec.get("first_ebb_price"), 0.0)
                 close_day = _finite(drec.get("close"), 0.0) or px
                 if fep_day > 0 and close_day > 0:
@@ -2153,7 +2201,12 @@ class CatcherAlignmentEngine:
                 vetoed = any(e[2] in ("P0_PROTECT", "VETO") for e in sig_entries[-3:])
                 v3_shadow = any(e[2] == "SHADOW" and e[4] == "V3_SHADOW_SHADOW_ENTRY" for e in sig_entries)
 
-                if rk > 0 or (tier in (1, 2, 3) and fs >= 45.0):
+                if (
+                    rk > 0
+                    or (tier in (1, 2, 3) and fs >= 45.0)
+                    or ((not broken) and _is_limit_up_like(code, dp, vb) and fs >= 40.0)
+                    or (code in tracked_codes and not broken and dp >= 5.0 and fs >= 45.0)
+                ):
                     new_tide_stocks[code] = {
                         "code": code,
                         "name": name,
@@ -2164,6 +2217,7 @@ class CatcherAlignmentEngine:
                         "phase": phase,
                         "price": px,
                         "pct": round(dp, 2),
+                        "vwap_bias": round(vb, 2),
                         "ts": now_ts,
                     }
 
@@ -2237,7 +2291,11 @@ class CatcherAlignmentEngine:
             # ── 严格因果个股退潮监测与群体共振退潮检测 ──
             ebb_events: List[Dict[str, Any]] = []
             watch_set = {_norm_code(c) for c in (watched_codes or ()) if c}
-            if live_today:
+            if live_today and not self._is_preopen_ebb_muted(now_ts, frame=frame, slot=slot):
+                if self._ebb_high_streaks:
+                    stale_keys = [k for k in self._ebb_high_streaks if k[0] != day]
+                    for sk in stale_keys:
+                        self._ebb_high_streaks.pop(sk, None)
                 stk_struct_m = frame.get("stock_structure")
                 stk_time_m = frame.get("stock_timing")
                 monitor_codes = tracked_codes | watch_set
@@ -2279,6 +2337,9 @@ class CatcherAlignmentEngine:
                         drawdown_from_peak_pct=dd_val,
                         intraday_pullback_pct=ipb,
                     )
+                    ebb_lvl, ebb_lbl, ebb_rsn = self._debounce_high_level_ebb(
+                        day, mc, ebb_lvl, ebb_lbl, ebb_rsn, dp, vb,
+                    )
                     slot_clock = ""
                     if ebb_lvl >= 1 and mins_arr is not None and 0 <= slot < len(mins_arr):
                         m_val = int(mins_arr[slot])
@@ -2286,6 +2347,7 @@ class CatcherAlignmentEngine:
                     self._apply_stock_ebb_state(
                         existing_it, self._alignments, mc, day, now_ts, px,
                         ebb_lvl, ebb_lbl, ebb_rsn, slot_clock=slot_clock,
+                        is_recovered_limit_up=_is_limit_up_like(mc, dp, vb),
                     )
 
                     if ebb_lvl <= 0:
@@ -2378,23 +2440,35 @@ class CatcherAlignmentEngine:
                 if px <= 0:
                     continue
                 dp = _finite((dg or {}).get("pct") or (ld or {}).get("pct") or (hp or {}).get("pct") or (tide_info or {}).get("pct"), 0.0)
-                sec_name = (
+                cand_sec = (
                     (tide_info or {}).get("sector")
                     or (dg or {}).get("sector")
                     or ((hp or {}).get("sector", "").split(":", 1)[-1])
                     or (existing.current_sector if existing else "")
                 )
-                sec_info = self.tide_sectors.get(sec_name)
-                fs = _finite((sec_info or {}).get("follow_strength"), 0.0)
-                if fs <= 0.0:
-                    if dg and dg.get("alpha_score", 0.0) >= 82.0:
-                        fs = 62.0
+                sec_info = self.tide_sectors.get(cand_sec)
+                cand_fs = _finite((sec_info or {}).get("follow_strength"), 0.0)
+                if cand_fs <= 0.0:
+                    if tide_info and _finite(tide_info.get("follow_strength"), 0.0) > 0:
+                        cand_fs = _finite(tide_info.get("follow_strength"), 0.0)
+                    elif dg and dg.get("alpha_score", 0.0) >= 82.0:
+                        cand_fs = 62.0
                     elif ld and ld.get("boards", 0) >= 2:
-                        fs = 65.0
+                        cand_fs = 65.0
                     elif hp and hp.get("seat") == "CORE_LEADER":
-                        fs = 58.0
+                        cand_fs = 58.0
                     elif existing:
-                        fs = existing.sector_follow_strength
+                        cand_fs = existing.sector_follow_strength
+
+                sec_name = cand_sec
+                fs = cand_fs
+                # 防止 hot_pool 的低分冷门概念覆写当日已确立的强主线板块
+                if not tide_info and existing is not None and existing.last_seen_date == trade_day and existing.current_sector:
+                    prev_sec_info = self.tide_sectors.get(existing.current_sector)
+                    prev_fs = _finite((prev_sec_info or {}).get("follow_strength"), existing.sector_follow_strength)
+                    if prev_fs > cand_fs:
+                        sec_name = existing.current_sector
+                        fs = prev_fs
 
                 align, trans = self._build_and_record_alignment(
                     code=code,
@@ -2403,7 +2477,7 @@ class CatcherAlignmentEngine:
                     ts=now_ts,
                     price=px,
                     day_pct=dp,
-                    vwap_bias=0.0,
+                    vwap_bias=_finite((tide_info or {}).get("vwap_bias"), 0.0),
                     sector=sec_name,
                     sector_follow_strength=fs,
                     stock_tier=int((tide_info or {}).get("tier") or 0),
@@ -2509,7 +2583,7 @@ class CatcherAlignmentEngine:
 
             # 未开潮汐窗下，利用当日新鲜 market_df 同步开展跟踪池 + 自选池退潮预警检测
             ebb_events: List[Dict[str, Any]] = []
-            if df_quotes:
+            if df_quotes and not self._is_preopen_ebb_muted(now_ts):
                 sector_ebb_hits: Dict[str, List[Dict[str, Any]]] = {}
                 watch_ebb_hits: List[Dict[str, Any]] = []
                 for mc, q in df_quotes.items():
@@ -2537,9 +2611,13 @@ class CatcherAlignmentEngine:
                         drawdown_from_peak_pct=dd_val,
                         intraday_pullback_pct=ipb,
                     )
+                    ebb_lvl, ebb_lbl, ebb_rsn = self._debounce_high_level_ebb(
+                        trade_day, mc, ebb_lvl, ebb_lbl, ebb_rsn, dp, vb,
+                    )
                     self._apply_stock_ebb_state(
                         existing_it, self._alignments, mc, trade_day, now_ts, px,
                         ebb_lvl, ebb_lbl, ebb_rsn,
+                        is_recovered_limit_up=_is_limit_up_like(mc, dp, vb),
                     )
                     if ebb_lvl <= 0:
                         continue

@@ -1497,3 +1497,100 @@ def test_four_window_budget_prevents_1130_pm_burn_and_allows_late_top1(tmp_path)
 
     assert ledger.get("600010") is not None
     assert ledger.get("600011") is not None
+
+
+def test_sync_external_pillars_preserves_mainline_sector_and_limit_up_resonance_grade(tmp_path):
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "sec_keep.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+
+    # 先由潮汐确立强主线：[行业]社会服务-旅游及酒店 (fs=70.9)，西域旅游 20cm 涨停
+    eng.tide_day = today
+    eng.tide_ts = now
+    eng.tide_sectors = {
+        "[行业]社会服务-旅游及酒店": {"sector": "[行业]社会服务-旅游及酒店", "follow_strength": 70.9, "vwap_bias": 1.2},
+        "股权转让(并购重组)": {"sector": "股权转让(并购重组)", "follow_strength": 31.3, "vwap_bias": -0.3},
+    }
+    ledger.upsert_observation(
+        code="300859",
+        name="西域旅游",
+        day=today,
+        ts=now - 60,
+        price=24.53,
+        day_pct=20.01,
+        sector="[行业]社会服务-旅游及酒店",
+        sector_follow_strength=70.9,
+        sources=["tide", "ladder"],
+        gradient=3,
+        gradient_label="G3 共振确认",
+        strong_keep=True,
+    )
+
+    # 随后潮汐股滑出 Top15 导致 tide_stocks 中暂无 300859，而 hot_pool 传来低分概念“股权转让(并购重组)”
+    eng.tide_stocks = {}
+    eng.hot_pool_stocks = {
+        "300859": {
+            "code": "300859",
+            "seat": "CORE_LEADER",
+            "watch_score": 82.0,
+            "price": 24.53,
+            "pct": 20.01,
+            "sector": "concept:股权转让(并购重组)",
+            "open_low": False,
+            "evicted": False,
+            "ts": now,
+        }
+    }
+    eng.hot_pool_ts = now
+    eng.hot_pool_day = today
+
+    eng.sync_external_pillars(now=now, day=today, allow_disk_hot_pool=False)
+    it = ledger.get("300859")
+    assert it is not None
+    assert it.current_sector == "[行业]社会服务-旅游及酒店"
+    assert it.sector_follow_strength >= 70.0
+    assert it.gradient >= 3 and it.strong_keep is True
+
+
+def test_ebb_muted_during_call_auction_and_debounced_on_high_level_shakeout(tmp_path):
+    import datetime as dt
+    import pandas as pd
+
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "ebb_debounce.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+
+    # 1. 09:27 集合竞价时间点：sync_external_pillars 与 minutes<575 均不得触发退潮预警
+    call_dt = dt.datetime.now().replace(hour=9, minute=27, second=0, microsecond=0)
+    call_ts = call_dt.timestamp()
+    call_day = call_dt.strftime("%Y-%m-%d")
+    ledger.upsert_observation(
+        code="002467", name="二六三", day="2026-12-08", ts=call_ts - 86400,
+        price=4.61, day_pct=10.0, sector="人工智能", sector_follow_strength=63.2,
+        sources=["tide", "hot_pool"], gradient=3, gradient_label="G3 共振确认", strong_keep=True,
+    )
+    df_call = pd.DataFrame(
+        [{"name": "二六三", "trade": 4.80, "changepercent": 4.1, "high": 5.05, "vwap": 5.36, "trade_date": call_day, "ts": call_ts}],
+        index=["002467"],
+    )
+    res_call = eng.sync_external_pillars(now=call_ts, day=call_day, allow_disk_hot_pool=False, market_df=df_call)
+    assert res_call["ebb_events"] == []
+    assert ledger.get("002467").ebb_level == 0
+
+    # 2. 盘中 +8.2% 高位单帧开板震荡 (dp>=7%) 不得单帧误发 EBB_BREAK_WARN，第二帧持续破位才确认
+    noon_ts = call_dt.replace(hour=10, minute=10, second=0).timestamp()
+    df_shake1 = pd.DataFrame(
+        [{"name": "二六三", "trade": 4.99, "changepercent": 8.2, "high": 5.07, "vwap": 5.08, "trade_date": call_day, "ts": noon_ts}],
+        index=["002467"],
+    )
+    # 模拟深破均线的单帧高位震荡
+    res_s1 = eng.sync_external_pillars(now=noon_ts, day=call_day, allow_disk_hot_pool=False, market_df=df_shake1)
+    assert res_s1["ebb_events"] == []
+
+    # 翻绿或真实破均线 (dp < 3%) 必须立即触发退潮，无延迟
+    df_real_drop = pd.DataFrame(
+        [{"name": "二六三", "trade": 4.55, "changepercent": -1.3, "high": 5.07, "vwap": 4.85, "trade_date": call_day, "ts": noon_ts + 60}],
+        index=["002467"],
+    )
+    res_drop = eng.sync_external_pillars(now=noon_ts + 60, day=call_day, allow_disk_hot_pool=False, market_df=df_real_drop)
+    assert any(e["code"] == "002467" and e["kind"] in ("EBB_EARLY_WARN", "EBB_BREAK_WARN") for e in res_drop["ebb_events"])
