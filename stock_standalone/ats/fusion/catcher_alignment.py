@@ -1511,6 +1511,7 @@ class CatcherAlignmentEngine:
 
         self._frame_ms_samples: List[float] = []
         self._tide_frame_count: int = 0
+        self._data_rev: int = 0
         self._pillar_sync_count: int = 0
         self._total_ebb_events: int = 0
         self._total_rotation_events: int = 0
@@ -2440,6 +2441,7 @@ class CatcherAlignmentEngine:
             if len(self._frame_ms_samples) > 120:
                 del self._frame_ms_samples[:-120]
             self._tide_frame_count += 1
+            self._data_rev += 1
             self._total_ebb_events += len(ebb_events)
             self._total_rotation_events += len(rotation_events)
             return {
@@ -2448,6 +2450,11 @@ class CatcherAlignmentEngine:
                 "ebb_events": ebb_events,
                 "stats": dict(self._last_stats),
             }
+
+    @property
+    def data_revision(self) -> int:
+        """引擎状态版本号：任一数据源（潮汐帧/外部支柱）推进后递增，供 UI 仅在数据真实变化时刷新。"""
+        return self._data_rev
 
     def sync_external_pillars(
         self,
@@ -2702,6 +2709,7 @@ class CatcherAlignmentEngine:
                     ebb_events = group_events + ebb_events
 
             self._pillar_sync_count += 1
+            self._data_rev += 1
             self._total_ebb_events += len(ebb_events)
             self._last_stats = self.ledger.compute_stats(trade_day)
             return {
@@ -2782,6 +2790,20 @@ class CatcherAlignmentEngine:
             reverse=True,
         )
         return rows
+
+    def _pair_sort_plan(self, stock_ids: Any) -> Tuple[Any, Any, Any]:
+        """股票-板块关系对的排序计划（关系跨帧不变，按数组身份+长度缓存，避免每次重排序）。"""
+        key = (id(stock_ids), len(stock_ids))
+        cached = getattr(self, "_pair_plan_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        arr = np.asarray(stock_ids)
+        order = np.argsort(arr, kind="stable")
+        sorted_ids = arr[order]
+        starts = np.flatnonzero(np.r_[True, sorted_ids[1:] != sorted_ids[:-1]])
+        plan = (order, sorted_ids[starts], starts)
+        self._pair_plan_cache = (key, plan, stock_ids)  # 持有引用保证 id 不被复用
+        return plan
 
     def build_today_actionable_opportunities(
         self,
@@ -2876,9 +2898,14 @@ class CatcherAlignmentEngine:
                 stock_ids = frame.get("stock_ids")
                 sector_ids = frame.get("sector_ids")
                 if stock_ids is not None and sector_ids is not None and len(stock_ids):
-                    np.maximum.at(best_fs_arr, stock_ids, sec_fs_arr[sector_ids])
-                    matched = sec_fs_arr[sector_ids] == best_fs_arr[stock_ids]
-                    np.maximum.at(best_sid_arr, stock_ids[matched], sector_ids[matched])
+                    s_ord, s_uniq, s_starts = self._pair_sort_plan(stock_ids)
+                    vals_s = sec_fs_arr[sector_ids][s_ord]
+                    sec_s = np.asarray(sector_ids)[s_ord]
+                    mx = np.maximum.reduceat(vals_s, s_starts)
+                    best_fs_arr[s_uniq] = mx
+                    cnt = np.diff(np.append(s_starts, len(vals_s)))
+                    hit = np.where(vals_s == np.repeat(mx, cnt), sec_s, -1)
+                    best_sid_arr[s_uniq] = np.maximum.reduceat(hit, s_starts).astype(np.int32)
                 frame_best_fs = best_fs_arr
                 frame_best_sid = best_sid_arr
             else:

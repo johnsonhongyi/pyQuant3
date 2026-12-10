@@ -491,7 +491,8 @@ class StockCatchDialog(QDialog):
         self._fit_timer.setInterval(60)
         self._fit_timer.timeout.connect(self._auto_fit_columns)
         self._opp_live_timer = QTimer(self)
-        self._opp_live_timer.setInterval(3000)
+        self._opp_live_timer.setInterval(1000)
+        self._opp_rev_seen = -1
         self._opp_live_timer.timeout.connect(self._on_opp_timer_tick)
         self._last_valid_rect = None
         self.pool_button = QPushButton('信号池')
@@ -879,8 +880,12 @@ class StockCatchDialog(QDialog):
         self._refresh_mode()
 
     def _on_opp_timer_tick(self):
-        if self.isVisible() and self.opportunity_button.isChecked():
-            self._render(force=True)
+        # 仅做轻量版本号比对：引擎数据未推进（与底层刷新周期对齐）时零计算、零重建
+        if not (self.isVisible() and self.opportunity_button.isChecked()):
+            return
+        from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+        if CatcherAlignmentEngine.get_instance().data_revision != self._opp_rev_seen:
+            self._render()
 
     def _refresh_mode(self):
         self._sync_opportunity_controls()
@@ -1107,10 +1112,12 @@ class StockCatchDialog(QDialog):
             req_key = self._frame_key(req_frame)
             only_buy = self.buyable_only_button.isChecked()
             strong_only = self.strong_only_button.isChecked()
-            opp_stamp = ('opportunity', req_key, req_slot, only_buy, strong_only, query)
+            eng_rev = eng.data_revision
+            opp_stamp = ('opportunity', req_key, req_slot, only_buy, strong_only, query, eng_rev)
             if not force and self._stamp == opp_stamp:
                 return
             self._stamp = opp_stamp
+            self._opp_rev_seen = eng_rev
             res = eng.build_today_actionable_opportunities(
                 frame=req_frame,
                 slot=req_slot if req_frame is not None else None,

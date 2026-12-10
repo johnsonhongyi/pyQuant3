@@ -1913,7 +1913,27 @@ def test_market_tide_dialog_today_opportunity_click_keys_context_menu_and_mode_s
         assert any("潮汐定位【旅游及酒店】板块" in t for t in seen_actions)
         assert dialog.sector.currentText().startswith("旅游及酒店")
         assert dialog._selected_stock_code == "000721"
+        QTest.qWait(30)  # 延后重绘落地后，模型不得被重置丢焦
+        assert win.model.opportunity_rows is not None
+        win.view.setFocus()
+        win.view.setCurrentIndex(win.model.index(1, 0))
+        QTest.keyClick(win.view, Qt.Key.Key_Up)
+        assert dialog._preview_stock_code == "002281"
+        assert win.view.currentIndex().row() == 0
 
+        # 6b. 数据版本未推进时不空转重建：定时器 tick 不得触发重新计算
+        calls = []
+        orig_build = eng.build_today_actionable_opportunities
+        monkeypatch.setattr(eng, "build_today_actionable_opportunities", lambda **kw: calls.append(1) or orig_build(**kw))
+        win._on_opp_timer_tick()
+        win._on_opp_timer_tick()
+        assert calls == []
+        eng._data_rev += 1
+        win._on_opp_timer_tick()
+        assert len(calls) == 1
+        win._on_opp_timer_tick()
+        assert len(calls) == 1
+        monkeypatch.setattr(eng, "build_today_actionable_opportunities", orig_build)
         monkeypatch.setattr(QMenu, "exec", pick_menu_action("设为潮汐重点关注"))
         win.view.customContextMenuRequested.emit(pt0)
         assert "002281" in dialog._tide_favorite_codes
