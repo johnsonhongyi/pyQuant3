@@ -5536,7 +5536,8 @@ class MarketTideDialog(QDialog):
         self._pending_scroll_to_selected = True
         self._sync_plot_overlays(self.frame)
         self._update_tide_favorite_button()
-        self._draw(force_tables=True)
+        # 从右键菜单回调中触发：延后到事件循环空闲再重绘，避免在菜单/选择模型信号栈内 beginResetModel 重入丢焦
+        QTimer.singleShot(0, lambda: self._draw(force_tables=True))
 
     def _show_stock_context_menu(self, pos, view=None):
         view = self.stocks_view if view is None else view
