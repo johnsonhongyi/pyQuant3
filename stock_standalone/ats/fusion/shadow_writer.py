@@ -1,5 +1,8 @@
-"""每进程影子分片：RAMDisk 追加、原子检查点及运行中降级。"""
+"""每进程影子分片：RAMDisk 追加、原子检查点、滚动 Zstd 压缩转储及运行中降级。"""
+from __future__ import annotations
+
 import atexit
+from typing import Any, Dict, Optional
 import logging
 import os
 import shutil
@@ -8,13 +11,42 @@ import time
 import weakref
 
 from ats.fusion.shadow_io import ram_directory
+from ats.fusion.shadow_compression import compress_file_verified, preferred_ext
 
 logger = logging.getLogger(__name__)
 _writers = set()
 _registry_lock = threading.RLock()
 _by_path = weakref.WeakValueDictionary()
 _started = False
+_ramdisk_bypass = False
 MAX_PENDING_BYTES = 64 * 1024 * 1024
+
+
+def set_ramdisk_bypass(enabled: bool) -> None:
+    """设置是否全局旁路 RAMDisk（高水位/熔断时由存储守卫切换为直写 SSD）。"""
+    global _ramdisk_bypass
+    _ramdisk_bypass = bool(enabled)
+
+
+def is_ramdisk_bypassed() -> bool:
+    return bool(_ramdisk_bypass)
+
+
+def rotate_all_writers(*, force: bool = False) -> Dict[str, Any]:
+    """对所有活跃 ShadowWriter 执行滚动压缩转储，释放 RAMDisk 热段空间。"""
+    with _registry_lock:
+        writers = list(_writers)
+    offloaded = []
+    errors = []
+    for writer in writers:
+        try:
+            target = writer.rotate_and_offload(force=force)
+            if target:
+                offloaded.append(target)
+        except Exception as exc:
+            errors.append(str(exc))
+            logger.warning("滚动压缩转储影子分片失败: %s", exc)
+    return {"offloaded": offloaded, "errors": errors}
 
 
 def _checkpoint_all(close=False):
@@ -68,9 +100,14 @@ class ShadowWriter:
     CHECKPOINT_INTERVAL_SECONDS = 30 * 60.0
     CHECKPOINT_BATCH_BYTES = 16 * 1024 * 1024
     CHECKPOINT_MAX_RECORDS = 20000
+    ROTATE_SEGMENT_BYTES = 16 * 1024 * 1024
 
-    def __init__(self, directory, day):
+    def __init__(self, directory, day, *, rotate_bytes=None):
         self._lock = threading.RLock()
+        self._directory = directory
+        self._day = day
+        self._rotate_bytes = int(rotate_bytes) if rotate_bytes is not None else self.ROTATE_SEGMENT_BYTES
+        self._seg_index = 0
         self._pending = []
         self._pending_bytes = 0
         self._last_checkpoint_ts = time.monotonic()
@@ -83,7 +120,8 @@ class ShadowWriter:
         self.local = os.path.join(directory, name)
         self.path = self.local
         self.on_ramdisk = False
-        ram = ram_directory(directory)
+        ram = None if is_ramdisk_bypassed() else ram_directory(directory)
+        self._ram_dir = ram
         if ram:
             try:
                 os.makedirs(ram, exist_ok=True)
@@ -155,12 +193,99 @@ class ShadowWriter:
         self._fh = open(self.local, "ab", buffering=65536)
         logger.warning("影子 RAMDisk 运行中不可用，已降级本地: %s", self.local)
 
+    def _next_segment_archive_path(self) -> str:
+        ext = preferred_ext()
+        pid = os.getpid()
+        while True:
+            cand = os.path.join(self._directory, f"{self._day}_{pid}_s{self._seg_index:03d}.jsonl{ext}")
+            if not os.path.exists(cand):
+                return cand
+            self._seg_index += 1
+
+    def rotate_and_offload(self, *, force: bool = False):
+        """将当前 RAMDisk 热分片流式 Zstd/Gzip 压缩转储至 SSD，校验无误后立即删除 RAM 副本。"""
+        with self._lock:
+            if self._closed or not self.on_ramdisk:
+                return None
+            if self._fh is not None:
+                self._fh.flush()
+            ram_size = os.path.getsize(self.path) if os.path.isfile(self.path) else 0
+            if not force and ram_size < self._rotate_bytes:
+                return None
+            if ram_size <= 0:
+                if is_ramdisk_bypassed():
+                    if self._fh is not None:
+                        self._fh.close()
+                    self.path = self.local
+                    self.on_ramdisk = False
+                    self._fh = open(self.local, "ab", buffering=65536)
+                return None
+
+            old_ram_path = self.path
+            old_local_path = self.local
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+            archive_target = self._next_segment_archive_path()
+            try:
+                compress_file_verified(old_ram_path, archive_target, use_zstd=True, level=3)
+            except Exception:
+                # 压缩转储失败：安全回退，保证原分片完整不丢数
+                self._fh = open(old_ram_path, "ab", buffering=65536)
+                raise
+
+            # 校验落盘成功后删除 RAMDisk 热分片及对应未压缩 SSD 预写副本
+            try:
+                if os.path.isfile(old_ram_path):
+                    os.unlink(old_ram_path)
+            except OSError:
+                pass
+            if old_local_path and os.path.abspath(old_local_path) != os.path.abspath(old_ram_path):
+                if os.path.isfile(old_local_path):
+                    try:
+                        os.unlink(old_local_path)
+                    except OSError:
+                        pass
+
+            self._pending.clear()
+            self._pending_bytes = 0
+            self._local_committed_size = 0
+            self._last_checkpoint_ts = time.monotonic()
+            self._seg_index += 1
+
+            next_name = f"{self._day}_{os.getpid()}_s{self._seg_index:03d}.jsonl"
+            self.local = os.path.join(self._directory, next_name)
+            if is_ramdisk_bypassed() or not self._ram_dir:
+                self.path = self.local
+                self.on_ramdisk = False
+                self._fh = open(self.local, "ab", buffering=65536)
+            else:
+                os.makedirs(self._ram_dir, exist_ok=True)
+                self.path = os.path.join(self._ram_dir, next_name)
+                self._fh = open(self.path, "ab", buffering=65536)
+                self.on_ramdisk = True
+            return archive_target
+
     def write(self, text):
         data = text.encode("utf-8")
         with self._lock:
             if self._closed:
                 raise ValueError("shadow writer is closed")
             if self.on_ramdisk:
+                if is_ramdisk_bypassed():
+                    try:
+                        self.rotate_and_offload(force=True)
+                    except OSError:
+                        self._fallback()
+                    if not self.on_ramdisk:
+                        start = self._fh.tell()
+                        try:
+                            if self._fh.write(data) != len(data):
+                                raise OSError("影子写入不完整")
+                        except OSError:
+                            self._fh.truncate(start)
+                            raise
+                        return
                 self._pending.append(data)
                 self._pending_bytes += len(data)
                 try:
@@ -170,14 +295,17 @@ class ShadowWriter:
                         raise OSError("RAMDisk 分片已消失")
                     if self._fh.write(data) != len(data):
                         raise OSError("RAMDisk 写入不完整")
-                    # 保护 SSD：盘中写入 RAMDisk，仅达到 30 分钟同步窗口或内存安全上限(16MB/20000条)时才向本地盘 checkpoint + fsync
-                    now_mono = time.monotonic()
-                    if (
-                        self._pending_bytes >= self.CHECKPOINT_BATCH_BYTES
-                        or len(self._pending) >= self.CHECKPOINT_MAX_RECORDS
-                        or (now_mono - getattr(self, "_last_checkpoint_ts", 0.0)) >= self.CHECKPOINT_INTERVAL_SECONDS
-                    ):
-                        self._checkpoint_pending()
+                    if self._fh.tell() >= self._rotate_bytes:
+                        self.rotate_and_offload(force=True)
+                    else:
+                        # 保护 SSD：盘中写入 RAMDisk，仅达到 30 分钟同步窗口或内存安全上限(16MB/20000条)时才向本地盘 checkpoint + fsync
+                        now_mono = time.monotonic()
+                        if (
+                            self._pending_bytes >= self.CHECKPOINT_BATCH_BYTES
+                            or len(self._pending) >= self.CHECKPOINT_MAX_RECORDS
+                            or (now_mono - getattr(self, "_last_checkpoint_ts", 0.0)) >= self.CHECKPOINT_INTERVAL_SECONDS
+                        ):
+                            self._checkpoint_pending()
                 except OSError:
                     self._fallback()
             else:

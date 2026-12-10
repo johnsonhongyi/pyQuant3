@@ -33,6 +33,40 @@ import numpy as np
 import pandas as pd
 
 from ats.fusion.adapter import LaunchTracker, build_event, in_trading_session, is_today, today_str
+
+
+def _quantize_float_tree(val: Any, *, is_time_key: bool = False) -> Any:
+    """对非时间戳浮点做 4 位小数紧凑量化，消除 18 字符 float64 尾数噪音。"""
+    if isinstance(val, bool) or val is None:
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or is_time_key:
+            return val
+        return round(val, 4)
+    if isinstance(val, dict):
+        return {
+            k: _quantize_float_tree(
+                v,
+                is_time_key=isinstance(k, str) and (k in ("ts", "time") or k.endswith(("_ts", "_time"))),
+            )
+            for k, v in val.items()
+        }
+    if isinstance(val, list):
+        return [_quantize_float_tree(v, is_time_key=is_time_key) for v in val]
+    return val
+
+
+def _slim_event_snapshot(event_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """精简事件快照：剥离与顶层完全重复的 extra.observation_evidence 并量化浮点精度。"""
+    if not isinstance(event_dict, dict):
+        return event_dict
+    slim = dict(event_dict)
+    extra = slim.get("extra")
+    if isinstance(extra, dict) and "observation_evidence" in extra:
+        extra_copy = dict(extra)
+        extra_copy.pop("observation_evidence", None)
+        slim["extra"] = extra_copy
+    return _quantize_float_tree(slim)
 from ats.fusion.anomaly import PATTERN_BOX10_VWAP_HOVER, PATTERN_COUNTER_HOLD, PATTERN_COUNTER_RECLAIM, PATTERN_LATENT_BREAK, PATTERN_STRUCTURE_CONFIRM, PATTERN_OPEN_LOW_VWAP_SURGE, counter_reclaim, detect_patterns, pattern_score, rolling_vwaps
 from ats.fusion.config import engine_params, load_config
 from ats.fusion.launch_signal import classify_launch
@@ -976,7 +1010,7 @@ class FusionShadow:
                 "coverage": round(float(getattr(fusion, "coverage", 0.0) or 0.0), 3),
                 "cuts": [list(item) if isinstance(item, (list, tuple)) else item for item in (active_cuts or self.engine.cuts)],
                 "tier_floor": _floor,
-                "event_snapshot": event.to_dict(),
+                "event_snapshot": _slim_event_snapshot(event.to_dict()),
                 "open_low_display_vwap": event.extra.get("open_low_display_vwap"),
                 "open_low_display_vwap_source": event.extra.get("open_low_display_vwap_source"),
                 "patterns": patterns,

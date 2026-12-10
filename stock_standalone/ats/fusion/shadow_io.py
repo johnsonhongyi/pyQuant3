@@ -12,7 +12,9 @@ from sys import intern
 import zlib
 from collections.abc import Mapping
 
-LOG_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_\d+)?\.jsonl(?:\.gz)?$")
+from ats.fusion.shadow_compression import DECOMPRESS_ERRORS, open_text_auto
+
+LOG_NAME = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_\d+)?(?:_s\d+)?\.jsonl(?:\.(?:gz|zst))?$")
 logger = logging.getLogger(__name__)
 
 
@@ -59,8 +61,8 @@ def day_paths(directories, day):
                 if not match or match[1] != day:
                     continue
                 stat = path.stat()
-                key = path.name.removesuffix(".gz")
-                rank = (not path.name.endswith(".gz"), stat.st_size, stat.st_mtime_ns)
+                key = re.sub(r"\.(?:gz|zst)$", "", path.name)
+                rank = (not path.name.endswith((".gz", ".zst")), stat.st_size, stat.st_mtime_ns)
                 if key not in selected or rank > selected[key][0]:
                     selected[key] = (rank, str(path))
         except OSError as exc:
@@ -231,15 +233,18 @@ def hydrate(record):
     for key in missing:
         if key in full:
             record[key] = full[key]
+    if "observation_evidence" in record and isinstance(record.get("event_snapshot"), dict):
+        ex = record["event_snapshot"].get("extra")
+        if isinstance(ex, dict) and "observation_evidence" not in ex:
+            ex["observation_evidence"] = record["observation_evidence"]
     record.pop("_raw_ref", None)
     record.pop("_raw_digest", None)
     return record
 
 
 def _iter_lines(path):
-    """逐行产出 (行号, 原始行文本)，兼容明文与 gzip。"""
-    opener = gzip.open if str(path).endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8-sig") as stream:
+    """逐行产出 (行号, 原始行文本)，兼容明文、gzip 与 zstd。"""
+    with open_text_auto(path, encoding="utf-8-sig") as stream:
         for number, line in enumerate(stream, 1):
             if line.strip():
                 yield number, line
@@ -315,7 +320,7 @@ def _read_paths(paths, max_records=None, packed=False, should_cancel=None, proje
                 keys.add(key)
             seen.update(identities)
             seen_keys.update(keys)
-        except (OSError, EOFError, UnicodeError, zlib.error) as exc:
+        except DECOMPRESS_ERRORS as exc:
             # 压缩损坏时整片拒用，其他 PID 的完整分片仍可读取。
             errors.append("{}: {}".format(path, exc))
     return rows, errors
@@ -456,7 +461,7 @@ class DayLogCursor:
             except OSError:
                 continue
             state = self._states.get(path)
-            if str(path).endswith(".gz"):
+            if str(path).endswith((".gz", ".zst")):
                 signature = (stat.st_size, stat.st_mtime_ns)
                 if state and state[0] == "gz" and state[1] == signature:
                     continue
@@ -470,7 +475,7 @@ class DayLogCursor:
                             self._errors.append("{}:{}: {}".format(path, number, exc))
                             continue
                         self._append(line_digest(line), row)
-                except (OSError, EOFError, UnicodeError, zlib.error) as exc:
+                except DECOMPRESS_ERRORS as exc:
                     self._errors.append("{}: {}".format(path, exc))
                     continue
                 self._states[path] = ("gz", signature)

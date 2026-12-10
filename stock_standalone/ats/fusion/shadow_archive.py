@@ -12,9 +12,10 @@ import time
 from datetime import date, timedelta
 import zlib
 
+from ats.fusion.shadow_compression import compress_file_verified, preferred_ext
 
-_DAY_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:_\d+)?\.jsonl$")
-_ARCHIVE_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_\d+)?\.jsonl\.gz$")
+_DAY_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:_\d+)?(?:_s\d+)?\.jsonl$")
+_ARCHIVE_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_\d+)?(?:_s\d+)?\.jsonl\.(?:gz|zst)$")
 _CHUNK = 1024 * 1024
 _logger = logging.getLogger(__name__)
 _registered = set()
@@ -192,7 +193,7 @@ def cleanup_expired_archives(
             continue
         day_str = m.group(1)
         path = os.path.join(directory, name)
-        raw_sibling = path[:-3]  # 对应 .jsonl
+        raw_sibling = re.sub(r"\.(?:gz|zst)$", "", path)  # 对应 .jsonl
         try:
             if os.path.islink(path) or os.path.dirname(os.path.realpath(path)) != root:
                 continue
@@ -383,8 +384,102 @@ def register_archive_worker(directory):
                     directory, day, keep_archive_days=60, max_archive_mb=300.0
                 )
                 result["errors"].extend(gz_cleanup["errors"])
+                if ram and os.path.isdir(ram):
+                    ram_clean = cleanup_ramdisk_prior_days(ram, directory, day, own_pid=os.getpid())
+                    result["errors"].extend(ram_clean["errors"])
                 for error in result["errors"]:
                     _logger.warning("梯度历史归档失败，源文件保留: %s", error)
             except Exception:
                 _logger.exception("梯度后台归档失败，源文件保留")
     threading.Thread(target=run, name="FusionShadowArchive", daemon=True).start()
+
+
+def cleanup_ramdisk_prior_days(ramdisk_dir, persist_dir, today, *, own_pid=None, settle_seconds=60, now=None):
+    """RAMDisk 仅保留当日热文件：将历史日 RAM 分片校验压缩转储至 SSD 后立即删除 RAM 副本。"""
+    if not ramdisk_dir or not persist_dir:
+        return {"removed": [], "archived": [], "freed_bytes": 0, "errors": []}
+    ramdisk_dir = os.path.abspath(ramdisk_dir)
+    persist_dir = os.path.abspath(persist_dir)
+    if ramdisk_dir == persist_dir or not os.path.isdir(ramdisk_dir):
+        return {"removed": [], "archived": [], "freed_bytes": 0, "errors": []}
+
+    cutoff_day = str(today)[:10]
+    now = time.time() if now is None else float(now)
+    removed, archived, errors = [], [], []
+    freed_bytes = 0
+    ext = preferred_ext()
+    os.makedirs(persist_dir, exist_ok=True)
+    root = os.path.realpath(ramdisk_dir)
+
+    try:
+        names = sorted(os.listdir(ramdisk_dir))
+    except OSError as exc:
+        return {"removed": [], "archived": [], "freed_bytes": 0, "errors": [{"source": ramdisk_dir, "error": str(exc)}]}
+
+    for name in names:
+        if not _DAY_FILE.fullmatch(name):
+            continue
+        file_day = name[:10]
+        if file_day >= cutoff_day:
+            continue
+        # 若包含 _PID（且不是 _sNNN 结尾前的 PID），若 PID 仍存活且为当日同进程则谨慎跳过
+        pid_part = None
+        stem = name[:-6]
+        parts = stem.split("_")
+        if len(parts) >= 2 and parts[1].isdigit():
+            pid_part = int(parts[1])
+        if pid_part is not None and own_pid is not None and pid_part == own_pid:
+            # 历史日文件即使同 PID（跨夜运行）也不再写入，但若仍在写（mtime 新）等稳定后处理
+            pass
+        src = os.path.join(ramdisk_dir, name)
+        try:
+            if os.path.islink(src) or os.path.dirname(os.path.realpath(src)) != root:
+                continue
+            st = os.stat(src)
+            if (now - st.st_mtime) < settle_seconds:
+                continue
+            # 检查 SSD 上是否已有同源压缩归档（.zst 或 .gz）
+            cand_zst = os.path.join(persist_dir, name + ".zst")
+            cand_gz = os.path.join(persist_dir, name + ".gz")
+            target = cand_zst if os.path.isfile(cand_zst) else (cand_gz if os.path.isfile(cand_gz) else os.path.join(persist_dir, name + ext))
+            if not os.path.isfile(target):
+                compress_file_verified(src, target, use_zstd=True, level=3)
+                archived.append(target)
+            else:
+                # 已有压缩归档但源文件大于零时，若原归档太小或历史残留则重建核验后再删，保证不丢数据
+                from ats.fusion.shadow_compression import detect_compression
+                kind = detect_compression(target)
+                arch_check = hashlib.sha256()
+                if kind == "zst":
+                    from ats.fusion.shadow_compression import zstd as _zstd
+                    with open(target, "rb") as rf, _zstd.ZstdDecompressor().stream_reader(rf, closefd=False) as zr:
+                        for ck in iter(lambda: zr.read(_CHUNK), b""):
+                            arch_check.update(ck)
+                elif kind == "gz":
+                    with gzip.open(target, "rb") as gf:
+                        for ck in iter(lambda: gf.read(_CHUNK), b""):
+                            arch_check.update(ck)
+                src_check = hashlib.sha256()
+                with open(src, "rb") as sf:
+                    for ck in iter(lambda: sf.read(_CHUNK), b""):
+                        src_check.update(ck)
+                if arch_check.digest() != src_check.digest():
+                    if st.st_size > 0:
+                        compress_file_verified(src, target, use_zstd=(kind != "gz"), level=3)
+                        archived.append(target)
+            src_size = int(st.st_size)
+            os.unlink(src)
+            removed.append(src)
+            freed_bytes += src_size
+            # 若 SSD 上恰好留有同名未压缩 .jsonl 镜像且已被归档替代，一并清理节省 SSD
+            ssd_raw = os.path.join(persist_dir, name)
+            if os.path.isfile(ssd_raw) and (os.path.isfile(cand_zst) or os.path.isfile(cand_gz)):
+                try:
+                    os.unlink(ssd_raw)
+                except OSError:
+                    pass
+        except Exception as exc:
+            errors.append({"source": name, "error": str(exc)})
+            _logger.warning("[fusion] RAMDisk 历史分片转储清理失败 %s: %s", name, exc)
+
+    return {"removed": removed, "archived": archived, "freed_bytes": freed_bytes, "errors": errors}
