@@ -81,6 +81,7 @@ a = Analysis(
                     'ats.fusion.catcher_alignment', 'ats.fusion.catcher_broadcaster', 'ats.fusion.catcher_backfill',
                     'ats.ui.market_tide_dialog', 'ats.ui.market_tide_multiday', 'ats.ui.market_tide_stock_catch',
                     'ats.ui.catcher_stock_detail_dialog', 'ats.ui.hot_pool_presenter',
+                    'zstandard', 'ramdisk_governor', 'ats.fusion.shadow_compression',
                     ] + tk_hiddenimports + yaml_hiddenimports,
     hookspath=[],
     hooksconfig={},

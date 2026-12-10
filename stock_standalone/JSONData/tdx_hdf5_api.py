@@ -2592,7 +2592,11 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                 pre_write_version = _file_stat_version(fname_path)
                 # 2. [OPTIMIZE] 内存侧预裁切逻辑：判断是否需要进行体积管理
                 needs_prune = False
-                prune_ratio = 1.8 if is_work_time else 1.1
+                try:
+                    from ramdisk_governor import get_hdf5_prune_ratio
+                    prune_ratio = get_hdf5_prune_ratio(bool(is_work_time))
+                except Exception:
+                    prune_ratio = 1.8 if is_work_time else 1.1
                 if sizelimit is not None and MultiIndex and os.path.exists(fname_path):
                     fsize_mb = (pre_write_version[1] / (1024 * 1024)) if pre_write_version is not None else (os.path.getsize(fname_path) / (1024 * 1024))
                     if fsize_mb > sizelimit * prune_ratio and not rewrite:

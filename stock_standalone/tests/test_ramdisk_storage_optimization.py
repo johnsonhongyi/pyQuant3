@@ -268,3 +268,234 @@ def test_hot_pool_mirror_to_local_copies_cold_history_once(tmp_path):
     assert hp._mirror_hot_pool_to_local(str(ram_dir), str(local_dir), day)
     assert cold_local.stat().st_mtime_ns == cold_mtime_1
     assert hp.load_hot_pool_state(day, str(local_dir)).observation_history["002281"][-1]["score"] == 91.0
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 (方案第40步): 全局 RAMDisk 水位守卫与 24x7 自动清理/转储/HDF5联动
+# ---------------------------------------------------------------------------
+from pathlib import Path
+
+def test_governor_four_level_watermark_hysteresis_and_degrade_recovery(tmp_path):
+    import ramdisk_governor as rg
+
+    ram_root = tmp_path / "ram"
+    app_root = tmp_path / "app"
+    ram_root.mkdir()
+    app_root.mkdir()
+
+    MB = 1024 * 1024
+    total = 4096 * MB
+    state = {"used": int(0.45 * total), "free": int(0.55 * total)}
+    alerts = []
+
+    def fake_usage(_path):
+        return (total, state["used"], state["free"])
+
+    gov = rg.RamDiskStorageGovernor(
+        str(ram_root),
+        str(app_root),
+        disk_usage_fn=fake_usage,
+        notifier=lambda lvl, msg, usage: alerts.append((lvl, msg, usage)),
+        sync_global_bypass=False,
+    )
+
+    # L0 NORMAL
+    res = gov.step(today="2026-12-10", now=1000.0)
+    assert res["level"] == rg.LEVEL_NORMAL
+    assert gov.is_degraded() is False
+
+    # 进入 L1 WARN (>=60%), 回落至 55% 仍维持 L1 (<52% 才解除)
+    state["used"], state["free"] = int(0.62 * total), int(0.38 * total)
+    assert gov.step(today="2026-12-10", now=1060.0)["level"] == rg.LEVEL_WARN
+    state["used"], state["free"] = int(0.55 * total), int(0.45 * total)
+    assert gov.step(today="2026-12-10", now=1120.0)["level"] == rg.LEVEL_WARN
+    state["used"], state["free"] = int(0.50 * total), int(0.50 * total)
+    assert gov.step(today="2026-12-10", now=1180.0)["level"] == rg.LEVEL_NORMAL
+
+    # 进入 L2 HIGH (>=75%), 回落至 63% 仍维持 L2 (<60% 才解除)
+    state["used"], state["free"] = int(0.76 * total), int(0.24 * total)
+    assert gov.step(today="2026-12-10", now=1240.0)["level"] == rg.LEVEL_HIGH
+    state["used"], state["free"] = int(0.63 * total), int(0.37 * total)
+    assert gov.step(today="2026-12-10", now=1300.0)["level"] == rg.LEVEL_HIGH
+    assert gov.is_degraded() is False
+
+    # 进入 L3 CRITICAL (free < 300MB 即使百分比未超 85%)
+    state["used"], state["free"] = total - 250 * MB, 250 * MB
+    res_crit = gov.step(today="2026-12-10", now=1360.0)
+    assert res_crit["level"] == rg.LEVEL_CRITICAL
+    assert gov.is_degraded() is True
+    assert len(alerts) >= 2  # HIGH + CRITICAL
+
+    # 未同时满足 used<65% 且 free>=600MB 时维持 L3 降级
+    state["used"], state["free"] = int(0.62 * total), 500 * MB
+    assert gov.step(today="2026-12-10", now=1420.0)["level"] == rg.LEVEL_CRITICAL
+    assert gov.is_degraded() is True
+
+    # 满足 used<65% 且 free>=600MB 解除 L3 降级
+    state["used"], state["free"] = int(0.62 * total), 650 * MB
+    res_rec = gov.step(today="2026-12-10", now=1480.0)
+    assert res_rec["level"] < rg.LEVEL_CRITICAL
+    assert gov.is_degraded() is False
+
+    # 完全恢复至 NORMAL
+    state["used"], state["free"] = int(0.40 * total), int(0.60 * total)
+    assert gov.step(today="2026-12-10", now=1540.0)["level"] == rg.LEVEL_NORMAL
+
+
+def test_governor_cleans_orphan_hash_dirs_and_stale_mei_safely(tmp_path):
+    import ramdisk_governor as rg
+
+    ram_root = tmp_path / "ram"
+    app_root = tmp_path / "app"
+    ram_root.mkdir()
+    app_root.mkdir()
+
+    gov = rg.RamDiskStorageGovernor(str(ram_root), str(app_root), sync_global_bypass=False)
+    active_dir = Path(gov._active_shadow_ram_dir())
+    active_dir.mkdir(parents=True, exist_ok=True)
+
+    # 当前活跃目录：今日文件保留 + 昨日旧文件转储清理
+    today_file = active_dir / "2026-12-10_100.jsonl"
+    today_file.write_text('{"x": 1}\n', encoding="utf-8")
+    prior_file = active_dir / "2026-12-09_100.jsonl"
+    prior_file.write_text('{"x": 2}\n' * 10, encoding="utf-8")
+
+    # 孤儿 hash 目录（前日残留，应转储清理并删除空目录）
+    orphan_dir = ram_root / "fusion_shadow" / "1111222233334444"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    orphan_file = orphan_dir / "2026-12-08_200.jsonl"
+    orphan_file.write_text('{"x": 3}\n' * 5, encoding="utf-8")
+
+    # 活跃中的外部今日 hash 目录（含今日新鲜文件，应保护不被误删）
+    fresh_other = ram_root / "fusion_shadow" / "aaaabbbbccccdddd"
+    fresh_other.mkdir(parents=True, exist_ok=True)
+    fresh_other_file = fresh_other / "2026-12-10_300.jsonl"
+    fresh_other_file.write_text('{"x": 4}\n', encoding="utf-8")
+
+    # Temp 僵尸 _MEI 与新鲜 _MEI
+    temp_dir = ram_root / "Temp"
+    stale_mei = temp_dir / "_MEI99999"
+    stale_mei.mkdir(parents=True, exist_ok=True)
+    stale_tmp = stale_mei / "runtime.dll"
+    stale_tmp.write_bytes(b"old" * 100)
+
+    fresh_mei = temp_dir / "_MEI88888"
+    fresh_mei.mkdir(parents=True, exist_ok=True)
+    fresh_tmp = fresh_mei / "active.dll"
+    fresh_tmp.write_bytes(b"new" * 100)
+
+    now_ts = 2_000_000_000.0
+    for p in (prior_file, orphan_file, orphan_dir, stale_tmp, stale_mei):
+        os.utime(p, (now_ts - 3600.0, now_ts - 3600.0))
+    for p in (today_file, fresh_other_file, fresh_other, fresh_tmp, fresh_mei):
+        os.utime(p, (now_ts - 10.0, now_ts - 10.0))
+
+    shadow_res = gov.cleanup_fusion_shadow_ramdisk("2026-12-10", now=now_ts, aggressive=True)
+    temp_res = gov.cleanup_stale_temp(now=now_ts, min_age_sec=600.0)
+
+    assert today_file.exists()
+    assert not prior_file.exists()
+    assert not orphan_dir.exists()
+    assert fresh_other_file.exists()
+    assert not stale_mei.exists()
+    assert fresh_mei.exists()
+    assert shadow_res["removed_orphan_dirs"] >= 1
+    assert temp_res["removed_entries"] >= 1
+    # 验证前日文件已压缩或归档到 SSD persist_dir
+    persist_files = list(Path(gov._active_persist_dir()).iterdir())
+    assert any("2026-12-09" in p.name for p in persist_files)
+    assert any("2026-12-08" in p.name for p in persist_files)
+
+
+def test_governor_hdf5_prune_ratio_tracks_watermark_and_no_bare_file(tmp_path):
+    import inspect
+    import ramdisk_governor as rg
+
+    # 强制合规：禁止裸 __file__ 路径推导
+    src = inspect.getsource(rg)
+    assert "__file__" not in src
+
+    ram_root = tmp_path / "ram"
+    app_root = tmp_path / "app"
+    ram_root.mkdir()
+    app_root.mkdir()
+
+    MB = 1024 * 1024
+    total = 4096 * MB
+    state = {"used": int(0.40 * total), "free": int(0.60 * total)}
+    gov = rg.RamDiskStorageGovernor(
+        str(ram_root),
+        str(app_root),
+        disk_usage_fn=lambda _p: (total, state["used"], state["free"]),
+        sync_global_bypass=False,
+    )
+
+    gov.step(today="2026-12-10", now=1000.0)
+    assert gov.get_hdf5_prune_ratio(True) == 1.80
+    assert gov.get_hdf5_prune_ratio(False) == 1.10
+
+    state["used"], state["free"] = int(0.64 * total), int(0.36 * total)
+    gov.step(today="2026-12-10", now=1060.0)
+    assert gov.get_hdf5_prune_ratio(True) == 1.40
+
+    state["used"], state["free"] = int(0.78 * total), int(0.22 * total)
+    gov.step(today="2026-12-10", now=1120.0)
+    assert gov.get_hdf5_prune_ratio(True) == 1.15
+
+    state["used"], state["free"] = int(0.90 * total), int(0.10 * total)
+    gov.step(today="2026-12-10", now=1180.0)
+    assert gov.get_hdf5_prune_ratio(True) == 1.02
+    assert gov.get_hdf5_prune_ratio(False) == 1.0
+
+
+def test_24x7_multiday_rolling_keeps_ramdisk_bounded(tmp_path):
+    import ramdisk_governor as rg
+    from ats.fusion import shadow_writer as sw
+
+    ram_root = tmp_path / "ram"
+    app_root = tmp_path / "app"
+    ram_root.mkdir()
+    app_root.mkdir()
+
+    MB = 1024 * 1024
+    total = 4096 * MB
+    state = {"used": int(0.65 * total), "free": int(0.35 * total)}
+
+    gov = rg.RamDiskStorageGovernor(
+        str(ram_root),
+        str(app_root),
+        disk_usage_fn=lambda _p: (total, state["used"], state["free"]),
+        sync_global_bypass=True,
+    )
+    active_shadow = Path(gov._active_shadow_ram_dir())
+    active_shadow.mkdir(parents=True, exist_ok=True)
+
+    now_ts = 2_000_000_000.0
+    try:
+        # 模拟 Day 1 (2026-12-08) 残留日志与热榜文件
+        d1_shadow = active_shadow / "2026-12-08_1234.jsonl"
+        d1_shadow.write_text('{"code": "002281"}\n' * 200, encoding="utf-8")
+        d1_hp = ram_root / "hot_pool_2026-12-08.checkpoint.0.json.gz"
+        d1_hp.write_bytes(b"hp-d1" * 100)
+        os.utime(d1_shadow, (now_ts - 7200.0, now_ts - 7200.0))
+        os.utime(d1_hp, (now_ts - 7200.0, now_ts - 7200.0))
+
+        # Day 2 (2026-12-09) L1 巡检应将 Day 1 转储 SSD 并删除 RAMDisk 文件
+        res_d2 = gov.step(today="2026-12-09", now=now_ts)
+        assert res_d2["level"] == rg.LEVEL_WARN
+        assert not d1_shadow.exists()
+        assert not d1_hp.exists()
+        assert (app_root / "logs" / "hot_pool" / "hot_pool_2026-12-08.checkpoint.0.json.gz").exists()
+
+        # Day 3 (2026-12-10) 水位飙升至 L3，自动激活全局 bypass 并降级；随后回落解除
+        state["used"], state["free"] = int(0.88 * total), int(0.12 * total)
+        res_crit = gov.step(today="2026-12-10", now=now_ts + 3600.0)
+        assert res_crit["degraded"] is True
+        assert sw.is_ramdisk_bypassed() is True
+
+        state["used"], state["free"] = int(0.45 * total), int(0.55 * total)
+        res_norm = gov.step(today="2026-12-10", now=now_ts + 7200.0)
+        assert res_norm["degraded"] is False
+        assert sw.is_ramdisk_bypassed() is False
+    finally:
+        sw.set_ramdisk_bypass(False)

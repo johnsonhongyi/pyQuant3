@@ -441,7 +441,10 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=ats.fusion.tide_discovery ^
     --include-module=ats.ui.market_tide_dialog ^
     --include-module=ats.ui.market_tide_multiday ^
-    --include-module=ats.ui.market_tide_stock_catch
+    --include-module=ats.ui.market_tide_stock_catch ^
+    --include-module=zstandard ^
+    --include-module=ramdisk_governor ^
+    --include-module=ats.fusion.shadow_compression
 
 
 :: ===== Execute compilation =====

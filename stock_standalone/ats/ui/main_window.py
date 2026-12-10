@@ -2019,6 +2019,12 @@ class ATSMainWindow(QMainWindow):
             self._launch_alert_timer.start()
         except Exception:
             logger.exception("[ATS] 融合梯度提示计时器初始化失败")
+        try:
+            from ramdisk_governor import start_ramdisk_governor
+            self._ramdisk_governor = start_ramdisk_governor(interval_sec=60.0)
+        except Exception:
+            self._ramdisk_governor = None
+            logger.debug("[ATS] RAMDisk 存储水位守卫初始化跳过", exc_info=True)
         
         # Initialize favorites version-tracking and start polling loop (降频至15s兜底，杜绝盘中500ms高频空转)
         try:

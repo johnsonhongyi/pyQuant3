@@ -1,5 +1,19 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-10 17:58 【方案第38~40步：RAMDisk 极限存储治理、fusion_shadow/HotPool 结构压缩与 24×7 自动清理转储闭环】(`stock_standalone/ramdisk_governor.py`, `stock_standalone/ats/fusion/shadow_compression.py`, `stock_standalone/ats/fusion/shadow.py`, `stock_standalone/ats/fusion/shadow_writer.py`, `stock_standalone/ats/fusion/shadow_io.py`, `stock_standalone/ats/fusion/shadow_archive.py`, `stock_standalone/ats/snapshot_codec.py`, `stock_standalone/ats/fusion/hot_pool.py`, `stock_standalone/JSONData/tdx_hdf5_api.py`, `stock_standalone/instock_MonitorTK.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/ats.spec`, `stock_standalone/instock_MonitorTK.spec`, `stock_standalone/nuitka_build_ats_console_onlyClang.bat`, `stock_standalone/nuitka_build_console_onlyClang.bat`, `stock_standalone/tests/test_ramdisk_storage_optimization.py`)
+- [x] **【方案第38步：shadow 结构瘦身、Zstd 分段流式转储与增量读取兼容】**（提交 `4cd73c47`）：
+  - 新增 `ats/fusion/shadow_compression.py`（优先 Zstd level 3，`open_text_auto` / `read_bytes_auto` / `write_bytes_compressed` / `compress_file_verified` 带 SHA-256 校验）；
+  - `shadow.py` 裁剪重复 `extra["observation_evidence"]` 并量化冗余浮点；`shadow_writer.py` 支持 `16MB` 分段轮转压缩转储 SSD（`_sNNN.jsonl.zst`）并删除 RAM 热分片及全局旁路标志；`shadow_io.py` / `shadow_archive.py` 全量兼容 `.zst` 与分段序号及前日 RAMDisk 清理。
+- [x] **【方案第39步：HotPool 冷热分离、跨日不可变历史 Zstd 单次落盘与内存保真】**（提交 `5ea496a7`）：
+  - `ats/snapshot_codec.py` 与 `ats/fusion/hot_pool.py` 拆分前日不可变 `observation_history` 为按日只写一次的 `hot_pool_<day>.history.zst`（基于 `_cold_obs_digest` 零字节复用），热态 `checkpoint.{0,1}.json.gz` 与 `ui.{0,1}.json.gz` 仅保留当日增量；`pickle HIGHEST_PROTOCOL` 进程内缓存修复二次加载冷历史丢失，接入 `ramdisk_governor.is_ramdisk_degraded()` 自动绕过写入 SSD；实测实盘样本单次持久化体积 `45.75 MB -> 7.06 MB`（`-84.6%`），常驻双槽+冷文件 `-70.4%`。
+- [x] **【方案第40步：全局 4 级水位守卫、HDF5 动态裁切、Nuitka 解包迁移与 24×7 防爆盘闭环】**：
+  - 新增 `ramdisk_governor.py`（零裸路径推导，统一 `sys_utils.get_app_root()`）：`L0 NORMAL / L1 WARN / L2 HIGH / L3 CRITICAL` 带迟滞回差状态机，自动清理前日 shadow/hot_pool、孤儿 16 位 hash 子目录、Temp 过期 `_MEI*`/`.tmp`，高水位强制旋转转储、L3 开启旁路直写 SSD 并触发告警；
+  - `JSONData/tdx_hdf5_api.py` 接入 `get_hdf5_prune_ratio(is_work_time)` 随水位从 `1.8/1.1` 动态收紧至 `1.02/1.0`；`instock_MonitorTK.py` 与 `ats/ui/main_window.py` 启动后台 60s 守卫线程（`pytest` 自动禁用）；
+  - `nuitka_build_ats_console_onlyClang.bat`、`nuitka_build_console_onlyClang.bat`、`ats.spec`、`instock_MonitorTK.spec` 显式打包 `zstandard`、`ramdisk_governor` 与 `ats.fusion.shadow_compression`。
+- [x] **【最终静态检查与全链路回归验收（最后一次 `.py`/`.spec`/`.bat` 编辑后）】**：
+  - 静态检查全通：`BOM_BAD: []`，`PY_COMPILE_OK: 5`，`SPEC_AST_OK: 2`，`ramdisk_governor.py` 零裸路径推导，`.bat` 保持 CRLF；
+  - 4 组回归串行通过：`test_ramdisk_storage_optimization.py`（10 passed）+ shadow 4 套件（63 passed）+ hot_pool 4 套件（87 passed, 1 skipped）+ `test_catcher_alignment_multiday_and_rotation.py` & `test_tdx_hdf_multitable_preservation.py`（27 passed），合计 **187 passed, 1 skipped, 0 failed**。
+
 ## 2026-12-08 08:11 【方案第36~37步：挖掘-跟踪-退潮全流程逻辑闭环加固、遥测延迟观测与路径自适应验证】(`stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/fusion/catcher_broadcaster.py`, `stock_standalone/ats/fusion/catcher_backfill.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/ats/ui/hot_sector_leaderboard.py`, `stock_standalone/ats/ui/daily_limit_up_dialog.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
 - [x] **【方案第36步：跨日清零、未开潮汐窗退潮闭环与四大看板全一致】**：
   - **跨日退潮自动清零与盘中修复解除**（`ats/fusion/catcher_alignment.py`）：`upsert_observation()` 与 `update_prices_only()` 在新交易日首帧自动清空昨日残留 `ebb_level / ebb_label / ebb_reason`（完整保留 `daily_history` 历史退潮留痕）；抽取 `_apply_stock_ebb_state()` 与 `_assemble_group_ebb_events()`，当盘中走强修复至 `ebb_level == 0` 时即时解除当前退潮警示。

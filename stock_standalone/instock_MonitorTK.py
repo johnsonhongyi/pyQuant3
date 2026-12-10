@@ -947,6 +947,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self._last_linkage_data = None 
         self._visualizer_debounce_sec = 0.5
         self._enable_clipboard_linkage = True # [NEW] 初始化剪切板联动标志位，防止 AttributeError
+        try:
+            from ramdisk_governor import start_ramdisk_governor
+            self._ramdisk_governor = start_ramdisk_governor(interval_sec=60.0)
+        except Exception as _gov_e:
+            self._ramdisk_governor = None
+            log.debug(f"[TK] RAMDisk 存储水位守卫初始化跳过: {_gov_e}")
 
         self.df_all = pd.DataFrame()
         self.df_view = pd.DataFrame()
