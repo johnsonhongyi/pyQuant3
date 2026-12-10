@@ -1,5 +1,19 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-10 21:40 【方案第43~45步：潮汐捕手强势股漏捕根因修复、防退潮误报与「🎯 今日机会」实时可操作视图】(`stock_standalone/ats/fusion/tide_discovery.py`, `stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
+- [x] **【方案第43步：修复 10cm 涨停 `tier` 死锁、一字/秒板放行与四时段动态配额】**（提交 `98350940`）：
+  - 修复 `ats/fusion/tide_discovery.py` 中 `is_lu_10` 要求 `stock_tier in (1, 2, 3)` 导致的数学永假死锁（涨停固定落入 `tier=4`），改为 `tiers[slot, candidates] != 5`；
+  - `ats/fusion/catcher_alignment.py` 新增 `_limit_pct_for_code()` 与 `_is_limit_up_like()`，放行 `vb ≈ 0.0` 的一字/秒板（`vb >= -0.05`），将 `mainline_leader_codes` 开闸由 `slot >= 30 (10:00)` 前移至 `slot >= 5 (09:35)`；
+  - 修复 `is_pm = slot >= 120 (11:30)` 提前耗尽午后配额缺陷，升级为按时间分的四时段动态预算桶（`09:30~09:59`、`10:00~11:30`、`13:00~13:59`、`14:00~15:00`）与高排位弹性通道；`2026-12-04 ~ 12-10` 5 日纯潮汐 1 分钟隔离回放中，对 `#limit-up`/`#themes` 37 只核心标杆股的命中率由 **`16/37 (43.2%)`** 提升至 **`27/37 (73.0%)`**，单日新增稳定在 `32~41` 只。
+- [x] **【方案第44步：修复跨引擎冷门板块覆写、涨停共振保底梯度与竞价/高位洗盘退潮误报】**（提交 `ae2e7a5c`）：
+  - `classify_signal_gradient()` 为多维共振涨停设置 `G3` 保底（单维且 `fs >= 45` 保底 `G2`），`self.tide_stocks` 保留封死涨停滑出 Top 15 的强股；`sync_external_pillars()` 禁止 `hot_pool` 低分冷门概念覆写当日已确立强主线板块（修复 `300859 西域旅游` 等 20cm 涨停共振股误降 `G1`）；
+  - 新增 `_is_preopen_ebb_muted()` 屏蔽 `09:35` 前竞价退潮误报，新增 `_debounce_high_level_ebb()` 对当日仍大涨 `dp >= 3.0%` 的单帧开板分歧做 2 帧防抖（翻绿/深破位仍首帧即时报警）。
+- [x] **【方案第45步：潮汐捕手新增「🎯 今日机会」实时可操作捕获机会视图】**（`catcher_alignment.py`, `ats/ui/market_tide_stock_catch.py`）：
+  - 新增纯内存零 IO 的 `CatcherAlignmentEngine.build_today_actionable_opportunities()`，按严格因果区分 5 类机会（`🔥黄金起爆`、`🎯承接低吸`、`⚡冲板窗口`、`👀分歧博弈`、`🔒已封涨停`），自动剔除破位与退潮股并计算距涨停空间与参考支撑位；实盘 `12-10` 单日样本 `[09:49]`（`buyable=21`）、`[10:15]`（`buyable=28`）、`[13:20]`（`buyable=21`）精准聚焦未封板主线龙头（耗时 `14~17 ms`）；
+  - `StockCatchModel`/`StockCatchDialog` 在保持 19 列兼容的前提下新增「🎯 今日机会」与「仅可买」切换、3s 实时刷新及配置持久化，并将工具栏重排为双行紧凑布局且修复极窄视口列宽求和溢出与长文本 `QLabel` 撑宽问题。
+- [x] **【最终静态检查与串行回归验收】**：
+  - UTF-8（无 BOM）与 `py_compile` 全通；串行跑通 `test_catcher_alignment_multiday_and_rotation.py` + `test_market_tide_foundation.py`、`test_market_tide_ui_and_perf.py -k "independent_stock_catch or open_low or ats_tide_startup"` 及 `test_market_tide_live_pipeline.py`。
+
 ## 2026-12-10 20:55 【方案第42步：`[BigCount]` 日期化跨日基准、`count.ini` 迁移与 ATS 状态栏/整点语音大单播报闭环】(`stock_standalone/JSONData/realdatajson.py`, `stock_standalone/ats/capital_dragon_engine.py`, `stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/count.ini`, `stock_standalone/tests/test_big_count_and_market_volume.py`)
 - [x] **【`count.ini` 日期化改造与 `[BigCount]` 状态机闭环】**（`JSONData/realdatajson.py`, `count.ini`）：
   - 新增 `_resolve_bigcount_trade_dates()` 与 `get_big_count_info()`（保留 `getconfigBigCount(count, write)` `[big_now, ratio, big_v]` 兼容接口），将今日实时数值（`type2`、`date`）与昨日收盘基准（`last_type2`、`last_date`）分离持久化，解决无日期无法区分交易日及盘中/盘后覆写基准的缺陷；

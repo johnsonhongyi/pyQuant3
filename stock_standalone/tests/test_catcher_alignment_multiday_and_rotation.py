@@ -1594,3 +1594,159 @@ def test_ebb_muted_during_call_auction_and_debounced_on_high_level_shakeout(tmp_
     )
     res_drop = eng.sync_external_pillars(now=noon_ts + 60, day=call_day, allow_disk_hot_pool=False, market_df=df_real_drop)
     assert any(e["code"] == "002467" and e["kind"] in ("EBB_EARLY_WARN", "EBB_BREAK_WARN") for e in res_drop["ebb_events"])
+
+
+def test_build_today_actionable_opportunities_classification_and_sorting(tmp_path):
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "opp.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+
+    # 准备一只昨日留强股(000721 -> 今日回踩承接低吸) 与一只已退潮破位股(000999 -> 必须被剔除)
+    ledger.upsert_observation(
+        code="000721", name="西安饮食", day="2026-12-09", ts=now - 86400,
+        price=7.50, day_pct=10.0, sector="旅游及酒店", sector_follow_strength=75.0,
+        sources=["tide", "hot_pool"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+    ledger.upsert_observation(
+        code="000721", name="西安饮食", day=today, ts=now,
+        price=7.65, day_pct=2.0, sector="旅游及酒店", sector_follow_strength=72.0,
+        sources=["tide", "hot_pool"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+    ledger.upsert_observation(
+        code="000999", name="退潮破位股", day=today, ts=now,
+        price=9.50, day_pct=-4.5, sector="弱势", sector_follow_strength=22.0,
+        sources=["tide"], gradient=0, gradient_label="G0 走弱淘汰", strong_keep=False, broken=True,
+    )
+    ledger.get("000999").ebb_level = 2
+
+    # 构造带5只代表股票的实时 frame:
+    # 0: 西安饮食 (多日留强承接低吸, dp=2.0, tier=2)
+    # 1: 黄金起爆股 002281 (dp=5.2, vb=1.1, fs=78, tier=1, open_low=1)
+    # 2: 冲板窗口股 300308 (dp=19.0 -> headroom=0.7, vb=2.5, fs=78, tier=3)
+    # 3: 已封涨停股 601579 (dp=10.0 -> headroom=0.0, is_sealed=True)
+    # 4: 破位淘汰股 000999 (phase=4/tier=5 -> 必须排除)
+    frame = {
+        "day": today,
+        "latest": 0,
+        "minutes": np.array([615], dtype=np.int16),  # 10:15
+        "codes": ("000721", "002281", "300308", "601579", "000999"),
+        "names": ("西安饮食", "光迅科技", "中际旭创", "会稽山", "退潮破位股"),
+        "sectors": ("旅游及酒店", "光通信"),
+        "groups": (np.array([0, 3], dtype=np.int32), np.array([1, 2, 4], dtype=np.int32)),
+        "stock_ids": np.array([0, 3, 1, 2, 4], dtype=np.int32),
+        "sector_ids": np.array([0, 0, 1, 1, 1], dtype=np.int32),
+        "prices": np.array([[7.65, 42.0, 119.0, 29.30, 9.50]], dtype=np.float32),
+        "day_pct_stock": np.array([[2.0, 5.2, 19.0, 10.0, -4.5]], dtype=np.float32),
+        "vwap_bias_stock": np.array([[0.3, 1.1, 2.5, 1.8, -3.0]], dtype=np.float32),
+        "cum_strength": np.array([[1.2, 2.8, 3.6, 3.2, -2.5]], dtype=np.float32),
+        "stock_score": np.array([[74.0, 84.0, 86.0, 88.0, 20.0]], dtype=np.float32),
+        "stock_structure": np.array([[74.0, 84.0, 85.0, 88.0, 20.0]], dtype=np.float32),
+        "stock_timing": np.array([[70.0, 82.0, 80.0, 84.0, 18.0]], dtype=np.float32),
+        "stock_tier": np.array([[2, 1, 3, 4, 5]], dtype=np.uint8),
+        "stock_phase": np.array([[2, 1, 2, 5, 4]], dtype=np.uint8),
+        "stock_support": np.array([[7.52, 40.5, 114.0, 28.0, 9.0]], dtype=np.float32),
+        "strength": np.array([[0.4, 0.9, 1.1, 0.5, -1.2]], dtype=np.float32),
+        "stock_anomaly": np.array([[75.0, 88.0, 92.0, 90.0, 10.0]], dtype=np.float32),
+        "stock_vol_ratio": np.array([[1.2, 1.5, 1.8, 0.7, 1.4]], dtype=np.float32),
+        "stock_first": np.array([[0, 0, 0, 0, -1]], dtype=np.int16),
+        "open_low_stock": np.array([[0, 1, 0, 1, 0]], dtype=np.uint8),
+        "sector_score": np.array([[76.0, 78.0]], dtype=np.float32),
+        "sector_tier": np.array([[2, 2]], dtype=np.uint8),
+        "sector_peers": np.array([[7, 8]], dtype=np.int16),
+        "sector_follow": np.array([[True, True]], dtype=bool),
+        "day_pct": np.array([[2.5, 3.0]], dtype=np.float32),
+        "vwap_bias": np.array([[0.8, 1.0]], dtype=np.float32),
+        "sector_lead": np.array([[0, 1]], dtype=np.int32),
+    }
+
+    # 仅看可买机会：必须排除 601579(已封板) 和 000999(退潮破位)
+    res_buy = eng.build_today_actionable_opportunities(frame=frame, slot=0, only_buyable=True)
+    assert res_buy["clock"] == "10:15"
+    assert res_buy["counts"]["sealed"] == 1
+    assert res_buy["counts"]["buyable"] >= 3
+    tags_by_code = {r["code"]: r["action_tag"] for r in res_buy["rows"]}
+    assert "000999" not in tags_by_code
+    assert "601579" not in tags_by_code
+    assert tags_by_code["002281"] == "🔥黄金起爆"
+    assert tags_by_code["000721"] == "🎯承接低吸"
+    assert tags_by_code["300308"] == "⚡冲板窗口"
+    # 黄金起爆优先级最高，排在首位
+    assert res_buy["rows"][0]["code"] == "002281"
+
+    # 包含已封涨停，但可买股必须排在已封板之前
+    res_all = eng.build_today_actionable_opportunities(frame=frame, slot=0, only_buyable=False)
+    all_codes = [r["code"] for r in res_all["rows"]]
+    assert "601579" in all_codes and "000999" not in all_codes
+    assert all_codes[-1] == "601579"
+
+    # 无 frame 时退化基于内存 tide_stocks / ledger 工作
+    eng.tide_day = today
+    eng.tide_stocks = {
+        "002281": {"code": "002281", "name": "光迅科技", "rank": 1, "sector": "光通信", "follow_strength": 78.0, "tier": 1, "phase": 1, "price": 42.0, "pct": 5.2, "vwap_bias": 1.1, "ts": now},
+    }
+    res_mem = eng.build_today_actionable_opportunities(frame=None, day=today, only_buyable=True)
+    assert any(r["code"] == "002281" and r["buyable"] for r in res_mem["rows"])
+
+
+def test_qt_stock_catch_dialog_today_opportunity_mode_and_buyable_toggle(tmp_path, monkeypatch):
+    from ats.ui.market_tide_stock_catch import StockCatchDialog, StockCatchModel
+
+    _get_app()
+    assert len(StockCatchModel.HEADERS) == 19
+
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "qt_opp.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    eng.tide_day = today
+    eng.tide_stocks = {
+        "002281": {"code": "002281", "name": "光迅科技", "rank": 1, "sector": "光通信", "follow_strength": 78.0, "tier": 1, "phase": 1, "price": 42.0, "pct": 5.2, "vwap_bias": 1.1, "ts": now},
+        "601579": {"code": "601579", "name": "会稽山", "rank": 2, "sector": "酿酒", "follow_strength": 75.0, "tier": 4, "phase": 5, "price": 29.3, "pct": 10.0, "vwap_bias": 1.8, "ts": now},
+    }
+    ledger.upsert_observation(
+        code="601579", name="会稽山", day=today, ts=now,
+        price=29.3, day_pct=10.0, sector="酿酒", sector_follow_strength=75.0,
+        sources=["tide", "hot_pool"], gradient=4, gradient_label="G4 主升领涨", strong_keep=True,
+    )
+
+    monkeypatch.setattr(CatcherAlignmentEngine, "get_instance", classmethod(lambda cls: eng))
+    cfg = str(tmp_path / "opp_cfg.json")
+    dlg = StockCatchDialog(lambda _d, _t, _i: "承接确认", cfg, None)
+    try:
+        # 互斥切换：开启今日机会后，多日跟踪自动取消，且仅可买默认过滤封板股 601579
+        dlg.multiday_button.setChecked(True)
+        assert dlg.multiday_button.isChecked() is True
+        dlg.opportunity_button.setChecked(True)
+        assert dlg.opportunity_button.isChecked() is True
+        assert dlg.multiday_button.isChecked() is False
+        assert dlg.buyable_only_button.isChecked() is True
+        assert dlg.model.rowCount() == 1
+        assert dlg.model.data(dlg.model.index(0, 0)) == "002281"
+        assert "黄金起爆" in str(dlg.model.data(dlg.model.index(0, 11)))
+        assert "今日可操作机会" in dlg.status.text()
+
+        # 取消“仅可买”后展示包含已封涨停股 601579
+        dlg.buyable_only_button.setChecked(False)
+        assert dlg.model.rowCount() == 2
+        codes = [dlg.model.data(dlg.model.index(i, 0)) for i in range(dlg.model.rowCount())]
+        assert codes == ["002281", "601579"]
+
+        # 搜名称过滤
+        dlg.search.setText("会稽")
+        assert dlg.model.rowCount() == 1
+        assert dlg.model.data(dlg.model.index(0, 0)) == "601579"
+        dlg.search.setText("")
+
+        # 配置持久化恢复
+        dlg.save(visible=True)
+    finally:
+        dlg.close()
+
+    dlg2 = StockCatchDialog(lambda _d, _t, _i: "承接确认", cfg, None)
+    try:
+        assert dlg2.opportunity_button.isChecked() is True
+        assert dlg2.buyable_only_button.isChecked() is False
+        assert dlg2.multiday_button.isChecked() is False
+    finally:
+        dlg2.close()

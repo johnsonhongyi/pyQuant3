@@ -2737,6 +2737,360 @@ class CatcherAlignmentEngine:
         )
         return rows
 
+    def build_today_actionable_opportunities(
+        self,
+        *,
+        frame: Optional[Dict[str, Any]] = None,
+        slot: Optional[int] = None,
+        day: str = "",
+        only_buyable: bool = True,
+        only_strong: bool = False,
+        limit: int = 80,
+    ) -> Dict[str, Any]:
+        """构建当日实时可操作捕获机会视图（纯内存零IO，严格因果，仅供人工观察）。"""
+        now_ts = time.time()
+        has_frame = bool(frame and isinstance(frame, dict) and frame.get("codes"))
+        eff_slot = -1
+        if has_frame:
+            latest = int(frame.get("latest", -1))
+            if latest >= 0:
+                eff_slot = latest if slot is None else max(0, min(int(slot), latest))
+            else:
+                has_frame = False
+
+        if has_frame:
+            target_day = str(frame.get("day") or day or self.tide_day or today_str(now_ts))
+            mins_arr = frame.get("minutes")
+            if mins_arr is not None and 0 <= eff_slot < len(mins_arr):
+                m_val = int(mins_arr[eff_slot])
+                clock = f"{m_val // 60:02d}:{m_val % 60:02d}"
+            else:
+                clock = time.strftime("%H:%M", time.localtime(now_ts))
+        else:
+            target_day = str(day or self.tide_day or today_str(now_ts))
+            clock = time.strftime("%H:%M", time.localtime(now_ts))
+
+        with self._lock:
+            tide_snap = {k: dict(v) for k, v in self.tide_stocks.items()}
+            align_snap = {k: dict(v) for k, v in self._alignments.items()}
+            tide_sec_snap = {k: dict(v) for k, v in self.tide_sectors.items()}
+            hp_snap = {k: dict(v) for k, v in self.hot_pool_stocks.items()}
+            dg_snap = {k: dict(v) for k, v in self.dragon_stocks.items()}
+            ld_snap = {k: dict(v) for k, v in self.ladder_stocks.items()}
+            ledger_items = {
+                it.code: it for it in self.ledger.all_items()
+                if it.last_seen_date == target_day or it.first_catch_date == target_day
+            }
+
+        frame_idx_by_code: Dict[str, int] = {}
+        frame_top_ranks: Dict[str, int] = {}
+        frame_best_fs = None
+        frame_best_sec: List[str] = []
+        if has_frame:
+            f_codes = frame.get("codes") or ()
+            frame_idx_by_code = {_norm_code(c): i for i, c in enumerate(f_codes)}
+            try:
+                from ats.fusion.tide_discovery import stock_catch_rank_at_slot
+                top_ids = stock_catch_rank_at_slot(frame, eff_slot, limit=20)
+                for rk, idx_val in enumerate(top_ids, 1):
+                    i_v = int(idx_val)
+                    if 0 <= i_v < len(f_codes):
+                        frame_top_ranks[_norm_code(f_codes[i_v])] = rk
+            except Exception:
+                pass
+
+            # 向量化计算当前帧各板块强度，并仅针对候选股子集映射最强板块（压低耗时至 <5ms）
+            f_secs = frame.get("sectors") or ()
+            n_sec = len(f_secs)
+            n_stk = len(f_codes)
+            sec_score_m = frame.get("sector_score")
+            sec_tier_m = frame.get("sector_tier")
+            sec_peers_m = frame.get("sector_peers")
+            sec_follow_m = frame.get("sector_follow")
+            sec_vb_m = frame.get("vwap_bias")
+            if n_sec > 0 and n_stk > 0 and sec_score_m is not None:
+                sc_arr = np.asarray(sec_score_m[eff_slot], dtype=np.float32)
+                valid_sec = np.isfinite(sc_arr)
+                sc_safe = np.where(valid_sec, sc_arr, 0.0)
+                st_arr = np.asarray(sec_tier_m[eff_slot], dtype=np.int32) if sec_tier_m is not None else np.zeros(n_sec, dtype=np.int32)
+                sp_arr = np.asarray(sec_peers_m[eff_slot], dtype=np.float32) if sec_peers_m is not None else np.zeros(n_sec, dtype=np.float32)
+                svb_arr = np.asarray(sec_vb_m[eff_slot], dtype=np.float32) if sec_vb_m is not None else np.zeros(n_sec, dtype=np.float32)
+                svb_arr = np.where(np.isfinite(svb_arr), svb_arr, 0.0)
+                sf_arr = np.asarray(sec_follow_m[eff_slot], dtype=bool) if sec_follow_m is not None else np.zeros(n_sec, dtype=bool)
+                tier_lut = np.array([0.0, 10.0, 20.0, 15.0, -18.0, -35.0], dtype=np.float32)
+                t_idx = np.clip(st_arr, 0, 5)
+                tier_b = np.where((st_arr >= 0) & (st_arr <= 5), tier_lut[t_idx], 0.0)
+                peer_b = np.clip(sp_arr * 1.8, 0.0, 15.0)
+                vb_b = np.clip((svb_arr + 0.3) * 8.0, -10.0, 15.0)
+                follow_b = np.where(sf_arr, 5.0, 0.0)
+                sec_fs_arr = np.where(valid_sec, np.clip(sc_safe * 0.45 + tier_b + peer_b + vb_b + follow_b, 0.0, 100.0), 0.0).astype(np.float32)
+
+                best_fs_arr = np.full(n_stk, -1.0, dtype=np.float32)
+                best_sid_arr = np.full(n_stk, -1, dtype=np.int32)
+                stock_ids = frame.get("stock_ids")
+                sector_ids = frame.get("sector_ids")
+                if stock_ids is not None and sector_ids is not None and len(stock_ids):
+                    np.maximum.at(best_fs_arr, stock_ids, sec_fs_arr[sector_ids])
+                    matched = sec_fs_arr[sector_ids] == best_fs_arr[stock_ids]
+                    np.maximum.at(best_sid_arr, stock_ids[matched], sector_ids[matched])
+                frame_best_fs = best_fs_arr
+                frame_best_sid = best_sid_arr
+            else:
+                frame_best_sid = None
+        else:
+            frame_best_sid = None
+
+        cand_codes = set(ledger_items.keys()) | set(frame_top_ranks.keys())
+        if not has_frame or self.tide_day == target_day:
+            cand_codes |= set(tide_snap.keys())
+        if not has_frame:
+            for c_al, al in align_snap.items():
+                if not al.get("first_catch_date") or al.get("first_catch_date") == target_day or c_al in ledger_items:
+                    cand_codes.add(c_al)
+
+        prices_m = frame.get("prices") if has_frame else None
+        pct_m = frame.get("day_pct_stock") if has_frame else None
+        vb_m = frame.get("vwap_bias_stock") if has_frame else None
+        tier_m = frame.get("stock_tier") if has_frame else None
+        phase_m = frame.get("stock_phase") if has_frame else None
+        sup_m = frame.get("stock_support") if has_frame else None
+        mom_m = frame.get("strength") if has_frame else None
+        anom_m = frame.get("stock_anomaly") if has_frame else None
+        vr_m = frame.get("stock_vol_ratio") if has_frame else None
+        ol_m = frame.get("open_low_stock") if has_frame else None
+        first_m = frame.get("stock_first") if has_frame else None
+        f_names = (frame.get("names") or ()) if has_frame else ()
+
+        raw_rows: List[Dict[str, Any]] = []
+        for code in cand_codes:
+            it = ledger_items.get(code)
+            al = align_snap.get(code)
+            ts_info = tide_snap.get(code) if (not has_frame or self.tide_day == target_day) else None
+            idx = frame_idx_by_code.get(code) if has_frame else None
+
+            if idx is not None and prices_m is not None:
+                px = _finite(prices_m[eff_slot, idx], 0.0)
+                dp = _finite(pct_m[eff_slot, idx], 0.0) if pct_m is not None else 0.0
+                vb = _finite(vb_m[eff_slot, idx], 0.0) if vb_m is not None else 0.0
+                tier = int(tier_m[eff_slot, idx]) if tier_m is not None else 0
+                phase = int(phase_m[eff_slot, idx]) if phase_m is not None else 0
+                support_px = _finite(sup_m[eff_slot, idx], 0.0) if sup_m is not None else 0.0
+                mom_5m = _finite(mom_m[eff_slot, idx], 0.0) if mom_m is not None else 0.0
+                anomaly = _finite(anom_m[eff_slot, idx], 0.0) if anom_m is not None else 0.0
+                vol_ratio = _finite(vr_m[eff_slot, idx], 0.0) if vr_m is not None else 0.0
+                open_low = bool(int(ol_m[eff_slot, idx]) & 1) if ol_m is not None else False
+                f_slot = int(first_m[eff_slot, idx]) if first_m is not None else -1
+                if 0 <= f_slot <= eff_slot and frame.get("minutes") is not None:
+                    fm = int(frame["minutes"][f_slot])
+                    catch_time = f"{fm // 60:02d}:{fm % 60:02d}"
+                else:
+                    catch_time = clock
+                raw_nm = str(f_names[idx]) if idx < len(f_names) else code
+            else:
+                px = _finite((ts_info or {}).get("price") or (al or {}).get("last_seen_price") or (it.last_seen_price if it else 0.0), 0.0)
+                dp = _finite((ts_info or {}).get("pct") or (al or {}).get("last_seen_pct") or (it.last_seen_pct if it else 0.0), 0.0)
+                vb = _finite((ts_info or {}).get("vwap_bias"), 0.0)
+                tier = int((ts_info or {}).get("tier") or 0)
+                phase = int((ts_info or {}).get("phase") or 0)
+                support_px = 0.0
+                mom_5m = 0.0
+                anomaly = 0.0
+                vol_ratio = 0.0
+                hp_e = hp_snap.get(code)
+                open_low = bool(hp_e and hp_e.get("open_low"))
+                q_ts = _finite((ts_info or {}).get("ts") or (it.last_seen_ts if it else 0.0), 0.0)
+                catch_time = time.strftime("%H:%M", time.localtime(q_ts)) if q_ts > 0 else clock
+                raw_nm = (it.name if it else "") or (al.get("name") if al else "") or ((ts_info or {}).get("name") or code)
+
+            if px <= 0:
+                continue
+
+            ebb_lvl = int(getattr(it, "ebb_level", 0) or (al or {}).get("ebb_level") or 0)
+            broken = (phase == 4) or (tier == 5)
+            if broken or ebb_lvl >= 1:
+                continue
+
+            f_sec_val = ""
+            if idx is not None and frame_best_sid is not None and idx < len(frame_best_sid):
+                b_sid = int(frame_best_sid[idx])
+                if 0 <= b_sid < len(f_secs):
+                    f_sec_val = str(f_secs[b_sid])
+            sec = (
+                f_sec_val
+                or (ts_info or {}).get("sector")
+                or (it.current_sector if it else "")
+                or (al or {}).get("sector")
+                or ""
+            )
+            fs = 0.0
+            if idx is not None and frame_best_fs is not None and idx < len(frame_best_fs) and frame_best_fs[idx] >= 0:
+                fs = float(frame_best_fs[idx])
+            elif sec and sec in tide_sec_snap:
+                fs = _finite(tide_sec_snap[sec].get("follow_strength"), 0.0)
+            if fs <= 0.0:
+                fs = _finite((ts_info or {}).get("follow_strength") or (al or {}).get("sector_follow_strength") or (it.sector_follow_strength if it else 0.0), 0.0)
+
+            tide_rk = int(frame_top_ranks.get(code) or (ts_info or {}).get("rank") or (al or {}).get("tide_rank") or 0)
+            if it is not None:
+                grad = int(it.gradient)
+                grad_label = str(it.gradient_label)
+                strong_keep = bool(it.strong_keep)
+                res_cnt = int(it.resonance_count)
+                res_badge = str(it.resonance_badge)
+                days_tracked = int(it.days_tracked)
+                strong_days = int(it.strong_days)
+                cum_ret = float(it.cum_return_pct)
+                mfe_pct = float(it.mfe_pct)
+                dd_pct = float(it.drawdown_from_peak_pct)
+                profit_state = str(it.profit_state)
+            elif al is not None:
+                grad = int(al.get("gradient", 1))
+                grad_label = str(al.get("gradient_label") or GRADIENT_LABELS.get(grad, ""))
+                strong_keep = bool(al.get("strong_keep"))
+                res_cnt = int(al.get("resonance_count", 1))
+                res_badge = str(al.get("resonance_badge") or "潮汐")
+                days_tracked = int(al.get("days_tracked", 1))
+                strong_days = int(al.get("strong_days", 0))
+                cum_ret = float(al.get("cum_return_pct", 0.0))
+                mfe_pct = float(al.get("mfe_pct", 0.0))
+                dd_pct = float(al.get("drawdown_from_peak_pct", 0.0))
+                profit_state = str(al.get("profit_state") or "➖盈亏平衡")
+            else:
+                srcs = ["tide"]
+                if code in hp_snap and hp_snap[code].get("seat") in ("CORE_LEADER", "TREND_WATCH", "BOTTOM_WATCH"):
+                    srcs.append("hot_pool")
+                if code in dg_snap:
+                    srcs.append("dragon")
+                if code in ld_snap:
+                    srcs.append("ladder")
+                res_cnt, res_badge = format_resonance_badge(srcs)
+                grad, grad_label, strong_keep, _ = classify_signal_gradient(
+                    code=code,
+                    sector_follow_strength=fs,
+                    resonance_count=res_cnt,
+                    day_pct=dp,
+                    vwap_bias=vb,
+                    stock_tier=tier,
+                    open_low=open_low,
+                    dragon_hit=(code in dg_snap),
+                    ladder_hit=(code in ld_snap),
+                    ladder_boards=int(ld_snap[code].get("boards", 0)) if code in ld_snap else 0,
+                )
+                days_tracked, strong_days = 1, (1 if strong_keep else 0)
+                cum_ret, mfe_pct, dd_pct = 0.0, 0.0, 0.0
+                profit_state = "➖盈亏平衡"
+
+            if grad <= 0:
+                continue
+
+            limit_pct = 29.5 if code.startswith(("920", "8", "4")) else (19.7 if code.startswith(("300", "301", "688", "689")) else 9.7)
+            headroom = max(0.0, round(limit_pct - dp, 2))
+            is_sealed = headroom < 0.2
+
+            action_tag = ""
+            action_priority = 99
+            buyable = False
+            action_hint = ""
+            action_reason = ""
+            if is_sealed:
+                if grad >= 2 or res_cnt >= 2:
+                    action_tag = "🔒已封涨停"
+                    action_priority = 5
+                    buyable = False
+                    action_hint = "已封板·盯回封/次日"
+                    action_reason = f"涨停封板·{grad_label}·{res_badge}"
+            elif (tier == 2 and dp <= 4.5 and vb >= -0.25 and fs >= 52.0) or (
+                days_tracked >= 2 and strong_keep and -0.5 <= dp <= 4.5 and vb >= -0.30 and fs >= 52.0
+            ):
+                action_tag = "🎯承接低吸"
+                action_priority = 2
+                buyable = True
+                action_hint = f"回踩均线承接·守{support_px:.2f}" if support_px > 0 else "回踩均线承接"
+                action_reason = f"{'多日留强回踩' if days_tracked >= 2 else 'T2承接'}·距均{vb:+.1f}%·板块{fs:.0f}"
+            elif headroom >= 1.2 and dp >= 2.0 and vb >= 0.0 and fs >= 60.0 and (tier in (1, 3) or open_low or res_cnt >= 2):
+                action_tag = "🔥黄金起爆"
+                action_priority = 1
+                buyable = True
+                action_hint = f"起爆可关注·距板+{headroom:.1f}%"
+                action_reason = f"主线强({fs:.0f})·距均{vb:+.1f}%·空间+{headroom:.1f}%"
+            elif 0.2 <= headroom < 1.2 and vb >= 0.0 and (fs >= 52.0 or res_cnt >= 2):
+                action_tag = "⚡冲板窗口"
+                action_priority = 3
+                buyable = True
+                action_hint = f"临近涨停·余+{headroom:.1f}%"
+                action_reason = f"冲击涨停最后{headroom:.1f}%·板块{fs:.0f}"
+            elif dp >= 0.3 and vb >= -0.5 and (grad >= 2 or (0 < tide_rk <= 10) or res_cnt >= 2):
+                action_tag = "👀分歧博弈"
+                action_priority = 4
+                buyable = True
+                action_hint = f"分歧转强待确认·均{vb:+.1f}%"
+                action_reason = f"Top{tide_rk or '—'}·{grad_label}·板块{fs:.0f}"
+
+            if not action_tag:
+                continue
+            if only_strong and not (strong_keep and grad >= 2):
+                continue
+
+            raw_rows.append({
+                "code": code,
+                "name": _resolve_stock_name(code, raw_nm),
+                "catch_time": catch_time,
+                "price": round(px, 2),
+                "day_pct": round(dp, 2),
+                "vwap_bias": round(vb, 2),
+                "headroom_pct": headroom,
+                "support_price": round(support_px, 2),
+                "momentum_5m": round(mom_5m, 2),
+                "anomaly": round(anomaly, 0),
+                "vol_ratio": round(vol_ratio, 2),
+                "action_tag": action_tag,
+                "action_priority": action_priority,
+                "buyable": buyable,
+                "action_hint": action_hint,
+                "action_reason": action_reason,
+                "gradient": grad,
+                "gradient_label": grad_label,
+                "strong_keep": strong_keep,
+                "sector": sec,
+                "sector_follow_strength": round(fs, 1),
+                "resonance_count": res_cnt,
+                "resonance_badge": res_badge,
+                "days_tracked": days_tracked,
+                "strong_days": strong_days,
+                "cum_return_pct": round(cum_ret, 2),
+                "mfe_pct": round(mfe_pct, 2),
+                "drawdown_from_peak_pct": round(dd_pct, 2),
+                "profit_state": profit_state,
+            })
+
+        counts = {
+            "buyable": sum(1 for r in raw_rows if r["buyable"]),
+            "sealed": sum(1 for r in raw_rows if not r["buyable"]),
+            "ignite": sum(1 for r in raw_rows if r["action_tag"] == "🔥黄金起爆"),
+            "dip": sum(1 for r in raw_rows if r["action_tag"] == "🎯承接低吸"),
+            "pre_board": sum(1 for r in raw_rows if r["action_tag"] == "⚡冲板窗口"),
+            "game": sum(1 for r in raw_rows if r["action_tag"] == "👀分歧博弈"),
+            "total": len(raw_rows),
+        }
+        rows = [r for r in raw_rows if (not only_buyable or r["buyable"])]
+        rows.sort(
+            key=lambda r: (
+                bool(r["buyable"]),
+                -int(r["action_priority"]),
+                int(r["gradient"]),
+                int(r["resonance_count"]),
+                float(r["sector_follow_strength"]),
+                -abs(float(r["vwap_bias"]) - 1.2),
+            ),
+            reverse=True,
+        )
+        return {
+            "day": target_day,
+            "clock": clock,
+            "counts": counts,
+            "rows": rows[: max(1, int(limit))],
+        }
+
     def get_stats(self, day: str = "") -> Dict[str, Any]:
         with self._lock:
             return self.ledger.compute_stats(day)

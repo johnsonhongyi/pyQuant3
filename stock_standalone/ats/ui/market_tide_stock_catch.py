@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 from PyQt6.QtCore import QAbstractTableModel, QByteArray, QModelIndex, QObject, QPoint, QRect, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication
-from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QTableView, QVBoxLayout
+from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy, QTableView, QVBoxLayout
 
 from ats.fusion.market_tide import minute_label
 from ats.fusion.tide_discovery import TIDE_CONFIRMED_LABEL, stock_catch_timeline, tide_voice_played_at
@@ -53,6 +53,7 @@ class StockCatchModel(QAbstractTableModel):
         self.favorites = set()
         self.global_favorites = set()
         self.multiday_rows: Optional[List[dict]] = None
+        self.opportunity_rows: Optional[List[dict]] = None
         self._align_cache: Dict[str, dict] = {}
 
     def set_frame(self, frame, slot, ids, first, entered, *, align_cache: Optional[Dict[str, dict]] = None):
@@ -60,12 +61,21 @@ class StockCatchModel(QAbstractTableModel):
         self.data_frame, self.slot, self.ids = frame, slot, ids
         self.first, self.entered = first, entered
         self.multiday_rows = None
+        self.opportunity_rows = None
         self._align_cache = dict(align_cache or {})
         self.endResetModel()
 
     def set_multiday_rows(self, rows: List[dict]):
         self.beginResetModel()
         self.multiday_rows = list(rows or ())
+        self.opportunity_rows = None
+        self.ids = np.empty(0, dtype=int)
+        self.endResetModel()
+
+    def set_opportunity_rows(self, rows: List[dict]):
+        self.beginResetModel()
+        self.opportunity_rows = list(rows or ())
+        self.multiday_rows = None
         self.ids = np.empty(0, dtype=int)
         self.endResetModel()
 
@@ -88,6 +98,8 @@ class StockCatchModel(QAbstractTableModel):
     def rowCount(self, parent=QModelIndex()):
         if parent.isValid():
             return 0
+        if self.opportunity_rows is not None:
+            return len(self.opportunity_rows)
         if self.multiday_rows is not None:
             return len(self.multiday_rows)
         return len(self.ids)
@@ -179,12 +191,109 @@ class StockCatchModel(QAbstractTableModel):
             return str(r.get('profit_state') or '—')
         return '—'
 
+    def _opportunity_data(self, row_idx: int, col: int, role: int):
+        r = self.opportunity_rows[row_idx]
+        code = str(r.get('code') or '').zfill(6)
+        tag = str(r.get('action_tag') or '')
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if col == 6:
+                return _pct_fg_color(float(r.get('day_pct', 0.0)))
+            if col == 11:
+                if '黄金起爆' in tag:
+                    return QColor('#f59e0b')
+                if '承接低吸' in tag:
+                    return QColor('#22c55e')
+                if '冲板窗口' in tag:
+                    return QColor('#ff5c5c')
+                if '分歧博弈' in tag:
+                    return QColor('#38bdf8')
+                return QColor('#94a3b8')
+            if col == 12:
+                return _gradient_fg_color(int(r.get('gradient', 1)))
+            if col == 16:
+                return _pct_fg_color(float(r.get('cum_return_pct', 0.0)))
+            if col == 18:
+                if bool(r.get('buyable')):
+                    return QColor('#fbbf24') if '起爆' in tag or '冲板' in tag else QColor('#4ade80')
+                return QColor('#94a3b8')
+            return None
+        if role == Qt.ItemDataRole.ToolTipRole:
+            sup = float(r.get('support_price', 0.0))
+            sup_txt = f" | 参考守位:{sup:.2f}" if sup > 0 else ""
+            hr = float(r.get('headroom_pct', 0.0))
+            hr_txt = '已封涨停' if not bool(r.get('buyable')) else f"距板空间:+{hr:.2f}%"
+            return (
+                f"{code} {r.get('name', code)} | {tag} ({r.get('action_hint', '')})\n"
+                f"现价:{float(r.get('price', 0)):.2f} ({float(r.get('day_pct', 0)):+.2f}%) | 距均线:{float(r.get('vwap_bias', 0)):+.2f}% | {hr_txt}{sup_txt}\n"
+                f"触发依据:{r.get('action_reason', '—')}\n"
+                f"板块:{r.get('sector', '—')} (跟随强度 {float(r.get('sector_follow_strength', 0)):.0f})\n"
+                f"梯度:{r.get('gradient_label', '—')} | 多维:{r.get('resonance_badge', '—')} | 跟踪:{int(r.get('days_tracked', 1))}日 | 累计:{float(r.get('cum_return_pct', 0)):+.2f}%\n"
+                f"说明: 仅供人工观察决策，不触发自动下单"
+            )
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        if col == 0:
+            return code
+        if col == 1:
+            g_mark = '⭐ ' if code in self.global_favorites else ''
+            t_mark = '★ ' if code in self.favorites else ''
+            return g_mark + t_mark + str(r.get('name') or code)
+        if col == 2:
+            return str(r.get('catch_time') or '—')
+        if col == 3:
+            return f"{float(r.get('price', 0.0)):.2f}"
+        if col == 4:
+            if not bool(r.get('buyable')):
+                return '已封板'
+            return f"距板+{float(r.get('headroom_pct', 0.0)):.1f}%"
+        if col == 5:
+            return f"均{float(r.get('vwap_bias', 0.0)):+.1f}%"
+        if col == 6:
+            return f"{float(r.get('day_pct', 0.0)):+.2f}"
+        if col == 7:
+            sup = float(r.get('support_price', 0.0))
+            return f"守{sup:.2f}" if sup > 0 else '—'
+        if col == 8:
+            m5 = float(r.get('momentum_5m', 0.0))
+            return f"{m5:+.2f}" if m5 != 0 else '—'
+        if col == 9:
+            anom = float(r.get('anomaly', 0.0))
+            return f"{anom:.0f}" if anom > 0 else '—'
+        if col == 10:
+            vr = float(r.get('vol_ratio', 0.0))
+            if vr <= 0:
+                return '—'
+            return f"缩量 {vr:.2f}×" if vr < 0.8 else f"{vr:.2f}×"
+        if col == 11:
+            return tag or '—'
+        if col == 12:
+            return str(r.get('gradient_label') or '—')
+        if col == 13:
+            sec = str(r.get('sector') or '')
+            fs = float(r.get('sector_follow_strength', 0.0))
+            return f"{sec[:6]}({fs:.0f})" if sec else f"{fs:.0f}"
+        if col == 14:
+            return str(r.get('resonance_badge') or '—')
+        if col == 15:
+            return f"{int(r.get('days_tracked', 1))}日(强{int(r.get('strong_days', 0))})"
+        if col == 16:
+            return f"{float(r.get('cum_return_pct', 0.0)):+.2f}%"
+        if col == 17:
+            return f"+{float(r.get('mfe_pct', 0.0)):.1f}/-{float(r.get('drawdown_from_peak_pct', 0.0)):.1f}%"
+        if col == 18:
+            return str(r.get('action_hint') or '—')
+        return '—'
+
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
         col = index.column()
         if role == Qt.ItemDataRole.TextAlignmentRole:
             return int(Qt.AlignmentFlag.AlignVCenter | (Qt.AlignmentFlag.AlignLeft if col <= 1 else Qt.AlignmentFlag.AlignCenter))
+        if self.opportunity_rows is not None:
+            if not (0 <= index.row() < len(self.opportunity_rows)):
+                return None
+            return self._opportunity_data(index.row(), col, role)
         if self.multiday_rows is not None:
             if not (0 <= index.row() < len(self.multiday_rows)):
                 return None
@@ -381,15 +490,27 @@ class StockCatchDialog(QDialog):
         self._fit_timer.setSingleShot(True)
         self._fit_timer.setInterval(60)
         self._fit_timer.timeout.connect(self._auto_fit_columns)
+        self._opp_live_timer = QTimer(self)
+        self._opp_live_timer.setInterval(3000)
+        self._opp_live_timer.timeout.connect(self._on_opp_timer_tick)
         self._last_valid_rect = None
         self.pool_button = QPushButton('信号池')
         self.pool_button.setCheckable(True)
         self.pool_button.setToolTip('查看截至游标的全部独立个股捕获记录；关闭后显示当前 Top 10。')
         self.pool_button.toggled.connect(self._refresh_mode)
+        self.opportunity_button = QPushButton('🎯 今日机会')
+        self.opportunity_button.setCheckable(True)
+        self.opportunity_button.setToolTip('实时筛选当日可操作的捕获机会（黄金起爆/承接低吸/冲板窗口/分歧博弈，自动过滤已退潮破位）。')
+        self.opportunity_button.toggled.connect(self._on_opportunity_toggled)
+        self.buyable_only_button = QPushButton('仅可买')
+        self.buyable_only_button.setCheckable(True)
+        self.buyable_only_button.setChecked(True)
+        self.buyable_only_button.setToolTip('仅显示当前仍有涨停/买点空间的未封板机会；取消勾选可同时查看已封涨停观察股。')
+        self.buyable_only_button.toggled.connect(self._refresh_mode)
         self.multiday_button = QPushButton('📅 多日跟踪')
         self.multiday_button.setCheckable(True)
         self.multiday_button.setToolTip('查看跨日持续跟踪账本（包含主升浪累计浮盈、跟踪天数与盈利状态）。')
-        self.multiday_button.toggled.connect(self._refresh_mode)
+        self.multiday_button.toggled.connect(self._on_multiday_toggled)
         self.strong_only_button = QPushButton('去弱留强 G2+')
         self.strong_only_button.setCheckable(True)
         self.strong_only_button.setToolTip('仅保留板块跟随强劲且处于 G2/G3/G4 留强梯队的标的。')
@@ -432,11 +553,13 @@ class StockCatchDialog(QDialog):
         self.search.setPlaceholderText('搜代码 / 名称')
         self.search.textChanged.connect(self._render)
         self.stats_bar = QLabel('📊 跟踪 0 只 | 等待信号对齐统计')
+        self.stats_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.stats_bar.setStyleSheet(
             'QLabel { background: #161b22; color: #cbd5e1; border: 1px solid #30363d; '
             'border-radius: 4px; padding: 3px 8px; font-size: 11px; }'
         )
         self.status = QLabel()
+        self.status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.view = QTableView()
         self.model = StockCatchModel(state_label, self)
         self.view.setModel(self.model)
@@ -461,21 +584,45 @@ class StockCatchDialog(QDialog):
         )
         header.sectionResized.connect(self._on_header_section_resized)
         self.view.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
+        self.search.setMinimumWidth(48)
+        for _btn in (
+            self.pool_button,
+            self.opportunity_button,
+            self.buyable_only_button,
+            self.multiday_button,
+            self.strong_only_button,
+            self.ebb_only_button,
+            self.voice_button,
+            self.favorite_button,
+            self.detail_button,
+            self.backfill_button,
+            self.sync_fav_button,
+            self.export_review_button,
+            self.auto_col_button,
+        ):
+            _btn.setStyleSheet('QPushButton { padding: 2px 5px; }')
         controls = QHBoxLayout()
+        controls.setSpacing(3)
         controls.addWidget(self.pool_button)
+        controls.addWidget(self.opportunity_button)
+        controls.addWidget(self.buyable_only_button)
         controls.addWidget(self.multiday_button)
         controls.addWidget(self.strong_only_button)
-        controls.addWidget(self.ebb_only_button)
-        controls.addWidget(self.voice_button)
-        controls.addWidget(self.favorite_button)
-        controls.addWidget(self.detail_button)
-        controls.addWidget(self.backfill_button)
-        controls.addWidget(self.sync_fav_button)
-        controls.addWidget(self.export_review_button)
         controls.addWidget(self.search, 1)
-        controls.addWidget(self.auto_col_button)
+        actions = QHBoxLayout()
+        actions.setSpacing(3)
+        actions.addWidget(self.ebb_only_button)
+        actions.addWidget(self.voice_button)
+        actions.addWidget(self.favorite_button)
+        actions.addWidget(self.detail_button)
+        actions.addWidget(self.backfill_button)
+        actions.addWidget(self.sync_fav_button)
+        actions.addWidget(self.export_review_button)
+        actions.addStretch(1)
+        actions.addWidget(self.auto_col_button)
         layout = QVBoxLayout(self)
         layout.addLayout(controls)
+        layout.addLayout(actions)
         layout.addWidget(self.stats_bar)
         layout.addWidget(self.status)
         layout.addWidget(self.view)
@@ -486,6 +633,7 @@ class StockCatchDialog(QDialog):
                 self._auto_fit_enabled = bool(config.get('auto_fit'))
             for btn, key in (
                 (self.pool_button, 'pool'),
+                (self.opportunity_button, 'opportunity_only'),
                 (self.multiday_button, 'multiday'),
                 (self.strong_only_button, 'strong_only'),
                 (self.ebb_only_button, 'ebb_only'),
@@ -493,6 +641,15 @@ class StockCatchDialog(QDialog):
                 btn.blockSignals(True)
                 btn.setChecked(bool(config.get(key)))
                 btn.blockSignals(False)
+            if 'buyable_only' in config:
+                self.buyable_only_button.blockSignals(True)
+                self.buyable_only_button.setChecked(bool(config.get('buyable_only')))
+                self.buyable_only_button.blockSignals(False)
+            if self.opportunity_button.isChecked() and self.multiday_button.isChecked():
+                self.multiday_button.blockSignals(True)
+                self.multiday_button.setChecked(False)
+                self.multiday_button.blockSignals(False)
+        self._sync_opportunity_controls()
 
     def _on_header_section_resized(self, *_args):
         if self._fitting_columns or getattr(self.view, '_is_restoring_header', False):
@@ -524,8 +681,17 @@ class StockCatchDialog(QDialog):
             else:
                 # 极窄窗口下按最小宽度等比压缩，确保全部列在视口内可见
                 scale = vw / max(1, min_sum)
-                for col in cols:
-                    self.view.setColumnWidth(col, max(32, int(self._COL_MIN_WIDTHS[col] * scale)))
+                widths = [max(20, int(self._COL_MIN_WIDTHS[col] * scale)) for col in cols]
+                excess = sum(widths) - vw
+                if excess > 0:
+                    for idx_o in sorted(range(len(cols)), key=lambda i: widths[i], reverse=True):
+                        if excess <= 0:
+                            break
+                        take = min(excess, max(0, widths[idx_o] - 20))
+                        widths[idx_o] -= take
+                        excess -= take
+                for col, w_px in zip(cols, widths):
+                    self.view.setColumnWidth(col, w_px)
         finally:
             self._fitting_columns = False
         if save:
@@ -616,6 +782,8 @@ class StockCatchDialog(QDialog):
             geometry=self.saveGeometry().toHex().data().decode('ascii'),
             window_rect=[int(rect.x()), int(rect.y()), int(rect.width()), int(rect.height())],
             pool=self.pool_button.isChecked(),
+            opportunity_only=self.opportunity_button.isChecked(),
+            buyable_only=self.buyable_only_button.isChecked(),
             multiday=self.multiday_button.isChecked(),
             strong_only=self.strong_only_button.isChecked(),
             ebb_only=self.ebb_only_button.isChecked(),
@@ -637,6 +805,13 @@ class StockCatchDialog(QDialog):
                 self.move(self._last_valid_rect.topLeft())
         if self._auto_fit_enabled:
             self._fit_timer.start()
+        if self.opportunity_button.isChecked():
+            self._opp_live_timer.start()
+            self._render()
+
+    def hideEvent(self, event):
+        self._opp_live_timer.stop()
+        super().hideEvent(event)
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -653,13 +828,45 @@ class StockCatchDialog(QDialog):
             self._save_timer.start()
 
     def closeEvent(self, event):
+        self._opp_live_timer.stop()
         self._fit_timer.stop()
         self._capture_valid_rect()
         self.save(visible=False)
         self.update_frame(None, 0, '')
         super().closeEvent(event)
 
+    def _sync_opportunity_controls(self):
+        is_opp = self.opportunity_button.isChecked()
+        self.buyable_only_button.setVisible(is_opp)
+        self.buyable_only_button.setEnabled(is_opp)
+        if self.isVisible() and is_opp:
+            if not self._opp_live_timer.isActive():
+                self._opp_live_timer.start()
+        else:
+            self._opp_live_timer.stop()
+
+    def _on_opportunity_toggled(self, checked: bool):
+        if checked and self.multiday_button.isChecked():
+            self.multiday_button.blockSignals(True)
+            self.multiday_button.setChecked(False)
+            self.multiday_button.blockSignals(False)
+        self._sync_opportunity_controls()
+        self._refresh_mode()
+
+    def _on_multiday_toggled(self, checked: bool):
+        if checked and self.opportunity_button.isChecked():
+            self.opportunity_button.blockSignals(True)
+            self.opportunity_button.setChecked(False)
+            self.opportunity_button.blockSignals(False)
+        self._sync_opportunity_controls()
+        self._refresh_mode()
+
+    def _on_opp_timer_tick(self):
+        if self.isVisible() and self.opportunity_button.isChecked():
+            self._render()
+
     def _refresh_mode(self):
+        self._sync_opportunity_controls()
         self._save_timer.start()
         self._render()
 
@@ -876,6 +1083,49 @@ class StockCatchDialog(QDialog):
     def _render(self):
         self._refresh_stats_bar()
         query = self.search.text().strip().casefold()
+        if self.opportunity_button.isChecked():
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            eng = CatcherAlignmentEngine.get_instance()
+            req_frame, req_slot, _req_mode = self._requested
+            only_buy = self.buyable_only_button.isChecked()
+            res = eng.build_today_actionable_opportunities(
+                frame=req_frame,
+                slot=req_slot if req_frame is not None else None,
+                only_buyable=only_buy,
+                only_strong=self.strong_only_button.isChecked(),
+            )
+            rows = list(res.get('rows') or ())
+            if query:
+                rows = [
+                    r for r in rows
+                    if query in str(r.get('code', '')).casefold()
+                    or query in str(r.get('name', '')).casefold()
+                    or query in str(r.get('sector', '')).casefold()
+                    or query in str(r.get('action_tag', '')).casefold()
+                ]
+            current = self.view.currentIndex()
+            selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
+            self._updating_model = True
+            try:
+                self.model.set_opportunity_rows(rows)
+                self.view.setEnabled(True)
+                if selected:
+                    match = next((i for i, r in enumerate(rows) if str(r.get('code', '')).zfill(6) == selected), None)
+                    if match is not None:
+                        self.view.setCurrentIndex(self.model.index(match, 0))
+            finally:
+                self._updating_model = False
+            self.update_favorite_button()
+            cnts = res.get('counts') or {}
+            sealed_n = int(cnts.get('sealed', 0))
+            sealed_tip = f' · 已封板 {sealed_n} 只(已隐藏)' if (only_buy and sealed_n > 0) else (f' · 含封板 {sealed_n} 只' if sealed_n > 0 else '')
+            self.status.setText(
+                f"🎯 今日可操作机会 · {res.get('day', '')} {res.get('clock', '')} · "
+                f"展示 {len(rows)} 只 (可买 {int(cnts.get('buyable', 0))}: "
+                f"起爆{int(cnts.get('ignite', 0))}/低吸{int(cnts.get('dip', 0))}/"
+                f"冲板{int(cnts.get('pre_board', 0))}/分歧{int(cnts.get('game', 0))}{sealed_tip})"
+            )
+            return
         if self.multiday_button.isChecked():
             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
             eng = CatcherAlignmentEngine.get_instance()
