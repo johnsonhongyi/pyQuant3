@@ -1,0 +1,106 @@
+# -*- coding: utf-8 -*-
+import datetime
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from webTools.window_manager import power_plan_manager as ppm
+
+
+def dt(y, mo, d, h, mi):
+    return datetime.datetime(y, mo, d, h, mi)
+
+
+# 2026-12-11 是周五，2026-12-12 是周六
+CFG = dict(ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG)
+
+
+class TestSchedule(unittest.TestCase):
+    def test_window(self):
+        self.assertTrue(ppm.in_high_perf_window(dt(2026, 12, 11, 10, 0), CFG))
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 11, 15, 30), CFG))
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 11, 8, 59), CFG))
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 12, 10, 0), CFG))  # 周六
+
+    def test_cross_midnight(self):
+        c = dict(CFG, high_perf_start="22:00", high_perf_end="02:00", high_perf_days=[0, 1, 2, 3, 4, 5, 6])
+        self.assertTrue(ppm.in_high_perf_window(dt(2026, 12, 11, 23, 0), c))
+        self.assertTrue(ppm.in_high_perf_window(dt(2026, 12, 11, 1, 0), c))
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 11, 12, 0), c))
+
+    def test_decide(self):
+        night = dt(2026, 12, 11, 20, 0)
+        self.assertEqual(ppm.decide_target(night, CFG, 700), "low")
+        self.assertEqual(ppm.decide_target(night, CFG, 5), "normal")      # 有输入立即回常规
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 11, 10, 0), CFG, 9999), "normal")
+        self.assertEqual(ppm.decide_target(night, dict(CFG, idle_minutes=0), 0), "low")
+
+
+class TestWorker(unittest.TestCase):
+    def make(self, active, idle, **over):
+        state = {"active": active}
+        w = ppm.PowerPlanWorker(None, get_idle=lambda: idle,
+                                get_active=lambda: state["active"],
+                                set_active=lambda g: state.__setitem__("active", g) or True)
+        w.cfg = dict(CFG, enabled=True, normal_guid="n", low_guid="l", **over)
+        return w, state
+
+    def test_switch_low_and_back(self):
+        w, st = self.make("n", 700)
+        self.assertEqual(w.tick(dt(2026, 12, 11, 20, 0)), "low")
+        self.assertEqual(st["active"], "l")
+        w._get_idle = lambda: 1
+        self.assertEqual(w.tick(dt(2026, 12, 11, 20, 0)), "normal")
+        self.assertEqual(st["active"], "n")
+
+    def test_manual_plan_untouched(self):
+        w, st = self.make("other", 700)
+        self.assertIsNone(w.tick(dt(2026, 12, 11, 20, 0)))
+        self.assertEqual(st["active"], "other")
+
+    def test_disabled(self):
+        w, st = self.make("n", 700)
+        w.cfg["enabled"] = False
+        self.assertIsNone(w.tick(dt(2026, 12, 11, 20, 0)))
+
+    def test_no_change_when_already_target(self):
+        w, st = self.make("l", 700)
+        self.assertIsNone(w.tick(dt(2026, 12, 11, 20, 0)))
+
+
+class TestStoreAndParse(unittest.TestCase):
+    def test_per_host_persistence(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            ppm.PowerPlanStore.save(dict(CFG, idle_minutes=7), p, "PC-A")
+            ppm.PowerPlanStore.save(dict(CFG, idle_minutes=20), p, "PC-B")
+            self.assertEqual(ppm.PowerPlanStore.load(p, "PC-A")["idle_minutes"], 7)
+            self.assertEqual(ppm.PowerPlanStore.load(p, "PC-B")["idle_minutes"], 20)
+            self.assertEqual(ppm.PowerPlanStore.load(p, "PC-C")["idle_minutes"], 10)  # 默认
+
+    def test_plan_line_parse(self):
+        m = ppm.PLAN_LINE_RE.search("电源方案 GUID: 40fa87db-f68a-4bb7-ac85-3791834820a3  (待机模式) *")
+        self.assertEqual(m.group(1), "40fa87db-f68a-4bb7-ac85-3791834820a3")
+        self.assertEqual(m.group(2), "待机模式")
+        self.assertTrue(m.group(3))
+
+    def test_vendor_settings(self):
+        amd = {s[1] for s in ppm.build_lowpower_settings("amd")}
+        intel = {s[1] for s in ppm.build_lowpower_settings("intel")}
+        self.assertIn("PERFBOOSTMODE", amd)
+        self.assertIn("PERFEPP1", intel)
+        self.assertNotIn("PERFEPP1", amd)
+
+    def test_active_guid_real(self):
+        g = ppm.get_active_scheme_guid()
+        self.assertIsNotNone(g)
+        self.assertIn(g, [p["guid"] for p in ppm.list_plans()])
+
+
+if __name__ == "__main__":
+    unittest.main()

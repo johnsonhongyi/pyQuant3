@@ -4477,6 +4477,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         clash_traffic_action.triggered.connect(self.open_clash_traffic_analyzer)
         router_monitor_action = self.tray_menu.addAction("🌡 路由器监控...")
         router_monitor_action.triggered.connect(self.open_router_monitor)
+        power_plan_action = self.tray_menu.addAction("⚡ 电源计划备份与自动切换...")
+        power_plan_action.triggered.connect(self.open_power_plan_manager)
 
         self.tray_menu.addSeparator()
         self.tray_quit_action = self.tray_menu.addAction("❌ 完全退出")
@@ -4640,7 +4642,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
 
     def _close_managed_dialogs(self):
         """统一关闭并释放管理器打开的所有独立子窗口与在途切换线程"""
-        for attr in ('_clash_traffic_dialog', '_router_monitor_dialog', '_router_alarm_dialog'):
+        for attr in ('_clash_traffic_dialog', '_router_monitor_dialog', '_router_alarm_dialog', '_power_plan_dialog'):
             dlg = getattr(self, attr, None)
             if dlg is not None:
                 try:
@@ -4705,6 +4707,11 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             if hasattr(self, '_router_monitor_worker') and self._router_monitor_worker:
                 try:
                     self._router_monitor_worker.stop()
+                except Exception:
+                    pass
+            if getattr(self, '_power_plan_worker', None):
+                try:
+                    self._power_plan_worker.stop()
                 except Exception:
                     pass
             # 隐藏托盘图标
@@ -5818,6 +5825,12 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.btn_router_monitor.setToolTip("RT-AC86U 路由器温度监测与防过热报警")
         self.btn_router_monitor.clicked.connect(self.open_router_monitor)
 
+        self.btn_power_plan = QPushButton("⚡ 电源计划")
+        self.btn_power_plan.setObjectName("btnPowerPlan")
+        self.btn_power_plan.setStyleSheet("background-color: #065f46; color: #6ee7b7; font-weight: bold; padding: 3px 8px; font-size: 12px; min-height: 24px; max-height: 25px;")
+        self.btn_power_plan.setToolTip("电源计划备份/还原，按时段与闲置自动切换低功耗计划")
+        self.btn_power_plan.clicked.connect(self.open_power_plan_manager)
+
         # 平铺模式专属【⇋ 收纳】按钮 (平铺时显示，点击瞬间切回收纳下拉菜单，并持久化状态)
         self.btn_collapse_tools = QPushButton("⇋ 收纳")
         self.btn_collapse_tools.setObjectName("btnCollapseTools")
@@ -5871,6 +5884,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         act_clash.triggered.connect(self.open_clash_traffic_analyzer)
         act_router_mon = self.tools_menu.addAction("🌡 路由器监控...")
         act_router_mon.triggered.connect(self.open_router_monitor)
+        act_power_plan = self.tools_menu.addAction("⚡ 电源计划备份与自动切换...")
+        act_power_plan.triggered.connect(self.open_power_plan_manager)
         
         self.tools_menu.addSeparator()
         self.act_tools_mode = self.tools_menu.addAction("⇋ 切换底栏平铺/收纳模式")
@@ -5879,7 +5894,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         bottom_bar.addWidget(self.btn_tools_menu)
 
         # 把平铺模式的 9 个按钮（8工具+1收纳）加入 bottom_bar
-        for b in [self.btn_open_perf, self.btn_route_settings, self.btn_acer_perf, self.btn_ramdisk_sync, self.btn_ag_manager, self.btn_agent_hub, self.btn_bridge_manager, self.btn_clash_traffic, self.btn_router_monitor, self.btn_collapse_tools]:
+        for b in [self.btn_open_perf, self.btn_route_settings, self.btn_acer_perf, self.btn_ramdisk_sync, self.btn_ag_manager, self.btn_agent_hub, self.btn_bridge_manager, self.btn_clash_traffic, self.btn_router_monitor, self.btn_power_plan, self.btn_collapse_tools]:
             bottom_bar.addWidget(b)
 
         # 核心主操作按钮 (紧凑高颜值，常驻显眼)
@@ -5915,6 +5930,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
 
         self.log("界面加载完毕。")
         self._init_router_monitor()
+        self._init_power_plan_worker()
 
     def set_log_panel_height(self, height: int, save: bool = True):
         """设置执行状态日志框的高度，并支持自动持久化跨会话记忆"""
@@ -5930,7 +5946,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         self.btn_tools_menu.setVisible(not expanded)
         if hasattr(self, 'btn_collapse_tools'):
             self.btn_collapse_tools.setVisible(expanded)
-        for b in [self.btn_open_perf, self.btn_route_settings, getattr(self, 'btn_acer_perf', None), self.btn_ramdisk_sync, self.btn_ag_manager, getattr(self, 'btn_agent_hub', None), getattr(self, 'btn_bridge_manager', None), getattr(self, 'btn_clash_traffic', None), getattr(self, 'btn_router_monitor', None)]:
+        for b in [self.btn_open_perf, self.btn_route_settings, getattr(self, 'btn_acer_perf', None), self.btn_ramdisk_sync, self.btn_ag_manager, getattr(self, 'btn_agent_hub', None), getattr(self, 'btn_bridge_manager', None), getattr(self, 'btn_clash_traffic', None), getattr(self, 'btn_router_monitor', None), getattr(self, 'btn_power_plan', None)]:
             if b is not None:
                 b.setVisible(expanded)
 
@@ -5958,6 +5974,30 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         except Exception as e:
             logger.error(f"打开 Clash 流量分析弹窗失败: {e}", exc_info=True)
             self.log(f"❌ 打开 Clash 流量分析失败: {e}")
+
+    def _init_power_plan_worker(self):
+        """启动电源计划自动切换后台线程(未启用时线程空转，几乎零开销)"""
+        try:
+            if getattr(self, '_power_plan_worker', None) and self._power_plan_worker.isRunning():
+                return
+            from .power_plan_manager import PowerPlanWorker
+            self._power_plan_worker = PowerPlanWorker(self)
+            self._power_plan_worker.status_msg.connect(self.log)
+            self._power_plan_worker.start()
+        except Exception as e:
+            logger.error(f"启动电源计划自动切换失败: {e}", exc_info=True)
+
+    def open_power_plan_manager(self):
+        try:
+            self._init_power_plan_worker()
+            from .power_plan_manager import PowerPlanDialog
+            self._power_plan_dialog = PowerPlanDialog.get_instance(self._power_plan_worker, self)
+            self._power_plan_dialog.show()
+            self._power_plan_dialog.raise_()
+            self._power_plan_dialog.activateWindow()
+        except Exception as e:
+            logger.error(f"打开电源计划管理失败: {e}", exc_info=True)
+            self.log(f"❌ 打开电源计划管理失败: {e}")
 
     def _init_router_monitor(self):
         """初始化并启动常驻后台路由器温度监控守护线程"""
