@@ -115,12 +115,15 @@ class TestOptimizer(unittest.TestCase):
 
     def test_not_extreme(self):
         for pf in (self.PF_BIG, self.PF_SMALL):
+            keys = set()
             for t in ppm.build_tweak_catalog(pf):
+                keys.add(t["key"])
                 if t["key"] == "epp":
                     self.assertGreater(t["perf"][0], 0)       # 高性能不取 0
                     self.assertLess(t["eco"][0], 100)         # 节能不取 100
-                if t["key"] == "wifi":
-                    self.assertLess(t["eco"][0], 3)           # 7x24 不用网卡最大节电
+            # 已取消「睿频模式(boost)」和「无线网卡省电(wifi)」优化（含电池模式），防止 AMD 核显超时死锁
+            self.assertNotIn("boost", keys)
+            self.assertNotIn("wifi", keys)
 
     def test_advice_and_fmt(self):
         self.assertTrue(ppm.platform_advice(self.PF_BIG))

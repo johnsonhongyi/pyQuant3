@@ -840,9 +840,6 @@ def build_tweak_catalog(pf: Dict[str, Any]) -> List[Dict[str, Any]]:
         dict(key="cpu_min", sub=G_PROC, setting="893dee8e-2bef-41e0-89c6-b55d0929964c", title="最小处理器状态", unit="%",
              eco=(5, 5), perf=(10 if vendor == "amd" else 20, 5),
              why="节能让空闲时降到最低频；高性能适度抬高最低频减少唤醒延迟，不设 100% 避免空闲也高频耗电"),
-        dict(key="boost", sub=G_PROC, setting="be337238-0d82-4146-a960-4f3749d470c7", title="处理器性能提升模式(睿频)", labels=BOOST_LABELS,
-             eco=(3, 0 if laptop else 3), perf=(4, 3),
-             why="节能用「高效启用」仅在有收益时睿频；高性能用「高效积极」，比「积极」更省电且性能差很小"),
         dict(key="epp", sub=G_PROC, setting="36687f9e-e3a5-4dbf-b1dc-15eb381c6863", title="处理器能效偏好(EPP)", unit="",
              eco=(75, 85), perf=(25, 40),
              why="数值越大越偏向节能。节能取 75~85、高性能取 25~40，不走极端 0/100，兼顾响应与功耗"),
@@ -862,8 +859,6 @@ def build_tweak_catalog(pf: Dict[str, Any]) -> List[Dict[str, Any]]:
              eco=(1, 1), perf=(0, 1), why="高性能插电时关闭挂起，避免键鼠/采集设备偶发断连与唤醒延迟"),
         dict(key="disk", sub=G_DISK, setting="6738e2c4-e8a5-4a42-b16a-e040e769756e", title="关闭硬盘等待(秒,0=从不)", unit="秒",
              eco=(1200, 600), perf=(0, 1200), why="SSD 空闲自身功耗很低，节能设 20 分钟；高性能插电不关闭避免唤醒卡顿"),
-        dict(key="wifi", sub=G_WIFI, setting="12bbebe6-58d6-4636-95bb-3217ef867c1a", title="无线网卡省电模式", labels=WIFI_LABELS,
-             eco=(1, 2), perf=(0, 1), why="7x24 需保持网络稳定，节能模式仅用「低节电」，不使用「最大节电」以免掉线/延迟抖动"),
         dict(key="video", sub=G_VIDEO, setting="3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", title="关闭显示器(秒)", unit="秒",
              eco=(600, 300), perf=(1800, 600), why="黑屏省电；节能 10 分钟关屏，高性能 30 分钟，可按习惯调整"),
     ]
@@ -875,7 +870,7 @@ def platform_advice(pf: Dict[str, Any]) -> List[str]:
     tips = []
     v = pf.get("vendor")
     if pf.get("high_power_cpu"):
-        tips.append("高功耗多核 CPU：空闲底噪本身偏高，节能方案会较明显限制最大处理器状态和睿频，轻负载基本无感。")
+        tips.append("高功耗多核 CPU：空闲底噪本身偏高，节能方案会适度限制最大处理器状态，轻负载基本无感。")
     if v == "amd":
         tips.append("AMD 平台：确认已安装最新芯片组驱动(含 AMD Power Plan/PPM 驱动)，否则 EPP 与睿频策略可能不生效。")
     elif v == "intel":
@@ -891,7 +886,7 @@ def platform_advice(pf: Dict[str, Any]) -> List[str]:
             tips.append("笔记本 7x24 插电运行：当前机型不支持联想 EnergyDrv 直控接口（如需限充请使用对应品牌官方工具，部分旧机型不支持此硬件功能）。")
     else:
         tips.append("台式机：DC(电池)侧设置不起作用，仅 AC 值会生效。")
-    tips.append("7x24 服务型机器：不建议把无线网卡设为最大节电，也不建议开启睡眠/混合睡眠。")
+    tips.append("7x24 服务型机器：已从自适应优化（含电池模式）中移除「无线网卡省电」与「睿频模式」修改，避免总线响应压缩及触发 AMD 核显驱动超时死锁(Display 4101)，也不建议开启睡眠/混合睡眠。")
     return tips
 
 
