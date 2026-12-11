@@ -2229,6 +2229,7 @@ class HotPoolState:
                 logger.warning("[HotPool] 系统通知回调失败: %s", st.code, exc_info=True)
 
         # 4. 接入 Qt/ATS 实盘全局通知通道 (具备单测沙箱静音防护与梯度热榜通知开关门禁)
+        throttled_reason = None
         try:
             import os, sys
             is_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
@@ -2245,10 +2246,20 @@ class HotPoolState:
                         source="梯度热榜",
                         alert_only=True,
                     )
-                    delivered = delivered or result is True
+                    if result is True:
+                        delivered = True
+                    elif result is False:
+                        rej = getattr(notifier, "_last_reject_reason", None)
+                        if rej in ("throttled", "cooldown", "overflow", "duplicate"):
+                            throttled_reason = rej
         except Exception:
             logger.warning("[HotPool] Qt 通知投递失败，将重试: %s", st.code, exc_info=True)
         alert["name"] = stock_name
+        if not delivered and throttled_reason is not None:
+            alert["notification_suppressed"] = f"rate_limited:{throttled_reason}"
+            alert["notification_delivered"] = None
+            alert["notification_delivery_state"] = "suppressed"
+            return
         alert["notification_delivered"] = delivered
         alert["notification_delivery_state"] = "accepted" if delivered else (
             "unknown" if alert.get("callback_acceptance_unknown") else "not_accepted")

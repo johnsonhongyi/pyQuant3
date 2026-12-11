@@ -598,11 +598,20 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
             except Exception:
                 pass
 
-            # 释放通知器繁忙状态，允许后续信号顺畅接续
+            # 释放通知器繁忙状态、作废当前条目 token 并按需停止非受保护语音，允许后续信号顺畅接续
             notifier = AlertNotifier.get_instance() if hasattr(AlertNotifier, 'get_instance') else None
             if notifier is not None and getattr(notifier, '_current_toast', None) is self:
+                cur_it = getattr(notifier, '_current_item', None)
                 notifier._current_toast = None
                 notifier._is_busy = False
+                notifier._current_item = None
+                notifier._active_item_token = None
+                notifier._active_voice_token = None
+                notifier._active_market_volume_token = None
+                if isinstance(cur_it, dict) and cur_it.get('type') != 'market_volume':
+                    notifier._stop_active_item_speech(cur_it.get('code'))
+                if getattr(notifier, '_notify_queue', None):
+                    AlertNotifier._schedule_queue_processing(notifier, 150)
 
             # 异步调度 20ms：激活目标详情窗口并定位联动
             if HAS_PYQT:
@@ -676,16 +685,20 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._shutting_down = False
         self._voice_stop_event = threading.Event()
         self._voice_lock = threading.Lock()
+        self._queue_lock = threading.RLock()
         self._voice_threads = []
         self.tray_icon = None
+        self._state_day = time.strftime("%Y-%m-%d")
         self._stock_alert_state: Dict[str, dict] = {}  # 单股详细历史报警状态 (包含 ts, score, reason, source)
-        self._observer_alert_state: Dict[str, dict] = {}  # 观察层单股冷却状态 (不污染业务账本/SignalLedger)
+        self._observer_alert_state: Dict[str, dict] = {}  # 观察层冷却状态 (不污染业务账本/SignalLedger)
         self._last_alert_ts = {}  # 单股冷却时间戳
         self._last_global_ts = 0.0 # 全局冷却
         self._last_notified_code = None
         self._last_parent = None
         self._last_source = ""
+        self._last_reject_reason: Optional[str] = None
         self._MAX_NOTIFY_QUEUE_SIZE = 8
+        self._MAX_INFO_QUEUE_SIZE = 4
         self._dropped_overflow_count = 0
         
         # 串行轮播通知队列
@@ -698,6 +711,9 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._active_market_volume_token = None
         self._voice_seq_token = 0
         self._active_voice_token = None
+        self._active_item_token = None
+        self._active_item_shown_mono = 0.0
+        self._active_item_min_dwell = 0.0
         load_toast_screen_config()
         
         # 跨线程安全投递绑定与主线程依附保障
@@ -742,9 +758,48 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         save_toast_screen_config(toast_enabled=bool(enabled))
         logger.info(f"💬 [ALERT_NOTIFIER] 全局桌面弹窗通知已{'开启' if enabled else '关闭'}")
 
+    def _reset_daily_state_if_needed(self, now_ts: Optional[float] = None) -> None:
+        """跨交易日/自然日自动清空观察层与单股冷却字典，避免陈旧状态跨日残留。"""
+        day = time.strftime("%Y-%m-%d", time.localtime(now_ts if now_ts is not None else time.time()))
+        with self._queue_lock:
+            if getattr(self, "_state_day", None) != day:
+                self._state_day = day
+                self._observer_alert_state.clear()
+                self._stock_alert_state.clear()
+                self._last_alert_ts.clear()
+
+    def _stop_active_item_speech(self, key: Optional[str] = None) -> None:
+        """尝试中断当前非受保护条目的朗读（绝不强建未初始化的 AlertManager 单例）。"""
+        try:
+            am_mod = sys.modules.get("alert_manager")
+            am_cls = getattr(am_mod, "AlertManager", None) if am_mod is not None else None
+            mgr = getattr(am_cls, "_instance", None) if am_cls is not None else None
+            if mgr is not None and hasattr(mgr, "stop_current_speech"):
+                mgr.stop_current_speech(key=str(key) if key else None)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _dedup_key_for_item(item: dict) -> str:
+        """区分单股信号与板块/群体级 P0 警报的冷却/去重键，避免同领涨股或 000001 兜底代码互相拦截。"""
+        source_str = str(item.get('source') or '').strip()
+        reason_str = str(item.get('reason') or '')
+        name_str = str(item.get('name') or '').strip()
+        code_str = str(item.get('code') or '').zfill(6)
+        is_group_or_sector = (
+            source_str == '潮汐板块轮转'
+            or any(kw in reason_str for kw in ('主线退潮', '群体退潮', '板块轮转', '新主线起势'))
+        )
+        if is_group_or_sector:
+            label = name_str or reason_str[:24] or code_str
+            return f"GROUP:{source_str}:{label}"
+        return code_str
+
     def clear_queue(self):
         """立即一键静音并清空所有排队积压的通知与当前弹窗"""
-        self._notify_queue.clear()
+        with self._queue_lock:
+            self._notify_queue.clear()
+        self._active_item_token = None
         self._active_voice_token = None
         self._active_market_volume_token = None
         if self._current_toast:
@@ -760,21 +815,27 @@ class AlertNotifier(QObject if HAS_PYQT else object):
     def purge_hot_pool_alerts(self):
         """清空队列中待展示的梯度热榜通知，并立即关闭当前正在展示的梯度热榜弹窗。"""
         from collections import deque
-        remaining = deque()
-        purged = 0
-        for it in self._notify_queue:
-            src = str(it.get("source", ""))
-            rsn = str(it.get("reason", ""))
-            if src == "梯度热榜" or "梯度热榜" in rsn:
-                purged += 1
-            else:
-                remaining.append(it)
-        self._notify_queue = remaining
+        with self._queue_lock:
+            remaining = deque()
+            purged = 0
+            for it in self._notify_queue:
+                src = str(it.get("source", ""))
+                rsn = str(it.get("reason", ""))
+                if src == "梯度热榜" or "梯度热榜" in rsn:
+                    purged += 1
+                else:
+                    remaining.append(it)
+            self._notify_queue = remaining
+            has_more = bool(self._notify_queue)
         if purged > 0:
             logger.info(f"🧹 [AlertNotifier] 已清除队列中 {purged} 条待播报的梯度热榜通知")
 
         cur = getattr(self, "_current_item", None)
         if cur and (cur.get("source") == "梯度热榜" or "梯度热榜" in str(cur.get("reason", ""))):
+            self._active_item_token = None
+            self._active_voice_token = None
+            self._active_market_volume_token = None
+            self._stop_active_item_speech(cur.get("code"))
             if getattr(self, "_current_toast", None) is not None:
                 try:
                     self._current_toast.close()
@@ -783,7 +844,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 self._current_toast = None
             self._is_busy = False
             self._current_item = None
-            if self._notify_queue:
+            if has_more:
                 if HAS_PYQT and QApplication.instance():
                     QTimer.singleShot(50, self._process_queue)
                 else:
@@ -1245,43 +1306,81 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             try:
                 from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
                 if not is_hot_pool_notification_enabled():
+                    self._last_reject_reason = "disabled"
                     return False
             except Exception:
                 pass
 
         if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not is_force:
+            self._last_reject_reason = "pytest"
             return
         now = time.time()
+        self._last_reject_reason = None
+        if hasattr(self, '_reset_daily_state_if_needed'):
+            self._reset_daily_state_if_needed(now)
 
         # 观察层通知不得触碰业务信号的冷却、账本或交易入口。
         if alert_only:
             item = dict(code=code_str, name=name, reason=reason_str, score=score,
                         win_rate=win_rate, parent=parent, source=source, ts=now,
                         alert_only=True, silent=bool(silent), is_force=bool(is_force))
-            prio_rank = self._compute_priority_rank(item)
+            prio_rank = AlertNotifier._compute_priority_rank(item)
             item['_prio_rank'] = prio_rank
+            obs_key = AlertNotifier._dedup_key_for_item(item)
+            item['_dedup_key'] = obs_key
+            q_lock = getattr(self, '_queue_lock', None)
+            obs_state = getattr(self, '_observer_alert_state', None)
+            if obs_state is None:
+                obs_state = {}
+                self._observer_alert_state = obs_state
             if not is_force:
-                if len(self._notify_queue) >= 4 and prio_rank >= 4:
+                if q_lock is not None:
+                    with q_lock:
+                        q_len = len(self._notify_queue)
+                        obs_st = obs_state.get(obs_key)
+                else:
+                    q_len = len(self._notify_queue)
+                    obs_st = obs_state.get(obs_key)
+                if q_len >= 4 and prio_rank >= 4:
+                    self._last_reject_reason = "throttled"
                     logger.debug(f"🔇 [ALERT_NOTIFY] 队列已积压且为低优观察信号，静默跳过: [{code_str} | {name}]")
                     return False
-                obs_st = self._observer_alert_state.get(code_str)
                 if obs_st is not None:
                     obs_cd = 180.0 if prio_rank <= 2 else 300.0
                     last_obs_ts = float(obs_st.get('ts', 0.0))
                     last_obs_rank = int(obs_st.get('prio_rank', 4))
                     last_obs_score = float(obs_st.get('score', 0.0))
                     if (now - last_obs_ts) < obs_cd and prio_rank >= last_obs_rank and (float(score) - last_obs_score) < 5.0:
-                        logger.debug(f"🔇 [ALERT_NOTIFY] 观察层单股冷却拦截: [{code_str} | {name}]")
+                        self._last_reject_reason = "cooldown"
+                        logger.debug(f"🔇 [ALERT_NOTIFY] 观察层冷却拦截: [{obs_key} | {name}]")
                         return False
-                self._observer_alert_state[code_str] = {
-                    'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
-                }
             if HAS_PYQT and QApplication.instance():
                 from PyQt6.QtCore import QThread
                 if QThread.currentThread() != QApplication.instance().thread():
+                    if not is_force:
+                        if q_lock is not None:
+                            with q_lock:
+                                obs_state[obs_key] = {
+                                    'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
+                                }
+                        else:
+                            obs_state[obs_key] = {
+                                'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
+                            }
                     self.sig_notify_request.emit(item)
                     return True
-            return self._enqueue_notification_item(item)
+            enqueued = self._enqueue_notification_item(item)
+            if enqueued and not is_force:
+                if q_lock is not None:
+                    with q_lock:
+                        obs_state[obs_key] = {
+                            'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
+                        }
+                else:
+                    obs_state[obs_key] = {
+                        'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
+                    }
+            return enqueued
         # 真正的高优先级信号豁免 (👑双加速顶级信号/🔥主动扫买先手信号/通达信实盘信号/实盘演示/强制测试/评分>=95.0)
         is_priority_signal = is_force or ("双加速" in reason_str) or ("主动扫买" in reason_str) or ("通达信" in reason_str) or ("实盘演示" in reason_str) or (score >= 95.0)
 
@@ -1299,8 +1398,15 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         # 0.1 单股冷却与新异动突变放行校验 (强制模式 is_force 跳过)
         has_new_mutation = False
         score_boost = False
+        q_lock = getattr(self, '_queue_lock', None)
         if not is_force:
-            last_state = self._stock_alert_state.get(code_str)
+            if q_lock is not None:
+                with q_lock:
+                    last_state = self._stock_alert_state.get(code_str)
+                    q_snapshot = list(self._notify_queue)
+            else:
+                last_state = self._stock_alert_state.get(code_str)
+                q_snapshot = list(self._notify_queue)
             if last_state:
                 last_ts = float(last_state.get('ts', 0.0))
                 last_score = float(last_state.get('score', 0.0))
@@ -1320,12 +1426,14 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
                     if not score_boost and not has_new_mutation:
                         # 在单股冷却期内且无重大突变，静默拦截，杜绝同一只股票疯狂刷屏
+                        self._last_reject_reason = "cooldown"
                         logger.debug(f"🔇 [ALERT_NOTIFY] 单股冷却拦截: [{code_str} | {name}] 在冷却期内 ({now - last_ts:.1f}s < {stock_cooldown}s) 且无新异动")
                         return
 
             # 1. 队列积压保护：如果当前串行轮播队列已积压超过 6 条，低优先级普通信号静默跳过，避免堆积
-            if sum(not q.get('alert_only', False) for q in self._notify_queue) >= 6 and not is_priority_signal and not has_new_mutation and not score_boost:
-                logger.debug(f"🔇 [ALERT_NOTIFY] 通知队列已积压 ({len(self._notify_queue)} 条)，低优先级信号跳过排队")
+            if sum(not q.get('alert_only', False) for q in q_snapshot) >= 6 and not is_priority_signal and not has_new_mutation and not score_boost:
+                self._last_reject_reason = "throttled"
+                logger.debug(f"🔇 [ALERT_NOTIFY] 通知队列已积压 ({len(q_snapshot)} 条)，低优先级信号跳过排队")
                 return
 
             # 2. 通过共享 SignalLedger 校验是否今天已提示过相同的核心信号 (防止 ATS 与多周期重复播报)
@@ -1333,24 +1441,41 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 from ats.signal_ledger import get_signal_ledger
                 ledger = get_signal_ledger()
                 # 若跨越早盘与午后(相隔超过45分钟)或有新突变/提分，允许作为新阶段信号提示
-                last_st = self._stock_alert_state.get(code_str)
+                if q_lock is not None:
+                    with q_lock:
+                        last_st = self._stock_alert_state.get(code_str)
+                else:
+                    last_st = self._stock_alert_state.get(code_str)
                 time_span_ok = bool(last_st and (now - float(last_st.get('ts', 0.0))) >= 2700.0)
                 if not has_new_mutation and not score_boost and not time_span_ok and ledger.is_notified_today(code_str, norm_reason):
+                    self._last_reject_reason = "duplicate"
                     logger.info(f"🔇 [ALERT_NOTIFY] 该核心信号 [{code_str} | {norm_reason}] 今日已播报提醒，自动去重跳过重复提示")
                     return
             except Exception as e_check:
                 logger.warning(f"[AlertNotifier] Deduplication check failed: {e_check}")
 
         # 记录单股与全局通知状态
-        self._stock_alert_state[code_str] = {
-            'ts': now,
-            'score': score,
-            'reason': reason_str,
-            'norm_reason': norm_reason,
-            'source': source
-        }
-        self._last_alert_ts[code_str] = now
-        self._last_global_ts = now
+        if q_lock is not None:
+            with q_lock:
+                self._stock_alert_state[code_str] = {
+                    'ts': now,
+                    'score': score,
+                    'reason': reason_str,
+                    'norm_reason': norm_reason,
+                    'source': source
+                }
+                self._last_alert_ts[code_str] = now
+                self._last_global_ts = now
+        else:
+            self._stock_alert_state[code_str] = {
+                'ts': now,
+                'score': score,
+                'reason': reason_str,
+                'norm_reason': norm_reason,
+                'source': source
+            }
+            self._last_alert_ts[code_str] = now
+            self._last_global_ts = now
 
         # 标记为今日已播报提醒 (去重写入 SignalLedger)
         try:
@@ -1433,9 +1558,10 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         score = float(item.get('score') or 0.0)
         alert_only = bool(item.get('alert_only', False))
 
-        # 1. 最高紧急度：交易风控/止损/主线群体退潮/破位/双加速/主动扫买
+        # 1. 最高紧急度：交易风控/止损/集中交易指令/主线群体退潮/破位/双加速/主动扫买
         if any(kw in reason_str for kw in (
             '破位止损', '买错立斩', '高潮平仓', '过热未加速',
+            '集中买入指令', '集中平仓警报', '集中调仓',
             '主线退潮', '群体退潮', '退潮破位', '全仓轮动', '领头羊', '换马',
             '双加速', '主动扫买', '通达信',
         )):
@@ -1443,18 +1569,21 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         if source_str == '潮汐退潮预警' and score >= 93.0:
             return 1
 
-        # 2. 高梯度 / 高分强信号（板块轮转、G3/G4、>=90分）
+        # 2. 低优观察/背景轮播/轻量预警先于 G4/高分规则判定，避免 G4 热榜轮播或去弱淘汰错升为 P2
+        if alert_only and any(kw in reason_str for kw in (
+            '强度热榜持续播报', '每日强度跟踪', '高位退潮预警', '去弱淘汰预警',
+        )):
+            return 4
+
+        # 3. 高梯度 / 高分强信号（板块轮转、G3/G4、>=90分）
         if source_str == '潮汐板块轮转' or any(kw in reason_str for kw in ('板块轮转', '新主线起势', 'G4 主升', 'G4')):
             return 2
-        if score >= 90.0 or (source_str in ('每日天梯', '龙头突击', '潮汐捕手', '多日捕手') and score >= 85.0 and '强度热榜持续播报' not in reason_str):
+        if score >= 90.0 or (source_str in ('每日天梯', '龙头突击', '潮汐捕手', '多日捕手') and score >= 85.0):
             return 2
 
-        # 3. 低优观察 / 轮播 / 轻量淘汰与高位预警
+        # 4. 其余低优观察
         if alert_only and (
             score < 85.0
-            or '强度热榜持续播报' in reason_str
-            or '高位退潮预警' in reason_str
-            or '去弱淘汰预警' in reason_str
             or 'G2 ' in reason_str
             or 'G1 ' in reason_str
         ):
@@ -1463,7 +1592,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
     @staticmethod
     def _speech_priority_for_rank(prio_rank: int) -> int:
-        """映射内部优先级至 AlertManager 语音优先级（0=最高，3=低优观察），避免全员 0 绕过防抖。"""
+        """映射内部优先级至 AlertManager 语音队列优先级（0=最高，3=低优观察），控制语音队列 TTL 与满队淘汰顺序。"""
         if prio_rank <= 0:
             return 0
         if prio_rank == 1:
@@ -1477,36 +1606,70 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         return self._voice_seq_token
 
     def _enqueue_notification_item(self, item: dict):
-        """在 Qt 主线程中安全压入通知队列并启动串行轮播处理 (按优先级排序 + 容量淘汰 + 同股去重)"""
+        """线程安全压入通知队列并启动串行轮播处理 (按优先级排序 + 容量淘汰 + 区分单股/群体与观察/业务去重)"""
         if getattr(self, '_shutting_down', False):
+            self._last_reject_reason = "shutting_down"
             return False
-        prio_rank = int(item.get('_prio_rank', self._compute_priority_rank(item)))
+        prio_rank = int(item.get('_prio_rank', AlertNotifier._compute_priority_rank(item)))
         item['_prio_rank'] = prio_rank
 
-        if item.get('type') == 'market_volume':
-            # 大盘整点播报最高优先级：置顶排在其他普通信号之前，确保准点优先完整播报
-            self._notify_queue.appendleft(item)
-            AlertNotifier._schedule_queue_processing(self)
-            return True
-        if item.get('type') == 'info':
-            self._notify_queue.append(item)
-            AlertNotifier._schedule_queue_processing(self)
-            return True
+        q_lock = getattr(self, '_queue_lock', None)
+        if q_lock is None:
+            q_lock = threading.RLock()
+            try:
+                self._queue_lock = q_lock
+            except Exception:
+                pass
 
-        code_to_add = str(item.get('code', '')).zfill(6)
-        new_score = float(item.get('score') or 0.0)
-        new_key = (prio_rank, -new_score, float(item.get('ts') or 0.0))
+        with q_lock:
+            if item.get('type') == 'market_volume':
+                # 大盘整点播报最高优先级：置顶排在其他普通信号之前，确保准点优先完整播报
+                self._notify_queue.appendleft(item)
+                AlertNotifier._schedule_queue_processing(self)
+                return True
+            if item.get('type') == 'info':
+                max_info = int(getattr(self, '_MAX_INFO_QUEUE_SIZE', 4))
+                info_count = sum(1 for q in self._notify_queue if q.get('type') == 'info')
+                if info_count >= max_info:
+                    self._last_reject_reason = "overflow"
+                    return False
+                self._notify_queue.append(item)
+                AlertNotifier._schedule_queue_processing(self)
+                return True
 
-        # 队列去重：若当前排队队列中已有这只股票在等待播报，仅当新信号优先级更高或显著提分时替换升级
-        q_list = list(self._notify_queue)
-        for idx, q in enumerate(q_list):
-            if str(q.get('code', '')).zfill(6) == code_to_add and q.get('type') not in ('market_volume', 'info'):
-                old_rank = int(q.get('_prio_rank', self._compute_priority_rank(q)))
+            code_to_add = str(item.get('code', '')).zfill(6)
+            dedup_key = item.get('_dedup_key') or AlertNotifier._dedup_key_for_item(item)
+            item['_dedup_key'] = dedup_key
+            new_score = float(item.get('score') or 0.0)
+            new_alert_only = bool(item.get('alert_only', False))
+            new_reason = str(item.get('reason') or '')
+            new_prefix = re.split(r'[，,:：]', new_reason, maxsplit=1)[0].strip()
+
+            # 队列去重：业务信号与观察层互不误杀；观察层保留不同阶段事件，同股同通道/同前缀重复则按优先级升级或跳过
+            q_list = list(self._notify_queue)
+            for idx, q in enumerate(q_list):
+                if q.get('type') in ('market_volume', 'info'):
+                    continue
+                if bool(q.get('alert_only', False)) != new_alert_only:
+                    continue
+                q_key = q.get('_dedup_key') or AlertNotifier._dedup_key_for_item(q)
+                if q_key != dedup_key:
+                    continue
+                if new_alert_only:
+                    q_reason = str(q.get('reason') or '')
+                    q_prefix = re.split(r'[，,:：]', q_reason, maxsplit=1)[0].strip()
+                    same_event = (
+                        q_reason == new_reason
+                        or (bool(item.get('source')) and q.get('source') == item.get('source') and q_prefix == new_prefix)
+                    )
+                    if not same_event:
+                        continue
+                old_rank = int(q.get('_prio_rank', AlertNotifier._compute_priority_rank(q)))
                 old_score = float(q.get('score') or 0.0)
                 if prio_rank < old_rank or (prio_rank == old_rank and new_score > old_score + 3.0):
                     q_list[idx] = item
                     q_list.sort(key=lambda x: (
-                        int(x.get('_prio_rank', self._compute_priority_rank(x))),
+                        int(x.get('_prio_rank', AlertNotifier._compute_priority_rank(x))),
                         -float(x.get('score') or 0.0),
                         float(x.get('ts') or 0.0),
                     ))
@@ -1514,40 +1677,42 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     self._notify_queue.extend(q_list)
                     AlertNotifier._schedule_queue_processing(self)
                     return True
-                logger.debug(f"🔇 [ALERT_QUEUE] 标的 [{code_to_add}] 已在通知队列中等待，跳过重复排队")
+                self._last_reject_reason = "duplicate"
+                logger.debug(f"🔇 [ALERT_QUEUE] 标的/群体 [{dedup_key}] 已在通知队列中等待，跳过重复排队")
                 return False
 
-        # 队列容量上限保护：仅保留高优先级 Top-K，队列满时淘汰最低优先级项
-        max_q = int(getattr(self, '_MAX_NOTIFY_QUEUE_SIZE', 8))
-        non_mv_indices = [i for i, q in enumerate(q_list) if q.get('type') != 'market_volume']
-        if len(non_mv_indices) >= max_q:
-            worst_idx = max(
-                non_mv_indices,
-                key=lambda i: (
-                    int(q_list[i].get('_prio_rank', self._compute_priority_rank(q_list[i]))),
-                    -float(q_list[i].get('score') or 0.0),
-                    -float(q_list[i].get('ts') or 0.0),
-                ),
-            )
-            worst = q_list[worst_idx]
-            worst_rank = int(worst.get('_prio_rank', self._compute_priority_rank(worst)))
-            worst_score = float(worst.get('score') or 0.0)
-            if (prio_rank, -new_score) < (worst_rank, -worst_score):
-                q_list.pop(worst_idx)
-                self._dropped_overflow_count = getattr(self, '_dropped_overflow_count', 0) + 1
-            else:
-                self._dropped_overflow_count = getattr(self, '_dropped_overflow_count', 0) + 1
-                logger.debug(f"🔇 [ALERT_QUEUE] 队列已满({max_q})且新信号优先级较低，丢弃: {code_to_add}")
-                return False
+            # 队列容量上限保护：仅统计信号条目（不让 info 挤占信号名额），满时淘汰最低优先级项
+            max_q = int(getattr(self, '_MAX_NOTIFY_QUEUE_SIZE', 8))
+            sig_indices = [i for i, q in enumerate(q_list) if q.get('type') not in ('market_volume', 'info')]
+            if len(sig_indices) >= max_q:
+                worst_idx = max(
+                    sig_indices,
+                    key=lambda i: (
+                        int(q_list[i].get('_prio_rank', AlertNotifier._compute_priority_rank(q_list[i]))),
+                        -float(q_list[i].get('score') or 0.0),
+                        -float(q_list[i].get('ts') or 0.0),
+                    ),
+                )
+                worst = q_list[worst_idx]
+                worst_rank = int(worst.get('_prio_rank', AlertNotifier._compute_priority_rank(worst)))
+                worst_score = float(worst.get('score') or 0.0)
+                if (prio_rank, -new_score) < (worst_rank, -worst_score):
+                    q_list.pop(worst_idx)
+                    self._dropped_overflow_count = getattr(self, '_dropped_overflow_count', 0) + 1
+                else:
+                    self._dropped_overflow_count = getattr(self, '_dropped_overflow_count', 0) + 1
+                    self._last_reject_reason = "overflow"
+                    logger.debug(f"🔇 [ALERT_QUEUE] 队列已满({max_q})且新信号优先级较低，丢弃: {code_to_add}")
+                    return False
 
-        q_list.append(item)
-        q_list.sort(key=lambda x: (
-            int(x.get('_prio_rank', self._compute_priority_rank(x))),
-            -float(x.get('score') or 0.0),
-            float(x.get('ts') or 0.0),
-        ))
-        self._notify_queue.clear()
-        self._notify_queue.extend(q_list)
+            q_list.append(item)
+            q_list.sort(key=lambda x: (
+                int(x.get('_prio_rank', AlertNotifier._compute_priority_rank(x))),
+                -float(x.get('score') or 0.0),
+                float(x.get('ts') or 0.0),
+            ))
+            self._notify_queue.clear()
+            self._notify_queue.extend(q_list)
         AlertNotifier._schedule_queue_processing(self)
         return True
 
@@ -1565,13 +1730,15 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             busy_dur = now_mono - getattr(self, '_busy_start_mono', now_mono)
             cur_it = getattr(self, '_current_item', None)
             is_voiced_cur = bool(
-                isinstance(cur_it, dict)
+                (getattr(self, '_active_voice_token', None) is not None or getattr(self, '_active_market_volume_token', None) is not None)
+                and isinstance(cur_it, dict)
                 and (cur_it.get('type') == 'market_volume' or (not cur_it.get('silent') and self.is_voice_enabled()))
             )
             watchdog_limit = 25.0 if is_voiced_cur else 12.0
             if busy_dur > watchdog_limit:
                 logger.warning(f"[AlertNotifier] 队列繁忙超时 ({busy_dur:.1f}s)，看门狗自动强制复位!")
                 self._is_busy = False
+                self._active_item_token = None
                 self._active_voice_token = None
                 self._active_market_volume_token = None
                 if self._current_toast:
@@ -1583,15 +1750,27 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             else:
                 return
 
-        if not self._notify_queue:
-            self._is_busy = False
-            return
+        with self._queue_lock:
+            if not self._notify_queue:
+                self._is_busy = False
+                return
+            item = self._notify_queue.popleft()
 
         self._is_busy = True
         self._busy_start_mono = now_mono
-        item = self._notify_queue.popleft()
         self._current_item = item
+        item_token = self._next_voice_token()
+        self._active_item_token = item_token
+        self._active_item_shown_mono = now_mono
+        self._active_item_min_dwell = 0.0
 
+        try:
+            self._dispatch_current_item(item, item_token)
+        except Exception as exc_proc:
+            logger.warning(f"[AlertNotifier] _process_queue 异常，自动复位并继续: {exc_proc}")
+            self._on_current_item_finished(token=item_token)
+
+    def _dispatch_current_item(self, item: dict, item_token: int):
         if item.get('type') == 'info':
             title = item.get('title', '')
             message = item.get('message', '')
@@ -1618,15 +1797,16 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     logger.warning(f"ShowMessage info failed: {exc}")
 
             if shown and HAS_PYQT and QApplication.instance():
-                QTimer.singleShot(int(item.get('duration_ms', 6000)), self._on_current_item_finished)
+                QTimer.singleShot(int(item.get('duration_ms', 6000)), lambda tok=item_token: self._on_current_item_finished(tok))
             elif shown:
                 import threading
                 threading.Timer(
                     int(item.get('duration_ms', 6000)) / 1000.0,
-                    self._on_current_item_finished
+                    self._on_current_item_finished,
+                    args=(item_token,),
                 ).start()
             else:
-                self._on_current_item_finished()
+                self._on_current_item_finished(item_token)
             return
 
         # ── 市场成交额定时播报专属分支 ──
@@ -1654,10 +1834,11 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 except Exception as e:
                     logger.warning(f"ShowMessage failed: {e}")
 
-            mv_token = self._next_voice_token()
+            mv_token = item_token
             self._market_volume_token = mv_token
             self._active_market_volume_token = mv_token
             self._active_voice_token = mv_token
+            self._active_item_min_dwell = 4.0 if toast_success else 0.0
 
             display_sec = max(8.0, min(22.0, len(voice_text) * 0.42 + 3.0))
             display_ms = int(display_sec * 1000)
@@ -1669,11 +1850,11 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     self._on_voice_item_done(mv_token)
 
             if self.is_voice_enabled():
-                self._speak_text(
+                self._call_speak_text(
                     voice_text,
                     key="MARKET_VOLUME",
                     priority=0,
-                    deadline=time.time() + 30.0,
+                    deadline=time.time() + max(6.0, display_sec - 1.0),
                     on_finished=_notify_mv_done,
                 )
             else:
@@ -1697,17 +1878,18 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     logger.info(f"🔇 [ALERT_NOTIFY] 弹出前核验到梯度热榜通知已关闭，静默丢弃: {item.get('name')}")
                     self._is_busy = False
                     self._current_item = None
+                    self._active_item_token = None
                     self._process_queue()
                     return
             except Exception:
                 pass
 
-        code_str = item['code']
-        name = item['name']
-        reason = item['reason']
-        score = item['score']
-        win_rate = item['win_rate']
-        parent = item['parent']
+        code_str = str(item.get('code') or '').zfill(6)
+        name = str(item.get('name') or code_str)
+        reason = str(item.get('reason') or '')
+        score = float(item.get('score') or 0.0)
+        win_rate = item.get('win_rate', '')
+        parent = item.get('parent')
         source = item.get('source', '')
 
         self._last_notified_code = code_str
@@ -1873,13 +2055,14 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         if item.get('silent'):
             logger.debug(f"🔇 [ALERT_NOTIFY] 静默弹窗模式(已由上游播报)，跳过重复发声: {voice_text}")
             if HAS_PYQT and QApplication.instance():
-                QTimer.singleShot(display_ms, self._on_current_item_finished)
+                QTimer.singleShot(display_ms, lambda tok=item_token: self._on_current_item_finished(tok))
             else:
                 import threading
-                threading.Timer(display_sec, self._on_current_item_finished).start()
+                threading.Timer(display_sec, self._on_current_item_finished, args=(item_token,)).start()
         elif self.is_voice_enabled():
-            v_token = self._next_voice_token()
+            v_token = item_token
             self._active_voice_token = v_token
+            self._active_item_min_dwell = min(3.5, max(2.5, display_sec * 0.5)) if toast_success else 0.0
             prio_rank = int(item.get('_prio_rank', self._compute_priority_rank(item)))
             speech_prio = self._speech_priority_for_rank(prio_rank)
             fallback_sec = max(18.0, display_sec + 8.0)
@@ -1891,11 +2074,12 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 else:
                     self._on_voice_item_done(v_token)
 
-            self._speak_text(
+            self._call_speak_text(
                 voice_text,
                 key=code_str or "SIGNAL",
                 priority=speech_prio,
-                deadline=time.time() + fallback_sec + 5.0,
+                # deadline 严格不长于兜底切弹窗时间，杜绝切窗后旧语音滞后读出造成声画错位
+                deadline=time.time() + max(5.0, fallback_sec - 1.0),
                 on_finished=_notify_item_voice_done,
             )
             # 兜底防卡死定时器：正常情况由语音播报完成回执提前结束并同步切下一条
@@ -1907,13 +2091,13 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         else:
             logger.debug(f"🔇 [ALERT_NOTIFY] 全局语音已关闭，跳过发声: {voice_text}")
             if HAS_PYQT and QApplication.instance():
-                QTimer.singleShot(display_ms, self._on_current_item_finished)
+                QTimer.singleShot(display_ms, lambda tok=item_token: self._on_current_item_finished(tok))
             else:
                 import threading
-                threading.Timer(display_sec, self._on_current_item_finished).start()
+                threading.Timer(display_sec, self._on_current_item_finished, args=(item_token,)).start()
 
     def _on_voice_item_done(self, token: int):
-        """当前语音条目播报完成后（或兜底超时后），同步关闭弹窗并切换下一条信号。"""
+        """当前语音条目播报完成后（或兜底超时后），同步关闭弹窗并切换下一条信号（带最小可读驻留保护）。"""
         if getattr(self, '_shutting_down', False):
             return
         active_tok = getattr(self, '_active_voice_token', None)
@@ -1923,16 +2107,32 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             return
         self._active_voice_token = None
         self._active_market_volume_token = None
-        self._on_current_item_finished()
+
+        # 最小可读驻留时长保护：若底层 AlertManager 静音/模拟模式/音频异常导致毫秒级回调，确保 Toast 至少可见数秒
+        min_dwell = float(getattr(self, '_active_item_min_dwell', 0.0) or 0.0)
+        if min_dwell > 0.0 and self._current_toast is not None:
+            elapsed = time.monotonic() - float(getattr(self, '_active_item_shown_mono', 0.0) or 0.0)
+            remain = min_dwell - elapsed
+            if remain > 0.05:
+                if HAS_PYQT and QApplication.instance():
+                    QTimer.singleShot(int(remain * 1000), lambda tok=token: self._on_current_item_finished(tok))
+                else:
+                    import threading
+                    threading.Timer(remain, self._on_current_item_finished, args=(token,)).start()
+                return
+        self._on_current_item_finished(token)
 
     def _on_market_volume_voice_done(self, token: int):
         """大盘整点播报语音完全结束后（或兜底超时后），才允许切换下一条通知/语音。"""
         self._on_voice_item_done(token)
 
-    def _on_current_item_finished(self):
-        """当前信号展示与播报完成，关闭当前 Toast，并秒级切入下一个信号"""
+    def _on_current_item_finished(self, token: Optional[int] = None):
+        """当前信号展示与播报完成，校验代际 token 后关闭当前 Toast，并秒级切入下一个信号"""
         if getattr(self, '_shutting_down', False):
             return
+        if token is not None and getattr(self, '_active_item_token', None) != token:
+            return
+        self._active_item_token = None
         self._active_voice_token = None
         self._active_market_volume_token = None
         if self._current_toast:
@@ -1951,7 +2151,14 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         else:
             self._process_queue()
 
-    def _speak_text(self, text: str, key: Optional[str] = None, on_finished=None, priority: int = 2, deadline: Optional[float] = None):
+    def _call_speak_text(self, text: str, *, key: Optional[str] = None, on_finished=None, priority: int = 0, deadline: Optional[float] = None):
+        """向后兼容包装：若单测 mock 的 _speak_text 仅接受旧签名 (text, key, on_finished) 则自动降级调用。"""
+        try:
+            self._speak_text(text, key=key, priority=priority, deadline=deadline, on_finished=on_finished)
+        except TypeError:
+            self._speak_text(text, key=key, on_finished=on_finished)
+
+    def _speak_text(self, text: str, key: Optional[str] = None, on_finished=None, priority: int = 0, deadline: Optional[float] = None):
         """标准 safe 子线程语音播报：基于 AlertManager / SAPI.SpVoice，绝对不与 Tk/Qt/Vis 冲突"""
         if not text or not self.is_voice_enabled() or getattr(self, '_is_shutdown', False):
             if on_finished is not None:

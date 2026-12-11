@@ -4839,7 +4839,8 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 result = notifier.notify_special_signal(code=code, name=name, reason=text,
                     score=float(alr.get("watch_score") or 0), is_force=False,
                     source="梯度热榜", alert_only=True)
-                if result is not False:
+                reject_reason = getattr(notifier, "_last_reject_reason", None)
+                if result is not False or reject_reason in ("throttled", "cooldown", "overflow", "duplicate"):
                     seen.add(key)
             except Exception:
                 logger.warning("[UI] 热榜告警投递失败，将重试: %s", key, exc_info=True)

@@ -55,6 +55,9 @@ class CatcherBroadcaster:
         self._last_non_p0_dispatch_ts: float = 0.0
         self._last_any_dispatch_ts: float = 0.0
         self._suppressed_counts: Dict[str, int] = {}
+        # 跨帧群体退潮抑制表（与 GROUP_EBB_WARN 600s 冷却对齐，覆盖板块名与自选成员代码）
+        self._group_ebb_suppressed_sectors: Dict[str, float] = {}
+        self._group_ebb_suppressed_codes: Dict[str, float] = {}
 
     def _get_notifier(self) -> Any:
         if self._notifier_provider is not None:
@@ -85,6 +88,8 @@ class CatcherBroadcaster:
             self._last_non_p0_dispatch_ts = 0.0
             self._last_any_dispatch_ts = 0.0
             self._suppressed_counts.clear()
+            self._group_ebb_suppressed_sectors.clear()
+            self._group_ebb_suppressed_codes.clear()
 
     def _bump_suppressed(self, kind: str) -> None:
         self._suppressed_counts[kind] = self._suppressed_counts.get(kind, 0) + 1
@@ -112,7 +117,8 @@ class CatcherBroadcaster:
         q_len = len(getattr(notifier, "_notify_queue", ()) or ())
         if q_len >= 3 and not is_high_priority:
             return None
-        if q_len >= 6 and not is_force:
+        # 仅非高优信号在队列 >=6 时提前拒收；Tier 0/P1 高优警报放行交由 AlertNotifier 优先级抢占淘汰
+        if q_len >= 6 and not is_high_priority and not is_force:
             return None
         silent = not self._voice_enabled_for(source)
         try:
@@ -203,24 +209,37 @@ class CatcherBroadcaster:
                     self._bump_channel(evt_kind)
                     sent.append(record)
 
-            # 1.5 Tier 0 群体退潮先发，并记录已覆盖板块；个股退潮进入候选池排序限流
+            # 1.5 Tier 0 群体退潮先发，并跨帧记录 600s 内已覆盖板块及成员代码；个股退潮进入候选池排序限流
             ordered_ebbs = sorted(
                 (ebb_events or ()),
                 key=lambda e: 0 if e.get("kind") == "GROUP_EBB_WARN" else (1 if e.get("kind") == "EBB_BREAK_WARN" else 2),
             )
-            group_ebb_sectors = set()
+            # 清理已过期 (>600s) 的跨帧群体退潮抑制记录
+            for _sk in [k for k, ts_v in self._group_ebb_suppressed_sectors.items() if (now_ts - ts_v) >= 600.0]:
+                self._group_ebb_suppressed_sectors.pop(_sk, None)
+            for _ck in [k for k, ts_v in self._group_ebb_suppressed_codes.items() if (now_ts - ts_v) >= 600.0]:
+                self._group_ebb_suppressed_codes.pop(_ck, None)
+
             has_break_or_group_ebb = False
             # (tier_rank, -gradient, -score, -fs, payload_dict)
+            # tier_rank: 0=防守破位(EBB_BREAK_WARN), 1=G4强买/主升, 2=G3共振确认, 3=低优观察/早期预警/去弱淘汰
             candidates: List[Tuple[int, int, float, float, Dict[str, Any]]] = []
 
             for evt in ordered_ebbs:
                 ekind = str(evt.get("kind") or "")
                 if ekind == "GROUP_EBB_WARN":
                     grp_key = str(evt.get("group_key") or evt.get("sector") or "WATCH")
+                    sec = str(evt.get("sector") or "主线关注")
+                    evt_codes = [str(c).zfill(6) for c in (evt.get("codes") or ()) if str(c).strip()]
                     last_ecd = self._last_ebb_cd.get((grp_key, "GROUP_EBB_WARN"), 0.0)
                     if (now_ts - last_ecd) < 600.0:
+                        # 群体退潮冷却期内继续同步刷新成员代码抑制表，防止第 2 帧起个股退潮穿透轰炸
+                        if sec and sec != "重点关注主线":
+                            self._group_ebb_suppressed_sectors.setdefault(sec, last_ecd)
+                        for _ec in evt_codes:
+                            self._group_ebb_suppressed_codes.setdefault(_ec, last_ecd)
+                        has_break_or_group_ebb = True
                         continue
-                    sec = str(evt.get("sector") or "主线关注")
                     cnt = int(evt.get("count") or 2)
                     names_cn = str(evt.get("names_cn") or evt.get("name") or "")
                     avg_vb = float(evt.get("avg_vwap_bias") or 0.0)
@@ -244,14 +263,19 @@ class CatcherBroadcaster:
                         self._last_any_dispatch_ts = now_ts
                         self._bump_channel("GROUP_EBB_WARN")
                         sent.append(rec)
-                        group_ebb_sectors.add(sec)
+                        if sec and sec != "重点关注主线":
+                            self._group_ebb_suppressed_sectors[sec] = now_ts
+                        for _ec in evt_codes:
+                            self._group_ebb_suppressed_codes[_ec] = now_ts
                         has_break_or_group_ebb = True
                 elif ekind in ("EBB_BREAK_WARN", "EBB_EARLY_WARN"):
                     ecode = str(evt.get("code") or "").zfill(6)
                     if not ecode:
                         continue
                     esec = str(evt.get("sector") or "")
-                    if esec and esec in group_ebb_sectors:
+                    sec_sup_ts = self._group_ebb_suppressed_sectors.get(esec, 0.0) if esec else 0.0
+                    code_sup_ts = self._group_ebb_suppressed_codes.get(ecode, 0.0)
+                    if (sec_sup_ts and (now_ts - sec_sup_ts) < 600.0) or (code_sup_ts and (now_ts - code_sup_ts) < 600.0):
                         self._bump_suppressed(ekind)
                         continue
                     cd_sec = 900.0 if ekind == "EBB_BREAK_WARN" else 1200.0
@@ -267,7 +291,8 @@ class CatcherBroadcaster:
                     e_fs = float(getattr(item_e, "sector_follow_strength", 0.0) or 0.0) if item_e is not None else 0.0
                     if ekind == "EBB_BREAK_WARN":
                         reason = f"退潮破位警报，{ename}({ecode})跌破均线{vb:+.1f}%，今日涨幅{dp:+.1f}%，{ebb_rsn}，注意及时防守"
-                        sc, wr, hi, tier_r = 93.0, "破位退潮", True, 1
+                        # 独占 tier_r=0，确保防守破位警报永远优先于 G4 买点信号，不被 Top-2 截断误杀
+                        sc, wr, hi, tier_r = 93.0, "破位退潮", True, 0
                         has_break_or_group_ebb = True
                     else:
                         reason = f"高位退潮预警，{ename}({ecode})距均{vb:+.1f}%，{ebb_rsn}，注意分批锁盈"
@@ -456,7 +481,9 @@ class CatcherBroadcaster:
                             self._last_ebb_cd[(code_d, kind)] = now_ts
                         self._last_stock_cd[code_d] = now_ts
                         self._last_any_dispatch_ts = now_ts
-                        self._last_non_p0_dispatch_ts = now_ts
+                        # 仅当高优/核心梯度信号 (tier_r <= 2) 实际下发时刷新跨批节流锚点，避免低优 G2 观察把 3 秒后的 G3 主线龙头吞掉
+                        if tier_r <= 2:
+                            self._last_non_p0_dispatch_ts = now_ts
                         if payload["mark_ledger"]:
                             eng.ledger.mark_broadcast(code_d, kind, now_ts)
                         self._bump_channel(kind)
@@ -508,11 +535,14 @@ class CatcherBroadcaster:
             n = len(pool)
             picked = None
             picked_idx = -1
+            picked_step_level = 0
             for step in range(n):
                 idx = (self._rotation_cursor + step) % n
                 cand = pool[idx]
                 code = str(cand["code"]).zfill(6)
-                last_cd = max(self._last_stock_cd.get(code, 0.0), float(cand.get("last_broadcast_ts", 0.0)))
+                cand_bc_ts = float(cand.get("last_broadcast_ts", 0.0) or 0.0)
+                same_day_bc = cand_bc_ts if (cand_bc_ts > 0 and today_str(cand_bc_ts) == day) else 0.0
+                last_cd = max(self._last_stock_cd.get(code, 0.0), same_day_bc)
                 # 若多日股突破 3/6/9% 整数台阶可缩短半数冷却
                 step_level = int(max(0.0, float(cand.get("last_seen_pct", 0.0))) // 3)
                 prev_step = self._last_multiday_step.get(code, 0)
@@ -520,12 +550,11 @@ class CatcherBroadcaster:
                 if (now_ts - last_cd) >= eff_cd:
                     picked = cand
                     picked_idx = idx
-                    self._last_multiday_step[code] = step_level
+                    picked_step_level = step_level
                     break
             if picked is None:
                 return None
 
-            self._rotation_cursor = (picked_idx + 1) % n
             code = str(picked["code"]).zfill(6)
             name = str(picked.get("name") or code)
             days_tracked = int(picked.get("days_tracked", 1))
@@ -564,6 +593,8 @@ class CatcherBroadcaster:
             )
             if rec is not None:
                 rec["kind"] = "HOT_RANK_ROTATION"
+                self._rotation_cursor = (picked_idx + 1) % n
+                self._last_multiday_step[code] = picked_step_level
                 self._last_stock_cd[code] = now_ts
                 self._last_rotation_global_ts = now_ts
                 self._last_any_dispatch_ts = now_ts

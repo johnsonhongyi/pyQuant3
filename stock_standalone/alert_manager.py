@@ -201,11 +201,13 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
             # ⚡ [FIX] 处理 __ALL__ 全局取消标记 (大盘整点播报豁免 __ALL__ 误杀)
             if (not is_protected) and msg_t <= cancelled_before:
                 worker_log(f"Global cancel (__ALL__): skipping {key}")
+                _voice_receipt(feedback_queue, item, 'CANCELLED', key, reason='global_cancel')
                 # 只跳过关闭前入队的消息，下一轮无需等待队列空闲。
                 continue
             if key and key in cancelled_set:
                 worker_log(f"Skipping cancelled item: {key}")
                 cancelled_set.discard(key)
+                _voice_receipt(feedback_queue, item, 'CANCELLED', key, reason='key_cancel')
                 continue
 
             # ⭐ JIT (Just-In-Time) Check: Drain again in case cancellation arrived while waiting
@@ -213,10 +215,12 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
             # ⚡ [FIX] 再次检查 __ALL__
             if (not is_protected) and msg_t <= cancelled_before:
                 worker_log(f"JIT Global cancel: skipping {key}")
+                _voice_receipt(feedback_queue, item, 'CANCELLED', key, reason='jit_global_cancel')
                 continue
             if key and key in cancelled_set:
                 worker_log(f"JIT Skip: {key}")
                 cancelled_set.discard(key)
+                _voice_receipt(feedback_queue, item, 'CANCELLED', key, reason='jit_key_cancel')
                 continue
 
             # 3.5 新鲜度 TTL 保护：积压过久的语音不再滞后播报，防止语音与盘面脱节
@@ -250,6 +254,7 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                 if current_state:
                     current_state['key'] = ""
                     current_state['protected'] = False
+                _voice_receipt(feedback_queue, item, 'CANCELLED', key, reason='final_global_cancel')
                 continue
             if key and key in cancelled_set:
                 worker_log(f"Final JIT Skip: {key}")
@@ -257,6 +262,7 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                     current_state['key'] = ""
                     current_state['protected'] = False
                 cancelled_set.discard(key)
+                _voice_receipt(feedback_queue, item, 'CANCELLED', key, reason='final_key_cancel')
                 continue
 
             # ⭐ 联动核心 2：存在性核验 (若窗口同步明确晚于入队且该股已不在活跃窗口，跳过过期播报)
@@ -330,7 +336,11 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
                         if not stop_event.is_set():
                             _voice_receipt(feedback_queue, item, 'START', key)
                             started = True
-                            speak_timeout = max(18.0, min(30.0, len(safe_msg) * 0.45 + 5.0)) if is_protected else 8.0
+                            speak_timeout = (
+                                max(18.0, min(30.0, len(safe_msg) * 0.45 + 5.0))
+                                if is_protected
+                                else max(8.0, min(18.0, len(safe_msg) * 0.35 + 3.0))
+                            )
                             try:
                                 status = _speak_sapi(
                                     speaker, safe_msg, stop_event, interrupt_event,
@@ -581,6 +591,11 @@ class AlertManager:
             if self.enabled and self.voice_enabled:
                 self._track_session_code(message, key)
                 self._do_send_alert(message, priority, key, deadline=deadline, receipt=receipt)
+            else:
+                try:
+                    receipt('CANCELLED', time.time(), deadline, 'voice_disabled')
+                except Exception:
+                    pass
         else:
             self.send_alert(message, priority=priority)
 
@@ -814,9 +829,14 @@ class AlertManager:
     def _do_send_alert(self, message: str, priority: int = 2, key: Optional[str] = None, cooldown: int = 0,
                        *, deadline=None, receipt=None):
         """实际的消息分发与记录逻辑"""
-        if self.stop_event.is_set():
-            return
         now = time.time()
+        if self.stop_event.is_set():
+            if receipt is not None:
+                try:
+                    receipt('CANCELLED', now, deadline, 'manager_stopped')
+                except Exception:
+                    pass
+            return
         if receipt is not None and deadline is not None and now > deadline:
             receipt('TIMEOUT', now, deadline, 'enqueue_deadline')
             return
@@ -866,7 +886,17 @@ class AlertManager:
                     if dropped is not None and dropped_priority < priority:
                         self.voice_queue.put_nowait(dropped)
                         self._log_voice_overflow("kept higher-priority alert; skipped new alert", key)
+                        if receipt is not None:
+                            try:
+                                receipt('CANCELLED', now, deadline, 'queue_full_lower_priority')
+                            except Exception:
+                                pass
                         return
+                    if isinstance(dropped, dict) and callable(dropped.get('receipt')):
+                        try:
+                            dropped['receipt']('CANCELLED', now, dropped.get('deadline'), 'queue_evicted')
+                        except Exception:
+                            pass
                     self._log_voice_overflow(f"replaced queued alert (priority={dropped_priority})", key)
 
                 item = {
@@ -900,6 +930,11 @@ class AlertManager:
                 if receipt is not None:
                     receipt('FAILED', now, deadline, 'enqueue_error')
                 logger.exception("Voice enqueue failed for %s", key)
+        elif receipt is not None:
+            try:
+                receipt('CANCELLED', now, deadline, 'worker_unavailable')
+            except Exception:
+                pass
 
 # 单例助手
 def get_alert_manager():
