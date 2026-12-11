@@ -1015,6 +1015,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("📊 策略信号仪表盘")
+        self._last_window_title = "📊 策略信号仪表盘"
         self.setMinimumSize(400, 300)
         
         # 数据缓存
@@ -4810,10 +4811,11 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                 tbl = self.tables.get(tab_name)
                 return tbl.rowCount() if tbl else 0
 
+            breakdown_count = get_row_count("结构破位")
             self.cards["follow"].setText(str(get_row_count("跟单信号")))
             self.cards["breakout"].setText(str(get_row_count("突破加速")))
             self.cards["risk"].setText(str(get_row_count("卖点预警")))
-            self.cards["breakdown"].setText(str(get_row_count("结构破位")))
+            self.cards["breakdown"].setText(str(breakdown_count))
             self.cards["v_reversal"].setText(str(get_row_count("V型反转")))
             self.cards["other"].setText(str(get_row_count("其它信号")))
             for key, name in {'follow': '跟单信号', 'breakout': '突破加速',
@@ -4928,6 +4930,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             
             if hasattr(self, 'temp_bar'):
                 self.temp_bar.setValue(int(temp_val))
+            handle_summary = f"信号·{status}{temp_val:.1f}°C · 破位{breakdown_count}"
         else:
             # 3. 降级使用信号比例计算 (修正以匹配专业风格)
             temp_status = "冰点"
@@ -4945,6 +4948,13 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             self.temp_label.setStyleSheet(f"color: {color}; font-weight: bold;")
             if hasattr(self, 'temp_bar'): 
                 self.temp_bar.setValue(min(100, int(ratio * 40)))
+            handle_summary = (
+                f"信号·{temp_status} · 破位{breakdown_count}"
+                if (ratio > 0 or breakdown_count > 0 or total > 0)
+                else ""
+            )
+
+        self._update_dock_window_title(handle_summary)
 
         # 更新指数网格 (独立于信号数)
         indices_data = self._market_stats.get('indices', [])
@@ -4983,6 +4993,14 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             f"查询:{query_counts['raw']['全部信号']}条/{query_counts['stocks']}股 "
             f"卡片:{query_counts['counts']['全部信号']}{query_counts['unit']} 显示:{total_cnt}行 | "
             f"保留:{len(self._all_events)}/5000条（次数为累计触发）")
+
+    def _update_dock_window_title(self, summary: str = "") -> None:
+        """同步窗口标题与磁吸把手展示，突出市场温度与结构破位数据。"""
+        base_title = "📊 策略信号仪表盘"
+        new_title = f"{base_title} | {summary}" if summary else base_title
+        if new_title != getattr(self, "_last_window_title", None):
+            self._last_window_title = new_title
+            self.setWindowTitle(new_title)
 
     def update_market_stats(self, stats: dict):
         try:
@@ -5842,6 +5860,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         
         # 5. 刷新下拉框计数
         self._refresh_type_filter_items()
+        self._update_dock_window_title("")
         self.status_label.setText("📊 信号面板已重置，等待新行情数据流入...")
         logger.info("SignalDashboard: User manual reset triggered.")
 

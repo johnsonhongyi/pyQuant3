@@ -1321,4 +1321,56 @@ def test_dock_handle_live_title_stats_sync_for_all_dialogs(qapp, dock_config):
         qapp.processEvents()
 
 
+def test_signal_dashboard_dock_handle_shows_temp_and_breakdown(qapp, monkeypatch, dock_config):
+    """验证 TK 信号面板磁吸隐藏后，把手实时同步市场温度与结构破位数据。"""
+    import signal_dashboard_panel as sdp_mod
+    from signal_bus import BusEvent, SignalBus
+    from datetime import datetime
+
+    monkeypatch.setattr(sdp_mod, "WINDOW_CONFIG_FILE", dock_config)
+    monkeypatch.setattr(sdp_mod.VolumeDetailsDialog, "_load_stays_on_top", lambda self: False)
+    monkeypatch.setattr(sdp_mod.VolumeDetailsDialog, "load_window_position_qt", lambda *a, **k: None)
+    monkeypatch.setattr(sdp_mod.SignalDashboardPanel, "load_window_position_qt", lambda *a, **k: None)
+    for name in ("_load_alert_history", "_setup_bus_connection", "_save_alert_history",
+                 "_save_ui_state", "_restore_ui_state"):
+        monkeypatch.setattr(sdp_mod.SignalDashboardPanel, name, lambda *a, **k: None)
+
+    panel = sdp_mod.SignalDashboardPanel()
+    try:
+        panel.show()
+        dock = panel._magnetic_dock
+        sx, sy, _, _ = dock.get_screen_area().safe_rect
+        panel.setGeometry(sx + 40, sy + 4, 520, 320)
+        panel._detect_and_snap()
+        panel.hide_to_edge()
+        qapp.processEvents()
+
+        assert panel.is_hidden_state is True
+        assert dock.handle is not None and dock.handle.isVisible()
+        assert dock.handle._title == "信号面板"
+
+        panel._all_events.append(
+            BusEvent(
+                event_type=SignalBus.EVENT_RISK,
+                timestamp=datetime.now(),
+                source="test",
+                payload={"code": "688702", "name": "盛科通信", "pattern": "SBC-Breakdown", "detail": "结构破位"},
+            )
+        )
+        panel.update_market_stats({"up": 1633, "down": 3760, "temperature": 29.0})
+        qapp.processEvents()
+
+        assert dock.handle._title == "信号·低迷29.0°C · 破位1"
+        assert dock.handle._stats == ""
+
+        panel._update_dock_window_title("")
+        qapp.processEvents()
+        assert dock.handle._title == "信号面板"
+    finally:
+        panel.stop()
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+
 
