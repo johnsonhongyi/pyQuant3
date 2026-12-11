@@ -2241,7 +2241,7 @@ class HotPoolState:
                         name=stock_name,
                         reason=alert_reason,
                         score=float(alert.get("watch_score") or 0.0),
-                        is_force=True,
+                        is_force=False,
                         source="梯度热榜",
                         alert_only=True,
                     )
