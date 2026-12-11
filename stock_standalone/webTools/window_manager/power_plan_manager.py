@@ -175,8 +175,18 @@ def build_lowpower_settings(vendor: str, max_cpu_pct: int = 50) -> List[Tuple[st
 
 
 def _setting_exists(guid: str, sub: str, setting: str) -> bool:
+    return get_setting_values(guid, sub, setting) is not None
+
+
+def get_setting_values(guid: str, sub: str, setting: str) -> Optional[List[int]]:
+    """读取单个设置 [AC, DC]；设置在本机不存在时返回 None（支持别名与 GUID）"""
     rc, out = run_powercfg(["/q", guid, sub, setting])
-    return rc == 0 and bool(out.strip()) and ("GUID" in out)
+    if rc != 0:
+        return None
+    for items in parse_powercfg_q(out).values():
+        for v in items.values():
+            return v
+    return None
 
 
 def apply_settings_to_plan(guid: str, settings: List[Tuple[str, str, int, int]]) -> Dict[str, List[str]]:
@@ -457,6 +467,185 @@ def restore_backup(path: str, activate: bool = True, allow_uac: bool = False) ->
 
 
 # ==============================================================================
+# 平台识别与自适应优化配置（节能 / 高性能 两套方案，按平台取值，而非一味拉满或压到底）
+# ==============================================================================
+G_PROC = "54533251-82be-4824-96c1-47b60b740d00"
+G_PCIE = "501a4d13-42af-4429-9fd1-a8218c268e20"
+G_USB = "2a737441-1930-4402-8d77-b2bebba308a3"
+G_DISK = "0012ee47-9041-4b5d-9b77-535fba8b1442"
+G_WIFI = "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1"
+G_VIDEO = "7516b95f-f776-4464-8c53-06167f40cc99"
+
+BOOST_LABELS = {0: "禁用", 1: "启用", 2: "积极", 3: "高效启用", 4: "高效积极", 5: "积极(保障)", 6: "高效积极(保障)"}
+ASPM_LABELS = {0: "关闭", 1: "适度节电", 2: "最大节电"}
+USB_LABELS = {0: "禁用", 1: "启用"}
+COOL_LABELS = {0: "被动", 1: "主动"}
+WIFI_LABELS = {0: "最大性能", 1: "低节电", 2: "中等节电", 3: "最大节电"}
+
+
+def _read_reg(path: str, name: str) -> str:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as k:
+            return str(winreg.QueryValueEx(k, name)[0]).strip()
+    except Exception:
+        return ""
+
+
+def _detect_gpus() -> List[str]:
+    names = []
+    try:
+        import winreg
+        base = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as k:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(k, i)
+                except OSError:
+                    break
+                i += 1
+                if not sub.isdigit():
+                    continue
+                n = _read_reg(base + "\\" + sub, "DriverDesc")
+                if n and n not in names:
+                    names.append(n)
+    except Exception:
+        pass
+    return names
+
+
+def _has_battery() -> bool:
+    try:
+        class SPS(ctypes.Structure):
+            _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte), ("BatteryLifePercent", ctypes.c_ubyte),
+                        ("SystemStatusFlag", ctypes.c_ubyte), ("BatteryLifeTime", wintypes.DWORD), ("BatteryFullLifeTime", wintypes.DWORD)]
+        s = SPS()
+        ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s))
+        return s.BatteryFlag != 128 and s.BatteryFlag != 255
+    except Exception:
+        return False
+
+
+def detect_platform() -> Dict[str, Any]:
+    """识别平台特征，用于自适应推荐"""
+    vendor = detect_cpu_vendor()
+    cpu_name = _read_reg(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString") or platform.processor()
+    threads = os.cpu_count() or 1
+    gpus = _detect_gpus()
+    dgpu = [g for g in gpus if any(x in g.lower() for x in ("nvidia", "geforce", "rtx", "gtx", "radeon rx", "arc "))]
+    n = cpu_name.lower()
+    hybrid = False
+    if vendor == "intel":
+        # 12 代及以后(含 Core Ultra)为 P+E 混合架构
+        hybrid = bool(re.search(r"1[2-9]th gen|core\(tm\) ultra|i[3579]-1[2-9]\d{3}", n))
+    high_power_cpu = bool(re.search(r"\d{4}hx|\d{4}hk|\d{5}h[xk]|\bhx\b|\d{4}x3d|-1[2-9]\d{3}h[kx]", n)) or threads >= 24
+    return {
+        "vendor": vendor, "cpu": cpu_name, "threads": threads, "laptop": _has_battery(),
+        "gpus": gpus, "dgpu": dgpu, "hybrid": hybrid, "high_power_cpu": high_power_cpu,
+    }
+
+
+def build_tweak_catalog(pf: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """按平台生成优化项目录。每项给出 eco(节能)/perf(高性能) 两套 (AC, DC) 推荐值与理由。
+    设计原则：节能不压到底、高性能不拉满，都保留响应性与散热余量。"""
+    big = pf.get("high_power_cpu") or pf.get("threads", 8) >= 16
+    laptop = pf.get("laptop", False)
+    hybrid = pf.get("hybrid", False)
+    vendor = pf.get("vendor", "other")
+    eco_max = (70, 60) if big else (85, 75)
+    cat = [
+        dict(key="cpu_max", sub=G_PROC, setting="bc5038f7-23e0-4960-96da-33abaf5935ec", title="最大处理器状态", unit="%",
+             eco=eco_max, perf=(100, 100),
+             why=("多核/高功耗处理器在轻负载下限制上限几乎感知不到卡顿，却能明显降低峰值功耗和发热" if big
+                  else "适度限制上限可降低热量，不建议低于 80%")),
+        dict(key="cpu_min", sub=G_PROC, setting="893dee8e-2bef-41e0-89c6-b55d0929964c", title="最小处理器状态", unit="%",
+             eco=(5, 5), perf=(10 if vendor == "amd" else 20, 5),
+             why="节能让空闲时降到最低频；高性能适度抬高最低频减少唤醒延迟，不设 100% 避免空闲也高频耗电"),
+        dict(key="boost", sub=G_PROC, setting="be337238-0d82-4146-a960-4f3749d470c7", title="处理器性能提升模式(睦频)", labels=BOOST_LABELS,
+             eco=(3, 0 if laptop else 3), perf=(4, 3),
+             why="节能用「高效启用」仅在有收益时睦频；高性能用「高效积极」，比「积极」更省电且性能差很小"),
+        dict(key="epp", sub=G_PROC, setting="36687f9e-e3a5-4dbf-b1dc-15eb381c6863", title="处理器能效偏好(EPP)", unit="",
+             eco=(75, 85), perf=(25, 40),
+             why="数值越大越偏向节能。节能取 75~85、高性能取 25~40，不走极端 0/100，兼顾响应与功耗"),
+    ]
+    if vendor == "intel" and hybrid:
+        cat.append(dict(key="epp1", sub=G_PROC, setting="36687f9e-e3a5-4dbf-b1dc-15eb381c6864", title="能效核(E-Core)能效偏好", unit="",
+                        eco=(80, 90), perf=(40, 50), why="Intel 混合架构：让后台任务更多落在能效核上"))
+    cat += [
+        dict(key="cpmin", sub=G_PROC, setting="0cc5b647-c1df-4637-891a-dec35c318583", title="最小已停放核心数", unit="%",
+             eco=(5, 5), perf=(25 if big else 50, 25 if big else 50),
+             why="节能允许大部分核心停放；高性能保留一部分核心在线，减少突发负载时的唤醒延迟"),
+        dict(key="cool", sub=G_PROC, setting="94d3a615-a899-4ac5-ae2b-e4d8f634367f", title="系统散热方式", labels=COOL_LABELS,
+             eco=(0, 0), perf=(1, 1), why="节能优先降频再转风扇(更安静)；高性能优先风扇散热避免降频"),
+        dict(key="aspm", sub=G_PCIE, setting="ee12f906-d277-404b-b6da-e5fa1a576df5", title="PCIe 链路状态电源管理", labels=ASPM_LABELS,
+             eco=(2, 2), perf=(1, 2), why="节能用最大节电；高性能(插电)用适度节电，在延迟与功耗间折中"),
+        dict(key="usb", sub=G_USB, setting="48e6b7a6-50f5-4782-a5d4-53bb8f07e226", title="USB 选择性挂起", labels=USB_LABELS,
+             eco=(1, 1), perf=(0, 1), why="高性能插电时关闭挂起，避免键鼠/采集设备偶发断连与唤醒延迟"),
+        dict(key="disk", sub=G_DISK, setting="6738e2c4-e8a5-4a42-b16a-e040e769756e", title="关闭硬盘等待(秒,0=从不)", unit="秒",
+             eco=(1200, 600), perf=(0, 1200), why="SSD 空闲自身功耗很低，节能设 20 分钟；高性能插电不关闭避免唤醒卡顿"),
+        dict(key="wifi", sub=G_WIFI, setting="12bbebe6-58d6-4636-95bb-3217ef867c1a", title="无线网卡省电模式", labels=WIFI_LABELS,
+             eco=(1, 2), perf=(0, 1), why="7x24 需保持网络稳定，节能模式仅用「低节电」，不使用「最大节电」以免掉线/延迟抖动"),
+        dict(key="video", sub=G_VIDEO, setting="3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", title="关闭显示器(秒)", unit="秒",
+             eco=(600, 300), perf=(1800, 600), why="黑屏省电；节能 10 分钟关屏，高性能 30 分钟，可按习惯调整"),
+    ]
+    return cat
+
+
+def platform_advice(pf: Dict[str, Any]) -> List[str]:
+    """基于平台特征给出文字建议(含电源计划之外的硬件/系统层面)"""
+    tips = []
+    v = pf.get("vendor")
+    if pf.get("high_power_cpu"):
+        tips.append("高功耗多核 CPU：空闲底噪本身偏高，节能方案会较明显限制最大处理器状态和睦频，轻负载基本无感。")
+    if v == "amd":
+        tips.append("AMD 平台：确认已安装最新芯片组驱动(含 AMD Power Plan/PPM 驱动)，否则 EPP 与睦频策略可能不生效。")
+    elif v == "intel":
+        tips.append("Intel 平台：确认已安装 Intel DPTF/芯片组驱动；" + ("混合架构已额外提供能效核偏好设置。" if pf.get("hybrid") else ""))
+    if pf.get("dgpu"):
+        tips.append("检测到独立显卡(" + "、".join(pf["dgpu"]) + ")：若外接显示器直连独显，独显无法断电；否则建议在厂商软件/BIOS 中选「混合/集显」模式。")
+    if pf.get("laptop"):
+        tips.append("笔记本 7x24 插电运行：建议在厂商软件开启电池保养/限充模式(约 80%)，减少满电发热与电池老化。")
+    else:
+        tips.append("台式机：DC(电池)侧设置不起作用，仅 AC 值会生效。")
+    tips.append("7x24 服务型机器：不建议把无线网卡设为最大节电，也不建议开启睡眠/混合睡眠。")
+    return tips
+
+
+def fmt_value(tw: Dict[str, Any], v: Optional[int]) -> str:
+    if v is None:
+        return "-"
+    lab = tw.get("labels")
+    if lab:
+        return f"{lab.get(v, v)}"
+    return f"{v}{tw.get('unit', '')}"
+
+
+def read_current_values(guid: str, catalog: List[Dict[str, Any]]) -> Dict[str, Optional[List[int]]]:
+    return {tw["key"]: get_setting_values(guid, tw["sub"], tw["setting"]) for tw in catalog}
+
+
+def apply_tweaks_to_new_plan(base_guid: str, plan_name: str, items: List[Tuple[str, str, int, int]]) -> Tuple[Optional[str], List[str], List[str]]:
+    """基于 base_guid 复制出(或复用同名)新计划并应用勾选项，不改动原计划。返回 (新 GUID, 已应用, 已跳过)"""
+    ex = next((p for p in list_plans() if p["name"] == plan_name), None)
+    if ex:
+        new = ex["guid"]
+    else:
+        rc, out = run_powercfg(["/duplicatescheme", base_guid])
+        m = GUID_RE.search(out)
+        if rc != 0 or not m:
+            return None, [], [f"复制失败: {out.strip()}"]
+        new = m.group(1).lower()
+        run_powercfg(["/changename", new, plan_name, "由桌面管理器按平台自适应生成"])
+    applied, skipped = [], []
+    for sub, setting, ac, dc in items:
+        r1, _ = run_powercfg(["/setacvalueindex", new, sub, setting, str(ac)])
+        r2, _ = run_powercfg(["/setdcvalueindex", new, sub, setting, str(dc)])
+        (applied if r1 == 0 and r2 == 0 else skipped).append(setting)
+    return new, applied, skipped
+
+
+# ==============================================================================
 # 调度决策（纯函数，便于测试）
 # ==============================================================================
 def _parse_hhmm(s: str, default: Tuple[int, int]) -> Tuple[int, int]:
@@ -622,6 +811,9 @@ if _HAS_QT:
             b_create = QPushButton("🛠 创建/更新低功耗计划")
             b_create.clicked.connect(self._do_create_low)
             h2.addWidget(b_create)
+            b_opt = QPushButton("🎯 平台自适应优化...")
+            b_opt.clicked.connect(self._open_optimizer)
+            h2.addWidget(b_opt)
             h2.addStretch(1)
             v2.addLayout(h2)
             lay.addWidget(g2)
@@ -718,6 +910,17 @@ if _HAS_QT:
                 self.lst_backups.addItem(f"{b.get('time','')}  {b.get('name','')}  [{b.get('vendor','')}]  {b.get('note','')}")
                 self.lst_backups.item(self.lst_backups.count() - 1).setData(Qt.ItemDataRole.UserRole, b.get("path"))
 
+        def _open_optimizer(self):
+            def created(prof, guid):
+                self._refresh_all()
+                cbo = self.cbo_low if prof == "eco" else self.cbo_normal
+                for i in range(cbo.count()):
+                    if str(cbo.itemData(i)).lower() == guid:
+                        cbo.setCurrentIndex(i)
+                self._log(f"✅ 已生成{'节能' if prof == 'eco' else '高性能'}优化计划，已选为{'低功耗' if prof == 'eco' else '常规'}计划，点「保存并应用」生效")
+            self._opt_dlg = PowerOptimizeDialog(self.cbo_normal.currentData(), created, self)
+            self._opt_dlg.exec()
+
         def _do_backup(self):
             guid = get_active_scheme_guid()
             if not guid:
@@ -777,3 +980,116 @@ if _HAS_QT:
                 self._log("✅ 已保存并应用")
             else:
                 self._log("❌ 保存失败")
+
+
+    class PowerOptimizeDialog(QDialog):
+        """平台自适应优化：节能 / 高性能 两套推荐，可勾选后一键生成新计划(不改动原计划)"""
+
+        def __init__(self, base_guid: Optional[str], on_created=None, parent=None):
+            super().__init__(parent)
+            from PyQt6.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
+            self._QTableWidgetItem = QTableWidgetItem
+            self.on_created = on_created
+            self.base_guid = base_guid or get_active_scheme_guid()
+            self.pf = detect_platform()
+            self.catalog = build_tweak_catalog(self.pf)
+            self.current: Dict[str, Optional[List[int]]] = {}
+            self.setWindowTitle("🎯 平台自适应电源优化")
+            self.resize(900, 560)
+            self.setStyleSheet("QDialog{background:#0f172a;color:#e2e8f0;}QLabel,QCheckBox{color:#e2e8f0;}"
+                               "QPushButton{background:#1e40af;color:white;padding:5px 12px;border-radius:4px;}"
+                               "QTableWidget{background:#1e293b;color:#e2e8f0;gridline-color:#334155;}"
+                               "QHeaderView::section{background:#334155;color:#e2e8f0;}"
+                               "QComboBox,QPlainTextEdit{background:#1e293b;color:#e2e8f0;}")
+            lay = QVBoxLayout(self)
+            pf = self.pf
+            lay.addWidget(QLabel(
+                f"平台: {pf['cpu']}  |  {pf['vendor'].upper()}  |  {pf['threads']} 线程  |  "
+                f"{'笔记本' if pf['laptop'] else '台式机'}  |  显卡: {'、'.join(pf['gpus']) or '未知'}"))
+            adv = QPlainTextEdit()
+            adv.setReadOnly(True)
+            adv.setMaximumHeight(110)
+            adv.setPlainText("\n".join("• " + t for t in platform_advice(pf)))
+            lay.addWidget(adv)
+
+            h = QHBoxLayout()
+            h.addWidget(QLabel("优化目标:"))
+            self.cbo_profile = QComboBox()
+            self.cbo_profile.addItem("🌿 节能优化(闲置/7x24 低功耗，保留响应)", "eco")
+            self.cbo_profile.addItem("🚀 高性能优化(交易/高负载，不拉满、保留能效)", "perf")
+            self.cbo_profile.currentIndexChanged.connect(self._fill)
+            h.addWidget(self.cbo_profile, 1)
+            lay.addLayout(h)
+
+            self.tbl = QTableWidget(0, 5)
+            self.tbl.setHorizontalHeaderLabels(["应用", "项目", "当前值 (AC / DC)", "推荐值 (AC / DC)", "说明"])
+            hh = self.tbl.horizontalHeader()
+            hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+            self.tbl.setColumnWidth(0, 50)
+            self.tbl.setColumnWidth(1, 200)
+            self.tbl.setColumnWidth(2, 140)
+            self.tbl.setColumnWidth(3, 140)
+            self.tbl.verticalHeader().setVisible(False)
+            lay.addWidget(self.tbl, 1)
+
+            self.lbl_status = QLabel("")
+            lay.addWidget(self.lbl_status)
+            hb = QHBoxLayout()
+            self.chk_activate = QCheckBox("生成后立即激活")
+            hb.addWidget(self.chk_activate)
+            hb.addStretch(1)
+            b = QPushButton("✨ 生成优化计划(基于当前常规计划，不改动原计划)")
+            b.setStyleSheet("background:#16a34a;")
+            b.clicked.connect(self._apply)
+            hb.addWidget(b)
+            lay.addLayout(hb)
+
+            self.current = read_current_values(self.base_guid, self.catalog) if self.base_guid else {}
+            self._fill()
+
+        def _fill(self):
+            Item = self._QTableWidgetItem
+            prof = self.cbo_profile.currentData()
+            self.tbl.setRowCount(0)
+            for tw in self.catalog:
+                cur = self.current.get(tw["key"])
+                r = self.tbl.rowCount()
+                self.tbl.insertRow(r)
+                rec = tw[prof]
+                chk = Item()
+                supported = cur is not None
+                chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled if supported else Qt.ItemFlag.NoItemFlags)
+                chk.setCheckState(Qt.CheckState.Checked if supported and cur != list(rec) else Qt.CheckState.Unchecked)
+                self.tbl.setItem(r, 0, chk)
+                self.tbl.setItem(r, 1, Item(tw["title"]))
+                cur_s = f"{fmt_value(tw, cur[0])} / {fmt_value(tw, cur[1])}" if cur else "本机不支持"
+                self.tbl.setItem(r, 2, Item(cur_s))
+                self.tbl.setItem(r, 3, Item(f"{fmt_value(tw, rec[0])} / {fmt_value(tw, rec[1])}"))
+                self.tbl.setItem(r, 4, Item(tw["why"]))
+                self.tbl.item(r, 1).setData(Qt.ItemDataRole.UserRole, tw["key"])
+            self.lbl_status.setText("已勾选与当前值不同的项目；本机不支持的项目自动置灰。")
+
+        def _apply(self):
+            prof = self.cbo_profile.currentData()
+            by_key = {tw["key"]: tw for tw in self.catalog}
+            items = []
+            for r in range(self.tbl.rowCount()):
+                if self.tbl.item(r, 0).checkState() == Qt.CheckState.Checked:
+                    tw = by_key[self.tbl.item(r, 1).data(Qt.ItemDataRole.UserRole)]
+                    ac, dc = tw[prof]
+                    items.append((tw["sub"], tw["setting"], int(ac), int(dc)))
+            if not items:
+                QMessageBox.information(self, "优化", "没有勾选任何项目")
+                return
+            name = "管理器-节能优化" if prof == "eco" else "管理器-高性能优化"
+            if self.base_guid:
+                backup_plan(self.base_guid, "优化前自动备份", f"生成 {name} 前")
+            new, ok, bad = apply_tweaks_to_new_plan(self.base_guid or BALANCED_GUID, name, items)
+            if not new:
+                self.lbl_status.setText("❌ 生成失败: " + "; ".join(bad))
+                return
+            if self.chk_activate.isChecked():
+                set_active_scheme_guid(new)
+            self.lbl_status.setText(f"✅ 已生成计划「{name}」: 成功 {len(ok)} 项，跳过 {len(bad)} 项")
+            if self.on_created:
+                self.on_created(prof, new)

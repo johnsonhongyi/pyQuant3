@@ -102,5 +102,39 @@ class TestStoreAndParse(unittest.TestCase):
         self.assertIn(g, [p["guid"] for p in ppm.list_plans()])
 
 
+class TestOptimizer(unittest.TestCase):
+    PF_BIG = {"vendor": "amd", "threads": 32, "laptop": True, "high_power_cpu": True, "hybrid": False, "dgpu": ["NVIDIA"], "gpus": []}
+    PF_SMALL = {"vendor": "intel", "threads": 8, "laptop": True, "high_power_cpu": False, "hybrid": True, "dgpu": [], "gpus": []}
+
+    def test_catalog_adaptive(self):
+        big = {t["key"]: t for t in ppm.build_tweak_catalog(self.PF_BIG)}
+        small = {t["key"]: t for t in ppm.build_tweak_catalog(self.PF_SMALL)}
+        self.assertLess(big["cpu_max"]["eco"][0], small["cpu_max"]["eco"][0])   # 大核数节能限制更强
+        self.assertNotIn("epp1", big)
+        self.assertIn("epp1", small)                                              # Intel 混合架构额外项
+
+    def test_not_extreme(self):
+        for pf in (self.PF_BIG, self.PF_SMALL):
+            for t in ppm.build_tweak_catalog(pf):
+                if t["key"] == "epp":
+                    self.assertGreater(t["perf"][0], 0)       # 高性能不取 0
+                    self.assertLess(t["eco"][0], 100)         # 节能不取 100
+                if t["key"] == "wifi":
+                    self.assertLess(t["eco"][0], 3)           # 7x24 不用网卡最大节电
+
+    def test_advice_and_fmt(self):
+        self.assertTrue(ppm.platform_advice(self.PF_BIG))
+        tw = {"labels": ppm.BOOST_LABELS}
+        self.assertEqual(ppm.fmt_value(tw, 3), "高效启用")
+        self.assertEqual(ppm.fmt_value({"unit": "%"}, 50), "50%")
+
+    def test_real_platform_and_values(self):
+        pf = ppm.detect_platform()
+        self.assertIn(pf["vendor"], ("amd", "intel", "other"))
+        cat = ppm.build_tweak_catalog(pf)
+        cur = ppm.read_current_values(ppm.get_active_scheme_guid(), cat)
+        self.assertIsNotNone(cur["cpu_max"])
+
+
 if __name__ == "__main__":
     unittest.main()
