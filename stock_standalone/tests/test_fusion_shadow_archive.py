@@ -176,3 +176,40 @@ def test_cleanup_expired_archives_60_days_and_300mb_cap(tmp_path):
     assert protected_recent.exists()
     assert res2["total_bytes_after"] <= 3000
     assert not res2["errors"]
+
+
+def test_sync_orphan_shards_and_cleanup_handle_seq_suffix(tmp_path, monkeypatch):
+    from ats.fusion import shadow_archive
+    from ats.fusion.shadow_archive import _sync_orphan_shards, archive_day, cleanup_verified_shards
+
+    ram_dir = tmp_path / "ram"
+    persist_dir = tmp_path / "persist"
+    ram_dir.mkdir()
+    persist_dir.mkdir()
+
+    dead_pid = 999999
+    own_pid = 12345
+    orphan_seq = ram_dir / f"2026-12-11_{dead_pid}_s022.jsonl"
+    own_seq = ram_dir / f"2026-12-11_{own_pid}_s022.jsonl"
+    no_pid_seq = ram_dir / "2026-12-11_s022.jsonl"
+    orphan_seq.write_text('{"code":"000001"}\n', encoding="utf-8")
+    own_seq.write_text('{"code":"000002"}\n', encoding="utf-8")
+    no_pid_seq.write_text('{"code":"000003"}\n', encoding="utf-8")
+
+    monkeypatch.setattr(shadow_archive, "_pid_alive", lambda pid: pid == own_pid)
+    future_now = orphan_seq.stat().st_mtime + 300
+
+    res = _sync_orphan_shards(str(ram_dir), str(persist_dir), own_pid=own_pid, settle_seconds=120, now=future_now)
+    assert not res["errors"]
+    assert res["synced"] == [orphan_seq.name]
+    assert (persist_dir / orphan_seq.name).exists()
+    assert not (persist_dir / own_seq.name).exists()
+    assert not (persist_dir / no_pid_seq.name).exists()
+
+    old_seq = persist_dir / f"2026-10-01_{dead_pid}_s022.jsonl"
+    old_seq.write_text('{"code":"600000"}\n', encoding="utf-8")
+    archive_day(str(old_seq), before_day="2026-12-11")
+    clean_res = cleanup_verified_shards(str(persist_dir), today="2026-12-11", keep_days=9, max_files=5)
+    assert not clean_res["errors"]
+    assert str(old_seq) in clean_res["removed"]
+    assert not old_seq.exists()

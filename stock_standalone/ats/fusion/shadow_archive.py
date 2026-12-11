@@ -14,7 +14,7 @@ import zlib
 
 from ats.fusion.shadow_compression import compress_file_verified, preferred_ext
 
-_DAY_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:_\d+)?(?:_s\d+)?\.jsonl$")
+_DAY_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:_(\d+))?(?:_s\d+)?\.jsonl$")
 _ARCHIVE_FILE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_\d+)?(?:_s\d+)?\.jsonl\.(?:gz|zst)$")
 _CHUNK = 1024 * 1024
 _logger = logging.getLogger(__name__)
@@ -48,6 +48,14 @@ def _pid_alive(pid):
         return True
 
 
+def _extract_day_file_pid(name):
+    """从按日影子日志文件名中提取 PID；兼容 `_PID.jsonl` 与 `_PID_sNNN.jsonl`。"""
+    m = _DAY_FILE.fullmatch(name)
+    if not m or not m.group(1):
+        return None
+    return int(m.group(1))
+
+
 def _sync_orphan_shards(ramdisk_dir, persist_dir, own_pid=None, settle_seconds=120, now=None):
     """收割 RAMDisk 上的孤儿分片（进程异常崩溃残留），settle 稳定后原子发布到持久目录。"""
     if not ramdisk_dir or not persist_dir:
@@ -58,7 +66,6 @@ def _sync_orphan_shards(ramdisk_dir, persist_dir, own_pid=None, settle_seconds=1
         return {"synced": [], "errors": []}
 
     now = time.time() if now is None else float(now)
-    own_pid_suffix = "_{}.jsonl".format(own_pid) if own_pid is not None else None
     synced, errors = [], []
     os.makedirs(persist_dir, exist_ok=True)
 
@@ -68,11 +75,12 @@ def _sync_orphan_shards(ramdisk_dir, persist_dir, own_pid=None, settle_seconds=1
         return {"synced": [], "errors": [{"source": ramdisk_dir, "error": str(exc)}]}
 
     for name in filenames:
-        if not _DAY_FILE.fullmatch(name) or "_" not in name:
+        pid = _extract_day_file_pid(name)
+        if pid is None:
             continue
-        if own_pid_suffix and name.endswith(own_pid_suffix):
+        if own_pid is not None and pid == own_pid:
             continue  # 跳过本进程 PID，本进程正常退出走 close()
-        if _pid_alive(int(name.rsplit("_", 1)[1][:-6])):
+        if _pid_alive(pid):
             continue
         src = os.path.join(ramdisk_dir, name)
         dst = os.path.join(persist_dir, name)
@@ -132,7 +140,8 @@ def cleanup_verified_shards(directory, today, keep_days=9, max_files=1, archive_
             break
         source = candidate["source"]
         name = os.path.basename(source)
-        if "_" not in name or _pid_alive(int(name.rsplit("_", 1)[1][:-6])):
+        pid = _extract_day_file_pid(name)
+        if pid is None or _pid_alive(pid):
             continue
         try:
             if os.path.dirname(os.path.realpath(source)) != root or os.path.islink(source):
@@ -423,11 +432,7 @@ def cleanup_ramdisk_prior_days(ramdisk_dir, persist_dir, today, *, own_pid=None,
         if file_day >= cutoff_day:
             continue
         # 若包含 _PID（且不是 _sNNN 结尾前的 PID），若 PID 仍存活且为当日同进程则谨慎跳过
-        pid_part = None
-        stem = name[:-6]
-        parts = stem.split("_")
-        if len(parts) >= 2 and parts[1].isdigit():
-            pid_part = int(parts[1])
+        pid_part = _extract_day_file_pid(name)
         if pid_part is not None and own_pid is not None and pid_part == own_pid:
             # 历史日文件即使同 PID（跨夜运行）也不再写入，但若仍在写（mtime 新）等稳定后处理
             pass
