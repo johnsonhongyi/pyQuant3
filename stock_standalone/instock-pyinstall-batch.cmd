@@ -1,5 +1,15 @@
 @echo off
+if defined _BATCH_CP65001_INIT goto :_CP65001_READY
+chcp | findstr /c:"65001" >nul 2>&1
+if not errorlevel 1 goto :_CP65001_READY
+setlocal
+set "_BATCH_CP65001_INIT=1"
 chcp 65001 >nul
+cmd /d /c ""%~f0" %*"
+set "_RC=%ERRORLEVEL%"
+chcp 936 >nul 2>&1
+exit /b %_RC%
+:_CP65001_READY
 setlocal enabledelayedexpansion
 
 :: ================================================================================
