@@ -34,6 +34,7 @@ a = Analysis(
         'webTools.window_manager.codex_bridge_manager',
         'webTools.window_manager.antigravity_bridge_manager',
         'webTools.window_manager.clash_traffic_analyzer',
+        'webTools.window_manager.power_plan_manager',
         'webTools.window_manager.manager_crash_diagnostics',
         'run_desktop_strategy_bridge',
         'run_desktop_antigravity_bridge',

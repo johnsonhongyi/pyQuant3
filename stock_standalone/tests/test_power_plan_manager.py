@@ -199,6 +199,95 @@ class TestBackupDedupAndCleanup(unittest.TestCase):
             finally:
                 ppm.PowerPlanStore.backup_dir = orig_dir
 
+    def test_cleanup_preserves_distinct_pow_same_note(self):
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            orig_dir = ppm.PowerPlanStore.backup_dir
+            ppm.PowerPlanStore.backup_dir = classmethod(lambda cls: bdir)
+            try:
+                # 同一 GUID + 相同 note，但内容不同的 .pow 绝不能被误删
+                f1 = bdir / "20261211_100000_abcd1234.pow"
+                f2 = bdir / "20261211_110000_abcd1234.pow"
+                f3 = bdir / "20261211_120000_abcd1234.pow"
+                f1.write_bytes(b"POW-CONTENT-V1")
+                f2.write_bytes(b"POW-CONTENT-V2")
+                f3.write_bytes(b"POW-CONTENT-V2")
+                for fp, ts in ((f1, "20261211_100000"), (f2, "20261211_110000"), (f3, "20261211_120000")):
+                    meta = {"guid": "abcd1234-0000-0000-0000-000000000000", "name": "Balanced",
+                            "time": ts, "note": "手动备份", "file": fp.name, "type": "pow"}
+                    fp.with_suffix(".json").write_text(json.dumps(meta), encoding="utf-8")
+                removed = ppm.cleanup_duplicate_backups()
+                self.assertEqual(removed, 1)  # 仅删除内容完全相同的旧 V2 (f2)，保留 V1 (f1) 与最新 V2 (f3)
+                self.assertTrue(f1.exists())
+                self.assertFalse(f2.exists())
+                self.assertTrue(f3.exists())
+            finally:
+                ppm.PowerPlanStore.backup_dir = orig_dir
+
+
+class TestAuditRegressions(unittest.TestCase):
+    def test_cross_midnight_weekday_and_trade_calendar(self):
+        # 周一至周五 22:00-02:00：周六 01:00 属于周五晚间窗口；周一 01:00 属于周日（非生效日）
+        c = dict(CFG, high_perf_start="22:00", high_perf_end="02:00", high_perf_days=[0, 1, 2, 3, 4])
+        self.assertTrue(ppm.in_high_perf_window(dt(2026, 12, 12, 1, 0), c))   # 周六 01:00 (周五延续)
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 14, 1, 0), c))  # 周一 01:00 (周日延续)
+        # 启用交易日历后法定节假日（工作日休市）应跳过高性能窗口
+        c_cal = dict(CFG, use_trade_calendar=True)
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 11, 10, 0), c_cal, is_trade_day_fn=lambda d: False))
+        self.assertTrue(ppm.in_high_perf_window(dt(2026, 12, 11, 10, 0), c_cal, is_trade_day_fn=lambda d: True))
+
+    def test_plan_line_re_parentheses_and_non_english(self):
+        m1 = ppm.PLAN_LINE_RE.search("Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced (Custom)) *")
+        self.assertIsNotNone(m1)
+        self.assertEqual(m1.group(1), "381b4222-f694-41f0-9685-ff5bb260df2e")
+        self.assertEqual(m1.group(2), "Balanced (Custom)")
+        self.assertTrue(m1.group(3))
+
+        m2 = ppm.PLAN_LINE_RE.search("GUID du mode de gestion de l'alimentation : 381b4222-f694-41f0-9685-ff5bb260df2e  (Équilibré) *")
+        self.assertIsNotNone(m2)
+        self.assertEqual(m2.group(2), "Équilibré")
+        self.assertTrue(m2.group(3))
+
+    def test_parse_powercfg_q_prefers_4space_values_over_6space_range(self):
+        sample = (
+            "  子组 GUID: 54533251-82be-4824-96c1-47b60b740d00  (处理器电源管理)\n"
+            "    电源设置 GUID: bc5038f7-23e0-4960-96da-33abaf5935ec  (最大处理器状态)\n"
+            "      最小可能设置: 0x00000000\n"
+            "      最大可能设置: 0x00000064\n"
+            "    当前交流电源设置索引: 0x00000046\n"
+            "    当前直流电源设置索引: 0x0000003c\n"
+        )
+        parsed = ppm.parse_powercfg_q(sample)
+        self.assertEqual(parsed["54533251-82be-4824-96c1-47b60b740d00"]["bc5038f7-23e0-4960-96da-33abaf5935ec"], [70, 60])
+
+    def test_energy_drv_ioctl_handles_invalid_handle_safely_on_64bit(self):
+        # 指向不存在的设备路径时，64 位 CreateFileW 必须正确命中 INVALID_HANDLE_VALUE 返回 None，绝不误操作 -1
+        orig_path = ppm._ENERGY_DRV_PATH
+        ppm._ENERGY_DRV_PATH = r"\\.\NonExistentEnergyDrvAuditTest999"
+        try:
+            self.assertIsNone(ppm._energy_drv_ioctl(0xFF))
+        finally:
+            ppm._ENERGY_DRV_PATH = orig_path
+
+    def test_run_powercfg_elevated_rejects_disallowed_subcommand(self):
+        self.assertEqual(ppm.run_powercfg_elevated(["/delete", "fake-guid"]), -1)
+        self.assertEqual(ppm.run_powercfg_elevated([]), -1)
+
+    def test_worker_stop_waits_before_restore_and_handles_uppercase_guid(self):
+        events = []
+        state = {"active": "LOW-GUID"}
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: state["active"],
+            set_active=lambda g: (events.append(("set", g)), state.__setitem__("active", g)) or True,
+        )
+        w.cfg = dict(CFG, enabled=True, normal_guid="normal-guid", low_guid="low-guid", restore_normal_on_exit=True)
+        w.wait = lambda ms=0: events.append(("wait", ms))
+        w.requestInterruption = lambda: events.append(("interrupt",))
+        w.stop()
+        self.assertEqual(events, [("interrupt",), ("wait", 1500), ("set", "normal-guid")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4784,6 +4784,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                     self._ag_sync_worker.stop()
                 if hasattr(self, '_router_monitor_worker') and self._router_monitor_worker:
                     self._router_monitor_worker.stop()
+                if getattr(self, '_power_plan_worker', None):
+                    self._power_plan_worker.stop()
             except:
                 pass
             try:
@@ -5992,6 +5994,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             self._init_power_plan_worker()
             from .power_plan_manager import PowerPlanDialog
             self._power_plan_dialog = PowerPlanDialog.get_instance(self._power_plan_worker, self)
+            if self._power_plan_dialog.isMinimized():
+                self._power_plan_dialog.showNormal()
             self._power_plan_dialog.show()
             self._power_plan_dialog.raise_()
             self._power_plan_dialog.activateWindow()

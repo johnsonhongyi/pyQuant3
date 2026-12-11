@@ -47,7 +47,11 @@ except Exception:  # 允许在无 Qt 环境下导入以便单元测试
 LOW_PLAN_NAME = "管理器-低功耗闲置"
 BALANCED_GUID = "381b4222-f694-41f0-9685-ff5bb260df2e"
 GUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
-PLAN_LINE_RE = re.compile(r"GUID:\s*([0-9a-fA-F-]{36})\s*\((.*?)\)\s*(\*)?")
+PLAN_LINE_RE = re.compile(r"([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\s*\((.+)\)\s*(\*)?\s*$")
+_ALLOWED_ELEVATED_SUBCOMMANDS = frozenset({
+    "/export", "/import", "/setacvalueindex", "/setdcvalueindex",
+    "/duplicatescheme", "/changename", "/s", "/setactive",
+})
 
 
 # ==============================================================================
@@ -89,21 +93,28 @@ def _to_guid_struct(s: str) -> "_GUID":
 def get_active_scheme_guid() -> Optional[str]:
     """通过 PowerGetActiveScheme 获取当前计划 GUID（不拉起进程）"""
     try:
-        powrprof = ctypes.WinDLL("powrprof")
-        kernel32 = ctypes.WinDLL("kernel32")
+        powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+        powrprof.PowerGetActiveScheme.argtypes = [wintypes.HKEY, ctypes.POINTER(ctypes.POINTER(_GUID))]
+        powrprof.PowerGetActiveScheme.restype = wintypes.DWORD
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
         ptr = ctypes.POINTER(_GUID)()
-        if powrprof.PowerGetActiveScheme(None, ctypes.byref(ptr)) != 0:
+        if powrprof.PowerGetActiveScheme(None, ctypes.byref(ptr)) != 0 or not ptr:
             return None
-        res = str(uuid.UUID(bytes_le=ctypes.string_at(ptr, 16)))
-        kernel32.LocalFree(ptr)
-        return res
+        try:
+            return str(uuid.UUID(bytes_le=ctypes.string_at(ptr, 16))).lower()
+        finally:
+            kernel32.LocalFree(ptr)
     except Exception:
         return None
 
 
 def set_active_scheme_guid(guid: str) -> bool:
     try:
-        powrprof = ctypes.WinDLL("powrprof")
+        powrprof = ctypes.WinDLL("powrprof", use_last_error=True)
+        powrprof.PowerSetActiveScheme.argtypes = [wintypes.HKEY, ctypes.POINTER(_GUID)]
+        powrprof.PowerSetActiveScheme.restype = wintypes.DWORD
         g = _to_guid_struct(guid)
         return powrprof.PowerSetActiveScheme(None, ctypes.byref(g)) == 0
     except Exception:
@@ -115,12 +126,22 @@ def get_idle_seconds() -> float:
     try:
         class LASTINPUTINFO(ctypes.Structure):
             _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+        user32.GetLastInputInfo.restype = wintypes.BOOL
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetTickCount.argtypes = []
+        kernel32.GetTickCount.restype = wintypes.DWORD
         info = LASTINPUTINFO()
         info.cbSize = ctypes.sizeof(LASTINPUTINFO)
-        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
             return 0.0
-        tick = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
-        return max(0.0, ((tick - info.dwTime) & 0xFFFFFFFF) / 1000.0)
+        tick = int(kernel32.GetTickCount()) & 0xFFFFFFFF
+        diff_ms = (tick - int(info.dwTime)) & 0xFFFFFFFF
+        # 极端情况下 dwTime 比 tick 领先几毫秒时无符号减法会接近 0xFFFFFFFF，视为刚刚有输入
+        if diff_ms > 0xF0000000:
+            return 0.0
+        return max(0.0, diff_ms / 1000.0)
     except Exception:
         return 0.0
 
@@ -232,6 +253,7 @@ class PowerPlanStore:
         "high_perf_start": "09:00",
         "high_perf_end": "15:30",
         "high_perf_days": [0, 1, 2, 3, 4],
+        "use_trade_calendar": False,
         "idle_minutes": 10,
         "low_max_cpu_pct": 50,
         "check_interval_sec": 5,
@@ -240,11 +262,30 @@ class PowerPlanStore:
     }
 
     @staticmethod
-    def data_dir() -> Path:
-        if getattr(sys, "frozen", False):
-            root = os.path.dirname(os.path.abspath(sys.executable))
-        else:
-            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    def _resolve_app_root() -> str:
+        """遵循打包路径自适应规范：优先 sys_utils.get_app_root() / core.get_app_root()，禁用裸 __file__ 推导。"""
+        try:
+            from sys_utils import get_app_root as _sys_get_app_root
+            root = _sys_get_app_root()
+            if root:
+                return root
+        except Exception:
+            pass
+        try:
+            from .core import get_app_root as _core_get_app_root
+            root = _core_get_app_root()
+            if root:
+                return root
+        except Exception:
+            pass
+        env_root = os.environ.get("INSTOCK_APP_ROOT")
+        if env_root and os.path.exists(env_root):
+            return env_root
+        return os.path.dirname(os.path.abspath(sys.executable))
+
+    @classmethod
+    def data_dir(cls) -> Path:
+        root = cls._resolve_app_root()
         d = Path(root) / "data"
         try:
             d.mkdir(parents=True, exist_ok=True)
@@ -282,6 +323,7 @@ class PowerPlanStore:
         path = Path(path or cls.config_path())
         host = host or socket.gethostname()
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             allc: Dict[str, Any] = {"machines": {}}
             if path.exists():
                 try:
@@ -289,9 +331,22 @@ class PowerPlanStore:
                         allc = json.load(f)
                 except Exception:
                     allc = {"machines": {}}
+            if not isinstance(allc, dict):
+                allc = {"machines": {}}
             allc.setdefault("machines", {})[host] = cfg
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(allc, f, ensure_ascii=False, indent=2)
+            tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(allc, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, path)
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
             return True
         except Exception as e:
             print(f"[PowerPlanStore] save error: {e}")
@@ -313,28 +368,66 @@ class _SHELLEXECUTEINFOW(ctypes.Structure):
                 ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
 
 
+def _file_sha256(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _unique_backup_stem(d: Path, ts: str, guid: str) -> str:
+    base = f"{ts}_{guid[:8]}"
+    stem = base
+    seq = 1
+    while (d / f"{stem}.pow").exists() or (d / f"{stem}.snap.json").exists() or (d / f"{stem}.json").exists():
+        stem = f"{base}_{seq:02d}"
+        seq += 1
+    return stem
+
+
 def run_powercfg_elevated(args: List[str], timeout: int = 60) -> int:
     """仅为需管理员权限的单条 powercfg(如 /export /import)弹出 UAC 提权执行并等待完成。
-    返回进程退出码；用户取消 UAC 返回 1223；其他失败返回 -1。不会使整个管理器永久提权。"""
+    直接拉起 powercfg.exe（不经由 cmd.exe 杜绝元字符注入）；
+    返回进程退出码；用户取消 UAC 返回 1223；超时或其他失败返回 -1。"""
     try:
+        if not args or str(args[0]).lower() not in _ALLOWED_ELEVATED_SUBCOMMANDS:
+            return -1
         if is_admin():
             return run_powercfg(args, timeout)[0]
-        params = "/c powercfg " + " ".join('"%s"' % a if (" " in a) else a for a in args)
+        params = subprocess.list2cmdline([str(a) for a in args])
         info = _SHELLEXECUTEINFOW()
         info.cbSize = ctypes.sizeof(info)
         info.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
         info.lpVerb = "runas"
-        info.lpFile = "cmd.exe"
+        info.lpFile = "powercfg.exe"
         info.lpParameters = params
         info.nShow = 0
-        if not ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(info)):
-            return 1223 if ctypes.GetLastError() == 1223 else -1
-        k32 = ctypes.windll.kernel32
-        k32.WaitForSingleObject(info.hProcess, int(timeout * 1000))
-        code = wintypes.DWORD(1)
-        k32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
-        k32.CloseHandle(info.hProcess)
-        return int(code.value)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
+        shell32.ShellExecuteExW.restype = wintypes.BOOL
+        if not shell32.ShellExecuteExW(ctypes.byref(info)):
+            return 1223 if ctypes.get_last_error() == 1223 else -1
+        if not info.hProcess:
+            return -1
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        try:
+            wait_rc = k32.WaitForSingleObject(info.hProcess, int(max(1, timeout) * 1000))
+            if wait_rc != 0:  # WAIT_OBJECT_0 == 0; WAIT_TIMEOUT == 0x102
+                return -1
+            code = wintypes.DWORD(1)
+            if not k32.GetExitCodeProcess(info.hProcess, ctypes.byref(code)):
+                return -1
+            return int(code.value)
+        finally:
+            k32.CloseHandle(info.hProcess)
     except Exception:
         return -1
 
@@ -343,41 +436,43 @@ def backup_plan(guid: str, plan_name: str = "", note: str = "", allow_uac: bool 
                 dedup_if_same: bool = False) -> Optional[Path]:
     """备份计划：优先 powercfg /export(.pow)。无管理员权限时：
     allow_uac=True → 弹 UAC 仅对这一条命令提权；False → 自动降级为设置快照(.snap.json，普通权限可用)。
-    dedup_if_same=True 时（用于自动备份），若已存在同 GUID 且设置完全一致(或同备注 .pow)的备份则跳过重复写入。"""
+    dedup_if_same=True 时（用于自动备份），仅当已存在同 GUID 且设置快照完全一致的备份时才跳过，绝不漏备改动。"""
     d = PowerPlanStore.backup_dir()
-    existing = list_backups() if dedup_if_same else []
-    if dedup_if_same and not allow_uac:
-        snap = dump_plan_settings(guid)
-        if not snap:
-            return None
-        for b in existing:
-            if (b.get("guid") or "").lower() == guid.lower() and b.get("settings") == snap:
-                return Path(b["path"])
-    else:
-        snap = None
-        if dedup_if_same:
+    snap = dump_plan_settings(guid)
+    if dedup_if_same:
+        existing = list_backups()
+        if snap:
             for b in existing:
-                if (b.get("guid") or "").lower() == guid.lower() and b.get("note") == note and b.get("type") == "pow":
+                if (b.get("guid") or "").lower() == guid.lower() and b.get("settings") == snap:
                     return Path(b["path"])
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    pow_file = d / f"{ts}_{guid[:8]}.pow"
+    stem = _unique_backup_stem(d, ts, guid)
+    pow_file = d / f"{stem}.pow"
     rc, out = run_powercfg(["/export", str(pow_file), guid])
     if (rc != 0 or not pow_file.exists()) and allow_uac:
-        run_powercfg_elevated(["/export", str(pow_file), guid])
-        rc = 0 if pow_file.exists() else 1
+        uac_rc = run_powercfg_elevated(["/export", str(pow_file), guid])
+        rc = 0 if (uac_rc == 0 and pow_file.exists()) else (1223 if uac_rc == 1223 else 1)
     if rc == 0 and pow_file.exists():
-        meta = {"guid": guid, "name": plan_name, "time": ts, "note": note, "vendor": detect_cpu_vendor(),
-                "host": socket.gethostname(), "file": pow_file.name, "type": "pow"}
+        sha = ""
         try:
-            (d / f"{ts}_{guid[:8]}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            sha = _file_sha256(pow_file)
+        except Exception:
+            pass
+        meta = {
+            "guid": guid, "name": plan_name, "time": ts, "note": note,
+            "vendor": detect_cpu_vendor(), "host": socket.gethostname(),
+            "file": pow_file.name, "type": "pow", "sha256": sha,
+        }
+        if snap:
+            meta["settings"] = snap
+        try:
+            (d / f"{stem}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
         return pow_file
-    if snap is None:
-        snap = dump_plan_settings(guid)
     if not snap:
         return None
-    snap_file = d / f"{ts}_{guid[:8]}.snap.json"
+    snap_file = d / f"{stem}.snap.json"
     meta = {"guid": guid, "name": plan_name, "time": ts, "note": note, "vendor": detect_cpu_vendor(),
             "host": socket.gethostname(), "file": snap_file.name, "type": "snapshot", "settings": snap}
     try:
@@ -396,11 +491,14 @@ def dump_plan_settings(guid: str) -> Dict[str, Dict[str, List[int]]]:
 def parse_powercfg_q(text: str) -> Dict[str, Dict[str, List[int]]]:
     res: Dict[str, Dict[str, List[int]]] = {}
     sub = setting = None
-    hexes: List[int] = []
+    hexes_cur: List[int] = []
+    hexes_all: List[int] = []
 
     def flush():
-        if sub and setting and len(hexes) >= 2:
-            res.setdefault(sub, {})[setting] = [hexes[-2], hexes[-1]]
+        if sub and setting:
+            vals = hexes_cur if len(hexes_cur) >= 2 else hexes_all
+            if len(vals) >= 2:
+                res.setdefault(sub, {})[setting] = [vals[-2], vals[-1]]
 
     for line in text.splitlines():
         m = GUID_RE.search(line)
@@ -408,17 +506,21 @@ def parse_powercfg_q(text: str) -> Dict[str, Dict[str, List[int]]]:
         if m and "(" in line:
             if indent == 2:      # 子组行
                 flush()
-                setting, hexes = None, []
+                setting, hexes_cur, hexes_all = None, [], []
                 sub = m.group(1).lower()
                 continue
             if indent == 4:      # 设置项行
                 flush()
-                hexes = []
+                hexes_cur, hexes_all = [], []
                 setting = m.group(1).lower()
                 continue
-        hm = re.search(r":\s*(0x[0-9a-fA-F]+)\s*$", line)
+        hm = re.search(r"[:：]\s*(0x[0-9a-fA-F]+)\s*$", line)
         if hm and setting:
-            hexes.append(int(hm.group(1), 16))
+            val = int(hm.group(1), 16)
+            hexes_all.append(val)
+            # powercfg /q 中 4 空格缩进为当前 AC/DC 索引，6 空格缩进为最小/最大/增量范围元数据
+            if indent <= 4:
+                hexes_cur.append(val)
     flush()
     return res
 
@@ -456,26 +558,30 @@ def delete_backup(path: str) -> bool:
 
 
 def cleanup_duplicate_backups() -> int:
-    """清理重复备份（按同 GUID + 同备注/同快照内容去重，仅保留最新 1 条），返回删除条数"""
-    seen_pow = set()
-    seen_snaps: List[Tuple[str, Any]] = []
+    """清理重复备份（严格按同 GUID + 相同设置快照或相同文件 SHA-256 去重，仅保留最新 1 条，绝不误删配置不同的历史备份），返回删除条数"""
+    seen_sigs: List[Tuple[str, str, Any]] = []
     removed = 0
     for b in list_backups():  # 已按时间倒序
         guid = (b.get("guid") or "").lower()
-        if b.get("type") == "snapshot" or str(b.get("path", "")).lower().endswith(".snap.json"):
-            sig = (guid, b.get("settings"))
-            if sig in seen_snaps:
-                if delete_backup(b["path"]):
-                    removed += 1
-            else:
-                seen_snaps.append(sig)
+        is_snap = b.get("type") == "snapshot" or str(b.get("path", "")).lower().endswith(".snap.json")
+        if is_snap or b.get("settings"):
+            sig = ("settings", guid, b.get("settings"))
         else:
-            key = (guid, b.get("note", ""))
-            if key in seen_pow:
-                if delete_backup(b["path"]):
-                    removed += 1
-            else:
-                seen_pow.add(key)
+            sha = b.get("sha256") or ""
+            if not sha:
+                try:
+                    sha = _file_sha256(Path(b["path"]))
+                except Exception:
+                    sha = ""
+            if not sha:
+                # 无法核对内容一致性的 .pow 一律保守保留，绝不按备注误删
+                continue
+            sig = ("sha256", guid, sha)
+        if sig in seen_sigs:
+            if delete_backup(b["path"]):
+                removed += 1
+        else:
+            seen_sigs.append(sig)
     return removed
 
 
@@ -488,6 +594,8 @@ def restore_backup(path: str, activate: bool = True, allow_uac: bool = False) ->
         except Exception:
             return None
         snap = meta.get("settings") or {}
+        if not isinstance(snap, dict) or not snap:
+            return None
         base = get_active_scheme_guid() or BALANCED_GUID
         rc, out = run_powercfg(["/duplicatescheme", base])
         m = GUID_RE.search(out)
@@ -495,15 +603,31 @@ def restore_backup(path: str, activate: bool = True, allow_uac: bool = False) ->
             return None
         new_guid = m.group(1).lower()
         cur = dump_plan_settings(new_guid)
+        attempted = 0
+        succeeded = 0
         for sub, items in snap.items():
-            for setting, (ac, dc) in items.items():
+            if not isinstance(items, dict):
+                continue
+            for setting, vals in items.items():
+                if not isinstance(vals, (list, tuple)) or len(vals) < 2:
+                    continue
+                ac, dc = vals[0], vals[1]
                 have = cur.get(sub, {}).get(setting)
                 if have is None:
                     continue
                 if have[0] != ac:
-                    run_powercfg(["/setacvalueindex", new_guid, sub, setting, str(ac)])
+                    attempted += 1
+                    r1, _ = run_powercfg(["/setacvalueindex", new_guid, sub, setting, str(ac)])
+                    if r1 == 0:
+                        succeeded += 1
                 if have[1] != dc:
-                    run_powercfg(["/setdcvalueindex", new_guid, sub, setting, str(dc)])
+                    attempted += 1
+                    r2, _ = run_powercfg(["/setdcvalueindex", new_guid, sub, setting, str(dc)])
+                    if r2 == 0:
+                        succeeded += 1
+        if attempted > 0 and succeeded == 0:
+            run_powercfg(["/delete", new_guid])
+            return None
         run_powercfg(["/changename", new_guid, f"还原-{meta.get('name','')}-{meta.get('time','')}"])
     else:
         rc, out = run_powercfg(["/import", path])
@@ -512,11 +636,12 @@ def restore_backup(path: str, activate: bool = True, allow_uac: bool = False) ->
             if not allow_uac:
                 return None
             before = {p["guid"] for p in list_plans()}
-            run_powercfg_elevated(["/import", path])
+            uac_rc = run_powercfg_elevated(["/import", path])
+            if uac_rc != 0:
+                return None
             new = [p["guid"] for p in list_plans() if p["guid"] not in before]
             if not new:
                 return None
-            m = None
             new_guid = new[0]
         else:
             new_guid = m.group(1).lower()
@@ -551,6 +676,12 @@ def _read_reg(path: str, name: str) -> str:
         return ""
 
 
+_VIRTUAL_GPU_KEYWORDS = (
+    "microsoft remote display", "microsoft basic display", "virtual display",
+    "parsec virtual", "idd sample", "oray", "sunlogin", "todesk", "vmware", "citrix",
+)
+
+
 def _detect_gpus() -> List[str]:
     names = []
     try:
@@ -567,7 +698,8 @@ def _detect_gpus() -> List[str]:
                 if not sub.isdigit():
                     continue
                 n = _read_reg(base + "\\" + sub, "DriverDesc")
-                if n and n not in names:
+                nl = n.lower()
+                if n and not any(vk in nl for vk in _VIRTUAL_GPU_KEYWORDS) and n not in names:
                     names.append(n)
     except Exception:
         pass
@@ -579,9 +711,14 @@ def _has_battery() -> bool:
         class SPS(ctypes.Structure):
             _fields_ = [("ACLineStatus", ctypes.c_ubyte), ("BatteryFlag", ctypes.c_ubyte), ("BatteryLifePercent", ctypes.c_ubyte),
                         ("SystemStatusFlag", ctypes.c_ubyte), ("BatteryLifeTime", wintypes.DWORD), ("BatteryFullLifeTime", wintypes.DWORD)]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(SPS)]
+        k32.GetSystemPowerStatus.restype = wintypes.BOOL
         s = SPS()
-        ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(s))
-        return s.BatteryFlag != 128 and s.BatteryFlag != 255
+        if not k32.GetSystemPowerStatus(ctypes.byref(s)):
+            return False
+        # BatteryFlag 位掩码 0x80 (128) 表示无系统电池，0xFF (255) 表示未知状态
+        return (s.BatteryFlag & 0x80) == 0 and s.BatteryFlag != 0xFF
     except Exception:
         return False
 
@@ -595,14 +732,29 @@ _CONSERVATION_BIT = 1 << 5
 
 
 def _energy_drv_ioctl(in_val: int) -> Optional[int]:
-    """向 \\.\\EnergyDrv 发送电池模式 IOCTL(0x831020F8)，不支持或失败时返回 None"""
+    """向 \\.\\EnergyDrv 发送电池模式 IOCTL(0x831020F8)，不支持或失败时返回 None（严格 64 位 ctypes 签名）"""
     if sys.platform != "win32":
         return None
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.DeviceIoControl.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD,
+            wintypes.LPVOID, wintypes.DWORD,
+            wintypes.LPVOID, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+        ]
+        k32.DeviceIoControl.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
         h = k32.CreateFileW(_ENERGY_DRV_PATH, 0xC0000000, 3, None, 3, 0, None)
         invalid = ctypes.c_void_p(-1).value
-        if not h or h == invalid:
+        if h is None or h == 0 or h == invalid or h == -1:
             return None
         try:
             in_b = wintypes.DWORD(int(in_val))
@@ -612,7 +764,11 @@ def _energy_drv_ioctl(in_val: int) -> Optional[int]:
                 h, _IOCTL_ENERGY_BATTERY,
                 ctypes.byref(in_b), 4, ctypes.byref(out_b), 4, ctypes.byref(ret), None
             )
-            return int(out_b.value) if ok else None
+            if not ok:
+                return None
+            if int(in_val) == 0xFF and ret.value < 4:
+                return None
+            return int(out_b.value)
         finally:
             k32.CloseHandle(h)
     except Exception:
@@ -651,12 +807,16 @@ def detect_platform() -> Dict[str, Any]:
     cpu_name = _read_reg(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString") or platform.processor()
     threads = os.cpu_count() or 1
     gpus = _detect_gpus()
-    dgpu = [g for g in gpus if any(x in g.lower() for x in ("nvidia", "geforce", "rtx", "gtx", "radeon rx", "arc "))]
+    dgpu = [
+        g for g in gpus
+        if any(x in g.lower() for x in ("nvidia", "geforce", "rtx", "gtx", "radeon rx"))
+        or bool(re.search(r"\barc(?:\(tm\))?\s+[ab]\d{3}\b", g.lower()))
+    ]
     n = cpu_name.lower()
     hybrid = False
     if vendor == "intel":
-        # 12 代及以后(含 Core Ultra)为 P+E 混合架构
-        hybrid = bool(re.search(r"1[2-9]th gen|core\(tm\) ultra|i[3579]-1[2-9]\d{3}", n))
+        # 12 代及以后(含 Core Ultra / Core 3/5/7 100U/200H 等)为 P+E 混合架构
+        hybrid = bool(re.search(r"1[2-9]th gen|core\(tm\)\s+ultra|core\(tm\)\s+[357]\s+[12]\d{2}[uhp]|i[3579]-1[2-9]\d{3}", n))
     high_power_cpu = bool(re.search(r"\d{4}hx|\d{4}hk|\d{5}h[xk]|\bhx\b|\d{4}x3d|-1[2-9]\d{3}h[kx]", n)) or threads >= 24
     return {
         "vendor": vendor, "cpu": cpu_name, "threads": threads, "laptop": _has_battery(),
@@ -680,9 +840,9 @@ def build_tweak_catalog(pf: Dict[str, Any]) -> List[Dict[str, Any]]:
         dict(key="cpu_min", sub=G_PROC, setting="893dee8e-2bef-41e0-89c6-b55d0929964c", title="最小处理器状态", unit="%",
              eco=(5, 5), perf=(10 if vendor == "amd" else 20, 5),
              why="节能让空闲时降到最低频；高性能适度抬高最低频减少唤醒延迟，不设 100% 避免空闲也高频耗电"),
-        dict(key="boost", sub=G_PROC, setting="be337238-0d82-4146-a960-4f3749d470c7", title="处理器性能提升模式(睦频)", labels=BOOST_LABELS,
+        dict(key="boost", sub=G_PROC, setting="be337238-0d82-4146-a960-4f3749d470c7", title="处理器性能提升模式(睿频)", labels=BOOST_LABELS,
              eco=(3, 0 if laptop else 3), perf=(4, 3),
-             why="节能用「高效启用」仅在有收益时睦频；高性能用「高效积极」，比「积极」更省电且性能差很小"),
+             why="节能用「高效启用」仅在有收益时睿频；高性能用「高效积极」，比「积极」更省电且性能差很小"),
         dict(key="epp", sub=G_PROC, setting="36687f9e-e3a5-4dbf-b1dc-15eb381c6863", title="处理器能效偏好(EPP)", unit="",
              eco=(75, 85), perf=(25, 40),
              why="数值越大越偏向节能。节能取 75~85、高性能取 25~40，不走极端 0/100，兼顾响应与功耗"),
@@ -715,9 +875,9 @@ def platform_advice(pf: Dict[str, Any]) -> List[str]:
     tips = []
     v = pf.get("vendor")
     if pf.get("high_power_cpu"):
-        tips.append("高功耗多核 CPU：空闲底噪本身偏高，节能方案会较明显限制最大处理器状态和睦频，轻负载基本无感。")
+        tips.append("高功耗多核 CPU：空闲底噪本身偏高，节能方案会较明显限制最大处理器状态和睿频，轻负载基本无感。")
     if v == "amd":
-        tips.append("AMD 平台：确认已安装最新芯片组驱动(含 AMD Power Plan/PPM 驱动)，否则 EPP 与睦频策略可能不生效。")
+        tips.append("AMD 平台：确认已安装最新芯片组驱动(含 AMD Power Plan/PPM 驱动)，否则 EPP 与睿频策略可能不生效。")
     elif v == "intel":
         tips.append("Intel 平台：确认已安装 Intel DPTF/芯片组驱动；" + ("混合架构已额外提供能效核偏好设置。" if pf.get("hybrid") else ""))
     if pf.get("dgpu"):
@@ -745,6 +905,13 @@ def fmt_value(tw: Dict[str, Any], v: Optional[int]) -> str:
 
 
 def read_current_values(guid: str, catalog: List[Dict[str, Any]]) -> Dict[str, Optional[List[int]]]:
+    """一次 powercfg /q 全量读取并映射，避免打开优化窗时同步拉起 11+ 次子进程阻塞主线程"""
+    dumped = dump_plan_settings(guid) if guid else {}
+    if dumped:
+        return {
+            tw["key"]: dumped.get(tw["sub"].lower(), {}).get(tw["setting"].lower())
+            for tw in catalog
+        }
     return {tw["key"]: get_setting_values(guid, tw["sub"], tw["setting"]) for tw in catalog}
 
 
@@ -779,16 +946,49 @@ def _parse_hhmm(s: str, default: Tuple[int, int]) -> Tuple[int, int]:
         return default
 
 
-def in_high_perf_window(now: datetime.datetime, cfg: Dict[str, Any]) -> bool:
-    if now.weekday() not in set(cfg.get("high_perf_days", [0, 1, 2, 3, 4])):
-        return False
+def _default_is_trade_day(d: datetime.date) -> Optional[bool]:
+    """尝试查询项目交易日历判断工作日是否为 A 股交易日；日历不可用时返回 None（回退按星期判断）。"""
+    try:
+        from JohnsonUtil import commonTips as cct
+        fn = getattr(cct, "get_day_istrade_date", None)
+        if callable(fn):
+            return bool(fn(d.strftime("%Y-%m-%d")))
+    except Exception:
+        pass
+    return None
+
+
+def in_high_perf_window(
+    now: datetime.datetime,
+    cfg: Dict[str, Any],
+    is_trade_day_fn: Optional[Callable[[datetime.date], Optional[bool]]] = None,
+) -> bool:
     sh, sm = _parse_hhmm(cfg.get("high_perf_start", "09:00"), (9, 0))
     eh, em = _parse_hhmm(cfg.get("high_perf_end", "15:30"), (15, 30))
     cur = now.hour * 60 + now.minute
     s, e = sh * 60 + sm, eh * 60 + em
     if s <= e:
-        return s <= cur < e
-    return cur >= s or cur < e  # 跨零点
+        if not (s <= cur < e):
+            return False
+        effective_date = now.date()
+    else:
+        # 跨零点时段：cur >= s 归属当日，cur < e 归属前一日开启的窗口
+        if cur >= s:
+            effective_date = now.date()
+        elif cur < e:
+            effective_date = (now - datetime.timedelta(days=1)).date()
+        else:
+            return False
+    effective_wd = effective_date.weekday()
+    if effective_wd not in set(cfg.get("high_perf_days", [0, 1, 2, 3, 4])):
+        return False
+    if cfg.get("use_trade_calendar", False) or is_trade_day_fn is not None:
+        if effective_wd < 5:
+            check_fn = is_trade_day_fn or _default_is_trade_day
+            res = check_fn(effective_date)
+            if res is False:
+                return False
+    return True
 
 
 def decide_target(now: datetime.datetime, cfg: Dict[str, Any], idle_sec: float) -> str:
@@ -818,17 +1018,18 @@ class PowerPlanWorker(QThread):
 
     def stop(self):
         self._running = False
-        if self.cfg.get("enabled") and self.cfg.get("restore_normal_on_exit", True):
-            self._restore_normal()
         try:
             self.requestInterruption()
             self.wait(1500)
         except Exception:
             pass
+        # 必须等待后台线程彻底退出后再还原常规计划，杜绝与 tick() 竞态导致退出后停留在低功耗计划
+        if self.cfg.get("enabled") and self.cfg.get("restore_normal_on_exit", True):
+            self._restore_normal()
 
     def _restore_normal(self):
         n = (self.cfg.get("normal_guid") or "").lower()
-        cur = self._get_active()
+        cur = (self._get_active() or "").lower()
         if n and cur and cur != n and cur == (self.cfg.get("low_guid") or "").lower():
             self._set_active(n)
 
@@ -841,7 +1042,7 @@ class PowerPlanWorker(QThread):
         low = (cfg.get("low_guid") or "").lower()
         if not normal or not low:
             return None
-        cur = self._get_active()
+        cur = (self._get_active() or "").lower()
         if cur not in (normal, low):  # 用户手动选了其他计划，不干预
             return None
         target = decide_target(now or datetime.datetime.now(), cfg, self._get_idle())
@@ -851,13 +1052,20 @@ class PowerPlanWorker(QThread):
         return None
 
     def run(self):
+        last_err_msg = ""
+        last_err_ts = 0.0
         while self._running and not self.isInterruptionRequested():
             try:
                 r = self.tick()
                 if r:
                     self.status_msg.emit("⚡ 已切换到" + ("常规计划" if r == "normal" else "低功耗闲置计划"))
             except Exception as e:
-                self.status_msg.emit(f"电源计划自动切换异常: {e}")
+                err_msg = f"电源计划自动切换异常: {e}"
+                now_mono = time.monotonic()
+                if err_msg != last_err_msg or (now_mono - last_err_ts) >= 60.0:
+                    last_err_msg = err_msg
+                    last_err_ts = now_mono
+                    self.status_msg.emit(err_msg)
             interval = max(2, int(self.cfg.get("check_interval_sec", 5)))
             for _ in range(interval * 5):
                 if not self._running or self.isInterruptionRequested():
@@ -869,6 +1077,21 @@ class PowerPlanWorker(QThread):
 # UI
 # ==============================================================================
 if _HAS_QT:
+    class _PowerTaskWorker(QThread):
+        """将耗时 powercfg/UAC 备份与还原卸载到后台线程，避免阻塞 Qt 主线程"""
+        finished_result = pyqtSignal(object)
+
+        def __init__(self, fn: Callable[[], Any], parent=None):
+            super().__init__(parent)
+            self._fn = fn
+
+        def run(self):
+            try:
+                res = self._fn()
+            except Exception as exc:
+                res = ("error", str(exc))
+            self.finished_result.emit(res)
+
     class PowerPlanDialog(QDialog):
         _instance = None
 
@@ -884,6 +1107,8 @@ if _HAS_QT:
                 inst = cls(worker, parent)
                 cls._instance = inst
             else:
+                inst.worker = worker
+                inst.cfg = PowerPlanStore.load()
                 inst._refresh_all()
             return inst
 
@@ -891,6 +1116,7 @@ if _HAS_QT:
             super().__init__(parent)
             self.worker = worker
             self.cfg = PowerPlanStore.load()
+            self._bg_task: Optional[_PowerTaskWorker] = None
             self.setWindowTitle("⚡ 电源计划备份与自动切换")
             self.setMinimumWidth(620)
             self.setStyleSheet("QDialog{background:#0f172a;color:#e2e8f0;}QLabel,QCheckBox{color:#e2e8f0;}"
@@ -916,14 +1142,16 @@ if _HAS_QT:
             self.lst_backups.setToolTip("右键可删除所选备份、清理重复备份或清空全部备份（支持 Ctrl/Shift 多选）")
             v1.addWidget(self.lst_backups)
             h = QHBoxLayout()
-            b_bak = QPushButton("💾 备份当前计划")
-            b_bak.clicked.connect(self._do_backup)
-            b_rst = QPushButton("♻ 还原所选备份")
-            b_rst.clicked.connect(self._do_restore)
-            h.addWidget(b_bak)
-            h.addWidget(b_rst)
+            self.btn_backup = QPushButton("💾 备份当前计划")
+            self.btn_backup.clicked.connect(self._do_backup)
+            self.btn_restore = QPushButton("♻ 还原所选备份")
+            self.btn_restore.clicked.connect(self._do_restore)
+            h.addWidget(self.btn_backup)
+            h.addWidget(self.btn_restore)
             h.addStretch(1)
             v1.addLayout(h)
+            self.chk_uac = QCheckBox("备份/还原时请求管理员权限以使用完整 .pow (会弹 UAC；不勾选则用无需管理员的设置快照)")
+            v1.addWidget(self.chk_uac)
             lay.addWidget(g1)
 
             g2 = QGroupBox("② 自适应低功耗计划")
@@ -983,10 +1211,11 @@ if _HAS_QT:
             self.spn_idle.setRange(0, 600)
             gl.addWidget(self.spn_idle, 4, 2)
             self.chk_restore = QCheckBox("退出管理器时还原到常规计划")
-            gl.addWidget(self.chk_restore, 5, 0, 1, 4)
-            self.chk_uac = QCheckBox("备份/还原时请求管理员权限以使用完整 .pow (会弹 UAC；不勾选则用无需管理员的设置快照)")
-            gl.addWidget(self.chk_uac, 7, 0, 1, 4)
-            tip = QLabel("规则：高性能时段内始终使用常规计划；时段外只要闲置达到设定分钟数就切低功耗，"
+            gl.addWidget(self.chk_restore, 5, 0, 1, 2)
+            self.chk_trade_cal = QCheckBox("跳过法定节假日(按 A 股交易日历)")
+            self.chk_trade_cal.setToolTip("勾选后工作日遇法定节假日休市也允许按闲置切低功耗；日历不可用时自动按星期生效")
+            gl.addWidget(self.chk_trade_cal, 5, 2, 1, 2)
+            tip = QLabel("规则：高性能时段内（按生效星期，可选跳过法定节假日）始终使用常规计划；时段外闲置达到设定分钟数切低功耗，"
                          "按任意键盘/鼠标立即切回常规。手动选择其他计划时自动切换暂停。")
             tip.setWordWrap(True)
             tip.setStyleSheet("color:#94a3b8;")
@@ -1009,7 +1238,10 @@ if _HAS_QT:
         def _log(self, msg: str):
             self.log_box.appendPlainText(f"[{datetime.datetime.now():%H:%M:%S}] {msg}")
 
-        def _refresh_all(self):
+        def _refresh_plans_and_backups(self, keep_selection: bool = False):
+            """刷新系统计划下拉框与备份列表；keep_selection=True 时保留用户当前未保存的下拉选择与其他控件状态"""
+            prev_normal = str(self.cbo_normal.currentData() or "").lower() if keep_selection else ""
+            prev_low = str(self.cbo_low.currentData() or "").lower() if keep_selection else ""
             plans = list_plans()
             active = get_active_scheme_guid()
             act = next((p["name"] for p in plans if p["guid"] == active), active or "未知")
@@ -1025,9 +1257,16 @@ if _HAS_QT:
                     if str(cbo.itemData(i)).lower() == g:
                         cbo.setCurrentIndex(i)
                         return
-            sel(self.cbo_normal, self.cfg.get("normal_guid"), active)
+            sel(self.cbo_normal, prev_normal or self.cfg.get("normal_guid"), active)
             low = next((p["guid"] for p in plans if p["name"] == LOW_PLAN_NAME), "")
-            sel(self.cbo_low, self.cfg.get("low_guid"), low)
+            sel(self.cbo_low, prev_low or self.cfg.get("low_guid"), low)
+            self.lst_backups.clear()
+            for b in list_backups():
+                self.lst_backups.addItem(f"{b.get('time','')}  {b.get('name','')}  [{b.get('vendor','')}]  {b.get('note','')}")
+                self.lst_backups.item(self.lst_backups.count() - 1).setData(Qt.ItemDataRole.UserRole, b.get("path"))
+
+        def _refresh_all(self):
+            self._refresh_plans_and_backups(keep_selection=False)
             self.chk_enabled.setChecked(bool(self.cfg.get("enabled")))
             sh, sm = _parse_hhmm(self.cfg.get("high_perf_start"), (9, 0))
             eh, em = _parse_hhmm(self.cfg.get("high_perf_end"), (15, 30))
@@ -1039,11 +1278,8 @@ if _HAS_QT:
             self.spn_idle.setValue(int(self.cfg.get("idle_minutes", 10)))
             self.spn_maxcpu.setValue(int(self.cfg.get("low_max_cpu_pct", 50)))
             self.chk_restore.setChecked(bool(self.cfg.get("restore_normal_on_exit", True)))
+            self.chk_trade_cal.setChecked(bool(self.cfg.get("use_trade_calendar", False)))
             self.chk_uac.setChecked(bool(self.cfg.get("use_uac_for_pow", False)))
-            self.lst_backups.clear()
-            for b in list_backups():
-                self.lst_backups.addItem(f"{b.get('time','')}  {b.get('name','')}  [{b.get('vendor','')}]  {b.get('note','')}")
-                self.lst_backups.item(self.lst_backups.count() - 1).setData(Qt.ItemDataRole.UserRole, b.get("path"))
             self._refresh_conservation_ui()
 
         def _refresh_conservation_ui(self):
@@ -1070,62 +1306,95 @@ if _HAS_QT:
 
         def _open_optimizer(self):
             def created(prof, guid):
-                self._refresh_all()
+                self._refresh_plans_and_backups(keep_selection=True)
                 cbo = self.cbo_low if prof == "eco" else self.cbo_normal
                 for i in range(cbo.count()):
-                    if str(cbo.itemData(i)).lower() == guid:
+                    if str(cbo.itemData(i)).lower() == str(guid or "").lower():
                         cbo.setCurrentIndex(i)
                 self._log(f"✅ 已生成{'节能' if prof == 'eco' else '高性能'}优化计划，已选为{'低功耗' if prof == 'eco' else '常规'}计划，点「保存并应用」生效")
-            self._opt_dlg = PowerOptimizeDialog(self.cbo_normal.currentData(), created, self)
+            self._opt_dlg = PowerOptimizeDialog(
+                self.cbo_normal.currentData(),
+                created,
+                self,
+                base_name=self.cbo_normal.currentText(),
+            )
             self._opt_dlg.exec()
 
         def _on_backup_context_menu(self, pos):
             menu = QMenu(self)
-            sel = self.lst_backups.selectedItems()
-            act_del = menu.addAction(f"🗑 删除所选备份 ({len(sel)} 项)" if sel else "🗑 删除所选备份")
-            act_del.setEnabled(bool(sel))
-            act_dedup = menu.addAction("🧹 清理重复备份 (同计划仅留最新)")
+            # 必须在进入嵌套事件循环(menu.exec / QMessageBox)前提取纯字符串路径，避免重入刷新销毁 QListWidgetItem 触发 RuntimeError
+            sel_paths = [str(it.data(Qt.ItemDataRole.UserRole)) for it in self.lst_backups.selectedItems() if it.data(Qt.ItemDataRole.UserRole)]
+            act_del = menu.addAction(f"🗑 删除所选备份 ({len(sel_paths)} 项)" if sel_paths else "🗑 删除所选备份")
+            act_del.setEnabled(bool(sel_paths))
+            act_dedup = menu.addAction("🧹 清理重复备份 (同计划同内容仅留最新)")
             act_dedup.setEnabled(self.lst_backups.count() > 1)
             menu.addSeparator()
             act_clear = menu.addAction("🔥 清空全部备份")
             act_clear.setEnabled(self.lst_backups.count() > 0)
             chosen = menu.exec(self.lst_backups.mapToGlobal(pos))
-            if chosen == act_del and sel:
-                if QMessageBox.question(self, "删除备份", f"确定删除选中的 {len(sel)} 个备份吗？") == QMessageBox.StandardButton.Yes:
-                    cnt = sum(1 for it in sel if delete_backup(it.data(Qt.ItemDataRole.UserRole)))
+            if chosen == act_del and sel_paths:
+                if QMessageBox.question(self, "删除备份", f"确定删除选中的 {len(sel_paths)} 个备份吗？") == QMessageBox.StandardButton.Yes:
+                    cnt = sum(1 for p in sel_paths if delete_backup(p))
                     self._log(f"🗑 已删除 {cnt} 个备份")
-                    self._refresh_all()
+                    self._refresh_plans_and_backups(keep_selection=True)
             elif chosen == act_dedup:
                 cnt = cleanup_duplicate_backups()
                 self._log(f"🧹 已清理 {cnt} 个重复备份" if cnt else "ℹ️ 没有发现重复备份")
-                self._refresh_all()
+                self._refresh_plans_and_backups(keep_selection=True)
             elif chosen == act_clear:
                 if QMessageBox.question(self, "清空备份", "确定清空所有备份记录吗？此操作不可恢复。") == QMessageBox.StandardButton.Yes:
                     cnt = sum(1 for b in list_backups() if delete_backup(b["path"]))
                     self._log(f"🔥 已清空全部 {cnt} 个备份")
-                    self._refresh_all()
+                    self._refresh_plans_and_backups(keep_selection=True)
+
+        def _run_bg_action(self, busy_tip: str, fn: Callable[[], Any], on_done: Callable[[Any], None]):
+            if self._bg_task is not None and self._bg_task.isRunning():
+                self._log("⏳ 已有备份/还原任务正在执行，请稍候...")
+                return
+            self.btn_backup.setEnabled(False)
+            self.btn_restore.setEnabled(False)
+            self._log(busy_tip)
+            worker = _PowerTaskWorker(fn, self)
+            def _handle(res):
+                self.btn_backup.setEnabled(True)
+                self.btn_restore.setEnabled(True)
+                self._bg_task = None
+                on_done(res)
+            worker.finished_result.connect(_handle)
+            self._bg_task = worker
+            worker.start()
 
         def _do_backup(self):
             guid = get_active_scheme_guid()
             if not guid:
                 QMessageBox.warning(self, "备份", "无法读取当前电源计划")
                 return
+            allow_uac = self.chk_uac.isChecked()
             name = next((p["name"] for p in list_plans() if p["guid"] == guid), "")
-            f = backup_plan(guid, name, "手动备份", allow_uac=self.chk_uac.isChecked())
-            self._log(f"✅ 已备份: {f}" if f else "❌ 备份失败")
-            self._refresh_all()
+            def _work():
+                return backup_plan(guid, name, "手动备份", allow_uac=allow_uac)
+            def _done(f):
+                self._log(f"✅ 已备份: {f}" if f and not (isinstance(f, tuple) and f[0] == "error") else "❌ 备份失败")
+                self._refresh_plans_and_backups(keep_selection=True)
+            self._run_bg_action("⏳ 正在备份当前电源计划...", _work, _done)
 
         def _do_restore(self):
-            it = self.lst_backups.currentItem()
-            if not it:
+            sel = self.lst_backups.selectedItems()
+            target_item = sel[0] if sel else self.lst_backups.currentItem()
+            backup_path = str(target_item.data(Qt.ItemDataRole.UserRole)) if target_item and target_item.data(Qt.ItemDataRole.UserRole) else ""
+            if not backup_path:
                 QMessageBox.information(self, "还原", "请先选择一个备份")
                 return
             if QMessageBox.question(self, "还原", "将导入该备份为新的电源计划并激活，现有计划不会被删除。继续？") \
                     != QMessageBox.StandardButton.Yes:
                 return
-            g = restore_backup(it.data(Qt.ItemDataRole.UserRole), allow_uac=self.chk_uac.isChecked())
-            self._log(f"✅ 已还原并激活，新计划 GUID: {g}" if g else "❌ 还原失败")
-            self._refresh_all()
+            allow_uac = self.chk_uac.isChecked()
+            def _work():
+                return restore_backup(backup_path, allow_uac=allow_uac)
+            def _done(g):
+                self._log(f"✅ 已还原并激活，新计划 GUID: {g}" if g and not (isinstance(g, tuple) and g[0] == "error") else "❌ 还原失败")
+                self._refresh_plans_and_backups(keep_selection=True)
+            self._run_bg_action("⏳ 正在还原所选电源计划...", _work, _done)
 
         def _do_create_low(self):
             base = self.cbo_normal.currentData() or get_active_scheme_guid()
@@ -1137,28 +1406,31 @@ if _HAS_QT:
                 self._log("❌ 创建失败: " + "; ".join(res.get("skipped", [])))
                 return
             self._log(f"✅ 低功耗计划 {guid}\n   已应用: {', '.join(res['applied'])}\n   已跳过(本机不支持): {', '.join(res['skipped']) or '无'}")
-            self._refresh_all()
+            self._refresh_plans_and_backups(keep_selection=True)
             for i in range(self.cbo_low.count()):
                 if str(self.cbo_low.itemData(i)).lower() == guid:
                     self.cbo_low.setCurrentIndex(i)
 
         def _save(self):
-            self.cfg.update({
+            new_cfg = dict(self.cfg)
+            new_cfg.update({
                 "enabled": self.chk_enabled.isChecked(),
                 "normal_guid": str(self.cbo_normal.currentData() or "").lower(),
                 "low_guid": str(self.cbo_low.currentData() or "").lower(),
                 "high_perf_start": self.t_start.time().toString("HH:mm"),
                 "high_perf_end": self.t_end.time().toString("HH:mm"),
                 "high_perf_days": [i for i, c in enumerate(self.chk_days) if c.isChecked()],
+                "use_trade_calendar": self.chk_trade_cal.isChecked(),
                 "idle_minutes": self.spn_idle.value(),
                 "low_max_cpu_pct": self.spn_maxcpu.value(),
                 "restore_normal_on_exit": self.chk_restore.isChecked(),
                 "use_uac_for_pow": self.chk_uac.isChecked(),
             })
-            if self.cfg["enabled"] and (self.cfg["normal_guid"] == self.cfg["low_guid"] or not self.cfg["low_guid"]):
+            if new_cfg["enabled"] and (new_cfg["normal_guid"] == new_cfg["low_guid"] or not new_cfg["low_guid"]):
                 QMessageBox.warning(self, "设置", "请先创建低功耗计划，并让常规计划与低功耗计划不同")
                 return
-            if PowerPlanStore.save(self.cfg):
+            if PowerPlanStore.save(new_cfg):
+                self.cfg = new_cfg
                 if self.worker:
                     self.worker.update_config(self.cfg)
                 self._log("✅ 已保存并应用")
@@ -1169,12 +1441,15 @@ if _HAS_QT:
     class PowerOptimizeDialog(QDialog):
         """平台自适应优化：节能 / 高性能 两套推荐，可勾选后一键生成新计划(不改动原计划)"""
 
-        def __init__(self, base_guid: Optional[str], on_created=None, parent=None):
+        def __init__(self, base_guid: Optional[str], on_created=None, parent=None, base_name: str = ""):
             super().__init__(parent)
             from PyQt6.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
+            from PyQt6.QtGui import QColor
             self._QTableWidgetItem = QTableWidgetItem
+            self._QColor = QColor
             self.on_created = on_created
             self.base_guid = base_guid or get_active_scheme_guid()
+            self.base_name = base_name or next((p["name"] for p in list_plans() if p["guid"] == self.base_guid), "当前计划")
             self.pf = detect_platform()
             self.catalog = build_tweak_catalog(self.pf)
             self.current: Dict[str, Optional[List[int]]] = {}
@@ -1233,6 +1508,7 @@ if _HAS_QT:
 
         def _fill(self):
             Item = self._QTableWidgetItem
+            gray = self._QColor("#64748b")
             prof = self.cbo_profile.currentData()
             self.tbl.setRowCount(0)
             for tw in self.catalog:
@@ -1245,13 +1521,16 @@ if _HAS_QT:
                 chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled if supported else Qt.ItemFlag.NoItemFlags)
                 chk.setCheckState(Qt.CheckState.Checked if supported and cur != list(rec) else Qt.CheckState.Unchecked)
                 self.tbl.setItem(r, 0, chk)
-                self.tbl.setItem(r, 1, Item(tw["title"]))
                 cur_s = f"{fmt_value(tw, cur[0])} / {fmt_value(tw, cur[1])}" if cur else "本机不支持"
-                self.tbl.setItem(r, 2, Item(cur_s))
-                self.tbl.setItem(r, 3, Item(f"{fmt_value(tw, rec[0])} / {fmt_value(tw, rec[1])}"))
-                self.tbl.setItem(r, 4, Item(tw["why"]))
+                row_texts = [tw["title"], cur_s, f"{fmt_value(tw, rec[0])} / {fmt_value(tw, rec[1])}", tw["why"]]
+                for col, txt in enumerate(row_texts, start=1):
+                    cell = Item(txt)
+                    cell.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled if supported else Qt.ItemFlag.NoItemFlags)
+                    if not supported:
+                        cell.setForeground(gray)
+                    self.tbl.setItem(r, col, cell)
                 self.tbl.item(r, 1).setData(Qt.ItemDataRole.UserRole, tw["key"])
-            self.lbl_status.setText("已勾选与当前值不同的项目；本机不支持的项目自动置灰。")
+            self.lbl_status.setText("已勾选与当前值不同的项目；本机不支持的项目整行自动置灰。")
 
         def _apply(self):
             prof = self.cbo_profile.currentData()
@@ -1267,13 +1546,15 @@ if _HAS_QT:
                 return
             name = "管理器-节能优化" if prof == "eco" else "管理器-高性能优化"
             if self.base_guid:
-                backup_plan(self.base_guid, "优化前自动备份", f"生成 {name} 前", dedup_if_same=True)
+                backup_plan(self.base_guid, self.base_name, f"生成 {name} 前自动备份", dedup_if_same=True)
             new, ok, bad = apply_tweaks_to_new_plan(self.base_guid or BALANCED_GUID, name, items)
             if not new:
                 self.lbl_status.setText("❌ 生成失败: " + "; ".join(bad))
                 return
+            act_note = ""
             if self.chk_activate.isChecked():
-                set_active_scheme_guid(new)
-            self.lbl_status.setText(f"✅ 已生成计划「{name}」: 成功 {len(ok)} 项，跳过 {len(bad)} 项")
+                act_ok = set_active_scheme_guid(new)
+                act_note = "（已激活）" if act_ok else "（激活失败，请手动切换）"
+            self.lbl_status.setText(f"✅ 已生成计划「{name}」{act_note}: 成功 {len(ok)} 项，跳过 {len(bad)} 项")
             if self.on_created:
                 self.on_created(prof, new)
