@@ -122,17 +122,52 @@ def _sync_orphan_shards(ramdisk_dir, persist_dir, own_pid=None, settle_seconds=1
     return {"synced": synced, "errors": errors}
 
 
+def _find_verified_archive(directory, name):
+    """查找同源压缩归档（优先 .zst，其次 .gz），不存在返回 None。"""
+    for ext in (".zst", ".gz"):
+        cand = os.path.join(directory, name + ext)
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _verify_archive_matches_source(source, archive):
+    """逐字节核对源文件与 .gz/.zst 归档内容完全一致，不一致时抛出 RuntimeError。"""
+    from ats.fusion.shadow_compression import detect_compression
+    kind = detect_compression(archive)
+    if kind == "zst":
+        from ats.fusion.shadow_compression import zstd as _zstd
+        if _zstd is None:
+            raise RuntimeError("缺少 zstandard，无法校验 .zst 归档")
+        with open(source, "rb") as raw, open(archive, "rb") as af, _zstd.ZstdDecompressor().stream_reader(af, closefd=False) as archived:
+            while True:
+                chunk = raw.read(_CHUNK)
+                if archived.read(len(chunk) or 1) != chunk:
+                    raise RuntimeError("压缩档与源文件不一致，拒绝清理")
+                if not chunk:
+                    break
+    else:
+        with open(source, "rb") as raw, gzip.open(archive, "rb") as archived:
+            while True:
+                chunk = raw.read(_CHUNK)
+                if archived.read(len(chunk) or 1) != chunk:
+                    raise RuntimeError("压缩档与源文件不一致，拒绝清理")
+                if not chunk:
+                    break
+
+
 def cleanup_verified_shards(directory, today, keep_days=9, max_files=1, archive_directory=None):
-    """仅删除过期、进程已退出且逐字节匹配压缩档的 PID 原文件。"""
+    """仅删除过期、进程已退出且逐字节匹配压缩档（.zst 或 .gz）的 PID 原文件。"""
     cutoff = (date.fromisoformat(today) - timedelta(days=max(1, keep_days))).isoformat()
     removed, errors = [], []
     root = os.path.realpath(directory)
     if archive_directory:
-        candidates = [{"source": os.path.join(directory, name),
-                       "archive": os.path.join(archive_directory, name + ".gz")}
-                      for name in sorted(os.listdir(directory))
-                      if _DAY_FILE.fullmatch(name) and name[:10] < cutoff
-                      and os.path.isfile(os.path.join(archive_directory, name + ".gz"))]
+        candidates = []
+        for name in sorted(os.listdir(directory)):
+            if _DAY_FILE.fullmatch(name) and name[:10] < cutoff:
+                arch = _find_verified_archive(archive_directory, name)
+                if arch is not None:
+                    candidates.append({"source": os.path.join(directory, name), "archive": arch})
     else:
         candidates = cleanup_candidates(directory, cutoff)
     for candidate in candidates:
@@ -147,13 +182,7 @@ def cleanup_verified_shards(directory, today, keep_days=9, max_files=1, archive_
             if os.path.dirname(os.path.realpath(source)) != root or os.path.islink(source):
                 raise RuntimeError("清理目标超出日志目录")
             before = os.stat(source)
-            with open(source, "rb") as raw, gzip.open(candidate["archive"], "rb") as archived:
-                while True:
-                    chunk = raw.read(_CHUNK)
-                    if archived.read(len(chunk) or 1) != chunk:
-                        raise RuntimeError("压缩档与源文件不一致，拒绝清理")
-                    if not chunk:
-                        break
+            _verify_archive_matches_source(source, candidate["archive"])
             after = os.stat(source)
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                 raise RuntimeError("源文件发生变化，拒绝清理")
@@ -319,14 +348,15 @@ def cleanup_candidates(directory, before_day):
         except ValueError:
             continue
         path = os.path.join(directory, name)
-        if day < cutoff and os.path.isfile(path) and os.path.isfile(path + ".gz"):
-            result.append({"source": path, "archive": path + ".gz", "source_bytes": os.path.getsize(path),
+        arch = _find_verified_archive(directory, name) if day < cutoff and os.path.isfile(path) else None
+        if arch is not None:
+            result.append({"source": path, "archive": arch, "source_bytes": os.path.getsize(path),
                            "requires_revalidation": True})
     return result
 
 
 def archive_finished_days(directory, before_day, settle_seconds=120, max_files=1, now=None):
-    """限量归档稳定的历史日；保留源文件，失败由调用方记录并重试。"""
+    """限量归档稳定的历史日；保留源文件，已存在 .zst 或 .gz 归档时自动跳过避免重复压缩。"""
     cutoff = date.fromisoformat(before_day)
     now = time.time() if now is None else float(now)
     archived, errors = [], []
@@ -339,7 +369,7 @@ def archive_finished_days(directory, before_day, settle_seconds=120, max_files=1
             if date.fromisoformat(name[:10]) >= cutoff:
                 continue
             source = os.path.join(directory, name)
-            if os.path.exists(source + ".gz"):
+            if os.path.exists(source + ".gz") or os.path.exists(source + ".zst"):
                 continue
             if now - os.stat(source).st_mtime < settle_seconds:
                 continue

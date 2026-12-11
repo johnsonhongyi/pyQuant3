@@ -213,3 +213,33 @@ def test_sync_orphan_shards_and_cleanup_handle_seq_suffix(tmp_path, monkeypatch)
     assert not clean_res["errors"]
     assert str(old_seq) in clean_res["removed"]
     assert not old_seq.exists()
+
+
+def test_archive_finished_days_and_cleanup_recognize_zst_archive(tmp_path, monkeypatch):
+    from ats.fusion import shadow_archive
+    from ats.fusion.shadow_compression import compress_file_verified, zstd as _zstd
+
+    if _zstd is None:
+        pytest.skip("zstandard not installed")
+
+    persist_dir = tmp_path / "persist_zst"
+    persist_dir.mkdir()
+    src = persist_dir / "2026-10-01_999999_s001.jsonl"
+    src.write_text('{"code":"300394","price":150.0}\n', encoding="utf-8")
+    zst_path = persist_dir / (src.name + ".zst")
+    compress_file_verified(str(src), str(zst_path), use_zstd=True, level=3)
+
+    monkeypatch.setattr(shadow_archive, "_pid_alive", lambda pid: False)
+    future_now = src.stat().st_mtime + 300
+
+    # 已存在 .zst 归档时不再重复生成 .gz
+    arch_res = shadow_archive.archive_finished_days(str(persist_dir), before_day="2026-12-11", now=future_now)
+    assert arch_res["archived"] == []
+    assert not (persist_dir / (src.name + ".gz")).exists()
+
+    # cleanup_verified_shards 可逐字节核验 .zst 并安全删除过期源分片
+    clean_res = shadow_archive.cleanup_verified_shards(str(persist_dir), today="2026-12-11", keep_days=9, max_files=5)
+    assert not clean_res["errors"]
+    assert str(src) in clean_res["removed"]
+    assert not src.exists()
+    assert zst_path.exists()
