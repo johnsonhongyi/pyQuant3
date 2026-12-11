@@ -858,7 +858,7 @@ def build_tweak_catalog(pf: Dict[str, Any]) -> List[Dict[str, Any]]:
         dict(key="usb", sub=G_USB, setting="48e6b7a6-50f5-4782-a5d4-53bb8f07e226", title="USB 选择性挂起", labels=USB_LABELS,
              eco=(1, 1), perf=(0, 1), why="高性能插电时关闭挂起，避免键鼠/采集设备偶发断连与唤醒延迟"),
         dict(key="disk", sub=G_DISK, setting="6738e2c4-e8a5-4a42-b16a-e040e769756e", title="关闭硬盘等待(秒,0=从不)", unit="秒",
-             eco=(1200, 600), perf=(0, 1200), why="SSD 空闲自身功耗很低，节能设 20 分钟；高性能插电不关闭避免唤醒卡顿"),
+             eco=(0, 600), perf=(0, 1200), why="NVMe SSD 空闲自身功耗极低，7x24 插电设 0(从不关闭)避免读写唤醒卡顿；电池模式 10 分钟"),
         dict(key="video", sub=G_VIDEO, setting="3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", title="关闭显示器(秒)", unit="秒",
              eco=(600, 300), perf=(1800, 600), why="黑屏省电；节能 10 分钟关屏，高性能 30 分钟，可按习惯调整"),
     ]
