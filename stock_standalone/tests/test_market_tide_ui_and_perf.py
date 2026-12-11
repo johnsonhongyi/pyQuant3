@@ -2661,3 +2661,55 @@ def test_flat_stock_overlay_float_resize_double_zoom_and_persist(tmp_path):
         assert ov2._collapsed is False
     finally:
         dlg2.close()
+
+
+def test_flat_mode_selected_and_highlighted_distinct_colors():
+    """回归：板块平面模式下全部板块同向红/绿时，点选与高亮板块必须有鲜明区分色且置顶渲染。"""
+    from ats.ui.market_tide_dialog import FLAT_HIGHLIGHT_COLORS, FLAT_SELECTED_COLOR
+
+    app = _get_qapp()
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=200, n_sectors=50, n_slots=20)
+    sectors = len(frame['sectors'])
+    frame['vwap_bias'] = frame['vwap_bias'].copy()
+    frame['day_pct'] = frame['day_pct'].copy()
+    # 全部板块均为上涨（模拟普涨日同色场景）
+    for sid in range(sectors):
+        frame['vwap_bias'][:20, sid] = np.linspace(0.2, 2.0 + sid * 0.05, 20)
+        frame['day_pct'][:20, sid] = 2.0 + sid * 0.05
+
+    plot = TidePlot()
+    try:
+        plot.resize(1100, 800)
+        plot.flat_sector_ids = list(range(sectors))
+        plot.show_frame(frame, 19, 5, render_style='flat', highlighted_sectors=[1, 2])
+        plot.show()
+        app.processEvents()
+        plot.repaint()
+
+        path_by_sid = {p['index']: p for p in plot._hover_paths if p['kind'] == 'sector'}
+        assert 5 in path_by_sid
+        assert path_by_sid[5]['color'] == FLAT_SELECTED_COLOR
+        assert path_by_sid[1]['color'] == FLAT_HIGHLIGHT_COLORS[0]
+        assert path_by_sid[2]['color'] == FLAT_HIGHLIGHT_COLORS[1]
+        assert path_by_sid[0]['color'] == '#ff665e'
+        # 点选板块最后入栈（置顶）
+        sector_order = [p['index'] for p in plot._hover_paths if p['kind'] == 'sector']
+        assert sector_order[-1] == 5
+
+        # 像素验证：选中板块标签边框呈亮金色，与普通上涨红明显区分
+        tile_by_sid = {sid: rect for rect, sid in plot._flat_tiles}
+        img = plot.grab().toImage()
+        sel_rect = tile_by_sid[5]
+        norm_rect = tile_by_sid[0]
+        sel_px = img.pixelColor(int(sel_rect.center().x()), int(sel_rect.top()))
+        norm_px = img.pixelColor(int(norm_rect.center().x()), int(norm_rect.top()))
+        assert sel_px.red() > 200 and sel_px.green() > 170 and sel_px.blue() < 80
+        assert norm_px != sel_px
+
+        # 验证从 surface 切到 flat 时自动翻页使靠后的选中板块可见
+        plot.show_frame(frame, 19, sectors - 1, render_style='surface', highlighted_sectors=[1, 2])
+        plot.show_frame(frame, 19, sectors - 1, render_style='flat', highlighted_sectors=[1, 2])
+        plot.repaint()
+        assert (sectors - 1) in {sid for _, sid in plot._flat_tiles}
+    finally:
+        plot.close()

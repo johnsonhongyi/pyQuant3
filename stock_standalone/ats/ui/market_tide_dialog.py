@@ -50,6 +50,8 @@ from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
 
 log = logging.getLogger(__name__)
 TOP_COLORS = ('#ff5e57', '#ff9f43', '#38bdf8', '#2ecc71', '#c084fc')
+FLAT_SELECTED_COLOR = '#facc15'
+FLAT_HIGHLIGHT_COLORS = ('#38bdf8', '#c084fc', '#ff9f43', '#22d3ee', '#f472b6')
 STOCK_OVERLAY_COLORS = ('#ff4d94', '#a78bfa', '#f59e0b', '#22d3ee', '#34d399', '#fb7185', '#60a5fa')
 _TIDE_FAVORITES_NODE = 'market_tide_stock_favorites_v1'
 _STOCK_CODE_PATTERN = re.compile(r'(?<![0-9])[0-9]{6}(?![0-9])')
@@ -2091,7 +2093,7 @@ class TidePlot(QWidget):
         self.filter_mode = filter_mode or 'all'
         self.metric_mode = metric_mode or 'vwap_bias'
         self.render_style = render_style or 'surface'
-        if (selection_changed and self.render_style == 'flat'
+        if ((selection_changed or style_changed) and self.render_style == 'flat'
                 and self.selected in self.flat_sector_ids):
             index = self.flat_sector_ids.index(self.selected)
             count = max(1, getattr(self, '_flat_page_size', 24))
@@ -3257,14 +3259,74 @@ class TidePlot(QWidget):
             p.setPen(QColor('#86a8bb'))
             p.drawText(QRectF(x - 23, bottom + 3, 46, 19), Qt.AlignmentFlag.AlignCenter, label)
 
+        highlighted_sids = [
+            int(sid) for sid in self.highlighted_sector_ids
+            if 0 <= int(sid) < len(d['sectors']) and int(sid) != self.selected
+        ]
+        highlight_color_by_sid = {
+            sid: QColor(FLAT_HIGHLIGHT_COLORS[idx % len(FLAT_HIGHLIGHT_COLORS)])
+            for idx, sid in enumerate(highlighted_sids)
+        }
+        has_focus = (
+            (0 <= self.selected < len(d['sectors']) and self.selected in series_by_sid)
+            or any(sid in series_by_sid for sid in highlight_color_by_sid)
+        )
+        draw_items = []
         for row, sid in enumerate(visible):
             if sid not in series_by_sid:
                 continue
+            rect = QRectF(label_x, top + row * row_h, label_w, row_h - 2)
+            self._flat_tiles.append((rect, sid))
+            tier = 2 if sid == self.selected else (1 if sid in highlight_color_by_sid else 0)
+            draw_items.append((tier, row, sid, rect))
+        # 普通板块先绘、捕手高亮次之、当前点选置顶，确保选中曲线不被同色线淹没且悬停优先命中
+        draw_items.sort(key=lambda item: (item[0], item[1]))
+
+        bold_font = QFont(font)
+        bold_font.setBold(True)
+        for tier, row, sid, rect in draw_items:
             values = series_by_sid[sid]
             valid = np.isfinite(values)
             change = _metric_value(d, 'day_pct', t, sid)
-            color = QColor('#8a9ca8' if not np.isfinite(change) else
-                           '#ff665e' if change > 0 else '#32cf86' if change < 0 else '#a8bac5')
+            base_color = QColor('#8a9ca8' if not np.isfinite(change) else
+                                '#ff665e' if change > 0 else '#32cf86' if change < 0 else '#a8bac5')
+            if tier == 2:
+                color = QColor(FLAT_SELECTED_COLOR)
+                curve_color = QColor(color)
+                line_w = 2.6
+                leader_pen = QPen(color, 1.3)
+                dot_r = 4.0
+                tile_bg = QColor('#26210c')
+                tile_border = QPen(color, 1.8)
+                text_color = QColor('#fde047')
+            elif tier == 1:
+                color = QColor(highlight_color_by_sid[sid])
+                curve_color = QColor(color)
+                line_w = 1.8
+                leader_pen = QPen(color, 1.0)
+                dot_r = 3.2
+                tile_bg = QColor('#13283a')
+                tile_border = QPen(color, 1.3)
+                text_color = QColor(color)
+            else:
+                color = base_color
+                dot_r = 2.7
+                if has_focus:
+                    curve_color = QColor(base_color)
+                    curve_color.setAlpha(100)
+                    line_w = 1.0
+                    leader_pen = QPen(QColor(base_color.red(), base_color.green(), base_color.blue(), 95), 0.7)
+                    tile_bg = QColor('#10202e')
+                    tile_border = QPen(QColor(base_color.red(), base_color.green(), base_color.blue(), 110), 0.7)
+                    text_color = QColor(base_color.red(), base_color.green(), base_color.blue(), 210)
+                else:
+                    curve_color = QColor(base_color)
+                    line_w = 1.1
+                    leader_pen = QPen(base_color, 0.7)
+                    tile_bg = QColor('#10202e')
+                    tile_border = QPen(base_color, 0.8)
+                    text_color = QColor(base_color)
+
             edges = self._connect_edges(ticks, values, valid)
             screen_x = left + graph_w * ticks / self._time_span
             screen_y = bottom - chart_height * (values - low) / span
@@ -3283,11 +3345,16 @@ class TidePlot(QWidget):
                         started = True
                     last = point
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(color, 2.1 if sid == self.selected else 1.1))
             p.save()
             p.setClipRect(QRectF(left, top, graph_w, chart_height))
+            if tier == 2:
+                glow = QColor(color)
+                glow.setAlpha(75)
+                p.setPen(QPen(glow, 5.2))
+                p.drawPath(path)
+            p.setPen(QPen(curve_color, line_w))
             p.drawPath(path)
-            p.setPen(QPen(color, 1.0, Qt.PenStyle.DashLine))
+            p.setPen(QPen(curve_color, 1.0, Qt.PenStyle.DashLine))
             if self._day_start:
                 for a, za, b, zb in opening_bridges(ticks, values, self._plot_slot):
                     p.drawLine(project(a, za), project(b, zb))
@@ -3297,18 +3364,21 @@ class TidePlot(QWidget):
                     a, b = gap
                     p.drawLine(project(int(ticks[a]), values[a]), project(int(ticks[b]), values[b]))
             p.restore()
-            rect = QRectF(label_x, top + row * row_h, label_w, row_h - 2)
-            self._flat_tiles.append((rect, sid))
             if last is not None:
                 last.setY(max(top, min(bottom, last.y())))
-                p.setPen(QPen(color, 0.7))
+                p.setPen(leader_pen)
                 p.drawLine(last, QPointF(rect.left(), rect.center().y()))
-                p.setBrush(color)
-                p.drawEllipse(last, 2.7, 2.7)
-            p.setPen(QPen(color, 1.4 if sid == self.selected else 0.8))
-            p.setBrush(QColor('#10202e'))
+                if tier == 2:
+                    p.setPen(QPen(QColor('#ffffff'), 1.2))
+                else:
+                    p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(curve_color)
+                p.drawEllipse(last, dot_r, dot_r)
+            p.setPen(tile_border)
+            p.setBrush(tile_bg)
             p.drawRoundedRect(rect, 3, 3)
-            p.setPen(color)
+            p.setFont(bold_font if tier == 2 else font)
+            p.setPen(text_color)
             ref = sid in self.reference_sector_ids
             value_slot = self._day_start + (min(t, SPLIT - 1) if ref else t)
             value = float(mat[value_slot, sid]) if mat is not None else float('nan')
@@ -3324,6 +3394,7 @@ class TidePlot(QWidget):
                        fm.elidedText(title, Qt.TextElideMode.ElideRight, title_w))
             p.drawText(QRectF(rect.right() - number_w - 4, rect.top(), number_w, rect.height()),
                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, number)
+        p.setFont(font)
 
         p.setPen(QColor('#9cc0d6'))
         last_row = min(len(ids), self.flat_page + len(visible))
