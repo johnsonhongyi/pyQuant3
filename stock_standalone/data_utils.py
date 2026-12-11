@@ -3416,6 +3416,8 @@ def fetch_and_process(
     last_market_source_audit_at = 0.0
     last_queue_backpressure_log = 0.0
     last_rank_diagnostic = float('-inf')
+    idle_mem_trimmed_date = None
+    was_in_work_session = False
     parent_pid = os.getppid()
     from sys_utils import is_process_alive
 
@@ -3639,6 +3641,26 @@ def fetch_and_process(
                 continue
 
             elif (loop_counter > 1 or START_INIT > 0) and not cct.get_work_time():
+                # 盘中 -> 收盘休市边沿或非交易时段空闲：清理进程内大表、TDX 静态缓存与 Sina 内存缓存并归还工作集
+                # 午间休市 (11:30 - 13:00) 保留热缓存，避免 13:00 午盘开盘首帧全量冷重载
+                is_lunch_break = cct.get_trade_date_status() and (1130 <= now_int < 1300)
+                if not is_lunch_break and (was_in_work_session or (now_int >= 1505 and idle_mem_trimmed_date != today)):
+                    try:
+                        df_allDF.clear()
+                        lastpTDX_DF_Dict.clear()
+                        lastpTDX_DF = pd.DataFrame()
+                        top_all = pd.DataFrame()
+                        df_all = None
+                        linkage_quote_cache = pd.DataFrame()
+                        linkage_quote_cache_at.clear()
+                        Sina(readonly=True).clear_unified_cache(force_gc=True)
+                        tdd.clear_tdx_static_memory_cache()
+                        from sys_utils import trim_process_working_set
+                        trim_process_working_set(collect_gc=True, tag="DataFetchProcess-Idle")
+                    except Exception as e_trim:
+                        logger.debug(f"[DataFetchProcess] Idle memory trim error: {e_trim}")
+                    was_in_work_session = False
+                    idle_mem_trimmed_date = today
                 for _ in range(5):
                     if not flag.value or get_status(status_callback) != last_status:
                         break
@@ -3646,6 +3668,7 @@ def fetch_and_process(
                 print(".", end=' ')
                 continue
             else:
+                was_in_work_session = True
                 logger.info(f'start work : {cct.get_now_time()} get_work_time: {cct.get_work_time()} , START_INIT :{START_INIT} ')
 
             resample_ui = g_values.getkey("resample") or "d"

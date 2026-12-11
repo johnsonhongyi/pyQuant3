@@ -216,6 +216,30 @@ def _worker_entry(connection, root):
                     from next_day_anomaly_watch import mark_events_delivered
                     result = {"acknowledged": mark_events_delivered(
                         os.path.join(root, "datacsv"), request["target_date"], request["event_ids"])}
+                elif request["action"] == "trim_memory":
+                    evicted = 0
+                    try:
+                        from ats.bounded_evaluation_store import evaluation_store
+                        evicted = int(evaluation_store.trim_clean_cache(force_flush=True))
+                    except Exception:
+                        pass
+                    try:
+                        from JSONData import sina_data
+                        sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+                    except Exception:
+                        pass
+                    try:
+                        from JSONData import tdx_data_Day
+                        tdx_data_Day.clear_tdx_static_memory_cache()
+                    except Exception:
+                        pass
+                    trim_stats = {}
+                    try:
+                        from sys_utils import trim_process_working_set
+                        trim_stats = trim_process_working_set(collect_gc=True, tag="NextDayWatch-EOD")
+                    except Exception:
+                        pass
+                    result = {"pid": os.getpid(), "evicted": evicted, "trim": trim_stats}
                 else:
                     result = {"pid": os.getpid()}
                 connection.send(result)
@@ -256,6 +280,15 @@ class NextDayWatchProcess:
                 return self._request_serial(action, deadline, **payload)
         except Exception as exc:
             return {"events": [], "error": str(exc)}
+
+    def trim_memory(self, timeout: float = 10.0) -> dict:
+        """盘后通知已存活的 NextDayWatch 子进程执行缓存瘦身与工作集归还；未启动时直接跳过，不拉起新进程。"""
+        if self._closed.is_set():
+            return {"trimmed": False, "reason": "worker_closed"}
+        process = self._process
+        if process is None or not process.is_alive():
+            return {"trimmed": False, "reason": "not_running"}
+        return self.request("trim_memory", timeout=timeout)
 
     def _request_serial(self, action, deadline, **payload):
         # Called only by background threads; at most one request can be in flight.

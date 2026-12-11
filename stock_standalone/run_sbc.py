@@ -558,6 +558,114 @@ def persist_sbc_runtime_caches():
     return success
 
 
+_sbc_maint_state = {
+    "active_session_date": time.strftime("%Y-%m-%d"),
+    "eod_trimmed_date": None,
+    "eod_trim_in_progress": False,
+}
+
+
+def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_tdx_reset: bool = True) -> str:
+    """
+    --sbc-hold 24x7 盘后内存瘦身与次日交易日跨日维护：
+    - 08:30+（交易日跨日）：触发 TDXGlobalCachePool 盘前滚动与 TDXRealtimeFetcher 断开重测，保留已打开窗口。
+    - 15:35 后（非交易时段）：后台落盘缓存 + 清理临时大缓存 + gc.collect() + trim_process_working_set()，不阻塞 Qt 主线程。
+    """
+    from datetime import datetime as _dt
+    dt_now = now_dt or _dt.now()
+    today_str = dt_now.strftime("%Y-%m-%d")
+    now_hm = dt_now.hour * 100 + dt_now.minute
+    st = _sbc_maint_state if state is None else state
+
+    try:
+        from ats.tdx_realtime_fetcher import is_trading_time, TDXGlobalCachePool
+        try:
+            is_trading = bool(is_trading_time(dt_now)[0])
+        except TypeError:
+            is_trading = bool(is_trading_time()[0])
+        is_trade_day = bool(TDXGlobalCachePool.is_trading_day(today_str))
+    except Exception:
+        is_trading = False
+        is_trade_day = False
+
+    if now_hm >= 830 and is_trade_day and st.get("active_session_date") != today_str:
+        def _do_premarket_reset():
+            try:
+                from ats.tdx_realtime_fetcher import TDXGlobalCachePool, TDXConnectionPoolFactory
+                pool = TDXGlobalCachePool._instance
+                if pool is not None:
+                    pool.premarket_rollover_for_new_day(today_str)
+                fetcher = TDXConnectionPoolFactory.get_fetcher()
+                if fetcher is not None and hasattr(fetcher, "reset_for_new_trading_day"):
+                    fetcher.reset_for_new_trading_day(retest=True)
+            except Exception as exc:
+                print(f"[SBC Launcher] 盘前 TDX 重置异常: {exc}")
+
+        if async_tdx_reset:
+            import threading as _threading
+            _threading.Thread(target=_do_premarket_reset, name="SBC_Premarket_TDX_Reset", daemon=True).start()
+        else:
+            _do_premarket_reset()
+        st["active_session_date"] = today_str
+        st["eod_trimmed_date"] = None
+        return "premarket_rollover"
+
+    if (
+        not is_trading
+        and now_hm >= 1535
+        and st.get("eod_trimmed_date") != today_str
+        and not st.get("eod_trim_in_progress", False)
+    ):
+        st["eod_trim_in_progress"] = True
+
+        def _do_eod_trim():
+            try:
+                try:
+                    persist_sbc_runtime_caches()
+                except Exception:
+                    pass
+                try:
+                    from ats.tdx_realtime_fetcher import TDXGlobalCachePool
+                    pool = TDXGlobalCachePool._instance
+                    if pool is not None:
+                        if hasattr(pool, "trim_transient_caches"):
+                            pool.trim_transient_caches()
+                        else:
+                            with pool._mutex:
+                                pool._multi_day_df_cache.clear()
+                                pool._quotes_cache.clear()
+                                pool._kline_cache.clear()
+                except Exception:
+                    pass
+                try:
+                    from JSONData import sina_data
+                    sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+                except Exception:
+                    pass
+                try:
+                    from JSONData import tdx_data_Day
+                    tdx_data_Day.clear_tdx_static_memory_cache()
+                except Exception:
+                    pass
+                try:
+                    from sys_utils import trim_process_working_set
+                    trim_process_working_set(collect_gc=True, tag="SBC-Hold-EOD")
+                except Exception:
+                    pass
+                st["eod_trimmed_date"] = today_str
+            finally:
+                st["eod_trim_in_progress"] = False
+
+        if async_tdx_reset:
+            import threading as _threading
+            _threading.Thread(target=_do_eod_trim, name="SBC_EOD_MemTrim", daemon=True).start()
+        else:
+            _do_eod_trim()
+        return "eod_trimmed"
+
+    return "noop"
+
+
 def quit_and_save_all_sbc_windows():
     """【🛑 统一一键退出并持久化保存全部 SBC 窗口】
     支持：
@@ -1201,6 +1309,10 @@ def main():
     _keep_alive_timer = QTimer()
     _keep_alive_timer.timeout.connect(_on_keep_alive_and_orphan_check)
     _keep_alive_timer.start(500)
+
+    _sbc_maint_timer = QTimer()
+    _sbc_maint_timer.timeout.connect(lambda: sbc_24x7_maintenance_tick())
+    _sbc_maint_timer.start(60000)
 
     if cli_code:
         print(f"[SBC Launcher] 启动指定 SBC 实盘分时窗口: 标的代码={cli_code}, 初始周期={period}")

@@ -1696,7 +1696,8 @@ class TDXGlobalCachePool:
         except Exception:
             pass
 
-    def _check_date_rollover(self, force_from_date: Optional[str] = None):
+    def _check_date_rollover(self, force_from_date: Optional[str] = None,
+                             target_day: Optional[str] = None):
         """
         【次日交易日自动滚动迭代剔除早期数据增量更新 (Sliding Window Roll-Forward)】
         - 跨交易日时绝不无脑清空历史！
@@ -1706,7 +1707,7 @@ class TDXGlobalCachePool:
         - 仅清空今日盘中临时缓存，今日仅需拉取当天 1 天轻量增量 (15ms)，彻底杜绝重拉 2400 根 Bar；
         - 原子持久化到 RamDisk，次日开盘 0 网络秒级呈现！
         """
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        today_str = str(target_day or datetime.now().strftime("%Y-%m-%d"))[:10]
         effective_old_date = force_from_date or self._current_date_str
 
         # 核心交易日与开盘门禁：非交易日 (周末/节假日) 或交易日早盘未开盘 (< 09:30)，严禁自动跨日滚动与早期数据淘汰！
@@ -1871,6 +1872,50 @@ class TDXGlobalCachePool:
             self.flush_to_ramdisk(force=True)
         except Exception:
             pass
+
+    def trim_transient_caches(self) -> int:
+        """
+        盘后内存瘦身：清理易失性临时缓存（多日合并视图、报价快照、K线短缓存、日线指标），
+        保留 _history_static_bars 与 _incremental_intraday_pool 以便次日盘前滚动合并。
+        """
+        with self._mutex:
+            cleared = (
+                len(self._multi_day_df_cache)
+                + len(self._quotes_cache)
+                + len(self._kline_cache)
+                + len(self._daily_metrics_cache)
+            )
+            self._multi_day_df_cache.clear()
+            self._quotes_cache.clear()
+            self._kline_cache.clear()
+            self._daily_metrics_cache.clear()
+            return cleared
+
+    def premarket_rollover_for_new_day(self, today_str: Optional[str] = None) -> bool:
+        """
+        交易日盘前 (08:30+) 安全跨日切换：
+        将昨日增量平滑并入静态基线，清除昨日盘中增量与短期缓存并推进 _current_date_str。
+        """
+        target_day = str(today_str or datetime.now().strftime("%Y-%m-%d"))[:10]
+        if not self.is_trading_day(target_day):
+            return False
+        with self._mutex:
+            if getattr(self, "_last_rolled_date", None) == target_day and self._current_date_str == target_day:
+                return False
+            old_date = self._current_date_str
+        if old_date and old_date != target_day:
+            self._check_date_rollover(force_from_date=old_date, target_day=target_day)
+        with self._mutex:
+            self._multi_day_df_cache.clear()
+            self._incremental_intraday_pool.clear()
+            self._daily_metrics_cache.clear()
+            self._quotes_cache.clear()
+            self._kline_cache.clear()
+            self._current_date_str = target_day
+            self._last_rolled_date = target_day
+            self._is_dirty = True
+            self._dirty_revision += 1
+        return True
 
     # ── 1. 静态历史分时长效缓存 ──
     def _ensure_startup_code_loaded(self, code: str):
@@ -3189,6 +3234,36 @@ class TDXRealtimeFetcher:
             return False
         except Exception:
             return False
+
+    def reset_for_new_trading_day(self, retest: bool = True) -> bool:
+        """
+        次日交易日盘前重置：清空昨日失效节点冷却黑名单与全局熔断冷却，
+        先断开隔夜残留 TCP 连接，再重新测速刷新 active_hosts_pool 并重连。
+        """
+        with self._conn_lock:
+            cleared = len(self._dead_hosts_cooldown) if hasattr(self, "_dead_hosts_cooldown") else 0
+            if hasattr(self, "_dead_hosts_cooldown"):
+                self._dead_hosts_cooldown.clear()
+            if hasattr(self, "_global_connect_cooldown_until"):
+                self._global_connect_cooldown_until = 0.0
+            try:
+                self.add_log(f"🌅 [TDX盘前重置] 已清空 {cleared} 条失效节点冷却记录，准备重新测速连接。", level="INFO")
+            except Exception:
+                pass
+            if retest:
+                try:
+                    # 必须先断开隔夜残留连接，避免 connect() 因 _is_connected==True 直接早退短路
+                    if hasattr(self, "disconnect"):
+                        self.disconnect()
+                    else:
+                        self._is_connected = False
+                        self.api = None
+                    self._init_best_server(force=True)
+                    return bool(self.connect(probe=True, force=True))
+                except Exception as exc:
+                    logger.warning(f"[TDX盘前重置] 重新测速/连接异常: {exc}")
+                    return False
+        return True
 
     def connect(self, probe: bool = True, force: bool = False) -> bool:
         """建立或确保连接（带真实行情探针健康校验、极速直连与全局连接熔断防雪崩保护）"""

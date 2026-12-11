@@ -300,6 +300,22 @@ class CapitalDragonEngine:
         self._requested_summary_frame = None
         self._market_summary_callbacks = []
 
+    def clear_caches(self, include_summary: bool = False) -> None:
+        """线程安全清空龙头报告缓存；跨日盘前可一并清空昨日大盘摘要与大单缓存。"""
+        with self._cache_lock:
+            self._cached_report.clear()
+            self._cached_time = 0.0
+            self._cached_df_len = 0
+            self._cached_df_first_code = ""
+            self._cached_input_key = None
+        if include_summary:
+            self._bg_market_summary_cache = {}
+            self._bg_market_summary_ts = 0.0
+            self._big_count_cache = {}
+            self._big_count_cache_ts = 0.0
+            self._pending_summary_frame = None
+            self._requested_summary_frame = None
+
     def get_cached_report(self, max_age: float = 5.0, df_check: Optional[pd.DataFrame] = None, fallback_stale: bool = False) -> Optional[Dict[str, Any]]:
         """获取最近缓存的分析报告 (零开销，极速，支持 fallback_stale 宽松回退模式避免主线程卡死)"""
         with self._cache_lock:

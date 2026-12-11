@@ -2639,6 +2639,14 @@ _TEST_ALLOW_RAMDISK_MIRROR = False
 HOT_POOL_SHUTDOWN_TIMEOUT = 35.0
 
 
+def clear_loaded_hot_pool_cache() -> int:
+    """盘后清空已加载的热池快照内存投影缓存，释放常驻内存。"""
+    with _IO_CACHE_LOCK:
+        cleared = len(_LOADED_HOT_POOL_CACHE)
+        _LOADED_HOT_POOL_CACHE.clear()
+        return cleared
+
+
 def _stat_sig(path: str) -> Optional[Tuple[int, int, int]]:
     try:
         st = os.stat(path)

@@ -1,0 +1,525 @@
+# -*- coding: utf-8 -*-
+import os
+import sys
+import threading
+import types
+from datetime import datetime
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import pytest
+
+
+def test_trim_process_working_set_and_winapi_memory_fallback():
+    from sys_utils import get_process_memory_mb, trim_process_working_set
+
+    # 构造可回收循环引用
+    a = []
+    a.append(a)
+    del a
+
+    res = trim_process_working_set(collect_gc=True, tag="UT-Trim")
+    assert isinstance(res, dict)
+    assert res["tag"] == "UT-Trim"
+    assert res["collected"] >= 0
+    assert res["ws_before_mb"] >= 0.0
+    assert res["ws_after_mb"] >= 0.0
+    if sys.platform == "win32":
+        assert res["trimmed"] is True
+        # 验证 psutil 不可用时 64 位 WinAPI 兜底也能准确读取 WS / Private
+        with patch.dict(sys.modules, {"psutil": None}):
+            ws_mb, priv_mb = get_process_memory_mb()
+        assert ws_mb > 0.0
+        assert priv_mb > 0.0
+
+
+def test_evaluation_store_trim_clean_cache(tmp_path):
+    from ats.bounded_evaluation_store import EvaluationStore
+
+    store = EvaluationStore()
+    clean_path = str(tmp_path / "clean.json")
+    dirty_path = str(tmp_path / "dirty.json")
+
+    with store._lock:
+        store._cache[os.path.abspath(clean_path)] = {
+            "version": None,
+            "value": {"a": 1},
+            "dirty": False,
+            "last_write": 0.0,
+        }
+        store._cache[os.path.abspath(dirty_path)] = {
+            "version": None,
+            "value": {"b": 2},
+            "dirty": True,
+            "last_write": 0.0,
+        }
+
+    with patch.object(store, "flush", return_value=False) as mock_flush:
+        evicted = store.trim_clean_cache(force_flush=True)
+
+    mock_flush.assert_called_once_with(timeout_sec=2.0, require_clean=False, force=True)
+    assert evicted == 1
+    assert os.path.abspath(clean_path) not in store._cache
+    assert os.path.abspath(dirty_path) in store._cache
+
+
+def test_tdx_realtime_fetcher_reset_disconnects_stale_session():
+    from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
+
+    fetcher = TDXRealtimeFetcher.__new__(TDXRealtimeFetcher)
+    fetcher._conn_lock = threading.RLock()
+    fetcher._dead_hosts_cooldown = {("1.2.3.4", 7709): 9999999999.0}
+    fetcher._global_connect_cooldown_until = 9999999999.0
+    fetcher._is_connected = True
+    old_api = MagicMock()
+    fetcher.api = old_api
+    fetcher.current_host = ("OldHost", "1.2.3.4", 7709)
+    fetcher._unlisted_or_dormant_codes = set()
+    fetcher._no_quote_counts = {}
+    fetcher._no_quote_last_attempt = {}
+    fetcher._global_connect_fail_count = 0
+    fetcher._last_server_init_warn_time = 0.0
+    fetcher._last_connect_fail_warn_time = 0.0
+    fetcher.add_log = MagicMock()
+
+    def _fake_init_best(force=False):
+        fetcher.current_host = ("NewHost", "5.6.7.8", 7709)
+
+    new_api = MagicMock()
+    new_api.connect.return_value = True
+
+    with patch.object(fetcher, "_init_best_server", side_effect=_fake_init_best) as mock_init, \
+         patch("ats.tdx_realtime_fetcher.TdxHq_API", return_value=new_api), \
+         patch.object(fetcher, "_probe_host_alive", return_value=True) as mock_probe, \
+         patch.object(fetcher, "_remember_successful_host"):
+        ok = fetcher.reset_for_new_trading_day(retest=True)
+
+    # 关键验证：必须先断开昨日残留连接，再走真实 connect() 连接到新主站而非短路返回
+    assert ok is True
+    old_api.disconnect.assert_called_once()
+    mock_init.assert_called_once_with(force=True)
+    new_api.connect.assert_called_once_with("5.6.7.8", 7709, time_out=1.2)
+    mock_probe.assert_called_once_with(new_api)
+    assert fetcher._is_connected is True
+    assert fetcher._dead_hosts_cooldown == {}
+    assert fetcher._global_connect_cooldown_until == 0.0
+
+
+def test_tdx_global_cache_pool_trim_and_premarket_rollover():
+    from ats.tdx_realtime_fetcher import TDXGlobalCachePool
+
+    pool = TDXGlobalCachePool.__new__(TDXGlobalCachePool)
+    pool._mutex = threading.RLock()
+    pool._current_date_str = "2026-12-10"
+    pool._last_rolled_date = "2026-12-10"
+    pool._history_static_bars = {"000001": {"date": "2026-12-10", "days": 10, "records": []}}
+    pool._multi_day_df_cache = {("000001", 10): (pd.DataFrame(), 1.0, "2026-12-10")}
+    pool._incremental_intraday_pool = {
+        ("000001", 10): {
+            "df": pd.DataFrame([{"date": "2026-12-10", "time_only": "09:31", "close": 10.5, "bar_vol": 100.0, "bar_amt": 1050.0}]),
+            "date": "2026-12-10",
+            "updated_at": 1.0,
+        }
+    }
+    pool._daily_metrics_cache = {"000001": {"metrics": {}, "updated_at": 1.0}}
+    pool._quotes_cache = {"000001": ({"price": 10.0}, 1.0)}
+    pool._kline_cache = {("000001", "d"): (pd.DataFrame(), 1.0)}
+    pool._is_dirty = False
+    pool._dirty_revision = 0
+
+    # 1. 盘后易失缓存清理：保留静态基线与当日增量，清理临时视图缓存
+    cleared = pool.trim_transient_caches()
+    assert cleared == 4
+    assert pool._multi_day_df_cache == {}
+    assert pool._quotes_cache == {}
+    assert pool._kline_cache == {}
+    assert pool._daily_metrics_cache == {}
+    assert ("000001", 10) in pool._incremental_intraday_pool
+
+    # 2. 非交易日不滚动
+    with patch.object(TDXGlobalCachePool, "is_trading_day", return_value=False):
+        assert pool.premarket_rollover_for_new_day("2026-12-12") is False
+
+    # 3. 交易日真实执行 _check_date_rollover（验证透传 target_day 且合并昨日增量）
+    with patch.object(TDXGlobalCachePool, "is_trading_day", return_value=True), \
+         patch.object(pool, "flush_to_ramdisk", return_value=True):
+        assert pool.premarket_rollover_for_new_day("2026-12-11") is True
+
+    assert pool._current_date_str == "2026-12-11"
+    assert pool._last_rolled_date == "2026-12-11"
+    assert pool._incremental_intraday_pool == {}
+    assert pool._history_static_bars["000001"]["date"] == "2026-12-11"
+    assert len(pool._history_static_bars["000001"]["records"]) == 1
+
+    # 同日幂等
+    with patch.object(TDXGlobalCachePool, "is_trading_day", return_value=True):
+        assert pool.premarket_rollover_for_new_day("2026-12-11") is False
+
+
+def test_codec_client_close_respects_lock_and_clears_module_caches():
+    from ats import snapshot_codec
+
+    c = snapshot_codec.CodecClient()
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+    c.process = fake_proc
+    c._known_history = {"000001": b"abc"}
+
+    # 持锁模拟在途快照写入：force=False 时绝不强杀或无锁修改 _known_history
+    assert c.lock.acquire(blocking=False)
+    try:
+        closed = c.close(timeout=0.02, force=False)
+        assert closed is False
+        fake_proc.kill.assert_not_called()
+        assert c._known_history == {"000001": b"abc"}
+        assert c.process is fake_proc
+    finally:
+        c.lock.release()
+
+    # 锁释放后优雅关闭并清空 _known_history
+    assert c.close(timeout=0.5, force=False) is True
+    assert c._known_history == {}
+    assert c.process is None
+
+    # 模块级缓存清理
+    with snapshot_codec._COLD_HISTORY_CACHE_LOCK:
+        snapshot_codec._COLD_HISTORY_CACHE[("k", 1, 2, False)] = {"000001": []}
+    with snapshot_codec._OBS_CACHE_LOCK:
+        snapshot_codec._OBS_JSON_BLOCK_CACHE["000001"] = (("sig",), b"{}")
+    cleared = snapshot_codec.clear_module_caches()
+    assert cleared >= 2
+    assert len(snapshot_codec._COLD_HISTORY_CACHE) == 0
+    assert len(snapshot_codec._OBS_JSON_BLOCK_CACHE) == 0
+
+
+def test_capital_dragon_engine_clear_caches_and_ndw_trim_noop(tmp_path):
+    from ats.capital_dragon_engine import CapitalDragonEngine
+    from ats.next_day_watch_process import NextDayWatchProcess
+
+    cde = CapitalDragonEngine.__new__(CapitalDragonEngine)
+    cde._cache_lock = threading.RLock()
+    cde._cached_report = {"dragon": ["000001"]}
+    cde._cached_time = 123.0
+    cde._cached_df_len = 5000
+    cde._cached_df_first_code = "000001"
+    cde._cached_input_key = ("k",)
+    cde._bg_market_summary_cache = {"plain_text": "yesterday"}
+    cde._bg_market_summary_ts = 123.0
+    cde._big_count_cache = {"big_now": 100}
+    cde._big_count_cache_ts = 123.0
+
+    cde.clear_caches(include_summary=False)
+    assert cde._cached_report == {}
+    assert cde._cached_time == 0.0
+    assert cde._cached_input_key is None
+    assert cde._bg_market_summary_cache == {"plain_text": "yesterday"}
+
+    cde.clear_caches(include_summary=True)
+    assert cde._bg_market_summary_cache == {}
+    assert cde._big_count_cache == {}
+
+    ndw = NextDayWatchProcess(str(tmp_path))
+    try:
+        res = ndw.trim_memory()
+        assert res["trimmed"] is False
+        assert res["reason"] == "not_running"
+        assert ndw._process is None
+    finally:
+        ndw.close()
+
+
+def test_tk_eod_cleanup_rollover_init_tdx_guard_and_lunch_guard():
+    import instock_MonitorTK as tk_mod
+
+    gui = types.SimpleNamespace()
+    gui._collect_bidding_detectors = types.MethodType(tk_mod.StockMonitorApp._collect_bidding_detectors, gui)
+    gui._eod_memory_trimmed_date = None
+    gui._eod_step3_done_event = None
+    gui._kernel_warmup_complete = True
+    gui._eod_completed_date = "2026-12-10"
+    gui._eod_pulse_completed_date = "2026-12-10"
+    gui._sentiment_snapshot_done_date = "2026-12-10"
+    gui._last_run_date = "2026-12-10"
+    gui._active_session_date = "2026-12-10"
+    gui._next_day_watch_frozen_targets = {"2026-12-10", "2026-12-11"}
+    gui._next_day_watch_manifest = {"target_trade_date": "2026-12-10", "codes": ["000001"]}
+    gui._task_running = False
+    gui.df_ui_prev = pd.DataFrame({"a": [1]})
+    gui.df_daily_prev = pd.DataFrame({"a": [1]})
+    gui.selector = types.SimpleNamespace(df_all_realtime=pd.DataFrame({"a": [1]}))
+    gui.proc = MagicMock()
+    gui._request_market_process_restart = MagicMock()
+    gui.global_values = types.SimpleNamespace(getkey=MagicMock(return_value="done"))
+    gui.sentiment_fsm = types.SimpleNamespace(load_latest_snapshot=MagicMock())
+
+    # 故意设置 sector_bidding_panel=None，验证全局 racing_detector 仍被覆盖
+    racing_detector = types.SimpleNamespace(
+        _lock=threading.RLock(),
+        _global_snap_cache={"000001": {"p": 1}},
+        _meta_fingerprints={"000001": (1,)},
+        _live_stash={"x": 1},
+        _last_data_date="2026-12-10",
+        _reset_daily_state=MagicMock(),
+    )
+    gui.racing_detector = racing_detector
+    gui.sector_bidding_panel = None
+
+    fake_ks = types.SimpleNamespace(_indicator_cache={"000001": {"ma": 1}}, _df_all=pd.DataFrame({"a": [1]}))
+    fake_sina = MagicMock()
+    fake_codec = MagicMock()
+
+    # STEP 3 尚未结束时拒绝清理
+    pending_ev = threading.Event()
+    gui._eod_step3_done_event = pending_ev
+
+    with patch("JohnsonUtil.commonTips.get_work_time", return_value=False), \
+         patch("trading_kernel.kernel_service.get_kernel_service", return_value=fake_ks), \
+         patch("JSONData.sina_data.Sina", return_value=fake_sina), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache") as mock_tdd_clear, \
+         patch("ats.snapshot_codec.client", fake_codec), \
+         patch("ats.snapshot_codec.clear_module_caches") as mock_sc_clear, \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache") as mock_hp_clear, \
+         patch("sys_utils.trim_process_working_set", return_value={"trimmed": True}) as mock_trim:
+        assert tk_mod.StockMonitorApp._perform_eod_memory_cleanup(gui, "2026-12-10") is False
+        pending_ev.set()
+        gui._task_running = True
+        assert tk_mod.StockMonitorApp._perform_eod_memory_cleanup(gui, "2026-12-10") is False
+        gui._task_running = False
+        ok = tk_mod.StockMonitorApp._perform_eod_memory_cleanup(gui, "2026-12-10")
+        ok2 = tk_mod.StockMonitorApp._perform_eod_memory_cleanup(gui, "2026-12-10")
+
+    assert ok is True
+    assert ok2 is False
+    assert gui._eod_memory_trimmed_date == "2026-12-10"
+    assert gui._kernel_warmup_complete is False
+    assert fake_ks._indicator_cache == {}
+    assert fake_ks._df_all is None
+    assert gui.df_ui_prev is None
+    assert gui.df_daily_prev is None
+    assert gui.selector.df_all_realtime is None
+    fake_sina.clear_unified_cache.assert_called_once_with(force_gc=True)
+    mock_tdd_clear.assert_called_once()
+    mock_sc_clear.assert_called_once()
+    mock_hp_clear.assert_called_once()
+    fake_codec.close.assert_called_once_with(timeout=5.0, force=False)
+    assert racing_detector._global_snap_cache == {}
+    assert racing_detector._meta_fingerprints == {}
+    assert racing_detector._live_stash == {}
+    mock_trim.assert_called_once()
+
+    # 测试 init_tdx 正在运行时绝不强杀 DataFetchProcess，而是记录延迟重启标记
+    gui.global_values.getkey.return_value = "running"
+    with patch("JohnsonUtil.commonTips.GlobalConfig", return_value=types.SimpleNamespace(write_all_day_date="2026-12-10")):
+        rolled = tk_mod.StockMonitorApp._perform_premarket_rollover(gui, "2026-12-11", now_hm=845)
+
+    assert rolled is True
+    assert gui._active_session_date == "2026-12-11"
+    assert gui._pending_premarket_proc_restart_date == "2026-12-11"
+    gui._request_market_process_restart.assert_not_called()
+    racing_detector._reset_daily_state.assert_called_once()
+    assert racing_detector._last_data_date == "2026-12-11"
+    gui.sentiment_fsm.load_latest_snapshot.assert_called_once()
+    assert gui._next_day_watch_frozen_targets == {"2026-12-11"}
+    assert gui._next_day_watch_manifest is None
+
+    # 测试次日 09:20（休眠唤醒错过 09:15）仍能正常完成状态重置，且不会重启 DataFetchProcess
+    gui._active_session_date = "2026-12-11"
+    gui.global_values.getkey.return_value = "done"
+    with patch("JohnsonUtil.commonTips.GlobalConfig", return_value=types.SimpleNamespace(write_all_day_date="2026-12-11")):
+        rolled_late = tk_mod.StockMonitorApp._perform_premarket_rollover(gui, "2026-12-14", now_hm=920)
+    assert rolled_late is True
+    assert gui._active_session_date == "2026-12-14"
+    gui._request_market_process_restart.assert_not_called()
+
+    # 测试午间休市 (11:45) controlled_gc_loop 不清缓存也不调 trim
+    gui.after = MagicMock()
+    with patch("JohnsonUtil.commonTips.get_work_time", return_value=False), \
+         patch("JohnsonUtil.commonTips.get_trade_date_status", return_value=True), \
+         patch("JohnsonUtil.commonTips.get_now_time_int", return_value=1145), \
+         patch("JohnsonUtil.commonTips.get_today", return_value="2026-12-14"), \
+         patch("JSONData.sina_data.Sina") as mock_sina_cls, \
+         patch("sys_utils.trim_process_working_set") as mock_trim_lunch:
+        tk_mod.StockMonitorApp.controlled_gc_loop(gui)
+    mock_sina_cls.assert_not_called()
+    mock_trim_lunch.assert_not_called()
+
+
+def test_tk_run_15_30_task_holds_task_running_until_step3_finishes():
+    import instock_MonitorTK as tk_mod
+
+    observed = {}
+    gui = types.SimpleNamespace()
+    gui._task_running = False
+    gui._eod_completed_date = None
+    gui._perform_eod_memory_cleanup = MagicMock(
+        side_effect=lambda day: observed.setdefault("cleanup_task_running", gui._task_running)
+    )
+
+    def _fake_steps(today):
+        observed["steps_task_running"] = gui._task_running
+        return True
+
+    gui._run_15_30_task_steps = _fake_steps
+    with patch("JohnsonUtil.commonTips.get_today", return_value="2026-12-11"):
+        tk_mod.StockMonitorApp.run_15_30_task(gui)
+
+    assert observed["steps_task_running"] is True
+    assert observed["cleanup_task_running"] is False
+    assert gui._task_running is False
+    gui._perform_eod_memory_cleanup.assert_called_once_with("2026-12-11")
+
+
+def test_ats_eod_cleanup_and_premarket_rollover_real_paths():
+    from ats.signal_ledger import SignalEntry, SignalLedger
+    from ats.ui.main_window import ATSMainWindow
+
+    # 使用真实 SignalLedger 验证跨日重置不会因覆盖 _today_str 而短路
+    ledger = SignalLedger()
+    ledger._today_str = "2026-12-10"
+    e_watch = SignalEntry("000001", "平安银行", 10.0, 2.0, 1.0, "INTRADAY")
+    e_watch.tier = "WATCH"
+    e_radar = SignalEntry("000002", "万科A", 8.0, 1.0, 0.5, "INTRADAY")
+    e_radar.tier = "RADAR"
+    ledger.entries = {"000001": e_watch, "000002": e_radar}
+    ledger._signal_count = 7
+    ledger._notified_keys = {"000001_SURGE", "000002_OPEN"}
+
+    fake_tide_source = MagicMock()
+    fake_tide_dlg = types.SimpleNamespace(
+        source=fake_tide_source,
+        _worker=None,
+        isVisible=lambda: False,
+        is_hidden_state=True,
+    )
+
+    win = types.SimpleNamespace()
+    win._eod_memory_trimmed_date = None
+    win._eod_trim_in_progress = False
+    win._active_session_date = "2026-12-10"
+    win._is_market_session_active = lambda: False
+    win.stock_history_cache = {"000001": [(1, 2)]}
+    win.current_df = pd.DataFrame({"code": ["000001"]})
+    win._pending_ledger_frame = pd.DataFrame({"code": ["000001"]})
+    win.market_tide_dialog = fake_tide_dlg
+    win._next_day_watch_process = MagicMock()
+    win.history_failed_codes = {"000001": 1.0}
+    win.prices_failed_codes = {"000001"}
+    win._price_fail_counts = {"000001": 2}
+    win._history_fail_counts = {"000001": 2}
+    win._history_empty_cache_times = {"000001": 1.0}
+    win._history_lock_fail_times = {"000001": 1.0}
+    win._price_failure_times = {"000001": 1.0}
+    win._history_failed_date = "2026-12-10"
+    win._seen_manifest_day = "2026-12-10"
+    win.session_snapshot = types.SimpleNamespace(load_previous_day_signals=MagicMock(return_value={}))
+    win.signal_ledger = ledger
+    win.next_day_watch_panel = types.SimpleNamespace(reload_all_data=MagicMock())
+
+    fake_cde = MagicMock()
+    fake_sina = MagicMock()
+    fake_pool = MagicMock()
+    fake_fetcher = MagicMock()
+
+    with patch("ats.bounded_evaluation_store.evaluation_store.trim_clean_cache", return_value=5) as mock_eval_trim, \
+         patch("ats.capital_dragon_engine.CapitalDragonEngine.get_instance", return_value=fake_cde), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool._instance", fake_pool), \
+         patch("JSONData.sina_data.Sina", return_value=fake_sina), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache") as mock_tdd_clear, \
+         patch("ats.snapshot_codec.clear_module_caches") as mock_sc_clear, \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache") as mock_hp_clear, \
+         patch("sys_utils.trim_process_working_set", return_value={"trimmed": True}) as mock_trim:
+        ok = ATSMainWindow._perform_eod_memory_cleanup(win, "2026-12-10", async_run=False)
+        ok2 = ATSMainWindow._perform_eod_memory_cleanup(win, "2026-12-10", async_run=False)
+
+    assert ok is True
+    assert ok2 is False
+    assert win._eod_memory_trimmed_date == "2026-12-10"
+    assert win._eod_trim_in_progress is False
+    mock_eval_trim.assert_called_once_with(force_flush=True)
+    fake_cde.clear_caches.assert_called_once_with(include_summary=False)
+    fake_pool.trim_transient_caches.assert_called_once()
+    fake_tide_source.release_memory.assert_called_once()
+    win._next_day_watch_process.trim_memory.assert_called_once()
+    mock_tdd_clear.assert_called_once()
+    mock_sc_clear.assert_called_once()
+    mock_hp_clear.assert_called_once()
+    fake_sina.clear_unified_cache.assert_called_once_with(force_gc=True)
+    mock_trim.assert_called_once()
+    assert win.stock_history_cache == {}
+    assert win._pending_ledger_frame is None
+
+    # 测试 ATS 真实盘前跨日重置路径（同步执行 _bg_tdx_reset，不 Mock threading.Thread）
+    today_real = datetime.now().strftime("%Y-%m-%d")
+    with patch("ats.capital_dragon_engine.CapitalDragonEngine.get_instance", return_value=fake_cde), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool._instance", fake_pool), \
+         patch("ats.tdx_realtime_fetcher.TDXConnectionPoolFactory.get_fetcher", return_value=fake_fetcher):
+        rolled = ATSMainWindow._perform_premarket_rollover(win, today_real, async_tdx_reset=False)
+
+    assert rolled is True
+    assert win._active_session_date == today_real
+    assert win.current_df is None
+    assert win.history_failed_codes == {}
+    assert win.prices_failed_codes == set()
+    assert win._seen_manifest_day is None
+    assert win._eod_memory_trimmed_date is None
+    fake_cde.clear_caches.assert_any_call(include_summary=True)
+    # 关键验证：真实 SignalLedger 完成了每日重置（非短路！）
+    assert ledger._today_str == today_real
+    assert "000002" not in ledger.entries
+    assert "000001" in ledger.entries and ledger.entries["000001"].tier == "RADAR"
+    assert ledger._signal_count == 0
+    assert ledger._notified_keys == set()
+    # 关键验证：_bg_tdx_reset 无 ImportError，真实调用了池滚动与连接重置
+    fake_pool.premarket_rollover_for_new_day.assert_called_once_with(today_real)
+    fake_fetcher.reset_for_new_trading_day.assert_called_once_with(retest=True)
+    win.next_day_watch_panel.reload_all_data.assert_called_once()
+
+
+def test_sbc_24x7_maintenance_tick():
+    import run_sbc
+
+    state = {"active_session_date": "2026-12-10", "eod_trimmed_date": None, "eod_trim_in_progress": False}
+    fake_pool = MagicMock()
+    fake_fetcher = MagicMock()
+
+    with patch("ats.tdx_realtime_fetcher.is_trading_time", return_value=(False, "after_close")), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool.is_trading_day", return_value=True), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool._instance", fake_pool), \
+         patch("run_sbc.persist_sbc_runtime_caches", return_value=True) as mock_persist, \
+         patch("JSONData.sina_data.Sina", return_value=MagicMock()), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache") as mock_tdd_clear, \
+         patch("sys_utils.trim_process_working_set", return_value={"trimmed": True}) as mock_trim:
+        res1 = run_sbc.sbc_24x7_maintenance_tick(
+            state=state,
+            now_dt=datetime(2026, 12, 10, 15, 40),
+            async_tdx_reset=False,
+        )
+        res2 = run_sbc.sbc_24x7_maintenance_tick(
+            state=state,
+            now_dt=datetime(2026, 12, 10, 15, 45),
+            async_tdx_reset=False,
+        )
+
+    assert res1 == "eod_trimmed"
+    assert res2 == "noop"
+    mock_persist.assert_called_once()
+    fake_pool.trim_transient_caches.assert_called_once()
+    mock_tdd_clear.assert_called_once()
+    mock_trim.assert_called_once()
+
+    # 测试 09:20（超过 09:15 窗口，模拟休眠唤醒）仍能正常触发跨日滚动
+    with patch("ats.tdx_realtime_fetcher.is_trading_time", return_value=(False, "premarket")), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool.is_trading_day", return_value=True), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool._instance", fake_pool), \
+         patch("ats.tdx_realtime_fetcher.TDXConnectionPoolFactory.get_fetcher", return_value=fake_fetcher):
+        res3 = run_sbc.sbc_24x7_maintenance_tick(
+            state=state,
+            now_dt=datetime(2026, 12, 11, 9, 20),
+            async_tdx_reset=False,
+        )
+
+    assert res3 == "premarket_rollover"
+    assert state["active_session_date"] == "2026-12-11"
+    assert state["eod_trimmed_date"] is None
+    fake_pool.premarket_rollover_for_new_day.assert_called_once_with("2026-12-11")
+    fake_fetcher.reset_for_new_trading_day.assert_called_once_with(retest=True)

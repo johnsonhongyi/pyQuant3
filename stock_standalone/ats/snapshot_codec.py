@@ -277,6 +277,19 @@ _UI_OBS_JSON_BLOCK_CACHE = _ObservationBlockCache()
 _OBS_CACHE_LOCK = threading.Lock()
 
 
+def clear_module_caches() -> int:
+    """盘后清空进程内冷历史与观察块编码缓存，释放常驻内存。"""
+    cleared = 0
+    with _COLD_HISTORY_CACHE_LOCK:
+        cleared += len(_COLD_HISTORY_CACHE)
+        _COLD_HISTORY_CACHE.clear()
+    with _OBS_CACHE_LOCK:
+        cleared += len(_OBS_JSON_BLOCK_CACHE) + len(_UI_OBS_JSON_BLOCK_CACHE)
+        _OBS_JSON_BLOCK_CACHE.clear()
+        _UI_OBS_JSON_BLOCK_CACHE.clear()
+    return cleared
+
+
 def _obs_row_sig(rows):
     if not isinstance(rows, list):
         return None
@@ -1013,21 +1026,42 @@ class CodecClient:
                 process.wait(timeout=3)
             return response
 
-    def close(self):
-        process = self.process
-        if process is None or process.poll() is not None:
-            return
-        if self.lock.acquire(timeout=.1):
+    def close(self, timeout: float = 0.1, force: bool = True) -> bool:
+        if self.lock.acquire(timeout=max(0.0, float(timeout))):
             try:
-                process.stdin.write(struct.pack("!I", 0))
-                process.stdin.flush()
-                process.wait(timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                process.kill()
+                process = self.process
+                if process is not None and process.poll() is None:
+                    try:
+                        process.stdin.write(struct.pack("!I", 0))
+                        process.stdin.flush()
+                        process.wait(timeout=3)
+                    except (OSError, subprocess.TimeoutExpired):
+                        process.kill()
+                        try:
+                            process.wait(timeout=2)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                self._known_history.clear()
+                self.process = None
+                return True
             finally:
                 self.lock.release()
-        else:
-            process.kill()
+        if not force:
+            return False
+        # 强制退出路径（如 atexit）：仅终止进程以解除在途管道阻塞，随后再加锁清理共享状态，避免无锁并发修改 _known_history
+        process = self.process
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        if self.lock.acquire(timeout=1.0):
+            try:
+                self._known_history.clear()
+                self.process = None
+            finally:
+                self.lock.release()
+        return True
 
 
 client = CodecClient()

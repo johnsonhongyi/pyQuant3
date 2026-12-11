@@ -1972,6 +1972,8 @@ class ATSMainWindow(QMainWindow):
         self._filter_eval_lock = threading.Lock()  # 公式过滤 Worker 状态原子切换互斥锁
         self._price_load_ready.connect(self._trigger_realtime_ui_update, Qt.ConnectionType.QueuedConnection)
         self._is_closing = False
+        self._active_session_date = time.strftime("%Y-%m-%d")
+        self._eod_memory_trimmed_date = None
         
         # 🛡️【批处理防抖队列与定时器】：防止零散多次触发并发开闭 HDF5 / Sina API 引起的刷屏与界面卡顿
         self._pending_price_codes = set()
@@ -3697,6 +3699,243 @@ class ATSMainWindow(QMainWindow):
 
         # 📢 定时大盘成交量播报检查（脱离 market_active 狭窄门禁，确保 11:30 上午收盘、13:00 午后开盘、15:00 下午收盘准点播报）
         self._check_market_volume_announcement()
+
+        # 🧹 24×7 次日交易日跨日自动切换与盘后内存瘦身
+        today_str = now_dt.strftime("%Y-%m-%d")
+        now_hm = now_dt.hour * 100 + now_dt.minute
+        if now_hm >= 830 and getattr(self, "_active_session_date", None) != today_str:
+            try:
+                from ats.tdx_realtime_fetcher import TDXGlobalCachePool
+                if TDXGlobalCachePool.is_trading_day(today_str):
+                    self._perform_premarket_rollover(today_str)
+            except Exception as _e_roll:
+                logger.debug(f"[ATSMainWindow] premarket rollover check error: {_e_roll}")
+        if not market_active and now_hm >= 1535 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
+            self._perform_eod_memory_cleanup(today_str)
+
+    def _perform_eod_memory_cleanup(self, today_str: Optional[str] = None, async_run: bool = True) -> bool:
+        """
+        ATS 盘后自动内存瘦身（幂等，按 _eod_memory_trimmed_date 防重）：
+        UI 线程仅清理轻量界面引用与隐藏/停靠潮汐源，重型落盘、全缓存清理与工作集归还卸载到后台线程执行。
+        """
+        import time as _time
+        target_day = str(today_str or _time.strftime("%Y-%m-%d"))[:10]
+        if getattr(self, "_eod_memory_trimmed_date", None) == target_day:
+            return False
+        if getattr(self, "_eod_trim_in_progress", False):
+            return False
+        if self._is_market_session_active():
+            return False
+
+        self._eod_trim_in_progress = True
+        try:
+            # UI 线程轻量引用清理（无磁盘 IO、无大锁阻塞）
+            if hasattr(self, "stock_history_cache") and isinstance(self.stock_history_cache, dict):
+                self.stock_history_cache.clear()
+            if hasattr(self, "_cached_realtime_df"):
+                self._cached_realtime_df = None
+            if hasattr(self, "_pending_ledger_frame"):
+                self._pending_ledger_frame = None
+
+            # 潮汐窗口内存瘦身：隐藏/磁吸停靠时全量释放，展开查看时仅裁剪非当前历史日模型
+            try:
+                tide_dlg = getattr(self, "market_tide_dialog", None)
+                if tide_dlg is not None:
+                    try:
+                        from PyQt6 import sip
+                        tide_alive = not sip.isdeleted(tide_dlg)
+                    except Exception:
+                        tide_alive = True
+                    if tide_alive and getattr(tide_dlg, "source", None) is not None:
+                        if getattr(tide_dlg, "_worker", None) is None:
+                            if (not tide_dlg.isVisible()) or bool(getattr(tide_dlg, "is_hidden_state", False)):
+                                tide_dlg.source.release_memory()
+                            elif hasattr(tide_dlg.source, "prune_day_models"):
+                                tide_dlg.source.prune_day_models()
+            except Exception as e_tide:
+                logger.debug(f"[ATS-EOD-Trim] MarketTideDialog trim error: {e_tide}")
+
+            ndw_proc = getattr(self, "next_day_watch_process", None) or getattr(self, "_next_day_watch_process", None)
+
+            def _bg_eod_trim():
+                try:
+                    # 1. EvaluationStore 驱逐干净条目
+                    try:
+                        from ats.bounded_evaluation_store import evaluation_store
+                        evicted = evaluation_store.trim_clean_cache(force_flush=True)
+                        logger.info(f"[ATS-EOD-Trim] EvaluationStore evicted {evicted} clean entries.")
+                    except Exception as e_eval:
+                        logger.debug(f"[ATS-EOD-Trim] EvaluationStore trim error: {e_eval}")
+
+                    # 2. 线程安全清理 CapitalDragonEngine 报告缓存
+                    try:
+                        from ats.capital_dragon_engine import CapitalDragonEngine
+                        cde = CapitalDragonEngine.get_instance()
+                        if hasattr(cde, "clear_caches"):
+                            cde.clear_caches(include_summary=False)
+                        else:
+                            with getattr(cde, "_cache_lock", threading.RLock()):
+                                if hasattr(cde, "_cached_report") and isinstance(cde._cached_report, dict):
+                                    cde._cached_report.clear()
+                                if hasattr(cde, "_cached_time"):
+                                    cde._cached_time = 0.0
+                    except Exception as e_cde:
+                        logger.debug(f"[ATS-EOD-Trim] CapitalDragonEngine cache clear error: {e_cde}")
+
+                    # 3. 清理 TDXGlobalCachePool 易失性临时缓存（保留静态基线与当日增量供次日滚动）
+                    try:
+                        from ats.tdx_realtime_fetcher import TDXGlobalCachePool
+                        pool = TDXGlobalCachePool._instance
+                        if pool is not None and hasattr(pool, "trim_transient_caches"):
+                            pool.trim_transient_caches()
+                    except Exception as e_tdx_pool:
+                        logger.debug(f"[ATS-EOD-Trim] TDXGlobalCachePool trim error: {e_tdx_pool}")
+
+                    # 4. 清理 Sina 统一内存缓存、TDX 静态日线缓存、HotPool 与 Codec 进程内缓存
+                    try:
+                        from JSONData import sina_data
+                        sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+                    except Exception as e_sina:
+                        logger.debug(f"[ATS-EOD-Trim] Sina cache clear error: {e_sina}")
+                    try:
+                        from JSONData import tdx_data_Day
+                        tdx_data_Day.clear_tdx_static_memory_cache()
+                    except Exception as e_tdd:
+                        logger.debug(f"[ATS-EOD-Trim] tdx_data_Day cache clear error: {e_tdd}")
+                    try:
+                        from ats import snapshot_codec
+                        if hasattr(snapshot_codec, "clear_module_caches"):
+                            snapshot_codec.clear_module_caches()
+                    except Exception as e_codec_c:
+                        logger.debug(f"[ATS-EOD-Trim] snapshot_codec cache clear error: {e_codec_c}")
+                    try:
+                        from ats.fusion import hot_pool
+                        if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
+                            hot_pool.clear_loaded_hot_pool_cache()
+                    except Exception as e_hp:
+                        logger.debug(f"[ATS-EOD-Trim] hot_pool cache clear error: {e_hp}")
+
+                    # 5. 通知已运行的 NextDayWatchProcess 子进程空闲回收
+                    try:
+                        if ndw_proc is not None and hasattr(ndw_proc, "trim_memory"):
+                            ndw_proc.trim_memory()
+                    except Exception as e_ndw:
+                        logger.debug(f"[ATS-EOD-Trim] NextDayWatchProcess trim error: {e_ndw}")
+
+                    # 6. GC + WorkingSet 归还
+                    try:
+                        from sys_utils import trim_process_working_set
+                        trim_process_working_set(collect_gc=True, tag="ATS-EOD")
+                    except Exception as e_trim:
+                        logger.debug(f"[ATS-EOD-Trim] WorkingSet trim error: {e_trim}")
+
+                    self._eod_memory_trimmed_date = target_day
+                except Exception as bg_exc:
+                    logger.warning(f"[ATS-EOD-Trim] 后台盘后清理异常: {bg_exc}")
+                finally:
+                    self._eod_trim_in_progress = False
+
+            if async_run:
+                import threading as _threading
+                _threading.Thread(target=_bg_eod_trim, name="ATS_EOD_MemTrim", daemon=True).start()
+            else:
+                _bg_eod_trim()
+            return True
+        except Exception as exc:
+            self._eod_trim_in_progress = False
+            logger.warning(f"[ATS-EOD-Trim] 盘后清理异常: {exc}")
+            return False
+
+    def _perform_premarket_rollover(self, today_str: str, async_tdx_reset: bool = True) -> bool:
+        """
+        ATS 交易日跨日自动状态重置与数据源恢复（08:30+ 均安全可触发，避免休眠唤醒漏窗）：
+        - 清空昨日失败退避表、昨日行情主表快照与龙头/大盘摘要缓存；
+        - 通过 SignalLedger._ensure_daily_reset() 规范重置昨日账本与通知去重集合，并继承昨日跨日追踪信号；
+        - 刷新 next_day_watch_panel，并在后台触发 TDXGlobalCachePool 盘前滚动与 TDXRealtimeFetcher 断开重测重连。
+        """
+        target_day = str(today_str)[:10]
+        if getattr(self, "_active_session_date", None) == target_day:
+            return False
+
+        logger.warning(f"🌅 [ATS-Rollover] 检测到跨交易日切换 ({getattr(self, '_active_session_date', None)} -> {target_day})，开始盘前状态重置...")
+        try:
+            # 1. 清空昨日失败退避表与昨日快照引用
+            for attr in ("history_failed_codes", "_history_empty_cache_times", "_history_lock_fail_times",
+                         "_price_failure_times", "_price_fail_counts", "_history_fail_counts", "stock_history_cache"):
+                obj = getattr(self, attr, None)
+                if isinstance(obj, dict):
+                    obj.clear()
+            if hasattr(self, "prices_failed_codes") and isinstance(self.prices_failed_codes, set):
+                self.prices_failed_codes.clear()
+            self._history_failed_date = None
+            self._seen_manifest_day = None
+            self._eod_memory_trimmed_date = None
+            if hasattr(self, "_cached_realtime_df"):
+                self._cached_realtime_df = None
+            if hasattr(self, "current_df"):
+                self.current_df = None
+            if hasattr(self, "_pending_ledger_frame"):
+                self._pending_ledger_frame = None
+            try:
+                from ats.capital_dragon_engine import CapitalDragonEngine
+                cde = CapitalDragonEngine.get_instance()
+                if hasattr(cde, "clear_caches"):
+                    cde.clear_caches(include_summary=True)
+                else:
+                    with getattr(cde, "_cache_lock", threading.RLock()):
+                        if hasattr(cde, "_cached_report") and isinstance(cde._cached_report, dict):
+                            cde._cached_report.clear()
+                        if hasattr(cde, "_cached_time"):
+                            cde._cached_time = 0.0
+            except Exception:
+                pass
+
+            # 2. 规范触发 SignalLedger 跨日重置（严禁手工覆写 ledger._today_str 导致 _ensure_daily_reset 短路）
+            try:
+                snap = getattr(self, "session_snapshot", None)
+                ledger = getattr(self, "signal_ledger", None)
+                if ledger is not None:
+                    if hasattr(ledger, "_ensure_daily_reset"):
+                        ledger._ensure_daily_reset()
+                    if snap is not None and hasattr(snap, "load_previous_day_signals"):
+                        prev_signals = snap.load_previous_day_signals()
+                        if prev_signals and hasattr(ledger, "load_previous_signals"):
+                            ledger.load_previous_signals(prev_signals)
+            except Exception as e_led:
+                logger.debug(f"[ATS-Rollover] signal_ledger refresh error: {e_led}")
+
+            try:
+                panel = getattr(self, "next_day_watch_panel", None)
+                if panel is not None and hasattr(panel, "reload_all_data"):
+                    panel.reload_all_data()
+            except Exception as e_ndw:
+                logger.debug(f"[ATS-Rollover] next_day_watch_panel reload error: {e_ndw}")
+
+            # 3. 后台线程重置 TDX 连接池黑名单与 TDXGlobalCachePool 盘前滚动
+            def _bg_tdx_reset():
+                try:
+                    from ats.tdx_realtime_fetcher import TDXGlobalCachePool, TDXConnectionPoolFactory
+                    pool = TDXGlobalCachePool._instance
+                    if pool is not None:
+                        pool.premarket_rollover_for_new_day(target_day)
+                    fetcher = TDXConnectionPoolFactory.get_fetcher()
+                    if fetcher is not None and hasattr(fetcher, "reset_for_new_trading_day"):
+                        fetcher.reset_for_new_trading_day(retest=True)
+                except Exception as e_tdx:
+                    logger.warning(f"[ATS-Rollover] 后台 TDX 盘前重置异常: {e_tdx}")
+
+            if async_tdx_reset:
+                import threading as _threading
+                _threading.Thread(target=_bg_tdx_reset, name="ATS_Premarket_TDX_Reset", daemon=True).start()
+            else:
+                _bg_tdx_reset()
+
+            self._active_session_date = target_day
+            logger.warning(f"✅ [ATS-Rollover] 交易日 {target_day} 盘前跨日重置完成！")
+            return True
+        except Exception as exc:
+            logger.error(f"[ATS-Rollover] 盘前跨日重置失败: {exc}", exc_info=True)
+            return False
 
     def _check_market_volume_announcement(self, now_dt=None, force=False):
         """

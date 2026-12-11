@@ -1817,6 +1817,131 @@ def is_process_alive(pid: int) -> bool:
     return False
 
 
+def get_process_memory_mb() -> tuple:
+    """获取当前进程 (WorkingSet_MB, PrivateBytes_MB)，失败时返回 (0.0, 0.0)。"""
+    try:
+        import psutil
+        mem = psutil.Process(os.getpid()).memory_info()
+        ws_mb = float(getattr(mem, "rss", 0) or 0) / (1024.0 * 1024.0)
+        priv_raw = getattr(mem, "private", None)
+        if priv_raw is None:
+            priv_raw = getattr(mem, "vms", 0)
+        priv_mb = float(priv_raw or 0) / (1024.0 * 1024.0)
+        return round(ws_mb, 2), round(priv_mb, 2)
+    except Exception:
+        pass
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                    ("PrivateUsage", ctypes.c_size_t),
+                ]
+
+            pmc = PROCESS_MEMORY_COUNTERS_EX()
+            pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+            psapi.GetProcessMemoryInfo.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX),
+                wintypes.DWORD,
+            ]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            hproc = kernel32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+                ws_mb = float(pmc.WorkingSetSize) / (1024.0 * 1024.0)
+                priv_mb = float(pmc.PrivateUsage or pmc.PagefileUsage) / (1024.0 * 1024.0)
+                return round(ws_mb, 2), round(priv_mb, 2)
+        except Exception:
+            pass
+    return 0.0, 0.0
+
+
+def trim_process_working_set(collect_gc: bool = True, tag: str = "") -> dict:
+    """
+    执行 Python 全代 GC 并通过 Windows API 归还已释放的工作集物理内存页。
+    适用于收盘后长驻进程瘦身与子进程空闲回收。
+    """
+    ws_before, priv_before = get_process_memory_mb()
+    collected = 0
+    if collect_gc:
+        try:
+            import gc
+            collected = int(gc.collect())
+        except Exception:
+            collected = 0
+
+    trimmed = False
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            kernel32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+            kernel32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+            hproc = kernel32.GetCurrentProcess()
+            try:
+                if kernel32.SetProcessWorkingSetSize(hproc, ctypes.c_size_t(-1), ctypes.c_size_t(-1)):
+                    trimmed = True
+            except Exception:
+                pass
+            try:
+                psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+                psapi.EmptyWorkingSet.restype = wintypes.BOOL
+                if psapi.EmptyWorkingSet(hproc):
+                    trimmed = True
+            except Exception:
+                try:
+                    kernel32.K32EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+                    kernel32.K32EmptyWorkingSet.restype = wintypes.BOOL
+                    if kernel32.K32EmptyWorkingSet(hproc):
+                        trimmed = True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    ws_after, priv_after = get_process_memory_mb()
+    freed_ws = round(ws_before - ws_after, 2)
+    label = f"[{tag}]" if tag else "[MemTrim]"
+    try:
+        logger.info(
+            f"🧹 {label} WorkingSet trim done (trimmed={trimmed}): "
+            f"gc_collected={collected}, WS={ws_before:.1f}->{ws_after:.1f} MB "
+            f"(freed {freed_ws:+.1f} MB), Private={priv_before:.1f}->{priv_after:.1f} MB"
+        )
+    except Exception:
+        pass
+    return {
+        "tag": tag,
+        "collected": collected,
+        "trimmed": trimmed,
+        "ws_before_mb": ws_before,
+        "ws_after_mb": ws_after,
+        "priv_before_mb": priv_before,
+        "priv_after_mb": priv_after,
+        "freed_ws_mb": freed_ws,
+    }
+
+
 
 
 

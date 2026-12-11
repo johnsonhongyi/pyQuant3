@@ -863,6 +863,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self._is_ui_sync_pending = False # 🛡️ [NEW] UI 同步任务待处理标志位
         self._bidding_panel_missing_count = 0
         self._sentiment_snapshot_lock = threading.Lock()
+        self._active_session_date = str(cct.get_today())[:10]
+        self._eod_memory_trimmed_date = None
 
         # [NEW] 初始化同步 Rotator 窗口的专用队列和单 worker 后台长驻发送线程，根治 Window 管理器句柄耗尽崩溃
         import queue
@@ -2831,10 +2833,29 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 from datetime import datetime
                 now = datetime.now()
                 now_hm = now.hour * 100 + now.minute
-                
+                today_str = now.strftime("%Y-%m-%d")
+
+                # 1.5 交易日跨日自动状态重置与子进程预热（放宽至 08:30+ 防止休眠唤醒漏窗）
+                if now_hm >= 830 and getattr(self, '_active_session_date', None) != today_str:
+                    self._perform_premarket_rollover(today_str, now_hm=now_hm)
+
+                # 1.6 若盘前重启因 init_tdx 正在写盘而被延迟，等待 init_tdx 结束后在安全窗口内补执行
+                if getattr(self, '_pending_premarket_proc_restart_date', None) == today_str:
+                    if 830 <= now_hm <= 905:
+                        gv = getattr(self, 'global_values', None)
+                        init_status = gv.getkey("tdx.init.status") if gv is not None and hasattr(gv, "getkey") else None
+                        if init_status != "running" and getattr(self, "proc", None) is not None:
+                            self._pending_premarket_proc_restart_date = None
+                            try:
+                                logger.warning("[TK-Rollover] init_tdx 已结束，补执行 DataFetchProcess 盘前平滑重启...")
+                                self._request_market_process_restart(terminate=True)
+                            except Exception as e_defer:
+                                logger.warning(f"[TK-Rollover] 延迟重启 DataFetchProcess 异常: {e_defer}")
+                    else:
+                        self._pending_premarket_proc_restart_date = None
+
                 # 2. 是否在 08:50 到 09:10 之间
                 if 850 <= now_hm <= 910:
-                    today_str = now.strftime("%Y-%m-%d")
                     last_diag = getattr(self, '_last_diagnosed_date', None)
                     
                     if last_diag != today_str:
@@ -4417,6 +4438,22 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._generate_eod_pulse_report(today)
             return
 
+        self._task_running = True
+        step3_done_ok = True
+        try:
+            step3_done_ok = self._run_15_30_task_steps(today)
+        finally:
+            self._task_running = False
+
+        if step3_done_ok:
+            self._perform_eod_memory_cleanup(today)
+        else:
+            logger.warning("[15:30 Task] STEP 3 仍在后台收尾，延后至 controlled_gc_loop 兜底执行盘后内存回收。")
+        logger.warning("[15:30 Task] ◀◀◀ run_15_30_task COMPLETED.")
+
+    def _run_15_30_task_steps(self, today: str) -> bool:
+        """执行 15:30 盘后任务主体（调用期间外层持有 _task_running=True，杜绝与 controlled_gc_loop 竞态）。"""
+
         # ── STEP 1: 准备 SectorBiddingPanel 并喂数 ──────────────────────────────
         logger.warning("[15:30 Task] STEP 1 ▶ Preparing SectorBiddingPanel data feed...")
         try:
@@ -4523,6 +4560,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
         # ── STEP 3: 自动收盘选股 (StockSelector) ─────────────────────────────
         logger.warning("[15:30 Task] STEP 3 ▶ Auto stock selection (StockSelector)...")
+        stock_select_future = None
+        stock_select_done = None
         try:
             if not hasattr(self, 'selector') or self.selector is None:
                 from stock_selector import StockSelector
@@ -4534,6 +4573,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     self.selector.resample = self.global_values.getkey("resample") or 'd'
 
             if self.selector is not None:
+                stock_select_done = threading.Event()
+                self._eod_step3_done_event = stock_select_done
                 def _auto_stock_select_task():
                     logger.warning("[15:30 Task] STEP 3 ▶ get_candidates_df started in thread.")
                     try:
@@ -4550,12 +4591,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         self._generate_eod_pulse_report(today)
                     except Exception as e_select:
                         logger.error(f"[15:30 Task] STEP 3 ❌ 每日收盘选股失败: {e_select}")
+                    finally:
+                        stock_select_done.set()
 
                 if getattr(self, "background_executor", None) is not None:
-                    self.background_executor.submit(_auto_stock_select_task)
+                    stock_select_future = self.background_executor.submit(_auto_stock_select_task)
                 else:
                     threading.Thread(target=_auto_stock_select_task, name="EOD_StockSelect", daemon=True).start()
         except Exception as e:
+            if stock_select_done is not None:
+                stock_select_done.set()
+                stock_select_done = None
             logger.error(f"[15:30 Task] STEP 3 ❌ StockSelector task failed: {e}")
 
         # ── STEP 3b: 多日换手率与缺失特征自动化持久化归档 ─────────────────
@@ -4573,7 +4619,6 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         logger.warning("[15:30 Task] STEP 4 ▶ Checking Write_market_all_day_mp...")
         # 注：today / write_all_day_date 已在函数顶部声明，此处直接复用
 
-        self._task_running = True
         try:
             if cct.get_trade_date_status():
                 global write_all_day_date
@@ -4598,10 +4643,225 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         except Exception as e_write:
             logger.error(f"[15:30 Task] STEP 4 ❌ Write_market_all_day_mp error: {e_write}\n{traceback.format_exc()}")
         finally:
-            self._task_running = False
             self._eod_completed_date = today
 
-        logger.warning("[15:30 Task] ◀◀◀ run_15_30_task COMPLETED.")
+        # 等待 STEP 3 选股任务收尾（此时外层仍持有 _task_running=True，避免被 controlled_gc_loop 抢跑清缓存）
+        step3_done_ok = True
+        try:
+            if stock_select_future is not None:
+                stock_select_future.result(timeout=120.0)
+            elif stock_select_done is not None:
+                step3_done_ok = bool(stock_select_done.wait(timeout=120.0))
+        except Exception as e_wait_step3:
+            step3_done_ok = bool(stock_select_done is None or stock_select_done.is_set())
+            logger.warning(f"[15:30 Task] 等待 STEP 3 收尾异常 (done={step3_done_ok}): {e_wait_step3}")
+
+        return step3_done_ok
+
+    def _collect_bidding_detectors(self):
+        """收集主进程关联的全部 BiddingMomentumDetector 实例（同时覆盖全局 racing_detector 与面板 detector，去重）。"""
+        detectors = []
+        seen = set()
+        for cand in (
+            getattr(self, "racing_detector", None),
+            getattr(getattr(self, "sector_bidding_panel", None), "detector", None),
+        ):
+            if cand is not None and id(cand) not in seen:
+                seen.add(id(cand))
+                detectors.append(cand)
+        return detectors
+
+    def _perform_eod_memory_cleanup(self, today_str: Optional[str] = None) -> bool:
+        """
+        盘后自动内存瘦身（幂等，按 _eod_memory_trimmed_date 防重）：
+        1. 清空 trading_kernel._indicator_cache (~1GB) 并重置 _kernel_warmup_complete；
+        2. 清空 Sina._MEM_CACHE、TDX 静态日线缓存、HotPool 与 Codec 进程内缓存；
+        3. 优雅关闭 --snapshot-worker 并清空 CodecClient._known_history (~591MB)；
+        4. 清理全局 racing_detector / sector_bidding_panel.detector 临时缓存与差分宽表副本；
+        5. 执行 gc.collect() + trim_process_working_set() 归还物理页。
+        """
+        target_day = str(today_str or cct.get_today())[:10]
+        if getattr(self, "_eod_memory_trimmed_date", None) == target_day:
+            return False
+        step3_ev = getattr(self, "_eod_step3_done_event", None)
+        if cct.get_work_time() or getattr(self, "_task_running", False) or (step3_ev is not None and not step3_ev.is_set()):
+            logger.debug("[TK-EOD-Trim] 交易时段或收盘任务/选股仍在运行，跳过本次内存清理。")
+            return False
+
+        lock = self.__dict__.setdefault("_eod_trim_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            if getattr(self, "_eod_memory_trimmed_date", None) == target_day:
+                return False
+
+            # 1. 清空 trading_kernel 指标缓存 (~1 GB)
+            try:
+                from trading_kernel.kernel_service import get_kernel_service
+                ks = get_kernel_service()
+                if hasattr(ks, "_indicator_cache") and isinstance(ks._indicator_cache, dict):
+                    ks._indicator_cache.clear()
+                if hasattr(ks, "_df_all"):
+                    ks._df_all = None
+                self._kernel_warmup_complete = False
+            except Exception as e_ks:
+                logger.warning(f"[TK-EOD-Trim] Kernel cache cleanup error: {e_ks}")
+
+            # 2. 清空 Sina 统一内存缓存、TDX 静态日线缓存、HotPool 与 Codec 进程内缓存
+            try:
+                sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+            except Exception as e_sina:
+                logger.warning(f"[TK-EOD-Trim] Sina cache cleanup error: {e_sina}")
+            try:
+                tdd.clear_tdx_static_memory_cache()
+            except Exception as e_tdd:
+                logger.debug(f"[TK-EOD-Trim] tdx_data_Day cache cleanup error: {e_tdd}")
+            try:
+                from ats import snapshot_codec
+                if hasattr(snapshot_codec, "clear_module_caches"):
+                    snapshot_codec.clear_module_caches()
+            except Exception as e_sc:
+                logger.debug(f"[TK-EOD-Trim] snapshot_codec module cache cleanup error: {e_sc}")
+            try:
+                from ats.fusion import hot_pool
+                if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
+                    hot_pool.clear_loaded_hot_pool_cache()
+            except Exception as e_hp:
+                logger.debug(f"[TK-EOD-Trim] hot_pool cache cleanup error: {e_hp}")
+
+            # 3. 优雅关闭 --snapshot-worker 并清空 CodecClient._known_history（不强杀在途落盘）
+            try:
+                from ats.snapshot_codec import client as snapshot_codec_client
+                try:
+                    snapshot_codec_client.close(timeout=5.0, force=False)
+                except TypeError:
+                    snapshot_codec_client.close()
+            except Exception as e_codec:
+                logger.warning(f"[TK-EOD-Trim] Snapshot codec worker close error: {e_codec}")
+
+            # 4. 清理全局 racing_detector 与面板 detector 临时缓存及差分大表副本
+            try:
+                for detector in self._collect_bidding_detectors():
+                    d_lock = getattr(detector, "_lock", None)
+                    if d_lock is not None:
+                        with d_lock:
+                            if hasattr(detector, "_global_snap_cache"):
+                                detector._global_snap_cache.clear()
+                            if hasattr(detector, "_meta_fingerprints"):
+                                detector._meta_fingerprints.clear()
+                            if hasattr(detector, "_live_stash") and isinstance(detector._live_stash, dict):
+                                detector._live_stash.clear()
+            except Exception as e_det:
+                logger.warning(f"[TK-EOD-Trim] Detector temp cache cleanup error: {e_det}")
+
+            try:
+                if hasattr(self, "df_ui_prev"):
+                    self.df_ui_prev = None
+                if hasattr(self, "df_daily_prev"):
+                    self.df_daily_prev = None
+                sel = getattr(self, "selector", None)
+                if sel is not None and hasattr(sel, "df_all_realtime"):
+                    sel.df_all_realtime = None
+            except Exception as e_df:
+                logger.debug(f"[TK-EOD-Trim] Auxiliary df cleanup error: {e_df}")
+
+            # 5. GC + Windows WorkingSet 归还
+            try:
+                from sys_utils import trim_process_working_set
+                trim_process_working_set(collect_gc=True, tag="TK-EOD")
+            except Exception as e_trim:
+                logger.warning(f"[TK-EOD-Trim] WorkingSet trim error: {e_trim}")
+
+            self._eod_memory_trimmed_date = target_day
+            return True
+        finally:
+            lock.release()
+
+    def _perform_premarket_rollover(self, today_str: str, now_hm: Optional[int] = None) -> bool:
+        """
+        次日交易日跨日自动状态重置与子进程预热（08:30+ 均安全可触发，避免休眠唤醒漏窗）：
+        - 重置每日任务/锁标记及模块级 write_all_day_date；
+        - 重置策略预热、差分缓存、冻结候选池及过期 manifest；
+        - 静默重置全局 racing_detector 与面板 detector 当日状态，并重载 sentiment_fsm 昨日收盘快照；
+        - 仅在 08:30 - 09:05 安全窗口且 tdx.init.status != 'running' 时平滑重启 DataFetchProcess（否则延后补执行）。
+        """
+        target_day = str(today_str)[:10]
+        if getattr(self, "_active_session_date", None) == target_day:
+            return False
+
+        logger.warning(f"🌅 [TK-Rollover] 检测到跨交易日切换 ({getattr(self, '_active_session_date', None)} -> {target_day})，开始盘前状态重置...")
+        try:
+            # 1. 重置每日执行状态锁
+            self._eod_completed_date = None
+            self._eod_pulse_completed_date = None
+            self._sentiment_snapshot_done_date = None
+            self._last_run_date = None
+            self._eod_memory_trimmed_date = None
+            self._eod_step3_done_event = None
+            if hasattr(self, "df_ui_prev"):
+                self.df_ui_prev = None
+            if hasattr(self, "df_daily_prev"):
+                self.df_daily_prev = None
+
+            global write_all_day_date
+            try:
+                cfg_roll = cct.GlobalConfig(conf_ini)
+                write_all_day_date = cfg_roll.write_all_day_date
+            except Exception:
+                write_all_day_date = ""
+
+            # 2. 重置策略预热与冻结候选池过期日期
+            self._kernel_warmup_complete = False
+            frozen_targets = getattr(self, "_next_day_watch_frozen_targets", None)
+            if isinstance(frozen_targets, set):
+                stale_dates = {d for d in frozen_targets if d != target_day}
+                if stale_dates:
+                    frozen_targets.difference_update(stale_dates)
+            manifest = getattr(self, "_next_day_watch_manifest", None)
+            if isinstance(manifest, dict) and str(manifest.get("target_trade_date", ""))[:10] != target_day:
+                self._next_day_watch_manifest = None
+
+            # 3. 静默重置全局 racing_detector 与面板 detector 当日状态
+            from datetime import datetime as _dt
+            now_dt = _dt.now()
+            for detector in self._collect_bidding_detectors():
+                try:
+                    if hasattr(detector, "_reset_daily_state"):
+                        detector._reset_daily_state(now_dt)
+                    detector._last_data_date = target_day
+                except Exception as e_det:
+                    logger.warning(f"[TK-Rollover] Detector daily reset error: {e_det}")
+
+            # 3b. 重新载入昨日盘后情绪快照，防止跨日后继续沿用启动日的陈旧快照
+            fsm = getattr(self, "sentiment_fsm", None)
+            if fsm is not None and hasattr(fsm, "load_latest_snapshot"):
+                try:
+                    fsm.load_latest_snapshot()
+                except Exception as e_fsm:
+                    logger.warning(f"[TK-Rollover] sentiment_fsm snapshot reload error: {e_fsm}")
+
+            # 4. 在 08:30 - 09:05 安全窗口平滑重启 DataFetchProcess（若 init_tdx 正在执行则延迟避让，绝不强杀在途写盘）
+            hm_val = int(now_hm) if now_hm is not None else int(cct.get_now_time_int())
+            if 830 <= hm_val <= 905 and getattr(self, "proc", None) is not None:
+                gv = getattr(self, "global_values", None)
+                init_status = gv.getkey("tdx.init.status") if gv is not None and hasattr(gv, "getkey") else None
+                if init_status == "running":
+                    self._pending_premarket_proc_restart_date = target_day
+                    logger.warning("[TK-Rollover] 检测到 DataFetchProcess 正在执行 init_tdx，延后重启以避免中断 HDF5 写入。")
+                else:
+                    self._pending_premarket_proc_restart_date = None
+                    try:
+                        logger.warning("[TK-Rollover] 08:30-09:05 盘前安全窗口：触发 DataFetchProcess 平滑重启预热...")
+                        self._request_market_process_restart(terminate=True)
+                    except Exception as e_proc:
+                        logger.warning(f"[TK-Rollover] DataFetchProcess restart error: {e_proc}")
+
+            self._active_session_date = target_day
+            logger.warning(f"✅ [TK-Rollover] 交易日 {target_day} 盘前跨日重置完成！")
+            return True
+        except Exception as e_roll:
+            logger.error(f"[TK-Rollover] 盘前跨日重置失败: {e_roll}", exc_info=True)
+            return False
 
     
     def _cleanup_signals_with_feedback(self, days: int):
@@ -9042,20 +9302,58 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 if dead_keys:
                     logger.debug(f"🧹 [GC] Cleaned {len(dead_keys)} dead code_to_alert_win references.")
 
-            # 5. 清理 Sina 内存缓存引用 (仅在非交易时段进行，交易时段保持常驻以避免磁盘重读与文件锁死锁)
+            # 5. 清理 Sina 内存缓存引用与工作集 (仅在非交易时段且避开午休 11:30-13:00 进行，卸载到后台线程避免阻塞 Tk 主线程)
+            next_gc_interval_ms = 3600000
             if not cct.get_work_time():
                 try:
-                    sina_data.Sina(readonly=True).clear_unified_cache(force_gc=False)
+                    now_hm_gc = cct.get_now_time_int()
+                    today_gc = str(cct.get_today())[:10]
+                    is_lunch_break = cct.get_trade_date_status() and (1130 <= now_hm_gc < 1300)
+                    step3_ev = getattr(self, "_eod_step3_done_event", None)
+                    eod_busy = bool(getattr(self, "_task_running", False)) or (step3_ev is not None and not step3_ev.is_set())
+                    if is_lunch_break:
+                        # 午间休市保留热缓存，避免 13:00 开盘首帧磁盘冷重载卡顿
+                        next_gc_interval_ms = 1800000
+                    elif eod_busy:
+                        next_gc_interval_ms = 300000
+                    elif now_hm_gc >= 1538 and getattr(self, "_eod_memory_trimmed_date", None) != today_gc:
+                        def _bg_eod_cleanup():
+                            self._perform_eod_memory_cleanup(today_gc)
+                        bg_exec = getattr(self, "background_executor", None)
+                        if bg_exec is not None:
+                            bg_exec.submit(_bg_eod_cleanup)
+                        else:
+                            threading.Thread(target=_bg_eod_cleanup, name="TK_EOD_MemTrim", daemon=True).start()
+                        next_gc_interval_ms = 1800000
+                    else:
+                        if not getattr(self, "_gc_idle_trim_in_progress", False):
+                            self._gc_idle_trim_in_progress = True
+                            def _bg_idle_trim():
+                                try:
+                                    sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+                                    from sys_utils import trim_process_working_set
+                                    trim_process_working_set(collect_gc=True, tag="TK-GC-Idle")
+                                except Exception as _idle_err:
+                                    logger.warning(f"Error in background TK idle GC trim: {_idle_err}")
+                                finally:
+                                    self._gc_idle_trim_in_progress = False
+                            bg_exec = getattr(self, "background_executor", None)
+                            if bg_exec is not None:
+                                bg_exec.submit(_bg_idle_trim)
+                            else:
+                                threading.Thread(target=_bg_idle_trim, name="TK_GC_IdleTrim", daemon=True).start()
+                        next_gc_interval_ms = 300000 if (now_hm_gc >= 1530 and getattr(self, "_eod_memory_trimmed_date", None) != today_gc) else 1800000
                 except Exception as gc_err:
                     logger.warning(f"Error clearing Sina cache in GC loop: {gc_err}")
 
             # Let Python collect cycles incrementally; a full heap scan stalls Tk and Qt.
         except Exception as e:
             logger.warning(f"Error in controlled_gc_loop: {e}")
+            next_gc_interval_ms = 3600000
 
-        # 每 1 小时轮巡一次 (降低至 3,600,000ms，最大化规避交易时段 GC 引起的主线程微卡顿)
+        # 交易时段 1 小时，盘后未清理时 5 分钟内及时触发，已清理后 30 分钟低频维护
         try:
-            self.after(3600000, self.controlled_gc_loop)
+            self.after(next_gc_interval_ms, self.controlled_gc_loop)
         except:
             pass
 

@@ -355,6 +355,22 @@ class EvaluationStore:
         finally:
             self._flush_lock.release()
 
+    def trim_clean_cache(self, force_flush: bool = True) -> int:
+        """
+        盘后内存瘦身：先将脏条目 flush 落盘，再驱逐所有干净 (dirty == False) 缓存条目。
+        """
+        try:
+            self.flush(timeout_sec=2.0, require_clean=False, force=force_flush)
+        except Exception:
+            pass
+        evicted = 0
+        with self._lock:
+            clean_keys = [k for k, v in self._cache.items() if not v.get('dirty')]
+            for k in clean_keys:
+                self._cache.pop(k, None)
+                evicted += 1
+        return evicted
+
     def persist_recovery(self, recovery_path=None, timeout_sec=5.0):
         """Durably spool dirty JSON archives without bypassing the archive checkpoint gate."""
         recovery_path = recovery_path or self._recovery_path
