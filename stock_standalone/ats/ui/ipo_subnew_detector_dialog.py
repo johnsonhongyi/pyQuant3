@@ -72,6 +72,8 @@ from ats.ui.ipo_detector_ipc import (
     IPO_RESTORE_DOCK_MESSAGE,
     get_ipo_detector_layout_file,
     pop_queued_stocks,
+    pop_trim_memory_request,
+    report_ipo_detector_trim_result,
     update_detector_heartbeat
 )
 from ats.new_stock_fetcher import NewStockFetcher
@@ -3047,6 +3049,25 @@ class IPOSubnewDetectorDialog(QMainWindow):
                 self.close()
                 return
 
+        # 2.5 自适应响应 ATS 跨进程一键清理指令及 15:35 自身盘后定时瘦身（休市与盘中均生效）
+        try:
+            if not getattr(self, "_ipo_trim_in_progress", False):
+                trim_req = pop_trim_memory_request()
+                if trim_req is not None:
+                    self._run_ipo_memory_cleanup(
+                        full_eod=bool(trim_req.get("full_eod", not is_trading)),
+                        req_id=str(trim_req.get("req_id") or ""),
+                        tag="IPO-Detector-IPC",
+                    )
+                elif not is_trading:
+                    from datetime import datetime as _dt
+                    now_dt = _dt.now()
+                    today_str = now_dt.strftime("%Y-%m-%d")
+                    if (now_dt.hour * 100 + now_dt.minute) >= 1535 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
+                        self._run_ipo_memory_cleanup(full_eod=True, req_id="", tag="IPO-Detector-EOD", mark_eod_day=today_str)
+        except Exception as e_trim_ipo:
+            logger.debug(f"[IPODetector] memory trim check error: {e_trim_ipo}")
+
         # 休市心跳只负责证明子进程存活；行情、队列、配置与候选事件均留待交易时段。
         if not is_trading:
             return
@@ -3083,6 +3104,102 @@ class IPOSubnewDetectorDialog(QMainWindow):
                                     self._queue_table_render(self.signals_map[cd])
             except Exception as e_ipcdf:
                 logger.debug(f"从 IPC 获取实时行情异常: {e_ipcdf}")
+
+    def _run_ipo_memory_cleanup(
+        self,
+        *,
+        full_eod: bool = True,
+        req_id: str = "",
+        tag: str = "IPO-Detector-Trim",
+        mark_eod_day: Optional[str] = None,
+        async_run: bool = True,
+    ) -> Optional[dict]:
+        """后台执行 IPO 超短检测子进程内存瘦身并向 ATS 回写前后统计。"""
+        if getattr(self, "_ipo_trim_in_progress", False):
+            return None
+        self._ipo_trim_in_progress = True
+
+        from sys_utils import (
+            format_memory_cleanup_report,
+            get_process_memory_mb,
+            trim_process_working_set,
+        )
+
+        t0 = time.perf_counter()
+        ws_before, priv_before = get_process_memory_mb()
+        if full_eod:
+            self.ipc_df = None
+
+        def _bg_ipo_trim():
+            report = None
+            details = {}
+            try:
+                if full_eod:
+                    try:
+                        from ats.tdx_realtime_fetcher import TDXGlobalCachePool
+                        pool = TDXGlobalCachePool._instance
+                        if pool is not None and hasattr(pool, "trim_transient_caches"):
+                            details["tdx_pool"] = int(pool.trim_transient_caches() or 0)
+                    except Exception:
+                        pass
+                    try:
+                        from JSONData import sina_data
+                        sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+                        details["sina_cache"] = "cleared"
+                    except Exception:
+                        pass
+                    try:
+                        from JSONData import tdx_data_Day
+                        tdx_data_Day.clear_tdx_static_memory_cache()
+                        details["tdx_static"] = "cleared"
+                    except Exception:
+                        pass
+
+                trim_res = {}
+                try:
+                    trim_res = trim_process_working_set(collect_gc=True, tag=tag) or {}
+                except Exception:
+                    pass
+
+                ws_after, priv_after = get_process_memory_mb()
+                if ws_after <= 0.0 and trim_res.get("ws_after_mb"):
+                    ws_after = float(trim_res.get("ws_after_mb", 0.0))
+                if priv_after <= 0.0 and trim_res.get("priv_after_mb"):
+                    priv_after = float(trim_res.get("priv_after_mb", 0.0))
+
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                report = format_memory_cleanup_report(
+                    tag=tag,
+                    ws_before_mb=ws_before,
+                    ws_after_mb=ws_after,
+                    priv_before_mb=priv_before,
+                    priv_after_mb=priv_after,
+                    collected=int(trim_res.get("collected", 0)),
+                    trimmed=bool(trim_res.get("trimmed", False)),
+                    elapsed_ms=elapsed_ms,
+                    mode="全量瘦身" if full_eod else "盘中安全",
+                    details=details,
+                )
+                report["ok"] = True
+                report["pid"] = os.getpid()
+                logger.warning(report["log_line"])
+                if mark_eod_day:
+                    self._eod_memory_trimmed_date = mark_eod_day
+                if req_id:
+                    report_ipo_detector_trim_result(req_id, report)
+            except Exception as exc:
+                logger.warning(f"[{tag}] IPO 检测子进程内存清理异常: {exc}")
+                if req_id:
+                    report_ipo_detector_trim_result(req_id, {"ok": False, "error": str(exc)})
+            finally:
+                self._ipo_trim_in_progress = False
+            return report
+
+        if async_run:
+            import threading as _threading
+            _threading.Thread(target=_bg_ipo_trim, name="IPO_MemTrim", daemon=True).start()
+            return None
+        return _bg_ipo_trim()
 
     def _sync_next_day_watch_events(self):
         """将 ATS 已确认的次日候选异动同步进检测中心监控表。"""

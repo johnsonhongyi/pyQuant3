@@ -233,6 +233,7 @@ def test_tk_eod_cleanup_rollover_init_tdx_guard_and_lunch_guard():
 
     gui = types.SimpleNamespace()
     gui._collect_bidding_detectors = types.MethodType(tk_mod.StockMonitorApp._collect_bidding_detectors, gui)
+    gui._run_memory_cleanup_core = types.MethodType(tk_mod.StockMonitorApp._run_memory_cleanup_core, gui)
     gui._eod_memory_trimmed_date = None
     gui._eod_step3_done_event = None
     gui._kernel_warmup_complete = True
@@ -393,6 +394,7 @@ def test_ats_eod_cleanup_and_premarket_rollover_real_paths():
     )
 
     win = types.SimpleNamespace()
+    win._run_memory_cleanup_internal = types.MethodType(ATSMainWindow._run_memory_cleanup_internal, win)
     win._eod_memory_trimmed_date = None
     win._eod_trim_in_progress = False
     win._active_session_date = "2026-12-10"
@@ -523,3 +525,385 @@ def test_sbc_24x7_maintenance_tick():
     assert state["eod_trimmed_date"] is None
     fake_pool.premarket_rollover_for_new_day.assert_called_once_with("2026-12-11")
     fake_fetcher.reset_for_new_trading_day.assert_called_once_with(retest=True)
+
+
+def test_format_memory_cleanup_report_fields():
+    from sys_utils import format_memory_cleanup_report
+
+    rep = format_memory_cleanup_report(
+        tag="UT-Manual",
+        ws_before_mb=2000.0,
+        ws_after_mb=500.0,
+        priv_before_mb=2500.0,
+        priv_after_mb=1500.0,
+        collected=123,
+        trimmed=True,
+        elapsed_ms=85.4,
+        mode="全量瘦身",
+        details={"eval_evicted": 8, "tdx_pool": 16},
+    )
+    assert rep["freed_ws_mb"] == 1500.0
+    assert rep["freed_ws_pct"] == 75.0
+    assert rep["freed_priv_mb"] == 1000.0
+    assert rep["freed_priv_pct"] == 40.0
+    assert "WS: 2000.0 -> 500.0 MB (释放 +1500.0 MB / +75.0%)" in rep["log_line"]
+    assert "eval_evicted=8, tdx_pool=16" in rep["log_line"]
+    assert "WS 2000.0→500.0MB" in rep["short_summary"]
+
+
+def test_tk_manual_memory_cleanup_full_live_and_ui_feedback():
+    import instock_MonitorTK as tk_mod
+
+    gui = types.SimpleNamespace()
+    gui._collect_bidding_detectors = types.MethodType(tk_mod.StockMonitorApp._collect_bidding_detectors, gui)
+    gui._run_memory_cleanup_core = types.MethodType(tk_mod.StockMonitorApp._run_memory_cleanup_core, gui)
+    gui.manual_memory_cleanup = types.MethodType(tk_mod.StockMonitorApp.manual_memory_cleanup, gui)
+    gui._task_running = False
+    gui._eod_step3_done_event = None
+    gui._eod_memory_trimmed_date = "2026-12-11"  # 手动清理不受幂等日期限制，可重复触发测试
+    gui.df_ui_prev = pd.DataFrame({"a": [1]})
+    gui.df_daily_prev = pd.DataFrame({"a": [1]})
+    gui.selector = types.SimpleNamespace(df_all_realtime=pd.DataFrame({"a": [1]}))
+    gui.racing_detector = types.SimpleNamespace(
+        _lock=threading.RLock(),
+        _global_snap_cache={"000001": {"p": 1}},
+        _meta_fingerprints={},
+        _live_stash={},
+    )
+    gui.sector_bidding_panel = None
+    gui.top_mem_trim_btn = MagicMock()
+    gui.status_var = MagicMock()
+    gui._schedule_after = lambda _ms, fn: fn()
+
+    fake_ks = types.SimpleNamespace(_indicator_cache={"000001": {"ma": 1}}, _df_all=pd.DataFrame({"a": [1]}))
+    fake_sina = MagicMock()
+    fake_codec = MagicMock()
+    fake_codec.close.return_value = True
+
+    # 1. 盘中安全模式：保留 Sina / Kernel / snapshot-worker，仅清理易失缓存并归还工作集
+    with patch("JohnsonUtil.commonTips.get_work_time", return_value=True), \
+         patch("sys_utils.get_process_memory_mb", side_effect=[(1200.0, 1500.0), (400.0, 1300.0)]), \
+         patch("trading_kernel.kernel_service.get_kernel_service", return_value=fake_ks), \
+         patch("JSONData.sina_data.Sina", return_value=fake_sina), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache"), \
+         patch("ats.snapshot_codec.client", fake_codec), \
+         patch("ats.snapshot_codec.clear_module_caches", return_value=3), \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache", return_value=1), \
+         patch("sys_utils.trim_process_working_set", return_value={"collected": 42, "trimmed": True}):
+        rep_live = gui.manual_memory_cleanup(async_run=False)
+
+    assert rep_live["ok"] is True
+    assert rep_live["mode"] == "盘中安全"
+    assert rep_live["ws_before_mb"] == 1200.0
+    assert rep_live["ws_after_mb"] == 400.0
+    assert rep_live["freed_ws_mb"] == 800.0
+    assert "000001" in fake_ks._indicator_cache
+    fake_sina.clear_unified_cache.assert_not_called()
+    fake_codec.close.assert_not_called()
+
+    # 2. 盘后全量瘦身模式：不受 _eod_memory_trimmed_date 阻挡，支持重复触发测试
+    with patch("JohnsonUtil.commonTips.get_work_time", return_value=False), \
+         patch("sys_utils.get_process_memory_mb", side_effect=[(2400.0, 2800.0), (600.0, 1900.0)]), \
+         patch("trading_kernel.kernel_service.get_kernel_service", return_value=fake_ks), \
+         patch("JSONData.sina_data.Sina", return_value=fake_sina), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache"), \
+         patch("ats.snapshot_codec.client", fake_codec), \
+         patch("ats.snapshot_codec.clear_module_caches", return_value=5), \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache", return_value=2), \
+         patch("sys_utils.trim_process_working_set", return_value={"collected": 88, "trimmed": True}):
+        rep_full = gui.manual_memory_cleanup(async_run=False)
+
+    assert rep_full["ok"] is True
+    assert rep_full["mode"] == "全量瘦身"
+    assert rep_full["freed_ws_mb"] == 1800.0
+    assert fake_ks._indicator_cache == {}
+    fake_sina.clear_unified_cache.assert_called_once_with(force_gc=True)
+    fake_codec.close.assert_called_once_with(timeout=5.0, force=False)
+    assert "WS: 2400.0 -> 600.0 MB" in rep_full["log_line"]
+
+    # 3. 验证 UI 一键触发按钮状态恢复与状态栏统计输出
+    done_ev = threading.Event()
+    orig_set = gui.status_var.set
+
+    def _track_set(text):
+        orig_set(text)
+        if "内存清理完成" in str(text):
+            done_ev.set()
+
+    gui.status_var.set = _track_set
+    with patch("JohnsonUtil.commonTips.get_work_time", return_value=False), \
+         patch("sys_utils.get_process_memory_mb", side_effect=[(1000.0, 1200.0), (300.0, 900.0)]), \
+         patch("trading_kernel.kernel_service.get_kernel_service", return_value=fake_ks), \
+         patch("JSONData.sina_data.Sina", return_value=fake_sina), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache"), \
+         patch("ats.snapshot_codec.client", fake_codec), \
+         patch("ats.snapshot_codec.clear_module_caches", return_value=0), \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache", return_value=0), \
+         patch("sys_utils.trim_process_working_set", return_value={"collected": 10, "trimmed": True}):
+        tk_mod.StockMonitorApp.trigger_manual_memory_cleanup(gui)
+        assert done_ev.wait(timeout=3.0)
+    gui.top_mem_trim_btn.config.assert_any_call(state="normal", text="🧹内存")
+
+
+def test_ats_manual_memory_cleanup_full_live_and_ui_feedback():
+    from ats.ui.main_window import ATSMainWindow
+
+    fake_tide_source = MagicMock()
+    fake_tide_source.prune_day_models.return_value = 1
+    fake_tide_dlg = types.SimpleNamespace(
+        source=fake_tide_source,
+        _worker=None,
+        isVisible=lambda: False,
+        is_hidden_state=True,
+    )
+
+    win = types.SimpleNamespace()
+    win._run_memory_cleanup_internal = types.MethodType(ATSMainWindow._run_memory_cleanup_internal, win)
+    win.manual_memory_cleanup = types.MethodType(ATSMainWindow.manual_memory_cleanup, win)
+    win._on_manual_memory_cleanup_finished = types.MethodType(ATSMainWindow._on_manual_memory_cleanup_finished, win)
+    win._eod_trim_in_progress = False
+    win._eod_memory_trimmed_date = "2026-12-11"  # 手动清理不受幂等日期限制
+    win.stock_history_cache = {"000001": [(1, 2)]}
+    win._pending_ledger_frame = pd.DataFrame({"code": ["000001"]})
+    win.market_tide_dialog = fake_tide_dlg
+    win._next_day_watch_process = MagicMock()
+    win._next_day_watch_process.trim_memory.return_value = {
+        "trim": {"ws_before_mb": 120.0, "ws_after_mb": 40.0}
+    }
+    win.btn_trim_memory = MagicMock()
+    fake_sb = MagicMock()
+    win.statusBar = lambda: fake_sb
+
+    fake_cde = MagicMock()
+    fake_pool = MagicMock()
+    fake_pool.trim_transient_caches.return_value = 12
+    fake_sina = MagicMock()
+
+    # 1. 盘中安全模式：保留 stock_history_cache / Sina / TDXGlobalCachePool，仅裁剪潮汐历史日与安全缓存
+    win._is_market_session_active = lambda: True
+    with patch("sys_utils.get_process_memory_mb", side_effect=[(3000.0, 3500.0), (1400.0, 3100.0)]), \
+         patch("ats.bounded_evaluation_store.evaluation_store.trim_clean_cache", return_value=4) as mock_eval_trim, \
+         patch("ats.capital_dragon_engine.CapitalDragonEngine.get_instance", return_value=fake_cde), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool._instance", fake_pool), \
+         patch("JSONData.sina_data.Sina", return_value=fake_sina), \
+         patch("ats.snapshot_codec.clear_module_caches", return_value=6), \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache", return_value=2), \
+         patch("sys_utils.trim_process_working_set", return_value={"collected": 55, "trimmed": True}):
+        rep_live = win.manual_memory_cleanup(async_run=False)
+
+    assert rep_live["ok"] is True
+    assert rep_live["mode"] == "盘中安全"
+    assert rep_live["freed_ws_mb"] == 1600.0
+    mock_eval_trim.assert_called_once_with(force_flush=False)
+    assert "000001" in win.stock_history_cache
+    fake_tide_source.prune_day_models.assert_called_once()
+    fake_tide_source.release_memory.assert_not_called()
+    fake_pool.trim_transient_caches.assert_not_called()
+    fake_sina.clear_unified_cache.assert_not_called()
+
+    # 2. 盘后全量模式 + UI 槽函数回调验证
+    win._is_market_session_active = lambda: False
+    with patch("sys_utils.get_process_memory_mb", side_effect=[(5200.0, 6100.0), (1100.0, 2900.0)]), \
+         patch("ats.bounded_evaluation_store.evaluation_store.trim_clean_cache", return_value=9) as mock_eval_trim2, \
+         patch("ats.capital_dragon_engine.CapitalDragonEngine.get_instance", return_value=fake_cde), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool._instance", fake_pool), \
+         patch("JSONData.sina_data.Sina", return_value=fake_sina), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache"), \
+         patch("ats.snapshot_codec.clear_module_caches", return_value=6), \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache", return_value=2), \
+         patch("sys_utils.trim_process_working_set", return_value={"collected": 99, "trimmed": True}):
+        rep_full = win.manual_memory_cleanup(async_run=False, on_done=win._on_manual_memory_cleanup_finished)
+
+    assert rep_full["ok"] is True
+    assert rep_full["mode"] == "全量瘦身"
+    assert rep_full["freed_ws_mb"] == 4100.0
+    assert rep_full["details"]["ndw_ws"] == "120.0->40.0MB"
+    mock_eval_trim2.assert_called_once_with(force_flush=True)
+    fake_tide_source.release_memory.assert_called_once()
+    fake_pool.trim_transient_caches.assert_called_once()
+    win.btn_trim_memory.setEnabled.assert_called_with(True)
+    win.btn_trim_memory.setText.assert_called_with("🧹内存")
+    fake_sb.showMessage.assert_called_once()
+    assert "WS 5200.0→1100.0MB" in fake_sb.showMessage.call_args[0][0]
+
+
+def test_sbc_and_ipo_adaptive_cross_process_trim_roundtrip(tmp_path):
+    import run_sbc
+    from ats.ui import ipo_detector_ipc
+    from ats.ui.sbc_launcher import SBCProcessManager
+
+    # 1. SBC 未启动时自适应返回空列表（不拉起子进程）
+    mgr = SBCProcessManager.__new__(SBCProcessManager)
+    mgr._procs = {}
+    mgr._inline_holdings_windows = []
+    assert mgr.trim_all_processes(full_eod=True, timeout=0.5) == []
+
+    # 2. SBC 存活时通过文件信令完成清理并回传前后统计
+    req_path = str(tmp_path / "sbc_hold.trim.request")
+    res_path = req_path + ".result.json"
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+    fake_proc.pid = 28944
+    fake_proc._sbc_trim_path = req_path
+    fake_proc._sbc_trim_result_path = res_path
+    mgr._procs = {"__holdings_launcher__": fake_proc}
+
+    def _responder():
+        import time as _t
+        deadline = _t.monotonic() + 2.0
+        while _t.monotonic() < deadline:
+            if os.path.isfile(req_path):
+                with patch("sys_utils.get_process_memory_mb", side_effect=[(960.0, 810.0), (210.0, 420.0)]), \
+                     patch("run_sbc.persist_sbc_runtime_caches", return_value=True), \
+                     patch("JSONData.sina_data.Sina", return_value=MagicMock()), \
+                     patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache"), \
+                     patch("sys_utils.trim_process_working_set", return_value={"collected": 30, "trimmed": True}):
+                    run_sbc._poll_sbc_trim_request(req_path=req_path, async_run=False)
+                return
+            _t.sleep(0.02)
+
+    t_sbc = threading.Thread(target=_responder, daemon=True)
+    t_sbc.start()
+    sbc_results = mgr.trim_all_processes(full_eod=True, timeout=2.5)
+    t_sbc.join(timeout=2.0)
+
+    assert len(sbc_results) == 1
+    assert sbc_results[0]["name"] == "SBC-Hold"
+    assert sbc_results[0]["pid"] == os.getpid()
+    assert sbc_results[0]["ws_before_mb"] == 960.0
+    assert sbc_results[0]["ws_after_mb"] == 210.0
+    assert sbc_results[0]["freed_ws_mb"] == 750.0
+
+    # 3. IPO 检测工具未启动时直接返回 None
+    ipc_file = str(tmp_path / "ipo_detector_ipc.json")
+    with patch("ats.ui.ipo_detector_ipc.get_ipo_detector_ipc_file", return_value=ipc_file), \
+         patch("ats.ui.ipo_detector_ipc.is_ipo_detector_alive", return_value=False):
+        assert ipo_detector_ipc.request_ipo_detector_memory_trim(full_eod=True, timeout=0.3) is None
+
+    # 4. IPO 检测工具存活时完成 IPC 清理回传
+    def _ipo_responder():
+        import time as _t
+        deadline = _t.monotonic() + 2.0
+        while _t.monotonic() < deadline:
+            req = ipo_detector_ipc.pop_trim_memory_request()
+            if req:
+                ipo_detector_ipc.report_ipo_detector_trim_result(
+                    req["req_id"],
+                    {"ok": True, "pid": 31234, "ws_before_mb": 320.0, "ws_after_mb": 110.0, "priv_before_mb": 350.0, "priv_after_mb": 180.0},
+                )
+                return
+            _t.sleep(0.02)
+
+    with patch("ats.ui.ipo_detector_ipc.get_ipo_detector_ipc_file", return_value=ipc_file), \
+         patch("ats.ui.ipo_detector_ipc.is_ipo_detector_alive", return_value=True):
+        t_ipo = threading.Thread(target=_ipo_responder, daemon=True)
+        t_ipo.start()
+        ipo_res = ipo_detector_ipc.request_ipo_detector_memory_trim(full_eod=True, timeout=2.5)
+        t_ipo.join(timeout=2.0)
+
+    assert ipo_res is not None
+    assert ipo_res["ok"] is True
+    assert ipo_res["ws_before_mb"] == 320.0
+    assert ipo_res["ws_after_mb"] == 110.0
+
+
+def test_ats_and_tk_multiprocess_unified_stats_aggregation():
+    import instock_MonitorTK as tk_mod
+    from ats.ui.main_window import ATSMainWindow
+
+    # 1. ATS 聚合主进程 + 3 个活跃子进程 (NextDayWatch + SBC-Hold + IPO-Detector)
+    win = types.SimpleNamespace()
+    win._run_memory_cleanup_internal = types.MethodType(ATSMainWindow._run_memory_cleanup_internal, win)
+    win.manual_memory_cleanup = types.MethodType(ATSMainWindow.manual_memory_cleanup, win)
+    win._is_market_session_active = lambda: False
+    win._eod_trim_in_progress = False
+    win.stock_history_cache = {}
+    win._next_day_watch_process = MagicMock()
+    win._next_day_watch_process.trim_memory.return_value = {
+        "pid": 1111,
+        "trim": {"ws_before_mb": 200.0, "ws_after_mb": 80.0, "priv_before_mb": 210.0, "priv_after_mb": 100.0},
+    }
+
+    fake_sbc_res = [{"name": "SBC-Hold", "pid": 2222, "ok": True, "ws_before_mb": 960.0, "ws_after_mb": 260.0, "priv_before_mb": 810.0, "priv_after_mb": 400.0}]
+    fake_ipo_res = {"name": "IPO-Detector", "pid": 3333, "ok": True, "ws_before_mb": 300.0, "ws_after_mb": 100.0, "priv_before_mb": 320.0, "priv_after_mb": 150.0}
+
+    with patch("sys_utils.get_process_memory_mb", side_effect=[(5000.0, 6000.0), (1500.0, 3200.0)]), \
+         patch("ats.bounded_evaluation_store.evaluation_store.trim_clean_cache", return_value=3), \
+         patch("ats.capital_dragon_engine.CapitalDragonEngine.get_instance", return_value=MagicMock()), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool._instance", None), \
+         patch("JSONData.sina_data.Sina", return_value=MagicMock()), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache"), \
+         patch("ats.snapshot_codec.clear_module_caches", return_value=0), \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache", return_value=0), \
+         patch("ats.ui.sbc_launcher.trim_all_sbc_processes", return_value=fake_sbc_res), \
+         patch("ats.ui.ipo_detector_ipc.request_ipo_detector_memory_trim", return_value=fake_ipo_res), \
+         patch("sys_utils.trim_process_working_set", return_value={"collected": 50, "trimmed": True}):
+        ats_rep = win.manual_memory_cleanup(async_run=False)
+
+    assert ats_rep["ok"] is True
+    assert len(ats_rep["subprocesses"]) == 3
+    # 总释放 = 主进程 (5000-1500=3500) + NDW (120) + SBC (700) + IPO (200) = 4520.0 MB
+    assert ats_rep["total_ws_before_mb"] == 6460.0
+    assert ats_rep["total_ws_after_mb"] == 1940.0
+    assert ats_rep["total_freed_ws_mb"] == 4520.0
+    assert "子进程(3个活跃)" in ats_rep["log_line"]
+    assert "SBC-Hold(PID=2222)" in ats_rep["log_line"]
+    assert "IPO-Detector(PID=3333)" in ats_rep["log_line"]
+    assert "总释放 +4520.0MB" in ats_rep["log_line"]
+
+    # 2. TK 聚合主进程 + 存活 DataFetchProcess 共享字典 IPC 清理
+    store = {"tdx.init.status": "done"}
+
+    class _FakeGV:
+        def getkey(self, k, default=None):
+            return store.get(k, default)
+
+        def setkey(self, k, v):
+            store[k] = v
+            if k == "mem_trim.req_id":
+                store["mem_trim.result"] = {
+                    "req_id": v,
+                    "ok": True,
+                    "name": "DataFetchProcess",
+                    "pid": 4444,
+                    "ws_before_mb": 800.0,
+                    "ws_after_mb": 200.0,
+                    "priv_before_mb": 900.0,
+                    "priv_after_mb": 350.0,
+                }
+                store["mem_trim.ack_id"] = v
+
+    gui = types.SimpleNamespace()
+    gui._collect_bidding_detectors = types.MethodType(tk_mod.StockMonitorApp._collect_bidding_detectors, gui)
+    gui._run_memory_cleanup_core = types.MethodType(tk_mod.StockMonitorApp._run_memory_cleanup_core, gui)
+    gui.manual_memory_cleanup = types.MethodType(tk_mod.StockMonitorApp.manual_memory_cleanup, gui)
+    gui._task_running = False
+    gui._eod_step3_done_event = None
+    gui.racing_detector = None
+    gui.sector_bidding_panel = None
+    gui.proc = MagicMock()
+    gui.proc.is_alive.return_value = True
+    gui.global_values = _FakeGV()
+
+    fake_codec = MagicMock()
+    fake_codec.process = None
+    fake_codec.close.return_value = True
+
+    with patch("JohnsonUtil.commonTips.get_work_time", return_value=False), \
+         patch("sys_utils.get_process_memory_mb", side_effect=[(4500.0, 5800.0), (1200.0, 2900.0)]), \
+         patch("trading_kernel.kernel_service.get_kernel_service", return_value=types.SimpleNamespace(_indicator_cache={}, _df_all=None)), \
+         patch("JSONData.sina_data.Sina", return_value=MagicMock()), \
+         patch("JSONData.tdx_data_Day.clear_tdx_static_memory_cache"), \
+         patch("ats.snapshot_codec.client", fake_codec), \
+         patch("ats.snapshot_codec.clear_module_caches", return_value=0), \
+         patch("ats.fusion.hot_pool.clear_loaded_hot_pool_cache", return_value=0), \
+         patch("sys_utils.trim_process_working_set", return_value={"collected": 70, "trimmed": True}):
+        tk_rep = gui.manual_memory_cleanup(async_run=False)
+
+    assert tk_rep["ok"] is True
+    assert tk_rep["details"]["fetch_proc"] == "trimmed"
+    assert tk_rep["total_ws_before_mb"] == 5300.0
+    assert tk_rep["total_ws_after_mb"] == 1400.0
+    assert tk_rep["total_freed_ws_mb"] == 3900.0
+    assert "DataFetchProcess(PID=4444)" in tk_rep["log_line"]
+    assert "总释放 +3900.0MB" in tk_rep["log_line"]

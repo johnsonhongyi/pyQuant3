@@ -1921,12 +1921,14 @@ def trim_process_working_set(collect_gc: bool = True, tag: str = "") -> dict:
 
     ws_after, priv_after = get_process_memory_mb()
     freed_ws = round(ws_before - ws_after, 2)
+    freed_priv = round(priv_before - priv_after, 2)
     label = f"[{tag}]" if tag else "[MemTrim]"
     try:
         logger.info(
             f"🧹 {label} WorkingSet trim done (trimmed={trimmed}): "
             f"gc_collected={collected}, WS={ws_before:.1f}->{ws_after:.1f} MB "
-            f"(freed {freed_ws:+.1f} MB), Private={priv_before:.1f}->{priv_after:.1f} MB"
+            f"(freed {freed_ws:+.1f} MB), Private={priv_before:.1f}->{priv_after:.1f} MB "
+            f"(freed {freed_priv:+.1f} MB)"
         )
     except Exception:
         pass
@@ -1939,6 +1941,137 @@ def trim_process_working_set(collect_gc: bool = True, tag: str = "") -> dict:
         "priv_before_mb": priv_before,
         "priv_after_mb": priv_after,
         "freed_ws_mb": freed_ws,
+        "freed_priv_mb": freed_priv,
+    }
+
+
+def format_memory_cleanup_report(
+    tag: str,
+    ws_before_mb: float,
+    ws_after_mb: float,
+    priv_before_mb: float,
+    priv_after_mb: float,
+    *,
+    collected: int = 0,
+    trimmed: bool = False,
+    elapsed_ms: Optional[float] = None,
+    mode: str = "",
+    details: Optional[dict] = None,
+    subprocesses: Optional[list] = None,
+) -> dict:
+    """
+    统一构造手动/自动内存清理前后对比统计结构与中文日志摘要，供 TK 与 ATS 共用。
+    若传入 subprocesses（各活跃子进程回报的统计列表），自动汇总主进程+全部活跃子进程前后对比与总释放量。
+    """
+    ws_b = round(float(ws_before_mb or 0.0), 2)
+    ws_a = round(float(ws_after_mb or 0.0), 2)
+    priv_b = round(float(priv_before_mb or 0.0), 2)
+    priv_a = round(float(priv_after_mb or 0.0), 2)
+    freed_ws = round(ws_b - ws_a, 2)
+    freed_priv = round(priv_b - priv_a, 2)
+    ws_pct = round((freed_ws / ws_b * 100.0), 1) if ws_b > 0 else 0.0
+    priv_pct = round((freed_priv / priv_b * 100.0), 1) if priv_b > 0 else 0.0
+    cost_ms = round(float(elapsed_ms), 1) if elapsed_ms is not None else None
+
+    sub_list = []
+    sub_ws_b = 0.0
+    sub_ws_a = 0.0
+    sub_priv_b = 0.0
+    sub_priv_a = 0.0
+    sub_desc_parts = []
+    if isinstance(subprocesses, list):
+        for item in subprocesses:
+            if not isinstance(item, dict):
+                continue
+            sub_list.append(item)
+            name = str(item.get("name") or item.get("tag") or "SubProc")
+            pid = item.get("pid")
+            pid_tag = f"(PID={pid})" if pid else ""
+            if item.get("ok") is False:
+                reason = str(item.get("reason") or item.get("error") or "failed")
+                sub_desc_parts.append(f"{name}{pid_tag}:{reason}")
+                continue
+            sw_b = float(item.get("ws_before_mb") or 0.0)
+            sw_a = float(item.get("ws_after_mb") or 0.0)
+            sp_b = float(item.get("priv_before_mb") or 0.0)
+            sp_a = float(item.get("priv_after_mb") or 0.0)
+            sub_ws_b += sw_b
+            sub_ws_a += sw_a
+            sub_priv_b += sp_b
+            sub_priv_a += sp_a
+            sub_desc_parts.append(
+                f"{name}{pid_tag}:WS {sw_b:.1f}->{sw_a:.1f}MB(释放{sw_b - sw_a:+.1f}MB)"
+            )
+
+    sub_ws_b = round(sub_ws_b, 2)
+    sub_ws_a = round(sub_ws_a, 2)
+    sub_priv_b = round(sub_priv_b, 2)
+    sub_priv_a = round(sub_priv_a, 2)
+    sub_freed_ws = round(sub_ws_b - sub_ws_a, 2)
+    sub_freed_priv = round(sub_priv_b - sub_priv_a, 2)
+    total_ws_before = round(ws_b + sub_ws_b, 2)
+    total_ws_after = round(ws_a + sub_ws_a, 2)
+    total_freed_ws = round(total_ws_before - total_ws_after, 2)
+    total_priv_before = round(priv_b + sub_priv_b, 2)
+    total_priv_after = round(priv_a + sub_priv_a, 2)
+    total_freed_priv = round(total_priv_before - total_priv_after, 2)
+
+    detail_parts = []
+    if isinstance(details, dict):
+        for k, v in details.items():
+            if v is not None and v != "":
+                detail_parts.append(f"{k}={v}")
+    detail_str = ", ".join(detail_parts)
+    mode_part = f" [{mode}]" if mode else ""
+    cost_part = f" | 耗时 {cost_ms:.0f}ms" if cost_ms is not None else ""
+    sub_short = (
+        f" | 子进程({len(sub_list)}个)释放{sub_freed_ws:+.1f}MB | 总释放WS {total_freed_ws:+.1f}MB"
+        if sub_list else ""
+    )
+    short_summary = (
+        f"🧹 内存清理完成{mode_part}: "
+        f"WS {ws_b:.1f}→{ws_a:.1f}MB (释放{freed_ws:+.1f}MB/{ws_pct:+.1f}%) | "
+        f"Priv {priv_b:.1f}→{priv_a:.1f}MB (释放{freed_priv:+.1f}MB) | "
+        f"GC={int(collected)}{sub_short}{cost_part}"
+    )
+    sub_log = (
+        f" | 子进程({len(sub_list)}个活跃): WS {sub_ws_b:.1f}->{sub_ws_a:.1f}MB (释放 {sub_freed_ws:+.1f}MB) "
+        f"[{'; '.join(sub_desc_parts)}] | 合计总WS: {total_ws_before:.1f}->{total_ws_after:.1f}MB (总释放 {total_freed_ws:+.1f}MB)"
+        if sub_list else ""
+    )
+    log_line = (
+        f"🧹 [{tag}]{mode_part} 清理前后统计 | "
+        f"WS: {ws_b:.1f} -> {ws_a:.1f} MB (释放 {freed_ws:+.1f} MB / {ws_pct:+.1f}%) | "
+        f"Private: {priv_b:.1f} -> {priv_a:.1f} MB (释放 {freed_priv:+.1f} MB / {priv_pct:+.1f}%) | "
+        f"GC回收={int(collected)} | WorkingSetTrim={bool(trimmed)}"
+        + (f" | 耗时={cost_ms:.1f}ms" if cost_ms is not None else "")
+        + sub_log
+        + (f" | 明细: {detail_str}" if detail_str else "")
+    )
+    return {
+        "tag": tag,
+        "mode": mode,
+        "ws_before_mb": ws_b,
+        "ws_after_mb": ws_a,
+        "freed_ws_mb": freed_ws,
+        "freed_ws_pct": ws_pct,
+        "priv_before_mb": priv_b,
+        "priv_after_mb": priv_a,
+        "freed_priv_mb": freed_priv,
+        "freed_priv_pct": priv_pct,
+        "collected": int(collected),
+        "trimmed": bool(trimmed),
+        "elapsed_ms": cost_ms,
+        "details": dict(details) if isinstance(details, dict) else {},
+        "subprocesses": sub_list,
+        "total_ws_before_mb": total_ws_before,
+        "total_ws_after_mb": total_ws_after,
+        "total_freed_ws_mb": total_freed_ws,
+        "total_priv_before_mb": total_priv_before,
+        "total_priv_after_mb": total_priv_after,
+        "total_freed_priv_mb": total_freed_priv,
+        "short_summary": short_summary,
+        "log_line": log_line,
     }
 
 

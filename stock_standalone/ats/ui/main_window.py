@@ -1873,6 +1873,7 @@ class ATSMainWindow(QMainWindow):
     _market_summary_ready = pyqtSignal()
     _filter_eval_ready = pyqtSignal(int, object)
     _history_hits_ready = pyqtSignal(int, object)
+    _manual_mem_trim_ready = pyqtSignal(dict)
 
     def __init__(self):
         super().__init__()
@@ -1971,6 +1972,7 @@ class ATSMainWindow(QMainWindow):
         import threading
         self._filter_eval_lock = threading.Lock()  # 公式过滤 Worker 状态原子切换互斥锁
         self._price_load_ready.connect(self._trigger_realtime_ui_update, Qt.ConnectionType.QueuedConnection)
+        self._manual_mem_trim_ready.connect(self._on_manual_memory_cleanup_finished, Qt.ConnectionType.QueuedConnection)
         self._is_closing = False
         self._active_session_date = time.strftime("%Y-%m-%d")
         self._eod_memory_trimmed_date = None
@@ -2444,6 +2446,12 @@ class ATSMainWindow(QMainWindow):
         self.btn_ipc_tester.setStyleSheet("QPushButton { background-color: #1a2a3a; color: #5bc0de; font-weight: bold; border: 1px solid #46b8da; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #46b8da; color: #000; }")
         self.btn_ipc_tester.clicked.connect(self.open_ipc_tester_dialog)
         toolbar.addWidget(self.btn_ipc_tester)
+
+        self.btn_trim_memory = QPushButton("🧹内存")
+        self.btn_trim_memory.setToolTip("手动一键清理进程内存缓存并归还 Windows 工作集（盘后全量瘦身 / 盘中安全模式），输出清理前后统计日志")
+        self.btn_trim_memory.setStyleSheet("QPushButton { background-color: #17332a; color: #34d399; font-weight: bold; border: 1px solid #10b981; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #10b981; color: #000; } QPushButton:disabled { background-color: #2b2b36; color: #888; border-color: #444; }")
+        self.btn_trim_memory.clicked.connect(self.trigger_manual_memory_cleanup)
+        toolbar.addWidget(self.btn_trim_memory)
         
         toolbar.addSeparator()
 
@@ -3713,6 +3721,266 @@ class ATSMainWindow(QMainWindow):
         if not market_active and now_hm >= 1535 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
             self._perform_eod_memory_cleanup(today_str)
 
+    def _run_memory_cleanup_internal(
+        self,
+        *,
+        full_eod: bool,
+        tag: str,
+        async_run: bool = True,
+        mark_eod_day: Optional[str] = None,
+        on_done=None,
+    ) -> dict:
+        """
+        ATS 内存清理核心实现（自动盘后与手动一键共用）：
+        - 清理前先采集真实 WS / Private 基线，再释放缓存、GC 并归还工作集，输出端到端对比统计日志；
+        - UI 线程仅执行轻量引用清理，所有磁盘 flush、大缓存清空与子进程 IPC 均在后台线程完成。
+        """
+        import time as _time
+        from sys_utils import (
+            format_memory_cleanup_report,
+            get_process_memory_mb,
+            trim_process_working_set,
+        )
+
+        if getattr(self, "_eod_trim_in_progress", False):
+            res = {
+                "ok": False,
+                "reason": "busy",
+                "short_summary": "⏳ 内存清理正在执行中，请稍候...",
+            }
+            if callable(on_done):
+                on_done(res)
+            return res
+
+        self._eod_trim_in_progress = True
+        t0 = _time.perf_counter()
+        ws_before, priv_before = get_process_memory_mb()
+        details = {}
+
+        try:
+            # UI 线程轻量引用清理（无磁盘 IO、无大锁阻塞）
+            if full_eod:
+                if hasattr(self, "stock_history_cache") and isinstance(self.stock_history_cache, dict):
+                    details["hist_cache"] = len(self.stock_history_cache)
+                    self.stock_history_cache.clear()
+                if hasattr(self, "_cached_realtime_df"):
+                    self._cached_realtime_df = None
+                if hasattr(self, "_pending_ledger_frame"):
+                    self._pending_ledger_frame = None
+
+            # 潮汐窗口内存瘦身：盘后隐藏/磁吸停靠全量释放；展开查看或盘中安全模式仅裁剪非当前历史日模型
+            try:
+                tide_dlg = getattr(self, "market_tide_dialog", None)
+                if tide_dlg is not None:
+                    try:
+                        from PyQt6 import sip
+                        tide_alive = not sip.isdeleted(tide_dlg)
+                    except Exception:
+                        tide_alive = True
+                    if tide_alive and getattr(tide_dlg, "source", None) is not None:
+                        if getattr(tide_dlg, "_worker", None) is None:
+                            if full_eod and ((not tide_dlg.isVisible()) or bool(getattr(tide_dlg, "is_hidden_state", False))):
+                                tide_dlg.source.release_memory()
+                                details["tide"] = "released"
+                            elif hasattr(tide_dlg.source, "prune_day_models"):
+                                pruned = int(tide_dlg.source.prune_day_models() or 0)
+                                details["tide_pruned"] = pruned
+            except Exception as e_tide:
+                logger.debug(f"[{tag}] MarketTideDialog trim error: {e_tide}")
+
+            ndw_proc = getattr(self, "next_day_watch_process", None) or getattr(self, "_next_day_watch_process", None)
+
+            def _bg_trim():
+                report = None
+                try:
+                    # 1. EvaluationStore 驱逐干净条目（盘中安全模式不强刷磁盘，仅驱逐已干净条目）
+                    try:
+                        from ats.bounded_evaluation_store import evaluation_store
+                        evicted = int(evaluation_store.trim_clean_cache(force_flush=bool(full_eod)) or 0)
+                        details["eval_evicted"] = evicted
+                    except Exception as e_eval:
+                        logger.debug(f"[{tag}] EvaluationStore trim error: {e_eval}")
+
+                    # 2. 线程安全清理 CapitalDragonEngine 报告缓存
+                    try:
+                        from ats.capital_dragon_engine import CapitalDragonEngine
+                        cde = CapitalDragonEngine.get_instance()
+                        if hasattr(cde, "clear_caches"):
+                            cde.clear_caches(include_summary=False)
+                        else:
+                            import threading as _cde_thr
+                            with getattr(cde, "_cache_lock", _cde_thr.RLock()):
+                                if hasattr(cde, "_cached_report") and isinstance(cde._cached_report, dict):
+                                    cde._cached_report.clear()
+                                if hasattr(cde, "_cached_time"):
+                                    cde._cached_time = 0.0
+                        details["dragon_cache"] = "cleared"
+                    except Exception as e_cde:
+                        logger.debug(f"[{tag}] CapitalDragonEngine cache clear error: {e_cde}")
+
+                    # 3. 盘后全量项：TDXGlobalCachePool 易失缓存、Sina、tdx_data_Day 及 NextDayWatch 子进程
+                    if full_eod:
+                        try:
+                            from ats.tdx_realtime_fetcher import TDXGlobalCachePool
+                            pool = TDXGlobalCachePool._instance
+                            if pool is not None and hasattr(pool, "trim_transient_caches"):
+                                details["tdx_pool"] = int(pool.trim_transient_caches() or 0)
+                        except Exception as e_tdx_pool:
+                            logger.debug(f"[{tag}] TDXGlobalCachePool trim error: {e_tdx_pool}")
+
+                        try:
+                            from JSONData import sina_data
+                            sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+                            details["sina_cache"] = "cleared"
+                        except Exception as e_sina:
+                            logger.debug(f"[{tag}] Sina cache clear error: {e_sina}")
+
+                        try:
+                            from JSONData import tdx_data_Day
+                            tdx_data_Day.clear_tdx_static_memory_cache()
+                            details["tdx_static"] = "cleared"
+                        except Exception as e_tdd:
+                            logger.debug(f"[{tag}] tdx_data_Day cache clear error: {e_tdd}")
+
+                    # 4. 清理 HotPool 与 Codec 进程内缓存（盘中/盘后均安全）
+                    try:
+                        from ats import snapshot_codec
+                        if hasattr(snapshot_codec, "clear_module_caches"):
+                            details["codec_caches"] = int(snapshot_codec.clear_module_caches() or 0)
+                    except Exception as e_codec_c:
+                        logger.debug(f"[{tag}] snapshot_codec cache clear error: {e_codec_c}")
+                    try:
+                        from ats.fusion import hot_pool
+                        if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
+                            details["hot_pool"] = int(hot_pool.clear_loaded_hot_pool_cache() or 0)
+                    except Exception as e_hp:
+                        logger.debug(f"[{tag}] hot_pool cache clear error: {e_hp}")
+
+                    # 5. 自适应并行联动全部存活的 ATS 独立子进程（NextDayWatch / --sbc-hold / --sbc / IPO超短检测）
+                    #    未打开的子进程直接跳过，绝不拉起新进程；已打开的子进程回收后汇总前后统计。
+                    import threading as _threading
+                    sub_reports = []
+                    sub_lock = _threading.Lock()
+                    sub_threads = []
+
+                    if full_eod and ndw_proc is not None and hasattr(ndw_proc, "trim_memory"):
+                        def _trim_ndw():
+                            try:
+                                ndw_res = ndw_proc.trim_memory()
+                                if isinstance(ndw_res, dict):
+                                    ndw_trim = ndw_res.get("trim") if isinstance(ndw_res.get("trim"), dict) else None
+                                    if ndw_trim:
+                                        item = dict(ndw_trim)
+                                        item["ok"] = True
+                                        item["name"] = "NextDayWatch"
+                                        if ndw_res.get("pid"):
+                                            item["pid"] = ndw_res.get("pid")
+                                        with sub_lock:
+                                            sub_reports.append(item)
+                                        details["ndw_ws"] = (
+                                            f"{ndw_trim.get('ws_before_mb', 0):.1f}->{ndw_trim.get('ws_after_mb', 0):.1f}MB"
+                                        )
+                                    elif ndw_res.get("reason"):
+                                        details["ndw"] = str(ndw_res.get("reason"))
+                            except Exception as e_ndw:
+                                logger.debug(f"[{tag}] NextDayWatchProcess trim error: {e_ndw}")
+                        sub_threads.append(_threading.Thread(target=_trim_ndw, name="ATS_Trim_NDW", daemon=True))
+
+                    def _trim_sbc_subprocs():
+                        try:
+                            from ats.ui.sbc_launcher import trim_all_sbc_processes
+                            sbc_list = trim_all_sbc_processes(full_eod=bool(full_eod), timeout=4.0)
+                            if sbc_list:
+                                with sub_lock:
+                                    sub_reports.extend(sbc_list)
+                                details["sbc_procs"] = len(sbc_list)
+                        except Exception as e_sbc_trim:
+                            logger.debug(f"[{tag}] SBC subprocess trim error: {e_sbc_trim}")
+                    sub_threads.append(_threading.Thread(target=_trim_sbc_subprocs, name="ATS_Trim_SBC", daemon=True))
+
+                    def _trim_ipo_subproc():
+                        try:
+                            from ats.ui.ipo_detector_ipc import request_ipo_detector_memory_trim
+                            ipo_res = request_ipo_detector_memory_trim(full_eod=bool(full_eod), timeout=6.0)
+                            if isinstance(ipo_res, dict):
+                                with sub_lock:
+                                    sub_reports.append(ipo_res)
+                                details["ipo_proc"] = "trimmed" if ipo_res.get("ok", True) else str(ipo_res.get("reason", "err"))
+                        except Exception as e_ipo_trim:
+                            logger.debug(f"[{tag}] IPO subprocess trim error: {e_ipo_trim}")
+                    sub_threads.append(_threading.Thread(target=_trim_ipo_subproc, name="ATS_Trim_IPO", daemon=True))
+
+                    for _st in sub_threads:
+                        _st.start()
+                    for _st in sub_threads:
+                        _st.join(timeout=6.5)
+
+                    # 6. GC + WorkingSet 归还
+                    trim_res = {}
+                    try:
+                        trim_res = trim_process_working_set(collect_gc=True, tag=tag) or {}
+                    except Exception as e_trim:
+                        logger.debug(f"[{tag}] WorkingSet trim error: {e_trim}")
+
+                    ws_after, priv_after = get_process_memory_mb()
+                    if ws_after <= 0.0 and trim_res.get("ws_after_mb"):
+                        ws_after = float(trim_res.get("ws_after_mb", 0.0))
+                    if priv_after <= 0.0 and trim_res.get("priv_after_mb"):
+                        priv_after = float(trim_res.get("priv_after_mb", 0.0))
+
+                    elapsed_ms = (_time.perf_counter() - t0) * 1000.0
+                    report = format_memory_cleanup_report(
+                        tag=tag,
+                        ws_before_mb=ws_before,
+                        ws_after_mb=ws_after,
+                        priv_before_mb=priv_before,
+                        priv_after_mb=priv_after,
+                        collected=int(trim_res.get("collected", 0)),
+                        trimmed=bool(trim_res.get("trimmed", False)),
+                        elapsed_ms=elapsed_ms,
+                        mode="全量瘦身" if full_eod else "盘中安全",
+                        details=details,
+                        subprocesses=sub_reports,
+                    )
+                    report["ok"] = True
+                    self._last_memory_cleanup_report = report
+                    logger.warning(report["log_line"])
+                    try:
+                        print(report["log_line"])
+                    except Exception:
+                        pass
+                    if mark_eod_day:
+                        self._eod_memory_trimmed_date = mark_eod_day
+                except Exception as bg_exc:
+                    logger.warning(f"[{tag}] 后台清理异常: {bg_exc}")
+                    report = {
+                        "ok": False,
+                        "reason": "error",
+                        "error": str(bg_exc),
+                        "short_summary": f"❌ 内存清理失败: {bg_exc}",
+                    }
+                finally:
+                    self._eod_trim_in_progress = False
+                if callable(on_done):
+                    try:
+                        on_done(report)
+                    except Exception as cb_err:
+                        logger.debug(f"[{tag}] on_done callback error: {cb_err}")
+                return report
+
+            if async_run:
+                import threading as _threading
+                _threading.Thread(target=_bg_trim, name=f"{tag}_Thread", daemon=True).start()
+                return {"ok": True, "async": True, "short_summary": "🧹 正在后台执行内存清理..."}
+            return _bg_trim()
+        except Exception as exc:
+            self._eod_trim_in_progress = False
+            logger.warning(f"[{tag}] 清理异常: {exc}")
+            res = {"ok": False, "reason": "error", "error": str(exc), "short_summary": f"❌ 内存清理失败: {exc}"}
+            if callable(on_done):
+                on_done(res)
+            return res
+
     def _perform_eod_memory_cleanup(self, today_str: Optional[str] = None, async_run: bool = True) -> bool:
         """
         ATS 盘后自动内存瘦身（幂等，按 _eod_memory_trimmed_date 防重）：
@@ -3726,125 +3994,75 @@ class ATSMainWindow(QMainWindow):
             return False
         if self._is_market_session_active():
             return False
+        res = self._run_memory_cleanup_internal(
+            full_eod=True,
+            tag="ATS-EOD",
+            async_run=async_run,
+            mark_eod_day=target_day,
+        )
+        return bool(res.get("ok", False))
 
-        self._eod_trim_in_progress = True
-        try:
-            # UI 线程轻量引用清理（无磁盘 IO、无大锁阻塞）
-            if hasattr(self, "stock_history_cache") and isinstance(self.stock_history_cache, dict):
-                self.stock_history_cache.clear()
-            if hasattr(self, "_cached_realtime_df"):
-                self._cached_realtime_df = None
-            if hasattr(self, "_pending_ledger_frame"):
-                self._pending_ledger_frame = None
+    def manual_memory_cleanup(self, *, async_run: bool = True, on_done=None) -> dict:
+        """
+        ATS 手动一键清理内存（支持反复触发用于验证与压测，不阻塞 Qt 主线程）：
+        - 非交易时段执行全量瘦身（含 EvaluationStore/TDXGlobalCachePool/Sina/NextDayWatchProcess/MarketTide）；
+        - 交易时段自动降级为盘中安全模式，并输出完整清理前后统计日志。
+        """
+        market_active = bool(self._is_market_session_active())
+        full_eod = not market_active
+        tag = "ATS-Manual-Live" if market_active else "ATS-Manual"
+        return self._run_memory_cleanup_internal(
+            full_eod=full_eod,
+            tag=tag,
+            async_run=async_run,
+            mark_eod_day=None,
+            on_done=on_done,
+        )
 
-            # 潮汐窗口内存瘦身：隐藏/磁吸停靠时全量释放，展开查看时仅裁剪非当前历史日模型
+    def trigger_manual_memory_cleanup(self):
+        """ATS 工具栏按钮入口：非阻塞一键清理内存并通过信号回传状态栏与按钮提示统计。"""
+        btn = getattr(self, "btn_trim_memory", None)
+        if btn is not None:
             try:
-                tide_dlg = getattr(self, "market_tide_dialog", None)
-                if tide_dlg is not None:
-                    try:
-                        from PyQt6 import sip
-                        tide_alive = not sip.isdeleted(tide_dlg)
-                    except Exception:
-                        tide_alive = True
-                    if tide_alive and getattr(tide_dlg, "source", None) is not None:
-                        if getattr(tide_dlg, "_worker", None) is None:
-                            if (not tide_dlg.isVisible()) or bool(getattr(tide_dlg, "is_hidden_state", False)):
-                                tide_dlg.source.release_memory()
-                            elif hasattr(tide_dlg.source, "prune_day_models"):
-                                tide_dlg.source.prune_day_models()
-            except Exception as e_tide:
-                logger.debug(f"[ATS-EOD-Trim] MarketTideDialog trim error: {e_tide}")
+                btn.setEnabled(False)
+                btn.setText("🧹清理中")
+            except Exception:
+                pass
+        if hasattr(self, "statusBar") and self.statusBar():
+            try:
+                self.statusBar().showMessage("🧹 正在后台执行内存清理与工作集归还...", 8000)
+            except Exception:
+                pass
 
-            ndw_proc = getattr(self, "next_day_watch_process", None) or getattr(self, "_next_day_watch_process", None)
-
-            def _bg_eod_trim():
-                try:
-                    # 1. EvaluationStore 驱逐干净条目
-                    try:
-                        from ats.bounded_evaluation_store import evaluation_store
-                        evicted = evaluation_store.trim_clean_cache(force_flush=True)
-                        logger.info(f"[ATS-EOD-Trim] EvaluationStore evicted {evicted} clean entries.")
-                    except Exception as e_eval:
-                        logger.debug(f"[ATS-EOD-Trim] EvaluationStore trim error: {e_eval}")
-
-                    # 2. 线程安全清理 CapitalDragonEngine 报告缓存
-                    try:
-                        from ats.capital_dragon_engine import CapitalDragonEngine
-                        cde = CapitalDragonEngine.get_instance()
-                        if hasattr(cde, "clear_caches"):
-                            cde.clear_caches(include_summary=False)
-                        else:
-                            with getattr(cde, "_cache_lock", threading.RLock()):
-                                if hasattr(cde, "_cached_report") and isinstance(cde._cached_report, dict):
-                                    cde._cached_report.clear()
-                                if hasattr(cde, "_cached_time"):
-                                    cde._cached_time = 0.0
-                    except Exception as e_cde:
-                        logger.debug(f"[ATS-EOD-Trim] CapitalDragonEngine cache clear error: {e_cde}")
-
-                    # 3. 清理 TDXGlobalCachePool 易失性临时缓存（保留静态基线与当日增量供次日滚动）
-                    try:
-                        from ats.tdx_realtime_fetcher import TDXGlobalCachePool
-                        pool = TDXGlobalCachePool._instance
-                        if pool is not None and hasattr(pool, "trim_transient_caches"):
-                            pool.trim_transient_caches()
-                    except Exception as e_tdx_pool:
-                        logger.debug(f"[ATS-EOD-Trim] TDXGlobalCachePool trim error: {e_tdx_pool}")
-
-                    # 4. 清理 Sina 统一内存缓存、TDX 静态日线缓存、HotPool 与 Codec 进程内缓存
-                    try:
-                        from JSONData import sina_data
-                        sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-                    except Exception as e_sina:
-                        logger.debug(f"[ATS-EOD-Trim] Sina cache clear error: {e_sina}")
-                    try:
-                        from JSONData import tdx_data_Day
-                        tdx_data_Day.clear_tdx_static_memory_cache()
-                    except Exception as e_tdd:
-                        logger.debug(f"[ATS-EOD-Trim] tdx_data_Day cache clear error: {e_tdd}")
-                    try:
-                        from ats import snapshot_codec
-                        if hasattr(snapshot_codec, "clear_module_caches"):
-                            snapshot_codec.clear_module_caches()
-                    except Exception as e_codec_c:
-                        logger.debug(f"[ATS-EOD-Trim] snapshot_codec cache clear error: {e_codec_c}")
-                    try:
-                        from ats.fusion import hot_pool
-                        if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
-                            hot_pool.clear_loaded_hot_pool_cache()
-                    except Exception as e_hp:
-                        logger.debug(f"[ATS-EOD-Trim] hot_pool cache clear error: {e_hp}")
-
-                    # 5. 通知已运行的 NextDayWatchProcess 子进程空闲回收
-                    try:
-                        if ndw_proc is not None and hasattr(ndw_proc, "trim_memory"):
-                            ndw_proc.trim_memory()
-                    except Exception as e_ndw:
-                        logger.debug(f"[ATS-EOD-Trim] NextDayWatchProcess trim error: {e_ndw}")
-
-                    # 6. GC + WorkingSet 归还
-                    try:
-                        from sys_utils import trim_process_working_set
-                        trim_process_working_set(collect_gc=True, tag="ATS-EOD")
-                    except Exception as e_trim:
-                        logger.debug(f"[ATS-EOD-Trim] WorkingSet trim error: {e_trim}")
-
-                    self._eod_memory_trimmed_date = target_day
-                except Exception as bg_exc:
-                    logger.warning(f"[ATS-EOD-Trim] 后台盘后清理异常: {bg_exc}")
-                finally:
-                    self._eod_trim_in_progress = False
-
-            if async_run:
-                import threading as _threading
-                _threading.Thread(target=_bg_eod_trim, name="ATS_EOD_MemTrim", daemon=True).start()
+        def _emit_done(report: dict):
+            sig = getattr(self, "_manual_mem_trim_ready", None)
+            if sig is not None and hasattr(sig, "emit"):
+                sig.emit(dict(report or {}))
             else:
-                _bg_eod_trim()
-            return True
-        except Exception as exc:
-            self._eod_trim_in_progress = False
-            logger.warning(f"[ATS-EOD-Trim] 盘后清理异常: {exc}")
-            return False
+                self._on_manual_memory_cleanup_finished(dict(report or {}))
+
+        return self.manual_memory_cleanup(async_run=True, on_done=_emit_done)
+
+    def _on_manual_memory_cleanup_finished(self, report: dict):
+        """Qt 主线程槽函数：恢复按钮并展示清理前后统计摘要与明细。"""
+        btn = getattr(self, "btn_trim_memory", None)
+        summary = (report or {}).get("short_summary") or "🧹 内存清理完成"
+        log_line = (report or {}).get("log_line") or summary
+        if btn is not None:
+            try:
+                btn.setEnabled(True)
+                btn.setText("🧹内存")
+                btn.setToolTip(
+                    "手动一键清理进程内存缓存并归还 Windows 工作集（支持重复点击测试）\n"
+                    f"最近一次结果 ({time.strftime('%H:%M:%S')}):\n{log_line}"
+                )
+            except Exception:
+                pass
+        if hasattr(self, "statusBar") and self.statusBar():
+            try:
+                self.statusBar().showMessage(summary, 15000)
+            except Exception:
+                pass
 
     def _perform_premarket_rollover(self, today_str: str, async_tdx_reset: bool = True) -> bool:
         """

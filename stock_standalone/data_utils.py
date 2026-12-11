@@ -3418,8 +3418,89 @@ def fetch_and_process(
     last_rank_diagnostic = float('-inf')
     idle_mem_trimmed_date = None
     was_in_work_session = False
+    last_mem_trim_req_id = g_values.getkey("mem_trim.req_id")
     parent_pid = os.getppid()
     from sys_utils import is_process_alive
+
+    def _run_fetch_mem_trim(full_eod: bool, tag: str) -> dict:
+        nonlocal lastpTDX_DF, top_all, df_all, linkage_quote_cache
+        from sys_utils import (
+            format_memory_cleanup_report,
+            get_process_memory_mb,
+            trim_process_working_set,
+        )
+        t_trim0 = time.perf_counter()
+        ws_b, priv_b = get_process_memory_mb()
+        trim_details = {}
+        if full_eod:
+            trim_details["df_allDF"] = len(df_allDF)
+            trim_details["lastpTDX"] = len(lastpTDX_DF_Dict)
+            df_allDF.clear()
+            lastpTDX_DF_Dict.clear()
+            lastpTDX_DF = pd.DataFrame()
+            top_all = pd.DataFrame()
+            df_all = None
+            linkage_quote_cache = pd.DataFrame()
+            linkage_quote_cache_at.clear()
+            Sina(readonly=True).clear_unified_cache(force_gc=True)
+            trim_details["sina_cache"] = "cleared"
+        tdd.clear_tdx_static_memory_cache()
+        trim_details["tdx_static"] = "cleared"
+        trim_res = trim_process_working_set(collect_gc=True, tag=tag) or {}
+        ws_a, priv_a = get_process_memory_mb()
+        if ws_a <= 0.0 and trim_res.get("ws_after_mb"):
+            ws_a = float(trim_res.get("ws_after_mb", 0.0))
+        if priv_a <= 0.0 and trim_res.get("priv_after_mb"):
+            priv_a = float(trim_res.get("priv_after_mb", 0.0))
+        rep = format_memory_cleanup_report(
+            tag=tag,
+            ws_before_mb=ws_b,
+            ws_after_mb=ws_a,
+            priv_before_mb=priv_b,
+            priv_after_mb=priv_a,
+            collected=int(trim_res.get("collected", 0)),
+            trimmed=bool(trim_res.get("trimmed", False)),
+            elapsed_ms=(time.perf_counter() - t_trim0) * 1000.0,
+            mode="全量瘦身" if full_eod else "盘中安全",
+            details=trim_details,
+        )
+        rep["ok"] = True
+        rep["name"] = "DataFetchProcess"
+        rep["pid"] = os.getpid()
+        logger.warning(rep["log_line"])
+        return rep
+
+    def _maybe_handle_mem_trim_req() -> bool:
+        nonlocal last_mem_trim_req_id
+        try:
+            req_id = g_values.getkey("mem_trim.req_id")
+            if not req_id or req_id == last_mem_trim_req_id:
+                return False
+            last_mem_trim_req_id = req_id
+            req_full = bool(g_values.getkey("mem_trim.full_eod"))
+            effective_full = req_full and (not cct.get_work_time())
+            tag = "DataFetchProcess-IPC" if effective_full else "DataFetchProcess-IPC-Live"
+            rep = _run_fetch_mem_trim(full_eod=effective_full, tag=tag)
+            g_values.setkey("mem_trim.result", {
+                "req_id": req_id,
+                "ok": True,
+                "name": "DataFetchProcess",
+                "pid": os.getpid(),
+                "mode": rep.get("mode", ""),
+                "ws_before_mb": rep.get("ws_before_mb", 0.0),
+                "ws_after_mb": rep.get("ws_after_mb", 0.0),
+                "freed_ws_mb": rep.get("freed_ws_mb", 0.0),
+                "priv_before_mb": rep.get("priv_before_mb", 0.0),
+                "priv_after_mb": rep.get("priv_after_mb", 0.0),
+                "freed_priv_mb": rep.get("freed_priv_mb", 0.0),
+                "collected": rep.get("collected", 0),
+                "trimmed": rep.get("trimmed", False),
+            })
+            g_values.setkey("mem_trim.ack_id", req_id)
+            return True
+        except Exception as e_ipc_trim:
+            logger.debug(f"[DataFetchProcess] IPC memory trim error: {e_ipc_trim}")
+            return False
 
     while True:
         loop_counter += 1
@@ -3427,6 +3508,7 @@ def fetch_and_process(
             logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={parent_pid}) 已退出，子进程 fetch_and_process 优雅终止。")
             break
         try:
+            _maybe_handle_mem_trim_req()
             time_s = time.time()
             now_int = cct.get_now_time_int()
             today = cct.get_today()
@@ -3473,6 +3555,7 @@ def fetch_and_process(
                     logger.info("Background Process: EXIT state detected, breaking loop.")
                     break
                 for _ in range(5):
+                    _maybe_handle_mem_trim_req()
                     if flag.value: break
                     time.sleep(1)
                 continue
@@ -3646,22 +3729,13 @@ def fetch_and_process(
                 is_lunch_break = cct.get_trade_date_status() and (1130 <= now_int < 1300)
                 if not is_lunch_break and (was_in_work_session or (now_int >= 1505 and idle_mem_trimmed_date != today)):
                     try:
-                        df_allDF.clear()
-                        lastpTDX_DF_Dict.clear()
-                        lastpTDX_DF = pd.DataFrame()
-                        top_all = pd.DataFrame()
-                        df_all = None
-                        linkage_quote_cache = pd.DataFrame()
-                        linkage_quote_cache_at.clear()
-                        Sina(readonly=True).clear_unified_cache(force_gc=True)
-                        tdd.clear_tdx_static_memory_cache()
-                        from sys_utils import trim_process_working_set
-                        trim_process_working_set(collect_gc=True, tag="DataFetchProcess-Idle")
+                        _run_fetch_mem_trim(full_eod=True, tag="DataFetchProcess-Idle")
                     except Exception as e_trim:
                         logger.debug(f"[DataFetchProcess] Idle memory trim error: {e_trim}")
                     was_in_work_session = False
                     idle_mem_trimmed_date = today
                 for _ in range(5):
+                    _maybe_handle_mem_trim_req()
                     if not flag.value or get_status(status_callback) != last_status:
                         break
                     time.sleep(1)
@@ -4141,6 +4215,7 @@ def fetch_and_process(
 
                 if any(cond() for cond in stop_conditions):
                     break
+                _maybe_handle_mem_trim_req()
                 if parent_pid and parent_pid > 1 and not is_process_alive(parent_pid):
                     logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={parent_pid}) 已在休眠期间退出，子进程立即终止。")
                     return df_all

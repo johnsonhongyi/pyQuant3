@@ -4671,14 +4671,205 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 detectors.append(cand)
         return detectors
 
+    def _run_memory_cleanup_core(self, *, full_eod: bool, tag: str) -> dict:
+        """
+        核心内存清理逻辑（需在持有 _eod_trim_lock 下调用）：
+        在清理前后采集完整端到端 WorkingSet / Private Bytes 统计并输出日志。
+        - full_eod=True ：盘后/非交易时段全量瘦身（含 trading_kernel / Sina / --snapshot-worker / selector）。
+        - full_eod=False：盘中安全模式（仅清理易失临时缓存并执行 GC + WorkingSet 归还，不影响实时盘中主缓存）。
+        """
+        from sys_utils import (
+            format_memory_cleanup_report,
+            get_process_memory_mb,
+            trim_process_working_set,
+        )
+
+        t0 = time.perf_counter()
+        ws_before, priv_before = get_process_memory_mb()
+        details = {}
+        sub_reports = []
+
+        # 1. 全量瘦身项（仅非交易时段执行，避免盘中触发 HDF5 重读或文件锁竞争）
+        if full_eod:
+            try:
+                from trading_kernel.kernel_service import get_kernel_service
+                ks = get_kernel_service()
+                k_cnt = 0
+                if hasattr(ks, "_indicator_cache") and isinstance(ks._indicator_cache, dict):
+                    k_cnt = len(ks._indicator_cache)
+                    ks._indicator_cache.clear()
+                if hasattr(ks, "_df_all"):
+                    ks._df_all = None
+                self._kernel_warmup_complete = False
+                details["kernel_cache"] = k_cnt
+            except Exception as e_ks:
+                logger.warning(f"[{tag}] Kernel cache cleanup error: {e_ks}")
+
+            try:
+                sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+                details["sina_cache"] = "cleared"
+            except Exception as e_sina:
+                logger.warning(f"[{tag}] Sina cache cleanup error: {e_sina}")
+
+            try:
+                from ats.snapshot_codec import client as snapshot_codec_client
+                snap_proc = getattr(snapshot_codec_client, "process", None)
+                snap_pid = None
+                snap_ws_b = 0.0
+                snap_priv_b = 0.0
+                if snap_proc is not None and hasattr(snap_proc, "poll") and snap_proc.poll() is None:
+                    snap_pid = getattr(snap_proc, "pid", None)
+                    if snap_pid:
+                        try:
+                            import psutil
+                            pm = psutil.Process(snap_pid).memory_info()
+                            snap_ws_b = round(float(getattr(pm, "rss", 0) or 0) / (1024.0 * 1024.0), 2)
+                            snap_priv_raw = getattr(pm, "private", None)
+                            if snap_priv_raw is None:
+                                snap_priv_raw = getattr(pm, "vms", 0)
+                            snap_priv_b = round(float(snap_priv_raw or 0) / (1024.0 * 1024.0), 2)
+                        except Exception:
+                            pass
+                try:
+                    closed = snapshot_codec_client.close(timeout=5.0, force=False)
+                except TypeError:
+                    snapshot_codec_client.close()
+                    closed = True
+                details["snapshot_worker"] = "closed" if closed else "busy_skipped"
+                if closed and snap_pid and snap_ws_b > 0.0:
+                    sub_reports.append({
+                        "name": "SnapshotWorker",
+                        "pid": snap_pid,
+                        "ok": True,
+                        "ws_before_mb": snap_ws_b,
+                        "ws_after_mb": 0.0,
+                        "priv_before_mb": snap_priv_b,
+                        "priv_after_mb": 0.0,
+                    })
+            except Exception as e_codec:
+                logger.warning(f"[{tag}] Snapshot codec worker close error: {e_codec}")
+
+        # 2. 通用易失缓存清理（盘中/盘后均安全）
+        try:
+            tdd.clear_tdx_static_memory_cache()
+            details["tdx_static"] = "cleared"
+        except Exception as e_tdd:
+            logger.debug(f"[{tag}] tdx_data_Day cache cleanup error: {e_tdd}")
+        try:
+            from ats import snapshot_codec
+            if hasattr(snapshot_codec, "clear_module_caches"):
+                details["codec_caches"] = int(snapshot_codec.clear_module_caches() or 0)
+        except Exception as e_sc:
+            logger.debug(f"[{tag}] snapshot_codec module cache cleanup error: {e_sc}")
+        try:
+            from ats.fusion import hot_pool
+            if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
+                details["hot_pool"] = int(hot_pool.clear_loaded_hot_pool_cache() or 0)
+        except Exception as e_hp:
+            logger.debug(f"[{tag}] hot_pool cache cleanup error: {e_hp}")
+
+        det_cleared = 0
+        try:
+            for detector in self._collect_bidding_detectors():
+                d_lock = getattr(detector, "_lock", None)
+                if d_lock is not None:
+                    with d_lock:
+                        if hasattr(detector, "_global_snap_cache"):
+                            det_cleared += len(detector._global_snap_cache)
+                            detector._global_snap_cache.clear()
+                        if hasattr(detector, "_meta_fingerprints"):
+                            det_cleared += len(detector._meta_fingerprints)
+                            detector._meta_fingerprints.clear()
+                        if hasattr(detector, "_live_stash") and isinstance(detector._live_stash, dict):
+                            det_cleared += len(detector._live_stash)
+                            detector._live_stash.clear()
+            details["detector_tmp"] = det_cleared
+        except Exception as e_det:
+            logger.warning(f"[{tag}] Detector temp cache cleanup error: {e_det}")
+
+        try:
+            if hasattr(self, "df_ui_prev"):
+                self.df_ui_prev = None
+            if hasattr(self, "df_daily_prev"):
+                self.df_daily_prev = None
+            if full_eod:
+                sel = getattr(self, "selector", None)
+                if sel is not None and hasattr(sel, "df_all_realtime"):
+                    sel.df_all_realtime = None
+        except Exception as e_df:
+            logger.debug(f"[{tag}] Auxiliary df cleanup error: {e_df}")
+
+        # 2.5 自适应联动已存活的 DataFetchProcess 子进程（未运行或 init_tdx 写盘期间跳过）
+        try:
+            fetch_proc = getattr(self, "proc", None)
+            gv = getattr(self, "global_values", None)
+            if (
+                fetch_proc is not None
+                and hasattr(fetch_proc, "is_alive")
+                and fetch_proc.is_alive()
+                and gv is not None
+                and hasattr(gv, "getkey")
+                and hasattr(gv, "setkey")
+            ):
+                if gv.getkey("tdx.init.status") == "running":
+                    details["fetch_proc"] = "init_tdx_busy"
+                else:
+                    import uuid as _uuid
+                    req_id = _uuid.uuid4().hex
+                    gv.setkey("mem_trim.full_eod", bool(full_eod))
+                    gv.setkey("mem_trim.req_id", req_id)
+                    deadline = time.monotonic() + 3.0
+                    ack_res = None
+                    while time.monotonic() < deadline:
+                        if gv.getkey("mem_trim.ack_id") == req_id:
+                            ack_res = gv.getkey("mem_trim.result")
+                            break
+                        if not fetch_proc.is_alive():
+                            break
+                        time.sleep(0.05)
+                    if isinstance(ack_res, dict) and ack_res.get("req_id") == req_id:
+                        sub_reports.append(ack_res)
+                        details["fetch_proc"] = "trimmed"
+                    else:
+                        details["fetch_proc"] = "timeout"
+        except Exception as e_fetch_trim:
+            logger.debug(f"[{tag}] DataFetchProcess IPC trim error: {e_fetch_trim}")
+
+        # 3. GC + Windows WorkingSet 归还
+        trim_res = {}
+        try:
+            trim_res = trim_process_working_set(collect_gc=True, tag=tag) or {}
+        except Exception as e_trim:
+            logger.warning(f"[{tag}] WorkingSet trim error: {e_trim}")
+
+        ws_after, priv_after = get_process_memory_mb()
+        if ws_after <= 0.0 and trim_res.get("ws_after_mb"):
+            ws_after = float(trim_res.get("ws_after_mb", 0.0))
+        if priv_after <= 0.0 and trim_res.get("priv_after_mb"):
+            priv_after = float(trim_res.get("priv_after_mb", 0.0))
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        report = format_memory_cleanup_report(
+            tag=tag,
+            ws_before_mb=ws_before,
+            ws_after_mb=ws_after,
+            priv_before_mb=priv_before,
+            priv_after_mb=priv_after,
+            collected=int(trim_res.get("collected", 0)),
+            trimmed=bool(trim_res.get("trimmed", False)),
+            elapsed_ms=elapsed_ms,
+            mode="全量瘦身" if full_eod else "盘中安全",
+            details=details,
+            subprocesses=sub_reports,
+        )
+        report["ok"] = True
+        self._last_memory_cleanup_report = report
+        logger.warning(report["log_line"])
+        return report
+
     def _perform_eod_memory_cleanup(self, today_str: Optional[str] = None) -> bool:
         """
-        盘后自动内存瘦身（幂等，按 _eod_memory_trimmed_date 防重）：
-        1. 清空 trading_kernel._indicator_cache (~1GB) 并重置 _kernel_warmup_complete；
-        2. 清空 Sina._MEM_CACHE、TDX 静态日线缓存、HotPool 与 Codec 进程内缓存；
-        3. 优雅关闭 --snapshot-worker 并清空 CodecClient._known_history (~591MB)；
-        4. 清理全局 racing_detector / sector_bidding_panel.detector 临时缓存与差分宽表副本；
-        5. 执行 gc.collect() + trim_process_working_set() 归还物理页。
+        盘后自动内存瘦身（幂等，按 _eod_memory_trimmed_date 防重）。
         """
         target_day = str(today_str or cct.get_today())[:10]
         if getattr(self, "_eod_memory_trimmed_date", None) == target_day:
@@ -4694,88 +4885,137 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         try:
             if getattr(self, "_eod_memory_trimmed_date", None) == target_day:
                 return False
-
-            # 1. 清空 trading_kernel 指标缓存 (~1 GB)
-            try:
-                from trading_kernel.kernel_service import get_kernel_service
-                ks = get_kernel_service()
-                if hasattr(ks, "_indicator_cache") and isinstance(ks._indicator_cache, dict):
-                    ks._indicator_cache.clear()
-                if hasattr(ks, "_df_all"):
-                    ks._df_all = None
-                self._kernel_warmup_complete = False
-            except Exception as e_ks:
-                logger.warning(f"[TK-EOD-Trim] Kernel cache cleanup error: {e_ks}")
-
-            # 2. 清空 Sina 统一内存缓存、TDX 静态日线缓存、HotPool 与 Codec 进程内缓存
-            try:
-                sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-            except Exception as e_sina:
-                logger.warning(f"[TK-EOD-Trim] Sina cache cleanup error: {e_sina}")
-            try:
-                tdd.clear_tdx_static_memory_cache()
-            except Exception as e_tdd:
-                logger.debug(f"[TK-EOD-Trim] tdx_data_Day cache cleanup error: {e_tdd}")
-            try:
-                from ats import snapshot_codec
-                if hasattr(snapshot_codec, "clear_module_caches"):
-                    snapshot_codec.clear_module_caches()
-            except Exception as e_sc:
-                logger.debug(f"[TK-EOD-Trim] snapshot_codec module cache cleanup error: {e_sc}")
-            try:
-                from ats.fusion import hot_pool
-                if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
-                    hot_pool.clear_loaded_hot_pool_cache()
-            except Exception as e_hp:
-                logger.debug(f"[TK-EOD-Trim] hot_pool cache cleanup error: {e_hp}")
-
-            # 3. 优雅关闭 --snapshot-worker 并清空 CodecClient._known_history（不强杀在途落盘）
-            try:
-                from ats.snapshot_codec import client as snapshot_codec_client
-                try:
-                    snapshot_codec_client.close(timeout=5.0, force=False)
-                except TypeError:
-                    snapshot_codec_client.close()
-            except Exception as e_codec:
-                logger.warning(f"[TK-EOD-Trim] Snapshot codec worker close error: {e_codec}")
-
-            # 4. 清理全局 racing_detector 与面板 detector 临时缓存及差分大表副本
-            try:
-                for detector in self._collect_bidding_detectors():
-                    d_lock = getattr(detector, "_lock", None)
-                    if d_lock is not None:
-                        with d_lock:
-                            if hasattr(detector, "_global_snap_cache"):
-                                detector._global_snap_cache.clear()
-                            if hasattr(detector, "_meta_fingerprints"):
-                                detector._meta_fingerprints.clear()
-                            if hasattr(detector, "_live_stash") and isinstance(detector._live_stash, dict):
-                                detector._live_stash.clear()
-            except Exception as e_det:
-                logger.warning(f"[TK-EOD-Trim] Detector temp cache cleanup error: {e_det}")
-
-            try:
-                if hasattr(self, "df_ui_prev"):
-                    self.df_ui_prev = None
-                if hasattr(self, "df_daily_prev"):
-                    self.df_daily_prev = None
-                sel = getattr(self, "selector", None)
-                if sel is not None and hasattr(sel, "df_all_realtime"):
-                    sel.df_all_realtime = None
-            except Exception as e_df:
-                logger.debug(f"[TK-EOD-Trim] Auxiliary df cleanup error: {e_df}")
-
-            # 5. GC + Windows WorkingSet 归还
-            try:
-                from sys_utils import trim_process_working_set
-                trim_process_working_set(collect_gc=True, tag="TK-EOD")
-            except Exception as e_trim:
-                logger.warning(f"[TK-EOD-Trim] WorkingSet trim error: {e_trim}")
-
+            self._run_memory_cleanup_core(full_eod=True, tag="TK-EOD")
             self._eod_memory_trimmed_date = target_day
             return True
         finally:
             lock.release()
+
+    def manual_memory_cleanup(self, *, async_run: bool = True, on_done=None) -> dict:
+        """
+        手动一键清理内存（支持反复触发用于验证与压测，不阻塞 Tk 主线程）：
+        - 非交易时段执行全量盘后瘦身（等同 _perform_eod_memory_cleanup）；
+        - 交易时段自动降级为盘中安全模式（保护 Sina/Kernel 实时主缓存）；
+        - 输出清理前后 WS/Private/GC/耗时/明细统计日志。
+        """
+        step3_ev = getattr(self, "_eod_step3_done_event", None)
+        if getattr(self, "_task_running", False) or (step3_ev is not None and not step3_ev.is_set()):
+            res = {
+                "ok": False,
+                "reason": "eod_task_running",
+                "short_summary": "⏳ 收盘任务运行中，请待完成后再手动清理内存",
+            }
+            logger.warning(f"[TK-Manual-MemTrim] {res['short_summary']}")
+            if callable(on_done):
+                on_done(res)
+            return res
+
+        lock = self.__dict__.setdefault("_eod_trim_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            res = {
+                "ok": False,
+                "reason": "busy",
+                "short_summary": "⏳ 内存清理正在执行中，请稍候...",
+            }
+            if callable(on_done):
+                on_done(res)
+            return res
+
+        in_work = bool(cct.get_work_time())
+        full_eod = not in_work
+        tag = "TK-Manual-Live" if in_work else "TK-Manual"
+
+        def _worker():
+            try:
+                report = self._run_memory_cleanup_core(full_eod=full_eod, tag=tag)
+            except Exception as exc:
+                logger.error(f"[{tag}] 手动内存清理异常: {exc}", exc_info=True)
+                report = {
+                    "ok": False,
+                    "reason": "error",
+                    "error": str(exc),
+                    "short_summary": f"❌ 手动内存清理失败: {exc}",
+                }
+            finally:
+                lock.release()
+            if callable(on_done):
+                try:
+                    on_done(report)
+                except Exception as cb_err:
+                    logger.debug(f"[{tag}] on_done callback error: {cb_err}")
+            return report
+
+        if async_run:
+            try:
+                bg_exec = getattr(self, "background_executor", None)
+                if bg_exec is not None:
+                    bg_exec.submit(_worker)
+                else:
+                    threading.Thread(target=_worker, name="TK_Manual_MemTrim", daemon=True).start()
+                return {"ok": True, "async": True, "short_summary": "🧹 正在后台执行内存清理..."}
+            except Exception as exc_submit:
+                lock.release()
+                err_res = {
+                    "ok": False,
+                    "reason": "submit_error",
+                    "error": str(exc_submit),
+                    "short_summary": f"❌ 无法启动内存清理线程: {exc_submit}",
+                }
+                if callable(on_done):
+                    try:
+                        on_done(err_res)
+                    except Exception:
+                        pass
+                return err_res
+        return _worker()
+
+    def trigger_manual_memory_cleanup(self):
+        """TK 工具栏 / 右键菜单入口：非阻塞一键清理内存并在状态栏展示前后对比统计。"""
+        if getattr(self, "_is_closing", False):
+            return None
+        btn = getattr(self, "top_mem_trim_btn", None)
+        try:
+            if btn is not None:
+                btn.config(state="disabled", text="🧹清理中")
+        except Exception:
+            pass
+        for var_name in ("status_var", "status_var2"):
+            sv = getattr(self, var_name, None)
+            if sv is not None and hasattr(sv, "set"):
+                try:
+                    sv.set("🧹 正在后台执行内存清理与工作集归还...")
+                except Exception:
+                    pass
+                break
+
+        def _finish_ui(report: dict):
+            def _apply():
+                if getattr(self, "_is_closing", False):
+                    return
+                try:
+                    if btn is not None:
+                        btn.config(state="normal", text="🧹内存")
+                except Exception:
+                    pass
+                summary = report.get("short_summary") or "🧹 内存清理完成"
+                for var_name in ("status_var", "status_var2"):
+                    sv = getattr(self, var_name, None)
+                    if sv is not None and hasattr(sv, "set"):
+                        try:
+                            sv.set(summary)
+                        except Exception:
+                            pass
+                        break
+            sched = getattr(self, "_schedule_after", None)
+            if callable(sched):
+                sched(0, _apply)
+            elif hasattr(self, "after"):
+                try:
+                    self.after(0, _apply)
+                except Exception:
+                    pass
+
+        return self.manual_memory_cleanup(async_run=True, on_done=_finish_ui)
 
     def _perform_premarket_rollover(self, today_str: str, now_hm: Optional[int] = None) -> bool:
         """
@@ -6656,6 +6896,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self.top_multi_period_btn.pack(side="left", padx=2)
         self.top_sector_miner_btn = tk.Button(ctrl_frame, text="轮动🔄", command=lambda: self.open_sector_rotation_miner(), font=self.default_font_bold, fg="#0066cc", pady=2)
         self.top_sector_miner_btn.pack(side="left", padx=2)
+        self.top_mem_trim_btn = tk.Button(ctrl_frame, text="🧹内存", command=self.trigger_manual_memory_cleanup, font=self.default_font_bold, fg="#007755", pady=2)
+        self.top_mem_trim_btn.pack(side="left", padx=2)
 
         # 绑定操作说明快捷键 Alt+t (原 Alt-T 选股已禁用，原 Alt-G 操作说明替换为 Alt-T)
         self.bind_all("<Alt-t>", lambda e: self.open_guidance_window())
@@ -13324,6 +13566,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         )
 
         menu.add_cascade(label="🧹 信号清理", menu=cleanup_menu)
+        menu.add_command(
+            label="🧹 一键清理内存 (GC+工作集)",
+            command=self.trigger_manual_memory_cleanup
+        )
 
         menu.add_command(
             label="🔄 刷新",

@@ -19,7 +19,7 @@ import tempfile
 import uuid
 import threading
 import time
-from typing import Optional, Dict, List
+from typing import Any, Optional, Dict, List
 
 from sys_utils import get_app_root, is_packaged_env
 from logger_utils import LoggerFactory
@@ -324,6 +324,7 @@ class SBCProcessManager:
             env["ATS_SBC_CLOSED_PATH"] = closed_path
             env["ATS_SBC_SHUTDOWN_PATH"] = closed_path + '.request'
             env["ATS_SBC_SAVED_PATH"] = closed_path + '.saved'
+            env["ATS_SBC_TRIM_PATH"] = closed_path + '.trim.request'
             snapshot_path = None
             if snapshot_data is not None:
                 snapshot_path = closed_path + ".snapshot.json"
@@ -371,6 +372,8 @@ class SBCProcessManager:
                 proc._sbc_closed_path = closed_path
                 proc._sbc_shutdown_path = env["ATS_SBC_SHUTDOWN_PATH"]
                 proc._sbc_saved_path = env["ATS_SBC_SAVED_PATH"]
+                proc._sbc_trim_path = env["ATS_SBC_TRIM_PATH"]
+                proc._sbc_trim_result_path = env["ATS_SBC_TRIM_PATH"] + ".result.json"
                 proc._sbc_snapshot_path = snapshot_path
                 logger.info(f"[SBCLauncher] ✅ 成功调起持仓盯盘独立进程 (PID={proc.pid})，日志: {sbc_log_path}")
                 return proc
@@ -734,6 +737,8 @@ class SBCProcessManager:
             env.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
             env["ATS_SBC_SUBPROCESS"] = "1"
             env["ATS_MAIN_PID"] = str(os.getpid())
+            trim_path = os.path.join(tempfile.gettempdir(), f"ats_sbc_trim_{c_clean}_{uuid.uuid4().hex}.request")
+            env["ATS_SBC_TRIM_PATH"] = trim_path
 
             # ⭐ [FIX] 同上：切断控制台句柄继承，防止 SBC bootloader 清理时与 ATS 争控制台锁
             sbc_log_path = _get_sbc_log_path(f"sbc_{c_clean}")
@@ -756,6 +761,8 @@ class SBCProcessManager:
                     try: sbc_log_fh.close()
                     except Exception: pass
                 self._procs[c_clean] = proc
+                proc._sbc_trim_path = trim_path
+                proc._sbc_trim_result_path = trim_path + ".result.json"
                 logger.info(f"[SBCLauncher] ✅ 标的 {c_clean} SBC 独立子进程启动成功 (PID={proc.pid})，日志: {sbc_log_path}")
                 return proc
             except Exception as e:
@@ -910,7 +917,7 @@ class SBCProcessManager:
                 pass
         remaining = self._wait_for_processes(remaining, 1.0)
 
-        # 4. 彻底关闭所有子进程的操作系统管道文件描述符，断开 DLL 文件锁
+        # 4. 彻底关闭所有子进程的操作系统管道文件描述符，断开 DLL 文件锁，并清理清理信令临时文件
         for code, proc in procs_to_wait:
             try:
                 for pipe in (proc.stdout, proc.stderr, proc.stdin):
@@ -918,6 +925,13 @@ class SBCProcessManager:
                         pipe.close()
             except Exception:
                 pass
+            for attr in ("_sbc_trim_path", "_sbc_trim_result_path"):
+                tpath = getattr(proc, attr, None)
+                if tpath and os.path.isfile(tpath):
+                    try:
+                        os.remove(tpath)
+                    except OSError:
+                        pass
 
         if remaining:
             logger.error("[SBCLauncher] SBC 退出未完成 PIDs=%s", [p.pid for _, p in remaining])
@@ -934,6 +948,77 @@ class SBCProcessManager:
         self.cleanup_dead_processes()
         return [str(k) for k in self._procs.keys() if len(str(k)) == 6 and str(k).isdigit()]
 
+    def trim_all_processes(self, full_eod: bool = True, timeout: float = 4.0) -> List[Dict[str, Any]]:
+        """
+        自适应通知全部当前存活的 SBC 独立子进程（--sbc-hold 与单股 --sbc）执行内存瘦身与工作集归还；
+        若无存活 SBC 子进程则直接返回空列表，绝不拉起新进程。
+        """
+        self.cleanup_dead_processes()
+        targets = []
+        seen_pids = set()
+        for key, proc in list(self._procs.items()):
+            if proc is None or proc.poll() is not None:
+                continue
+            pid = getattr(proc, "pid", None)
+            if pid in seen_pids:
+                continue
+            req_path = getattr(proc, "_sbc_trim_path", None)
+            res_path = getattr(proc, "_sbc_trim_result_path", None)
+            if not req_path or not res_path:
+                continue
+            seen_pids.add(pid)
+            label = "SBC-Hold" if str(key).startswith("__") else f"SBC-{key}"
+            targets.append((label, proc, req_path, res_path))
+
+        if not targets:
+            return []
+
+        req_id = uuid.uuid4().hex
+        payload = json.dumps(
+            {"req_id": req_id, "full_eod": bool(full_eod), "ts": time.time()},
+            ensure_ascii=False,
+        )
+        pending = []
+        for label, proc, req_path, res_path in targets:
+            try:
+                tmp_path = req_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp_path, req_path)
+                pending.append((label, proc, req_path, res_path))
+            except OSError as exc:
+                logger.debug("[SBCLauncher] 写入 SBC 清理请求失败 (%s): %s", label, exc)
+
+        results: List[Dict[str, Any]] = []
+        done_pids = set()
+        deadline = time.monotonic() + max(0.2, float(timeout))
+        while pending and time.monotonic() < deadline and len(done_pids) < len(pending):
+            for label, proc, _req_path, res_path in pending:
+                pid = proc.pid
+                if pid in done_pids:
+                    continue
+                if proc.poll() is not None:
+                    done_pids.add(pid)
+                    continue
+                if os.path.isfile(res_path):
+                    try:
+                        with open(res_path, "r", encoding="utf-8") as fh:
+                            data = json.load(fh)
+                        if isinstance(data, dict) and data.get("req_id") == req_id:
+                            data.setdefault("name", label)
+                            data.setdefault("pid", pid)
+                            results.append(data)
+                            done_pids.add(pid)
+                    except (OSError, ValueError):
+                        pass
+            if len(done_pids) < len(pending):
+                time.sleep(0.05)
+
+        for label, proc, _req_path, _res_path in pending:
+            if proc.pid not in done_pids and proc.poll() is None:
+                results.append({"name": label, "pid": proc.pid, "ok": False, "reason": "timeout"})
+        return results
+
 
 # 暴露全局便捷调用接口
 def launch_sbc_process(code: str, period_mode: Optional[str] = "10d") -> Optional[subprocess.Popen]:
@@ -944,3 +1029,11 @@ def launch_sbc_process(code: str, period_mode: Optional[str] = "10d") -> Optiona
 def close_all_sbc_processes():
     """统一关闭所有 SBC 独立子进程"""
     SBCProcessManager.get_instance().close_all()
+
+
+def trim_all_sbc_processes(full_eod: bool = True, timeout: float = 4.0) -> List[Dict[str, Any]]:
+    """自适应清理所有已打开的 SBC 独立子进程并返回各子进程前后统计列表（无存活进程不启动）"""
+    mgr = SBCProcessManager._instance
+    if mgr is None:
+        return []
+    return mgr.trim_all_processes(full_eod=full_eod, timeout=timeout)

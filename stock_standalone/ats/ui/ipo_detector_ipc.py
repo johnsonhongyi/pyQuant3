@@ -362,6 +362,85 @@ def update_detector_heartbeat(pid: int):
     _write_ipc_data(data)
 
 
+def _get_ipo_trim_paths() -> tuple:
+    base_dir = os.path.dirname(get_ipo_detector_ipc_file())
+    os.makedirs(base_dir, exist_ok=True)
+    return (
+        os.path.join(base_dir, "ipo_detector_trim.request.json"),
+        os.path.join(base_dir, "ipo_detector_trim.result.json"),
+    )
+
+
+def request_ipo_detector_memory_trim(full_eod: bool = True, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
+    """
+    自适应请求已存活的 IPO 超短检测子进程执行内存瘦身并等待其回传统计；
+    使用独立请求/结果文件避免与心跳 IPC 文件读写冲突；若检测工具未启动则立即返回 None。
+    """
+    if not is_ipo_detector_alive():
+        return None
+    import uuid
+    req_id = uuid.uuid4().hex
+    req_path, res_path = _get_ipo_trim_paths()
+    try:
+        tmp_path = f"{req_path}.{os.getpid()}.{req_id[:6]}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump({"req_id": req_id, "full_eod": bool(full_eod), "ts": time.time()}, fh, ensure_ascii=False)
+        os.replace(tmp_path, req_path)
+    except OSError:
+        return None
+
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    while time.monotonic() < deadline:
+        if os.path.isfile(res_path):
+            try:
+                with open(res_path, "r", encoding="utf-8") as fh:
+                    res = json.load(fh)
+                if isinstance(res, dict) and res.get("req_id") == req_id:
+                    res.setdefault("name", "IPO-Detector")
+                    return res
+            except (OSError, ValueError):
+                pass
+        time.sleep(0.05)
+    data = _read_ipc_data()
+    return {"name": "IPO-Detector", "pid": int(data.get("detector_pid") or 0), "ok": False, "reason": "timeout"}
+
+
+def pop_trim_memory_request() -> Optional[Dict[str, Any]]:
+    """IPO 检测工具子进程端拉取并消费待执行的内存清理指令。"""
+    req_path, _ = _get_ipo_trim_paths()
+    if not os.path.isfile(req_path):
+        return None
+    try:
+        with open(req_path, "r", encoding="utf-8") as fh:
+            req = json.load(fh)
+    except (OSError, ValueError):
+        req = None
+    try:
+        os.remove(req_path)
+    except OSError:
+        pass
+    if isinstance(req, dict) and req.get("req_id"):
+        return req
+    return None
+
+
+def report_ipo_detector_trim_result(req_id: str, report: Dict[str, Any]) -> bool:
+    """IPO 检测工具子进程端原子回写清理前后统计结果。"""
+    _, res_path = _get_ipo_trim_paths()
+    payload = dict(report or {})
+    payload["req_id"] = str(req_id)
+    payload.setdefault("name", "IPO-Detector")
+    payload.setdefault("pid", os.getpid())
+    tmp_path = f"{res_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp_path, res_path)
+        return True
+    except OSError:
+        return False
+
+
 def close_ipo_detector_process(timeout: float = 3.0) -> bool:
     """
     【🛑 统一优雅关闭超短检测工具子进程 (对齐 close_launcher_process)】

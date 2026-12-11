@@ -565,6 +565,152 @@ _sbc_maint_state = {
 }
 
 
+def run_sbc_memory_cleanup(full_eod: bool = True, tag: str = "SBC-Hold-EOD") -> dict:
+    """
+    执行 SBC 独立子进程内存瘦身与工作集归还，并返回端到端清理前后统计报告。
+    - full_eod=True ：落盘运行缓存 + 清理 TDXGlobalCachePool 易失缓存 / Sina / tdx_data_Day / Codec / HotPool + WorkingSet 归还。
+    - full_eod=False：盘中安全模式，仅清理易失模块缓存并执行 GC + WorkingSet 归还。
+    """
+    from sys_utils import (
+        format_memory_cleanup_report,
+        get_process_memory_mb,
+        trim_process_working_set,
+    )
+
+    t0 = time.perf_counter()
+    ws_before, priv_before = get_process_memory_mb()
+    details = {}
+
+    if full_eod:
+        try:
+            persisted = persist_sbc_runtime_caches()
+            details["persisted"] = bool(persisted)
+        except Exception:
+            pass
+        try:
+            from ats.tdx_realtime_fetcher import TDXGlobalCachePool
+            pool = TDXGlobalCachePool._instance
+            if pool is not None:
+                if hasattr(pool, "trim_transient_caches"):
+                    details["tdx_pool"] = int(pool.trim_transient_caches() or 0)
+                else:
+                    with pool._mutex:
+                        pool._multi_day_df_cache.clear()
+                        pool._quotes_cache.clear()
+                        pool._kline_cache.clear()
+        except Exception:
+            pass
+        try:
+            from JSONData import sina_data
+            sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
+            details["sina_cache"] = "cleared"
+        except Exception:
+            pass
+        try:
+            from JSONData import tdx_data_Day
+            tdx_data_Day.clear_tdx_static_memory_cache()
+            details["tdx_static"] = "cleared"
+        except Exception:
+            pass
+
+    try:
+        from ats import snapshot_codec
+        if hasattr(snapshot_codec, "clear_module_caches"):
+            details["codec_caches"] = int(snapshot_codec.clear_module_caches() or 0)
+    except Exception:
+        pass
+    try:
+        from ats.fusion import hot_pool
+        if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
+            details["hot_pool"] = int(hot_pool.clear_loaded_hot_pool_cache() or 0)
+    except Exception:
+        pass
+
+    trim_res = {}
+    try:
+        trim_res = trim_process_working_set(collect_gc=True, tag=tag) or {}
+    except Exception:
+        pass
+
+    ws_after, priv_after = get_process_memory_mb()
+    if ws_after <= 0.0 and trim_res.get("ws_after_mb"):
+        ws_after = float(trim_res.get("ws_after_mb", 0.0))
+    if priv_after <= 0.0 and trim_res.get("priv_after_mb"):
+        priv_after = float(trim_res.get("priv_after_mb", 0.0))
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    report = format_memory_cleanup_report(
+        tag=tag,
+        ws_before_mb=ws_before,
+        ws_after_mb=ws_after,
+        priv_before_mb=priv_before,
+        priv_after_mb=priv_after,
+        collected=int(trim_res.get("collected", 0)),
+        trimmed=bool(trim_res.get("trimmed", False)),
+        elapsed_ms=elapsed_ms,
+        mode="全量瘦身" if full_eod else "盘中安全",
+        details=details,
+    )
+    report["ok"] = True
+    report["pid"] = os.getpid()
+    try:
+        print(report["log_line"], flush=True)
+    except Exception:
+        pass
+    return report
+
+
+def _poll_sbc_trim_request(req_path: Optional[str] = None, async_run: bool = True) -> bool:
+    """消费 ATS 父进程下发的跨进程内存清理请求文件并回写统计结果 JSON。"""
+    target_req = req_path or os.environ.get("ATS_SBC_TRIM_PATH")
+    if not target_req or not os.path.isfile(target_req):
+        return False
+    if _sbc_maint_state.get("eod_trim_in_progress", False):
+        return False
+    try:
+        with open(target_req, "r", encoding="utf-8") as fh:
+            req = json.load(fh)
+    except Exception:
+        req = {}
+    try:
+        os.remove(target_req)
+    except OSError:
+        pass
+    if not isinstance(req, dict):
+        return False
+
+    req_id = str(req.get("req_id") or "")
+    full_eod = bool(req.get("full_eod", True))
+    res_path = target_req + ".result.json"
+    _sbc_maint_state["eod_trim_in_progress"] = True
+
+    def _run_and_reply():
+        try:
+            tag = "SBC-Subproc-Trim" if full_eod else "SBC-Subproc-Live"
+            report = run_sbc_memory_cleanup(full_eod=full_eod, tag=tag)
+            if full_eod:
+                from datetime import datetime as _dt
+                _now_dt = _dt.now()
+                if (_now_dt.hour * 100 + _now_dt.minute) >= 1535:
+                    _sbc_maint_state["eod_trimmed_date"] = _now_dt.strftime("%Y-%m-%d")
+            report["req_id"] = req_id
+            tmp_res = res_path + ".tmp"
+            with open(tmp_res, "w", encoding="utf-8") as out_fh:
+                json.dump(report, out_fh, ensure_ascii=False)
+            os.replace(tmp_res, res_path)
+        except Exception as exc:
+            print(f"[SBC Launcher] 响应跨进程内存清理异常: {exc}", flush=True)
+        finally:
+            _sbc_maint_state["eod_trim_in_progress"] = False
+
+    if async_run:
+        import threading as _threading
+        _threading.Thread(target=_run_and_reply, name="SBC_IPC_MemTrim", daemon=True).start()
+    else:
+        _run_and_reply()
+    return True
+
+
 def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_tdx_reset: bool = True) -> str:
     """
     --sbc-hold 24x7 盘后内存瘦身与次日交易日跨日维护：
@@ -620,38 +766,7 @@ def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_t
 
         def _do_eod_trim():
             try:
-                try:
-                    persist_sbc_runtime_caches()
-                except Exception:
-                    pass
-                try:
-                    from ats.tdx_realtime_fetcher import TDXGlobalCachePool
-                    pool = TDXGlobalCachePool._instance
-                    if pool is not None:
-                        if hasattr(pool, "trim_transient_caches"):
-                            pool.trim_transient_caches()
-                        else:
-                            with pool._mutex:
-                                pool._multi_day_df_cache.clear()
-                                pool._quotes_cache.clear()
-                                pool._kline_cache.clear()
-                except Exception:
-                    pass
-                try:
-                    from JSONData import sina_data
-                    sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-                except Exception:
-                    pass
-                try:
-                    from JSONData import tdx_data_Day
-                    tdx_data_Day.clear_tdx_static_memory_cache()
-                except Exception:
-                    pass
-                try:
-                    from sys_utils import trim_process_working_set
-                    trim_process_working_set(collect_gc=True, tag="SBC-Hold-EOD")
-                except Exception:
-                    pass
+                run_sbc_memory_cleanup(full_eod=True, tag="SBC-Hold-EOD")
                 st["eod_trimmed_date"] = today_str
             finally:
                 st["eod_trim_in_progress"] = False
@@ -1275,6 +1390,7 @@ def main():
                 pass
             quit_and_save_all_sbc_windows()
             return
+        _poll_sbc_trim_request()
         if _parent_pid:
             try:
                 if sys.platform == "win32":
