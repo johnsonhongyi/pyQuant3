@@ -171,5 +171,34 @@ class TestConservationMode(unittest.TestCase):
         self.assertFalse(ppm.get_conservation_mode(lambda: True, fake_ioctl)["enabled"])
 
 
+class TestBackupDedupAndCleanup(unittest.TestCase):
+    def test_dedup_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            orig_dir = ppm.PowerPlanStore.backup_dir
+            ppm.PowerPlanStore.backup_dir = classmethod(lambda cls: bdir)
+            try:
+                g = ppm.get_active_scheme_guid()
+                p1 = ppm.backup_plan(g, "待机模式", "创建低功耗计划前自动备份", dedup_if_same=True)
+                p2 = ppm.backup_plan(g, "待机模式", "创建低功耗计划前自动备份", dedup_if_same=True)
+                self.assertIsNotNone(p1)
+                self.assertEqual(p1, p2)  # 自动去重，不生成第二份
+                self.assertEqual(len(ppm.list_backups()), 1)
+
+                # 手动制造一条旧时间重复记录验证清理
+                old = bdir / "20260101_000000_dup.snap.json"
+                data = json.loads(Path(p1).read_text(encoding="utf-8"))
+                data["time"] = "20260101_000000"
+                data["file"] = old.name
+                old.write_text(json.dumps(data), encoding="utf-8")
+                self.assertEqual(len(ppm.list_backups()), 2)
+                self.assertEqual(ppm.cleanup_duplicate_backups(), 1)
+                self.assertEqual(len(ppm.list_backups()), 1)
+                self.assertTrue(ppm.delete_backup(str(p1)))
+                self.assertEqual(len(ppm.list_backups()), 0)
+            finally:
+                ppm.PowerPlanStore.backup_dir = orig_dir
+
+
 if __name__ == "__main__":
     unittest.main()

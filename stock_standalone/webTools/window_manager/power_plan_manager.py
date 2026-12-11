@@ -33,7 +33,7 @@ try:
     from PyQt6.QtWidgets import (
         QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox, QLabel, QPushButton,
         QCheckBox, QComboBox, QSpinBox, QTimeEdit, QListWidget, QMessageBox, QInputDialog,
-        QPlainTextEdit,
+        QPlainTextEdit, QMenu,
     )
     from PyQt6.QtCore import QTime
     _HAS_QT = True
@@ -339,10 +339,26 @@ def run_powercfg_elevated(args: List[str], timeout: int = 60) -> int:
         return -1
 
 
-def backup_plan(guid: str, plan_name: str = "", note: str = "", allow_uac: bool = False) -> Optional[Path]:
+def backup_plan(guid: str, plan_name: str = "", note: str = "", allow_uac: bool = False,
+                dedup_if_same: bool = False) -> Optional[Path]:
     """备份计划：优先 powercfg /export(.pow)。无管理员权限时：
-    allow_uac=True → 弹 UAC 仅对这一条命令提权；False → 自动降级为设置快照(.snap.json，普通权限可用)"""
+    allow_uac=True → 弹 UAC 仅对这一条命令提权；False → 自动降级为设置快照(.snap.json，普通权限可用)。
+    dedup_if_same=True 时（用于自动备份），若已存在同 GUID 且设置完全一致(或同备注 .pow)的备份则跳过重复写入。"""
     d = PowerPlanStore.backup_dir()
+    existing = list_backups() if dedup_if_same else []
+    if dedup_if_same and not allow_uac:
+        snap = dump_plan_settings(guid)
+        if not snap:
+            return None
+        for b in existing:
+            if (b.get("guid") or "").lower() == guid.lower() and b.get("settings") == snap:
+                return Path(b["path"])
+    else:
+        snap = None
+        if dedup_if_same:
+            for b in existing:
+                if (b.get("guid") or "").lower() == guid.lower() and b.get("note") == note and b.get("type") == "pow":
+                    return Path(b["path"])
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     pow_file = d / f"{ts}_{guid[:8]}.pow"
     rc, out = run_powercfg(["/export", str(pow_file), guid])
@@ -357,7 +373,8 @@ def backup_plan(guid: str, plan_name: str = "", note: str = "", allow_uac: bool 
         except Exception:
             pass
         return pow_file
-    snap = dump_plan_settings(guid)
+    if snap is None:
+        snap = dump_plan_settings(guid)
     if not snap:
         return None
     snap_file = d / f"{ts}_{guid[:8]}.snap.json"
@@ -413,11 +430,53 @@ def list_backups() -> List[Dict[str, Any]]:
         try:
             meta = json.loads(jf.read_text(encoding="utf-8"))
             meta["path"] = str(d / meta.get("file", jf.stem + ".pow"))
+            meta["meta_path"] = str(jf)
             if os.path.exists(meta["path"]):
                 items.append(meta)
         except Exception:
             continue
     return items
+
+
+def delete_backup(path: str) -> bool:
+    """删除单个备份文件及其关联元数据 json"""
+    ok = False
+    try:
+        p = Path(path)
+        if p.exists():
+            p.unlink()
+            ok = True
+        if p.suffix.lower() == ".pow":
+            mp = p.with_suffix(".json")
+            if mp.exists():
+                mp.unlink()
+    except Exception:
+        pass
+    return ok
+
+
+def cleanup_duplicate_backups() -> int:
+    """清理重复备份（按同 GUID + 同备注/同快照内容去重，仅保留最新 1 条），返回删除条数"""
+    seen_pow = set()
+    seen_snaps: List[Tuple[str, Any]] = []
+    removed = 0
+    for b in list_backups():  # 已按时间倒序
+        guid = (b.get("guid") or "").lower()
+        if b.get("type") == "snapshot" or str(b.get("path", "")).lower().endswith(".snap.json"):
+            sig = (guid, b.get("settings"))
+            if sig in seen_snaps:
+                if delete_backup(b["path"]):
+                    removed += 1
+            else:
+                seen_snaps.append(sig)
+        else:
+            key = (guid, b.get("note", ""))
+            if key in seen_pow:
+                if delete_backup(b["path"]):
+                    removed += 1
+            else:
+                seen_pow.add(key)
+    return removed
 
 
 def restore_backup(path: str, activate: bool = True, allow_uac: bool = False) -> Optional[str]:
@@ -851,6 +910,10 @@ if _HAS_QT:
             v1 = QVBoxLayout(g1)
             self.lst_backups = QListWidget()
             self.lst_backups.setMinimumHeight(90)
+            self.lst_backups.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+            self.lst_backups.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.lst_backups.customContextMenuRequested.connect(self._on_backup_context_menu)
+            self.lst_backups.setToolTip("右键可删除所选备份、清理重复备份或清空全部备份（支持 Ctrl/Shift 多选）")
             v1.addWidget(self.lst_backups)
             h = QHBoxLayout()
             b_bak = QPushButton("💾 备份当前计划")
@@ -1016,6 +1079,32 @@ if _HAS_QT:
             self._opt_dlg = PowerOptimizeDialog(self.cbo_normal.currentData(), created, self)
             self._opt_dlg.exec()
 
+        def _on_backup_context_menu(self, pos):
+            menu = QMenu(self)
+            sel = self.lst_backups.selectedItems()
+            act_del = menu.addAction(f"🗑 删除所选备份 ({len(sel)} 项)" if sel else "🗑 删除所选备份")
+            act_del.setEnabled(bool(sel))
+            act_dedup = menu.addAction("🧹 清理重复备份 (同计划仅留最新)")
+            act_dedup.setEnabled(self.lst_backups.count() > 1)
+            menu.addSeparator()
+            act_clear = menu.addAction("🔥 清空全部备份")
+            act_clear.setEnabled(self.lst_backups.count() > 0)
+            chosen = menu.exec(self.lst_backups.mapToGlobal(pos))
+            if chosen == act_del and sel:
+                if QMessageBox.question(self, "删除备份", f"确定删除选中的 {len(sel)} 个备份吗？") == QMessageBox.StandardButton.Yes:
+                    cnt = sum(1 for it in sel if delete_backup(it.data(Qt.ItemDataRole.UserRole)))
+                    self._log(f"🗑 已删除 {cnt} 个备份")
+                    self._refresh_all()
+            elif chosen == act_dedup:
+                cnt = cleanup_duplicate_backups()
+                self._log(f"🧹 已清理 {cnt} 个重复备份" if cnt else "ℹ️ 没有发现重复备份")
+                self._refresh_all()
+            elif chosen == act_clear:
+                if QMessageBox.question(self, "清空备份", "确定清空所有备份记录吗？此操作不可恢复。") == QMessageBox.StandardButton.Yes:
+                    cnt = sum(1 for b in list_backups() if delete_backup(b["path"]))
+                    self._log(f"🔥 已清空全部 {cnt} 个备份")
+                    self._refresh_all()
+
         def _do_backup(self):
             guid = get_active_scheme_guid()
             if not guid:
@@ -1040,9 +1129,9 @@ if _HAS_QT:
 
         def _do_create_low(self):
             base = self.cbo_normal.currentData() or get_active_scheme_guid()
-            # 先自动备份基础计划，保证随时可回退
+            # 先自动备份基础计划（若已存在相同设置的备份则自动去重，不重复生成）
             if base:
-                backup_plan(base, self.cbo_normal.currentText(), "创建低功耗计划前自动备份")
+                backup_plan(base, self.cbo_normal.currentText(), "创建低功耗计划前自动备份", dedup_if_same=True)
             guid, res = create_or_update_lowpower_plan(base, self.spn_maxcpu.value())
             if not guid:
                 self._log("❌ 创建失败: " + "; ".join(res.get("skipped", [])))
@@ -1178,7 +1267,7 @@ if _HAS_QT:
                 return
             name = "管理器-节能优化" if prof == "eco" else "管理器-高性能优化"
             if self.base_guid:
-                backup_plan(self.base_guid, "优化前自动备份", f"生成 {name} 前")
+                backup_plan(self.base_guid, "优化前自动备份", f"生成 {name} 前", dedup_if_same=True)
             new, ok, bad = apply_tweaks_to_new_plan(self.base_guid or BALANCED_GUID, name, items)
             if not new:
                 self.lbl_status.setText("❌ 生成失败: " + "; ".join(bad))
