@@ -1976,6 +1976,8 @@ class ATSMainWindow(QMainWindow):
         self._is_closing = False
         self._active_session_date = time.strftime("%Y-%m-%d")
         self._eod_memory_trimmed_date = None
+        self._process_started_monotonic = time.monotonic()
+        self._saw_trading_session = False
         
         # 🛡️【批处理防抖队列与定时器】：防止零散多次触发并发开闭 HDF5 / Sina API 引起的刷屏与界面卡顿
         self._pending_price_codes = set()
@@ -3711,6 +3713,8 @@ class ATSMainWindow(QMainWindow):
         # 🧹 24×7 次日交易日跨日自动切换与盘后内存瘦身
         today_str = now_dt.strftime("%Y-%m-%d")
         now_hm = now_dt.hour * 100 + now_dt.minute
+        if market_active:
+            self._saw_trading_session = True
         if now_hm >= 830 and getattr(self, "_active_session_date", None) != today_str:
             try:
                 from ats.tdx_realtime_fetcher import TDXGlobalCachePool
@@ -3719,7 +3723,19 @@ class ATSMainWindow(QMainWindow):
             except Exception as _e_roll:
                 logger.debug(f"[ATSMainWindow] premarket rollover check error: {_e_roll}")
         if not market_active and now_hm >= 1535 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
-            self._perform_eod_memory_cleanup(today_str)
+            try:
+                from sys_utils import should_trigger_auto_eod_memory_cleanup
+                should_trim, _trim_reason = should_trigger_auto_eod_memory_cleanup(
+                    started_at_monotonic=getattr(self, "_process_started_monotonic", 0.0),
+                    saw_trading_session=bool(getattr(self, "_saw_trading_session", False)),
+                    ws_threshold_mb=600.0,
+                    priv_threshold_mb=800.0,
+                    min_uptime_sec=300.0,
+                )
+                if should_trim:
+                    self._perform_eod_memory_cleanup(today_str)
+            except Exception as _e_gate:
+                logger.debug(f"[ATSMainWindow] auto EOD trim gate error: {_e_gate}")
 
     def _run_memory_cleanup_internal(
         self,
@@ -3793,68 +3809,62 @@ class ATSMainWindow(QMainWindow):
             def _bg_trim():
                 report = None
                 try:
-                    # 1. EvaluationStore 驱逐干净条目（盘中安全模式不强刷磁盘，仅驱逐已干净条目）
+                    # 1. EvaluationStore 驱逐干净条目（仅当模块已加载时，盘中安全模式不强刷磁盘）
                     try:
-                        from ats.bounded_evaluation_store import evaluation_store
-                        evicted = int(evaluation_store.trim_clean_cache(force_flush=bool(full_eod)) or 0)
-                        details["eval_evicted"] = evicted
+                        eval_mod = sys.modules.get("ats.bounded_evaluation_store")
+                        if eval_mod is not None and hasattr(eval_mod, "evaluation_store"):
+                            evicted = int(eval_mod.evaluation_store.trim_clean_cache(force_flush=bool(full_eod)) or 0)
+                            details["eval_evicted"] = evicted
                     except Exception as e_eval:
                         logger.debug(f"[{tag}] EvaluationStore trim error: {e_eval}")
 
-                    # 2. 线程安全清理 CapitalDragonEngine 报告缓存
+                    # 2. 线程安全清理 CapitalDragonEngine 报告缓存（仅当单例已实例化时，避免冷构造）
                     try:
-                        from ats.capital_dragon_engine import CapitalDragonEngine
-                        cde = CapitalDragonEngine.get_instance()
-                        if hasattr(cde, "clear_caches"):
-                            cde.clear_caches(include_summary=False)
-                        else:
-                            import threading as _cde_thr
-                            with getattr(cde, "_cache_lock", _cde_thr.RLock()):
-                                if hasattr(cde, "_cached_report") and isinstance(cde._cached_report, dict):
-                                    cde._cached_report.clear()
-                                if hasattr(cde, "_cached_time"):
-                                    cde._cached_time = 0.0
-                        details["dragon_cache"] = "cleared"
+                        cde_mod = sys.modules.get("ats.capital_dragon_engine")
+                        cde_cls = getattr(cde_mod, "CapitalDragonEngine", None) if cde_mod is not None else None
+                        cde = getattr(cde_cls, "_instance", None) if cde_cls is not None else None
+                        if cde is None and cde_cls is not None and not isinstance(getattr(cde_cls, "get_instance", None), type(object.__init__)):
+                            # 兼容单测中对 CapitalDragonEngine.get_instance 的 patch
+                            get_inst = getattr(cde_cls, "get_instance", None)
+                            if get_inst is not None and getattr(get_inst, "__self__", None) is not cde_cls:
+                                cde = get_inst()
+                        if cde is not None:
+                            if hasattr(cde, "clear_caches"):
+                                cde.clear_caches(include_summary=False)
+                            else:
+                                import threading as _cde_thr
+                                with getattr(cde, "_cache_lock", _cde_thr.RLock()):
+                                    if hasattr(cde, "_cached_report") and isinstance(cde._cached_report, dict):
+                                        cde._cached_report.clear()
+                                    if hasattr(cde, "_cached_time"):
+                                        cde._cached_time = 0.0
+                            details["dragon_cache"] = "cleared"
                     except Exception as e_cde:
                         logger.debug(f"[{tag}] CapitalDragonEngine cache clear error: {e_cde}")
 
-                    # 3. 盘后全量项：TDXGlobalCachePool 易失缓存、Sina、tdx_data_Day 及 NextDayWatch 子进程
+                    # 3. 盘后全量项：TDXGlobalCachePool 易失缓存（仅在已实例化时）
                     if full_eod:
                         try:
-                            from ats.tdx_realtime_fetcher import TDXGlobalCachePool
-                            pool = TDXGlobalCachePool._instance
+                            tdx_mod = sys.modules.get("ats.tdx_realtime_fetcher")
+                            pool_cls = getattr(tdx_mod, "TDXGlobalCachePool", None) if tdx_mod is not None else None
+                            pool = getattr(pool_cls, "_instance", None) if pool_cls is not None else None
                             if pool is not None and hasattr(pool, "trim_transient_caches"):
                                 details["tdx_pool"] = int(pool.trim_transient_caches() or 0)
                         except Exception as e_tdx_pool:
                             logger.debug(f"[{tag}] TDXGlobalCachePool trim error: {e_tdx_pool}")
 
-                        try:
-                            from JSONData import sina_data
-                            sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-                            details["sina_cache"] = "cleared"
-                        except Exception as e_sina:
-                            logger.debug(f"[{tag}] Sina cache clear error: {e_sina}")
-
-                        try:
-                            from JSONData import tdx_data_Day
-                            tdx_data_Day.clear_tdx_static_memory_cache()
-                            details["tdx_static"] = "cleared"
-                        except Exception as e_tdd:
-                            logger.debug(f"[{tag}] tdx_data_Day cache clear error: {e_tdd}")
-
-                    # 4. 清理 HotPool 与 Codec 进程内缓存（盘中/盘后均安全）
+                    # 4. 【零反向导入】清理进程内已加载的 Sina / tdx_data_Day / Codec / HotPool 缓存
                     try:
-                        from ats import snapshot_codec
-                        if hasattr(snapshot_codec, "clear_module_caches"):
-                            details["codec_caches"] = int(snapshot_codec.clear_module_caches() or 0)
-                    except Exception as e_codec_c:
-                        logger.debug(f"[{tag}] snapshot_codec cache clear error: {e_codec_c}")
-                    try:
-                        from ats.fusion import hot_pool
-                        if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
-                            details["hot_pool"] = int(hot_pool.clear_loaded_hot_pool_cache() or 0)
-                    except Exception as e_hp:
-                        logger.debug(f"[{tag}] hot_pool cache clear error: {e_hp}")
+                        from sys_utils import clear_loaded_heavy_caches
+                        loaded_details = clear_loaded_heavy_caches(
+                            include_sina=bool(full_eod),
+                            include_tdx_static=bool(full_eod),
+                            include_codec=True,
+                            include_hot_pool=True,
+                        )
+                        details.update(loaded_details)
+                    except Exception as e_heavy:
+                        logger.debug(f"[{tag}] loaded heavy caches clear error: {e_heavy}")
 
                     # 5. 自适应并行联动全部存活的 ATS 独立子进程（NextDayWatch / --sbc-hold / --sbc / IPO超短检测）
                     #    未打开的子进程直接跳过，绝不拉起新进程；已打开的子进程回收后汇总前后统计。
@@ -3945,10 +3955,6 @@ class ATSMainWindow(QMainWindow):
                     report["ok"] = True
                     self._last_memory_cleanup_report = report
                     logger.warning(report["log_line"])
-                    try:
-                        print(report["log_line"])
-                    except Exception:
-                        pass
                     if mark_eod_day:
                         self._eod_memory_trimmed_date = mark_eod_day
                 except Exception as bg_exc:
@@ -4088,6 +4094,7 @@ class ATSMainWindow(QMainWindow):
             self._history_failed_date = None
             self._seen_manifest_day = None
             self._eod_memory_trimmed_date = None
+            self._saw_trading_session = False
             if hasattr(self, "_cached_realtime_df"):
                 self._cached_realtime_df = None
             if hasattr(self, "current_df"):

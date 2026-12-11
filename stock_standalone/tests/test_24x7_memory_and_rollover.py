@@ -479,8 +479,32 @@ def test_ats_eod_cleanup_and_premarket_rollover_real_paths():
 
 def test_sbc_24x7_maintenance_tick():
     import run_sbc
+    import time as _time
 
-    state = {"active_session_date": "2026-12-10", "eod_trimmed_date": None, "eod_trim_in_progress": False}
+    # 1. 盘后冷启动（未经历盘中且运行不足5分钟）不触发自动清理
+    cold_state = {
+        "active_session_date": "2026-12-10",
+        "eod_trimmed_date": None,
+        "eod_trim_in_progress": False,
+        "started_monotonic": _time.monotonic(),
+        "saw_trading_session": False,
+    }
+    with patch("ats.tdx_realtime_fetcher.is_trading_time", return_value=(False, "after_close")), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool.is_trading_day", return_value=True):
+        assert run_sbc.sbc_24x7_maintenance_tick(
+            state=cold_state,
+            now_dt=datetime(2026, 12, 10, 20, 38),
+            async_tdx_reset=False,
+        ) == "noop"
+
+    # 2. 经历过当日盘中会话：15:40 正常触发自动盘后清理，15:45 同日幂等跳过
+    state = {
+        "active_session_date": "2026-12-10",
+        "eod_trimmed_date": None,
+        "eod_trim_in_progress": False,
+        "started_monotonic": _time.monotonic() - 3600.0,
+        "saw_trading_session": True,
+    }
     fake_pool = MagicMock()
     fake_fetcher = MagicMock()
 
@@ -907,3 +931,77 @@ def test_ats_and_tk_multiprocess_unified_stats_aggregation():
     assert tk_rep["total_freed_ws_mb"] == 3900.0
     assert "DataFetchProcess(PID=4444)" in tk_rep["log_line"]
     assert "总释放 +3900.0MB" in tk_rep["log_line"]
+
+
+def test_auto_eod_gate_and_zero_cold_import_guard():
+    import time as _time
+    from sys_utils import clear_loaded_heavy_caches, should_trigger_auto_eod_memory_cleanup
+
+    now_m = _time.monotonic()
+    # 1. 冷启动刚过 10s：拒绝自动清理
+    ok, reason = should_trigger_auto_eod_memory_cleanup(
+        started_at_monotonic=now_m - 10.0,
+        saw_trading_session=False,
+        ws_threshold_mb=600.0,
+        priv_threshold_mb=800.0,
+        min_uptime_sec=300.0,
+    )
+    assert ok is False and reason.startswith("cold_start_grace")
+
+    # 2. 运行满 10 分钟但内存低水位（184 MB / 220 MB）：拒绝自动清理
+    with patch("sys_utils.get_process_memory_mb", return_value=(184.4, 220.3)):
+        ok_low, reason_low = should_trigger_auto_eod_memory_cleanup(
+            started_at_monotonic=now_m - 600.0,
+            saw_trading_session=False,
+            ws_threshold_mb=600.0,
+            priv_threshold_mb=800.0,
+            min_uptime_sec=300.0,
+        )
+    assert ok_low is False and reason_low.startswith("low_mem")
+
+    # 3. 运行满 10 分钟且内存高水位（720 MB WS）：触发自动清理
+    with patch("sys_utils.get_process_memory_mb", return_value=(720.0, 750.0)):
+        ok_high, reason_high = should_trigger_auto_eod_memory_cleanup(
+            started_at_monotonic=now_m - 600.0,
+            saw_trading_session=False,
+            ws_threshold_mb=600.0,
+            priv_threshold_mb=800.0,
+            min_uptime_sec=300.0,
+        )
+    assert ok_high is True and reason_high.startswith("high_mem")
+
+    # 4. 经历过当日盘中会话：直接放行盘后自动清理
+    ok_post, reason_post = should_trigger_auto_eod_memory_cleanup(
+        started_at_monotonic=now_m - 10.0,
+        saw_trading_session=True,
+    )
+    assert ok_post is True and reason_post == "post_session"
+
+    # 5. 零反向导入：模块不在 sys.modules 时绝不触发导入，返回空明细
+    saved = {}
+    target_mods = ("JSONData.sina_data", "JSONData.tdx_data_Day", "ats.snapshot_codec", "ats.fusion.hot_pool")
+    for m in target_mods:
+        if m in sys.modules:
+            saved[m] = sys.modules.pop(m)
+    try:
+        details = clear_loaded_heavy_caches()
+        assert details == {}
+        for m in target_mods:
+            assert m not in sys.modules
+    finally:
+        sys.modules.update(saved)
+
+    # 6. Sina 已导入但 _MEM_CACHE/_LOADING_ST/_SINA_MI_CACHE 全空时，不冷构造 Sina()
+    class _EmptySina:
+        _MEM_CACHE = {}
+        _LOADING_ST = {}
+        instantiated = False
+
+        def __init__(self, readonly=False):
+            _EmptySina.instantiated = True
+
+    fake_sina_mod = types.SimpleNamespace(Sina=_EmptySina)
+    with patch.dict(sys.modules, {"JSONData.sina_data": fake_sina_mod, "JSONData.tdx_hdf5_api": types.SimpleNamespace(_SINA_MI_CACHE={})}):
+        d_empty = clear_loaded_heavy_caches(include_sina=True, include_tdx_static=False, include_codec=False, include_hot_pool=False)
+    assert d_empty == {}
+    assert _EmptySina.instantiated is False

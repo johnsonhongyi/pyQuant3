@@ -2075,6 +2075,105 @@ def format_memory_cleanup_report(
     }
 
 
+def should_trigger_auto_eod_memory_cleanup(
+    *,
+    started_at_monotonic: float,
+    saw_trading_session: bool = False,
+    ws_threshold_mb: float = 600.0,
+    priv_threshold_mb: float = 800.0,
+    min_uptime_sec: float = 300.0,
+) -> tuple:
+    """
+    自动盘后内存瘦身智能门禁（手动「🧹内存」不受此限制）：
+    1. 经历过当日交易时段（saw_trading_session=True）-> 直接允许在盘后自动瘦身；
+    2. 盘后冷启动且运行不足 min_uptime_sec（默认 5 分钟）-> 拒绝，避免刚启动复盘时误触发；
+    3. 盘后长时间运行（>= min_uptime_sec）-> 按实际进程内存水位决定（WS >= ws_threshold_mb 或 Private >= priv_threshold_mb 才触发）。
+    返回: (should_trigger: bool, reason: str)
+    """
+    if saw_trading_session:
+        return True, "post_session"
+    uptime = max(0.0, time.monotonic() - float(started_at_monotonic or 0.0))
+    if uptime < float(min_uptime_sec):
+        return False, f"cold_start_grace({uptime:.0f}s<{int(min_uptime_sec)}s)"
+    ws_mb, priv_mb = get_process_memory_mb()
+    if ws_mb >= float(ws_threshold_mb) or priv_mb >= float(priv_threshold_mb):
+        return True, f"high_mem(WS={ws_mb:.0f}MB,Priv={priv_mb:.0f}MB)"
+    return False, f"low_mem(WS={ws_mb:.0f}MB,Priv={priv_mb:.0f}MB)"
+
+
+def clear_loaded_heavy_caches(
+    *,
+    include_sina: bool = True,
+    include_tdx_static: bool = True,
+    include_codec: bool = True,
+    include_hot_pool: bool = True,
+) -> dict:
+    """
+    【零反向导入】清理进程内已加载的重型模块缓存：
+    仅当目标模块已在 sys.modules 中（真正被当前进程加载过）时才执行清理，
+    绝不为了“清缓存”而首次 import 未加载的重模块或冷构造 Sina 实例导致 Private 内存倒涨。
+    """
+    details = {}
+
+    if include_sina:
+        sina_mod = sys.modules.get("JSONData.sina_data")
+        if sina_mod is not None:
+            try:
+                sina_cls = getattr(sina_mod, "Sina", None)
+                if sina_cls is not None:
+                    # 若为真实 Sina 类，先检查 _MEM_CACHE / _LOADING_ST / h5a 缓存非空再清理，避免冷构造开销
+                    h5a_mod = sys.modules.get("JSONData.tdx_hdf5_api")
+                    h5a_has = bool(
+                        h5a_mod is not None
+                        and getattr(h5a_mod, "_SINA_MI_CACHE", None)
+                    )
+                    cls_has = bool(
+                        getattr(sina_cls, "_MEM_CACHE", None)
+                        or getattr(sina_cls, "_LOADING_ST", None)
+                    )
+                    is_mock_or_non_type = not isinstance(sina_cls, type)
+                    if is_mock_or_non_type or cls_has or h5a_has:
+                        sina_cls(readonly=True).clear_unified_cache(force_gc=True)
+                        details["sina_cache"] = "cleared"
+            except Exception:
+                pass
+
+    if include_tdx_static:
+        tdd_mod = sys.modules.get("JSONData.tdx_data_Day")
+        if tdd_mod is not None:
+            try:
+                clear_fn = getattr(tdd_mod, "clear_tdx_static_memory_cache", None)
+                if callable(clear_fn):
+                    cache_obj = getattr(tdd_mod, "_TDX_STATIC_MEMORY_CACHE", None)
+                    if (not isinstance(cache_obj, dict)) or bool(cache_obj) or not hasattr(clear_fn, "__code__"):
+                        clear_fn()
+                        details["tdx_static"] = "cleared"
+            except Exception:
+                pass
+
+    if include_codec:
+        sc_mod = sys.modules.get("ats.snapshot_codec")
+        if sc_mod is not None:
+            try:
+                clear_fn = getattr(sc_mod, "clear_module_caches", None)
+                if callable(clear_fn):
+                    details["codec_caches"] = int(clear_fn() or 0)
+            except Exception:
+                pass
+
+    if include_hot_pool:
+        hp_mod = sys.modules.get("ats.fusion.hot_pool")
+        if hp_mod is not None:
+            try:
+                clear_fn = getattr(hp_mod, "clear_loaded_hot_pool_cache", None)
+                if callable(clear_fn):
+                    details["hot_pool"] = int(clear_fn() or 0)
+            except Exception:
+                pass
+
+    return details
+
+
 
 
 

@@ -4,6 +4,7 @@ import logging
 import multiprocessing
 import os
 import pickle
+import sys
 import threading
 try:
     threading.stack_size(8 * 1024 * 1024)  # 8MB 安全栈深度，根除 Windows/Nuitka Clang 下子线程 Stack Overflow
@@ -219,18 +220,19 @@ def _worker_entry(connection, root):
                 elif request["action"] == "trim_memory":
                     evicted = 0
                     try:
-                        from ats.bounded_evaluation_store import evaluation_store
-                        evicted = int(evaluation_store.trim_clean_cache(force_flush=True))
+                        eval_mod = sys.modules.get("ats.bounded_evaluation_store")
+                        if eval_mod is not None and hasattr(eval_mod, "evaluation_store"):
+                            evicted = int(eval_mod.evaluation_store.trim_clean_cache(force_flush=True))
                     except Exception:
                         pass
                     try:
-                        from JSONData import sina_data
-                        sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-                    except Exception:
-                        pass
-                    try:
-                        from JSONData import tdx_data_Day
-                        tdx_data_Day.clear_tdx_static_memory_cache()
+                        from sys_utils import clear_loaded_heavy_caches
+                        clear_loaded_heavy_caches(
+                            include_sina=True,
+                            include_tdx_static=True,
+                            include_codec=True,
+                            include_hot_pool=True,
+                        )
                     except Exception:
                         pass
                     trim_stats = {}

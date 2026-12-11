@@ -3051,6 +3051,10 @@ class IPOSubnewDetectorDialog(QMainWindow):
 
         # 2.5 自适应响应 ATS 跨进程一键清理指令及 15:35 自身盘后定时瘦身（休市与盘中均生效）
         try:
+            if not hasattr(self, "_process_started_monotonic"):
+                self._process_started_monotonic = time.monotonic()
+            if is_trading:
+                self._saw_trading_session = True
             if not getattr(self, "_ipo_trim_in_progress", False):
                 trim_req = pop_trim_memory_request()
                 if trim_req is not None:
@@ -3064,7 +3068,16 @@ class IPOSubnewDetectorDialog(QMainWindow):
                     now_dt = _dt.now()
                     today_str = now_dt.strftime("%Y-%m-%d")
                     if (now_dt.hour * 100 + now_dt.minute) >= 1535 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
-                        self._run_ipo_memory_cleanup(full_eod=True, req_id="", tag="IPO-Detector-EOD", mark_eod_day=today_str)
+                        from sys_utils import should_trigger_auto_eod_memory_cleanup
+                        should_trim, _ = should_trigger_auto_eod_memory_cleanup(
+                            started_at_monotonic=getattr(self, "_process_started_monotonic", 0.0),
+                            saw_trading_session=bool(getattr(self, "_saw_trading_session", False)),
+                            ws_threshold_mb=300.0,
+                            priv_threshold_mb=400.0,
+                            min_uptime_sec=300.0,
+                        )
+                        if should_trim:
+                            self._run_ipo_memory_cleanup(full_eod=True, req_id="", tag="IPO-Detector-EOD", mark_eod_day=today_str)
         except Exception as e_trim_ipo:
             logger.debug(f"[IPODetector] memory trim check error: {e_trim_ipo}")
 
@@ -3136,22 +3149,21 @@ class IPOSubnewDetectorDialog(QMainWindow):
             try:
                 if full_eod:
                     try:
-                        from ats.tdx_realtime_fetcher import TDXGlobalCachePool
-                        pool = TDXGlobalCachePool._instance
+                        tdx_mod = sys.modules.get("ats.tdx_realtime_fetcher")
+                        pool_cls = getattr(tdx_mod, "TDXGlobalCachePool", None) if tdx_mod is not None else None
+                        pool = getattr(pool_cls, "_instance", None) if pool_cls is not None else None
                         if pool is not None and hasattr(pool, "trim_transient_caches"):
                             details["tdx_pool"] = int(pool.trim_transient_caches() or 0)
                     except Exception:
                         pass
                     try:
-                        from JSONData import sina_data
-                        sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-                        details["sina_cache"] = "cleared"
-                    except Exception:
-                        pass
-                    try:
-                        from JSONData import tdx_data_Day
-                        tdx_data_Day.clear_tdx_static_memory_cache()
-                        details["tdx_static"] = "cleared"
+                        from sys_utils import clear_loaded_heavy_caches
+                        details.update(clear_loaded_heavy_caches(
+                            include_sina=True,
+                            include_tdx_static=True,
+                            include_codec=True,
+                            include_hot_pool=True,
+                        ))
                     except Exception:
                         pass
 

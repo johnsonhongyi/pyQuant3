@@ -562,16 +562,19 @@ _sbc_maint_state = {
     "active_session_date": time.strftime("%Y-%m-%d"),
     "eod_trimmed_date": None,
     "eod_trim_in_progress": False,
+    "started_monotonic": time.monotonic(),
+    "saw_trading_session": False,
 }
 
 
 def run_sbc_memory_cleanup(full_eod: bool = True, tag: str = "SBC-Hold-EOD") -> dict:
     """
-    执行 SBC 独立子进程内存瘦身与工作集归还，并返回端到端清理前后统计报告。
-    - full_eod=True ：落盘运行缓存 + 清理 TDXGlobalCachePool 易失缓存 / Sina / tdx_data_Day / Codec / HotPool + WorkingSet 归还。
-    - full_eod=False：盘中安全模式，仅清理易失模块缓存并执行 GC + WorkingSet 归还。
+    执行 SBC 独立子进程内存瘦身与工作集归还，并返回端到端清理前后统计报告（严格零反向导入）。
+    - full_eod=True ：落盘运行缓存 + 清理已加载的 TDXGlobalCachePool / Sina / tdx_data_Day / Codec / HotPool + WorkingSet 归还。
+    - full_eod=False：盘中安全模式，仅清理已加载的易失模块缓存并执行 GC + WorkingSet 归还。
     """
     from sys_utils import (
+        clear_loaded_heavy_caches,
         format_memory_cleanup_report,
         get_process_memory_mb,
         trim_process_working_set,
@@ -588,8 +591,9 @@ def run_sbc_memory_cleanup(full_eod: bool = True, tag: str = "SBC-Hold-EOD") -> 
         except Exception:
             pass
         try:
-            from ats.tdx_realtime_fetcher import TDXGlobalCachePool
-            pool = TDXGlobalCachePool._instance
+            tdx_mod = sys.modules.get("ats.tdx_realtime_fetcher")
+            pool_cls = getattr(tdx_mod, "TDXGlobalCachePool", None) if tdx_mod is not None else None
+            pool = getattr(pool_cls, "_instance", None) if pool_cls is not None else None
             if pool is not None:
                 if hasattr(pool, "trim_transient_caches"):
                     details["tdx_pool"] = int(pool.trim_transient_caches() or 0)
@@ -600,29 +604,15 @@ def run_sbc_memory_cleanup(full_eod: bool = True, tag: str = "SBC-Hold-EOD") -> 
                         pool._kline_cache.clear()
         except Exception:
             pass
-        try:
-            from JSONData import sina_data
-            sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-            details["sina_cache"] = "cleared"
-        except Exception:
-            pass
-        try:
-            from JSONData import tdx_data_Day
-            tdx_data_Day.clear_tdx_static_memory_cache()
-            details["tdx_static"] = "cleared"
-        except Exception:
-            pass
 
     try:
-        from ats import snapshot_codec
-        if hasattr(snapshot_codec, "clear_module_caches"):
-            details["codec_caches"] = int(snapshot_codec.clear_module_caches() or 0)
-    except Exception:
-        pass
-    try:
-        from ats.fusion import hot_pool
-        if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
-            details["hot_pool"] = int(hot_pool.clear_loaded_hot_pool_cache() or 0)
+        loaded_details = clear_loaded_heavy_caches(
+            include_sina=bool(full_eod),
+            include_tdx_static=bool(full_eod),
+            include_codec=True,
+            include_hot_pool=True,
+        )
+        details.update(loaded_details)
     except Exception:
         pass
 
@@ -734,6 +724,9 @@ def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_t
         is_trading = False
         is_trade_day = False
 
+    if is_trading:
+        st["saw_trading_session"] = True
+
     if now_hm >= 830 and is_trade_day and st.get("active_session_date") != today_str:
         def _do_premarket_reset():
             try:
@@ -754,6 +747,7 @@ def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_t
             _do_premarket_reset()
         st["active_session_date"] = today_str
         st["eod_trimmed_date"] = None
+        st["saw_trading_session"] = False
         return "premarket_rollover"
 
     if (
@@ -762,6 +756,16 @@ def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_t
         and st.get("eod_trimmed_date") != today_str
         and not st.get("eod_trim_in_progress", False)
     ):
+        from sys_utils import should_trigger_auto_eod_memory_cleanup
+        should_trim, _ = should_trigger_auto_eod_memory_cleanup(
+            started_at_monotonic=float(st.get("started_monotonic", 0.0)),
+            saw_trading_session=bool(st.get("saw_trading_session", False)),
+            ws_threshold_mb=350.0,
+            priv_threshold_mb=450.0,
+            min_uptime_sec=300.0,
+        )
+        if not should_trim:
+            return "noop"
         st["eod_trim_in_progress"] = True
 
         def _do_eod_trim():

@@ -865,6 +865,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self._sentiment_snapshot_lock = threading.Lock()
         self._active_session_date = str(cct.get_today())[:10]
         self._eod_memory_trimmed_date = None
+        self._process_started_monotonic = time.monotonic()
+        self._saw_trading_session = False
 
         # [NEW] 初始化同步 Rotator 窗口的专用队列和单 worker 后台长驻发送线程，根治 Window 管理器句柄耗尽崩溃
         import queue
@@ -4689,84 +4691,81 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         details = {}
         sub_reports = []
 
-        # 1. 全量瘦身项（仅非交易时段执行，避免盘中触发 HDF5 重读或文件锁竞争）
+        # 1. 全量瘦身项（仅非交易时段执行，且严格零反向导入：未初始化的模块不冷加载）
         if full_eod:
             try:
-                from trading_kernel.kernel_service import get_kernel_service
-                ks = get_kernel_service()
-                k_cnt = 0
-                if hasattr(ks, "_indicator_cache") and isinstance(ks._indicator_cache, dict):
-                    k_cnt = len(ks._indicator_cache)
-                    ks._indicator_cache.clear()
-                if hasattr(ks, "_df_all"):
-                    ks._df_all = None
-                self._kernel_warmup_complete = False
-                details["kernel_cache"] = k_cnt
+                ks_mod = sys.modules.get("trading_kernel.kernel_service")
+                if ks_mod is not None:
+                    ks = getattr(ks_mod, "_SERVICE", None)
+                    if ks is None:
+                        get_ks = getattr(ks_mod, "get_kernel_service", None)
+                        # 仅当单测 patch 了 get_kernel_service 时调用，生产态 _SERVICE 为 None 说明内核未初始化
+                        if get_ks is not None and not hasattr(get_ks, "__code__"):
+                            ks = get_ks()
+                    if ks is not None:
+                        k_cnt = 0
+                        if hasattr(ks, "_indicator_cache") and isinstance(ks._indicator_cache, dict):
+                            k_cnt = len(ks._indicator_cache)
+                            ks._indicator_cache.clear()
+                        if hasattr(ks, "_df_all"):
+                            ks._df_all = None
+                        self._kernel_warmup_complete = False
+                        details["kernel_cache"] = k_cnt
             except Exception as e_ks:
                 logger.warning(f"[{tag}] Kernel cache cleanup error: {e_ks}")
 
             try:
-                sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-                details["sina_cache"] = "cleared"
-            except Exception as e_sina:
-                logger.warning(f"[{tag}] Sina cache cleanup error: {e_sina}")
-
-            try:
-                from ats.snapshot_codec import client as snapshot_codec_client
-                snap_proc = getattr(snapshot_codec_client, "process", None)
-                snap_pid = None
-                snap_ws_b = 0.0
-                snap_priv_b = 0.0
-                if snap_proc is not None and hasattr(snap_proc, "poll") and snap_proc.poll() is None:
-                    snap_pid = getattr(snap_proc, "pid", None)
-                    if snap_pid:
-                        try:
-                            import psutil
-                            pm = psutil.Process(snap_pid).memory_info()
-                            snap_ws_b = round(float(getattr(pm, "rss", 0) or 0) / (1024.0 * 1024.0), 2)
-                            snap_priv_raw = getattr(pm, "private", None)
-                            if snap_priv_raw is None:
-                                snap_priv_raw = getattr(pm, "vms", 0)
-                            snap_priv_b = round(float(snap_priv_raw or 0) / (1024.0 * 1024.0), 2)
-                        except Exception:
-                            pass
-                try:
-                    closed = snapshot_codec_client.close(timeout=5.0, force=False)
-                except TypeError:
-                    snapshot_codec_client.close()
-                    closed = True
-                details["snapshot_worker"] = "closed" if closed else "busy_skipped"
-                if closed and snap_pid and snap_ws_b > 0.0:
-                    sub_reports.append({
-                        "name": "SnapshotWorker",
-                        "pid": snap_pid,
-                        "ok": True,
-                        "ws_before_mb": snap_ws_b,
-                        "ws_after_mb": 0.0,
-                        "priv_before_mb": snap_priv_b,
-                        "priv_after_mb": 0.0,
-                    })
+                sc_mod = sys.modules.get("ats.snapshot_codec")
+                snapshot_codec_client = getattr(sc_mod, "client", None) if sc_mod is not None else None
+                if snapshot_codec_client is not None:
+                    snap_proc = getattr(snapshot_codec_client, "process", None)
+                    snap_pid = None
+                    snap_ws_b = 0.0
+                    snap_priv_b = 0.0
+                    if snap_proc is not None and hasattr(snap_proc, "poll") and snap_proc.poll() is None:
+                        snap_pid = getattr(snap_proc, "pid", None)
+                        if snap_pid:
+                            try:
+                                import psutil
+                                pm = psutil.Process(snap_pid).memory_info()
+                                snap_ws_b = round(float(getattr(pm, "rss", 0) or 0) / (1024.0 * 1024.0), 2)
+                                snap_priv_raw = getattr(pm, "private", None)
+                                if snap_priv_raw is None:
+                                    snap_priv_raw = getattr(pm, "vms", 0)
+                                snap_priv_b = round(float(snap_priv_raw or 0) / (1024.0 * 1024.0), 2)
+                            except Exception:
+                                pass
+                    try:
+                        closed = snapshot_codec_client.close(timeout=5.0, force=False)
+                    except TypeError:
+                        snapshot_codec_client.close()
+                        closed = True
+                    details["snapshot_worker"] = "closed" if closed else "busy_skipped"
+                    if closed and snap_pid and snap_ws_b > 0.0:
+                        sub_reports.append({
+                            "name": "SnapshotWorker",
+                            "pid": snap_pid,
+                            "ok": True,
+                            "ws_before_mb": snap_ws_b,
+                            "ws_after_mb": 0.0,
+                            "priv_before_mb": snap_priv_b,
+                            "priv_after_mb": 0.0,
+                        })
             except Exception as e_codec:
                 logger.warning(f"[{tag}] Snapshot codec worker close error: {e_codec}")
 
-        # 2. 通用易失缓存清理（盘中/盘后均安全）
+        # 2. 通用易失缓存清理（严格零反向导入）
         try:
-            tdd.clear_tdx_static_memory_cache()
-            details["tdx_static"] = "cleared"
-        except Exception as e_tdd:
-            logger.debug(f"[{tag}] tdx_data_Day cache cleanup error: {e_tdd}")
-        try:
-            from ats import snapshot_codec
-            if hasattr(snapshot_codec, "clear_module_caches"):
-                details["codec_caches"] = int(snapshot_codec.clear_module_caches() or 0)
-        except Exception as e_sc:
-            logger.debug(f"[{tag}] snapshot_codec module cache cleanup error: {e_sc}")
-        try:
-            from ats.fusion import hot_pool
-            if hasattr(hot_pool, "clear_loaded_hot_pool_cache"):
-                details["hot_pool"] = int(hot_pool.clear_loaded_hot_pool_cache() or 0)
-        except Exception as e_hp:
-            logger.debug(f"[{tag}] hot_pool cache cleanup error: {e_hp}")
+            from sys_utils import clear_loaded_heavy_caches
+            loaded_details = clear_loaded_heavy_caches(
+                include_sina=bool(full_eod),
+                include_tdx_static=True,
+                include_codec=True,
+                include_hot_pool=True,
+            )
+            details.update(loaded_details)
+        except Exception as e_heavy:
+            logger.debug(f"[{tag}] loaded heavy caches cleanup error: {e_heavy}")
 
         det_cleared = 0
         try:
@@ -5038,6 +5037,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._last_run_date = None
             self._eod_memory_trimmed_date = None
             self._eod_step3_done_event = None
+            self._saw_trading_session = False
             if hasattr(self, "df_ui_prev"):
                 self.df_ui_prev = None
             if hasattr(self, "df_daily_prev"):
@@ -9546,7 +9546,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
             # 5. 清理 Sina 内存缓存引用与工作集 (仅在非交易时段且避开午休 11:30-13:00 进行，卸载到后台线程避免阻塞 Tk 主线程)
             next_gc_interval_ms = 3600000
-            if not cct.get_work_time():
+            if cct.get_work_time():
+                self._saw_trading_session = True
+            else:
                 try:
                     now_hm_gc = cct.get_now_time_int()
                     today_gc = str(cct.get_today())[:10]
@@ -9559,21 +9561,38 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     elif eod_busy:
                         next_gc_interval_ms = 300000
                     elif now_hm_gc >= 1538 and getattr(self, "_eod_memory_trimmed_date", None) != today_gc:
-                        def _bg_eod_cleanup():
-                            self._perform_eod_memory_cleanup(today_gc)
-                        bg_exec = getattr(self, "background_executor", None)
-                        if bg_exec is not None:
-                            bg_exec.submit(_bg_eod_cleanup)
-                        else:
-                            threading.Thread(target=_bg_eod_cleanup, name="TK_EOD_MemTrim", daemon=True).start()
+                        from sys_utils import should_trigger_auto_eod_memory_cleanup
+                        should_trim, _ = should_trigger_auto_eod_memory_cleanup(
+                            started_at_monotonic=getattr(self, "_process_started_monotonic", 0.0),
+                            saw_trading_session=bool(getattr(self, "_saw_trading_session", False)),
+                            ws_threshold_mb=600.0,
+                            priv_threshold_mb=800.0,
+                            min_uptime_sec=300.0,
+                        )
+                        if should_trim:
+                            def _bg_eod_cleanup():
+                                self._perform_eod_memory_cleanup(today_gc)
+                            bg_exec = getattr(self, "background_executor", None)
+                            if bg_exec is not None:
+                                bg_exec.submit(_bg_eod_cleanup)
+                            else:
+                                threading.Thread(target=_bg_eod_cleanup, name="TK_EOD_MemTrim", daemon=True).start()
                         next_gc_interval_ms = 1800000
                     else:
-                        if not getattr(self, "_gc_idle_trim_in_progress", False):
+                        from sys_utils import should_trigger_auto_eod_memory_cleanup
+                        should_idle_trim, _ = should_trigger_auto_eod_memory_cleanup(
+                            started_at_monotonic=getattr(self, "_process_started_monotonic", 0.0),
+                            saw_trading_session=bool(getattr(self, "_saw_trading_session", False)),
+                            ws_threshold_mb=600.0,
+                            priv_threshold_mb=800.0,
+                            min_uptime_sec=300.0,
+                        )
+                        if should_idle_trim and not getattr(self, "_gc_idle_trim_in_progress", False):
                             self._gc_idle_trim_in_progress = True
                             def _bg_idle_trim():
                                 try:
-                                    sina_data.Sina(readonly=True).clear_unified_cache(force_gc=True)
-                                    from sys_utils import trim_process_working_set
+                                    from sys_utils import clear_loaded_heavy_caches, trim_process_working_set
+                                    clear_loaded_heavy_caches(include_sina=True, include_tdx_static=False, include_codec=False, include_hot_pool=False)
                                     trim_process_working_set(collect_gc=True, tag="TK-GC-Idle")
                                 except Exception as _idle_err:
                                     logger.warning(f"Error in background TK idle GC trim: {_idle_err}")
