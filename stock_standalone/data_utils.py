@@ -3742,7 +3742,8 @@ def fetch_and_process(
                 print(".", end=' ')
                 continue
             else:
-                was_in_work_session = True
+                if cct.get_work_time():
+                    was_in_work_session = True
                 logger.info(f'start work : {cct.get_now_time()} get_work_time: {cct.get_work_time()} , START_INIT :{START_INIT} ')
 
             resample_ui = g_values.getkey("resample") or "d"

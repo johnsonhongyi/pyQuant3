@@ -3004,7 +3004,8 @@ class IPOSubnewDetectorDialog(QMainWindow):
     def _on_ipc_poll_and_heartbeat(self):
         """消费来自 ATS 跨进程一键发送过来的新代码，同步 IPC 数据并更新心跳"""
         is_trading, _ = self._check_is_trading_time()
-        desired_interval = 500 if is_trading else 5000
+        # 休市期改为 2000ms 轻量轮询（单次文件 stat 零 CPU 消耗），确保响应 ATS 跨进程一键清理不会超时
+        desired_interval = 500 if is_trading else 2000
         if self.ipc_timer.interval() != desired_interval:
             self.ipc_timer.setInterval(desired_interval)
 
@@ -3049,25 +3050,37 @@ class IPOSubnewDetectorDialog(QMainWindow):
                 self.close()
                 return
 
-        # 2.5 自适应响应 ATS 跨进程一键清理指令及 15:35 自身盘后定时瘦身（休市与盘中均生效）
+        # 2.5 自适应响应 ATS 跨进程一键清理指令、08:30+ 跨交易日重置及 15:35 自身盘后定时瘦身（休市与盘中均生效）
         try:
+            from datetime import datetime as _dt
+            now_dt = _dt.now()
+            today_str = now_dt.strftime("%Y-%m-%d")
+            now_hm = now_dt.hour * 100 + now_dt.minute
             if not hasattr(self, "_process_started_monotonic"):
                 self._process_started_monotonic = time.monotonic()
+            if not hasattr(self, "_active_session_date"):
+                self._active_session_date = today_str
             if is_trading:
                 self._saw_trading_session = True
+            if now_hm >= 830 and getattr(self, "_active_session_date", None) != today_str:
+                try:
+                    from ats.tdx_realtime_fetcher import TDXGlobalCachePool
+                    if TDXGlobalCachePool.is_trading_day(today_str):
+                        self._perform_ipo_premarket_rollover(today_str)
+                except Exception as e_ipo_roll:
+                    logger.debug(f"[IPODetector] premarket rollover check error: {e_ipo_roll}")
             if not getattr(self, "_ipo_trim_in_progress", False):
                 trim_req = pop_trim_memory_request()
                 if trim_req is not None:
+                    req_full = bool(trim_req.get("full_eod", not is_trading))
                     self._run_ipo_memory_cleanup(
-                        full_eod=bool(trim_req.get("full_eod", not is_trading)),
+                        full_eod=req_full,
                         req_id=str(trim_req.get("req_id") or ""),
                         tag="IPO-Detector-IPC",
+                        mark_eod_day=today_str if (req_full and not is_trading and now_hm >= 1535) else None,
                     )
                 elif not is_trading:
-                    from datetime import datetime as _dt
-                    now_dt = _dt.now()
-                    today_str = now_dt.strftime("%Y-%m-%d")
-                    if (now_dt.hour * 100 + now_dt.minute) >= 1535 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
+                    if now_hm >= 1535 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
                         from sys_utils import should_trigger_auto_eod_memory_cleanup
                         should_trim, _ = should_trigger_auto_eod_memory_cleanup(
                             started_at_monotonic=getattr(self, "_process_started_monotonic", 0.0),
@@ -3117,6 +3130,38 @@ class IPOSubnewDetectorDialog(QMainWindow):
                                     self._queue_table_render(self.signals_map[cd])
             except Exception as e_ipcdf:
                 logger.debug(f"从 IPC 获取实时行情异常: {e_ipcdf}")
+
+    def _perform_ipo_premarket_rollover(self, today_str: str, async_tdx_reset: bool = True) -> bool:
+        """IPO 超短检测子进程 08:30+ 跨交易日重置：清空昨日行情快照与盘后标记，后台滚动 TDX 缓存与连接池。"""
+        target_day = str(today_str)[:10]
+        if getattr(self, "_active_session_date", None) == target_day:
+            return False
+        self.ipc_df = None
+        self._eod_memory_trimmed_date = None
+        self._saw_trading_session = False
+        self._active_session_date = target_day
+
+        def _bg_ipo_tdx_reset():
+            try:
+                tdx_mod = sys.modules.get("ats.tdx_realtime_fetcher")
+                pool_cls = getattr(tdx_mod, "TDXGlobalCachePool", None) if tdx_mod is not None else None
+                pool = getattr(pool_cls, "_instance", None) if pool_cls is not None else None
+                if pool is not None and hasattr(pool, "premarket_rollover_for_new_day"):
+                    pool.premarket_rollover_for_new_day(target_day)
+                factory_cls = getattr(tdx_mod, "TDXConnectionPoolFactory", None) if tdx_mod is not None else None
+                fetcher = factory_cls.get_fetcher() if factory_cls is not None and hasattr(factory_cls, "get_fetcher") else None
+                if fetcher is not None and hasattr(fetcher, "reset_for_new_trading_day"):
+                    fetcher.reset_for_new_trading_day(retest=True)
+            except Exception as exc:
+                logger.warning(f"[IPODetector-Rollover] 后台 TDX 盘前重置异常: {exc}")
+
+        if async_tdx_reset:
+            import threading as _threading
+            _threading.Thread(target=_bg_ipo_tdx_reset, name="IPO_Premarket_TDX_Reset", daemon=True).start()
+        else:
+            _bg_ipo_tdx_reset()
+        logger.warning(f"🌅 [IPODetector-Rollover] 交易日 {target_day} 盘前跨日重置完成！")
+        return True
 
     def _run_ipo_memory_cleanup(
         self,
@@ -3197,6 +3242,7 @@ class IPOSubnewDetectorDialog(QMainWindow):
                 logger.warning(report["log_line"])
                 if mark_eod_day:
                     self._eod_memory_trimmed_date = mark_eod_day
+                    self._saw_trading_session = False
                 if req_id:
                     report_ipo_detector_trim_result(req_id, report)
             except Exception as exc:

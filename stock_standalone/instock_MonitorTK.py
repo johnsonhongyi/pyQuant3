@@ -4795,6 +4795,21 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 sel = getattr(self, "selector", None)
                 if sel is not None and hasattr(sel, "df_all_realtime"):
                     sel.df_all_realtime = None
+                # 盘后安全释放 MinuteKlineCache 衍生 TWAP 统计缓存（保留原始分钟K线以支持盘后图表查看，按需重算）
+                kc = getattr(self, "kline_cache", None)
+                if kc is None:
+                    rds_mod = sys.modules.get("realtime_data_service")
+                    if rds_mod is not None:
+                        kc = getattr(rds_mod, "_global_kline_cache", None)
+                if kc is not None and hasattr(kc, "_twap_stats_cache") and isinstance(kc._twap_stats_cache, dict):
+                    kc_lock = getattr(kc, "_lock", None)
+                    if kc_lock is not None:
+                        with kc_lock:
+                            details["twap_stats"] = len(kc._twap_stats_cache)
+                            kc._twap_stats_cache.clear()
+                    else:
+                        details["twap_stats"] = len(kc._twap_stats_cache)
+                        kc._twap_stats_cache.clear()
         except Exception as e_df:
             logger.debug(f"[{tag}] Auxiliary df cleanup error: {e_df}")
 
@@ -4886,6 +4901,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 return False
             self._run_memory_cleanup_core(full_eod=True, tag="TK-EOD")
             self._eod_memory_trimmed_date = target_day
+            self._saw_trading_session = False
             return True
         finally:
             lock.release()
@@ -9580,9 +9596,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         next_gc_interval_ms = 1800000
                     else:
                         from sys_utils import should_trigger_auto_eod_memory_cleanup
+                        # 盘后已完成过 EOD 清理或日常空闲巡检时，严格按真实内存水位门禁判定，杜绝整晚及周末每 30 分钟反复全代 GC
+                        idle_saw_session = (
+                            bool(getattr(self, "_saw_trading_session", False))
+                            and getattr(self, "_eod_memory_trimmed_date", None) != today_gc
+                        )
                         should_idle_trim, _ = should_trigger_auto_eod_memory_cleanup(
                             started_at_monotonic=getattr(self, "_process_started_monotonic", 0.0),
-                            saw_trading_session=bool(getattr(self, "_saw_trading_session", False)),
+                            saw_trading_session=idle_saw_session,
                             ws_threshold_mb=600.0,
                             priv_threshold_mb=800.0,
                             min_uptime_sec=300.0,

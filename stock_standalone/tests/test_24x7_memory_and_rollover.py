@@ -1005,3 +1005,84 @@ def test_auto_eod_gate_and_zero_cold_import_guard():
         d_empty = clear_loaded_heavy_caches(include_sina=True, include_tdx_static=False, include_codec=False, include_hot_pool=False)
     assert d_empty == {}
     assert _EmptySina.instantiated is False
+
+
+def test_ipo_premarket_rollover_and_post_eod_no_weekend_repeat():
+    """验证 IPO 子进程跨交易日重置、盘后清理后清零 _saw_trading_session 杜绝整晚/周末重复 GC，以及 SBC 跨日窗口刷新与 TWAP 缓存释放。"""
+    import time as _time
+    import datetime as _dt
+    import run_sbc
+    import instock_MonitorTK as tk_mod
+    from ats.ui.ipo_subnew_detector_dialog import IPOSubnewDetectorDialog
+
+    # 1) IPO 子进程跨交易日 rollover
+    fake_pool = MagicMock()
+    fake_fetcher = MagicMock()
+    fake_tdx_mod = types.SimpleNamespace(
+        TDXGlobalCachePool=types.SimpleNamespace(_instance=fake_pool),
+        TDXConnectionPoolFactory=types.SimpleNamespace(get_fetcher=lambda: fake_fetcher),
+    )
+    ipo_obj = types.SimpleNamespace(
+        ipc_df={"stale": 1},
+        _active_session_date="2026-12-11",
+        _eod_memory_trimmed_date="2026-12-11",
+        _saw_trading_session=True,
+    )
+    with patch.dict(sys.modules, {"ats.tdx_realtime_fetcher": fake_tdx_mod}):
+        rolled = IPOSubnewDetectorDialog._perform_ipo_premarket_rollover(ipo_obj, "2026-12-14", async_tdx_reset=False)
+    assert rolled is True
+    assert ipo_obj.ipc_df is None
+    assert ipo_obj._active_session_date == "2026-12-14"
+    assert ipo_obj._eod_memory_trimmed_date is None
+    assert ipo_obj._saw_trading_session is False
+    fake_pool.premarket_rollover_for_new_day.assert_called_once_with("2026-12-14")
+    fake_fetcher.reset_for_new_trading_day.assert_called_once_with(retest=True)
+
+    # 2) SBC 盘后 EOD 清理后清零 saw_trading_session，且跨日 rollover 通知活跃窗口刷新
+    st = {
+        "active_session_date": "2026-12-11",
+        "eod_trimmed_date": None,
+        "eod_trim_in_progress": False,
+        "started_monotonic": _time.monotonic() - 10.0,
+        "saw_trading_session": True,
+    }
+    with patch("ats.tdx_realtime_fetcher.is_trading_time", return_value=(False, "")), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool.is_trading_day", return_value=True), \
+         patch.object(run_sbc, "run_sbc_memory_cleanup", return_value={"ok": True}):
+        res_eod = run_sbc.sbc_24x7_maintenance_tick(state=st, now_dt=_dt.datetime(2026, 12, 11, 15, 40), async_tdx_reset=False)
+    assert res_eod == "eod_trimmed"
+    assert st["eod_trimmed_date"] == "2026-12-11"
+    assert st["saw_trading_session"] is False
+
+    with patch("ats.tdx_realtime_fetcher.is_trading_time", return_value=(False, "")), \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool.is_trading_day", return_value=True), \
+         patch.object(run_sbc, "_notify_open_sbc_windows_new_day", return_value=2) as mock_notify_win, \
+         patch("ats.tdx_realtime_fetcher.TDXGlobalCachePool._instance", None), \
+         patch("ats.tdx_realtime_fetcher.TDXConnectionPoolFactory.get_fetcher", return_value=None):
+        res_roll = run_sbc.sbc_24x7_maintenance_tick(state=st, now_dt=_dt.datetime(2026, 12, 14, 8, 35), async_tdx_reset=False)
+    assert res_roll == "premarket_rollover"
+    mock_notify_win.assert_called_once()
+
+    # 3) TK EOD 清理释放 MinuteKlineCache._twap_stats_cache 并清零 _saw_trading_session
+    gui = types.SimpleNamespace(
+        _eod_memory_trimmed_date=None,
+        _saw_trading_session=True,
+        _task_running=False,
+        _eod_step3_done_event=None,
+        racing_detector=None,
+        sector_bidding_panel=None,
+        proc=None,
+        global_values=None,
+        kline_cache=types.SimpleNamespace(_twap_stats_cache={"000001": (1, 2, 3, 4, ())}, _lock=threading.Lock()),
+    )
+    gui._collect_bidding_detectors = types.MethodType(tk_mod.StockMonitorApp._collect_bidding_detectors, gui)
+    gui._run_memory_cleanup_core = types.MethodType(tk_mod.StockMonitorApp._run_memory_cleanup_core, gui)
+    with patch("JohnsonUtil.commonTips.get_work_time", return_value=False), \
+         patch("sys_utils.get_process_memory_mb", side_effect=[(800.0, 900.0), (200.0, 300.0)]), \
+         patch("sys_utils.clear_loaded_heavy_caches", return_value={}), \
+         patch("sys_utils.trim_process_working_set", return_value={"collected": 10, "trimmed": True}):
+        ok_tk = tk_mod.StockMonitorApp._perform_eod_memory_cleanup(gui, "2026-12-11")
+    assert ok_tk is True
+    assert gui._saw_trading_session is False
+    assert gui.kline_cache._twap_stats_cache == {}
+    assert gui._last_memory_cleanup_report["details"]["twap_stats"] == 1

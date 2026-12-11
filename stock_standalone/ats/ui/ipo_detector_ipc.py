@@ -371,7 +371,7 @@ def _get_ipo_trim_paths() -> tuple:
     )
 
 
-def request_ipo_detector_memory_trim(full_eod: bool = True, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
+def request_ipo_detector_memory_trim(full_eod: bool = True, timeout: float = 8.5) -> Optional[Dict[str, Any]]:
     """
     自适应请求已存活的 IPO 超短检测子进程执行内存瘦身并等待其回传统计；
     使用独立请求/结果文件避免与心跳 IPC 文件读写冲突；若检测工具未启动则立即返回 None。

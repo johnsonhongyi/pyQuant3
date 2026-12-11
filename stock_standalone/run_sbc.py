@@ -683,6 +683,7 @@ def _poll_sbc_trim_request(req_path: Optional[str] = None, async_run: bool = Tru
                 _now_dt = _dt.now()
                 if (_now_dt.hour * 100 + _now_dt.minute) >= 1535:
                     _sbc_maint_state["eod_trimmed_date"] = _now_dt.strftime("%Y-%m-%d")
+                    _sbc_maint_state["saw_trading_session"] = False
             report["req_id"] = req_id
             tmp_res = res_path + ".tmp"
             with open(tmp_res, "w", encoding="utf-8") as out_fh:
@@ -699,6 +700,30 @@ def _poll_sbc_trim_request(req_path: Optional[str] = None, async_run: bool = Tru
     else:
         _run_and_reply()
     return True
+
+
+def _notify_open_sbc_windows_new_day() -> int:
+    """在 Qt 主线程错峰通知所有已打开的 SBC 窗口刷新新交易日分时视图（避免跨夜残留昨日图表）。"""
+    refreshed = 0
+    try:
+        from PyQt6.QtWidgets import QApplication
+        from PyQt6.QtCore import QTimer
+        from PyQt6.sip import isdeleted
+        app_inst = QApplication.instance()
+        if app_inst is None:
+            return 0
+        for idx, w in enumerate(list(QApplication.topLevelWidgets())):
+            if isdeleted(w) or getattr(w, "_is_closing", False):
+                continue
+            if hasattr(w, "reload_chart") and callable(w.reload_chart):
+                if hasattr(w, "_last_rendered_hash"):
+                    w._last_rendered_hash = None
+                if w.isVisible():
+                    QTimer.singleShot(idx * 250, lambda win=w: (not isdeleted(win) and win.reload_chart(is_timer_tick=True)))
+                    refreshed += 1
+    except Exception:
+        pass
+    return refreshed
 
 
 def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_tdx_reset: bool = True) -> str:
@@ -748,6 +773,7 @@ def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_t
         st["active_session_date"] = today_str
         st["eod_trimmed_date"] = None
         st["saw_trading_session"] = False
+        _notify_open_sbc_windows_new_day()
         return "premarket_rollover"
 
     if (
@@ -772,6 +798,7 @@ def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_t
             try:
                 run_sbc_memory_cleanup(full_eod=True, tag="SBC-Hold-EOD")
                 st["eod_trimmed_date"] = today_str
+                st["saw_trading_session"] = False
             finally:
                 st["eod_trim_in_progress"] = False
 

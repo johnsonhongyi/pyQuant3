@@ -3911,7 +3911,7 @@ class ATSMainWindow(QMainWindow):
                     def _trim_ipo_subproc():
                         try:
                             from ats.ui.ipo_detector_ipc import request_ipo_detector_memory_trim
-                            ipo_res = request_ipo_detector_memory_trim(full_eod=bool(full_eod), timeout=6.0)
+                            ipo_res = request_ipo_detector_memory_trim(full_eod=bool(full_eod), timeout=8.5)
                             if isinstance(ipo_res, dict):
                                 with sub_lock:
                                     sub_reports.append(ipo_res)
@@ -3923,7 +3923,7 @@ class ATSMainWindow(QMainWindow):
                     for _st in sub_threads:
                         _st.start()
                     for _st in sub_threads:
-                        _st.join(timeout=6.5)
+                        _st.join(timeout=9.0)
 
                     # 6. GC + WorkingSet 归还
                     trim_res = {}
@@ -3957,6 +3957,7 @@ class ATSMainWindow(QMainWindow):
                     logger.warning(report["log_line"])
                     if mark_eod_day:
                         self._eod_memory_trimmed_date = mark_eod_day
+                        self._saw_trading_session = False
                 except Exception as bg_exc:
                     logger.warning(f"[{tag}] 后台清理异常: {bg_exc}")
                     report = {
@@ -4107,7 +4108,8 @@ class ATSMainWindow(QMainWindow):
                 if hasattr(cde, "clear_caches"):
                     cde.clear_caches(include_summary=True)
                 else:
-                    with getattr(cde, "_cache_lock", threading.RLock()):
+                    import threading as _cde_thr
+                    with getattr(cde, "_cache_lock", _cde_thr.RLock()):
                         if hasattr(cde, "_cached_report") and isinstance(cde._cached_report, dict):
                             cde._cached_report.clear()
                         if hasattr(cde, "_cached_time"):
