@@ -527,6 +527,65 @@ def _has_battery() -> bool:
         return False
 
 
+# ==============================================================================
+# 电池养护模式（自适应检测：联想 EnergyDrv 直控，非联想/台式机自动标记不支持并置灰）
+# ==============================================================================
+_ENERGY_DRV_PATH = r"\\.\EnergyDrv"
+_IOCTL_ENERGY_BATTERY = 0x831020F8
+_CONSERVATION_BIT = 1 << 5
+
+
+def _energy_drv_ioctl(in_val: int) -> Optional[int]:
+    """向 \\.\\EnergyDrv 发送电池模式 IOCTL(0x831020F8)，不支持或失败时返回 None"""
+    if sys.platform != "win32":
+        return None
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.CreateFileW(_ENERGY_DRV_PATH, 0xC0000000, 3, None, 3, 0, None)
+        invalid = ctypes.c_void_p(-1).value
+        if not h or h == invalid:
+            return None
+        try:
+            in_b = wintypes.DWORD(int(in_val))
+            out_b = wintypes.DWORD(0)
+            ret = wintypes.DWORD(0)
+            ok = k32.DeviceIoControl(
+                h, _IOCTL_ENERGY_BATTERY,
+                ctypes.byref(in_b), 4, ctypes.byref(out_b), 4, ctypes.byref(ret), None
+            )
+            return int(out_b.value) if ok else None
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return None
+
+
+def get_conservation_mode(has_battery_fn: Callable[[], bool] = _has_battery,
+                          ioctl_fn: Callable[[int], Optional[int]] = _energy_drv_ioctl) -> Dict[str, Any]:
+    """自适应检测当前主机是否支持电池养护模式及其开关状态"""
+    if not has_battery_fn():
+        return {"supported": False, "enabled": False, "reason": "当前主机无电池(台式机)，不支持"}
+    raw = ioctl_fn(0xFF)
+    if raw is None:
+        return {"supported": False, "enabled": False, "reason": "未检测到联想 EnergyDrv 驱动(非联想机型或未装驱动)"}
+    return {"supported": True, "enabled": bool(raw & _CONSERVATION_BIT), "raw": raw, "reason": ""}
+
+
+def set_conservation_mode(enable: bool,
+                          has_battery_fn: Callable[[], bool] = _has_battery,
+                          ioctl_fn: Callable[[int], Optional[int]] = _energy_drv_ioctl) -> Tuple[bool, str]:
+    """设置电池养护模式（0x03 开启 / 0x05 关闭）并回读校验"""
+    st = get_conservation_mode(has_battery_fn=has_battery_fn, ioctl_fn=ioctl_fn)
+    if not st["supported"]:
+        return False, st["reason"]
+    if ioctl_fn(0x03 if enable else 0x05) is None:
+        return False, "写入 EnergyDrv 失败"
+    after = get_conservation_mode(has_battery_fn=has_battery_fn, ioctl_fn=ioctl_fn)
+    if after["supported"] and after["enabled"] == bool(enable):
+        return True, f"电池养护模式已{'开启' if enable else '关闭'}"
+    return False, f"指令已发送，但状态未按预期变更(当前={after.get('enabled')})"
+
+
 def detect_platform() -> Dict[str, Any]:
     """识别平台特征，用于自适应推荐"""
     vendor = detect_cpu_vendor()
@@ -605,7 +664,12 @@ def platform_advice(pf: Dict[str, Any]) -> List[str]:
     if pf.get("dgpu"):
         tips.append("检测到独立显卡(" + "、".join(pf["dgpu"]) + ")：若外接显示器直连独显，独显无法断电；否则建议在厂商软件/BIOS 中选「混合/集显」模式。")
     if pf.get("laptop"):
-        tips.append("笔记本 7x24 插电运行：建议在厂商软件开启电池保养/限充模式(约 80%)，减少满电发热与电池老化。")
+        cm = get_conservation_mode()
+        if cm["supported"]:
+            tips.append("笔记本 7x24 插电运行：本机支持直接控制电池养护模式（当前："
+                        + ("已开启" if cm["enabled"] else "未开启") + "），可在电源计划面板直接一键开关。")
+        else:
+            tips.append("笔记本 7x24 插电运行：当前机型不支持联想 EnergyDrv 直控接口（如需限充请使用对应品牌官方工具，部分旧机型不支持此硬件功能）。")
     else:
         tips.append("台式机：DC(电池)侧设置不起作用，仅 AC 值会生效。")
     tips.append("7x24 服务型机器：不建议把无线网卡设为最大节电，也不建议开启睡眠/混合睡眠。")
@@ -816,6 +880,14 @@ if _HAS_QT:
             h2.addWidget(b_opt)
             h2.addStretch(1)
             v2.addLayout(h2)
+            hb_bat = QHBoxLayout()
+            self.chk_conservation = QCheckBox("🔋 开启电池养护模式(限充保护电池，7x24 插电推荐)")
+            self.chk_conservation.clicked.connect(self._on_toggle_conservation)
+            self.lbl_conservation = QLabel()
+            self.lbl_conservation.setStyleSheet("color:#94a3b8;")
+            hb_bat.addWidget(self.chk_conservation)
+            hb_bat.addWidget(self.lbl_conservation, 1)
+            v2.addLayout(hb_bat)
             lay.addWidget(g2)
 
             g3 = QGroupBox("③ 自动切换")
@@ -909,6 +981,29 @@ if _HAS_QT:
             for b in list_backups():
                 self.lst_backups.addItem(f"{b.get('time','')}  {b.get('name','')}  [{b.get('vendor','')}]  {b.get('note','')}")
                 self.lst_backups.item(self.lst_backups.count() - 1).setData(Qt.ItemDataRole.UserRole, b.get("path"))
+            self._refresh_conservation_ui()
+
+        def _refresh_conservation_ui(self):
+            cm = get_conservation_mode()
+            self.chk_conservation.blockSignals(True)
+            if cm["supported"]:
+                self.chk_conservation.setEnabled(True)
+                self.chk_conservation.setStyleSheet("color:#e2e8f0;")
+                self.chk_conservation.setChecked(bool(cm["enabled"]))
+                self.lbl_conservation.setText("状态：已开启（限充保护中）" if cm["enabled"] else "状态：未开启（可充至 100%）")
+                self.lbl_conservation.setStyleSheet("color:#4ade80;" if cm["enabled"] else "color:#fbbf24;")
+            else:
+                self.chk_conservation.setEnabled(False)
+                self.chk_conservation.setChecked(False)
+                self.chk_conservation.setStyleSheet("color:#64748b;")
+                self.lbl_conservation.setText(f"不支持（{cm['reason']}）")
+                self.lbl_conservation.setStyleSheet("color:#64748b;")
+            self.chk_conservation.blockSignals(False)
+
+        def _on_toggle_conservation(self, checked: bool):
+            ok, msg = set_conservation_mode(bool(checked))
+            self._log(("✅ " if ok else "❌ ") + msg)
+            self._refresh_conservation_ui()
 
         def _open_optimizer(self):
             def created(prof, guid):

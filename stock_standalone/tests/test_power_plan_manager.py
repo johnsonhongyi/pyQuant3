@@ -136,5 +136,40 @@ class TestOptimizer(unittest.TestCase):
         self.assertIsNotNone(cur["cpu_max"])
 
 
+class TestConservationMode(unittest.TestCase):
+    def test_desktop_no_battery_unsupported(self):
+        st = ppm.get_conservation_mode(has_battery_fn=lambda: False, ioctl_fn=lambda x: 0x20)
+        self.assertFalse(st["supported"])
+        self.assertIn("无电池", st["reason"])
+
+    def test_non_lenovo_laptop_unsupported(self):
+        st = ppm.get_conservation_mode(has_battery_fn=lambda: True, ioctl_fn=lambda x: None)
+        self.assertFalse(st["supported"])
+        self.assertIn("EnergyDrv", st["reason"])
+        ok, msg = ppm.set_conservation_mode(True, has_battery_fn=lambda: True, ioctl_fn=lambda x: None)
+        self.assertFalse(ok)
+
+    def test_lenovo_toggle_on_and_off(self):
+        reg = {"val": 0x10860a04}
+        def fake_ioctl(cmd):
+            if cmd == 0xFF:
+                return reg["val"]
+            if cmd == 0x03:
+                reg["val"] |= (1 << 5)
+                return 0
+            if cmd == 0x05:
+                reg["val"] &= ~(1 << 5)
+                return 0
+            return None
+
+        self.assertFalse(ppm.get_conservation_mode(lambda: True, fake_ioctl)["enabled"])
+        ok, _ = ppm.set_conservation_mode(True, lambda: True, fake_ioctl)
+        self.assertTrue(ok)
+        self.assertTrue(ppm.get_conservation_mode(lambda: True, fake_ioctl)["enabled"])
+        ok2, _ = ppm.set_conservation_mode(False, lambda: True, fake_ioctl)
+        self.assertTrue(ok2)
+        self.assertFalse(ppm.get_conservation_mode(lambda: True, fake_ioctl)["enabled"])
+
+
 if __name__ == "__main__":
     unittest.main()
