@@ -34,9 +34,12 @@ APP_PROFILE_LOGIN_KEY = "__app_last_login_username"
 # Antigravity App 的真实 OAuth 会话由 Windows Credential Manager 提供给
 # LanguageServer。JSON / state.vscdb 只是辅助状态，不能单独代表切换成功。
 APP_CREDENTIAL_TARGET = "gemini:antigravity"
+APP_CREDENTIAL_TARGET_UNIFIED = "gemini:antigravity-unified"
+APP_CREDENTIAL_TARGETS = (APP_CREDENTIAL_TARGET_UNIFIED, APP_CREDENTIAL_TARGET)
 APP_PROFILE_CRED_BLOB_KEY = "__app_credential_dpapi_b64"
 APP_PROFILE_CRED_USER_KEY = "__app_credential_username"
 APP_PROFILE_CRED_PERSIST_KEY = "__app_credential_persist"
+APP_PROFILE_CRED_TARGET_KEY = "__app_credential_target"
 APP_PROFILE_VERIFIED_KEY = "__app_live_verified"
 
 # 2. 编辑器集成环境 Antigravity IDE
@@ -123,8 +126,12 @@ def _capture_app_credential_snapshot() -> dict:
     raw_bytes = None
     username = ""
     persist = 2
+    matched_target = ""
 
     # 1. 优先使用 Windows 原生 Advapi32.dll CredReadW (对 PyInstaller 打包环境 100% 免疫，无需任何外部依赖)
+    # 依次尝试新版 (gemini:antigravity-unified) 与旧版 (gemini:antigravity) 凭据目标
+    advapi32 = None
+    CREDENTIALW_READ = None
     try:
         advapi32 = ctypes.WinDLL("Advapi32.dll", use_last_error=True)
 
@@ -150,41 +157,54 @@ def _capture_app_credential_snapshot() -> dict:
         ]
         advapi32.CredReadW.restype = wintypes.BOOL
         advapi32.CredFree.argtypes = [ctypes.c_void_p]
-
-        pcred = ctypes.POINTER(CREDENTIALW_READ)()
-        if advapi32.CredReadW(APP_CREDENTIAL_TARGET, 1, 0, ctypes.byref(pcred)):
-            cred = pcred.contents
-            raw_bytes = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
-            username = str(cred.UserName or "")
-            persist = int(cred.Persist or 2)
-            advapi32.CredFree(pcred)
-        else:
-            last_err = ctypes.get_last_error()
-            logger.debug(f"Advapi32.CredReadW 返回 False (GetLastError={last_err})")
     except Exception as e:
-        logger.debug(f"Advapi32.CredReadW 读取凭据异常: {e}")
+        logger.debug(f"初始化 Advapi32.CredReadW 失败: {e}")
+        advapi32 = None
 
-    # 2. 备用路径：如果 ctypes 读取失败，尝试通过 win32cred 读取
-    if not raw_bytes:
-        try:
-            import win32cred
-            cred = win32cred.CredRead(
-                APP_CREDENTIAL_TARGET, win32cred.CRED_TYPE_GENERIC, 0
-            )
-            blob = cred.get("CredentialBlob")
-            if isinstance(blob, str):
-                raw_bytes = blob.encode("utf-16-le")
-            elif isinstance(blob, memoryview):
-                raw_bytes = blob.tobytes()
-            elif blob:
-                raw_bytes = bytes(blob)
-            username = str(cred.get("UserName") or "")
-            persist = int(cred.get("Persist") or 2)
-        except Exception as e:
-            logger.debug(f"win32cred.CredRead 备用读取失败: {e}")
+    for target in APP_CREDENTIAL_TARGETS:
+        if advapi32 is not None and CREDENTIALW_READ is not None:
+            try:
+                pcred = ctypes.POINTER(CREDENTIALW_READ)()
+                if advapi32.CredReadW(target, 1, 0, ctypes.byref(pcred)):
+                    cred = pcred.contents
+                    raw_bytes = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
+                    username = str(cred.UserName or "")
+                    persist = int(cred.Persist or 2)
+                    matched_target = target
+                    advapi32.CredFree(pcred)
+                    break
+                else:
+                    last_err = ctypes.get_last_error()
+                    logger.debug(f"Advapi32.CredReadW({target}) 返回 False (GetLastError={last_err})")
+            except Exception as e:
+                logger.debug(f"Advapi32.CredReadW({target}) 读取凭据异常: {e}")
+
+        # 2. 备用路径：如果 ctypes 读取失败，尝试通过 win32cred 读取
+        if not raw_bytes:
+            try:
+                import win32cred
+                cred = win32cred.CredRead(
+                    target, win32cred.CRED_TYPE_GENERIC, 0
+                )
+                blob = cred.get("CredentialBlob")
+                if isinstance(blob, str):
+                    raw_bytes = blob.encode("utf-16-le")
+                elif isinstance(blob, memoryview):
+                    raw_bytes = blob.tobytes()
+                elif blob:
+                    raw_bytes = bytes(blob)
+                username = str(cred.get("UserName") or "")
+                persist = int(cred.get("Persist") or 2)
+                if raw_bytes:
+                    matched_target = target
+                    break
+            except Exception as e:
+                logger.debug(f"win32cred.CredRead({target}) 备用读取失败: {e}")
 
     if not raw_bytes:
-        logger.warning(f"读取 Antigravity Windows 安全凭据失败: 未能从系统凭据管理器读取到 {APP_CREDENTIAL_TARGET}")
+        logger.warning(
+            f"读取 Antigravity Windows 安全凭据失败: 未能从系统凭据管理器读取到 {' / '.join(APP_CREDENTIAL_TARGETS)}"
+        )
         return {}
 
     # 3. 使用 Windows 原生 Crypt32.dll CryptProtectData 进行 DPAPI 加密 (打包安全且无需 pywin32 模块依赖)
@@ -234,6 +254,7 @@ def _capture_app_credential_snapshot() -> dict:
         APP_PROFILE_CRED_BLOB_KEY: base64.b64encode(protected_bytes).decode("ascii"),
         APP_PROFILE_CRED_USER_KEY: username,
         APP_PROFILE_CRED_PERSIST_KEY: persist,
+        APP_PROFILE_CRED_TARGET_KEY: matched_target or APP_CREDENTIAL_TARGET,
     }
 
 
@@ -370,9 +391,18 @@ def _restore_app_credential_snapshot(profile: dict) -> bool:
         logger.error("解密 Antigravity App 安全凭据失败: DPAPI 未能解密数据")
         return False
 
+    username = profile.get(APP_PROFILE_CRED_USER_KEY, "")
+    target = str(profile.get(APP_PROFILE_CRED_TARGET_KEY) or "").strip()
+    if not target:
+        target = (
+            APP_CREDENTIAL_TARGET_UNIFIED
+            if username == "antigravity-unified"
+            else APP_CREDENTIAL_TARGET
+        )
+
     return _write_generic_credential_blob(
-        APP_CREDENTIAL_TARGET,
-        profile.get(APP_PROFILE_CRED_USER_KEY, ""),
+        target,
+        username,
         blob,
         int(profile.get(APP_PROFILE_CRED_PERSIST_KEY, 2) or 2),
     )
@@ -1221,13 +1251,13 @@ def backup_current_app_account(accounts_dir: str = ACCOUNTS_DIR) -> tuple:
     if not credential_snapshot:
         return False, (
             f"已在线确认 {mask_email(email)}，但未能读取系统安全凭据 "
-            f"{APP_CREDENTIAL_TARGET}，因此不能建立可恢复的 App Profile。"
+            f"{' / '.join(APP_CREDENTIAL_TARGETS)}，因此不能建立可恢复的 App Profile。"
         ), None
 
     cred_email = _extract_credential_id_token_email(credential_snapshot)
     if cred_email and cred_email != email:
         return False, (
-            f"系统凭据 {APP_CREDENTIAL_TARGET} 属于 {mask_email(cred_email)}，"
+            f"系统凭据 {credential_snapshot.get(APP_PROFILE_CRED_TARGET_KEY) or APP_CREDENTIAL_TARGET} 属于 {mask_email(cred_email)}，"
             f"与当前识别账户 {mask_email(email)} 不一致，已拒绝交叉备份污染。"
         ), None
 
