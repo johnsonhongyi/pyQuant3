@@ -5416,14 +5416,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             # ⭐ STEP 1: 停止动力源 / 设置全局退出标志
             # =========================================================
             try:
+                if hasattr(self, "status_var") and self.status_var is not None:
+                    self.status_var.set("正在保存退出数据...")
+                    self.update_idletasks()
+            except Exception:
+                pass
+            try:
                 self.stop_refresh()  # 设置 refresh_flag = False，切断主数据刷新循环
-                
-                # 🚀 [NEW] Backup V-Reversal consolidation state to GZ on exit
-                if hasattr(self, 'realtime_service') and hasattr(self.realtime_service, 'kline_cache'):
-                    try:
-                        self.realtime_service.kline_cache.backup_consolidation_state_to_gz()
-                    except Exception as e:
-                        logger.error(f"[V-Reversal Backup Error] {e}")
             except Exception:
                 pass
 
@@ -5456,21 +5455,16 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             # =========================================================
 
             # ---------------------------------------------------------
-            # 2.1 停止后台数据获取进程 (proc)
+            # 2.1 通知后台数据获取进程 (proc) 退出（等待与回收移至后台归档线程，避免阻塞 UI 主线程）
             # ---------------------------------------------------------
-            if hasattr(self, "proc") and self.proc is not None and self.proc.is_alive():
+            proc_to_stop = getattr(self, "proc", None)
+            if proc_to_stop is not None and proc_to_stop.is_alive():
                 print("正在停止后台数据获取进程 (proc)...")
                 if hasattr(self, 'refresh_flag'):
                     self.refresh_flag.value = False
                 if hasattr(self, 'global_values'):
                     try: self.global_values.setkey('state', 'EXIT')
                     except: pass
-                self.proc.join(timeout=3)
-                if self.proc.is_alive():
-                    self.proc.terminate()
-                    self.proc.join(timeout=1)
-                if self.proc.is_alive():
-                    self.proc.kill()
             self.proc = None
             if getattr(self, '_ordered_delivery_enabled', False):
                 lock = getattr(self, '_market_business_results_lock', None)
@@ -5515,19 +5509,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     if now_time > 1500:
                         strategy._save_monitors()
                         logger.info("[on_close] strategy._save_monitors SAVE OK")
-
-                    logger.info("正在停止 StockLiveStrategy...")
-                    strategy.stop()
-
                 except Exception as e:
-                    logger.error(f"Error stopping live_strategy: {e}")
+                    logger.error(f"Error saving live_strategy monitors: {e}")
 
-            try:
-                from alert_manager import get_alert_manager
-                print("正在停止语音报警引擎...")
-                get_alert_manager().stop()
-            except Exception:
-                pass
+            # 语音报警引擎停止（含最长 2s worker.join）移至后台退出线程，避免阻塞 UI 主线程
 
             if hasattr(self, 'sender') and self.sender:
                 try:
@@ -5662,83 +5647,26 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             df_close = getattr(self, 'df_all', None)
 
             # =========================================================
-            # ⭐ STEP 3: 停止所有子进程
+            # ⭐ STEP 3: 通知子进程退出（阻塞等待移至后台归档线程，防止 Windows 判定未响应）
             # =========================================================
-
-            # ---------------------------------------------------------
-            # 3.1 停止 Qt 可视化子进程
-            # ---------------------------------------------------------
             if hasattr(self, 'viz_lifecycle_flag'):
                 self.viz_lifecycle_flag.value = False
 
             qtz_proc = getattr(self, 'qt_process', None)
-            if qtz_proc and qtz_proc.is_alive():
-                print("正在停止 Qt 可视化子进程 (qt_process)...")
-                qtz_proc.join(timeout=1.5)
-
-                if qtz_proc.is_alive():
-                    qtz_proc.terminate()
-
             self.qt_process = None
 
-            # ---------------------------------------------------------
-            # 3.2 停止赛马回测进程
-            # ---------------------------------------------------------
-            if hasattr(self, 'backtest_process') and self.backtest_process and self.backtest_process.is_alive():
-                logger.info("正在停止赛马回测进程 (backtest_process)...")
-
-                if hasattr(self, '_backtest_quit_event'):
-                    self._backtest_quit_event.set()
-                    self.backtest_process.join(timeout=8)
-
-                if self.backtest_process.is_alive():
-                    self.backtest_process.terminate()
-
+            backtest_proc = getattr(self, 'backtest_process', None)
+            if backtest_proc and backtest_proc.is_alive() and hasattr(self, '_backtest_quit_event'):
+                self._backtest_quit_event.set()
             self.backtest_process = None
 
-            # ---------------------------------------------------------
-            # 3.3 停止 DNA 审计 / 联动系统
-            # ---------------------------------------------------------
-            try:
-                import bidding_racing_panel
+            rt_service = getattr(self, "realtime_service", None)
+            self.realtime_service = None
+            self.global_dict = None
+            self.manager_dict = None
+            sync_mgr = getattr(self, '_sync_manager', None)
+            self._sync_manager = None
 
-                dna_proc = getattr(
-                    bidding_racing_panel,
-                    '_DNA_AUDIT_PROCESS',
-                    None
-                )
-
-                if dna_proc and dna_proc.is_alive():
-                    logger.info("正在停止 DNA 审计后台进程...")
-                    dna_proc.terminate()
-
-                if hasattr(self, 'link_manager') and self.link_manager is not None:
-                    print("正在停止系统联动进程 (Linkage)...")
-                    self.link_manager.stop()
-
-            except Exception:
-                pass
-
-            # =========================================================
-            # ⭐ STEP 4: 停止 Manager / Queue / Pipe
-            # =========================================================
-
-            # ---------------------------------------------------------
-            # 4.1 保存 K 线缓存（依赖 Manager）
-            # ---------------------------------------------------------
-            if hasattr(self, "realtime_service") and self.realtime_service:
-                try:
-                    logger.info("正在执行 MinuteKlineCache 退出保存...")
-                    self.realtime_service.stop()
-                except Exception:
-                    pass
-
-            # ---------------------------------------------------------
-            # 4.2 清理 Pipe / Queue / SyncManager
-            # ---------------------------------------------------------
-            logger.info("正在清理资源管道与 SyncManager...")
-
-            # 🚀 [NEW] Stop and join IPC worker thread before closing connection pipes
             if hasattr(self, '_ipc_worker_stop') and self._ipc_worker_stop is not None:
                 self._ipc_worker_stop.set()
             if hasattr(self, '_ipc_task_queue') and self._ipc_task_queue is not None:
@@ -5746,43 +5674,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     self._ipc_task_queue.put(None, block=False)
                 except Exception:
                     pass
-            if hasattr(self, '_ipc_worker_thread') and self._ipc_worker_thread is not None:
-                if self._ipc_worker_thread.is_alive():
-                    try:
-                        self._ipc_worker_thread.join(timeout=0.8)
-                        logger.info("🛑 [on_close] IPC worker thread joined successfully.")
-                    except Exception as ex:
-                        logger.warning(f"Failed to join IPC worker thread: {ex}")
-
-            if hasattr(self, 'viz_conn') and self.viz_conn:
-                try:
-                    self.viz_conn[0].close()
-                    self.viz_conn[1].close()
-                except Exception:
-                    pass
-
-            self.realtime_service = None
-            self.global_dict = None
-            self.manager_dict = None
-
-            # 🛡️ [NEW] 强力切断对 SyncManager 的并发访问，实现安全隔离瞬间降级，根治 0xc000001d 退出崩溃
-            try:
-                cct.GlobalValues._manager_dead = True
-                cct.GlobalValues._global_dict = {}
-            except Exception:
-                pass
-
-            # ---------------------------------------------------------
-            # 4.3 关闭 SyncManager
-            # ---------------------------------------------------------
-            if hasattr(self, '_sync_manager') and self._sync_manager:
-                try:
-                    logger.info("正在关闭 SyncManager...")
-                    self._sync_manager.shutdown()
-                except Exception as e:
-                    logger.debug(f"SyncManager shutdown error: {e}")
-                self._sync_manager = None
-
+            ipc_worker_thread = getattr(self, '_ipc_worker_thread', None)
+            viz_conn = getattr(self, 'viz_conn', None)
+            link_mgr = getattr(self, 'link_manager', None)
             self.queue = None
 
             # =========================================================
@@ -5843,10 +5737,105 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             except Exception as e:
                 logger.debug(f"Qt UI cleanup error: {e}")
 
-            # GUI/工作进程已经停止；归档在后台执行，主线程只等待完成通知。
+            # GUI/工作进程已经停止；阻塞式进程回收、策略停止与物理归档在后台执行，主线程保持消息循环响应。
             archive_done = threading.Event()
             def save_shutdown_archives(paths=tuple(archive_paths), close_frame=df_close):
                 try:
+                    if proc_to_stop is not None:
+                        try:
+                            if proc_to_stop.is_alive():
+                                proc_to_stop.join(timeout=3)
+                            if proc_to_stop.is_alive():
+                                proc_to_stop.terminate()
+                                proc_to_stop.join(timeout=1)
+                            if proc_to_stop.is_alive():
+                                proc_to_stop.kill()
+                        except Exception as e:
+                            logger.warning(f"Error stopping DataFetchProcess: {e}")
+
+                    try:
+                        from alert_manager import get_alert_manager
+                        print("正在停止语音报警引擎...")
+                        get_alert_manager().stop()
+                    except Exception as e:
+                        logger.debug(f"Error stopping AlertManager: {e}")
+
+                    if strategy is not None:
+                        try:
+                            logger.info("正在停止 StockLiveStrategy...")
+                            strategy.stop()
+                        except Exception as e:
+                            logger.error(f"Error stopping live_strategy: {e}")
+
+                    if qtz_proc is not None:
+                        try:
+                            if qtz_proc.is_alive():
+                                print("正在停止 Qt 可视化子进程 (qt_process)...")
+                                qtz_proc.join(timeout=1.5)
+                            if qtz_proc.is_alive():
+                                qtz_proc.terminate()
+                        except Exception as e:
+                            logger.warning(f"Error stopping qt_process: {e}")
+
+                    if backtest_proc is not None:
+                        try:
+                            if backtest_proc.is_alive():
+                                logger.info("正在停止赛马回测进程 (backtest_process)...")
+                                backtest_proc.join(timeout=8)
+                            if backtest_proc.is_alive():
+                                backtest_proc.terminate()
+                        except Exception as e:
+                            logger.warning(f"Error stopping backtest_process: {e}")
+
+                    try:
+                        import bidding_racing_panel
+                        dna_proc = getattr(bidding_racing_panel, '_DNA_AUDIT_PROCESS', None)
+                        if dna_proc and dna_proc.is_alive():
+                            logger.info("正在停止 DNA 审计后台进程...")
+                            dna_proc.terminate()
+                        if link_mgr is not None:
+                            print("正在停止系统联动进程 (Linkage)...")
+                            link_mgr.stop()
+                    except Exception:
+                        pass
+
+                    if rt_service is not None:
+                        if hasattr(rt_service, 'kline_cache'):
+                            try:
+                                rt_service.kline_cache.backup_consolidation_state_to_gz()
+                            except Exception as e:
+                                logger.error(f"[V-Reversal Backup Error] {e}")
+                        try:
+                            logger.info("正在执行 MinuteKlineCache 退出保存...")
+                            rt_service.stop()
+                        except Exception:
+                            pass
+
+                    logger.info("正在清理资源管道与 SyncManager...")
+                    if ipc_worker_thread is not None and ipc_worker_thread.is_alive():
+                        try:
+                            ipc_worker_thread.join(timeout=0.8)
+                            logger.info("🛑 [on_close] IPC worker thread joined successfully.")
+                        except Exception as ex:
+                            logger.warning(f"Failed to join IPC worker thread: {ex}")
+                    if viz_conn:
+                        try:
+                            viz_conn[0].close()
+                            viz_conn[1].close()
+                        except Exception:
+                            pass
+                    try:
+                        cct.GlobalValues._manager_dead = True
+                        cct.GlobalValues._global_dict = {}
+                    except Exception:
+                        pass
+                    if sync_mgr is not None:
+                        try:
+                            logger.info("正在关闭 SyncManager...")
+                            sync_mgr.shutdown()
+                        except Exception as e:
+                            logger.debug(f"SyncManager shutdown error: {e}")
+
                     deadline = time.monotonic() + 60.0
                     logger.info("正在后台执行物理存档（独立预算 60 秒）...")
                     for archive_path, prefix in paths:

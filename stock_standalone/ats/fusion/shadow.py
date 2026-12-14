@@ -1160,6 +1160,7 @@ class FusionShadow:
         from ats.fusion.hot_pool import (
             HOT_POOL_SHUTDOWN_TIMEOUT,
             flush_hot_pool_saves,
+            is_snapshot_worker_alive,
             save_hot_pool_shutdown_snapshot,
             save_hot_pool_state_async,
         )
@@ -1168,10 +1169,15 @@ class FusionShadow:
             if not settled:
                 logger.error("[fusion] 热榜帧尚未退出；该帧结束时将补交最终状态")
             has_final_state = bool(self.hot_pool.current_trade_date and self.hot_pool.last_valid_ts > 0)
-            if has_final_state:
+            worker_alive = is_snapshot_worker_alive()
+            if has_final_state and worker_alive:
                 save_hot_pool_state_async(self.hot_pool, self._log_dir)
-            if not flush_hot_pool_saves(timeout=HOT_POOL_SHUTDOWN_TIMEOUT):
-                if has_final_state and save_hot_pool_shutdown_snapshot(self.hot_pool, self._log_dir):
+            try:
+                flushed = flush_hot_pool_saves(timeout=HOT_POOL_SHUTDOWN_TIMEOUT, allow_spawn=worker_alive)
+            except TypeError:
+                flushed = flush_hot_pool_saves(timeout=HOT_POOL_SHUTDOWN_TIMEOUT)
+            if has_final_state and (not worker_alive or not flushed):
+                if save_hot_pool_shutdown_snapshot(self.hot_pool, self._log_dir):
                     logger.info("[fusion] 热榜退出检查点已补写到本地: %s", self._log_dir)
                 else:
                     logger.error("[fusion] 热榜退出检查点未确认本地持久化")

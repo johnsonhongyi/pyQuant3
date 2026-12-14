@@ -3068,7 +3068,7 @@ def _continue_hot_pool_saves(future):
             _last_save_future.add_done_callback(_continue_hot_pool_saves)
 
 
-def flush_hot_pool_saves(timeout=5.0):
+def flush_hot_pool_saves(timeout=5.0, allow_spawn: bool = True):
     """Drain the latest pending state, including one retry after a failed write, and mirror RAMDisk to SSD on exit."""
     global _last_save_future, _FORCE_LOCAL_MIRROR
     deadline = time.monotonic() + timeout
@@ -3077,10 +3077,17 @@ def flush_hot_pool_saves(timeout=5.0):
         drained_ok = False
         for _ in range(2):
             with _SAVE_DISPATCH_LOCK:
-                if _pending_hot_pool_saves and (_last_save_future is None or _last_save_future.done()):
-                    _last_save_future = _hot_pool_writer_executor.submit(_drain_hot_pool_saves)
-                    _last_save_future.add_done_callback(_continue_hot_pool_saves)
-                future = _last_save_future
+                if not allow_spawn and not is_snapshot_worker_alive():
+                    if _last_save_future is None or _last_save_future.done():
+                        _pending_hot_pool_saves.clear()
+                        future = None
+                    else:
+                        future = _last_save_future
+                else:
+                    if _pending_hot_pool_saves and (_last_save_future is None or _last_save_future.done()):
+                        _last_save_future = _hot_pool_writer_executor.submit(_drain_hot_pool_saves)
+                        _last_save_future.add_done_callback(_continue_hot_pool_saves)
+                    future = _last_save_future
             if future is None:
                 drained_ok = True
                 break
@@ -3109,6 +3116,13 @@ def flush_hot_pool_saves(timeout=5.0):
         _FORCE_LOCAL_MIRROR = False
 
 
+def is_snapshot_worker_alive() -> bool:
+    """Return True if the persistent snapshot worker subprocess is currently running."""
+    from ats.snapshot_codec import client
+    proc = getattr(client, "process", None)
+    return proc is not None and proc.poll() is None
+
+
 def save_hot_pool_shutdown_snapshot(state: HotPoolState, log_dir: Optional[str] = None) -> bool:
     """Commit a full local checkpoint when the exit drain or RAMDisk mirror fails."""
     from ats.snapshot_codec import commit_snapshot, freeze_state_parts, thaw
@@ -3119,9 +3133,20 @@ def save_hot_pool_shutdown_snapshot(state: HotPoolState, log_dir: Optional[str] 
     try:
         captured_ns = time.time_ns()
         frozen, codec, _ = freeze_state_parts(state)
+        content_digest = (
+            frozen.content_digest
+            if hasattr(frozen, "content_digest")
+            else hashlib.blake2b(frozen, digest_size=16).hexdigest()
+        )
         data = thaw(frozen, codec)
         del frozen
-        result = commit_snapshot(data, local_dir, _is_running_pytest(), captured_ns=captured_ns)
+        result = commit_snapshot(
+            data,
+            local_dir,
+            _is_running_pytest(),
+            content_digest=content_digest,
+            captured_ns=captured_ns,
+        )
         if not result.get("success"):
             logger.warning("[HotPool] 退出本地补写未提交: %s", result.get("error", "unknown"))
             return False

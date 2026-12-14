@@ -145,8 +145,20 @@ class BufferedRamLogHandler(RotatingFileHandler):
 
             if not self._runtime_ready:
                 # Deferred import avoids LoggerFactory/commonTips initialization cycles.
+                import multiprocessing as mp
                 from linkage_storage import runtime_file
-                self.baseFilename = runtime_file(self._archive_target, max_bytes=5 * 1024 * 1024)
+                is_main_process = (mp.current_process().name == 'MainProcess')
+                if is_main_process:
+                    self.baseFilename = runtime_file(self._archive_target, max_bytes=5 * 1024 * 1024)
+                else:
+                    try:
+                        self.baseFilename = runtime_file(
+                            self._archive_target,
+                            max_bytes=5 * 1024 * 1024,
+                            archive=False,
+                        )
+                    except TypeError:
+                        self.baseFilename = runtime_file(self._archive_target, max_bytes=5 * 1024 * 1024)
                 # 保留有限份历史，避免事故现场被原地截断抹掉
                 self.backupCount = self.BACKUP_COUNT
                 self._runtime_ready = True

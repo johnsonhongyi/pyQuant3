@@ -351,44 +351,84 @@ def _archive_one(runtime, local, file_limit=None, force=False, timeout=0.25):
             else:
                 content = runtime.read_bytes()
             if not local.exists() or local.stat().st_size != len(content) or local.read_bytes() != content:
-                with open(temporary, 'wb') as stream:
-                    stream.write(content)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, local)
+                try:
+                    with open(temporary, 'wb') as stream:
+                        stream.write(content)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    last_perm_err = None
+                    for attempt in range(3):
+                        try:
+                            os.replace(temporary, local)
+                            last_perm_err = None
+                            break
+                        except PermissionError as exc:
+                            last_perm_err = exc
+                            if attempt < 2:
+                                time.sleep(0.05)
+                    if last_perm_err is not None:
+                        # On Windows, os.replace fails with WinError 5 if another process holds `local`
+                        # open without FILE_SHARE_DELETE. For `.log` files, fall back to in-place write.
+                        if local.suffix.lower() == '.log':
+                            with open(local, 'wb') as stream:
+                                stream.write(content)
+                                stream.flush()
+                                os.fsync(stream.fileno())
+                        else:
+                            raise last_perm_err
+                finally:
+                    if temporary.exists():
+                        try:
+                            temporary.unlink()
+                        except OSError:
+                            pass
             marker.write_text(revision, encoding='utf-8')
             return
-        source = sqlite3.connect(str(runtime), timeout=1)
         try:
-            if not force:
-                configure(source)
-                trim(source)
-                source.commit()
-                if source.execute('PRAGMA auto_vacuum').fetchone()[0] != 2:
-                    source.execute('PRAGMA auto_vacuum=INCREMENTAL')
-                    source.execute('VACUUM')
-                stat = runtime.stat()
-                revision = '%s:%s:%s' % (revision.split(':')[0], stat.st_mtime_ns, stat.st_size)
-            backup_deadline = time.monotonic() + max(0.1, timeout)
-            def check_backup(status, remaining, total):
-                if time.monotonic() > backup_deadline:
-                    raise TimeoutError('runtime_database_backup_deadline')
-            with closing(sqlite3.connect(str(temporary))) as target:
-                source.backup(target, pages=128, progress=check_backup, sleep=0.01)
+            source = sqlite3.connect(str(runtime), timeout=1)
+            try:
                 if not force:
-                    target.execute('VACUUM')
-                if target.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                    raise RuntimeError('linkage_archive_integrity_failed')
+                    configure(source)
+                    trim(source)
+                    source.commit()
+                    if source.execute('PRAGMA auto_vacuum').fetchone()[0] != 2:
+                        source.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                        source.execute('VACUUM')
+                    stat = runtime.stat()
+                    revision = '%s:%s:%s' % (revision.split(':')[0], stat.st_mtime_ns, stat.st_size)
+                backup_deadline = time.monotonic() + max(0.1, timeout)
+                def check_backup(status, remaining, total):
+                    if time.monotonic() > backup_deadline:
+                        raise TimeoutError('runtime_database_backup_deadline')
+                with closing(sqlite3.connect(str(temporary))) as target:
+                    source.backup(target, pages=128, progress=check_backup, sleep=0.01)
+                    if not force:
+                        target.execute('VACUUM')
+                    if target.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                        raise RuntimeError('linkage_archive_integrity_failed')
+            finally:
+                source.close()
+            if temporary.stat().st_size > MAX_DATABASE_BYTES:
+                raise RuntimeError('linkage_archive_size_limit')
+            # Old application versions must be stopped before deployment:
+            # replacing a DB still held open by an old writer is not safe.
+            if any(Path(str(local) + suffix).exists() for suffix in ('-wal', '-shm')):
+                raise RuntimeError('linkage_legacy_writer_or_wal_present')
+            for attempt in range(3):
+                try:
+                    os.replace(temporary, local)
+                    break
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
+            marker.write_text(revision, encoding='utf-8')
         finally:
-            source.close()
-        if temporary.stat().st_size > MAX_DATABASE_BYTES:
-            raise RuntimeError('linkage_archive_size_limit')
-        # Old application versions must be stopped before deployment:
-        # replacing a DB still held open by an old writer is not safe.
-        if any(Path(str(local) + suffix).exists() for suffix in ('-wal', '-shm')):
-            raise RuntimeError('linkage_legacy_writer_or_wal_present')
-        os.replace(temporary, local)
-        marker.write_text(revision, encoding='utf-8')
+            if temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
 
 def persist_registered_runtime(timeout=20.0):
     """Flush log batches and save this process's stores, including before close."""
@@ -457,6 +497,10 @@ def _archive_loop(runtime, local, file_limit=None):
             if time.monotonic() - last_error >= 300:
                 last_error = time.monotonic()
                 logger.info('Linkage closing archive deferred (directory busy); runtime state retained on RAMDisk')
+        except PermissionError as exc:
+            if time.monotonic() - last_error >= 300:
+                last_error = time.monotonic()
+                logger.warning('Linkage closing archive deferred (file in use: %s); runtime state retained on RAMDisk', exc)
         except Exception:
             if time.monotonic() - last_error >= 300:
                 last_error = time.monotonic()
