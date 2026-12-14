@@ -2277,11 +2277,12 @@ class TidePlot(QWidget):
         self.update()
 
     def resizeEvent(self, event):
-        self._mesh_cache = None
-        self._bg_pixmap = None
-        self._bg_pixmap_key = None
-        self._hover_target = None
-        self._hover_paths = []
+        if event is None or event.oldSize() != event.size() or self._bg_pixmap is None:
+            self._mesh_cache = None
+            self._bg_pixmap = None
+            self._bg_pixmap_key = None
+            self._hover_target = None
+            self._hover_paths = []
         super().resizeEvent(event)
         for ch in self.children():
             if hasattr(ch, 'adapt_to_parent'):
@@ -5888,11 +5889,28 @@ class MarketTideDialog(QDialog):
             view.customContextMenuRequested.connect(lambda pos: self._show_stock_context_menu(pos, view))
             window.favorite_toggled.connect(self._toggle_tide_favorite)
             window.current_row_changed.connect(lambda index: self._on_stock_current_changed(index, None, view))
-        window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate)
-        window.show()
-        if activate:
-            window.raise_()
-            window.activateWindow()
+        dock = getattr(window, '_magnetic_dock', None)
+        if getattr(window, '_closing', False) or getattr(dock, '_closed', False):
+            window._closing = False
+            if dock is not None:
+                dock.on_window_reopened()
+        if getattr(window, 'is_hidden_state', False):
+            if activate:
+                window.show_normal_position()
+            else:
+                if dock is not None and (dock.handle is None or not dock.handle.isVisible()):
+                    window.hide_to_edge()
+                window.model.set_favorites(self._tide_favorite_codes)
+                if hasattr(window, '_refresh_global_favorites'):
+                    window._refresh_global_favorites()
+                self._update_stock_catch()
+                return
+        else:
+            window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate)
+            window.show()
+            if activate:
+                window.raise_()
+                window.activateWindow()
         window.model.set_favorites(self._tide_favorite_codes)
         if hasattr(window, '_refresh_global_favorites'):
             window._refresh_global_favorites()
@@ -5906,8 +5924,14 @@ class MarketTideDialog(QDialog):
     def _stock_catch_visible(self):
         return self._stock_catch_window is not None and self._stock_catch_window.isVisible()
 
+    def _stock_catch_active_or_docked(self):
+        w = self._stock_catch_window
+        return w is not None and not getattr(w, '_closing', False) and (
+            w.isVisible() or bool(getattr(w, 'is_hidden_state', False))
+        )
+
     def _update_stock_catch(self):
-        if not self._stock_catch_visible():
+        if not self._stock_catch_active_or_docked():
             return
         frame = self.frame
         if frame is None:
@@ -6360,11 +6384,14 @@ class MarketTideDialog(QDialog):
             if self.anchor_edge and not self._is_dock_suppressed() and not self.hover_timer.isActive():
                 self.hover_timer.start()
             if self.frame is not None:
-                self._draw(force_tables=True)
+                self._draw(force_tables=False)
                 self._status()
-            self.refresh()
+                QTimer.singleShot(50, self.refresh)
+            else:
+                self.refresh()
         elif docked:
             # 启动即磁吸停靠时也在后台跟随系统 cct.duration_sleep_time 低频加载/保鲜，更新磁吸把手
+            self._restore_stock_catch(reopening=was_closed)
             self.timer.setInterval(self._refresh_interval_ms())
             self.timer.start()
             if self.frame is None:
@@ -6393,6 +6420,9 @@ class MarketTideDialog(QDialog):
         self._read_error = ''
         if self._stock_catch_window is not None:
             self._stock_catch_window.save()
+            self._stock_catch_window._closing = True
+            if hasattr(self._stock_catch_window, '_magnetic_dock'):
+                self._stock_catch_window._magnetic_dock.on_window_closed()
             self._stock_catch_window.hide()
             self._stock_catch_window.update_frame(None, 0, '')
         self.live_water_btn.setChecked(False)

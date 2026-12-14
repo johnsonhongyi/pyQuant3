@@ -821,6 +821,30 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def is_open_for_restore(self):
         return not self._closed and (self.isVisible() or self.is_hidden_state)
 
+    def _is_docked_background(self) -> bool:
+        return not self._closed and not self.isVisible() and bool(self.is_hidden_state)
+
+    def _is_active_or_docked(self) -> bool:
+        return not self._closed and not self.isMinimized() and (
+            self.isVisible() or bool(self.is_hidden_state)
+        )
+
+    @staticmethod
+    def _docked_poll_interval_ms() -> int:
+        try:
+            sec = float(getattr(cct, 'duration_sleep_time', getattr(getattr(cct, 'CFG', None), 'duration_sleep_time', 45)))
+        except Exception:
+            sec = 45.0
+        return max(15000, int(round(max(15.0, sec) * 1000.0)))
+
+    def _finish_docked_startup(self):
+        if not self._is_docked_background() or not self._has_selection():
+            return
+        self._update_polling()
+        self._request_tdx_ipc_baseline()
+        if not self._busy:
+            self.refresh()
+
     def window_restore_geometry(self):
         if self.anchor_edge and self.normal_geometry is not None:
             return self.normal_geometry
@@ -842,6 +866,9 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         )
         if self.isVisible():
             self._apply_top(on_top)
+        elif self.is_hidden_state:
+            self._update_polling()
+            QTimer.singleShot(0, self._finish_docked_startup)
         self.window_state_changed.emit()
 
     def _save_config(self, updates, *, config_path=None):
@@ -907,6 +934,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 milliseconds = min(milliseconds, 30000)
             elif self._monitor_session or self._session_active(datetime.now()):
                 milliseconds = min(milliseconds, 60000)
+        if self._is_docked_background():
+            milliseconds = max(milliseconds, self._docked_poll_interval_ms())
         self.timer.setInterval(max(1000, min(milliseconds, 2_147_483_647)))
 
     def _interval_changed(self):
@@ -1462,7 +1491,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                                         '重读选中板块并请求 IPC 全量；开启 TDX 时同时重取全部自选报价。')
         if not count or self._nonstocks:
             self.ipc_refresh_timer.stop()
-        if count and self.isVisible() and not self.isMinimized():
+        if count and self._is_active_or_docked():
+            self._update_interval()
             self.timer.start()
             self.day_timer.start()
         else:
@@ -1741,7 +1771,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             logger.debug('缓存自选监控 IPC 行情失败', exc_info=True)
 
     def on_ipc_frame_updated(self):
-        if self._closed or not self.isVisible() or self.isMinimized() or not self._has_selection():
+        if not self._is_active_or_docked() or not self._has_selection():
             return
         current_frame = getattr(self.main_window, 'current_df', None)
         current_at = getattr(self.main_window, '_last_linkage_market_frame_at', 0.0)
@@ -1779,13 +1809,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             self._set_status(self._status_text)
 
     def _request_tdx_ipc_baseline(self):
-        if (self._use_tdx_quotes and not self._nonstocks and self.isVisible()
-                and not self.isMinimized() and self._has_selection()
+        if (self._use_tdx_quotes and not self._nonstocks and self._is_active_or_docked()
+                and self._has_selection()
                 and callable(getattr(self.main_window, '_request_watchlist_full_sync', None))):
             self._request_ipc_full(manual=True)
 
     def on_ipc_full_snapshot(self, frame, received_at):
-        if self._closed or not self.isVisible() or self.isMinimized() or not self._has_selection():
+        if not self._is_active_or_docked() or not self._has_selection():
             return
         if self._latest_ipc_full is not None and received_at < self._latest_ipc_full[1]:
             return
@@ -1813,7 +1843,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
 
     def refresh(self, *, poll=False, ipc_only=False):
         self.ipc_refresh_timer.stop()
-        if self._closed or not self.isVisible() or self.isMinimized():
+        if not self._is_active_or_docked():
             return
         if not self._has_selection():
             self._set_status(_SELECT_FILE_MESSAGE)
@@ -2245,7 +2275,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def _accept_result(self, result):
         now = datetime.now()
         session = quote_session(now) if self._session_active(now) else 0
-        return (not self._closed and self.isVisible() and not self.isMinimized()
+        return (self._is_active_or_docked()
                 and self._has_selection() and result.generation == self._generation
                 and result.day == now.date() and result.session == session
                 and result.active == bool(session)
@@ -2272,7 +2302,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         pending_ipc_only = self._pending_ipc_only
         self._pending_refresh = False
         self._pending_ipc_only = False
-        if self._closed or not self.isVisible() or self.isMinimized() or not self._has_selection():
+        if not self._is_active_or_docked() or not self._has_selection():
             return
         self._check_day()
         if not self._accept_result(result):
@@ -2961,9 +2991,6 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
     def hideEvent(self, event):
         super().hideEvent(event)
         self._open_timer.stop()
-        self.ipc_refresh_timer.stop()
-        self.timer.stop()
-        self.day_timer.stop()
         self.linkage_timer.stop()
         self._pending_linkage = None
         if self.edit_timer.isActive():
@@ -2972,7 +2999,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             self._apply_strategy_text()
         self.snap_timer.stop()
         dock_hiding = bool(getattr(self, '_dock_hiding_to_handle', False) or self.is_hidden_state)
-        if not dock_hiding:
+        if dock_hiding and not self._closed:
+            self._update_polling()
+        else:
+            self.ipc_refresh_timer.stop()
+            self.timer.stop()
+            self.day_timer.stop()
             self._generation += 1
             self._pending_refresh = False
             self._full_refresh_pending = False

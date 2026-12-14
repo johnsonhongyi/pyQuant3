@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import weakref
 from dataclasses import dataclass
@@ -508,7 +509,7 @@ def _bring_qt_window_to_front(
 
 
 def _flush_qt_window_paint(widget: Any) -> None:
-    """磁吸弹出后同步激活布局并刷出 Qt 绘制缓冲，防止繁忙时先现白屏再刷新。"""
+    """磁吸弹出后激活布局并异步调度重绘，避免同步 repaint() 在 UI 主线程阻塞重型画布。"""
     if widget is None or _is_qt_deleted(widget):
         return
     try:
@@ -521,8 +522,7 @@ def _flush_qt_window_paint(widget: Any) -> None:
         if lay is not None:
             lay.activate()
         QCoreApplication.sendPostedEvents(widget, QEvent.Type.LayoutRequest)
-        QCoreApplication.sendPostedEvents(widget, QEvent.Type.UpdateRequest)
-        widget.repaint()
+        widget.update()
     except Exception:
         pass
 
@@ -846,6 +846,7 @@ class CrossProcessDockRegistry:
     def __init__(self, path: Optional[str] = None) -> None:
         self._path = path if path is not None else _default_registry_path()
         self._pid = os.getpid()
+        self._lock = threading.RLock()
         self._last_read_ts = 0.0
         self._last_mtime = -1.0
         self._cached_data: Dict[str, Any] = {"entries": {}, "commands": {}}
@@ -859,67 +860,70 @@ class CrossProcessDockRegistry:
     def _read_raw(self, force: bool = False) -> Dict[str, Any]:
         if not self._path:
             return {"entries": {}, "commands": {}}
-        try:
-            if not os.path.exists(self._path):
-                self._cached_data = {"entries": {}, "commands": {}}
-                self._last_mtime = -1.0
-                return self._cached_data
-            st = os.stat(self._path)
-            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
-            if not force and sig == self._last_mtime:
-                return self._cached_data
-            with open(self._path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                data.setdefault("entries", {})
-                data.setdefault("commands", {})
-                self._cached_data = data
-                self._last_mtime = sig
-        except Exception:
-            pass
-        return self._cached_data
+        with self._lock:
+            try:
+                if not os.path.exists(self._path):
+                    self._cached_data = {"entries": {}, "commands": {}}
+                    self._last_mtime = -1.0
+                    return self._cached_data
+                st = os.stat(self._path)
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                if not force and sig == self._last_mtime:
+                    return self._cached_data
+                with open(self._path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    data.setdefault("entries", {})
+                    data.setdefault("commands", {})
+                    self._cached_data = data
+                    self._last_mtime = sig
+            except Exception:
+                pass
+            return self._cached_data
 
     def _write_raw(self, data: Dict[str, Any]) -> bool:
         if not self._path:
             return False
         from ats.persistence_lock import replace_with_retry
 
-        tmp_path = f"{self._path}.{self._pid}.{time.monotonic_ns()}.tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            replace_with_retry(tmp_path, self._path)
-            self._cached_data = data
+        with self._lock:
+            tmp_path = f"{self._path}.{self._pid}.{time.monotonic_ns()}.tmp"
             try:
-                st = os.stat(self._path)
-                self._last_mtime = (st.st_ino, st.st_mtime_ns, st.st_size)
-            except Exception:
-                pass
-            return True
-        except OSError:
-            logger.debug("磁吸注册表写入失败", exc_info=True)
-            return False
-        finally:
-            if os.path.exists(tmp_path):
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+                replace_with_retry(tmp_path, self._path)
+                self._cached_data = data
                 try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    logger.debug("磁吸注册表临时文件清理失败", exc_info=True)
+                    st = os.stat(self._path)
+                    self._last_mtime = (st.st_ino, st.st_mtime_ns, st.st_size)
+                except Exception:
+                    pass
+                return True
+            except OSError:
+                logger.debug("磁吸注册表写入失败", exc_info=True)
+                return False
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        logger.debug("磁吸注册表临时文件清理失败", exc_info=True)
 
     def _update_raw(self, update: Callable[[Dict[str, Any]], None]) -> bool:
         if not self._path:
             return False
         from ats.persistence_lock import directory_write_lock
 
-        try:
-            directory = os.path.dirname(os.path.abspath(self._path))
-            with directory_write_lock(directory, timeout=0.05):
-                data = dict(self._read_raw(force=True))
-                update(data)
-                return self._write_raw(data)
-        except OSError:
-            logger.debug("磁吸注册表更新失败", exc_info=True)
-            return False
+        with self._lock:
+            try:
+                directory = os.path.dirname(os.path.abspath(self._path))
+                with directory_write_lock(directory, timeout=0.05):
+                    data = dict(self._read_raw(force=True))
+                    update(data)
+                    return self._write_raw(data)
+            except OSError:
+                logger.debug("磁吸注册表更新失败", exc_info=True)
+                return False
 
     def _prune_stale(self, entries: Dict[str, Any], now_wall: float) -> Dict[str, Any]:
         alive: Dict[str, Any] = {}
@@ -970,74 +974,77 @@ class CrossProcessDockRegistry:
     def publish_group_command(self, screen_id: str, edge: str, action: str, *, layout=None) -> None:
         if not self.enabled:
             return
-        # Keep the last F layout independently of subsequent Q visibility commands.
-        key = f"{screen_id}|{edge}|arrange" if layout is not None else f"{screen_id}|{edge}"
-        command = dict(action=action, sender_pid=self._pid, ts=time.time())
-        if layout is not None:
-            command["layout"] = layout
-        cmds = self._read_raw(force=True).get("commands")
-        prev = cmds.get(key) if isinstance(cmds, dict) else None
-        observed_seq = int(prev.get("seq", 0) or 0) if isinstance(prev, dict) else 0
-        self._pending_commands[key] = (observed_seq, command)
-        self._flush_pending_commands()
+        with self._lock:
+            # Keep the last F layout independently of subsequent Q visibility commands.
+            key = f"{screen_id}|{edge}|arrange" if layout is not None else f"{screen_id}|{edge}"
+            command = dict(action=action, sender_pid=self._pid, ts=time.time())
+            if layout is not None:
+                command["layout"] = layout
+            cmds = self._read_raw(force=True).get("commands")
+            prev = cmds.get(key) if isinstance(cmds, dict) else None
+            observed_seq = int(prev.get("seq", 0) or 0) if isinstance(prev, dict) else 0
+            self._pending_commands[key] = (observed_seq, command)
+            self._flush_pending_commands()
 
     def _flush_pending_commands(self) -> None:
-        if not self._pending_commands:
-            return
-        cutoff = time.time() - self.COMMAND_TTL_SEC
-        for key, (_, command) in list(self._pending_commands.items()):
-            if command["ts"] < cutoff:
-                del self._pending_commands[key]
-                logger.warning("磁吸分组命令未能在时限内发布: %s %s", key, command["action"])
-        if not self._pending_commands:
-            return
+        with self._lock:
+            if not self._pending_commands:
+                return
+            cutoff = time.time() - self.COMMAND_TTL_SEC
+            for key, (_, command) in list(self._pending_commands.items()):
+                if command["ts"] < cutoff:
+                    del self._pending_commands[key]
+                    logger.warning("磁吸分组命令未能在时限内发布: %s %s", key, command["action"])
+            if not self._pending_commands:
+                return
 
-        def update(data):
-            cmds = dict(data.get("commands", {}))
-            for key, (observed_seq, command) in self._pending_commands.items():
-                prev = cmds.get(key) if isinstance(cmds.get(key), dict) else {}
-                prev_seq = int(prev.get("seq", 0) or 0)
-                # The Windows wall clock can assign the same time to two different actions.
-                if prev_seq == observed_seq or float(prev.get("ts", 0) or 0) < command["ts"]:
-                    cmds[key] = dict(command, seq=prev_seq + 1)
-            data["commands"] = cmds
+            def update(data):
+                cmds = dict(data.get("commands", {}))
+                for key, (observed_seq, command) in self._pending_commands.items():
+                    prev = cmds.get(key) if isinstance(cmds.get(key), dict) else {}
+                    prev_seq = int(prev.get("seq", 0) or 0)
+                    # The Windows wall clock can assign the same time to two different actions.
+                    if prev_seq == observed_seq or float(prev.get("ts", 0) or 0) < command["ts"]:
+                        cmds[key] = dict(command, seq=prev_seq + 1)
+                data["commands"] = cmds
 
-        if self._update_raw(update):
-            self._pending_commands.clear()
+            if self._update_raw(update):
+                self._pending_commands.clear()
 
     def poll_remote_commands(self, *, include_layout: bool = False) -> list:
         """返回其他进程最近 5 秒内下发的同侧组命令列表: [(screen_id, edge, action), ...]。"""
         if not self._path:
             return []
-        self._flush_pending_commands()
-        data = self._read_raw(force=False)
-        cmds = data.get("commands", {})
-        if not isinstance(cmds, dict):
-            return []
-        now_wall = time.time()
-        triggered = []
-        for key, cmd in cmds.items():
-            if not isinstance(cmd, dict):
-                continue
-            if int(cmd.get("sender_pid", 0) or 0) == self._pid:
-                continue
-            ts = float(cmd.get("ts", 0.0) or 0.0)
-            if (now_wall - ts) > self.COMMAND_TTL_SEC:
-                continue
-            seq = int(cmd.get("seq", 0) or 0)
-            if seq <= self._seen_cmd_seq.get(key, 0):
-                continue
-            self._seen_cmd_seq[key] = seq
-            fields = key.split("|")
-            if len(fields) in (2, 3):
-                screen_id, edge = fields[:2]
-                action = str(cmd.get("action", ""))
-                if edge in VALID_EDGES and action in ("arrange", "show", "hide"):
-                    command = (screen_id, edge, action)
-                    layout = cmd.get("layout")
-                    triggered.append((*command, layout if isinstance(layout, dict) else None)
-                                     if include_layout else command)
-        return triggered
+        with self._lock:
+            self._flush_pending_commands()
+            data = self._read_raw(force=False)
+            cmds = data.get("commands", {})
+            if not isinstance(cmds, dict):
+                return []
+            now_wall = time.time()
+            triggered = []
+            for key, cmd in cmds.items():
+                if not isinstance(cmd, dict):
+                    continue
+                if int(cmd.get("sender_pid", 0) or 0) == self._pid:
+                    continue
+                ts = float(cmd.get("ts", 0.0) or 0.0)
+                if (now_wall - ts) > self.COMMAND_TTL_SEC:
+                    continue
+                seq = int(cmd.get("seq", 0) or 0)
+                if seq <= self._seen_cmd_seq.get(key, 0):
+                    continue
+                self._seen_cmd_seq[key] = seq
+                fields = key.split("|")
+                if len(fields) in (2, 3):
+                    screen_id, edge = fields[:2]
+                    action = str(cmd.get("action", ""))
+                    if edge in VALID_EDGES and action in ("arrange", "show", "hide"):
+                        command = (screen_id, edge, action)
+                        layout = cmd.get("layout")
+                        triggered.append((*command, layout if isinstance(layout, dict) else None)
+                                         if include_layout else command)
+            return triggered
 
 
 # ==============================================================================
@@ -1459,6 +1466,7 @@ class QtMagneticDockAdapter:
         self.group_pinned_open: bool = False
         self._hiding_to_handle: bool = False
         self._last_screen_area: Optional[ScreenWorkArea] = None
+        self._screen_area_ts: float = 0.0
         self._move_guard_timer: Any = None
         self._restore_hide_timer: Any = None
         self._move_guard_until: float = 0.0
@@ -1609,11 +1617,15 @@ class QtMagneticDockAdapter:
     def is_eligible_for_group(self) -> bool:
         return self.can_dock() and self.get_anchor_edge() is not None
 
-    def get_screen_area(self) -> ScreenWorkArea:
+    def get_screen_area(self, *, force: bool = False) -> ScreenWorkArea:
+        now_mono = time.monotonic()
+        if not force and self._last_screen_area is not None and (now_mono - self._screen_area_ts) < 1.0:
+            return self._last_screen_area
         w = self.widget
         _, area = _get_qt_screen_areas(w)
         self.screen_id = area.screen_id
         self._last_screen_area = area
+        self._screen_area_ts = now_mono
         return area
 
     def get_normal_rect(self) -> RectTuple:
@@ -1771,9 +1783,11 @@ class QtMagneticDockAdapter:
                 pass
         self._stop_window_anim(w)
         self._arm_move_guard(500, expected_rect=rect)
-        w.setGeometry(qrect)
-        w.setWindowOpacity(1.0)
-        self._flush_programmatic_move_events(w)
+        if w.geometry() != qrect:
+            w.setGeometry(qrect)
+            self._flush_programmatic_move_events(w)
+        if w.windowOpacity() != 1.0:
+            w.setWindowOpacity(1.0)
 
     def detect_and_snap(self, force_nearest: bool = False, check_user_drag_flag: bool = False) -> Optional[str]:
         """检测窗口是否靠近当前屏幕四个安全边框之一并自动贴边入组。"""
@@ -1818,7 +1832,7 @@ class QtMagneticDockAdapter:
             self.manager.refresh_all_groups()
             return None
 
-        area = self.get_screen_area()
+        area = self.get_screen_area(force=True)
         cg = w.geometry()
         fg = w.frameGeometry()
         client_rect = (cg.x(), cg.y(), cg.width(), cg.height())
@@ -1918,7 +1932,7 @@ class QtMagneticDockAdapter:
         if not self.is_hidden():
             self._hide_generation = getattr(self, "_hide_generation", 0) + 1
         w.is_hidden_state = True
-        area = self.get_screen_area()
+        area = self.get_screen_area(force=True)
         try:
             self.manager.refresh_group(area.screen_id, edge, sync_remote=not from_group_toggle)
             if not self.ensure_handle_visible():
@@ -1967,7 +1981,7 @@ class QtMagneticDockAdapter:
             self._restore_hide_timer.stop()
         was_hidden = bool(getattr(w, "is_hidden_state", False))
         edge = self.get_anchor_edge()
-        area = self.get_screen_area()
+        area = self.get_screen_area(force=True)
 
         if was_hidden:
             w.is_hidden_state = False
@@ -2017,16 +2031,26 @@ class QtMagneticDockAdapter:
         self._stop_window_anim(w)
         self._arm_move_guard(500, expected_rect=fixed_rect)
         w._dock_restoring_from_handle = bool(was_hidden)
+        target_qrect = QRect(*fixed_rect)
+        geometry_changed = False
         try:
             if w.isMinimized():
                 w.showNormal()
+                geometry_changed = True
             else:
+                if was_hidden and w.geometry() != target_qrect:
+                    w.setGeometry(target_qrect)
+                    geometry_changed = True
                 w.show()
         finally:
             w._dock_restoring_from_handle = False
-        w.setGeometry(*fixed_rect)
-        w.setWindowOpacity(1.0)
-        self._flush_programmatic_move_events(w)
+        if w.geometry() != target_qrect:
+            w.setGeometry(target_qrect)
+            geometry_changed = True
+        if was_hidden or geometry_changed:
+            self._flush_programmatic_move_events(w)
+        if w.windowOpacity() != 1.0:
+            w.setWindowOpacity(1.0)
         if not _ensure_qt_window_visible(w):
             w.is_hidden_state = was_hidden
             self.group_pinned_open = False
@@ -2684,7 +2708,7 @@ class TkMagneticDockAdapter:
     def apply_arranged_frame(self, edge: str, rect: RectTuple) -> None:
         self.apply_arranged_geometry(edge, rect)
 
-    def get_screen_area(self) -> ScreenWorkArea:
+    def get_screen_area(self, *, force: bool = False) -> ScreenWorkArea:
         w = self.widget
         hwnd = self.get_hwnd()
         _, area = get_win32_monitor_areas_for_tk(hwnd)
@@ -2735,7 +2759,7 @@ class TkMagneticDockAdapter:
         w = self.widget
         if w is None or getattr(w, "collapsed", False):
             return self.get_anchor_edge()
-        area = self.get_screen_area()
+        area = self.get_screen_area(force=True)
         cur_rect = (int(w.winfo_x()), int(w.winfo_y()), max(self.min_width, int(w.winfo_width())), max(self.min_height, int(w.winfo_height())))
         old_group = (self.screen_id, self.get_anchor_edge())
         edge, target_rect = detect_edge_for_rect(
@@ -2770,7 +2794,7 @@ class TkMagneticDockAdapter:
         edge = self.get_anchor_edge()
         if edge not in VALID_EDGES:
             return False
-        area = self.get_screen_area()
+        area = self.get_screen_area(force=True)
         if not getattr(w, "normal_geom", None):
             w.normal_geom = self.get_normal_rect()
         if not self.is_hidden():
@@ -2801,7 +2825,7 @@ class TkMagneticDockAdapter:
         if force_foreground is None:
             force_foreground = bool(activate)
         edge = self.get_anchor_edge()
-        area = self.get_screen_area()
+        area = self.get_screen_area(force=True)
         sx, sy, sw, sh = area.safe_rect
         nx, ny, nw, nh = self.get_normal_rect()
         nw = min(max(self.min_width, nw), sw)
@@ -2925,6 +2949,24 @@ class MagneticDockManager:
         self._qt_hosts = weakref.WeakSet()
         self._last_sync_sig: str = ""
         self._registry_dirty = False
+        self._sync_lock = threading.Lock()
+        self._pending_sync: Optional[Tuple[str, Dict[str, Dict[str, Any]]]] = None
+        self._sync_worker_active = False
+        self._sync_idle_event = threading.Event()
+        self._sync_idle_event.set()
+
+    @staticmethod
+    def _adapter_screen_area(adapter: Any, *, force: bool = False) -> ScreenWorkArea:
+        if force:
+            try:
+                return adapter.get_screen_area(force=True)
+            except TypeError:
+                pass
+        return adapter.get_screen_area()
+
+    def flush_registry_sync(self, timeout: float = 0.5) -> bool:
+        """等待后台注册表同步线程排空当前待写快照。"""
+        return self._sync_idle_event.wait(max(0.0, float(timeout)))
 
     def _prune_dead_adapters(self) -> None:
         dead = [eid for eid, ad in list(self._adapters.items()) if not ad.is_alive()]
@@ -3042,7 +3084,9 @@ class MagneticDockManager:
     def _on_cross_process_poll(self) -> None:
         """极轻量跨进程同步：检测远端 F/Q 组命令，以及同侧隐藏把手的槽位变化。"""
         self._prune_dead_adapters()
-        if self._registry_dirty:
+        with self._sync_lock:
+            dirty = self._registry_dirty
+        if dirty:
             self._sync_registry()
         if not self._adapters:
             return
@@ -3118,12 +3162,53 @@ class MagneticDockManager:
                 "hwnd": ad.get_hwnd(),
             }
         sig = json.dumps(records, sort_keys=True, ensure_ascii=False)
-        if sig == self._last_sync_sig:
-            self._registry_dirty = False
-            return
-        self._registry_dirty = not self._registry.sync_local_entries(records)
-        if not self._registry_dirty:
+        with self._sync_lock:
+            if sig == self._last_sync_sig:
+                self._registry_dirty = False
+                return
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                ok = self._registry.sync_local_entries(records)
+                self._registry_dirty = not ok
+                if ok:
+                    self._last_sync_sig = sig
+                return
             self._last_sync_sig = sig
+            self._registry_dirty = False
+            self._pending_sync = (sig, records)
+            if self._sync_worker_active:
+                return
+            self._sync_worker_active = True
+            self._sync_idle_event.clear()
+        t = threading.Thread(target=self._drain_registry_sync, name="MagneticDockRegistrySync", daemon=True)
+        t.start()
+
+    def _drain_registry_sync(self) -> None:
+        try:
+            while True:
+                with self._sync_lock:
+                    item = self._pending_sync
+                    self._pending_sync = None
+                    if item is None:
+                        self._sync_worker_active = False
+                        self._sync_idle_event.set()
+                        return
+                sig, records = item
+                ok = False
+                try:
+                    ok = self._registry.sync_local_entries(records)
+                except Exception:
+                    logger.debug("异步同步磁吸注册表失败", exc_info=True)
+                if not ok:
+                    with self._sync_lock:
+                        if self._pending_sync is None:
+                            self._registry_dirty = True
+                            if self._last_sync_sig == sig:
+                                self._last_sync_sig = ""
+        except BaseException:
+            with self._sync_lock:
+                self._sync_worker_active = False
+                self._sync_idle_event.set()
+            raise
 
     def refresh_group(
         self,
@@ -3283,7 +3368,7 @@ class MagneticDockManager:
 
         if not adapter.can_dock():
             return {}
-        area = adapter.get_screen_area()
+        area = self._adapter_screen_area(adapter, force=True)
         edge = adapter.get_anchor_edge() or self._nearest_edge(adapter, area)
         if edge not in VALID_EDGES:
             return {}
@@ -3292,7 +3377,7 @@ class MagneticDockManager:
         for other in list(self._adapters.values()):
             if other is adapter or not other.can_dock():
                 continue
-            other_area = other.get_screen_area()
+            other_area = self._adapter_screen_area(other, force=True)
             if other_area.screen_id != area.screen_id:
                 continue
             cand_edge = other.get_anchor_edge()
@@ -3462,7 +3547,7 @@ class MagneticDockManager:
         if adapter is None or not adapter.is_alive():
             return "noop"
 
-        area = adapter.get_screen_area()
+        area = self._adapter_screen_area(adapter, force=True)
         edge = adapter.get_anchor_edge()
         target_screen_id = area.screen_id
 
@@ -3471,7 +3556,7 @@ class MagneticDockManager:
             screen_groups = [
                 (ad.screen_id, ad.get_anchor_edge())
                 for ad in self._adapters.values()
-                if ad.is_eligible_for_group() and ad.get_screen_area().screen_id == target_screen_id
+                if ad.is_eligible_for_group() and self._adapter_screen_area(ad, force=True).screen_id == target_screen_id
             ]
             if screen_groups:
                 counts: Dict[Tuple[str, str], int] = {}

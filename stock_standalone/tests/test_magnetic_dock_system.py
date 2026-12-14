@@ -1373,4 +1373,430 @@ def test_signal_dashboard_dock_handle_shows_temp_and_breakdown(qapp, monkeypatch
         qapp.processEvents()
 
 
+def test_stock_catch_dialog_magnetic_dock_and_top_toggle(qapp, monkeypatch, tmp_path):
+    from tk_gui_modules import magnetic_dock
+    from ats.ui.market_tide_stock_catch import StockCatchDialog
+
+    registry = magnetic_dock.CrossProcessDockRegistry("")
+    monkeypatch.setattr(magnetic_dock, "_GLOBAL_MANAGER", magnetic_dock.MagneticDockManager(registry))
+    cfg = str(tmp_path / "stock_catch_dock.json")
+
+    dlg = StockCatchDialog(lambda _d, _t, _i: "承接确认", cfg, None)
+    try:
+        dlg.show()
+        qapp.processEvents()
+        area = dlg._magnetic_dock.get_screen_area(force=True)
+        sx, sy, _, _ = area.safe_rect
+        dlg.setGeometry(sx + 4, sy + 60, 720, 320)
+        edge = dlg._magnetic_dock.detect_and_snap()
+        assert edge == "left"
+        assert dlg.anchor_edge == "left"
+        snapped_geo = dlg.geometry()
+        assert dlg._last_valid_rect == snapped_geo
+
+        # 贴边后再触发普通 showEvent（非把手恢复且已过 _in_snap_action）不应拉回旧位置
+        dlg._in_snap_action = False
+        stale_rect = snapped_geo.translated(200, 120)
+        dlg._last_valid_rect = stale_rect
+        dlg.hide()
+        dlg.show()
+        qapp.processEvents()
+        assert dlg.geometry().topLeft() != stale_rect.topLeft()
+        assert abs(dlg.geometry().x() - snapped_geo.x()) <= 16
+        assert abs(dlg.geometry().y() - snapped_geo.y()) <= 16
+
+        assert dlg.hide_to_edge() is True
+        qapp.processEvents()
+        assert dlg.is_hidden_state is True
+        assert dlg._magnetic_dock.handle is not None and dlg._magnetic_dock.handle.isVisible()
+
+        dlg.save()
+        # 置顶与磁吸互斥，取消置顶后自动恢复磁吸与隐藏态
+        dlg._toggle_stay_on_top()
+        assert dlg.stays_on_top is True
+        assert dlg.anchor_edge is None
+        assert not dlg._magnetic_dock.handle.isVisible()
+
+        dlg._toggle_stay_on_top()
+        assert dlg.stays_on_top is False
+        assert dlg.anchor_edge == "left"
+        assert dlg.is_hidden_state is True
+        assert dlg._magnetic_dock.handle.isVisible()
+
+        dlg.show_normal_position()
+        qapp.processEvents()
+        assert dlg.is_hidden_state is False
+        assert dlg.isVisible()
+        assert not dlg._magnetic_dock.handle.isVisible()
+
+        assert dlg.hide_to_edge() is True
+        qapp.processEvents()
+        assert dlg.is_hidden_state is True
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+    # 重新打开应恢复锚定边与隐藏状态
+    dlg2 = StockCatchDialog(lambda _d, _t, _i: "承接确认", cfg, None)
+    try:
+        assert dlg2.anchor_edge == "left"
+        assert dlg2.is_hidden_state is True
+        assert dlg2._magnetic_dock.handle is not None and dlg2._magnetic_dock.handle.isVisible()
+    finally:
+        dlg2.close()
+        dlg2.deleteLater()
+        qapp.processEvents()
+
+
+def test_tide_plot_resize_same_size_preserves_cache(qapp):
+    from PyQt6.QtCore import QSize
+    from PyQt6.QtGui import QPixmap, QResizeEvent
+    from ats.ui.market_tide_dialog import TidePlot
+
+    plot = TidePlot()
+    try:
+        plot.resize(800, 480)
+        sentinel_mesh = object()
+        sentinel_pm = QPixmap(800, 480)
+        plot._mesh_cache = sentinel_mesh
+        plot._bg_pixmap = sentinel_pm
+        plot._bg_pixmap_key = ("same",)
+
+        ev_same = QResizeEvent(QSize(800, 480), QSize(800, 480))
+        plot.resizeEvent(ev_same)
+        assert plot._mesh_cache is sentinel_mesh
+        assert plot._bg_pixmap is sentinel_pm
+
+        ev_diff = QResizeEvent(QSize(820, 480), QSize(800, 480))
+        plot.resizeEvent(ev_diff)
+        assert plot._mesh_cache is None
+        assert plot._bg_pixmap is None
+    finally:
+        if hasattr(plot, "_lod_timer"):
+            plot._lod_timer.stop()
+        plot.close()
+        plot.deleteLater()
+        qapp.processEvents()
+
+
+def test_magnetic_dock_async_registry_sync(monkeypatch, tmp_path):
+    from tk_gui_modules import magnetic_dock
+
+    reg_path = str(tmp_path / "async_dock_reg.json")
+    reg = magnetic_dock.CrossProcessDockRegistry(reg_path)
+    mgr = magnetic_dock.MagneticDockManager(reg)
+
+    class _FakeAd:
+        entry_id = "fake_ad"
+
+        def is_alive(self):
+            return True
+
+        def is_eligible_for_group(self):
+            return True
+
+        def get_anchor_edge(self):
+            return "left"
+
+        def get_screen_area(self, *, force: bool = False):
+            return magnetic_dock.ScreenWorkArea("mon:0", 0, (0, 0, 1920, 1080), (0, 0, 1920, 1040), (0, 0, 1920, 1040))
+
+        def get_normal_rect(self):
+            return (0, 100, 500, 400)
+
+        def get_arrange_spec(self):
+            return magnetic_dock.WindowArrangeSpec("fake_ad", (0, 100, 500, 400), 320, 220, "Test")
+
+        def get_handle_title(self):
+            return "Test"
+
+        def is_hidden(self):
+            return True
+
+        def get_hwnd(self):
+            return 0
+
+    mgr._adapters["fake_ad"] = _FakeAd()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    mgr._sync_registry()
+    reg.publish_group_command("mon:0", "left", "show")
+    assert mgr.flush_registry_sync(timeout=2.0) is True
+
+    raw = reg._read_raw(force=True)
+    assert "fake_ad" in raw.get("entries", {})
+    assert "mon:0|left" in raw.get("commands", {})
+
+    # 模拟后台写入失败：应置 _registry_dirty=True 且清空 _last_sync_sig 以便重试
+    orig_sync = reg.sync_local_entries
+    fail_once = {"flag": True}
+
+    def _flaky_sync(records):
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            return False
+        return orig_sync(records)
+
+    monkeypatch.setattr(reg, "sync_local_entries", _flaky_sync)
+    mgr._adapters["fake_ad_2"] = _FakeAd()
+    mgr._adapters["fake_ad_2"].entry_id = "fake_ad_2"
+    mgr._sync_registry()
+    assert mgr.flush_registry_sync(timeout=2.0) is True
+    assert mgr._registry_dirty is True
+    assert mgr._last_sync_sig == ""
+
+    # 再次同步应成功恢复
+    mgr._sync_registry()
+    assert mgr.flush_registry_sync(timeout=2.0) is True
+    assert mgr._registry_dirty is False
+    assert "fake_ad_2" in reg._read_raw(force=True).get("entries", {})
+
+
+def test_market_tide_reopen_restores_docked_stock_catch_handle(qapp, monkeypatch, tmp_path):
+    from tk_gui_modules import magnetic_dock
+    from ats.ui.market_tide_dialog import MarketTideDialog
+
+    registry = magnetic_dock.CrossProcessDockRegistry("")
+    mgr = magnetic_dock.MagneticDockManager(registry)
+    monkeypatch.setattr(magnetic_dock, "_GLOBAL_MANAGER", mgr)
+    monkeypatch.setattr(MarketTideDialog, "refresh", lambda self, *args, **kwargs: None)
+    cfg = str(tmp_path / "tide_reopen_stock_catch.json")
+
+    dlg = MarketTideDialog(config_storage_path=cfg)
+    try:
+        dlg.show()
+        qapp.processEvents()
+        dlg._open_stock_catch(activate=True)
+        qapp.processEvents()
+        sc = dlg._stock_catch_window
+        assert sc is not None
+
+        area = sc._magnetic_dock.get_screen_area(force=True)
+        sx, sy, _, _ = area.safe_rect
+        sc.setGeometry(sx + 4, sy + 60, 720, 320)
+        assert sc._magnetic_dock.detect_and_snap() == "left"
+        assert sc.hide_to_edge() is True
+        qapp.processEvents()
+        assert sc.is_hidden_state is True
+        assert sc._magnetic_dock.handle is not None and sc._magnetic_dock.handle.isVisible()
+
+        # 关闭主潮汐窗（复用实例）：子窗把手销毁且标记 _closed=True
+        dlg.close()
+        qapp.processEvents()
+        assert sc._closing is True
+        assert sc._magnetic_dock._closed is True
+        assert sc._magnetic_dock.handle is None
+
+        # 重开主潮汐窗：应自动恢复停靠态「个股捕手」把手并重新入组，而非幽灵失联
+        dlg.show()
+        qapp.processEvents()
+        assert sc._closing is False
+        assert sc._magnetic_dock._closed is False
+        assert sc.is_hidden_state is True
+        assert sc._magnetic_dock.handle is not None and sc._magnetic_dock.handle.isVisible()
+        assert sc._magnetic_dock in mgr.get_group_members(sc._magnetic_dock.screen_id, "left")
+
+        # 主动点击按钮应能正常从把手展开
+        dlg._open_stock_catch(activate=True)
+        qapp.processEvents()
+        assert sc.is_hidden_state is False
+        assert sc.isVisible()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_arrange_and_toggle_group_force_fresh_screen_area(monkeypatch):
+    from tk_gui_modules import magnetic_dock
+
+    registry = magnetic_dock.CrossProcessDockRegistry("")
+    mgr = magnetic_dock.MagneticDockManager(registry)
+    calls = []
+
+    class _TrackedAd:
+        entry_id = "tracked_ad"
+        screen_id = "mon:0"
+
+        def is_alive(self):
+            return True
+
+        def can_dock(self):
+            return True
+
+        def is_stays_on_top(self):
+            return False
+
+        def is_eligible_for_group(self):
+            return True
+
+        def get_anchor_edge(self):
+            return "left"
+
+        def get_screen_area(self, *, force: bool = False):
+            calls.append(force)
+            return magnetic_dock.ScreenWorkArea("mon:0", 0, (0, 0, 1920, 1080), (0, 0, 1920, 1040), (0, 0, 1920, 1040))
+
+        def get_normal_rect(self):
+            return (0, 100, 500, 400)
+
+        def get_arrange_spec(self):
+            return magnetic_dock.WindowArrangeSpec("tracked_ad", (0, 100, 500, 400), 320, 220, "Tracked")
+
+        def get_handle_title(self):
+            return "Tracked"
+
+        def is_hidden(self):
+            return False
+
+        def get_hwnd(self):
+            return 0
+
+        def apply_arranged_frame(self, edge, rect):
+            pass
+
+        def update_handle_geometry(self, edge, rect, total, should_show=True):
+            pass
+
+        def hide_handle_only(self):
+            pass
+
+        def hide_to_edge(self, *, from_group_toggle: bool = False):
+            return True
+
+        def show_normal_position(self, **kwargs):
+            return True
+
+    ad = _TrackedAd()
+    mgr._adapters[ad.entry_id] = ad
+    mgr.arrange_group_for_adapter(ad)
+    assert True in calls
+
+    calls.clear()
+    mgr.toggle_group_for_adapter(ad)
+    assert True in calls
+
+
+def test_stock_catch_dock_handle_shows_live_mode_stats(qapp, monkeypatch, tmp_path):
+    from tk_gui_modules import magnetic_dock
+    from ats.ui.market_tide_stock_catch import StockCatchDialog
+
+    registry = magnetic_dock.CrossProcessDockRegistry("")
+    monkeypatch.setattr(magnetic_dock, "_GLOBAL_MANAGER", magnetic_dock.MagneticDockManager(registry))
+    cfg = str(tmp_path / "stock_catch_handle_stats.json")
+
+    class _FakeEngine:
+        data_revision = 1
+
+        def get_stats(self):
+            return {"summary_text": "📊 跟踪 3 只"}
+
+        def get_latest_rotation_text(self):
+            return ""
+
+        def build_today_actionable_opportunities(self, **kwargs):
+            return {
+                "day": "2026-12-14",
+                "clock": "10:15",
+                "rows": [
+                    {"code": "000001", "name": "平安银行", "sector": "银行", "action_tag": "🔥黄金起爆"},
+                    {"code": "000002", "name": "万科A", "sector": "地产", "action_tag": "🎯承接低吸"},
+                ],
+                "counts": {"buyable": 2, "sealed": 1, "ignite": 1, "dip": 1, "pre_board": 0, "game": 0},
+            }
+
+        def get_tracked_rows(self, only_strong=False):
+            rows = [
+                {"code": "000001", "name": "平安银行", "current_sector": "银行", "strong_keep": True, "ebb_level": 0},
+                {"code": "000002", "name": "万科A", "current_sector": "地产", "strong_keep": False, "ebb_level": 1},
+                {"code": "000003", "name": "国农科技", "current_sector": "科技", "strong_keep": True, "ebb_level": 0},
+            ]
+            return [r for r in rows if r["strong_keep"]] if only_strong else rows
+
+    from ats.fusion import catcher_alignment
+    monkeypatch.setattr(catcher_alignment.CatcherAlignmentEngine, "get_instance", classmethod(lambda cls: _FakeEngine()))
+
+    dlg = StockCatchDialog(lambda _d, _t, _i: "承接确认", cfg, None)
+    try:
+        dlg.show()
+        qapp.processEvents()
+        area = dlg._magnetic_dock.get_screen_area(force=True)
+        sx, sy, _, _ = area.safe_rect
+        dlg.setGeometry(sx + 4, sy + 60, 720, 320)
+        assert dlg._magnetic_dock.detect_and_snap() == "left"
+        assert dlg.hide_to_edge() is True
+        qapp.processEvents()
+
+        # 隐藏态切换为「今日机会」：把手应自动显示 `今日机会` 与 `2/3`
+        dlg.opportunity_button.setChecked(True)
+        dlg._render(force=True)
+        qapp.processEvents()
+        handle = dlg._magnetic_dock.handle
+        assert handle is not None and handle.isVisible()
+        assert handle._title == "今日机会"
+        assert handle._stats == "2/3"
+
+        # 隐藏态切换为「多日跟踪 + 仅留强」：把手应显示 `多日留强` 与 `2/3`
+        dlg.multiday_button.setChecked(True)
+        dlg.strong_only_button.setChecked(True)
+        dlg._render(force=True)
+        qapp.processEvents()
+        assert handle._title == "多日留强"
+        assert handle._stats == "2/3"
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+def test_tdx_watchlist_docked_startup_refreshes_handle_stats_without_popup(qapp, monkeypatch, tmp_path):
+    from tk_gui_modules import magnetic_dock
+    from ats.ui.tdx_watchlist_dialog import TdxWatchlistDialog
+
+    registry = magnetic_dock.CrossProcessDockRegistry("")
+    monkeypatch.setattr(magnetic_dock, "_GLOBAL_MANAGER", magnetic_dock.MagneticDockManager(registry))
+
+    dlg = TdxWatchlistDialog(None)
+    try:
+        refresh_calls = []
+        baseline_calls = []
+        monkeypatch.setattr(dlg, "_has_selection", lambda: True)
+        monkeypatch.setattr(dlg, "_selected_paths", lambda: [str(tmp_path / "ZXG.blk")])
+        monkeypatch.setattr(dlg, "_request_tdx_ipc_baseline", lambda: baseline_calls.append(True))
+        monkeypatch.setattr(dlg, "refresh", lambda *args, **kwargs: refresh_calls.append((args, kwargs)))
+
+        saved = {
+            "x": 0,
+            "y": 60,
+            "width": 720,
+            "height": 420,
+            "anchor_edge": "bottom",
+            "is_hidden_state": True,
+            "stays_on_top": False,
+        }
+        dlg.restore_window_state(saved)
+        qapp.processEvents()
+
+        assert dlg.is_hidden_state is True
+        assert not dlg.isVisible()
+        assert dlg._is_active_or_docked() is True
+        assert dlg.timer.isActive() is True
+        assert dlg.timer.interval() >= 15000
+        assert len(baseline_calls) == 1
+        assert len(refresh_calls) == 1
+
+        # 模拟后台刷新回写 windowTitle，把手在未手动弹出的情况下应立即同步统计信息
+        dlg.setWindowTitle("TDX自选股监控 | 自选·股票 (过滤后 11 只 / 共 88 只)")
+        qapp.processEvents()
+        handle = dlg._magnetic_dock.handle
+        assert handle is not None and handle.isVisible()
+        assert handle._title == "自选·股票"
+        assert handle._stats == "11/88"
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()
+
+
+
 

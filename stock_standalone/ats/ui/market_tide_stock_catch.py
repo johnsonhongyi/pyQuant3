@@ -12,7 +12,8 @@ from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QPus
 
 from ats.fusion.market_tide import minute_label
 from ats.fusion.tide_discovery import TIDE_CONFIRMED_LABEL, stock_catch_timeline, tide_voice_played_at
-from ats.ui.styles import load_config_node, save_config_node, setup_header_persistence
+from ats.ui.styles import bind_top_shortcut, load_config_node, save_config_node, set_seamless_stay_on_top, setup_header_persistence
+from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
 
 _CONFIG_NODE = 'market_tide_stock_catch_v1'
 _HEADER_NODE = 'market_tide_stock_catch_header_v1'
@@ -495,6 +496,15 @@ class StockCatchDialog(QDialog):
         self._opp_rev_seen = -1
         self._opp_live_timer.timeout.connect(self._on_opp_timer_tick)
         self._last_valid_rect = None
+        self.anchor_edge = None
+        self.normal_geometry = None
+        self.is_hidden_state = False
+        self.stays_on_top = False
+        self._in_snap_action = False
+        self._is_programmatic_move = False
+        self._closing = False
+        self._top_restore_dock = None
+        self.leave_ticks = 0
         self.pool_button = QPushButton('信号池')
         self.pool_button.setCheckable(True)
         self.pool_button.setToolTip('查看截至游标的全部独立个股捕获记录；关闭后显示当前 Top 10。')
@@ -627,6 +637,25 @@ class StockCatchDialog(QDialog):
         layout.addWidget(self.stats_bar)
         layout.addWidget(self.status)
         layout.addWidget(self.view)
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self,
+            title='个股捕手',
+            accent_color='#22c55e',
+            margin=35,
+            allow_bottom=True,
+            min_width=480,
+            min_height=240,
+            on_state_saved=self._on_magnetic_state_saved,
+            on_status_message=self._on_magnetic_status,
+            on_after_show=self._on_after_dock_show,
+        )
+        self.snap_timer = QTimer(self)
+        self.snap_timer.setSingleShot(True)
+        self.snap_timer.timeout.connect(self._on_snap_timer_timeout)
+        self.hover_timer = QTimer(self)
+        self.hover_timer.setInterval(100)
+        self.hover_timer.timeout.connect(self._on_hover_timer_timeout)
+        bind_top_shortcut(self, self._toggle_stay_on_top)
         config = load_config_node(_CONFIG_NODE, {}, config_path=self.config_path)
         if isinstance(config, dict):
             self._restore_window_geometry(config)
@@ -655,6 +684,8 @@ class StockCatchDialog(QDialog):
                 self.ebb_only_button.setChecked(False)
                 self.ebb_only_button.blockSignals(False)
         self._sync_opportunity_controls()
+        if self.is_hidden_state and (self.opportunity_button.isChecked() or self.multiday_button.isChecked()):
+            self._render(force=True)
 
     def _on_header_section_resized(self, *_args):
         if self._fitting_columns or getattr(self.view, '_is_restoring_header', False):
@@ -743,6 +774,7 @@ class StockCatchDialog(QDialog):
         return QRect(cx, cy, cw, ch)
 
     def _restore_window_geometry(self, config: dict):
+        restored_rect = None
         rect_data = config.get('window_rect')
         if isinstance(rect_data, (list, tuple)) and len(rect_data) == 4:
             try:
@@ -752,18 +784,31 @@ class StockCatchDialog(QDialog):
                     self.resize(clamped.size())
                     self.move(clamped.topLeft())
                     self._last_valid_rect = QRect(clamped)
-                    return
+                    restored_rect = clamped
             except (TypeError, ValueError):
                 pass
-        encoded = config.get('geometry')
-        if isinstance(encoded, str) and encoded:
-            if self.restoreGeometry(QByteArray.fromHex(encoded.encode('ascii', errors='ignore'))):
-                g = self.geometry()
-                if g.width() >= 360 and g.height() >= 200:
-                    clamped = self._clamp_to_screens(g.x(), g.y(), g.width(), g.height())
-                    self.resize(clamped.size())
-                    self.move(clamped.topLeft())
-                    self._last_valid_rect = QRect(clamped)
+        if restored_rect is None:
+            encoded = config.get('geometry')
+            if isinstance(encoded, str) and encoded:
+                if self.restoreGeometry(QByteArray.fromHex(encoded.encode('ascii', errors='ignore'))):
+                    g = self.geometry()
+                    if g.width() >= 360 and g.height() >= 200:
+                        clamped = self._clamp_to_screens(g.x(), g.y(), g.width(), g.height())
+                        self.resize(clamped.size())
+                        self.move(clamped.topLeft())
+                        self._last_valid_rect = QRect(clamped)
+                        restored_rect = clamped
+        if bool(config.get('stays_on_top', False)):
+            self._magnetic_dock.on_stays_on_top_changed(True)
+            set_seamless_stay_on_top(self, True)
+            return
+        if restored_rect is not None and (config.get('anchor_edge') or config.get('is_hidden_state')):
+            self._magnetic_dock.restore_snapshot_geometry(
+                (restored_rect.x(), restored_rect.y(), restored_rect.width(), restored_rect.height()),
+                edge=config.get('anchor_edge'),
+                hidden=bool(config.get('is_hidden_state', False)),
+                infer_edge='anchor_edge' not in config,
+            )
 
     @staticmethod
     def restore_visible(config_path):
@@ -782,10 +827,16 @@ class StockCatchDialog(QDialog):
 
     def save(self, visible=None):
         self._save_timer.stop()
-        rect = self._capture_valid_rect()
+        if self.anchor_edge and self.normal_geometry is not None:
+            rect = QRect(self.normal_geometry)
+        else:
+            rect = self._capture_valid_rect()
         save_config_node(_CONFIG_NODE, dict(
             geometry=self.saveGeometry().toHex().data().decode('ascii'),
             window_rect=[int(rect.x()), int(rect.y()), int(rect.width()), int(rect.height())],
+            anchor_edge=self._magnetic_dock.get_anchor_edge(),
+            is_hidden_state=bool(getattr(self, 'is_hidden_state', False)),
+            stays_on_top=bool(getattr(self, 'stays_on_top', False)),
             pool=self.pool_button.isChecked(),
             opportunity_only=self.opportunity_button.isChecked(),
             buyable_only=self.buyable_only_button.isChecked(),
@@ -793,7 +844,7 @@ class StockCatchDialog(QDialog):
             strong_only=self.strong_only_button.isChecked(),
             ebb_only=self.ebb_only_button.isChecked(),
             auto_fit=bool(self._auto_fit_enabled),
-            visible=self.isVisible() if visible is None else visible,
+            visible=(self.isVisible() or bool(getattr(self, 'is_hidden_state', False))) if visible is None else visible,
         ), config_path=self.config_path)
         fn = getattr(self.view, 'save_header_state', None)
         if callable(fn):
@@ -802,39 +853,168 @@ class StockCatchDialog(QDialog):
             except Exception:
                 pass
 
+    def _is_active_or_docked(self) -> bool:
+        return not getattr(self, '_closing', False) and (
+            self.isVisible() or bool(getattr(self, 'is_hidden_state', False))
+        )
+
+    def _update_dock_window_title(self, mode_label: str = '', shown: Optional[int] = None, total: Optional[int] = None):
+        if not mode_label or shown is None:
+            title = '潮汐个股捕手'
+        elif total is not None and int(total) > 0 and int(total) != int(shown):
+            title = f'潮汐个股捕手 | {mode_label} (过滤后 {int(shown)} 只 / 共 {int(total)} 只)'
+        else:
+            title = f'潮汐个股捕手 | {mode_label} (共 {int(shown)} 只)'
+        if self.windowTitle() != title:
+            self.setWindowTitle(title)
+
+    def _on_snap_timer_timeout(self):
+        self._magnetic_dock.detect_and_snap()
+
+    def _on_hover_timer_timeout(self):
+        self._magnetic_dock.check_hover()
+
+    def _on_magnetic_state_saved(self):
+        if self.anchor_edge and self.normal_geometry is not None:
+            self._last_valid_rect = QRect(self.normal_geometry)
+        self._save_timer.start()
+
+    def _on_magnetic_status(self, message: str):
+        if hasattr(self, 'status'):
+            self.status.setText(str(message))
+
+    def _on_after_dock_show(self, was_hidden: bool):
+        if self.anchor_edge and self.normal_geometry is not None:
+            self._last_valid_rect = QRect(self.normal_geometry)
+        if not was_hidden:
+            return
+        parent = self.parent()
+        if parent is not None and hasattr(parent, '_update_stock_catch'):
+            try:
+                parent._update_stock_catch()
+            except Exception:
+                pass
+        else:
+            self._render(force=True)
+
+    def show_normal_position(self):
+        self._magnetic_dock.show_normal_position(from_group_toggle=False)
+
+    def hide_to_edge(self):
+        return self._magnetic_dock.hide_to_edge()
+
+    def _toggle_stay_on_top(self):
+        enable = not self.stays_on_top
+        if enable:
+            edge = self._magnetic_dock.get_anchor_edge()
+            rect = QRect(self.normal_geometry or self.geometry())
+            self._top_restore_dock = (edge, rect, bool(self.is_hidden_state)) if edge else None
+            self.snap_timer.stop()
+            self.hover_timer.stop()
+            self._magnetic_dock.on_stays_on_top_changed(True)
+        set_seamless_stay_on_top(self, enable)
+        if not enable and self._top_restore_dock:
+            edge, rect, was_hidden = self._top_restore_dock
+            self._top_restore_dock = None
+            self._magnetic_dock.apply_arranged_geometry(edge, (rect.x(), rect.y(), rect.width(), rect.height()))
+            if was_hidden:
+                self._magnetic_dock.hide_to_edge()
+        self._save_timer.start()
+
+    def keyPressEvent(self, event):
+        if self._magnetic_dock.handle_key_press(event):
+            return
+        super().keyPressEvent(event)
+
     def showEvent(self, event):
+        was_closed = getattr(self, '_closing', False)
+        self._closing = False
+        if was_closed:
+            self._magnetic_dock.on_window_reopened()
         super().showEvent(event)
-        if self._last_valid_rect is not None and not self.isMinimized():
+        if (
+            self._last_valid_rect is not None
+            and not self.anchor_edge
+            and not self.isMinimized()
+            and not getattr(self, '_dock_restoring_from_handle', False)
+            and not getattr(self, '_in_snap_action', False)
+            and not getattr(self, 'is_hidden_state', False)
+        ):
             if self.pos() != self._last_valid_rect.topLeft() or self.size() != self._last_valid_rect.size():
                 self.resize(self._last_valid_rect.size())
                 self.move(self._last_valid_rect.topLeft())
+        if (
+            self.anchor_edge
+            and not self.is_hidden_state
+            and not self.stays_on_top
+            and not self.isMaximized()
+            and not self.isFullScreen()
+            and not self.hover_timer.isActive()
+        ):
+            self.leave_ticks = 0
+            self.hover_timer.start()
         if self._auto_fit_enabled:
             self._fit_timer.start()
         if self.opportunity_button.isChecked():
+            self._opp_live_timer.setInterval(3000)
             self._opp_live_timer.start()
             self._render(force=True)
 
     def hideEvent(self, event):
-        self._opp_live_timer.stop()
+        docked = bool(getattr(self, 'is_hidden_state', False)) and not getattr(self, '_closing', False)
+        if docked and self.opportunity_button.isChecked():
+            self._opp_live_timer.setInterval(10000)
+            if not self._opp_live_timer.isActive():
+                self._opp_live_timer.start()
+        else:
+            self._opp_live_timer.stop()
+        self.snap_timer.stop()
+        self.hover_timer.stop()
         super().hideEvent(event)
 
     def moveEvent(self, event):
         super().moveEvent(event)
-        if self.isVisible() and not self.isMinimized():
+        if not hasattr(self, 'snap_timer'):
+            return
+        if (
+            self.is_hidden_state
+            or self.isMaximized()
+            or self.isFullScreen()
+            or self._in_snap_action
+            or self.stays_on_top
+        ):
+            self.snap_timer.stop()
+        elif self.isVisible():
+            self.snap_timer.start(300)
+        if (
+            self.isVisible()
+            and not self.isMinimized()
+            and not self._in_snap_action
+            and not self.is_hidden_state
+        ):
             self._capture_valid_rect()
             self._save_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.isVisible() and not self.isMinimized():
+        if self.isVisible() and not self.isMinimized() and not self.is_hidden_state:
             self._capture_valid_rect()
+            if (
+                self.anchor_edge
+                and not (self.isMaximized() or self.isFullScreen() or self._in_snap_action)
+            ):
+                self.normal_geometry = self.geometry()
             if self._auto_fit_enabled:
                 self._fit_timer.start()
             self._save_timer.start()
 
     def closeEvent(self, event):
+        self._closing = True
         self._opp_live_timer.stop()
         self._fit_timer.stop()
+        self.snap_timer.stop()
+        self.hover_timer.stop()
+        self._magnetic_dock.on_window_closed()
         self._capture_valid_rect()
         self.save(visible=False)
         self.update_frame(None, 0, '')
@@ -844,7 +1024,8 @@ class StockCatchDialog(QDialog):
         is_opp = self.opportunity_button.isChecked()
         self.buyable_only_button.setVisible(is_opp)
         self.buyable_only_button.setEnabled(is_opp)
-        if self.isVisible() and is_opp:
+        if self._is_active_or_docked() and is_opp:
+            self._opp_live_timer.setInterval(3000 if self.isVisible() else 10000)
             if not self._opp_live_timer.isActive():
                 self._opp_live_timer.start()
         else:
@@ -881,7 +1062,7 @@ class StockCatchDialog(QDialog):
 
     def _on_opp_timer_tick(self):
         # 仅做轻量版本号比对：引擎数据未推进（与底层刷新周期对齐）时零计算、零重建
-        if not (self.isVisible() and self.opportunity_button.isChecked()):
+        if not (self._is_active_or_docked() and self.opportunity_button.isChecked()):
             return
         from ats.fusion.catcher_alignment import CatcherAlignmentEngine
         if CatcherAlignmentEngine.get_instance().data_revision != self._opp_rev_seen:
@@ -1040,10 +1221,10 @@ class StockCatchDialog(QDialog):
         else:
             frame, timeline, error = payload
             checkpoint = None
-        if self.isVisible() and self._frame_key(self._requested[0]) == self._frame_key(frame):
+        if self._is_active_or_docked() and self._frame_key(self._requested[0]) == self._frame_key(frame):
             self._completed = (frame, timeline, error, self._frame_key(frame))
             self._completed_checkpoint = checkpoint
-        if self.isVisible():
+        if self._is_active_or_docked():
             self._render()
 
     @staticmethod
@@ -1149,10 +1330,13 @@ class StockCatchDialog(QDialog):
             self.update_favorite_button()
             cnts = res.get('counts') or {}
             sealed_n = int(cnts.get('sealed', 0))
+            buyable_n = int(cnts.get('buyable', 0))
+            total_opp = buyable_n + sealed_n
+            self._update_dock_window_title('今日机会', len(rows), total_opp if total_opp > 0 else None)
             sealed_tip = f' · 已封板 {sealed_n} 只(已隐藏)' if (only_buy and sealed_n > 0) else (f' · 含封板 {sealed_n} 只' if sealed_n > 0 else '')
             self.status.setText(
                 f"🎯 今日可操作机会 · {res.get('day', '')} {res.get('clock', '')} · "
-                f"展示 {len(rows)} 只 (可买 {int(cnts.get('buyable', 0))}: "
+                f"展示 {len(rows)} 只 (可买 {buyable_n}: "
                 f"起爆{int(cnts.get('ignite', 0))}/低吸{int(cnts.get('dip', 0))}/"
                 f"冲板{int(cnts.get('pre_board', 0))}/分歧{int(cnts.get('game', 0))}{sealed_tip})"
             )
@@ -1168,7 +1352,8 @@ class StockCatchDialog(QDialog):
             if not force and self._stamp == md_stamp:
                 return
             self._stamp = md_stamp
-            rows = eng.get_tracked_rows(only_strong=strong_only)
+            all_rows = eng.get_tracked_rows(only_strong=False)
+            rows = [r for r in all_rows if r.get('strong_keep', False)] if strong_only else list(all_rows)
             if query:
                 rows = [
                     r for r in rows
@@ -1191,6 +1376,8 @@ class StockCatchDialog(QDialog):
                 finally:
                     self._updating_model = False
             self.update_favorite_button()
+            md_label = '多日退潮' if ebb_only else ('多日留强' if strong_only else '多日跟踪')
+            self._update_dock_window_title(md_label, len(rows), len(all_rows) if len(all_rows) > 0 else None)
             status_suffix = f' · 退潮 {len(rows)} 只' if ebb_only else ''
             self.status.setText(f'多日持续跟踪账本 · 共 {len(rows)} 只{status_suffix}')
             return
@@ -1212,6 +1399,7 @@ class StockCatchDialog(QDialog):
                     self._updating_model = False
             self.view.setEnabled(False)
             self.update_favorite_button()
+            self._update_dock_window_title()
             self.status.setText(f'等待潮汐行情 · {mode}' if mode else '等待潮汐行情')
             return
         query = self.search.text().strip().casefold()
@@ -1248,7 +1436,7 @@ class StockCatchDialog(QDialog):
                     self._updating_model = False
                 self.view.setEnabled(False)
                 self.update_favorite_button()
-            if self._job is None and self.isVisible():
+            if self._job is None and self._is_active_or_docked():
                 prev_frame, prev_timeline, _prev_err, _prev_key = self._completed
                 start_slot = 0
                 resume_tl = None
@@ -1289,9 +1477,13 @@ class StockCatchDialog(QDialog):
             ], dtype=int) if signals else np.empty(0, dtype=int)
             if len(confirmed):
                 ids = np.r_[confirmed, ids[~np.isin(ids, confirmed)]]
+            base_total = len(ids)
+            dock_label = '信号池'
             summary = f'信号池 {len(ids)} 只 · 近5分钟确认 {len(confirmed)} 只'
         else:
             ids = rankings[slot] if 0 <= slot < len(rankings) else np.empty(0, dtype=int)
+            base_total = len(ids)
+            dock_label = '捕手Top10'
             summary = f'Top 10 · {len(ids)} 只'
         if query:
             ids = np.array([sid for sid in ids if query in frame['codes'][sid].casefold()
@@ -1334,4 +1526,5 @@ class StockCatchDialog(QDialog):
         finally:
             self._updating_model = False
         self.update_favorite_button()
+        self._update_dock_window_title(dock_label, len(ids), base_total if base_total > 0 else None)
         self.status.setText(f'{label} · {summary}')
