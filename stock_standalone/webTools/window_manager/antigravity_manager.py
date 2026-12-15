@@ -383,7 +383,130 @@ def _extract_credential_id_token_email(cred_or_profile: dict) -> str:
     return ""
 
 
-def _restore_app_credential_snapshot(profile: dict) -> bool:
+def _read_credential_blob(target: str):
+    """只读指定 Windows 通用凭据；返回 (UserName, blob, persist)，不存在返回 None。"""
+    if sys.platform != "win32" or not target:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class CREDENTIALW_READ(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wintypes.DWORD),
+                ("Type", wintypes.DWORD),
+                ("TargetName", wintypes.LPWSTR),
+                ("Comment", wintypes.LPWSTR),
+                ("LastWritten", wintypes.FILETIME),
+                ("CredentialBlobSize", wintypes.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                ("Persist", wintypes.DWORD),
+                ("AttributeCount", wintypes.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wintypes.LPWSTR),
+                ("UserName", wintypes.LPWSTR),
+            ]
+
+        advapi32 = ctypes.WinDLL("Advapi32.dll", use_last_error=True)
+        advapi32.CredReadW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+            ctypes.POINTER(ctypes.POINTER(CREDENTIALW_READ))
+        ]
+        advapi32.CredReadW.restype = wintypes.BOOL
+        advapi32.CredFree.argtypes = [ctypes.c_void_p]
+
+        pcred = ctypes.POINTER(CREDENTIALW_READ)()
+        if advapi32.CredReadW(target, 1, 0, ctypes.byref(pcred)):
+            cred = pcred.contents
+            blob = ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize)
+            username = str(cred.UserName or "")
+            persist = int(cred.Persist or 2)
+            advapi32.CredFree(pcred)
+            if blob:
+                return username, blob, persist
+    except Exception as e:
+        logger.debug(f"Advapi32 读取凭据 {target} 异常: {e}")
+
+    try:
+        import win32cred
+        cred = win32cred.CredRead(target, win32cred.CRED_TYPE_GENERIC, 0)
+        blob = cred.get("CredentialBlob")
+        if isinstance(blob, str):
+            blob = blob.encode("utf-16-le")
+        elif isinstance(blob, memoryview):
+            blob = blob.tobytes()
+        elif blob:
+            blob = bytes(blob)
+        if blob:
+            return (
+                str(cred.get("UserName") or ""),
+                blob,
+                int(cred.get("Persist") or 2),
+            )
+    except Exception as e:
+        logger.debug(f"win32cred 读取凭据 {target} 失败: {e}")
+    return None
+
+
+def _active_app_credential_target() -> str:
+    """返回当前 Antigravity 客户端真正读取的凭据目标名。
+
+    新版客户端（--standalone LanguageServer）只认 gemini:antigravity-unified，
+    旧版只认 gemini:antigravity。这里以系统里实际存在的凭据为证据；
+    两者都不存在时按新版默认 unified，绝不回落到旧目标造成“写了个没人读的名字”。
+    """
+    if _read_credential_blob(APP_CREDENTIAL_TARGET_UNIFIED):
+        return APP_CREDENTIAL_TARGET_UNIFIED
+    if _read_credential_blob(APP_CREDENTIAL_TARGET):
+        return APP_CREDENTIAL_TARGET
+    return APP_CREDENTIAL_TARGET_UNIFIED
+
+
+def _read_active_credential_email() -> str:
+    """从客户端真正读取的凭据中解析 id_token_email（离线唯一可信的会话身份）。"""
+    got = _read_credential_blob(_active_app_credential_target())
+    if not got:
+        return ""
+    _, blob, _ = got
+    try:
+        obj = json.loads(blob.decode("utf-8", errors="ignore"))
+        if isinstance(obj, dict):
+            return str(obj.get("id_token_email") or "").strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+def _normalize_credential_blob(blob: bytes, target: str) -> bytes:
+    """把历史快照的凭据 blob 规整为目标客户端所需的 schema。
+
+    新版 unified 目标要求 unified=true；旧目标不认这个字段。解析失败时原样写回，
+    由后续在线校验如实报告失败，不做静默猜测。
+    """
+    if not blob:
+        return blob
+    try:
+        obj = json.loads(blob.decode("utf-8", errors="ignore"))
+    except Exception:
+        return blob
+    if not isinstance(obj, dict):
+        return blob
+
+    changed = False
+    if target == APP_CREDENTIAL_TARGET_UNIFIED:
+        if obj.get("unified") is not True:
+            obj["unified"] = True
+            changed = True
+    elif "unified" in obj:
+        obj.pop("unified", None)
+        changed = True
+
+    if not changed:
+        return blob
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _restore_app_credential_snapshot(profile: dict, target: str = "") -> bool:
     if not profile or not profile.get(APP_PROFILE_CRED_BLOB_KEY):
         return False
     blob = _unprotect_dpapi_blob(profile[APP_PROFILE_CRED_BLOB_KEY])
@@ -391,21 +514,26 @@ def _restore_app_credential_snapshot(profile: dict) -> bool:
         logger.error("解密 Antigravity App 安全凭据失败: DPAPI 未能解密数据")
         return False
 
-    username = profile.get(APP_PROFILE_CRED_USER_KEY, "")
-    target = str(profile.get(APP_PROFILE_CRED_TARGET_KEY) or "").strip()
-    if not target:
-        target = (
-            APP_CREDENTIAL_TARGET_UNIFIED
-            if username == "antigravity-unified"
-            else APP_CREDENTIAL_TARGET
-        )
+    # 必须写入“客户端当前真正读取的凭据名”。沿用快照采集时的旧目标会让新版客户端
+    # 完全忽略本次写入，界面显示成功但账号没有任何变化。
+    resolved_target = (target or "").strip() or _active_app_credential_target()
+    blob = _normalize_credential_blob(blob, resolved_target)
 
-    return _write_generic_credential_blob(
-        target,
+    username = str(profile.get(APP_PROFILE_CRED_USER_KEY) or "")
+    if resolved_target == APP_CREDENTIAL_TARGET_UNIFIED:
+        username = "antigravity-unified"
+    elif resolved_target == APP_CREDENTIAL_TARGET:
+        username = "antigravity"
+
+    ok = _write_generic_credential_blob(
+        resolved_target,
         username,
         blob,
         int(profile.get(APP_PROFILE_CRED_PERSIST_KEY, 2) or 2),
     )
+    if ok:
+        logger.info(f"已写入 Antigravity App 系统凭据目标: {resolved_target}")
+    return ok
 
 
 def _has_app_credential_snapshot(profile: dict) -> bool:
@@ -595,27 +723,19 @@ def _verify_app_standalone_session(expected_email: str = "") -> str:
     """
     校验新版 Antigravity App (2.35.1+ --standalone) 的真实在线会话：
     1. Antigravity.exe 主进程运行中；
-    2. 其子进程 language_server.exe --standalone 已拉起；
-    3. 邮箱来源：app_storage.json (agy.onboarding.lastLoginUsername 优先) 为最高权威，
-       因新版 App 切号后 state.vscdb 的旧 antigravityAuthStatus 可能不更新；仅当
-       app_storage 无值时才回退 state.vscdb；
-    4. 若指定 expected_email 则识别出的邮箱必须匹配。
+    2. 邮箱来源：必须是客户端真正读取的 Windows 凭据 id_token_email。
+       app_storage.json / state.vscdb 都是本程序自己会写的东西，读它们等于自证成功，
+       会造成“提示切换成功但账号没变”的假阳性，这里一律不作为判定依据；
+    3. 若指定 expected_email 则识别出的邮箱必须匹配。
+
+    不再强制要求 --standalone LanguageServer：不同小版本拉起参数不一致，
+    卡这一条会把“其实已经切好”误判成失败并触发回滚。进程在跑 + 凭据一致
+    已足以证明重启后的会话归属。
     """
     if not _is_antigravity_app_running():
         return ""
-    if not _has_app_standalone_language_server():
-        return ""
 
-    app_login = _get_app_login_username()
-    db_email = ""
-    if not app_login:
-        try:
-            db_data = read_db_data(OLD_DB_PATH) if os.path.exists(OLD_DB_PATH) else {}
-            db_email, _ = _extract_db_app_email_and_b64(db_data)
-        except Exception:
-            db_email = ""
-
-    resolved = app_login or db_email
+    resolved = _read_active_credential_email()
     if not resolved:
         return ""
 
@@ -1019,10 +1139,13 @@ def get_dual_target_active_accounts(probe_live: bool = True) -> tuple:
     ide_email = ""
 
     # 1. 独立客户端当前账户：运行时以 LanguageServer 回读为最高权威。
-    # app_storage / state.vscdb 只用于 App 离线时显示“上次配置”，不能证明切换成功。
+    # 离线时优先用客户端真正读取的系统凭据；app_storage / state.vscdb 是本程序也会写的
+    # 派生态，只能作为最后兜底，不能用来证明“当前是哪个账户”。
     app_email = ""
     if probe_live and _get_app_processes():
         app_email = _probe_app_live_email(timeout=0.35)
+    if not app_email:
+        app_email = _read_active_credential_email()
     if not app_email:
         app_email = _get_app_login_username()
     if not app_email:
@@ -1655,6 +1778,14 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
     # 若当前系统存在 Windows 凭据则采集用于失败回滚；若不存在（如未登录/已被清理）不阻断切换。
     previous_credential = _capture_app_credential_snapshot() or {}
 
+    recorded_target = str(profile.get(APP_PROFILE_CRED_TARGET_KEY) or "").strip()
+    active_target = _active_app_credential_target()
+    if recorded_target and recorded_target != active_target:
+        logger.warning(
+            f"账户 {mask_email(email)} 的凭据快照来自 {recorded_target}，"
+            f"当前客户端读取 {active_target}，本次将按 {active_target} 写入并做真实在线校验"
+        )
+
     # 切换前重新确认运行态：已打开则必须先完整退出；未打开则直接准备新状态。
     was_running = _is_antigravity_app_running()
     if was_running:
@@ -1709,7 +1840,9 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
         if not _launch_antigravity_app():
             raise RuntimeError("Antigravity App 启动失败")
 
-        live_after = _wait_for_app_live_email(email, timeout=10.0)
+        # 真实在线校验必须等 LanguageServer 起来（冷启动可能超过 10 秒），
+        # 超时短了会把“还没起来”误判成“切换失败”并回滚。
+        live_after = _wait_for_app_live_email(email, timeout=25.0)
         if live_after != email:
             actual = mask_email(live_after) if live_after else "未检测到在线账户"
             raise RuntimeError(
@@ -1717,7 +1850,20 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
             )
 
         written = read_db_data(OLD_DB_PATH) or {}
-        _save_app_profile(email, written, accounts_dir, live_verified=True)
+        _save_app_profile(
+            email,
+            written,
+            accounts_dir,
+            credential_snapshot={
+                APP_PROFILE_CRED_TARGET_KEY: active_target,
+                APP_PROFILE_CRED_USER_KEY: (
+                    "antigravity-unified"
+                    if active_target == APP_CREDENTIAL_TARGET_UNIFIED
+                    else "antigravity"
+                ),
+            },
+            live_verified=True,
+        )
 
         for rescue in (db_rescue, storage_rescue, rescue_meta):
             try:
@@ -1772,7 +1918,13 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
         suffix = "已自动恢复原账户状态。" if rollback_ok else (
             f"自动回滚未完全成功，请保留救援文件: {rescue_meta}"
         )
-        return False, f"Antigravity App 实际切换失败：{e}；{suffix}"
+        hint = ""
+        if recorded_target and recorded_target != active_target:
+            hint = (
+                f" 该账户快照采集自旧凭据目标 {recorded_target}，当前客户端只读 "
+                f"{active_target}；请在客户端真实登录一次该账号后点击“备份客户端当前”重建快照。"
+            )
+        return False, f"Antigravity App 实际切换失败：{e}；{suffix}{hint}"
 
 
 def switch_account(target: str, accounts_dir: str = ACCOUNTS_DIR, auto_sync: bool = True, sync_target: str = "both") -> tuple:
