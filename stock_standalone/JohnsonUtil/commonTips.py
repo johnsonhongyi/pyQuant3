@@ -4550,7 +4550,17 @@ def get_url_data_requests(url, timeout=30, headers=None, retry=1):
             response.raise_for_status()
             return response.text
         except requests.exceptions.RequestException as e:
-            log.error(f'Attempt {attempt+1}/{retry} - requests error: {e} URL: {url}')
+            msg = str(e)
+            # WinError 10013 / getaddrinfo failed 在热点模式下几乎必是 NetLimiter 默认 Deny 拦截
+            # (Nuitka onefile 临时目录子进程/python.exe 未命中路径白名单)，显式标记而非静默重试
+            if '10013' in msg or 'getaddrinfo' in msg:
+                log.error(f'Attempt {attempt+1}/{retry} - requests error: {e} '
+                          f'URL: {url} '
+                          f'[HINT] 疑似 NetLimiter 热点模式拦截(默认Deny)，'
+                          f'请运行 netlimiter_status.ps1 / netlimiter_diagnose.ps1 确认，'
+                          f'或切换“正常模式”/重跑 netlimiter_switch_H.ps1 刷新白名单')
+            else:
+                log.error(f'Attempt {attempt+1}/{retry} - requests error: {e} URL: {url}')
             # 递增等待时间
             time.sleep(3 + attempt * 3)
     return ''
