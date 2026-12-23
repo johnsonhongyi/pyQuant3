@@ -560,6 +560,31 @@ def _default_ledger_root() -> Path:
         return Path.cwd() / "logs" / "signal_tracking"
 
 
+def _is_trading_day(day_str: str) -> bool:
+    """判断指定 YYYY-MM-DD 是否为交易日（优先日历，异常回退工作日）。"""
+    d_norm = str(day_str or "").strip()[:10]
+    if not d_norm:
+        return False
+    try:
+        from JohnsonUtil import commonTips as cct
+        return bool(cct.get_day_istrade_date(d_norm))
+    except Exception:
+        try:
+            return datetime.strptime(d_norm, "%Y-%m-%d").weekday() < 5
+        except Exception:
+            return False
+
+
+def _is_active_ledger_window(now_ts: float) -> bool:
+    """统一台账活跃窗口：仅限交易日 09:15~15:20（其余时段零写入真呼吸）。"""
+    lt = time.localtime(float(now_ts))
+    today_s = time.strftime("%Y-%m-%d", lt)
+    if not _is_trading_day(today_s):
+        return False
+    hhmm = lt.tm_hour * 100 + lt.tm_min
+    return 915 <= hhmm <= 1520
+
+
 class UnifiedSignalLedger:
     """精简 3 表异动统一台账，支持 <1ms 原子去重与零锁独占 Spool 追加。"""
 
@@ -575,7 +600,9 @@ class UnifiedSignalLedger:
         self._last_ingest_ts: float = 0.0
         self._last_sync_ts: float = 0.0
         self._last_settled_day: str = ""
+        self._last_eod_checked_day: str = ""
         self._startup_catchup_done: bool = False
+        self._ingested_spool_sigs: Dict[str, Tuple[int, int]] = {}
         self._init_schema()
 
     def _connect(self, timeout: float = 0.05) -> sqlite3.Connection:
@@ -795,14 +822,104 @@ class UnifiedSignalLedger:
             logger.debug("[UnifiedLedger] append_alert_spool skipped: %s", exc)
             return False
 
-    def ingest_spools(self, max_files: int = 60) -> Dict[str, Any]:
-        """单线程将独占 Spool 归并写入 events 表与 alert_broadcasts 表（幂等 INSERT OR IGNORE）。"""
+    def _scan_dirty_spools(
+        self,
+        max_files: int = 200,
+        *,
+        only_changed: bool = True,
+    ) -> Tuple[List[Path], List[Path], Dict[str, Tuple[int, int]]]:
+        """O(1) stat 扫描 Spool 目录，仅返回 (mtime_ns, size) 发生变更或未入库的文件。"""
+        if not self.spool_dir.is_dir():
+            return [], [], {}
+        all_spool = sorted(self.spool_dir.glob("spool_*.jsonl"))
+        sigs: Dict[str, Tuple[int, int]] = {}
+        dirty_events: List[Path] = []
+        dirty_alerts: List[Path] = []
+        limit = max(0, int(max_files))
+        with self._lock:
+            known_sigs = dict(self._ingested_spool_sigs)
+
+        for fp in all_spool:
+            try:
+                st = fp.stat()
+                sig = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                continue
+            sigs[fp.name] = sig
+            if only_changed and known_sigs.get(fp.name) == sig:
+                continue
+            if fp.name.startswith("spool_alerts_"):
+                if len(dirty_alerts) < limit:
+                    dirty_alerts.append(fp)
+            else:
+                if len(dirty_events) < limit:
+                    dirty_events.append(fp)
+        return dirty_events, dirty_alerts, sigs
+
+    def _has_prunable_ingested_spools(self, now_ts: float, prune_older_days: int = 7) -> bool:
+        """纯内存+stat 检查是否存在已成功入库且超过保留天数的旧 Spool。"""
+        if not self.spool_dir.is_dir():
+            return False
+        with self._lock:
+            known = dict(self._ingested_spool_sigs)
+        if not known:
+            return False
+        keep_days = max(1, int(prune_older_days))
+        cutoff_day = time.strftime("%Y-%m-%d", time.localtime(float(now_ts) - keep_days * 86400))
+        today_str = time.strftime("%Y-%m-%d", time.localtime(float(now_ts)))
+        for name in known:
+            stem = Path(name).stem
+            day_part = stem.rsplit("_", 1)[-1]
+            if (
+                len(day_part) == 10
+                and day_part[4] == "-"
+                and day_part[7] == "-"
+                and day_part < cutoff_day
+                and day_part != today_str
+            ):
+                if (self.spool_dir / name).exists():
+                    return True
+        return False
+
+    def has_pending_maintenance_work(
+        self,
+        now_ts: Optional[float] = None,
+        *,
+        prune_older_days: int = 7,
+    ) -> bool:
+        """纯只读零 SQLite 写入检测：仅在存在真正待办工作时返回 True。"""
+        now_v = float(now_ts if now_ts is not None else time.time())
+        if not self._startup_catchup_done:
+            return True
+        lt = time.localtime(now_v)
+        today_s = time.strftime("%Y-%m-%d", lt)
+        hhmm = lt.tm_hour * 100 + lt.tm_min
+        if _is_trading_day(today_s) and hhmm >= 1506 and self._last_settled_day != today_s:
+            return True
+        dirty_events, dirty_alerts, _ = self._scan_dirty_spools(max_files=1, only_changed=True)
+        if dirty_events or dirty_alerts:
+            return True
+        if _is_active_ledger_window(now_v):
+            return self._has_prunable_ingested_spools(now_v, prune_older_days=prune_older_days)
+        return False
+
+    def ingest_spools(self, max_files: int = 60, *, only_changed: bool = True) -> Dict[str, Any]:
+        """单线程将独占 Spool 增量归并写入 events 表与 alert_broadcasts 表（未变更文件 O(1) 跳过）。"""
         if not self.spool_dir.is_dir():
             return {"files": 0, "inserted": 0, "duplicates": 0, "alerts_inserted": 0, "processed_files": []}
-        all_spool = sorted(self.spool_dir.glob("spool_*.jsonl"))
-        alert_files = [p for p in all_spool if p.name.startswith("spool_alerts_")][:max_files]
-        files = [p for p in all_spool if not p.name.startswith("spool_alerts_")][:max_files]
+        files, alert_files, sigs = self._scan_dirty_spools(max_files=max_files, only_changed=only_changed)
         processed_files: List[str] = [p.name for p in files] + [p.name for p in alert_files]
+        if not files and not alert_files:
+            with self._lock:
+                already_ingested = sorted(k for k in self._ingested_spool_sigs if k in sigs)
+            return {
+                "files": 0,
+                "inserted": 0,
+                "duplicates": 0,
+                "alerts_inserted": 0,
+                "processed_files": already_ingested,
+            }
+
         parsed_items: List[Dict[str, Any]] = []
         for fp in files:
             try:
@@ -843,12 +960,17 @@ class UnifiedSignalLedger:
                 continue
 
         if not parsed_items and not alert_files:
+            with self._lock:
+                for p in files:
+                    if p.name in sigs:
+                        self._ingested_spool_sigs[p.name] = sigs[p.name]
+                ingested_names = sorted(set(processed_files) | {k for k in self._ingested_spool_sigs if k in sigs})
             return {
                 "files": len(files),
                 "inserted": 0,
                 "duplicates": 0,
                 "alerts_inserted": 0,
-                "processed_files": processed_files,
+                "processed_files": ingested_names,
             }
 
         missing_days = sorted({it["day"] for it in parsed_items if it["price"] <= 0.0 and it["day"]})
@@ -954,12 +1076,18 @@ class UnifiedSignalLedger:
                 conn.commit()
                 alerts_inserted = conn.total_changes - before_a
 
+        with self._lock:
+            for p in files + alert_files:
+                if p.name in sigs:
+                    self._ingested_spool_sigs[p.name] = sigs[p.name]
+            ingested_names = sorted(set(processed_files) | {k for k in self._ingested_spool_sigs if k in sigs})
+
         return {
             "files": len(files) + len(alert_files),
             "inserted": inserted,
             "duplicates": max(0, len(rows) - inserted),
             "alerts_inserted": alerts_inserted,
-            "processed_files": processed_files,
+            "processed_files": ingested_names,
         }
 
     def ingest_spools_throttled(
@@ -969,14 +1097,14 @@ class UnifiedSignalLedger:
         prune_older_days: int = 7,
         now_ts: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """带节流保护的 Spool 归并；仅清理本次已成功导入且超过保留天数的旧 Spool（绝不误删未导入积压文件）。"""
+        """带节流保护的 Spool 归并；仅清理本次或此前已成功导入且超过保留天数的旧 Spool（绝不误删未导入积压文件）。"""
         now_v = float(now_ts if now_ts is not None else time.time())
         with self._lock:
             if (now_v - self._last_ingest_ts) < max(0.0, float(min_interval_sec)):
                 return {"skipped": 1, "files": 0, "inserted": 0, "duplicates": 0, "pruned": 0, "processed_files": []}
             self._last_ingest_ts = now_v
 
-        res = self.ingest_spools(max_files=max_files)
+        res = self.ingest_spools(max_files=max_files, only_changed=True)
         processed_set = set(res.get("processed_files") or ())
         pruned = 0
         try:
@@ -998,6 +1126,8 @@ class UnifiedSignalLedger:
                     ):
                         try:
                             fp.unlink()
+                            with self._lock:
+                                self._ingested_spool_sigs.pop(fp.name, None)
                             pruned += 1
                         except OSError:
                             pass
@@ -2180,9 +2310,25 @@ class UnifiedSignalLedger:
         signal_strategy_db: Optional[str | Path] = None,
         now_ts: Optional[float] = None,
         max_files: int = 200,
+        force: bool = False,
     ) -> Dict[str, Any]:
-        """后台周期维护：跨进程租约防冲突，盘中无损归并 Spool，启动/收盘自动补结算并刷新红黑榜。"""
+        """后台周期维护：非交易期零待办时绝对零 SQLite 写入；跨进程租约防冲突；启动/收盘自动补结算。"""
         now_v = float(now_ts if now_ts is not None else time.time())
+        lt = time.localtime(now_v)
+        today_s = time.strftime("%Y-%m-%d", lt)
+        hhmm = lt.tm_hour * 100 + lt.tm_min
+        is_trade_day = _is_trading_day(today_s)
+        need_eod = is_trade_day and hhmm >= 1506 and self._last_settled_day != today_s
+        need_startup = not self._startup_catchup_done
+
+        if not force and not need_startup and not need_eod:
+            dirty_events, dirty_alerts, _ = self._scan_dirty_spools(max_files=1, only_changed=True)
+            is_active = _is_active_ledger_window(now_v)
+            has_prunable = self._has_prunable_ingested_spools(now_v) if is_active else False
+            if not dirty_events and not dirty_alerts and not has_prunable:
+                reason = "idle_clean" if is_active else "idle_offhours"
+                return {"skipped": reason, "ingest": None, "settled": None}
+
         if not self.claim_alert(
             "000000",
             "sys:ledger_maint",
@@ -2199,11 +2345,7 @@ class UnifiedSignalLedger:
             "ingest": self.ingest_spools_throttled(min_interval_sec=25.0, max_files=max_files, now_ts=now_v),
             "settled": None,
         }
-        lt = time.localtime(now_v)
-        today_s = time.strftime("%Y-%m-%d", lt)
-        hhmm = lt.tm_hour * 100 + lt.tm_min
-        need_eod = hhmm >= 1506 and self._last_settled_day != today_s
-        need_catchup = (not self._startup_catchup_done) and (
+        need_catchup = need_startup and (
             self._has_unsettled_prior_events(today_s) or self._scorecard_needs_refresh(today_s)
         )
         if need_eod or need_catchup:
@@ -2222,6 +2364,7 @@ class UnifiedSignalLedger:
                 logger.debug("[UnifiedLedger] periodic settlement skipped: %s", exc)
             if need_eod:
                 self._last_settled_day = today_s
+                self._last_eod_checked_day = today_s
         if not self._startup_catchup_done:
             self._startup_catchup_done = True
         return res
@@ -2248,7 +2391,7 @@ def start_ledger_maintenance_daemon(
     interval_sec: float = 60.0,
     initial_delay_sec: float = 3.0,
 ) -> Optional[threading.Thread]:
-    """启动统一台账后台自愈守护线程（TK 独立运行兜底，pytest 下自动禁用）。"""
+    """启动统一台账后台自愈守护线程（非交易期 5 分钟真呼吸且零待办零写盘，pytest 下自动禁用）。"""
     if _is_pytest():
         return None
 
@@ -2257,10 +2400,18 @@ def start_ledger_maintenance_daemon(
             return
         while not stop_event.is_set():
             try:
-                get_unified_ledger().run_periodic_maintenance()
+                ledger = get_unified_ledger()
+                if ledger.has_pending_maintenance_work():
+                    ledger.run_periodic_maintenance()
             except Exception as exc:
                 logger.debug("[UnifiedLedger] daemon maintenance skipped: %s", exc)
-            if stop_event.wait(max(5.0, float(interval_sec))):
+            now_v = time.time()
+            sleep_sec = (
+                max(15.0, float(interval_sec))
+                if _is_active_ledger_window(now_v)
+                else max(300.0, float(interval_sec))
+            )
+            if stop_event.wait(sleep_sec):
                 return
 
     t = threading.Thread(target=_loop, name="TKLedgerMaintenance", daemon=True)

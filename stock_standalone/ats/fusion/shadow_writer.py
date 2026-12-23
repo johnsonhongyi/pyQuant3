@@ -68,13 +68,18 @@ def _register(writer):
         _started = True
     def run():
         from ats.archive_policy import archive_window
+        wait_sec = 30.0
         while True:
-            threading.Event().wait(30)
+            threading.Event().wait(wait_sec)
             try:
                 window, _ = archive_window()
                 if window == "close":
                     _checkpoint_all()
+                with _registry_lock:
+                    has_pending = any(w._checkpoint_pending() for w in _writers)
+                wait_sec = 30.0 if has_pending else 180.0
             except Exception:
+                wait_sec = 120.0
                 logger.exception("影子收盘检查点调度失败")
     threading.Thread(target=run, name="FusionShadowCheckpoint", daemon=True).start()
     atexit.register(_checkpoint_all, True)

@@ -2035,10 +2035,11 @@ class ATSMainWindow(QMainWindow):
             self._ramdisk_governor = None
             logger.debug("[ATS] RAMDisk 存储水位守卫初始化跳过", exc_info=True)
 
-        # 统一台账后台自动消费与 15:06 收盘结算守护（30s 节流，启动 3s 后立即补齐积压与欠账，绝不阻塞主线程）
+        # 统一台账后台自动消费与 15:06 收盘结算守护（交易期 30s 节流，非交易期 5 分钟真呼吸且零待办零线程零写盘）
         self._ledger_maint_running = False
+        self._ledger_startup_maint_done = False
         self._ledger_maintenance_timer = QTimer(self)
-        self._ledger_maintenance_timer.setInterval(30000 if market_active else 60000)
+        self._ledger_maintenance_timer.setInterval(30000 if market_active else 300000)
         self._ledger_maintenance_timer.timeout.connect(self._run_ledger_maintenance_async)
         self._ledger_maintenance_timer.start()
         QTimer.singleShot(3000, self._run_ledger_maintenance_async)
@@ -4988,7 +4989,7 @@ class ATSMainWindow(QMainWindow):
                 self._pending_linkage_quotes = None
                 self._ipc_frame_timer = QTimer(self)
                 self._ipc_frame_timer.timeout.connect(self._consume_latest_ipc_frame)
-                self._ipc_frame_timer.start(250 if self._is_market_session_active() else 1000)
+                self._ipc_frame_timer.start(250 if self._is_market_session_active() else 2000)
                 self.bridge.start_realtime_listener(
                     port=26670,
                     data_callback=self._queue_latest_ipc_frame,
@@ -5410,7 +5411,7 @@ class ATSMainWindow(QMainWindow):
             self._apply_linkage_quotes(linkage_quotes)
         ipc_timer = getattr(self, '_ipc_frame_timer', None)
         if ipc_timer is not None:
-            desired_ipc_ms = 250 if (frame is not None or self._is_market_session_active()) else 1000
+            desired_ipc_ms = 250 if (frame is not None or self._is_market_session_active()) else 2000
             if ipc_timer.interval() != desired_ipc_ms:
                 ipc_timer.setInterval(desired_ipc_ms)
 
@@ -9245,24 +9246,35 @@ class ATSMainWindow(QMainWindow):
             return
         market_active = self._is_market_session_active()
         hb_timer = getattr(self, '_linkage_heartbeat_timer', None)
-        desired_hb_ms = 30000 if market_active else 120000
+        desired_hb_ms = 30000 if market_active else 300000
         if hb_timer is not None and hb_timer.interval() != desired_hb_ms:
             hb_timer.setInterval(desired_hb_ms)
         # 若 TK 管道已被证实不可达且距离上次尝试不足 30s，跳过心跳排队，避免无效工作与队列膨胀
         if getattr(self, '_linkage_pipe_available', None) is False:
             now = time.monotonic()
-            min_retry = 30.0 if market_active else 120.0
+            min_retry = 30.0 if market_active else 300.0
             if now - getattr(self, '_linkage_pipe_last_attempt_at', 0.0) < min_retry:
                 return
         try:
-            from global_favorites import GlobalFavoriteManager
             self._refresh_linkage_quote_receipts()
+            rev_val = int(getattr(self, '_ats_linkage_consumed_revision', 0) or 0)
+            q_status = self._linkage_heartbeat_quote_status()
+            state_sig = (rev_val, q_status)
+            has_pending = bool(getattr(self, '_linkage_pending_operations', None))
+            if (
+                not market_active
+                and not has_pending
+                and getattr(self, '_linkage_pipe_available', None) is True
+                and getattr(self, '_last_sent_linkage_heartbeat', None) == state_sig
+            ):
+                return
             payload = {
                 'cmd': 'WATCHLIST_HEARTBEAT', 'consumer': 'ATS',
-                'favorites_revision': int(getattr(self, '_ats_linkage_consumed_revision', 0) or 0),
-                'quote_status': self._linkage_heartbeat_quote_status(),
+                'favorites_revision': rev_val,
+                'quote_status': q_status,
             }
             self._linkage_receipt_queue.put_nowait(payload)
+            self._last_sent_linkage_heartbeat = state_sig
         except Exception:
             logger.debug("ATS watchlist heartbeat was not queued", exc_info=True)
 
@@ -9273,7 +9285,7 @@ class ATSMainWindow(QMainWindow):
         stop_event = getattr(self, '_linkage_receipt_stop', None)
         while stop_event is not None and not stop_event.is_set():
             try:
-                payload = self._linkage_receipt_queue.get(timeout=0.5)
+                payload = self._linkage_receipt_queue.get(timeout=2.0)
             except queue.Empty:
                 continue
 
@@ -9778,17 +9790,31 @@ class ATSMainWindow(QMainWindow):
             self.market_tide_dialog = None
 
     def _run_ledger_maintenance_async(self):
-        """后台守护：盘中每 30s 归并 Spool（含报警回放），15:06 后每日自动结算一次。"""
+        """后台守护：活跃窗 30s 归并 Spool；非交易期 5 分钟真呼吸且零待办零线程零写盘。"""
         if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
             return
         if getattr(self, '_ledger_maint_running', False):
             return
+        try:
+            from ats.unified_signal_ledger import _is_active_ledger_window, get_unified_ledger
+            now_v = time.time()
+            is_active = _is_active_ledger_window(now_v)
+            timer = getattr(self, '_ledger_maintenance_timer', None)
+            desired_ms = 30000 if is_active else 300000
+            if timer is not None and timer.interval() != desired_ms:
+                timer.setInterval(desired_ms)
+            if getattr(self, '_ledger_startup_maint_done', False):
+                if not get_unified_ledger().has_pending_maintenance_work(now_ts=now_v):
+                    return
+        except Exception as exc:
+            logger.debug("[ATSMainWindow] ledger maintenance precheck skipped: %s", exc)
         self._ledger_maint_running = True
 
         def _worker():
             try:
                 from ats.unified_signal_ledger import get_unified_ledger
                 get_unified_ledger().run_periodic_maintenance()
+                self._ledger_startup_maint_done = True
             except Exception as exc:
                 logger.debug("[ATSMainWindow] ledger maintenance skipped: %s", exc)
             finally:

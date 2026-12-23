@@ -706,7 +706,15 @@ class RamDiskStorageGovernor:
                         self.step()
                     except Exception:
                         logger.debug("[RamDiskGovernor] 后台巡检异常", exc_info=True)
-                    if self._stop_event.wait(interval):
+                    wait_sec = interval
+                    if self._level == LEVEL_NORMAL:
+                        try:
+                            from JohnsonUtil import commonTips as cct
+                            if not cct.get_work_time():
+                                wait_sec = max(interval, 300.0)
+                        except Exception:
+                            pass
+                    if self._stop_event.wait(wait_sec):
                         break
 
             t = threading.Thread(

@@ -1961,6 +1961,7 @@ class CapitalDragonEngine:
                 if time.monotonic() >= next_refresh:
                     is_trading = False
                     cur_intv = interval_sec
+                    _hm_now = -1
                     notify = next_refresh == 0.0
                     try:
                         cur_intv = float(getattr(cct, 'ats_tdx_interval', interval_sec) or interval_sec)
@@ -1979,7 +1980,11 @@ class CapitalDragonEngine:
                             self._compute_market_summary_bg()
                     except Exception as exc:
                         logger.debug("Market summary refresh failed: %s", exc)
-                    next_refresh = time.monotonic() + (cur_intv if is_trading else max(60.0, cur_intv))
+                    _in_day_window = 910 <= _hm_now <= 1510
+                    if is_trading or _in_day_window or not self.peek_market_summary():
+                        next_refresh = time.monotonic() + (cur_intv if is_trading else max(60.0, cur_intv))
+                    else:
+                        next_refresh = time.monotonic() + max(300.0, cur_intv)
                 with self._bg_updater_lock:
                     frame = self._pending_summary_frame
                     self._pending_summary_frame = None

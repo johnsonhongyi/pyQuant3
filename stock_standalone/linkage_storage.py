@@ -329,9 +329,9 @@ def _archive_one(runtime, local, file_limit=None, force=False, timeout=0.25):
                                  stat.st_mtime_ns, stat.st_size)
         if not force and marker.exists():
             if marker.read_text(encoding='utf-8') == revision:
-                return
+                return False
             if time.time() - marker.stat().st_mtime < ARCHIVE_INTERVAL:
-                return
+                return False
         local.parent.mkdir(parents=True, exist_ok=True)
         temporary = local.with_name(local.name + '.closing.tmp')
         if file_limit is not None:
@@ -383,7 +383,7 @@ def _archive_one(runtime, local, file_limit=None, force=False, timeout=0.25):
                         except OSError:
                             pass
             marker.write_text(revision, encoding='utf-8')
-            return
+            return True
         try:
             source = sqlite3.connect(str(runtime), timeout=1)
             try:
@@ -423,6 +423,7 @@ def _archive_one(runtime, local, file_limit=None, force=False, timeout=0.25):
                         raise
                     time.sleep(0.05)
             marker.write_text(revision, encoding='utf-8')
+            return True
         finally:
             if temporary.exists():
                 try:
@@ -475,11 +476,15 @@ def persist_registered_runtime(timeout=20.0):
     return {'saved': saved, 'failed': failures}
 
 
+_last_reclaim_sig = {}
+
+
 def _archive_loop(runtime, local, file_limit=None):
     last_error = 0.0
     closing_since = None
+    next_sleep = 180
     while True:
-        time.sleep(60)
+        time.sleep(next_sleep)
         try:
             from ats.archive_policy import archive_window
             window, day = archive_window()
@@ -487,12 +492,16 @@ def _archive_loop(runtime, local, file_limit=None):
                 _reclaim_runtime(runtime)
             if window != 'close':
                 closing_since = None
+                next_sleep = 180
                 continue
+            next_sleep = 60
             if closing_since is None:
                 closing_since = time.monotonic()
             if time.monotonic() - closing_since < ARCHIVE_SETTLE_SECONDS:
+                next_sleep = 60
                 continue
-            _archive_one(runtime, local, file_limit)
+            archived = _archive_one(runtime, local, file_limit)
+            next_sleep = 60 if archived else 180
         except DirectoryBusy:
             if time.monotonic() - last_error >= 300:
                 last_error = time.monotonic()
@@ -510,6 +519,11 @@ def _archive_loop(runtime, local, file_limit=None):
 def _reclaim_runtime(runtime):
     """Bounded background reclamation on RAMDisk, never a full intraday VACUUM."""
     try:
+        st = runtime.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        key = str(runtime)
+        if _last_reclaim_sig.get(key) == sig:
+            return
         with directory_write_lock(str(runtime.parent), timeout=0.05):
             marker = runtime.parent / (runtime.name + '.reclaim_time')
             if marker.exists() and time.time() - marker.stat().st_mtime < RECLAIM_INTERVAL:
@@ -517,11 +531,15 @@ def _reclaim_runtime(runtime):
             marker.touch()
             with closing(sqlite3.connect(str(runtime), timeout=0.05)) as connection:
                 if connection.execute('PRAGMA auto_vacuum').fetchone()[0] != 2:
+                    _last_reclaim_sig[key] = sig
                     return
                 pages = connection.execute('PRAGMA page_count').fetchone()[0]
                 free_pages = connection.execute('PRAGMA freelist_count').fetchone()[0]
                 if free_pages >= RECLAIM_PAGES and free_pages >= pages // 5:
                     connection.execute('PRAGMA incremental_vacuum(%d)' % RECLAIM_PAGES).fetchall()
                     connection.commit()
-    except (DirectoryBusy, TimeoutError, sqlite3.OperationalError):
+                    st_after = runtime.stat()
+                    sig = (st_after.st_mtime_ns, st_after.st_size)
+            _last_reclaim_sig[key] = sig
+    except (OSError, DirectoryBusy, TimeoutError, sqlite3.OperationalError):
         return

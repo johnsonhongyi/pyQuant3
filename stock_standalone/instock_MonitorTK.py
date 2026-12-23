@@ -2834,11 +2834,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             return
         try:
             # 🛡️ 仅在交易日及工作时段才提交买卖决策，非交易日完全静默走 cache
-            if cct.get_trade_date_status() and cct.get_work_time():
+            is_work = bool(cct.get_trade_date_status() and cct.get_work_time())
+            if is_work:
                 self.executor.submit(self.bg_kernel_auto_execute_once, True)
         except Exception as e:
+            is_work = False
             logger.debug(f"[BgKernel] heartbeat submit failed: {e}")
-        self._schedule_after(15000, self._bg_kernel_heartbeat)
+        self._schedule_after(15000 if is_work else 60000, self._bg_kernel_heartbeat)
 
     def _bg_premarket_diagnose_heartbeat(self):
         """今日盘前诊断心跳检测：交易日 08:50 - 09:10 之间自动触发盘前诊断计算"""
@@ -2980,7 +2982,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             self._is_pumping_events = False
             if not getattr(self, '_is_closing', False):
                 try:
-                    next_qt_ms = 500
+                    next_qt_ms = 1000
                     qt_app_chk = QApplication.instance()
                     if qt_app_chk is not None:
                         try:
@@ -2989,9 +2991,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             has_visible_qt = True
                         if has_visible_qt:
                             try:
-                                next_qt_ms = 50 if cct.get_work_time() else 150
+                                next_qt_ms = 50 if cct.get_work_time() else 300
                             except Exception:
-                                next_qt_ms = 100
+                                next_qt_ms = 200
                     self._qt_event_after_id = self.after(next_qt_ms, self._process_qt_events)
                 except tk.TclError:
                     pass
@@ -3039,12 +3041,20 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     task = self.tk_dispatch_queue.get_nowait()
                     self._last_dispatch_active_ts = time.time()  # [PERF] 记录最后活动时间
                 except Empty:
-                    # [PERF] 自适应心跳机制：如果队列有积压则 8ms 极速轮询；如果偶尔有任务则 50ms 待机；如果长闲则 150ms 休眠
+                    # [PERF] 自适应心跳机制：积压 8ms；偶发 50ms；交易期长闲 150ms；非交易期长闲 500ms 真呼吸
                     if processed_count > 0:
                         next_delay = 8
                     else:
                         idle_time = time.time() - getattr(self, '_last_dispatch_active_ts', 0)
-                        next_delay = 150 if idle_time > 2.0 else 50
+                        if idle_time > 5.0:
+                            try:
+                                next_delay = 150 if cct.get_work_time() else 500
+                            except Exception:
+                                next_delay = 250
+                        elif idle_time > 2.0:
+                            next_delay = 150
+                        else:
+                            next_delay = 50
                     break
                 
                 if not callable(task):
@@ -3651,6 +3661,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
             try:
                 msg = wintypes.MSG()
+                _msg_wait = getattr(user32, "MsgWaitForMultipleObjects", None)
+                if _msg_wait is not None:
+                    try:
+                        _msg_wait.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, wintypes.DWORD]
+                        _msg_wait.restype = wintypes.DWORD
+                    except Exception:
+                        _msg_wait = None
                 while not self._hotkey_stop_event.is_set():
                     if user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                         if msg.message == 0x0312:
@@ -3662,8 +3679,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 cb()
                         user32.TranslateMessage(ctypes.byref(msg))
                         user32.DispatchMessageW(ctypes.byref(msg))
+                    elif _msg_wait is not None:
+                        try:
+                            _msg_wait(0, None, False, 500, 0x04FF)
+                        except Exception:
+                            time.sleep(0.2)
                     else:
-                        time.sleep(0.05)
+                        time.sleep(0.2)
             except Exception as e:
                 logger.error(f"❌ [Hotkey] 备用线程异常: {e}")
             finally:
@@ -7792,7 +7814,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     def _ordered_business_worker(self, market_queue, business_queue):
         while not getattr(self, '_is_closing', False) and market_queue is self.queue:
             try:
-                frame = business_queue.get(timeout=0.2)
+                frame = business_queue.get(timeout=1.0)
             except Empty:
                 continue
             try:
@@ -7820,7 +7842,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             try:
                 # 1. 按最新值语义单帧消费；Queue.empty() 不可靠，且无界反序列化积压会拖垮全进程。
                 try:
-                    latest_p = market_queue.get(timeout=0.2)
+                    latest_p = market_queue.get(timeout=1.0)
                 except Empty:
                     continue
                 if isinstance(latest_p, bytes):
@@ -8081,12 +8103,27 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 
                 latest_df = None
 
-                # 📂 确保 K 线缓存周期性保存 (即便没有新数据进入队列)
+                # 📂 确保 K 线缓存周期性保存 (非交易期干净/已收盘保存时零线程创建，交易期 60s 节流)
                 if hasattr(self, 'realtime_service') and self.realtime_service:
-                    if not getattr(self, '_cache_save_inflight', False) and time.monotonic() - getattr(self, '_last_cache_save_check', 0) >= 5.0:
+                    service = self.realtime_service
+                    try:
+                        _is_work_cache = bool(cct.get_work_time())
+                    except Exception:
+                        _is_work_cache = False
+                    _kc = getattr(service, 'kline_cache', None)
+                    _kc_dirty = bool(getattr(_kc, '_is_dirty', False)) if _kc is not None else False
+                    _today_iso = time.strftime("%Y-%m-%d")
+                    _post_saved = getattr(service, '_post_close_saved_date', '') == _today_iso
+                    _hhmm_cache = int(time.strftime("%H%M"))
+                    _min_save_interval = 15.0 if (1500 <= _hhmm_cache <= 1505) else 60.0
+                    _need_cache_save = _kc_dirty and (_is_work_cache or not _post_saved)
+                    if (
+                        _need_cache_save
+                        and not getattr(self, '_cache_save_inflight', False)
+                        and time.monotonic() - getattr(self, '_last_cache_save_check', 0) >= _min_save_interval
+                    ):
                         self._last_cache_save_check = time.monotonic()
                         self._cache_save_inflight = True
-                        service = self.realtime_service
                         def save_periodic_cache():
                             try:
                                 service.save_cache(force=False)
@@ -8216,13 +8253,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             logger.error(f"Error starting tree update: {e}", exc_info=True)
             self._is_processing_tree_data = False
         finally:
-            # Re-schedule fallback heartbeat
+            # Re-schedule fallback heartbeat (非交易期无数据无信号时放宽至 15s 真呼吸)
             if hasattr(self, '_update_tree_timer'):
                 try:
                     self.after_cancel(self._update_tree_timer)
                 except Exception:
                     pass
-            self._update_tree_timer = self.after(5000, self.update_tree)
+            try:
+                _next_tree_ms = 5000 if cct.get_work_time() else 15000
+            except Exception:
+                _next_tree_ms = 10000
+            self._update_tree_timer = self.after(_next_tree_ms, self.update_tree)
 
     @staticmethod
     def _sanitize_market_frame(d):
@@ -9466,15 +9507,18 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             with self._df_lock:
                 frame = getattr(self, 'df_all', None)
                 frame_at = getattr(self, '_linkage_market_frame_at', 0.0)
-            favorite_statuses = [
-                self._system_linkage_quote_status(code, frame, frame_at)
-                for code in list(favorites)[:512]
-            ]
+            favorite_statuses = []
+            for code in list(favorites)[:16]:
+                st_c = self._system_linkage_quote_status(code, frame, frame_at)
+                favorite_statuses.append(st_c)
+                if st_c == 'ready':
+                    break
             overall_status = next(
                 (candidate for candidate in ('ready', 'market_closed', 'quota_limited', 'stale', 'pending_fetch')
                  if candidate in favorite_statuses),
                 'unknown',
             )
+            self._last_tk_linkage_hb_state = (revision, overall_status)
             gateway.report_consumer_heartbeat('TK', revision, overall_status)
         except TimeoutError as te:
             logger.warning('System-linkage TK heartbeat delayed due to database busy: %s', te)
@@ -9486,18 +9530,40 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     def _system_linkage_heartbeat(self):
         if getattr(self, '_is_closing', False):
             return
+        try:
+            is_work = bool(cct.get_work_time())
+        except Exception:
+            is_work = False
         gateway = getattr(self, '_system_linkage_gateway', None)
         if gateway and gateway._server and not getattr(self, '_system_linkage_heartbeat_running', False):
-            self._system_linkage_heartbeat_running = True
-            try:
-                threading.Thread(
-                    target=self._report_system_linkage_state, args=(gateway,),
-                    name="LinkageTKHeartbeat", daemon=True,
-                ).start()
-            except Exception:
-                self._system_linkage_heartbeat_running = False
-                logger.exception('Could not start System-linkage TK heartbeat worker')
-        self._schedule_after(5000, self._system_linkage_heartbeat)
+            should_report = is_work
+            if not should_report:
+                has_pending = bool(getattr(self, '_tk_linkage_pending_receipts', None))
+                try:
+                    cur_rev = int(getattr(self, '_tk_linkage_consumed_revision', 0) or 0)
+                except Exception:
+                    cur_rev = 0
+                last_state = getattr(self, '_last_tk_linkage_hb_state', None)
+                if (
+                    not getattr(self, '_tk_linkage_offhours_reported', False)
+                    or has_pending
+                    or (last_state is not None and last_state[0] != cur_rev)
+                ):
+                    should_report = True
+                    self._tk_linkage_offhours_reported = True
+            else:
+                self._tk_linkage_offhours_reported = False
+            if should_report:
+                self._system_linkage_heartbeat_running = True
+                try:
+                    threading.Thread(
+                        target=self._report_system_linkage_state, args=(gateway,),
+                        name="LinkageTKHeartbeat", daemon=True,
+                    ).start()
+                except Exception:
+                    self._system_linkage_heartbeat_running = False
+                    logger.exception('Could not start System-linkage TK heartbeat worker')
+        self._schedule_after(10000 if is_work else 120000, self._system_linkage_heartbeat)
 
     def controlled_gc_loop(self):
         """
@@ -10089,17 +10155,25 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 logger.warning(f"Error in realtime ready callback: {cb_e}")
                         self._realtime_ready_callbacks.clear()
 
-                # 每1秒（约10次心跳）将当前窗口同步给热键进程
-                sync_cnt = getattr(self, '_rotator_sync_counter', 0)
-                sync_cnt += 1
-                if sync_cnt >= 10:
+                # 交易期 250ms×4=1s，非交易期 1000ms×5=5s 同步给热键进程（大幅降低空闲唤醒）
+                try:
+                    _hb_work = bool(cct.get_work_time())
+                except Exception:
+                    _hb_work = False
+                sync_cnt = getattr(self, '_rotator_sync_counter', 0) + 1
+                sync_threshold = 4 if _hb_work else 5
+                if sync_cnt >= sync_threshold:
                     self._rotator_sync_counter = 0
                     self.sync_rotator_windows()
                 else:
                     self._rotator_sync_counter = sync_cnt
                 self._ui_heartbeat()
-                
-        self.after(100, _beat)
+
+        try:
+            _next_beat_ms = 250 if cct.get_work_time() else 1000
+        except Exception:
+            _next_beat_ms = 500
+        self.after(_next_beat_ms, _beat)
 
     def _start_rotator_sender_worker(self):
         """启动长驻后台线程，单 worker 消费发送队列中的窗口数据，防止频繁创建 Thread 耗尽句柄 (KISS/DRY 原则)"""
@@ -10309,7 +10383,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             
             logger.info("📡 Diagnostic Watchdog active (Threshold: 2.0s).")
             while not getattr(self, "_is_closing", False):
-                time.sleep(0.5)
+                time.sleep(1.5)
                 if getattr(self, '_is_closing', False):
                     break
                 delay = time.time() - getattr(self, "_last_ui_heartbeat", 0)
@@ -13744,9 +13818,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             logger.warning(f"Error in poll_favorites_loop: {e}")
         finally:
             try:
-                next_fav_ms = 2000 if cct.get_work_time() else 5000
+                next_fav_ms = 2000 if cct.get_work_time() else 30000
             except Exception:
-                next_fav_ms = 5000
+                next_fav_ms = 10000
             self.after(next_fav_ms, self._poll_favorites_loop)
 
     def _drain_favorite_write_results(self):

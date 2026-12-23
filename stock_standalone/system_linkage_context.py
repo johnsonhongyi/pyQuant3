@@ -724,13 +724,32 @@ class SystemLinkageContextClient:
             return str(event.get("event_type", "事件")) + transition
         return ""
 
+    def _is_linkage_active_hours(self):
+        try:
+            return bool(self.config.get_work_time())
+        except Exception:
+            try:
+                from JohnsonUtil import commonTips as cct
+                return bool(cct.get_work_time())
+            except Exception:
+                return False
+
     def _run(self):
         while not self._stop.is_set():
             # A self-wakeup on revision conflict must not become a busy retry loop.
             delay = getattr(self, '_next_attention_poll', 0.0) - time.monotonic()
             if delay > 0 and self._stop.wait(delay):
                 break
-            self._next_attention_poll = time.monotonic() + 5.0
+            is_fast_test = float(getattr(self, "poll_interval", 30.0) or 30.0) < 1.0
+            active_hours = True if is_fast_test else self._is_linkage_active_hours()
+            fail_cnt = max(
+                int(getattr(self, "_outbox_consecutive_failures", 0) or 0),
+                int(getattr(self, "_peer_consecutive_failures", 0) or 0),
+            )
+            if is_fast_test or active_hours or fail_cnt == 0:
+                self._next_attention_poll = time.monotonic() + (5.0 if (is_fast_test or active_hours) else 60.0)
+            else:
+                self._next_attention_poll = time.monotonic() + min(300.0, 60.0 * (2 ** min(fail_cnt - 1, 3)))
             try:
                 self._drain_source_events()
                 try:
@@ -743,7 +762,9 @@ class SystemLinkageContextClient:
                 if self._attention_enabled and self._favorite_manager is not None:
                     try:
                         self._sync_attention()
+                        self._peer_consecutive_failures = 0
                     except Exception as error:
+                        self._peer_consecutive_failures = int(getattr(self, "_peer_consecutive_failures", 0) or 0) + 1
                         self._attention_status = "stale: " + str(error)
                         if str(error) in ("attention_revision_conflict", "favorites_revision_conflict"):
                             self._attention_wakeup.set()
@@ -759,18 +780,21 @@ class SystemLinkageContextClient:
                     self._wait_for_next_poll()
                     self._attention_wakeup.clear()
                     continue
-                self._next_context_poll = time.monotonic() + self.poll_interval
+                ctx_interval = self.poll_interval if (is_fast_test or active_hours) else max(self.poll_interval, 300.0)
+                self._next_context_poll = time.monotonic() + ctx_interval
                 snapshot = self._fetch_json("/api/v1/linkage/context")
                 if not isinstance(snapshot, dict) or snapshot.get("schema_version") != 1 or not snapshot.get("snapshot_id"):
                     raise ValueError("invalid_context_snapshot")
                 self._store_snapshot(snapshot)
                 self._sync_events()
+                self._peer_consecutive_failures = 0
                 with self._lock:
                     self._snapshot = snapshot
                     self._status = {"state": "online", "error": "", "snapshot_id": snapshot["snapshot_id"],
                                     "attention": self._attention_status, "publish": self._publisher_status}
                 self._notify()
             except Exception as error:
+                self._peer_consecutive_failures = int(getattr(self, "_peer_consecutive_failures", 0) or 0) + 1
                 with self._lock:
                     self._status = {"state": "stale" if self._snapshot else "unavailable", "error": str(error),
                                     "attention": self._attention_status, "publish": self._publisher_status}
@@ -781,10 +805,13 @@ class SystemLinkageContextClient:
 
     def _wait_for_next_poll(self):
         now = time.monotonic()
-        deadline = getattr(self, '_next_context_poll', now + self.poll_interval)
+        is_fast_test = float(getattr(self, "poll_interval", 30.0) or 30.0) < 1.0
+        active_hours = True if is_fast_test else self._is_linkage_active_hours()
+        cap = self.poll_interval if (is_fast_test or active_hours) else max(self.poll_interval, 300.0)
+        deadline = getattr(self, '_next_context_poll', now + cap)
         if self._attention_enabled:
-            deadline = min(deadline, getattr(self, '_next_attention_poll', now + 5.0))
-        self._attention_wakeup.wait(max(0.0, min(self.poll_interval, deadline - now)))
+            deadline = min(deadline, getattr(self, '_next_attention_poll', now + (5.0 if (is_fast_test or active_hours) else 60.0)))
+        self._attention_wakeup.wait(max(0.0, min(cap, deadline - now)))
 
     def _on_favorites_changed(self, event):
         if not isinstance(event, dict) or event.get("origin") == "remote_sync":
@@ -1035,6 +1062,9 @@ class SystemLinkageContextClient:
         if not self._attention_enabled or not self._outbox_flush_lock.acquire(blocking=False):
             return
         try:
+            backoff_until = float(getattr(self, "_outbox_peer_backoff_until", 0.0) or 0.0)
+            if backoff_until > time.monotonic():
+                return
             limit = max(1, min(int(limit), 10))
             with self._connection(read_only=True) as connection:
                 rows = connection.execute("SELECT evidence_id,payload,attempts FROM linkage_context_outbox WHERE next_attempt<=? ORDER BY created_at,evidence_id LIMIT ?",
@@ -1048,9 +1078,17 @@ class SystemLinkageContextClient:
                         raise ValueError("context_evidence_http_" + str(status) + ":" + str(code))
                     with self._connection() as connection:
                         connection.execute("DELETE FROM linkage_context_outbox WHERE evidence_id=?", (row["evidence_id"],))
+                    self._outbox_consecutive_failures = 0
+                    self._outbox_peer_backoff_until = 0.0
                 except Exception as error:
                     attempts = int(row["attempts"] or 0) + 1
                     retry_after = time.time() + min(300, 2 ** min(attempts, 8))
+                    failures = int(getattr(self, "_outbox_consecutive_failures", 0) or 0) + 1
+                    self._outbox_consecutive_failures = failures
+                    is_fast_test = float(getattr(self, "poll_interval", 30.0) or 30.0) < 1.0
+                    max_peer_backoff = 300.0 if (is_fast_test or self._is_linkage_active_hours()) else 600.0
+                    peer_delay = min(max_peer_backoff, 5.0 * (2 ** min(failures, 7)))
+                    self._outbox_peer_backoff_until = time.monotonic() + peer_delay
                     with self._connection() as connection:
                         connection.execute("UPDATE linkage_context_outbox SET attempts=?,next_attempt=? WHERE evidence_id=?",
                                            (attempts, retry_after, row["evidence_id"]))

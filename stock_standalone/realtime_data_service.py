@@ -2037,6 +2037,10 @@ class MinuteKlineCache:
     def _sup_worker_loop(self):
         import time
         logger.info("🚀 Background Supplemental Fetch Worker started.")
+        wake_ev = getattr(self, "_sup_wake_event", None)
+        if wake_ev is None:
+            wake_ev = threading.Event()
+            self._sup_wake_event = wake_ev
         while True:
             try:
                 code_to_fetch = None
@@ -2060,7 +2064,8 @@ class MinuteKlineCache:
                         if code_to_fetch in self._sup_fetching_codes:
                             self._sup_fetching_codes.remove(code_to_fetch)
                 else:
-                    time.sleep(0.5)
+                    wake_ev.wait(30.0)
+                    wake_ev.clear()
             except Exception as e:
                 logger.error(f"Error in SupFetchWorker loop: {e}")
                 time.sleep(1)
@@ -2080,7 +2085,10 @@ class MinuteKlineCache:
                 return
             
             self._pending_sup_codes.add(code_str)
-            
+
+        wake_ev = getattr(self, "_sup_wake_event", None)
+        if wake_ev is not None:
+            wake_ev.set()
         self._start_sup_worker_thread()
 
     def _supplemental_fetch_impl(self, code: str):
@@ -5078,6 +5086,7 @@ class DataPublisher:
         仅在交易时段运行，遇到封禁迹象自动“翻倍延迟” (Exponential Backoff)
         """
         while not self._stop_event.is_set():
+            is_trading = False
             try:
                 is_trading = cct.get_work_time_duration()
                 now = time.time()
@@ -5119,8 +5128,9 @@ class DataPublisher:
                 self.last_ext_update_ts = time.time()
                 logger.error(f"Scraper task error: {e}. Backoff delay: {self.current_scraper_wait}s.")
             
-            # 维持心跳检查频率
-            if self._stop_event.wait(10):
+            # 维持心跳检查频率（非交易期已完成首抓后放宽至 60s 真呼吸）
+            _scraper_wait = 10 if (is_trading or self.last_ext_update_ts == 0) else 60
+            if self._stop_event.wait(_scraper_wait):
                 break
         
     def recover_from_hdf5(self) -> pd.DataFrame:

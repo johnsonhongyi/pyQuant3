@@ -779,11 +779,13 @@ class SystemLinkageGateway:
                      "status": "accepted"}
 
     def _worker_loop(self):
+        had_work = True
         while not self._stop_event.is_set():
-            self._inbox_wakeup.wait(1.0)
+            self._inbox_wakeup.wait(1.0 if had_work else 30.0)
             self._inbox_wakeup.clear()
             if self._stop_event.is_set():
                 break
+            had_work = False
             try:
                 with self._db(read_only=True) as connection:
                     rows = connection.execute(
@@ -796,6 +798,7 @@ class SystemLinkageGateway:
                         "WHERE status IN ('applied','already_present') AND result LIKE '%\"status\":\"pending\"%' "
                         "ORDER BY updated_at ASC LIMIT 128"
                     ).fetchall()
+                had_work = bool(rows or completed)
                 for row in rows:
                     if self._stop_event.is_set():
                         break

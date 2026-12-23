@@ -6361,7 +6361,20 @@ class MarketTideDialog(QDialog):
             sec = 45.0
         return max(10000, int(round(max(10.0, sec) * 1000.0)))
 
+    def _is_market_active(self) -> bool:
+        try:
+            from ats.tdx_realtime_fetcher import is_trading_time
+            return bool(is_trading_time()[0])
+        except Exception:
+            return False
+
     def _refresh_interval_ms(self):
+        if (
+            self.frame is not None
+            and not self._is_market_active()
+            and not (hasattr(self, 'play') and self.play.isChecked())
+        ):
+            return 60000
         if self.is_hidden_state and not self._stock_catch_visible():
             return self._docked_refresh_interval_ms()
         return 3000
@@ -6990,6 +7003,13 @@ class MarketTideDialog(QDialog):
             and cur_rev is not None
             and cur_rev == self._last_ingested_rev
         ):
+            # 非交易期帧版本未变且无读取错误/日切需求：彻底休眠，不穿透线程池读取
+            if (
+                not self._is_market_active()
+                and not self._read_error
+                and (not req_day or self.frame.get('day') == req_day)
+            ):
+                return
             # 帧版本未变更：隐藏态放宽心跳穿透避免频繁唤醒后台线程池；可见态保持 6s 心跳并同步最新宿主帧
             hb_sec = (
                 max(45.0, self._docked_refresh_interval_ms() / 1000.0)
