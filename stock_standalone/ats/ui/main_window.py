@@ -8,6 +8,7 @@ from ats.ledger_guard import ledger_guard
 import sys
 import os
 import time
+import threading
 import datetime
 import random
 import json
@@ -2033,6 +2034,13 @@ class ATSMainWindow(QMainWindow):
         except Exception:
             self._ramdisk_governor = None
             logger.debug("[ATS] RAMDisk 存储水位守卫初始化跳过", exc_info=True)
+
+        # 统一台账后台自动消费与 15:06 收盘结算守护（30s 节流，绝不阻塞主线程）
+        self._ledger_maint_running = False
+        self._ledger_maintenance_timer = QTimer(self)
+        self._ledger_maintenance_timer.setInterval(30000 if market_active else 60000)
+        self._ledger_maintenance_timer.timeout.connect(self._run_ledger_maintenance_async)
+        self._ledger_maintenance_timer.start()
         
         # Initialize favorites version-tracking and start polling loop (降频至15s兜底，杜绝盘中500ms高频空转)
         try:
@@ -2511,6 +2519,12 @@ class ATSMainWindow(QMainWindow):
         self.btn_fusion_ladder.setStyleSheet("QPushButton { background-color: #2a1e3a; color: #c8a2ff; font-weight: bold; border: 1px solid #a97bff; border-radius: 3px; padding: 1px 3px; font-size: 8.5pt; } QPushButton:hover { background-color: #a97bff; color: #000; }")
         self.btn_fusion_ladder.clicked.connect(self.open_fusion_ladder)
         toolbar.addWidget(self.btn_fusion_ladder)
+
+        self.btn_command_center = QPushButton("🎯作战台")
+        self.btn_command_center.setToolTip("实盘决策与持仓作战总台：生态红绿灯 / 昨日买入与持仓结构 / 今日唯一可买 / 报警全量回放")
+        self.btn_command_center.setStyleSheet("QPushButton { background-color: #3a1f16; color: #ffb74d; font-weight: bold; border: 1px solid #ff9800; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #ff9800; color: #000; }")
+        self.btn_command_center.clicked.connect(self.open_command_center)
+        toolbar.addWidget(self.btn_command_center)
 
         self.btn_ipc_tester = QPushButton("IPC🛠️")
         self.btn_ipc_tester.setToolTip("打开 IPC 数据流与指标全功能图形化测试诊断中心 (可测试全量同步/信令/衍生指标/条件1评估)")
@@ -8605,6 +8619,9 @@ class ATSMainWindow(QMainWindow):
                 hb_timer = getattr(self, '_linkage_heartbeat_timer', None)
                 if hb_timer:
                     hb_timer.stop()
+                lm_timer = getattr(self, '_ledger_maintenance_timer', None)
+                if lm_timer:
+                    lm_timer.stop()
             except Exception:
                 pass
             self._close_resume_watchers = set()
@@ -9758,6 +9775,61 @@ class ATSMainWindow(QMainWindow):
     def _forget_market_tide(self, dialog):
         if self.market_tide_dialog is dialog:
             self.market_tide_dialog = None
+
+    def _run_ledger_maintenance_async(self):
+        """后台守护：盘中每 30s 归并 Spool（含报警回放），15:06 后每日自动结算一次。"""
+        if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return
+        if getattr(self, '_ledger_maint_running', False):
+            return
+        self._ledger_maint_running = True
+
+        def _worker():
+            try:
+                from ats.unified_signal_ledger import get_unified_ledger
+                get_unified_ledger().run_periodic_maintenance()
+            except Exception as exc:
+                logger.debug("[ATSMainWindow] ledger maintenance skipped: %s", exc)
+            finally:
+                self._ledger_maint_running = False
+
+        try:
+            threading.Thread(target=_worker, name="ATSLedgerMaintenance", daemon=True).start()
+        except Exception as exc:
+            self._ledger_maint_running = False
+            logger.debug("[ATSMainWindow] ledger maintenance thread start failed: %s", exc)
+
+    def open_command_center(self):
+        """调起【🎯 实盘决策与持仓作战总台】（独立非模态，一屏直看生态红绿灯/持仓结构/可买精选/报警回放）。"""
+        if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return None
+        try:
+            from PyQt6.sip import isdeleted
+            from ats.ui.command_center_dialog import CommandCenterDialog
+            dlg = getattr(self, '_command_center_dlg', None)
+            if dlg is None or isdeleted(dlg):
+                catcher = None
+                try:
+                    from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                    catcher = CatcherAlignmentEngine.get_instance()
+                except Exception:
+                    pass
+                dlg = CommandCenterDialog(
+                    parent=self,
+                    live_df_provider=lambda: getattr(self, 'current_df', None),
+                    catcher_engine=catcher,
+                )
+                dlg.code_selected.connect(self.on_stock_clicked)
+                dlg.open_sbc_requested.connect(self.open_sbc_for_stock)
+                self._command_center_dlg = dlg
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            dlg.refresh_async()
+            return dlg
+        except Exception as exc:
+            logger.warning(f"实盘作战总台打开失败: {exc}")
+            return None
 
     def open_fusion_ladder(self):
         """调起【🧬 融合梯度监视器】：实时影子梯度 / 按日回放 / 验收复盘 (独立非模态)"""

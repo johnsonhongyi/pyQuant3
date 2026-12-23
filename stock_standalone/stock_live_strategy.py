@@ -6368,8 +6368,10 @@ class StockLiveStrategy:
                     fusion_veto_reason=_fusion_veto, is_holding=_is_holding,
                 )
                 if present and _tier == "P2_WATCH" and (
-                    _tier_reason.startswith("fusion_veto:") or _tier_reason == "empirical_blacklist"
-                ) and not is_priority:
+                    _tier_reason.startswith("fusion_veto:")
+                    or _tier_reason in ("empirical_blacklist", "dynamic_trap_gate")
+                    or (sig_type in ("ALERT", "MOMENTUM") and not is_priority and not _is_holding)
+                ):
                     present = False
                     logger.debug("🔇 [UnifiedLedger] 降噪静音 %s (%s): %s", code, sig_type, _tier_reason)
 
@@ -6377,9 +6379,10 @@ class StockLiveStrategy:
                 _in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in _sys.modules)
                 _ledger = get_unified_ledger()
                 if not _in_pytest:
+                    _ev_ts = time.time()
                     _ledger.append_spool_event("tk", {
-                        "event_id": f"tk:{code}:{sig_type}:{int(time.time())}",
-                        "ts": time.time(),
+                        "event_id": f"tk:{code}:{sig_type}:{int(_ev_ts)}",
+                        "ts": _ev_ts,
                         "source": "live_strategy",
                         "code": code,
                         "name": name,
@@ -6393,6 +6396,19 @@ class StockLiveStrategy:
                         _ttl = 180.0 if _tier == "P0_PROTECT" else 600.0
                         if not _ledger.claim_alert(code, f"tk:{sig_type}", channel="voice", owner="TK", priority_tier=_tier, ttl_sec=_ttl):
                             present = False
+                    _ledger.append_alert_spool("tk", {
+                        "ts": _ev_ts,
+                        "owner": "tk",
+                        "source": "live_strategy",
+                        "code": code,
+                        "name": name,
+                        "priority_tier": _tier,
+                        "priority_rank": 1 if _tier == "P0_PROTECT" else (2 if _tier == "P1_ACTION" else 4),
+                        "score": float(score or 0.0),
+                        "trigger_price": float(price or 0.0),
+                        "delivery_status": "DELIVERED" if present else "SUPPRESSED",
+                        "reason": str(message or ""),
+                    })
             except Exception as _ul_e:
                 logger.debug("UnifiedLedger bypass skipped: %s", _ul_e)
 
@@ -6439,14 +6455,18 @@ class StockLiveStrategy:
                 except Exception as e:
                     logger.debug(f"Async announce error: {e}")
 
-            # --- E. 交易记录执行 (DB 写 -> ASYNC) ---
-            if action in ("买入", "卖出", "ADD", "加仓") or "止" in action:
+            # --- E. 交易记录执行 (DB 写 -> ASYNC；严禁 [T+1限制] 当日误平仓) ---
+            _is_t1_blocked_sell = (
+                ("[T+1限制]" in str(message or ""))
+                and (str(action or "") in ("卖出", "SELL", "EXIT", "清仓") or "止" in str(action or ""))
+            )
+            if not _is_t1_blocked_sell and (action in ("买入", "卖出", "ADD", "加仓") or "止" in action):
                 self.db_queue.put((self.trading_logger.record_trade, (code, name, action, price, 100), {
                     'reason': message, 'resample': resample
                 }))
 
             # --- F. 跟单队列同步 (DB 写/IPC -> ASYNC) ---
-            if action in ("卖出", "止损", "止盈", "清仓"):
+            if not _is_t1_blocked_sell and action in ("卖出", "止损", "止盈", "清仓"):
                 try:
                     from trading_hub import get_trading_hub
                     def do_hub_sync():

@@ -488,6 +488,8 @@ class CatcherMultiDayLedger:
         self._save_timer: Optional[threading.Timer] = None
         if self.persist_enabled:
             self.load()
+            if self.ledger_path and not os.path.exists(self.ledger_path):
+                self._write_atomic()
 
     def load(self) -> int:
         if not self.ledger_path or not os.path.isfile(self.ledger_path):

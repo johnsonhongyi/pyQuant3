@@ -705,9 +705,12 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._rejected_by_reason: Dict[str, int] = {}
         self._silent_subchannel_warned_mono: float = 0.0
         
-        # 串行轮播通知队列
+        # 串行轮播通知队列与全量环形历史留痕
         import collections
         self._notify_queue = collections.deque()
+        self._alert_history = collections.deque(maxlen=300)
+        self._history_lock = threading.Lock()
+        self._force_record_spool = False
         self._is_busy = False
         self._current_toast = None
         self._current_item = None
@@ -1038,6 +1041,87 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         except Exception as e:
             logger.warning(f"Failed to initialize QSystemTrayIcon: {e}")
 
+    def get_recent_alerts(self, limit: int = 200) -> List[Dict[str, Any]]:
+        """只读返回内存环形报警历史（最新在前）。"""
+        lock = getattr(self, '_history_lock', None)
+        if lock is not None:
+            with lock:
+                items = list(self._alert_history)
+        else:
+            items = list(getattr(self, '_alert_history', ()) or ())
+        items.reverse()
+        return items[:max(1, int(limit))] if limit > 0 else items
+
+    def _record_alert_event(
+        self,
+        item: Dict[str, Any],
+        delivery_status: str,
+        *,
+        voice_text: str = "",
+        title: str = "",
+    ) -> None:
+        """零阻塞记录报警/拦截明细到内存环形历史及 UnifiedSignalLedger 报警 Spool。"""
+        try:
+            now_ts = float(item.get('ts') or time.time())
+            code_str = str(item.get('code') or '').strip()
+            if code_str and code_str.isdigit():
+                code_str = code_str.zfill(6)
+            score_v = float(item.get('score') or 0.0)
+            prio_rank = int(item.get('_prio_rank', AlertNotifier._compute_priority_rank(item)))
+            prio_tier = "P0_PROTECT" if prio_rank <= 1 else ("P1_ACTION" if prio_rank == 2 else "P2_WATCH")
+            rec = {
+                "alert_id": f"al:ats:{time.strftime('%Y-%m-%d', time.localtime(now_ts))}:{code_str or 'SYS'}:{int(now_ts * 1000)}:{hash((delivery_status, str(item.get('reason') or item.get('message') or ''))) & 0xffff:04x}",
+                "trade_date": time.strftime("%Y-%m-%d", time.localtime(now_ts)),
+                "ts": now_ts,
+                "time_str": time.strftime("%H:%M:%S", time.localtime(now_ts)),
+                "owner": "ats",
+                "source": str(item.get('source') or item.get('type') or 'ATS'),
+                "code": code_str,
+                "name": str(item.get('name') or code_str),
+                "priority_tier": prio_tier,
+                "priority_rank": prio_rank,
+                "score": score_v,
+                "trigger_price": float(item.get('price') or item.get('trigger_price') or 0.0),
+                "trigger_pct": float(item.get('day_pct') or item.get('trigger_pct') or 0.0),
+                "buyable_status": str(item.get('buyable_status') or ''),
+                "market_regime": str(item.get('market_regime') or ''),
+                "delivery_status": str(delivery_status or 'DELIVERED').upper(),
+                "title": str(title or item.get('title') or ''),
+                "reason": str(item.get('reason') or item.get('message') or ''),
+                "voice_text": str(voice_text or item.get('voice_text') or ''),
+            }
+            lock = getattr(self, '_history_lock', None)
+            if lock is not None:
+                with lock:
+                    self._alert_history.append(rec)
+            else:
+                if not hasattr(self, '_alert_history'):
+                    import collections
+                    self._alert_history = collections.deque(maxlen=300)
+                self._alert_history.append(rec)
+
+            in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+            if (not in_pytest) or getattr(self, '_force_record_spool', False):
+                from ats.unified_signal_ledger import get_unified_ledger
+                get_unified_ledger().append_alert_spool("ats", rec)
+        except Exception as exc:
+            logger.debug("[AlertNotifier] _record_alert_event skipped: %s", exc)
+
+    def _open_command_center_from_tray(self) -> None:
+        """从托盘菜单一键唤起实盘作战总台 / 报警回放。"""
+        try:
+            app = QApplication.instance() if HAS_PYQT else None
+            if not app:
+                return
+            for w in app.topLevelWidgets():
+                if getattr(getattr(w, "__class__", None), "__name__", "") == "ATSMainWindow":
+                    fn = getattr(w, "open_command_center", None)
+                    if callable(fn):
+                        fn()
+                        return
+        except Exception as exc:
+            logger.debug("[AlertNotifier] 打开作战台失败: %s", exc)
+
     def _init_tray_context_menu(self):
         """构建托盘图标右键菜单 (支持语音开关、弹窗开关、一键静音、多显示器切换、位置复位、测试通知等)"""
         if not HAS_PYQT or not getattr(self, 'tray_icon', None):
@@ -1078,6 +1162,11 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 margin: 4px 6px;
             }
         """)
+
+        # 0. 一键打开实盘作战总台 / 报警回放
+        act_open_cc = self.tray_menu.addAction("🎯 打开实盘作战总台 / 报警回放")
+        act_open_cc.triggered.connect(self._open_command_center_from_tray)
+        self.tray_menu.addSeparator()
 
         # 1. 语音播报总开关 (勾选状态与持久化同步)
         self.act_voice_toggle = self.tray_menu.addAction("🔊 开启语音播报")
@@ -1418,6 +1507,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
                 if not is_hot_pool_notification_enabled():
                     self._bump_reject_telemetry("disabled")
+                    self._record_alert_event({'code': code_str, 'name': name, 'reason': reason_str, 'score': score, 'source': source, 'ts': time.time()}, "DISABLED")
                     return False
             except Exception:
                 pass
@@ -1468,6 +1558,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     obs_st = obs_state.get(obs_state_key)
                 if q_len >= 4 and prio_rank >= 4:
                     self._bump_reject_telemetry("throttled")
+                    self._record_alert_event(item, "THROTTLED")
                     logger.debug(f"🔇 [ALERT_NOTIFY] 队列已积压且为低优观察信号，静默跳过: [{code_str} | {name}]")
                     return False
                 if obs_st is not None:
@@ -1477,6 +1568,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     last_obs_score = float(obs_st.get('score', 0.0))
                     if (now - last_obs_ts) < obs_cd and prio_rank >= last_obs_rank and (float(score) - last_obs_score) < 5.0:
                         self._bump_reject_telemetry("cooldown")
+                        self._record_alert_event(item, "COOLDOWN")
                         logger.debug(f"🔇 [ALERT_NOTIFY] 观察层冷却拦截: [{obs_state_key} | {name}]")
                         return False
             if HAS_PYQT and QApplication.instance():
@@ -1517,6 +1609,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         # 0. 特异打分门槛过滤：小于 78.0 分且非强制/优先级信号的微弱异动静默过滤
         if score < 78.0 and not is_priority_signal:
             self._bump_reject_telemetry("low_score")
+            self._record_alert_event({'code': code_str, 'name': name, 'reason': reason_str, 'score': score, 'source': source, 'ts': now}, "LOW_SCORE")
             return False
 
         # 提取用于去重和异动识别的核心形态特征 (剥离高频波动的秒级分时压强/均线偏离/涨幅微小变动)
@@ -1558,12 +1651,14 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     if not score_boost and not has_new_mutation:
                         # 在单股冷却期内且无重大突变，静默拦截，杜绝同一只股票疯狂刷屏
                         self._bump_reject_telemetry("cooldown")
+                        self._record_alert_event({'code': code_str, 'name': name, 'reason': reason_str, 'score': score, 'source': source, 'ts': now}, "COOLDOWN")
                         logger.debug(f"🔇 [ALERT_NOTIFY] 单股冷却拦截: [{code_str} | {name}] 在冷却期内 ({now - last_ts:.1f}s < {stock_cooldown}s) 且无新异动")
                         return False
 
             # 1. 队列积压保护：如果当前串行轮播队列已积压超过 6 条，低优先级普通信号静默跳过，避免堆积
             if sum(not q.get('alert_only', False) for q in q_snapshot) >= 6 and not is_priority_signal and not has_new_mutation and not score_boost:
                 self._bump_reject_telemetry("throttled")
+                self._record_alert_event({'code': code_str, 'name': name, 'reason': reason_str, 'score': score, 'source': source, 'ts': now}, "THROTTLED")
                 logger.debug(f"🔇 [ALERT_NOTIFY] 通知队列已积压 ({len(q_snapshot)} 条)，低优先级信号跳过排队")
                 return False
 
@@ -1580,6 +1675,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 time_span_ok = bool(last_st and (now - float(last_st.get('ts', 0.0))) >= 2700.0)
                 if not has_new_mutation and not score_boost and not time_span_ok and ledger.is_notified_today(code_str, norm_reason):
                     self._bump_reject_telemetry("duplicate")
+                    self._record_alert_event({'code': code_str, 'name': name, 'reason': reason_str, 'score': score, 'source': source, 'ts': now}, "DUPLICATE")
                     logger.info(f"🔇 [ALERT_NOTIFY] 该核心信号 [{code_str} | {norm_reason}] 今日已播报提醒，自动去重跳过重复提示")
                     return False
             except Exception as e_check:
@@ -1839,6 +1935,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 else:
                     self._dropped_overflow_count = getattr(self, '_dropped_overflow_count', 0) + 1
                     self._last_reject_reason = "overflow"
+                    self._record_alert_event(item, "OVERFLOW")
                     logger.debug(f"🔇 [ALERT_QUEUE] 队列已满({max_q})且新信号优先级较低，丢弃: {code_to_add}")
                     return False
 
@@ -1972,6 +2069,12 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             parent = item.get('parent')
 
             logger.info(f"📢 [ALERT_NOTIFY] 串行轮播弹出大盘成交额: {voice_text}")
+            self._record_alert_event(
+                {**item, 'source': '大盘整点播报', 'name': '全市成交额', 'reason': message},
+                "DELIVERED" if self.is_voice_enabled() else "SILENT",
+                voice_text=voice_text,
+                title=title,
+            )
 
             toast_success = False
             if self.is_toast_enabled() and HAS_PYQT and QApplication.instance():
@@ -2206,6 +2309,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         # 3. 声画同步：有声信号必须等待语音播报完成回执后再关闭弹窗切下一条；静默信号按自适应时长展示
         display_sec = max(4.5, min(8.5, len(voice_text) * 0.32 + 1.2))
         display_ms = int(display_sec * 1000)
+        _deliv_st = "SILENT" if (item.get('silent') or not self.is_voice_enabled()) else "DELIVERED"
+        self._record_alert_event(item, _deliv_st, voice_text=voice_text, title=title)
 
         if item.get('silent'):
             logger.debug(f"🔇 [ALERT_NOTIFY] 静默弹窗模式(已由上游播报)，跳过重复发声: {voice_text}")

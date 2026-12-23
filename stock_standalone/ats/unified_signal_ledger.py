@@ -96,6 +96,8 @@ def classify_signal_tier(
     message: str = "",
     fusion_veto_reason: str = "",
     is_holding: bool = False,
+    dynamic_trap_routes: Optional[set] = None,
+    regime_light: str = "",
 ) -> Tuple[str, str]:
     """将各类信号实时划分为 P0_PROTECT / P1_ACTION / P2_WATCH 三个行动级别。"""
     sk = str(signal_kind or "").strip()
@@ -116,6 +118,14 @@ def classify_signal_tier(
     # 2. 非持仓多头信号命中 FusionShadow 硬否决：强行降噪为 P2_WATCH
     if not is_holding and veto and any(kw in veto for kw in FUSION_HARD_VETO_KEYWORDS):
         return "P2_WATCH", f"fusion_veto:{veto[:24]}"
+
+    # 2.5 动态诱多杀跌门禁（近10日负期望路线或主杀红灯期追涨信号）
+    if not is_holding and dynamic_trap_routes:
+        if sk in dynamic_trap_routes or any(str(r).endswith(f":{sk}") for r in dynamic_trap_routes):
+            return "P2_WATCH", "dynamic_trap_gate"
+    if not is_holding and str(regime_light or "").upper() == "RED_DEFENSE":
+        if sk in ("gap_up", "auction_high_open", "AUCTION_SNIPER", "BREAKOUT_STAR", "low_open_breakout"):
+            return "P2_WATCH", "dynamic_trap_gate"
 
     # 3. 实证黑榜 / 资源池观察事件：降为 P2_WATCH
     if sk in P2_BLACKLIST_KINDS:
@@ -564,6 +574,7 @@ class UnifiedSignalLedger:
         self._lock = threading.Lock()
         self._last_ingest_ts: float = 0.0
         self._last_sync_ts: float = 0.0
+        self._last_settled_day: str = ""
         self._init_schema()
 
     def _connect(self, timeout: float = 0.05) -> sqlite3.Connection:
@@ -621,6 +632,55 @@ class UnifiedSignalLedger:
                         recommended_tier TEXT,
                         updated_at TEXT
                     );
+
+                    CREATE TABLE IF NOT EXISTS alert_broadcasts (
+                        alert_id TEXT PRIMARY KEY,
+                        trade_date TEXT NOT NULL,
+                        ts REAL NOT NULL,
+                        owner TEXT NOT NULL,
+                        source TEXT,
+                        code TEXT,
+                        name TEXT,
+                        priority_tier TEXT,
+                        priority_rank INTEGER,
+                        score REAL,
+                        trigger_price REAL,
+                        trigger_pct REAL,
+                        buyable_status TEXT,
+                        market_regime TEXT,
+                        delivery_status TEXT,
+                        title TEXT,
+                        reason TEXT,
+                        voice_text TEXT,
+                        detail_json TEXT
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_ul_alerts_day_ts ON alert_broadcasts(trade_date, ts DESC);
+                    CREATE INDEX IF NOT EXISTS idx_ul_alerts_code ON alert_broadcasts(code, trade_date);
+
+                    CREATE TABLE IF NOT EXISTS signal_outcomes (
+                        event_id TEXT PRIMARY KEY,
+                        trade_date TEXT NOT NULL,
+                        code TEXT NOT NULL,
+                        route_id TEXT,
+                        trigger_price REAL,
+                        buyable_status TEXT,
+                        market_regime TEXT,
+                        ret_5m REAL,
+                        ret_15m REAL,
+                        ret_30m REAL,
+                        t0_close_pct REAL,
+                        t1_open_pct REAL,
+                        t1_high_pct REAL,
+                        t1_close_pct REAL,
+                        t3_close_pct REAL,
+                        mfe_pct REAL,
+                        mae_pct REAL,
+                        is_gap_down INTEGER DEFAULT 0,
+                        is_kill3 INTEGER DEFAULT 0,
+                        is_bull_trap INTEGER DEFAULT 0,
+                        settled_at TEXT
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_ul_outcomes_day_route ON signal_outcomes(trade_date, route_id);
                 """)
                 conn.commit()
         except Exception as exc:
@@ -710,11 +770,37 @@ class UnifiedSignalLedger:
             logger.debug("[UnifiedLedger] append_spool_event skipped: %s", exc)
             return False
 
-    def ingest_spools(self, max_files: int = 30) -> Dict[str, int]:
-        """单线程将独占 Spool 归并写入 events 表（幂等 INSERT OR IGNORE，缺价时自动补全触发价）。"""
+    def append_alert_spool(self, owner: str, record: Dict[str, Any]) -> bool:
+        """向本端独占报警回放 Spool 追加记录（spool_alerts_{owner}_{trade_date}.jsonl），零锁阻塞。"""
+        try:
+            self.spool_dir.mkdir(parents=True, exist_ok=True)
+            ev_out = dict(record)
+            ts_val = float(ev_out.get("ts") or time.time())
+            ev_out["ts"] = ts_val
+            day = str(ev_out.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_val)))
+            ev_out["trade_date"] = day
+            safe_owner = "".join(ch for ch in str(owner or "app").lower() if ch.isalnum() or ch in ("_", "-"))
+            ev_out["owner"] = ev_out.get("owner") or safe_owner
+            if not ev_out.get("alert_id"):
+                c_part = str(ev_out.get("code") or "").zfill(6)
+                ev_out["alert_id"] = f"al:{safe_owner}:{day}:{c_part}:{int(ts_val * 1000)}:{hash(str(ev_out.get('reason') or '')) & 0xffff:04x}"
+            path = self.spool_dir / f"spool_alerts_{safe_owner}_{day}.jsonl"
+            line = json.dumps(ev_out, ensure_ascii=False, separators=(",", ":")) + "\n"
+            with self._lock:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(line)
+            return True
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] append_alert_spool skipped: %s", exc)
+            return False
+
+    def ingest_spools(self, max_files: int = 60) -> Dict[str, int]:
+        """单线程将独占 Spool 归并写入 events 表与 alert_broadcasts 表（幂等 INSERT OR IGNORE）。"""
         if not self.spool_dir.is_dir():
-            return {"files": 0, "inserted": 0, "duplicates": 0}
-        files = sorted(self.spool_dir.glob("spool_*.jsonl"))[:max_files]
+            return {"files": 0, "inserted": 0, "duplicates": 0, "alerts_inserted": 0}
+        all_spool = sorted(self.spool_dir.glob("spool_*.jsonl"))
+        alert_files = [p for p in all_spool if p.name.startswith("spool_alerts_")][:max_files]
+        files = [p for p in all_spool if not p.name.startswith("spool_alerts_")][:max_files]
         parsed_items: List[Dict[str, Any]] = []
         for fp in files:
             try:
@@ -754,8 +840,8 @@ class UnifiedSignalLedger:
             except OSError:
                 continue
 
-        if not parsed_items:
-            return {"files": len(files), "inserted": 0, "duplicates": 0}
+        if not parsed_items and not alert_files:
+            return {"files": len(files), "inserted": 0, "duplicates": 0, "alerts_inserted": 0}
 
         missing_days = sorted({it["day"] for it in parsed_items if it["price"] <= 0.0 and it["day"]})
         if missing_days:
@@ -786,19 +872,86 @@ class UnifiedSignalLedger:
         ]
 
         inserted = 0
-        with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
-            before = conn.total_changes
-            conn.executemany(
-                """
-                INSERT OR IGNORE INTO events
-                (event_id, trade_date, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                rows,
-            )
-            conn.commit()
-            inserted = conn.total_changes - before
-        return {"files": len(files), "inserted": inserted, "duplicates": max(0, len(rows) - inserted)}
+        alerts_inserted = 0
+        if rows:
+            with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
+                before = conn.total_changes
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO events
+                    (event_id, trade_date, ts, source, code, name, route_id, signal_kind, priority_tier, price, detail_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                conn.commit()
+                inserted = conn.total_changes - before
+
+        # 同步归并 spool_alerts_*.jsonl -> alert_broadcasts
+        alert_rows: List[Tuple[Any, ...]] = []
+        for fp in alert_files:
+            try:
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw in f:
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            rec = json.loads(raw)
+                        except Exception:
+                            continue
+                        aid = str(rec.get("alert_id") or "")
+                        if not aid:
+                            continue
+                        ts_v = float(rec.get("ts") or 0.0)
+                        day = str(rec.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_v or time.time())))
+                        det = rec.get("detail") if isinstance(rec.get("detail"), dict) else {}
+                        alert_rows.append((
+                            aid,
+                            day,
+                            ts_v,
+                            str(rec.get("owner") or ""),
+                            str(rec.get("source") or ""),
+                            str(rec.get("code") or "").zfill(6) if rec.get("code") else "",
+                            str(rec.get("name") or ""),
+                            str(rec.get("priority_tier") or "P2_WATCH"),
+                            int(rec.get("priority_rank") or 3),
+                            float(rec.get("score") or 0.0),
+                            float(rec.get("trigger_price") or rec.get("price") or 0.0),
+                            float(rec.get("trigger_pct") or 0.0),
+                            str(rec.get("buyable_status") or ""),
+                            str(rec.get("market_regime") or ""),
+                            str(rec.get("delivery_status") or "DELIVERED"),
+                            str(rec.get("title") or ""),
+                            str(rec.get("reason") or ""),
+                            str(rec.get("voice_text") or ""),
+                            json.dumps(det, ensure_ascii=False, separators=(",", ":")),
+                        ))
+            except OSError:
+                continue
+
+        if alert_rows:
+            with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
+                before_a = conn.total_changes
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO alert_broadcasts
+                    (alert_id, trade_date, ts, owner, source, code, name, priority_tier, priority_rank,
+                     score, trigger_price, trigger_pct, buyable_status, market_regime, delivery_status,
+                     title, reason, voice_text, detail_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    alert_rows,
+                )
+                conn.commit()
+                alerts_inserted = conn.total_changes - before_a
+
+        return {
+            "files": len(files) + len(alert_files),
+            "inserted": inserted,
+            "duplicates": max(0, len(rows) - inserted),
+            "alerts_inserted": alerts_inserted,
+        }
 
     def ingest_spools_throttled(
         self,
@@ -1688,6 +1841,308 @@ class UnifiedSignalLedger:
                 )
                 conn.commit()
         return cards
+
+    def query_alert_broadcasts(
+        self,
+        trade_date: Optional[str] = None,
+        limit: int = 300,
+        source_filter: Optional[str] = None,
+        only_delivered: bool = False,
+        only_buyable: bool = False,
+        tier_filter: Optional[str] = None,
+        search_text: str = "",
+    ) -> List[Dict[str, Any]]:
+        """只读查询全系统报警回放记录（按时间倒序）。"""
+        if not self.db_path.is_file():
+            return []
+        clauses: List[str] = []
+        params: List[Any] = []
+        if trade_date:
+            clauses.append("trade_date = ?")
+            params.append(str(trade_date).strip()[:10])
+        if source_filter and source_filter not in ("ALL", "全部"):
+            clauses.append("source LIKE ?")
+            params.append(f"%{source_filter.strip()}%")
+        if only_delivered:
+            clauses.append("delivery_status = 'DELIVERED'")
+        if only_buyable:
+            clauses.append("buyable_status = '可买'")
+        if tier_filter and str(tier_filter).upper() == "P0_P1":
+            clauses.append("priority_tier IN ('P0_PROTECT', 'P1_ACTION')")
+        elif tier_filter and str(tier_filter).upper() == "P1_ONLY":
+            clauses.append("priority_tier = 'P1_ACTION'")
+        if search_text and search_text.strip():
+            kw = f"%{search_text.strip()}%"
+            clauses.append("(code LIKE ? OR name LIKE ? OR reason LIKE ? OR voice_text LIKE ?)")
+            params.extend([kw, kw, kw, kw])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT alert_id, trade_date, ts, owner, source, code, name, priority_tier, priority_rank,
+                   score, trigger_price, trigger_pct, buyable_status, market_regime, delivery_status,
+                   title, reason, voice_text, detail_json
+            FROM alert_broadcasts
+            {where_sql}
+            ORDER BY ts DESC
+            LIMIT ?
+        """
+        params.append(max(1, int(limit)))
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.5)
+            rows = conn.execute(sql, params).fetchall()
+        except Exception as exc:
+            logger.debug("[UnifiedLedger] query_alert_broadcasts skipped: %s", exc)
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            ts_f = float(r[2] or 0.0)
+            out.append({
+                "alert_id": str(r[0] or ""),
+                "trade_date": str(r[1] or ""),
+                "ts": ts_f,
+                "time_str": time.strftime("%H:%M:%S", time.localtime(ts_f)) if ts_f > 0 else "--:--:--",
+                "owner": str(r[3] or ""),
+                "source": str(r[4] or ""),
+                "code": str(r[5] or ""),
+                "name": str(r[6] or ""),
+                "priority_tier": str(r[7] or "P2_WATCH"),
+                "priority_rank": int(r[8] or 3),
+                "score": float(r[9] or 0.0),
+                "trigger_price": float(r[10] or 0.0),
+                "trigger_pct": float(r[11] or 0.0),
+                "buyable_status": str(r[12] or ""),
+                "market_regime": str(r[13] or ""),
+                "delivery_status": str(r[14] or ""),
+                "title": str(r[15] or ""),
+                "reason": str(r[16] or ""),
+                "voice_text": str(r[17] or ""),
+            })
+        return out
+
+    def settle_outcomes_from_minute_cache(
+        self,
+        minute_cache_path: Optional[str | Path] = None,
+        *,
+        signal_strategy_db: Optional[str | Path] = None,
+        lookback_days: int = 14,
+        min_samples: int = 5,
+    ) -> Dict[str, Any]:
+        """使用兼容 Zstd/Pickle 的分钟 K 线缓存结算 events 中历史 PENDING 记录并刷新 route_scorecard。"""
+        from ats.market_regime_and_trap_evaluator import load_minute_cache_daily_ohlc
+
+        sorted_days, day_ohlc = load_minute_cache_daily_ohlc(minute_cache_path)
+        if len(sorted_days) < 2 or not day_ohlc:
+            return {"settled": 0, "scorecard_count": 0, "skipped": "minute_cache_unavailable"}
+
+        latest_day = sorted_days[-1]
+        now_iso = datetime.now().isoformat(timespec="seconds")
+
+        settled_updates: List[Tuple[Any, ...]] = []
+        outcome_rows: List[Tuple[Any, ...]] = []
+        buckets: Dict[str, Dict[str, Any]] = defaultdict(
+            lambda: {"n": 0, "wins": 0, "t1_hi": [], "t1_cl": [], "t3_cl": []}
+        )
+
+        with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
+            pending_rows = conn.execute(
+                """
+                SELECT event_id, trade_date, code, route_id, price
+                FROM events
+                WHERE trade_date < ? AND (settled_status IS NULL OR settled_status != 'SETTLED')
+                """,
+                (latest_day,),
+            ).fetchall()
+
+            for eid, d, raw_code, rid, trig_px in pending_rows:
+                code = str(raw_code or "").strip().zfill(6)
+                ent = day_ohlc.get(code)
+                if ent is None or d not in ent[1]:
+                    continue
+                ds_list, dm = ent
+                idx = ds_list.index(d)
+                if idx + 1 >= len(ds_list):
+                    continue
+                o0, h0, l0, c0 = dm[d]
+                p0 = float(trig_px or 0.0) if float(trig_px or 0.0) > 0.0 else c0
+                if p0 <= 0.0:
+                    continue
+                o1, h1, l1, c1 = dm[ds_list[idx + 1]]
+                t0_cl = round((c0 / p0 - 1.0) * 100.0, 2)
+                t1_o = round((o1 / c0 - 1.0) * 100.0, 2) if c0 > 0 else 0.0
+                t1_h = round((h1 / p0 - 1.0) * 100.0, 2)
+                t1_c = round((c1 / p0 - 1.0) * 100.0, 2)
+                t3_c = round((dm[ds_list[idx + 3]][3] / p0 - 1.0) * 100.0, 2) if (idx + 3 < len(ds_list)) else None
+                mfe = round((max(h0, h1) / p0 - 1.0) * 100.0, 2)
+                mae = round((min(l0, l1) / p0 - 1.0) * 100.0, 2)
+                is_gd = 1 if t1_o < -0.5 else 0
+                is_k3 = 1 if t1_c <= -3.0 else 0
+                is_trap = 1 if ((t1_o >= 0.5 or t1_h >= 2.0) and t1_c <= -1.0) else 0
+
+                settled_updates.append((t1_c, t3_c, "SETTLED", eid))
+                outcome_rows.append((
+                    eid, d, code, str(rid or ""), p0, "", "",
+                    None, None, None, t0_cl, t1_o, t1_h, t1_c, t3_c,
+                    mfe, mae, is_gd, is_k3, is_trap, now_iso,
+                ))
+
+            if settled_updates:
+                conn.executemany(
+                    "UPDATE events SET t1_close_pnl_pct = ?, t3_close_pnl_pct = ?, settled_status = ? WHERE event_id = ?",
+                    settled_updates,
+                )
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO signal_outcomes
+                    (event_id, trade_date, code, route_id, trigger_price, buyable_status, market_regime,
+                     ret_5m, ret_15m, ret_30m, t0_close_pct, t1_open_pct, t1_high_pct, t1_close_pct,
+                     t3_close_pct, mfe_pct, mae_pct, is_gap_down, is_kill3, is_bull_trap, settled_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    outcome_rows,
+                )
+                conn.commit()
+
+            # 汇总近 lookback_days 日已结算 signal_outcomes 刷新 route_scorecard
+            start_day = sorted_days[max(0, len(sorted_days) - max(2, int(lookback_days)))]
+            ev_settled = conn.execute(
+                """
+                SELECT trade_date, code, route_id, MAX(t1_high_pct), AVG(t1_close_pct), AVG(t3_close_pct)
+                FROM signal_outcomes
+                WHERE trade_date >= ? AND route_id != ''
+                GROUP BY trade_date, code, route_id
+                """,
+                (start_day,),
+            ).fetchall()
+            for _d, _c, rid, r_hi, r_cl, r_t3 in ev_settled:
+                b = buckets[str(rid)]
+                b["n"] += 1
+                if (r_cl is not None and float(r_cl) >= 0.15) or (r_hi is not None and float(r_hi) >= 2.0 and (r_cl or 0.0) > -1.0):
+                    b["wins"] += 1
+                if r_hi is not None:
+                    b["t1_hi"].append(float(r_hi))
+                if r_cl is not None:
+                    b["t1_cl"].append(float(r_cl))
+                if r_t3 is not None:
+                    b["t3_cl"].append(float(r_t3))
+
+        # 若提供 signal_strategy.db，则补充统计其中已发生信号
+        if signal_strategy_db and Path(signal_strategy_db).is_file():
+            try:
+                start_day = sorted_days[max(0, len(sorted_days) - max(2, int(lookback_days)))]
+                with sqlite3.connect(f"file:{signal_strategy_db}?mode=ro", uri=True, timeout=3.0) as sconn:
+                    srows = sconn.execute(
+                        """
+                        SELECT created_date, code, signal_type, source
+                        FROM signal_message
+                        WHERE created_date >= ? AND created_date < ?
+                        GROUP BY created_date, code, signal_type, source
+                        """,
+                        (start_day, latest_day),
+                    ).fetchall()
+                for d, code, stype, src in srows:
+                    c = str(code or "").strip().zfill(6)
+                    ent = day_ohlc.get(c)
+                    if ent is None or d not in ent[1]:
+                        continue
+                    ds_list, dm = ent
+                    idx = ds_list.index(d)
+                    if idx + 1 >= len(ds_list):
+                        continue
+                    c0 = dm[d][3]
+                    if c0 <= 0.0:
+                        continue
+                    _, h1, _, c1 = dm[ds_list[idx + 1]]
+                    r_hi = (h1 / c0 - 1.0) * 100.0
+                    r_cl = (c1 / c0 - 1.0) * 100.0
+                    r_t3 = ((dm[ds_list[idx + 3]][3] / c0 - 1.0) * 100.0) if (idx + 3 < len(ds_list)) else None
+                    rid = f"{src or 'live_strategy'}:{stype}"
+                    if rid in buckets and buckets[rid]["n"] > 0:
+                        continue
+                    b = buckets[rid]
+                    b["n"] += 1
+                    if r_cl >= 0.15 or (r_hi >= 2.0 and r_cl > -1.0):
+                        b["wins"] += 1
+                    b["t1_hi"].append(r_hi)
+                    b["t1_cl"].append(r_cl)
+                    if r_t3 is not None:
+                        b["t3_cl"].append(r_t3)
+            except Exception as exc:
+                logger.debug("[UnifiedLedger] signal_strategy scorecard merge skipped: %s", exc)
+
+        db_rows: List[Tuple[Any, ...]] = []
+        for rid, b in buckets.items():
+            n = int(b["n"])
+            if n < int(min_samples) or not b["t1_cl"]:
+                continue
+            wr = round(b["wins"] / n, 4)
+            avg_hi = round(sum(b["t1_hi"]) / len(b["t1_hi"]), 2) if b["t1_hi"] else 0.0
+            avg_cl = round(sum(b["t1_cl"]) / len(b["t1_cl"]), 2)
+            avg_t3 = round(sum(b["t3_cl"]) / len(b["t3_cl"]), 2) if b["t3_cl"] else None
+            pos = [x for x in b["t1_cl"] if x > 0]
+            neg = [x for x in b["t1_cl"] if x < 0]
+            pf = round((sum(pos) / len(pos)) / abs(sum(neg) / len(neg)), 2) if (pos and neg) else 0.0
+            stype_only = rid.split(":", 1)[-1]
+            if stype_only in P0_PROTECT_KINDS:
+                rec_tier = "P0_PROTECT"
+            elif avg_cl >= 0.2 and wr >= 0.45:
+                rec_tier = "P1_ACTION"
+            else:
+                rec_tier = "P2_WATCH"
+            db_rows.append((rid, len(sorted_days), n, wr, avg_hi, avg_cl, avg_t3, pf, rec_tier, now_iso))
+
+        if db_rows:
+            with sqlite3.connect(str(self.db_path), timeout=5.0) as conn:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO route_scorecard
+                    (route_id, window_days, sample_count, win_rate, avg_t1_high_pct, avg_t1_close_pct,
+                     avg_t3_close_pct, profit_factor, recommended_tier, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    db_rows,
+                )
+                conn.commit()
+        return {"settled": len(settled_updates), "scorecard_count": len(db_rows)}
+
+    def run_periodic_maintenance(
+        self,
+        minute_cache_path: Optional[str | Path] = None,
+        signal_strategy_db: Optional[str | Path] = None,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """后台周期维护：盘中每30s归并 Spool（含报警回放），15:06 后每日自动结算一次。"""
+        now_v = float(now_ts if now_ts is not None else time.time())
+        res: Dict[str, Any] = {
+            "ingest": self.ingest_spools_throttled(min_interval_sec=30.0, now_ts=now_v),
+            "settled": None,
+        }
+        lt = time.localtime(now_v)
+        today_s = time.strftime("%Y-%m-%d", lt)
+        hhmm = lt.tm_hour * 100 + lt.tm_min
+        if hhmm >= 1506 and self._last_settled_day != today_s:
+            self._last_settled_day = today_s
+            try:
+                ss_db = signal_strategy_db
+                if ss_db is None and not _is_pytest():
+                    from sys_utils import get_app_root
+                    cand = Path(get_app_root()) / "signal_strategy.db"
+                    if cand.is_file():
+                        ss_db = cand
+                res["settled"] = self.settle_outcomes_from_minute_cache(
+                    minute_cache_path=minute_cache_path,
+                    signal_strategy_db=ss_db,
+                )
+            except Exception as exc:
+                logger.debug("[UnifiedLedger] periodic settlement skipped: %s", exc)
+        return res
 
 
 _SINGLETON_LOCK = threading.Lock()
