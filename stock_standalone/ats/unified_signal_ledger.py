@@ -575,6 +575,7 @@ class UnifiedSignalLedger:
         self._last_ingest_ts: float = 0.0
         self._last_sync_ts: float = 0.0
         self._last_settled_day: str = ""
+        self._startup_catchup_done: bool = False
         self._init_schema()
 
     def _connect(self, timeout: float = 0.05) -> sqlite3.Connection:
@@ -794,13 +795,14 @@ class UnifiedSignalLedger:
             logger.debug("[UnifiedLedger] append_alert_spool skipped: %s", exc)
             return False
 
-    def ingest_spools(self, max_files: int = 60) -> Dict[str, int]:
+    def ingest_spools(self, max_files: int = 60) -> Dict[str, Any]:
         """单线程将独占 Spool 归并写入 events 表与 alert_broadcasts 表（幂等 INSERT OR IGNORE）。"""
         if not self.spool_dir.is_dir():
-            return {"files": 0, "inserted": 0, "duplicates": 0, "alerts_inserted": 0}
+            return {"files": 0, "inserted": 0, "duplicates": 0, "alerts_inserted": 0, "processed_files": []}
         all_spool = sorted(self.spool_dir.glob("spool_*.jsonl"))
         alert_files = [p for p in all_spool if p.name.startswith("spool_alerts_")][:max_files]
         files = [p for p in all_spool if not p.name.startswith("spool_alerts_")][:max_files]
+        processed_files: List[str] = [p.name for p in files] + [p.name for p in alert_files]
         parsed_items: List[Dict[str, Any]] = []
         for fp in files:
             try:
@@ -841,7 +843,13 @@ class UnifiedSignalLedger:
                 continue
 
         if not parsed_items and not alert_files:
-            return {"files": len(files), "inserted": 0, "duplicates": 0, "alerts_inserted": 0}
+            return {
+                "files": len(files),
+                "inserted": 0,
+                "duplicates": 0,
+                "alerts_inserted": 0,
+                "processed_files": processed_files,
+            }
 
         missing_days = sorted({it["day"] for it in parsed_items if it["price"] <= 0.0 and it["day"]})
         if missing_days:
@@ -951,30 +959,34 @@ class UnifiedSignalLedger:
             "inserted": inserted,
             "duplicates": max(0, len(rows) - inserted),
             "alerts_inserted": alerts_inserted,
+            "processed_files": processed_files,
         }
 
     def ingest_spools_throttled(
         self,
         min_interval_sec: float = 15.0,
-        max_files: int = 30,
+        max_files: int = 200,
         prune_older_days: int = 7,
         now_ts: Optional[float] = None,
-    ) -> Dict[str, int]:
-        """带节流保护的 Spool 归并，并清理超过保留天数的历史旧 Spool 文件（绝不删当日活跃文件）。"""
+    ) -> Dict[str, Any]:
+        """带节流保护的 Spool 归并；仅清理本次已成功导入且超过保留天数的旧 Spool（绝不误删未导入积压文件）。"""
         now_v = float(now_ts if now_ts is not None else time.time())
         with self._lock:
             if (now_v - self._last_ingest_ts) < max(0.0, float(min_interval_sec)):
-                return {"skipped": 1, "files": 0, "inserted": 0, "duplicates": 0, "pruned": 0}
+                return {"skipped": 1, "files": 0, "inserted": 0, "duplicates": 0, "pruned": 0, "processed_files": []}
             self._last_ingest_ts = now_v
 
         res = self.ingest_spools(max_files=max_files)
+        processed_set = set(res.get("processed_files") or ())
         pruned = 0
         try:
             keep_days = max(1, int(prune_older_days))
             cutoff_day = time.strftime("%Y-%m-%d", time.localtime(now_v - keep_days * 86400))
             today_str = time.strftime("%Y-%m-%d", time.localtime(now_v))
-            if self.spool_dir.is_dir():
+            if self.spool_dir.is_dir() and processed_set:
                 for fp in self.spool_dir.glob("spool_*.jsonl"):
+                    if fp.name not in processed_set:
+                        continue
                     stem = fp.stem
                     day_part = stem.rsplit("_", 1)[-1]
                     if (
@@ -2112,23 +2124,89 @@ class UnifiedSignalLedger:
                 conn.commit()
         return {"settled": len(settled_updates), "scorecard_count": len(db_rows)}
 
+    def _has_unsettled_prior_events(self, today_s: str) -> bool:
+        """只读检测是否存在历史交易日未结算的 PENDING 事件。"""
+        if not self.db_path.is_file():
+            return False
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0)
+            row = conn.execute(
+                """
+                SELECT 1 FROM events
+                WHERE trade_date < ? AND (settled_status IS NULL OR settled_status != 'SETTLED')
+                LIMIT 1
+                """,
+                (str(today_s)[:10],),
+            ).fetchone()
+            return row is not None
+        except Exception:
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _scorecard_needs_refresh(self, today_s: str) -> bool:
+        """只读检测 route_scorecard 是否为空或落后于今日（且 events 已有历史记录）。"""
+        if not self.db_path.is_file():
+            return False
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=1.0)
+            has_hist = conn.execute(
+                "SELECT 1 FROM events WHERE trade_date < ? LIMIT 1",
+                (str(today_s)[:10],),
+            ).fetchone()
+            if has_hist is None:
+                return False
+            row = conn.execute("SELECT MAX(updated_at) FROM route_scorecard").fetchone()
+            last_upd = str((row[0] if row and row[0] else "") or "")[:10]
+            return not last_upd or last_upd < str(today_s)[:10]
+        except Exception:
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def run_periodic_maintenance(
         self,
         minute_cache_path: Optional[str | Path] = None,
         signal_strategy_db: Optional[str | Path] = None,
         now_ts: Optional[float] = None,
+        max_files: int = 200,
     ) -> Dict[str, Any]:
-        """后台周期维护：盘中每30s归并 Spool（含报警回放），15:06 后每日自动结算一次。"""
+        """后台周期维护：跨进程租约防冲突，盘中无损归并 Spool，启动/收盘自动补结算并刷新红黑榜。"""
         now_v = float(now_ts if now_ts is not None else time.time())
+        if not self.claim_alert(
+            "000000",
+            "sys:ledger_maint",
+            channel="maint",
+            owner=f"pid:{os.getpid()}",
+            priority_tier="P2_WATCH",
+            ttl_sec=25.0,
+            now_ts=now_v,
+        ):
+            return {"skipped": "lease_held", "ingest": None, "settled": None}
+
         res: Dict[str, Any] = {
-            "ingest": self.ingest_spools_throttled(min_interval_sec=30.0, now_ts=now_v),
+            "skipped": None,
+            "ingest": self.ingest_spools_throttled(min_interval_sec=25.0, max_files=max_files, now_ts=now_v),
             "settled": None,
         }
         lt = time.localtime(now_v)
         today_s = time.strftime("%Y-%m-%d", lt)
         hhmm = lt.tm_hour * 100 + lt.tm_min
-        if hhmm >= 1506 and self._last_settled_day != today_s:
-            self._last_settled_day = today_s
+        need_eod = hhmm >= 1506 and self._last_settled_day != today_s
+        need_catchup = (not self._startup_catchup_done) and (
+            self._has_unsettled_prior_events(today_s) or self._scorecard_needs_refresh(today_s)
+        )
+        if need_eod or need_catchup:
             try:
                 ss_db = signal_strategy_db
                 if ss_db is None and not _is_pytest():
@@ -2142,6 +2220,10 @@ class UnifiedSignalLedger:
                 )
             except Exception as exc:
                 logger.debug("[UnifiedLedger] periodic settlement skipped: %s", exc)
+            if need_eod:
+                self._last_settled_day = today_s
+        if not self._startup_catchup_done:
+            self._startup_catchup_done = True
         return res
 
 
@@ -2159,3 +2241,28 @@ def get_unified_ledger(db_path: Optional[str | Path] = None) -> UnifiedSignalLed
             if _SINGLETON is None:
                 _SINGLETON = UnifiedSignalLedger()
     return _SINGLETON
+
+
+def start_ledger_maintenance_daemon(
+    stop_event: threading.Event,
+    interval_sec: float = 60.0,
+    initial_delay_sec: float = 3.0,
+) -> Optional[threading.Thread]:
+    """启动统一台账后台自愈守护线程（TK 独立运行兜底，pytest 下自动禁用）。"""
+    if _is_pytest():
+        return None
+
+    def _loop() -> None:
+        if stop_event.wait(max(0.0, float(initial_delay_sec))):
+            return
+        while not stop_event.is_set():
+            try:
+                get_unified_ledger().run_periodic_maintenance()
+            except Exception as exc:
+                logger.debug("[UnifiedLedger] daemon maintenance skipped: %s", exc)
+            if stop_event.wait(max(5.0, float(interval_sec))):
+                return
+
+    t = threading.Thread(target=_loop, name="TKLedgerMaintenance", daemon=True)
+    t.start()
+    return t

@@ -2035,12 +2035,13 @@ class ATSMainWindow(QMainWindow):
             self._ramdisk_governor = None
             logger.debug("[ATS] RAMDisk 存储水位守卫初始化跳过", exc_info=True)
 
-        # 统一台账后台自动消费与 15:06 收盘结算守护（30s 节流，绝不阻塞主线程）
+        # 统一台账后台自动消费与 15:06 收盘结算守护（30s 节流，启动 3s 后立即补齐积压与欠账，绝不阻塞主线程）
         self._ledger_maint_running = False
         self._ledger_maintenance_timer = QTimer(self)
         self._ledger_maintenance_timer.setInterval(30000 if market_active else 60000)
         self._ledger_maintenance_timer.timeout.connect(self._run_ledger_maintenance_async)
         self._ledger_maintenance_timer.start()
+        QTimer.singleShot(3000, self._run_ledger_maintenance_async)
         
         # Initialize favorites version-tracking and start polling loop (降频至15s兜底，杜绝盘中500ms高频空转)
         try:

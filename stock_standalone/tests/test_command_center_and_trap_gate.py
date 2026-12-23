@@ -390,3 +390,85 @@ def test_alert_notifier_ring_history_and_t1_guard():
     src = Path("stock_live_strategy.py").read_text(encoding="utf-8")
     assert "_is_t1_blocked_sell" in src
     assert 'sig_type in ("ALERT", "MOMENTUM") and not is_priority and not _is_holding' in src
+
+
+def test_ingest_spools_throttled_never_prunes_uningested_files(tmp_path: Path):
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "spool")
+    old_days = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05"]
+    for i, d in enumerate(old_days):
+        ledger.append_spool_event("tk", {
+            "event_id": f"old_{i}",
+            "trade_date": d,
+            "ts": _make_ts(d, 10, 0),
+            "source": "live_strategy",
+            "code": f"60000{i}",
+            "name": f"测试{i}",
+            "route_id": "live_strategy:TAIL_LURKING",
+            "signal_kind": "TAIL_LURKING",
+            "priority_tier": "P1_ACTION",
+            "price": 10.0,
+        })
+
+    now_ts = float(_make_ts("2026-12-23", 10, 0))
+    # 第一批仅允许导入 2 个，绝不能误删剩余 3 个未导入旧 Spool
+    r1 = ledger.ingest_spools_throttled(min_interval_sec=0.0, max_files=2, prune_older_days=7, now_ts=now_ts)
+    assert r1["inserted"] == 2
+    assert r1["pruned"] == 2
+    remaining = sorted(p.name for p in (tmp_path / "spool").glob("spool_*.jsonl"))
+    assert len(remaining) == 3
+
+    # 第二批放宽到 200 后，剩余 3 个全部入库并安全清理
+    r2 = ledger.ingest_spools_throttled(min_interval_sec=0.0, max_files=200, prune_older_days=7, now_ts=now_ts + 30.0)
+    assert r2["inserted"] == 3
+    assert r2["pruned"] == 3
+    assert list((tmp_path / "spool").glob("spool_*.jsonl")) == []
+
+
+def test_periodic_maintenance_morning_startup_catchup_and_lease(tmp_path: Path):
+    db_path = tmp_path / "ul.db"
+    spool_dir = tmp_path / "spool"
+    mc_path = tmp_path / "minute_kline_cache.pkl"
+
+    ledger1 = UnifiedSignalLedger(db_path=db_path, spool_dir=spool_dir)
+    ledger1.append_spool_event("tk", {
+        "event_id": "hist_1",
+        "trade_date": "2026-12-22",
+        "ts": _make_ts("2026-12-22", 14, 30),
+        "source": "live_strategy",
+        "code": "000100",
+        "name": "TCL科技",
+        "route_id": "live_strategy:TAIL_LURKING",
+        "signal_kind": "TAIL_LURKING",
+        "priority_tier": "P1_ACTION",
+        "price": 10.0,
+    })
+    _write_zstd_minute_cache(mc_path, {
+        "000100": _bar_arr([
+            ("2026-12-22", 9.9, 10.1, 9.8, 10.0),
+            ("2026-12-23", 10.1, 10.6, 10.0, 10.4),
+        ])
+    }, use_zstd=True)
+
+    # 模拟早盘 09:35 冷启动：不等 15:06，立即自动消化积压并补结算历史 PENDING
+    ts_morning = float(_make_ts("2026-12-23", 9, 35))
+    res1 = ledger1.run_periodic_maintenance(minute_cache_path=mc_path, now_ts=ts_morning)
+    assert res1["skipped"] is None
+    assert res1["ingest"]["inserted"] == 1
+    assert res1["settled"] is not None
+    assert res1["settled"]["settled"] == 1
+
+    # 同 25s 窗口内第二个进程/实例应命中跨进程租约跳过
+    ledger2 = UnifiedSignalLedger(db_path=db_path, spool_dir=spool_dir)
+    res_lease = ledger2.run_periodic_maintenance(minute_cache_path=mc_path, now_ts=ts_morning + 5.0)
+    assert res_lease["skipped"] == "lease_held"
+
+    # 26s 后租约到期，可正常再次执行
+    res_after = ledger2.run_periodic_maintenance(minute_cache_path=mc_path, now_ts=ts_morning + 26.0)
+    assert res_after["skipped"] is None
+
+
+def test_tk_and_ats_auto_ledger_daemon_markers():
+    tk_src = Path("instock_MonitorTK.py").read_text(encoding="utf-8")
+    ats_src = Path("ats/ui/main_window.py").read_text(encoding="utf-8")
+    assert "start_ledger_maintenance_daemon(" in tk_src
+    assert "QTimer.singleShot(3000, self._run_ledger_maintenance_async)" in ats_src

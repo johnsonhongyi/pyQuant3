@@ -965,6 +965,16 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         # 刷新开关标志
         self.refresh_enabled = True
         self._app_exiting = threading.Event()  # ⭐ [FIX] 用于控制后台线程退出
+        try:
+            from ats.unified_signal_ledger import start_ledger_maintenance_daemon
+            self._ledger_maint_thread = start_ledger_maintenance_daemon(
+                stop_event=self._app_exiting,
+                interval_sec=60.0,
+                initial_delay_sec=3.0,
+            )
+        except Exception as _lm_e:
+            self._ledger_maint_thread = None
+            log.debug(f"[TK] 统一台账后台守护初始化跳过: {_lm_e}")
         
         self.visualizer_process = None # Track visualizer process
         self.qt_process = None         # [FIX] 初始化 qt_process 避免 send_df AttributeError
