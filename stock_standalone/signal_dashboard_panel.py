@@ -3970,12 +3970,24 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.alert_banner.setVisible(True)
         self._banner_timer.start(10000) # 10秒后消失
         
-        # [NEW] 语音预警 - 针对止损破位类高风险预警，实行强制紧急大声提醒
+        # [NEW] 语音预警 - 针对止损破位类高风险预警，使用合规 send_alert 避免非法 force 参数与 priority=0 挤爆队列
         try:
+            code_match = re.search(r'(?<!\d)(\d{6})(?!\d)', str(msg or ""))
+            code_key = code_match.group(1) if code_match else None
             if any(kw in msg for kw in ["止损", "平仓", "破位", "跌破", "崩溃", "极速离场"]):
-                get_alert_manager().speak(f"警告！{msg}！请立即果断卖出止损离场！", force=True)
+                get_alert_manager().send_alert(
+                    f"警告！{msg}！请立即果断卖出止损离场！",
+                    priority=1,
+                    key=code_key or "BANNER_RISK",
+                    cooldown=60,
+                )
             else:
-                get_alert_manager().speak(msg)
+                get_alert_manager().send_alert(
+                    msg,
+                    priority=2,
+                    key=code_key or "BANNER",
+                    cooldown=120,
+                )
         except Exception as e:
             logger.debug(f"Speak failed: {e}")
 

@@ -3539,6 +3539,13 @@ class IPOTradingCenter:
                 voice_p = 90.0
 
             try:
+                voice_on = getattr(self, "_voice_enabled", None)
+                if voice_on is None:
+                    try:
+                        from tk_gui_modules.window_mixin import load_config_node
+                        voice_on = bool(load_config_node("ipo_cmd_voice_enabled", True))
+                    except Exception:
+                        voice_on = True
                 from ats.alert_notifier import AlertNotifier
                 AlertNotifier.get_instance().notify_special_signal(
                     code=d.code,
@@ -3546,7 +3553,8 @@ class IPOTradingCenter:
                     reason=reason_text,
                     score=voice_p,
                     is_force=True,
-                    source="集中交易"
+                    source="集中交易",
+                    silent=not bool(voice_on),
                 )
             except Exception as ex_alert:
                 logger.debug(f"广播集中交易决议异常: {ex_alert}")

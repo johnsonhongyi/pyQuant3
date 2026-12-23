@@ -1145,7 +1145,7 @@ def test_cross_day_resets_stale_ebb_and_recovery_clears_live_warning(tmp_path):
     ledger.upsert_observation(
         code="002281", name="光迅科技", day=d1, ts=now - 86400,
         price=110.0, day_pct=-4.5, sector="光通信", sector_follow_strength=32.0,
-        sources=["tide"], gradient=1, gradient_label="G1 首现观察", strong_keep=False,
+        sources=["tide"], gradient=2, gradient_label="G2 板块跟强", strong_keep=False,
     )
     it = ledger.get("002281")
     it.ebb_level = 2

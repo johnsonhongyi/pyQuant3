@@ -2149,7 +2149,14 @@ class HotPoolState:
                 return
             try:
                 from ats.unified_signal_ledger import get_unified_ledger
-                detail_obj = {"seat": st.seat, "reason": str(reason), "tier_reason": event_tier_reason}
+                detail_obj = {
+                    "seat": st.seat,
+                    "reason": str(reason),
+                    "tier_reason": event_tier_reason,
+                    "pct": round(float(getattr(st, "pct", 0.0) or 0.0), 2),
+                    "watch_score": round(float(alert.get("watch_score") or getattr(st, "watch_score", 0.0) or 0.0), 2),
+                    "pulse_id": str(alert.get("pulse_id") or ""),
+                }
                 if suppressed_tag:
                     detail_obj["notification_suppressed"] = suppressed_tag
                 get_unified_ledger().append_spool_event("ats", {
@@ -2175,6 +2182,19 @@ class HotPoolState:
             alert["notification_suppressed"] = "seat_transition_p2_watch"
             alert["notification_delivered"] = False
             alert["notification_delivery_state"] = "suppressed_p2_watch"
+            return
+
+        # 2.6 实证降噪：生产校准配置下，非 CORE_LEADER 且非低开翻红的 REARMED (T1c=-1.48%, PF=0.44) 不主动弹语音扰民
+        if (
+            not getattr(self.config, "notify_seat_transitions", True)
+            and transition == "REARMED"
+            and st.seat != "CORE_LEADER"
+            and float(getattr(st, "pct", 0.0) or 0.0) >= 0.0
+        ):
+            _record_fact_spool("empirical_low_ev_rearmed")
+            alert["notification_suppressed"] = "empirical_low_ev_rearmed"
+            alert["notification_delivered"] = False
+            alert["notification_delivery_state"] = "suppressed_low_ev"
             return
 
         try:
@@ -2228,12 +2248,19 @@ class HotPoolState:
             except Exception:
                 logger.warning("[HotPool] 系统通知回调失败: %s", st.code, exc_info=True)
 
-        # 4. 接入 Qt/ATS 实盘全局通知通道 (具备单测沙箱静音防护与梯度热榜通知开关门禁)
+        # 4. 接入 Qt/ATS 实盘全局通知通道 (仅在存在存活 Qt GUI 进程时调用，避免 TK 无 GUI 进程空跑误标 delivered=True)
         throttled_reason = None
         try:
             import os, sys
             is_test_env = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+            _has_qt_gui = False
             if not is_test_env:
+                try:
+                    from PyQt6.QtWidgets import QApplication as _QApp
+                    _has_qt_gui = _QApp.instance() is not None
+                except Exception:
+                    _has_qt_gui = False
+            if not is_test_env and _has_qt_gui:
                 from ats.alert_notifier import get_alert_notifier
                 notifier = get_alert_notifier()
                 if notifier is not None:

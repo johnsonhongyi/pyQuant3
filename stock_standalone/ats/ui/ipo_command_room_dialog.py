@@ -1357,10 +1357,11 @@ class IPOCommandRoomDialog(QDialog):
         self.refresh_data()
 
     def _on_toggle_voice(self):
-        """开启/关闭语音与 Toast 提示"""
+        """开启/关闭当前窗口语音告警提示（同步至 trading_center，绝不覆写 AlertNotifier 全局开关）"""
         self._voice_enabled = not self._voice_enabled
         save_config_node("ipo_cmd_voice_enabled", self._voice_enabled)
-        AlertNotifier.get_instance().voice_enabled = self._voice_enabled
+        if getattr(self, "trading_center", None) is not None:
+            self.trading_center._voice_enabled = self._voice_enabled
         self.btn_voice.setText("🔊 语音告警: 开" if self._voice_enabled else "🔈 语音告警: 关")
 
     def _set_pos_view_mode(self, mode: str):

@@ -399,7 +399,9 @@ def test_fusion_ladder_consumes_throttled_alert_without_zombie_retry(monkeypatch
     import types
     import ats.ui.fusion_ladder_dialog as ui
     import ats.alert_notifier as notifier_module
+    from ats.fusion.hot_pool_alerts import reset_hot_pool_ui_claims_for_testing
 
+    reset_hot_pool_ui_claims_for_testing()
     day = "2026-12-11"
     now_ts = time.time()
     monkeypatch.setattr(ui, "today_str", lambda: day)
@@ -424,3 +426,257 @@ def test_fusion_ladder_consumes_throttled_alert_without_zombie_retry(monkeypatch
     )
     ui.FusionLadderDialog._consume_hot_pool_alerts(dialog, state, False, day)
     assert len(dialog._seen_hot_pool_alert_keys) == 1
+
+
+def test_zombie_ebb_filtered_and_broadcaster_pending_buy_recovery(tmp_path):
+    """验证历史 G0/G1 僵尸股不发 EBB_BREAK_WARN，且被 15s 节流/满批暂缓的 G3/G4 买点通过 pending 缓冲自动补发。"""
+    from ats.fusion.catcher_alignment import _is_ebb_broadcast_eligible, TrackedCatchItem
+
+    day = "2026-12-23"
+    zombie = TrackedCatchItem(
+        code="000001", name="僵尸股", first_catch_date="2026-12-08",
+        first_catch_ts=1.0, first_catch_price=10.0, first_catch_source="tide",
+        first_catch_sector="旧题材", last_seen_date="2026-12-22", last_seen_ts=2.0,
+        last_seen_price=9.0, gradient=1, strong_keep=False,
+        daily_history={"2026-12-08": {"gradient": 3}, "2026-12-22": {"gradient": 1}},
+    )
+    fresh_drop = TrackedCatchItem(
+        code="000002", name="昨日强股", first_catch_date="2026-12-20",
+        first_catch_ts=1.0, first_catch_price=10.0, first_catch_source="tide",
+        first_catch_sector="主线", last_seen_date="2026-12-22", last_seen_ts=2.0,
+        last_seen_price=11.0, gradient=1, strong_keep=False,
+        daily_history={"2026-12-22": {"gradient": 3}},
+    )
+    assert _is_ebb_broadcast_eligible(zombie, day, is_watched=False) is False
+    assert _is_ebb_broadcast_eligible(zombie, day, is_watched=True) is True
+    assert _is_ebb_broadcast_eligible(fresh_drop, day, is_watched=False) is True
+
+    # Broadcaster: 2 条 EBB_BREAK_WARN 与 1 条 G3 FIRST_CATCH 同批 -> 单批最多 1 条 EBB，保证买点不被饿死
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "bc_pending.json"), persist_enabled=True)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+
+    class _FakeNotifier:
+        _notify_queue = ()
+        _is_busy = False
+
+        def notify_special_signal(self, **kwargs):
+            return True
+
+    bc = CatcherBroadcaster(notifier_provider=lambda: _FakeNotifier(), bypass_session_check=True)
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    _, tr_buy = ledger.upsert_observation(
+        code="300502", name="新易盛", day=today, ts=now,
+        price=100.0, day_pct=5.2, sector="CPO", sector_follow_strength=80.0,
+        sources=["tide", "hot_pool"], gradient=3, gradient_label="G3 共振确认", strong_keep=True,
+    )
+    ebbs = [
+        {"kind": "EBB_BREAK_WARN", "code": "600001", "name": "破位甲", "sector": "A", "day": today, "ts": now, "vwap_bias": -3.0, "day_pct": -4.0},
+        {"kind": "EBB_BREAK_WARN", "code": "600002", "name": "破位乙", "sector": "B", "day": today, "ts": now, "vwap_bias": -3.5, "day_pct": -5.0},
+    ]
+    sent1 = bc.process_updates([], [tr_buy], eng, ebb_events=ebbs, now=now)
+    assert [s["kind"] for s in sent1] == ["EBB_BREAK_WARN", "FIRST_CATCH"]
+    assert sent1[1]["code"] == "300502"
+    assert "【可操作窗口】" in sent1[1]["reason"]
+
+    # 3 秒后新 G3 买点因 15s 节流被暂缓至 pending，16 秒后自动补发（无需再次传入 transition）
+    _, tr_delay = ledger.upsert_observation(
+        code="300394", name="天孚通信", day=today, ts=now + 3.0,
+        price=80.0, day_pct=4.5, sector="CPO", sector_follow_strength=82.0,
+        sources=["tide", "hot_pool"], gradient=3, gradient_label="G3 共振确认", strong_keep=True,
+    )
+    assert bc.process_updates([], [tr_delay], eng, now=now + 3.0) == []
+    assert bc.get_telemetry()["pending_buy_candidates"] == 1
+    sent_recov = bc.process_updates([], [], eng, now=now + 16.0)
+    assert len(sent_recov) == 1 and sent_recov[0]["code"] == "300394"
+    assert bc.get_telemetry()["pending_buy_candidates"] == 0
+
+
+def test_notify_special_signal_no_state_pollution_on_overflow_and_observer_group_isolation(qapp):
+    """验证业务信号队列满拒收时不污染全天去重/冷却，且观察层 ACTION_SIGNAL 与 EBB_RISK 互不封杀。"""
+    from ats.signal_ledger import get_signal_ledger
+
+    notifier = AlertNotifier.get_instance()
+    notifier.clear_queue()
+    notifier._stock_alert_state.clear()
+    notifier._observer_alert_state.clear()
+    ledger = get_signal_ledger()
+    orig_keys = set(getattr(ledger, "_notified_keys", set()))
+
+    try:
+        # 1) 队列已满（8条高优业务信号），新普通业务信号应被 overflow 拒收且不写入 _stock_alert_state 或 SignalLedger
+        with patch.object(notifier, "_schedule_queue_processing"):
+            for i in range(8):
+                notifier._enqueue_notification_item({
+                    "type": "signal", "code": f"6008{i:02d}", "name": f"占位{i}",
+                    "reason": "双加速点火", "score": 96.0, "win_rate": "90%",
+                    "parent": None, "source": "测试", "ts": time.time() + i * 0.01,
+                    "alert_only": False, "silent": True,
+                })
+            res = notifier.notify_special_signal(
+                code="300999", name="被挤股", reason="满队测试信号",
+                score=85.0, is_force=False, source="龙头突击", alert_only=False, silent=True,
+            )
+            assert res is False
+            assert "300999" not in notifier._stock_alert_state
+            assert not ledger.is_notified_today("300999", "满队测试信号")
+
+        # 2) 观察层：同股先发买点 (ACTION_SIGNAL)，紧接着发退潮破位 (EBB_RISK) 必须放行不互杀
+        notifier.clear_queue()
+        with patch.object(notifier, "_schedule_queue_processing"), \
+             patch.dict(os.environ, {}, clear=False):
+            r_buy = notifier.notify_special_signal(
+                code="002281", name="光迅科技", reason="第一时间挖掘，光迅科技晋级三级共振",
+                score=87.0, is_force=True, source="潮汐捕手", alert_only=True, silent=True,
+            )
+            assert r_buy is True
+            g_buy = notifier._observer_channel_group({"source": "潮汐捕手", "reason": "第一时间挖掘"})
+            g_ebb = notifier._observer_channel_group({"source": "潮汐退潮预警", "reason": "退潮破位警报"})
+            g_rot = notifier._observer_channel_group({"source": "多日捕手", "reason": "每日强度跟踪第2日"})
+            assert len({g_buy, g_ebb, g_rot}) == 3
+    finally:
+        ledger._notified_keys = orig_keys
+
+
+def test_tide_alert_poller_does_not_mute_on_queued_and_recovers_on_cancelled(tmp_path, monkeypatch):
+    """验证 TideAlertPoller 两阶段延迟协议：QUEUED 暂缓、START 静音、CANCELLED 补发、超时救援。"""
+    import json
+    from ats.fusion import tide_alerts as ta
+
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    monkeypatch.setattr(ta, "in_trading_session", lambda _now=None: True)
+    monkeypatch.setattr(ta, "today_str", lambda _now=None: day)
+
+    voice_file = tmp_path / f"spool_tk_tide_voice_{day}.jsonl"
+    sig_file = tmp_path / f"spool_tk_v3_shadow_{day}.jsonl"
+
+    ev_queued_only = "v3:ev_queued"
+    ev_cancelled = "v3:ev_cancelled"
+    ev_started = "v3:ev_started"
+    ev_chasing = "v3:ev_chasing"
+
+    voice_rows = [
+        {"source": "tide_voice", "priority_tier": "VOICE_RECEIPT", "signal_kind": "QUEUED", "detail": {"signal_event_id": ev_queued_only}},
+        {"source": "tide_voice", "priority_tier": "VOICE_RECEIPT", "signal_kind": "QUEUED", "detail": {"signal_event_id": ev_cancelled}},
+        {"source": "tide_voice", "priority_tier": "VOICE_RECEIPT", "signal_kind": "CANCELLED", "detail": {"signal_event_id": ev_cancelled, "reason": "queue_evicted"}},
+        {"source": "tide_voice", "priority_tier": "VOICE_RECEIPT", "signal_kind": "START", "detail": {"signal_event_id": ev_started}},
+    ]
+    voice_file.write_text("\n".join(json.dumps(r) for r in voice_rows) + "\n", encoding="utf-8")
+
+    sig_rows = [
+        {"event_id": ev_queued_only, "trade_date": day, "ts": now - 2, "code": "000001", "signal_kind": "V3_SHADOW_SHADOW_ENTRY", "detail": {"pct": 2.1}},
+        {"event_id": ev_cancelled, "trade_date": day, "ts": now - 2, "code": "000002", "signal_kind": "V3_SHADOW_SHADOW_ENTRY", "detail": {"pct": 1.8}},
+        {"event_id": ev_started, "trade_date": day, "ts": now - 2, "code": "000003", "signal_kind": "V3_SHADOW_SHADOW_ENTRY", "detail": {"pct": 2.0}},
+        {"event_id": ev_chasing, "trade_date": day, "ts": now - 2, "code": "000004", "signal_kind": "V3_SHADOW_SHADOW_ENTRY", "detail": {"pct": 7.5}},
+    ]
+    sig_file.write_text("\n".join(json.dumps(r) for r in sig_rows) + "\n", encoding="utf-8")
+
+    received = {}
+    poller = ta.TideAlertPoller(lambda rec, silent=False: received.__setitem__(rec["event_id"], silent), spool_dir=str(tmp_path))
+    # 首轮 age=2s：ev_queued_only 应暂缓等待，其余 3 条即时处理
+    assert poller.poll(now=now) == 3
+    assert ev_queued_only not in received
+    assert received[ev_cancelled] is False     # CANCELLED 立即恢复 ATS 发声
+    assert received[ev_started] is True        # START 已真正开播才静音
+    assert received[ev_chasing] is True        # 追高 >=6% 静默观察
+
+    # 5 秒后（age=7s >= 6s）：ev_queued_only 仍停留在 QUEUED 未 START，ATS 超时救援补发
+    assert poller.poll(now=now + 5.0) == 1
+    assert received[ev_queued_only] is False
+
+
+def test_hot_pool_alert_poller_filters_positive_ev_subtypes(tmp_path, monkeypatch):
+    """验证 HotPoolAlertPoller 仅放行实证正期望 P1_ACTION 子类，屏蔽 REARMED 与追高 FIRST_OBSERVED_TREND。"""
+    import json
+    from ats.fusion import hot_pool_alerts as hpa
+
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    monkeypatch.setattr(hpa, "in_trading_session", lambda _now=None: True)
+    monkeypatch.setattr(hpa, "today_str", lambda _now=None: day)
+
+    sp_file = tmp_path / f"spool_ats_{day}.jsonl"
+    rows = [
+        {"trade_date": day, "ts": now - 2, "source": "hot_pool", "priority_tier": "P1_ACTION", "signal_kind": "PROMOTED_TO_CORE_LEADER", "code": "000001", "detail": {"pct": 3.5}},
+        {"trade_date": day, "ts": now - 2, "source": "hot_pool", "priority_tier": "P1_ACTION", "signal_kind": "FIRST_OBSERVED_BOTTOM", "code": "000002", "detail": {"pct": 1.0}},
+        {"trade_date": day, "ts": now - 2, "source": "hot_pool", "priority_tier": "P1_ACTION", "signal_kind": "REARMED", "code": "000003", "detail": {"pct": 2.0}},
+        {"trade_date": day, "ts": now - 2, "source": "hot_pool", "priority_tier": "P1_ACTION", "signal_kind": "FIRST_OBSERVED_TREND", "code": "000004", "detail": {"pct": 2.5}},
+        {"trade_date": day, "ts": now - 2, "source": "hot_pool", "priority_tier": "P1_ACTION", "signal_kind": "FIRST_OBSERVED_TREND", "code": "000005", "detail": {"pct": -1.2}},
+        {"trade_date": day, "ts": now - 2, "source": "hot_pool", "priority_tier": "P1_ACTION", "signal_kind": "OPEN_LOW_VWAP_CONFIRMED", "code": "000006", "detail": {"pct": 6.2}},
+        {"trade_date": day, "ts": now - 2, "source": "hot_pool", "priority_tier": "P1_ACTION", "signal_kind": "OPEN_LOW_VWAP_CONFIRMED", "code": "000007", "detail": {"pct": 2.8}},
+    ]
+    sp_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    picked = []
+    poller = hpa.HotPoolAlertPoller(lambda rec: picked.append((rec["code"], rec["signal_kind"])), spool_dir=str(tmp_path))
+    assert poller.poll(now=now) == 4
+    assert picked == [
+        ("000001", "PROMOTED_TO_CORE_LEADER"),
+        ("000002", "FIRST_OBSERVED_BOTTOM"),
+        ("000005", "FIRST_OBSERVED_TREND"),
+        ("000007", "OPEN_LOW_VWAP_CONFIRMED"),
+    ]
+
+
+def test_signal_dashboard_banner_uses_valid_send_alert_not_force_or_p0():
+    """验证 signal_dashboard_panel._show_alert_banner 移除非法 force=True 与默认 priority=0。"""
+    import types
+    from signal_dashboard_panel import SignalDashboardPanel
+
+    calls = []
+
+    class _DummyMgr:
+        def send_alert(self, message, priority=2, key=None, cooldown=0):
+            calls.append((message, priority, key, cooldown))
+
+    panel = types.SimpleNamespace(
+        alert_banner=types.SimpleNamespace(setText=lambda _t: None, setVisible=lambda _v: None),
+        _banner_timer=types.SimpleNamespace(start=lambda _ms: None),
+    )
+    with patch("signal_dashboard_panel.get_alert_manager", return_value=_DummyMgr()):
+        SignalDashboardPanel._show_alert_banner(panel, "600519 破位止损")
+        SignalDashboardPanel._show_alert_banner(panel, "600001 常规提示")
+
+    assert len(calls) == 2
+    assert calls[0][1] == 1 and calls[0][2] == "600519"
+    assert calls[1][1] == 2 and calls[1][2] == "600001"
+
+
+def test_hot_pool_ui_claim_dedup_pending_ttl_no_renew_and_rearmed_pct_field(tmp_path):
+    """验证 HotPool UI 跨窗共享去重、pending 买点 TTL 不无限续期及 REARMED 正确读取 st.pct。"""
+    from ats.fusion.hot_pool_alerts import claim_hot_pool_ui_alert, reset_hot_pool_ui_claims_for_testing
+    from ats.fusion.hot_pool import HotPoolState, HotPoolCalibratedConfig, StockSeatState
+
+    reset_hot_pool_ui_claims_for_testing()
+    now = time.time()
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    # 1) 共享 UI claim：首次成功，同 pulse_id 或 TTL 内同 (day, code, transition) 均拒收
+    assert claim_hot_pool_ui_alert(day, "000001", "PROMOTED_TO_CORE_LEADER", pulse_id="p1", now=now) is True
+    assert claim_hot_pool_ui_alert(day, "000001", "PROMOTED_TO_CORE_LEADER", pulse_id="p1", now=now + 5) is False
+    assert claim_hot_pool_ui_alert(day, "000001", "PROMOTED_TO_CORE_LEADER", pulse_id="p2", now=now + 10) is False
+    assert claim_hot_pool_ui_alert(day, "000001", "PROMOTED_TO_CORE_LEADER", pulse_id="p2", now=now + 305) is True
+
+    # 2) _stash_pending_buy 保留原始首次暂缓时间戳，绝不无限续期
+    bc = CatcherBroadcaster(notifier_provider=lambda: None, bypass_session_check=True)
+    bc._stash_pending_buy(("300394", "FIRST_CATCH"), now, {"tier_r": 2, "payload": {"score": 87.0}})
+    bc._stash_pending_buy(("300394", "FIRST_CATCH"), now + 120.0, {"tier_r": 2, "payload": {"score": 89.0}})
+    assert bc._pending_buy_candidates[("300394", "FIRST_CATCH")][0] == now
+    assert bc._pending_buy_candidates[("300394", "FIRST_CATCH")][1]["payload"]["score"] == 89.0
+
+    # 3) HotPoolState._emit_alert 生产配置下 REARMED 正确读取 st.pct（低开 pct<0 不被 empirical_low_ev_rearmed 误杀）
+    cfg = HotPoolCalibratedConfig(notify_seat_transitions=False)
+    hp = HotPoolState(config=cfg)
+    st_low = StockSeatState(code="002281", trade_date=day, seat="TREND_WATCH", pct=-1.5, price=30.0, watch_score=90.0)
+    st_hi = StockSeatState(code="002282", trade_date=day, seat="TREND_WATCH", pct=2.5, price=20.0, watch_score=90.0)
+    hp._emit_alert(
+        "REARMED", st_low, now, "open_low_vwap_confirmed", 30.0, pulse_id="pl1",
+        extra_fields={"merged_open_low_vwap": True},
+    )
+    hp._emit_alert(
+        "REARMED", st_hi, now, "open_low_vwap_confirmed", 20.0, pulse_id="pl2",
+        extra_fields={"merged_open_low_vwap": True},
+    )
+    assert len(hp.alerts_log) == 2
+    assert hp.alerts_log[0].get("notification_suppressed") != "empirical_low_ev_rearmed"
+    assert hp.alerts_log[1].get("notification_suppressed") == "empirical_low_ev_rearmed"

@@ -42,7 +42,11 @@ class TideAlertPoller:
         self._offsets: dict[str, int] = {}
         self._day = ""
         self._seen_events: set[str] = set()
+        self._voice_queued: set[str] = set()
         self._voice_claimed: set[str] = set()
+        self._voice_failed: set[str] = set()
+        self._deferred_records: dict[str, dict] = {}
+        self._queued_defer_sec: float = 6.0
 
     def _resolve_spool_dir(self) -> str:
         if self._spool_dir is not None:
@@ -101,29 +105,85 @@ class TideAlertPoller:
             self._day = day
             self._offsets.clear()
             self._seen_events.clear()
+            self._voice_queued.clear()
             self._voice_claimed.clear()
+            self._voice_failed.clear()
+            self._deferred_records.clear()
 
         voice_paths, signal_paths = self._paths(day)
-        # 1. 先消费语音回执 spool，掌握哪些 event_id 已被 TK 侧 AlertManager.speak() 接管
+        # 1. 先消费语音回执 spool：两阶段协议消除双重播报与误静音竞态
+        #    - QUEUED: 短暂挂起等待 1~2 轮 (<=6s) 看 TK 是否真正 START 或 CANCELLED
+        #    - START / SUCCESS: 确认 TK 已开播，ATS 置 silent=True 防重音
+        #    - CANCELLED / TIMEOUT / FAILED: 确认 TK 未播，ATS 立即以 silent=False 补发
         for vpath in voice_paths:
             for rec in self._read_new_lines(vpath):
                 if rec.get("source") == "tide_voice" and rec.get("priority_tier") == "VOICE_RECEIPT":
                     detail = rec.get("detail") or {}
                     sig_id = detail.get("signal_event_id")
-                    if sig_id and rec.get("signal_kind") in ("QUEUED", "START", "SUCCESS"):
-                        self._voice_claimed.add(str(sig_id))
+                    if not sig_id:
+                        continue
+                    sig_id_s = str(sig_id)
+                    sk = str(rec.get("signal_kind") or "")
+                    if sk == "QUEUED":
+                        if sig_id_s not in self._voice_claimed and sig_id_s not in self._voice_failed:
+                            self._voice_queued.add(sig_id_s)
+                    elif sk in ("START", "SUCCESS"):
+                        self._voice_claimed.add(sig_id_s)
+                        self._voice_queued.discard(sig_id_s)
+                        self._voice_failed.discard(sig_id_s)
+                    elif sk in ("CANCELLED", "TIMEOUT", "FAILED"):
+                        self._voice_claimed.discard(sig_id_s)
+                        self._voice_queued.discard(sig_id_s)
+                        self._voice_failed.add(sig_id_s)
 
-        # 2. 消费潮汐盘口影子确认事件
-        count = 0
+        # 2. 合并暂存记录与新读取的潮汐盘口影子确认事件
+        pending_batch: list[dict] = list(self._deferred_records.values())
         for spath in signal_paths:
-            for rec in self._read_new_lines(spath):
-                if not eligible_tide_alert(rec, day, now):
-                    continue
-                event_id = str(rec["event_id"])
-                if event_id in self._seen_events:
-                    continue
-                self._seen_events.add(event_id)
-                silent = event_id in self._voice_claimed
-                self._sink(rec, silent=silent)
-                count += 1
+            pending_batch.extend(self._read_new_lines(spath))
+
+        count = 0
+        for rec in pending_batch:
+            event_id = str(rec.get("event_id") or "")
+            if not eligible_tide_alert(rec, day, now):
+                if event_id:
+                    self._deferred_records.pop(event_id, None)
+                continue
+            if event_id in self._seen_events:
+                self._deferred_records.pop(event_id, None)
+                continue
+            try:
+                age = float(now) - float(rec.get("ts") or 0.0)
+            except (TypeError, ValueError):
+                age = 0.0
+            if (
+                event_id in self._voice_queued
+                and event_id not in self._voice_claimed
+                and event_id not in self._voice_failed
+                and age < self._queued_defer_sec
+            ):
+                self._deferred_records[event_id] = rec
+                continue
+            self._deferred_records.pop(event_id, None)
+            self._seen_events.add(event_id)
+            det = rec.get("detail") or {}
+            pct_val = None
+            for raw_p in (det.get("pct"), rec.get("pct"), det.get("day_pct")):
+                if raw_p is not None:
+                    try:
+                        pct_val = float(raw_p)
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            if pct_val is None:
+                prev_c = det.get("prev_close") or det.get("last_close")
+                px = det.get("ask1") or rec.get("price")
+                try:
+                    if prev_c and float(prev_c) > 0 and px and float(px) > 0:
+                        pct_val = (float(px) / float(prev_c) - 1.0) * 100.0
+                except (TypeError, ValueError):
+                    pass
+            is_chasing_v3 = pct_val is not None and pct_val >= 6.0
+            silent = (event_id in self._voice_claimed) or is_chasing_v3
+            self._sink(rec, silent=silent)
+            count += 1
         return count

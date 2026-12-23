@@ -2017,8 +2017,10 @@ class ATSMainWindow(QMainWindow):
         try:
             from ats.fusion.launch_alerts import LaunchAlertPoller
             from ats.fusion.tide_alerts import TideAlertPoller
+            from ats.fusion.hot_pool_alerts import HotPoolAlertPoller
             self._launch_alert_poller = LaunchAlertPoller(self._notify_fusion_launch)
             self._tide_alert_poller = TideAlertPoller(self._notify_tide_confirmation)
+            self._hot_pool_alert_poller = HotPoolAlertPoller(self._notify_hot_pool_confirmation)
             self._launch_alert_timer = QTimer(self)
             self._launch_alert_timer.setInterval(3000 if market_active else 60000)
             self._launch_alert_timer.timeout.connect(self._poll_fusion_launch_alerts)
@@ -2145,6 +2147,9 @@ class ATSMainWindow(QMainWindow):
             tide_poller = getattr(self, "_tide_alert_poller", None)
             if tide_poller is not None:
                 tide_poller.poll()
+            hp_poller = getattr(self, "_hot_pool_alert_poller", None)
+            if hp_poller is not None:
+                hp_poller.poll()
             tick = getattr(self, "_catcher_poll_tick", 0) + 1
             self._catcher_poll_tick = tick
             if tick % 3 == 0:
@@ -2223,11 +2228,75 @@ class ATSMainWindow(QMainWindow):
         inv_hint = f" | 失效<{inv:.2f}" if inv > 0 else ""
         role_hint = f" | {detail['role_label']}" if detail.get("role_label") else ""
         reason_txt = str(detail.get("reason") or "卖一有量").strip()
-        reason = f"潮汐影子确认 | 现价{px:.2f}{band_hint}{inv_hint}{role_hint} | {reason_txt} | 仅供人工观察"
+        pct_val = None
+        for raw_p in (detail.get("pct"), record.get("pct"), detail.get("day_pct")):
+            if raw_p is not None:
+                try:
+                    pct_val = float(raw_p)
+                    break
+                except (TypeError, ValueError):
+                    pass
+        if pct_val is None:
+            cdf = getattr(self, "current_df", None)
+            if cdf is not None and not getattr(cdf, "empty", True):
+                try:
+                    row_c = cdf.loc[code] if code in cdf.index else None
+                    if row_c is not None:
+                        for c_col in ("changepercent", "percent", "pct"):
+                            rv = row_c.get(c_col) if hasattr(row_c, "get") else None
+                            if rv is not None:
+                                pct_val = float(rv)
+                                break
+                except Exception:
+                    pass
+        is_chasing_v3 = pct_val is not None and pct_val >= 6.0
+        chase_hint = " | 【高位追涨慎入·静默观察】" if is_chasing_v3 else ""
+        reason = f"潮汐影子确认 | 现价{px:.2f}{band_hint}{inv_hint}{role_hint}{chase_hint} | {reason_txt} | 仅供人工观察"
         AlertNotifier.get_instance().notify_special_signal(
             code=code, name=name, reason=reason, score=88.0,
             win_rate="影子观察", parent=self, source="潮汐捕手",
-            alert_only=True, silent=bool(silent) or (not tide_voice_enabled),
+            alert_only=True, silent=bool(silent) or is_chasing_v3 or (not tide_voice_enabled),
+        )
+
+    def _notify_hot_pool_confirmation(self, record):
+        """梯度热榜精选正期望 P1_ACTION 跨进程补发（不依赖 FusionLadderDialog 打开）。"""
+        try:
+            from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
+            if not is_hot_pool_notification_enabled():
+                return
+        except Exception:
+            pass
+        code = str(record.get("code") or "").strip().zfill(6)
+        sk = str(record.get("signal_kind") or "").strip()
+        det = record.get("detail") or {}
+        try:
+            from ats.fusion.hot_pool_alerts import claim_hot_pool_ui_alert
+            day_s = str(record.get("trade_date") or "").strip()
+            if not claim_hot_pool_ui_alert(day_s, code, sk, pulse_id=str(det.get("pulse_id") or "")):
+                return
+        except Exception:
+            pass
+        from ats.alert_notifier import AlertNotifier
+        try:
+            from ats.fusion.hot_pool import TRANSITION_CN, translate_reason_to_cn
+        except Exception:
+            TRANSITION_CN = {}
+            translate_reason_to_cn = lambda r: str(r).replace("_", " ")
+        name = str(record.get("name") or code).strip()
+        trans_cn = TRANSITION_CN.get(sk, sk)
+        rsn_cn = translate_reason_to_cn(str(det.get("reason") or ""))
+        px = float(record.get("price") or 0.0)
+        px_hint = f" | 现价{px:.2f}" if px > 0 else ""
+        reason = f"【梯度热榜】{name} {trans_cn}：{rsn_cn}{px_hint}"
+        raw_sc = det.get("watch_score")
+        try:
+            score = float(raw_sc) if raw_sc is not None and float(raw_sc) > 0 else (90.0 if sk == "PROMOTED_TO_CORE_LEADER" else 86.0)
+        except (TypeError, ValueError):
+            score = 90.0 if sk == "PROMOTED_TO_CORE_LEADER" else 86.0
+        AlertNotifier.get_instance().notify_special_signal(
+            code=code, name=name, reason=reason, score=score,
+            win_rate="热榜精选", parent=self, source="梯度热榜",
+            alert_only=True,
         )
 
     def _prepopulate_name_cache(self):
@@ -6989,10 +7058,31 @@ class ATSMainWindow(QMainWindow):
         # 更新内存记录
         self._recorded_alpha_stocks[code] = max(pct_val, last_pct if last_pct is not None else -999.0)
 
-        # 仅对暴拉偏离>=5.0%且偏离>=4.0%的排头黑马，或命中【超短特异赛马冒头 / SBC连杀企稳高开加速 / 过热淘汰】触发系统 Toast 弹窗与语音
+        # 实证收益率精筛：保留全量内存/磁盘 Alpha 追踪记录，但仅对实证正期望买点或自选/强池过热警告触发弹窗与语音
+        res_str = str(resonance or "")
+        is_positive_alpha_buy = (
+            ("深V收红" in res_str)
+            or ("阶段高开杀跌" in res_str)
+            or ("逆势特异承接" in res_str)
+            or ("阶段低点" in res_str and "承接" in res_str)
+        )
+        is_tracked_for_cull = False
+        if is_cull_exit:
+            try:
+                favs_c = self.signal_ledger.get_favorite_stocks_set()
+                is_tracked_for_cull = str(code).strip() in favs_c
+            except Exception:
+                is_tracked_for_cull = False
+            if not is_tracked_for_cull:
+                try:
+                    from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                    c_it = CatcherAlignmentEngine.get_instance().ledger.get(str(code).strip().zfill(6))
+                    is_tracked_for_cull = bool(c_it is not None and c_it.strong_keep)
+                except Exception:
+                    is_tracked_for_cull = False
         should_trigger_toast = (
-            (is_horse_signal and (is_cull_exit or (pct_val >= 1.8 and last_pct is None)))
-            or (pct_val >= 5.0 and (pct_val - sh_pct) >= 4.0 and last_pct is None)
+            (is_cull_exit and is_tracked_for_cull)
+            or (is_positive_alpha_buy and pct_val >= 1.8 and last_pct is None)
         )
         if should_trigger_toast:
             is_valid_for_alert = True

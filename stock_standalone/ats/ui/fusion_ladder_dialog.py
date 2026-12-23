@@ -4827,11 +4827,18 @@ class FusionLadderDialog(QWidget, WindowMixin):
             if not is_hot_pool_notification_enabled():
                 continue
             try:
+                from ats.fusion.hot_pool_alerts import claim_hot_pool_ui_alert
+                code = str(alr.get("code", "")).strip()
+                if not claim_hot_pool_ui_alert(
+                    day, code, str(alr.get("transition") or ""),
+                    pulse_id=str(alr.get("pulse_id") or ""),
+                ):
+                    seen.add(key)
+                    continue
                 from ats.alert_notifier import get_alert_notifier
                 notifier = get_alert_notifier()
                 if notifier is None:
                     continue
-                code = str(alr.get("code", "")).strip()
                 name = alr.get("name") or name_of(code)
                 text = alr.get("alert_reason") or "【梯度热榜】{} {}：{}".format(
                     name, TRANSITION_CN.get(alr.get("transition"), alr.get("transition", "")),

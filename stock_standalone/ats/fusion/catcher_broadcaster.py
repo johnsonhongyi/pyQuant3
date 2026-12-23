@@ -58,6 +58,8 @@ class CatcherBroadcaster:
         # 跨帧群体退潮抑制表（与 GROUP_EBB_WARN 600s 冷却对齐，覆盖板块名与自选成员代码）
         self._group_ebb_suppressed_sectors: Dict[str, float] = {}
         self._group_ebb_suppressed_codes: Dict[str, float] = {}
+        # 延迟补发缓冲区：保存因批配额/15s节流/队列繁忙被暂缓的高价值买点（TTL=180s, 上限12）
+        self._pending_buy_candidates: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
 
     def _get_notifier(self) -> Any:
         if self._notifier_provider is not None:
@@ -90,6 +92,25 @@ class CatcherBroadcaster:
             self._suppressed_counts.clear()
             self._group_ebb_suppressed_sectors.clear()
             self._group_ebb_suppressed_codes.clear()
+            self._pending_buy_candidates.clear()
+
+    @staticmethod
+    def _is_sealed_limit_up(code: str, day_pct: float) -> bool:
+        c = str(code or "").strip().zfill(6)
+        if c.startswith(("30", "68")):
+            return float(day_pct) >= 19.6
+        if c.startswith(("43", "83", "87", "92")):
+            return float(day_pct) >= 29.6
+        return float(day_pct) >= 9.6
+
+    def _stash_pending_buy(self, key: Tuple[str, str], now_ts: float, entry: Dict[str, Any]) -> None:
+        # 保留首次被暂缓的时间戳，防止 180s TTL 被后续周期无限续期
+        existing = self._pending_buy_candidates.get(key)
+        orig_ts = existing[0] if existing is not None else now_ts
+        self._pending_buy_candidates[key] = (orig_ts, dict(entry))
+        if len(self._pending_buy_candidates) > 12:
+            oldest_key = min(self._pending_buy_candidates.items(), key=lambda kv: kv[1][0])[0]
+            self._pending_buy_candidates.pop(oldest_key, None)
 
     def _bump_suppressed(self, kind: str) -> None:
         self._suppressed_counts[kind] = self._suppressed_counts.get(kind, 0) + 1
@@ -220,12 +241,17 @@ class CatcherBroadcaster:
             for _ck in [k for k, ts_v in self._group_ebb_suppressed_codes.items() if (now_ts - ts_v) >= 600.0]:
                 self._group_ebb_suppressed_codes.pop(_ck, None)
 
+            lt = time.localtime(now_ts)
+            is_post_close = (not self.bypass_session_check) and (not is_force) and ((lt.tm_hour * 100 + lt.tm_min) >= 1500)
+
             has_break_or_group_ebb = False
-            # (tier_rank, -gradient, -score, -fs, payload_dict)
+            # (tier_rank, -gradient, is_sealed_limit, -score, -fs, payload_dict)
             # tier_rank: 0=防守破位(EBB_BREAK_WARN), 1=G4强买/主升, 2=G3共振确认, 3=低优观察/早期预警/去弱淘汰
-            candidates: List[Tuple[int, int, float, float, Dict[str, Any]]] = []
+            candidates: List[Tuple[int, int, int, float, float, Dict[str, Any]]] = []
 
             for evt in ordered_ebbs:
+                if is_post_close:
+                    continue
                 ekind = str(evt.get("kind") or "")
                 if ekind == "GROUP_EBB_WARN":
                     grp_key = str(evt.get("group_key") or evt.get("sector") or "WATCH")
@@ -298,7 +324,7 @@ class CatcherBroadcaster:
                         reason = f"高位退潮预警，{ename}({ecode})距均{vb:+.1f}%，{ebb_rsn}，注意分批锁盈"
                         sc, wr, hi, tier_r = 84.0, "锁盈预警", False, 3
                     candidates.append((
-                        tier_r, -e_grad, -sc, -e_fs,
+                        tier_r, -e_grad, 0, -sc, -e_fs,
                         {
                             "kind": ekind,
                             "code": ecode,
@@ -327,6 +353,8 @@ class CatcherBroadcaster:
                 grad_cn = GRADIENT_LABELS.get(item.gradient, item.gradient_label)
 
                 if trans.get("evicted_from_strong") and int(trans.get("prev_gradient", 0)) >= 3:
+                    if is_post_close:
+                        continue
                     if now_ts - last_cd < 1800.0 or (now_ts - self._last_ebb_cd.get((code, "EBB_BREAK_WARN"), 0.0)) < 900.0:
                         continue
                     if has_break_or_group_ebb and not is_force:
@@ -342,7 +370,7 @@ class CatcherBroadcaster:
                     )
                     sc_val = 84.0 + min(4.0, max(0.0, float(prev_g_val - 3) * 2.0))
                     candidates.append((
-                        3, -prev_g_val, -sc_val, -fs,
+                        3, -prev_g_val, 0, -sc_val, -fs,
                         {
                             "kind": "WEAK_EVICT_WARN",
                             "code": code,
@@ -361,17 +389,20 @@ class CatcherBroadcaster:
                 if not item.strong_keep or item.gradient < 2:
                     continue
 
+                sealed_flag = 1 if self._is_sealed_limit_up(code, float(item.last_seen_pct or 0.0)) else 0
+                actionable_tag = "【已封板观察】" if sealed_flag else "【可操作窗口】"
+
                 if trans.get("is_new_multiday_carry_today") and item.days_tracked >= 2:
                     if now_ts - last_cd < 600.0 or item.gradient < 3:
                         continue
                     reason = (
-                        f"多日主升持续跟踪第{item.days_tracked}日，{item.name}({code})，"
+                        f"多日主升持续跟踪第{item.days_tracked}日{actionable_tag}，{item.name}({code})，"
                         f"累计浮盈{item.cum_return_pct:+.1f}%，今日涨幅{item.last_seen_pct:+.1f}%，"
                         f"所属{sec_name}板块强度{fs:.0f}，信号梯度{grad_cn}，{item.profit_state}"
                     )
                     sc_val = 91.0 if item.gradient >= 4 else 87.0
                     candidates.append((
-                        1 if item.gradient >= 4 else 2, -item.gradient, -sc_val, -fs,
+                        1 if item.gradient >= 4 else 2, -item.gradient, sealed_flag, -sc_val, -fs,
                         {
                             "kind": "MULTIDAY_CONTINUE",
                             "code": code,
@@ -390,13 +421,13 @@ class CatcherBroadcaster:
                         continue
                     src = "梯度热榜" if item.first_catch_source == "hot_pool" else "潮汐捕手"
                     reason = (
-                        f"第一时间挖掘，{item.name}晋级{grad_cn}，所属{sec_name}板块强度{fs:.0f}，"
+                        f"第一时间挖掘{actionable_tag}，{item.name}晋级{grad_cn}，所属{sec_name}板块强度{fs:.0f}，"
                         f"共振{item.resonance_badge}，现价{item.last_seen_price:.2f}元，涨幅{item.last_seen_pct:+.1f}%"
                     )
                     sc_val = 90.0 if item.gradient >= 4 else (87.0 if item.gradient >= 3 else 80.0)
                     tier_r = 1 if item.gradient >= 4 else (2 if item.gradient >= 3 else 3)
                     candidates.append((
-                        tier_r, -item.gradient, -sc_val, -fs,
+                        tier_r, -item.gradient, sealed_flag, -sc_val, -fs,
                         {
                             "kind": "FIRST_CATCH",
                             "code": code,
@@ -414,12 +445,12 @@ class CatcherBroadcaster:
                     if now_ts - last_cd < 600.0:
                         continue
                     reason = (
-                        f"多维共振升级，{item.name}升至{grad_cn}，{item.resonance_badge}，"
+                        f"多维共振升级{actionable_tag}，{item.name}升至{grad_cn}，{item.resonance_badge}，"
                         f"累计浮盈{item.cum_return_pct:+.1f}%，{sec_name}板块强度{fs:.0f}，{item.profit_state}"
                     )
                     sc_val = 92.0 if item.gradient >= 4 else 88.0
                     candidates.append((
-                        1 if item.gradient >= 4 else 2, -item.gradient, -sc_val, -fs,
+                        1 if item.gradient >= 4 else 2, -item.gradient, sealed_flag, -sc_val, -fs,
                         {
                             "kind": "GRADIENT_UPGRADE",
                             "code": code,
@@ -434,23 +465,67 @@ class CatcherBroadcaster:
                         },
                     ))
 
+            # 2.5 合并尚未过期 (TTL=180s) 的延迟高价值买点候选
+            cur_cand_keys = {(p["code"], p["kind"]) for *_r, p in candidates}
+            for p_key in list(self._pending_buy_candidates.keys()):
+                stashed_ts, stashed_entry = self._pending_buy_candidates[p_key]
+                if (now_ts - stashed_ts) > 180.0:
+                    self._pending_buy_candidates.pop(p_key, None)
+                    continue
+                if p_key in cur_cand_keys:
+                    continue
+                p_code, p_kind = p_key
+                p_item = eng.ledger.get(p_code)
+                if (
+                    p_item is None
+                    or not p_item.strong_keep
+                    or int(p_item.gradient or 0) < 3
+                    or int(p_item.ebb_level or 0) >= 2
+                ):
+                    self._pending_buy_candidates.pop(p_key, None)
+                    continue
+                p_bc_ts = float(getattr(p_item, "last_broadcast_ts", 0.0) or 0.0)
+                p_same_day_bc = p_bc_ts if (p_bc_ts > 0 and today_str(p_bc_ts) == day) else 0.0
+                p_last_cd = max(self._last_stock_cd.get(p_code, 0.0), p_same_day_bc)
+                if (now_ts - p_last_cd) < 600.0:
+                    self._pending_buy_candidates.pop(p_key, None)
+                    continue
+                p_tier = int(stashed_entry["tier_r"])
+                p_sealed = 1 if self._is_sealed_limit_up(p_code, float(p_item.last_seen_pct or 0.0)) else 0
+                p_fs = float(p_item.sector_follow_strength or 0.0)
+                candidates.append((
+                    p_tier, -int(p_item.gradient or 0), p_sealed,
+                    -float(stashed_entry["payload"]["score"]), -p_fs,
+                    stashed_entry["payload"],
+                ))
+
             # 3. 批内按优先级排序 + Top-K 限流 + 同类低优合并 + 跨批全局节流
             if candidates:
-                candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+                candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
                 non_p0_cooldown_ok = is_force or ((now_ts - self._last_non_p0_dispatch_ts) >= 15.0)
                 max_batch = len(candidates) if is_force else 2
                 dispatched_non_p0 = 0
+                ebb_break_dispatched = 0
                 evict_dispatched = 0
                 early_ebb_dispatched = 0
 
-                for tier_r, _neg_g, _neg_sc, _neg_fs, payload in candidates:
+                for tier_r, _neg_g, _sealed, _neg_sc, _neg_fs, payload in candidates:
                     kind = payload["kind"]
+                    p_key = (payload["code"], kind)
+                    is_buy_cand = (tier_r in (1, 2)) and (kind in ("FIRST_CATCH", "GRADIENT_UPGRADE", "MULTIDAY_CONTINUE"))
                     if not is_force:
+                        if kind == "EBB_BREAK_WARN" and ebb_break_dispatched >= 1:
+                            self._bump_suppressed(kind)
+                            continue
                         if not non_p0_cooldown_ok and tier_r >= 2:
                             self._bump_suppressed(kind)
+                            if is_buy_cand:
+                                self._stash_pending_buy(p_key, now_ts, {"tier_r": tier_r, "payload": payload})
                             continue
                         if dispatched_non_p0 >= max_batch:
                             self._bump_suppressed(kind)
+                            if is_buy_cand:
+                                self._stash_pending_buy(p_key, now_ts, {"tier_r": tier_r, "payload": payload})
                             continue
                         if kind == "WEAK_EVICT_WARN" and evict_dispatched >= 1:
                             self._bump_suppressed(kind)
@@ -477,22 +552,27 @@ class CatcherBroadcaster:
                     if rec is not None:
                         rec["kind"] = kind
                         code_d = payload["code"]
+                        self._pending_buy_candidates.pop(p_key, None)
                         if payload["is_ebb"]:
                             self._last_ebb_cd[(code_d, kind)] = now_ts
                         self._last_stock_cd[code_d] = now_ts
                         self._last_any_dispatch_ts = now_ts
-                        # 仅当高优/核心梯度信号 (tier_r <= 2) 实际下发时刷新跨批节流锚点，避免低优 G2 观察把 3 秒后的 G3 主线龙头吞掉
-                        if tier_r <= 2:
+                        # 仅当核心买点/升级 (tier_r in (1, 2)) 下发时刷新跨批节流锚点，避免 EBB_BREAK_WARN 锁死 3s 后的买点
+                        if tier_r in (1, 2):
                             self._last_non_p0_dispatch_ts = now_ts
                         if payload["mark_ledger"]:
                             eng.ledger.mark_broadcast(code_d, kind, now_ts)
                         self._bump_channel(kind)
                         sent.append(rec)
                         dispatched_non_p0 += 1
-                        if kind == "WEAK_EVICT_WARN":
+                        if kind == "EBB_BREAK_WARN":
+                            ebb_break_dispatched += 1
+                        elif kind == "WEAK_EVICT_WARN":
                             evict_dispatched += 1
                         elif kind == "EBB_EARLY_WARN":
                             early_ebb_dispatched += 1
+                    elif is_buy_cand and not is_force:
+                        self._stash_pending_buy(p_key, now_ts, {"tier_r": tier_r, "payload": payload})
         return sent
 
     def tick_hot_rank_broadcast(
@@ -617,5 +697,6 @@ class CatcherBroadcaster:
                 "total_broadcasts": int(sum(self._channel_counts.values())),
                 "stock_cooldown_keys": len(self._last_stock_cd),
                 "ebb_cooldown_keys": len(self._last_ebb_cd),
+                "pending_buy_candidates": len(self._pending_buy_candidates),
                 "notifier_queue_len": int(q_len),
             }

@@ -700,6 +700,10 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._MAX_NOTIFY_QUEUE_SIZE = 8
         self._MAX_INFO_QUEUE_SIZE = 4
         self._dropped_overflow_count = 0
+        self._telemetry_lock = threading.Lock()
+        self._accepted_by_source: Dict[str, int] = {}
+        self._rejected_by_reason: Dict[str, int] = {}
+        self._silent_subchannel_warned_mono: float = 0.0
         
         # 串行轮播通知队列
         import collections
@@ -778,6 +782,98 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 mgr.stop_current_speech(key=str(key) if key else None)
         except Exception:
             pass
+
+    @staticmethod
+    def _observer_channel_group(item: dict) -> str:
+        """观察层按信号类别分组冷却，避免同股的买点与退潮风险/背景轮播互相拦截。"""
+        source_str = str(item.get('source') or '').strip()
+        reason_str = str(item.get('reason') or '')
+        if source_str == '潮汐退潮预警' or any(
+            kw in reason_str for kw in ('退潮警报', '退潮预警', '退潮破位', '去弱淘汰', '破位退潮')
+        ):
+            return 'EBB_RISK'
+        if any(kw in reason_str for kw in ('强度热榜持续播报', '每日强度跟踪')):
+            return 'ROTATION_INFO'
+        return 'ACTION_SIGNAL'
+
+    def _bump_accept_telemetry(self, source: str) -> None:
+        key = str(source or 'DEFAULT').strip() or 'DEFAULT'
+        lock = getattr(self, '_telemetry_lock', None)
+        if lock is not None:
+            with lock:
+                self._accepted_by_source[key] = self._accepted_by_source.get(key, 0) + 1
+        else:
+            self._accepted_by_source[key] = self._accepted_by_source.get(key, 0) + 1
+
+    def _bump_reject_telemetry(self, reason: str) -> None:
+        key = str(reason or 'unknown').strip() or 'unknown'
+        self._last_reject_reason = key
+        lock = getattr(self, '_telemetry_lock', None)
+        if lock is not None:
+            with lock:
+                self._rejected_by_reason[key] = self._rejected_by_reason.get(key, 0) + 1
+        else:
+            self._rejected_by_reason[key] = self._rejected_by_reason.get(key, 0) + 1
+
+    @staticmethod
+    def _safe_is_tide_voice_enabled() -> bool:
+        try:
+            from ats.ui.market_tide_dialog import is_tide_voice_alert_enabled
+            return bool(is_tide_voice_alert_enabled())
+        except Exception:
+            return True
+
+    @staticmethod
+    def _safe_set_tide_voice_enabled(enabled: bool) -> None:
+        try:
+            from ats.ui.market_tide_dialog import set_tide_voice_alert_enabled
+            set_tide_voice_alert_enabled(bool(enabled))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _safe_is_hot_pool_enabled() -> bool:
+        try:
+            from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
+            return bool(is_hot_pool_notification_enabled())
+        except Exception:
+            return True
+
+    @staticmethod
+    def _safe_set_hot_pool_enabled(enabled: bool) -> None:
+        try:
+            from ats.ui.fusion_ladder_dialog import set_hot_pool_notification_enabled
+            set_hot_pool_notification_enabled(bool(enabled))
+        except Exception:
+            pass
+
+    def get_telemetry(self) -> Dict[str, Any]:
+        """返回全局开关、子通道开关、队列深度及接受/拒收统计，便于排查静默漏报。"""
+        q_lock = getattr(self, '_queue_lock', None)
+        if q_lock is not None:
+            with q_lock:
+                q_len = len(self._notify_queue)
+        else:
+            q_len = len(getattr(self, '_notify_queue', ()) or ())
+        t_lock = getattr(self, '_telemetry_lock', None)
+        if t_lock is not None:
+            with t_lock:
+                acc = dict(self._accepted_by_source)
+                rej = dict(self._rejected_by_reason)
+        else:
+            acc = dict(getattr(self, '_accepted_by_source', {}))
+            rej = dict(getattr(self, '_rejected_by_reason', {}))
+        return {
+            'voice_enabled': self.is_voice_enabled(),
+            'toast_enabled': self.is_toast_enabled(),
+            'tide_voice_enabled': self._safe_is_tide_voice_enabled(),
+            'hot_pool_notify_enabled': self._safe_is_hot_pool_enabled(),
+            'queue_len': int(q_len),
+            'is_busy': bool(getattr(self, '_is_busy', False)),
+            'dropped_overflow_count': int(getattr(self, '_dropped_overflow_count', 0)),
+            'accepted_by_source': acc,
+            'rejected_by_reason': rej,
+        }
 
     @staticmethod
     def _dedup_key_for_item(item: dict) -> str:
@@ -995,6 +1091,17 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self.act_toast_toggle.setChecked(self.is_toast_enabled())
         self.act_toast_toggle.triggered.connect(lambda checked: self.set_toast_enabled(checked))
 
+        # 2.1 子通道开关：潮汐捕手语音 & 梯度热榜通知（避免隐藏子窗静音无人察觉）
+        self.act_tide_voice_toggle = self.tray_menu.addAction("🌊 开启潮汐捕手语音")
+        self.act_tide_voice_toggle.setCheckable(True)
+        self.act_tide_voice_toggle.setChecked(self._safe_is_tide_voice_enabled())
+        self.act_tide_voice_toggle.triggered.connect(lambda checked: self._safe_set_tide_voice_enabled(checked))
+
+        self.act_hot_pool_toggle = self.tray_menu.addAction("🔥 开启梯度热榜通知")
+        self.act_hot_pool_toggle.setCheckable(True)
+        self.act_hot_pool_toggle.setChecked(self._safe_is_hot_pool_enabled())
+        self.act_hot_pool_toggle.triggered.connect(lambda checked: self._safe_set_hot_pool_enabled(checked))
+
         # 3. 立即静音并清空队列
         act_clear_queue = self.tray_menu.addAction("🛑 立即静音并清空播报队列")
         act_clear_queue.triggered.connect(self.clear_queue)
@@ -1029,6 +1136,10 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             self.act_voice_toggle.setChecked(self.is_voice_enabled())
         if hasattr(self, 'act_toast_toggle'):
             self.act_toast_toggle.setChecked(self.is_toast_enabled())
+        if hasattr(self, 'act_tide_voice_toggle'):
+            self.act_tide_voice_toggle.setChecked(self._safe_is_tide_voice_enabled())
+        if hasattr(self, 'act_hot_pool_toggle'):
+            self.act_hot_pool_toggle.setChecked(self._safe_is_hot_pool_enabled())
         self._refresh_displays_menu()
 
     def _refresh_displays_menu(self):
@@ -1306,18 +1417,30 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             try:
                 from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
                 if not is_hot_pool_notification_enabled():
-                    self._last_reject_reason = "disabled"
+                    self._bump_reject_telemetry("disabled")
                     return False
             except Exception:
                 pass
 
         if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not is_force:
-            self._last_reject_reason = "pytest"
-            return
+            self._bump_reject_telemetry("pytest")
+            return False
         now = time.time()
         self._last_reject_reason = None
         if hasattr(self, '_reset_daily_state_if_needed'):
             self._reset_daily_state_if_needed(now)
+
+        # 可观测性警告：全局语音开启但潮汐子开关关闭导致静默播报时，每 600s 记一条 WARNING
+        if silent and self.is_voice_enabled() and source in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警"):
+            if not self._safe_is_tide_voice_enabled():
+                now_mono = time.monotonic()
+                if (now_mono - getattr(self, '_silent_subchannel_warned_mono', 0.0)) >= 600.0:
+                    self._silent_subchannel_warned_mono = now_mono
+                    logger.warning(
+                        "⚠️ [ALERT_NOTIFY] 全局语音已开启，但潮汐 3D 子开关 voice_alert_enabled=False，"
+                        "当前 [%s] 信号仅静默弹窗不发声（可在托盘菜单勾选「🌊 开启潮汐捕手语音」恢复）。",
+                        source,
+                    )
 
         # 观察层通知不得触碰业务信号的冷却、账本或交易入口。
         if alert_only:
@@ -1327,6 +1450,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             prio_rank = AlertNotifier._compute_priority_rank(item)
             item['_prio_rank'] = prio_rank
             obs_key = AlertNotifier._dedup_key_for_item(item)
+            obs_group = AlertNotifier._observer_channel_group(item)
+            obs_state_key = f"{obs_key}|{obs_group}"
             item['_dedup_key'] = obs_key
             q_lock = getattr(self, '_queue_lock', None)
             obs_state = getattr(self, '_observer_alert_state', None)
@@ -1337,12 +1462,12 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 if q_lock is not None:
                     with q_lock:
                         q_len = len(self._notify_queue)
-                        obs_st = obs_state.get(obs_key)
+                        obs_st = obs_state.get(obs_state_key)
                 else:
                     q_len = len(self._notify_queue)
-                    obs_st = obs_state.get(obs_key)
+                    obs_st = obs_state.get(obs_state_key)
                 if q_len >= 4 and prio_rank >= 4:
-                    self._last_reject_reason = "throttled"
+                    self._bump_reject_telemetry("throttled")
                     logger.debug(f"🔇 [ALERT_NOTIFY] 队列已积压且为低优观察信号，静默跳过: [{code_str} | {name}]")
                     return False
                 if obs_st is not None:
@@ -1351,8 +1476,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     last_obs_rank = int(obs_st.get('prio_rank', 4))
                     last_obs_score = float(obs_st.get('score', 0.0))
                     if (now - last_obs_ts) < obs_cd and prio_rank >= last_obs_rank and (float(score) - last_obs_score) < 5.0:
-                        self._last_reject_reason = "cooldown"
-                        logger.debug(f"🔇 [ALERT_NOTIFY] 观察层冷却拦截: [{obs_key} | {name}]")
+                        self._bump_reject_telemetry("cooldown")
+                        logger.debug(f"🔇 [ALERT_NOTIFY] 观察层冷却拦截: [{obs_state_key} | {name}]")
                         return False
             if HAS_PYQT and QApplication.instance():
                 from PyQt6.QtCore import QThread
@@ -1360,33 +1485,39 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     if not is_force:
                         if q_lock is not None:
                             with q_lock:
-                                obs_state[obs_key] = {
+                                obs_state[obs_state_key] = {
                                     'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
                                 }
                         else:
-                            obs_state[obs_key] = {
+                            obs_state[obs_state_key] = {
                                 'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
                             }
+                    self._bump_accept_telemetry(source)
                     self.sig_notify_request.emit(item)
                     return True
             enqueued = self._enqueue_notification_item(item)
-            if enqueued and not is_force:
-                if q_lock is not None:
-                    with q_lock:
-                        obs_state[obs_key] = {
+            if enqueued:
+                self._bump_accept_telemetry(source)
+                if not is_force:
+                    if q_lock is not None:
+                        with q_lock:
+                            obs_state[obs_state_key] = {
+                                'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
+                            }
+                    else:
+                        obs_state[obs_state_key] = {
                             'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
                         }
-                else:
-                    obs_state[obs_key] = {
-                        'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
-                    }
-            return enqueued
+            elif self._last_reject_reason:
+                self._bump_reject_telemetry(self._last_reject_reason)
+            return bool(enqueued)
         # 真正的高优先级信号豁免 (👑双加速顶级信号/🔥主动扫买先手信号/通达信实盘信号/实盘演示/强制测试/评分>=95.0)
         is_priority_signal = is_force or ("双加速" in reason_str) or ("主动扫买" in reason_str) or ("通达信" in reason_str) or ("实盘演示" in reason_str) or (score >= 95.0)
 
         # 0. 特异打分门槛过滤：小于 78.0 分且非强制/优先级信号的微弱异动静默过滤
         if score < 78.0 and not is_priority_signal:
-            return
+            self._bump_reject_telemetry("low_score")
+            return False
 
         # 提取用于去重和异动识别的核心形态特征 (剥离高频波动的秒级分时压强/均线偏离/涨幅微小变动)
         
@@ -1426,15 +1557,15 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
                     if not score_boost and not has_new_mutation:
                         # 在单股冷却期内且无重大突变，静默拦截，杜绝同一只股票疯狂刷屏
-                        self._last_reject_reason = "cooldown"
+                        self._bump_reject_telemetry("cooldown")
                         logger.debug(f"🔇 [ALERT_NOTIFY] 单股冷却拦截: [{code_str} | {name}] 在冷却期内 ({now - last_ts:.1f}s < {stock_cooldown}s) 且无新异动")
-                        return
+                        return False
 
             # 1. 队列积压保护：如果当前串行轮播队列已积压超过 6 条，低优先级普通信号静默跳过，避免堆积
             if sum(not q.get('alert_only', False) for q in q_snapshot) >= 6 and not is_priority_signal and not has_new_mutation and not score_boost:
-                self._last_reject_reason = "throttled"
+                self._bump_reject_telemetry("throttled")
                 logger.debug(f"🔇 [ALERT_NOTIFY] 通知队列已积压 ({len(q_snapshot)} 条)，低优先级信号跳过排队")
-                return
+                return False
 
             # 2. 通过共享 SignalLedger 校验是否今天已提示过相同的核心信号 (防止 ATS 与多周期重复播报)
             try:
@@ -1448,15 +1579,26 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     last_st = self._stock_alert_state.get(code_str)
                 time_span_ok = bool(last_st and (now - float(last_st.get('ts', 0.0))) >= 2700.0)
                 if not has_new_mutation and not score_boost and not time_span_ok and ledger.is_notified_today(code_str, norm_reason):
-                    self._last_reject_reason = "duplicate"
+                    self._bump_reject_telemetry("duplicate")
                     logger.info(f"🔇 [ALERT_NOTIFY] 该核心信号 [{code_str} | {norm_reason}] 今日已播报提醒，自动去重跳过重复提示")
-                    return
+                    return False
             except Exception as e_check:
                 logger.warning(f"[AlertNotifier] Deduplication check failed: {e_check}")
 
-        # 记录单股与全局通知状态
-        if q_lock is not None:
-            with q_lock:
+        def _commit_accepted() -> None:
+            # 记录单股与全局通知状态
+            if q_lock is not None:
+                with q_lock:
+                    self._stock_alert_state[code_str] = {
+                        'ts': now,
+                        'score': score,
+                        'reason': reason_str,
+                        'norm_reason': norm_reason,
+                        'source': source
+                    }
+                    self._last_alert_ts[code_str] = now
+                    self._last_global_ts = now
+            else:
                 self._stock_alert_state[code_str] = {
                     'ts': now,
                     'score': score,
@@ -1466,46 +1608,35 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 }
                 self._last_alert_ts[code_str] = now
                 self._last_global_ts = now
-        else:
-            self._stock_alert_state[code_str] = {
-                'ts': now,
-                'score': score,
-                'reason': reason_str,
-                'norm_reason': norm_reason,
-                'source': source
-            }
-            self._last_alert_ts[code_str] = now
-            self._last_global_ts = now
 
-        # 标记为今日已播报提醒 (去重写入 SignalLedger)
-        try:
-            from ats.signal_ledger import get_signal_ledger
-            get_signal_ledger().mark_notified_today(code_str, norm_reason or reason_str)
-        except Exception:
-            pass
+            # 标记为今日已播报提醒 (去重写入 SignalLedger)
+            try:
+                from ats.signal_ledger import get_signal_ledger
+                get_signal_ledger().mark_notified_today(code_str, norm_reason or reason_str)
+            except Exception:
+                pass
 
-        # 🔗 集中交易调度中枢即时感知与质量策略评估 (天梯/龙头突击等全信号统一理解价值 & 优质标的自动入池)
-        try:
-            trading_center = None
-            if not alert_only:
+            # 🔗 集中交易调度中枢即时感知与质量策略评估 (天梯/龙头突击等全信号统一理解价值 & 优质标的自动入池)
+            try:
                 from ats.strategy.ipo_trading_center import IPOTradingCenter
                 trading_center = IPOTradingCenter.get_instance()
-            if trading_center:
-                trading_center.ingest_external_alarm_signal(
-                    source=source or "ATS特异信号",
-                    code=code_str,
-                    name=name,
-                    reason=reason_str,
-                    score=score,
-                    extra={
-                        'win_rate': win_rate,
-                        'norm_reason': norm_reason,
-                        'source': source,
-                        'ts': now
-                    }
-                )
-        except Exception as ex_tc:
-            logger.debug(f"向集中交易指挥室推送外部警报信号异常: {ex_tc}")
+                if trading_center:
+                    trading_center.ingest_external_alarm_signal(
+                        source=source or "ATS特异信号",
+                        code=code_str,
+                        name=name,
+                        reason=reason_str,
+                        score=score,
+                        extra={
+                            'win_rate': win_rate,
+                            'norm_reason': norm_reason,
+                            'source': source,
+                            'ts': now
+                        }
+                    )
+            except Exception as ex_tc:
+                logger.debug(f"向集中交易指挥室推送外部警报信号异常: {ex_tc}")
+            self._bump_accept_telemetry(source)
 
         item = {
             'code': code_str,
@@ -1524,10 +1655,16 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             app = QApplication.instance()
             from PyQt6.QtCore import QThread
             if QThread.currentThread() != app.thread():
+                _commit_accepted()
                 self.sig_notify_request.emit(item)
-                return
+                return True
 
-        self._enqueue_notification_item(item)
+        enqueued = self._enqueue_notification_item(item)
+        if enqueued:
+            _commit_accepted()
+        elif self._last_reject_reason:
+            self._bump_reject_telemetry(self._last_reject_reason)
+        return bool(enqueued)
 
     def _schedule_queue_processing(self, delay_ms=0):
         """退出当前输入回调后再处理队列，合并重复调度。"""
@@ -1716,6 +1853,17 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         AlertNotifier._schedule_queue_processing(self)
         return True
 
+    @staticmethod
+    def _invoke_item_finished(target: Any, token: Optional[int] = None) -> None:
+        """向后兼容调用 _on_current_item_finished，兼容无参 duck-typed mock。"""
+        fn = getattr(target, '_on_current_item_finished', None)
+        if not callable(fn):
+            return
+        try:
+            fn(token)
+        except TypeError:
+            fn()
+
     def _process_queue(self):
         """串行轮播队列处理：前一个信号弹窗+语音播报完毕后再弹出下一个"""
         if getattr(self, '_shutting_down', False):
@@ -1750,7 +1898,14 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             else:
                 return
 
-        with self._queue_lock:
+        q_lock = getattr(self, '_queue_lock', None)
+        if q_lock is not None:
+            with q_lock:
+                if not self._notify_queue:
+                    self._is_busy = False
+                    return
+                item = self._notify_queue.popleft()
+        else:
             if not self._notify_queue:
                 self._is_busy = False
                 return
@@ -1759,16 +1914,16 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._is_busy = True
         self._busy_start_mono = now_mono
         self._current_item = item
-        item_token = self._next_voice_token()
+        item_token = AlertNotifier._next_voice_token(self)
         self._active_item_token = item_token
         self._active_item_shown_mono = now_mono
         self._active_item_min_dwell = 0.0
 
         try:
-            self._dispatch_current_item(item, item_token)
+            AlertNotifier._dispatch_current_item(self, item, item_token)
         except Exception as exc_proc:
             logger.warning(f"[AlertNotifier] _process_queue 异常，自动复位并继续: {exc_proc}")
-            self._on_current_item_finished(token=item_token)
+            AlertNotifier._invoke_item_finished(self, item_token)
 
     def _dispatch_current_item(self, item: dict, item_token: int):
         if item.get('type') == 'info':
@@ -1797,16 +1952,16 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     logger.warning(f"ShowMessage info failed: {exc}")
 
             if shown and HAS_PYQT and QApplication.instance():
-                QTimer.singleShot(int(item.get('duration_ms', 6000)), lambda tok=item_token: self._on_current_item_finished(tok))
+                QTimer.singleShot(int(item.get('duration_ms', 6000)), lambda tok=item_token: AlertNotifier._invoke_item_finished(self, tok))
             elif shown:
                 import threading
                 threading.Timer(
                     int(item.get('duration_ms', 6000)) / 1000.0,
-                    self._on_current_item_finished,
-                    args=(item_token,),
+                    AlertNotifier._invoke_item_finished,
+                    args=(self, item_token),
                 ).start()
             else:
-                self._on_current_item_finished(item_token)
+                AlertNotifier._invoke_item_finished(self, item_token)
             return
 
         # ── 市场成交额定时播报专属分支 ──
@@ -2152,11 +2307,14 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             self._process_queue()
 
     def _call_speak_text(self, text: str, *, key: Optional[str] = None, on_finished=None, priority: int = 0, deadline: Optional[float] = None):
-        """向后兼容包装：若单测 mock 的 _speak_text 仅接受旧签名 (text, key, on_finished) 则自动降级调用。"""
+        """向后兼容包装：依次兼容新签名、旧 (text, key, on_finished) 与单参 mock_speak(text)。"""
         try:
             self._speak_text(text, key=key, priority=priority, deadline=deadline, on_finished=on_finished)
         except TypeError:
-            self._speak_text(text, key=key, on_finished=on_finished)
+            try:
+                self._speak_text(text, key=key, on_finished=on_finished)
+            except TypeError:
+                self._speak_text(text)
 
     def _speak_text(self, text: str, key: Optional[str] = None, on_finished=None, priority: int = 0, deadline: Optional[float] = None):
         """标准 safe 子线程语音播报：基于 AlertManager / SAPI.SpVoice，绝对不与 Tk/Qt/Vis 冲突"""

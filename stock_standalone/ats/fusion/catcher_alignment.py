@@ -165,6 +165,28 @@ def _carry_daily_ebb(prev_day_rec: Dict[str, Any], rec: Dict[str, Any]) -> Dict[
     return rec
 
 
+def _is_ebb_broadcast_eligible(item: Optional["TrackedCatchItem"], day: str, is_watched: bool) -> bool:
+    """判定 EBB_BREAK_WARN 是否具备外发播报资格，避免历史 G0/G1 僵尸股反复刷屏饿死买点。"""
+    if is_watched:
+        return True
+    if item is None:
+        return False
+    if item.strong_keep or int(item.gradient or 0) >= 2:
+        return True
+    dh = item.daily_history if isinstance(getattr(item, "daily_history", None), dict) else {}
+    prev_days = [d for d in dh.keys() if d < day]
+    if prev_days:
+        prev_day = max(prev_days)
+        prev_rec = dh.get(prev_day)
+        if isinstance(prev_rec, dict) and int(prev_rec.get("gradient") or 0) >= 2:
+            return True
+    if str(item.first_catch_date or "") == day:
+        cur_rec = dh.get(day)
+        if isinstance(cur_rec, dict) and int(cur_rec.get("gradient") or 0) >= 2:
+            return True
+    return False
+
+
 def _same_day_fresh(ts: float, now: float, max_age: float, day: str) -> bool:
     if not (math.isfinite(ts) and ts > 0 and math.isfinite(now)):
         return False
@@ -2404,7 +2426,7 @@ class CatcherAlignmentEngine:
                     )
                     if ebb_lvl == 1 and not (is_qual_tracked or is_watched):
                         continue
-                    if ebb_lvl >= 2 and not (existing_it is not None or is_watched):
+                    if ebb_lvl >= 2 and not _is_ebb_broadcast_eligible(existing_it, day, is_watched):
                         continue
                     raw_nm = str(names[idx]) if idx < len(names) else mc
                     nm = _resolve_stock_name(mc, existing_it.name if existing_it is not None else raw_nm)
@@ -2680,7 +2702,7 @@ class CatcherAlignmentEngine:
                     )
                     if ebb_lvl == 1 and not (is_qual_tracked or is_watched):
                         continue
-                    if ebb_lvl >= 2 and not (existing_it is not None or is_watched):
+                    if ebb_lvl >= 2 and not _is_ebb_broadcast_eligible(existing_it, trade_day, is_watched):
                         continue
                     nm = _resolve_stock_name(mc, existing_it.name if existing_it is not None else (q.get("name") or mc))
                     evt_stk = {

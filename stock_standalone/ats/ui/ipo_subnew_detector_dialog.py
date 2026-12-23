@@ -1506,10 +1506,9 @@ class IPOSubnewDetectorDialog(QMainWindow):
             self.lbl_status.setText(f"🔗 已联动 [{targets}]: {clean_code}")
 
     def _on_toggle_voice_alert(self):
-        """开启/关闭检测中心语音与 Toast 提示"""
+        """开启/关闭当前检测中心语音告警提示（不覆写 AlertNotifier 全局开关）"""
         self.voice_alert_enabled = not self.voice_alert_enabled
         save_config_node("ipo_detector_voice_enabled", self.voice_alert_enabled)
-        AlertNotifier.get_instance().voice_enabled = self.voice_alert_enabled
         if hasattr(self, "btn_voice"):
             self.btn_voice.setText("🔊 语音告警: 开" if self.voice_alert_enabled else "🔈 语音告警: 关")
 
