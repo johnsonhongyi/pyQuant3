@@ -1241,8 +1241,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             "交易决策": True,
             "信号总览": True,
             "多周期筛选": True,
+            "轮动深挖": True,
+            "内存清理": True,
             "右侧控制": True
         }
+        self._TOP_FIXED_GROUPS = ("市场选择", "stkey排序", "周期选择", "位置保存", "搜索框", "历史清删")
         self.right_control_visibility = {
             "Win": True,
             "TDX": True,
@@ -1288,7 +1291,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             "搜索框": {
                 "widgets": ["search_combo2"],
                 "pack_opts": [
-                    {"side": "left", "padx": 5, "fill": "x", "expand": True}
+                    {"side": "left", "padx": 4}
                 ]
             },
             "历史清删": {
@@ -1354,9 +1357,13 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 "widgets": ["top_sector_miner_btn"],
                 "pack_opts": [{"side": "left", "padx": 2}]
             },
+            "内存清理": {
+                "widgets": ["top_mem_trim_btn"],
+                "pack_opts": [{"side": "left", "padx": 2}]
+            },
             "右侧控制": {
                 "widgets": ["top_frame_right"],
-                "pack_opts": [{"side": "right", "padx": 2, "pady": 1}]
+                "pack_opts": [{"side": "left", "padx": (6, 2), "pady": 1}]
             }
         }
 
@@ -6664,7 +6671,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
 
 
         self.search_var2 = tk.StringVar()
-        self.search_combo2 = ttk.Combobox(ctrl_frame, textvariable=self.search_var2, values=self.search_history2, width=30)
+        self.search_combo2 = ttk.Combobox(ctrl_frame, textvariable=self.search_var2, values=self.search_history2, width=24)
         self.search_combo2.pack(side="left", padx=5, fill="x", expand=True)
         self.search_combo2.bind("<Return>", lambda e: self.apply_search())
         self.search_combo2.bind("<<ComboboxSelected>>", lambda e: self.apply_search())
@@ -6873,36 +6880,48 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         # tk.Button(ctrl_frame, text="清空4", command=lambda: self.clean_search(3)).pack(side="left", padx=2)
         # tk.Button(ctrl_frame, text="删除4", command=lambda: self.delete_search_history(3)).pack(side="left", padx=2)
         
-        self.top_monitor_btn = tk.Button(ctrl_frame, text="监控", command=lambda: self.KLineMonitor_init(), font=self.default_font_bold, pady=2)
+        # 创建支持鼠标滚轮横向滚动的功能按钮区域
+        from tk_gui_modules.scrollable_toolbar import HorizontalScrollToolbar
+        self.top_action_toolbar = HorizontalScrollToolbar(ctrl_frame, bg="#f0f0f0")
+        self.top_action_toolbar.pack(side="left", fill="x", expand=True, padx=(2, 2))
+        action_parent = self.top_action_toolbar.inner_frame
+
+        self.top_monitor_btn = tk.Button(action_parent, text="监控", command=lambda: self.KLineMonitor_init(), font=self.default_font_bold, pady=2)
         self.top_monitor_btn.pack(side="left", padx=2)
-        self.top_select_btn = tk.Button(ctrl_frame, text="选股", command=lambda: self.open_stock_selection_window(), font=self.default_font_bold, pady=2)
+        self.top_select_btn = tk.Button(action_parent, text="选股", command=lambda: self.open_stock_selection_window(), font=self.default_font_bold, pady=2)
         self.top_select_btn.pack(side="left", padx=2)
-        self.top_write_btn = tk.Button(ctrl_frame, text="写入", command=lambda: self.write_to_blk(), font=self.default_font_bold, pady=2)
+        self.top_write_btn = tk.Button(action_parent, text="写入", command=lambda: self.write_to_blk(), font=self.default_font_bold, pady=2)
         self.top_write_btn.pack(side="left", padx=2)
-        self.top_fupan_btn = tk.Button(ctrl_frame, text="复盘", command=self.open_market_pulse, font=self.default_font_bold, bg="purple", fg="white", pady=2)
+        self.top_fupan_btn = tk.Button(action_parent, text="复盘", command=self.open_market_pulse, font=self.default_font_bold, bg="purple", fg="white", pady=2)
         self.top_fupan_btn.pack(side="left", padx=2)
-        self.top_audit_btn = tk.Button(ctrl_frame, text="审计", command=self.open_dna_auditor_top50, font=self.default_font_bold, bg="#004d99", fg="white", pady=2)
+        self.top_audit_btn = tk.Button(action_parent, text="审计", command=self.open_dna_auditor_top50, font=self.default_font_bold, bg="#004d99", fg="white", pady=2)
         self.top_audit_btn.pack(side="left", padx=2)
-        self.top_bidding_btn = tk.Button(ctrl_frame, text="竞价🚀", command=lambda: self.open_sector_bidding_panel(), font=self.default_font_bold, fg="blue", pady=2)
+        self.top_bidding_btn = tk.Button(action_parent, text="竞价🚀", command=lambda: self.open_sector_bidding_panel(), font=self.default_font_bold, fg="blue", pady=2)
         self.top_bidding_btn.pack(side="left", padx=2)
-        self.top_racing_btn = tk.Button(ctrl_frame, text="赛马🏁", command=lambda: self.open_racing_panel(), font=self.default_font_bold, fg="darkred", pady=2)
+        self.top_racing_btn = tk.Button(action_parent, text="赛马🏁", command=lambda: self.open_racing_panel(), font=self.default_font_bold, fg="darkred", pady=2)
         self.top_racing_btn.pack(side="left", padx=2)
-        self.top_realtime_btn = tk.Button(ctrl_frame, text="实时", command=lambda: self.open_realtime_monitor(), font=self.default_font, pady=2)
+        self.top_realtime_btn = tk.Button(action_parent, text="实时", command=lambda: self.open_realtime_monitor(), font=self.default_font, pady=2)
         self.top_realtime_btn.pack(side="left", padx=2)
-        self.top_ext55188_btn = tk.Button(ctrl_frame, text="55188", command=lambda: self.open_ext_data_viewer(), font=self.default_font_bold, fg="darkgreen", pady=2)
+        self.top_ext55188_btn = tk.Button(action_parent, text="55188", command=lambda: self.open_ext_data_viewer(), font=self.default_font_bold, fg="darkgreen", pady=2)
         self.top_ext55188_btn.pack(side="left", padx=2)
-        self.top_trace_btn = tk.Button(ctrl_frame, text="追踪", command=lambda: self.open_live_signal_trace(), font=self.default_font_bold, fg="purple", pady=2)
+        self.top_trace_btn = tk.Button(action_parent, text="追踪", command=lambda: self.open_live_signal_trace(), font=self.default_font_bold, fg="purple", pady=2)
         self.top_trace_btn.pack(side="left", padx=2)
-        self.top_decision_btn = tk.Button(ctrl_frame, text="交易", command=lambda: self.open_decision_flow_panel(), font=self.default_font_bold, fg="#99004d", pady=2)
+        self.top_decision_btn = tk.Button(action_parent, text="交易", command=lambda: self.open_decision_flow_panel(), font=self.default_font_bold, fg="#99004d", pady=2)
         self.top_decision_btn.pack(side="left", padx=2)
-        self.top_signal_btn = tk.Button(ctrl_frame, text="信号🔥", command=lambda: self.open_live_signal_viewer(), font=self.default_font_bold, fg="red", pady=2)
+        self.top_signal_btn = tk.Button(action_parent, text="信号🔥", command=lambda: self.open_live_signal_viewer(), font=self.default_font_bold, fg="red", pady=2)
         self.top_signal_btn.pack(side="left", padx=2)
-        self.top_multi_period_btn = tk.Button(ctrl_frame, text="多周期🎯", command=lambda: self.open_multi_period_tester(), font=self.default_font_bold, fg="orange", pady=2)
+        self.top_multi_period_btn = tk.Button(action_parent, text="多周期🎯", command=lambda: self.open_multi_period_tester(), font=self.default_font_bold, fg="orange", pady=2)
         self.top_multi_period_btn.pack(side="left", padx=2)
-        self.top_sector_miner_btn = tk.Button(ctrl_frame, text="轮动🔄", command=lambda: self.open_sector_rotation_miner(), font=self.default_font_bold, fg="#0066cc", pady=2)
+        self.top_sector_miner_btn = tk.Button(action_parent, text="轮动🔄", command=lambda: self.open_sector_rotation_miner(), font=self.default_font_bold, fg="#0066cc", pady=2)
         self.top_sector_miner_btn.pack(side="left", padx=2)
-        self.top_mem_trim_btn = tk.Button(ctrl_frame, text="🧹内存", command=self.trigger_manual_memory_cleanup, font=self.default_font_bold, fg="#007755", pady=2)
+        self.top_mem_trim_btn = tk.Button(action_parent, text="🧹内存", command=self.trigger_manual_memory_cleanup, font=self.default_font_bold, fg="#007755", pady=2)
         self.top_mem_trim_btn.pack(side="left", padx=2)
+        self.top_action_toolbar.install_wheel_intercept(
+            self,
+            getattr(self, "tree", None),
+            getattr(self, "search_combo2", None),
+        )
+        self.top_action_toolbar.refresh_scrollregion()
 
         # 绑定操作说明快捷键 Alt+t (原 Alt-T 选股已禁用，原 Alt-G 操作说明替换为 Alt-T)
         self.bind_all("<Alt-t>", lambda e: self.open_guidance_window())
@@ -10499,9 +10518,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     
 
     def init_checkbuttons(self, parent_frame):
-        # 保持 Tk.Frame 不变，因为它是容器
-        frame_right = tk.Frame(parent_frame, bg="#f0f0f0") 
-        frame_right.pack(side=tk.RIGHT, padx=2, pady=1)
+        # 优先挂载到可横向滚动的功能栏内，滚轮向右滑到底即可操作全部开关
+        toolbar = getattr(self, "top_action_toolbar", None)
+        right_parent = toolbar.inner_frame if (toolbar is not None and toolbar.winfo_exists()) else parent_frame
+        frame_right = tk.Frame(right_parent, bg="#f0f0f0") 
+        frame_right.pack(side=tk.LEFT if right_parent is not parent_frame else tk.RIGHT, padx=(6, 2), pady=1)
         self.top_frame_right = frame_right
 
         self.win_var = tk.BooleanVar(value=False)
@@ -10596,41 +10617,60 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self._schedule_after(100, self.update_linkage_status)
 
     def apply_top_bar_visibility(self):
-        """应用顶部快捷栏各组件的显示与隐藏"""
+        """应用顶部快捷栏各组件的显示与隐藏（支持左侧固定区 + 右侧滚轮横向滚动功能区）"""
         try:
-            # 1. 收集并隐藏所有定义的组件
+            toolbar = getattr(self, "top_action_toolbar", None)
+            has_toolbar = bool(toolbar is not None and toolbar.winfo_exists())
+            fixed_groups = set(getattr(
+                self,
+                "_TOP_FIXED_GROUPS",
+                ("市场选择", "stkey排序", "周期选择", "位置保存", "搜索框", "历史清删"),
+            ))
+
+            # 1. 收集并隐藏所有定义的组件及滚动工具栏本身
+            if has_toolbar:
+                toolbar.pack_forget()
             for group_name, group_info in self.top_bar_groups.items():
                 for widget_name in group_info["widgets"]:
                     widget = getattr(self, widget_name, None)
                     if widget and widget.winfo_exists():
                         widget.pack_forget()
 
-            # 2. 首先摆放 side=tk.RIGHT 的右侧组件
+            # 2. 按顺序摆放左侧固定区组件（位于 ctrl_frame）
             for group_name, group_info in self.top_bar_groups.items():
-                is_visible = self.top_bar_visibility.get(group_name, True)
-                if not is_visible:
+                if has_toolbar and group_name not in fixed_groups:
+                    continue
+                if not self.top_bar_visibility.get(group_name, True):
                     continue
                 for idx, widget_name in enumerate(group_info["widgets"]):
                     widget = getattr(self, widget_name, None)
                     opts = group_info["pack_opts"][idx]
-                    if widget and widget.winfo_exists() and opts.get("side") == "right":
-                        widget.pack(**opts)
-
-            # 3. 然后按顺序摆放 side=tk.LEFT 的左侧组件
-            for group_name, group_info in self.top_bar_groups.items():
-                is_visible = self.top_bar_visibility.get(group_name, True)
-                if not is_visible:
-                    continue
-                for idx, widget_name in enumerate(group_info["widgets"]):
-                    widget = getattr(self, widget_name, None)
-                    opts = group_info["pack_opts"][idx]
-                    if widget and widget.winfo_exists() and opts.get("side") != "right":
+                    if widget and widget.winfo_exists():
                         pack_opts = opts.copy()
                         if "side" not in pack_opts:
                             pack_opts["side"] = "left"
                         widget.pack(**pack_opts)
-            # 4. 应用右侧各控制按钮的可见性
+
+            # 3. 挂载可滚轮横向滚动的功能区，并按顺序摆放滚动区组件与右侧控制开关
+            if has_toolbar:
+                toolbar.pack(side="left", fill="x", expand=True, padx=(2, 2))
+                for group_name, group_info in self.top_bar_groups.items():
+                    if group_name in fixed_groups:
+                        continue
+                    if not self.top_bar_visibility.get(group_name, True):
+                        continue
+                    for idx, widget_name in enumerate(group_info["widgets"]):
+                        widget = getattr(self, widget_name, None)
+                        opts = group_info["pack_opts"][idx]
+                        if widget and widget.winfo_exists():
+                            pack_opts = opts.copy()
+                            pack_opts["side"] = "left"
+                            widget.pack(**pack_opts)
+
+            # 4. 应用右侧各控制按钮的可见性并刷新滚动范围
             self.apply_right_controls_visibility()
+            if has_toolbar:
+                toolbar.refresh_scrollregion()
         except Exception as e:
             logger.error(f"Error applying top bar visibility: {e}")
 
@@ -10654,6 +10694,9 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         is_visible = self.right_control_visibility.get(key, True)
                         if is_visible:
                             widget.pack(side=tk.LEFT, padx=1)
+            toolbar = getattr(self, "top_action_toolbar", None)
+            if toolbar is not None and toolbar.winfo_exists():
+                toolbar.refresh_scrollregion()
         except Exception as e:
             logger.error(f"Error applying right controls visibility: {e}")
 
