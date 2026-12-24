@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QRect, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -295,8 +295,30 @@ class ManualHoldingDialog(QDialog):
         }
 
 
-class CommandCenterDialog(QDialog):
-    """一屏实盘决策与持仓作战总台（独立非模态）。"""
+def _format_dock_window_title(payload: Dict[str, Any]) -> str:
+    """按 magnetic_dock._handle_caption 规范格式化作战台标题，驱动磁吸把手实时显示统计摘要。"""
+    reg = payload.get("regime") or {}
+    light = str(reg.get("regime_light") or "YELLOW_SELECTIVE")
+    light_tag = "🔴防" if light == "RED_DEFENSE" else ("🟢攻" if light == "GREEN_OFFENSE" else "🟡分")
+
+    holdings = payload.get("holdings") or []
+    hold_cnt = len(holdings)
+    sl_cnt = sum(1 for r in holdings if r.get("status_code") == "STOP_LOSS")
+    tp_cnt = sum(1 for r in holdings if r.get("status_code") == "TAKE_PROFIT")
+    buyable = payload.get("buyable") or {}
+    allowed_cnt = int(buyable.get("allowed_count") or 0)
+
+    parts = [light_tag]
+    if sl_cnt > 0:
+        parts.append(f"损{sl_cnt}")
+    if tp_cnt > 0:
+        parts.append(f"盈{tp_cnt}")
+    parts.append(f"买{allowed_cnt}")
+    return f"🎯 实盘决策与持仓作战总台 | {' '.join(parts)} (共 {hold_cnt} 只)"
+
+
+class CommandCenterDialog(QWidget):
+    """一屏实盘决策与持仓作战总台（系统级独立顶层窗口 · 完整磁吸与实时把手统计）。"""
 
     code_selected = pyqtSignal(str, str)
     open_sbc_requested = pyqtSignal(str, str)
@@ -317,9 +339,13 @@ class CommandCenterDialog(QDialog):
         catcher_engine: Any = None,
         auto_start_timer: bool = True,
     ):
-        super().__init__(parent)
+        # 传 None 彻底剥离 Win32 HWND Owner 从属关系，成为独立顶层窗口，避免阻塞或压制 ATS 主窗口
+        super().__init__(None)
+        self._py_parent = parent
+        self.setObjectName("CommandCenterDialog")
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setWindowTitle("🎯 实盘决策与持仓作战总台 (只读辅助 · 绝不自动下单)")
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMinMaxButtonsHint)
+        self.setMinimumSize(520, 340)
         self.resize(1380, 820)
 
         self._live_df_provider = live_df_provider
@@ -335,17 +361,73 @@ class CommandCenterDialog(QDialog):
         self._closed = False
         self._is_rendering = False
         self._is_auto_fitting = False
+        self._needs_full_render = False
         self._last_linked_sig: tuple = ()
         self._last_linked_ts: float = 0.0
+        self._last_window_title: str = ""
+        self._last_guidance_text: str = ""
         self._table_user_customized: Dict[str, bool] = {}
         self._table_auto_fitted: Dict[str, bool] = {}
         self._key_nav_filters: List[_CommandTableKeyNavFilter] = []
         self._last_payload: Dict[str, Any] = {}
 
+        # 标准磁吸状态属性（与 QtMagneticDockAdapter / ATSWindowManager 契约对齐）
+        self.anchor_edge: Optional[str] = None
+        self.is_hidden_state: bool = False
+        self.normal_geometry: Optional[QRect] = None
+        self.stays_on_top: bool = self._load_stays_on_top()
+        self.hover_ticks: int = 0
+        self.leave_ticks: int = 0
+        self._is_dragging: bool = False
+        self._in_snap_action: bool = False
+        self.anim_group = None
+        self._last_show_time: float = 0.0
+        self._has_hovered_since_show: bool = False
+        self._is_auto_popping: bool = False
+        self._top_restore_dock = None
+
+        flags = (
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        if self.stays_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+
+        self.hover_timer = QTimer(self)
+        self.hover_timer.setInterval(100)
+        self.hover_timer.timeout.connect(self._check_hover)
+
+        self.snap_timer = QTimer(self)
+        self.snap_timer.setSingleShot(True)
+        self.snap_timer.setInterval(350)
+        self.snap_timer.timeout.connect(self._detect_and_snap)
+
+        self._status_revert_timer = QTimer(self)
+        self._status_revert_timer.setSingleShot(True)
+        self._status_revert_timer.setInterval(3000)
+        self._status_revert_timer.timeout.connect(self._restore_guidance_text)
+
         self._layout_save_timer = QTimer(self)
         self._layout_save_timer.setSingleShot(True)
         self._layout_save_timer.setInterval(400)
         self._layout_save_timer.timeout.connect(lambda: self._save_window_layout(sync=False))
+
+        from tk_gui_modules.magnetic_dock import bind_qt_magnetic_dock
+        self._magnetic_dock = bind_qt_magnetic_dock(
+            self,
+            title="作战总台",
+            accent_color="#f59e0b",
+            margin=35,
+            allow_bottom=True,
+            min_width=520,
+            min_height=340,
+            on_state_saved=lambda: self._save_window_layout(sync=False),
+            on_status_message=self._on_magnetic_status,
+            on_after_show=self._on_after_dock_show,
+        )
 
         self._sig_payload_ready.connect(self._apply_payload)
         self._build_ui()
@@ -361,7 +443,7 @@ class CommandCenterDialog(QDialog):
 
     def _build_ui(self) -> None:
         self.setStyleSheet("""
-            QDialog { background-color: #0f141c; color: #e2e8f0; }
+            QWidget#CommandCenterDialog { background-color: #0f141c; color: #e2e8f0; }
             QGroupBox { border: 1px solid #263242; border-radius: 5px; margin-top: 8px; font-weight: bold; color: #cbd5e1; }
             QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }
             QTableWidget { background-color: #131a24; color: #e2e8f0; gridline-color: #1f2937; selection-background-color: #1e3a5f; font-size: 9pt; }
@@ -394,6 +476,11 @@ class CommandCenterDialog(QDialog):
         self.btn_paste_tdx = QPushButton("📋 粘贴TDX持仓")
         self.btn_import_tdx = QPushButton("📂 导入TDX文件")
         self.btn_add_holding = QPushButton("➕ 登记持仓")
+        self.chk_on_top = QCheckBox("📌置顶")
+        self.chk_on_top.setChecked(self.stays_on_top)
+        self.chk_on_top.setToolTip("切换窗口置顶 (T 键)；开启置顶自动退出贴边磁吸，取消置顶恢复原贴边")
+        self.chk_on_top.setStyleSheet("QCheckBox { color: #cbd5e1; font-size: 8.5pt; padding: 0px 4px; }")
+        self.chk_on_top.toggled.connect(self._on_stays_on_top_toggled)
         self.btn_refresh.clicked.connect(lambda: self.refresh_async(force_regime=True))
         self.btn_compact_cols.clicked.connect(self._on_compact_all_tables_clicked)
         self.btn_paste_tdx.clicked.connect(self._on_paste_tdx_clipboard)
@@ -401,6 +488,12 @@ class CommandCenterDialog(QDialog):
         self.btn_add_holding.clicked.connect(self._on_add_manual_holding)
         for b in (self.btn_refresh, self.btn_compact_cols, self.btn_paste_tdx, self.btn_import_tdx, self.btn_add_holding):
             top_bar.addWidget(b)
+        top_bar.addWidget(self.chk_on_top)
+        try:
+            from ats.ui.styles import bind_top_shortcut
+            bind_top_shortcut(self)
+        except Exception:
+            pass
         root_lay.addLayout(top_bar)
 
         self.lbl_guidance = QLabel("")
@@ -707,10 +800,25 @@ class CommandCenterDialog(QDialog):
             it["post_pct"] = round((curr / trig - 1.0) * 100.0, 2) if (trig > 0.0 and curr > 0.0) else 0.0
         return items
 
+    def _update_window_title_stats(self, payload: Dict[str, Any]) -> None:
+        new_title = _format_dock_window_title(payload)
+        if new_title != self._last_window_title:
+            self._last_window_title = new_title
+            self.setWindowTitle(new_title)
+
     def _apply_payload(self, payload: Dict[str, Any]) -> None:
         if self._closed:
             return
         self._last_payload = payload
+        # 无论展开还是磁吸停靠隐藏态，都优先刷新标题统计信息以驱动磁吸把手实时展示
+        self._update_window_title_stats(payload)
+        if getattr(self, "is_hidden_state", False) or not self.isVisible():
+            self._needs_full_render = True
+            return
+        self._render_full_payload(payload)
+
+    def _render_full_payload(self, payload: Dict[str, Any]) -> None:
+        self._needs_full_render = False
         self._is_rendering = True
         try:
             self._render_regime(payload.get("regime") or {})
@@ -756,7 +864,10 @@ class CommandCenterDialog(QDialog):
             f"{label}{override_tag} | 连跌:{consec}日 | 涨:{up_c} / 跌:{dn_c} (温度{temp:.1f}) | "
             f"近3日大涨次日: 低开{gd:.1f}% · 杀跌<-3%占{k3:.1f}% · T1收均{t1c:+.2f}%"
         )
-        self.lbl_guidance.setText(f"▶ 今日门禁定调: {reg.get('action_guidance') or ''}")
+        guidance_txt = f"▶ 今日门禁定调: {reg.get('action_guidance') or ''}"
+        self._last_guidance_text = guidance_txt
+        if not self._status_revert_timer.isActive():
+            self.lbl_guidance.setText(guidance_txt)
 
     def _render_holdings(self, rows: List[Dict[str, Any]]) -> None:
         saved = self._capture_table_state(self.tbl_holdings, 1)
@@ -1139,12 +1250,110 @@ class CommandCenterDialog(QDialog):
         elif chosen is act_reset:
             self._reset_table_default_widths(tbl, name, save=True)
 
+    # ── 磁吸代理方法、置顶互斥与布局持久化 ──
+    def _load_stays_on_top(self) -> bool:
+        try:
+            from ats.ui.styles import load_config_node
+            return bool(load_config_node("stays_on_top", False, config_path=str(self._layout_path)))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _docked_refresh_interval_ms() -> int:
+        try:
+            from JohnsonUtil import commonTips as cct
+            sec = float(getattr(cct, "duration_sleep_time", getattr(getattr(cct, "CFG", None), "duration_sleep_time", 30)) or 30)
+        except Exception:
+            sec = 30.0
+        return max(15000, int(round(max(15.0, sec) * 1000.0)))
+
+    def _on_magnetic_status(self, message: str) -> None:
+        if hasattr(self, "lbl_guidance") and message:
+            self.lbl_guidance.setText(f"🧲 {message}")
+            self._status_revert_timer.start()
+
+    def _restore_guidance_text(self) -> None:
+        if hasattr(self, "lbl_guidance"):
+            self.lbl_guidance.setText(self._last_guidance_text)
+
+    def _on_after_dock_show(self, was_hidden: bool) -> None:
+        if hasattr(self, "_timer") and not self._closed:
+            self._timer.setInterval(10000)
+            if not self._timer.isActive():
+                self._timer.start()
+        if was_hidden and self._needs_full_render and self._last_payload:
+            self._render_full_payload(self._last_payload)
+
+    def _detect_and_snap(self) -> None:
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.detect_and_snap()
+
+    def hide_to_edge(self) -> None:
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.hide_to_edge()
+
+    def show_normal_position(self) -> None:
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.show_normal_position(from_group_toggle=False)
+
+    def _check_hover(self) -> None:
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.check_hover()
+
+    def _toggle_stay_on_top(self) -> None:
+        if hasattr(self, "chk_on_top"):
+            self.chk_on_top.setChecked(not self.chk_on_top.isChecked())
+        else:
+            self._on_stays_on_top_toggled(not self.stays_on_top)
+
+    def _on_stays_on_top_toggled(self, checked: bool) -> None:
+        enable = bool(checked)
+        if hasattr(self, "chk_on_top") and self.chk_on_top.isChecked() != enable:
+            self.chk_on_top.blockSignals(True)
+            self.chk_on_top.setChecked(enable)
+            self.chk_on_top.blockSignals(False)
+        if enable:
+            edge = self._magnetic_dock.get_anchor_edge()
+            rect = QRect(self.normal_geometry or self.geometry())
+            self._top_restore_dock = (edge, rect, bool(self.is_hidden_state)) if edge else None
+            self.snap_timer.stop()
+            self.hover_timer.stop()
+            self._magnetic_dock.on_stays_on_top_changed(True)
+            self.anchor_edge = None
+            self.normal_geometry = None
+            self.is_hidden_state = False
+            self.setWindowOpacity(1.0)
+        self.stays_on_top = enable
+        try:
+            from ats.ui.styles import set_seamless_stay_on_top
+            set_seamless_stay_on_top(self, enable)
+        except Exception:
+            pass
+        if not enable and self._top_restore_dock:
+            edge, rect, was_hidden = self._top_restore_dock
+            self._top_restore_dock = None
+            self._magnetic_dock.apply_arranged_geometry(edge, (rect.x(), rect.y(), rect.width(), rect.height()))
+            if was_hidden:
+                self._magnetic_dock.hide_to_edge()
+        self._save_window_layout(sync=False)
+
     def _save_window_layout(self, sync: bool = False) -> None:
         try:
             from ats.ui.styles import flush_config_writer, save_config_nodes_async
 
+            if self.anchor_edge and hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                gx, gy, gw, gh = self._magnetic_dock.get_normal_rect()
+            else:
+                g = self.normal_geometry if (self.is_hidden_state and self.normal_geometry is not None) else self.geometry()
+                gx, gy, gw, gh = int(g.x()), int(g.y()), int(g.width()), int(g.height())
+
+            is_max = bool(self.isMaximized())
             updates: Dict[str, Any] = {
-                "geometry": [self.x(), self.y(), self.width(), self.height()],
+                "geometry": [int(gx), int(gy), max(520, int(gw)), max(340, int(gh))],
+                "stays_on_top": bool(self.stays_on_top),
+                "anchor_edge": None if (self.stays_on_top or is_max) else self.anchor_edge,
+                "is_hidden_state": False if (self.stays_on_top or is_max) else bool(self.is_hidden_state),
+                "is_maximized": is_max,
             }
             top_sizes = self.top_split.sizes()
             if top_sizes and sum(top_sizes) > 0:
@@ -1175,34 +1384,148 @@ class CommandCenterDialog(QDialog):
             storage_path = str(self._layout_path)
             geo = load_config_node("geometry", None, config_path=storage_path)
             if isinstance(geo, list) and len(geo) == 4:
-                self.resize(max(900, int(geo[2])), max(600, int(geo[3])))
+                gx, gy, gw, gh = int(geo[0]), int(geo[1]), max(520, int(geo[2])), max(340, int(geo[3]))
+                target_rect = QRect(gx, gy, gw, gh)
+                app = QApplication.instance()
+                screens = list(app.screens()) if app is not None else []
+                if screens and any(s.availableGeometry().intersects(target_rect) for s in screens):
+                    self.setGeometry(target_rect)
+                else:
+                    self.resize(gw, gh)
             top_sizes = load_config_node("top_splitter_sizes", None, config_path=storage_path)
             if isinstance(top_sizes, list) and len(top_sizes) == 2 and all(int(x) > 50 for x in top_sizes):
                 self.top_split.setSizes([int(x) for x in top_sizes])
             v_sizes = load_config_node("v_splitter_sizes", None, config_path=storage_path)
             if isinstance(v_sizes, list) and len(v_sizes) == 2 and all(int(x) > 50 for x in v_sizes):
                 self.v_split.setSizes([int(x) for x in v_sizes])
+
+            saved_top = bool(load_config_node("stays_on_top", self.stays_on_top, config_path=storage_path))
+            if saved_top != self.stays_on_top:
+                self._on_stays_on_top_toggled(saved_top)
+            elif hasattr(self, "chk_on_top"):
+                self.chk_on_top.blockSignals(True)
+                self.chk_on_top.setChecked(self.stays_on_top)
+                self.chk_on_top.blockSignals(False)
+
+            saved_edge = load_config_node("anchor_edge", None, config_path=storage_path)
+            saved_hidden = bool(load_config_node("is_hidden_state", False, config_path=storage_path))
+            saved_max = bool(load_config_node("is_maximized", False, config_path=storage_path))
+            if not self.stays_on_top and not saved_max and saved_edge in ("left", "right", "top", "bottom"):
+                self.anchor_edge = saved_edge
+                self.normal_geometry = QRect(self.geometry())
+                if saved_hidden and hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+                    self._magnetic_dock.prepare_restored_dock(True)
         except Exception:
             pass
 
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if not hasattr(self, "snap_timer"):
+            return
+        if (
+            self.is_hidden_state
+            or self.isMaximized()
+            or self.isFullScreen()
+            or self.stays_on_top
+            or self._in_snap_action
+        ):
+            self.snap_timer.stop()
+            return
+        if self.isVisible():
+            self._is_dragging = True
+            self.snap_timer.start(350)
+            self._layout_save_timer.start()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if (
+            getattr(self, "anchor_edge", None)
+            and not (self.is_hidden_state or self.isMaximized() or self.isFullScreen() or self._in_snap_action)
+        ):
+            self.normal_geometry = self.geometry()
+        if hasattr(self, "_layout_save_timer") and self.isVisible():
+            self._layout_save_timer.start()
+
+    def changeEvent(self, event) -> None:
+        try:
+            if (
+                event is not None
+                and event.type() == QEvent.Type.WindowStateChange
+                and (self.isMaximized() or self.isFullScreen())
+            ):
+                if hasattr(self, "snap_timer"):
+                    self.snap_timer.stop()
+                if hasattr(self, "hover_timer"):
+                    self.hover_timer.stop()
+                self._in_snap_action = False
+                self._is_dragging = False
+                self.anchor_edge = None
+                self.normal_geometry = None
+        except Exception:
+            pass
+        super().changeEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit):
+            super().keyPressEvent(event)
+            return
+        if event.key() == Qt.Key.Key_T and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            self._toggle_stay_on_top()
+            event.accept()
+            return
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            if self._magnetic_dock.handle_key_press(event):
+                return
+        if event.key() == Qt.Key.Key_Escape:
+            if self.anchor_edge and not self.is_hidden_state and not self.stays_on_top:
+                self.hide_to_edge()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def hideEvent(self, event) -> None:
+        docked = bool(getattr(self, "is_hidden_state", False)) and not self._closed
         if hasattr(self, "_timer"):
-            self._timer.stop()
+            if docked:
+                self._timer.setInterval(self._docked_refresh_interval_ms())
+                if not self._timer.isActive():
+                    self._timer.start()
+            else:
+                self._timer.stop()
+        if hasattr(self, "snap_timer"):
+            self.snap_timer.stop()
+        if hasattr(self, "hover_timer"):
+            self.hover_timer.stop()
         if hasattr(self, "_layout_save_timer"):
             self._layout_save_timer.stop()
         self._save_layout(sync=False)
         super().hideEvent(event)
 
     def showEvent(self, event) -> None:
+        was_closed = self._closed
+        self._closed = False
+        if was_closed and hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.on_window_reopened()
         super().showEvent(event)
-        if hasattr(self, "_timer") and not self._closed and not self._timer.isActive():
-            self._timer.start()
+        docked = bool(getattr(self, "is_hidden_state", False))
+        if hasattr(self, "_timer"):
+            self._timer.setInterval(self._docked_refresh_interval_ms() if docked else 10000)
+            if not self._timer.isActive():
+                self._timer.start()
+        if not docked:
+            if self.anchor_edge and not self.stays_on_top and hasattr(self, "hover_timer") and not self.hover_timer.isActive():
+                self.hover_timer.start()
+            if self._needs_full_render and self._last_payload:
+                self._render_full_payload(self._last_payload)
 
     def closeEvent(self, event) -> None:
         self._closed = True
-        if hasattr(self, "_timer"):
-            self._timer.stop()
-        if hasattr(self, "_layout_save_timer"):
-            self._layout_save_timer.stop()
+        for tname in ("_timer", "snap_timer", "hover_timer", "_layout_save_timer", "_status_revert_timer"):
+            t = getattr(self, tname, None)
+            if t is not None:
+                t.stop()
         self._save_layout(sync=True)
+        if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
+            self._magnetic_dock.on_window_closed()
         super().closeEvent(event)

@@ -8977,6 +8977,13 @@ class ATSMainWindow(QMainWindow):
                 self.daily_limit_up_dialog.close()
             except Exception as e:
                 print(f"[ATSMainWindow] Error closing daily limit-up dialog on close: {e}")
+
+        cc_dlg = getattr(self, '_command_center_dlg', None)
+        if cc_dlg and not isdeleted(cc_dlg):
+            try:
+                cc_dlg.close()
+            except Exception as e:
+                print(f"[ATSMainWindow] Error closing command center dialog on close: {e}")
                 
         try:
             import ats.ui.multi_period_dialog as mpd
@@ -9826,8 +9833,8 @@ class ATSMainWindow(QMainWindow):
             self._ledger_maint_running = False
             logger.debug("[ATSMainWindow] ledger maintenance thread start failed: %s", exc)
 
-    def open_command_center(self):
-        """调起【🎯 实盘决策与持仓作战总台】（独立非模态，一屏直看生态红绿灯/持仓结构/可买精选/报警回放）。"""
+    def open_command_center(self, cold_start: bool = False):
+        """调起【🎯 实盘决策与持仓作战总台】（系统级独立窗口 · 完整磁吸与把手实时统计）。"""
         if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
             return None
         try:
@@ -9850,9 +9857,16 @@ class ATSMainWindow(QMainWindow):
                 dlg.open_sbc_requested.connect(self.open_sbc_for_stock)
                 dlg.open_detail_requested.connect(self.on_stock_clicked)
                 self._command_center_dlg = dlg
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
+            dock = getattr(dlg, '_magnetic_dock', None)
+            if not cold_start:
+                if dock is not None:
+                    dock.show_normal_position(from_group_toggle=False, activate=True, force_foreground=True)
+                else:
+                    dlg.show()
+                    dlg.raise_()
+                    dlg.activateWindow()
+            elif dock is None or not (dock.is_hidden() or dock.is_restore_hide_pending()):
+                dlg.show()
             dlg.refresh_async()
             return dlg
         except Exception as exc:

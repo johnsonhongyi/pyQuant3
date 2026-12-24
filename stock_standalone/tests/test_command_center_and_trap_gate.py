@@ -338,11 +338,21 @@ def test_buyable_selector_red_defense_gate(tmp_path: Path):
     assert res["blocked_count"] >= 1
 
 
-def test_command_center_dialog_qt_smoke(tmp_path: Path):
-    from PyQt6.QtWidgets import QApplication
-    from ats.ui.command_center_dialog import CommandCenterDialog
+_MODULE_QAPP = None
 
-    app = QApplication.instance() or QApplication([])
+
+def _get_qapp():
+    global _MODULE_QAPP
+    from PyQt6.QtWidgets import QApplication
+    _MODULE_QAPP = QApplication.instance() or _MODULE_QAPP or QApplication([])
+    return _MODULE_QAPP
+
+
+def test_command_center_dialog_qt_smoke(tmp_path: Path):
+    from ats.ui.command_center_dialog import CommandCenterDialog
+    from ats.ui.styles import flush_config_writer
+
+    app = _get_qapp()
     assert app is not None
 
     mp_db = tmp_path / "market_pulse.db"
@@ -360,10 +370,13 @@ def test_command_center_dialog_qt_smoke(tmp_path: Path):
         live_df_provider=lambda: live_df,
         root_dir=tmp_path,
         manual_holdings_path=manual_p,
+        layout_config_path=tmp_path / "cc_smoke_layout.json",
         evaluator=ev,
         ledger=ledger,
         auto_start_timer=False,
     )
+    dlg.show()
+    app.processEvents()
     dlg.refresh_async(force_regime=True)
     deadline = time.time() + 5.0
     while dlg.tbl_holdings.rowCount() == 0 and time.time() < deadline:
@@ -373,6 +386,7 @@ def test_command_center_dialog_qt_smoke(tmp_path: Path):
     assert dlg.tbl_holdings.rowCount() == 1
     assert "RED_DEFENSE" in dlg._last_payload["regime"]["regime_light"]
     dlg.close()
+    flush_config_writer(timeout_sec=2.0)
     app.processEvents()
 
 
@@ -604,10 +618,9 @@ def _make_sample_cc_payload():
 def test_command_center_click_keynav_sbc_and_context_menu_detail(tmp_path: Path):
     from PyQt6.QtCore import Qt
     from PyQt6.QtTest import QTest
-    from PyQt6.QtWidgets import QApplication
     from ats.ui.command_center_dialog import CommandCenterDialog
 
-    app = QApplication.instance() or QApplication([])
+    app = _get_qapp()
     layout_p = tmp_path / "cc_layout.json"
     ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=tmp_path / "mp.db")
     ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
@@ -693,11 +706,10 @@ def test_command_center_click_keynav_sbc_and_context_menu_detail(tmp_path: Path)
 
 def test_command_center_compact_columns_and_header_persistence(tmp_path: Path):
     import json
-    from PyQt6.QtWidgets import QApplication
     from ats.ui.command_center_dialog import CommandCenterDialog
     from ats.ui.styles import flush_config_writer
 
-    app = QApplication.instance() or QApplication([])
+    app = _get_qapp()
     ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=tmp_path / "mp.db")
     ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
 
@@ -777,3 +789,117 @@ def test_command_center_compact_columns_and_header_persistence(tmp_path: Path):
     dlg3.close()
     flush_config_writer(timeout_sec=2.0)
     app.processEvents()
+
+
+def test_command_center_independent_window_magnetic_dock_and_stats(tmp_path: Path):
+    from PyQt6.QtCore import QRect, Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QWidget
+    from ats.ui.command_center_dialog import CommandCenterDialog, _format_dock_window_title
+    from ats.ui.styles import flush_config_writer, load_config_node
+    from tk_gui_modules.magnetic_dock import QtMagneticDockAdapter, _handle_caption
+
+    app = _get_qapp()
+    owner_stub = QWidget()
+    owner_stub.show()
+    layout_p = tmp_path / "cc_dock_layout.json"
+    ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=tmp_path / "mp.db")
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
+
+    dlg = CommandCenterDialog(
+        parent=owner_stub,
+        root_dir=tmp_path,
+        layout_config_path=layout_p,
+        evaluator=ev,
+        ledger=ledger,
+        auto_start_timer=False,
+    )
+
+    # 1. 系统级独立顶层窗口：parent() 为 None、保留 _py_parent、默认不置顶、WA_QuitOnClose=False
+    assert dlg.parent() is None
+    assert dlg._py_parent is owner_stub
+    flags = dlg.windowFlags()
+    assert bool(flags & Qt.WindowType.Window)
+    assert not bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+    assert dlg.testAttribute(Qt.WidgetAttribute.WA_QuitOnClose) is False
+    assert isinstance(dlg._magnetic_dock, QtMagneticDockAdapter)
+
+    dlg.show()
+    app.processEvents()
+
+    # 2. 磁吸标题统计纯函数与 _handle_caption 协议验证
+    payload = _make_sample_cc_payload()
+    payload["holdings"][0]["status_code"] = "TAKE_PROFIT"
+    title_str = _format_dock_window_title(payload)
+    assert title_str == "🎯 实盘决策与持仓作战总台 | 🔴防 盈1 买2 (共 2 只)"
+    cap_title, cap_stats = _handle_caption("作战总台", title_str)
+    assert cap_title == "🔴防 盈1 买2"
+    assert cap_stats == "2只"
+
+    # 3. 模拟贴边隐藏为磁吸把手，验证隐藏态低频保鲜、实时更新把手统计、跳过隐藏表重绘
+    dlg.anchor_edge = "right"
+    dlg.normal_geometry = QRect(dlg.geometry())
+    dlg.hide_to_edge()
+    app.processEvents()
+
+    assert dlg.is_hidden_state is True
+    assert dlg._timer.isActive() is True
+    assert dlg._timer.interval() >= 15000
+    assert dlg._magnetic_dock.handle is not None
+
+    prev_rows = dlg.tbl_holdings.rowCount()
+    dlg._apply_payload(payload)
+    app.processEvents()
+    assert dlg.windowTitle() == title_str
+    assert dlg._needs_full_render is True
+    assert dlg.tbl_holdings.rowCount() == prev_rows  # 隐藏态跳过全表重绘
+    assert dlg._magnetic_dock.handle._title == "🔴防 盈1 买2"
+    assert dlg._magnetic_dock.handle._stats == "2只"
+    assert "🔴防 盈1 买2" in dlg._magnetic_dock.handle.toolTip()
+
+    # 4. 从磁吸把手展开后立即补齐表格渲染并切回 10s 常规间隔
+    dlg.show_normal_position()
+    app.processEvents()
+    assert dlg.is_hidden_state is False
+    assert dlg._needs_full_render is False
+    assert dlg.tbl_holdings.rowCount() == 2
+    assert dlg._timer.interval() == 10000
+
+    # 5. 贴边展开态按 Esc 收回把手；展开后 T 键切换置顶自动退出磁吸并持久化，取消置顶恢复原贴边
+    dlg.anchor_edge = "right"
+    dlg.normal_geometry = QRect(dlg.geometry())
+    QTest.keyClick(dlg, Qt.Key.Key_Escape)
+    app.processEvents()
+    assert dlg.is_hidden_state is True
+
+    dlg.show_normal_position()
+    app.processEvents()
+    dlg._toggle_stay_on_top()
+    app.processEvents()
+    assert dlg.stays_on_top is True
+    assert dlg.anchor_edge is None
+    assert dlg.chk_on_top.isChecked() is True
+    flush_config_writer(timeout_sec=2.0)
+    assert load_config_node("stays_on_top", False, config_path=str(layout_p)) is True
+
+    dlg._toggle_stay_on_top()
+    app.processEvents()
+    assert dlg.stays_on_top is False
+    assert dlg.anchor_edge == "right"
+
+    # 6. 关闭时销毁把手并停表
+    dlg.close()
+    app.processEvents()
+    assert dlg._timer.isActive() is False
+    assert dlg._magnetic_dock._closed is True
+
+    owner_stub.close()
+    app.processEvents()
+
+    # 7. 静态核验 ATSWindowManager 与 main_window.py 接线
+    wm_src = Path("ats/ui/ats_window_manager.py").read_text(encoding="utf-8")
+    assert 'windows["command_center_dialog"] = cc_dlg' in wm_src
+    assert 'win_name == "command_center_dialog"' in wm_src
+    mw_src = Path("ats/ui/main_window.py").read_text(encoding="utf-8")
+    assert "def open_command_center(self, cold_start: bool = False):" in mw_src
+    assert "cc_dlg.close()" in mw_src

@@ -282,6 +282,11 @@ class ATSWindowManager:
             if eq_win and not _safe_isdeleted(eq_win) and eq_win.isVisible():
                 windows["equity_pop_dialog"] = eq_win
 
+            # 2.11 实盘决策与持仓作战总台（独立窗口 + 磁吸隐藏态）
+            cc_dlg = getattr(mw, "_command_center_dlg", None)
+            if cc_dlg and not _safe_isdeleted(cc_dlg) and (cc_dlg.isVisible() or getattr(cc_dlg, "is_hidden_state", False)):
+                windows["command_center_dialog"] = cc_dlg
+
         # 3. 模块级单例独立窗口
         # 3.1 全球外盘看板
         try:
@@ -792,6 +797,11 @@ class ATSWindowManager:
                         return target
                 from ats.ui import fusion_ladder_dialog as fld
                 return getattr(fld, "_INSTANCE", None)
+
+            # 7.1 实盘决策与持仓作战总台
+            elif win_name == "command_center_dialog" or cls_name == "CommandCenterDialog":
+                if hasattr(mw, "open_command_center"):
+                    return mw.open_command_center(cold_start=cold_start_flag)
 
             # 8. 分时阶梯策略独立盯盘窗口
             elif win_name == "ladder_monitor_win" or cls_name == "PinzhunLadderStandaloneWindow":
