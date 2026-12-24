@@ -59,6 +59,7 @@ from ats.tdx_realtime_fetcher import (
     SBC_TIMELINE_SOURCE,
     TDXRealtimeFetcher,
     TDXGlobalCachePool,
+    is_fund_or_etf,
     normalize_tdx_target,
     slice_intraday_horizon,
 )
@@ -3217,7 +3218,9 @@ class SBCChartCanvas(QWidget):
                     except (TypeError, ValueError):
                         opening_bar = None
 
-        op_ref = self.open_price if self.open_price > 1.0 else (prices[0] if len(prices) > 0 else 10.0)
+        p_dec = 3 if is_fund_or_etf(getattr(self, "code", "")) else 2
+        min_valid_p = 0.001 if p_dec == 3 else 1.0
+        op_ref = self.open_price if self.open_price > min_valid_p else (prices[0] if len(prices) > 0 else 10.0)
 
         cur_hm = datetime.now().strftime("%H:%M")
         is_auction_time = ("09:15" <= cur_hm < "09:30")
@@ -3409,7 +3412,7 @@ class SBCChartCanvas(QWidget):
             painter.drawLine(int(margin_left), int(y_hi), int(margin_left + chart_w * 0.40), int(y_hi))
             left_axis_labels.append({
                 "y": y_hi,
-                "top_text": f"高:{hi_val:.2f}",
+                "top_text": f"高:{hi_val:.{p_dec}f}",
                 "btm_text": f"{hi_pct:+.1f}%",
                 "top_col": QColor("#FF4444"),
                 "btm_col": _get_pct_color(hi_pct),
@@ -3424,7 +3427,7 @@ class SBCChartCanvas(QWidget):
             painter.drawLine(int(margin_left), int(y_lo), int(margin_left + chart_w * 0.40), int(y_lo))
             left_axis_labels.append({
                 "y": y_lo,
-                "top_text": f"低:{lo_val:.2f}",
+                "top_text": f"低:{lo_val:.{p_dec}f}",
                 "btm_text": f"{lo_pct:+.1f}%",
                 "top_col": QColor("#00FF88"),
                 "btm_col": _get_pct_color(lo_pct),
@@ -3449,7 +3452,8 @@ class SBCChartCanvas(QWidget):
             y_op_ref = price_to_y(op_ref) if op_ref > 0 else -999.0
             for f_val, f_lbl, f_col in fib_levels:
                 # 🌟 智能避让：若与最高点、最低点或开盘价过于接近，则优先展示极值/开盘价，杜绝重叠粘连
-                if abs(f_val - hi_val) < 0.04 or abs(f_val - lo_val) < 0.04 or (op_ref > 0 and abs(f_val - op_ref) < 0.04):
+                min_fib_sep = 0.004 if p_dec == 3 else 0.04
+                if abs(f_val - hi_val) < min_fib_sep or abs(f_val - lo_val) < min_fib_sep or (op_ref > 0 and abs(f_val - op_ref) < min_fib_sep):
                     continue
                 if min_p <= f_val <= max_p:
                     y_fib = price_to_y(f_val)
@@ -3460,7 +3464,7 @@ class SBCChartCanvas(QWidget):
                     pct_val = ((f_val - op_ref) / op_ref * 100.0) if op_ref > 0 else 0.0
                     left_axis_labels.append({
                         "y": y_fib,
-                        "top_text": f"{f_val:.2f}",
+                        "top_text": f"{f_val:.{p_dec}f}",
                         "btm_text": f"{pct_val:+.1f}%",
                         "top_col": f_col,
                         "btm_col": _get_pct_color(pct_val),
@@ -3479,7 +3483,7 @@ class SBCChartCanvas(QWidget):
             y_op_l = price_to_y(op_ref)
             left_axis_labels.append({
                 "y": y_op_l,
-                "top_text": f"{op_ref:.2f}",
+                "top_text": f"{op_ref:.{p_dec}f}",
                 "btm_text": "+0.0%",
                 "top_col": QColor("#F1F5F9"),
                 "btm_col": QColor("#94A3B8"),
@@ -3621,7 +3625,7 @@ class SBCChartCanvas(QWidget):
             painter.drawLine(int(x_open), int(y_open), int(x_open), int(y_close))
             painter.drawLine(int(x_open - 4), int(y_open), int(x_open + 4), int(y_open))
 
-            label = f"今开 {opening_bar['open']:.2f}"
+            label = f"今开 {opening_bar['open']:.{p_dec}f}"
             label_w = painter.fontMetrics().horizontalAdvance(label) + 8
             label_x = min(margin_left + active_chart_w - label_w, max(margin_left + 2, int(x_open + 6)))
             label_y = max(margin_top + 2, min(margin_top + main_h - 17, int(y_open - 20)))
@@ -3721,7 +3725,7 @@ class SBCChartCanvas(QWidget):
 
             painter.setPen(QPen(QColor("#FFFFFF")))
             painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-            painter.drawText(int(margin_left + chart_w + 5), int(p_box_y + 12), f"{last_p:.2f}")
+            painter.drawText(int(margin_left + chart_w + 5), int(p_box_y + 12), f"{last_p:.{p_dec}f}")
 
         # 🔴 开盘基准线 (保持在右侧显示，支持高开红线/低开绿线与 10 秒慢闪)
         if op_ref > 0:
@@ -3735,13 +3739,13 @@ class SBCChartCanvas(QWidget):
 
             if is_gap_up:
                 col_op = QColor(255, 51, 68, alpha)
-                op_lbl = f"高开:{op_ref:.2f}"
+                op_lbl = f"高开:{op_ref:.{p_dec}f}"
             elif is_gap_down:
                 col_op = QColor(0, 230, 118, alpha)
-                op_lbl = f"低开:{op_ref:.2f}"
+                op_lbl = f"低开:{op_ref:.{p_dec}f}"
             else:
                 col_op = QColor(255, 170, 0, alpha)
-                op_lbl = f"开:{op_ref:.2f}"
+                op_lbl = f"开:{op_ref:.{p_dec}f}"
 
             painter.setPen(QPen(col_op, line_w, Qt.PenStyle.DashLine))
             painter.drawLine(margin_left, int(y_op), margin_left + chart_w, int(y_op))
@@ -3752,12 +3756,12 @@ class SBCChartCanvas(QWidget):
             y_target = price_to_y(self.target_sell_min)
             painter.setPen(QPen(QColor("#00ff88"), 1, Qt.PenStyle.DashDotLine))
             painter.drawLine(margin_left, int(y_target), margin_left + chart_w, int(y_target))
-            right_axis_labels.append((y_target, f"目:{self.target_sell_min:.2f}", QColor("#00ff88")))
+            right_axis_labels.append((y_target, f"目:{self.target_sell_min:.{p_dec}f}", QColor("#00ff88")))
 
         # 🟡 最新 VWAP 标签 (保持在右侧显示)
-        if len(vwaps) > 0 and vwaps[-1] > 1.0:
+        if len(vwaps) > 0 and vwaps[-1] > min_valid_p:
             y_vwap = price_to_y(vwaps[-1])
-            right_axis_labels.append((y_vwap, f"均:{vwaps[-1]:.2f}", QColor("#ffd700")))
+            right_axis_labels.append((y_vwap, f"均:{vwaps[-1]:.{p_dec}f}", QColor("#ffd700")))
 
         if multi_vwap is not None:
             current_ref = {"1m": "1D", "5d": "5D", "10d": "10D"}.get(str(self.period_mode).lower())
@@ -3772,7 +3776,7 @@ class SBCChartCanvas(QWidget):
                 y_ref = price_to_y(float(value))
                 painter.setPen(QPen(QColor(color), 1, Qt.PenStyle.DotLine))
                 painter.drawLine(int(margin_left), int(y_ref), int(margin_left + chart_w), int(y_ref))
-                right_axis_labels.append((y_ref, f"{label}:{value:.2f}", QColor(color)))
+                right_axis_labels.append((y_ref, f"{label}:{value:.{p_dec}f}", QColor(color)))
 
         # 右侧价格标签按目标价位就近排布，避让现价胶囊与彼此，水平线仍留在真实价格位置。
         placed_right_y = list(reserved_right_y)
@@ -4908,26 +4912,28 @@ class SBCChartCanvas(QWidget):
             painter.drawLine(int(margin_left + chart_w * 0.50), int(y_supp_line), int(margin_left + chart_w), int(y_supp_line))
             right_axis_labels.append((y_supp_line, f"撑:{ch_supp_p:.2f}", QColor("#FF4444"), QFont("Microsoft YaHei", 7, QFont.Weight.Bold)))
 
+        k_dec = 3 if is_fund_or_etf(getattr(self, "code", "")) else 2
+        min_valid_kp = 0.001 if k_dec == 3 else 1.0
         # 8.3 翻转线 (rev_last) 右侧标签与短水平虚线
         if rev_last > 0 and min_p <= rev_last <= max_p:
             y_rev_line = k_to_y(rev_last)
             painter.setPen(QPen(QColor("#00FF88"), 1, Qt.PenStyle.DashLine))
             painter.drawLine(int(margin_left + chart_w * 0.50), int(y_rev_line), int(margin_left + chart_w), int(y_rev_line))
-            right_axis_labels.append((y_rev_line, f"转:{rev_last:.2f}", QColor("#00FF88"), QFont("Microsoft YaHei", 7, QFont.Weight.Bold)))
+            right_axis_labels.append((y_rev_line, f"转:{rev_last:.{k_dec}f}", QColor("#00FF88"), QFont("Microsoft YaHei", 7, QFont.Weight.Bold)))
 
         # 8.4 开盘基准线 (self.open_price) 右侧标签
         if self.open_price > 0 and min_p <= self.open_price <= max_p:
             y_op_line = k_to_y(self.open_price)
             painter.setPen(QPen(QColor("#FF4444"), 1, Qt.PenStyle.DashLine))
             painter.drawLine(int(margin_left + chart_w * 0.35), int(y_op_line), int(margin_left + chart_w), int(y_op_line))
-            right_axis_labels.append((y_op_line, f"开:{self.open_price:.2f}", QColor("#FF4444"), QFont("Microsoft YaHei", 7, QFont.Weight.Bold)))
+            right_axis_labels.append((y_op_line, f"开:{self.open_price:.{k_dec}f}", QColor("#FF4444"), QFont("Microsoft YaHei", 7, QFont.Weight.Bold)))
 
         # 8.5 止盈目标线 (self.target_sell_min) 右侧标签
         if self.target_sell_min > 0 and min_p <= self.target_sell_min <= max_p:
             y_tmin_line = k_to_y(self.target_sell_min)
             painter.setPen(QPen(QColor("#00FF88"), 1, Qt.PenStyle.DashDotLine))
             painter.drawLine(int(margin_left + chart_w * 0.35), int(y_tmin_line), int(margin_left + chart_w), int(y_tmin_line))
-            right_axis_labels.append((y_tmin_line, f"目:{self.target_sell_min:.2f}", QColor("#00FF88"), QFont("Microsoft YaHei", 7, QFont.Weight.Bold)))
+            right_axis_labels.append((y_tmin_line, f"目:{self.target_sell_min:.{k_dec}f}", QColor("#00FF88"), QFont("Microsoft YaHei", 7, QFont.Weight.Bold)))
 
         # 🌟 统一渲染右侧 Y 轴标签（带垂直防重叠智能微调）
         if right_axis_labels:
@@ -5248,7 +5254,7 @@ class SBCChartCanvas(QWidget):
         if len(closes) > 0 and closes[-1] > 0.01:
             last_p = float(closes[-1])
             y_last = k_to_y(last_p)
-            op_base = self.open_price if self.open_price > 1.0 else (opens[0] if len(opens) > 0 else last_p)
+            op_base = self.open_price if self.open_price > min_valid_kp else (opens[0] if len(opens) > 0 else last_p)
             pct_last = ((last_p - op_base) / op_base * 100.0) if op_base > 0 else 0.0
             col_last = QColor("#FF4444") if pct_last > 0 else (QColor("#00FF88") if pct_last < 0 else QColor("#A0AEC0"))
 
@@ -5267,7 +5273,7 @@ class SBCChartCanvas(QWidget):
 
             painter.setPen(QPen(QColor("#FFFFFF")))
             painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-            painter.drawText(int(margin_left + chart_w + 5), int(p_box_y + 12), f"{last_p:.2f}")
+            painter.drawText(int(margin_left + chart_w + 5), int(p_box_y + 12), f"{last_p:.{k_dec}f}")
 
         # 12. 🌟 顶层绘制通道标题与三轨大小高度 HUD 卡片 (置于最顶层，彻底杜绝任何被底层图元遮挡)
         if not getattr(self, "show_info_hud", True):
@@ -9546,8 +9552,9 @@ class SBCIntradayChartDialog(QWidget):
         else:
             sigs = list(state.get("signals", []))
 
-        t_min = op * 1.03 if op > 1.0 else 0.0
-        t_max = op * 1.05 if op > 1.0 else 0.0
+        min_valid_p = 0.001 if is_fund_or_etf(code) else 1.0
+        t_min = op * 1.03 if op > min_valid_p else 0.0
+        t_max = op * 1.05 if op > min_valid_p else 0.0
 
         # 分时/多日分时复用日线缓存；关闭叠加时不额外读取或提取通道指标。
         if mode in ("1m", "3d", "5d", "10d", "20d") and getattr(self, "_channel_overlay_enabled", True):
@@ -9590,19 +9597,19 @@ class SBCIntradayChartDialog(QWidget):
                     df_multi["volume"] = [v / 100.0 for v in running_volume]
 
             if not df_multi.empty:
-                if op <= 1.0:
+                if op <= min_valid_p:
                     if "date" in df_multi.columns:
                         latest_rows = df_multi[df_multi["date"].astype(str) == str(df_multi["date"].iloc[-1])]
                         op = float(latest_rows.iloc[0].get("open", p)) if not latest_rows.empty else float(df_multi.iloc[0].get("open", p))
                     else:
                         op = float(df_multi.iloc[0].get("open", p))
-                if p <= 1.0:
+                if p <= min_valid_p:
                     p = float(df_multi.iloc[-1].get("close", op))
-                if vw <= 1.0:
+                if vw <= min_valid_p:
                     vw = float(df_multi.iloc[-1].get("vwap", p))
-                if hi <= 1.0:
+                if hi <= min_valid_p:
                     hi = float(df_multi['high'].max()) if 'high' in df_multi.columns else p
-                if lo <= 1.0:
+                if lo <= min_valid_p:
                     lo = float(df_multi['low'].min()) if 'low' in df_multi.columns else p
             df_target = df_multi
 
@@ -9623,15 +9630,15 @@ class SBCIntradayChartDialog(QWidget):
                     df_kline = fetcher.fetch_kline_bars(code, category=mode, count=fetch_c, source=k_src, snapshot=snap)
 
             if not df_kline.empty:
-                if op <= 1.0:
+                if op <= min_valid_p:
                     op = float(df_kline.iloc[0].get("open", p))
-                if p <= 1.0:
+                if p <= min_valid_p:
                     p = float(df_kline.iloc[-1].get("close", op))
-                if vw <= 1.0:
+                if vw <= min_valid_p:
                     vw = float(df_kline.iloc[-1].get("close", p))
-                if hi <= 1.0:
+                if hi <= min_valid_p:
                     hi = float(df_kline['high'].max()) if 'high' in df_kline.columns else p
-                if lo <= 1.0:
+                if lo <= min_valid_p:
                     lo = float(df_kline['low'].min()) if 'low' in df_kline.columns else p
             df_target = df_kline
 
@@ -9678,16 +9685,16 @@ class SBCIntradayChartDialog(QWidget):
                         df_intraday = pd.DataFrame(rows).set_index("time")
 
             if df_intraday is not None and not df_intraday.empty:
-                if (op <= 1.0 or p <= 1.0):
-                    if op <= 1.0:
+                if (op <= min_valid_p or p <= min_valid_p):
+                    if op <= min_valid_p:
                         op = float(df_intraday.iloc[0].get("open", p))
-                    if p <= 1.0:
+                    if p <= min_valid_p:
                         p = float(df_intraday.iloc[-1].get("close", op))
-                    if hi <= 1.0:
+                    if hi <= min_valid_p:
                         hi = float(df_intraday['high'].max()) if 'high' in df_intraday.columns else p
-                    if lo <= 1.0:
+                    if lo <= min_valid_p:
                         lo = float(df_intraday['low'].min()) if 'low' in df_intraday.columns else p
-                    if vw <= 1.0:
+                    if vw <= min_valid_p:
                         vw = float(df_intraday.iloc[-1].get("vwap", p))
                     if amt <= 0:
                         amt = float(df_intraday.iloc[-1].get("amount", 0.0))
@@ -9760,6 +9767,10 @@ class SBCIntradayChartDialog(QWidget):
         if is_cancelled_func and is_cancelled_func():
             return {"is_cancelled": True}
         if is_timeline:
+            # 即使走分时回退通道，也尝试本地快速解析名称，避免 ETF/基金一直显示 个股_XXXXXX
+            cur_name = get_cached_stock_name(code)
+            if not cur_name or cur_name.startswith("个股_") or cur_name == code:
+                resolve_stock_name(code, allow_heavy=False)
             return payload
 
         # 网络元数据和策略均不阻塞首帧；UI 评分随后只读取此缓存。
@@ -9772,7 +9783,7 @@ class SBCIntradayChartDialog(QWidget):
                 self.engine.invalidate_listing_metadata(code)
         if is_cancelled_func and is_cancelled_func():
             return {"is_cancelled": True}
-        if mode == "1m" and n_bars and self.engine is not None and op > 1.0 and not custom_signals and not snap.get("price_is_indicative"):
+        if mode == "1m" and n_bars and self.engine is not None and op > min_valid_p and not custom_signals and not snap.get("price_is_indicative"):
             self.engine.hydrate_from_intraday_df(code, df_target, open_price=op)
             eval_res = self.engine.evaluate_seven_nodes(
                 code=code, current_time_str=datetime.now().strftime("%H:%M:%S"),
@@ -9877,8 +9888,14 @@ class SBCIntradayChartDialog(QWidget):
             name_color = "#38bdf8"
             name_weight = "bold"
 
-        op_str = f"{op:.2f}" if op > 0.001 else "--"
-        p_str = f"{cur_p:.2f}" if cur_p > 0.001 else "--"
+        p_dec = 3 if is_fund_or_etf(code_clean) else 2
+        op_str = f"{op:.{p_dec}f}" if op > 0.001 else "--"
+        p_str = f"{cur_p:.{p_dec}f}" if cur_p > 0.001 else "--"
+
+        if st_name and not st_name.startswith("个股_") and st_name != code_clean:
+            cur_wt = self.windowTitle()
+            if f"个股_{code_clean}" in cur_wt or f"【{code_clean} {code_clean}】" in cur_wt:
+                self.setWindowTitle(f"📈 【{code_clean} {st_name}】SBC 实盘分时走势与关键阶梯基准图")
 
         rich_text = (
             f"<span style='color: {name_color}; font-weight: {name_weight};'>📊 {code_clean} {st_name}</span> "

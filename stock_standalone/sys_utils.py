@@ -1100,8 +1100,8 @@ def _load_names_from_local_tdx() -> dict:
             if not os.path.isdir(hq):
                 continue
             market_prefixes = {
-                'shm.tnf': ('60', '68'),
-                'szm.tnf': ('00', '30'),
+                'shm.tnf': ('60', '68', '50', '51', '52', '56', '58'),
+                'szm.tnf': ('00', '30', '15', '16', '18'),
                 'bjm.tnf': ('43', '83', '87', '88', '92'),
             }
             for fn, prefixes in market_prefixes.items():
@@ -1419,7 +1419,7 @@ def resolve_stock_name(code_clean: str, *, cached_only: bool = False, allow_heav
     if code_clean.isdigit() and len(code_clean) == 6:
         import http.client
         import re
-        prefix = "sh" if code_clean.startswith("6") else ("bj" if code_clean.startswith(("8", "4", "9")) else "sz")
+        prefix = "sh" if code_clean.startswith(("6", "5")) else ("bj" if code_clean.startswith(("8", "4", "9")) else "sz")
         host = "hq.sinajs.cn"
         path = f"/list={prefix}{code_clean}"
         conn = None

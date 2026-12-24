@@ -902,15 +902,18 @@ class TDXGlobalCachePool:
             vw = float(r.get("vwap", p))
             cv = float(r.get("cum_vol_shares", 0.0))
             ca = float(r.get("cum_amt", 0.0))
+            is_fund = is_fund_or_etf(code) if code else False
+            vwap_digits = 3 if is_fund else 2
+            vwap_tol = 0.002 if is_fund else 0.02
             if not is_index and cv > 0 and ca > 0:
                 expected_vwap = ca / cv
-                if p * 0.5 <= expected_vwap <= p * 2.0 and abs(vw - expected_vwap) > max(0.02, expected_vwap * 0.001):
-                    vw = round(expected_vwap, 2)
+                if p * 0.5 <= expected_vwap <= p * 2.0 and abs(vw - expected_vwap) > max(vwap_tol, expected_vwap * 0.001):
+                    vw = round(expected_vwap, vwap_digits)
                     r["vwap"] = vw
                     repaired = True
             if p > 0 and (vw < p * 0.5 or vw > p * 2.0):
                 if cv > 0 and ca > 0:
-                    vw = round(ca / cv, 2)
+                    vw = round(ca / cv, vwap_digits)
                     if vw < p * 0.5 or vw > p * 2.0:
                         vw = p
                 else:
@@ -4228,7 +4231,10 @@ class TDXRealtimeFetcher:
         open_price = float(q.get("open", trade_price))
         high_price = float(q.get("high", trade_price))
         low_price = float(q.get("low", trade_price))
-        if low_price <= 1.0 or (trade_price > 5.0 and low_price < trade_price * 0.1):
+        is_fund = is_fund_or_etf(c_clean)
+        min_low = 0.0 if is_fund else 1.0
+        vwap_digits = 3 if is_fund else 2
+        if low_price <= min_low or (trade_price > 5.0 and low_price < trade_price * 0.1):
             low_price = trade_price if trade_price > 0 else (open_price if open_price > 0 else (last_close if last_close > 0 else 10.0))
         if high_price <= 0.0:
             high_price = trade_price if trade_price > 0 else (open_price if open_price > 0 else (last_close if last_close > 0 else 10.0))
@@ -4243,9 +4249,9 @@ class TDXRealtimeFetcher:
         if vol > 0 and amount > 0:
             calc_vwap = amount / (vol * 100.0)
             if trade_price > 0 and (trade_price * 0.7 <= calc_vwap <= trade_price * 1.3):
-                vwap = round(calc_vwap, 2)
+                vwap = round(calc_vwap, vwap_digits)
             else:
-                vwap = round((open_price + high_price + low_price + trade_price) / 4.0, 2) if open_price > 0 else trade_price
+                vwap = round((open_price + high_price + low_price + trade_price) / 4.0, vwap_digits) if open_price > 0 else trade_price
         else:
             vwap = trade_price if trade_price > 0 else open_price
 
@@ -4502,18 +4508,23 @@ class TDXRealtimeFetcher:
                 if (not bars or len(bars) < 30) and self._is_connected and self.api is not None:
                     try:
                         min_data = None
-                        if not is_idx:
+                        used_history_minute = False
+                        is_fund = is_fund_or_etf(c_clean)
+                        if not is_idx and not is_fund:
                             min_data = self.api.get_minute_time_data(mkt, c_clean)
                         if not min_data or len(min_data) < 30:
                             today_int = int(datetime.now().strftime("%Y%m%d"))
                             min_data = self.api.get_history_minute_time_data(mkt, c_target if is_idx else c_clean, today_int)
-                        
+                            used_history_minute = True
+
                         if min_data and len(min_data) >= 30:
+                            price_scale = 10.0 if (used_history_minute and is_fund) else 1.0
                             bars = []
                             today_prefix = datetime.now().strftime("%Y-%m-%d")
                             base_time = datetime.strptime(f"{today_prefix} 09:30", "%Y-%m-%d %H:%M")
                             for idx_m, md in enumerate(min_data):
-                                p_val = float(md.get("price", 0.0))
+                                raw_p = float(md.get("price", 0.0))
+                                p_val = round(raw_p / price_scale, 3) if price_scale > 1.0 else raw_p
                                 v_val = float(md.get("vol", 0.0))
                                 if p_val <= 0:
                                     continue
@@ -4557,6 +4568,9 @@ class TDXRealtimeFetcher:
 
                 # 整理标准字段
                 res_rows = []
+                is_fund = is_fund_or_etf(c_clean)
+                min_low = 0.0 if is_fund else 1.0
+                vwap_digits = 3 if is_fund else 2
                 tot_circ_shares = self.get_circulation_shares(c_clean)
                 cum_vol_shares = 0.0
                 cum_amt = 0.0
@@ -4568,7 +4582,7 @@ class TDXRealtimeFetcher:
                     op = float(r.get("open", p))
                     hp = float(r.get("high", p))
                     lp = float(r.get("low", p))
-                    if lp <= 1.0 or (p > 5.0 and lp < p * 0.1):
+                    if lp <= min_low or (p > 5.0 and lp < p * 0.1):
                         lp = p
 
                     vol_shares = float(r.get("vol", 0.0))
@@ -4587,7 +4601,7 @@ class TDXRealtimeFetcher:
                     if is_idx:
                         vw = round(cum_pv / cum_vol_shares, 2) if cum_vol_shares > 0 else p
                     elif cum_vol_shares > 0 and cum_amt > 0:
-                        vw = round(cum_amt / cum_vol_shares, 2)
+                        vw = round(cum_amt / cum_vol_shares, vwap_digits)
                     else:
                         vw = p
                     if p > 0 and (vw < p * 0.70 or vw > p * 1.30):
@@ -4990,6 +5004,9 @@ class TDXRealtimeFetcher:
                         return existing_df.copy()
 
                 today_records = []
+                is_fund = is_fund_or_etf(c_clean)
+                min_low = 0.0 if is_fund else 1.0
+                vwap_digits = 3 if is_fund else 2
                 date_short = latest_date[5:]
                 for r in today_records_raw:
                     t_str = str(r.get("time_str", ""))
@@ -4998,7 +5015,7 @@ class TDXRealtimeFetcher:
                     op = float(r.get("open", p))
                     hp = float(r.get("high", p))
                     lp = float(r.get("low", p))
-                    if lp <= 1.0 or (p > 5.0 and lp < p * 0.1):
+                    if lp <= min_low or (p > 5.0 and lp < p * 0.1):
                         lp = p
 
                     vol_shares = float(r.get("vol", 0.0))
@@ -5017,7 +5034,7 @@ class TDXRealtimeFetcher:
                     if is_idx:
                         vw = round(cum_pv / cum_vol_shares, 2) if cum_vol_shares > 0 else p
                     elif cum_vol_shares > 0 and cum_amt > 0:
-                        vw = round(cum_amt / cum_vol_shares, 2)
+                        vw = round(cum_amt / cum_vol_shares, vwap_digits)
                     else:
                         vw = p
 
@@ -5080,6 +5097,9 @@ class TDXRealtimeFetcher:
             hist_last_pv = 0.0
             today_date_identified = today_date_str
 
+            is_fund = is_fund_or_etf(c_clean)
+            min_low = 0.0 if is_fund else 1.0
+            vwap_digits = 3 if is_fund else 2
             for d_str, group in df_filtered.groupby("date_str"):
                 date_short = d_str[5:]
                 group_records = group.to_dict('records')
@@ -5092,7 +5112,7 @@ class TDXRealtimeFetcher:
                     op = float(r.get("open", p))
                     hp = float(r.get("high", p))
                     lp = float(r.get("low", p))
-                    if lp <= 1.0 or (p > 5.0 and lp < p * 0.1):
+                    if lp <= min_low or (p > 5.0 and lp < p * 0.1):
                         lp = p
 
                     vol_shares = float(r.get("vol", 0.0))
@@ -5111,7 +5131,7 @@ class TDXRealtimeFetcher:
                     if is_idx:
                         vw = round(cum_pv / cum_vol_shares, 2) if cum_vol_shares > 0 else p
                     elif cum_vol_shares > 0 and cum_amt > 0:
-                        vw = round(cum_amt / cum_vol_shares, 2)
+                        vw = round(cum_amt / cum_vol_shares, vwap_digits)
                     else:
                         vw = p
 
@@ -5157,7 +5177,7 @@ class TDXRealtimeFetcher:
                     row.update(cum_vol_shares=hist_last_vol, cum_amt=hist_last_amt,
                                vol=hist_last_vol / 100.0, volume=hist_last_vol / 100.0,
                                amount=hist_last_amt,
-                               vwap=round((hist_last_pv if is_idx else hist_last_amt) / hist_last_vol, 2)
+                               vwap=round((hist_last_pv if is_idx else hist_last_amt) / hist_last_vol, 2 if is_idx else vwap_digits)
                                if hist_last_vol > 0 else row["close"])
                 self.cache_pool.set_static_history_bars(
                     c_clean, days, hist_part_records, hist_last_vol, hist_last_amt, hist_last_pv,
@@ -5255,8 +5275,11 @@ class TDXRealtimeFetcher:
                             return pd.DataFrame()
                         continue
                     points = []
+                    # PyTDX 历史分时接口对所有标的均按 2 位小数解码，ETF/基金为 3 位小数（厘），需除以 10 还原真实价格。
+                    price_scale = 10.0 if is_fund_or_etf(code) else 1.0
                     for index, row in enumerate(rows[:240]):
-                        price = safe_float(row.get("price"))
+                        raw_price = safe_float(row.get("price"))
+                        price = round(raw_price / price_scale, 3) if price_scale > 1.0 else raw_price
                         if price <= 0:
                             continue
                         minute = 9 * 60 + 31 + index if index < 120 else 13 * 60 + 1 + index - 120
@@ -6123,7 +6146,10 @@ class TDXRealtimeFetcher:
             open_p = open_p_raw if open_p_raw > 0 else price
             high_p = float(q.get("high", price) or price)
             low_p = float(q.get("low", price) or price)
-            if low_p <= 1.0 or (price > 5.0 and low_p < price * 0.1):
+            is_fund = is_fund_or_etf(code_str)
+            min_low = 0.0 if is_fund else 1.0
+            vwap_digits = 3 if is_fund else 2
+            if low_p <= min_low or (price > 5.0 and low_p < price * 0.1):
                 low_p = price if price > 0 else (open_p if open_p > 0 else 10.0)
             last_close = float(q.get("last_close", price) or price)
             vol = float(q.get("vol", 0.0))       # 手
@@ -6158,9 +6184,9 @@ class TDXRealtimeFetcher:
             if vol > 0 and amount > 0:
                 calc_vwap = amount / (vol * 100.0)
                 if price > 0 and (price * 0.7 <= calc_vwap <= price * 1.3):
-                    vwap = round(calc_vwap, 2)
+                    vwap = round(calc_vwap, vwap_digits)
                 else:
-                    vwap = round((open_p + high_p + low_p + price) / 4.0, 2) if open_p > 0 else price
+                    vwap = round((open_p + high_p + low_p + price) / 4.0, vwap_digits) if open_p > 0 else price
             else:
                 vwap = price if price > 0 else open_p
 
@@ -6946,7 +6972,7 @@ class TDXRealtimeFetcher:
             amt = float(q.get("amount", 0.0))
             b1 = float(q.get("bid1", p))
             a1 = float(q.get("ask1", p))
-            vw = round(amt / (vol * 100.0), 2) if (vol > 0 and amt > 0) else None
+            vw = round(amt / (vol * 100.0), 3 if is_fund_or_etf(c) else 2) if (vol > 0 and amt > 0) else None
             
             # 涨跌幅
             pct = round((p - lc) / lc * 100.0, 2) if lc > 0 else 0.0
