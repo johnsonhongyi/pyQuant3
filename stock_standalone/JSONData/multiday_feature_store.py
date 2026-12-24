@@ -78,6 +78,56 @@ def clear_multiday_cache():
     logger.debug("MultiDay feature store cache cleared.")
 
 
+def _atomic_write_multiday_hdf(h5a, h5_path: str, df: pd.DataFrame) -> bool:
+    """进程锁保护下以 mode='w' 写临时文件并原子替换，彻底消除多日追加死空间膨胀。"""
+    import gc
+    import time as _time
+    os.makedirs(os.path.dirname(os.path.abspath(h5_path)), exist_ok=True)
+    tmp_path = f"{h5_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    lock_holder = None
+    replace_attempted = False
+    try:
+        lock_holder = h5a.SafeHDFStore(h5_path, mode='a')
+        lock_holder.close(release_lock=False)
+        with h5a._HDF_GLOBAL_LOCK:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            with pd.HDFStore(tmp_path, mode='w', complib='blosc', complevel=9) as tmp_store:
+                tmp_store.put(
+                    HDF5_TABLE_NAME,
+                    df,
+                    format='table',
+                    data_columns=['code', 'date'],
+                    complib='blosc',
+                    complevel=9,
+                )
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 1024:
+            logger.error(f"_atomic_write_multiday_hdf: invalid temp file {tmp_path}")
+            return False
+        replace_attempted = True
+        for attempt in range(10):
+            try:
+                os.replace(tmp_path, h5_path)
+                return True
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                gc.collect()
+                _time.sleep(min(0.25, 0.05 * (1.3 ** attempt)))
+        return False
+    except Exception as exc:
+        logger.error(f"_atomic_write_multiday_hdf failed for {h5_path}: {exc}")
+        if not replace_attempted and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        return False
+    finally:
+        if lock_holder is not None:
+            lock_holder._release_lock()
+
+
 def archive_daily_features(
     df_today: pd.DataFrame,
     max_days: Optional[int] = None,
@@ -258,13 +308,10 @@ def archive_daily_features(
         else:
             df_trimmed = df_combined.copy()
 
-        # 6. 原子写回 HDF5
-        with h5a.SafeHDFStore(h5_path, mode='a') as store:
-            if store is not None:
-                store.put(HDF5_TABLE_NAME, df_trimmed, format='table', data_columns=['code', 'date'])
-            else:
-                logger.error(f"archive_daily_features: failed to open SafeHDFStore at {h5_path}")
-                return False
+        # 6. 原子写回 HDF5（新建紧凑文件替换，避免 mode='a' 死空间累积）
+        if not _atomic_write_multiday_hdf(h5a, h5_path, df_trimmed):
+            logger.error(f"archive_daily_features: failed atomic write at {h5_path}")
+            return False
 
         # 7. 刷新内存单例缓存
         clear_multiday_cache()
@@ -498,10 +545,10 @@ def clean_and_repair_multiday_store(
                 df_existing = df_existing[~df_existing['date'].isin(invalid_dates)].copy()
                 res['cleaned_invalid_dates'] = invalid_dates
 
-        # 2. 写回清理后的合法交易日记录
-        with h5a.SafeHDFStore(h5_path, mode='a') as store:
-            if store is not None:
-                store.put(HDF5_TABLE_NAME, df_existing, format='table', data_columns=['code', 'date'])
+        # 2. 原子紧凑写回清理后的合法交易日记录
+        if not _atomic_write_multiday_hdf(h5a, h5_path, df_existing):
+            logger.error(f"clean_and_repair_multiday_store: failed atomic write at {h5_path}")
+            return res
         clear_multiday_cache()
 
         # 3. 如果开启了 sync_from_latest_close，且最新有效交易日存在

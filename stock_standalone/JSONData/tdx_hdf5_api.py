@@ -1127,65 +1127,10 @@ class SafeHDFStore(pd.HDFStore):
         if self.mode != 'r':
             try:
                 self.close(release_lock=False)
-                # super().__exit__ is omitted because it calls self.close() with release_lock=True,
-                # which would prematurely release the lock before the repack/compression process completes.
-                h5_size = int(os.path.getsize(self.fname) / 1e6)
-                if h5_size > 10:
-                    with timed_ctx("release_lock"):
-                        # ===== 压缩逻辑 =====
-                        # h5_size = int(os.path.getsize(self.fname) / 1e6)
-                        h5_size_limit =  h5_size*2 if h5_size > 10 else 10
-                        if self.fname_o.find('tdx_all_df') >= 0 or self.fname_o.find('sina_MultiIndex_data') >= 0:
-                            h5_size = 40 if h5_size < 40 else h5_size
-                            new_limit = ((h5_size / self.big_H5_Size_limit + 1) * self.big_H5_Size_limit) if h5_size > self.big_H5_Size_limit else self.big_H5_Size_limit
-                        else:
-                            new_limit = ((h5_size / self.big_H5_Size_limit + 1) * self.big_H5_Size_limit) if h5_size > self.big_H5_Size_limit else h5_size_limit
-                            
-                        read_ini_limit = cct.get_config_value(self.config_ini,self.fname_o,read=True)
-                        self.log.debug(f"fname: {self.fname} read_ini_limit:{read_ini_limit} h5_size: {h5_size} new_limit:{new_limit} big_limit: {self.big_H5_Size_limit} conf:{read_ini_limit}")
-                        # if (read_ini_limit is  None and h5_size > self.big_H5_Size_limit) or cct.get_config_value(self.config_ini, self.fname_o, h5_size, new_limit):
-                        config_status = cct.get_config_value(self.config_ini, self.fname_o, h5_size, new_limit)
-                        if cct.get_config_value(self.config_ini, self.fname_o, h5_size, new_limit):
-                            self.log.debug(f"to temp fname: {self.fname} read_ini_limit config_status: {config_status} to {self.temp_file}") 
-                            if os.path.exists(self.fname) and os.path.exists(self.temp_file):
-                                log.error(f"Remove tmp file exists: {self.temp_file}")
-                                os.remove(self.temp_file)
-                            back_path = os.getcwd()
-                            try:
-                                # 1️⃣ 原文件 → temp
-                                os.rename(self.fname, self.temp_file)
-                                # 2️⃣ 构造安全相对路径
-                                os.chdir(self.basedir)
-                                temp_rel = os.path.relpath(self.temp_file, self.basedir)
-                                fname_rel = os.path.relpath(self.fname, self.basedir)
-                                log.debug(f'basedir: {self.basedir} rename : {self.fname} to {self.temp_file} temp_rel: {temp_rel} fname_rel: {fname_rel}')
-
-                                pt_cmd = self.ptrepack_cmds % (self.complib, temp_rel, fname_rel)
-                                log.debug(f'pt_cmd: {pt_cmd}')
-
-                                p = subprocess.Popen(
-                                    pt_cmd, shell=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-                                )
-                                out = p.communicate()[0]
-
-                                if p.returncode != 0:
-                                    raise RuntimeError(f"ptrepack failed: {out}")
-
-                                # 3️⃣ 成功：删除 temp
-                                if os.path.exists(self.temp_file):
-                                    os.remove(self.temp_file)
-
-                            except Exception as e:
-                                log.error(f"ptrepack exception: {e}")
-
-                                # 🔥 关键：回滚
-                                if os.path.exists(self.temp_file) and not os.path.exists(self.fname):
-                                    os.rename(self.temp_file, self.fname)
-
-                            finally:
-                                os.chdir(back_path)
-
+                # Note: Implicit subprocess ptrepack + os.chdir() in __exit__ is intentionally
+                # disabled because os.chdir() mutates process-wide CWD across multithreaded
+                # TK/ATS workers and os.rename() transiently hides live H5 files from readers.
+                # Space compaction is handled atomically inside write_hdf_db() and repack_hdf_db().
             finally:
                 with timed_ctx("release_lock"):
                     self._release_lock()
@@ -2167,71 +2112,111 @@ def put_table_safe_src(h5, table, df, *,
             data_columns=index_col
         )
 
+def _is_distinct_temp_path(temp_path, live_path):
+    """Safety guard: ensure a temp file path never aliases the live HDF5 file."""
+    return os.path.normcase(os.path.abspath(temp_path)) != os.path.normcase(os.path.abspath(live_path))
+
+
+def _measure_h5_live_bytes(fname_path):
+    """Read-only HDF5 metadata scan returning total live leaf bytes on disk (or None)."""
+    try:
+        import tables
+        with tables.open_file(fname_path, mode='r') as h5:
+            return sum(getattr(n, 'size_on_disk', 0) for n in h5.walk_nodes('/', 'Leaf'))
+    except Exception as exc:
+        log.debug(f"[HDF-BLOAT-CHECK] Unable to inspect live bytes for {fname_path}: {exc}")
+        return None
+
+
+def _compact_copy_sibling_nodes(src_path, dst_path, skip_table=None):
+    """Copy all top-level HDF5 nodes (except `skip_table` when set) into a fresh file.
+
+    Returns the sorted list of copied top-level node names and verifies completeness.
+    """
+    import tables
+    skip_name = str(skip_table).lstrip('/') if skip_table is not None else None
+    copied_names = []
+    expected_names = []
+    with tables.open_file(src_path, mode='r') as src, tables.open_file(dst_path, mode='w') as dst:
+        for child in src.root._f_iter_nodes():
+            name = child._v_name
+            if skip_name is not None and name == skip_name:
+                continue
+            expected_names.append(name)
+            src.copy_node(child, newparent=dst.root, recursive=True)
+            copied_names.append(name)
+        dst_names = sorted(c._v_name for c in dst.root._f_iter_nodes())
+        if sorted(expected_names) != dst_names:
+            raise RuntimeError(
+                f"HDF compact copy node mismatch: expected={sorted(expected_names)} got={dst_names}"
+            )
+    return sorted(copied_names)
+
+
 def repack_hdf_db(fname, complib='blosc'):
     """
-    通过 ptrepack 释放 HDF5 空间。
-    基于 SafeHDFStore 的配置进行重排。
+    进程内原子压缩重排 HDF5（零 os.chdir、零外部 ptrepack 依赖、不隐藏原文件），
+    兼容多线程 TK/ATS 与 Nuitka 打包环境。
     """
     fname_path = cct.get_ramdisk_path(fname)
     if not os.path.exists(fname_path):
         return False
-        
-    basedir = os.path.dirname(os.path.abspath(fname_path))
-    temp_file = fname_path + '_repack_tmp'
-    back_path = os.getcwd()
-    
-    # 构造命令模板 (参照 SafeHDFStore.__init__)
-    # ptrepack_cmds = "ptrepack --overwrite-nodes --chunkshape=auto --alignment=1024 --complevel=9 --complib=%s %s %s"
-    
+
+    temp_file = f"{fname_path}.repack.{os.getpid()}.{threading.get_ident()}"
+    lock_holder = None
     try:
-        # 1. 准备临时文件 (Windows rename 往往需要先关闭所有句柄，此处假设调用者已关闭)
-        if os.path.exists(temp_file):
-            os.remove(temp_file)
-        os.rename(fname_path, temp_file)
-        
-        # 2. 切换目录以执行相对路径命令 (安全性)
-        os.chdir(basedir)
-        temp_rel = os.path.relpath(temp_file, basedir)
-        fname_rel = os.path.relpath(fname_path, basedir)
-        
-        pt_cmd = "ptrepack --overwrite-nodes --chunkshape=auto --complevel=9 --complib=%s %s %s" % (complib, temp_rel, fname_rel)
-        log.info(f'[HDF-REPACK] Executing: {pt_cmd}')
-        
-        p = subprocess.Popen(
-            pt_cmd, shell=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            universal_newlines=True
-        )
-        out, _ = p.communicate()
-        
-        if p.returncode != 0:
-            log.error(f"[HDF-REPACK] ptrepack failed: {out}")
-            # 失败回滚
-            if os.path.exists(temp_file) and not os.path.exists(fname_path):
-                os.rename(temp_file, fname_path)
-            return False
-            
-        # 3. 成功则清理
-        if os.path.exists(temp_file):
-            os.remove(temp_file)
-        
-        old_size = os.path.getsize(temp_file if os.path.exists(temp_file) else fname_path) # 逻辑简化
+        old_size = os.path.getsize(fname_path)
+        lock_holder = SafeHDFStore(fname, mode='r')
+        lock_holder.close(release_lock=False)
+
+        with _HDF_GLOBAL_LOCK:
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
+            copied = _compact_copy_sibling_nodes(fname_path, temp_file, skip_table=None)
+
+        if not os.path.exists(temp_file) or os.path.getsize(temp_file) <= 1024:
+            raise RuntimeError(f"Repacked temp file invalid: {temp_file}")
+
+        replaced = False
+        last_err = None
+        for r in range(10):
+            try:
+                if 'sina_MultiIndex_data' in str(fname):
+                    with _SINA_MI_LOCK:
+                        os.replace(temp_file, fname_path)
+                else:
+                    os.replace(temp_file, fname_path)
+                replaced = True
+                break
+            except Exception as re_err:
+                last_err = re_err
+                gc.collect()
+                time.sleep(min(0.25, 0.05 * (1.3 ** r)))
+
+        if not replaced:
+            raise RuntimeError(f"Failed to replace {fname_path} after repack: {last_err}")
+
         new_size = os.path.getsize(fname_path)
         norm_file = os.path.normcase(os.path.abspath(fname_path))
         with _HDF_GLOBAL_LOCK:
             _HDF_PRUNE_CHECK_STATE.pop(norm_file, None)
-        log.info(f"✅ [HDF-REPACK] Success: {fname} physical size optimized.")
+        log.info(
+            f"✅ [HDF-REPACK] Success: {fname} {old_size / (1024 * 1024):.2f}MB -> "
+            f"{new_size / (1024 * 1024):.2f}MB (nodes={len(copied)})"
+        )
         return True
-        
+
     except Exception as e:
         log.error(f"[HDF-REPACK] Error: {e}")
-        # 严重错误回滚
-        if os.path.exists(temp_file) and not os.path.exists(fname_path):
-            try: os.rename(temp_file, fname_path)
-            except: pass
+        if os.path.exists(temp_file):
+            try:
+                os.remove(temp_file)
+            except Exception:
+                pass
         return False
     finally:
-        os.chdir(back_path)
+        if lock_holder is not None:
+            lock_holder._release_lock()
 
 sina_MultiIndex_SCHEMA = {
     'columns': ['high','low','close','volume','lastbuy','llastp','open','vol','amount'],
@@ -2353,14 +2338,13 @@ def repair_sina_multiindex_file(fname=None, table=None):
         write_hdf_db(fname, df, table=t, MultiIndex=True, rewrite=True)
         log.debug(f"✅ [REPAIR] Table {t} finalized. Rows: {len(df)}")
 
-    # 4. 物理裁切与压缩 (ptrepack)
+    # 4. 物理裁切与压缩 (进程内原子重排)
     fpath = cct.get_ramdisk_path(fname)
     if os.path.exists(fpath):
         fsize_mb = os.path.getsize(fpath) / 1e6
         if fsize_mb > SINA_MULTIINDEX_LIMIT:
-            log.warning(f"🚀 [REPAIR] File size {fsize_mb:.1f}MB exceeds limit {SINA_MULTIINDEX_LIMIT}MB. Triggering ptrepack...")
-            with SafeHDFStore(fname) as store:
-                store.write_status = True  # 强制标记以触发 __exit__ 中的压缩
+            log.warning(f"🚀 [REPAIR] File size {fsize_mb:.1f}MB exceeds limit {SINA_MULTIINDEX_LIMIT}MB. Triggering atomic repack...")
+            repack_hdf_db(fname, complib='blosc')
     
     log.debug(f"✨ [REPAIR] Overall repair for {fname} complete.")
 
@@ -2566,6 +2550,7 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
         skipped_prune_state = None
         write_base_version = None
         committed_version = None
+        replace_attempted = False
         
         # 1. 容灾自愈与强力清场
         with _HDF_GLOBAL_LOCK:
@@ -2689,9 +2674,40 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                                     truncated_df = pd.concat(result).sort_index(level=idx_names)
 
                                 # --- 5. 写入 ---
-                                # 保留兄弟表及文件元数据，只重写需要裁切的目标表。
-                                shutil.copy2(fname_path, temp_fname)
-                                with pd.HDFStore(temp_fname, mode='a', complib=complib) as tmp_h5:
+                                # 直接重建紧凑临时文件并保留兄弟表，消除裁切后的死空间与 2x 临时体积峰值。
+                                prune_skip_name = str(table).lstrip('/')
+                                prune_mode = 'a'
+                                prune_only_one = True
+                                try:
+                                    with SafeHDFStore(fname, mode='r') as test_store:
+                                        p_keys = list(test_store.keys())
+                                        if len(p_keys) > 1 or (len(p_keys) == 1 and ('/' + prune_skip_name) not in p_keys):
+                                            prune_only_one = False
+                                except Exception:
+                                    prune_only_one = False
+
+                                if prune_only_one:
+                                    prune_mode = 'w'
+                                elif '/' not in prune_skip_name and _is_distinct_temp_path(temp_fname, fname_path):
+                                    try:
+                                        if os.path.exists(temp_fname):
+                                            os.remove(temp_fname)
+                                        _compact_copy_sibling_nodes(fname_path, temp_fname, prune_skip_name)
+                                        prune_mode = 'a'
+                                    except Exception as pce:
+                                        log.warning(f"[HDF-TRUNCATE] Sibling compact copy failed, falling back to copy2: {pce}")
+                                        if os.path.exists(temp_fname) and _is_distinct_temp_path(temp_fname, fname_path):
+                                            try:
+                                                os.remove(temp_fname)
+                                            except Exception:
+                                                pass
+                                        shutil.copy2(fname_path, temp_fname)
+                                        prune_mode = 'a'
+                                else:
+                                    shutil.copy2(fname_path, temp_fname)
+                                    prune_mode = 'a'
+
+                                with pd.HDFStore(temp_fname, mode=prune_mode, complib=complib) as tmp_h5:
                                     put_table_safe(tmp_h5, table, truncated_df,
                                                    MultiIndex=MultiIndex,
                                                    rewrite=True,
@@ -2725,6 +2741,8 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
 
                 # --- 模式 B: 常规快速追加 (Copy -> Append) ---
                 if not needs_prune:
+                    skip_name = str(table).lstrip('/')
+                    norm_table_key = '/' + skip_name
                     only_one_table = True
                     if os.path.exists(fname_path):
                         try:
@@ -2733,14 +2751,52 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                             # 防止在 Windows 环境下与其他正在写盘的进程冲突导致 PermissionError 误置 only_one_table
                             with SafeHDFStore(fname, mode='r') as test_store:
                                 keys = list(test_store.keys())
-                                if len(keys) > 1 or (len(keys) == 1 and ('/' + table) not in keys):
+                                if len(keys) > 1 or (len(keys) == 1 and norm_table_key not in keys):
                                     only_one_table = False
                         except Exception:
                             only_one_table = False
 
-                    use_write_mode = (not MultiIndex) and only_one_table
+                    use_write_mode = ((not MultiIndex) or rewrite) and only_one_table
+                    compact_rebuilt = False
                     if not use_write_mode and os.path.exists(fname_path):
-                        shutil.copy2(fname_path, temp_fname)
+                        if ((not MultiIndex) or rewrite) and ('/' not in skip_name) and _is_distinct_temp_path(temp_fname, fname_path):
+                            try:
+                                file_bytes = os.path.getsize(fname_path)
+                                live_bytes = _measure_h5_live_bytes(fname_path)
+                                needs_compact_rebuild = (
+                                    (MultiIndex and rewrite)
+                                    or (
+                                        live_bytes is not None
+                                        and (
+                                            (file_bytes > 1024 * 1024 and file_bytes > live_bytes * 1.8)
+                                            or (file_bytes > 10 * 1024 * 1024 and file_bytes > live_bytes * 1.3)
+                                        )
+                                    )
+                                )
+                                if needs_compact_rebuild:
+                                    if os.path.exists(temp_fname):
+                                        os.remove(temp_fname)
+                                    _compact_copy_sibling_nodes(fname_path, temp_fname, skip_name)
+                                    compact_rebuilt = True
+                                    log.warning(
+                                        f"⚡ [HDF-COMPACT] Rebuilding bloated multi-table file {fname} "
+                                        f"(file={file_bytes / (1024 * 1024):.2f}MB, "
+                                        f"live={(live_bytes or 0) / (1024 * 1024):.2f}MB, "
+                                        f"replace=/{skip_name})"
+                                    )
+                            except Exception as ce:
+                                log.warning(
+                                    f"[HDF-COMPACT] Sibling node copy failed for {fname}, "
+                                    f"falling back to copy2+append: {ce}"
+                                )
+                                compact_rebuilt = False
+                                if os.path.exists(temp_fname) and _is_distinct_temp_path(temp_fname, fname_path):
+                                    try:
+                                        os.remove(temp_fname)
+                                    except Exception:
+                                        pass
+                        if not compact_rebuilt:
+                            shutil.copy2(fname_path, temp_fname)
                     
                     try:
                         if MultiIndex:
@@ -2790,6 +2846,7 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
 
             # --- 阶段 2: 安全替换原文件 ---
             if os.path.exists(temp_fname) and os.path.getsize(temp_fname) > 1024:
+                replace_attempted = True
                 success = False
                 max_retry = 15  # ⚡ 升级重试次数至 15 次，动态平滑覆盖读操作
                 for r in range(max_retry):
@@ -2899,8 +2956,16 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
                 
         except Exception as e:
             log.exception(f"❌ HDF Write failure: {e}")
-            # 只有在非替换阶段发生错误时，才尝试清理 temp_fname
-            # 实际上在 replace 逻辑里我们已经有了 return False 保护
+            # 替换阶段前失败时及时清理半成品临时文件（严禁误删与主文件同路径目标），避免 RAMDisk 残留孤儿 .tmp
+            if (
+                not replace_attempted
+                and os.path.exists(temp_fname)
+                and _is_distinct_temp_path(temp_fname, fname_path)
+            ):
+                try:
+                    os.remove(temp_fname)
+                except Exception:
+                    pass
             return False
         finally:
             if lock_holder is not None:
