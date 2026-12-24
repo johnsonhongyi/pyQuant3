@@ -472,3 +472,308 @@ def test_tk_and_ats_auto_ledger_daemon_markers():
     ats_src = Path("ats/ui/main_window.py").read_text(encoding="utf-8")
     assert "start_ledger_maintenance_daemon(" in tk_src
     assert "QTimer.singleShot(3000, self._run_ledger_maintenance_async)" in ats_src
+
+
+def _make_sample_cc_payload():
+    return {
+        "regime": {
+            "regime_light": "RED_DEFENSE",
+            "regime_label": "🔴 主杀/诱多防御期",
+            "up_count": 2683,
+            "down_count": 2672,
+            "temperature": 50.1,
+            "consecutive_down_days": 0,
+            "recent3_big_gain": {"gap_down_rate": 0.453, "kill3_rate": 0.329, "avg_t1_close": -0.93},
+            "action_guidance": "冻结追涨突破",
+            "route_stats": [
+                {
+                    "route_id": "hot_pool:FIRST_OBSERVER",
+                    "label_cn": "热榜初现趋势",
+                    "sample_count": 2744,
+                    "gap_down_rate": 0.283,
+                    "kill3_rate": 0.141,
+                    "bull_trap_rate": 0.075,
+                    "win_rate": 0.432,
+                    "avg_t1_open": -0.05,
+                    "avg_t1_high": 2.18,
+                    "avg_t1_close": -0.18,
+                    "avg_t3_close": -0.53,
+                    "auto_gate": "DOWNWEIGHT",
+                }
+            ],
+        },
+        "holdings": [
+            {
+                "source_label": "交易记录",
+                "code": "300014",
+                "name": "亿纬锂能",
+                "buy_date": "2026-12-21",
+                "cost_price": 40.67,
+                "current_price": 40.39,
+                "pnl_pct": -0.69,
+                "max_pnl_pct": 2.1,
+                "giveback_pct": 2.8,
+                "status_code": "HOLD",
+                "status_label": "🟢 结构完好·持有",
+                "action_hint": "低于VWAP留意支撑",
+                "invalid_price": 39.20,
+            },
+            {
+                "source_label": "交易记录",
+                "code": "300033",
+                "name": "同花顺",
+                "buy_date": "2026-12-18",
+                "cost_price": 194.23,
+                "current_price": 194.23,
+                "pnl_pct": -0.28,
+                "max_pnl_pct": 2.3,
+                "giveback_pct": 2.6,
+                "status_code": "HOLD",
+                "status_label": "🟢 结构完好·持有",
+                "action_hint": "站稳结构",
+                "invalid_price": 193.00,
+            },
+        ],
+        "buyable": {
+            "allowed_count": 2,
+            "blocked_count": 100,
+            "rows": [
+                {
+                    "code": "000795",
+                    "name": "英洛华",
+                    "buy_style": "承接低吸",
+                    "buyable_status": "可买",
+                    "room_to_limit_pct": 5.3,
+                    "trigger_price": 10.56,
+                    "current_price": 10.56,
+                    "day_pct": 4.66,
+                    "vwap_bias_pct": 3.83,
+                    "post_trigger_pct": 0.0,
+                    "invalid_price": 10.12,
+                    "gate_status": "WARN",
+                    "gate_reason": "轻仓试错",
+                    "reason": "承接良好",
+                },
+                {
+                    "code": "688556",
+                    "name": "高测股份",
+                    "buy_style": "主线起爆",
+                    "buyable_status": "可买",
+                    "room_to_limit_pct": 11.3,
+                    "trigger_price": 8.50,
+                    "current_price": 8.50,
+                    "day_pct": 8.70,
+                    "vwap_bias_pct": 0.83,
+                    "post_trigger_pct": 0.0,
+                    "invalid_price": 8.39,
+                    "gate_status": "WARN",
+                    "gate_reason": "轻仓试错",
+                    "reason": "放量起爆",
+                },
+            ],
+        },
+        "alerts": [
+            {
+                "time_str": "10:05:12",
+                "source": "潮汐捕手",
+                "code": "000795",
+                "name": "英洛华",
+                "priority_tier": "P1_ACTION",
+                "trigger_price": 10.56,
+                "live_price": 10.60,
+                "post_pct": 0.38,
+                "delivery_status": "DELIVERED",
+                "voice_text": "潮汐捕手 英洛华 承接低吸",
+            },
+            {
+                "time_str": "10:06:01",
+                "source": "潮汐捕手",
+                "code": "688556",
+                "name": "高测股份",
+                "priority_tier": "P1_ACTION",
+                "trigger_price": 8.50,
+                "live_price": 8.52,
+                "post_pct": 0.24,
+                "delivery_status": "DELIVERED",
+                "voice_text": "潮汐捕手 高测股份 主线起爆",
+            },
+        ],
+    }
+
+
+def test_command_center_click_keynav_sbc_and_context_menu_detail(tmp_path: Path):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.command_center_dialog import CommandCenterDialog
+
+    app = QApplication.instance() or QApplication([])
+    layout_p = tmp_path / "cc_layout.json"
+    ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=tmp_path / "mp.db")
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
+
+    dlg = CommandCenterDialog(
+        root_dir=tmp_path,
+        layout_config_path=layout_p,
+        evaluator=ev,
+        ledger=ledger,
+        auto_start_timer=False,
+    )
+    linked: list[tuple[str, str]] = []
+    sbcs: list[tuple[str, str]] = []
+    details: list[tuple[str, str]] = []
+    dlg.code_selected.connect(lambda c, n: linked.append((c, n)))
+    dlg.open_sbc_requested.connect(lambda c, n: sbcs.append((c, n)))
+    dlg.open_detail_requested.connect(lambda c, n: details.append((c, n)))
+
+    dlg.show()
+    app.processEvents()
+    payload = _make_sample_cc_payload()
+    dlg._apply_payload(payload)
+    app.processEvents()
+
+    # 1. 单击持仓表、可买表、报警表均触发联动而非打开详情
+    dlg.tbl_holdings.cellClicked.emit(0, 1)
+    dlg.tbl_buyable.cellClicked.emit(0, 0)
+    dlg.tbl_alerts.cellClicked.emit(0, 2)
+    assert linked == [("300014", "亿纬锂能"), ("000795", "英洛华"), ("000795", "英洛华")]
+    assert details == []
+
+    # 2. 键盘上下键切行触发上下联动，且不重复双发
+    linked.clear()
+    dlg.tbl_holdings.setCurrentCell(0, 1)
+    app.processEvents()
+    linked.clear()
+    QTest.keyClick(dlg.tbl_holdings, Qt.Key.Key_Down)
+    app.processEvents()
+    assert linked == [("300033", "同花顺")]
+
+    linked.clear()
+    QTest.keyClick(dlg.tbl_holdings, Qt.Key.Key_Up)
+    app.processEvents()
+    assert linked == [("300014", "亿纬锂能")]
+
+    # 3. 双击保持打开 SBC 不变
+    dlg.tbl_holdings.cellDoubleClicked.emit(1, 1)
+    assert sbcs == [("300033", "同花顺")]
+
+    # 4. 右键菜单包含「查看...个股详情」并发射 open_detail_requested
+    for builder, expected in (
+        (lambda: dlg._build_holdings_context_menu(1), ("300033", "同花顺")),
+        (lambda: dlg._build_buyable_context_menu(0), ("000795", "英洛华")),
+        (lambda: dlg._build_alerts_context_menu(1), ("688556", "高测股份")),
+    ):
+        details.clear()
+        menu = builder()
+        assert menu is not None
+        detail_acts = [a for a in menu.actions() if "个股详情" in a.text()]
+        assert len(detail_acts) == 1
+        detail_acts[0].trigger()
+        assert details == [expected]
+
+    # 5. 二次刷新保持选中行且不误发 code_selected
+    dlg.tbl_holdings.selectRow(1)
+    dlg.tbl_holdings.setCurrentCell(1, 1)
+    app.processEvents()
+    linked.clear()
+    dlg._apply_payload(payload)
+    app.processEvents()
+    assert dlg.tbl_holdings.currentRow() == 1
+    assert linked == []
+
+    # 6. 静态核验 main_window.py 信号接线
+    mw_src = Path("ats/ui/main_window.py").read_text(encoding="utf-8")
+    assert "dlg.code_selected.connect(self.link_stock)" in mw_src
+    assert "dlg.open_sbc_requested.connect(self.open_sbc_for_stock)" in mw_src
+    assert "dlg.open_detail_requested.connect(self.on_stock_clicked)" in mw_src
+
+    dlg.close()
+    app.processEvents()
+
+
+def test_command_center_compact_columns_and_header_persistence(tmp_path: Path):
+    import json
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.command_center_dialog import CommandCenterDialog
+    from ats.ui.styles import flush_config_writer
+
+    app = QApplication.instance() or QApplication([])
+    ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=tmp_path / "mp.db")
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
+
+    # 1. 旧版 100px 占位配置应自动升级为极窄默认列，并在有数据后完成一次自动适配
+    layout_placeholder = tmp_path / "cc_placeholder.json"
+    layout_placeholder.write_text(json.dumps({
+        "geometry": [10, 10, 1380, 820],
+        "hold_widths": [100] * 10,
+        "buy_widths": [100] * 12,
+        "route_widths": [100] * 11 + [242],
+        "alert_widths": [100] * 9 + [432],
+    }), encoding="utf-8")
+
+    dlg1 = CommandCenterDialog(
+        root_dir=tmp_path,
+        layout_config_path=layout_placeholder,
+        evaluator=ev,
+        ledger=ledger,
+        auto_start_timer=False,
+    )
+    dlg1.show()
+    app.processEvents()
+    dlg1._apply_payload(_make_sample_cc_payload())
+    app.processEvents()
+
+    cost_w = dlg1.tbl_holdings.columnWidth(4)
+    vwap_w = dlg1.tbl_buyable.columnWidth(7)
+    code_w = dlg1.tbl_buyable.columnWidth(0)
+    assert 50 <= cost_w <= 80
+    assert 60 <= vwap_w <= 88
+    assert code_w < 100
+
+    # 2. 用户手动调整列宽并关闭，重开后应精准恢复且不被自动适配覆盖
+    dlg1.tbl_holdings.setColumnWidth(4, 117)
+    dlg1.tbl_buyable.setColumnWidth(7, 123)
+    app.processEvents()
+    dlg1.close()
+    flush_config_writer(timeout_sec=2.0)
+    app.processEvents()
+
+    dlg2 = CommandCenterDialog(
+        root_dir=tmp_path,
+        layout_config_path=layout_placeholder,
+        evaluator=ev,
+        ledger=ledger,
+        auto_start_timer=False,
+    )
+    dlg2.show()
+    app.processEvents()
+    dlg2._apply_payload(_make_sample_cc_payload())
+    app.processEvents()
+
+    assert dlg2.tbl_holdings.columnWidth(4) == 117
+    assert dlg2.tbl_buyable.columnWidth(7) == 123
+    dlg2.close()
+    flush_config_writer(timeout_sec=2.0)
+    app.processEvents()
+
+    # 3. 旧版用户已手动调整过的非占位宽度应在迁移时无损保留
+    layout_custom = tmp_path / "cc_custom_legacy.json"
+    custom_hold = [72, 64, 80, 88, 91, 70, 68, 110, 120, 205]
+    layout_custom.write_text(json.dumps({
+        "geometry": [10, 10, 1380, 820],
+        "hold_widths": custom_hold,
+    }), encoding="utf-8")
+    dlg3 = CommandCenterDialog(
+        root_dir=tmp_path,
+        layout_config_path=layout_custom,
+        evaluator=ev,
+        ledger=ledger,
+        auto_start_timer=False,
+    )
+    dlg3.show()
+    app.processEvents()
+    assert dlg3.tbl_holdings.columnWidth(4) == 91
+    assert dlg3.tbl_holdings.columnWidth(0) == 72
+    dlg3.close()
+    flush_config_writer(timeout_sec=2.0)
+    app.processEvents()

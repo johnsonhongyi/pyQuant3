@@ -9846,8 +9846,9 @@ class ATSMainWindow(QMainWindow):
                     live_df_provider=lambda: getattr(self, 'current_df', None),
                     catcher_engine=catcher,
                 )
-                dlg.code_selected.connect(self.on_stock_clicked)
+                dlg.code_selected.connect(self.link_stock)
                 dlg.open_sbc_requested.connect(self.open_sbc_for_stock)
+                dlg.open_detail_requested.connect(self.on_stock_clicked)
                 self._command_center_dlg = dlg
             dlg.show()
             dlg.raise_()

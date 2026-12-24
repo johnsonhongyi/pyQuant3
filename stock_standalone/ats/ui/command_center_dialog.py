@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -92,6 +92,95 @@ _ROUTE_HEADERS = [
 _ALERT_HEADERS = [
     "时间", "来源", "代码", "名称", "分级", "触发价", "现价", "报后%", "状态", "播报文案 / 理由",
 ]
+
+# 四张表的默认极窄列宽、最小列宽与自动适配上限（不传给 setup_header_persistence.max_widths，以免限制用户手动拉宽）
+_TABLE_COL_SPECS: Dict[str, Dict[str, Any]] = {
+    "holdings": {
+        "config_key": "cc_holdings_header_v1",
+        "legacy_key": "hold_widths",
+        "default": [62, 56, 64, 76, 60, 60, 58, 92, 108, 175],
+        "min": [48, 48, 52, 68, 54, 54, 50, 80, 86, 120],
+        "max": {0: 84, 1: 72, 2: 90, 3: 92, 4: 78, 5: 78, 6: 76, 7: 124, 8: 145},
+    },
+    "buyable": {
+        "config_key": "cc_buyable_header_v1",
+        "legacy_key": "buy_widths",
+        "default": [56, 64, 64, 84, 56, 56, 58, 68, 54, 56, 56, 160],
+        "min": [48, 52, 54, 72, 50, 50, 50, 62, 48, 50, 50, 110],
+        "max": {0: 72, 1: 88, 2: 88, 3: 110, 4: 74, 5: 74, 6: 74, 7: 84, 8: 72, 9: 74, 10: 76},
+    },
+    "routes": {
+        "config_key": "cc_routes_header_v1",
+        "legacy_key": "route_widths",
+        "default": [165, 96, 54, 58, 68, 58, 58, 62, 62, 62, 62, 84],
+        "min": [120, 76, 44, 48, 60, 48, 48, 52, 52, 52, 52, 68],
+        "max": {0: 240, 1: 140, 2: 76, 3: 76, 4: 86, 5: 76, 6: 76, 7: 80, 8: 80, 9: 80, 10: 80},
+    },
+    "alerts": {
+        "config_key": "cc_alerts_header_v1",
+        "legacy_key": "alert_widths",
+        "default": [78, 82, 56, 66, 78, 58, 58, 58, 76, 360],
+        "min": [64, 64, 48, 52, 64, 50, 50, 50, 60, 160],
+        "max": {0: 110, 1: 120, 2: 72, 3: 90, 4: 100, 5: 76, 6: 76, 7: 76, 8: 100},
+    },
+}
+
+
+def _is_legacy_placeholder_widths(ws: Any, col_count: int) -> bool:
+    """判定旧版列宽列表是否为 Qt 默认的 100px 占位宽度（最后一列可能因 stretchLastSection 不同）。"""
+    if not isinstance(ws, list) or len(ws) != col_count or col_count < 3:
+        return True
+    try:
+        vals = [int(w) for w in ws]
+    except Exception:
+        return True
+    if any(w < 24 for w in vals):
+        return True
+    # 前 col_count - 1 列全部等于 100 即视为未手动调整过的旧版占位快照
+    return all(w == 100 for w in vals[:-1])
+
+
+class _NoHAutoScrollTableWidget(QTableWidget):
+    """禁止点击右侧宽列或切换行时 Qt 自动横向跳动裁切左侧代码列，同时保留纵向滚动与手动横滚。"""
+
+    def scrollTo(self, index, hint=QAbstractItemView.ScrollHint.EnsureVisible):
+        hbar = self.horizontalScrollBar()
+        saved_h = hbar.value() if hbar is not None else 0
+        super().scrollTo(index, hint)
+        if hbar is not None and hbar.value() != saved_h:
+            hbar.setValue(saved_h)
+
+
+class _CommandTableKeyNavFilter(QObject):
+    """键盘上下键/翻页键移动选中行后延迟一拍联动，防止自动刷新期间 currentCellChanged 被吞。"""
+
+    _NAV_KEYS = frozenset({
+        Qt.Key.Key_Up,
+        Qt.Key.Key_Down,
+        Qt.Key.Key_PageUp,
+        Qt.Key.Key_PageDown,
+        Qt.Key.Key_Home,
+        Qt.Key.Key_End,
+    })
+
+    def __init__(self, table: QTableWidget, on_row_changed: Callable[[int], None]):
+        super().__init__(table)
+        self._table = table
+        self._on_row_changed = on_row_changed
+        table.installEventFilter(self)
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.KeyPress and event.key() in self._NAV_KEYS:
+            QTimer.singleShot(0, self._emit_current)
+        return False
+
+    def _emit_current(self) -> None:
+        try:
+            row = self._table.currentRow()
+            if row >= 0 and callable(self._on_row_changed):
+                self._on_row_changed(row)
+        except Exception:
+            pass
 
 
 def _is_pytest() -> bool:
@@ -211,6 +300,7 @@ class CommandCenterDialog(QDialog):
 
     code_selected = pyqtSignal(str, str)
     open_sbc_requested = pyqtSignal(str, str)
+    open_detail_requested = pyqtSignal(str, str)
     _sig_payload_ready = pyqtSignal(dict)
 
     def __init__(
@@ -221,6 +311,7 @@ class CommandCenterDialog(QDialog):
         root_dir: Optional[str | Path] = None,
         minute_cache_path: Optional[str | Path] = None,
         manual_holdings_path: Optional[str | Path] = None,
+        layout_config_path: Optional[str | Path] = None,
         evaluator: Optional[MarketRegimeTrapEvaluator] = None,
         ledger: Any = None,
         catcher_engine: Any = None,
@@ -235,16 +326,30 @@ class CommandCenterDialog(QDialog):
         self._root_dir = Path(root_dir) if root_dir else None
         self._minute_cache_path = Path(minute_cache_path) if minute_cache_path else None
         self._manual_holdings_path = Path(manual_holdings_path) if manual_holdings_path else None
+        self._layout_path = Path(layout_config_path) if layout_config_path else _layout_config_path()
         self._evaluator = evaluator or MarketRegimeTrapEvaluator.get_instance()
         self._ledger = ledger if ledger is not None else get_unified_ledger()
         self._catcher_engine = catcher_engine
         self._extra_tdx_records: List[HoldingRecord] = []
         self._refreshing = False
         self._closed = False
+        self._is_rendering = False
+        self._is_auto_fitting = False
+        self._last_linked_sig: tuple = ()
+        self._last_linked_ts: float = 0.0
+        self._table_user_customized: Dict[str, bool] = {}
+        self._table_auto_fitted: Dict[str, bool] = {}
+        self._key_nav_filters: List[_CommandTableKeyNavFilter] = []
         self._last_payload: Dict[str, Any] = {}
+
+        self._layout_save_timer = QTimer(self)
+        self._layout_save_timer.setSingleShot(True)
+        self._layout_save_timer.setInterval(400)
+        self._layout_save_timer.timeout.connect(lambda: self._save_window_layout(sync=False))
 
         self._sig_payload_ready.connect(self._apply_payload)
         self._build_ui()
+        self._setup_table_persistence()
         self._restore_layout()
 
         self._timer = QTimer(self)
@@ -260,7 +365,8 @@ class CommandCenterDialog(QDialog):
             QGroupBox { border: 1px solid #263242; border-radius: 5px; margin-top: 8px; font-weight: bold; color: #cbd5e1; }
             QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }
             QTableWidget { background-color: #131a24; color: #e2e8f0; gridline-color: #1f2937; selection-background-color: #1e3a5f; font-size: 9pt; }
-            QHeaderView::section { background-color: #1a2332; color: #94a3b8; border: 1px solid #263242; padding: 3px; font-size: 8.5pt; }
+            QTableWidget::item { padding: 0px 3px; }
+            QHeaderView::section { background-color: #1a2332; color: #94a3b8; border: 1px solid #263242; padding: 2px 3px; font-size: 8.5pt; }
             QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 10px; }
             QPushButton:hover { background-color: #334155; }
             QLineEdit, QComboBox { background-color: #131a24; color: #e2e8f0; border: 1px solid #334155; border-radius: 3px; padding: 2px 6px; }
@@ -283,14 +389,17 @@ class CommandCenterDialog(QDialog):
         top_bar.addWidget(self.lbl_regime, 1)
 
         self.btn_refresh = QPushButton("🔄 刷新")
+        self.btn_compact_cols = QPushButton("↔️ 极窄列")
+        self.btn_compact_cols.setToolTip("按当前数据内容自动极窄适配全部表格列宽并保存（右键表头也可单独适配或恢复默认）")
         self.btn_paste_tdx = QPushButton("📋 粘贴TDX持仓")
         self.btn_import_tdx = QPushButton("📂 导入TDX文件")
         self.btn_add_holding = QPushButton("➕ 登记持仓")
         self.btn_refresh.clicked.connect(lambda: self.refresh_async(force_regime=True))
+        self.btn_compact_cols.clicked.connect(self._on_compact_all_tables_clicked)
         self.btn_paste_tdx.clicked.connect(self._on_paste_tdx_clipboard)
         self.btn_import_tdx.clicked.connect(self._on_import_tdx_file)
         self.btn_add_holding.clicked.connect(self._on_add_manual_holding)
-        for b in (self.btn_refresh, self.btn_paste_tdx, self.btn_import_tdx, self.btn_add_holding):
+        for b in (self.btn_refresh, self.btn_compact_cols, self.btn_paste_tdx, self.btn_import_tdx, self.btn_add_holding):
             top_bar.addWidget(b)
         root_lay.addLayout(top_bar)
 
@@ -299,23 +408,22 @@ class CommandCenterDialog(QDialog):
         root_lay.addWidget(self.lbl_guidance)
 
         # ── 2. 上下主分割器 ──
-        v_split = QSplitter(Qt.Orientation.Vertical)
-        top_split = QSplitter(Qt.Orientation.Horizontal)
+        self.v_split = QSplitter(Qt.Orientation.Vertical)
+        self.top_split = QSplitter(Qt.Orientation.Horizontal)
 
         # 左栏：昨日买入 & 现有持仓结构
-        grp_hold = QGroupBox("💼 昨日买入 & 现有持仓结构监控（单击联动主图 / 双击SBC盯盘）")
+        grp_hold = QGroupBox("💼 昨日买入 & 现有持仓结构监控（单击/上下键联动 / 双击SBC / 右键详情）")
         hl = QVBoxLayout(grp_hold)
         self.lbl_hold_summary = QLabel("持仓: 0 只")
         self.lbl_hold_summary.setStyleSheet("color: #94a3b8; font-size: 8.5pt;")
         hl.addWidget(self.lbl_hold_summary)
 
         self.tbl_holdings = self._make_table(_HOLD_HEADERS)
-        self.tbl_holdings.cellClicked.connect(lambda r, _c: self._emit_select_from_table(self.tbl_holdings, r, 1, 2))
-        self.tbl_holdings.cellDoubleClicked.connect(lambda r, _c: self._emit_sbc_from_table(self.tbl_holdings, r, 1, 2))
+        self._bind_stock_table_interactions(self.tbl_holdings, 1, 2)
         self.tbl_holdings.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tbl_holdings.customContextMenuRequested.connect(self._on_holdings_context_menu)
         hl.addWidget(self.tbl_holdings)
-        top_split.addWidget(grp_hold)
+        self.top_split.addWidget(grp_hold)
 
         # 右栏：今日唯一可买精选
         grp_buy = QGroupBox("🎯 今日唯一可买精选（生态门禁 + 动态诱多率 + 未封板可买）")
@@ -336,14 +444,14 @@ class CommandCenterDialog(QDialog):
         bl.addLayout(buy_ctrl)
 
         self.tbl_buyable = self._make_table(_BUY_HEADERS)
-        self.tbl_buyable.cellClicked.connect(lambda r, _c: self._emit_select_from_table(self.tbl_buyable, r, 0, 1))
-        self.tbl_buyable.cellDoubleClicked.connect(lambda r, _c: self._emit_sbc_from_table(self.tbl_buyable, r, 0, 1))
+        self._bind_stock_table_interactions(self.tbl_buyable, 0, 1)
         self.tbl_buyable.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tbl_buyable.customContextMenuRequested.connect(self._on_buyable_context_menu)
         bl.addWidget(self.tbl_buyable)
-        top_split.addWidget(grp_buy)
-        top_split.setSizes([660, 700])
-        v_split.addWidget(top_split)
+        self.top_split.addWidget(grp_buy)
+        self.top_split.setSizes([680, 680])
+        self.top_split.splitterMoved.connect(lambda *_: self._layout_save_timer.start())
+        self.v_split.addWidget(self.top_split)
 
         # ── 3. 下部双 Tab：全局归集 + 报警回放 ──
         self.bottom_tabs = QTabWidget()
@@ -372,38 +480,75 @@ class CommandCenterDialog(QDialog):
         al.addLayout(al_ctrl)
 
         self.tbl_alerts = self._make_table(_ALERT_HEADERS)
-        self.tbl_alerts.cellClicked.connect(lambda r, _c: self._emit_select_from_table(self.tbl_alerts, r, 2, 3))
-        self.tbl_alerts.cellDoubleClicked.connect(lambda r, _c: self._emit_sbc_from_table(self.tbl_alerts, r, 2, 3))
+        self._bind_stock_table_interactions(self.tbl_alerts, 2, 3)
+        self.tbl_alerts.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tbl_alerts.customContextMenuRequested.connect(self._on_alerts_context_menu)
         al.addWidget(self.tbl_alerts)
         self.bottom_tabs.addTab(tab_alerts, "🔔 语音/弹窗全量回放（防错过）")
 
-        v_split.addWidget(self.bottom_tabs)
-        v_split.setSizes([470, 290])
-        root_lay.addWidget(v_split, 1)
+        self.v_split.addWidget(self.bottom_tabs)
+        self.v_split.setSizes([470, 290])
+        self.v_split.splitterMoved.connect(lambda *_: self._layout_save_timer.start())
+        root_lay.addWidget(self.v_split, 1)
+
+    def _table_map(self) -> Dict[str, QTableWidget]:
+        return {
+            "holdings": self.tbl_holdings,
+            "buyable": self.tbl_buyable,
+            "routes": self.tbl_routes,
+            "alerts": self.tbl_alerts,
+        }
 
     @staticmethod
     def _make_table(headers: List[str]) -> QTableWidget:
-        tbl = QTableWidget(0, len(headers))
+        tbl = _NoHAutoScrollTableWidget(0, len(headers))
         tbl.setHorizontalHeaderLabels(headers)
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        tbl.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         tbl.verticalHeader().setVisible(False)
         tbl.verticalHeader().setDefaultSectionSize(24)
         tbl.setAlternatingRowColors(False)
         hdr = tbl.horizontalHeader()
+        hdr.setMinimumSectionSize(32)
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(True)
         return tbl
 
-    def _emit_select_from_table(self, tbl: QTableWidget, row: int, code_col: int, name_col: int) -> None:
+    def _bind_stock_table_interactions(self, tbl: QTableWidget, code_col: int, name_col: int) -> None:
+        tbl.cellClicked.connect(lambda r, _c, t=tbl, cc=code_col, nc=name_col: self._trigger_table_linkage(t, r, cc, nc))
+        tbl.currentCellChanged.connect(
+            lambda cr, _cc, pr, _pc, t=tbl, cc=code_col, nc=name_col: (
+                self._trigger_table_linkage(t, cr, cc, nc)
+                if (not self._is_rendering and cr >= 0 and cr != pr)
+                else None
+            )
+        )
+        tbl.cellDoubleClicked.connect(lambda r, _c, t=tbl, cc=code_col, nc=name_col: self._emit_sbc_from_table(t, r, cc, nc))
+        self._key_nav_filters.append(
+            _CommandTableKeyNavFilter(tbl, lambda r, t=tbl, cc=code_col, nc=name_col: self._trigger_table_linkage(t, r, cc, nc))
+        )
+
+    def _trigger_table_linkage(self, tbl: QTableWidget, row: int, code_col: int, name_col: int) -> None:
+        if self._is_rendering or row < 0:
+            return
         c_it = tbl.item(row, code_col)
         n_it = tbl.item(row, name_col)
-        if c_it is not None:
-            code = c_it.text().strip()
-            name = n_it.text().strip() if n_it else code
-            if code and code.isdigit():
-                self.code_selected.emit(code.zfill(6), name)
+        if c_it is None:
+            return
+        code = c_it.text().strip()
+        if not code or not code.isdigit():
+            return
+        norm_code = code.zfill(6)
+        name = n_it.text().strip() if n_it else norm_code
+        sig = (id(tbl), row, norm_code)
+        now = time.monotonic()
+        if sig == self._last_linked_sig and (now - self._last_linked_ts) < 0.12:
+            return
+        self._last_linked_sig = sig
+        self._last_linked_ts = now
+        self.code_selected.emit(norm_code, name)
 
     def _emit_sbc_from_table(self, tbl: QTableWidget, row: int, code_col: int, name_col: int) -> None:
         c_it = tbl.item(row, code_col)
@@ -413,6 +558,39 @@ class CommandCenterDialog(QDialog):
             name = n_it.text().strip() if n_it else code
             if code and code.isdigit():
                 self.open_sbc_requested.emit(code.zfill(6), name)
+
+    @staticmethod
+    def _capture_table_state(tbl: QTableWidget, code_col: int) -> Dict[str, Any]:
+        cur_row = tbl.currentRow()
+        cur_code = ""
+        if cur_row >= 0:
+            it = tbl.item(cur_row, code_col)
+            cur_code = it.text().strip() if it else ""
+        vbar = tbl.verticalScrollBar()
+        hbar = tbl.horizontalScrollBar()
+        return {
+            "row": cur_row,
+            "code": cur_code,
+            "v": vbar.value() if vbar is not None else 0,
+            "h": hbar.value() if hbar is not None else 0,
+        }
+
+    @staticmethod
+    def _restore_table_state(tbl: QTableWidget, code_col: int, state: Dict[str, Any]) -> None:
+        target_code = str(state.get("code") or "")
+        if target_code:
+            for r in range(tbl.rowCount()):
+                it = tbl.item(r, code_col)
+                if it is not None and it.text().strip() == target_code:
+                    tbl.selectRow(r)
+                    tbl.setCurrentCell(r, min(code_col, max(0, tbl.columnCount() - 1)))
+                    break
+        vbar = tbl.verticalScrollBar()
+        hbar = tbl.horizontalScrollBar()
+        if vbar is not None:
+            vbar.setValue(int(state.get("v") or 0))
+        if hbar is not None:
+            hbar.setValue(int(state.get("h") or 0))
 
     # ── 异步数据收集（绝不在 Qt 主线程做阻塞 IO）──
     def refresh_async(self, force_regime: bool = False) -> None:
@@ -533,11 +711,26 @@ class CommandCenterDialog(QDialog):
         if self._closed:
             return
         self._last_payload = payload
-        self._render_regime(payload.get("regime") or {})
-        self._render_holdings(payload.get("holdings") or [])
-        self._render_buyable(payload.get("buyable") or {})
-        self._render_routes((payload.get("regime") or {}).get("route_stats") or [])
-        self._render_alerts(payload.get("alerts") or [])
+        self._is_rendering = True
+        try:
+            self._render_regime(payload.get("regime") or {})
+            self._render_holdings(payload.get("holdings") or [])
+            self._render_buyable(payload.get("buyable") or {})
+            self._render_routes((payload.get("regime") or {}).get("route_stats") or [])
+            self._render_alerts(payload.get("alerts") or [])
+        finally:
+            self._is_rendering = False
+
+        # 对已恢复且尚未被用户定制或自动适配过的有数据表格，首次自动执行一次极窄适配
+        for name, tbl in self._table_map().items():
+            if (
+                tbl.rowCount() > 0
+                and getattr(tbl, "_has_been_restored", False)
+                and not self._table_user_customized.get(name, False)
+                and not self._table_auto_fitted.get(name, False)
+            ):
+                self._auto_fit_table_compact(tbl, name, save=False)
+                self._table_auto_fitted[name] = True
 
     def _render_regime(self, reg: Dict[str, Any]) -> None:
         light = str(reg.get("regime_light") or "YELLOW_SELECTIVE")
@@ -566,6 +759,7 @@ class CommandCenterDialog(QDialog):
         self.lbl_guidance.setText(f"▶ 今日门禁定调: {reg.get('action_guidance') or ''}")
 
     def _render_holdings(self, rows: List[Dict[str, Any]]) -> None:
+        saved = self._capture_table_state(self.tbl_holdings, 1)
         self.tbl_holdings.setRowCount(len(rows))
         sl_cnt = sum(1 for r in rows if r["status_code"] == "STOP_LOSS")
         tp_cnt = sum(1 for r in rows if r["status_code"] == "TAKE_PROFIT")
@@ -586,12 +780,20 @@ class CommandCenterDialog(QDialog):
             self.tbl_holdings.setItem(i, 5, _num_item(float(r.get("current_price") or 0.0)))
             self.tbl_holdings.setItem(i, 6, _num_item(pnl, "{:+.2f}%", p_col))
             self.tbl_holdings.setItem(i, 7, _txt_item(f"+{r.get('max_pnl_pct',0):.1f}% / -{r.get('giveback_pct',0):.1f}%", _C_GRAY))
-            self.tbl_holdings.setItem(i, 8, _txt_item(r.get("status_label", ""), st_col))
+            st_txt = str(r.get("status_label", ""))
+            st_it = _txt_item(st_txt, st_col)
+            st_it.setToolTip(st_txt)
+            self.tbl_holdings.setItem(i, 8, st_it)
             inv = float(r.get("invalid_price") or 0.0)
             inv_txt = f" [失效<{inv:.2f}]" if inv > 0 else ""
-            self.tbl_holdings.setItem(i, 9, _txt_item(f"{r.get('action_hint','')}{inv_txt}", _C_WHITE))
+            hint_txt = f"{r.get('action_hint','')}{inv_txt}"
+            hint_it = _txt_item(hint_txt, _C_WHITE)
+            hint_it.setToolTip(hint_txt)
+            self.tbl_holdings.setItem(i, 9, hint_it)
+        self._restore_table_state(self.tbl_holdings, 1, saved)
 
     def _render_buyable(self, data: Dict[str, Any]) -> None:
+        saved = self._capture_table_state(self.tbl_buyable, 0)
         rows = data.get("rows") or []
         self.tbl_buyable.setRowCount(len(rows))
         allowed = int(data.get("allowed_count") or 0)
@@ -617,7 +819,11 @@ class CommandCenterDialog(QDialog):
             self.tbl_buyable.setItem(i, 8, _num_item(pt, "{:+.2f}%", _C_RED if pt > 0 else _C_GREEN))
             self.tbl_buyable.setItem(i, 9, _num_item(float(r.get("invalid_price") or 0.0)))
             self.tbl_buyable.setItem(i, 10, _txt_item(g_txt, g_col))
-            self.tbl_buyable.setItem(i, 11, _txt_item(f"{r.get('gate_reason','')} | {r.get('reason','')}", _C_GRAY))
+            rsn_txt = f"{r.get('gate_reason','')} | {r.get('reason','')}"
+            rsn_it = _txt_item(rsn_txt, _C_GRAY)
+            rsn_it.setToolTip(rsn_txt)
+            self.tbl_buyable.setItem(i, 11, rsn_it)
+        self._restore_table_state(self.tbl_buyable, 0, saved)
 
     def _render_routes(self, rows: List[Dict[str, Any]]) -> None:
         self.tbl_routes.setRowCount(len(rows))
@@ -641,6 +847,7 @@ class CommandCenterDialog(QDialog):
             self.tbl_routes.setItem(i, 11, _txt_item(g_txt, g_col))
 
     def _render_alerts(self, rows: List[Dict[str, Any]]) -> None:
+        saved = self._capture_table_state(self.tbl_alerts, 2)
         self.tbl_alerts.setRowCount(len(rows))
         for i, r in enumerate(rows):
             ds = str(r.get("delivery_status") or "")
@@ -657,8 +864,11 @@ class CommandCenterDialog(QDialog):
             self.tbl_alerts.setItem(i, 6, _num_item(float(r.get("live_price") or 0.0)))
             self.tbl_alerts.setItem(i, 7, _num_item(pp, "{:+.2f}%", _C_RED if pp > 0 else (_C_GREEN if pp < 0 else _C_GRAY)))
             self.tbl_alerts.setItem(i, 8, _txt_item(ds, d_col))
-            txt = r.get("voice_text") or r.get("reason") or ""
-            self.tbl_alerts.setItem(i, 9, _txt_item(txt, _C_WHITE))
+            txt = str(r.get("voice_text") or r.get("reason") or "")
+            txt_it = _txt_item(txt, _C_WHITE)
+            txt_it.setToolTip(txt)
+            self.tbl_alerts.setItem(i, 9, txt_it)
+        self._restore_table_state(self.tbl_alerts, 2, saved)
 
     # ── 交互动作：TDX 剪贴板粘贴 / 文件导入 / 手动登记 ──
     def _on_paste_tdx_clipboard(self) -> None:
@@ -702,87 +912,285 @@ class CommandCenterDialog(QDialog):
             if upsert_manual_holding(**vals, path=self._manual_holdings_path):
                 self.refresh_async()
 
-    def _on_holdings_context_menu(self, pos) -> None:
-        row = self.tbl_holdings.rowAt(pos.y())
-        if row < 0:
-            return
+    def _build_holdings_context_menu(self, row: int) -> Optional[QMenu]:
+        if row < 0 or row >= self.tbl_holdings.rowCount():
+            return None
         code = (self.tbl_holdings.item(row, 1).text() if self.tbl_holdings.item(row, 1) else "").strip()
         name = (self.tbl_holdings.item(row, 2).text() if self.tbl_holdings.item(row, 2) else code).strip()
+        norm_code = code.zfill(6) if code.isdigit() else code
         cost = float(self.tbl_holdings.item(row, 4).data(Qt.ItemDataRole.UserRole) or 0.0) if self.tbl_holdings.item(row, 4) else 0.0
         bdate = (self.tbl_holdings.item(row, 3).text() if self.tbl_holdings.item(row, 3) else "").strip()
         menu = QMenu(self)
+        act_detail = menu.addAction(f"🔍 查看 {name}({norm_code}) 个股详情")
+        act_detail.triggered.connect(lambda: self.open_detail_requested.emit(norm_code, name))
         act_sbc = menu.addAction(f"📈 打开 {name} SBC 分时盯盘")
+        act_sbc.triggered.connect(lambda: self.open_sbc_requested.emit(norm_code, name))
+        menu.addSeparator()
         act_edit = menu.addAction("✏️ 编辑/登记成本价")
+        act_edit.triggered.connect(
+            lambda: self._on_add_manual_holding(
+                code=norm_code, name=name, cost_price=cost, buy_date=bdate if bdate != "-" else ""
+            )
+        )
         act_del = menu.addAction("🗑 移除手动登记记录")
-        chosen = menu.exec(self.tbl_holdings.viewport().mapToGlobal(pos))
-        if chosen is act_sbc:
-            self.open_sbc_requested.emit(code, name)
-        elif chosen is act_edit:
-            self._on_add_manual_holding(code=code, name=name, cost_price=cost, buy_date=bdate if bdate != "-" else "")
-        elif chosen is act_del:
-            remove_manual_holding(code, path=self._manual_holdings_path)
-            self.refresh_async()
+        act_del.triggered.connect(lambda: (remove_manual_holding(norm_code, path=self._manual_holdings_path), self.refresh_async()))
+        menu.addSeparator()
+        act_copy = menu.addAction(f"📋 复制代码 ({norm_code} {name})")
+        act_copy.triggered.connect(lambda: QApplication.clipboard().setText(f"{norm_code} {name}".strip()))
+        return menu
+
+    def _on_holdings_context_menu(self, pos) -> None:
+        row = self.tbl_holdings.rowAt(pos.y())
+        menu = self._build_holdings_context_menu(row)
+        if menu is not None:
+            menu.exec(self.tbl_holdings.viewport().mapToGlobal(pos))
+
+    def _build_buyable_context_menu(self, row: int) -> Optional[QMenu]:
+        if row < 0 or row >= self.tbl_buyable.rowCount():
+            return None
+        code = (self.tbl_buyable.item(row, 0).text() if self.tbl_buyable.item(row, 0) else "").strip()
+        name = (self.tbl_buyable.item(row, 1).text() if self.tbl_buyable.item(row, 1) else code).strip()
+        norm_code = code.zfill(6) if code.isdigit() else code
+        px = float(self.tbl_buyable.item(row, 5).data(Qt.ItemDataRole.UserRole) or 0.0) if self.tbl_buyable.item(row, 5) else 0.0
+        menu = QMenu(self)
+        act_detail = menu.addAction(f"🔍 查看 {name}({norm_code}) 个股详情")
+        act_detail.triggered.connect(lambda: self.open_detail_requested.emit(norm_code, name))
+        act_sbc = menu.addAction(f"📈 打开 {name} SBC 分时")
+        act_sbc.triggered.connect(lambda: self.open_sbc_requested.emit(norm_code, name))
+        menu.addSeparator()
+        act_reg = menu.addAction(f"➕ 登记 {name} 为我的持仓")
+        act_reg.triggered.connect(lambda: self._on_add_manual_holding(code=norm_code, name=name, cost_price=px))
+        menu.addSeparator()
+        act_copy = menu.addAction(f"📋 复制代码 ({norm_code} {name})")
+        act_copy.triggered.connect(lambda: QApplication.clipboard().setText(f"{norm_code} {name}".strip()))
+        return menu
 
     def _on_buyable_context_menu(self, pos) -> None:
         row = self.tbl_buyable.rowAt(pos.y())
-        if row < 0:
-            return
-        code = (self.tbl_buyable.item(row, 0).text() if self.tbl_buyable.item(row, 0) else "").strip()
-        name = (self.tbl_buyable.item(row, 1).text() if self.tbl_buyable.item(row, 1) else code).strip()
-        px = float(self.tbl_buyable.item(row, 5).data(Qt.ItemDataRole.UserRole) or 0.0) if self.tbl_buyable.item(row, 5) else 0.0
-        menu = QMenu(self)
-        act_reg = menu.addAction(f"➕ 登记 {name} 为我的持仓")
-        act_sbc = menu.addAction(f"📈 打开 {name} SBC 分时")
-        chosen = menu.exec(self.tbl_buyable.viewport().mapToGlobal(pos))
-        if chosen is act_reg:
-            self._on_add_manual_holding(code=code, name=name, cost_price=px)
-        elif chosen is act_sbc:
-            self.open_sbc_requested.emit(code, name)
+        menu = self._build_buyable_context_menu(row)
+        if menu is not None:
+            menu.exec(self.tbl_buyable.viewport().mapToGlobal(pos))
 
-    # ── 布局记忆与安全关闭 ──
-    def _save_layout(self) -> None:
+    def _build_alerts_context_menu(self, row: int) -> Optional[QMenu]:
+        if row < 0 or row >= self.tbl_alerts.rowCount():
+            return None
+        code = (self.tbl_alerts.item(row, 2).text() if self.tbl_alerts.item(row, 2) else "").strip()
+        name = (self.tbl_alerts.item(row, 3).text() if self.tbl_alerts.item(row, 3) else code).strip()
+        msg_it = self.tbl_alerts.item(row, 9)
+        msg_txt = (msg_it.toolTip() or msg_it.text() if msg_it else "").strip()
+        menu = QMenu(self)
+        if code and code.isdigit():
+            norm_code = code.zfill(6)
+            act_detail = menu.addAction(f"🔍 查看 {name}({norm_code}) 个股详情")
+            act_detail.triggered.connect(lambda: self.open_detail_requested.emit(norm_code, name))
+            act_sbc = menu.addAction(f"📈 打开 {name} SBC 分时")
+            act_sbc.triggered.connect(lambda: self.open_sbc_requested.emit(norm_code, name))
+            act_copy = menu.addAction(f"📋 复制代码 ({norm_code} {name})")
+            act_copy.triggered.connect(lambda: QApplication.clipboard().setText(f"{norm_code} {name}".strip()))
+        if msg_txt:
+            if not menu.isEmpty():
+                menu.addSeparator()
+            act_copy_msg = menu.addAction("📋 复制播报文案")
+            act_copy_msg.triggered.connect(lambda: QApplication.clipboard().setText(msg_txt))
+        return menu if not menu.isEmpty() else None
+
+    def _on_alerts_context_menu(self, pos) -> None:
+        row = self.tbl_alerts.rowAt(pos.y())
+        menu = self._build_alerts_context_menu(row)
+        if menu is not None:
+            menu.exec(self.tbl_alerts.viewport().mapToGlobal(pos))
+
+    # ── 极窄列适配、表头持久化与窗口布局记忆 ──
+    def _setup_table_persistence(self) -> None:
+        from ats.ui.styles import load_config_node, setup_header_persistence
+
+        storage_path = str(self._layout_path)
+        for name, tbl in self._table_map().items():
+            spec = _TABLE_COL_SPECS[name]
+            cfg_key = spec["config_key"]
+            legacy_key = spec["legacy_key"]
+            default_widths = list(spec["default"])
+            has_new = (
+                load_config_node(cfg_key, None, config_path=storage_path) is not None
+                or load_config_node(f"{cfg_key}_layout_v1", None, config_path=storage_path) is not None
+            )
+            if has_new:
+                self._table_user_customized[name] = True
+            else:
+                legacy_ws = load_config_node(legacy_key, None, config_path=storage_path)
+                if legacy_ws is not None and not _is_legacy_placeholder_widths(legacy_ws, tbl.columnCount()):
+                    default_widths = [int(w) for w in legacy_ws]
+                    self._table_user_customized[name] = True
+                else:
+                    self._table_user_customized[name] = False
+
+            self._table_auto_fitted[name] = False
+            setup_header_persistence(
+                tbl,
+                config_key=cfg_key,
+                default_widths=default_widths,
+                max_widths=None,
+                storage_path=storage_path,
+                save_on_change=True,
+            )
+
+            # 恢复完成后，若未用户定制且已有数据，执行一次极窄适配
+            flt = getattr(tbl, "_show_event_filter", None)
+            if flt is not None:
+                prev_cb = getattr(flt, "restore_callback", None)
+
+                def _restore_then_compact(_prev=prev_cb, _tbl=tbl, _name=name):
+                    if callable(_prev):
+                        _prev()
+                    if (
+                        _tbl.rowCount() > 0
+                        and not self._table_user_customized.get(_name, False)
+                        and not self._table_auto_fitted.get(_name, False)
+                    ):
+                        self._auto_fit_table_compact(_tbl, _name, save=False)
+                        self._table_auto_fitted[_name] = True
+
+                flt.restore_callback = _restore_then_compact
+
+            hdr = tbl.horizontalHeader()
+            hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            hdr.customContextMenuRequested.connect(
+                lambda pos, _tbl=tbl, _name=name: self._show_table_header_menu(_tbl, _name, pos)
+            )
+
+            def _on_resized(*_args, _tbl=tbl, _name=name):
+                if (
+                    getattr(_tbl, "_is_restoring_header", False)
+                    or self._is_auto_fitting
+                    or not getattr(_tbl, "_has_been_restored", False)
+                ):
+                    return
+                self._table_user_customized[_name] = True
+
+            hdr.sectionResized.connect(_on_resized)
+
+    def _auto_fit_table_compact(self, tbl: QTableWidget, name: str, *, save: bool = False) -> None:
+        spec = _TABLE_COL_SPECS.get(name)
+        if not spec or tbl.columnCount() <= 0:
+            return
+        hdr = tbl.horizontalHeader()
+        mins = spec["min"]
+        maxs = spec["max"]
+        defaults = spec["default"]
+        self._is_auto_fitting = True
+        hdr.blockSignals(True)
         try:
-            fp = _layout_config_path()
-            fp.parent.mkdir(parents=True, exist_ok=True)
-            data = {
+            if tbl.rowCount() > 0:
+                tbl.resizeColumnsToContents()
+            fm = hdr.fontMetrics()
+            for col in range(tbl.columnCount()):
+                h_it = tbl.horizontalHeaderItem(col)
+                h_txt = h_it.text() if h_it else ""
+                hdr_need = fm.horizontalAdvance(h_txt) + 12 if h_txt else 0
+                raw_w = (tbl.columnWidth(col) - 6) if tbl.rowCount() > 0 else defaults[col]
+                min_w = mins[col] if col < len(mins) else 48
+                w = max(min_w, hdr_need, raw_w)
+                if col in maxs:
+                    w = min(w, maxs[col])
+                tbl.setColumnWidth(col, int(w))
+        finally:
+            hdr.blockSignals(False)
+            self._is_auto_fitting = False
+        if save:
+            self._table_user_customized[name] = True
+            self._table_auto_fitted[name] = True
+            fn = getattr(tbl, "save_header_state", None)
+            if callable(fn):
+                fn(sync=False)
+
+    def _reset_table_default_widths(self, tbl: QTableWidget, name: str, *, save: bool = True) -> None:
+        spec = _TABLE_COL_SPECS.get(name)
+        if not spec:
+            return
+        defaults = spec["default"]
+        hdr = tbl.horizontalHeader()
+        self._is_auto_fitting = True
+        hdr.blockSignals(True)
+        try:
+            for col, w in enumerate(defaults):
+                if col < tbl.columnCount():
+                    tbl.setColumnWidth(col, int(w))
+        finally:
+            hdr.blockSignals(False)
+            self._is_auto_fitting = False
+        if save:
+            self._table_user_customized[name] = True
+            self._table_auto_fitted[name] = True
+            fn = getattr(tbl, "save_header_state", None)
+            if callable(fn):
+                fn(sync=False)
+
+    def _on_compact_all_tables_clicked(self) -> None:
+        for name, tbl in self._table_map().items():
+            self._auto_fit_table_compact(tbl, name, save=True)
+
+    def _show_table_header_menu(self, tbl: QTableWidget, name: str, pos) -> None:
+        menu = QMenu(tbl)
+        act_auto = menu.addAction("↔️ 自动极窄适配列宽")
+        act_reset = menu.addAction("↩️ 恢复默认极窄列宽")
+        chosen = menu.exec(tbl.horizontalHeader().mapToGlobal(pos))
+        if chosen is act_auto:
+            self._auto_fit_table_compact(tbl, name, save=True)
+        elif chosen is act_reset:
+            self._reset_table_default_widths(tbl, name, save=True)
+
+    def _save_window_layout(self, sync: bool = False) -> None:
+        try:
+            from ats.ui.styles import flush_config_writer, save_config_nodes_async
+
+            updates: Dict[str, Any] = {
                 "geometry": [self.x(), self.y(), self.width(), self.height()],
-                "hold_widths": [self.tbl_holdings.columnWidth(i) for i in range(self.tbl_holdings.columnCount())],
-                "buy_widths": [self.tbl_buyable.columnWidth(i) for i in range(self.tbl_buyable.columnCount())],
-                "route_widths": [self.tbl_routes.columnWidth(i) for i in range(self.tbl_routes.columnCount())],
-                "alert_widths": [self.tbl_alerts.columnWidth(i) for i in range(self.tbl_alerts.columnCount())],
             }
-            tmp = fp.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(str(tmp), str(fp))
+            top_sizes = self.top_split.sizes()
+            if top_sizes and sum(top_sizes) > 0:
+                updates["top_splitter_sizes"] = [int(x) for x in top_sizes]
+            v_sizes = self.v_split.sizes()
+            if v_sizes and sum(v_sizes) > 0:
+                updates["v_splitter_sizes"] = [int(x) for x in v_sizes]
+            save_config_nodes_async(updates, config_path=str(self._layout_path))
+            if sync:
+                flush_config_writer(timeout_sec=1.0)
         except Exception:
             pass
 
+    def _save_layout(self, sync: bool = False) -> None:
+        for tbl in self._table_map().values():
+            fn = getattr(tbl, "save_header_state", None)
+            if callable(fn):
+                try:
+                    fn(sync=False)
+                except Exception:
+                    pass
+        self._save_window_layout(sync=sync)
+
     def _restore_layout(self) -> None:
         try:
-            fp = _layout_config_path()
-            if not fp.is_file():
-                return
-            data = json.loads(fp.read_text(encoding="utf-8"))
-            geo = data.get("geometry")
+            from ats.ui.styles import load_config_node
+
+            storage_path = str(self._layout_path)
+            geo = load_config_node("geometry", None, config_path=storage_path)
             if isinstance(geo, list) and len(geo) == 4:
                 self.resize(max(900, int(geo[2])), max(600, int(geo[3])))
-            for tbl, key in (
-                (self.tbl_holdings, "hold_widths"),
-                (self.tbl_buyable, "buy_widths"),
-                (self.tbl_routes, "route_widths"),
-                (self.tbl_alerts, "alert_widths"),
-            ):
-                ws = data.get(key)
-                if isinstance(ws, list):
-                    for i, w in enumerate(ws):
-                        if i < tbl.columnCount() and int(w) >= 24:
-                            tbl.setColumnWidth(i, int(w))
+            top_sizes = load_config_node("top_splitter_sizes", None, config_path=storage_path)
+            if isinstance(top_sizes, list) and len(top_sizes) == 2 and all(int(x) > 50 for x in top_sizes):
+                self.top_split.setSizes([int(x) for x in top_sizes])
+            v_sizes = load_config_node("v_splitter_sizes", None, config_path=storage_path)
+            if isinstance(v_sizes, list) and len(v_sizes) == 2 and all(int(x) > 50 for x in v_sizes):
+                self.v_split.setSizes([int(x) for x in v_sizes])
         except Exception:
             pass
 
     def hideEvent(self, event) -> None:
         if hasattr(self, "_timer"):
             self._timer.stop()
+        if hasattr(self, "_layout_save_timer"):
+            self._layout_save_timer.stop()
+        self._save_layout(sync=False)
         super().hideEvent(event)
 
     def showEvent(self, event) -> None:
@@ -794,5 +1202,7 @@ class CommandCenterDialog(QDialog):
         self._closed = True
         if hasattr(self, "_timer"):
             self._timer.stop()
-        self._save_layout()
+        if hasattr(self, "_layout_save_timer"):
+            self._layout_save_timer.stop()
+        self._save_layout(sync=True)
         super().closeEvent(event)
