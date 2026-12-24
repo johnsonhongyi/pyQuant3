@@ -812,7 +812,18 @@ def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_t
     return "noop"
 
 
-def quit_and_save_all_sbc_windows():
+def _request_app_quit_once(app):
+    """确保 QApplication.quit() 在单次进程生命周期内至多触发一次，杜绝 aboutToQuit 递归栈溢出。"""
+    if not app or app.property("_quit_called"):
+        return
+    app.setProperty("_quit_called", True)
+    try:
+        app.quit()
+    except Exception:
+        pass
+
+
+def quit_and_save_all_sbc_windows(from_about_to_quit: bool = False):
     """【🛑 统一一键退出并持久化保存全部 SBC 窗口】
     支持：
     1. 操盘手按住 Alt 点击窗口右上角关闭 [X] 键；
@@ -824,13 +835,17 @@ def quit_and_save_all_sbc_windows():
     app = QApplication.instance()
     if app:
         app.setProperty("is_app_exiting", True)
+        if from_about_to_quit:
+            app.setProperty("_quit_called", True)
         if app.property("_has_saved_on_quit"):
-            try:
-                app.quit()
-            except Exception:
-                pass
+            # 严禁在已保存或 aboutToQuit 回调内再次调用 app.quit()，
+            # 否则 PyQt6 会同步重入 aboutToQuit 导致 Windows 1MB 主线程栈溢出 (0xC0000005)。
             return
         app.setProperty("_has_saved_on_quit", True)
+        try:
+            app.setQuitOnLastWindowClosed(False)
+        except Exception:
+            pass
 
     is_holdings_mode = (os.environ.get("SBC_IS_HOLDINGS_LAUNCHER") == "1")
     saved = True
@@ -869,7 +884,8 @@ def quit_and_save_all_sbc_windows():
                 pass
             saved = persist_sbc_runtime_caches() is not False and saved
             app.setProperty('_sbc_save_complete', saved)
-            app.quit()
+            if not from_about_to_quit:
+                _request_app_quit_once(app)
         except Exception:
             app.setProperty('_sbc_save_complete', False)
     else:
@@ -940,7 +956,7 @@ def _setup_signal_handlers():
             print(f"[SBC Launcher] 信号退出保存异常: {err}")
         app = QApplication.instance()
         if app:
-            app.quit()
+            _request_app_quit_once(app)
         else:
             sys.exit(0)
 
@@ -964,7 +980,7 @@ def _setup_signal_handlers():
                     print(f"[SBC Launcher] 异常钩子持久化保存异常: {err}")
                 app = QApplication.instance()
                 if app:
-                    app.quit()
+                    _request_app_quit_once(app)
                 return  # 直接返回，绝不 raise / sys.exit()，彻底杜绝 "Error in sys.excepthook"
             else:
                 if sys.__excepthook__:
@@ -1399,7 +1415,7 @@ def main():
     # 💡 核心特性：退出时自动独立持久化保存所有盯盘窗口 (双重保险: aboutToQuit + atexit)
     def _on_app_about_to_quit():
         try:
-            quit_and_save_all_sbc_windows()
+            quit_and_save_all_sbc_windows(from_about_to_quit=True)
         except Exception as err:
             print(f"[SBC Launcher] 退出持久化警告: {err}")
 
@@ -1415,10 +1431,11 @@ def main():
     def _on_keep_alive_and_orphan_check():
         request_path = os.environ.get('ATS_SBC_SHUTDOWN_PATH')
         if request_path and os.path.isfile(request_path):
-            try:
-                _keep_alive_timer.stop()
-            except Exception:
-                pass
+            for _t in (_keep_alive_timer, _sbc_maint_timer):
+                try:
+                    _t.stop()
+                except Exception:
+                    pass
             quit_and_save_all_sbc_windows()
             return
         _poll_sbc_trim_request()
@@ -1441,17 +1458,13 @@ def main():
                     if parent_exited:
                         print(f"\n[SBC Launcher] 探针检测到父进程 (PID={_parent_pid}) 已关闭，自动保存持仓盯盘并退出...")
                         quit_and_save_all_sbc_windows()
-                        app_inst = QApplication.instance()
-                        if app_inst:
-                            app_inst.quit()
+                        _request_app_quit_once(QApplication.instance())
                 else:
                     os.kill(_parent_pid, 0)
             except Exception:
                 print(f"\n[SBC Launcher] 父进程已终止，自动安全保存并退出...")
                 quit_and_save_all_sbc_windows()
-                app_inst = QApplication.instance()
-                if app_inst:
-                    app_inst.quit()
+                _request_app_quit_once(QApplication.instance())
 
     _keep_alive_timer = QTimer()
     _keep_alive_timer.timeout.connect(_on_keep_alive_and_orphan_check)

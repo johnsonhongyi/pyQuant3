@@ -519,3 +519,46 @@ def test_sbc_all_windows_closed_confirms_safe_group_shutdown(monkeypatch, tmp_pa
     persisted = json.loads(cfg_path.read_text(encoding='utf-8'))
     assert persisted['sbc_holdings_windows'][0]['code'] == '600000'
 
+
+def test_real_qt_about_to_quit_does_not_recurse_stack_overflow():
+    """复现并回归验证: app.aboutToQuit -> _on_app_about_to_quit -> quit_and_save_all_sbc_windows 不得再次调用 app.quit() 导致栈溢出。"""
+    import sys
+    script = """
+import os
+import sys
+from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QTimer
+import run_sbc
+
+os.environ['SBC_IS_HOLDINGS_LAUNCHER'] = '1'
+sys.setrecursionlimit(250)
+app = QApplication([])
+calls = {'layout': 0, 'cache': 0, 'about_to_quit': 0}
+
+run_sbc.save_launcher_holdings_windows = lambda **kw: calls.__setitem__('layout', calls['layout'] + 1) or True
+run_sbc.persist_sbc_runtime_caches = lambda: calls.__setitem__('cache', calls['cache'] + 1) or True
+
+def on_about_to_quit():
+    calls['about_to_quit'] += 1
+    run_sbc.quit_and_save_all_sbc_windows(from_about_to_quit=True)
+
+app.aboutToQuit.connect(on_about_to_quit)
+QTimer.singleShot(20, run_sbc.quit_and_save_all_sbc_windows)
+rc = app.exec()
+assert rc == 0, rc
+assert calls['layout'] == 1, calls
+assert calls['cache'] == 1, calls
+assert calls['about_to_quit'] == 1, calls
+assert app.property('_sbc_save_complete') is True
+print('OK_NO_RECURSION', calls)
+"""
+    proc = subprocess.run(
+        [sys.executable, '-c', script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"rc={proc.returncode} stdout={proc.stdout} stderr={proc.stderr}"
+    assert 'OK_NO_RECURSION' in proc.stdout
+
+
