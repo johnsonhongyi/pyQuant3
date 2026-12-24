@@ -613,7 +613,6 @@ def detect_display_config_name(config_manager=None) -> str:
         f"tdx_ths_position{total_log_w}" if total_log_w != total_w else None,
         f"tdx_ths_position{virt_w}" if virt_w not in (total_w, total_log_w) else None,
         f"tdx_ths_position_{display_num}screen",
-        "tdx_ths_positionDouble" if display_num == 2 else None
     ]
     standard_candidates = [c for c in standard_candidates if c]
 
@@ -621,9 +620,11 @@ def detect_display_config_name(config_manager=None) -> str:
         if cand in multi_pool:
             return cand
 
-    # --- [第三梯队：智能容差贴合已有相近多屏方案] ---
+    # --- [第三梯队：智能容差贴合已有相近多屏方案（分别按物理/逻辑总宽校验容差，避免跨分辨率误吸附）] ---
     best_match = None
     min_diff = float("inf")
+    phys_threshold = max(150, int(total_w * 0.04))
+    log_threshold = max(120, int(total_log_w * 0.03))
     
     for key in multi_pool:
         m = re.search(r"(\d{4,5})", key)
@@ -632,15 +633,23 @@ def detect_display_config_name(config_manager=None) -> str:
             if num > 2560: # 属于多屏范畴
                 diff_phys = abs(num - total_w)
                 diff_log = abs(num - total_log_w)
-                closest_diff = min(diff_phys, diff_log)
-                
-                threshold = max(150, int(total_w * 0.04))
-                if closest_diff <= threshold and closest_diff < min_diff:
-                    min_diff = closest_diff
-                    best_match = key
+                phys_ok = diff_phys <= phys_threshold
+                log_ok = diff_log <= log_threshold
+                if phys_ok or log_ok:
+                    closest_diff = min(
+                        diff_phys if phys_ok else float("inf"),
+                        diff_log if log_ok else float("inf"),
+                    )
+                    if closest_diff < min_diff:
+                        min_diff = closest_diff
+                        best_match = key
                     
     if best_match:
         return best_match
+
+    # --- [第三梯队兜底：仅当无任何精确/近宽双屏方案时，才回退通用双屏方案] ---
+    if display_num == 2 and "tdx_ths_positionDouble" in multi_pool:
+        return "tdx_ths_positionDouble"
 
     # --- [第四梯队：若无任何已有方案，生成带清晰方位特征的推荐新方案名] ---
     # 例如：3 屏副屏在右 -> tdx_ths_position5376_TopRight; 2 屏副屏在右 -> tdx_ths_position5760_Right
@@ -1793,30 +1802,58 @@ import pywintypes
 
 
 
+def _extract_pnp_from_hardware_id(hardware_id: str) -> str:
+    """从 Windows DeviceID/hardware_id 中提取稳定的显示器 PNP 厂商型号代号（忽略易变的端口/GPU 实例段）。"""
+    raw = str(hardware_id or "").strip()
+    if not raw:
+        return ""
+    parts = [p for p in re.split(r'[#\\]', raw) if p]
+    for p in parts:
+        up = p.upper()
+        if len(up) >= 6 and any(c.isdigit() for c in up) and any(c.isalpha() for c in up):
+            if up not in ("DISPLAY", "UID", "GLOBALROOT", "ROOT"):
+                return up
+    return ""
+
+
+def _monitor_topology_key(m: dict) -> tuple:
+    """
+    生成用于拓扑一致判定的单屏稳定键。
+    当存在 pnp_id 或 model_name 时，忽略 hardware_id 中易随热插拔/接口/显卡切换(MUX)而变化的
+    实例与 UID 段（如 5&32df0a8&0&UID4357 vs 5&2b8b6a89&0&UID256）；
+    仅在二者均缺失时才回退使用完整 hardware_id 区分不同显示器。
+    """
+    pnp = str(m.get("pnp_id") or "").strip().upper()
+    hw = str(m.get("hardware_id") or "").strip()
+    if not pnp and hw:
+        pnp = _extract_pnp_from_hardware_id(hw)
+    model = str(m.get("model_name") or "").strip().lower()
+    hw_fallback = "" if (pnp or model) else hw.upper()
+    return (
+        int(m.get("width", 0)),
+        int(m.get("height", 0)),
+        int(round(float(m.get("scale", 1.0)) * 100)),
+        int(m.get("x", 0)),
+        int(m.get("y", 0)),
+        bool(m.get("is_primary")),
+        pnp,
+        model,
+        hw_fallback,
+    )
+
+
 def is_same_display_config(current, saved):
     """
     判断当前显示器配置与已保存配置是否一致。
-    除分辨率、坐标、主屏外，必须校验缩放比例与显示器硬件标识 (pnp_id / hardware_id / model_name)，
-    防止同分辨率同缩放的不同物理显示器（如 32寸 4K 与 27寸 LG 4K）互相误匹配。
+    除分辨率、坐标、主屏外，必须校验缩放比例与显示器稳定硬件标识 (pnp_id / model_name，缺失时回退 hardware_id)，
+    防止同分辨率同缩放的不同物理显示器（如 32寸 4K 与 27寸 LG 4K）互相误匹配，
+    同时兼容同一台显示器因重插/换口/独显直连与混合模式切换导致的 hardware_id 实例与 UID 变化。
     """
     if len(current) != len(saved):
         return False
 
-    def build_key(m):
-        return (
-            int(m.get("width", 0)),
-            int(m.get("height", 0)),
-            int(round(float(m.get("scale", 1.0)) * 100)),
-            int(m.get("x", 0)),
-            int(m.get("y", 0)),
-            bool(m.get("is_primary")),
-            str(m.get("pnp_id") or "").strip().upper(),
-            str(m.get("hardware_id") or "").strip().upper(),
-            str(m.get("model_name") or "").strip().lower(),
-        )
-
-    cur_set = [build_key(m) for m in current]
-    sav_set = [build_key(m) for m in saved]
+    cur_set = [_monitor_topology_key(m) for m in current]
+    sav_set = [_monitor_topology_key(m) for m in saved]
 
     return sorted(cur_set) == sorted(sav_set)
 
@@ -1973,9 +2010,6 @@ def restore_display_configuration(target_file_or_name="display_config.json") -> 
         return False, f"恢复多显示器排布时出错: {e}"
 
 
-def build_topology_fingerprint(monitors: list) -> tuple:
-    """生成显示器物理排布的数据指纹，用于自动识别数据布局是否完全一致"""
-    fps = []
 class SHFILEOPSTRUCTW(ctypes.Structure):
     _fields_ = [
         ("hwnd", wintypes.HWND),
@@ -2064,7 +2098,8 @@ def send_file_to_recycle_bin(filepath: str) -> tuple:
 def build_topology_fingerprint(monitors: list):
     """
     提取显示器拓扑配置的核心数据指纹。
-    仅当所有显示器的硬件参数、物理分辨率、缩放比例、相对排布坐标 (x, y) 完全相同时，指纹才相同。
+    仅当所有显示器的稳定硬件标识 (pnp_id / model_name，缺失时回退 hardware_id)、
+    物理分辨率、缩放比例、相对排布坐标 (x, y) 与主副屏属性完全相同时，指纹才相同。
     若 monitors 为空或无有效显示器，返回 None，严禁生成空指纹造成误判。
     """
     if not monitors or not isinstance(monitors, list):
@@ -2073,18 +2108,7 @@ def build_topology_fingerprint(monitors: list):
     if not valid_m:
         return None
 
-    fps = []
-    for m in valid_m:
-        w = int(m.get("width", 0))
-        h = int(m.get("height", 0))
-        x = int(m.get("x", 0))
-        y = int(m.get("y", 0))
-        s = int(round(float(m.get("scale", 1.0)) * 100))
-        pri = bool(m.get("is_primary"))
-        pnp = str(m.get("pnp_id") or "").strip().upper()
-        hw = str(m.get("hardware_id") or "").strip().upper()
-        model = str(m.get("model_name") or "").strip().lower()
-        fps.append((w, h, s, x, y, pri, pnp, hw, model))
+    fps = [_monitor_topology_key(m) for m in valid_m]
     return (len(fps), tuple(sorted(fps)))
 
 
