@@ -303,7 +303,8 @@ class MiniMultiDayVWAPWidget(QWidget):
     def zoom_by(self, delta_y: int, anchor_ratio: float = 0.5) -> None:
         """通达信式按锚点缩放：delta_y > 0 放大（减少可视 bar 数），delta_y < 0 缩小（增加可视 bar 数）。"""
         n = len(self._payload.get("prices") or [])
-        if n <= 24:
+        min_vis = 15 if self._payload.get("chart_mode") == "day" else 24
+        if n <= min_vis:
             self._view_start = 0
             self._view_end = n
             self.update()
@@ -313,7 +314,7 @@ class MiniMultiDayVWAPWidget(QWidget):
         cur_vis = ve - vs
         factor = 0.78 if delta_y > 0 else 1.28
         new_vis = int(round(cur_vis * factor))
-        new_vis = max(24, min(n, new_vis))
+        new_vis = max(min_vis, min(n, new_vis))
         if new_vis == cur_vis:
             return
         ratio = max(0.0, min(1.0, float(anchor_ratio)))
@@ -504,6 +505,11 @@ class MiniMultiDayVWAPWidget(QWidget):
 
         def _yt(v: float) -> float:
             return top_pad + (1.0 - (v - y_min) / (y_max - y_min)) * top_h
+
+        # ── 日线 K 线专属渲染分支（chart_mode == "day"）──────────────────────────
+        if self._payload.get("chart_mode") == "day":
+            self._paint_daily_kline(p, w, h, vs, ve, total_n)
+            return
 
         # 1. 每日振幅黄框 & X 轴日期标签（裁剪到当前视口）
         p.setFont(QFont("Microsoft YaHei", 8))
@@ -743,6 +749,211 @@ class MiniMultiDayVWAPWidget(QWidget):
             p.setPen(QColor("#cbd5e1"))
             p.drawText(left_pad + 4, 17, badge)
 
+    def _paint_daily_kline(self, p: QPainter, w: int, h: int, vs: int, ve: int, total_n: int) -> None:
+        def _slice(seq: List[Any]) -> List[Any]:
+            return seq[vs:ve] if len(seq) == total_n else []
+
+        dates = _slice(self._payload.get("dates") or [])
+        opens = _slice(self._payload.get("opens") or [])
+        highs = _slice(self._payload.get("highs") or [])
+        lows = _slice(self._payload.get("lows") or [])
+        closes = _slice(self._payload.get("prices") or [])
+        ma5 = _slice(self._payload.get("ma5") or [])
+        ma10 = _slice(self._payload.get("ma10") or [])
+        ma20 = _slice(self._payload.get("ma20") or [])
+        v5_curve = _slice(self._payload.get("v5_curve") or [])
+        v20_curve = _slice(self._payload.get("v20_curve") or [])
+        ch_up = _slice(self._payload.get("ch_upper") or [])
+        ch_lo = _slice(self._payload.get("ch_lower") or [])
+        volumes = _slice(self._payload.get("volumes") or [])
+        obvs = _slice(self._payload.get("obvs") or [])
+        maobvs = _slice(self._payload.get("maobvs") or [])
+        td_buys = _slice(self._payload.get("td_buys") or [])
+        td_sells = _slice(self._payload.get("td_sells") or [])
+        turnovers = _slice(self._payload.get("turnovers") or [])
+        chart_signals = self._payload.get("chart_signals") or []
+        n = len(closes)
+        if n < 2:
+            return
+
+        left_pad, right_pad, top_pad, bot_pad = 10, 96, 26, 14
+        plot_w = max(60, w - left_pad - right_pad)
+        split_y = int(h * 0.71)
+        top_h = max(60, split_y - top_pad - 6)
+        bot_top = split_y + 18
+        bot_h = max(28, h - bot_top - bot_pad)
+        self._geom_cache = (float(left_pad), float(plot_w), vs, ve, total_n)
+
+        y_vals = [v for v in highs if v > 0] + [v for v in lows if v > 0] + list(closes)
+        for seq in (ma5, ma10, ma20, v20_curve):
+            y_vals.extend(v for v in seq if v > 0)
+        if self._cost_price > 0 and n == total_n:
+            y_vals.append(self._cost_price)
+        if self._inval_price > 0 and n == total_n:
+            y_vals.append(self._inval_price)
+        y_min = min(y_vals)
+        y_max = max(y_vals)
+        if y_max <= y_min:
+            y_max = y_min * 1.02 + 0.01
+        pad = (y_max - y_min) * 0.09
+        y_min -= pad
+        y_max += pad
+
+        def _x(i: int) -> float:
+            return left_pad + (i / max(1, n - 1)) * plot_w
+
+        def _yt(v: float) -> float:
+            return top_pad + (1.0 - (v - y_min) / (y_max - y_min)) * top_h
+
+        # 日期刻度 & 分隔线
+        p.setPen(QPen(QColor("#1e293b"), 1))
+        p.drawLine(QPointF(left_pad, split_y), QPointF(left_pad + plot_w, split_y))
+        step_lbl = max(1, n // 7)
+        p.setFont(QFont("Microsoft YaHei", 8))
+        p.setPen(QColor("#94a3b8"))
+        for i in range(0, n, step_lbl):
+            ds = dates[i][5:] if len(dates) == n and len(dates[i]) >= 10 else ""
+            if ds:
+                p.drawText(QRectF(_x(i) - 22, split_y + 1, 44, 15), Qt.AlignmentFlag.AlignCenter, ds)
+
+        # 成本线 / 防守红线
+        for val, col, st in ((self._cost_price, "#facc15", Qt.PenStyle.DashLine), (self._inval_price, "#ef4444", Qt.PenStyle.DashDotLine)):
+            if val > 0 and y_min <= val <= y_max:
+                p.setPen(QPen(QColor(col), 1.2, st))
+                p.drawLine(QPointF(left_pad, _yt(val)), QPointF(left_pad + plot_w, _yt(val)))
+
+        # 通道上下轨虚线
+        def _line(seq: List[float], color: str, width: float, style=Qt.PenStyle.SolidLine):
+            if len(seq) != n:
+                return
+            p.setPen(QPen(QColor(color), width, style))
+            for i in range(1, n):
+                if seq[i - 1] > 0 and seq[i] > 0:
+                    p.drawLine(QPointF(_x(i - 1), _yt(seq[i - 1])), QPointF(_x(i), _yt(seq[i])))
+
+        _line(ch_up, "#f97316", 1.0, Qt.PenStyle.DotLine)
+        _line(ch_lo, "#38bdf8", 1.0, Qt.PenStyle.DotLine)
+
+        # 阴阳 K 线
+        cw = max(2.0, min(14.0, plot_w / max(1, n) * 0.65))
+        for i in range(n):
+            op = opens[i] if len(opens) == n else closes[i]
+            hi = highs[i] if len(highs) == n else max(op, closes[i])
+            lo = lows[i] if len(lows) == n else min(op, closes[i])
+            cl = closes[i]
+            is_up = cl >= op
+            col = QColor("#ef4444" if is_up else "#22c55e")
+            xc = _x(i)
+            p.setPen(QPen(col, 1.0))
+            p.drawLine(QPointF(xc, _yt(hi)), QPointF(xc, _yt(lo)))
+            yt_top = _yt(max(op, cl))
+            yt_bot = _yt(min(op, cl))
+            bh = max(1.5, yt_bot - yt_top)
+            p.setBrush(QBrush(col) if not is_up else QBrush(QColor("#0b1017")))
+            p.drawRect(QRectF(xc - cw / 2.0, yt_top, cw, bh))
+
+        # MA5/MA10/MA20/20V
+        _line(ma5, "#f8fafc", 1.2)
+        _line(ma10, "#facc15", 1.1)
+        _line(ma20, "#c084fc", 1.2)
+        _line(v20_curve, "#10b981", 1.3, Qt.PenStyle.DashLine)
+
+        # 九转与持仓 [B 成本] 胶囊
+        placed_rects: List[QRectF] = []
+        p.setFont(QFont("Microsoft YaHei", 8, QFont.Weight.Bold))
+        for sig in chart_signals:
+            g_idx = int(sig.get("idx", -1))
+            if not (vs <= g_idx < ve):
+                continue
+            px = float(sig.get("price", 0.0) or 0.0)
+            if px <= 0 or not (y_min <= px <= y_max):
+                continue
+            sx, sy = _x(g_idx - vs), _yt(px)
+            kind = str(sig.get("kind", ""))
+            lbl = str(sig.get("label", ""))
+            if kind == "BUY_REAL":
+                self._draw_capsule(p, sx, sy - 16, lbl, QColor("#7f1d1d"), QColor("#fecaca"), QColor("#ef4444"), placed_rects, top_pad, split_y - 6)
+            elif kind == "SELL_S1":
+                self._draw_capsule(p, sx, sy - 14, lbl, QColor("#713f12"), QColor("#fde047"), QColor("#facc15"), placed_rects, top_pad, split_y - 6)
+            elif kind == "BUY_SIG":
+                self._draw_capsule(p, sx, sy + 14, lbl, QColor("#064e3b"), QColor("#a7f3d0"), QColor("#10b981"), placed_rects, top_pad, split_y - 6, prefer_down=True)
+
+        # 右侧防重叠标签
+        r_items: List[Tuple[float, str, str]] = []
+        lc = closes[-1]
+        pct_c = ((lc / self._cost_price - 1.0) * 100.0) if self._cost_price > 0 else 0.0
+        r_items.append((_yt(lc), f"收:{lc:.2f}({pct_c:+.1f}%)" if self._cost_price > 0 else f"收:{lc:.2f}", "#f8fafc"))
+        if ma5 and y_min <= ma5[-1] <= y_max:
+            r_items.append((_yt(ma5[-1]), f"M5:{ma5[-1]:.2f}", "#e2e8f0"))
+        if ma20 and y_min <= ma20[-1] <= y_max:
+            r_items.append((_yt(ma20[-1]), f"M20:{ma20[-1]:.2f}", "#c084fc"))
+        if v20_curve and y_min <= v20_curve[-1] <= y_max:
+            r_items.append((_yt(v20_curve[-1]), f"20V:{v20_curve[-1]:.2f}", "#10b981"))
+        if self._cost_price > 0 and y_min <= self._cost_price <= y_max:
+            r_items.append((_yt(self._cost_price), f"成:{self._cost_price:.2f}", "#facc15"))
+        r_items.sort(key=lambda t: t[0])
+        placed_ys: List[float] = []
+        p.setFont(QFont("Consolas", 8))
+        for ry, txt, col in r_items:
+            py = max(top_pad + 8, min(split_y - 4, ry))
+            if placed_ys and py - placed_ys[-1] < 13:
+                py = min(split_y - 4, placed_ys[-1] + 13)
+            placed_ys.append(py)
+            p.setPen(QColor(col))
+            p.drawText(int(left_pad + plot_w + 4), int(py + 4), txt)
+
+        # 副图：日线成交量 + OBV(30)/MAOBV(30)
+        if volumes:
+            vmax = max(volumes) if max(volumes) > 0 else 1.0
+            for i, v in enumerate(volumes):
+                op = opens[i] if len(opens) == n else closes[i]
+                bh = (v / vmax) * (bot_h * 0.55)
+                p.fillRect(int(_x(i) - cw / 2), int(bot_top + bot_h - bh), max(1, int(cw)), max(1, int(bh)), QColor("#7f1d1d" if closes[i] >= op else "#14532d"))
+        if len(obvs) == n:
+            ob_all = list(obvs) + list(maobvs[:n])
+            omin, omax = min(ob_all), max(ob_all)
+            if omax <= omin:
+                omax = omin + 1.0
+            def _yb(val: float) -> float:
+                return bot_top + (1.0 - (val - omin) / (omax - omin)) * bot_h
+            if len(maobvs) == n:
+                for i in range(1, n):
+                    poly = QPolygonF([QPointF(_x(i - 1), _yb(obvs[i - 1])), QPointF(_x(i), _yb(obvs[i])), QPointF(_x(i), _yb(maobvs[i])), QPointF(_x(i - 1), _yb(maobvs[i - 1]))])
+                    p.setBrush(QBrush(QColor(16, 185, 129, 34) if obvs[i] >= maobvs[i] else QColor(239, 68, 68, 34)))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.drawPolygon(poly)
+                p.setPen(QPen(QColor("#facc15"), 1.1))
+                for i in range(1, n):
+                    p.drawLine(QPointF(_x(i - 1), _yb(maobvs[i - 1])), QPointF(_x(i), _yb(maobvs[i])))
+            p.setPen(QPen(QColor("#e2e8f0"), 1.2))
+            for i in range(1, n):
+                p.drawLine(QPointF(_x(i - 1), _yb(obvs[i - 1])), QPointF(_x(i), _yb(obvs[i])))
+
+        # 顶栏读数 + 十字光标
+        p.setFont(QFont("Microsoft YaHei", 8))
+        code = self._payload.get("code", "")
+        name = resolve_cn_stock_name(code, self._payload.get("name", ""))
+        if vs <= self._hover_idx < ve:
+            hi = self._hover_idx - vs
+            hx, hy = _x(hi), _yt(closes[hi])
+            p.setPen(QPen(QColor(148, 163, 184, 160), 1, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(hx, top_pad), QPointF(hx, h - bot_pad))
+            p.drawLine(QPointF(left_pad, hy), QPointF(left_pad + plot_w, hy))
+            tv = turnovers[hi] if len(turnovers) == n else 0.0
+            tb = td_buys[hi] if len(td_buys) == n else 0
+            ts = td_sells[hi] if len(td_sells) == n else 0
+            p.setPen(QColor("#fde047"))
+            p.drawText(
+                left_pad + 4, 17,
+                f"{code} {name} [日线] | {dates[hi]} 开:{opens[hi]:.2f} 高:{highs[hi]:.2f} 低:{lows[hi]:.2f} 收:{closes[hi]:.2f} "
+                f"换手:{tv:.2f}% M5:{ma5[hi]:.2f} M20:{ma20[hi]:.2f} 5V:{v5_curve[hi]:.2f} 20V:{v20_curve[hi]:.2f} TD买:{tb}/卖:{ts}"
+            )
+        else:
+            ztxt = f"  |  🔍视口:{n}/{total_n}根(拖拽平移·右键复原)" if n < total_n else "  |  滚轮缩放·双击放大(X)·1~6切周期"
+            extra = f"  |  {self._summary_banner}" if self._summary_banner else ""
+            p.setPen(QColor("#cbd5e1"))
+            p.drawText(left_pad + 4, 17, f"{code} {name} [日线K线]  |  白:M5 黄:M10 紫:M20 虚绿:20V{extra}{ztxt}")
+
 
 # ── 3. 策略参数热调对话框 ─────────────────────────────────────────────────────
 class FollowStrategyParamDialog(QDialog):
@@ -825,6 +1036,7 @@ class FollowStrategyManagerDialog(QWidget):
     open_sbc_requested = pyqtSignal(str, str)
     _sig_cycle_ready = pyqtSignal(dict)
     _sig_replay_ready = pyqtSignal(dict)
+    _sig_chart_ready = pyqtSignal(str, str, dict)
 
     def __init__(
         self,
@@ -861,6 +1073,9 @@ class FollowStrategyManagerDialog(QWidget):
         self._last_signals: Dict[str, StrategySignal] = {}
         self._poll_sec: int = 2
         self._chart_days: int = 5
+        self._chart_mode: str = "5d"     # 1d | 3d | 5d | 10d | 20d | day
+        self._daily_kline_mem: Dict[str, Dict[str, Any]] = {}
+        self._chart_loading_keys: set[Tuple[str, str]] = set()
         self._default_col_widths: Tuple[int, ...] = (98, 62, 74, 88, 92, 62, 86, 175, 165, 86, 130, 68, 128)
         self._chart_maximized: bool = False
         self._saved_normal_split_sizes: List[int] = [270, 460]
@@ -891,6 +1106,7 @@ class FollowStrategyManagerDialog(QWidget):
 
         self._sig_cycle_ready.connect(self._apply_cycle_payload)
         self._sig_replay_ready.connect(self._apply_replay_summary)
+        self._sig_chart_ready.connect(self._apply_async_chart_payload)
 
         self._build_ui()
         self._restore_layout()
@@ -1023,13 +1239,13 @@ class FollowStrategyManagerDialog(QWidget):
         cwl.setSpacing(2)
         chart_bar = QHBoxLayout()
         chart_bar.addWidget(QLabel("周期:"))
-        self._day_btns: Dict[int, QPushButton] = {}
-        for days, lbl in ((1, "当日"), (3, "3日"), (5, "5日")):
+        self._mode_btns: Dict[str, QPushButton] = {}
+        for mode_key, lbl in (("1d", "当日"), ("3d", "3日"), ("5d", "5日"), ("10d", "10日"), ("20d", "20日"), ("day", "日线")):
             b = QPushButton(lbl)
             b.setCheckable(True)
-            b.setChecked(days == self._chart_days)
-            b.clicked.connect(lambda _c, d=days: self._set_chart_days(d))
-            self._day_btns[days] = b
+            b.setChecked(mode_key == self._chart_mode)
+            b.clicked.connect(lambda _c, m=mode_key: self._set_chart_mode(m))
+            self._mode_btns[mode_key] = b
             chart_bar.addWidget(b)
         self.btn_zoom_reset = QPushButton("↺ 复原缩放")
         self.btn_zoom_reset.setToolTip("重置分时缩放至全视口（也可右键单击图表或按 0 键）")
@@ -1278,12 +1494,33 @@ class FollowStrategyManagerDialog(QWidget):
             self._save_layout()
 
     def _set_chart_days(self, days: int) -> None:
-        self._chart_days = int(days)
-        for d, b in self._day_btns.items():
-            b.setChecked(d == self._chart_days)
+        m = {1: "1d", 3: "3d", 5: "5d", 10: "10d", 20: "20d"}.get(int(days), "5d")
+        self._set_chart_mode(m)
+
+    def _set_chart_mode(self, mode_key: str) -> None:
+        if mode_key not in ("1d", "3d", "5d", "10d", "20d", "day"):
+            mode_key = "5d"
+        self._chart_mode = mode_key
+        if mode_key.endswith("d"):
+            self._chart_days = int(mode_key[:-1])
+        for k, b in self._mode_btns.items():
+            b.setChecked(k == self._chart_mode)
         if self._selected_code:
             self._update_mini_chart(self._selected_code)
         self._on_layout_dirty()
+
+    def _apply_async_chart_payload(self, code: str, mode_key: str, pl: Dict[str, Any]) -> None:
+        self._chart_loading_keys.discard((code, mode_key))
+        if self._closed or not pl:
+            return
+        if mode_key == "day":
+            self._daily_kline_mem[code] = pl
+        if self._selected_code == code and self._chart_mode == mode_key:
+            row = next((r for r in self._last_rows if r["code"] == code), None)
+            pos = self._pos_mgr.get_position(code)
+            cost = float(row.get("cost_price", 0.0) or 0.0) if row else (pos.cost_price if pos else 0.0)
+            inval = float(row.get("inval_price", 0.0) or 0.0) if row else 0.0
+            self.mini_chart.set_payload(pl, cost_price=cost, inval_price=inval)
 
     def toggle_chart_maximize(self) -> None:
         """X 键/按钮/双击图表快速全窗放大或还原多日 VWAP 买卖点大图。"""
@@ -1349,6 +1586,14 @@ class FollowStrategyManagerDialog(QWidget):
                 self.mini_chart.reset_zoom()
                 event.accept()
                 return
+            _mode_shortcuts = {
+                Qt.Key.Key_1: "1d", Qt.Key.Key_2: "3d", Qt.Key.Key_3: "5d",
+                Qt.Key.Key_4: "10d", Qt.Key.Key_5: "20d", Qt.Key.Key_6: "day",
+            }
+            if key in _mode_shortcuts:
+                self._set_chart_mode(_mode_shortcuts[key])
+                event.accept()
+                return
             if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
                 # 放大态或焦点不在表格上时，同样支持键盘上下翻股联动！
                 if self._chart_maximized or focus_w is not self.table:
@@ -1362,7 +1607,6 @@ class FollowStrategyManagerDialog(QWidget):
         c6 = norm_code6(code)
         pos = self._pos_mgr.get_position(c6)
         strat = self._registry.get_for_code(c6)
-        pl = self._engine.get_mini_chart_payload(c6, max_days=self._chart_days, pos=pos, strategy=strat)
         row = next((r for r in self._last_rows if r["code"] == c6), None)
         cost = float(row.get("cost_price", 0.0) or 0.0) if row else (pos.cost_price if pos else 0.0)
         inval = float(row.get("inval_price", 0.0) or 0.0) if row else 0.0
@@ -1370,7 +1614,42 @@ class FollowStrategyManagerDialog(QWidget):
             self.mini_chart.set_summary_banner(f"{row.get('pnl_text', '')} | {row.get('action_text', '')} | 红:{row.get('inval_text', '-')} (↑↓翻股·X还原)")
         else:
             self.mini_chart.set_summary_banner("")
+
+        if self._chart_mode == "day":
+            cached = self._daily_kline_mem.get(c6)
+            if cached:
+                self.mini_chart.set_payload(cached, cost_price=cost, inval_price=inval)
+            key = (c6, "day")
+            if key not in self._chart_loading_keys:
+                self._chart_loading_keys.add(key)
+
+                def _load_day() -> None:
+                    pl_d = self._feed.load_daily_kline_payload(c6, dl=120, pos=pos)
+                    self._sig_chart_ready.emit(c6, "day", pl_d)
+
+                threading.Thread(target=_load_day, name=f"FollowDayKline-{c6}", daemon=True).start()
+            return
+
+        pl = self._engine.get_mini_chart_payload(c6, max_days=self._chart_days, pos=pos, strategy=strat)
         self.mini_chart.set_payload(pl, cost_price=cost, inval_price=inval)
+
+        # 若切换至 10日/20日 且内存历史天数不足，后台异步经 TDX 补齐
+        if self._chart_days >= 10 and int(pl.get("days_count", 0) or 0) < self._chart_days:
+            key = (c6, self._chart_mode)
+            if key not in self._chart_loading_keys:
+                self._chart_loading_keys.add(key)
+                req_days = self._chart_days
+
+                def _load_md() -> None:
+                    bars = self._feed.fetch_multiday_intraday_from_tdx(c6, days=req_days)
+                    if bars:
+                        self._engine.seed_multiday_bars(c6, bars)
+                        pl_md = self._engine.get_mini_chart_payload(c6, max_days=req_days, pos=pos, strategy=strat)
+                        self._sig_chart_ready.emit(c6, f"{req_days}d", pl_md)
+                    else:
+                        self._chart_loading_keys.discard(key)
+
+                threading.Thread(target=_load_md, name=f"FollowMD-{c6}-{req_days}", daemon=True).start()
 
     def focus_code(self, code: str) -> None:
         c6 = norm_code6(code)
@@ -1592,6 +1871,7 @@ class FollowStrategyManagerDialog(QWidget):
                 "col_widths": col_widths,
                 "splitter_sizes": split_sizes,
                 "chart_days": self._chart_days,
+                "chart_mode": self._chart_mode,
                 "show_obs": bool(self.chk_show_obs.isChecked()),
                 "stays_on_top": bool(self.stays_on_top),
             }
@@ -1626,11 +1906,17 @@ class FollowStrategyManagerDialog(QWidget):
             if isinstance(ss, list) and len(ss) == 2 and sum(int(x) for x in ss) > 100 and int(ss[0]) > 40:
                 self._saved_normal_split_sizes = [int(ss[0]), int(ss[1])]
                 self.v_split.setSizes([int(ss[0]), int(ss[1])])
-            cd = int(d.get("chart_days", self._chart_days) or self._chart_days)
-            if cd in self._day_btns:
+            cm = str(d.get("chart_mode", "") or "")
+            if cm in self._mode_btns:
+                self._chart_mode = cm
+                if cm.endswith("d"):
+                    self._chart_days = int(cm[:-1])
+            else:
+                cd = int(d.get("chart_days", self._chart_days) or self._chart_days)
                 self._chart_days = cd
-                for k, btn in self._day_btns.items():
-                    btn.setChecked(k == cd)
+                self._chart_mode = {1: "1d", 3: "3d", 5: "5d", 10: "10d", 20: "20d"}.get(cd, "5d")
+            for k, btn in self._mode_btns.items():
+                btn.setChecked(k == self._chart_mode)
             if "show_obs" in d:
                 self.chk_show_obs.setChecked(bool(d["show_obs"]))
         except Exception:

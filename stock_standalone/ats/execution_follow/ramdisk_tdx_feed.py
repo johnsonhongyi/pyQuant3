@@ -287,6 +287,7 @@ class RamdiskTdxDataFeed:
         daily_loader: Optional[Callable[[str, int, bool], pd.DataFrame]] = None,
         quote_fetcher: Optional[Callable[[List[str]], List[Dict[str, Any]]]] = None,
         intraday_fetcher: Optional[Callable[[str], pd.DataFrame]] = None,
+        multiday_fetcher: Optional[Callable[[str, int], pd.DataFrame]] = None,
     ):
         self._lock = threading.RLock()
         self._minute_cache_path = Path(minute_cache_path) if minute_cache_path else None
@@ -294,9 +295,12 @@ class RamdiskTdxDataFeed:
         self._daily_loader = daily_loader
         self._quote_fetcher = quote_fetcher
         self._intraday_fetcher = intraday_fetcher
+        self._multiday_fetcher = multiday_fetcher
 
         # 缓存
         self._daily_cache: Dict[Tuple[str, str, bool], DailyContext] = {}
+        self._daily_kline_cache: Dict[Tuple[str, str, int], pd.DataFrame] = {}
+        self._tdx_multiday_cache: Dict[Tuple[str, int, str], List[IntradayBar]] = {}
         self._pkl_sig: Optional[Tuple[str, float, int]] = None
         self._pkl_data: Dict[str, Any] = {}
         self._h5_bars_cache: Dict[Tuple[str, str], List[IntradayBar]] = {}
@@ -665,6 +669,288 @@ class RamdiskTdxDataFeed:
                 "is_fresh": bool(price > 0.0),
             }
         return out
+
+    # ── L2b: TDX 10日 / 20日 多日分时拉取与智能抽稀 ──────────────────────────
+    def fetch_multiday_intraday_from_tdx(self, code: str, *, days: int = 10) -> List[IntradayBar]:
+        """后台拉取 10日/20日 分时数据（带当日内存缓存），超过 1200 根时对历史日按 5m 窗口保高低聚合。"""
+        c6 = norm_code6(code)
+        req_days = max(1, int(days))
+        today_s = datetime.datetime.now().strftime("%Y-%m-%d")
+        cache_key = (c6, req_days, today_s)
+        with self._lock:
+            hit = self._tdx_multiday_cache.get(cache_key)
+            if hit is not None:
+                return list(hit)
+
+        df = None
+        try:
+            if self._multiday_fetcher is not None:
+                df = self._multiday_fetcher(c6, req_days)
+            else:
+                from ats.tdx_realtime_fetcher import TDXConnectionPoolFactory
+                fetcher = TDXConnectionPoolFactory.get_fetcher()
+                if fetcher is not None:
+                    df = fetcher.fetch_multi_day_intraday_bars(c6, days=req_days)
+        except Exception as exc:
+            self._last_tdx_error = str(exc)
+            logger.debug("[RamdiskTdxDataFeed] TDX %d日分时 %s 拉取失败: %s", req_days, c6, exc)
+            return []
+
+        if df is None or getattr(df, "empty", True):
+            return []
+
+        bars: List[IntradayBar] = []
+        try:
+            for _, row in df.iterrows():
+                ds = str(row.get("date", today_s))[:10]
+                hm = str(row.get("time_only", row.get("time", "")))[:5]
+                if not hm and "datetime" in row:
+                    s_dt = str(row["datetime"])
+                    if len(s_dt) >= 16:
+                        ds, hm = s_dt[:10], s_dt[11:16]
+                c = safe_float(row.get("close", 0.0))
+                if c <= 0.0:
+                    continue
+                o = safe_float(row.get("open", c)) or c
+                h = safe_float(row.get("high", c)) or c
+                l = safe_float(row.get("low", c)) or c
+                v = max(0.0, safe_float(row.get("bar_vol", row.get("vol", row.get("volume", 0.0)))))
+                amt = max(0.0, safe_float(row.get("bar_amt", row.get("amount", 0.0))))
+                vw = safe_float(row.get("vwap", 0.0))
+                try:
+                    ts = datetime.datetime.strptime(f"{ds} {hm}", "%Y-%m-%d %H:%M").timestamp() if hm else time.time()
+                except Exception:
+                    ts = time.time()
+                bars.append(IntradayBar(
+                    ts=ts, date=ds, hhmm=hm or "00:00",
+                    open=o, high=h, low=l, close=c,
+                    volume=v, amount=amt, vwap=vw,
+                ))
+        except Exception as exc:
+            logger.debug("[RamdiskTdxDataFeed] 解析 TDX %d日分时 %s 失败: %s", req_days, c6, exc)
+            return []
+
+        if not bars:
+            return []
+        bars.sort(key=lambda b: b.ts)
+
+        # 超过 1200 根时保留最新交易日明细，历史日按 5 根一组保高/低/收/量/额聚合提速绘制
+        if len(bars) > 1200:
+            last_day = bars[-1].date
+            hist = [b for b in bars if b.date != last_day]
+            today_part = [b for b in bars if b.date == last_day]
+            compact: List[IntradayBar] = []
+            step = 5
+            i = 0
+            while i < len(hist):
+                d_cur = hist[i].date
+                chunk: List[IntradayBar] = []
+                while i < len(hist) and hist[i].date == d_cur and len(chunk) < step:
+                    chunk.append(hist[i])
+                    i += 1
+                compact.append(IntradayBar(
+                    ts=chunk[-1].ts,
+                    date=d_cur,
+                    hhmm=chunk[-1].hhmm,
+                    open=chunk[0].open,
+                    high=max(x.high for x in chunk),
+                    low=min(x.low for x in chunk),
+                    close=chunk[-1].close,
+                    volume=sum(x.volume for x in chunk),
+                    amount=sum(x.amount for x in chunk),
+                    vwap=chunk[-1].vwap,
+                ))
+            bars = compact + today_part
+
+        with self._lock:
+            self._tdx_multiday_cache[cache_key] = bars
+        return list(bars)
+
+    # ── L0b: 日线 K 线绘图数据（含 MA/5V/20V/通道/九转/OBV30）───────────────────
+    def load_daily_kline_payload(
+        self,
+        code: str,
+        *,
+        dl: int = 120,
+        pos: Any = None,
+        live_quote: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """读取 tdd.get_tdx_Exp_day_to_df 完整日线并输出 chart_mode='day' 绘图字典。"""
+        c6 = norm_code6(code)
+        today_s = datetime.datetime.now().strftime("%Y-%m-%d")
+        req_dl = max(30, int(dl))
+        ckey = (c6, today_s, req_dl)
+        with self._lock:
+            df_raw = self._daily_kline_cache.get(ckey)
+
+        if df_raw is None:
+            try:
+                if self._daily_loader is not None:
+                    df_raw = self._daily_loader(c6, req_dl, True)
+                else:
+                    from JSONData import tdx_data_Day as tdd
+                    df_raw = tdd.get_tdx_Exp_day_to_df(c6, dl=req_dl, fastohlc=False)
+            except Exception as exc:
+                logger.debug("[RamdiskTdxDataFeed] 日线K线 %s 加载失败: %s", c6, exc)
+                return {}
+            if df_raw is not None and not df_raw.empty:
+                with self._lock:
+                    self._daily_kline_cache[ckey] = df_raw
+
+        df = _normalize_tdd_daily_df(df_raw) if (df_raw is not None and not df_raw.empty) else pd.DataFrame()
+        if df.empty:
+            return {}
+
+        dates = df["_date_str"].tolist()
+        opens = pd.to_numeric(df["open"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        highs = pd.to_numeric(df["high"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        lows = pd.to_numeric(df["low"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        closes = pd.to_numeric(df["close"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        vols = pd.to_numeric(df["vol"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        amts = (
+            pd.to_numeric(df["amount"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            if "amount" in df.columns
+            else closes * vols
+        )
+
+        # 量纲校验
+        valid_m = (vols > 0) & (amts > 0) & (closes > 0)
+        if np.any(valid_m):
+            svw = amts[valid_m][-1] / vols[valid_m][-1]
+            sc = closes[valid_m][-1]
+            if svw > sc * 20.0:
+                amts = amts / 100.0
+            elif svw < sc * 0.05:
+                amts = amts * 100.0
+
+        # 融合当日实时报价更新最后一根 K 线
+        if isinstance(live_quote, dict) and safe_float(live_quote.get("price", 0.0)) > 0.0:
+            q_d = str(live_quote.get("trade_date", today_s))[:10]
+            q_p = safe_float(live_quote.get("price", 0.0))
+            q_o = safe_float(live_quote.get("open", q_p)) or q_p
+            q_h = max(q_p, safe_float(live_quote.get("high", q_p)))
+            q_l = min(q_p, safe_float(live_quote.get("low", q_p)) or q_p)
+            q_v = max(0.0, safe_float(live_quote.get("vol_shares", 0.0)))
+            q_a = max(0.0, safe_float(live_quote.get("amount_yuan", 0.0)))
+            if dates and dates[-1] == q_d:
+                opens[-1] = q_o
+                highs[-1] = max(highs[-1], q_h)
+                lows[-1] = min(lows[-1], q_l) if lows[-1] > 0 else q_l
+                closes[-1] = q_p
+                if q_v > vols[-1]:
+                    vols[-1] = q_v
+                if q_a > amts[-1]:
+                    amts[-1] = q_a
+            elif dates and q_d > dates[-1]:
+                dates.append(q_d)
+                opens = np.append(opens, q_o)
+                highs = np.append(highs, q_h)
+                lows = np.append(lows, q_l)
+                closes = np.append(closes, q_p)
+                vols = np.append(vols, q_v)
+                amts = np.append(amts, q_a)
+
+        n = len(closes)
+        cs = pd.Series(closes)
+        ma5 = cs.rolling(5, min_periods=1).mean().to_numpy(dtype=float)
+        ma10 = cs.rolling(10, min_periods=1).mean().to_numpy(dtype=float)
+        ma20 = cs.rolling(20, min_periods=1).mean().to_numpy(dtype=float)
+
+        # 精确滚动 5V / 20V
+        sa = pd.Series(amts)
+        sv = pd.Series(vols)
+        v5_curve = (sa.rolling(5, min_periods=1).sum() / sv.rolling(5, min_periods=1).sum().replace(0, np.nan)).fillna(cs).to_numpy(dtype=float)
+        v20_curve = (sa.rolling(20, min_periods=1).sum() / sv.rolling(20, min_periods=1).sum().replace(0, np.nan)).fillna(cs).to_numpy(dtype=float)
+
+        # OBV / MAOBV(30)
+        obv = np.zeros(n, dtype=float)
+        for i in range(1, n):
+            if closes[i] > closes[i - 1]:
+                obv[i] = obv[i - 1] + vols[i]
+            elif closes[i] < closes[i - 1]:
+                obv[i] = obv[i - 1] - vols[i]
+            else:
+                obv[i] = obv[i - 1]
+        maobv = pd.Series(obv).rolling(30, min_periods=1).mean().to_numpy(dtype=float)
+
+        def _col_list(name: str, is_int: bool = False) -> List[Any]:
+            if name not in df.columns:
+                return ([0] * n) if is_int else ([0.0] * n)
+            arr = pd.to_numeric(df[name], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            if len(arr) < n:
+                arr = np.pad(arr, (0, n - len(arr)), mode="edge")
+            elif len(arr) > n:
+                arr = arr[-n:]
+            return [int(round(x)) for x in arr] if is_int else arr.tolist()
+
+        td_buys = _col_list("td_buy", is_int=True)
+        td_sells = _col_list("td_sell", is_int=True)
+        turnovers = _col_list("ratio1", is_int=False)
+        ch_upper = _col_list("ch_upper", is_int=False)
+        ch_lower = _col_list("ch_lower", is_int=False)
+
+        # 持仓买入点 + 九转高位/破 MA5&5V 警示
+        chart_signals: List[Dict[str, Any]] = []
+        if pos is not None and getattr(pos, "buy_date", "") and float(getattr(pos, "cost_price", 0.0) or 0.0) > 0:
+            bd = str(pos.buy_date)[:10]
+            if bd in dates:
+                bi = dates.index(bd)
+                chart_signals.append({
+                    "idx": bi, "price": float(pos.cost_price),
+                    "kind": "BUY_REAL", "label": f"B {pos.cost_price:.2f}",
+                    "reason": f"持仓买入 {bd} 成本 {pos.cost_price:.2f}",
+                })
+        for i in range(n):
+            if td_sells[i] in (8, 9):
+                chart_signals.append({
+                    "idx": i, "price": float(highs[i]),
+                    "kind": "SELL_S1", "label": f"卖{td_sells[i]}",
+                    "reason": f"{dates[i]} 神奇九转高点 卖{td_sells[i]}",
+                })
+            elif td_buys[i] in (8, 9):
+                chart_signals.append({
+                    "idx": i, "price": float(lows[i]),
+                    "kind": "BUY_SIG", "label": f"买{td_buys[i]}",
+                    "reason": f"{dates[i]} 神奇九转低点 买{td_buys[i]}",
+                })
+
+        from ats.execution_follow.contracts import resolve_cn_stock_name
+        return {
+            "chart_mode": "day",
+            "code": c6,
+            "name": resolve_cn_stock_name(c6, getattr(pos, "name", "") if pos else ""),
+            "dates": dates,
+            "hhmms": [""] * n,
+            "opens": opens.tolist(),
+            "highs": highs.tolist(),
+            "lows": lows.tolist(),
+            "prices": closes.tolist(),
+            "closes": closes.tolist(),
+            "vwaps": v5_curve.tolist(),
+            "v3_curve": ma5.tolist(),
+            "v5_curve": v5_curve.tolist(),
+            "v20_curve": v20_curve.tolist(),
+            "ma5": ma5.tolist(),
+            "ma10": ma10.tolist(),
+            "ma20": ma20.tolist(),
+            "ch_upper": ch_upper,
+            "ch_lower": ch_lower,
+            "volumes": vols.tolist(),
+            "obvs": obv.tolist(),
+            "maobvs": maobv.tolist(),
+            "td_buys": td_buys,
+            "td_sells": td_sells,
+            "turnovers": turnovers,
+            "td_sell": int(td_sells[-1]) if td_sells else 0,
+            "td_buy": int(td_buys[-1]) if td_buys else 0,
+            "turnover_pct": float(turnovers[-1]) if turnovers else 0.0,
+            "virtual_turnover_ratio": 1.0,
+            "support_today": float(ch_lower[-1]) if ch_lower else 0.0,
+            "resist_today": float(ch_upper[-1]) if ch_upper else 0.0,
+            "chart_signals": chart_signals,
+            "day_boxes": [],
+            "trend_arrows": [],
+        }
 
     @property
     def last_tdx_error(self) -> str:

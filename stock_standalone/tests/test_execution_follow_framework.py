@@ -594,3 +594,70 @@ def test_follow_ui_persistence_arrow_keys_x_zoom_and_wheel(tmp_path: Path):
     dlg2.close()
 
 
+def test_daily_kline_payload_and_10d_20d_modes(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.follow_strategy_manager_dialog import FollowStrategyManagerDialog
+
+    app = QApplication.instance() or QApplication([])
+    dates = pd.date_range("2026-08-01", periods=60, freq="B").strftime("%Y-%m-%d").tolist()
+    df_day = pd.DataFrame({
+        "date": dates,
+        "open": np.linspace(10.0, 13.0, 60),
+        "high": np.linspace(10.3, 13.4, 60),
+        "low": np.linspace(9.8, 12.8, 60),
+        "close": np.linspace(10.1, 13.2, 60),
+        "vol": np.full(60, 1_000_000.0),
+        "amount": np.linspace(10.1, 13.2, 60) * 1_000_000.0,
+        "td_buy": [0] * 59 + [8],
+        "td_sell": [0] * 50 + [8] + [0] * 9,
+        "ratio1": np.full(60, 2.5),
+        "ch_upper": np.linspace(10.5, 13.8, 60),
+        "ch_lower": np.linspace(9.5, 12.5, 60),
+    })
+
+    feed = RamdiskTdxDataFeed(daily_loader=lambda c, dl, full: df_day)
+    pos = FollowPositionState(code="002384", name="东山精密", cost_price=11.5, current_shares=1000, sellable_shares=1000, buy_date=dates[30])
+    pl = feed.load_daily_kline_payload("002384", dl=60, pos=pos)
+    assert pl["chart_mode"] == "day"
+    assert len(pl["prices"]) == 60
+    assert len(pl["v5_curve"]) == 60 and len(pl["v20_curve"]) == 60
+    assert len(pl["obvs"]) == 60 and len(pl["maobvs"]) == 60
+    assert any(s["kind"] == "BUY_REAL" for s in pl["chart_signals"])
+    assert any(s["label"] == "卖8" for s in pl["chart_signals"])
+
+    # 验证日线模式离屏渲染及最小 15 根滚轮缩放
+    layout_p = tmp_path / "layout_day.json"
+    reg = StrategyRegistry(profiles_path=tmp_path / "profiles.json")
+    reg.register(VWAPMultiDayStructureStrategy())
+    mgr = FollowPositionManager(state_path=tmp_path / "pos.json", audit_log_path=tmp_path / "audit.jsonl")
+    dlg = FollowStrategyManagerDialog(
+        feed=feed, pos_manager=mgr, registry=reg,
+        auto_start_timer=False, layout_config_path=layout_p,
+    )
+    assert set(("1d", "3d", "5d", "10d", "20d", "day")).issubset(dlg._mode_btns.keys())
+    dlg.mini_chart.resize(800, 320)
+    dlg.mini_chart.set_payload(pl, cost_price=11.5, inval_price=11.0)
+    dlg.mini_chart.grab()
+    for _ in range(12):
+        dlg.mini_chart.zoom_by(120)
+    assert (dlg.mini_chart._view_end - dlg.mini_chart._view_start) == 15
+    dlg.mini_chart.reset_zoom()
+    assert (dlg.mini_chart._view_end - dlg.mini_chart._view_start) == 60
+
+    # 持久化 chart_mode="20d" / "day"
+    dlg._set_chart_mode("20d")
+    dlg._save_layout()
+    dlg.close()
+
+    dlg2 = FollowStrategyManagerDialog(
+        feed=feed, pos_manager=mgr, registry=reg,
+        auto_start_timer=False, layout_config_path=layout_p,
+    )
+    assert dlg2._chart_mode == "20d"
+    assert dlg2._chart_days == 20
+    dlg2.close()
+    feed.close()
+
+
+

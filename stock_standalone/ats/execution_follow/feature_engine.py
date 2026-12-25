@@ -167,9 +167,9 @@ class IncrementalVWAPFeatureEngine:
                     buf.cum_bar_amt += amt
                     self._step_intraday_fsm(buf, nb)
 
-            # 限制历史绘图点长度防内存膨胀
-            if len(buf.hist_bars) > 1200:
-                buf.hist_bars = buf.hist_bars[-1200:]
+            # 限制历史绘图点长度防内存膨胀（支持 10日/20日 分时）
+            if len(buf.hist_bars) > 2400:
+                buf.hist_bars = buf.hist_bars[-2400:]
 
     def _reset_intraday_fsm(self, buf: _StockTrackBuffer, trade_date: str) -> None:
         buf.trade_date = trade_date
@@ -566,7 +566,7 @@ class IncrementalVWAPFeatureEngine:
         code: str,
         *,
         max_days: int = 5,
-        max_bars: int = 1200,
+        max_bars: int = 2400,
         pos: Optional[FollowPositionState] = None,
         strategy: Optional[Any] = None,
     ) -> Dict[str, Any]:
@@ -799,6 +799,8 @@ class IncrementalVWAPFeatureEngine:
                 })
 
         return {
+            "chart_mode": "intraday",
+            "days_count": len(day_boxes),
             "code": c6,
             "name": disp_name,
             "prices": prices,
