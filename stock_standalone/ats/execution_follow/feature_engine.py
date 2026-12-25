@@ -1,0 +1,610 @@
+# -*- coding: utf-8 -*-
+"""
+ats/execution_follow/feature_engine.py
+--------------------------------------
+O(1) 增量多日 VWAP (VW/3V/5V/10V/20V) + 反抽受阻状态机(黄圈) +
+因果波峰递降检测 + 归一化虚拟换手比 + 连续 OBV(30)/MAOBV(30) 背离引擎。
+
+设计目标：
+- 仅跟踪持仓与自选池（K <= 30 只标的），单帧耗时 p95 < 2.0 ms；
+- 严格因果，绝不偷看未来 K 线；
+- 绝不用 0 或昨日均价静默冒充今日有效 VWAP。
+"""
+
+from __future__ import annotations
+
+import collections
+import datetime
+import math
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from ats.execution_follow.contracts import (
+    FRESH_LIVE_TDX,
+    FRESH_MISSING,
+    FRESH_RAMDISK,
+    FRESH_STALE,
+    DailyContext,
+    IntradayBar,
+    MultiDayVWAPFeatures,
+    norm_code6,
+    safe_float,
+)
+
+
+def _get_work_time_ratio(now_dt: Optional[datetime.datetime] = None) -> float:
+    """复用系统 cct.get_work_time_ratio，缺失时按 A 股 240 分钟交易时段安全计算。"""
+    try:
+        from JohnsonUtil import commonTips as cct
+        r = float(cct.get_work_time_ratio(resample="d", now_time=now_dt) or 0.0)
+        if 0.0 < r <= 1.0:
+            return r
+    except Exception:
+        pass
+    dt = now_dt or datetime.datetime.now()
+    mins = dt.hour * 60 + dt.minute
+    if mins <= 9 * 60 + 30:
+        return 0.02
+    if mins <= 11 * 60 + 30:
+        elapsed = mins - (9 * 60 + 30)
+    elif mins < 13 * 60:
+        elapsed = 120
+    elif mins <= 15 * 60:
+        elapsed = 120 + (mins - 13 * 60)
+    else:
+        elapsed = 240
+    return max(0.02, min(1.0, elapsed / 240.0))
+
+
+@dataclass
+class _StockTrackBuffer:
+    code: str
+    name: str = ""
+    trade_date: str = ""
+    daily: Optional[DailyContext] = None
+    hist_bars: List[IntradayBar] = field(default_factory=list)   # 近 3~5 日分时（含 VW/OBV）
+    today_bars: Deque[IntradayBar] = field(default_factory=lambda: collections.deque(maxlen=260))
+
+    # 反抽 VWAP 受阻状态机（对应图2两个黄圈）
+    reject_state: str = "ABOVE"           # ABOVE | BELOW_ARMED | TOUCHING_VW
+    below_arm_bars: int = 0
+    above_reclaim_bars: int = 0
+    rebound_peak: float = 0.0
+    rebound_vol_sum: float = 0.0
+    rebound_vol_cnt: int = 0
+    rebound_avg_vol: float = 1.0
+    last_rebound_vol_ratio: float = 1.0
+    vwap_reject_count: int = 0
+    last_reject_price: float = 0.0
+    last_reject_hhmm: str = ""
+    reject_markers: List[Tuple[str, float, float]] = field(default_factory=list)
+
+    # 因果波峰检测（右邻确认 3 根 bar）
+    peaks: Deque[Tuple[str, float, float]] = field(default_factory=lambda: collections.deque(maxlen=20))  # (hhmm, price, obv)
+    lower_high_count: int = 0
+    last_confirmed_peak_idx: int = -1
+
+    # 连续 OBV(30) 状态
+    obv_val: float = 0.0
+    obv_window: Deque[float] = field(default_factory=lambda: collections.deque(maxlen=30))
+    obv_sum: float = 0.0
+    prev_bar_close: float = 0.0
+    minutes_above_vw: int = 0
+    minutes_below_vw: int = 0
+    cum_bar_vol: float = 0.0
+    cum_bar_amt: float = 0.0
+    last_quote_vol: float = 0.0
+    last_quote_amt: float = 0.0
+    last_hhmm: str = ""
+    last_feat: Optional[MultiDayVWAPFeatures] = None
+
+
+class IncrementalVWAPFeatureEngine:
+    """线程安全的增量多日 VWAP + 量/换手/OBV 实时特征计算引擎。"""
+
+    def __init__(self, obv_ma_period: int = 30):
+        self._lock = threading.RLock()
+        self._obv_period = max(5, int(obv_ma_period))
+        self._buffers: Dict[str, _StockTrackBuffer] = {}
+        self._latencies_ms: Deque[float] = collections.deque(maxlen=120)
+
+    def set_daily_context(self, code: str, daily: DailyContext) -> None:
+        c6 = norm_code6(code)
+        with self._lock:
+            buf = self._buffers.setdefault(c6, _StockTrackBuffer(code=c6))
+            buf.daily = daily
+
+    def seed_multiday_bars(self, code: str, bars: List[IntradayBar], *, trade_date: Optional[str] = None) -> None:
+        """
+        灌入近 3~5 日分时基线（来自 RAMDisk pkl / sina_h5 / TDX 1m），
+        预计算连续 OBV(30)/MAOBV(30) 与每日 VWAP，供盘中增量衔接和微缩图绘制。
+        """
+        c6 = norm_code6(code)
+        today_s = trade_date or datetime.datetime.now().strftime("%Y-%m-%d")
+        if not bars:
+            return
+        with self._lock:
+            buf = self._buffers.setdefault(c6, _StockTrackBuffer(code=c6))
+            buf.hist_bars.clear()
+            buf.today_bars.clear()
+            buf.obv_window = collections.deque(maxlen=self._obv_period)
+            buf.obv_sum = 0.0
+            buf.obv_val = 0.0
+            buf.prev_bar_close = 0.0
+            self._reset_intraday_fsm(buf, today_s)
+
+            day_pv = 0.0
+            day_vol = 0.0
+            cur_day = ""
+            sorted_bars = sorted(bars, key=lambda b: b.ts)
+            for b in sorted_bars:
+                if b.date != cur_day:
+                    day_pv = 0.0
+                    day_vol = 0.0
+                    cur_day = b.date
+                amt = b.amount if b.amount > 0.0 else (b.close * b.volume)
+                day_pv += amt
+                day_vol += max(0.0, b.volume)
+                vw = (day_pv / day_vol) if day_vol > 0.0 else b.close
+                obv, maobv = self._push_obv(buf, b.close, max(0.0, b.volume))
+                nb = IntradayBar(
+                    ts=b.ts, date=b.date, hhmm=b.hhmm,
+                    open=b.open, high=b.high, low=b.low, close=b.close,
+                    volume=max(0.0, b.volume), amount=amt,
+                    vwap=vw, obv=obv, maobv=maobv,
+                )
+                buf.hist_bars.append(nb)
+                if b.date == today_s:
+                    buf.today_bars.append(nb)
+                    buf.cum_bar_vol += max(0.0, b.volume)
+                    buf.cum_bar_amt += amt
+                    self._step_intraday_fsm(buf, nb)
+
+            # 限制历史绘图点长度防内存膨胀
+            if len(buf.hist_bars) > 1200:
+                buf.hist_bars = buf.hist_bars[-1200:]
+
+    def _reset_intraday_fsm(self, buf: _StockTrackBuffer, trade_date: str) -> None:
+        buf.trade_date = trade_date
+        buf.reject_state = "ABOVE"
+        buf.below_arm_bars = 0
+        buf.above_reclaim_bars = 0
+        buf.rebound_peak = 0.0
+        buf.rebound_vol_sum = 0.0
+        buf.rebound_vol_cnt = 0
+        buf.last_rebound_vol_ratio = 1.0
+        buf.vwap_reject_count = 0
+        buf.last_reject_price = 0.0
+        buf.last_reject_hhmm = ""
+        buf.reject_markers.clear()
+        buf.peaks.clear()
+        buf.lower_high_count = 0
+        buf.last_confirmed_peak_idx = -1
+        buf.minutes_above_vw = 0
+        buf.minutes_below_vw = 0
+        buf.cum_bar_vol = 0.0
+        buf.cum_bar_amt = 0.0
+        buf.last_quote_vol = 0.0
+        buf.last_quote_amt = 0.0
+        buf.last_hhmm = ""
+
+    def _push_obv(self, buf: _StockTrackBuffer, close: float, bar_vol: float) -> Tuple[float, float]:
+        if buf.prev_bar_close > 0.0:
+            if close > buf.prev_bar_close:
+                buf.obv_val += bar_vol
+            elif close < buf.prev_bar_close:
+                buf.obv_val -= bar_vol
+        buf.prev_bar_close = close
+        if len(buf.obv_window) == buf.obv_window.maxlen:
+            buf.obv_sum -= buf.obv_window[0]
+        buf.obv_window.append(buf.obv_val)
+        buf.obv_sum += buf.obv_val
+        maobv = buf.obv_sum / len(buf.obv_window) if buf.obv_window else buf.obv_val
+        return buf.obv_val, maobv
+
+    def _step_intraday_fsm(self, buf: _StockTrackBuffer, bar: IntradayBar) -> None:
+        vw = bar.vwap
+        c = bar.close
+        if vw <= 0.0 or c <= 0.0:
+            return
+
+        # 连续站上 / 跌破 VWAP 分钟计数
+        if c >= vw:
+            buf.minutes_above_vw += 1
+            buf.minutes_below_vw = 0
+        else:
+            buf.minutes_below_vw += 1
+            buf.minutes_above_vw = 0
+
+        # 更新基准均量
+        if len(buf.today_bars) >= 5:
+            vols = [b.volume for b in list(buf.today_bars)[-20:] if b.volume > 0]
+            if vols:
+                buf.rebound_avg_vol = sum(vols) / len(vols)
+
+        # 黄圈反抽 VWAP 受阻状态机（严格因果）
+        break_line = vw * 0.9985
+        approach_line = vw * 0.9975
+        reclaim_line = vw * 1.0025
+
+        if buf.reject_state == "ABOVE":
+            if c < break_line:
+                buf.below_arm_bars += 1
+                if buf.below_arm_bars >= 2:
+                    buf.reject_state = "BELOW_ARMED"
+                    buf.above_reclaim_bars = 0
+            else:
+                buf.below_arm_bars = 0
+        elif buf.reject_state == "BELOW_ARMED":
+            if c >= approach_line:
+                buf.reject_state = "TOUCHING_VW"
+                buf.rebound_peak = max(bar.high, c)
+                buf.rebound_vol_sum = max(0.0, bar.volume)
+                buf.rebound_vol_cnt = 1
+                buf.above_reclaim_bars = 1 if c >= reclaim_line else 0
+        elif buf.reject_state == "TOUCHING_VW":
+            if c >= reclaim_line:
+                buf.above_reclaim_bars += 1
+                if buf.above_reclaim_bars >= 3:
+                    # 有效收复站稳 VWAP
+                    buf.reject_state = "ABOVE"
+                    buf.below_arm_bars = 0
+                    return
+            else:
+                buf.above_reclaim_bars = 0
+
+            buf.rebound_peak = max(buf.rebound_peak, bar.high, c)
+            buf.rebound_vol_sum += max(0.0, bar.volume)
+            buf.rebound_vol_cnt += 1
+
+            # 触碰压制带后再度回落超 0.30% 且跌破 break_line -> 确认一次受阻黄圈！
+            if c < buf.rebound_peak * 0.9970 and c < break_line:
+                avg_reb_v = buf.rebound_vol_sum / max(1, buf.rebound_vol_cnt)
+                v_ratio = (avg_reb_v / buf.rebound_avg_vol) if buf.rebound_avg_vol > 0 else 1.0
+                buf.last_rebound_vol_ratio = round(v_ratio, 2)
+                buf.vwap_reject_count += 1
+                buf.last_reject_price = round(buf.rebound_peak, 3)
+                buf.last_reject_hhmm = bar.hhmm
+                buf.reject_markers.append((bar.hhmm, round(buf.rebound_peak, 3), round(v_ratio, 2)))
+                buf.reject_state = "BELOW_ARMED"
+
+        # 因果波峰检测（左右各 2 根 bar 确认，绝不偷看未来）
+        tb = buf.today_bars
+        n = len(tb)
+        if n >= 5:
+            cand_idx = n - 3
+            if cand_idx > buf.last_confirmed_peak_idx:
+                p_prev2 = tb[cand_idx - 2].high
+                p_prev1 = tb[cand_idx - 1].high
+                p_mid = tb[cand_idx].high
+                p_next1 = tb[cand_idx + 1].high
+                p_next2 = tb[cand_idx + 2].high
+                if p_mid >= p_prev1 and p_mid >= p_prev2 and p_mid > p_next1 and p_mid >= p_next2:
+                    if buf.peaks and p_mid < buf.peaks[-1][1] * 0.9980:
+                        buf.lower_high_count += 1
+                    elif buf.peaks and p_mid > buf.peaks[-1][1] * 1.0020:
+                        buf.lower_high_count = 0
+                    buf.peaks.append((tb[cand_idx].hhmm, p_mid, tb[cand_idx].obv))
+                    buf.last_confirmed_peak_idx = cand_idx
+
+    def update_quote(
+        self,
+        quote: Dict[str, Any],
+        *,
+        freshness: str = FRESH_LIVE_TDX,
+        now_ts: Optional[float] = None,
+    ) -> MultiDayVWAPFeatures:
+        """
+        单股 O(1) 实时增量更新并输出完整 MultiDayVWAPFeatures。
+        quote 契约：{code, name, trade_date, hhmm_int, price, open, high, low, prev_close, vol_shares, amount_yuan, vwap}
+        """
+        t0 = time.perf_counter()
+        c6 = norm_code6(quote.get("code", ""))
+        now_dt = datetime.datetime.fromtimestamp(now_ts) if now_ts else datetime.datetime.now()
+        trade_date = str(quote.get("trade_date") or now_dt.strftime("%Y-%m-%d"))[:10]
+        hhmm_int = int(quote.get("hhmm_int") or (now_dt.hour * 100 + now_dt.minute))
+        hhmm_str = f"{hhmm_int // 100:02d}:{hhmm_int % 100:02d}"
+
+        price = safe_float(quote.get("price", 0.0))
+        if price <= 0.0:
+            return MultiDayVWAPFeatures(
+                code=c6,
+                name=str(quote.get("name", "") or ""),
+                trade_date=trade_date,
+                hhmm_int=hhmm_int,
+                freshness=FRESH_MISSING,
+                is_valid=False,
+                data_note="无效价格(<=0)",
+            )
+
+        with self._lock:
+            buf = self._buffers.setdefault(c6, _StockTrackBuffer(code=c6))
+            if quote.get("name"):
+                buf.name = str(quote["name"]).strip()
+            if buf.trade_date != trade_date:
+                self._reset_intraday_fsm(buf, trade_date)
+
+            op = safe_float(quote.get("open", price)) or price
+            hi = safe_float(quote.get("high", price)) or price
+            lo = safe_float(quote.get("low", price)) or price
+            daily = buf.daily
+            prev_c = safe_float(quote.get("prev_close", 0.0)) or (daily.prev_close if daily else 0.0)
+            vol_cum = max(0.0, safe_float(quote.get("vol_shares", 0.0)))
+            amt_cum = max(0.0, safe_float(quote.get("amount_yuan", 0.0)))
+            q_vw = safe_float(quote.get("vwap", 0.0))
+
+            # 若外部直接给当日有效 vwap，校验在 [low*0.95, high*1.05] 内
+            if q_vw > 0.0 and hi > 0.0 and lo > 0.0 and (lo * 0.95 <= q_vw <= hi * 1.05):
+                vw_today = q_vw
+            elif vol_cum > 0.0 and amt_cum > 0.0:
+                cand_vw = amt_cum / vol_cum
+                vw_today = cand_vw if (lo * 0.95 <= cand_vw <= hi * 1.05) else 0.0
+            else:
+                vw_today = 0.0
+
+            if vw_today <= 0.0:
+                # 严禁静默用 0 或昨日均价伪造当日 VWAP；显式标为 STALE/无效
+                return MultiDayVWAPFeatures(
+                    code=c6,
+                    name=buf.name or c6,
+                    trade_date=trade_date,
+                    hhmm_int=hhmm_int,
+                    freshness=FRESH_STALE,
+                    is_valid=False,
+                    price=price, open=op, high=hi, low=lo, prev_close=prev_c,
+                    daily=daily,
+                    data_note="缺少有效当日成交额/量计算 VWAP",
+                )
+
+            # 更新 1 分钟环形缓冲与 FSM（同分钟原地刷新极值，跨分钟推新 bar）
+            d_vol = max(0.0, vol_cum - buf.last_quote_vol) if vol_cum >= buf.last_quote_vol and buf.last_quote_vol > 0 else 0.0
+            d_amt = max(0.0, amt_cum - buf.last_quote_amt) if amt_cum >= buf.last_quote_amt and buf.last_quote_amt > 0 else 0.0
+            if vol_cum > buf.last_quote_vol:
+                buf.last_quote_vol = vol_cum
+            if amt_cum > buf.last_quote_amt:
+                buf.last_quote_amt = amt_cum
+
+            if buf.today_bars and buf.last_hhmm == hhmm_str:
+                last_b = buf.today_bars[-1]
+                last_b.high = max(last_b.high, price, hi if hi == price else last_b.high)
+                last_b.low = min(last_b.low, price, lo if lo == price else last_b.low)
+                last_b.close = price
+                last_b.volume += d_vol
+                last_b.amount += d_amt
+                last_b.vwap = vw_today
+            else:
+                bar_vol = d_vol if d_vol > 0.0 else (vol_cum / max(1, len(buf.today_bars) + 1) * 0.25 if vol_cum > 0 else 0.0)
+                obv_v, maobv_v = self._push_obv(buf, price, bar_vol)
+                nb = IntradayBar(
+                    ts=now_ts or now_dt.timestamp(),
+                    date=trade_date, hhmm=hhmm_str,
+                    open=price, high=price, low=price, close=price,
+                    volume=bar_vol, amount=d_amt or (price * bar_vol),
+                    vwap=vw_today, obv=obv_v, maobv=maobv_v,
+                )
+                buf.today_bars.append(nb)
+                buf.last_hhmm = hhmm_str
+                self._step_intraday_fsm(buf, nb)
+
+            feat = self._compute_features_locked(
+                buf, trade_date=trade_date, hhmm_int=hhmm_int, freshness=freshness,
+                price=price, op=op, hi=hi, lo=lo, prev_c=prev_c,
+                vw_today=vw_today, vol_cum=vol_cum, amt_cum=amt_cum, now_dt=now_dt,
+            )
+            buf.last_feat = feat
+
+        self._latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        return feat
+
+    def _compute_features_locked(
+        self,
+        buf: _StockTrackBuffer,
+        *,
+        trade_date: str,
+        hhmm_int: int,
+        freshness: str,
+        price: float,
+        op: float,
+        hi: float,
+        lo: float,
+        prev_c: float,
+        vw_today: float,
+        vol_cum: float,
+        amt_cum: float,
+        now_dt: datetime.datetime,
+    ) -> MultiDayVWAPFeatures:
+        daily = buf.daily
+        # O(1) 合成多日精确 VWAP：V_k = (hist_pv[k-1] + today_amt) / (hist_vol[k-1] + today_vol)
+        today_vol = vol_cum if vol_cum > 0 else buf.cum_bar_vol
+        today_amt = amt_cum if amt_cum > 0 else (vw_today * today_vol if today_vol > 0 else 0.0)
+
+        def _multi_v(k_prev: int) -> float:
+            if not daily or not daily.is_valid:
+                return 0.0
+            hpv = daily.hist_pv_by_k.get(k_prev, 0.0)
+            hv = daily.hist_vol_by_k.get(k_prev, 0.0)
+            tv = hv + today_vol
+            if tv <= 0.0:
+                return 0.0
+            return (hpv + today_amt) / tv
+
+        v3 = _multi_v(2)
+        v5 = _multi_v(4)
+        v10 = _multi_v(9)
+        v20 = _multi_v(19)
+
+        # 斜率
+        tb = buf.today_bars
+        vw_slope_5m = 0.0
+        vw_slope_15m = 0.0
+        if len(tb) >= 5 and tb[-5].vwap > 0:
+            vw_slope_5m = (vw_today - tb[-5].vwap) / tb[-5].vwap * 100.0
+        if len(tb) >= 15 and tb[-15].vwap > 0:
+            vw_slope_15m = (vw_today - tb[-15].vwap) / tb[-15].vwap * 100.0
+        elif len(tb) >= 6 and tb[0].vwap > 0:
+            vw_slope_15m = (vw_today - tb[0].vwap) / tb[0].vwap * 100.0
+
+        prev_vw = daily.prev_vwap if (daily and daily.prev_vwap > 0) else 0.0
+        v3_slope = ((vw_today - v3) / v3 * 100.0) if (v3 > 0 and vw_today > 0) else 0.0
+        v5_slope = ((v3 - v5) / v5 * 100.0) if (v5 > 0 and v3 > 0) else 0.0
+
+        day_pct = ((price / prev_c - 1.0) * 100.0) if prev_c > 0 else 0.0
+        vwap_bias = ((price / vw_today - 1.0) * 100.0) if vw_today > 0 else 0.0
+        v3_bias = ((price / v3 - 1.0) * 100.0) if v3 > 0 else 0.0
+        v5_bias = ((price / v5 - 1.0) * 100.0) if v5 > 0 else 0.0
+
+        band_vals = [x for x in (v3, v5, v10, v20) if x > 0.0]
+        if len(band_vals) >= 2 and price > 0.0:
+            band_spread = (max(band_vals) - min(band_vals)) / price * 100.0
+        else:
+            band_spread = 0.0
+
+        is_bull_stack = (v3 > 0 and v5 > 0 and vw_today >= v3 * 0.999 and v3 >= v5 * 0.999 and vw_slope_15m >= -0.01)
+        is_bear_stack = (v3 > 0 and v5 > 0 and price < v5 * 0.998 and vw_today < v3 * 0.999 and v3 < v5 * 0.999)
+
+        dd_from_high = ((hi - price) / hi * 100.0) if hi > 0.0 and hi > price else 0.0
+
+        # 实时换手与时间归一化虚拟换手比
+        cap = daily.capital_shares if daily else 0.0
+        turnover_pct = (today_vol / cap * 100.0) if (cap > 0.0 and today_vol > 0.0) else 0.0
+        work_ratio = _get_work_time_ratio(now_dt)
+        avg_turn = daily.avg_turnover_5d if daily else 0.0
+        if avg_turn > 0.0 and turnover_pct > 0.0:
+            virt_turn = (turnover_pct / work_ratio) / avg_turn
+        elif daily and daily.avg_vol_5d > 0.0 and today_vol > 0.0:
+            virt_turn = (today_vol / work_ratio) / daily.avg_vol_5d
+        else:
+            virt_turn = 1.0
+
+        # 分时连续 OBV(30) / MAOBV(30) 与顶背离
+        obv_now = buf.obv_val
+        maobv_now = (buf.obv_sum / len(buf.obv_window)) if buf.obv_window else obv_now
+        obv_slope_5m = 0.0
+        if len(tb) >= 5:
+            obv_prev = tb[-5].obv
+            denom = max(abs(obv_prev), abs(maobv_now), 1.0)
+            obv_slope_5m = (obv_now - obv_prev) / denom * 100.0
+        obv_below = obv_now < maobv_now
+
+        # OBV 顶背离：当前价或近期波峰创高但 OBV 未同步创高且跌破/拐头向下
+        obv_top_div = False
+        if len(buf.peaks) >= 2:
+            _, p1, o1 = buf.peaks[-2]
+            _, p2, o2 = buf.peaks[-1]
+            if p2 >= p1 * 0.998 and o2 < o1 * 0.995 and (obv_below or obv_slope_5m < 0.0):
+                obv_top_div = True
+        elif hi > 0.0 and price >= hi * 0.985 and obv_below and obv_slope_5m < -0.5:
+            obv_top_div = True
+
+        return MultiDayVWAPFeatures(
+            code=buf.code,
+            name=buf.name or buf.code,
+            trade_date=trade_date,
+            hhmm_int=hhmm_int,
+            freshness=freshness,
+            is_valid=True,
+            price=price,
+            open=op,
+            high=hi,
+            low=lo,
+            prev_close=prev_c,
+            day_pct=day_pct,
+            vw_today=vw_today,
+            vw_prev=prev_vw,
+            v3=v3,
+            v5=v5,
+            v10=v10,
+            v20=v20,
+            vw_slope_5m=vw_slope_5m,
+            vw_slope_15m=vw_slope_15m,
+            v3_slope=v3_slope,
+            v5_slope=v5_slope,
+            vwap_bias_pct=vwap_bias,
+            v3_bias_pct=v3_bias,
+            v5_bias_pct=v5_bias,
+            band_spread_pct=band_spread,
+            is_bull_stack=is_bull_stack,
+            is_bear_stack=is_bear_stack,
+            minutes_above_vw=buf.minutes_above_vw,
+            minutes_below_vw=buf.minutes_below_vw,
+            vwap_reject_count=buf.vwap_reject_count,
+            last_reject_price=buf.last_reject_price,
+            last_reject_hhmm=buf.last_reject_hhmm,
+            lower_high_count=buf.lower_high_count,
+            higher_low_confirmed=(buf.lower_high_count == 0 and buf.minutes_above_vw >= 5),
+            drawdown_from_day_high_pct=dd_from_high,
+            turnover_pct=turnover_pct,
+            virtual_turnover_ratio=virt_turn,
+            volume_ratio=virt_turn,
+            rebound_vol_ratio=buf.last_rebound_vol_ratio,
+            obv_val=obv_now,
+            maobv_val=maobv_now,
+            obv_slope_5m=obv_slope_5m,
+            obv_below_maobv=obv_below,
+            obv_top_divergence=obv_top_div,
+            reject_markers=list(buf.reject_markers),
+            daily=daily,
+        )
+
+    def get_last_features(self, code: str) -> Optional[MultiDayVWAPFeatures]:
+        with self._lock:
+            buf = self._buffers.get(norm_code6(code))
+            return buf.last_feat if buf else None
+
+    def get_mini_chart_payload(self, code: str, *, max_bars: int = 320) -> Dict[str, Any]:
+        """导出轻量零拷贝绘图数据（主图多日分时+VW/3V/5V/20V + 副图量能/OBV30 + 标注点）。"""
+        c6 = norm_code6(code)
+        with self._lock:
+            buf = self._buffers.get(c6)
+            if not buf:
+                return {}
+            # 合并历史非今日 + 今日最新 bars
+            today_s = buf.trade_date
+            hist_part = [b for b in buf.hist_bars if b.date != today_s]
+            merged = hist_part + list(buf.today_bars)
+            if len(merged) > max_bars:
+                merged = merged[-max_bars:]
+            feat = buf.last_feat
+            daily = buf.daily
+            return {
+                "code": c6,
+                "name": buf.name or c6,
+                "prices": [b.close for b in merged],
+                "vwaps": [b.vwap for b in merged],
+                "volumes": [b.volume for b in merged],
+                "obvs": [b.obv for b in merged],
+                "maobvs": [b.maobv for b in merged],
+                "dates": [b.date for b in merged],
+                "hhmms": [b.hhmm for b in merged],
+                "v3": feat.v3 if feat else 0.0,
+                "v5": feat.v5 if feat else 0.0,
+                "v10": feat.v10 if feat else 0.0,
+                "v20": feat.v20 if feat else 0.0,
+                "support_today": daily.support_today if daily else 0.0,
+                "resist_today": daily.resist_today if daily else 0.0,
+                "reversal_line": daily.reversal_line if daily else 0.0,
+                "td_sell": daily.td_sell if daily else 0,
+                "td_buy": daily.td_buy if daily else 0,
+                "turnover_pct": feat.turnover_pct if feat else 0.0,
+                "virtual_turnover_ratio": feat.virtual_turnover_ratio if feat else 1.0,
+                "reject_markers": list(buf.reject_markers),
+                "vwap_reject_count": buf.vwap_reject_count,
+                "lower_high_count": buf.lower_high_count,
+            }
+
+    def get_latency_stats(self) -> Dict[str, float]:
+        with self._lock:
+            vals = sorted(self._latencies_ms)
+        if not vals:
+            return {"last_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0}
+        n = len(vals)
+        return {
+            "last_ms": round(self._latencies_ms[-1], 3),
+            "p50_ms": round(vals[int(n * 0.50)], 3),
+            "p95_ms": round(vals[min(n - 1, int(n * 0.95))], 3),
+            "max_ms": round(vals[-1], 3),
+        }

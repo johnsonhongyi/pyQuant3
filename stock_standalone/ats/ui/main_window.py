@@ -2610,6 +2610,12 @@ class ATSMainWindow(QMainWindow):
         self.btn_command_center.clicked.connect(self.open_command_center)
         toolbar.addWidget(self.btn_command_center)
 
+        self.btn_follow_strategy = QPushButton("⚡跟单策略")
+        self.btn_follow_strategy.setToolTip("极限性能实盘跟单策略管理器：tdd两段式日线 + RAMDisk多日分时 + TDX直连实时VW/3V/5V/20V与OBV(30)力竭执行")
+        self.btn_follow_strategy.setStyleSheet("QPushButton { background-color: #163329; color: #34d399; font-weight: bold; border: 1px solid #10b981; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #10b981; color: #000; }")
+        self.btn_follow_strategy.clicked.connect(self.open_follow_strategy_manager)
+        toolbar.addWidget(self.btn_follow_strategy)
+
         self.btn_ipc_tester = QPushButton("IPC🛠️")
         self.btn_ipc_tester.setToolTip("打开 IPC 数据流与指标全功能图形化测试诊断中心 (可测试全量同步/信令/衍生指标/条件1评估)")
         self.btn_ipc_tester.setStyleSheet("QPushButton { background-color: #1a2a3a; color: #5bc0de; font-weight: bold; border: 1px solid #46b8da; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #46b8da; color: #000; }")
@@ -9959,6 +9965,35 @@ class ATSMainWindow(QMainWindow):
             return dlg
         except Exception as exc:
             logger.warning(f"实盘作战总台打开失败: {exc}")
+            return None
+
+    def open_follow_strategy_manager(self, cold_start: bool = False):
+        """调起【⚡ 实盘跟单策略管理器】（独立顶层窗口 · RAMDisk+tdd+TDX直连 · 零主线程IO）。"""
+        if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return None
+        try:
+            from PyQt6.sip import isdeleted
+            from ats.ui.follow_strategy_manager_dialog import FollowStrategyManagerDialog
+            dlg = getattr(self, '_follow_strategy_dlg', None)
+            if dlg is None or isdeleted(dlg):
+                dlg = FollowStrategyManagerDialog(parent=self)
+                dlg.code_selected.connect(self.link_stock)
+                dlg.open_sbc_requested.connect(self.open_sbc_for_stock)
+                self._follow_strategy_dlg = dlg
+            dock = getattr(dlg, '_magnetic_dock', None)
+            if not cold_start:
+                if dock is not None:
+                    dock.show_normal_position(from_group_toggle=False, activate=True, force_foreground=True)
+                else:
+                    dlg.show()
+                    dlg.raise_()
+                    dlg.activateWindow()
+            elif dock is None or not (dock.is_hidden() or dock.is_restore_hide_pending()):
+                dlg.show()
+            dlg.refresh_async()
+            return dlg
+        except Exception as exc:
+            logger.warning(f"实盘跟单策略管理器打开失败: {exc}")
             return None
 
     def open_fusion_ladder(self):

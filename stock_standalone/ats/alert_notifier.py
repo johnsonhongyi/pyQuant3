@@ -294,8 +294,13 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
         or ("退潮预警" in rsn_s)
         or ("破位退潮" in rsn_s)
     )
+    is_follow_strategy = src_s in ("跟单策略执行", "跟单清仓预警")
 
-    if is_hot_pool and _cls_name(target_p) != "FusionLadderDialog":
+    if is_follow_strategy and _cls_name(target_p) != "FollowStrategyManagerDialog":
+        target_p = _find_or_open_dialog(
+            app, "FollowStrategyManagerDialog", "open_follow_strategy_manager", attr_name="_follow_strategy_dlg"
+        )
+    elif is_hot_pool and _cls_name(target_p) != "FusionLadderDialog":
         target_p = _find_or_open_dialog(app, "FusionLadderDialog", "open_fusion_ladder")
     elif is_fusion_launch and _cls_name(target_p) != "FusionLadderDialog":
         existing_fusion = _find_or_open_dialog(app, "FusionLadderDialog")
@@ -791,8 +796,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         """观察层按信号类别分组冷却，避免同股的买点与退潮风险/背景轮播互相拦截。"""
         source_str = str(item.get('source') or '').strip()
         reason_str = str(item.get('reason') or '')
-        if source_str == '潮汐退潮预警' or any(
-            kw in reason_str for kw in ('退潮警报', '退潮预警', '退潮破位', '去弱淘汰', '破位退潮')
+        if source_str in ('潮汐退潮预警', '跟单清仓预警') or any(
+            kw in reason_str for kw in ('退潮警报', '退潮预警', '退潮破位', '去弱淘汰', '破位退潮', '尾仓必清', '硬止损清仓')
         ):
             return 'EBB_RISK'
         if any(kw in reason_str for kw in ('强度热榜持续播报', '每日强度跟踪')):
@@ -1528,8 +1533,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         if any(kw in reason_str for kw in ("主线退潮", "主线批量退潮", "群体退潮", "板块轮转", "新主线起势")):
             return
         try:
-            is_risk_dir = source == "潮汐退潮预警" or any(
-                kw in reason_str for kw in ("止损", "破位", "退潮", "高潮平仓", "出局", "顶部风险")
+            is_risk_dir = source in ("潮汐退潮预警", "跟单清仓预警") or any(
+                kw in reason_str for kw in ("止损", "破位", "退潮", "高潮平仓", "出局", "顶部风险", "尾仓必清")
             )
             claim_dir = "RISK" if is_risk_dir else "BUY"
             from ats.unified_signal_ledger import get_unified_ledger
@@ -1602,8 +1607,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     SignalCandidate,
                 )
                 fb_m = extract_metrics_from_text(reason_str)
-                is_risk_sig = source == "潮汐退潮预警" or any(
-                    kw in reason_str for kw in ("退潮破位", "高位退潮", "破位止损", "买错立斩", "高潮平仓", "顶部风险")
+                is_risk_sig = source in ("潮汐退潮预警", "跟单清仓预警") or any(
+                    kw in reason_str for kw in ("退潮破位", "高位退潮", "破位止损", "买错立斩", "高潮平仓", "顶部风险", "尾仓必清")
                 )
                 dp_v = tel_pct if tel_pct != 0.0 else float(fb_m.get("day_pct") or 0.0)
                 vb_v = float(compact_detail.get("vb") if "vb" in compact_detail else (fb_m.get("vwap_bias_pct") or 0.0))

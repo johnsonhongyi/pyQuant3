@@ -1,0 +1,423 @@
+# -*- coding: utf-8 -*-
+"""
+tests/test_execution_follow_framework.py
+----------------------------------------
+实盘跟单多日 VWAP 分时策略框架、仓位迭代状态机、性能基准与 Qt6 UI 管理器专项测试。
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from ats.execution_follow.contracts import (
+    ACT_BUY_TRIGGER,
+    ACT_EXIT_ALL,
+    ACT_HOLD,
+    ACT_REDUCE_33,
+    ACT_REDUCE_50,
+    ACT_WATCH,
+    DAILY_ZONE_BEAR_PRESSURE,
+    DAILY_ZONE_HIGH_EXHAUSTION,
+    DAILY_ZONE_LOW_REVERSAL,
+    DAILY_ZONE_MID_TREND,
+    PHASE_CLOSED,
+    PHASE_EXIT_URGENT,
+    PHASE_EXIT_URGENT_RESIDUAL,
+    PHASE_HOLDING,
+    PHASE_REDUCED_1,
+    PHASE_T0_LOCKED,
+    URG_P0,
+    URG_P1,
+    DailyContext,
+    FollowPositionState,
+    IntradayBar,
+    MultiDayVWAPFeatures,
+    round_sell_shares,
+)
+from ats.execution_follow.feature_engine import IncrementalVWAPFeatureEngine
+from ats.execution_follow.position_manager import (
+    DisciplineEscalator,
+    FollowPositionManager,
+)
+from ats.execution_follow.ramdisk_tdx_feed import (
+    RamdiskTdxDataFeed,
+    build_daily_context_from_df,
+)
+from ats.execution_follow.strategies.vwap_structure_strategy import (
+    VWAPMultiDayStructureStrategy,
+)
+from ats.execution_follow.strategy_base import StrategyRegistry
+
+
+def _make_daily(
+    code: str = "002384",
+    *,
+    zone: str = DAILY_ZONE_MID_TREND,
+    td_sell: int = 0,
+    consec_up: int = 0,
+    prev_close: float = 73.0,
+    prev_low: float = 71.0,
+    base_vw: float = 73.0,
+    support_today: float = 0.0,
+    resist_today: float = 0.0,
+) -> DailyContext:
+    vol_day = 1_000_000.0
+    return DailyContext(
+        code=code,
+        asof_date="2026-12-15",
+        daily_zone=zone,
+        td_sell=td_sell,
+        consecutive_up_days=consec_up,
+        capital_shares=100_000_000.0,
+        avg_vol_5d=vol_day,
+        avg_turnover_5d=1.0,
+        support_today=support_today,
+        resist_today=resist_today,
+        prev_close=prev_close,
+        prev_high=prev_close * 1.02,
+        prev_low=prev_low,
+        prev_vwap=base_vw,
+        hist_pv_by_k={k: base_vw * vol_day * k for k in (2, 4, 9, 19)},
+        hist_vol_by_k={k: vol_day * k for k in (2, 4, 9, 19)},
+        is_valid=True,
+    )
+
+
+def _make_feat(code: str = "002384", **kw) -> MultiDayVWAPFeatures:
+    defaults = dict(
+        code=code,
+        name=code,
+        trade_date="2026-12-16",
+        hhmm_int=1450,
+        freshness="LIVE_TDX",
+        is_valid=True,
+        price=74.0,
+        open=73.2,
+        high=74.2,
+        low=73.0,
+        prev_close=73.0,
+        day_pct=1.37,
+        vw_today=73.6,
+        vw_prev=73.0,
+        v3=73.4,
+        v5=73.3,
+        v10=73.2,
+        v20=73.1,
+        vw_slope_5m=0.05,
+        vw_slope_15m=0.08,
+        vwap_bias_pct=0.54,
+        v3_bias_pct=0.82,
+        v5_bias_pct=0.95,
+        band_spread_pct=0.41,
+        is_bull_stack=True,
+        is_bear_stack=False,
+        minutes_above_vw=20,
+        minutes_below_vw=0,
+        vwap_reject_count=0,
+        lower_high_count=0,
+        drawdown_from_day_high_pct=0.27,
+        turnover_pct=1.5,
+        virtual_turnover_ratio=1.5,
+        obv_val=100.0,
+        maobv_val=80.0,
+        obv_slope_5m=2.0,
+        obv_below_maobv=False,
+        obv_top_divergence=False,
+        daily=_make_daily(code),
+    )
+    defaults.update(kw)
+    return MultiDayVWAPFeatures(**defaults)
+
+
+def test_t1_invariant_and_missing_vwap_no_fabrication():
+    strat = VWAPMultiDayStructureStrategy()
+    pos_t0 = FollowPositionState(
+        code="002129", name="TCL中环", cost_price=8.20,
+        initial_shares=1000, current_shares=1000, sellable_shares=0,
+        buy_date="2026-12-21", days_held=0, phase=PHASE_T0_LOCKED,
+    )
+    # 即使暴跌 -8%，T+0 锁定也绝不能生成卖出指令
+    feat_crash = _make_feat("002129", price=7.50, vw_today=7.90, v3=8.00, vw_slope_15m=-0.2)
+    sig = strat.evaluate_position(pos_t0, feat_crash, now_ts=1000.0)
+    assert sig.action == ACT_HOLD
+    assert not sig.is_sell_action
+    assert sig.rule_id == "T0_LOCKED_HOLD"
+
+    # 缺失成交额/量时绝不伪造 vw=0
+    eng = IncrementalVWAPFeatureEngine()
+    bad_feat = eng.update_quote({"code": "002129", "price": 8.0, "high": 8.1, "low": 7.9, "vol_shares": 0, "amount_yuan": 0})
+    assert bad_feat.is_valid is False
+    assert bad_feat.vw_today == 0.0
+
+
+def test_round_sell_shares_by_board():
+    assert round_sell_shares("002129", 24600, 0.5) == 12300
+    assert round_sell_shares("002129", 24600, 1.0) == 24600
+    assert round_sell_shares("002384", 3000, 1.0 / 3.0) == 1000
+    assert round_sell_shares("688525", 4067, 1.0) == 4067
+    assert round_sell_shares("688525", 4067, 0.5) == 2034
+
+
+def test_four_real_cases_causal_rules():
+    strat = VWAPMultiDayStructureStrategy()
+
+    # 1. 002384 东山精密：低位粘合启动买点 + 冲高破VW减1/3 + 减后续弱清仓
+    f_launch = _make_feat("002384", hhmm_int=1455, daily=_make_daily("002384", zone=DAILY_ZONE_LOW_REVERSAL))
+    sig_buy = strat.evaluate_entry(f_launch, now_ts=1000.0)
+    assert sig_buy.action == ACT_BUY_TRIGGER
+    assert sig_buy.rule_id == "B1_CONVERGENCE_LAUNCH"
+
+    pos_ds = FollowPositionState(
+        code="002384", name="东山精密", cost_price=74.08,
+        initial_shares=3000, current_shares=3000, sellable_shares=3000,
+        buy_date="2026-12-15", days_held=2, phase=PHASE_HOLDING,
+        highest_price_since_entry=84.5, peak_pnl_pct=14.0,
+    )
+    f_tp = _make_feat(
+        "002384", hhmm_int=1455, price=81.84, high=84.5, vw_today=82.4,
+        v3=79.5, v5=77.0, minutes_below_vw=5, obv_top_divergence=True, obv_below_maobv=True,
+    )
+    sig_tp = strat.evaluate_position(pos_ds, f_tp, now_ts=2000.0)
+    assert sig_tp.action == ACT_REDUCE_33
+    assert sig_tp.suggested_shares == 1000
+
+    pos_ds.phase = PHASE_REDUCED_1
+    pos_ds.current_shares = 2000
+    pos_ds.sellable_shares = 2000
+    f_follow = _make_feat("002384", hhmm_int=1415, price=78.40, vw_today=79.60, v3=78.80, minutes_below_vw=20)
+    sig_exit = strat.evaluate_position(pos_ds, f_follow, now_ts=3000.0)
+    assert sig_exit.action == ACT_EXIT_ALL
+    assert sig_exit.rule_id == "S2_REDUCED_FOLLOW_EXIT"
+
+    # 2. 002129 TCL中环：九转追高拦截 + 反抽受阻双黄圈减半 + 破3V清仓 + 尾仓必清
+    f_chase = _make_feat(
+        "002129", hhmm_int=1450, price=8.20, vw_today=8.10, vwap_bias_pct=1.23,
+        v5=7.80, v5_bias_pct=5.13,
+        daily=_make_daily("002129", zone=DAILY_ZONE_HIGH_EXHAUSTION, td_sell=8, consec_up=7),
+    )
+    sig_veto = strat.evaluate_entry(f_chase, now_ts=1000.0)
+    assert sig_veto.action == ACT_WATCH
+    assert sig_veto.rule_id == "B0_ANTI_CHASE_VETO"
+
+    pos_tcl = FollowPositionState(
+        code="002129", name="TCL中环", cost_price=8.20,
+        initial_shares=24600, current_shares=24600, sellable_shares=24600,
+        buy_date="2026-12-21", days_held=1, phase=PHASE_HOLDING,
+    )
+    f_rej = _make_feat(
+        "002129", hhmm_int=1330, price=8.13, vw_today=8.16, v3=8.11,
+        vw_slope_15m=-0.05, vwap_reject_count=2, lower_high_count=2,
+        last_reject_price=8.16, last_reject_hhmm="13:20", obv_below_maobv=True,
+    )
+    sig_rej = strat.evaluate_position(pos_tcl, f_rej, now_ts=2000.0)
+    assert sig_rej.action == ACT_REDUCE_50
+    assert sig_rej.rule_id == "S1_VWAP_REJECT_EXHAUST"
+    assert sig_rej.suggested_shares == 12300
+
+    f_brk = _make_feat(
+        "002129", hhmm_int=1015, price=8.00, vw_today=8.06, v3=8.11,
+        vw_slope_15m=-0.10, minutes_below_vw=10, obv_below_maobv=True,
+    )
+    sig_brk = strat.evaluate_position(pos_tcl, f_brk, now_ts=3000.0)
+    assert sig_brk.action == ACT_EXIT_ALL
+    assert sig_brk.rule_id == "S2_VWAP_OBV_BREAK"
+
+    # 3. 002307 北新路桥：空头排列禁止接飞刀
+    f_bear = _make_feat(
+        "002307", hhmm_int=1450, price=2.58, vw_today=2.59, v3=2.62, v5=2.66,
+        is_bull_stack=False, is_bear_stack=True,
+        daily=_make_daily("002307", zone=DAILY_ZONE_BEAR_PRESSURE),
+    )
+    sig_bear = strat.evaluate_entry(f_bear, now_ts=1000.0)
+    assert sig_bear.action == ACT_WATCH
+    assert sig_bear.rule_id == "B0_BEAR_STACK_VETO"
+
+    # 4. 002281 光迅科技：结构完好防卖飞
+    pos_gx = FollowPositionState(
+        code="002281", name="光迅科技", cost_price=78.88,
+        initial_shares=7300, current_shares=7300, sellable_shares=7300,
+        buy_date="2026-11-25", days_held=2, phase=PHASE_HOLDING,
+    )
+    f_strong = _make_feat("002281", hhmm_int=1330, price=85.5, vw_today=84.2, v3=82.0, vw_slope_15m=0.12, obv_below_maobv=False)
+    sig_hold = strat.evaluate_position(pos_gx, f_strong, now_ts=2000.0)
+    assert sig_hold.action == ACT_HOLD
+    assert sig_hold.rule_id == "HOLD_STRONG_PROTECT"
+
+
+def test_position_fsm_residual_lock_and_discipline(tmp_path: Path):
+    mgr = FollowPositionManager(
+        state_path=tmp_path / "pos.json",
+        audit_log_path=tmp_path / "audit.jsonl",
+        observer_lot_max_shares=100,
+    )
+    mgr.upsert_position(code="002129", name="TCL中环", cost_price=8.20, shares=24600, buy_date="2026-12-21", today_str="2026-12-23")
+    mgr.upsert_position(code="002281", name="光迅科技", cost_price=78.88, shares=100, buy_date="2026-11-25", today_str="2026-12-23")
+    obs = mgr.get_position("002281")
+    assert obs is not None and obs.is_observer_lot is True
+
+    strat = VWAPMultiDayStructureStrategy()
+    pos = mgr.get_position("002129")
+    sig_exit = strat.evaluate_position(
+        pos,
+        _make_feat("002129", price=8.00, vw_today=8.06, v3=8.11, vw_slope_15m=-0.10, minutes_below_vw=10, obv_below_maobv=True),
+        now_ts=1000.0,
+    )
+    assert sig_exit.action == ACT_EXIT_ALL
+    pos = mgr.update_signal_state("002129", sig_exit, current_price=8.00, now_ts=1000.0)
+    assert pos.phase == PHASE_EXIT_URGENT
+
+    # 仅卖出 75% (18400股)，留 6200 股侥幸尾仓 -> 必须强锁 EXIT_URGENT_RESIDUAL
+    pos = mgr.confirm_execution("002129", sold_shares=18400, exec_price=7.90, now_ts=1120.0)
+    assert pos.current_shares == 6200
+    assert pos.phase == PHASE_EXIT_URGENT_RESIDUAL
+
+    # 拖延代价与 90s 复鸣 + 5m 静音
+    delay_sec, cost_yuan, _ = mgr.compute_delay_cost(pos, 7.43, now_ts=1300.0)
+    assert delay_sec == 180.0
+    assert cost_yuan < 0.0
+
+    esc = DisciplineEscalator(repeat_interval_sec=90)
+    assert esc.should_alert(pos, sig_exit, now_ts=1200.0) is True
+    mgr.mark_alerted("002129", now_ts=1200.0)
+    pos = mgr.get_position("002129")
+    assert esc.should_alert(pos, sig_exit, now_ts=1250.0) is False
+    assert esc.should_alert(pos, sig_exit, now_ts=1300.0) is True
+
+    mgr.snooze("002129", 300, now_ts=1300.0)
+    pos = mgr.get_position("002129")
+    assert esc.should_alert(pos, sig_exit, now_ts=1400.0) is False
+
+    # 补清全部残余 -> CLOSED
+    pos = mgr.confirm_execution("002129", sold_shares=6200, exec_price=7.43, now_ts=1500.0)
+    assert pos.phase == PHASE_CLOSED
+    assert (tmp_path / "audit.jsonl").is_file()
+
+
+def test_tdd_two_stage_daily_context_and_feed_isolation():
+    dates = pd.date_range("2026-10-01", periods=30, freq="B").strftime("%Y-%m-%d")
+    df_fast = pd.DataFrame({
+        "date": dates,
+        "open": np.linspace(10.0, 12.0, 30),
+        "high": np.linspace(10.2, 12.3, 30),
+        "low": np.linspace(9.8, 11.8, 30),
+        "close": np.linspace(10.1, 12.1, 30),
+        "vol": np.full(30, 1_000_000.0),
+        "amount": np.linspace(10.1, 12.1, 30) * 1_000_000.0,
+    })
+    ctx = build_daily_context_from_df("002384", df_fast, asof_date=dates[-1], is_full=False)
+    assert ctx.is_valid is True
+    assert ctx.is_full_enriched is False
+    assert ctx.hist_vol_by_k[2] == pytest.approx(2_000_000.0)
+
+    calls = []
+    def mock_loader(code, dl, full):
+        calls.append((code, dl, full))
+        df_c = df_fast.copy()
+        if full:
+            df_c["td_sell"] = 8
+            df_c["CAPITAL"] = 100_000_000.0
+        return df_c
+
+    feed = RamdiskTdxDataFeed(daily_loader=mock_loader)
+    c1 = feed.load_daily_context("002384", full=False, asof_date=dates[-1])
+    c2 = feed.load_daily_context("002384", full=True, asof_date=dates[-1])
+    assert c1.is_full_enriched is False
+    assert c2.is_full_enriched is True and c2.td_sell == 8
+    assert calls[0] == ("002384", 60, False)
+    assert calls[1] == ("002384", 60, True)
+    feed.close()
+
+
+def test_incremental_perf_30_codes_240_frames():
+    eng = IncrementalVWAPFeatureEngine()
+    strat = VWAPMultiDayStructureStrategy()
+    codes = [f"600{i:03d}" for i in range(30)]
+    positions = {}
+    for c in codes:
+        eng.set_daily_context(c, _make_daily(c, base_vw=10.0))
+        positions[c] = FollowPositionState(
+            code=c, name=c, cost_price=10.0, initial_shares=1000,
+            current_shares=1000, sellable_shares=1000, buy_date="2026-12-20",
+            days_held=2, phase=PHASE_HOLDING,
+        )
+
+    base_ts = 1798162200.0
+    frame_ms = []
+    for step in range(240):
+        t0 = time.perf_counter()
+        hh = 9 + (30 + step) // 60
+        mm = (30 + step) % 60
+        hhmm_int = hh * 100 + mm
+        for idx, c in enumerate(codes):
+            px = 10.0 + np.sin((step + idx) / 10.0) * 0.2
+            feat = eng.update_quote(
+                {
+                    "code": c, "name": c, "trade_date": "2026-12-25",
+                    "hhmm_int": hhmm_int, "price": px, "open": 10.0,
+                    "high": px + 0.1, "low": px - 0.1, "prev_close": 10.0,
+                    "vol_shares": (step + 1) * 5000.0,
+                    "amount_yuan": (step + 1) * 5000.0 * px,
+                },
+                now_ts=base_ts + step * 60.0,
+            )
+            strat.evaluate_position(positions[c], feat, base_ts + step * 60.0)
+        frame_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    p95 = sorted(frame_ms)[int(len(frame_ms) * 0.95)]
+    assert p95 < 2.0, f"30 codes per-frame p95={p95:.3f}ms exceeded 2.0ms budget"
+
+
+def test_qt_manager_dialog_headless(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.follow_strategy_manager_dialog import FollowStrategyManagerDialog
+
+    app = QApplication.instance() or QApplication([])
+    reg = StrategyRegistry(profiles_path=tmp_path / "profiles.json")
+    reg.register(VWAPMultiDayStructureStrategy())
+    mgr = FollowPositionManager(
+        state_path=tmp_path / "pos.json",
+        audit_log_path=tmp_path / "audit.jsonl",
+    )
+    mgr.upsert_position(code="002384", name="东山精密", cost_price=74.08, shares=3000, buy_date="2026-12-15", today_str="2026-12-17")
+
+    feed = RamdiskTdxDataFeed(
+        daily_loader=lambda code, dl, full: pd.DataFrame({
+            "date": ["2026-12-14", "2026-12-15", "2026-12-16"],
+            "open": [72.0, 73.0, 74.0],
+            "high": [73.5, 74.5, 75.5],
+            "low": [71.5, 72.5, 73.5],
+            "close": [73.0, 74.0, 75.0],
+            "vol": [1e6, 1.2e6, 1.1e6],
+            "amount": [7.3e7, 8.88e7, 8.25e7],
+        }),
+        quote_fetcher=lambda codes: [{
+            "code": c, "name": "东山精密", "trade_date": "2026-12-17",
+            "hhmm_int": 1430, "price": 76.2, "open": 75.0, "high": 76.8, "low": 74.8,
+            "last_close": 75.0, "vol": 1_500_000.0, "amount": 1.13e8,
+        } for c in codes],
+    )
+    dlg = FollowStrategyManagerDialog(
+        feed=feed, pos_manager=mgr, registry=reg,
+        auto_start_timer=False,
+        layout_config_path=tmp_path / "ui.json",
+    )
+    dlg._seeded_codes.add("002384")
+    dlg._run_cycle_worker()
+    app.processEvents()
+    assert dlg.model.rowCount() == 1
+    assert dlg.model.get_row(0)["code"] == "002384"
+
+    # 渲染微缩双副图无异常
+    dlg.mini_chart.resize(400, 220)
+    dlg.mini_chart.grab()
+
+    dlg.hide()
+    assert not dlg._timer.isActive()
+    dlg.close()

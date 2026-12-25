@@ -1,0 +1,652 @@
+# -*- coding: utf-8 -*-
+"""
+ats/execution_follow/ramdisk_tdx_feed.py
+----------------------------------------
+四维极限性能只读数据管线（零主线程 IO）：
+- L0 日线定位层：统一使用 tdd.get_tdx_Exp_day_to_df(code, dl=60, fastohlc=True/False) 两段式加载（严禁使用 _lday）；
+- L1 多日分时缓存层：优先 RAMDisk minute_kline_cache.pkl (Zstd stream_reader 按 mtime 懒加载)，
+  缺失/补齐时安全只读查询 sina_MultiIndex_data.h5 (/all_30 索引条件查询)；
+- L2/L3 当日实时直连层：复用 TDXConnectionPoolFactory 单例补齐当日 1 分钟线，并以 1~3s 批量 Quotes 直连迭代。
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import os
+import pickle
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+from ats.execution_follow.contracts import (
+    DAILY_ZONE_BEAR_PRESSURE,
+    DAILY_ZONE_HIGH_EXHAUSTION,
+    DAILY_ZONE_LOW_REVERSAL,
+    DAILY_ZONE_MID_TREND,
+    DAILY_ZONE_UNKNOWN,
+    DailyContext,
+    IntradayBar,
+    norm_code6,
+    safe_float,
+)
+
+logger = logging.getLogger("ats.execution_follow.feed")
+
+
+def _safe_resolve_ramdisk(filename: str) -> Optional[Path]:
+    """统一通过 cct.get_ramdisk_path + sys_utils.safe_resolve_path 解析 RAMDisk 文件路径。"""
+    raw = ""
+    try:
+        from JohnsonUtil import commonTips as cct
+        raw = str(cct.get_ramdisk_path(filename) or "")
+    except Exception:
+        raw = ""
+    if not raw:
+        return None
+    try:
+        from sys_utils import safe_resolve_path
+        return Path(safe_resolve_path(raw))
+    except Exception:
+        return Path(raw)
+
+
+def _normalize_tdd_daily_df(df: pd.DataFrame) -> pd.DataFrame:
+    """确保日线按交易日升序排列且带统一 date 字符串列。"""
+    if df is None or df.empty:
+        return pd.DataFrame()
+    out = df.copy()
+    if "date" in out.columns:
+        out["_date_str"] = out["date"].astype(str).str.slice(0, 10)
+    else:
+        out["_date_str"] = pd.Index(out.index).astype(str).str.slice(0, 10)
+    out = out[out["_date_str"].str.len() == 10].sort_values("_date_str").drop_duplicates("_date_str", keep="last")
+    return out
+
+
+def _compute_consecutive_up_days(closes: np.ndarray) -> int:
+    if len(closes) < 2:
+        return 0
+    cnt = 0
+    for i in range(len(closes) - 1, 0, -1):
+        if closes[i] > closes[i - 1]:
+            cnt += 1
+        else:
+            break
+    return cnt
+
+
+def _classify_daily_zone(
+    *,
+    last_close: float,
+    ma5: float,
+    ma10: float,
+    ma20: float,
+    ch_slope_deg: float,
+    ch_upper: float,
+    ch_lower: float,
+    td_sell: int,
+    td_buy: int,
+    consec_up: int,
+    resist_today: float,
+    support_today: float,
+) -> str:
+    if last_close <= 0.0:
+        return DAILY_ZONE_UNKNOWN
+    if (
+        td_sell >= 7
+        or consec_up >= 5
+        or (resist_today > 0.0 and last_close >= resist_today * 0.992)
+        or (ch_upper > 0.0 and last_close >= ch_upper * 0.992)
+    ):
+        return DAILY_ZONE_HIGH_EXHAUSTION
+    if ch_slope_deg < -3.0 and (
+        (ma20 > 0.0 and last_close < ma20 * 0.995)
+        or (ma10 > 0.0 and last_close < ma10 * 0.995)
+    ):
+        return DAILY_ZONE_BEAR_PRESSURE
+    if (
+        td_buy >= 7
+        or (ch_lower > 0.0 and last_close <= ch_lower * 1.03)
+        or (support_today > 0.0 and last_close <= support_today * 1.025)
+    ):
+        return DAILY_ZONE_LOW_REVERSAL
+    if ma5 > 0.0 and ma20 > 0.0 and last_close >= ma5 and ma5 >= ma20 * 0.99:
+        return DAILY_ZONE_MID_TREND
+    return DAILY_ZONE_MID_TREND
+
+
+def build_daily_context_from_df(
+    code: str,
+    df_raw: pd.DataFrame,
+    *,
+    asof_date: Optional[str] = None,
+    is_full: bool = False,
+) -> DailyContext:
+    """
+    从 tdd.get_tdx_Exp_day_to_df 的输出构建 DailyContext。
+    严格剔除 asof_date 当日（如果传入），保证 hist_pv_by_k / hist_vol_by_k 只含前 k-1 个已完成交易日！
+    """
+    c6 = norm_code6(code)
+    df = _normalize_tdd_daily_df(df_raw)
+    if df.empty:
+        return DailyContext(code=c6, asof_date=asof_date or "", is_valid=False, error="empty_daily_df")
+
+    today_s = asof_date or datetime.datetime.now().strftime("%Y-%m-%d")
+    hist = df[df["_date_str"] < today_s]
+    if hist.empty:
+        # 复盘/非交易日兜底取全部历史（但不冒充未来）
+        hist = df[df["_date_str"] <= today_s]
+    if hist.empty:
+        return DailyContext(code=c6, asof_date=today_s, is_valid=False, error="no_hist_before_asof")
+
+    # 校验并计算精确 amount/vol 单位量纲（每股均价应在 [low*0.9, high*1.1] 内）
+    opens = pd.to_numeric(hist["open"], errors="coerce").to_numpy(dtype=float)
+    highs = pd.to_numeric(hist["high"], errors="coerce").to_numpy(dtype=float)
+    lows = pd.to_numeric(hist["low"], errors="coerce").to_numpy(dtype=float)
+    closes = pd.to_numeric(hist["close"], errors="coerce").to_numpy(dtype=float)
+    vols = pd.to_numeric(hist["vol"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    if "amount" in hist.columns:
+        amts = pd.to_numeric(hist["amount"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    else:
+        amts = closes * vols
+
+    # 自动检测 amount / vol 是否存在 100 倍单位差异
+    valid_mask = (vols > 0.0) & (amts > 0.0) & (closes > 0.0)
+    if np.any(valid_mask):
+        sample_vw = amts[valid_mask][-1] / vols[valid_mask][-1]
+        sample_c = closes[valid_mask][-1]
+        if sample_vw > sample_c * 20.0:
+            amts = amts / 100.0
+        elif sample_vw < sample_c * 0.05:
+            amts = amts * 100.0
+
+    # 前 k-1 日静态累计 (k_prev in {2,4,9,19} -> 对应当日实时 3V/5V/10V/20V)
+    hist_pv_by_k: Dict[int, float] = {}
+    hist_vol_by_k: Dict[int, float] = {}
+    for k_prev in (2, 4, 9, 19):
+        sub_a = amts[-k_prev:] if len(amts) >= k_prev else amts
+        sub_v = vols[-k_prev:] if len(vols) >= k_prev else vols
+        hist_pv_by_k[k_prev] = float(np.nansum(sub_a))
+        hist_vol_by_k[k_prev] = float(np.nansum(sub_v))
+
+    prev_c = float(closes[-1]) if np.isfinite(closes[-1]) else 0.0
+    prev_h = float(highs[-1]) if np.isfinite(highs[-1]) else prev_c
+    prev_l = float(lows[-1]) if np.isfinite(lows[-1]) else prev_c
+    prev_v = float(vols[-1]) if vols[-1] > 0 else 0.0
+    prev_vw = (float(amts[-1]) / prev_v) if (prev_v > 0 and amts[-1] > 0) else prev_c
+    if not (prev_l * 0.9 <= prev_vw <= prev_h * 1.1):
+        prev_vw = prev_c
+
+    avg_vol_5d = float(np.nanmean(vols[-5:])) if len(vols) >= 1 else 0.0
+    consec_up = _compute_consecutive_up_days(closes)
+
+    def _last(col: str, default: float = 0.0) -> float:
+        if col not in hist.columns:
+            return default
+        return safe_float(hist[col].iloc[-1], default)
+
+    ma5 = _last("ma5d", float(np.nanmean(closes[-5:])) if len(closes) >= 1 else 0.0)
+    ma10 = _last("ma10d", float(np.nanmean(closes[-10:])) if len(closes) >= 1 else 0.0)
+    ma20 = _last("ma20d", float(np.nanmean(closes[-20:])) if len(closes) >= 1 else 0.0)
+    td_buy = int(round(_last("td_buy", 0.0)))
+    td_sell = int(round(_last("td_sell", 0.0)))
+    ch_upper = _last("ch_upper", 0.0)
+    ch_mid = _last("ch_mid", 0.0)
+    ch_lower = _last("ch_lower", 0.0)
+    ch_slope_deg = _last("ch_slope_deg", 0.0)
+    support_today = _last("support_today", _last("support", 0.0))
+    resist_today = _last("resist_today", _last("resist", 0.0))
+    reversal_line = _last("reversal_line", _last("cdp_reversal", 0.0))
+    daily_obv = _last("obv_val", 0.0)
+    daily_maobv = _last("maobv", 0.0)
+
+    # CAPITAL 字段在不同版本 tdd 中可能为股或万股，自动规整为“股”
+    raw_cap = _last("CAPITAL", 0.0)
+    capital_shares = raw_cap
+    if 0.0 < raw_cap < 1_000_000.0 and avg_vol_5d > 1_000_000.0:
+        capital_shares = raw_cap * 10000.0
+    elif 0.0 < raw_cap < 10_000_000.0 and avg_vol_5d > 50_000_000.0:
+        capital_shares = raw_cap * 100.0
+
+    avg_turnover_5d = (avg_vol_5d / capital_shares * 100.0) if capital_shares > 0 else 0.0
+
+    zone = _classify_daily_zone(
+        last_close=prev_c, ma5=ma5, ma10=ma10, ma20=ma20,
+        ch_slope_deg=ch_slope_deg, ch_upper=ch_upper, ch_lower=ch_lower,
+        td_sell=td_sell, td_buy=td_buy, consec_up=consec_up,
+        resist_today=resist_today, support_today=support_today,
+    )
+    return DailyContext(
+        code=c6,
+        asof_date=str(hist["_date_str"].iloc[-1]),
+        daily_zone=zone,
+        td_buy=td_buy,
+        td_sell=td_sell,
+        consecutive_up_days=consec_up,
+        ch_upper=round(ch_upper, 3),
+        ch_mid=round(ch_mid, 3),
+        ch_lower=round(ch_lower, 3),
+        ch_slope_deg=round(ch_slope_deg, 2),
+        support_today=round(support_today, 3),
+        resist_today=round(resist_today, 3),
+        reversal_line=round(reversal_line, 3),
+        ma5d=round(ma5, 3),
+        ma10d=round(ma10, 3),
+        ma20d=round(ma20, 3),
+        capital_shares=capital_shares,
+        avg_vol_5d=avg_vol_5d,
+        avg_turnover_5d=round(avg_turnover_5d, 3),
+        daily_obv=daily_obv,
+        daily_maobv=daily_maobv,
+        hist_pv_by_k=hist_pv_by_k,
+        hist_vol_by_k=hist_vol_by_k,
+        prev_close=round(prev_c, 3),
+        prev_high=round(prev_h, 3),
+        prev_low=round(prev_l, 3),
+        prev_vwap=round(prev_vw, 3),
+        is_full_enriched=bool(is_full),
+        is_valid=True,
+    )
+
+
+class RamdiskTdxDataFeed:
+    """
+    线程安全的三级只读数据接入器（严禁在 Qt UI 主线程调用磁盘/网络 IO 方法）。
+    """
+
+    def __init__(
+        self,
+        *,
+        minute_cache_path: Optional[str | Path] = None,
+        sina_h5_path: Optional[str | Path] = None,
+        daily_loader: Optional[Callable[[str, int, bool], pd.DataFrame]] = None,
+        quote_fetcher: Optional[Callable[[List[str]], List[Dict[str, Any]]]] = None,
+        intraday_fetcher: Optional[Callable[[str], pd.DataFrame]] = None,
+    ):
+        self._lock = threading.RLock()
+        self._minute_cache_path = Path(minute_cache_path) if minute_cache_path else None
+        self._sina_h5_path = Path(sina_h5_path) if sina_h5_path else None
+        self._daily_loader = daily_loader
+        self._quote_fetcher = quote_fetcher
+        self._intraday_fetcher = intraday_fetcher
+
+        # 缓存
+        self._daily_cache: Dict[Tuple[str, str, bool], DailyContext] = {}
+        self._pkl_sig: Optional[Tuple[str, float, int]] = None
+        self._pkl_data: Dict[str, Any] = {}
+        self._h5_bars_cache: Dict[Tuple[str, str], List[IntradayBar]] = {}
+        self._last_tdx_error: str = ""
+        self._enrich_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="FollowTddEnrich")
+
+    def close(self) -> None:
+        try:
+            self._enrich_pool.shutdown(wait=False)
+        except Exception:
+            pass
+
+    def _get_minute_pkl_path(self) -> Optional[Path]:
+        if self._minute_cache_path is not None:
+            return self._minute_cache_path
+        return _safe_resolve_ramdisk("minute_kline_cache.pkl")
+
+    def _get_sina_h5_path(self) -> Optional[Path]:
+        if self._sina_h5_path is not None:
+            return self._sina_h5_path
+        return _safe_resolve_ramdisk("sina_MultiIndex_data.h5")
+
+    # ── L0: 两段式 tdd 日线上下文加载 ──────────────────────────────────────────
+    def load_daily_context(
+        self, code: str, *, full: bool = False, asof_date: Optional[str] = None
+    ) -> DailyContext:
+        c6 = norm_code6(code)
+        day_key = asof_date or datetime.datetime.now().strftime("%Y-%m-%d")
+        cache_key = (c6, day_key, bool(full))
+        with self._lock:
+            hit = self._daily_cache.get(cache_key)
+            if hit is not None:
+                return hit
+            if not full:
+                # 若已有完整版则直接复用
+                hit_full = self._daily_cache.get((c6, day_key, True))
+                if hit_full is not None:
+                    return hit_full
+
+        try:
+            if self._daily_loader is not None:
+                df = self._daily_loader(c6, 60, bool(full))
+            else:
+                from JSONData import tdx_data_Day as tdd
+                df = tdd.get_tdx_Exp_day_to_df(c6, dl=60, fastohlc=(not full))
+            ctx = build_daily_context_from_df(c6, df, asof_date=day_key, is_full=full)
+        except Exception as exc:
+            logger.debug("[RamdiskTdxDataFeed] tdd 加载失败 %s (full=%s): %s", c6, full, exc)
+            ctx = DailyContext(code=c6, asof_date=day_key, is_valid=False, error=str(exc))
+
+        with self._lock:
+            if ctx.is_valid:
+                self._daily_cache[cache_key] = ctx
+        return ctx
+
+    def schedule_full_daily_enrich(
+        self, code: str, *, asof_date: Optional[str] = None,
+        on_done: Optional[Callable[[DailyContext], None]] = None,
+    ) -> None:
+        """Stage 2: 后台线程池静默补齐 tdd 384 列全预处理指标。"""
+        c6 = norm_code6(code)
+        day_key = asof_date or datetime.datetime.now().strftime("%Y-%m-%d")
+        with self._lock:
+            if (c6, day_key, True) in self._daily_cache:
+                return
+
+        def _work() -> None:
+            ctx = self.load_daily_context(c6, full=True, asof_date=day_key)
+            if ctx.is_valid and on_done is not None:
+                try:
+                    on_done(ctx)
+                except Exception:
+                    pass
+
+        try:
+            self._enrich_pool.submit(_work)
+        except Exception:
+            pass
+
+    # ── L1a: RAMDisk minute_kline_cache.pkl (Zstd 流式解压) ───────────────────
+    def _ensure_pkl_loaded(self) -> Dict[str, Any]:
+        p = self._get_minute_pkl_path()
+        if p is None or not p.is_file():
+            return {}
+        try:
+            st = p.stat()
+            sig = (str(p), float(st.st_mtime), int(st.st_size))
+        except OSError:
+            return {}
+
+        with self._lock:
+            if self._pkl_sig == sig and self._pkl_data:
+                return self._pkl_data
+
+        data: Dict[str, Any] = {}
+        try:
+            raw_head = b""
+            with open(p, "rb") as fh:
+                raw_head = fh.read(4)
+                fh.seek(0)
+                if raw_head == b"\x28\xb5\x2f\xfd":
+                    import zstandard as zstd
+                    with zstd.ZstdDecompressor().stream_reader(fh) as rdr:
+                        payload = pickle.loads(rdr.read())
+                else:
+                    payload = pickle.load(fh)
+            if isinstance(payload, dict):
+                data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        except Exception as exc:
+            logger.warning("[RamdiskTdxDataFeed] 读取 minute_kline_cache.pkl 失败 (%s): %s", p, exc)
+            return {}
+
+        with self._lock:
+            self._pkl_sig = sig
+            self._pkl_data = data
+        return data
+
+    def load_multiday_bars_from_pkl(self, code: str, *, max_days: int = 5) -> List[IntradayBar]:
+        """从 RAMDisk minute_kline_cache.pkl 提取指定标的近 N 日分时柱。"""
+        c6 = norm_code6(code)
+        store = self._ensure_pkl_loaded()
+        arr = store.get(c6)
+        if arr is None or len(arr) == 0:
+            return []
+
+        bars: List[IntradayBar] = []
+        try:
+            names = getattr(getattr(arr, "dtype", None), "names", None) or ()
+            if not names:
+                return []
+            has_amt = "amount" in names
+            for row in arr:
+                t_raw = int(row["time"])
+                if t_raw <= 0:
+                    continue
+                t_sec = t_raw / 1000.0 if t_raw > 5e11 else float(t_raw)
+                dt = datetime.datetime.fromtimestamp(t_sec)
+                ds = dt.strftime("%Y-%m-%d")
+                hm = dt.strftime("%H:%M")
+                o = safe_float(row["open"])
+                h = safe_float(row["high"])
+                l = safe_float(row["low"])
+                c = safe_float(row["close"])
+                v = safe_float(row["volume"])
+                if c <= 0.0:
+                    continue
+                amt = safe_float(row["amount"]) if has_amt else (c * v)
+                bars.append(IntradayBar(
+                    ts=t_sec, date=ds, hhmm=hm,
+                    open=o or c, high=h or c, low=l or c, close=c,
+                    volume=v, amount=amt,
+                ))
+        except Exception as exc:
+            logger.debug("[RamdiskTdxDataFeed] 解析 pkl %s 失败: %s", c6, exc)
+            return []
+
+        if not bars:
+            return []
+        bars.sort(key=lambda b: b.ts)
+        keep_days = sorted({b.date for b in bars})[-max(1, int(max_days)):]
+        keep_set = set(keep_days)
+        return [b for b in bars if b.date in keep_set]
+
+    # ── L1b: RAMDisk sina_MultiIndex_data.h5 只读索引查询备源 ─────────────────
+    def load_multiday_bars_from_sina_h5(self, code: str, *, max_days: int = 5) -> List[IntradayBar]:
+        """当 minute_kline_cache.pkl 缺失时，按 /all_30 索引只读查询 sina_MultiIndex_data.h5。"""
+        c6 = norm_code6(code)
+        p = self._get_sina_h5_path()
+        if p is None or not p.is_file():
+            return []
+        try:
+            sig = f"{p.stat().st_mtime:.1f}_{p.stat().st_size}"
+        except OSError:
+            return []
+
+        with self._lock:
+            hit = self._h5_bars_cache.get((c6, sig))
+            if hit is not None:
+                return list(hit)
+
+        df = None
+        for attempt in range(2):
+            try:
+                with pd.HDFStore(str(p), mode="r") as store:
+                    if "/all_30" in store.keys():
+                        df = store.select("/all_30", where=f'code=="{c6}"')
+                break
+            except Exception as exc:
+                if attempt == 1:
+                    logger.debug("[RamdiskTdxDataFeed] 查询 sina_MultiIndex_data.h5 %s 失败: %s", c6, exc)
+                    return []
+                time.sleep(0.05)
+
+        if df is None or df.empty:
+            return []
+
+        bars: List[IntradayBar] = []
+        try:
+            idx_vals = df.index.get_level_values(-1)
+            closes = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
+            highs = pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float) if "high" in df.columns else closes
+            lows = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float) if "low" in df.columns else closes
+            vols = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=float) if "volume" in df.columns else np.zeros(len(closes))
+            prev_cum_v = 0.0
+            prev_day = ""
+            for ts_obj, c, h, l, v_cum in zip(idx_vals, closes, highs, lows, vols):
+                if pd.isna(ts_obj) or not np.isfinite(c) or c <= 0.0:
+                    continue
+                ts_dt = pd.Timestamp(ts_obj).to_pydatetime()
+                ds = ts_dt.strftime("%Y-%m-%d")
+                hm = ts_dt.strftime("%H:%M")
+                if ds != prev_day:
+                    prev_cum_v = 0.0
+                    prev_day = ds
+                dv = max(0.0, v_cum - prev_cum_v) if v_cum >= prev_cum_v else max(0.0, v_cum)
+                prev_cum_v = max(prev_cum_v, v_cum)
+                bars.append(IntradayBar(
+                    ts=ts_dt.timestamp(), date=ds, hhmm=hm,
+                    open=c, high=h if np.isfinite(h) and h > 0 else c,
+                    low=l if np.isfinite(l) and l > 0 else c,
+                    close=c, volume=dv, amount=c * dv,
+                ))
+        except Exception as exc:
+            logger.debug("[RamdiskTdxDataFeed] 解析 sina_h5 %s 失败: %s", c6, exc)
+            return []
+
+        if not bars:
+            return []
+        bars.sort(key=lambda b: b.ts)
+        keep_days = sorted({b.date for b in bars})[-max(1, int(max_days)):]
+        keep_set = set(keep_days)
+        res = [b for b in bars if b.date in keep_set]
+        with self._lock:
+            self._h5_bars_cache[(c6, sig)] = res
+        return list(res)
+
+    def load_multiday_bars(self, code: str, *, max_days: int = 5) -> List[IntradayBar]:
+        """优先从 minute_kline_cache.pkl 读取，缺失时安全回退 sina_MultiIndex_data.h5。"""
+        bars = self.load_multiday_bars_from_pkl(code, max_days=max_days)
+        if bars:
+            return bars
+        return self.load_multiday_bars_from_sina_h5(code, max_days=max_days)
+
+    # ── L2: TDX 当日 1m 分时补齐 ──────────────────────────────────────────────
+    def fetch_today_minute_bars(self, code: str) -> List[IntradayBar]:
+        c6 = norm_code6(code)
+        df = None
+        try:
+            if self._intraday_fetcher is not None:
+                df = self._intraday_fetcher(c6)
+            else:
+                from ats.tdx_realtime_fetcher import TDXConnectionPoolFactory
+                fetcher = TDXConnectionPoolFactory.get_fetcher()
+                if fetcher is not None:
+                    df = fetcher.fetch_intraday_bars(c6)
+        except Exception as exc:
+            self._last_tdx_error = str(exc)
+            return []
+
+        if df is None or getattr(df, "empty", True):
+            return []
+
+        today_s = datetime.datetime.now().strftime("%Y-%m-%d")
+        bars: List[IntradayBar] = []
+        try:
+            if "date" in df.columns:
+                sub = df[df["date"].astype(str).str.slice(0, 10) == today_s]
+                if sub.empty:
+                    sub = df
+            else:
+                sub = df
+            for _, row in sub.iterrows():
+                ds = str(row.get("date", today_s))[:10]
+                hm = str(row.get("time_only", row.get("time", "")))[:5]
+                if not hm and "datetime" in row:
+                    s_dt = str(row["datetime"])
+                    if len(s_dt) >= 16:
+                        ds, hm = s_dt[:10], s_dt[11:16]
+                c = safe_float(row.get("close", 0.0))
+                if c <= 0.0:
+                    continue
+                o = safe_float(row.get("open", c)) or c
+                h = safe_float(row.get("high", c)) or c
+                l = safe_float(row.get("low", c)) or c
+                v = safe_float(row.get("bar_vol", row.get("vol", row.get("volume", 0.0))))
+                amt = safe_float(row.get("bar_amt", row.get("amount", 0.0)))
+                vw = safe_float(row.get("vwap", 0.0))
+                try:
+                    ts = datetime.datetime.strptime(f"{ds} {hm}", "%Y-%m-%d %H:%M").timestamp() if hm else time.time()
+                except Exception:
+                    ts = time.time()
+                bars.append(IntradayBar(
+                    ts=ts, date=ds, hhmm=hm or "00:00",
+                    open=o, high=h, low=l, close=c,
+                    volume=max(0.0, v), amount=max(0.0, amt), vwap=vw,
+                ))
+        except Exception as exc:
+            logger.debug("[RamdiskTdxDataFeed] 解析 TDX 1m %s 失败: %s", c6, exc)
+            return []
+        bars.sort(key=lambda b: b.ts)
+        return bars
+
+    # ── L3: TDX 1~3s 批量实时 Quotes 直连 ────────────────────────────────────
+    def fetch_batch_quotes(self, codes: List[str]) -> Dict[str, Dict[str, Any]]:
+        clean = [norm_code6(c) for c in codes if norm_code6(c)]
+        clean = list(dict.fromkeys(clean))
+        if not clean:
+            return {}
+        raw_rows: List[Dict[str, Any]] = []
+        try:
+            if self._quote_fetcher is not None:
+                raw_rows = list(self._quote_fetcher(clean) or [])
+            else:
+                from ats.tdx_realtime_fetcher import TDXConnectionPoolFactory
+                fetcher = TDXConnectionPoolFactory.get_fetcher()
+                if fetcher is not None:
+                    raw_rows = list(fetcher.get_security_quotes_safe(clean, force=False) or [])
+            self._last_tdx_error = ""
+        except Exception as exc:
+            self._last_tdx_error = str(exc)
+            logger.debug("[RamdiskTdxDataFeed] 批量 TDX 报价拉取异常: %s", exc)
+            return {}
+
+        now_dt = datetime.datetime.now()
+        today_s = now_dt.strftime("%Y-%m-%d")
+        hhmm_int = now_dt.hour * 100 + now_dt.minute
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in raw_rows:
+            if not isinstance(r, dict):
+                continue
+            c6 = norm_code6(r.get("code", ""))
+            if not c6:
+                continue
+            price = safe_float(r.get("price", r.get("close", r.get("now", 0.0))))
+            op = safe_float(r.get("open", 0.0))
+            hi = safe_float(r.get("high", price))
+            lo = safe_float(r.get("low", price))
+            prev_c = safe_float(r.get("last_close", r.get("prev_close", r.get("llastp", 0.0))))
+            vol_raw = safe_float(r.get("vol", r.get("volume", 0.0)))
+            amt_raw = safe_float(r.get("amount", 0.0))
+            # TDX 盘口 vol 常为手，校验 amount / vol 与 price 量纲自动修正为“股”
+            vol_shares = vol_raw
+            if vol_raw > 0.0 and amt_raw > 0.0 and price > 0.0:
+                ratio_vw = amt_raw / vol_raw
+                if ratio_vw > price * 20.0:
+                    vol_shares = vol_raw * 100.0
+                elif ratio_vw < price * 0.05:
+                    amt_raw = amt_raw * 100.0
+            vw = (amt_raw / vol_shares) if (vol_shares > 0.0 and amt_raw > 0.0) else 0.0
+            if vw > 0.0 and hi > 0.0 and lo > 0.0:
+                if not (lo * 0.95 <= vw <= hi * 1.05):
+                    vw = 0.0
+            out[c6] = {
+                "code": c6,
+                "name": str(r.get("name", "") or "").strip(),
+                "trade_date": str(r.get("trade_date", today_s) or today_s)[:10],
+                "hhmm_int": int(r.get("hhmm_int", hhmm_int) or hhmm_int),
+                "price": price,
+                "open": op,
+                "high": hi,
+                "low": lo,
+                "prev_close": prev_c,
+                "vol_shares": vol_shares,
+                "amount_yuan": amt_raw,
+                "vwap": vw,
+                "is_fresh": bool(price > 0.0),
+            }
+        return out
+
+    @property
+    def last_tdx_error(self) -> str:
+        return self._last_tdx_error
