@@ -1068,6 +1068,35 @@ def test_pendulum_escape_daily_gate_wave_fsm_and_strong_pullback_shield():
     assert summary["count"] == 1
 
 
+def test_add_follow_position_dialog_defaults_0_and_100():
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.follow_strategy_manager_dialog import AddFollowPositionDialog
+
+    app = QApplication.instance() or QApplication([])
+    dlg = AddFollowPositionDialog()
+    # 默认 0 股观察，仅输代码即可直接提交
+    assert dlg.spin_shares.value() == 0
+    assert dlg.spin_cost.isEnabled() is False
+    dlg.ed_code.setText("002645")
+    assert dlg.get_values() == ("002645", 0, 0.0, "")
+
+    # 一键 100 股试仓
+    dlg.btn_preset_100.click()
+    app.processEvents()
+    assert dlg.spin_shares.value() == 100
+    assert dlg.spin_cost.isEnabled() is True
+
+    # 支持简写 "002645 100 12.31"
+    dlg.btn_preset_0.click()
+    dlg.ed_code.setText("002645 100 12.31")
+    c6, sh, cost, bdate = dlg.get_values()
+    assert c6 == "002645" and sh == 100 and cost == pytest.approx(12.31) and len(bdate) == 10
+    dlg.deleteLater()
+    app.processEvents()
+
+
+
 
 
 

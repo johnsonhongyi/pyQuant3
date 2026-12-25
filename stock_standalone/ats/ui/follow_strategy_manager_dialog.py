@@ -1080,6 +1080,95 @@ class FollowStrategyParamDialog(QDialog):
         self.accept()
 
 
+class AddFollowPositionDialog(QDialog):
+    """单步极简「登记持仓/观察」弹窗：默认 0 股(观察)，支持一键 0/100 及简写 '002645 100 12.31'。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("➕ 登记持仓/观察")
+        self.resize(390, 210)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.ed_code = QLineEdit()
+        self.ed_code.setPlaceholderText("如 002645 或 002645 100 12.31")
+        self.ed_code.returnPressed.connect(self.accept)
+
+        share_row = QHBoxLayout()
+        self.spin_shares = QSpinBox()
+        self.spin_shares.setRange(0, 10_000_000)
+        self.spin_shares.setSingleStep(100)
+        self.spin_shares.setValue(0)
+        self.btn_preset_0 = QPushButton("0股(观察)")
+        self.btn_preset_100 = QPushButton("100股(试仓)")
+        self.btn_preset_0.clicked.connect(lambda: self.spin_shares.setValue(0))
+        self.btn_preset_100.clicked.connect(lambda: self.spin_shares.setValue(100))
+        share_row.addWidget(self.spin_shares, 1)
+        share_row.addWidget(self.btn_preset_0)
+        share_row.addWidget(self.btn_preset_100)
+        share_w = QWidget()
+        share_w.setLayout(share_row)
+
+        self.spin_cost = QDoubleSpinBox()
+        self.spin_cost.setDecimals(3)
+        self.spin_cost.setRange(0.0, 100000.0)
+        self.spin_cost.setValue(0.0)
+        self.spin_cost.setSpecialValueText("自动/无")
+
+        self.ed_date = QLineEdit(datetime.datetime.now().strftime("%Y-%m-%d"))
+
+        self.spin_shares.valueChanged.connect(self._sync_enabled)
+        self._sync_enabled(0)
+
+        form.addRow("股票代码:", self.ed_code)
+        form.addRow("持仓股数:", share_w)
+        form.addRow("成本价:", self.spin_cost)
+        form.addRow("买入日期:", self.ed_date)
+        lay.addLayout(form)
+
+        tip = QLabel("提示：只输代码直接回车即按 0 股加入观察池；点【100股】快速试仓登记。")
+        tip.setStyleSheet("color: #94a3b8; font-size: 8pt;")
+        lay.addWidget(tip)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        b_ok = QPushButton("✅ 确定")
+        b_ok.setDefault(True)
+        b_cancel = QPushButton("取消")
+        b_ok.clicked.connect(self.accept)
+        b_cancel.clicked.connect(self.reject)
+        btns.addWidget(b_ok)
+        btns.addWidget(b_cancel)
+        lay.addLayout(btns)
+        self.ed_code.setFocus()
+
+    def _sync_enabled(self, shares: int) -> None:
+        has_pos = int(shares or 0) > 0
+        self.spin_cost.setEnabled(has_pos)
+        self.ed_date.setEnabled(has_pos)
+
+    def get_values(self) -> Tuple[str, int, float, str]:
+        raw = self.ed_code.text().strip()
+        parts = [p for p in raw.replace(",", " ").split() if p]
+        c6 = norm_code6(parts[0]) if parts else ""
+        shares = int(self.spin_shares.value())
+        cost = float(self.spin_cost.value())
+        bdate = self.ed_date.text().strip()
+        if len(parts) >= 2:
+            try:
+                shares = max(0, int(float(parts[1])))
+            except ValueError:
+                pass
+        if len(parts) >= 3:
+            try:
+                cost = max(0.0, float(parts[2]))
+            except ValueError:
+                pass
+        if shares <= 0:
+            return c6, 0, 0.0, ""
+        return c6, shares, cost, bdate or datetime.datetime.now().strftime("%Y-%m-%d")
+
+
 # ── 4. 主管理器窗口 ───────────────────────────────────────────────────────────
 class FollowStrategyManagerDialog(QWidget):
     """独立轻量顶层实盘跟单策略管理器（支持磁吸、置顶、隐藏停表、零主线程 IO）。"""
@@ -1916,22 +2005,20 @@ class FollowStrategyManagerDialog(QWidget):
         self.refresh_async()
 
     def _on_add_position(self) -> None:
-        code, ok = QInputDialog.getText(self, "登记持仓/观察", "输入 6 位股票代码:")
-        if not ok or not norm_code6(code):
+        dlg = AddFollowPositionDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        c6 = norm_code6(code)
-        shares, ok2 = QInputDialog.getInt(self, "持仓股数", "输入股数 (0 表示仅加入买点观察池):", 0, 0, 10_000_000, 100)
-        if not ok2:
+        c6, shares, cost, bdate = dlg.get_values()
+        if not c6:
             return
-        cost = 0.0
-        bdate = ""
-        if shares > 0:
-            cost, ok3 = QInputDialog.getDouble(self, "成本价", "买入成本价:", 10.0, 0.01, 100000.0, 3)
-            if not ok3:
-                return
-            bdate = datetime.datetime.now().strftime("%Y-%m-%d")
-        self._pos_mgr.upsert_position(code=c6, shares=shares, cost_price=cost, buy_date=bdate)
+        self._pos_mgr.upsert_position(
+            code=c6,
+            shares=shares,
+            cost_price=cost,
+            buy_date=bdate if shares > 0 else "",
+        )
         self._seeded_codes.discard(c6)
+        self._selected_code = c6
         self.refresh_async()
 
     def _on_toggle_entry_mode(self) -> None:
