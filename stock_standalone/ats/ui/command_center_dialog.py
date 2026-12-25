@@ -93,6 +93,9 @@ _ROUTE_HEADERS = [
 _ALERT_HEADERS = [
     "时间", "来源", "代码", "名称", "分级", "触发价", "现价", "报后%", "状态", "播报文案 / 理由",
 ]
+_CONV_HEADERS = [
+    "代码", "名称", "状态", "质量分", "共振源", "涨幅%", "均线偏离", "量比", "播报", "递进 / 拦截说明",
+]
 
 # 四张表的默认极窄列宽、最小列宽与自动适配上限（不传给 setup_header_persistence.max_widths，以免限制用户手动拉宽）
 _TABLE_COL_SPECS: Dict[str, Dict[str, Any]] = {
@@ -123,6 +126,13 @@ _TABLE_COL_SPECS: Dict[str, Dict[str, Any]] = {
         "default": [78, 82, 56, 66, 78, 58, 58, 58, 76, 360],
         "min": [64, 64, 48, 52, 64, 50, 50, 50, 60, 160],
         "max": {0: 110, 1: 120, 2: 72, 3: 90, 4: 100, 5: 76, 6: 76, 7: 76, 8: 100},
+    },
+    "convergence": {
+        "config_key": "cc_convergence_header_v1",
+        "legacy_key": "conv_widths",
+        "default": [58, 68, 84, 58, 120, 60, 64, 54, 56, 260],
+        "min": [48, 52, 64, 48, 80, 50, 54, 46, 46, 120],
+        "max": {0: 74, 1: 90, 2: 108, 3: 74, 4: 180, 5: 78, 6: 82, 7: 72, 8: 72},
     },
 }
 
@@ -663,6 +673,18 @@ class CommandCenterDialog(QWidget):
         al.addWidget(self.tbl_alerts)
         self.bottom_tabs.addTab(tab_alerts, "🔔 语音/弹窗全量回放（防错过）")
 
+        # Tab C: 信号收敛池（SignalConvergenceHub 内部状态机实时只读视图）
+        tab_conv = QWidget()
+        cv_lay = QVBoxLayout(tab_conv)
+        cv_lay.setContentsMargins(4, 4, 4, 4)
+        self.lbl_conv_summary = QLabel("信号收敛池: 尚未加载")
+        self.lbl_conv_summary.setStyleSheet("color: #94a3b8; font-size: 8.5pt; padding: 2px 4px;")
+        cv_lay.addWidget(self.lbl_conv_summary)
+        self.tbl_convergence = self._make_table(_CONV_HEADERS)
+        self._bind_stock_table_interactions(self.tbl_convergence, 0, 1)
+        cv_lay.addWidget(self.tbl_convergence)
+        self.bottom_tabs.addTab(tab_conv, "🧠 信号收敛池")
+
         self.v_split.addWidget(self.bottom_tabs)
         self.v_split.setSizes([470, 290])
         self.v_split.splitterMoved.connect(lambda *_: self._layout_save_timer.start())
@@ -674,6 +696,7 @@ class CommandCenterDialog(QWidget):
             "buyable": self.tbl_buyable,
             "routes": self.tbl_routes,
             "alerts": self.tbl_alerts,
+            "convergence": self.tbl_convergence,
         }
 
     @staticmethod
@@ -825,11 +848,19 @@ class CommandCenterDialog(QWidget):
                     search_text=alert_kw,
                 )
 
+                convergence = {}
+                try:
+                    from ats.signal_convergence_hub import SignalConvergenceHub
+                    convergence = SignalConvergenceHub.get_instance().get_pool_snapshot(limit=120)
+                except Exception:
+                    convergence = {}
+
                 payload = {
                     "regime": regime,
                     "holdings": holdings_eval,
                     "buyable": buyable,
                     "alerts": alerts,
+                    "convergence": convergence,
                 }
                 if not self._closed:
                     self._sig_payload_ready.emit(payload)
@@ -915,6 +946,7 @@ class CommandCenterDialog(QWidget):
             self._render_buyable(payload.get("buyable") or {})
             self._render_routes((payload.get("regime") or {}).get("route_stats") or [])
             self._render_alerts(payload.get("alerts") or [])
+            self._render_convergence(payload.get("convergence") or {})
         finally:
             self._is_rendering = False
 
@@ -1117,6 +1149,53 @@ class CommandCenterDialog(QWidget):
             self.tbl_alerts.setItem(i, 9, txt_it)
         self._finish_table_render(self.tbl_alerts, "alerts", 2, saved)
 
+    def _render_convergence(self, data: Dict[str, Any]) -> None:
+        summary = data.get("summary") or {}
+        rows = data.get("rows") or []
+        if hasattr(self, "lbl_conv_summary"):
+            self.lbl_conv_summary.setText(
+                f"入池: {summary.get('pool_size', 0)} 只 | "
+                f"非P0放行: {summary.get('daily_non_p0_emits', 0)}/{summary.get('daily_soft_budget', 60)} "
+                f"(余{summary.get('budget_remaining', 60)}) | "
+                f"首报: {summary.get('first_emits', 0)} | 递进: {summary.get('progression_emits', 0)} | "
+                f"风控: {summary.get('risk_emits', 0)} | 退潮摘要: {summary.get('macro_ebb_emits', 0)} | "
+                f"饱和静默: {summary.get('saturated_count', 0)} | 拦截: {summary.get('suppressed_total', 0)}"
+            )
+        saved = self._capture_table_state(self.tbl_convergence, 0)
+        self.tbl_convergence.setSortingEnabled(False)
+        self.tbl_convergence.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            code_raw = str(r.get("code") or "").strip()
+            code_key = code_raw.zfill(6) if code_raw.isdigit() else (code_raw or None)
+            st_key = str(r.get("state") or "")
+            st_lbl = str(r.get("state_label") or st_key)
+            st_col = (
+                _C_RED if st_key == "RISK_ACTIVE"
+                else (_C_GREEN if st_key in ("QUALIFIED", "PROGRESSED")
+                      else (_C_YELLOW if st_key == "CANDIDATE" else _C_GRAY))
+            )
+            q_val = float(r.get("quality_score") or 0.0)
+            q_col = _C_GREEN if q_val >= 80.0 else (_C_YELLOW if q_val >= 65.0 else _C_GRAY)
+            dp = float(r.get("day_pct") or 0.0)
+            vb = float(r.get("vwap_bias_pct") or 0.0)
+            vr = float(r.get("vol_ratio") or 0.0)
+            bc_txt = f"{int(r.get('buy_broadcasts') or 0)}/{int(r.get('risk_broadcasts') or 0)}"
+            bc_key = (int(r.get("buy_broadcasts") or 0), int(r.get("risk_broadcasts") or 0))
+            reason_txt = str(r.get("last_reason") or r.get("progression_tag") or "")
+            self.tbl_convergence.setItem(i, 0, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
+            self.tbl_convergence.setItem(i, 1, _txt_item(r.get("name", ""), _C_WHITE))
+            self.tbl_convergence.setItem(i, 2, _txt_item(st_lbl, st_col))
+            self.tbl_convergence.setItem(i, 3, _num_item(q_val, "{:.1f}", q_col))
+            self.tbl_convergence.setItem(i, 4, _txt_item(r.get("sources", ""), _C_CYAN))
+            self.tbl_convergence.setItem(i, 5, _num_item(dp, "{:+.2f}%", _C_RED if dp > 0 else (_C_GREEN if dp < 0 else _C_GRAY)))
+            self.tbl_convergence.setItem(i, 6, _num_item(vb, "{:+.2f}%", _C_WHITE if vb >= 0 else _C_GRAY))
+            self.tbl_convergence.setItem(i, 7, _num_item(vr, "{:.2f}x", _C_YELLOW if vr >= 1.8 else _C_GRAY))
+            self.tbl_convergence.setItem(i, 8, _txt_item(bc_txt, _C_WHITE, sort_key=bc_key))
+            r_it = _txt_item(reason_txt, _C_WHITE)
+            r_it.setToolTip(reason_txt)
+            self.tbl_convergence.setItem(i, 9, r_it)
+        self._finish_table_render(self.tbl_convergence, "convergence", 0, saved)
+
     # ── 交互动作：TDX 剪贴板粘贴 / 文件导入 / 手动登记 ──
     def _on_paste_tdx_clipboard(self) -> None:
         text = QApplication.clipboard().text() or ""
@@ -1302,6 +1381,8 @@ class CommandCenterDialog(QWidget):
                     self._render_routes((self._last_payload.get("regime") or {}).get("route_stats") or [])
                 elif name == "alerts":
                     self._render_alerts(self._last_payload.get("alerts") or [])
+                elif name == "convergence":
+                    self._render_convergence(self._last_payload.get("convergence") or {})
             finally:
                 self._is_rendering = False
         if hasattr(self, "_layout_save_timer"):

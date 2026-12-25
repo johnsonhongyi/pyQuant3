@@ -2500,11 +2500,19 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
             from ats.alert_notifier import AlertNotifier
             notifier = AlertNotifier.get_instance()
 
-            # 1. 收集达标的优质候选标的池 (按优先级分层：双加速优先，其次打分 >= 80 或领涨/突破强特征标的)
-            dual_cands = [r for r in filtered_records if r.get("is_dual_accel")]
+            # 1. 收集达标的优质候选标的池 (过滤竞价观望与低分杂毛，双加速优先)
+            def _is_valid_sector_cand(rec: Dict[str, Any]) -> bool:
+                bt = str(rec.get("buy_type", ""))
+                btag = str(rec.get("buy_tag", ""))
+                sc = float(rec.get("alpha_score", 0.0) or 0.0)
+                if btag == "OBSERVE" or "竞价观望" in bt or sc < 78.0:
+                    return False
+                return True
+
+            dual_cands = [r for r in filtered_records if r.get("is_dual_accel") and _is_valid_sector_cand(r)]
             other_cands = []
             for r in filtered_records:
-                if r.get("is_dual_accel"):
+                if r.get("is_dual_accel") or not _is_valid_sector_cand(r):
                     continue
                 score = float(r.get("alpha_score", 0.0))
                 tag = r.get("buy_tag", "")
@@ -2556,10 +2564,14 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
             buy_type = str(selected_cand.get("buy_type", ""))
             sec = str(selected_cand.get("sector", ""))
             reason = f"{buy_type} | {selected_cand.get('reason', '')}"
+            al_grad = 0
+            al_sources: tuple = ()
             try:
                 from ats.fusion.catcher_alignment import CatcherAlignmentEngine
                 al = CatcherAlignmentEngine.get_instance().get_stock_alignment(c)
                 if al:
+                    al_grad = int(al.get("gradient") or 0)
+                    al_sources = tuple(al.get("sources_seen") or ())
                     if al.get("resonance_count", 0) >= 2:
                         reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
                     if int(al.get("ebb_level") or 0) >= 1:
@@ -2567,7 +2579,55 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
             except Exception:
                 pass
 
-            notifier.notify_special_signal(code=c, name=n, reason=reason, score=score, parent=self, source="龙头突击")
+            # 4. 接入 SignalConvergenceHub：09:15~09:24 仅入池不发声，其余经五维质量评估+递进门禁放行
+            try:
+                from ats.signal_convergence_hub import SignalCandidate, SignalConvergenceHub
+                pct_v = float(selected_cand.get("pct", 0.0) or 0.0)
+                px_v = float(selected_cand.get("price", 0.0) or 0.0)
+                vb_v = float(selected_cand.get("vwap_dev_pct", 0.0) or 0.0)
+                vr_v = float(selected_cand.get("vol_ratio", 0.0) or 0.0)
+                amt_v = float(selected_cand.get("segment_amount_wan", 0.0) or 0.0) * 10000.0
+                dec = SignalConvergenceHub.get_instance().evaluate_and_admit(
+                    SignalCandidate(
+                        code=c,
+                        name=n,
+                        source="龙头突击",
+                        direction="BUY",
+                        signal_kind=str(selected_cand.get("buy_tag") or "LEADER_ATTACK"),
+                        reason=reason,
+                        raw_score=score,
+                        price=px_v,
+                        day_pct=pct_v,
+                        vwap_bias_pct=vb_v,
+                        vol_ratio=vr_v,
+                        amount_yuan=amt_v,
+                        is_open_low=("光脚" in buy_type or "Open=Low" in reason),
+                        gradient=al_grad,
+                        resonance_sources=al_sources,
+                        sector=sec,
+                        route_id=f"龙头突击:{selected_cand.get('buy_tag') or 'LEADER'}",
+                        ts=now_ts,
+                        owner="ats",
+                    )
+                )
+                if not dec.admit:
+                    return
+                if dec.merged_reason:
+                    reason = dec.merged_reason
+            except Exception as ex_hub:
+                logger.debug(f"SignalConvergenceHub gate skipped in sector highlights: {ex_hub}")
+
+            _tel = {
+                "price": float(selected_cand.get("price", 0.0) or 0.0),
+                "day_pct": float(selected_cand.get("pct", 0.0) or 0.0),
+                "vb": float(selected_cand.get("vwap_dev_pct", 0.0) or 0.0),
+                "vr": float(selected_cand.get("vol_ratio", 0.0) or 0.0),
+                "g": al_grad,
+                "ol": 1 if ("光脚" in buy_type or "Open=Low" in reason) else 0,
+                "a": round((float(selected_cand.get("segment_amount_wan", 0.0) or 0.0) * 10000.0) / 1e8, 2),
+                "sec": sec,
+            }
+            notifier.notify_special_signal(code=c, name=n, reason=reason, score=score, parent=self, source="龙头突击", telemetry=_tel, pre_converged=True)
         except Exception as e:
             logger.debug(f"_check_and_notify_sector_highlights error: {e}")
 

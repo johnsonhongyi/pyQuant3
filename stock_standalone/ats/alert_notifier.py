@@ -1062,7 +1062,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
     ) -> None:
         """零阻塞记录报警/拦截明细到内存环形历史及 UnifiedSignalLedger 报警 Spool。"""
         try:
-            now_ts = float(item.get('ts') or time.time())
+            enqueued_ts = float(item.get('ts') or time.time())
+            now_ts = time.time() if str(delivery_status or '').upper() in ('DELIVERED', 'SILENT') else enqueued_ts
             code_str = str(item.get('code') or '').strip()
             if code_str and code_str.isdigit():
                 code_str = code_str.zfill(6)
@@ -1073,6 +1074,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 "alert_id": f"al:ats:{time.strftime('%Y-%m-%d', time.localtime(now_ts))}:{code_str or 'SYS'}:{int(now_ts * 1000)}:{hash((delivery_status, str(item.get('reason') or item.get('message') or ''))) & 0xffff:04x}",
                 "trade_date": time.strftime("%Y-%m-%d", time.localtime(now_ts)),
                 "ts": now_ts,
+                "enqueued_ts": enqueued_ts,
                 "time_str": time.strftime("%H:%M:%S", time.localtime(now_ts)),
                 "owner": "ats",
                 "source": str(item.get('source') or item.get('type') or 'ATS'),
@@ -1090,6 +1092,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 "reason": str(item.get('reason') or item.get('message') or ''),
                 "voice_text": str(voice_text or item.get('voice_text') or ''),
             }
+            if isinstance(item.get('detail'), dict) and item['detail']:
+                rec["detail"] = item['detail']
             lock = getattr(self, '_history_lock', None)
             if lock is not None:
                 with lock:
@@ -1481,7 +1485,66 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             source="集中交易指挥室" if "集中" in target_window_title else "新股次新超短检测"
         )
 
-    def notify_special_signal(self, code, name, reason, score=90.0, win_rate="85.0%", parent=None, is_force=False, source: str = "", alert_only: bool = False, silent: bool = False):
+    @staticmethod
+    def _build_compact_alert_detail(telemetry: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """构建紧凑量价短键字典（仅保留非零/有效值，供 spool 极限压缩回放）。"""
+        if not isinstance(telemetry, dict) or not telemetry:
+            return {}
+        out: Dict[str, Any] = {}
+        for sk, src_keys, ndigits in (
+            ("vb", ("vb", "vwap_bias_pct", "vwap_bias"), 2),
+            ("vr", ("vr", "vol_ratio"), 2),
+            ("a", ("a", "amount_yi"), 2),
+        ):
+            for k in src_keys:
+                if k in telemetry and telemetry[k] is not None:
+                    try:
+                        fv = round(float(telemetry[k]), ndigits)
+                        if fv != 0.0:
+                            out[sk] = fv
+                    except (TypeError, ValueError):
+                        pass
+                    break
+        g_raw = telemetry.get("g", telemetry.get("gradient"))
+        if g_raw:
+            try:
+                gv = int(g_raw)
+                if gv > 0:
+                    out["g"] = gv
+            except (TypeError, ValueError):
+                pass
+        if telemetry.get("ol") or telemetry.get("is_open_low"):
+            out["ol"] = 1
+        sec = str(telemetry.get("sec") or telemetry.get("sector") or "").strip()
+        if sec:
+            out["sec"] = sec[:18]
+        return out
+
+    @staticmethod
+    def _claim_cross_process_voice_dir(code_str: str, source: str, reason_str: str, silent: bool, is_force: bool) -> None:
+        """在 UnifiedSignalLedger 中原子登记跨进程同股同方向 dir:BUY/RISK 语音占坑。"""
+        if silent or is_force or not code_str or not code_str.isdigit():
+            return
+        if any(kw in reason_str for kw in ("主线退潮", "主线批量退潮", "群体退潮", "板块轮转", "新主线起势")):
+            return
+        try:
+            is_risk_dir = source == "潮汐退潮预警" or any(
+                kw in reason_str for kw in ("止损", "破位", "退潮", "高潮平仓", "出局", "顶部风险")
+            )
+            claim_dir = "RISK" if is_risk_dir else "BUY"
+            from ats.unified_signal_ledger import get_unified_ledger
+            get_unified_ledger().claim_alert(
+                code_str,
+                f"dir:{claim_dir}",
+                channel="voice",
+                owner="ATS",
+                priority_tier="P0_PROTECT" if is_risk_dir else "P1_ACTION",
+                ttl_sec=180.0 if is_risk_dir else 600.0,
+            )
+        except Exception:
+            pass
+
+    def notify_special_signal(self, code, name, reason, score=90.0, win_rate="85.0%", parent=None, is_force=False, source: str = "", alert_only: bool = False, silent: bool = False, telemetry: Optional[Dict[str, Any]] = None, pre_converged: bool = False):
         """推送信信号弹窗与语音 (具备跨线程投递、全自动限频与去重保护、单股冷却与异动突变即时放行)
         
         
@@ -1512,13 +1575,82 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             except Exception:
                 pass
 
-        if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not is_force:
+        if bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules) and not is_force and not getattr(self, "_enable_convergence_gate_in_test", False):
             self._bump_reject_telemetry("pytest")
             return False
         now = time.time()
         self._last_reject_reason = None
         if hasattr(self, '_reset_daily_state_if_needed'):
             self._reset_daily_state_if_needed(now)
+
+        # 兜底总闸口：所有未经上游 SignalConvergenceHub 评估的直连个股信号统一经中枢收敛（pre_converged=True 防双重扣减）
+        in_pytest_flag = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
+        run_fallback_hub = (
+            not is_force
+            and not pre_converged
+            and (not in_pytest_flag or bool(getattr(self, "_enable_convergence_gate_in_test", False)))
+            and not any(kw in reason_str for kw in ("主线退潮", "主线批量退潮", "群体退潮", "板块轮转", "新主线起势"))
+        )
+        compact_detail = self._build_compact_alert_detail(telemetry)
+        tel_price = float((telemetry or {}).get("price") or 0.0) if isinstance(telemetry, dict) else 0.0
+        tel_pct = float((telemetry or {}).get("day_pct") or 0.0) if isinstance(telemetry, dict) else 0.0
+        if run_fallback_hub:
+            try:
+                from ats.signal_convergence_hub import (
+                    SignalConvergenceHub,
+                    extract_metrics_from_text,
+                    SignalCandidate,
+                )
+                fb_m = extract_metrics_from_text(reason_str)
+                is_risk_sig = source == "潮汐退潮预警" or any(
+                    kw in reason_str for kw in ("退潮破位", "高位退潮", "破位止损", "买错立斩", "高潮平仓", "顶部风险")
+                )
+                dp_v = tel_pct if tel_pct != 0.0 else float(fb_m.get("day_pct") or 0.0)
+                vb_v = float(compact_detail.get("vb") if "vb" in compact_detail else (fb_m.get("vwap_bias_pct") or 0.0))
+                vr_v = float(compact_detail.get("vr") if "vr" in compact_detail else (fb_m.get("vol_ratio") or 0.0))
+                g_v = int(compact_detail.get("g") if "g" in compact_detail else (fb_m.get("gradient") or 0))
+                ol_v = bool(compact_detail.get("ol") or fb_m.get("is_open_low", False))
+                amt_v = float(compact_detail.get("a") or 0.0) * 1e8
+                res_srcs = tuple(fb_m.get("resonance_sources") or ())
+                dec = SignalConvergenceHub.get_instance().evaluate_and_admit(
+                    SignalCandidate(
+                        code=code_str,
+                        name=str(name or code_str),
+                        source=str(source or "ATS"),
+                        direction="RISK" if is_risk_sig else "BUY",
+                        signal_kind=str(source or "ATS"),
+                        reason=reason_str,
+                        raw_score=float(score or 0.0),
+                        price=tel_price,
+                        day_pct=dp_v,
+                        vwap_bias_pct=vb_v,
+                        vol_ratio=vr_v,
+                        amount_yuan=amt_v,
+                        is_open_low=ol_v,
+                        gradient=g_v,
+                        resonance_sources=res_srcs,
+                        sector=str(compact_detail.get("sec") or ""),
+                        ts=now,
+                        owner="ats",
+                        risk_level=2 if is_risk_sig else 0,
+                    )
+                )
+                if not dec.admit:
+                    self._bump_reject_telemetry(dec.decision_code.lower())
+                    self._record_alert_event(
+                        {
+                            'code': code_str, 'name': name, 'reason': reason_str,
+                            'score': score, 'source': source, 'ts': now,
+                            'price': tel_price, 'day_pct': dp_v,
+                            **({'detail': compact_detail} if compact_detail else {}),
+                        },
+                        dec.decision_code,
+                    )
+                    return False
+                if dec.merged_reason:
+                    reason_str = dec.merged_reason
+            except Exception as _ex_hub:
+                logger.debug("[AlertNotifier] fallback convergence gate skipped: %s", _ex_hub)
 
         # 可观测性警告：全局语音开启但潮汐子开关关闭导致静默播报时，每 600s 记一条 WARNING
         if silent and self.is_voice_enabled() and source in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警"):
@@ -1537,6 +1669,12 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             item = dict(code=code_str, name=name, reason=reason_str, score=score,
                         win_rate=win_rate, parent=parent, source=source, ts=now,
                         alert_only=True, silent=bool(silent), is_force=bool(is_force))
+            if tel_price > 0.0:
+                item['price'] = tel_price
+            if tel_pct != 0.0:
+                item['day_pct'] = tel_pct
+            if compact_detail:
+                item['detail'] = compact_detail
             prio_rank = AlertNotifier._compute_priority_rank(item)
             item['_prio_rank'] = prio_rank
             obs_key = AlertNotifier._dedup_key_for_item(item)
@@ -1585,11 +1723,13 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                                 'ts': now, 'score': float(score), 'prio_rank': prio_rank, 'source': source,
                             }
                     self._bump_accept_telemetry(source)
+                    self._claim_cross_process_voice_dir(code_str, source, reason_str, bool(silent), bool(is_force))
                     self.sig_notify_request.emit(item)
                     return True
             enqueued = self._enqueue_notification_item(item)
             if enqueued:
                 self._bump_accept_telemetry(source)
+                self._claim_cross_process_voice_dir(code_str, source, reason_str, bool(silent), bool(is_force))
                 if not is_force:
                     if q_lock is not None:
                         with q_lock:
@@ -1604,7 +1744,19 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 self._bump_reject_telemetry(self._last_reject_reason)
             return bool(enqueued)
         # 真正的高优先级信号豁免 (👑双加速顶级信号/🔥主动扫买先手信号/通达信实盘信号/实盘演示/强制测试/评分>=95.0)
-        is_priority_signal = is_force or ("双加速" in reason_str) or ("主动扫买" in reason_str) or ("通达信" in reason_str) or ("实盘演示" in reason_str) or (score >= 95.0)
+        # 修补漏洞：09:16 竞价观望或 score < 72 的非风控信号严禁凭“双加速”字样免检低分门禁！
+        is_risk_urgent = any(kw in reason_str for kw in ("破位止损", "买错立斩", "高潮平仓", "集中平仓", "集中买入"))
+        is_low_auction_watch = ("竞价观望" in reason_str) or (score < 72.0 and not is_force and not is_risk_urgent)
+        is_priority_signal = is_force or (
+            not is_low_auction_watch
+            and (
+                ("双加速" in reason_str)
+                or ("主动扫买" in reason_str)
+                or ("通达信" in reason_str)
+                or ("实盘演示" in reason_str)
+                or (score >= 95.0)
+            )
+        )
 
         # 0. 特异打分门槛过滤：小于 78.0 分且非强制/优先级信号的微弱异动静默过滤
         if score < 78.0 and not is_priority_signal:
@@ -1613,10 +1765,17 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             return False
 
         # 提取用于去重和异动识别的核心形态特征 (剥离高频波动的秒级分时压强/均线偏离/涨幅微小变动)
-        
         norm_reason = re.sub(r'\(买盘压强\s*\d+%\)', '', reason_str)
         norm_reason = re.sub(r'站稳均线\([^)]+\)', '', norm_reason)
+        norm_reason = re.sub(r'均线护城河\([^)]+\)', '', norm_reason)
+        norm_reason = re.sub(r'拉离成本\([^)]+\)', '', norm_reason)
+        norm_reason = re.sub(r'攻角\s*\d+°', '', norm_reason)
+        norm_reason = re.sub(r'量比\s*[\d.]+', '', norm_reason)
+        norm_reason = re.sub(r'现幅[:：]?[+-]?[\d.]+%', '', norm_reason)
+        norm_reason = re.sub(r'超额[:：]?[+-]?[\d.]+%', '', norm_reason)
         norm_reason = re.sub(r'涨幅[+-]?\d+\.?\d*%', '', norm_reason)
+        norm_reason = re.sub(r'\|\s*多维:.*$', '', norm_reason)
+        norm_reason = re.sub(r'\|\s*警示:.*$', '', norm_reason)
         norm_reason = re.sub(r'\s+', ' ', norm_reason).strip()
 
         # 0.1 单股冷却与新异动突变放行校验 (强制模式 is_force 跳过)
@@ -1705,12 +1864,13 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 self._last_alert_ts[code_str] = now
                 self._last_global_ts = now
 
-            # 标记为今日已播报提醒 (去重写入 SignalLedger)
+            # 标记为今日已播报提醒 (去重写入 SignalLedger) + 跨进程同股同方向 dir:BUY/RISK 占坑
             try:
                 from ats.signal_ledger import get_signal_ledger
                 get_signal_ledger().mark_notified_today(code_str, norm_reason or reason_str)
             except Exception:
                 pass
+            self._claim_cross_process_voice_dir(code_str, source, reason_str, bool(silent), bool(is_force))
 
             # 🔗 集中交易调度中枢即时感知与质量策略评估 (天梯/龙头突击等全信号统一理解价值 & 优质标的自动入池)
             try:
@@ -1745,6 +1905,12 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             'ts': now,
             'silent': bool(silent),
         }
+        if tel_price > 0.0:
+            item['price'] = tel_price
+        if tel_pct != 0.0:
+            item['day_pct'] = tel_pct
+        if compact_detail:
+            item['detail'] = compact_detail
 
         # 跨线程安全检测：如果在 Qt 子工作线程中，安全投递至主事件循环处理
         if HAS_PYQT and QApplication.instance():
@@ -1792,12 +1958,19 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         alert_only = bool(item.get('alert_only', False))
 
         # 1. 最高紧急度：交易风控/止损/集中交易指令/主线群体退潮/破位/双加速/主动扫买
+        # 禁止低分竞价观望凭“双加速”误升格为 rank=1
+        is_low_watch = ("竞价观望" in reason_str) or (
+            score < 72.0
+            and not bool(item.get('is_force', False))
+            and not any(kw in reason_str for kw in ('破位止损', '买错立斩', '高潮平仓', '集中平仓', '集中买入'))
+        )
         if any(kw in reason_str for kw in (
             '破位止损', '买错立斩', '高潮平仓', '过热未加速',
             '集中买入指令', '集中平仓警报', '集中调仓',
-            '主线退潮', '群体退潮', '退潮破位', '全仓轮动', '领头羊', '换马',
-            '双加速', '主动扫买', '通达信',
+            '主线退潮', '主线批量退潮', '群体退潮', '退潮破位', '全仓轮动', '领头羊', '换马',
         )):
+            return 1
+        if not is_low_watch and any(kw in reason_str for kw in ('双加速', '主动扫买', '通达信')):
             return 1
         if source_str == '潮汐退潮预警' and score >= 93.0:
             return 1
@@ -1822,6 +1995,23 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         ):
             return 4
         return 3
+
+    @staticmethod
+    def _channel_bucket_for_item(item: dict) -> str:
+        """划分 8 槽队列隔离桶：板块退潮 <= 2 槽，个股退潮 <= 2 槽，其余硬性留给个股买点 (>= 4 槽)。"""
+        source_str = str(item.get('source') or '').strip()
+        reason_str = str(item.get('reason') or '')
+        name_str = str(item.get('name') or '')
+        if any(kw in reason_str or kw in name_str for kw in ('主线批量退潮', '主线退潮', '群体退潮')):
+            return 'MACRO_EBB'
+        if source_str == '潮汐退潮预警' or any(kw in reason_str for kw in ('退潮破位', '高位退潮', '破位止损', '买错立斩', '高潮平仓')):
+            return 'STOCK_RISK'
+        return 'STOCK_BUY'
+
+    _CHANNEL_MAX_SLOTS: Dict[str, int] = {
+        'MACRO_EBB': 2,
+        'STOCK_RISK': 2,
+    }
 
     @staticmethod
     def _speech_priority_for_rank(prio_rank: int) -> int:
@@ -1914,12 +2104,49 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 logger.debug(f"🔇 [ALERT_QUEUE] 标的/群体 [{dedup_key}] 已在通知队列中等待，跳过重复排队")
                 return False
 
-            # 队列容量上限保护：仅统计信号条目（不让 info 挤占信号名额），满时淘汰最低优先级项
+            # 通道槽位配额隔离：板块/群体退潮最多占 2 槽，个股风控最多占 2 槽，绝不驱逐个股买点槽位
+            new_bucket = AlertNotifier._channel_bucket_for_item(item)
+            bucket_cap = AlertNotifier._CHANNEL_MAX_SLOTS.get(new_bucket)
+            if bucket_cap is not None:
+                bucket_indices = [
+                    i for i, q in enumerate(q_list)
+                    if q.get('type') not in ('market_volume', 'info')
+                    and AlertNotifier._channel_bucket_for_item(q) == new_bucket
+                ]
+                if len(bucket_indices) >= bucket_cap:
+                    worst_bi = max(
+                        bucket_indices,
+                        key=lambda i: (
+                            int(q_list[i].get('_prio_rank', AlertNotifier._compute_priority_rank(q_list[i]))),
+                            -float(q_list[i].get('score') or 0.0),
+                            -float(q_list[i].get('ts') or 0.0),
+                        ),
+                    )
+                    wb = q_list[worst_bi]
+                    wb_rank = int(wb.get('_prio_rank', AlertNotifier._compute_priority_rank(wb)))
+                    wb_score = float(wb.get('score') or 0.0)
+                    if (prio_rank, -new_score) < (wb_rank, -wb_score):
+                        q_list.pop(worst_bi)
+                        self._dropped_overflow_count = getattr(self, '_dropped_overflow_count', 0) + 1
+                    else:
+                        self._dropped_overflow_count = getattr(self, '_dropped_overflow_count', 0) + 1
+                        self._last_reject_reason = "overflow"
+                        self._record_alert_event(item, "OVERFLOW")
+                        logger.debug(f"🔇 [ALERT_QUEUE] 通道桶[{new_bucket}]已满({bucket_cap})，跳过: {code_to_add}")
+                        return False
+
+            # 队列容量上限保护：仅统计信号条目（不让 info 挤占信号名额），满时优先淘汰超配额桶或最低优先级项
             max_q = int(getattr(self, '_MAX_NOTIFY_QUEUE_SIZE', 8))
             sig_indices = [i for i, q in enumerate(q_list) if q.get('type') not in ('market_volume', 'info')]
             if len(sig_indices) >= max_q:
+                # 保护个股买点槽位：若新来的是个股买点，优先在退潮桶中寻找最差项腾槽
+                evict_pool = sig_indices
+                if new_bucket == 'STOCK_BUY':
+                    non_buy_indices = [i for i in sig_indices if AlertNotifier._channel_bucket_for_item(q_list[i]) != 'STOCK_BUY']
+                    if non_buy_indices:
+                        evict_pool = non_buy_indices
                 worst_idx = max(
-                    sig_indices,
+                    evict_pool,
                     key=lambda i: (
                         int(q_list[i].get('_prio_rank', AlertNotifier._compute_priority_rank(q_list[i]))),
                         -float(q_list[i].get('score') or 0.0),
@@ -1929,7 +2156,12 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 worst = q_list[worst_idx]
                 worst_rank = int(worst.get('_prio_rank', AlertNotifier._compute_priority_rank(worst)))
                 worst_score = float(worst.get('score') or 0.0)
-                if (prio_rank, -new_score) < (worst_rank, -worst_score):
+                can_evict_for_buy = (
+                    new_bucket == 'STOCK_BUY'
+                    and AlertNotifier._channel_bucket_for_item(worst) != 'STOCK_BUY'
+                    and sum(1 for i in sig_indices if AlertNotifier._channel_bucket_for_item(q_list[i]) == 'STOCK_BUY') < 4
+                )
+                if can_evict_for_buy or (prio_rank, -new_score) < (worst_rank, -worst_score):
                     q_list.pop(worst_idx)
                     self._dropped_overflow_count = getattr(self, '_dropped_overflow_count', 0) + 1
                 else:
@@ -2258,7 +2490,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             _KNOWN_HEADS = (
                 "板块轮转", "新主线起势", "多日主升", "去弱淘汰预警",
                 "第一时间挖掘", "多维共振升级", "每日强度跟踪", "强度热榜持续播报",
-                "主线退潮警报", "主线群体退潮警报", "高位退潮预警", "退潮破位警报",
+                "主线退潮警报", "主线批量退潮警报", "主线群体退潮警报", "高位退潮预警", "退潮破位警报",
             )
             if any(txt.startswith(h) for h in _KNOWN_HEADS):
                 voice_text = txt

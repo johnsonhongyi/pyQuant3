@@ -6375,6 +6375,61 @@ class StockLiveStrategy:
                     present = False
                     logger.debug("🔇 [UnifiedLedger] 降噪静音 %s (%s): %s", code, sig_type, _tier_reason)
 
+                # 非持仓噪音文本静默化（走弱观察 / [日线] / 持有仓位 / T+1限制）：仅入台账供复盘，不播报语音
+                _msg_s = str(message or "")
+                _tk_suppressed_status = "SUPPRESSED"
+                if present and not _is_holding and (
+                    _tier == "P2_WATCH"
+                    or any(kw in _msg_s for kw in ("走弱观察", "禁止追高", "[日线]", "[Risk] 持有", "持有 仓位", "[T+1限制]"))
+                ):
+                    present = False
+                    _tk_suppressed_status = "SUPPRESSED_NOISE"
+
+                # 接入 TK/ATS 共享的 SignalConvergenceHub 质量与递进门禁（完整提取量价特征防漏报/防封板穿透）
+                _tk_m: Dict[str, Any] = {}
+                try:
+                    from ats.signal_convergence_hub import (
+                        SignalCandidate,
+                        SignalConvergenceHub,
+                        _is_sealed_limit_pct,
+                        extract_metrics_from_text,
+                    )
+                    _tk_m = extract_metrics_from_text(_msg_s)
+                    if present:
+                        _tk_dir = "RISK" if _tier == "P0_PROTECT" else "BUY"
+                        _tk_dp = float(_tk_m.get("day_pct") or 0.0)
+                        _tk_vb = float(_tk_m.get("vwap_bias_pct") or 0.0)
+                        _tk_vr = float(_tk_m.get("vol_ratio") or 0.0)
+                        _tk_ol = bool(_tk_m.get("is_open_low", False) or sig_type == "open_is_low")
+                        _tk_sealed = bool(_tk_dp > 0.0 and _is_sealed_limit_pct(str(code), _tk_dp))
+                        _tk_dec = SignalConvergenceHub.get_instance().evaluate_and_admit(
+                            SignalCandidate(
+                                code=str(code),
+                                name=str(name or code),
+                                source="live_strategy",
+                                direction=_tk_dir,
+                                signal_kind=str(sig_type),
+                                reason=_msg_s,
+                                raw_score=float(score or 0.0) if float(score or 0.0) > 0 else (90.0 if _tier == "P0_PROTECT" else 82.0),
+                                price=float(price or 0.0),
+                                day_pct=_tk_dp,
+                                vwap_bias_pct=_tk_vb,
+                                vol_ratio=_tk_vr,
+                                is_open_low=_tk_ol,
+                                is_sealed_limit=_tk_sealed,
+                                is_holding=_is_holding,
+                                route_id=f"live_strategy:{sig_type}",
+                                ts=time.time(),
+                                owner="tk",
+                                risk_level=2 if _tier == "P0_PROTECT" else 0,
+                            )
+                        )
+                        if not _tk_dec.admit:
+                            present = False
+                            _tk_suppressed_status = _tk_dec.decision_code or "SUPPRESSED_CONVERGENCE"
+                except Exception as _ch_e:
+                    logger.debug("SignalConvergenceHub gate skipped in TK: %s", _ch_e)
+
                 import sys as _sys
                 _in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in _sys.modules)
                 _ledger = get_unified_ledger()
@@ -6393,10 +6448,19 @@ class StockLiveStrategy:
                         "detail": {"action": action, "tier_reason": _tier_reason, "present": present},
                     })
                     if present:
+                        _claim_dir = "RISK" if _tier == "P0_PROTECT" else "BUY"
                         _ttl = 180.0 if _tier == "P0_PROTECT" else 600.0
-                        if not _ledger.claim_alert(code, f"tk:{sig_type}", channel="voice", owner="TK", priority_tier=_tier, ttl_sec=_ttl):
+                        if not _ledger.claim_alert(code, f"dir:{_claim_dir}", channel="voice", owner="TK", priority_tier=_tier, ttl_sec=_ttl):
                             present = False
-                    _ledger.append_alert_spool("tk", {
+                            _tk_suppressed_status = "SUPPRESSED_CROSS_PROC"
+                    _tk_det: Dict[str, Any] = {}
+                    if _tk_m.get("vwap_bias_pct"):
+                        _tk_det["vb"] = round(float(_tk_m["vwap_bias_pct"]), 2)
+                    if _tk_m.get("vol_ratio"):
+                        _tk_det["vr"] = round(float(_tk_m["vol_ratio"]), 2)
+                    if _tk_m.get("is_open_low") or sig_type == "open_is_low":
+                        _tk_det["ol"] = 1
+                    _alert_rec = {
                         "ts": _ev_ts,
                         "owner": "tk",
                         "source": "live_strategy",
@@ -6406,9 +6470,13 @@ class StockLiveStrategy:
                         "priority_rank": 1 if _tier == "P0_PROTECT" else (2 if _tier == "P1_ACTION" else 4),
                         "score": float(score or 0.0),
                         "trigger_price": float(price or 0.0),
-                        "delivery_status": "DELIVERED" if present else "SUPPRESSED",
-                        "reason": str(message or ""),
-                    })
+                        "trigger_pct": round(float(_tk_m.get("day_pct") or 0.0), 2),
+                        "delivery_status": "DELIVERED" if present else _tk_suppressed_status,
+                        "reason": _msg_s,
+                    }
+                    if _tk_det:
+                        _alert_rec["detail"] = _tk_det
+                    _ledger.append_alert_spool("tk", _alert_rec)
             except Exception as _ul_e:
                 logger.debug("UnifiedLedger bypass skipped: %s", _ul_e)
 

@@ -2149,6 +2149,16 @@ class ATSMainWindow(QMainWindow):
         if timer is not None and timer.interval() != desired_interval:
             timer.setInterval(desired_interval)
         if not market_active:
+            try:
+                import datetime as _dt
+                now_dt = _dt.datetime.now()
+                if cct.get_trade_date_status() and (now_dt.hour > 15 or (now_dt.hour == 15 and now_dt.minute >= 5)):
+                    today_key = now_dt.strftime("%Y-%m-%d")
+                    if getattr(self, "_post_close_reports_exported_day", "") != today_key:
+                        self._post_close_reports_exported_day = today_key
+                        self._trigger_post_close_exports_async(today_key)
+            except Exception:
+                pass
             return
         try:
             poller = getattr(self, "_launch_alert_poller", None)
@@ -2189,6 +2199,75 @@ class ATSMainWindow(QMainWindow):
         except Exception:
             logger.exception("[ATS] 融合梯度/潮汐提示轮询失败")
 
+    def _extract_live_telemetry(self, code: str) -> Dict[str, Any]:
+        """零 IO 从内存 current_df 提取紧凑量价 telemetry，供 AlertNotifier 兜底收敛使用。"""
+        out: Dict[str, Any] = {}
+        cdf = getattr(self, "current_df", None)
+        if cdf is None or getattr(cdf, "empty", True):
+            return out
+        c6 = str(code or "").strip().zfill(6)
+        try:
+            row = cdf.loc[c6] if c6 in cdf.index else None
+            if row is None:
+                return out
+            if hasattr(row, "iloc") and getattr(row, "ndim", 1) > 1:
+                row = row.iloc[0]
+
+            def _f(keys):
+                for k in keys:
+                    if k in row and row.get(k) is not None:
+                        try:
+                            fv = float(row.get(k))
+                            if fv == fv and fv != 0.0:
+                                return fv
+                        except (TypeError, ValueError):
+                            pass
+                return 0.0
+
+            px = _f(("trade", "price", "close", "now"))
+            dp = _f(("changepercent", "percent", "pct", "day_pct"))
+            vwap = _f(("vwap", "nclose", "twap"))
+            vr = _f(("vol_ratio", "volume_ratio"))
+            amt = _f(("amount",))
+            if px > 0.0:
+                out["price"] = px
+            if dp != 0.0:
+                out["day_pct"] = dp
+            if px > 0.0 and vwap > 0.0:
+                out["vb"] = round((px / vwap - 1.0) * 100.0, 2)
+            if vr > 0.0:
+                out["vr"] = round(vr, 2)
+            if amt > 0.0:
+                out["a"] = round(amt / 1e8, 2) if amt > 1e5 else round(amt / 1e4, 2)
+        except Exception:
+            return out
+        return out
+
+    def _trigger_post_close_exports_async(self, today_key: str) -> None:
+        """后台 daemon 线程执行盘后复盘持久化：Catcher 多日复盘 + 收敛池日报 + Spool 入库。"""
+        import threading
+
+        def _bg_export() -> None:
+            try:
+                from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                CatcherAlignmentEngine.get_instance().export_review(day=today_key)
+            except Exception as exc:
+                logger.warning("[ATS] 盘后导出 Catcher 复盘日报失败: %s", exc)
+            try:
+                from ats.signal_convergence_hub import SignalConvergenceHub
+                SignalConvergenceHub.get_instance().export_daily_convergence_report(day=today_key)
+            except Exception as exc:
+                logger.warning("[ATS] 盘后导出 SignalConvergenceHub 日报失败: %s", exc)
+            try:
+                from ats.unified_signal_ledger import get_unified_ledger
+                ledger = get_unified_ledger()
+                ledger.ingest_spools()
+                ledger.compress_historical_spools(keep_raw_days=1, zstd_level=6)
+            except Exception as exc:
+                logger.warning("[ATS] 盘后 Spool 入库/压缩归档失败: %s", exc)
+
+        threading.Thread(target=_bg_export, name=f"ATSPostCloseExport-{today_key}", daemon=True).start()
+
     def _notify_fusion_launch(self, record):
         """现有 AlertNotifier 统一去重/弹窗/语音；绝不调用订单执行接口。"""
         from ats.alert_notifier import AlertNotifier
@@ -2217,6 +2296,7 @@ class ATSMainWindow(QMainWindow):
             code=record["code"], name=record.get("name") or record["code"],
             reason=reason, score=90.0 if int(fusion.get("tier") or 0) >= 3 else 82.0,
             win_rate="未验证", parent=self, source="融合梯度主升", alert_only=True,
+            telemetry=self._extract_live_telemetry(record["code"]),
         )
 
     def _notify_tide_confirmation(self, record, *, silent: bool = False):
@@ -2266,6 +2346,7 @@ class ATSMainWindow(QMainWindow):
             code=code, name=name, reason=reason, score=88.0,
             win_rate="影子观察", parent=self, source="潮汐捕手",
             alert_only=True, silent=bool(silent) or is_chasing_v3 or (not tide_voice_enabled),
+            telemetry=self._extract_live_telemetry(code),
         )
 
     def _notify_hot_pool_confirmation(self, record):
@@ -2307,6 +2388,7 @@ class ATSMainWindow(QMainWindow):
             code=code, name=name, reason=reason, score=score,
             win_rate="热榜精选", parent=self, source="梯度热榜",
             alert_only=True,
+            telemetry=self._extract_live_telemetry(code),
         )
 
     def _prepopulate_name_cache(self):
@@ -6631,11 +6713,16 @@ class ATSMainWindow(QMainWindow):
         if self.session_snapshot.should_snapshot():
             self.session_snapshot.save_snapshot(self.signal_ledger)
 
-        # 6.5 收盘盘后自动生成当日总结快照 (必须是真实交易日 且 15:00 之后)
+        # 6.5 收盘盘后自动生成当日总结快照与多日/收敛池复盘日报 (必须是真实交易日 且 15:00 之后，每日幂等 1 次后台落盘)
         import datetime
         now_dt = datetime.datetime.now()
         if cct.get_trade_date_status() and now_dt.hour >= 15:
             self.session_snapshot.save_daily_summary(self.signal_ledger)
+            if (now_dt.hour > 15 or now_dt.minute >= 5):
+                today_key = now_dt.strftime("%Y-%m-%d")
+                if getattr(self, "_post_close_reports_exported_day", "") != today_key:
+                    self._post_close_reports_exported_day = today_key
+                    self._trigger_post_close_exports_async(today_key)
 
         # 6.6 清理不再追踪的旧股票量能画像 (防 24x7 内存累积)
         if hasattr(self.signal_ledger, "get_all_tracked_codes"):
@@ -7135,7 +7222,8 @@ class ATSMainWindow(QMainWindow):
                             code, name,
                             reason=alert_reason,
                             score=92.0 if is_horse_signal else 90.0,
-                            parent=self
+                            parent=self,
+                            telemetry=self._extract_live_telemetry(code),
                         )
                 except Exception:
                     pass

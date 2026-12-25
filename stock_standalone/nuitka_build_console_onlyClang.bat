@@ -436,6 +436,7 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=tools.db_hygiene_and_settlement ^
     --include-module=ats.unified_signal_ledger ^
     --include-module=ats.resonance_funnel ^
+    --include-module=ats.signal_convergence_hub ^
     --include-module=ats.ui.unified_ledger_tab ^
     --include-module=ats.fusion.market_tide ^
     --include-module=ats.fusion.tide_discovery ^

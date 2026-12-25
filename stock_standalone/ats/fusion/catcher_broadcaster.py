@@ -41,10 +41,16 @@ class CatcherBroadcaster:
         *,
         notifier_provider: Optional[Callable[[], Any]] = None,
         bypass_session_check: bool = False,
+        enable_convergence_hub: Optional[bool] = None,
     ):
         self._lock = threading.RLock()
         self._notifier_provider = notifier_provider
         self.bypass_session_check = bool(bypass_session_check)
+        self.enable_convergence_hub = (
+            bool(enable_convergence_hub)
+            if enable_convergence_hub is not None
+            else (not self.bypass_session_check)
+        )
         self._day: str = ""
         self._last_stock_cd: Dict[str, float] = {}
         self._last_rotation_global_ts: float = 0.0
@@ -60,6 +66,8 @@ class CatcherBroadcaster:
         self._group_ebb_suppressed_codes: Dict[str, float] = {}
         # 延迟补发缓冲区：保存因批配额/15s节流/队列繁忙被暂缓的高价值买点（TTL=180s, 上限12）
         self._pending_buy_candidates: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+        # 被拒/溢流后的短退避表 (code, kind) -> ts，杜绝 3s 定时器空转刷爆 OVERFLOW
+        self._last_reject_backoff: Dict[Tuple[str, str], float] = {}
 
     def _get_notifier(self) -> Any:
         if self._notifier_provider is not None:
@@ -93,6 +101,7 @@ class CatcherBroadcaster:
             self._group_ebb_suppressed_sectors.clear()
             self._group_ebb_suppressed_codes.clear()
             self._pending_buy_candidates.clear()
+            self._last_reject_backoff.clear()
 
     @staticmethod
     def _is_sealed_limit_up(code: str, day_pct: float) -> bool:
@@ -131,6 +140,8 @@ class CatcherBroadcaster:
         now_ts: float,
         is_high_priority: bool = False,
         is_force: bool = False,
+        telemetry: Optional[Dict[str, Any]] = None,
+        pre_converged: bool = False,
     ) -> Optional[Dict[str, Any]]:
         notifier = self._get_notifier()
         if notifier is None:
@@ -142,19 +153,31 @@ class CatcherBroadcaster:
         if q_len >= 6 and not is_high_priority and not is_force:
             return None
         silent = not self._voice_enabled_for(source)
+        kwargs = dict(
+            code=str(code).zfill(6),
+            name=str(name or code),
+            reason=str(reason),
+            score=float(score),
+            win_rate=win_rate,
+            parent=parent,
+            is_force=bool(is_force),
+            source=source,
+            alert_only=True,
+            silent=silent,
+        )
         try:
-            res = notifier.notify_special_signal(
-                code=str(code).zfill(6),
-                name=str(name or code),
-                reason=str(reason),
-                score=float(score),
-                win_rate=win_rate,
-                parent=parent,
-                is_force=bool(is_force),
-                source=source,
-                alert_only=True,
-                silent=silent,
-            )
+            if telemetry or pre_converged:
+                extra_kw: Dict[str, Any] = {}
+                if telemetry:
+                    extra_kw["telemetry"] = telemetry
+                if pre_converged:
+                    extra_kw["pre_converged"] = True
+                try:
+                    res = notifier.notify_special_signal(**kwargs, **extra_kw)
+                except TypeError:
+                    res = notifier.notify_special_signal(**kwargs)
+            else:
+                res = notifier.notify_special_signal(**kwargs)
             if res is False:
                 return None
         except Exception:
@@ -191,7 +214,8 @@ class CatcherBroadcaster:
         with self._lock:
             self._reset_if_new_day(day)
 
-            # 1. Tier 0: 板块轮转、新主线起势与独立主线退潮语音报警（最高优先级）
+            # 1. Tier 0: 板块轮转、新主线起势直发；SECTOR_EBB 归集交由 MacroEbbAggregator 同窗压缩摘要
+            raw_macro_ebb_events: List[Dict[str, Any]] = []
             for evt in (rotation_events or ()):
                 new_sec = str(evt.get("new_sector") or "")
                 lead_code = str(evt.get("lead_code") or "000001").zfill(6)
@@ -201,17 +225,13 @@ class CatcherBroadcaster:
                     continue
                 evt_kind = str(evt.get("kind") or "")
                 if evt_kind == "SECTOR_EBB":
-                    kind_tag = "主线退潮"
-                    reason = msg if "主线退潮警报" in msg else f"【{kind_tag}】{new_sec} | 强度{fs:.0f} | {msg} | 仅供人工观察"
-                    src_name = "潮汐退潮预警"
-                    sc_val = 96.0
-                    wr_val = "主线退潮"
-                else:
-                    kind_tag = "板块轮转" if evt_kind == "SECTOR_ROTATION" else "新主线起势"
-                    reason = f"【{kind_tag}】新主线:{new_sec} | 强度{fs:.0f} | {msg} | 仅供人工观察"
-                    src_name = "潮汐板块轮转"
-                    sc_val = 95.0
-                    wr_val = "板块轮转"
+                    raw_macro_ebb_events.append(evt)
+                    continue
+                kind_tag = "板块轮转" if evt_kind == "SECTOR_ROTATION" else "新主线起势"
+                reason = f"【{kind_tag}】新主线:{new_sec} | 强度{fs:.0f} | {msg} | 仅供人工观察"
+                src_name = "潮汐板块轮转"
+                sc_val = 95.0
+                wr_val = "板块轮转"
                 record = self._dispatch(
                     code=lead_code,
                     name=f"{kind_tag}·{new_sec}",
@@ -258,7 +278,7 @@ class CatcherBroadcaster:
                     sec = str(evt.get("sector") or "主线关注")
                     evt_codes = [str(c).zfill(6) for c in (evt.get("codes") or ()) if str(c).strip()]
                     last_ecd = self._last_ebb_cd.get((grp_key, "GROUP_EBB_WARN"), 0.0)
-                    if (now_ts - last_ecd) < 600.0:
+                    if (now_ts - last_ecd) < 600.0 and not is_force:
                         # 群体退潮冷却期内继续同步刷新成员代码抑制表，防止第 2 帧起个股退潮穿透轰炸
                         if sec and sec != "重点关注主线":
                             self._group_ebb_suppressed_sectors.setdefault(sec, last_ecd)
@@ -266,34 +286,13 @@ class CatcherBroadcaster:
                             self._group_ebb_suppressed_codes.setdefault(_ec, last_ecd)
                         has_break_or_group_ebb = True
                         continue
-                    cnt = int(evt.get("count") or 2)
-                    names_cn = str(evt.get("names_cn") or evt.get("name") or "")
-                    avg_vb = float(evt.get("avg_vwap_bias") or 0.0)
-                    lead_code = str(evt.get("code") or "000001").zfill(6)
-                    reason = f"主线群体退潮警报，{sec}等{cnt}只关注强股同步破均转弱，包括{names_cn}，平均距均{avg_vb:+.1f}%，注意高位锁盈防守"
-                    rec = self._dispatch(
-                        code=lead_code,
-                        name=f"群体退潮·{sec}",
-                        reason=reason,
-                        score=95.0,
-                        source="潮汐退潮预警",
-                        win_rate="群体退潮",
-                        parent=parent,
-                        now_ts=now_ts,
-                        is_high_priority=True,
-                        is_force=is_force,
-                    )
-                    if rec is not None:
-                        rec["kind"] = "GROUP_EBB_WARN"
-                        self._last_ebb_cd[(grp_key, "GROUP_EBB_WARN")] = now_ts
-                        self._last_any_dispatch_ts = now_ts
-                        self._bump_channel("GROUP_EBB_WARN")
-                        sent.append(rec)
-                        if sec and sec != "重点关注主线":
-                            self._group_ebb_suppressed_sectors[sec] = now_ts
-                        for _ec in evt_codes:
-                            self._group_ebb_suppressed_codes[_ec] = now_ts
-                        has_break_or_group_ebb = True
+                    raw_macro_ebb_events.append(evt)
+                    if sec and sec != "重点关注主线":
+                        self._group_ebb_suppressed_sectors[sec] = now_ts
+                    for _ec in evt_codes:
+                        self._group_ebb_suppressed_codes[_ec] = now_ts
+                    self._last_ebb_cd[(grp_key, "GROUP_EBB_WARN")] = now_ts
+                    has_break_or_group_ebb = True
                 elif ekind in ("EBB_BREAK_WARN", "EBB_EARLY_WARN"):
                     ecode = str(evt.get("code") or "").zfill(6)
                     if not ecode:
@@ -335,6 +334,8 @@ class CatcherBroadcaster:
                             "win_rate": wr,
                             "is_high_priority": hi,
                             "is_ebb": True,
+                            "is_watched": bool(evt.get("is_watched", False)),
+                            "vwap_bias": vb,
                             "mark_ledger": True,
                         },
                     ))
@@ -465,6 +466,70 @@ class CatcherBroadcaster:
                         },
                     ))
 
+            # 2.4 板块/群体退潮统一经 SignalConvergenceHub 聚合压缩（单批最多 1 条摘要 + 180s 全局节流）
+            if raw_macro_ebb_events:
+                try:
+                    from ats.signal_convergence_hub import SignalConvergenceHub
+                    hub = SignalConvergenceHub.get_instance()
+                    if is_force or not self.enable_convergence_hub:
+                        for m_evt in raw_macro_ebb_events:
+                            m_kind = str(m_evt.get("kind") or "SECTOR_EBB")
+                            m_sec = str(m_evt.get("new_sector") or m_evt.get("sector") or "主线关注")
+                            m_code = str(m_evt.get("lead_code") or m_evt.get("code") or "000001").zfill(6)
+                            if m_kind == "GROUP_EBB_WARN":
+                                m_name = f"群体退潮·{m_sec}"
+                                m_cnt = int(m_evt.get("count") or 2)
+                                m_names = str(m_evt.get("names_cn") or m_evt.get("name") or "")
+                                m_vb = float(m_evt.get("avg_vwap_bias") or 0.0)
+                                m_rsn = f"主线群体退潮警报，{m_sec}等{m_cnt}只关注强股同步破均转弱，包括{m_names}，平均距均{m_vb:+.1f}%，注意高位锁盈防守"
+                                m_wr = "群体退潮"
+                            else:
+                                m_name = f"主线退潮·{m_sec}"
+                                m_msg = str(m_evt.get("message") or "").strip()
+                                m_rsn = m_msg if "主线退潮警报" in m_msg else f"【主线退潮】{m_sec} | {m_msg} | 仅供人工观察"
+                                m_wr = "主线退潮"
+                            rec_m = self._dispatch(
+                                code=m_code,
+                                name=m_name,
+                                reason=m_rsn,
+                                score=95.0,
+                                source="潮汐退潮预警",
+                                win_rate=m_wr,
+                                parent=parent,
+                                now_ts=now_ts,
+                                is_high_priority=True,
+                                is_force=True,
+                            )
+                            if rec_m is not None:
+                                rec_m["kind"] = m_kind
+                                self._last_any_dispatch_ts = now_ts
+                                self._bump_channel(m_kind)
+                                sent.append(rec_m)
+                    else:
+                        summary_evt = hub.aggregate_macro_ebb(raw_macro_ebb_events, now_ts=now_ts, is_force=False)
+                        if summary_evt is not None:
+                            rec_m = self._dispatch(
+                                code=summary_evt["code"],
+                                name=summary_evt["name"],
+                                reason=summary_evt["reason"],
+                                score=float(summary_evt.get("score") or 95.0),
+                                source="潮汐退潮预警",
+                                win_rate=str(summary_evt.get("win_rate") or "批量退潮"),
+                                parent=parent,
+                                now_ts=now_ts,
+                                is_high_priority=True,
+                                is_force=False,
+                            )
+                            if rec_m is not None:
+                                rec_m["kind"] = str(summary_evt.get("kind") or "MACRO_EBB_SUMMARY")
+                                self._last_any_dispatch_ts = now_ts
+                                self._bump_channel(rec_m["kind"])
+                                sent.append(rec_m)
+                        else:
+                            self._bump_suppressed("MACRO_EBB_AGGREGATED")
+                except Exception:
+                    log.debug("[CatcherBroadcaster] aggregate_macro_ebb failed", exc_info=True)
+
             # 2.5 合并尚未过期 (TTL=180s) 的延迟高价值买点候选
             cur_cand_keys = {(p["code"], p["kind"]) for *_r, p in candidates}
             for p_key in list(self._pending_buy_candidates.keys()):
@@ -514,6 +579,10 @@ class CatcherBroadcaster:
                     p_key = (payload["code"], kind)
                     is_buy_cand = (tier_r in (1, 2)) and (kind in ("FIRST_CATCH", "GRADIENT_UPGRADE", "MULTIDAY_CONTINUE"))
                     if not is_force:
+                        last_rej_ts = self._last_reject_backoff.get(p_key, 0.0)
+                        if last_rej_ts > 0 and (now_ts - last_rej_ts) < 45.0:
+                            self._bump_suppressed(kind)
+                            continue
                         if kind == "EBB_BREAK_WARN" and ebb_break_dispatched >= 1:
                             self._bump_suppressed(kind)
                             continue
@@ -536,7 +605,58 @@ class CatcherBroadcaster:
                         if kind == "EBB_EARLY_WARN" and has_break_or_group_ebb:
                             self._bump_suppressed(kind)
                             continue
+                        # 接入 SignalConvergenceHub 质量与递进门禁（生产默认启用；synthetic bypass 可显式开关）
+                        if self.enable_convergence_hub:
+                            try:
+                                from ats.signal_convergence_hub import SignalCandidate, SignalConvergenceHub
+                                it_c = eng.ledger.get(payload["code"])
+                                res_srcs = tuple(getattr(it_c, "sources_seen", ()) or ()) if it_c is not None else ()
+                                c_dir = "RISK" if (payload["is_ebb"] or kind == "WEAK_EVICT_WARN") else "BUY"
+                                cand_obj = SignalCandidate(
+                                    code=payload["code"],
+                                    name=payload["name"],
+                                    source=payload["source"],
+                                    direction=c_dir,
+                                    signal_kind=kind,
+                                    reason=payload["reason"],
+                                    raw_score=float(payload["score"]),
+                                    price=float(getattr(it_c, "last_seen_price", 0.0) or 0.0) if it_c is not None else 0.0,
+                                    day_pct=float(getattr(it_c, "last_seen_pct", 0.0) or 0.0) if it_c is not None else 0.0,
+                                    vwap_bias_pct=float(payload.get("vwap_bias", 0.0) or 0.0),
+                                    is_sealed_limit=bool(self._is_sealed_limit_up(payload["code"], float(getattr(it_c, "last_seen_pct", 0.0) or 0.0))) if it_c is not None else False,
+                                    gradient=int(getattr(it_c, "gradient", 0) or 0) if it_c is not None else 0,
+                                    resonance_sources=res_srcs,
+                                    sector=str(getattr(it_c, "current_sector", "") or "") if it_c is not None else "",
+                                    sector_strength=float(getattr(it_c, "sector_follow_strength", 0.0) or 0.0) if it_c is not None else 0.0,
+                                    is_favorite=bool(payload.get("is_watched", False)),
+                                    route_id=f"{payload['source']}:{kind}",
+                                    ts=now_ts,
+                                    owner="ats",
+                                    risk_level=2 if kind == "EBB_BREAK_WARN" else (1 if payload["is_ebb"] else 0),
+                                )
+                                dec = SignalConvergenceHub.get_instance().evaluate_and_admit(cand_obj)
+                                if not dec.admit:
+                                    self._last_reject_backoff[p_key] = now_ts
+                                    self._bump_suppressed(kind)
+                                    continue
+                                if dec.merged_reason:
+                                    payload = dict(payload)
+                                    payload["reason"] = dec.merged_reason
+                            except Exception:
+                                log.debug("[CatcherBroadcaster] convergence gate skipped", exc_info=True)
 
+                    _it_tel = eng.ledger.get(payload["code"])
+                    _tel_dict = (
+                        {
+                            "price": float(getattr(_it_tel, "last_seen_price", 0.0) or 0.0),
+                            "day_pct": float(getattr(_it_tel, "last_seen_pct", 0.0) or 0.0),
+                            "vb": float(payload.get("vwap_bias", 0.0) or 0.0),
+                            "g": int(getattr(_it_tel, "gradient", 0) or 0),
+                            "sec": str(getattr(_it_tel, "current_sector", "") or ""),
+                        }
+                        if _it_tel is not None
+                        else ({"vb": float(payload.get("vwap_bias", 0.0) or 0.0)} if payload.get("vwap_bias") else None)
+                    )
                     rec = self._dispatch(
                         code=payload["code"],
                         name=payload["name"],
@@ -548,11 +668,14 @@ class CatcherBroadcaster:
                         now_ts=now_ts,
                         is_high_priority=payload["is_high_priority"],
                         is_force=is_force,
+                        telemetry=_tel_dict,
+                        pre_converged=(not is_force and bool(self.enable_convergence_hub)),
                     )
                     if rec is not None:
                         rec["kind"] = kind
                         code_d = payload["code"]
                         self._pending_buy_candidates.pop(p_key, None)
+                        self._last_reject_backoff.pop(p_key, None)
                         if payload["is_ebb"]:
                             self._last_ebb_cd[(code_d, kind)] = now_ts
                         self._last_stock_cd[code_d] = now_ts
@@ -571,8 +694,11 @@ class CatcherBroadcaster:
                             evict_dispatched += 1
                         elif kind == "EBB_EARLY_WARN":
                             early_ebb_dispatched += 1
-                    elif is_buy_cand and not is_force:
-                        self._stash_pending_buy(p_key, now_ts, {"tier_r": tier_r, "payload": payload})
+                    else:
+                        if not is_force and self.enable_convergence_hub:
+                            self._last_reject_backoff[p_key] = now_ts
+                        if is_buy_cand and not is_force:
+                            self._stash_pending_buy(p_key, now_ts, {"tier_r": tier_r, "payload": payload})
         return sent
 
     def tick_hot_rank_broadcast(
@@ -659,6 +785,36 @@ class CatcherBroadcaster:
                     f"涨幅{day_pct:+.1f}%，累计浮盈{cum_ret:+.1f}%，{sec}强度{fs:.0f}"
                 )
 
+            if not is_force and self.enable_convergence_hub:
+                try:
+                    from ats.signal_convergence_hub import SignalCandidate, SignalConvergenceHub
+                    cand_rot = SignalCandidate(
+                        code=code,
+                        name=name,
+                        source=src,
+                        direction="BUY",
+                        signal_kind="HOT_RANK_ROTATION",
+                        reason=reason,
+                        raw_score=86.0 if int(picked.get("gradient", 0)) >= 4 else 82.0,
+                        price=float(picked.get("last_seen_price", 0.0) or 0.0),
+                        day_pct=day_pct,
+                        is_sealed_limit=bool(self._is_sealed_limit_up(code, day_pct)),
+                        gradient=int(picked.get("gradient", 0) or 0),
+                        sector=sec,
+                        sector_strength=fs,
+                        route_id="HOT_RANK_ROTATION",
+                        ts=now_ts,
+                        owner="ats",
+                    )
+                    dec_rot = SignalConvergenceHub.get_instance().evaluate_and_admit(cand_rot)
+                    if not dec_rot.admit:
+                        self._bump_suppressed("HOT_RANK_ROTATION")
+                        return None
+                    if dec_rot.merged_reason:
+                        reason = dec_rot.merged_reason
+                except Exception:
+                    log.debug("[CatcherBroadcaster] hot_rank convergence gate skipped", exc_info=True)
+
             rec = self._dispatch(
                 code=code,
                 name=name,
@@ -670,6 +826,13 @@ class CatcherBroadcaster:
                 now_ts=now_ts,
                 is_high_priority=False,
                 is_force=is_force,
+                telemetry={
+                    "price": float(picked.get("last_seen_price", 0.0) or 0.0),
+                    "day_pct": day_pct,
+                    "g": int(picked.get("gradient", 0) or 0),
+                    "sec": sec,
+                },
+                pre_converged=(not is_force and bool(self.enable_convergence_hub)),
             )
             if rec is not None:
                 rec["kind"] = "HOT_RANK_ROTATION"

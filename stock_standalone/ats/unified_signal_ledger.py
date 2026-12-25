@@ -798,20 +798,62 @@ class UnifiedSignalLedger:
             logger.debug("[UnifiedLedger] append_spool_event skipped: %s", exc)
             return False
 
+    @staticmethod
+    def _spool_day_part(filename: str) -> str:
+        """从 spool_*.jsonl / .jsonl.zst / .jsonl.gz 中可靠提取 YYYY-MM-DD 日期后缀。"""
+        base = str(filename or "")
+        for suf in (".zst", ".gz", ".jsonl"):
+            if base.lower().endswith(suf):
+                base = base[: -len(suf)]
+        return base.rsplit("_", 1)[-1]
+
     def append_alert_spool(self, owner: str, record: Dict[str, Any]) -> bool:
-        """向本端独占报警回放 Spool 追加记录（spool_alerts_{owner}_{trade_date}.jsonl），零锁阻塞。"""
+        """向本端独占报警回放 Spool 追加紧凑记录（量化浮点 + 省略空值/零值辅助字段），零锁阻塞。"""
         try:
             self.spool_dir.mkdir(parents=True, exist_ok=True)
-            ev_out = dict(record)
-            ts_val = float(ev_out.get("ts") or time.time())
-            ev_out["ts"] = ts_val
-            day = str(ev_out.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_val)))
-            ev_out["trade_date"] = day
+            ts_val = round(float(record.get("ts") or time.time()), 3)
+            day = str(record.get("trade_date") or time.strftime("%Y-%m-%d", time.localtime(ts_val)))
             safe_owner = "".join(ch for ch in str(owner or "app").lower() if ch.isalnum() or ch in ("_", "-"))
-            ev_out["owner"] = ev_out.get("owner") or safe_owner
-            if not ev_out.get("alert_id"):
-                c_part = str(ev_out.get("code") or "").zfill(6)
-                ev_out["alert_id"] = f"al:{safe_owner}:{day}:{c_part}:{int(ts_val * 1000)}:{hash(str(ev_out.get('reason') or '')) & 0xffff:04x}"
+            owner_val = str(record.get("owner") or safe_owner)
+            code_val = str(record.get("code") or "")
+            aid = record.get("alert_id") or (
+                f"al:{safe_owner}:{day}:{code_val.zfill(6)}:{int(ts_val * 1000)}:"
+                f"{hash(str(record.get('reason') or '')) & 0xffff:04x}"
+            )
+            ev_out: Dict[str, Any] = {
+                "alert_id": aid,
+                "trade_date": day,
+                "ts": ts_val,
+                "owner": owner_val,
+                "source": str(record.get("source") or ""),
+                "code": code_val,
+                "name": str(record.get("name") or ""),
+                "priority_tier": str(record.get("priority_tier") or "P2_WATCH"),
+                "priority_rank": int(record.get("priority_rank") or 3),
+                "score": round(float(record.get("score") or 0.0), 1),
+                "delivery_status": str(record.get("delivery_status") or "DELIVERED"),
+                "reason": str(record.get("reason") or ""),
+            }
+            if record.get("time_str"):
+                ev_out["time_str"] = str(record["time_str"])
+            tp = round(float(record.get("trigger_price") or record.get("price") or 0.0), 2)
+            if tp != 0.0:
+                ev_out["trigger_price"] = tp
+            tpct = round(float(record.get("trigger_pct") or 0.0), 2)
+            if tpct != 0.0:
+                ev_out["trigger_pct"] = tpct
+            for opt_k in ("buyable_status", "market_regime", "title", "voice_text"):
+                val_s = str(record.get(opt_k) or "")
+                if val_s:
+                    ev_out[opt_k] = val_s
+            det = record.get("detail")
+            if isinstance(det, dict) and det:
+                ev_out["detail"] = det
+            if record.get("enqueued_ts") is not None:
+                enq_v = round(float(record["enqueued_ts"]), 3)
+                if abs(enq_v - ts_val) >= 0.001:
+                    ev_out["enqueued_ts"] = enq_v
+
             path = self.spool_dir / f"spool_alerts_{safe_owner}_{day}.jsonl"
             line = json.dumps(ev_out, ensure_ascii=False, separators=(",", ":")) + "\n"
             with self._lock:
@@ -828,10 +870,17 @@ class UnifiedSignalLedger:
         *,
         only_changed: bool = True,
     ) -> Tuple[List[Path], List[Path], Dict[str, Tuple[int, int]]]:
-        """O(1) stat 扫描 Spool 目录，仅返回 (mtime_ns, size) 发生变更或未入库的文件。"""
+        """O(1) stat 扫描 Spool 目录（支持 .jsonl / .jsonl.zst / .jsonl.gz），仅返回变更文件。"""
         if not self.spool_dir.is_dir():
             return [], [], {}
-        all_spool = sorted(self.spool_dir.glob("spool_*.jsonl"))
+        all_spool = sorted(
+            {
+                p
+                for pat in ("spool_*.jsonl", "spool_*.jsonl.zst", "spool_*.jsonl.gz")
+                for p in self.spool_dir.glob(pat)
+            },
+            key=lambda p: p.name,
+        )
         sigs: Dict[str, Tuple[int, int]] = {}
         dirty_events: List[Path] = []
         dirty_alerts: List[Path] = []
@@ -857,7 +906,7 @@ class UnifiedSignalLedger:
         return dirty_events, dirty_alerts, sigs
 
     def _has_prunable_ingested_spools(self, now_ts: float, prune_older_days: int = 7) -> bool:
-        """纯内存+stat 检查是否存在已成功入库且超过保留天数的旧 Spool。"""
+        """纯内存+stat 检查是否存在已成功入库且超过保留天数的旧 Spool（兼容 .jsonl/.zst/.gz）。"""
         if not self.spool_dir.is_dir():
             return False
         with self._lock:
@@ -868,8 +917,7 @@ class UnifiedSignalLedger:
         cutoff_day = time.strftime("%Y-%m-%d", time.localtime(float(now_ts) - keep_days * 86400))
         today_str = time.strftime("%Y-%m-%d", time.localtime(float(now_ts)))
         for name in known:
-            stem = Path(name).stem
-            day_part = stem.rsplit("_", 1)[-1]
+            day_part = self._spool_day_part(name)
             if (
                 len(day_part) == 10
                 and day_part[4] == "-"
@@ -920,10 +968,12 @@ class UnifiedSignalLedger:
                 "processed_files": already_ingested,
             }
 
+        from ats.fusion.shadow_compression import DECOMPRESS_ERRORS, open_text_auto
+
         parsed_items: List[Dict[str, Any]] = []
         for fp in files:
             try:
-                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                with open_text_auto(str(fp), encoding="utf-8") as f:
                     for raw in f:
                         raw = raw.strip()
                         if not raw:
@@ -956,7 +1006,8 @@ class UnifiedSignalLedger:
                             "reason": reason_txt,
                             "detail_json": json.dumps(det, ensure_ascii=False, separators=(",", ":")),
                         })
-            except OSError:
+            except (OSError, *DECOMPRESS_ERRORS) as exc:
+                logger.warning("[UnifiedLedger] 读取/解压事件 spool 失败，已跳过 %s: %s", fp.name, exc)
                 continue
 
         if not parsed_items and not alert_files:
@@ -1017,11 +1068,11 @@ class UnifiedSignalLedger:
                 conn.commit()
                 inserted = conn.total_changes - before
 
-        # 同步归并 spool_alerts_*.jsonl -> alert_broadcasts
+        # 同步归并 spool_alerts_*.jsonl(.zst/.gz) -> alert_broadcasts
         alert_rows: List[Tuple[Any, ...]] = []
         for fp in alert_files:
             try:
-                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                with open_text_auto(str(fp), encoding="utf-8") as f:
                     for raw in f:
                         raw = raw.strip()
                         if not raw:
@@ -1057,7 +1108,8 @@ class UnifiedSignalLedger:
                             str(rec.get("voice_text") or ""),
                             json.dumps(det, ensure_ascii=False, separators=(",", ":")),
                         ))
-            except OSError:
+            except (OSError, *DECOMPRESS_ERRORS) as exc:
+                logger.warning("[UnifiedLedger] 读取/解压报警 spool 失败，已跳过 %s: %s", fp.name, exc)
                 continue
 
         if alert_rows:
@@ -1090,6 +1142,74 @@ class UnifiedSignalLedger:
             "processed_files": ingested_names,
         }
 
+    def compress_historical_spools(
+        self,
+        *,
+        keep_raw_days: int = 1,
+        zstd_level: int = 6,
+        now_ts: Optional[float] = None,
+        allow_untracked: bool = False,
+    ) -> Dict[str, Any]:
+        """将已入库的历史明文 spool_*.jsonl 流式校验压缩为 .zst（或 .gz），绝不触碰当日热文件。"""
+        from ats.fusion.shadow_compression import HAS_ZSTD, compress_file_verified, preferred_ext
+
+        if not self.spool_dir.is_dir():
+            return {"compressed_files": 0, "bytes_before": 0, "bytes_after": 0, "saved_bytes": 0, "codec": "zst" if HAS_ZSTD else "gz"}
+        now_v = float(now_ts if now_ts is not None else time.time())
+        keep_days = max(1, int(keep_raw_days))
+        today_s = time.strftime("%Y-%m-%d", time.localtime(now_v))
+        cutoff_day = time.strftime("%Y-%m-%d", time.localtime(now_v - (keep_days - 1) * 86400))
+        ext = preferred_ext()
+
+        with self._lock:
+            known = dict(self._ingested_spool_sigs)
+
+        compressed = 0
+        bytes_before = 0
+        bytes_after = 0
+        for fp in sorted(self.spool_dir.glob("spool_*.jsonl")):
+            day_part = self._spool_day_part(fp.name)
+            if not (len(day_part) == 10 and day_part[4] == "-" and day_part[7] == "-"):
+                continue
+            # 严格跳过今日及保留窗口内的热文件
+            if day_part >= today_s or day_part >= cutoff_day:
+                continue
+            try:
+                st = fp.stat()
+                sig = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                continue
+            if not allow_untracked and known.get(fp.name) != sig:
+                continue
+            target = fp.with_name(fp.name + ext)
+            if target.exists():
+                continue
+            try:
+                info = compress_file_verified(
+                    str(fp),
+                    str(target),
+                    use_zstd=True,
+                    level=zstd_level,
+                )
+                os.unlink(fp)
+                t_st = target.stat()
+                with self._lock:
+                    self._ingested_spool_sigs.pop(fp.name, None)
+                    self._ingested_spool_sigs[target.name] = (int(t_st.st_mtime_ns), int(t_st.st_size))
+                compressed += 1
+                bytes_before += int(info.get("source_bytes") or 0)
+                bytes_after += int(info.get("archive_bytes") or 0)
+            except Exception as exc:
+                logger.warning("[UnifiedLedger] 压缩历史 spool 失败 %s: %s", fp.name, exc)
+
+        return {
+            "compressed_files": compressed,
+            "bytes_before": bytes_before,
+            "bytes_after": bytes_after,
+            "saved_bytes": max(0, bytes_before - bytes_after),
+            "codec": "zst" if HAS_ZSTD else "gz",
+        }
+
     def ingest_spools_throttled(
         self,
         min_interval_sec: float = 15.0,
@@ -1112,11 +1232,18 @@ class UnifiedSignalLedger:
             cutoff_day = time.strftime("%Y-%m-%d", time.localtime(now_v - keep_days * 86400))
             today_str = time.strftime("%Y-%m-%d", time.localtime(now_v))
             if self.spool_dir.is_dir() and processed_set:
-                for fp in self.spool_dir.glob("spool_*.jsonl"):
+                prune_candidates = sorted(
+                    {
+                        p
+                        for pat in ("spool_*.jsonl", "spool_*.jsonl.zst", "spool_*.jsonl.gz")
+                        for p in self.spool_dir.glob(pat)
+                    },
+                    key=lambda p: p.name,
+                )
+                for fp in prune_candidates:
                     if fp.name not in processed_set:
                         continue
-                    stem = fp.stem
-                    day_part = stem.rsplit("_", 1)[-1]
+                    day_part = self._spool_day_part(fp.name)
                     if (
                         len(day_part) == 10
                         and day_part[4] == "-"
@@ -2362,6 +2489,14 @@ class UnifiedSignalLedger:
                 )
             except Exception as exc:
                 logger.debug("[UnifiedLedger] periodic settlement skipped: %s", exc)
+            try:
+                res["archived_spools"] = self.compress_historical_spools(
+                    keep_raw_days=1,
+                    zstd_level=6,
+                    now_ts=now_v,
+                )
+            except Exception as exc:
+                logger.debug("[UnifiedLedger] compress_historical_spools skipped: %s", exc)
             if need_eod:
                 self._last_settled_day = today_s
                 self._last_eod_checked_day = today_s

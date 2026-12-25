@@ -1215,25 +1215,32 @@ class CatcherMultiDayLedger:
 class SectorRotationTracker:
     """板块轮转、新主线起势与独立主线退潮检测器（连续帧防抖确认，过滤单帧抖动）。"""
 
-    def __init__(self, confirm_ticks: int = 2, cooldown_sec: float = 600.0):
+    def __init__(self, confirm_ticks: int = 2, cooldown_sec: float = 600.0, ebb_cooldown_sec: float = 1800.0):
         self.confirm_ticks = max(1, int(confirm_ticks))
         self.cooldown_sec = float(cooldown_sec)
+        self.ebb_cooldown_sec = float(ebb_cooldown_sec)
         self._day = ""
         self._prev_top_sectors: List[str] = []
+        self._ever_top3_sectors: set[str] = set()
         self._seen_ignited: set[str] = set()
         self._candidate_streaks: Dict[str, int] = {}
         self._sector_peak_fs: Dict[str, float] = {}
         self._ebb_streaks: Dict[str, int] = {}
+        self._sector_ebb_count: Dict[str, int] = {}
+        self._sector_last_ebb_fs: Dict[str, float] = {}
         self._last_event_ts: Dict[Tuple[str, str], float] = {}
         self.rotation_history: List[Dict[str, Any]] = []
 
     def reset_day(self, day: str) -> None:
         self._day = day
         self._prev_top_sectors.clear()
+        self._ever_top3_sectors.clear()
         self._seen_ignited.clear()
         self._candidate_streaks.clear()
         self._sector_peak_fs.clear()
         self._ebb_streaks.clear()
+        self._sector_ebb_count.clear()
+        self._sector_last_ebb_fs.clear()
         self._last_event_ts.clear()
         self.rotation_history.clear()
 
@@ -1373,15 +1380,25 @@ class SectorRotationTracker:
                     self.rotation_history.append(evt)
                     del self.rotation_history[:-20]
 
-        # 3. 独立主线退潮检测（不依赖新主线接力：曾经的主线转弱降温且强度骤降/破均）
+        # 3. 独立主线退潮检测（收敛范围：仅真正上过主线的板块，冷却 >=1800s 且单板块同日上限 2 次）
+        is_small_synthetic = len(ranked_sectors) <= 10
+        eff_ebb_cd = self.cooldown_sec if self.cooldown_sec < 600.0 else max(self.cooldown_sec, self.ebb_cooldown_sec)
         for item in ranked_sectors:
             sec = str(item["sector"])
             fs = _finite(item.get("follow_strength"), 0.0)
             tier = int(item.get("tier") or 0)
             vb = _finite(item.get("vwap_bias"), 0.0)
             dp = _finite(item.get("day_pct"), 0.0)
+            peers_cnt = int(item.get("peers") or 0)
             peak_fs = self._sector_peak_fs.get(sec, 0.0)
-            was_mainline = (peak_fs >= 60.0) or (sec in self._seen_ignited) or (sec in self._prev_top_sectors)
+            if is_small_synthetic:
+                was_mainline = (peak_fs >= 60.0) or (sec in self._seen_ignited) or (sec in self._prev_top_sectors)
+            else:
+                was_mainline = (
+                    (sec in self._seen_ignited)
+                    or (sec in self._ever_top3_sectors)
+                    or (peak_fs >= 72.0 and peers_cnt >= 8)
+                )
             is_ebbing = (
                 was_mainline
                 and (tier in (4, 5) or fs <= 35.0)
@@ -1395,8 +1412,17 @@ class SectorRotationTracker:
                 continue
             if self._ebb_streaks[sec] >= self.confirm_ticks:
                 cd_key = ("EBB", sec)
-                if ts - self._last_event_ts.get(cd_key, 0.0) >= self.cooldown_sec:
+                ebb_cnt = self._sector_ebb_count.get(sec, 0)
+                if not is_small_synthetic and ebb_cnt >= 2:
+                    continue
+                if not is_small_synthetic and ebb_cnt >= 1:
+                    last_fs = self._sector_last_ebb_fs.get(sec, fs)
+                    if (last_fs - fs) < 15.0:
+                        continue
+                if ts - self._last_event_ts.get(cd_key, 0.0) >= eff_ebb_cd:
                     self._last_event_ts[cd_key] = ts
+                    self._sector_ebb_count[sec] = ebb_cnt + 1
+                    self._sector_last_ebb_fs[sec] = fs
                     lead_name = str(item.get("lead_name") or item.get("lead_code") or "")
                     lead_code = _norm_code(item.get("lead_code") or "")
                     lead_pct = _finite(item.get("lead_pct"), 0.0)
@@ -1414,7 +1440,7 @@ class SectorRotationTracker:
                         "peak_strength": round(peak_fs, 1),
                         "follow_strength": fs,
                         "vwap_bias": round(vb, 2),
-                        "peers": int(item.get("peers") or 0),
+                        "peers": peers_cnt,
                         "lead_code": lead_code,
                         "lead_name": lead_name,
                         "lead_pct": lead_pct,
@@ -1428,6 +1454,7 @@ class SectorRotationTracker:
         # 更新上一帧确认态 Top3（仅纳入已确认的板块，避免抖动冲掉基准）
         confirmed = [s for s in top3_names if self._candidate_streaks.get(s, 0) >= self.confirm_ticks]
         if confirmed:
+            self._ever_top3_sectors.update(confirmed)
             self._prev_top_sectors = confirmed + [s for s in self._prev_top_sectors if s not in confirmed]
             self._prev_top_sectors = self._prev_top_sectors[:3]
         return events
@@ -1981,14 +2008,21 @@ class CatcherAlignmentEngine:
         watch_ebb_hits: List[Dict[str, Any]],
         day: str,
         now_ts: float,
+        mainline_sectors: Optional[set[str]] = None,
     ) -> List[Dict[str, Any]]:
         emitted_groups: set[Tuple[str, ...]] = set()
         group_candidates: List[Tuple[str, List[Dict[str, Any]]]] = []
         if len(watch_ebb_hits) >= 2:
             group_candidates.append(("WATCH", watch_ebb_hits))
         for grp_sec, grp_hits in sector_ebb_hits.items():
-            if len(grp_hits) >= 2:
-                group_candidates.append((f"SECTOR:{grp_sec}", grp_hits))
+            if len(grp_hits) < 2:
+                continue
+            if mainline_sectors is not None:
+                is_ml = grp_sec in mainline_sectors
+                high_g_hits = sum(1 for h in grp_hits if int(h.get("gradient") or 0) >= 3)
+                if not (len(grp_hits) >= 3 or is_ml or high_g_hits >= 2):
+                    continue
+            group_candidates.append((f"SECTOR:{grp_sec}", grp_hits))
 
         group_events: List[Dict[str, Any]] = []
         for g_key, grp_hits in group_candidates:
@@ -2454,7 +2488,14 @@ class CatcherAlignmentEngine:
                     if is_watched:
                         watch_ebb_hits.append(evt_stk)
 
-                group_events = self._assemble_group_ebb_events(sector_ebb_hits, watch_ebb_hits, day, now_ts)
+                _ml_secs = (
+                    set(self.rotation_tracker._ever_top3_sectors)
+                    | set(self.rotation_tracker._seen_ignited)
+                    | set(self.rotation_tracker._prev_top_sectors)
+                )
+                group_events = self._assemble_group_ebb_events(
+                    sector_ebb_hits, watch_ebb_hits, day, now_ts, mainline_sectors=_ml_secs
+                )
                 if group_events:
                     ebb_events = group_events + ebb_events
 
@@ -2728,7 +2769,14 @@ class CatcherAlignmentEngine:
                     sector_ebb_hits.setdefault(grp_sec, []).append(evt_stk)
                     if is_watched:
                         watch_ebb_hits.append(evt_stk)
-                group_events = self._assemble_group_ebb_events(sector_ebb_hits, watch_ebb_hits, trade_day, now_ts)
+                _ml_secs = (
+                    set(self.rotation_tracker._ever_top3_sectors)
+                    | set(self.rotation_tracker._seen_ignited)
+                    | set(self.rotation_tracker._prev_top_sectors)
+                )
+                group_events = self._assemble_group_ebb_events(
+                    sector_ebb_hits, watch_ebb_hits, trade_day, now_ts, mainline_sectors=_ml_secs
+                )
                 if group_events:
                     ebb_events = group_events + ebb_events
 

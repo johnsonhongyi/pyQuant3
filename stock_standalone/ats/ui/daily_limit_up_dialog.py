@@ -2698,17 +2698,58 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         pct_txt = f"{_safe_float(selected_cand.get('pct', 0.0)):+.1f}%"
 
         reason = f"{tier} | {desc} | 涨幅{pct_txt}"
+        al_grad = 0
+        al_sources: tuple = ()
         try:
             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
             al = CatcherAlignmentEngine.get_instance().get_stock_alignment(c)
             if al:
+                al_grad = int(al.get("gradient") or 0)
+                al_sources = tuple(al.get("sources_seen") or ())
                 if al.get("resonance_count", 0) >= 2:
                     reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
                 if int(al.get("ebb_level") or 0) >= 1:
                     reason += f" | 警示:{al.get('ebb_label')}"
         except Exception:
             pass
-        notifier.notify_special_signal(code=c, name=n, reason=reason, score=score, parent=self, source="每日天梯")
+        try:
+            from ats.signal_convergence_hub import SignalCandidate, SignalConvergenceHub
+            pct_v = _safe_float(selected_cand.get("pct", 0.0))
+            px_v = _safe_float(selected_cand.get("price", 0.0))
+            is_sealed = bool(selected_cand.get("is_zt", False) and not selected_cand.get("is_broken", False))
+            dec = SignalConvergenceHub.get_instance().evaluate_and_admit(
+                SignalCandidate(
+                    code=c,
+                    name=n,
+                    source="每日天梯",
+                    direction="BUY",
+                    signal_kind=str(tier or "LADDER_HIGH"),
+                    reason=reason,
+                    raw_score=score,
+                    price=px_v,
+                    day_pct=pct_v,
+                    is_sealed_limit=is_sealed,
+                    is_open_low=("光脚" in desc or "一字" in desc),
+                    gradient=al_grad,
+                    resonance_sources=al_sources,
+                    route_id=f"每日天梯:{tier or 'LADDER'}",
+                    ts=now_ts,
+                    owner="ats",
+                )
+            )
+            if not dec.admit:
+                return
+            if dec.merged_reason:
+                reason = dec.merged_reason
+        except Exception:
+            pass
+        _tel = {
+            "price": _safe_float(selected_cand.get("price", 0.0)),
+            "day_pct": _safe_float(selected_cand.get("pct", 0.0)),
+            "g": al_grad,
+            "ol": 1 if ("光脚" in desc or "一字" in desc) else 0,
+        }
+        notifier.notify_special_signal(code=c, name=n, reason=reason, score=score, parent=self, source="每日天梯", telemetry=_tel, pre_converged=True)
 
     def _toggle_kpi_filter(self, filter_key: str):
         """
