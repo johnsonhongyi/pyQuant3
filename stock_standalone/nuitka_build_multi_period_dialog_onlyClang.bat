@@ -36,9 +36,9 @@ if /I "%BUILD_MODE_ARG%"=="onefile_spec" (
     echo.
 ) else (
     echo Choose Build Target:
-    echo [1] Standalone Folder (highly recommended for debugging/development)
-    echo [2] Onefile Executable with fixed Temp Dir (Default, Single file distribution)
-    echo [3] Onefile Executable (Standard, Single file distribution)
+    echo [1] Standalone Folder (highly recommended for debugging/development^)
+    echo [2] Onefile Executable with fixed Temp Dir (Default, Single file distribution^)
+    echo [3] Onefile Executable (Standard, Single file distribution^)
     echo.
     
     choice /C 123 /T 5 /D 2 /M "Enter your choice (auto-select [2] in 5 seconds): "
@@ -388,7 +388,12 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=tdx_utils ^
     --include-module=configobj ^
     --include-module=tushare ^
-    --include-module=pandas_ta
+    --include-module=pandas_ta ^
+    --include-module=ats.alert_notifier ^
+    --include-module=ats.unified_signal_ledger ^
+    --include-module=ats.signal_convergence_hub ^
+    --include-module=ats.fusion.shadow_compression ^
+    --include-module=zstandard
 
 :: ===== Execute compilation =====
 echo ==========================================

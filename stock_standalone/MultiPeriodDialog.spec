@@ -40,7 +40,9 @@ a = Analysis(
         'JSONData.tdx_hdf5_api', 'JSONData.realdatajson', 'JSONData.wencaiData',
         'JSONData.tdxbk', 'JohnsonUtil.johnson_cons', 'tushare', 'pandas_ta',
         'JohnsonUtil.commonTips','talib.stream', 'talib.abstract', 'talib',
-        'JSONData.tdx_data_Day', 'a_trade_calendar', 'tdx_utils'
+        'JSONData.tdx_data_Day', 'a_trade_calendar', 'tdx_utils',
+        'ats.alert_notifier', 'ats.unified_signal_ledger',
+        'ats.signal_convergence_hub', 'ats.fusion.shadow_compression', 'zstandard'
     ],
     hookspath=[],
     hooksconfig={},
