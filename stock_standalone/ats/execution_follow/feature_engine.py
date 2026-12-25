@@ -121,17 +121,44 @@ class IncrementalVWAPFeatureEngine:
             buf = self._buffers.setdefault(c6, _StockTrackBuffer(code=c6))
             buf.daily = daily
 
-    def seed_multiday_bars(self, code: str, bars: List[IntradayBar], *, trade_date: Optional[str] = None) -> None:
+    def seed_multiday_bars(
+        self,
+        code: str,
+        bars: List[IntradayBar],
+        *,
+        trade_date: Optional[str] = None,
+        preserve_today_if_missing: bool = True,
+    ) -> None:
         """
-        灌入近 3~5 日分时基线（来自 RAMDisk pkl / sina_h5 / TDX 1m），
+        灌入近 3~20 日分时基线（来自 RAMDisk pkl / sina_h5 / TDX 1m），
         预计算连续 OBV(30)/MAOBV(30) 与每日 VWAP，供盘中增量衔接和微缩图绘制。
+        自动保护已有的当日更完整分时，绝不被缺失当日的多日包清空！
         """
         c6 = norm_code6(code)
-        today_s = trade_date or datetime.datetime.now().strftime("%Y-%m-%d")
+        now_day = datetime.datetime.now().strftime("%Y-%m-%d")
         if not bars:
             return
         with self._lock:
             buf = self._buffers.setdefault(c6, _StockTrackBuffer(code=c6))
+            existing_today = list(buf.today_bars)
+            existing_td = buf.trade_date
+
+            merged_input = list(bars)
+            if preserve_today_if_missing and existing_today and existing_td:
+                incoming_td_cnt = sum(1 for b in merged_input if b.date == existing_td)
+                if incoming_td_cnt < len(existing_today):
+                    merged_input = [b for b in merged_input if b.date != existing_td] + existing_today
+
+            all_dates = {b.date for b in merged_input if b.date}
+            if trade_date:
+                today_s = trade_date
+            elif now_day in all_dates:
+                today_s = now_day
+            elif existing_today and existing_td in all_dates:
+                today_s = existing_td
+            else:
+                today_s = max(all_dates) if all_dates else now_day
+
             buf.hist_bars.clear()
             buf.today_bars.clear()
             buf.obv_window = collections.deque(maxlen=self._obv_period)
@@ -140,10 +167,15 @@ class IncrementalVWAPFeatureEngine:
             buf.prev_bar_close = 0.0
             self._reset_intraday_fsm(buf, today_s)
 
+            # 按 (date, hhmm) 去重保最新，避免重复分钟柱
+            dedup_map: Dict[Tuple[str, str], IntradayBar] = {}
+            for b in sorted(merged_input, key=lambda x: (x.date, x.hhmm, x.ts)):
+                dedup_map[(b.date, b.hhmm)] = b
+            sorted_bars = sorted(dedup_map.values(), key=lambda x: (x.date, x.hhmm, x.ts))
+
             day_pv = 0.0
             day_vol = 0.0
             cur_day = ""
-            sorted_bars = sorted(bars, key=lambda b: b.ts)
             for b in sorted_bars:
                 if b.date != cur_day:
                     day_pv = 0.0
@@ -166,6 +198,11 @@ class IncrementalVWAPFeatureEngine:
                     buf.cum_bar_vol += max(0.0, b.volume)
                     buf.cum_bar_amt += amt
                     self._step_intraday_fsm(buf, nb)
+
+            if buf.today_bars:
+                buf.last_hhmm = buf.today_bars[-1].hhmm
+                buf.last_quote_vol = buf.cum_bar_vol
+                buf.last_quote_amt = buf.cum_bar_amt
 
             # 限制历史绘图点长度防内存膨胀（支持 10日/20日 分时）
             if len(buf.hist_bars) > 2400:
@@ -366,7 +403,11 @@ class IncrementalVWAPFeatureEngine:
                     data_note="缺少有效当日成交额/量计算 VWAP",
                 )
 
-            # 更新 1 分钟环形缓冲与 FSM（同分钟原地刷新极值，跨分钟推新 bar）
+            # 更新 1 分钟环形缓冲与 FSM（同分钟原地刷新极值，跨分钟推新 bar；严禁盘后生成 22:05 假柱）
+            is_after_close = (hhmm_int > 1500)
+            is_before_open = (hhmm_int < 925)
+            bar_hhmm = "15:00" if is_after_close else hhmm_str
+
             d_vol = max(0.0, vol_cum - buf.last_quote_vol) if vol_cum >= buf.last_quote_vol and buf.last_quote_vol > 0 else 0.0
             d_amt = max(0.0, amt_cum - buf.last_quote_amt) if amt_cum >= buf.last_quote_amt and buf.last_quote_amt > 0 else 0.0
             if vol_cum > buf.last_quote_vol:
@@ -374,7 +415,14 @@ class IncrementalVWAPFeatureEngine:
             if amt_cum > buf.last_quote_amt:
                 buf.last_quote_amt = amt_cum
 
-            if buf.today_bars and buf.last_hhmm == hhmm_str:
+            if is_before_open:
+                pass
+            elif is_after_close and buf.today_bars:
+                last_b = buf.today_bars[-1]
+                last_b.close = price
+                if vw_today > 0.0:
+                    last_b.vwap = vw_today
+            elif buf.today_bars and buf.last_hhmm == bar_hhmm:
                 last_b = buf.today_bars[-1]
                 last_b.high = max(last_b.high, price, hi if hi == price else last_b.high)
                 last_b.low = min(last_b.low, price, lo if lo == price else last_b.low)
@@ -387,13 +435,13 @@ class IncrementalVWAPFeatureEngine:
                 obv_v, maobv_v = self._push_obv(buf, price, bar_vol)
                 nb = IntradayBar(
                     ts=now_ts or now_dt.timestamp(),
-                    date=trade_date, hhmm=hhmm_str,
+                    date=trade_date, hhmm=bar_hhmm,
                     open=price, high=price, low=price, close=price,
                     volume=bar_vol, amount=d_amt or (price * bar_vol),
                     vwap=vw_today, obv=obv_v, maobv=maobv_v,
                 )
                 buf.today_bars.append(nb)
-                buf.last_hhmm = hhmm_str
+                buf.last_hhmm = bar_hhmm
                 self._step_intraday_fsm(buf, nb)
 
             feat = self._compute_features_locked(

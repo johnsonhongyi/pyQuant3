@@ -120,6 +120,9 @@ _ZONE_LABEL = {
 
 
 _CHART_MODES: Tuple[str, ...] = ("1d", "3d", "5d", "10d", "20d", "day")
+_CHART_MODE_LABELS: Dict[str, str] = {
+    "1d": "当日", "3d": "3日", "5d": "5日", "10d": "10日", "20d": "20日", "day": "日线",
+}
 
 
 def _is_pytest() -> bool:
@@ -278,6 +281,8 @@ class MiniMultiDayVWAPWidget(QWidget):
         self._pan_orig_start: int = 0
         self._pan_orig_end: int = 0
         self._last_code: str = ""
+        self._last_period_key: str = ""
+        self._period_label: str = ""
         self._last_zoom_banner: str = ""
         self._summary_banner: str = ""
         self._geom_cache: Tuple[float, float, int, int, int] = (10.0, 100.0, 0, 0, 0)  # (left, plot_w, vs, ve, total_n)
@@ -286,23 +291,41 @@ class MiniMultiDayVWAPWidget(QWidget):
         self._summary_banner = str(text or "")
         self.update()
 
-    def set_payload(self, payload: Dict[str, Any], *, cost_price: float = 0.0, inval_price: float = 0.0) -> None:
+    def set_payload(
+        self,
+        payload: Dict[str, Any],
+        *,
+        cost_price: float = 0.0,
+        inval_price: float = 0.0,
+        period_key: str = "",
+    ) -> None:
         new_pl = payload or {}
         new_code = str(new_pl.get("code", "") or "")
+        new_period = str(period_key or new_pl.get("chart_mode") or f"d{new_pl.get('days_count', 0)}")
         prices = new_pl.get("prices") or []
         n = len(prices)
         old_n = len(self._payload.get("prices") or [])
+        was_full = (old_n > 0 and self._view_start <= 0 and self._view_end >= old_n)
         self._payload = new_pl
         self._cost_price = float(cost_price or 0.0)
         self._inval_price = float(inval_price or 0.0)
+        days_cnt = int(new_pl.get("days_count", 0) or 0)
+        self._period_label = _CHART_MODE_LABELS.get(new_period, f"{days_cnt}日" if days_cnt > 0 else "")
 
-        if new_code != self._last_code or old_n == 0 or self._view_end <= self._view_start:
+        if (
+            new_code != self._last_code
+            or new_period != self._last_period_key
+            or old_n == 0
+            or self._view_end <= self._view_start
+            or was_full
+        ):
             self._last_code = new_code
+            self._last_period_key = new_period
             self._view_start = 0
             self._view_end = n
             self._hover_idx = -1
         else:
-            # 同股实时刷新：保持当前缩放倍数，若贴近右端自动跟随新 bar
+            # 同股同周期实时刷新且用户主动放大时：保持当前缩放倍数，若贴近右端自动跟随新 bar
             vis = max(1, min(n, self._view_end - self._view_start))
             was_at_right = (self._view_end >= old_n - 2)
             if was_at_right or self._view_end > n:
@@ -749,7 +772,8 @@ class MiniMultiDayVWAPWidget(QWidget):
             ob_s = "OBV强" if (len(obvs) == n and len(maobvs) == n and obvs[hi] >= maobvs[hi]) else "OBV弱"
             pct_s = f" ({(c_v / self._cost_price - 1.0) * 100.0:+.2f}%)" if self._cost_price > 0 else ""
             near_sig = next((s["reason"] for s in chart_signals if abs(int(s["idx"]) - self._hover_idx) <= 2), "")
-            banner = f"{code} {name} | {d_s} {hm_s} 价:{c_v:.2f}{pct_s} VW:{vw_v:.2f} 3V:{v3_v:.2f} 5V:{v5_v:.2f} {ob_s}"
+            period_tag = f" [{self._period_label}]" if self._period_label else ""
+            banner = f"{code} {name}{period_tag} | {d_s} {hm_s} 价:{c_v:.2f}{pct_s} VW:{vw_v:.2f} 3V:{v3_v:.2f} 5V:{v5_v:.2f} {ob_s}"
             if near_sig:
                 banner += f"  ★{near_sig}"
             p.setPen(QColor("#fde047"))
@@ -763,8 +787,9 @@ class MiniMultiDayVWAPWidget(QWidget):
             lhc = int(self._payload.get("lower_high_count", 0) or 0)
             zoom_txt = f"  |  🔍视口:{n}/{total_n}根(拖拽平移·右键复原)" if is_zoomed else "  |  滚轮缩放·双击放大(X)"
             extra = f"  |  {self._summary_banner}" if self._summary_banner else ""
+            period_tag = f" [{self._period_label}]" if self._period_label else ""
             badge = (
-                f"{code} {name}  |  换手:{turn:.2f}%({vt:.2f}x)  受阻:{rc}  高点下移:{lhc}  TD买:{tdb} 卖:{tds}"
+                f"{code} {name}{period_tag}  |  换手:{turn:.2f}%({vt:.2f}x)  受阻:{rc}  高点下移:{lhc}  TD买:{tdb} 卖:{tds}"
                 f"{extra}{zoom_txt}"
             )
             p.setPen(QColor("#cbd5e1"))
@@ -1188,6 +1213,10 @@ class FollowStrategyManagerDialog(QWidget):
             QHeaderView::section { background-color: #1a2332; color: #94a3b8; border: 1px solid #263242; padding: 3px; font-size: 8.5pt; }
             QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 8.5pt; }
             QPushButton:hover { background-color: #334155; }
+            QPushButton:checked { background-color: #1d4ed8; color: #ffffff; border: 1px solid #60a5fa; font-weight: bold; }
+            QPushButton[periodBtn="true"] { background-color: #162030; color: #94a3b8; border: 1px solid #334155; padding: 3px 10px; border-radius: 4px; }
+            QPushButton[periodBtn="true"]:hover { background-color: #243447; color: #f8fafc; border: 1px solid #475569; }
+            QPushButton[periodBtn="true"]:checked { background-color: #0f766e; color: #fef08a; border: 1px solid #2dd4bf; font-weight: bold; }
             QComboBox, QSpinBox { background-color: #131a24; color: #e2e8f0; border: 1px solid #334155; border-radius: 3px; padding: 2px 4px; }
             QCheckBox { color: #e2e8f0; font-size: 8.5pt; spacing: 4px; }
             QTabWidget::pane { border: 1px solid #263242; background-color: #0d121a; }
@@ -1294,10 +1323,13 @@ class FollowStrategyManagerDialog(QWidget):
         cwl.setContentsMargins(2, 2, 2, 2)
         cwl.setSpacing(2)
         chart_bar = QHBoxLayout()
-        chart_bar.addWidget(QLabel("周期:"))
+        lbl_period = QLabel("周期:")
+        lbl_period.setStyleSheet("color: #cbd5e1; font-weight: bold; font-size: 8.5pt;")
+        chart_bar.addWidget(lbl_period)
         self._mode_btns: Dict[str, QPushButton] = {}
         for mode_key, lbl in (("1d", "当日"), ("3d", "3日"), ("5d", "5日"), ("10d", "10日"), ("20d", "20日"), ("day", "日线")):
             b = QPushButton(lbl)
+            b.setProperty("periodBtn", True)
             b.setCheckable(True)
             b.setChecked(mode_key == self._chart_mode)
             b.clicked.connect(lambda _c, m=mode_key: self._set_chart_mode(m))
@@ -1562,11 +1594,14 @@ class FollowStrategyManagerDialog(QWidget):
     def _set_chart_mode(self, mode_key: str) -> None:
         if mode_key not in ("1d", "3d", "5d", "10d", "20d", "day"):
             mode_key = "5d"
+        changed = (mode_key != self._chart_mode)
         self._chart_mode = mode_key
         if mode_key.endswith("d"):
             self._chart_days = int(mode_key[:-1])
         for k, b in self._mode_btns.items():
             b.setChecked(k == self._chart_mode)
+        if changed:
+            self.mini_chart.reset_zoom()
         if self._selected_code:
             self._update_mini_chart(self._selected_code)
         self._on_layout_dirty()
@@ -1582,7 +1617,7 @@ class FollowStrategyManagerDialog(QWidget):
             pos = self._pos_mgr.get_position(code)
             cost = float(row.get("cost_price", 0.0) or 0.0) if row else (pos.cost_price if pos else 0.0)
             inval = float(row.get("inval_price", 0.0) or 0.0) if row else 0.0
-            self.mini_chart.set_payload(pl, cost_price=cost, inval_price=inval)
+            self.mini_chart.set_payload(pl, cost_price=cost, inval_price=inval, period_key=mode_key)
 
     def toggle_chart_maximize(self) -> None:
         """X 键/按钮/双击图表快速全窗放大或还原多日 VWAP 买卖点大图。"""
@@ -1709,7 +1744,7 @@ class FollowStrategyManagerDialog(QWidget):
         if self._chart_mode == "day":
             cached = self._daily_kline_mem.get(c6)
             if cached:
-                self.mini_chart.set_payload(cached, cost_price=cost, inval_price=inval)
+                self.mini_chart.set_payload(cached, cost_price=cost, inval_price=inval, period_key="day")
             key = (c6, "day")
             if key not in self._chart_loading_keys:
                 self._chart_loading_keys.add(key)
@@ -1722,7 +1757,25 @@ class FollowStrategyManagerDialog(QWidget):
             return
 
         pl = self._engine.get_mini_chart_payload(c6, max_days=self._chart_days, pos=pos, strategy=strat)
-        self.mini_chart.set_payload(pl, cost_price=cost, inval_price=inval)
+        self.mini_chart.set_payload(pl, cost_price=cost, inval_price=inval, period_key=self._chart_mode)
+
+        # 当日分时若点数过少（例如刚被外部稀疏包覆盖或尚未补齐），后台一次性自愈拉取 1m 分时
+        if self._chart_mode == "1d" and len(pl.get("prices") or []) < 10:
+            key = (c6, "heal_1d")
+            if key not in self._chart_loading_keys:
+                self._chart_loading_keys.add(key)
+
+                def _load_1d() -> None:
+                    try:
+                        td_bars = self._feed.fetch_today_minute_bars(c6)
+                        if td_bars:
+                            self._engine.seed_multiday_bars(c6, td_bars)
+                            pl_1d = self._engine.get_mini_chart_payload(c6, max_days=1, pos=pos, strategy=strat)
+                            self._sig_chart_ready.emit(c6, "1d", pl_1d)
+                    finally:
+                        self._chart_loading_keys.discard(key)
+
+                threading.Thread(target=_load_1d, name=f"FollowHeal1D-{c6}", daemon=True).start()
 
         # 若切换至 10日/20日 且内存历史天数不足，后台异步经 TDX 补齐
         if self._chart_days >= 10 and int(pl.get("days_count", 0) or 0) < self._chart_days:

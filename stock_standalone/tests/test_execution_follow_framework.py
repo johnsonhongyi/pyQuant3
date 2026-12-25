@@ -732,6 +732,35 @@ def test_sbc_ad_period_rotation_and_magnetic_dock(tmp_path: Path):
     assert dlg.windowTitle() == _format_follow_dock_window_title(0, 2, 1, 3)
     assert "清2" in dlg.windowTitle() and "减1" in dlg.windowTitle() and "买3" in dlg.windowTitle()
 
+    # 周期按钮高亮属性与选中态互斥检查
+    for k, btn in dlg._mode_btns.items():
+        assert btn.property("periodBtn") is True
+        assert btn.isChecked() is (k == dlg._chart_mode)
+
+    # 周期切换必须重置缩放视口，避免从短周期切长周期卡在 2/290 放大态
+    mc = dlg.mini_chart
+    mc.set_payload({"code": "002129", "prices": [7.5, 7.6], "days_count": 1}, period_key="1d")
+    assert mc._view_start == 0 and mc._view_end == 2
+    assert mc._period_label == "当日"
+    mc.set_payload({"code": "002129", "prices": [7.5 + i * 0.01 for i in range(120)], "days_count": 5}, period_key="5d")
+    assert mc._view_start == 0 and mc._view_end == 120
+    assert mc._period_label == "5日"
+    # 同周期全视口下新增 bar 自动展开到全量
+    mc.set_payload({"code": "002129", "prices": [7.5 + i * 0.01 for i in range(125)], "days_count": 5}, period_key="5d")
+    assert mc._view_start == 0 and mc._view_end == 125
+    # 同周期用户主动放大后新增 bar 保持缩放宽度
+    mc.zoom_by(120)
+    zoomed_vis = mc._view_end - mc._view_start
+    assert zoomed_vis < 125
+    mc.set_payload({"code": "002129", "prices": [7.5 + i * 0.01 for i in range(128)], "days_count": 5}, period_key="5d")
+    assert (mc._view_end - mc._view_start) == zoomed_vis
+    # 切换到日线再切回 5 日均自动重置为全视口
+    mc.set_payload({"code": "002129", "chart_mode": "day", "prices": [7.5 + i * 0.02 for i in range(60)]}, period_key="day")
+    assert mc._view_start == 0 and mc._view_end == 60
+    assert mc._period_label == "日线"
+    mc.set_payload({"code": "002129", "prices": [7.5 + i * 0.01 for i in range(128)], "days_count": 5}, period_key="5d")
+    assert mc._view_start == 0 and mc._view_end == 128
+
     dlg.close()
     feed.close()
 
@@ -872,6 +901,80 @@ def test_auto_follow_ats_startup_persistence_follow_and_command_center(tmp_path:
         w.deleteLater()
     app.processEvents()
     feed.close()
+
+
+def test_tdx_intraday_index_time_parsing_20d_preserves_today_and_no_afterhours_bar():
+    # 1. 模拟真实 TDX fetch_intraday_bars schema：HH:MM 在 df.index(name='time') 中，不在列里
+    hhmms = []
+    for m in range(120):
+        hhmms.append(f"{9 + (31 + m) // 60:02d}:{(31 + m) % 60:02d}")
+    for m in range(120):
+        hhmms.append(f"{13 + (1 + m) // 60:02d}:{(1 + m) % 60:02d}")
+    df_1d = pd.DataFrame(
+        {
+            "open": np.full(240, 131.0),
+            "high": np.full(240, 132.0),
+            "low": np.full(240, 130.0),
+            "close": np.linspace(131.0, 130.37, 240),
+            "bar_vol": np.full(240, 10000.0),
+            "bar_amt": np.full(240, 1310000.0),
+            "vwap": np.full(240, 130.5),
+        },
+        index=pd.Index(hhmms, name="time"),
+    )
+    df_1d.attrs["trade_date"] = "2026-12-25"
+
+    # 2. 模拟真实 TDX fetch_multi_day_intraday_bars(days=20)：截止昨日 2026-12-24，不含今日 2026-12-25
+    md_dates = pd.date_range("2026-11-30", periods=19, freq="B").strftime("%Y-%m-%d").tolist()
+    md_rows = []
+    for ds in md_dates:
+        for hm in hhmms[:48]:
+            md_rows.append({
+                "date": ds, "time_only": hm,
+                "open": 132.0, "high": 133.0, "low": 131.0, "close": 132.1,
+                "bar_vol": 20000.0, "bar_amt": 2642000.0, "vwap": 132.0,
+            })
+    df_20d = pd.DataFrame(md_rows)
+
+    feed = RamdiskTdxDataFeed(
+        intraday_fetcher=lambda c: df_1d,
+        multiday_fetcher=lambda c, d: df_20d,
+    )
+    td_bars = feed.fetch_today_minute_bars("688525")
+    assert len(td_bars) == 240
+    assert td_bars[0].date == "2026-12-25" and td_bars[0].hhmm == "09:31"
+    assert td_bars[-1].date == "2026-12-25" and td_bars[-1].hhmm == "15:00"
+    assert all(b.hhmm != "00:00" for b in td_bars)
+
+    # fetch_multiday_intraday_from_tdx(days=20) 必须自动补齐今日 2026-12-25 的 240 根明细
+    md_bars = feed.fetch_multiday_intraday_from_tdx("688525", days=20)
+    assert any(b.date == "2026-12-25" for b in md_bars)
+    assert sum(1 for b in md_bars if b.date == "2026-12-25") == 240
+
+    # seed_multiday_bars 收到缺失今日的稀疏多日包时绝不清空已有的今日 240 根分时
+    eng = IncrementalVWAPFeatureEngine()
+    eng.seed_multiday_bars("688525", td_bars, trade_date="2026-12-25")
+    sparse_yesterday = [b for b in md_bars if b.date < "2026-12-25"]
+    eng.seed_multiday_bars("688525", sparse_yesterday)
+    pl_1d = eng.get_mini_chart_payload("688525", max_days=1)
+    assert len(pl_1d["prices"]) == 240
+    assert pl_1d["dates"][0] == "2026-12-25"
+    assert pl_1d["hhmms"][0] == "09:31" and pl_1d["hhmms"][-1] == "15:00"
+
+    # 盘后 22:05 轮询 quote 绝不能往 today_bars 追加假柱
+    eng.update_quote({
+        "code": "688525", "name": "佰维存储",
+        "trade_date": "2026-12-25", "hhmm_int": 2205,
+        "price": 130.37, "open": 131.0, "high": 132.99, "low": 127.80,
+        "prev_close": 132.22, "vol_shares": 9_483_200.0, "amount_yuan": 1_237_188_992.0,
+        "vwap": 130.46,
+    })
+    pl_after = eng.get_mini_chart_payload("688525", max_days=1)
+    assert len(pl_after["prices"]) == 240
+    assert pl_after["hhmms"][-1] == "15:00"
+    assert "22:05" not in pl_after["hhmms"]
+    feed.close()
+
 
 
 

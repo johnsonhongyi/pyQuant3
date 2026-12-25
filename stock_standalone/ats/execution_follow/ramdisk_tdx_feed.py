@@ -15,6 +15,7 @@ import datetime
 import logging
 import os
 import pickle
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +38,71 @@ from ats.execution_follow.contracts import (
 )
 
 logger = logging.getLogger("ats.execution_follow.feed")
+
+
+_RE_FULL_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_RE_MD_DATE = re.compile(r"(?<!\d)(\d{2}-\d{2})(?!\d)")
+_RE_HHMM = re.compile(r"(?<!\d)(\d{2}:\d{2})(?!\d)")
+
+
+def _extract_bar_date_hhmm(idx: Any, row: Any, fallback_date: str) -> Tuple[str, str]:
+    """兼容列字段与 DatetimeIndex / 字符串索引 ('09:31' / '12-25 09:31' / Timestamp) 解析日期和 HH:MM。"""
+    ds = ""
+    hm = ""
+    year_prefix = str(fallback_date or datetime.datetime.now().strftime("%Y-%m-%d"))[:4]
+
+    # 1. 日期优先取 row['date'] -> row['datetime'] -> idx -> fallback_date
+    raw_date = str(row.get("date", "") or "").strip()
+    if len(raw_date) >= 10:
+        m = _RE_FULL_DATE.search(raw_date)
+        if m:
+            ds = m.group(1)
+
+    raw_dt = str(row.get("datetime", "") or "").strip()
+    if raw_dt:
+        if not ds:
+            m = _RE_FULL_DATE.search(raw_dt)
+            if m:
+                ds = m.group(1)
+        m_hm = _RE_HHMM.search(raw_dt)
+        if m_hm:
+            hm = m_hm.group(1)
+
+    # 2. 时间优先取 row['time_only'] -> row['time'] -> idx
+    for col in ("time_only", "time"):
+        if hm:
+            break
+        raw_t = str(row.get(col, "") or "").strip()
+        if raw_t:
+            m_hm = _RE_HHMM.search(raw_t)
+            if m_hm:
+                hm = m_hm.group(1)
+
+    # 3. 索引兜底（TDX fetch_intraday_bars 的 09:31..15:00 就在 df.index 中！）
+    if idx is not None and (not ds or not hm):
+        if isinstance(idx, (datetime.datetime, pd.Timestamp)):
+            if not ds:
+                ds = idx.strftime("%Y-%m-%d")
+            if not hm:
+                hm = idx.strftime("%H:%M")
+        else:
+            s_idx = str(idx).strip()
+            if not ds:
+                m_fd = _RE_FULL_DATE.search(s_idx)
+                if m_fd:
+                    ds = m_fd.group(1)
+                else:
+                    m_md = _RE_MD_DATE.search(s_idx)
+                    if m_md:
+                        ds = f"{year_prefix}-{m_md.group(1)}"
+            if not hm:
+                m_hm = _RE_HHMM.search(s_idx)
+                if m_hm:
+                    hm = m_hm.group(1)
+
+    if not ds:
+        ds = str(fallback_date or datetime.datetime.now().strftime("%Y-%m-%d"))[:10]
+    return ds, hm
 
 
 def _safe_resolve_ramdisk(filename: str) -> Optional[Path]:
@@ -563,8 +629,9 @@ class RamdiskTdxDataFeed:
         if df is None or getattr(df, "empty", True):
             return []
 
-        today_s = datetime.datetime.now().strftime("%Y-%m-%d")
-        bars: List[IntradayBar] = []
+        attrs_td = str(getattr(df, "attrs", {}).get("trade_date", "") or "").strip()[:10]
+        today_s = attrs_td if len(attrs_td) == 10 else datetime.datetime.now().strftime("%Y-%m-%d")
+        bars_map: Dict[Tuple[str, str], IntradayBar] = {}
         try:
             if "date" in df.columns:
                 sub = df[df["date"].astype(str).str.slice(0, 10) == today_s]
@@ -572,13 +639,10 @@ class RamdiskTdxDataFeed:
                     sub = df
             else:
                 sub = df
-            for _, row in sub.iterrows():
-                ds = str(row.get("date", today_s))[:10]
-                hm = str(row.get("time_only", row.get("time", "")))[:5]
-                if not hm and "datetime" in row:
-                    s_dt = str(row["datetime"])
-                    if len(s_dt) >= 16:
-                        ds, hm = s_dt[:10], s_dt[11:16]
+            for idx, row in sub.iterrows():
+                ds, hm = _extract_bar_date_hhmm(idx, row, today_s)
+                if not hm or not ("09:00" <= hm <= "15:15"):
+                    continue
                 c = safe_float(row.get("close", 0.0))
                 if c <= 0.0:
                     continue
@@ -589,18 +653,18 @@ class RamdiskTdxDataFeed:
                 amt = safe_float(row.get("bar_amt", row.get("amount", 0.0)))
                 vw = safe_float(row.get("vwap", 0.0))
                 try:
-                    ts = datetime.datetime.strptime(f"{ds} {hm}", "%Y-%m-%d %H:%M").timestamp() if hm else time.time()
+                    ts = datetime.datetime.strptime(f"{ds} {hm}", "%Y-%m-%d %H:%M").timestamp()
                 except Exception:
                     ts = time.time()
-                bars.append(IntradayBar(
-                    ts=ts, date=ds, hhmm=hm or "00:00",
+                bars_map[(ds, hm)] = IntradayBar(
+                    ts=ts, date=ds, hhmm=hm,
                     open=o, high=h, low=l, close=c,
                     volume=max(0.0, v), amount=max(0.0, amt), vwap=vw,
-                ))
+                )
         except Exception as exc:
             logger.debug("[RamdiskTdxDataFeed] 解析 TDX 1m %s 失败: %s", c6, exc)
             return []
-        bars.sort(key=lambda b: b.ts)
+        bars = sorted(bars_map.values(), key=lambda b: (b.date, b.hhmm))
         return bars
 
     # ── L3: TDX 1~3s 批量实时 Quotes 直连 ────────────────────────────────────
@@ -626,7 +690,8 @@ class RamdiskTdxDataFeed:
 
         now_dt = datetime.datetime.now()
         today_s = now_dt.strftime("%Y-%m-%d")
-        hhmm_int = now_dt.hour * 100 + now_dt.minute
+        raw_hhmm_int = now_dt.hour * 100 + now_dt.minute
+        default_hhmm_int = 1500 if raw_hhmm_int > 1500 else raw_hhmm_int
         out: Dict[str, Dict[str, Any]] = {}
         for r in raw_rows:
             if not isinstance(r, dict):
@@ -657,7 +722,7 @@ class RamdiskTdxDataFeed:
                 "code": c6,
                 "name": str(r.get("name", "") or "").strip(),
                 "trade_date": str(r.get("trade_date", today_s) or today_s)[:10],
-                "hhmm_int": int(r.get("hhmm_int", hhmm_int) or hhmm_int),
+                "hhmm_int": int(r.get("hhmm_int", default_hhmm_int) or default_hhmm_int),
                 "price": price,
                 "open": op,
                 "high": hi,
@@ -699,15 +764,12 @@ class RamdiskTdxDataFeed:
         if df is None or getattr(df, "empty", True):
             return []
 
-        bars: List[IntradayBar] = []
+        bars_map: Dict[Tuple[str, str], IntradayBar] = {}
         try:
-            for _, row in df.iterrows():
-                ds = str(row.get("date", today_s))[:10]
-                hm = str(row.get("time_only", row.get("time", "")))[:5]
-                if not hm and "datetime" in row:
-                    s_dt = str(row["datetime"])
-                    if len(s_dt) >= 16:
-                        ds, hm = s_dt[:10], s_dt[11:16]
+            for idx, row in df.iterrows():
+                ds, hm = _extract_bar_date_hhmm(idx, row, today_s)
+                if not hm or not ("09:00" <= hm <= "15:15"):
+                    continue
                 c = safe_float(row.get("close", 0.0))
                 if c <= 0.0:
                     continue
@@ -718,21 +780,37 @@ class RamdiskTdxDataFeed:
                 amt = max(0.0, safe_float(row.get("bar_amt", row.get("amount", 0.0))))
                 vw = safe_float(row.get("vwap", 0.0))
                 try:
-                    ts = datetime.datetime.strptime(f"{ds} {hm}", "%Y-%m-%d %H:%M").timestamp() if hm else time.time()
+                    ts = datetime.datetime.strptime(f"{ds} {hm}", "%Y-%m-%d %H:%M").timestamp()
                 except Exception:
                     ts = time.time()
-                bars.append(IntradayBar(
-                    ts=ts, date=ds, hhmm=hm or "00:00",
+                bars_map[(ds, hm)] = IntradayBar(
+                    ts=ts, date=ds, hhmm=hm,
                     open=o, high=h, low=l, close=c,
                     volume=v, amount=amt, vwap=vw,
-                ))
+                )
         except Exception as exc:
             logger.debug("[RamdiskTdxDataFeed] 解析 TDX %d日分时 %s 失败: %s", req_days, c6, exc)
             return []
 
+        bars = sorted(bars_map.values(), key=lambda b: (b.date, b.hhmm))
+
+        # 关键保护：TDX fetch_multi_day_intraday_bars(days=20) 可能截止昨日，自动补齐今日 1m 分时！
+        today_bars = self.fetch_today_minute_bars(c6)
+        if not today_bars:
+            today_bars = self.load_multiday_bars(c6, max_days=1)
+        if today_bars:
+            td_date = today_bars[-1].date
+            existing_td_cnt = sum(1 for b in bars if b.date == td_date)
+            if existing_td_cnt < len(today_bars):
+                bars = [b for b in bars if b.date != td_date] + [b for b in today_bars if b.date == td_date]
+                bars.sort(key=lambda b: (b.date, b.hhmm))
+
         if not bars:
             return []
-        bars.sort(key=lambda b: b.ts)
+
+        keep_days = sorted({b.date for b in bars})[-req_days:]
+        keep_set = set(keep_days)
+        bars = [b for b in bars if b.date in keep_set]
 
         # 超过 1200 根时保留最新交易日明细，历史日按 5 根一组保高/低/收/量/额聚合提速绘制
         if len(bars) > 1200:
