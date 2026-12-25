@@ -372,3 +372,58 @@ def run_replay_scorecard(
         )
     md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     return summary
+
+
+def run_pendulum_escape_watchlist_replay(
+    codes: List[str],
+    *,
+    feed: RamdiskTdxDataFeed,
+    days: int = 20,
+) -> Dict[str, Any]:
+    """
+    对关注池/持仓股批量回放「钟摆逃逸」异动信号，统计 T+1 最高冲高与波段胜率，
+    供实盘盘后复盘与参数迭代验证。
+    """
+    from ats.execution_follow.contracts import norm_code6, resolve_cn_stock_name
+
+    clean_codes = list(dict.fromkeys([norm_code6(c) for c in (codes or []) if norm_code6(c)]))
+    all_events: List[Dict[str, Any]] = []
+    req_days = max(5, int(days))
+    for c in clean_codes:
+        try:
+            d_ctx = feed.load_daily_context(c, full=True)
+            bars = feed.fetch_multiday_intraday_from_tdx(c, days=req_days)
+            if not bars:
+                bars = feed.load_multiday_bars(c, max_days=req_days)
+            if not bars:
+                continue
+            eng = IncrementalVWAPFeatureEngine()
+            eng.set_daily_context(c, d_ctx)
+            eng.seed_multiday_bars(c, bars)
+            pl = eng.get_mini_chart_payload(c, max_days=req_days)
+            nm = resolve_cn_stock_name(c, pl.get("name", ""))
+            for ev in (pl.get("escape_events") or []):
+                row = dict(ev)
+                row["code"] = c
+                row["name"] = nm
+                all_events.append(row)
+        except Exception as exc:
+            logger.debug("[replay_evaluator] 逃逸回放 %s 异常: %s", c, exc)
+
+    all_events.sort(key=lambda e: (str(e.get("entry_date", "")), str(e.get("entry_hhmm", ""))), reverse=True)
+    cnt = len(all_events)
+    wins = sum(1 for e in all_events if float(e.get("wave_pnl_pct", 0.0)) > 0 or float(e.get("t1_high_pct", 0.0)) >= 1.5)
+    avg_t1 = (sum(float(e.get("t1_high_pct", 0.0)) for e in all_events) / cnt) if cnt else 0.0
+    avg_pnl = (sum(float(e.get("wave_pnl_pct", 0.0)) for e in all_events) / cnt) if cnt else 0.0
+    return {
+        "mode": "pendulum_escape",
+        "codes_count": len(clean_codes),
+        "days": req_days,
+        "total_signals": cnt,
+        "win_count": wins,
+        "win_rate_pct": round(wins / cnt * 100.0, 1) if cnt else 0.0,
+        "avg_t1_high_pct": round(avg_t1, 2),
+        "avg_wave_pnl_pct": round(avg_pnl, 2),
+        "events": all_events,
+    }
+

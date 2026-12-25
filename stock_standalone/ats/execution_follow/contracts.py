@@ -178,6 +178,8 @@ class DailyContext:
     hist_vol_by_k: Dict[int, float] = field(default_factory=dict)
     # 最近 25 个交易日 [(date_str, amount_yuan, vol_shares)] 供微缩图精确计算滚动 3V/5V/20V 曲线
     recent_days_pv_vol: List[Tuple[str, float, float]] = field(default_factory=list)
+    # 严格因果的逐日日线定位快照（仅使用前一日及更早数据），key = 'YYYY-MM-DD'
+    daily_positioning_by_date: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     prev_close: float = 0.0
     prev_high: float = 0.0
     prev_low: float = 0.0
@@ -246,6 +248,11 @@ class MultiDayVWAPFeatures:
     lower_high_count: int = 0
     higher_low_confirmed: bool = False
     drawdown_from_day_high_pct: float = 0.0
+    intraday_rebound_pct: float = 0.0
+    intraday_close_pos: float = 0.5
+    ma_spread_pct: float = 0.0
+    ma20_slope_5d_pct: float = 0.0
+    bias20_prev_pct: float = 0.0
     turnover_pct: float = 0.0
     virtual_turnover_ratio: float = 1.0
     volume_ratio: float = 1.0

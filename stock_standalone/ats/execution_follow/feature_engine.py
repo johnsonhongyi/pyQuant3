@@ -521,6 +521,17 @@ class IncrementalVWAPFeatureEngine:
         is_bear_stack = (v3 > 0 and v5 > 0 and price < v5 * 0.998 and vw_today < v3 * 0.999 and v3 < v5 * 0.999)
 
         dd_from_high = ((hi - price) / hi * 100.0) if hi > 0.0 and hi > price else 0.0
+        rebound_pct = ((price - lo) / lo * 100.0) if lo > 0.0 and price >= lo else 0.0
+        close_pos = ((price - lo) / max(hi - lo, 1e-6)) if (hi > lo and lo > 0.0) else 0.5
+        d_pos_info = None
+        if daily and daily.daily_positioning_by_date:
+            d_pos_info = daily.daily_positioning_by_date.get(trade_date)
+            if d_pos_info is None:
+                last_k = max(daily.daily_positioning_by_date.keys())
+                d_pos_info = daily.daily_positioning_by_date.get(last_k)
+        ma_spr_p = float((d_pos_info or {}).get("ma_spread_pct", 0.0) or 0.0)
+        m20_slp_p = float((d_pos_info or {}).get("ma20_slope_5d_pct", 0.0) or 0.0)
+        b20_p = float((d_pos_info or {}).get("bias20_prev_pct", 0.0) or 0.0)
 
         # 实时换手与时间归一化虚拟换手比
         cap = daily.capital_shares if daily else 0.0
@@ -591,6 +602,11 @@ class IncrementalVWAPFeatureEngine:
             lower_high_count=buf.lower_high_count,
             higher_low_confirmed=(buf.lower_high_count == 0 and buf.minutes_above_vw >= 5),
             drawdown_from_day_high_pct=dd_from_high,
+            intraday_rebound_pct=rebound_pct,
+            intraday_close_pos=close_pos,
+            ma_spread_pct=ma_spr_p,
+            ma20_slope_5d_pct=m20_slp_p,
+            bias20_prev_pct=b20_p,
             turnover_pct=turnover_pct,
             virtual_turnover_ratio=virt_turn,
             volume_ratio=virt_turn,
@@ -720,131 +736,12 @@ class IncrementalVWAPFeatureEngine:
                 tv = hv + day_cum_v
                 target_list.append((hpv + day_cum_a) / tv if tv > 0.0 else b.vwap)
 
-        # 3. 轻量因果买卖信号标注（每规则每日只标首触发点，确保图面清爽一眼看懂）
-        chart_signals: List[Dict[str, Any]] = []
-        trend_arrows: List[Tuple[int, float, int, float]] = []
-
-        # 3.1 真实持仓买入成本定位
-        if pos and pos.buy_date and pos.cost_price > 0.0:
-            buy_idx = -1
-            for i in range(n):
-                if dates[i] == pos.buy_date:
-                    buy_idx = i
-            if buy_idx >= 0:
-                chart_signals.append({
-                    "idx": buy_idx,
-                    "price": pos.cost_price,
-                    "kind": "BUY_REAL",
-                    "label": f"B {pos.cost_price:.2f}",
-                    "reason": f"持仓买入 {pos.buy_date} 成本 {pos.cost_price:.2f}",
-                })
-
-        # 3.2 扫描每天的破 VW+3V 清仓点 / 两次反抽受阻黄圈点 / 连续下倾破位趋势箭头
-        seen_day_kind: set[Tuple[str, str]] = set()
-        reject_state = "ABOVE"
-        below_arm = 0
-        above_rec = 0
-        reb_peak = 0.0
-        day_reject_cnt = 0
-        scan_day = ""
-        below_vw_v3_run = 0
-        day_peak_idx = 0
-        day_peak_px = 0.0
-        for i, b in enumerate(merged):
-            if b.date != scan_day:
-                scan_day = b.date
-                reject_state = "ABOVE"
-                below_arm = 0
-                above_rec = 0
-                reb_peak = 0.0
-                day_reject_cnt = 0
-                below_vw_v3_run = 0
-                day_peak_idx = i
-                day_peak_px = b.high
-            if b.high >= day_peak_px:
-                day_peak_px = b.high
-                day_peak_idx = i
-
-            vw = vwaps[i]
-            v3i = v3_curve[i]
-            c = prices[i]
-            if vw <= 0.0:
-                continue
-
-            # 反抽受阻黄圈识别
-            if reject_state == "ABOVE":
-                if c < vw * 0.9985:
-                    below_arm += 1
-                    if below_arm >= 2:
-                        reject_state = "BELOW_ARMED"
-                else:
-                    below_arm = 0
-            elif reject_state == "BELOW_ARMED":
-                if c >= vw * 0.9975:
-                    reject_state = "TOUCHING"
-                    reb_peak = max(b.high, c)
-                    above_rec = 1 if c >= vw * 1.0025 else 0
-            elif reject_state == "TOUCHING":
-                if c >= vw * 1.0025:
-                    above_rec += 1
-                    if above_rec >= 3:
-                        reject_state = "ABOVE"
-                        below_arm = 0
-                else:
-                    above_rec = 0
-                reb_peak = max(reb_peak, b.high, c)
-                if c < reb_peak * 0.9970 and c < vw * 0.9985:
-                    day_reject_cnt += 1
-                    reject_state = "BELOW_ARMED"
-                    if day_reject_cnt == 1 and (b.date, "REJECT") not in seen_day_kind:
-                        seen_day_kind.add((b.date, "REJECT"))
-                        chart_signals.append({
-                            "idx": i, "price": reb_peak, "kind": "REJECT",
-                            "label": "阻",
-                            "reason": f"{b.date} {b.hhmm} 反抽VWAP({vw:.2f})受阻回落",
-                        })
-                    elif day_reject_cnt >= 2 and (b.date, "SELL_S1") not in seen_day_kind:
-                        seen_day_kind.add((b.date, "SELL_S1"))
-                        chart_signals.append({
-                            "idx": i, "price": c, "kind": "SELL_S1",
-                            "label": "减1/2",
-                            "reason": f"{b.date} {b.hhmm} 反抽VWAP受阻第{day_reject_cnt}次，建议减半",
-                        })
-
-            # 破 VW+3V + OBV<MAOBV 清仓点 & 下压趋势箭头
-            if c < vw * 0.9985 and v3i > 0.0 and c < v3i * 0.9985:
-                below_vw_v3_run += 1
-                if below_vw_v3_run >= 4 and obvs[i] < maobvs[i] and (b.date, "SELL_S2") not in seen_day_kind:
-                    # 若有持仓，只在买入日之后标卖点
-                    if not pos or not pos.buy_date or b.date > pos.buy_date:
-                        seen_day_kind.add((b.date, "SELL_S2"))
-                        chart_signals.append({
-                            "idx": i, "price": c, "kind": "SELL_S2",
-                            "label": "清仓",
-                            "reason": f"{b.date} {b.hhmm} 破VW({vw:.2f})与3V({v3i:.2f})且OBV走弱，机械清仓",
-                        })
-                        if day_peak_idx < i and day_peak_px > c * 1.008:
-                            trend_arrows.append((day_peak_idx, day_peak_px, i, c))
-            else:
-                below_vw_v3_run = 0
-
-            # 买点标记（低位站稳 VW 与 3V 且 OBV>=MAOBV 且价格贴近 VW）
-            if (
-                (not pos or not pos.buy_date or b.date <= pos.buy_date)
-                and (b.date, "BUY_SIG") not in seen_day_kind
-                and v3i > 0.0
-                and c >= vw
-                and c >= v3i
-                and c <= vw * 1.015
-                and obvs[i] >= maobvs[i]
-                and b.hhmm >= "14:00"
-            ):
-                seen_day_kind.add((b.date, "BUY_SIG"))
-                chart_signals.append({
-                    "idx": i, "price": c, "kind": "BUY_SIG",
-                    "label": "买",
-                    "reason": f"{b.date} {b.hhmm} 尾盘站稳VW({vw:.2f})+3V({v3i:.2f})且OBV强",
-                })
+        # 3. 严格因果波段状态机 + 钟摆逃逸异动标注 (FLAT 绝不画卖点，T+1 锁仓，强势洗盘盾护航)
+        from ats.execution_follow.pendulum_escape import simulate_vwap_wave_signals
+        chart_signals, trend_arrows, escape_events, escape_summary = simulate_vwap_wave_signals(
+            merged, vwaps, v3_curve, v5_curve, v20_curve, obvs, maobvs,
+            daily=daily, pos=pos, code=c6,
+        )
 
         return {
             "chart_mode": "intraday",
@@ -864,6 +761,8 @@ class IncrementalVWAPFeatureEngine:
             "day_boxes": day_boxes,
             "chart_signals": chart_signals,
             "trend_arrows": trend_arrows,
+            "escape_events": escape_events,
+            "escape_summary": escape_summary,
             "v3": feat.v3 if feat else (v3_curve[-1] if v3_curve else 0.0),
             "v5": feat.v5 if feat else (v5_curve[-1] if v5_curve else 0.0),
             "v10": feat.v10 if feat else 0.0,

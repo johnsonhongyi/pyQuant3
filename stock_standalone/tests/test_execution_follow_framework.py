@@ -976,6 +976,99 @@ def test_tdx_intraday_index_time_parsing_20d_preserves_today_and_no_afterhours_b
     feed.close()
 
 
+def test_pendulum_escape_daily_gate_wave_fsm_and_strong_pullback_shield():
+    from ats.execution_follow.pendulum_escape import (
+        detect_pendulum_escape_bar,
+        is_strong_uptrend_pullback_shield,
+        simulate_vwap_wave_signals,
+    )
+
+    # 1. 强势突破洗盘盾（002645 12-25 10:29 封板前洗盘形态）必须开启护盾
+    assert is_strong_uptrend_pullback_shield(
+        price=12.94, vw=12.90, v3=12.45, prev_close=12.31,
+        vw_slope_pct=0.05, obv=500000.0, maobv=300000.0,
+    ) is True
+    # 弱势破位/OBV走弱绝不开启护盾
+    assert is_strong_uptrend_pullback_shield(
+        price=12.94, vw=12.90, v3=12.45, prev_close=12.31,
+        vw_slope_pct=-0.03, obv=200000.0, maobv=300000.0,
+    ) is False
+
+    # 2. 日线总闸门一票否决高位追涨 (td_sell >= 7 或 bias20_prev > 7.5)
+    assert detect_pendulum_escape_bar(
+        price=12.31, day_high=12.53, day_low=11.66, vw=12.14, v3=12.22, v5=12.19,
+        vw_slope_pct=0.02, obv=1000.0, maobv=800.0, hhmm="14:40", vol_ratio=1.65,
+        d_info={"td_sell": 8, "bias20_prev_pct": 1.0, "ma_spread_pct": 1.0, "ma20_slope_5d_pct": -0.6},
+    ) is None
+
+    # 3. 002645 2026-12-24 黄金坑钟摆逃逸精准捕获
+    esc = detect_pendulum_escape_bar(
+        price=12.31, day_high=12.53, day_low=11.66, vw=12.14, v3=12.22, v5=12.19,
+        vw_slope_pct=0.02, obv=1000.0, maobv=800.0, hhmm="14:40", vol_ratio=1.65,
+        d_info={
+            "ma5_prev": 12.14, "ma10_prev": 12.18, "ma20_prev": 12.27,
+            "ma_spread_pct": 1.04, "ma20_slope_5d_pct": -0.64, "bias20_prev_pct": -1.39,
+            "td_sell": 1, "td_buy": 0, "zone": "MID_TREND",
+        },
+    )
+    assert esc is not None and esc["escape_type"] == "E1_SHAKEOUT"
+
+    # 4. 002384 2026-12-15 低位反包逃逸精准捕获
+    esc3 = detect_pendulum_escape_bar(
+        price=74.11, day_high=74.60, day_low=71.01, vw=72.90, v3=73.40, v5=73.80,
+        vw_slope_pct=0.03, obv=1200.0, maobv=900.0, hhmm="14:45", vol_ratio=1.1,
+        d_info={
+            "ma5_prev": 74.5, "ma10_prev": 76.0, "ma20_prev": 79.1,
+            "ma_spread_pct": 5.8, "ma20_slope_5d_pct": -4.6, "bias20_prev_pct": -6.34,
+            "td_sell": 1, "td_buy": 2, "zone": "LOW_REVERSAL",
+        },
+    )
+    assert esc3 is not None and esc3["escape_type"] == "E3_BOTTOM_SNAP"
+
+    # 5. 波段状态机：FLAT 期绝不发射卖点/受阻点；12-24 逃逸买入，12-25 强势洗盘不误报 [阻]/[减1/2]
+    merged = []
+    vwaps, v3c, v5c, v20c, obvs, maobvs = [], [], [], [], [], []
+    base_ts = 1797816600.0
+    # Day 1 (12-23): 下跌/弱势（FLAT 状态不应出现任何 [阻]/[减1/2]/[清仓]）
+    for m in range(20):
+        px = 12.10 - m * 0.01
+        merged.append(IntradayBar(ts=base_ts + m * 60, date="2026-12-23", hhmm=f"{13 + m // 60:02d}:{m % 60:02d}", open=px, high=px + 0.05, low=px - 0.05, close=px, volume=10000.0, amount=px * 10000.0))
+        vwaps.append(12.25); v3c.append(12.22); v5c.append(12.20); v20c.append(12.26)
+        obvs.append(100.0); maobvs.append(200.0)
+    # Day 2 (12-24): 早盘砸坑 11.66，尾盘 14:40 拉起收复 12.31
+    for m in range(20):
+        hh = 14
+        mm = 25 + m
+        lo = 11.66 if m == 0 else 12.25
+        px = 11.80 if m == 0 else 12.31
+        merged.append(IntradayBar(ts=base_ts + 86400 + m * 60, date="2026-12-24", hhmm=f"{hh:02d}:{mm:02d}", open=12.19, high=12.40, low=lo, close=px, volume=50000.0, amount=px * 50000.0))
+        vwaps.append(12.14); v3c.append(12.22); v5c.append(12.19); v20c.append(12.25)
+        obvs.append(500.0); maobvs.append(300.0)
+    # Day 3 (12-25): 大涨强势洗盘（VW 上倾、OBV>MAOBV、远在 3V 上方），小回踩绝不误报 [阻]/[减1/2]
+    for m in range(20):
+        vw_i = 12.80 + m * 0.02
+        px = vw_i - 0.04 if m in (8, 9, 12, 13) else vw_i + 0.15
+        merged.append(IntradayBar(ts=base_ts + 172800 + m * 60, date="2026-12-25", hhmm=f"10:{10 + m:02d}", open=12.40, high=vw_i + 0.2, low=12.40, close=px, volume=40000.0, amount=px * 40000.0))
+        vwaps.append(vw_i); v3c.append(12.45); v5c.append(12.40); v20c.append(12.38)
+        obvs.append(900.0); maobvs.append(500.0)
+
+    daily = DailyContext(
+        code="002645", is_valid=True,
+        daily_positioning_by_date={
+            "2026-12-23": {"ma5_prev": 12.16, "ma10_prev": 12.18, "ma20_prev": 12.28, "ma_spread_pct": 1.06, "ma20_slope_5d_pct": -0.65, "bias20_prev_pct": 0.2, "prev_close": 12.32, "avg_vol_5d": 100000.0, "td_sell": 0, "td_buy": 0, "zone": "MID_TREND"},
+            "2026-12-24": {"ma5_prev": 12.14, "ma10_prev": 12.18, "ma20_prev": 12.27, "ma_spread_pct": 1.04, "ma20_slope_5d_pct": -0.64, "bias20_prev_pct": -1.39, "prev_close": 12.10, "avg_vol_5d": 100000.0, "td_sell": 1, "td_buy": 0, "zone": "MID_TREND"},
+            "2026-12-25": {"ma5_prev": 12.18, "ma10_prev": 12.18, "ma20_prev": 12.27, "ma_spread_pct": 0.78, "ma20_slope_5d_pct": -0.43, "bias20_prev_pct": 0.30, "prev_close": 12.31, "avg_vol_5d": 100000.0, "td_sell": 2, "td_buy": 0, "zone": "MID_TREND"},
+        },
+    )
+    sigs, _arrows, evs, summary = simulate_vwap_wave_signals(
+        merged, vwaps, v3c, v5c, v20c, obvs, maobvs, daily=daily, code="002645",
+    )
+    assert len(evs) == 1 and evs[0]["entry_date"] == "2026-12-24"
+    assert not any(s["kind"] in ("REJECT", "SELL_S1", "SELL_S2") for s in sigs)
+    assert summary["count"] == 1
+
+
+
 
 
 

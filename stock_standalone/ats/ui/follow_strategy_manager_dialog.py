@@ -89,7 +89,10 @@ from ats.execution_follow.position_manager import (
     FollowPositionManager,
 )
 from ats.execution_follow.ramdisk_tdx_feed import RamdiskTdxDataFeed
-from ats.execution_follow.replay_evaluator import run_replay_scorecard
+from ats.execution_follow.replay_evaluator import (
+    run_pendulum_escape_watchlist_replay,
+    run_replay_scorecard,
+)
 from ats.execution_follow.strategy_base import StrategyRegistry, get_strategy_registry
 
 logger = logging.getLogger("ats.follow_strategy_ui")
@@ -785,11 +788,14 @@ class MiniMultiDayVWAPWidget(QWidget):
             tdb = int(self._payload.get("td_buy", 0) or 0)
             rc = int(self._payload.get("vwap_reject_count", 0) or 0)
             lhc = int(self._payload.get("lower_high_count", 0) or 0)
+            esc_sum = self._payload.get("escape_summary") or {}
+            esc_cnt = int(esc_sum.get("count", 0) or 0)
+            esc_txt = f"  逃逸:{esc_cnt}次" if esc_cnt > 0 else ""
             zoom_txt = f"  |  🔍视口:{n}/{total_n}根(拖拽平移·右键复原)" if is_zoomed else "  |  滚轮缩放·双击放大(X)"
             extra = f"  |  {self._summary_banner}" if self._summary_banner else ""
             period_tag = f" [{self._period_label}]" if self._period_label else ""
             badge = (
-                f"{code} {name}{period_tag}  |  换手:{turn:.2f}%({vt:.2f}x)  受阻:{rc}  高点下移:{lhc}  TD买:{tdb} 卖:{tds}"
+                f"{code} {name}{period_tag}  |  换手:{turn:.2f}%({vt:.2f}x)  受阻:{rc}  高点下移:{lhc}  TD买:{tdb} 卖:{tds}{esc_txt}"
                 f"{extra}{zoom_txt}"
             )
             p.setPen(QColor("#cbd5e1"))
@@ -1239,6 +1245,8 @@ class FollowStrategyManagerDialog(QWidget):
         self.btn_mode = QPushButton("🌅 尾盘模式")
         self.btn_params = QPushButton("⚙️ 参数热调")
         self.btn_replay = QPushButton("📊 历史回放")
+        self.btn_escape_replay = QPushButton("🎯 逃逸回放")
+        self.btn_escape_replay.setToolTip("批量回放当前池近20日「钟摆逃逸」异动信号，统计 T+1 冲高与波段胜率")
         self.chk_show_obs = QCheckBox("小仓观察(<=100)")
         self.chk_show_obs.setChecked(True)
         self.chk_on_top = QCheckBox("📌置顶")
@@ -1256,13 +1264,14 @@ class FollowStrategyManagerDialog(QWidget):
         self.btn_mode.clicked.connect(self._on_toggle_entry_mode)
         self.btn_params.clicked.connect(self._on_open_params)
         self.btn_replay.clicked.connect(self._on_run_replay)
+        self.btn_escape_replay.clicked.connect(self._on_run_escape_replay)
         self.chk_show_obs.toggled.connect(lambda _v: self.refresh_async())
         self.chk_on_top.toggled.connect(self._on_stays_on_top_toggled)
         self.spin_interval.valueChanged.connect(self._on_interval_changed)
 
         for w in (
             self.btn_import, self.btn_paste, self.btn_add, self.btn_mode,
-            self.btn_params, self.btn_replay, self.spin_interval,
+            self.btn_params, self.btn_replay, self.btn_escape_replay, self.spin_interval,
             self.chk_show_obs, self.chk_on_top,
         ):
             top.addWidget(w)
@@ -1362,6 +1371,7 @@ class FollowStrategyManagerDialog(QWidget):
         self.tbl_replay = QTableWidget(0, 8)
         self.tbl_replay.setHorizontalHeaderLabels(["代码", "名称", "买入日", "实盘盈亏", "策略首报", "首报规则", "策略盈亏", "净改善"])
         self.tbl_replay.horizontalHeader().setStretchLastSection(True)
+        self.tbl_replay.cellClicked.connect(self._on_replay_row_clicked)
         rl.addWidget(self.tbl_replay, 1)
         self.tabs.addTab(rep_w, "📊 历史成交回放诊断与迭代评分卡")
 
@@ -2061,10 +2071,67 @@ class FollowStrategyManagerDialog(QWidget):
 
         threading.Thread(target=_work, name="FollowReplayWorker", daemon=True).start()
 
+    def _on_replay_row_clicked(self, row: int, _col: int) -> None:
+        it = self.tbl_replay.item(row, 0)
+        if it is None:
+            return
+        code = norm_code6(it.text())
+        if code:
+            self.focus_code(code)
+            self.tabs.setCurrentIndex(0)
+
+    def _on_run_escape_replay(self) -> None:
+        if self._replay_running:
+            return
+        codes = [r["code"] for r in self._last_rows if r.get("code")]
+        if not codes:
+            codes = [p.code for p in self._pos_mgr.list_positions(include_closed=False, include_observers=True)]
+        if not codes:
+            QMessageBox.information(self, "提示", "当前监控池为空，请先导入/登记观察股。")
+            return
+        self._replay_running = True
+        self.lbl_replay_summary.setText(f"⏳ 正在对 {len(codes)} 只标的执行近 20 日「钟摆逃逸」异动统计回放...")
+        self.tabs.setCurrentIndex(1)
+
+        def _work() -> None:
+            try:
+                res = run_pendulum_escape_watchlist_replay(codes, feed=self._feed, days=20)
+                self._sig_replay_ready.emit(res)
+            except Exception as exc:
+                self._sig_replay_ready.emit({"error": str(exc)})
+            finally:
+                self._replay_running = False
+
+        threading.Thread(target=_work, name="FollowEscapeReplay", daemon=True).start()
+
     def _apply_replay_summary(self, res: Dict[str, Any]) -> None:
         if res.get("error"):
             self.lbl_replay_summary.setText(f"❌ 回放失败: {res['error']}")
             return
+        if res.get("mode") == "pendulum_escape":
+            self.tbl_replay.setHorizontalHeaderLabels(["代码", "名称", "触发日/时", "形态(评分)", "触发价", "T+1最高%", "波段盈亏%", "退出/原因"])
+            self.lbl_replay_summary.setText(
+                f"🎯 钟摆逃逸统计 ({res.get('codes_count', 0)}股 × {res.get('days', 20)}日) | "
+                f"捕获 {res.get('total_signals', 0)} 次 | 胜率 {res.get('win_rate_pct', 0.0):.1f}% | "
+                f"T+1冲高均 {res.get('avg_t1_high_pct', 0.0):+.2f}% | 波段均盈 {res.get('avg_wave_pnl_pct', 0.0):+.2f}% "
+                f"(点击任意行跳回结构图)"
+            )
+            evs = res.get("events") or []
+            self.tbl_replay.setRowCount(len(evs))
+            for i, e in enumerate(evs):
+                vals = [
+                    e.get("code", ""), e.get("name", ""),
+                    f"{e.get('entry_date', '')} {e.get('entry_hhmm', '')}",
+                    f"{e.get('title', '')}({e.get('score', 0)})",
+                    f"{float(e.get('entry_price', 0.0)):.2f}",
+                    f"{float(e.get('t1_high_pct', 0.0)):+.2f}%",
+                    f"{float(e.get('wave_pnl_pct', 0.0)):+.2f}%",
+                    str(e.get("exit_reason", "")),
+                ]
+                for j, v in enumerate(vals):
+                    self.tbl_replay.setItem(i, j, QTableWidgetItem(str(v)))
+            return
+        self.tbl_replay.setHorizontalHeaderLabels(["代码", "名称", "买入日", "实盘盈亏", "策略首报", "首报规则", "策略盈亏", "净改善"])
         self.lbl_replay_summary.setText(
             f"覆盖 {res.get('covered_trips', 0)}/{res.get('total_trips', 0)} 笔 | "
             f"实盘:{res.get('actual_pnl_total', 0):+,.0f}元 | "

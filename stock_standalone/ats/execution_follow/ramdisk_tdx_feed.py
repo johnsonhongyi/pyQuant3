@@ -300,6 +300,86 @@ def build_daily_context_from_df(
         for d, a, v in zip(date_strs[-25:], amts[-25:], vols[-25:])
     ]
 
+    # 严格因果的逐日日线定位快照（仅使用 <= i-1 的已完成日线，杜绝未来函数）
+    pos_map: Dict[str, Dict[str, Any]] = {}
+    try:
+        df_c = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
+        df_h = pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float)
+        df_l = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
+        df_v = pd.to_numeric(df["vol"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        df_m5 = (
+            pd.to_numeric(df["ma5d"], errors="coerce").to_numpy(dtype=float)
+            if "ma5d" in df.columns
+            else pd.Series(df_c).rolling(5, min_periods=1).mean().to_numpy(dtype=float)
+        )
+        df_m10 = (
+            pd.to_numeric(df["ma10d"], errors="coerce").to_numpy(dtype=float)
+            if "ma10d" in df.columns
+            else pd.Series(df_c).rolling(10, min_periods=1).mean().to_numpy(dtype=float)
+        )
+        df_m20 = (
+            pd.to_numeric(df["ma20d"], errors="coerce").to_numpy(dtype=float)
+            if "ma20d" in df.columns
+            else pd.Series(df_c).rolling(20, min_periods=1).mean().to_numpy(dtype=float)
+        )
+        df_tdb = (
+            pd.to_numeric(df["td_buy"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            if "td_buy" in df.columns
+            else np.zeros(len(df), dtype=float)
+        )
+        df_tds = (
+            pd.to_numeric(df["td_sell"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            if "td_sell" in df.columns
+            else np.zeros(len(df), dtype=float)
+        )
+        df_dates = df["_date_str"].tolist()
+        n_df = len(df_dates)
+        # 检查 df_v 与 vols 单位是否一致（以 hist 末端为准）
+        start_i = max(1, n_df - 32)
+        for i in range(start_i, n_df):
+            ds_i = str(df_dates[i])
+            if not ds_i:
+                continue
+            m5_p = float(df_m5[i - 1]) if np.isfinite(df_m5[i - 1]) and df_m5[i - 1] > 0 else float(df_c[i - 1])
+            m10_p = float(df_m10[i - 1]) if np.isfinite(df_m10[i - 1]) and df_m10[i - 1] > 0 else m5_p
+            m20_p = float(df_m20[i - 1]) if np.isfinite(df_m20[i - 1]) and df_m20[i - 1] > 0 else m10_p
+            m20_6 = float(df_m20[max(0, i - 6)]) if np.isfinite(df_m20[max(0, i - 6)]) and df_m20[max(0, i - 6)] > 0 else m20_p
+            c_p = float(df_c[i - 1]) if np.isfinite(df_c[i - 1]) and df_c[i - 1] > 0 else m20_p
+            ma_spr = (max(m5_p, m10_p, m20_p) - min(m5_p, m10_p, m20_p)) / max(m20_p, 1e-6) * 100.0
+            m20_slp = (m20_p / max(m20_6, 1e-6) - 1.0) * 100.0
+            b20_p = (c_p / max(m20_p, 1e-6) - 1.0) * 100.0
+            avg_v5_p = float(np.nanmean(df_v[max(0, i - 5):i])) if i > 0 else 0.0
+            ph5 = float(np.nanmax(df_h[max(0, i - 5):i])) if i > 0 else c_p
+            pl5 = float(np.nanmin(df_l[max(0, i - 5):i])) if i > 0 else c_p
+            tdb_p = int(round(df_tdb[i - 1]))
+            tds_p = int(round(df_tds[i - 1]))
+            if tds_p >= 7 or b20_p >= 8.0:
+                z_i = DAILY_ZONE_HIGH_EXHAUSTION
+            elif m20_slp <= -2.5 and b20_p <= -3.5:
+                z_i = DAILY_ZONE_BEAR_PRESSURE
+            elif tdb_p >= 5 or b20_p <= -3.5:
+                z_i = DAILY_ZONE_LOW_REVERSAL
+            else:
+                z_i = DAILY_ZONE_MID_TREND
+            pos_map[ds_i] = {
+                "ma5_prev": round(m5_p, 3),
+                "ma10_prev": round(m10_p, 3),
+                "ma20_prev": round(m20_p, 3),
+                "ma_spread_pct": round(ma_spr, 2),
+                "ma20_slope_5d_pct": round(m20_slp, 2),
+                "bias20_prev_pct": round(b20_p, 2),
+                "avg_vol_5d": round(avg_v5_p, 1),
+                "prev_high_5d": round(ph5, 3),
+                "prev_low_5d": round(pl5, 3),
+                "prev_close": round(c_p, 3),
+                "td_buy": tdb_p,
+                "td_sell": tds_p,
+                "zone": z_i,
+                "entry_allowed": bool(tds_p < 7 and b20_p <= 7.5),
+            }
+    except Exception:
+        pos_map = {}
+
     zone = _classify_daily_zone(
         last_close=prev_c, ma5=ma5, ma10=ma10, ma20=ma20,
         ch_slope_deg=ch_slope_deg, ch_upper=ch_upper, ch_lower=ch_lower,
@@ -331,6 +411,7 @@ def build_daily_context_from_df(
         hist_pv_by_k=hist_pv_by_k,
         hist_vol_by_k=hist_vol_by_k,
         recent_days_pv_vol=recent_days_pv_vol,
+        daily_positioning_by_date=pos_map,
         prev_close=round(prev_c, 3),
         prev_high=round(prev_h, 3),
         prev_low=round(prev_l, 3),

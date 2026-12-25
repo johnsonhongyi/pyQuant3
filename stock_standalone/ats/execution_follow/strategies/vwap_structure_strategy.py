@@ -37,6 +37,10 @@ from ats.execution_follow.contracts import (
     is_wide_limit_board,
     round_sell_shares,
 )
+from ats.execution_follow.pendulum_escape import (
+    detect_pendulum_escape_bar,
+    is_strong_uptrend_pullback_shield,
+)
 from ats.execution_follow.strategy_base import BaseFollowStrategy
 
 
@@ -250,6 +254,42 @@ class VWAPMultiDayStructureStrategy(BaseFollowStrategy):
                 timestamp=now_ts,
             )
 
+        # 3.5 B_ESC_*: 钟摆逃逸异动捕捉（黄金坑逃逸 / 粘合突破 / 低位反包）
+        d_info = (daily.daily_positioning_by_date.get(feat.trade_date) if (daily and daily.daily_positioning_by_date) else None)
+        hhmm_s = f"{feat.hhmm_int // 100:02d}:{feat.hhmm_int % 100:02d}" if feat.hhmm_int > 0 else "14:30"
+        esc = detect_pendulum_escape_bar(
+            price=feat.price,
+            day_high=feat.high or feat.price,
+            day_low=feat.low or feat.price,
+            vw=feat.vw_today,
+            v3=feat.v3,
+            v5=feat.v5,
+            v20=feat.v20,
+            vw_slope_pct=feat.vw_slope_15m,
+            obv=feat.obv_val,
+            maobv=feat.maobv_val,
+            hhmm=hhmm_s,
+            vol_ratio=feat.virtual_turnover_ratio,
+            d_info=d_info,
+            allow_intraday_strong=True,
+        )
+        if esc is not None:
+            in_tail = int(p["tail_start_hhmm"]) <= feat.hhmm_int <= int(p["tail_end_hhmm"])
+            is_all_day = str(p["entry_mode"]) == "all_day"
+            act = ACT_BUY_TRIGGER if (in_tail or is_all_day or esc["score"] >= 82) else ACT_BUY_SETUP
+            urg = URG_P1 if act == ACT_BUY_TRIGGER else URG_P2
+            return StrategySignal(
+                code=feat.code, strategy_id=self.strategy_id,
+                action=act, urgency=urg,
+                trigger_price=feat.price,
+                invalidation_price=float(esc["invalidation_price"] or 0.0),
+                rule_id=f"B_ESC_{esc['escape_type']}",
+                rule_tag=f"{esc['label']}({esc['score']})",
+                reason_cn=f"{esc['title']}({esc['score']}分): {esc['reason_cn']}",
+                evidence=feat.to_summary_dict(),
+                timestamp=now_ts,
+            )
+
         # 未满足启动但也不触发否决
         missing = []
         if not above_band:
@@ -436,8 +476,13 @@ class VWAPMultiDayStructureStrategy(BaseFollowStrategy):
                 timestamp=now_ts,
             )
 
-        # 4. S1_VWAP_REJECT_EXHAUST：缩量反抽 VWAP 受阻力竭减半（002129 12-22 双黄圈，提前 1.5 天止血！）
-        if below_vw and (
+        # 4. S1_VWAP_REJECT_EXHAUST：缩量反抽 VWAP 受阻力竭减半（强势突破洗盘盾保护上升洗盘）
+        strong_shield = is_strong_uptrend_pullback_shield(
+            price=feat.price, vw=feat.vw_today, v3=feat.v3,
+            prev_close=feat.prev_close, vw_slope_pct=feat.vw_slope_15m,
+            obv=feat.obv_val, maobv=feat.maobv_val,
+        )
+        if below_vw and not strong_shield and (
             feat.vwap_reject_count >= int(p["reject_reduce_count"])
             or (feat.vwap_reject_count >= 1 and feat.lower_high_count >= 2 and feat.obv_below_maobv)
             or (feat.vwap_reject_count >= 1 and feat.rebound_vol_ratio < 0.75 and feat.vw_slope_15m <= -0.04)
