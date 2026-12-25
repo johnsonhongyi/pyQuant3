@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -197,17 +198,98 @@ def _layout_config_path() -> Path:
         return Path(tempfile.gettempdir()) / "command_center_layout.json"
 
 
-def _num_item(val: float, fmt: str = "{:.2f}", color: Optional[QColor] = None) -> QTableWidgetItem:
-    it = QTableWidgetItem(fmt.format(val))
+_UNSET = object()
+_MISSING_TEXTS = frozenset({"", "-", "--", "---", "--:--:--", "null", "None", "N/A"})
+_HOLD_STATUS_RANK = {
+    "STOP_LOSS": 0,
+    "TAKE_PROFIT": 1,
+    "T0_LOCKED": 2,
+    "HOLD": 3,
+}
+_BUY_GATE_RANK = {
+    "BLOCK": 0,
+    "WARN": 1,
+    "ALLOW": 2,
+}
+_ROUTE_GATE_RANK = {
+    "BLOCK_TRAP": 0,
+    "DOWNWEIGHT": 1,
+    "ALLOW": 2,
+}
+
+
+def _clean_float(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(fv) or math.isinf(fv):
+        return None
+    return fv
+
+
+class _CommandSortItem(QTableWidgetItem):
+    """作战台全列强类型排序项：支持数值/元组/排名/日期/文本精确比较，空值在升/降序下均沉底。"""
+
+    def __init__(self, text: str, sort_key: Any = None):
+        super().__init__(str(text))
+        self._sort_key = sort_key
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if not isinstance(other, _CommandSortItem):
+            return self.text() < other.text()
+        tbl = self.tableWidget() or other.tableWidget()
+        is_desc = False
+        if tbl is not None:
+            hdr = tbl.horizontalHeader()
+            if hdr is not None:
+                is_desc = hdr.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+
+        a = self._sort_key
+        b = other._sort_key
+        a_empty = a is None
+        b_empty = b is None
+        if a_empty != b_empty:
+            return a_empty if is_desc else b_empty
+        if a_empty and b_empty:
+            return self.text() < other.text()
+        if a == b:
+            return self.text() < other.text()
+        if type(a) is type(b):
+            return a < b
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return float(a) < float(b)
+        return str(a) < str(b)
+
+
+def _num_item(val: Optional[float], fmt: str = "{:.2f}", color: Optional[QColor] = None) -> _CommandSortItem:
+    fv = _clean_float(val)
+    if fv is None:
+        it = _CommandSortItem("-", sort_key=None)
+        it.setData(Qt.ItemDataRole.UserRole, None)
+    else:
+        it = _CommandSortItem(fmt.format(fv), sort_key=fv)
+        it.setData(Qt.ItemDataRole.UserRole, fv)
     it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-    it.setData(Qt.ItemDataRole.UserRole, float(val))
     if color is not None:
         it.setForeground(QBrush(color))
     return it
 
 
-def _txt_item(text: str, color: Optional[QColor] = None, user_data: Any = None) -> QTableWidgetItem:
-    it = QTableWidgetItem(str(text))
+def _txt_item(
+    text: str,
+    color: Optional[QColor] = None,
+    user_data: Any = None,
+    sort_key: Any = _UNSET,
+) -> _CommandSortItem:
+    s = str(text)
+    if sort_key is _UNSET:
+        key = None if s.strip() in _MISSING_TEXTS else s.strip()
+    else:
+        key = sort_key
+    it = _CommandSortItem(s, sort_key=key)
     if color is not None:
         it.setForeground(QBrush(color))
     if user_data is not None:
@@ -368,6 +450,7 @@ class CommandCenterDialog(QWidget):
         self._last_guidance_text: str = ""
         self._table_user_customized: Dict[str, bool] = {}
         self._table_auto_fitted: Dict[str, bool] = {}
+        self._table_sort_state: Dict[str, Optional[tuple[int, Qt.SortOrder]]] = {}
         self._key_nav_filters: List[_CommandTableKeyNavFilter] = []
         self._last_payload: Dict[str, Any] = {}
 
@@ -449,6 +532,7 @@ class CommandCenterDialog(QWidget):
             QTableWidget { background-color: #131a24; color: #e2e8f0; gridline-color: #1f2937; selection-background-color: #1e3a5f; font-size: 9pt; }
             QTableWidget::item { padding: 0px 3px; }
             QHeaderView::section { background-color: #1a2332; color: #94a3b8; border: 1px solid #263242; padding: 2px 3px; font-size: 8.5pt; }
+            QHeaderView::section:hover { background-color: #243247; color: #e2e8f0; }
             QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 10px; }
             QPushButton:hover { background-color: #334155; }
             QLineEdit, QComboBox { background-color: #131a24; color: #e2e8f0; border: 1px solid #334155; border-radius: 3px; padding: 2px 6px; }
@@ -607,6 +691,11 @@ class CommandCenterDialog(QWidget):
         hdr.setMinimumSectionSize(32)
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         hdr.setStretchLastSection(True)
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(True)
+        hdr.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        hdr.setToolTip("点击表头升/降序排序；右键表头可恢复默认排序或适配列宽")
+        tbl.setSortingEnabled(False)
         return tbl
 
     def _bind_stock_table_interactions(self, tbl: QTableWidget, code_col: int, name_col: int) -> None:
@@ -869,8 +958,24 @@ class CommandCenterDialog(QWidget):
         if not self._status_revert_timer.isActive():
             self.lbl_guidance.setText(guidance_txt)
 
+    def _finish_table_render(self, tbl: QTableWidget, name: str, code_col: int, saved: Dict[str, Any]) -> None:
+        hdr = tbl.horizontalHeader()
+        sort_state = self._table_sort_state.get(name)
+        hdr.blockSignals(True)
+        try:
+            if sort_state is not None and 0 <= sort_state[0] < tbl.columnCount():
+                hdr.setSortIndicator(sort_state[0], sort_state[1])
+            else:
+                hdr.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+            hdr.setSortIndicatorShown(True)
+            tbl.setSortingEnabled(True)
+        finally:
+            hdr.blockSignals(False)
+        self._restore_table_state(tbl, code_col, saved)
+
     def _render_holdings(self, rows: List[Dict[str, Any]]) -> None:
         saved = self._capture_table_state(self.tbl_holdings, 1)
+        self.tbl_holdings.setSortingEnabled(False)
         self.tbl_holdings.setRowCount(len(rows))
         sl_cnt = sum(1 for r in rows if r["status_code"] == "STOP_LOSS")
         tp_cnt = sum(1 for r in rows if r["status_code"] == "TAKE_PROFIT")
@@ -883,16 +988,24 @@ class CommandCenterDialog(QWidget):
             st_col = _C_RED if sc == "STOP_LOSS" else (_C_YELLOW if sc == "TAKE_PROFIT" else (_C_CYAN if sc == "T0_LOCKED" else _C_GREEN))
             pnl = float(r.get("pnl_pct") or 0.0)
             p_col = _C_RED if pnl > 0 else (_C_GREEN if pnl < 0 else _C_GRAY)
+            code_raw = str(r.get("code", "")).strip()
+            code_key = code_raw.zfill(6) if code_raw.isdigit() else (code_raw or None)
+            max_pnl = _clean_float(r.get("max_pnl_pct"))
+            giveback = _clean_float(r.get("giveback_pct"))
+            max_v = 0.0 if max_pnl is None else max_pnl
+            gb_v = 0.0 if giveback is None else giveback
+            peak_key = (max_v, -gb_v) if (max_pnl is not None or giveback is not None) else None
+            st_txt = str(r.get("status_label", ""))
+            st_key = (_HOLD_STATUS_RANK.get(sc, 9), st_txt)
             self.tbl_holdings.setItem(i, 0, _txt_item(r.get("source_label", ""), _C_GRAY))
-            self.tbl_holdings.setItem(i, 1, _txt_item(r.get("code", ""), _C_CYAN))
+            self.tbl_holdings.setItem(i, 1, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
             self.tbl_holdings.setItem(i, 2, _txt_item(r.get("name", ""), _C_WHITE))
             self.tbl_holdings.setItem(i, 3, _txt_item(r.get("buy_date", "") or "-", _C_GRAY))
             self.tbl_holdings.setItem(i, 4, _num_item(float(r.get("cost_price") or 0.0)))
             self.tbl_holdings.setItem(i, 5, _num_item(float(r.get("current_price") or 0.0)))
             self.tbl_holdings.setItem(i, 6, _num_item(pnl, "{:+.2f}%", p_col))
-            self.tbl_holdings.setItem(i, 7, _txt_item(f"+{r.get('max_pnl_pct',0):.1f}% / -{r.get('giveback_pct',0):.1f}%", _C_GRAY))
-            st_txt = str(r.get("status_label", ""))
-            st_it = _txt_item(st_txt, st_col)
+            self.tbl_holdings.setItem(i, 7, _txt_item(f"+{max_v:.1f}% / -{gb_v:.1f}%", _C_GRAY, sort_key=peak_key))
+            st_it = _txt_item(st_txt, st_col, sort_key=st_key)
             st_it.setToolTip(st_txt)
             self.tbl_holdings.setItem(i, 8, st_it)
             inv = float(r.get("invalid_price") or 0.0)
@@ -901,10 +1014,11 @@ class CommandCenterDialog(QWidget):
             hint_it = _txt_item(hint_txt, _C_WHITE)
             hint_it.setToolTip(hint_txt)
             self.tbl_holdings.setItem(i, 9, hint_it)
-        self._restore_table_state(self.tbl_holdings, 1, saved)
+        self._finish_table_render(self.tbl_holdings, "holdings", 1, saved)
 
     def _render_buyable(self, data: Dict[str, Any]) -> None:
         saved = self._capture_table_state(self.tbl_buyable, 0)
+        self.tbl_buyable.setSortingEnabled(False)
         rows = data.get("rows") or []
         self.tbl_buyable.setRowCount(len(rows))
         allowed = int(data.get("allowed_count") or 0)
@@ -919,31 +1033,41 @@ class CommandCenterDialog(QWidget):
             g_txt = "✅放行" if gs == "ALLOW" else ("⚠轻仓" if gs == "WARN" else "🚫拦截")
             dp = float(r.get("day_pct") or 0.0)
             pt = float(r.get("post_trigger_pct") or 0.0)
-            self.tbl_buyable.setItem(i, 0, _txt_item(r.get("code", ""), _C_CYAN))
+            code_raw = str(r.get("code", "")).strip()
+            code_key = code_raw.zfill(6) if code_raw.isdigit() else (code_raw or None)
+            b_status = str(r.get("buyable_status", ""))
+            room = _clean_float(r.get("room_to_limit_pct"))
+            room_v = 0.0 if room is None else room
+            buy_key = (1 if b_status == "可买" else 0, room_v)
+            gate_key = (_BUY_GATE_RANK.get(gs, -1), g_txt)
+            self.tbl_buyable.setItem(i, 0, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
             self.tbl_buyable.setItem(i, 1, _txt_item(r.get("name", ""), _C_WHITE))
             self.tbl_buyable.setItem(i, 2, _txt_item(r.get("buy_style", ""), _C_YELLOW))
-            self.tbl_buyable.setItem(i, 3, _txt_item(f"{r.get('buyable_status','')} ({r.get('room_to_limit_pct',0):.1f}%)", _C_GREEN if r.get("buyable_status") == "可买" else _C_RED))
+            self.tbl_buyable.setItem(i, 3, _txt_item(f"{b_status} ({room_v:.1f}%)", _C_GREEN if b_status == "可买" else _C_RED, sort_key=buy_key))
             self.tbl_buyable.setItem(i, 4, _num_item(float(r.get("trigger_price") or 0.0)))
             self.tbl_buyable.setItem(i, 5, _num_item(float(r.get("current_price") or 0.0)))
             self.tbl_buyable.setItem(i, 6, _num_item(dp, "{:+.2f}%", _C_RED if dp > 0 else _C_GREEN))
             self.tbl_buyable.setItem(i, 7, _num_item(float(r.get("vwap_bias_pct") or 0.0), "{:+.2f}%"))
             self.tbl_buyable.setItem(i, 8, _num_item(pt, "{:+.2f}%", _C_RED if pt > 0 else _C_GREEN))
             self.tbl_buyable.setItem(i, 9, _num_item(float(r.get("invalid_price") or 0.0)))
-            self.tbl_buyable.setItem(i, 10, _txt_item(g_txt, g_col))
+            self.tbl_buyable.setItem(i, 10, _txt_item(g_txt, g_col, sort_key=gate_key))
             rsn_txt = f"{r.get('gate_reason','')} | {r.get('reason','')}"
             rsn_it = _txt_item(rsn_txt, _C_GRAY)
             rsn_it.setToolTip(rsn_txt)
             self.tbl_buyable.setItem(i, 11, rsn_it)
-        self._restore_table_state(self.tbl_buyable, 0, saved)
+        self._finish_table_render(self.tbl_buyable, "buyable", 0, saved)
 
     def _render_routes(self, rows: List[Dict[str, Any]]) -> None:
+        saved = self._capture_table_state(self.tbl_routes, 0)
+        self.tbl_routes.setSortingEnabled(False)
         self.tbl_routes.setRowCount(len(rows))
         for i, r in enumerate(rows):
             gt = r.get("auto_gate", "")
             g_col = _C_GREEN if gt == "ALLOW" else (_C_RED if gt == "BLOCK_TRAP" else _C_YELLOW)
             g_txt = "✅放行" if gt == "ALLOW" else ("🚫诱多封禁" if gt == "BLOCK_TRAP" else "⚠降权")
             t1c = float(r.get("avg_t1_close") or 0.0)
-            t3c = r.get("avg_t3_close")
+            t3c = _clean_float(r.get("avg_t3_close"))
+            gate_key = (_ROUTE_GATE_RANK.get(gt, -1), g_txt)
             self.tbl_routes.setItem(i, 0, _txt_item(r.get("route_id", ""), _C_GRAY))
             self.tbl_routes.setItem(i, 1, _txt_item(r.get("label_cn", ""), _C_WHITE))
             self.tbl_routes.setItem(i, 2, _num_item(float(r.get("sample_count") or 0), "{:.0f}"))
@@ -954,11 +1078,13 @@ class CommandCenterDialog(QWidget):
             self.tbl_routes.setItem(i, 7, _num_item(float(r.get("avg_t1_open") or 0), "{:+.2f}%"))
             self.tbl_routes.setItem(i, 8, _num_item(float(r.get("avg_t1_high") or 0), "{:+.2f}%"))
             self.tbl_routes.setItem(i, 9, _num_item(t1c, "{:+.2f}%", _C_RED if t1c > 0 else _C_GREEN))
-            self.tbl_routes.setItem(i, 10, _txt_item(f"{t3c:+.2f}%" if t3c is not None else "-", _C_GRAY))
-            self.tbl_routes.setItem(i, 11, _txt_item(g_txt, g_col))
+            self.tbl_routes.setItem(i, 10, _num_item(t3c, "{:+.2f}%", _C_GRAY))
+            self.tbl_routes.setItem(i, 11, _txt_item(g_txt, g_col, sort_key=gate_key))
+        self._finish_table_render(self.tbl_routes, "routes", 0, saved)
 
     def _render_alerts(self, rows: List[Dict[str, Any]]) -> None:
         saved = self._capture_table_state(self.tbl_alerts, 2)
+        self.tbl_alerts.setSortingEnabled(False)
         self.tbl_alerts.setRowCount(len(rows))
         for i, r in enumerate(rows):
             ds = str(r.get("delivery_status") or "")
@@ -966,9 +1092,19 @@ class CommandCenterDialog(QWidget):
             tier = str(r.get("priority_tier") or "P2_WATCH")
             t_col = _C_RED if tier == "P0_PROTECT" else (_C_GREEN if tier == "P1_ACTION" else _C_GRAY)
             pp = float(r.get("post_pct") or 0.0)
-            self.tbl_alerts.setItem(i, 0, _txt_item(r.get("time_str", ""), _C_GRAY))
+            time_str = str(r.get("time_str", "") or "")
+            trade_date = str(r.get("trade_date", "") or "")
+            ts_val = _clean_float(r.get("ts"))
+            ts_v = ts_val if (ts_val is not None and ts_val > 0.0) else 0.0
+            time_key = (ts_v, time_str) if (ts_v > 0.0 or time_str.strip() not in _MISSING_TEXTS) else None
+            t_it = _txt_item(time_str, _C_GRAY, sort_key=time_key)
+            if trade_date:
+                t_it.setToolTip(f"{trade_date} {time_str}".strip())
+            code_raw = str(r.get("code", "")).strip()
+            code_key = code_raw.zfill(6) if code_raw.isdigit() else (code_raw or None)
+            self.tbl_alerts.setItem(i, 0, t_it)
             self.tbl_alerts.setItem(i, 1, _txt_item(r.get("source", ""), _C_CYAN))
-            self.tbl_alerts.setItem(i, 2, _txt_item(r.get("code", ""), _C_CYAN))
+            self.tbl_alerts.setItem(i, 2, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
             self.tbl_alerts.setItem(i, 3, _txt_item(r.get("name", ""), _C_WHITE))
             self.tbl_alerts.setItem(i, 4, _txt_item(tier, t_col))
             self.tbl_alerts.setItem(i, 5, _num_item(float(r.get("trigger_price") or 0.0)))
@@ -979,7 +1115,7 @@ class CommandCenterDialog(QWidget):
             txt_it = _txt_item(txt, _C_WHITE)
             txt_it.setToolTip(txt)
             self.tbl_alerts.setItem(i, 9, txt_it)
-        self._restore_table_state(self.tbl_alerts, 2, saved)
+        self._finish_table_render(self.tbl_alerts, "alerts", 2, saved)
 
     # ── 交互动作：TDX 剪贴板粘贴 / 文件导入 / 手动登记 ──
     def _on_paste_tdx_clipboard(self) -> None:
@@ -1111,10 +1247,70 @@ class CommandCenterDialog(QWidget):
         if menu is not None:
             menu.exec(self.tbl_alerts.viewport().mapToGlobal(pos))
 
-    # ── 极窄列适配、表头持久化与窗口布局记忆 ──
+    # ── 极窄列适配、表头持久化、排序记忆与窗口布局记忆 ──
+    def _load_sort_states(self) -> None:
+        try:
+            from ats.ui.styles import load_config_node
+
+            raw = load_config_node("table_sort_state", None, config_path=str(self._layout_path))
+            if not isinstance(raw, dict):
+                return
+            tmap = self._table_map()
+            for name, val in raw.items():
+                tbl = tmap.get(name)
+                if tbl is None or not isinstance(val, list) or len(val) != 2:
+                    continue
+                col, order_val = int(val[0]), int(val[1])
+                if 0 <= col < tbl.columnCount() and order_val in (0, 1):
+                    order = Qt.SortOrder.AscendingOrder if order_val == 0 else Qt.SortOrder.DescendingOrder
+                    self._table_sort_state[name] = (col, order)
+        except Exception:
+            pass
+
+    def _apply_sort_indicator(self, tbl: QTableWidget, name: str) -> None:
+        hdr = tbl.horizontalHeader()
+        sort_state = self._table_sort_state.get(name)
+        hdr.blockSignals(True)
+        try:
+            if sort_state is not None and 0 <= sort_state[0] < tbl.columnCount():
+                hdr.setSortIndicator(sort_state[0], sort_state[1])
+            else:
+                hdr.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+            hdr.setSortIndicatorShown(True)
+        finally:
+            hdr.blockSignals(False)
+
+    def _on_table_sort_changed(self, name: str, col: int, order: Qt.SortOrder) -> None:
+        if col >= 0:
+            self._table_sort_state[name] = (int(col), order)
+        else:
+            self._table_sort_state[name] = None
+        if hasattr(self, "_layout_save_timer"):
+            self._layout_save_timer.start()
+
+    def _reset_table_default_sort(self, tbl: QTableWidget, name: str) -> None:
+        self._table_sort_state[name] = None
+        self._apply_sort_indicator(tbl, name)
+        if self._last_payload:
+            self._is_rendering = True
+            try:
+                if name == "holdings":
+                    self._render_holdings(self._last_payload.get("holdings") or [])
+                elif name == "buyable":
+                    self._render_buyable(self._last_payload.get("buyable") or {})
+                elif name == "routes":
+                    self._render_routes((self._last_payload.get("regime") or {}).get("route_stats") or [])
+                elif name == "alerts":
+                    self._render_alerts(self._last_payload.get("alerts") or [])
+            finally:
+                self._is_rendering = False
+        if hasattr(self, "_layout_save_timer"):
+            self._layout_save_timer.start()
+
     def _setup_table_persistence(self) -> None:
         from ats.ui.styles import load_config_node, setup_header_persistence
 
+        self._load_sort_states()
         storage_path = str(self._layout_path)
         for name, tbl in self._table_map().items():
             spec = _TABLE_COL_SPECS[name]
@@ -1145,7 +1341,7 @@ class CommandCenterDialog(QWidget):
                 save_on_change=True,
             )
 
-            # 恢复完成后，若未用户定制且已有数据，执行一次极窄适配
+            # 恢复完成后，覆盖旧版 header.saveState() 中残留的默认排序指示器，并在未定制且有数据时执行一次极窄适配
             flt = getattr(tbl, "_show_event_filter", None)
             if flt is not None:
                 prev_cb = getattr(flt, "restore_callback", None)
@@ -1153,6 +1349,7 @@ class CommandCenterDialog(QWidget):
                 def _restore_then_compact(_prev=prev_cb, _tbl=tbl, _name=name):
                     if callable(_prev):
                         _prev()
+                    self._apply_sort_indicator(_tbl, _name)
                     if (
                         _tbl.rowCount() > 0
                         and not self._table_user_customized.get(_name, False)
@@ -1164,6 +1361,12 @@ class CommandCenterDialog(QWidget):
                 flt.restore_callback = _restore_then_compact
 
             hdr = tbl.horizontalHeader()
+            hdr.setSectionsClickable(True)
+            self._apply_sort_indicator(tbl, name)
+            tbl.setSortingEnabled(True)
+            hdr.sortIndicatorChanged.connect(
+                lambda col, order, _name=name: self._on_table_sort_changed(_name, col, order)
+            )
             hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             hdr.customContextMenuRequested.connect(
                 lambda pos, _tbl=tbl, _name=name: self._show_table_header_menu(_tbl, _name, pos)
@@ -1242,10 +1445,15 @@ class CommandCenterDialog(QWidget):
 
     def _show_table_header_menu(self, tbl: QTableWidget, name: str, pos) -> None:
         menu = QMenu(tbl)
+        act_reset_sort = menu.addAction("↩️ 恢复默认排序")
+        act_reset_sort.setEnabled(self._table_sort_state.get(name) is not None)
+        menu.addSeparator()
         act_auto = menu.addAction("↔️ 自动极窄适配列宽")
         act_reset = menu.addAction("↩️ 恢复默认极窄列宽")
         chosen = menu.exec(tbl.horizontalHeader().mapToGlobal(pos))
-        if chosen is act_auto:
+        if chosen is act_reset_sort:
+            self._reset_table_default_sort(tbl, name)
+        elif chosen is act_auto:
             self._auto_fit_table_compact(tbl, name, save=True)
         elif chosen is act_reset:
             self._reset_table_default_widths(tbl, name, save=True)
@@ -1361,6 +1569,11 @@ class CommandCenterDialog(QWidget):
             v_sizes = self.v_split.sizes()
             if v_sizes and sum(v_sizes) > 0:
                 updates["v_splitter_sizes"] = [int(x) for x in v_sizes]
+            updates["table_sort_state"] = {
+                name: [int(st[0]), int(st[1].value)]
+                for name, st in self._table_sort_state.items()
+                if st is not None
+            }
             save_config_nodes_async(updates, config_path=str(self._layout_path))
             if sync:
                 flush_config_writer(timeout_sec=1.0)

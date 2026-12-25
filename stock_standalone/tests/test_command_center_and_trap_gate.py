@@ -903,3 +903,314 @@ def test_command_center_independent_window_magnetic_dock_and_stats(tmp_path: Pat
     mw_src = Path("ats/ui/main_window.py").read_text(encoding="utf-8")
     assert "def open_command_center(self, cold_start: bool = False):" in mw_src
     assert "cc_dlg.close()" in mw_src
+
+
+def test_command_center_full_column_sorting_and_persistence(tmp_path: Path):
+    from PyQt6.QtCore import Qt
+    from ats.ui.command_center_dialog import CommandCenterDialog
+    from ats.ui.styles import flush_config_writer, load_config_node
+
+    app = _get_qapp()
+    layout_p = tmp_path / "cc_sort_layout.json"
+    ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=tmp_path / "mp.db")
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
+
+    payload = {
+        "regime": {
+            "regime_light": "RED_DEFENSE",
+            "regime_label": "🔴 主杀/诱多防御期",
+            "recent3_big_gain": {"gap_down_rate": 0.45, "kill3_rate": 0.32, "avg_t1_close": -0.9},
+            "action_guidance": "控制仓位",
+            "route_stats": [
+                {
+                    "route_id": "r_a",
+                    "label_cn": "路由A",
+                    "sample_count": 771,
+                    "gap_down_rate": 0.30,
+                    "kill3_rate": 0.16,
+                    "bull_trap_rate": 0.08,
+                    "win_rate": 0.41,
+                    "avg_t1_open": -0.06,
+                    "avg_t1_high": 2.14,
+                    "avg_t1_close": -0.30,
+                    "avg_t3_close": None,
+                    "auto_gate": "DOWNWEIGHT",
+                },
+                {
+                    "route_id": "r_b",
+                    "label_cn": "路由B",
+                    "sample_count": 3013,
+                    "gap_down_rate": 0.49,
+                    "kill3_rate": 0.32,
+                    "bull_trap_rate": 0.09,
+                    "win_rate": 0.32,
+                    "avg_t1_open": -0.63,
+                    "avg_t1_high": 1.69,
+                    "avg_t1_close": -1.29,
+                    "avg_t3_close": -3.95,
+                    "auto_gate": "BLOCK_TRAP",
+                },
+                {
+                    "route_id": "r_c",
+                    "label_cn": "路由C",
+                    "sample_count": 427,
+                    "gap_down_rate": 0.21,
+                    "kill3_rate": 0.10,
+                    "bull_trap_rate": 0.05,
+                    "win_rate": 0.58,
+                    "avg_t1_open": 0.50,
+                    "avg_t1_high": 3.20,
+                    "avg_t1_close": 1.10,
+                    "avg_t3_close": 2.40,
+                    "auto_gate": "ALLOW",
+                },
+            ],
+        },
+        "holdings": [
+            {
+                "source_label": "交易记录",
+                "code": "300014",
+                "name": "亿纬锂能",
+                "buy_date": "2026-12-21",
+                "cost_price": 40.67,
+                "current_price": 40.88,
+                "pnl_pct": 0.52,
+                "max_pnl_pct": 2.1,
+                "giveback_pct": 1.6,
+                "status_code": "HOLD",
+                "status_label": "🟢 结构完好·持有",
+                "action_hint": "站稳结构",
+                "invalid_price": 40.43,
+            },
+            {
+                "source_label": "模拟账户",
+                "code": "688371",
+                "name": "菲沃泰",
+                "buy_date": "",
+                "cost_price": 16.41,
+                "current_price": 22.75,
+                "pnl_pct": 38.67,
+                "max_pnl_pct": 39.9,
+                "giveback_pct": 1.2,
+                "status_code": "TAKE_PROFIT",
+                "status_label": "🟡 锁盈预警",
+                "action_hint": "高位分歧",
+                "invalid_price": 21.57,
+            },
+            {
+                "source_label": "交易记录",
+                "code": "001965",
+                "name": "招商公路",
+                "buy_date": "2026-12-23",
+                "cost_price": 10.74,
+                "current_price": 10.10,
+                "pnl_pct": -5.96,
+                "max_pnl_pct": 8.6,
+                "giveback_pct": 2.9,
+                "status_code": "STOP_LOSS",
+                "status_label": "🔴 破位止损",
+                "action_hint": "风控减仓",
+                "invalid_price": 10.50,
+            },
+        ],
+        "buyable": {
+            "allowed_count": 2,
+            "blocked_count": 1,
+            "rows": [
+                {
+                    "code": "601288",
+                    "name": "农业银行",
+                    "buy_style": "承接低吸",
+                    "buyable_status": "可买",
+                    "room_to_limit_pct": 7.5,
+                    "trigger_price": 7.72,
+                    "current_price": 7.72,
+                    "day_pct": 2.52,
+                    "vwap_bias_pct": 1.05,
+                    "post_trigger_pct": 0.0,
+                    "invalid_price": 7.60,
+                    "gate_status": "ALLOW",
+                    "gate_reason": "放行",
+                    "reason": "承接稳",
+                },
+                {
+                    "code": "688225",
+                    "name": "亚信集团",
+                    "buy_style": "承接低吸",
+                    "buyable_status": "可买",
+                    "room_to_limit_pct": 10.4,
+                    "trigger_price": 18.58,
+                    "current_price": 18.58,
+                    "day_pct": 9.62,
+                    "vwap_bias_pct": 1.14,
+                    "post_trigger_pct": -0.5,
+                    "invalid_price": 18.28,
+                    "gate_status": "WARN",
+                    "gate_reason": "轻仓",
+                    "reason": "弹性大",
+                },
+                {
+                    "code": "603257",
+                    "name": "中国瑞林",
+                    "buy_style": "主线起爆",
+                    "buyable_status": "不可买",
+                    "room_to_limit_pct": 5.1,
+                    "trigger_price": 46.06,
+                    "current_price": 46.06,
+                    "day_pct": 4.87,
+                    "vwap_bias_pct": 1.52,
+                    "post_trigger_pct": 1.2,
+                    "invalid_price": 45.14,
+                    "gate_status": "BLOCK",
+                    "gate_reason": "封禁",
+                    "reason": "诱多",
+                },
+            ],
+        },
+        "alerts": [
+            {
+                "trade_date": "2026-12-24",
+                "ts": 1766541900.0,
+                "time_str": "10:05:00",
+                "source": "潮汐捕手",
+                "code": "000795",
+                "name": "英洛华",
+                "priority_tier": "P1_ACTION",
+                "trigger_price": 10.56,
+                "live_price": 10.60,
+                "post_pct": 0.38,
+                "delivery_status": "DELIVERED",
+                "voice_text": "昨日早盘",
+            },
+            {
+                "trade_date": "2026-12-25",
+                "ts": 1766624400.0,
+                "time_str": "09:00:00",
+                "source": "龙头突击",
+                "code": "688556",
+                "name": "高测股份",
+                "priority_tier": "P0_PROTECT",
+                "trigger_price": 8.50,
+                "live_price": 8.20,
+                "post_pct": -3.53,
+                "delivery_status": "SILENT",
+                "voice_text": "今日竞价",
+            },
+            {
+                "trade_date": "2026-12-25",
+                "ts": 1766628300.0,
+                "time_str": "10:05:00",
+                "source": "天梯",
+                "code": "300014",
+                "name": "亿纬锂能",
+                "priority_tier": "P2_WATCH",
+                "trigger_price": 40.00,
+                "live_price": 40.88,
+                "post_pct": 2.20,
+                "delivery_status": "COOLDOWN",
+                "voice_text": "今日盘中",
+            },
+        ],
+    }
+
+    def _col_texts(tbl, col):
+        return [tbl.item(r, col).text() for r in range(tbl.rowCount())]
+
+    dlg = CommandCenterDialog(
+        root_dir=tmp_path,
+        layout_config_path=layout_p,
+        evaluator=ev,
+        ledger=ledger,
+        auto_start_timer=False,
+    )
+    dlg.show()
+    app.processEvents()
+    dlg._apply_payload(payload)
+    app.processEvents()
+
+    # 1. 四张表全部启用排序且默认保留原始顺序
+    for tbl in (dlg.tbl_holdings, dlg.tbl_buyable, dlg.tbl_routes, dlg.tbl_alerts):
+        assert tbl.isSortingEnabled() is True
+        assert tbl.horizontalHeader().sectionsClickable() is True
+        assert tbl.horizontalHeader().sortIndicatorSection() == -1
+    assert _col_texts(dlg.tbl_holdings, 1) == ["300014", "688371", "001965"]
+
+    # 2. 持仓表：浮盈%、最高/回吐、结构状态、买日(空值双方向沉底)
+    dlg.tbl_holdings.sortByColumn(6, Qt.SortOrder.DescendingOrder)
+    assert _col_texts(dlg.tbl_holdings, 1) == ["688371", "300014", "001965"]
+    dlg.tbl_holdings.sortByColumn(7, Qt.SortOrder.DescendingOrder)
+    assert _col_texts(dlg.tbl_holdings, 1) == ["688371", "001965", "300014"]
+    dlg.tbl_holdings.sortByColumn(8, Qt.SortOrder.AscendingOrder)
+    assert _col_texts(dlg.tbl_holdings, 1) == ["001965", "688371", "300014"]
+    dlg.tbl_holdings.sortByColumn(3, Qt.SortOrder.AscendingOrder)
+    assert _col_texts(dlg.tbl_holdings, 3) == ["2026-12-21", "2026-12-23", "-"]
+    dlg.tbl_holdings.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+    assert _col_texts(dlg.tbl_holdings, 3) == ["2026-12-23", "2026-12-21", "-"]
+    # 验证排序后 UserRole 浮点值仍可被右键菜单读取
+    dlg.tbl_holdings.sortByColumn(4, Qt.SortOrder.AscendingOrder)
+    assert float(dlg.tbl_holdings.item(0, 4).data(Qt.ItemDataRole.UserRole)) == 10.74
+
+    # 3. 可买表：可买度(状态+数值空间)、门禁等级、涨幅%
+    dlg.tbl_buyable.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+    assert _col_texts(dlg.tbl_buyable, 0) == ["688225", "601288", "603257"]
+    dlg.tbl_buyable.sortByColumn(10, Qt.SortOrder.DescendingOrder)
+    assert _col_texts(dlg.tbl_buyable, 0) == ["601288", "688225", "603257"]
+    dlg.tbl_buyable.sortByColumn(6, Qt.SortOrder.AscendingOrder)
+    assert _col_texts(dlg.tbl_buyable, 0) == ["601288", "603257", "688225"]
+
+    # 4. 路由归集表：样本数、T3收均(空值双方向沉底)、门禁等级
+    dlg.tbl_routes.sortByColumn(2, Qt.SortOrder.AscendingOrder)
+    assert _col_texts(dlg.tbl_routes, 0) == ["r_c", "r_a", "r_b"]
+    dlg.tbl_routes.sortByColumn(10, Qt.SortOrder.AscendingOrder)
+    assert _col_texts(dlg.tbl_routes, 10) == ["-3.95%", "+2.40%", "-"]
+    dlg.tbl_routes.sortByColumn(10, Qt.SortOrder.DescendingOrder)
+    assert _col_texts(dlg.tbl_routes, 10) == ["+2.40%", "-3.95%", "-"]
+    dlg.tbl_routes.sortByColumn(11, Qt.SortOrder.DescendingOrder)
+    assert _col_texts(dlg.tbl_routes, 0) == ["r_c", "r_a", "r_b"]
+
+    # 5. 报警回放表：跨日时间戳排序、报后%数值排序
+    dlg.tbl_alerts.sortByColumn(0, Qt.SortOrder.DescendingOrder)
+    assert _col_texts(dlg.tbl_alerts, 2) == ["300014", "688556", "000795"]
+    dlg.tbl_alerts.sortByColumn(7, Qt.SortOrder.AscendingOrder)
+    assert _col_texts(dlg.tbl_alerts, 2) == ["688556", "000795", "300014"]
+
+    # 6. 自动刷新保持当前排序列、方向与选中股票
+    dlg.tbl_holdings.sortByColumn(6, Qt.SortOrder.DescendingOrder)
+    dlg.tbl_holdings.selectRow(1)
+    dlg.tbl_holdings.setCurrentCell(1, 1)
+    app.processEvents()
+    assert dlg.tbl_holdings.item(1, 1).text() == "300014"
+    dlg._apply_payload(payload)
+    app.processEvents()
+    assert _col_texts(dlg.tbl_holdings, 1) == ["688371", "300014", "001965"]
+    assert dlg.tbl_holdings.item(dlg.tbl_holdings.currentRow(), 1).text() == "300014"
+
+    # 7. 排序状态持久化并在重开窗口后自动恢复
+    dlg.close()
+    flush_config_writer(timeout_sec=2.0)
+    saved_sort = load_config_node("table_sort_state", {}, config_path=str(layout_p))
+    assert saved_sort["holdings"] == [6, int(Qt.SortOrder.DescendingOrder.value)]
+    assert saved_sort["routes"] == [11, int(Qt.SortOrder.DescendingOrder.value)]
+
+    dlg2 = CommandCenterDialog(
+        root_dir=tmp_path,
+        layout_config_path=layout_p,
+        evaluator=ev,
+        ledger=ledger,
+        auto_start_timer=False,
+    )
+    dlg2.show()
+    app.processEvents()
+    dlg2._apply_payload(payload)
+    app.processEvents()
+    assert _col_texts(dlg2.tbl_holdings, 1) == ["688371", "300014", "001965"]
+    assert _col_texts(dlg2.tbl_routes, 0) == ["r_c", "r_a", "r_b"]
+
+    # 8. 右键「恢复默认排序」清空排序状态并恢复原始行序
+    dlg2._reset_table_default_sort(dlg2.tbl_holdings, "holdings")
+    app.processEvents()
+    assert dlg2.tbl_holdings.horizontalHeader().sortIndicatorSection() == -1
+    assert _col_texts(dlg2.tbl_holdings, 1) == ["300014", "688371", "001965"]
+    dlg2.close()
+    flush_config_writer(timeout_sec=2.0)
+    app.processEvents()
