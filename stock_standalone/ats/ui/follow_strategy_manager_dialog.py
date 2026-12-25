@@ -25,18 +25,19 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
     QPointF,
     QRect,
+    QRectF,
     Qt,
     QTimer,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -79,6 +80,7 @@ from ats.execution_follow.contracts import (
     MultiDayVWAPFeatures,
     StrategySignal,
     norm_code6,
+    resolve_cn_stock_name,
 )
 from ats.execution_follow.feature_engine import IncrementalVWAPFeatureEngine
 from ats.execution_follow.position_manager import (
@@ -230,50 +232,106 @@ class FollowPositionsTableModel(QAbstractTableModel):
 
 # ── 2. 原生极速 QPainter 多日分时 VWAP + 量能/OBV(30) 双副图 ───────────────────
 class MiniMultiDayVWAPWidget(QWidget):
-    """极速原生 QPainter 双副图（< 4ms 重绘，零 matplotlib/pyqtgraph 对象泄漏）。"""
+    """
+    极速原生 QPainter 双副图（< 8ms 重绘，零对象泄漏）：
+    - 主图：每日振幅黄框 + 多空底色带 + 滚动 VW/3V/5V/20V 曲线 + 买卖点醒目徽章/破位箭头 + 防重叠右轴
+    - 副图：红绿成交量柱 + OBV(30)/MAOBV(30) 红绿强弱填充
+    - 交互：鼠标悬停十字准线，顶部实时回显精确时刻/价格(较成本%)/均价带/OBV/最近信号理由
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(190)
+        self.setMinimumHeight(230)
+        self.setMouseTracking(True)
         self._payload: Dict[str, Any] = {}
         self._cost_price: float = 0.0
         self._inval_price: float = 0.0
+        self._hover_idx: int = -1
+        self._geom_cache: Tuple[float, float, int] = (8.0, 100.0, 0)  # (left_pad, plot_w, n)
 
     def set_payload(self, payload: Dict[str, Any], *, cost_price: float = 0.0, inval_price: float = 0.0) -> None:
         self._payload = payload or {}
         self._cost_price = float(cost_price or 0.0)
         self._inval_price = float(inval_price or 0.0)
+        n = len(self._payload.get("prices") or [])
+        if self._hover_idx >= n:
+            self._hover_idx = -1
         self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        left_pad, plot_w, n = self._geom_cache
+        if n >= 2 and plot_w > 10:
+            x = event.position().x()
+            if left_pad <= x <= left_pad + plot_w:
+                idx = int(round((x - left_pad) / plot_w * (n - 1)))
+                idx = max(0, min(n - 1, idx))
+                if idx != self._hover_idx:
+                    self._hover_idx = idx
+                    self.update()
+            elif self._hover_idx != -1:
+                self._hover_idx = -1
+                self.update()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.update()
+        super().leaveEvent(event)
+
+    @staticmethod
+    def _draw_capsule(
+        p: QPainter, x: float, y: float, text: str, bg: QColor, fg: QColor, border: Optional[QColor] = None
+    ) -> None:
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(text) + 10
+        th = fm.height() + 4
+        rect = QRectF(x - tw / 2.0, y - th / 2.0, tw, th)
+        p.setPen(QPen(border, 1) if border is not None else Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(bg))
+        p.drawRoundedRect(rect, 3.0, 3.0)
+        p.setPen(fg)
+        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w, h = self.width(), self.height()
-        p.fillRect(0, 0, w, h, QColor("#0c1118"))
+        p.fillRect(0, 0, w, h, QColor("#0b1017"))
 
         prices = self._payload.get("prices") or []
-        if len(prices) < 2:
+        n = len(prices)
+        if n < 2:
             p.setPen(QColor("#64748b"))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "选择持仓/观察股后展示多日 VWAP (VW/3V/5V/20V) 与 OBV(30) 结构图")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "选择持仓/观察股后展示多日 VWAP (VW/3V/5V/20V) 与 OBV(30) 买卖点结构图")
             return
 
         vwaps = self._payload.get("vwaps") or []
+        v3_curve = self._payload.get("v3_curve") or []
+        v5_curve = self._payload.get("v5_curve") or []
+        v20_curve = self._payload.get("v20_curve") or []
         volumes = self._payload.get("volumes") or []
         obvs = self._payload.get("obvs") or []
         maobvs = self._payload.get("maobvs") or []
         dates = self._payload.get("dates") or []
         hhmms = self._payload.get("hhmms") or []
+        day_boxes = self._payload.get("day_boxes") or []
+        chart_signals = self._payload.get("chart_signals") or []
+        trend_arrows = self._payload.get("trend_arrows") or []
 
-        left_pad, right_pad, top_pad, bot_pad = 8, 56, 20, 8
-        plot_w = max(40, w - left_pad - right_pad)
-        split_y = int(h * 0.68)
-        top_h = max(40, split_y - top_pad - 4)
-        bot_top = split_y + 4
+        left_pad, right_pad, top_pad, bot_pad = 10, 92, 24, 18
+        plot_w = max(60, w - left_pad - right_pad)
+        split_y = int(h * 0.67)
+        top_h = max(60, split_y - top_pad - 6)
+        bot_top = split_y + 18
         bot_h = max(30, h - bot_top - bot_pad)
+        self._geom_cache = (float(left_pad), float(plot_w), n)
 
-        # 计算主图纵轴范围
-        y_vals = list(prices) + [v for v in vwaps if v > 0]
-        for k in ("v3", "v5", "v10", "v20", "support_today", "resist_today", "reversal_line"):
+        # 计算主图纵轴范围（兼容多日滚动曲线）
+        y_vals = list(prices)
+        for seq in (vwaps, v3_curve, v5_curve, v20_curve):
+            y_vals.extend(v for v in seq if v > 0)
+        for k in ("v3", "v5", "v20", "support_today", "resist_today"):
             fv = float(self._payload.get(k, 0.0) or 0.0)
             if fv > 0:
                 y_vals.append(fv)
@@ -285,75 +343,172 @@ class MiniMultiDayVWAPWidget(QWidget):
         y_max = max(y_vals)
         if y_max <= y_min:
             y_max = y_min * 1.02 + 0.01
-        pad = (y_max - y_min) * 0.08
+        pad = (y_max - y_min) * 0.09
         y_min -= pad
         y_max += pad
 
-        n = len(prices)
         def _x(i: int) -> float:
             return left_pad + (i / max(1, n - 1)) * plot_w
+
         def _yt(v: float) -> float:
             return top_pad + (1.0 - (v - y_min) / (y_max - y_min)) * top_h
 
-        # 分日网格分隔线
-        p.setPen(QPen(QColor("#1e293b"), 1, Qt.PenStyle.DashLine))
-        for i in range(1, len(dates)):
-            if dates[i] != dates[i - 1]:
-                xi = _x(i)
-                p.drawLine(QPointF(xi, top_pad), QPointF(xi, h - bot_pad))
+        # 1. 每日振幅黄框 & X 轴日期标签
+        p.setFont(QFont("Microsoft YaHei", 8))
+        for s_i, e_i, d_s, d_hi, d_lo in day_boxes:
+            x0, x1 = _x(s_i), _x(e_i)
+            y0, y1 = _yt(d_hi), _yt(d_lo)
+            p.setPen(QPen(QColor(234, 179, 8, 95), 1, Qt.PenStyle.SolidLine))
+            p.setBrush(QBrush(QColor(234, 179, 8, 12)))
+            p.drawRect(QRectF(x0, y0, max(2.0, x1 - x0), max(2.0, y1 - y0)))
+            # X 轴日期标签（分日中间）
+            p.setPen(QColor("#94a3b8"))
+            label_d = d_s[5:] if len(d_s) >= 10 else d_s
+            p.drawText(QRectF(x0, split_y + 1, max(36.0, x1 - x0), 15), Qt.AlignmentFlag.AlignCenter, label_d)
+
+        # 分隔线
+        p.setPen(QPen(QColor("#1e293b"), 1))
         p.drawLine(QPointF(left_pad, split_y), QPointF(left_pad + plot_w, split_y))
 
-        # 辅助水平线（3V/5V/20V/支撑阻力/成本/红线）
-        def _hline(val: float, color: str, style=Qt.PenStyle.SolidLine, label: str = ""):
+        # 2. 多空底色填充（价格 vs VWAP）
+        if len(vwaps) == n:
+            for i in range(1, n):
+                if len(dates) == n and dates[i] != dates[i - 1]:
+                    continue
+                if vwaps[i - 1] <= 0 or vwaps[i] <= 0:
+                    continue
+                poly = QPolygonF([
+                    QPointF(_x(i - 1), _yt(prices[i - 1])),
+                    QPointF(_x(i), _yt(prices[i])),
+                    QPointF(_x(i), _yt(vwaps[i])),
+                    QPointF(_x(i - 1), _yt(vwaps[i - 1])),
+                ])
+                if prices[i] >= vwaps[i]:
+                    p.setBrush(QBrush(QColor(16, 185, 129, 32)))
+                else:
+                    p.setBrush(QBrush(QColor(239, 68, 68, 36)))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawPolygon(poly)
+
+        # 3. 成本线 / 防守红线 / 日线支撑阻力虚线
+        def _hline(val: float, color: str, style=Qt.PenStyle.DashLine, width: float = 1.0):
             if val <= 0 or not (y_min <= val <= y_max):
                 return
             yy = _yt(val)
-            p.setPen(QPen(QColor(color), 1, style))
+            p.setPen(QPen(QColor(color), width, style))
             p.drawLine(QPointF(left_pad, yy), QPointF(left_pad + plot_w, yy))
-            if label:
-                p.drawText(int(left_pad + plot_w + 3), int(yy + 4), f"{label}:{val:.2f}")
 
-        _hline(float(self._payload.get("v3", 0.0) or 0.0), "#c084fc", Qt.PenStyle.SolidLine, "3V")
-        _hline(float(self._payload.get("v5", 0.0) or 0.0), "#e2e8f0", Qt.PenStyle.DotLine, "5V")
-        _hline(float(self._payload.get("v20", 0.0) or 0.0), "#22c55e", Qt.PenStyle.DotLine, "20V")
-        _hline(float(self._payload.get("support_today", 0.0) or 0.0), "#38bdf8", Qt.PenStyle.DashLine, "支")
-        _hline(float(self._payload.get("resist_today", 0.0) or 0.0), "#f97316", Qt.PenStyle.DashLine, "阻")
-        _hline(self._cost_price, "#facc15", Qt.PenStyle.DashLine, "成")
-        _hline(self._inval_price, "#ef4444", Qt.PenStyle.DashDotLine, "红")
+        _hline(float(self._payload.get("support_today", 0.0) or 0.0), "#38bdf8", Qt.PenStyle.DotLine, 1.0)
+        _hline(float(self._payload.get("resist_today", 0.0) or 0.0), "#f97316", Qt.PenStyle.DotLine, 1.0)
+        _hline(self._cost_price, "#facc15", Qt.PenStyle.DashLine, 1.2)
+        _hline(self._inval_price, "#ef4444", Qt.PenStyle.DashDotLine, 1.3)
 
-        # VWAP 橙线
-        if len(vwaps) == n:
-            p.setPen(QPen(QColor("#f59e0b"), 1.3))
+        # 4. 真正的多日滚动 VWAP 曲线
+        def _draw_curve(seq: List[float], color: str, width: float, style=Qt.PenStyle.SolidLine, break_days: bool = False):
+            if len(seq) != n:
+                return
+            p.setPen(QPen(QColor(color), width, style))
             for i in range(1, n):
-                if vwaps[i - 1] > 0 and vwaps[i] > 0 and (len(dates) != n or dates[i] == dates[i - 1]):
-                    p.drawLine(QPointF(_x(i - 1), _yt(vwaps[i - 1])), QPointF(_x(i), _yt(vwaps[i])))
+                if break_days and len(dates) == n and dates[i] != dates[i - 1]:
+                    continue
+                if seq[i - 1] > 0 and seq[i] > 0:
+                    p.drawLine(QPointF(_x(i - 1), _yt(seq[i - 1])), QPointF(_x(i), _yt(seq[i])))
 
-        # 分时价格白线
-        p.setPen(QPen(QColor("#f8fafc"), 1.4))
-        for i in range(1, n):
-            p.drawLine(QPointF(_x(i - 1), _yt(prices[i - 1])), QPointF(_x(i), _yt(prices[i])))
+        _draw_curve(v20_curve, "#22c55e", 1.2, Qt.PenStyle.SolidLine)
+        _draw_curve(v5_curve, "#cbd5e1", 1.1, Qt.PenStyle.DashLine)
+        _draw_curve(v3_curve, "#c084fc", 1.5, Qt.PenStyle.SolidLine)
+        _draw_curve(vwaps, "#f59e0b", 1.4, Qt.PenStyle.SolidLine, break_days=True)
+        _draw_curve(prices, "#f8fafc", 1.6, Qt.PenStyle.SolidLine)
 
-        # 黄圈反抽受阻标记
-        rejects = self._payload.get("reject_markers") or []
-        if rejects and hhmms:
-            p.setPen(QPen(QColor("#facc15"), 2))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            for hm, px, _vr in rejects:
-                idx = -1
-                for j in range(len(hhmms) - 1, -1, -1):
-                    if hhmms[j] == hm:
-                        idx = j
-                        break
-                if idx >= 0 and y_min <= px <= y_max:
-                    p.drawEllipse(QPointF(_x(idx), _yt(px)), 5.0, 5.0)
+        # 5. 破位下压斜箭头（模仿图2/图3黄红下压箭头）
+        for fi, fpx, ti, tpx in trend_arrows:
+            if 0 <= fi < n and 0 <= ti < n:
+                p0 = QPointF(_x(fi), _yt(fpx))
+                p1 = QPointF(_x(ti), _yt(tpx))
+                p.setPen(QPen(QColor("#f59e0b"), 2.0, Qt.PenStyle.SolidLine))
+                p.drawLine(p0, p1)
+                # 简易箭头头部
+                dx, dy = p1.x() - p0.x(), p1.y() - p0.y()
+                dist = (dx * dx + dy * dy) ** 0.5
+                if dist > 6:
+                    ux, uy = dx / dist, dy / dist
+                    left_pt = QPointF(p1.x() - ux * 8 - uy * 4, p1.y() - uy * 8 + ux * 4)
+                    right_pt = QPointF(p1.x() - ux * 8 + uy * 4, p1.y() - uy * 8 - ux * 4)
+                    p.setBrush(QBrush(QColor("#f59e0b")))
+                    p.drawPolygon(QPolygonF([p1, left_pt, right_pt]))
 
-        # 副图：量能柱 + OBV(30) / MAOBV(30)
+        # 6. 醒目买卖点标记与文字胶囊
+        p.setFont(QFont("Microsoft YaHei", 8, QFont.Weight.Bold))
+        for sig in chart_signals:
+            idx = int(sig.get("idx", -1))
+            px = float(sig.get("price", 0.0) or 0.0)
+            kind = str(sig.get("kind", ""))
+            lbl = str(sig.get("label", ""))
+            if not (0 <= idx < n) or px <= 0:
+                continue
+            sx, sy = _x(idx), _yt(px)
+            if kind == "BUY_REAL":
+                p.setPen(QPen(QColor("#ef4444"), 1.5))
+                p.setBrush(QBrush(QColor(239, 68, 68, 220)))
+                p.drawEllipse(QPointF(sx, sy), 4.0, 4.0)
+                self._draw_capsule(p, sx, max(top_pad + 10, sy - 16), lbl, QColor("#7f1d1d"), QColor("#fecaca"), QColor("#ef4444"))
+            elif kind == "BUY_SIG":
+                tri = QPolygonF([QPointF(sx, sy + 2), QPointF(sx - 5, sy + 11), QPointF(sx + 5, sy + 11)])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor("#10b981")))
+                p.drawPolygon(tri)
+                self._draw_capsule(p, sx, min(split_y - 10, sy + 21), lbl, QColor("#064e3b"), QColor("#a7f3d0"), QColor("#10b981"))
+            elif kind == "REJECT":
+                p.setPen(QPen(QColor("#facc15"), 2.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(sx, sy), 5.5, 5.5)
+                self._draw_capsule(p, sx, max(top_pad + 10, sy - 15), lbl, QColor("#422006"), QColor("#fde047"), QColor("#facc15"))
+            elif kind == "SELL_S1":
+                p.setPen(QPen(QColor("#facc15"), 2.0))
+                p.setBrush(QBrush(QColor(250, 204, 21, 90)))
+                p.drawEllipse(QPointF(sx, sy), 6.0, 6.0)
+                self._draw_capsule(p, sx, max(top_pad + 10, sy - 17), lbl, QColor("#713f12"), QColor("#fef08a"), QColor("#facc15"))
+            elif kind == "SELL_S2":
+                tri = QPolygonF([QPointF(sx, sy - 2), QPointF(sx - 6, sy - 12), QPointF(sx + 6, sy - 12)])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor("#ef4444")))
+                p.drawPolygon(tri)
+                self._draw_capsule(p, sx, max(top_pad + 10, sy - 22), lbl, QColor("#7f1d1d"), QColor("#ffffff"), QColor("#ef4444"))
+
+        # 7. 右侧防重叠标签（最小纵间距 13px 错位排布，绝不叠字）
+        right_items: List[Tuple[float, str, str]] = []
+        last_px = prices[-1]
+        pct_vs_cost = ((last_px / self._cost_price - 1.0) * 100.0) if self._cost_price > 0 else 0.0
+        right_items.append((_yt(last_px), f"现:{last_px:.2f}({pct_vs_cost:+.1f}%)" if self._cost_price > 0 else f"现:{last_px:.2f}", "#f8fafc"))
+        if v3_curve and v3_curve[-1] > 0:
+            right_items.append((_yt(v3_curve[-1]), f"3V:{v3_curve[-1]:.2f}", "#c084fc"))
+        if v5_curve and v5_curve[-1] > 0:
+            right_items.append((_yt(v5_curve[-1]), f"5V:{v5_curve[-1]:.2f}", "#cbd5e1"))
+        if v20_curve and v20_curve[-1] > 0:
+            right_items.append((_yt(v20_curve[-1]), f"20V:{v20_curve[-1]:.2f}", "#22c55e"))
+        if self._cost_price > 0 and y_min <= self._cost_price <= y_max:
+            right_items.append((_yt(self._cost_price), f"成:{self._cost_price:.2f}", "#facc15"))
+        if self._inval_price > 0 and y_min <= self._inval_price <= y_max:
+            right_items.append((_yt(self._inval_price), f"红:{self._inval_price:.2f}", "#ef4444"))
+
+        right_items.sort(key=lambda t: t[0])
+        placed_ys: List[float] = []
+        p.setFont(QFont("Consolas", 8))
+        for raw_y, txt, col in right_items:
+            py = max(top_pad + 8, min(split_y - 4, raw_y))
+            if placed_ys and py - placed_ys[-1] < 13:
+                py = min(split_y - 4, placed_ys[-1] + 13)
+            placed_ys.append(py)
+            p.setPen(QColor(col))
+            p.drawText(int(left_pad + plot_w + 4), int(py + 4), txt)
+
+        # 8. 副图：量能柱 + OBV(30)/MAOBV(30) 红绿强弱填充
         if volumes:
             vmax = max(volumes) if max(volumes) > 0 else 1.0
-            bw = max(1.0, plot_w / max(1, n) * 0.7)
+            bw = max(1.0, plot_w / max(1, n) * 0.72)
             for i, v in enumerate(volumes):
                 up = (i == 0) or (prices[i] >= prices[i - 1])
-                bar_h = (v / vmax) * (bot_h * 0.55)
+                bar_h = (v / vmax) * (bot_h * 0.50)
                 p.fillRect(
                     int(_x(i) - bw / 2),
                     int(bot_top + bot_h - bar_h),
@@ -367,29 +522,71 @@ class MiniMultiDayVWAPWidget(QWidget):
             omin, omax = min(ob_all), max(ob_all)
             if omax <= omin:
                 omax = omin + 1.0
+
             def _yb(val: float) -> float:
                 return bot_top + (1.0 - (val - omin) / (omax - omin)) * bot_h
-            p.setPen(QPen(QColor("#f8fafc"), 1.2))
-            for i in range(1, n):
-                p.drawLine(QPointF(_x(i - 1), _yb(obvs[i - 1])), QPointF(_x(i), _yb(obvs[i])))
+
             if len(maobvs) == n:
+                for i in range(1, n):
+                    poly = QPolygonF([
+                        QPointF(_x(i - 1), _yb(obvs[i - 1])),
+                        QPointF(_x(i), _yb(obvs[i])),
+                        QPointF(_x(i), _yb(maobvs[i])),
+                        QPointF(_x(i - 1), _yb(maobvs[i - 1])),
+                    ])
+                    p.setBrush(QBrush(QColor(16, 185, 129, 34) if obvs[i] >= maobvs[i] else QColor(239, 68, 68, 34)))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.drawPolygon(poly)
                 p.setPen(QPen(QColor("#facc15"), 1.1))
                 for i in range(1, n):
                     p.drawLine(QPointF(_x(i - 1), _yb(maobvs[i - 1])), QPointF(_x(i), _yb(maobvs[i])))
+            p.setPen(QPen(QColor("#e2e8f0"), 1.25))
+            for i in range(1, n):
+                p.drawLine(QPointF(_x(i - 1), _yb(obvs[i - 1])), QPointF(_x(i), _yb(obvs[i])))
+            p.setPen(QColor("#94a3b8"))
+            p.setFont(QFont("Microsoft YaHei", 7))
+            p.drawText(int(left_pad + plot_w + 4), int(bot_top + 12), "OBV(30)白")
+            p.setPen(QColor("#facc15"))
+            p.drawText(int(left_pad + plot_w + 4), int(bot_top + 26), "MAOBV黄")
 
-        # 顶部角标
-        code = self._payload.get("code", "")
-        name = self._payload.get("name", "")
-        turn = float(self._payload.get("turnover_pct", 0.0) or 0.0)
-        vt = float(self._payload.get("virtual_turnover_ratio", 1.0) or 1.0)
-        tds = int(self._payload.get("td_sell", 0) or 0)
-        tdb = int(self._payload.get("td_buy", 0) or 0)
-        rc = int(self._payload.get("vwap_reject_count", 0) or 0)
-        lhc = int(self._payload.get("lower_high_count", 0) or 0)
-        badge = f"{code} {name}  |  换手:{turn:.2f}% ({vt:.2f}x)  受阻:{rc}次  高点下移:{lhc}  TD买:{tdb} 卖:{tds}"
-        p.setPen(QColor("#cbd5e1"))
+        # 9. 悬停十字准线 & 顶部实时读数栏
         p.setFont(QFont("Microsoft YaHei", 8))
-        p.drawText(left_pad + 4, 14, badge)
+        code = self._payload.get("code", "")
+        name = resolve_cn_stock_name(code, self._payload.get("name", ""))
+        if 0 <= self._hover_idx < n:
+            hi = self._hover_idx
+            hx = _x(hi)
+            hy = _yt(prices[hi])
+            p.setPen(QPen(QColor(148, 163, 184, 160), 1, Qt.PenStyle.DashLine))
+            p.drawLine(QPointF(hx, top_pad), QPointF(hx, h - bot_pad))
+            p.drawLine(QPointF(left_pad, hy), QPointF(left_pad + plot_w, hy))
+            d_s = dates[hi][5:] if len(dates) == n and len(dates[hi]) >= 10 else ""
+            hm_s = hhmms[hi] if len(hhmms) == n else ""
+            c_v = prices[hi]
+            vw_v = vwaps[hi] if len(vwaps) == n else 0.0
+            v3_v = v3_curve[hi] if len(v3_curve) == n else 0.0
+            v5_v = v5_curve[hi] if len(v5_curve) == n else 0.0
+            ob_s = "OBV强" if (len(obvs) == n and len(maobvs) == n and obvs[hi] >= maobvs[hi]) else "OBV弱"
+            pct_s = f" ({(c_v / self._cost_price - 1.0) * 100.0:+.2f}%)" if self._cost_price > 0 else ""
+            near_sig = next((s["reason"] for s in chart_signals if abs(int(s["idx"]) - hi) <= 2), "")
+            banner = f"{code} {name} | {d_s} {hm_s} 价:{c_v:.2f}{pct_s} VW:{vw_v:.2f} 3V:{v3_v:.2f} 5V:{v5_v:.2f} {ob_s}"
+            if near_sig:
+                banner += f"  ★{near_sig}"
+            p.setPen(QColor("#fde047"))
+            p.drawText(left_pad + 4, 16, banner)
+        else:
+            turn = float(self._payload.get("turnover_pct", 0.0) or 0.0)
+            vt = float(self._payload.get("virtual_turnover_ratio", 1.0) or 1.0)
+            tds = int(self._payload.get("td_sell", 0) or 0)
+            tdb = int(self._payload.get("td_buy", 0) or 0)
+            rc = int(self._payload.get("vwap_reject_count", 0) or 0)
+            lhc = int(self._payload.get("lower_high_count", 0) or 0)
+            badge = (
+                f"{code} {name}  |  换手:{turn:.2f}%({vt:.2f}x)  受阻:{rc}次  高点下移:{lhc}  TD买:{tdb} 卖:{tds}"
+                f"  |  白:价 橙:VW 紫:3V 虚白:5V 绿:20V（移入悬停查看逐分钟详情）"
+            )
+            p.setPen(QColor("#cbd5e1"))
+            p.drawText(left_pad + 4, 16, badge)
 
 
 # ── 3. 策略参数热调对话框 ─────────────────────────────────────────────────────
@@ -508,6 +705,7 @@ class FollowStrategyManagerDialog(QWidget):
         self._last_rows: List[Dict[str, Any]] = []
         self._last_signals: Dict[str, StrategySignal] = {}
         self._poll_sec: int = 2
+        self._chart_days: int = 5
 
         # 磁吸标准属性
         self.anchor_edge: Optional[str] = None
@@ -557,6 +755,10 @@ class FollowStrategyManagerDialog(QWidget):
             QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 8px; font-size: 8.5pt; }
             QPushButton:hover { background-color: #334155; }
             QComboBox, QSpinBox { background-color: #131a24; color: #e2e8f0; border: 1px solid #334155; border-radius: 3px; padding: 2px 4px; }
+            QCheckBox { color: #e2e8f0; font-size: 8.5pt; spacing: 4px; }
+            QTabWidget::pane { border: 1px solid #263242; background-color: #0d121a; }
+            QTabBar::tab { background-color: #161f2c; color: #94a3b8; padding: 5px 14px; border: 1px solid #263242; }
+            QTabBar::tab:selected { background-color: #1e3a5f; color: #34d399; font-weight: bold; }
         """)
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -615,6 +817,8 @@ class FollowStrategyManagerDialog(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setStretchLastSection(True)
+        for ci, cw in enumerate((98, 62, 74, 88, 92, 62, 86, 175, 165, 86, 130, 68, 128)):
+            self.table.setColumnWidth(ci, cw)
         self.table.clicked.connect(self._on_row_clicked)
         self.table.doubleClicked.connect(self._on_row_double_clicked)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -641,8 +845,28 @@ class FollowStrategyManagerDialog(QWidget):
 
         # 下区：双 Tab（微缩双副图 + 回放诊断）
         self.tabs = QTabWidget()
+        chart_wrap = QWidget()
+        cwl = QVBoxLayout(chart_wrap)
+        cwl.setContentsMargins(2, 2, 2, 2)
+        cwl.setSpacing(2)
+        chart_bar = QHBoxLayout()
+        chart_bar.addWidget(QLabel("周期:"))
+        self._day_btns: Dict[int, QPushButton] = {}
+        for days, lbl in ((1, "当日"), (3, "3日"), (5, "5日")):
+            b = QPushButton(lbl)
+            b.setCheckable(True)
+            b.setChecked(days == self._chart_days)
+            b.clicked.connect(lambda _c, d=days: self._set_chart_days(d))
+            self._day_btns[days] = b
+            chart_bar.addWidget(b)
+        chart_bar.addStretch()
+        hint = QLabel("图例: [B]=买入成本  ▲买=启动  ●阻/🟡减1/2=受阻力竭  ▼清仓=破VW+3V+OBV  黄框=每日振幅")
+        hint.setStyleSheet("color: #94a3b8; font-size: 8pt;")
+        chart_bar.addWidget(hint)
+        cwl.addLayout(chart_bar)
         self.mini_chart = MiniMultiDayVWAPWidget()
-        self.tabs.addTab(self.mini_chart, "📈 多日 VWAP (VW/3V/5V/20V) + OBV(30) 结构微缩图")
+        cwl.addWidget(self.mini_chart, 1)
+        self.tabs.addTab(chart_wrap, "📈 多日 VWAP (VW/3V/5V/20V) + OBV(30) 买卖点结构图")
 
         rep_w = QWidget()
         rl = QVBoxLayout(rep_w)
@@ -753,7 +977,7 @@ class FollowStrategyManagerDialog(QWidget):
 
                 rows.append({
                     "code": pos.code,
-                    "name": feat.name or pos.name or pos.code,
+                    "name": resolve_cn_stock_name(pos.code, pos.name, feat.name),
                     "strategy_id": strat.strategy_id,
                     "strategy_name": strat.display_name[:8],
                     "shares_text": f"{pos.current_shares}/{pos.sellable_shares}",
@@ -838,10 +1062,20 @@ class FollowStrategyManagerDialog(QWidget):
         except Exception as exc:
             logger.debug("[FollowStrategyManagerDialog] 播报通知异常: %s", exc)
 
+    def _set_chart_days(self, days: int) -> None:
+        self._chart_days = int(days)
+        for d, b in self._day_btns.items():
+            b.setChecked(d == self._chart_days)
+        if self._selected_code:
+            self._update_mini_chart(self._selected_code)
+
     def _update_mini_chart(self, code: str) -> None:
-        pl = self._engine.get_mini_chart_payload(code)
-        row = next((r for r in self._last_rows if r["code"] == norm_code6(code)), None)
-        cost = float(row.get("cost_price", 0.0) or 0.0) if row else 0.0
+        c6 = norm_code6(code)
+        pos = self._pos_mgr.get_position(c6)
+        strat = self._registry.get_for_code(c6)
+        pl = self._engine.get_mini_chart_payload(c6, max_days=self._chart_days, pos=pos, strategy=strat)
+        row = next((r for r in self._last_rows if r["code"] == c6), None)
+        cost = float(row.get("cost_price", 0.0) or 0.0) if row else (pos.cost_price if pos else 0.0)
         inval = float(row.get("inval_price", 0.0) or 0.0) if row else 0.0
         self.mini_chart.set_payload(pl, cost_price=cost, inval_price=inval)
 

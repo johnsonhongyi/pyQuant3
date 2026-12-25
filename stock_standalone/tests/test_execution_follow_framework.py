@@ -421,3 +421,69 @@ def test_qt_manager_dialog_headless(tmp_path: Path):
     dlg.hide()
     assert not dlg._timer.isActive()
     dlg.close()
+
+
+def test_stock_name_cache_priority_and_multiday_chart_payload():
+    from ats.execution_follow.contracts import resolve_cn_stock_name
+
+    # 纯代码/占位符绝不能覆盖真实中文简称
+    assert resolve_cn_stock_name("002129", "002129") == "TCL中环"
+    assert resolve_cn_stock_name("300191", "标的_300191") == "潜能恒信"
+    assert resolve_cn_stock_name("002129", "自定义简称") == "自定义简称"
+
+    # feature_engine 中纯代码 quote["name"] 不可覆盖中文名
+    eng = IncrementalVWAPFeatureEngine()
+    eng.update_quote({"code": "002129", "name": "TCL中环", "trade_date": "2026-12-25", "hhmm_int": 1000, "price": 7.5, "open": 7.6, "high": 7.6, "low": 7.4, "vol_shares": 100000, "amount_yuan": 750000})
+    f2 = eng.update_quote({"code": "002129", "name": "002129", "trade_date": "2026-12-25", "hhmm_int": 1001, "price": 7.48, "open": 7.6, "high": 7.6, "low": 7.4, "vol_shares": 110000, "amount_yuan": 824800})
+    assert f2.name == "TCL中环"
+
+    # load_daily_context(full=False) 优先返回已缓存的 full=True 384 列上下文，且 ratio1 反推换手率非 0
+    dates = pd.date_range("2026-10-01", periods=10, freq="B").strftime("%Y-%m-%d")
+    df_full = pd.DataFrame({
+        "date": dates,
+        "open": np.full(10, 7.5),
+        "high": np.full(10, 7.8),
+        "low": np.full(10, 7.4),
+        "close": np.full(10, 7.6),
+        "vol": np.full(10, 43_424_552.0),
+        "amount": np.full(10, 43_424_552.0 * 7.54),
+        "ratio1": np.full(10, 1.07),
+        "ratio2": np.full(10, 2.27),
+        "td_buy": np.full(10, 2),
+        "td_sell": np.full(10, 0),
+        "support_today": np.full(10, 7.4),
+        "resist_today": np.full(10, 8.0),
+    })
+    ctx = build_daily_context_from_df("002129", df_full, asof_date=dates[-1], is_full=True)
+    assert ctx.avg_turnover_5d == pytest.approx(1.67, abs=0.01)
+    assert len(ctx.recent_days_pv_vol) == 9
+    assert ctx.capital_shares > 3_000_000_000.0  # 反推出真实 ~40.5亿 流通股本
+
+    feed = RamdiskTdxDataFeed(daily_loader=lambda c, dl, full: df_full)
+    c_full = feed.load_daily_context("002129", full=True, asof_date=dates[-1])
+    c_fast = feed.load_daily_context("002129", full=False, asof_date=dates[-1])
+    assert c_fast is c_full and c_fast.is_full_enriched is True
+    feed.close()
+
+    # 多日分时绘图 payload 必须包含滚动 v3/v5/v20 曲线、day_boxes 与 chart_signals
+    bars = []
+    base_ts = 1797816600.0
+    for di, ds in enumerate(("2026-12-23", "2026-12-24", "2026-12-25")):
+        for m in range(20):
+            px = 8.10 - di * 0.25 - m * 0.005
+            bars.append(IntradayBar(
+                ts=base_ts + di * 86400 + m * 60,
+                date=ds, hhmm=f"{9 + (30 + m) // 60:02d}:{(30 + m) % 60:02d}",
+                open=px, high=px + 0.02, low=px - 0.02, close=px,
+                volume=100_000.0, amount=px * 100_000.0,
+            ))
+    eng.set_daily_context("002129", c_full)
+    eng.seed_multiday_bars("002129", bars, trade_date="2026-12-25")
+    pos = FollowPositionState(code="002129", name="TCL中环", cost_price=8.20, current_shares=6200, sellable_shares=6200, buy_date="2026-12-23")
+    pl = eng.get_mini_chart_payload("002129", max_days=3, pos=pos)
+    assert len(pl["prices"]) == 60
+    assert len(pl["v3_curve"]) == 60 and len(pl["v5_curve"]) == 60 and len(pl["v20_curve"]) == 60
+    assert len(pl["day_boxes"]) == 3
+    assert any(s["kind"] == "BUY_REAL" for s in pl["chart_signals"])
+    assert any(s["kind"] == "SELL_S2" for s in pl["chart_signals"])
+

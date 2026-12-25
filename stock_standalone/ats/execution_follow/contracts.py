@@ -75,6 +75,37 @@ def is_star_board(code: str) -> bool:
     return c6.startswith(("688", "689"))
 
 
+def is_valid_stock_name(name: Any, code: str = "") -> bool:
+    """判断股票名称是否为有效中文简称（过滤纯数字、空串、等于代码或占位符）。"""
+    s = str(name or "").strip()
+    if not s or s.isdigit() or s.startswith("标的_") or s in ("-", "--", "None", "nan"):
+        return False
+    c6 = norm_code6(code) if code else ""
+    if c6 and s == c6:
+        return False
+    return True
+
+
+def resolve_cn_stock_name(code: str, *candidates: Any) -> str:
+    """按优先级解析股票中文简称，绝不被纯代码覆盖。"""
+    c6 = norm_code6(code)
+    for cand in candidates:
+        if is_valid_stock_name(cand, c6):
+            return str(cand).strip()
+    if c6:
+        try:
+            from sys_utils import get_cached_stock_name, resolve_stock_name
+            nm = get_cached_stock_name(c6)
+            if is_valid_stock_name(nm, c6):
+                return str(nm).strip()
+            nm2 = resolve_stock_name(c6)
+            if is_valid_stock_name(nm2, c6):
+                return str(nm2).strip()
+        except Exception:
+            pass
+    return c6
+
+
 def safe_float(val: Any, default: float = 0.0) -> float:
     if val is None or isinstance(val, bool):
         return default
@@ -145,6 +176,8 @@ class DailyContext:
     # 前 k-1 日静态累计成交额（元）与成交量（股）：key in {2, 4, 9, 19} 对应 3V/5V/10V/20V
     hist_pv_by_k: Dict[int, float] = field(default_factory=dict)
     hist_vol_by_k: Dict[int, float] = field(default_factory=dict)
+    # 最近 25 个交易日 [(date_str, amount_yuan, vol_shares)] 供微缩图精确计算滚动 3V/5V/20V 曲线
+    recent_days_pv_vol: List[Tuple[str, float, float]] = field(default_factory=list)
     prev_close: float = 0.0
     prev_high: float = 0.0
     prev_low: float = 0.0

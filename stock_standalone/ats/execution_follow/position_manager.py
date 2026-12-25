@@ -32,6 +32,7 @@ from ats.execution_follow.contracts import (
     FollowPositionState,
     StrategySignal,
     norm_code6,
+    resolve_cn_stock_name,
 )
 
 logger = logging.getLogger("ats.execution_follow.position")
@@ -99,6 +100,7 @@ class FollowPositionManager:
                     if isinstance(d, dict):
                         pos = FollowPositionState.from_dict(d)
                         if pos.code:
+                            pos.name = resolve_cn_stock_name(pos.code, pos.name)
                             self._positions[pos.code] = pos
         except Exception as exc:
             logger.warning("[FollowPositionManager] 读取状态文件失败 (%s): %s", self._state_path, exc)
@@ -212,7 +214,7 @@ class FollowPositionManager:
                     phase = existing.phase
             pos = FollowPositionState(
                 code=c6,
-                name=name or (existing.name if existing else c6),
+                name=resolve_cn_stock_name(c6, name, existing.name if existing else ""),
                 strategy_id=strategy_id or (existing.strategy_id if existing else "vwap_multiday_structure"),
                 cost_price=round(float(cost_price or 0.0), 4),
                 initial_shares=max(sh, existing.initial_shares if (existing and sh > 0) else sh),

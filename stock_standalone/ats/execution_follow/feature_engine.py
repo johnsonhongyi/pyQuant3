@@ -29,9 +29,12 @@ from ats.execution_follow.contracts import (
     FRESH_RAMDISK,
     FRESH_STALE,
     DailyContext,
+    FollowPositionState,
     IntradayBar,
     MultiDayVWAPFeatures,
+    is_valid_stock_name,
     norm_code6,
+    resolve_cn_stock_name,
     safe_float,
 )
 
@@ -323,8 +326,11 @@ class IncrementalVWAPFeatureEngine:
 
         with self._lock:
             buf = self._buffers.setdefault(c6, _StockTrackBuffer(code=c6))
-            if quote.get("name"):
-                buf.name = str(quote["name"]).strip()
+            raw_nm = quote.get("name")
+            if is_valid_stock_name(raw_nm, c6):
+                buf.name = str(raw_nm).strip()
+            elif not is_valid_stock_name(buf.name, c6):
+                buf.name = resolve_cn_stock_name(c6)
             if buf.trade_date != trade_date:
                 self._reset_intraday_fsm(buf, trade_date)
 
@@ -555,46 +561,274 @@ class IncrementalVWAPFeatureEngine:
             buf = self._buffers.get(norm_code6(code))
             return buf.last_feat if buf else None
 
-    def get_mini_chart_payload(self, code: str, *, max_bars: int = 320) -> Dict[str, Any]:
-        """导出轻量零拷贝绘图数据（主图多日分时+VW/3V/5V/20V + 副图量能/OBV30 + 标注点）。"""
+    def get_mini_chart_payload(
+        self,
+        code: str,
+        *,
+        max_days: int = 5,
+        max_bars: int = 1200,
+        pos: Optional[FollowPositionState] = None,
+        strategy: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """
+        导出多日分时完整绘图数据：
+        - 滚动多日 VWAP 曲线 v3_curve / v5_curve / v20_curve（每根 bar 严格因果合成，不再是死水平线）
+        - 每日高低振幅箱体 day_boxes
+        - 买卖点与力竭受阻标注 chart_signals（含 BUY_REAL / BUY_SIG / SELL_S1 / SELL_S2 / REJECT）
+        - 破位下压斜箭头 trend_arrows
+        """
         c6 = norm_code6(code)
         with self._lock:
             buf = self._buffers.get(c6)
             if not buf:
                 return {}
-            # 合并历史非今日 + 今日最新 bars
             today_s = buf.trade_date
             hist_part = [b for b in buf.hist_bars if b.date != today_s]
             merged = hist_part + list(buf.today_bars)
+            if not merged:
+                return {}
+            keep_days = sorted({b.date for b in merged})[-max(1, int(max_days)):]
+            keep_set = set(keep_days)
+            merged = [b for b in merged if b.date in keep_set]
             if len(merged) > max_bars:
                 merged = merged[-max_bars:]
             feat = buf.last_feat
             daily = buf.daily
-            return {
-                "code": c6,
-                "name": buf.name or c6,
-                "prices": [b.close for b in merged],
-                "vwaps": [b.vwap for b in merged],
-                "volumes": [b.volume for b in merged],
-                "obvs": [b.obv for b in merged],
-                "maobvs": [b.maobv for b in merged],
-                "dates": [b.date for b in merged],
-                "hhmms": [b.hhmm for b in merged],
-                "v3": feat.v3 if feat else 0.0,
-                "v5": feat.v5 if feat else 0.0,
-                "v10": feat.v10 if feat else 0.0,
-                "v20": feat.v20 if feat else 0.0,
-                "support_today": daily.support_today if daily else 0.0,
-                "resist_today": daily.resist_today if daily else 0.0,
-                "reversal_line": daily.reversal_line if daily else 0.0,
-                "td_sell": daily.td_sell if daily else 0,
-                "td_buy": daily.td_buy if daily else 0,
-                "turnover_pct": feat.turnover_pct if feat else 0.0,
-                "virtual_turnover_ratio": feat.virtual_turnover_ratio if feat else 1.0,
-                "reject_markers": list(buf.reject_markers),
-                "vwap_reject_count": buf.vwap_reject_count,
-                "lower_high_count": buf.lower_high_count,
-            }
+            disp_name = resolve_cn_stock_name(c6, buf.name, pos.name if pos else "")
+
+        n = len(merged)
+        prices = [b.close for b in merged]
+        vwaps = [b.vwap for b in merged]
+        volumes = [b.volume for b in merged]
+        obvs = [b.obv for b in merged]
+        maobvs = [b.maobv for b in merged]
+        dates = [b.date for b in merged]
+        hhmms = [b.hhmm for b in merged]
+
+        # 1. 计算每日振幅箱体 day_boxes: [(start_idx, end_idx, date_str, day_high, day_low)]
+        day_boxes: List[Tuple[int, int, str, float, float]] = []
+        if n > 0:
+            s_idx = 0
+            cur_d = dates[0]
+            d_hi = prices[0]
+            d_lo = prices[0]
+            for i in range(1, n):
+                if dates[i] != cur_d:
+                    day_boxes.append((s_idx, i - 1, cur_d, d_hi, d_lo))
+                    s_idx = i
+                    cur_d = dates[i]
+                    d_hi = merged[i].high
+                    d_lo = merged[i].low
+                else:
+                    d_hi = max(d_hi, merged[i].high, merged[i].close)
+                    d_lo = min(d_lo, merged[i].low, merged[i].close)
+            day_boxes.append((s_idx, n - 1, cur_d, d_hi, d_lo))
+
+        # 2. 基于 DailyContext.recent_days_pv_vol 计算每一根 bar 的滚动 3V/5V/20V 曲线
+        day_pv_map: Dict[str, Tuple[float, float]] = {}
+        if daily and daily.recent_days_pv_vol:
+            for d_s, amt_s, vol_s in daily.recent_days_pv_vol:
+                if vol_s > 0.0 and amt_s > 0.0:
+                    day_pv_map[d_s] = (amt_s, vol_s)
+        # 用分时 bar 补充不在 tdd 历史内的日期（含当日）
+        for s_i, e_i, d_s, _h, _l in day_boxes:
+            if d_s not in day_pv_map:
+                tot_a = sum(merged[j].amount for j in range(s_i, e_i + 1))
+                tot_v = sum(merged[j].volume for j in range(s_i, e_i + 1))
+                if tot_v > 0.0 and tot_a > 0.0:
+                    day_pv_map[d_s] = (tot_a, tot_v)
+
+        all_hist_days = sorted(day_pv_map.keys())
+        v3_curve: List[float] = []
+        v5_curve: List[float] = []
+        v20_curve: List[float] = []
+
+        # 预计算每个日期之前的 (pv, vol) 累积，确保盘中 O(1) 更新滚动多日 VWAP
+        prior_pv_cache: Dict[str, Dict[int, Tuple[float, float]]] = {}
+        for d_s in sorted(set(dates)):
+            prev_days = [dd for dd in all_hist_days if dd < d_s]
+            m: Dict[int, Tuple[float, float]] = {}
+            for k_prev in (2, 4, 19):
+                sub = prev_days[-k_prev:] if len(prev_days) >= k_prev else prev_days
+                m[k_prev] = (
+                    sum(day_pv_map[dd][0] for dd in sub),
+                    sum(day_pv_map[dd][1] for dd in sub),
+                )
+            prior_pv_cache[d_s] = m
+
+        cur_day = ""
+        day_cum_a = 0.0
+        day_cum_v = 0.0
+        for b in merged:
+            if b.date != cur_day:
+                cur_day = b.date
+                day_cum_a = 0.0
+                day_cum_v = 0.0
+            day_cum_a += b.amount if b.amount > 0.0 else (b.close * b.volume)
+            day_cum_v += max(0.0, b.volume)
+            pm = prior_pv_cache.get(cur_day, {})
+            for target_list, k_prev in ((v3_curve, 2), (v5_curve, 4), (v20_curve, 19)):
+                hpv, hv = pm.get(k_prev, (0.0, 0.0))
+                tv = hv + day_cum_v
+                target_list.append((hpv + day_cum_a) / tv if tv > 0.0 else b.vwap)
+
+        # 3. 轻量因果买卖信号标注（每规则每日只标首触发点，确保图面清爽一眼看懂）
+        chart_signals: List[Dict[str, Any]] = []
+        trend_arrows: List[Tuple[int, float, int, float]] = []
+
+        # 3.1 真实持仓买入成本定位
+        if pos and pos.buy_date and pos.cost_price > 0.0:
+            buy_idx = -1
+            for i in range(n):
+                if dates[i] == pos.buy_date:
+                    buy_idx = i
+            if buy_idx >= 0:
+                chart_signals.append({
+                    "idx": buy_idx,
+                    "price": pos.cost_price,
+                    "kind": "BUY_REAL",
+                    "label": f"B {pos.cost_price:.2f}",
+                    "reason": f"持仓买入 {pos.buy_date} 成本 {pos.cost_price:.2f}",
+                })
+
+        # 3.2 扫描每天的破 VW+3V 清仓点 / 两次反抽受阻黄圈点 / 连续下倾破位趋势箭头
+        seen_day_kind: set[Tuple[str, str]] = set()
+        reject_state = "ABOVE"
+        below_arm = 0
+        above_rec = 0
+        reb_peak = 0.0
+        day_reject_cnt = 0
+        scan_day = ""
+        below_vw_v3_run = 0
+        day_peak_idx = 0
+        day_peak_px = 0.0
+        for i, b in enumerate(merged):
+            if b.date != scan_day:
+                scan_day = b.date
+                reject_state = "ABOVE"
+                below_arm = 0
+                above_rec = 0
+                reb_peak = 0.0
+                day_reject_cnt = 0
+                below_vw_v3_run = 0
+                day_peak_idx = i
+                day_peak_px = b.high
+            if b.high >= day_peak_px:
+                day_peak_px = b.high
+                day_peak_idx = i
+
+            vw = vwaps[i]
+            v3i = v3_curve[i]
+            c = prices[i]
+            if vw <= 0.0:
+                continue
+
+            # 反抽受阻黄圈识别
+            if reject_state == "ABOVE":
+                if c < vw * 0.9985:
+                    below_arm += 1
+                    if below_arm >= 2:
+                        reject_state = "BELOW_ARMED"
+                else:
+                    below_arm = 0
+            elif reject_state == "BELOW_ARMED":
+                if c >= vw * 0.9975:
+                    reject_state = "TOUCHING"
+                    reb_peak = max(b.high, c)
+                    above_rec = 1 if c >= vw * 1.0025 else 0
+            elif reject_state == "TOUCHING":
+                if c >= vw * 1.0025:
+                    above_rec += 1
+                    if above_rec >= 3:
+                        reject_state = "ABOVE"
+                        below_arm = 0
+                else:
+                    above_rec = 0
+                reb_peak = max(reb_peak, b.high, c)
+                if c < reb_peak * 0.9970 and c < vw * 0.9985:
+                    day_reject_cnt += 1
+                    reject_state = "BELOW_ARMED"
+                    if day_reject_cnt == 1 and (b.date, "REJECT") not in seen_day_kind:
+                        seen_day_kind.add((b.date, "REJECT"))
+                        chart_signals.append({
+                            "idx": i, "price": reb_peak, "kind": "REJECT",
+                            "label": "阻",
+                            "reason": f"{b.date} {b.hhmm} 反抽VWAP({vw:.2f})受阻回落",
+                        })
+                    elif day_reject_cnt >= 2 and (b.date, "SELL_S1") not in seen_day_kind:
+                        seen_day_kind.add((b.date, "SELL_S1"))
+                        chart_signals.append({
+                            "idx": i, "price": c, "kind": "SELL_S1",
+                            "label": "减1/2",
+                            "reason": f"{b.date} {b.hhmm} 反抽VWAP受阻第{day_reject_cnt}次，建议减半",
+                        })
+
+            # 破 VW+3V + OBV<MAOBV 清仓点 & 下压趋势箭头
+            if c < vw * 0.9985 and v3i > 0.0 and c < v3i * 0.9985:
+                below_vw_v3_run += 1
+                if below_vw_v3_run >= 4 and obvs[i] < maobvs[i] and (b.date, "SELL_S2") not in seen_day_kind:
+                    # 若有持仓，只在买入日之后标卖点
+                    if not pos or not pos.buy_date or b.date > pos.buy_date:
+                        seen_day_kind.add((b.date, "SELL_S2"))
+                        chart_signals.append({
+                            "idx": i, "price": c, "kind": "SELL_S2",
+                            "label": "清仓",
+                            "reason": f"{b.date} {b.hhmm} 破VW({vw:.2f})与3V({v3i:.2f})且OBV走弱，机械清仓",
+                        })
+                        if day_peak_idx < i and day_peak_px > c * 1.008:
+                            trend_arrows.append((day_peak_idx, day_peak_px, i, c))
+            else:
+                below_vw_v3_run = 0
+
+            # 买点标记（低位站稳 VW 与 3V 且 OBV>=MAOBV 且价格贴近 VW）
+            if (
+                (not pos or not pos.buy_date or b.date <= pos.buy_date)
+                and (b.date, "BUY_SIG") not in seen_day_kind
+                and v3i > 0.0
+                and c >= vw
+                and c >= v3i
+                and c <= vw * 1.015
+                and obvs[i] >= maobvs[i]
+                and b.hhmm >= "14:00"
+            ):
+                seen_day_kind.add((b.date, "BUY_SIG"))
+                chart_signals.append({
+                    "idx": i, "price": c, "kind": "BUY_SIG",
+                    "label": "买",
+                    "reason": f"{b.date} {b.hhmm} 尾盘站稳VW({vw:.2f})+3V({v3i:.2f})且OBV强",
+                })
+
+        return {
+            "code": c6,
+            "name": disp_name,
+            "prices": prices,
+            "vwaps": vwaps,
+            "v3_curve": v3_curve,
+            "v5_curve": v5_curve,
+            "v20_curve": v20_curve,
+            "volumes": volumes,
+            "obvs": obvs,
+            "maobvs": maobvs,
+            "dates": dates,
+            "hhmms": hhmms,
+            "day_boxes": day_boxes,
+            "chart_signals": chart_signals,
+            "trend_arrows": trend_arrows,
+            "v3": feat.v3 if feat else (v3_curve[-1] if v3_curve else 0.0),
+            "v5": feat.v5 if feat else (v5_curve[-1] if v5_curve else 0.0),
+            "v10": feat.v10 if feat else 0.0,
+            "v20": feat.v20 if feat else (v20_curve[-1] if v20_curve else 0.0),
+            "support_today": daily.support_today if daily else 0.0,
+            "resist_today": daily.resist_today if daily else 0.0,
+            "reversal_line": daily.reversal_line if daily else 0.0,
+            "td_sell": daily.td_sell if daily else 0,
+            "td_buy": daily.td_buy if daily else 0,
+            "turnover_pct": feat.turnover_pct if feat else 0.0,
+            "virtual_turnover_ratio": feat.virtual_turnover_ratio if feat else 1.0,
+            "reject_markers": list(buf.reject_markers),
+            "vwap_reject_count": buf.vwap_reject_count,
+            "lower_high_count": buf.lower_high_count,
+        }
 
     def get_latency_stats(self) -> Dict[str, float]:
         with self._lock:

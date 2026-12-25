@@ -206,15 +206,33 @@ def build_daily_context_from_df(
     daily_obv = _last("obv_val", 0.0)
     daily_maobv = _last("maobv", 0.0)
 
-    # CAPITAL 字段在不同版本 tdd 中可能为股或万股，自动规整为“股”
-    raw_cap = _last("CAPITAL", 0.0)
-    capital_shares = raw_cap
-    if 0.0 < raw_cap < 1_000_000.0 and avg_vol_5d > 1_000_000.0:
-        capital_shares = raw_cap * 10000.0
-    elif 0.0 < raw_cap < 10_000_000.0 and avg_vol_5d > 50_000_000.0:
-        capital_shares = raw_cap * 100.0
+    # CAPITAL 字段在不同版本 tdd 中可能非真实流通股本，优先使用 ratio1~ratio5 精确换手率反推
+    ratio_vals = [_last(f"ratio{i}", 0.0) for i in range(1, 6)]
+    valid_ratios = [r for r in ratio_vals if r > 0.0]
+    last_ratio1 = ratio_vals[0] if ratio_vals else 0.0
 
-    avg_turnover_5d = (avg_vol_5d / capital_shares * 100.0) if capital_shares > 0 else 0.0
+    capital_shares = 0.0
+    if last_ratio1 > 0.0 and prev_v > 0.0:
+        capital_shares = prev_v / (last_ratio1 / 100.0)
+    else:
+        raw_cap = _last("CAPITAL", 0.0)
+        capital_shares = raw_cap
+        if 0.0 < raw_cap < 1_000_000.0 and avg_vol_5d > 1_000_000.0:
+            capital_shares = raw_cap * 10000.0
+        elif 0.0 < raw_cap < 10_000_000.0 and avg_vol_5d > 50_000_000.0:
+            capital_shares = raw_cap * 100.0
+
+    if valid_ratios:
+        avg_turnover_5d = float(sum(valid_ratios) / len(valid_ratios))
+    else:
+        avg_turnover_5d = (avg_vol_5d / capital_shares * 100.0) if capital_shares > 0 else 0.0
+
+    # 保存最近 25 日 (date, amount, vol) 供微缩图绘制滚动 3V/5V/20V 曲线
+    date_strs = hist["_date_str"].tolist()
+    recent_days_pv_vol: List[Tuple[str, float, float]] = [
+        (str(d), float(a), float(v))
+        for d, a, v in zip(date_strs[-25:], amts[-25:], vols[-25:])
+    ]
 
     zone = _classify_daily_zone(
         last_close=prev_c, ma5=ma5, ma10=ma10, ma20=ma20,
@@ -246,6 +264,7 @@ def build_daily_context_from_df(
         daily_maobv=daily_maobv,
         hist_pv_by_k=hist_pv_by_k,
         hist_vol_by_k=hist_vol_by_k,
+        recent_days_pv_vol=recent_days_pv_vol,
         prev_close=round(prev_c, 3),
         prev_high=round(prev_h, 3),
         prev_low=round(prev_l, 3),
@@ -308,14 +327,14 @@ class RamdiskTdxDataFeed:
         day_key = asof_date or datetime.datetime.now().strftime("%Y-%m-%d")
         cache_key = (c6, day_key, bool(full))
         with self._lock:
-            hit = self._daily_cache.get(cache_key)
-            if hit is not None:
-                return hit
             if not full:
-                # 若已有完整版则直接复用
+                # 优先返回后台 Stage 2 已补齐的 full=True 384 列上下文，防止被 fastohlc 覆盖回退
                 hit_full = self._daily_cache.get((c6, day_key, True))
                 if hit_full is not None:
                     return hit_full
+            hit = self._daily_cache.get(cache_key)
+            if hit is not None:
+                return hit
 
         try:
             if self._daily_loader is not None:
