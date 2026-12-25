@@ -67,6 +67,7 @@ def _get_work_time_ratio(now_dt: Optional[datetime.datetime] = None) -> float:
 class _StockTrackBuffer:
     code: str
     name: str = ""
+    name_resolved: bool = False
     trade_date: str = ""
     daily: Optional[DailyContext] = None
     hist_bars: List[IntradayBar] = field(default_factory=list)   # 近 3~5 日分时（含 VW/OBV）
@@ -366,8 +367,10 @@ class IncrementalVWAPFeatureEngine:
             raw_nm = quote.get("name")
             if is_valid_stock_name(raw_nm, c6):
                 buf.name = str(raw_nm).strip()
-            elif not is_valid_stock_name(buf.name, c6):
+                buf.name_resolved = True
+            elif not buf.name_resolved:
                 buf.name = resolve_cn_stock_name(c6)
+                buf.name_resolved = True
             if buf.trade_date != trade_date:
                 self._reset_intraday_fsm(buf, trade_date)
 
@@ -527,8 +530,7 @@ class IncrementalVWAPFeatureEngine:
         if daily and daily.daily_positioning_by_date:
             d_pos_info = daily.daily_positioning_by_date.get(trade_date)
             if d_pos_info is None:
-                last_k = max(daily.daily_positioning_by_date.keys())
-                d_pos_info = daily.daily_positioning_by_date.get(last_k)
+                d_pos_info = next(reversed(daily.daily_positioning_by_date.values()), None)
         ma_spr_p = float((d_pos_info or {}).get("ma_spread_pct", 0.0) or 0.0)
         m20_slp_p = float((d_pos_info or {}).get("ma20_slope_5d_pct", 0.0) or 0.0)
         b20_p = float((d_pos_info or {}).get("bias20_prev_pct", 0.0) or 0.0)
