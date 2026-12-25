@@ -893,7 +893,8 @@ class CommandCenterDialog(QWidget):
             pass
         try:
             from ats.alert_notifier import AlertNotifier
-            mem_rows = AlertNotifier.get_instance().get_recent_alerts(limit=150)
+            notifier = getattr(AlertNotifier, "_instance", None)
+            mem_rows = notifier.get_recent_alerts(limit=150) if notifier is not None else []
             for r in mem_rows:
                 if source_filter and source_filter not in ("全部", "ALL") and source_filter not in str(r.get("source") or ""):
                     continue

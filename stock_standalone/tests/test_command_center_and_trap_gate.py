@@ -356,8 +356,9 @@ def test_command_center_dialog_qt_smoke(tmp_path: Path):
     assert app is not None
 
     mp_db = tmp_path / "market_pulse.db"
+    empty_min_pkl = tmp_path / "empty_minute.pkl"
     _make_market_pulse_db(mp_db, [("2026-12-23", 700, 4800, 40, 50, 12.7, -0.7, "PANIC")])
-    ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=mp_db)
+    ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=mp_db, minute_cache_path=empty_min_pkl)
     ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
     manual_p = tmp_path / "manual_holdings.json"
     upsert_manual_holding("600519", "贵州茅台", 1500.0, 100, "2026-12-22", path=manual_p)
@@ -369,6 +370,7 @@ def test_command_center_dialog_qt_smoke(tmp_path: Path):
     dlg = CommandCenterDialog(
         live_df_provider=lambda: live_df,
         root_dir=tmp_path,
+        minute_cache_path=empty_min_pkl,
         manual_holdings_path=manual_p,
         layout_config_path=tmp_path / "cc_smoke_layout.json",
         evaluator=ev,
