@@ -1096,6 +1096,80 @@ def test_add_follow_position_dialog_defaults_0_and_100():
     app.processEvents()
 
 
+def test_wave_reentry_prewindow_holding_high_shield_and_weekend_date():
+    import datetime
+    from ats.execution_follow.pendulum_escape import (
+        is_strong_uptrend_pullback_shield,
+        simulate_vwap_wave_signals,
+    )
+    from ats.execution_follow.ramdisk_tdx_feed import _resolve_active_trade_date
+
+    # 1. 高位强板横盘洗盘盾（002645 12-25 10:10~10:20 均价斜率暂平仍受保护）
+    assert is_strong_uptrend_pullback_shield(
+        price=12.95, vw=12.99, v3=12.45, prev_close=12.31,
+        vw_slope_pct=0.0, obv=500000.0, maobv=300000.0,
+    ) is True
+
+    # 2. 周六 2026-12-26 01:20 必须回退到最近交易日 2026-12-25
+    sat_dt = datetime.datetime(2026, 12, 26, 1, 20)
+    assert _resolve_active_trade_date(sat_dt) == "2026-12-25"
+
+    # 3. 买入日早于视口首日 (600150 风格)：初始即入 LONG_T1 管理，破位清仓后仍能捕获后续新波段
+    merged = []
+    vwaps, v3c, v5c, v20c, obvs, maobvs = [], [], [], [], [], []
+    base_ts = 1796088600.0
+    # Day 1 (12-01): 跌破 VW+3V+OBV 触发清仓
+    for m in range(10):
+        px = 35.0 - m * 0.05
+        merged.append(IntradayBar(ts=base_ts + m * 60, date="2026-12-01", hhmm=f"10:{m:02d}", open=px, high=px + 0.02, low=px - 0.02, close=px, volume=10000.0, amount=px * 10000.0))
+        vwaps.append(35.3); v3c.append(35.2); v5c.append(35.2); v20c.append(35.1)
+        obvs.append(100.0); maobvs.append(300.0)
+    # Day 2 (12-02): 冷静期
+    for m in range(5):
+        px = 35.0
+        merged.append(IntradayBar(ts=base_ts + 86400 + m * 60, date="2026-12-02", hhmm=f"10:{m:02d}", open=px, high=px + 0.02, low=px - 0.02, close=px, volume=10000.0, amount=px * 10000.0))
+        vwaps.append(35.0); v3c.append(35.0); v5c.append(35.0); v20c.append(35.0)
+        obvs.append(100.0); maobvs.append(200.0)
+    # Day 3 (12-03): 黄金坑拉回逃逸 (pos.buy_date 在视口之前，不再永久死锁)
+    for m in range(10):
+        lo = 34.0 if m == 0 else 35.0
+        px = 34.3 if m == 0 else 35.4
+        merged.append(IntradayBar(ts=base_ts + 172800 + m * 60, date="2026-12-03", hhmm=f"14:{25 + m:02d}", open=35.0, high=35.5, low=lo, close=px, volume=30000.0, amount=px * 30000.0))
+        vwaps.append(35.1); v3c.append(35.1); v5c.append(35.1); v20c.append(35.0)
+        obvs.append(500.0); maobvs.append(200.0)
+
+    pos_pre = FollowPositionState(
+        code="600150", name="中国船舶", cost_price=34.25,
+        current_shares=100, sellable_shares=100, buy_date="2026-11-20",
+    )
+    daily_pre = DailyContext(
+        code="600150", is_valid=True,
+        daily_positioning_by_date={
+            "2026-12-03": {"ma5_prev": 35.0, "ma10_prev": 35.0, "ma20_prev": 34.9, "ma_spread_pct": 1.0, "ma20_slope_5d_pct": 0.2, "bias20_prev_pct": 0.3, "prev_close": 35.0, "avg_vol_5d": 100000.0, "td_sell": 0, "td_buy": 0, "zone": "MID_TREND"},
+        },
+    )
+    sigs_pre, _, evs_pre, _ = simulate_vwap_wave_signals(
+        merged, vwaps, v3c, v5c, v20c, obvs, maobvs, daily=daily_pre, pos=pos_pre, code="600150",
+    )
+    assert any(s["kind"] == "SELL_S2" for s in sigs_pre)
+    assert len(evs_pre) == 1 and evs_pre[0]["entry_date"] == "2026-12-03"
+
+    # 4. 买入日在视口内 (300619 风格)：清仓返回 FLAT 后，后续日期逃逸买点必须正常触发
+    pos_in = FollowPositionState(
+        code="300619", name="金银河", cost_price=35.5,
+        current_shares=100, sellable_shares=100, buy_date="2026-11-30",
+    )
+    merged_in = [IntradayBar(ts=base_ts - 86400, date="2026-11-30", hhmm="14:55", open=35.5, high=35.6, low=35.4, close=35.5, volume=10000.0, amount=355000.0)] + merged
+    sigs_in, _, evs_in, _ = simulate_vwap_wave_signals(
+        merged_in, [35.5] + vwaps, [35.5] + v3c, [35.5] + v5c, [35.5] + v20c, [200.0] + obvs, [200.0] + maobvs,
+        daily=daily_pre, pos=pos_in, code="300619",
+    )
+    assert any(s["kind"] == "BUY_REAL" for s in sigs_in)
+    assert any(s["kind"] == "SELL_S2" for s in sigs_in)
+    assert len(evs_in) == 1 and evs_in[0]["entry_date"] == "2026-12-03"
+
+
+
 
 
 

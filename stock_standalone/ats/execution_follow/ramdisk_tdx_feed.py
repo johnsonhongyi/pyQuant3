@@ -105,6 +105,28 @@ def _extract_bar_date_hhmm(idx: Any, row: Any, fallback_date: str) -> Tuple[str,
     return ds, hm
 
 
+def _resolve_active_trade_date(now_dt: Optional[datetime.datetime] = None) -> str:
+    """解析当前有效交易日（周末/节假日/盘前 <09:15 自动回退最近已完成交易日，杜绝周六假日期）。"""
+    dt = now_dt or datetime.datetime.now()
+    today_s = dt.strftime("%Y-%m-%d")
+    hhmm = dt.hour * 100 + dt.minute
+    try:
+        from JohnsonUtil import commonTips as cct
+        if bool(cct.get_day_istrade_date(today_s)) and hhmm >= 915:
+            return today_s
+        last_td = str(cct.last_tddate(1) or "").strip()[:10]
+        if len(last_td) == 10:
+            return last_td
+    except Exception:
+        pass
+    d = dt.date()
+    if hhmm < 915:
+        d -= datetime.timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= datetime.timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
 def _safe_resolve_ramdisk(filename: str) -> Optional[Path]:
     """统一通过 cct.get_ramdisk_path + sys_utils.safe_resolve_path 解析 RAMDisk 文件路径。"""
     raw = ""
@@ -711,7 +733,7 @@ class RamdiskTdxDataFeed:
             return []
 
         attrs_td = str(getattr(df, "attrs", {}).get("trade_date", "") or "").strip()[:10]
-        today_s = attrs_td if len(attrs_td) == 10 else datetime.datetime.now().strftime("%Y-%m-%d")
+        today_s = attrs_td if len(attrs_td) == 10 else _resolve_active_trade_date()
         bars_map: Dict[Tuple[str, str], IntradayBar] = {}
         try:
             if "date" in df.columns:
@@ -770,9 +792,12 @@ class RamdiskTdxDataFeed:
             return {}
 
         now_dt = datetime.datetime.now()
-        today_s = now_dt.strftime("%Y-%m-%d")
+        today_s = _resolve_active_trade_date(now_dt)
         raw_hhmm_int = now_dt.hour * 100 + now_dt.minute
-        default_hhmm_int = 1500 if raw_hhmm_int > 1500 else raw_hhmm_int
+        if today_s != now_dt.strftime("%Y-%m-%d") or raw_hhmm_int > 1500:
+            default_hhmm_int = 1500
+        else:
+            default_hhmm_int = raw_hhmm_int
         out: Dict[str, Dict[str, Any]] = {}
         for r in raw_rows:
             if not isinstance(r, dict):

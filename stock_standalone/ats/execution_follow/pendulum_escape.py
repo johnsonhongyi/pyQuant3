@@ -45,15 +45,23 @@ def is_strong_uptrend_pullback_shield(
     """
     if price <= 0.0 or vw <= 0.0 or v3 <= 0.0:
         return False
-    if vw_slope_pct < 0.025:
-        return False
     if obv < maobv:
         return False
     if price < v3 * 1.012:
         return False
-    if prev_close > 0.0 and price < prev_close * 1.02:
-        return False
-    return True
+    # 1. 主动上倾突破洗盘（VWAP 陡升且涨幅 >= +2%）
+    if vw_slope_pct >= 0.025 and (prev_close <= 0.0 or price >= prev_close * 1.02):
+        return True
+    # 2. 高位强板横盘蓄势（均价与现价均 >= +3.5% 且显著高于 3V，防 002645 12-25 10:10~10:20 斜率走平误洗）
+    if (
+        prev_close > 0.0
+        and vw >= prev_close * 1.035
+        and price >= prev_close * 1.035
+        and vw >= v3 * 1.015
+        and vw_slope_pct >= -0.025
+    ):
+        return True
+    return False
 
 
 def detect_pendulum_escape_bar(
@@ -281,6 +289,20 @@ def simulate_vwap_wave_signals(
     entry_date = ""
     entry_day_idx = -99
     entry_price = 0.0
+    # 关键修复：若真实持仓买入日早于当前图表视口首日（如 600150 2026-11-20 买入，20日图从 11-30 开始），
+    # 初始即以 LONG_T1 载入，既纳入卖出管理又不会导致整段死锁在 FLAT 零信号！
+    if (
+        pos is not None
+        and pos.current_shares > 0
+        and pos.buy_date
+        and pos.cost_price > 0.0
+        and buy_real_idx == -1
+        and pos.buy_date < merged[0].date
+    ):
+        state = "LONG_T1"
+        entry_date = pos.buy_date
+        entry_day_idx = -1
+        entry_price = float(pos.cost_price)
     open_event: Optional[Dict[str, Any]] = None
     wave_emitted_reject = False
     wave_emitted_s1 = False
@@ -396,7 +418,7 @@ def simulate_vwap_wave_signals(
             if (
                 not day_emitted_buy
                 and d_idx >= cooldown_until_day_idx
-                and (not pos or not pos.buy_date or d < pos.buy_date)
+                and (not pos or not pos.buy_date or d != pos.buy_date)
             ):
                 # 计算相对量比（使用当日累计成交量 vs 前5日均量，尾盘接近 1:1）
                 avg_v5 = est_avg_vol_by_day.get(d, 0.0)
