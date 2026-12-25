@@ -660,4 +660,219 @@ def test_daily_kline_payload_and_10d_20d_modes(tmp_path: Path):
     feed.close()
 
 
+def test_sbc_ad_period_rotation_and_magnetic_dock(tmp_path: Path):
+    import json
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtCore import QEvent, QRect, Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.follow_strategy_manager_dialog import (
+        FollowStrategyManagerDialog,
+        _format_follow_dock_window_title,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    layout_p = tmp_path / "follow_dock.json"
+    reg = StrategyRegistry(profiles_path=tmp_path / "profiles.json")
+    reg.register(VWAPMultiDayStructureStrategy())
+    mgr = FollowPositionManager(state_path=tmp_path / "pos.json", audit_log_path=tmp_path / "audit.jsonl")
+    feed = RamdiskTdxDataFeed(
+        daily_loader=lambda c, dl, full: pd.DataFrame(),
+        quote_fetcher=lambda codes: [],
+    )
+    dlg = FollowStrategyManagerDialog(
+        feed=feed, pos_manager=mgr, registry=reg,
+        auto_start_timer=False, layout_config_path=layout_p,
+    )
+    assert dlg._magnetic_dock is not None
+    assert dlg._chart_mode == "5d"
+
+    # A/D 对齐 SBC 周期切换（双向循环）
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_D, Qt.KeyboardModifier.NoModifier))
+    assert dlg._chart_mode == "10d"
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_D, Qt.KeyboardModifier.NoModifier))
+    assert dlg._chart_mode == "20d"
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_D, Qt.KeyboardModifier.NoModifier))
+    assert dlg._chart_mode == "day"
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_D, Qt.KeyboardModifier.NoModifier))
+    assert dlg._chart_mode == "1d"
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier))
+    assert dlg._chart_mode == "day"
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier))
+    assert dlg._chart_mode == "20d"
+
+    # Ctrl+A / Ctrl+D 不触发周期切换
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier))
+    assert dlg._chart_mode == "20d"
+
+    # T 键置顶自动暂存并退出贴边，取消置顶恢复 _top_restore_dock
+    dlg.anchor_edge = "right"
+    dlg.normal_geometry = QRect(600, 100, 720, 460)
+    dlg.is_hidden_state = False
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier))
+    assert dlg.stays_on_top is True
+    assert dlg.anchor_edge is None
+    assert dlg._top_restore_dock is not None
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_T, Qt.KeyboardModifier.NoModifier))
+    assert dlg.stays_on_top is False
+    assert dlg._top_restore_dock is None
+    assert dlg.anchor_edge == "right"
+
+    # 磁吸状态持久化
+    dlg.anchor_edge = "right"
+    dlg.is_hidden_state = True
+    dlg._save_layout(sync=True)
+    saved = json.loads(layout_p.read_text(encoding="utf-8"))
+    assert saved["anchor_edge"] == "right"
+    assert saved["is_hidden_state"] is True
+    assert "geometry" in saved and len(saved["geometry"]) == 4
+
+    # 动态把手标题格式
+    dlg._apply_cycle_payload({"rows": [], "p0": 2, "p1": 1, "buy": 3, "perf": {}})
+    assert dlg.windowTitle() == _format_follow_dock_window_title(0, 2, 1, 3)
+    assert "清2" in dlg.windowTitle() and "减1" in dlg.windowTitle() and "买3" in dlg.windowTitle()
+
+    dlg.close()
+    feed.close()
+
+
+def test_auto_follow_ats_startup_persistence_follow_and_command_center(tmp_path: Path, monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.delenv("ATS_IS_CLOSING", raising=False)
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.command_center_dialog import (
+        CommandCenterDialog,
+        should_auto_open_command_center,
+    )
+    from ats.ui.follow_strategy_manager_dialog import (
+        FollowStrategyManagerDialog,
+        should_auto_open_follow_strategy,
+    )
+
+    app = QApplication.instance() or QApplication([])
+
+    # --- 1. FollowStrategyManagerDialog ---
+    f_layout = tmp_path / "follow_auto.json"
+    assert should_auto_open_follow_strategy(f_layout) is False
+    reg = StrategyRegistry(profiles_path=tmp_path / "profiles.json")
+    reg.register(VWAPMultiDayStructureStrategy())
+    mgr = FollowPositionManager(state_path=tmp_path / "pos.json", audit_log_path=tmp_path / "audit.jsonl")
+    feed = RamdiskTdxDataFeed(daily_loader=lambda c, dl, full: pd.DataFrame(), quote_fetcher=lambda codes: [])
+
+    class _FakeParent:
+        def __init__(self):
+            self._is_closing = False
+            self._is_exiting = False
+
+    parent = _FakeParent()
+    fdlg = FollowStrategyManagerDialog(
+        parent=parent, feed=feed, pos_manager=mgr, registry=reg,
+        auto_start_timer=False, layout_config_path=f_layout,
+    )
+    fdlg.show()
+    app.processEvents()
+    assert should_auto_open_follow_strategy(f_layout) is True
+
+    # 用户主动关闭 -> 下次不随 ATS 启动
+    fdlg.close()
+    app.processEvents()
+    assert should_auto_open_follow_strategy(f_layout) is False
+
+    # 重新打开 -> 恢复 is_open=True；模拟 ATS 退出 -> 保留 is_open=True
+    fdlg.show()
+    app.processEvents()
+    assert should_auto_open_follow_strategy(f_layout) is True
+    fdlg._closing_with_ats = True
+    fdlg.close()
+    app.processEvents()
+    assert should_auto_open_follow_strategy(f_layout) is True
+
+    # 磁吸隐藏态随 ATS 退出 -> 同样保留 is_open=True
+    fdlg2 = FollowStrategyManagerDialog(
+        parent=parent, feed=RamdiskTdxDataFeed(daily_loader=lambda c, dl, full: pd.DataFrame(), quote_fetcher=lambda codes: []),
+        pos_manager=mgr, registry=reg, auto_start_timer=False, layout_config_path=f_layout,
+    )
+    fdlg2.show()
+    app.processEvents()
+    fdlg2.anchor_edge = "right"
+    fdlg2.is_hidden_state = True
+    fdlg2.hide()
+    parent._is_closing = True
+    fdlg2.close()
+    app.processEvents()
+    assert should_auto_open_follow_strategy(f_layout) is True
+    parent._is_closing = False
+
+    # --- 2. CommandCenterDialog (作战台) ---
+    cc_layout = tmp_path / "cc_auto.json"
+    assert should_auto_open_command_center(cc_layout) is False
+    empty_min = tmp_path / "empty_min.pkl"
+    empty_min.write_bytes(b"")
+    from ats.market_regime_and_trap_evaluator import MarketRegimeTrapEvaluator
+    from ats.unified_signal_ledger import UnifiedSignalLedger
+    cc_ev = MarketRegimeTrapEvaluator(
+        root_dir=tmp_path,
+        market_pulse_db=tmp_path / "mp.db",
+        minute_cache_path=empty_min,
+    )
+    cc_ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
+
+    cc_dlg = CommandCenterDialog(
+        parent=parent,
+        root_dir=tmp_path,
+        minute_cache_path=empty_min,
+        manual_holdings_path=tmp_path / "manual_h.json",
+        layout_config_path=cc_layout,
+        evaluator=cc_ev,
+        ledger=cc_ledger,
+        auto_start_timer=False,
+    )
+    cc_dlg.show()
+    app.processEvents()
+    from ats.ui.styles import flush_config_writer
+    flush_config_writer(timeout_sec=1.0)
+    assert should_auto_open_command_center(cc_layout) is True
+
+    # 用户主动关闭作战台 -> 下次不随 ATS 启动
+    cc_dlg.close()
+    app.processEvents()
+    assert should_auto_open_command_center(cc_layout) is False
+
+    # 重新打开并在 ATS 退出时关闭 -> 保留 is_open=True
+    cc_dlg.show()
+    app.processEvents()
+    flush_config_writer(timeout_sec=1.0)
+    assert should_auto_open_command_center(cc_layout) is True
+    cc_dlg._closing_with_ats = True
+    cc_dlg.close()
+    app.processEvents()
+    assert should_auto_open_command_center(cc_layout) is True
+
+    # 磁吸隐藏态随 ATS 退出 -> 保留 is_open=True
+    cc_dlg2 = CommandCenterDialog(
+        parent=parent,
+        root_dir=tmp_path,
+        minute_cache_path=empty_min,
+        manual_holdings_path=tmp_path / "manual_h.json",
+        layout_config_path=cc_layout,
+        evaluator=cc_ev,
+        ledger=cc_ledger,
+        auto_start_timer=False,
+    )
+    cc_dlg2.show()
+    app.processEvents()
+    cc_dlg2.anchor_edge = "left"
+    cc_dlg2.is_hidden_state = True
+    cc_dlg2.hide()
+    parent._is_closing = True
+    cc_dlg2.close()
+    app.processEvents()
+    assert should_auto_open_command_center(cc_layout) is True
+    for w in (fdlg, fdlg2, cc_dlg, cc_dlg2):
+        w.deleteLater()
+    app.processEvents()
+    feed.close()
+
+
+
 

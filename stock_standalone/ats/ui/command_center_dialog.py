@@ -208,6 +208,18 @@ def _layout_config_path() -> Path:
         return Path(tempfile.gettempdir()) / "command_center_layout.json"
 
 
+def should_auto_open_command_center(layout_path: Optional[str | Path] = None) -> bool:
+    """读取作战总台持久化开关：仅当上次退出 ATS 时仍保持打开/磁吸态才自动随 ATS 启动。"""
+    path = Path(layout_path) if layout_path else _layout_config_path()
+    try:
+        if not path.is_file():
+            return False
+        from ats.ui.styles import load_config_node
+        return bool(load_config_node("is_open", False, config_path=str(path)))
+    except Exception:
+        return False
+
+
 _UNSET = object()
 _MISSING_TEXTS = frozenset({"", "-", "--", "---", "--:--:--", "null", "None", "N/A"})
 _HOLD_STATUS_RANK = {
@@ -451,6 +463,8 @@ class CommandCenterDialog(QWidget):
         self._extra_tdx_records: List[HoldingRecord] = []
         self._refreshing = False
         self._closed = False
+        self._closing_with_ats: bool = False
+        self._is_open_state: bool = True
         self._is_rendering = False
         self._is_auto_fitting = False
         self._needs_full_render = False
@@ -1627,6 +1641,9 @@ class CommandCenterDialog(QWidget):
                 self._magnetic_dock.hide_to_edge()
         self._save_window_layout(sync=False)
 
+    def is_open_for_restore(self) -> bool:
+        return not self._closed and (self.isVisible() or bool(getattr(self, "is_hidden_state", False)))
+
     def _save_window_layout(self, sync: bool = False) -> None:
         try:
             from ats.ui.styles import flush_config_writer, save_config_nodes_async
@@ -1644,6 +1661,7 @@ class CommandCenterDialog(QWidget):
                 "anchor_edge": None if (self.stays_on_top or is_max) else self.anchor_edge,
                 "is_hidden_state": False if (self.stays_on_top or is_max) else bool(self.is_hidden_state),
                 "is_maximized": is_max,
+                "is_open": bool(self._is_open_state),
             }
             top_sizes = self.top_split.sizes()
             if top_sizes and sum(top_sizes) > 0:
@@ -1800,6 +1818,8 @@ class CommandCenterDialog(QWidget):
     def showEvent(self, event) -> None:
         was_closed = self._closed
         self._closed = False
+        self._closing_with_ats = False
+        self._is_open_state = True
         if was_closed and hasattr(self, "_magnetic_dock") and self._magnetic_dock:
             self._magnetic_dock.on_window_reopened()
         super().showEvent(event)
@@ -1813,8 +1833,16 @@ class CommandCenterDialog(QWidget):
                 self.hover_timer.start()
             if self._needs_full_render and self._last_payload:
                 self._render_full_payload(self._last_payload)
+        self._save_window_layout(sync=False)
 
     def closeEvent(self, event) -> None:
+        closing_with_ats = bool(
+            getattr(self, "_closing_with_ats", False)
+            or getattr(self._py_parent, "_is_closing", False)
+            or getattr(self._py_parent, "_is_exiting", False)
+            or os.environ.get("ATS_IS_CLOSING") == "1"
+        )
+        self._is_open_state = bool(self.is_open_for_restore() and closing_with_ats)
         self._closed = True
         for tname in ("_timer", "snap_timer", "hover_timer", "_layout_save_timer", "_status_revert_timer"):
             t = getattr(self, tname, None)

@@ -7797,6 +7797,8 @@ class ATSMainWindow(QMainWindow):
             QTimer.singleShot(80, self._apply_unified_layout_on_ready)
             QTimer.singleShot(1700, self._restore_tdx_watchlist_on_startup)
             QTimer.singleShot(1900, self._restore_market_tide_on_startup)
+            QTimer.singleShot(2100, self._restore_command_center_on_startup)
+            QTimer.singleShot(2300, self._restore_follow_strategy_on_startup)
         if self._ipo_detector_enabled and not getattr(
             self, '_ipo_detector_autostart_scheduled', False
         ):
@@ -9075,9 +9077,22 @@ class ATSMainWindow(QMainWindow):
         cc_dlg = getattr(self, '_command_center_dlg', None)
         if cc_dlg and not isdeleted(cc_dlg):
             try:
-                cc_dlg.close()
+                cc_dlg._closing_with_ats = True
+                if not hasattr(cc_dlg, 'is_open_for_restore') or cc_dlg.is_open_for_restore():
+                    cc_dlg.close()
             except Exception as e:
                 print(f"[ATSMainWindow] Error closing command center dialog on close: {e}")
+
+        fs_dlg = getattr(self, '_follow_strategy_dlg', None)
+        if fs_dlg and not isdeleted(fs_dlg):
+            try:
+                fs_dlg._closing_with_ats = True
+                if not hasattr(fs_dlg, 'is_open_for_restore') or fs_dlg.is_open_for_restore():
+                    fs_dlg.close()
+                elif getattr(fs_dlg, '_feed', None) is not None:
+                    fs_dlg._feed.close()
+            except Exception as e:
+                print(f"[ATSMainWindow] Error closing follow strategy dialog on close: {e}")
                 
         try:
             import ats.ui.multi_period_dialog as mpd
@@ -9926,6 +9941,38 @@ class ATSMainWindow(QMainWindow):
         except Exception as exc:
             self._ledger_maint_running = False
             logger.debug("[ATSMainWindow] ledger maintenance thread start failed: %s", exc)
+
+    def _restore_command_center_on_startup(self):
+        if getattr(self, '_command_center_startup_checked', False) or getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return
+        if getattr(self, '_close_requested', False):
+            QTimer.singleShot(250, self._restore_command_center_on_startup)
+            return
+        self._command_center_startup_checked = True
+        if getattr(self, '_command_center_dlg', None) is not None:
+            return
+        try:
+            from ats.ui.command_center_dialog import should_auto_open_command_center
+            if should_auto_open_command_center():
+                self.open_command_center(cold_start=True)
+        except Exception as exc:
+            logger.warning(f"实盘作战总台自动恢复失败: {exc}")
+
+    def _restore_follow_strategy_on_startup(self):
+        if getattr(self, '_follow_strategy_startup_checked', False) or getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return
+        if getattr(self, '_close_requested', False):
+            QTimer.singleShot(250, self._restore_follow_strategy_on_startup)
+            return
+        self._follow_strategy_startup_checked = True
+        if getattr(self, '_follow_strategy_dlg', None) is not None:
+            return
+        try:
+            from ats.ui.follow_strategy_manager_dialog import should_auto_open_follow_strategy
+            if should_auto_open_follow_strategy():
+                self.open_follow_strategy_manager(cold_start=True)
+        except Exception as exc:
+            logger.warning(f"实盘跟单策略管理器自动恢复失败: {exc}")
 
     def open_command_center(self, cold_start: bool = False):
         """调起【🎯 实盘决策与持仓作战总台】（系统级独立窗口 · 完整磁吸与把手实时统计）。"""
