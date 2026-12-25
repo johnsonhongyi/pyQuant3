@@ -234,37 +234,159 @@ class FollowPositionsTableModel(QAbstractTableModel):
 class MiniMultiDayVWAPWidget(QWidget):
     """
     极速原生 QPainter 双副图（< 8ms 重绘，零对象泄漏）：
-    - 主图：每日振幅黄框 + 多空底色带 + 滚动 VW/3V/5V/20V 曲线 + 买卖点醒目徽章/破位箭头 + 防重叠右轴
+    - 主图：每日振幅黄框 + 多空底色带 + 滚动 VW/3V/5V/20V 曲线 + 买卖点防重叠胶囊/破位箭头 + 防重叠右轴
     - 副图：红绿成交量柱 + OBV(30)/MAOBV(30) 红绿强弱填充
-    - 交互：鼠标悬停十字准线，顶部实时回显精确时刻/价格(较成本%)/均价带/OBV/最近信号理由
+    - 交互（类通达信）：鼠标滚轮以光标为中心放大/缩小、左键拖拽平移、右键/0键复原全视口、双击放大(X)、悬停十字准线
     """
+
+    double_clicked = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(230)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.WheelFocus)
         self._payload: Dict[str, Any] = {}
         self._cost_price: float = 0.0
         self._inval_price: float = 0.0
-        self._hover_idx: int = -1
-        self._geom_cache: Tuple[float, float, int] = (8.0, 100.0, 0)  # (left_pad, plot_w, n)
+        self._hover_idx: int = -1       # 相对于全局序列的索引
+        self._view_start: int = 0
+        self._view_end: int = 0         # 开区间 [view_start, view_end)
+        self._is_panning: bool = False
+        self._pan_start_x: float = 0.0
+        self._pan_orig_start: int = 0
+        self._pan_orig_end: int = 0
+        self._last_code: str = ""
+        self._last_zoom_banner: str = ""
+        self._summary_banner: str = ""
+        self._geom_cache: Tuple[float, float, int, int, int] = (10.0, 100.0, 0, 0, 0)  # (left, plot_w, vs, ve, total_n)
+
+    def set_summary_banner(self, text: str) -> None:
+        self._summary_banner = str(text or "")
+        self.update()
 
     def set_payload(self, payload: Dict[str, Any], *, cost_price: float = 0.0, inval_price: float = 0.0) -> None:
-        self._payload = payload or {}
+        new_pl = payload or {}
+        new_code = str(new_pl.get("code", "") or "")
+        prices = new_pl.get("prices") or []
+        n = len(prices)
+        old_n = len(self._payload.get("prices") or [])
+        self._payload = new_pl
         self._cost_price = float(cost_price or 0.0)
         self._inval_price = float(inval_price or 0.0)
-        n = len(self._payload.get("prices") or [])
+
+        if new_code != self._last_code or old_n == 0 or self._view_end <= self._view_start:
+            self._last_code = new_code
+            self._view_start = 0
+            self._view_end = n
+            self._hover_idx = -1
+        else:
+            # 同股实时刷新：保持当前缩放倍数，若贴近右端自动跟随新 bar
+            vis = max(1, min(n, self._view_end - self._view_start))
+            was_at_right = (self._view_end >= old_n - 2)
+            if was_at_right or self._view_end > n:
+                self._view_end = n
+                self._view_start = max(0, n - vis)
+            else:
+                self._view_start = max(0, min(self._view_start, n - vis))
+                self._view_end = min(n, self._view_start + vis)
         if self._hover_idx >= n:
             self._hover_idx = -1
         self.update()
 
+    def reset_zoom(self) -> None:
+        n = len(self._payload.get("prices") or [])
+        self._view_start = 0
+        self._view_end = n
+        self.update()
+
+    def zoom_by(self, delta_y: int, anchor_ratio: float = 0.5) -> None:
+        """通达信式按锚点缩放：delta_y > 0 放大（减少可视 bar 数），delta_y < 0 缩小（增加可视 bar 数）。"""
+        n = len(self._payload.get("prices") or [])
+        if n <= 24:
+            self._view_start = 0
+            self._view_end = n
+            self.update()
+            return
+        vs = max(0, min(self._view_start, n - 2))
+        ve = max(vs + 2, min(self._view_end or n, n))
+        cur_vis = ve - vs
+        factor = 0.78 if delta_y > 0 else 1.28
+        new_vis = int(round(cur_vis * factor))
+        new_vis = max(24, min(n, new_vis))
+        if new_vis == cur_vis:
+            return
+        ratio = max(0.0, min(1.0, float(anchor_ratio)))
+        anchor_idx = vs + cur_vis * ratio
+        new_start = int(round(anchor_idx - new_vis * ratio))
+        new_start = max(0, min(n - new_vis, new_start))
+        self._view_start = new_start
+        self._view_end = new_start + new_vis
+        self.update()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        dy = event.angleDelta().y()
+        if dy == 0:
+            dy = event.pixelDelta().y()
+        if dy != 0:
+            left_pad, plot_w, _vs, _ve, _n = self._geom_cache
+            x = event.position().x()
+            ratio = (x - left_pad) / plot_w if plot_w > 10 else 0.5
+            self.zoom_by(dy, anchor_ratio=ratio)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton:
+            self.reset_zoom()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            left_pad, plot_w, vs, ve, n = self._geom_cache
+            if n > 0 and (ve - vs) < n and left_pad <= event.position().x() <= left_pad + plot_w:
+                self._is_panning = True
+                self._pan_start_x = event.position().x()
+                self._pan_orig_start = vs
+                self._pan_orig_end = ve
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._is_panning and event.button() == Qt.MouseButton.LeftButton:
+            self._is_panning = False
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        left_pad, plot_w, n = self._geom_cache
-        if n >= 2 and plot_w > 10:
+        left_pad, plot_w, vs, ve, n = self._geom_cache
+        vis = ve - vs
+        if self._is_panning and n > 0 and plot_w > 10:
+            dx = event.position().x() - self._pan_start_x
+            shift_bars = int(round(-dx / plot_w * vis))
+            new_s = max(0, min(n - vis, self._pan_orig_start + shift_bars))
+            if new_s != self._view_start:
+                self._view_start = new_s
+                self._view_end = new_s + vis
+                self.update()
+            event.accept()
+            return
+        if vis >= 2 and plot_w > 10:
             x = event.position().x()
             if left_pad <= x <= left_pad + plot_w:
-                idx = int(round((x - left_pad) / plot_w * (n - 1)))
-                idx = max(0, min(n - 1, idx))
+                idx = vs + int(round((x - left_pad) / plot_w * (vis - 1)))
+                idx = max(vs, min(ve - 1, idx))
                 if idx != self._hover_idx:
                     self._hover_idx = idx
                     self.update()
@@ -281,12 +403,31 @@ class MiniMultiDayVWAPWidget(QWidget):
 
     @staticmethod
     def _draw_capsule(
-        p: QPainter, x: float, y: float, text: str, bg: QColor, fg: QColor, border: Optional[QColor] = None
+        p: QPainter, x: float, y: float, text: str, bg: QColor, fg: QColor,
+        border: Optional[QColor] = None,
+        placed_rects: Optional[List[QRectF]] = None,
+        top_limit: float = 24.0,
+        bot_limit: float = 200.0,
+        prefer_down: bool = False,
     ) -> None:
         fm = p.fontMetrics()
         tw = fm.horizontalAdvance(text) + 10
         th = fm.height() + 4
-        rect = QRectF(x - tw / 2.0, y - th / 2.0, tw, th)
+        cx = x
+        cy = max(top_limit + th / 2.0, min(bot_limit - th / 2.0, y))
+        rect = QRectF(cx - tw / 2.0, cy - th / 2.0, tw, th)
+        if placed_rects is not None:
+            step = th + 3.0
+            for _ in range(5):
+                hit = any(rect.adjusted(-2, -1, 2, 1).intersects(r) for r in placed_rects)
+                if not hit:
+                    break
+                cy = cy + step if prefer_down else cy - step
+                if cy < top_limit + th / 2.0 or cy > bot_limit - th / 2.0:
+                    cy = y + (step if not prefer_down else -step)
+                cy = max(top_limit + th / 2.0, min(bot_limit - th / 2.0, cy))
+                rect = QRectF(cx - tw / 2.0, cy - th / 2.0, tw, th)
+            placed_rects.append(rect)
         p.setPen(QPen(border, 1) if border is not None else Qt.PenStyle.NoPen)
         p.setBrush(QBrush(bg))
         p.drawRoundedRect(rect, 3.0, 3.0)
@@ -299,51 +440,62 @@ class MiniMultiDayVWAPWidget(QWidget):
         w, h = self.width(), self.height()
         p.fillRect(0, 0, w, h, QColor("#0b1017"))
 
-        prices = self._payload.get("prices") or []
-        n = len(prices)
-        if n < 2:
+        all_prices = self._payload.get("prices") or []
+        total_n = len(all_prices)
+        if total_n < 2:
             p.setPen(QColor("#64748b"))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "选择持仓/观察股后展示多日 VWAP (VW/3V/5V/20V) 与 OBV(30) 买卖点结构图")
             return
 
-        vwaps = self._payload.get("vwaps") or []
-        v3_curve = self._payload.get("v3_curve") or []
-        v5_curve = self._payload.get("v5_curve") or []
-        v20_curve = self._payload.get("v20_curve") or []
-        volumes = self._payload.get("volumes") or []
-        obvs = self._payload.get("obvs") or []
-        maobvs = self._payload.get("maobvs") or []
-        dates = self._payload.get("dates") or []
-        hhmms = self._payload.get("hhmms") or []
+        # 解析当前缩放视口 [vs, ve)
+        vs = max(0, min(self._view_start, total_n - 2))
+        ve = max(vs + 2, min(self._view_end if self._view_end > 0 else total_n, total_n))
+        prices = all_prices[vs:ve]
+        n = len(prices)
+
+        def _slice(seq: List[Any]) -> List[Any]:
+            return seq[vs:ve] if len(seq) == total_n else []
+
+        vwaps = _slice(self._payload.get("vwaps") or [])
+        v3_curve = _slice(self._payload.get("v3_curve") or [])
+        v5_curve = _slice(self._payload.get("v5_curve") or [])
+        v20_curve = _slice(self._payload.get("v20_curve") or [])
+        volumes = _slice(self._payload.get("volumes") or [])
+        obvs = _slice(self._payload.get("obvs") or [])
+        maobvs = _slice(self._payload.get("maobvs") or [])
+        dates = _slice(self._payload.get("dates") or [])
+        hhmms = _slice(self._payload.get("hhmms") or [])
         day_boxes = self._payload.get("day_boxes") or []
         chart_signals = self._payload.get("chart_signals") or []
         trend_arrows = self._payload.get("trend_arrows") or []
 
-        left_pad, right_pad, top_pad, bot_pad = 10, 92, 24, 18
+        left_pad, right_pad, top_pad, bot_pad = 10, 96, 26, 14
         plot_w = max(60, w - left_pad - right_pad)
-        split_y = int(h * 0.67)
+        split_y = int(h * 0.71)
         top_h = max(60, split_y - top_pad - 6)
         bot_top = split_y + 18
-        bot_h = max(30, h - bot_top - bot_pad)
-        self._geom_cache = (float(left_pad), float(plot_w), n)
+        bot_h = max(28, h - bot_top - bot_pad)
+        self._geom_cache = (float(left_pad), float(plot_w), vs, ve, total_n)
 
-        # 计算主图纵轴范围（兼容多日滚动曲线）
+        # Y 轴严格按当前可视区间自适应拉伸（放大后局部波形极具张力）
         y_vals = list(prices)
         for seq in (vwaps, v3_curve, v5_curve, v20_curve):
             y_vals.extend(v for v in seq if v > 0)
-        for k in ("v3", "v5", "v20", "support_today", "resist_today"):
-            fv = float(self._payload.get(k, 0.0) or 0.0)
-            if fv > 0:
-                y_vals.append(fv)
-        if self._cost_price > 0:
-            y_vals.append(self._cost_price)
-        if self._inval_price > 0:
-            y_vals.append(self._inval_price)
+        is_zoomed = (n < total_n)
+        if not is_zoomed:
+            for k in ("v3", "v5", "v20", "support_today", "resist_today"):
+                fv = float(self._payload.get(k, 0.0) or 0.0)
+                if fv > 0:
+                    y_vals.append(fv)
+            if self._cost_price > 0:
+                y_vals.append(self._cost_price)
+            if self._inval_price > 0:
+                y_vals.append(self._inval_price)
         y_min = min(y_vals)
         y_max = max(y_vals)
         if y_max <= y_min:
             y_max = y_min * 1.02 + 0.01
-        pad = (y_max - y_min) * 0.09
+        pad = (y_max - y_min) * 0.08
         y_min -= pad
         y_max += pad
 
@@ -353,20 +505,22 @@ class MiniMultiDayVWAPWidget(QWidget):
         def _yt(v: float) -> float:
             return top_pad + (1.0 - (v - y_min) / (y_max - y_min)) * top_h
 
-        # 1. 每日振幅黄框 & X 轴日期标签
+        # 1. 每日振幅黄框 & X 轴日期标签（裁剪到当前视口）
         p.setFont(QFont("Microsoft YaHei", 8))
         for s_i, e_i, d_s, d_hi, d_lo in day_boxes:
-            x0, x1 = _x(s_i), _x(e_i)
-            y0, y1 = _yt(d_hi), _yt(d_lo)
+            cs, ce = max(vs, s_i), min(ve - 1, e_i)
+            if cs > ce:
+                continue
+            x0, x1 = _x(cs - vs), _x(ce - vs)
+            y0 = max(top_pad, min(split_y - 4, _yt(d_hi)))
+            y1 = max(top_pad, min(split_y - 4, _yt(d_lo)))
             p.setPen(QPen(QColor(234, 179, 8, 95), 1, Qt.PenStyle.SolidLine))
             p.setBrush(QBrush(QColor(234, 179, 8, 12)))
             p.drawRect(QRectF(x0, y0, max(2.0, x1 - x0), max(2.0, y1 - y0)))
-            # X 轴日期标签（分日中间）
             p.setPen(QColor("#94a3b8"))
             label_d = d_s[5:] if len(d_s) >= 10 else d_s
             p.drawText(QRectF(x0, split_y + 1, max(36.0, x1 - x0), 15), Qt.AlignmentFlag.AlignCenter, label_d)
 
-        # 分隔线
         p.setPen(QPen(QColor("#1e293b"), 1))
         p.drawLine(QPointF(left_pad, split_y), QPointF(left_pad + plot_w, split_y))
 
@@ -383,10 +537,7 @@ class MiniMultiDayVWAPWidget(QWidget):
                     QPointF(_x(i), _yt(vwaps[i])),
                     QPointF(_x(i - 1), _yt(vwaps[i - 1])),
                 ])
-                if prices[i] >= vwaps[i]:
-                    p.setBrush(QBrush(QColor(16, 185, 129, 32)))
-                else:
-                    p.setBrush(QBrush(QColor(239, 68, 68, 36)))
+                p.setBrush(QBrush(QColor(16, 185, 129, 34) if prices[i] >= vwaps[i] else QColor(239, 68, 68, 38)))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.drawPolygon(poly)
 
@@ -403,7 +554,7 @@ class MiniMultiDayVWAPWidget(QWidget):
         _hline(self._cost_price, "#facc15", Qt.PenStyle.DashLine, 1.2)
         _hline(self._inval_price, "#ef4444", Qt.PenStyle.DashDotLine, 1.3)
 
-        # 4. 真正的多日滚动 VWAP 曲线
+        # 4. 滚动多日 VWAP 曲线
         def _draw_curve(seq: List[float], color: str, width: float, style=Qt.PenStyle.SolidLine, break_days: bool = False):
             if len(seq) != n:
                 return
@@ -420,14 +571,13 @@ class MiniMultiDayVWAPWidget(QWidget):
         _draw_curve(vwaps, "#f59e0b", 1.4, Qt.PenStyle.SolidLine, break_days=True)
         _draw_curve(prices, "#f8fafc", 1.6, Qt.PenStyle.SolidLine)
 
-        # 5. 破位下压斜箭头（模仿图2/图3黄红下压箭头）
+        # 5. 破位下压斜箭头（视口内裁剪）
         for fi, fpx, ti, tpx in trend_arrows:
-            if 0 <= fi < n and 0 <= ti < n:
-                p0 = QPointF(_x(fi), _yt(fpx))
-                p1 = QPointF(_x(ti), _yt(tpx))
+            if vs <= fi < ve and vs <= ti < ve:
+                p0 = QPointF(_x(fi - vs), _yt(fpx))
+                p1 = QPointF(_x(ti - vs), _yt(tpx))
                 p.setPen(QPen(QColor("#f59e0b"), 2.0, Qt.PenStyle.SolidLine))
                 p.drawLine(p0, p1)
-                # 简易箭头头部
                 dx, dy = p1.x() - p0.x(), p1.y() - p0.y()
                 dist = (dx * dx + dy * dy) ** 0.5
                 if dist > 6:
@@ -437,54 +587,57 @@ class MiniMultiDayVWAPWidget(QWidget):
                     p.setBrush(QBrush(QColor("#f59e0b")))
                     p.drawPolygon(QPolygonF([p1, left_pt, right_pt]))
 
-        # 6. 醒目买卖点标记与文字胶囊
+        # 6. 醒目买卖点标记与防重叠文字胶囊
         p.setFont(QFont("Microsoft YaHei", 8, QFont.Weight.Bold))
+        placed_rects: List[QRectF] = []
         for sig in chart_signals:
-            idx = int(sig.get("idx", -1))
+            g_idx = int(sig.get("idx", -1))
+            if not (vs <= g_idx < ve):
+                continue
             px = float(sig.get("price", 0.0) or 0.0)
+            if px <= 0 or not (y_min <= px <= y_max):
+                continue
             kind = str(sig.get("kind", ""))
             lbl = str(sig.get("label", ""))
-            if not (0 <= idx < n) or px <= 0:
-                continue
-            sx, sy = _x(idx), _yt(px)
+            sx, sy = _x(g_idx - vs), _yt(px)
             if kind == "BUY_REAL":
                 p.setPen(QPen(QColor("#ef4444"), 1.5))
                 p.setBrush(QBrush(QColor(239, 68, 68, 220)))
                 p.drawEllipse(QPointF(sx, sy), 4.0, 4.0)
-                self._draw_capsule(p, sx, max(top_pad + 10, sy - 16), lbl, QColor("#7f1d1d"), QColor("#fecaca"), QColor("#ef4444"))
+                self._draw_capsule(p, sx, sy - 16, lbl, QColor("#7f1d1d"), QColor("#fecaca"), QColor("#ef4444"), placed_rects, top_pad, split_y - 6)
             elif kind == "BUY_SIG":
                 tri = QPolygonF([QPointF(sx, sy + 2), QPointF(sx - 5, sy + 11), QPointF(sx + 5, sy + 11)])
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QBrush(QColor("#10b981")))
                 p.drawPolygon(tri)
-                self._draw_capsule(p, sx, min(split_y - 10, sy + 21), lbl, QColor("#064e3b"), QColor("#a7f3d0"), QColor("#10b981"))
+                self._draw_capsule(p, sx, sy + 22, lbl, QColor("#064e3b"), QColor("#a7f3d0"), QColor("#10b981"), placed_rects, top_pad, split_y - 6, prefer_down=True)
             elif kind == "REJECT":
                 p.setPen(QPen(QColor("#facc15"), 2.0))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawEllipse(QPointF(sx, sy), 5.5, 5.5)
-                self._draw_capsule(p, sx, max(top_pad + 10, sy - 15), lbl, QColor("#422006"), QColor("#fde047"), QColor("#facc15"))
+                self._draw_capsule(p, sx, sy - 16, lbl, QColor("#422006"), QColor("#fde047"), QColor("#facc15"), placed_rects, top_pad, split_y - 6)
             elif kind == "SELL_S1":
                 p.setPen(QPen(QColor("#facc15"), 2.0))
                 p.setBrush(QBrush(QColor(250, 204, 21, 90)))
                 p.drawEllipse(QPointF(sx, sy), 6.0, 6.0)
-                self._draw_capsule(p, sx, max(top_pad + 10, sy - 17), lbl, QColor("#713f12"), QColor("#fef08a"), QColor("#facc15"))
+                self._draw_capsule(p, sx, sy - 18, lbl, QColor("#713f12"), QColor("#fef08a"), QColor("#facc15"), placed_rects, top_pad, split_y - 6)
             elif kind == "SELL_S2":
                 tri = QPolygonF([QPointF(sx, sy - 2), QPointF(sx - 6, sy - 12), QPointF(sx + 6, sy - 12)])
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QBrush(QColor("#ef4444")))
                 p.drawPolygon(tri)
-                self._draw_capsule(p, sx, max(top_pad + 10, sy - 22), lbl, QColor("#7f1d1d"), QColor("#ffffff"), QColor("#ef4444"))
+                self._draw_capsule(p, sx, sy - 22, lbl, QColor("#7f1d1d"), QColor("#ffffff"), QColor("#ef4444"), placed_rects, top_pad, split_y - 6)
 
-        # 7. 右侧防重叠标签（最小纵间距 13px 错位排布，绝不叠字）
+        # 7. 右侧防重叠标签（最小纵间距 13px 错位排布）
         right_items: List[Tuple[float, str, str]] = []
         last_px = prices[-1]
         pct_vs_cost = ((last_px / self._cost_price - 1.0) * 100.0) if self._cost_price > 0 else 0.0
         right_items.append((_yt(last_px), f"现:{last_px:.2f}({pct_vs_cost:+.1f}%)" if self._cost_price > 0 else f"现:{last_px:.2f}", "#f8fafc"))
-        if v3_curve and v3_curve[-1] > 0:
+        if v3_curve and v3_curve[-1] > 0 and y_min <= v3_curve[-1] <= y_max:
             right_items.append((_yt(v3_curve[-1]), f"3V:{v3_curve[-1]:.2f}", "#c084fc"))
-        if v5_curve and v5_curve[-1] > 0:
+        if v5_curve and v5_curve[-1] > 0 and y_min <= v5_curve[-1] <= y_max:
             right_items.append((_yt(v5_curve[-1]), f"5V:{v5_curve[-1]:.2f}", "#cbd5e1"))
-        if v20_curve and v20_curve[-1] > 0:
+        if v20_curve and v20_curve[-1] > 0 and y_min <= v20_curve[-1] <= y_max:
             right_items.append((_yt(v20_curve[-1]), f"20V:{v20_curve[-1]:.2f}", "#22c55e"))
         if self._cost_price > 0 and y_min <= self._cost_price <= y_max:
             right_items.append((_yt(self._cost_price), f"成:{self._cost_price:.2f}", "#facc15"))
@@ -553,8 +706,8 @@ class MiniMultiDayVWAPWidget(QWidget):
         p.setFont(QFont("Microsoft YaHei", 8))
         code = self._payload.get("code", "")
         name = resolve_cn_stock_name(code, self._payload.get("name", ""))
-        if 0 <= self._hover_idx < n:
-            hi = self._hover_idx
+        if vs <= self._hover_idx < ve:
+            hi = self._hover_idx - vs
             hx = _x(hi)
             hy = _yt(prices[hi])
             p.setPen(QPen(QColor(148, 163, 184, 160), 1, Qt.PenStyle.DashLine))
@@ -568,12 +721,12 @@ class MiniMultiDayVWAPWidget(QWidget):
             v5_v = v5_curve[hi] if len(v5_curve) == n else 0.0
             ob_s = "OBV强" if (len(obvs) == n and len(maobvs) == n and obvs[hi] >= maobvs[hi]) else "OBV弱"
             pct_s = f" ({(c_v / self._cost_price - 1.0) * 100.0:+.2f}%)" if self._cost_price > 0 else ""
-            near_sig = next((s["reason"] for s in chart_signals if abs(int(s["idx"]) - hi) <= 2), "")
+            near_sig = next((s["reason"] for s in chart_signals if abs(int(s["idx"]) - self._hover_idx) <= 2), "")
             banner = f"{code} {name} | {d_s} {hm_s} 价:{c_v:.2f}{pct_s} VW:{vw_v:.2f} 3V:{v3_v:.2f} 5V:{v5_v:.2f} {ob_s}"
             if near_sig:
                 banner += f"  ★{near_sig}"
             p.setPen(QColor("#fde047"))
-            p.drawText(left_pad + 4, 16, banner)
+            p.drawText(left_pad + 4, 17, banner)
         else:
             turn = float(self._payload.get("turnover_pct", 0.0) or 0.0)
             vt = float(self._payload.get("virtual_turnover_ratio", 1.0) or 1.0)
@@ -581,12 +734,14 @@ class MiniMultiDayVWAPWidget(QWidget):
             tdb = int(self._payload.get("td_buy", 0) or 0)
             rc = int(self._payload.get("vwap_reject_count", 0) or 0)
             lhc = int(self._payload.get("lower_high_count", 0) or 0)
+            zoom_txt = f"  |  🔍视口:{n}/{total_n}根(拖拽平移·右键复原)" if is_zoomed else "  |  滚轮缩放·双击放大(X)"
+            extra = f"  |  {self._summary_banner}" if self._summary_banner else ""
             badge = (
-                f"{code} {name}  |  换手:{turn:.2f}%({vt:.2f}x)  受阻:{rc}次  高点下移:{lhc}  TD买:{tdb} 卖:{tds}"
-                f"  |  白:价 橙:VW 紫:3V 虚白:5V 绿:20V（移入悬停查看逐分钟详情）"
+                f"{code} {name}  |  换手:{turn:.2f}%({vt:.2f}x)  受阻:{rc}  高点下移:{lhc}  TD买:{tdb} 卖:{tds}"
+                f"{extra}{zoom_txt}"
             )
             p.setPen(QColor("#cbd5e1"))
-            p.drawText(left_pad + 4, 16, badge)
+            p.drawText(left_pad + 4, 17, badge)
 
 
 # ── 3. 策略参数热调对话框 ─────────────────────────────────────────────────────
@@ -706,6 +861,15 @@ class FollowStrategyManagerDialog(QWidget):
         self._last_signals: Dict[str, StrategySignal] = {}
         self._poll_sec: int = 2
         self._chart_days: int = 5
+        self._default_col_widths: Tuple[int, ...] = (98, 62, 74, 88, 92, 62, 86, 175, 165, 86, 130, 68, 128)
+        self._chart_maximized: bool = False
+        self._saved_normal_split_sizes: List[int] = [270, 460]
+        self._restoring_layout: bool = False
+        self._syncing_selection: bool = False
+        self._layout_save_timer = QTimer(self)
+        self._layout_save_timer.setSingleShot(True)
+        self._layout_save_timer.setInterval(300)
+        self._layout_save_timer.timeout.connect(self._save_layout)
 
         # 磁吸标准属性
         self.anchor_edge: Optional[str] = None
@@ -804,7 +968,7 @@ class FollowStrategyManagerDialog(QWidget):
         root.addLayout(top)
 
         # 主分割器
-        split = QSplitter(Qt.Orientation.Vertical)
+        self.v_split = QSplitter(Qt.Orientation.Vertical)
 
         # 上区：差量 QTableView + 快捷执行栏
         up_w = QWidget()
@@ -815,10 +979,18 @@ class FollowStrategyManagerDialog(QWidget):
         self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        for ci, cw in enumerate((98, 62, 74, 88, 92, 62, 86, 175, 165, 86, 130, 68, 128)):
+        self.table.verticalHeader().setDefaultSectionSize(24)
+        hdr = self.table.horizontalHeader()
+        hdr.setStretchLastSection(True)
+        hdr.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._on_header_context_menu)
+        for ci, cw in enumerate(self._default_col_widths):
             self.table.setColumnWidth(ci, cw)
+        hdr.sectionResized.connect(self._on_layout_dirty)
+        self.table.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
         self.table.clicked.connect(self._on_row_clicked)
         self.table.doubleClicked.connect(self._on_row_double_clicked)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -841,7 +1013,7 @@ class FollowStrategyManagerDialog(QWidget):
         self.lbl_perf.setStyleSheet("color: #64748b; font-size: 8.5pt;")
         act_bar.addWidget(self.lbl_perf)
         ul.addLayout(act_bar)
-        split.addWidget(up_w)
+        self.v_split.addWidget(up_w)
 
         # 下区：双 Tab（微缩双副图 + 回放诊断）
         self.tabs = QTabWidget()
@@ -859,12 +1031,22 @@ class FollowStrategyManagerDialog(QWidget):
             b.clicked.connect(lambda _c, d=days: self._set_chart_days(d))
             self._day_btns[days] = b
             chart_bar.addWidget(b)
+        self.btn_zoom_reset = QPushButton("↺ 复原缩放")
+        self.btn_zoom_reset.setToolTip("重置分时缩放至全视口（也可右键单击图表或按 0 键）")
+        self.btn_zoom_max = QPushButton("🔍 放大(X)")
+        self.btn_zoom_max.setCheckable(True)
+        self.btn_zoom_max.setToolTip("一键全窗放大/还原多日 VWAP 买卖点图（快捷键 X，Esc 还原）")
+        chart_bar.addWidget(self.btn_zoom_reset)
+        chart_bar.addWidget(self.btn_zoom_max)
         chart_bar.addStretch()
-        hint = QLabel("图例: [B]=买入成本  ▲买=启动  ●阻/🟡减1/2=受阻力竭  ▼清仓=破VW+3V+OBV  黄框=每日振幅")
+        hint = QLabel("↑↓翻股联动  滚轮缩放  左键拖拽  右键复原  X放大")
         hint.setStyleSheet("color: #94a3b8; font-size: 8pt;")
         chart_bar.addWidget(hint)
         cwl.addLayout(chart_bar)
         self.mini_chart = MiniMultiDayVWAPWidget()
+        self.btn_zoom_reset.clicked.connect(self.mini_chart.reset_zoom)
+        self.btn_zoom_max.clicked.connect(self.toggle_chart_maximize)
+        self.mini_chart.double_clicked.connect(self.toggle_chart_maximize)
         cwl.addWidget(self.mini_chart, 1)
         self.tabs.addTab(chart_wrap, "📈 多日 VWAP (VW/3V/5V/20V) + OBV(30) 买卖点结构图")
 
@@ -879,9 +1061,10 @@ class FollowStrategyManagerDialog(QWidget):
         rl.addWidget(self.tbl_replay, 1)
         self.tabs.addTab(rep_w, "📊 历史成交回放诊断与迭代评分卡")
 
-        split.addWidget(self.tabs)
-        split.setSizes([430, 250])
-        root.addWidget(split, 1)
+        self.v_split.addWidget(self.tabs)
+        self.v_split.setSizes([270, 460])
+        self.v_split.splitterMoved.connect(self._on_layout_dirty)
+        root.addWidget(self.v_split, 1)
 
     # ── 后台轮询周期 ──────────────────────────────────────────────────────────
     def refresh_async(self) -> None:
@@ -1020,8 +1203,12 @@ class FollowStrategyManagerDialog(QWidget):
         if self._closed:
             return
         rows = payload.get("rows") or []
+        vbar = self.table.verticalScrollBar()
+        saved_vscroll = vbar.value() if vbar is not None else 0
         self._last_rows = rows
         self.model.update_rows(rows)
+        if vbar is not None and vbar.value() != saved_vscroll:
+            vbar.setValue(saved_vscroll)
 
         perf = payload.get("perf") or {}
         err = payload.get("tdx_err") or ""
@@ -1037,10 +1224,20 @@ class FollowStrategyManagerDialog(QWidget):
             f"单帧耗时: p50={perf.get('p50_ms', 0):.2f}ms p95={perf.get('p95_ms', 0):.2f}ms max={perf.get('max_ms', 0):.2f}ms"
         )
 
-        # 刷新当前选中微缩图
+        # 刷新并锁定当前选中行（不触发重复联动信号）
         if not self._selected_code and rows:
             self._selected_code = rows[0]["code"]
         if self._selected_code:
+            target_r = self.model.find_row_by_code(self._selected_code)
+            if target_r < 0 and rows:
+                target_r = 0
+                self._selected_code = rows[0]["code"]
+            if target_r >= 0 and self.table.currentIndex().row() != target_r:
+                self._syncing_selection = True
+                try:
+                    self.table.selectRow(target_r)
+                finally:
+                    self._syncing_selection = False
             self._update_mini_chart(self._selected_code)
 
         # 语音/弹窗复鸣（测试环境自动静音）
@@ -1062,12 +1259,104 @@ class FollowStrategyManagerDialog(QWidget):
         except Exception as exc:
             logger.debug("[FollowStrategyManagerDialog] 播报通知异常: %s", exc)
 
+    def _on_layout_dirty(self, *_args) -> None:
+        if self._restoring_layout or self._chart_maximized:
+            return
+        self._layout_save_timer.start()
+
+    def _on_header_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        a_reset = menu.addAction("🔄 恢复默认列宽")
+        a_fit = menu.addAction("↔️ 按内容自适应列宽")
+        chosen = menu.exec(self.table.horizontalHeader().mapToGlobal(pos))
+        if chosen == a_reset:
+            for ci, cw in enumerate(self._default_col_widths):
+                self.table.setColumnWidth(ci, cw)
+            self._save_layout()
+        elif chosen == a_fit:
+            self.table.resizeColumnsToContents()
+            self._save_layout()
+
     def _set_chart_days(self, days: int) -> None:
         self._chart_days = int(days)
         for d, b in self._day_btns.items():
             b.setChecked(d == self._chart_days)
         if self._selected_code:
             self._update_mini_chart(self._selected_code)
+        self._on_layout_dirty()
+
+    def toggle_chart_maximize(self) -> None:
+        """X 键/按钮/双击图表快速全窗放大或还原多日 VWAP 买卖点大图。"""
+        if not self._chart_maximized:
+            cur_sizes = self.v_split.sizes()
+            if sum(cur_sizes) > 50 and cur_sizes[0] > 40:
+                self._saved_normal_split_sizes = list(cur_sizes)
+            self.tabs.setCurrentIndex(0)
+            self._chart_maximized = True
+            self.btn_zoom_max.blockSignals(True)
+            self.btn_zoom_max.setChecked(True)
+            self.btn_zoom_max.setText("🗗 还原(X)")
+            self.btn_zoom_max.blockSignals(False)
+            self.v_split.setSizes([0, max(480, self.height() - 60)])
+        else:
+            self._chart_maximized = False
+            self.btn_zoom_max.blockSignals(True)
+            self.btn_zoom_max.setChecked(False)
+            self.btn_zoom_max.setText("🔍 放大(X)")
+            self.btn_zoom_max.blockSignals(False)
+            sizes = self._saved_normal_split_sizes if (len(self._saved_normal_split_sizes) == 2 and self._saved_normal_split_sizes[0] > 40) else [270, 460]
+            self.v_split.setSizes(list(sizes))
+        if self._selected_code:
+            self._update_mini_chart(self._selected_code)
+
+    def _step_selected_row(self, delta: int) -> None:
+        rc = self.model.rowCount()
+        if rc <= 0:
+            return
+        cur = self.table.currentIndex().row()
+        if cur < 0:
+            cur = self.model.find_row_by_code(self._selected_code) if self._selected_code else 0
+        nxt = max(0, min(rc - 1, cur + delta))
+        if nxt != cur or not self._selected_code:
+            self.table.selectRow(nxt)
+
+    def _on_current_row_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
+        if self._syncing_selection or not current.isValid():
+            return
+        row = self.model.get_row(current.row())
+        if not row:
+            return
+        code = row["code"]
+        if code != self._selected_code:
+            self._selected_code = code
+            self._update_mini_chart(code)
+            self.code_selected.emit(code, row["name"])
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        focus_w = QApplication.focusWidget()
+        in_text_input = isinstance(focus_w, (QLineEdit, QSpinBox, QDoubleSpinBox))
+        key = event.key()
+        if not in_text_input:
+            if key == Qt.Key.Key_X:
+                self.toggle_chart_maximize()
+                event.accept()
+                return
+            if key == Qt.Key.Key_Escape and self._chart_maximized:
+                self.toggle_chart_maximize()
+                event.accept()
+                return
+            if key == Qt.Key.Key_0:
+                self.mini_chart.reset_zoom()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+                # 放大态或焦点不在表格上时，同样支持键盘上下翻股联动！
+                if self._chart_maximized or focus_w is not self.table:
+                    step = -1 if key == Qt.Key.Key_Up else (1 if key == Qt.Key.Key_Down else (-3 if key == Qt.Key.Key_PageUp else 3))
+                    self._step_selected_row(step)
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
 
     def _update_mini_chart(self, code: str) -> None:
         c6 = norm_code6(code)
@@ -1077,6 +1366,10 @@ class FollowStrategyManagerDialog(QWidget):
         row = next((r for r in self._last_rows if r["code"] == c6), None)
         cost = float(row.get("cost_price", 0.0) or 0.0) if row else (pos.cost_price if pos else 0.0)
         inval = float(row.get("inval_price", 0.0) or 0.0) if row else 0.0
+        if self._chart_maximized and row:
+            self.mini_chart.set_summary_banner(f"{row.get('pnl_text', '')} | {row.get('action_text', '')} | 红:{row.get('inval_text', '-')} (↑↓翻股·X还原)")
+        else:
+            self.mini_chart.set_summary_banner("")
         self.mini_chart.set_payload(pl, cost_price=cost, inval_price=inval)
 
     def focus_code(self, code: str) -> None:
@@ -1098,9 +1391,11 @@ class FollowStrategyManagerDialog(QWidget):
         row = self.model.get_row(idx.row())
         if not row:
             return
+        changed = (row["code"] != self._selected_code)
         self._selected_code = row["code"]
         self._update_mini_chart(row["code"])
-        self.code_selected.emit(row["code"], row["name"])
+        if changed:
+            self.code_selected.emit(row["code"], row["name"])
 
     def _on_row_double_clicked(self, idx: QModelIndex) -> None:
         row = self.model.get_row(idx.row())
@@ -1222,11 +1517,13 @@ class FollowStrategyManagerDialog(QWidget):
     def _on_interval_changed(self, sec: int) -> None:
         self._poll_sec = int(sec)
         self._timer.setInterval(self._poll_sec * 1000)
+        self._on_layout_dirty()
 
     def _on_toggle_top(self, checked: bool) -> None:
         self.stays_on_top = bool(checked)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.stays_on_top)
         self.show()
+        self._on_layout_dirty()
 
     # ── 回放诊断 ──────────────────────────────────────────────────────────────
     def _on_run_replay(self) -> None:
@@ -1283,10 +1580,24 @@ class FollowStrategyManagerDialog(QWidget):
     def _save_layout(self) -> None:
         try:
             g = self.normalGeometry() if self.isMaximized() else self.geometry()
-            data = {"x": g.x(), "y": g.y(), "w": g.width(), "h": g.height(), "poll_sec": self._poll_sec}
+            col_widths = [int(self.table.columnWidth(ci)) for ci in range(self.model.columnCount())]
+            split_sizes = (
+                list(self._saved_normal_split_sizes)
+                if self._chart_maximized
+                else [int(x) for x in self.v_split.sizes()]
+            )
+            data = {
+                "x": g.x(), "y": g.y(), "w": g.width(), "h": g.height(),
+                "poll_sec": self._poll_sec,
+                "col_widths": col_widths,
+                "splitter_sizes": split_sizes,
+                "chart_days": self._chart_days,
+                "show_obs": bool(self.chk_show_obs.isChecked()),
+                "stays_on_top": bool(self.stays_on_top),
+            }
             self._layout_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._layout_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(str(tmp), str(self._layout_path))
         except Exception:
             pass
@@ -1294,17 +1605,38 @@ class FollowStrategyManagerDialog(QWidget):
     def _restore_layout(self) -> None:
         if not self._layout_path.is_file():
             return
+        self._restoring_layout = True
         try:
             d = json.loads(self._layout_path.read_text(encoding="utf-8"))
-            if isinstance(d, dict) and d.get("w", 0) >= 500 and d.get("h", 0) >= 320:
+            if not isinstance(d, dict):
+                return
+            if d.get("w", 0) >= 500 and d.get("h", 0) >= 320:
                 self.resize(int(d["w"]), int(d["h"]))
                 self.move(int(d.get("x", 100)), int(d.get("y", 100)))
             ps = int(d.get("poll_sec", self._poll_sec) or self._poll_sec)
             if 1 <= ps <= 10:
                 self._poll_sec = ps
                 self.spin_interval.setValue(ps)
+            cws = d.get("col_widths")
+            if isinstance(cws, list) and len(cws) == self.model.columnCount():
+                for ci, w_val in enumerate(cws):
+                    if int(w_val) >= 32:
+                        self.table.setColumnWidth(ci, int(w_val))
+            ss = d.get("splitter_sizes")
+            if isinstance(ss, list) and len(ss) == 2 and sum(int(x) for x in ss) > 100 and int(ss[0]) > 40:
+                self._saved_normal_split_sizes = [int(ss[0]), int(ss[1])]
+                self.v_split.setSizes([int(ss[0]), int(ss[1])])
+            cd = int(d.get("chart_days", self._chart_days) or self._chart_days)
+            if cd in self._day_btns:
+                self._chart_days = cd
+                for k, btn in self._day_btns.items():
+                    btn.setChecked(k == cd)
+            if "show_obs" in d:
+                self.chk_show_obs.setChecked(bool(d["show_obs"]))
         except Exception:
             pass
+        finally:
+            self._restoring_layout = False
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._timer.stop()

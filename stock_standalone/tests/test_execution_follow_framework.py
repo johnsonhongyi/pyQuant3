@@ -487,3 +487,110 @@ def test_stock_name_cache_priority_and_multiday_chart_payload():
     assert any(s["kind"] == "BUY_REAL" for s in pl["chart_signals"])
     assert any(s["kind"] == "SELL_S2" for s in pl["chart_signals"])
 
+
+def test_follow_ui_persistence_arrow_keys_x_zoom_and_wheel(tmp_path: Path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.follow_strategy_manager_dialog import FollowStrategyManagerDialog
+
+    app = QApplication.instance() or QApplication([])
+    layout_p = tmp_path / "follow_layout.json"
+    reg = StrategyRegistry(profiles_path=tmp_path / "profiles.json")
+    reg.register(VWAPMultiDayStructureStrategy())
+    mgr = FollowPositionManager(state_path=tmp_path / "pos.json", audit_log_path=tmp_path / "audit.jsonl")
+    mgr.upsert_position(code="002129", name="TCL中环", cost_price=8.20, shares=6200, buy_date="2026-12-21", today_str="2026-12-25")
+    mgr.upsert_position(code="688525", name="佰维存储", cost_price=132.17, shares=4067, buy_date="2026-12-24", today_str="2026-12-25")
+
+    eng = IncrementalVWAPFeatureEngine()
+    base_ts = 1797816600.0
+    for c, base_px in (("002129", 8.0), ("688525", 131.0)):
+        bars = [
+            IntradayBar(
+                ts=base_ts + i * 60, date="2026-12-25",
+                hhmm=f"{9 + (30 + i) // 60:02d}:{(30 + i) % 60:02d}",
+                open=base_px, high=base_px + 0.1, low=base_px - 0.1, close=base_px + (i % 5) * 0.02,
+                volume=10000.0, amount=base_px * 10000.0,
+            )
+            for i in range(120)
+        ]
+        eng.seed_multiday_bars(c, bars, trade_date="2026-12-25")
+
+    feed = RamdiskTdxDataFeed(
+        daily_loader=lambda code, dl, full: pd.DataFrame({
+            "date": ["2026-12-23", "2026-12-24", "2026-12-25"],
+            "open": [8.0, 7.8, 7.6], "high": [8.1, 7.9, 7.7], "low": [7.9, 7.5, 7.4], "close": [7.9, 7.6, 7.43],
+            "vol": [1e6, 1.2e6, 1.1e6], "amount": [7.9e6, 9.1e6, 8.2e6],
+        }),
+        quote_fetcher=lambda codes: [
+            {"code": c, "name": c, "trade_date": "2026-12-25", "hhmm_int": 1430,
+             "price": 7.43 if c == "002129" else 130.37, "open": 7.6, "high": 7.7, "low": 7.4,
+             "last_close": 7.6, "vol": 1_000_000.0, "amount": 7.54e6 if c == "002129" else 1.30e8}
+            for c in codes
+        ],
+    )
+
+    dlg = FollowStrategyManagerDialog(
+        feed=feed, pos_manager=mgr, registry=reg, feature_engine=eng,
+        auto_start_timer=False, layout_config_path=layout_p,
+    )
+    dlg._seeded_codes.update(("002129", "688525"))
+    dlg._run_cycle_worker()
+    app.processEvents()
+    assert dlg.model.rowCount() == 2
+    assert dlg.table.wordWrap() is False
+
+    # 1. 上下键切换与联动信号
+    linked = []
+    dlg.code_selected.connect(lambda c, n: linked.append((c, n)))
+    dlg.table.selectRow(0)
+    app.processEvents()
+    dlg.table.selectRow(1)
+    app.processEvents()
+    assert linked and linked[-1][0] == "688525"
+    assert dlg._selected_code == "688525"
+
+    # 2. 滚轮放大缩小视口
+    mc = dlg.mini_chart
+    mc.resize(800, 300)
+    mc.grab()
+    total_n = len(mc._payload["prices"])
+    assert total_n == 120
+    mc.zoom_by(120, anchor_ratio=0.8)
+    vis_in = mc._view_end - mc._view_start
+    assert 24 <= vis_in < total_n
+    mc.grab()
+    mc.zoom_by(-120, anchor_ratio=0.8)
+    assert (mc._view_end - mc._view_start) > vis_in
+    mc.reset_zoom()
+    assert (mc._view_end - mc._view_start) == total_n
+
+    # 3. X 键全窗放大、放大态 Key_Up 翻股、Esc 还原
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier))
+    app.processEvents()
+    assert dlg._chart_maximized is True
+    assert dlg.v_split.sizes()[0] == 0
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Up, Qt.KeyboardModifier.NoModifier))
+    app.processEvents()
+    assert dlg._selected_code == "002129"
+    dlg.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    app.processEvents()
+    assert dlg._chart_maximized is False
+
+    # 4. 列宽与周期持久化恢复
+    dlg.table.setColumnWidth(7, 222)
+    dlg._set_chart_days(3)
+    dlg._save_layout()
+    dlg.close()
+
+    dlg2 = FollowStrategyManagerDialog(
+        feed=feed, pos_manager=mgr, registry=reg, feature_engine=eng,
+        auto_start_timer=False, layout_config_path=layout_p,
+    )
+    assert dlg2.table.columnWidth(7) == 222
+    assert dlg2._chart_days == 3
+    dlg2.close()
+
+
