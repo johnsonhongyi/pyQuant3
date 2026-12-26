@@ -19,6 +19,14 @@ from ats.fusion.pendulum_pool import (
     PendulumAnomalyPool,
     classify_intraday_regime_vec,
 )
+from ats.fusion.tide_kinetic_sequence import (
+    K1_EARLY_HEAD_UP,
+    K2_CHARGE_BREAK,
+    K3_PULLBACK_HOLD,
+    KineticSequenceTracker,
+    TideEcologyHandoffTracker,
+    should_apply_horse_race_shield,
+)
 from ats.fusion.tide_water_and_race import (
     TIDE_WAVE_DRY_EBB_TAIL,
     TIDE_WAVE_DRY_FLOOD,
@@ -642,6 +650,32 @@ def test_future_poison_bit_exact_causality():
     assert np.array_equal(rc_o["rank_dp_pct"], rc_p["rank_dp_pct"])
     assert np.array_equal(rc_o["counter_ebb_bonus"], rc_p["counter_ebb_bonus"])
 
+    # KineticSequenceTracker 在截断时刻逐位一致
+    kt_o = KineticSequenceTracker(n_codes)
+    kt_p = KineticSequenceTracker(n_codes)
+    ko = kt_o.step(
+        slot=cutoff_slot, hhmm_int=1335, px=px_o, vw=vw_o, v3=esc_o["v3"], v5=esc_o["v5"],
+        obv=cv_o, maobv=cv_o * 0.9, close_pos=esc_o["close_pos"], regime=reg_o["regime"],
+        rank_dp_pct=rc_o["rank_dp_pct"], rank_vb_pct=rc_o["rank_vb_pct"],
+        delta_rank_vb_30m=rc_o["delta_rank_vb_30m"], delta_rank_dp_30m=rc_o["delta_rank_dp_30m"],
+        stock_water_conc=w_o.stock_water_conc, pool_excess_dp=rc_o["pool_excess_dp"],
+        counter_ebb_bonus=rc_o["counter_ebb_bonus"], in_pool=in_pool,
+        is_yellow_wake=np.zeros(n_codes, dtype=bool), washout_days=np.ones(n_codes, dtype=np.int16),
+        bias20_prev_pct=dmat_o.bias20_prev_pct, compact_fs=cs_o["best_compact_fs"],
+    )
+    kp = kt_p.step(
+        slot=cutoff_slot, hhmm_int=1335, px=px_p, vw=vw_p, v3=esc_p["v3"], v5=esc_p["v5"],
+        obv=cv_p, maobv=cv_p * 0.9, close_pos=esc_p["close_pos"], regime=reg_p["regime"],
+        rank_dp_pct=rc_p["rank_dp_pct"], rank_vb_pct=rc_p["rank_vb_pct"],
+        delta_rank_vb_30m=rc_p["delta_rank_vb_30m"], delta_rank_dp_30m=rc_p["delta_rank_dp_30m"],
+        stock_water_conc=w_p.stock_water_conc, pool_excess_dp=rc_p["pool_excess_dp"],
+        counter_ebb_bonus=rc_p["counter_ebb_bonus"], in_pool=in_pool,
+        is_yellow_wake=np.zeros(n_codes, dtype=bool), washout_days=np.ones(n_codes, dtype=np.int16),
+        bias20_prev_pct=dmat_p.bias20_prev_pct, compact_fs=cs_p["best_compact_fs"],
+    )
+    assert np.array_equal(ko["state"], kp["state"])
+    assert np.array_equal(ko["horse_race_score"], kp["horse_race_score"])
+
 
 def test_three_phase_structural_base_and_preplaced_levels(tmp_path: Path):
     """验证三段式蓄势底座（红圈压缩 + 黄圈温和放量唤醒）、预埋价位契约与 npz 往返持久化。"""
@@ -827,3 +861,89 @@ def test_cross_sectional_horse_race_and_speed():
     assert float(rc["delta_rank_vb_30m"][0]) >= 90.0
     assert float(rc["counter_ebb_bonus"][0]) >= 15.0
     assert elapsed_ms < 5.0, f"5580-stock water+race took {elapsed_ms:.2f}ms"
+
+
+def test_kinetic_sequence_k1_k2_k3_and_ecology_handoff():
+    n = 5580
+    kt = KineticSequenceTracker(n)
+    px = np.full(n, 10.0, dtype=np.float32)
+    vw = np.full(n, 10.0, dtype=np.float32)
+    v3 = np.full(n, 9.9, dtype=np.float32)
+    v5 = np.full(n, 9.8, dtype=np.float32)
+    obv = np.full(n, 100.0, dtype=np.float64)
+    maobv = np.full(n, 100.0, dtype=np.float64)
+    cp = np.full(n, 0.5, dtype=np.float32)
+    reg = np.zeros(n, dtype=np.int8)
+    rdp = np.full(n, 50.0, dtype=np.float32)
+    rvb = np.full(n, 50.0, dtype=np.float32)
+    drvb = np.zeros(n, dtype=np.float32)
+    drdp = np.zeros(n, dtype=np.float32)
+    wc = np.full(n, 1.0, dtype=np.float32)
+    pex = np.zeros(n, dtype=np.float32)
+    ceb = np.zeros(n, dtype=np.float32)
+    ip = np.zeros(n, dtype=bool); ip[0] = True
+    yw = np.zeros(n, dtype=bool); yw[0] = True
+    wd = np.zeros(n, dtype=np.int16); wd[0] = 2
+    b20 = np.full(n, 1.0, dtype=np.float32)
+    cfs = np.full(n, 30.0, dtype=np.float32)
+
+    # slot=40: 0号股模拟 002645 率先冒头 (K1)
+    rvb[0] = 88.2; drvb[0] = 87.7; wc[0] = 2.0; obv[0] = 150.0; ceb[0] = 17.0
+    t0 = time.perf_counter()
+    r1 = kt.step(
+        slot=40, hhmm_int=1010, px=px, vw=vw, v3=v3, v5=v5, obv=obv, maobv=maobv,
+        close_pos=cp, regime=reg, rank_dp_pct=rdp, rank_vb_pct=rvb, delta_rank_vb_30m=drvb,
+        delta_rank_dp_30m=drdp, stock_water_conc=wc, pool_excess_dp=pex, counter_ebb_bonus=ceb,
+        in_pool=ip, is_yellow_wake=yw, washout_days=wd, bias20_prev_pct=b20, compact_fs=cfs,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert int(r1["state"][0]) == K1_EARLY_HEAD_UP
+    assert int(r1["first_mover_order"][0]) == 1
+    assert elapsed_ms < 3.0, f"5580-stock KineticSequenceTracker.step took {elapsed_ms:.2f}ms"
+
+    # slot=58: 0号股引领冲关 (K2)
+    rvb[0] = 96.3; rdp[0] = 80.0; pex[0] = 2.0; cfs[0] = 68.0
+    r2 = kt.step(
+        slot=58, hhmm_int=1028, px=px, vw=vw, v3=v3, v5=v5, obv=obv, maobv=maobv,
+        close_pos=cp, regime=reg, rank_dp_pct=rdp, rank_vb_pct=rvb, delta_rank_vb_30m=drvb,
+        delta_rank_dp_30m=drdp, stock_water_conc=wc, pool_excess_dp=pex, counter_ebb_bonus=ceb,
+        in_pool=ip, is_yellow_wake=yw, washout_days=wd, bias20_prev_pct=b20, compact_fs=cfs,
+    )
+    assert int(r2["state"][0]) == K2_CHARGE_BREAK
+
+    # 连续锁仓至第 15 帧 -> 触发 K3_PULLBACK_HOLD
+    for sl in range(59, 75):
+        r3 = kt.step(
+            slot=sl, hhmm_int=1045, px=px, vw=vw, v3=v3, v5=v5, obv=obv, maobv=maobv,
+            close_pos=cp, regime=reg, rank_dp_pct=rdp, rank_vb_pct=rvb, delta_rank_vb_30m=drvb,
+            delta_rank_dp_30m=drdp, stock_water_conc=wc, pool_excess_dp=pex, counter_ebb_bonus=ceb,
+            in_pool=ip, is_yellow_wake=yw, washout_days=wd, bias20_prev_pct=b20, compact_fs=cfs,
+        )
+    assert int(r3["state"][0]) == K3_PULLBACK_HOLD
+
+    # 新老生态接替测试
+    eh = TideEcologyHandoffTracker()
+    secs = ("老主线A", "稀土永磁")
+    eh.step(
+        day="2026-12-24", slot=30, hhmm_str="10:00", sectors=secs,
+        sec_compact_fs=np.array([65.0, 20.0], dtype=np.float32),
+        sec_water_conc=np.array([1.8, 0.9], dtype=np.float32),
+        sec_rank_vb_pct=np.array([96.0, 40.0], dtype=np.float32),
+        sec_k12_counts=np.array([3, 0], dtype=np.int32),
+    )
+    evts, bonus = eh.step(
+        day="2026-12-24", slot=100, hhmm_str="11:10", sectors=secs,
+        sec_compact_fs=np.array([32.0, 62.0], dtype=np.float32),
+        sec_water_conc=np.array([0.7, 2.0], dtype=np.float32),
+        sec_rank_vb_pct=np.array([30.0, 95.0], dtype=np.float32),
+        sec_k12_counts=np.array([0, 2], dtype=np.int32),
+    )
+    assert len(evts) == 1
+    assert evts[0]["type"] == "ECOLOGY_HANDOFF"
+    assert evts[0]["new_sector"] == "稀土永磁"
+    assert float(bonus[1]) == 12.0
+
+    # 赛马领跑护盾
+    assert should_apply_horse_race_shield(98.3) is True
+    assert should_apply_horse_race_shield(91.0, compact_fs=70.0) is True
+    assert should_apply_horse_race_shield(70.0, compact_fs=30.0) is False
