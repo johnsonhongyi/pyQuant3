@@ -57,6 +57,244 @@ class StockCatchModel(QAbstractTableModel):
         self.opportunity_rows: Optional[List[dict]] = None
         self._align_cache: Dict[str, dict] = {}
         self._v3_cache: Dict[str, dict] = {}
+        self._sort_column: int = -1
+        self._sort_order: Qt.SortOrder = Qt.SortOrder.DescendingOrder
+        self._default_ids = np.empty(0, dtype=int)
+        self._default_multiday_rows: Optional[List[dict]] = None
+        self._default_opportunity_rows: Optional[List[dict]] = None
+
+    @staticmethod
+    def _parse_hhmm_minutes(val: Any) -> Optional[int]:
+        s = str(val or '').strip()
+        if not s or s == '—' or ':' not in s:
+            return None
+        try:
+            hh, mm = s.split(':', 1)
+            return int(hh) * 60 + int(mm)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _num_key(val: Any) -> Tuple[bool, float]:
+        if val is None:
+            return (True, 0.0)
+        try:
+            fv = float(val)
+            if not np.isfinite(fv):
+                return (True, 0.0)
+            return (False, fv)
+        except Exception:
+            return (True, 0.0)
+
+    @staticmethod
+    def _str_key(val: Any) -> Tuple[bool, str]:
+        s = str(val or '').strip()
+        if not s or s == '—':
+            return (True, '')
+        return (False, s.casefold())
+
+    def _extract_sort_key_for_item(self, mode: str, item: Any, col: int) -> Tuple[bool, Any]:
+        if mode == 'opp':
+            r = item or {}
+            if col == 0:
+                return self._str_key(str(r.get('code') or '').zfill(6))
+            if col == 1:
+                return self._str_key(r.get('name'))
+            if col == 2:
+                mm = self._parse_hhmm_minutes(r.get('catch_time'))
+                return (True, 0) if mm is None else (False, mm)
+            if col == 3:
+                return self._num_key(r.get('price'))
+            if col == 4:
+                return self._num_key(0.0 if not bool(r.get('buyable', True)) else r.get('headroom_pct'))
+            if col == 5:
+                return self._num_key(r.get('vwap_bias'))
+            if col == 6:
+                return self._num_key(r.get('day_pct'))
+            if col == 7:
+                sup = float(r.get('support_price') or 0.0)
+                return (True, 0.0) if sup <= 0 else (False, sup)
+            if col == 8:
+                return self._num_key(r.get('momentum_5m'))
+            if col == 9:
+                return self._num_key(r.get('anomaly'))
+            if col == 10:
+                return self._num_key(r.get('vol_ratio'))
+            if col == 11:
+                return self._str_key(r.get('action_tag'))
+            if col == 12:
+                return self._num_key(r.get('gradient'))
+            if col == 13:
+                c_sec = str(r.get('compact_sector') or '')
+                cfs = float(r.get('compact_fs') or 0.0)
+                return self._num_key(cfs if (c_sec and cfs > 0) else r.get('sector_follow_strength'))
+            if col == 14:
+                return self._str_key(r.get('resonance_badge'))
+            if col == 15:
+                return self._num_key(r.get('days_tracked'))
+            if col == 16:
+                return self._num_key(r.get('cum_return_pct'))
+            if col == 17:
+                return self._num_key(r.get('mfe_pct'))
+            if col == 18:
+                return self._str_key(r.get('kinetic_label') or r.get('action_hint'))
+            return (True, '')
+
+        if mode == 'md':
+            r = item or {}
+            if col == 0:
+                return self._str_key(str(r.get('code') or '').zfill(6))
+            if col == 1:
+                return self._str_key(r.get('name'))
+            if col == 2:
+                return self._str_key(r.get('first_catch_date'))
+            if col == 3:
+                return self._str_key(r.get('last_seen_date'))
+            if col == 4:
+                return self._num_key(r.get('first_catch_price'))
+            if col == 5:
+                return self._num_key(r.get('last_seen_price'))
+            if col == 6:
+                return self._num_key(r.get('last_seen_pct'))
+            if col == 7:
+                return self._num_key(r.get('sector_follow_strength'))
+            if col == 8:
+                return (True, 0.0)
+            if col == 9:
+                return self._num_key(r.get('resonance_count'))
+            if col == 10:
+                return (True, 0.0)
+            if col == 11:
+                return (False, 1 if r.get('strong_keep') else 0)
+            if col == 12:
+                return self._num_key(r.get('gradient'))
+            if col == 13:
+                return self._num_key(r.get('sector_follow_strength'))
+            if col == 14:
+                return self._str_key(r.get('resonance_badge'))
+            if col == 15:
+                return self._num_key(r.get('days_tracked'))
+            if col == 16:
+                return self._num_key(r.get('cum_return_pct'))
+            if col == 17:
+                return self._num_key(r.get('mfe_pct'))
+            if col == 18:
+                return self._str_key(r.get('ebb_label') or r.get('profit_state'))
+            return (True, '')
+
+        # frame mode: item is sid (int)
+        d = self.data_frame
+        if d is None:
+            return (True, '')
+        sid = int(item)
+        t = self.slot
+        code = str(d['codes'][sid]).zfill(6)
+        align = self._align_cache.get(code) or {}
+        v3_info = self._v3_cache.get(code) or {}
+
+        def _mat_val(key: str):
+            mat = d.get(key)
+            if mat is None or t < 0 or t >= len(mat) or sid < 0 or sid >= mat.shape[1]:
+                return None
+            return mat[t, sid]
+
+        if col == 0:
+            return self._str_key(code)
+        if col == 1:
+            return self._str_key(d['names'][sid] if sid < len(d['names']) else code)
+        if col == 2:
+            v = _mat_val('stock_first')
+            if v is None or int(v) < 0:
+                return (True, -1)
+            return (False, int(v))
+        if col == 3:
+            if sid >= len(self.first) or int(self.first[sid]) < 0:
+                return (True, -1)
+            return (False, int(self.first[sid]))
+        if col == 4:
+            if sid >= len(self.entered) or int(self.entered[sid]) < 0:
+                return (True, -1)
+            return (False, int(self.entered[sid]))
+        if col == 5:
+            return self._num_key(_mat_val('stock_structure'))
+        if col == 6:
+            return self._num_key(_mat_val('day_pct_stock'))
+        if col == 7:
+            return self._num_key(_mat_val('cum_strength'))
+        if col == 8:
+            return self._num_key(_mat_val('strength'))
+        if col == 9:
+            return self._num_key(_mat_val('stock_anomaly'))
+        if col == 10:
+            return self._num_key(_mat_val('stock_vol_ratio'))
+        if col == 11:
+            return self._str_key(self.state_label(d, t, sid))
+        if col == 12:
+            return self._num_key(align.get('gradient')) if align else (True, 0.0)
+        if col == 13:
+            c_sec = str(v3_info.get('compact_sector') or '')
+            cfs = float(v3_info.get('compact_fs') or 0.0)
+            if c_sec and cfs > 0:
+                return (False, cfs)
+            return self._num_key(align.get('sector_follow_strength')) if align else (True, 0.0)
+        if col == 14:
+            return self._str_key(align.get('resonance_badge')) if align else (True, '')
+        if col == 15:
+            return self._num_key(align.get('days_tracked')) if align else (True, 0.0)
+        if col == 16:
+            return self._num_key(align.get('cum_return_pct')) if align else (True, 0.0)
+        if col == 17:
+            return self._num_key(align.get('mfe_pct')) if align else (True, 0.0)
+        if col == 18:
+            return self._str_key(align.get('ebb_label') or v3_info.get('kinetic_label') or align.get('profit_state'))
+        return (True, '')
+
+    def _apply_sort_inplace(self) -> None:
+        col = int(self._sort_column)
+        desc = (self._sort_order == Qt.SortOrder.DescendingOrder)
+
+        def _sort_seq(mode: str, seq):
+            valid = []
+            missing = []
+            for item in seq:
+                is_miss, key = self._extract_sort_key_for_item(mode, item, col)
+                if is_miss:
+                    missing.append(item)
+                else:
+                    valid.append((key, item))
+            valid.sort(key=lambda pair: pair[0], reverse=desc)
+            return [item for _k, item in valid] + missing
+
+        if self._default_opportunity_rows is not None:
+            if col < 0:
+                self.opportunity_rows = list(self._default_opportunity_rows)
+            else:
+                self.opportunity_rows = _sort_seq('opp', self._default_opportunity_rows)
+        elif self._default_multiday_rows is not None:
+            if col < 0:
+                self.multiday_rows = list(self._default_multiday_rows)
+            else:
+                self.multiday_rows = _sort_seq('md', self._default_multiday_rows)
+        else:
+            if col < 0 or self.data_frame is None or len(self._default_ids) == 0:
+                self.ids = self._default_ids.copy()
+            else:
+                sorted_list = _sort_seq('frame', self._default_ids.tolist())
+                self.ids = np.asarray(sorted_list, dtype=int)
+
+    def sort(self, column: int, order: Qt.SortOrder = Qt.SortOrder.AscendingOrder):
+        self.beginResetModel()
+        self._sort_column = int(column)
+        self._sort_order = order
+        self._apply_sort_inplace()
+        self.endResetModel()
+
+    def clear_sort(self):
+        self.beginResetModel()
+        self._sort_column = -1
+        self._sort_order = Qt.SortOrder.DescendingOrder
+        self._apply_sort_inplace()
+        self.endResetModel()
 
     def set_frame(
         self,
@@ -70,26 +308,38 @@ class StockCatchModel(QAbstractTableModel):
         v3_cache: Optional[Dict[str, dict]] = None,
     ):
         self.beginResetModel()
-        self.data_frame, self.slot, self.ids = frame, slot, ids
+        self.data_frame, self.slot = frame, slot
+        self._default_ids = np.asarray(ids, dtype=int).copy()
+        self._default_multiday_rows = None
+        self._default_opportunity_rows = None
         self.first, self.entered = first, entered
         self.multiday_rows = None
         self.opportunity_rows = None
         self._align_cache = dict(align_cache or {})
         self._v3_cache = dict(v3_cache or {})
+        self._apply_sort_inplace()
         self.endResetModel()
 
     def set_multiday_rows(self, rows: List[dict]):
         self.beginResetModel()
-        self.multiday_rows = list(rows or ())
+        self._default_multiday_rows = list(rows or ())
+        self._default_opportunity_rows = None
+        self._default_ids = np.empty(0, dtype=int)
+        self.multiday_rows = list(self._default_multiday_rows)
         self.opportunity_rows = None
         self.ids = np.empty(0, dtype=int)
+        self._apply_sort_inplace()
         self.endResetModel()
 
     def set_opportunity_rows(self, rows: List[dict]):
         self.beginResetModel()
-        self.opportunity_rows = list(rows or ())
+        self._default_opportunity_rows = list(rows or ())
+        self._default_multiday_rows = None
+        self._default_ids = np.empty(0, dtype=int)
+        self.opportunity_rows = list(self._default_opportunity_rows)
         self.multiday_rows = None
         self.ids = np.empty(0, dtype=int)
+        self._apply_sort_inplace()
         self.endResetModel()
 
     def set_favorites(self, codes):
@@ -676,6 +926,11 @@ class StockCatchDialog(QDialog):
             storage_path=self.config_path,
             save_on_change=True,
         )
+        self.view.setSortingEnabled(True)
+        header.setSortIndicatorShown(False)
+        header.setSortIndicator(-1, Qt.SortOrder.DescendingOrder)
+        self.model.clear_sort()
+        header.sortIndicatorChanged.connect(self._on_sort_indicator_changed)
         header.sectionResized.connect(self._on_header_section_resized)
         self.view.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
         self.search.setMinimumWidth(40)
@@ -751,6 +1006,7 @@ class StockCatchDialog(QDialog):
             for btn, key in (
                 (self.pool_button, 'pool'),
                 (self.opportunity_button, 'opportunity_only'),
+                (self.v3_pendulum_button, 'v3_pendulum'),
                 (self.multiday_button, 'multiday'),
                 (self.strong_only_button, 'strong_only'),
                 (self.ebb_only_button, 'ebb_only'),
@@ -758,6 +1014,13 @@ class StockCatchDialog(QDialog):
                 btn.blockSignals(True)
                 btn.setChecked(bool(config.get(key)))
                 btn.blockSignals(False)
+            sort_col = int(config.get('sort_column', -1))
+            sort_ord_raw = str(config.get('sort_order') or 'desc').lower()
+            sort_ord = Qt.SortOrder.AscendingOrder if sort_ord_raw == 'asc' else Qt.SortOrder.DescendingOrder
+            if 0 <= sort_col < len(StockCatchModel.HEADERS):
+                header = self.view.horizontalHeader()
+                header.setSortIndicatorShown(True)
+                self.view.sortByColumn(sort_col, sort_ord)
             if 'buyable_only' in config:
                 self.buyable_only_button.blockSignals(True)
                 self.buyable_only_button.setChecked(bool(config.get('buyable_only')))
@@ -830,12 +1093,32 @@ class StockCatchDialog(QDialog):
             self._fitting_columns = False
         self.save()
 
+    def _on_sort_indicator_changed(self, col: int, _order: Qt.SortOrder):
+        header = self.view.horizontalHeader()
+        header.setSortIndicatorShown(int(col) >= 0)
+        self._save_timer.start()
+
+    def _reset_default_sort(self):
+        header = self.view.horizontalHeader()
+        header.blockSignals(True)
+        try:
+            header.setSortIndicator(-1, Qt.SortOrder.DescendingOrder)
+            header.setSortIndicatorShown(False)
+        finally:
+            header.blockSignals(False)
+        self.model.clear_sort()
+        self.save()
+
     def _show_header_menu(self, pos):
         menu = QMenu(self.view)
+        act_clear_sort = menu.addAction('恢复默认排序')
+        menu.addSeparator()
         act_auto = menu.addAction('自动适配列宽（随窗口缩放）')
         act_reset = menu.addAction('恢复默认列宽')
         chosen = menu.exec(self.view.horizontalHeader().mapToGlobal(pos))
-        if chosen == act_auto:
+        if chosen == act_clear_sort:
+            self._reset_default_sort()
+        elif chosen == act_auto:
             self._auto_fit_columns(enable_auto=True, save=True)
         elif chosen == act_reset:
             self._reset_default_widths()
@@ -926,10 +1209,13 @@ class StockCatchDialog(QDialog):
             stays_on_top=bool(getattr(self, 'stays_on_top', False)),
             pool=self.pool_button.isChecked(),
             opportunity_only=self.opportunity_button.isChecked(),
+            v3_pendulum=self.v3_pendulum_button.isChecked(),
             buyable_only=self.buyable_only_button.isChecked(),
             multiday=self.multiday_button.isChecked(),
             strong_only=self.strong_only_button.isChecked(),
             ebb_only=self.ebb_only_button.isChecked(),
+            sort_column=int(self.model._sort_column),
+            sort_order=('asc' if self.model._sort_order == Qt.SortOrder.AscendingOrder else 'desc'),
             auto_fit=bool(self._auto_fit_enabled),
             visible=(self.isVisible() or bool(getattr(self, 'is_hidden_state', False))) if visible is None else visible,
         ), config_path=self.config_path)

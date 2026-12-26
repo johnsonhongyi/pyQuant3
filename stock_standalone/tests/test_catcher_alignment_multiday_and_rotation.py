@@ -2513,3 +2513,79 @@ def test_stock_catch_replay_v3_stats_and_pendulum_mode(tmp_path):
         assert dlg.model.opportunity_rows is None
     finally:
         dlg.close()
+
+
+def test_stock_catch_table_sorting_all_modes_and_persistence(tmp_path):
+    """全模式 19 列原生表头排序验证：默认序不变、缺失值沉底、刷新保序、恢复默认排序与持久化。"""
+    import numpy as np
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.market_tide_stock_catch import StockCatchDialog
+
+    _app = QApplication.instance() or QApplication([])
+    cfg_path = str(tmp_path / "sc_sort.json")
+    dlg = StockCatchDialog(lambda _d, _t, _sid: "强势延续", cfg_path, None)
+    try:
+        assert dlg.model._sort_column == -1
+        # 1. Top 10 / frame 模式：当日% (col 6) 排序且 NaN 恒沉底
+        frame = {
+            "day": "2026-12-25",
+            "codes": ("000001", "000002", "000003"),
+            "names": ("股A", "股B", "股C"),
+            "day_pct_stock": np.array([[2.5, float("nan"), 9.8]], dtype=np.float32),
+            "cum_strength": np.array([[1.0, 2.0, 3.0]], dtype=np.float32),
+            "strength": np.array([[0.5, 0.2, 1.5]], dtype=np.float32),
+            "stock_anomaly": np.array([[60.0, 50.0, 90.0]], dtype=np.float32),
+            "stock_vol_ratio": np.array([[1.2, 0.8, 3.0]], dtype=np.float32),
+            "stock_structure": np.array([[70.0, 60.0, 85.0]], dtype=np.float32),
+            "stock_timing": np.array([[65.0, 55.0, 80.0]], dtype=np.float32),
+            "stock_first": np.array([[10, 5, 2]], dtype=np.int16),
+        }
+        dlg.model.set_frame(frame, 0, np.array([0, 1, 2]), np.array([10, 5, 2]), np.array([12, 6, 3]))
+        assert dlg.model.ids.tolist() == [0, 1, 2]
+        dlg.view.sortByColumn(6, Qt.SortOrder.DescendingOrder)
+        assert dlg.model.ids.tolist() == [2, 0, 1]  # 9.8, 2.5, NaN 沉底
+        dlg.view.sortByColumn(6, Qt.SortOrder.AscendingOrder)
+        assert dlg.model.ids.tolist() == [0, 2, 1]  # 2.5, 9.8, NaN 沉底
+
+        # 2. 刷新数据自动保留当前排序
+        dlg.model.set_frame(frame, 0, np.array([0, 1, 2]), np.array([10, 5, 2]), np.array([12, 6, 3]))
+        assert dlg.model.ids.tolist() == [0, 2, 1]
+
+        # 3. 机会/V3钟摆模式数值排序（col 13 紧凑题材分数）
+        opp_rows = [
+            {"code": "000001", "name": "甲", "compact_sector": "A", "compact_fs": 40.0, "day_pct": 1.0},
+            {"code": "000002", "name": "乙", "compact_sector": "B", "compact_fs": 85.0, "day_pct": 5.0},
+            {"code": "000003", "name": "丙", "compact_sector": "C", "compact_fs": 65.0, "day_pct": 3.0},
+        ]
+        dlg.model.set_opportunity_rows(opp_rows)
+        dlg.view.sortByColumn(13, Qt.SortOrder.DescendingOrder)
+        assert [r["code"] for r in dlg.model.opportunity_rows] == ["000002", "000003", "000001"]
+
+        # 4. 多日跟踪模式按累计浮盈% (col 16) 数值排序
+        md_rows = [
+            {"code": "000001", "name": "甲", "cum_return_pct": -2.5},
+            {"code": "000002", "name": "乙", "cum_return_pct": 12.3},
+            {"code": "000003", "name": "丙", "cum_return_pct": 3.1},
+        ]
+        dlg.model.set_multiday_rows(md_rows)
+        dlg.view.sortByColumn(16, Qt.SortOrder.DescendingOrder)
+        assert [r["code"] for r in dlg.model.multiday_rows] == ["000002", "000003", "000001"]
+        dlg.save()
+
+        # 5. 恢复默认排序并验证持久化恢复
+        dlg._reset_default_sort()
+        assert dlg.model._sort_column == -1
+        assert [r["code"] for r in dlg.model.multiday_rows] == ["000001", "000002", "000003"]
+        dlg.view.sortByColumn(16, Qt.SortOrder.DescendingOrder)
+        dlg.save()
+    finally:
+        dlg.close()
+
+    # 6. 重开持久化恢复 sort_column / sort_order
+    reopened = StockCatchDialog(lambda _d, _t, _sid: "强势延续", cfg_path, None)
+    try:
+        assert reopened.model._sort_column == 16
+        assert reopened.model._sort_order == Qt.SortOrder.DescendingOrder
+    finally:
+        reopened.close()
