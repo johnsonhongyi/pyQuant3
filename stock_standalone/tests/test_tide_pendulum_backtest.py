@@ -19,6 +19,16 @@ from ats.fusion.pendulum_pool import (
     PendulumAnomalyPool,
     classify_intraday_regime_vec,
 )
+from ats.fusion.tide_water_and_race import (
+    TIDE_WAVE_DRY_EBB_TAIL,
+    TIDE_WAVE_DRY_FLOOD,
+    TIDE_WAVE_FLOOD_STRONG,
+    TIDE_WAVE_PANIC_EBB,
+    compute_compact_sector_attribution_slot,
+    compute_cross_sectional_race_vec,
+    compute_market_water_slot,
+    get_top3_compact_sectors_for_stock,
+)
 from ats.fusion.tide_pendulum_backtest import (
     RollingMultiDayBacktester,
     _aggregate_group,
@@ -595,6 +605,43 @@ def test_future_poison_bit_exact_causality():
     pool_p.warm_seed_from_daily_cube(codes, cutoff_day, cube_pois)
     assert set(pool_o.entries.keys()) == set(pool_p.entries.keys())
 
+    # 全市场水量、紧凑题材纯度归因与双层赛马参照系逐位一致
+    v15_o = np.nansum(np.where(np.isfinite(td_o.raw_vol[max(0, cutoff_slot - 14):cutoff_slot + 1]), td_o.raw_vol[max(0, cutoff_slot - 14):cutoff_slot + 1], 0.0), axis=0)
+    v15_p = np.nansum(np.where(np.isfinite(td_p.raw_vol[max(0, cutoff_slot - 14):cutoff_slot + 1]), td_p.raw_vol[max(0, cutoff_slot - 14):cutoff_slot + 1], 0.0), axis=0)
+    dp_o = np.nan_to_num(sn_o["day_pct_stock"][cutoff_slot], nan=0.0)
+    dp_p = np.nan_to_num(sn_p["day_pct_stock"][cutoff_slot], nan=0.0)
+    vb_o = np.nan_to_num(sn_o["vwap_bias_stock"][cutoff_slot], nan=0.0)
+    vb_p = np.nan_to_num(sn_p["vwap_bias_stock"][cutoff_slot], nan=0.0)
+    valid_o = px_o > 0.0
+    valid_p = px_p > 0.0
+    w_o = compute_market_water_slot(
+        cum_vol=cv_o, cum_amt=cv_o * px_o, vol_15m=v15_o, mkt_vol_15m_prev=float(np.sum(v15_o)) * 0.9,
+        avg_vol_5d=dmat_o.avg_vol_5d, dp_s=dp_o, valid_mask=valid_o, hhmm_int=1335, work_ratio=_work_time_ratio_from_hhmm(1335),
+    )
+    w_p = compute_market_water_slot(
+        cum_vol=cv_p, cum_amt=cv_p * px_p, vol_15m=v15_p, mkt_vol_15m_prev=float(np.sum(v15_p)) * 0.9,
+        avg_vol_5d=dmat_p.avg_vol_5d, dp_s=dp_p, valid_mask=valid_p, hhmm_int=1335, work_ratio=_work_time_ratio_from_hhmm(1335),
+    )
+    assert w_o.wave_phase == w_p.wave_phase
+    assert w_o.mkt_water_norm_vr == w_p.mkt_water_norm_vr
+    assert np.array_equal(w_o.stock_water_conc, w_p.stock_water_conc)
+
+    cs_o = compute_compact_sector_attribution_slot(sn_o, cutoff_slot, stock_water_conc=w_o.stock_water_conc, stock_dp=dp_o, stock_vb=vb_o)
+    cs_p = compute_compact_sector_attribution_slot(sn_p, cutoff_slot, stock_water_conc=w_p.stock_water_conc, stock_dp=dp_p, stock_vb=vb_p)
+    assert np.array_equal(cs_o["best_compact_fs"], cs_p["best_compact_fs"])
+    assert np.array_equal(cs_o["best_compact_sec_idx"], cs_p["best_compact_sec_idx"])
+
+    in_pool = np.ones(n_codes, dtype=bool)
+    rc_o = compute_cross_sectional_race_vec(
+        dp_s=dp_o, vb_s=vb_o, stock_water_conc=w_o.stock_water_conc, valid_mask=valid_o, in_pool=in_pool, water_snap=w_o,
+    )
+    rc_p = compute_cross_sectional_race_vec(
+        dp_s=dp_p, vb_s=vb_p, stock_water_conc=w_p.stock_water_conc, valid_mask=valid_p, in_pool=in_pool, water_snap=w_p,
+    )
+    assert np.array_equal(rc_o["rank_vb_pct"], rc_p["rank_vb_pct"])
+    assert np.array_equal(rc_o["rank_dp_pct"], rc_p["rank_dp_pct"])
+    assert np.array_equal(rc_o["counter_ebb_bonus"], rc_p["counter_ebb_bonus"])
+
 
 def test_three_phase_structural_base_and_preplaced_levels(tmp_path: Path):
     """验证三段式蓄势底座（红圈压缩 + 黄圈温和放量唤醒）、预埋价位契约与 npz 往返持久化。"""
@@ -666,3 +713,117 @@ def test_three_phase_structural_base_and_preplaced_levels(tmp_path: Path):
     masks = pool.get_pool_masks(("002645", "000001"))
     assert bool(masks["is_yellow_wake"][0]) is True
     assert bool(masks["is_yellow_wake"][1]) is False
+
+
+def test_market_water_volume_and_tide_wave_phase():
+    n = 100
+    avg_v5 = np.full(n, 1_000_000.0, dtype=np.float32)
+    valid = np.ones(n, dtype=bool)
+    # 1. FLOOD_STRONG: Up>=55%, norm_vr>=1.0
+    cv_hi = np.full(n, 850_000.0, dtype=np.float64)  # at 14:00 (u_frac=0.74) -> norm_vr=1.15
+    v15 = np.full(n, 100_000.0, dtype=np.float64)
+    v15[0] = 300_000.0  # 0号股显著吸水
+    w1 = compute_market_water_slot(
+        cum_vol=cv_hi, cum_amt=cv_hi * 10.0, vol_15m=v15, mkt_vol_15m_prev=8_000_000.0,
+        avg_vol_5d=avg_v5, dp_s=np.full(n, 1.5, dtype=np.float32), valid_mask=valid,
+        hhmm_int=1400, work_ratio=0.75,
+    )
+    assert w1.wave_phase == TIDE_WAVE_FLOOD_STRONG
+    assert w1.mkt_water_norm_vr > 1.0
+    assert w1.mkt_water_accel > 0.2
+    assert float(w1.stock_water_conc[0]) > 2.5
+
+    # 2. DRY_FLOOD: Up>=55%, norm_vr<1.0
+    cv_lo = np.full(n, 500_000.0, dtype=np.float64)
+    w2 = compute_market_water_slot(
+        cum_vol=cv_lo, cum_amt=cv_lo * 10.0, vol_15m=v15, mkt_vol_15m_prev=12_000_000.0,
+        avg_vol_5d=avg_v5, dp_s=np.full(n, 1.0, dtype=np.float32), valid_mask=valid,
+        hhmm_int=1400, work_ratio=0.75,
+    )
+    assert w2.wave_phase == TIDE_WAVE_DRY_FLOOD
+    assert w2.mkt_water_accel < 0.0
+
+    # 3. PANIC_EBB: Up<35%, norm_vr>=1.0
+    w3 = compute_market_water_slot(
+        cum_vol=cv_hi, cum_amt=cv_hi * 10.0, vol_15m=v15, mkt_vol_15m_prev=8_000_000.0,
+        avg_vol_5d=avg_v5, dp_s=np.full(n, -2.0, dtype=np.float32), valid_mask=valid,
+        hhmm_int=1400, work_ratio=0.75,
+    )
+    assert w3.wave_phase == TIDE_WAVE_PANIC_EBB
+
+    # 4. DRY_EBB_TAIL: Up<42%, 缩量
+    w4 = compute_market_water_slot(
+        cum_vol=cv_lo, cum_amt=cv_lo * 10.0, vol_15m=v15, mkt_vol_15m_prev=15_000_000.0,
+        avg_vol_5d=avg_v5, dp_s=np.full(n, -1.5, dtype=np.float32), valid_mask=valid,
+        hhmm_int=1400, work_ratio=0.75,
+    )
+    assert w4.wave_phase == TIDE_WAVE_DRY_EBB_TAIL
+
+
+def test_compact_sector_attribution_prefers_pure_theme_over_broad_umbrella():
+    # 0号股同时属于 220 股宽基 "新能源汽车"（15只异动=6.8%纯度）与 30 股紧凑题材 "稀土永磁"（8只异动=26.7%纯度 + 2.2x吸水）
+    n_stk = 250
+    codes = tuple(f"{i:06d}" for i in range(n_stk))
+    sectors = ("新能源汽车", "稀土永磁")
+    grp_ev = np.arange(0, 220, dtype=np.int32)
+    grp_re = np.concatenate([[0], np.arange(220, 249, dtype=np.int32)])
+    stock_ids = np.concatenate([grp_ev, grp_re])
+    sector_ids = np.concatenate([np.zeros(len(grp_ev), dtype=np.int32), np.ones(len(grp_re), dtype=np.int32)])
+
+    dp = np.zeros(n_stk, dtype=np.float32)
+    vb = np.zeros(n_stk, dtype=np.float32)
+    wc = np.full(n_stk, 0.8, dtype=np.float32)
+    # 宽基仅 15 只涨，紧凑题材 8 只大涨吸水
+    dp[:15] = 2.0; vb[:15] = 0.5
+    dp[220:227] = 3.5; vb[220:227] = 1.2; wc[220:227] = 2.5
+    wc[0] = 2.5
+
+    snap = {
+        "codes": codes,
+        "sectors": sectors,
+        "stock_ids": stock_ids,
+        "sector_ids": sector_ids,
+        "sector_score": np.array([[65.0, 62.0]], dtype=np.float32),
+        "vwap_bias": np.array([[0.3, 1.0]], dtype=np.float32),
+    }
+    cs = compute_compact_sector_attribution_slot(snap, 0, stock_water_conc=wc, stock_dp=dp, stock_vb=vb)
+    assert sectors[int(cs["best_compact_sec_idx"][0])] == "稀土永磁"
+    assert float(cs["sec_compact_fs"][1]) > float(cs["sec_compact_fs"][0]) * 1.5
+    top3 = get_top3_compact_sectors_for_stock(snap, 0, cs["sec_compact_fs"])
+    assert top3[0][0] == "稀土永磁"
+
+
+def test_cross_sectional_horse_race_and_speed():
+    n = 5580
+    rng = np.random.default_rng(7)
+    dp = rng.normal(-1.8, 1.2, size=n).astype(np.float32)
+    vb = rng.normal(-1.0, 0.6, size=n).astype(np.float32)
+    wc = np.full(n, 0.9, dtype=np.float32)
+    valid = np.ones(n, dtype=bool)
+    in_pool = np.zeros(n, dtype=bool)
+    in_pool[:150] = True
+    # 0号股模拟 002645 12-24 10:10：dp 仍绿盘 -0.25%，但 vb=+0.71% 处于全市场前列 + 吸水 2.2x
+    dp[0] = -0.25
+    vb[0] = 0.71
+    wc[0] = 2.2
+    prev_rvb = np.full(n, 50.0, dtype=np.float32)
+    prev_rvb[0] = 0.5
+
+    t0 = time.perf_counter()
+    w = compute_market_water_slot(
+        cum_vol=np.full(n, 600_000.0, dtype=np.float64),
+        cum_amt=np.full(n, 6_000_000.0, dtype=np.float64),
+        vol_15m=np.full(n, 50_000.0, dtype=np.float64),
+        mkt_vol_15m_prev=300_000_000.0,
+        avg_vol_5d=np.full(n, 1_000_000.0, dtype=np.float32),
+        dp_s=dp, valid_mask=valid, hhmm_int=1010, work_ratio=0.17,
+    )
+    rc = compute_cross_sectional_race_vec(
+        dp_s=dp, vb_s=vb, stock_water_conc=wc, valid_mask=valid,
+        in_pool=in_pool, water_snap=w, prev_rank_vb_30m=prev_rvb,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert float(rc["rank_vb_pct"][0]) >= 95.0
+    assert float(rc["delta_rank_vb_30m"][0]) >= 90.0
+    assert float(rc["counter_ebb_bonus"][0]) >= 15.0
+    assert elapsed_ms < 5.0, f"5580-stock water+race took {elapsed_ms:.2f}ms"
