@@ -1061,6 +1061,8 @@ def test_market_tide_water_fields_causal_and_snapshot():
         "market_water_accel",
         "market_wave_phase",
         "market_water_summary",
+        "stock_obv_strong",
+        "stock_close_pos",
     ):
         assert key in snap_base
 
@@ -1077,6 +1079,8 @@ def test_market_tide_water_fields_causal_and_snapshot():
         "market_water_norm_vr",
         "market_water_accel",
         "market_wave_phase",
+        "stock_obv_strong",
+        "stock_close_pos",
     ):
         a = snap_base[key][:21]
         b = snap_pois[key][:21]

@@ -2228,3 +2228,111 @@ def test_market_tide_v3_ui_water_badge_and_follow_transfer(tmp_path):
     assert pos100.sellable_shares == 0
     assert pos100.is_observer_lot is True
     assert "触发12.43" in pos100.notes
+
+
+def test_catcher_alignment_replay_v3_and_linkage_badge(tmp_path):
+    """M1 门禁：盘后/历史回放态同样执行 V3 水量/赛马/紧凑题材，不发实盘广播；get_v3_linkage_badge 与 build_v3_pendulum_view 正常输出。"""
+    import numpy as np
+    from ats.fusion.daily_position_matrix import DailyPositionMatrix
+
+    past_day = "2026-12-25"
+    n_stk = 60
+    n_slots = 20
+    codes = tuple(f"{i:06d}" for i in range(n_stk))
+    names = tuple("联域测试" if i == 0 else f"股{i}" for i in range(n_stk))
+    grp_a = np.arange(15, dtype=np.int32)
+    grp_b = np.arange(n_stk, dtype=np.int32)
+    stock_ids = np.concatenate([grp_a, grp_b])
+    sector_ids = np.concatenate([np.zeros(len(grp_a), dtype=np.int32), np.ones(len(grp_b), dtype=np.int32)])
+    prices = np.full((n_slots, n_stk), 10.0, dtype=np.float32)
+    dp = np.full((n_slots, n_stk), -1.5, dtype=np.float32)
+    vb = np.full((n_slots, n_stk), -0.4, dtype=np.float32)
+    vols = np.full((n_slots, n_stk), 1000.0, dtype=np.float32)
+    obv_s = np.zeros((n_slots, n_stk), dtype=np.uint8)
+    cp_s = np.full((n_slots, n_stk), 0.3, dtype=np.float32)
+    for s in range(n_slots):
+        prices[s, :5] = 10.0 + 0.03 * s
+        dp[s, :5] = 3.0 + 0.1 * s
+        vb[s, :5] = 1.5
+        vols[s, :5] = 5000.0
+        obv_s[s, :5] = 1
+        cp_s[s, :5] = 0.9
+
+    frame = {
+        "day": past_day,
+        "codes": codes,
+        "names": names,
+        "sectors": ("稀土永磁", "全部概念"),
+        "groups": (grp_a, grp_b),
+        "stock_ids": stock_ids,
+        "sector_ids": sector_ids,
+        "latest": n_slots - 1,
+        "minutes": np.arange(570, 570 + n_slots, dtype=np.int32),
+        "prices": prices,
+        "day_pct_stock": dp,
+        "vwap_bias_stock": vb,
+        "volumes": vols,
+        "amounts": vols * prices,
+        "stock_obv_strong": obv_s,
+        "stock_close_pos": cp_s,
+        "stock_tier": np.full((n_slots, n_stk), 2, dtype=np.uint8),
+        "stock_phase": np.ones((n_slots, n_stk), dtype=np.uint8),
+        "stock_anomaly": np.full((n_slots, n_stk), 70.0, dtype=np.float32),
+        "stock_score": np.full((n_slots, n_stk), 70.0, dtype=np.float32),
+        "sector_score": np.tile(np.array([80.0, 40.0], dtype=np.float32), (n_slots, 1)),
+        "vwap_bias": np.tile(np.array([1.2, -0.5], dtype=np.float32), (n_slots, 1)),
+        "market_up_ratio": np.full(n_slots, 18.0, dtype=np.float32),
+        "market_avg_pct": np.full(n_slots, -1.6, dtype=np.float32),
+        "market_water_vr": np.full(n_slots, 1.08, dtype=np.float32),
+        "market_water_norm_vr": np.full(n_slots, 1.12, dtype=np.float32),
+        "market_water_accel": np.full(n_slots, 0.05, dtype=np.float32),
+        "market_wave_phase": np.full(n_slots, 2, dtype=np.uint8),
+        "market_cum_vol": np.linspace(1e6, 5e6, n_slots, dtype=np.float64),
+    }
+
+    z_f = np.zeros(n_stk, dtype=np.float32)
+    z_b = np.zeros(n_stk, dtype=bool)
+    z_u = np.zeros(n_stk, dtype=np.uint8)
+    z_64 = np.zeros(n_stk, dtype=np.float64)
+    rc = z_b.copy(); rc[0] = True
+    yw = z_b.copy(); yw[0] = True
+    trig = z_f.copy(); trig[0] = 10.6
+    stp = z_f.copy(); stp[0] = 9.9
+    tp1 = z_f.copy(); tp1[0] = 11.2
+    dpm = DailyPositionMatrix(
+        asof_date=past_day, source_last_date="2026-12-24", codes=codes,
+        valid_mask=np.ones(n_stk, dtype=bool),
+        ma5_prev=z_f, ma10_prev=z_f, ma20_prev=z_f,
+        ma_spread_pct=z_f, ma20_slope_5d_pct=z_f, bias20_prev_pct=z_f,
+        prev_close=np.full(n_stk, 10.0, dtype=np.float32),
+        prev_high=z_f, prev_low=z_f, prev_high_5d=z_f, prev_low_5d=z_f,
+        avg_vol_5d=np.full(n_stk, 50000.0, dtype=np.float32),
+        td_buy=z_u, td_sell=z_u,
+        hist_pv_2=z_64, hist_vol_2=z_64, hist_pv_4=z_64, hist_vol_4=z_64,
+        hist_pv_19=z_64, hist_vol_19=z_64,
+        entry_gate_ok=np.ones(n_stk, dtype=bool), is_low_reversal=z_b,
+        red_circle_ok=rc, yellow_wake_flag=yw,
+        trigger_break_px=trig, stop_px=stp, tp1_px=tp1,
+    )
+
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "m1.json"), persist_enabled=False)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    eng.set_daily_position_matrix(past_day, dpm)
+    res = eng.update_tide_frame(frame, slot=n_slots - 1, is_replay=True)
+    # 回放态不得发送实盘播报事件，但 V3 状态与水量摘要必须已刷新
+    assert res["v3_kinetic_events"] == []
+    assert res["ecology_handoff_events"] == []
+    v3_sum = eng.get_v3_market_summary()
+    assert v3_sum["mkt_water_norm_vr"] == pytest.approx(1.12, abs=0.01)
+    assert v3_sum["wave_short"] == "放水退潮"
+
+    badge = eng.get_v3_linkage_badge("000000", day=past_day)
+    assert badge["compact_sector"] == "稀土永磁"
+    assert "突10.60/止9.90" in badge["detail_line"]
+
+    view = eng.build_v3_pendulum_view(frame=frame, slot=10, limit=15)
+    assert view["day"] == past_day
+    assert len(view["rows"]) > 0
+    assert view["rows"][0]["code"] == "000000"
+    assert view["rows"][0]["compact_sector"] == "稀土永磁"
+    assert view["rows"][0]["trigger_break_px"] == pytest.approx(10.6, abs=0.01)

@@ -1582,6 +1582,7 @@ class CatcherAlignmentEngine:
         self._v3_handoff_events: List[Dict[str, Any]] = []
         self._v3_last_handoff_text: str = ""
         self._v3_stock_cache: Dict[str, Dict[str, Any]] = {}
+        self._v3_emitted_kinetic: Set[Tuple[str, str, int]] = set()
         self._v3_frame_codes: Tuple[str, ...] = ()
         self._v3_frame_sectors: Tuple[str, ...] = ()
         self._v3_frame_groups: Tuple[Any, ...] = ()
@@ -2525,11 +2526,14 @@ class CatcherAlignmentEngine:
 
             rotation_events = self.rotation_tracker.step(day, now_ts, ranked_sectors) if live_today else []
             v3_handoff_events: List[Dict[str, Any]] = []
-            if live_today:
-                try:
-                    v3_handoff_events = self._step_v3_frame(frame, slot, day)
-                except Exception as _v3_exc:
-                    log.debug("[CatcherAlignment] V3 frame step skipped: %s", _v3_exc)
+            v3_kinetic_events: List[Dict[str, Any]] = []
+            try:
+                _h_evts, _k_evts = self._step_v3_frame(frame, slot, day, emit_events=live_today)
+                if live_today:
+                    v3_handoff_events = _h_evts
+                    v3_kinetic_events = _k_evts
+            except Exception as _v3_exc:
+                log.debug("[CatcherAlignment] V3 frame step skipped: %s", _v3_exc)
             self._last_stats = self.ledger.compute_stats(day)
             elapsed_ms = (time.perf_counter() - _t0) * 1000.0
             self._frame_ms_samples.append(round(elapsed_ms, 3))
@@ -2544,6 +2548,7 @@ class CatcherAlignmentEngine:
                 "stock_transitions": transitions,
                 "ebb_events": ebb_events,
                 "ecology_handoff_events": v3_handoff_events,
+                "v3_kinetic_events": v3_kinetic_events,
                 "stats": dict(self._last_stats),
             }
 
@@ -2595,8 +2600,8 @@ class CatcherAlignmentEngine:
                 tp1_px=float(tp1[i]) if (tp1 is not None and i < len(tp1) and np.isfinite(tp1[i])) else 0.0,
             )
 
-    def _ensure_daily_position_matrix_async(self, day: str) -> None:
-        """后台守护线程惰性加载/构建 `< day` 的 DailyPositionMatrix，严禁阻塞 UI/调用线程。"""
+    def _ensure_daily_position_matrix_async(self, day: str, codes: Optional[Sequence[str]] = None) -> None:
+        """后台守护线程惰性加载/自动构建 `< day` 的 DailyPositionMatrix，严禁阻塞 UI/调用线程。"""
         d_str = str(day or "")[:10]
         if not d_str or os.environ.get("PYTEST_CURRENT_TEST"):
             return
@@ -2604,10 +2609,11 @@ class CatcherAlignmentEngine:
             if self._v3_dpm_day == d_str or self._v3_dpm_loading_day == d_str:
                 return
             self._v3_dpm_loading_day = d_str
+        codes_snap = tuple(str(c) for c in (codes or ())) if codes else ()
 
         def _worker() -> None:
             try:
-                from ats.fusion.daily_position_matrix import DailyPositionMatrix
+                from ats.fusion.daily_position_matrix import DailyHistoryCube, DailyPositionMatrix
                 npz_path = None
                 try:
                     from JohnsonUtil import commonTips as cct
@@ -2619,8 +2625,19 @@ class CatcherAlignmentEngine:
                 if npz_path is not None and npz_path.is_file():
                     dpm = DailyPositionMatrix.load_npz(npz_path)
                     self.set_daily_position_matrix(d_str, dpm)
+                    return
+                cube = DailyHistoryCube.from_h5()
+                if cube is not None and getattr(cube, "codes", None):
+                    target_codes = codes_snap if codes_snap else tuple(cube.codes)
+                    dpm = cube.slice_for_day(target_codes, d_str)
+                    if npz_path is not None:
+                        try:
+                            dpm.save_npz(npz_path)
+                        except Exception:
+                            pass
+                    self.set_daily_position_matrix(d_str, dpm)
             except Exception as exc:
-                log.debug("[CatcherAlignment] 异步加载 DailyPositionMatrix(%s) 跳过: %s", d_str, exc)
+                log.debug("[CatcherAlignment] 异步加载/构建 DailyPositionMatrix(%s) 跳过: %s", d_str, exc)
             finally:
                 with self._lock:
                     if self._v3_dpm_loading_day == d_str:
@@ -2753,16 +2770,26 @@ class CatcherAlignmentEngine:
             "stock_water_conc": conc,
         }
 
-    def _step_v3_frame(self, frame: Dict[str, Any], slot: int, day: str) -> List[Dict[str, Any]]:
+    def _step_v3_frame(
+        self,
+        frame: Dict[str, Any],
+        slot: int,
+        day: str,
+        *,
+        emit_events: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """在 (day, slot) 单调推进时执行 V3 水量/紧凑题材/双层赛马/动能序列/生态接替计算。"""
         codes = tuple(str(c) for c in (frame.get("codes") or ()))
         sectors = tuple(str(s) for s in (frame.get("sectors") or ()))
         n_stk = len(codes)
         if n_stk == 0 or slot < 0:
-            return []
+            return [], []
 
         from ats.fusion.pendulum_pool import PendulumAnomalyPool
         from ats.fusion.tide_kinetic_sequence import (
+            K1_EARLY_HEAD_UP,
+            K2_CHARGE_BREAK,
+            K4_SUDDEN_IMPULSE,
             KINETIC_LABELS,
             KineticSequenceTracker,
             TideEcologyHandoffTracker,
@@ -2788,15 +2815,13 @@ class CatcherAlignmentEngine:
             self._v3_handoff_events.clear()
             self._v3_last_handoff_text = ""
             self._v3_stock_cache.clear()
-            self._ensure_daily_position_matrix_async(day)
+            self._v3_emitted_kinetic.clear()
+            self._ensure_daily_position_matrix_async(day, codes=codes)
             if self._v3_dpm is not None and self._v3_dpm_day == day:
                 self._seed_v3_pool_from_dpm_locked(day)
 
-        if slot == self._v3_live_slot:
-            return []
-        if slot < self._v3_live_slot:
-            # 回溯槽位不污染实盘向前推进状态
-            return []
+        if slot == self._v3_live_slot or slot < self._v3_live_slot:
+            return [], []
 
         self._v3_frame_codes = codes
         self._v3_frame_sectors = sectors
@@ -2877,10 +2902,19 @@ class CatcherAlignmentEngine:
             self._v3_rank_vb_hist.pop(k_old, None)
             self._v3_rank_dp_hist.pop(k_old, None)
 
-        # 用轻量代理输入驱动 K0~K4 状态机（无需主线程重算 OBV30）
+        # 优先采用 TideDay 提供的严格因果真实 OBV30 / close_pos，缺失时回退轻量代理
         vw_s = np.where(np.isfinite(vb_s) & (vb_s > -99.0), px_s / (1.0 + vb_s / 100.0), px_s).astype(np.float32)
-        cp_s = np.clip((np.nan_to_num(vb_s, nan=0.0) + 2.0) / 5.0, 0.0, 1.0).astype(np.float32)
-        obv_proxy = np.where(np.nan_to_num(vb_s, nan=-1.0) >= 0.0, 1.0, -1.0)
+        cp_m = frame.get("stock_close_pos")
+        if cp_m is not None and slot < len(cp_m):
+            cp_raw = np.asarray(cp_m[slot], dtype=np.float32)
+            cp_s = np.where(np.isfinite(cp_raw), cp_raw, np.clip((np.nan_to_num(vb_s, nan=0.0) + 2.0) / 5.0, 0.0, 1.0)).astype(np.float32)
+        else:
+            cp_s = np.clip((np.nan_to_num(vb_s, nan=0.0) + 2.0) / 5.0, 0.0, 1.0).astype(np.float32)
+        obv_m = frame.get("stock_obv_strong")
+        if obv_m is not None and slot < len(obv_m):
+            obv_proxy = np.where(np.asarray(obv_m[slot], dtype=np.uint8) > 0, 1.0, -1.0)
+        else:
+            obv_proxy = np.where(np.nan_to_num(vb_s, nan=-1.0) >= 0.0, 1.0, -1.0)
         maobv_proxy = np.zeros(n_stk, dtype=np.float64)
         reg_proxy = np.where(np.nan_to_num(dp_s, nan=0.0) <= -3.5, -1, 1).astype(np.int8)
 
@@ -2988,7 +3022,302 @@ class CatcherAlignmentEngine:
                 "horse_race_score": round(float(hrs[i]), 1),
             }
         self._v3_stock_cache = new_cache
-        return new_handoffs
+        kinetic_events: List[Dict[str, Any]] = []
+        if emit_events:
+            f_names = frame.get("names") or ()
+            k_kind_map = {
+                int(K1_EARLY_HEAD_UP): "V3_K1_HEAD_UP",
+                int(K2_CHARGE_BREAK): "V3_K2_CHARGE",
+                int(K4_SUDDEN_IMPULSE): "V3_K4_IMPULSE",
+            }
+            cand_evts: List[Dict[str, Any]] = []
+            for i in top_hr_idx:
+                if not (0 <= i < n_stk):
+                    continue
+                k_st = int(st_arr[i])
+                ekind = k_kind_map.get(k_st)
+                if not ekind:
+                    continue
+                c6 = _norm_code(codes[i])
+                ekey = (day, c6, k_st)
+                if ekey in self._v3_emitted_kinetic:
+                    continue
+                self._v3_emitted_kinetic.add(ekey)
+                dpm_i = self._extract_dpm_stock_info(c6, day)
+                raw_nm = str(f_names[i]) if i < len(f_names) else c6
+                c_info = new_cache.get(c6) or {}
+                evt_k = {
+                    "kind": ekind,
+                    "code": c6,
+                    "name": _resolve_stock_name(c6, raw_nm),
+                    "day": day,
+                    "slot": int(slot),
+                    "price": round(float(px_s[i]), 2) if np.isfinite(px_s[i]) else 0.0,
+                    "day_pct": round(float(dp_s[i]), 2) if np.isfinite(dp_s[i]) else 0.0,
+                    "vwap_bias": round(float(vb_s[i]), 2) if np.isfinite(vb_s[i]) else 0.0,
+                    "compact_sector": c_info.get("compact_sector", ""),
+                    "compact_fs": c_info.get("compact_fs", 0.0),
+                    "rank_dp_pct": c_info.get("rank_dp_pct", 0.0),
+                    "rank_vb_pct": c_info.get("rank_vb_pct", 0.0),
+                    "water_conc": c_info.get("water_conc", 0.0),
+                    "kinetic_label": c_info.get("kinetic_label", ""),
+                    "horse_race_score": c_info.get("horse_race_score", 0.0),
+                    "base_stage": dpm_i.get("base_stage", ""),
+                    "trigger_break_px": dpm_i.get("trigger_break_px", 0.0),
+                    "stop_px": dpm_i.get("stop_px", 0.0),
+                    "tp1_px": dpm_i.get("tp1_px", 0.0),
+                    "near_miss_hint": self._build_near_miss_hint(c_info),
+                }
+                cand_evts.append(evt_k)
+            cand_evts.sort(key=lambda e: (-float(e.get("horse_race_score") or 0.0), -float(e.get("compact_fs") or 0.0)))
+            kinetic_events = cand_evts[:5]
+        return new_handoffs, kinetic_events
+
+    def get_v3_linkage_badge(self, code: str, *, day: str = "") -> Dict[str, Any]:
+        """供四大看板、梯度热榜及报警播报复用的零 IO V3 轻量徽标与详情摘要。"""
+        info = self.get_stock_v3_info(code, day=day)
+        if not info:
+            return {"compact_sector": "", "compact_fs": 0.0, "kinetic_tag": "", "short_badge": "", "detail_line": "", "raw": {}}
+        c_sec = str(info.get("compact_sector") or "")
+        c_fs = float(info.get("compact_fs") or 0.0)
+        k_lbl = str(info.get("kinetic_label") or "")
+        base_stage = str(info.get("base_stage") or "")
+        if "率先冒头" in k_lbl:
+            k_tag = "🚀冒头"
+        elif "引领冲关" in k_lbl:
+            k_tag = "⚡冲关"
+        elif "回踩锁仓" in k_lbl:
+            k_tag = "🛡️锁仓"
+        elif "突发异动" in k_lbl:
+            k_tag = "💥异动"
+        elif base_stage == "YELLOW_WAKE":
+            k_tag = "🟡黄圈"
+        elif base_stage == "RED_CIRCLE":
+            k_tag = "🔴红圈"
+        else:
+            k_tag = ""
+        short_parts: List[str] = []
+        if k_tag:
+            short_parts.append(k_tag)
+        if c_sec:
+            short_parts.append(f"{c_sec[:5]}({c_fs:.0f})")
+        det_parts: List[str] = []
+        if c_sec:
+            det_parts.append(f"紧凑题材:{c_sec}({c_fs:.0f})")
+        rvb = float(info.get("rank_vb_pct") or 0.0)
+        rdp = float(info.get("rank_dp_pct") or 0.0)
+        wc = float(info.get("water_conc") or 0.0)
+        if rdp > 0 or rvb > 0 or wc > 0:
+            det_parts.append(f"涨排{rdp:.0f}%/均排{rvb:.0f}%/聚水{wc:.2f}x")
+        if k_lbl:
+            det_parts.append(f"动能:{k_lbl}")
+        trig = float(info.get("trigger_break_px") or 0.0)
+        stp = float(info.get("stop_px") or 0.0)
+        tp1 = float(info.get("tp1_px") or 0.0)
+        if trig > 0 or stp > 0:
+            det_parts.append(f"预埋 突{trig:.2f}/止{stp:.2f}/盈{tp1:.2f}")
+        return {
+            "compact_sector": c_sec,
+            "compact_fs": c_fs,
+            "kinetic_tag": k_tag,
+            "short_badge": "·".join(short_parts),
+            "detail_line": " | ".join(det_parts),
+            "raw": info,
+        }
+
+    def build_v3_pendulum_view(
+        self,
+        *,
+        frame: Optional[Dict[str, Any]] = None,
+        slot: Optional[int] = None,
+        limit: int = 60,
+    ) -> Dict[str, Any]:
+        """严格因果 <= eff_slot 构建「🐎 V3钟摆」独立视图（兼容实盘/盘后/周末/任意历史槽位回放）。"""
+        now_ts = time.time()
+        has_frame = bool(frame and isinstance(frame, dict) and frame.get("codes"))
+        if not has_frame:
+            return {
+                "day": str(self._v3_day or today_str(now_ts)),
+                "clock": time.strftime("%H:%M", time.localtime(now_ts)),
+                "v3_summary": self.get_v3_market_summary(),
+                "rows": [],
+            }
+        latest = int(frame.get("latest", -1))
+        eff_slot = latest if slot is None else max(0, min(int(slot), latest))
+        if eff_slot < 0:
+            return {"day": str(frame.get("day") or ""), "clock": "—", "v3_summary": {}, "rows": []}
+        target_day = str(frame.get("day") or "")[:10]
+        mins_arr = frame.get("minutes")
+        if mins_arr is not None and 0 <= eff_slot < len(mins_arr):
+            m_val = int(mins_arr[eff_slot])
+            clock = f"{m_val // 60:02d}:{m_val % 60:02d}"
+        else:
+            clock = "—"
+
+        f_codes = tuple(str(c) for c in (frame.get("codes") or ()))
+        f_names = frame.get("names") or ()
+        f_secs = frame.get("sectors") or ()
+        n_stk = len(f_codes)
+        prices_m = frame.get("prices")
+        pct_m = frame.get("day_pct_stock")
+        vb_m = frame.get("vwap_bias_stock")
+        sup_m = frame.get("stock_support")
+        mom_m = frame.get("strength")
+        anom_m = frame.get("stock_anomaly")
+        vr_m = frame.get("stock_vol_ratio")
+        dp_r = np.asarray(pct_m[eff_slot], dtype=np.float32) if (pct_m is not None and eff_slot < len(pct_m)) else np.full(n_stk, np.nan, dtype=np.float32)
+        vb_r = np.asarray(vb_m[eff_slot], dtype=np.float32) if (vb_m is not None and eff_slot < len(vb_m)) else np.full(n_stk, np.nan, dtype=np.float32)
+        px_r = np.asarray(prices_m[eff_slot], dtype=np.float32) if (prices_m is not None and eff_slot < len(prices_m)) else np.full(n_stk, np.nan, dtype=np.float32)
+        valid_m = np.isfinite(px_r) & (px_r > 0.0) & np.isfinite(dp_r)
+
+        from ats.fusion.tide_water_and_race import (
+            MarketWaterSnapshot,
+            compute_compact_sector_attribution_slot,
+            compute_cross_sectional_race_vec,
+        )
+        w_info = self._extract_v3_water_from_frame(frame, eff_slot)
+        compact = compute_compact_sector_attribution_slot(
+            frame, eff_slot, stock_water_conc=w_info["stock_water_conc"], stock_dp=dp_r, stock_vb=vb_r
+        )
+        ws_obj = MarketWaterSnapshot(
+            hhmm_int=int(w_info["hhmm_int"]),
+            wave_phase=str(w_info["wave_phase"]),
+            wave_label=str(w_info["wave_label"]),
+            mkt_up_ratio=float(w_info["mkt_up_ratio"]),
+            mkt_avg_dp=float(w_info["mkt_avg_dp"]),
+            mkt_med_dp=float(w_info["mkt_avg_dp"]),
+            mkt_cum_vol=float(w_info["mkt_cum_vol"]),
+            mkt_cum_amt=0.0,
+            mkt_avg_vol_5d=0.0,
+            mkt_water_vr=float(w_info["mkt_water_vr"] or 1.0),
+            mkt_water_norm_vr=float(w_info["mkt_water_norm_vr"] or 1.0),
+            mkt_vol_15m=0.0,
+            mkt_water_accel=float(w_info["mkt_water_accel"] or 0.0),
+            stock_water_share_bps=w_info["stock_water_share_bps"],
+            stock_water_conc=w_info["stock_water_conc"],
+        )
+        in_pool = np.zeros(n_stk, dtype=bool)
+        base_bonus = np.zeros(n_stk, dtype=np.float32)
+        with self._lock:
+            dpm = self._v3_dpm if (self._v3_dpm is not None and self._v3_dpm_day == target_day) else None
+            if dpm is not None:
+                rc_a = getattr(dpm, "red_circle_ok", None)
+                yw_a = getattr(dpm, "yellow_wake_flag", None)
+                for i_s, c_s in enumerate(f_codes):
+                    di = self._v3_dpm_code_idx.get(_norm_code(c_s), -1)
+                    if di >= 0:
+                        if yw_a is not None and di < len(yw_a) and bool(yw_a[di]):
+                            in_pool[i_s] = True
+                            base_bonus[i_s] = 18.0
+                        elif rc_a is not None and di < len(rc_a) and bool(rc_a[di]):
+                            in_pool[i_s] = True
+                            base_bonus[i_s] = 10.0
+        race = compute_cross_sectional_race_vec(
+            dp_s=dp_r, vb_s=vb_r, stock_water_conc=w_info["stock_water_conc"],
+            valid_mask=valid_m, in_pool=in_pool, water_snap=ws_obj,
+        )
+        comp_score = (
+            race["rank_vb_pct"] * 0.35
+            + race["rank_dp_pct"] * 0.25
+            + np.clip(compact["best_compact_fs"], 0.0, 100.0) * 0.25
+            + np.clip(w_info["stock_water_conc"] * 12.0, 0.0, 20.0)
+            + race["counter_ebb_bonus"]
+            + base_bonus
+        )
+        comp_score = np.where(valid_m, comp_score, -1e9)
+        top_n = max(1, min(int(limit), n_stk))
+        order = np.argsort(-comp_score, kind="stable")[:top_n]
+        is_replay = eff_slot < latest
+        rows: List[Dict[str, Any]] = []
+        for idx in order.tolist():
+            if not bool(valid_m[idx]):
+                continue
+            c6 = _norm_code(f_codes[idx])
+            raw_nm = str(f_names[idx]) if idx < len(f_names) else c6
+            px = _finite(px_r[idx], 0.0)
+            dp = _finite(dp_r[idx], 0.0)
+            vb = _finite(vb_r[idx], 0.0)
+            b_sid = int(compact["best_compact_sec_idx"][idx])
+            c_sec = str(f_secs[b_sid]) if 0 <= b_sid < len(f_secs) else ""
+            c_fs = round(float(compact["best_compact_fs"][idx]), 1)
+            wc = round(float(w_info["stock_water_conc"][idx]), 2)
+            rdp = round(float(race["rank_dp_pct"][idx]), 1)
+            rvb = round(float(race["rank_vb_pct"][idx]), 1)
+            ce_flag = bool(float(race["counter_ebb_bonus"][idx]) > 0.0)
+            dpm_i = self._extract_dpm_stock_info(c6, target_day)
+            k_lbl = ""
+            if not is_replay:
+                cached = self._v3_stock_cache.get(c6) or {}
+                k_lbl = str(cached.get("kinetic_label") or "")
+            if not k_lbl:
+                if ce_flag:
+                    k_lbl = "🚀逆势聚水"
+                elif rvb >= 90.0 and rdp >= 75.0 and wc >= 1.8:
+                    k_lbl = "⚡引领冲关"
+                elif dpm_i.get("base_stage") == "YELLOW_WAKE":
+                    k_lbl = "🟡黄圈唤醒"
+                elif dpm_i.get("base_stage") == "RED_CIRCLE":
+                    k_lbl = "🔴红圈压缩"
+            lim = _seal_pct_for_code(c6, raw_nm)
+            hr = max(0.0, round(lim - dp, 2))
+            buyable = hr >= 0.2
+            rows.append({
+                "code": c6,
+                "name": _resolve_stock_name(c6, raw_nm),
+                "catch_time": clock,
+                "price": round(px, 2),
+                "day_pct": round(dp, 2),
+                "vwap_bias": round(vb, 2),
+                "headroom_pct": hr,
+                "support_price": round(_finite(sup_m[eff_slot, idx], 0.0), 2) if sup_m is not None else 0.0,
+                "momentum_5m": round(_finite(mom_m[eff_slot, idx], 0.0), 2) if mom_m is not None else 0.0,
+                "anomaly": round(_finite(anom_m[eff_slot, idx], 0.0), 0) if anom_m is not None else 0.0,
+                "vol_ratio": round(_finite(vr_m[eff_slot, idx], 0.0), 2) if vr_m is not None else 0.0,
+                "action_tag": k_lbl or ("🔥赛马领跑" if rdp >= 90.0 else "👀钟摆观察"),
+                "action_priority": 1 if ce_flag or "冲关" in k_lbl else 2,
+                "buyable": buyable,
+                "action_hint": f"涨排{rdp:.0f}%/均排{rvb:.0f}%",
+                "action_reason": f"V3赛马分{float(comp_score[idx]):.1f}·聚水{wc:.2f}x",
+                "gradient": 3 if (ce_flag or rdp >= 90.0) else 2,
+                "gradient_label": "V3领跑" if rdp >= 90.0 else "V3蓄势",
+                "strong_keep": bool(rdp >= 85.0 or in_pool[idx]),
+                "sector": c_sec,
+                "sector_follow_strength": c_fs,
+                "resonance_count": 2 if in_pool[idx] else 1,
+                "resonance_badge": "V3钟摆" if in_pool[idx] else "潮汐赛马",
+                "days_tracked": 1,
+                "strong_days": 1 if in_pool[idx] else 0,
+                "cum_return_pct": 0.0,
+                "mfe_pct": 0.0,
+                "drawdown_from_peak_pct": 0.0,
+                "profit_state": "➖盈亏平衡",
+                "compact_sector": c_sec,
+                "compact_fs": c_fs,
+                "top3_compact_themes": [f"{c_sec}({c_fs:.0f})"] if c_sec else [],
+                "rank_dp_pct": rdp,
+                "rank_vb_pct": rvb,
+                "delta_rank_vb_30m": 0.0,
+                "water_conc": wc,
+                "counter_ebb_flag": ce_flag,
+                "kinetic_stage": 0,
+                "kinetic_label": k_lbl,
+                "first_mover_order": 0,
+                "horse_race_score": round(float(comp_score[idx]), 1),
+                "base_stage": dpm_i.get("base_stage", ""),
+                "imp_amp_pct": dpm_i.get("imp_amp_pct", 0.0),
+                "plat_amp_pct": dpm_i.get("plat_amp_pct", 0.0),
+                "vol_shrink_ratio": dpm_i.get("vol_shrink_ratio", 0.0),
+                "trigger_break_px": dpm_i.get("trigger_break_px", 0.0),
+                "stop_px": dpm_i.get("stop_px", 0.0),
+                "tp1_px": dpm_i.get("tp1_px", 0.0),
+                "near_miss_hint": self._build_near_miss_hint({"water_conc": wc, "rank_vb_pct": rvb, "compact_fs": c_fs}),
+            })
+        return {
+            "day": target_day,
+            "clock": clock,
+            "v3_summary": self.get_v3_market_summary(frame=frame, slot=eff_slot),
+            "rows": rows,
+        }
 
     def _extract_dpm_stock_info(self, code: str, target_day: str) -> Dict[str, Any]:
         """从已加载的严格因果 DailyPositionMatrix (< target_day) 读取三段式底座与预埋价位。"""

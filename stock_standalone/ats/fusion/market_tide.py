@@ -527,6 +527,9 @@ class TideDay:
         self._acc_run_low = np.full(n_stk, np.inf, dtype=np.float64)
         self._acc_run_high = np.full(n_stk, -np.inf, dtype=np.float64)
         self._acc_run_low_ohlc = np.full(n_stk, np.inf, dtype=np.float64)
+        self._acc_obv = np.zeros(n_stk, dtype=np.float64)
+        self._acc_obv_ema = np.zeros(n_stk, dtype=np.float64)
+        self._acc_prev_px = np.full(n_stk, np.nan, dtype=np.float64)
         self._prev_acc_slot = -1
         self._prev_acc_state: Optional[Tuple[np.ndarray, ...]] = None
         self._cum_valid_through = -1
@@ -579,6 +582,8 @@ class TideDay:
         self.stock_vol_ratio = np.full(shape, np.nan, dtype=np.float32)
         self.stock_anomaly = np.full(shape, np.nan, dtype=np.float32)
         self.stock_anomaly_flags = np.zeros(shape, dtype=np.uint8)
+        self.stock_obv_strong = np.zeros(shape, dtype=np.uint8)
+        self.stock_close_pos = np.full(shape, np.nan, dtype=np.float32)
         self.prices = self.raw.copy()
         self.volumes = np.full(shape, np.nan, dtype=np.float32)
         self.amounts = np.full(shape, np.nan, dtype=np.float32)
@@ -1335,6 +1340,8 @@ class TideDay:
         self.stock_vol_ratio[slot] = np.nan
         self.stock_anomaly[slot] = np.nan
         self.stock_anomaly_flags[slot] = 0
+        self.stock_obv_strong[slot] = 0
+        self.stock_close_pos[slot] = np.nan
         self.volumes[slot] = np.nan
         self.amounts[slot] = np.nan
         self.heat[slot] = np.nan
@@ -1377,6 +1384,7 @@ class TideDay:
         for arr in (
             self.strength, self.cum_strength, self.day_pct_stock, self.vwap_bias_stock,
             self.open_low_stock, self.stock_vol_ratio, self.stock_anomaly, self.stock_anomaly_flags,
+            self.stock_obv_strong, self.stock_close_pos,
             self.volumes, self.amounts, self.heat, self.heat_smooth, self.cum_heat,
             self.day_pct, self.tide_level, self.vwap_bias, self.above_vwap_ratio,
             self.above_multi_vwap, self.open_low_ratio, self.sector_anomaly, self.lift,
@@ -1420,6 +1428,9 @@ class TideDay:
             self._acc_c.fill(0.0)
             self._acc_run_low.fill(np.inf)
             self._acc_run_high.fill(-np.inf)
+            self._acc_obv.fill(0.0)
+            self._acc_obv_ema.fill(0.0)
+            self._acc_prev_px.fill(np.nan)
             if np.isfinite(self._first_bar_low).any():
                 self._acc_run_low_ohlc = np.where(
                     np.isfinite(self._first_bar_low) & (self._first_bar_low > 0.0),
@@ -1434,7 +1445,8 @@ class TideDay:
             and self._prev_acc_state is not None
         ):
             (
-                acc_v, acc_vb, acc_a, acc_p, acc_c, acc_rl, acc_rh, acc_rlo
+                acc_v, acc_vb, acc_a, acc_p, acc_c, acc_rl, acc_rh, acc_rlo,
+                acc_obv, acc_obv_ema, acc_prev_px,
             ) = self._prev_acc_state
             self._acc_v[:] = acc_v
             self._acc_v_bars[:] = acc_vb
@@ -1444,6 +1456,9 @@ class TideDay:
             self._acc_run_low[:] = acc_rl
             self._acc_run_high[:] = acc_rh
             self._acc_run_low_ohlc[:] = acc_rlo
+            self._acc_obv[:] = acc_obv
+            self._acc_obv_ema[:] = acc_obv_ema
+            self._acc_prev_px[:] = acc_prev_px
             start_k = self._cum_valid_through + 1
         else:
             start_k = self._cum_valid_through + 1
@@ -1461,6 +1476,9 @@ class TideDay:
                         self._acc_run_low.copy(),
                         self._acc_run_high.copy(),
                         self._acc_run_low_ohlc.copy(),
+                        self._acc_obv.copy(),
+                        self._acc_obv_ema.copy(),
+                        self._acc_prev_px.copy(),
                     )
                     self._prev_acc_slot = k - 1
                 rp = self.raw[k].astype(np.float64)
@@ -1492,6 +1510,25 @@ class TideDay:
                 self._cum_v[k] = self._acc_v.astype(np.float32)
                 self._cum_v_bars[k] = np.minimum(self._acc_v_bars, 65535.0).astype(np.uint16)
                 self._run_low_ohlc[k] = self._acc_run_low_ohlc.astype(np.float32)
+
+                # 严格因果 O(1) 增量 OBV / EMA30(OBV) 与日内振幅位置 close_pos
+                has_prev = p_ok & np.isfinite(self._acc_prev_px)
+                sgn = np.where(has_prev & v_ok, np.sign(rp - self._acc_prev_px), 0.0)
+                self._acc_obv += sgn * np.where(v_ok, rv, 0.0)
+                _alpha_obv = 2.0 / 31.0
+                if k == 0:
+                    self._acc_obv_ema[:] = self._acc_obv
+                else:
+                    self._acc_obv_ema += _alpha_obv * (self._acc_obv - self._acc_obv_ema)
+                self._acc_prev_px = np.where(p_ok, rp, self._acc_prev_px)
+                self.stock_obv_strong[k] = (p_ok & (self._acc_obv >= self._acc_obv_ema)).astype(np.uint8)
+                rng_k = np.maximum(self._acc_run_high - self._acc_run_low, 1e-6)
+                cp_k = np.where(
+                    p_ok & np.isfinite(self._acc_run_low) & np.isfinite(self._acc_run_high),
+                    np.clip((rp - self._acc_run_low) / rng_k, 0.0, 1.0),
+                    np.nan,
+                )
+                self.stock_close_pos[k] = cp_k.astype(np.float32)
 
                 twap_k = np.where(self._acc_c > 0.0, self._acc_p / np.maximum(self._acc_c, 1.0), np.nan)
                 vwap_k = np.where(self._acc_v > 0.0, self._acc_a / np.maximum(self._acc_v, 1e-9), twap_k)
@@ -2197,6 +2234,8 @@ class TideDay:
             'stock_vol_ratio': self.stock_vol_ratio,
             'stock_anomaly': self.stock_anomaly,
             'stock_anomaly_flags': self.stock_anomaly_flags,
+            'stock_obv_strong': self.stock_obv_strong,
+            'stock_close_pos': self.stock_close_pos,
             'prices': self.prices,
             'volumes': self.volumes,
             'amounts': self.amounts,
@@ -2256,6 +2295,8 @@ class TideDay:
                     'stock_vol_ratio': self.stock_vol_ratio.copy(),
                     'stock_anomaly': self.stock_anomaly.copy(),
                     'stock_anomaly_flags': self.stock_anomaly_flags.copy(),
+                    'stock_obv_strong': self.stock_obv_strong.copy(),
+                    'stock_close_pos': self.stock_close_pos.copy(),
                     'prices': self.prices.copy(),
                     'volumes': self.volumes.copy(),
                     'amounts': self.amounts.copy(),
@@ -2344,6 +2385,8 @@ class TideDay:
             stock_vol_ratio=heavy.get('stock_vol_ratio'),
             stock_anomaly=heavy.get('stock_anomaly'),
             stock_anomaly_flags=heavy.get('stock_anomaly_flags'),
+            stock_obv_strong=heavy.get('stock_obv_strong'),
+            stock_close_pos=heavy.get('stock_close_pos'),
             prices=heavy.get('prices'),
             volumes=heavy.get('volumes'),
             amounts=heavy.get('amounts'),
