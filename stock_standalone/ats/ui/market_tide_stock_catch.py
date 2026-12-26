@@ -223,14 +223,36 @@ class StockCatchModel(QAbstractTableModel):
             sup_txt = f" | 参考守位:{sup:.2f}" if sup > 0 else ""
             hr = float(r.get('headroom_pct', 0.0))
             hr_txt = '已封涨停' if not bool(r.get('buyable')) else f"距板空间:+{hr:.2f}%"
-            return (
-                f"{code} {r.get('name', code)} | {tag} ({r.get('action_hint', '')})\n"
-                f"现价:{float(r.get('price', 0)):.2f} ({float(r.get('day_pct', 0)):+.2f}%) | 距均线:{float(r.get('vwap_bias', 0)):+.2f}% | {hr_txt}{sup_txt}\n"
-                f"触发依据:{r.get('action_reason', '—')}\n"
-                f"板块:{r.get('sector', '—')} (跟随强度 {float(r.get('sector_follow_strength', 0)):.0f})\n"
-                f"梯度:{r.get('gradient_label', '—')} | 多维:{r.get('resonance_badge', '—')} | 跟踪:{int(r.get('days_tracked', 1))}日 | 累计:{float(r.get('cum_return_pct', 0)):+.2f}%\n"
-                f"说明: 仅供人工观察决策，不触发自动下单"
-            )
+            tip_lines = [
+                f"{code} {r.get('name', code)} | {tag} ({r.get('action_hint', '')})",
+                f"现价:{float(r.get('price', 0)):.2f} ({float(r.get('day_pct', 0)):+.2f}%) | 距均线:{float(r.get('vwap_bias', 0)):+.2f}% | {hr_txt}{sup_txt}",
+                f"触发依据:{r.get('action_reason', '—')}",
+                f"板块:{r.get('sector', '—')} (跟随强度 {float(r.get('sector_follow_strength', 0)):.0f})",
+                f"梯度:{r.get('gradient_label', '—')} | 多维:{r.get('resonance_badge', '—')} | 跟踪:{int(r.get('days_tracked', 1))}日 | 累计:{float(r.get('cum_return_pct', 0)):+.2f}%",
+            ]
+            c_sec = str(r.get('compact_sector') or '')
+            if c_sec:
+                top3 = r.get('top3_compact_themes') or ()
+                top3_txt = f" (Top3: {' / '.join(str(x) for x in top3)})" if top3 else ""
+                tip_lines.append(f"紧凑题材:{c_sec}({float(r.get('compact_fs', 0.0)):.0f}){top3_txt}")
+            if float(r.get('rank_dp_pct', 0.0)) > 0 or float(r.get('rank_vb_pct', 0.0)) > 0 or r.get('kinetic_label'):
+                tip_lines.append(
+                    f"赛马/水量: 涨排{float(r.get('rank_dp_pct', 0.0)):.0f}% | 均排{float(r.get('rank_vb_pct', 0.0)):.0f}%"
+                    f"({float(r.get('delta_rank_vb_30m', 0.0)):+.0f}) | 聚水{float(r.get('water_conc', 0.0)):.2f}x"
+                    f" | 动能:{str(r.get('kinetic_label') or '—')}"
+                )
+            trig_px = float(r.get('trigger_break_px', 0.0))
+            stop_px = float(r.get('stop_px', 0.0))
+            tp1_px = float(r.get('tp1_px', 0.0))
+            if trig_px > 0 or stop_px > 0 or r.get('base_stage'):
+                tip_lines.append(
+                    f"三段式/预埋位: {str(r.get('base_stage') or '—')} · 触发{trig_px:.2f} / 止损{stop_px:.2f} / 目标{tp1_px:.2f}"
+                )
+            nm_hint = str(r.get('near_miss_hint') or '')
+            if nm_hint:
+                tip_lines.append(f"差一点提示: {nm_hint}")
+            tip_lines.append("说明: 仅供人工观察决策，不触发自动下单")
+            return "\n".join(tip_lines)
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         if col == 0:
@@ -270,8 +292,9 @@ class StockCatchModel(QAbstractTableModel):
         if col == 12:
             return str(r.get('gradient_label') or '—')
         if col == 13:
-            sec = str(r.get('sector') or '')
-            fs = float(r.get('sector_follow_strength', 0.0))
+            c_sec = str(r.get('compact_sector') or '')
+            sec = c_sec or str(r.get('sector') or '')
+            fs = float(r.get('compact_fs', 0.0)) if c_sec and float(r.get('compact_fs', 0.0)) > 0 else float(r.get('sector_follow_strength', 0.0))
             return f"{sec[:6]}({fs:.0f})" if sec else f"{fs:.0f}"
         if col == 14:
             return str(r.get('resonance_badge') or '—')
@@ -282,6 +305,14 @@ class StockCatchModel(QAbstractTableModel):
         if col == 17:
             return f"+{float(r.get('mfe_pct', 0.0)):.1f}/-{float(r.get('drawdown_from_peak_pct', 0.0)):.1f}%"
         if col == 18:
+            kin = str(r.get('kinetic_label') or '')
+            trig_px = float(r.get('trigger_break_px', 0.0))
+            stop_px = float(r.get('stop_px', 0.0))
+            if trig_px > 0 and stop_px > 0:
+                prefix = f"{kin} · " if kin else ""
+                return f"{prefix}突{trig_px:.2f}/止{stop_px:.2f}"
+            if kin:
+                return f"{kin} · {str(r.get('action_hint') or '')}".rstrip(" ·")
             return str(r.get('action_hint') or '—')
         return '—'
 
@@ -1278,6 +1309,12 @@ class StockCatchDialog(QDialog):
             txt = st.get('summary_text', '📊 跟踪 0 只')
             if rot:
                 txt += f' | {rot}'
+            v3_sum = eng.get_v3_market_summary()
+            nvr = v3_sum.get('mkt_water_norm_vr')
+            if nvr is not None:
+                txt += f" | 💧{float(nvr):.2f}x {v3_sum.get('wave_short', '')}".rstrip()
+            if v3_sum.get('handoff_text'):
+                txt += f" | {v3_sum['handoff_text']}"
             if self.stats_bar.text() != txt:
                 self.stats_bar.setText(txt)
         except Exception:

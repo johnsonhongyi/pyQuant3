@@ -3784,7 +3784,14 @@ class TidePlot(QWidget):
         up_r = self.data.get('market_up_ratio')
         mkt_up = float(up_r[self.slot]) if up_r is not None and np.isfinite(up_r[self.slot]) else float('nan')
         up_txt = f' · 全市场涨家 {mkt_up:.0f}%' if np.isfinite(mkt_up) else ''
-        hud_line = f'{metric_cn} · {n_vis} 板块{up_txt}'
+        w_txt = ''
+        nvr_arr = self.data.get('market_water_norm_vr')
+        wp_arr = self.data.get('market_wave_phase')
+        if nvr_arr is not None and 0 <= self.slot < len(nvr_arr) and np.isfinite(nvr_arr[self.slot]):
+            from ats.fusion.tide_water_and_race import WAVE_SHORT_LABELS
+            wp_i = int(wp_arr[self.slot]) if (wp_arr is not None and 0 <= self.slot < len(wp_arr)) else 0
+            w_txt = f' · 💧{float(nvr_arr[self.slot]):.2f}x {WAVE_SHORT_LABELS.get(wp_i, "")}'.rstrip()
+        hud_line = f'{metric_cn} · {n_vis} 板块{up_txt}{w_txt}'
         if self.metric_mode == 'vwap_bias' and n_vis == 0:
             hud_line += ' · 当前水尺缺失'
 
@@ -7248,6 +7255,16 @@ class MarketTideDialog(QDialog):
                 rot_note += f" · 跟踪{st_info['total']}股(留强{st_info['active_strong']} · 胜率{st_info['win_rate']:.0f}% · 均盈{st_info['avg_return_pct']:+.1f}%)"
             if rot_txt:
                 rot_note += f" · {rot_txt}"
+            cur_slot = self.slider.value()
+            nvr_arr = d.get('market_water_norm_vr')
+            wp_arr = d.get('market_wave_phase')
+            if nvr_arr is not None and 0 <= cur_slot < len(nvr_arr) and np.isfinite(nvr_arr[cur_slot]):
+                from ats.fusion.tide_water_and_race import WAVE_SHORT_LABELS
+                wp_i = int(wp_arr[cur_slot]) if (wp_arr is not None and 0 <= cur_slot < len(wp_arr)) else 0
+                rot_note += f" · 💧水量{float(nvr_arr[cur_slot]):.2f}x({WAVE_SHORT_LABELS.get(wp_i, '震荡轮动')})"
+            v3_sum = eng.get_v3_market_summary(frame=d, slot=cur_slot)
+            if v3_sum.get('handoff_text'):
+                rot_note += f" · {v3_sum['handoff_text']}"
         except Exception:
             pass
         self.status.setText(
