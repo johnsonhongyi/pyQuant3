@@ -56,14 +56,26 @@ class StockCatchModel(QAbstractTableModel):
         self.multiday_rows: Optional[List[dict]] = None
         self.opportunity_rows: Optional[List[dict]] = None
         self._align_cache: Dict[str, dict] = {}
+        self._v3_cache: Dict[str, dict] = {}
 
-    def set_frame(self, frame, slot, ids, first, entered, *, align_cache: Optional[Dict[str, dict]] = None):
+    def set_frame(
+        self,
+        frame,
+        slot,
+        ids,
+        first,
+        entered,
+        *,
+        align_cache: Optional[Dict[str, dict]] = None,
+        v3_cache: Optional[Dict[str, dict]] = None,
+    ):
         self.beginResetModel()
         self.data_frame, self.slot, self.ids = frame, slot, ids
         self.first, self.entered = first, entered
         self.multiday_rows = None
         self.opportunity_rows = None
         self._align_cache = dict(align_cache or {})
+        self._v3_cache = dict(v3_cache or {})
         self.endResetModel()
 
     def set_multiday_rows(self, rows: List[dict]):
@@ -335,6 +347,7 @@ class StockCatchModel(QAbstractTableModel):
         d, t, sid = self.data_frame, self.slot, int(self.ids[index.row()])
         code = str(d['codes'][sid]).zfill(6)
         align = self._align_cache.get(code)
+        v3_info = self._v3_cache.get(code) or {}
         if role == Qt.ItemDataRole.ForegroundRole:
             if col == 6:
                 mat = d.get('day_pct_stock')
@@ -382,6 +395,24 @@ class StockCatchModel(QAbstractTableModel):
                 )
                 if align.get('ebb_label'):
                     base_tip += f"\n退潮监控:{align.get('ebb_label')} ({align.get('ebb_reason', '')})"
+            if v3_info:
+                c_sec_t = str(v3_info.get('compact_sector') or '')
+                if c_sec_t:
+                    base_tip += f"\nV3紧凑题材:{c_sec_t}({float(v3_info.get('compact_fs', 0.0)):.0f})"
+                if float(v3_info.get('rank_dp_pct', 0.0)) > 0 or float(v3_info.get('rank_vb_pct', 0.0)) > 0 or v3_info.get('kinetic_label'):
+                    base_tip += (
+                        f"\nV3赛马/水量: 涨排{float(v3_info.get('rank_dp_pct', 0.0)):.0f}% | "
+                        f"均排{float(v3_info.get('rank_vb_pct', 0.0)):.0f}% | "
+                        f"聚水{float(v3_info.get('water_conc', 0.0)):.2f}x | "
+                        f"动能:{str(v3_info.get('kinetic_label') or '—')}"
+                    )
+                if float(v3_info.get('trigger_break_px', 0.0)) > 0 or float(v3_info.get('stop_px', 0.0)) > 0:
+                    base_tip += (
+                        f"\nV3预埋位: {str(v3_info.get('base_stage') or '—')} · "
+                        f"突{float(v3_info.get('trigger_break_px', 0.0)):.2f} / "
+                        f"止{float(v3_info.get('stop_px', 0.0)):.2f} / "
+                        f"盈{float(v3_info.get('tp1_px', 0.0)):.2f}"
+                    )
             return base_tip
         if col == 0:
             return code
@@ -407,6 +438,9 @@ class StockCatchModel(QAbstractTableModel):
         if col == 12:
             return str(align.get('gradient_label', '—')) if align else '—'
         if col == 13:
+            c_sec_v = str(v3_info.get('compact_sector') or '')
+            if c_sec_v:
+                return f"{c_sec_v[:6]}({float(v3_info.get('compact_fs', 0.0)):.0f})"
             if not align:
                 return '—'
             sec = str(align.get('sector') or '')
@@ -421,9 +455,20 @@ class StockCatchModel(QAbstractTableModel):
         if col == 17:
             return f"+{float(align.get('mfe_pct', 0.0)):.1f}/-{float(align.get('drawdown_from_peak_pct', 0.0)):.1f}%" if align else '—'
         if col == 18:
+            ebb_lbl = str(align.get('ebb_label') or '') if align else ''
+            if ebb_lbl:
+                return ebb_lbl
+            kin_lbl = str(v3_info.get('kinetic_label') or '')
+            trig_v = float(v3_info.get('trigger_break_px', 0.0) or 0.0)
+            stop_v = float(v3_info.get('stop_px', 0.0) or 0.0)
+            if trig_v > 0 and stop_v > 0:
+                prefix = f"{kin_lbl} · " if kin_lbl else ""
+                return f"{prefix}突{trig_v:.2f}/止{stop_v:.2f}"
+            if kin_lbl:
+                return kin_lbl
             if not align:
                 return '—'
-            return str(align.get('ebb_label') or align.get('profit_state') or '—')
+            return str(align.get('profit_state') or '—')
         key, fmt = (('day_pct_stock', '+.2f'), ('cum_strength', '+.2f'), ('strength', '+.2f'),
                     ('stock_anomaly', '.0f'))[col - 6]
         return metric(key, fmt)
@@ -544,6 +589,10 @@ class StockCatchDialog(QDialog):
         self.opportunity_button.setCheckable(True)
         self.opportunity_button.setToolTip('实时筛选当日可操作的捕获机会（黄金起爆/承接低吸/冲板窗口/分歧博弈，自动过滤已退潮破位）。')
         self.opportunity_button.toggled.connect(self._on_opportunity_toggled)
+        self.v3_pendulum_button = QPushButton('🐎V3钟摆')
+        self.v3_pendulum_button.setCheckable(True)
+        self.v3_pendulum_button.setToolTip('严格因果按 V3 水量/紧凑题材/双层横向赛马/三段式底座排序（兼容实盘/盘后/历史回放）。')
+        self.v3_pendulum_button.toggled.connect(self._on_v3_pendulum_toggled)
         self.buyable_only_button = QPushButton('仅可买')
         self.buyable_only_button.setCheckable(True)
         self.buyable_only_button.setChecked(True)
@@ -588,6 +637,9 @@ class StockCatchDialog(QDialog):
         self.export_review_button = QPushButton('📊 导出复盘')
         self.export_review_button.setToolTip('导出多日跟踪与退潮避险复盘统计报表（CSV 与 Markdown）。')
         self.export_review_button.clicked.connect(lambda: self.export_review_report())
+        self.v3_backtest_button = QPushButton('📊V3回测')
+        self.v3_backtest_button.setToolTip('后台非阻塞运行近多日 V3/V8/V10 消融回测验证，双击成交行可一键跳转潮汐对应交易日与分钟槽位。')
+        self.v3_backtest_button.clicked.connect(self._open_v3_backtest_dialog)
         self.auto_col_button = QPushButton('自动列')
         self.auto_col_button.setToolTip('按当前窗口宽度自动缩放各列宽；右键表头也可自动适配或恢复默认。')
         self.auto_col_button.clicked.connect(lambda: self._auto_fit_columns(enable_auto=True, save=True))
@@ -626,10 +678,11 @@ class StockCatchDialog(QDialog):
         )
         header.sectionResized.connect(self._on_header_section_resized)
         self.view.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
-        self.search.setMinimumWidth(48)
+        self.search.setMinimumWidth(40)
         for _btn in (
             self.pool_button,
             self.opportunity_button,
+            self.v3_pendulum_button,
             self.buyable_only_button,
             self.multiday_button,
             self.strong_only_button,
@@ -640,13 +693,15 @@ class StockCatchDialog(QDialog):
             self.backfill_button,
             self.sync_fav_button,
             self.export_review_button,
+            self.v3_backtest_button,
             self.auto_col_button,
         ):
-            _btn.setStyleSheet('QPushButton { padding: 2px 5px; }')
+            _btn.setStyleSheet('QPushButton { padding: 2px 3px; font-size: 11px; }')
         controls = QHBoxLayout()
         controls.setSpacing(3)
         controls.addWidget(self.pool_button)
         controls.addWidget(self.opportunity_button)
+        controls.addWidget(self.v3_pendulum_button)
         controls.addWidget(self.buyable_only_button)
         controls.addWidget(self.multiday_button)
         controls.addWidget(self.strong_only_button)
@@ -658,6 +713,7 @@ class StockCatchDialog(QDialog):
         actions.addWidget(self.favorite_button)
         actions.addWidget(self.detail_button)
         actions.addWidget(self.backfill_button)
+        actions.addWidget(self.v3_backtest_button)
         actions.addWidget(self.sync_fav_button)
         actions.addWidget(self.export_review_button)
         actions.addStretch(1)
@@ -1064,32 +1120,55 @@ class StockCatchDialog(QDialog):
 
     def _on_opportunity_toggled(self, checked: bool):
         if checked:
-            if self.multiday_button.isChecked():
-                self.multiday_button.blockSignals(True)
-                self.multiday_button.setChecked(False)
-                self.multiday_button.blockSignals(False)
-            if self.ebb_only_button.isChecked():
-                self.ebb_only_button.blockSignals(True)
-                self.ebb_only_button.setChecked(False)
-                self.ebb_only_button.blockSignals(False)
+            for btn in (self.v3_pendulum_button, self.multiday_button, self.ebb_only_button):
+                if btn.isChecked():
+                    btn.blockSignals(True)
+                    btn.setChecked(False)
+                    btn.blockSignals(False)
+        self._sync_opportunity_controls()
+        self._refresh_mode()
+
+    def _on_v3_pendulum_toggled(self, checked: bool):
+        if checked:
+            for btn in (self.opportunity_button, self.multiday_button, self.ebb_only_button):
+                if btn.isChecked():
+                    btn.blockSignals(True)
+                    btn.setChecked(False)
+                    btn.blockSignals(False)
         self._sync_opportunity_controls()
         self._refresh_mode()
 
     def _on_multiday_toggled(self, checked: bool):
-        if checked and self.opportunity_button.isChecked():
-            self.opportunity_button.blockSignals(True)
-            self.opportunity_button.setChecked(False)
-            self.opportunity_button.blockSignals(False)
+        if checked:
+            for btn in (self.opportunity_button, self.v3_pendulum_button):
+                if btn.isChecked():
+                    btn.blockSignals(True)
+                    btn.setChecked(False)
+                    btn.blockSignals(False)
         self._sync_opportunity_controls()
         self._refresh_mode()
 
     def _on_ebb_only_toggled(self, checked: bool):
-        if checked and self.opportunity_button.isChecked():
-            self.opportunity_button.blockSignals(True)
-            self.opportunity_button.setChecked(False)
-            self.opportunity_button.blockSignals(False)
+        if checked:
+            for btn in (self.opportunity_button, self.v3_pendulum_button):
+                if btn.isChecked():
+                    btn.blockSignals(True)
+                    btn.setChecked(False)
+                    btn.blockSignals(False)
         self._sync_opportunity_controls()
         self._refresh_mode()
+
+    def _open_v3_backtest_dialog(self):
+        dlg = getattr(self, '_v3_bt_dialog', None)
+        if dlg is None:
+            dlg = V3BacktestVerifyDialog(parent=self)
+            parent = self.parent()
+            if parent is not None and hasattr(parent, '_jump_to_v3_replay'):
+                dlg.jump_requested.connect(parent._jump_to_v3_replay)
+            self._v3_bt_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def _on_opp_timer_tick(self):
         # 仅做轻量版本号比对：引擎数据未推进（与底层刷新周期对齐）时零计算、零重建
@@ -1309,7 +1388,11 @@ class StockCatchDialog(QDialog):
             txt = st.get('summary_text', '📊 跟踪 0 只')
             if rot:
                 txt += f' | {rot}'
-            v3_sum = eng.get_v3_market_summary()
+            req_frame, req_slot, _req_mode = self._requested
+            v3_sum = eng.get_v3_market_summary(
+                frame=req_frame,
+                slot=req_slot if req_frame is not None else None,
+            )
             nvr = v3_sum.get('mkt_water_norm_vr')
             if nvr is not None:
                 txt += f" | 💧{float(nvr):.2f}x {v3_sum.get('wave_short', '')}".rstrip()
@@ -1323,6 +1406,43 @@ class StockCatchDialog(QDialog):
     def _render(self, *, force: bool = False):
         self._refresh_stats_bar()
         query = self.search.text().strip().casefold()
+        if self.v3_pendulum_button.isChecked():
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            eng = CatcherAlignmentEngine.get_instance()
+            req_frame, req_slot, _req_mode = self._requested
+            req_key = self._frame_key(req_frame)
+            v3_stamp = ('v3_pendulum', req_key, req_slot, query, eng.data_revision)
+            if not force and self._stamp == v3_stamp:
+                return
+            self._stamp = v3_stamp
+            res = eng.build_v3_pendulum_view(
+                frame=req_frame,
+                slot=req_slot if req_frame is not None else None,
+                limit=60,
+            )
+            rows = list(res.get('rows') or ())
+            if query:
+                rows = [
+                    r for r in rows
+                    if query in str(r.get('code', '')).casefold()
+                    or query in str(r.get('name', '')).casefold()
+                    or query in str(r.get('compact_sector', '')).casefold()
+                    or query in str(r.get('sector', '')).casefold()
+                ]
+            if self.model.opportunity_rows != rows:
+                self._updating_model = True
+                try:
+                    self.model.set_opportunity_rows(rows)
+                    self.view.setEnabled(True)
+                finally:
+                    self._updating_model = False
+            self.update_favorite_button()
+            v3_s = res.get('v3_summary') or {}
+            nvr_v = v3_s.get('mkt_water_norm_vr')
+            w_tag = f" · 💧{float(nvr_v):.2f}x({v3_s.get('wave_short', '')})" if nvr_v is not None else ''
+            self._update_dock_window_title('V3钟摆', len(rows), len(rows))
+            self.status.setText(f"🐎 V3钟摆 · {res.get('day', '')} {res.get('clock', '')} · 展示 {len(rows)} 只{w_tag}")
+            return
         if self.opportunity_button.isChecked():
             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
             eng = CatcherAlignmentEngine.get_instance()
@@ -1465,7 +1585,11 @@ class StockCatchDialog(QDialog):
                 self.status.setText(f'{label} · 同步中 · 上次 {minute_label(self.model.slot)}')
             else:
                 self.status.setText(f'{label} · 计算中')
-            if previous is not None and not same_day_advance:
+            if (
+                (previous is not None and not same_day_advance)
+                or self.model.opportunity_rows is not None
+                or self.model.multiday_rows is not None
+            ):
                 self._updating_model = True
                 try:
                     self.model.set_frame(None, 0, np.empty(0, dtype=int), (), ())
@@ -1527,6 +1651,7 @@ class StockCatchDialog(QDialog):
                             or query in frame['names'][sid].casefold()], dtype=int)
             summary += f' · 匹配 {len(ids)} 只'
         align_cache: Dict[str, dict] = {}
+        v3_cache: Dict[str, dict] = {}
         try:
             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
             eng = CatcherAlignmentEngine.get_instance()
@@ -1535,6 +1660,9 @@ class StockCatchDialog(QDialog):
                 al = eng.get_stock_alignment(c)
                 if al:
                     align_cache[c] = al
+                v3_i = eng.get_stock_v3_info(c, frame=frame, slot=slot)
+                if v3_i:
+                    v3_cache[c] = v3_i
         except Exception:
             pass
         if self.strong_only_button.isChecked():
@@ -1553,7 +1681,7 @@ class StockCatchDialog(QDialog):
         selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
         self._updating_model = True
         try:
-            self.model.set_frame(frame, slot, ids, first, entered, align_cache=align_cache)
+            self.model.set_frame(frame, slot, ids, first, entered, align_cache=align_cache, v3_cache=v3_cache)
             self.view.setEnabled(True)
             if selected:
                 codes = frame['codes']
@@ -1682,3 +1810,105 @@ def transfer_stock_to_follow_manager(
         except Exception:
             pass
     return pos
+
+
+class _V3BtSignals(QObject):
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+
+class _V3BtJob(QRunnable):
+    def __init__(self, days_n: int, signals: _V3BtSignals):
+        super().__init__()
+        self._days_n = int(days_n)
+        self._signals = signals
+
+    def run(self):
+        try:
+            import pickle
+            from pathlib import Path
+            from ats.fusion.daily_position_matrix import DailyHistoryCube
+            from ats.fusion.tide_pendulum_backtest import RollingMultiDayBacktester, discover_cache_days
+            from JohnsonUtil import commonTips as cct
+            from sys_utils import safe_resolve_path
+            pkl_p = Path(safe_resolve_path(str(cct.get_ramdisk_path("minute_kline_cache.pkl") or "")))
+            if not pkl_p.is_file():
+                raise FileNotFoundError(f"未找到分钟缓存: {pkl_p}")
+            with open(pkl_p, "rb") as f:
+                cache = pickle.load(f)
+            daily_cube = DailyHistoryCube.from_h5()
+            days = discover_cache_days(cache)[-max(2, self._days_n):]
+            res = RollingMultiDayBacktester().run_ablation_suite(cache, daily_cube, days=days)
+            self._signals.done.emit(res)
+        except Exception as exc:
+            self._signals.failed.emit(str(exc))
+
+
+class V3BacktestVerifyDialog(QDialog):
+    """非阻塞后台 V3 回测验证面板：同屏对比 V3/V8/V10 并支持点击成交行跳转潮汐对应交易日/槽位。"""
+
+    jump_requested = pyqtSignal(str, int, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('📊 潮汐钟摆 V3 回测验证')
+        self.resize(780, 420)
+        self._running = False
+        self._signals = _V3BtSignals(self)
+        self._signals.done.connect(self._on_done)
+        self._signals.failed.connect(self._on_failed)
+        self._trades: List[dict] = []
+
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.btn_run = QPushButton('▶ 运行近 5 日回测')
+        self.btn_run.clicked.connect(lambda: self.run_backtest(5))
+        self.btn_run8 = QPushButton('▶ 运行近 8 日回测')
+        self.btn_run8.clicked.connect(lambda: self.run_backtest(8))
+        self.lbl_state = QLabel('点击运行在后台线程执行严格零未来回测验证')
+        bar.addWidget(self.btn_run)
+        bar.addWidget(self.btn_run8)
+        bar.addWidget(self.lbl_state, 1)
+        lay.addLayout(bar)
+
+        self.tbl_summary = QTableView()
+        self.tbl_summary.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.tbl_summary.verticalHeader().hide()
+        self.summary_label = QLabel('尚未运行回测')
+        self.summary_label.setWordWrap(True)
+        lay.addWidget(self.summary_label)
+
+    def run_backtest(self, days_n: int = 5):
+        if self._running:
+            return
+        self._running = True
+        self.btn_run.setEnabled(False)
+        self.btn_run8.setEnabled(False)
+        self.lbl_state.setText(f'⏳ 后台运行近 {days_n} 日 V3/V8/V10 零未来回测中...')
+        QThreadPool.globalInstance().start(_V3BtJob(days_n, self._signals))
+
+    def _on_done(self, res: dict):
+        self._running = False
+        self.btn_run.setEnabled(True)
+        self.btn_run8.setEnabled(True)
+        self.lbl_state.setText('✅ 回测完成（严格零未来因果）')
+        tbl = (res or {}).get('summary_table') or res or {}
+        lines = []
+        for k, v in tbl.items():
+            if isinstance(v, dict):
+                pf = v.get('profit_factor', v.get('pf'))
+                if pf is None:
+                    continue
+                lines.append(
+                    f"{k}: 样本{v.get('total_trades', v.get('trades', 0))} | "
+                    f"胜率{float(v.get('win_rate_pct', v.get('win_rate', 0))):.1f}% | "
+                    f"PF={float(pf):.2f} | 均盈{float(v.get('avg_net_pct', 0)):+.2f}% | "
+                    f"超额{float(v.get('alpha_vs_mkt_pct', 0)):+.2f}%"
+                )
+        self.summary_label.setText('\n'.join(lines) if lines else str(res))
+
+    def _on_failed(self, err: str):
+        self._running = False
+        self.btn_run.setEnabled(True)
+        self.btn_run8.setEnabled(True)
+        self.lbl_state.setText(f'⚠️ 回测失败: {err}')

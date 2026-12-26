@@ -5751,6 +5751,25 @@ class MarketTideDialog(QDialog):
         except Exception as exc:
             self.status.setText(f'转入跟单策略失败: {exc}')
 
+    def _jump_to_v3_replay(self, day: str, slot: int, code: str = ''):
+        try:
+            if day:
+                idx = self.day.findData(day)
+                if idx >= 0 and self.day.currentIndex() != idx:
+                    self.day.setCurrentIndex(idx)
+            if slot >= 0:
+                self.slider.setValue(max(0, min(int(slot), self.slider.maximum())))
+            if code and self.frame is not None:
+                c6 = str(code).strip().zfill(6)
+                codes_f = self.frame.get('codes') or ()
+                hit = next((i for i, c in enumerate(codes_f) if str(c).strip().zfill(6) == c6), -1)
+                if hit >= 0:
+                    self._selected_stock_code = c6
+                    self.plot.selected_stocks = {hit}
+            self._draw(force_tables=True)
+        except Exception:
+            log.debug('跳转 V3 回放槽位异常', exc_info=True)
+
     def _open_catcher_track_detail(self, code: str):
         from ats.ui.catcher_stock_detail_dialog import open_catcher_track_detail
         win = self._stock_catch_window

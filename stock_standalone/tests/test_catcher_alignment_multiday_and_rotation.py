@@ -2437,3 +2437,79 @@ def test_hot_pool_presenter_v3_linkage_badge_and_detail(tmp_path, monkeypatch):
     assert "Top1·稀土永磁(68)" in val
     assert val.endswith("·⚡冲关")
     assert "稀土永磁(65)" in detail and "4.51x" in detail
+
+
+def test_stock_catch_replay_v3_stats_and_pendulum_mode(tmp_path):
+    """M4 门禁：盘后回放帧下个股捕手统计栏显示💧水量/波次，🐎V3钟摆视图严格按当前槽位输出19列，切回Top10正常。"""
+    import numpy as np
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.market_tide_stock_catch import StockCatchDialog
+
+    _app = QApplication.instance() or QApplication([])
+    past_day = "2026-12-25"
+    n_stk, n_slots = 40, 15
+    codes = tuple(f"{i:06d}" for i in range(n_stk))
+    names = tuple("联域测试" if i == 0 else f"股{i}" for i in range(n_stk))
+    grp0 = np.arange(15, dtype=np.int32)
+    grp1 = np.arange(n_stk, dtype=np.int32)
+    frame = {
+        "day": past_day,
+        "version": 1,
+        "codes": codes,
+        "names": names,
+        "sectors": ("稀土永磁", "全部概念"),
+        "groups": (grp0, grp1),
+        "stock_ids": np.concatenate([grp0, grp1]),
+        "sector_ids": np.concatenate([np.zeros(len(grp0), dtype=np.int32), np.ones(len(grp1), dtype=np.int32)]),
+        "latest": n_slots - 1,
+        "minutes": np.arange(570, 570 + n_slots, dtype=np.int32),
+        "prices": np.full((n_slots, n_stk), 10.5, dtype=np.float32),
+        "day_pct_stock": np.full((n_slots, n_stk), -1.0, dtype=np.float32),
+        "vwap_bias_stock": np.full((n_slots, n_stk), -0.3, dtype=np.float32),
+        "volumes": np.full((n_slots, n_stk), 1000.0, dtype=np.float32),
+        "amounts": np.full((n_slots, n_stk), 10500.0, dtype=np.float32),
+        "stock_tier": np.full((n_slots, n_stk), 2, dtype=np.uint8),
+        "stock_phase": np.ones((n_slots, n_stk), dtype=np.uint8),
+        "stock_first": np.zeros((n_slots, n_stk), dtype=np.int16),
+        "stock_structure": np.full((n_slots, n_stk), 70.0, dtype=np.float32),
+        "stock_timing": np.full((n_slots, n_stk), 60.0, dtype=np.float32),
+        "stock_anomaly": np.full((n_slots, n_stk), 65.0, dtype=np.float32),
+        "stock_vol_ratio": np.full((n_slots, n_stk), 2.0, dtype=np.float32),
+        "strength": np.full((n_slots, n_stk), 1.0, dtype=np.float32),
+        "cum_strength": np.full((n_slots, n_stk), 2.0, dtype=np.float32),
+        "sector_score": np.tile(np.array([75.0, 40.0], dtype=np.float32), (n_slots, 1)),
+        "vwap_bias": np.tile(np.array([1.2, -0.4], dtype=np.float32), (n_slots, 1)),
+        "market_up_ratio": np.full(n_slots, 15.0, dtype=np.float32),
+        "market_avg_pct": np.full(n_slots, -2.0, dtype=np.float32),
+        "market_water_vr": np.full(n_slots, 1.06, dtype=np.float32),
+        "market_water_norm_vr": np.full(n_slots, 1.09, dtype=np.float32),
+        "market_water_accel": np.full(n_slots, 0.03, dtype=np.float32),
+        "market_wave_phase": np.full(n_slots, 2, dtype=np.uint8),
+        "market_cum_vol": np.linspace(1e6, 5e6, n_slots, dtype=np.float64),
+    }
+    frame["day_pct_stock"][:, :3] = 5.0
+    frame["vwap_bias_stock"][:, :3] = 1.5
+    frame["volumes"][:, :3] = 6000.0
+
+    dlg = StockCatchDialog(
+        lambda _d, _t, _sid: "强势延续",
+        str(tmp_path / "sc_m4.json"),
+        None,
+    )
+    try:
+        dlg._requested = (frame, n_slots - 1, "盘后回放")
+        dlg._refresh_stats_bar()
+        assert "💧1.09x" in dlg.stats_bar.text()
+        assert "放水退潮" in dlg.stats_bar.text()
+
+        dlg.v3_pendulum_button.setChecked(True)
+        assert dlg.opportunity_button.isChecked() is False
+        assert dlg.model.columnCount() == 19
+        assert dlg.model.rowCount() > 0
+        assert "V3钟摆" in dlg.status.text()
+        assert "1.09x" in dlg.status.text()
+
+        dlg.v3_pendulum_button.setChecked(False)
+        assert dlg.model.opportunity_rows is None
+    finally:
+        dlg.close()
