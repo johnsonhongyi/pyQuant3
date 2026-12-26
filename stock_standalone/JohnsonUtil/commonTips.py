@@ -640,7 +640,246 @@ _global_dict = {}
 # xproot = r'E:\DOC\Parallels\WinTools\zd_pazq'
 
 import configparser
+import math
 import os
+import shutil
+import tempfile
+import threading
+
+_CFG_SAVE_LOCK = threading.RLock()
+
+# [general] 节内自动分类定义（所有键仍保留在 [general] 下，完全兼容 ConfigParser）。
+# 严禁在 key = value 行尾追加 #/; 注释，因为 GlobalConfig 启用了 inline_comment_prefixes=("#", ";")。
+GLOBAL_INI_GENERAL_CATEGORIES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    (
+        "1. 基础运行、市场采集与日志",
+        (
+            "initglobalvalue", "marketinit", "marketblk", "resampleinit", "scale_offset",
+            "duration_sleep_time", "start_init_tdx_time", "sina_limit_time",
+            "sina_multiindex_starttime", "sina_dd_limit_time", "sina_dd_limit_day",
+            "write_all_day_date", "code_startswith", "sector_write_blk",
+            "delisted_codes", "loglevel", "gil_monitor", "dump_all_monitor",
+            "detect_calc_support",
+        ),
+    ),
+    (
+        "2. 数据保留、缓存容量与内存保护（自适应协同）",
+        (
+            "compute_lastdays", "kline_cache_max_len", "sina_multiindex_limit",
+            "mem_threshold_mb", "threshold_mb", "realtime_save_interval",
+            "update_wave_klines", "cleanramdisktemp", "livestrategy_max_workers",
+            "live_max_fetch", "stock_select_limit", "multiprocessingqueue",
+            "real_time_tick_limit", "loop_counter_limit",
+        ),
+    ),
+    (
+        "3. 风控与仓位管理",
+        (
+            "stop_loss_pct", "take_profit_pct", "trailing_stop_pct",
+            "max_single_stock_ratio", "min_position_ratio",
+            "risk_duration_threshold", "risk_max_positions", "risk_max_pos_pct",
+            "risk_max_daily_loss", "risk_stop_loss_pct", "max_daily_additions",
+        ),
+    ),
+    (
+        "4. 预警、语音播报与 HUD 冷却",
+        (
+            "alert_cooldown", "pending_alert_cycles", "limit_alert_monitor",
+            "periodic_report_interval", "voice_rate", "voice_volume",
+            "hud_sector_cooldown", "hud_global_suppression",
+        ),
+    ),
+    (
+        "5. ATS 实盘信号引擎与时序状态机",
+        (
+            "ats_tdx_interval", "ats_df_sync_interval", "ats_sbc_close",
+            "ats_signal_bar_seconds", "ats_signal_confirm_bars",
+            "ats_signal_min_dwell_bars", "ats_signal_arm_dist_pct",
+            "ats_signal_trail_start_pct", "ats_signal_trail_gap_pct",
+            "ats_signal_max_hold_bars", "ats_signal_min_progress_pct",
+            "ats_signal_cooldown_bars", "ats_signal_max_positions",
+            "ats_signal_shadow_mode", "ats_signal_gap_max_pct",
+            "ats_signal_arm_stale_multiple",
+        ),
+    ),
+    (
+        "6. 跨进程联动、IPC 与外部工具路径",
+        (
+            "linkage_enabled", "ipc_bind_host", "ipc_advertise_host",
+            "ipc_linkage_port", "ipc_node_id", "ipc_workspace_id",
+            "ipc_peer_allowlist", "ipc_key_file", "agent_hub_path",
+            "stock_strategy_base_url", "stock_strategy_token_file",
+            "tdx_signal_path", "ordermon_ini_path",
+        ),
+    ),
+    (
+        "7. UI 显示列、交互与窗口偏好",
+        (
+            "saved_width_height", "st_key_sort", "winlimit", "copy_paste_save",
+            "ipo_learning_console", "ipo_detector", "co2float", "co2int",
+            "real_time_cols", "vis_column_map", "concept_top10_window_col",
+            "bidding_window_col", "bidding_racing_sector_col",
+            "v_reversal_pool_col", "vol_up_details_col", "popularity_col",
+            "dna_audit_custom_cols", "ats_col",
+        ),
+    ),
+)
+
+_PREFERRED_SECTION_ORDER: Tuple[str, ...] = ("general", "terminal", "expressions", "path")
+
+
+def format_global_ini(cfg: configparser.ConfigParser) -> str:
+    """按中文分类输出 global.ini 内容，完整保留全部 section 与全部键值（含未知自定义键）。"""
+    lines: List[str] = []
+
+    if cfg.has_section("general"):
+        lines.append("[general]")
+        general_items = dict(cfg.items("general"))
+        lower_to_actual = {k.lower(): k for k in general_items.keys()}
+        emitted: set = set()
+
+        for title, keys in GLOBAL_INI_GENERAL_CATEGORIES:
+            group_lines: List[str] = []
+            for key in keys:
+                actual_key = lower_to_actual.get(key.lower())
+                if actual_key is not None and actual_key not in emitted:
+                    val = general_items[actual_key]
+                    group_lines.append(f"{actual_key} = {val}")
+                    emitted.add(actual_key)
+            if group_lines:
+                lines.append("")
+                lines.append(f"# --- {title} ---")
+                lines.extend(group_lines)
+
+        leftover = sorted(k for k in general_items.keys() if k not in emitted)
+        if leftover:
+            lines.append("")
+            lines.append("# --- 8. 其他与扩展自定义参数 ---")
+            for k in leftover:
+                lines.append(f"{k} = {general_items[k]}")
+        lines.append("")
+
+    section_names: List[str] = []
+    for sec in _PREFERRED_SECTION_ORDER:
+        if sec != "general" and cfg.has_section(sec):
+            section_names.append(sec)
+    for sec in cfg.sections():
+        if sec not in section_names and sec != "general":
+            section_names.append(sec)
+
+    for sec in section_names:
+        lines.append(f"[{sec}]")
+        for k, v in cfg.items(sec):
+            lines.append(f"{k} = {v}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def compute_retention_policy(
+    cfg: Any = None,
+    ramdisk_dir: Optional[str] = None,
+    expected_stocks: int = 6000,
+    now_date: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """根据 global.ini 配置与实际 RAMDisk 容量自适应推导统一的保留与保护策略。"""
+    c = cfg if cfg is not None else globals().get("CFG")
+    compute_lastdays = max(1, int(getattr(c, "compute_lastdays", 9) if c is not None else 9))
+    duration_sleep_time = max(30, int(getattr(c, "duration_sleep_time", 180) if c is not None else 180))
+    cfg_kline_max_len = max(100, int(getattr(c, "kline_cache_max_len", 850) if c is not None else 850))
+    cfg_sina_limit_mb = max(50, int(getattr(c, "sina_MultiIndex_limit", 320) if c is not None else 320))
+    cfg_mem_threshold_mb = max(512, int(getattr(c, "mem_threshold_mb", 2800) if c is not None else 2800))
+
+    target_trade_days = compute_lastdays + 1
+    bars_per_day = max(60, int(math.ceil(14400.0 / max(60, duration_sleep_time))) + 5)
+    recommended_kline_max_len = target_trade_days * bars_per_day
+    covered_trade_days = max(target_trade_days, int(math.ceil(cfg_kline_max_len / max(1, bars_per_day))))
+    keep_trade_days = covered_trade_days + 2
+
+    if now_date is None:
+        today = datetime.date.today()
+    elif isinstance(now_date, datetime.datetime):
+        today = now_date.date()
+    elif isinstance(now_date, datetime.date):
+        today = now_date
+    else:
+        today = datetime.date.fromisoformat(str(now_date)[:10])
+
+    cal_span = None
+    last_td_fn = globals().get("get_last_trade_date")
+    if callable(last_td_fn):
+        try:
+            cur = today.isoformat()
+            for _ in range(keep_trade_days):
+                prev = str(last_td_fn(cur))[:10]
+                if not prev or prev >= cur:
+                    cur = ""
+                    break
+                cur = prev
+            if cur:
+                cutoff = datetime.date.fromisoformat(cur)
+                cal_span = (today - cutoff).days + 2
+        except Exception:
+            cal_span = None
+    if cal_span is None or cal_span <= 0:
+        cal_span = int(math.ceil(keep_trade_days * 7.0 / 5.0)) + 8
+    prune_idle_days = max(cal_span, keep_trade_days + 4)
+
+    node_threshold = max(2_000_000, int(cfg_kline_max_len * max(1000, int(expected_stocks)) * 1.25))
+
+    ram_dir = ramdisk_dir
+    if ram_dir is None:
+        get_ram_fn = globals().get("get_ramdisk_dir")
+        if callable(get_ram_fn):
+            try:
+                ram_dir = get_ram_fn()
+            except Exception:
+                ram_dir = ""
+    ramdisk_total_mb = 0.0
+    effective_sina_limit_mb = cfg_sina_limit_mb
+    if ram_dir and os.path.exists(str(ram_dir)):
+        try:
+            usage = shutil.disk_usage(str(ram_dir))
+            ramdisk_total_mb = usage.total / (1024.0 * 1024.0)
+            ramdisk_cap_mb = max(120, int(ramdisk_total_mb * 0.25))
+            effective_sina_limit_mb = min(cfg_sina_limit_mb, ramdisk_cap_mb)
+        except OSError:
+            pass
+
+    recommended_sina_limit_mb = int(math.ceil(target_trade_days * 32.0))
+    warnings_list: List[str] = []
+    if cfg_kline_max_len < recommended_kline_max_len:
+        warnings_list.append(
+            f"kline_cache_max_len({cfg_kline_max_len}) 小于推荐值 {recommended_kline_max_len} "
+            f"(compute_lastdays={compute_lastdays}+1={target_trade_days}天 × {bars_per_day}根/天)"
+        )
+    if effective_sina_limit_mb < recommended_sina_limit_mb:
+        if effective_sina_limit_mb < cfg_sina_limit_mb:
+            warnings_list.append(
+                f"sina_multiindex_limit({cfg_sina_limit_mb}MB) 受 RAMDisk({ramdisk_total_mb:.0f}MB) 护栏限制收敛为 "
+                f"{effective_sina_limit_mb}MB，低于 {target_trade_days}天推荐值 {recommended_sina_limit_mb}MB"
+            )
+        else:
+            warnings_list.append(
+                f"sina_multiindex_limit({cfg_sina_limit_mb}MB) 低于 {target_trade_days}天推荐值 {recommended_sina_limit_mb}MB"
+            )
+
+    return {
+        "compute_lastdays": compute_lastdays,
+        "duration_sleep_time": duration_sleep_time,
+        "target_trade_days": target_trade_days,
+        "bars_per_day": bars_per_day,
+        "kline_cache_max_len": cfg_kline_max_len,
+        "recommended_kline_max_len": recommended_kline_max_len,
+        "prune_idle_days": prune_idle_days,
+        "node_threshold": node_threshold,
+        "mem_threshold_mb": cfg_mem_threshold_mb,
+        "sina_multiindex_limit": cfg_sina_limit_mb,
+        "effective_sina_limit_mb": effective_sina_limit_mb,
+        "recommended_sina_limit_mb": recommended_sina_limit_mb,
+        "ramdisk_total_mb": ramdisk_total_mb,
+        "warnings": warnings_list,
+    }
 
 
 def safe_load_json(raw):
@@ -708,12 +947,12 @@ class GlobalConfig:
         self.real_time_cols = self.get_with_writeback("general", "real_time_cols", fallback=['code', 'name', 'percent', 'Rank', 'dff','per1d', 'win', 'slope', 'volume', 'power_idx'], value_type="list")
         self.start_init_tdx_time = self.get_with_writeback("general", "start_init_tdx_time", fallback=800, value_type="int")
         self.sina_MultiIndex_startTime = self.get_with_writeback("general", "sina_MultiIndex_startTime", fallback=925, value_type="int")
-        self.sina_MultiIndex_limit = self.get_with_writeback("general", "sina_MultiIndex_limit", fallback=150, value_type="int")
+        self.sina_MultiIndex_limit = self.get_with_writeback("general", "sina_MultiIndex_limit", fallback=320, value_type="int")
         self.voice_rate = self.get_with_writeback("general", "voice_rate", fallback=220, value_type="int")
         self.voice_volume = self.get_with_writeback("general", "voice_volume", fallback=1.2, value_type="float")
         self.realtime_save_interval = self.get_with_writeback("general", "realtime_save_interval", fallback=3600, value_type="int")
-        self.mem_threshold_mb = self.get_with_writeback("general", "mem_threshold_mb", fallback=1800, value_type="int")
-        self.kline_cache_max_len = self.get_with_writeback("general", "kline_cache_max_len", fallback=300, value_type="int")
+        self.mem_threshold_mb = self.get_with_writeback("general", "mem_threshold_mb", fallback=2800, value_type="int")
+        self.kline_cache_max_len = self.get_with_writeback("general", "kline_cache_max_len", fallback=850, value_type="int")
         self.concept_top10_window_col = self.get_with_writeback("general", "concept_top10_window_col", fallback=["code", "name", "rank", "percent", "dff", "volume","red","win"], value_type="list")
         self.bidding_window_col = self.get_with_writeback("general", "bidding_window_col", fallback=["code", "name", "role", "price", "percent", "score", "price_diff", "dff","dff2","Rank", "trend", "hint"], value_type="list")
         self.periodic_report_interval = self.get_with_writeback("general", "periodic_report_interval", fallback=15, value_type="int") # [NEW] 定点播报周期(分钟)
@@ -1005,9 +1244,50 @@ class GlobalConfig:
             setattr(self, key, value)
 
     def save(self):
-        """写回 ini 文件"""
-        with open(self.cfg_file, "w", encoding="utf-8") as f:
-            self.cfg.write(f)
+        """按中文分类原子写回 ini 文件，防止并发截断与参数意外丢失。"""
+        with _CFG_SAVE_LOCK:
+            has_any_option = any(self.cfg.options(sec) for sec in self.cfg.sections())
+            if os.path.exists(self.cfg_file) and (not self.cfg.has_section("general") or not has_any_option):
+                log.error("拒绝覆盖写入空配置: %s", self.cfg_file)
+                return
+            content = format_global_ini(self.cfg)
+            target_dir = os.path.dirname(os.path.abspath(self.cfg_file))
+            if target_dir:
+                os.makedirs(target_dir, exist_ok=True)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="\n",
+                    dir=target_dir or None,
+                    prefix=".global_ini_",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    tmp_path = f.name
+                    f.write(content)
+                    f.flush()
+                    os.fsync(f.fileno())
+                last_err = None
+                for attempt in range(3):
+                    try:
+                        os.replace(tmp_path, self.cfg_file)
+                        tmp_path = None
+                        last_err = None
+                        break
+                    except (PermissionError, OSError) as exc:
+                        last_err = exc
+                        if attempt < 2:
+                            time.sleep(0.05)
+                if last_err is not None:
+                    raise last_err
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
 
     def set_and_save(self, section, key, value):
         """一步完成 set + save"""

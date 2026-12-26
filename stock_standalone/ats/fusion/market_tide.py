@@ -848,6 +848,14 @@ class TideDay:
             observed = secs[:-1] + 59
             lunch_tail = (secs[:-1] <= 690 * 60) & (secs[1:] >= 780 * 60)
             available = np.where(lunch_tail, np.maximum(observed, 690 * 60), available)
+            # 收盘封口：当已存在 >=15:00:00 的确认帧且前一根 bar 处于尾盘时，将其可见时刻封口至 15:00 (slot 241)
+            close_tail = (
+                (secs[:-1] <= 900 * 60)
+                & (secs[1:] >= 900 * 60)
+                & (available > 900 * 60)
+                & (observed <= 900 * 60 + 59)
+            )
+            available = np.where(close_tail, np.maximum(observed, 900 * 60), available)
             minutes = available // 60
             px_all = arr['close'][a:b - 1].astype(np.float64)
             slots_all, slot_ok = _slots_from_minutes(minutes)
@@ -1733,8 +1741,10 @@ class TideDay:
                 self.tide_level[t] = day_now
 
             # 2.1) VWAP 水平尺偏离、水尺上方占比、多日水平尺突破占比
-            self.vwap_bias[t] = np.where(eligible & (vb_n >= 4), vb_sum / np.maximum(vb_n, 1), np.nan)
-            self.above_vwap_ratio[t] = np.where(eligible & (vb_n >= 4), 100.0 * vb_abv / np.maximum(vb_n, 1), np.nan)
+            # 无 prev_close 首日场景下允许不依赖昨收的 vwap_bias/above_vwap_ratio 独立出图（绝不伪造昨收）
+            elig_vb = (vb_n >= 8) & (vb_n >= self.sizes * 0.7)
+            self.vwap_bias[t] = np.where((eligible | elig_vb) & (vb_n >= 4), vb_sum / np.maximum(vb_n, 1), np.nan)
+            self.above_vwap_ratio[t] = np.where((eligible | elig_vb) & (vb_n >= 4), 100.0 * vb_abv / np.maximum(vb_n, 1), np.nan)
             self.above_multi_vwap[t] = np.where(eligible & (am_n >= 4), 100.0 * am_sum / np.maximum(am_n, 1), np.nan)
 
             # 2.1b) 板块光脚守低占比

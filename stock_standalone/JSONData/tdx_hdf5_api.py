@@ -2362,10 +2362,13 @@ def write_hdf_db(fname, df, table='all', index=False, complib='blosc', baseCount
     if not RAMDISK_KEY < 1:
         return df
 
-    # # [OPTIMIZE] ⚡ 动态容量限额初始化
+    # # [OPTIMIZE] ⚡ 动态容量限额初始化（随 global.ini 与 RAMDisk 总容量护栏自适应协调）
     if sizelimit is None:
         if 'sina_MultiIndex' in fname:
-            sizelimit = SINA_MULTIINDEX_LIMIT
+            try:
+                sizelimit = cct.compute_retention_policy(cct.CFG)["effective_sina_limit_mb"]
+            except Exception:
+                sizelimit = SINA_MULTIINDEX_LIMIT
     #     else:
     #         sizelimit = ct.big_H5_Size_limit
 

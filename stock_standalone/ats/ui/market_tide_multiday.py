@@ -127,8 +127,11 @@ def load_days(days, cache, root, include_industry=True, enable_tdx=False, cancel
             model.import_cache(cache)
             model.calculate()
             sample_slots, stocks, total = sample_quality(model)
+            min_coverage = int(model._min_market_coverage())
             arrays = {key: getattr(model, key).copy() for key in _ARRAY_KEYS if hasattr(model, key)}
             market = {key: _market_mean_series(mat) for key, mat in arrays.items()}
+            valid_metric_slots = max((int(np.isfinite(series).sum()) for series in market.values()), default=0)
+            low_coverage = bool(model.latest >= 0 and valid_metric_slots == 0 and stocks < min_coverage)
             stock_arrays = {key: getattr(model, key)[:model.latest + 1] for key in STOCK_TRACK_KEYS} if model.latest >= 0 else {}
             for mat in stock_arrays.values():
                 mat.setflags(write=False)
@@ -136,12 +139,13 @@ def load_days(days, cache, root, include_industry=True, enable_tdx=False, cancel
                                arrays=arrays, market=market,
                                stock_history=(model.codes, stock_arrays, None),
                                latest=int(model.latest), samples=sample_slots, stocks=stocks, total=total,
+                               min_coverage=min_coverage, low_coverage=low_coverage,
                                roster=roster, error='' if model.latest >= 0 else '无分钟采样'))
             del model
         except Exception as exc:
             log.warning('多日潮汐 %s 读取失败: %s', day, exc)
             result.append(dict(day=day, sectors=(), arrays={}, market={}, latest=-1, samples=0,
-                               stocks=0, total=0, roster='', error=str(exc)))
+                               stocks=0, total=0, min_coverage=0, low_coverage=False, roster='', error=str(exc)))
     return result
 
 
@@ -678,8 +682,14 @@ class MultiDayPlot(QWidget):
             offset = i * len(MINUTES)
             x = point(offset, lo).x()
             missing_sec = self.sector != MARKET_SECTOR_KEY and self.sector not in row['sectors']
-            p.setPen(QColor('#f19a83' if row['error'] or missing_sec else '#8bb4cc'))
-            suffix = ' 缺' if row['error'] else (' 无板块' if missing_sec else f" {row['samples']}分")
+            low_cov = bool(row.get('low_coverage'))
+            p.setPen(QColor('#f19a83' if row['error'] or missing_sec or low_cov else '#8bb4cc'))
+            suffix = (
+                ' 缺' if row['error'] else
+                f" 覆盖不足({row['stocks']})" if low_cov else
+                ' 无板块' if missing_sec else
+                f" {row['samples']}分"
+            )
             p.drawText(QRectF(x + 2, area.bottom() + 6, max(65, area.width() / max(1, len(self.rows))), 22),
                        row['day'][5:] + suffix)
 
@@ -1112,6 +1122,7 @@ class MultiDayDialog(QDialog):
         metric = self.metric.currentData()
         metric_missing = not unavailable and not no_sector and not np.isfinite(_extract_row_series(row, sec_key, metric)[slot])
         missing = (f" · 缺失 {row['error']} · 单日明细未联动" if row['error'] else
+                   f" · 覆盖不足({row['stocks']}/{row['total']} < 门槛{row.get('min_coverage', 0)}) · 指标已清空" if row.get('low_coverage') else
                    ' · 当前时刻缺样 · 单日明细未联动' if unavailable else
                    ' · 当日无此板块 · 单日明细未联动' if no_sector else
                    ' · 当前指标缺样 · 虚线衔接' if metric_missing else ' · 浅红缺样 · 虚线衔接')

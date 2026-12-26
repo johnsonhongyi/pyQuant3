@@ -4637,9 +4637,10 @@ class DataPublisher:
         self._pending_batch_lock = threading.Lock()
         self._pending_batch_condition = threading.Condition(self._pending_batch_lock)
         self._batch_update_lock = threading.RLock()
-        # 核心缓存组件 (传递 verbose)
+        # 核心缓存组件 (统一自适应保留与保护策略)
+        retention_policy = cct.compute_retention_policy(cct.CFG)
         self.kline_cache = MinuteKlineCache(
-            max_len=int(getattr(cct.CFG, 'kline_cache_max_len', 300)), # 300 阈值可以通过配置文件设置
+            max_len=int(retention_policy["kline_cache_max_len"]),
             simulation_mode=simulation_mode,
             verbose=verbose
         )
@@ -4647,8 +4648,10 @@ class DataPublisher:
         global _GLOBAL_KLINE_CACHE
         _GLOBAL_KLINE_CACHE = self.kline_cache
         self.auto_switch_enabled = True # 开启自动降级/清理
-        self.mem_threshold_mb = int(getattr(cct.CFG, 'mem_threshold_mb', 1800))  # 1.8GB 阈值
-        self.node_threshold = 2000000 # 200万节点阈值
+        self.mem_threshold_mb = int(retention_policy["mem_threshold_mb"])
+        self.node_threshold = int(retention_policy["node_threshold"])
+        for _w in retention_policy.get("warnings") or ():
+            logger.warning("⚠️ [RetentionPolicy] %s", _w)
         # =========================
         # Persistent Cache Settings
         # =========================
@@ -4797,7 +4800,24 @@ class DataPublisher:
                     hhmm_now = int(datetime.now().strftime('%H%M'))
                     need_h5_recovery = (total_stocks < 2000)
                     is_trade_day = cct.get_trade_date_status() if hasattr(cct, 'get_trade_date_status') else (datetime.now().weekday() < 5)
-                    
+
+                    # 历史深度失衡检测：若仅白名单活跃股补回了长历史，全市场多数股明显偏短，自动触发 H5 全市场合并回补
+                    if not need_h5_recovery and total_stocks >= 2000:
+                        sample_lens = []
+                        with self.kline_cache._lock:
+                            for s in list(self.kline_cache._shared_cache.values())[:300]:
+                                arr = s.raw_array
+                                if len(arr) > 0:
+                                    sample_lens.append(len(arr))
+                        if len(sample_lens) >= 50:
+                            max_len_sample = max(sample_lens)
+                            med_len_sample = float(np.median(sample_lens))
+                            if max_len_sample >= 400 and med_len_sample < max_len_sample * 0.72:
+                                logger.info(
+                                    f"📡 Snapshot history imbalance detected (median={med_len_sample:.0f}, max={max_len_sample}), triggering HDF5 backfill..."
+                                )
+                                need_h5_recovery = True
+
                     # 如果是交易日且当前在 09:25 之后（含盘中与收盘后），但今日数据节点覆盖量严重不足，强制从 H5 增量补回
                     if not need_h5_recovery and is_trade_day and hhmm_now >= 925:
                         if today_nodes_count < 100:
@@ -4952,12 +4972,14 @@ class DataPublisher:
         self.kline_cache.set_mode(max_len=cache_len)
         logger.info(f"🚀 Mode: {'HP' if enabled else 'Legacy'} | Target: {target_h}h | Limit: {cache_len}K (Fixed Base 60s)")
 
-    def set_auto_switch(self, enabled: bool, threshold_mb: float = 1600, node_limit: int = 1000000):
-        """设置自动切换规则"""
+    def set_auto_switch(self, enabled: bool, threshold_mb: Optional[float] = None, node_limit: Optional[int] = None):
+        """设置自动切换规则；未显式传入阈值时保留当前自适应值，避免 UI 开关静默覆盖。"""
         self.auto_switch_enabled = enabled
-        self.mem_threshold_mb = threshold_mb
-        self.node_threshold = node_limit
-        logger.info(f"⚙️ Auto-Switch: enabled={enabled}, mem={threshold_mb}MB, nodes={node_limit}")
+        if threshold_mb is not None:
+            self.mem_threshold_mb = threshold_mb
+        if node_limit is not None:
+            self.node_threshold = node_limit
+        logger.info(f"⚙️ Auto-Switch: enabled={enabled}, mem={self.mem_threshold_mb}MB, nodes={self.node_threshold}")
 
     # ------------------------------------------------------------------ 维护与管理
     def daily_reset(self):
@@ -4972,8 +4994,16 @@ class DataPublisher:
         self._last_applied_batch_id = None
         self._time_source_logged = False
         
-        # 2. 清理陈旧 K 线缓存 (恢复旧逻辑：1天未更新即视为陈旧)
-        self.kline_cache.prune_stale_stocks(max_idle_days=1)
+        # 2. 自适应清理陈旧 K 线缓存（基于 compute_lastdays / kline_cache_max_len 与交易日历推导，避免跨周末/长假误清）
+        policy = cct.compute_retention_policy(cct.CFG)
+        idle_days = int(policy["prune_idle_days"])
+        logger.info(
+            "🧹 [DataPublisher] Adaptive prune_stale_stocks: max_idle_days=%d (compute_lastdays=%d, kline_max_len=%d)",
+            idle_days,
+            policy["compute_lastdays"],
+            policy["kline_cache_max_len"],
+        )
+        self.kline_cache.prune_stale_stocks(max_idle_days=idle_days)
         
         # 3. 重置情绪基准
         self.emotion_baseline = DailyEmotionBaseline(verbose=self.verbose)
@@ -5155,26 +5185,43 @@ class DataPublisher:
             # 1. 结构转换：MultiIndex -> Flat DataFrame
             df = df_mi.reset_index()
             
-            # 2. 核心时间逻辑修复：解析 ticktime
+            # 2. 核心时间逻辑修复：解析 ticktime（清理 NaT 与无效盘外时间戳）
             if 'ticktime' in df.columns:
                 try:
                     if pd.api.types.is_datetime64_any_dtype(df['ticktime']):
-                        # 如果是 datetime64，确保本地化到上海 (CST)
-                        if df['ticktime'].dt.tz is None:
-                            df['dt_sh'] = df['ticktime'].dt.tz_localize('Asia/Shanghai', ambiguous='infer')
-                        else:
-                            df['dt_sh'] = df['ticktime'].dt.tz_convert('Asia/Shanghai')
+                        parsed_dt = df['ticktime']
                     else:
                         # 兼容处理：检查是否包含日期
-                        tick_str_sample = str(df['ticktime'].iloc[0])
-                        if len(tick_str_sample) < 10: # HH:MM:SS
+                        non_null = df['ticktime'].dropna()
+                        tick_str_sample = str(non_null.iloc[0]) if len(non_null) else ''
+                        if tick_str_sample and len(tick_str_sample) < 10: # HH:MM:SS
                             today_str = datetime.now().strftime('%Y-%m-%d')
-                            df['ticktime_full'] = today_str + " " + df['ticktime'].astype(str)
+                            tick_src = today_str + " " + df['ticktime'].astype(str)
                         else:
-                            df['ticktime_full'] = df['ticktime'].astype(str)
-                        
-                        df['dt_sh'] = pd.to_datetime(df['ticktime_full']).dt.tz_localize('Asia/Shanghai', ambiguous='infer')
-                    
+                            tick_src = df['ticktime']
+                        parsed_dt = pd.to_datetime(tick_src, errors='coerce')
+
+                    df['dt_sh'] = parsed_dt
+                    df = df.dropna(subset=['dt_sh'])
+                    if df.empty:
+                        logger.warning("⚠️ HDF5 recovery source has no valid ticktime rows after NaT cleanup.")
+                        return pd.DataFrame()
+                    if df['dt_sh'].dt.tz is None:
+                        df['dt_sh'] = df['dt_sh'].dt.tz_localize('Asia/Shanghai', ambiguous='infer')
+                    else:
+                        df['dt_sh'] = df['dt_sh'].dt.tz_convert('Asia/Shanghai')
+
+                    # 过滤非交易时段异常记录（如 00:00:00）与无效价格
+                    hhmm_series = df['dt_sh'].dt.hour * 100 + df['dt_sh'].dt.minute
+                    valid_mask = (hhmm_series >= 915) & (hhmm_series <= 1510)
+                    if 'close' in df.columns:
+                        close_num = pd.to_numeric(df['close'], errors='coerce')
+                        valid_mask &= close_num.notna() & (close_num > 0)
+                    df = df.loc[valid_mask]
+                    if df.empty:
+                        logger.warning("⚠️ HDF5 recovery source has no valid trading-hour rows.")
+                        return pd.DataFrame()
+
                     # 统一为 Unix Timestamp (秒)
                     df['time_raw'] = df['dt_sh'].view('int64') // 10**9
                 except Exception as e:
