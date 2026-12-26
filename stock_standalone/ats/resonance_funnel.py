@@ -243,11 +243,8 @@ def load_hot_pool_seats_from_dir(hot_pool_dir: str | Path) -> Dict[str, Any]:
             ui_path = pdir / ui_rel
         if not ui_path.is_file():
             return {}
-        if ui_path.suffix == ".gz":
-            with gzip.open(ui_path, "rt", encoding="utf-8") as f:
-                ui_data = json.load(f)
-        else:
-            ui_data = json.loads(ui_path.read_text(encoding="utf-8"))
+        from ats.fusion.shadow_compression import read_bytes_auto
+        ui_data = json.loads(read_bytes_auto(str(ui_path)).decode("utf-8"))
         seats = ui_data.get("seats") if isinstance(ui_data, dict) else None
         return seats if isinstance(seats, dict) else {}
     except Exception as exc:

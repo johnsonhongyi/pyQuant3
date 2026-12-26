@@ -169,16 +169,8 @@ def load_minute_cache_daily_ohlc(
             return hit[1]
 
     try:
-        with open(p, "rb") as f:
-            head = f.read(4)
-            f.seek(0)
-            if head == b"\x28\xb5\x2f\xfd":
-                import zstandard as zstd
-                dctx = zstd.ZstdDecompressor()
-                with dctx.stream_reader(f) as reader:
-                    raw = pickle.loads(reader.read())
-            else:
-                raw = pickle.load(f)
+        from ats.fusion.shadow_compression import load_pickle_auto
+        raw = load_pickle_auto(p)
     except Exception as exc:
         logger.warning("[RegimeTrapEvaluator] 加载分钟缓存失败 (%s): %s", p, exc)
         return [], {}

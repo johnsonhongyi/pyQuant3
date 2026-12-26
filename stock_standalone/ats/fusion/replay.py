@@ -199,15 +199,8 @@ def load_minute_cache(path: Optional[str] = None) -> Dict[str, np.ndarray]:
             # is available. Stat the opened file if an atomic replace raced us.
             with open(abs_path, "rb") as f:
                 st = os.fstat(f.fileno())
-                magic = f.read(4)
-                f.seek(0)
-                if magic == _ZSTD_MAGIC:
-                    import zstandard as zstd
-
-                    with zstd.ZstdDecompressor().stream_reader(f) as reader:
-                        obj = pickle.load(reader)
-                else:
-                    obj = pickle.load(f)
+                from ats.fusion.shadow_compression import load_pickle_stream
+                obj = load_pickle_stream(f)
         except Exception:
             entry = _MINUTE_CACHE_ENTRY
             if entry is not None and entry[0][0] == abs_path:

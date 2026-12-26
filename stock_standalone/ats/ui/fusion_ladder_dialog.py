@@ -1602,7 +1602,8 @@ def _merge_records(path: str, records: List[Dict[str, Any]]) -> List[Dict[str, A
     seen = set()
     try:
         if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
+            from ats.fusion.shadow_compression import open_text_auto
+            with open_text_auto(path, encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line:

@@ -566,16 +566,8 @@ class RamdiskTdxDataFeed:
 
         data: Dict[str, Any] = {}
         try:
-            raw_head = b""
-            with open(p, "rb") as fh:
-                raw_head = fh.read(4)
-                fh.seek(0)
-                if raw_head == b"\x28\xb5\x2f\xfd":
-                    import zstandard as zstd
-                    with zstd.ZstdDecompressor().stream_reader(fh) as rdr:
-                        payload = pickle.loads(rdr.read())
-                else:
-                    payload = pickle.load(fh)
+            from ats.fusion.shadow_compression import load_pickle_auto
+            payload = load_pickle_auto(p)
             if isinstance(payload, dict):
                 data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
         except Exception as exc:

@@ -69,8 +69,16 @@ def verify_with_real_data(code='688787'):
         return
         
     try:
-        full_cache_df = pd.read_pickle(cache_path)
-        stock_df = full_cache_df[full_cache_df['code'] == code].copy()
+        from ats.fusion.shadow_compression import load_pickle_auto
+        raw_cache = load_pickle_auto(cache_path)
+        if isinstance(raw_cache, dict):
+            data_map = raw_cache.get('data', raw_cache) if raw_cache.get('__version__') == 2 else raw_cache
+            arr = data_map.get(code)
+            if hasattr(arr, 'raw_array'):
+                arr = arr.raw_array
+            stock_df = pd.DataFrame(arr).assign(code=code) if (arr is not None and len(arr) > 0) else pd.DataFrame()
+        else:
+            stock_df = raw_cache[raw_cache['code'] == code].copy()
         if stock_df.empty:
             print(f"❌ 缓存中未找到 {code} 的分钟数据")
             return

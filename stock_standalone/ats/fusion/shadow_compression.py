@@ -102,6 +102,30 @@ def read_bytes_auto(path: str) -> bytes:
         return stream.read()
 
 
+def load_pickle_stream(fileobj: Any) -> Any:
+    """根据已打开二进制流的文件头魔数自动解压（Zstd / Gzip / 明文）并反序列化 pickle。"""
+    import pickle
+
+    head = fileobj.read(4)
+    fileobj.seek(0)
+    if head.startswith(ZSTD_MAGIC):
+        if not HAS_ZSTD:
+            raise RuntimeError("缺少 zstandard 依赖，无法解压 Zstd pickle 流")
+        dctx = zstd.ZstdDecompressor()
+        with dctx.stream_reader(fileobj, closefd=False) as reader:
+            return pickle.load(reader)
+    if head.startswith(GZIP_MAGIC):
+        with gzip.GzipFile(fileobj=fileobj, mode="rb") as gz:
+            return pickle.load(gz)
+    return pickle.load(fileobj)
+
+
+def load_pickle_auto(path: str | os.PathLike) -> Any:
+    """按文件头魔数自动读取并反序列化 Zstd / Gzip / 明文 pickle 文件。"""
+    with open(path, "rb") as raw:
+        return load_pickle_stream(raw)
+
+
 def write_bytes_compressed(
     path: str,
     data: bytes,

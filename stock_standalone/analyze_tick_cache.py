@@ -23,8 +23,10 @@ def analyze():
             return
 
     try:
-        with open(cache_path, 'rb') as f:
-            data = pickle.load(f)
+        from ats.fusion.shadow_compression import load_pickle_auto
+        data = load_pickle_auto(cache_path)
+        if isinstance(data, dict) and data.get("__version__") == 2 and isinstance(data.get("data"), dict):
+            data = data["data"]
             
         if isinstance(data, pd.DataFrame):
             df = data

@@ -2,7 +2,20 @@ import pandas as pd
 import datetime
 
 try:
-    df = pd.read_pickle(r'g:\minute_kline_cache.pkl')
+    from ats.fusion.shadow_compression import load_pickle_auto
+    raw = load_pickle_auto(r'g:\minute_kline_cache.pkl')
+    if isinstance(raw, dict):
+        data_map = raw.get('data', raw) if raw.get('__version__') == 2 else raw
+        import numpy as np
+        rows = []
+        for c, arr in data_map.items():
+            if hasattr(arr, 'raw_array'):
+                arr = arr.raw_array
+            if isinstance(arr, np.ndarray) and len(arr) > 0:
+                rows.append(pd.DataFrame({'code': str(c).zfill(6), 'time': arr['time']}))
+        df = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    else:
+        df = raw
     if df.empty:
         print("DataFrame is empty")
     else:

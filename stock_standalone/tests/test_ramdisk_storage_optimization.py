@@ -527,3 +527,61 @@ def test_24x7_multiday_rolling_keeps_ramdisk_bounded(tmp_path):
         assert sw.is_ramdisk_bypassed() is False
     finally:
         sw.set_ramdisk_bypass(False)
+
+
+def test_unified_zstd_pickle_and_downstream_readers(tmp_path):
+    """验证 load_pickle_auto / load_pickle_stream 与 P1/P2 全部下游读取端均支持 Zstd/Gzip/明文。"""
+    import gzip
+    import json
+    import pickle
+    from ats.fusion.shadow_compression import (
+        HAS_ZSTD,
+        load_pickle_auto,
+        load_pickle_stream,
+        write_bytes_compressed,
+    )
+    from ats.resonance_funnel import load_hot_pool_seats_from_dir
+    from tools.accept_fusion_production import accept
+
+    payload = {"__version__": 2, "data": {"002645": [1, 2, 3], "600519": [4, 5]}}
+    raw_bytes = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+
+    p_raw = tmp_path / "c_raw.pkl"
+    p_raw.write_bytes(raw_bytes)
+    assert load_pickle_auto(p_raw) == payload
+    with open(p_raw, "rb") as f:
+        assert load_pickle_stream(f) == payload
+
+    p_gz = tmp_path / "c_gz.pkl"
+    p_gz.write_bytes(gzip.compress(raw_bytes))
+    assert load_pickle_auto(p_gz) == payload
+
+    if HAS_ZSTD:
+        p_zst = tmp_path / "c_zst.pkl"
+        write_bytes_compressed(str(p_zst), raw_bytes, use_zstd=True, level=1)
+        assert load_pickle_auto(p_zst) == payload
+
+    # P1: resonance_funnel 读取 .json.zst 热榜 UI 快照
+    hp_dir = tmp_path / "hp"
+    hp_dir.mkdir()
+    ui_name = "hot_pool_2026-12-25.ui.0.json.zst" if HAS_ZSTD else "hot_pool_2026-12-25.ui.0.json.gz"
+    ui_obj = {"seats": {"002645": {"seat": "CORE_LEADER", "name": "华宏科技", "watch_score": 88.0}}}
+    write_bytes_compressed(str(hp_dir / ui_name), json.dumps(ui_obj, ensure_ascii=False).encode("utf-8"), use_zstd=HAS_ZSTD)
+    (hp_dir / "hot_pool_2026-12-25.json").write_text(json.dumps({"ui": ui_name}), encoding="utf-8")
+    seats = load_hot_pool_seats_from_dir(str(hp_dir))
+    assert "002645" in seats and seats["002645"]["name"] == "华宏科技"
+
+    # P1: tools/accept_fusion_production 读取 .jsonl.zst 分段流水
+    sh_dir = tmp_path / "prod" / "logs" / "fusion_shadow"
+    sh_dir.mkdir(parents=True)
+    rec = {"code": "002645", "ts": 1798162200.0, "trade_date": "2026-12-25", "price": 12.5, "writer_pid": 123, "source": "live"}
+    sh_name = "2026-12-25_123_s001.jsonl.zst" if HAS_ZSTD else "2026-12-25_123_s001.jsonl.gz"
+    write_bytes_compressed(str(sh_dir / sh_name), (json.dumps(rec) + "\n").encode("utf-8"), use_zstd=HAS_ZSTD)
+    report = accept(str(tmp_path / "prod"))
+    assert report["read_errors"] == []
+    assert report["shadow_files"][0]["counts"]["rows"] == 1
+
+    # P2: fusion_ladder_dialog._merge_records 支持 Zstd 压缩的旧影子流水
+    from ats.ui.fusion_ladder_dialog import _merge_records
+    merged = _merge_records(str(sh_dir / sh_name), [{"code": "600519", "ts": 1798162260.0, "price": 1500.0}])
+    assert {r["code"] for r in merged} == {"002645", "600519"}

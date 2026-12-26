@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import zlib
 
+from ats.fusion.shadow_compression import DECOMPRESS_ERRORS, open_text_auto
 from ats.fusion.shadow_io import LOG_NAME
 from ats.fusion.source_identity import is_replay_record
 from ats.fusion.paper_follow import read_paper_account, build_paper_follow
@@ -31,9 +32,8 @@ def accept(root):
     days, replay_runs, failures = [], [], []
     for path in files:
         counts, codes, stamps = Counter(), set(), []
-        opener = gzip.open if path.suffix == ".gz" else open
         try:
-            with opener(path, "rt", encoding="utf-8-sig") as stream:
+            with open_text_auto(str(path), encoding="utf-8-sig") as stream:
                 for line in stream:
                     if not line.strip():
                         continue
@@ -62,7 +62,7 @@ def accept(root):
                         stamps.append(ts)
                     except (ValueError, TypeError, OverflowError, OSError, AttributeError):
                         counts["invalid_rows"] += 1
-        except (OSError, EOFError, UnicodeError, zlib.error) as exc:
+        except DECOMPRESS_ERRORS as exc:
             failures.append({"file": str(path), "error": str(exc)})
         days.append({"file": str(path), "counts": dict(counts), "distinct_codes": len(codes),
                      "first": datetime.fromtimestamp(min(stamps)).isoformat() if stamps else None,
