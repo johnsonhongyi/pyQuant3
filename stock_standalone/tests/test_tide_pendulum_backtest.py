@@ -947,3 +947,68 @@ def test_kinetic_sequence_k1_k2_k3_and_ecology_handoff():
     assert should_apply_horse_race_shield(98.3) is True
     assert should_apply_horse_race_shield(91.0, compact_fs=70.0) is True
     assert should_apply_horse_race_shield(70.0, compact_fs=30.0) is False
+
+
+def test_race_shield_exit_preserves_top_leader():
+    cube = _make_cube(n_days=5, n_codes=1)
+    # 模拟 002645 12-25: 09:42 冲高 +6.5%，10:10 短暂回踩至 +4.1% 但 RankDP=98.3%，随后涨停 +10.0%
+    mins = [582, 610, 665]
+    px = np.array([[10.65], [10.41], [11.00]], dtype=np.float32)
+    vw = np.array([[10.40], [10.48], [10.70]], dtype=np.float32)
+    rdp = np.array([[99.0], [98.3], [99.8]], dtype=np.float32)
+    snap_t1 = {
+        "latest": 2,
+        "prices": px,
+        "raw_vol": np.full_like(px, 1000.0),
+        "vwap_today": vw,
+        "vwap_bias_stock": np.zeros_like(px),
+        "day_pct_stock": np.array([[6.5], [4.1], [10.0]], dtype=np.float32),
+        "rank_dp_pct": rdp,
+        "vwap_3d": np.array([10.0], dtype=np.float32),
+    }
+    common = dict(
+        code="002640", entry_price=10.0, entry_day_idx=0,
+        all_days=[cube.dates[0], cube.dates[1]],
+        snaps_by_day={cube.dates[0]: {}, cube.dates[1]: snap_t1},
+        code_idx_by_day={cube.dates[0]: {"002640": 0}, cube.dates[1]: {"002640": 0}},
+        daily_cube=cube, limit_pct_val=10.0, minutes_arr=mins,
+        friction_pct=0.15, hold_max_days=1,
+    )
+    r_plain = _simulate_forward_wave_exit(**common, exit_mode="t1_surge_lock")
+    r_shield = _simulate_forward_wave_exit(**common, exit_mode="t1_surge_lock_race_shield")
+    assert r_plain[9] < 6.0
+    assert r_shield[9] > 9.5
+
+
+def test_stock_forensic_diagnose_export_utf8(tmp_path: Path):
+    cube = _make_cube(n_days=25, n_codes=2)
+    ds = cube.dates[-1]
+    snap = {
+        "codes": ("002640", "002641"),
+        "names": ("华宏测试", "对照股"),
+        "sectors": ("稀土永磁", "新能源汽车"),
+        "stock_ids": np.array([0, 0, 1], dtype=np.int32),
+        "sector_ids": np.array([0, 1, 1], dtype=np.int32),
+        "latest": 1,
+        "prices": np.array([[12.2, 12.2], [12.3, 12.1]], dtype=np.float32),
+        "raw_vol": np.full((2, 2), 10000.0, dtype=np.float32),
+        "raw_amt": np.full((2, 2), 122000.0, dtype=np.float32),
+        "vwap_today": np.array([[12.2, 12.2], [12.25, 12.15]], dtype=np.float32),
+        "vwap_bias_stock": np.array([[0.0, 0.0], [0.4, -0.4]], dtype=np.float32),
+        "day_pct_stock": np.array([[0.0, 0.0], [0.8, -0.8]], dtype=np.float32),
+        "sector_score": np.array([[50.0, 50.0], [60.0, 45.0]], dtype=np.float32),
+        "vwap_bias": np.array([[0.0, 0.0], [0.4, -0.2]], dtype=np.float32),
+    }
+    res = RollingMultiDayBacktester.diagnose_stock_timeline(
+        {}, cube, ["002640"], days=[ds],
+        snaps_bundle=({ds: snap}, {ds: {"002640": 0, "002641": 1}}, {ds: {"up_ratio_pct": 50.0, "avg_dp_pct": 0.0, "med_dp_pct": 0.0}}),
+        out_dir=tmp_path,
+    )
+    info = res["002640"]
+    md_p = Path(info["md_path"])
+    json_p = Path(info["json_path"])
+    assert md_p.is_file() and json_p.is_file()
+    assert not md_p.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert not json_p.read_bytes().startswith(b"\xef\xbb\xbf")
+    txt = md_p.read_text(encoding="utf-8")
+    assert "差一点" in txt and "002640" in txt

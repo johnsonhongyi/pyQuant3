@@ -31,9 +31,33 @@ from ats.fusion.daily_position_matrix import DailyHistoryCube, DailyPositionMatr
 from ats.fusion.pendulum_pool import (
     REGIME_BREAKDOWN,
     REGIME_ESCAPE_UP,
+    REGIME_LABELS,
     REGIME_WASHOUT,
     PendulumAnomalyPool,
     classify_intraday_regime_vec,
+)
+from ats.fusion.tide_kinetic_sequence import (
+    K0_SILENT,
+    K1_EARLY_HEAD_UP,
+    K2_CHARGE_BREAK,
+    K3_PULLBACK_HOLD,
+    K4_SUDDEN_IMPULSE,
+    KINETIC_LABELS,
+    KineticSequenceTracker,
+    TideEcologyHandoffTracker,
+    count_sector_k12_stocks,
+    map_sector_bonus_to_stocks,
+    should_apply_horse_race_shield,
+)
+from ats.fusion.tide_water_and_race import (
+    TIDE_WAVE_DRY_EBB_TAIL,
+    TIDE_WAVE_DRY_FLOOD,
+    TIDE_WAVE_PANIC_EBB,
+    _percentile_rank_vec,
+    compute_compact_sector_attribution_slot,
+    compute_cross_sectional_race_vec,
+    compute_market_water_slot,
+    get_top3_compact_sectors_for_stock,
 )
 
 log = logging.getLogger(__name__)
@@ -458,7 +482,7 @@ def _simulate_forward_wave_exit(
     mode = str(exit_mode or "strict").lower()
     if mode in ("profit_lock", "strong_stay"):
         hard_stop_pct = -7.5 if limit_pct_val >= 19.5 else -5.5
-    elif mode == "t1_surge_lock":
+    elif mode in ("t1_surge_lock", "t1_surge_lock_race_shield"):
         hard_stop_pct = -5.0 if limit_pct_val >= 19.5 else -3.5
     else:
         hard_stop_pct = -5.0 if limit_pct_val >= 19.5 else -3.5
@@ -536,6 +560,8 @@ def _simulate_forward_wave_exit(
         vwap_col = vwap_src[:latest + 1, stk_i] if vwap_src is not None else None
         vb_col = snap["vwap_bias_stock"][:latest + 1, stk_i] if snap.get("vwap_bias_stock") is not None else np.zeros(latest + 1)
         dp_col = snap["day_pct_stock"][:latest + 1, stk_i] if snap.get("day_pct_stock") is not None else np.zeros(latest + 1)
+        rdp_src = snap.get("rank_dp_pct")
+        rdp_col = rdp_src[:latest + 1, stk_i] if rdp_src is not None else None
         v3_col = snap["vwap_3d"] if snap.get("vwap_3d") is not None else None
         v3_base = float(v3_col[stk_i]) if (v3_col is not None and stk_i < len(v3_col) and np.isfinite(v3_col[stk_i])) else 0.0
 
@@ -593,8 +619,14 @@ def _simulate_forward_wave_exit(
             if pnl_s > peak_pnl_pct:
                 peak_pnl_pct = pnl_s
             dp_s = float(dp_col[s]) if (s < len(dp_col) and np.isfinite(dp_col[s])) else 0.0
+            rdp_s = float(rdp_col[s]) if (rdp_col is not None and s < len(rdp_col) and np.isfinite(rdp_col[s])) else 0.0
+            race_shield_on = (
+                mode == "t1_surge_lock_race_shield"
+                and pnl_s > 0.5
+                and should_apply_horse_race_shield(rdp_s)
+            )
 
-            if mode == "t1_surge_lock":
+            if mode in ("t1_surge_lock", "t1_surge_lock_race_shield"):
                 if h_step == 1 and hhmm_s < 940:
                     if pnl_s <= cat_stop_pct:
                         realized_pnl += remaining_ratio * pnl_s
@@ -607,21 +639,23 @@ def _simulate_forward_wave_exit(
                     remaining_ratio = 0.0
                     exit_date, exit_hhmm, exit_rule = ds, hm_s, "S3_HARD_STOP"
                     break
-                # 冲高机械分批锁盈（未封板 >= +2.8% 先落袋 50%，并上移保本止损至 +0.25%）
-                if remaining_ratio > 0.6 and dp_s < (limit_pct_val - 0.5) and pnl_s >= 2.8:
-                    realized_pnl += 0.5 * pnl_s
-                    remaining_ratio = 0.5
-                    half_tp_done = True
-                if half_tp_done and pnl_s <= 0.25:
-                    realized_pnl += remaining_ratio * pnl_s
-                    remaining_ratio = 0.0
-                    exit_date, exit_hhmm, exit_rule = ds, hm_s, "S1_BE_LOCK"
-                    break
-                if peak_pnl_pct >= 2.0 and (peak_pnl_pct - pnl_s) >= 0.9 and (p_s < vw_s * 0.999 or obv_val < maobv_s):
-                    realized_pnl += remaining_ratio * pnl_s
-                    remaining_ratio = 0.0
-                    exit_date, exit_hhmm, exit_rule = ds, hm_s, "S1_TRAIL_TP"
-                    break
+                # 赛马领跑护盾开启时屏蔽半仓止盈/普通移动止盈/S2_BREAK，允许超级龙头吃满涨停
+                if not race_shield_on:
+                    # 冲高机械分批锁盈（未封板 >= +2.8% 先落袋 50%，并上移保本止损至 +0.25%）
+                    if remaining_ratio > 0.6 and dp_s < (limit_pct_val - 0.5) and pnl_s >= 2.8:
+                        realized_pnl += 0.5 * pnl_s
+                        remaining_ratio = 0.5
+                        half_tp_done = True
+                    if half_tp_done and pnl_s <= 0.25:
+                        realized_pnl += remaining_ratio * pnl_s
+                        remaining_ratio = 0.0
+                        exit_date, exit_hhmm, exit_rule = ds, hm_s, "S1_BE_LOCK"
+                        break
+                    if peak_pnl_pct >= 2.0 and (peak_pnl_pct - pnl_s) >= 0.9 and (p_s < vw_s * 0.999 or obv_val < maobv_s):
+                        realized_pnl += remaining_ratio * pnl_s
+                        remaining_ratio = 0.0
+                        exit_date, exit_hhmm, exit_rule = ds, hm_s, "S1_TRAIL_TP"
+                        break
             else:
                 if pnl_s <= hard_stop_pct:
                     realized_pnl += remaining_ratio * pnl_s
@@ -686,11 +720,14 @@ def _simulate_forward_wave_exit(
             else:
                 below_vw_v3_run = 0
 
-            break_need = 6 if mode in ("profit_lock", "strong_stay") else (5 if mode == "t1_surge_lock" else 4)
-            if mode == "t1_surge_lock" and h_step == 1 and hhmm_s < 945:
+            break_need = 6 if mode in ("profit_lock", "strong_stay") else (5 if mode in ("t1_surge_lock", "t1_surge_lock_race_shield") else 4)
+            if mode in ("t1_surge_lock", "t1_surge_lock_race_shield") and h_step == 1 and hhmm_s < 945:
                 below_vw_v3_run = 0
                 below_vw_run = 0
-            if (below_vw_v3_run >= break_need and obv_val < maobv_s) or (remaining_ratio <= 0.55 and not shield and below_vw_run >= 6 and obv_val < maobv_s):
+            if race_shield_on:
+                below_vw_v3_run = 0
+                below_vw_run = 0
+            if (below_vw_v3_run >= break_need and obv_val < maobv_s) or (remaining_ratio <= 0.55 and not shield and not race_shield_on and below_vw_run >= 6 and obv_val < maobv_s):
                 realized_pnl += remaining_ratio * pnl_s
                 remaining_ratio = 0.0
                 exit_date, exit_hhmm = ds, hm_s
@@ -698,7 +735,7 @@ def _simulate_forward_wave_exit(
                 break
 
             # 强留弱走：T+1 尾盘未能站稳 VW 且浮盈 < +0.5% 机械离场
-            if mode in ("strong_stay", "t1_surge_lock") and h_step == 1 and 1440 <= hhmm_s <= 1455:
+            if mode in ("strong_stay", "t1_surge_lock", "t1_surge_lock_race_shield") and h_step == 1 and 1440 <= hhmm_s <= 1455:
                 if p_s < vw_s and pnl_s < 0.5:
                     realized_pnl += remaining_ratio * pnl_s
                     remaining_ratio = 0.0
@@ -797,6 +834,29 @@ class RollingMultiDayBacktester:
                 snap["raw_high"] = td.raw_high.copy()
             if getattr(td, "raw_low", None) is not None:
                 snap["raw_low"] = td.raw_low.copy()
+
+            # 严格因果逐槽预计算横截面 rank_dp_pct（供赛马领跑护盾 O(1) 读取）
+            lat = int(snap.get("latest", -1))
+            px_m = snap["prices"]
+            rdp_m = np.zeros_like(px_m, dtype=np.float32)
+            pc_vec = np.array(
+                [float(anchors.get(c, {}).get("prev_close") or 0.0) for c in snap["codes"]],
+                dtype=np.float32,
+            )
+            dp_m = snap.get("day_pct_stock")
+            for s in range(0, max(0, lat + 1)):
+                p_row = np.asarray(px_m[s], dtype=np.float32)
+                fin_p = np.isfinite(p_row) & (p_row > 0.0)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    dp_calc = np.where(fin_p & (pc_vec > 0.0), (p_row / pc_vec - 1.0) * 100.0, np.nan).astype(np.float32)
+                if dp_m is not None:
+                    dp_row = np.asarray(dp_m[s], dtype=np.float32)
+                    dp_use = np.where(np.isfinite(dp_row), dp_row, dp_calc)
+                else:
+                    dp_use = dp_calc
+                rdp_m[s] = _percentile_rank_vec(dp_use, fin_p & np.isfinite(dp_use))
+            snap["rank_dp_pct"] = rdp_m
+
             snaps_by_day[ds] = snap
             code_idx_by_day[ds] = {c: i for i, c in enumerate(snap["codes"])}
 
@@ -841,7 +901,13 @@ class RollingMultiDayBacktester:
 
         t_start = time.perf_counter()
         s_mode = str(strategy_mode or "baseline").lower()
-        use_pool = s_mode in ("pendulum_pool", "pendulum_pool_leader", "pendulum_pool_low_bias")
+        use_v3 = s_mode in (
+            "race_kinetic_top_k",
+            "water_counter_ebb",
+            "ecology_handoff_full",
+            "preplaced_true_break",
+        )
+        use_pool = use_v3 or s_mode in ("pendulum_pool", "pendulum_pool_leader", "pendulum_pool_low_bias")
         pool = PendulumAnomalyPool()
         if use_pool and all_days:
             first_snap = snaps_by_day.get(all_days[0]) or {}
@@ -851,8 +917,10 @@ class RollingMultiDayBacktester:
 
         trades: List[BacktestTradeRecord] = []
         frame_escape_ms: List[float] = []
+        v3_frame_ms: List[float] = []
         signal_days: List[str] = []
         pool_stats_by_day: Dict[str, Dict[str, int]] = {}
+        handoff_events_all: List[Dict[str, Any]] = []
         cube_dates = list(daily_cube.dates)
 
         for di in range(len(all_days) - 1):
@@ -913,6 +981,20 @@ class RollingMultiDayBacktester:
             prev_px = np.zeros(n_stk, dtype=np.float32)
             vw_hist: List[np.ndarray] = []
             triggered = np.zeros(n_stk, dtype=bool)
+            first_px = np.zeros(n_stk, dtype=np.float32)
+            day_trade_count = 0
+
+            # V3 水量 / 双层赛马 / 动能序列 / 生态接替状态（仅 V3 模式启用，零影响旧模式）
+            v15_ring = np.zeros((15, n_stk), dtype=np.float64) if use_v3 else None
+            v15_sum = np.zeros(n_stk, dtype=np.float64) if use_v3 else None
+            v15_pos = 0
+            mkt_v15_hist: List[float] = []
+            rvb_hist: List[np.ndarray] = []
+            rdp_hist: List[np.ndarray] = []
+            above_trig_run = np.zeros(n_stk, dtype=np.uint8) if use_v3 else None
+            kinetic = KineticSequenceTracker(n_stk) if use_v3 else None
+            eco_tracker = TideEcologyHandoffTracker() if use_v3 else None
+            sec_k12_prev = np.zeros(len(sectors), dtype=np.int32) if use_v3 else None
 
             # 记录全天收盘前最后一次有效状态，供 PendulumAnomalyPool 盘后迭代
             day_esc_type = np.zeros(n_stk, dtype=np.uint8)
@@ -961,6 +1043,17 @@ class RollingMultiDayBacktester:
 
                 cum_vol += v_s
                 cum_amt += np.where(a_s > 0.0, a_s, np.where(fin & (v_s > 0.0), p_s * v_s, 0.0))
+                first_px = np.where((first_px <= 0.0) & fin, p_s, first_px)
+                if use_v3 and v15_ring is not None and v15_sum is not None:
+                    old_v15 = v15_ring[v15_pos]
+                    v15_sum = v15_sum - old_v15 + v_s
+                    v15_ring[v15_pos] = v_s
+                    v15_pos = (v15_pos + 1) % 15
+                    mkt_v15_hist.append(float(np.sum(v15_sum)))
+                if use_v3 and above_trig_run is not None:
+                    trig_vec = daily_mat.trigger_break_px
+                    abv_t = fin & (trig_vec > 0.0) & (p_s >= trig_vec)
+                    above_trig_run = np.where(abv_t, np.minimum(above_trig_run + 1, 10), 0).astype(np.uint8)
                 has_prev = fin & (prev_px > 0.0)
                 down_vol += np.where(has_prev & (p_s < prev_px), v_s, 0.0)
                 obv += np.where(has_prev & (p_s > prev_px), v_s, np.where(has_prev & (p_s < prev_px), -v_s, 0.0))
@@ -1079,7 +1172,161 @@ class RollingMultiDayBacktester:
 
                 # 按策略模式过滤候选入场信号
                 cand = esc_hit_raw & (~triggered)
-                if s_mode == "tail_focus":
+                best_fs = None
+                best_sec_idx = None
+                score_rank_vec = res["escape_score"]
+                v3_day_cap = 0
+                v3_k_state = None
+                v3_k_score = None
+
+                if use_v3 and kinetic is not None and eco_tracker is not None and v15_sum is not None:
+                    t0_v3 = time.perf_counter()
+                    prev_m15 = mkt_v15_hist[-16] if len(mkt_v15_hist) >= 16 else (mkt_v15_hist[0] if mkt_v15_hist else 0.0)
+                    water_snap = compute_market_water_slot(
+                        cum_vol=cum_vol,
+                        cum_amt=cum_amt,
+                        vol_15m=v15_sum,
+                        mkt_vol_15m_prev=prev_m15,
+                        avg_vol_5d=daily_mat.avg_vol_5d,
+                        dp_s=dp_s,
+                        valid_mask=fin,
+                        hhmm_int=hhmm_int,
+                        work_ratio=_work_time_ratio_from_hhmm(hhmm_int),
+                    )
+                    cs_attr = compute_compact_sector_attribution_slot(
+                        snap, s, stock_water_conc=water_snap.stock_water_conc, stock_dp=dp_s, stock_vb=vb_s,
+                    )
+                    prev_rvb_30 = rvb_hist[-30] if len(rvb_hist) >= 30 else (rvb_hist[0] if rvb_hist else None)
+                    prev_rdp_30 = rdp_hist[-30] if len(rdp_hist) >= 30 else (rdp_hist[0] if rdp_hist else None)
+                    race = compute_cross_sectional_race_vec(
+                        dp_s=dp_s,
+                        vb_s=vb_s,
+                        stock_water_conc=water_snap.stock_water_conc,
+                        valid_mask=fin,
+                        in_pool=pool_masks["in_pool"],
+                        water_snap=water_snap,
+                        prev_rank_vb_30m=prev_rvb_30,
+                        prev_rank_dp_30m=prev_rdp_30,
+                    )
+                    rvb_hist.append(race["rank_vb_pct"])
+                    rdp_hist.append(race["rank_dp_pct"])
+                    if len(rvb_hist) > 32:
+                        rvb_hist.pop(0)
+                    if len(rdp_hist) > 32:
+                        rdp_hist.pop(0)
+
+                    is_mkt_ebb = (water_snap.mkt_up_ratio < 38.0) or (
+                        water_snap.wave_phase in (TIDE_WAVE_PANIC_EBB, TIDE_WAVE_DRY_EBB_TAIL)
+                    )
+                    eco_evts, sec_eco_bonus = eco_tracker.step(
+                        day=ds,
+                        slot=s,
+                        hhmm_str=f"{m_val // 60:02d}:{m_val % 60:02d}",
+                        sectors=sectors,
+                        sec_compact_fs=cs_attr["sec_compact_fs"],
+                        sec_water_conc=cs_attr["sec_water_conc"],
+                        sec_rank_vb_pct=cs_attr["sec_rank_vb_pct"],
+                        sec_k12_counts=sec_k12_prev,
+                        is_market_ebb=is_mkt_ebb,
+                    )
+                    if eco_evts:
+                        handoff_events_all.extend(eco_evts)
+                    stk_eco_bonus = map_sector_bonus_to_stocks(snap, sec_eco_bonus)
+
+                    k_res = kinetic.step(
+                        slot=s,
+                        hhmm_int=hhmm_int,
+                        px=p_s,
+                        vw=vw_s,
+                        v3=res["v3"],
+                        v5=res["v5"],
+                        obv=obv,
+                        maobv=maobv,
+                        close_pos=res["close_pos"],
+                        regime=reg_arr,
+                        rank_dp_pct=race["rank_dp_pct"],
+                        rank_vb_pct=race["rank_vb_pct"],
+                        delta_rank_vb_30m=race["delta_rank_vb_30m"],
+                        delta_rank_dp_30m=race["delta_rank_dp_30m"],
+                        stock_water_conc=water_snap.stock_water_conc,
+                        pool_excess_dp=race["pool_excess_dp"],
+                        counter_ebb_bonus=race["counter_ebb_bonus"],
+                        in_pool=pool_masks["in_pool"],
+                        is_yellow_wake=pool_masks["is_yellow_wake"],
+                        washout_days=pool_masks["washout_days"],
+                        bias20_prev_pct=daily_mat.bias20_prev_pct,
+                        compact_fs=cs_attr["best_compact_fs"],
+                        ecology_handoff_bonus=stk_eco_bonus,
+                    )
+                    sec_k12_prev = count_sector_k12_stocks(snap, k_res["state"])
+                    v3_frame_ms.append((time.perf_counter() - t0_v3) * 1000.0)
+
+                    best_fs = cs_attr["best_compact_fs"]
+                    best_sec_idx = cs_attr["best_compact_sec_idx"]
+                    day_best_fs = np.maximum(day_best_fs, best_fs)
+                    v3_k_state = k_res["state"]
+                    v3_k_score = k_res["horse_race_score"]
+                    score_rank_vec = v3_k_score
+
+                    max_dp_v3 = np.where(limit_pct >= 19.5, 6.5, 4.5)
+                    dp_safe = np.nan_to_num(dp_s, nan=0.0)
+                    base_pool = (pool_masks["in_pool"] | daily_mat.red_circle_ok) & (~triggered) & fin & (reg_arr != REGIME_BREAKDOWN) & (dp_safe <= max_dp_v3)
+                    k_st = v3_k_state
+                    rvb_v = race["rank_vb_pct"]
+                    wc_v = water_snap.stock_water_conc
+                    max_anc = np.maximum(np.maximum(vw_s, res["v3"]), res["v5"])
+
+                    if s_mode == "race_kinetic_top_k":
+                        v3_day_cap = 10
+                        k_ok = (k_st == K2_CHARGE_BREAK) | (k_st == K3_PULLBACK_HOLD) | (k_st == K4_SUDDEN_IMPULSE)
+                        win_ok = (hhmm_int >= 1330) | ((k_st == K3_PULLBACK_HOLD) & (hhmm_int >= 1100))
+                        cand = base_pool & k_ok & win_ok & (rvb_v >= 88.0) & (v3_k_score >= 62.0)
+                    elif s_mode == "water_counter_ebb":
+                        if water_snap.wave_phase == TIDE_WAVE_DRY_FLOOD:
+                            v3_day_cap = 5
+                            cand = base_pool & ((k_st == K2_CHARGE_BREAK) | (k_st == K3_PULLBACK_HOLD)) & (wc_v >= 1.8) & (rvb_v >= 92.0) & (hhmm_int >= 1100)
+                        elif water_snap.wave_phase in (TIDE_WAVE_PANIC_EBB, TIDE_WAVE_DRY_EBB_TAIL):
+                            v3_day_cap = 5
+                            cand = (
+                                base_pool
+                                & ((k_st == K2_CHARGE_BREAK) | (k_st == K3_PULLBACK_HOLD))
+                                & (wc_v >= 1.8)
+                                & (rvb_v >= 92.0)
+                                & (p_s >= max_anc * 0.998)
+                                & (dp_safe >= 0.0)
+                                & (hhmm_int >= 1100)
+                            )
+                        else:
+                            v3_day_cap = 10
+                            cand = base_pool & ((k_st == K2_CHARGE_BREAK) | (k_st == K3_PULLBACK_HOLD) | (k_st == K4_SUDDEN_IMPULSE)) & (rvb_v >= 88.0) & (hhmm_int >= 1100)
+                    elif s_mode == "ecology_handoff_full":
+                        v3_day_cap = 8
+                        k_eco = (k_st >= K2_CHARGE_BREAK) | ((k_st == K1_EARLY_HEAD_UP) & (stk_eco_bonus > 0.0))
+                        theme_ok = (best_fs >= 40.0) | (stk_eco_bonus > 0.0)
+                        cand = base_pool & k_eco & theme_ok & (wc_v >= 1.5) & (hhmm_int >= 1030)
+                    elif s_mode == "preplaced_true_break":
+                        v3_day_cap = 10
+                        trig_ok = (
+                            (above_trig_run >= 2)
+                            | ((hhmm_int >= 1330) & (daily_mat.trigger_break_px > 0.0) & (p_s >= daily_mat.trigger_break_px))
+                        )
+                        open_ok = (daily_mat.trigger_break_px > 0.0) & (first_px > 0.0) & (first_px <= daily_mat.trigger_break_px * 1.02)
+                        cand = (
+                            daily_mat.red_circle_ok
+                            & (~triggered)
+                            & fin
+                            & open_ok
+                            & trig_ok
+                            & (hhmm_int >= 1030)
+                            & (p_s >= vw_s * 0.998)
+                            & (obv >= maobv)
+                            & (rvb_v >= 88.0)
+                            & (wc_v >= 1.6)
+                            & (dp_safe <= 4.5)
+                            & (reg_arr != REGIME_BREAKDOWN)
+                        )
+                        score_rank_vec = v3_k_score + np.where(daily_mat.yellow_wake_flag, 20.0, 0.0)
+                elif s_mode == "tail_focus":
                     cand &= ((hhmm_int >= 1330) | (res["escape_type"] == 1))
                 elif s_mode == "market_gate":
                     cand &= ((hhmm_int >= 1330) | (res["escape_type"] == 1))
@@ -1117,8 +1364,16 @@ class RollingMultiDayBacktester:
                 if len(hits) == 0:
                     continue
 
-                best_fs, best_sec_idx = compute_best_sector_fs_at_slot(snap, s)
-                day_best_fs = np.maximum(day_best_fs, best_fs)
+                if use_v3 and v3_day_cap > 0:
+                    rem_cap = v3_day_cap - day_trade_count
+                    if rem_cap <= 0:
+                        continue
+                    order = hits[np.argsort(-score_rank_vec[hits], kind="mergesort")]
+                    hits = order[:rem_cap]
+
+                if best_fs is None or best_sec_idx is None:
+                    best_fs, best_sec_idx = compute_best_sector_fs_at_slot(snap, s)
+                    day_best_fs = np.maximum(day_best_fs, best_fs)
                 hm_str = f"{m_val // 60:02d}:{m_val % 60:02d}"
                 for idx in hits.tolist():
                     fs_v = float(best_fs[idx])
@@ -1131,11 +1386,17 @@ class RollingMultiDayBacktester:
                             continue
 
                     triggered[idx] = True
+                    day_trade_count += 1
                     c6 = codes[idx]
                     ep = float(p_s[idx])
                     si = int(best_sec_idx[idx])
                     sec_nm = str(sectors[si]) if (0 <= si < len(sectors)) else ""
-                    et_str = ESCAPE_TYPE_LABELS.get(int(res["escape_type"][idx]), "UNKNOWN")
+                    if use_v3 and v3_k_state is not None:
+                        et_str = KINETIC_LABELS.get(int(v3_k_state[idx]), ESCAPE_TYPE_LABELS.get(int(res["escape_type"][idx]), "UNKNOWN"))
+                        sc_out = float(v3_k_score[idx]) if v3_k_score is not None else float(res["escape_score"][idx])
+                    else:
+                        et_str = ESCAPE_TYPE_LABELS.get(int(res["escape_type"][idx]), "UNKNOWN")
+                        sc_out = float(res["escape_score"][idx])
                     (
                         t1_op, t1_hi, t1_cl, t1_mae, t1_lu,
                         ex_d, ex_hm, ex_rule, g_pnl, n_pnl,
@@ -1153,7 +1414,7 @@ class RollingMultiDayBacktester:
                         code=c6,
                         name=str(names[idx]) if idx < len(names) else c6,
                         escape_type=et_str,
-                        score=round(float(res["escape_score"][idx]), 1),
+                        score=round(sc_out, 1),
                         entry_price=round(ep, 3),
                         sector_name=sec_nm,
                         sector_fs=round(fs_v, 1),
@@ -1197,6 +1458,9 @@ class RollingMultiDayBacktester:
         overall["avg_per_day"] = round(len(trades) / max(1, len(signal_days)), 1)
         overall["avg_frame_escape_ms"] = round(float(np.mean(frame_escape_ms)), 3) if frame_escape_ms else 0.0
         overall["p95_frame_escape_ms"] = round(float(np.percentile(frame_escape_ms, 95)), 3) if frame_escape_ms else 0.0
+        overall["avg_v3_frame_ms"] = round(float(np.mean(v3_frame_ms)), 3) if v3_frame_ms else 0.0
+        overall["p95_v3_frame_ms"] = round(float(np.percentile(v3_frame_ms, 95)), 3) if v3_frame_ms else 0.0
+        overall["handoff_event_count"] = len(handoff_events_all)
         overall["elapsed_sec"] = round(time.perf_counter() - t_start, 2)
 
         def _group_by(key_fn: Callable[[BacktestTradeRecord], str]) -> Dict[str, Dict[str, Any]]:
@@ -1312,11 +1576,12 @@ class RollingMultiDayBacktester:
         configs = [
             ("V0_BASELINE", "baseline", "strict"),
             ("V1_TAIL_FOCUS", "tail_focus", "strict"),
-            ("V2_POOL_STRICT", "pendulum_pool", "strict"),
             ("V3_POOL_SURGE_LOCK", "pendulum_pool", "t1_surge_lock"),
-            ("V4_POOL_STRONG_STAY", "pendulum_pool", "strong_stay"),
-            ("V5_POOL_LEADER_LOCK", "pendulum_pool_leader", "t1_surge_lock"),
             ("V6_LOW_BIAS_POOL_LOCK", "pendulum_pool_low_bias", "t1_surge_lock"),
+            ("V7_RACE_KINETIC_TOP_K", "race_kinetic_top_k", "t1_surge_lock_race_shield"),
+            ("V8_WATER_COUNTER_EBB", "water_counter_ebb", "t1_surge_lock_race_shield"),
+            ("V9_ECOLOGY_HANDOFF_FULL", "ecology_handoff_full", "t1_surge_lock_race_shield"),
+            ("V10_PREPLACED_TRUE_BREAK", "preplaced_true_break", "t1_surge_lock_race_shield"),
         ]
         # 计算每个信号日对应的次日等权市场均值，用于衡量相对大盘超额 alpha
         mkt_next_map: Dict[str, float] = {}
@@ -1365,6 +1630,8 @@ class RollingMultiDayBacktester:
         # 选出最优方案（优先样本 >= 10，按 profit_factor -> avg_net_pnl_pct）
         eligible = [(k, v) for k, v in summary_table.items() if v["count"] >= 10] or list(summary_table.items())
         best_label = max(eligible, key=lambda kv: (kv[1]["profit_factor"], kv[1]["avg_net_pnl_pct"]))[0]
+        v3_avgs = [v["avg_v3_frame_ms"] for v in summary_table.values() if v.get("avg_v3_frame_ms", 0.0) > 0.0]
+        v3_p95s = [v["p95_v3_frame_ms"] for v in summary_table.values() if v.get("p95_v3_frame_ms", 0.0) > 0.0]
         return {
             "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "all_days": all_days,
@@ -1375,10 +1642,13 @@ class RollingMultiDayBacktester:
             "breadth_by_day": breadth_by_day,
             "avg_frame_regime_ms": round(float(np.mean(regime_ms)), 3) if regime_ms else 0.0,
             "p95_frame_regime_ms": round(float(np.percentile(regime_ms, 95)), 3) if regime_ms else 0.0,
+            "avg_v3_frame_ms": round(float(np.mean(v3_avgs)), 3) if v3_avgs else 0.0,
+            "p95_v3_frame_ms": round(float(np.max(v3_p95s)), 3) if v3_p95s else 0.0,
             "total_elapsed_sec": round(time.perf_counter() - t0, 2),
             "summary_table": summary_table,
             "best_label": best_label,
             "variants": results,
+            "_snaps_bundle": (snaps_by_day, code_idx_by_day, breadth_by_day),
         }
 
     @staticmethod
@@ -1396,8 +1666,9 @@ class RollingMultiDayBacktester:
         json_p = base / f"tide_pendulum_ablation_{last_d}.json"
         md_p = base / f"tide_pendulum_ablation_{last_d}.md"
 
+        export_payload = {k: v for k, v in ablation_res.items() if not str(k).startswith("_")}
         tmp_j = json_p.with_suffix(".json.tmp")
-        tmp_j.write_text(json.dumps(ablation_res, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_j.write_text(json.dumps(export_payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(str(tmp_j), str(json_p))
 
         best_label = ablation_res.get("best_label", "")
@@ -1464,6 +1735,315 @@ class RollingMultiDayBacktester:
         tmp_m.write_text("\n".join(lines), encoding="utf-8")
         os.replace(str(tmp_m), str(md_p))
         return md_p, json_p
+
+    @staticmethod
+    def diagnose_stock_timeline(
+        cache: Dict[str, Any],
+        daily_cube: DailyHistoryCube,
+        target_codes: Sequence[str],
+        *,
+        days: Optional[Sequence[str]] = None,
+        snaps_bundle: Optional[Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, int]], Dict[str, Dict[str, float]]]] = None,
+        out_dir: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        """
+        单股全链路因果取证审计：
+        1. 盘前三段式底座参数 + 「差一点」逐项门控审计；
+        2. 关键盘中节点全市场水量波次、观察池同侪走势对比、赛马排位/动能阶段/先手顺位与 Top-3 紧凑题材；
+        3. 自动关联本地实盘报警日志（market_alerts_history.json / catcher_multiday_ledger.json）。
+        """
+        from ats.fusion.market_tide import MINUTES
+
+        all_days = list(days) if days else discover_cache_days(cache)
+        if snaps_bundle is None:
+            snaps_by_day, code_idx_by_day, breadth_by_day = RollingMultiDayBacktester._build_day_snapshots(
+                cache, daily_cube, all_days,
+            )
+        else:
+            snaps_by_day, code_idx_by_day, breadth_by_day = snaps_bundle
+
+        norm_targets = [str(c).strip().split(".")[0].zfill(6) for c in target_codes if str(c).strip()]
+        check_hhmms = (940, 1010, 1028, 1128, 1334, 1429, 1456)
+
+        if out_dir is None:
+            try:
+                from sys_utils import get_app_root
+                base = Path(get_app_root()) / "logs" / "signal_tracking" / "reports"
+            except Exception:
+                base = Path.cwd() / "logs" / "signal_tracking" / "reports"
+        else:
+            base = Path(out_dir)
+        base.mkdir(parents=True, exist_ok=True)
+        last_d = all_days[-1] if all_days else "latest"
+
+        # 只读检索本地实盘报警日志
+        def _load_live_alerts(code6: str) -> List[str]:
+            found: List[str] = []
+            try:
+                from JohnsonUtil import commonTips as cct
+                ap = Path(cct.get_ramdisk_path("market_alerts_history.json"))
+                if ap.is_file():
+                    data = json.loads(ap.read_text(encoding="utf-8", errors="ignore"))
+                    items = data if isinstance(data, list) else (data.get("alerts") or data.get("history") or [])
+                    for x in items:
+                        s_raw = json.dumps(x, ensure_ascii=False)
+                        if code6 in s_raw:
+                            found.append(f"[market_alerts] {str(x.get('ts', ''))} {x.get('grade', '')} {x.get('content', '')}")
+            except Exception:
+                pass
+            try:
+                from sys_utils import get_app_root
+                lp = Path(get_app_root()) / "logs" / "signal_tracking" / "catcher_multiday_ledger.json"
+                if lp.is_file():
+                    data = json.loads(lp.read_text(encoding="utf-8", errors="ignore"))
+                    items = data.get("items") or {}
+                    if isinstance(items, dict) and code6 in items:
+                        it = items[code6]
+                        found.append(f"[catcher_ledger] sector={it.get('current_sector', '')} grad={it.get('gradient_label', '')} ret={it.get('cum_return_pct', 0)}%")
+            except Exception:
+                pass
+            return found[:12]
+
+        out_summary: Dict[str, Any] = {}
+        for code6 in norm_targets:
+            live_alerts = _load_live_alerts(code6)
+            day_records: List[Dict[str, Any]] = []
+            stock_name = code6
+
+            for ds in all_days:
+                snap = snaps_by_day.get(ds)
+                c_map = code_idx_by_day.get(ds) or {}
+                stk_i = c_map.get(code6)
+                if snap is None or stk_i is None:
+                    continue
+                codes = snap["codes"]
+                names = snap.get("names") or ()
+                sectors = snap.get("sectors") or ()
+                if stk_i < len(names) and names[stk_i]:
+                    stock_name = str(names[stk_i])
+                lat = int(snap.get("latest", -1))
+                if lat < 0:
+                    continue
+
+                dmat = daily_cube.slice_for_day(codes, ds)
+                pool = PendulumAnomalyPool()
+                pool.warm_seed_from_daily_cube(codes, ds, daily_cube, max_pool_size=250)
+                pmasks = pool.get_pool_masks(codes)
+
+                # 盘前「差一点」逐项门控审计
+                imp_v = float(dmat.imp_amp_pct[stk_i])
+                plat_v = float(dmat.plat_amp_pct[stk_i])
+                vs_v = float(dmat.vol_shrink_ratio[stk_i])
+                hl_ok = bool(dmat.higher_low_ok[stk_i])
+                b20_v = float(dmat.bias20_prev_pct[stk_i])
+                gate_checks = [
+                    {"rule": "ImpAmp>=10%", "ok": imp_v >= 10.0, "actual": round(imp_v, 1), "diff": round(imp_v - 10.0, 1)},
+                    {"rule": "PlatAmp<=10%", "ok": plat_v <= 10.0, "actual": round(plat_v, 1), "diff": round(10.0 - plat_v, 1)},
+                    {"rule": "VolShrink<=0.65x", "ok": 0.0 < vs_v <= 0.65, "actual": round(vs_v, 2), "diff": round(0.65 - vs_v, 2)},
+                    {"rule": "HigherLow", "ok": hl_ok, "actual": hl_ok, "diff": 0.0 if hl_ok else -1.0},
+                    {"rule": "bias20∈[-4.5,5.5]", "ok": -4.5 <= b20_v <= 5.5, "actual": round(b20_v, 2), "diff": round(min(b20_v + 4.5, 5.5 - b20_v), 2)},
+                    {"rule": "RedCircleBase", "ok": bool(dmat.red_circle_ok[stk_i]), "actual": bool(dmat.red_circle_ok[stk_i]), "diff": 0.0},
+                    {"rule": "YellowWake", "ok": bool(dmat.yellow_wake_flag[stk_i]), "actual": bool(dmat.yellow_wake_flag[stk_i]), "diff": 0.0},
+                    {"rule": "OBV>=MAOBV_prev", "ok": bool(dmat.obv_above_maobv_prev[stk_i]), "actual": bool(dmat.obv_above_maobv_prev[stk_i]), "diff": 0.0},
+                ]
+
+                n_stk = len(codes)
+                px_mat = snap["prices"]
+                rv_mat = snap.get("raw_vol") if snap.get("raw_vol") is not None else np.zeros_like(px_mat)
+                ra_mat = snap.get("raw_amt") if snap.get("raw_amt") is not None else np.zeros_like(px_mat)
+                vw_mat = snap.get("vwap_today")
+                vb_mat = snap.get("vwap_bias_stock") if snap.get("vwap_bias_stock") is not None else np.zeros_like(px_mat)
+                dp_mat = snap.get("day_pct_stock")
+
+                cum_v = np.zeros(n_stk, dtype=np.float64)
+                cum_a = np.zeros(n_stk, dtype=np.float64)
+                v15_ring = np.zeros((15, n_stk), dtype=np.float64)
+                v15_sum = np.zeros(n_stk, dtype=np.float64)
+                v15_pos = 0
+                mkt_v15_hist: List[float] = []
+                rvb_hist: List[np.ndarray] = []
+                rdp_hist: List[np.ndarray] = []
+                obv = np.zeros(n_stk, dtype=np.float64)
+                obv_ring = np.zeros((30, n_stk), dtype=np.float64)
+                obv_sum = np.zeros(n_stk, dtype=np.float64)
+                obv_pos = 0
+                obv_cnt = 0
+                prev_px = np.zeros(n_stk, dtype=np.float32)
+                day_hi = np.zeros(n_stk, dtype=np.float32)
+                day_lo = np.full(n_stk, np.inf, dtype=np.float32)
+                kt = KineticSequenceTracker(n_stk)
+
+                timeline_rows: List[Dict[str, Any]] = []
+                for s in range(0, lat + 1):
+                    m_val = int(MINUTES[s]) if s < len(MINUTES) else 600
+                    hhmm = (m_val // 60) * 100 + (m_val % 60)
+                    p_s = np.asarray(px_mat[s], dtype=np.float32)
+                    fin = np.isfinite(p_s) & (p_s > 0.0)
+                    v_s = np.where(np.isfinite(rv_mat[s]) & (rv_mat[s] > 0.0), rv_mat[s], 0.0).astype(np.float64)
+                    a_s = np.where(np.isfinite(ra_mat[s]) & (ra_mat[s] > 0.0), ra_mat[s], 0.0).astype(np.float64)
+                    cum_v += v_s
+                    cum_a += np.where(a_s > 0.0, a_s, np.where(fin & (v_s > 0.0), p_s * v_s, 0.0))
+                    old_v15 = v15_ring[v15_pos]
+                    v15_sum = v15_sum - old_v15 + v_s
+                    v15_ring[v15_pos] = v_s
+                    v15_pos = (v15_pos + 1) % 15
+                    mkt_v15_hist.append(float(np.sum(v15_sum)))
+
+                    hp = fin & (prev_px > 0.0)
+                    obv += np.where(hp & (p_s > prev_px), v_s, np.where(hp & (p_s < prev_px), -v_s, 0.0))
+                    prev_px = np.where(fin, p_s, prev_px)
+                    obv_sum = obv_sum - obv_ring[obv_pos] + obv
+                    obv_ring[obv_pos] = obv
+                    obv_pos = (obv_pos + 1) % 30
+                    obv_cnt = min(30, obv_cnt + 1)
+                    maobv = obv_sum / max(1, obv_cnt)
+                    day_hi = np.where(fin, np.maximum(day_hi, p_s), day_hi)
+                    day_lo = np.where(fin, np.minimum(day_lo, p_s), day_lo)
+
+                    if hhmm < 940 or hhmm > 1457:
+                        continue
+                    vb_s = np.asarray(vb_mat[s], dtype=np.float32)
+                    vw_s = np.asarray(vw_mat[s], dtype=np.float32) if vw_mat is not None else p_s
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        dp_calc = np.where(fin & (dmat.prev_close > 0.0), (p_s / dmat.prev_close - 1.0) * 100.0, np.nan).astype(np.float32)
+                    dp_s = np.where(np.isfinite(dp_mat[s]), dp_mat[s], dp_calc).astype(np.float32) if dp_mat is not None else dp_calc
+
+                    prev_m15 = mkt_v15_hist[-16] if len(mkt_v15_hist) >= 16 else mkt_v15_hist[0]
+                    w_sn = compute_market_water_slot(
+                        cum_vol=cum_v, cum_amt=cum_a, vol_15m=v15_sum, mkt_vol_15m_prev=prev_m15,
+                        avg_vol_5d=dmat.avg_vol_5d, dp_s=dp_s, valid_mask=fin, hhmm_int=hhmm,
+                        work_ratio=_work_time_ratio_from_hhmm(hhmm),
+                    )
+                    cs_at = compute_compact_sector_attribution_slot(
+                        snap, s, stock_water_conc=w_sn.stock_water_conc, stock_dp=dp_s, stock_vb=vb_s,
+                    )
+                    prvb = rvb_hist[-30] if len(rvb_hist) >= 30 else (rvb_hist[0] if rvb_hist else None)
+                    prdp = rdp_hist[-30] if len(rdp_hist) >= 30 else (rdp_hist[0] if rdp_hist else None)
+                    rc = compute_cross_sectional_race_vec(
+                        dp_s=dp_s, vb_s=vb_s, stock_water_conc=w_sn.stock_water_conc,
+                        valid_mask=fin, in_pool=pmasks["in_pool"], water_snap=w_sn,
+                        prev_rank_vb_30m=prvb, prev_rank_dp_30m=prdp,
+                    )
+                    rvb_hist.append(rc["rank_vb_pct"])
+                    rdp_hist.append(rc["rank_dp_pct"])
+                    if len(rvb_hist) > 32:
+                        rvb_hist.pop(0)
+                    if len(rdp_hist) > 32:
+                        rdp_hist.pop(0)
+
+                    rng = np.maximum(day_hi - np.where(np.isfinite(day_lo), day_lo, day_hi), 1e-6)
+                    cp_s = np.where(fin & np.isfinite(day_lo), (p_s - np.where(np.isfinite(day_lo), day_lo, p_s)) / rng, 0.5).astype(np.float32)
+                    k_res = kt.step(
+                        slot=s, hhmm_int=hhmm, px=p_s, vw=vw_s,
+                        v3=np.zeros(n_stk, dtype=np.float32), v5=np.zeros(n_stk, dtype=np.float32),
+                        obv=obv, maobv=maobv, close_pos=cp_s, regime=np.zeros(n_stk, dtype=np.int8),
+                        rank_dp_pct=rc["rank_dp_pct"], rank_vb_pct=rc["rank_vb_pct"],
+                        delta_rank_vb_30m=rc["delta_rank_vb_30m"], delta_rank_dp_30m=rc["delta_rank_dp_30m"],
+                        stock_water_conc=w_sn.stock_water_conc, pool_excess_dp=rc["pool_excess_dp"],
+                        counter_ebb_bonus=rc["counter_ebb_bonus"], in_pool=pmasks["in_pool"],
+                        is_yellow_wake=pmasks["is_yellow_wake"], washout_days=pmasks["washout_days"],
+                        bias20_prev_pct=dmat.bias20_prev_pct, compact_fs=cs_at["best_compact_fs"],
+                    )
+
+                    if hhmm in check_hhmms or any(abs(hhmm - t) == 1 for t in check_hhmms):
+                        if timeline_rows and abs(hhmm - timeline_rows[-1]["hhmm_int"]) <= 2:
+                            continue
+                        top3_sec = get_top3_compact_sectors_for_stock(snap, stk_i, cs_at["sec_compact_fs"])
+                        pool_idx = np.flatnonzero(pmasks["in_pool"] & fin)
+                        top3_peers = []
+                        if len(pool_idx):
+                            p_ord = pool_idx[np.argsort(-rc["pool_rank_pct"][pool_idx])[:3]]
+                            for pi in p_ord.tolist():
+                                top3_peers.append(f"{codes[pi]}({float(dp_s[pi]) if np.isfinite(dp_s[pi]) else 0:+.1f}%)")
+                        timeline_rows.append({
+                            "hhmm": f"{m_val // 60:02d}:{m_val % 60:02d}",
+                            "hhmm_int": hhmm,
+                            "wave": w_sn.wave_label,
+                            "mkt_up": w_sn.mkt_up_ratio,
+                            "mkt_norm_vr": w_sn.mkt_water_norm_vr,
+                            "mkt_accel": w_sn.mkt_water_accel,
+                            "pool_up": rc["pool_up_ratio"],
+                            "pool_med_dp": rc["pool_med_dp"],
+                            "pool_top3": top3_peers,
+                            "px": round(float(p_s[stk_i]), 2) if np.isfinite(p_s[stk_i]) else 0.0,
+                            "dp": round(float(dp_s[stk_i]), 2) if np.isfinite(dp_s[stk_i]) else 0.0,
+                            "vb": round(float(vb_s[stk_i]), 2) if np.isfinite(vb_s[stk_i]) else 0.0,
+                            "rank_dp": round(float(rc["rank_dp_pct"][stk_i]), 1),
+                            "rank_vb": round(float(rc["rank_vb_pct"][stk_i]), 1),
+                            "d_rank_vb": round(float(rc["delta_rank_vb_30m"][stk_i]), 1),
+                            "water_conc": round(float(w_sn.stock_water_conc[stk_i]), 2),
+                            "k_label": KINETIC_LABELS.get(int(k_res["state"][stk_i]), ""),
+                            "k_score": round(float(k_res["horse_race_score"][stk_i]), 1),
+                            "first_mover": int(k_res["first_mover_order"][stk_i]),
+                            "top3_compact_themes": [f"{nm}({sc:.0f})" for nm, sc, _gi in top3_sec],
+                        })
+
+                day_records.append({
+                    "day": ds,
+                    "breadth": breadth_by_day.get(ds) or {},
+                    "trigger_break_px": round(float(dmat.trigger_break_px[stk_i]), 2),
+                    "stop_px": round(float(dmat.stop_px[stk_i]), 2),
+                    "tp1_px": round(float(dmat.tp1_px[stk_i]), 2),
+                    "gate_checks": gate_checks,
+                    "timeline": timeline_rows,
+                })
+
+            payload = {
+                "code": code6,
+                "name": stock_name,
+                "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "live_alerts": live_alerts,
+                "days": day_records,
+            }
+            json_p = base / f"stock_forensic_{code6}_{last_d}.json"
+            md_p = base / f"stock_forensic_{code6}_{last_d}.md"
+            tmp_j = json_p.with_suffix(".json.tmp")
+            tmp_j.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp_j), str(json_p))
+
+            md_lines = [
+                f"# 全链路因果取证审计：{code6} {stock_name} ({payload['generated_at']})",
+                "",
+                f"- 覆盖交易日：`{[d['day'] for d in day_records]}`",
+                f"- 关联实盘报警日志：`{len(live_alerts)}` 条",
+                "",
+            ]
+            if live_alerts:
+                md_lines.append("## 实盘报警记录")
+                for ln in live_alerts:
+                    md_lines.append(f"- {ln}")
+                md_lines.append("")
+
+            for dr in day_records:
+                bd = dr["breadth"]
+                md_lines.append(
+                    f"## {dr['day']} (上涨占比 `{bd.get('up_ratio_pct', 0):.1f}%` | 均涨跌 `{bd.get('avg_dp_pct', 0):+.2f}%` | "
+                    f"预埋突破 `{dr['trigger_break_px']:.2f}` / 止损 `{dr['stop_px']:.2f}` / 止盈 `{dr['tp1_px']:.2f}`)"
+                )
+                md_lines.append("### 盘前「差一点」逐项门控审计")
+                md_lines.append("| 门控项 | 通过 | 实测值 | 距阈值差值 |")
+                md_lines.append("|---|---|---:|---:|")
+                for g in dr["gate_checks"]:
+                    md_lines.append(f"| {g['rule']} | {'✅' if g['ok'] else '❌'} | {g['actual']} | {g['diff']} |")
+                md_lines.append("")
+                if dr["timeline"]:
+                    md_lines.append("### 盘中水量 × 观察池同侪 × 赛马动能 × 紧凑题材轨迹")
+                    md_lines.append("| 时间 | 波次 | 水量VR | 池内Up%/中位 | 价格(涨跌%/VB%) | RankDP/VB(Δ30m) | 吸水 | 动能(分/顺位) | Top-3紧凑题材 | 同期池内Top3 |")
+                    md_lines.append("|---|---|---:|---|---|---|---|---|---|---|")
+                    for r in dr["timeline"]:
+                        md_lines.append(
+                            f"| {r['hhmm']} | {r['wave']} | {r['mkt_norm_vr']:.2f}x | {r['pool_up']:.0f}%/{r['pool_med_dp']:+.2f}% | "
+                            f"{r['px']:.2f}({r['dp']:+.2f}%/{r['vb']:+.2f}%) | {r['rank_dp']:.1f}/{r['rank_vb']:.1f}({r['d_rank_vb']:+.1f}) | "
+                            f"{r['water_conc']:.2f}x | {r['k_label']}({r['k_score']:.0f}/#{r['first_mover']}) | "
+                            f"{' · '.join(r['top3_compact_themes'])} | {' '.join(r['pool_top3'])} |"
+                        )
+                    md_lines.append("")
+
+            tmp_m = md_p.with_suffix(".md.tmp")
+            tmp_m.write_text("\n".join(md_lines), encoding="utf-8")
+            os.replace(str(tmp_m), str(md_p))
+            out_summary[code6] = {"name": stock_name, "md_path": str(md_p), "json_path": str(json_p), "days": len(day_records), "live_alerts": len(live_alerts)}
+        return out_summary
 
     @staticmethod
     def export_report(result: Dict[str, Any], out_dir: Optional[str | Path] = None) -> Tuple[Path, Path]:
@@ -1533,3 +2113,312 @@ class RollingMultiDayBacktester:
         tmp_m.write_text("\n".join(lines), encoding="utf-8")
         os.replace(str(tmp_m), str(md_p))
         return md_p, json_p
+
+    @staticmethod
+    def diagnose_stock_timeline(
+        cache: Dict[str, Any],
+        daily_cube: DailyHistoryCube,
+        target_codes: Sequence[str],
+        *,
+        days: Optional[Sequence[str]] = None,
+        snaps_bundle: Optional[Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, int]], Dict[str, Dict[str, float]]]] = None,
+        out_dir: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        """
+        单股全链路因果取证审计：
+        1. 盘前三段式底座参数 + 「差一点」逐项门控审计；
+        2. 关键盘中节点全市场水量波次、观察池同侪走势对比、赛马排位/动能阶段/先手顺位与 Top-3 紧凑题材；
+        3. 自动关联本地实盘报警日志（market_alerts_history.json / catcher_multiday_ledger.json）。
+        """
+        from ats.fusion.market_tide import MINUTES
+
+        all_days = list(days) if days else discover_cache_days(cache)
+        if snaps_bundle is None:
+            snaps_by_day, code_idx_by_day, breadth_by_day = RollingMultiDayBacktester._build_day_snapshots(
+                cache, daily_cube, all_days,
+            )
+        else:
+            snaps_by_day, code_idx_by_day, breadth_by_day = snaps_bundle
+
+        norm_targets = [str(c).strip().split(".")[0].zfill(6) for c in target_codes if str(c).strip()]
+        check_hhmms = (940, 1010, 1028, 1128, 1334, 1429, 1456)
+
+        if out_dir is None:
+            try:
+                from sys_utils import get_app_root
+                base = Path(get_app_root()) / "logs" / "signal_tracking" / "reports"
+            except Exception:
+                base = Path.cwd() / "logs" / "signal_tracking" / "reports"
+        else:
+            base = Path(out_dir)
+        base.mkdir(parents=True, exist_ok=True)
+        last_d = all_days[-1] if all_days else "latest"
+
+        # 只读检索本地实盘报警日志
+        def _load_live_alerts(code6: str) -> List[str]:
+            found: List[str] = []
+            try:
+                from JohnsonUtil import commonTips as cct
+                ap = Path(cct.get_ramdisk_path("market_alerts_history.json"))
+                if ap.is_file():
+                    data = json.loads(ap.read_text(encoding="utf-8", errors="ignore"))
+                    items = data if isinstance(data, list) else (data.get("alerts") or data.get("history") or [])
+                    for x in items:
+                        s_raw = json.dumps(x, ensure_ascii=False)
+                        if code6 in s_raw:
+                            found.append(f"[market_alerts] {str(x.get('ts', ''))} {x.get('grade', '')} {x.get('content', '')}")
+            except Exception:
+                pass
+            try:
+                from sys_utils import get_app_root
+                lp = Path(get_app_root()) / "logs" / "signal_tracking" / "catcher_multiday_ledger.json"
+                if lp.is_file():
+                    data = json.loads(lp.read_text(encoding="utf-8", errors="ignore"))
+                    items = data.get("items") or {}
+                    if isinstance(items, dict) and code6 in items:
+                        it = items[code6]
+                        found.append(f"[catcher_ledger] sector={it.get('current_sector', '')} grad={it.get('gradient_label', '')} ret={it.get('cum_return_pct', 0)}%")
+            except Exception:
+                pass
+            return found[:12]
+
+        out_summary: Dict[str, Any] = {}
+        for code6 in norm_targets:
+            live_alerts = _load_live_alerts(code6)
+            day_records: List[Dict[str, Any]] = []
+            stock_name = code6
+
+            for ds in all_days:
+                snap = snaps_by_day.get(ds)
+                c_map = code_idx_by_day.get(ds) or {}
+                stk_i = c_map.get(code6)
+                if snap is None or stk_i is None:
+                    continue
+                codes = snap["codes"]
+                names = snap.get("names") or ()
+                sectors = snap.get("sectors") or ()
+                if stk_i < len(names) and names[stk_i]:
+                    stock_name = str(names[stk_i])
+                lat = int(snap.get("latest", -1))
+                if lat < 0:
+                    continue
+
+                dmat = daily_cube.slice_for_day(codes, ds)
+                pool = PendulumAnomalyPool()
+                pool.warm_seed_from_daily_cube(codes, ds, daily_cube, max_pool_size=250)
+                pmasks = pool.get_pool_masks(codes)
+
+                # 盘前「差一点」逐项门控审计
+                imp_v = float(dmat.imp_amp_pct[stk_i])
+                plat_v = float(dmat.plat_amp_pct[stk_i])
+                vs_v = float(dmat.vol_shrink_ratio[stk_i])
+                hl_ok = bool(dmat.higher_low_ok[stk_i])
+                b20_v = float(dmat.bias20_prev_pct[stk_i])
+                gate_checks = [
+                    {"rule": "ImpAmp>=10%", "ok": imp_v >= 10.0, "actual": round(imp_v, 1), "diff": round(imp_v - 10.0, 1)},
+                    {"rule": "PlatAmp<=10%", "ok": plat_v <= 10.0, "actual": round(plat_v, 1), "diff": round(10.0 - plat_v, 1)},
+                    {"rule": "VolShrink<=0.65x", "ok": 0.0 < vs_v <= 0.65, "actual": round(vs_v, 2), "diff": round(0.65 - vs_v, 2)},
+                    {"rule": "HigherLow", "ok": hl_ok, "actual": hl_ok, "diff": 0.0 if hl_ok else -1.0},
+                    {"rule": "bias20∈[-4.5,5.5]", "ok": -4.5 <= b20_v <= 5.5, "actual": round(b20_v, 2), "diff": round(min(b20_v + 4.5, 5.5 - b20_v), 2)},
+                    {"rule": "RedCircleBase", "ok": bool(dmat.red_circle_ok[stk_i]), "actual": bool(dmat.red_circle_ok[stk_i]), "diff": 0.0},
+                    {"rule": "YellowWake", "ok": bool(dmat.yellow_wake_flag[stk_i]), "actual": bool(dmat.yellow_wake_flag[stk_i]), "diff": 0.0},
+                    {"rule": "OBV>=MAOBV_prev", "ok": bool(dmat.obv_above_maobv_prev[stk_i]), "actual": bool(dmat.obv_above_maobv_prev[stk_i]), "diff": 0.0},
+                ]
+
+                n_stk = len(codes)
+                px_mat = snap["prices"]
+                rv_mat = snap.get("raw_vol") if snap.get("raw_vol") is not None else np.zeros_like(px_mat)
+                ra_mat = snap.get("raw_amt") if snap.get("raw_amt") is not None else np.zeros_like(px_mat)
+                vw_mat = snap.get("vwap_today")
+                vb_mat = snap.get("vwap_bias_stock") if snap.get("vwap_bias_stock") is not None else np.zeros_like(px_mat)
+                dp_mat = snap.get("day_pct_stock")
+
+                cum_v = np.zeros(n_stk, dtype=np.float64)
+                cum_a = np.zeros(n_stk, dtype=np.float64)
+                v15_ring = np.zeros((15, n_stk), dtype=np.float64)
+                v15_sum = np.zeros(n_stk, dtype=np.float64)
+                v15_pos = 0
+                mkt_v15_hist: List[float] = []
+                rvb_hist: List[np.ndarray] = []
+                rdp_hist: List[np.ndarray] = []
+                obv = np.zeros(n_stk, dtype=np.float64)
+                obv_ring = np.zeros((30, n_stk), dtype=np.float64)
+                obv_sum = np.zeros(n_stk, dtype=np.float64)
+                obv_pos = 0
+                obv_cnt = 0
+                prev_px = np.zeros(n_stk, dtype=np.float32)
+                day_hi = np.zeros(n_stk, dtype=np.float32)
+                day_lo = np.full(n_stk, np.inf, dtype=np.float32)
+                kt = KineticSequenceTracker(n_stk)
+
+                timeline_rows: List[Dict[str, Any]] = []
+                for s in range(0, lat + 1):
+                    m_val = int(MINUTES[s]) if s < len(MINUTES) else 600
+                    hhmm = (m_val // 60) * 100 + (m_val % 60)
+                    p_s = np.asarray(px_mat[s], dtype=np.float32)
+                    fin = np.isfinite(p_s) & (p_s > 0.0)
+                    v_s = np.where(np.isfinite(rv_mat[s]) & (rv_mat[s] > 0.0), rv_mat[s], 0.0).astype(np.float64)
+                    a_s = np.where(np.isfinite(ra_mat[s]) & (ra_mat[s] > 0.0), ra_mat[s], 0.0).astype(np.float64)
+                    cum_v += v_s
+                    cum_a += np.where(a_s > 0.0, a_s, np.where(fin & (v_s > 0.0), p_s * v_s, 0.0))
+                    old_v15 = v15_ring[v15_pos]
+                    v15_sum = v15_sum - old_v15 + v_s
+                    v15_ring[v15_pos] = v_s
+                    v15_pos = (v15_pos + 1) % 15
+                    mkt_v15_hist.append(float(np.sum(v15_sum)))
+
+                    hp = fin & (prev_px > 0.0)
+                    obv += np.where(hp & (p_s > prev_px), v_s, np.where(hp & (p_s < prev_px), -v_s, 0.0))
+                    prev_px = np.where(fin, p_s, prev_px)
+                    obv_sum = obv_sum - obv_ring[obv_pos] + obv
+                    obv_ring[obv_pos] = obv
+                    obv_pos = (obv_pos + 1) % 30
+                    obv_cnt = min(30, obv_cnt + 1)
+                    maobv = obv_sum / max(1, obv_cnt)
+                    day_hi = np.where(fin, np.maximum(day_hi, p_s), day_hi)
+                    day_lo = np.where(fin, np.minimum(day_lo, p_s), day_lo)
+
+                    if hhmm < 940 or hhmm > 1457:
+                        continue
+                    vb_s = np.asarray(vb_mat[s], dtype=np.float32)
+                    vw_s = np.asarray(vw_mat[s], dtype=np.float32) if vw_mat is not None else p_s
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        dp_calc = np.where(fin & (dmat.prev_close > 0.0), (p_s / dmat.prev_close - 1.0) * 100.0, np.nan).astype(np.float32)
+                    dp_s = np.where(np.isfinite(dp_mat[s]), dp_mat[s], dp_calc).astype(np.float32) if dp_mat is not None else dp_calc
+
+                    prev_m15 = mkt_v15_hist[-16] if len(mkt_v15_hist) >= 16 else mkt_v15_hist[0]
+                    w_sn = compute_market_water_slot(
+                        cum_vol=cum_v, cum_amt=cum_a, vol_15m=v15_sum, mkt_vol_15m_prev=prev_m15,
+                        avg_vol_5d=dmat.avg_vol_5d, dp_s=dp_s, valid_mask=fin, hhmm_int=hhmm,
+                        work_ratio=_work_time_ratio_from_hhmm(hhmm),
+                    )
+                    cs_at = compute_compact_sector_attribution_slot(
+                        snap, s, stock_water_conc=w_sn.stock_water_conc, stock_dp=dp_s, stock_vb=vb_s,
+                    )
+                    prvb = rvb_hist[-30] if len(rvb_hist) >= 30 else (rvb_hist[0] if rvb_hist else None)
+                    prdp = rdp_hist[-30] if len(rdp_hist) >= 30 else (rdp_hist[0] if rdp_hist else None)
+                    rc = compute_cross_sectional_race_vec(
+                        dp_s=dp_s, vb_s=vb_s, stock_water_conc=w_sn.stock_water_conc,
+                        valid_mask=fin, in_pool=pmasks["in_pool"], water_snap=w_sn,
+                        prev_rank_vb_30m=prvb, prev_rank_dp_30m=prdp,
+                    )
+                    rvb_hist.append(rc["rank_vb_pct"])
+                    rdp_hist.append(rc["rank_dp_pct"])
+                    if len(rvb_hist) > 32:
+                        rvb_hist.pop(0)
+                    if len(rdp_hist) > 32:
+                        rdp_hist.pop(0)
+
+                    rng = np.maximum(day_hi - np.where(np.isfinite(day_lo), day_lo, day_hi), 1e-6)
+                    cp_s = np.where(fin & np.isfinite(day_lo), (p_s - np.where(np.isfinite(day_lo), day_lo, p_s)) / rng, 0.5).astype(np.float32)
+                    k_res = kt.step(
+                        slot=s, hhmm_int=hhmm, px=p_s, vw=vw_s,
+                        v3=np.zeros(n_stk, dtype=np.float32), v5=np.zeros(n_stk, dtype=np.float32),
+                        obv=obv, maobv=maobv, close_pos=cp_s, regime=np.zeros(n_stk, dtype=np.int8),
+                        rank_dp_pct=rc["rank_dp_pct"], rank_vb_pct=rc["rank_vb_pct"],
+                        delta_rank_vb_30m=rc["delta_rank_vb_30m"], delta_rank_dp_30m=rc["delta_rank_dp_30m"],
+                        stock_water_conc=w_sn.stock_water_conc, pool_excess_dp=rc["pool_excess_dp"],
+                        counter_ebb_bonus=rc["counter_ebb_bonus"], in_pool=pmasks["in_pool"],
+                        is_yellow_wake=pmasks["is_yellow_wake"], washout_days=pmasks["washout_days"],
+                        bias20_prev_pct=dmat.bias20_prev_pct, compact_fs=cs_at["best_compact_fs"],
+                    )
+
+                    if hhmm in check_hhmms or any(abs(hhmm - t) == 1 for t in check_hhmms):
+                        if timeline_rows and abs(hhmm - timeline_rows[-1]["hhmm_int"]) <= 2:
+                            continue
+                        top3_sec = get_top3_compact_sectors_for_stock(snap, stk_i, cs_at["sec_compact_fs"])
+                        pool_idx = np.flatnonzero(pmasks["in_pool"] & fin)
+                        top3_peers = []
+                        if len(pool_idx):
+                            p_ord = pool_idx[np.argsort(-rc["pool_rank_pct"][pool_idx])[:3]]
+                            for pi in p_ord.tolist():
+                                top3_peers.append(f"{codes[pi]}({float(dp_s[pi]) if np.isfinite(dp_s[pi]) else 0:+.1f}%)")
+                        timeline_rows.append({
+                            "hhmm": f"{m_val // 60:02d}:{m_val % 60:02d}",
+                            "hhmm_int": hhmm,
+                            "wave": w_sn.wave_label,
+                            "mkt_up": w_sn.mkt_up_ratio,
+                            "mkt_norm_vr": w_sn.mkt_water_norm_vr,
+                            "mkt_accel": w_sn.mkt_water_accel,
+                            "pool_up": rc["pool_up_ratio"],
+                            "pool_med_dp": rc["pool_med_dp"],
+                            "pool_top3": top3_peers,
+                            "px": round(float(p_s[stk_i]), 2) if np.isfinite(p_s[stk_i]) else 0.0,
+                            "dp": round(float(dp_s[stk_i]), 2) if np.isfinite(dp_s[stk_i]) else 0.0,
+                            "vb": round(float(vb_s[stk_i]), 2) if np.isfinite(vb_s[stk_i]) else 0.0,
+                            "rank_dp": round(float(rc["rank_dp_pct"][stk_i]), 1),
+                            "rank_vb": round(float(rc["rank_vb_pct"][stk_i]), 1),
+                            "d_rank_vb": round(float(rc["delta_rank_vb_30m"][stk_i]), 1),
+                            "water_conc": round(float(w_sn.stock_water_conc[stk_i]), 2),
+                            "k_label": KINETIC_LABELS.get(int(k_res["state"][stk_i]), ""),
+                            "k_score": round(float(k_res["horse_race_score"][stk_i]), 1),
+                            "first_mover": int(k_res["first_mover_order"][stk_i]),
+                            "top3_compact_themes": [f"{nm}({sc:.0f})" for nm, sc, _gi in top3_sec],
+                        })
+
+                day_records.append({
+                    "day": ds,
+                    "breadth": breadth_by_day.get(ds) or {},
+                    "trigger_break_px": round(float(dmat.trigger_break_px[stk_i]), 2),
+                    "stop_px": round(float(dmat.stop_px[stk_i]), 2),
+                    "tp1_px": round(float(dmat.tp1_px[stk_i]), 2),
+                    "gate_checks": gate_checks,
+                    "timeline": timeline_rows,
+                })
+
+            payload = {
+                "code": code6,
+                "name": stock_name,
+                "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "live_alerts": live_alerts,
+                "days": day_records,
+            }
+            json_p = base / f"stock_forensic_{code6}_{last_d}.json"
+            md_p = base / f"stock_forensic_{code6}_{last_d}.md"
+            tmp_j = json_p.with_suffix(".json.tmp")
+            tmp_j.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp_j), str(json_p))
+
+            md_lines = [
+                f"# 全链路因果取证审计：{code6} {stock_name} ({payload['generated_at']})",
+                "",
+                f"- 覆盖交易日：`{[d['day'] for d in day_records]}`",
+                f"- 关联实盘报警日志：`{len(live_alerts)}` 条",
+                "",
+            ]
+            if live_alerts:
+                md_lines.append("## 实盘报警记录")
+                for ln in live_alerts:
+                    md_lines.append(f"- {ln}")
+                md_lines.append("")
+
+            for dr in day_records:
+                bd = dr["breadth"]
+                md_lines.append(
+                    f"## {dr['day']} (上涨占比 `{bd.get('up_ratio_pct', 0):.1f}%` | 均涨跌 `{bd.get('avg_dp_pct', 0):+.2f}%` | "
+                    f"预埋突破 `{dr['trigger_break_px']:.2f}` / 止损 `{dr['stop_px']:.2f}` / 止盈 `{dr['tp1_px']:.2f}`)"
+                )
+                md_lines.append("### 盘前「差一点」逐项门控审计")
+                md_lines.append("| 门控项 | 通过 | 实测值 | 距阈值差值 |")
+                md_lines.append("|---|---|---:|---:|")
+                for g in dr["gate_checks"]:
+                    md_lines.append(f"| {g['rule']} | {'✅' if g['ok'] else '❌'} | {g['actual']} | {g['diff']} |")
+                md_lines.append("")
+                if dr["timeline"]:
+                    md_lines.append("### 盘中水量 × 观察池同侪 × 赛马动能 × 紧凑题材轨迹")
+                    md_lines.append("| 时间 | 波次 | 水量VR | 池内Up%/中位 | 价格(涨跌%/VB%) | RankDP/VB(Δ30m) | 吸水 | 动能(分/顺位) | Top-3紧凑题材 | 同期池内Top3 |")
+                    md_lines.append("|---|---|---:|---|---|---|---|---|---|---|")
+                    for r in dr["timeline"]:
+                        md_lines.append(
+                            f"| {r['hhmm']} | {r['wave']} | {r['mkt_norm_vr']:.2f}x | {r['pool_up']:.0f}%/{r['pool_med_dp']:+.2f}% | "
+                            f"{r['px']:.2f}({r['dp']:+.2f}%/{r['vb']:+.2f}%) | {r['rank_dp']:.1f}/{r['rank_vb']:.1f}({r['d_rank_vb']:+.1f}) | "
+                            f"{r['water_conc']:.2f}x | {r['k_label']}({r['k_score']:.0f}/#{r['first_mover']}) | "
+                            f"{' · '.join(r['top3_compact_themes'])} | {' '.join(r['pool_top3'])} |"
+                        )
+                    md_lines.append("")
+
+            tmp_m = md_p.with_suffix(".md.tmp")
+            tmp_m.write_text("\n".join(md_lines), encoding="utf-8")
+            os.replace(str(tmp_m), str(md_p))
+            out_summary[code6] = {"name": stock_name, "md_path": str(md_p), "json_path": str(json_p), "days": len(day_records), "live_alerts": len(live_alerts)}
+        return out_summary

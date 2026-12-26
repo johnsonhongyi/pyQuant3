@@ -49,8 +49,9 @@ def main() -> int:
     parser.add_argument("--slot-step", type=int, default=1, help="分钟采样步长")
     parser.add_argument("--out-dir", default="", help="报告输出目录")
     parser.add_argument("--no-export", action="store_true", help="不落盘报告")
-    parser.add_argument("--ablation", action="store_true", default=True, help="运行 7 组策略消融对比（默认开启）")
+    parser.add_argument("--ablation", action="store_true", default=True, help="运行 8 组策略消融对比（默认开启）")
     parser.add_argument("--single", action="store_true", help="仅运行单模式基线回测")
+    parser.add_argument("--diagnose", default="", help="逗号分隔的目标股代码（如 002645,002235,002415），输出全链路取证审计报告")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -125,8 +126,10 @@ def main() -> int:
         print(f"  {ds}: 上涨占比={bd['up_ratio_pct']:4.1f}%  均涨跌={bd['avg_dp_pct']:+5.2f}%  中位数={bd['med_dp_pct']:+5.2f}%")
 
     print(
-        f"\n================ 7 组策略消融并排对比 (分时方向单帧 avg/p95: "
-        f"{ab['avg_frame_regime_ms']:.3f}ms / {ab['p95_frame_regime_ms']:.3f}ms | 总耗时 {ab['total_elapsed_sec']:.2f}s) ================"
+        f"\n================ 8 组策略消融并排对比 (分时方向单帧 avg/p95: "
+        f"{ab['avg_frame_regime_ms']:.3f}ms / {ab['p95_frame_regime_ms']:.3f}ms | "
+        f"V3水量赛马动能 avg/p95: {ab.get('avg_v3_frame_ms', 0):.3f}ms / {ab.get('p95_v3_frame_ms', 0):.3f}ms | "
+        f"总耗时 {ab['total_elapsed_sec']:.2f}s) ================"
     )
     print(f"{'方案':22s} {'样本':>5s} {'日均':>5s} {'胜率%':>6s} {'盈亏比':>6s} {'均盈%':>8s} {'超额%':>8s} {'均赢%':>7s} {'均亏%':>7s} {'T1开%':>7s} {'T1高%':>7s} {'涨停%':>6s}")
     for label, v in ab["summary_table"].items():
@@ -161,6 +164,18 @@ def main() -> int:
     if not args.no_export:
         md_p, json_p = bt.export_ablation_report(ab, out_dir=args.out_dir or None)
         print(f"\n消融报告已导出:\n  MD  : {md_p}\n  JSON: {json_p}")
+
+    if args.diagnose:
+        diag_codes = [c.strip() for c in args.diagnose.split(",") if c.strip()]
+        if diag_codes:
+            print(f"\n[取证] 生成全链路因果取证审计报告: {diag_codes} ...")
+            diag_res = bt.diagnose_stock_timeline(
+                cache, cube, diag_codes, days=days,
+                snaps_bundle=ab.get("_snaps_bundle"),
+                out_dir=args.out_dir or None,
+            )
+            for c6, info in diag_res.items():
+                print(f"  {c6} {info['name']}: days={info['days']} alerts={info['live_alerts']} -> {info['md_path']}")
     return 0
 
 
