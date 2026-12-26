@@ -2589,3 +2589,60 @@ def test_stock_catch_table_sorting_all_modes_and_persistence(tmp_path):
         assert reopened.model._sort_order == Qt.SortOrder.DescendingOrder
     finally:
         reopened.close()
+
+
+def test_v3_backtest_verify_dialog_renders_ablation_and_jumps():
+    """验证 V3BacktestVerifyDialog 正确解析 summary_table / BacktestTradeRecord 字段并支持双击跳转潮汐槽位。"""
+    from PyQt6.QtWidgets import QApplication
+    from ats.fusion.daily_position_matrix import DailyHistoryCube
+    from ats.fusion.replay import load_minute_cache
+    from ats.ui.market_tide_stock_catch import V3BacktestVerifyDialog
+
+    assert callable(load_minute_cache)
+    assert hasattr(DailyHistoryCube, "from_hdf5")
+
+    _app = QApplication.instance() or QApplication([])
+    dlg = V3BacktestVerifyDialog()
+    jumped = []
+    dlg.jump_requested.connect(lambda d, s, c: jumped.append((d, s, c)))
+    try:
+        mock_res = {
+            "total_elapsed_sec": 3.4,
+            "best_label": "V3_POOL_SURGE_LOCK",
+            "signal_days": ["2026-12-22", "2026-12-24"],
+            "summary_table": {
+                "V0_BASELINE": {
+                    "count": 100, "avg_per_day": 50.0, "win_rate_pct": 25.0,
+                    "profit_factor": 0.45, "avg_net_pnl_pct": -0.8, "alpha_vs_mkt_pct": -0.2,
+                    "avg_t1_high_pct": 0.9, "t1_limit_up_rate": 0.5,
+                },
+                "V3_POOL_SURGE_LOCK": {
+                    "count": 40, "avg_per_day": 20.0, "win_rate_pct": 43.0,
+                    "profit_factor": 1.05, "avg_net_pnl_pct": 0.043, "alpha_vs_mkt_pct": 0.232,
+                    "avg_t1_high_pct": 1.75, "t1_limit_up_rate": 2.5,
+                },
+            },
+            "variants": {
+                "V0_BASELINE": {"trades": []},
+                "V3_POOL_SURGE_LOCK": {
+                    "trades": [{
+                        "signal_date": "2026-12-24", "entry_hhmm": "14:55",
+                        "code": "002645", "name": "华宏科技", "escape_type": "E1_SHAKEOUT",
+                        "sector_name": "稀土永磁", "entry_price": 12.31, "net_wave_pnl_pct": 9.85,
+                    }],
+                },
+            },
+        }
+        dlg._on_done(mock_res)
+        assert dlg.tbl_variants.rowCount() == 2
+        assert "V3_POOL_SURGE_LOCK" in dlg.tbl_variants.item(1, 0).text()
+        assert dlg.tbl_variants.item(1, 3).text() == "1.05"
+        assert dlg.tbl_trades.rowCount() == 1
+        assert dlg.tbl_trades.item(0, 2).text() == "002645"
+        dlg._on_trade_double_clicked(0, 0)
+        assert len(jumped) == 1
+        assert jumped[0][0] == "2026-12-24"
+        assert jumped[0][1] > 200
+        assert jumped[0][2] == "002645"
+    finally:
+        dlg.close()

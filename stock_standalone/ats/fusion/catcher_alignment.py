@@ -2626,7 +2626,7 @@ class CatcherAlignmentEngine:
                     dpm = DailyPositionMatrix.load_npz(npz_path)
                     self.set_daily_position_matrix(d_str, dpm)
                     return
-                cube = DailyHistoryCube.from_h5()
+                cube = DailyHistoryCube.from_hdf5(None, max_days=80)
                 if cube is not None and getattr(cube, "codes", None):
                     target_codes = codes_snap if codes_snap else tuple(cube.codes)
                     dpm = cube.slice_for_day(target_codes, d_str)

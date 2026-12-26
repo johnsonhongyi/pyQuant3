@@ -8,7 +8,10 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from PyQt6.QtCore import QAbstractTableModel, QByteArray, QModelIndex, QObject, QPoint, QRect, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QGuiApplication
-from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy, QTableView, QVBoxLayout
+from PyQt6.QtWidgets import (
+    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
+    QPushButton, QSizePolicy, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
+)
 
 from ats.fusion.market_tide import minute_label
 from ats.fusion.tide_discovery import TIDE_CONFIRMED_LABEL, stock_catch_timeline, tide_voice_played_at
@@ -2098,7 +2101,22 @@ def transfer_stock_to_follow_manager(
     return pos
 
 
+def _hhmm_to_tide_slot(hhmm: str) -> int:
+    s = str(hhmm or '').strip()
+    if ':' not in s:
+        return 0
+    try:
+        hh, mm = s.split(':', 1)
+        m_val = int(hh) * 60 + int(mm)
+        from ats.fusion.market_tide import MINUTES
+        hits = np.flatnonzero(np.asarray(MINUTES) >= m_val)
+        return int(hits[0]) if len(hits) else max(0, len(MINUTES) - 1)
+    except Exception:
+        return 0
+
+
 class _V3BtSignals(QObject):
+    progress = pyqtSignal(str)
     done = pyqtSignal(object)
     failed = pyqtSignal(str)
 
@@ -2111,39 +2129,62 @@ class _V3BtJob(QRunnable):
 
     def run(self):
         try:
-            import pickle
             from pathlib import Path
             from ats.fusion.daily_position_matrix import DailyHistoryCube
+            from ats.fusion.replay import load_minute_cache
             from ats.fusion.tide_pendulum_backtest import RollingMultiDayBacktester, discover_cache_days
             from JohnsonUtil import commonTips as cct
             from sys_utils import safe_resolve_path
-            pkl_p = Path(safe_resolve_path(str(cct.get_ramdisk_path("minute_kline_cache.pkl") or "")))
+
+            raw_pkl = str(cct.get_ramdisk_path("minute_kline_cache.pkl") or "")
+            pkl_p = Path(safe_resolve_path(raw_pkl)) if raw_pkl else Path(r"G:\minute_kline_cache.pkl")
+            if not pkl_p.is_file() and Path(r"G:\minute_kline_cache.pkl").is_file():
+                pkl_p = Path(r"G:\minute_kline_cache.pkl")
             if not pkl_p.is_file():
                 raise FileNotFoundError(f"未找到分钟缓存: {pkl_p}")
-            with open(pkl_p, "rb") as f:
-                cache = pickle.load(f)
-            daily_cube = DailyHistoryCube.from_h5()
-            days = discover_cache_days(cache)[-max(2, self._days_n):]
-            res = RollingMultiDayBacktester().run_ablation_suite(cache, daily_cube, days=days)
+
+            self._signals.progress.emit(f"⏳ [1/3] 加载分钟缓存: {pkl_p.name} ...")
+            cache = load_minute_cache(str(pkl_p))
+            all_days = discover_cache_days(cache)
+            if len(all_days) < 2:
+                raise ValueError(f"可用完整交易日不足 2 日: {all_days}")
+            days = all_days[-max(2, self._days_n):]
+
+            self._signals.progress.emit(f"⏳ [2/3] 加载日线立方体 ({len(days)}日: {days[0]}..{days[-1]}) ...")
+            daily_cube = DailyHistoryCube.from_hdf5(None, max_days=80)
+            daily_cube.append_or_synthesize_from_minute_cache(cache, target_days=None)
+
+            self._signals.progress.emit(f"⏳ [3/3] 执行零未来消融回测 ({len(days)}日) ...")
+            res = RollingMultiDayBacktester().run_ablation_suite(
+                cache,
+                daily_cube,
+                days=days,
+                progress_cb=lambda m: self._signals.progress.emit(f"⏳ {m}"),
+            )
             self._signals.done.emit(res)
         except Exception as exc:
             self._signals.failed.emit(str(exc))
 
 
 class V3BacktestVerifyDialog(QDialog):
-    """非阻塞后台 V3 回测验证面板：同屏对比 V3/V8/V10 并支持点击成交行跳转潮汐对应交易日/槽位。"""
+    """非阻塞后台 V3 回测验证面板：同屏对比 8 组消融方案并支持双击成交行跳转潮汐对应交易日/槽位。"""
 
     jump_requested = pyqtSignal(str, int, str)
+
+    _VAR_HEADERS = ('策略方案', '样本(日均)', '胜率%', '盈亏比PF', '扣费均盈%', '相对超额%', 'T+1最高均%', '涨停%')
+    _TRD_HEADERS = ('信号日', '时间', '代码', '名称', '原型', '板块', '进场价', '扣费盈亏%')
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle('📊 潮汐钟摆 V3 回测验证')
-        self.resize(780, 420)
+        self.resize(860, 520)
         self._running = False
         self._signals = _V3BtSignals(self)
         self._signals.done.connect(self._on_done)
         self._signals.failed.connect(self._on_failed)
-        self._trades: List[dict] = []
+        self._variants_data: Dict[str, dict] = {}
+        self._variant_keys: List[str] = []
+        self._trades: List[Any] = []
 
         lay = QVBoxLayout(self)
         bar = QHBoxLayout()
@@ -2151,18 +2192,37 @@ class V3BacktestVerifyDialog(QDialog):
         self.btn_run.clicked.connect(lambda: self.run_backtest(5))
         self.btn_run8 = QPushButton('▶ 运行近 8 日回测')
         self.btn_run8.clicked.connect(lambda: self.run_backtest(8))
-        self.lbl_state = QLabel('点击运行在后台线程执行严格零未来回测验证')
+        self.lbl_state = QLabel('点击运行在后台线程执行严格零未来回测验证（Zstd 自动解压）')
+        self._signals.progress.connect(self.lbl_state.setText)
         bar.addWidget(self.btn_run)
         bar.addWidget(self.btn_run8)
         bar.addWidget(self.lbl_state, 1)
         lay.addLayout(bar)
 
-        self.tbl_summary = QTableView()
-        self.tbl_summary.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
-        self.tbl_summary.verticalHeader().hide()
-        self.summary_label = QLabel('尚未运行回测')
-        self.summary_label.setWordWrap(True)
-        lay.addWidget(self.summary_label)
+        self.tbl_variants = QTableWidget(0, len(self._VAR_HEADERS))
+        self.tbl_variants.setHorizontalHeaderLabels(list(self._VAR_HEADERS))
+        self.tbl_variants.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_variants.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_variants.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_variants.verticalHeader().hide()
+        self.tbl_variants.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_variants.horizontalHeader().setStretchLastSection(True)
+        self.tbl_variants.currentCellChanged.connect(lambda r, _c, _pr, _pc: self._show_trades_for_row(r))
+        lay.addWidget(self.tbl_variants, 4)
+
+        self.lbl_trades_hint = QLabel('成交流水（双击任意行直接跳转潮汐 3D 对应交易日与分钟槽位）')
+        lay.addWidget(self.lbl_trades_hint)
+
+        self.tbl_trades = QTableWidget(0, len(self._TRD_HEADERS))
+        self.tbl_trades.setHorizontalHeaderLabels(list(self._TRD_HEADERS))
+        self.tbl_trades.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_trades.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_trades.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_trades.verticalHeader().hide()
+        self.tbl_trades.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_trades.horizontalHeader().setStretchLastSection(True)
+        self.tbl_trades.cellDoubleClicked.connect(self._on_trade_double_clicked)
+        lay.addWidget(self.tbl_trades, 5)
 
     def run_backtest(self, days_n: int = 5):
         if self._running:
@@ -2170,28 +2230,103 @@ class V3BacktestVerifyDialog(QDialog):
         self._running = True
         self.btn_run.setEnabled(False)
         self.btn_run8.setEnabled(False)
-        self.lbl_state.setText(f'⏳ 后台运行近 {days_n} 日 V3/V8/V10 零未来回测中...')
+        self.lbl_state.setText(f'⏳ 后台运行近 {days_n} 日 V3 消融回测中...')
         QThreadPool.globalInstance().start(_V3BtJob(days_n, self._signals))
 
     def _on_done(self, res: dict):
         self._running = False
         self.btn_run.setEnabled(True)
         self.btn_run8.setEnabled(True)
-        self.lbl_state.setText('✅ 回测完成（严格零未来因果）')
-        tbl = (res or {}).get('summary_table') or res or {}
-        lines = []
-        for k, v in tbl.items():
-            if isinstance(v, dict):
-                pf = v.get('profit_factor', v.get('pf'))
-                if pf is None:
-                    continue
-                lines.append(
-                    f"{k}: 样本{v.get('total_trades', v.get('trades', 0))} | "
-                    f"胜率{float(v.get('win_rate_pct', v.get('win_rate', 0))):.1f}% | "
-                    f"PF={float(pf):.2f} | 均盈{float(v.get('avg_net_pct', 0)):+.2f}% | "
-                    f"超额{float(v.get('alpha_vs_mkt_pct', 0)):+.2f}%"
-                )
-        self.summary_label.setText('\n'.join(lines) if lines else str(res))
+        elapsed = float((res or {}).get('total_elapsed_sec') or 0.0)
+        best = str((res or {}).get('best_label') or '')
+        sig_days = (res or {}).get('signal_days') or ()
+        d_txt = f"{sig_days[0]}..{sig_days[-1]}" if sig_days else ''
+        self.lbl_state.setText(f"✅ 回测完成（{d_txt} · {elapsed:.1f}s · 最优 {best} · 严格零未来因果）")
+
+        tbl = (res or {}).get('summary_table') or {}
+        self._variants_data = dict((res or {}).get('variants') or {})
+        self._variant_keys = [str(k) for k in tbl.keys()]
+        self.tbl_variants.setRowCount(len(self._variant_keys))
+        select_row = 0
+        for row_i, k in enumerate(self._variant_keys):
+            v = tbl.get(k) or {}
+            if k == best:
+                select_row = row_i
+            cnt = int(v.get('count', v.get('total_trades', 0)) or 0)
+            apd = float(v.get('avg_per_day', 0.0) or 0.0)
+            wr = float(v.get('win_rate_pct', 0.0) or 0.0)
+            pf = float(v.get('profit_factor', 0.0) or 0.0)
+            avg_pnl = float(v.get('avg_net_pnl_pct', 0.0) or 0.0)
+            alpha = float(v.get('alpha_vs_mkt_pct', 0.0) or 0.0)
+            t1_hi = float(v.get('avg_t1_high_pct', 0.0) or 0.0)
+            lu_r = float(v.get('t1_limit_up_rate', 0.0) or 0.0)
+            label_disp = f"★ {k}" if k == best else k
+            cells = (
+                label_disp,
+                f"{cnt} ({apd:.1f}/d)",
+                f"{wr:.1f}%",
+                f"{pf:.2f}",
+                f"{avg_pnl:+.3f}%",
+                f"{alpha:+.3f}%",
+                f"{t1_hi:+.2f}%",
+                f"{lu_r:.1f}%",
+            )
+            for col_i, txt in enumerate(cells):
+                it = QTableWidgetItem(txt)
+                if col_i > 0:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if k == best:
+                    it.setForeground(QColor('#fbbf24'))
+                elif col_i in (4, 5):
+                    it.setForeground(QColor('#ff5c5c' if (avg_pnl if col_i == 4 else alpha) > 0 else '#22c55e'))
+                self.tbl_variants.setItem(row_i, col_i, it)
+        if self._variant_keys:
+            self.tbl_variants.selectRow(select_row)
+            self._show_trades_for_row(select_row)
+
+    def _show_trades_for_row(self, row_i: int):
+        if not (0 <= row_i < len(self._variant_keys)):
+            self._trades = []
+            self.tbl_trades.setRowCount(0)
+            return
+        key = self._variant_keys[row_i]
+        v_res = self._variants_data.get(key) or {}
+        raw_trades = list(v_res.get('trades') or ())[:200]
+        self._trades = raw_trades
+        self.lbl_trades_hint.setText(f"成交流水 · {key}（共 {len(v_res.get('trades') or ())} 笔，展示前 {len(raw_trades)} 笔 · 双击跳转潮汐对应时刻）")
+        self.tbl_trades.setRowCount(len(raw_trades))
+        for ri, tr in enumerate(raw_trades):
+            getf = (tr.get if isinstance(tr, dict) else (lambda k, d='': getattr(tr, k, d)))
+            pnl = float(getf('net_wave_pnl_pct', 0.0) or 0.0)
+            cells = (
+                str(getf('signal_date', '')),
+                str(getf('entry_hhmm', '')),
+                str(getf('code', '')),
+                str(getf('name', '')),
+                str(getf('escape_type', '')),
+                str(getf('sector_name', '')),
+                f"{float(getf('entry_price', 0.0) or 0.0):.2f}",
+                f"{pnl:+.2f}%",
+            )
+            for ci, txt in enumerate(cells):
+                it = QTableWidgetItem(txt)
+                if ci != 3:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if ci == 7:
+                    it.setForeground(QColor('#ff5c5c' if pnl > 0 else '#22c55e'))
+                self.tbl_trades.setItem(ri, ci, it)
+
+    def _on_trade_double_clicked(self, row_i: int, _col_i: int):
+        if not (0 <= row_i < len(self._trades)):
+            return
+        tr = self._trades[row_i]
+        getf = (tr.get if isinstance(tr, dict) else (lambda k, d='': getattr(tr, k, d)))
+        day = str(getf('signal_date', '') or '')
+        hhmm = str(getf('entry_hhmm', '') or '')
+        code = str(getf('code', '') or '').zfill(6)
+        slot = _hhmm_to_tide_slot(hhmm)
+        if day and code:
+            self.jump_requested.emit(day, slot, code)
 
     def _on_failed(self, err: str):
         self._running = False
