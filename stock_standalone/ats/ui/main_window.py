@@ -2193,6 +2193,8 @@ class ATSMainWindow(QMainWindow):
                     res.get("stock_transitions", ()),
                     engine,
                     ebb_events=res.get("ebb_events", ()),
+                    ecology_handoff_events=res.get("ecology_handoff_events", ()),
+                    v3_kinetic_events=res.get("v3_kinetic_events", ()),
                     parent=self,
                 )
                 broadcaster.tick_hot_rank_broadcast(engine, parent=self)

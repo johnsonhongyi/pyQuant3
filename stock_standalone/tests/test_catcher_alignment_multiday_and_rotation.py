@@ -2336,3 +2336,66 @@ def test_catcher_alignment_replay_v3_and_linkage_badge(tmp_path):
     assert view["rows"][0]["code"] == "000000"
     assert view["rows"][0]["compact_sector"] == "稀土永磁"
     assert view["rows"][0]["trigger_break_px"] == pytest.approx(10.6, abs=0.01)
+
+
+def test_catcher_broadcaster_and_alert_notifier_v3_ecology_and_kinetic_routing(tmp_path):
+    """M2 门禁：生态接替与 K1/K2/K4 动能信号正确走纯中文播报、冷却去重与 AlertNotifier 潮汐路由。"""
+    from ats.fusion.catcher_broadcaster import CatcherBroadcaster
+
+    dispatched = []
+
+    class _FakeNotifier:
+        _notify_queue = ()
+
+        def notify_special_signal(self, **kwargs):
+            dispatched.append(dict(kwargs))
+            return {"accepted": True, "source": kwargs.get("source"), "code": kwargs.get("code")}
+
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "m2.json"), persist_enabled=False)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    bc = CatcherBroadcaster(notifier_provider=lambda: _FakeNotifier(), bypass_session_check=True)
+    now_ts = time.time()
+
+    handoff_evts = [{
+        "type": "ECOLOGY_HANDOFF",
+        "day": "2026-12-25",
+        "new_sector": "稀土永磁",
+        "ebbing_sectors": ["光通信"],
+        "new_compact_fs": 65.0,
+        "water_conc": 2.4,
+        "lead_code": "002645",
+    }]
+    kin_evts = [{
+        "kind": "V3_K2_CHARGE",
+        "code": "002645",
+        "name": "华宏科技",
+        "compact_sector": "稀土永磁",
+        "compact_fs": 65.0,
+        "rank_dp_pct": 98.0,
+        "rank_vb_pct": 96.0,
+        "water_conc": 4.5,
+        "trigger_break_px": 12.43,
+        "stop_px": 11.73,
+        "vwap_bias": 1.2,
+    }]
+
+    sent1 = bc.process_updates(
+        [], [], eng,
+        ecology_handoff_events=handoff_evts,
+        v3_kinetic_events=kin_evts,
+        now=now_ts,
+    )
+    assert len(sent1) == 2
+    sources = {r["source"] for r in dispatched}
+    assert sources == {"潮汐生态接替", "潮汐钟摆V3"}
+    assert any("新生态接替" in r["reason"] and "稀土永磁" in r["reason"] for r in dispatched)
+    assert any("钟摆引领冲关" in r["reason"] and "12.43" in r["reason"] for r in dispatched)
+
+    # 冷却期内重复帧必须抑制，避免刷屏
+    sent2 = bc.process_updates(
+        [], [], eng,
+        ecology_handoff_events=handoff_evts,
+        v3_kinetic_events=kin_evts,
+        now=now_ts + 5.0,
+    )
+    assert sent2 == []

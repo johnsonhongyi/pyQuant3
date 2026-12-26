@@ -57,6 +57,8 @@ class CatcherBroadcaster:
         self._rotation_cursor: int = 0
         self._last_multiday_step: Dict[str, int] = {}
         self._last_ebb_cd: Dict[Tuple[str, str], float] = {}
+        self._last_ecology_cd: Dict[str, float] = {}
+        self._last_v3_kinetic_cd: Dict[Tuple[str, str], float] = {}
         self._channel_counts: Dict[str, int] = {}
         self._last_non_p0_dispatch_ts: float = 0.0
         self._last_any_dispatch_ts: float = 0.0
@@ -94,6 +96,8 @@ class CatcherBroadcaster:
             self._rotation_cursor = 0
             self._last_multiday_step.clear()
             self._last_ebb_cd.clear()
+            self._last_ecology_cd.clear()
+            self._last_v3_kinetic_cd.clear()
             self._channel_counts.clear()
             self._last_non_p0_dispatch_ts = 0.0
             self._last_any_dispatch_ts = 0.0
@@ -200,6 +204,8 @@ class CatcherBroadcaster:
         engine: Optional[CatcherAlignmentEngine] = None,
         *,
         ebb_events: Optional[List[Dict[str, Any]]] = None,
+        ecology_handoff_events: Optional[List[Dict[str, Any]]] = None,
+        v3_kinetic_events: Optional[List[Dict[str, Any]]] = None,
         now: Optional[float] = None,
         parent: Any = None,
         is_force: bool = False,
@@ -248,6 +254,41 @@ class CatcherBroadcaster:
                     record["kind"] = evt_kind
                     self._last_any_dispatch_ts = now_ts
                     self._bump_channel(evt_kind)
+                    sent.append(record)
+
+            # 1.2 Tier 0: V3 新老潮汐生态接替直发（600s/板块冷却）
+            for h_evt in (ecology_handoff_events or ()):
+                new_sec = str(h_evt.get("new_sector") or "").strip()
+                if not new_sec:
+                    continue
+                last_hcd = self._last_ecology_cd.get(new_sec, 0.0)
+                if (now_ts - last_hcd) < 600.0 and not is_force:
+                    self._bump_suppressed("ECOLOGY_HANDOFF")
+                    continue
+                old_list = [str(x) for x in (h_evt.get("ebbing_sectors") or ()) if x][:2]
+                old_txt = "、".join(old_list) if old_list else "老主线"
+                cfs = float(h_evt.get("new_compact_fs") or h_evt.get("compact_fs") or 0.0)
+                wc = float(h_evt.get("water_conc") or 0.0)
+                wc_txt = f"，聚水{wc:.1f}倍" if wc > 0 else ""
+                reason = f"新生态接替，{old_txt}退潮，{new_sec}聚水共振接棒，关注强度{cfs:.0f}{wc_txt} | 仅供人工观察"
+                lead_code = str(h_evt.get("lead_code") or "000001").zfill(6)
+                record = self._dispatch(
+                    code=lead_code,
+                    name=f"新生态接替·{new_sec}",
+                    reason=reason,
+                    score=94.0,
+                    source="潮汐生态接替",
+                    win_rate="生态接替",
+                    parent=parent,
+                    now_ts=now_ts,
+                    is_high_priority=True,
+                    is_force=is_force,
+                )
+                if record is not None:
+                    self._last_ecology_cd[new_sec] = now_ts
+                    record["kind"] = "ECOLOGY_HANDOFF"
+                    self._last_any_dispatch_ts = now_ts
+                    self._bump_channel("ECOLOGY_HANDOFF")
                     sent.append(record)
 
             # 1.5 Tier 0 群体退潮先发，并跨帧记录 600s 内已覆盖板块及成员代码；个股退潮进入候选池排序限流
@@ -427,6 +468,9 @@ class CatcherBroadcaster:
                     )
                     sc_val = 90.0 if item.gradient >= 4 else (87.0 if item.gradient >= 3 else 80.0)
                     tier_r = 1 if item.gradient >= 4 else (2 if item.gradient >= 3 else 3)
+                    v3_b = eng.get_v3_linkage_badge(code) if hasattr(eng, "get_v3_linkage_badge") else {}
+                    if v3_b.get("short_badge"):
+                        reason += f"，钟摆{v3_b['short_badge']}"
                     candidates.append((
                         tier_r, -item.gradient, sealed_flag, -sc_val, -fs,
                         {
@@ -564,6 +608,55 @@ class CatcherBroadcaster:
                     stashed_entry["payload"],
                 ))
 
+            # 2.5 V3 钟摆时间异动动能信号（K1率先冒头 / K2引领冲关 / K4突发异动）纳入统一优先级队列
+            for k_evt in (v3_kinetic_events or ()):
+                if is_post_close:
+                    continue
+                k_code = str(k_evt.get("code") or "").zfill(6)
+                k_kind = str(k_evt.get("kind") or "")
+                if not k_code or k_kind not in ("V3_K1_HEAD_UP", "V3_K2_CHARGE", "V3_K4_IMPULSE"):
+                    continue
+                last_kcd = self._last_v3_kinetic_cd.get((k_code, k_kind), 0.0)
+                if (now_ts - last_kcd) < 900.0 and not is_force:
+                    self._bump_suppressed(k_kind)
+                    continue
+                k_name = str(k_evt.get("name") or k_code)
+                c_sec = str(k_evt.get("compact_sector") or "主线板块")
+                c_fs = float(k_evt.get("compact_fs") or 0.0)
+                rdp = float(k_evt.get("rank_dp_pct") or 0.0)
+                rvb = float(k_evt.get("rank_vb_pct") or 0.0)
+                wc = float(k_evt.get("water_conc") or 0.0)
+                trig = float(k_evt.get("trigger_break_px") or 0.0)
+                stp = float(k_evt.get("stop_px") or 0.0)
+                head_cn = (
+                    "钟摆引领冲关" if k_kind == "V3_K2_CHARGE"
+                    else ("钟摆突发异动" if k_kind == "V3_K4_IMPULSE" else "钟摆率先冒头")
+                )
+                lv_txt = f"，预埋突破{trig:.2f}元止损{stp:.2f}元" if (trig > 0 and stp > 0) else ""
+                reason = (
+                    f"{head_cn}，{k_name}({k_code})，所属紧凑题材{c_sec}强度{c_fs:.0f}，"
+                    f"涨排前{max(1.0, 100.0 - rdp):.0f}%均排前{max(1.0, 100.0 - rvb):.0f}%，"
+                    f"聚水{wc:.1f}倍{lv_txt} | 仅供人工观察"
+                )
+                sc_val = 91.0 if k_kind == "V3_K2_CHARGE" else (89.0 if k_kind == "V3_K4_IMPULSE" else 86.0)
+                tier_r = 1 if k_kind == "V3_K2_CHARGE" else 2
+                candidates.append((
+                    tier_r, -3 if tier_r == 1 else -2, 0, -sc_val, -c_fs,
+                    {
+                        "kind": k_kind,
+                        "code": k_code,
+                        "name": k_name,
+                        "reason": reason,
+                        "score": sc_val,
+                        "source": "潮汐钟摆V3",
+                        "win_rate": head_cn,
+                        "is_high_priority": (tier_r == 1),
+                        "is_ebb": False,
+                        "vwap_bias": float(k_evt.get("vwap_bias") or 0.0),
+                        "mark_ledger": False,
+                    },
+                ))
+
             # 3. 批内按优先级排序 + Top-K 限流 + 同类低优合并 + 跨批全局节流
             if candidates:
                 candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
@@ -673,6 +766,8 @@ class CatcherBroadcaster:
                     )
                     if rec is not None:
                         rec["kind"] = kind
+                        if kind in ("V3_K1_HEAD_UP", "V3_K2_CHARGE", "V3_K4_IMPULSE"):
+                            self._last_v3_kinetic_cd[(payload["code"], kind)] = now_ts
                         code_d = payload["code"]
                         self._pending_buy_candidates.pop(p_key, None)
                         self._last_reject_backoff.pop(p_key, None)

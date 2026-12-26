@@ -383,7 +383,7 @@ def evaluate_signal_quality(
     has_veto = any(kw in reason_s for kw in _HARD_VETO_KEYWORDS)
     if has_veto and not cand.is_holding:
         d_resonance -= 20.0
-    elif state is not None and state.latest_gradient == 0 and cand.gradient == 0 and cand.source in ("潮汐捕手", "多日捕手"):
+    elif state is not None and state.latest_gradient == 0 and cand.gradient == 0 and cand.source in ("潮汐捕手", "多日捕手", "潮汐生态接替", "潮汐钟摆V3"):
         d_resonance -= 10.0
 
     # ② 实证路由胜率分 (0~22)
@@ -860,7 +860,7 @@ class SignalConvergenceHub:
             st.latest_vol_ratio = cand.vol_ratio
         if cand.amount_yuan > 0:
             st.latest_amount_yuan = cand.amount_yuan
-        if cand.gradient > st.latest_gradient or cand.source in ("潮汐捕手", "多日捕手"):
+        if cand.gradient > st.latest_gradient or cand.source in ("潮汐捕手", "多日捕手", "潮汐生态接替", "潮汐钟摆V3"):
             st.latest_gradient = max(0, int(cand.gradient))
         if cand.sector:
             st.latest_sector = str(cand.sector)
