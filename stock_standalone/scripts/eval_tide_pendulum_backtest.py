@@ -49,6 +49,8 @@ def main() -> int:
     parser.add_argument("--slot-step", type=int, default=1, help="分钟采样步长")
     parser.add_argument("--out-dir", default="", help="报告输出目录")
     parser.add_argument("--no-export", action="store_true", help="不落盘报告")
+    parser.add_argument("--ablation", action="store_true", default=True, help="运行 7 组策略消融对比（默认开启）")
+    parser.add_argument("--single", action="store_true", help="仅运行单模式基线回测")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -63,9 +65,53 @@ def main() -> int:
     synth = cube.append_or_synthesize_from_minute_cache(cache, target_days=None)
     print(f"      源={cube.source} 股票={len(cube.codes)} 日期={cube.dates[0]}..{cube.dates[-1]} (分钟补合成={synth}) ({time.perf_counter() - t1:.2f}s)")
 
-    print("[3/3] 执行全市场多日滚动因果回测...")
     bt = RollingMultiDayBacktester()
-    res = bt.run(
+    if args.single:
+        print("[3/3] 执行全市场多日滚动因果回测（单模式基线）...")
+        res = bt.run(
+            cache,
+            cube,
+            days=days,
+            friction_pct=args.friction_pct,
+            hold_max_days=args.hold_days,
+            slot_step=args.slot_step,
+            progress_cb=lambda msg: print(f"      {msg}"),
+        )
+
+        ov = res["overall"]
+        print("\n================ 总体回测结果 ================")
+        print(
+            f"信号日: {res['signal_days']} | 总笔数: {ov['count']} (日均 {ov['avg_per_day']}) | "
+            f"胜率: {ov['win_rate_pct']:.1f}% | 盈亏比(PF): {ov['profit_factor']:.2f} | "
+            f"扣费均盈: {ov['avg_net_pnl_pct']:+.3f}% | 均赢: {ov['avg_win_pct']:+.2f}% | 均亏: {ov['avg_loss_pct']:+.2f}%"
+        )
+        print(
+            f"T+1开盘均: {ov['avg_t1_open_pct']:+.2f}% | T+1最高均: {ov['avg_t1_high_pct']:+.2f}% | "
+            f">=3%: {ov['t1_hit_3pct_rate']:.1f}% | >=5%: {ov['t1_hit_5pct_rate']:.1f}% | 涨停: {ov['t1_limit_up_rate']:.1f}% | "
+            f"单帧逃逸 avg/p95: {ov['avg_frame_escape_ms']:.3f}ms / {ov['p95_frame_escape_ms']:.3f}ms"
+        )
+        _print_table("1. 按逃逸原型", res["by_escape_type"])
+        _print_table("2. 按潮汐板块强度", res["by_sector_fs"])
+        _print_table("3. 按触发时段", res["by_time_bucket"])
+        _print_table("4. 按信号交易日稳定性", res["by_day"])
+        _print_table("5. 三维交叉组合 Top (样本>=5)", dict(list(res["by_combo"].items())[:12]))
+
+        if res["notable_cases"]:
+            print("\n=== 重点关注标杆股 ===")
+            for t in res["notable_cases"]:
+                print(
+                    f"  {t['signal_date']} {t['entry_hhmm']} {t['code']} {t['name']} {t['escape_type']} "
+                    f"({t['score']:.0f}分) 板块={t['sector_name']}(fs={t['sector_fs']:.0f}) "
+                    f"T1高={t['t1_high_pct']:+.2f}% 扣费净盈={t['net_wave_pnl_pct']:+.2f}% 退出={t['exit_rule']}"
+                )
+
+        if not args.no_export:
+            md_p, json_p = bt.export_report(res, out_dir=args.out_dir or None)
+            print(f"\n报告已导出:\n  MD  : {md_p}\n  JSON: {json_p}")
+        return 0
+
+    print("[3/3] 执行全市场多日滚动 7 组策略消融对比...")
+    ab = bt.run_ablation_suite(
         cache,
         cube,
         days=days,
@@ -74,28 +120,38 @@ def main() -> int:
         slot_step=args.slot_step,
         progress_cb=lambda msg: print(f"      {msg}"),
     )
+    print("\n================ 每日全市场涨跌宽度（锚点补齐验证） ================")
+    for ds, bd in ab["breadth_by_day"].items():
+        print(f"  {ds}: 上涨占比={bd['up_ratio_pct']:4.1f}%  均涨跌={bd['avg_dp_pct']:+5.2f}%  中位数={bd['med_dp_pct']:+5.2f}%")
 
-    ov = res["overall"]
-    print("\n================ 总体回测结果 ================")
     print(
-        f"信号日: {res['signal_days']} | 总笔数: {ov['count']} (日均 {ov['avg_per_day']}) | "
-        f"胜率: {ov['win_rate_pct']:.1f}% | 盈亏比(PF): {ov['profit_factor']:.2f} | "
-        f"扣费均盈: {ov['avg_net_pnl_pct']:+.3f}% | 均赢: {ov['avg_win_pct']:+.2f}% | 均亏: {ov['avg_loss_pct']:+.2f}%"
+        f"\n================ 7 组策略消融并排对比 (分时方向单帧 avg/p95: "
+        f"{ab['avg_frame_regime_ms']:.3f}ms / {ab['p95_frame_regime_ms']:.3f}ms | 总耗时 {ab['total_elapsed_sec']:.2f}s) ================"
     )
-    print(
-        f"T+1开盘均: {ov['avg_t1_open_pct']:+.2f}% | T+1最高均: {ov['avg_t1_high_pct']:+.2f}% | "
-        f">=3%: {ov['t1_hit_3pct_rate']:.1f}% | >=5%: {ov['t1_hit_5pct_rate']:.1f}% | 涨停: {ov['t1_limit_up_rate']:.1f}% | "
-        f"单帧逃逸 avg/p95: {ov['avg_frame_escape_ms']:.3f}ms / {ov['p95_frame_escape_ms']:.3f}ms"
-    )
-    _print_table("1. 按逃逸原型", res["by_escape_type"])
-    _print_table("2. 按潮汐板块强度", res["by_sector_fs"])
-    _print_table("3. 按触发时段", res["by_time_bucket"])
-    _print_table("4. 按信号交易日稳定性", res["by_day"])
-    _print_table("5. 三维交叉组合 Top (样本>=5)", dict(list(res["by_combo"].items())[:12]))
+    print(f"{'方案':22s} {'样本':>5s} {'日均':>5s} {'胜率%':>6s} {'盈亏比':>6s} {'均盈%':>8s} {'超额%':>8s} {'均赢%':>7s} {'均亏%':>7s} {'T1开%':>7s} {'T1高%':>7s} {'涨停%':>6s}")
+    for label, v in ab["summary_table"].items():
+        star = "*" if label == ab["best_label"] else " "
+        print(
+            f"{star}{label:21s} {v['count']:5d} {v['avg_per_day']:5.1f} {v['win_rate_pct']:6.1f} "
+            f"{v['profit_factor']:6.2f} {v['avg_net_pnl_pct']:+8.3f} {v.get('alpha_vs_mkt_pct', 0.0):+8.3f} "
+            f"{v['avg_win_pct']:+7.2f} {v['avg_loss_pct']:+7.2f} "
+            f"{v['avg_t1_open_pct']:+7.2f} {v['avg_t1_high_pct']:+7.2f} {v['t1_limit_up_rate']:6.1f}"
+        )
 
-    if res["notable_cases"]:
-        print("\n=== 重点关注标杆股 ===")
-        for t in res["notable_cases"]:
+    best_label = ab["best_label"]
+    best_res = ab["variants"][best_label]
+    print(f"\n>>> 最优方案: {best_label} <<<")
+    p_stats = best_res.get("pool_stats_by_day") or (ab["variants"].get("V3_POOL_SURGE_LOCK") or {}).get("pool_stats_by_day") or {}
+    if p_stats:
+        print("\n=== 异动观察池日终规模 ===")
+        for ds, st in p_stats.items():
+            print(f"  {ds}: added={st['added']:3d} kept={st['kept']:3d} evicted={st['evicted']:3d} total={st['total']:3d}")
+    _print_table(f"{best_label} 按日稳定性", best_res["by_day"])
+    _print_table(f"{best_label} 按逃逸原型", best_res["by_escape_type"])
+    _print_table(f"{best_label} 按潮汐板块强度", best_res["by_sector_fs"])
+    if best_res["notable_cases"]:
+        print(f"\n=== {best_label} 重点标杆股 ===")
+        for t in best_res["notable_cases"]:
             print(
                 f"  {t['signal_date']} {t['entry_hhmm']} {t['code']} {t['name']} {t['escape_type']} "
                 f"({t['score']:.0f}分) 板块={t['sector_name']}(fs={t['sector_fs']:.0f}) "
@@ -103,8 +159,8 @@ def main() -> int:
             )
 
     if not args.no_export:
-        md_p, json_p = bt.export_report(res, out_dir=args.out_dir or None)
-        print(f"\n报告已导出:\n  MD  : {md_p}\n  JSON: {json_p}")
+        md_p, json_p = bt.export_ablation_report(ab, out_dir=args.out_dir or None)
+        print(f"\n消融报告已导出:\n  MD  : {md_p}\n  JSON: {json_p}")
     return 0
 
 
