@@ -1450,8 +1450,12 @@ class StockCatchDialog(QDialog):
     def _open_v3_backtest_dialog(self):
         dlg = getattr(self, '_v3_bt_dialog', None)
         if dlg is None:
-            dlg = V3BacktestVerifyDialog(parent=self)
             parent = self.parent()
+            dlg = V3BacktestVerifyDialog(
+                parent=self,
+                host=getattr(parent, '_host_ref', None) if parent is not None else None,
+                on_locate_tide=getattr(parent, '_jump_to_v3_replay', None) if parent is not None else None,
+            )
             if parent is not None and hasattr(parent, '_jump_to_v3_replay'):
                 dlg.jump_requested.connect(parent._jump_to_v3_replay)
             self._v3_bt_dialog = dlg
@@ -2166,25 +2170,56 @@ class _V3BtJob(QRunnable):
             self._signals.failed.emit(str(exc))
 
 
+class _SortableTableWidgetItem(QTableWidgetItem):
+    """支持数值/元组键比较的表格项，避免百分比、价格与样本数按字典序错排。"""
+
+    def __init__(self, text: str, sort_key: Any = None):
+        super().__init__(text)
+        self._sort_key = text if sort_key is None else sort_key
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:
+        if isinstance(other, _SortableTableWidgetItem):
+            try:
+                return self._sort_key < other._sort_key
+            except TypeError:
+                return str(self._sort_key) < str(other._sort_key)
+        return super().__lt__(other)
+
+
 class V3BacktestVerifyDialog(QDialog):
-    """非阻塞后台 V3 回测验证面板：同屏对比 8 组消融方案并支持双击成交行跳转潮汐对应交易日/槽位。"""
+    """非阻塞后台 V3 回测验证面板：同屏对比 8 组消融方案并支持表头排序及双击成交行跳转潮汐对应交易日/槽位。"""
 
     jump_requested = pyqtSignal(str, int, str)
 
+    _MAX_TRADES_DISPLAY = 500
     _VAR_HEADERS = ('策略方案', '样本(日均)', '胜率%', '盈亏比PF', '扣费均盈%', '相对超额%', 'T+1最高均%', '涨停%')
     _TRD_HEADERS = ('信号日', '时间', '代码', '名称', '原型', '板块', '进场价', '扣费盈亏%')
 
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        host: Any = None,
+        on_locate_tide=None,
+        preview_feed: Any = None,
+    ):
         super().__init__(parent)
         self.setWindowTitle('📊 潮汐钟摆 V3 回测验证')
         self.resize(860, 520)
+        self._host = host
+        self._on_locate_tide = on_locate_tide
+        self._preview_feed = preview_feed
+        self._preview_dialog = None
         self._running = False
         self._signals = _V3BtSignals(self)
         self._signals.done.connect(self._on_done)
         self._signals.failed.connect(self._on_failed)
         self._variants_data: Dict[str, dict] = {}
         self._variant_keys: List[str] = []
+        self._active_variant_key: str = ''
+        self._all_trades: List[Any] = []
         self._trades: List[Any] = []
+        self._populating_trades = False
 
         lay = QVBoxLayout(self)
         bar = QHBoxLayout()
@@ -2207,10 +2242,13 @@ class V3BacktestVerifyDialog(QDialog):
         self.tbl_variants.verticalHeader().hide()
         self.tbl_variants.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.tbl_variants.horizontalHeader().setStretchLastSection(True)
+        self.tbl_variants.horizontalHeader().setSortIndicator(0, Qt.SortOrder.AscendingOrder)
+        self.tbl_variants.setSortingEnabled(True)
         self.tbl_variants.currentCellChanged.connect(lambda r, _c, _pr, _pc: self._show_trades_for_row(r))
+        self.tbl_variants.horizontalHeader().sortIndicatorChanged.connect(self._on_variants_sort_changed)
         lay.addWidget(self.tbl_variants, 4)
 
-        self.lbl_trades_hint = QLabel('成交流水（双击任意行直接跳转潮汐 3D 对应交易日与分钟槽位）')
+        self.lbl_trades_hint = QLabel('成交流水（点击表头排序 · 双击任意行直接跳转潮汐 3D 对应交易日与分钟槽位）')
         lay.addWidget(self.lbl_trades_hint)
 
         self.tbl_trades = QTableWidget(0, len(self._TRD_HEADERS))
@@ -2221,8 +2259,46 @@ class V3BacktestVerifyDialog(QDialog):
         self.tbl_trades.verticalHeader().hide()
         self.tbl_trades.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.tbl_trades.horizontalHeader().setStretchLastSection(True)
+        self.tbl_trades.horizontalHeader().setSortIndicator(0, Qt.SortOrder.AscendingOrder)
+        self.tbl_trades.setSortingEnabled(True)
+        self.tbl_trades.horizontalHeader().sortIndicatorChanged.connect(self._on_trades_sort_changed)
         self.tbl_trades.cellDoubleClicked.connect(self._on_trade_double_clicked)
         lay.addWidget(self.tbl_trades, 5)
+
+    def _on_variants_sort_changed(self, _col: int, _order: Qt.SortOrder):
+        row_i = self.tbl_variants.currentRow()
+        if row_i >= 0:
+            self._show_trades_for_row(row_i)
+
+    def _on_trades_sort_changed(self, col: int, order: Qt.SortOrder):
+        if self._populating_trades or len(self._all_trades) <= self._MAX_TRADES_DISPLAY:
+            return
+        self._render_trades_rows(self._all_trades, sort_col=col, sort_order=order)
+
+    @staticmethod
+    def _trade_sort_key(tr: Any, col: int, esc_cn_fn=None) -> Any:
+        getf = (tr.get if isinstance(tr, dict) else (lambda k, d='': getattr(tr, k, d)))
+        d = str(getf('signal_date', '') or '')
+        hm = str(getf('entry_hhmm', '') or '')
+        c = str(getf('code', '') or '').zfill(6)
+        if col == 0:
+            return (d, hm, c)
+        if col == 1:
+            return (hm, d, c)
+        if col == 2:
+            return c
+        if col == 3:
+            return str(getf('name', '') or '')
+        if col == 4:
+            esc = str(getf('escape_type', '') or '')
+            return esc_cn_fn(esc) if esc_cn_fn is not None else esc
+        if col == 5:
+            return str(getf('sector_name', '') or '')
+        if col == 6:
+            return float(getf('entry_price', 0.0) or 0.0)
+        if col == 7:
+            return float(getf('net_wave_pnl_pct', 0.0) or 0.0)
+        return (d, hm, c)
 
     def run_backtest(self, days_n: int = 5):
         if self._running:
@@ -2234,99 +2310,276 @@ class V3BacktestVerifyDialog(QDialog):
         QThreadPool.globalInstance().start(_V3BtJob(days_n, self._signals))
 
     def _on_done(self, res: dict):
+        from ats.fusion.tide_pendulum_backtest import (
+            STRATEGY_VARIANT_DESC_CN,
+            format_strategy_variant_cn,
+        )
         self._running = False
         self.btn_run.setEnabled(True)
         self.btn_run8.setEnabled(True)
         elapsed = float((res or {}).get('total_elapsed_sec') or 0.0)
         best = str((res or {}).get('best_label') or '')
+        best_cn = format_strategy_variant_cn(best)
         sig_days = (res or {}).get('signal_days') or ()
         d_txt = f"{sig_days[0]}..{sig_days[-1]}" if sig_days else ''
-        self.lbl_state.setText(f"✅ 回测完成（{d_txt} · {elapsed:.1f}s · 最优 {best} · 严格零未来因果）")
+        self.lbl_state.setText(f"✅ 回测完成（{d_txt} · {elapsed:.1f}s · 最优 {best_cn} · 严格零未来因果）")
 
         tbl = (res or {}).get('summary_table') or {}
         self._variants_data = dict((res or {}).get('variants') or {})
         self._variant_keys = [str(k) for k in tbl.keys()]
-        self.tbl_variants.setRowCount(len(self._variant_keys))
-        select_row = 0
-        for row_i, k in enumerate(self._variant_keys):
-            v = tbl.get(k) or {}
-            if k == best:
-                select_row = row_i
-            cnt = int(v.get('count', v.get('total_trades', 0)) or 0)
-            apd = float(v.get('avg_per_day', 0.0) or 0.0)
-            wr = float(v.get('win_rate_pct', 0.0) or 0.0)
-            pf = float(v.get('profit_factor', 0.0) or 0.0)
-            avg_pnl = float(v.get('avg_net_pnl_pct', 0.0) or 0.0)
-            alpha = float(v.get('alpha_vs_mkt_pct', 0.0) or 0.0)
-            t1_hi = float(v.get('avg_t1_high_pct', 0.0) or 0.0)
-            lu_r = float(v.get('t1_limit_up_rate', 0.0) or 0.0)
-            label_disp = f"★ {k}" if k == best else k
-            cells = (
-                label_disp,
-                f"{cnt} ({apd:.1f}/d)",
-                f"{wr:.1f}%",
-                f"{pf:.2f}",
-                f"{avg_pnl:+.3f}%",
-                f"{alpha:+.3f}%",
-                f"{t1_hi:+.2f}%",
-                f"{lu_r:.1f}%",
-            )
-            for col_i, txt in enumerate(cells):
-                it = QTableWidgetItem(txt)
-                if col_i > 0:
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if k == best:
-                    it.setForeground(QColor('#fbbf24'))
-                elif col_i in (4, 5):
-                    it.setForeground(QColor('#ff5c5c' if (avg_pnl if col_i == 4 else alpha) > 0 else '#22c55e'))
-                self.tbl_variants.setItem(row_i, col_i, it)
-        if self._variant_keys:
-            self.tbl_variants.selectRow(select_row)
-            self._show_trades_for_row(select_row)
+        self._active_variant_key = ''
+        was_sorting = self.tbl_variants.isSortingEnabled()
+        self.tbl_variants.setSortingEnabled(False)
+        try:
+            self.tbl_variants.setRowCount(len(self._variant_keys))
+            for row_i, k in enumerate(self._variant_keys):
+                v = tbl.get(k) or {}
+                cnt = int(v.get('count', v.get('total_trades', 0)) or 0)
+                apd = float(v.get('avg_per_day', 0.0) or 0.0)
+                wr = float(v.get('win_rate_pct', 0.0) or 0.0)
+                pf = float(v.get('profit_factor', 0.0) or 0.0)
+                avg_pnl = float(v.get('avg_net_pnl_pct', 0.0) or 0.0)
+                alpha = float(v.get('alpha_vs_mkt_pct', 0.0) or 0.0)
+                t1_hi = float(v.get('avg_t1_high_pct', 0.0) or 0.0)
+                lu_r = float(v.get('t1_limit_up_rate', 0.0) or 0.0)
+                cn_name = format_strategy_variant_cn(k)
+                label_disp = f"★ {cn_name}" if k == best else cn_name
+                desc = STRATEGY_VARIANT_DESC_CN.get(k, '')
+                cells = (
+                    (label_disp, row_i),
+                    (f"{cnt} ({apd:.1f}/d)", cnt),
+                    (f"{wr:.1f}%", wr),
+                    (f"{pf:.2f}", pf),
+                    (f"{avg_pnl:+.3f}%", avg_pnl),
+                    (f"{alpha:+.3f}%", alpha),
+                    (f"{t1_hi:+.2f}%", t1_hi),
+                    (f"{lu_r:.1f}%", lu_r),
+                )
+                for col_i, (txt, skey) in enumerate(cells):
+                    it = _SortableTableWidgetItem(txt, sort_key=skey)
+                    if col_i == 0:
+                        it.setData(Qt.ItemDataRole.UserRole, k)
+                        it.setToolTip(f"{cn_name} ({k})\n{desc}" if desc else k)
+                    if col_i > 0:
+                        it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if k == best:
+                        it.setForeground(QColor('#fbbf24'))
+                    elif col_i in (4, 5):
+                        it.setForeground(QColor('#ff5c5c' if (avg_pnl if col_i == 4 else alpha) > 0 else '#22c55e'))
+                    self.tbl_variants.setItem(row_i, col_i, it)
+        finally:
+            self.tbl_variants.setSortingEnabled(was_sorting)
 
-    def _show_trades_for_row(self, row_i: int):
-        if not (0 <= row_i < len(self._variant_keys)):
+        if self._variant_keys:
+            target_row = 0
+            for r_idx in range(self.tbl_variants.rowCount()):
+                item0 = self.tbl_variants.item(r_idx, 0)
+                if item0 is not None and item0.data(Qt.ItemDataRole.UserRole) == best:
+                    target_row = r_idx
+                    break
+            self.tbl_variants.selectRow(target_row)
+            self._show_trades_for_row(target_row, force=True)
+
+    def _show_trades_for_row(self, row_i: int, force: bool = False):
+        if not (0 <= row_i < self.tbl_variants.rowCount()):
+            self._active_variant_key = ''
+            self._all_trades = []
             self._trades = []
             self.tbl_trades.setRowCount(0)
             return
-        key = self._variant_keys[row_i]
+        item0 = self.tbl_variants.item(row_i, 0)
+        key = str(item0.data(Qt.ItemDataRole.UserRole) or '') if item0 is not None else ''
+        if not key and 0 <= row_i < len(self._variant_keys):
+            key = self._variant_keys[row_i]
+        if not key or (not force and key == self._active_variant_key):
+            return
+        self._active_variant_key = key
         v_res = self._variants_data.get(key) or {}
-        raw_trades = list(v_res.get('trades') or ())[:200]
+        all_trades = v_res.get('trades')
+        if all_trades is None:
+            dedup: List[Any] = []
+            seen = set()
+            for bucket in ('notable_cases', 'top_winners', 'top_losers'):
+                for tr in (v_res.get(bucket) or ()):
+                    getf = (tr.get if isinstance(tr, dict) else (lambda k, d='': getattr(tr, k, d)))
+                    sig = (str(getf('signal_date', '')), str(getf('entry_hhmm', '')), str(getf('code', '')))
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
+                    dedup.append(tr)
+            all_trades = dedup
+        else:
+            all_trades = list(all_trades)
+        self._all_trades = all_trades
+        hdr = self.tbl_trades.horizontalHeader()
+        self._render_trades_rows(all_trades, sort_col=hdr.sortIndicatorSection(), sort_order=hdr.sortIndicatorOrder())
+
+    def _render_trades_rows(self, all_trades: List[Any], sort_col: int = 0, sort_order: Qt.SortOrder = Qt.SortOrder.AscendingOrder):
+        from ats.fusion.tide_pendulum_backtest import (
+            format_escape_type_cn,
+            format_exit_rule_cn,
+            format_strategy_variant_cn,
+        )
+        key_cn = format_strategy_variant_cn(self._active_variant_key)
+        if len(all_trades) > self._MAX_TRADES_DISPLAY:
+            reverse = (sort_order == Qt.SortOrder.DescendingOrder)
+            sorted_all = sorted(all_trades, key=lambda tr: self._trade_sort_key(tr, sort_col, format_escape_type_cn), reverse=reverse)
+            raw_trades = sorted_all[:self._MAX_TRADES_DISPLAY]
+        else:
+            raw_trades = list(all_trades[:self._MAX_TRADES_DISPLAY])
         self._trades = raw_trades
-        self.lbl_trades_hint.setText(f"成交流水 · {key}（共 {len(v_res.get('trades') or ())} 笔，展示前 {len(raw_trades)} 笔 · 双击跳转潮汐对应时刻）")
-        self.tbl_trades.setRowCount(len(raw_trades))
-        for ri, tr in enumerate(raw_trades):
-            getf = (tr.get if isinstance(tr, dict) else (lambda k, d='': getattr(tr, k, d)))
-            pnl = float(getf('net_wave_pnl_pct', 0.0) or 0.0)
-            cells = (
-                str(getf('signal_date', '')),
-                str(getf('entry_hhmm', '')),
-                str(getf('code', '')),
-                str(getf('name', '')),
-                str(getf('escape_type', '')),
-                str(getf('sector_name', '')),
-                f"{float(getf('entry_price', 0.0) or 0.0):.2f}",
-                f"{pnl:+.2f}%",
+        self.lbl_trades_hint.setText(
+            f"成交流水 · {key_cn}（共 {len(all_trades)} 笔，展示前 {len(raw_trades)} 笔 · 点击表头排序 · 双击打开多周期VWAP+V3信号并定位潮汐）"
+        )
+        self._populating_trades = True
+        was_sorting = self.tbl_trades.isSortingEnabled()
+        self.tbl_trades.setSortingEnabled(False)
+        try:
+            self.tbl_trades.setRowCount(len(raw_trades))
+            for ri, tr in enumerate(raw_trades):
+                getf = (tr.get if isinstance(tr, dict) else (lambda k, d='': getattr(tr, k, d)))
+                d_str = str(getf('signal_date', '') or '')
+                hm_str = str(getf('entry_hhmm', '') or '')
+                c_str = str(getf('code', '') or '')
+                nm_str = str(getf('name', '') or '')
+                esc_raw = str(getf('escape_type', '') or '')
+                esc_cn = format_escape_type_cn(esc_raw)
+                sec_str = str(getf('sector_name', '') or '')
+                price_v = float(getf('entry_price', 0.0) or 0.0)
+                pnl = float(getf('net_wave_pnl_pct', 0.0) or 0.0)
+                exit_raw = str(getf('exit_rule', '') or '')
+                exit_cn = format_exit_rule_cn(exit_raw) if exit_raw else ''
+                cells = (
+                    (d_str, (d_str, hm_str, c_str.zfill(6))),
+                    (hm_str, (hm_str, d_str, c_str.zfill(6))),
+                    (c_str, c_str.zfill(6)),
+                    (nm_str, nm_str),
+                    (esc_cn, esc_cn),
+                    (sec_str, sec_str),
+                    (f"{price_v:.2f}", price_v),
+                    (f"{pnl:+.2f}%", pnl),
+                )
+                for ci, (txt, skey) in enumerate(cells):
+                    it = _SortableTableWidgetItem(txt, sort_key=skey)
+                    if ci == 0:
+                        it.setData(Qt.ItemDataRole.UserRole, tr)
+                    if ci == 4 and esc_raw and esc_raw != esc_cn:
+                        it.setToolTip(esc_raw)
+                    elif ci == 7 and exit_raw:
+                        it.setToolTip(f"退出: {exit_cn} ({exit_raw})" if exit_cn != exit_raw else f"退出: {exit_raw}")
+                    if ci != 3:
+                        it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if ci == 7:
+                        it.setForeground(QColor('#ff5c5c' if pnl > 0 else '#22c55e'))
+                    self.tbl_trades.setItem(ri, ci, it)
+        finally:
+            self.tbl_trades.setSortingEnabled(was_sorting)
+            self._populating_trades = False
+
+    @staticmethod
+    def _trade_to_dict(tr: Any) -> Dict[str, Any]:
+        if isinstance(tr, dict):
+            return dict(tr)
+        if hasattr(tr, '__dict__'):
+            return dict(vars(tr))
+        keys = (
+            'signal_date', 'entry_hhmm', 'code', 'name', 'escape_type', 'score',
+            'entry_price', 'sector_name', 'sector_fs', 't1_open_pct', 't1_high_pct',
+            't1_close_pct', 'exit_date', 'exit_hhmm', 'exit_rule', 'net_wave_pnl_pct',
+        )
+        return {k: getattr(tr, k, '') for k in keys}
+
+    def _open_trade_multiperiod_preview(self, code: str, name: str, v3_context: dict, sibling_items: list, current_idx: int):
+        from ats.ui.follow_strategy_manager_dialog import (
+            FollowMultiPeriodPreviewDialog,
+            get_shared_follow_multiperiod_preview,
+        )
+        locate_cb = self._on_locate_tide if callable(self._on_locate_tide) else (lambda d, s, c: self.jump_requested.emit(d, s, c))
+        if self._preview_feed is not None:
+            dlg = self._preview_dialog
+            if dlg is None:
+                dlg = FollowMultiPeriodPreviewDialog(
+                    parent=None,
+                    host=self._host,
+                    feed=self._preview_feed,
+                    on_locate_tide=locate_cb,
+                )
+                self._preview_dialog = dlg
+        else:
+            dlg = get_shared_follow_multiperiod_preview(
+                host=self._host,
+                on_locate_tide=locate_cb,
             )
-            for ci, txt in enumerate(cells):
-                it = QTableWidgetItem(txt)
-                if ci != 3:
-                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if ci == 7:
-                    it.setForeground(QColor('#ff5c5c' if pnl > 0 else '#22c55e'))
-                self.tbl_trades.setItem(ri, ci, it)
+            self._preview_dialog = dlg
+        dlg.inspect_stock(
+            code,
+            name,
+            v3_context=v3_context,
+            sibling_items=sibling_items,
+            current_idx=current_idx,
+            period_mode=None,
+        )
+        return dlg
 
     def _on_trade_double_clicked(self, row_i: int, _col_i: int):
-        if not (0 <= row_i < len(self._trades)):
+        item0 = self.tbl_trades.item(row_i, 0)
+        tr = item0.data(Qt.ItemDataRole.UserRole) if item0 is not None else None
+        if tr is None and 0 <= row_i < len(self._trades):
+            tr = self._trades[row_i]
+        if tr is None:
             return
-        tr = self._trades[row_i]
-        getf = (tr.get if isinstance(tr, dict) else (lambda k, d='': getattr(tr, k, d)))
-        day = str(getf('signal_date', '') or '')
-        hhmm = str(getf('entry_hhmm', '') or '')
-        code = str(getf('code', '') or '').zfill(6)
+        from ats.fusion.tide_pendulum_backtest import format_strategy_variant_cn
+        tr_dict = self._trade_to_dict(tr)
+        day = str(tr_dict.get('signal_date', '') or '')
+        hhmm = str(tr_dict.get('entry_hhmm', '') or '')
+        code = str(tr_dict.get('code', '') or '').zfill(6)
+        name = str(tr_dict.get('name', '') or '')
         slot = _hhmm_to_tide_slot(hhmm)
         if day and code:
             self.jump_requested.emit(day, slot, code)
+
+        var_key = self._active_variant_key
+        var_cn = format_strategy_variant_cn(var_key)
+        siblings: List[Dict[str, Any]] = []
+        for r_idx in range(self.tbl_trades.rowCount()):
+            it0 = self.tbl_trades.item(r_idx, 0)
+            tr_r = it0.data(Qt.ItemDataRole.UserRole) if it0 is not None else (self._trades[r_idx] if r_idx < len(self._trades) else None)
+            if tr_r is None:
+                continue
+            rd = self._trade_to_dict(tr_r)
+            rd_day = str(rd.get('signal_date', '') or '')
+            rd_hm = str(rd.get('entry_hhmm', '') or '')
+            rd_code = str(rd.get('code', '') or '').zfill(6)
+            siblings.append({
+                'code': rd_code,
+                'name': str(rd.get('name', '') or ''),
+                'v3_context': {
+                    'source': 'backtest',
+                    'variant_key': var_key,
+                    'variant_cn': var_cn,
+                    'trade': rd,
+                    'day': rd_day,
+                    'slot': _hhmm_to_tide_slot(rd_hm),
+                },
+            })
+        cur_ctx = siblings[row_i]['v3_context'] if 0 <= row_i < len(siblings) else {
+            'source': 'backtest',
+            'variant_key': var_key,
+            'variant_cn': var_cn,
+            'trade': tr_dict,
+            'day': day,
+            'slot': slot,
+        }
+        if code:
+            self._open_trade_multiperiod_preview(code, name, cur_ctx, siblings, row_i)
+
+    def closeEvent(self, event):
+        if self._preview_dialog is not None and (self._preview_feed is not None or self.parent() is None):
+            try:
+                self._preview_dialog.close()
+            except Exception:
+                pass
+        super().closeEvent(event)
 
     def _on_failed(self, err: str):
         self._running = False

@@ -2146,6 +2146,7 @@ def test_catcher_alignment_v3_water_compact_theme_race_and_replay_causality(tmp_
 def test_market_tide_v3_ui_water_badge_and_follow_transfer(tmp_path):
     """B3/B4 门禁：19列契约、紧凑题材/预埋价位展示与一键转入跟单管理器（0股观察 / 100股T+1试仓）。"""
     from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QApplication
     from ats.execution_follow.contracts import PHASE_T0_LOCKED, PHASE_WATCHING
     from ats.execution_follow.position_manager import FollowPositionManager
@@ -2442,6 +2443,7 @@ def test_hot_pool_presenter_v3_linkage_badge_and_detail(tmp_path, monkeypatch):
 def test_stock_catch_replay_v3_stats_and_pendulum_mode(tmp_path):
     """M4 门禁：盘后回放帧下个股捕手统计栏显示💧水量/波次，🐎V3钟摆视图严格按当前槽位输出19列，切回Top10正常。"""
     import numpy as np
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QApplication
     from ats.ui.market_tide_stock_catch import StockCatchDialog
 
@@ -2519,6 +2521,7 @@ def test_stock_catch_table_sorting_all_modes_and_persistence(tmp_path):
     """全模式 19 列原生表头排序验证：默认序不变、缺失值沉底、刷新保序、恢复默认排序与持久化。"""
     import numpy as np
     from PyQt6.QtCore import Qt
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QApplication
     from ats.ui.market_tide_stock_catch import StockCatchDialog
 
@@ -2593,6 +2596,7 @@ def test_stock_catch_table_sorting_all_modes_and_persistence(tmp_path):
 
 def test_v3_backtest_verify_dialog_renders_ablation_and_jumps():
     """验证 V3BacktestVerifyDialog 正确解析 summary_table / BacktestTradeRecord 字段并支持双击跳转潮汐槽位。"""
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QApplication
     from ats.fusion.daily_position_matrix import DailyHistoryCube
     from ats.fusion.replay import load_minute_cache
@@ -2600,6 +2604,16 @@ def test_v3_backtest_verify_dialog_renders_ablation_and_jumps():
 
     assert callable(load_minute_cache)
     assert hasattr(DailyHistoryCube, "from_hdf5")
+
+    from ats.fusion.tide_pendulum_backtest import STRATEGY_VARIANT_CN, format_exit_rule_cn
+    assert len(STRATEGY_VARIANT_CN) == 8
+    for _vk in (
+        "V0_BASELINE", "V1_TAIL_FOCUS", "V3_POOL_SURGE_LOCK", "V6_LOW_BIAS_POOL_LOCK",
+        "V7_RACE_KINETIC_TOP_K", "V8_WATER_COUNTER_EBB", "V9_ECOLOGY_HANDOFF_FULL", "V10_PREPLACED_TRUE_BREAK",
+    ):
+        assert STRATEGY_VARIANT_CN.get(_vk)
+    assert format_exit_rule_cn("S1_TRAIL_TP") == "移动止盈"
+    assert format_exit_rule_cn("HORIZON_T3") == "T+3到期平仓"
 
     _app = QApplication.instance() or QApplication([])
     dlg = V3BacktestVerifyDialog()
@@ -2625,24 +2639,330 @@ def test_v3_backtest_verify_dialog_renders_ablation_and_jumps():
             "variants": {
                 "V0_BASELINE": {"trades": []},
                 "V3_POOL_SURGE_LOCK": {
-                    "trades": [{
-                        "signal_date": "2026-12-24", "entry_hhmm": "14:55",
-                        "code": "002645", "name": "华宏科技", "escape_type": "E1_SHAKEOUT",
-                        "sector_name": "稀土永磁", "entry_price": 12.31, "net_wave_pnl_pct": 9.85,
-                    }],
+                    "trades": [
+                        {
+                            "signal_date": "2026-12-24", "entry_hhmm": "14:55",
+                            "code": "002645", "name": "华宏科技", "escape_type": "E1_SHAKEOUT",
+                            "sector_name": "稀土永磁", "entry_price": 12.31, "net_wave_pnl_pct": 9.85,
+                            "exit_rule": "S1_TRAIL_TP",
+                        },
+                        {
+                            "signal_date": "2026-12-24", "entry_hhmm": "14:56",
+                            "code": "000002", "name": "万科A", "escape_type": "⚡引领冲关",
+                            "sector_name": "房地产", "entry_price": 8.50, "net_wave_pnl_pct": 2.10,
+                            "exit_rule": "HORIZON_T3",
+                        },
+                    ],
                 },
             },
         }
         dlg._on_done(mock_res)
+        assert dlg.tbl_variants.isSortingEnabled() is True
+        assert dlg.tbl_trades.isSortingEnabled() is True
         assert dlg.tbl_variants.rowCount() == 2
-        assert "V3_POOL_SURGE_LOCK" in dlg.tbl_variants.item(1, 0).text()
+        assert dlg.tbl_variants.item(0, 0).text() == "V0 · 全市场基线"
+        assert dlg.tbl_variants.item(1, 0).text() == "★ V3 · 异动池冲高锁盈"
+        assert "V3_POOL_SURGE_LOCK" in dlg.tbl_variants.item(1, 0).toolTip()
+        assert "V3 · 异动池冲高锁盈" in dlg.lbl_state.text()
+        assert "V3 · 异动池冲高锁盈" in dlg.lbl_trades_hint.text()
         assert dlg.tbl_variants.item(1, 3).text() == "1.05"
-        assert dlg.tbl_trades.rowCount() == 1
+        assert dlg.tbl_trades.rowCount() == 2
         assert dlg.tbl_trades.item(0, 2).text() == "002645"
+        assert dlg.tbl_trades.item(0, 4).text() == "🎯黄金坑逃逸"
+        assert dlg.tbl_trades.item(0, 4).toolTip() == "E1_SHAKEOUT"
+        assert "移动止盈" in dlg.tbl_trades.item(0, 7).toolTip()
+        assert dlg.tbl_trades.item(1, 4).text() == "⚡引领冲关"
+        assert "T+3到期平仓" in dlg.tbl_trades.item(1, 7).toolTip()
         dlg._on_trade_double_clicked(0, 0)
         assert len(jumped) == 1
         assert jumped[0][0] == "2026-12-24"
         assert jumped[0][1] > 200
         assert jumped[0][2] == "002645"
+
+        # 汇总表按数值排序（样本数 100 > 40，盈亏比 1.05 > 0.45）且选中行仍准确加载对应方案流水
+        dlg.tbl_variants.sortByColumn(1, Qt.SortOrder.DescendingOrder)
+        assert dlg.tbl_variants.item(0, 0).text() == "V0 · 全市场基线"
+        dlg.tbl_variants.selectRow(0)
+        assert "V0 · 全市场基线" in dlg.lbl_trades_hint.text()
+        assert dlg.tbl_trades.rowCount() == 0
+
+        dlg.tbl_variants.sortByColumn(3, Qt.SortOrder.DescendingOrder)
+        assert dlg.tbl_variants.item(0, 0).text() == "★ V3 · 异动池冲高锁盈"
+        dlg.tbl_variants.selectRow(0)
+        assert "V3 · 异动池冲高锁盈" in dlg.lbl_trades_hint.text()
+        assert dlg.tbl_trades.rowCount() == 2
+
+        # 成交流水表按真实数值排序（含多位数正负百分比）且双击排序后的第 0 行准确跳转绑定股票
+        sort_res = {
+            "total_elapsed_sec": 1.0,
+            "best_label": "V3_POOL_SURGE_LOCK",
+            "signal_days": ["2026-12-24"],
+            "summary_table": {"V3_POOL_SURGE_LOCK": {"count": 4, "avg_per_day": 4.0, "win_rate_pct": 50.0, "profit_factor": 1.1, "avg_net_pnl_pct": 0.0, "alpha_vs_mkt_pct": 0.0, "avg_t1_high_pct": 1.0, "t1_limit_up_rate": 0.0}},
+            "variants": {
+                "V3_POOL_SURGE_LOCK": {
+                    "trades": [
+                        {"signal_date": "2026-12-24", "entry_hhmm": "10:00", "code": "000010", "name": "股A", "escape_type": "E1_SHAKEOUT", "sector_name": "板块A", "entry_price": 10.0, "net_wave_pnl_pct": -1.20},
+                        {"signal_date": "2026-12-24", "entry_hhmm": "10:05", "code": "000020", "name": "股B", "escape_type": "E1_SHAKEOUT", "sector_name": "板块B", "entry_price": 2.08, "net_wave_pnl_pct": -10.50},
+                        {"signal_date": "2026-12-24", "entry_hhmm": "10:10", "code": "000030", "name": "股C", "escape_type": "E1_SHAKEOUT", "sector_name": "板块C", "entry_price": 15.2, "net_wave_pnl_pct": 2.10},
+                        {"signal_date": "2026-12-24", "entry_hhmm": "10:15", "code": "000040", "name": "股D", "escape_type": "E1_SHAKEOUT", "sector_name": "板块D", "entry_price": 9.8, "net_wave_pnl_pct": 9.85},
+                    ],
+                },
+            },
+        }
+        dlg._on_done(sort_res)
+        dlg.tbl_trades.sortByColumn(7, Qt.SortOrder.AscendingOrder)
+        assert dlg.tbl_trades.item(0, 2).text() == "000020"
+        assert dlg.tbl_trades.item(0, 7).text() == "-10.50%"
+        dlg.tbl_trades.sortByColumn(7, Qt.SortOrder.DescendingOrder)
+        assert dlg.tbl_trades.item(0, 2).text() == "000040"
+        assert dlg.tbl_trades.item(0, 7).text() == "+9.85%"
+        jumped.clear()
+        dlg._on_trade_double_clicked(0, 0)
+        assert len(jumped) == 1 and jumped[0][2] == "000040"
+
+        # 超过 _MAX_TRADES_DISPLAY 时按扣费盈亏%降序能将尾部极值拉到第 0 行
+        many_trades = [
+            {"signal_date": "2026-12-24", "entry_hhmm": "10:00", "code": f"{i:06d}", "name": f"股{i}", "escape_type": "E1_SHAKEOUT", "sector_name": "测试", "entry_price": 10.0, "net_wave_pnl_pct": 0.1}
+            for i in range(dlg._MAX_TRADES_DISPLAY + 10)
+        ]
+        many_trades[-1]["code"] = "600999"
+        many_trades[-1]["net_wave_pnl_pct"] = 19.99
+        big_res = {
+            "total_elapsed_sec": 1.0,
+            "best_label": "V0_BASELINE",
+            "signal_days": ["2026-12-24"],
+            "summary_table": {"V0_BASELINE": {"count": len(many_trades), "avg_per_day": float(len(many_trades)), "win_rate_pct": 50.0, "profit_factor": 1.0, "avg_net_pnl_pct": 0.1, "alpha_vs_mkt_pct": 0.0, "avg_t1_high_pct": 1.0, "t1_limit_up_rate": 0.0}},
+            "variants": {"V0_BASELINE": {"trades": many_trades}},
+        }
+        dlg._on_done(big_res)
+        dlg.tbl_trades.sortByColumn(7, Qt.SortOrder.DescendingOrder)
+        assert dlg.tbl_trades.item(0, 2).text() == "600999"
+        assert dlg.tbl_trades.item(0, 7).text() == "+19.99%"
+
+        # 排序后双击第 0 行应自动打开/更新多周期预览窗并传递排序后的成交与同序 sibling_items
+        dlg._on_trade_double_clicked(0, 0)
+        assert dlg._preview_dialog is not None
+        assert dlg._preview_dialog._code == "600999"
+        assert dlg._preview_dialog._v3_context["trade"]["code"] == "600999"
+        assert dlg._preview_dialog._sibling_items[0]["code"] == "600999"
+        assert "600999" in dlg._preview_dialog.lbl_v3_info.text()
+
+        # 兼容旧结构（无 trades 键时）回退合并去重 notable_cases / top_winners / top_losers；显式 [] 则保持空列表
+        legacy_res = {
+            "total_elapsed_sec": 1.0,
+            "best_label": "LEGACY",
+            "signal_days": ["2026-12-24"],
+            "summary_table": {"LEGACY": {"count": 2, "avg_per_day": 2.0, "win_rate_pct": 50.0, "profit_factor": 1.2, "avg_net_pnl_pct": 0.5, "alpha_vs_mkt_pct": 0.2, "avg_t1_high_pct": 1.5, "t1_limit_up_rate": 0.0}},
+            "variants": {
+                "LEGACY": {
+                    "notable_cases": [{"signal_date": "2026-12-24", "entry_hhmm": "14:55", "code": "002645", "name": "华宏科技", "escape_type": "E1_SHAKEOUT", "sector_name": "稀土永磁", "entry_price": 12.31, "net_wave_pnl_pct": 4.84}],
+                    "top_winners": [{"signal_date": "2026-12-24", "entry_hhmm": "14:55", "code": "002645", "name": "华宏科技", "escape_type": "E1_SHAKEOUT", "sector_name": "稀土永磁", "entry_price": 12.31, "net_wave_pnl_pct": 4.84}],
+                    "top_losers": [{"signal_date": "2026-12-24", "entry_hhmm": "13:33", "code": "000001", "name": "平安银行", "escape_type": "E3_BOTTOM_SNAP", "sector_name": "银行", "entry_price": 10.50, "net_wave_pnl_pct": -1.20}],
+                },
+            },
+        }
+        dlg._on_done(legacy_res)
+        assert dlg.tbl_trades.rowCount() == 2
+        assert "共 2 笔" in dlg.lbl_trades_hint.text()
+
+        explicit_empty_res = {
+            "total_elapsed_sec": 1.0,
+            "best_label": "EMPTY",
+            "signal_days": ["2026-12-24"],
+            "summary_table": {"EMPTY": {"count": 0, "avg_per_day": 0.0, "win_rate_pct": 0.0, "profit_factor": 0.0, "avg_net_pnl_pct": 0.0, "alpha_vs_mkt_pct": 0.0, "avg_t1_high_pct": 0.0, "t1_limit_up_rate": 0.0}},
+            "variants": {
+                "EMPTY": {
+                    "trades": [],
+                    "notable_cases": [{"signal_date": "2026-12-24", "entry_hhmm": "14:55", "code": "002645", "name": "华宏科技", "escape_type": "E1_SHAKEOUT", "sector_name": "稀土永磁", "entry_price": 12.31, "net_wave_pnl_pct": 4.84}],
+                },
+            },
+        }
+        dlg._on_done(explicit_empty_res)
+        assert dlg.tbl_trades.rowCount() == 0
+        assert "共 0 笔" in dlg.lbl_trades_hint.text()
     finally:
         dlg.close()
+
+
+def test_follow_multiperiod_preview_dialog_v3_signals_and_shortcuts():
+    """验证 V3 信号注入（分时/日线不污染原字典）与 FollowMultiPeriodPreviewDialog 异步加载、切周期与翻股。"""
+    import time
+    from PyQt6.QtWidgets import QApplication
+    from ats.execution_follow.contracts import IntradayBar
+    from ats.ui.follow_strategy_manager_dialog import (
+        FollowMultiPeriodPreviewDialog,
+        inject_v3_signals_into_chart_payload,
+    )
+
+    # 1. 分时模式与日线模式注入 V3 买/退胶囊且不原地修改原字典
+    base_intraday = {
+        "chart_mode": "intraday",
+        "dates": ["2026-12-23", "2026-12-23", "2026-12-24", "2026-12-24"],
+        "hhmms": ["10:00", "14:55", "09:45", "14:30"],
+        "prices": [10.0, 10.2, 10.8, 10.5],
+        "chart_signals": [],
+    }
+    trade_ctx = {
+        "trade": {
+            "signal_date": "2026-12-23",
+            "entry_hhmm": "14:55",
+            "entry_price": 10.2,
+            "exit_date": "2026-12-24",
+            "exit_hhmm": "09:45",
+            "exit_rule": "S1_TRAIL_TP",
+            "net_wave_pnl_pct": 5.88,
+        }
+    }
+    out_i = inject_v3_signals_into_chart_payload(base_intraday, trade_ctx)
+    assert len(base_intraday["chart_signals"]) == 0
+    assert len(out_i["chart_signals"]) == 2
+    assert out_i["chart_signals"][0]["kind"] == "BUY_REAL" and out_i["chart_signals"][0]["idx"] == 1
+    assert out_i["chart_signals"][1]["kind"] == "SELL_S1" and out_i["chart_signals"][1]["idx"] == 2
+    assert "移动止盈" in out_i["chart_signals"][1]["label"]
+
+    base_day = {
+        "chart_mode": "day",
+        "dates": ["2026-12-22", "2026-12-23", "2026-12-24"],
+        "prices": [9.8, 10.2, 9.6],
+        "chart_signals": [],
+    }
+    out_d = inject_v3_signals_into_chart_payload(base_day, {
+        "trade": {**trade_ctx["trade"], "net_wave_pnl_pct": -5.88, "exit_rule": "S3_HARD_STOP"}
+    })
+    assert len(base_day["chart_signals"]) == 0
+    assert out_d["chart_signals"][0]["kind"] == "BUY_REAL" and out_d["chart_signals"][0]["idx"] == 1
+    assert out_d["chart_signals"][1]["kind"] == "SELL_S2" and out_d["chart_signals"][1]["idx"] == 2
+
+    # 2. Mock Feed 验证异步多周期加载、V3 信息条渲染、A/D 切周期与 ↑↓ 翻股
+    class _MockFeed:
+        def load_daily_context(self, _c, full=False):
+            return None
+
+        def load_multiday_bars(self, code, max_days=10):
+            base_px = 10.0 if code == "002645" else 20.0
+            bars = []
+            ts_v = 1766450000.0
+            for d in ("2026-12-23", "2026-12-24"):
+                for hm, off in (("09:35", 0.0), ("10:30", 0.2), ("14:55", 0.5)):
+                    ts_v += 60.0
+                    px = base_px + off
+                    bars.append(IntradayBar(
+                        ts=ts_v, date=d, hhmm=hm,
+                        open=px, high=px + 0.05, low=px - 0.05, close=px,
+                        volume=1000.0, amount=px * 1000.0, vwap=base_px + off * 0.5,
+                    ))
+            return bars
+
+        def fetch_multiday_intraday_from_tdx(self, _c, days=10):
+            return []
+
+        def fetch_today_minute_bars(self, _c):
+            return []
+
+        def load_daily_kline_payload(self, code, dl=120, pos=None):
+            return {
+                "chart_mode": "day",
+                "code": code,
+                "name": "测试股",
+                "dates": ["2026-12-22", "2026-12-23", "2026-12-24"],
+                "opens": [9.9, 10.1, 10.3],
+                "highs": [10.1, 10.4, 10.6],
+                "lows": [9.8, 10.0, 10.2],
+                "prices": [10.0, 10.3, 10.5],
+                "chart_signals": [],
+            }
+
+    app = QApplication.instance() or QApplication([])
+    dlg = FollowMultiPeriodPreviewDialog(feed=_MockFeed())
+    try:
+        siblings = [
+            {
+                "code": "002645", "name": "华宏科技",
+                "v3_context": {"source": "backtest", "variant_cn": "V9 · 生态接替全闭环", "trade": {**trade_ctx["trade"], "code": "002645", "sector_name": "稀土永磁", "sector_fs": 72.0, "score": 88.0, "escape_type": "E1_SHAKEOUT"}},
+            },
+            {
+                "code": "000001", "name": "平安银行",
+                "v3_context": {"source": "catcher_v3", "v3_info": {"compact_sector": "银行", "base_stage": "蓄势", "kinetic_label": "🚀率先冒头", "race_rank": 3, "first_mover_order": 1, "water_wave": "放水涨潮", "trigger_break_px": 11.2, "stop_px": 10.5, "tp1_px": 12.1}},
+            },
+        ]
+        dlg.inspect_stock("002645", "华宏科技", v3_context=siblings[0]["v3_context"], sibling_items=siblings, current_idx=0, period_mode="10d")
+        for _ in range(40):
+            app.processEvents()
+            if len(dlg.mini_chart._payload.get("prices") or ()) >= 6:
+                break
+            time.sleep(0.02)
+        assert len(dlg.mini_chart._payload.get("prices") or ()) == 6
+        assert any(s.get("kind") == "BUY_REAL" for s in (dlg.mini_chart._payload.get("chart_signals") or ()))
+        assert "V9 · 生态接替全闭环" in dlg.lbl_v3_info.text()
+        assert dlg._cost_price == pytest.approx(10.2)
+
+        # A/D 切周期：10d -> 20d -> day
+        assert dlg._rotate_period(1) == "20d"
+        assert dlg._rotate_period(1) == "day"
+        for _ in range(40):
+            app.processEvents()
+            if dlg.mini_chart._payload.get("chart_mode") == "day":
+                break
+            time.sleep(0.02)
+        assert dlg.mini_chart._payload.get("chart_mode") == "day"
+
+        # ↓ 翻股至 V3 捕手上下文并验证预埋红线绑定
+        dlg._step_sibling(1)
+        assert dlg._code == "000001"
+        assert "潮汐V3" in dlg.lbl_v3_info.text()
+        assert "11.20" in dlg.lbl_v3_info.text() and "10.50" in dlg.lbl_v3_info.text()
+        assert dlg._cost_price == pytest.approx(11.2)
+        assert dlg._inval_price == pytest.approx(10.5)
+    finally:
+        dlg.close()
+
+
+def test_follow_multiperiod_preview_layout_persistence_and_shared_reuse(tmp_path):
+    """验证 FollowMultiPeriodPreviewDialog 位置/周期/置顶持久化恢复、最小化还原及全局单实例复用。"""
+    import json
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui import follow_strategy_manager_dialog as fmd
+
+    _app = QApplication.instance() or QApplication([])
+    layout_file = tmp_path / "preview_layout.json"
+    old_shared = fmd._SHARED_FOLLOW_PREVIEW_DIALOG
+    fmd._SHARED_FOLLOW_PREVIEW_DIALOG = None
+    try:
+        # 1. 首次创建并修改位置/尺寸/周期/置顶 -> 关闭同步持久化
+        dlg1 = fmd.get_shared_follow_multiperiod_preview(layout_config_path=layout_file)
+        dlg1.setGeometry(120, 90, 980, 620)
+        dlg1._set_chart_mode("5d")
+        dlg1._toggle_stay_on_top()
+        dlg1.close()
+
+        assert layout_file.is_file()
+        raw = layout_file.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf")
+        saved = json.loads(raw.decode("utf-8"))
+        assert saved["w"] == 980 and saved["h"] == 620
+        assert saved["chart_mode"] == "5d"
+        assert saved["stays_on_top"] is True
+
+        # 2. 新实例自动恢复持久化位置、尺寸、周期与置顶态
+        dlg2 = fmd.FollowMultiPeriodPreviewDialog(layout_config_path=layout_file)
+        try:
+            assert dlg2.width() == 980 and dlg2.height() == 620
+            assert dlg2._chart_mode == "5d"
+            assert dlg2._stays_on_top is True
+            assert bool(dlg2.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        finally:
+            dlg2.close()
+
+        # 3. 共享单实例复用 & 最小化后自动还原置前
+        s1 = fmd.get_shared_follow_multiperiod_preview(layout_config_path=layout_file)
+        s1.inspect_stock("002645", "华宏科技", v3_context={"source": "catcher_v3", "v3_info": {}})
+        s1.setWindowState(s1.windowState() | Qt.WindowState.WindowMinimized)
+        s2 = fmd.get_shared_follow_multiperiod_preview()
+        assert s2 is s1
+        s2.inspect_stock("000001", "平安银行", v3_context={"source": "catcher_v3", "v3_info": {}})
+        assert not s2.isMinimized()
+        assert s2._code == "000001"
+        s1.close()
+    finally:
+        fmd._SHARED_FOLLOW_PREVIEW_DIALOG = old_shared

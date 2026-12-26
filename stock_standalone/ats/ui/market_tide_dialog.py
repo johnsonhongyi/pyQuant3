@@ -5457,7 +5457,7 @@ class MarketTideDialog(QDialog):
         target = self._stock_context_row(index, view)
         if target is None:
             return
-        _, code, _ = target
+        _, code, name = target
         self._selected_stock_code = code
         if code not in self._overlay_stock_codes:
             self._overlay_stock_codes.append(code)
@@ -5467,6 +5467,83 @@ class MarketTideDialog(QDialog):
             self._pending_scroll_to_selected = True
             self._draw(force_tables=True)
         self.status.setText(f'已保留 {code} · 叠加 {len(self._overlay_stock_codes)} 条')
+
+        stock_catch = getattr(self, '_stock_catch_window', None)
+        if (
+            view is not None
+            and stock_catch is not None
+            and view is getattr(stock_catch, 'view', None)
+            and hasattr(stock_catch, 'v3_pendulum_button')
+            and stock_catch.v3_pendulum_button.isChecked()
+        ):
+            model = view.model()
+            rows = getattr(model, 'opportunity_rows', None) or ()
+            siblings = []
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                rc = str(r.get('code') or '').strip().zfill(6)
+                if not rc:
+                    continue
+                siblings.append({
+                    'code': rc,
+                    'name': str(r.get('name') or rc),
+                    'v3_context': {
+                        'source': 'catcher_v3',
+                        'row_rec': dict(r),
+                        'day': str((self.frame or {}).get('day', '') or ''),
+                        'slot': int(self.slider.value()) if hasattr(self, 'slider') else -1,
+                    },
+                })
+            row_i = index.row()
+            row_rec = dict(rows[row_i]) if 0 <= row_i < len(rows) and isinstance(rows[row_i], dict) else None
+            self._open_follow_multiperiod_view(
+                code,
+                name,
+                row_rec=row_rec,
+                sibling_items=siblings,
+                current_idx=row_i,
+            )
+
+    def _open_follow_multiperiod_view(
+        self,
+        code: str,
+        name: str = '',
+        *,
+        row_rec: Optional[dict] = None,
+        sibling_items: Optional[list] = None,
+        current_idx: int = 0,
+    ):
+        from ats.ui.follow_strategy_manager_dialog import get_shared_follow_multiperiod_preview
+        v3_info = {}
+        try:
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            v3_info = CatcherAlignmentEngine.get_instance().get_stock_v3_info(code) or {}
+        except Exception:
+            v3_info = {}
+        dlg = get_shared_follow_multiperiod_preview(
+            host=self._host_ref,
+            on_locate_tide=self._jump_to_v3_replay,
+        )
+        self._follow_preview_dialog = dlg
+        cur_day = str((self.frame or {}).get('day', '') or '')
+        cur_slot = int(self.slider.value()) if hasattr(self, 'slider') else -1
+        ctx = {
+            'source': 'catcher_v3',
+            'row_rec': dict(row_rec) if isinstance(row_rec, dict) else {},
+            'v3_info': dict(v3_info) if isinstance(v3_info, dict) else {},
+            'day': cur_day,
+            'slot': cur_slot,
+        }
+        dlg.inspect_stock(
+            code,
+            name,
+            v3_context=ctx,
+            sibling_items=sibling_items,
+            current_idx=current_idx,
+            period_mode=None,
+        )
+        return dlg
 
     def _sync_plot_overlays(self, frame: Optional[dict] = None):
         frame = frame or self.frame
@@ -5670,6 +5747,10 @@ class MarketTideDialog(QDialog):
         menu.addSeparator()
         menu.addAction(f'⚡ 发送到异动联动 {code}', lambda _checked=False, c=code, n=name: self._emit_link_stock(c, n))
         row_rec = dict(row_list[index.row()]) if (row_list is not None and 0 <= index.row() < len(row_list) and isinstance(row_list[index.row()], dict)) else None
+        menu.addAction(
+            f'📈 打开多周期 VWAP+OBV 视图 (V3信号) {code}',
+            lambda _checked=False, c=code, n=name, rr=row_rec: self._open_follow_multiperiod_view(c, n, row_rec=rr),
+        )
         menu.addAction(
             f'⚡ 转入跟单策略（0股观察·带预埋位） {code}',
             lambda _checked=False, c=code, n=name, rr=row_rec: self._transfer_stock_to_follow_strategy(c, n, shares=0, row_rec=rr),
@@ -6504,6 +6585,8 @@ class MarketTideDialog(QDialog):
         self.live_water_btn.setChecked(False)
         if self._multiday_dialog is not None:
             self._multiday_dialog.close()
+        if getattr(self, '_follow_preview_dialog', None) is not None:
+            self._follow_preview_dialog.close()
         self.timer.stop()
         if hasattr(self, '_auto_fit_timer'):
             self._auto_fit_timer.stop()

@@ -69,10 +69,63 @@ ESCAPE_TYPE_LABELS: Dict[int, str] = {
     3: "E3_BOTTOM_SNAP",
 }
 ESCAPE_TYPE_CN: Dict[str, str] = {
+    "NONE": "⚪无原型",
+    "UNKNOWN": "⚪未知原型",
     "E1_SHAKEOUT": "🎯黄金坑逃逸",
     "E2_COMPRESS": "🚀粘合突破",
     "E3_BOTTOM_SNAP": "⚡低位反包",
 }
+
+STRATEGY_VARIANT_CN: Dict[str, str] = {
+    "V0_BASELINE": "V0 · 全市场基线",
+    "V1_TAIL_FOCUS": "V1 · 尾盘聚焦",
+    "V3_POOL_SURGE_LOCK": "V3 · 异动池冲高锁盈",
+    "V6_LOW_BIAS_POOL_LOCK": "V6 · 低乖离异动池锁盈",
+    "V7_RACE_KINETIC_TOP_K": "V7 · 赛马动能Top10",
+    "V8_WATER_COUNTER_EBB": "V8 · 水量逆势抗退潮",
+    "V9_ECOLOGY_HANDOFF_FULL": "V9 · 生态接替全闭环",
+    "V10_PREPLACED_TRUE_BREAK": "V10 · 三段蓄势真突破",
+}
+
+STRATEGY_VARIANT_DESC_CN: Dict[str, str] = {
+    "V0_BASELINE": "全市场钟摆逃逸基线（严格出场）",
+    "V1_TAIL_FOCUS": "尾盘时段(>=13:30)或E1黄金坑聚焦（严格出场）",
+    "V3_POOL_SURGE_LOCK": "异动观察池多日迭代 + T+1冲高锁盈",
+    "V6_LOW_BIAS_POOL_LOCK": "20日低乖离(<=0%)异动观察池 + T+1冲高锁盈",
+    "V7_RACE_KINETIC_TOP_K": "横向赛马排位 + K2/K3/K4动能每日Top10 + 赛马领跑护盾",
+    "V8_WATER_COUNTER_EBB": "全市场水量波次门控抗退潮 + 赛马领跑护盾",
+    "V9_ECOLOGY_HANDOFF_FULL": "水量 + 紧凑题材 + 赛马动能 + 新老生态接替四层闭环 + 赛马领跑护盾",
+    "V10_PREPLACED_TRUE_BREAK": "盘前三段式蓄势底座 + 盘中水量/赛马/题材过滤真突破 + 赛马领跑护盾",
+}
+
+EXIT_RULE_CN: Dict[str, str] = {
+    "S1_BE_LOCK": "保本锁盈",
+    "S1_TRAIL_TP": "移动止盈",
+    "S1_PROFIT_LOCK": "冲高锁盈",
+    "S2_BREAK": "双线破位",
+    "S2_REDUCED_EXIT": "减仓离场",
+    "S2_WEAK_EOD": "尾盘走弱",
+    "S3_HARD_STOP": "硬止损",
+}
+
+
+def format_strategy_variant_cn(label: str) -> str:
+    s = str(label or "").strip()
+    return STRATEGY_VARIANT_CN.get(s, s)
+
+
+def format_escape_type_cn(escape_type: str) -> str:
+    s = str(escape_type or "").strip()
+    return ESCAPE_TYPE_CN.get(s, s)
+
+
+def format_exit_rule_cn(exit_rule: str) -> str:
+    s = str(exit_rule or "").strip()
+    if s in EXIT_RULE_CN:
+        return EXIT_RULE_CN[s]
+    if s.startswith("HORIZON_T") and s[len("HORIZON_T"):].isdigit():
+        return f"T+{s[len('HORIZON_T'):]}到期平仓"
+    return s
 
 
 def _limit_pct_array(codes: Sequence[str], names: Sequence[str] = ()) -> np.ndarray:
@@ -1513,6 +1566,7 @@ class RollingMultiDayBacktester:
             "by_day": by_day,
             "by_combo": by_combo,
             "candidate_filters": candidate_filters,
+            "trades": [asdict(t) for t in trades],
             "top_winners": [asdict(t) for t in sorted_pnl[:10]],
             "top_losers": [asdict(t) for t in sorted_pnl[-10:]],
             "notable_cases": notable,
@@ -1597,7 +1651,7 @@ class RollingMultiDayBacktester:
 
         for label, s_mode, e_mode in configs:
             if progress_cb:
-                progress_cb(f"运行消融方案 {label} ({s_mode} / {e_mode})...")
+                progress_cb(f"运行消融方案 {format_strategy_variant_cn(label)}...")
             res = self._run_with_snapshots(
                 all_days=all_days,
                 snaps_by_day=snaps_by_day,

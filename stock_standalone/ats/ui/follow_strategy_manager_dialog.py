@@ -929,6 +929,8 @@ class MiniMultiDayVWAPWidget(QWidget):
                 self._draw_capsule(p, sx, sy - 14, lbl, QColor("#713f12"), QColor("#fde047"), QColor("#facc15"), placed_rects, top_pad, split_y - 6)
             elif kind == "BUY_SIG":
                 self._draw_capsule(p, sx, sy + 14, lbl, QColor("#064e3b"), QColor("#a7f3d0"), QColor("#10b981"), placed_rects, top_pad, split_y - 6, prefer_down=True)
+            elif kind == "SELL_S2":
+                self._draw_capsule(p, sx, sy - 16, lbl, QColor("#7f1d1d"), QColor("#ffffff"), QColor("#ef4444"), placed_rects, top_pad, split_y - 6)
 
         # 右侧防重叠标签
         r_items: List[Tuple[float, str, str]] = []
@@ -1005,6 +1007,675 @@ class MiniMultiDayVWAPWidget(QWidget):
             extra = f"  |  {self._summary_banner}" if self._summary_banner else ""
             p.setPen(QColor("#cbd5e1"))
             p.drawText(left_pad + 4, 17, f"{code} {name} [日线K线]  |  白:M5 黄:M10 紫:M20 虚绿:20V{extra}{ztxt}")
+
+
+# ── 2b. V3 信号叠加与独立多周期 VWAP/OBV 快速查看视图 ───────────────────────
+def inject_v3_signals_into_chart_payload(
+    payload: Dict[str, Any],
+    v3_context: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    在不原地修改原 payload 缓存的前提下，将 V3 回测买卖点叠加进 chart_signals。
+    支持分时模式（dates + hhmms）与日线模式（dates）。
+    """
+    if not payload or not isinstance(payload, dict):
+        return {}
+    out = dict(payload)
+    orig_sigs = list(payload.get("chart_signals") or ())
+    out["chart_signals"] = orig_sigs
+    if not v3_context or not isinstance(v3_context, dict):
+        return out
+    trade = v3_context.get("trade")
+    if not isinstance(trade, dict):
+        return out
+
+    dates = [str(d or "")[:10] for d in (out.get("dates") or ())]
+    hhmms = [str(h or "")[:5] for h in (out.get("hhmms") or ())]
+    prices = out.get("prices") or ()
+    n = len(dates)
+    if n == 0 or len(prices) != n:
+        return out
+
+    is_day = (out.get("chart_mode") == "day")
+
+    def _find_idx(target_day: str, target_hhmm: str = "") -> int:
+        td = str(target_day or "").strip()[:10]
+        if not td:
+            return -1
+        day_idxs = [i for i, d in enumerate(dates) if d == td]
+        if not day_idxs:
+            return -1
+        if is_day or not target_hhmm or len(hhmms) != n:
+            return day_idxs[-1]
+        th = str(target_hhmm).strip()[:5]
+        for i in day_idxs:
+            if hhmms[i] >= th:
+                return i
+        return day_idxs[-1]
+
+    try:
+        from ats.fusion.tide_pendulum_backtest import format_exit_rule_cn
+    except Exception:
+        def format_exit_rule_cn(x: str) -> str:
+            return str(x or "")
+
+    sig_d = str(trade.get("signal_date", "") or "")
+    ent_hm = str(trade.get("entry_hhmm", "") or "")
+    ent_px = float(trade.get("entry_price", 0.0) or 0.0)
+    ent_idx = _find_idx(sig_d, ent_hm)
+    if ent_idx >= 0:
+        px_plot = ent_px if ent_px > 0 else float(prices[ent_idx] or 0.0)
+        if px_plot > 0:
+            orig_sigs.append({
+                "idx": ent_idx,
+                "price": px_plot,
+                "kind": "BUY_REAL",
+                "label": f"V3买 {px_plot:.2f}",
+            })
+
+    ex_d = str(trade.get("exit_date", "") or "")
+    ex_hm = str(trade.get("exit_hhmm", "") or "")
+    ex_rule = str(trade.get("exit_rule", "") or "")
+    pnl = float(trade.get("net_wave_pnl_pct", 0.0) or 0.0)
+    if ex_d:
+        ex_idx = _find_idx(ex_d, ex_hm)
+        if ex_idx >= 0:
+            px_ex = float(prices[ex_idx] or 0.0)
+            if px_ex <= 0 and ent_px > 0:
+                px_ex = ent_px * (1.0 + pnl / 100.0)
+            if px_ex > 0:
+                ex_cn = format_exit_rule_cn(ex_rule) if ex_rule else "退出"
+                orig_sigs.append({
+                    "idx": ex_idx,
+                    "price": px_ex,
+                    "kind": "SELL_S1" if pnl >= 0.0 else "SELL_S2",
+                    "label": f"V3退 {ex_cn} {pnl:+.1f}%",
+                })
+    return out
+
+
+def _preview_layout_config_path() -> Path:
+    if _is_pytest():
+        return Path(tempfile.gettempdir()) / "ats_test_follow_multiperiod_preview_layout.json"
+    try:
+        from sys_utils import get_app_root, get_conf_path
+        return Path(get_conf_path("follow_multiperiod_preview_layout.json", get_app_root()))
+    except Exception:
+        return Path(tempfile.gettempdir()) / "follow_multiperiod_preview_layout.json"
+
+
+_SHARED_FOLLOW_PREVIEW_DIALOG: Optional["FollowMultiPeriodPreviewDialog"] = None
+
+
+def get_shared_follow_multiperiod_preview(
+    *,
+    host: Any = None,
+    feed: Optional[RamdiskTdxDataFeed] = None,
+    on_locate_tide: Optional[Callable[[str, int, str], None]] = None,
+    layout_config_path: Optional[str | Path] = None,
+) -> "FollowMultiPeriodPreviewDialog":
+    """获取或复用全局唯一的多周期 VWAP+OBV 快速查看窗（跨潮汐捕手与 V3 回测共用）。"""
+    global _SHARED_FOLLOW_PREVIEW_DIALOG
+    dlg = _SHARED_FOLLOW_PREVIEW_DIALOG
+    if dlg is not None:
+        try:
+            _ = dlg.isVisible()
+        except RuntimeError:
+            dlg = None
+            _SHARED_FOLLOW_PREVIEW_DIALOG = None
+    if dlg is None:
+        dlg = FollowMultiPeriodPreviewDialog(
+            parent=None,
+            host=host,
+            feed=feed,
+            on_locate_tide=on_locate_tide,
+            layout_config_path=layout_config_path,
+        )
+        _SHARED_FOLLOW_PREVIEW_DIALOG = dlg
+    else:
+        if host is not None:
+            dlg._host = host
+            if dlg._feed is None:
+                follow_dlg = getattr(host, "_follow_strategy_dlg", None)
+                dlg._feed = getattr(follow_dlg, "_feed", None)
+        if feed is not None:
+            dlg._custom_feed = feed
+            dlg._feed = feed
+        if on_locate_tide is not None:
+            dlg._on_locate_tide = on_locate_tide
+        dlg.btn_locate_tide.setEnabled(callable(dlg._on_locate_tide))
+    return dlg
+
+
+class FollowMultiPeriodPreviewDialog(QDialog):
+    """
+    轻量只读多周期 VWAP(VW/3V/5V/20V) + OBV(30) 快速查看窗：
+    - 复刻 FollowStrategyManagerDialog 同款原生 QPainter 双副图与快捷键；
+    - 叠加 V3 回测买卖点或 V3 潮汐捕手预埋位/动能/赛马/紧凑题材信息；
+    - 自动持久化并恢复窗口位置/尺寸/最大化/周期/置顶，全局复用且自动置前显示；
+    - 绝不污染实盘跟单持仓表（仅用户主动点击【转入跟单观察】时写入）。
+    """
+
+    _sig_payload_ready = pyqtSignal(int, str, str, dict)
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        host: Any = None,
+        feed: Optional[RamdiskTdxDataFeed] = None,
+        on_locate_tide: Optional[Callable[[str, int, str], None]] = None,
+        layout_config_path: Optional[str | Path] = None,
+    ):
+        super().__init__(None)
+        self._owner_parent = parent
+        self._host = host
+        self._custom_feed = feed
+        self._feed = feed
+        if self._feed is None and host is not None:
+            follow_dlg = getattr(host, "_follow_strategy_dlg", None)
+            self._feed = getattr(follow_dlg, "_feed", None)
+        self._on_locate_tide = on_locate_tide
+        self._engine = IncrementalVWAPFeatureEngine()
+        self._daily_kline_mem: Dict[str, Dict[str, Any]] = {}
+        self._req_seq: int = 0
+        self._code: str = ""
+        self._name: str = ""
+        self._chart_mode: str = "10d"
+        self._v3_context: Optional[Dict[str, Any]] = None
+        self._sibling_items: List[Dict[str, Any]] = []
+        self._current_idx: int = -1
+        self._cost_price: float = 0.0
+        self._inval_price: float = 0.0
+        self._stays_on_top: bool = False
+        self._saved_maximized: bool = False
+        self._restoring_layout: bool = False
+        self._closed: bool = False
+        self._layout_path = Path(layout_config_path) if layout_config_path else _preview_layout_config_path()
+        self._layout_save_timer = QTimer(self)
+        self._layout_save_timer.setSingleShot(True)
+        self._layout_save_timer.setInterval(300)
+        self._layout_save_timer.timeout.connect(lambda: self._save_layout(sync=True))
+
+        self.setObjectName("FollowMultiPeriodPreviewDialog")
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setWindowTitle("📈 多周期 VWAP + OBV 快速查看 (V3信号)")
+        self.resize(1080, 680)
+        self.setMinimumSize(680, 440)
+        self.setStyleSheet("""
+            QDialog { background-color: #0b1017; color: #e2e8f0; }
+            QPushButton {
+                background-color: #1e293b; color: #cbd5e1; border: 1px solid #334155;
+                border-radius: 3px; padding: 3px 9px; font-size: 8.5pt;
+            }
+            QPushButton:hover { background-color: #334155; color: #f8fafc; }
+            QPushButton:checked {
+                background-color: #0369a1; color: #ffffff; border-color: #38bdf8; font-weight: bold;
+            }
+            QPushButton:disabled { color: #64748b; background-color: #0f172a; }
+        """)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(4)
+
+        self.lbl_v3_info = QLabel("选择 V3 潮汐捕手或回测成交流水记录以查看多周期 VWAP 与 V3 交易信号")
+        self.lbl_v3_info.setWordWrap(True)
+        self.lbl_v3_info.setStyleSheet(
+            "background-color: #111827; color: #fde68a; border: 1px solid #334155; "
+            "border-radius: 4px; padding: 5px 8px; font-size: 9pt;"
+        )
+        lay.addWidget(self.lbl_v3_info)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(4)
+        lbl_p = QLabel("周期:")
+        lbl_p.setStyleSheet("color: #cbd5e1; font-weight: bold; font-size: 8.5pt;")
+        bar.addWidget(lbl_p)
+        self._mode_btns: Dict[str, QPushButton] = {}
+        for mode_key, lbl in (("1d", "当日"), ("3d", "3日"), ("5d", "5日"), ("10d", "10日"), ("20d", "20日"), ("day", "日线")):
+            b = QPushButton(lbl)
+            b.setCheckable(True)
+            b.setChecked(mode_key == self._chart_mode)
+            b.clicked.connect(lambda _c=False, m=mode_key: self._set_chart_mode(m))
+            self._mode_btns[mode_key] = b
+            bar.addWidget(b)
+
+        self.btn_zoom_reset = QPushButton("↺ 复原缩放")
+        self.btn_zoom_reset.clicked.connect(lambda: self.mini_chart.reset_zoom())
+        self.btn_pin = QPushButton("📌 置顶(T)")
+        self.btn_pin.setCheckable(True)
+        self.btn_pin.clicked.connect(self._toggle_stay_on_top)
+        self.btn_transfer = QPushButton("⚡ 转入跟单观察(0股)")
+        self.btn_transfer.clicked.connect(self._on_transfer_to_follow)
+        self.btn_locate_tide = QPushButton("🎯 定位潮汐3D")
+        self.btn_locate_tide.setEnabled(callable(self._on_locate_tide))
+        self.btn_locate_tide.clicked.connect(self._on_locate_tide_clicked)
+        bar.addWidget(self.btn_zoom_reset)
+        bar.addWidget(self.btn_pin)
+        bar.addWidget(self.btn_transfer)
+        bar.addWidget(self.btn_locate_tide)
+        bar.addStretch(1)
+        hint = QLabel("A/D切周期  1~6直达  ↑↓翻股  滚轮缩放  左键拖拽  右键复原  T置顶")
+        hint.setStyleSheet("color: #94a3b8; font-size: 8pt;")
+        bar.addWidget(hint)
+        lay.addLayout(bar)
+
+        self.mini_chart = MiniMultiDayVWAPWidget(self)
+        lay.addWidget(self.mini_chart, 1)
+
+        self._sig_payload_ready.connect(self._on_payload_ready)
+        self._restore_layout()
+
+    def _schedule_save_layout(self) -> None:
+        if self._restoring_layout:
+            return
+        self._layout_save_timer.start()
+
+    def _save_layout(self, sync: bool = False) -> None:
+        _ = sync
+        try:
+            is_max = bool(self.isMaximized())
+            g = self.normalGeometry() if is_max else self.geometry()
+            gx, gy, gw, gh = int(g.x()), int(g.y()), max(680, int(g.width())), max(440, int(g.height()))
+            data = {
+                "x": gx,
+                "y": gy,
+                "w": gw,
+                "h": gh,
+                "geometry": [gx, gy, gw, gh],
+                "is_maximized": is_max,
+                "chart_mode": self._chart_mode,
+                "stays_on_top": bool(self._stays_on_top),
+            }
+            self._layout_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._layout_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp), str(self._layout_path))
+        except Exception:
+            pass
+
+    def _restore_layout(self) -> None:
+        if not self._layout_path.is_file():
+            return
+        self._restoring_layout = True
+        try:
+            d = json.loads(self._layout_path.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                return
+            geo = d.get("geometry")
+            if isinstance(geo, list) and len(geo) == 4:
+                gx, gy, gw, gh = int(geo[0]), int(geo[1]), max(680, int(geo[2])), max(440, int(geo[3]))
+                target_rect = QRect(gx, gy, gw, gh)
+                app = QApplication.instance()
+                screens = list(app.screens()) if app is not None else []
+                if screens and any(s.availableGeometry().intersects(target_rect) for s in screens):
+                    self.setGeometry(target_rect)
+                else:
+                    self.resize(gw, gh)
+            self._saved_maximized = bool(d.get("is_maximized", False))
+            cm = str(d.get("chart_mode", "") or "")
+            if cm in self._mode_btns:
+                self._chart_mode = cm
+                for k, b in self._mode_btns.items():
+                    b.setChecked(k == self._chart_mode)
+            saved_top = bool(d.get("stays_on_top", False))
+            if saved_top != self._stays_on_top:
+                self._stays_on_top = saved_top
+                self.btn_pin.setChecked(saved_top)
+                flags = self.windowFlags()
+                if saved_top:
+                    flags |= Qt.WindowType.WindowStaysOnTopHint
+                else:
+                    flags &= ~Qt.WindowType.WindowStaysOnTopHint
+                self.setWindowFlags(flags)
+        except Exception:
+            pass
+        finally:
+            self._restoring_layout = False
+
+    def bring_to_front(self) -> None:
+        """恢复最小化并自动将窗口置前激活显示。"""
+        if self.isMinimized():
+            self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+        if not self.isVisible():
+            if self._saved_maximized:
+                self.showMaximized()
+            else:
+                self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        if not self._restoring_layout and self.isVisible() and not self.isMinimized() and not self.isMaximized():
+            self._schedule_save_layout()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if not self._restoring_layout and self.isVisible() and not self.isMinimized() and not self.isMaximized():
+            self._schedule_save_layout()
+
+    def _ensure_feed(self) -> RamdiskTdxDataFeed:
+        if self._feed is None:
+            self._feed = RamdiskTdxDataFeed()
+        return self._feed
+
+    def _toggle_stay_on_top(self) -> None:
+        self._stays_on_top = not self._stays_on_top
+        self.btn_pin.setChecked(self._stays_on_top)
+        flags = self.windowFlags()
+        if self._stays_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        else:
+            flags &= ~Qt.WindowType.WindowStaysOnTopHint
+        was_vis = self.isVisible()
+        self.setWindowFlags(flags)
+        if was_vis:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        self._schedule_save_layout()
+
+    def _set_chart_mode(self, mode_key: str) -> None:
+        if mode_key not in ("1d", "3d", "5d", "10d", "20d", "day"):
+            mode_key = "10d"
+        changed = (mode_key != self._chart_mode)
+        self._chart_mode = mode_key
+        for k, b in self._mode_btns.items():
+            b.setChecked(k == self._chart_mode)
+        if changed:
+            self.mini_chart.reset_zoom()
+            self._schedule_save_layout()
+        if self._code:
+            self._start_load(self._code, self._chart_mode)
+
+    def _rotate_period(self, delta: int) -> str:
+        try:
+            idx = _CHART_MODES.index(self._chart_mode)
+        except ValueError:
+            idx = _CHART_MODES.index("10d")
+        nxt = _CHART_MODES[(idx + int(delta)) % len(_CHART_MODES)]
+        self._set_chart_mode(nxt)
+        return nxt
+
+    def _step_sibling(self, delta: int) -> None:
+        if not self._sibling_items:
+            return
+        cur = self._current_idx if 0 <= self._current_idx < len(self._sibling_items) else 0
+        nxt = max(0, min(len(self._sibling_items) - 1, cur + int(delta)))
+        if nxt == cur:
+            return
+        item = self._sibling_items[nxt]
+        self.inspect_stock(
+            str(item.get("code", "") or ""),
+            str(item.get("name", "") or ""),
+            v3_context=item.get("v3_context"),
+            sibling_items=self._sibling_items,
+            current_idx=nxt,
+            period_mode=self._chart_mode,
+        )
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        mods = event.modifiers()
+        no_ctrl_alt = not (mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
+        if key == Qt.Key.Key_A and no_ctrl_alt:
+            self._rotate_period(-1)
+            event.accept()
+            return
+        if key == Qt.Key.Key_D and no_ctrl_alt:
+            self._rotate_period(1)
+            event.accept()
+            return
+        if key == Qt.Key.Key_T and mods == Qt.KeyboardModifier.NoModifier:
+            self._toggle_stay_on_top()
+            event.accept()
+            return
+        if key == Qt.Key.Key_0:
+            self.mini_chart.reset_zoom()
+            event.accept()
+            return
+        _mode_shortcuts = {
+            Qt.Key.Key_1: "1d", Qt.Key.Key_2: "3d", Qt.Key.Key_3: "5d",
+            Qt.Key.Key_4: "10d", Qt.Key.Key_5: "20d", Qt.Key.Key_6: "day",
+        }
+        if key in _mode_shortcuts:
+            self._set_chart_mode(_mode_shortcuts[key])
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_PageUp):
+            self._step_sibling(-1)
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Down, Qt.Key.Key_PageDown):
+            self._step_sibling(1)
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape:
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _format_v3_banner(self, code: str, name: str, v3_context: Optional[Dict[str, Any]]) -> Tuple[str, float, float]:
+        ctx = dict(v3_context) if isinstance(v3_context, dict) else {}
+        trade = ctx.get("trade") if isinstance(ctx.get("trade"), dict) else None
+        if trade is not None:
+            try:
+                from ats.fusion.tide_pendulum_backtest import (
+                    format_escape_type_cn,
+                    format_exit_rule_cn,
+                    format_strategy_variant_cn,
+                )
+            except Exception:
+                format_escape_type_cn = lambda x: str(x or "")
+                format_exit_rule_cn = lambda x: str(x or "")
+                format_strategy_variant_cn = lambda x: str(x or "")
+            var_cn = str(ctx.get("variant_cn") or format_strategy_variant_cn(ctx.get("variant_key", "")) or "V3回测")
+            sig_d = str(trade.get("signal_date", "") or "")
+            ent_hm = str(trade.get("entry_hhmm", "") or "")
+            esc_cn = format_escape_type_cn(str(trade.get("escape_type", "") or ""))
+            sc_v = float(trade.get("score", 0.0) or 0.0)
+            sec_nm = str(trade.get("sector_name", "") or "")
+            sec_fs = float(trade.get("sector_fs", 0.0) or 0.0)
+            ent_px = float(trade.get("entry_price", 0.0) or 0.0)
+            ex_d = str(trade.get("exit_date", "") or "")
+            ex_hm = str(trade.get("exit_hhmm", "") or "")
+            ex_cn = format_exit_rule_cn(str(trade.get("exit_rule", "") or ""))
+            pnl = float(trade.get("net_wave_pnl_pct", 0.0) or 0.0)
+            t1_op = float(trade.get("t1_open_pct", 0.0) or 0.0)
+            t1_hi = float(trade.get("t1_high_pct", 0.0) or 0.0)
+            t1_cl = float(trade.get("t1_close_pct", 0.0) or 0.0)
+            text = (
+                f"📊 V3回测 [{var_cn}] | {code} {name} | 信号: {sig_d} {ent_hm} {esc_cn} ({sc_v:.0f}分) | "
+                f"板块: {sec_nm}(fs={sec_fs:.0f}) | 进场: {ent_px:.2f} → 退出: {ex_d} {ex_hm} {ex_cn} | "
+                f"扣费盈亏: {pnl:+.2f}% | T+1开/高/收: {t1_op:+.2f}%/{t1_hi:+.2f}%/{t1_cl:+.2f}%"
+            )
+            return text, ent_px, 0.0
+
+        rec = ctx.get("row_rec") if isinstance(ctx.get("row_rec"), dict) else {}
+        info = ctx.get("v3_info") if isinstance(ctx.get("v3_info"), dict) else {}
+        if not info and not rec:
+            try:
+                from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                info = CatcherAlignmentEngine.get_instance().get_stock_v3_info(code) or {}
+            except Exception:
+                info = {}
+
+        def _pick(k: str, default: Any = "") -> Any:
+            v = info.get(k)
+            if v not in (None, "", 0, 0.0):
+                return v
+            v2 = rec.get(k)
+            if v2 not in (None, "", 0, 0.0):
+                return v2
+            return default
+
+        c_sec = str(_pick("compact_sector", "") or _pick("sector", "") or "-")
+        base_stage = str(_pick("base_stage", "") or "-")
+        kin = str(_pick("kinetic_label", "") or _pick("kinetic_state", "") or "-")
+        r_rank = _pick("race_rank", 0)
+        fm = _pick("first_mover_order", 0) or _pick("first_mover", 0)
+        w_wave = str(_pick("water_wave", "") or _pick("wave_short", "") or "-")
+        trig_px = float(_pick("trigger_break_px", 0.0) or 0.0)
+        stop_px = float(_pick("stop_px", 0.0) or 0.0)
+        tp1_px = float(_pick("tp1_px", 0.0) or 0.0)
+        text = (
+            f"🐎 潮汐V3 | {code} {name} | 紧凑题材: {c_sec} | 底座: {base_stage} | 动能: {kin} | "
+            f"赛马: R{r_rank} 先手#{fm} | 水量: {w_wave} | "
+            f"预埋位: 触发 {trig_px:.2f} / 止损红线 {stop_px:.2f} / 目标 {tp1_px:.2f}"
+        )
+        return text, trig_px, stop_px
+
+    def inspect_stock(
+        self,
+        code: str,
+        name: str = "",
+        *,
+        v3_context: Optional[Dict[str, Any]] = None,
+        sibling_items: Optional[List[Dict[str, Any]]] = None,
+        current_idx: int = 0,
+        period_mode: Optional[str] = None,
+    ) -> None:
+        c6 = norm_code6(code)
+        if not c6:
+            return
+        if self._closed and not self.isVisible():
+            self._restore_layout()
+        self._closed = False
+        self._code = c6
+        self._name = resolve_cn_stock_name(c6, name)
+        self._v3_context = dict(v3_context) if isinstance(v3_context, dict) else {}
+        self._sibling_items = list(sibling_items) if sibling_items else []
+        self._current_idx = int(current_idx) if self._sibling_items else -1
+        if period_mode in ("1d", "3d", "5d", "10d", "20d", "day"):
+            self._chart_mode = period_mode
+            for k, b in self._mode_btns.items():
+                b.setChecked(k == self._chart_mode)
+
+        banner_txt, cost_px, inval_px = self._format_v3_banner(c6, self._name, self._v3_context)
+        self._cost_price = float(cost_px or 0.0)
+        self._inval_price = float(inval_px or 0.0)
+        self.lbl_v3_info.setText(banner_txt)
+        pos_txt = f" [{self._current_idx + 1}/{len(self._sibling_items)}]" if self._sibling_items and self._current_idx >= 0 else ""
+        self.setWindowTitle(f"📈 多周期 VWAP + OBV 快速查看 · {c6} {self._name}{pos_txt}")
+        self.btn_locate_tide.setEnabled(callable(self._on_locate_tide))
+        self.bring_to_front()
+        self._start_load(c6, self._chart_mode)
+
+    def _start_load(self, c6: str, mode_key: str) -> None:
+        self._req_seq += 1
+        seq = self._req_seq
+        if mode_key == "day":
+            cached = self._daily_kline_mem.get(c6)
+            if cached:
+                self._apply_payload(cached)
+        if _is_pytest() and self._custom_feed is None:
+            return
+
+        def _worker() -> None:
+            try:
+                feed = self._ensure_feed()
+                if mode_key == "day":
+                    pl = feed.load_daily_kline_payload(c6, dl=120, pos=None) or {}
+                    self._sig_payload_ready.emit(seq, c6, mode_key, pl)
+                    return
+
+                req_days = int(mode_key[:-1]) if mode_key.endswith("d") else 10
+                try:
+                    d_ctx = feed.load_daily_context(c6, full=False)
+                    if d_ctx is not None:
+                        self._engine.set_daily_context(c6, d_ctx)
+                except Exception:
+                    pass
+                bars = list(feed.load_multiday_bars(c6, max_days=max(req_days, 10)) or ())
+                distinct_days = {getattr(b, "date", "") for b in bars if getattr(b, "date", "")}
+                if req_days >= 10 and len(distinct_days) < req_days:
+                    try:
+                        tdx_bars = list(feed.fetch_multiday_intraday_from_tdx(c6, days=req_days) or ())
+                        if tdx_bars:
+                            merged_map: Dict[Tuple[str, str], Any] = {}
+                            for b in bars:
+                                merged_map[(str(getattr(b, "date", "")), str(getattr(b, "hhmm", "")))] = b
+                            for b in tdx_bars:
+                                merged_map[(str(getattr(b, "date", "")), str(getattr(b, "hhmm", "")))] = b
+                            bars = [merged_map[k] for k in sorted(merged_map.keys())]
+                    except Exception:
+                        pass
+                if mode_key == "1d" and len(bars) < 10:
+                    try:
+                        td_bars = list(feed.fetch_today_minute_bars(c6) or ())
+                        if td_bars:
+                            bars = td_bars
+                    except Exception:
+                        pass
+                if bars:
+                    self._engine.seed_multiday_bars(c6, bars)
+                pl = self._engine.get_mini_chart_payload(c6, max_days=req_days, pos=None) or {}
+                self._sig_payload_ready.emit(seq, c6, mode_key, pl)
+            except Exception as exc:
+                logger.debug("[FollowMultiPeriodPreviewDialog] 加载 %s (%s) 失败: %s", c6, mode_key, exc)
+                self._sig_payload_ready.emit(seq, c6, mode_key, {})
+
+        threading.Thread(target=_worker, name=f"FollowPreview-{c6}-{mode_key}", daemon=True).start()
+
+    def _on_payload_ready(self, seq: int, c6: str, mode_key: str, payload: Dict[str, Any]) -> None:
+        if self._closed or seq != self._req_seq or c6 != self._code or mode_key != self._chart_mode:
+            return
+        if mode_key == "day" and payload:
+            self._daily_kline_mem[c6] = payload
+        self._apply_payload(payload)
+
+    def _apply_payload(self, payload: Dict[str, Any]) -> None:
+        injected = inject_v3_signals_into_chart_payload(payload, self._v3_context)
+        self.mini_chart.set_payload(
+            injected,
+            cost_price=self._cost_price,
+            inval_price=self._inval_price,
+            period_key=self._chart_mode,
+        )
+
+    def _on_transfer_to_follow(self) -> None:
+        if not self._code:
+            return
+        try:
+            from ats.ui.market_tide_stock_catch import transfer_stock_to_follow_manager
+            ctx = self._v3_context or {}
+            transfer_stock_to_follow_manager(
+                self._code,
+                self._name,
+                shares=0,
+                row_rec=ctx.get("row_rec"),
+                v3_info=ctx.get("v3_info"),
+                host=self._host,
+            )
+            self.lbl_v3_info.setText(f"✅ 已转入跟单策略观察(0股): {self._code} {self._name} | " + self.lbl_v3_info.text())
+        except Exception as exc:
+            self.lbl_v3_info.setText(f"⚠️ 转入跟单观察失败: {exc}")
+
+    def _on_locate_tide_clicked(self) -> None:
+        if not callable(self._on_locate_tide) or not self._code:
+            return
+        ctx = self._v3_context or {}
+        trade = ctx.get("trade") if isinstance(ctx.get("trade"), dict) else {}
+        day = str(ctx.get("day") or trade.get("signal_date") or "")
+        slot = int(ctx.get("slot", -1))
+        self._on_locate_tide(day, slot, self._code)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._closed = True
+        self._req_seq += 1
+        self._layout_save_timer.stop()
+        self._saved_maximized = bool(self.isMaximized())
+        self._save_layout(sync=True)
+        super().closeEvent(event)
 
 
 # ── 3. 策略参数热调对话框 ─────────────────────────────────────────────────────
