@@ -220,7 +220,7 @@ def ats_linkage_snapshot(now, day, replay=False):
     """只读已经运行的 ATS 缓存，不创建引擎、不发起额外行情请求。"""
     alpha = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 龙头突击")
     ladder = dict(status="unavailable", ts=0.0, rows={}, details={}, label="ATS 涨停天梯")
-    tide = dict(status="unavailable", ts=0.0, rows={}, details={}, ebb_labels={}, label="ATS 潮汐捕手",
+    tide = dict(status="unavailable", ts=0.0, rows={}, details={}, ebb_labels={}, v3_badges={}, v3_summary={}, label="ATS 潮汐捕手",
                 expected_codes=set(), stale_codes=set(), stats={})
     if replay or day != time.strftime("%Y-%m-%d", time.localtime(now)):
         alpha["status"] = ladder["status"] = tide["status"] = "historical"
@@ -302,6 +302,7 @@ def ats_linkage_snapshot(now, day, replay=False):
         stamp = finite(snap.get("ts")) or 0.0
         snap_day = str(snap.get("day") or "")
         tide["stats"] = eng.get_stats(day)
+        tide["v3_summary"] = eng.get_v3_market_summary()
         if snap_day == day and _same_day_fresh(stamp, now, 300):
             tide["status"] = "fresh"
             tide["ts"] = stamp
@@ -310,6 +311,9 @@ def ats_linkage_snapshot(now, day, replay=False):
                 tide["rows"][c] = row
                 tide["expected_codes"].add(c)
                 al = eng.get_stock_alignment(c) or {}
+                v3_b = eng.get_v3_linkage_badge(c, day=day) if hasattr(eng, "get_v3_linkage_badge") else {}
+                if v3_b:
+                    tide["v3_badges"][c] = v3_b
                 grad = al.get("gradient_label") or "观察"
                 fs = float(row.get("follow_strength") or al.get("sector_follow_strength") or 0.0)
                 rk = int(row.get("rank") or 0)
@@ -320,9 +324,10 @@ def ats_linkage_snapshot(now, day, replay=False):
                     tide["ebb_labels"][c] = ebb_tag
                 ebb_rsn = str(al.get("ebb_reason") or "").strip()
                 ebb_detail = f"；退潮 {escape(str(al.get('ebb_label') or ebb_tag))}" + (f"({escape(ebb_rsn)})" if ebb_rsn else "") if ebb_lvl >= 1 else ""
+                v3_det = f"；V3 {escape(str(v3_b.get('detail_line')))}" if v3_b.get("detail_line") else ""
                 tide["details"][c] = (
                     f"潮汐捕手{'Top' + str(rk) if rk > 0 else '活跃'}；板块 {escape(str(row.get('sector') or '未知'))}(强度{fs:.0f})；"
-                    f"梯度 {escape(str(grad))}；共振 {escape(str(al.get('resonance_badge') or '潮汐'))}{ebb_detail}"
+                    f"梯度 {escape(str(grad))}；共振 {escape(str(al.get('resonance_badge') or '潮汐'))}{ebb_detail}{v3_det}"
                 )
         elif stamp > 0:
             tide["status"] = "stale"
@@ -355,11 +360,16 @@ def linkage_cell(snapshot, kind, code):
             return "未入潮汐Top", "ATS 潮汐捕手：该股未进入当前潮汐活跃/Top观察池。"
         rk = int(row.get("rank") or 0)
         fs = float(row.get("follow_strength") or 0.0)
-        sec = str(row.get("sector") or "")[:6]
+        v3_b = (source.get("v3_badges") or {}).get(clean_code) or {}
+        c_sec = str(v3_b.get("compact_sector") or "")
+        sec = (c_sec or str(row.get("sector") or ""))[:6]
         val = f"Top{rk}·{sec}({fs:.0f})" if rk > 0 else f"强{fs:.0f}·{sec}"
         ebb_lbl = (source.get("ebb_labels") or {}).get(clean_code)
+        k_tag = str(v3_b.get("kinetic_tag") or "")
         if ebb_lbl:
             val = f"{val}·{ebb_lbl}"
+        elif k_tag:
+            val = f"{val}·{k_tag}"
         return val, source["details"].get(clean_code, val)
     if source["status"] == "historical":
         value = "历史日期未关联"

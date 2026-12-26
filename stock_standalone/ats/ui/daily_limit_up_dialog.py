@@ -2710,6 +2710,9 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                     reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
                 if int(al.get("ebb_level") or 0) >= 1:
                     reason += f" | 警示:{al.get('ebb_label')}"
+                v3_b = CatcherAlignmentEngine.get_instance().get_v3_linkage_badge(c)
+                if v3_b.get("kinetic_tag"):
+                    reason += f" | V3:{v3_b['short_badge']}"
         except Exception:
             pass
         try:
@@ -3324,6 +3327,9 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                             f"| 板块跟随{al.get('sector_follow_strength', 0):.0f} | 跟踪{al.get('days_tracked', 1)}日 "
                             f"浮盈{al.get('cum_return_pct', 0):+.1f}%({al.get('profit_state', '')}){ebb_note}"
                         )
+                        v3_b = CatcherAlignmentEngine.get_instance().get_v3_linkage_badge(code)
+                        if v3_b.get("detail_line"):
+                            tip += f"\n• 🐎 潮汐钟摆V3: {v3_b['detail_line']}"
                 except Exception:
                     pass
                 q_sort_score = compute_ladder_quality_sort_score(r)

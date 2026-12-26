@@ -2399,3 +2399,41 @@ def test_catcher_broadcaster_and_alert_notifier_v3_ecology_and_kinetic_routing(t
         now=now_ts + 5.0,
     )
     assert sent2 == []
+
+
+def test_hot_pool_presenter_v3_linkage_badge_and_detail(tmp_path, monkeypatch):
+    """M3 门禁：梯度热榜 linkage_snapshot / linkage_cell 透出 V3 水量摘要、紧凑题材、动能徽标与预埋价位。"""
+    import ats.ui.hot_pool_presenter as hp_mod
+
+    now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "m3_hp.json"), persist_enabled=False)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    eng.tide_day = today
+    eng.tide_ts = now
+    eng.tide_stocks = {
+        "002645": {"rank": 1, "sector": "新能源汽车", "follow_strength": 68.0},
+    }
+    eng._v3_day = today
+    eng._v3_water_snap = {
+        "wave_phase": "PANIC_EBB",
+        "wave_label": "🔻放水退潮",
+        "wave_short": "放水退潮",
+        "mkt_water_norm_vr": 1.15,
+    }
+    eng._v3_stock_cache["002645"] = {
+        "compact_sector": "稀土永磁",
+        "compact_fs": 65.0,
+        "rank_dp_pct": 98.0,
+        "rank_vb_pct": 96.0,
+        "water_conc": 4.51,
+        "kinetic_label": "⚡引领冲关",
+    }
+    monkeypatch.setattr(CatcherAlignmentEngine, "get_instance", classmethod(lambda cls: eng))
+    monkeypatch.setattr(hp_mod, "_tdx_quote_session_active", lambda: True)
+    snap = hp_mod.ats_linkage_snapshot(now, today)
+    assert snap["tide"]["v3_summary"]["wave_short"] == "放水退潮"
+    val, detail = hp_mod.linkage_cell(snap, "tide", "002645")
+    assert "Top1·稀土永磁(68)" in val
+    assert val.endswith("·⚡冲关")
+    assert "稀土永磁(65)" in detail and "4.51x" in detail

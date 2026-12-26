@@ -2576,6 +2576,9 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
                         reason += f" | 多维:{al.get('resonance_badge')}({al.get('gradient_label')}) 跟踪{al.get('days_tracked', 1)}日浮盈{al.get('cum_return_pct', 0):+.1f}%"
                     if int(al.get("ebb_level") or 0) >= 1:
                         reason += f" | 警示:{al.get('ebb_label')}"
+                    v3_b = CatcherAlignmentEngine.get_instance().get_v3_linkage_badge(c)
+                    if v3_b.get("kinetic_tag"):
+                        reason += f" | V3:{v3_b['short_badge']}"
             except Exception:
                 pass
 
@@ -2809,6 +2812,9 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
                 align_suffix = f" | {al.get('gradient_label')}·{al.get('resonance_badge')}·跟踪{al.get('days_tracked', 1)}日({al.get('cum_return_pct', 0):+.1f}%)"
                 ebb_note = f" | 退潮:{al.get('ebb_label')}({al.get('ebb_reason', '')})" if int(al.get("ebb_level") or 0) >= 1 else ""
                 type_tip += f"\n• 🌊 捕手多维对齐: {al.get('gradient_label')} | 共振:{al.get('resonance_badge')} | 板块跟随{al.get('sector_follow_strength', 0):.0f} | 累计浮盈{al.get('cum_return_pct', 0):+.1f}%({al.get('profit_state', '')}){ebb_note}"
+                v3_b = CatcherAlignmentEngine.get_instance().get_v3_linkage_badge(code_clean)
+                if v3_b.get("detail_line"):
+                    type_tip += f"\n• 🐎 潮汐钟摆V3: {v3_b['detail_line']}"
         except Exception:
             pass
         buy_type_score = compute_buy_type_sort_score(r)

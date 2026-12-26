@@ -4544,7 +4544,11 @@ class FusionLadderDialog(QWidget, WindowMixin):
                         align_info = None
                         try:
                             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
-                            align_info = CatcherAlignmentEngine.get_instance().get_stock_alignment(st.code)
+                            c_eng = CatcherAlignmentEngine.get_instance()
+                            align_info = c_eng.get_stock_alignment(st.code)
+                            v3_b = c_eng.get_v3_linkage_badge(st.code)
+                            if v3_b.get("detail_line"):
+                                tide_tip = f"{tide_tip}\n• 🐎 潮汐钟摆V3: {v3_b['detail_line']}"
                         except Exception:
                             align_info = None
                         grad_val = str(align_info.get("gradient_label") or "--") if align_info else "--"
@@ -4660,7 +4664,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 active_filters.append("板块")
             catcher_stat_txt = ""
             try:
-                c_stats = (linkage.get("tide") or {}).get("stats") or {}
+                tide_lk = linkage.get("tide") or {}
+                c_stats = tide_lk.get("stats") or {}
+                v3_sum = tide_lk.get("v3_summary") or {}
+                v3_part = ""
+                nvr = v3_sum.get("mkt_water_norm_vr")
+                if nvr is not None:
+                    v3_part += f" · 💧水量{float(nvr):.2f}x({v3_sum.get('wave_short', '震荡轮动')})"
+                if v3_sum.get("handoff_text"):
+                    v3_part += f" · {v3_sum['handoff_text']}"
                 if c_stats.get("total", 0) > 0:
                     gc = c_stats.get("gradient_counts") or {}
                     ebb_cnt = int(c_stats.get("ebb_warn_count") or 0)
@@ -4668,8 +4680,10 @@ class FusionLadderDialog(QWidget, WindowMixin):
                     catcher_stat_txt = (
                         f" · 捕手跟踪{c_stats['total']}股(留强{c_stats['active_strong']} · "
                         f"胜率{c_stats['win_rate']:.0f}% · 均盈{c_stats['avg_return_pct']:+.1f}% · "
-                        f"G4:{gc.get(4,0)} G3:{gc.get(3,0)} · 共振{c_stats['multi_resonance_count']}{ebb_part})"
+                        f"G4:{gc.get(4,0)} G3:{gc.get(3,0)} · 共振{c_stats['multi_resonance_count']}{ebb_part}{v3_part})"
                     )
+                elif v3_part:
+                    catcher_stat_txt = v3_part
             except Exception:
                 pass
             self.lbl_hp_stats.setText(f"{source_label} · 当前席位{n_core+n_trend+n_bottom} · 趋势:{n_trend} · 候补:{n_reserve} · 留存席位{retained_seats} · 历史{len(hp_state.observation_history)}"
