@@ -24,7 +24,9 @@ from ats.fusion.tide_pendulum_backtest import (
     _aggregate_group,
     _enrich_anchors_from_daily_cube,
     _simulate_forward_wave_exit,
+    _work_time_ratio_from_hhmm,
     BacktestTradeRecord,
+    compute_best_sector_fs_at_slot,
     evaluate_pendulum_escape_slot_vec,
 )
 
@@ -426,3 +428,164 @@ def test_pendulum_pool_cap_and_nan_dp_fallback():
     assert st["total"] == 5
     # 必须保留最高分 5 只（codes 7..11）
     assert set(pool.entries.keys()) == {f"{i:06d}" for i in range(7, 12)}
+
+
+def test_future_poison_bit_exact_causality():
+    """
+    强制零未来函数门禁单测：
+    暴力篡改 `cutoff_slot (2026-12-23 13:35)` 之后的全部日线与分钟 bar（价格×9.9、量额×99），
+    断言截断前所有核心模块输出逐位完全一致（zero lookahead）。
+    """
+    import copy
+    from ats.fusion.market_tide import MINUTES, TideDay, day_bounds
+
+    n_days = 30
+    n_codes = 12
+    base_d = datetime.date(2026, 11, 12)
+    dates = []
+    cur = base_d
+    while len(dates) < n_days:
+        if cur.weekday() < 5:
+            dates.append(cur.strftime("%Y-%m-%d"))
+        cur += datetime.timedelta(days=1)
+    cutoff_day = dates[-2]
+    next_day = dates[-1]
+    codes = tuple(f"0026{i:02d}" for i in range(n_codes))
+    rng = np.random.default_rng(42)
+    px_base = 12.0 + np.cumsum(rng.normal(0.0, 0.12, size=(n_days, n_codes)), axis=0).astype(np.float32)
+    px_base = np.maximum(px_base, 5.0)
+    vol_base = np.full((n_days, n_codes), 1_500_000.0, dtype=np.float64)
+    amt_base = px_base.astype(np.float64) * vol_base
+
+    cube_orig = DailyHistoryCube(
+        list(dates), codes, px_base.copy(), px_base + 0.25, px_base - 0.25, px_base.copy(),
+        vol_base.copy(), amt_base.copy(), source="poison-orig",
+    )
+    cube_pois = copy.deepcopy(cube_orig)
+    d_pos = cube_pois.dates.index(cutoff_day)
+    cube_pois.open[d_pos:] *= 9.9
+    cube_pois.high[d_pos:] *= 9.9
+    cube_pois.low[d_pos:] *= 0.1
+    cube_pois.close[d_pos:] *= 9.9
+    cube_pois.vol[d_pos:] *= 99.0
+    cube_pois.amount[d_pos:] *= 99.0
+
+    # 构造 2 日分钟缓存（每 5 分钟一根 bar，覆盖 09:30~15:00）
+    dt_m = np.dtype([
+        ("time", "<i8"), ("open", "<f4"), ("high", "<f4"),
+        ("low", "<f4"), ("close", "<f4"), ("volume", "<f4"), ("amount", "<f4"),
+    ])
+    slot_indices = list(range(0, len(MINUTES), 5))
+    cutoff_min = 13 * 60 + 35
+    cutoff_slot = int(np.where(MINUTES == cutoff_min)[0][0])
+    cutoff_ts_sec = day_bounds(cutoff_day)[0] + cutoff_min * 60 + 59
+
+    cache_orig = {}
+    cache_pois = {}
+    for ci, c6 in enumerate(codes):
+        rows_o = []
+        rows_p = []
+        for ds in (cutoff_day, next_day):
+            d_start = day_bounds(ds)[0]
+            for sl in slot_indices:
+                m_val = int(MINUTES[sl])
+                t_sec = d_start + m_val * 60
+                t_ms = int(t_sec * 1000)
+                p_val = float(12.0 + 0.01 * ci + 0.002 * sl)
+                v_val = float(25000.0 + 100.0 * sl)
+                a_val = p_val * v_val
+                rows_o.append((t_ms, p_val, p_val + 0.05, p_val - 0.05, p_val, v_val, a_val))
+                if t_sec > cutoff_ts_sec:
+                    rows_p.append((t_ms, p_val * 9.9, p_val * 9.9, p_val * 0.1, p_val * 9.9, v_val * 99.0, a_val * 99.0))
+                else:
+                    rows_p.append((t_ms, p_val, p_val + 0.05, p_val - 0.05, p_val, v_val, a_val))
+        cache_orig[c6] = np.array(rows_o, dtype=dt_m)
+        cache_pois[c6] = np.array(rows_p, dtype=dt_m)
+
+    members = {c6: (f"股{i}", "稀土永磁" if i < 8 else "新能源汽车") for i, c6 in enumerate(codes)}
+    ind_map = {c6: ("有色" if i < 8 else "汽配") for i, c6 in enumerate(codes)}
+
+    anc_o, dmat_o = _enrich_anchors_from_daily_cube(members, {}, cube_orig, cutoff_day)
+    anc_p, dmat_p = _enrich_anchors_from_daily_cube(members, {}, cube_pois, cutoff_day)
+    assert np.array_equal(dmat_o.ma20_prev, dmat_p.ma20_prev)
+    assert np.array_equal(dmat_o.hist_pv_19, dmat_p.hist_pv_19)
+    assert np.array_equal(dmat_o.entry_gate_ok, dmat_p.entry_gate_ok)
+
+    td_o = TideDay(cutoff_day, members, "unit-orig", industry_map=ind_map, prev_anchors=anc_o)
+    td_o.import_cache(cache_orig)
+    td_o.calculate()
+    sn_o = td_o.snapshot(include_heavy=True)
+
+    td_p = TideDay(cutoff_day, members, "unit-pois", industry_map=ind_map, prev_anchors=anc_p)
+    td_p.import_cache(cache_pois)
+    td_p.calculate()
+    sn_p = td_p.snapshot(include_heavy=True)
+
+    for key in ("prices", "day_pct_stock", "vwap_bias_stock", "stock_anomaly", "sector_score", "sector_tier", "sector_peers"):
+        a = np.nan_to_num(sn_o[key][:cutoff_slot + 1], nan=-9999.0)
+        b = np.nan_to_num(sn_p[key][:cutoff_slot + 1], nan=-9999.0)
+        assert np.array_equal(a, b), f"Future leak detected in TideDay.{key}"
+
+    for attr in ("raw_vol", "vwap_today", "raw_low"):
+        a = np.nan_to_num(getattr(td_o, attr)[:cutoff_slot + 1], nan=-9999.0)
+        b = np.nan_to_num(getattr(td_p, attr)[:cutoff_slot + 1], nan=-9999.0)
+        assert np.array_equal(a, b), f"Future leak detected in TideDay.{attr}"
+
+    fs_o, si_o = compute_best_sector_fs_at_slot(sn_o, cutoff_slot)
+    fs_p, si_p = compute_best_sector_fs_at_slot(sn_p, cutoff_slot)
+    assert np.array_equal(fs_o, fs_p)
+    assert np.array_equal(si_o, si_p)
+
+    # 向量化逃逸 & 分时方向判别 & 观察池预热逐位一致
+    px_o = np.nan_to_num(sn_o["prices"][cutoff_slot], nan=0.0)
+    px_p = np.nan_to_num(sn_p["prices"][cutoff_slot], nan=0.0)
+    vw_o = np.nan_to_num(td_o.vwap_today[cutoff_slot], nan=0.0)
+    vw_p = np.nan_to_num(td_p.vwap_today[cutoff_slot], nan=0.0)
+    cv_o = np.nansum(np.where(np.isfinite(td_o.raw_vol[:cutoff_slot + 1]), td_o.raw_vol[:cutoff_slot + 1], 0.0), axis=0)
+    cv_p = np.nansum(np.where(np.isfinite(td_p.raw_vol[:cutoff_slot + 1]), td_p.raw_vol[:cutoff_slot + 1], 0.0), axis=0)
+    esc_o = evaluate_pendulum_escape_slot_vec(
+        px=px_o, day_high=px_o + 0.2, day_low=np.maximum(px_o - 0.2, 0.01),
+        vw=vw_o, vw_prev=vw_o, cum_vol=cv_o, cum_amt=cv_o * px_o,
+        obv=cv_o, maobv=cv_o * 0.9, hhmm_int=1335,
+        work_ratio=_work_time_ratio_from_hhmm(1335), daily_mat=dmat_o,
+    )
+    esc_p = evaluate_pendulum_escape_slot_vec(
+        px=px_p, day_high=px_p + 0.2, day_low=np.maximum(px_p - 0.2, 0.01),
+        vw=vw_p, vw_prev=vw_p, cum_vol=cv_p, cum_amt=cv_p * px_p,
+        obv=cv_p, maobv=cv_p * 0.9, hhmm_int=1335,
+        work_ratio=_work_time_ratio_from_hhmm(1335), daily_mat=dmat_p,
+    )
+    assert np.array_equal(esc_o["escape_type"], esc_p["escape_type"])
+    assert np.array_equal(esc_o["escape_score"], esc_p["escape_score"])
+
+    reg_o = classify_intraday_regime_vec(
+        px=px_o, vw=vw_o, v3=esc_o["v3"], v5=esc_o["v5"],
+        day_high=px_o + 0.2, day_low=np.maximum(px_o - 0.2, 0.01),
+        day_pct=np.nan_to_num(sn_o["day_pct_stock"][cutoff_slot], nan=0.0),
+        mkt_med_pct=0.0, obv=cv_o, maobv=cv_o * 0.9,
+        vw_slope_pct=np.zeros(n_codes, dtype=np.float32),
+        abv_vw_ratio=np.full(n_codes, 0.6, dtype=np.float32),
+        down_vol_share=np.full(n_codes, 0.4, dtype=np.float32),
+        vwap_reject_cnt=np.zeros(n_codes, dtype=np.int32),
+        am_low=np.maximum(px_o - 0.2, 0.01), pm_low=np.maximum(px_o - 0.1, 0.01),
+        hhmm_int=1335,
+    )
+    reg_p = classify_intraday_regime_vec(
+        px=px_p, vw=vw_p, v3=esc_p["v3"], v5=esc_p["v5"],
+        day_high=px_p + 0.2, day_low=np.maximum(px_p - 0.2, 0.01),
+        day_pct=np.nan_to_num(sn_p["day_pct_stock"][cutoff_slot], nan=0.0),
+        mkt_med_pct=0.0, obv=cv_p, maobv=cv_p * 0.9,
+        vw_slope_pct=np.zeros(n_codes, dtype=np.float32),
+        abv_vw_ratio=np.full(n_codes, 0.6, dtype=np.float32),
+        down_vol_share=np.full(n_codes, 0.4, dtype=np.float32),
+        vwap_reject_cnt=np.zeros(n_codes, dtype=np.int32),
+        am_low=np.maximum(px_p - 0.2, 0.01), pm_low=np.maximum(px_p - 0.1, 0.01),
+        hhmm_int=1335,
+    )
+    assert np.array_equal(reg_o["regime"], reg_p["regime"])
+
+    pool_o = PendulumAnomalyPool()
+    pool_p = PendulumAnomalyPool()
+    pool_o.warm_seed_from_daily_cube(codes, cutoff_day, cube_orig)
+    pool_p.warm_seed_from_daily_cube(codes, cutoff_day, cube_pois)
+    assert set(pool_o.entries.keys()) == set(pool_p.entries.keys())
