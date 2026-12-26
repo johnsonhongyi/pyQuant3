@@ -605,6 +605,13 @@ class TideDay:
         self.market_valid = np.zeros(len(MINUTES), dtype=np.int32)
         self.market_up_ratio = np.full(len(MINUTES), np.nan, dtype=np.float32)
         self.market_avg_pct = np.full(len(MINUTES), np.nan, dtype=np.float32)
+        self.market_cum_vol = np.full(len(MINUTES), np.nan, dtype=np.float64)
+        self.market_water_vr = np.full(len(MINUTES), np.nan, dtype=np.float32)
+        self.market_water_norm_vr = np.full(len(MINUTES), np.nan, dtype=np.float32)
+        self.market_water_accel = np.full(len(MINUTES), np.nan, dtype=np.float32)
+        self.market_wave_phase = np.zeros(len(MINUTES), dtype=np.uint8)
+        self._prev_mkt_full_vol_cache: float = float('nan')
+        self._prev_mkt_full_vol_ver: int = -1
         self._run_min_day_pct = np.full(small, np.nan, dtype=np.float32)
         self._sec_turn_sum = np.zeros(small, dtype=np.float64)
         self._sec_turn_cnt = np.zeros(small, dtype=np.int16)
@@ -1351,6 +1358,11 @@ class TideDay:
         self.market_valid[slot] = int(valid_cnt)
         self.market_up_ratio[slot] = np.nan
         self.market_avg_pct[slot] = np.nan
+        self.market_cum_vol[slot] = np.nan
+        self.market_water_vr[slot] = np.nan
+        self.market_water_norm_vr[slot] = np.nan
+        self.market_water_accel[slot] = np.nan
+        self.market_wave_phase[slot] = 0
         if slot > 0:
             self._run_min_day_pct[slot] = self._run_min_day_pct[slot - 1]
             self._sec_turn_sum[slot] = self._sec_turn_sum[slot - 1]
@@ -1375,6 +1387,11 @@ class TideDay:
         self.market_valid[slot] = self.market_valid[src]
         self.market_up_ratio[slot] = self.market_up_ratio[src]
         self.market_avg_pct[slot] = self.market_avg_pct[src]
+        self.market_cum_vol[slot] = self.market_cum_vol[src]
+        self.market_water_vr[slot] = self.market_water_vr[src]
+        self.market_water_norm_vr[slot] = self.market_water_norm_vr[src]
+        self.market_water_accel[slot] = self.market_water_accel[src]
+        self.market_wave_phase[slot] = self.market_wave_phase[src]
 
     def _copy_structure_slot(self, slot: int, src: int) -> None:
         """当前时间片结构/梯队数据为空或严重不足时，沿用上一有效时间片，杜绝断档。"""
@@ -1611,6 +1628,7 @@ class TideDay:
                 self.market_avg_pct[t] = np.nan
 
             self.market_valid[t] = max(valid_cnt, day_valid_cnt)
+            self._update_market_water_slot(t, day_chg, day_valid)
 
             # 个股 VWAP 水平尺偏离% 与站上多日水平尺判定
             vwap_t = self.vwap_today[t]
@@ -2064,6 +2082,111 @@ class TideDay:
         )
         self.sector_anomaly[t] = np.where(eligible, np.minimum(np.maximum(sec_anom, 0.0), 100.0), np.nan).astype(np.float32)
 
+    def _prev_market_full_vol(self) -> float:
+        if self._prev_mkt_full_vol_ver == self.version and np.isfinite(self._prev_mkt_full_vol_cache):
+            return self._prev_mkt_full_vol_cache
+        prev_v = self.prev_avg_bar_vol
+        ok = np.isfinite(prev_v) & (prev_v > 0.0)
+        full_vol = float(prev_v[ok].sum(dtype=np.float64)) * 241.0 if ok.any() else 0.0
+        self._prev_mkt_full_vol_cache = full_vol
+        self._prev_mkt_full_vol_ver = self.version
+        return full_vol
+
+    def _update_market_water_slot(self, t: int, day_chg: np.ndarray, day_valid: np.ndarray) -> None:
+        """严格因果更新槽位 t 的全市场水量与 5 态潮汐波次（<0.2ms/slot）。"""
+        from ats.fusion.tide_water_and_race import (
+            TIDE_WAVE_CHOP,
+            TIDE_WAVE_DRY_EBB_TAIL,
+            TIDE_WAVE_DRY_FLOOD,
+            TIDE_WAVE_FLOOD_STRONG,
+            TIDE_WAVE_PANIC_EBB,
+            WAVE_PHASE_TO_INT,
+            intraday_cum_vol_fraction,
+        )
+        cum_row = self._cum_v[t]
+        cv_ok = np.isfinite(cum_row) & (cum_row > 0.0)
+        cum_v_t = float(cum_row[cv_ok].sum(dtype=np.float64)) if cv_ok.any() else 0.0
+        self.market_cum_vol[t] = cum_v_t if cum_v_t > 0.0 else np.nan
+
+        w0 = max(0, t - 14)
+        rv_cur = self.raw_vol[w0:t + 1]
+        rv_cur_ok = np.isfinite(rv_cur) & (rv_cur > 0.0)
+        rec15 = float(rv_cur[rv_cur_ok].sum(dtype=np.float64)) if rv_cur_ok.any() else 0.0
+        p1 = w0
+        p0 = max(0, p1 - 15)
+        if p1 > p0:
+            rv_prev = self.raw_vol[p0:p1]
+            rv_prev_ok = np.isfinite(rv_prev) & (rv_prev > 0.0)
+            prev15 = float(rv_prev[rv_prev_ok].sum(dtype=np.float64)) if rv_prev_ok.any() else 0.0
+        else:
+            prev15 = 0.0
+
+        accel = float(np.clip(rec15 / prev15 - 1.0, -1.0, 3.0)) if prev15 > 0.0 else 0.0
+        self.market_water_accel[t] = accel
+
+        m_val = int(MINUTES[t]) if 0 <= t < len(MINUTES) else 570
+        hhmm_int = (m_val // 60) * 100 + (m_val % 60)
+        u_frac = max(0.04, intraday_cum_vol_fraction(hhmm_int))
+        lin_frac = max(0.04, min(1.0, float(t + 1) / float(max(1, len(MINUTES)))))
+        prev_full_vol = self._prev_market_full_vol()
+        if prev_full_vol > 0.0 and cum_v_t > 0.0:
+            vr = (cum_v_t / lin_frac) / prev_full_vol
+            nvr = (cum_v_t / u_frac) / prev_full_vol
+            self.market_water_vr[t] = float(vr)
+            self.market_water_norm_vr[t] = float(nvr)
+        else:
+            nvr = float('nan')
+            self.market_water_vr[t] = np.nan
+            self.market_water_norm_vr[t] = np.nan
+
+        up_r = float(self.market_up_ratio[t]) if np.isfinite(self.market_up_ratio[t]) else float('nan')
+        if not np.isfinite(up_r) and day_valid.any():
+            up_r = float((day_chg[day_valid] > 0.0).mean() * 100.0)
+        eff_nvr = nvr if np.isfinite(nvr) else 1.0
+        if not np.isfinite(up_r):
+            phase = TIDE_WAVE_CHOP
+        elif up_r >= 55.0 and eff_nvr >= 1.0:
+            phase = TIDE_WAVE_FLOOD_STRONG
+        elif up_r >= 55.0 and eff_nvr < 1.0:
+            phase = TIDE_WAVE_DRY_FLOOD
+        elif up_r < 35.0 and eff_nvr >= 1.0:
+            phase = TIDE_WAVE_PANIC_EBB
+        elif up_r < 42.0 and (eff_nvr < 1.0 or accel < -0.05):
+            phase = TIDE_WAVE_DRY_EBB_TAIL
+        else:
+            phase = TIDE_WAVE_CHOP
+        self.market_wave_phase[t] = np.uint8(WAVE_PHASE_TO_INT.get(phase, 0))
+
+    def _market_water_summary(self, slot: int) -> Dict[str, Any]:
+        if slot < 0 or slot >= len(MINUTES):
+            return {}
+        from ats.fusion.tide_water_and_race import (
+            INT_TO_WAVE_PHASE,
+            TIDE_WAVE_LABELS,
+            WAVE_SHORT_LABELS,
+        )
+        wp = int(self.market_wave_phase[slot])
+        phase_key = INT_TO_WAVE_PHASE.get(wp, 'CHOP_ROTATION')
+        cv = float(self.market_cum_vol[slot])
+        vr = float(self.market_water_vr[slot])
+        nvr = float(self.market_water_norm_vr[slot])
+        acc = float(self.market_water_accel[slot])
+        up_r = float(self.market_up_ratio[slot])
+        avg_p = float(self.market_avg_pct[slot])
+        return {
+            'slot': int(slot),
+            'wave_phase': phase_key,
+            'wave_code': wp,
+            'wave_label': TIDE_WAVE_LABELS.get(phase_key, '〰️震荡轮动'),
+            'wave_short': WAVE_SHORT_LABELS.get(wp, '震荡轮动'),
+            'mkt_cum_vol': cv if np.isfinite(cv) else 0.0,
+            'mkt_water_vr': round(vr, 3) if np.isfinite(vr) else None,
+            'mkt_water_norm_vr': round(nvr, 3) if np.isfinite(nvr) else None,
+            'mkt_water_accel': round(acc, 3) if np.isfinite(acc) else 0.0,
+            'mkt_up_ratio': round(up_r, 2) if np.isfinite(up_r) else None,
+            'mkt_avg_pct': round(avg_p, 3) if np.isfinite(avg_p) else None,
+        }
+
     def _heavy_source_map(self) -> Dict[str, np.ndarray]:
         mats: Dict[str, np.ndarray] = {
             'strength': self.strength,
@@ -2189,6 +2312,12 @@ class TideDay:
             market_valid=self.market_valid.copy(),
             market_up_ratio=self.market_up_ratio.copy(),
             market_avg_pct=self.market_avg_pct.copy(),
+            market_cum_vol=self.market_cum_vol.copy(),
+            market_water_vr=self.market_water_vr.copy(),
+            market_water_norm_vr=self.market_water_norm_vr.copy(),
+            market_water_accel=self.market_water_accel.copy(),
+            market_wave_phase=self.market_wave_phase.copy(),
+            market_water_summary=self._market_water_summary(self.latest),
             heat=self.heat.copy(),
             heat_smooth=self.heat_smooth.copy(),
             cum_heat=self.cum_heat.copy(),

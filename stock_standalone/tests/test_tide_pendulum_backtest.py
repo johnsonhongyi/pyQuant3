@@ -1012,3 +1012,73 @@ def test_stock_forensic_diagnose_export_utf8(tmp_path: Path):
     assert not json_p.read_bytes().startswith(b"\xef\xbb\xbf")
     txt = md_p.read_text(encoding="utf-8")
     assert "差一点" in txt and "002640" in txt
+
+
+def test_market_tide_water_fields_causal_and_snapshot():
+    """B1 门禁：TideDay 快照透出全市场水量字段，且未来分钟篡改对截止槽位输出 Bit-Exact 无影响。"""
+    import time
+    from ats.fusion.market_tide import MINUTES, TideDay
+
+    n_stk = 40
+    codes = [f"000{i:03d}" for i in range(n_stk)]
+    members = {
+        c: (f"测{i}", "板块A" if i < 20 else "板块B")
+        for i, c in enumerate(codes)
+    }
+    prev_anchors = {
+        c: {"prev_close": 10.0, "prev_high": 10.2, "prev_low": 9.8}
+        for c in codes
+    }
+
+    def _build_day(poison_future: bool):
+        td = TideDay("2026-12-25", members, "2026-12-25", prev_anchors=prev_anchors)
+        td.prev_avg_bar_vol[:] = 1000.0
+        for s in range(40):
+            if poison_future and s > 20:
+                px = 20.0
+                vol = 999999.0
+            else:
+                px = 10.0 + (0.01 * s)
+                vol = 1200.0 + s * 20.0
+            td.raw[s, :] = np.where(np.arange(n_stk) < 28, px, 9.95)
+            td.raw_vol[s, :] = vol
+            td.raw_amt[s, :] = td.raw[s, :] * vol
+            td.stamps[s, :] = int(MINUTES[s]) * 60 + 59
+            td.dirty.add(s)
+        td.latest = 39
+        t0 = time.perf_counter()
+        td.calculate()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return td.snapshot(), elapsed_ms
+
+    snap_base, ms_base = _build_day(poison_future=False)
+    snap_pois, _ = _build_day(poison_future=True)
+
+    for key in (
+        "market_cum_vol",
+        "market_water_vr",
+        "market_water_norm_vr",
+        "market_water_accel",
+        "market_wave_phase",
+        "market_water_summary",
+    ):
+        assert key in snap_base
+
+    summary = snap_base["market_water_summary"]
+    assert summary["slot"] == 39
+    assert summary["mkt_cum_vol"] > 0.0
+    assert summary["mkt_water_norm_vr"] is not None
+    assert summary["wave_short"] in ("震荡轮动", "缩量退潮", "放水退潮", "缩量虚涨", "放水涨潮")
+
+    # 截止槽位 <= 20 必须逐位相等（Bit-Exact 零未来泄露）
+    for key in (
+        "market_cum_vol",
+        "market_water_vr",
+        "market_water_norm_vr",
+        "market_water_accel",
+        "market_wave_phase",
+    ):
+        a = snap_base[key][:21]
+        b = snap_pois[key][:21]
+        np.testing.assert_array_equal(a, b)
+    assert ms_base < 500.0

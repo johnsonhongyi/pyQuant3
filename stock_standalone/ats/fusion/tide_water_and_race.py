@@ -32,6 +32,24 @@ TIDE_WAVE_LABELS: Dict[str, str] = {
     TIDE_WAVE_CHOP: "〰️震荡轮动",
 }
 
+WAVE_PHASE_TO_INT: Dict[str, int] = {
+    TIDE_WAVE_CHOP: 0,
+    TIDE_WAVE_DRY_EBB_TAIL: 1,
+    TIDE_WAVE_PANIC_EBB: 2,
+    TIDE_WAVE_DRY_FLOOD: 3,
+    TIDE_WAVE_FLOOD_STRONG: 4,
+}
+
+INT_TO_WAVE_PHASE: Dict[int, str] = {v: k for k, v in WAVE_PHASE_TO_INT.items()}
+
+WAVE_SHORT_LABELS: Dict[int, str] = {
+    0: "震荡轮动",
+    1: "缩量退潮",
+    2: "放水退潮",
+    3: "缩量虚涨",
+    4: "放水涨潮",
+}
+
 BROAD_UMBRELLA_KEYWORDS: Tuple[str, ...] = (
     "深股通", "沪股通", "融资融券", "转融券", "富时罗素", "标普道琼斯", "MSCI",
     "证金", "汇金", "央企", "国企", "行业龙头", "百元股", "高价股", "低价股",
