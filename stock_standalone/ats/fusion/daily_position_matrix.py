@@ -111,6 +111,29 @@ class DailyPositionMatrix:
     hist_vol_19: np.ndarray
     entry_gate_ok: np.ndarray
     is_low_reversal: np.ndarray
+    # V3 三段式日线蓄势底座（红圈+黄圈+OBV）与预埋结构价位契约（全部可选，兼容旧构造）
+    imp_amp_pct: Optional[np.ndarray] = None
+    plat_hi: Optional[np.ndarray] = None
+    plat_lo: Optional[np.ndarray] = None
+    plat_amp_pct: Optional[np.ndarray] = None
+    plat_avg_vol: Optional[np.ndarray] = None
+    vol_shrink_ratio: Optional[np.ndarray] = None
+    higher_low_ok: Optional[np.ndarray] = None
+    obv_above_maobv_prev: Optional[np.ndarray] = None
+    red_circle_ok: Optional[np.ndarray] = None
+    yellow_wake_flag: Optional[np.ndarray] = None
+    trigger_break_px: Optional[np.ndarray] = None
+    stop_px: Optional[np.ndarray] = None
+    tp1_px: Optional[np.ndarray] = None
+
+    def __post_init__(self) -> None:
+        n = len(self.codes)
+        for attr in ("imp_amp_pct", "plat_hi", "plat_lo", "plat_amp_pct", "plat_avg_vol", "vol_shrink_ratio", "trigger_break_px", "stop_px", "tp1_px"):
+            if getattr(self, attr) is None:
+                setattr(self, attr, np.zeros(n, dtype=np.float32))
+        for attr in ("higher_low_ok", "obv_above_maobv_prev", "red_circle_ok", "yellow_wake_flag"):
+            if getattr(self, attr) is None:
+                setattr(self, attr, np.zeros(n, dtype=bool))
 
     def save_npz(self, path: Optional[str | Path] = None) -> Path:
         if path is None:
@@ -151,6 +174,19 @@ class DailyPositionMatrix:
                 hist_vol_19=self.hist_vol_19,
                 entry_gate_ok=self.entry_gate_ok,
                 is_low_reversal=self.is_low_reversal,
+                imp_amp_pct=self.imp_amp_pct,
+                plat_hi=self.plat_hi,
+                plat_lo=self.plat_lo,
+                plat_amp_pct=self.plat_amp_pct,
+                plat_avg_vol=self.plat_avg_vol,
+                vol_shrink_ratio=self.vol_shrink_ratio,
+                higher_low_ok=self.higher_low_ok,
+                obv_above_maobv_prev=self.obv_above_maobv_prev,
+                red_circle_ok=self.red_circle_ok,
+                yellow_wake_flag=self.yellow_wake_flag,
+                trigger_break_px=self.trigger_break_px,
+                stop_px=self.stop_px,
+                tp1_px=self.tp1_px,
             )
         os.replace(str(tmp), str(out_path))
         return out_path
@@ -185,6 +221,19 @@ class DailyPositionMatrix:
                 hist_vol_19=np.asarray(d["hist_vol_19"], dtype=np.float64),
                 entry_gate_ok=np.asarray(d["entry_gate_ok"], dtype=bool),
                 is_low_reversal=np.asarray(d["is_low_reversal"], dtype=bool),
+                imp_amp_pct=np.asarray(d["imp_amp_pct"], dtype=np.float32) if "imp_amp_pct" in d.files else None,
+                plat_hi=np.asarray(d["plat_hi"], dtype=np.float32) if "plat_hi" in d.files else None,
+                plat_lo=np.asarray(d["plat_lo"], dtype=np.float32) if "plat_lo" in d.files else None,
+                plat_amp_pct=np.asarray(d["plat_amp_pct"], dtype=np.float32) if "plat_amp_pct" in d.files else None,
+                plat_avg_vol=np.asarray(d["plat_avg_vol"], dtype=np.float32) if "plat_avg_vol" in d.files else None,
+                vol_shrink_ratio=np.asarray(d["vol_shrink_ratio"], dtype=np.float32) if "vol_shrink_ratio" in d.files else None,
+                higher_low_ok=np.asarray(d["higher_low_ok"], dtype=bool) if "higher_low_ok" in d.files else None,
+                obv_above_maobv_prev=np.asarray(d["obv_above_maobv_prev"], dtype=bool) if "obv_above_maobv_prev" in d.files else None,
+                red_circle_ok=np.asarray(d["red_circle_ok"], dtype=bool) if "red_circle_ok" in d.files else None,
+                yellow_wake_flag=np.asarray(d["yellow_wake_flag"], dtype=bool) if "yellow_wake_flag" in d.files else None,
+                trigger_break_px=np.asarray(d["trigger_break_px"], dtype=np.float32) if "trigger_break_px" in d.files else None,
+                stop_px=np.asarray(d["stop_px"], dtype=np.float32) if "stop_px" in d.files else None,
+                tp1_px=np.asarray(d["tp1_px"], dtype=np.float32) if "tp1_px" in d.files else None,
             )
 
 
@@ -630,6 +679,81 @@ class DailyHistoryCube:
         entry_gate_ok = valid_mask & (td_sell < 7) & (bias20_prev_pct <= 7.5)
         is_low_reversal = valid_mask & ((td_buy >= 5) | (bias20_prev_pct <= -3.5))
 
+        # V3 三段式日线蓄势底座（红圈+黄圈+OBV）与预埋结构价位契约（严格仅用 < asof_date）
+        imp_amp_pct = np.zeros(n_out, dtype=np.float64)
+        plat_hi = np.zeros(n_out, dtype=np.float64)
+        plat_lo = np.zeros(n_out, dtype=np.float64)
+        plat_amp_pct = np.zeros(n_out, dtype=np.float64)
+        plat_avg_vol = np.zeros(n_out, dtype=np.float64)
+        vol_shrink_ratio = np.zeros(n_out, dtype=np.float64)
+        higher_low_ok = np.zeros(n_out, dtype=bool)
+        obv_above_maobv_prev = np.zeros(n_out, dtype=bool)
+        red_circle_ok = np.zeros(n_out, dtype=bool)
+        yellow_wake_flag = np.zeros(n_out, dtype=bool)
+        trigger_break_px = np.zeros(n_out, dtype=np.float64)
+        stop_px = np.zeros(n_out, dtype=np.float64)
+        tp1_px = np.zeros(n_out, dtype=np.float64)
+
+        if t_sub >= 15:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                with np.errstate(all="ignore"):
+                    v_pos_all = np.where(v_sub > 0.0, v_sub, np.nan)
+                    iw_end = max(5, t_sub - 5)
+                    iw_start = max(0, t_sub - 30)
+                    imp_hi = np.nan_to_num(np.nanmax(h_ff[iw_start:iw_end], axis=0), nan=0.0)
+                    imp_lo = np.nan_to_num(np.nanmin(l_ff[iw_start:iw_end], axis=0), nan=0.0)
+                    imp_vp = np.nan_to_num(np.nanmax(v_pos_all[iw_start:iw_end], axis=0), nan=0.0)
+
+                    pw_start = max(0, t_sub - 9)
+                    plat_hi = np.nan_to_num(np.nanmax(c_ff[pw_start:t_sub], axis=0), nan=0.0)
+                    plat_lo = np.nan_to_num(np.nanmin(c_ff[pw_start:t_sub], axis=0), nan=0.0)
+                    plat_avg_vol = np.nan_to_num(np.nanmean(v_pos_all[pw_start:t_sub], axis=0), nan=0.0)
+
+                    imp_amp_pct = np.where(imp_lo > 0.0, (imp_hi / imp_lo - 1.0) * 100.0, 0.0)
+                    plat_amp_pct = np.where(plat_lo > 0.0, (plat_hi / plat_lo - 1.0) * 100.0, 0.0)
+                    vol_shrink_ratio = np.where(imp_vp > 0.0, plat_avg_vol / imp_vp, 0.0)
+                    higher_low_ok = (imp_lo > 0.0) & (plat_lo >= imp_lo * 1.015)
+
+                    # 严格因果日线 OBV / MAOBV(30)
+                    sign_c = np.zeros_like(c_ff)
+                    sign_c[1:] = np.where(
+                        np.isfinite(c_ff[1:]) & np.isfinite(c_ff[:-1]) & (c_ff[1:] > c_ff[:-1]),
+                        1.0,
+                        np.where(np.isfinite(c_ff[1:]) & np.isfinite(c_ff[:-1]) & (c_ff[1:] < c_ff[:-1]), -1.0, 0.0),
+                    )
+                    v_clean = np.where(np.isfinite(v_sub) & (v_sub > 0.0), v_sub, 0.0)
+                    obv_mat = np.cumsum(sign_c * v_clean, axis=0)
+                    obv_last = obv_mat[-1]
+                    obv_prev2 = obv_mat[-2] if t_sub >= 2 else obv_last
+                    maobv_last = np.nan_to_num(np.nanmean(obv_mat[-min(30, t_sub):], axis=0), nan=0.0)
+                    obv_above_maobv_prev = valid_mask & (obv_last >= maobv_last)
+
+                    red_circle_ok = (
+                        valid_mask
+                        & entry_gate_ok
+                        & (imp_amp_pct >= 10.0)
+                        & (plat_amp_pct <= 10.0)
+                        & (vol_shrink_ratio <= 0.65)
+                        & higher_low_ok
+                        & (bias20_prev_pct >= -4.5)
+                        & (bias20_prev_pct <= 5.5)
+                    )
+
+                    v_last3_max = np.nan_to_num(np.nanmax(v_sub[-min(3, t_sub):], axis=0), nan=0.0)
+                    c_last3_min = np.nan_to_num(np.nanmin(c_ff[-min(3, t_sub):], axis=0), nan=0.0)
+                    wake_vol = (plat_avg_vol > 0.0) & (v_last3_max >= plat_avg_vol * 1.25) & (c_last3_min >= plat_lo * 0.985)
+                    wake_obv = (obv_last >= maobv_last * 0.96) & (obv_last >= obv_prev2)
+                    yellow_wake_flag = red_circle_ok & (wake_vol | wake_obv)
+
+                    trigger_break_px = np.where(valid_mask & (plat_hi > 0.0), plat_hi * 1.005, 0.0)
+                    stop_px = np.where(
+                        valid_mask & (plat_lo > 0.0),
+                        np.minimum(trigger_break_px * 0.965, plat_lo * 0.975),
+                        0.0,
+                    )
+                    tp1_px = np.where(trigger_break_px > 0.0, trigger_break_px * 1.045, 0.0)
+
         return DailyPositionMatrix(
             asof_date=asof_date,
             source_last_date=src_last,
@@ -657,4 +781,17 @@ class DailyHistoryCube:
             hist_vol_19=hist_vol_19,
             entry_gate_ok=entry_gate_ok,
             is_low_reversal=is_low_reversal,
+            imp_amp_pct=imp_amp_pct.astype(np.float32),
+            plat_hi=plat_hi.astype(np.float32),
+            plat_lo=plat_lo.astype(np.float32),
+            plat_amp_pct=plat_amp_pct.astype(np.float32),
+            plat_avg_vol=plat_avg_vol.astype(np.float32),
+            vol_shrink_ratio=vol_shrink_ratio.astype(np.float32),
+            higher_low_ok=higher_low_ok,
+            obv_above_maobv_prev=obv_above_maobv_prev,
+            red_circle_ok=red_circle_ok,
+            yellow_wake_flag=yellow_wake_flag,
+            trigger_break_px=trigger_break_px.astype(np.float32),
+            stop_px=stop_px.astype(np.float32),
+            tp1_px=tp1_px.astype(np.float32),
         )

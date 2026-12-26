@@ -144,6 +144,10 @@ class PoolEntry:
     best_sector_fs: float = 0.0
     last_regime: int = REGIME_WASHOUT
     seed_reason: str = ""
+    base_stage: str = ""
+    trigger_break_px: float = 0.0
+    stop_px: float = 0.0
+    tp1_px: float = 0.0
 
 
 class PendulumAnomalyPool:
@@ -170,106 +174,60 @@ class PendulumAnomalyPool:
         max_pool_size: int = 250,
     ) -> int:
         """
-        严格只使用 `< asof_date` 的已完成日线预热异动池：
-        收紧筛选近 `lookback` 日真正放量/深坑下影异动且未大阴破位的标的，并按优先级截断至 `max_pool_size`。
+        严格只使用 `< asof_date` 的已完成日线预热三段式蓄势观察池：
+        - YELLOW_WAKE（红圈底座 + 黄圈温和放量唤醒或 OBV 临近/金叉）优先入池；
+        - RED_CIRCLE（红圈极致缩量横盘底座）次优入池；
+        - 同步携带预埋结构价位 `trigger_break_px` / `stop_px` / `tp1_px`。
         """
-        dates = list(getattr(daily_cube, "dates", ()))
-        prior_idx = [i for i, d in enumerate(dates) if d < asof_date]
-        if len(prior_idx) < 5:
+        del lookback  # 统一由 DailyHistoryCube.slice_for_day() 严格因果窗口计算
+        dmat = daily_cube.slice_for_day(codes, asof_date)
+        src_day = str(dmat.source_last_date or "")
+        if not src_day or len(dmat.codes) == 0:
             return 0
-        tail_idx = prior_idx[-max(2, lookback):]
-        code_map = getattr(daily_cube, "code_to_idx", {})
-        c_mat = daily_cube.close
-        o_mat = daily_cube.open
-        h_mat = daily_cube.high
-        l_mat = daily_cube.low
-        v_mat = daily_cube.vol
+
         candidates: List[PoolEntry] = []
+        red_arr = dmat.red_circle_ok
+        yel_arr = dmat.yellow_wake_flag
+        vs_arr = dmat.vol_shrink_ratio
+        pl_arr = dmat.plat_lo
+        trig_arr = dmat.trigger_break_px
+        stop_arr = dmat.stop_px
+        tp1_arr = dmat.tp1_px
 
-        end_r = prior_idx[-1]
-        start_20 = prior_idx[max(0, len(prior_idx) - 20)]
-        start_5 = prior_idx[max(0, len(prior_idx) - 5)]
-
-        for raw_c in codes:
-            c6 = str(raw_c or "").strip().split(".")[0].zfill(6)
+        for i, c6 in enumerate(dmat.codes):
             if c6 in self.entries:
                 continue
-            ci = code_map.get(c6)
-            if ci is None:
+            is_yel = bool(yel_arr[i])
+            is_red = bool(red_arr[i])
+            if not (is_yel or is_red):
                 continue
-            c_last = float(c_mat[end_r, ci])
-            if not (np.isfinite(c_last) and c_last > 0.0):
-                continue
-            c_20 = c_mat[start_20:end_r + 1, ci]
-            c_5 = c_mat[start_5:end_r + 1, ci]
-            fin20 = c_20[np.isfinite(c_20) & (c_20 > 0.0)]
-            fin5 = c_5[np.isfinite(c_5) & (c_5 > 0.0)]
-            if len(fin20) < 10 or len(fin5) < 3:
-                continue
-            m20 = float(np.mean(fin20))
-            m5 = float(np.mean(fin5))
-            if m20 <= 0.0:
-                continue
-            spread_pct = abs(m5 - m20) / m20 * 100.0
-            bias20 = (c_last / m20 - 1.0) * 100.0
-            if bias20 > 5.0 or spread_pct > 4.0:
-                continue
-
-            v_slice = v_mat[start_5:end_r + 1, ci]
-            v_pos = np.where(v_slice > 0.0, v_slice, np.nan)
-            if not np.any(np.isfinite(v_pos)):
-                continue
-            v_avg = float(np.nanmean(v_pos))
-            if not np.isfinite(v_avg) or v_avg <= 0.0:
-                continue
-
-            had_big_drop = False
-            had_anomaly = False
-            had_shake = False
-            ref_low = float("inf")
-            best_sc = 50.0
-            for ri in tail_idx:
-                cd = float(c_mat[ri, ci])
-                od = float(o_mat[ri, ci])
-                hd = float(h_mat[ri, ci])
-                ld = float(l_mat[ri, ci])
-                vd = float(v_mat[ri, ci])
-                prev_cd = float(c_mat[ri - 1, ci]) if ri > 0 else od
-                if not (np.isfinite(cd) and cd > 0.0 and np.isfinite(ld) and ld > 0.0):
-                    continue
-                ref_low = min(ref_low, ld)
-                if od > 0.0 and prev_cd > 0.0 and cd < od * 0.965 and cd < prev_cd * 0.965 and vd >= v_avg * 1.2:
-                    had_big_drop = True
-                rng = max(hd - ld, 1e-6)
-                close_pos = (cd - ld) / rng
-                ret_d = ((cd / prev_cd - 1.0) * 100.0) if prev_cd > 0.0 else 0.0
-                reb_d = (cd - ld) / ld * 100.0
-                if vd >= v_avg * 1.60 and ret_d >= 1.5 and close_pos >= 0.65:
-                    had_anomaly = True
-                    best_sc = max(best_sc, 60.0 + min(25.0, (vd / v_avg - 1.0) * 10.0))
-                if reb_d >= 3.0 and close_pos >= 0.70 and vd >= v_avg * 1.25:
-                    had_anomaly = True
-                    had_shake = True
-                    best_sc = max(best_sc, 68.0 + min(22.0, reb_d * 2.5))
-
-            if had_anomaly and not had_big_drop and np.isfinite(ref_low):
-                last_ds = dates[end_r]
-                candidates.append(PoolEntry(
-                    code=c6,
-                    entered_date=last_ds,
-                    last_date=last_ds,
-                    age_days=1,
-                    washout_days=1,
-                    had_shakeout=had_shake,
-                    ref_low=float(ref_low),
-                    peak_score=round(best_sc, 1),
-                    best_sector_fs=0.0,
-                    last_regime=REGIME_WASHOUT,
-                    seed_reason="daily_warm_seed",
-                ))
+            vs = float(vs_arr[i]) if np.isfinite(vs_arr[i]) else 0.65
+            if is_yel:
+                stage = "YELLOW_WAKE"
+                sc = 78.0 + min(18.0, max(0.0, (0.65 - vs) * 30.0))
+            else:
+                stage = "RED_CIRCLE"
+                sc = 65.0 + min(15.0, max(0.0, (0.65 - vs) * 25.0))
+            candidates.append(PoolEntry(
+                code=str(c6),
+                entered_date=src_day,
+                last_date=src_day,
+                age_days=1,
+                washout_days=1,
+                had_shakeout=is_yel,
+                ref_low=float(pl_arr[i]) if np.isfinite(pl_arr[i]) else 0.0,
+                peak_score=round(sc, 1),
+                best_sector_fs=0.0,
+                last_regime=REGIME_WASHOUT,
+                seed_reason="three_phase_yellow_wake" if is_yel else "three_phase_red_circle",
+                base_stage=stage,
+                trigger_break_px=float(trig_arr[i]) if np.isfinite(trig_arr[i]) else 0.0,
+                stop_px=float(stop_arr[i]) if np.isfinite(stop_arr[i]) else 0.0,
+                tp1_px=float(tp1_arr[i]) if np.isfinite(tp1_arr[i]) else 0.0,
+            ))
 
         if max_pool_size > 0 and len(candidates) > max_pool_size:
-            candidates.sort(key=lambda e: (e.had_shakeout, e.peak_score), reverse=True)
+            candidates.sort(key=lambda e: (e.base_stage == "YELLOW_WAKE", e.peak_score), reverse=True)
             candidates = candidates[:max_pool_size]
         for ent in candidates:
             self.entries[ent.code] = ent
@@ -441,12 +399,18 @@ class PendulumAnomalyPool:
         washout_days = np.zeros(n, dtype=np.int16)
         had_shakeout = np.zeros(n, dtype=bool)
         ref_low = np.zeros(n, dtype=np.float32)
+        is_yellow_wake = np.zeros(n, dtype=bool)
+        trigger_break_px = np.zeros(n, dtype=np.float32)
+        stop_px = np.zeros(n, dtype=np.float32)
         if not self.entries:
             return {
                 "in_pool": in_pool,
                 "washout_days": washout_days,
                 "had_shakeout": had_shakeout,
                 "ref_low": ref_low,
+                "is_yellow_wake": is_yellow_wake,
+                "trigger_break_px": trigger_break_px,
+                "stop_px": stop_px,
             }
         for i, c in enumerate(codes):
             ent = self.entries.get(str(c))
@@ -455,11 +419,17 @@ class PendulumAnomalyPool:
                 washout_days[i] = int(ent.washout_days)
                 had_shakeout[i] = bool(ent.had_shakeout)
                 ref_low[i] = float(ent.ref_low)
+                is_yellow_wake[i] = (ent.base_stage == "YELLOW_WAKE")
+                trigger_break_px[i] = float(ent.trigger_break_px)
+                stop_px[i] = float(ent.stop_px)
         return {
             "in_pool": in_pool,
             "washout_days": washout_days,
             "had_shakeout": had_shakeout,
             "ref_low": ref_low,
+            "is_yellow_wake": is_yellow_wake,
+            "trigger_break_px": trigger_break_px,
+            "stop_px": stop_px,
         }
 
     def to_dict(self) -> Dict[str, Any]:

@@ -510,6 +510,11 @@ def test_future_poison_bit_exact_causality():
     assert np.array_equal(dmat_o.ma20_prev, dmat_p.ma20_prev)
     assert np.array_equal(dmat_o.hist_pv_19, dmat_p.hist_pv_19)
     assert np.array_equal(dmat_o.entry_gate_ok, dmat_p.entry_gate_ok)
+    for attr in (
+        "imp_amp_pct", "plat_hi", "plat_lo", "vol_shrink_ratio",
+        "red_circle_ok", "yellow_wake_flag", "trigger_break_px", "stop_px", "tp1_px",
+    ):
+        assert np.array_equal(getattr(dmat_o, attr), getattr(dmat_p, attr)), f"Future leak in dmat.{attr}"
 
     td_o = TideDay(cutoff_day, members, "unit-orig", industry_map=ind_map, prev_anchors=anc_o)
     td_o.import_cache(cache_orig)
@@ -589,3 +594,75 @@ def test_future_poison_bit_exact_causality():
     pool_o.warm_seed_from_daily_cube(codes, cutoff_day, cube_orig)
     pool_p.warm_seed_from_daily_cube(codes, cutoff_day, cube_pois)
     assert set(pool_o.entries.keys()) == set(pool_p.entries.keys())
+
+
+def test_three_phase_structural_base_and_preplaced_levels(tmp_path: Path):
+    """验证三段式蓄势底座（红圈压缩 + 黄圈温和放量唤醒）、预埋价位契约与 npz 往返持久化。"""
+    n_days = 36
+    base_d = datetime.date(2026, 11, 2)
+    dates = []
+    cur = base_d
+    while len(dates) < n_days:
+        if cur.weekday() < 5:
+            dates.append(cur.strftime("%Y-%m-%d"))
+        cur += datetime.timedelta(days=1)
+
+    # 构造 002645 型三段式：前段异动拉升 +25% 伴 4x 爆量（落在 [t-30:t-5] 窗内）-> 缩量横盘 -> 近 2 日温和放量唤醒
+    closes = np.array(
+        [10.0] * 6
+        + [10.2, 10.8, 11.5, 12.2, 12.5, 12.3, 12.0, 11.8, 11.7]
+        + [11.6] * 11
+        + [11.55, 11.65, 11.60, 11.70, 11.68, 11.75, 11.72, 11.80, 11.85, 11.85],
+        dtype=np.float32,
+    )
+    highs = closes + 0.15
+    lows = closes - 0.15
+    vols = np.array(
+        [1_000_000.0] * 9 + [4_000_000.0] * 3 + [1_000_000.0] * 14
+        + [900_000.0] * 8 + [1_550_000.0, 1_600_000.0],
+        dtype=np.float64,
+    )
+    # 000001 平庸无异动对照
+    c_flat = np.full(n_days, 10.0, dtype=np.float32)
+    v_flat = np.full(n_days, 1_000_000.0, dtype=np.float64)
+
+    cl = np.column_stack([closes, c_flat])
+    op = cl.copy()
+    hi = np.column_stack([highs, c_flat + 0.05])
+    lo = np.column_stack([lows, c_flat - 0.05])
+    vo = np.column_stack([vols, v_flat])
+    am = cl.astype(np.float64) * vo
+
+    cube = DailyHistoryCube(dates, ("002645", "000001"), op, hi, lo, cl, vo, am, source="three-phase")
+    asof = dates[-1]
+    dmat = cube.slice_for_day(("002645", "000001"), asof)
+
+    assert bool(dmat.red_circle_ok[0]) is True
+    assert bool(dmat.yellow_wake_flag[0]) is True
+    assert bool(dmat.higher_low_ok[0]) is True
+    assert float(dmat.imp_amp_pct[0]) >= 20.0
+    assert float(dmat.plat_amp_pct[0]) <= 5.0
+    assert float(dmat.vol_shrink_ratio[0]) <= 0.45
+    assert float(dmat.trigger_break_px[0]) == pytest.approx(float(dmat.plat_hi[0]) * 1.005, abs=0.01)
+    assert float(dmat.stop_px[0]) == pytest.approx(min(float(dmat.trigger_break_px[0]) * 0.965, float(dmat.plat_lo[0]) * 0.975), abs=0.01)
+    assert float(dmat.tp1_px[0]) == pytest.approx(float(dmat.trigger_break_px[0]) * 1.045, abs=0.01)
+    assert bool(dmat.red_circle_ok[1]) is False
+
+    # npz 往返持久化
+    npz_p = dmat.save_npz(tmp_path / "dpm_v3.npz")
+    loaded = DailyPositionMatrix.load_npz(npz_p)
+    assert np.array_equal(loaded.red_circle_ok, dmat.red_circle_ok)
+    assert np.array_equal(loaded.yellow_wake_flag, dmat.yellow_wake_flag)
+    assert np.allclose(loaded.trigger_break_px, dmat.trigger_break_px)
+
+    # PendulumAnomalyPool.warm_seed_from_daily_cube 正确带入 YELLOW_WAKE 与预埋价位
+    pool = PendulumAnomalyPool()
+    added = pool.warm_seed_from_daily_cube(("002645", "000001"), asof, cube)
+    assert added == 1
+    ent = pool.entries["002645"]
+    assert ent.base_stage == "YELLOW_WAKE"
+    assert ent.trigger_break_px == pytest.approx(float(dmat.trigger_break_px[0]), abs=0.01)
+    assert ent.stop_px == pytest.approx(float(dmat.stop_px[0]), abs=0.01)
+    masks = pool.get_pool_masks(("002645", "000001"))
+    assert bool(masks["is_yellow_wake"][0]) is True
+    assert bool(masks["is_yellow_wake"][1]) is False
