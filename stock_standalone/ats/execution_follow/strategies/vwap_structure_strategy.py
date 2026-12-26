@@ -476,13 +476,32 @@ class VWAPMultiDayStructureStrategy(BaseFollowStrategy):
                 timestamp=now_ts,
             )
 
-        # 4. S1_VWAP_REJECT_EXHAUST：缩量反抽 VWAP 受阻力竭减半（强势突破洗盘盾保护上升洗盘）
+        # 4. S1_VWAP_REJECT_EXHAUST：缩量反抽 VWAP 受阻力竭减半（强势突破洗盘盾 / V3 赛马领跑护盾保护上升洗盘）
         strong_shield = is_strong_uptrend_pullback_shield(
             price=feat.price, vw=feat.vw_today, v3=feat.v3,
             prev_close=feat.prev_close, vw_slope_pct=feat.vw_slope_15m,
             obv=feat.obv_val, maobv=feat.maobv_val,
         )
-        if below_vw and not strong_shield and (
+        race_shield = False
+        race_shield_note = ""
+        if below_vw and not strong_shield and pos.days_held >= 1:
+            rdp_v = getattr(feat, "v3_rank_dp_pct", None)
+            cfs_v = 0.0
+            if rdp_v is None:
+                import sys as _sys
+                _ca_mod = _sys.modules.get("ats.fusion.catcher_alignment")
+                _ca_cls = getattr(_ca_mod, "CatcherAlignmentEngine", None) if _ca_mod is not None else None
+                _eng_inst = getattr(_ca_cls, "_instance", None) if _ca_cls is not None else None
+                if _eng_inst is not None and _eng_inst.tide_day == str(getattr(feat, "trade_date", "") or "")[:10]:
+                    _v3_i = _eng_inst.get_stock_v3_info(pos.code, day=_eng_inst.tide_day)
+                    if _v3_i:
+                        rdp_v = float(_v3_i.get("rank_dp_pct") or 0.0)
+                        cfs_v = float(_v3_i.get("compact_fs") or 0.0)
+            if rdp_v is not None and (float(rdp_v) >= 95.0 or (float(rdp_v) >= 90.0 and cfs_v >= 60.0)):
+                race_shield = True
+                race_shield_note = f" · 🛡️赛马领跑护盾(涨排{float(rdp_v):.0f}%防洗出)"
+        shielded = bool(strong_shield or race_shield)
+        if below_vw and not shielded and (
             feat.vwap_reject_count >= int(p["reject_reduce_count"])
             or (feat.vwap_reject_count >= 1 and feat.lower_high_count >= 2 and feat.obv_below_maobv)
             or (feat.vwap_reject_count >= 1 and feat.rebound_vol_ratio < 0.75 and feat.vw_slope_15m <= -0.04)
@@ -507,7 +526,8 @@ class VWAPMultiDayStructureStrategy(BaseFollowStrategy):
 
         # 5. S1_TURNOVER_STALL：高换手滞涨派发减半
         if (
-            below_vw
+            not shielded
+            and below_vw
             and feat.minutes_below_vw >= int(p["tp_below_vw_mins"])
             and feat.virtual_turnover_ratio >= float(p["stall_virt_turnover"])
             and feat.drawdown_from_day_high_pct >= float(p["stall_drawdown_pct"])
@@ -579,9 +599,10 @@ class VWAPMultiDayStructureStrategy(BaseFollowStrategy):
             trigger_price=feat.price, invalidation_price=inval_px,
             rule_id="HOLD_WATCH", rule_tag="👀观察防守",
             reason_cn=(
-                f"低于 VW({feat.vw_today:.2f}) 但未达减仓确认"
-                if below_vw
-                else f"结构震荡，紧盯红线 {inval_px:.2f}"
+                (f"低于 VW({feat.vw_today:.2f}) 但未达减仓确认"
+                 if below_vw
+                 else f"结构震荡，紧盯红线 {inval_px:.2f}")
+                + race_shield_note
             ),
             evidence=feat.to_summary_dict(),
             timestamp=now_ts,

@@ -1169,6 +1169,37 @@ def test_wave_reentry_prewindow_holding_high_shield_and_weekend_date():
     assert len(evs_in) == 1 and evs_in[0]["entry_date"] == "2026-12-03"
 
 
+def test_vwap_strategy_v3_horse_race_shield_protects_leader_but_keeps_hard_stop():
+    """M5 门禁：T+1 领跑股命中 V3 赛马护盾时屏蔽普通 S1 减半洗出，但硬止损 S3_HARD_STOP 绝对不可放宽。"""
+    strat = VWAPMultiDayStructureStrategy()
+    pos = FollowPositionState(
+        code="002645", name="华宏科技", cost_price=12.00,
+        current_shares=1000, sellable_shares=1000, buy_date="2026-12-24", days_held=1,
+        phase=PHASE_HOLDING,
+    )
+    # 1. T+1 强势领跑回踩（未触发硬止损）：赛马护盾屏蔽普通 S1_VWAP_REJECT_EXHAUST
+    feat_leader = _make_feat(
+        "002645", hhmm_int=1010, price=12.50, high=12.70, vw_today=12.60, v3=12.10, v5=12.00,
+        vwap_reject_count=2, lower_high_count=2, obv_below_maobv=True,
+    )
+    sig_no_shield = strat.evaluate_position(pos, feat_leader, now_ts=1000.0)
+    assert sig_no_shield.action != ACT_HOLD  # 无护盾时触发 S1 减半
+
+    setattr(feat_leader, "v3_rank_dp_pct", 98.3)
+    sig_shield = strat.evaluate_position(pos, feat_leader, now_ts=1000.0)
+    assert sig_shield.action == ACT_HOLD
+    assert "赛马领跑护盾" in sig_shield.reason_cn
+
+    # 2. 即使带赛马护盾，一旦触及硬止损线，仍必须无条件立即 S3_HARD_STOP 清仓
+    feat_stop = _make_feat(
+        "002645", hhmm_int=1020, price=11.40, high=12.50, vw_today=12.20, v3=12.10, v5=12.00,
+    )
+    setattr(feat_stop, "v3_rank_dp_pct", 98.3)
+    sig_stop = strat.evaluate_position(pos, feat_stop, now_ts=1100.0)
+    assert sig_stop.action == ACT_EXIT_ALL
+    assert sig_stop.rule_id == "S3_HARD_STOP"
+
+
 
 
 
