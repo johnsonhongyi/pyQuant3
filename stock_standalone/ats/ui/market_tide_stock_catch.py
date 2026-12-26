@@ -1565,3 +1565,120 @@ class StockCatchDialog(QDialog):
         self.update_favorite_button()
         self._update_dock_window_title(dock_label, len(ids), base_total if base_total > 0 else None)
         self.status.setText(f'{label} · {summary}')
+
+
+def build_follow_transfer_payload(
+    code: str,
+    name: str = '',
+    *,
+    row_rec: Optional[dict] = None,
+    v3_info: Optional[dict] = None,
+    shares: int = 0,
+    today_str: str = '',
+) -> Dict[str, Any]:
+    """构造从潮汐捕手一键转入跟单策略管理器的 payload（带预埋突破/止损/目标价位）。"""
+    c6 = str(code or '').strip().zfill(6)
+    rec = dict(row_rec or {})
+    v3 = dict(v3_info or {})
+    sh = max(0, int(shares))
+    today_s = str(today_str or time.strftime('%Y-%m-%d'))[:10]
+
+    def _fval(key: str) -> float:
+        for src in (v3, rec):
+            val = src.get(key)
+            if val is not None:
+                try:
+                    fv = float(val)
+                    if np.isfinite(fv) and fv > 0.0:
+                        return fv
+                except Exception:
+                    pass
+        return 0.0
+
+    trig_px = _fval('trigger_break_px')
+    stop_px = _fval('stop_px')
+    tp1_px = _fval('tp1_px')
+    cur_px = _fval('price')
+    if cur_px <= 0.0:
+        cur_px = _fval('last_seen_price')
+
+    c_sec = str(v3.get('compact_sector') or rec.get('compact_sector') or rec.get('sector') or '').strip()
+    kin = str(v3.get('kinetic_label') or rec.get('kinetic_label') or '').strip()
+    base_stage = str(v3.get('base_stage') or rec.get('base_stage') or '').strip()
+
+    note_parts: List[str] = ['来源:潮汐V3']
+    if c_sec:
+        note_parts.append(f'题材:{c_sec}')
+    if base_stage:
+        note_parts.append(f'底座:{base_stage}')
+    if kin:
+        note_parts.append(f'动能:{kin}')
+    if trig_px > 0.0 or stop_px > 0.0 or tp1_px > 0.0:
+        note_parts.append(f'预埋: 触发{trig_px:.2f} / 止损{stop_px:.2f} / 目标{tp1_px:.2f}')
+
+    cost_px = 0.0 if sh <= 0 else (cur_px if cur_px > 0.0 else trig_px)
+    buy_date = '' if sh <= 0 else today_s
+    return {
+        'code': c6,
+        'name': str(name or rec.get('name') or c6),
+        'shares': sh,
+        'cost_price': round(cost_px, 4),
+        'buy_date': buy_date,
+        'strategy_id': 'vwap_multiday_structure',
+        'notes': ' | '.join(note_parts),
+    }
+
+
+def transfer_stock_to_follow_manager(
+    code: str,
+    name: str = '',
+    *,
+    shares: int = 0,
+    row_rec: Optional[dict] = None,
+    v3_info: Optional[dict] = None,
+    pos_manager: Optional[Any] = None,
+    host: Optional[Any] = None,
+    today_str: str = '',
+) -> Any:
+    """将潮汐机会标的连同预埋价位写入跟单管理器（严格遵守 T+1，绝不触发实盘下单）。"""
+    payload = build_follow_transfer_payload(
+        code, name,
+        row_rec=row_rec,
+        v3_info=v3_info,
+        shares=shares,
+        today_str=today_str,
+    )
+    mgr = pos_manager
+    dlg = getattr(host, '_follow_strategy_dlg', None) if host is not None else None
+    if mgr is None and dlg is not None:
+        mgr = getattr(dlg, '_pos_mgr', None)
+    if mgr is None:
+        from ats.execution_follow.position_manager import FollowPositionManager
+        mgr = FollowPositionManager()
+
+    pos = mgr.upsert_position(
+        code=payload['code'],
+        name=payload['name'],
+        cost_price=payload['cost_price'],
+        shares=payload['shares'],
+        buy_date=payload['buy_date'],
+        strategy_id=payload['strategy_id'],
+        notes=payload['notes'],
+        today_str=payload['buy_date'] or today_str or None,
+    )
+    if host is not None and dlg is None:
+        opener = getattr(host, 'open_follow_strategy_manager', None)
+        if callable(opener):
+            try:
+                opener()
+                dlg = getattr(host, '_follow_strategy_dlg', None)
+            except Exception:
+                pass
+    if dlg is not None:
+        try:
+            dlg._selected_code = payload['code']
+            if hasattr(dlg, 'refresh_async'):
+                dlg.refresh_async()
+        except Exception:
+            pass
+    return pos

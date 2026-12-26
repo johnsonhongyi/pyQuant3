@@ -5669,6 +5669,15 @@ class MarketTideDialog(QDialog):
         menu.addAction('🔍 诊断所选个股', lambda _checked=False, c=code: self._diagnose_watchlist_stock(c))
         menu.addSeparator()
         menu.addAction(f'⚡ 发送到异动联动 {code}', lambda _checked=False, c=code, n=name: self._emit_link_stock(c, n))
+        row_rec = dict(row_list[index.row()]) if (row_list is not None and 0 <= index.row() < len(row_list) and isinstance(row_list[index.row()], dict)) else None
+        menu.addAction(
+            f'⚡ 转入跟单策略（0股观察·带预埋位） {code}',
+            lambda _checked=False, c=code, n=name, rr=row_rec: self._transfer_stock_to_follow_strategy(c, n, shares=0, row_rec=rr),
+        )
+        menu.addAction(
+            f'⚡ 转入跟单策略（100股试仓·带预埋位） {code}',
+            lambda _checked=False, c=code, n=name, rr=row_rec: self._transfer_stock_to_follow_strategy(c, n, shares=100, row_rec=rr),
+        )
         open_sbc = getattr(host, 'open_sbc_for_stock', None)
         if callable(open_sbc):
             menu.addAction(f'📈 打开 {name} ({code}) SBC 通道走势图', lambda _checked=False, c=code, n=name, cb=open_sbc: cb(c, n))
@@ -5713,6 +5722,34 @@ class MarketTideDialog(QDialog):
             else:
                 self._overlay_stock_codes.append(code)
             self._sync_plot_overlays(self.frame)
+
+    def _transfer_stock_to_follow_strategy(
+        self,
+        code: str,
+        name: str = '',
+        *,
+        shares: int = 0,
+        row_rec: Optional[dict] = None,
+    ):
+        try:
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            from ats.ui.market_tide_stock_catch import transfer_stock_to_follow_manager
+            v3_info = CatcherAlignmentEngine.get_instance().get_stock_v3_info(code)
+            pos = transfer_stock_to_follow_manager(
+                code, name,
+                shares=shares,
+                row_rec=row_rec,
+                v3_info=v3_info,
+                host=self._host_ref,
+            )
+            mode_txt = '0股观察' if int(shares) <= 0 else f'{int(shares)}股试仓(T+1锁定)'
+            msg = f"⚡ 已转入跟单策略: {getattr(pos, 'code', code)} {getattr(pos, 'name', name)} · {mode_txt}"
+            self.status.setText(msg)
+            win = getattr(self, '_stock_catch_window', None)
+            if win is not None and hasattr(win, 'status'):
+                win.status.setText(msg)
+        except Exception as exc:
+            self.status.setText(f'转入跟单策略失败: {exc}')
 
     def _open_catcher_track_detail(self, code: str):
         from ats.ui.catcher_stock_detail_dialog import open_catcher_track_detail

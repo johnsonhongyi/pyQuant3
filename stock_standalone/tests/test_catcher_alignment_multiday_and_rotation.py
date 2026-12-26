@@ -2141,3 +2141,90 @@ def test_catcher_alignment_v3_water_compact_theme_race_and_replay_causality(tmp_
     assert row0_e["kinetic_stage"] == 0
     assert row0_e["kinetic_label"] == ""
     assert opp_early["v3_summary"]["handoff_events"] == []
+
+
+def test_market_tide_v3_ui_water_badge_and_follow_transfer(tmp_path):
+    """B3/B4 门禁：19列契约、紧凑题材/预埋价位展示与一键转入跟单管理器（0股观察 / 100股T+1试仓）。"""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication
+    from ats.execution_follow.contracts import PHASE_T0_LOCKED, PHASE_WATCHING
+    from ats.execution_follow.position_manager import FollowPositionManager
+    from ats.ui.market_tide_stock_catch import (
+        StockCatchModel,
+        transfer_stock_to_follow_manager,
+    )
+
+    _app = QApplication.instance() or QApplication([])
+    assert len(StockCatchModel.HEADERS) == 19
+    model = StockCatchModel(lambda _d, _t, _sid: "")
+    opp_row = {
+        "code": "002645",
+        "name": "华宏科技",
+        "catch_time": "09:40",
+        "price": 12.48,
+        "day_pct": 2.13,
+        "vwap_bias": 0.65,
+        "headroom_pct": 7.87,
+        "support_price": 12.10,
+        "momentum_5m": 0.8,
+        "anomaly": 82.0,
+        "vol_ratio": 2.4,
+        "action_tag": "🔥黄金起爆",
+        "buyable": True,
+        "action_hint": "起爆可关注",
+        "action_reason": "主线强",
+        "gradient": 3,
+        "gradient_label": "G3 共振确认",
+        "sector": "新能源汽车",
+        "sector_follow_strength": 60.0,
+        "compact_sector": "稀土永磁",
+        "compact_fs": 65.0,
+        "top3_compact_themes": ["稀土永磁(65)", "新能源汽车(40)"],
+        "rank_dp_pct": 95.0,
+        "rank_vb_pct": 92.0,
+        "delta_rank_vb_30m": 40.0,
+        "water_conc": 4.51,
+        "kinetic_label": "⚡引领冲关",
+        "base_stage": "YELLOW_WAKE",
+        "trigger_break_px": 12.43,
+        "stop_px": 11.73,
+        "tp1_px": 12.99,
+        "near_miss_hint": "",
+    }
+    model.set_opportunity_rows([opp_row])
+    assert model.columnCount() == 19
+    assert "稀土永磁(65)" in str(model.data(model.index(0, 13), Qt.ItemDataRole.DisplayRole))
+    col18 = str(model.data(model.index(0, 18), Qt.ItemDataRole.DisplayRole))
+    assert "⚡引领冲关" in col18 and "12.43" in col18 and "11.73" in col18
+    tip = str(model.data(model.index(0, 1), Qt.ItemDataRole.ToolTipRole))
+    assert "稀土永磁" in tip and "YELLOW_WAKE" in tip and "12.99" in tip and "4.51x" in tip
+
+    # 隔离测试跟单管理器（不触碰真实 FollowPositionManager 状态文件）
+    tmp_mgr = FollowPositionManager(
+        state_path=tmp_path / "follow_state.json",
+        audit_log_path=tmp_path / "follow_audit.jsonl",
+    )
+    pos0 = transfer_stock_to_follow_manager(
+        "002645", "华宏科技",
+        shares=0,
+        row_rec=opp_row,
+        pos_manager=tmp_mgr,
+        today_str="2026-12-25",
+    )
+    assert pos0.phase == PHASE_WATCHING
+    assert pos0.current_shares == 0
+    assert "触发12.43" in pos0.notes and "止损11.73" in pos0.notes and "目标12.99" in pos0.notes
+    assert "稀土永磁" in pos0.notes
+
+    pos100 = transfer_stock_to_follow_manager(
+        "002645", "华宏科技",
+        shares=100,
+        row_rec=opp_row,
+        pos_manager=tmp_mgr,
+        today_str="2026-12-25",
+    )
+    assert pos100.phase == PHASE_T0_LOCKED
+    assert pos100.current_shares == 100
+    assert pos100.sellable_shares == 0
+    assert pos100.is_observer_lot is True
+    assert "触发12.43" in pos100.notes
