@@ -1990,3 +1990,154 @@ def test_ebb_debounce_counts_distinct_slots_not_repeated_calls(tmp_path):
     # 跨日清理
     eng._purge_stale_ebb_streaks("2026-12-11")
     assert not eng._ebb_high_streaks and not eng._ebb_high_streak_meta
+
+
+def test_catcher_alignment_v3_water_compact_theme_race_and_replay_causality(tmp_path):
+    """B2 门禁：紧凑题材归因、水量摘要、赛马排名、三段式预埋价位与历史槽位回放零未来泄露。"""
+    import numpy as np
+    from ats.fusion.daily_position_matrix import DailyPositionMatrix
+
+    today = time.strftime("%Y-%m-%d", time.localtime(time.time()))
+    n_stk = 250
+    n_slots = 40
+    codes = tuple(f"{i:06d}" for i in range(n_stk))
+    names = tuple("华宏测试" if i == 0 else f"股{i}" for i in range(n_stk))
+    # 宽基 220 股 "新能源汽车" vs 紧凑 30 股 "稀土永磁"
+    grp_broad = np.arange(220, dtype=np.int32)
+    grp_compact = np.arange(30, dtype=np.int32)
+    stock_ids = np.concatenate([grp_broad, grp_compact])
+    sector_ids = np.concatenate([
+        np.zeros(len(grp_broad), dtype=np.int32),
+        np.ones(len(grp_compact), dtype=np.int32),
+    ])
+
+    prices = np.full((n_slots, n_stk), 10.0, dtype=np.float32)
+    day_pct = np.full((n_slots, n_stk), -1.2, dtype=np.float32)
+    vb_stk = np.full((n_slots, n_stk), -0.5, dtype=np.float32)
+    vols = np.full((n_slots, n_stk), 1000.0, dtype=np.float32)
+    tiers = np.full((n_slots, n_stk), 3, dtype=np.uint8)
+    phases = np.ones((n_slots, n_stk), dtype=np.uint8)
+    anom = np.full((n_slots, n_stk), 30.0, dtype=np.float32)
+
+    # 紧凑板块 0..7 号股逆势走强 + 吸水量放大
+    for s in range(n_slots):
+        prices[s, :8] = 10.0 + 0.02 * s
+        day_pct[s, :8] = 2.5 + 0.05 * s
+        vb_stk[s, :8] = 1.2 + 0.02 * s
+        vols[s, :8] = 3500.0
+        tiers[s, :8] = 1
+        anom[s, :8] = 75.0
+    # 宽基独有后半股弱势
+    day_pct[:, 30:] = -1.8
+    vb_stk[:, 30:] = -0.8
+
+    sec_score = np.zeros((n_slots, 2), dtype=np.float32)
+    sec_score[:, 0] = 48.0
+    sec_score[:, 1] = 82.0
+    sec_vb = np.zeros((n_slots, 2), dtype=np.float32)
+    sec_vb[:, 0] = -0.3
+    sec_vb[:, 1] = 1.5
+    sec_tier = np.zeros((n_slots, 2), dtype=np.uint8)
+    sec_tier[:, 0] = 3
+    sec_tier[:, 1] = 2
+    sec_peers = np.zeros((n_slots, 2), dtype=np.int32)
+    sec_peers[:, 0] = 8
+    sec_peers[:, 1] = 8
+    sec_follow = np.zeros((n_slots, 2), dtype=bool)
+    sec_follow[:, 1] = True
+
+    frame = {
+        "day": today,
+        "codes": codes,
+        "names": names,
+        "sectors": ("新能源汽车", "稀土永磁"),
+        "groups": (grp_broad, grp_compact),
+        "stock_ids": stock_ids,
+        "sector_ids": sector_ids,
+        "latest": n_slots - 1,
+        "minutes": np.arange(570, 570 + n_slots, dtype=np.int32),
+        "prices": prices,
+        "day_pct_stock": day_pct,
+        "vwap_bias_stock": vb_stk,
+        "volumes": vols,
+        "amounts": vols * prices,
+        "stock_tier": tiers,
+        "stock_phase": phases,
+        "stock_anomaly": anom,
+        "stock_score": anom,
+        "stock_support": prices * 0.99,
+        "sector_score": sec_score,
+        "sector_tier": sec_tier,
+        "sector_peers": sec_peers,
+        "sector_follow": sec_follow,
+        "vwap_bias": sec_vb,
+        "market_up_ratio": np.full(n_slots, 22.0, dtype=np.float32),
+        "market_avg_pct": np.full(n_slots, -1.3, dtype=np.float32),
+        "market_water_vr": np.full(n_slots, 1.15, dtype=np.float32),
+        "market_water_norm_vr": np.full(n_slots, 1.18, dtype=np.float32),
+        "market_water_accel": np.full(n_slots, 0.12, dtype=np.float32),
+        "market_wave_phase": np.full(n_slots, 2, dtype=np.uint8),
+        "market_cum_vol": np.linspace(1e6, 2e7, n_slots, dtype=np.float64),
+    }
+
+    z_f = np.zeros(n_stk, dtype=np.float32)
+    z_b = np.zeros(n_stk, dtype=bool)
+    z_u = np.zeros(n_stk, dtype=np.uint8)
+    z_64 = np.zeros(n_stk, dtype=np.float64)
+    rc_ok = z_b.copy(); rc_ok[0] = True
+    yw_ok = z_b.copy(); yw_ok[0] = True
+    trig = z_f.copy(); trig[0] = 12.43
+    stp = z_f.copy(); stp[0] = 11.73
+    tp1 = z_f.copy(); tp1[0] = 12.99
+    imp = z_f.copy(); imp[0] = 32.2
+    plat = z_f.copy(); plat[0] = 2.8
+    vs = z_f.copy(); vs[0] = 0.34
+    dpm = DailyPositionMatrix(
+        asof_date=today,
+        source_last_date="2026-12-24",
+        codes=codes,
+        valid_mask=np.ones(n_stk, dtype=bool),
+        ma5_prev=z_f, ma10_prev=z_f, ma20_prev=z_f,
+        ma_spread_pct=z_f, ma20_slope_5d_pct=z_f, bias20_prev_pct=z_f,
+        prev_close=np.full(n_stk, 10.0, dtype=np.float32),
+        prev_high=z_f, prev_low=z_f, prev_high_5d=z_f, prev_low_5d=z_f,
+        avg_vol_5d=np.full(n_stk, 50000.0, dtype=np.float32),
+        td_buy=z_u, td_sell=z_u,
+        hist_pv_2=z_64, hist_vol_2=z_64, hist_pv_4=z_64, hist_vol_4=z_64,
+        hist_pv_19=z_64, hist_vol_19=z_64,
+        entry_gate_ok=np.ones(n_stk, dtype=bool),
+        is_low_reversal=z_b,
+        imp_amp_pct=imp, plat_amp_pct=plat, vol_shrink_ratio=vs,
+        red_circle_ok=rc_ok, yellow_wake_flag=yw_ok,
+        trigger_break_px=trig, stop_px=stp, tp1_px=tp1,
+    )
+
+    ledger = CatcherMultiDayLedger(ledger_path=str(tmp_path / "v3_eng.json"), persist_enabled=False)
+    eng = CatcherAlignmentEngine(ledger=ledger)
+    eng.set_daily_position_matrix(today, dpm)
+    eng.update_tide_frame(frame, slot=n_slots - 1)
+
+    v3_sum = eng.get_v3_market_summary()
+    assert v3_sum["mkt_water_norm_vr"] == pytest.approx(1.18, abs=0.01)
+    assert v3_sum["wave_short"] == "放水退潮"
+    assert v3_sum["pool_size"] == 1
+
+    opp = eng.build_today_actionable_opportunities(frame=frame, slot=n_slots - 1, only_buyable=False)
+    row0 = next((r for r in opp["rows"] if r["code"] == "000000"), None)
+    assert row0 is not None
+    assert row0["compact_sector"] == "稀土永磁"
+    assert row0["rank_dp_pct"] >= 90.0
+    assert row0["rank_vb_pct"] >= 90.0
+    assert row0["base_stage"] == "YELLOW_WAKE"
+    assert row0["trigger_break_px"] == pytest.approx(12.43, abs=0.01)
+    assert row0["stop_px"] == pytest.approx(11.73, abs=0.01)
+    assert row0["tp1_px"] == pytest.approx(12.99, abs=0.01)
+
+    # 历史槽位回放：不得泄露最新槽位（live_slot=39）的动能/生态接替状态
+    opp_early = eng.build_today_actionable_opportunities(frame=frame, slot=10, only_buyable=False)
+    row0_e = next((r for r in opp_early["rows"] if r["code"] == "000000"), None)
+    assert row0_e is not None
+    assert row0_e["compact_sector"] == "稀土永磁"
+    assert row0_e["kinetic_stage"] == 0
+    assert row0_e["kinetic_label"] == ""
+    assert opp_early["v3_summary"]["handoff_events"] == []
