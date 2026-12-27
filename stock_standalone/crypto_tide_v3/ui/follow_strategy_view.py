@@ -438,7 +438,8 @@ class CryptoVWAPFollowChartWidget(QWidget):
         _curve(vwaps, "#facc15", 1.4, break_days=True)
         _curve(prices, "#f8fafc", 1.7)
 
-        # 5. 买卖点胶囊标记
+        # 5. 趋势回调箭头与买卖点胶囊标记
+        self._draw_trend_arrows(p, pl.get("trend_arrows") or [], vs, ve, _x, _yt)
         self._draw_signals(p, signals, vs, ve, left_pad, prices, _x, _yt)
 
         # 6. 右轴价格刻度
@@ -452,7 +453,14 @@ class CryptoVWAPFollowChartWidget(QWidget):
         p_lbl = _PERIOD_LABELS.get(str(pl.get("period_mode") or pl.get("chart_mode") or ""), "")
         act_days = int(pl.get("actual_days") or len(day_boxes))
         zoom_tag = f"  [{n}/{total_n}]" if n < total_n else ""
-        legend = f"{pl.get('symbol', '')} ({pl.get('name', '')}) [{p_lbl}·实{act_days}天{res_tag}]{zoom_tag}  白:现价 黄:VW 橙:3V 青:5V 紫:20V"
+        esc_sum = pl.get("escape_summary") or {}
+        esc_cnt = int(esc_sum.get("count", 0) or 0)
+        esc_tag = (
+            f"  | 逃逸:{esc_cnt}次(胜率{float(esc_sum.get('win_rate_pct', 0.0)):.0f}% 均{float(esc_sum.get('avg_pnl_pct', 0.0)):+.2f}%)"
+            if esc_cnt > 0
+            else ""
+        )
+        legend = f"{pl.get('symbol', '')} ({pl.get('name', '')}) [{p_lbl}·实{act_days}天{res_tag}]{zoom_tag}  白:现价 黄:VW 橙:3V 青:5V 紫:20V{esc_tag}"
         if vs <= self._hover_idx < ve:
             hi = self._hover_idx - vs
             hx = _x(hi)
@@ -461,11 +469,19 @@ class CryptoVWAPFollowChartWidget(QWidget):
             p.setPen(QPen(QColor(148, 163, 184, 150), 1, Qt.PenStyle.DashLine))
             p.drawLine(QPointF(hx, top_pad), QPointF(hx, bot_top + bot_h))
             p.drawLine(QPointF(left_pad, hy), QPointF(left_pad + plot_w, hy))
-            dt_s = f"{dates[hi]} {hhmms[hi]}" if hi < len(dates) and hi < len(hhmms) else ""
+            local_dates = (pl.get("local_dates") or [])[vs:ve]
+            local_hhmms = (pl.get("local_hhmms") or [])[vs:ve]
+            tz_lbl = str(pl.get("tz_label") or "本地")
+            if hi < len(local_dates) and hi < len(local_hhmms):
+                dt_s = f"{local_dates[hi]} {local_hhmms[hi]}"
+            elif hi < len(dates) and hi < len(hhmms):
+                dt_s = f"{dates[hi]} {hhmms[hi]}"
+            else:
+                dt_s = ""
             vw_s = format_crypto_price(vwaps[hi]) if hi < len(vwaps) else "--"
             v3_s = format_crypto_price(v3_c[hi]) if hi < len(v3_c) else "--"
             v5_s = format_crypto_price(v5_c[hi]) if hi < len(v5_c) else "--"
-            hover_txt = f"{pl.get('symbol', '')} [{p_lbl}·实{act_days}天{res_tag}]  {dt_s} UTC  |  价 {format_crypto_price(hp)}  VW {vw_s}  3V {v3_s}  5V {v5_s}"
+            hover_txt = f"{pl.get('symbol', '')} [{p_lbl}·实{act_days}天{res_tag}]  {dt_s} ({tz_lbl})  |  价 {format_crypto_price(hp)}  VW {vw_s}  3V {v3_s}  5V {v5_s}"
             p.fillRect(QRectF(0, 0, w, 22), QColor(13, 18, 26, 240))
             p.setFont(QFont("Microsoft YaHei", 8, QFont.Weight.Bold))
             p.setPen(QColor("#38bdf8"))
@@ -510,8 +526,33 @@ class CryptoVWAPFollowChartWidget(QWidget):
             p.setPen(QColor(color))
             p.drawText(QPointF(left_pad + 4, yy - 3), f"{tag} {format_crypto_price(val)}")
 
+    def _draw_trend_arrows(self, p: QPainter, arrows: List[Dict[str, Any]], vs: int, ve: int, _x, _yt) -> None:
+        if not arrows:
+            return
+        import math as _math
+        pen = QPen(QColor(239, 68, 68, 195), 1.3, Qt.PenStyle.DashLine)
+        for ar in arrows:
+            i0 = int(ar.get("idx0", -1))
+            i1 = int(ar.get("idx1", -1))
+            if i1 < vs or i0 >= ve or i1 <= i0:
+                continue
+            ci0 = max(vs, min(ve - 1, i0))
+            ci1 = max(vs, min(ve - 1, i1))
+            x0, y0 = _x(ci0 - vs), _yt(float(ar.get("px0", 0.0)))
+            x1, y1 = _x(ci1 - vs), _yt(float(ar.get("px1", 0.0)))
+            p.setPen(pen)
+            p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+            ang = _math.atan2(y1 - y0, x1 - x0)
+            sz = 6.0
+            p1 = QPointF(x1 - sz * _math.cos(ang - 0.5), y1 - sz * _math.sin(ang - 0.5))
+            p2 = QPointF(x1 - sz * _math.cos(ang + 0.5), y1 - sz * _math.sin(ang + 0.5))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(239, 68, 68, 210)))
+            p.drawPolygon(QPolygonF([QPointF(x1, y1), p1, p2]))
+
     def _draw_signals(self, p: QPainter, signals: List[Dict[str, Any]], vs: int, ve: int, left_pad: float, prices: List[float], _x, _yt) -> None:
         p.setFont(QFont("Microsoft YaHei", 7, QFont.Weight.Bold))
+        placed_x: List[Tuple[float, bool]] = []
         for sig in signals:
             idx = int(sig.get("idx", -1))
             if idx < vs or idx >= ve:
@@ -520,11 +561,16 @@ class CryptoVWAPFollowChartWidget(QWidget):
             sy = _yt(float(sig.get("price", prices[idx - vs])))
             kind = str(sig.get("kind", ""))
             lbl = str(sig.get("label", ""))
-            color = QColor("#10b981") if "BUY" in kind else (QColor("#f59e0b") if kind == "SELL_S1" else QColor("#ef4444"))
+            is_buy = "BUY" in kind
+            color = QColor("#10b981") if is_buy else (QColor("#f59e0b") if kind == "SELL_S1" else QColor("#ef4444"))
             p.setBrush(QBrush(color))
             p.setPen(QPen(QColor("#0f172a"), 1))
             p.drawEllipse(QPointF(sx, sy), 4.0, 4.0)
-            rect = QRectF(max(left_pad, sx - 28), sy - 20 if "BUY" in kind else sy + 6, 56, 14)
+            # 同一水平 35px 内出现多枚胶囊时自动微错开避免重叠
+            overlap_cnt = sum(1 for px_prev, b_prev in placed_x if b_prev == is_buy and abs(sx - px_prev) < 35.0)
+            placed_x.append((sx, is_buy))
+            y_off = -20 - overlap_cnt * 15 if is_buy else 6 + overlap_cnt * 15
+            rect = QRectF(max(left_pad, sx - 28), sy + y_off, 56, 14)
             p.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 210)))
             p.setPen(Qt.PenStyle.NoPen)
             p.drawRoundedRect(rect, 3, 3)
@@ -630,20 +676,22 @@ class CryptoVWAPFollowChartWidget(QWidget):
         self._draw_signals(p, signals, vs, ve, left_pad, prices_k, _x, _yt)
         self._draw_right_axis(p, left_pad, right_pad, plot_w, y_min, y_max, _yt)
 
-        # 智能抽稀 X 轴时间刻度
+        # 智能抽稀 X 轴时间刻度（严格像素右边界防重叠，含首尾刻度）
         p.setPen(QPen(QColor("#1e293b"), 1))
         p.drawLine(QPointF(left_pad, split_y), QPointF(left_pad + plot_w, split_y))
         p.setFont(QFont("Consolas", 7))
         p.setPen(QColor("#94a3b8"))
-        last_lbl_x = -999.0
+        last_lbl_right = -999.0
         for i, b in enumerate(bars):
             cx = _x(i)
-            if cx - last_lbl_x >= 68.0 or i == n - 1:
-                if i == n - 1 and cx - last_lbl_x < 46.0:
+            is_last = (i == n - 1)
+            lbl_left = max(float(left_pad), cx - 48.0)
+            if (i == 0 or lbl_left >= last_lbl_right) or is_last:
+                if is_last and lbl_left < last_lbl_right:
                     continue
                 lbl = str(b.get("date", ""))
-                p.drawText(QRectF(max(left_pad, cx - 34), split_y + 1, 68, 15), Qt.AlignmentFlag.AlignCenter, lbl)
-                last_lbl_x = cx
+                p.drawText(QRectF(lbl_left, split_y + 1, 96.0, 15), Qt.AlignmentFlag.AlignCenter, lbl)
+                last_lbl_right = lbl_left + 96.0
 
         vols = [b["volume"] for b in bars]
         self._paint_vol_obv(p, left_pad, plot_w, bot_top, bot_h, prices_k, vols, obvs, maobvs, _x)

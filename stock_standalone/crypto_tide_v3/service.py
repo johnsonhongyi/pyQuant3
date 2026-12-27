@@ -32,11 +32,12 @@ from crypto_tide_v3.config import (
     _is_pytest,
     format_crypto_price,
     get_crypto_data_dir,
+    get_local_tz_label,
     load_crypto_config,
     save_crypto_config,
 )
 from crypto_tide_v3.data_feed import CryptoDataFeed
-from crypto_tide_v3.paper_trader import CryptoPaperTrader, run_fast_v3_replay
+from crypto_tide_v3.paper_trader import CryptoPaperTrader, analyze_audit_evolution, run_fast_v3_replay
 from crypto_tide_v3.storage import CryptoDataStore, ts_to_utc_day
 from crypto_tide_v3.v3_engine import CryptoTideV3Engine, build_crypto_chart_payload
 
@@ -87,6 +88,8 @@ class CryptoAutoEngineService:
         self._period_inflight: set[tuple[str, str]] = set()
         self._period_last_fetch: Dict[tuple[str, str], float] = {}
         self._persist_lock = threading.RLock()
+        self._evolution_cache: Dict[str, Any] = {}
+        self._evolution_cache_ts: float = 0.0
 
         if not _is_pytest():
             ref = weakref.ref(self)
@@ -271,6 +274,7 @@ class CryptoAutoEngineService:
 
     def _warmup_engine_from_store(self) -> None:
         """使用本地近 2 日 1m + 1d 数据静默预热 V3 引擎状态（不重复触发历史模拟单）。"""
+        self.engine.reset_all()
         today_utc = ts_to_utc_day(int(time.time()))
         avail = self.store.list_available_1m_days()
         if not avail:
@@ -400,8 +404,12 @@ class CryptoAutoEngineService:
 
         all_1d = self.store.get_all_1d_bars()
         frame = self.engine.step_minute(step_ts, frame_bars, daily_bars_by_sym=all_1d, is_warmup=False)
-        events = self.trader.on_frame(frame)
+        near_misses: List[Dict[str, Any]] = []
+        events = self.trader.on_frame(frame, near_miss_out=near_misses)
         self._last_step_min_ts = max(self._last_step_min_ts, step_ts)
+
+        for nm in near_misses:
+            self.store.append_audit_record(nm)
 
         if events:
             for ev in events:
@@ -411,6 +419,7 @@ class CryptoAutoEngineService:
                     f"[自动模拟{side_cn}] {ev.get('symbol')} @ {format_crypto_price(ev.get('price', 0))} "
                     f"| {ev.get('rule_id')} | {ev.get('reason', '')[:60]}"
                 )
+            self._evolution_cache_ts = 0.0
             self._compress_requested.set()
 
         return {"ok": True, "source": t_res.get("source"), "route": t_res.get("route"), "kline_ok": new_kline_ok, "events": len(events)}
@@ -537,8 +546,14 @@ class CryptoAutoEngineService:
                 return False
             last_t = self._period_last_fetch.get(key, 0.0)
             existing = self.store.get_interval_bars(iv, sym)
-            min_ok = 60 if iv in ("15m", "1h", "4h") else (20 if iv == "1d" else (12 if iv == "1w" else 6))
-            if len(existing) >= min_ok and (now - last_t) < ttl_sec:
+            if mode in ("10d", "20d"):
+                req_days = 9 if mode == "10d" else 19
+                cov_days = len({ts_to_utc_day(int(ts)) for ts in existing["ts_sec"]}) if len(existing) > 0 else 0
+                enough = cov_days >= req_days
+            else:
+                min_ok = 60 if iv in ("15m", "1h", "4h") else (20 if iv == "1d" else (12 if iv == "1w" else 6))
+                enough = len(existing) >= min_ok
+            if enough and (now - last_t) < ttl_sec:
                 return False
             self._period_inflight.add(key)
 
@@ -584,6 +599,20 @@ class CryptoAutoEngineService:
             period_mode=period_mode,
         )
 
+    def get_evolution_summary(self, *, force: bool = False) -> Dict[str, Any]:
+        """缓存 60s 的审计日志自动迭代归因摘要，避免 UI 高频读盘。"""
+        now = time.time()
+        if not force and self._evolution_cache and (now - self._evolution_cache_ts) < 60.0:
+            return dict(self._evolution_cache)
+        try:
+            recs = self.store.load_audit_records(max_files=3, max_records=5000)
+            summary = analyze_audit_evolution(recs)
+        except Exception as exc:
+            summary = {"suggestions": [f"审计归因暂不可用: {exc}"], "total_closed_waves": 0, "near_miss_count": 0}
+        self._evolution_cache = summary
+        self._evolution_cache_ts = now
+        return dict(summary)
+
     def get_ui_snapshot(self) -> Dict[str, Any]:
         """返回供 Qt UI 零阻塞读取的只读快照。"""
         frame = self.engine.last_frame
@@ -625,6 +654,8 @@ class CryptoAutoEngineService:
             "frame_meta": {
                 "utc_day": frame.utc_day if frame else "",
                 "hhmm_str": frame.hhmm_str if frame else "--:--",
+                "local_hhmm_str": frame.local_hhmm_str if frame else "--:--",
+                "tz_label": get_local_tz_label(),
                 "wave_phase": frame.wave_phase if frame else "",
                 "wave_label": frame.wave_label if frame else "等待数据",
                 "mkt_up_ratio": round(frame.mkt_up_ratio, 1) if frame else 50.0,
@@ -639,6 +670,7 @@ class CryptoAutoEngineService:
             "positions": positions,
             "trades": trades,
             "diagnostics": diag,
+            "evolution": self.get_evolution_summary(),
             "storage": st_stats,
             "network": health,
             "replay": replay,

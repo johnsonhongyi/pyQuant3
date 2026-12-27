@@ -441,8 +441,11 @@ class CryptoTideV3Dialog(QDialog):
         tl.addWidget(QLabel("最近模拟成交账本（双击查看跟单视图）："))
         self.tbl_trades = QTableWidget(0, 8)
         self.tbl_trades.setHorizontalHeaderLabels([
-            "时间(UTC)", "代码", "方向", "规则", "成交价", "盈亏%", "盈亏$", "理由",
+            "时间", "代码", "方向", "规则", "成交价", "盈亏%", "盈亏$", "理由",
         ])
+        from crypto_tide_v3.config import get_local_tz_label
+        if self.tbl_trades.horizontalHeaderItem(0) is not None:
+            self.tbl_trades.horizontalHeaderItem(0).setToolTip(f"系统本地时区 ({get_local_tz_label()})")
         self.tbl_trades.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_trades.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_trades.setSortingEnabled(False)
@@ -473,6 +476,11 @@ class CryptoTideV3Dialog(QDialog):
         self.tbl_replay.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         l_diag.addWidget(QLabel("快速 V3 多变体消融回放对比（基于本地 Zstd 压缩数据）："))
         l_diag.addWidget(self.tbl_replay)
+
+        self.lbl_evolution = QLabel("📈 自动迭代审计闭环: 统计中...")
+        self.lbl_evolution.setWordWrap(True)
+        self.lbl_evolution.setStyleSheet("background:#151d2a; border:1px solid #263242; border-radius:4px; padding:6px; color:#cbd5e1; font-size:8.5pt;")
+        l_diag.addWidget(self.lbl_evolution)
 
         l_diag.addWidget(QLabel("实时运行与压缩回补日志："))
         self.txt_log = QTextEdit()
@@ -725,7 +733,8 @@ class CryptoTideV3Dialog(QDialog):
 
         self.card_wave["value"].setText(str(fm.get("wave_label", "--")))
         self.card_wave["sub"].setText(
-            f"水量 {fm.get('mkt_water_vr', 1.0):.2f}x | 上涨宽度 {fm.get('mkt_up_ratio', 50.0):.1f}% | UTC {fm.get('hhmm_str', '--:--')}"
+            f"水量 {fm.get('mkt_water_vr', 1.0):.2f}x | 上涨宽度 {fm.get('mkt_up_ratio', 50.0):.1f}% | "
+            f"{fm.get('tz_label', '本地')} {fm.get('local_hhmm_str') or fm.get('hhmm_str', '--:--')}"
         )
 
         self.card_account["value"].setText(f"${diag.get('equity', 0.0):,.2f} ({diag.get('total_return_pct', 0.0):+.2f}%)")
@@ -886,6 +895,17 @@ class CryptoTideV3Dialog(QDialog):
         rep = snap.get("replay") or {}
         if rep.get("results") and self.tbl_replay.rowCount() == 0:
             self._render_replay_table(rep)
+
+        evo = snap.get("evolution") or {}
+        if hasattr(self, "lbl_evolution") and self.lbl_evolution is not None:
+            top_g = evo.get("top_near_miss_gates") or []
+            gate_s = f" | 高频拦截: {top_g[0]['gate']}({top_g[0]['count']})" if top_g else ""
+            sugg = (evo.get("suggestions") or [""])[0]
+            self.lbl_evolution.setText(
+                f"📈 自动迭代审计闭环: 买入 {evo.get('total_buy_orders', 0)} · 已平 {evo.get('total_closed_waves', 0)} · "
+                f"近失 {evo.get('near_miss_count', 0)} · MFE {evo.get('avg_mfe_pct', 0.0):+.2f}% / MAE {evo.get('avg_mae_pct', 0.0):+.2f}%{gate_s}"
+                + (f"\n💡 {sugg}" if sugg else "")
+            )
 
     def _restore_geometry(self) -> None:
         self._restoring_layout = True

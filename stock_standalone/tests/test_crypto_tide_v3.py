@@ -684,7 +684,7 @@ def test_magnetic_dock_contract_and_dock_now(tmp_path: Path):
     app = QApplication.instance() or QApplication([])
     cfg = CryptoEngineConfig(symbols=TEST_SYMS, poll_interval_sec=60, auto_trade_enabled=False)
     svc = CryptoAutoEngineService(data_dir=tmp_path, config=cfg)
-    dlg = CryptoTideV3Dialog(service=svc, auto_start_service=False)
+    dlg = CryptoTideV3Dialog(service=svc, auto_start_service=False, layout_path=tmp_path / "dock_test_layout.json")
     try:
         assert hasattr(dlg, "anchor_edge")
         assert hasattr(dlg, "is_hidden_state")
@@ -789,3 +789,243 @@ def test_auto_open_restore_lifecycle(tmp_path: Path):
         dlg3.deleteLater()
         app.processEvents()
     assert should_auto_open_crypto_tide_v3(layout_file) is False
+
+
+def test_usdt_quote_vol_water_fairness_with_pepe():
+    """加入 PEPEUSDT 超低价海量代币后，BTCUSDT 按 USDT 成交额计水的占比仍应占绝对主导。"""
+    syms = ["BTCUSDT", "PEPEUSDT"]
+    d1 = _make_synthetic_1d(syms, days=15, end_day="2026-12-26")
+    # 覆写为 BTC 高成交额低枚数、PEPE 极高枚数极低成交额
+    for i in range(len(d1["BTCUSDT"])):
+        d1["BTCUSDT"][i]["volume"] = 1000.0
+        d1["BTCUSDT"][i]["quote_vol"] = 50_000_000.0
+    for i in range(len(d1["PEPEUSDT"])):
+        d1["PEPEUSDT"][i]["volume"] = 1e12
+        d1["PEPEUSDT"][i]["quote_vol"] = 1_000_000.0
+
+    eng = CryptoTideV3Engine(syms)
+    base_ts = int(datetime.datetime(2026, 12, 26, 2, 0, tzinfo=datetime.timezone.utc).timestamp())
+    fr = None
+    for m in range(10):
+        fr = eng.step_minute(
+            base_ts + m * 60,
+            {
+                "BTCUSDT": {"open": 50000.0, "high": 50050.0, "low": 49950.0, "close": 50020.0, "volume": 10.0, "quote_vol": 500_000.0},
+                "PEPEUSDT": {"open": 0.00001, "high": 0.0000101, "low": 0.0000099, "close": 0.00001, "volume": 1e9, "quote_vol": 10_000.0},
+            },
+            daily_bars_by_sym=d1,
+        )
+    assert fr is not None
+    btc_st = fr.symbol_states["BTCUSDT"]
+    assert btc_st.water_share_bps > 9000.0
+    assert btc_st.water_conc > 0.5
+
+
+def test_repeated_warmup_preserves_nonzero_water_and_obv(tmp_path: Path):
+    """连续两次调用 _warmup_engine_from_store() 后，水量/OBV/吸水集中度均不得归零。"""
+    d1 = _make_synthetic_1d(TEST_SYMS, days=35, end_day="2026-12-26")
+    today_str = ts_to_utc_day(int(time.time()))
+    yday_dt = datetime.datetime.strptime(today_str, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc) - datetime.timedelta(days=1)
+    yday_str = yday_dt.strftime("%Y-%m-%d")
+
+    store = CryptoDataStore(tmp_path)
+    for s, arr in d1.items():
+        store.upsert_1d_bars(s, arr)
+    for day_s in (yday_str, today_str):
+        frames = _make_synthetic_1m_day(TEST_SYMS, day_s, minutes=40)
+        for s in TEST_SYMS:
+            rows = [(f["ts_sec"], f["bars"][s]["open"], f["bars"][s]["high"], f["bars"][s]["low"], f["bars"][s]["close"], f["bars"][s]["volume"], f["bars"][s]["quote_vol"]) for f in frames]
+            store.upsert_1m_bars(s, normalize_bars(rows, now_sec=time.time() + 86400))
+    store.flush_compressed(force=True)
+
+    svc = CryptoAutoEngineService(data_dir=tmp_path, config=CryptoEngineConfig(symbols=TEST_SYMS))
+    svc.load_persisted_state()
+    svc._warmup_engine_from_store()
+    fr = svc.engine.last_frame
+    assert fr is not None
+    assert fr.mkt_water_vr > 0.0
+    btc = fr.symbol_states["BTCUSDT"]
+    assert btc.water_conc > 0.0
+    assert btc.obv != 0.0
+
+
+def test_chart_payload_emits_historical_escape_signals(tmp_path: Path):
+    """回归 ATS 原版 detect_pendulum_escape_bar(): 窄幅压缩+黄金坑拉回放量精准打标，且不刷屏。"""
+    store = CryptoDataStore(tmp_path)
+    base_ts = int(datetime.datetime(2026, 12, 22, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+    # 构造 MA 极窄压缩日线（MA带宽 <= 2.5%, bias20 接近 0, td_sell=0）
+    d1_rows = []
+    for d in range(30, 0, -1):
+        ts = base_ts - d * 86400
+        p = 50000.0 + (20.0 if d % 2 == 0 else -20.0)
+        d1_rows.append((ts, p, p + 120.0, p - 120.0, p, 1000.0, p * 1000.0))
+    store.upsert_1d_bars("BTCUSDT", normalize_bars(d1_rows, now_sec=base_ts + 86400 * 10))
+
+    # Day 0: 向下砸坑 -3.0% 后放量拉回全收复站稳 VW/3V/5V/20V；Day 1~3: 窄幅震荡不应刷屏
+    rows_15m = []
+    for i in range(4 * 96):
+        day_i = i // 96
+        bar_i = i % 96
+        if day_i == 0:
+            if bar_i < 20:
+                px, lo, hi, v = 49800.0, 49750.0, 49850.0, 20.0
+            elif bar_i < 30:
+                # 黄金坑砸至 48500 (-3%)
+                px, lo, hi, v = 48600.0, 48500.0, 49000.0, 25.0
+            elif bar_i < 42:
+                # 放量拉回全收复至 50300，保持 close_pos >= 0.85, vw_bias <= 1.8%
+                px, lo, hi, v = 50250.0, 50000.0, 50300.0, 120.0
+            else:
+                px, lo, hi, v = 50320.0, 50250.0, 50380.0, 40.0
+        else:
+            px = 50300.0 + (15.0 if bar_i % 2 == 0 else -15.0)
+            lo, hi, v = px - 30.0, px + 30.0, 10.0
+        rows_15m.append((base_ts + i * 900, px, hi, lo, px, v, px * v))
+    store.upsert_interval_bars("15m", "BTCUSDT", normalize_bars(rows_15m, now_sec=base_ts + 86400 * 10))
+
+    pl = build_crypto_chart_payload("BTCUSDT", store, period_mode="5d")
+    assert "escape_summary" in pl
+    assert "trend_arrows" in pl
+    assert len(pl["chart_signals"]) >= 1
+    assert len(pl["chart_signals"]) <= 4
+    buy_sigs = [s for s in pl["chart_signals"] if "BUY" in str(s.get("kind", ""))]
+    assert len(buy_sigs) >= 1
+
+
+def test_strict_ats_v3_gates_block_weak_escape_and_enforce_daily_cap():
+    """验证严格 ATS V3 门控拦截弱股逃逸/无底座 K1，并强制执行 daily_trade_cap。"""
+    from crypto_tide_v3.v3_engine import CryptoSymbolSignalState, CryptoV3FrameResult
+
+    cfg = CryptoEngineConfig(symbols=TEST_SYMS, daily_trade_cap=1, max_positions=6, auto_trade_enabled=True)
+    trader = CryptoPaperTrader(cfg)
+    base_ts = int(datetime.datetime(2026, 12, 26, 3, 0, tzinfo=datetime.timezone.utc).timestamp())
+
+    def _mk_state(sym: str, score: float, triggered: List[str]) -> CryptoSymbolSignalState:
+        return CryptoSymbolSignalState(
+            symbol=sym, name=sym, sectors=["主流权重"], price=100.0,
+            vwap=99.0, v3=98.0, v5=97.0, obv=100.0, maobv=80.0, obv_strong=True,
+            horse_race_score=score, rank_vb_pct=92.0, water_conc=2.0,
+            triggered_variants=triggered, fresh=True,
+        )
+
+    frame = CryptoV3FrameResult(
+        ts_sec=base_ts, utc_day="2026-12-26", hhmm_str="03:00", slot_idx=180,
+        wave_phase="CHOP_ROTATION", wave_label="震荡轮动",
+        mkt_up_ratio=50.0, mkt_avg_dp=0.1, mkt_med_dp=0.0, mkt_water_vr=1.0, mkt_water_accel=0.0,
+        mkt_cum_quote_vol=1e7, sector_summaries=[], ecology_events=[],
+        symbol_states={
+            "BTCUSDT": _mk_state("BTCUSDT", 80.0, ["V7_RACE_KINETIC"]),
+            "ETHUSDT": _mk_state("ETHUSDT", 78.0, ["V7_RACE_KINETIC"]),
+        },
+    )
+    evs = trader.on_frame(frame)
+    buys = [e for e in evs if e["side"] == "BUY"]
+    assert len(buys) == 1
+    assert buys[0]["symbol"] == "BTCUSDT"
+
+    # 再推进一帧，虽然 ETHUSDT 满足条件，但当日已达 daily_trade_cap=1 不得再开仓
+    frame2 = CryptoV3FrameResult(
+        ts_sec=base_ts + 60, utc_day="2026-12-26", hhmm_str="03:01", slot_idx=181,
+        wave_phase="CHOP_ROTATION", wave_label="震荡轮动",
+        mkt_up_ratio=50.0, mkt_avg_dp=0.1, mkt_med_dp=0.0, mkt_water_vr=1.0, mkt_water_accel=0.0,
+        mkt_cum_quote_vol=1e7, sector_summaries=[], ecology_events=[],
+        symbol_states={"ETHUSDT": _mk_state("ETHUSDT", 85.0, ["V7_RACE_KINETIC"])},
+    )
+    assert trader.on_frame(frame2) == []
+
+    # 弱股（低赛马分 / 低 RankVB）在引擎真实 step_minute 中不应触发 ESCAPE_E1_E2_E3
+    d1 = _make_synthetic_1d(TEST_SYMS, days=35, end_day="2026-12-26")
+    eng = CryptoTideV3Engine(TEST_SYMS)
+    fr_eng = eng.step_minute(
+        base_ts,
+        {s: {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0, "quote_vol": 100.0} for s in TEST_SYMS},
+        daily_bars_by_sym=d1,
+    )
+    for st in fr_eng.symbol_states.values():
+        assert "ESCAPE_E1_E2_E3" not in st.triggered_variants or (st.rank_vb_pct >= 75.0 and st.horse_race_score >= 55.0)
+
+
+def test_local_timezone_formatting_for_trades_and_charts(tmp_path: Path):
+    """验证成交时间按系统本地时区展示且保留 time_utc，图表载荷含 local_dates/local_hhmms/tz_label。"""
+    from crypto_tide_v3.paper_trader import _fmt_ts
+
+    ts = int(datetime.datetime(2026, 12, 27, 6, 30, tzinfo=datetime.timezone.utc).timestamp())
+    expected_local = datetime.datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M")
+    assert _fmt_ts(ts) == expected_local
+
+    trader = CryptoPaperTrader(CryptoEngineConfig(symbols=TEST_SYMS))
+    ev = trader.manual_buy("BTCUSDT", 50000.0, ts_sec=ts)
+    assert ev is not None
+    assert ev["time_str"] == expected_local
+    assert ev["time_utc"] == "2026-12-27 06:30"
+
+    store = CryptoDataStore(tmp_path)
+    frames = _make_synthetic_1m_day(["BTCUSDT"], "2026-12-27", minutes=20)
+    rows = [(f["ts_sec"], f["bars"]["BTCUSDT"]["open"], f["bars"]["BTCUSDT"]["high"], f["bars"]["BTCUSDT"]["low"], f["bars"]["BTCUSDT"]["close"], f["bars"]["BTCUSDT"]["volume"], f["bars"]["BTCUSDT"]["quote_vol"]) for f in frames]
+    store.upsert_1m_bars("BTCUSDT", normalize_bars(rows, now_sec=ts + 86400))
+    pl = build_crypto_chart_payload("BTCUSDT", store, period_mode="1d")
+    assert "local_dates" in pl and "local_hhmms" in pl and "tz_label" in pl
+    assert len(pl["local_dates"]) == len(pl["prices"])
+
+
+def test_audit_evolution_features_mfe_mae_and_near_miss():
+    """验证成交携带特征/MFE/MAE/护盾计数，NEAR_MISS 节流采集，且 analyze_audit_evolution 正常归因。"""
+    from crypto_tide_v3.paper_trader import analyze_audit_evolution
+    from crypto_tide_v3.v3_engine import CryptoSymbolSignalState, CryptoV3FrameResult
+
+    cfg = CryptoEngineConfig(symbols=["BTCUSDT", "ETHUSDT"], daily_trade_cap=4, enable_near_miss_audit=True, hard_stop_pct=-3.5, tp1_pct=4.5)
+    trader = CryptoPaperTrader(cfg)
+    base_ts = int(datetime.datetime(2026, 12, 26, 4, 0, tzinfo=datetime.timezone.utc).timestamp())
+
+    def _fr(ts: int, btc_px: float, eth_score: float = 70.0) -> CryptoV3FrameResult:
+        return CryptoV3FrameResult(
+            ts_sec=ts, utc_day="2026-12-26", hhmm_str="04:00", slot_idx=240,
+            wave_phase="CHOP_ROTATION", wave_label="震荡轮动",
+            mkt_up_ratio=55.0, mkt_avg_dp=0.5, mkt_med_dp=0.2, mkt_water_vr=1.2, mkt_water_accel=0.05,
+            mkt_cum_quote_vol=1e8, sector_summaries=[], ecology_events=[],
+            symbol_states={
+                "BTCUSDT": CryptoSymbolSignalState(
+                    symbol="BTCUSDT", name="比特币", sectors=["主流权重"], price=btc_px,
+                    vwap=99.0, v3=98.0, v5=97.0, obv=100.0, maobv=80.0, obv_strong=True,
+                    horse_race_score=82.0, rank_vb_pct=93.0, water_conc=2.2, compact_fs=62.0,
+                    triggered_variants=["V7_RACE_KINETIC"] if btc_px == 100.0 else [], fresh=True,
+                ),
+                "ETHUSDT": CryptoSymbolSignalState(
+                    symbol="ETHUSDT", name="以太坊", sectors=["主流权重"], price=2500.0,
+                    vwap=2490.0, v3=2480.0, v5=2470.0, obv=50.0, maobv=60.0, obv_strong=False,
+                    horse_race_score=eth_score, rank_vb_pct=80.0, water_conc=1.1,
+                    audit_gates=[{"gate": "OBV 站上 MAOBV(30)", "ok": False, "value": "50 vs 60"}],
+                    triggered_variants=[], fresh=True,
+                ),
+            },
+        )
+
+    audit_log: List[Dict[str, Any]] = []
+    nm1: List[Dict[str, Any]] = []
+    audit_log.extend(trader.on_frame(_fr(base_ts, 100.0), near_miss_out=nm1))
+    audit_log.extend(nm1)
+    assert len(nm1) == 1
+    assert nm1[0]["event_type"] == "NEAR_MISS"
+    assert nm1[0]["symbol"] == "ETHUSDT"
+
+    # 10 分钟内同币不得重复记录 NEAR_MISS
+    nm2: List[Dict[str, Any]] = []
+    audit_log.extend(trader.on_frame(_fr(base_ts + 600, 102.0), near_miss_out=nm2))
+    assert len(nm2) == 0
+
+    # 回落触及硬止损平仓，验证 MFE >= 1.5% 与 entry/exit_features 完整落盘
+    evs_exit = trader.on_frame(_fr(base_ts + 1200, 95.0))
+    audit_log.extend(evs_exit)
+    sell_rec = [e for e in evs_exit if e["side"] == "SELL"][0]
+    assert sell_rec["position_id"].startswith("BTCUSDT_")
+    assert sell_rec["strategy_version"] == cfg.strategy_version
+    assert sell_rec["mfe_pct"] >= 1.5
+    assert sell_rec["mae_pct"] <= -4.0
+    assert isinstance(sell_rec["entry_features"], dict) and "horse_race_score" in sell_rec["entry_features"]
+    assert isinstance(sell_rec["exit_features"], dict) and "price" in sell_rec["exit_features"]
+
+    evo = analyze_audit_evolution(audit_log)
+    assert evo["total_closed_waves"] == 1
+    assert evo["near_miss_count"] == 1
+    assert evo["top_near_miss_gates"][0]["gate"] == "OBV 站上 MAOBV(30)"
+    assert len(evo["suggestions"]) >= 1

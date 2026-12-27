@@ -1179,8 +1179,8 @@ class CryptoDataStore:
             return {}
 
     def append_audit_record(self, record: Dict[str, Any]) -> None:
-        """追加写入当月 JSONL 审计日志（纯追加，低开销）。"""
-        month_s = datetime.datetime.now(tz=datetime.timezone.utc).strftime("%Y-%m")
+        """追加写入当月 JSONL 审计日志（纯追加，低开销，按本地月份命名）。"""
+        month_s = datetime.datetime.now().strftime("%Y-%m")
         log_path = self.data_dir / f"audit_log_{month_s}.jsonl"
         line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         try:
@@ -1188,3 +1188,27 @@ class CryptoDataStore:
                 fh.write(line)
         except OSError as exc:
             log.warning("写入审计日志失败: %s", exc)
+
+    def load_audit_records(self, *, max_files: int = 3, max_records: int = 10000) -> List[Dict[str, Any]]:
+        """读取近期 JSONL 审计记录（容错坏行），按 ts_sec 升序返回。"""
+        files = sorted(self.data_dir.glob("audit_log_*.jsonl"), reverse=True)[:max(1, int(max_files))]
+        records: List[Dict[str, Any]] = []
+        for fp in files:
+            try:
+                with open(fp, "r", encoding="utf-8") as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        try:
+                            obj = json.loads(s)
+                            if isinstance(obj, dict):
+                                records.append(obj)
+                        except json.JSONDecodeError:
+                            continue
+            except OSError as exc:
+                log.warning("读取审计日志失败 %s: %s", fp, exc)
+        records.sort(key=lambda r: int(r.get("ts_sec", 0) or 0))
+        if len(records) > max_records:
+            records = records[-max_records:]
+        return records

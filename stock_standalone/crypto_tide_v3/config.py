@@ -7,6 +7,7 @@ crypto_tide_v3/config.py
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import sys
@@ -78,8 +79,8 @@ STRATEGY_VARIANTS: Tuple[str, ...] = (
 )
 
 STRATEGY_VARIANT_LABELS: Dict[str, str] = {
-    "HYBRID_ALL": "🔥全融合(V7+V8+V9+V10+逃逸)",
-    "V7_RACE_KINETIC": "V7·赛马动能(K1/K2/K4)",
+    "HYBRID_ALL": "🔥V3严闸融合(V7~V10+逃逸)",
+    "V7_RACE_KINETIC": "V7·赛马动能(K2/K3/K4)",
     "V8_WATER_COUNTER_EBB": "V8·水量逆势抗退潮",
     "V9_ECOLOGY_HANDOFF": "V9·生态接替全闭环",
     "V10_PREPLACED_TRUE_BREAK": "V10·三段蓄势真突破",
@@ -135,6 +136,33 @@ def get_crypto_data_dir(explicit_dir: Optional[str | Path] = None) -> Path:
 def get_crypto_config_path(data_dir: Optional[str | Path] = None) -> Path:
     base = get_crypto_data_dir(data_dir)
     return base / "crypto_tide_v3_config.json"
+
+
+def get_local_tz_label() -> str:
+    """获取当前系统本地时区的紧凑标签（如 UTC+8 / UTC-5）。"""
+    try:
+        offset = datetime.datetime.now().astimezone().utcoffset()
+        if offset is None:
+            return "本地"
+        total_min = int(round(offset.total_seconds() / 60.0))
+        sign = "+" if total_min >= 0 else "-"
+        hh, mm = divmod(abs(total_min), 60)
+        return f"UTC{sign}{hh}" if mm == 0 else f"UTC{sign}{hh}:{mm:02d}"
+    except Exception:
+        return "本地"
+
+
+def format_local_dt(ts_sec: int, fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """将 Unix UTC 秒戳格式化为当前系统本地时区字符串。"""
+    return datetime.datetime.fromtimestamp(int(ts_sec)).astimezone().strftime(fmt)
+
+
+def format_local_hhmm(ts_sec: int) -> str:
+    return format_local_dt(ts_sec, "%H:%M")
+
+
+def format_local_date(ts_sec: int) -> str:
+    return format_local_dt(ts_sec, "%Y-%m-%d")
 
 
 def format_crypto_price(price: float) -> str:
@@ -213,6 +241,9 @@ class CryptoEngineConfig:
     enable_race_shield: bool = True
     auto_trade_enabled: bool = True
     keep_running_in_background: bool = True
+    daily_trade_cap: int = 4
+    strategy_version: str = "V3.2-ATS-STRICT"
+    enable_near_miss_audit: bool = True
 
     def normalized(self) -> "CryptoEngineConfig":
         syms = [str(s).strip().upper() for s in (self.symbols or []) if str(s).strip()]
@@ -267,6 +298,9 @@ class CryptoEngineConfig:
             enable_race_shield=bool(self.enable_race_shield),
             auto_trade_enabled=bool(self.auto_trade_enabled),
             keep_running_in_background=bool(self.keep_running_in_background),
+            daily_trade_cap=max(1, min(30, int(self.daily_trade_cap))),
+            strategy_version=str(self.strategy_version or "V3.2-ATS-STRICT").strip() or "V3.2-ATS-STRICT",
+            enable_near_miss_audit=bool(self.enable_near_miss_audit),
         )
 
     def to_dict(self) -> Dict[str, Any]:

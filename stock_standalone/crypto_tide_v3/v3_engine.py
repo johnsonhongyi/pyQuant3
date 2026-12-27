@@ -33,7 +33,10 @@ from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ats.execution_follow.pendulum_escape import detect_pendulum_escape_bar
+from ats.execution_follow.pendulum_escape import (
+    detect_pendulum_escape_bar,
+    is_strong_uptrend_pullback_shield,
+)
 from ats.fusion.daily_position_matrix import DailyPositionMatrix, _compute_td_counts_vec
 from ats.fusion.pendulum_pool import (
     REGIME_BREAKDOWN,
@@ -69,8 +72,12 @@ from ats.fusion.tide_water_and_race import (
 from crypto_tide_v3.config import (
     build_symbol_sector_matrix,
     format_crypto_price,
+    format_local_date,
+    format_local_dt,
+    format_local_hhmm,
     get_crypto_name,
     get_crypto_sectors,
+    get_local_tz_label,
 )
 from crypto_tide_v3.storage import ts_to_utc_day
 
@@ -253,8 +260,8 @@ def build_crypto_daily_position_matrix(
             # 红圈条件（兼容加密高波动）
             red_ok = (
                 imp_amp_pct[j] >= 10.0
-                and plat_amp_pct[j] <= 12.0
-                and vol_shrink_ratio[j] <= 0.72
+                and plat_amp_pct[j] <= 16.5
+                and vol_shrink_ratio[j] <= 0.75
                 and bool(higher_low_ok[j])
             )
             red_circle_ok[j] = red_ok
@@ -432,6 +439,43 @@ class CryptoSymbolSignalState:
             "ecology_handoff": self.ecology_handoff,
         }
 
+    def to_feature_snapshot(self) -> Dict[str, Any]:
+        """导出精简、全数值化的 V3 特征快照（用于自动迭代审计与赢输归因）。"""
+        return {
+            "price": round(float(self.price), 8),
+            "day_pct": round(float(self.day_pct), 3),
+            "vwap_bias_pct": round(float(self.vwap_bias_pct), 3),
+            "vol_ratio": round(float(self.vol_ratio), 3),
+            "vw_slope_15m": round(float(self.vw_slope_15m), 4),
+            "obv_strong": bool(self.obv_strong),
+            "regime": int(self.regime),
+            "kinetic_state": int(self.kinetic_state),
+            "first_mover_order": int(self.first_mover_order),
+            "horse_race_score": round(float(self.horse_race_score), 2),
+            "rank_dp_pct": round(float(self.rank_dp_pct), 2),
+            "rank_vb_pct": round(float(self.rank_vb_pct), 2),
+            "rank_water_pct": round(float(self.rank_water_pct), 2),
+            "delta_rank_vb_30m": round(float(self.delta_rank_vb_30m), 2),
+            "delta_rank_dp_30m": round(float(self.delta_rank_dp_30m), 2),
+            "water_share_bps": round(float(self.water_share_bps), 2),
+            "water_conc": round(float(self.water_conc), 3),
+            "compact_sector": str(self.compact_sector),
+            "compact_fs": round(float(self.compact_fs), 2),
+            "in_pool": bool(self.in_pool),
+            "red_circle_ok": bool(self.red_circle_ok),
+            "yellow_wake_flag": bool(self.yellow_wake_flag),
+            "imp_amp_pct": round(float(self.imp_amp_pct), 2),
+            "plat_amp_pct": round(float(self.plat_amp_pct), 2),
+            "vol_shrink_ratio": round(float(self.vol_shrink_ratio), 3),
+            "bias20_prev_pct": round(float(self.bias20_prev_pct), 2),
+            "td_sell": int(self.td_sell),
+            "td_buy": int(self.td_buy),
+            "escape_type": str(self.escape_type),
+            "escape_score": int(self.escape_score),
+            "ecology_handoff": bool(self.ecology_handoff),
+            "triggered_variants": list(self.triggered_variants),
+        }
+
 
 @dataclass
 class CryptoV3FrameResult:
@@ -451,6 +495,7 @@ class CryptoV3FrameResult:
     ecology_events: List[Dict[str, Any]]
     symbol_states: Dict[str, CryptoSymbolSignalState]
     is_warmup: bool = False
+    local_hhmm_str: str = ""
 
 
 class CryptoTideV3Engine:
@@ -497,6 +542,7 @@ class CryptoTideV3Engine:
         self._obv = np.zeros(self.n_stocks, dtype=np.float64)
         self._obv_hist: List[Deque[float]] = [collections.deque(maxlen=30) for _ in range(self.n_stocks)]
         self._vol_hist_30m: List[Deque[float]] = [collections.deque(maxlen=30) for _ in range(self.n_stocks)]
+        self._amt_hist_30m: List[Deque[float]] = [collections.deque(maxlen=30) for _ in range(self.n_stocks)]
         self._vw_hist_15m: List[Deque[float]] = [collections.deque(maxlen=15) for _ in range(self.n_stocks)]
         self._rank_vb_hist: Deque[np.ndarray] = collections.deque(maxlen=31)
         self._rank_dp_hist: Deque[np.ndarray] = collections.deque(maxlen=31)
@@ -505,6 +551,7 @@ class CryptoTideV3Engine:
         self._reject_cnt = np.zeros(self.n_stocks, dtype=np.int32)
         self._reject_state = np.zeros(self.n_stocks, dtype=np.int8)  # 0=ABOVE, 1=BELOW, 2=TOUCH
         self._reb_peak = np.zeros(self.n_stocks, dtype=np.float32)
+        self._above_trig_run = np.zeros(self.n_stocks, dtype=np.int32)
 
     def _reset_day_accumulators(self, utc_day: str, daily_bars_by_sym: Dict[str, np.ndarray]) -> None:
         self.current_utc_day = utc_day
@@ -563,11 +610,47 @@ class CryptoTideV3Engine:
         self._reject_cnt.fill(0)
         self._reject_state.fill(0)
         self._reb_peak.fill(0.0)
+        self._above_trig_run.fill(0)
         self._rank_vb_hist.clear()
         self._rank_dp_hist.clear()
         for j in range(self.n_stocks):
             self._obv_hist[j].clear()
             self._vol_hist_30m[j].clear()
+            self._amt_hist_30m[j].clear()
+            self._vw_hist_15m[j].clear()
+
+    def reset_all(self) -> None:
+        """彻底清空跨日状态与分钟游标，避免重复预热时历史帧跳过当日累积。"""
+        self.current_utc_day = ""
+        self.dpm = None
+        self.last_ts_sec = 0
+        self.last_frame = None
+        self.pool = PendulumAnomalyPool()
+        self.kinetic.reset()
+        self.ecology = TideEcologyHandoffTracker()
+        self._last_px.fill(0.0)
+        self._last_close_prev_min.fill(0.0)
+        self._day_open.fill(0.0)
+        self._day_high.fill(0.0)
+        self._day_low.fill(0.0)
+        self._day_cum_vol.fill(0.0)
+        self._day_cum_amt.fill(0.0)
+        self._abv_vw_bars.fill(0)
+        self._tot_bars.fill(0)
+        self._down_vol.fill(0.0)
+        self._obv.fill(0.0)
+        self._am_low.fill(0.0)
+        self._pm_low.fill(0.0)
+        self._reject_cnt.fill(0)
+        self._reject_state.fill(0)
+        self._reb_peak.fill(0.0)
+        self._above_trig_run.fill(0)
+        self._rank_vb_hist.clear()
+        self._rank_dp_hist.clear()
+        for j in range(self.n_stocks):
+            self._obv_hist[j].clear()
+            self._vol_hist_30m[j].clear()
+            self._amt_hist_30m[j].clear()
             self._vw_hist_15m[j].clear()
 
     def _ensure_dpm(self, utc_day: str, daily_bars_by_sym: Optional[Dict[str, np.ndarray]]) -> None:
@@ -667,8 +750,8 @@ class CryptoTideV3Engine:
         vw_slope_arr = np.zeros(n, dtype=np.float32)
         abv_ratio_arr = np.zeros(n, dtype=np.float32)
         dvs_arr = np.full(n, 0.5, dtype=np.float32)
-        vol_15m_arr = np.zeros(n, dtype=np.float64)
-        vol_15m_prev_sum = 0.0
+        amt_15m_arr = np.zeros(n, dtype=np.float64)
+        amt_15m_prev_sum = 0.0
         valid_mask = np.zeros(n, dtype=bool)
         in_pool_arr = np.zeros(n, dtype=bool)
         washout_days_arr = np.zeros(n, dtype=np.float32)
@@ -676,6 +759,11 @@ class CryptoTideV3Engine:
 
         work_ratio = max(1.0 / 1440.0, float(utc_mins + 1) / 1440.0)
         avg_vol_5d = self.dpm.avg_vol_5d.astype(np.float64, copy=False)
+        avg_amt_5d = np.where(
+            self.dpm.hist_pv_4 > 0.0,
+            self.dpm.hist_pv_4 / 4.0,
+            np.maximum(0.0, avg_vol_5d * np.maximum(self.dpm.prev_close.astype(np.float64), 0.0)),
+        )
 
         for j, sym in enumerate(self.symbols):
             b = bars_at_ts.get(sym)
@@ -722,6 +810,7 @@ class CryptoTideV3Engine:
                                 self._down_vol[j] += v
                         self._obv_hist[j].append(self._obv[j])
                         self._vol_hist_30m[j].append(v)
+                        self._amt_hist_30m[j].append(qv)
                         self._last_close_prev_min[j] = c
 
                     self._last_px[j] = c
@@ -783,27 +872,27 @@ class CryptoTideV3Engine:
             abv_ratio_arr[j] = float(self._abv_vw_bars[j]) / max(1, int(self._tot_bars[j]))
             dvs_arr[j] = float(self._down_vol[j] / cum_v) if cum_v > 0.0 else 0.5
 
-            vq = list(self._vol_hist_30m[j])
-            v15_now = sum(vq[-15:]) if vq else 0.0
-            v15_prev = sum(vq[:-15]) if len(vq) > 15 else v15_now
-            vol_15m_arr[j] = v15_now
-            vol_15m_prev_sum += v15_prev
+            aq = list(self._amt_hist_30m[j])
+            a15_now = sum(aq[-15:]) if aq else 0.0
+            a15_prev = sum(aq[:-15]) if len(aq) > 15 else a15_now
+            amt_15m_arr[j] = a15_now
+            amt_15m_prev_sum += a15_prev
 
-            av5 = avg_vol_5d[j]
-            vol_ratio_arr[j] = float((cum_v / work_ratio) / av5) if av5 > 0.0 else 1.0
+            av_amt5 = avg_amt_5d[j]
+            vol_ratio_arr[j] = float((cum_a / work_ratio) / av_amt5) if av_amt5 > 0.0 else 1.0
 
             ent = self.pool.entries.get(sym)
             if ent is not None:
                 in_pool_arr[j] = True
                 washout_days_arr[j] = float(ent.washout_days)
 
-        # 1. 全市场水量与 5 态潮汐波次（复用 A 股函数，并对齐 24h 均匀基线）
+        # 1. 全市场水量与 5 态潮汐波次（统一使用 USDT quote_vol 消除 PEPE 等超低价币种量纲失真）
         water: MarketWaterSnapshot = compute_market_water_slot(
-            cum_vol=self._day_cum_vol,
+            cum_vol=self._day_cum_amt,
             cum_amt=self._day_cum_amt,
-            vol_15m=vol_15m_arr,
-            mkt_vol_15m_prev=vol_15m_prev_sum,
-            avg_vol_5d=avg_vol_5d,
+            vol_15m=amt_15m_arr,
+            mkt_vol_15m_prev=amt_15m_prev_sum,
+            avg_vol_5d=avg_amt_5d,
             dp_s=dp_arr,
             valid_mask=valid_mask,
             hhmm_int=hhmm_int,
@@ -994,36 +1083,84 @@ class CryptoTideV3Engine:
             st_px = float(self.dpm.stop_px[j])
             tp_px = float(self.dpm.tp1_px[j])
 
-            # 判定 5 组 V3 策略变体触发
+            # 严格对齐 ATS 潮汐钟摆 V3 最终策略高阈值门控（tide_pendulum_backtest.py L1324-1378）
+            if ts_i > self.last_ts_sec:
+                if tb_px > 0.0 and float(px_arr[j]) >= tb_px:
+                    self._above_trig_run[j] += 1
+                else:
+                    self._above_trig_run[j] = 0
+
+            utc_calm_ok = utc_mins >= 15  # 避开 00:00 UTC 跨日首 15m 量能毛刺
+            entry_gate = bool(self.dpm.entry_gate_ok[j])
+            not_bd = int(regime_arr[j]) != REGIME_BREAKDOWN
+            dp_val = float(dp_arr[j])
+            max_anc = max(float(vw_arr[j]), float(v3_arr[j]), float(v5_arr[j]))
+            base_pool = (bool(in_pool_arr[j]) or bool(self.dpm.red_circle_ok[j])) and entry_gate and not_bd and (dp_val <= 6.5)
+
             triggered: List[str] = []
-            if k_st in (K1_EARLY_HEAD_UP, K2_CHARGE_BREAK, K4_SUDDEN_IMPULSE) and hr_score >= 60.0 and obv_ok:
+            if (
+                utc_calm_ok
+                and base_pool
+                and k_st in (K2_CHARGE_BREAK, K3_PULLBACK_HOLD, K4_SUDDEN_IMPULSE)
+                and obv_ok
+                and r_vb >= 88.0
+                and hr_score >= 62.0
+                and w_conc >= 1.4
+            ):
                 triggered.append("V7_RACE_KINETIC")
             if (
-                wave_phase in (TIDE_WAVE_DRY_EBB_TAIL, TIDE_WAVE_PANIC_EBB)
-                and r_vb >= 85.0
+                utc_calm_ok
+                and base_pool
+                and wave_phase in (TIDE_WAVE_DRY_EBB_TAIL, TIDE_WAVE_PANIC_EBB, TIDE_WAVE_DRY_FLOOD)
+                and k_st in (K2_CHARGE_BREAK, K3_PULLBACK_HOLD)
+                and w_conc >= 1.8
+                and r_vb >= 92.0
                 and obv_ok
-                and float(px_arr[j]) >= float(vw_arr[j]) * 0.999
-                and float(vol_ratio_arr[j]) >= 1.15
+                and float(px_arr[j]) >= max_anc * 0.998
+                and dp_val >= 0.0
             ):
                 triggered.append("V8_WATER_COUNTER_EBB")
-            if eco_hit and k_st in (K1_EARLY_HEAD_UP, K2_CHARGE_BREAK, K3_PULLBACK_HOLD) and obv_ok:
+            if (
+                utc_calm_ok
+                and base_pool
+                and ((k_st >= K2_CHARGE_BREAK) or (k_st == K1_EARLY_HEAD_UP and eco_hit))
+                and (c_fs >= 40.0 or eco_hit)
+                and w_conc >= 1.5
+                and obv_ok
+            ):
                 triggered.append("V9_ECOLOGY_HANDOFF")
             if (
-                bool(self.dpm.red_circle_ok[j])
+                utc_calm_ok
+                and bool(self.dpm.red_circle_ok[j])
+                and entry_gate
+                and not_bd
                 and tb_px > 0.0
+                and (float(self._day_open[j]) <= 0.0 or float(self._day_open[j]) <= tb_px * 1.02)
+                and int(self._above_trig_run[j]) >= 2
                 and float(px_arr[j]) >= tb_px
                 and float(px_arr[j]) <= tb_px * 1.03
+                and float(px_arr[j]) >= float(vw_arr[j]) * 0.998
+                and obv_ok
+                and r_vb >= 88.0
+                and w_conc >= 1.6
+                and dp_val <= 4.5
+            ):
+                triggered.append("V10_PREPLACED_TRUE_BREAK")
+            if (
+                utc_calm_ok
+                and (esc_res is not None)
+                and entry_gate
+                and not_bd
                 and obv_ok
                 and r_vb >= 75.0
                 and w_conc >= 1.2
+                and hr_score >= 55.0
             ):
-                triggered.append("V10_PREPLACED_TRUE_BREAK")
-            if esc_res is not None:
                 triggered.append("ESCAPE_E1_E2_E3")
 
-            # “差一点”逐项门控审计表
+            # “差一点”逐项门控审计表（同步严格 V3 实测阈值）
             audit_gates = [
-                {"gate": "日线总闸(Bias20<=8.5% & TD卖<7)", "ok": bool(self.dpm.entry_gate_ok[j]),
+                {"gate": "日线总闸(Bias20<=8.5% & TD卖<7)", "ok": entry_gate,
                  "value": f"B20={self.dpm.bias20_prev_pct[j]:+.1f}%, TD卖={int(self.dpm.td_sell[j])}"},
                 {"gate": "三段蓄势红圈底座", "ok": bool(self.dpm.red_circle_ok[j]),
                  "value": f"异动{self.dpm.imp_amp_pct[j]:.1f}% / 平台{self.dpm.plat_amp_pct[j]:.1f}% / 缩量{self.dpm.vol_shrink_ratio[j]:.2f}x"},
@@ -1033,14 +1170,14 @@ class CryptoTideV3Engine:
                  "value": f"OBV {obv_arr[j]:.0f} vs {maobv_arr[j]:.0f}"},
                 {"gate": "站稳当日 VWAP", "ok": bool(vw_arr[j] > 0 and px_arr[j] >= vw_arr[j] * 0.999),
                  "value": f"乖离{vb_arr[j]:+.2f}%"},
-                {"gate": "横向赛马 RankVB>=75%", "ok": bool(r_vb >= 75.0),
+                {"gate": "横向赛马 RankVB>=88%", "ok": bool(r_vb >= 88.0),
                  "value": f"RankVB={r_vb:.1f}% / Δ30m={race['delta_rank_vb_30m'][j]:+.1f}%"},
-                {"gate": "吸水集中度 >=1.2x", "ok": bool(w_conc >= 1.2),
+                {"gate": "吸水集中度 >=1.5x", "ok": bool(w_conc >= 1.5),
                  "value": f"{w_conc:.2f}x (占{water.stock_water_share_bps[j]:.0f}bps)"},
                 {"gate": "紧凑题材共振(fs>=55)", "ok": bool(c_fs >= 55.0),
                  "value": f"{c_sec} {c_fs:.1f}分"},
-                {"gate": "突破预埋价(Trigger)", "ok": bool(tb_px > 0 and px_arr[j] >= tb_px),
-                 "value": f"{format_crypto_price(px_arr[j])} vs {format_crypto_price(tb_px)}"},
+                {"gate": "突破预埋价(连续2根)", "ok": bool(tb_px > 0 and px_arr[j] >= tb_px and int(self._above_trig_run[j]) >= 2),
+                 "value": f"{format_crypto_price(px_arr[j])} vs {format_crypto_price(tb_px)} ({int(self._above_trig_run[j])}根)"},
             ]
 
             sym_states[sym] = CryptoSymbolSignalState(
@@ -1120,6 +1257,7 @@ class CryptoTideV3Engine:
             ecology_events=eco_events,
             symbol_states=sym_states,
             is_warmup=is_warmup,
+            local_hhmm_str=format_local_hhmm(ts_i),
         )
         self.last_frame = frame
         return frame
@@ -1141,12 +1279,12 @@ class CryptoTideV3Engine:
 
 
 def _format_kline_label(ts_sec: int, mode: str) -> str:
-    dt = datetime.datetime.fromtimestamp(int(ts_sec), tz=datetime.timezone.utc)
+    dt_utc = datetime.datetime.fromtimestamp(int(ts_sec), tz=datetime.timezone.utc)
     if mode == "month":
-        return dt.strftime("%Y-%m")
+        return dt_utc.strftime("%Y-%m")
     if mode in ("week", "day"):
-        return dt.strftime("%y-%m-%d")
-    return dt.strftime("%m-%d %H:%M")
+        return dt_utc.strftime("%y-%m-%d")
+    return format_local_dt(ts_sec, "%m-%d %H:%M")
 
 
 def _map_trades_to_ts(
@@ -1196,6 +1334,339 @@ def _map_trades_to_ts(
                 "reason": str(tr.get("reason", "模拟平仓")),
             })
     return chart_signals
+
+
+def _build_causal_daily_positioning_map(d1_arr: np.ndarray, utc_days: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """严格因果计算每个 UTC 日开盘前已知的日线定位字典（仅用 < d_s 的已完成日线）。"""
+    out: Dict[str, Dict[str, Any]] = {}
+    if d1_arr is None or len(d1_arr) == 0:
+        return out
+    all_days = [ts_to_utc_day(int(ts)) for ts in d1_arr["ts_sec"]]
+    closes_all = d1_arr["close"].astype(np.float64)
+    vols_all = np.maximum(0.0, d1_arr["volume"].astype(np.float64))
+    qvs_raw = d1_arr["quote_vol"].astype(np.float64)
+    qvs_all = np.where(qvs_raw > 0.0, qvs_raw, closes_all * vols_all)
+    for d_s in sorted(set(utc_days)):
+        keep = [i for i, dd in enumerate(all_days) if dd < d_s]
+        if not keep:
+            continue
+        cv = closes_all[keep]
+        vv = vols_all[keep]
+        qv = qvs_all[keep]
+        if len(cv) == 0 or cv[-1] <= 0.0:
+            continue
+        m5 = float(np.mean(cv[-5:]))
+        m10 = float(np.mean(cv[-10:]))
+        m20 = float(np.mean(cv[-20:]))
+        b20 = ((float(cv[-1]) / m20 - 1.0) * 100.0) if m20 > 0.0 else 0.0
+        ma_spr = ((max(m5, m10, m20) - min(m5, m10, m20)) / m20 * 100.0) if m20 > 0.0 else 99.0
+        m20_slp = 0.0
+        if len(cv) >= 25:
+            m20_p5 = float(np.mean(cv[-25:-5]))
+            if m20_p5 > 0.0:
+                m20_slp = (m20 / m20_p5 - 1.0) * 100.0
+        td_buy, td_sell = _compute_td_counts_vec(cv.reshape(-1, 1))
+        tdb = int(td_buy[0])
+        tds = int(td_sell[0])
+        zone = "LOW_REVERSAL" if (b20 <= -3.5 or tdb >= 5) else ("HIGH_EXHAUSTION" if b20 > 8.5 else "MID_TREND")
+        out[d_s] = {
+            "td_buy": tdb,
+            "td_sell": tds,
+            "bias20_prev_pct": b20,
+            "ma_spread_pct": ma_spr,
+            "ma20_slope_5d_pct": m20_slp,
+            "ma5_prev": m5,
+            "ma10_prev": m10,
+            "ma20_prev": m20,
+            "prev_close": float(cv[-1]),
+            "avg_vol_5d": float(np.mean(vv[-5:])) if len(vv) >= 1 else 0.0,
+            "avg_amt_5d": float(np.mean(qv[-5:])) if len(qv) >= 1 else 0.0,
+            "zone": zone,
+        }
+    return out
+
+
+def simulate_crypto_vwap_wave_signals(
+    ts_list: Sequence[int],
+    dates: Sequence[str],
+    hhmms: Sequence[str],
+    prices: Sequence[float],
+    vwaps: Sequence[float],
+    v3_curve: Sequence[float],
+    v5_curve: Sequence[float],
+    v20_curve: Sequence[float],
+    obvs: Sequence[float],
+    maobvs: Sequence[float],
+    bar_resolution: str = "1m",
+    *,
+    highs: Optional[Sequence[float]] = None,
+    lows: Optional[Sequence[float]] = None,
+    volumes: Optional[Sequence[float]] = None,
+    quote_vols: Optional[Sequence[float]] = None,
+    daily_positioning_by_day: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    100% 回归 ATS 原版 `detect_pendulum_escape_bar()` + `is_strong_uptrend_pullback_shield()`
+    的严格因果 24×7 T+0 波段标注引擎（高阈值、按日限频、平仓跨日冷却，杜绝高频刷屏）。
+    """
+    n = len(prices)
+    signals: List[Dict[str, Any]] = []
+    trend_arrows: List[Dict[str, Any]] = []
+    if n < 10:
+        return signals, trend_arrows, {"count": 0, "win_count": 0, "win_rate_pct": 0.0, "avg_pnl_pct": 0.0}
+
+    is_15m = str(bar_resolution) == "15m"
+    break_confirm = 4 if is_15m else 8
+    slope_lb = 4 if is_15m else 10
+    pos_map = daily_positioning_by_day or {}
+
+    day_order: List[str] = []
+    day_bars_total: Dict[str, int] = {}
+    for d_s in dates:
+        if d_s not in day_bars_total:
+            day_order.append(d_s)
+            day_bars_total[d_s] = 0
+        day_bars_total[d_s] += 1
+    day_idx_map = {d: idx for idx, d in enumerate(day_order)}
+    expected_bars_per_day = 96 if is_15m else 1440
+
+    state = "FLAT"  # FLAT | LONG | REDUCED
+    entry_px = 0.0
+    stop_px = 0.0
+    peak_px = 0.0
+    peak_idx = -1
+    entry_idx = -1
+    cooldown_until_day_idx = -99
+    wave_emitted_reject = False
+    wave_emitted_s1 = False
+
+    scan_day = ""
+    day_start_idx = 0
+    day_high = 0.0
+    day_low = 0.0
+    day_cum_amt = 0.0
+    day_emitted_buy = False
+    reject_state = "ABOVE"
+    below_arm = 0
+    above_rec = 0
+    reb_peak = 0.0
+    day_reject_cnt = 0
+    below_vw_v3_run = 0
+    below_vw_run = 0
+    closed_pnls: List[float] = []
+
+    for i in range(n):
+        d_s = dates[i]
+        d_idx = day_idx_map.get(d_s, 0)
+        px = float(prices[i])
+        hi = float(highs[i]) if (highs is not None and i < len(highs)) else px
+        lo = float(lows[i]) if (lows is not None and i < len(lows)) else px
+        vv = max(0.0, float(volumes[i])) if (volumes is not None and i < len(volumes)) else 0.0
+        qv = max(0.0, float(quote_vols[i])) if (quote_vols is not None and i < len(quote_vols)) else (px * vv)
+        vw = float(vwaps[i]) if i < len(vwaps) else px
+        v3 = float(v3_curve[i]) if i < len(v3_curve) else vw
+        v5 = float(v5_curve[i]) if i < len(v5_curve) else vw
+        v20 = float(v20_curve[i]) if i < len(v20_curve) else vw
+        obv = float(obvs[i]) if i < len(obvs) else 0.0
+        maobv = float(maobvs[i]) if i < len(maobvs) else 0.0
+
+        if d_s != scan_day:
+            scan_day = d_s
+            day_start_idx = i
+            day_high = max(hi, px)
+            day_low = min(lo, px) if lo > 0.0 else px
+            day_cum_amt = 0.0
+            day_emitted_buy = False
+            reject_state = "ABOVE"
+            below_arm = 0
+            above_rec = 0
+            reb_peak = 0.0
+            day_reject_cnt = 0
+            below_vw_v3_run = 0
+            below_vw_run = 0
+        else:
+            day_high = max(day_high, hi, px)
+            if lo > 0.0:
+                day_low = min(day_low, lo, px)
+        day_cum_amt += qv
+
+        if px <= 0.0 or vw <= 0.0:
+            continue
+
+        lb = max(day_start_idx, i - slope_lb)
+        vw_slope_pct = ((vw - float(vwaps[lb])) / float(vwaps[lb]) * 100.0) if float(vwaps[lb]) > 0.0 else 0.0
+        d_info = pos_map.get(d_s) or {}
+        prev_close = float(d_info.get("prev_close", 0.0) or 0.0)
+        avg_amt_5d = float(d_info.get("avg_amt_5d", 0.0) or 0.0)
+        frac = max(0.10, min(1.0, (i - day_start_idx + 1) / float(expected_bars_per_day)))
+        vol_ratio = (day_cum_amt / frac / avg_amt_5d) if (avg_amt_5d > 0.0 and day_cum_amt > 0.0) else 1.0
+        local_dt_s = format_local_dt(int(ts_list[i]), "%m-%d %H:%M") if i < len(ts_list) else f"{d_s} {hhmms[i]}"
+
+        if state == "FLAT":
+            if not day_emitted_buy and d_idx >= cooldown_until_day_idx:
+                esc = detect_pendulum_escape_bar(
+                    price=px,
+                    day_high=day_high,
+                    day_low=day_low,
+                    vw=vw,
+                    v3=v3,
+                    v5=v5,
+                    v20=v20,
+                    vw_slope_pct=vw_slope_pct,
+                    obv=obv,
+                    maobv=maobv,
+                    hhmm="14:30",  # 24x7 仅解除 A 股尾盘钟点限制，完整保留全部 V3 逃逸硬门槛
+                    vol_ratio=vol_ratio,
+                    d_info=d_info,
+                    allow_intraday_strong=True,
+                )
+                if esc is not None:
+                    day_emitted_buy = True
+                    state = "LONG"
+                    entry_idx = i
+                    entry_px = px
+                    stop_px = px * 0.965
+                    peak_px = max(hi, px)
+                    peak_idx = i
+                    wave_emitted_reject = False
+                    wave_emitted_s1 = False
+                    signals.append({
+                        "idx": i,
+                        "price": px,
+                        "kind": "BUY_SIG",
+                        "label": str(esc["label"]),
+                        "reason": f"{local_dt_s} {esc['title']}({esc['score']}分): {esc['reason_cn']}",
+                        "synthetic": True,
+                    })
+            continue
+
+        # ── 持仓期 (LONG / REDUCED) ──
+        if hi >= peak_px:
+            peak_px = hi
+            peak_idx = i
+        pnl_pct = ((px / entry_px - 1.0) * 100.0) if entry_px > 0.0 else 0.0
+        shield = is_strong_uptrend_pullback_shield(
+            price=px, vw=vw, v3=v3, prev_close=prev_close,
+            vw_slope_pct=vw_slope_pct, obv=obv, maobv=maobv,
+        )
+
+        # 1. 硬止损（护盾绝不放宽）
+        if px <= stop_px:
+            closed_pnls.append(pnl_pct)
+            signals.append({
+                "idx": i,
+                "price": px,
+                "kind": "SELL_S2",
+                "label": "清仓",
+                "reason": f"{local_dt_s} 触及硬止损 ({pnl_pct:+.2f}%)",
+                "synthetic": True,
+            })
+            if peak_idx >= entry_idx and i > peak_idx and px < peak_px * 0.985:
+                trend_arrows.append({"idx0": peak_idx, "px0": peak_px, "idx1": i, "px1": px})
+            state = "FLAT"
+            cooldown_until_day_idx = d_idx + 1
+            entry_px = 0.0
+            continue
+
+        # 2. TP1 +4.5% 减半并上移保本
+        if state == "LONG" and px >= entry_px * 1.045:
+            state = "REDUCED"
+            stop_px = max(stop_px, entry_px * 1.003)
+            wave_emitted_s1 = True
+            signals.append({
+                "idx": i,
+                "price": px,
+                "kind": "SELL_S1",
+                "label": "减1/2",
+                "reason": f"{local_dt_s} 触及TP1 +4.5% ({pnl_pct:+.2f}%)，上移保本",
+                "synthetic": True,
+            })
+            continue
+
+        # 3. 弱势反抽 VWAP 受阻（与 ATS pendulum_escape.py 状态机一致）
+        if state == "LONG" and not shield:
+            if reject_state == "ABOVE":
+                if px < vw * 0.9985:
+                    below_arm += 1
+                    if below_arm >= 2:
+                        reject_state = "BELOW_ARMED"
+                else:
+                    below_arm = 0
+            elif reject_state == "BELOW_ARMED":
+                if px >= vw * 0.9975:
+                    reject_state = "TOUCHING"
+                    reb_peak = max(hi, px)
+                    above_rec = 1 if px >= vw * 1.0025 else 0
+            elif reject_state == "TOUCHING":
+                if px >= vw * 1.0025:
+                    above_rec += 1
+                    if above_rec >= 3:
+                        reject_state = "ABOVE"
+                        below_arm = 0
+                else:
+                    above_rec = 0
+                reb_peak = max(reb_peak, hi, px)
+                weak_ctx = (vw_slope_pct <= 0.02) or (obv < maobv)
+                if weak_ctx and px < reb_peak * 0.9970 and px < vw * 0.9985:
+                    day_reject_cnt += 1
+                    reject_state = "BELOW_ARMED"
+                    if day_reject_cnt == 1 and not wave_emitted_reject:
+                        wave_emitted_reject = True
+                        signals.append({
+                            "idx": i,
+                            "price": reb_peak,
+                            "kind": "REJECT",
+                            "label": "阻",
+                            "reason": f"{local_dt_s} 反抽VWAP受阻回落 ({pnl_pct:+.2f}%)",
+                            "synthetic": True,
+                        })
+                    elif day_reject_cnt >= 2 and not wave_emitted_s1:
+                        wave_emitted_s1 = True
+                        state = "REDUCED"
+                        signals.append({
+                            "idx": i,
+                            "price": px,
+                            "kind": "SELL_S1",
+                            "label": "减1/2",
+                            "reason": f"{local_dt_s} 反抽VWAP受阻第{day_reject_cnt}次，减半 ({pnl_pct:+.2f}%)",
+                            "synthetic": True,
+                        })
+                        continue
+
+        # 4. 连续破 VW+3V 且 OBV 走弱清仓
+        below_vw_run = below_vw_run + 1 if px < vw * 0.9985 else 0
+        below_vw_v3_run = (
+            below_vw_v3_run + 1
+            if (not shield and px < vw * 0.9985 and v3 > 0.0 and px < v3 * 0.9985)
+            else 0
+        )
+        if (below_vw_v3_run >= break_confirm and obv < maobv) or (
+            state == "REDUCED" and not shield and below_vw_run >= break_confirm + 2 and obv < maobv
+        ):
+            closed_pnls.append(pnl_pct)
+            signals.append({
+                "idx": i,
+                "price": px,
+                "kind": "SELL_S2",
+                "label": "清仓",
+                "reason": f"{local_dt_s} 连续失守VW/3V且OBV走弱 ({pnl_pct:+.2f}%)",
+                "synthetic": True,
+            })
+            if peak_idx >= entry_idx and i > peak_idx and px < peak_px * 0.985:
+                trend_arrows.append({"idx0": peak_idx, "px0": peak_px, "idx1": i, "px1": px})
+            state = "FLAT"
+            cooldown_until_day_idx = d_idx + 1
+            entry_px = 0.0
+
+    cnt = len(closed_pnls)
+    wins = sum(1 for x in closed_pnls if x > 0.0)
+    summary = {
+        "count": cnt,
+        "win_count": wins,
+        "win_rate_pct": round((wins / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+        "avg_pnl_pct": round(sum(closed_pnls) / cnt, 2) if cnt > 0 else 0.0,
+    }
+    return signals, trend_arrows, summary
 
 
 def build_crypto_chart_payload(
@@ -1452,6 +1923,35 @@ def build_crypto_chart_payload(
     if n > 0:
         day_boxes.append((s_idx, n - 1, cur_d, d_hi, d_lo))
 
+    highs_l = [float(arr[i]["high"]) for i in range(n)]
+    lows_l = [float(arr[i]["low"]) for i in range(n)]
+    qvs_l = [
+        float(arr[i]["quote_vol"]) if float(arr[i]["quote_vol"]) > 0.0 else float(arr[i]["close"]) * max(0.0, float(arr[i]["volume"]))
+        for i in range(n)
+    ]
+    local_dates = [format_local_date(ts_i) for ts_i in ts_list]
+    local_hhmms = [format_local_hhmm(ts_i) for ts_i in ts_list]
+    daily_pos_map = _build_causal_daily_positioning_map(d1_arr, dates)
+
+    real_signals = _map_trades_to_ts(sym, ts_list, prices, trades)
+    sim_signals, trend_arrows, escape_summary = simulate_crypto_vwap_wave_signals(
+        ts_list, dates, hhmms, prices, vwaps, v3_curve, v5_curve, v20_curve, obvs, maobvs,
+        bar_resolution=bar_resolution,
+        highs=highs_l,
+        lows=lows_l,
+        volumes=volumes,
+        quote_vols=qvs_l,
+        daily_positioning_by_day=daily_pos_map,
+    )
+    real_idx_set = {int(s.get("idx", -1)) for s in real_signals}
+    merged_signals = list(real_signals)
+    for ss in sim_signals:
+        si = int(ss.get("idx", -1))
+        if any(abs(si - ri) <= 3 for ri in real_idx_set):
+            continue
+        merged_signals.append(ss)
+    merged_signals.sort(key=lambda x: int(x.get("idx", 0)))
+
     return {
         "chart_mode": mode,
         "period_mode": mode,
@@ -1460,6 +1960,7 @@ def build_crypto_chart_payload(
         "actual_days": len(day_boxes),
         "symbol": sym,
         "name": get_crypto_name(sym),
+        "tz_label": get_local_tz_label(),
         "ts_sec": ts_list,
         "prices": prices,
         "vwaps": vwaps,
@@ -1471,8 +1972,12 @@ def build_crypto_chart_payload(
         "maobvs": maobvs,
         "dates": dates,
         "hhmms": hhmms,
+        "local_dates": local_dates,
+        "local_hhmms": local_hhmms,
         "day_boxes": day_boxes,
-        "chart_signals": _map_trades_to_ts(sym, ts_list, prices, trades),
+        "chart_signals": merged_signals,
+        "trend_arrows": trend_arrows,
+        "escape_summary": escape_summary,
         "trigger_break_px": symbol_state.trigger_break_px if symbol_state else 0.0,
         "stop_px": stop_price or (symbol_state.stop_px if symbol_state else 0.0),
         "tp1_px": symbol_state.tp1_px if symbol_state else 0.0,

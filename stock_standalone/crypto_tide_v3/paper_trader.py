@@ -30,10 +30,16 @@ import numpy as np
 from ats.execution_follow.pendulum_escape import is_strong_uptrend_pullback_shield
 from ats.fusion.pendulum_pool import REGIME_BREAKDOWN
 from ats.fusion.tide_kinetic_sequence import K_FAIL, should_apply_horse_race_shield
+from ats.fusion.tide_water_and_race import (
+    TIDE_WAVE_DRY_EBB_TAIL,
+    TIDE_WAVE_DRY_FLOOD,
+    TIDE_WAVE_PANIC_EBB,
+)
 from crypto_tide_v3.config import (
     CryptoEngineConfig,
     STRATEGY_VARIANTS,
     format_crypto_price,
+    format_local_dt,
     get_crypto_name,
 )
 from crypto_tide_v3.storage import CryptoDataStore, ts_to_utc_day
@@ -41,6 +47,10 @@ from crypto_tide_v3.v3_engine import CryptoSymbolSignalState, CryptoTideV3Engine
 
 
 def _fmt_ts(ts_sec: int) -> str:
+    return format_local_dt(ts_sec, "%Y-%m-%d %H:%M")
+
+
+def _fmt_ts_utc(ts_sec: int) -> str:
     return datetime.datetime.fromtimestamp(int(ts_sec), tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
@@ -65,6 +75,14 @@ class CryptoPaperPosition:
     below_break_run: int = 0
     entry_fee: float = 0.0
     realized_pnl_part: float = 0.0
+    position_id: str = ""
+    strategy_version: str = ""
+    entry_features: Dict[str, Any] = field(default_factory=dict)
+    mfe_pct: float = 0.0
+    mfe_ts: int = 0
+    mae_pct: float = 0.0
+    mae_ts: int = 0
+    shield_bars: int = 0
 
     @property
     def market_value(self) -> float:
@@ -118,10 +136,20 @@ class CryptoPaperTrade:
     sector: str = ""
     hold_minutes: float = 0.0
     reason: str = ""
+    event_type: str = "TRADE"
+    position_id: str = ""
+    strategy_version: str = ""
+    threshold_profile: Dict[str, Any] = field(default_factory=dict)
+    entry_features: Dict[str, Any] = field(default_factory=dict)
+    exit_features: Dict[str, Any] = field(default_factory=dict)
+    mfe_pct: float = 0.0
+    mae_pct: float = 0.0
+    shield_bars: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         d["time_str"] = _fmt_ts(self.ts_sec)
+        d["time_utc"] = _fmt_ts_utc(self.ts_sec)
         return d
 
     @classmethod
@@ -146,6 +174,8 @@ class CryptoPaperTrader:
         self.trades: List[CryptoPaperTrade] = []
         self.equity_curve: List[Dict[str, Any]] = []
         self.cooldown_until: Dict[str, int] = {}
+        self.daily_buys_by_day: Dict[str, int] = {}
+        self._near_miss_last_ts: Dict[str, int] = {}
         self._last_equity_ts: int = 0
 
     def update_config(self, cfg: CryptoEngineConfig) -> None:
@@ -165,6 +195,8 @@ class CryptoPaperTrader:
             self.trades.clear()
             self.equity_curve.clear()
             self.cooldown_until.clear()
+            self.daily_buys_by_day.clear()
+            self._near_miss_last_ts.clear()
             self._last_equity_ts = 0
 
     @property
@@ -209,6 +241,18 @@ class CryptoPaperTrader:
             return True, pat
         return False, ""
 
+    def _threshold_profile(self) -> Dict[str, Any]:
+        return {
+            "variant": str(self.cfg.strategy_variant),
+            "version": str(self.cfg.strategy_version),
+            "daily_trade_cap": int(self.cfg.daily_trade_cap),
+            "hard_stop_pct": float(self.cfg.hard_stop_pct),
+            "tp1_pct": float(self.cfg.tp1_pct),
+            "min_hold_minutes": int(self.cfg.min_hold_minutes),
+            "cooldown_minutes": int(self.cfg.cooldown_minutes),
+            "enable_race_shield": bool(self.cfg.enable_race_shield),
+        }
+
     def _execute_buy(
         self,
         sym: str,
@@ -223,6 +267,7 @@ class CryptoPaperTrader:
         stop_px: float,
         tp1_px: float,
         reason: str,
+        entry_features: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         if price <= 0.0 or not math.isfinite(price):
             return None
@@ -253,6 +298,8 @@ class CryptoPaperTrader:
         # 但不能低于 -8% 防畸变
         eff_stop = max(eff_stop, exec_px * 0.92)
         eff_tp1 = tp1_px if (tp1_px > exec_px * 1.015) else exec_px * (1.0 + self.cfg.tp1_pct / 100.0)
+        pos_id = f"{sym}_{int(ts_sec)}_{self.next_trade_id}"
+        e_feats = dict(entry_features or {})
 
         pos = CryptoPaperPosition(
             symbol=sym,
@@ -270,6 +317,11 @@ class CryptoPaperTrader:
             peak_price=exec_px,
             last_price=price,
             entry_fee=fee,
+            position_id=pos_id,
+            strategy_version=self.cfg.strategy_version,
+            entry_features=e_feats,
+            mfe_ts=int(ts_sec),
+            mae_ts=int(ts_sec),
         )
         self.positions[sym] = pos
         tr = CryptoPaperTrade(
@@ -289,6 +341,11 @@ class CryptoPaperTrader:
             wave_phase=wave_phase,
             sector=sector,
             reason=reason,
+            event_type="TRADE",
+            position_id=pos_id,
+            strategy_version=self.cfg.strategy_version,
+            threshold_profile=self._threshold_profile(),
+            entry_features=e_feats,
         )
         self.next_trade_id += 1
         self.trades.append(tr)
@@ -305,6 +362,7 @@ class CryptoPaperTrader:
         *,
         rule_id: str,
         reason: str,
+        exit_features: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         pos = self.positions.get(sym)
         if pos is None or price <= 0.0:
@@ -349,6 +407,15 @@ class CryptoPaperTrader:
             sector=pos.entry_sector,
             hold_minutes=round(hold_mins, 1),
             reason=reason,
+            event_type="TRADE",
+            position_id=pos.position_id,
+            strategy_version=pos.strategy_version or self.cfg.strategy_version,
+            threshold_profile=self._threshold_profile(),
+            entry_features=dict(pos.entry_features or {}),
+            exit_features=dict(exit_features or {}),
+            mfe_pct=round(float(pos.mfe_pct), 3),
+            mae_pct=round(float(pos.mae_pct), 3),
+            shield_bars=int(pos.shield_bars),
         )
         self.next_trade_id += 1
         self.trades.append(tr)
@@ -370,10 +437,26 @@ class CryptoPaperTrader:
 
         return tr.to_dict()
 
-    def on_frame(self, frame: CryptoV3FrameResult) -> List[Dict[str, Any]]:
+    def on_frame(
+        self,
+        frame: CryptoV3FrameResult,
+        *,
+        near_miss_out: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
         """根据最新 V3 分钟帧自动执行风控出场与信号开仓，返回本次产生的成交列表。"""
         events: List[Dict[str, Any]] = []
         ts_sec = int(frame.ts_sec)
+        utc_day = str(frame.utc_day or ts_to_utc_day(ts_sec))
+
+        def _pack_feats(st_obj: CryptoSymbolSignalState, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            d = st_obj.to_feature_snapshot()
+            d["wave_phase"] = frame.wave_phase
+            d["mkt_water_vr"] = round(float(frame.mkt_water_vr), 3)
+            d["mkt_up_ratio"] = round(float(frame.mkt_up_ratio), 2)
+            d["mkt_med_dp"] = round(float(frame.mkt_med_dp), 3)
+            if extra:
+                d.update(extra)
+            return d
 
         with self._lock:
             # 1. 先检查并更新所有持仓（风控优先级严格高于开仓）
@@ -389,6 +472,12 @@ class CryptoPaperTrader:
                     pos.peak_price = px
                 hold_mins = max(0.0, (ts_sec - pos.entry_ts) / 60.0)
                 pnl_pct = pos.unrealized_pnl_pct
+                if pnl_pct > pos.mfe_pct:
+                    pos.mfe_pct = pnl_pct
+                    pos.mfe_ts = ts_sec
+                if pnl_pct < pos.mae_pct:
+                    pos.mae_pct = pnl_pct
+                    pos.mae_ts = ts_sec
                 peak_pct = ((pos.peak_price / pos.entry_price - 1.0) * 100.0) if pos.entry_price > 0.0 else 0.0
                 drawdown_from_peak = ((px / pos.peak_price - 1.0) * 100.0) if pos.peak_price > 0.0 else 0.0
 
@@ -398,6 +487,7 @@ class CryptoPaperTrader:
                         sym, px, 1.0, ts_sec,
                         rule_id="S3_HARD_STOP",
                         reason=f"触及止损红线({format_crypto_price(pos.stop_price)}, 浮盈{pnl_pct:+.2f}%)",
+                        exit_features=_pack_feats(st, {"shield_active": pos.shield_active}),
                     )
                     if ev:
                         events.append(ev)
@@ -409,6 +499,7 @@ class CryptoPaperTrader:
                         sym, px, 0.5, ts_sec,
                         rule_id="S1_TP1_HALF",
                         reason=f"触及TP1止盈位({format_crypto_price(pos.tp1_price)}, +{pnl_pct:.2f}%), 减半并上移保本",
+                        exit_features=_pack_feats(st, {"shield_active": pos.shield_active}),
                     )
                     if ev:
                         events.append(ev)
@@ -434,6 +525,8 @@ class CryptoPaperTrader:
                         )
                     )
                 pos.shield_active = bool(up_shield or race_shield)
+                if pos.shield_active:
+                    pos.shield_bars += 1
 
                 # 4) 移动止盈（护盾关闭且曾浮盈 >= 3.0% 且从峰值回撤 >= 1.8% 破 VWAP）
                 if (
@@ -448,6 +541,7 @@ class CryptoPaperTrader:
                         sym, px, 1.0, ts_sec,
                         rule_id="S1_TRAIL_TP",
                         reason=f"峰值+{peak_pct:.2f}%回撤{drawdown_from_peak:.2f}%破VWAP(护盾关闭)",
+                        exit_features=_pack_feats(st, {"shield_active": pos.shield_active}),
                     )
                     if ev:
                         events.append(ev)
@@ -469,6 +563,7 @@ class CryptoPaperTrader:
                         sym, px, 1.0, ts_sec,
                         rule_id="S2_BREAK",
                         reason=f"连续{pos.below_break_run}m破位/动能失败({st.regime_label}/{st.kinetic_label})",
+                        exit_features=_pack_feats(st, {"shield_active": pos.shield_active}),
                     )
                     if ev:
                         events.append(ev)
@@ -480,13 +575,21 @@ class CryptoPaperTrader:
                         sym, px, 1.0, ts_sec,
                         rule_id="S2_TIME_STOP",
                         reason=f"持仓超{self.cfg.time_stop_hours:.0f}h且收益仅{pnl_pct:+.2f}%",
+                        exit_features=_pack_feats(st, {"shield_active": pos.shield_active}),
                     )
                     if ev:
                         events.append(ev)
                     continue
 
-            # 2. 按 horse_race_score 降序扫描自动开仓候选
-            if self.cfg.auto_trade_enabled and len(self.positions) < self.cfg.max_positions:
+            # 2. 按 horse_race_score 降序扫描自动开仓候选（带每日开仓上限，退潮期减半）
+            eff_daily_cap = (
+                max(1, int(self.cfg.daily_trade_cap) // 2)
+                if frame.wave_phase in (TIDE_WAVE_PANIC_EBB, TIDE_WAVE_DRY_EBB_TAIL, TIDE_WAVE_DRY_FLOOD)
+                else int(self.cfg.daily_trade_cap)
+            )
+            bought_today = int(self.daily_buys_by_day.get(utc_day, 0))
+            bought_syms_this_frame: set[str] = set()
+            if self.cfg.auto_trade_enabled and len(self.positions) < self.cfg.max_positions and bought_today < eff_daily_cap:
                 candidates: List[Tuple[float, CryptoSymbolSignalState, str]] = []
                 for sym, st in frame.symbol_states.items():
                     if not st.fresh or st.price <= 0.0:
@@ -501,7 +604,7 @@ class CryptoPaperTrader:
                 candidates.sort(key=lambda x: x[0], reverse=True)
 
                 for _score, st, pat in candidates:
-                    if len(self.positions) >= self.cfg.max_positions:
+                    if len(self.positions) >= self.cfg.max_positions or bought_today >= eff_daily_cap:
                         break
                     ev = self._execute_buy(
                         st.symbol,
@@ -515,9 +618,40 @@ class CryptoPaperTrader:
                         stop_px=st.stop_px,
                         tp1_px=st.tp1_px,
                         reason=f"{pat} | {frame.wave_label} | 赛马{st.horse_race_score:.0f}分 RankVB={st.rank_vb_pct:.0f}% | {st.compact_sector}",
+                        entry_features=_pack_feats(st),
                     )
                     if ev:
                         events.append(ev)
+                        bought_today += 1
+                        bought_syms_this_frame.add(st.symbol)
+                        self.daily_buys_by_day[utc_day] = bought_today
+                        if len(self.daily_buys_by_day) > 10:
+                            for old_d in sorted(self.daily_buys_by_day.keys())[:-10]:
+                                self.daily_buys_by_day.pop(old_d, None)
+
+            # 3. 轻量节流记录 NEAR_MISS 近失样本（仅当调用方传入 near_miss_out）
+            if near_miss_out is not None and self.cfg.enable_near_miss_audit:
+                for sym, st in frame.symbol_states.items():
+                    if not st.fresh or sym in self.positions or sym in bought_syms_this_frame:
+                        continue
+                    if not (st.horse_race_score >= 65.0 or bool(st.escape_type)):
+                        continue
+                    if ts_sec - int(self._near_miss_last_ts.get(sym, 0)) < 3600:
+                        continue
+                    self._near_miss_last_ts[sym] = ts_sec
+                    failed_gates = [str(g.get("gate", "")) for g in st.audit_gates if not g.get("ok")]
+                    near_miss_out.append({
+                        "event_type": "NEAR_MISS",
+                        "symbol": sym,
+                        "ts_sec": ts_sec,
+                        "time_str": _fmt_ts(ts_sec),
+                        "time_utc": _fmt_ts_utc(ts_sec),
+                        "strategy_version": self.cfg.strategy_version,
+                        "variant": self.cfg.strategy_variant,
+                        "wave_phase": frame.wave_phase,
+                        "failed_gates": failed_gates,
+                        "features": _pack_feats(st),
+                    })
 
             self._update_equity_metrics(ts_sec, force_append=bool(events))
         return events
@@ -622,6 +756,7 @@ class CryptoPaperTrader:
                 "trades": [t.to_dict() for t in self.trades[-1000:]],
                 "equity_curve": self.equity_curve[-1000:],
                 "cooldown_until": dict(self.cooldown_until),
+                "daily_buys_by_day": dict(self.daily_buys_by_day),
             }
 
     def load_state_dict(self, raw: Dict[str, Any]) -> None:
@@ -650,6 +785,114 @@ class CryptoPaperTrader:
                         continue
             self.equity_curve = list(raw.get("equity_curve") or [])
             self.cooldown_until = {str(k): int(v) for k, v in (raw.get("cooldown_until") or {}).items()}
+            self.daily_buys_by_day = {str(k): int(v) for k, v in (raw.get("daily_buys_by_day") or {}).items()}
+
+
+def analyze_audit_evolution(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    面向 V3 策略持续自动迭代的审计日志归因分析：
+    - 兼容旧版仅含基础字段的 JSONL 记录；
+    - 汇总赢家/输家特征均值对比、MFE/MAE、收益兑现率及 NEAR_MISS 高频拦截门控；
+    - 自动输出数据驱动的阈值迭代建议。
+    """
+    trade_sells: List[Dict[str, Any]] = []
+    near_misses: List[Dict[str, Any]] = []
+    buy_total = 0
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        et = str(rec.get("event_type", "TRADE") or "TRADE").upper()
+        if et == "NEAR_MISS":
+            near_misses.append(rec)
+        else:
+            side = str(rec.get("side", "")).upper()
+            if side == "BUY":
+                buy_total += 1
+            elif side == "SELL":
+                trade_sells.append(rec)
+
+    wins = [t for t in trade_sells if float(t.get("pnl_usd", 0.0) or 0.0) > 0.0]
+    losses = [t for t in trade_sells if float(t.get("pnl_usd", 0.0) or 0.0) <= 0.0]
+    gross_win = sum(float(t.get("pnl_usd", 0.0) or 0.0) for t in wins)
+    gross_loss = abs(sum(float(t.get("pnl_usd", 0.0) or 0.0) for t in losses))
+    cnt = len(trade_sells)
+    pf = round(gross_win / gross_loss, 2) if gross_loss > 1e-6 else (99.0 if gross_win > 0 else 0.0)
+    wr = round(len(wins) / cnt * 100.0, 1) if cnt > 0 else 0.0
+    avg_pnl = round(sum(float(t.get("pnl_pct", 0.0) or 0.0) for t in trade_sells) / cnt, 2) if cnt > 0 else 0.0
+
+    mfes = [float(t["mfe_pct"]) for t in trade_sells if "mfe_pct" in t]
+    maes = [float(t["mae_pct"]) for t in trade_sells if "mae_pct" in t]
+    avg_mfe = round(sum(mfes) / len(mfes), 2) if mfes else 0.0
+    avg_mae = round(sum(maes) / len(maes), 2) if maes else 0.0
+    capture_vals = [
+        float(t.get("pnl_pct", 0.0) or 0.0) / float(t["mfe_pct"])
+        for t in trade_sells
+        if float(t.get("mfe_pct", 0.0) or 0.0) >= 0.5
+    ]
+    avg_capture = round(sum(capture_vals) / len(capture_vals), 2) if capture_vals else 0.0
+
+    def _bucket(key_fn) -> Dict[str, Dict[str, Any]]:
+        grp: Dict[str, List[Dict[str, Any]]] = {}
+        for t in trade_sells:
+            grp.setdefault(str(key_fn(t) or "UNKNOWN"), []).append(t)
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, items in grp.items():
+            gw = sum(1 for x in items if float(x.get("pnl_usd", 0.0) or 0.0) > 0.0)
+            out[k] = {
+                "count": len(items),
+                "win_rate_pct": round(gw / len(items) * 100.0, 1),
+                "avg_pnl_pct": round(sum(float(x.get("pnl_pct", 0.0) or 0.0) for x in items) / len(items), 2),
+            }
+        return out
+
+    feat_keys = ("horse_race_score", "rank_vb_pct", "water_conc", "compact_fs", "bias20_prev_pct")
+    feature_diff: Dict[str, Dict[str, float]] = {}
+    for fk in feat_keys:
+        w_vals = [float(t["entry_features"][fk]) for t in wins if isinstance(t.get("entry_features"), dict) and fk in t["entry_features"]]
+        l_vals = [float(t["entry_features"][fk]) for t in losses if isinstance(t.get("entry_features"), dict) and fk in t["entry_features"]]
+        feature_diff[fk] = {
+            "win_avg": round(sum(w_vals) / len(w_vals), 2) if w_vals else 0.0,
+            "loss_avg": round(sum(l_vals) / len(l_vals), 2) if l_vals else 0.0,
+        }
+
+    gate_counts: Dict[str, int] = collections.Counter()
+    for nm in near_misses:
+        for g in (nm.get("failed_gates") or []):
+            gate_counts[str(g)] += 1
+    top_near_miss_gates = [{"gate": g, "count": c} for g, c in gate_counts.most_common(5)]
+
+    suggestions: List[str] = []
+    if cnt < 10:
+        suggestions.append(f"当前已平仓波段仅 {cnt} 笔（买入 {buy_total} 笔 / 近失 {len(near_misses)} 条），建议继续累积 >= 20 笔样本后再微调参数。")
+    else:
+        if pf < 1.0:
+            suggestions.append(f"盈亏比 PF={pf:.2f} < 1.0，建议优先收紧亏损集中在低水/退潮波次的入场阈值。")
+        if avg_mfe >= 2.0 and avg_capture < 0.35:
+            suggestions.append(f"平均 MFE +{avg_mfe:.2f}% 但收益兑现率仅 {avg_capture:.2f}，建议下调 TP1 或收紧移动止盈回撤阈值。")
+        if feature_diff["water_conc"]["win_avg"] > feature_diff["water_conc"]["loss_avg"] + 0.3:
+            suggestions.append(
+                f"赢家吸水均值 {feature_diff['water_conc']['win_avg']:.2f}x 显著高于输家 {feature_diff['water_conc']['loss_avg']:.2f}x，可上调吸水集中度门控。"
+            )
+    if top_near_miss_gates:
+        suggestions.append(f"最常拦截强票的门控: {top_near_miss_gates[0]['gate']} ({top_near_miss_gates[0]['count']}次)。")
+
+    return {
+        "total_buy_orders": buy_total,
+        "total_closed_waves": cnt,
+        "near_miss_count": len(near_misses),
+        "win_rate_pct": wr,
+        "profit_factor": pf,
+        "avg_pnl_pct": avg_pnl,
+        "avg_mfe_pct": avg_mfe,
+        "avg_mae_pct": avg_mae,
+        "avg_capture_ratio": avg_capture,
+        "by_version": _bucket(lambda t: t.get("strategy_version", "LEGACY")),
+        "by_pattern": _bucket(lambda t: t.get("pattern", "")),
+        "by_wave": _bucket(lambda t: t.get("wave_phase", "")),
+        "feature_diff": feature_diff,
+        "top_near_miss_gates": top_near_miss_gates,
+        "suggestions": suggestions,
+    }
 
 
 def run_fast_v3_replay(
