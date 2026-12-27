@@ -1798,5 +1798,244 @@ def test_tdx_watchlist_docked_startup_refreshes_handle_stats_without_popup(qapp,
         qapp.processEvents()
 
 
+# ==============================================================================
+# 6. 边缘调整保护带、缩放光标、Resize/非客户区宽限期与时间驱动延迟回归测试
+# ==============================================================================
+
+
+def _setup_clock_and_cursor(monkeypatch, initial_pos):
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtGui import QCursor
+    from tk_gui_modules import magnetic_dock
+
+    clock = {"mono": 100.0, "wall": 1700000000.0}
+    pos = {"pt": QPoint(initial_pos[0], initial_pos[1])}
+    monkeypatch.setattr(magnetic_dock.time, "monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(magnetic_dock.time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(QCursor, "pos", staticmethod(lambda: QPoint(pos["pt"])))
+    monkeypatch.setattr(magnetic_dock, "_is_win32_resize_cursor_active", lambda **_kw: False)
+    monkeypatch.setattr(magnetic_dock, "_is_win32_left_mouse_down", lambda **_kw: False)
+    return clock, pos
+
+
+def _make_anchored_right_win(qapp):
+    w = _make_dummy_dock_widget("边缘调整测试")
+    area = w._magnetic_dock.get_screen_area(force=True)
+    sx, sy, sw, sh = area.safe_rect
+    w.show()
+    w.setGeometry(sx + sw - 480, sy + 80, 480, 320)
+    assert w._magnetic_dock.detect_and_snap() == "right"
+    w._in_snap_action = False
+    w._last_show_time = 0.0
+    w._has_hovered_since_show = True
+    qapp.processEvents()
+    return w
+
+
+def test_dock_edge_resize_zone_delays_auto_hide_and_extends_on_micro_move(qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint
+
+    w = _make_anchored_right_win(qapp)
+    try:
+        fg = w.frameGeometry()
+        clock, pos = _setup_clock_and_cursor(monkeypatch, (fg.center().x(), fg.center().y()))
+        ad = w._magnetic_dock
+        ad.check_hover()
+        assert w.is_hidden_state is False
+
+        # 移到窗口左外侧 6px（处于 16px 边缘调整保护带内）
+        pos["pt"] = QPoint(fg.left() - 6, fg.center().y())
+        ad.check_hover()
+        clock["mono"] += 0.5
+        ad.check_hover()
+        assert w.is_hidden_state is False
+        clock["mono"] += 1.0  # total 1.5s < 2.0s
+        ad.check_hover()
+        assert w.is_hidden_state is False
+
+        # 在 1.5s 时微调 3px 寻找拖动把手 -> 静止计时重置，再过 1.0s (total 2.5s) 仍不收起
+        pos["pt"] = QPoint(fg.left() - 9, fg.center().y())
+        ad.check_hover()
+        clock["mono"] += 1.0
+        ad.check_hover()
+        assert w.is_hidden_state is False
+
+        # 静止满 2.0s 后正常收起
+        clock["mono"] += 1.05
+        ad.check_hover()
+        assert w.is_hidden_state is True
+
+        # 恢复并验证 5.0s 上限防死锁：持续微动但无缩放光标超过 5.0s 仍收起
+        ad.show_normal_position(from_group_toggle=False)
+        w._in_snap_action = False
+        w._last_show_time = 0.0
+        w._has_hovered_since_show = True
+        pos["pt"] = QPoint(fg.left() - 6, fg.center().y())
+        ad.check_hover()
+        for i in range(1, 12):
+            clock["mono"] += 0.5
+            pos["pt"] = QPoint(fg.left() - (6 if i % 2 else 9), fg.center().y())
+            ad.check_hover()
+            if w.is_hidden_state:
+                break
+        assert w.is_hidden_state is True
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()
+
+
+def test_dock_win32_resize_cursor_prevents_auto_hide_in_cursor_zone(qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint
+    from tk_gui_modules import magnetic_dock
+
+    w = _make_anchored_right_win(qapp)
+    try:
+        fg = w.frameGeometry()
+        clock, pos = _setup_clock_and_cursor(monkeypatch, (fg.center().x(), fg.center().y()))
+        monkeypatch.setattr(magnetic_dock, "_is_win32_resize_cursor_active", lambda **_kw: True)
+        ad = w._magnetic_dock
+        ad.check_hover()
+
+        # 窗口外侧 18px（22px 缩放光标判定区内）且系统光标为缩放光标 -> 经过 10s 仍不收起
+        pos["pt"] = QPoint(fg.left() - 18, fg.center().y())
+        for _ in range(10):
+            clock["mono"] += 1.0
+            ad.check_hover()
+            assert w.is_hidden_state is False
+
+        # 远离窗口 60px -> 即便其他窗口触发了缩放光标，也正常按远离窗口收起
+        pos["pt"] = QPoint(fg.left() - 60, fg.center().y())
+        ad.check_hover()
+        assert w.is_hidden_state is False
+        clock["mono"] += 1.3
+        ad.check_hover()
+        assert w.is_hidden_state is True
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()
+
+
+def test_dock_resize_event_and_non_client_activity_grant_grace_period(qapp, monkeypatch):
+    from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, QSize
+    from PyQt6.QtGui import QResizeEvent
+
+    w = _make_anchored_right_win(qapp)
+    try:
+        fg = w.frameGeometry()
+        clock, pos = _setup_clock_and_cursor(monkeypatch, (fg.center().x(), fg.center().y()))
+        ad = w._magnetic_dock
+        ad.check_hover()
+
+        # 发送不同尺寸的 QResizeEvent -> normal_geometry 更新 + 1.8s 宽限期生效
+        new_size = QSize(w.width() + 40, w.height() + 20)
+        old_size = w.size()
+        w.resize(new_size)
+        QCoreApplication.sendEvent(w, QResizeEvent(new_size, old_size))
+        qapp.processEvents()
+        assert w.normal_geometry.width() == new_size.width()
+        assert w.normal_geometry.height() == new_size.height()
+
+        fg = w.frameGeometry()
+        pos["pt"] = QPoint(fg.left() - 8, fg.center().y())
+        clock["mono"] += 1.0  # < 1.8s 宽限期内不收起
+        ad.check_hover()
+        assert w.is_hidden_state is False
+
+        # 发送非客户区移动/按下/释放 -> 宽限期继续生效且 _nc_button_down 正确复位
+        QCoreApplication.sendEvent(w, QEvent(QEvent.Type.NonClientAreaMouseMove))
+        QCoreApplication.sendEvent(w, QEvent(QEvent.Type.NonClientAreaMouseButtonPress))
+        assert ad._nc_button_down is True
+        QCoreApplication.sendEvent(w, QEvent(QEvent.Type.NonClientAreaMouseButtonRelease))
+        assert ad._nc_button_down is False
+
+        clock["mono"] += 1.0  # < 1.8s 仍不收起
+        ad.check_hover()
+        assert w.is_hidden_state is False
+
+        # 宽限期过后，_nc_button_down 即使曾残留 True 也在无左键时自愈复位，并在边缘静止满 2.0s 后收起
+        ad._nc_button_down = True
+        clock["mono"] += 1.0  # 宽限期已过
+        ad.check_hover()
+        assert ad._nc_button_down is False
+        assert w.is_hidden_state is False
+        clock["mono"] += 2.05
+        ad.check_hover()
+        assert w.is_hidden_state is True
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()
+
+
+def test_dock_normal_far_leave_vs_edge_slip_delay_and_timer_interval_invariance(qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint
+
+    w = _make_anchored_right_win(qapp)
+    try:
+        fg = w.frameGeometry()
+        clock, pos = _setup_clock_and_cursor(monkeypatch, (fg.center().x(), fg.center().y()))
+        ad = w._magnetic_dock
+
+        # 场景1：从窗口中心直接远离至 80px 外（无边缘意图 -> 0.65s 收起）
+        ad.check_hover()
+        pos["pt"] = QPoint(fg.left() - 80, fg.center().y())
+        ad.check_hover()
+        clock["mono"] += 0.5
+        ad.check_hover()
+        assert w.is_hidden_state is False
+        clock["mono"] += 0.2  # total 0.7s >= 0.65s
+        ad.check_hover()
+        assert w.is_hidden_state is True
+
+        # 场景2：先停在窗口内侧边缘 6px 处再滑出至 30px 外（有边缘意图 -> 1.2s 防滑脱）
+        ad.show_normal_position(from_group_toggle=False)
+        w._in_snap_action = False
+        w._last_show_time = 0.0
+        w._has_hovered_since_show = True
+        pos["pt"] = QPoint(fg.left() + 6, fg.center().y())
+        ad.check_hover()
+        pos["pt"] = QPoint(fg.left() - 30, fg.center().y())
+        ad.check_hover()  # 仅调用一次 (模拟 300ms 间隔)
+        clock["mono"] += 0.8
+        ad.check_hover()
+        assert w.is_hidden_state is False
+        clock["mono"] += 0.45  # total 1.25s >= 1.2s
+        ad.check_hover()
+        assert w.is_hidden_state is True
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()
+
+
+def test_detect_and_snap_respects_win32_left_button_and_skips_redundant_animation(qapp, monkeypatch):
+    from tk_gui_modules import magnetic_dock
+
+    w = _make_anchored_right_win(qapp)
+    try:
+        anim_calls = []
+        w.start_slide_animation = lambda *args, **kwargs: anim_calls.append((args, kwargs))
+
+        # Win32 物理左键按下时 detect_and_snap 延后 snap_timer 不抢跑
+        monkeypatch.setattr(magnetic_dock, "_is_win32_left_mouse_down", lambda **_kw: True)
+        w.anchor_edge = None
+        assert w._magnetic_dock.detect_and_snap() is None
+        assert w.snap_timer.isActive() is True
+        w.snap_timer.stop()
+
+        # 松手后窗口已贴齐右边缘 -> 直接恢复 anchor_edge 与 normal_geometry，不触发滑动动画
+        monkeypatch.setattr(magnetic_dock, "_is_win32_left_mouse_down", lambda **_kw: False)
+        assert w._magnetic_dock.detect_and_snap() == "right"
+        assert w.anchor_edge == "right"
+        assert w.normal_geometry == w.geometry()
+        assert anim_calls == []
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()
+
+
 
 

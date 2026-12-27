@@ -3682,6 +3682,12 @@ class TkDragonLeaderMonitor(tk.Toplevel):
         self._hover_enter_time = None   # 鼠标进入时间戳（事件驱动 + 轮询共用）
         self._hover_leave_time = None   # 鼠标离开时间戳（事件驱动 + 轮询共用）
         self.is_dragging = False
+        self._is_resizing = False
+        self._last_resize_time = 0.0
+        self._last_edge_intent_time = 0.0
+        self._edge_zone_entered_time = None
+        self._edge_zone_still_time = None
+        self._last_edge_pointer = None
         self._last_show_time = 0.0
         self._is_animating = False      # 动画互斥锁：动画进行中禁止触发折叠/展开
         self._has_hovered_since_show = False  # first-hover 冷却保护：只有鼠标进过一次才允许自动折叠
@@ -3907,12 +3913,19 @@ class TkDragonLeaderMonitor(tk.Toplevel):
             self._magnetic_dock.show_normal_position(from_group_toggle=False)
 
     def _start_resize(self, event):
+        self._is_resizing = True
+        self._hover_leave_time = None
+        self._edge_zone_entered_time = None
+        self._edge_zone_still_time = None
+        self._last_edge_pointer = None
+        self._last_resize_time = time.time()
         self._resize_start_w = self.winfo_width()
         self._resize_start_h = self.winfo_height()
         self._resize_start_x = self.winfo_pointerx()
         self._resize_start_y = self.winfo_pointery()
         
     def _on_resize(self, event):
+        self._last_resize_time = time.time()
         dx = self.winfo_pointerx() - self._resize_start_x
         dy = self.winfo_pointery() - self._resize_start_y
         # 最小高度：标题栏 + 控制栏 + 3行数据 + padding
@@ -3925,7 +3938,12 @@ class TkDragonLeaderMonitor(tk.Toplevel):
         self.normal_geom = (x, y, new_w, new_h)
         
     def _stop_resize(self, event):
-        pass
+        self._is_resizing = False
+        self._last_resize_time = time.time()
+        self._hover_leave_time = None
+        self._edge_zone_entered_time = None
+        self._edge_zone_still_time = None
+        self._last_edge_pointer = None
         
     def _check_hover_loop(self):
         try:
@@ -3941,10 +3959,13 @@ class TkDragonLeaderMonitor(tk.Toplevel):
         except Exception:
             pass
 
-        # 拖拽中或鼠标物理左键按下时跳过所有判断，重置所有防抖时间戳
-        if self.is_dragging or self._is_animating or is_pressed:
+        # 拖拽/缩放中或鼠标物理左键按下时跳过所有判断，重置所有防抖时间戳
+        if self.is_dragging or self._is_resizing or self._is_animating or is_pressed:
             self._hover_enter_time = None
             self._hover_leave_time = None
+            self._edge_zone_entered_time = None
+            self._edge_zone_still_time = None
+            self._last_edge_pointer = None
             self.after(200, self._check_hover_loop)
             return
             
@@ -3955,8 +3976,25 @@ class TkDragonLeaderMonitor(tk.Toplevel):
 
         if getattr(self, "_magnetic_dock", None) and getattr(self._magnetic_dock, "group_pinned_open", False):
             self._hover_leave_time = None
+            self._edge_zone_entered_time = None
+            self._edge_zone_still_time = None
+            self._last_edge_pointer = None
             self.after(200, self._check_hover_loop)
             return
+
+        from tk_gui_modules.magnetic_dock import (
+            DOCK_EDGE_INTENT_TTL_SEC,
+            DOCK_EDGE_RESIZE_INNER_MARGIN,
+            DOCK_EDGE_RESIZE_OUTER_MARGIN,
+            DOCK_EDGE_SLIP_LEAVE_DELAY_SEC,
+            DOCK_EDGE_ZONE_LEAVE_DELAY_SEC,
+            DOCK_EDGE_ZONE_MAX_HOLD_SEC,
+            DOCK_NORMAL_LEAVE_DELAY_SEC,
+            DOCK_POST_RESIZE_GRACE_SEC,
+            DOCK_POST_SHOW_GRACE_SEC,
+            DOCK_RESIZE_CURSOR_ZONE_MARGIN,
+            _is_win32_resize_cursor_active,
+        )
 
         pointer_x, pointer_y = self.winfo_pointerxy()
         root_x = self.winfo_rootx()
@@ -3966,29 +4004,91 @@ class TkDragonLeaderMonitor(tk.Toplevel):
 
         rel_x = pointer_x - root_x
         rel_y = pointer_y - root_y
-        tolerance = 12
-        in_window = (-tolerance <= rel_x <= win_w + tolerance) and (-tolerance <= rel_y <= win_h + tolerance)
-
-        if in_window:
-            self._has_hovered_since_show = True
+        in_body = (0 <= rel_x <= win_w) and (0 <= rel_y <= win_h)
+        in_outer_edge = (
+            -DOCK_EDGE_RESIZE_OUTER_MARGIN <= rel_x <= win_w + DOCK_EDGE_RESIZE_OUTER_MARGIN
+            and -DOCK_EDGE_RESIZE_OUTER_MARGIN <= rel_y <= win_h + DOCK_EDGE_RESIZE_OUTER_MARGIN
+        )
+        in_cursor_zone = (
+            -DOCK_RESIZE_CURSOR_ZONE_MARGIN <= rel_x <= win_w + DOCK_RESIZE_CURSOR_ZONE_MARGIN
+            and -DOCK_RESIZE_CURSOR_ZONE_MARGIN <= rel_y <= win_h + DOCK_RESIZE_CURSOR_ZONE_MARGIN
+        )
 
         now = time.time()
+        if in_body:
+            self._has_hovered_since_show = True
+            self._hover_leave_time = None
+            self._edge_zone_entered_time = None
+            self._edge_zone_still_time = None
+            self._last_edge_pointer = None
+            dist_to_inner_edge = min(rel_x, win_w - rel_x, rel_y, win_h - rel_y)
+            if dist_to_inner_edge <= DOCK_EDGE_RESIZE_INNER_MARGIN:
+                self._last_edge_intent_time = now
+            self.after(150, self._check_hover_loop)
+            return
+
         if self.anchor_edge is not None and getattr(self, '_has_hovered_since_show', False):
-            if now - self._last_show_time < 0.8:
+            # 缩放光标保护（仅在窗口周边 22px 内生效）
+            if in_cursor_zone and _is_win32_resize_cursor_active(allow_tk=True):
+                self._last_edge_intent_time = now
                 self._hover_leave_time = None
+                self._edge_zone_entered_time = None
+                self._edge_zone_still_time = None
+                self._last_edge_pointer = None
                 self.after(150, self._check_hover_loop)
                 return
 
-            if not in_window:
-                if self._hover_leave_time is None:
-                    self._hover_leave_time = now
-                self._hover_enter_time = None
-                if now - self._hover_leave_time >= 0.4:
+            # 弹出后与缩放后宽限期保护
+            if (now - self._last_show_time < DOCK_POST_SHOW_GRACE_SEC) or (now - self._last_resize_time < DOCK_POST_RESIZE_GRACE_SEC):
+                self._hover_leave_time = None
+                self._edge_zone_entered_time = None
+                self._edge_zone_still_time = None
+                self._last_edge_pointer = None
+                self.after(150, self._check_hover_loop)
+                return
+
+            if in_outer_edge:
+                self._last_edge_intent_time = now
+                self._hover_leave_time = None
+                cur_xy = (pointer_x, pointer_y)
+                if self._edge_zone_entered_time is None:
+                    self._edge_zone_entered_time = now
+                    self._edge_zone_still_time = now
+                    self._last_edge_pointer = cur_xy
+                elif (
+                    self._last_edge_pointer is None
+                    or (abs(cur_xy[0] - self._last_edge_pointer[0]) + abs(cur_xy[1] - self._last_edge_pointer[1])) >= 2
+                ):
+                    self._last_edge_pointer = cur_xy
+                    self._edge_zone_still_time = now
+                still_elapsed = now - (self._edge_zone_still_time or now)
+                total_elapsed = now - self._edge_zone_entered_time
+                if still_elapsed >= DOCK_EDGE_ZONE_LEAVE_DELAY_SEC or total_elapsed >= DOCK_EDGE_ZONE_MAX_HOLD_SEC:
+                    self._edge_zone_entered_time = None
+                    self._edge_zone_still_time = None
+                    self._last_edge_pointer = None
                     self._collapse()
                     self.after(250, self._check_hover_loop)
                     return
-            else:
+                self.after(150, self._check_hover_loop)
+                return
+
+            self._edge_zone_entered_time = None
+            self._edge_zone_still_time = None
+            self._last_edge_pointer = None
+            if self._hover_leave_time is None:
+                self._hover_leave_time = now
+            self._hover_enter_time = None
+            required_delay = (
+                DOCK_EDGE_SLIP_LEAVE_DELAY_SEC
+                if (now - self._last_edge_intent_time) < DOCK_EDGE_INTENT_TTL_SEC
+                else DOCK_NORMAL_LEAVE_DELAY_SEC
+            )
+            if now - self._hover_leave_time >= required_delay:
                 self._hover_leave_time = None
+                self._collapse()
+                self.after(250, self._check_hover_loop)
+                return
 
         self.after(150, self._check_hover_loop)
         

@@ -43,6 +43,21 @@ EDGE_LABELS = {
 
 RectTuple = Tuple[int, int, int, int]  # (x, y, width, height)
 
+# ==============================================================================
+# 统一边缘调整保护与延迟磁吸参数 (PyQt6 + Tkinter 共享 SSOT)
+# ==============================================================================
+DOCK_EDGE_RESIZE_OUTER_MARGIN = 16       # 窗口外围边缘调整保护带 (px)，覆盖 Win10/11 透明 DWM 边框与瞄准缓冲
+DOCK_EDGE_RESIZE_INNER_MARGIN = 14       # 窗口内侧靠近边框带 (px)，用于识别用户正移动向边框
+DOCK_RESIZE_CURSOR_ZONE_MARGIN = 22      # 缩放光标有效判定外扩半径 (px)
+DOCK_POST_SHOW_GRACE_SEC = 1.6           # 磁吸弹出后的初始防误收宽限期 (秒)
+DOCK_POST_RESIZE_GRACE_SEC = 1.8         # 窗口缩放/非客户区操作松手后的宽限期 (秒)
+DOCK_NORMAL_LEAVE_DELAY_SEC = 0.65       # 鼠标明确远离窗口 (>16px) 时的常规延迟磁吸 (秒)
+DOCK_EDGE_SLIP_LEAVE_DELAY_SEC = 1.2     # 刚在边缘带徘徊后轻微滑出 (>16px) 的防滑脱缓冲 (秒)
+DOCK_EDGE_ZONE_LEAVE_DELAY_SEC = 2.0     # 鼠标停留在外围 16px 边缘调整带内且静止时的延迟磁吸 (秒)
+DOCK_EDGE_ZONE_MAX_HOLD_SEC = 5.0        # 边缘调整带内未出现缩放光标且未按键时的最长持续顺延上限 (秒)
+DOCK_EDGE_INTENT_TTL_SEC = 0.9           # 边缘靠近意图有效期 (秒)
+DOCK_NC_ACTIVITY_GRACE_SEC = 1.2         # 非客户区（标题栏/系统边框）悬停活动宽限期 (秒)
+
 
 @dataclass(frozen=True)
 class ScreenWorkArea:
@@ -554,6 +569,78 @@ def _win32_handle_is_frontmost(hwnd: int) -> bool:
         return False
     hit = user32.WindowFromPoint(point_type((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2))
     return bool(hit and user32.GetAncestor(hit, 2) == root)
+
+
+@lru_cache(maxsize=1)
+def _win32_resize_cursor_handles() -> Tuple[int, ...]:
+    """加载 Windows 四个方向窗口缩放光标句柄 (IDC_SIZENWSE/NESW/WE/NS)。"""
+    if sys.platform != "win32":
+        return ()
+    try:
+        user32 = ctypes.WinDLL("user32")
+        user32.LoadCursorW.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        user32.LoadCursorW.restype = ctypes.c_void_p
+        handles: List[int] = []
+        for idc in (32642, 32643, 32644, 32645):
+            h = user32.LoadCursorW(None, ctypes.c_void_p(idc))
+            if h:
+                handles.append(int(h))
+        return tuple(handles)
+    except Exception:
+        return ()
+
+
+def _win32_probe_allowed(*, allow_tk: bool = False) -> bool:
+    if sys.platform != "win32":
+        return False
+    if not allow_tk:
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen" or "PYTEST_CURRENT_TEST" in os.environ:
+            return False
+        try:
+            from PyQt6.QtWidgets import QApplication
+
+            if QApplication.platformName() != "windows":
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _is_win32_resize_cursor_active(*, allow_tk: bool = False) -> bool:
+    """探测当前系统光标是否为调整窗口大小的双向缩放光标。"""
+    if not _win32_probe_allowed(allow_tk=allow_tk):
+        return False
+    handles = _win32_resize_cursor_handles()
+    if not handles:
+        return False
+    try:
+        from ctypes import wintypes
+
+        class CURSORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("hCursor", wintypes.HANDLE),
+                ("ptScreenPos", wintypes.POINT),
+            ]
+
+        ci = CURSORINFO()
+        ci.cbSize = ctypes.sizeof(CURSORINFO)
+        if not ctypes.windll.user32.GetCursorInfo(ctypes.byref(ci)):
+            return False
+        return bool((ci.flags & 1) and int(ci.hCursor or 0) in handles)
+    except Exception:
+        return False
+
+
+def _is_win32_left_mouse_down(*, allow_tk: bool = False) -> bool:
+    """探测物理鼠标左键是否按下（兼容 Win32 非客户区模态拖拽/缩放循环）。"""
+    if not _win32_probe_allowed(allow_tk=allow_tk):
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+    except Exception:
+        return False
 
 
 # ==============================================================================
@@ -1473,6 +1560,16 @@ class QtMagneticDockAdapter:
         self._expected_rect: Optional[RectTuple] = None
         self._move_filter: Any = None
         self._closed = False
+        self._last_resize_mono: float = 0.0
+        self._resize_grace_until: float = 0.0
+        self._last_edge_intent_mono: float = 0.0
+        self._last_nc_activity_mono: float = 0.0
+        self._nc_button_down: bool = False
+        self._was_left_down: bool = False
+        self._leave_started_mono: Optional[float] = None
+        self._edge_zone_entered_mono: Optional[float] = None
+        self._edge_zone_still_mono: Optional[float] = None
+        self._last_edge_cursor_pos: Optional[Tuple[int, int]] = None
 
         self._install_move_guard_filter(widget)
         try:
@@ -1485,29 +1582,96 @@ class QtMagneticDockAdapter:
         except Exception:
             pass
 
+    def _is_left_mouse_down(self) -> bool:
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QApplication
+
+        return bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton) or _is_win32_left_mouse_down()
+
+    def _reset_leave_tracking(self) -> None:
+        self._leave_started_mono = None
+        self._edge_zone_entered_mono = None
+        self._edge_zone_still_mono = None
+        self._last_edge_cursor_pos = None
+        w = self.widget
+        if w is not None:
+            w.leave_ticks = 0
+
     def _install_move_guard_filter(self, widget: Any) -> None:
-        """保护贴边位置及已收回的窗口，避免系统事件改变磁吸状态。"""
+        """保护贴边位置及已收回的窗口，避免系统事件改变磁吸状态，并跟踪边缘缩放/非客户区活动。"""
         try:
-            from PyQt6.QtCore import QEvent, QObject, Qt
-            from PyQt6.QtWidgets import QApplication
+            from PyQt6.QtCore import QEvent, QObject
 
             adapter_ref = weakref.ref(self)
 
             class _DockMoveGuardFilter(QObject):
                 def eventFilter(self, obj, event):  # noqa: N802
-                    if event.type() == QEvent.Type.ActivationChange:
+                    et = event.type()
+                    if et == QEvent.Type.ActivationChange:
                         ad = adapter_ref()
                         # Legacy changeEvent handlers reopen docked windows on activation.
                         # Only the handle, the explicit launcher or the group command can reopen.
                         return ad is not None and ad.is_hidden()
-                    if event.type() == QEvent.Type.Show:
+                    if et == QEvent.Type.Show:
                         ad = adapter_ref()
                         if ad is not None:
                             ad._closed = False
-                    if event.type() == QEvent.Type.Move:
+                    elif et == QEvent.Type.Resize:
+                        ad = adapter_ref()
+                        if (
+                            ad is not None
+                            and not ad.is_hidden()
+                            and obj.isVisible()
+                            and not getattr(obj, "_in_snap_action", False)
+                            and not (obj.isMaximized() or obj.isFullScreen())
+                        ):
+                            try:
+                                size_changed = event.oldSize() != event.size()
+                            except Exception:
+                                size_changed = True
+                            if size_changed:
+                                now_mono = time.monotonic()
+                                ad._last_resize_mono = now_mono
+                                ad._last_edge_intent_mono = now_mono
+                                ad._resize_grace_until = max(
+                                    ad._resize_grace_until, now_mono + DOCK_POST_RESIZE_GRACE_SEC
+                                )
+                                ad._reset_leave_tracking()
+                                if ad.get_anchor_edge() in VALID_EDGES:
+                                    obj.normal_geometry = obj.geometry()
+                    elif et == QEvent.Type.NonClientAreaMouseMove:
+                        ad = adapter_ref()
+                        if ad is not None and not ad.is_hidden():
+                            now_mono = time.monotonic()
+                            ad._last_nc_activity_mono = now_mono
+                            ad._last_edge_intent_mono = now_mono
+                            obj._has_hovered_since_show = True
+                            ad._reset_leave_tracking()
+                    elif et == QEvent.Type.NonClientAreaMouseButtonPress:
+                        ad = adapter_ref()
+                        if ad is not None and not ad.is_hidden():
+                            now_mono = time.monotonic()
+                            ad._nc_button_down = True
+                            ad._last_nc_activity_mono = now_mono
+                            ad._last_edge_intent_mono = now_mono
+                            ad._resize_grace_until = max(
+                                ad._resize_grace_until, now_mono + DOCK_POST_RESIZE_GRACE_SEC
+                            )
+                            ad._reset_leave_tracking()
+                    elif et == QEvent.Type.NonClientAreaMouseButtonRelease:
+                        ad = adapter_ref()
+                        if ad is not None:
+                            now_mono = time.monotonic()
+                            ad._nc_button_down = False
+                            ad._last_nc_activity_mono = now_mono
+                            ad._resize_grace_until = max(
+                                ad._resize_grace_until, now_mono + DOCK_POST_RESIZE_GRACE_SEC
+                            )
+                            ad._reset_leave_tracking()
+                    elif et == QEvent.Type.Move:
                         ad = adapter_ref()
                         if ad is not None and ad.get_anchor_edge() in VALID_EDGES:
-                            left_down = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+                            left_down = ad._is_left_mouse_down()
                             if not left_down:
                                 in_guard = time.monotonic() < ad._move_guard_until
                                 same_pos = False
@@ -1812,7 +1976,7 @@ class QtMagneticDockAdapter:
         if getattr(w, "_is_programmatic_move", False) and not force_nearest:
             return None
 
-        if not force_nearest and (QApplication.mouseButtons() & Qt.MouseButton.LeftButton):
+        if not force_nearest and self._is_left_mouse_down():
             snap_timer = getattr(w, "snap_timer", None)
             if snap_timer is not None:
                 snap_timer.start(260)
@@ -1852,7 +2016,11 @@ class QtMagneticDockAdapter:
             w.anchor_edge = edge
             w.normal_geometry = QRect(*target_rect)
             self.group_pinned_open = False
-            self._apply_geometry(target_rect, animate=not force_nearest, duration=180, snap_feedback=True)
+            if target_rect == client_rect:
+                if w.windowOpacity() != 1.0:
+                    w.setWindowOpacity(1.0)
+            else:
+                self._apply_geometry(target_rect, animate=not force_nearest, duration=180, snap_feedback=True)
             hover_timer = getattr(w, "hover_timer", None)
             if hover_timer is not None and not hover_timer.isActive():
                 hover_timer.start()
@@ -1917,6 +2085,8 @@ class QtMagneticDockAdapter:
 
         if self._restore_hide_timer is not None:
             self._restore_hide_timer.stop()
+        self._reset_leave_tracking()
+        self._nc_button_down = False
         if getattr(w, "normal_geometry", None) is None:
             g = w.geometry()
             w.normal_geometry = QRect(g.x(), g.y(), g.width(), g.height())
@@ -1979,6 +2149,8 @@ class QtMagneticDockAdapter:
 
         if self._restore_hide_timer is not None:
             self._restore_hide_timer.stop()
+        self._reset_leave_tracking()
+        self._nc_button_down = False
         was_hidden = bool(getattr(w, "is_hidden_state", False))
         edge = self.get_anchor_edge()
         area = self.get_screen_area(force=True)
@@ -2088,9 +2260,10 @@ class QtMagneticDockAdapter:
         展开态离开自动折叠检测：
         - 隐藏态完全由把手条事件驱动，此处直接休眠（0 开销）；
         - 按 Q 键展开整组期间 (group_pinned_open=True) 保持常开直到再次按 Q 或用户手动操作后离开；
-        - 弹出下拉框/菜单期间绝不误折叠。
+        - 弹出下拉框/菜单期间绝不误折叠；
+        - 针对边缘调整大小增加 16px 保护带、Win32 缩放光标识别、Resize/非客户区活动宽限期与时间驱动延迟，
+          彻底避免鼠标在窗口边缘尚未出现拖动把手就提前磁吸收起。
         """
-        from PyQt6.QtCore import Qt
         from PyQt6.QtGui import QCursor
         from PyQt6.QtWidgets import QApplication
 
@@ -2123,34 +2296,113 @@ class QtMagneticDockAdapter:
         if getattr(w, "_in_snap_action", False):
             return
 
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            w.leave_ticks = 0
+        now_mono = time.monotonic()
+        now_wall = time.time()
+
+        left_down = self._is_left_mouse_down()
+        if left_down:
+            self._was_left_down = True
             w.hover_ticks = 0
+            self._reset_leave_tracking()
             return
+        self._nc_button_down = False
+        if self._was_left_down:
+            self._was_left_down = False
+            if (now_mono - max(self._last_resize_mono, self._last_edge_intent_mono, self._last_nc_activity_mono)) < 3.0:
+                self._resize_grace_until = max(self._resize_grace_until, now_mono + DOCK_POST_RESIZE_GRACE_SEC)
 
         # 存在弹出菜单/ComboBox下拉列表/模态对话框时不自动收起
         if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
-            w.leave_ticks = 0
+            self._reset_leave_tracking()
             return
 
+        frame_rect = w.frameGeometry()
+        outer_resize_rect = frame_rect.adjusted(
+            -DOCK_EDGE_RESIZE_OUTER_MARGIN,
+            -DOCK_EDGE_RESIZE_OUTER_MARGIN,
+            DOCK_EDGE_RESIZE_OUTER_MARGIN,
+            DOCK_EDGE_RESIZE_OUTER_MARGIN,
+        )
+        cursor_zone_rect = frame_rect.adjusted(
+            -DOCK_RESIZE_CURSOR_ZONE_MARGIN,
+            -DOCK_RESIZE_CURSOR_ZONE_MARGIN,
+            DOCK_RESIZE_CURSOR_ZONE_MARGIN,
+            DOCK_RESIZE_CURSOR_ZONE_MARGIN,
+        )
         mouse_pos = QCursor.pos()
-        in_window = w.frameGeometry().contains(mouse_pos)
-        if in_window:
+
+        # A. 鼠标在窗口本体内
+        if frame_rect.contains(mouse_pos):
             w._has_hovered_since_show = True
-            w.leave_ticks = 0
+            self._reset_leave_tracking()
+            dist_to_inner_edge = min(
+                mouse_pos.x() - frame_rect.left(),
+                frame_rect.right() - mouse_pos.x(),
+                mouse_pos.y() - frame_rect.top(),
+                frame_rect.bottom() - mouse_pos.y(),
+            )
+            if dist_to_inner_edge <= DOCK_EDGE_RESIZE_INNER_MARGIN:
+                self._last_edge_intent_mono = now_mono
             return
 
+        # B. 尚未在本次弹出后进入过窗口
         if not getattr(w, "_has_hovered_since_show", False):
-            w.leave_ticks = 0
+            self._reset_leave_tracking()
             return
 
-        if (time.time() - float(getattr(w, "_last_show_time", 0.0) or 0.0)) < 1.2:
-            w.leave_ticks = 0
+        # C. 系统光标已切换为调整大小双向光标且在窗口周边 22px 内
+        if cursor_zone_rect.contains(mouse_pos) and _is_win32_resize_cursor_active():
+            self._last_edge_intent_mono = now_mono
+            self._reset_leave_tracking()
             return
 
+        # D. 弹出后初始宽限期 & 缩放/松手/非客户区宽限期
+        if (now_wall - float(getattr(w, "_last_show_time", 0.0) or 0.0)) < DOCK_POST_SHOW_GRACE_SEC:
+            self._reset_leave_tracking()
+            return
+        if now_mono < self._resize_grace_until or (now_mono - self._last_nc_activity_mono) < DOCK_NC_ACTIVITY_GRACE_SEC:
+            self._reset_leave_tracking()
+            return
+
+        # E. 鼠标位于外围 16px 边缘调整保护带
+        if outer_resize_rect.contains(mouse_pos):
+            self._last_edge_intent_mono = now_mono
+            self._leave_started_mono = None
+            cur_xy = (mouse_pos.x(), mouse_pos.y())
+            if self._edge_zone_entered_mono is None:
+                self._edge_zone_entered_mono = now_mono
+                self._edge_zone_still_mono = now_mono
+                self._last_edge_cursor_pos = cur_xy
+                w.leave_ticks = 1
+                return
+            if (
+                self._last_edge_cursor_pos is None
+                or (abs(cur_xy[0] - self._last_edge_cursor_pos[0]) + abs(cur_xy[1] - self._last_edge_cursor_pos[1])) >= 2
+            ):
+                self._last_edge_cursor_pos = cur_xy
+                self._edge_zone_still_mono = now_mono
+            still_elapsed = now_mono - (self._edge_zone_still_mono or now_mono)
+            total_elapsed = now_mono - self._edge_zone_entered_mono
+            w.leave_ticks = int(getattr(w, "leave_ticks", 0)) + 1
+            if still_elapsed >= DOCK_EDGE_ZONE_LEAVE_DELAY_SEC or total_elapsed >= DOCK_EDGE_ZONE_MAX_HOLD_SEC:
+                self._reset_leave_tracking()
+                self.hide_to_edge()
+            return
+
+        # F. 鼠标明确远离窗口（超出 outer_resize_rect）
+        self._edge_zone_entered_mono = None
+        self._edge_zone_still_mono = None
+        self._last_edge_cursor_pos = None
+        if self._leave_started_mono is None:
+            self._leave_started_mono = now_mono
         w.leave_ticks = int(getattr(w, "leave_ticks", 0)) + 1
-        if w.leave_ticks >= 4:  # 100ms * 4 = 400ms
-            w.leave_ticks = 0
+        required_delay = (
+            DOCK_EDGE_SLIP_LEAVE_DELAY_SEC
+            if (now_mono - self._last_edge_intent_mono) < DOCK_EDGE_INTENT_TTL_SEC
+            else DOCK_NORMAL_LEAVE_DELAY_SEC
+        )
+        if (now_mono - self._leave_started_mono) >= required_delay:
+            self._reset_leave_tracking()
             self.hide_to_edge()
 
     def handle_key_press(self, event, *, force_allow: bool = False) -> bool:
