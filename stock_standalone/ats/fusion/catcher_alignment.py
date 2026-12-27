@@ -1571,6 +1571,11 @@ class CatcherAlignmentEngine:
         self._v3_dpm: Optional[Any] = None
         self._v3_dpm_code_idx: Dict[str, int] = {}
         self._v3_dpm_loading_day: str = ""
+        self._v3_dpm_retry_after: float = 0.0
+        self._v3_dpm_is_stale: bool = False
+        self._v3_warmed_with_dpm: bool = False
+        self._v3_need_rewarm: bool = False
+        self._v3_dpm_aligned_cache: Dict[Tuple[str, int, str, int], np.ndarray] = {}
         self._v3_pool: Optional[Any] = None
         self._v3_kinetic: Optional[Any] = None
         self._v3_ecology: Optional[Any] = None
@@ -2528,7 +2533,11 @@ class CatcherAlignmentEngine:
             v3_handoff_events: List[Dict[str, Any]] = []
             v3_kinetic_events: List[Dict[str, Any]] = []
             try:
-                _h_evts, _k_evts = self._step_v3_frame(frame, slot, day, emit_events=live_today)
+                # 盘中查看历史日回放时严禁覆写当日正在运行的实时 V3 状态机（防止与主窗体 9s 轮询乒乓清空）
+                if (not live_today) and self._v3_day and day < self._v3_day:
+                    _h_evts, _k_evts = [], []
+                else:
+                    _h_evts, _k_evts = self._step_v3_frame(frame, slot, day, emit_events=live_today)
                 if live_today:
                     v3_handoff_events = _h_evts
                     v3_kinetic_events = _k_evts
@@ -2552,19 +2561,137 @@ class CatcherAlignmentEngine:
                 "stats": dict(self._last_stats),
             }
 
+    @staticmethod
+    def _expected_prev_trade_day(day: str) -> str:
+        """解析严格早于 day 的上一交易日 YYYY-MM-DD（用于校验 DailyPositionMatrix 新鲜度）。"""
+        d_str = str(day or "")[:10]
+        if len(d_str) != 10:
+            return ""
+        try:
+            from JohnsonUtil import commonTips as cct
+            prev = cct.get_last_trade_date(d_str)
+            if hasattr(prev, "strftime"):
+                prev = prev.strftime("%Y-%m-%d")
+            prev_s = str(prev or "").strip()[:10]
+            if len(prev_s) == 10 and prev_s < d_str:
+                return prev_s
+        except Exception:
+            pass
+        return ""
+
     # ── V3 三段式蓄势池 / 全市场水量 / 紧凑题材 / 横向赛马 / K0~K4 动能 / 生态接替 ──
-    def set_daily_position_matrix(self, day: str, dpm: Any) -> None:
-        """注入指定交易日严格因果的 DailyPositionMatrix（< day），零磁盘 IO。"""
+    def set_daily_position_matrix(self, day: str, dpm: Any, *, is_stale: bool = False) -> None:
+        """注入指定交易日严格因果的 DailyPositionMatrix（< day），零磁盘 IO 并通知 UI 刷新。"""
         d_str = str(day or "")[:10]
         if not d_str or dpm is None:
             return
         with self._lock:
             self._v3_dpm_day = d_str
             self._v3_dpm = dpm
+            self._v3_dpm_is_stale = bool(is_stale)
             self._v3_dpm_code_idx = {
                 _norm_code(c): i for i, c in enumerate(getattr(dpm, "codes", ()) or ())
             }
+            self._v3_dpm_aligned_cache.clear()
             self._seed_v3_pool_from_dpm_locked(d_str)
+            # 若冷启时先用无底座态完成了前序槽位预热，标记待下一帧带真实底座静默重预热（保留已播键）
+            if self._v3_day == d_str and self._v3_live_slot >= 0 and not self._v3_warmed_with_dpm:
+                self._v3_need_rewarm = True
+            self._data_rev += 1
+
+    def _align_dpm_array(
+        self,
+        day: str,
+        codes: Sequence[str],
+        attr: str,
+        default: float = 0.0,
+    ) -> np.ndarray:
+        """严格经 _v3_dpm_code_idx 将 dpm.<attr> 对齐到 codes 顺序，防止乱序错配或不等长归零。"""
+        n_stk = len(codes)
+        dpm = self._v3_dpm
+        d_str = str(day or "")[:10]
+        if dpm is None or n_stk == 0 or (d_str and self._v3_dpm_day != d_str):
+            return np.full(n_stk, default, dtype=np.float32)
+        raw_arr = getattr(dpm, attr, None)
+        if raw_arr is None or len(raw_arr) == 0:
+            return np.full(n_stk, default, dtype=np.float32)
+        cache_key = (d_str, id(dpm), attr, id(codes))
+        cached = self._v3_dpm_aligned_cache.get(cache_key)
+        if cached is not None and len(cached) == n_stk:
+            return cached
+        dpm_codes = getattr(dpm, "codes", ()) or ()
+        if len(dpm_codes) == n_stk and tuple(dpm_codes) == tuple(codes):
+            arr = np.asarray(raw_arr, dtype=np.float32)
+            out = np.where(np.isfinite(arr), arr, np.float32(default)).astype(np.float32)
+        else:
+            out = np.full(n_stk, default, dtype=np.float32)
+            raw_f = np.asarray(raw_arr, dtype=np.float32)
+            c_idx = self._v3_dpm_code_idx
+            for i_s, c_s in enumerate(codes):
+                di = c_idx.get(_norm_code(c_s), -1)
+                if 0 <= di < len(raw_f):
+                    fv = float(raw_f[di])
+                    if math.isfinite(fv):
+                        out[i_s] = fv
+        if len(self._v3_dpm_aligned_cache) > 16:
+            self._v3_dpm_aligned_cache.clear()
+        self._v3_dpm_aligned_cache[cache_key] = out
+        return out
+
+    def _reset_v3_day_state_locked(self, day: str, n_stk: int = 0) -> None:
+        from ats.fusion.pendulum_pool import PendulumAnomalyPool
+        from ats.fusion.tide_kinetic_sequence import (
+            KineticSequenceTracker,
+            TideEcologyHandoffTracker,
+        )
+        self._v3_day = day
+        self._v3_live_slot = -1
+        self._v3_pool = PendulumAnomalyPool()
+        self._v3_kinetic = KineticSequenceTracker(n_stk) if n_stk > 0 else None
+        self._v3_ecology = TideEcologyHandoffTracker()
+        self._v3_rank_vb_hist.clear()
+        self._v3_rank_dp_hist.clear()
+        self._v3_water_snap = None
+        self._v3_compact_attr = None
+        self._v3_race_vec = None
+        self._v3_handoff_events.clear()
+        self._v3_last_handoff_text = ""
+        self._v3_stock_cache.clear()
+        self._v3_emitted_kinetic.clear()
+        self._v3_dpm_aligned_cache.clear()
+        self._v3_warmed_with_dpm = False
+        self._v3_need_rewarm = False
+        if self._v3_dpm is not None and self._v3_dpm_day == day:
+            self._seed_v3_pool_from_dpm_locked(day)
+        self._data_rev += 1
+
+    def prepare_trading_day(
+        self,
+        day: str,
+        *,
+        codes: Optional[Sequence[str]] = None,
+    ) -> bool:
+        """
+        统一早盘/跨日初始化入口（可幂等重复调用）：
+        1. 仅单调推进（d_str > self._v3_day）时清零昨日全部 V3 状态，绝不因旧日期倒退清空；
+        2. 后台异步加载或构建当日 `< day` 的 DailyPositionMatrix（自动融合分钟缓存补齐昨日收盘）。
+        返回是否发生了跨日重置。
+        """
+        d_str = str(day or "")[:10]
+        if not d_str:
+            return False
+        rolled = False
+        should_ensure = False
+        with self._lock:
+            if (not self._v3_day) or (d_str > self._v3_day):
+                self._reset_v3_day_state_locked(d_str, n_stk=0)
+                rolled = True
+                should_ensure = True
+            elif d_str == self._v3_day:
+                should_ensure = True
+        if should_ensure:
+            self._ensure_daily_position_matrix_async(d_str, codes=codes)
+        return rolled
 
     def _seed_v3_pool_from_dpm_locked(self, day: str) -> None:
         if self._v3_dpm is None or self._v3_dpm_day != day:
@@ -2600,13 +2727,35 @@ class CatcherAlignmentEngine:
                 tp1_px=float(tp1[i]) if (tp1 is not None and i < len(tp1) and np.isfinite(tp1[i])) else 0.0,
             )
 
-    def _ensure_daily_position_matrix_async(self, day: str, codes: Optional[Sequence[str]] = None) -> None:
-        """后台守护线程惰性加载/自动构建 `< day` 的 DailyPositionMatrix，严禁阻塞 UI/调用线程。"""
+    def _is_dpm_valid_for_day(self, dpm: Any, day: str, exp_prev: str) -> bool:
+        """校验 .npz 底座是否属于当日、具备三段式字段且覆盖上一交易日收盘。"""
+        if dpm is None:
+            return False
+        if str(getattr(dpm, "asof_date", "") or "")[:10] != day:
+            return False
+        if getattr(dpm, "red_circle_ok", None) is None or getattr(dpm, "trigger_break_px", None) is None:
+            return False
+        src_last = str(getattr(dpm, "source_last_date", "") or "")[:10]
+        if exp_prev and (not src_last or src_last < exp_prev):
+            return False
+        return True
+
+    def _ensure_daily_position_matrix_async(
+        self,
+        day: str,
+        codes: Optional[Sequence[str]] = None,
+        *,
+        force_in_test: bool = False,
+    ) -> None:
+        """后台守护线程惰性加载/自动构建 `< day` 的 DailyPositionMatrix，含分钟缓存补齐与失败退避重试。"""
         d_str = str(day or "")[:10]
-        if not d_str or os.environ.get("PYTEST_CURRENT_TEST"):
+        if not d_str or (os.environ.get("PYTEST_CURRENT_TEST") and not force_in_test):
             return
+        now_m = time.monotonic()
         with self._lock:
-            if self._v3_dpm_day == d_str or self._v3_dpm_loading_day == d_str:
+            if (self._v3_dpm_day == d_str and not self._v3_dpm_is_stale) or self._v3_dpm_loading_day == d_str:
+                return
+            if now_m < self._v3_dpm_retry_after:
                 return
             self._v3_dpm_loading_day = d_str
         codes_snap = tuple(str(c) for c in (codes or ())) if codes else ()
@@ -2614,6 +2763,7 @@ class CatcherAlignmentEngine:
         def _worker() -> None:
             try:
                 from ats.fusion.daily_position_matrix import DailyHistoryCube, DailyPositionMatrix
+                exp_prev = self._expected_prev_trade_day(d_str)
                 npz_path = None
                 try:
                     from JohnsonUtil import commonTips as cct
@@ -2623,20 +2773,63 @@ class CatcherAlignmentEngine:
                 except Exception:
                     npz_path = None
                 if npz_path is not None and npz_path.is_file():
-                    dpm = DailyPositionMatrix.load_npz(npz_path)
-                    self.set_daily_position_matrix(d_str, dpm)
-                    return
-                cube = DailyHistoryCube.from_hdf5(None, max_days=80)
+                    try:
+                        dpm = DailyPositionMatrix.load_npz(npz_path)
+                        if self._is_dpm_valid_for_day(dpm, d_str, exp_prev):
+                            self.set_daily_position_matrix(d_str, dpm, is_stale=False)
+                            return
+                        log.info(
+                            "[CatcherAlignment] 检测到旧/残缺底座 %s (src=%s < exp=%s)，触发重建",
+                            npz_path.name, getattr(dpm, "source_last_date", ""), exp_prev,
+                        )
+                    except Exception as exc_npz:
+                        log.debug("[CatcherAlignment] 读取旧底座 %s 失败，将重建: %s", npz_path.name, exc_npz)
+                cube = None
+                try:
+                    cube = DailyHistoryCube.from_hdf5(None, max_days=80)
+                except Exception as exc_h5:
+                    log.debug("[CatcherAlignment] HDF5 加载失败，尝试回退本地 TDX .day: %s", exc_h5)
+                    try:
+                        cube = DailyHistoryCube.from_tdx_lday(codes=codes_snap or None, max_days=80)
+                    except Exception as exc_lday:
+                        log.debug("[CatcherAlignment] 本地 TDX .day 回退失败: %s", exc_lday)
+                        raise exc_h5
                 if cube is not None and getattr(cube, "codes", None):
+                    # 早盘若 H5 尚未纳入昨日收盘，自动从 minute_kline_cache.pkl 合成补齐
+                    need_synth = bool(exp_prev and (not cube.dates or cube.dates[-1] < exp_prev))
+                    if need_synth:
+                        try:
+                            from JohnsonUtil import commonTips as cct
+                            from ats.fusion.replay import load_minute_cache
+                            raw_pkl = str(cct.get_ramdisk_path("minute_kline_cache.pkl") or "")
+                            pkl_p = Path(_safe_path(raw_pkl)) if raw_pkl else None
+                            if pkl_p is not None and pkl_p.is_file():
+                                m_cache = load_minute_cache(str(pkl_p))
+                                if m_cache:
+                                    cube.append_or_synthesize_from_minute_cache(m_cache, target_days=None)
+                        except Exception as exc_mc:
+                            log.debug("[CatcherAlignment] 分钟缓存补齐昨日日线跳过: %s", exc_mc)
                     target_codes = codes_snap if codes_snap else tuple(cube.codes)
                     dpm = cube.slice_for_day(target_codes, d_str)
-                    if npz_path is not None:
+                    stale = bool(exp_prev and (not dpm.source_last_date or dpm.source_last_date < exp_prev))
+                    if not stale and dpm.source_last_date and npz_path is not None:
                         try:
                             dpm.save_npz(npz_path)
                         except Exception:
                             pass
-                    self.set_daily_position_matrix(d_str, dpm)
+                    if stale:
+                        with self._lock:
+                            self._v3_dpm_retry_after = time.monotonic() + 120.0
+                    else:
+                        with self._lock:
+                            self._v3_dpm_retry_after = 0.0
+                    self.set_daily_position_matrix(d_str, dpm, is_stale=stale)
+                else:
+                    with self._lock:
+                        self._v3_dpm_retry_after = time.monotonic() + 60.0
             except Exception as exc:
+                with self._lock:
+                    self._v3_dpm_retry_after = time.monotonic() + 60.0
                 log.debug("[CatcherAlignment] 异步加载/构建 DailyPositionMatrix(%s) 跳过: %s", d_str, exc)
             finally:
                 with self._lock:
@@ -2688,11 +2881,9 @@ class CatcherAlignmentEngine:
         else:
             mkt_vol_15m_prev = 0.0
 
-        dpm = self._v3_dpm if self._v3_dpm_day == str(frame.get("day") or "")[:10] else None
-        if dpm is not None and len(getattr(dpm, "avg_vol_5d", ())) == n_stk:
-            avg_vol_5d = np.asarray(dpm.avg_vol_5d, dtype=np.float32)
-        else:
-            avg_vol_5d = np.zeros(n_stk, dtype=np.float32)
+        f_day = str(frame.get("day") or "")[:10]
+        f_codes = frame.get("codes") or ()
+        avg_vol_5d = self._align_dpm_array(f_day, f_codes, "avg_vol_5d", default=0.0)
 
         mkt_v15 = float(np.sum(vol_15m))
         mkt_av5 = float(np.sum(np.where(np.isfinite(avg_vol_5d) & (avg_vol_5d > 0.0), avg_vol_5d, 0.0)))
@@ -2721,6 +2912,30 @@ class CatcherAlignmentEngine:
             up_v = float(up_arr[slot]) if (up_arr is not None and slot < len(up_arr) and np.isfinite(up_arr[slot])) else 50.0
             avg_v = float(avg_arr[slot]) if (avg_arr is not None and slot < len(avg_arr) and np.isfinite(avg_arr[slot])) else 0.0
             cv_v = float(cv_arr[slot]) if (cv_arr is not None and slot < len(cv_arr) and np.isfinite(cv_arr[slot])) else 0.0
+            # 兜底：若 TideDay 因缺乏昨日分钟缓存导致水量倍比为 NaN，则基于对齐后的 avg_vol_5d 补算
+            if nvr_v is None and mkt_av5 > 0.0 and cv_v > 0.0:
+                from ats.fusion.tide_water_and_race import (
+                    TIDE_WAVE_DRY_EBB_TAIL,
+                    TIDE_WAVE_DRY_FLOOD,
+                    TIDE_WAVE_FLOOD_STRONG,
+                    TIDE_WAVE_PANIC_EBB,
+                    WAVE_PHASE_TO_INT,
+                )
+                u_frac = max(0.04, intraday_cum_vol_fraction(hhmm_int))
+                lin_frac = max(0.04, min(1.0, float(slot + 1) / 241.0))
+                vr_v = (cv_v / lin_frac) / mkt_av5
+                nvr_v = (cv_v / u_frac) / mkt_av5
+                if up_v >= 55.0 and nvr_v >= 1.0:
+                    phase_key = TIDE_WAVE_FLOOD_STRONG
+                elif up_v >= 55.0 and nvr_v < 1.0:
+                    phase_key = TIDE_WAVE_DRY_FLOOD
+                elif up_v < 35.0 and nvr_v >= 1.0:
+                    phase_key = TIDE_WAVE_PANIC_EBB
+                elif up_v < 42.0 and (nvr_v < 1.0 or acc_v < -0.05):
+                    phase_key = TIDE_WAVE_DRY_EBB_TAIL
+                else:
+                    phase_key = TIDE_WAVE_CHOP
+                wp_i = WAVE_PHASE_TO_INT.get(phase_key, wp_i)
             return {
                 "hhmm_int": hhmm_int,
                 "wave_phase": phase_key,
@@ -2778,21 +2993,84 @@ class CatcherAlignmentEngine:
         *,
         emit_events: bool = True,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """在 (day, slot) 单调推进时执行 V3 水量/紧凑题材/双层赛马/动能序列/生态接替计算。"""
+        """在 (day, slot) 单调推进时执行 V3 水量/紧凑题材/双层赛马/动能序列/生态接替计算；冷启自动静默预热前序槽位。"""
         codes = tuple(str(c) for c in (frame.get("codes") or ()))
         sectors = tuple(str(s) for s in (frame.get("sectors") or ()))
         n_stk = len(codes)
         if n_stk == 0 or slot < 0:
             return [], []
 
-        from ats.fusion.pendulum_pool import PendulumAnomalyPool
+        if day != self._v3_day or self._v3_kinetic is None or self._v3_kinetic.n_stocks != n_stk:
+            self._reset_v3_day_state_locked(day, n_stk=n_stk)
+
+        if self._v3_dpm_day != day or self._v3_dpm_is_stale:
+            self._ensure_daily_position_matrix_async(day, codes=codes)
+
+        # 异步底座就绪后，对冷启已推进的槽位执行一次带真实底座的静默重预热（严格保留已播键防重发）
+        rewarming = False
+        if (
+            self._v3_need_rewarm
+            and day == self._v3_day
+            and self._v3_dpm is not None
+            and self._v3_dpm_day == day
+        ):
+            from ats.fusion.tide_kinetic_sequence import KineticSequenceTracker, TideEcologyHandoffTracker
+            self._v3_live_slot = -1
+            self._v3_kinetic = KineticSequenceTracker(n_stk)
+            self._v3_ecology = TideEcologyHandoffTracker()
+            self._v3_rank_vb_hist.clear()
+            self._v3_rank_dp_hist.clear()
+            self._v3_need_rewarm = False
+            rewarming = True
+
+        if not rewarming and (slot == self._v3_live_slot or slot < self._v3_live_slot):
+            return [], []
+
+        self._v3_frame_codes = codes
+        self._v3_frame_sectors = sectors
+        self._v3_frame_groups = tuple(frame.get("groups") or ())
+        self._v3_frame_stock_ids = frame.get("stock_ids")
+        self._v3_frame_sector_ids = frame.get("sector_ids")
+
+        # 盘中冷启动/跨日重启：若首帧直接落在 slot > 0，先静默回放前序槽位预热 rank 历史、动能序列与生态峰值
+        if self._v3_live_slot < 0 and slot > 0:
+            warm_step = 1 if slot <= 45 else 2
+            warm_slots = list(range(0, slot, warm_step))
+            # 确保至少包含 slot-30 附近用于 30m 排名动量对比
+            ref_30 = slot - 30
+            if ref_30 >= 0 and ref_30 not in warm_slots:
+                warm_slots.append(ref_30)
+                warm_slots.sort()
+            for ws_i in warm_slots:
+                self._step_v3_single_slot(
+                    frame, ws_i, day, codes, sectors,
+                    emit_events=False, update_cache=False,
+                )
+
+        res_evts = self._step_v3_single_slot(
+            frame, slot, day, codes, sectors,
+            emit_events=emit_events, update_cache=True,
+        )
+        self._v3_warmed_with_dpm = bool(self._v3_dpm is not None and self._v3_dpm_day == day)
+        return res_evts
+
+    def _step_v3_single_slot(
+        self,
+        frame: Dict[str, Any],
+        slot: int,
+        day: str,
+        codes: Tuple[str, ...],
+        sectors: Tuple[str, ...],
+        *,
+        emit_events: bool = True,
+        update_cache: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        n_stk = len(codes)
         from ats.fusion.tide_kinetic_sequence import (
             K1_EARLY_HEAD_UP,
             K2_CHARGE_BREAK,
             K4_SUDDEN_IMPULSE,
             KINETIC_LABELS,
-            KineticSequenceTracker,
-            TideEcologyHandoffTracker,
             count_sector_k12_stocks,
             map_sector_bonus_to_stocks,
         )
@@ -2803,31 +3081,6 @@ class CatcherAlignmentEngine:
             compute_compact_sector_attribution_slot,
             compute_cross_sectional_race_vec,
         )
-
-        if day != self._v3_day or self._v3_kinetic is None or self._v3_kinetic.n_stocks != n_stk:
-            self._v3_day = day
-            self._v3_live_slot = -1
-            self._v3_pool = PendulumAnomalyPool()
-            self._v3_kinetic = KineticSequenceTracker(n_stk)
-            self._v3_ecology = TideEcologyHandoffTracker()
-            self._v3_rank_vb_hist.clear()
-            self._v3_rank_dp_hist.clear()
-            self._v3_handoff_events.clear()
-            self._v3_last_handoff_text = ""
-            self._v3_stock_cache.clear()
-            self._v3_emitted_kinetic.clear()
-            self._ensure_daily_position_matrix_async(day, codes=codes)
-            if self._v3_dpm is not None and self._v3_dpm_day == day:
-                self._seed_v3_pool_from_dpm_locked(day)
-
-        if slot == self._v3_live_slot or slot < self._v3_live_slot:
-            return [], []
-
-        self._v3_frame_codes = codes
-        self._v3_frame_sectors = sectors
-        self._v3_frame_groups = tuple(frame.get("groups") or ())
-        self._v3_frame_stock_ids = frame.get("stock_ids")
-        self._v3_frame_sector_ids = frame.get("sector_ids")
 
         w_info = self._extract_v3_water_from_frame(frame, slot)
         self._v3_water_snap = w_info
@@ -2918,11 +3171,7 @@ class CatcherAlignmentEngine:
         maobv_proxy = np.zeros(n_stk, dtype=np.float64)
         reg_proxy = np.where(np.nan_to_num(dp_s, nan=0.0) <= -3.5, -1, 1).astype(np.int8)
 
-        dpm = self._v3_dpm if (self._v3_dpm is not None and self._v3_dpm_day == day) else None
-        if dpm is not None and len(getattr(dpm, "bias20_prev_pct", ())) == n_stk:
-            b20_arr = np.asarray(dpm.bias20_prev_pct, dtype=np.float32)
-        else:
-            b20_arr = np.zeros(n_stk, dtype=np.float32)
+        b20_arr = self._align_dpm_array(day, codes, "bias20_prev_pct", default=0.0)
 
         kin_out = self._v3_kinetic.step(
             slot=slot,
@@ -2967,7 +3216,8 @@ class CatcherAlignmentEngine:
             is_market_ebb=is_mkt_ebb,
         )
         if new_handoffs:
-            self._v3_handoff_events.extend(new_handoffs)
+            if emit_events:
+                self._v3_handoff_events.extend(new_handoffs)
             last_h = new_handoffs[-1]
             self._v3_last_handoff_text = (
                 f"🌊接替:{last_h.get('new_sector', '')}({float(last_h.get('new_compact_fs', 0.0)):.0f})"
@@ -2980,6 +3230,8 @@ class CatcherAlignmentEngine:
                 ).astype(np.float32)
 
         self._v3_live_slot = slot
+        if not update_cache:
+            return [], []
 
         # 仅缓存 Top-40 赛马股与当前已跟踪股，避免每帧分配 5,600 个 Python dict
         hrs = self._v3_kinetic.horse_race_score
@@ -3490,6 +3742,7 @@ class CatcherAlignmentEngine:
         now_ts = float(now if now is not None else time.time())
         trade_day = str(day or today_str(now_ts))
         watch_set = {_norm_code(c) for c in (watched_codes or ()) if c}
+        self.prepare_trading_day(trade_day)
         with self._lock:
             self._read_external_engines(now_ts, trade_day, allow_disk_hot_pool=allow_disk_hot_pool)
             all_codes = (

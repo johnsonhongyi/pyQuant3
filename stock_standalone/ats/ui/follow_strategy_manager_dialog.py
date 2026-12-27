@@ -1177,7 +1177,8 @@ class FollowMultiPeriodPreviewDialog(QDialog):
             self._feed = getattr(follow_dlg, "_feed", None)
         self._on_locate_tide = on_locate_tide
         self._engine = IncrementalVWAPFeatureEngine()
-        self._daily_kline_mem: Dict[str, Dict[str, Any]] = {}
+        self._active_trade_day: str = ""
+        self._daily_kline_mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._req_seq: int = 0
         self._code: str = ""
         self._name: str = ""
@@ -1570,11 +1571,21 @@ class FollowMultiPeriodPreviewDialog(QDialog):
         self.bring_to_front()
         self._start_load(c6, self._chart_mode)
 
+    def _ensure_trade_day_fresh(self) -> str:
+        from ats.execution_follow.ramdisk_tdx_feed import _resolve_active_trade_date
+        cur_td = _resolve_active_trade_date()
+        if self._active_trade_day and self._active_trade_day != cur_td:
+            self._daily_kline_mem.clear()
+            self._engine = IncrementalVWAPFeatureEngine()
+        self._active_trade_day = cur_td
+        return cur_td
+
     def _start_load(self, c6: str, mode_key: str) -> None:
+        cur_td = self._ensure_trade_day_fresh()
         self._req_seq += 1
         seq = self._req_seq
         if mode_key == "day":
-            cached = self._daily_kline_mem.get(c6)
+            cached = self._daily_kline_mem.get((c6, cur_td))
             if cached:
                 self._apply_payload(cached)
         if _is_pytest() and self._custom_feed is None:
@@ -1630,7 +1641,8 @@ class FollowMultiPeriodPreviewDialog(QDialog):
         if self._closed or seq != self._req_seq or c6 != self._code or mode_key != self._chart_mode:
             return
         if mode_key == "day" and payload:
-            self._daily_kline_mem[c6] = payload
+            cur_td = self._ensure_trade_day_fresh()
+            self._daily_kline_mem[(c6, cur_td)] = payload
         self._apply_payload(payload)
 
     def _apply_payload(self, payload: Dict[str, Any]) -> None:
@@ -1880,13 +1892,14 @@ class FollowStrategyManagerDialog(QWidget):
         self._cycle_running = False
         self._replay_running = False
         self._seeded_codes: set[str] = set()
+        self._seeded_trade_day: str = ""
         self._selected_code: str = ""
         self._last_rows: List[Dict[str, Any]] = []
         self._last_signals: Dict[str, StrategySignal] = {}
         self._poll_sec: int = 2
         self._chart_days: int = 5
         self._chart_mode: str = "5d"     # 1d | 3d | 5d | 10d | 20d | day
-        self._daily_kline_mem: Dict[str, Dict[str, Any]] = {}
+        self._daily_kline_mem: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._chart_loading_keys: set[Tuple[str, str]] = set()
         self._default_col_widths: Tuple[int, ...] = (98, 62, 74, 88, 92, 62, 86, 175, 165, 86, 130, 68, 128)
         self._chart_maximized: bool = False
@@ -2158,6 +2171,14 @@ class FollowStrategyManagerDialog(QWidget):
                 self._sig_cycle_ready.emit({"rows": [], "perf": self._engine.get_latency_stats(), "alerts": []})
                 return
 
+            # 跨日早盘自动重置 _seeded_codes 与日线缓存，确保次日重新加载当日/多日分时
+            from ats.execution_follow.ramdisk_tdx_feed import _resolve_active_trade_date
+            cur_td = _resolve_active_trade_date()
+            if self._seeded_trade_day != cur_td:
+                self._seeded_trade_day = cur_td
+                self._seeded_codes.clear()
+                self._daily_kline_mem.clear()
+
             # Stage 1 & 多日分时缓存懒加载
             for c in codes:
                 d_ctx = self._feed.load_daily_context(c, full=False)
@@ -2170,7 +2191,9 @@ class FollowStrategyManagerDialog(QWidget):
                         today_d = today_bars[-1].date
                         bars = [b for b in bars if b.date != today_d] + today_bars
                     if bars:
-                        self._engine.seed_multiday_bars(c, bars)
+                        self._engine.seed_multiday_bars(
+                            c, bars, trade_date=cur_td, preserve_today_if_missing=False
+                        )
                     self._seeded_codes.add(c)
 
             # L3: TDX 批量直连 Quotes
@@ -2381,7 +2404,8 @@ class FollowStrategyManagerDialog(QWidget):
         if self._closed or not pl:
             return
         if mode_key == "day":
-            self._daily_kline_mem[code] = pl
+            from ats.execution_follow.ramdisk_tdx_feed import _resolve_active_trade_date
+            self._daily_kline_mem[(code, _resolve_active_trade_date())] = pl
         if self._selected_code == code and self._chart_mode == mode_key:
             row = next((r for r in self._last_rows if r["code"] == code), None)
             pos = self._pos_mgr.get_position(code)
@@ -2512,7 +2536,8 @@ class FollowStrategyManagerDialog(QWidget):
             self.mini_chart.set_summary_banner("")
 
         if self._chart_mode == "day":
-            cached = self._daily_kline_mem.get(c6)
+            from ats.execution_follow.ramdisk_tdx_feed import _resolve_active_trade_date
+            cached = self._daily_kline_mem.get((c6, _resolve_active_trade_date()))
             if cached:
                 self.mini_chart.set_payload(cached, cost_price=cost, inval_price=inval, period_key="day")
             key = (c6, "day")

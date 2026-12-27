@@ -2125,8 +2125,25 @@ class TideDay:
         prev_v = self.prev_avg_bar_vol
         ok = np.isfinite(prev_v) & (prev_v > 0.0)
         full_vol = float(prev_v[ok].sum(dtype=np.float64)) * 241.0 if ok.any() else 0.0
-        self._prev_mkt_full_vol_cache = full_vol
-        self._prev_mkt_full_vol_ver = self.version
+        # 兜底：盘中冷启缺乏昨日分钟缓存时，只读借用内存 DailyPositionMatrix.avg_vol_5d 作为基线
+        if full_vol <= 0.0:
+            try:
+                mod = sys.modules.get('ats.fusion.catcher_alignment')
+                eng_cls = getattr(mod, 'CatcherAlignmentEngine', None) if mod else None
+                eng = getattr(eng_cls, '_instance', None) if eng_cls else None
+                if eng is not None and getattr(eng, '_v3_dpm_day', '') == self.day:
+                    dpm = getattr(eng, '_v3_dpm', None)
+                    av5 = getattr(dpm, 'avg_vol_5d', None) if dpm is not None else None
+                    if av5 is not None and len(av5):
+                        av5_f = np.asarray(av5, dtype=np.float64)
+                        av5_ok = np.isfinite(av5_f) & (av5_f > 0.0)
+                        if av5_ok.any():
+                            full_vol = float(av5_f[av5_ok].sum(dtype=np.float64))
+            except Exception:
+                pass
+        if full_vol > 0.0:
+            self._prev_mkt_full_vol_cache = full_vol
+            self._prev_mkt_full_vol_ver = self.version
         return full_vol
 
     def _update_market_water_slot(self, t: int, day_chg: np.ndarray, day_valid: np.ndarray) -> None:

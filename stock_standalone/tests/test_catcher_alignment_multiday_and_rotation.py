@@ -2966,3 +2966,230 @@ def test_follow_multiperiod_preview_layout_persistence_and_shared_reuse(tmp_path
         s1.close()
     finally:
         fmd._SHARED_FOLLOW_PREVIEW_DIALOG = old_shared
+
+
+def test_v3_cross_day_rollover_alignment_cold_start_and_npz_cleanup(tmp_path):
+    """全面闭环测试：跨日清零、乱序不等长 DPM 精确对齐、盘中冷启静默预热、.npz 新鲜度校验与清理、Feed 跨日驱逐。"""
+    import os
+    import time
+    from types import SimpleNamespace
+    import numpy as np
+    from ats.execution_follow.ramdisk_tdx_feed import RamdiskTdxDataFeed
+    from ats.fusion.catcher_alignment import CatcherAlignmentEngine, CatcherMultiDayLedger
+    from ramdisk_governor import RamDiskStorageGovernor
+
+    # 1. 跨日清零与未开潮汐窗防污染
+    eng = CatcherAlignmentEngine(ledger=CatcherMultiDayLedger(str(tmp_path / "ledger.json"), persist_enabled=False))
+    eng._v3_day = "2026-12-24"
+    eng._v3_last_handoff_text = "🌊接替:昨日题材(88)"
+    eng._v3_stock_cache["000001"] = {"kinetic_label": "⚡引领冲关", "compact_sector": "昨日板块"}
+    eng._v3_handoff_events.append({"new_sector": "昨日题材"})
+    eng._v3_water_snap = {"wave_label": "🔥放水涨潮"}
+    prev_rev = eng.data_revision
+
+    rolled = eng.prepare_trading_day("2026-12-25")
+    assert rolled is True
+    assert eng._v3_day == "2026-12-25"
+    assert eng._v3_last_handoff_text == ""
+    assert eng._v3_stock_cache == {}
+    assert eng._v3_handoff_events == []
+    assert eng._v3_water_snap is None
+    assert eng.data_revision > prev_rev
+
+    # 2. DPM 乱序且不等长时严格按 code 对齐 + set_daily_position_matrix 递增 data_revision
+    dpm = SimpleNamespace(
+        asof_date="2026-12-25",
+        source_last_date="2026-12-24",
+        codes=("000003", "000002", "000001"),
+        avg_vol_5d=np.array([3000.0, 2000.0, 1000.0], dtype=np.float32),
+        bias20_prev_pct=np.array([3.3, 2.2, 1.1], dtype=np.float32),
+        red_circle_ok=np.array([False, False, True], dtype=bool),
+        yellow_wake_flag=np.array([False, False, False], dtype=bool),
+        plat_lo=np.array([0.0, 0.0, 9.5], dtype=np.float32),
+        trigger_break_px=np.array([0.0, 0.0, 10.5], dtype=np.float32),
+        stop_px=np.array([0.0, 0.0, 9.5], dtype=np.float32),
+        tp1_px=np.array([0.0, 0.0, 11.5], dtype=np.float32),
+    )
+    rev_before = eng.data_revision
+    eng.set_daily_position_matrix("2026-12-25", dpm, is_stale=False)
+    assert eng.data_revision > rev_before
+    aligned_av5 = eng._align_dpm_array("2026-12-25", ("000001", "999999", "000003"), "avg_vol_5d", default=0.0)
+    aligned_b20 = eng._align_dpm_array("2026-12-25", ("000001", "999999", "000003"), "bias20_prev_pct", default=0.0)
+    np.testing.assert_allclose(aligned_av5, [1000.0, 0.0, 3000.0])
+    np.testing.assert_allclose(aligned_b20, [1.1, 0.0, 3.3], atol=1e-5)
+
+    # 3. .npz 滞后或缺少三段式字段时拒用
+    assert eng._is_dpm_valid_for_day(dpm, "2026-12-25", "2026-12-24") is True
+    assert eng._is_dpm_valid_for_day(dpm, "2026-12-25", "2026-12-25") is False
+    stale_dpm = SimpleNamespace(**{**vars(dpm), "source_last_date": "2026-12-23"})
+    assert eng._is_dpm_valid_for_day(stale_dpm, "2026-12-25", "2026-12-24") is False
+    no_v3_dpm = SimpleNamespace(**{**vars(dpm), "red_circle_ok": None})
+    assert eng._is_dpm_valid_for_day(no_v3_dpm, "2026-12-25", "2026-12-24") is False
+
+    # 4. 盘中冷启动首帧落在 slot=35 时静默预热前序槽位，确保 rank 历史含 30m 前基线且不误发历史事件
+    t_slots, n_stk = 40, 6
+    codes = tuple(f"00000{i}" for i in range(1, n_stk + 1))
+    sectors = ("测试板块",)
+    prices = np.full((t_slots, n_stk), 10.0, dtype=np.float32)
+    pct = np.linspace(0.0, 3.0, t_slots, dtype=np.float32)[:, None] * np.linspace(0.2, 1.5, n_stk, dtype=np.float32)[None, :]
+    vb = pct * 0.4
+    vol = np.full((t_slots, n_stk), 1000.0, dtype=np.float32)
+    amt = vol * prices
+    frame = {
+        "day": "2026-12-25",
+        "codes": codes,
+        "names": codes,
+        "sectors": sectors,
+        "groups": (tuple(range(n_stk)),),
+        "stock_ids": np.arange(n_stk, dtype=np.int32),
+        "sector_ids": np.zeros(n_stk, dtype=np.int32),
+        "minutes": np.arange(570, 570 + t_slots, dtype=np.int32),
+        "prices": prices,
+        "day_pct_stock": pct,
+        "vwap_bias_stock": vb,
+        "volumes": vol,
+        "amounts": amt,
+        "stock_close_pos": np.full((t_slots, n_stk), 0.7, dtype=np.float32),
+        "stock_obv_strong": np.ones((t_slots, n_stk), dtype=np.uint8),
+        "latest": 35,
+    }
+    eng._v3_live_slot = -1
+    eng._v3_rank_vb_hist.clear()
+    eng._v3_emitted_kinetic.clear()
+    eng._step_v3_frame(frame, 35, "2026-12-25", emit_events=True)
+    assert eng._v3_live_slot == 35
+    assert 5 in eng._v3_rank_vb_hist  # 35 - 30 = 5 已被静默预热
+
+    # 5. RamdiskTdxDataFeed 跨日自动淘汰过期缓存键
+    feed = RamdiskTdxDataFeed()
+    feed._daily_cache[("000001", "2026-12-24", False)] = object()
+    feed._daily_cache[("000001", "2026-12-25", False)] = object()
+    feed._daily_kline_cache[("000001", "2026-12-24", 120)] = object()
+    feed._daily_kline_cache[("000001", "2026-12-25", 120)] = object()
+    feed._tdx_multiday_cache[("000001", 10, "2026-12-24")] = []
+    feed._tdx_multiday_cache[("000001", 10, "2026-12-25")] = []
+    with feed._lock:
+        feed._prune_stale_day_caches_locked("2026-12-25")
+    assert ("000001", "2026-12-24", False) not in feed._daily_cache
+    assert ("000001", "2026-12-25", False) in feed._daily_cache
+    assert ("000001", "2026-12-24", 120) not in feed._daily_kline_cache
+    assert ("000001", "2026-12-25", 120) in feed._daily_kline_cache
+    assert ("000001", 10, "2026-12-24") not in feed._tdx_multiday_cache
+    assert ("000001", 10, "2026-12-25") in feed._tdx_multiday_cache
+    feed.close()
+
+    # 6. RamdiskGovernor 自动清理前日 daily_pos_matrix_*.npz 及过期 .npz.tmp，保留今日
+    rd = tmp_path / "rd"
+    rd.mkdir()
+    old_npz = rd / "daily_pos_matrix_2026-12-24.npz"
+    today_npz = rd / "daily_pos_matrix_2026-12-25.npz"
+    old_tmp = rd / "daily_pos_matrix_2026-12-25.npz.tmp"
+    old_npz.write_bytes(b"old")
+    today_npz.write_bytes(b"today")
+    old_tmp.write_bytes(b"tmp")
+    now_ts = time.time()
+    os.utime(old_tmp, (now_ts - 900.0, now_ts - 900.0))
+
+    gov = RamDiskStorageGovernor(ramdisk_root=str(rd), sync_global_bypass=False)
+    res_npz = gov.cleanup_stale_v3_npz("2026-12-25", now=now_ts)
+    assert res_npz["removed_files"] == 2
+    assert not old_npz.exists()
+    assert not old_tmp.exists()
+    assert today_npz.exists()
+
+
+def test_v3_replay_isolation_async_dpm_rewarm_and_water_cache(tmp_path):
+    """二次审核收口验证：回放不污染当日状态机、异步底座后到静默重预热、水量不缓存0.0、早盘seed隔离昨日bar。"""
+    import time
+    from types import SimpleNamespace
+    import numpy as np
+    from ats.execution_follow.contracts import IntradayBar
+    from ats.execution_follow.feature_engine import IncrementalVWAPFeatureEngine
+    from ats.fusion.catcher_alignment import CatcherAlignmentEngine, CatcherMultiDayLedger
+    from ats.fusion.market_tide import TideDay
+
+    # 1. P1-A: 今日实盘运行态不被昨日回放 update_tide_frame / prepare_trading_day 乒乓清空
+    eng = CatcherAlignmentEngine(ledger=CatcherMultiDayLedger(str(tmp_path / "ledger.json"), persist_enabled=False))
+    t_slots, n_stk = 40, 6
+    codes = tuple(f"00000{i}" for i in range(1, n_stk + 1))
+    sectors = ("主线A",)
+    prices = np.full((t_slots, n_stk), 10.0, dtype=np.float32)
+    pct = np.linspace(0.0, 4.0, t_slots, dtype=np.float32)[:, None] * np.linspace(0.2, 1.5, n_stk, dtype=np.float32)[None, :]
+    vb = pct * 0.4
+    vol = np.full((t_slots, n_stk), 1000.0, dtype=np.float32)
+    amt = vol * prices
+    base_frame = {
+        "codes": codes,
+        "names": codes,
+        "sectors": sectors,
+        "groups": (tuple(range(n_stk)),),
+        "stock_ids": np.arange(n_stk, dtype=np.int32),
+        "sector_ids": np.zeros(n_stk, dtype=np.int32),
+        "minutes": np.arange(570, 570 + t_slots, dtype=np.int32),
+        "prices": prices,
+        "day_pct_stock": pct,
+        "vwap_bias_stock": vb,
+        "volumes": vol,
+        "amounts": amt,
+        "stock_close_pos": np.full((t_slots, n_stk), 0.7, dtype=np.float32),
+        "stock_obv_strong": np.ones((t_slots, n_stk), dtype=np.uint8),
+        "latest": 35,
+    }
+    today_frame = {**base_frame, "day": "2026-12-25"}
+    eng._step_v3_frame(today_frame, 35, "2026-12-25", emit_events=True)
+    eng._v3_emitted_kinetic.add(("2026-12-25", "000006", 2))
+    assert eng._v3_day == "2026-12-25"
+    assert eng._v3_live_slot == 35
+    assert eng._v3_warmed_with_dpm is False
+
+    # 旧日期 prepare_trading_day 与 is_replay=True update_tide_frame 均不得清空或倒退今日状态
+    assert eng.prepare_trading_day("2026-12-24") is False
+    yday_frame = {**base_frame, "day": "2026-12-24"}
+    eng.update_tide_frame(yday_frame, 20, is_replay=True, now=time.time())
+    assert eng._v3_day == "2026-12-25"
+    assert eng._v3_live_slot == 35
+    assert ("2026-12-25", "000006", 2) in eng._v3_emitted_kinetic
+
+    # 2. P1-B: 异步底座晚到后自动触发一次带真实底座的静默重预热，且保留已播键不重发
+    dpm = SimpleNamespace(
+        asof_date="2026-12-25",
+        source_last_date="2026-12-24",
+        codes=codes,
+        avg_vol_5d=np.full(n_stk, 100000.0, dtype=np.float32),
+        bias20_prev_pct=np.zeros(n_stk, dtype=np.float32),
+        red_circle_ok=np.array([False, False, False, False, False, True], dtype=bool),
+        yellow_wake_flag=np.array([False, False, False, False, False, True], dtype=bool),
+        plat_lo=np.full(n_stk, 9.5, dtype=np.float32),
+        trigger_break_px=np.full(n_stk, 10.5, dtype=np.float32),
+        stop_px=np.full(n_stk, 9.5, dtype=np.float32),
+        tp1_px=np.full(n_stk, 11.5, dtype=np.float32),
+    )
+    eng.set_daily_position_matrix("2026-12-25", dpm, is_stale=False)
+    assert eng._v3_need_rewarm is True
+    _h, k_evts = eng._step_v3_frame(today_frame, 35, "2026-12-25", emit_events=True)
+    assert eng._v3_need_rewarm is False
+    assert eng._v3_warmed_with_dpm is True
+    assert eng._v3_live_slot == 35
+    assert ("2026-12-25", "000006", 2) in eng._v3_emitted_kinetic
+    assert not any(e.get("code") == "000006" and e.get("kind") == "V3_K2_CHARGE" for e in k_evts)
+
+    # 3. P2-A: TideDay._prev_market_full_vol() 绝不缓存 0.0
+    members = {c: (c, "主线A") for c in codes}
+    td = TideDay("2026-12-25", members, "2026-12-25")
+    assert td._prev_market_full_vol() == 0.0
+    assert not np.isfinite(td._prev_mkt_full_vol_cache)
+    td.prev_avg_bar_vol[:] = 100.0
+    assert td._prev_market_full_vol() > 0.0
+
+    # 4. P2-C: 次日早盘尚无当日 1m bar 时，seed_multiday_bars 显式传 trade_date 不把昨日 bar 塞入 today_bars
+    fe = IncrementalVWAPFeatureEngine()
+    yday_bars = [
+        IntradayBar(ts=1766540000.0 + i * 60.0, date="2026-12-24", hhmm=f"10:{i:02d}", open=10.0, high=10.1, low=9.9, close=10.05, volume=1000.0, amount=10050.0)
+        for i in range(5)
+    ]
+    fe.seed_multiday_bars("000001", yday_bars, trade_date="2026-12-25", preserve_today_if_missing=False)
+    buf = fe._buffers["000001"]
+    assert buf.trade_date == "2026-12-25"
+    assert len(buf.today_bars) == 0
+    assert buf.cum_bar_vol == 0.0
+    assert len(buf.hist_bars) == 5

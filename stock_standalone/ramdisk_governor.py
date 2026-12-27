@@ -39,6 +39,7 @@ LEVEL_NAMES: Dict[int, str] = {
 _HASH_DIR_RE = re.compile(r"^[0-9a-f]{16}$", re.IGNORECASE)
 _DAY_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_|\.)")
 _HOT_POOL_DAY_RE = re.compile(r"^hot_pool_(\d{4}-\d{2}-\d{2})\.")
+_DPM_NPZ_DAY_RE = re.compile(r"^daily_pos_matrix_(\d{4}-\d{2}-\d{2})\.npz(?:\.tmp)?$")
 _MB = 1024.0 * 1024.0
 
 
@@ -258,9 +259,11 @@ class RamDiskStorageGovernor:
             "cleaned_orphan_dirs": 0,
             "cleaned_temp_entries": 0,
             "cleaned_hot_pool_files": 0,
+            "cleaned_v3_npz_files": 0,
             "rotated_segments": 0,
             "alerts_emitted": 0,
         }
+        self._last_npz_cleanup_day: str = ""
         self._last_actions: Dict[str, Any] = {}
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -500,6 +503,42 @@ class RamDiskStorageGovernor:
 
         return stats
 
+    def cleanup_stale_v3_npz(
+        self,
+        today: str,
+        *,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """清理 RAMDisk 根目录中过期的前日 daily_pos_matrix_*.npz 及残留 .npz.tmp 文件。"""
+        now_ts = float(time.time() if now is None else now)
+        stats: Dict[str, Any] = {"removed_files": 0, "freed_bytes": 0}
+        if not self._ramdisk_root or not os.path.isdir(self._ramdisk_root):
+            return stats
+        try:
+            with os.scandir(self._ramdisk_root) as it:
+                for entry in it:
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        m = _DPM_NPZ_DAY_RE.match(entry.name)
+                        if not m:
+                            continue
+                        file_day = m.group(1)
+                        is_tmp = entry.name.endswith(".tmp")
+                        st = entry.stat(follow_symlinks=False)
+                        age = max(0.0, now_ts - float(st.st_mtime))
+                        should_rm = (file_day < today) or (is_tmp and age >= 600.0)
+                        if not should_rm:
+                            continue
+                        os.remove(entry.path)
+                        stats["removed_files"] += 1
+                        stats["freed_bytes"] += int(st.st_size)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return stats
+
     def cleanup_stale_temp(
         self,
         temp_dir: Optional[str] = None,
@@ -615,7 +654,17 @@ class RamDiskStorageGovernor:
             "rotated": 0,
             "shadow": {},
             "temp": {},
+            "v3_npz": {},
         }
+
+        if self._last_npz_cleanup_day != today_str or new_level >= LEVEL_WARN:
+            npz_res = self.cleanup_stale_v3_npz(today_str, now=now_ts)
+            self._last_npz_cleanup_day = today_str
+            actions["v3_npz"] = npz_res
+            npz_freed = int(npz_res.get("freed_bytes", 0))
+            with self._lock:
+                self._totals["freed_bytes"] += npz_freed
+                self._totals["cleaned_v3_npz_files"] += int(npz_res.get("removed_files", 0))
 
         if new_level >= LEVEL_HIGH and self._sync_global_bypass:
             try:

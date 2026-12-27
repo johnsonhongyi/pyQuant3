@@ -473,8 +473,24 @@ class RamdiskTdxDataFeed:
         self._pkl_sig: Optional[Tuple[str, float, int]] = None
         self._pkl_data: Dict[str, Any] = {}
         self._h5_bars_cache: Dict[Tuple[str, str], List[IntradayBar]] = {}
+        self._cache_prune_day: str = ""
         self._last_tdx_error: str = ""
         self._enrich_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="FollowTddEnrich")
+
+    def _prune_stale_day_caches_locked(self, cur_day: str) -> None:
+        """跨日自动驱逐历史日期缓存键，防止 24×7 长期运行内存缓慢增长。"""
+        d_s = str(cur_day or "")[:10]
+        if not d_s or d_s <= self._cache_prune_day:
+            return
+        self._cache_prune_day = d_s
+        for k in [k for k in self._daily_cache if str(k[1]) < d_s]:
+            self._daily_cache.pop(k, None)
+        for k in [k for k in self._daily_kline_cache if str(k[1]) < d_s]:
+            self._daily_kline_cache.pop(k, None)
+        for k in [k for k in self._tdx_multiday_cache if str(k[2]) < d_s]:
+            self._tdx_multiday_cache.pop(k, None)
+        if len(self._h5_bars_cache) > 64:
+            self._h5_bars_cache.clear()
 
     def close(self) -> None:
         try:
@@ -500,6 +516,7 @@ class RamdiskTdxDataFeed:
         day_key = asof_date or datetime.datetime.now().strftime("%Y-%m-%d")
         cache_key = (c6, day_key, bool(full))
         with self._lock:
+            self._prune_stale_day_caches_locked(day_key)
             if not full:
                 # 优先返回后台 Stage 2 已补齐的 full=True 384 列上下文，防止被 fastohlc 覆盖回退
                 hit_full = self._daily_cache.get((c6, day_key, True))
@@ -957,6 +974,7 @@ class RamdiskTdxDataFeed:
         req_dl = max(30, int(dl))
         ckey = (c6, today_s, req_dl)
         with self._lock:
+            self._prune_stale_day_caches_locked(today_s)
             df_raw = self._daily_kline_cache.get(ckey)
 
         if df_raw is None:

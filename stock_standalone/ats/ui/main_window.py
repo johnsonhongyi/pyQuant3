@@ -2026,6 +2026,8 @@ class ATSMainWindow(QMainWindow):
             self._launch_alert_timer.setInterval(3000 if market_active else 60000)
             self._launch_alert_timer.timeout.connect(self._poll_fusion_launch_alerts)
             self._launch_alert_timer.start()
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                QTimer.singleShot(2000, self._startup_prepare_v3_trading_day)
         except Exception:
             logger.exception("[ATS] 融合梯度提示计时器初始化失败")
         try:
@@ -2139,6 +2141,21 @@ class ATSMainWindow(QMainWindow):
         if self.is_auto_refresh_enabled:
             self.update_timer.start(60000)
 
+    def _startup_prepare_v3_trading_day(self):
+        """启动 2s 后自动触发当日 V3 底座预热，覆盖盘前/盘中/异常崩溃重启。"""
+        if getattr(self, "_is_closing", False) or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            import datetime as _dt
+            now_dt = _dt.datetime.now()
+            if cct.get_trade_date_status() and (now_dt.hour * 100 + now_dt.minute) >= 850:
+                today_key = now_dt.strftime("%Y-%m-%d")
+                self._v3_preopen_prepared_day = today_key
+                from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                CatcherAlignmentEngine.get_instance().prepare_trading_day(today_key)
+        except Exception:
+            logger.debug("[ATS] 启动预热 V3 交易日底座跳过", exc_info=True)
+
     def _poll_fusion_launch_alerts(self):
         """主线程轻量增量轮询；非交易时段自动降频至 60s 并跳过磁盘/引擎空转。"""
         if getattr(self, "_is_closing", False):
@@ -2152,9 +2169,15 @@ class ATSMainWindow(QMainWindow):
             try:
                 import datetime as _dt
                 now_dt = _dt.datetime.now()
-                if cct.get_trade_date_status() and (now_dt.hour > 15 or (now_dt.hour == 15 and now_dt.minute >= 5)):
+                if cct.get_trade_date_status():
                     today_key = now_dt.strftime("%Y-%m-%d")
-                    if getattr(self, "_post_close_reports_exported_day", "") != today_key:
+                    hhmm = now_dt.hour * 100 + now_dt.minute
+                    # 早盘 08:50~09:30（覆盖 08:45~09:15 清算后至开盘）自动触发跨日清零与 V3 底座预热
+                    if 850 <= hhmm < 930 and getattr(self, "_v3_preopen_prepared_day", "") != today_key:
+                        self._v3_preopen_prepared_day = today_key
+                        from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                        CatcherAlignmentEngine.get_instance().prepare_trading_day(today_key)
+                    elif hhmm >= 1505 and getattr(self, "_post_close_reports_exported_day", "") != today_key:
                         self._post_close_reports_exported_day = today_key
                         self._trigger_post_close_exports_async(today_key)
             except Exception:
