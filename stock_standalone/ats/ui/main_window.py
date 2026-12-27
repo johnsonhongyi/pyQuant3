@@ -2641,6 +2641,12 @@ class ATSMainWindow(QMainWindow):
         self.btn_follow_strategy.clicked.connect(self.open_follow_strategy_manager)
         toolbar.addWidget(self.btn_follow_strategy)
 
+        self.btn_crypto_tide_v3 = QPushButton("🪙加密V3")
+        self.btn_crypto_tide_v3.setToolTip("打开独立 24×7 数字货币潮汐钟摆 V3 全自动模拟交易与诊断系统（可独立运行 · 磁吸后台 · Zstd压缩持久化）")
+        self.btn_crypto_tide_v3.setStyleSheet("QPushButton { background-color: #3a2a14; color: #fbbf24; font-weight: bold; border: 1px solid #f59e0b; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #f59e0b; color: #000; }")
+        self.btn_crypto_tide_v3.clicked.connect(self.open_crypto_tide_v3_dialog)
+        toolbar.addWidget(self.btn_crypto_tide_v3)
+
         self.btn_ipc_tester = QPushButton("IPC🛠️")
         self.btn_ipc_tester.setToolTip("打开 IPC 数据流与指标全功能图形化测试诊断中心 (可测试全量同步/信令/衍生指标/条件1评估)")
         self.btn_ipc_tester.setStyleSheet("QPushButton { background-color: #1a2a3a; color: #5bc0de; font-weight: bold; border: 1px solid #46b8da; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #46b8da; color: #000; }")
@@ -7824,6 +7830,7 @@ class ATSMainWindow(QMainWindow):
             QTimer.singleShot(1900, self._restore_market_tide_on_startup)
             QTimer.singleShot(2100, self._restore_command_center_on_startup)
             QTimer.singleShot(2300, self._restore_follow_strategy_on_startup)
+            QTimer.singleShot(2500, self._restore_crypto_tide_v3_on_startup)
         if self._ipo_detector_enabled and not getattr(
             self, '_ipo_detector_autostart_scheduled', False
         ):
@@ -9118,6 +9125,15 @@ class ATSMainWindow(QMainWindow):
                     fs_dlg._feed.close()
             except Exception as e:
                 print(f"[ATSMainWindow] Error closing follow strategy dialog on close: {e}")
+
+        ct_dlg = getattr(self, '_crypto_tide_v3_dlg', None)
+        if ct_dlg and not isdeleted(ct_dlg):
+            try:
+                ct_dlg._closing_with_ats = True
+                ct_dlg.shutdown_service(preserve_open_state=True)
+                ct_dlg.close()
+            except Exception as e:
+                print(f"[ATSMainWindow] Error closing crypto tide v3 dialog on close: {e}")
                 
         try:
             import ats.ui.multi_period_dialog as mpd
@@ -9999,6 +10015,22 @@ class ATSMainWindow(QMainWindow):
         except Exception as exc:
             logger.warning(f"实盘跟单策略管理器自动恢复失败: {exc}")
 
+    def _restore_crypto_tide_v3_on_startup(self):
+        if getattr(self, '_crypto_tide_v3_startup_checked', False) or getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return
+        if getattr(self, '_close_requested', False):
+            QTimer.singleShot(250, self._restore_crypto_tide_v3_on_startup)
+            return
+        self._crypto_tide_v3_startup_checked = True
+        if getattr(self, '_crypto_tide_v3_dlg', None) is not None:
+            return
+        try:
+            from crypto_tide_v3.ui.main_dialog import should_auto_open_crypto_tide_v3
+            if should_auto_open_crypto_tide_v3():
+                self.open_crypto_tide_v3_dialog(cold_start=True)
+        except Exception as exc:
+            logger.warning(f"数字货币潮汐钟摆 V3 自动恢复失败: {exc}")
+
     def open_command_center(self, cold_start: bool = False):
         """调起【🎯 实盘决策与持仓作战总台】（系统级独立窗口 · 完整磁吸与把手实时统计）。"""
         if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
@@ -10103,6 +10135,19 @@ class ATSMainWindow(QMainWindow):
         """打开/激活【🌐 全球外盘与热点情绪看板】独立自适应窗口 (不影响主界面原有布局)"""
         from ats.ui.global_market_dialog import open_global_market_dialog
         open_global_market_dialog(parent_window=self)
+
+    def open_crypto_tide_v3_dialog(self, cold_start: bool = False):
+        """打开/激活【🪙 数字货币潮汐钟摆 V3】独立 24×7 全自动模拟交易与诊断系统。"""
+        if getattr(self, '_is_closing', False) or getattr(self, '_is_exiting', False):
+            return None
+        try:
+            from crypto_tide_v3.ui.main_dialog import open_crypto_tide_v3_dialog
+            dlg = open_crypto_tide_v3_dialog(parent_window=self, cold_start=cold_start)
+            self._crypto_tide_v3_dlg = dlg
+            return dlg
+        except Exception as exc:
+            logger.warning(f"数字货币潮汐钟摆 V3 打开失败: {exc}")
+            return None
 
     def open_multi_period_tester(self):
         """[NEW] 打开/切换多周期联动策略筛选器 (优先检测内部调用，其次检测外部 MultiPeriodTester.exe/脚本)"""
