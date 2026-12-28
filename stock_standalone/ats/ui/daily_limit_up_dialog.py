@@ -431,6 +431,16 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
 
     def _on_clock_tick(self):
         """实盘时钟巡检：若处于【自动实盘跟随】且跨越了时间窗口，自动无缝平滑切片"""
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms, get_power_mode as _pmb_mode
+            pmode = _pmb_mode()
+            desired_ms = 5000 if pmode == "trading" else (30000 if pmode == "standby" else 120000)
+            if self._clock_tick_timer.interval() != desired_ms:
+                self._clock_tick_timer.setInterval(desired_ms)
+            if pmode == "deep_low_power":
+                return
+        except Exception:
+            pass
         raw_slice = self.combo_time_slice.currentText() if hasattr(self, "combo_time_slice") else ""
         if "自动实盘跟随" in raw_slice:
             from ats.limit_up_engine import get_live_time_slice_name

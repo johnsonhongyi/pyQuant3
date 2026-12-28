@@ -1981,7 +1981,15 @@ class CapitalDragonEngine:
                     except Exception as exc:
                         logger.debug("Market summary refresh failed: %s", exc)
                     _in_day_window = 910 <= _hm_now <= 1510
-                    if is_trading or _in_day_window or not self.peek_market_summary():
+                    _in_deep_low = False
+                    try:
+                        from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                        _in_deep_low = (not is_trading) and _pmb_is_low()
+                    except Exception:
+                        _in_deep_low = False
+                    if _in_deep_low and self.peek_market_summary():
+                        next_refresh = time.monotonic() + max(300.0, cur_intv)
+                    elif is_trading or _in_day_window or not self.peek_market_summary():
                         next_refresh = time.monotonic() + (cur_intv if is_trading else max(60.0, cur_intv))
                     else:
                         next_refresh = time.monotonic() + max(300.0, cur_intv)

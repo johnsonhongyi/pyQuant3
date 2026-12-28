@@ -965,6 +965,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 milliseconds = min(milliseconds, 60000)
         if self._is_docked_background():
             milliseconds = max(milliseconds, self._docked_poll_interval_ms())
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            if _pmb_is_low():
+                milliseconds = max(milliseconds, 180000)
+        except Exception:
+            pass
         self.timer.setInterval(max(1000, min(milliseconds, 2_147_483_647)))
 
     def _interval_changed(self):
@@ -1940,6 +1946,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         return False
 
     def _check_market(self):
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            desired_day_ms = int(_pmb_ms(1000, 15000, 60000))
+            if self.day_timer.interval() != desired_day_ms:
+                self.day_timer.setInterval(desired_day_ms)
+        except Exception:
+            pass
         rolled_over = self._check_day()
         if not self._nonstocks and self._has_selection():
             signal = self._result

@@ -6539,6 +6539,12 @@ class MarketTideDialog(QDialog):
             and not self._is_market_active()
             and not (hasattr(self, 'play') and self.play.isChecked())
         ):
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                if _pmb_is_low():
+                    return 180000
+            except Exception:
+                pass
             return 60000
         if self.is_hidden_state and not self._stock_catch_visible():
             return self._docked_refresh_interval_ms()

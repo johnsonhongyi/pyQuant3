@@ -1964,9 +1964,14 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
         is_trading, session_desc = is_trading_time()
         # Allow one off-hours cache initialization, but do not retry a failed
         # initialization every 3 seconds while the market is closed.
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            _in_deep_low = (not is_trading) and _pmb_is_low()
+        except Exception:
+            _in_deep_low = False
         desired_interval_ms = (
             (max(1000, int(fetcher.get_recommended_interval_ms())) if fetcher else 5000)
-            if is_trading else 60000
+            if is_trading else (180000 if _in_deep_low else 60000)
         )
         if self.ui_refresh_timer.interval() != desired_interval_ms:
             self.ui_refresh_timer.setInterval(desired_interval_ms)

@@ -1692,6 +1692,19 @@ class StockCatchDialog(QDialog):
 
     def _on_opp_timer_tick(self):
         # 仅做轻量版本号比对：引擎数据未推进（与底层刷新周期对齐）时零计算、零重建
+        try:
+            from power_mode_bridge import get_power_mode as _pmb_mode
+            pmode = _pmb_mode()
+            if pmode == "deep_low_power":
+                desired = 120000
+            elif self.isVisible():
+                desired = 3000
+            else:
+                desired = 10000
+            if self._opp_live_timer.interval() != desired:
+                self._opp_live_timer.setInterval(desired)
+        except Exception:
+            pass
         if not (self._is_active_or_docked() and self.opportunity_button.isChecked()):
             return
         from ats.fusion.catcher_alignment import CatcherAlignmentEngine

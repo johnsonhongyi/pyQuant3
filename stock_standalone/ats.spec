@@ -82,7 +82,7 @@ a = Analysis(
     'ats.fusion.hot_pool_alerts', 'ats.fusion.tide_alerts', 'ats.fusion.launch_alerts',
                     'ats.ui.market_tide_dialog', 'ats.ui.market_tide_multiday', 'ats.ui.market_tide_stock_catch',
                     'ats.ui.catcher_stock_detail_dialog', 'ats.ui.hot_pool_presenter',
-                    'zstandard', 'ramdisk_governor', 'ats.fusion.shadow_compression', 'ats.signal_convergence_hub',
+                    'zstandard', 'ramdisk_governor', 'power_mode_bridge', 'ats.fusion.shadow_compression', 'ats.signal_convergence_hub',
                     'ats.fusion.tide_exhaustion_sprint', 'ats.fusion.tide_main_uptrend',
                     ] + tk_hiddenimports + yaml_hiddenimports,
     hookspath=[],

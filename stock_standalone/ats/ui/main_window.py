@@ -2156,13 +2156,23 @@ class ATSMainWindow(QMainWindow):
         except Exception:
             logger.debug("[ATS] 启动预热 V3 交易日底座跳过", exc_info=True)
 
+    def _power_mode(self) -> str:
+        """返回当前三态电源模式：trading / standby / deep_low_power。"""
+        try:
+            from power_mode_bridge import get_power_mode as _pmb_mode
+            return _pmb_mode(is_trading_fn=self._is_market_session_active)
+        except Exception:
+            return "trading" if self._is_market_session_active() else "standby"
+
     def _poll_fusion_launch_alerts(self):
-        """主线程轻量增量轮询；非交易时段自动降频至 60s 并跳过磁盘/引擎空转。"""
+        """主线程轻量增量轮询；非交易时段自动降频至 60s/180s 并跳过磁盘/引擎空转。"""
         if getattr(self, "_is_closing", False):
             return
-        market_active = self._is_market_session_active()
+        pmode_fn = getattr(self, "_power_mode", None)
+        pmode = pmode_fn() if callable(pmode_fn) else "standby"
+        market_active = (pmode == "trading")
         timer = getattr(self, "_launch_alert_timer", None)
-        desired_interval = 3000 if market_active else 60000
+        desired_interval = 3000 if market_active else (60000 if pmode == "standby" else 180000)
         if timer is not None and timer.interval() != desired_interval:
             timer.setInterval(desired_interval)
         if not market_active:
@@ -3884,9 +3894,23 @@ class ATSMainWindow(QMainWindow):
         from datetime import datetime
 
         now_dt = datetime.now()
-        market_active = self._is_market_session_active()
-        near_announce_slot = (now_dt.hour == 12 and now_dt.minute >= 58) or (now_dt.hour == 14 and now_dt.minute >= 59)
-        desired_interval = 1000 if (market_active or near_announce_slot) else 60000
+        pmode_fn = getattr(self, "_power_mode", None)
+        pmode = pmode_fn() if callable(pmode_fn) else "standby"
+        market_active = (pmode == "trading")
+        is_trade_day = False
+        try:
+            is_trade_day = bool(cct.get_trade_date_status())
+        except Exception:
+            is_trade_day = False
+        near_announce_slot = is_trade_day and (
+            (now_dt.hour == 12 and now_dt.minute >= 58) or (now_dt.hour == 14 and now_dt.minute >= 59)
+        )
+        if market_active or near_announce_slot:
+            desired_interval = 1000
+        elif pmode == "standby":
+            desired_interval = 60000
+        else:
+            desired_interval = 120000
         if self._status_clock_timer.interval() != desired_interval:
             self._status_clock_timer.setInterval(desired_interval)
 
@@ -3896,16 +3920,17 @@ class ATSMainWindow(QMainWindow):
         else:
             t_str = "--:--:--"
 
+        low_tag = "  |  🌙 低功耗呼吸" if pmode == "deep_low_power" else ""
         if getattr(self, "is_auto_refresh_enabled", False):
             if self._next_auto_refresh_time is None or self._next_auto_refresh_time <= now:
                 self._next_auto_refresh_time = now + 60.0
             
             rem_sec = max(0, int(self._next_auto_refresh_time - now))
             next_str = datetime.fromtimestamp(self._next_auto_refresh_time).strftime("%H:%M:%S")
-            self.lbl_data_time_status.setText(f"🕒 数据更新: {t_str}  |  🔄 下次自动刷新: {next_str} ({rem_sec}s)")
+            self.lbl_data_time_status.setText(f"🕒 数据更新: {t_str}  |  🔄 下次自动刷新: {next_str} ({rem_sec}s){low_tag}")
             self.lbl_data_time_status.setStyleSheet("color: #00ff88; font-weight: bold; font-size: 9pt; padding-right: 8px;")
         else:
-            self.lbl_data_time_status.setText(f"🕒 数据更新: {t_str}  |  🔄 自动刷新: 已关闭 (等待TK推送)")
+            self.lbl_data_time_status.setText(f"🕒 数据更新: {t_str}  |  🔄 自动刷新: 已关闭 (等待TK推送){low_tag}")
             self.lbl_data_time_status.setStyleSheet("color: #8e8e93; font-weight: bold; font-size: 9pt; padding-right: 8px;")
 
         if market_active:
@@ -5124,7 +5149,7 @@ class ATSMainWindow(QMainWindow):
                 self._listener_started = True
                 self._ipc_subscription_timer = QTimer(self)
                 self._ipc_subscription_timer.timeout.connect(self._maintain_ipc_subscription)
-                self._ipc_subscription_timer.start(30000)
+                self._ipc_subscription_timer.start(120000 if self._power_mode() == "deep_low_power" else 30000)
             except Exception as e:
                 print(f"[ATSMainWindow] start_realtime_listener 失败: {e}")
 
@@ -5536,7 +5561,9 @@ class ATSMainWindow(QMainWindow):
             self._apply_linkage_quotes(linkage_quotes)
         ipc_timer = getattr(self, '_ipc_frame_timer', None)
         if ipc_timer is not None:
-            desired_ipc_ms = 250 if (frame is not None or self._is_market_session_active()) else 2000
+            pmode_fn = getattr(self, "_power_mode", None)
+            _pmode_ipc = pmode_fn() if callable(pmode_fn) else "standby"
+            desired_ipc_ms = 250 if (frame is not None or _pmode_ipc == "trading") else (2000 if _pmode_ipc == "standby" else 10000)
             if ipc_timer.interval() != desired_ipc_ms:
                 ipc_timer.setInterval(desired_ipc_ms)
 
@@ -7469,7 +7496,9 @@ class ATSMainWindow(QMainWindow):
         now = time.localtime()
         hms = now.tm_hour * 10000 + now.tm_min * 100 + now.tm_sec
         is_trading = is_trading and now.tm_wday < 5 and 93000 <= hms <= 150500
-        desired_interval = 4000 if is_trading else 60000
+        pmode_fn = getattr(self, "_power_mode", None)
+        pmode_nd = pmode_fn() if callable(pmode_fn) else "standby"
+        desired_interval = 4000 if is_trading else (60000 if pmode_nd == "standby" else 180000)
         if self._next_day_watch_timer.interval() != desired_interval:
             self._next_day_watch_timer.setInterval(desired_interval)
         if not is_trading:
@@ -9423,7 +9452,9 @@ class ATSMainWindow(QMainWindow):
             return
         market_active = self._is_market_session_active()
         hb_timer = getattr(self, '_linkage_heartbeat_timer', None)
-        desired_hb_ms = 30000 if market_active else 300000
+        pmode_fn = getattr(self, "_power_mode", None)
+        _pmode_hb = pmode_fn() if callable(pmode_fn) else "standby"
+        desired_hb_ms = 30000 if market_active else (120000 if _pmode_hb == "standby" else 300000)
         if hb_timer is not None and hb_timer.interval() != desired_hb_ms:
             hb_timer.setInterval(desired_hb_ms)
         # 若 TK 管道已被证实不可达且距离上次尝试不足 30s，跳过心跳排队，避免无效工作与队列膨胀
@@ -9462,7 +9493,12 @@ class ATSMainWindow(QMainWindow):
         stop_event = getattr(self, '_linkage_receipt_stop', None)
         while stop_event is not None and not stop_event.is_set():
             try:
-                payload = self._linkage_receipt_queue.get(timeout=2.0)
+                try:
+                    from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                    _rcpt_wait = _pmb_sec(2.0, 5.0, 15.0)
+                except Exception:
+                    _rcpt_wait = 2.0
+                payload = self._linkage_receipt_queue.get(timeout=_rcpt_wait)
             except queue.Empty:
                 continue
 
@@ -9512,8 +9548,10 @@ class ATSMainWindow(QMainWindow):
 
     def _poll_favorites_loop(self):
         try:
-            # 盘中 15s 兜底轮询 (已有 change_listener 事件监听驱动，无需 500ms 高频空转)
-            desired_interval = 15000 if self._is_market_session_active() else 60000
+            # 盘中 15s 兜底轮询，standby 60s，低功耗 180s
+            pmode_fn = getattr(self, "_power_mode", None)
+            _pmode_fav = pmode_fn() if callable(pmode_fn) else "standby"
+            desired_interval = 15000 if _pmode_fav == "trading" else (60000 if _pmode_fav == "standby" else 180000)
             if self._favorites_poll_timer.interval() != desired_interval:
                 self._favorites_poll_timer.setInterval(desired_interval)
             from global_favorites import GlobalFavoriteManager
@@ -9977,7 +10015,11 @@ class ATSMainWindow(QMainWindow):
             now_v = time.time()
             is_active = _is_active_ledger_window(now_v)
             timer = getattr(self, '_ledger_maintenance_timer', None)
-            desired_ms = 30000 if is_active else 300000
+            if is_active:
+                desired_ms = 30000
+            else:
+                pmode_fn = getattr(self, "_power_mode", None)
+                desired_ms = 600000 if (pmode_fn() if callable(pmode_fn) else "standby") == "deep_low_power" else 300000
             if timer is not None and timer.interval() != desired_ms:
                 timer.setInterval(desired_ms)
             if getattr(self, '_ledger_startup_maint_done', False):

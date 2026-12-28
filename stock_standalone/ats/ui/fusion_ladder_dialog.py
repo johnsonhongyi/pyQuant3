@@ -3982,6 +3982,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
     def _check_and_auto_settle_closing(self) -> None:
         """盘后自动执行设计的自动持久化及上下文功能，每日自动更新上下文，无需反复重启"""
         try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            _desired_settle_ms = int(_pmb_ms(15000, 30000, 180000))
+            if hasattr(self, "_closing_settle_timer") and self._closing_settle_timer.interval() != _desired_settle_ms:
+                self._closing_settle_timer.setInterval(_desired_settle_ms)
+        except Exception:
+            pass
+        try:
             now_dt = datetime.datetime.now()
             t_str = now_dt.strftime("%H:%M:%S")
             cur_today, is_trade_day, last_trade_day = get_effective_ats_trade_date(now_dt)
@@ -5359,6 +5366,13 @@ class FusionLadderDialog(QWidget, WindowMixin):
         trading = FusionLadderDialog._is_trading_window(self)
         from ats.fusion.hot_pool_feed import refresh_interval
         interval = max(1, int(refresh_interval(trading) * 1000))
+        if not trading:
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                if _pmb_is_low():
+                    interval = max(interval, 180000)
+            except Exception:
+                pass
         timer = getattr(self, "_hot_pool_timer", None)
         if timer is not None and timer.interval() != interval:
             timer.setInterval(interval)
@@ -5373,6 +5387,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
 
     def _auto_refresh_live(self) -> None:
         """定时静默刷新：只有影子文件真的变了才重绘，避免无谓重建表格。"""
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms, is_deep_low_power as _pmb_is_low
+            desired_live = int(_pmb_ms(30000, 60000, 180000))
+            if hasattr(self, "_live_timer") and self._live_timer.interval() != desired_live:
+                self._live_timer.setInterval(desired_live)
+            if _pmb_is_low() and getattr(self, "_live_sig", None) is not None:
+                return
+        except Exception:
+            pass
         if (getattr(self, "_is_closing", False) or not self.isVisible() or self.isMinimized()
                 or getattr(self, "is_hidden_state", False)):
             return
@@ -6800,6 +6823,15 @@ class FusionLadderDialog(QWidget, WindowMixin):
             self.lbl_paper_status.setText(message)
 
     def _refresh_cross_day_if_visible(self) -> None:
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms, is_deep_low_power as _pmb_is_low
+            desired_follow = int(_pmb_ms(30000, 60000, 180000))
+            if hasattr(self, "_follow_timer") and self._follow_timer.interval() != desired_follow:
+                self._follow_timer.setInterval(desired_follow)
+            if _pmb_is_low():
+                return
+        except Exception:
+            pass
         if self.isVisible() and self.tabs.currentIndex() in (7, 8):
             self._start_cross_day(self.cmb_day.currentText().strip() or today_str())
 

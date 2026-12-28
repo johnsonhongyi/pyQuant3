@@ -380,6 +380,7 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=ats.ui.hot_pool_presenter ^
     --include-module=zstandard ^
     --include-module=ramdisk_governor ^
+    --include-module=power_mode_bridge ^
     --include-module=ats.fusion.shadow_compression ^
     --include-module=ats.fusion.tide_exhaustion_sprint ^
     --include-module=ats.fusion.tide_main_uptrend ^

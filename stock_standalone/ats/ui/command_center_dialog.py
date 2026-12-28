@@ -578,7 +578,7 @@ class CommandCenterDialog(QWidget):
 
         self._timer = QTimer(self)
         self._timer.setInterval(10000)
-        self._timer.timeout.connect(self.refresh_async)
+        self._timer.timeout.connect(self._on_periodic_refresh)
         self._conv_fast_timer = QTimer(self)
         self._conv_fast_timer.setInterval(2000)
         self._conv_fast_timer.timeout.connect(self._refresh_convergence_fast)
@@ -1036,6 +1036,23 @@ class CommandCenterDialog(QWidget):
             vbar.setValue(int(state.get("v") or 0))
         if hbar is not None:
             hbar.setValue(int(state.get("h") or 0))
+
+    def _on_periodic_refresh(self) -> None:
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms, is_deep_low_power as _pmb_is_low
+            docked = bool(getattr(self, "is_hidden_state", False))
+            desired_ms = (
+                self._docked_refresh_interval_ms()
+                if docked
+                else int(_pmb_ms(10000, 30000, 180000))
+            )
+            if hasattr(self, "_timer") and self._timer.interval() != desired_ms:
+                self._timer.setInterval(desired_ms)
+            if _pmb_is_low() and self._last_payload:
+                return
+        except Exception:
+            pass
+        self.refresh_async()
 
     # ── 异步数据收集（绝不在 Qt 主线程做阻塞 IO）──
     def refresh_async(self, force_regime: bool = False) -> None:
@@ -1536,6 +1553,15 @@ class CommandCenterDialog(QWidget):
             return
         if self._conv_tab_index >= 0 and self.bottom_tabs.currentIndex() != self._conv_tab_index:
             return
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms, is_deep_low_power as _pmb_is_low
+            desired_fast = int(_pmb_ms(2000, 10000, 60000))
+            if hasattr(self, "_conv_fast_timer") and self._conv_fast_timer.interval() != desired_fast:
+                self._conv_fast_timer.setInterval(desired_fast)
+            if _pmb_is_low() and self._last_payload:
+                return
+        except Exception:
+            pass
         hub = self._get_convergence_hub()
         if hub is None:
             return
@@ -2166,6 +2192,12 @@ class CommandCenterDialog(QWidget):
 
     @staticmethod
     def _docked_refresh_interval_ms() -> int:
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            if _pmb_is_low():
+                return 180000
+        except Exception:
+            pass
         try:
             from JohnsonUtil import commonTips as cct
             sec = float(getattr(cct, "duration_sleep_time", getattr(getattr(cct, "CFG", None), "duration_sleep_time", 30)) or 30)
