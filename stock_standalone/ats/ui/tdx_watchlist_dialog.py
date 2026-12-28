@@ -632,6 +632,14 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.velocity_mode.setToolTip('TDX 涨速周期。15/30/60 分钟按交易分段，60 秒使用同一交易时段的实际报价。')
         bar.addWidget(QLabel('涨速'))
         bar.addWidget(self.velocity_mode)
+        self.exit_voice_enabled = QCheckBox('🔊播报')
+        self.exit_voice_enabled.setToolTip(
+            '开启后对已勾选自选板块（如 099/090）实时播报次日不及预期出局、破昨低止损及放量破3V信号（默认开启并持久化）。'
+        )
+        self.exit_voice_enabled.setChecked(config.get('tdx_watchlist_exit_voice_enabled', True) is not False)
+        bar.addWidget(self.exit_voice_enabled)
+        self._watchlist_broadcast_fired = set()
+        self._watchlist_broadcast_day = ''
         self.chk_on_top = QCheckBox('置顶 (T)')
         self.chk_on_top.setChecked(self.stays_on_top)
         self.chk_on_top.toggled.connect(self._top_changed)
@@ -735,6 +743,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.filter_enabled.toggled.connect(self._filter_toggled)
         self.tdx_quotes_enabled.toggled.connect(self._tdx_quotes_toggled)
         self.velocity_mode.currentIndexChanged.connect(self._velocity_changed)
+        self.exit_voice_enabled.toggled.connect(self._exit_voice_toggled)
         self.interval.currentIndexChanged.connect(self._interval_changed)
         self.instrument_tabs.currentChanged.connect(self._instrument_tab_changed)
         self.sync_ats_style()
@@ -968,6 +977,98 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._update_interval()
         self._invalidate_filter()
         self.refresh()
+
+    def _exit_voice_toggled(self, checked):
+        self._pending_options['tdx_watchlist_exit_voice_enabled'] = bool(checked)
+        self._save_options()
+        try:
+            from ats.fusion.tide_exhaustion_sprint import invalidate_position_blk_cache
+            invalidate_position_blk_cache()
+        except Exception:
+            pass
+        self._set_status('已开启自选出局/突破语音播报' if checked else '已关闭自选出局/突破语音播报')
+
+    def _emit_watchlist_voice_alerts(self, result):
+        if (not self.exit_voice_enabled.isChecked()
+                or result.nonstocks or not result.active or not result.rows):
+            return
+        broadcaster = getattr(self, '_watchlist_broadcaster', None)
+        if broadcaster is None:
+            if 'PYTEST_CURRENT_TEST' in os.environ:
+                return
+            try:
+                from ats.fusion.catcher_broadcaster import CatcherBroadcaster
+                broadcaster = CatcherBroadcaster.get_instance()
+            except Exception:
+                return
+        day = str(result.day)
+        if day != self._watchlist_broadcast_day:
+            self._watchlist_broadcast_day = day
+            self._watchlist_broadcast_fired.clear()
+        events = []
+        for row in result.rows:
+            if row.get('freshness') != '实时':
+                continue
+            code = str(row.get('code') or '').strip().zfill(6)
+            if not code:
+                continue
+            stage = str(row.get('tdx_sprint_stage') or '')
+            px = float(row.get('price') or 0.0)
+            dp = float(row.get('pct') or 0.0)
+            op = float(row.get('open') or px)
+            pc = float(row.get('last_close') or 0.0)
+            vw = float(row.get('tdx_vwap') or px)
+            v3 = float(row.get('tdx_vwap3') or 0.0)
+            v5 = float(row.get('tdx_vwap5') or 0.0)
+            gap = float(row.get('tdx_pressure_gap') or 0.0)
+            wl_txt = str(row.get('watchlist') or '')
+            name = str(row.get('name') or code)
+            kind = ''
+            p_lbl, p_px, exit_rsn = '3V', v3, ''
+            if stage == '🚨破昨低·止损':
+                kind = 'NEXT_DAY_BREAK_EXIT'
+                exit_rsn = f'破位失守均价{vw:.2f}元'
+            elif stage == '⚠️不及预期·出局':
+                kind = 'NEXT_DAY_WEAK_OPEN'
+                exit_rsn = f'低开{op:.2f}元未收复昨收{pc:.2f}元'
+            elif stage.startswith('🔥破3V'):
+                kind = 'EXHAUSTION_3V_BREAK'
+                p_lbl, p_px = ('5V', v5) if v5 > px else ('3V', v3)
+            elif stage == '⚠️3V遇阻·禁追' and (('持仓' in wl_txt) or ('099' in wl_txt)):
+                kind = 'EXHAUSTION_PRESSURE_WARN'
+                p_lbl, p_px = '3V', v3
+            if not kind:
+                continue
+            em_key = (day, code, kind)
+            if em_key in self._watchlist_broadcast_fired:
+                continue
+            self._watchlist_broadcast_fired.add(em_key)
+            events.append({
+                'kind': kind,
+                'code': code,
+                'name': name,
+                'sector': wl_txt or '自选股',
+                'price': px,
+                'day_pct': dp,
+                'day_open': op,
+                'prev_close': pc,
+                'vwap': vw,
+                'vwap_3d': v3,
+                'vwap_bias': round((px / vw - 1.0) * 100.0, 2) if vw > 0 else 0.0,
+                'vol_ratio': 2.2 if kind == 'EXHAUSTION_3V_BREAK' else 1.0,
+                'pressure_label': p_lbl,
+                'pressure_px': p_px,
+                'pressure_gap_pct': gap,
+                'stop_px': round(vw * 0.992, 2) if vw > 0 else 0.0,
+                'exit_reason': exit_rsn,
+            })
+        if events:
+            try:
+                broadcaster.process_updates(
+                    [], [], exhaustion_sprint_events=events, parent=self
+                )
+            except Exception:
+                logger.debug('自选股实时出局/突破语音播报失败', exc_info=True)
 
     def _save_options(self):
         if not self._pending_options:
@@ -2454,6 +2555,8 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     details.append(f'{os.path.basename(path)}: {codes}' + ('等' if len(block[3]) > 8 else ''))
             status += ' · 旧码明细 ' + ' / '.join(details)
         self._set_status(status)
+        if not loading:
+            self._emit_watchlist_voice_alerts(result)
 
         # 🛡️ 数据刷新时就地平滑更新当前已打开的诊断窗口，不关窗、不抢焦点
         diagnostic = getattr(self, '_diagnostic_dialog', None)

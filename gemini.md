@@ -12,7 +12,8 @@
   - 增量 `_slot_cache` + 排序计划缓存将单帧耗时由 `34~43ms` 降至 **`5.84~7.62ms`**；`1+2` 板块赛马点火过滤宽基概念（`size > 120` 非 `[行业]`），`top_sectors` 精准聚焦 `[行业]通信-通信设备`、`光纤概念`、`[行业]电子-元件`。
 - [x] **【「⚡超跌反攻」独立 Tab 与 TDX 自选股监控（090/099）升级】**（`ats/ui/market_tide_stock_catch.py`, `ats/tdx_watchlist_monitor.py`, `ats/ui/tdx_watchlist_dialog.py`）：
   - `StockCatchDialog` 在 `🐎V3钟摆` 右侧新增互斥 `⚡超跌反攻` 按钮并联动「仅可买」过滤遇阻/封板股；
-  - `WatchlistAnalytics` 新增 `tdx_vwap/tdx_vwap3/tdx_vwap5/tdx_vwap10/tdx_break_cnt/tdx_3v_resist/tdx_exit_warn/tdx_sprint_score/tdx_pressure_gap/tdx_sprint_stage`，表格末尾追加 `赛马阶段/赛马分/距压力%` 列。
+  - `WatchlistAnalytics` 新增 `tdx_vwap/tdx_vwap3/tdx_vwap5/tdx_vwap10/tdx_break_cnt/tdx_3v_resist/tdx_exit_warn/tdx_sprint_score/tdx_pressure_gap/tdx_sprint_stage`，表格末尾追加 `赛马阶段/赛马分/距压力%` 列；
+  - `load_position_blk_codes()` 扩展支持全部已勾选自选板块（含 `099.blk` 与 `090.blk` 等）；`TDX自选股监控` 工具栏新增持久化 `🔊播报` 开关（默认开启，持久化键 `tdx_watchlist_exit_voice_enabled`），联动实时出局/破3V/3V遇阻语音弹窗与潮汐出局守护。
 - [x] **【静态检查与串行回归验收】**：
   - 11 个 `.py` 文件 UTF-8 无 BOM 与 `py_compile` 全通；`test_tide_exhaustion_sprint_and_watchlist.py`（**9 passed**）+ `ats/test_tdx_watchlist_monitor.py` & `tests/test_watchlist_ipc_tdx_fusion.py`（**92 passed**）+ `tests/test_catcher_alignment_multiday_and_rotation.py` & `tests/test_market_tide_foundation.py`（**54 passed**）共 **155 passed, 0 failed**。
 

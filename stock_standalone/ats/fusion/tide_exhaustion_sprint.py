@@ -116,31 +116,67 @@ def exhaustion_npz_path(day: str) -> Path:
     return Path(get_app_root()) / "logs" / "signal_tracking" / fname
 
 
-def load_position_blk_codes() -> Set[str]:
-    """只读加载 TDX 自选设置中的 099.blk / 持仓板块代码集合（带 mtime/size 缓存，零阻塞）。"""
+def invalidate_position_blk_cache() -> None:
+    """清零自选板块/播报开关缓存，供 UI 切换开关或增删板块后即时生效。"""
+    _POS_BLK_CACHE["cfg_sig"] = None
+    _POS_BLK_CACHE["blk_sigs"] = {}
+    _POS_BLK_CACHE["pos_paths"] = ()
+    _POS_BLK_CACHE["codes"] = frozenset()
+    _POS_BLK_CACHE.pop("voice_enabled", None)
+
+
+def is_watchlist_exit_voice_enabled() -> bool:
+    """读取 TDX 自选股出局/突破语音播报开关（默认 True，随 WINDOW_CONFIG_FILE 热重载）。"""
+    try:
+        from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
+        cfg_path = Path(WINDOW_CONFIG_FILE)
+        if not cfg_path.is_file():
+            return True
+        cfg_st = cfg_path.stat()
+        cfg_sig = (str(cfg_path), cfg_st.st_mtime_ns, cfg_st.st_size)
+        if _POS_BLK_CACHE.get("cfg_sig") == cfg_sig and "voice_enabled" in _POS_BLK_CACHE:
+            return bool(_POS_BLK_CACHE["voice_enabled"])
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        enabled = data.get("tdx_watchlist_exit_voice_enabled", True) is not False
+        _POS_BLK_CACHE["voice_enabled"] = enabled
+        return enabled
+    except Exception:
+        return True
+
+
+def load_position_blk_codes(*, include_all_selected: bool = True) -> Set[str]:
+    """只读加载 TDX 自选设置中的已勾选自选板块代码集合（默认含 099/090 等全部已勾选 .blk，受播报开关控制，带 mtime/size 缓存）。"""
     try:
         from tk_gui_modules.gui_config import WINDOW_CONFIG_FILE
         cfg_path = Path(WINDOW_CONFIG_FILE)
         if not cfg_path.is_file():
             return set()
         cfg_st = cfg_path.stat()
-        cfg_sig = (str(cfg_path), cfg_st.st_mtime_ns, cfg_st.st_size)
+        cfg_sig = (str(cfg_path), cfg_st.st_mtime_ns, cfg_st.st_size, bool(include_all_selected))
         if _POS_BLK_CACHE.get("cfg_sig") != cfg_sig:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            voice_enabled = data.get("tdx_watchlist_exit_voice_enabled", True) is not False
+            _POS_BLK_CACHE["voice_enabled"] = voice_enabled
+            selected_raw = data.get("tdx_watchlist_selected_paths")
+            all_raw = data.get("tdx_watchlist_paths")
             paths: List[str] = []
-            for key in ("tdx_watchlist_selected_paths", "tdx_watchlist_paths"):
-                vals = data.get(key)
-                if isinstance(vals, list):
-                    for p in vals:
-                        if isinstance(p, str) and p and p not in paths:
-                            paths.append(p)
-            pos_paths = [
-                p for p in paths
-                if ("099" in os.path.basename(p)) or ("持仓" in os.path.basename(p))
-            ]
+            source_list = selected_raw if (isinstance(selected_raw, list) and selected_raw) else all_raw
+            if isinstance(source_list, list):
+                for p in source_list:
+                    if isinstance(p, str) and p and p not in paths:
+                        paths.append(p)
+            if include_all_selected:
+                pos_paths = list(paths)
+            else:
+                pos_paths = [
+                    p for p in paths
+                    if ("099" in os.path.basename(p)) or ("持仓" in os.path.basename(p))
+                ]
             _POS_BLK_CACHE["cfg_sig"] = cfg_sig
             _POS_BLK_CACHE["pos_paths"] = tuple(pos_paths)
             _POS_BLK_CACHE["blk_sigs"] = {}
+        if not _POS_BLK_CACHE.get("voice_enabled", True):
+            return set()
         pos_paths = _POS_BLK_CACHE.get("pos_paths") or ()
         if not pos_paths:
             return set()

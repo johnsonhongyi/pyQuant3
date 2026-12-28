@@ -412,3 +412,104 @@ def test_watchlist_analytics_marks_exit_warn_on_break_low():
     wa._enrich_sprint_metrics(row, ctx, datetime(2026, 12, 28, 9, 40))
     assert row["tdx_exit_warn"] is True
     assert "止损" in row["tdx_sprint_stage"]
+
+
+def test_load_position_blk_codes_supports_all_selected_and_respects_toggle(tmp_path, monkeypatch):
+    import json
+    import tk_gui_modules.gui_config as gui_cfg
+    from ats.fusion import tide_exhaustion_sprint as mod
+
+    blk099 = tmp_path / "099.blk"
+    blk090 = tmp_path / "090.blk"
+    blk099.write_text("1688525\n", encoding="utf-8")
+    blk090.write_text("0002491\n", encoding="utf-8")
+    cfg = tmp_path / "window_config.json"
+    cfg.write_text(
+        json.dumps({
+            "tdx_watchlist_selected_paths": [str(blk099), str(blk090)],
+            "tdx_watchlist_exit_voice_enabled": True,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gui_cfg, "WINDOW_CONFIG_FILE", str(cfg))
+    mod.invalidate_position_blk_cache()
+
+    codes = mod.load_position_blk_codes()
+    assert codes == {"688525", "002491"}
+    assert mod.is_watchlist_exit_voice_enabled() is True
+
+    # 关闭播报开关后即时返回空集
+    cfg.write_text(
+        json.dumps({
+            "tdx_watchlist_selected_paths": [str(blk099), str(blk090)],
+            "tdx_watchlist_exit_voice_enabled": False,
+        }),
+        encoding="utf-8",
+    )
+    mod.invalidate_position_blk_cache()
+    assert mod.load_position_blk_codes() == set()
+    assert mod.is_watchlist_exit_voice_enabled() is False
+    mod.invalidate_position_blk_cache()
+
+
+def test_watchlist_dialog_exit_voice_toggle_persists_and_emits(monkeypatch):
+    import os
+    from datetime import date
+    from types import SimpleNamespace
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui import tdx_watchlist_dialog as dlg_mod
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    saved = {}
+    monkeypatch.setattr(dlg_mod, "load_config_snapshot", lambda *a, **kw: {})
+    monkeypatch.setattr(dlg_mod, "save_config_nodes_async", lambda d, **kw: saved.update(d) or True)
+    monkeypatch.setattr(dlg_mod, "setup_header_persistence", lambda *a, **kw: None)
+
+    parent = SimpleNamespace(search_histories={}, last_group="")
+    dlg = dlg_mod.TdxWatchlistDialog(parent)
+    try:
+        # 默认开启
+        assert dlg.exit_voice_enabled.isChecked() is True
+        calls = []
+        dlg._watchlist_broadcaster = SimpleNamespace(
+            process_updates=lambda *a, **kw: calls.append(kw.get("exhaustion_sprint_events", ()))
+        )
+        res = SimpleNamespace(
+            nonstocks=False,
+            active=True,
+            day=date(2026, 12, 28),
+            rows=[
+                {
+                    "code": "688525", "name": "佰维存储", "freshness": "实时",
+                    "price": 127.2, "pct": -2.4, "open": 129.49, "last_close": 130.37,
+                    "tdx_vwap": 128.0, "tdx_vwap3": 130.48, "tdx_vwap5": 133.52,
+                    "tdx_sprint_stage": "🚨破昨低·止损", "watchlist": "持仓股",
+                },
+                {
+                    "code": "002579", "name": "中京电子", "freshness": "实时",
+                    "price": 13.6, "pct": 7.3, "open": 12.68, "last_close": 12.67,
+                    "tdx_vwap": 13.1, "tdx_vwap3": 13.37, "tdx_vwap5": 13.99,
+                    "tdx_sprint_stage": "🔥破3V·距5V+2.9%", "watchlist": "Now090",
+                },
+            ],
+        )
+        dlg._emit_watchlist_voice_alerts(res)
+        assert len(calls) == 1
+        kinds = {e["code"]: e["kind"] for e in calls[0]}
+        assert kinds == {"688525": "NEXT_DAY_BREAK_EXIT", "002579": "EXHAUSTION_3V_BREAK"}
+
+        # 同日重复刷新不重复发送
+        dlg._emit_watchlist_voice_alerts(res)
+        assert len(calls) == 1
+
+        # 关闭开关：持久化且停止播报
+        dlg.exit_voice_enabled.setChecked(False)
+        app.processEvents()
+        assert saved.get("tdx_watchlist_exit_voice_enabled") is False
+        dlg._watchlist_broadcast_fired.clear()
+        dlg._emit_watchlist_voice_alerts(res)
+        assert len(calls) == 1
+    finally:
+        dlg.close()
+        dlg.deleteLater()
