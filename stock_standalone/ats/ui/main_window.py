@@ -2636,7 +2636,7 @@ class ATSMainWindow(QMainWindow):
         toolbar.addWidget(self.btn_fusion_ladder)
 
         self.btn_command_center = QPushButton("🎯作战台")
-        self.btn_command_center.setToolTip("实盘决策与持仓作战总台：生态红绿灯 / 昨日买入与持仓结构 / 今日唯一可买 / 报警全量回放")
+        self.btn_command_center.setToolTip("实盘决策与持仓作战总台：生态红绿灯 / 昨日买入与持仓结构 / 今日唯一可买 / 报警全量回放 / 信号收敛池播报流与策略阈值实时调优")
         self.btn_command_center.setStyleSheet("QPushButton { background-color: #3a1f16; color: #ffb74d; font-weight: bold; border: 1px solid #ff9800; border-radius: 3px; padding: 1px 4px; font-size: 8.5pt; } QPushButton:hover { background-color: #ff9800; color: #000; }")
         self.btn_command_center.clicked.connect(self.open_command_center)
         toolbar.addWidget(self.btn_command_center)

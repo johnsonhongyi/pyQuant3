@@ -269,7 +269,13 @@ class NextDayWatchFreezeWorker(QThread):
                     if not os.path.exists(h5_path):
                         continue
                     try:
-                        self.df = pd.read_hdf(h5_path, key="df_all")
+                        try:
+                            from JSONData.tdx_hdf5_api import _HDF_GLOBAL_LOCK as _h5_lock
+                        except Exception:
+                            import threading as _th
+                            _h5_lock = _th.RLock()
+                        with _h5_lock:
+                            self.df = pd.read_hdf(h5_path, key="df_all")
                         if self.df is not None and not self.df.empty:
                             break
                     except Exception:

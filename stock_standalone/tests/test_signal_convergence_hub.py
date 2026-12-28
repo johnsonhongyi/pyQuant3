@@ -24,6 +24,7 @@ import pytest
 from ats.signal_convergence_hub import (
     SignalCandidate,
     SignalConvergenceHub,
+    StockMonitorState,
     evaluate_signal_quality,
     extract_metrics_from_text,
     load_daily_convergence_report,
@@ -1149,6 +1150,160 @@ def test_20cm_chase_penalty_vol_monotonicity_hot_rank_and_monitored_weak_structu
             regime_snap=reg_y, scorecard_map={},
         )
         assert not d_n.admit, f"Expected noise block for {label}: {d_n}"
+
+
+def test_dynamic_threshold_adaptive_and_recent_emits_persistence(tmp_path):
+    cfg_path = tmp_path / "signal_convergence_config.json"
+    reg_red = {"regime_light": "RED_DEFENSE"}
+    t0 = time.time()
+
+    # 1. 默认 RED_DEFENSE 下普通非防守追涨被拦截
+    hub = SignalConvergenceHub(config_path=cfg_path)
+    chase_cand = SignalCandidate(
+        code="000888", name="测试追涨", source="LEADER_ATTACK", direction="BUY",
+        signal_kind="LEADER_ATTACK", reason="🔥主动扫买 | 突破主升",
+        raw_score=92.0, price=15.0, day_pct=4.5, vwap=14.78, vwap_bias_pct=1.5,
+        vol_ratio=2.2, owner="ats", ts=t0,
+    )
+    d_default = hub.evaluate_and_admit(chase_cand, regime_snap=reg_red, scorecard_map={})
+    assert not d_default.admit
+    assert d_default.quality_score == 60.0
+
+    # 2. 热更新 threshold_red=58.0 & persist=True 后立即放行并记录 recent_emits
+    hub.update_config({"threshold_red": 58.0}, persist=True)
+    assert cfg_path.is_file()
+    d_admit = hub.evaluate_and_admit(
+        SignalCandidate(**{**chase_cand.__dict__, "ts": t0 + 10}),
+        regime_snap=reg_red, scorecard_map={},
+    )
+    assert d_admit.admit and d_admit.decision_code == "EMIT_FIRST"
+    snap = hub.get_pool_snapshot()
+    assert snap["summary"]["total_emits"] == 1
+    assert snap["summary"]["window_60s_count"] == 1
+    assert snap["summary"]["window_600s_count"] == 1
+    assert snap["config"]["threshold_red"] == 58.0
+    assert len(snap["recent_emits"]) == 1
+    assert snap["recent_emits"][0]["code"] == "000888"
+    assert snap["recent_emits"][0]["kind_label"] == "首报"
+
+    # 3. 新实例从磁盘自动恢复配置
+    hub_reload = SignalConvergenceHub(config_path=cfg_path)
+    assert hub_reload.get_config()["threshold_red"] == 58.0
+
+    # 4. 自适应诊断：TOO_QUIET / TOO_NOISY + 安全护栏 + preview_pool_impact
+    hub_adapt = SignalConvergenceHub(config_path=tmp_path / "adapt_cfg.json")
+    hub_adapt._day = "2026-12-28"
+    for i in range(4):
+        c_code = f"60020{i}"
+        st = StockMonitorState(
+            code=c_code, name=f"候选{i}", state="CANDIDATE",
+            first_seen_ts=t0, last_seen_ts=t0 + 20, latest_quality=62.0,
+        )
+        hub_adapt._pool[c_code] = st
+    hub_adapt._daily_suppressed["SUPPRESS_REGIME"] = 4
+    diag_q = hub_adapt.evaluate_adaptive_status(now_ts=t0 + 30, regime_snap=reg_red)
+    assert diag_q["status"] == "TOO_QUIET"
+    assert diag_q["suggested_updates"]["threshold_red"] == 62.0
+    pv = hub_adapt.preview_pool_impact({"threshold_red": 60.0}, regime_snap=reg_red)
+    assert pv["newly_unlocked"] == 4
+    res_q = hub_adapt.maybe_auto_adapt(now_ts=t0 + 30, regime_snap=reg_red, force=True, persist=True)
+    assert res_q is not None
+    assert hub_adapt.get_config()["threshold_red"] == 62.0
+
+    # 模拟 10 分钟内刷屏 -> TOO_NOISY
+    for i in range(15):
+        hub_adapt._emit_timestamps_non_p0.append(t0 + 40 + i)
+    diag_n = hub_adapt.evaluate_adaptive_status(now_ts=t0 + 60, regime_snap=reg_red)
+    assert diag_n["status"] == "TOO_NOISY"
+    assert diag_n["suggested_updates"]["threshold_red"] == 65.0
+
+    # 一键微调 nudge & 恢复默认 reset_config
+    nudged = hub_adapt.nudge_active_regime(-3.0, regime_snap=reg_red, persist=True)
+    assert nudged["threshold_red"] == 59.0
+    reset_cfg = hub_adapt.reset_config(persist=True)
+    assert reset_cfg["threshold_red"] == 65.0
+    assert reset_cfg["red_chase_penalty"] == 8.0
+
+
+def test_command_center_tab_c_live_tuning_emits_stream_and_adapt(tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.command_center_dialog import CommandCenterDialog
+
+    app = QApplication.instance() or QApplication([])
+    cfg_path = tmp_path / "cc_conv_cfg.json"
+    hub = SignalConvergenceHub(config_path=cfg_path)
+    t0 = _ts_today(13, 40, 0)
+    reg_red = {"regime_light": "RED_DEFENSE"}
+
+    # 构造 1 条播报 + 若干候选用于试算与自适应
+    hub.evaluate_and_admit(
+        SignalCandidate(
+            code="300750", name="宁德时代", source="潮汐捕手", direction="BUY",
+            signal_kind="EXHAUSTION_LAUNCH", reason="超跌反攻放量破3V",
+            raw_score=90.0, price=250.0, day_pct=3.2, vwap=245.0, vwap_bias_pct=2.0,
+            vol_ratio=2.4, gradient=3, owner="ats", ts=t0,
+        ),
+        regime_snap=reg_red, scorecard_map={},
+    )
+    for i in range(3):
+        c_code = f"00030{i}"
+        hub._pool[c_code] = StockMonitorState(
+            code=c_code, name=f"观察{i}", state="CANDIDATE",
+            first_seen_ts=t0, last_seen_ts=t0 + 10, latest_quality=61.0,
+        )
+    hub._daily_suppressed["SUPPRESS_REGIME"] = 3
+
+    dlg = CommandCenterDialog(
+        root_dir=tmp_path,
+        layout_config_path=tmp_path / "cc_layout.json",
+        convergence_hub=hub,
+        auto_start_timer=False,
+    )
+    try:
+        snap = hub.get_pool_snapshot(limit=50)
+        dlg._render_convergence(snap)
+        assert "播1/" in dlg.bottom_tabs.tabText(dlg._conv_tab_index)
+        assert dlg.tbl_conv_emits.rowCount() == 1
+        assert "300750" in dlg.lbl_conv_latest_emit.text()
+        assert "宁德时代" in dlg.tbl_conv_emits.item(0, 3).text()
+
+        # 编辑 SpinBox -> dirty 标志置位，定时刷新不得覆盖用户未保存输入
+        dlg.spn_thr_red.setValue(59.0)
+        assert dlg._conv_cfg_dirty is True
+        assert "未应用" in dlg.lbl_conv_cfg_status.text()
+        dlg._render_convergence(hub.get_pool_snapshot(limit=50))
+        assert dlg.spn_thr_red.value() == 59.0
+
+        # 点击应用并保存 -> 立即生效并写盘
+        dlg._on_conv_apply_config()
+        assert dlg._conv_cfg_dirty is False
+        assert hub.get_config()["threshold_red"] == 59.0
+        assert cfg_path.is_file()
+
+        # 预设「宽松」与「恢复默认」
+        dlg._on_conv_apply_preset("宽松")
+        assert hub.get_config()["threshold_red"] == 58.0
+        assert hub.get_config()["daily_soft_budget"] == 500
+        dlg._on_conv_reset_config()
+        assert hub.get_config()["threshold_red"] == 65.0
+        assert hub.get_config()["daily_soft_budget"] == 300
+
+        # 切换自适应开关并持久化
+        dlg.chk_conv_auto_adapt.setChecked(True)
+        assert hub.get_config()["auto_adapt_enabled"] is True
+
+        # 一键松一档(-3) & 采纳建议（先恢复默认并构造偏冷清态）
+        dlg._on_conv_reset_config()
+        hub._emit_timestamps_non_p0.clear()
+        dlg._render_convergence(hub.get_pool_snapshot(limit=50))
+        dlg._on_conv_accept_adapt()
+        assert hub.get_config()["threshold_yellow"] <= 58.0
+        prev_y = hub.get_config()["threshold_yellow"]
+        dlg._on_conv_nudge(-3.0)
+        assert hub.get_config()["threshold_yellow"] == prev_y - 3.0
+    finally:
+        dlg.close()
 
 
 

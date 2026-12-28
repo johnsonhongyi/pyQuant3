@@ -660,11 +660,29 @@ class RamdiskTdxDataFeed:
                 return list(hit)
 
         df = None
+        SafeHDFStore = None
+        h5_lock = None
+        try:
+            from JSONData.tdx_hdf5_api import SafeHDFStore as _SafeHDFStore, _HDF_GLOBAL_LOCK as _h5_lock
+            SafeHDFStore = _SafeHDFStore
+            h5_lock = _h5_lock
+        except Exception:
+            pass
         for attempt in range(2):
             try:
-                with pd.HDFStore(str(p), mode="r") as store:
-                    if "/all_30" in store.keys():
-                        df = store.select("/all_30", where=f'code=="{c6}"')
+                if SafeHDFStore is not None:
+                    with SafeHDFStore(str(p), mode="r", lock_timeout=5.0) as store:
+                        if "/all_30" in store.keys():
+                            df = store.select("/all_30", where=f'code=="{c6}"')
+                elif h5_lock is not None:
+                    with h5_lock:
+                        with pd.HDFStore(str(p), mode="r") as store:
+                            if "/all_30" in store.keys():
+                                df = store.select("/all_30", where=f'code=="{c6}"')
+                else:
+                    with pd.HDFStore(str(p), mode="r") as store:
+                        if "/all_30" in store.keys():
+                            df = store.select("/all_30", where=f'code=="{c6}"')
                 break
             except Exception as exc:
                 if attempt == 1:

@@ -22,8 +22,14 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+try:
+    from JSONData.tdx_hdf5_api import _HDF_GLOBAL_LOCK as _H5_LOCK
+except Exception:
+    _H5_LOCK = threading.RLock()
 
 def _app_root() -> str:
     try:
@@ -221,7 +227,8 @@ class MarketHistory:
         if not p:
             return 0
         try:
-            df = pd.read_hdf(p, key="/all_300")
+            with _H5_LOCK:
+                df = pd.read_hdf(p, key="/all_300")
             df = df[~df.index.duplicated(keep="last")]
         except Exception:
             return 0

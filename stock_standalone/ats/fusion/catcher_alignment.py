@@ -2707,7 +2707,12 @@ class CatcherAlignmentEngine:
                 should_ensure = True
         if should_ensure:
             self._ensure_daily_position_matrix_async(d_str, codes=codes)
-            self._ensure_exhaustion_ctx_async(d_str)
+            with self._lock:
+                dpm_loading = (self._v3_dpm_loading_day == d_str)
+            # 若 DPM 正在后台线程加载，完成后将直接复用同一个 DailyHistoryCube 构建超跌档案（或在命中 .npz 后拉起），
+            # 避免启动阶段并发拉起双线程重复读取 61MB tdx_all_df_300.h5。
+            if not dpm_loading:
+                self._ensure_exhaustion_ctx_async(d_str)
         return rolled
 
     def _seed_v3_pool_from_dpm_locked(self, day: str) -> None:
@@ -2794,6 +2799,7 @@ class CatcherAlignmentEngine:
                         dpm = DailyPositionMatrix.load_npz(npz_path)
                         if self._is_dpm_valid_for_day(dpm, d_str, exp_prev):
                             self.set_daily_position_matrix(d_str, dpm, is_stale=False)
+                            self._ensure_exhaustion_ctx_async(d_str)
                             return
                         log.info(
                             "[CatcherAlignment] 检测到旧/残缺底座 %s (src=%s < exp=%s)，触发重建",
@@ -2841,6 +2847,15 @@ class CatcherAlignmentEngine:
                         with self._lock:
                             self._v3_dpm_retry_after = 0.0
                     self.set_daily_position_matrix(d_str, dpm, is_stale=stale)
+                    # 复用已加载的 DailyHistoryCube 顺带构建超跌档案，消除启动期重复读盘竞态
+                    with self._lock:
+                        need_exh = not (
+                            self._exhaustion_ctx is not None
+                            and self._exhaustion_ctx_day == d_str
+                            and getattr(self._exhaustion_ctx, "is_full", False)
+                        )
+                    if need_exh:
+                        self._try_build_exhaustion_from_cube(d_str, cube)
                 else:
                     with self._lock:
                         self._v3_dpm_retry_after = time.monotonic() + 60.0
@@ -3588,6 +3603,65 @@ class CatcherAlignmentEngine:
             "rows": rows,
         }
 
+    def _try_build_exhaustion_from_cube(
+        self,
+        day: str,
+        cube: Any,
+        *,
+        frame: Optional[Dict[str, Any]] = None,
+        npz_path_override: Optional[Path] = None,
+    ) -> bool:
+        """复用已加载的 DailyHistoryCube 构建并原子持久化 ExhaustionMatrix，避免重复读取 HDF5。"""
+        d_str = str(day or "")[:10]
+        if not d_str or cube is None:
+            return False
+        try:
+            from ats.fusion.tide_exhaustion_sprint import (
+                ExhaustionMatrix,
+                build_exhaustion_matrix_from_cube,
+                exhaustion_npz_path,
+            )
+            from pathlib import Path as _Path
+            exp_prev = self._expected_prev_trade_day(d_str)
+            npz_path = _Path(npz_path_override) if npz_path_override is not None else exhaustion_npz_path(d_str)
+            if npz_path.is_file():
+                try:
+                    loaded = ExhaustionMatrix.load_npz(npz_path)
+                    src_last = str(loaded.source_last_date or "")[:10]
+                    if loaded.day == d_str and (not exp_prev or (src_last and src_last >= exp_prev)):
+                        with self._lock:
+                            self._exhaustion_ctx_day = d_str
+                            self._exhaustion_ctx = loaded
+                            self._data_rev += 1
+                        return True
+                except Exception as exc_np:
+                    log.debug("[CatcherAlignment] 读取旧超跌档案 %s 失败，将重建: %s", npz_path.name, exc_np)
+            f_codes = tuple(str(c).strip().split(".")[0].zfill(6) for c in (frame.get("codes") or ())) if frame else None
+            f_names = tuple(str(nm) for nm in (frame.get("names") or ())) if frame else ()
+            built = build_exhaustion_matrix_from_cube(
+                cube, d_str, codes=f_codes, frame=frame, names=f_names
+            )
+            if built.is_full:
+                try:
+                    built.save_npz(npz_path)
+                    # 清理过旧缓存文件，仅保留最近 3 天
+                    old_files = sorted(npz_path.parent.glob("exhaustion_matrix_*.npz"))
+                    for old_f in old_files[:-3]:
+                        try:
+                            old_f.unlink()
+                        except OSError:
+                            pass
+                except Exception as exc_sv:
+                    log.debug("[CatcherAlignment] 保存超跌档案 %s 跳过: %s", npz_path.name, exc_sv)
+                with self._lock:
+                    self._exhaustion_ctx_day = d_str
+                    self._exhaustion_ctx = built
+                    self._data_rev += 1
+                return True
+        except Exception as exc:
+            log.debug("[CatcherAlignment] 复用 cube 构建 ExhaustionMatrix(%s) 跳过: %s", d_str, exc)
+        return False
+
     def _ensure_exhaustion_ctx_async(
         self, day: str, *, frame: Optional[Dict[str, Any]] = None
     ) -> None:
@@ -3610,7 +3684,6 @@ class CatcherAlignmentEngine:
                 from ats.fusion.daily_position_matrix import DailyHistoryCube
                 from ats.fusion.tide_exhaustion_sprint import (
                     ExhaustionMatrix,
-                    build_exhaustion_matrix_from_cube,
                     exhaustion_npz_path,
                 )
                 exp_prev = self._expected_prev_trade_day(d_str)
@@ -3629,27 +3702,7 @@ class CatcherAlignmentEngine:
                         log.debug("[CatcherAlignment] 读取旧超跌档案 %s 失败，将重建: %s", npz_path.name, exc_np)
                 cube = DailyHistoryCube.from_hdf5(None, max_days=30)
                 if cube is not None:
-                    f_codes = tuple(str(c).strip().split(".")[0].zfill(6) for c in (frame.get("codes") or ())) if frame else None
-                    f_names = tuple(str(nm) for nm in (frame.get("names") or ())) if frame else ()
-                    built = build_exhaustion_matrix_from_cube(
-                        cube, d_str, codes=f_codes, frame=frame, names=f_names
-                    )
-                    if built.is_full:
-                        try:
-                            built.save_npz(npz_path)
-                            # 清理过旧缓存文件，仅保留最近 3 天
-                            old_files = sorted(npz_path.parent.glob("exhaustion_matrix_*.npz"))
-                            for old_f in old_files[:-3]:
-                                try:
-                                    old_f.unlink()
-                                except OSError:
-                                    pass
-                        except Exception as exc_sv:
-                            log.debug("[CatcherAlignment] 保存超跌档案 %s 跳过: %s", npz_path.name, exc_sv)
-                        with self._lock:
-                            self._exhaustion_ctx_day = d_str
-                            self._exhaustion_ctx = built
-                            self._data_rev += 1
+                    self._try_build_exhaustion_from_cube(d_str, cube, frame=frame)
             except Exception as exc:
                 with self._lock:
                     self._exhaustion_retry_after = time.monotonic() + 60.0

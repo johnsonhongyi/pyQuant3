@@ -22,6 +22,7 @@ import glob
 import logging
 import os
 import tempfile
+import threading
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -32,6 +33,12 @@ import numpy as np
 import pandas as pd
 
 log = logging.getLogger(__name__)
+
+# 全局 HDF5 线程安全锁：保护 PyTables/hdf5.dll C 层读写，避免 Windows 下多线程 Access Violation
+try:
+    from JSONData.tdx_hdf5_api import _HDF_GLOBAL_LOCK as _H5_LOCK
+except Exception:
+    _H5_LOCK = threading.RLock()
 
 
 def _norm_code6(code: Any) -> str:
@@ -288,11 +295,27 @@ class DailyHistoryCube:
         if target is None:
             raise FileNotFoundError(f"未找到可用日线 HDF5 缓存: {candidates}")
 
-        with pd.HDFStore(str(target), mode="r") as st:
-            keys = st.keys()
-            if not keys:
-                raise ValueError(f"HDF5 无数据表: {target}")
-            df = st[keys[0]]
+        # 优先使用 SafeHDFStore 获取跨进程文件锁 + 全局 _HDF_GLOBAL_LOCK 保护，杜绝 Windows 下 hdf5.dll 并发 segfault
+        SafeHDFStore = None
+        try:
+            from JSONData.tdx_hdf5_api import SafeHDFStore as _SafeHDFStore
+            SafeHDFStore = _SafeHDFStore
+        except Exception:
+            SafeHDFStore = None
+
+        if SafeHDFStore is not None:
+            with SafeHDFStore(str(target), mode="r", lock_timeout=10.0) as st:
+                keys = st.keys()
+                if not keys:
+                    raise ValueError(f"HDF5 无数据表: {target}")
+                df = st[keys[0]]
+        else:
+            with _H5_LOCK:
+                with pd.HDFStore(str(target), mode="r") as st:
+                    keys = st.keys()
+                    if not keys:
+                        raise ValueError(f"HDF5 无数据表: {target}")
+                    df = st[keys[0]]
 
         if df is None or df.empty:
             raise ValueError(f"HDF5 数据表为空: {target}")

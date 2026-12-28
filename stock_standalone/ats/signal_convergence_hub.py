@@ -23,6 +23,7 @@ import math
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -250,7 +251,147 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "risk_daily_cap": 2,
     "tk_defer_buy_voice_to_ats": False,
     "candidate_expire_sec": 1800.0,
+    "threshold_green": 54.0,
+    "threshold_yellow": 58.0,
+    "threshold_red": 65.0,
+    "red_chase_penalty": 8.0,
+    "red_defensive_penalty": 0.0,
+    "st_non_holding_penalty": 15.0,
+    "auto_adapt_enabled": False,
+    "adapt_target_per_10m_min": 2,
+    "adapt_target_per_10m_max": 12,
+    "adapt_min_interval_sec": 300.0,
 }
+
+CONVERGENCE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "宽松": {
+        "threshold_green": 48.0,
+        "threshold_yellow": 52.0,
+        "threshold_red": 58.0,
+        "red_chase_penalty": 4.0,
+        "red_defensive_penalty": 0.0,
+        "st_non_holding_penalty": 10.0,
+        "daily_soft_budget": 500,
+        "window_60s_max": 20,
+        "window_600s_max": 100,
+        "buy_daily_cap": 4,
+        "buy_progression_interval_sec": 600.0,
+    },
+    "标准": {
+        "threshold_green": 54.0,
+        "threshold_yellow": 58.0,
+        "threshold_red": 65.0,
+        "red_chase_penalty": 8.0,
+        "red_defensive_penalty": 0.0,
+        "st_non_holding_penalty": 15.0,
+        "daily_soft_budget": 300,
+        "window_60s_max": 12,
+        "window_600s_max": 60,
+        "buy_daily_cap": 3,
+        "buy_progression_interval_sec": 900.0,
+    },
+    "严格": {
+        "threshold_green": 60.0,
+        "threshold_yellow": 64.0,
+        "threshold_red": 72.0,
+        "red_chase_penalty": 14.0,
+        "red_defensive_penalty": 4.0,
+        "st_non_holding_penalty": 20.0,
+        "daily_soft_budget": 150,
+        "window_60s_max": 6,
+        "window_600s_max": 30,
+        "buy_daily_cap": 2,
+        "buy_progression_interval_sec": 1200.0,
+    },
+}
+
+SUPPRESSION_CODE_CN: Dict[str, str] = {
+    "HOLD_IN_POOL": "质量不足",
+    "SUPPRESS_REGIME": "红灯门槛",
+    "SUPPRESS_LOW_QUALITY": "低分/观望",
+    "SUPPRESS_SEALED": "封死涨停",
+    "SUPPRESS_NO_PROGRESSION": "冷却/无递进",
+    "SUPPRESS_CAP": "达日上限",
+    "SUPPRESS_BUDGET": "节拍预算",
+    "SUPPRESS_PREOPEN": "竞价撤单",
+    "SUPPRESS_NON_HOLDING_NOISE": "非持仓噪音",
+    "SUPPRESS_MACRO_COOLDOWN": "退潮冷却",
+    "SUPPRESS_MACRO_CAP": "退潮上限",
+    "SUPPRESS_DEFER_ATS": "交ATS播报",
+}
+
+_INT_CONFIG_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "daily_soft_budget": (10, 5000),
+    "window_60s_max": (1, 120),
+    "window_600s_max": (1, 600),
+    "macro_ebb_daily_cap": (1, 200),
+    "sector_ebb_daily_cap": (1, 20),
+    "buy_daily_cap": (1, 20),
+    "risk_daily_cap": (1, 20),
+    "adapt_target_per_10m_min": (0, 100),
+    "adapt_target_per_10m_max": (1, 200),
+}
+
+_FLOAT_CONFIG_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "threshold_green": (30.0, 95.0),
+    "threshold_yellow": (30.0, 95.0),
+    "threshold_red": (30.0, 95.0),
+    "red_chase_penalty": (0.0, 40.0),
+    "red_defensive_penalty": (0.0, 40.0),
+    "st_non_holding_penalty": (0.0, 40.0),
+    "macro_ebb_cooldown_sec": (0.0, 7200.0),
+    "buy_progression_interval_sec": (0.0, 7200.0),
+    "buy_upgrade_interval_sec": (0.0, 7200.0),
+    "risk_holding_interval_sec": (0.0, 7200.0),
+    "risk_non_holding_interval_sec": (0.0, 7200.0),
+    "candidate_expire_sec": (60.0, 14400.0),
+    "adapt_min_interval_sec": (30.0, 3600.0),
+}
+
+_BOOL_CONFIG_KEYS: Set[str] = {
+    "tk_defer_buy_voice_to_ats",
+    "auto_adapt_enabled",
+}
+
+_EMIT_KIND_CN: Dict[str, str] = {
+    "EMIT_FIRST": "首报",
+    "EMIT_PROGRESSION": "递进",
+    "EMIT_RISK": "风控",
+    "MACRO_EBB": "退潮",
+    "SECTOR_EBB": "退潮",
+    "GROUP_EBB_WARN": "群退",
+    "MACRO_EBB_SUMMARY": "批退",
+}
+
+
+def _sanitize_config_updates(updates: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """忽略未知键并对收敛中枢配置做类型归一化与安全上下界钳制。"""
+    clean: Dict[str, Any] = {}
+    if not isinstance(updates, dict):
+        return clean
+    for k, v in updates.items():
+        if k not in DEFAULT_CONFIG:
+            continue
+        if k in _BOOL_CONFIG_KEYS:
+            clean[k] = bool(v)
+        elif k in _INT_CONFIG_BOUNDS:
+            lo, hi = _INT_CONFIG_BOUNDS[k]
+            iv = int(round(_safe_float(v, float(DEFAULT_CONFIG[k]))))
+            clean[k] = max(lo, min(hi, iv))
+        elif k in _FLOAT_CONFIG_BOUNDS:
+            lo, hi = _FLOAT_CONFIG_BOUNDS[k]
+            fv = _safe_float(v, float(DEFAULT_CONFIG[k]))
+            clean[k] = round(max(lo, min(hi, fv)), 2)
+    return clean
+
+
+def _regime_threshold_key(regime_light: str) -> str:
+    light = str(regime_light or "YELLOW_SELECTIVE").upper()
+    if light == "GREEN_OFFENSE":
+        return "threshold_green"
+    if light == "RED_DEFENSE":
+        return "threshold_red"
+    return "threshold_yellow"
 
 
 # ---------------------------------------------------------------------------
@@ -387,8 +528,10 @@ def evaluate_signal_quality(
     cand: SignalCandidate,
     regime_snap: Optional[Dict[str, Any]] = None,
     scorecard_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, Dict[str, float]]:
     """五维信号质量评估 (0~100 分)，纯函数可独立单测。"""
+    cfg = config if isinstance(config, dict) else DEFAULT_CONFIG
     sources = set(state.distinct_sources) if state is not None else set()
     if cand.source:
         sources.add(cand.source)
@@ -505,8 +648,11 @@ def evaluate_signal_quality(
     if is_low_watch:
         d_structure -= 22.0
 
-    # ④ 市场生态与诱多门禁分 (-8 ~ +6)
+    # ④ 市场生态与诱多门禁分 (-40 ~ +6)
     regime_light = str((regime_snap or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
+    red_chase_pen = abs(_safe_float(cfg.get("red_chase_penalty", 8.0), 8.0))
+    red_def_pen = abs(_safe_float(cfg.get("red_defensive_penalty", 0.0), 0.0))
+    st_pen = abs(_safe_float(cfg.get("st_non_holding_penalty", 15.0), 15.0))
     if cand.direction == "RISK" and cand.is_holding:
         d_regime = 0.0
     elif regime_light == "GREEN_OFFENSE":
@@ -521,15 +667,15 @@ def evaluate_signal_quality(
             "TAIL_LURKING", "open_is_low", "EXHAUSTION_LAUNCH", "EXHAUSTION_3V_BREAK",
         )
         if cand.gradient >= 3 or is_defensive_buy:
-            d_regime = 0.0
+            d_regime = -red_def_pen if red_def_pen > 0.0 else 0.0
         else:
-            d_regime = -8.0
+            d_regime = -red_chase_pen if red_chase_pen > 0.0 else 0.0
     else:
         d_regime = 0.0
 
     # ST 非持仓买点降权防吵人
-    if cand.direction == "BUY" and not cand.is_holding and "ST" in str(cand.name or "").upper():
-        d_regime -= 15.0
+    if cand.direction == "BUY" and not cand.is_holding and "ST" in str(cand.name or "").upper() and st_pen > 0.0:
+        d_regime -= st_pen
 
     # ⑤ 持续性确认分 (0~12)
     hits = (state.hit_count if state is not None else 0) + 1
@@ -562,13 +708,17 @@ def evaluate_signal_quality(
     return round(total, 1), breakdown
 
 
-def _threshold_for_regime(regime_snap: Optional[Dict[str, Any]]) -> float:
+def _threshold_for_regime(
+    regime_snap: Optional[Dict[str, Any]],
+    config: Optional[Dict[str, Any]] = None,
+) -> float:
+    cfg = config if isinstance(config, dict) else DEFAULT_CONFIG
     light = str((regime_snap or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
     if light == "GREEN_OFFENSE":
-        return 54.0
+        return _safe_float(cfg.get("threshold_green", 54.0), 54.0)
     if light == "RED_DEFENSE":
-        return 65.0
-    return 58.0
+        return _safe_float(cfg.get("threshold_red", 65.0), 65.0)
+    return _safe_float(cfg.get("threshold_yellow", 58.0), 58.0)
 
 
 # ---------------------------------------------------------------------------
@@ -747,13 +897,22 @@ class SignalConvergenceHub:
         with cls._instance_lock:
             cls._instance = None
 
-    def __init__(self, *, config_override: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        *,
+        config_override: Optional[Dict[str, Any]] = None,
+        config_path: Optional[str | Path] = None,
+    ):
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._day: str = ""
+        self._config_path: Optional[Path] = Path(config_path) if config_path is not None else None
         self._config: Dict[str, Any] = dict(DEFAULT_CONFIG)
+        self._config_version: int = 0
         self._load_config()
         if config_override:
-            self._config.update(config_override)
+            self._config.update(_sanitize_config_updates(config_override))
+            self._config_version += 1
 
         # 单股内部监控状态池
         self._pool: Dict[str, StockMonitorState] = {}
@@ -764,13 +923,19 @@ class SignalConvergenceHub:
         self._last_macro_ebb_ts: float = 0.0
         self._macro_ebb_daily_count: int = 0
 
-        # 全局节拍软预算
+        # 全局节拍软预算与近期播报内容环缓冲
         self._emit_timestamps_non_p0: Deque[float] = collections.deque(maxlen=256)
+        self._recent_emits: Deque[Dict[str, Any]] = collections.deque(maxlen=80)
         self._daily_non_p0_emits: int = 0
         self._daily_first_emits: int = 0
         self._daily_progression_emits: int = 0
         self._daily_risk_emits: int = 0
         self._daily_suppressed: Dict[str, int] = {}
+
+        # 自适应节拍跟进状态
+        self._last_adapt_ts: float = 0.0
+        self._last_adapt_desc: str = ""
+        self._adapt_count: int = 0
 
         # TTL 缓存的实证 route_scorecard
         self._scorecard_cache: Dict[str, Dict[str, Any]] = {}
@@ -780,25 +945,114 @@ class SignalConvergenceHub:
         # ATS 心跳缓存（供 TK tk_defer_buy_voice_to_ats 使用）
         self._ats_alive_cache: Tuple[float, bool] = (0.0, False)
 
+    def _effective_config_path(self) -> Path:
+        if self._config_path is not None:
+            return self._config_path
+        return _resolve_conf_path("signal_convergence_config.json")
+
     def _load_config(self) -> None:
+        if self._config_path is None and bool(os.environ.get("PYTEST_CURRENT_TEST")):
+            return
         try:
-            cfg_path = _resolve_conf_path("signal_convergence_config.json")
+            cfg_path = self._effective_config_path()
             if cfg_path.is_file():
                 raw = json.loads(cfg_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    for k, v in raw.items():
-                        if k in self._config:
-                            self._config[k] = v
+                    self._config.update(_sanitize_config_updates(raw))
         except Exception as exc:
             logger.debug("[ConvergenceHub] load config skipped: %s", exc)
+
+    def save_config(self, config_path: Optional[str | Path] = None) -> Path:
+        """线程安全、原子落盘 UTF-8 无 BOM JSON 配置文件。"""
+        with self._lock:
+            payload = dict(self._config)
+            target = Path(config_path) if config_path is not None else self._effective_config_path()
+        with self._io_lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".conv_cfg_",
+                suffix=".tmp",
+                dir=str(target.parent),
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(payload, fh, ensure_ascii=False, indent=2)
+                    fh.write("\n")
+                os.replace(tmp_name, target)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_name):
+                        os.remove(tmp_name)
+                except OSError:
+                    pass
+                raise
+        return target
 
     def get_config(self) -> Dict[str, Any]:
         with self._lock:
             return dict(self._config)
 
-    def update_config(self, updates: Dict[str, Any]) -> None:
+    def update_config(
+        self,
+        updates: Dict[str, Any],
+        *,
+        persist: bool = False,
+    ) -> Dict[str, Any]:
+        clean = _sanitize_config_updates(updates)
         with self._lock:
-            self._config.update(updates or {})
+            if clean:
+                self._config.update(clean)
+                self._config_version += 1
+            snap = dict(self._config)
+        if persist:
+            try:
+                self.save_config()
+            except Exception as exc:
+                logger.warning("[ConvergenceHub] save config failed: %s", exc)
+        return snap
+
+    def reset_config(self, *, persist: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            self._config = dict(DEFAULT_CONFIG)
+            self._config_version += 1
+            snap = dict(self._config)
+        if persist:
+            try:
+                self.save_config()
+            except Exception as exc:
+                logger.warning("[ConvergenceHub] reset config save failed: %s", exc)
+        return snap
+
+    def _record_recent_emit(
+        self,
+        *,
+        ts: float,
+        code: str,
+        name: str,
+        source: str,
+        decision_code: str,
+        direction: str,
+        quality_score: float,
+        day_pct: float,
+        reason: str,
+        progression_tag: str = "",
+        regime_light: str = "",
+    ) -> None:
+        self._recent_emits.append({
+            "ts": float(ts),
+            "time_str": time.strftime("%H:%M:%S", time.localtime(ts)),
+            "code": _norm_code6(code),
+            "name": str(name or code or ""),
+            "source": str(source or ""),
+            "decision_code": str(decision_code or ""),
+            "kind_label": _EMIT_KIND_CN.get(str(decision_code or ""), str(direction or "")),
+            "direction": str(direction or ""),
+            "quality_score": round(_safe_float(quality_score, 0.0), 1),
+            "day_pct": round(_safe_float(day_pct, 0.0), 2),
+            "progression_tag": str(progression_tag or ""),
+            "reason": str(reason or ""),
+            "regime_light": str(regime_light or ""),
+        })
 
     def _reset_if_new_day(self, day: str) -> None:
         if day and day != self._day:
@@ -810,11 +1064,15 @@ class SignalConvergenceHub:
             self._last_macro_ebb_ts = 0.0
             self._macro_ebb_daily_count = 0
             self._emit_timestamps_non_p0.clear()
+            self._recent_emits.clear()
             self._daily_non_p0_emits = 0
             self._daily_first_emits = 0
             self._daily_progression_emits = 0
             self._daily_risk_emits = 0
             self._daily_suppressed.clear()
+            self._last_adapt_ts = 0.0
+            self._last_adapt_desc = ""
+            self._adapt_count = 0
 
     def _bump_suppressed(self, code: str) -> None:
         self._daily_suppressed[code] = self._daily_suppressed.get(code, 0) + 1
@@ -1057,6 +1315,17 @@ class SignalConvergenceHub:
             if cand.is_force:
                 st.last_decision = "EMIT_FIRST"
                 st.last_reason = cand.reason
+                self._record_recent_emit(
+                    ts=now_ts,
+                    code=cand.code,
+                    name=cand.name,
+                    source=cand.source,
+                    decision_code="EMIT_FIRST",
+                    direction=cand.direction,
+                    quality_score=max(cand.raw_score, 85.0),
+                    day_pct=cand.day_pct,
+                    reason=cand.reason,
+                )
                 return ConvergenceDecision(
                     admit=True,
                     decision_code="EMIT_FIRST",
@@ -1191,6 +1460,17 @@ class SignalConvergenceHub:
                 st.last_decision = "EMIT_RISK"
                 st.last_reason = cand.reason
                 self._daily_risk_emits += 1
+                self._record_recent_emit(
+                    ts=now_ts,
+                    code=cand.code,
+                    name=cand.name,
+                    source=cand.source,
+                    decision_code="EMIT_RISK",
+                    direction=cand.direction,
+                    quality_score=max(cand.raw_score, 90.0),
+                    day_pct=cand.day_pct,
+                    reason=cand.reason,
+                )
                 return ConvergenceDecision(
                     admit=True,
                     decision_code="EMIT_RISK",
@@ -1203,8 +1483,9 @@ class SignalConvergenceHub:
 
             # 4. BUY 方向：五维质量评估
             reg = regime_snap if regime_snap is not None else self._get_cached_regime_snapshot()
+            reg_light = str((reg or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
             sc_map = scorecard_map if scorecard_map is not None else self._get_scorecard_map()
-            q_score, breakdown = evaluate_signal_quality(st, cand, reg, sc_map)
+            q_score, breakdown = evaluate_signal_quality(st, cand, reg, sc_map, config=self._config)
             st.latest_quality = q_score
             if q_score > st.peak_quality:
                 st.peak_quality = q_score
@@ -1247,7 +1528,7 @@ class SignalConvergenceHub:
                     breakdown=breakdown,
                 )
 
-            threshold = _threshold_for_regime(reg)
+            threshold = _threshold_for_regime(reg, self._config)
             # 5. 已播过买点 → 走持续性/质量递进门禁
             if st.buy_broadcast_count >= 1:
                 allowed, d_code, p_tag = self._check_buy_progression(st, cand, now_ts)
@@ -1301,6 +1582,19 @@ class SignalConvergenceHub:
                 merged_rsn = f"{p_tag}{cand.reason}" if p_tag and p_tag not in cand.reason else cand.reason
                 st.last_decision = "EMIT_PROGRESSION"
                 st.last_reason = p_tag or merged_rsn[:40]
+                self._record_recent_emit(
+                    ts=now_ts,
+                    code=cand.code,
+                    name=cand.name,
+                    source=cand.source,
+                    decision_code="EMIT_PROGRESSION",
+                    direction=cand.direction,
+                    quality_score=q_score,
+                    day_pct=cand.day_pct,
+                    reason=merged_rsn,
+                    progression_tag=p_tag,
+                    regime_light=reg_light,
+                )
                 return ConvergenceDecision(
                     admit=True,
                     decision_code="EMIT_PROGRESSION",
@@ -1332,11 +1626,14 @@ class SignalConvergenceHub:
                 )
 
             if q_score < threshold:
-                d_code = "SUPPRESS_REGIME" if (str((reg or {}).get("regime_light") or "") == "RED_DEFENSE" and q_score >= 58.0) else "HOLD_IN_POOL"
+                yellow_base = _safe_float(self._config.get("threshold_yellow", 58.0), 58.0)
+                d_code = "SUPPRESS_REGIME" if (reg_light == "RED_DEFENSE" and q_score >= yellow_base) else "HOLD_IN_POOL"
                 st.state = "CANDIDATE"
                 st.last_decision = d_code
                 st.last_reason = f"质量分{q_score:.0f}<{threshold:.0f}留池观察"
                 self._bump_suppressed(d_code)
+                if bool(self._config.get("auto_adapt_enabled", False)):
+                    self.maybe_auto_adapt(now_ts=now_ts, regime_snap=reg, force=False, persist=True)
                 return ConvergenceDecision(
                     admit=False,
                     decision_code=d_code,
@@ -1367,6 +1664,21 @@ class SignalConvergenceHub:
             self._daily_first_emits += 1
             st.last_decision = "EMIT_FIRST"
             st.last_reason = f"质量{q_score:.0f}达标放行"
+            self._record_recent_emit(
+                ts=now_ts,
+                code=cand.code,
+                name=cand.name,
+                source=cand.source,
+                decision_code="EMIT_FIRST",
+                direction=cand.direction,
+                quality_score=q_score,
+                day_pct=cand.day_pct,
+                reason=cand.reason,
+                progression_tag="【首报确认】",
+                regime_light=reg_light,
+            )
+            if bool(self._config.get("auto_adapt_enabled", False)):
+                self.maybe_auto_adapt(now_ts=now_ts, regime_snap=reg, force=False, persist=True)
             return ConvergenceDecision(
                 admit=True,
                 decision_code="EMIT_FIRST",
@@ -1451,7 +1763,7 @@ class SignalConvergenceHub:
                 if kind == "GROUP_EBB_WARN":
                     names_cn = str(lead.get("names_cn") or lead.get("name") or "")
                     cnt = int(lead.get("count") or 2)
-                    return {
+                    out = {
                         "kind": "GROUP_EBB_WARN",
                         "code": lead_code,
                         "name": f"群体退潮·{lead_sec}",
@@ -1462,9 +1774,15 @@ class SignalConvergenceHub:
                         "win_rate": "群体退潮",
                         "reason": f"主线群体退潮警报，{lead_sec}等{cnt}只关注强股同步破均转弱，包括{names_cn}，平均距均{avg_vb:+.1f}%，注意高位锁盈防守",
                     }
+                    self._record_recent_emit(
+                        ts=ts, code=lead_code, name=out["name"], source="潮汐退潮预警",
+                        decision_code="GROUP_EBB_WARN", direction="MACRO_EBB",
+                        quality_score=95.0, day_pct=0.0, reason=out["reason"],
+                    )
+                    return out
                 msg = str(lead.get("message") or "").strip()
                 reason = msg if "主线退潮警报" in msg else f"主线退潮警报，{lead_sec}由强转弱降温退潮，强度{lead_fs:.0f}，距均{avg_vb:+.1f}%，注意高位锁盈防守"
-                return {
+                out = {
                     "kind": "SECTOR_EBB",
                     "code": lead_code,
                     "name": f"主线退潮·{lead_sec}",
@@ -1475,6 +1793,12 @@ class SignalConvergenceHub:
                     "win_rate": "主线退潮",
                     "reason": reason,
                 }
+                self._record_recent_emit(
+                    ts=ts, code=lead_code, name=out["name"], source="潮汐退潮预警",
+                    decision_code="SECTOR_EBB", direction="MACRO_EBB",
+                    quality_score=95.0, day_pct=0.0, reason=out["reason"],
+                )
+                return out
 
             sec_names = [str(e.get("new_sector") or e.get("sector") or "") for e in accepted]
             top3 = "、".join(sec_names[:3])
@@ -1484,7 +1808,7 @@ class SignalConvergenceHub:
                     cc = _norm_code6(c)
                     if cc:
                         all_codes.append(cc)
-            return {
+            out = {
                 "kind": "MACRO_EBB_SUMMARY",
                 "code": lead_code,
                 "name": f"主线批量退潮·{lead_sec}等{len(accepted)}板块",
@@ -1498,9 +1822,227 @@ class SignalConvergenceHub:
                     f"最强降温{lead_sec}(强度{lead_fs:.0f})，平均距均{avg_vb:+.1f}%，注意高位锁盈防守"
                 ),
             }
+            self._record_recent_emit(
+                ts=ts, code=lead_code, name=out["name"], source="潮汐退潮预警",
+                decision_code="MACRO_EBB_SUMMARY", direction="MACRO_EBB",
+                quality_score=95.0, day_pct=0.0, reason=out["reason"],
+            )
+            return out
+
+    def _window_emit_counts_locked(self, now_ts: float) -> Tuple[int, int]:
+        cutoff_60 = now_ts - 60.0
+        cutoff_600 = now_ts - 600.0
+        c60 = 0
+        c600 = 0
+        for t in self._emit_timestamps_non_p0:
+            if t >= cutoff_600:
+                c600 += 1
+                if t >= cutoff_60:
+                    c60 += 1
+        return c60, c600
+
+    def evaluate_adaptive_status(
+        self,
+        now_ts: Optional[float] = None,
+        regime_snap: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """纯内存诊断当前播报节拍（偏严冷清 / 节拍健康 / 偏松偏吵）并给出安全护栏内建议。"""
+        ts = float(now_ts if now_ts is not None else time.time())
+        reg = regime_snap if regime_snap is not None else self._get_cached_regime_snapshot()
+        with self._lock:
+            reg_light = str((reg or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
+            thr_key = _regime_threshold_key(reg_light)
+            base_thr = float(DEFAULT_CONFIG[thr_key])
+            active_thr = _safe_float(self._config.get(thr_key, base_thr), base_thr)
+            lo_guard = max(42.0, base_thr - 10.0)
+            hi_guard = min(82.0, base_thr + 10.0)
+
+            win60, win600 = self._window_emit_counts_locked(ts)
+            win60_max = int(self._config.get("window_60s_max", 12))
+            target_min = int(self._config.get("adapt_target_per_10m_min", 2))
+            target_max = int(self._config.get("adapt_target_per_10m_max", 12))
+
+            near_threshold_count = sum(
+                1
+                for st in self._pool.values()
+                if st.buy_broadcast_count == 0
+                and (active_thr - 8.0) <= st.latest_quality < active_thr
+            )
+            suppressed_gate = int(self._daily_suppressed.get("HOLD_IN_POOL", 0)) + int(
+                self._daily_suppressed.get("SUPPRESS_REGIME", 0)
+            )
+            chase_pen = _safe_float(self._config.get("red_chase_penalty", 8.0), 8.0)
+
+            suggested: Dict[str, Any] = {}
+            status = "BALANCED"
+            label = "🟢节拍健康"
+            reason = f"10分钟播报 {win600} 条 (目标 {target_min}~{target_max})，当前门槛 {active_thr:.1f} 分"
+
+            if win600 < target_min and (suppressed_gate >= 3 or near_threshold_count >= 2):
+                new_thr = round(max(lo_guard, active_thr - 3.0), 1)
+                if new_thr < active_thr:
+                    suggested[thr_key] = new_thr
+                if reg_light == "RED_DEFENSE" and chase_pen > 4.0:
+                    suggested["red_chase_penalty"] = round(max(4.0, chase_pen - 2.0), 1)
+                if suggested:
+                    status = "TOO_QUIET"
+                    label = "🔵偏严冷清"
+                    parts = [f"{thr_key}:{active_thr:.0f}->{suggested[thr_key]:.0f}"] if thr_key in suggested else []
+                    if "red_chase_penalty" in suggested:
+                        parts.append(f"追涨扣:{chase_pen:.0f}->{suggested['red_chase_penalty']:.0f}")
+                    reason = (
+                        f"10分钟仅{win600}条，拦门槛{suppressed_gate}次/贴近阈值{near_threshold_count}只，"
+                        f"建议放宽({' / '.join(parts)})"
+                    )
+            elif win600 > target_max or win60 >= max(3, int(win60_max * 0.8)):
+                new_thr = round(min(hi_guard, active_thr + 3.0), 1)
+                if new_thr > active_thr:
+                    suggested[thr_key] = new_thr
+                if reg_light == "RED_DEFENSE" and chase_pen < 16.0:
+                    suggested["red_chase_penalty"] = round(min(16.0, chase_pen + 2.0), 1)
+                if suggested:
+                    status = "TOO_NOISY"
+                    label = "🟠偏松偏吵"
+                    parts = [f"{thr_key}:{active_thr:.0f}->{suggested[thr_key]:.0f}"] if thr_key in suggested else []
+                    if "red_chase_penalty" in suggested:
+                        parts.append(f"追涨扣:{chase_pen:.0f}->{suggested['red_chase_penalty']:.0f}")
+                    reason = (
+                        f"10分钟达{win600}条(60s:{win60}/{win60_max})，"
+                        f"建议收紧({' / '.join(parts)})"
+                    )
+
+            return {
+                "status": status,
+                "label": label,
+                "reason": reason,
+                "regime_light": reg_light,
+                "threshold_key": thr_key,
+                "active_threshold": round(active_thr, 1),
+                "window_600s_count": win600,
+                "window_60s_count": win60,
+                "near_threshold_count": near_threshold_count,
+                "suppressed_gate_count": suppressed_gate,
+                "suggested_updates": suggested,
+                "last_adapt_desc": self._last_adapt_desc,
+                "adapt_count": self._adapt_count,
+                "auto_adapt_enabled": bool(self._config.get("auto_adapt_enabled", False)),
+            }
+
+    def maybe_auto_adapt(
+        self,
+        now_ts: Optional[float] = None,
+        regime_snap: Optional[Dict[str, Any]] = None,
+        *,
+        force: bool = False,
+        persist: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """按节拍状态在安全护栏内自动微调当前生态门槛（受最小冷却间隔与样本数保护）。"""
+        ts = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            if not force:
+                if not bool(self._config.get("auto_adapt_enabled", False)):
+                    return None
+                min_cd = float(self._config.get("adapt_min_interval_sec", 300.0))
+                if self._last_adapt_ts > 0.0 and (ts - self._last_adapt_ts) < min_cd:
+                    return None
+                hhmmss = _hhmmss_int(ts)
+                if 90000 <= hhmmss < 93500:
+                    return None
+                if len(self._pool) < 3:
+                    return None
+            diag = self.evaluate_adaptive_status(now_ts=ts, regime_snap=regime_snap)
+            sug = dict(diag.get("suggested_updates") or {})
+            if not sug:
+                return None
+            thr_key = str(diag["threshold_key"])
+            old_thr = float(diag["active_threshold"])
+            self._config.update(_sanitize_config_updates(sug))
+            self._config_version += 1
+            new_thr = _safe_float(self._config.get(thr_key, old_thr), old_thr)
+            t_str = time.strftime("%H:%M:%S", time.localtime(ts))
+            self._last_adapt_ts = ts
+            self._adapt_count += 1
+            self._last_adapt_desc = f"[{t_str}] {diag['label']} {thr_key}:{old_thr:.0f}->{new_thr:.0f} | {diag['reason']}"
+            result = {
+                "applied_updates": dict(sug),
+                "desc": self._last_adapt_desc,
+                "config": dict(self._config),
+                "adaptive": dict(diag),
+            }
+        if persist:
+            try:
+                self.save_config()
+            except Exception as exc:
+                logger.warning("[ConvergenceHub] auto adapt save config failed: %s", exc)
+        return result
+
+    def nudge_active_regime(
+        self,
+        delta: float,
+        *,
+        regime_snap: Optional[Dict[str, Any]] = None,
+        persist: bool = True,
+    ) -> Dict[str, Any]:
+        """一键快速手动微调当前生态灯门槛（及红灯追涨扣分）。"""
+        reg = regime_snap if regime_snap is not None else self._get_cached_regime_snapshot()
+        reg_light = str((reg or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
+        thr_key = _regime_threshold_key(reg_light)
+        with self._lock:
+            old_thr = _safe_float(self._config.get(thr_key, DEFAULT_CONFIG[thr_key]), float(DEFAULT_CONFIG[thr_key]))
+            new_thr = round(max(30.0, min(95.0, old_thr + float(delta))), 1)
+            updates: Dict[str, Any] = {thr_key: new_thr}
+            if reg_light == "RED_DEFENSE":
+                old_pen = _safe_float(self._config.get("red_chase_penalty", 8.0), 8.0)
+                pen_delta = -2.0 if delta < 0 else (2.0 if delta > 0 else 0.0)
+                if pen_delta != 0.0:
+                    updates["red_chase_penalty"] = round(max(0.0, min(40.0, old_pen + pen_delta)), 1)
+            t_str = time.strftime("%H:%M:%S")
+            self._config.update(_sanitize_config_updates(updates))
+            self._config_version += 1
+            self._last_adapt_desc = f"[{t_str}] 手动微调 {thr_key}:{old_thr:.0f}->{new_thr:.0f}"
+            snap = dict(self._config)
+        if persist:
+            try:
+                self.save_config()
+            except Exception as exc:
+                logger.warning("[ConvergenceHub] nudge save config failed: %s", exc)
+        return snap
+
+    def preview_pool_impact(
+        self,
+        candidate_config: Dict[str, Any],
+        *,
+        regime_snap: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """纯内存试算：基于当前池内个股分数估算新门槛可过线总数与新增可解锁未播股数。"""
+        reg = regime_snap if regime_snap is not None else self._get_cached_regime_snapshot()
+        with self._lock:
+            merged = dict(self._config)
+            merged.update(_sanitize_config_updates(candidate_config))
+            cur_thr = _threshold_for_regime(reg, self._config)
+            new_thr = _threshold_for_regime(reg, merged)
+            cur_pass = 0
+            new_pass = 0
+            newly_unlocked = 0
+            for st in self._pool.values():
+                if st.latest_quality >= cur_thr:
+                    cur_pass += 1
+                if st.latest_quality >= new_thr:
+                    new_pass += 1
+                    if st.buy_broadcast_count == 0 and st.latest_quality < cur_thr:
+                        newly_unlocked += 1
+            return {
+                "current_threshold": round(cur_thr, 1),
+                "preview_threshold": round(new_thr, 1),
+                "pool_size": len(self._pool),
+                "current_pass_count": cur_pass,
+                "preview_pass_count": new_pass,
+                "newly_unlocked": newly_unlocked,
+            }
 
     def get_pool_snapshot(self, limit: int = 120) -> Dict[str, Any]:
         """返回只读监控池快照与顶层汇总统计（供作战总台 Tab 渲染）。"""
+        reg = self._get_cached_regime_snapshot()
         with self._lock:
             now_ts = time.time()
             expire_sec = float(self._config.get("candidate_expire_sec", 1800.0))
@@ -1544,6 +2086,10 @@ class SignalConvergenceHub:
                 )
             )
             soft_budget = int(self._config["daily_soft_budget"])
+            win60, win600 = self._window_emit_counts_locked(now_ts)
+            reg_light = str((reg or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
+            active_thr = _threshold_for_regime(reg, self._config)
+            total_emits = self._daily_non_p0_emits + self._daily_risk_emits + self._macro_ebb_daily_count
             summary = {
                 "day": self._day or _day_str(now_ts),
                 "pool_size": len(self._pool),
@@ -1554,12 +2100,25 @@ class SignalConvergenceHub:
                 "progression_emits": self._daily_progression_emits,
                 "risk_emits": self._daily_risk_emits,
                 "macro_ebb_emits": self._macro_ebb_daily_count,
+                "total_emits": total_emits,
+                "window_60s_count": win60,
+                "window_60s_max": int(self._config["window_60s_max"]),
+                "window_600s_count": win600,
+                "window_600s_max": int(self._config["window_600s_max"]),
+                "regime_light": reg_light,
+                "active_threshold": round(active_thr, 1),
+                "config_version": self._config_version,
+                "config_path": str(self._effective_config_path()),
                 "saturated_count": sum(1 for st in self._pool.values() if st.state == "SATURATED"),
                 "suppressed_total": int(sum(self._daily_suppressed.values())),
                 "suppressed_by_code": dict(self._daily_suppressed),
             }
+            adaptive = self.evaluate_adaptive_status(now_ts=now_ts, regime_snap=reg)
             return {
                 "summary": summary,
+                "config": dict(self._config),
+                "adaptive": adaptive,
+                "recent_emits": list(reversed(self._recent_emits))[:50],
                 "rows": rows[:max(1, int(limit))],
             }
 

@@ -604,3 +604,75 @@ def test_convergence_hub_red_defense_allows_core_signals_and_blocks_st():
         regime_snap=red_reg,
     )
     assert d_lu.admit is False and d_lu.decision_code == "SUPPRESS_SEALED"
+
+
+def test_hdf5_multithread_concurrency_and_lock_safety(tmp_path):
+    """验证 HDF5 并发读写均受 _HDF_GLOBAL_LOCK / SafeHDFStore 保护且 cube 可复用构建超跌档案。"""
+    import threading
+    import pandas as pd
+    from JSONData.tdx_hdf5_api import _HDF_GLOBAL_LOCK
+    from ats.fusion import daily_position_matrix as dpm_mod
+    from ats.fusion import market_ctx as mctx_mod
+    from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+
+    # 1. 全局锁同一性校验
+    assert dpm_mod._H5_LOCK is _HDF_GLOBAL_LOCK
+    assert mctx_mod._H5_LOCK is _HDF_GLOBAL_LOCK
+
+    # 2. 在隔离 tmp_path 创建含 /all_300 的临时 HDF5 日线文件
+    h5_path = tmp_path / "tdx_all_df_300.h5"
+    dates = pd.bdate_range("2026-12-10", periods=10).strftime("%Y-%m-%d").tolist()
+    codes = [f"600{i:03d}" for i in range(1, 21)]
+    rows = []
+    for c in codes:
+        for j, d in enumerate(dates):
+            px = 10.0 + j * 0.1
+            rows.append((c, d, px, px + 0.2, px - 0.1, px + 0.05, 100000.0, 1000000.0))
+    df = pd.DataFrame(rows, columns=["code", "date", "open", "high", "low", "close", "vol", "amount"])
+    df = df.set_index(["code", "date"])
+    with _HDF_GLOBAL_LOCK:
+        with pd.HDFStore(str(h5_path), mode="w") as st:
+            st.put("/all_300", df, format="fixed")
+
+    # 3. 6 个线程并发反复读取同一 HDF5（覆盖 SafeHDFStore + _HDF_GLOBAL_LOCK 双路径）
+    errors = []
+    results = []
+    res_lock = threading.Lock()
+
+    def _worker(idx: int):
+        try:
+            for _ in range(4):
+                if idx % 2 == 0:
+                    cube = dpm_mod.DailyHistoryCube.from_hdf5(h5_path, max_days=30)
+                    with res_lock:
+                        results.append(len(cube.codes))
+                else:
+                    with _HDF_GLOBAL_LOCK:
+                        sub = pd.read_hdf(str(h5_path), key="/all_300")
+                    with res_lock:
+                        results.append(len(sub))
+        except Exception as exc:
+            with res_lock:
+                errors.append(repr(exc))
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+        assert not t.is_alive(), "并发 HDF5 读取线程发生死锁或超时"
+
+    assert errors == [], f"并发 HDF5 读取报错: {errors}"
+    assert len(results) == 24
+    assert all(x in (20, 200) for x in results)
+
+    # 4. 验证 _try_build_exhaustion_from_cube 复用同一个 cube 完成建档与 .npz 落盘
+    cube = dpm_mod.DailyHistoryCube.from_hdf5(h5_path, max_days=30)
+    eng = CatcherAlignmentEngine()
+    target_day = "2026-12-28"
+    npz_out = tmp_path / f"exhaustion_matrix_{target_day}.npz"
+    ok = eng._try_build_exhaustion_from_cube(target_day, cube, npz_path_override=npz_out)
+    assert ok is True
+    assert eng._exhaustion_ctx_day == target_day
+    assert eng._exhaustion_ctx is not None and eng._exhaustion_ctx.is_full
+    assert npz_out.is_file()

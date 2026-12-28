@@ -38,8 +38,10 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -48,6 +50,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -441,6 +444,7 @@ class CommandCenterDialog(QWidget):
         evaluator: Optional[MarketRegimeTrapEvaluator] = None,
         ledger: Any = None,
         catcher_engine: Any = None,
+        convergence_hub: Any = None,
         auto_start_timer: bool = True,
     ):
         # 传 None 彻底剥离 Win32 HWND Owner 从属关系，成为独立顶层窗口，避免阻塞或压制 ATS 主窗口
@@ -460,6 +464,14 @@ class CommandCenterDialog(QWidget):
         self._evaluator = evaluator or MarketRegimeTrapEvaluator.get_instance()
         self._ledger = ledger if ledger is not None else get_unified_ledger()
         self._catcher_engine = catcher_engine
+        self._convergence_hub = convergence_hub
+        self._auto_start_timer = bool(auto_start_timer)
+        self._conv_cfg_dirty: bool = False
+        self._conv_cfg_syncing: bool = False
+        self._conv_cfg_last_ver: int = -1
+        self._conv_last_snapshot: Dict[str, Any] = {}
+        self._conv_tab_index: int = -1
+        self._conv_last_tab_text: str = ""
         self._extra_tdx_records: List[HoldingRecord] = []
         self._refreshing = False
         self._closed = False
@@ -544,6 +556,9 @@ class CommandCenterDialog(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(10000)
         self._timer.timeout.connect(self.refresh_async)
+        self._conv_fast_timer = QTimer(self)
+        self._conv_fast_timer.setInterval(2000)
+        self._conv_fast_timer.timeout.connect(self._refresh_convergence_fast)
         if auto_start_timer:
             self._timer.start()
             QTimer.singleShot(50, self.refresh_async)
@@ -559,7 +574,7 @@ class CommandCenterDialog(QWidget):
             QHeaderView::section:hover { background-color: #243247; color: #e2e8f0; }
             QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 10px; }
             QPushButton:hover { background-color: #334155; }
-            QLineEdit, QComboBox { background-color: #131a24; color: #e2e8f0; border: 1px solid #334155; border-radius: 3px; padding: 2px 6px; }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { background-color: #131a24; color: #e2e8f0; border: 1px solid #334155; border-radius: 3px; padding: 2px 5px; }
             QTabWidget::pane { border: 1px solid #263242; }
             QTabBar::tab { background-color: #161f2c; color: #94a3b8; padding: 5px 14px; border: 1px solid #263242; }
             QTabBar::tab:selected { background-color: #1e3a5f; color: #00e676; font-weight: bold; }
@@ -687,17 +702,199 @@ class CommandCenterDialog(QWidget):
         al.addWidget(self.tbl_alerts)
         self.bottom_tabs.addTab(tab_alerts, "🔔 语音/弹窗全量回放（防错过）")
 
-        # Tab C: 信号收敛池（SignalConvergenceHub 内部状态机实时只读视图）
+        # Tab C: 信号收敛池（实时播报计数/内容流 + 策略阈值热调 + 自适应跟进）
         tab_conv = QWidget()
         cv_lay = QVBoxLayout(tab_conv)
         cv_lay.setContentsMargins(4, 4, 4, 4)
+        cv_lay.setSpacing(4)
+
+        # 第 1 行：实时播报计数条 + 折叠调参按钮
+        cv_top_row = QHBoxLayout()
+        cv_top_row.setContentsMargins(0, 0, 0, 0)
+        cv_top_row.setSpacing(6)
         self.lbl_conv_summary = QLabel("信号收敛池: 尚未加载")
-        self.lbl_conv_summary.setStyleSheet("color: #94a3b8; font-size: 8.5pt; padding: 2px 4px;")
-        cv_lay.addWidget(self.lbl_conv_summary)
+        self.lbl_conv_summary.setStyleSheet("color: #cbd5e1; font-size: 8.5pt; padding: 2px 4px;")
+        self.lbl_conv_summary.setWordWrap(True)
+        cv_top_row.addWidget(self.lbl_conv_summary, 1)
+
+        self.btn_conv_cfg_toggle = QPushButton("⚙️ 参数调优")
+        self.btn_conv_cfg_toggle.setCheckable(True)
+        self.btn_conv_cfg_toggle.setChecked(True)
+        self.btn_conv_cfg_toggle.setToolTip("展开或收起播报策略阈值热调面板")
+        self.btn_conv_cfg_toggle.setStyleSheet(
+            "QPushButton { background-color: #1e293b; color: #ffd54f; border: 1px solid #334155; padding: 2px 8px; font-size: 8.5pt; }"
+            "QPushButton:checked { background-color: #2c2614; border: 1px solid #f59e0b; }"
+        )
+        cv_top_row.addWidget(self.btn_conv_cfg_toggle)
+        cv_lay.addLayout(cv_top_row)
+
+        # 第 2 行：自适应跟进状态与一键快速微调条
+        cv_adapt_row = QHBoxLayout()
+        cv_adapt_row.setContentsMargins(0, 0, 0, 0)
+        cv_adapt_row.setSpacing(6)
+        self.chk_conv_auto_adapt = QCheckBox("🤖 自适应跟进")
+        self.chk_conv_auto_adapt.setToolTip("开启后按10分钟播报节拍在安全护栏内自动微调当前生态门槛（最小冷却5分钟）并持久化")
+        self.chk_conv_auto_adapt.setStyleSheet("QCheckBox { color: #93c5fd; font-size: 8.5pt; font-weight: bold; }")
+        self.chk_conv_auto_adapt.toggled.connect(self._on_conv_auto_adapt_toggled)
+        cv_adapt_row.addWidget(self.chk_conv_auto_adapt)
+
+        self.lbl_conv_adapt = QLabel("节拍诊断: 等待数据...")
+        self.lbl_conv_adapt.setStyleSheet("color: #94a3b8; font-size: 8.5pt; padding: 1px 4px;")
+        self.lbl_conv_adapt.setWordWrap(True)
+        cv_adapt_row.addWidget(self.lbl_conv_adapt, 1)
+
+        self.btn_conv_accept_adapt = QPushButton("✨ 采纳建议")
+        self.btn_conv_accept_adapt.setToolTip("立即采纳当前自适应节拍建议并保存")
+        self.btn_conv_accept_adapt.setStyleSheet("QPushButton { background-color: #163042; color: #7dd3fc; border: 1px solid #0284c7; padding: 2px 8px; font-size: 8.5pt; }")
+        self.btn_conv_accept_adapt.clicked.connect(self._on_conv_accept_adapt)
+        cv_adapt_row.addWidget(self.btn_conv_accept_adapt)
+
+        self.btn_conv_loosen = QPushButton("🔽 松一档(-3)")
+        self.btn_conv_loosen.setToolTip("快速放宽当前生态灯门槛3分（红灯同步减轻追涨扣分2分）并立即生效保存")
+        self.btn_conv_loosen.setStyleSheet("QPushButton { background-color: #14332a; color: #6ee7b7; border: 1px solid #10b981; padding: 2px 8px; font-size: 8.5pt; }")
+        self.btn_conv_loosen.clicked.connect(lambda: self._on_conv_nudge(-3.0))
+        cv_adapt_row.addWidget(self.btn_conv_loosen)
+
+        self.btn_conv_tighten = QPushButton("🔼 紧一档(+3)")
+        self.btn_conv_tighten.setToolTip("快速收紧当前生态灯门槛3分（红灯同步加重追涨扣分2分）并立即生效保存")
+        self.btn_conv_tighten.setStyleSheet("QPushButton { background-color: #3a1d1f; color: #fca5a5; border: 1px solid #ef4444; padding: 2px 8px; font-size: 8.5pt; }")
+        self.btn_conv_tighten.clicked.connect(lambda: self._on_conv_nudge(3.0))
+        cv_adapt_row.addWidget(self.btn_conv_tighten)
+        cv_lay.addLayout(cv_adapt_row)
+
+        # 第 3 行：可折叠精确调参面板（两行紧凑网格）
+        self.conv_cfg_panel = QFrame()
+        self.conv_cfg_panel.setStyleSheet("QFrame { background-color: #111827; border: 1px solid #263242; border-radius: 4px; } QLabel { border: none; color: #cbd5e1; font-size: 8.5pt; }")
+        cfg_vbox = QVBoxLayout(self.conv_cfg_panel)
+        cfg_vbox.setContentsMargins(6, 4, 6, 4)
+        cfg_vbox.setSpacing(4)
+
+        cfg_r1 = QHBoxLayout()
+        cfg_r1.setSpacing(5)
+        self.spn_thr_green = QDoubleSpinBox()
+        self.spn_thr_green.setRange(30.0, 95.0)
+        self.spn_thr_green.setSingleStep(1.0)
+        self.spn_thr_green.setDecimals(1)
+        self.spn_thr_yellow = QDoubleSpinBox()
+        self.spn_thr_yellow.setRange(30.0, 95.0)
+        self.spn_thr_yellow.setSingleStep(1.0)
+        self.spn_thr_yellow.setDecimals(1)
+        self.spn_thr_red = QDoubleSpinBox()
+        self.spn_thr_red.setRange(30.0, 95.0)
+        self.spn_thr_red.setSingleStep(1.0)
+        self.spn_thr_red.setDecimals(1)
+        self.spn_red_chase_pen = QDoubleSpinBox()
+        self.spn_red_chase_pen.setRange(0.0, 40.0)
+        self.spn_red_chase_pen.setSingleStep(1.0)
+        self.spn_red_chase_pen.setDecimals(1)
+        self.spn_st_pen = QDoubleSpinBox()
+        self.spn_st_pen.setRange(0.0, 40.0)
+        self.spn_st_pen.setSingleStep(1.0)
+        self.spn_st_pen.setDecimals(1)
+        for lbl_txt, spn in (
+            ("🟢绿灯", self.spn_thr_green),
+            ("🟡黄灯", self.spn_thr_yellow),
+            ("🔴红灯", self.spn_thr_red),
+            ("红灯追涨扣", self.spn_red_chase_pen),
+            ("ST非持扣", self.spn_st_pen),
+        ):
+            cfg_r1.addWidget(QLabel(lbl_txt))
+            spn.setFixedWidth(60)
+            cfg_r1.addWidget(spn)
+        cfg_r1.addSpacing(6)
+        self.btn_conv_preset_loose = QPushButton("宽松")
+        self.btn_conv_preset_std = QPushButton("标准")
+        self.btn_conv_preset_strict = QPushButton("严格")
+        for pname, btn in (
+            ("宽松", self.btn_conv_preset_loose),
+            ("标准", self.btn_conv_preset_std),
+            ("严格", self.btn_conv_preset_strict),
+        ):
+            btn.setStyleSheet("QPushButton { padding: 2px 8px; font-size: 8pt; }")
+            btn.setToolTip(f"一键套用「{pname}」播报审核预设并保存")
+            btn.clicked.connect(lambda _checked=False, pn=pname: self._on_conv_apply_preset(pn))
+            cfg_r1.addWidget(btn)
+        cfg_r1.addStretch(1)
+        cfg_vbox.addLayout(cfg_r1)
+
+        cfg_r2 = QHBoxLayout()
+        cfg_r2.setSpacing(5)
+        self.spn_daily_budget = QSpinBox()
+        self.spn_daily_budget.setRange(10, 5000)
+        self.spn_daily_budget.setSingleStep(20)
+        self.spn_win60 = QSpinBox()
+        self.spn_win60.setRange(1, 120)
+        self.spn_win60.setSingleStep(1)
+        self.spn_win600 = QSpinBox()
+        self.spn_win600.setRange(1, 600)
+        self.spn_win600.setSingleStep(5)
+        self.spn_buy_cap = QSpinBox()
+        self.spn_buy_cap.setRange(1, 20)
+        self.spn_buy_cap.setSingleStep(1)
+        self.spn_buy_cd = QSpinBox()
+        self.spn_buy_cd.setRange(0, 3600)
+        self.spn_buy_cd.setSingleStep(60)
+        for lbl_txt, spn, w in (
+            ("日预算", self.spn_daily_budget, 64),
+            ("60s上限", self.spn_win60, 54),
+            ("10分上限", self.spn_win600, 58),
+            ("买点上限", self.spn_buy_cap, 48),
+            ("递进冷却(s)", self.spn_buy_cd, 64),
+        ):
+            cfg_r2.addWidget(QLabel(lbl_txt))
+            spn.setFixedWidth(w)
+            cfg_r2.addWidget(spn)
+        self.btn_conv_apply = QPushButton("✅ 应用并保存")
+        self.btn_conv_apply.setStyleSheet("QPushButton { background-color: #133324; color: #00e676; border: 1px solid #00c853; padding: 2px 10px; font-size: 8.5pt; font-weight: bold; }")
+        self.btn_conv_apply.clicked.connect(self._on_conv_apply_config)
+        self.btn_conv_reset = QPushButton("↺ 恢复默认")
+        self.btn_conv_reset.setStyleSheet("QPushButton { padding: 2px 8px; font-size: 8.5pt; }")
+        self.btn_conv_reset.clicked.connect(self._on_conv_reset_config)
+        self.lbl_conv_cfg_status = QLabel("已同步当前参数")
+        self.lbl_conv_cfg_status.setStyleSheet("color: #94a3b8; font-size: 8pt; padding-left: 4px;")
+        cfg_r2.addWidget(self.btn_conv_apply)
+        cfg_r2.addWidget(self.btn_conv_reset)
+        cfg_r2.addWidget(self.lbl_conv_cfg_status, 1)
+        cfg_vbox.addLayout(cfg_r2)
+
+        for spn in self._conv_param_spinboxes():
+            spn.valueChanged.connect(self._on_conv_param_edited)
+
+        self.btn_conv_cfg_toggle.toggled.connect(self.conv_cfg_panel.setVisible)
+        cv_lay.addWidget(self.conv_cfg_panel)
+
+        # 左右分栏：左池内打分表，右即时播报内容流
+        self.conv_split = QSplitter(Qt.Orientation.Horizontal)
         self.tbl_convergence = self._make_table(_CONV_HEADERS)
         self._bind_stock_table_interactions(self.tbl_convergence, 0, 1)
-        cv_lay.addWidget(self.tbl_convergence)
-        self.bottom_tabs.addTab(tab_conv, "🧠 信号收敛池")
+        self.conv_split.addWidget(self.tbl_convergence)
+
+        emit_box = QWidget()
+        emit_lay = QVBoxLayout(emit_box)
+        emit_lay.setContentsMargins(2, 0, 0, 0)
+        emit_lay.setSpacing(2)
+        self.lbl_conv_latest_emit = QLabel("📢 最新播报: 暂无放行记录")
+        self.lbl_conv_latest_emit.setStyleSheet(
+            "background-color: #172033; color: #fde68a; border: 1px solid #334155; "
+            "border-radius: 3px; padding: 3px 6px; font-size: 8.5pt;"
+        )
+        self.lbl_conv_latest_emit.setWordWrap(False)
+        emit_lay.addWidget(self.lbl_conv_latest_emit)
+        self.tbl_conv_emits = self._make_table(["时间", "类型", "代码", "名称", "分", "播报内容"])
+        self.tbl_conv_emits.setColumnWidth(0, 62)
+        self.tbl_conv_emits.setColumnWidth(1, 44)
+        self.tbl_conv_emits.setColumnWidth(2, 58)
+        self.tbl_conv_emits.setColumnWidth(3, 72)
+        self.tbl_conv_emits.setColumnWidth(4, 42)
+        self._bind_stock_table_interactions(self.tbl_conv_emits, 2, 3)
+        emit_lay.addWidget(self.tbl_conv_emits, 1)
+        self.conv_split.addWidget(emit_box)
+        self.conv_split.setSizes([760, 560])
+        cv_lay.addWidget(self.conv_split, 1)
+
+        self._conv_tab_index = self.bottom_tabs.addTab(tab_conv, "🧠 信号收敛池")
+        self.bottom_tabs.currentChanged.connect(self._on_bottom_tab_changed)
+        self._sync_conv_cfg_from_hub(force=True)
 
         self.v_split.addWidget(self.bottom_tabs)
         self.v_split.setSizes([470, 290])
@@ -864,8 +1061,8 @@ class CommandCenterDialog(QWidget):
 
                 convergence = {}
                 try:
-                    from ats.signal_convergence_hub import SignalConvergenceHub
-                    convergence = SignalConvergenceHub.get_instance().get_pool_snapshot(limit=120)
+                    hub = self._get_convergence_hub()
+                    convergence = hub.get_pool_snapshot(limit=120) if hub is not None else {}
                 except Exception:
                     convergence = {}
 
@@ -1164,18 +1361,331 @@ class CommandCenterDialog(QWidget):
             self.tbl_alerts.setItem(i, 9, txt_it)
         self._finish_table_render(self.tbl_alerts, "alerts", 2, saved)
 
+    def _get_convergence_hub(self):
+        if self._convergence_hub is not None:
+            return self._convergence_hub
+        try:
+            from ats.signal_convergence_hub import SignalConvergenceHub
+            return SignalConvergenceHub.get_instance()
+        except Exception:
+            return None
+
+    def _conv_param_spinboxes(self) -> tuple:
+        return (
+            self.spn_thr_green,
+            self.spn_thr_yellow,
+            self.spn_thr_red,
+            self.spn_red_chase_pen,
+            self.spn_st_pen,
+            self.spn_daily_budget,
+            self.spn_win60,
+            self.spn_win600,
+            self.spn_buy_cap,
+            self.spn_buy_cd,
+        )
+
+    def _collect_conv_cfg_from_widgets(self) -> Dict[str, Any]:
+        return {
+            "threshold_green": float(self.spn_thr_green.value()),
+            "threshold_yellow": float(self.spn_thr_yellow.value()),
+            "threshold_red": float(self.spn_thr_red.value()),
+            "red_chase_penalty": float(self.spn_red_chase_pen.value()),
+            "st_non_holding_penalty": float(self.spn_st_pen.value()),
+            "daily_soft_budget": int(self.spn_daily_budget.value()),
+            "window_60s_max": int(self.spn_win60.value()),
+            "window_600s_max": int(self.spn_win600.value()),
+            "buy_daily_cap": int(self.spn_buy_cap.value()),
+            "buy_progression_interval_sec": float(self.spn_buy_cd.value()),
+            "auto_adapt_enabled": bool(self.chk_conv_auto_adapt.isChecked()),
+        }
+
+    def _sync_conv_cfg_widgets(self, cfg: Dict[str, Any], cfg_ver: int, *, force: bool = False) -> None:
+        if not isinstance(cfg, dict) or not cfg:
+            return
+        if not force and (self._conv_cfg_dirty or (cfg_ver >= 0 and cfg_ver == self._conv_cfg_last_ver)):
+            return
+        self._conv_cfg_syncing = True
+        try:
+            self.spn_thr_green.setValue(float(cfg.get("threshold_green", 54.0)))
+            self.spn_thr_yellow.setValue(float(cfg.get("threshold_yellow", 58.0)))
+            self.spn_thr_red.setValue(float(cfg.get("threshold_red", 65.0)))
+            self.spn_red_chase_pen.setValue(float(cfg.get("red_chase_penalty", 8.0)))
+            self.spn_st_pen.setValue(float(cfg.get("st_non_holding_penalty", 15.0)))
+            self.spn_daily_budget.setValue(int(cfg.get("daily_soft_budget", 300)))
+            self.spn_win60.setValue(int(cfg.get("window_60s_max", 12)))
+            self.spn_win600.setValue(int(cfg.get("window_600s_max", 60)))
+            self.spn_buy_cap.setValue(int(cfg.get("buy_daily_cap", 3)))
+            self.spn_buy_cd.setValue(int(round(float(cfg.get("buy_progression_interval_sec", 900.0)))))
+            self.chk_conv_auto_adapt.setChecked(bool(cfg.get("auto_adapt_enabled", False)))
+            self._conv_cfg_dirty = False
+            if cfg_ver >= 0:
+                self._conv_cfg_last_ver = cfg_ver
+        finally:
+            self._conv_cfg_syncing = False
+
+    def _sync_conv_cfg_from_hub(self, *, force: bool = False) -> None:
+        hub = self._get_convergence_hub()
+        if hub is None:
+            return
+        try:
+            cfg = hub.get_config()
+            ver = int(getattr(hub, "_config_version", -1))
+            self._sync_conv_cfg_widgets(cfg, ver, force=force)
+        except Exception:
+            pass
+
+    def _on_conv_param_edited(self, *_args) -> None:
+        if self._conv_cfg_syncing:
+            return
+        self._conv_cfg_dirty = True
+        hub = self._get_convergence_hub()
+        preview_txt = ""
+        if hub is not None and hasattr(hub, "preview_pool_impact"):
+            try:
+                pv = hub.preview_pool_impact(self._collect_conv_cfg_from_widgets())
+                preview_txt = (
+                    f" · 试算可过线 {pv.get('preview_pass_count', 0)}/{pv.get('pool_size', 0)}"
+                    f"(+{pv.get('newly_unlocked', 0)})"
+                )
+            except Exception:
+                preview_txt = ""
+        self.lbl_conv_cfg_status.setStyleSheet("color: #fbbf24; font-size: 8pt; padding-left: 4px;")
+        self.lbl_conv_cfg_status.setText(f"* 未应用{preview_txt}")
+
+    def _refresh_convergence_fast(self) -> None:
+        if self._closed or getattr(self, "is_hidden_state", False) or not self.isVisible():
+            return
+        if self._conv_tab_index >= 0 and self.bottom_tabs.currentIndex() != self._conv_tab_index:
+            return
+        hub = self._get_convergence_hub()
+        if hub is None:
+            return
+        try:
+            snap = hub.get_pool_snapshot(limit=120)
+            self._is_rendering = True
+            try:
+                self._render_convergence(snap)
+            finally:
+                self._is_rendering = False
+        except Exception:
+            pass
+
+    def _on_bottom_tab_changed(self, idx: int) -> None:
+        if idx == self._conv_tab_index:
+            self._refresh_convergence_fast()
+            if self._auto_start_timer and not self._closed and not getattr(self, "is_hidden_state", False):
+                if not self._conv_fast_timer.isActive():
+                    self._conv_fast_timer.start()
+        elif hasattr(self, "_conv_fast_timer") and self._conv_fast_timer.isActive():
+            self._conv_fast_timer.stop()
+
+    def _apply_conv_updates_and_refresh(self, updates: Dict[str, Any], status_msg: str) -> None:
+        hub = self._get_convergence_hub()
+        if hub is None:
+            return
+        try:
+            new_cfg = hub.update_config(updates, persist=True)
+            ver = int(getattr(hub, "_config_version", -1))
+            self._conv_cfg_dirty = False
+            self._sync_conv_cfg_widgets(new_cfg, ver, force=True)
+            self.lbl_conv_cfg_status.setStyleSheet("color: #00e676; font-size: 8pt; padding-left: 4px;")
+            self.lbl_conv_cfg_status.setText(status_msg)
+            self._is_rendering = True
+            try:
+                self._render_convergence(hub.get_pool_snapshot(limit=120))
+            finally:
+                self._is_rendering = False
+        except Exception as exc:
+            self.lbl_conv_cfg_status.setStyleSheet("color: #ff5252; font-size: 8pt; padding-left: 4px;")
+            self.lbl_conv_cfg_status.setText(f"保存失败: {exc}")
+
+    def _on_conv_apply_config(self) -> None:
+        self._apply_conv_updates_and_refresh(self._collect_conv_cfg_from_widgets(), "✅ 已生效并保存")
+
+    def _on_conv_apply_preset(self, preset_name: str) -> None:
+        try:
+            from ats.signal_convergence_hub import CONVERGENCE_PRESETS
+            preset = CONVERGENCE_PRESETS.get(preset_name)
+            if preset:
+                self._apply_conv_updates_and_refresh(dict(preset), f"✅ 已切换「{preset_name}」预设并保存")
+        except Exception:
+            pass
+
+    def _on_conv_reset_config(self) -> None:
+        hub = self._get_convergence_hub()
+        if hub is None:
+            return
+        try:
+            new_cfg = hub.reset_config(persist=True)
+            ver = int(getattr(hub, "_config_version", -1))
+            self._conv_cfg_dirty = False
+            self._sync_conv_cfg_widgets(new_cfg, ver, force=True)
+            self.lbl_conv_cfg_status.setStyleSheet("color: #7dd3fc; font-size: 8pt; padding-left: 4px;")
+            self.lbl_conv_cfg_status.setText("↺ 已恢复默认并保存")
+            self._is_rendering = True
+            try:
+                self._render_convergence(hub.get_pool_snapshot(limit=120))
+            finally:
+                self._is_rendering = False
+        except Exception as exc:
+            self.lbl_conv_cfg_status.setStyleSheet("color: #ff5252; font-size: 8pt; padding-left: 4px;")
+            self.lbl_conv_cfg_status.setText(f"重置失败: {exc}")
+
+    def _on_conv_nudge(self, delta: float) -> None:
+        hub = self._get_convergence_hub()
+        if hub is None:
+            return
+        try:
+            new_cfg = hub.nudge_active_regime(delta, persist=True)
+            ver = int(getattr(hub, "_config_version", -1))
+            self._conv_cfg_dirty = False
+            self._sync_conv_cfg_widgets(new_cfg, ver, force=True)
+            arrow = "🔽 放宽" if delta < 0 else "🔼 收紧"
+            self.lbl_conv_cfg_status.setStyleSheet("color: #00e676; font-size: 8pt; padding-left: 4px;")
+            self.lbl_conv_cfg_status.setText(f"{arrow} {abs(delta):.0f} 分并已保存")
+            self._is_rendering = True
+            try:
+                self._render_convergence(hub.get_pool_snapshot(limit=120))
+            finally:
+                self._is_rendering = False
+        except Exception:
+            pass
+
+    def _on_conv_auto_adapt_toggled(self, checked: bool) -> None:
+        if self._conv_cfg_syncing:
+            return
+        msg = "🤖 已开启自适应跟进并保存" if checked else "⏸ 已关闭自适应跟进"
+        self._apply_conv_updates_and_refresh({"auto_adapt_enabled": bool(checked)}, msg)
+
+    def _on_conv_accept_adapt(self) -> None:
+        hub = self._get_convergence_hub()
+        if hub is None:
+            return
+        try:
+            res = hub.maybe_auto_adapt(force=True, persist=True)
+            if res is None:
+                self.lbl_conv_cfg_status.setStyleSheet("color: #94a3b8; font-size: 8pt; padding-left: 4px;")
+                self.lbl_conv_cfg_status.setText("当前节拍健康，无需调整")
+                return
+            ver = int(getattr(hub, "_config_version", -1))
+            self._conv_cfg_dirty = False
+            self._sync_conv_cfg_widgets(res.get("config") or hub.get_config(), ver, force=True)
+            self.lbl_conv_cfg_status.setStyleSheet("color: #00e676; font-size: 8pt; padding-left: 4px;")
+            self.lbl_conv_cfg_status.setText(f"✨ 已采纳: {res.get('desc', '')[:42]}")
+            self._is_rendering = True
+            try:
+                self._render_convergence(hub.get_pool_snapshot(limit=120))
+            finally:
+                self._is_rendering = False
+        except Exception:
+            pass
+
     def _render_convergence(self, data: Dict[str, Any]) -> None:
-        summary = data.get("summary") or {}
-        rows = data.get("rows") or []
+        self._conv_last_snapshot = data if isinstance(data, dict) else {}
+        summary = self._conv_last_snapshot.get("summary") or {}
+        rows = self._conv_last_snapshot.get("rows") or []
+        cfg = self._conv_last_snapshot.get("config") or {}
+        adaptive = self._conv_last_snapshot.get("adaptive") or {}
+        recent_emits = self._conv_last_snapshot.get("recent_emits") or []
+
+        sup_by_code = summary.get("suppressed_by_code") or {}
+        try:
+            from ats.signal_convergence_hub import SUPPRESSION_CODE_CN
+        except Exception:
+            SUPPRESSION_CODE_CN = {}
+        sup_pairs = sorted(
+            ((k, int(v)) for k, v in sup_by_code.items() if int(v or 0) > 0),
+            key=lambda kv: -kv[1],
+        )
+        top_sup = " / ".join(f"{SUPPRESSION_CODE_CN.get(k, k)}:{v}" for k, v in sup_pairs[:3])
+        full_sup = "\n".join(f"{SUPPRESSION_CODE_CN.get(k, k)} ({k}): {v}" for k, v in sup_pairs)
+
+        first_e = int(summary.get("first_emits", 0))
+        prog_e = int(summary.get("progression_emits", 0))
+        risk_e = int(summary.get("risk_emits", 0))
+        macro_e = int(summary.get("macro_ebb_emits", 0))
+        non_p0 = int(summary.get("daily_non_p0_emits", first_e + prog_e))
+        total_emits = int(summary.get("total_emits", non_p0 + risk_e + macro_e))
+        sup_total = int(summary.get("suppressed_total", 0))
+        soft_b = int(summary.get("daily_soft_budget", 300))
+        w60 = int(summary.get("window_60s_count", 0))
+        w60m = int(summary.get("window_60s_max", cfg.get("window_60s_max", 12)))
+        w600 = int(summary.get("window_600s_count", 0))
+        w600m = int(summary.get("window_600s_max", cfg.get("window_600s_max", 60)))
+        reg_light = str(summary.get("regime_light") or adaptive.get("regime_light") or "").upper()
+        reg_icon = "🔴" if reg_light == "RED_DEFENSE" else ("🟢" if reg_light == "GREEN_OFFENSE" else "🟡")
+        act_thr = summary.get("active_threshold")
+        thr_txt = f" | 生效门槛: {reg_icon}{float(act_thr):.1f}分" if act_thr is not None else ""
+        sup_suffix = f" ({top_sup})" if top_sup else ""
+
         if hasattr(self, "lbl_conv_summary"):
             self.lbl_conv_summary.setText(
-                f"入池: {summary.get('pool_size', 0)} 只 | "
-                f"非P0放行: {summary.get('daily_non_p0_emits', 0)}/{summary.get('daily_soft_budget', 60)} "
-                f"(余{summary.get('budget_remaining', 60)}) | "
-                f"首报: {summary.get('first_emits', 0)} | 递进: {summary.get('progression_emits', 0)} | "
-                f"风控: {summary.get('risk_emits', 0)} | 退潮摘要: {summary.get('macro_ebb_emits', 0)} | "
-                f"饱和静默: {summary.get('saturated_count', 0)} | 拦截: {summary.get('suppressed_total', 0)}"
+                f"今日播报 共{total_emits}条 (首报{first_e}·递进{prog_e}·风控{risk_e}·退潮{macro_e}) | "
+                f"节拍 60s:{w60}/{w60m} · 10分:{w600}/{w600m} · 日预算:{non_p0}/{soft_b}"
+                f"{thr_txt} | 入池:{summary.get('pool_size', 0)} · 拦截:{sup_total}{sup_suffix}"
             )
+            self.lbl_conv_summary.setToolTip(full_sup or "暂无拦截记录")
+
+        if self._conv_tab_index >= 0:
+            tab_txt = f"🧠 信号收敛池 (播{total_emits}/拦{sup_total})"
+            if tab_txt != self._conv_last_tab_text:
+                self._conv_last_tab_text = tab_txt
+                self.bottom_tabs.setTabText(self._conv_tab_index, tab_txt)
+
+        if cfg:
+            cfg_ver = int(summary.get("config_version", -1))
+            self._sync_conv_cfg_widgets(cfg, cfg_ver, force=False)
+
+        if hasattr(self, "lbl_conv_adapt") and adaptive:
+            st_lbl = str(adaptive.get("label") or "🟢节拍健康")
+            st_rsn = str(adaptive.get("reason") or "")
+            last_desc = str(adaptive.get("last_adapt_desc") or "")
+            ad_cnt = int(adaptive.get("adapt_count") or 0)
+            extra = f" | 上次({ad_cnt}次): {last_desc}" if last_desc else ""
+            self.lbl_conv_adapt.setText(f"{st_lbl} | {st_rsn}{extra}")
+            self.lbl_conv_adapt.setToolTip(f"{st_rsn}\n{last_desc}".strip())
+            has_sug = bool(adaptive.get("suggested_updates"))
+            self.btn_conv_accept_adapt.setEnabled(has_sug)
+            ad_status = str(adaptive.get("status") or "BALANCED")
+            ad_col = "#7dd3fc" if ad_status == "TOO_QUIET" else ("#fbbf24" if ad_status == "TOO_NOISY" else "#86efac")
+            self.lbl_conv_adapt.setStyleSheet(f"color: {ad_col}; font-size: 8.5pt; padding: 1px 4px;")
+
+        if hasattr(self, "tbl_conv_emits"):
+            if recent_emits:
+                e0 = recent_emits[0]
+                self.lbl_conv_latest_emit.setText(
+                    f"📢 最新播报: [{e0.get('time_str','')}] {e0.get('kind_label','')} "
+                    f"{e0.get('name','')}({e0.get('code','')}) {float(e0.get('quality_score') or 0):.0f}分 · "
+                    f"{str(e0.get('reason') or '')[:80]}"
+                )
+                self.lbl_conv_latest_emit.setToolTip(str(e0.get("reason") or ""))
+            else:
+                self.lbl_conv_latest_emit.setText("📢 最新播报: 暂无放行记录")
+                self.lbl_conv_latest_emit.setToolTip("")
+
+            e_saved = self._capture_table_state(self.tbl_conv_emits, 2)
+            self.tbl_conv_emits.setSortingEnabled(False)
+            self.tbl_conv_emits.setRowCount(len(recent_emits))
+            for i, e in enumerate(recent_emits):
+                k_lbl = str(e.get("kind_label") or "")
+                k_col = (
+                    _C_RED if k_lbl in ("风控", "退潮", "群退", "批退")
+                    else (_C_GREEN if k_lbl in ("首报", "递进") else _C_YELLOW)
+                )
+                c_raw = str(e.get("code") or "").strip()
+                c_key = c_raw.zfill(6) if c_raw.isdigit() else (c_raw or None)
+                q_v = float(e.get("quality_score") or 0.0)
+                r_txt = str(e.get("reason") or "")
+                self.tbl_conv_emits.setItem(i, 0, _txt_item(str(e.get("time_str") or ""), _C_GRAY))
+                self.tbl_conv_emits.setItem(i, 1, _txt_item(k_lbl, k_col))
+                self.tbl_conv_emits.setItem(i, 2, _txt_item(c_raw, _C_CYAN, sort_key=c_key))
+                self.tbl_conv_emits.setItem(i, 3, _txt_item(str(e.get("name") or ""), _C_WHITE))
+                self.tbl_conv_emits.setItem(i, 4, _num_item(q_v, "{:.0f}", _C_GREEN if q_v >= 80 else _C_YELLOW))
+                ri = _txt_item(r_txt, _C_WHITE)
+                ri.setToolTip(r_txt)
+                self.tbl_conv_emits.setItem(i, 5, ri)
+            self._restore_table_state(self.tbl_conv_emits, 2, e_saved)
+
         saved = self._capture_table_state(self.tbl_convergence, 0)
         self.tbl_convergence.setSortingEnabled(False)
         self.tbl_convergence.setRowCount(len(rows))
@@ -1780,7 +2290,7 @@ class CommandCenterDialog(QWidget):
 
     def keyPressEvent(self, event) -> None:
         fw = QApplication.focusWidget()
-        if isinstance(fw, QLineEdit):
+        if isinstance(fw, (QLineEdit, QSpinBox, QDoubleSpinBox)):
             super().keyPressEvent(event)
             return
         if event.key() == Qt.Key.Key_T and event.modifiers() == Qt.KeyboardModifier.NoModifier:
@@ -1806,6 +2316,8 @@ class CommandCenterDialog(QWidget):
                     self._timer.start()
             else:
                 self._timer.stop()
+        if hasattr(self, "_conv_fast_timer"):
+            self._conv_fast_timer.stop()
         if hasattr(self, "snap_timer"):
             self.snap_timer.stop()
         if hasattr(self, "hover_timer"):
@@ -1833,6 +2345,14 @@ class CommandCenterDialog(QWidget):
                 self.hover_timer.start()
             if self._needs_full_render and self._last_payload:
                 self._render_full_payload(self._last_payload)
+            if (
+                self._auto_start_timer
+                and hasattr(self, "_conv_fast_timer")
+                and self._conv_tab_index >= 0
+                and self.bottom_tabs.currentIndex() == self._conv_tab_index
+                and not self._conv_fast_timer.isActive()
+            ):
+                self._conv_fast_timer.start()
         self._save_window_layout(sync=False)
 
     def closeEvent(self, event) -> None:
@@ -1844,7 +2364,7 @@ class CommandCenterDialog(QWidget):
         )
         self._is_open_state = bool(self.is_open_for_restore() and closing_with_ats)
         self._closed = True
-        for tname in ("_timer", "snap_timer", "hover_timer", "_layout_save_timer", "_status_revert_timer"):
+        for tname in ("_timer", "_conv_fast_timer", "snap_timer", "hover_timer", "_layout_save_timer", "_status_revert_timer"):
             t = getattr(self, tname, None)
             if t is not None:
                 t.stop()
