@@ -2037,5 +2037,108 @@ def test_detect_and_snap_respects_win32_left_button_and_skips_redundant_animatio
         qapp.processEvents()
 
 
+def test_signal_dashboard_dock_show_guard_and_edge_resize_alignment(qapp, monkeypatch, dock_config):
+    """验证 TK 信号面板对齐 ATS 的 showEvent 保护期、moveEvent 不误清锚点、resizeEvent 防最大化覆盖及边缘延迟收起。"""
+    import signal_dashboard_panel as sdp_mod
+    from PyQt6.QtCore import QPoint, QRect, QSize
+    from PyQt6.QtGui import QMoveEvent, QResizeEvent
+    from tk_gui_modules import magnetic_dock
+
+    monkeypatch.setattr(sdp_mod, "WINDOW_CONFIG_FILE", dock_config)
+    monkeypatch.setattr(sdp_mod.VolumeDetailsDialog, "_load_stays_on_top", lambda self: False)
+    monkeypatch.setattr(sdp_mod.VolumeDetailsDialog, "load_window_position_qt", lambda *a, **k: None)
+    monkeypatch.setattr(sdp_mod.SignalDashboardPanel, "load_window_position_qt", lambda *a, **k: None)
+    for name in ("_load_alert_history", "_setup_bus_connection", "_save_alert_history",
+                 "_save_ui_state", "_restore_ui_state"):
+        monkeypatch.setattr(sdp_mod.SignalDashboardPanel, name, lambda *a, **k: None)
+
+    panel = sdp_mod.SignalDashboardPanel()
+    try:
+        panel.show()
+        qapp.processEvents()
+        ad = panel._magnetic_dock
+        area = ad.get_screen_area()
+        sx, sy, sw, sh = area.safe_rect
+
+        # 1. 右侧贴边并隐藏后重新展开：showEvent 不得提前清除 _in_snap_action 保护期
+        panel.setGeometry(sx + sw - 500, sy + 60, 500, 360)
+        assert panel._detect_and_snap() is None or panel.anchor_edge == "right"
+        if panel.anchor_edge != "right":
+            ad.detect_and_snap(force_nearest=True)
+        assert panel.anchor_edge == "right"
+        assert ad.hide_to_edge() is True
+        assert panel.is_hidden_state is True
+
+        assert ad.show_normal_position(from_group_toggle=False) is True
+        assert panel.is_hidden_state is False
+        assert panel._in_snap_action is True
+        assert panel.snap_timer.interval() == 350
+
+        # 2. 保护期结束后模拟靠右拖动左边缘放宽（先 Move 再 Resize）：anchor_edge 不清、normal_geometry 同步更新
+        panel._in_snap_action = False
+        ad._move_guard_until = 0.0
+        panel._last_show_time = 0.0
+        old_geo = QRect(panel.geometry())
+        new_geo = QRect(old_geo.x() - 60, old_geo.y(), old_geo.width() + 60, old_geo.height())
+        clock, pos = _setup_clock_and_cursor(monkeypatch, (old_geo.center().x(), old_geo.center().y()))
+        ad._resize_grace_until = 0.0
+        ad._last_resize_mono = 0.0
+        ad._last_nc_activity_mono = 0.0
+        ad._last_edge_intent_mono = 0.0
+        if ad._move_guard_timer is not None:
+            ad._move_guard_timer.stop()
+        panel.setGeometry(new_geo)
+        qapp.sendEvent(panel, QMoveEvent(new_geo.topLeft(), old_geo.topLeft()))
+        qapp.sendEvent(panel, QResizeEvent(new_geo.size(), old_geo.size()))
+        qapp.processEvents()
+        assert panel.anchor_edge == "right"
+        assert panel.normal_geometry == panel.geometry()
+        assert panel.snap_timer.isActive() is True
+
+        # 2b. 边缘调整带（外围 16px）与 resize 宽限期 (1.8s) 内不误收起；宽限期过期且远离后时间驱动收起
+        fg = panel.frameGeometry()
+        pos["pt"] = QPoint(fg.center().x(), fg.center().y())
+        ad.check_hover()  # 标记 _has_hovered_since_show = True
+        pos["pt"] = QPoint(fg.left() - 10, fg.center().y())  # 外围 16px 边缘调整带
+        clock["mono"] += 0.5
+        ad.check_hover()
+        assert panel.is_hidden_state is False
+        # 超过 DOCK_POST_RESIZE_GRACE_SEC(1.8s) + 远离窗口
+        clock["mono"] += magnetic_dock.DOCK_POST_RESIZE_GRACE_SEC + 0.1
+        pos["pt"] = QPoint(fg.left() - 80, fg.center().y())
+        ad.check_hover()
+        assert panel.is_hidden_state is False
+        clock["mono"] += magnetic_dock.DOCK_EDGE_SLIP_LEAVE_DELAY_SEC + 0.1
+        ad.check_hover()
+        assert panel.is_hidden_state is True
+
+        # 3. 展开后模拟最大化：moveEvent/resizeEvent 停 snap_timer 且不覆盖 normal_geometry
+        assert ad.show_normal_position(from_group_toggle=False) is True
+        saved_normal = QRect(panel.normal_geometry)
+        panel._in_snap_action = False
+        ad._move_guard_until = 0.0
+        ad._expected_rect = None
+        if ad._move_guard_timer is not None:
+            ad._move_guard_timer.stop()
+        panel.snap_timer.start(350)
+        monkeypatch.setattr(panel, "isMaximized", lambda: True)
+        qapp.sendEvent(panel, QMoveEvent(QPoint(sx, sy), saved_normal.topLeft()))
+        qapp.sendEvent(panel, QResizeEvent(QSize(sw, sh), saved_normal.size()))
+        qapp.processEvents()
+        assert panel.snap_timer.isActive() is False
+        assert panel.normal_geometry == saved_normal
+
+        # 4. 取消最大化并移至屏幕中央 -> detect_and_snap 干净脱吸
+        monkeypatch.setattr(panel, "isMaximized", lambda: False)
+        panel.setGeometry(sx + max(80, (sw - 460) // 2), sy + max(80, (sh - 320) // 2), 460, 320)
+        qapp.processEvents()
+        assert ad.detect_and_snap() is None
+        assert panel.anchor_edge is None
+    finally:
+        panel.close()
+        panel.deleteLater()
+        qapp.processEvents()
+
+
 
 

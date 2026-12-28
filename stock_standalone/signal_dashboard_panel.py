@@ -1276,7 +1276,7 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         # 拖拽结束防抖定时器
         self.snap_timer = QTimer(self)
         self.snap_timer.setSingleShot(True)
-        self.snap_timer.setInterval(200)
+        self.snap_timer.setInterval(350)
         self.snap_timer.timeout.connect(self._detect_and_snap)
 
         # 统一磁吸把手与分组协调器（按显示器边框自动分组，支持 F 整理 / Q 整组显隐）
@@ -1391,13 +1391,20 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self._has_hovered_since_show = False
         self.leave_ticks = 0
         self.hover_ticks = 0
-        self._in_snap_action = False
+        dock = getattr(self, '_magnetic_dock', None)
+        in_move_guard = (
+            getattr(self, '_dock_restoring_from_handle', False)
+            or (dock is not None and time.monotonic() < float(getattr(dock, '_move_guard_until', 0.0) or 0.0))
+        )
+        if not in_move_guard:
+            self._in_snap_action = False
 
         if hasattr(self, 'hover_timer') and self.hover_timer:
-            if getattr(self, 'stays_on_top', False):
+            group_pinned = bool(dock is not None and getattr(dock, 'group_pinned_open', False))
+            if getattr(self, 'stays_on_top', False) or group_pinned:
                 if self.hover_timer.isActive():
                     self.hover_timer.stop()
-            elif not self.hover_timer.isActive():
+            elif getattr(self, 'anchor_edge', None) and not self.hover_timer.isActive():
                 self.hover_timer.start(100)
 
         if getattr(self, 'stays_on_top', False) or bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint):
@@ -1437,12 +1444,21 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         if getattr(self, "_dock_hiding_to_handle", False):
             super().hideEvent(event)
             return
+        if hasattr(self, "hover_timer") and self.hover_timer is not None and self.hover_timer.isActive():
+            self.hover_timer.stop()
+        if hasattr(self, "snap_timer") and self.snap_timer is not None and self.snap_timer.isActive():
+            self.snap_timer.stop()
         self._save_window_states(is_open=False)
         self._save_ui_state()
         super().hideEvent(event)
 
     def changeEvent(self, event):
         super().changeEvent(event)
+        if event.type() == event.Type.WindowStateChange and (self.isMaximized() or self.isFullScreen()):
+            if hasattr(self, "snap_timer") and self.snap_timer is not None:
+                self.snap_timer.stop()
+            if hasattr(self, "hover_timer") and self.hover_timer is not None:
+                self.hover_timer.stop()
         if event.type() == event.Type.ActivationChange:
             if self.isActiveWindow() and self.is_hidden_state:
                 self.show_normal_position()
@@ -1458,10 +1474,19 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             self.anchor_edge = None
             self.normal_geometry = None
             return
-        if not self.is_hidden_state and not getattr(self, "_in_snap_action", False):
+        if not hasattr(self, "snap_timer") or self.snap_timer is None:
+            return
+        if (
+            self.is_hidden_state
+            or self.isMaximized()
+            or self.isFullScreen()
+            or getattr(self, "_in_snap_action", False)
+        ):
+            self.snap_timer.stop()
+            return
+        if self.isVisible():
             self._is_dragging = True
-            self.anchor_edge = None
-            self.snap_timer.start()
+            self.snap_timer.start(350)
 
     def _load_stays_on_top(self) -> bool:
         """从 window_config.json 加载信号面板置顶状态"""
@@ -1689,9 +1714,11 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         super().resizeEvent(event)
         if self.layout():
             self.layout().setGeometry(self.rect())
-        if not self.is_hidden_state and not getattr(self, "_in_snap_action", False):
-            if self.anchor_edge:
-                self.normal_geometry = self.geometry()
+        if (
+            self.anchor_edge
+            and not (self.is_hidden_state or self.isMaximized() or self.isFullScreen() or getattr(self, "_in_snap_action", False))
+        ):
+            self.normal_geometry = self.geometry()
 
     def _on_favorites_changed(self):
         """[GlobalFavorites] 全局重点关注状态变更回调：线程安全地派发到 Qt 主线程执行 UI 刷新"""
