@@ -12718,6 +12718,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         val = self.voice_var.get()
         if getattr(self, 'live_strategy', None) is not None:
             self.live_strategy.set_voice_enabled(val)
+            try:
+                self.save_ui_states()
+            except Exception as _save_e:
+                logger.debug(f"save_ui_states on voice toggle failed: {_save_e}")
         else:
             logger.warning(f'live_strategy is None, cannot set voice enabled')
         # 1. 控制本进程 AlertManager

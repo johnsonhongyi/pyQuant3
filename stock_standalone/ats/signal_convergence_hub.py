@@ -127,6 +127,16 @@ _REDLIST_ROUTES: frozenset[str] = frozenset({
     "FIRST_CATCH",
     "GRADIENT_UPGRADE",
     "MULTIDAY_CONTINUE",
+    "PROMOTED_TO_CORE_LEADER",
+    "hot_pool:PROMOTED_TO_CORE_LEADER",
+    "hot_pool:OPEN_LOW_VWAP_CONFIRMED",
+    "hot_pool:FIRST_OBSERVED_BOTTOM",
+    "V3_K2_CHARGE",
+    "V3_K4_IMPULSE",
+    "V3_SHADOW_SHADOW_ENTRY",
+    "LEADER_ATTACK",
+    "LADDER_HIGH",
+    "INTRADAY_STRONG_BREAKOUT",
 })
 
 _HIGH_CONVICTION_PREFIXES: tuple[str, ...] = (
@@ -185,9 +195,10 @@ _P0_PROTECT_KEYWORDS: tuple[str, ...] = (
 )
 
 _TK_NON_HOLDING_NOISE_KEYWORDS: tuple[str, ...] = (
-    "走弱观察",
-    "禁止追高",
-    "[日线]",
+    "[日线] 极度缩量",
+    "[日线]: 极度缩量",
+    "[日线] 支撑位企稳",
+    "[日线]: 支撑位企稳",
     "[Risk] 持有",
     "持有 仓位",
     "[T+1限制]",
@@ -212,11 +223,11 @@ _STATE_CN: Dict[str, str] = {
 }
 
 DEFAULT_CONFIG: Dict[str, Any] = {
-    "daily_soft_budget": 60,
-    "window_60s_max": 3,
-    "window_600s_max": 14,
-    "macro_ebb_cooldown_sec": 180.0,
-    "macro_ebb_daily_cap": 12,
+    "daily_soft_budget": 300,
+    "window_60s_max": 12,
+    "window_600s_max": 60,
+    "macro_ebb_cooldown_sec": 90.0,
+    "macro_ebb_daily_cap": 24,
     "sector_ebb_daily_cap": 2,
     "buy_daily_cap": 3,
     "buy_progression_interval_sec": 900.0,
@@ -337,7 +348,12 @@ def _is_redlist_candidate(cand: SignalCandidate) -> bool:
         if rk in _REDLIST_ROUTES or any(rk.startswith(p) for p in _HIGH_CONVICTION_PREFIXES):
             return True
     reason_s = str(cand.reason or "")
-    if any(kw in reason_s for kw in ("开盘即最低", "光脚均线主升", "竞价狙击", "尾盘潜伏", "多维共振升级", "第一时间挖掘")):
+    if any(kw in reason_s for kw in (
+        "开盘即最低", "光脚均线主升", "竞价狙击", "尾盘潜伏", "多维共振升级", "第一时间挖掘",
+        "晋级核心领涨", "潮汐影子确认", "钟摆引领冲关", "钟摆突发异动",
+        "赛马突然冒头", "主动扫买", "双加速", "起跳新星", "突破加仓", "跟单",
+        "核心主升", "低开走高", "金针探底", "大阳涨", "反弹确认", "底部潜伏观察", "筑底基座",
+    )):
         return True
     return False
 
@@ -373,9 +389,11 @@ def evaluate_signal_quality(
     if cand.gradient >= 4 or n_src >= 3:
         d_resonance = 28.0 if (cand.gradient >= 4 and n_src >= 2) else 26.0
     elif cand.gradient == 3 or n_src == 2:
-        d_resonance = 23.0 if cand.gradient == 3 else 21.0
+        d_resonance = 24.0 if cand.gradient == 3 else 22.0
     elif is_redlist:
-        d_resonance = 15.0
+        d_resonance = 20.0
+    elif cand.raw_score >= 90.0 and not is_low_watch:
+        d_resonance = 16.0
     else:
         d_resonance = 8.0
 
@@ -383,7 +401,15 @@ def evaluate_signal_quality(
     has_veto = any(kw in reason_s for kw in _HARD_VETO_KEYWORDS)
     if has_veto and not cand.is_holding:
         d_resonance -= 20.0
-    elif state is not None and state.latest_gradient == 0 and cand.gradient == 0 and cand.source in ("潮汐捕手", "多日捕手", "潮汐生态接替", "潮汐钟摆V3"):
+    elif (
+        cand.source in ("潮汐捕手", "多日捕手")
+        and "潮汐影子确认" not in reason_s
+        and (
+            "G0" in reason_s
+            or "走弱淘汰" in reason_s
+            or (state is not None and state.latest_gradient == 0 and cand.gradient == 0 and state.hit_count >= 2)
+        )
+    ):
         d_resonance -= 10.0
 
     # ② 实证路由胜率分 (0~22)
@@ -394,6 +420,7 @@ def evaluate_signal_quality(
             if rk in scorecard_map:
                 sc_entry = scorecard_map[rk]
                 break
+    open_low_hit = bool(cand.is_open_low or "开盘即最低" in reason_s or "Open≈Low" in reason_s or "Open=Low" in reason_s or "光脚加速" in reason_s)
     if sc_entry is not None and int(sc_entry.get("sample_count") or 0) >= 15:
         pf = _safe_float(sc_entry.get("profit_factor"), 1.0)
         t1c = _safe_float(sc_entry.get("avg_t1_close_pct"), 0.0)
@@ -420,10 +447,15 @@ def evaluate_signal_quality(
             d_route = 12.0
         else:
             d_route = 7.0
+    sealed_now = bool(cand.is_sealed_limit or (cand.day_pct > 0 and _is_sealed_limit_pct(cand.code, cand.day_pct)))
+    limit_pct = _limit_pct_for_code(cand.code)
+    if is_redlist and (open_low_hit or cand.vol_ratio >= 1.8 or cand.gradient >= 3):
+        d_route = max(d_route, 19.0)
+    if cand.signal_kind == "HOT_RANK_ROTATION" and cand.gradient >= 3 and not sealed_now:
+        d_route = max(d_route, 17.0)
 
     # ③ 量价结构与可买空间分 (0~26)
     d_structure = 0.0
-    open_low_hit = bool(cand.is_open_low or "开盘即最低" in reason_s or "Open≈Low" in reason_s or "Open=Low" in reason_s or "光脚加速" in reason_s)
     if open_low_hit:
         d_structure += 8.0
 
@@ -434,21 +466,21 @@ def evaluate_signal_quality(
             d_structure += 8.0
         elif 3.5 < vb <= 4.5:
             d_structure += 3.0
-        elif vb > 4.5 and cand.day_pct > 7.0:
+        elif vb > 4.5 and cand.day_pct > (limit_pct * 0.7):
             d_structure -= 12.0
         elif vb < -1.5:
             d_structure -= 8.0
     else:
-        # 缺少显式 VWAP 时，仅当文案带有站稳/承接描述时给部分分，避免盲给满分
-        d_structure += 5.0 if any(k in reason_s for k in ("站稳", "承接", "企稳", "突破")) else 3.0
+        # 缺少显式 VWAP 时，仅当文案带有站稳/承接等结构词时给部分分，避免盲给满分
+        d_structure += 6.0 if any(k in reason_s for k in ("站稳", "承接", "企稳", "突破", "主升", "领涨", "观察带", "起势", "冲关", "冒头")) else 3.0
 
     if cand.vol_ratio >= 1.8 or cand.amount_yuan >= 1.5e8:
         d_structure += 6.0
     elif cand.vol_ratio >= 1.2 or cand.amount_yuan >= 0.8e8:
+        d_structure += 4.0
+    elif (cand.vol_ratio >= 0.8 or cand.amount_yuan >= 0.3e8 or (cand.vol_ratio == 0.0 and cand.amount_yuan == 0.0)) and (is_redlist or cand.gradient >= 3):
         d_structure += 3.0
 
-    sealed_now = bool(cand.is_sealed_limit or (cand.day_pct > 0 and _is_sealed_limit_pct(cand.code, cand.day_pct)))
-    limit_pct = _limit_pct_for_code(cand.code)
     if sealed_now:
         is_re_seal = any(k in reason_s for k in ("炸板回封", "回封", "首封"))
         d_structure += 2.0 if is_re_seal else -16.0
@@ -484,9 +516,9 @@ def evaluate_signal_quality(
     hhmmss = _hhmmss_int(cur_ts)
     is_auction_final = (92500 <= hhmmss < 93000)
     if hits >= 2 and price_intact:
-        d_persist = 12.0 if (age_sec >= 15.0 or hits >= 3) else 9.0
-    elif is_redlist or is_auction_final or cand.gradient >= 3 or n_src >= 2 or cand.is_holding:
-        d_persist = 8.0
+        d_persist = 12.0 if (age_sec >= 15.0 or hits >= 3) else 10.0
+    elif is_redlist or is_auction_final or cand.gradient >= 3 or n_src >= 2 or cand.is_holding or (cand.raw_score >= 90.0 and not is_low_watch):
+        d_persist = 9.0
     else:
         d_persist = 2.0
 
@@ -505,10 +537,10 @@ def evaluate_signal_quality(
 def _threshold_for_regime(regime_snap: Optional[Dict[str, Any]]) -> float:
     light = str((regime_snap or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
     if light == "GREEN_OFFENSE":
-        return 72.0
+        return 58.0
     if light == "RED_DEFENSE":
-        return 84.0
-    return 76.0
+        return 72.0
+    return 60.0
 
 
 # ---------------------------------------------------------------------------
@@ -1150,8 +1182,14 @@ class SignalConvergenceHub:
                 st.peak_quality = q_score
             st.quality_breakdown = breakdown
 
-            # 非持仓噪音文本直接拦截
-            if not cand.is_holding and any(kw in str(cand.reason or "") for kw in _TK_NON_HOLDING_NOISE_KEYWORDS):
+            # 非持仓噪音文本直接拦截（BUY 方向仍拦截混入的走弱观察/禁止追高/日线缩量企稳）
+            _buy_rsn = str(cand.reason or "")
+            if not cand.is_holding and (
+                any(kw in _buy_rsn for kw in _TK_NON_HOLDING_NOISE_KEYWORDS)
+                or ("[日线]" in _buy_rsn and ("极度缩量" in _buy_rsn or "支撑位企稳" in _buy_rsn))
+                or "走弱观察" in _buy_rsn
+                or "禁止追高" in _buy_rsn
+            ):
                 st.last_decision = "SUPPRESS_NON_HOLDING_NOISE"
                 st.last_reason = "非持仓低价值文本"
                 self._bump_suppressed("SUPPRESS_NON_HOLDING_NOISE")
@@ -1266,7 +1304,7 @@ class SignalConvergenceHub:
                 )
 
             if q_score < threshold:
-                d_code = "SUPPRESS_REGIME" if (str((reg or {}).get("regime_light") or "") == "RED_DEFENSE" and q_score >= 72.0) else "HOLD_IN_POOL"
+                d_code = "SUPPRESS_REGIME" if (str((reg or {}).get("regime_light") or "") == "RED_DEFENSE" and q_score >= 58.0) else "HOLD_IN_POOL"
                 st.state = "CANDIDATE"
                 st.last_decision = d_code
                 st.last_reason = f"质量分{q_score:.0f}<{threshold:.0f}留池观察"

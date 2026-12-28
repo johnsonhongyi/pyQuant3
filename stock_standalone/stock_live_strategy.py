@@ -282,7 +282,7 @@ class VoiceAnnouncer:
         """兼容旧接口"""
         self.announce(text, code)
 
-    def announce(self, text: str, code: Optional[str] = None) -> None:
+    def announce(self, text: str, code: Optional[str] = None, *, bypass_fingerprint_debounce: bool = False) -> None:
         """发送报警"""
         # 开始/结束仅由实际语音 worker 的反馈触发。
         # 提升优先级
@@ -290,7 +290,10 @@ class VoiceAnnouncer:
         if any(kw in text for kw in ["注意", "卖出", "风险", "警告"]):
             p = 1
             
-        self.manager.send_alert(text, priority=p, key=code)
+        self.manager.send_alert(
+            text, priority=p, key=code,
+            bypass_fingerprint_debounce=bool(bypass_fingerprint_debounce),
+        )
         
 
     def stop(self) -> None:
@@ -6367,40 +6370,98 @@ class StockLiveStrategy:
                     sig_type, action=action, message=message,
                     fusion_veto_reason=_fusion_veto, is_holding=_is_holding,
                 )
-                if present and _tier == "P2_WATCH" and (
+                # 提前提取文本量价特征与监控池归属，区分纯静态噪音 / 有效弱势 / 有效结构
+                _msg_s = str(message or "")
+                _tk_suppressed_status = "SUPPRESSED"
+                _tk_m: Dict[str, Any] = {}
+                _tk_dp = 0.0
+                _tk_vb = 0.0
+                _tk_vr = 0.0
+                _tk_ol = (sig_type == "open_is_low")
+                try:
+                    from ats.signal_convergence_hub import extract_metrics_from_text
+                    _tk_m = extract_metrics_from_text(_msg_s)
+                    _tk_dp = float(_tk_m.get("day_pct") or 0.0)
+                    _tk_vb = float(_tk_m.get("vwap_bias_pct") or 0.0)
+                    _tk_vr = float(_tk_m.get("vol_ratio") or 0.0)
+                    _tk_ol = bool(_tk_m.get("is_open_low", False) or sig_type == "open_is_low")
+                except Exception:
+                    pass
+
+                _c6 = str(code).strip().zfill(6)
+                _mon_map = getattr(self, "_monitored_stocks", None) or {}
+                _is_monitored = bool(_is_holding or (_c6 in _mon_map) or any(str(k).startswith(_c6) for k in _mon_map))
+
+                _tk_pure_noise_kws = (
+                    "[日线] 极度缩量", "[日线]: 极度缩量",
+                    "[日线] 支撑位企稳", "[日线]: 支撑位企稳",
+                    "2日连涨结构", "3日连涨结构", "4日连涨结构", "5日连涨结构", "6日连涨结构",
+                    "[Risk] 持有", "持有 仓位", "[T+1限制]", "弱势反抽", "均线压制",
+                )
+                _is_pure_noise = any(kw in _msg_s for kw in _tk_pure_noise_kws) or (
+                    "[日线]" in _msg_s and ("极度缩量" in _msg_s or "支撑位企稳" in _msg_s)
+                )
+                _is_veto_or_black = (
                     _tier_reason.startswith("fusion_veto:")
                     or _tier_reason in ("empirical_blacklist", "dynamic_trap_gate")
+                )
+                _lt_now = time.localtime()
+                _hhmmss_now = _lt_now.tm_hour * 10000 + _lt_now.tm_min * 100 + _lt_now.tm_sec
+                _is_monitored_weak = (
+                    _is_monitored
+                    and (_hhmmss_now >= 93000 or _is_holding)
+                    and ("走弱观察" in _msg_s or "禁止追高" in _msg_s)
+                    and (
+                        _is_holding
+                        or _tk_dp <= -1.0
+                        or _tk_vb <= -1.0
+                        or ("跌破今日VWAP" in _msg_s and "跌破昨日VWAP" in _msg_s)
+                    )
+                )
+                _is_strong_structure = (
+                    not _is_pure_noise
+                    and not _is_veto_or_black
+                    and (
+                        ("核心主升" in _msg_s)
+                        or ("状态变更: IDLE->SCOUT" in _msg_s)
+                        or ("金针探底" in _msg_s)
+                        or ("大阳涨" in _msg_s)
+                        or ("【低开走高】" in _msg_s and ("站稳均线" in _msg_s or _tk_dp >= 1.0 or _tk_vr >= 1.0))
+                        or ("价格突破" in _msg_s and "站稳均线" in _msg_s and (_tk_dp >= 1.0 or _tk_vr >= 1.0))
+                    )
+                )
+
+                if present and _tier == "P2_WATCH" and not _is_monitored_weak and not _is_strong_structure and (
+                    _is_veto_or_black
                     or (sig_type in ("ALERT", "MOMENTUM") and not is_priority and not _is_holding)
                 ):
                     present = False
                     logger.debug("🔇 [UnifiedLedger] 降噪静音 %s (%s): %s", code, sig_type, _tier_reason)
 
-                # 非持仓噪音文本静默化（走弱观察 / [日线] / 持有仓位 / T+1限制）：仅入台账供复盘，不播报语音
-                _msg_s = str(message or "")
-                _tk_suppressed_status = "SUPPRESSED"
-                if present and not _is_holding and (
+                # 非持仓纯静态噪音静音；监控池有效弱势与有效结构放行进入 SignalConvergenceHub 按单股去重
+                if present and not _is_holding and not _is_monitored_weak and not _is_strong_structure and (
                     _tier == "P2_WATCH"
-                    or any(kw in _msg_s for kw in ("走弱观察", "禁止追高", "[日线]", "[Risk] 持有", "持有 仓位", "[T+1限制]"))
+                    or _is_pure_noise
+                    or any(kw in _msg_s for kw in ("走弱观察", "禁止追高"))
                 ):
+                    present = False
+                    _tk_suppressed_status = "SUPPRESSED_NOISE"
+                elif present and not _is_holding and _is_pure_noise and _tier != "P0_PROTECT":
                     present = False
                     _tk_suppressed_status = "SUPPRESSED_NOISE"
 
                 # 接入 TK/ATS 共享的 SignalConvergenceHub 质量与递进门禁（完整提取量价特征防漏报/防封板穿透）
-                _tk_m: Dict[str, Any] = {}
                 try:
                     from ats.signal_convergence_hub import (
                         SignalCandidate,
                         SignalConvergenceHub,
                         _is_sealed_limit_pct,
-                        extract_metrics_from_text,
                     )
-                    _tk_m = extract_metrics_from_text(_msg_s)
                     if present:
-                        _tk_dir = "RISK" if _tier == "P0_PROTECT" else "BUY"
-                        _tk_dp = float(_tk_m.get("day_pct") or 0.0)
-                        _tk_vb = float(_tk_m.get("vwap_bias_pct") or 0.0)
-                        _tk_vr = float(_tk_m.get("vol_ratio") or 0.0)
-                        _tk_ol = bool(_tk_m.get("is_open_low", False) or sig_type == "open_is_low")
+                        _is_risk_route = (_tier == "P0_PROTECT") or _is_monitored_weak
+                        _tk_dir = "RISK" if _is_risk_route else "BUY"
+                        _tk_sig_kind = "INTRADAY_STRONG_BREAKOUT" if (_is_strong_structure and not _is_risk_route) else str(sig_type)
+                        _tk_route_id = f"live_strategy:{_tk_sig_kind}"
                         _tk_sealed = bool(_tk_dp > 0.0 and _is_sealed_limit_pct(str(code), _tk_dp))
                         _tk_dec = SignalConvergenceHub.get_instance().evaluate_and_admit(
                             SignalCandidate(
@@ -6408,9 +6469,9 @@ class StockLiveStrategy:
                                 name=str(name or code),
                                 source="live_strategy",
                                 direction=_tk_dir,
-                                signal_kind=str(sig_type),
+                                signal_kind=_tk_sig_kind,
                                 reason=_msg_s,
-                                raw_score=float(score or 0.0) if float(score or 0.0) > 0 else (90.0 if _tier == "P0_PROTECT" else 82.0),
+                                raw_score=float(score or 0.0) if float(score or 0.0) > 0 else (90.0 if _is_risk_route else 82.0),
                                 price=float(price or 0.0),
                                 day_pct=_tk_dp,
                                 vwap_bias_pct=_tk_vb,
@@ -6418,10 +6479,11 @@ class StockLiveStrategy:
                                 is_open_low=_tk_ol,
                                 is_sealed_limit=_tk_sealed,
                                 is_holding=_is_holding,
-                                route_id=f"live_strategy:{sig_type}",
+                                is_favorite=_is_monitored,
+                                route_id=_tk_route_id,
                                 ts=time.time(),
                                 owner="tk",
-                                risk_level=2 if _tier == "P0_PROTECT" else 0,
+                                risk_level=2 if _tier == "P0_PROTECT" else (1 if _is_monitored_weak else 0),
                             )
                         )
                         if not _tk_dec.admit:
@@ -6519,7 +6581,7 @@ class StockLiveStrategy:
                 try:
                     # [ASYNC VOICE] Already non-blocking in AlertManager (internal 200ms batching),
                     # no blocking sleep needed on strategy worker thread.
-                    self._voice.announce(speak_text, code=code)
+                    self._voice.announce(speak_text, code=code, bypass_fingerprint_debounce=True)
                 except Exception as e:
                     logger.debug(f"Async announce error: {e}")
 

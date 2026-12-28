@@ -839,3 +839,316 @@ def test_tk_candidate_text_extraction_blocks_sealed_limit_and_keeps_redlist():
     )
     assert d_red.admit
 
+
+def test_2026_12_28_live_samples_yellow_selective_admit_and_noise_block():
+    """回归：2026-12-28 实盘 13 类真实样本在默认 YELLOW_SELECTIVE 生态下的放行与拦截契约。"""
+    SignalConvergenceHub.reset_for_testing()
+    hub = SignalConvergenceHub.get_instance()
+    reg_y = {"regime_light": "YELLOW_SELECTIVE"}
+    reg_r = {"regime_light": "RED_DEFENSE"}
+    t0 = _ts_today(9, 53, 0)
+
+    admit_cases = [
+        SignalCandidate(
+            code="601298", name="青岛港", source="梯度热榜", direction="BUY",
+            signal_kind="OPEN_LOW_VWAP_CONFIRMED",
+            reason="【梯度热榜】青岛港 光脚均线主升确认：开盘即最低且连续确认分时均线主升",
+            raw_score=106.2, route_id="hot_pool:OPEN_LOW_VWAP_CONFIRMED", ts=t0,
+        ),
+        SignalCandidate(
+            code="601299", name="青岛港有量", source="梯度热榜", direction="BUY",
+            signal_kind="OPEN_LOW_VWAP_CONFIRMED",
+            reason="【梯度热榜】青岛港 光脚均线主升确认：开盘即最低且连续确认分时均线主升 | 现价11.65",
+            raw_score=106.2, price=11.59, vwap_bias_pct=0.43, vol_ratio=1.34,
+            amount_yuan=0.47e8, is_open_low=True, route_id="hot_pool:OPEN_LOW_VWAP_CONFIRMED", ts=t0,
+        ),
+        SignalCandidate(
+            code="002833", name="弘亚数控", source="梯度热榜", direction="BUY",
+            signal_kind="OPEN_LOW_VWAP_CONFIRMED",
+            reason="【梯度热榜】弘亚数控 站上趋势观察：个股量价结构确认且开盘即最低均线主升",
+            raw_score=95.2, is_open_low=True, route_id="hot_pool:OPEN_LOW_VWAP_CONFIRMED", ts=t0,
+        ),
+        SignalCandidate(
+            code="603699", name="纽威股份", source="梯度热榜", direction="BUY",
+            signal_kind="PROMOTED_TO_CORE_LEADER",
+            reason="【梯度热榜】纽威股份 晋级核心领涨：赛马突破晋级领涨且开盘即最低均线主升",
+            raw_score=119.0, is_open_low=True, route_id="hot_pool:PROMOTED_TO_CORE_LEADER", ts=t0,
+        ),
+        SignalCandidate(
+            code="000088", name="盐田港", source="ATS", direction="BUY",
+            signal_kind="ATS",
+            reason="🏇 赛马突然冒头·🛡️ 阶段低点·逆势特异承接 | 量比2.68x点火站稳VWAP",
+            raw_score=92.0, price=5.4, day_pct=5.2, vwap_bias_pct=2.5, vol_ratio=2.68, ts=t0,
+        ),
+        SignalCandidate(
+            code="601918", name="新集能源", source="潮汐捕手", direction="BUY",
+            signal_kind="V3_SHADOW_SHADOW_ENTRY",
+            reason="潮汐影子确认 | 现价10.67 | 观察带10.62~10.70 | 失效<10.51",
+            raw_score=88.0, price=10.65, day_pct=3.0, vwap_bias_pct=1.24, vol_ratio=1.38,
+            route_id="V3_SHADOW_SHADOW_ENTRY", ts=t0,
+        ),
+        SignalCandidate(
+            code="002281", name="光迅科技", source="潮汐钟摆V3", direction="BUY",
+            signal_kind="V3_K2_CHARGE",
+            reason="钟摆引领冲关，光迅科技(002281)，所属紧凑题材光模块强度85",
+            raw_score=91.0, price=50.0, day_pct=4.0, vwap_bias_pct=1.5, gradient=0,
+            route_id="潮汐钟摆V3:V3_K2_CHARGE", ts=t0,
+        ),
+        SignalCandidate(
+            code="300394", name="天孚通信", source="潮汐捕手", direction="BUY",
+            signal_kind="FIRST_CATCH",
+            reason="第一时间挖掘【可操作窗口】，天孚通信晋级G3 共振确认，涨幅+4.2%",
+            raw_score=87.0, price=100.0, day_pct=4.2, gradient=3,
+            resonance_sources=("tide", "hot_pool"), route_id="潮汐捕手:FIRST_CATCH", ts=t0,
+        ),
+        SignalCandidate(
+            code="688023", name="安恒信息", source="live_strategy", direction="BUY",
+            signal_kind="AUCTION_SNIPER",
+            reason="🎯 [竞价狙击] 安恒信息(688023) 分=90 | Open≈Low强结构",
+            raw_score=89.9, price=61.69, is_open_low=True,
+            route_id="live_strategy:AUCTION_SNIPER", owner="tk", ts=t0,
+        ),
+        SignalCandidate(
+            code="002648", name="红榜开盘最低", source="live_strategy", direction="BUY",
+            signal_kind="open_is_low",
+            reason="开盘即最低主升确认",
+            raw_score=82.0, price=15.0, day_pct=3.0, is_open_low=True,
+            route_id="live_strategy:open_is_low", owner="tk", ts=t0,
+        ),
+    ]
+    for idx, cand in enumerate(admit_cases):
+        cand.ts = t0 + idx * 65.0
+        dec = hub.evaluate_and_admit(cand, regime_snap=reg_y, scorecard_map={})
+        assert dec.admit, f"Expected admit for {cand.name} ({cand.source}), got {dec.decision_code} q={dec.quality_score} {dec.breakdown}"
+
+    # 噪音/风控边界继续严格拦截
+    block_cases = [
+        ("竞价观望55分", SignalCandidate(
+            code="603112", name="华翔股份", source="龙头突击", direction="BUY",
+            signal_kind="DUAL_ACCEL", reason="👑双加速·⏱️ 竞价观望 | 竞价阶段常规博弈",
+            raw_score=55.0, price=12.5, day_pct=8.6, ts=t0,
+        ), reg_y, "SUPPRESS_LOW_QUALITY"),
+        ("日线缩量噪音", SignalCandidate(
+            code="603236", name="移远通信", source="live_strategy", direction="BUY",
+            signal_kind="ALERT", reason="[日线] 移远通信 (603236) 极度缩量(13%) 企稳",
+            raw_score=50.0, price=45.0, owner="tk", ts=t0,
+        ), reg_y, "SUPPRESS_NON_HOLDING_NOISE"),
+        ("HotPool REARMED", SignalCandidate(
+            code="002987", name="京北方", source="hot_pool", direction="BUY",
+            signal_kind="REARMED", reason="重新入池观察", raw_score=75.0, ts=t0,
+        ), reg_y, "HOLD_IN_POOL"),
+        ("普通低分ALERT", SignalCandidate(
+            code="002017", name="东信和平", source="live_strategy", direction="BUY",
+            signal_kind="ALERT", reason="弱势反抽 11.18", raw_score=72.0, owner="tk", ts=t0,
+        ), reg_y, "HOLD_IN_POOL"),
+        ("封死涨停9.99%", SignalCandidate(
+            code="002645", name="华宏科技", source="live_strategy", direction="BUY",
+            signal_kind="BREAKOUT_STAR", reason="价格突破 14.89 涨幅 9.99% 量能 8.4 | 站稳均线",
+            raw_score=90.0, price=14.89, day_pct=9.99, is_sealed_limit=True, owner="tk", ts=t0,
+        ), reg_y, "SUPPRESS_SEALED"),
+        ("水下诱多", SignalCandidate(
+            code="002999", name="诱多样本", source="ATS", direction="BUY",
+            signal_kind="ATS", reason="水下诱多 弱势拉升", raw_score=90.0, day_pct=-2.0, ts=t0,
+        ), reg_y, "HOLD_IN_POOL"),
+        ("RED_DEFENSE非防守追涨", SignalCandidate(
+            code="002998", name="红灯追涨", source="龙头突击", direction="BUY",
+            signal_kind="LEADER_ATTACK", reason="🔥主动扫买 | 突破主升", raw_score=92.0, day_pct=5.0,
+            vwap_bias_pct=1.5, vol_ratio=2.2, ts=t0,
+        ), reg_r, None),
+    ]
+    for label, cand, reg, expected_code in block_cases:
+        dec = hub.evaluate_and_admit(cand, regime_snap=reg, scorecard_map={})
+        assert not dec.admit, f"Expected block for {label}, got admit q={dec.quality_score}"
+        if expected_code:
+            assert dec.decision_code == expected_code, f"{label}: expected {expected_code}, got {dec.decision_code}"
+
+
+def test_classify_signal_tier_matches_stop_loss_variants():
+    from ats.unified_signal_ledger import classify_signal_tier
+
+    for msg in (
+        "极速止损 仓位0% [风控优先] 早盘冲高杀跌",
+        "趋势止损 仓位0% [风控优先] 跌破中线支撑",
+        "止损 仓位0% [风控优先] 硬止损触发: 亏损7.2%",
+        "[Risk] 止损 当前价 55.22 建议仓位 0%",
+        "[Risk] 清仓 当前价 4.55 建议仓位 0%",
+        "强制清仓 仓位0% 主升浪破位",
+    ):
+        tier, rsn = classify_signal_tier("MOMENTUM", action="持仓", message=msg, is_holding=True)
+        assert tier == "P0_PROTECT", f"Expected P0_PROTECT for {msg}, got {tier} ({rsn})"
+
+
+def test_notify_trading_signal_accepts_source_kwarg():
+    from ats.alert_notifier import AlertNotifier
+
+    notifier = AlertNotifier.get_instance()
+    captured = []
+    orig = notifier.notify_special_signal
+    notifier.notify_special_signal = lambda **kw: (captured.append(kw) or True)
+    try:
+        ok = notifier.notify_trading_signal(
+            code="002281",
+            name="光迅科技",
+            action="STOP",
+            price=48.5,
+            reason="硬止损清仓 100股",
+            source="跟单清仓预警",
+        )
+        assert ok is True
+        assert len(captured) == 1
+        assert captured[0]["source"] == "跟单清仓预警"
+    finally:
+        notifier.notify_special_signal = orig
+
+
+def test_alert_manager_bypass_fingerprint_debounce():
+    from alert_manager import AlertManager
+
+    am = AlertManager()
+    orig_do_send = am._do_send_alert
+    orig_enabled = am.enabled
+    orig_voice = am.voice_enabled
+    sent_msgs = []
+    am.enabled = True
+    am.voice_enabled = True
+    am.stop_event.clear()
+    am.message_cooldowns.clear()
+    am._do_send_alert = lambda msg, priority=2, key=None, cooldown=0, **kw: sent_msgs.append(msg)
+    try:
+        am.send_alert("注意买入，测试股 价格突破 10.00元", priority=1)
+        am.send_alert("注意买入，测试股 价格突破 10.50元", priority=1)
+        assert len(sent_msgs) == 1
+        am.send_alert("注意买入，测试股 价格突破 10.50元", priority=1, bypass_fingerprint_debounce=True)
+        assert len(sent_msgs) == 2
+    finally:
+        am._do_send_alert = orig_do_send
+        am.enabled = orig_enabled
+        am.voice_enabled = orig_voice
+
+
+def test_20cm_chase_penalty_vol_monotonicity_hot_rank_and_monitored_weak_structure():
+    """验证 20cm 追高按板块比例缩放、量比 1.09 不倒挂、G3+ 轮播放行、监控池弱势/结构首报去重。"""
+    SignalConvergenceHub.reset_for_testing()
+    hub = SignalConvergenceHub.get_instance()
+    reg_y = {"regime_light": "YELLOW_SELECTIVE"}
+    t0 = _ts_today(9, 55, 0)
+
+    # 1. 创业板 20cm 科恒股份 +9.3% vb=5.0 vr=1.96 不被 10cm >7% 阈值误扣 -12 分
+    d_20cm = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="300340", name="科恒股份", source="ATS", direction="BUY",
+            signal_kind="ATS", reason="🏇 赛马突然冒头·深V收红 | 量比1.96x点火",
+            raw_score=92.0, price=32.1, day_pct=9.3, vwap_bias_pct=5.0, vol_ratio=1.96, ts=t0,
+        ),
+        regime_snap=reg_y, scorecard_map={},
+    )
+    assert d_20cm.admit, f"20cm stock should not be penalized as 10cm chase: {d_20cm}"
+
+    # 2. vol_ratio=1.09 的 600403 大有能源（潮汐影子确认）不因量比单调性倒挂被拦截
+    d_vr109 = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="600403", name="大有能源", source="潮汐捕手", direction="BUY",
+            signal_kind="V3_SHADOW_SHADOW_ENTRY",
+            reason="潮汐影子确认 | 现价4.83 | 观察带4.81~4.83 | 失效<4.74",
+            raw_score=88.0, price=4.82, day_pct=0.42, vwap_bias_pct=1.47, vol_ratio=1.09,
+            route_id="V3_SHADOW_SHADOW_ENTRY", ts=t0 + 10,
+        ),
+        regime_snap=reg_y, scorecard_map={},
+    )
+    assert d_vr109.admit, f"vol_ratio=1.09 should admit: {d_vr109}"
+
+    # 3. HOT_RANK_ROTATION：G3+ 未封板放行，G1 低梯度继续拦截
+    d_rot_g3 = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="002281", name="光迅科技", source="潮汐捕手", direction="BUY",
+            signal_kind="HOT_RANK_ROTATION",
+            reason="强度热榜持续播报，光迅科技(002281) G3 共振确认，涨幅+3.2%",
+            raw_score=84.0, price=50.0, day_pct=3.2, gradient=3,
+            route_id="HOT_RANK_ROTATION", ts=t0 + 20,
+        ),
+        regime_snap=reg_y, scorecard_map={},
+    )
+    assert d_rot_g3.admit, f"G3 HOT_RANK_ROTATION should admit: {d_rot_g3}"
+
+    d_rot_g1 = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="002282", name="低梯度轮播", source="潮汐捕手", direction="BUY",
+            signal_kind="HOT_RANK_ROTATION",
+            reason="强度热榜持续播报，低梯度轮播 G1 观察",
+            raw_score=76.0, price=10.0, day_pct=1.0, gradient=1,
+            route_id="HOT_RANK_ROTATION", ts=t0 + 25,
+        ),
+        regime_snap=reg_y, scorecard_map={},
+    )
+    assert not d_rot_g1.admit
+
+    # 4. 监控池弱势首报放行，同股重复立刻拦截；非自选非持仓边缘股仍拦截
+    d_weak1 = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="603069", name="海汽集团", source="live_strategy", direction="RISK",
+            signal_kind="MOMENTUM",
+            reason="走弱观察/禁止追高：跌破今日VWAP 11.87，并跌破昨日VWAP 11.86",
+            raw_score=82.0, price=11.6, day_pct=-2.2, is_favorite=True, owner="tk",
+            risk_level=1, ts=t0 + 30,
+        ),
+        regime_snap=reg_y, scorecard_map={},
+    )
+    assert d_weak1.admit and d_weak1.decision_code == "EMIT_RISK"
+    d_weak2 = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="603069", name="海汽集团", source="live_strategy", direction="RISK",
+            signal_kind="MOMENTUM",
+            reason="走弱观察/禁止追高：跌破今日VWAP 11.87，并跌破昨日VWAP 11.86",
+            raw_score=82.0, price=11.58, day_pct=-2.3, is_favorite=True, owner="tk",
+            risk_level=1, ts=t0 + 60,
+        ),
+        regime_snap=reg_y, scorecard_map={},
+    )
+    assert not d_weak2.admit and d_weak2.decision_code == "SUPPRESS_NO_PROGRESSION"
+
+    d_weak_nonfav = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="603999", name="边缘股", source="live_strategy", direction="RISK",
+            signal_kind="MOMENTUM",
+            reason="走弱观察/禁止追高：跌破今日VWAP 10.00，并跌破昨日VWAP 10.10",
+            raw_score=82.0, price=9.9, is_favorite=False, is_holding=False, owner="tk",
+            risk_level=1, ts=t0 + 35,
+        ),
+        regime_snap=reg_y, scorecard_map={},
+    )
+    assert not d_weak_nonfav.admit and d_weak_nonfav.decision_code == "SUPPRESS_NON_HOLDING_NOISE"
+
+    # 5. 监控池有效结构首报放行，纯静态噪音继续拦截
+    for idx, (code, name, sk, rsn, dp, vr) in enumerate((
+        ("603395", "红四方", "INTRADAY_STRONG_BREAKOUT", "【低开走高】价格突破 22.37 涨幅 3.33% 量能 3.1 | 站稳均线", 3.33, 3.1),
+        ("688629", "华丰科技", "INTRADAY_STRONG_BREAKOUT", "状态变更: IDLE->SCOUT 低开走高反弹确认", 2.1, 1.5),
+        ("002268", "电科网安", "INTRADAY_STRONG_BREAKOUT", "电科网安 金针探底 (下影7.9倍)", 0.5, 1.2),
+    )):
+        d_st = hub.evaluate_and_admit(
+            SignalCandidate(
+                code=code, name=name, source="live_strategy", direction="BUY",
+                signal_kind=sk, reason=rsn, raw_score=82.0, price=20.0,
+                day_pct=dp, vol_ratio=vr, is_favorite=True,
+                route_id=f"live_strategy:{sk}", owner="tk", ts=t0 + 40 + idx,
+            ),
+            regime_snap=reg_y, scorecard_map={},
+        )
+        assert d_st.admit, f"Expected structure admit for {name}: {d_st}"
+
+    for label, rsn in (
+        ("极度缩量", "[日线] 移远通信 (603236) 极度缩量(13%) 企稳"),
+        ("持有仓位", "持有 仓位100% 主升浪稳定性确认"),
+        ("均线压制", "价格突破 48.38 涨幅 -0.14% 量能 0.0 | 均线压制"),
+    ):
+        d_n = hub.evaluate_and_admit(
+            SignalCandidate(
+                code="603236", name=label, source="live_strategy", direction="BUY",
+                signal_kind="ALERT", reason=rsn, raw_score=82.0, price=48.0,
+                owner="tk", ts=t0 + 90,
+            ),
+            regime_snap=reg_y, scorecard_map={},
+        )
+        assert not d_n.admit, f"Expected noise block for {label}: {d_n}"
+
+
+

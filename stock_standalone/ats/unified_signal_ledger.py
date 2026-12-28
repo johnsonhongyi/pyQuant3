@@ -111,7 +111,13 @@ def classify_signal_tier(
         sk in P0_PROTECT_KINDS
         or act_u in ("SELL", "EXIT", "STOP_LOSS", "TAKE_PROFIT")
         or any(k in act for k in ("卖", "止损", "止盈", "清仓"))
-        or any(k in msg for k in ("顶部风险", "破位止损", "回撤止损", "逃荒", "强砍"))
+        or any(k in msg for k in (
+            "顶部风险", "破位止损", "回撤止损", "逃荒", "强砍",
+            "极速止损", "趋势止损", "硬止损", "[风控优先]",
+            "[Risk] 止损", "[Risk] 清仓", "强制清仓", "止损 仓位0%",
+            "主升高位分歧", "趋势崩塌", "目标止盈", "减仓 价格连续低于",
+            "[Risk] 卖出", "卖出 仓位",
+        ))
     ):
         return "P0_PROTECT", "protect_or_exit"
 

@@ -4858,11 +4858,36 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 text = alr.get("alert_reason") or "【梯度热榜】{} {}：{}".format(
                     name, TRANSITION_CN.get(alr.get("transition"), alr.get("transition", "")),
                     translate_reason_to_cn(reason))
+                _alr_det = alr.get("detail") if isinstance(alr.get("detail"), dict) else {}
+                _hp_tel = {}
+                for _tk, _src_keys in (
+                    ("price", ("price", "trigger_price")),
+                    ("day_pct", ("pct", "percent", "day_pct")),
+                    ("vb", ("vb", "vwap_bias", "vwap_bias_pct")),
+                    ("vr", ("vr", "vol_ratio")),
+                ):
+                    for _sk in _src_keys:
+                        _rv = _alr_det.get(_sk) if _sk in _alr_det else alr.get(_sk)
+                        if _rv not in (None, ""):
+                            try:
+                                _fv = float(_rv)
+                                if _fv == _fv and _fv != 0.0:
+                                    _hp_tel[_tk] = round(_fv, 2)
+                                    break
+                            except (TypeError, ValueError):
+                                pass
+                if alr.get("transition") == "OPEN_LOW_VWAP_CONFIRMED" or "开盘即最低" in str(text):
+                    _hp_tel["ol"] = 1
                 result = notifier.notify_special_signal(code=code, name=name, reason=text,
                     score=float(alr.get("watch_score") or 0), is_force=False,
-                    source="梯度热榜", alert_only=True)
+                    source="梯度热榜", alert_only=True,
+                    telemetry=_hp_tel or None)
                 reject_reason = getattr(notifier, "_last_reject_reason", None)
-                if result is not False or reject_reason in ("throttled", "cooldown", "overflow", "duplicate"):
+                if (
+                    result is not False
+                    or reject_reason in ("throttled", "cooldown", "overflow", "duplicate", "hold_in_pool", "disabled")
+                    or str(reject_reason or "").startswith("suppress")
+                ):
                     seen.add(key)
             except Exception:
                 logger.warning("[UI] 热榜告警投递失败，将重试: %s", key, exc_info=True)

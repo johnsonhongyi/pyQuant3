@@ -2719,6 +2719,9 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
             from ats.signal_convergence_hub import SignalCandidate, SignalConvergenceHub
             pct_v = _safe_float(selected_cand.get("pct", 0.0))
             px_v = _safe_float(selected_cand.get("price", 0.0))
+            vb_v = _safe_float(selected_cand.get("vwap_dev_pct", selected_cand.get("vwap_bias", 0.0)))
+            vr_v = _safe_float(selected_cand.get("vol_ratio", selected_cand.get("volume_ratio", 0.0)))
+            amt_v = _safe_float(selected_cand.get("amount", 0.0))
             is_sealed = bool(selected_cand.get("is_zt", False) and not selected_cand.get("is_broken", False))
             dec = SignalConvergenceHub.get_instance().evaluate_and_admit(
                 SignalCandidate(
@@ -2731,6 +2734,9 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                     raw_score=score,
                     price=px_v,
                     day_pct=pct_v,
+                    vwap_bias_pct=vb_v,
+                    vol_ratio=vr_v,
+                    amount_yuan=amt_v,
                     is_sealed_limit=is_sealed,
                     is_open_low=("光脚" in desc or "一字" in desc),
                     gradient=al_grad,
@@ -2741,6 +2747,12 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                 )
             )
             if not dec.admit:
+                _rec_fn = getattr(notifier, "_record_alert_event", None)
+                if callable(_rec_fn):
+                    _rec_fn(
+                        {"code": c, "name": n, "reason": reason, "score": score, "source": "每日天梯", "ts": now_ts, "price": px_v, "day_pct": pct_v},
+                        dec.decision_code or "HOLD_IN_POOL",
+                    )
                 return
             if dec.merged_reason:
                 reason = dec.merged_reason
@@ -2749,6 +2761,8 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         _tel = {
             "price": _safe_float(selected_cand.get("price", 0.0)),
             "day_pct": _safe_float(selected_cand.get("pct", 0.0)),
+            "vb": _safe_float(selected_cand.get("vwap_dev_pct", selected_cand.get("vwap_bias", 0.0))),
+            "vr": _safe_float(selected_cand.get("vol_ratio", selected_cand.get("volume_ratio", 0.0))),
             "g": al_grad,
             "ol": 1 if ("光脚" in desc or "一字" in desc) else 0,
         }

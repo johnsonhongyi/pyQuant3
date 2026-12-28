@@ -1475,7 +1475,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         score: float = 90.0,
         parent=None,
         target_window_title: str = "",
-        is_force: bool = False
+        is_force: bool = False,
+        source: str = "",
     ):
         """
         集中交易调度室与超短检测中心专属信号播报入口
@@ -1484,6 +1485,9 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         display_reason = reason
         if price > 0:
             display_reason = f"[{action} ¥{price:.2f}] {reason}"
+        resolved_source = str(source or "").strip() or (
+            "集中交易指挥室" if "集中" in target_window_title else "新股次新超短检测"
+        )
         return self.notify_special_signal(
             code=code,
             name=name,
@@ -1491,7 +1495,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             score=score,
             parent=parent,
             is_force=is_force,
-            source="集中交易指挥室" if "集中" in target_window_title else "新股次新超短检测"
+            source=resolved_source,
         )
 
     @staticmethod
@@ -1621,13 +1625,32 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 ol_v = bool(compact_detail.get("ol") or fb_m.get("is_open_low", False))
                 amt_v = float(compact_detail.get("a") or 0.0) * 1e8
                 res_srcs = tuple(fb_m.get("resonance_sources") or ())
+                fb_is_holding = source in ("跟单策略执行", "跟单清仓预警")
+                fb_signal_kind = str(source or "ATS")
+                fb_route_id = ""
+                if source == "梯度热榜":
+                    if "光脚均线主升确认" in reason_str or "开盘即最低" in reason_str or "open low" in reason_str.lower():
+                        fb_signal_kind = "OPEN_LOW_VWAP_CONFIRMED"
+                        fb_route_id = "hot_pool:OPEN_LOW_VWAP_CONFIRMED"
+                    elif "晋级核心领涨" in reason_str:
+                        fb_signal_kind = "PROMOTED_TO_CORE_LEADER"
+                        fb_route_id = "hot_pool:PROMOTED_TO_CORE_LEADER"
+                    elif "低位首发" in reason_str or "底部观察" in reason_str or "底部潜伏" in reason_str or "筑底基座" in reason_str:
+                        fb_signal_kind = "FIRST_OBSERVED_BOTTOM"
+                        fb_route_id = "hot_pool:FIRST_OBSERVED_BOTTOM"
+                    elif "站上趋势" in reason_str:
+                        fb_signal_kind = "FIRST_OBSERVED_TREND"
+                        fb_route_id = "hot_pool:FIRST_OBSERVED_TREND"
+                elif "潮汐影子确认" in reason_str:
+                    fb_signal_kind = "V3_SHADOW_SHADOW_ENTRY"
+                    fb_route_id = "V3_SHADOW_SHADOW_ENTRY"
                 dec = SignalConvergenceHub.get_instance().evaluate_and_admit(
                     SignalCandidate(
                         code=code_str,
                         name=str(name or code_str),
                         source=str(source or "ATS"),
                         direction="RISK" if is_risk_sig else "BUY",
-                        signal_kind=str(source or "ATS"),
+                        signal_kind=fb_signal_kind,
                         reason=reason_str,
                         raw_score=float(score or 0.0),
                         price=tel_price,
@@ -1639,6 +1662,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                         gradient=g_v,
                         resonance_sources=res_srcs,
                         sector=str(compact_detail.get("sec") or ""),
+                        is_holding=fb_is_holding,
+                        route_id=fb_route_id,
                         ts=now,
                         owner="ats",
                         risk_level=2 if is_risk_sig else 0,

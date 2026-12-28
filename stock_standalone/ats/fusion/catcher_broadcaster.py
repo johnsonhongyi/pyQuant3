@@ -705,6 +705,17 @@ class CatcherBroadcaster:
                                 it_c = eng.ledger.get(payload["code"])
                                 res_srcs = tuple(getattr(it_c, "sources_seen", ()) or ()) if it_c is not None else ()
                                 c_dir = "RISK" if (payload["is_ebb"] or kind == "WEAK_EVICT_WARN") else "BUY"
+                                p_rsn = str(payload["reason"] or "")
+                                c_vb = float(payload.get("vwap_bias") or 0.0)
+                                if c_vb == 0.0 and it_c is not None:
+                                    c_vb = float(getattr(it_c, "last_vwap_bias", 0.0) or 0.0)
+                                c_vr = float(getattr(it_c, "last_vol_ratio", 0.0) or 0.0) if it_c is not None else 0.0
+                                c_ol = bool(
+                                    (it_c is not None and getattr(it_c, "is_open_low", False))
+                                    or ("Open≈Low" in p_rsn)
+                                    or ("开盘即最低" in p_rsn)
+                                    or ("光脚" in p_rsn)
+                                )
                                 cand_obj = SignalCandidate(
                                     code=payload["code"],
                                     name=payload["name"],
@@ -715,7 +726,9 @@ class CatcherBroadcaster:
                                     raw_score=float(payload["score"]),
                                     price=float(getattr(it_c, "last_seen_price", 0.0) or 0.0) if it_c is not None else 0.0,
                                     day_pct=float(getattr(it_c, "last_seen_pct", 0.0) or 0.0) if it_c is not None else 0.0,
-                                    vwap_bias_pct=float(payload.get("vwap_bias", 0.0) or 0.0),
+                                    vwap_bias_pct=c_vb,
+                                    vol_ratio=c_vr,
+                                    is_open_low=c_ol,
                                     is_sealed_limit=bool(self._is_sealed_limit_up(payload["code"], float(getattr(it_c, "last_seen_pct", 0.0) or 0.0))) if it_c is not None else False,
                                     gradient=int(getattr(it_c, "gradient", 0) or 0) if it_c is not None else 0,
                                     resonance_sources=res_srcs,
@@ -731,6 +744,25 @@ class CatcherBroadcaster:
                                 if not dec.admit:
                                     self._last_reject_backoff[p_key] = now_ts
                                     self._bump_suppressed(kind)
+                                    try:
+                                        _ntf = self._get_notifier()
+                                        _rec_fn = getattr(_ntf, "_record_alert_event", None) if _ntf is not None else None
+                                        if callable(_rec_fn):
+                                            _rec_fn(
+                                                {
+                                                    "code": payload["code"],
+                                                    "name": payload["name"],
+                                                    "reason": payload["reason"],
+                                                    "score": float(payload["score"]),
+                                                    "source": payload["source"],
+                                                    "ts": now_ts,
+                                                    "price": float(getattr(it_c, "last_seen_price", 0.0) or 0.0) if it_c is not None else 0.0,
+                                                    "day_pct": float(getattr(it_c, "last_seen_pct", 0.0) or 0.0) if it_c is not None else 0.0,
+                                                },
+                                                dec.decision_code or "HOLD_IN_POOL",
+                                            )
+                                    except Exception:
+                                        pass
                                     continue
                                 if dec.merged_reason:
                                     payload = dict(payload)

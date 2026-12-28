@@ -2614,6 +2614,12 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
                     )
                 )
                 if not dec.admit:
+                    _rec_fn = getattr(notifier, "_record_alert_event", None)
+                    if callable(_rec_fn):
+                        _rec_fn(
+                            {"code": c, "name": n, "reason": reason, "score": score, "source": "龙头突击", "ts": now_ts, "price": px_v, "day_pct": pct_v},
+                            dec.decision_code or "HOLD_IN_POOL",
+                        )
                     return
                 if dec.merged_reason:
                     reason = dec.merged_reason

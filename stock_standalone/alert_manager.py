@@ -738,7 +738,8 @@ class AlertManager:
         text = re.sub(r'\s+', '', text)
         return text
 
-    def send_alert(self, message: str, priority: int = 2, key: Optional[str] = None, cooldown: int = 0):
+    def send_alert(self, message: str, priority: int = 2, key: Optional[str] = None, cooldown: int = 0,
+                   *, bypass_fingerprint_debounce: bool = False):
         """发送报警 (支持合并)"""
         if self.stop_event.is_set():
             return
@@ -753,7 +754,7 @@ class AlertManager:
         # 1. 30分钟相同信息防抖过滤
         # 🛡️【关键白名单豁免】：大盘全市成交额定时播报（属于全系统权威周期性播报，每 30 分钟一次），绝对不被 30 分钟文本结构指纹防抖误拦截！
         is_market_vol_alert = bool(("全市成交额" in message) or ("全市收盘总成交额" in message) or (priority == 0))
-        if not is_market_vol_alert:
+        if not is_market_vol_alert and not bypass_fingerprint_debounce:
             fingerprint = self._get_message_fingerprint(message)
             if fingerprint:
                 last_time = self.message_cooldowns.get(fingerprint, 0)
