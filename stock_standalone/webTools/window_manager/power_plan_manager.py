@@ -29,13 +29,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
-    from PyQt6.QtCore import Qt, QThread, pyqtSignal
+    from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTime
     from PyQt6.QtWidgets import (
         QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox, QLabel, QPushButton,
         QCheckBox, QComboBox, QSpinBox, QTimeEdit, QListWidget, QMessageBox, QInputDialog,
-        QPlainTextEdit, QMenu,
+        QPlainTextEdit, QMenu, QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
+        QAbstractItemView,
     )
-    from PyQt6.QtCore import QTime
     _HAS_QT = True
 except Exception:  # 允许在无 Qt 环境下导入以便单元测试
     _HAS_QT = False
@@ -43,6 +43,14 @@ except Exception:  # 允许在无 Qt 环境下导入以便单元测试
 
     def pyqtSignal(*a, **k):  # type: ignore
         return None
+
+try:
+    import power_mode_bridge as _pmb
+except Exception:
+    _root_cand = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _root_cand not in sys.path:
+        sys.path.insert(0, _root_cand)
+    import power_mode_bridge as _pmb
 
 LOW_PLAN_NAME = "管理器-低功耗闲置"
 BALANCED_GUID = "381b4222-f694-41f0-9685-ff5bb260df2e"
@@ -259,6 +267,7 @@ class PowerPlanStore:
         "check_interval_sec": 5,
         "restore_normal_on_exit": True,
         "use_uac_for_pow": False,
+        "schedules": None,
     }
 
     @staticmethod
@@ -934,23 +943,12 @@ def apply_tweaks_to_new_plan(base_guid: str, plan_name: str, items: List[Tuple[s
 # 调度决策（纯函数，便于测试）
 # ==============================================================================
 def _parse_hhmm(s: str, default: Tuple[int, int]) -> Tuple[int, int]:
-    try:
-        h, m = str(s).split(":")
-        return int(h), int(m)
-    except Exception:
-        return default
+    return _pmb.parse_hhmm(s, default)
 
 
 def _default_is_trade_day(d: datetime.date) -> Optional[bool]:
     """尝试查询项目交易日历判断工作日是否为 A 股交易日；日历不可用时返回 None（回退按星期判断）。"""
-    try:
-        from JohnsonUtil import commonTips as cct
-        fn = getattr(cct, "get_day_istrade_date", None)
-        if callable(fn):
-            return bool(fn(d.strftime("%Y-%m-%d")))
-    except Exception:
-        pass
-    return None
+    return _pmb.default_is_trade_day(d)
 
 
 def in_high_perf_window(
@@ -958,42 +956,68 @@ def in_high_perf_window(
     cfg: Dict[str, Any],
     is_trade_day_fn: Optional[Callable[[datetime.date], Optional[bool]]] = None,
 ) -> bool:
-    sh, sm = _parse_hhmm(cfg.get("high_perf_start", "09:00"), (9, 0))
-    eh, em = _parse_hhmm(cfg.get("high_perf_end", "15:30"), (15, 30))
-    cur = now.hour * 60 + now.minute
-    s, e = sh * 60 + sm, eh * 60 + em
-    if s <= e:
-        if not (s <= cur < e):
-            return False
-        effective_date = now.date()
-    else:
-        # 跨零点时段：cur >= s 归属当日，cur < e 归属前一日开启的窗口
-        if cur >= s:
-            effective_date = now.date()
-        elif cur < e:
-            effective_date = (now - datetime.timedelta(days=1)).date()
-        else:
-            return False
-    effective_wd = effective_date.weekday()
-    if effective_wd not in set(cfg.get("high_perf_days", [0, 1, 2, 3, 4])):
-        return False
-    if cfg.get("use_trade_calendar", False) or is_trade_day_fn is not None:
-        if effective_wd < 5:
-            check_fn = is_trade_day_fn or _default_is_trade_day
-            res = check_fn(effective_date)
-            if res is False:
-                return False
-    return True
+    dec = _pmb.evaluate_schedule(now, cfg, is_trade_day_fn=is_trade_day_fn)
+    return dec.mode == _pmb.SCHEDULE_MODE_NORMAL
 
 
-def decide_target(now: datetime.datetime, cfg: Dict[str, Any], idle_sec: float) -> str:
+def decide_target(now: datetime.datetime, cfg: Dict[str, Any], idle_sec: float,
+                  is_trade_day_fn: Optional[Callable[[datetime.date], Optional[bool]]] = None) -> str:
     """返回 'normal' 或 'low'"""
-    if in_high_perf_window(now, cfg):
-        return "normal"
-    need = float(cfg.get("idle_minutes", 10)) * 60
-    if need <= 0 or idle_sec >= need:
-        return "low"
-    return "normal"
+    mode, _, _ = _pmb.decide_power_plan_target(now, cfg, idle_sec, is_trade_day_fn=is_trade_day_fn)
+    return mode
+
+
+def _managed_plan_guids(cfg: Dict[str, Any]) -> set:
+    guids = set()
+    for k in ("normal_guid", "low_guid"):
+        g = str(cfg.get(k) or "").strip().lower()
+        if g:
+            guids.add(g)
+    for r in _pmb.normalize_schedules(cfg):
+        g = str(r.get("plan_guid") or "").strip().lower()
+        if g:
+            guids.add(g)
+    return guids
+
+
+def _format_days_cn(days: List[int]) -> str:
+    if not days:
+        return "无"
+    ds = sorted(set(int(d) for d in days if 0 <= int(d) <= 6))
+    if ds == [0, 1, 2, 3, 4, 5, 6]:
+        return "每天"
+    if ds == [0, 1, 2, 3, 4]:
+        return "一~五"
+    if ds == [5, 6]:
+        return "六、日"
+    names = "一二三四五六日"
+    return "".join(names[d] for d in ds)
+
+
+def _format_rule_time_cn(rule: Dict[str, Any]) -> str:
+    s = str(rule.get("start") or "00:00")
+    e = str(rule.get("end") or "00:00")
+    if s == e or (s == "00:00" and e == "24:00"):
+        return "全天"
+    return f"{s}-{e}"
+
+
+def _format_rule_cond_cn(rule: Dict[str, Any]) -> str:
+    parts = []
+    if rule.get("skip_holidays"):
+        parts.append("跳节假日")
+    if rule.get("mode") == _pmb.SCHEDULE_MODE_LOW:
+        idle = int(rule.get("idle_minutes", -1))
+        if idle == 0:
+            parts.append("立即切换")
+        elif idle > 0:
+            parts.append(f"闲置{idle}分")
+        else:
+            parts.append("沿用默认闲置")
+        parts.append("键鼠唤醒" if rule.get("respect_input", True) else "强制低功耗")
+    if rule.get("plan_guid"):
+        parts.append("指定计划")
+    return " / ".join(parts) if parts else "默认"
 
 
 class PowerPlanWorker(QThread):
@@ -1002,14 +1026,30 @@ class PowerPlanWorker(QThread):
 
     def __init__(self, parent=None, get_idle: Callable[[], float] = get_idle_seconds,
                  get_active: Callable[[], Optional[str]] = get_active_scheme_guid,
-                 set_active: Callable[[str], bool] = set_active_scheme_guid):
+                 set_active: Callable[[str], bool] = set_active_scheme_guid,
+                 write_state: Optional[Callable[..., bool]] = None):
         super().__init__(parent)
         self.cfg = PowerPlanStore.load()
         self._running = True
         self._get_idle, self._get_active, self._set_active = get_idle, get_active, set_active
+        self._write_state = write_state if write_state is not None else _pmb.write_runtime_state
+        self._last_runtime_sig: Optional[Tuple[str, str, str]] = None
+        self._last_rule_name: str = ""
+
+    def _emit_runtime_state(self, mode: str, active_guid: str, reason: str, rule_name: str = ""):
+        sig = (str(mode or ""), str(active_guid or "").lower(), str(rule_name or ""))
+        if sig == self._last_runtime_sig:
+            return
+        self._last_runtime_sig = sig
+        try:
+            self._write_state(mode=sig[0], active_guid=sig[1], reason=reason, rule_name=sig[2])
+        except Exception:
+            pass
 
     def update_config(self, cfg: Dict[str, Any]):
         self.cfg = dict(cfg)
+        self._last_runtime_sig = None
+        _pmb.invalidate_power_mode_cache()
 
     def stop(self):
         self._running = False
@@ -1025,8 +1065,10 @@ class PowerPlanWorker(QThread):
     def _restore_normal(self):
         n = (self.cfg.get("normal_guid") or "").lower()
         cur = (self._get_active() or "").lower()
-        if n and cur and cur != n and cur == (self.cfg.get("low_guid") or "").lower():
-            self._set_active(n)
+        managed = _managed_plan_guids(self.cfg)
+        if n and cur and cur != n and cur in managed:
+            if self._set_active(n):
+                self._emit_runtime_state("normal", n, "restore_on_exit", "")
 
     def tick(self, now: Optional[datetime.datetime] = None) -> Optional[str]:
         """单次检测，返回执行的切换('normal'/'low')或 None，便于测试"""
@@ -1038,12 +1080,17 @@ class PowerPlanWorker(QThread):
         if not normal or not low:
             return None
         cur = (self._get_active() or "").lower()
-        if cur not in (normal, low):  # 用户手动选了其他计划，不干预
+        managed = _managed_plan_guids(cfg)
+        if cur not in managed:  # 用户手动选了其他计划，不干预
             return None
-        target = decide_target(now or datetime.datetime.now(), cfg, self._get_idle())
-        want = normal if target == "normal" else low
+        cur_dt = now or datetime.datetime.now()
+        target, want, rule_name = _pmb.decide_power_plan_target(cur_dt, cfg, self._get_idle())
+        want = (want or (normal if target == "normal" else low)).lower()
+        self._last_rule_name = rule_name or ""
         if cur != want and self._set_active(want):
+            self._emit_runtime_state(target, want, "switch", self._last_rule_name)
             return target
+        self._emit_runtime_state(target, cur, "steady", self._last_rule_name)
         return None
 
     def run(self):
@@ -1053,7 +1100,8 @@ class PowerPlanWorker(QThread):
             try:
                 r = self.tick()
                 if r:
-                    self.status_msg.emit("⚡ 已切换到" + ("常规计划" if r == "normal" else "低功耗闲置计划"))
+                    rn = f"（{self._last_rule_name}）" if self._last_rule_name else ""
+                    self.status_msg.emit("⚡ 已切换到" + ("常规计划" if r == "normal" else "低功耗闲置计划") + rn)
             except Exception as e:
                 err_msg = f"电源计划自动切换异常: {e}"
                 now_mono = time.monotonic()
@@ -1087,6 +1135,155 @@ if _HAS_QT:
                 res = ("error", str(exc))
             self.finished_result.emit(res)
 
+    class _ScheduleRuleDialog(QDialog):
+        """单条电源计划时段策略编辑弹窗"""
+
+        def __init__(self, rule: Dict[str, Any], plans: List[Dict[str, Any]], parent=None):
+            super().__init__(parent)
+            self._rule = _pmb.normalize_rule(rule)
+            self._plans = list(plans or [])
+            self.setWindowTitle("编辑时段策略")
+            self.setMinimumWidth(460)
+            self.setStyleSheet(
+                "QDialog{background:#0f172a;color:#e2e8f0;}QLabel,QCheckBox{color:#e2e8f0;}"
+                "QPushButton{background:#1e40af;color:white;padding:5px 12px;border-radius:4px;}"
+                "QLineEdit,QComboBox,QSpinBox,QTimeEdit{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:3px;}"
+            )
+            self._build()
+            self._load()
+
+        def _build(self):
+            lay = QVBoxLayout(self)
+            gl = QGridLayout()
+
+            gl.addWidget(QLabel("策略名称"), 0, 0)
+            self.edt_name = QLineEdit()
+            gl.addWidget(self.edt_name, 0, 1, 1, 3)
+
+            gl.addWidget(QLabel("目标模式"), 1, 0)
+            self.cbo_mode = QComboBox()
+            self.cbo_mode.addItem("🚀 常规 / 高性能", _pmb.SCHEDULE_MODE_NORMAL)
+            self.cbo_mode.addItem("🌿 低功耗 / 节能", _pmb.SCHEDULE_MODE_LOW)
+            self.cbo_mode.currentIndexChanged.connect(self._update_mode_fields)
+            gl.addWidget(self.cbo_mode, 1, 1, 1, 3)
+
+            self.chk_all_day = QCheckBox("全天生效 (00:00 - 24:00)")
+            self.chk_all_day.toggled.connect(self._update_time_fields)
+            gl.addWidget(self.chk_all_day, 2, 1, 1, 3)
+
+            gl.addWidget(QLabel("时间范围"), 3, 0)
+            self.t_start = QTimeEdit()
+            self.t_start.setDisplayFormat("HH:mm")
+            self.t_end = QTimeEdit()
+            self.t_end.setDisplayFormat("HH:mm")
+            gl.addWidget(self.t_start, 3, 1)
+            gl.addWidget(QLabel("至"), 3, 2, Qt.AlignmentFlag.AlignCenter)
+            gl.addWidget(self.t_end, 3, 3)
+
+            gl.addWidget(QLabel("生效星期"), 4, 0)
+            dh = QHBoxLayout()
+            self.chk_days = []
+            for n in "一二三四五六日":
+                c = QCheckBox(n)
+                self.chk_days.append(c)
+                dh.addWidget(c)
+            gl.addLayout(dh, 4, 1, 1, 3)
+
+            self.chk_skip_holidays = QCheckBox("跳过法定节假日(按 A 股交易日历，仅工作日生效)")
+            gl.addWidget(self.chk_skip_holidays, 5, 0, 1, 4)
+
+            self.lbl_idle = QLabel("闲置分钟(-1=沿用默认,0=立即)")
+            self.spn_idle = QSpinBox()
+            self.spn_idle.setRange(-1, 600)
+            gl.addWidget(self.lbl_idle, 6, 0, 1, 2)
+            gl.addWidget(self.spn_idle, 6, 2, 1, 2)
+
+            self.chk_respect_input = QCheckBox("有键鼠操作时切回常规计划（取消勾选则本时段强制低功耗）")
+            gl.addWidget(self.chk_respect_input, 7, 0, 1, 4)
+
+            gl.addWidget(QLabel("专用计划(可选)"), 8, 0)
+            self.cbo_plan = QComboBox()
+            self.cbo_plan.addItem("（使用主面板常规/低功耗计划）", "")
+            for p in self._plans:
+                self.cbo_plan.addItem(p["name"], p["guid"])
+            gl.addWidget(self.cbo_plan, 8, 1, 1, 3)
+
+            lay.addLayout(gl)
+
+            hb = QHBoxLayout()
+            hb.addStretch(1)
+            b_ok = QPushButton("确定")
+            b_ok.setStyleSheet("background:#16a34a;")
+            b_ok.clicked.connect(self._accept)
+            b_cancel = QPushButton("取消")
+            b_cancel.clicked.connect(self.reject)
+            hb.addWidget(b_ok)
+            hb.addWidget(b_cancel)
+            lay.addLayout(hb)
+
+        def _load(self):
+            r = self._rule
+            self.edt_name.setText(r.get("name", ""))
+            idx = self.cbo_mode.findData(r.get("mode", _pmb.SCHEDULE_MODE_NORMAL))
+            self.cbo_mode.setCurrentIndex(max(0, idx))
+            s = r.get("start", "08:00")
+            e = r.get("end", "15:30")
+            is_all_day = (s == e) or (s == "00:00" and e == "24:00")
+            self.chk_all_day.setChecked(is_all_day)
+            sh, sm = _parse_hhmm(s, (8, 0))
+            eh, em = _parse_hhmm(e, (15, 30))
+            self.t_start.setTime(QTime(0 if sh == 24 else sh, sm))
+            self.t_end.setTime(QTime(0 if eh == 24 else eh, em))
+            days = set(r.get("days", [0, 1, 2, 3, 4]))
+            for i, c in enumerate(self.chk_days):
+                c.setChecked(i in days)
+            self.chk_skip_holidays.setChecked(bool(r.get("skip_holidays", False)))
+            self.spn_idle.setValue(int(r.get("idle_minutes", -1)))
+            self.chk_respect_input.setChecked(bool(r.get("respect_input", True)))
+            pg = str(r.get("plan_guid") or "").lower()
+            pidx = self.cbo_plan.findData(pg)
+            self.cbo_plan.setCurrentIndex(pidx if pidx >= 0 else 0)
+            self._update_time_fields()
+            self._update_mode_fields()
+
+        def _update_time_fields(self):
+            en = not self.chk_all_day.isChecked()
+            self.t_start.setEnabled(en)
+            self.t_end.setEnabled(en)
+
+        def _update_mode_fields(self):
+            is_low = self.cbo_mode.currentData() == _pmb.SCHEDULE_MODE_LOW
+            self.lbl_idle.setEnabled(is_low)
+            self.spn_idle.setEnabled(is_low)
+            self.chk_respect_input.setEnabled(is_low)
+
+        def _accept(self):
+            days = [i for i, c in enumerate(self.chk_days) if c.isChecked()]
+            if not days:
+                QMessageBox.warning(self, "时段策略", "请至少选择一天生效星期")
+                return
+            self.accept()
+
+        def get_rule(self) -> Dict[str, Any]:
+            if self.chk_all_day.isChecked():
+                s, e = "00:00", "00:00"
+            else:
+                s = self.t_start.time().toString("HH:mm")
+                e = self.t_end.time().toString("HH:mm")
+            return _pmb.normalize_rule({
+                "id": self._rule.get("id", ""),
+                "name": self.edt_name.text().strip() or "自定义策略",
+                "enabled": self._rule.get("enabled", True),
+                "mode": self.cbo_mode.currentData(),
+                "start": s,
+                "end": e,
+                "days": [i for i, c in enumerate(self.chk_days) if c.isChecked()],
+                "skip_holidays": self.chk_skip_holidays.isChecked(),
+                "idle_minutes": self.spn_idle.value(),
+                "respect_input": self.chk_respect_input.isChecked(),
+                "plan_guid": str(self.cbo_plan.currentData() or "").lower(),
+            })
+
     class PowerPlanDialog(QDialog):
         _instance = None
 
@@ -1113,11 +1310,15 @@ if _HAS_QT:
             self.cfg = PowerPlanStore.load()
             self._bg_task: Optional[_PowerTaskWorker] = None
             self.setWindowTitle("⚡ 电源计划备份与自动切换")
-            self.setMinimumWidth(620)
+            self.setMinimumWidth(760)
+            self._schedules: List[Dict[str, Any]] = []
+            self._plans_cache: List[Dict[str, Any]] = []
+            self._updating_schedule_tbl = False
             self.setStyleSheet("QDialog{background:#0f172a;color:#e2e8f0;}QLabel,QCheckBox{color:#e2e8f0;}"
                                "QGroupBox{color:#93c5fd;border:1px solid #334155;margin-top:8px;padding-top:10px;}"
-                               "QPushButton{background:#1e40af;color:white;padding:5px 12px;border-radius:4px;}"
-                               "QListWidget,QPlainTextEdit,QComboBox,QSpinBox,QTimeEdit{background:#1e293b;color:#e2e8f0;}")
+                               "QPushButton{background:#1e40af;color:white;padding:5px 10px;border-radius:4px;}"
+                               "QListWidget,QPlainTextEdit,QComboBox,QSpinBox,QTimeEdit,QTableWidget{background:#1e293b;color:#e2e8f0;gridline-color:#334155;}"
+                               "QHeaderView::section{background:#334155;color:#e2e8f0;padding:3px;border:none;}")
             self._build()
             self._refresh_all()
 
@@ -1176,42 +1377,74 @@ if _HAS_QT:
             v2.addLayout(hb_bat)
             lay.addWidget(g2)
 
-            g3 = QGroupBox("③ 自动切换")
+            g3 = QGroupBox("③ 自动切换（多策略时段，自上而下优先匹配）")
             gl = QGridLayout(g3)
             self.chk_enabled = QCheckBox("启用后台自动切换")
-            gl.addWidget(self.chk_enabled, 0, 0, 1, 4)
+            gl.addWidget(self.chk_enabled, 0, 0, 1, 2)
+            self.lbl_sched_preview = QLabel("")
+            self.lbl_sched_preview.setStyleSheet("color:#4ade80;font-weight:bold;")
+            gl.addWidget(self.lbl_sched_preview, 0, 2, 1, 2, Qt.AlignmentFlag.AlignRight)
+
             gl.addWidget(QLabel("常规计划"), 1, 0)
             self.cbo_normal = QComboBox()
             gl.addWidget(self.cbo_normal, 1, 1)
             gl.addWidget(QLabel("低功耗计划"), 1, 2)
             self.cbo_low = QComboBox()
             gl.addWidget(self.cbo_low, 1, 3)
-            gl.addWidget(QLabel("高性能时段"), 2, 0)
-            self.t_start = QTimeEdit()
-            self.t_start.setDisplayFormat("HH:mm")
-            self.t_end = QTimeEdit()
-            self.t_end.setDisplayFormat("HH:mm")
-            gl.addWidget(self.t_start, 2, 1)
-            gl.addWidget(self.t_end, 2, 3)
-            gl.addWidget(QLabel("生效星期"), 3, 0)
-            dh = QHBoxLayout()
-            self.chk_days = []
-            for i, n in enumerate("一二三四五六日"):
-                c = QCheckBox(n)
-                self.chk_days.append(c)
-                dh.addWidget(c)
-            gl.addLayout(dh, 3, 1, 1, 3)
+
+            # 多策略表格
+            self.tbl_schedules = QTableWidget(0, 6)
+            self.tbl_schedules.setHorizontalHeaderLabels(["启用", "策略名称", "模式", "时段", "星期", "条件"])
+            self.tbl_schedules.verticalHeader().setVisible(False)
+            self.tbl_schedules.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            self.tbl_schedules.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            self.tbl_schedules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tbl_schedules.setMinimumHeight(140)
+            shdr = self.tbl_schedules.horizontalHeader()
+            shdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            shdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            shdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            shdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            shdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            shdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+            self.tbl_schedules.setColumnWidth(0, 44)
+            self.tbl_schedules.itemChanged.connect(self._on_schedule_item_changed)
+            self.tbl_schedules.cellDoubleClicked.connect(lambda r, c: self._edit_schedule(r))
+            gl.addWidget(self.tbl_schedules, 2, 0, 1, 4)
+
+            sb = QHBoxLayout()
+            self.btn_sched_add = QPushButton("➕ 新增")
+            self.btn_sched_add.clicked.connect(self._add_schedule)
+            self.btn_sched_lunch = QPushButton("🍱 午休节能")
+            self.btn_sched_lunch.setStyleSheet("background:#0f766e;")
+            self.btn_sched_lunch.clicked.connect(lambda: self._add_preset_schedule("lunch_eco"))
+            self.btn_sched_weekend = QPushButton("🌙 周末节能")
+            self.btn_sched_weekend.setStyleSheet("background:#0f766e;")
+            self.btn_sched_weekend.clicked.connect(lambda: self._add_preset_schedule("weekend_eco"))
+            self.btn_sched_edit = QPushButton("✏️ 编辑")
+            self.btn_sched_edit.clicked.connect(self._edit_selected_schedule)
+            self.btn_sched_del = QPushButton("🗑 删除")
+            self.btn_sched_del.clicked.connect(self._delete_selected_schedule)
+            self.btn_sched_up = QPushButton("▲")
+            self.btn_sched_up.setFixedWidth(34)
+            self.btn_sched_up.clicked.connect(lambda: self._move_selected_schedule(-1))
+            self.btn_sched_down = QPushButton("▼")
+            self.btn_sched_down.setFixedWidth(34)
+            self.btn_sched_down.clicked.connect(lambda: self._move_selected_schedule(1))
+            for b in (self.btn_sched_add, self.btn_sched_lunch, self.btn_sched_weekend,
+                      self.btn_sched_edit, self.btn_sched_del, self.btn_sched_up, self.btn_sched_down):
+                sb.addWidget(b)
+            sb.addStretch(1)
+            gl.addLayout(sb, 3, 0, 1, 4)
+
             gl.addWidget(QLabel("时段外闲置多久切低功耗(分钟,0=立即)"), 4, 0, 1, 2)
             self.spn_idle = QSpinBox()
             self.spn_idle.setRange(0, 600)
             gl.addWidget(self.spn_idle, 4, 2)
             self.chk_restore = QCheckBox("退出管理器时还原到常规计划")
-            gl.addWidget(self.chk_restore, 5, 0, 1, 2)
-            self.chk_trade_cal = QCheckBox("跳过法定节假日(按 A 股交易日历)")
-            self.chk_trade_cal.setToolTip("勾选后工作日遇法定节假日休市也允许按闲置切低功耗；日历不可用时自动按星期生效")
-            gl.addWidget(self.chk_trade_cal, 5, 2, 1, 2)
-            tip = QLabel("规则：高性能时段内（按生效星期，可选跳过法定节假日）始终使用常规计划；时段外闲置达到设定分钟数切低功耗，"
-                         "按任意键盘/鼠标立即切回常规。手动选择其他计划时自动切换暂停。")
+            gl.addWidget(self.chk_restore, 5, 0, 1, 4)
+            tip = QLabel("规则：策略自上而下匹配首条启用项（如把「午休节能 11:30-12:55」放在「交易日高性能 08:00-15:30」上方即可覆盖午休）；"
+                         "未命中任何策略的时段外，闲置达到设定分钟数切低功耗，按任意键鼠立即切回常规。手动选择其他计划时自动切换暂停。")
             tip.setWordWrap(True)
             tip.setStyleSheet("color:#94a3b8;")
             gl.addWidget(tip, 6, 0, 1, 4)
@@ -1238,6 +1471,7 @@ if _HAS_QT:
             prev_normal = str(self.cbo_normal.currentData() or "").lower() if keep_selection else ""
             prev_low = str(self.cbo_low.currentData() or "").lower() if keep_selection else ""
             plans = list_plans()
+            self._plans_cache = list(plans)
             active = get_active_scheme_guid()
             act = next((p["name"] for p in plans if p["guid"] == active), active or "未知")
             self.lbl_info.setText(f"计算机: {socket.gethostname()}    当前计划: {act}")
@@ -1263,19 +1497,119 @@ if _HAS_QT:
         def _refresh_all(self):
             self._refresh_plans_and_backups(keep_selection=False)
             self.chk_enabled.setChecked(bool(self.cfg.get("enabled")))
-            sh, sm = _parse_hhmm(self.cfg.get("high_perf_start"), (9, 0))
-            eh, em = _parse_hhmm(self.cfg.get("high_perf_end"), (15, 30))
-            self.t_start.setTime(QTime(sh, sm))
-            self.t_end.setTime(QTime(eh, em))
-            days = set(self.cfg.get("high_perf_days", [0, 1, 2, 3, 4]))
-            for i, c in enumerate(self.chk_days):
-                c.setChecked(i in days)
+            self._schedules = _pmb.normalize_schedules(self.cfg)
+            self._render_schedules_table()
             self.spn_idle.setValue(int(self.cfg.get("idle_minutes", 10)))
             self.spn_maxcpu.setValue(int(self.cfg.get("low_max_cpu_pct", 50)))
             self.chk_restore.setChecked(bool(self.cfg.get("restore_normal_on_exit", True)))
-            self.chk_trade_cal.setChecked(bool(self.cfg.get("use_trade_calendar", False)))
             self.chk_uac.setChecked(bool(self.cfg.get("use_uac_for_pow", False)))
             self._refresh_conservation_ui()
+
+        def _render_schedules_table(self, select_row: int = -1):
+            self._updating_schedule_tbl = True
+            try:
+                self.tbl_schedules.setRowCount(0)
+                for i, r in enumerate(self._schedules):
+                    self.tbl_schedules.insertRow(i)
+                    chk = QTableWidgetItem()
+                    chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    chk.setCheckState(Qt.CheckState.Checked if r.get("enabled", True) else Qt.CheckState.Unchecked)
+                    self.tbl_schedules.setItem(i, 0, chk)
+                    mode_txt = "🚀 常规高性能" if r.get("mode") == _pmb.SCHEDULE_MODE_NORMAL else "🌿 低功耗节能"
+                    vals = [
+                        str(r.get("name", "")),
+                        mode_txt,
+                        _format_rule_time_cn(r),
+                        _format_days_cn(r.get("days", [])),
+                        _format_rule_cond_cn(r),
+                    ]
+                    for col, txt in enumerate(vals, start=1):
+                        it = QTableWidgetItem(txt)
+                        it.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+                        self.tbl_schedules.setItem(i, col, it)
+                if 0 <= select_row < len(self._schedules):
+                    self.tbl_schedules.selectRow(select_row)
+            finally:
+                self._updating_schedule_tbl = False
+            self._update_schedule_preview()
+
+        def _update_schedule_preview(self):
+            tmp_cfg = dict(self.cfg, schedules=self._schedules, idle_minutes=self.spn_idle.value())
+            dec = _pmb.evaluate_schedule(datetime.datetime.now(), tmp_cfg)
+            if dec.mode == _pmb.SCHEDULE_MODE_NORMAL:
+                txt = f"当前命中: {dec.rule_name} → 常规高性能"
+                color = "#60a5fa"
+            elif dec.mode == _pmb.SCHEDULE_MODE_LOW:
+                txt = f"当前命中: {dec.rule_name} → 低功耗节能"
+                color = "#4ade80"
+            else:
+                txt = f"当前时段外 → 闲置 {dec.effective_idle_minutes} 分切低功耗"
+                color = "#fbbf24"
+            self.lbl_sched_preview.setText(txt)
+            self.lbl_sched_preview.setStyleSheet(f"color:{color};font-weight:bold;")
+
+        def _on_schedule_item_changed(self, item):
+            if self._updating_schedule_tbl or item.column() != 0:
+                return
+            r = item.row()
+            if 0 <= r < len(self._schedules):
+                self._schedules[r]["enabled"] = (item.checkState() == Qt.CheckState.Checked)
+                self._update_schedule_preview()
+
+        def _add_schedule(self):
+            rule = _pmb.make_preset_rule("weekend_review")
+            rule["name"] = "新时段策略"
+            rule["mode"] = _pmb.SCHEDULE_MODE_LOW
+            rule["idle_minutes"] = 0
+            dlg = _ScheduleRuleDialog(rule, self._plans_cache, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._schedules.append(dlg.get_rule())
+                self._render_schedules_table(len(self._schedules) - 1)
+                self._log(f"➕ 已添加策略「{self._schedules[-1]['name']}」，点击「保存并应用」生效")
+
+        def _add_preset_schedule(self, kind: str):
+            preset = _pmb.make_preset_rule(kind)
+            for idx, ex in enumerate(self._schedules):
+                if ex.get("name") == preset["name"]:
+                    self.tbl_schedules.selectRow(idx)
+                    self._log(f"ℹ️ 已存在策略「{preset['name']}」，已为您选中")
+                    return
+            # 预设节能策略插到顶部以优先覆盖宽范围常规策略（如午休覆盖 08:00-15:30）
+            self._schedules.insert(0, preset)
+            self._render_schedules_table(0)
+            self._log(f"✅ 已添加预设「{preset['name']}」（置于顶部优先匹配），点击「保存并应用」生效")
+
+        def _edit_schedule(self, row: int):
+            if not (0 <= row < len(self._schedules)):
+                return
+            dlg = _ScheduleRuleDialog(self._schedules[row], self._plans_cache, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self._schedules[row] = dlg.get_rule()
+                self._render_schedules_table(row)
+
+        def _edit_selected_schedule(self):
+            row = self.tbl_schedules.currentRow()
+            if row < 0:
+                QMessageBox.information(self, "时段策略", "请先选中一条策略")
+                return
+            self._edit_schedule(row)
+
+        def _delete_selected_schedule(self):
+            row = self.tbl_schedules.currentRow()
+            if not (0 <= row < len(self._schedules)):
+                return
+            name = self._schedules[row].get("name", "")
+            self._schedules.pop(row)
+            self._render_schedules_table(min(row, len(self._schedules) - 1))
+            self._log(f"🗑 已移除策略「{name}」，点击「保存并应用」生效")
+
+        def _move_selected_schedule(self, delta: int):
+            row = self.tbl_schedules.currentRow()
+            new_row = row + delta
+            if not (0 <= row < len(self._schedules)) or not (0 <= new_row < len(self._schedules)):
+                return
+            self._schedules[row], self._schedules[new_row] = self._schedules[new_row], self._schedules[row]
+            self._render_schedules_table(new_row)
 
         def _refresh_conservation_ui(self):
             cm = get_conservation_mode()
@@ -1407,28 +1741,36 @@ if _HAS_QT:
                     self.cbo_low.setCurrentIndex(i)
 
         def _save(self):
+            first_normal = next(
+                (r for r in self._schedules if r.get("enabled", True) and r.get("mode") == _pmb.SCHEDULE_MODE_NORMAL),
+                None,
+            )
             new_cfg = dict(self.cfg)
             new_cfg.update({
                 "enabled": self.chk_enabled.isChecked(),
                 "normal_guid": str(self.cbo_normal.currentData() or "").lower(),
                 "low_guid": str(self.cbo_low.currentData() or "").lower(),
-                "high_perf_start": self.t_start.time().toString("HH:mm"),
-                "high_perf_end": self.t_end.time().toString("HH:mm"),
-                "high_perf_days": [i for i, c in enumerate(self.chk_days) if c.isChecked()],
-                "use_trade_calendar": self.chk_trade_cal.isChecked(),
                 "idle_minutes": self.spn_idle.value(),
                 "low_max_cpu_pct": self.spn_maxcpu.value(),
                 "restore_normal_on_exit": self.chk_restore.isChecked(),
                 "use_uac_for_pow": self.chk_uac.isChecked(),
+                "schedules": [_pmb.normalize_rule(r, idx=i) for i, r in enumerate(self._schedules)],
             })
+            if first_normal is not None:
+                new_cfg["high_perf_start"] = first_normal["start"]
+                new_cfg["high_perf_end"] = first_normal["end"]
+                new_cfg["high_perf_days"] = list(first_normal["days"])
+                new_cfg["use_trade_calendar"] = bool(first_normal.get("skip_holidays", False))
             if new_cfg["enabled"] and (new_cfg["normal_guid"] == new_cfg["low_guid"] or not new_cfg["low_guid"]):
                 QMessageBox.warning(self, "设置", "请先创建低功耗计划，并让常规计划与低功耗计划不同")
                 return
             if PowerPlanStore.save(new_cfg):
                 self.cfg = new_cfg
+                _pmb.invalidate_power_mode_cache()
                 if self.worker:
                     self.worker.update_config(self.cfg)
-                self._log("✅ 已保存并应用")
+                self._update_schedule_preview()
+                self._log("✅ 已保存并应用（TK / ATS 将自动同步最新策略）")
             else:
                 self._log("❌ 保存失败")
 

@@ -292,5 +292,171 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(events, [("interrupt",), ("wait", 1500), ("set", "normal-guid")])
 
 
+class TestMultiScheduleAndRuntimeState(unittest.TestCase):
+    def test_lunch_eco_overrides_trading_day_normal(self):
+        cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n-guid",
+            low_guid="l-guid",
+            schedules=[
+                {
+                    "id": "lunch",
+                    "name": "午休节能",
+                    "enabled": True,
+                    "mode": "low",
+                    "start": "11:30",
+                    "end": "12:55",
+                    "days": [0, 1, 2, 3, 4],
+                    "skip_holidays": True,
+                    "idle_minutes": 0,
+                    "respect_input": False,
+                    "plan_guid": "",
+                },
+                {
+                    "id": "trade",
+                    "name": "交易日高性能",
+                    "enabled": True,
+                    "mode": "normal",
+                    "start": "08:00",
+                    "end": "15:30",
+                    "days": [0, 1, 2, 3, 4],
+                    "skip_holidays": True,
+                },
+                {
+                    "id": "wknd",
+                    "name": "周末节能",
+                    "enabled": True,
+                    "mode": "low",
+                    "start": "00:00",
+                    "end": "00:00",
+                    "days": [5, 6],
+                    "idle_minutes": 0,
+                    "respect_input": True,
+                },
+            ],
+        )
+        # 周五 10:00 命中交易日高性能
+        self.assertTrue(ppm.in_high_perf_window(dt(2026, 12, 11, 10, 0), cfg, is_trade_day_fn=lambda d: True))
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 11, 10, 0), cfg, 9999, is_trade_day_fn=lambda d: True), "normal")
+        # 周五 12:00 午休节能覆盖高性能（respect_input=False，即使刚有输入也切低功耗）
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 11, 12, 0), cfg, is_trade_day_fn=lambda d: True))
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 11, 12, 0), cfg, 0, is_trade_day_fn=lambda d: True), "low")
+        # 周六 14:00 命中周末全天节能（respect_input=True，有输入保持常规，无输入立即低功耗）
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 12, 14, 0), cfg, is_trade_day_fn=lambda d: False))
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 14, 0), cfg, 0, is_trade_day_fn=lambda d: False), "low")
+        # 法定节假日（工作日休市）跳过高性能与午休规则，走时段外默认闲置规则
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 11, 10, 0), cfg, is_trade_day_fn=lambda d: False))
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 11, 12, 0), cfg, 5, is_trade_day_fn=lambda d: False), "normal")
+
+    def test_weekend_review_normal_overrides_weekend_eco(self):
+        cfg = dict(
+            CFG,
+            schedules=[
+                {"name": "周末复盘", "enabled": True, "mode": "normal", "start": "09:00", "end": "12:00", "days": [5, 6]},
+                {"name": "周末节能", "enabled": True, "mode": "low", "start": "00:00", "end": "00:00", "days": [5, 6], "idle_minutes": 0},
+            ],
+        )
+        self.assertTrue(ppm.in_high_perf_window(dt(2026, 12, 12, 10, 30), cfg))
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 10, 30), cfg, 9999), "normal")
+        self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 12, 15, 0), cfg))
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 15, 0), cfg, 0), "low")
+
+    def test_worker_writes_runtime_state_only_on_change(self):
+        writes = []
+        state = {"active": "n"}
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: state["active"],
+            set_active=lambda g: state.__setitem__("active", g) or True,
+            write_state=lambda **kw: writes.append(kw) or True,
+        )
+        w.cfg = dict(CFG, enabled=True, normal_guid="n", low_guid="l")
+        self.assertEqual(w.tick(dt(2026, 12, 11, 20, 0)), "low")
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0]["mode"], "low")
+        # 稳定态再次 tick 不重复写盘
+        self.assertIsNone(w.tick(dt(2026, 12, 11, 20, 1)))
+        self.assertEqual(len(writes), 1)
+        # 有输入切回常规时再次写入
+        w._get_idle = lambda: 0
+        self.assertEqual(w.tick(dt(2026, 12, 11, 20, 2)), "normal")
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(writes[1]["mode"], "normal")
+
+    def test_rule_specific_plan_guid_and_managed_set(self):
+        state = {"active": "n"}
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 0,
+            get_active=lambda: state["active"],
+            set_active=lambda g: state.__setitem__("active", g) or True,
+            write_state=lambda **kw: True,
+        )
+        w.cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n",
+            low_guid="l",
+            schedules=[
+                {
+                    "name": "深度夜眠",
+                    "enabled": True,
+                    "mode": "low",
+                    "start": "00:00",
+                    "end": "00:00",
+                    "days": [5, 6],
+                    "idle_minutes": 0,
+                    "respect_input": False,
+                    "plan_guid": "special-eco",
+                }
+            ],
+        )
+        self.assertEqual(w.tick(dt(2026, 12, 12, 12, 0)), "low")
+        self.assertEqual(state["active"], "special-eco")
+        # 处于策略专用 GUID 且规则仍在列表中（如停用/切回常规窗口）时仍视为受管计划，不误判为手动计划
+        w.cfg["schedules"][0]["enabled"] = False
+        w._get_idle = lambda: 0
+        self.assertEqual(w.tick(dt(2026, 12, 12, 12, 0)), "normal")
+
+    @unittest.skipUnless(ppm._HAS_QT, "PyQt6 not available")
+    def test_dialog_presets_and_save(self):
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "power_plan_config.json"
+            orig_cfg_path = ppm.PowerPlanStore.config_path
+            orig_list_plans = ppm.list_plans
+            orig_list_backups = ppm.list_backups
+            orig_active = ppm.get_active_scheme_guid
+            orig_cons = ppm.get_conservation_mode
+            ppm.PowerPlanStore.config_path = classmethod(lambda cls: cfg_path)
+            ppm.list_plans = lambda: [{"guid": "g-norm", "name": "平衡", "active": True}, {"guid": "g-low", "name": "管理器-低功耗闲置", "active": False}]
+            ppm.list_backups = lambda: []
+            ppm.get_active_scheme_guid = lambda: "g-norm"
+            ppm.get_conservation_mode = lambda: {"supported": False, "enabled": False, "reason": "test"}
+            try:
+                dlg = ppm.PowerPlanDialog(None)
+                base_cnt = len(dlg._schedules)
+                dlg._add_preset_schedule("lunch_eco")
+                dlg._add_preset_schedule("weekend_eco")
+                self.assertEqual(len(dlg._schedules), base_cnt + 2)
+                self.assertEqual(dlg._schedules[0]["name"], "周末节能")
+                self.assertEqual(dlg._schedules[1]["name"], "午休节能")
+                dlg._save()
+                saved = ppm.PowerPlanStore.load(cfg_path)
+                self.assertEqual(len(saved["schedules"]), base_cnt + 2)
+                dlg.close()
+                dlg.deleteLater()
+                app.processEvents()
+            finally:
+                ppm.PowerPlanStore.config_path = orig_cfg_path
+                ppm.list_plans = orig_list_plans
+                ppm.list_backups = orig_list_backups
+                ppm.get_active_scheme_guid = orig_active
+                ppm.get_conservation_mode = orig_cons
+
+
 if __name__ == "__main__":
     unittest.main()
