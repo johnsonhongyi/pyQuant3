@@ -2199,16 +2199,21 @@ class ATSMainWindow(QMainWindow):
                 from ats.fusion.catcher_alignment import CatcherAlignmentEngine
                 from ats.fusion.catcher_broadcaster import CatcherBroadcaster
                 engine = CatcherAlignmentEngine.get_instance()
-                fav_codes = None
+                fav_codes = set()
                 try:
                     from global_favorites import GlobalFavoriteManager
-                    fav_codes = GlobalFavoriteManager().get_favorite_stocks()
+                    fav_codes.update(GlobalFavoriteManager().get_favorite_stocks() or ())
                 except Exception:
-                    fav_codes = None
+                    pass
+                try:
+                    from ats.fusion.tide_exhaustion_sprint import load_position_blk_codes
+                    fav_codes.update(load_position_blk_codes())
+                except Exception:
+                    pass
                 res = engine.sync_external_pillars(
                     allow_disk_hot_pool=True,
                     market_df=getattr(self, "current_df", None),
-                    watched_codes=fav_codes,
+                    watched_codes=fav_codes or None,
                 )
                 broadcaster = CatcherBroadcaster.get_instance()
                 broadcaster.process_updates(
@@ -2218,6 +2223,7 @@ class ATSMainWindow(QMainWindow):
                     ebb_events=res.get("ebb_events", ()),
                     ecology_handoff_events=res.get("ecology_handoff_events", ()),
                     v3_kinetic_events=res.get("v3_kinetic_events", ()),
+                    exhaustion_sprint_events=res.get("exhaustion_sprint_events", ()),
                     parent=self,
                 )
                 broadcaster.tick_hot_rank_broadcast(engine, parent=self)

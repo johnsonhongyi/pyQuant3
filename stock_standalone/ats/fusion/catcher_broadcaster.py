@@ -59,6 +59,7 @@ class CatcherBroadcaster:
         self._last_ebb_cd: Dict[Tuple[str, str], float] = {}
         self._last_ecology_cd: Dict[str, float] = {}
         self._last_v3_kinetic_cd: Dict[Tuple[str, str], float] = {}
+        self._last_exhaustion_cd: Dict[Tuple[str, str], float] = {}
         self._channel_counts: Dict[str, int] = {}
         self._last_non_p0_dispatch_ts: float = 0.0
         self._last_any_dispatch_ts: float = 0.0
@@ -98,6 +99,7 @@ class CatcherBroadcaster:
             self._last_ebb_cd.clear()
             self._last_ecology_cd.clear()
             self._last_v3_kinetic_cd.clear()
+            self._last_exhaustion_cd.clear()
             self._channel_counts.clear()
             self._last_non_p0_dispatch_ts = 0.0
             self._last_any_dispatch_ts = 0.0
@@ -206,6 +208,7 @@ class CatcherBroadcaster:
         ebb_events: Optional[List[Dict[str, Any]]] = None,
         ecology_handoff_events: Optional[List[Dict[str, Any]]] = None,
         v3_kinetic_events: Optional[List[Dict[str, Any]]] = None,
+        exhaustion_sprint_events: Optional[List[Dict[str, Any]]] = None,
         now: Optional[float] = None,
         parent: Any = None,
         is_force: bool = False,
@@ -657,6 +660,91 @@ class CatcherBroadcaster:
                     },
                 ))
 
+            # 2.6 超跌反攻 & 次日不及预期双级出局独立通道，与 V3 钟摆彻底区隔
+            _EX_KINDS = (
+                "EXHAUSTION_LAUNCH",
+                "EXHAUSTION_3V_BREAK",
+                "EXHAUSTION_PRESSURE_WARN",
+                "NEXT_DAY_WEAK_OPEN",
+                "NEXT_DAY_BREAK_EXIT",
+            )
+            for ex_evt in (exhaustion_sprint_events or ()):
+                if is_post_close:
+                    continue
+                ex_code = str(ex_evt.get("code") or "").zfill(6)
+                ex_kind = str(ex_evt.get("kind") or "")
+                if not ex_code or ex_kind not in _EX_KINDS:
+                    continue
+                last_excd = self._last_exhaustion_cd.get((ex_code, ex_kind), 0.0)
+                if (now_ts - last_excd) < 900.0 and not is_force:
+                    self._bump_suppressed(ex_kind)
+                    continue
+                ex_name = str(ex_evt.get("name") or ex_code)
+                ex_sec = str(ex_evt.get("sector") or "独立")
+                broken_cn = str(ex_evt.get("broken_cn") or "日V")
+                vr_v = float(ex_evt.get("vol_ratio") or 1.0)
+                v3_v = float(ex_evt.get("vwap_3d") or 0.0)
+                p_lbl = str(ex_evt.get("pressure_label") or "3V")
+                p_px = float(ex_evt.get("pressure_px") or 0.0)
+                p_gap = float(ex_evt.get("pressure_gap_pct") or 0.0)
+                stop_px = float(ex_evt.get("stop_px") or 0.0)
+                if ex_kind == "NEXT_DAY_BREAK_EXIT":
+                    head_cn = "次日破位止损"
+                    ex_rsn = str(ex_evt.get("exit_reason") or "击穿关键防守")
+                    ex_px = float(ex_evt.get("price") or 0.0)
+                    ex_dp = float(ex_evt.get("day_pct") or 0.0)
+                    reason = (
+                        f"次日不及预期破位止损，{ex_name}({ex_code})，{ex_rsn}，"
+                        f"当前{ex_px:.2f}元跌幅{ex_dp:+.1f}%，坚决止损出局控回撤 | 仅供人工观察"
+                    )
+                    sc_val, tier_r, is_ebb_f = 96.0, 0, True
+                elif ex_kind == "NEXT_DAY_WEAK_OPEN":
+                    head_cn = "次日不及预期"
+                    ex_op = float(ex_evt.get("day_open") or 0.0)
+                    ex_pc = float(ex_evt.get("prev_close") or 0.0)
+                    reason = (
+                        f"次日不及预期预警，{ex_name}({ex_code})，低开{ex_op:.2f}元无力收复昨收{ex_pc:.2f}元，"
+                        f"趁早盘反抽减仓出局 | 仅供人工观察"
+                    )
+                    sc_val, tier_r, is_ebb_f = 92.0, 1, True
+                elif ex_kind == "EXHAUSTION_LAUNCH":
+                    head_cn = "超跌反攻起跑"
+                    reason = (
+                        f"超跌反攻起跑，{ex_name}({ex_code})，{ex_sec}，突破{broken_cn}，"
+                        f"距{p_lbl}压力{p_px:.2f}元还有{p_gap:.1f}%，防守{stop_px:.2f}元 | 仅供人工观察"
+                    )
+                    sc_val, tier_r, is_ebb_f = 88.0, 2, False
+                elif ex_kind == "EXHAUSTION_3V_BREAK":
+                    head_cn = "超跌放量破3V"
+                    reason = (
+                        f"超跌放量破3V加速，{ex_name}({ex_code})，{ex_sec}，量比{vr_v:.1f}倍站稳3日均价{v3_v:.2f}元，"
+                        f"上档{p_lbl}压力{p_px:.2f}元空间{p_gap:.1f}%，止损上移{stop_px:.2f}元 | 仅供人工观察"
+                    )
+                    sc_val, tier_r, is_ebb_f = 92.0, 1, False
+                else:
+                    head_cn = f"超跌遇阻{p_lbl}"
+                    reason = (
+                        f"超跌反攻遇阻警示，{ex_name}({ex_code})，在{p_lbl}压力{p_px:.2f}元遇阻回落，"
+                        f"严禁追高，注意止盈防守{stop_px:.2f}元 | 仅供人工观察"
+                    )
+                    sc_val, tier_r, is_ebb_f = 90.0, 1, True
+                candidates.append((
+                    tier_r, -3 if tier_r <= 1 else -2, 0, -sc_val, 0.0,
+                    {
+                        "kind": ex_kind,
+                        "code": ex_code,
+                        "name": ex_name,
+                        "reason": reason,
+                        "score": sc_val,
+                        "source": "潮汐超跌反攻",
+                        "win_rate": head_cn,
+                        "is_high_priority": (tier_r <= 1),
+                        "is_ebb": is_ebb_f,
+                        "vwap_bias": float(ex_evt.get("vwap_bias") or 0.0),
+                        "mark_ledger": False,
+                    },
+                ))
+
             # 3. 批内按优先级排序 + Top-K 限流 + 同类低优合并 + 跨批全局节流
             if candidates:
                 candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
@@ -800,6 +888,8 @@ class CatcherBroadcaster:
                         rec["kind"] = kind
                         if kind in ("V3_K1_HEAD_UP", "V3_K2_CHARGE", "V3_K4_IMPULSE"):
                             self._last_v3_kinetic_cd[(payload["code"], kind)] = now_ts
+                        if kind in ("EXHAUSTION_LAUNCH", "EXHAUSTION_3V_BREAK", "EXHAUSTION_PRESSURE_WARN", "NEXT_DAY_WEAK_OPEN", "NEXT_DAY_BREAK_EXIT"):
+                            self._last_exhaustion_cd[(payload["code"], kind)] = now_ts
                         code_d = payload["code"]
                         self._pending_buy_candidates.pop(p_key, None)
                         self._last_reject_backoff.pop(p_key, None)
@@ -987,6 +1077,14 @@ class CatcherBroadcaster:
                 "total_broadcasts": int(sum(self._channel_counts.values())),
                 "stock_cooldown_keys": len(self._last_stock_cd),
                 "ebb_cooldown_keys": len(self._last_ebb_cd),
+                "exhaustion_cooldown_keys": len(self._last_exhaustion_cd),
+                "exhaustion_sprint_count": int(
+                    self._channel_counts.get("EXHAUSTION_LAUNCH", 0)
+                    + self._channel_counts.get("EXHAUSTION_3V_BREAK", 0)
+                    + self._channel_counts.get("EXHAUSTION_PRESSURE_WARN", 0)
+                    + self._channel_counts.get("NEXT_DAY_WEAK_OPEN", 0)
+                    + self._channel_counts.get("NEXT_DAY_BREAK_EXIT", 0)
+                ),
                 "pending_buy_candidates": len(self._pending_buy_candidates),
                 "notifier_queue_len": int(q_len),
             }

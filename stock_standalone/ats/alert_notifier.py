@@ -285,7 +285,7 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
     is_ladder = (src_s == "每日天梯") or ("每日天梯" in rsn_s)
     is_hot_sector = (src_s in ("龙头突击", "赛道热榜")) or ("龙头突击" in rsn_s)
     is_tide_catch = (
-        (src_s in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3"))
+        (src_s in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3", "潮汐超跌反攻"))
         or ("潮汐影子确认" in rsn_s)
         or ("板块轮转" in rsn_s)
         or ("新主线起势" in rsn_s)
@@ -1687,7 +1687,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 logger.debug("[AlertNotifier] fallback convergence gate skipped: %s", _ex_hub)
 
         # 可观测性警告：全局语音开启但潮汐子开关关闭导致静默播报时，每 600s 记一条 WARNING
-        if silent and self.is_voice_enabled() and source in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3"):
+        if silent and self.is_voice_enabled() and source in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3", "潮汐超跌反攻"):
             if not self._safe_is_tide_voice_enabled():
                 now_mono = time.monotonic()
                 if (now_mono - getattr(self, '_silent_subchannel_warned_mono', 0.0)) >= 600.0:
@@ -2038,7 +2038,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         name_str = str(item.get('name') or '')
         if any(kw in reason_str or kw in name_str for kw in ('主线批量退潮', '主线退潮', '群体退潮')):
             return 'MACRO_EBB'
-        if source_str == '潮汐退潮预警' or any(kw in reason_str for kw in ('退潮破位', '高位退潮', '破位止损', '买错立斩', '高潮平仓')):
+        if source_str == '潮汐退潮预警' or any(kw in reason_str for kw in ('退潮破位', '高位退潮', '破位止损', '买错立斩', '高潮平仓', '遇阻警示', '严禁追高', '止盈防守', '次日不及预期', '反抽减仓', '坚决止损')):
             return 'STOCK_RISK'
         return 'STOCK_BUY'
 
@@ -2498,7 +2498,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             or (source == "潮汐捕手" and ("观察带" in reason or "失效<" in reason or "回放测试" in reason))
         ):
             voice_text = _format_tide_voice_text(name, reason)
-        elif source in ("潮汐板块轮转", "多日捕手", "潮汐捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3"):
+        elif source in ("潮汐板块轮转", "多日捕手", "潮汐捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3", "潮汐超跌反攻"):
             # 捕手多日跟踪、强度热榜轮播、板块轮转与后半场退潮预警：全中文自然语言播报，彻底清洗 G0~G4 / 下划线 / 英文字符
             txt = str(reason or "")
             for k_g, v_g in (

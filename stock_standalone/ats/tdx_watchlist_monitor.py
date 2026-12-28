@@ -641,7 +641,14 @@ def evaluate_watchlist(rows, frame, expression, *, live_only=False, now=None, ma
                     basis['code'] = basis.index
         evaluation.bases.update((row['code'], basis) for row in group)
         fields = sorted(dependencies.intersection(
-            set(basis.columns) | {'nhigh', 'nlow', 'tdx_main_wave', 'tdx_velocity_pct'}))
+            set(basis.columns) | {
+                'nhigh', 'nlow', 'tdx_main_wave', 'tdx_velocity_pct',
+                'tdx_vwap', 'tdx_vwap3', 'tdx_vwap5', 'tdx_vwap10',
+                'tdx_last_high', 'tdx_open_high', 'tdx_break_cnt',
+                'tdx_sprint_score', 'tdx_pressure_gap', 'tdx_3v_resist',
+                'tdx_exit_warn',
+            }
+        ))
         rows_with_missing_fields = set()
         for row in group:
             missing = [key for key in fields
@@ -814,18 +821,60 @@ def _wave_context(bars, previous_day):
     if bars is None or bars.empty or not {'close', 'high'}.issubset(bars.columns):
         return None
     dates = next((bars[name] for name in ('date', 'datetime') if name in bars.columns), bars.index)
-    sessions = {day: (close, high) for date, close, high in zip(dates, bars['close'], bars['high'])
-                if (day := normalize_trade_date(date)) and day <= previous_day}
+    has_low = 'low' in bars.columns
+    has_amt = 'amount' in bars.columns
+    has_vol = 'vol' in bars.columns or 'volume' in bars.columns
+    vol_col = 'vol' if 'vol' in bars.columns else 'volume'
+    sessions = {}
+    for idx_pos, (date, close, high) in enumerate(zip(dates, bars['close'], bars['high'])):
+        day = normalize_trade_date(date)
+        if not day or day > previous_day:
+            continue
+        low = bars['low'].iloc[idx_pos] if has_low else close
+        amt = bars['amount'].iloc[idx_pos] if has_amt else 0.0
+        vol = bars[vol_col].iloc[idx_pos] if has_vol else 0.0
+        sessions[day] = (close, high, low, amt, vol)
     days = sorted(sessions)[-21:]
     if len(days) < 21 or days[-1] != previous_day:
         return None
-    closes, highs = zip(*(sessions[day] for day in days))
+    closes, highs, lows, amts, vols = zip(*(sessions[day] for day in days))
     if not all(isinstance(value, Real) and math.isfinite(value) and value > 0
                for value in (*closes, *highs)):
         return None
-    return dict(ma5=sum(closes[-5:]) / 5, ma10=sum(closes[-10:]) / 10, ma20=sum(closes[-20:]) / 20,
-                ret20d=(closes[-1] / closes[0] - 1) * 100,
-                days_since_high=19 - highs[-20:].index(max(highs[-20:])))
+    lc = float(closes[-1])
+    lh = float(highs[-1])
+    ll = float(lows[-1]) if (isinstance(lows[-1], Real) and math.isfinite(lows[-1]) and lows[-1] > 0) else lc
+    # 自适应校验 amount / vol 单位（手 vs 股）
+    def _norm_av(k_cnt):
+        sa = sum(float(x) for x in amts[-k_cnt:] if isinstance(x, Real) and math.isfinite(x) and x > 0)
+        sv = sum(float(x) for x in vols[-k_cnt:] if isinstance(x, Real) and math.isfinite(x) and x > 0)
+        if sa > 0 and sv > 0:
+            r = sa / sv
+            if lc * 0.25 <= r <= lc * 4.0:
+                return sa, sv, r
+            if lc * 0.25 <= r / 100.0 <= lc * 4.0:
+                return sa, sv * 100.0, r / 100.0
+        return 0.0, 0.0, float(sum(closes[-k_cnt:]) / k_cnt)
+
+    p2_a, p2_v, _ = _norm_av(2)
+    p4_a, p4_v, _ = _norm_av(4)
+    p9_a, p9_v, _ = _norm_av(9)
+    _, _, v3_prev = _norm_av(3)
+    _, _, v5_prev = _norm_av(5)
+    _, _, v10_prev = _norm_av(10)
+    ret5d = (lc / float(closes[-6]) - 1.0) * 100.0 if closes[-6] > 0 else 0.0
+    exhaustion_ok = bool(ret5d <= -3.0 or lc < v5_prev * 0.985 or lc < v3_prev * 0.985)
+    return dict(
+        ma5=sum(closes[-5:]) / 5, ma10=sum(closes[-10:]) / 10, ma20=sum(closes[-20:]) / 20,
+        ret20d=(closes[-1] / closes[0] - 1) * 100,
+        days_since_high=19 - highs[-20:].index(max(highs[-20:])),
+        last_high=lh, last_low=ll,
+        prev2_amt=p2_a, prev2_vol=p2_v,
+        prev4_amt=p4_a, prev4_vol=p4_v,
+        prev9_amt=p9_a, prev9_vol=p9_v,
+        vwap_3d_prev=v3_prev, vwap_5d_prev=v5_prev, vwap_10d_prev=v10_prev,
+        ret5d=ret5d, exhaustion_ok=exhaustion_ok,
+    )
 
 
 class WatchlistAnalytics:
@@ -836,6 +885,7 @@ class WatchlistAnalytics:
         self.history = {}
         self.segment_opens = {}
         self.samples = {}
+        self.open_highs = {}
         self.retries = {}
         self.last_request = {}
 
@@ -850,6 +900,7 @@ class WatchlistAnalytics:
             self.history.clear()
             self.segment_opens.clear()
             self.samples.clear()
+            self.open_highs.clear()
             self.retries.clear()
             self.last_request.clear()
         previous_day = normalize_trade_date(cct.get_last_trade_date(day))
@@ -892,6 +943,129 @@ class WatchlistAnalytics:
                 baseline = None
             if baseline is not None:
                 row['tdx_velocity_pct'] = round((row['price'] - baseline) / row['last_close'] * 100, 2)
+
+            # 实时量价空间 × 3V/5V 压力防套牢赛马指标（零额外网络 IO）
+            self._enrich_sprint_metrics(row, context, now)
+
+    def _enrich_sprint_metrics(self, row, context, now):
+        code = row['code']
+        px = float(row.get('price') or 0.0)
+        op = float(row.get('open') or px)
+        hi = float(row.get('high') or px)
+        lc = float(row.get('last_close') or 0.0)
+        if px <= 0 or lc <= 0:
+            return
+        # 自适应计算当日实时 VWAP（兼容 TDX vol 为手、amount 为元）
+        amt = _positive(row, 'amount')
+        vol = _positive(row, 'vol', 'volume')
+        tdx_vwap = px
+        today_shares = 0.0
+        if amt is not None and vol is not None and vol > 0:
+            ratio = amt / vol
+            if px * 0.2 <= ratio <= px * 5.0:
+                tdx_vwap = ratio
+                today_shares = vol
+            elif px * 0.2 <= ratio / 100.0 <= px * 5.0:
+                tdx_vwap = ratio / 100.0
+                today_shares = vol * 100.0
+        row['tdx_vwap'] = round(tdx_vwap, 2)
+
+        # 开盘初期高点 OH（09:35 前观测最高价，否则以 open 兜底）
+        ts = row.get('_quote_ts')
+        tick = datetime.fromtimestamp(ts) if isinstance(ts, Real) and ts > 0 else now
+        prev_oh = self.open_highs.get(code, op)
+        if tick.hour * 100 + tick.minute <= 935:
+            prev_oh = max(prev_oh, px)
+            self.open_highs[code] = prev_oh
+        elif code not in self.open_highs:
+            self.open_highs[code] = op
+            prev_oh = op
+        row['tdx_open_high'] = round(prev_oh, 2)
+
+        lh = float(context.get('last_high') or lc) if context else lc
+        ll = float(context.get('last_low') or 0.0) if context else 0.0
+        row['tdx_last_high'] = round(lh, 2)
+
+        v3 = float(context.get('vwap_3d_prev') or 0.0) if context else 0.0
+        v5 = float(context.get('vwap_5d_prev') or 0.0) if context else 0.0
+        v10 = float(context.get('vwap_10d_prev') or 0.0) if context else 0.0
+        if context and amt and today_shares > 0:
+            p2a, p2v = float(context.get('prev2_amt') or 0.0), float(context.get('prev2_vol') or 0.0)
+            p4a, p4v = float(context.get('prev4_amt') or 0.0), float(context.get('prev4_vol') or 0.0)
+            p9a, p9v = float(context.get('prev9_amt') or 0.0), float(context.get('prev9_vol') or 0.0)
+            if p2v > 0:
+                v3 = (p2a + amt) / (p2v + today_shares)
+            if p4v > 0:
+                v5 = (p4a + amt) / (p4v + today_shares)
+            if p9v > 0:
+                v10 = (p9a + amt) / (p9v + today_shares)
+        row['tdx_vwap3'] = round(v3, 2) if v3 > 0 else None
+        row['tdx_vwap5'] = round(v5, 2) if v5 > 0 else None
+        row['tdx_vwap10'] = round(v10, 2) if v10 > 0 else None
+
+        # 五重穿透计数：日V + 昨收 + 开高 + 昨高 + 3V
+        b1 = px > tdx_vwap * 1.0005
+        b2 = px > lc
+        b3 = px > prev_oh and (tick.hour * 100 + tick.minute >= 933)
+        b4 = px > lh
+        b5 = v3 > 0 and px >= v3 * 1.003
+        break_cnt = int(b1) + int(b2) + int(b3) + int(b4) + int(b5)
+        row['tdx_break_cnt'] = break_cnt
+
+        day_dd = (1.0 - px / hi) * 100.0 if hi > 0 else 0.0
+        vel = float(row.get('tdx_velocity_pct') or 0.0)
+        is_3v_resist = False
+        if v3 > 0:
+            dist_3v = (v3 / px - 1.0) * 100.0
+            if (hi >= v3 * 0.992 and px < v3 * 1.002) or (0.0 <= dist_3v <= 1.8 and (day_dd >= 0.8 or vel <= 0.3)):
+                is_3v_resist = True
+        row['tdx_3v_resist'] = is_3v_resist
+
+        # 计算上方最近压力空间%
+        p_lbl, p_gap = '', None
+        if is_3v_resist and v3 > 0:
+            p_lbl, p_gap = '3V', (v3 / px - 1.0) * 100.0
+        else:
+            for lbl, pv in (('3V', v3), ('5V', v5), ('10V', v10)):
+                if pv > px * 1.001:
+                    p_lbl, p_gap = lbl, (pv / px - 1.0) * 100.0
+                    break
+        row['tdx_pressure_gap'] = round(p_gap, 2) if p_gap is not None else None
+
+        # 次日不及预期出局检测（最高优先级覆盖普通观察/起跑标签）
+        dp_now = (px / lc - 1.0) * 100.0
+        is_break_low_exit = (
+            (ll > 0 and px < ll * 0.998 and px < tdx_vwap)
+            or (op > 0 and px < op * 0.990 and px < tdx_vwap * 0.995 and dp_now <= -1.2)
+        )
+        is_weak_open_exit = (
+            op < lc * 0.996 and hi < lc
+            and (px <= op * 1.001 or px < tdx_vwap * 0.9985)
+            and (tick.hour * 100 + tick.minute >= 933)
+        )
+        row['tdx_exit_warn'] = bool(is_break_low_exit or is_weak_open_exit)
+
+        # 赛马加速分 & 阶段标签
+        ex_ok = bool(context.get('exhaustion_ok')) if context else False
+        score = break_cnt * 15.0 + max(0.0, vel) * 6.0 + (10.0 if ex_ok else 0.0)
+        if is_break_low_exit:
+            stage = '🚨破昨低·止损'
+        elif is_weak_open_exit:
+            stage = '⚠️不及预期·出局'
+        elif is_3v_resist:
+            stage = '⚠️3V遇阻·禁追'
+        elif b5 and day_dd <= 1.0:
+            stage = f'🔥破3V·距{p_lbl}{p_gap:+.1f}%' if (p_lbl and p_gap is not None) else '🔥站稳3V'
+        elif v5 > 0 and hi >= v5 * 0.992 and px < v5 * 1.003 and day_dd >= 1.2:
+            stage = '⚠️5V遇阻'
+        elif break_cnt >= 3 and b1 and b2:
+            stage = f'⚡起跑{break_cnt}/5·距{p_lbl}{p_gap:+.1f}%' if (p_lbl and p_gap is not None) else f'⚡起跑{break_cnt}/5'
+        elif row.get('tdx_main_wave'):
+            stage = '🌊主升延续'
+        else:
+            stage = f'观察{break_cnt}/5'
+        row['tdx_sprint_score'] = round(min(100.0, max(0.0, score)), 1)
+        row['tdx_sprint_stage'] = stage
 
     def _velocity_base(self, row, fetcher, mode, allow_request):
         from ats.tdx_realtime_fetcher import get_trading_segment_info

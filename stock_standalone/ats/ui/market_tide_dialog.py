@@ -5488,8 +5488,10 @@ class MarketTideDialog(QDialog):
             view is not None
             and stock_catch is not None
             and view is getattr(stock_catch, 'view', None)
-            and hasattr(stock_catch, 'v3_pendulum_button')
-            and stock_catch.v3_pendulum_button.isChecked()
+            and (
+                (hasattr(stock_catch, 'v3_pendulum_button') and stock_catch.v3_pendulum_button.isChecked())
+                or (hasattr(stock_catch, 'exhaustion_sprint_button') and stock_catch.exhaustion_sprint_button.isChecked())
+            )
         ):
             model = view.model()
             rows = getattr(model, 'opportunity_rows', None) or ()
@@ -7300,6 +7302,11 @@ class MarketTideDialog(QDialog):
                     for c in (*getattr(self, '_tide_favorite_codes', ()), *getattr(self, '_overlay_stock_codes', ()))
                     if c
                 }
+                try:
+                    from ats.fusion.tide_exhaustion_sprint import load_position_blk_codes
+                    watched_codes.update(load_position_blk_codes())
+                except Exception:
+                    pass
                 for s_idx in getattr(self.plot, 'selected_stocks', ()):
                     si = int(s_idx)
                     if 0 <= si < len(codes_d):
@@ -7320,6 +7327,7 @@ class MarketTideDialog(QDialog):
                         ebb_events=align_res.get('ebb_events', ()),
                         ecology_handoff_events=align_res.get('ecology_handoff_events', ()),
                         v3_kinetic_events=align_res.get('v3_kinetic_events', ()),
+                        exhaustion_sprint_events=align_res.get('exhaustion_sprint_events', ()),
                         parent=self,
                     )
                     bc.tick_hot_rank_broadcast(align_eng, parent=self)

@@ -96,15 +96,19 @@ class SectorMap:
                     self.ok = bool(self.code2sector)
                 except Exception:
                     self.ok = False
-        if not self.ok:
-            try:
-                from ats.fusion.tdx_sector_roster import load_local_tdx_industry_map
-                local_hy = load_local_tdx_industry_map()
-                if local_hy:
-                    self.code2sector.update(local_hy)
+        try:
+            from ats.fusion.tdx_sector_roster import load_local_tdx_industry_map
+            local_hy = load_local_tdx_industry_map()
+            if local_hy:
+                for code, ind_name in local_hy.items():
+                    c = str(code).zfill(6)
+                    cur = self.code2sector.get(c, "")
+                    if not cur or cur == "未分类":
+                        self.code2sector[c] = str(ind_name).strip()
+                if self.code2sector:
                     self.ok = True
-            except Exception:
-                pass
+        except Exception:
+            pass
 
     def get(self, code: str) -> str:
         return self.code2sector.get(str(code).zfill(6), "未分类")

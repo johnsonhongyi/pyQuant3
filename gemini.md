@@ -1,5 +1,21 @@
 > 历史工程任务与设计文档已完整归档至 [Antigravity历史工程设计与任务归档文档](design/antigravity_historical_tasks_archive.md)
 
+## 2026-12-28 13:15 【方案第47步：「⚡ 超跌反攻」独立策略 Tab、3V压力生死门禁、次日不及预期 P0 出局雷达与 24×7 向量化盘前预处理闭环】(`stock_standalone/ats/fusion/tide_exhaustion_sprint.py`, `stock_standalone/ats/fusion/sector.py`, `stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/ats/fusion/catcher_broadcaster.py`, `stock_standalone/ats/alert_notifier.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/ui/main_window.py`, `stock_standalone/ats/tdx_watchlist_monitor.py`, `stock_standalone/ats/ui/tdx_watchlist_dialog.py`, `stock_standalone/tests/test_tide_exhaustion_sprint_and_watchlist.py`)
+- [x] **【孤儿次新股行业补全与独立「⚡超跌反攻」内核】**（`ats/fusion/sector.py`, `ats/fusion/tide_exhaustion_sprint.py`）：
+  - `SectorMap._load()` 移除 `if not self.ok:` 短路，始终增量调用 `load_local_tdx_industry_map()` 补全未分类/缺失次新股行业（实测 `688635 长进光子` 从 `[]` 恢复为 `['[行业]通信设备']`）；
+  - 新增纯矢量化 `tide_exhaustion_sprint.py`，实现五重防线穿透（`日V / 昨收 / 开高 / 昨高 / 3V`）、`3V` 第一道生死压力门禁（`⚠️3V遇阻·禁追` 拦截 `688766 普冉股份`、`⚠️遇阻5V` 拦截 `601869 长飞光纤` 冲高回落）、尾盘 `>=14:30` 在 `3V` 下方禁开仓（防 `688525 佰维存储` 隔夜被套），与 `🐎V3钟摆` 完全解耦。
+- [x] **【次日不及预期双级 P0 出局与 `099.blk` 自动守护】**（`ats/fusion/catcher_alignment.py`, `ats/fusion/catcher_broadcaster.py`, `ats/alert_notifier.py`, `ats/ui/market_tide_dialog.py`, `ats/ui/main_window.py`）：
+  - 新增 `load_position_blk_codes()`（mtime/size 缓存只读读取 `099.blk`）与 `evaluate_next_day_exit_signals()`（`09:32` 即生效，不受 `09:35` 静音阻挡）；实盘 `688525 佰维存储` 于 `09:34` 触发 `NEXT_DAY_WEAK_OPEN`、`09:45` 触发 P0 `NEXT_DAY_BREAK_EXIT`（绕过 15s 节流即时播报）；
+  - 独立语音/弹窗来源 `"潮汐超跌反攻"` 接入 `AlertNotifier` 纯中文语音白名单与 `STOCK_RISK` 防守队列。
+- [x] **【24×7 盘前自动预处理、`5~7ms` 增量性能与宽基去噪】**：
+  - `ExhaustionMatrix` 新增 `.npz` 原子缓存与 `build_exhaustion_matrix_from_cube()` 全矢量化建档（`21,674.8ms -> 14.3ms`，提速 `1,515x`，`save_npz=3.0ms`，`load_npz=17.5ms`）；接入 `ensure_v3_day_initialized(day)` 跨日异步预热（主线程 0ms 阻塞）；
+  - 增量 `_slot_cache` + 排序计划缓存将单帧耗时由 `34~43ms` 降至 **`5.84~7.62ms`**；`1+2` 板块赛马点火过滤宽基概念（`size > 120` 非 `[行业]`），`top_sectors` 精准聚焦 `[行业]通信-通信设备`、`光纤概念`、`[行业]电子-元件`。
+- [x] **【「⚡超跌反攻」独立 Tab 与 TDX 自选股监控（090/099）升级】**（`ats/ui/market_tide_stock_catch.py`, `ats/tdx_watchlist_monitor.py`, `ats/ui/tdx_watchlist_dialog.py`）：
+  - `StockCatchDialog` 在 `🐎V3钟摆` 右侧新增互斥 `⚡超跌反攻` 按钮并联动「仅可买」过滤遇阻/封板股；
+  - `WatchlistAnalytics` 新增 `tdx_vwap/tdx_vwap3/tdx_vwap5/tdx_vwap10/tdx_break_cnt/tdx_3v_resist/tdx_exit_warn/tdx_sprint_score/tdx_pressure_gap/tdx_sprint_stage`，表格末尾追加 `赛马阶段/赛马分/距压力%` 列。
+- [x] **【静态检查与串行回归验收】**：
+  - 11 个 `.py` 文件 UTF-8 无 BOM 与 `py_compile` 全通；`test_tide_exhaustion_sprint_and_watchlist.py`（**9 passed**）+ `ats/test_tdx_watchlist_monitor.py` & `tests/test_watchlist_ipc_tdx_fusion.py`（**92 passed**）+ `tests/test_catcher_alignment_multiday_and_rotation.py` & `tests/test_market_tide_foundation.py`（**54 passed**）共 **155 passed, 0 failed**。
+
 ## 2026-12-10 21:55 【方案第46步：打通「🎯 今日机会」与「📅 多日跟踪」模式下的潮汐点击、上下联动、右键菜单及模式回切闭环】(`stock_standalone/ats/ui/market_tide_dialog.py`, `stock_standalone/ats/ui/market_tide_stock_catch.py`, `stock_standalone/ats/fusion/catcher_alignment.py`, `stock_standalone/tests/test_catcher_alignment_multiday_and_rotation.py`)
 - [x] **【全模式行解析与右键板块定位闭环】**（`ats/ui/market_tide_dialog.py`）：
   - 重构 `_stock_context_row()` 支持 `StockCatchModel.opportunity_rows` 与 `multiday_rows`（不再强依赖 `model.ids`），打通两种视图下的左键预览定位、双击 3D 叠加、键盘 `Key_Up/Key_Down` 上下联动及左键按压锁；

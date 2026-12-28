@@ -1593,6 +1593,13 @@ class CatcherAlignmentEngine:
         self._v3_frame_groups: Tuple[Any, ...] = ()
         self._v3_frame_stock_ids: Optional[np.ndarray] = None
         self._v3_frame_sector_ids: Optional[np.ndarray] = None
+        # 超跌反攻（下跌动能衰竭 + 开盘赛马五重穿透 + 3V/5V/10V 压力门禁）独立状态
+        self._exhaustion_ctx_day: str = ""
+        self._exhaustion_ctx: Optional[Any] = None
+        self._exhaustion_loading_day: str = ""
+        self._exhaustion_retry_after: float = 0.0
+        self._exhaustion_fired_stage: Dict[Tuple[str, str], int] = {}
+        self._exhaustion_emitted_kinds: Set[Tuple[str, str, str]] = set()
         self._pillar_sync_count: int = 0
         self._total_ebb_events: int = 0
         self._total_rotation_events: int = 0
@@ -2543,6 +2550,14 @@ class CatcherAlignmentEngine:
                     v3_kinetic_events = _k_evts
             except Exception as _v3_exc:
                 log.debug("[CatcherAlignment] V3 frame step skipped: %s", _v3_exc)
+            exhaustion_sprint_events: List[Dict[str, Any]] = []
+            if live_today:
+                try:
+                    exhaustion_sprint_events = self._step_exhaustion_sprint_events(
+                        frame, slot, day, watched_codes=watched_codes
+                    )
+                except Exception as _ex_exc:
+                    log.debug("[CatcherAlignment] exhaustion sprint step skipped: %s", _ex_exc)
             self._last_stats = self.ledger.compute_stats(day)
             elapsed_ms = (time.perf_counter() - _t0) * 1000.0
             self._frame_ms_samples.append(round(elapsed_ms, 3))
@@ -2558,6 +2573,7 @@ class CatcherAlignmentEngine:
                 "ebb_events": ebb_events,
                 "ecology_handoff_events": v3_handoff_events,
                 "v3_kinetic_events": v3_kinetic_events,
+                "exhaustion_sprint_events": exhaustion_sprint_events,
                 "stats": dict(self._last_stats),
             }
 
@@ -2691,6 +2707,7 @@ class CatcherAlignmentEngine:
                 should_ensure = True
         if should_ensure:
             self._ensure_daily_position_matrix_async(d_str, codes=codes)
+            self._ensure_exhaustion_ctx_async(d_str)
         return rolled
 
     def _seed_v3_pool_from_dpm_locked(self, day: str) -> None:
@@ -3571,6 +3588,227 @@ class CatcherAlignmentEngine:
             "rows": rows,
         }
 
+    def _ensure_exhaustion_ctx_async(
+        self, day: str, *, frame: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """对齐 V3 DPM 的 24×7 盘前自动预处理：后台加载 .npz 或复用 DailyHistoryCube 向量化建档。"""
+        d_str = str(day or "")[:10]
+        if not d_str or "PYTEST_CURRENT_TEST" in os.environ:
+            return
+        with self._lock:
+            ctx = self._exhaustion_ctx
+            if ctx is not None and self._exhaustion_ctx_day == d_str and getattr(ctx, "is_full", False):
+                return
+            if self._exhaustion_loading_day == d_str:
+                return
+            if time.monotonic() < self._exhaustion_retry_after:
+                return
+            self._exhaustion_loading_day = d_str
+
+        def _worker():
+            try:
+                from ats.fusion.daily_position_matrix import DailyHistoryCube
+                from ats.fusion.tide_exhaustion_sprint import (
+                    ExhaustionMatrix,
+                    build_exhaustion_matrix_from_cube,
+                    exhaustion_npz_path,
+                )
+                exp_prev = self._expected_prev_trade_day(d_str)
+                npz_path = exhaustion_npz_path(d_str)
+                if npz_path.is_file():
+                    try:
+                        loaded = ExhaustionMatrix.load_npz(npz_path)
+                        src_last = str(loaded.source_last_date or "")[:10]
+                        if loaded.day == d_str and (not exp_prev or (src_last and src_last >= exp_prev)):
+                            with self._lock:
+                                self._exhaustion_ctx_day = d_str
+                                self._exhaustion_ctx = loaded
+                                self._data_rev += 1
+                            return
+                    except Exception as exc_np:
+                        log.debug("[CatcherAlignment] 读取旧超跌档案 %s 失败，将重建: %s", npz_path.name, exc_np)
+                cube = DailyHistoryCube.from_hdf5(None, max_days=30)
+                if cube is not None:
+                    f_codes = tuple(str(c).strip().split(".")[0].zfill(6) for c in (frame.get("codes") or ())) if frame else None
+                    f_names = tuple(str(nm) for nm in (frame.get("names") or ())) if frame else ()
+                    built = build_exhaustion_matrix_from_cube(
+                        cube, d_str, codes=f_codes, frame=frame, names=f_names
+                    )
+                    if built.is_full:
+                        try:
+                            built.save_npz(npz_path)
+                            # 清理过旧缓存文件，仅保留最近 3 天
+                            old_files = sorted(npz_path.parent.glob("exhaustion_matrix_*.npz"))
+                            for old_f in old_files[:-3]:
+                                try:
+                                    old_f.unlink()
+                                except OSError:
+                                    pass
+                        except Exception as exc_sv:
+                            log.debug("[CatcherAlignment] 保存超跌档案 %s 跳过: %s", npz_path.name, exc_sv)
+                        with self._lock:
+                            self._exhaustion_ctx_day = d_str
+                            self._exhaustion_ctx = built
+                            self._data_rev += 1
+            except Exception as exc:
+                with self._lock:
+                    self._exhaustion_retry_after = time.monotonic() + 60.0
+                log.debug("[CatcherAlignment] 异步加载/构建 ExhaustionMatrix(%s) 跳过: %s", d_str, exc)
+            finally:
+                with self._lock:
+                    if self._exhaustion_loading_day == d_str:
+                        self._exhaustion_loading_day = ""
+
+        threading.Thread(target=_worker, name=f"exhaustion-ctx-{d_str}", daemon=True).start()
+
+    def _get_or_build_exhaustion_ctx(self, frame: Dict[str, Any], target_day: str):
+        from ats.fusion.tide_exhaustion_sprint import build_exhaustion_matrix
+        f_codes = tuple(str(c).strip().split(".")[0].zfill(6) for c in (frame.get("codes") or ()))
+        f_names = tuple(str(nm) for nm in (frame.get("names") or ()))
+        with self._lock:
+            ctx = self._exhaustion_ctx
+            if ctx is not None and self._exhaustion_ctx_day == target_day:
+                if ctx.codes == f_codes:
+                    if not getattr(ctx, "is_full", False):
+                        self._ensure_exhaustion_ctx_async(target_day, frame=frame)
+                    return ctx
+                if getattr(ctx, "is_full", False):
+                    return ctx.aligned_to(f_codes, frame=frame)
+        # 永不阻塞主线程/实时帧：先返回轻量内存档案，后台异步触发 full 构建
+        lite_ctx = build_exhaustion_matrix(
+            target_day, f_codes, frame=frame, names=f_names, load_local_day=False
+        )
+        with self._lock:
+            self._exhaustion_ctx_day = target_day
+            self._exhaustion_ctx = lite_ctx
+        self._ensure_exhaustion_ctx_async(target_day, frame=frame)
+        return lite_ctx
+
+    def build_exhaustion_sprint_view(
+        self,
+        *,
+        frame: Optional[Dict[str, Any]] = None,
+        slot: Optional[int] = None,
+        limit: int = 60,
+        only_actionable: bool = False,
+    ) -> Dict[str, Any]:
+        """严格因果 <= eff_slot 构建「⚡ 超跌反攻」独立视图（与 V3 钟摆完全区隔）。"""
+        now_ts = time.time()
+        has_frame = bool(frame and isinstance(frame, dict) and frame.get("codes"))
+        if not has_frame:
+            return {
+                "day": str(self._exhaustion_ctx_day or today_str(now_ts)),
+                "clock": time.strftime("%H:%M", time.localtime(now_ts)),
+                "summary": {},
+                "rows": [],
+            }
+        latest = int(frame.get("latest", -1))
+        eff_slot = latest if slot is None else max(0, min(int(slot), latest))
+        if eff_slot < 0:
+            return {"day": str(frame.get("day") or ""), "clock": "—", "summary": {}, "rows": []}
+        target_day = str(frame.get("day") or "")[:10]
+        ctx = self._get_or_build_exhaustion_ctx(frame, target_day)
+        from ats.fusion.tide_exhaustion_sprint import compute_exhaustion_sprint_slot
+        res = compute_exhaustion_sprint_slot(
+            frame, eff_slot, ctx, limit=limit, only_actionable=only_actionable
+        )
+        return {
+            "day": res["day"],
+            "clock": res["clock"],
+            "summary": res["summary"],
+            "rows": res["rows"],
+        }
+
+    def _step_exhaustion_sprint_events(
+        self,
+        frame: Dict[str, Any],
+        slot: int,
+        day: str,
+        *,
+        watched_codes: Optional[Iterable[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """在实盘最新帧增量检测「次日不及预期 P0 出局 + 超跌起跑 / 放量破3V / 遇阻警示」。"""
+        from ats.fusion.tide_exhaustion_sprint import (
+            STAGE_3V_BREAK_ACCEL,
+            STAGE_3V_RESIST,
+            STAGE_LAUNCH,
+            STAGE_PRESSURE_RESIST,
+            compute_exhaustion_sprint_slot,
+            evaluate_next_day_exit_signals,
+            load_position_blk_codes,
+        )
+        ctx = self._get_or_build_exhaustion_ctx(frame, day)
+        stale_keys = [k for k in self._exhaustion_fired_stage if k[0] != day]
+        for k in stale_keys:
+            self._exhaustion_fired_stage.pop(k, None)
+        stale_em = [k for k in self._exhaustion_emitted_kinds if k[0] != day]
+        for k in stale_em:
+            self._exhaustion_emitted_kinds.discard(k)
+
+        events: List[Dict[str, Any]] = []
+        # 1. 次日不及预期双级出局雷达（09:32 起即生效，不受 09:35 静音阻挡）
+        guard_codes: Set[str] = set()
+        if watched_codes:
+            guard_codes.update(_norm_code(c) for c in watched_codes if c)
+        guard_codes.update(load_position_blk_codes())
+        for it in self.ledger.all_items():
+            if it.first_catch_date and it.first_catch_date < day and it.last_seen_date >= it.first_catch_date:
+                guard_codes.add(_norm_code(it.code))
+        if guard_codes:
+            exit_evts = evaluate_next_day_exit_signals(frame, slot, ctx, guard_codes)
+            for ex_e in exit_evts:
+                em_k = (day, ex_e["code"], ex_e["kind"])
+                if em_k in self._exhaustion_emitted_kinds:
+                    continue
+                self._exhaustion_emitted_kinds.add(em_k)
+                events.append(ex_e)
+
+        # 2. 超跌起跑 / 放量破3V / 压力遇阻事件
+        res = compute_exhaustion_sprint_slot(
+            frame, slot, ctx, limit=80, only_actionable=False, extra_codes=guard_codes
+        )
+        stage_map = res.get("stage_map") or {}
+        for code, info in stage_map.items():
+            st = int(info.get("stage") or 0)
+            key = (day, code)
+            prev_st = self._exhaustion_fired_stage.get(key, 0)
+            kind = ""
+            if st == STAGE_LAUNCH and info.get("sprint_score", 0.0) >= 60.0:
+                if prev_st not in (STAGE_LAUNCH, STAGE_3V_BREAK_ACCEL):
+                    kind = "EXHAUSTION_LAUNCH"
+                    self._exhaustion_fired_stage[key] = STAGE_LAUNCH
+            elif st == STAGE_3V_BREAK_ACCEL:
+                if prev_st != STAGE_3V_BREAK_ACCEL:
+                    kind = "EXHAUSTION_3V_BREAK"
+                    self._exhaustion_fired_stage[key] = STAGE_3V_BREAK_ACCEL
+            elif st in (STAGE_3V_RESIST, STAGE_PRESSURE_RESIST):
+                if prev_st in (STAGE_LAUNCH, STAGE_3V_BREAK_ACCEL) or info.get("sprint_score", 0.0) >= 58.0:
+                    kind = "EXHAUSTION_PRESSURE_WARN"
+            if not kind:
+                continue
+            em_key = (day, code, kind)
+            if em_key in self._exhaustion_emitted_kinds:
+                continue
+            self._exhaustion_emitted_kinds.add(em_key)
+            events.append({
+                "kind": kind,
+                "code": code,
+                "name": info.get("name", code),
+                "sector": info.get("sector", ""),
+                "sector_sprint_cnt": int(info.get("sector_sprint_cnt") or 0),
+                "broken_cn": info.get("broken_cn", ""),
+                "vol_ratio": float(info.get("vol_ratio") or 0.0),
+                "vwap_3d": float(info.get("vwap_3d") or 0.0),
+                "pressure_label": info.get("pressure_label", "3V"),
+                "pressure_px": float(info.get("pressure_px") or 0.0),
+                "pressure_gap_pct": float(info.get("pressure_gap_pct") or 0.0),
+                "stop_px": float(info.get("stop_px") or 0.0),
+                "sprint_score": float(info.get("sprint_score") or 0.0),
+                "vwap_bias": float(info.get("vwap_bias") or 0.0),
+                "price": float(info.get("price") or 0.0),
+            })
+        return events
+
     def _extract_dpm_stock_info(self, code: str, target_day: str) -> Dict[str, Any]:
         """从已加载的严格因果 DailyPositionMatrix (< target_day) 读取三段式底座与预埋价位。"""
         c6 = _norm_code(code)
@@ -3997,6 +4235,7 @@ class CatcherAlignmentEngine:
                 "rotation_events": [],
                 "stock_transitions": transitions,
                 "ebb_events": ebb_events,
+                "exhaustion_sprint_events": [],
                 "stats": dict(self._last_stats),
             }
 

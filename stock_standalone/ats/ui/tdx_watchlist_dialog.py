@@ -652,7 +652,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.strategy.setMinimumContentsLength(8)
         self.strategy.lineEdit().setPlaceholderText('输入或选择策略')
         self.strategy.lineEdit().setClearButtonEnabled(True)
-        self.strategy.setToolTip('策略使用表格同一份行情。留空使用默认策略。TDX 指标可用 tdx_main_wave == True 或 tdx_velocity_pct > 1 筛选。')
+        self.strategy.setToolTip('策略使用表格同一份行情。留空使用默认策略。推荐赛马突破: tdx_break_cnt >= 3 and price > tdx_vwap and not tdx_3v_resist（亦可用 tdx_main_wave == True / tdx_velocity_pct > 1）。')
         filters.addWidget(self.strategy, 1)
         self.filter_enabled = QCheckBox('仅符合')
         self.filter_enabled.setChecked(config.get('tdx_watchlist_filter_enabled', True) is not False)
@@ -1058,7 +1058,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 if updated is None:
                     updated = dict(row)
                 updated[key] = value
-                if key not in ('tdx_main_wave', 'tdx_structure', 'tdx_velocity_pct', 'vol', 'volume', 'amount'):
+                if key not in (
+                    'tdx_main_wave', 'tdx_structure', 'tdx_velocity_pct',
+                    'tdx_vwap', 'tdx_vwap3', 'tdx_vwap5', 'tdx_vwap10',
+                    'tdx_last_high', 'tdx_open_high', 'tdx_break_cnt',
+                    'tdx_sprint_score', 'tdx_pressure_gap', 'tdx_3v_resist',
+                    'tdx_exit_warn', 'tdx_sprint_stage', 'vol', 'volume', 'amount',
+                ):
                     added_indicator = True
         if updated is None:
             return row
@@ -2209,7 +2215,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                     for row in live_rows:
                         old = old_rows.get(row['code'], {})
                         if row.get('source') == 'TDX' and row.get('_quote_ts') == old.get('_quote_ts'):
-                            for key in ('tdx_main_wave', 'tdx_structure', 'tdx_velocity_pct'):
+                            for key in (
+                                'tdx_main_wave', 'tdx_structure', 'tdx_velocity_pct',
+                                'tdx_vwap', 'tdx_vwap3', 'tdx_vwap5', 'tdx_vwap10',
+                                'tdx_last_high', 'tdx_open_high', 'tdx_break_cnt',
+                                'tdx_sprint_score', 'tdx_pressure_gap', 'tdx_3v_resist',
+                                'tdx_exit_warn', 'tdx_sprint_stage',
+                            ):
                                 if key in old:
                                     row[key] = old[key]
                 live_codes = {row['code'] for row in live_rows}
@@ -2525,6 +2537,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if 'tdx_velocity_pct' not in used:
             columns.append((f'{label}涨速%' if label and self.velocity_mode.currentData() else 'TDX涨速%',
                             'tdx_velocity_pct'))
+        for lbl_c, key_c in (
+            ('赛马阶段', 'tdx_sprint_stage'),
+            ('赛马分', 'tdx_sprint_score'),
+            ('距压力%', 'tdx_pressure_gap'),
+        ):
+            if key_c not in used:
+                columns.append((lbl_c, key_c))
         return columns
 
     def _row_at(self, index):
