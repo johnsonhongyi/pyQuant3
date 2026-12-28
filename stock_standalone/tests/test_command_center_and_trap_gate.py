@@ -1216,3 +1216,150 @@ def test_command_center_full_column_sorting_and_persistence(tmp_path: Path):
     dlg2.close()
     flush_config_writer(timeout_sec=2.0)
     app.processEvents()
+
+
+def test_command_center_dark_tooltip_card_style_wrapping_and_cleanup(tmp_path: Path):
+    from PyQt6.QtCore import QEvent, QPoint
+    from PyQt6.QtGui import QHelpEvent, QPalette
+    from ats.ui.command_center_dialog import CommandCenterDialog
+    from ats.ui.styles import flush_config_writer
+
+    app = _get_qapp()
+    layout_p = tmp_path / "cc_tooltip_layout.json"
+    ev = MarketRegimeTrapEvaluator(root_dir=tmp_path, market_pulse_db=tmp_path / "mp.db")
+    ledger = UnifiedSignalLedger(db_path=tmp_path / "ul.db", spool_dir=tmp_path / "sp")
+
+    dlg = CommandCenterDialog(
+        root_dir=tmp_path,
+        layout_config_path=layout_p,
+        evaluator=ev,
+        ledger=ledger,
+        auto_start_timer=False,
+    )
+    dlg.show()
+    app.processEvents()
+
+    # 1. QSS 与 Palette 暗色校验
+    qss = dlg.styleSheet()
+    assert "QToolTip" in qss
+    assert "QMenu" in qss
+    pal = dlg.palette()
+    assert pal.color(QPalette.ColorRole.ToolTipBase).lightness() < 80
+    assert pal.color(QPalette.ColorRole.ToolTipText).lightness() > 180
+
+    # 2. filter 已安装到所有表格 viewport 与顶部按钮
+    flt = getattr(dlg, "_tooltip_filter", None)
+    assert flt is not None
+    installed = set(flt._installed_ids)
+    for w in (
+        dlg.tbl_holdings.viewport(),
+        dlg.tbl_buyable.viewport(),
+        dlg.tbl_alerts.viewport(),
+        dlg.tbl_convergence.viewport(),
+        dlg.tbl_conv_emits.viewport(),
+        dlg.btn_compact_cols,
+    ):
+        assert id(w) in installed
+
+    long_hint = (
+        "偏弱:破VWAP,盯明日开盘 [失效<10.50] "
+        "hard_stop_loss_long_explanation_without_spaces_and_extra_details_for_wrapping_check_1234567890"
+        " 连续普跌防御期严禁追高只做风控与反抽减仓确认"
+    )
+    raw_alert_msg = (
+        "测试超长报警播报文案：广东鸿图(002101)触发风控警示，偏弱破VWAP且跌破支撑位，"
+        "请严格执行止损纪律并避免盘中逆势抄底操作_" + ("A" * 60)
+    )
+    payload = {
+        "regime": {
+            "regime_light": "RED_DEFENSE",
+            "regime_label": "🔴 主杀/诱多防御期",
+            "recent3_big_gain": {"gap_down_rate": 0.45, "kill3_rate": 0.50, "avg_t1_close": -2.04},
+            "action_guidance": "连续普跌/诱多主杀红灯：冻结追涨突破，仅保留持仓风控",
+            "route_stats": [],
+        },
+        "holdings": [
+            {
+                "source_label": "交易记录",
+                "code": "002101",
+                "name": "广东鸿图",
+                "buy_date": "2026-12-28",
+                "cost_price": 11.02,
+                "current_price": 10.21,
+                "pnl_pct": -7.35,
+                "max_pnl_pct": 4.2,
+                "giveback_pct": 11.5,
+                "status_code": "T0_LOCKED",
+                "status_label": "🔒 今日T+0锁定",
+                "action_hint": long_hint,
+                "invalid_price": 10.50,
+            },
+        ],
+        "buyable": {"allowed_count": 0, "blocked_count": 0, "rows": []},
+        "alerts": [
+            {
+                "trade_date": "2026-12-28",
+                "ts": 1766900000.0,
+                "time_str": "14:55:00",
+                "source": "潮汐捕手",
+                "code": "002101",
+                "name": "广东鸿图",
+                "priority_tier": "P0_PROTECT",
+                "trigger_price": 10.50,
+                "live_price": 10.21,
+                "post_pct": -2.76,
+                "delivery_status": "DELIVERED",
+                "voice_text": raw_alert_msg,
+            },
+        ],
+    }
+    dlg._apply_payload(payload)
+    app.processEvents()
+
+    # 3. 持仓表悬停触发 DarkTipCard，自动换行且宽度受控
+    vp_h = dlg.tbl_holdings.viewport()
+    idx_h = dlg.tbl_holdings.model().index(0, 9)
+    rect_h = dlg.tbl_holdings.visualRect(idx_h)
+    pos_h = rect_h.center()
+    gpos_h = vp_h.mapToGlobal(pos_h)
+    ev_h = QHelpEvent(QEvent.Type.ToolTip, pos_h, gpos_h)
+    assert flt.eventFilter(vp_h, ev_h) is True
+    card = flt._tip_card
+    assert card is not None and card.isVisible() is True
+    assert card.width() <= 480
+    assert card.height() >= 80
+    assert "#4dd0e1" in card._body.text()
+    assert "002101 广东鸿图" in card._body.text()
+
+    # 4. 报警表悬停触发 DarkTipCard，且右键复制播报文案仍取原始纯文案
+    vp_a = dlg.tbl_alerts.viewport()
+    idx_a = dlg.tbl_alerts.model().index(0, 9)
+    rect_a = dlg.tbl_alerts.visualRect(idx_a)
+    pos_a = rect_a.center()
+    gpos_a = vp_a.mapToGlobal(pos_a)
+    ev_a = QHelpEvent(QEvent.Type.ToolTip, pos_a, gpos_a)
+    assert flt.eventFilter(vp_a, ev_a) is True
+    assert card.isVisible() is True
+    assert card.width() <= 480
+    assert card.height() >= 80
+
+    menu = dlg._build_alerts_context_menu(0)
+    assert menu is not None
+    copy_act = [a for a in menu.actions() if "复制播报文案" in a.text()][0]
+    copy_act.trigger()
+    assert app.clipboard().text() == raw_alert_msg
+
+    # 5. hide / close 自动隐藏与清理卡片
+    dlg.hide()
+    app.processEvents()
+    assert card.isVisible() is False
+
+    dlg.show()
+    app.processEvents()
+    assert flt.eventFilter(vp_h, QHelpEvent(QEvent.Type.ToolTip, pos_h, gpos_h)) is True
+    assert card.isVisible() is True
+    dlg.close()
+    app.processEvents()
+    assert flt._tip_card is None
+    assert card.isVisible() is False
+    flush_config_writer(timeout_sec=2.0)

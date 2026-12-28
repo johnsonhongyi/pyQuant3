@@ -223,6 +223,330 @@ def apply_dark_tooltip_palette(widget_or_app=None):
         pass
 
 
+def _insert_soft_breaks_for_long_tokens(text: str, threshold: int = 28) -> str:
+    """对连续超长的无空白 ASCII 片段插入零宽空格，防止撑宽 ToolTip 卡片。"""
+    if not text:
+        return ""
+    import re as _re
+
+    def _break_token(match: "_re.Match[str]") -> str:
+        tok = match.group(0)
+        out: List[str] = []
+        run = 0
+        for ch in tok:
+            out.append(ch)
+            run += 1
+            if ch in "_/,;]" and run >= 8:
+                out.append("\u200b")
+                run = 0
+            elif run >= threshold:
+                out.append("\u200b")
+                run = 0
+        return "".join(out)
+
+    return _re.sub(rf"[A-Za-z0-9_./,:;=\[\]<>+\-]{{{threshold + 1},}}", _break_token, text)
+
+
+def format_dark_tooltip_html(raw_text: str) -> str:
+    """将纯文本或富文本提示转换为与融合梯度监视器一致的深色卡片 HTML。"""
+    from html import escape as _escape
+    import re as _re
+
+    raw_text = str(raw_text or "").strip()
+    if not raw_text:
+        return ""
+    base_wrap = (
+        '<div style="color:#eceff4;'
+        'font-family:&quot;Microsoft YaHei&quot;,&quot;Segoe UI&quot;,sans-serif;'
+        'font-size:12px;line-height:150%;">'
+    )
+    if _re.match(r"<(?:div|html|table|p|span)\b", raw_text, _re.IGNORECASE):
+        return base_wrap + raw_text + "</div>"
+
+    _red_words = ("否决", "止损", "破位", "主杀", "诱多封禁", "不可买", "🚫")
+    _red_prefixes = ("结构状态：", "动作指引：", "判断依据：", "依据：", "触发依据：", "可买度：", "否决：")
+    _green_prefixes = ("判断依据：", "依据：", "触发依据：", "动作指引：")
+    _yellow_prefixes = ("说明：", "提示：", "注意：", "结构状态：", "可买度：", "共振源：")
+
+    lines = raw_text.splitlines()
+    html_parts = [base_wrap]
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            html_parts.append('<div style="height:4px;"></div>')
+            continue
+        escaped = _escape(_insert_soft_breaks_for_long_tokens(line))
+        if idx == 0 and ("|" in line or ("：" not in line and len(line) <= 36)):
+            html_parts.append(
+                f'<div style="font-size:13px;font-weight:600;color:#4dd0e1;margin-bottom:4px;">{escaped}</div>'
+            )
+        elif line.startswith("否决：") or (
+            any(w in line for w in _red_words)
+            and any(line.startswith(p) for p in _red_prefixes)
+        ):
+            html_parts.append(f'<div style="color:#ff8080;margin-top:3px;">{escaped}</div>')
+        elif any(line.startswith(p) for p in _green_prefixes):
+            html_parts.append(f'<div style="color:#c3e88d;margin-top:3px;">{escaped}</div>')
+        elif any(line.startswith(p) for p in _yellow_prefixes):
+            html_parts.append(f'<div style="color:#ffd75e;margin-top:3px;">{escaped}</div>')
+        else:
+            html_parts.append(f'<div style="color:#eceff4;margin-top:2px;">{escaped}</div>')
+    html_parts.append("</div>")
+    return "".join(html_parts)
+
+
+def _build_dark_tooltip_classes():
+    """惰性构建 PyQt6 DarkTipCard 与 DarkToolTipFilter，避免非 GUI 环境导入报错。"""
+    from PyQt6.QtCore import QEvent, QObject, QRect, Qt
+    from PyQt6.QtGui import QColor, QPainter, QPen, QTextDocument, QTextOption
+    from PyQt6.QtWidgets import (
+        QAbstractItemView,
+        QApplication,
+        QHeaderView,
+        QLabel,
+        QToolTip,
+        QVBoxLayout,
+        QWidget,
+    )
+
+    class _DarkTipCard(QWidget):
+        """自绘深色圆角卡片 ToolTip：彻底绕开 Windows 原生 QTipLabel 白底浅字缺陷。"""
+
+        def __init__(self) -> None:
+            super().__init__(
+                None,
+                Qt.WindowType.ToolTip
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint,
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self._body = QLabel(self)
+            self._body.setTextFormat(Qt.TextFormat.RichText)
+            self._body.setWordWrap(True)
+            self._body.setStyleSheet(
+                "background:transparent;border:none;color:#eceff4;"
+                "font-family:'Microsoft YaHei','Segoe UI',sans-serif;font-size:9pt;"
+            )
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(14, 10, 14, 10)
+            lay.addWidget(self._body)
+
+        def set_html(self, html: str, max_width: int = 440) -> None:
+            doc = QTextDocument()
+            doc.setDefaultFont(self._body.font())
+            opt = QTextOption()
+            opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+            doc.setDefaultTextOption(opt)
+            doc.setDocumentMargin(0)
+            doc.setHtml(html)
+            doc.setTextWidth(-1)
+            natural_w = math.ceil(doc.idealWidth())
+            target_w = min(int(max_width), max(120, natural_w + 8))
+            doc.setTextWidth(float(target_w))
+            target_h = max(18, math.ceil(doc.size().height()) + 4)
+            self._body.setFixedSize(target_w, target_h)
+            self._body.setText(html)
+            self.setFixedSize(target_w + 28, target_h + 20)
+
+        def paintEvent(self, event) -> None:  # noqa: N802
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setBrush(QColor("#1e1f24"))
+            p.setPen(QPen(QColor("#3d4048"), 1))
+            p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 8, 8)
+
+    class _DarkToolTipFilter(QObject):
+        """窗口级深色卡片 ToolTip 拦截器（仅安装于目标窗口及其子控件，不污染 QApplication）。"""
+
+        def __init__(self, parent_window: QWidget, max_width: int = 440) -> None:
+            super().__init__(parent_window)
+            self.window = parent_window
+            self._max_width = max(160, int(max_width))
+            self._tip_card = _DarkTipCard()
+            self._installed_objs: List[Any] = []
+            self._installed_ids = set()
+            self._install_recursive(parent_window)
+
+        def _install_one(self, target: Any) -> None:
+            if target is None:
+                return
+            oid = id(target)
+            if oid in self._installed_ids:
+                return
+            try:
+                target.installEventFilter(self)
+                self._installed_ids.add(oid)
+                self._installed_objs.append(target)
+            except Exception:
+                pass
+
+        def _install_recursive(self, root: QWidget) -> None:
+            self._install_one(root)
+            try:
+                for child in root.findChildren(QWidget):
+                    self._install_one(child)
+                    if isinstance(child, QAbstractItemView):
+                        vp = child.viewport()
+                        if vp is not None:
+                            self._install_one(vp)
+                    if isinstance(child, QHeaderView):
+                        vp = child.viewport()
+                        if vp is not None:
+                            self._install_one(vp)
+            except Exception:
+                pass
+
+        def refresh_children(self) -> None:
+            if self.window is not None:
+                self._install_recursive(self.window)
+
+        def hide_card(self) -> None:
+            try:
+                if self._tip_card is not None and self._tip_card.isVisible():
+                    self._tip_card.hide()
+            except RuntimeError:
+                self._tip_card = None
+            except Exception:
+                pass
+
+        def cleanup(self) -> None:
+            for obj in self._installed_objs:
+                try:
+                    obj.removeEventFilter(self)
+                except Exception:
+                    pass
+            self._installed_objs.clear()
+            self._installed_ids.clear()
+            try:
+                if self._tip_card is not None:
+                    self._tip_card.hide()
+                    self._tip_card.close()
+            except RuntimeError:
+                pass
+            except Exception:
+                pass
+            self._tip_card = None
+
+        def _resolve_tip_text(self, obj: QWidget, event) -> str:
+            pos = event.pos()
+            if isinstance(obj, QHeaderView):
+                header = obj
+                idx = header.logicalIndexAt(pos)
+                if idx >= 0 and header.model() is not None:
+                    t = str(header.model().headerData(idx, Qt.Orientation.Horizontal, Qt.ItemDataRole.ToolTipRole) or "").strip()
+                    if t:
+                        return t
+                return str(header.toolTip() or "").strip()
+
+            parent = obj.parentWidget()
+            if isinstance(parent, QHeaderView):
+                header = parent
+                idx = header.logicalIndexAt(pos)
+                if idx >= 0 and header.model() is not None:
+                    t = str(header.model().headerData(idx, Qt.Orientation.Horizontal, Qt.ItemDataRole.ToolTipRole) or "").strip()
+                    if t:
+                        return t
+                return str(header.toolTip() or "").strip()
+
+            view: Optional[QAbstractItemView] = None
+            vpos = pos
+            if isinstance(obj, QAbstractItemView):
+                view = obj
+                vp = view.viewport()
+                if vp is not None:
+                    vpos = vp.mapFrom(obj, pos)
+            elif isinstance(parent, QAbstractItemView):
+                view = parent
+                vpos = pos
+
+            if view is not None:
+                index = view.indexAt(vpos)
+                if index.isValid():
+                    tip_text = str(index.data(Qt.ItemDataRole.ToolTipRole) or "").strip()
+                    if tip_text:
+                        if "\n" not in tip_text and not re.match(r"^\s*<", tip_text):
+                            col_title = ""
+                            if view.model() is not None:
+                                col_title = str(
+                                    view.model().headerData(index.column(), Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or ""
+                                ).strip()
+                            if col_title:
+                                tip_text = f"{col_title}\n{tip_text}"
+                        return tip_text
+                return str(obj.toolTip() or "").strip()
+
+            return str(obj.toolTip() or "").strip()
+
+        def eventFilter(self, obj, event):  # noqa: N802
+            try:
+                if self._tip_card is None or not isinstance(obj, QWidget):
+                    return False
+                et = event.type()
+                if et == QEvent.Type.ToolTip:
+                    if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
+                        self.hide_card()
+                        return False
+                    tip_text = self._resolve_tip_text(obj, event)
+                    if not tip_text:
+                        return False
+                    try:
+                        QToolTip.hideText()
+                    except Exception:
+                        pass
+                    html = format_dark_tooltip_html(tip_text)
+                    gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else event.globalPos()
+                    screen = QApplication.screenAt(gpos) or QApplication.primaryScreen()
+                    geo = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+                    max_w = max(120, min(self._max_width, geo.width() - 44))
+                    self._tip_card.set_html(html, max_width=max_w)
+                    card_w = self._tip_card.width()
+                    card_h = self._tip_card.height()
+
+                    target_x = gpos.x() + 14
+                    target_y = gpos.y() + 18
+                    if target_x + card_w > geo.right() - 8:
+                        target_x = max(geo.left() + 8, gpos.x() - card_w - 6)
+                    if target_y + card_h > geo.bottom() - 8:
+                        target_y = max(geo.top() + 8, gpos.y() - card_h - 6)
+                    target_x = max(geo.left() + 8, min(target_x, geo.right() - card_w - 8))
+                    target_y = max(geo.top() + 8, min(target_y, geo.bottom() - card_h - 8))
+
+                    self._tip_card.move(target_x, target_y)
+                    self._tip_card.show()
+                    self._tip_card.raise_()
+                    return True
+                if et in (
+                    QEvent.Type.Leave,
+                    QEvent.Type.MouseButtonPress,
+                    QEvent.Type.MouseButtonDblClick,
+                    QEvent.Type.KeyPress,
+                    QEvent.Type.Wheel,
+                    QEvent.Type.WindowDeactivate,
+                    QEvent.Type.Hide,
+                    QEvent.Type.Close,
+                ):
+                    self.hide_card()
+                elif et == QEvent.Type.MouseMove and self._tip_card.isVisible():
+                    self.hide_card()
+            except Exception:
+                pass
+            try:
+                return super().eventFilter(obj, event)
+            except Exception:
+                return False
+
+    return _DarkTipCard, _DarkToolTipFilter
+
+
+def install_dark_tooltip_card(window, max_width: int = 440):
+    """在指定窗口及其所有子控件（含表格 viewport / 表头）安装深色圆角自动换行 ToolTip 卡片。"""
+    _, filter_cls = _build_dark_tooltip_classes()
+    flt = filter_cls(window, max_width=max_width)
+    return flt
+
+
 import math
 import re
 import threading

@@ -348,6 +348,16 @@ def _live_price_from_df(live_df: Any, code: str) -> float:
     return 0.0
 
 
+def _set_row_tooltip(tbl: QTableWidget, row: int, tip: str) -> None:
+    """为整行所有非空单元格设置统一的结构化悬浮卡片提示。"""
+    if not tip:
+        return
+    for col in range(tbl.columnCount()):
+        it = tbl.item(row, col)
+        if it is not None:
+            it.setToolTip(tip)
+
+
 class ManualHoldingDialog(QDialog):
     """轻量手动登记/编辑实盘持仓弹窗。"""
 
@@ -357,6 +367,19 @@ class ManualHoldingDialog(QDialog):
         self.setWindowTitle("登记/编辑实盘持仓")
         self.setModal(True)
         self.resize(360, 260)
+        try:
+            from ats.ui.styles import TOOLTIP_STYLE, apply_dark_tooltip_palette
+            self.setStyleSheet(
+                "QDialog { background-color: #0f141c; color: #e2e8f0; }"
+                "QLabel { color: #cbd5e1; }"
+                "QLineEdit { background-color: #131a24; color: #e2e8f0; border: 1px solid #334155; border-radius: 3px; padding: 3px 6px; }"
+                "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 4px 12px; }"
+                "QPushButton:hover { background-color: #334155; }"
+                + TOOLTIP_STYLE
+            )
+            apply_dark_tooltip_palette(self)
+        except Exception:
+            pass
 
         lay = QVBoxLayout(self)
         form = QFormLayout()
@@ -564,6 +587,8 @@ class CommandCenterDialog(QWidget):
             QTimer.singleShot(50, self.refresh_async)
 
     def _build_ui(self) -> None:
+        from ats.ui.styles import TOOLTIP_STYLE, apply_dark_tooltip_palette, install_dark_tooltip_card
+
         self.setStyleSheet("""
             QWidget#CommandCenterDialog { background-color: #0f141c; color: #e2e8f0; }
             QGroupBox { border: 1px solid #263242; border-radius: 5px; margin-top: 8px; font-weight: bold; color: #cbd5e1; }
@@ -578,7 +603,10 @@ class CommandCenterDialog(QWidget):
             QTabWidget::pane { border: 1px solid #263242; }
             QTabBar::tab { background-color: #161f2c; color: #94a3b8; padding: 5px 14px; border: 1px solid #263242; }
             QTabBar::tab:selected { background-color: #1e3a5f; color: #00e676; font-weight: bold; }
-        """)
+            QMenu { background-color: #1a2332; color: #e2e8f0; border: 1px solid #334155; padding: 4px; }
+            QMenu::item:selected { background-color: #1e3a5f; color: #00e676; }
+        """ + TOOLTIP_STYLE)
+        apply_dark_tooltip_palette(self)
         root_lay = QVBoxLayout(self)
         root_lay.setContentsMargins(8, 8, 8, 8)
         root_lay.setSpacing(6)
@@ -900,6 +928,7 @@ class CommandCenterDialog(QWidget):
         self.v_split.setSizes([470, 290])
         self.v_split.splitterMoved.connect(lambda *_: self._layout_save_timer.start())
         root_lay.addWidget(self.v_split, 1)
+        self._tooltip_filter = install_dark_tooltip_card(self, max_width=440)
 
     def _table_map(self) -> Dict[str, QTableWidget]:
         return {
@@ -1193,14 +1222,17 @@ class CommandCenterDialog(QWidget):
             f"font-size: 9.5pt; padding: 6px 12px; border-radius: 5px; border: 1px solid {fg};"
         )
         override_tag = f" [修正原{reg.get('raw_db_state')}]" if reg.get("state_overridden") else ""
-        self.lbl_regime.setText(
+        regime_txt = (
             f"{label}{override_tag} | 连跌:{consec}日 | 涨:{up_c} / 跌:{dn_c} (温度{temp:.1f}) | "
             f"近3日大涨次日: 低开{gd:.1f}% · 杀跌<-3%占{k3:.1f}% · T1收均{t1c:+.2f}%"
         )
+        self.lbl_regime.setText(regime_txt)
+        self.lbl_regime.setToolTip(regime_txt)
         guidance_txt = f"▶ 今日门禁定调: {reg.get('action_guidance') or ''}"
         self._last_guidance_text = guidance_txt
         if not self._status_revert_timer.isActive():
             self.lbl_guidance.setText(guidance_txt)
+        self.lbl_guidance.setToolTip(guidance_txt)
 
     def _finish_table_render(self, tbl: QTableWidget, name: str, code_col: int, saved: Dict[str, Any]) -> None:
         hdr = tbl.horizontalHeader()
@@ -1241,23 +1273,33 @@ class CommandCenterDialog(QWidget):
             peak_key = (max_v, -gb_v) if (max_pnl is not None or giveback is not None) else None
             st_txt = str(r.get("status_label", ""))
             st_key = (_HOLD_STATUS_RANK.get(sc, 9), st_txt)
-            self.tbl_holdings.setItem(i, 0, _txt_item(r.get("source_label", ""), _C_GRAY))
+            cost_v = float(r.get("cost_price") or 0.0)
+            curr_v = float(r.get("current_price") or 0.0)
+            src_lbl = str(r.get("source_label", ""))
+            name_txt = str(r.get("name", ""))
+            bdate_txt = str(r.get("buy_date", "") or "-")
+            self.tbl_holdings.setItem(i, 0, _txt_item(src_lbl, _C_GRAY))
             self.tbl_holdings.setItem(i, 1, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
-            self.tbl_holdings.setItem(i, 2, _txt_item(r.get("name", ""), _C_WHITE))
-            self.tbl_holdings.setItem(i, 3, _txt_item(r.get("buy_date", "") or "-", _C_GRAY))
-            self.tbl_holdings.setItem(i, 4, _num_item(float(r.get("cost_price") or 0.0)))
-            self.tbl_holdings.setItem(i, 5, _num_item(float(r.get("current_price") or 0.0)))
+            self.tbl_holdings.setItem(i, 2, _txt_item(name_txt, _C_WHITE))
+            self.tbl_holdings.setItem(i, 3, _txt_item(bdate_txt, _C_GRAY))
+            self.tbl_holdings.setItem(i, 4, _num_item(cost_v))
+            self.tbl_holdings.setItem(i, 5, _num_item(curr_v))
             self.tbl_holdings.setItem(i, 6, _num_item(pnl, "{:+.2f}%", p_col))
             self.tbl_holdings.setItem(i, 7, _txt_item(f"+{max_v:.1f}% / -{gb_v:.1f}%", _C_GRAY, sort_key=peak_key))
             st_it = _txt_item(st_txt, st_col, sort_key=st_key)
-            st_it.setToolTip(st_txt)
             self.tbl_holdings.setItem(i, 8, st_it)
             inv = float(r.get("invalid_price") or 0.0)
             inv_txt = f" [失效<{inv:.2f}]" if inv > 0 else ""
             hint_txt = f"{r.get('action_hint','')}{inv_txt}"
             hint_it = _txt_item(hint_txt, _C_WHITE)
-            hint_it.setToolTip(hint_txt)
             self.tbl_holdings.setItem(i, 9, hint_it)
+            row_tip = (
+                f"{code_raw} {name_txt} | {src_lbl} · 买日:{bdate_txt}\n"
+                f"成本:{cost_v:.2f} | 现价:{curr_v:.2f} | 浮盈:{pnl:+.2f}% | 最高/回吐:+{max_v:.1f}% / -{gb_v:.1f}%\n"
+                f"结构状态：{st_txt}\n"
+                f"动作指引：{hint_txt}"
+            )
+            _set_row_tooltip(self.tbl_holdings, i, row_tip)
         self._finish_table_render(self.tbl_holdings, "holdings", 1, saved)
 
     def _render_buyable(self, data: Dict[str, Any]) -> None:
@@ -1284,21 +1326,34 @@ class CommandCenterDialog(QWidget):
             room_v = 0.0 if room is None else room
             buy_key = (1 if b_status == "可买" else 0, room_v)
             gate_key = (_BUY_GATE_RANK.get(gs, -1), g_txt)
+            trig_v = float(r.get("trigger_price") or 0.0)
+            curr_v = float(r.get("current_price") or 0.0)
+            vb_v = float(r.get("vwap_bias_pct") or 0.0)
+            inv_v = float(r.get("invalid_price") or 0.0)
+            name_txt = str(r.get("name", ""))
+            style_txt = str(r.get("buy_style", ""))
             self.tbl_buyable.setItem(i, 0, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
-            self.tbl_buyable.setItem(i, 1, _txt_item(r.get("name", ""), _C_WHITE))
-            self.tbl_buyable.setItem(i, 2, _txt_item(r.get("buy_style", ""), _C_YELLOW))
+            self.tbl_buyable.setItem(i, 1, _txt_item(name_txt, _C_WHITE))
+            self.tbl_buyable.setItem(i, 2, _txt_item(style_txt, _C_YELLOW))
             self.tbl_buyable.setItem(i, 3, _txt_item(f"{b_status} ({room_v:.1f}%)", _C_GREEN if b_status == "可买" else _C_RED, sort_key=buy_key))
-            self.tbl_buyable.setItem(i, 4, _num_item(float(r.get("trigger_price") or 0.0)))
-            self.tbl_buyable.setItem(i, 5, _num_item(float(r.get("current_price") or 0.0)))
+            self.tbl_buyable.setItem(i, 4, _num_item(trig_v))
+            self.tbl_buyable.setItem(i, 5, _num_item(curr_v))
             self.tbl_buyable.setItem(i, 6, _num_item(dp, "{:+.2f}%", _C_RED if dp > 0 else _C_GREEN))
-            self.tbl_buyable.setItem(i, 7, _num_item(float(r.get("vwap_bias_pct") or 0.0), "{:+.2f}%"))
+            self.tbl_buyable.setItem(i, 7, _num_item(vb_v, "{:+.2f}%"))
             self.tbl_buyable.setItem(i, 8, _num_item(pt, "{:+.2f}%", _C_RED if pt > 0 else _C_GREEN))
-            self.tbl_buyable.setItem(i, 9, _num_item(float(r.get("invalid_price") or 0.0)))
+            self.tbl_buyable.setItem(i, 9, _num_item(inv_v))
             self.tbl_buyable.setItem(i, 10, _txt_item(g_txt, g_col, sort_key=gate_key))
             rsn_txt = f"{r.get('gate_reason','')} | {r.get('reason','')}"
             rsn_it = _txt_item(rsn_txt, _C_GRAY)
-            rsn_it.setToolTip(rsn_txt)
             self.tbl_buyable.setItem(i, 11, rsn_it)
+            inv_seg = f" | 失效位:{inv_v:.2f}" if inv_v > 0 else ""
+            row_tip = (
+                f"{code_raw} {name_txt} | {style_txt} · {g_txt}\n"
+                f"触发:{trig_v:.2f} | 现价:{curr_v:.2f} ({dp:+.2f}%) | VWAP乖离:{vb_v:+.2f}% | 报后:{pt:+.2f}%\n"
+                f"可买度：{b_status} (距涨停空间 {room_v:.1f}%){inv_seg}\n"
+                f"判断依据：{rsn_txt}"
+            )
+            _set_row_tooltip(self.tbl_buyable, i, row_tip)
         self._finish_table_render(self.tbl_buyable, "buyable", 0, saved)
 
     def _render_routes(self, rows: List[Dict[str, Any]]) -> None:
@@ -1312,18 +1367,34 @@ class CommandCenterDialog(QWidget):
             t1c = float(r.get("avg_t1_close") or 0.0)
             t3c = _clean_float(r.get("avg_t3_close"))
             gate_key = (_ROUTE_GATE_RANK.get(gt, -1), g_txt)
-            self.tbl_routes.setItem(i, 0, _txt_item(r.get("route_id", ""), _C_GRAY))
-            self.tbl_routes.setItem(i, 1, _txt_item(r.get("label_cn", ""), _C_WHITE))
-            self.tbl_routes.setItem(i, 2, _num_item(float(r.get("sample_count") or 0), "{:.0f}"))
-            self.tbl_routes.setItem(i, 3, _num_item(float(r.get("gap_down_rate") or 0) * 100, "{:.1f}%"))
-            self.tbl_routes.setItem(i, 4, _num_item(float(r.get("kill3_rate") or 0) * 100, "{:.1f}%", _C_RED if float(r.get("kill3_rate") or 0) >= 0.3 else _C_WHITE))
-            self.tbl_routes.setItem(i, 5, _num_item(float(r.get("bull_trap_rate") or 0) * 100, "{:.1f}%"))
-            self.tbl_routes.setItem(i, 6, _num_item(float(r.get("win_rate") or 0) * 100, "{:.1f}%"))
-            self.tbl_routes.setItem(i, 7, _num_item(float(r.get("avg_t1_open") or 0), "{:+.2f}%"))
-            self.tbl_routes.setItem(i, 8, _num_item(float(r.get("avg_t1_high") or 0), "{:+.2f}%"))
+            rid = str(r.get("route_id", ""))
+            lbl_cn = str(r.get("label_cn", ""))
+            sample_cnt = int(round(float(r.get("sample_count") or 0)))
+            gd_pct = float(r.get("gap_down_rate") or 0) * 100.0
+            k3_pct = float(r.get("kill3_rate") or 0) * 100.0
+            trap_pct = float(r.get("bull_trap_rate") or 0) * 100.0
+            win_pct = float(r.get("win_rate") or 0) * 100.0
+            t1o = float(r.get("avg_t1_open") or 0)
+            t1h = float(r.get("avg_t1_high") or 0)
+            self.tbl_routes.setItem(i, 0, _txt_item(rid, _C_GRAY))
+            self.tbl_routes.setItem(i, 1, _txt_item(lbl_cn, _C_WHITE))
+            self.tbl_routes.setItem(i, 2, _num_item(float(sample_cnt), "{:.0f}"))
+            self.tbl_routes.setItem(i, 3, _num_item(gd_pct, "{:.1f}%"))
+            self.tbl_routes.setItem(i, 4, _num_item(k3_pct, "{:.1f}%", _C_RED if k3_pct >= 30.0 else _C_WHITE))
+            self.tbl_routes.setItem(i, 5, _num_item(trap_pct, "{:.1f}%"))
+            self.tbl_routes.setItem(i, 6, _num_item(win_pct, "{:.1f}%"))
+            self.tbl_routes.setItem(i, 7, _num_item(t1o, "{:+.2f}%"))
+            self.tbl_routes.setItem(i, 8, _num_item(t1h, "{:+.2f}%"))
             self.tbl_routes.setItem(i, 9, _num_item(t1c, "{:+.2f}%", _C_RED if t1c > 0 else _C_GREEN))
             self.tbl_routes.setItem(i, 10, _num_item(t3c, "{:+.2f}%", _C_GRAY))
             self.tbl_routes.setItem(i, 11, _txt_item(g_txt, g_col, sort_key=gate_key))
+            t3_txt = f"{t3c:+.2f}%" if t3c is not None else "-"
+            row_tip = (
+                f"{lbl_cn} ({rid}) | {g_txt}\n"
+                f"样本:{sample_cnt} | 低开:{gd_pct:.1f}% | 杀跌<-3%:{k3_pct:.1f}% | 诱多:{trap_pct:.1f}% | 收红:{win_pct:.1f}%\n"
+                f"T1开均:{t1o:+.2f}% | T1高均:{t1h:+.2f}% | T1收均:{t1c:+.2f}% | T3收均:{t3_txt}"
+            )
+            _set_row_tooltip(self.tbl_routes, i, row_tip)
         self._finish_table_render(self.tbl_routes, "routes", 0, saved)
 
     def _render_alerts(self, rows: List[Dict[str, Any]]) -> None:
@@ -1341,24 +1412,32 @@ class CommandCenterDialog(QWidget):
             ts_val = _clean_float(r.get("ts"))
             ts_v = ts_val if (ts_val is not None and ts_val > 0.0) else 0.0
             time_key = (ts_v, time_str) if (ts_v > 0.0 or time_str.strip() not in _MISSING_TEXTS) else None
+            src_txt = str(r.get("source", ""))
+            name_txt = str(r.get("name", ""))
+            trig_v = float(r.get("trigger_price") or 0.0)
+            live_v = float(r.get("live_price") or 0.0)
             t_it = _txt_item(time_str, _C_GRAY, sort_key=time_key)
-            if trade_date:
-                t_it.setToolTip(f"{trade_date} {time_str}".strip())
             code_raw = str(r.get("code", "")).strip()
             code_key = code_raw.zfill(6) if code_raw.isdigit() else (code_raw or None)
             self.tbl_alerts.setItem(i, 0, t_it)
-            self.tbl_alerts.setItem(i, 1, _txt_item(r.get("source", ""), _C_CYAN))
+            self.tbl_alerts.setItem(i, 1, _txt_item(src_txt, _C_CYAN))
             self.tbl_alerts.setItem(i, 2, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
-            self.tbl_alerts.setItem(i, 3, _txt_item(r.get("name", ""), _C_WHITE))
+            self.tbl_alerts.setItem(i, 3, _txt_item(name_txt, _C_WHITE))
             self.tbl_alerts.setItem(i, 4, _txt_item(tier, t_col))
-            self.tbl_alerts.setItem(i, 5, _num_item(float(r.get("trigger_price") or 0.0)))
-            self.tbl_alerts.setItem(i, 6, _num_item(float(r.get("live_price") or 0.0)))
+            self.tbl_alerts.setItem(i, 5, _num_item(trig_v))
+            self.tbl_alerts.setItem(i, 6, _num_item(live_v))
             self.tbl_alerts.setItem(i, 7, _num_item(pp, "{:+.2f}%", _C_RED if pp > 0 else (_C_GREEN if pp < 0 else _C_GRAY)))
             self.tbl_alerts.setItem(i, 8, _txt_item(ds, d_col))
             txt = str(r.get("voice_text") or r.get("reason") or "")
             txt_it = _txt_item(txt, _C_WHITE)
-            txt_it.setToolTip(txt)
             self.tbl_alerts.setItem(i, 9, txt_it)
+            dt_full = f"{trade_date} {time_str}".strip()
+            row_tip = (
+                f"{code_raw or '全市场'} {name_txt} | {src_txt} · {tier} · {ds}\n"
+                f"时间:{dt_full} | 触发:{trig_v:.2f} | 现价:{live_v:.2f} | 报后:{pp:+.2f}%\n"
+                f"说明：{txt}"
+            )
+            _set_row_tooltip(self.tbl_alerts, i, row_tip)
         self._finish_table_render(self.tbl_alerts, "alerts", 2, saved)
 
     def _get_convergence_hub(self):
@@ -1624,7 +1703,7 @@ class CommandCenterDialog(QWidget):
                 f"节拍 60s:{w60}/{w60m} · 10分:{w600}/{w600m} · 日预算:{non_p0}/{soft_b}"
                 f"{thr_txt} | 入池:{summary.get('pool_size', 0)} · 拦截:{sup_total}{sup_suffix}"
             )
-            self.lbl_conv_summary.setToolTip(full_sup or "暂无拦截记录")
+            self.lbl_conv_summary.setToolTip("拦截明细统计\n" + (full_sup or "暂无拦截记录"))
 
         if self._conv_tab_index >= 0:
             tab_txt = f"🧠 信号收敛池 (播{total_emits}/拦{sup_total})"
@@ -1643,7 +1722,7 @@ class CommandCenterDialog(QWidget):
             ad_cnt = int(adaptive.get("adapt_count") or 0)
             extra = f" | 上次({ad_cnt}次): {last_desc}" if last_desc else ""
             self.lbl_conv_adapt.setText(f"{st_lbl} | {st_rsn}{extra}")
-            self.lbl_conv_adapt.setToolTip(f"{st_rsn}\n{last_desc}".strip())
+            self.lbl_conv_adapt.setToolTip(f"{st_lbl}\n{st_rsn}" + (f"\n说明：{last_desc}" if last_desc else ""))
             has_sug = bool(adaptive.get("suggested_updates"))
             self.btn_conv_accept_adapt.setEnabled(has_sug)
             ad_status = str(adaptive.get("status") or "BALANCED")
@@ -1658,7 +1737,10 @@ class CommandCenterDialog(QWidget):
                     f"{e0.get('name','')}({e0.get('code','')}) {float(e0.get('quality_score') or 0):.0f}分 · "
                     f"{str(e0.get('reason') or '')[:80]}"
                 )
-                self.lbl_conv_latest_emit.setToolTip(str(e0.get("reason") or ""))
+                self.lbl_conv_latest_emit.setToolTip(
+                    f"最新放行播报 · {e0.get('name','')}({e0.get('code','')}) {float(e0.get('quality_score') or 0):.0f}分\n"
+                    f"说明：{str(e0.get('reason') or '')}"
+                )
             else:
                 self.lbl_conv_latest_emit.setText("📢 最新播报: 暂无放行记录")
                 self.lbl_conv_latest_emit.setToolTip("")
@@ -1682,8 +1764,12 @@ class CommandCenterDialog(QWidget):
                 self.tbl_conv_emits.setItem(i, 3, _txt_item(str(e.get("name") or ""), _C_WHITE))
                 self.tbl_conv_emits.setItem(i, 4, _num_item(q_v, "{:.0f}", _C_GREEN if q_v >= 80 else _C_YELLOW))
                 ri = _txt_item(r_txt, _C_WHITE)
-                ri.setToolTip(r_txt)
                 self.tbl_conv_emits.setItem(i, 5, ri)
+                emit_tip = (
+                    f"[{e.get('time_str','')}] {k_lbl} · {e.get('name','')}({c_raw}) {q_v:.0f}分\n"
+                    f"说明：{r_txt}"
+                )
+                _set_row_tooltip(self.tbl_conv_emits, i, emit_tip)
             self._restore_table_state(self.tbl_conv_emits, 2, e_saved)
 
         saved = self._capture_table_state(self.tbl_convergence, 0)
@@ -1717,8 +1803,14 @@ class CommandCenterDialog(QWidget):
             self.tbl_convergence.setItem(i, 7, _num_item(vr, "{:.2f}x", _C_YELLOW if vr >= 1.8 else _C_GRAY))
             self.tbl_convergence.setItem(i, 8, _txt_item(bc_txt, _C_WHITE, sort_key=bc_key))
             r_it = _txt_item(reason_txt, _C_WHITE)
-            r_it.setToolTip(reason_txt)
             self.tbl_convergence.setItem(i, 9, r_it)
+            conv_tip = (
+                f"{code_raw} {r.get('name', '')} | {st_lbl} · 质量分 {q_val:.1f}\n"
+                f"涨幅:{dp:+.2f}% | 均线偏离:{vb:+.2f}% | 量比:{vr:.2f}x | 播报:{bc_txt}\n"
+                f"共振源：{r.get('sources', '') or '-'}\n"
+                f"说明：{reason_txt}"
+            )
+            _set_row_tooltip(self.tbl_convergence, i, conv_tip)
         self._finish_table_render(self.tbl_convergence, "convergence", 0, saved)
 
     # ── 交互动作：TDX 剪贴板粘贴 / 文件导入 / 手动登记 ──
@@ -1828,7 +1920,7 @@ class CommandCenterDialog(QWidget):
         code = (self.tbl_alerts.item(row, 2).text() if self.tbl_alerts.item(row, 2) else "").strip()
         name = (self.tbl_alerts.item(row, 3).text() if self.tbl_alerts.item(row, 3) else code).strip()
         msg_it = self.tbl_alerts.item(row, 9)
-        msg_txt = (msg_it.toolTip() or msg_it.text() if msg_it else "").strip()
+        msg_txt = (msg_it.text() or msg_it.toolTip() if msg_it else "").strip()
         menu = QMenu(self)
         if code and code.isdigit():
             norm_code = code.zfill(6)
@@ -2324,6 +2416,8 @@ class CommandCenterDialog(QWidget):
             self.hover_timer.stop()
         if hasattr(self, "_layout_save_timer"):
             self._layout_save_timer.stop()
+        if hasattr(self, "_tooltip_filter") and self._tooltip_filter is not None:
+            self._tooltip_filter.hide_card()
         self._save_layout(sync=False)
         super().hideEvent(event)
 
@@ -2369,6 +2463,8 @@ class CommandCenterDialog(QWidget):
             if t is not None:
                 t.stop()
         self._save_layout(sync=True)
+        if hasattr(self, "_tooltip_filter") and self._tooltip_filter is not None:
+            self._tooltip_filter.cleanup()
         if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
             self._magnetic_dock.on_window_closed()
         super().closeEvent(event)
