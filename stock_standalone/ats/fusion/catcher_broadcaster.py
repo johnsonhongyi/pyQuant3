@@ -656,6 +656,10 @@ class CatcherBroadcaster:
                         "is_high_priority": (tier_r == 1),
                         "is_ebb": False,
                         "vwap_bias": float(k_evt.get("vwap_bias") or 0.0),
+                        "price": float(k_evt.get("price") or 0.0),
+                        "day_pct": float(k_evt.get("day_pct") or 0.0),
+                        "vol_ratio": float(k_evt.get("vol_ratio") or k_evt.get("water_conc") or 0.0),
+                        "sector": c_sec,
                         "mark_ledger": False,
                     },
                 ))
@@ -741,6 +745,12 @@ class CatcherBroadcaster:
                         "is_high_priority": (tier_r <= 1),
                         "is_ebb": is_ebb_f,
                         "vwap_bias": float(ex_evt.get("vwap_bias") or 0.0),
+                        "price": float(ex_evt.get("price") or 0.0),
+                        "day_pct": float(ex_evt.get("day_pct") or 0.0),
+                        "vol_ratio": float(ex_evt.get("vol_ratio") or 0.0),
+                        "sector": ex_sec,
+                        "is_holding": ex_kind in ("NEXT_DAY_BREAK_EXIT", "NEXT_DAY_WEAK_OPEN"),
+                        "is_watched": ex_kind in ("NEXT_DAY_BREAK_EXIT", "NEXT_DAY_WEAK_OPEN", "EXHAUSTION_PRESSURE_WARN"),
                         "mark_ledger": False,
                     },
                 ))
@@ -797,7 +807,17 @@ class CatcherBroadcaster:
                                 c_vb = float(payload.get("vwap_bias") or 0.0)
                                 if c_vb == 0.0 and it_c is not None:
                                     c_vb = float(getattr(it_c, "last_vwap_bias", 0.0) or 0.0)
-                                c_vr = float(getattr(it_c, "last_vol_ratio", 0.0) or 0.0) if it_c is not None else 0.0
+                                c_vr = float(payload.get("vol_ratio") or 0.0)
+                                if c_vr <= 0.0 and it_c is not None:
+                                    c_vr = float(getattr(it_c, "last_vol_ratio", 0.0) or 0.0)
+                                c_px = float(payload.get("price") or 0.0)
+                                if c_px <= 0.0 and it_c is not None:
+                                    c_px = float(getattr(it_c, "last_seen_price", 0.0) or 0.0)
+                                c_dp = float(payload.get("day_pct") or 0.0)
+                                if c_dp == 0.0 and it_c is not None:
+                                    c_dp = float(getattr(it_c, "last_seen_pct", 0.0) or 0.0)
+                                c_sec_v = str(payload.get("sector") or "") or (str(getattr(it_c, "current_sector", "") or "") if it_c is not None else "")
+                                c_hold = bool(payload.get("is_holding", False))
                                 c_ol = bool(
                                     (it_c is not None and getattr(it_c, "is_open_low", False))
                                     or ("Open≈Low" in p_rsn)
@@ -812,21 +832,22 @@ class CatcherBroadcaster:
                                     signal_kind=kind,
                                     reason=payload["reason"],
                                     raw_score=float(payload["score"]),
-                                    price=float(getattr(it_c, "last_seen_price", 0.0) or 0.0) if it_c is not None else 0.0,
-                                    day_pct=float(getattr(it_c, "last_seen_pct", 0.0) or 0.0) if it_c is not None else 0.0,
+                                    price=c_px,
+                                    day_pct=c_dp,
                                     vwap_bias_pct=c_vb,
                                     vol_ratio=c_vr,
                                     is_open_low=c_ol,
-                                    is_sealed_limit=bool(self._is_sealed_limit_up(payload["code"], float(getattr(it_c, "last_seen_pct", 0.0) or 0.0))) if it_c is not None else False,
+                                    is_sealed_limit=bool(self._is_sealed_limit_up(payload["code"], c_dp)) if c_dp > 0.0 else False,
                                     gradient=int(getattr(it_c, "gradient", 0) or 0) if it_c is not None else 0,
                                     resonance_sources=res_srcs,
-                                    sector=str(getattr(it_c, "current_sector", "") or "") if it_c is not None else "",
+                                    sector=c_sec_v,
                                     sector_strength=float(getattr(it_c, "sector_follow_strength", 0.0) or 0.0) if it_c is not None else 0.0,
-                                    is_favorite=bool(payload.get("is_watched", False)),
+                                    is_holding=c_hold,
+                                    is_favorite=bool(payload.get("is_watched", False) or c_hold),
                                     route_id=f"{payload['source']}:{kind}",
                                     ts=now_ts,
                                     owner="ats",
-                                    risk_level=2 if kind == "EBB_BREAK_WARN" else (1 if payload["is_ebb"] else 0),
+                                    risk_level=2 if kind in ("EBB_BREAK_WARN", "NEXT_DAY_BREAK_EXIT") else (1 if payload["is_ebb"] else 0),
                                 )
                                 dec = SignalConvergenceHub.get_instance().evaluate_and_admit(cand_obj)
                                 if not dec.admit:

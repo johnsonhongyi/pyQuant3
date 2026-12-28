@@ -513,3 +513,94 @@ def test_watchlist_dialog_exit_voice_toggle_persists_and_emits(monkeypatch):
     finally:
         dlg.close()
         dlg.deleteLater()
+
+
+def test_convergence_hub_red_defense_allows_core_signals_and_blocks_st():
+    from ats.signal_convergence_hub import SignalCandidate, SignalConvergenceHub
+
+    hub = SignalConvergenceHub()
+    red_reg = {"regime_light": "RED_DEFENSE"}
+    now_ts = 1798434900.0  # 13:15
+
+    # 1. P0 次日破位止损（持仓）必放行
+    d_brk = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="688525", name="佰维存储", source="潮汐超跌反攻", direction="RISK",
+            signal_kind="NEXT_DAY_BREAK_EXIT",
+            reason="次日不及预期破位止损，佰维存储(688525)，跌破昨低127.80，坚决止损出局控回撤",
+            raw_score=96.0, price=127.2, day_pct=-2.4, is_holding=True, risk_level=2, ts=now_ts,
+        ),
+        regime_snap=red_reg,
+    )
+    assert d_brk.admit is True
+
+    # 2. 次日不及预期预警（持仓）必放行
+    d_wk = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="688526", name="测试持仓", source="潮汐超跌反攻", direction="RISK",
+            signal_kind="NEXT_DAY_WEAK_OPEN",
+            reason="次日不及预期预警，低开未收复昨收，趁早盘反抽减仓出局",
+            raw_score=92.0, price=10.0, day_pct=-1.2, is_holding=True, risk_level=1, ts=now_ts,
+        ),
+        regime_snap=red_reg,
+    )
+    assert d_wk.admit is True
+
+    # 3. 超跌起跑 / 放量破3V 在 RED_DEFENSE 下放行
+    d_ex = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="002491", name="通鼎互联", source="潮汐超跌反攻", direction="BUY",
+            signal_kind="EXHAUSTION_LAUNCH",
+            reason="超跌反攻起跑，通鼎互联(002491)，通信设备，突破日V·昨收·开高，距3V压力11.92元还有4.6%，防守11.15元",
+            raw_score=88.0, price=11.40, day_pct=1.88, vwap_bias_pct=1.2, vol_ratio=2.48, ts=now_ts,
+        ),
+        regime_snap=red_reg,
+    )
+    assert d_ex.admit is True
+
+    # 4. V3 钟摆引领冲关（300073 当升科技）在 RED_DEFENSE 下放行
+    d_v3 = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="300073", name="当升科技", source="潮汐钟摆V3", direction="BUY",
+            signal_kind="V3_K2_CHARGE",
+            reason="钟摆引领冲关，当升科技(300073)，所属紧凑题材[行业]电力设备-电池强度28，涨排前9%均排前5%，聚水2.0倍",
+            raw_score=91.0, price=34.25, day_pct=1.87, vol_ratio=2.0, ts=now_ts,
+        ),
+        regime_snap=red_reg,
+    )
+    assert d_v3.admit is True
+
+    # 5. 龙头突击光脚反身低吸（600989 宝丰能源）在 RED_DEFENSE 下放行
+    d_dg = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="600989", name="宝丰能源", source="龙头突击", direction="BUY",
+            signal_kind="LEADER_ATTACK",
+            reason="⚡光脚加速·💎 反身低吸 | 【多日蓄势启动加速】【⚡光脚加速(开盘即最低)】回踩分时均线(21.74)企稳不破",
+            raw_score=84.5, price=21.7, day_pct=1.21, is_open_low=True, ts=now_ts,
+        ),
+        regime_snap=red_reg,
+    )
+    assert d_dg.admit is True
+
+    # 6. 非持仓 ST 杂毛仍被拦截
+    d_st = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="002691", name="*ST冀凯", source="龙头突击", direction="BUY",
+            signal_kind="LEADER_ATTACK",
+            reason="🔥 主动扫买 | 主力外盘主动大单扫买 (量比0.7), 均线支撑(+0.6%)",
+            raw_score=79.7, price=3.37, day_pct=2.12, ts=now_ts,
+        ),
+        regime_snap=red_reg,
+    )
+    assert d_st.admit is False
+    # 7. 非回封封死涨停仍被拦截
+    d_lu = hub.evaluate_and_admit(
+        SignalCandidate(
+            code="002579", name="中京电子", source="潮汐捕手", direction="BUY",
+            signal_kind="FIRST_CATCH",
+            reason="第一时间挖掘，中京电子已涨停封板",
+            raw_score=90.0, price=13.94, day_pct=10.02, is_sealed_limit=True, gradient=3, ts=now_ts,
+        ),
+        regime_snap=red_reg,
+    )
+    assert d_lu.admit is False and d_lu.decision_code == "SUPPRESS_SEALED"

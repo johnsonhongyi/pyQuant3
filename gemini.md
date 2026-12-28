@@ -14,6 +14,10 @@
   - `StockCatchDialog` 在 `🐎V3钟摆` 右侧新增互斥 `⚡超跌反攻` 按钮并联动「仅可买」过滤遇阻/封板股；
   - `WatchlistAnalytics` 新增 `tdx_vwap/tdx_vwap3/tdx_vwap5/tdx_vwap10/tdx_break_cnt/tdx_3v_resist/tdx_exit_warn/tdx_sprint_score/tdx_pressure_gap/tdx_sprint_stage`，表格末尾追加 `赛马阶段/赛马分/距压力%` 列；
   - `load_position_blk_codes()` 扩展支持全部已勾选自选板块（含 `099.blk` 与 `090.blk` 等）；`TDX自选股监控` 工具栏新增持久化 `🔊播报` 开关（默认开启，持久化键 `tdx_watchlist_exit_voice_enabled`），联动实时出局/破3V/3V遇阻语音弹窗与潮汐出局守护。
+- [x] **【修复午后 `RED_DEFENSE` 个股播报 `0/219` 死锁与量价透传】**（`ats/signal_convergence_hub.py`, `ats/fusion/catcher_broadcaster.py`）：
+  - 消除 `RED_DEFENSE` 双重惩罚死锁（门槛 `72 -> 65`、`YELLOW 60 -> 58`、`GREEN 58 -> 54`，防守/低吸/超跌反攻/钟摆冲关不再倒扣 `-18` 分，普通非防守追涨仍扣 `-8` 分拦在池内，非持仓 ST 降权 `-15` 分）；增补 `EXHAUSTION_LAUNCH / EXHAUSTION_3V_BREAK / V3_K1_HEAD_UP` 入红榜及 `次日不及预期 / 坚决止损 / 反抽减仓 / 遇阻警示 / 严禁追高` 入 P0 防守词表；
+  - `CatcherBroadcaster` 在 `V3_K1/K2/K4`、`EXHAUSTION_*`、`NEXT_DAY_*` 中显式透传 `price / day_pct / vol_ratio / sector / is_holding / is_watched` 进 `SignalCandidate`；
+  - 午后真实日志（`13:00~13:26`）离线回放验证：个股买点由 `0` 条恢复至精选核心龙头（`ST=0`，封死涨停继续拦截）；`test_signal_convergence_hub.py` + `test_tide_exhaustion_sprint_and_watchlist.py` + `test_catcher_alignment_multiday_and_rotation.py` **78 passed, 1 skipped, 0 failed**。
 - [x] **【静态检查与串行回归验收】**：
   - 11 个 `.py` 文件 UTF-8 无 BOM 与 `py_compile` 全通；`test_tide_exhaustion_sprint_and_watchlist.py`（**9 passed**）+ `ats/test_tdx_watchlist_monitor.py` & `tests/test_watchlist_ipc_tdx_fusion.py`（**92 passed**）+ `tests/test_catcher_alignment_multiday_and_rotation.py` & `tests/test_market_tide_foundation.py`（**54 passed**）共 **155 passed, 0 failed**。
 

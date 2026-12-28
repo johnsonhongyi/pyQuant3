@@ -131,8 +131,16 @@ _REDLIST_ROUTES: frozenset[str] = frozenset({
     "hot_pool:PROMOTED_TO_CORE_LEADER",
     "hot_pool:OPEN_LOW_VWAP_CONFIRMED",
     "hot_pool:FIRST_OBSERVED_BOTTOM",
+    "V3_K1_HEAD_UP",
     "V3_K2_CHARGE",
     "V3_K4_IMPULSE",
+    "潮汐钟摆V3:V3_K1_HEAD_UP",
+    "潮汐钟摆V3:V3_K2_CHARGE",
+    "潮汐钟摆V3:V3_K4_IMPULSE",
+    "EXHAUSTION_LAUNCH",
+    "EXHAUSTION_3V_BREAK",
+    "潮汐超跌反攻:EXHAUSTION_LAUNCH",
+    "潮汐超跌反攻:EXHAUSTION_3V_BREAK",
     "V3_SHADOW_SHADOW_ENTRY",
     "LEADER_ATTACK",
     "LADDER_HIGH",
@@ -192,6 +200,11 @@ _P0_PROTECT_KEYWORDS: tuple[str, ...] = (
     "硬止损",
     "移动追踪止盈",
     "保本保护",
+    "次日不及预期",
+    "坚决止损",
+    "反抽减仓",
+    "遇阻警示",
+    "严禁追高",
 )
 
 _TK_NON_HOLDING_NOISE_KEYWORDS: tuple[str, ...] = (
@@ -353,6 +366,8 @@ def _is_redlist_candidate(cand: SignalCandidate) -> bool:
         "晋级核心领涨", "潮汐影子确认", "钟摆引领冲关", "钟摆突发异动",
         "赛马突然冒头", "主动扫买", "双加速", "起跳新星", "突破加仓", "跟单",
         "核心主升", "低开走高", "金针探底", "大阳涨", "反弹确认", "底部潜伏观察", "筑底基座",
+        "超跌反攻", "放量破3V", "反身低吸", "脱离成本狙击", "先锋突破",
+        "钟摆引领冲关", "钟摆率先冒头", "钟摆突发异动",
     )):
         return True
     return False
@@ -490,20 +505,31 @@ def evaluate_signal_quality(
     if is_low_watch:
         d_structure -= 22.0
 
-    # ④ 市场生态与诱多门禁分 (-18 ~ +12)
+    # ④ 市场生态与诱多门禁分 (-8 ~ +6)
     regime_light = str((regime_snap or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
     if cand.direction == "RISK" and cand.is_holding:
         d_regime = 0.0
     elif regime_light == "GREEN_OFFENSE":
         d_regime = 6.0
     elif regime_light == "RED_DEFENSE":
-        is_defensive_buy = any(k in reason_s for k in ("尾盘潜伏", "低吸", "承接", "Open≈Low")) or cand.signal_kind in ("TAIL_LURKING", "open_is_low")
-        if cand.gradient >= 4 or is_defensive_buy:
-            d_regime = -4.0
+        is_defensive_buy = any(
+            k in reason_s for k in (
+                "尾盘潜伏", "低吸", "承接", "Open≈Low", "超跌反攻", "放量破3V",
+                "反身低吸", "光脚加速", "脱离成本狙击", "引领冲关", "率先冒头",
+            )
+        ) or cand.signal_kind in (
+            "TAIL_LURKING", "open_is_low", "EXHAUSTION_LAUNCH", "EXHAUSTION_3V_BREAK",
+        )
+        if cand.gradient >= 3 or is_defensive_buy:
+            d_regime = 0.0
         else:
-            d_regime = -18.0
+            d_regime = -8.0
     else:
         d_regime = 0.0
+
+    # ST 非持仓买点降权防吵人
+    if cand.direction == "BUY" and not cand.is_holding and "ST" in str(cand.name or "").upper():
+        d_regime -= 15.0
 
     # ⑤ 持续性确认分 (0~12)
     hits = (state.hit_count if state is not None else 0) + 1
@@ -519,6 +545,8 @@ def evaluate_signal_quality(
         d_persist = 12.0 if (age_sec >= 15.0 or hits >= 3) else 10.0
     elif is_redlist or is_auction_final or cand.gradient >= 3 or n_src >= 2 or cand.is_holding or (cand.raw_score >= 90.0 and not is_low_watch):
         d_persist = 9.0
+    elif cand.raw_score >= 84.0 and not is_low_watch:
+        d_persist = 8.0
     else:
         d_persist = 2.0
 
@@ -537,10 +565,10 @@ def evaluate_signal_quality(
 def _threshold_for_regime(regime_snap: Optional[Dict[str, Any]]) -> float:
     light = str((regime_snap or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
     if light == "GREEN_OFFENSE":
-        return 58.0
+        return 54.0
     if light == "RED_DEFENSE":
-        return 72.0
-    return 60.0
+        return 65.0
+    return 58.0
 
 
 # ---------------------------------------------------------------------------
