@@ -142,6 +142,14 @@ _REDLIST_ROUTES: frozenset[str] = frozenset({
     "EXHAUSTION_3V_BREAK",
     "潮汐超跌反攻:EXHAUSTION_LAUNCH",
     "潮汐超跌反攻:EXHAUSTION_3V_BREAK",
+    "TDX自选监控:EXHAUSTION_LAUNCH",
+    "TDX自选监控:EXHAUSTION_3V_BREAK",
+    "MAIN_UPTREND_BASE_BREAK",
+    "MAIN_UPTREND_PULLBACK",
+    "MAIN_UPTREND_CHANNEL",
+    "潮汐主升结构:MAIN_UPTREND_BASE_BREAK",
+    "潮汐主升结构:MAIN_UPTREND_PULLBACK",
+    "潮汐主升结构:MAIN_UPTREND_CHANNEL",
     "V3_SHADOW_SHADOW_ENTRY",
     "LEADER_ATTACK",
     "LADDER_HIGH",
@@ -427,6 +435,7 @@ class SignalCandidate:
     is_force: bool = False
     owner: str = "ats"
     risk_level: int = 0  # 0/1/2 (1=预警, 2=破位/硬止损)
+    observe_followup: str = ""  # OBSERVE_ESCALATED / OBSERVE_EXPIRED
 
 
 @dataclass
@@ -508,6 +517,7 @@ def _is_redlist_candidate(cand: SignalCandidate) -> bool:
         "赛马突然冒头", "主动扫买", "双加速", "起跳新星", "突破加仓", "跟单",
         "核心主升", "低开走高", "金针探底", "大阳涨", "反弹确认", "底部潜伏观察", "筑底基座",
         "超跌反攻", "放量破3V", "反身低吸", "脱离成本狙击", "先锋突破",
+        "底转主升", "主升回踩", "通道主升", "日线主升",
         "钟摆引领冲关", "钟摆率先冒头", "钟摆突发异动",
     )):
         return True
@@ -662,9 +672,11 @@ def evaluate_signal_quality(
             k in reason_s for k in (
                 "尾盘潜伏", "低吸", "承接", "Open≈Low", "超跌反攻", "放量破3V",
                 "反身低吸", "光脚加速", "脱离成本狙击", "引领冲关", "率先冒头",
+                "底转主升", "主升回踩", "通道主升", "日线主升",
             )
         ) or cand.signal_kind in (
             "TAIL_LURKING", "open_is_low", "EXHAUSTION_LAUNCH", "EXHAUSTION_3V_BREAK",
+            "MAIN_UPTREND_BASE_BREAK", "MAIN_UPTREND_PULLBACK", "MAIN_UPTREND_CHANNEL",
         )
         if cand.gradient >= 3 or is_defensive_buy:
             d_regime = -red_def_pen if red_def_pen > 0.0 else 0.0
@@ -1380,6 +1392,7 @@ class SignalConvergenceHub:
                 if (
                     not is_explicit_p0
                     and not cand.is_favorite
+                    and not (cand.source == "TDX自选监控")
                     and cand.gradient < 3
                     and any(kw in reason_s for kw in _TK_NON_HOLDING_NOISE_KEYWORDS)
                 ):
@@ -1394,7 +1407,7 @@ class SignalConvergenceHub:
                         merged_reason=cand.reason,
                         merged_name=cand.name,
                     )
-                if not is_explicit_p0 and not cand.is_favorite and cand.gradient < 3:
+                if not is_explicit_p0 and not cand.is_favorite and not (cand.source == "TDX自选监控") and cand.gradient < 3:
                     st.last_decision = "SUPPRESS_NON_HOLDING_NOISE"
                     st.last_reason = "非强股退潮静默"
                     self._bump_suppressed("SUPPRESS_NON_HOLDING_NOISE")
@@ -1409,8 +1422,12 @@ class SignalConvergenceHub:
 
                 r_lvl = max(1, int(cand.risk_level or (2 if any(k in reason_s for k in ("破位", "止损", "清仓", "顶部风险")) else 1)))
                 is_hard_stop = bool(cand.is_holding and any(k in reason_s for k in ("硬止损", "破位止损", "买错立斩", "清仓")))
+                is_obs_followup = bool(
+                    cand.source == "TDX自选监控"
+                    and cand.observe_followup in ("OBSERVE_ESCALATED", "OBSERVE_EXPIRED")
+                )
                 if st.risk_broadcast_count >= 1:
-                    r_cap = int(self._config["risk_daily_cap"])
+                    r_cap = max(int(self._config["risk_daily_cap"]), 6) if is_obs_followup else int(self._config["risk_daily_cap"])
                     if st.risk_broadcast_count >= r_cap and not is_hard_stop:
                         st.last_decision = "SUPPRESS_CAP"
                         st.last_reason = f"风控已报满{r_cap}次"
@@ -1424,7 +1441,7 @@ class SignalConvergenceHub:
                             merged_name=cand.name,
                         )
                     min_r_cd = float(self._config["risk_holding_interval_sec"] if cand.is_holding else self._config["risk_non_holding_interval_sec"])
-                    if (now_ts - st.last_risk_ts) < min_r_cd:
+                    if not is_obs_followup and (now_ts - st.last_risk_ts) < min_r_cd:
                         st.last_decision = "SUPPRESS_NO_PROGRESSION"
                         st.last_reason = "风控冷却中"
                         self._bump_suppressed("SUPPRESS_NO_PROGRESSION")
@@ -1438,7 +1455,7 @@ class SignalConvergenceHub:
                         )
                     level_up = r_lvl > st.last_risk_level
                     drop_worse = (st.last_risk_pct - cand.day_pct) >= 2.5 if (cand.day_pct != 0 or st.last_risk_pct != 0) else False
-                    if not (level_up or drop_worse or is_hard_stop):
+                    if not (level_up or drop_worse or is_hard_stop or is_obs_followup):
                         st.last_decision = "SUPPRESS_NO_PROGRESSION"
                         st.last_reason = "风控无恶化增量"
                         self._bump_suppressed("SUPPRESS_NO_PROGRESSION")
@@ -1493,7 +1510,7 @@ class SignalConvergenceHub:
 
             # 非持仓噪音文本直接拦截（BUY 方向仍拦截混入的走弱观察/禁止追高/日线缩量企稳）
             _buy_rsn = str(cand.reason or "")
-            if not cand.is_holding and (
+            if not cand.is_holding and not (cand.source == "TDX自选监控" and cand.is_favorite) and (
                 any(kw in _buy_rsn for kw in _TK_NON_HOLDING_NOISE_KEYWORDS)
                 or ("[日线]" in _buy_rsn and ("极度缩量" in _buy_rsn or "支撑位企稳" in _buy_rsn))
                 or "走弱观察" in _buy_rsn
@@ -1531,7 +1548,16 @@ class SignalConvergenceHub:
             threshold = _threshold_for_regime(reg, self._config)
             # 5. 已播过买点 → 走持续性/质量递进门禁
             if st.buy_broadcast_count >= 1:
+                is_obs_buy_fu = bool(
+                    cand.source == "TDX自选监控"
+                    and cand.observe_followup in ("OBSERVE_ESCALATED", "OBSERVE_EXPIRED")
+                )
                 allowed, d_code, p_tag = self._check_buy_progression(st, cand, now_ts)
+                if not allowed and is_obs_buy_fu and d_code == "SUPPRESS_NO_PROGRESSION":
+                    buy_fu_cap = max(int(self._config["buy_daily_cap"]), 5)
+                    if st.buy_broadcast_count < buy_fu_cap:
+                        allowed = True
+                        p_tag = "【继续观察·异动升级】" if cand.observe_followup == "OBSERVE_ESCALATED" else "【继续观察·复查提醒】"
                 if not allowed:
                     st.last_decision = d_code
                     st.last_reason = {

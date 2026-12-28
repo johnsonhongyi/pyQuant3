@@ -219,6 +219,17 @@ class _WatchlistModel(QAbstractTableModel):
             quote_price = self.columns[column][1] in ('price', 'open', 'low', 'high', 'last_close')
             precision = 3 if quote_price and self.rows[index.row()].get('display_code') else 2
             return str(round(value, precision)) if isfinite(value) else ''
+        if role == Qt.ItemDataRole.DisplayRole and self.columns[column][1] == 'tdx_sprint_stage':
+            text_val = str(value)
+            try:
+                from ats.alert_notifier import AlertAckManager
+                st_ack = AlertAckManager.get_instance().get_status(self.rows[index.row()].get('code', ''))
+                lbl_ack = st_ack.get('label', '')
+                if lbl_ack:
+                    return f'{text_val} [{lbl_ack}]' if text_val else lbl_ack
+            except Exception:
+                pass
+            return text_val
         if (role == Qt.ItemDataRole.DisplayRole and self.columns[column][1] == 'name'
                 and self.rows[index.row()]['code'] in self.pinned_codes):
             return f'⭐ {value}'
@@ -452,6 +463,7 @@ class _Result(QObject):
     block_updated = pyqtSignal(object)
     delisted_updated = pyqtSignal(int, object)
     diagnostic_ready = pyqtSignal(object)
+    ack_state_changed = pyqtSignal(str, object)
 
 
 @dataclass
@@ -548,6 +560,13 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self._result.block_updated.connect(self._on_block_updated)
         self._result.delisted_updated.connect(self._on_delisted_updated)
         self._result.diagnostic_ready.connect(self._show_diagnostic)
+        self._result.ack_state_changed.connect(self._on_ack_state_changed)
+        self._ack_listener = lambda evt, rec: self._emit_ack_state_signal(evt, rec)
+        try:
+            from ats.alert_notifier import AlertAckManager
+            AlertAckManager.get_instance().add_listener(self._ack_listener)
+        except Exception:
+            pass
         self._magnetic_dock = bind_qt_magnetic_dock(self, title='TDX自选监控')
         self.snap_timer = QTimer(self)
         self.snap_timer.setSingleShot(True)
@@ -639,6 +658,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.exit_voice_enabled.setChecked(config.get('tdx_watchlist_exit_voice_enabled', True) is not False)
         bar.addWidget(self.exit_voice_enabled)
         self._watchlist_broadcast_fired = set()
+        self._watchlist_broadcast_retry_at = {}
         self._watchlist_broadcast_day = ''
         self.chk_on_top = QCheckBox('置顶 (T)')
         self.chk_on_top.setChecked(self.stays_on_top)
@@ -988,6 +1008,87 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             pass
         self._set_status('已开启自选出局/突破语音播报' if checked else '已关闭自选出局/突破语音播报')
 
+    def _emit_ack_state_signal(self, evt, rec):
+        if self._closed:
+            return
+        try:
+            self._result.ack_state_changed.emit(str(evt), dict(rec or {}))
+        except RuntimeError:
+            pass
+
+    def _on_ack_state_changed(self, evt, rec):
+        if self._closed:
+            return
+        c6 = str((rec or {}).get('code') or '').zfill(6)
+        nm = str((rec or {}).get('name') or c6)
+        if evt == 'muted':
+            self._set_status(f'🔕 已确认知晓·今日不再播报: {nm} ({c6})')
+        elif evt == 'observing':
+            if (rec or {}).get('auto_default'):
+                self._set_status(f'👀 未操作默认继续观察(10m或恶化再提醒): {nm} ({c6})')
+            else:
+                self._set_status(f'👀 已设为继续观察(10m或恶化再提醒): {nm} ({c6})')
+        elif evt == 'unmuted':
+            self._set_status(f'🔊 已恢复今日语音播报: {nm} ({c6})')
+            if self._watchlist_broadcast_day:
+                self._watchlist_broadcast_fired = {
+                    k for k in self._watchlist_broadcast_fired if k[1] != c6
+                }
+        elif evt == 'day_rolled':
+            self._watchlist_broadcast_fired.clear()
+            self._watchlist_broadcast_retry_at.clear()
+            self._watchlist_broadcast_day = str((rec or {}).get('day') or '')
+            self._set_status(f'🌅 跨日已自动清空昨日静音/观察标记并恢复播报 ({self._watchlist_broadcast_day})')
+        rc = self._model.rowCount()
+        col_idx = next((i for i, (_, k) in enumerate(self._model.columns) if k == 'tdx_sprint_stage'), -1)
+        if rc > 0 and col_idx >= 0:
+            self._model.dataChanged.emit(
+                self._model.index(0, col_idx), self._model.index(rc - 1, col_idx)
+            )
+
+    def _ack_mute_stock(self, code, name=''):
+        try:
+            from ats.alert_notifier import AlertAckManager
+            AlertAckManager.get_instance().ack_mute_today(code, name=name, source='TDX自选监控')
+        except Exception:
+            logger.debug('设置自选股今日静音失败', exc_info=True)
+
+    def _ack_observe_stock(self, row):
+        try:
+            from ats.alert_notifier import AlertAckManager
+            AlertAckManager.get_instance().set_continue_observe(
+                row.get('code', ''),
+                name=row.get('name', ''),
+                kind=str(row.get('tdx_sprint_stage') or ''),
+                source='TDX自选监控',
+                price=float(row.get('price') or 0.0),
+                day_pct=float(row.get('pct') or 0.0),
+            )
+        except Exception:
+            logger.debug('设置自选股继续观察失败', exc_info=True)
+
+    def _ack_unmute_stock(self, code, name=''):
+        try:
+            from ats.alert_notifier import AlertAckManager
+            AlertAckManager.get_instance().unmute_today(code, name=name)
+        except Exception:
+            logger.debug('恢复自选股今日播报失败', exc_info=True)
+
+    def locate_stock_in_table(self, code, auto_popup=False, reason=''):
+        c6 = str(code or '').strip().zfill(6)
+        if not c6:
+            return False
+        for r_i, row in enumerate(self._model.rows):
+            if str(row.get('code') or '').zfill(6) == c6:
+                idx = self._model.index(r_i, 0)
+                self.table.selectionModel().setCurrentIndex(
+                    idx, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                )
+                self.table.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
+                self._set_status(f'🎯 已定位自选股 {row.get("name") or c6} ({c6})')
+                return True
+        return False
+
     def _emit_watchlist_voice_alerts(self, result):
         if (not self.exit_voice_enabled.isChecked()
                 or result.nonstocks or not result.active or not result.rows):
@@ -1002,12 +1103,25 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             except Exception:
                 return
         day = str(result.day)
+        now_ts = time.time()
+        ack_mgr = None
+        try:
+            from ats.alert_notifier import AlertAckManager
+            ack_mgr = AlertAckManager.get_instance()
+        except Exception:
+            ack_mgr = None
         if day != self._watchlist_broadcast_day:
             self._watchlist_broadcast_day = day
             self._watchlist_broadcast_fired.clear()
+            self._watchlist_broadcast_retry_at.clear()
+            if ack_mgr is not None:
+                ack_mgr.roll_day(now_ts)
         events = []
         for row in result.rows:
             if row.get('freshness') != '实时':
+                continue
+            row_td = str(row.get('trade_date') or '')[:10]
+            if row_td and row_td != day:
                 continue
             code = str(row.get('code') or '').strip().zfill(6)
             if not code:
@@ -1021,8 +1135,11 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             v3 = float(row.get('tdx_vwap3') or 0.0)
             v5 = float(row.get('tdx_vwap5') or 0.0)
             gap = float(row.get('tdx_pressure_gap') or 0.0)
+            bc = int(row.get('tdx_break_cnt') or 0)
+            sc = float(row.get('tdx_sprint_score') or 0.0)
             wl_txt = str(row.get('watchlist') or '')
             name = str(row.get('name') or code)
+            is_holding = ('持仓' in wl_txt) or ('099' in wl_txt)
             kind = ''
             p_lbl, p_px, exit_rsn = '3V', v3, ''
             if stage == '🚨破昨低·止损':
@@ -1031,20 +1148,38 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
             elif stage == '⚠️不及预期·出局':
                 kind = 'NEXT_DAY_WEAK_OPEN'
                 exit_rsn = f'低开{op:.2f}元未收复昨收{pc:.2f}元'
-            elif stage.startswith('🔥破3V'):
+            elif stage.startswith('🔥破3V') or stage == '🔥站稳3V':
                 kind = 'EXHAUSTION_3V_BREAK'
                 p_lbl, p_px = ('5V', v5) if v5 > px else ('3V', v3)
-            elif stage == '⚠️3V遇阻·禁追' and (('持仓' in wl_txt) or ('099' in wl_txt)):
+            elif stage in ('⚠️3V遇阻·禁追', '⚠️5V遇阻'):
                 kind = 'EXHAUSTION_PRESSURE_WARN'
-                p_lbl, p_px = '3V', v3
+                p_lbl, p_px = ('5V', v5) if stage == '⚠️5V遇阻' else ('3V', v3)
+            elif stage.startswith('⚡起跑') and bc >= 4 and sc >= 65.0:
+                kind = 'EXHAUSTION_LAUNCH'
+                p_lbl, p_px = ('3V', v3) if v3 > px else ('5V', v5)
             if not kind:
                 continue
+            is_risk = kind in ('NEXT_DAY_BREAK_EXIT', 'NEXT_DAY_WEAK_OPEN', 'EXHAUSTION_PRESSURE_WARN')
             em_key = (day, code, kind)
+            escalation_prefix = ''
+            ack_code = ''
+            if ack_mgr is not None:
+                ack_sup, ack_code, escalation_prefix = ack_mgr.should_suppress(
+                    code, kind=kind, price=px, day_pct=dp, is_risk=is_risk, now_ts=now_ts
+                )
+                if ack_sup:
+                    continue
+                if ack_code in ('OBSERVE_ESCALATED', 'OBSERVE_EXPIRED'):
+                    self._watchlist_broadcast_fired.discard(em_key)
+                    self._watchlist_broadcast_retry_at.pop(em_key, None)
             if em_key in self._watchlist_broadcast_fired:
                 continue
-            self._watchlist_broadcast_fired.add(em_key)
+            retry_at = float(self._watchlist_broadcast_retry_at.get(em_key, 0.0) or 0.0)
+            if retry_at > now_ts:
+                continue
             events.append({
                 'kind': kind,
+                'source': 'TDX自选监控',
                 'code': code,
                 'name': name,
                 'sector': wl_txt or '自选股',
@@ -1061,12 +1196,35 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 'pressure_gap_pct': gap,
                 'stop_px': round(vw * 0.992, 2) if vw > 0 else 0.0,
                 'exit_reason': exit_rsn,
+                'is_holding': is_holding,
+                'is_watched': True,
+                'observe_followup': ack_code if ack_code in ('OBSERVE_ESCALATED', 'OBSERVE_EXPIRED') else '',
+                'observe_prefix': escalation_prefix,
             })
         if events:
             try:
-                broadcaster.process_updates(
+                sent = broadcaster.process_updates(
                     [], [], exhaustion_sprint_events=events, parent=self
                 )
+                if isinstance(sent, list):
+                    sent_keys = {(day, str(r.get('code') or '').zfill(6), str(r.get('kind') or '')) for r in sent if isinstance(r, dict)}
+                    for evt in events:
+                        ek = (day, evt['code'], evt['kind'])
+                        if ek in sent_keys:
+                            self._watchlist_broadcast_fired.add(ek)
+                            self._watchlist_broadcast_retry_at.pop(ek, None)
+                        else:
+                            self._watchlist_broadcast_retry_at[ek] = now_ts + 20.0
+                    if sent_keys:
+                        ack_tip = ''
+                        if ack_mgr is not None:
+                            cnts = ack_mgr.get_summary_counts(now_ts=now_ts)
+                            if cnts['muted'] or cnts['observing']:
+                                ack_tip = f' | 静音{cnts["muted"]} 观察{cnts["observing"]}'
+                        self._set_status(f'{self._status_text} · 播报已发{len(sent_keys)}{ack_tip}')
+                else:
+                    for evt in events:
+                        self._watchlist_broadcast_fired.add((day, evt['code'], evt['kind']))
             except Exception:
                 logger.debug('自选股实时出局/突破语音播报失败', exc_info=True)
 
@@ -1745,6 +1903,20 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         if today != self._day:
             self._day = today
             self._generation += 1
+            self._watchlist_broadcast_fired.clear()
+            self._watchlist_broadcast_retry_at.clear()
+            self._watchlist_broadcast_day = ''
+            try:
+                from ats.alert_notifier import AlertAckManager
+                AlertAckManager.get_instance().roll_day()
+            except Exception:
+                pass
+            rc = self._model.rowCount()
+            col_idx = next((i for i, (_, k) in enumerate(self._model.columns) if k == 'tdx_sprint_stage'), -1)
+            if rc > 0 and col_idx >= 0:
+                self._model.dataChanged.emit(
+                    self._model.index(0, col_idx), self._model.index(rc - 1, col_idx)
+                )
             if not self._has_selection():
                 self._last_result = None
                 self._replace_rows([])
@@ -2299,7 +2471,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                         indicator_age = max(0, current.timestamp() - row['_indicator_ts'])
                         row['_indicator_expires_at'] = min(frame_received_at + max_age,
                                                            monotonic_now + max_age - indicator_age)
-                if not nonstocks and fetcher is not None and any(row['source'] == 'TDX' for row in live_rows):
+                if not nonstocks and any(row.get('freshness') == '实时' for row in live_rows):
                     try:
                         if full_refresh:
                             analytics.history.clear()
@@ -2839,6 +3011,16 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 menu.addAction('全系统重点关注暂不可用').setEnabled(False)
             pin_text = '⭐ 取消自选监控专属置顶' if code in self._model.pinned_codes else '⭐ 设为自选监控专属置顶'
             menu.addAction(f'{pin_text} {target}', lambda: self._toggle_pin(code))
+            try:
+                from ats.alert_notifier import AlertAckManager
+                ack_st = AlertAckManager.get_instance().get_status(code)
+                if ack_st.get('mode') == 'muted':
+                    menu.addAction(f'🔊 恢复今日语音播报 {target}', lambda: self._ack_unmute_stock(code, name))
+                else:
+                    menu.addAction(f'✅ 确认知晓·今日不再播报 {target}', lambda: self._ack_mute_stock(code, name))
+                menu.addAction(f'👀 继续观察（10分钟后或恶化再提醒） {target}', lambda r=dict(row): self._ack_observe_stock(r))
+            except Exception:
+                pass
             menu.addSeparator()
         if sector:
             menu.addAction(f'📊 查看【{sector}】板块成分股明细', lambda: self._open_sector(sector, path))
@@ -3145,6 +3327,12 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
                 table.save_header_state(sync=False)
         restore_on_startup = self.is_open_for_restore() and getattr(self.main_window, '_is_closing', False)
         self._closed = True
+        try:
+            from ats.alert_notifier import AlertAckManager
+            if hasattr(self, '_ack_listener'):
+                AlertAckManager.get_instance().remove_listener(self._ack_listener)
+        except Exception:
+            pass
         self._generation += 1
         self._invalidate_diagnosis()
         self._save_options()

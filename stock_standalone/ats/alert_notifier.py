@@ -21,12 +21,318 @@ def _mute_audio_for_pytest() -> bool:
 logger = logging.getLogger("ats.alert_notifier")
 
 try:
-    from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QFrame, QLabel, QVBoxLayout, QApplication
+    from PyQt6.QtWidgets import QSystemTrayIcon, QMenu, QFrame, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QApplication
     from PyQt6.QtGui import QIcon, QCursor
     from PyQt6.QtCore import QObject, pyqtSignal, Qt, QTimer, QPoint
     HAS_PYQT = True
 except ImportError:
     HAS_PYQT = False
+
+
+class AlertAckManager:
+    """线程安全、按日自动清零的人工确认状态机（「✓ 知晓·今日不报」 / 「👀 继续观察」）。"""
+
+    _instance: Optional["AlertAckManager"] = None
+    _instance_lock = threading.Lock()
+    _SEVERITY_RANK: Dict[str, int] = {
+        "EXHAUSTION_LAUNCH": 1,
+        "EXHAUSTION_3V_BREAK": 2,
+        "MAIN_UPTREND_CHANNEL": 1,
+        "MAIN_UPTREND_PULLBACK": 2,
+        "MAIN_UPTREND_BASE_BREAK": 2,
+        "EXHAUSTION_PRESSURE_WARN": 2,
+        "EBB_EARLY_WARN": 2,
+        "NEXT_DAY_WEAK_OPEN": 3,
+        "EBB_BREAK_WARN": 4,
+        "NEXT_DAY_BREAK_EXIT": 5,
+    }
+
+    @classmethod
+    def get_instance(cls) -> "AlertAckManager":
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    @classmethod
+    def reset_for_test(cls) -> "AlertAckManager":
+        with cls._instance_lock:
+            cls._instance = cls()
+            return cls._instance
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._day: str = time.strftime("%Y-%m-%d")
+        self._states: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._listeners: List[Any] = []
+
+    @staticmethod
+    def _norm_code(code: str) -> str:
+        s = str(code or "").strip().split(".")[0]
+        return s.zfill(6) if s.isdigit() else s
+
+    def roll_day(self, now_ts: Optional[float] = None) -> bool:
+        """显式跨日滚动清理昨日所有静音/继续观察标记，供 24x7 常驻定时器或跨日刷新调用。"""
+        ts = float(now_ts if now_ts is not None else time.time())
+        target_day = time.strftime("%Y-%m-%d", time.localtime(ts))
+        cleared = 0
+        rolled = False
+        with self._lock:
+            if target_day != self._day:
+                cleared = sum(1 for k in self._states if k[0] != target_day)
+                self._day = target_day
+                self._states = {k: v for k, v in self._states.items() if k[0] == target_day}
+                rolled = True
+        if rolled:
+            logger.info("🌅 [ALERT_ACK] 跨日自动清零旧标记: day=%s cleared=%d", target_day, cleared)
+            self._notify_listeners("day_rolled", {"day": target_day, "cleared": cleared})
+        return rolled
+
+    def _roll_day_locked(self, now_ts: float) -> str:
+        day = time.strftime("%Y-%m-%d", time.localtime(now_ts))
+        if day != self._day:
+            self._day = day
+            self._states = {k: v for k, v in self._states.items() if k[0] == day}
+        return day
+
+    def add_listener(self, cb: Any) -> None:
+        if not callable(cb):
+            return
+        with self._lock:
+            if cb not in self._listeners:
+                self._listeners.append(cb)
+
+    def remove_listener(self, cb: Any) -> None:
+        with self._lock:
+            try:
+                self._listeners.remove(cb)
+            except ValueError:
+                pass
+
+    def _notify_listeners(self, event: str, record: Dict[str, Any]) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb(event, dict(record))
+            except Exception:
+                logger.debug("[AlertAckManager] listener error", exc_info=True)
+
+    def ack_mute_today(
+        self,
+        code: str,
+        *,
+        name: str = "",
+        kind: str = "",
+        source: str = "",
+        reason: str = "",
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        c6 = self._norm_code(code)
+        if not c6:
+            return {}
+        with self._lock:
+            day = self._roll_day_locked(ts)
+            rec = {
+                "day": day,
+                "code": c6,
+                "name": str(name or c6),
+                "mode": "muted",
+                "kind": str(kind or ""),
+                "source": str(source or ""),
+                "reason": str(reason or ""),
+                "ts": ts,
+                "until_ts": 0.0,
+                "base_price": 0.0,
+                "base_pct": 0.0,
+                "is_risk": False,
+            }
+            self._states[(day, c6)] = rec
+        logger.info("🔕 [ALERT_ACK] 已确认知晓·今日不再播报: %s (%s) [%s]", rec["name"], c6, rec["kind"] or rec["source"])
+        self._notify_listeners("muted", rec)
+        return dict(rec)
+
+    def set_continue_observe(
+        self,
+        code: str,
+        *,
+        name: str = "",
+        kind: str = "",
+        source: str = "",
+        price: float = 0.0,
+        day_pct: float = 0.0,
+        snooze_sec: float = 600.0,
+        is_risk: Optional[bool] = None,
+        auto_default: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        c6 = self._norm_code(code)
+        if not c6:
+            return {}
+        kind_s = str(kind or "")
+        risk_flag = bool(
+            is_risk
+            if is_risk is not None
+            else (
+                kind_s in ("NEXT_DAY_BREAK_EXIT", "NEXT_DAY_WEAK_OPEN", "EXHAUSTION_PRESSURE_WARN", "EBB_BREAK_WARN", "EBB_EARLY_WARN")
+                or str(source or "") in ("潮汐退潮预警", "跟单清仓预警")
+            )
+        )
+        with self._lock:
+            day = self._roll_day_locked(ts)
+            if auto_default:
+                existing = self._states.get((day, c6))
+                if existing is not None and existing.get("mode") == "muted":
+                    return dict(existing)
+            rec = {
+                "day": day,
+                "code": c6,
+                "name": str(name or c6),
+                "mode": "observing",
+                "kind": kind_s,
+                "source": str(source or ""),
+                "ts": ts,
+                "until_ts": ts + max(30.0, float(snooze_sec)),
+                "base_price": float(price or 0.0),
+                "base_pct": float(day_pct or 0.0),
+                "is_risk": risk_flag,
+                "auto_default": bool(auto_default),
+            }
+            self._states[(day, c6)] = rec
+        if auto_default:
+            logger.info("👀 [ALERT_ACK] 无点击默认进入继续观察(%.0fs): %s (%s) base_px=%.2f base_pct=%+.2f%%", snooze_sec, rec["name"], c6, rec["base_price"], rec["base_pct"])
+        else:
+            logger.info("👀 [ALERT_ACK] 已设为继续观察(%.0fs): %s (%s) base_px=%.2f base_pct=%+.2f%%", snooze_sec, rec["name"], c6, rec["base_price"], rec["base_pct"])
+        self._notify_listeners("observing", rec)
+        return dict(rec)
+
+    def unmute_today(
+        self,
+        code: str,
+        *,
+        name: str = "",
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        c6 = self._norm_code(code)
+        if not c6:
+            return {}
+        with self._lock:
+            day = self._roll_day_locked(ts)
+            old = self._states.pop((day, c6), None)
+        rec = {"day": day, "code": c6, "name": str(name or (old or {}).get("name") or c6), "mode": "", "ts": ts}
+        if old is not None:
+            logger.info("🔊 [ALERT_ACK] 已恢复今日语音播报: %s (%s)", rec["name"], c6)
+            self._notify_listeners("unmuted", rec)
+        return rec
+
+    def should_suppress(
+        self,
+        code: str,
+        *,
+        kind: str = "",
+        price: float = 0.0,
+        day_pct: float = 0.0,
+        is_risk: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, str, str]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        c6 = self._norm_code(code)
+        if not c6:
+            return False, "", ""
+        with self._lock:
+            day = self._roll_day_locked(ts)
+            rec = self._states.get((day, c6))
+            if rec is None:
+                return False, "", ""
+            mode = str(rec.get("mode") or "")
+            if mode == "muted":
+                return True, "USER_ACK_MUTED", ""
+            if mode == "observing":
+                base_kind = str(rec.get("kind") or "")
+                new_kind = str(kind or "")
+                base_rank = int(self._SEVERITY_RANK.get(base_kind, 0))
+                new_rank = int(self._SEVERITY_RANK.get(new_kind, 0))
+                base_px = float(rec.get("base_price") or 0.0)
+                base_pct = float(rec.get("base_pct") or 0.0)
+                cur_px = float(price or 0.0)
+                cur_pct = float(day_pct or 0.0)
+                risk_mode = bool(is_risk or rec.get("is_risk", False))
+                sev_up = (new_rank > base_rank and base_rank > 0) or (
+                    base_kind == "NEXT_DAY_WEAK_OPEN" and new_kind == "NEXT_DAY_BREAK_EXIT"
+                ) or (
+                    base_kind == "EXHAUSTION_LAUNCH" and new_kind == "EXHAUSTION_3V_BREAK"
+                )
+                drop_worse = False
+                if risk_mode:
+                    if (cur_pct != 0.0 or base_pct != 0.0) and cur_pct <= (base_pct - 1.5):
+                        drop_worse = True
+                    elif cur_px > 0.0 and base_px > 0.0 and cur_px <= base_px * 0.985:
+                        drop_worse = True
+                break_stronger = False
+                if not risk_mode and (cur_pct != 0.0 or base_pct != 0.0) and cur_pct >= (base_pct + 2.0):
+                    break_stronger = True
+                if sev_up or drop_worse or break_stronger:
+                    self._states.pop((day, c6), None)
+                    return False, "OBSERVE_ESCALATED", "【继续观察·异动升级】"
+                until_ts = float(rec.get("until_ts") or 0.0)
+                if ts < until_ts:
+                    return True, "USER_OBSERVE_SNOOZE", ""
+                self._states.pop((day, c6), None)
+                return False, "OBSERVE_EXPIRED", "【继续观察·复查提醒】"
+        return False, "", ""
+
+    def get_status(self, code: str, *, now_ts: Optional[float] = None) -> Dict[str, Any]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        c6 = self._norm_code(code)
+        with self._lock:
+            day = self._roll_day_locked(ts)
+            rec = self._states.get((day, c6))
+            if rec is None:
+                return {"mode": "", "label": "", "remain_sec": 0.0, "name": "", "kind": ""}
+            mode = str(rec.get("mode") or "")
+            if mode == "muted":
+                return {
+                    "mode": "muted",
+                    "label": "🔕已确认",
+                    "remain_sec": 0.0,
+                    "name": str(rec.get("name") or c6),
+                    "kind": str(rec.get("kind") or ""),
+                }
+            remain = max(0.0, float(rec.get("until_ts") or 0.0) - ts)
+            if remain <= 0.0:
+                self._states.pop((day, c6), None)
+                return {"mode": "", "label": "", "remain_sec": 0.0, "name": "", "kind": ""}
+            return {
+                "mode": "observing",
+                "label": f"👀观察{int(remain // 60) + 1}m",
+                "remain_sec": remain,
+                "name": str(rec.get("name") or c6),
+                "kind": str(rec.get("kind") or ""),
+            }
+
+    def get_summary_counts(self, *, now_ts: Optional[float] = None) -> Dict[str, int]:
+        ts = float(now_ts if now_ts is not None else time.time())
+        muted = 0
+        observing = 0
+        with self._lock:
+            day = self._roll_day_locked(ts)
+            stale = []
+            for k, rec in self._states.items():
+                if k[0] != day:
+                    continue
+                if rec.get("mode") == "muted":
+                    muted += 1
+                elif rec.get("mode") == "observing":
+                    if ts < float(rec.get("until_ts") or 0.0):
+                        observing += 1
+                    else:
+                        stale.append(k)
+            for k in stale:
+                self._states.pop(k, None)
+        return {"muted": muted, "observing": observing}
 
 
 _active_toasts = set()
@@ -285,7 +591,7 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
     is_ladder = (src_s == "每日天梯") or ("每日天梯" in rsn_s)
     is_hot_sector = (src_s in ("龙头突击", "赛道热榜")) or ("龙头突击" in rsn_s)
     is_tide_catch = (
-        (src_s in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3", "潮汐超跌反攻"))
+        (src_s in ("潮汐捕手", "潮汐板块轮转", "多日捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3", "潮汐超跌反攻", "潮汐主升结构"))
         or ("潮汐影子确认" in rsn_s)
         or ("板块轮转" in rsn_s)
         or ("新主线起势" in rsn_s)
@@ -293,14 +599,22 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
         or ("钟摆率先冒头" in rsn_s)
         or ("钟摆引领冲关" in rsn_s)
         or ("钟摆突发异动" in rsn_s)
+        or ("底转主升" in rsn_s)
+        or ("主升回踩" in rsn_s)
+        or ("通道主升" in rsn_s)
         or ("多日主升" in rsn_s)
         or ("退潮警报" in rsn_s)
         or ("退潮预警" in rsn_s)
         or ("破位退潮" in rsn_s)
     )
+    is_tdx_watchlist = (src_s == "TDX自选监控")
     is_follow_strategy = src_s in ("跟单策略执行", "跟单清仓预警")
 
-    if is_follow_strategy and _cls_name(target_p) != "FollowStrategyManagerDialog":
+    if is_tdx_watchlist and _cls_name(target_p) != "TdxWatchlistDialog":
+        target_p = _find_or_open_dialog(
+            app, "TdxWatchlistDialog", "open_tdx_watchlist", attr_name="tdx_watchlist_dialog"
+        )
+    elif is_follow_strategy and _cls_name(target_p) != "FollowStrategyManagerDialog":
         target_p = _find_or_open_dialog(
             app, "FollowStrategyManagerDialog", "open_follow_strategy_manager", attr_name="_follow_strategy_dlg"
         )
@@ -389,7 +703,20 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
     _custom_pos: Optional[Tuple[int, int]] = None  # 跨屏幕自定义持久化坐标 (全局记忆)
     _target_screen_index: Optional[int] = None
 
-    def __init__(self, title, message, code="", parent=None, source: str = ""):
+    def __init__(
+        self,
+        title,
+        message,
+        code="",
+        parent=None,
+        source: str = "",
+        *,
+        show_ack_actions: bool = False,
+        alert_kind: str = "",
+        price: float = 0.0,
+        day_pct: float = 0.0,
+        stock_name: str = "",
+    ):
         if not HAS_PYQT:
             return
         super().__init__(None) # 使用独立 Tool 浮窗，全屏幕弹出，支持自由跨屏拖动
@@ -403,6 +730,14 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         self.title_text = title
         self.message_text = message
         self.source_text = str(source or "").strip()
+        self.alert_kind = str(alert_kind or "").strip()
+        self.alert_price = float(price or 0.0)
+        self.alert_day_pct = float(day_pct or 0.0)
+        self.stock_name = str(stock_name or self.code).strip()
+        self.show_ack_actions = bool(show_ack_actions and len(self.code) == 6 and self.code.isdigit())
+        self._user_ack_handled = False
+        self.btn_ack_mute = None
+        self.btn_observe = None
         self.setWindowFlags(
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
@@ -470,6 +805,9 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         line_count = str(message).count('\n') + 1
         base_w = max(260, 275) if line_count > 2 else 260
         base_h = max(94, 26 + line_count * 18) if line_count > 2 else 94
+        if self.show_ack_actions:
+            base_w = max(296, base_w)
+            base_h += 32
         self.card_w = int(base_w * scale)
         self.card_h = int(base_h * scale)
         title_f_size = max(11, int(12 * scale))
@@ -489,6 +827,32 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         
         self.layout.addWidget(self.lbl_t)
         self.layout.addWidget(self.lbl_m)
+        if self.show_ack_actions:
+            btn_row = QHBoxLayout()
+            btn_row.setContentsMargins(0, 2, 0, 0)
+            btn_row.setSpacing(6)
+            self.btn_ack_mute = QPushButton("✓ 知晓·今日不报", self)
+            self.btn_ack_mute.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.btn_ack_mute.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_ack_mute.setStyleSheet(
+                "QPushButton { background: #132a2e; color: #5eead4; border: 1px solid #0d9488; "
+                "border-radius: 3px; padding: 3px 8px; font-size: 10px; font-weight: bold; } "
+                "QPushButton:hover { background: #0f766e; color: #ffffff; }"
+            )
+            self.btn_ack_mute.clicked.connect(self._on_ack_mute_clicked)
+            self.btn_observe = QPushButton("👀 继续观察", self)
+            self.btn_observe.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.btn_observe.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_observe.setStyleSheet(
+                "QPushButton { background: #2c2112; color: #fcd34d; border: 1px solid #d97706; "
+                "border-radius: 3px; padding: 3px 8px; font-size: 10px; font-weight: bold; } "
+                "QPushButton:hover { background: #b45309; color: #ffffff; }"
+            )
+            self.btn_observe.clicked.connect(self._on_continue_observe_clicked)
+            btn_row.addWidget(self.btn_ack_mute)
+            btn_row.addWidget(self.btn_observe)
+            btn_row.addStretch(1)
+            self.layout.addLayout(btn_row)
         
         # 100% 纯不透明实色背景 + 1px 霓虹蓝精致高对比边框
         self.setStyleSheet(f"""
@@ -550,13 +914,87 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
         self.lbl_m.setStyleSheet(f"color: #e2e8f0; font-size: {msg_f_size}px; background: transparent; line-height: 1.35;")
         self.resize(self.card_w, self.card_h)
 
+    def apply_default_continue_observe_if_unhandled(self) -> bool:
+        """无点击操作关闭/超时/切换时，默认进入继续观察（绝不覆盖已手动确认知晓的静音状态）。"""
+        if not self.show_ack_actions or self._user_ack_handled:
+            return False
+        self._user_ack_handled = True
+        notifier = AlertNotifier.get_instance() if hasattr(AlertNotifier, 'get_instance') else None
+        if notifier is not None and getattr(notifier, '_shutting_down', False):
+            return False
+        AlertAckManager.get_instance().set_continue_observe(
+            self.code,
+            name=self.stock_name,
+            kind=self.alert_kind,
+            source=self.source_text,
+            price=self.alert_price,
+            day_pct=self.alert_day_pct,
+            auto_default=True,
+        )
+        return True
+
     def closeEvent(self, event):
-        """关闭时主动从强引用池解绑"""
+        """关闭时未手动点击确认则默认进入继续观察，并主动从强引用池解绑。"""
+        self.apply_default_continue_observe_if_unhandled()
         _active_toasts.discard(self)
         super().closeEvent(event)
 
+    def _is_ack_button_hit(self, event) -> bool:
+        try:
+            child = self.childAt(event.position().toPoint())
+            return child is not None and child in (self.btn_ack_mute, self.btn_observe)
+        except Exception:
+            return False
+
+    def _dismiss_toast_and_advance_queue(self, *, stop_speech: bool = True) -> None:
+        try:
+            self.hide()
+            self.close()
+        except Exception:
+            pass
+        notifier = AlertNotifier.get_instance() if hasattr(AlertNotifier, 'get_instance') else None
+        if notifier is not None and getattr(notifier, '_current_toast', None) is self:
+            cur_it = getattr(notifier, '_current_item', None)
+            notifier._current_toast = None
+            notifier._is_busy = False
+            notifier._current_item = None
+            notifier._active_item_token = None
+            notifier._active_voice_token = None
+            notifier._active_market_volume_token = None
+            if stop_speech and isinstance(cur_it, dict) and cur_it.get('type') != 'market_volume':
+                notifier._stop_active_item_speech(cur_it.get('code'))
+            if getattr(notifier, '_notify_queue', None):
+                AlertNotifier._schedule_queue_processing(notifier, 150)
+
+    def _on_ack_mute_clicked(self) -> None:
+        self._user_ack_handled = True
+        AlertAckManager.get_instance().ack_mute_today(
+            self.code,
+            name=self.stock_name,
+            kind=self.alert_kind,
+            source=self.source_text,
+            reason=self.message_text,
+        )
+        self._dismiss_toast_and_advance_queue(stop_speech=True)
+
+    def _on_continue_observe_clicked(self) -> None:
+        self._user_ack_handled = True
+        AlertAckManager.get_instance().set_continue_observe(
+            self.code,
+            name=self.stock_name,
+            kind=self.alert_kind,
+            source=self.source_text,
+            price=self.alert_price,
+            day_pct=self.alert_day_pct,
+            auto_default=False,
+        )
+        self._dismiss_toast_and_advance_queue(stop_speech=True)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._is_ack_button_hit(event):
+                event.accept()
+                return
             self._press_pos = event.globalPosition().toPoint()
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self._is_dragging = False
@@ -580,6 +1018,9 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._is_ack_button_hit(event):
+                event.accept()
+                return
             if self._is_dragging:
                 # 用户完成了跨屏幕拖拽：记录自定义坐标并原子落盘持久化，后续所有通知均在此时拖动的新屏幕位置弹出！
                 InAppToastWidget._custom_pos = (self.x(), self.y())
@@ -600,7 +1041,8 @@ class InAppToastWidget(QFrame if HAS_PYQT else object):
             reason = getattr(self, 'message_text', '')
             source = getattr(self, 'source_text', '')
 
-            # 🛡️ Toast 已配置 WindowDoesNotAcceptFocus，不会抢占/回落焦点；先关闭自身并释放队列，20ms 后激活目标详情窗口
+            # 纯单击卡片主体跳转定位：若用户未点「知晓·今日不报」，先默认进入继续观察
+            self.apply_default_continue_observe_if_unhandled()
             try:
                 self.hide()
                 self.close()
@@ -775,14 +1217,16 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         logger.info(f"💬 [ALERT_NOTIFIER] 全局桌面弹窗通知已{'开启' if enabled else '关闭'}")
 
     def _reset_daily_state_if_needed(self, now_ts: Optional[float] = None) -> None:
-        """跨交易日/自然日自动清空观察层与单股冷却字典，避免陈旧状态跨日残留。"""
-        day = time.strftime("%Y-%m-%d", time.localtime(now_ts if now_ts is not None else time.time()))
+        """跨交易日/自然日自动清空观察层、单股冷却字典与人工确认状态，避免陈旧状态跨日残留。"""
+        ts = float(now_ts if now_ts is not None else time.time())
+        day = time.strftime("%Y-%m-%d", time.localtime(ts))
         with self._queue_lock:
             if getattr(self, "_state_day", None) != day:
                 self._state_day = day
                 self._observer_alert_state.clear()
                 self._stock_alert_state.clear()
                 self._last_alert_ts.clear()
+        AlertAckManager.get_instance().roll_day(ts)
 
     def _stop_active_item_speech(self, key: Optional[str] = None) -> None:
         """尝试中断当前非受保护条目的朗读（绝不强建未初始化的 AlertManager 单例）。"""
@@ -801,7 +1245,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         source_str = str(item.get('source') or '').strip()
         reason_str = str(item.get('reason') or '')
         if source_str in ('潮汐退潮预警', '跟单清仓预警') or any(
-            kw in reason_str for kw in ('退潮警报', '退潮预警', '退潮破位', '去弱淘汰', '破位退潮', '尾仓必清', '硬止损清仓')
+            kw in reason_str for kw in ('退潮警报', '退潮预警', '退潮破位', '去弱淘汰', '破位退潮', '尾仓必清', '硬止损清仓', '次日不及预期', '破位止损', '遇阻警示')
         ):
             return 'EBB_RISK'
         if any(kw in reason_str for kw in ('强度热榜持续播报', '每日强度跟踪')):
@@ -912,6 +1356,9 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._active_market_volume_token = None
         if self._current_toast:
             try:
+                fn_def = getattr(self._current_toast, 'apply_default_continue_observe_if_unhandled', None)
+                if callable(fn_def):
+                    fn_def()
                 self._current_toast.close()
             except Exception:
                 pass
@@ -1596,17 +2043,48 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         if hasattr(self, '_reset_daily_state_if_needed'):
             self._reset_daily_state_if_needed(now)
 
+        compact_detail = self._build_compact_alert_detail(telemetry)
+        tel_price = float((telemetry or {}).get("price") or 0.0) if isinstance(telemetry, dict) else 0.0
+        tel_pct = float((telemetry or {}).get("day_pct") or 0.0) if isinstance(telemetry, dict) else 0.0
+        tel_kind = str((telemetry or {}).get("alert_kind") or (telemetry or {}).get("kind") or "").strip()
+        tel_observe = str((telemetry or {}).get("observe_followup") or "").strip()
+
+        # 人工确认门禁：「✓ 知晓·今日不报」 / 「👀 继续观察」（群体/板块大类与强制测试不拦截）
+        is_group_msg = any(kw in reason_str for kw in ("主线退潮", "主线批量退潮", "群体退潮", "板块轮转", "新主线起势"))
+        is_risk_hint = source in ("潮汐退潮预警", "跟单清仓预警") or any(
+            kw in reason_str for kw in ("退潮破位", "高位退潮", "破位止损", "买错立斩", "高潮平仓", "顶部风险", "尾仓必清", "次日不及预期", "遇阻警示", "反抽减仓")
+        )
+        if not is_force and not is_group_msg and len(code_str) == 6 and code_str.isdigit():
+            ack_sup, ack_code, ack_prefix = AlertAckManager.get_instance().should_suppress(
+                code_str,
+                kind=tel_kind or source,
+                price=tel_price,
+                day_pct=tel_pct,
+                is_risk=is_risk_hint,
+                now_ts=now,
+            )
+            if ack_sup:
+                self._bump_reject_telemetry(ack_code.lower())
+                self._record_alert_event(
+                    {
+                        'code': code_str, 'name': name, 'reason': reason_str,
+                        'score': score, 'source': source, 'ts': now,
+                        'price': tel_price, 'day_pct': tel_pct,
+                    },
+                    ack_code,
+                )
+                return False
+            if ack_prefix and ack_prefix not in reason_str:
+                reason_str = f"{ack_prefix}{reason_str}"
+
         # 兜底总闸口：所有未经上游 SignalConvergenceHub 评估的直连个股信号统一经中枢收敛（pre_converged=True 防双重扣减）
         in_pytest_flag = bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
         run_fallback_hub = (
             not is_force
             and not pre_converged
             and (not in_pytest_flag or bool(getattr(self, "_enable_convergence_gate_in_test", False)))
-            and not any(kw in reason_str for kw in ("主线退潮", "主线批量退潮", "群体退潮", "板块轮转", "新主线起势"))
+            and not is_group_msg
         )
-        compact_detail = self._build_compact_alert_detail(telemetry)
-        tel_price = float((telemetry or {}).get("price") or 0.0) if isinstance(telemetry, dict) else 0.0
-        tel_pct = float((telemetry or {}).get("day_pct") or 0.0) if isinstance(telemetry, dict) else 0.0
         if run_fallback_hub:
             try:
                 from ats.signal_convergence_hub import (
@@ -1709,6 +2187,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 item['day_pct'] = tel_pct
             if compact_detail:
                 item['detail'] = compact_detail
+            if tel_kind:
+                item['alert_kind'] = tel_kind
             prio_rank = AlertNotifier._compute_priority_rank(item)
             item['_prio_rank'] = prio_rank
             obs_key = AlertNotifier._dedup_key_for_item(item)
@@ -1733,7 +2213,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                     self._record_alert_event(item, "THROTTLED")
                     logger.debug(f"🔇 [ALERT_NOTIFY] 队列已积压且为低优观察信号，静默跳过: [{code_str} | {name}]")
                     return False
-                if obs_st is not None:
+                if obs_st is not None and tel_observe not in ("OBSERVE_ESCALATED", "OBSERVE_EXPIRED"):
                     obs_cd = 180.0 if prio_rank <= 2 else 300.0
                     last_obs_ts = float(obs_st.get('ts', 0.0))
                     last_obs_rank = int(obs_st.get('prio_rank', 4))
@@ -2038,7 +2518,9 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         name_str = str(item.get('name') or '')
         if any(kw in reason_str or kw in name_str for kw in ('主线批量退潮', '主线退潮', '群体退潮')):
             return 'MACRO_EBB'
-        if source_str == '潮汐退潮预警' or any(kw in reason_str for kw in ('退潮破位', '高位退潮', '破位止损', '买错立斩', '高潮平仓', '遇阻警示', '严禁追高', '止盈防守', '次日不及预期', '反抽减仓', '坚决止损')):
+        if source_str in ('潮汐退潮预警', 'TDX自选监控') or any(kw in reason_str for kw in ('退潮破位', '高位退潮', '破位止损', '买错立斩', '高潮平仓', '遇阻警示', '严禁追高', '止盈防守', '次日不及预期', '反抽减仓', '坚决止损')):
+            if source_str == 'TDX自选监控' and not any(kw in reason_str for kw in ('破位', '止损', '出局', '不及预期', '遇阻', '严禁追高', '反抽减仓')):
+                return 'STOCK_BUY'
             return 'STOCK_RISK'
         return 'STOCK_BUY'
 
@@ -2428,12 +2910,39 @@ class AlertNotifier(QObject if HAS_PYQT else object):
 
         # 1. 弹出右下角 Toast 卡片 (受 is_toast_enabled 控制)
         toast_success = False
+        _is_group_toast = any(kw in reason for kw in ("主线退潮", "主线批量退潮", "群体退潮", "板块轮转", "新主线起势"))
+        _show_ack = bool(
+            (not _is_group_toast)
+            and len(code_str) == 6
+            and code_str.isdigit()
+            and (
+                source in ("TDX自选监控", "潮汐超跌反攻", "潮汐主升结构", "潮汐退潮预警", "潮汐捕手", "多日捕手", "潮汐钟摆V3")
+                or bool(item.get("alert_only", False))
+            )
+        )
         if self.is_toast_enabled() and HAS_PYQT and QApplication.instance():
             try:
                 self._current_toast = InAppToastWidget(
-                    title, message, code=code_str, parent=parent, source=source
+                    title,
+                    message,
+                    code=code_str,
+                    parent=parent,
+                    source=source,
+                    show_ack_actions=_show_ack,
+                    alert_kind=str(item.get('alert_kind') or source or ''),
+                    price=float(item.get('price') or 0.0),
+                    day_pct=float(item.get('day_pct') or 0.0),
+                    stock_name=name,
                 )
                 toast_success = True
+            except TypeError:
+                try:
+                    self._current_toast = InAppToastWidget(
+                        title, message, code=code_str, parent=parent, source=source
+                    )
+                    toast_success = True
+                except Exception as e_toast:
+                    logger.warning(f"InAppToastWidget failed: {e_toast}")
             except Exception as e_toast:
                 logger.warning(f"InAppToastWidget failed: {e_toast}")
 
@@ -2453,7 +2962,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 logger.warning(f"ShowMessage failed: {e}")
 
         # 3. 触发语音播报 (受 is_voice_enabled 控制)
-        if "过热未加速" in reason or "出局" in reason:
+        if "过热未加速" in reason or ("出局" in reason and source not in ("TDX自选监控", "潮汐超跌反攻", "潮汐主升结构")):
             voice_text = f"过热未加速出局警报，{name}，防退潮补跌主动出局"
         elif "连杀小企稳" in reason or "高开加速" in reason:
             voice_text = f"连杀企稳高开加速买点，{name}，反转起爆"
@@ -2485,7 +2994,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             voice_text = f"新股回踩启动买点，{name}，均线支撑不破"
         elif "高潮平仓" in reason:
             voice_text = f"极端高潮平仓警报，{name}，天量滞涨冲顶锁定胜果"
-        elif "破位止损" in reason or "买错立斩" in reason:
+        elif ("破位止损" in reason or "买错立斩" in reason) and source not in ("TDX自选监控", "潮汐超跌反攻", "潮汐主升结构"):
             voice_text = f"破位止损警报，{name}，跌破生命线买错立斩"
         elif "双加速" in reason:
             voice_text = f"双加速买点，{name}，跳空光脚加速"
@@ -2498,7 +3007,7 @@ class AlertNotifier(QObject if HAS_PYQT else object):
             or (source == "潮汐捕手" and ("观察带" in reason or "失效<" in reason or "回放测试" in reason))
         ):
             voice_text = _format_tide_voice_text(name, reason)
-        elif source in ("潮汐板块轮转", "多日捕手", "潮汐捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3", "潮汐超跌反攻"):
+        elif source in ("潮汐板块轮转", "多日捕手", "潮汐捕手", "潮汐退潮预警", "潮汐生态接替", "潮汐钟摆V3", "潮汐超跌反攻", "潮汐主升结构", "TDX自选监控"):
             # 捕手多日跟踪、强度热榜轮播、板块轮转与后半场退潮预警：全中文自然语言播报，彻底清洗 G0~G4 / 下划线 / 英文字符
             txt = str(reason or "")
             for k_g, v_g in (
@@ -2526,6 +3035,8 @@ class AlertNotifier(QObject if HAS_PYQT else object):
                 "多日主升", "去弱淘汰预警",
                 "第一时间挖掘", "多维共振升级", "每日强度跟踪", "强度热榜持续播报",
                 "主线退潮警报", "主线批量退潮警报", "主线群体退潮警报", "高位退潮预警", "退潮破位警报",
+                "次日不及预期破位止损", "次日不及预期预警", "超跌反攻起跑", "超跌放量破3V加速", "超跌反攻遇阻警示",
+                "底转主升", "主升回踩", "通道主升", "自选", "继续观察",
             )
             if any(txt.startswith(h) for h in _KNOWN_HEADS):
                 voice_text = txt
@@ -2664,6 +3175,9 @@ class AlertNotifier(QObject if HAS_PYQT else object):
         self._active_market_volume_token = None
         if self._current_toast:
             try:
+                fn_def = getattr(self._current_toast, 'apply_default_continue_observe_if_unhandled', None)
+                if callable(fn_def):
+                    fn_def()
                 self._current_toast.close()
             except Exception:
                 pass

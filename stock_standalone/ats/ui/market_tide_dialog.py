@@ -5491,6 +5491,7 @@ class MarketTideDialog(QDialog):
             and (
                 (hasattr(stock_catch, 'v3_pendulum_button') and stock_catch.v3_pendulum_button.isChecked())
                 or (hasattr(stock_catch, 'exhaustion_sprint_button') and stock_catch.exhaustion_sprint_button.isChecked())
+                or (hasattr(stock_catch, 'main_uptrend_button') and stock_catch.main_uptrend_button.isChecked())
             )
         ):
             model = view.model()
@@ -7328,6 +7329,7 @@ class MarketTideDialog(QDialog):
                         ecology_handoff_events=align_res.get('ecology_handoff_events', ()),
                         v3_kinetic_events=align_res.get('v3_kinetic_events', ()),
                         exhaustion_sprint_events=align_res.get('exhaustion_sprint_events', ()),
+                        main_uptrend_events=align_res.get('main_uptrend_events', ()),
                         parent=self,
                     )
                     bc.tick_hot_rank_broadcast(align_eng, parent=self)

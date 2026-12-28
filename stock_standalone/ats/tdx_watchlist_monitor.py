@@ -907,18 +907,23 @@ class WatchlistAnalytics:
         budget = 3
         monotonic_now = monotonic()
         # Give missing data on later stocks a chance if the shared connection is slow.
-        tdx_rows = sorted((row for row in rows if row['source'] == 'TDX'),
-                          key=lambda row: self.last_request.get(row['code'], 0))
-        for row in tdx_rows:
+        target_rows = sorted(
+            (row for row in rows if row.get('source') == 'TDX' or row.get('freshness') == '实时'),
+            key=lambda row: (0 if row.get('source') == 'TDX' else 1, self.last_request.get(row['code'], 0)),
+        )
+        for row in target_rows:
             if cancelled():
                 return
             code = row['code']
+            is_tdx = (row.get('source') == 'TDX')
             context = self.history.get(code)
             ready = monotonic_now >= self.retries.get(code, -30) + 30
             try:
                 if context is None and previous_day and ready:
                     context = _wave_context(_read_local_daily(code, 24), previous_day)
-                    if context is None and budget and hasattr(fetcher, 'fetch_kline_bars'):
+                    if context is None:
+                        context = self._context_from_catcher_cache(code, day, previous_day)
+                    if context is None and is_tdx and budget and hasattr(fetcher, 'fetch_kline_bars'):
                         budget -= 1
                         self.last_request[code] = monotonic()
                         daily = fetcher.fetch_kline_bars(code, 'day', count=24, source='tdx',
@@ -933,19 +938,103 @@ class WatchlistAnalytics:
                 self.retries[code] = monotonic_now
             if context is not None:
                 row['tdx_main_wave'] = classify(context, row['price'], row['pct']) == MAIN_WAVE
-            row['tdx_structure'] = ('待历史' if context is None else '主升浪' if row['tdx_main_wave'] else '未形成')
+            row['tdx_structure'] = ('待历史' if context is None else '主升浪' if row.get('tdx_main_wave') else '未形成')
 
-            try:
-                baseline, used_request = self._velocity_base(row, fetcher, mode, budget > 0)
-                budget -= int(used_request)
-            except (OSError, TypeError, ValueError):
-                logger.debug('读取 %s 涨速基准失败', code, exc_info=True)
-                baseline = None
-            if baseline is not None:
-                row['tdx_velocity_pct'] = round((row['price'] - baseline) / row['last_close'] * 100, 2)
+            if is_tdx and fetcher is not None:
+                try:
+                    baseline, used_request = self._velocity_base(row, fetcher, mode, budget > 0)
+                    budget -= int(used_request)
+                except (OSError, TypeError, ValueError):
+                    logger.debug('读取 %s 涨速基准失败', code, exc_info=True)
+                    baseline = None
+                if baseline is not None:
+                    row['tdx_velocity_pct'] = round((row['price'] - baseline) / row['last_close'] * 100, 2)
 
-            # 实时量价空间 × 3V/5V 压力防套牢赛马指标（零额外网络 IO）
+            # 实时量价空间 × 3V/5V 压力防套牢赛马指标（零额外网络 IO，同时覆盖 TDX 与 IPC 实时行）
             self._enrich_sprint_metrics(row, context, now)
+
+    @staticmethod
+    def _context_from_catcher_cache(code, day, previous_day):
+        """零 IO 从已加载的 CatcherAlignmentEngine 内存缓存读取 3V/5V/MA/昨低上下文。"""
+        try:
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            eng = getattr(CatcherAlignmentEngine, '_instance', None)
+            if eng is None:
+                return None
+            c6 = str(code or '').strip().zfill(6)
+            out = {}
+            dpm = getattr(eng, '_v3_dpm', None)
+            if dpm is not None and getattr(eng, '_v3_dpm_day', '') == day:
+                src_d = str(getattr(dpm, 'source_last_date', '') or '')[:10]
+                if not previous_day or (src_d and src_d >= previous_day):
+                    idx = getattr(eng, '_v3_dpm_code_idx', {}).get(c6, -1)
+                    if idx >= 0:
+                        pc = float(dpm.prev_close[idx])
+                        ph = float(dpm.prev_high[idx])
+                        pl = float(dpm.prev_low[idx])
+                        if math.isfinite(pc) and pc > 0:
+                            out.update(
+                                ma5=float(dpm.ma5_prev[idx]),
+                                ma10=float(dpm.ma10_prev[idx]),
+                                ma20=float(dpm.ma20_prev[idx]),
+                                ret20d=0.0,
+                                days_since_high=99,
+                                last_high=ph if math.isfinite(ph) and ph > 0 else pc,
+                                last_low=pl if math.isfinite(pl) and pl > 0 else pc,
+                                prev2_amt=float(dpm.hist_pv_2[idx]),
+                                prev2_vol=float(dpm.hist_vol_2[idx]),
+                                prev4_amt=float(dpm.hist_pv_4[idx]),
+                                prev4_vol=float(dpm.hist_vol_4[idx]),
+                                prev9_amt=float(dpm.hist_pv_19[idx]) * (9.0 / 19.0) if float(dpm.hist_vol_19[idx]) > 0 else 0.0,
+                                prev9_vol=float(dpm.hist_vol_19[idx]) * (9.0 / 19.0) if float(dpm.hist_vol_19[idx]) > 0 else 0.0,
+                            )
+            ex_ctx = getattr(eng, '_exhaustion_ctx', None)
+            if ex_ctx is not None and getattr(eng, '_exhaustion_ctx_day', '') == day:
+                src_d = str(getattr(ex_ctx, 'source_last_date', '') or '')[:10]
+                if not previous_day or (src_d and src_d >= previous_day):
+                    try:
+                        ex_i = ex_ctx.codes.index(c6)
+                    except ValueError:
+                        ex_i = -1
+                    if ex_i >= 0:
+                        pc_e = float(ex_ctx.prev_close[ex_i])
+                        if math.isfinite(pc_e) and pc_e > 0:
+                            v3_e = float(ex_ctx.vwap_3d[ex_i])
+                            v5_e = float(ex_ctx.vwap_5d[ex_i])
+                            v10_e = float(ex_ctx.vwap_10d[ex_i])
+                            r5_e = float(ex_ctx.ret5d[ex_i])
+                            out.setdefault('ma5', pc_e)
+                            out.setdefault('ma10', pc_e)
+                            out.setdefault('ma20', pc_e)
+                            out.setdefault('ret20d', 0.0)
+                            out.setdefault('days_since_high', 99)
+                            out.setdefault('last_high', float(ex_ctx.prev_high[ex_i]) if math.isfinite(float(ex_ctx.prev_high[ex_i])) else pc_e)
+                            out.setdefault('last_low', float(ex_ctx.prev_low[ex_i]) if math.isfinite(float(ex_ctx.prev_low[ex_i])) else pc_e)
+                            if math.isfinite(v3_e) and v3_e > 0:
+                                out['vwap_3d_prev'] = v3_e
+                            if math.isfinite(v5_e) and v5_e > 0:
+                                out['vwap_5d_prev'] = v5_e
+                            if math.isfinite(v10_e) and v10_e > 0:
+                                out['vwap_10d_prev'] = v10_e
+                            if math.isfinite(r5_e):
+                                out['ret5d'] = r5_e
+                            out['exhaustion_ok'] = bool(ex_ctx.exhaustion_ok[ex_i])
+            if not out:
+                return None
+            out.setdefault('vwap_3d_prev', out.get('last_high', 0.0))
+            out.setdefault('vwap_5d_prev', out.get('ma5', 0.0))
+            out.setdefault('vwap_10d_prev', out.get('ma10', 0.0))
+            out.setdefault('ret5d', 0.0)
+            out.setdefault('exhaustion_ok', False)
+            out.setdefault('prev2_amt', 0.0)
+            out.setdefault('prev2_vol', 0.0)
+            out.setdefault('prev4_amt', 0.0)
+            out.setdefault('prev4_vol', 0.0)
+            out.setdefault('prev9_amt', 0.0)
+            out.setdefault('prev9_vol', 0.0)
+            return out
+        except Exception:
+            return None
 
     def _enrich_sprint_metrics(self, row, context, now):
         code = row['code']

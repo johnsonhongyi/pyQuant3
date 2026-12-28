@@ -60,6 +60,7 @@ class CatcherBroadcaster:
         self._last_ecology_cd: Dict[str, float] = {}
         self._last_v3_kinetic_cd: Dict[Tuple[str, str], float] = {}
         self._last_exhaustion_cd: Dict[Tuple[str, str], float] = {}
+        self._last_main_uptrend_cd: Dict[Tuple[str, str], float] = {}
         self._channel_counts: Dict[str, int] = {}
         self._last_non_p0_dispatch_ts: float = 0.0
         self._last_any_dispatch_ts: float = 0.0
@@ -81,6 +82,9 @@ class CatcherBroadcaster:
     @staticmethod
     def _voice_enabled_for(source: str) -> bool:
         try:
+            if source == "TDX自选监控":
+                from ats.fusion.tide_exhaustion_sprint import is_watchlist_exit_voice_enabled
+                return bool(is_watchlist_exit_voice_enabled())
             if source == "梯度热榜":
                 from ats.ui.fusion_ladder_dialog import is_hot_pool_notification_enabled
                 return bool(is_hot_pool_notification_enabled())
@@ -100,6 +104,7 @@ class CatcherBroadcaster:
             self._last_ecology_cd.clear()
             self._last_v3_kinetic_cd.clear()
             self._last_exhaustion_cd.clear()
+            self._last_main_uptrend_cd.clear()
             self._channel_counts.clear()
             self._last_non_p0_dispatch_ts = 0.0
             self._last_any_dispatch_ts = 0.0
@@ -209,6 +214,7 @@ class CatcherBroadcaster:
         ecology_handoff_events: Optional[List[Dict[str, Any]]] = None,
         v3_kinetic_events: Optional[List[Dict[str, Any]]] = None,
         exhaustion_sprint_events: Optional[List[Dict[str, Any]]] = None,
+        main_uptrend_events: Optional[List[Dict[str, Any]]] = None,
         now: Optional[float] = None,
         parent: Any = None,
         is_force: bool = False,
@@ -679,12 +685,9 @@ class CatcherBroadcaster:
                 ex_kind = str(ex_evt.get("kind") or "")
                 if not ex_code or ex_kind not in _EX_KINDS:
                     continue
-                last_excd = self._last_exhaustion_cd.get((ex_code, ex_kind), 0.0)
-                if (now_ts - last_excd) < 900.0 and not is_force:
-                    self._bump_suppressed(ex_kind)
-                    continue
                 ex_name = str(ex_evt.get("name") or ex_code)
                 ex_sec = str(ex_evt.get("sector") or "独立")
+                ex_source = str(ex_evt.get("source") or "潮汐超跌反攻").strip() or "潮汐超跌反攻"
                 broken_cn = str(ex_evt.get("broken_cn") or "日V")
                 vr_v = float(ex_evt.get("vol_ratio") or 1.0)
                 v3_v = float(ex_evt.get("vwap_3d") or 0.0)
@@ -692,6 +695,34 @@ class CatcherBroadcaster:
                 p_px = float(ex_evt.get("pressure_px") or 0.0)
                 p_gap = float(ex_evt.get("pressure_gap_pct") or 0.0)
                 stop_px = float(ex_evt.get("stop_px") or 0.0)
+                obs_fu = str(ex_evt.get("observe_followup") or "").strip()
+                obs_pref = str(ex_evt.get("observe_prefix") or "").strip()
+                if not obs_fu and ex_source == "TDX自选监控" and not is_force:
+                    try:
+                        from ats.alert_notifier import AlertAckManager
+                        is_risk_ex = ex_kind in ("NEXT_DAY_BREAK_EXIT", "NEXT_DAY_WEAK_OPEN", "EXHAUSTION_PRESSURE_WARN")
+                        ack_sup, _ack_code, _ack_prefix = AlertAckManager.get_instance().should_suppress(
+                            ex_code,
+                            kind=ex_kind,
+                            price=float(ex_evt.get("price") or 0.0),
+                            day_pct=float(ex_evt.get("day_pct") or 0.0),
+                            is_risk=is_risk_ex,
+                            now_ts=now_ts,
+                        )
+                        if ack_sup:
+                            self._bump_suppressed("USER_ACK")
+                            continue
+                        if _ack_code in ("OBSERVE_ESCALATED", "OBSERVE_EXPIRED"):
+                            obs_fu = _ack_code
+                            obs_pref = _ack_prefix
+                    except Exception:
+                        pass
+                is_obs_followup = obs_fu in ("OBSERVE_ESCALATED", "OBSERVE_EXPIRED")
+                last_excd = self._last_exhaustion_cd.get((ex_code, ex_kind), 0.0)
+                if not is_obs_followup and (now_ts - last_excd) < 900.0 and not is_force:
+                    self._bump_suppressed(ex_kind)
+                    continue
+                ack_prefix = obs_pref
                 if ex_kind == "NEXT_DAY_BREAK_EXIT":
                     head_cn = "次日破位止损"
                     ex_rsn = str(ex_evt.get("exit_reason") or "击穿关键防守")
@@ -732,6 +763,18 @@ class CatcherBroadcaster:
                         f"严禁追高，注意止盈防守{stop_px:.2f}元 | 仅供人工观察"
                     )
                     sc_val, tier_r, is_ebb_f = 90.0, 1, True
+                if ack_prefix and ack_prefix not in reason:
+                    reason = f"{ack_prefix}{reason}"
+                ex_is_holding = (
+                    bool(ex_evt["is_holding"])
+                    if "is_holding" in ex_evt
+                    else (ex_kind in ("NEXT_DAY_BREAK_EXIT", "NEXT_DAY_WEAK_OPEN"))
+                )
+                ex_is_watched = (
+                    bool(ex_evt["is_watched"])
+                    if "is_watched" in ex_evt
+                    else (ex_kind in ("NEXT_DAY_BREAK_EXIT", "NEXT_DAY_WEAK_OPEN", "EXHAUSTION_PRESSURE_WARN") or ex_source == "TDX自选监控")
+                )
                 candidates.append((
                     tier_r, -3 if tier_r <= 1 else -2, 0, -sc_val, 0.0,
                     {
@@ -740,7 +783,7 @@ class CatcherBroadcaster:
                         "name": ex_name,
                         "reason": reason,
                         "score": sc_val,
-                        "source": "潮汐超跌反攻",
+                        "source": ex_source,
                         "win_rate": head_cn,
                         "is_high_priority": (tier_r <= 1),
                         "is_ebb": is_ebb_f,
@@ -749,8 +792,72 @@ class CatcherBroadcaster:
                         "day_pct": float(ex_evt.get("day_pct") or 0.0),
                         "vol_ratio": float(ex_evt.get("vol_ratio") or 0.0),
                         "sector": ex_sec,
-                        "is_holding": ex_kind in ("NEXT_DAY_BREAK_EXIT", "NEXT_DAY_WEAK_OPEN"),
-                        "is_watched": ex_kind in ("NEXT_DAY_BREAK_EXIT", "NEXT_DAY_WEAK_OPEN", "EXHAUSTION_PRESSURE_WARN"),
+                        "is_holding": ex_is_holding,
+                        "is_watched": ex_is_watched,
+                        "observe_followup": obs_fu,
+                        "mark_ledger": False,
+                    },
+                ))
+
+            # 2.7 日线「📈主升结构」独立长周期趋势通道（与超短钟摆/超跌反攻彻底区隔）
+            _MU_KINDS = ("MAIN_UPTREND_BASE_BREAK", "MAIN_UPTREND_PULLBACK", "MAIN_UPTREND_CHANNEL")
+            for mu_evt in (main_uptrend_events or ()):
+                if is_post_close:
+                    continue
+                mu_code = str(mu_evt.get("code") or "").zfill(6)
+                mu_kind = str(mu_evt.get("kind") or "")
+                if not mu_code or mu_kind not in _MU_KINDS:
+                    continue
+                last_mucd = self._last_main_uptrend_cd.get((mu_code, mu_kind), 0.0)
+                if (now_ts - last_mucd) < 1200.0 and not is_force:
+                    self._bump_suppressed(mu_kind)
+                    continue
+                mu_name = str(mu_evt.get("name") or mu_code)
+                mu_sec = str(mu_evt.get("sector") or "主线趋势")
+                mu_slp = float(mu_evt.get("ma20_slope5") or 0.0)
+                mu_r2 = float(mu_evt.get("trend_r2") or 0.0)
+                mu_stop = float(mu_evt.get("stop_px") or 0.0)
+                mu_tp1 = float(mu_evt.get("tp1_px") or 0.0)
+                if mu_kind == "MAIN_UPTREND_BASE_BREAK":
+                    head_cn = "底转主升"
+                    reason = (
+                        f"底转主升突破，{mu_name}({mu_code})，{mu_sec}，"
+                        f"底部均线粘合放量拐头，防守{mu_stop:.2f}元，目标{mu_tp1:.2f}元 | 仅供人工观察"
+                    )
+                    sc_val, tier_r = 90.0, 2
+                elif mu_kind == "MAIN_UPTREND_PULLBACK":
+                    head_cn = "主升回踩"
+                    reason = (
+                        f"主升回踩低吸，{mu_name}({mu_code})，{mu_sec}，"
+                        f"20日线斜率{mu_slp:+.1f}%，趋势度{mu_r2:.2f}，守位{mu_stop:.2f}元 | 仅供人工观察"
+                    )
+                    sc_val, tier_r = 91.0, 1
+                else:
+                    head_cn = "通道主升"
+                    reason = (
+                        f"通道主升延续，{mu_name}({mu_code})，{mu_sec}，"
+                        f"多头通道稳健斜率{mu_slp:+.1f}%，守位{mu_stop:.2f}元 | 仅供人工观察"
+                    )
+                    sc_val, tier_r = 86.0, 2
+                candidates.append((
+                    tier_r, -3 if tier_r <= 1 else -2, 0, -sc_val, 0.0,
+                    {
+                        "kind": mu_kind,
+                        "code": mu_code,
+                        "name": mu_name,
+                        "reason": reason,
+                        "score": sc_val,
+                        "source": "潮汐主升结构",
+                        "win_rate": head_cn,
+                        "is_high_priority": (tier_r <= 1),
+                        "is_ebb": False,
+                        "vwap_bias": float(mu_evt.get("vwap_bias") or 0.0),
+                        "price": float(mu_evt.get("price") or 0.0),
+                        "day_pct": float(mu_evt.get("day_pct") or 0.0),
+                        "vol_ratio": float(mu_evt.get("vol_ratio") or 0.0),
+                        "sector": mu_sec,
+                        "is_holding": False,
+                        "is_watched": True,
                         "mark_ledger": False,
                     },
                 ))
@@ -761,6 +868,7 @@ class CatcherBroadcaster:
                 non_p0_cooldown_ok = is_force or ((now_ts - self._last_non_p0_dispatch_ts) >= 15.0)
                 max_batch = len(candidates) if is_force else 2
                 dispatched_non_p0 = 0
+                dispatched_wl_p0 = 0
                 ebb_break_dispatched = 0
                 evict_dispatched = 0
                 early_ebb_dispatched = 0
@@ -769,6 +877,7 @@ class CatcherBroadcaster:
                     kind = payload["kind"]
                     p_key = (payload["code"], kind)
                     is_buy_cand = (tier_r in (1, 2)) and (kind in ("FIRST_CATCH", "GRADIENT_UPGRADE", "MULTIDAY_CONTINUE"))
+                    is_wl_urgent = (payload.get("source") == "TDX自选监控" and tier_r <= 1)
                     if not is_force:
                         last_rej_ts = self._last_reject_backoff.get(p_key, 0.0)
                         if last_rej_ts > 0 and (now_ts - last_rej_ts) < 45.0:
@@ -782,7 +891,11 @@ class CatcherBroadcaster:
                             if is_buy_cand:
                                 self._stash_pending_buy(p_key, now_ts, {"tier_r": tier_r, "payload": payload})
                             continue
-                        if dispatched_non_p0 >= max_batch:
+                        if is_wl_urgent:
+                            if dispatched_wl_p0 >= 3:
+                                self._bump_suppressed(kind)
+                                continue
+                        elif dispatched_non_p0 >= max_batch:
                             self._bump_suppressed(kind)
                             if is_buy_cand:
                                 self._stash_pending_buy(p_key, now_ts, {"tier_r": tier_r, "payload": payload})
@@ -848,6 +961,7 @@ class CatcherBroadcaster:
                                     ts=now_ts,
                                     owner="ats",
                                     risk_level=2 if kind in ("EBB_BREAK_WARN", "NEXT_DAY_BREAK_EXIT") else (1 if payload["is_ebb"] else 0),
+                                    observe_followup=str(payload.get("observe_followup") or ""),
                                 )
                                 dec = SignalConvergenceHub.get_instance().evaluate_and_admit(cand_obj)
                                 if not dec.admit:
@@ -882,14 +996,23 @@ class CatcherBroadcaster:
                     _it_tel = eng.ledger.get(payload["code"])
                     _tel_dict = (
                         {
-                            "price": float(getattr(_it_tel, "last_seen_price", 0.0) or 0.0),
-                            "day_pct": float(getattr(_it_tel, "last_seen_pct", 0.0) or 0.0),
+                            "price": float(payload.get("price") or getattr(_it_tel, "last_seen_price", 0.0) or 0.0),
+                            "day_pct": float(payload.get("day_pct") or getattr(_it_tel, "last_seen_pct", 0.0) or 0.0),
                             "vb": float(payload.get("vwap_bias", 0.0) or 0.0),
                             "g": int(getattr(_it_tel, "gradient", 0) or 0),
-                            "sec": str(getattr(_it_tel, "current_sector", "") or ""),
+                            "sec": str(payload.get("sector") or getattr(_it_tel, "current_sector", "") or ""),
+                            "alert_kind": kind,
+                            "observe_followup": str(payload.get("observe_followup") or ""),
                         }
                         if _it_tel is not None
-                        else ({"vb": float(payload.get("vwap_bias", 0.0) or 0.0)} if payload.get("vwap_bias") else None)
+                        else {
+                            "price": float(payload.get("price") or 0.0),
+                            "day_pct": float(payload.get("day_pct") or 0.0),
+                            "vb": float(payload.get("vwap_bias", 0.0) or 0.0),
+                            "sec": str(payload.get("sector") or ""),
+                            "alert_kind": kind,
+                            "observe_followup": str(payload.get("observe_followup") or ""),
+                        }
                     )
                     rec = self._dispatch(
                         code=payload["code"],
@@ -911,6 +1034,8 @@ class CatcherBroadcaster:
                             self._last_v3_kinetic_cd[(payload["code"], kind)] = now_ts
                         if kind in ("EXHAUSTION_LAUNCH", "EXHAUSTION_3V_BREAK", "EXHAUSTION_PRESSURE_WARN", "NEXT_DAY_WEAK_OPEN", "NEXT_DAY_BREAK_EXIT"):
                             self._last_exhaustion_cd[(payload["code"], kind)] = now_ts
+                        if kind in ("MAIN_UPTREND_BASE_BREAK", "MAIN_UPTREND_PULLBACK", "MAIN_UPTREND_CHANNEL"):
+                            self._last_main_uptrend_cd[(payload["code"], kind)] = now_ts
                         code_d = payload["code"]
                         self._pending_buy_candidates.pop(p_key, None)
                         self._last_reject_backoff.pop(p_key, None)
@@ -925,7 +1050,10 @@ class CatcherBroadcaster:
                             eng.ledger.mark_broadcast(code_d, kind, now_ts)
                         self._bump_channel(kind)
                         sent.append(rec)
-                        dispatched_non_p0 += 1
+                        if is_wl_urgent:
+                            dispatched_wl_p0 += 1
+                        else:
+                            dispatched_non_p0 += 1
                         if kind == "EBB_BREAK_WARN":
                             ebb_break_dispatched += 1
                         elif kind == "WEAK_EVICT_WARN":

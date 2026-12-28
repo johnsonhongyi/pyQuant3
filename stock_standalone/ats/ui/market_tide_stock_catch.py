@@ -604,13 +604,13 @@ class StockCatchModel(QAbstractTableModel):
             if col == 6:
                 return _pct_fg_color(float(r.get('day_pct', 0.0)))
             if col == 11:
-                if '黄金起爆' in tag:
+                if '黄金起爆' in tag or '底转主升' in tag:
                     return QColor('#f59e0b')
-                if '承接低吸' in tag:
+                if '承接低吸' in tag or '主升回踩' in tag:
                     return QColor('#22c55e')
-                if '冲板窗口' in tag:
-                    return QColor('#ff5c5c')
-                if '分歧博弈' in tag:
+                if '冲板窗口' in tag or '高位乖离' in tag:
+                    return QColor('#ff5c5c') if '冲板窗口' in tag else QColor('#ef4444')
+                if '分歧博弈' in tag or '通道主升' in tag:
                     return QColor('#38bdf8')
                 return QColor('#94a3b8')
             if col == 12:
@@ -997,6 +997,10 @@ class StockCatchDialog(QDialog):
         self.exhaustion_sprint_button.setCheckable(True)
         self.exhaustion_sprint_button.setToolTip('下跌动能衰竭 + 开盘赛马五重穿透（开高/昨收/日V/昨高/3V）+ 3V/5V/10V 压力门禁与止损位量化，与V3钟摆独立区分。')
         self.exhaustion_sprint_button.toggled.connect(self._on_exhaustion_sprint_toggled)
+        self.main_uptrend_button = QPushButton('📈主升结构')
+        self.main_uptrend_button.setCheckable(True)
+        self.main_uptrend_button.setToolTip('日线长周期多头主升结构（🚀底转主升 / 🎯主升回踩 / 📈通道主升），过滤短线杂毛与高位乖离，给出清晰日线结构守位。')
+        self.main_uptrend_button.toggled.connect(self._on_main_uptrend_toggled)
         self.buyable_only_button = QPushButton('仅可买')
         self.buyable_only_button.setCheckable(True)
         self.buyable_only_button.setChecked(True)
@@ -1095,6 +1099,7 @@ class StockCatchDialog(QDialog):
             self.opportunity_button,
             self.v3_pendulum_button,
             self.exhaustion_sprint_button,
+            self.main_uptrend_button,
             self.buyable_only_button,
             self.multiday_button,
             self.strong_only_button,
@@ -1115,6 +1120,7 @@ class StockCatchDialog(QDialog):
         controls.addWidget(self.opportunity_button)
         controls.addWidget(self.v3_pendulum_button)
         controls.addWidget(self.exhaustion_sprint_button)
+        controls.addWidget(self.main_uptrend_button)
         controls.addWidget(self.buyable_only_button)
         controls.addWidget(self.multiday_button)
         controls.addWidget(self.strong_only_button)
@@ -1166,6 +1172,7 @@ class StockCatchDialog(QDialog):
                 (self.opportunity_button, 'opportunity_only'),
                 (self.v3_pendulum_button, 'v3_pendulum'),
                 (self.exhaustion_sprint_button, 'exhaustion_sprint'),
+                (self.main_uptrend_button, 'main_uptrend'),
                 (self.multiday_button, 'multiday'),
                 (self.strong_only_button, 'strong_only'),
                 (self.ebb_only_button, 'ebb_only'),
@@ -1370,6 +1377,7 @@ class StockCatchDialog(QDialog):
             opportunity_only=self.opportunity_button.isChecked(),
             v3_pendulum=self.v3_pendulum_button.isChecked(),
             exhaustion_sprint=self.exhaustion_sprint_button.isChecked(),
+            main_uptrend=self.main_uptrend_button.isChecked(),
             buyable_only=self.buyable_only_button.isChecked(),
             multiday=self.multiday_button.isChecked(),
             strong_only=self.strong_only_button.isChecked(),
@@ -1556,9 +1564,10 @@ class StockCatchDialog(QDialog):
     def _sync_opportunity_controls(self):
         is_opp = self.opportunity_button.isChecked()
         is_ex = self.exhaustion_sprint_button.isChecked()
-        self.buyable_only_button.setVisible(is_opp or is_ex)
-        self.buyable_only_button.setEnabled(is_opp or is_ex)
-        if self._is_active_or_docked() and (is_opp or is_ex):
+        is_mu = self.main_uptrend_button.isChecked()
+        self.buyable_only_button.setVisible(is_opp or is_ex or is_mu)
+        self.buyable_only_button.setEnabled(is_opp or is_ex or is_mu)
+        if self._is_active_or_docked() and (is_opp or is_ex or is_mu):
             self._opp_live_timer.setInterval(3000 if self.isVisible() else 10000)
             if not self._opp_live_timer.isActive():
                 self._opp_live_timer.start()
@@ -1567,7 +1576,7 @@ class StockCatchDialog(QDialog):
 
     def _on_opportunity_toggled(self, checked: bool):
         if checked:
-            for btn in (self.v3_pendulum_button, self.exhaustion_sprint_button, self.multiday_button, self.ebb_only_button):
+            for btn in (self.v3_pendulum_button, self.exhaustion_sprint_button, self.main_uptrend_button, self.multiday_button, self.ebb_only_button):
                 if btn.isChecked():
                     btn.blockSignals(True)
                     btn.setChecked(False)
@@ -1577,7 +1586,7 @@ class StockCatchDialog(QDialog):
 
     def _on_v3_pendulum_toggled(self, checked: bool):
         if checked:
-            for btn in (self.opportunity_button, self.exhaustion_sprint_button, self.multiday_button, self.ebb_only_button):
+            for btn in (self.opportunity_button, self.exhaustion_sprint_button, self.main_uptrend_button, self.multiday_button, self.ebb_only_button):
                 if btn.isChecked():
                     btn.blockSignals(True)
                     btn.setChecked(False)
@@ -1587,7 +1596,17 @@ class StockCatchDialog(QDialog):
 
     def _on_exhaustion_sprint_toggled(self, checked: bool):
         if checked:
-            for btn in (self.opportunity_button, self.v3_pendulum_button, self.multiday_button, self.ebb_only_button):
+            for btn in (self.opportunity_button, self.v3_pendulum_button, self.main_uptrend_button, self.multiday_button, self.ebb_only_button):
+                if btn.isChecked():
+                    btn.blockSignals(True)
+                    btn.setChecked(False)
+                    btn.blockSignals(False)
+        self._sync_opportunity_controls()
+        self._refresh_mode()
+
+    def _on_main_uptrend_toggled(self, checked: bool):
+        if checked:
+            for btn in (self.opportunity_button, self.v3_pendulum_button, self.exhaustion_sprint_button, self.multiday_button, self.ebb_only_button):
                 if btn.isChecked():
                     btn.blockSignals(True)
                     btn.setChecked(False)
@@ -1597,7 +1616,7 @@ class StockCatchDialog(QDialog):
 
     def _on_multiday_toggled(self, checked: bool):
         if checked:
-            for btn in (self.opportunity_button, self.v3_pendulum_button, self.exhaustion_sprint_button):
+            for btn in (self.opportunity_button, self.v3_pendulum_button, self.exhaustion_sprint_button, self.main_uptrend_button):
                 if btn.isChecked():
                     btn.blockSignals(True)
                     btn.setChecked(False)
@@ -1607,7 +1626,7 @@ class StockCatchDialog(QDialog):
 
     def _on_ebb_only_toggled(self, checked: bool):
         if checked:
-            for btn in (self.opportunity_button, self.v3_pendulum_button, self.exhaustion_sprint_button):
+            for btn in (self.opportunity_button, self.v3_pendulum_button, self.exhaustion_sprint_button, self.main_uptrend_button):
                 if btn.isChecked():
                     btn.blockSignals(True)
                     btn.setChecked(False)
@@ -1920,6 +1939,58 @@ class StockCatchDialog(QDialog):
     def _render(self, *, force: bool = False):
         self._refresh_stats_bar()
         query = self.search.text().strip().casefold()
+        if self.main_uptrend_button.isChecked():
+            from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+            eng = CatcherAlignmentEngine.get_instance()
+            req_frame, req_slot, _req_mode = self._requested
+            req_key = self._frame_key(req_frame)
+            only_buy = self.buyable_only_button.isChecked()
+            mu_stamp = ('main_uptrend', req_key, req_slot, only_buy, query, eng.data_revision)
+            if not force and self._stamp == mu_stamp:
+                return
+            res = eng.build_main_uptrend_view(
+                frame=req_frame,
+                slot=req_slot if req_frame is not None else None,
+                limit=60,
+                only_actionable=only_buy,
+            )
+            rows = list(res.get('rows') or ())
+            if query:
+                rows = [
+                    r for r in rows
+                    if query in str(r.get('code', '')).casefold()
+                    or query in str(r.get('name', '')).casefold()
+                    or query in str(r.get('sector', '')).casefold()
+                ]
+            same_mode = (self._active_view_mode == 'main_uptrend')
+            cur_day = str((req_frame or {}).get('day', '') or '')
+            same_slot = (self._active_slot == req_slot and self._active_day == cur_day)
+            if not same_mode or not self.model.is_same_default_rows('opp', rows):
+                defer_reorder = (not force and same_mode and same_slot and self._is_user_navigating())
+                applied = self._apply_model_update_preserving_view(
+                    lambda: self.model.set_opportunity_rows(rows, defer_if_reorder=defer_reorder)
+                )
+                if applied is None:
+                    return
+            self._active_view_mode = 'main_uptrend'
+            self._active_slot = req_slot
+            self._active_day = cur_day
+            self._stamp = mu_stamp
+            self.update_favorite_button()
+            sm = res.get('summary') or {}
+            if sm.get('loading'):
+                self._update_dock_window_title('主升结构', 0, 0)
+                self.status.setText(f"📈 主升结构 · {res.get('day', '')} · 正在后台构建日线主升档案...")
+                return
+            top_s = ' / '.join(sm.get('top_sectors') or ())
+            s_tag = f" · 聚焦:{top_s}" if top_s else ''
+            self._update_dock_window_title('主升结构', len(rows), len(rows))
+            self.status.setText(
+                f"📈 主升结构 · {res.get('day', '')} {res.get('clock', '')} · 展示 {len(rows)} 只"
+                f" · 底转{int(sm.get('base_cnt', 0))} / 回踩{int(sm.get('pullback_cnt', 0))}"
+                f" / 通道{int(sm.get('channel_cnt', 0))} / 乖离{int(sm.get('overext_cnt', 0))}{s_tag}"
+            )
+            return
         if self.exhaustion_sprint_button.isChecked():
             from ats.fusion.catcher_alignment import CatcherAlignmentEngine
             eng = CatcherAlignmentEngine.get_instance()

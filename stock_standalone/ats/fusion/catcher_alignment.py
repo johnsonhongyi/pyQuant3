@@ -1600,6 +1600,11 @@ class CatcherAlignmentEngine:
         self._exhaustion_retry_after: float = 0.0
         self._exhaustion_fired_stage: Dict[Tuple[str, str], int] = {}
         self._exhaustion_emitted_kinds: Set[Tuple[str, str, str]] = set()
+        self._main_uptrend_ctx_day: str = ""
+        self._main_uptrend_ctx: Optional[Any] = None
+        self._main_uptrend_loading_day: str = ""
+        self._main_uptrend_retry_after: float = 0.0
+        self._main_uptrend_emitted_kinds: Set[Tuple[str, str, str]] = set()
         self._pillar_sync_count: int = 0
         self._total_ebb_events: int = 0
         self._total_rotation_events: int = 0
@@ -2551,6 +2556,7 @@ class CatcherAlignmentEngine:
             except Exception as _v3_exc:
                 log.debug("[CatcherAlignment] V3 frame step skipped: %s", _v3_exc)
             exhaustion_sprint_events: List[Dict[str, Any]] = []
+            main_uptrend_events: List[Dict[str, Any]] = []
             if live_today:
                 try:
                     exhaustion_sprint_events = self._step_exhaustion_sprint_events(
@@ -2558,6 +2564,10 @@ class CatcherAlignmentEngine:
                     )
                 except Exception as _ex_exc:
                     log.debug("[CatcherAlignment] exhaustion sprint step skipped: %s", _ex_exc)
+                try:
+                    main_uptrend_events = self._step_main_uptrend_events(frame, slot, day)
+                except Exception as _mu_exc:
+                    log.debug("[CatcherAlignment] main uptrend step skipped: %s", _mu_exc)
             self._last_stats = self.ledger.compute_stats(day)
             elapsed_ms = (time.perf_counter() - _t0) * 1000.0
             self._frame_ms_samples.append(round(elapsed_ms, 3))
@@ -2574,6 +2584,7 @@ class CatcherAlignmentEngine:
                 "ecology_handoff_events": v3_handoff_events,
                 "v3_kinetic_events": v3_kinetic_events,
                 "exhaustion_sprint_events": exhaustion_sprint_events,
+                "main_uptrend_events": main_uptrend_events,
                 "stats": dict(self._last_stats),
             }
 
@@ -2713,6 +2724,7 @@ class CatcherAlignmentEngine:
             # 避免启动阶段并发拉起双线程重复读取 61MB tdx_all_df_300.h5。
             if not dpm_loading:
                 self._ensure_exhaustion_ctx_async(d_str)
+                self._ensure_main_uptrend_ctx_async(d_str)
         return rolled
 
     def _seed_v3_pool_from_dpm_locked(self, day: str) -> None:
@@ -2800,6 +2812,7 @@ class CatcherAlignmentEngine:
                         if self._is_dpm_valid_for_day(dpm, d_str, exp_prev):
                             self.set_daily_position_matrix(d_str, dpm, is_stale=False)
                             self._ensure_exhaustion_ctx_async(d_str)
+                            self._ensure_main_uptrend_ctx_async(d_str)
                             return
                         log.info(
                             "[CatcherAlignment] 检测到旧/残缺底座 %s (src=%s < exp=%s)，触发重建",
@@ -2856,6 +2869,14 @@ class CatcherAlignmentEngine:
                         )
                     if need_exh:
                         self._try_build_exhaustion_from_cube(d_str, cube)
+                    with self._lock:
+                        need_mu = not (
+                            self._main_uptrend_ctx is not None
+                            and self._main_uptrend_ctx_day == d_str
+                            and getattr(self._main_uptrend_ctx, "is_full", False)
+                        )
+                    if need_mu:
+                        self._try_build_main_uptrend_from_cube(d_str, cube)
                 else:
                     with self._lock:
                         self._v3_dpm_retry_after = time.monotonic() + 60.0
@@ -3862,6 +3883,210 @@ class CatcherAlignmentEngine:
             })
         return events
 
+    def _try_build_main_uptrend_from_cube(
+        self,
+        day: str,
+        cube: Any,
+        *,
+        frame: Optional[Dict[str, Any]] = None,
+        npz_path_override: Optional[Path] = None,
+    ) -> bool:
+        """复用已加载的 DailyHistoryCube 构建并原子持久化 MainUptrendMatrix，避免重复读取 HDF5。"""
+        d_str = str(day or "")[:10]
+        if not d_str or cube is None:
+            return False
+        try:
+            from ats.fusion.tide_main_uptrend import (
+                MainUptrendMatrix,
+                build_main_uptrend_matrix_from_cube,
+                main_uptrend_npz_path,
+            )
+            from pathlib import Path as _Path
+            exp_prev = self._expected_prev_trade_day(d_str)
+            npz_path = _Path(npz_path_override) if npz_path_override is not None else main_uptrend_npz_path(d_str)
+            if npz_path.is_file():
+                try:
+                    loaded = MainUptrendMatrix.load_npz(npz_path)
+                    src_last = str(loaded.source_last_date or "")[:10]
+                    if loaded.day == d_str and (not exp_prev or (src_last and src_last >= exp_prev)):
+                        with self._lock:
+                            self._main_uptrend_ctx_day = d_str
+                            self._main_uptrend_ctx = loaded
+                            self._data_rev += 1
+                        return True
+                except Exception as exc_np:
+                    log.debug("[CatcherAlignment] 读取旧主升档案 %s 失败，将重建: %s", npz_path.name, exc_np)
+            f_codes = tuple(str(c).strip().split(".")[0].zfill(6) for c in (frame.get("codes") or ())) if frame else None
+            f_names = tuple(str(nm) for nm in (frame.get("names") or ())) if frame else ()
+            built = build_main_uptrend_matrix_from_cube(cube, d_str, codes=f_codes, names=f_names)
+            if built.is_full:
+                try:
+                    built.save_npz(npz_path)
+                    old_files = sorted(npz_path.parent.glob("main_uptrend_matrix_*.npz"))
+                    for old_f in old_files[:-3]:
+                        try:
+                            old_f.unlink()
+                        except OSError:
+                            pass
+                except Exception as exc_sv:
+                    log.debug("[CatcherAlignment] 保存主升档案 %s 跳过: %s", npz_path.name, exc_sv)
+                with self._lock:
+                    self._main_uptrend_ctx_day = d_str
+                    self._main_uptrend_ctx = built
+                    self._data_rev += 1
+                return True
+        except Exception as exc:
+            log.debug("[CatcherAlignment] 复用 cube 构建 MainUptrendMatrix(%s) 跳过: %s", d_str, exc)
+        return False
+
+    def _ensure_main_uptrend_ctx_async(
+        self, day: str, *, frame: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """后台加载 .npz 或按全局 HDF5 锁读取 DailyHistoryCube 构建主升结构档案（零主线程 IO）。"""
+        d_str = str(day or "")[:10]
+        if not d_str or "PYTEST_CURRENT_TEST" in os.environ:
+            return
+        with self._lock:
+            ctx = self._main_uptrend_ctx
+            if ctx is not None and self._main_uptrend_ctx_day == d_str and getattr(ctx, "is_full", False):
+                return
+            if self._main_uptrend_loading_day == d_str:
+                return
+            if time.monotonic() < self._main_uptrend_retry_after:
+                return
+            self._main_uptrend_loading_day = d_str
+
+        def _worker():
+            try:
+                from ats.fusion.daily_position_matrix import DailyHistoryCube
+                from ats.fusion.tide_main_uptrend import MainUptrendMatrix, main_uptrend_npz_path
+                exp_prev = self._expected_prev_trade_day(d_str)
+                npz_path = main_uptrend_npz_path(d_str)
+                if npz_path.is_file():
+                    try:
+                        loaded = MainUptrendMatrix.load_npz(npz_path)
+                        src_last = str(loaded.source_last_date or "")[:10]
+                        if loaded.day == d_str and (not exp_prev or (src_last and src_last >= exp_prev)):
+                            with self._lock:
+                                self._main_uptrend_ctx_day = d_str
+                                self._main_uptrend_ctx = loaded
+                                self._data_rev += 1
+                            return
+                    except Exception as exc_np:
+                        log.debug("[CatcherAlignment] 读取旧主升档案 %s 失败，将重建: %s", npz_path.name, exc_np)
+                cube = DailyHistoryCube.from_hdf5(None, max_days=90)
+                if cube is not None:
+                    self._try_build_main_uptrend_from_cube(d_str, cube, frame=frame)
+            except Exception as exc:
+                with self._lock:
+                    self._main_uptrend_retry_after = time.monotonic() + 60.0
+                log.debug("[CatcherAlignment] 异步加载/构建 MainUptrendMatrix(%s) 跳过: %s", d_str, exc)
+            finally:
+                with self._lock:
+                    if self._main_uptrend_loading_day == d_str:
+                        self._main_uptrend_loading_day = ""
+
+        threading.Thread(target=_worker, name=f"main-uptrend-ctx-{d_str}", daemon=True).start()
+
+    def build_main_uptrend_view(
+        self,
+        *,
+        frame: Optional[Dict[str, Any]] = None,
+        slot: Optional[int] = None,
+        limit: int = 60,
+        only_actionable: bool = False,
+    ) -> Dict[str, Any]:
+        """严格因果 <= eff_slot 构建「📈 主升结构」独立日线趋势视图（兼容实盘/盘后/回放）。"""
+        now_ts = time.time()
+        has_frame = bool(frame and isinstance(frame, dict) and frame.get("codes"))
+        if not has_frame:
+            return {
+                "day": str(self._main_uptrend_ctx_day or today_str(now_ts)),
+                "clock": time.strftime("%H:%M", time.localtime(now_ts)),
+                "summary": {},
+                "rows": [],
+            }
+        latest = int(frame.get("latest", -1))
+        eff_slot = latest if slot is None else max(0, min(int(slot), latest))
+        if eff_slot < 0:
+            return {"day": str(frame.get("day") or ""), "clock": "—", "summary": {}, "rows": []}
+        target_day = str(frame.get("day") or "")[:10]
+        with self._lock:
+            ctx = self._main_uptrend_ctx if self._main_uptrend_ctx_day == target_day else None
+        if ctx is None or not getattr(ctx, "is_full", False):
+            self._ensure_main_uptrend_ctx_async(target_day, frame=frame)
+            return {
+                "day": target_day,
+                "clock": "—",
+                "summary": {"loading": True},
+                "rows": [],
+            }
+        from ats.fusion.tide_main_uptrend import compute_main_uptrend_slot
+        res = compute_main_uptrend_slot(
+            frame, eff_slot, ctx, limit=limit, only_actionable=only_actionable
+        )
+        return {
+            "day": res["day"],
+            "clock": res["clock"],
+            "summary": res["summary"],
+            "rows": res["rows"],
+        }
+
+    def _step_main_uptrend_events(
+        self,
+        frame: Dict[str, Any],
+        slot: int,
+        day: str,
+    ) -> List[Dict[str, Any]]:
+        """实时帧筛选高分日线「📈 主升结构」底转主升 / 主升回踩事件。"""
+        with self._lock:
+            ctx = self._main_uptrend_ctx if self._main_uptrend_ctx_day == day else None
+        if ctx is None or not getattr(ctx, "is_full", False):
+            self._ensure_main_uptrend_ctx_async(day, frame=frame)
+            return []
+        from ats.fusion.tide_main_uptrend import (
+            STAGE_BASE_BREAKOUT,
+            STAGE_TREND_PULLBACK,
+            compute_main_uptrend_slot,
+        )
+        stale_em = [k for k in self._main_uptrend_emitted_kinds if k[0] != day]
+        for k in stale_em:
+            self._main_uptrend_emitted_kinds.discard(k)
+        res = compute_main_uptrend_slot(frame, slot, ctx, limit=60, only_actionable=True)
+        stage_map = res.get("stage_map") or {}
+        events: List[Dict[str, Any]] = []
+        for code, info in stage_map.items():
+            st = int(info.get("stage") or 0)
+            sc = float(info.get("trend_score") or 0.0)
+            if sc < 72.0:
+                continue
+            if st == STAGE_BASE_BREAKOUT:
+                kind = "MAIN_UPTREND_BASE_BREAK"
+            elif st == STAGE_TREND_PULLBACK:
+                kind = "MAIN_UPTREND_PULLBACK"
+            else:
+                continue
+            em_k = (day, code, kind)
+            if em_k in self._main_uptrend_emitted_kinds:
+                continue
+            self._main_uptrend_emitted_kinds.add(em_k)
+            events.append({
+                "kind": kind,
+                "code": code,
+                "name": info.get("name", code),
+                "sector": info.get("sector", ""),
+                "trend_score": sc,
+                "ma20_slope5": float(info.get("ma20_slope5") or 0.0),
+                "trend_r2": float(info.get("trend_r2") or 0.0),
+                "vwap_bias": float(info.get("vwap_bias") or 0.0),
+                "vol_ratio": float(info.get("vol_ratio") or 0.0),
+                "price": float(info.get("price") or 0.0),
+                "day_pct": float(info.get("day_pct") or 0.0),
+                "stop_px": float(info.get("stop_px") or 0.0),
+                "tp1_px": float(info.get("tp1_px") or 0.0),
+            })
+        return events
+
     def _extract_dpm_stock_info(self, code: str, target_day: str) -> Dict[str, Any]:
         """从已加载的严格因果 DailyPositionMatrix (< target_day) 读取三段式底座与预埋价位。"""
         c6 = _norm_code(code)
@@ -4289,6 +4514,7 @@ class CatcherAlignmentEngine:
                 "stock_transitions": transitions,
                 "ebb_events": ebb_events,
                 "exhaustion_sprint_events": [],
+                "main_uptrend_events": [],
                 "stats": dict(self._last_stats),
             }
 
