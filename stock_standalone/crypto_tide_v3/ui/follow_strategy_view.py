@@ -71,6 +71,20 @@ _PERIOD_MODES: Tuple[Tuple[str, str], ...] = (
 _PERIOD_KEYS: Tuple[str, ...] = tuple(m for m, _ in _PERIOD_MODES)
 _PERIOD_LABELS: Dict[str, str] = dict(_PERIOD_MODES)
 
+_COLOR_UP = "#ff5252"     # A股/ATS标准：上涨 / 盈利红
+_COLOR_DOWN = "#00e676"   # A股/ATS标准：下跌 / 亏损绿
+_COLOR_FLAT = "#cbd5e1"   # 平盘 / 0 灰白
+_KLINE_UP = "#ef4444"     # 阳线 / 上涨量柱红
+_KLINE_DOWN = "#10b981"   # 阴线 / 下跌量柱绿
+
+
+def _pnl_qcolor(val: float) -> QColor:
+    if val > 0:
+        return QColor(_COLOR_UP)
+    if val < 0:
+        return QColor(_COLOR_DOWN)
+    return QColor(_COLOR_FLAT)
+
 _MODE_SHORTCUTS: Dict[int, str] = {
     Qt.Key.Key_1: "1d",
     Qt.Key.Key_2: "3d",
@@ -414,7 +428,7 @@ class CryptoVWAPFollowChartWidget(QWidget):
                     QPointF(_x(i), _yt(vwaps[i])),
                     QPointF(_x(i - 1), _yt(vwaps[i - 1])),
                 ])
-                p.setBrush(QBrush(QColor(16, 185, 129, 32) if prices[i] >= vwaps[i] else QColor(239, 68, 68, 36)))
+                p.setBrush(QBrush(QColor(239, 68, 68, 36) if prices[i] >= vwaps[i] else QColor(16, 185, 129, 32)))
                 p.setPen(Qt.PenStyle.NoPen)
                 p.drawPolygon(poly)
 
@@ -562,7 +576,7 @@ class CryptoVWAPFollowChartWidget(QWidget):
             kind = str(sig.get("kind", ""))
             lbl = str(sig.get("label", ""))
             is_buy = "BUY" in kind
-            color = QColor("#10b981") if is_buy else (QColor("#f59e0b") if kind == "SELL_S1" else QColor("#ef4444"))
+            color = QColor(_KLINE_UP) if is_buy else (QColor("#f59e0b") if kind == "SELL_S1" else QColor(_KLINE_DOWN))
             p.setBrush(QBrush(color))
             p.setPen(QPen(QColor("#0f172a"), 1))
             p.drawEllipse(QPointF(sx, sy), 4.0, 4.0)
@@ -600,7 +614,7 @@ class CryptoVWAPFollowChartWidget(QWidget):
             v = vols[i] if i < len(vols) else 0.0
             bh = (v / max_v) * (bot_h * 0.85)
             up = (i == 0) or (prices[i] >= prices[i - 1])
-            p.fillRect(QRectF(_x(i) - bw / 2, bot_top + bot_h - bh, bw, bh), QColor(16, 185, 129, 130) if up else QColor(239, 68, 68, 130))
+            p.fillRect(QRectF(_x(i) - bw / 2, bot_top + bot_h - bh, bw, bh), QColor(239, 68, 68, 130) if up else QColor(16, 185, 129, 130))
 
         if len(obvs) == n and len(maobvs) == n and n > 1:
             o_min = min(min(obvs), min(maobvs))
@@ -660,7 +674,7 @@ class CryptoVWAPFollowChartWidget(QWidget):
         for i, b in enumerate(bars):
             cx = _x(i)
             up = b["close"] >= b["open"]
-            col = QColor("#10b981") if up else QColor("#ef4444")
+            col = QColor(_KLINE_UP) if up else QColor(_KLINE_DOWN)
             p.setPen(QPen(col, 1.0))
             p.drawLine(QPointF(cx, _yt(b["high"])), QPointF(cx, _yt(b["low"])))
             y_o, y_c = _yt(b["open"]), _yt(b["close"])
@@ -894,12 +908,12 @@ class CryptoV3FollowStrategyDialog(QDialog):
         self.lbl_pos.setStyleSheet("color:#cbd5e1; font-weight:bold;")
         ops.addWidget(self.lbl_pos, 1)
         btn_buy = QPushButton("模拟买入")
-        btn_buy.setStyleSheet("background:#14532d; color:#86efac;")
+        btn_buy.setStyleSheet("background:#7f1d1d; color:#fecaca;")
         btn_buy.clicked.connect(self._on_manual_buy)
         btn_half = QPushButton("减半")
         btn_half.clicked.connect(self._on_manual_half)
         btn_close = QPushButton("平仓")
-        btn_close.setStyleSheet("background:#7f1d1d; color:#fca5a5;")
+        btn_close.setStyleSheet("background:#14532d; color:#86efac;")
         btn_close.clicked.connect(self._on_manual_close)
         ops.addWidget(btn_buy)
         ops.addWidget(btn_half)
@@ -1203,11 +1217,15 @@ class CryptoV3FollowStrategyDialog(QDialog):
         pos = self.service.trader.positions.get(self._symbol)
         if pos:
             shield_s = " 🛡️护盾中" if pos.shield_active else ""
+            pnl_v = float(pos.unrealized_pnl_pct or 0.0)
+            pos_col = _COLOR_UP if pnl_v > 0 else (_COLOR_DOWN if pnl_v < 0 else _COLOR_FLAT)
+            self.lbl_pos.setStyleSheet(f"color:{pos_col}; font-weight:bold;")
             self.lbl_pos.setText(
                 f"持仓: {pos.qty:.4f} 成本 {format_crypto_price(pos.entry_price)} "
-                f"浮盈 {pos.unrealized_pnl_pct:+.2f}%{shield_s}"
+                f"浮盈 {pnl_v:+.2f}%{shield_s}"
             )
         else:
+            self.lbl_pos.setStyleSheet(f"color:{_COLOR_FLAT}; font-weight:bold;")
             self.lbl_pos.setText("当前仓位: 空仓")
 
         sym_trades = [t.to_dict() for t in reversed(self.service.trader.trades) if t.symbol == self._symbol][:40]
@@ -1215,12 +1233,17 @@ class CryptoV3FollowStrategyDialog(QDialog):
         for r, t in enumerate(sym_trades):
             self.tbl_trades.setItem(r, 0, QTableWidgetItem(str(t.get("time_str", ""))[5:]))
             it_side = QTableWidgetItem(str(t.get("side", "")))
-            it_side.setForeground(QColor("#00e676") if t.get("side") == "BUY" else QColor("#f87171"))
+            it_side.setForeground(QColor(_COLOR_UP) if t.get("side") == "BUY" else QColor(_COLOR_DOWN))
             self.tbl_trades.setItem(r, 1, it_side)
             self.tbl_trades.setItem(r, 2, QTableWidgetItem(str(t.get("rule_id", ""))))
             self.tbl_trades.setItem(r, 3, QTableWidgetItem(format_crypto_price(float(t.get("price", 0.0)))))
             pnl_txt = f"{float(t.get('pnl_pct', 0.0)):+.2f}%" if t.get("side") == "SELL" else "--"
-            self.tbl_trades.setItem(r, 4, QTableWidgetItem(pnl_txt))
+            it_pnl = QTableWidgetItem(pnl_txt)
+            if t.get("side") == "SELL":
+                it_pnl.setForeground(_pnl_qcolor(float(t.get("pnl_pct", 0.0))))
+            else:
+                it_pnl.setForeground(QColor(_COLOR_FLAT))
+            self.tbl_trades.setItem(r, 4, it_pnl)
 
     def _save_layout(self) -> None:
         if _is_pytest():

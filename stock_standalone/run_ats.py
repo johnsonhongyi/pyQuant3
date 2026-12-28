@@ -32,7 +32,7 @@ if __name__ == "__main__":
     ensure_sbc_stdio()
     try:
         import faulthandler
-        if not faulthandler.is_enabled():
+        if os.environ.get("ATS_DISABLE_FAULTHANDLER") != "1" and not faulthandler.is_enabled():
             _onefile_bin = os.environ.get("NUITKA_ONEFILE_BINARY")
             if _onefile_bin:
                 _fh_base = os.path.dirname(os.path.abspath(_onefile_bin))

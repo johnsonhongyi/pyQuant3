@@ -12,11 +12,6 @@ import os
 import traceback
 import sys
 import faulthandler
-try:
-    if sys.stderr is not None:
-        faulthandler.enable()
-except Exception:
-    pass
 from JohnsonUtil import LoggerFactory
 try:
     from JohnsonUtil import commonTips as cct
@@ -142,6 +137,11 @@ class LinkageService:
 
 def _start_linkage_worker(q, last_active_val):
     os.environ["IN_LINKAGE_PROCESS_MARK"] = "1"
+    try:
+        if sys.stderr is not None and not faulthandler.is_enabled():
+            faulthandler.enable()
+    except Exception:
+        pass
     try:
         service = LinkageService(q, last_active_val)
         service.run()

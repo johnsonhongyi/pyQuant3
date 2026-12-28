@@ -60,6 +60,18 @@ from crypto_tide_v3.ui.follow_strategy_view import CryptoV3FollowStrategyDialog
 
 _dialog_instance: Optional["CryptoTideV3Dialog"] = None
 
+_COLOR_UP = "#ff5252"     # A股/ATS标准：上涨 / 盈利红
+_COLOR_DOWN = "#00e676"   # A股/ATS标准：下跌 / 亏损绿
+_COLOR_FLAT = "#cbd5e1"   # 平盘 / 0 灰白
+
+
+def _pnl_qcolor(val: float) -> QColor:
+    if val > 0:
+        return QColor(_COLOR_UP)
+    if val < 0:
+        return QColor(_COLOR_DOWN)
+    return QColor(_COLOR_FLAT)
+
 
 def _is_pytest() -> bool:
     return bool(os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules)
@@ -544,7 +556,9 @@ class CryptoTideV3Dialog(QDialog):
             for c, txt in enumerate(vals):
                 it = QTableWidgetItem(txt)
                 if c == 4:
-                    it.setForeground(QColor("#00e676") if float(item.get("total_return_pct", 0.0)) >= 0 else QColor("#f87171"))
+                    it.setForeground(_pnl_qcolor(float(item.get("total_return_pct", 0.0))))
+                elif c == 5:
+                    it.setForeground(_pnl_qcolor(float(item.get("avg_pnl_pct", 0.0))))
                 self.tbl_replay.setItem(r, c, it)
 
     def _append_log_line(self, line: str) -> None:
@@ -737,7 +751,15 @@ class CryptoTideV3Dialog(QDialog):
             f"{fm.get('tz_label', '本地')} {fm.get('local_hhmm_str') or fm.get('hhmm_str', '--:--')}"
         )
 
-        self.card_account["value"].setText(f"${diag.get('equity', 0.0):,.2f} ({diag.get('total_return_pct', 0.0):+.2f}%)")
+        ret_pct = float(diag.get("total_return_pct", 0.0) or 0.0)
+        acc_col = _COLOR_UP if ret_pct > 0 else (_COLOR_DOWN if ret_pct < 0 else _COLOR_FLAT)
+        self.card_account["frame"].setStyleSheet(
+            f"QFrame {{ background-color: #151c28; border: 1px solid #263242; border-left: 3px solid {acc_col}; border-radius: 4px; }}"
+        )
+        self.card_account["value"].setStyleSheet(
+            f"color: {acc_col}; font-size: 12pt; font-weight: bold; border: none;"
+        )
+        self.card_account["value"].setText(f"${diag.get('equity', 0.0):,.2f} ({ret_pct:+.2f}%)")
         self.card_account["sub"].setText(
             f"现金 ${diag.get('cash', 0.0):,.0f} | 持仓 {diag.get('open_positions', 0)} 只 | 手续费 ${diag.get('total_fees', 0.0):.2f}"
         )
@@ -799,9 +821,10 @@ class CryptoTideV3Dialog(QDialog):
                     f = it.font()
                     f.setBold(is_pin)
                     it.setFont(f)
-                elif c in (3, 4):
-                    v = float(row.get("day_pct" if c == 3 else "pct_24h", 0.0))
-                    it.setForeground(QColor("#00e676") if v > 0 else (QColor("#f87171") if v < 0 else QColor("#cbd5e1")))
+                elif c in (3, 4, 5):
+                    key = "day_pct" if c == 3 else ("pct_24h" if c == 4 else "vwap_bias_pct")
+                    v = float(row.get(key, 0.0))
+                    it.setForeground(_pnl_qcolor(v))
                 elif c == 11 and tr_txt:
                     it.setForeground(QColor("#facc15"))
                 else:
@@ -848,7 +871,7 @@ class CryptoTideV3Dialog(QDialog):
                     it.setData(Qt.ItemDataRole.UserRole, sym_p)
                 if c == 4:
                     pv = float(p.get("unrealized_pnl_pct", 0.0))
-                    it.setForeground(QColor("#00e676") if pv >= 0 else QColor("#f87171"))
+                    it.setForeground(_pnl_qcolor(pv))
 
         # 更新成交表（支持点击列头数值排序）
         tr_rows = list(snap.get("trades") or [])[:80]
@@ -890,7 +913,17 @@ class CryptoTideV3Dialog(QDialog):
                 if c == 1:
                     it.setData(Qt.ItemDataRole.UserRole, sym_t)
                 if c == 2:
-                    it.setForeground(QColor("#00e676") if t.get("side") == "BUY" else QColor("#f87171"))
+                    it.setForeground(QColor(_COLOR_UP) if t.get("side") == "BUY" else QColor(_COLOR_DOWN))
+                elif c == 5:
+                    if t.get("side") == "SELL":
+                        it.setForeground(_pnl_qcolor(float(t.get("pnl_pct", 0.0))))
+                    else:
+                        it.setForeground(QColor(_COLOR_FLAT))
+                elif c == 6:
+                    if t.get("side") == "SELL":
+                        it.setForeground(_pnl_qcolor(float(t.get("pnl_usd", 0.0))))
+                    else:
+                        it.setForeground(QColor(_COLOR_FLAT))
 
         rep = snap.get("replay") or {}
         if rep.get("results") and self.tbl_replay.rowCount() == 0:

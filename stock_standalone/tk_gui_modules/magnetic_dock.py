@@ -514,6 +514,8 @@ def _bring_qt_window_to_front(
         from PyQt6.QtWidgets import QApplication
 
         if QApplication.platformName() == "windows":
+            if not force_foreground and _is_win32_left_mouse_down():
+                return False
             return bring_win32_window_to_front(
                 int(widget.winId()),
                 keep_topmost=keep_topmost,
@@ -1323,6 +1325,17 @@ def _create_qt_dock_handle_class():
             self._hover_expand_timer.setInterval(140)
             self._hover_expand_timer.timeout.connect(self._on_hover_expand_timeout)
 
+            try:
+                from ats.ui.styles import TOOLTIP_STYLE, apply_dark_tooltip_palette
+                self.setStyleSheet(
+                    "QMenu { background-color: #182235; color: #e2e8f0; border: 1px solid #334155; padding: 4px; }"
+                    "QMenu::item:selected { background-color: #1e3a5f; color: #00e676; }"
+                    + TOOLTIP_STYLE
+                )
+                apply_dark_tooltip_palette(self)
+            except Exception:
+                pass
+
         def update_presentation(
             self, edge: str, rect: RectTuple, title: str, group_count: int = 1, *, full_title: str = ""
         ) -> None:
@@ -1353,6 +1366,9 @@ def _create_qt_dock_handle_class():
                 self.show()
             if not _ensure_qt_window_visible(self):
                 return
+            adapter = self._adapter_ref()
+            if adapter is not None and adapter._is_left_mouse_down():
+                return
             self.raise_()
             try:
                 ensure_win32_topmost_noactivate(int(self.winId()))
@@ -1367,14 +1383,16 @@ def _create_qt_dock_handle_class():
 
         def _on_hover_expand_timeout(self) -> None:
             adapter = self._adapter_ref()
-            if adapter is not None and self._hovered:
+            if adapter is not None and self._hovered and not adapter._is_left_mouse_down():
                 adapter.show_normal_position(from_group_toggle=False, activate=True, force_foreground=False)
 
         def enterEvent(self, event) -> None:  # noqa: N802
             self._hovered = True
             self.setWindowOpacity(0.98)
             self.update()
-            self._hover_expand_timer.start()
+            adapter = self._adapter_ref()
+            if adapter is None or not adapter._is_left_mouse_down():
+                self._hover_expand_timer.start()
             super().enterEvent(event)
 
         def leaveEvent(self, event) -> None:  # noqa: N802
@@ -1392,13 +1410,17 @@ def _create_qt_dock_handle_class():
             ):
                 self._hover_expand_timer.stop()
                 if adapter is not None:
-                    adapter.manager.toggle_group_for_adapter(adapter)
+                    def _deferred_toggle(ad=adapter):
+                        ad.manager.toggle_group_for_adapter(ad)
+                    QTimer.singleShot(0, _deferred_toggle)
                 event.accept()
                 return
             if event.button() == Qt.MouseButton.LeftButton:
                 self._hover_expand_timer.stop()
                 if adapter is not None:
-                    adapter.show_normal_position(from_group_toggle=False, activate=True, force_foreground=True)
+                    def _deferred_show(ad=adapter):
+                        ad.show_normal_position(from_group_toggle=False, activate=True, force_foreground=True)
+                    QTimer.singleShot(0, _deferred_show)
                 event.accept()
                 return
             if event.button() == Qt.MouseButton.RightButton:

@@ -502,6 +502,7 @@ def test_signal_dashboard_and_fusion_ladder_share_same_edge_group(qapp, monkeypa
         assert not _rects_overlap((hp.x(), hp.y(), hp.width(), hp.height()), (hl.x(), hl.y(), hl.width(), hl.height()))
 
         QTest.mouseClick(panel._magnetic_dock.handle, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
         assert panel.isVisible()
         assert ladder.is_hidden_state
         QTest.keyClick(table, Qt.Key.Key_Q)
@@ -705,6 +706,7 @@ def test_ipo_detector_docks_and_restores_existing_layout(qapp, monkeypatch, tmp_
         dock = restored._magnetic_dock
         assert dock.is_hidden() and dock.ensure_handle_visible()
         QTest.mouseClick(dock.handle, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
         assert restored.isVisible() and not dock.is_hidden()
     finally:
         restored.close()
@@ -830,6 +832,7 @@ def test_ats_snapshot_restores_hidden_handle_and_host_keys(qapp, monkeypatch, tm
         QTest.keyClick(window, Qt.Key.Key_Q)
         assert not window.isVisible() and dock.handle.isVisible()
         QTest.mouseClick(dock.handle, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
         assert window.isVisible() and window.anchor_edge == "top"
         dock.prepare_restored_dock(True)
         dock.show_normal_position()
@@ -1110,6 +1113,7 @@ def test_qt_and_tk_magnetic_popout_triggers_bring_to_front_without_topmost(qapp,
         w1.hide_to_edge()
         recorded.clear()
         QTest.mouseClick(w1._magnetic_dock.handle, Qt.MouseButton.LeftButton)
+        qapp.processEvents()
         assert recorded == [("qt", "信号面板", False, True, True)]
         assert w1.stays_on_top is False
 
