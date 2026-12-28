@@ -138,8 +138,13 @@ def _ipc_sender_worker():
     while not _ipc_sender_stop.is_set():
         batch = []
         try:
-            # 1. 阻塞获取第一个任务，建立批处理窗口
-            data = ipc_queue.get(timeout=1)
+            # 1. 阻塞获取第一个任务，建立批处理窗口（低功耗自适应超时，入队 0ms 唤醒）
+            try:
+                from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                _ipc_wait = _pmb_sec(1.0, 5.0, 15.0)
+            except Exception:
+                _ipc_wait = 1.0
+            data = ipc_queue.get(timeout=_ipc_wait)
             if data == "__STOP__": break
             batch.append(data)
             
@@ -710,8 +715,13 @@ class StockLiveStrategy:
         logger.info("🚀 AsyncDBWorker thread started.")
         while not self._is_stopping:
             try:
-                # 获取任务 (带超时以便响应停止信号)
-                task = self.db_queue.get(timeout=1.0)
+                # 获取任务 (带超时以便响应停止信号，低功耗自适应拉长)
+                try:
+                    from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                    _db_wait = _pmb_sec(1.0, 5.0, 15.0)
+                except Exception:
+                    _db_wait = 1.0
+                task = self.db_queue.get(timeout=_db_wait)
                 if task is None: break
                 
                 func, args, kwargs = task

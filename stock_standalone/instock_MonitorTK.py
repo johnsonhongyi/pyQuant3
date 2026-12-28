@@ -1636,10 +1636,18 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     except Empty:
                         break
 
-                # 2. 如果没获取到新任务，则阻塞等待 0.5s
+                # 2. 如果没获取到新任务，则按电源模式自适应阻塞等待（新任务入队 0ms 瞬时唤醒）
                 if not got_any:
                     try:
-                        cmd_tuple = self._ipc_task_queue.get(timeout=1)
+                        try:
+                            from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                            _ipc_wait = _pmb_sec(1.0, 5.0, 15.0)
+                        except Exception:
+                            _ipc_wait = 1.0
+                        cmd_tuple = self._ipc_task_queue.get(timeout=_ipc_wait)
+                        if cmd_tuple is None:
+                            self._ipc_task_queue.task_done()
+                            break
                         if cmd_tuple:
                             cmd_type, payload = cmd_tuple
                             latest_tasks[cmd_type] = payload
@@ -2840,7 +2848,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         except Exception as e:
             is_work = False
             logger.debug(f"[BgKernel] heartbeat submit failed: {e}")
-        self._schedule_after(15000 if is_work else 60000, self._bg_kernel_heartbeat)
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            _next_kernel_ms = _pmb_ms(15000, 60000, 180000)
+        except Exception:
+            _next_kernel_ms = 15000 if is_work else 60000
+        self._schedule_after(_next_kernel_ms, self._bg_kernel_heartbeat)
 
     def _bg_premarket_diagnose_heartbeat(self):
         """今日盘前诊断心跳检测：交易日 08:50 - 09:10 之间自动触发盘前诊断计算"""
@@ -2900,8 +2913,18 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         except Exception as e:
             logger.error(f"[BG-DIAGNOSE] 心跳检查异常: {e}", exc_info=True)
             
-        # 每 60 秒轮询一次，极其节省 CPU 资源
-        self._schedule_after(60000, self._bg_premarket_diagnose_heartbeat)
+        # 交易日盘前窗维持 60s，其余低功耗期放宽至 180s
+        _next_diag_ms = 60000
+        try:
+            from datetime import datetime as _dt_diag
+            _now_d = _dt_diag.now()
+            _hm_d = _now_d.hour * 100 + _now_d.minute
+            if not (cct.get_trade_date_status() and 820 <= _hm_d <= 915):
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _next_diag_ms = _pmb_ms(60000, 60000, 180000)
+        except Exception:
+            _next_diag_ms = 60000
+        self._schedule_after(_next_diag_ms, self._bg_premarket_diagnose_heartbeat)
 
 
     def _put_deduped_task(self, key, task_fn):
@@ -2991,9 +3014,22 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                             has_visible_qt = True
                         if has_visible_qt:
                             try:
-                                next_qt_ms = 50 if cct.get_work_time() else 300
+                                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                                next_qt_ms = _pmb_ms(50, 500, 2000)
                             except Exception:
                                 next_qt_ms = 200
+                        else:
+                            try:
+                                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                                next_qt_ms = _pmb_ms(1000, 5000, 15000)
+                            except Exception:
+                                next_qt_ms = 1000
+                    else:
+                        try:
+                            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                            next_qt_ms = _pmb_ms(1000, 5000, 15000)
+                        except Exception:
+                            next_qt_ms = 1000
                     self._qt_event_after_id = self.after(next_qt_ms, self._process_qt_events)
                 except tk.TclError:
                     pass
@@ -3048,7 +3084,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         idle_time = time.time() - getattr(self, '_last_dispatch_active_ts', 0)
                         if idle_time > 5.0:
                             try:
-                                next_delay = 150 if cct.get_work_time() else 500
+                                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                                next_delay = _pmb_ms(150, 1000, 2500)
                             except Exception:
                                 next_delay = 250
                         elif idle_time > 2.0:
@@ -4153,6 +4190,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 15000 if 925 <= minute <= 930
                 and getattr(self, "_auction_shadow_attempts", 0) < 12 else 60000
             )
+            if not (cct.get_trade_date_status() and 920 <= minute <= 935):
+                try:
+                    from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                    delay_ms = _pmb_ms(delay_ms, 60000, 300000)
+                except Exception:
+                    pass
         except Exception as exc:
             logger.error("[AuctionSentimentShadow] scheduler failed closed: %s", exc)
             delay_ms = 60000
@@ -5711,6 +5754,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             if hasattr(self, '_ipc_task_queue') and self._ipc_task_queue is not None:
                 try:
                     self._ipc_task_queue.put(None, block=False)
+                except Exception:
+                    pass
+            if hasattr(self, '_rotator_send_queue') and self._rotator_send_queue is not None:
+                try:
+                    self._rotator_send_queue.put_nowait(None)
                 except Exception:
                     pass
             ipc_worker_thread = getattr(self, '_ipc_worker_thread', None)
@@ -7814,7 +7862,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
     def _ordered_business_worker(self, market_queue, business_queue):
         while not getattr(self, '_is_closing', False) and market_queue is self.queue:
             try:
-                frame = business_queue.get(timeout=1.0)
+                try:
+                    from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                    _ord_wait = _pmb_sec(1.0, 5.0, 15.0)
+                except Exception:
+                    _ord_wait = 1.0
+                frame = business_queue.get(timeout=_ord_wait)
             except Empty:
                 continue
             try:
@@ -7842,7 +7895,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             try:
                 # 1. 按最新值语义单帧消费；Queue.empty() 不可靠，且无界反序列化积压会拖垮全进程。
                 try:
-                    latest_p = market_queue.get(timeout=1.0)
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _bus_wait = _pmb_sec(1.0, 5.0, 15.0)
+                    except Exception:
+                        _bus_wait = 1.0
+                    latest_p = market_queue.get(timeout=_bus_wait)
                 except Empty:
                     continue
                 if isinstance(latest_p, bytes):
@@ -8260,7 +8318,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 except Exception:
                     pass
             try:
-                _next_tree_ms = 5000 if cct.get_work_time() else 15000
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _next_tree_ms = _pmb_ms(5000, 15000, 60000)
             except Exception:
                 _next_tree_ms = 10000
             self._update_tree_timer = self.after(_next_tree_ms, self.update_tree)
@@ -9563,7 +9622,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 except Exception:
                     self._system_linkage_heartbeat_running = False
                     logger.exception('Could not start System-linkage TK heartbeat worker')
-        self._schedule_after(10000 if is_work else 120000, self._system_linkage_heartbeat)
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            _next_sl_ms = _pmb_ms(10000, 120000, 300000)
+        except Exception:
+            _next_sl_ms = 10000 if is_work else 120000
+        self._schedule_after(_next_sl_ms, self._system_linkage_heartbeat)
 
     def controlled_gc_loop(self):
         """
@@ -10155,13 +10219,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                 logger.warning(f"Error in realtime ready callback: {cb_e}")
                         self._realtime_ready_callbacks.clear()
 
-                # 交易期 250ms×4=1s，非交易期 1000ms×5=5s 同步给热键进程（大幅降低空闲唤醒）
+                # 按三态电源模式自适应心跳与热键窗口同步（低功耗期大幅降频且无变化不发 TCP 唤醒子进程）
                 try:
-                    _hb_work = bool(cct.get_work_time())
+                    from power_mode_bridge import get_power_mode as _pmb_mode
+                    _cur_pmode = _pmb_mode()
                 except Exception:
-                    _hb_work = False
+                    _cur_pmode = "standby"
                 sync_cnt = getattr(self, '_rotator_sync_counter', 0) + 1
-                sync_threshold = 4 if _hb_work else 5
+                sync_threshold = 4 if _cur_pmode == "trading" else (5 if _cur_pmode == "standby" else 6)
                 if sync_cnt >= sync_threshold:
                     self._rotator_sync_counter = 0
                     self.sync_rotator_windows()
@@ -10170,9 +10235,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 self._ui_heartbeat()
 
         try:
-            _next_beat_ms = 250 if cct.get_work_time() else 1000
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            _next_beat_ms = _pmb_ms(250, 2000, 10000)
         except Exception:
-            _next_beat_ms = 500
+            _next_beat_ms = 1000
         self.after(_next_beat_ms, _beat)
 
     def _start_rotator_sender_worker(self):
@@ -10185,11 +10251,19 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             logger.info("📡 Rotator Sender background worker started.")
             while not getattr(self, "_is_closing", False):
                 try:
-                    # 阻塞式获取任务，超时设为 1.0 秒以支持退出检查
+                    # 阻塞式获取任务，按电源模式自适应超时（支持 None 哨兵 0ms 退出）
                     try:
-                        data = self._rotator_send_queue.get(timeout=1.0)
+                        try:
+                            from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                            _rot_wait = _pmb_sec(1.0, 5.0, 15.0)
+                        except Exception:
+                            _rot_wait = 1.0
+                        data = self._rotator_send_queue.get(timeout=_rot_wait)
                     except queue.Empty:
                         continue
+                    if data is None:
+                        self._rotator_send_queue.task_done()
+                        break
                         
                     # 诊断模式熔断：转储堆栈后 20 秒内，不执行发送
                     last_dump_t = getattr(self, '_last_dump_t', 0)
@@ -10361,7 +10435,17 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 "current_fore": current_fore
             }
             
-            # 3. 异步发送至队列，由单例长驻后台线程完成 socket 投递
+            # 3. 低功耗模式下若窗口列表/名称/前台无变化，跳过 TCP 发送避免唤醒热键子进程
+            sig = (tuple(hwnds), tuple(sorted((str(k), str(v)) for k, v in (name_map or {}).items())), int(current_fore or 0))
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                _in_low = _pmb_is_low()
+            except Exception:
+                _in_low = False
+            if _in_low and getattr(self, '_last_rotator_sync_sig', None) == sig:
+                return
+            self._last_rotator_sync_sig = sig
+
             if hasattr(self, '_rotator_send_queue'):
                 # 队列限流：如积压过多（可能端口被占或目标挂掉），先排空以防内存泄露
                 if self._rotator_send_queue.qsize() > 5:
@@ -10383,12 +10467,20 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             
             logger.info("📡 Diagnostic Watchdog active (Threshold: 2.0s).")
             while not getattr(self, "_is_closing", False):
-                time.sleep(1.5)
+                try:
+                    from power_mode_bridge import adaptive_interval_sec as _pmb_sec, adaptive_interval_ms as _pmb_ms
+                    _wd_sleep = _pmb_sec(1.5, 5.0, 15.0)
+                    _beat_sec = float(_pmb_ms(250, 2000, 10000)) / 1000.0
+                except Exception:
+                    _wd_sleep = 1.5
+                    _beat_sec = 1.0
+                _freeze_threshold = max(5.0, _beat_sec * 3.0 + 2.0)
+                time.sleep(_wd_sleep)
                 if getattr(self, '_is_closing', False):
                     break
                 delay = time.time() - getattr(self, "_last_ui_heartbeat", 0)
                 
-                if delay > 5:
+                if delay > _freeze_threshold:
                     if not already_warned:
                         q_size = -1
                         try:
@@ -11789,7 +11881,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 now_linkage = time.monotonic()
                 if now_linkage >= next_linkage_quote_send:
                     self._send_linkage_quotes_to_ats()
-                    next_linkage_quote_send = now_linkage + 10.0
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _lk_gap = _pmb_sec(10.0, 20.0, 60.0)
+                    except Exception:
+                        _lk_gap = 10.0
+                    next_linkage_quote_send = now_linkage + _lk_gap
                 vis_enabled = getattr(self, '_vis_enabled_cache', True)
                 is_work_time_now = cct.get_work_time()
                 for recovered_port in recover_blocked_sync_ports(self, time.time(), is_work_time_now):
@@ -11820,7 +11917,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     or getattr(self, '_cold_start', False)
                 )
                 if not is_work_time_now and not explicit_sync_pending:
-                    self._send_df_wake_event.wait(timeout=10.0)
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _idle_sync_wait = _pmb_sec(10.0, 15.0, 60.0)
+                    except Exception:
+                        _idle_sync_wait = 10.0
+                    self._send_df_wake_event.wait(timeout=_idle_sync_wait)
                     self._send_df_wake_event.clear()
                     continue
                 if not has_sync_consumer(vis_enabled, self._stream_subscribers,
@@ -13822,7 +13924,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             logger.warning(f"Error in poll_favorites_loop: {e}")
         finally:
             try:
-                next_fav_ms = 2000 if cct.get_work_time() else 30000
+                try:
+                    from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                    next_fav_ms = _pmb_ms(2000, 30000, 120000)
+                except Exception:
+                    next_fav_ms = 30000
             except Exception:
                 next_fav_ms = 10000
             self.after(next_fav_ms, self._poll_favorites_loop)

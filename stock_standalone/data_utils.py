@@ -3734,12 +3734,39 @@ def fetch_and_process(
                         logger.debug(f"[DataFetchProcess] Idle memory trim error: {e_trim}")
                     was_in_work_session = False
                     idle_mem_trimmed_date = today
-                for _ in range(5):
+                _pmode = "standby"
+                try:
+                    from power_mode_bridge import get_power_mode as _get_pmb_mode
+                    _pmode = _get_pmb_mode()
+                except Exception:
+                    _pmode = "standby"
+                if _pmode == "deep_low_power":
+                    # 深睡真呼吸：总计 30s，每 5s 仅读共享内存 flag.value（零 SyncManager RPC），不刷屏
                     _maybe_handle_mem_trim_req()
-                    if not flag.value or get_status(status_callback) != last_status:
-                        break
-                    time.sleep(1)
-                print(".", end=' ')
+                    if parent_pid and parent_pid > 1 and not is_process_alive(parent_pid):
+                        logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={parent_pid}) 已退出，子进程立即终止。")
+                        return df_all
+                    for _ in range(6):
+                        if not flag.value:
+                            break
+                        _now_chk = cct.get_now_time_int()
+                        if (
+                            cct.get_trade_date_status()
+                            and cct.start_init_tdx_time <= _now_chk <= 900
+                            and not init_done
+                            and not init_attempted_today
+                        ):
+                            break
+                        if cct.get_work_time():
+                            break
+                        time.sleep(5.0)
+                else:
+                    for _ in range(3):
+                        _maybe_handle_mem_trim_req()
+                        if not flag.value or get_status(status_callback) != last_status:
+                            break
+                        time.sleep(2.0)
+                    print(".", end=' ')
                 continue
             else:
                 if cct.get_work_time():
@@ -4202,7 +4229,16 @@ def fetch_and_process(
                 cct.print_timing_summary()
                 break   
 
-            for _ in range(int(loop_sleep_time / sleep_step)):
+            _sleep_step_cur = sleep_step
+            if not was_work_time:
+                try:
+                    from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                    if _pmb_is_low():
+                        _sleep_step_cur = 5
+                except Exception:
+                    pass
+            _sleep_iters = max(1, int(loop_sleep_time / _sleep_step_cur))
+            for _ in range(_sleep_iters):
                 # ⭐ [Cut 4] 防止在长时间 sleep 中错过 init 窗口 (仅在当天尚未初始化且未尝试过时唤醒)
                 _now = cct.get_now_time_int()
                 if (
@@ -4220,8 +4256,8 @@ def fetch_and_process(
                 if parent_pid and parent_pid > 1 and not is_process_alive(parent_pid):
                     logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={parent_pid}) 已在休眠期间退出，子进程立即终止。")
                     return df_all
-                time.sleep(sleep_step)
-                sleep_elapsed += sleep_step
+                time.sleep(_sleep_step_cur)
+                sleep_elapsed += _sleep_step_cur
                 # 每 heartbeat_interval 秒输出一次心跳
                 if sleep_elapsed % heartbeat_interval == 0:
                     print("*", end=' ')

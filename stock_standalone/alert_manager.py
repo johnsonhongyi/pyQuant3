@@ -172,7 +172,12 @@ def _voice_worker(q: Queue, stop_event: threading.Event, interrupt_event: thread
 
             # 2. 获取消息 (阻塞)
             try:
-                item = q.get(timeout=1.0)
+                try:
+                    from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                    _vq_wait = _pmb_sec(1.0, 5.0, 15.0)
+                except Exception:
+                    _vq_wait = 1.0
+                item = q.get(timeout=_vq_wait)
             except Empty:
                 continue
 
@@ -511,7 +516,12 @@ class AlertManager:
         logger.debug("Feedback loop started.")
         while not self.stop_event.is_set():
             try:
-                msg = self.feedback_queue.get(timeout=1.0)
+                try:
+                    from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                    _fb_wait = _pmb_sec(1.0, 5.0, 15.0)
+                except Exception:
+                    _fb_wait = 1.0
+                msg = self.feedback_queue.get(timeout=_fb_wait)
                 etype, key, *meta = msg
                 if meta and meta[0]:
                     meta[0](etype, meta[1], meta[3], meta[4])

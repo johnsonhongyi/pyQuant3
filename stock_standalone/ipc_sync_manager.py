@@ -71,6 +71,7 @@ class IPCSyncManager:
         self.df_lock = threading.Lock()
         
         self._listener_running = False
+        self._stop_event = threading.Event()
         self.is_bound = False
         self._bind_event = threading.Event()
         self.server_socket = None
@@ -95,6 +96,7 @@ class IPCSyncManager:
     def start(self):
         """开启后台 TCP 监听服务，并向主进程请求初始数据"""
         self._listener_running = True
+        self._stop_event.clear()
         self.is_bound = False
         self._bind_event.clear()
         self._listener_thread = threading.Thread(target=self._listen_loop, daemon=True)
@@ -113,6 +115,7 @@ class IPCSyncManager:
         except Exception:
             pass
         self._listener_running = False
+        self._stop_event.set()
         self.is_bound = False
         self._bind_event.clear()
         with self.df_lock:
@@ -266,11 +269,14 @@ class IPCSyncManager:
                 last_request_t = now
                 self.request_full_sync(subscribe=True)
             
-            # 每隔 3 秒检查一次是否需要退出，避免 time.sleep(3) 引起的长退避
-            for _ in range(3):
-                if not self._listener_running:
-                    break
-                time.sleep(1)
+            # 按电源模式自适应心跳间隔（Event.wait 退出 0ms 瞬时响应）
+            try:
+                from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                _hb_wait = _pmb_sec(3.0, 15.0, 45.0)
+            except Exception:
+                _hb_wait = 3.0
+            if self._stop_event.wait(_hb_wait):
+                break
 
     def _listen_loop(self):
         self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

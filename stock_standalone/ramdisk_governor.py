@@ -758,9 +758,13 @@ class RamDiskStorageGovernor:
                     wait_sec = interval
                     if self._level == LEVEL_NORMAL:
                         try:
-                            from JohnsonUtil import commonTips as cct
-                            if not cct.get_work_time():
-                                wait_sec = max(interval, 300.0)
+                            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                            if _pmb_is_low():
+                                wait_sec = max(interval, 600.0)
+                            else:
+                                from JohnsonUtil import commonTips as cct
+                                if not cct.get_work_time():
+                                    wait_sec = max(interval, 300.0)
                         except Exception:
                             pass
                     if self._stop_event.wait(wait_sec):

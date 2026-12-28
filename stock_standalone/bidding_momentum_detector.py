@@ -1423,7 +1423,12 @@ class BiddingMomentumDetector:
             failed = False
             while not self._stop_event.is_set():
                 try:
-                    code = self._subscribe_queue.get(timeout=1.0)
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _sub_wait = _pmb_sec(1.0, 5.0, 15.0)
+                    except Exception:
+                        _sub_wait = 1.0
+                    code = self._subscribe_queue.get(timeout=_sub_wait)
                     if code is None:
                         break
                     if isinstance(code, tuple) and code[0] == 'barrier':
@@ -1455,7 +1460,12 @@ class BiddingMomentumDetector:
             while not self._stop_event.is_set():
                 try:
                     # 阻塞式获取首个任务
-                    task = self._async_sector_agg_queue.get(timeout=1.0)
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _agg_wait = _pmb_sec(1.0, 5.0, 15.0)
+                    except Exception:
+                        _agg_wait = 1.0
+                    task = self._async_sector_agg_queue.get(timeout=_agg_wait)
                     if task is None:
                         break
                     

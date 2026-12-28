@@ -2064,7 +2064,12 @@ class MinuteKlineCache:
                         if code_to_fetch in self._sup_fetching_codes:
                             self._sup_fetching_codes.remove(code_to_fetch)
                 else:
-                    wake_ev.wait(30.0)
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _sup_wait = _pmb_sec(30.0, 60.0, 180.0)
+                    except Exception:
+                        _sup_wait = 30.0
+                    wake_ev.wait(_sup_wait)
                     wake_ev.clear()
             except Exception as e:
                 logger.error(f"Error in SupFetchWorker loop: {e}")
@@ -5119,6 +5124,13 @@ class DataPublisher:
             is_trading = False
             try:
                 is_trading = cct.get_work_time_duration()
+                if is_trading:
+                    try:
+                        from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                        if _pmb_is_low():
+                            is_trading = False
+                    except Exception:
+                        pass
                 now = time.time()
                 
                 # 逻辑：程序启动时强制执行第一次抓取（last_ext_update_ts == 0）
@@ -5158,8 +5170,15 @@ class DataPublisher:
                 self.last_ext_update_ts = time.time()
                 logger.error(f"Scraper task error: {e}. Backoff delay: {self.current_scraper_wait}s.")
             
-            # 维持心跳检查频率（非交易期已完成首抓后放宽至 60s 真呼吸）
-            _scraper_wait = 10 if (is_trading or self.last_ext_update_ts == 0) else 60
+            # 维持心跳检查频率（非交易期已完成首抓后，按电源模式放宽至 60s / 180s 真呼吸）
+            if is_trading or self.last_ext_update_ts == 0:
+                _scraper_wait = 10
+            else:
+                try:
+                    from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                    _scraper_wait = _pmb_sec(10.0, 60.0, 180.0)
+                except Exception:
+                    _scraper_wait = 60
             if self._stop_event.wait(_scraper_wait):
                 break
         

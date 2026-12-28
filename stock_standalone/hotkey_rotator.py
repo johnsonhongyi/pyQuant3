@@ -524,7 +524,11 @@ class WindowSyncServer(threading.Thread):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server_socket = s
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.settimeout(0.5)
+        try:
+            from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+        except Exception:
+            _pmb_sec = lambda t, sb, lp: 5.0
+        s.settimeout(_pmb_sec(5.0, 10.0, 20.0))
         
         # 尝试多次绑定端口，防止旧进程刚退出时操作系统尚未释放端口
         bound = False
@@ -553,6 +557,10 @@ class WindowSyncServer(threading.Thread):
                 try:
                     conn, addr = s.accept()
                 except socket.timeout:
+                    try:
+                        s.settimeout(_pmb_sec(5.0, 10.0, 20.0))
+                    except OSError:
+                        pass
                     continue
                 except OSError:
                     if self._stop_event.is_set():
@@ -590,6 +598,7 @@ class HotkeyListener(threading.Thread):
         super().__init__(name="HotkeyListenerThread", daemon=True)
         self.trigger_signal = trigger_signal
         self.stop_event = threading.Event()
+        self._thread_id = None
         self.hotkey_id_base = 0xBF00
         self.fallback_active = False
         
@@ -613,8 +622,25 @@ class HotkeyListener(threading.Thread):
         }
         self.registered_ids = []
 
+    def stop(self):
+        self.stop_event.set()
+        tid = getattr(self, "_thread_id", None)
+        if tid:
+            try:
+                user32 = ctypes.windll.user32
+                user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                user32.PostThreadMessageW.restype = wintypes.BOOL
+                user32.PostThreadMessageW(int(tid), 0x0012, 0, 0)  # WM_QUIT 瞬时唤醒 MsgWaitForMultipleObjects
+            except Exception:
+                pass
+
     def run(self):
         user32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        try:
+            self._thread_id = int(k32.GetCurrentThreadId())
+        except Exception:
+            self._thread_id = None
         
         # 1. 注册热键
         for offset, (mod, vk, desc) in list(self.hotkey_map.items()):
@@ -638,8 +664,19 @@ class HotkeyListener(threading.Thread):
                 else:
                     logger.warning(f"⚠️ [Hotkey] 全局独立进程热键注册失败: {desc}")
                     
-        # 2. PeekMessage 消息循环
+        # 2. MsgWaitForMultipleObjects 零忙等消息循环（全局热键按下 0ms 内核瞬时唤醒）
         msg = wintypes.MSG()
+        _msg_wait = getattr(user32, "MsgWaitForMultipleObjects", None)
+        if _msg_wait is not None:
+            try:
+                _msg_wait.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, wintypes.DWORD]
+                _msg_wait.restype = wintypes.DWORD
+            except Exception:
+                _msg_wait = None
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+        except Exception:
+            _pmb_ms = lambda t, sb, lp: 500
         try:
             while not self.stop_event.is_set():
                 if user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
@@ -647,10 +684,17 @@ class HotkeyListener(threading.Thread):
                         hk_id = msg.wParam
                         offset = hk_id - self.hotkey_id_base
                         self.trigger_signal.emit(offset)
+                    elif msg.message == 0x0012:  # WM_QUIT
+                        break
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
+                elif _msg_wait is not None:
+                    try:
+                        _msg_wait(0, None, False, int(_pmb_ms(500, 3000, 10000)), 0x04FF)
+                    except Exception:
+                        time.sleep(0.2)
                 else:
-                    time.sleep(0.02)
+                    time.sleep(0.2)
         except Exception as e:
             logger.error(f"[HotkeyListener] Thread Error: {e}")
         finally:
@@ -694,6 +738,13 @@ class HotkeyRotatorApp(QtCore.QObject):
 
     def _check_parent_alive(self):
         try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            desired_ms = int(_pmb_ms(5000, 15000, 30000))
+            if self._watchdog_timer.interval() != desired_ms:
+                self._watchdog_timer.setInterval(desired_ms)
+        except Exception:
+            pass
+        try:
             from sys_utils import is_process_alive
             parent_exited = self._parent_pid and self._parent_pid > 1 and not is_process_alive(self._parent_pid)
         except Exception:
@@ -705,9 +756,12 @@ class HotkeyRotatorApp(QtCore.QObject):
         self._watchdog_timer.stop()
         logger.warning(f"🛑 [OrphanGuard] 父进程 (PID={self._parent_pid}) 已退出，HotkeyRotatorApp 自动关闭退出...")
         try:
-            self.hotkey_listener.stop_event.set()
+            self.hotkey_listener.stop()
         except Exception:
-            pass
+            try:
+                self.hotkey_listener.stop_event.set()
+            except Exception:
+                pass
         try:
             self.sync_server.stop()
         except Exception as error:
