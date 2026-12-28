@@ -4777,6 +4777,7 @@ class MarketTideDialog(QDialog):
         else:
             self._config_storage_path = None
         self._closing = False
+        self._closing_with_ats = False
         self._layout_restored = False
         self._multiday_alert_seen: Dict[Tuple[str, str], int] = {}
         global _MARKET_TIDE_INSTANCE
@@ -6052,6 +6053,7 @@ class MarketTideDialog(QDialog):
             window.favorite_toggled.connect(self._toggle_tide_favorite)
             window.current_row_changed.connect(lambda index: self._on_stock_current_changed(index, None, view))
         dock = getattr(window, '_magnetic_dock', None)
+        window._closing_with_ats = False
         if getattr(window, '_closing', False) or getattr(dock, '_closed', False):
             window._closing = False
             if dock is not None:
@@ -6060,12 +6062,13 @@ class MarketTideDialog(QDialog):
             if activate:
                 window.show_normal_position()
             else:
-                if dock is not None and (dock.handle is None or not dock.handle.isVisible()):
+                if dock is not None and not dock.ensure_handle_visible():
                     window.hide_to_edge()
                 window.model.set_favorites(self._tide_favorite_codes)
                 if hasattr(window, '_refresh_global_favorites'):
                     window._refresh_global_favorites()
                 self._update_stock_catch()
+                window.save(visible=True)
                 return
         else:
             window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, not activate)
@@ -6544,6 +6547,7 @@ class MarketTideDialog(QDialog):
     def showEvent(self, event):
         was_closed = self._closing
         self._closing = False
+        self._closing_with_ats = False
         if was_closed:
             self._magnetic_dock.on_window_reopened()
         super().showEvent(event)
@@ -6574,7 +6578,7 @@ class MarketTideDialog(QDialog):
 
     def hideEvent(self, event):
         docked = bool(getattr(self, 'is_hidden_state', False)) and not self._closing
-        if docked or (not self._closing and self._stock_catch_visible()):
+        if docked or (not self._closing and self._stock_catch_active_or_docked()):
             self.timer.setInterval(self._refresh_interval_ms())
             if not self.timer.isActive():
                 self.timer.start()
@@ -6594,8 +6598,11 @@ class MarketTideDialog(QDialog):
         self._ipc_refresh_pending = False
         self._read_error = ''
         if self._stock_catch_window is not None:
-            self._stock_catch_window.save()
-            self._stock_catch_window._closing = True
+            if not getattr(self._stock_catch_window, '_closing', False):
+                if getattr(self, '_closing_with_ats', False):
+                    self._stock_catch_window._closing_with_ats = True
+                self._stock_catch_window.save()
+                self._stock_catch_window._closing = True
             if hasattr(self._stock_catch_window, '_magnetic_dock'):
                 self._stock_catch_window._magnetic_dock.on_window_closed()
             self._stock_catch_window.hide()
@@ -7125,7 +7132,7 @@ class MarketTideDialog(QDialog):
             self._ipc_debounce_timer.start()
 
     def refresh(self, *, force: bool = False):
-        if self._closing or self.busy or not (self.isVisible() or self.is_hidden_state or self._stock_catch_visible()):
+        if self._closing or self.busy or not (self.isVisible() or self.is_hidden_state or self._stock_catch_active_or_docked()):
             return
         target_ms = self._refresh_interval_ms()
         if self.timer.interval() != target_ms:
@@ -7249,7 +7256,7 @@ class MarketTideDialog(QDialog):
             self._pending_prune_day_models = False
             self.source.prune_day_models()
         docked = self.is_hidden_state
-        if not (self.isVisible() or docked or self._stock_catch_visible()):
+        if not (self.isVisible() or docked or self._stock_catch_active_or_docked()):
             return
         if self._ipc_refresh_pending and not self._ipc_debounce_timer.isActive():
             self._ipc_debounce_timer.start()

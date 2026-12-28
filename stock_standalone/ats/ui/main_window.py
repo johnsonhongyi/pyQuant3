@@ -8880,6 +8880,16 @@ class ATSMainWindow(QMainWindow):
             if hasattr(self, 'daily_limit_up_dialog') and self.daily_limit_up_dialog and not isdeleted(self.daily_limit_up_dialog):
                 if self.daily_limit_up_dialog.isVisible() or getattr(self.daily_limit_up_dialog, 'is_hidden_state', False):
                     self.daily_limit_up_dialog._save_window_states(is_open=True)
+
+            # 1.3 持久化全局潮汐与潮汐个股捕手开启状态（防止后续 topLevelWidgets 遍历 close 覆写 visible=False）
+            tide_win = getattr(self, 'market_tide_dialog', None)
+            if tide_win and not isdeleted(tide_win):
+                tide_win._closing_with_ats = True
+                catch_win = getattr(tide_win, '_stock_catch_window', None)
+                if catch_win and not isdeleted(catch_win):
+                    catch_win._closing_with_ats = True
+                    if catch_win.is_open_for_restore():
+                        catch_win.save(visible=True)
             
             # 2. 持久化所有打开的涨跌分布个股明细窗口状态
             if hasattr(self, 'dist_chart') and hasattr(self.dist_chart, '_active_dialogs'):
@@ -9102,6 +9112,10 @@ class ATSMainWindow(QMainWindow):
         tide_win = getattr(self, 'market_tide_dialog', None)
         if tide_win and not isdeleted(tide_win):
             try:
+                tide_win._closing_with_ats = True
+                catch_win = getattr(tide_win, '_stock_catch_window', None)
+                if catch_win and not isdeleted(catch_win):
+                    catch_win._closing_with_ats = True
                 tide_win.close()
             except Exception:
                 pass
@@ -9931,7 +9945,7 @@ class ATSMainWindow(QMainWindow):
             dialog._restore_stock_catch()
             dialog.timer.setInterval(dialog._refresh_interval_ms())
             dialog.timer.start()
-            if dialog._stock_catch_visible():
+            if dialog._stock_catch_active_or_docked():
                 dialog.refresh()
             return dialog
         if dialog.is_hidden_state:

@@ -2713,3 +2713,204 @@ def test_flat_mode_selected_and_highlighted_distinct_colors():
         assert (sectors - 1) in {sid for _, sid in plot._flat_tiles}
     finally:
         plot.close()
+
+
+def test_stock_catch_auto_follow_ats_restart_and_manual_close(tmp_path, monkeypatch):
+    """回归：潮汐个股捕手未手动关闭时跟随 ATS 自动重启恢复（展开/磁吸双态），手动关闭后不再误复活。"""
+    import os
+    from PyQt6.QtCore import QCoreApplication, QEvent, QThreadPool, QTimer
+    from PyQt6.QtWidgets import QMainWindow
+    import ats.performance
+    from ats.ui import market_tide_dialog as tide_module
+    from ats.ui import market_tide_stock_catch as catch_module
+    from ats.ui.main_window import ATSMainWindow
+    from tk_gui_modules import magnetic_dock
+
+    app = _get_qapp()
+    prev_exiting = app.property('is_app_exiting')
+    prev_env = os.environ.get('ATS_IS_CLOSING')
+    monkeypatch.delenv('ATS_IS_CLOSING', raising=False)
+    app.setProperty('is_app_exiting', False)
+
+    registry = magnetic_dock.CrossProcessDockRegistry('')
+    monkeypatch.setattr(magnetic_dock, '_GLOBAL_MANAGER', magnetic_dock.MagneticDockManager(registry))
+    monkeypatch.setattr(ats.performance, 'ENABLED', False)
+
+    config_path = str(tmp_path / 'ui.json')
+    saved_layout = {
+        'market_tide_ui_layout_v1': {
+            'window_rect': [20, 20, 960, 640],
+            'anchor_edge': 'top',
+            'is_hidden_state': True,
+            'render_style': 'flat',
+        }
+    }
+    real_load = catch_module.load_config_node
+    real_save_nodes = tide_module._save_cfg_nodes
+
+    def _load_stub(key, default, **kw):
+        if key in saved_layout:
+            return dict(saved_layout[key])
+        return real_load(key, default, **kw)
+
+    def _save_nodes_stub(nodes, **kw):
+        for k, v in nodes.items():
+            if k.startswith('market_tide_ui_layout') or k.startswith('market_tide_view_presets'):
+                saved_layout[k] = dict(v)
+        return real_save_nodes(nodes, **kw)
+
+    monkeypatch.setattr(tide_module, '_load_cfg_node', _load_stub)
+    monkeypatch.setattr(tide_module, '_save_cfg_nodes', _save_nodes_stub)
+
+    _, frame, _ = _build_full_scale_snapshot(n_stocks=40, n_sectors=20, n_slots=16)
+    source = TideSource(root=tmp_path, include_industry=False)
+    source.refresh = lambda *a, **kw: (('2026-11-26',), frame)
+    original_tide = tide_module.MarketTideDialog
+
+    def factory(**kwargs):
+        return original_tide(source=source, config_storage_path=config_path, **kwargs)
+
+    monkeypatch.setattr(tide_module, 'MarketTideDialog', factory)
+
+    class _StartupHost(ATSMainWindow):
+        def __init__(self):
+            QMainWindow.__init__(self)
+            self._is_closing = self._is_exiting = False
+            self._ipo_detector_enabled = False
+            self.current_df = None
+            self._market_ui_revision = 0
+            self.market_tide_dialog = None
+
+        def link_stock(self, *args):
+            pass
+
+        def on_stock_clicked(self, *args):
+            pass
+
+        def _apply_unified_layout_on_ready(self):
+            pass
+
+        def _restore_tdx_watchlist_on_startup(self):
+            pass
+
+        def closeEvent(self, event):
+            event.accept()
+
+    def _simulate_ats_exit(host):
+        host._is_closing = True
+        host._is_exiting = True
+        tide_win = host.market_tide_dialog
+        catch_win = getattr(tide_win, '_stock_catch_window', None) if tide_win else None
+        if tide_win is not None:
+            tide_win._closing_with_ats = True
+            if catch_win is not None:
+                catch_win._closing_with_ats = True
+                if catch_win.is_open_for_restore():
+                    catch_win.save(visible=True)
+        # 模拟 ATSMainWindow.closeEvent Step 3: topLevelWidgets 先 close 个股捕手，再 close 潮汐主窗
+        if catch_win is not None:
+            catch_win.close()
+        if tide_win is not None:
+            tide_win.close()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+        app.processEvents()
+        host.close()
+
+    def _start_host():
+        host = _StartupHost()
+        scheduled = []
+        with monkeypatch.context() as ctx:
+            ctx.setattr(QTimer, 'singleShot', lambda delay, cb: scheduled.append((delay, cb)))
+            host.show()
+        restore = next(cb for delay, cb in scheduled if delay == 1900)
+        restore()
+        QThreadPool.globalInstance().waitForDone(3000)
+        app.processEvents()
+        return host
+
+    try:
+        # 场景 A：潮汐磁吸停靠 + 个股捕手展开（切到⚡超跌反攻），ATS 退出后重启应自动恢复
+        host_a = _start_host()
+        dlg_a = host_a.market_tide_dialog
+        assert dlg_a is not None and dlg_a.is_hidden_state
+        dlg_a._open_stock_catch(activate=True)
+        catch_a = dlg_a._stock_catch_window
+        catch_a.exhaustion_sprint_button.setChecked(True)
+        catch_a.move(140, 180)
+        catch_a.resize(860, 340)
+        app.processEvents()
+        assert catch_a.isVisible() and catch_a.exhaustion_sprint_button.isChecked()
+        _simulate_ats_exit(host_a)
+
+        cfg_a = catch_module.load_config_node(catch_module._CONFIG_NODE, {}, config_path=config_path)
+        assert cfg_a.get('visible') is True
+        assert cfg_a.get('exhaustion_sprint') is True
+
+        host_a2 = _start_host()
+        dlg_a2 = host_a2.market_tide_dialog
+        catch_a2 = dlg_a2._stock_catch_window
+        assert catch_a2 is not None and catch_a2.isVisible()
+        assert catch_a2.exhaustion_sprint_button.isChecked()
+        assert catch_a2._opp_live_timer.isActive()
+        assert dlg_a2.frame is frame
+
+        # 场景 B：个股捕手磁吸收起，ATS 退出后重启应恢复磁吸把手且刷新数据帧
+        catch_a2.anchor_edge = 'right'
+        catch_a2.normal_geometry = catch_a2.geometry()
+        assert catch_a2.hide_to_edge()
+        app.processEvents()
+        assert catch_a2.is_hidden_state and not catch_a2.isVisible()
+        _simulate_ats_exit(host_a2)
+
+        cfg_b = catch_module.load_config_node(catch_module._CONFIG_NODE, {}, config_path=config_path)
+        assert cfg_b.get('visible') is True
+        assert cfg_b.get('is_hidden_state') is True
+        assert cfg_b.get('anchor_edge') == 'right'
+
+        host_b = _start_host()
+        dlg_b = host_b.market_tide_dialog
+        catch_b = dlg_b._stock_catch_window
+        assert catch_b is not None and catch_b.is_hidden_state and not catch_b.isVisible()
+        assert catch_b._magnetic_dock.handle is not None and catch_b._magnetic_dock.handle.isVisible()
+        assert dlg_b.frame is frame
+
+        # 场景 C：ATS 正常运行期间手动关闭个股捕手，再退出 ATS 后重启不应再自动拉起
+        catch_b.show_normal_position()
+        app.processEvents()
+        assert catch_b.isVisible()
+        catch_b.close()
+        app.processEvents()
+        cfg_c = catch_module.load_config_node(catch_module._CONFIG_NODE, {}, config_path=config_path)
+        assert cfg_c.get('visible') is False
+        _simulate_ats_exit(host_b)
+
+        host_c = _start_host()
+        dlg_c = host_c.market_tide_dialog
+        assert dlg_c._stock_catch_window is None
+        _simulate_ats_exit(host_c)
+
+        # 场景 D：潮汐普通展开态 + 个股捕手展开（📈主升结构），ATS 退出后重启走 showEvent 自动恢复
+        saved_layout['market_tide_ui_layout_v1']['is_hidden_state'] = False
+        host_d = _start_host()
+        dlg_d = host_d.market_tide_dialog
+        assert dlg_d.isVisible() and not dlg_d.is_hidden_state
+        dlg_d._open_stock_catch(activate=True)
+        catch_d = dlg_d._stock_catch_window
+        catch_d.main_uptrend_button.setChecked(True)
+        app.processEvents()
+        _simulate_ats_exit(host_d)
+
+        host_d2 = _start_host()
+        dlg_d2 = host_d2.market_tide_dialog
+        catch_d2 = dlg_d2._stock_catch_window
+        assert dlg_d2.isVisible() and catch_d2 is not None and catch_d2.isVisible()
+        assert catch_d2.main_uptrend_button.isChecked()
+        assert catch_d2._opp_live_timer.isActive()
+        _simulate_ats_exit(host_d2)
+    finally:
+        app.setProperty('is_app_exiting', prev_exiting)
+        if prev_env is None:
+            os.environ.pop('ATS_IS_CLOSING', None)
+        else:
+            os.environ['ATS_IS_CLOSING'] = prev_env
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any, Dict, List, Optional
 
@@ -979,6 +980,7 @@ class StockCatchDialog(QDialog):
         self._in_snap_action = False
         self._is_programmatic_move = False
         self._closing = False
+        self._closing_with_ats = False
         self._top_restore_dock = None
         self.leave_ticks = 0
         self.pool_button = QPushButton('信号池')
@@ -1200,7 +1202,7 @@ class StockCatchDialog(QDialog):
                 self.ebb_only_button.setChecked(False)
                 self.ebb_only_button.blockSignals(False)
         self._sync_opportunity_controls()
-        if self.is_hidden_state and (self.opportunity_button.isChecked() or self.multiday_button.isChecked()):
+        if self.is_hidden_state and (self._is_live_refresh_mode() or self.multiday_button.isChecked()):
             self._render(force=True)
 
     def _on_header_section_resized(self, *_args):
@@ -1363,6 +1365,8 @@ class StockCatchDialog(QDialog):
 
     def save(self, visible=None):
         self._save_timer.stop()
+        if visible is None and getattr(self, '_closing', False):
+            return
         if self.anchor_edge and self.normal_geometry is not None:
             rect = QRect(self.normal_geometry)
         else:
@@ -1394,10 +1398,39 @@ class StockCatchDialog(QDialog):
             except Exception:
                 pass
 
-    def _is_active_or_docked(self) -> bool:
+    def is_open_for_restore(self) -> bool:
         return not getattr(self, '_closing', False) and (
             self.isVisible() or bool(getattr(self, 'is_hidden_state', False))
         )
+
+    def _is_closing_with_ats(self) -> bool:
+        if getattr(self, '_closing_with_ats', False) or os.environ.get('ATS_IS_CLOSING') == '1':
+            return True
+        app = QApplication.instance()
+        if app is not None and bool(app.property('is_app_exiting')):
+            return True
+        parent = self.parent()
+        for _ in range(6):
+            if parent is None:
+                break
+            if (
+                getattr(parent, '_closing_with_ats', False)
+                or getattr(parent, '_is_closing', False)
+                or getattr(parent, '_is_exiting', False)
+            ):
+                return True
+            parent = parent.parent() if hasattr(parent, 'parent') else None
+        return False
+
+    def _is_live_refresh_mode(self) -> bool:
+        return bool(
+            self.opportunity_button.isChecked()
+            or self.exhaustion_sprint_button.isChecked()
+            or self.main_uptrend_button.isChecked()
+        )
+
+    def _is_active_or_docked(self) -> bool:
+        return self.is_open_for_restore()
 
     def _update_dock_window_title(self, mode_label: str = '', shown: Optional[int] = None, total: Optional[int] = None):
         if not mode_label or shown is None:
@@ -1470,6 +1503,7 @@ class StockCatchDialog(QDialog):
     def showEvent(self, event):
         was_closed = getattr(self, '_closing', False)
         self._closing = False
+        self._closing_with_ats = False
         if was_closed:
             self._magnetic_dock.on_window_reopened()
         super().showEvent(event)
@@ -1496,14 +1530,14 @@ class StockCatchDialog(QDialog):
             self.hover_timer.start()
         if self._auto_fit_enabled:
             self._fit_timer.start()
-        if self.opportunity_button.isChecked():
+        if self._is_live_refresh_mode():
             self._opp_live_timer.setInterval(3000)
             self._opp_live_timer.start()
             self._render(force=True)
 
     def hideEvent(self, event):
         docked = bool(getattr(self, 'is_hidden_state', False)) and not getattr(self, '_closing', False)
-        if docked and self.opportunity_button.isChecked():
+        if docked and self._is_live_refresh_mode():
             self._opp_live_timer.setInterval(10000)
             if not self._opp_live_timer.isActive():
                 self._opp_live_timer.start()
@@ -1550,14 +1584,19 @@ class StockCatchDialog(QDialog):
             self._save_timer.start()
 
     def closeEvent(self, event):
+        if getattr(self, '_closing', False):
+            super().closeEvent(event)
+            return
+        closing_with_ats = self._is_closing_with_ats()
+        restore_visible = bool(self.is_open_for_restore() and closing_with_ats)
         self._closing = True
         self._opp_live_timer.stop()
         self._fit_timer.stop()
         self.snap_timer.stop()
         self.hover_timer.stop()
-        self._magnetic_dock.on_window_closed()
         self._capture_valid_rect()
-        self.save(visible=False)
+        self.save(visible=restore_visible)
+        self._magnetic_dock.on_window_closed()
         self.update_frame(None, 0, '')
         super().closeEvent(event)
 
@@ -1565,9 +1604,10 @@ class StockCatchDialog(QDialog):
         is_opp = self.opportunity_button.isChecked()
         is_ex = self.exhaustion_sprint_button.isChecked()
         is_mu = self.main_uptrend_button.isChecked()
+        live_mode = self._is_live_refresh_mode()
         self.buyable_only_button.setVisible(is_opp or is_ex or is_mu)
         self.buyable_only_button.setEnabled(is_opp or is_ex or is_mu)
-        if self._is_active_or_docked() and (is_opp or is_ex or is_mu):
+        if self._is_active_or_docked() and live_mode:
             self._opp_live_timer.setInterval(3000 if self.isVisible() else 10000)
             if not self._opp_live_timer.isActive():
                 self._opp_live_timer.start()
