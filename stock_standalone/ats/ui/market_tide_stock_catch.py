@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-from PyQt6.QtCore import QAbstractTableModel, QByteArray, QModelIndex, QObject, QPoint, QRect, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    QAbstractTableModel, QByteArray, QEvent, QItemSelectionModel, QModelIndex, QObject,
+    QPoint, QRect, QRunnable, Qt, QThreadPool, QTimer, pyqtSignal,
+)
 from PyQt6.QtGui import QColor, QGuiApplication
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
+    QAbstractItemView, QApplication, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
     QPushButton, QSizePolicy, QTableView, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
@@ -252,6 +256,77 @@ class StockCatchModel(QAbstractTableModel):
             return self._str_key(align.get('ebb_label') or v3_info.get('kinetic_label') or align.get('profit_state'))
         return (True, '')
 
+    def _displayed_codes(self) -> List[str]:
+        if self.opportunity_rows is not None:
+            return [str(r.get('code', '')).strip().zfill(6) for r in self.opportunity_rows]
+        if self.multiday_rows is not None:
+            return [str(r.get('code', '')).strip().zfill(6) for r in self.multiday_rows]
+        if self.data_frame is not None and len(self.ids) > 0:
+            codes = self.data_frame.get('codes') or ()
+            n_codes = len(codes)
+            return [str(codes[int(sid)]).strip().zfill(6) if 0 <= int(sid) < n_codes else '' for sid in self.ids]
+        return []
+
+    def find_row_by_code(self, code: str) -> Optional[int]:
+        target = str(code or '').strip()
+        if not target:
+            return None
+        target6 = target.zfill(6)
+        for row_i, c in enumerate(self._displayed_codes()):
+            if c == target6:
+                return row_i
+        return None
+
+    def is_same_default_rows(self, mode: str, rows: List[dict]) -> bool:
+        if mode == 'opp':
+            return self._default_opportunity_rows is not None and self._default_opportunity_rows == rows
+        if mode == 'md':
+            return self._default_multiday_rows is not None and self._default_multiday_rows == rows
+        return False
+
+    def _current_mode_tag(self) -> str:
+        if self.opportunity_rows is not None:
+            return 'opp'
+        if self.multiday_rows is not None:
+            return 'md'
+        if self.data_frame is not None:
+            return 'frame'
+        return ''
+
+    def _sorted_copy(self, mode: str, seq, *, frame=None, slot=None, first=None, entered=None, align_cache=None, v3_cache=None):
+        col = int(self._sort_column)
+        desc = (self._sort_order == Qt.SortOrder.DescendingOrder)
+        if col < 0:
+            return list(seq)
+        prev_df, prev_slot, prev_first, prev_entered = self.data_frame, self.slot, self.first, self.entered
+        prev_align, prev_v3 = self._align_cache, self._v3_cache
+        try:
+            if mode == 'frame' and frame is not None:
+                self.data_frame = frame
+                if slot is not None:
+                    self.slot = slot
+                if first is not None:
+                    self.first = first
+                if entered is not None:
+                    self.entered = entered
+                if align_cache is not None:
+                    self._align_cache = dict(align_cache)
+                if v3_cache is not None:
+                    self._v3_cache = dict(v3_cache)
+            valid = []
+            missing = []
+            for item in seq:
+                is_miss, key = self._extract_sort_key_for_item(mode, item, col)
+                if is_miss:
+                    missing.append(item)
+                else:
+                    valid.append((key, item))
+            valid.sort(key=lambda pair: pair[0], reverse=desc)
+            return [item for _k, item in valid] + missing
+        finally:
+            self.data_frame, self.slot, self.first, self.entered = prev_df, prev_slot, prev_first, prev_entered
+            self._align_cache, self._v3_cache = prev_align, prev_v3
+
     def _apply_sort_inplace(self) -> None:
         col = int(self._sort_column)
         desc = (self._sort_order == Qt.SortOrder.DescendingOrder)
@@ -309,41 +384,105 @@ class StockCatchModel(QAbstractTableModel):
         *,
         align_cache: Optional[Dict[str, dict]] = None,
         v3_cache: Optional[Dict[str, dict]] = None,
-    ):
+        defer_if_reorder: bool = False,
+    ) -> Optional[bool]:
+        new_default_ids = np.asarray(ids, dtype=int).copy()
+        new_align = dict(align_cache or {})
+        new_v3 = dict(v3_cache or {})
+        old_mode = self._current_mode_tag()
+        old_codes = self._displayed_codes()
+        if frame is not None and len(new_default_ids) > 0:
+            sorted_list = self._sorted_copy(
+                'frame', new_default_ids.tolist(),
+                frame=frame, slot=slot, first=first, entered=entered,
+                align_cache=new_align, v3_cache=new_v3,
+            )
+            new_ids_arr = np.asarray(sorted_list, dtype=int)
+            codes_seq = frame.get('codes') or ()
+            n_codes = len(codes_seq)
+            new_codes = [str(codes_seq[int(sid)]).strip().zfill(6) if 0 <= int(sid) < n_codes else '' for sid in new_ids_arr]
+        else:
+            new_ids_arr = new_default_ids
+            new_codes = []
+
+        if old_mode == 'frame' and len(old_codes) > 0 and old_codes == new_codes:
+            self.data_frame, self.slot = frame, slot
+            self._default_ids = new_default_ids
+            self.ids = new_ids_arr
+            self.first, self.entered = first, entered
+            self._align_cache = new_align
+            self._v3_cache = new_v3
+            self.dataChanged.emit(self.index(0, 0), self.index(len(new_ids_arr) - 1, self.columnCount() - 1))
+            return False
+
+        if defer_if_reorder and old_mode == 'frame' and len(old_codes) > 0 and old_codes != new_codes:
+            return None
+
         self.beginResetModel()
         self.data_frame, self.slot = frame, slot
-        self._default_ids = np.asarray(ids, dtype=int).copy()
+        self._default_ids = new_default_ids
         self._default_multiday_rows = None
         self._default_opportunity_rows = None
         self.first, self.entered = first, entered
         self.multiday_rows = None
         self.opportunity_rows = None
-        self._align_cache = dict(align_cache or {})
-        self._v3_cache = dict(v3_cache or {})
-        self._apply_sort_inplace()
+        self._align_cache = new_align
+        self._v3_cache = new_v3
+        self.ids = new_ids_arr
         self.endResetModel()
+        return True
 
-    def set_multiday_rows(self, rows: List[dict]):
+    def set_multiday_rows(self, rows: List[dict], *, defer_if_reorder: bool = False) -> Optional[bool]:
+        raw_rows = list(rows or ())
+        old_mode = self._current_mode_tag()
+        old_codes = self._displayed_codes()
+        sorted_rows = self._sorted_copy('md', raw_rows)
+        new_codes = [str(r.get('code', '')).strip().zfill(6) for r in sorted_rows]
+
+        if old_mode == 'md' and len(old_codes) > 0 and old_codes == new_codes:
+            self._default_multiday_rows = raw_rows
+            self.multiday_rows = sorted_rows
+            self.dataChanged.emit(self.index(0, 0), self.index(len(sorted_rows) - 1, self.columnCount() - 1))
+            return False
+
+        if defer_if_reorder and old_mode == 'md' and len(old_codes) > 0 and old_codes != new_codes:
+            return None
+
         self.beginResetModel()
-        self._default_multiday_rows = list(rows or ())
+        self._default_multiday_rows = raw_rows
         self._default_opportunity_rows = None
         self._default_ids = np.empty(0, dtype=int)
-        self.multiday_rows = list(self._default_multiday_rows)
+        self.multiday_rows = sorted_rows
         self.opportunity_rows = None
         self.ids = np.empty(0, dtype=int)
-        self._apply_sort_inplace()
         self.endResetModel()
+        return True
 
-    def set_opportunity_rows(self, rows: List[dict]):
+    def set_opportunity_rows(self, rows: List[dict], *, defer_if_reorder: bool = False) -> Optional[bool]:
+        raw_rows = list(rows or ())
+        old_mode = self._current_mode_tag()
+        old_codes = self._displayed_codes()
+        sorted_rows = self._sorted_copy('opp', raw_rows)
+        new_codes = [str(r.get('code', '')).strip().zfill(6) for r in sorted_rows]
+
+        if old_mode == 'opp' and len(old_codes) > 0 and old_codes == new_codes:
+            self._default_opportunity_rows = raw_rows
+            self.opportunity_rows = sorted_rows
+            self.dataChanged.emit(self.index(0, 0), self.index(len(sorted_rows) - 1, self.columnCount() - 1))
+            return False
+
+        if defer_if_reorder and old_mode == 'opp' and len(old_codes) > 0 and old_codes != new_codes:
+            return None
+
         self.beginResetModel()
-        self._default_opportunity_rows = list(rows or ())
+        self._default_opportunity_rows = raw_rows
         self._default_multiday_rows = None
         self._default_ids = np.empty(0, dtype=int)
-        self.opportunity_rows = list(self._default_opportunity_rows)
+        self.opportunity_rows = sorted_rows
         self.multiday_rows = None
         self.ids = np.empty(0, dtype=int)
-        self._apply_sort_inplace()
         self.endResetModel()
+        return True
 
     def set_favorites(self, codes):
         updated = set(codes)
@@ -824,6 +963,14 @@ class StockCatchDialog(QDialog):
         self._opp_live_timer.setInterval(1000)
         self._opp_rev_seen = -1
         self._opp_live_timer.timeout.connect(self._on_opp_timer_tick)
+        self._last_user_nav_mono = 0.0
+        self._active_view_mode = ''
+        self._active_slot = None
+        self._active_day = ''
+        self._deferred_render_timer = QTimer(self)
+        self._deferred_render_timer.setSingleShot(True)
+        self._deferred_render_timer.setInterval(1800)
+        self._deferred_render_timer.timeout.connect(lambda: self._render(force=False))
         self._last_valid_rect = None
         self.anchor_edge = None
         self.normal_geometry = None
@@ -936,6 +1083,8 @@ class StockCatchDialog(QDialog):
         header.sortIndicatorChanged.connect(self._on_sort_indicator_changed)
         header.sectionResized.connect(self._on_header_section_resized)
         self.view.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
+        self.view.installEventFilter(self)
+        self.view.viewport().installEventFilter(self)
         self.search.setMinimumWidth(40)
         for _btn in (
             self.pool_button,
@@ -1696,6 +1845,59 @@ class StockCatchDialog(QDialog):
         except Exception:
             pass
 
+    def eventFilter(self, watched, event):
+        view = getattr(self, 'view', None)
+        if view is not None:
+            etype = event.type()
+            if watched is view and etype == QEvent.Type.KeyPress and event.key() in (
+                Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown,
+                Qt.Key.Key_Home, Qt.Key.Key_End, Qt.Key.Key_Left, Qt.Key.Key_Right,
+            ):
+                self._last_user_nav_mono = time.monotonic()
+            elif watched is view.viewport() and etype in (QEvent.Type.MouseButtonPress, QEvent.Type.Wheel):
+                self._last_user_nav_mono = time.monotonic()
+        return super().eventFilter(watched, event)
+
+    def _is_user_navigating(self, grace_sec: float = 1.8) -> bool:
+        if (time.monotonic() - float(getattr(self, '_last_user_nav_mono', 0.0) or 0.0)) < grace_sec:
+            return True
+        return QApplication.mouseButtons() != Qt.MouseButton.NoButton
+
+    def _apply_model_update_preserving_view(self, apply_fn) -> Optional[bool]:
+        cur_idx = self.view.currentIndex()
+        selected_code = self._selected_code()
+        cur_row = cur_idx.row() if cur_idx.isValid() else -1
+        cur_col = cur_idx.column() if cur_idx.isValid() else 0
+        v_scroll = self.view.verticalScrollBar().value()
+        h_scroll = self.view.horizontalScrollBar().value()
+        had_focus = self.view.hasFocus()
+
+        self._updating_model = True
+        try:
+            res = apply_fn()
+            if res is None:
+                if hasattr(self, '_deferred_render_timer'):
+                    self._deferred_render_timer.start(1800)
+                return None
+            self.view.setEnabled(True)
+            if res is True:
+                match = self.model.find_row_by_code(selected_code)
+                if match is None and cur_row >= 0 and self.model.rowCount() > 0:
+                    match = min(cur_row, self.model.rowCount() - 1)
+                if match is not None and self.model.columnCount() > 0:
+                    target_col = max(0, min(cur_col, self.model.columnCount() - 1))
+                    self.view.selectionModel().setCurrentIndex(
+                        self.model.index(match, target_col),
+                        QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+                self.view.verticalScrollBar().setValue(v_scroll)
+                self.view.horizontalScrollBar().setValue(h_scroll)
+                if had_focus and not self.view.hasFocus():
+                    self.view.setFocus(Qt.FocusReason.OtherFocusReason)
+            return bool(res)
+        finally:
+            self._updating_model = False
+
     def _render(self, *, force: bool = False):
         self._refresh_stats_bar()
         query = self.search.text().strip().casefold()
@@ -1707,7 +1909,6 @@ class StockCatchDialog(QDialog):
             v3_stamp = ('v3_pendulum', req_key, req_slot, query, eng.data_revision)
             if not force and self._stamp == v3_stamp:
                 return
-            self._stamp = v3_stamp
             res = eng.build_v3_pendulum_view(
                 frame=req_frame,
                 slot=req_slot if req_frame is not None else None,
@@ -1722,13 +1923,20 @@ class StockCatchDialog(QDialog):
                     or query in str(r.get('compact_sector', '')).casefold()
                     or query in str(r.get('sector', '')).casefold()
                 ]
-            if self.model.opportunity_rows != rows:
-                self._updating_model = True
-                try:
-                    self.model.set_opportunity_rows(rows)
-                    self.view.setEnabled(True)
-                finally:
-                    self._updating_model = False
+            same_mode = (self._active_view_mode == 'v3_pendulum')
+            cur_day = str((req_frame or {}).get('day', '') or '')
+            same_slot = (self._active_slot == req_slot and self._active_day == cur_day)
+            if not same_mode or not self.model.is_same_default_rows('opp', rows):
+                defer_reorder = (not force and same_mode and same_slot and self._is_user_navigating())
+                applied = self._apply_model_update_preserving_view(
+                    lambda: self.model.set_opportunity_rows(rows, defer_if_reorder=defer_reorder)
+                )
+                if applied is None:
+                    return
+            self._active_view_mode = 'v3_pendulum'
+            self._active_slot = req_slot
+            self._active_day = cur_day
+            self._stamp = v3_stamp
             self.update_favorite_button()
             v3_s = res.get('v3_summary') or {}
             nvr_v = v3_s.get('mkt_water_norm_vr')
@@ -1747,7 +1955,6 @@ class StockCatchDialog(QDialog):
             opp_stamp = ('opportunity', req_key, req_slot, only_buy, strong_only, query, eng_rev)
             if not force and self._stamp == opp_stamp:
                 return
-            self._stamp = opp_stamp
             self._opp_rev_seen = eng_rev
             res = eng.build_today_actionable_opportunities(
                 frame=req_frame,
@@ -1764,19 +1971,20 @@ class StockCatchDialog(QDialog):
                     or query in str(r.get('sector', '')).casefold()
                     or query in str(r.get('action_tag', '')).casefold()
                 ]
-            if self.model.opportunity_rows != rows:
-                current = self.view.currentIndex()
-                selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
-                self._updating_model = True
-                try:
-                    self.model.set_opportunity_rows(rows)
-                    self.view.setEnabled(True)
-                    if selected:
-                        match = next((i for i, r in enumerate(rows) if str(r.get('code', '')).zfill(6) == selected), None)
-                        if match is not None:
-                            self.view.setCurrentIndex(self.model.index(match, 0))
-                finally:
-                    self._updating_model = False
+            same_mode = (self._active_view_mode == 'opportunity')
+            cur_day = str((req_frame or {}).get('day', '') or '')
+            same_slot = (self._active_slot == req_slot and self._active_day == cur_day)
+            if not same_mode or not self.model.is_same_default_rows('opp', rows):
+                defer_reorder = (not force and same_mode and same_slot and self._is_user_navigating())
+                applied = self._apply_model_update_preserving_view(
+                    lambda: self.model.set_opportunity_rows(rows, defer_if_reorder=defer_reorder)
+                )
+                if applied is None:
+                    return
+            self._active_view_mode = 'opportunity'
+            self._active_slot = req_slot
+            self._active_day = cur_day
+            self._stamp = opp_stamp
             self.update_favorite_button()
             cnts = res.get('counts') or {}
             sealed_n = int(cnts.get('sealed', 0))
@@ -1801,7 +2009,6 @@ class StockCatchDialog(QDialog):
             md_stamp = ('multiday', req_key, req_slot, strong_only, ebb_only, query)
             if not force and self._stamp == md_stamp:
                 return
-            self._stamp = md_stamp
             all_rows = eng.get_tracked_rows(only_strong=False)
             rows = [r for r in all_rows if r.get('strong_keep', False)] if strong_only else list(all_rows)
             if query:
@@ -1812,19 +2019,20 @@ class StockCatchDialog(QDialog):
                 ]
             if ebb_only:
                 rows = [r for r in rows if int(r.get('ebb_level') or 0) >= 1]
-            if self.model.multiday_rows != rows:
-                current = self.view.currentIndex()
-                selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
-                self._updating_model = True
-                try:
-                    self.model.set_multiday_rows(rows)
-                    self.view.setEnabled(True)
-                    if selected:
-                        match = next((i for i, r in enumerate(rows) if str(r.get('code', '')).zfill(6) == selected), None)
-                        if match is not None:
-                            self.view.setCurrentIndex(self.model.index(match, 0))
-                finally:
-                    self._updating_model = False
+            same_mode = (self._active_view_mode == 'multiday')
+            cur_day = str((req_frame or {}).get('day', '') or '')
+            same_slot = (self._active_slot == req_slot and self._active_day == cur_day)
+            if not same_mode or not self.model.is_same_default_rows('md', rows):
+                defer_reorder = (not force and same_mode and same_slot and self._is_user_navigating())
+                applied = self._apply_model_update_preserving_view(
+                    lambda: self.model.set_multiday_rows(rows, defer_if_reorder=defer_reorder)
+                )
+                if applied is None:
+                    return
+            self._active_view_mode = 'multiday'
+            self._active_slot = req_slot
+            self._active_day = cur_day
+            self._stamp = md_stamp
             self.update_favorite_button()
             md_label = '多日退潮' if ebb_only else ('多日留强' if strong_only else '多日跟踪')
             self._update_dock_window_title(md_label, len(rows), len(all_rows) if len(all_rows) > 0 else None)
@@ -1970,19 +2178,23 @@ class StockCatchDialog(QDialog):
                 if int((align_cache.get(str(frame['codes'][sid]).zfill(6)) or {}).get('ebb_level') or 0) >= 1
             ], dtype=int)
             summary += f' · 退潮 {len(ids)} 只'
-        current = self.view.currentIndex()
-        selected = self.model.data(self.model.index(current.row(), 0)) if current.isValid() else ''
-        self._updating_model = True
-        try:
-            self.model.set_frame(frame, slot, ids, first, entered, align_cache=align_cache, v3_cache=v3_cache)
-            self.view.setEnabled(True)
-            if selected:
-                codes = frame['codes']
-                match = next((row for row, sid in enumerate(ids) if codes[sid] == selected), None)
-                if match is not None:
-                    self.view.setCurrentIndex(self.model.index(match, 0))
-        finally:
-            self._updating_model = False
+        same_mode = (self._active_view_mode == view_mode)
+        cur_day = str((frame or {}).get('day', '') or '')
+        same_slot = (self._active_slot == slot and self._active_day == cur_day)
+        defer_reorder = (not force and same_mode and same_slot and self._is_user_navigating())
+        applied = self._apply_model_update_preserving_view(
+            lambda: self.model.set_frame(
+                frame, slot, ids, first, entered,
+                align_cache=align_cache, v3_cache=v3_cache,
+                defer_if_reorder=defer_reorder,
+            )
+        )
+        if applied is None:
+            return
+        self._active_view_mode = view_mode
+        self._active_slot = slot
+        self._active_day = cur_day
+        self._stamp = stamp
         self.update_favorite_button()
         self._update_dock_window_title(dock_label, len(ids), base_total if base_total > 0 else None)
         self.status.setText(f'{label} · {summary}')

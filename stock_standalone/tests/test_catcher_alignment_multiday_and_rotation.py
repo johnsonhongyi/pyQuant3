@@ -3098,6 +3098,117 @@ def test_v3_cross_day_rollover_alignment_cold_start_and_npz_cleanup(tmp_path):
     assert today_npz.exists()
 
 
+def test_stock_catch_v3_refresh_preserves_focus_selection_scroll_and_defers_reorder(tmp_path):
+    """验证 StockCatchDialog 在 V3钟摆+排序态下：同序刷新零重置、重排精准保选中/列/焦点、活跃浏览期暂缓重排、StockTableModel 零重置。"""
+    import time
+    from unittest.mock import patch
+    import numpy as np
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QApplication
+
+    from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+    from ats.ui.market_tide_dialog import TideStockModel
+    from ats.ui.market_tide_stock_catch import StockCatchDialog
+
+    app = QApplication.instance() or QApplication([])
+
+    def _make_v3_rows(rev_idx: int, reorder: bool = False):
+        if not reorder:
+            return [
+                {"code": "301148", "name": "嘉戎技术", "day_pct": 13.5 + rev_idx * 0.1, "vwap_bias": 3.2, "price": 58.81 + rev_idx * 0.05, "v3_momentum": 92},
+                {"code": "300068", "name": "ST南都", "day_pct": 10.94, "vwap_bias": 1.8, "price": 1.37, "v3_momentum": 98},
+                {"code": "301190", "name": "善水科技", "day_pct": 10.91, "vwap_bias": 3.7, "price": 26.65, "v3_momentum": 75},
+                {"code": "301565", "name": "中仑新材", "day_pct": 10.80, "vwap_bias": 0.8, "price": 14.60, "v3_momentum": 60},
+                {"code": "600241", "name": "时代万恒", "day_pct": 10.06, "vwap_bias": 4.0, "price": 6.99, "v3_momentum": 94},
+            ]
+        return [
+            {"code": "688999", "name": "新龙头", "day_pct": 18.0, "vwap_bias": 5.0, "price": 40.0, "v3_momentum": 99},
+            {"code": "600241", "name": "时代万恒", "day_pct": 12.2, "vwap_bias": 4.1, "price": 7.12, "v3_momentum": 95},
+            {"code": "301148", "name": "嘉戎技术", "day_pct": 11.1, "vwap_bias": 2.9, "price": 57.5, "v3_momentum": 90},
+            {"code": "300068", "name": "ST南都", "day_pct": 10.94, "vwap_bias": 1.8, "price": 1.37, "v3_momentum": 98},
+            {"code": "301190", "name": "善水科技", "day_pct": 10.91, "vwap_bias": 3.7, "price": 26.65, "v3_momentum": 75},
+        ]
+
+    class _FakeEng:
+        def __init__(self):
+            self.data_revision = 1
+            self.rows = _make_v3_rows(0, reorder=False)
+
+        def build_v3_pendulum_view(self, frame=None, slot=None, limit=60):
+            return {"rows": list(self.rows), "day": "2026-12-28", "clock": "10:12", "v3_summary": {}}
+
+        def get_tracked_rows(self, only_strong=False):
+            return []
+
+    fake_eng = _FakeEng()
+    cfg_path = str(tmp_path / "catch_cfg.json")
+    dlg = StockCatchDialog(lambda _d, _s, _i: "", cfg_path, None)
+    try:
+        dlg.show()
+        dlg.v3_pendulum_button.setChecked(True)
+        with patch.object(CatcherAlignmentEngine, "get_instance", return_value=fake_eng), patch.object(
+            QApplication, "mouseButtons", return_value=Qt.MouseButton.NoButton
+        ):
+            dlg._render(force=True)
+            # 按第 6 列（当日%）降序排序，并选中第 7 列（市场超额）的 301190 善水科技
+            dlg.model.sort(6, Qt.SortOrder.DescendingOrder)
+            row_301190 = dlg.model.find_row_by_code("301190")
+            assert row_301190 is not None
+            dlg.view.setCurrentIndex(dlg.model.index(row_301190, 7))
+            dlg.view.setFocus(Qt.FocusReason.OtherFocusReason)
+            app.processEvents()
+
+            resets = []
+            changes = []
+            dlg.model.modelReset.connect(lambda: resets.append(1))
+            dlg.model.dataChanged.connect(lambda *_: changes.append(1))
+
+            # 1) 同序数值刷新（data_revision 推进，价格变化）-> 零 modelReset，仅 dataChanged，选中/列/焦点全保
+            fake_eng.data_revision = 2
+            fake_eng.rows = _make_v3_rows(1, reorder=False)
+            dlg._render(force=False)
+            assert len(resets) == 0
+            assert len(changes) >= 1
+            assert dlg._selected_code() == "301190"
+            assert dlg.view.currentIndex().column() == 7
+
+            # 2) 用户刚按下方向键（活跃浏览保护窗内）发生后台重排 -> 自动暂缓重排，避免跳行
+            key_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Down, Qt.KeyboardModifier.NoModifier)
+            dlg.eventFilter(dlg.view, key_ev)
+            fake_eng.data_revision = 3
+            fake_eng.rows = _make_v3_rows(2, reorder=True)
+            dlg._render(force=False)
+            assert len(resets) == 0
+            assert dlg.model.find_row_by_code("688999") is None
+
+            # 3) 保护窗过期后刷新 -> 在已排序展示态中精准恢复 301190 与第 7 列
+            dlg._last_user_nav_mono = time.monotonic() - 5.0
+            dlg._render(force=False)
+            assert len(resets) == 1
+            assert dlg._selected_code() == "301190"
+            assert dlg.view.currentIndex().column() == 7
+            assert dlg.view.currentIndex().row() == dlg.model.find_row_by_code("301190")
+            assert dlg.model.find_row_by_code("688999") == 0
+
+            # 4) 验证主表 TideStockModel.set_frame() 同 ids 刷新不触发 modelReset
+            st_model = TideStockModel()
+            f1 = {"codes": ("000001", "000002"), "names": ("A", "B"), "prices": np.zeros((2, 2)), "latest": 1}
+            f2 = {"codes": ("000001", "000002"), "names": ("A", "B"), "prices": np.ones((2, 2)), "latest": 1}
+            st_resets = []
+            st_changes = []
+            st_model.modelReset.connect(lambda: st_resets.append(1))
+            st_model.dataChanged.connect(lambda *_: st_changes.append(1))
+            st_model.set_frame(f1, 0, np.array([0, 1]), ())
+            assert len(st_resets) == 1
+            st_model.set_frame(f2, 1, np.array([0, 1]), ())
+            assert len(st_resets) == 1
+            assert len(st_changes) == 1
+    finally:
+        dlg.close()
+
+
+
 def test_v3_replay_isolation_async_dpm_rewarm_and_water_cache(tmp_path):
     """二次审核收口验证：回放不污染当日状态机、异步底座后到静默重预热、水量不缓存0.0、早盘seed隔离昨日bar。"""
     import time

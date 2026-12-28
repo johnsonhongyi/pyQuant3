@@ -4547,10 +4547,23 @@ class TideStockModel(QAbstractTableModel):
         self.candidate_ids = frozenset()
 
     def set_frame(self, frame: Optional[dict], slot: int, ids, candidate_ids=()):
+        new_ids = np.asarray(ids, dtype=int) if not isinstance(ids, np.ndarray) else ids
+        if (
+            self.data_frame is not None
+            and frame is not None
+            and self.data_frame.get('codes') == frame.get('codes')
+            and len(self.ids) > 0
+            and np.array_equal(self.ids, new_ids)
+        ):
+            self.data_frame = frame
+            self.slot = int(slot)
+            self.candidate_ids = frozenset(candidate_ids)
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.ids) - 1, self.columnCount() - 1))
+            return
         self.beginResetModel()
         self.data_frame = frame
         self.slot = int(slot)
-        self.ids = ids
+        self.ids = new_ids
         self.candidate_ids = frozenset(candidate_ids)
         self.endResetModel()
 
@@ -5426,7 +5439,8 @@ class MarketTideDialog(QDialog):
         if view is not None:
             self._located_stock_code = code
             self._pending_scroll_to_selected = True
-            self._draw(force_tables=True)
+            sc_win = getattr(self, '_stock_catch_window', None)
+            self._draw(force_tables=True, skip_stock_catch=(sc_win is not None and view is getattr(sc_win, 'view', None)))
         self._emit_link_stock(code, name)
 
     def _on_stock_current_changed(self, current: QModelIndex, _prev: QModelIndex = None, view=None):
@@ -5465,7 +5479,8 @@ class MarketTideDialog(QDialog):
         if view is not None:
             self._located_stock_code = code
             self._pending_scroll_to_selected = True
-            self._draw(force_tables=True)
+            sc_win = getattr(self, '_stock_catch_window', None)
+            self._draw(force_tables=True, skip_stock_catch=(sc_win is not None and view is getattr(sc_win, 'view', None)))
         self.status.setText(f'已保留 {code} · 叠加 {len(self._overlay_stock_codes)} 条')
 
         stock_catch = getattr(self, '_stock_catch_window', None)
@@ -7589,7 +7604,7 @@ class MarketTideDialog(QDialog):
 
         return [(sid, rank if col != 1 else 0) for rank, sid in enumerate(sorted_cand.tolist(), 1)]
 
-    def _draw(self, *args, force_tables=False):
+    def _draw(self, *args, force_tables=False, skip_stock_catch=False):
         if self.frame is None:
             return
         d = self.frame
@@ -7628,7 +7643,8 @@ class MarketTideDialog(QDialog):
             self._show_live_water_status(False)
         self.plot.show_frame(d, t, k, mode, metric_mode, render_style, replay=terrain)
         self._sync_plot_overlays(d)
-        self._update_stock_catch()
+        if not skip_stock_catch:
+            self._update_stock_catch()
 
         # 交互拖拽（3D 旋转 / 时间轴滑块）期间优先保障 60fps 渲染，重型标题/捕手/双表推迟至 lod_finished 瞬间同步
         if not force_tables and self.plot._interacting:
