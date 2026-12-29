@@ -39,6 +39,17 @@ echo.
 :: =========================================
 set "BUILD_MODE=onefile_spec"
 set "BUILD_MODE_ARG=%~1"
+set "DRY_RUN=0"
+if /I "%NUITKA_DRY_RUN%"=="1" set "DRY_RUN=1"
+if /I "%~1"=="--dry-run" (
+    set "DRY_RUN=1"
+    set "BUILD_MODE_ARG=onefile_spec"
+) else if /I "%~1"=="dryrun" (
+    set "DRY_RUN=1"
+    set "BUILD_MODE_ARG=onefile_spec"
+)
+if /I "%~2"=="--dry-run" set "DRY_RUN=1"
+if /I "%~2"=="dryrun" set "DRY_RUN=1"
 
 if /I "%BUILD_MODE_ARG%"=="onefile_spec" (
     set "BUILD_MODE=onefile_spec"
@@ -218,6 +229,7 @@ echo.
 echo [INFO] Setting temp directory to C:\Temp and configuring Nuitka cache...
 set TEMP=C:\Temp
 set TMP=C:\Temp
+if not exist "C:\Temp" mkdir "C:\Temp"
 set NUITKA_CACHE_DIR=%~dp0.nuitka_cache\release
 set CC_VERSION=13.2.0
 echo [SUCCESS] TEMP=%TEMP%, TMP=%TMP%, NUITKA_CACHE_DIR=%NUITKA_CACHE_DIR%
@@ -290,6 +302,14 @@ echo.
 :: ===== Create output directory =====
 if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 
+if defined NUITKA_JOBS goto :tk_nuitka_jobs_ready
+set "_JOBS_TMP=%TEMP%\_nuitka_jobs_%RANDOM%.txt"
+"%PYTHON_EXEC%" -c "import os, ctypes; cpus=os.cpu_count() or 4; MS=type('MS',(ctypes.Structure,),{'_fields_':[('dwLength',ctypes.c_ulong),('dwMemoryLoad',ctypes.c_ulong),('ullTotalPhys',ctypes.c_ulonglong),('ullAvailPhys',ctypes.c_ulonglong),('ullTotalPageFile',ctypes.c_ulonglong),('ullAvailPageFile',ctypes.c_ulonglong),('ullTotalVirtual',ctypes.c_ulonglong),('ullAvailVirtual',ctypes.c_ulonglong),('ullAvailExtendedVirtual',ctypes.c_ulonglong)]}); m=MS(); m.dwLength=ctypes.sizeof(MS); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)); ram_gb=m.ullTotalPhys/(1024**3); by_cpu=max(2,min(16,(cpus+1)//2)); by_ram=max(2,int(max(0.0,ram_gb-4.0)//1.5)); print(max(2,min(by_cpu,by_ram)))" > "!_JOBS_TMP!" 2>nul
+if exist "!_JOBS_TMP!" set /p NUITKA_JOBS=<"!_JOBS_TMP!"
+if exist "!_JOBS_TMP!" del /f /q "!_JOBS_TMP!" >nul 2>&1
+:tk_nuitka_jobs_ready
+if not defined NUITKA_JOBS set "NUITKA_JOBS=8"
+echo [INFO] Adaptive Nuitka --jobs=!NUITKA_JOBS!
 
 :: ===== Build Nuitka command =====
 set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
@@ -307,7 +327,7 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --output-dir="%OUTPUT_DIR%" ^
     --no-pyi-file ^
     --lto=no ^
-    --jobs=8 ^
+    --jobs=!NUITKA_JOBS! ^
     --python-flag=no_asserts ^
     --no-deployment-flag=excluded-module-usage ^
     --user-plugin="%~dp0tools\nuitka_smart_optimizer_plugin.py" ^
@@ -320,6 +340,9 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --nofollow-import-to=tables.tests ^
     --nofollow-import-to=tables.nodes.tests ^
     --nofollow-import-to=numpy.tests ^
+    --nofollow-import-to=JSONData.test_* ^
+    --nofollow-import-to=ats.test_* ^
+    --nofollow-import-to=ats.*.test_* ^
     --nofollow-import-to=IPython ^
     --nofollow-import-to=unittest ^
     --nofollow-import-to=numba ^
@@ -448,6 +471,16 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=power_mode_bridge ^
     --include-module=ats.fusion.shadow_compression
 
+
+if "%DRY_RUN%"=="1" (
+    echo.
+    echo [DRY-RUN] Pre-checks passed. BUILD_MODE=%BUILD_MODE% NUITKA_JOBS=!NUITKA_JOBS!
+    echo [DRY-RUN] Final command:
+    echo !CMD!
+    set "PATH=%OLD_PATH%"
+    endlocal
+    exit /b 0
+)
 
 :: ===== Execute compilation =====
 echo ==========================================

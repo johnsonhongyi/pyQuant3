@@ -40,6 +40,17 @@ echo [INFO] ATS build started at: %START_TIME_STR%
 :: standalone 用于首次排查；默认 onefile_spec 与参考脚本保持一致。
 set "BUILD_MODE=onefile_spec"
 set "BUILD_MODE_ARG=%~1"
+set "DRY_RUN=0"
+if /I "%NUITKA_DRY_RUN%"=="1" set "DRY_RUN=1"
+if /I "%~1"=="--dry-run" (
+    set "DRY_RUN=1"
+    set "BUILD_MODE_ARG=onefile_spec"
+) else if /I "%~1"=="dryrun" (
+    set "DRY_RUN=1"
+    set "BUILD_MODE_ARG=onefile_spec"
+)
+if /I "%~2"=="--dry-run" set "DRY_RUN=1"
+if /I "%~2"=="dryrun" set "DRY_RUN=1"
 if /I "%BUILD_MODE_ARG%"=="onefile_spec" (
     set "BUILD_MODE=onefile_spec"
 ) else if /I "%BUILD_MODE_ARG%"=="onefile" (
@@ -231,6 +242,13 @@ for %%F in (
 
 if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 
+if defined NUITKA_JOBS goto :ats_nuitka_jobs_ready
+"%PYTHON_EXEC%" -c "import os, ctypes; cpus=os.cpu_count() or 4; MS=type('MS',(ctypes.Structure,),{'_fields_':[('dwLength',ctypes.c_ulong),('dwMemoryLoad',ctypes.c_ulong),('ullTotalPhys',ctypes.c_ulonglong),('ullAvailPhys',ctypes.c_ulonglong),('ullTotalPageFile',ctypes.c_ulonglong),('ullAvailPageFile',ctypes.c_ulonglong),('ullTotalVirtual',ctypes.c_ulonglong),('ullAvailVirtual',ctypes.c_ulonglong),('ullAvailExtendedVirtual',ctypes.c_ulonglong)]}); m=MS(); m.dwLength=ctypes.sizeof(MS); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)); ram_gb=m.ullTotalPhys/(1024**3); by_cpu=max(2,min(16,(cpus+1)//2)); by_ram=max(2,int(max(0.0,ram_gb-4.0)//1.5)); print(max(2,min(by_cpu,by_ram)))" > "%CAPTURE_FILE%" 2>nul
+set /p NUITKA_JOBS=<"%CAPTURE_FILE%"
+:ats_nuitka_jobs_ready
+if not defined NUITKA_JOBS set "NUITKA_JOBS=8"
+echo [INFO] Adaptive Nuitka --jobs=!NUITKA_JOBS!
+
 :: Runtime data mirrors ats.spec; ATS UI uses PyQt6 and does not bundle Tk.
 set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --output-filename="%OUTPUT_NAME%" ^
@@ -247,7 +265,7 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --output-dir="%OUTPUT_DIR%" ^
     --no-pyi-file ^
     --lto=no ^
-    --jobs=8 ^
+    --jobs=!NUITKA_JOBS! ^
     --python-flag=no_asserts ^
     --no-deployment-flag=excluded-module-usage ^
     --user-plugin="%~dp0tools\nuitka_smart_optimizer_plugin.py" ^
@@ -292,6 +310,9 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --nofollow-import-to=pandas.tests ^
     --nofollow-import-to=numpy.tests ^
     --nofollow-import-to=numpy.testing ^
+    --nofollow-import-to=JSONData.test_* ^
+    --nofollow-import-to=ats.test_* ^
+    --nofollow-import-to=ats.*.test_* ^
     --nofollow-import-to=unittest ^
     --nofollow-import-to=doctest ^
     --nofollow-import-to=bokeh ^
@@ -399,6 +420,16 @@ set CMD="%PYTHON_EXEC%" -m nuitka !NUITKA_MODE_OPT! "%MAIN_SCRIPT%" ^
     --include-module=run_ipo_detector ^
     --include-package=trading_kernel ^
     --include-package=yaml
+if "%DRY_RUN%"=="1" (
+    echo.
+    echo [DRY-RUN] Pre-checks passed. BUILD_MODE=%BUILD_MODE% NUITKA_JOBS=!NUITKA_JOBS!
+    echo [DRY-RUN] Final command:
+    echo !CMD!
+    if defined CAPTURE_FILE if exist "%CAPTURE_FILE%" del /q "%CAPTURE_FILE%" >nul 2>&1
+    set "PATH=%OLD_PATH%"
+    endlocal
+    exit /b 0
+)
 echo.
 echo [INFO] Clang pre-flight check
 set "PROBE_SCRIPT=%NUITKA_CACHE_DIR%\_ats_nuitka_clang_probe.py"
