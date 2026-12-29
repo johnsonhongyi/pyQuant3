@@ -339,6 +339,161 @@ class TestWorker(unittest.TestCase):
         self.assertIn("TdxW.exe", popups[0][1])
         self.assertIn("125.0%单核", popups[0][1])
 
+    def test_low_power_dwm_auto_restart_recovers_without_alert(self):
+        from unittest import mock
+
+        now = {"t": 100.0}
+        logs, popups, restarts = [], [], []
+        snap = {"intr": 9000.0, "cpu": 92.0, "procs": [("dwm.exe", 3652, 85.0, 366.0)]}
+
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: "l",
+            set_active=lambda g: True,
+            interrupt_reader=lambda: snap["intr"],
+            proc_cpu_sampler=lambda: (snap["cpu"], list(snap["procs"])),
+            dwm_restart_fn=lambda: restarts.append(now["t"]) or (True, "ok"),
+            dwm_task_available_fn=lambda: True,
+        )
+        w.cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n",
+            low_guid="l",
+            interrupt_alert_enabled=True,
+            interrupt_alert_threshold=5000,
+            cpu_alert_pct=80.0,
+            interrupt_alert_consecutive=3,
+            dwm_auto_restart_enabled=True,
+            dwm_auto_restart_cpu_pct=20.0,
+            dwm_auto_restart_verify_delay_sec=45.0,
+        )
+        w.status_msg.connect(logs.append)
+        w.interrupt_alert.connect(lambda t, m, s: popups.append((t, m, s)))
+        night = dt(2026, 12, 30, 1, 45)
+        with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+            w.tick(night)
+            for t in (161.0, 222.0, 283.0):
+                now["t"] = t
+                w.tick(night)
+            self.assertEqual(len(restarts), 1)
+            self.assertEqual(w._anomaly_state, "verifying_dwm")
+            self.assertEqual(popups, [])
+            self.assertFalse(any(ppm.INTERRUPT_ALERT_TAG in m for m in logs))
+            # 恢复前（<45s）不提前采样
+            now["t"] = 300.0
+            w.tick(night)
+            self.assertEqual(w._anomaly_state, "verifying_dwm")
+            # 45s 后恢复正常 → 绿字确认、不告警、直接停测
+            snap["intr"] = 1800.0
+            snap["cpu"] = 6.0
+            snap["procs"] = [("ProcessLasso.exe", 98220, 1.0, 60.0)]
+            now["t"] = 330.0
+            w.tick(night)
+            self.assertEqual(w._anomaly_state, "stopped")
+            self.assertEqual(popups, [])
+            self.assertFalse(any(ppm.INTERRUPT_ALERT_TAG in m for m in logs))
+            self.assertTrue(any("已恢复正常" in m for m in logs))
+
+    def test_low_power_dwm_auto_restart_still_bad_alerts_once_no_loop(self):
+        from unittest import mock
+
+        now = {"t": 100.0}
+        logs, popups, restarts = [], [], []
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: "l",
+            set_active=lambda g: True,
+            interrupt_reader=lambda: 9500.0,
+            proc_cpu_sampler=lambda: (90.0, [("dwm.exe", 3652, 82.0, 360.0)]),
+            dwm_restart_fn=lambda: restarts.append(now["t"]) or (True, "ok"),
+            dwm_task_available_fn=lambda: True,
+        )
+        w.cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n",
+            low_guid="l",
+            interrupt_alert_enabled=True,
+            interrupt_alert_consecutive=3,
+            dwm_auto_restart_enabled=True,
+            dwm_auto_restart_cpu_pct=20.0,
+            dwm_auto_restart_verify_delay_sec=45.0,
+            interrupt_alert_backoff_sec=900.0,
+            interrupt_alert_cooldown_sec=3600.0,
+        )
+        w.status_msg.connect(logs.append)
+        w.interrupt_alert.connect(lambda t, m, s: popups.append((t, m, s)))
+        night = dt(2026, 12, 30, 1, 45)
+        with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+            w.tick(night)
+            for t in (161.0, 222.0, 283.0):
+                now["t"] = t
+                w.tick(night)
+            self.assertEqual(len(restarts), 1)
+            self.assertEqual(w._anomaly_state, "verifying_dwm")
+            # 45s 后仍异常 → 发红字+弹窗，进 backoff，不再重启第二次
+            now["t"] = 330.0
+            w.tick(night)
+            self.assertEqual(w._anomaly_state, "backoff")
+            self.assertEqual(len(popups), 1)
+            self.assertIn("自动重启复检后仍检测到异常", popups[0][1])
+            self.assertEqual(len(restarts), 1)
+            # 唤醒回常规重置 _dwm_auto_restart_done_in_low
+            w._get_idle = lambda: 1
+            now["t"] = 400.0
+            w.tick(night)
+            self.assertFalse(w._dwm_auto_restart_done_in_low)
+
+    def test_low_power_dwm_auto_restart_skips_non_dwm_and_rdp_active(self):
+        from unittest import mock
+
+        restarts = []
+        class _RdpEco:
+            def is_in_remote_session(self): return True
+            def is_in_switch_grace(self, now_mono=None): return False
+            def is_auto_switched_to_internal(self): return False
+
+        for procs, eco in (
+            ([("MsMpEng.exe", 6920, 80.0, 500.0)], None),
+            ([("dwm.exe", 3652, 10.0, 100.0)], None),
+            ([("dwm.exe", 3652, 85.0, 360.0)], _RdpEco()),
+        ):
+            now = {"t": 100.0}
+            popups = []
+            w = ppm.PowerPlanWorker(
+                None,
+                get_idle=lambda: 700,
+                get_active=lambda: "l",
+                set_active=lambda g: True,
+                display_eco=eco,
+                interrupt_reader=lambda: 9000.0,
+                proc_cpu_sampler=lambda p=procs: (90.0, list(p)),
+                dwm_restart_fn=lambda: restarts.append(1) or (True, "ok"),
+                dwm_task_available_fn=lambda: True,
+            )
+            w.cfg = dict(
+                CFG,
+                enabled=True,
+                normal_guid="n",
+                low_guid="l",
+                interrupt_alert_enabled=True,
+                interrupt_alert_consecutive=2,
+                dwm_auto_restart_enabled=True,
+                dwm_auto_restart_cpu_pct=20.0,
+            )
+            w.interrupt_alert.connect(lambda t, m, s, pp=popups: pp.append((t, m, s)))
+            night = dt(2026, 12, 30, 1, 45)
+            with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+                w.tick(night)
+                for t in (161.0, 222.0):
+                    now["t"] = t
+                    w.tick(night)
+            self.assertEqual(len(popups), 1)
+        self.assertEqual(restarts, [])
+
     def test_process_cpu_snapshot_monitor_delta(self):
         from types import SimpleNamespace
         from unittest import mock

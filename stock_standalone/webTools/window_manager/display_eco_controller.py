@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import logging
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 # 常量与安全校验
 # ==============================================================================
 RESET_DGPU_TASK_NAME = "WindowManager_ResetDGPU"
+RETURN_CONSOLE_TASK_NAME = "WindowManager_ReturnConsole"
+RESTART_DWM_TASK_NAME = "WindowManager_RestartDWM"
 DEFAULT_INTERNAL_DEVICE = r"\\.\DISPLAY1"
 
 STATELESS_SHELL_EXES = frozenset({
@@ -863,6 +866,42 @@ def turn_off_monitor() -> bool:
         return False
 
 
+def is_workstation_locked() -> bool:
+    """零唤醒精准检测当前会话是否处于锁屏态（WTSINFOEXW.SessionFlags: 0=锁定, 1=解锁）。"""
+    if os.name != "nt":
+        return False
+    try:
+        wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        wts.WTSQuerySessionInformationW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        wts.WTSQuerySessionInformationW.restype = wintypes.BOOL
+        wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        buf_ptr = ctypes.c_void_p()
+        bytes_ret = wintypes.DWORD(0)
+        # WTS_CURRENT_SERVER_HANDLE=0, WTS_CURRENT_SESSION=0xFFFFFFFF, WTSSessionInfoEx=25
+        ok = wts.WTSQuerySessionInformationW(
+            0, 0xFFFFFFFF, 25, ctypes.byref(buf_ptr), ctypes.byref(bytes_ret)
+        )
+        if not ok or not buf_ptr.value:
+            return False
+        try:
+            if bytes_ret.value < 20:
+                return False
+            raw = (ctypes.c_ubyte * 20).from_address(buf_ptr.value)
+            level = ctypes.c_uint32.from_buffer(raw, 0).value
+            session_flags = ctypes.c_int32.from_buffer(raw, 16).value
+            return level == 1 and session_flags == 0
+        finally:
+            wts.WTSFreeMemory(buf_ptr)
+    except Exception:
+        return False
+
+
 def get_session_state() -> str:
     """精准检测当前 Windows 会话三态：'local_active' | 'rdp_active' | 'disconnected'。"""
     if os.name != "nt":
@@ -1343,6 +1382,214 @@ def run_reset_dgpu_task(
 
 
 # ==============================================================================
+# 第 3.5 层（方案 A）：RDP 断开态自动切回物理控制台并锁屏（SYSTEM 无窗计划任务）
+# ==============================================================================
+def _encode_ps_b64(script: str) -> str:
+    return base64.b64encode(str(script).encode("utf-16le")).decode("ascii")
+
+
+def build_return_console_inner_ps_script() -> str:
+    """仅当不存在任何 Active（运行中/活动）会话时，将 Disc（断开/已断开）会话切回 console。"""
+    # 兼容英文与中文 Windows 的 quser 输出（如 'Disc' vs '断开'，'Active' vs '运行中'）
+    return (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$lines=& \"$env:SystemRoot\\System32\\quser.exe\" 2>$null;"
+        "if(-not $lines){exit 0};"
+        "foreach($ln in $lines){if($ln -match '\\s(Active|运行中|活动)(\\s|$)'){exit 0}};"
+        "$sid=$null;"
+        "foreach($ln in $lines){if($ln -match '\\s(\\d+)\\s+(Disc|断开|已断开)(\\s|$)'){$sid=$Matches[1];break}};"
+        "if($sid){& \"$env:SystemRoot\\System32\\tscon.exe\" $sid /dest:console | Out-Null}"
+    )
+
+
+def build_return_console_task_arguments() -> str:
+    b64 = _encode_ps_b64(build_return_console_inner_ps_script())
+    return (
+        f"--headless powershell.exe -NoProfile -NonInteractive "
+        f"-WindowStyle Hidden -EncodedCommand {b64}"
+    )
+
+
+def build_register_return_console_ps_script(user_sid: Optional[str] = None) -> str:
+    """注册 SYSTEM 无窗任务，并给当前用户授予 GRGX（免管理员 /Query 与 /Run）。"""
+    arg = build_return_console_task_arguments()
+    sid_expr = (
+        f"$userSid='{user_sid}';"
+        if user_sid
+        else "$userSid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
+    )
+    return (
+        "$ErrorActionPreference='Stop';"
+        f"{sid_expr}"
+        "$p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;"
+        "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew;"
+        f"$a=New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '{arg}';"
+        f"Register-ScheduledTask -TaskName '{RETURN_CONSOLE_TASK_NAME}' -Action $a -Principal $p -Settings $s -Force | Out-Null;"
+        "$svc=New-Object -ComObject Schedule.Service;$svc.Connect();"
+        f"$t=$svc.GetFolder('\\').GetTask('{RETURN_CONSOLE_TASK_NAME}');"
+        "$sddl=$t.GetSecurityDescriptor(4);"
+        "if($sddl -and ($sddl -notlike \"*$userSid*\")){"
+        "$sddl=$sddl+\"(A;;GRGX;;;$userSid)\";"
+        "$t.SetSecurityDescriptor($sddl,0)}"
+    )
+
+
+def lock_workstation() -> bool:
+    """锁定当前用户会话屏幕（必须在用户交互会话内调用，防 tscon 后桌面暴露）。"""
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.user32.LockWorkStation())
+    except Exception:
+        return False
+
+
+def is_return_console_task_registered(runner: Optional[Callable[..., Any]] = None) -> bool:
+    run_fn = runner or subprocess.run
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        kw: Dict[str, Any] = {"capture_output": True, "timeout": 5, "creationflags": flags}
+        if runner is None:
+            kw["env"] = _clean_env_for_external_launch()
+        p = run_fn(["schtasks", "/Query", "/TN", RETURN_CONSOLE_TASK_NAME], **kw)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def register_return_console_task(
+    *,
+    hwnd: Optional[int] = None,
+    elevate_fn: Optional[Callable[[str, str], int]] = None,
+) -> Tuple[bool, str]:
+    """弹一次 UAC 注册无窗 SYSTEM 归位任务 WindowManager_ReturnConsole（自动授予当前用户执行权）。"""
+    reg_b64 = _encode_ps_b64(build_register_return_console_ps_script())
+    params = f"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {reg_b64}"
+    try:
+        if elevate_fn is not None:
+            rc = int(elevate_fn("powershell.exe", params))
+        else:
+            parent_hwnd = int(hwnd) if hwnd else None
+            rc = int(ctypes.windll.shell32.ShellExecuteW(parent_hwnd, "runas", "powershell.exe", params, None, 0))
+        if rc > 32:
+            return True, (
+                f"已请求 UAC 注册无窗 RDP 归位任务「{RETURN_CONSOLE_TASK_NAME}」（conhost --headless / SYSTEM + 锁屏保护），"
+                "请确认弹窗并稍后查看状态。"
+            )
+        return False, f"UAC 注册取消或失败 (返回码 {rc})"
+    except Exception as exc:
+        return False, f"注册归位任务异常: {exc}"
+
+
+def run_return_console_task(runner: Optional[Callable[..., Any]] = None) -> Tuple[bool, str]:
+    """静默触发 WindowManager_ReturnConsole，将无操作 Disc 会话切回物理控制台。"""
+    run_fn = runner or subprocess.run
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        kw: Dict[str, Any] = {"capture_output": True, "timeout": 10, "creationflags": flags}
+        if runner is None:
+            kw["env"] = _clean_env_for_external_launch()
+        p = run_fn(["schtasks.exe", "/Run", "/TN", RETURN_CONSOLE_TASK_NAME], **kw)
+        if p.returncode == 0:
+            return True, f"已静默触发计划任务 {RETURN_CONSOLE_TASK_NAME}"
+        return False, f"触发任务 {RETURN_CONSOLE_TASK_NAME} 失败 (返回码 {p.returncode})"
+    except Exception as exc:
+        return False, f"触发归位任务异常: {exc}"
+
+
+# ==============================================================================
+# 低功耗自愈：dwm.exe 异常空转自动重启计划任务（SYSTEM 无窗 + 用户 GRGX 执行权）
+# ==============================================================================
+def build_register_restart_dwm_ps_script(user_sid: Optional[str] = None) -> str:
+    """注册仅执行 taskkill.exe /F /IM dwm.exe 的无窗 SYSTEM 任务，并授予当前用户 GRGX。"""
+    sid_expr = (
+        f"$userSid='{user_sid}';"
+        if user_sid
+        else "$userSid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
+    )
+    return (
+        "$ErrorActionPreference='Stop';"
+        f"{sid_expr}"
+        "$p=New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest;"
+        "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew;"
+        "$a=New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless taskkill.exe /F /IM dwm.exe';"
+        f"Register-ScheduledTask -TaskName '{RESTART_DWM_TASK_NAME}' -Action $a -Principal $p -Settings $s -Force | Out-Null;"
+        "$svc=New-Object -ComObject Schedule.Service;$svc.Connect();"
+        f"$t=$svc.GetFolder('\\').GetTask('{RESTART_DWM_TASK_NAME}');"
+        "$sddl=$t.GetSecurityDescriptor(4);"
+        "if($sddl -and ($sddl -notlike \"*$userSid*\")){"
+        "$sddl=$sddl+\"(A;;GRGX;;;$userSid)\";"
+        "$t.SetSecurityDescriptor($sddl,0)}"
+    )
+
+
+def is_restart_dwm_task_registered(runner: Optional[Callable[..., Any]] = None) -> bool:
+    run_fn = runner or subprocess.run
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        kw: Dict[str, Any] = {"capture_output": True, "timeout": 5, "creationflags": flags}
+        if runner is None:
+            kw["env"] = _clean_env_for_external_launch()
+        p = run_fn(["schtasks", "/Query", "/TN", RESTART_DWM_TASK_NAME], **kw)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def register_restart_dwm_task(
+    *,
+    hwnd: Optional[int] = None,
+    elevate_fn: Optional[Callable[[str, str], int]] = None,
+) -> Tuple[bool, str]:
+    """弹一次 UAC 注册无窗 SYSTEM DWM 自愈任务 WindowManager_RestartDWM（授予当前用户执行权）。"""
+    reg_b64 = _encode_ps_b64(build_register_restart_dwm_ps_script())
+    params = f"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {reg_b64}"
+    try:
+        if elevate_fn is not None:
+            rc = int(elevate_fn("powershell.exe", params))
+        else:
+            parent_hwnd = int(hwnd) if hwnd else None
+            rc = int(ctypes.windll.shell32.ShellExecuteW(parent_hwnd, "runas", "powershell.exe", params, None, 0))
+        if rc > 32:
+            return True, (
+                f"已请求 UAC 注册无窗 DWM 自愈任务「{RESTART_DWM_TASK_NAME}」（conhost --headless / SYSTEM），"
+                "请确认弹窗并稍后查看状态。"
+            )
+        return False, f"UAC 注册取消或失败 (返回码 {rc})"
+    except Exception as exc:
+        return False, f"注册 DWM 自愈任务异常: {exc}"
+
+
+def run_restart_dwm_task(
+    *,
+    is_admin_fn: Optional[Callable[[], bool]] = None,
+    runner: Optional[Callable[..., Any]] = None,
+) -> Tuple[bool, str]:
+    """静默重启异常空转的 dwm.exe（管理员直调 taskkill，非管理员走预注册任务零弹窗）。"""
+    check_admin = is_admin_fn or _default_is_admin
+    run_fn = runner or subprocess.run
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        if check_admin():
+            kw: Dict[str, Any] = {"capture_output": True, "timeout": 10, "creationflags": flags}
+            if runner is None:
+                kw["env"] = _clean_env_for_external_launch()
+            p = run_fn(["taskkill.exe", "/F", "/IM", "dwm.exe"], **kw)
+            if p.returncode == 0:
+                return True, "已执行 taskkill /F /IM dwm.exe"
+            return False, f"taskkill 返回码 {p.returncode}: {_decode((p.stdout or b'') + (p.stderr or b'')).strip()}"
+        kw2: Dict[str, Any] = {"capture_output": True, "timeout": 10, "creationflags": flags}
+        if runner is None:
+            kw2["env"] = _clean_env_for_external_launch()
+        p = run_fn(["schtasks.exe", "/Run", "/TN", RESTART_DWM_TASK_NAME], **kw2)
+        if p.returncode == 0:
+            return True, f"已静默触发计划任务 {RESTART_DWM_TASK_NAME}"
+        return False, f"触发任务 {RESTART_DWM_TASK_NAME} 失败 (返回码 {p.returncode})"
+    except Exception as exc:
+        return False, f"重启 dwm.exe 异常: {exc}"
+
+
+# ==============================================================================
 # 总控编排器
 # ==============================================================================
 def _default_save_topology() -> Tuple[bool, str]:
@@ -1378,6 +1625,10 @@ class DisplayEcoController:
         release_shell_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         is_task_registered_fn: Optional[Callable[[], bool]] = None,
         run_reset_task_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+        is_return_console_registered_fn: Optional[Callable[[], bool]] = None,
+        run_return_console_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+        lock_workstation_fn: Optional[Callable[[], bool]] = None,
+        is_workstation_locked_fn: Optional[Callable[[], bool]] = None,
         is_admin_fn: Optional[Callable[[], bool]] = None,
         save_topology_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
         restore_topology_fn: Optional[Callable[[str], Tuple[bool, str]]] = None,
@@ -1400,6 +1651,10 @@ class DisplayEcoController:
         self._release_shell = release_shell_fn or release_dgpu_shell_holders
         self._is_task_registered = is_task_registered_fn or is_reset_dgpu_task_registered
         self._run_reset_task = run_reset_task_fn or run_reset_dgpu_task
+        self._is_return_console_registered = is_return_console_registered_fn or is_return_console_task_registered
+        self._run_return_console = run_return_console_fn or run_return_console_task
+        self._lock_workstation = lock_workstation_fn or lock_workstation
+        self._is_workstation_locked = is_workstation_locked_fn or is_workstation_locked
         self._is_admin = is_admin_fn or _default_is_admin
         self._save_topology = save_topology_fn or _default_save_topology
         self._restore_topology = restore_topology_fn or _default_restore_topology
@@ -1436,6 +1691,12 @@ class DisplayEcoController:
 
     def is_local_active_session(self) -> bool:
         return self.get_session_state() == "local_active"
+
+    def is_workstation_locked(self) -> bool:
+        try:
+            return bool(self._is_workstation_locked())
+        except Exception:
+            return False
 
     def _maybe_turn_off_monitor(self, cfg: Dict[str, Any], *, manual: bool) -> bool:
         """仅在自动闲置节能（非手动测试、非 RDP、未被唤醒中断）完成后关闭屏幕背光。"""
@@ -1537,6 +1798,23 @@ class DisplayEcoController:
     def is_auto_switched_to_internal(self) -> bool:
         return bool(DisplayEcoStateStore.load(path=self._state_path).get("auto_switched_to_internal", False))
 
+    def _has_only_releasable_holders(
+        self,
+        processes: List[str],
+        *,
+        allow_restart_explorer: bool,
+    ) -> bool:
+        parsed = parse_process_entries(processes)
+        if not parsed:
+            return False
+        for name_lower, _pid in parsed:
+            if name_lower in STATELESS_SHELL_EXES:
+                continue
+            if name_lower == "explorer.exe" and allow_restart_explorer:
+                continue
+            return False
+        return True
+
     def _escalate_dgpu_release(
         self,
         cfg: Dict[str, Any],
@@ -1612,6 +1890,49 @@ class DisplayEcoController:
                     diag_after = self._get_inspect_dgpu()
                     procs_after = diag_after.get("processes") or [] if isinstance(diag_after, dict) else []
                     summary_after = str(diag_after.get("gpu_summary") or "").strip() if isinstance(diag_after, dict) else ""
+
+                    # 软复位后常见竞态（仅限 local_active 本地控制台态，此时 DXGI[0] 为核显）：
+                    # TextInputHost/ShellExperienceHost/explorer 在驱动重枚举瞬间重新抓回独显；
+                    # 若无任何用户业务软件占用，补执行一次二次外壳释放再复检 D3。
+                    # 注意：RDP 断开态(disconnected)下物理内屏分离，Windows 会把独显升为 DXGI[0]，
+                    # 重启 explorer 反而会导致 5 个外壳宿主全部重占独显并推高 NVDisplay.Container 与中断率。
+                    allow_exp = bool(cfg.get("display_eco_restart_explorer", False))
+                    if (
+                        self.get_session_state() != "disconnected"
+                        and bool(cfg.get("display_eco_release_shell", True))
+                        and self._has_only_releasable_holders(procs_after, allow_restart_explorer=allow_exp)
+                    ):
+                        rel2 = self._release_shell(procs_after, allow_restart_explorer=allow_exp)
+                        if rel2.get("explorer_restarted"):
+                            self._synthetic_input_until_mono = max(
+                                self._synthetic_input_until_mono, self._monotonic() + 6.0
+                            )
+                        if rel2.get("killed") or rel2.get("explorer_restarted"):
+                            self._log(
+                                f"🧹 [{prefix_label}] 软复位后外壳进程重占独显，已二次释放: "
+                                f"killed={rel2.get('killed')}, explorer_restarted={rel2.get('explorer_restarted')}"
+                            )
+                            polled2, waited2 = self._poll_dgpu_for_d3(
+                                first_wait_sec=4.0, total_wait_sec=20.0, interval_sec=2.0
+                            )
+                            if polled2 is None:
+                                self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，跳过二次释放后轮询")
+                                return False, "已被唤醒中断"
+                            dgpu_state = polled2
+                            state["last_dgpu_state"] = dgpu_state
+                            state["last_dgpu_checked_at"] = time.time()
+                            if dgpu_state == "D3":
+                                state["last_dgpu_holders"] = []
+                                DisplayEcoStateStore.save(state, path=self._state_path)
+                                self._log(
+                                    f"✅ [{prefix_label}] 二次释放外壳后（等待 {waited2:.0f}s），RTX 独显已进入 D3（0W 休眠）"
+                                )
+                                self._maybe_turn_off_monitor(cfg, manual=manual)
+                                return True, "二次释放外壳后独显进入 D3 休眠"
+                            diag_after = self._get_inspect_dgpu()
+                            procs_after = diag_after.get("processes") or [] if isinstance(diag_after, dict) else []
+                            summary_after = str(diag_after.get("gpu_summary") or "").strip() if isinstance(diag_after, dict) else ""
+
                     state["last_dgpu_holders"] = list(procs_after[:12])
                     DisplayEcoStateStore.save(state, path=self._state_path)
                     summary_part = f"（{summary_after}）" if summary_after else ""
@@ -1652,7 +1973,11 @@ class DisplayEcoController:
             if not manual and not self.can_auto_switch(now_mono):
                 return False, "切屏冷却中，暂缓执行"
 
-            # RDP 已断开无人操作：不改动物理屏拓扑/恢复标记，直接释放独显压回 D3
+            # RDP 已断开无人操作：物理内屏已与会话分离，Windows 会把独显升为 DXGI[0]。
+            # - 若启用方案 A 且已注册 WindowManager_ReturnConsole：先锁屏再 tscon 归位到物理控制台，
+            #   再立即锁屏，使 DXGI[0] 切回 AMD 核显后复用本地控制台的完美 D3 释放路径；
+            # - 否则绝不在断开态重启 explorer.exe 或触发软复位（避免 94 MiB 重占与中断飙高）。
+            returned_from_rdp = False
             if not manual and sess == "disconnected":
                 self._last_switch_mono = now_mono
                 dgpu = self._get_dgpu_state()
@@ -1666,20 +1991,73 @@ class DisplayEcoController:
                     self._log("✅ [双屏节能/RDP断开态] RTX 独显已处于 D3（0W 休眠）")
                     self._maybe_turn_off_monitor(cfg, manual=False)
                     return True, "RDP 断开态下独显已处于 D3 休眠"
-                state["last_action"] = "released_dgpu_disconnected"
-                DisplayEcoStateStore.save(state, path=self._state_path)
-                self._log(f"🌙 [双屏节能/RDP断开态] 检测到独显停留在 {dgpu_state}，开始释放占用并尝试进入 D3...")
-                return self._escalate_dgpu_release(
-                    cfg,
-                    state,
-                    manual=False,
-                    prefix_label="双屏节能/RDP断开态",
-                    action_verb="RDP断开态已执行释放",
-                )
+
+                if bool(cfg.get("display_eco_return_console", False)) and self._is_return_console_registered():
+                    self._synthetic_input_until_mono = max(
+                        self._synthetic_input_until_mono, self._monotonic() + 15.0
+                    )
+                    try:
+                        self._lock_workstation()
+                    except Exception:
+                        pass
+                    self._log(
+                        f"🔁 [双屏节能/RDP归位] 检测到独显停留在 {dgpu_state}，"
+                        f"触发 {RETURN_CONSOLE_TASK_NAME} 将会话安全切回物理控制台并锁屏..."
+                    )
+                    ok_rc, rc_msg = self._run_return_console()
+                    if ok_rc:
+                        waited_rc = 0.0
+                        while waited_rc < 8.0:
+                            if self._wait_interruptible(1.0):
+                                self._log("⚡ [双屏节能/RDP归位] 检测到唤醒恢复，中止归位流程")
+                                return False, "已被唤醒中断"
+                            waited_rc += 1.0
+                            if self.get_session_state() == "local_active":
+                                try:
+                                    self._lock_workstation()
+                                except Exception:
+                                    pass
+                                returned_from_rdp = True
+                                self._log(
+                                    f"🔒 [双屏节能/RDP归位] 已归位至物理控制台并锁屏（耗时 {waited_rc:.0f}s），"
+                                    "等待 DXGI 首选切回核显后释放独显..."
+                                )
+                                if self._wait_interruptible(1.5):
+                                    return False, "已被唤醒中断"
+                                sess = "local_active"
+                                break
+                        if not returned_from_rdp:
+                            self._log(
+                                "⚠️ [双屏节能/RDP归位] 触发归位后等待 8s 仍处于 disconnected 态，已安全跳过无效复位"
+                            )
+                    else:
+                        self._log(f"⚠️ [双屏节能/RDP归位] 触发归位任务失败: {rc_msg}")
+
+                if not returned_from_rdp:
+                    state["last_action"] = "skipped_dgpu_reset_disconnected"
+                    DisplayEcoStateStore.save(state, path=self._state_path)
+                    self._log(
+                        f"ℹ️ [双屏节能/RDP断开态] 独显当前为 {dgpu_state}；因 RDP 断开态下 DXGI 默认首选独显，"
+                        "已跳过重启 explorer.exe 与软复位以避免 NVDisplay.Container 与中断飙高"
+                        "（如需自动进 D3 0W，请勾选并注册 RDP 归位任务）"
+                    )
+                    self._maybe_turn_off_monitor(cfg, manual=False)
+                    return True, f"RDP 断开态已跳过无效独显复位（当前: {dgpu_state}）"
 
             topo = self._query_topology()
             active_cnt = int(topo.get("active_count", 1) or 1)
             if not manual and active_cnt < 2:
+                if returned_from_rdp:
+                    state = DisplayEcoStateStore.load(path=self._state_path)
+                    state["last_action"] = "returned_console_and_released"
+                    DisplayEcoStateStore.save(state, path=self._state_path)
+                    return self._escalate_dgpu_release(
+                        cfg,
+                        state,
+                        manual=False,
+                        prefix_label="双屏节能/RDP归位",
+                        action_verb="已切回控制台并执行释放",
+                    )
                 return False, "当前已为单屏状态，无需自动切换"
 
             saved_file = ""
@@ -1769,6 +2147,13 @@ class DisplayEcoController:
                         f"ℹ️ [双屏节能] 当前处于非本地控制台态({sess})，暂缓恢复物理多屏（本地登录后自动恢复）"
                     )
                 return False, f"当前处于非本地控制台态({sess})，暂缓恢复多屏"
+            if not force and self.is_workstation_locked():
+                if not self._rdp_restore_deferred_logged:
+                    self._rdp_restore_deferred_logged = True
+                    self._log(
+                        "ℹ️ [双屏节能] 当前处于锁屏态，暂缓恢复物理多屏（本机解锁操作后自动恢复）"
+                    )
+                return False, "当前处于锁屏态，暂缓恢复多屏"
             self._rdp_restore_deferred_logged = False
 
             topo = self._query_topology()

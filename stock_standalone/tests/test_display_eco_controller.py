@@ -156,6 +156,7 @@ def _make_controller(td, **over):
         get_refresh_fn=lambda dev: 240,
         set_refresh_fn=lambda dev, hz: events.append(("set_hz", dev, hz)) or True,
         is_remote_session_fn=lambda: False,
+        is_workstation_locked_fn=lambda: False,
         turn_off_monitor_fn=lambda: events.append(("screen_off",)) or True,
         sleep_fn=lambda s: None,
         monotonic_fn=lambda: 1000.0,
@@ -701,27 +702,29 @@ def test_disconnected_rdp_session_releases_dgpu_without_losing_restore_flag():
             "auto_switched_to_internal": True,
             "last_dgpu_state": "D0",
         }, path=sp)
-        states = iter([
-            {"available": True, "state": "D0", "sleeping": False},
-            {"available": True, "state": "D3", "sleeping": True},
-        ])
         ctrl, events, logs, _ = _make_controller(
             td,
             get_session_state_fn=lambda: "disconnected",
-            get_dgpu_state_fn=lambda: next(states, {"available": True, "state": "D3", "sleeping": True}),
+            get_dgpu_state_fn=lambda: {"available": True, "state": "D0", "sleeping": False},
             inspect_dgpu_fn=lambda: events.append(("inspect",)) or {"available": True, "processes": ["explorer.exe(100)"]},
         )
-        ok, msg = ctrl.enter_internal_eco({"display_eco_release_shell": True, "display_eco_restart_explorer": True}, manual=False)
+        ok, msg = ctrl.enter_internal_eco({
+            "display_eco_release_shell": True,
+            "display_eco_restart_explorer": True,
+            "display_eco_allow_gpu_reset": True,
+        }, manual=False)
         assert ok is True
-        assert "D3" in msg
+        assert "跳过" in msg
         assert ("switch", "internal") not in events  # 不改动物理显示拓扑
-        assert ("inspect",) in events
-        assert any(e[0] == "release" for e in events)
+        assert ("inspect",) not in events  # 零唤醒，不调 nvidia-smi
+        assert not any(e[0] == "release" for e in events)  # 禁止在 Disc 态重启 explorer.exe
+        assert ("reset",) not in events  # 禁止反复软复位推高 NVDisplay.Container 与中断
         assert ("screen_off",) in events
         st = dec.DisplayEcoStateStore.load(path=sp)
         assert st["auto_switched_to_internal"] is True  # 保留原恢复标记
-        assert st["last_dgpu_state"] == "D3"
-        assert any("RDP断开态" in line for line in logs)
+        assert st["last_dgpu_state"] == "D0"
+        assert st["last_action"] == "skipped_dgpu_reset_disconnected"
+        assert any("DXGI 默认首选独显" in line for line in logs)
 
 
 def test_restore_deferred_during_disconnected_transition_then_recovers_on_local_login():
@@ -861,3 +864,337 @@ def test_layer3_polls_up_to_60s_and_catches_late_d3():
         st = dec.DisplayEcoStateStore.load(path=sp)
         assert st["last_dgpu_state"] == "D3"
         assert st["last_dgpu_holders"] == []
+
+
+def test_post_reset_releases_regrabbed_shell_holders_to_reach_d3():
+    """本地控制台态下（DXGI[0] 为核显），ResetDGPU 后 TextInputHost/explorer 重占独显，自动二次释放后进 D3。"""
+    with tempfile.TemporaryDirectory() as td:
+        released = []
+        dgpu_state = {"state": "D0"}
+        inspect_calls = {"n": 0}
+
+        def _inspect():
+            inspect_calls["n"] += 1
+            if inspect_calls["n"] == 1:
+                return {"available": True, "processes": ["ShellExperienceHost.exe(83116)"]}
+            return {
+                "available": True,
+                "gpu_summary": "RTX 4060, P8, 3.43 W",
+                "processes": ["TextInputHost.exe(12048)", "explorer.exe(96948)"],
+            }
+
+        def _release(procs, allow_restart_explorer=False):
+            released.append((list(procs), allow_restart_explorer))
+            if len(released) == 2:
+                dgpu_state["state"] = "D3"
+                return {"killed": ["textinputhost.exe(12048)"], "explorer_restarted": True, "skipped_user_apps": []}
+            return {"killed": ["shellexperiencehost.exe(83116)"], "explorer_restarted": False, "skipped_user_apps": []}
+
+        ctrl, events, logs, sp = _make_controller(
+            td,
+            get_session_state_fn=lambda: "local_active",
+            get_dgpu_state_fn=lambda: {"available": True, "state": dgpu_state["state"], "sleeping": dgpu_state["state"] == "D3"},
+            inspect_dgpu_fn=_inspect,
+            release_shell_fn=_release,
+        )
+        ok, msg = ctrl.enter_internal_eco({
+            "display_eco_release_shell": True,
+            "display_eco_restart_explorer": True,
+            "display_eco_allow_gpu_reset": True,
+        })
+        assert ok is True
+        assert "D3" in msg
+        assert ("reset",) in events
+        assert len(released) == 2
+        assert released[1][0] == ["TextInputHost.exe(12048)", "explorer.exe(96948)"]
+        assert released[1][1] is True
+        assert any("二次释放" in line and "D3" in line for line in logs)
+        st = dec.DisplayEcoStateStore.load(path=sp)
+        assert st["last_dgpu_state"] == "D3"
+        assert st["last_dgpu_holders"] == []
+
+
+def test_post_reset_skips_second_release_when_user_app_holds_d0():
+    with tempfile.TemporaryDirectory() as td:
+        released = []
+        inspect_calls = {"n": 0}
+
+        def _inspect():
+            inspect_calls["n"] += 1
+            if inspect_calls["n"] == 1:
+                return {"available": True, "processes": ["SearchHost.exe(1)"]}
+            return {"available": True, "processes": ["TextInputHost.exe(2)", "Weixin.exe(3)"]}
+
+        ctrl, events, logs, sp = _make_controller(
+            td,
+            get_session_state_fn=lambda: "local_active",
+            get_dgpu_state_fn=lambda: {"available": True, "state": "D0", "sleeping": False},
+            inspect_dgpu_fn=_inspect,
+            release_shell_fn=lambda procs, allow_restart_explorer=False: released.append(procs) or {"killed": [], "explorer_restarted": False},
+        )
+        ok, msg = ctrl.enter_internal_eco({
+            "display_eco_release_shell": True,
+            "display_eco_restart_explorer": True,
+            "display_eco_allow_gpu_reset": True,
+        })
+        assert ok is True
+        assert "D0" in msg
+        # 有用户软件 Weixin.exe 时绝不二次释放
+        assert len(released) == 1
+
+
+def test_disconnected_worker_does_not_loop_retry_when_dgpu_stuck_d0():
+    now = {"t": 1000.0}
+    calls = []
+
+    class _FakeEco:
+        def is_in_switch_grace(self, now_mono=None): return False
+        def is_in_remote_session(self): return False
+        def is_local_active_session(self): return False
+        def get_session_state(self): return "disconnected"
+        def is_auto_switched_to_internal(self): return True
+        def can_auto_switch(self, now_mono=None): return True
+        def _get_dgpu_state(self): return {"available": True, "state": "D0"}
+        def enter_internal_eco(self, cfg, manual=False):
+            calls.append(now["t"])
+            return True, "ok"
+
+    w = ppm.PowerPlanWorker(
+        None,
+        get_idle=lambda: 999.0,
+        get_active=lambda: "l",
+        set_active=lambda g: True,
+        write_state=lambda **kw: True,
+        display_eco=_FakeEco(),
+    )
+    w.cfg = dict(
+        ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG,
+        enabled=True,
+        normal_guid="n",
+        low_guid="l",
+        display_eco_enabled=True,
+        display_eco_delay_minutes=0,
+    )
+    night = _dt(2026, 12, 30, 0, 40)
+    with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+        w.tick(night)
+        if w._display_eco_thread: w._display_eco_thread.join(timeout=2.0)
+        assert len(calls) == 1
+        # RDP 断开态不再循环重试 ResetDGPU
+        for t in (1185.0, 1370.0, 1600.0):
+            now["t"] = t
+            w.tick(night)
+        assert len(calls) == 1
+
+
+def test_return_console_task_scripts_safe_and_acl():
+    inner = dec.build_return_console_inner_ps_script()
+    assert "Active|运行中|活动" in inner
+    assert "Disc|断开|已断开" in inner
+    assert "tscon.exe" in inner
+    assert "/dest:console" in inner
+
+    reg_ps = dec.build_register_return_console_ps_script(user_sid="S-1-5-21-1001")
+    assert dec.RETURN_CONSOLE_TASK_NAME in reg_ps
+    assert "-UserId 'SYSTEM'" in reg_ps
+    assert "-LogonType ServiceAccount" in reg_ps
+    assert "conhost.exe" in reg_ps
+    assert "--headless" in reg_ps
+    assert "(A;;GRGX;;;$userSid)" in reg_ps
+    assert "S-1-5-21-1001" in reg_ps
+
+
+def test_disconnected_return_console_transitions_locks_and_reaches_d3():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        dec.DisplayEcoStateStore.save({
+            "auto_switched_to_internal": True,
+            "saved_topology_file": "dual.json",
+            "saved_layout_scheme": "tdx_ths_position6400_Left",
+            "last_dgpu_state": "D0",
+        }, path=sp)
+        events = []
+        sess = ["disconnected"]
+        dgpu_state = ["D0"]
+
+        def _run_rc():
+            events.append(("run_return_console",))
+            sess[0] = "local_active"
+            return True, "ok"
+
+        ctrl = dec.DisplayEcoController(
+            state_path=sp,
+            query_topology_fn=lambda: {"active_count": 1, "has_external_connected": True},
+            switch_topology_fn=lambda mode: events.append(("switch", mode)) or (True, "ok"),
+            get_dgpu_state_fn=lambda: {"available": True, "state": dgpu_state[0], "sleeping": dgpu_state[0] == "D3"},
+            inspect_dgpu_fn=lambda: {"available": True, "processes": ["TextInputHost.exe(1)"]},
+            release_shell_fn=lambda procs, allow_restart_explorer=False: (
+                events.append(("release", list(procs), allow_restart_explorer))
+                or dgpu_state.__setitem__(0, "D3")
+                or {"killed": ["textinputhost.exe(1)"], "explorer_restarted": False, "skipped_user_apps": []}
+            ),
+            is_task_registered_fn=lambda: True,
+            run_reset_task_fn=lambda: events.append(("reset",)) or (True, "ok"),
+            is_return_console_registered_fn=lambda: True,
+            run_return_console_fn=_run_rc,
+            lock_workstation_fn=lambda: events.append(("lock",)) or True,
+            is_admin_fn=lambda: False,
+            get_session_state_fn=lambda: sess[0],
+            turn_off_monitor_fn=lambda: events.append(("screen_off",)) or True,
+            sleep_fn=lambda s: None,
+            monotonic_fn=lambda: 100.0,
+            on_log=lambda m: events.append(("log", m)),
+        )
+        ok, msg = ctrl.enter_internal_eco({
+            "display_eco_return_console": True,
+            "display_eco_release_shell": True,
+            "display_eco_restart_explorer": True,
+            "display_eco_allow_gpu_reset": True,
+        }, manual=False)
+        assert ok is True
+        assert "D3" in msg
+        # 必须先锁屏 -> 触发 tscon -> 再锁屏 -> 在 AMD 核显下释放进 D3 -> 熄屏
+        idx_lock1 = events.index(("lock",))
+        idx_rc = events.index(("run_return_console",))
+        idx_rel = next(i for i, e in enumerate(events) if e[0] == "release")
+        assert idx_lock1 < idx_rc < idx_rel
+        assert events.count(("lock",)) >= 2
+        assert ("switch", "internal") not in events  # 单屏下直接释放不重复切屏
+        assert ("screen_off",) in events
+        st = dec.DisplayEcoStateStore.load(path=sp)
+        assert st["auto_switched_to_internal"] is True
+        assert st["saved_topology_file"] == "dual.json"
+        assert st["saved_layout_scheme"] == "tdx_ths_position6400_Left"
+        assert st["last_dgpu_state"] == "D3"
+
+
+def test_disconnected_return_console_timeout_safely_skips_reset():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        events = []
+        ctrl = dec.DisplayEcoController(
+            state_path=sp,
+            query_topology_fn=lambda: {"active_count": 1, "has_external_connected": True},
+            switch_topology_fn=lambda mode: events.append(("switch", mode)) or (True, "ok"),
+            get_dgpu_state_fn=lambda: {"available": True, "state": "D0", "sleeping": False},
+            inspect_dgpu_fn=lambda: events.append(("inspect",)) or {"available": True, "processes": []},
+            release_shell_fn=lambda procs, allow_restart_explorer=False: events.append(("release",)) or {},
+            is_task_registered_fn=lambda: True,
+            run_reset_task_fn=lambda: events.append(("reset",)) or (True, "ok"),
+            is_return_console_registered_fn=lambda: True,
+            run_return_console_fn=lambda: events.append(("run_return_console",)) or (True, "ok"),
+            lock_workstation_fn=lambda: events.append(("lock",)) or True,
+            is_admin_fn=lambda: False,
+            get_session_state_fn=lambda: "disconnected",
+            turn_off_monitor_fn=lambda: events.append(("screen_off",)) or True,
+            sleep_fn=lambda s: None,
+            monotonic_fn=lambda: 100.0,
+        )
+        ok, msg = ctrl.enter_internal_eco({
+            "display_eco_return_console": True,
+            "display_eco_release_shell": True,
+            "display_eco_restart_explorer": True,
+            "display_eco_allow_gpu_reset": True,
+        }, manual=False)
+        assert ok is True
+        assert "跳过" in msg
+        assert ("run_return_console",) in events
+        assert ("inspect",) not in events
+        assert ("release",) not in events
+        assert ("reset",) not in events
+
+
+def test_restore_deferred_while_workstation_locked_then_recovers_on_unlock():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        dec.DisplayEcoStateStore.save({
+            "auto_switched_to_internal": True,
+            "last_dgpu_state": "D3",
+        }, path=sp)
+        locked = [True]
+        events = []
+        logs = []
+        ctrl = dec.DisplayEcoController(
+            state_path=sp,
+            query_topology_fn=lambda: {"active_count": 2, "has_external_connected": True},
+            switch_topology_fn=lambda mode: events.append(("switch", mode)) or (True, "ok"),
+            get_session_state_fn=lambda: "local_active",
+            is_workstation_locked_fn=lambda: locked[0],
+            sleep_fn=lambda s: None,
+            on_log=logs.append,
+        )
+        ok1, msg1 = ctrl.restore_dual_screen(force=False)
+        assert ok1 is False
+        assert "锁屏态" in msg1
+        assert ("switch", "extend") not in events
+        assert dec.DisplayEcoStateStore.load(path=sp)["auto_switched_to_internal"] is True
+        assert any("锁屏态" in line for line in logs)
+
+        locked[0] = False
+        ok2, _ = ctrl.restore_dual_screen(force=False)
+        assert ok2 is True
+        assert ("switch", "extend") in events
+        assert dec.DisplayEcoStateStore.load(path=sp)["auto_switched_to_internal"] is False
+
+
+def test_worker_does_not_restore_dual_screen_on_build_guard_or_lock_or_grace():
+    calls = []
+    state = {"build": "pyinstaller.exe", "locked": False, "grace": False}
+
+    class _FakeEco:
+        _rdp_restore_deferred_logged = False
+        def is_in_switch_grace(self, now_mono=None): return state["grace"]
+        def is_in_remote_session(self): return False
+        def is_local_active_session(self): return True
+        def is_workstation_locked(self): return state["locked"]
+        def is_auto_switched_to_internal(self): return True
+        def can_auto_switch(self, now_mono=None): return False
+        def restore_dual_screen(self, force=False):
+            calls.append(force)
+            return True, "ok"
+
+    idle_val = {"v": 999.0}
+    w = ppm.PowerPlanWorker(
+        None,
+        get_idle=lambda: idle_val["v"],
+        get_active=lambda: "l",
+        set_active=lambda g: True,
+        write_state=lambda **kw: True,
+        display_eco=_FakeEco(),
+        detect_build_proc=lambda: state["build"],
+    )
+    w.cfg = dict(
+        ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG,
+        enabled=True,
+        normal_guid="n",
+        low_guid="l",
+        display_eco_enabled=True,
+        display_eco_auto_restore=True,
+    )
+    night = _dt(2026, 12, 30, 1, 31)
+    # 1. 编译守卫触发 normal -> 绝不恢复双屏
+    assert w.tick(night) == "normal"
+    if w._display_eco_thread: w._display_eco_thread.join(timeout=2.0)
+    assert calls == []
+
+    # 2. 非编译态但处于 grace 窗口且有输入 -> 绝不恢复双屏
+    state["build"] = None
+    idle_val["v"] = 0.0
+    state["grace"] = True
+    w.tick(night)
+    if w._display_eco_thread: w._display_eco_thread.join(timeout=2.0)
+    assert calls == []
+
+    # 3. 锁屏态下（即便有输入或状态变化）-> 绝不主动触发切屏（仅走真实解锁后恢复）
+    state["grace"] = False
+    state["locked"] = True
+    _FakeEco._rdp_restore_deferred_logged = True
+    w.tick(night)
+    if w._display_eco_thread: w._display_eco_thread.join(timeout=2.0)
+    assert calls == []
+
+    # 4. 无编译守卫 + 无 grace + 真正解锁并本机操作 -> 正常恢复双屏
+    state["locked"] = False
+    w.tick(night)
+    if w._display_eco_thread: w._display_eco_thread.join(timeout=2.0)
+    assert calls == [False]

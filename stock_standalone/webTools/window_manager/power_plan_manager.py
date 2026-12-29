@@ -360,6 +360,7 @@ class PowerPlanStore:
         "display_eco_release_shell": True,
         "display_eco_restart_explorer": False,
         "display_eco_allow_gpu_reset": False,
+        "display_eco_return_console": False,
         "display_eco_turn_off_screen": True,
         "process_eco_enabled": True,
         "process_eco_exclude_names": "",
@@ -375,6 +376,9 @@ class PowerPlanStore:
         "interrupt_alert_max_backoff_rounds": 3,
         "interrupt_alert_cooldown_sec": 3600.0,
         "interrupt_alert_autoclose_sec": 15,
+        "dwm_auto_restart_enabled": True,
+        "dwm_auto_restart_cpu_pct": 20.0,
+        "dwm_auto_restart_verify_delay_sec": 45.0,
     }
 
     @staticmethod
@@ -1413,7 +1417,9 @@ class PowerPlanWorker(QThread):
                  get_active_layout_name: Optional[Callable[[], str]] = None,
                  interrupt_reader: Optional[Callable[[], Optional[float]]] = None,
                  proc_cpu_sampler: Optional[Callable[[], Optional[Tuple[float, List[Tuple[str, int, float, float]]]]]] = None,
-                 legion_thermal: Optional[Any] = None):
+                 legion_thermal: Optional[Any] = None,
+                 dwm_restart_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+                 dwm_task_available_fn: Optional[Callable[[], bool]] = None):
         super().__init__(parent)
         self.cfg = PowerPlanStore.load()
         self._running = True
@@ -1445,12 +1451,31 @@ class PowerPlanWorker(QThread):
             self._proc_cpu_sampler = lambda: None
         self._last_anomaly_sample_mono: float = 0.0
         self._next_anomaly_sample_mono: float = 0.0
-        self._anomaly_state: str = "active"  # active | backoff | stopped
+        self._anomaly_state: str = "active"  # active | verifying_dwm | backoff | stopped
         self._anomaly_active_checks: int = 0
         self._anomaly_healthy_streak: int = 0
         self._anomaly_streak: int = 0
         self._anomaly_backoff_rounds: int = 0
+        self._dwm_auto_restart_done_in_low: bool = False
         self._last_anomaly_alert_mono: float = -1e9
+        if dwm_restart_fn is not None:
+            self._dwm_restart_fn = dwm_restart_fn
+        elif "PYTEST_CURRENT_TEST" not in os.environ:
+            def _default_dwm_restart() -> Tuple[bool, str]:
+                from .display_eco_controller import run_restart_dwm_task
+                return run_restart_dwm_task()
+            self._dwm_restart_fn = _default_dwm_restart
+        else:
+            self._dwm_restart_fn = lambda: (False, "pytest disabled")
+        if dwm_task_available_fn is not None:
+            self._dwm_task_available = dwm_task_available_fn
+        elif "PYTEST_CURRENT_TEST" not in os.environ:
+            def _default_dwm_avail() -> bool:
+                from .display_eco_controller import _default_is_admin, is_restart_dwm_task_registered
+                return _default_is_admin() or is_restart_dwm_task_registered()
+            self._dwm_task_available = _default_dwm_avail
+        else:
+            self._dwm_task_available = lambda: False
         if detect_build_proc is not None:
             self._detect_build_proc = detect_build_proc
         elif "PYTEST_CURRENT_TEST" not in os.environ:
@@ -1564,6 +1589,7 @@ class PowerPlanWorker(QThread):
         self._anomaly_healthy_streak = 0
         self._anomaly_streak = 0
         self._anomaly_backoff_rounds = 0
+        self._dwm_auto_restart_done_in_low = False
         self._last_anomaly_sample_mono = 0.0
         self._next_anomaly_sample_mono = 0.0
         if self._intr_monitor is not None:
@@ -1642,8 +1668,65 @@ class PowerPlanWorker(QThread):
         self._anomaly_state = "backoff"
         self._next_anomaly_sample_mono = now_mono + delay
 
+    @staticmethod
+    def _find_dwm_cpu_pct(top_procs: List[Tuple[str, int, float, float]]) -> Optional[float]:
+        for nm, _pid, pct, _rss in top_procs:
+            if str(nm or "").lower() == "dwm.exe":
+                return float(pct)
+        return None
+
+    def _try_auto_restart_dwm(
+        self,
+        now_mono: float,
+        cfg: Dict[str, Any],
+        *,
+        consecutive_need: int,
+        top_procs: List[Tuple[str, int, float, float]],
+    ) -> bool:
+        """若 dwm.exe 自身异常空转且满足安全条件，触发一次自动重启并转入 verifying_dwm 复检。"""
+        if not bool(cfg.get("dwm_auto_restart_enabled", True)):
+            return False
+        if self._dwm_auto_restart_done_in_low:
+            return False
+        # 绝不在活跃 RDP 会话下强杀 dwm.exe 闪屏
+        if (
+            self._display_eco is not None
+            and hasattr(self._display_eco, "is_in_remote_session")
+            and self._display_eco.is_in_remote_session()
+        ):
+            return False
+        dwm_threshold = max(5.0, float(cfg.get("dwm_auto_restart_cpu_pct", 20.0)))
+        dwm_pct = self._find_dwm_cpu_pct(top_procs)
+        if dwm_pct is None or dwm_pct < dwm_threshold:
+            return False
+        try:
+            avail = bool(self._dwm_task_available())
+        except Exception:
+            avail = False
+        if not avail:
+            return False
+
+        self._dwm_auto_restart_done_in_low = True
+        verify_delay = max(15.0, float(cfg.get("dwm_auto_restart_verify_delay_sec", 45.0)))
+        try:
+            ok, msg = self._dwm_restart_fn()
+        except Exception as exc:
+            ok, msg = False, str(exc)
+        if not ok:
+            self._emit_status_safe(f"⚠️ [低功耗自愈] 尝试自动重启 dwm.exe 失败: {msg}")
+            return False
+
+        self._anomaly_streak = 0
+        self._anomaly_state = "verifying_dwm"
+        self._next_anomaly_sample_mono = now_mono + verify_delay
+        self._emit_status_safe(
+            f"🛠️ [低功耗自愈] 检测到 dwm.exe 连续 {consecutive_need} 次异常高占（{dwm_pct:.1f}% 单核），"
+            f"已自动重启 dwm.exe，将在 {int(verify_delay)}s 后复检是否恢复..."
+        )
+        return True
+
     def _check_low_power_anomaly(self, now_mono: float, cfg: Dict[str, Any]) -> None:
-        """低功耗有限额监测状态机（active → 稳定即 stopped / 异常或超限 → 指数退避 backoff 复检 → stopped）。"""
+        """低功耗有限额监测状态机（active → verifying_dwm / 稳定即 stopped / 异常或超限 → 指数退避 backoff 复检 → stopped）。"""
         if not bool(cfg.get("interrupt_alert_enabled", True)):
             self._reset_low_power_anomaly_monitor()
             return
@@ -1651,7 +1734,7 @@ class PowerPlanWorker(QThread):
             return
         if self._low_since_mono is None or (now_mono - self._low_since_mono) < 60.0:
             return
-        if self._anomaly_state == "backoff":
+        if self._anomaly_state in ("backoff", "verifying_dwm"):
             if now_mono < self._next_anomaly_sample_mono:
                 return
         elif self._last_anomaly_sample_mono > 0.0 and (now_mono - self._last_anomaly_sample_mono) < 60.0:
@@ -1677,12 +1760,46 @@ class PowerPlanWorker(QThread):
         max_active_checks = max(consecutive_need, int(cfg.get("interrupt_alert_max_checks", 5)))
         cooldown_sec = max(60.0, float(cfg.get("interrupt_alert_cooldown_sec", 3600.0)))
         auto_close_sec = max(5, int(cfg.get("interrupt_alert_autoclose_sec", 15)))
+        dwm_threshold = max(5.0, float(cfg.get("dwm_auto_restart_cpu_pct", 20.0)))
 
         total_cpu_pct = proc_snap[0] if proc_snap is not None else None
         top_procs = proc_snap[1] if proc_snap is not None else []
         high_intr = (intr_rate is not None and intr_rate > intr_threshold)
         high_cpu = (total_cpu_pct is not None and total_cpu_pct > cpu_threshold)
         is_anomaly = high_intr or high_cpu
+
+        if self._anomaly_state == "verifying_dwm":
+            dwm_pct = self._find_dwm_cpu_pct(top_procs)
+            dwm_ok = (dwm_pct is None or dwm_pct < dwm_threshold)
+            if not is_anomaly and dwm_ok:
+                parts = [f"dwm {dwm_pct:.1f}% 单核" if dwm_pct is not None else "dwm 已退出Top5"]
+                if intr_rate is not None:
+                    parts.append(f"中断 {intr_rate:,.0f}/s")
+                if total_cpu_pct is not None:
+                    parts.append(f"后台CPU {total_cpu_pct:.1f}% 单核")
+                self._emit_status_safe(
+                    f"✅ [低功耗自愈] dwm.exe 重启后已恢复正常（{' / '.join(parts)}），不再告警并停止本轮监测"
+                )
+                self._anomaly_state = "stopped"
+                self._anomaly_streak = 0
+                self._anomaly_healthy_streak += 1
+                self._next_anomaly_sample_mono = 0.0
+                return
+            self._emit_low_power_anomaly_alert(
+                now_mono,
+                reason_label="dwm.exe 自动重启复检后仍检测到异常",
+                intr_rate=intr_rate,
+                intr_threshold=intr_threshold,
+                high_intr=high_intr,
+                total_cpu_pct=total_cpu_pct,
+                cpu_threshold=cpu_threshold,
+                high_cpu=high_cpu,
+                top_procs=top_procs,
+                cooldown_sec=cooldown_sec,
+                auto_close_sec=auto_close_sec,
+            )
+            self._enter_anomaly_backoff(now_mono, cfg)
+            return
 
         if self._anomaly_state == "backoff":
             if not is_anomaly:
@@ -1714,6 +1831,13 @@ class PowerPlanWorker(QThread):
             self._anomaly_streak += 1
             self._anomaly_healthy_streak = 0
             if self._anomaly_streak >= consecutive_need:
+                if self._try_auto_restart_dwm(
+                    now_mono,
+                    cfg,
+                    consecutive_need=consecutive_need,
+                    top_procs=top_procs,
+                ):
+                    return
                 self._anomaly_streak = 0
                 self._emit_low_power_anomaly_alert(
                     now_mono,
@@ -1870,7 +1994,12 @@ class PowerPlanWorker(QThread):
             else:
                 self._low_since_mono = None
                 self._eco_attempted_in_low = False
-                if bool(cfg.get("display_eco_auto_restore", True)) and self._display_eco.is_auto_switched_to_internal():
+                if (
+                    not self._build_guard_active
+                    and bool(cfg.get("display_eco_auto_restore", True))
+                    and self._display_eco.is_auto_switched_to_internal()
+                    and not self._display_eco.is_in_switch_grace(now_mono)
+                ):
                     is_local = (
                         self._display_eco.is_local_active_session()
                         if hasattr(self._display_eco, "is_local_active_session")
@@ -1879,7 +2008,16 @@ class PowerPlanWorker(QThread):
                             and self._display_eco.is_in_remote_session()
                         )
                     )
-                    if is_local or not getattr(self._display_eco, "_rdp_restore_deferred_logged", False):
+                    is_locked = (
+                        hasattr(self._display_eco, "is_workstation_locked")
+                        and self._display_eco.is_workstation_locked()
+                    )
+                    if is_local and not is_locked:
+                        self._start_display_eco_async(
+                            lambda: self._display_eco.restore_dual_screen(force=False),
+                            "DisplayEcoAutoRestore",
+                        )
+                    elif not getattr(self._display_eco, "_rdp_restore_deferred_logged", False):
                         self._start_display_eco_async(
                             lambda: self._display_eco.restore_dual_screen(force=False),
                             "DisplayEcoAutoRestore",
@@ -2504,6 +2642,49 @@ if _HAS_QT:
             hd_fnq.addWidget(self.lbl_legion_fnq_status)
             v4.addLayout(hd_fnq)
 
+            hd_rc = QHBoxLayout()
+            hd_rc.setSpacing(6)
+            self.chk_return_console = QCheckBox(
+                "RDP断开后自动切回物理控制台并锁屏（让独显恢复 D3 0W，需先注册任务）"
+            )
+            self.chk_return_console.setToolTip(
+                "仅当无任何 Active（本地/远程）活跃会话时，通过一次性 UAC 注册的 SYSTEM 无窗计划任务\n"
+                "执行 tscon <sid> /dest:console 并立即调用 LockWorkStation 锁屏，\n"
+                "使 DXGI 首选显卡从 RTX 独显切回 AMD 核显，复用本地控制台的完美 D3 休眠与熄屏路径。"
+            )
+            hd_rc.addWidget(self.chk_return_console, 1)
+            self.btn_reg_return_console = QPushButton("🔑 注册归位任务")
+            self.btn_reg_return_console.setToolTip(
+                "弹一次 UAC 注册无窗 SYSTEM 归位任务 WindowManager_ReturnConsole（自动授予当前用户执行权）"
+            )
+            self.btn_reg_return_console.clicked.connect(self._do_register_return_console_task)
+            hd_rc.addWidget(self.btn_reg_return_console)
+            self.lbl_return_console_status = QLabel("⚪ 未注册")
+            self.lbl_return_console_status.setStyleSheet("color:#94a3b8;")
+            hd_rc.addWidget(self.lbl_return_console_status)
+            v4.addLayout(hd_rc)
+
+            hd_dwm = QHBoxLayout()
+            hd_dwm.setSpacing(6)
+            self.chk_dwm_auto_restart = QCheckBox(
+                "连续 3 次检测到 dwm.exe 异常空转时自动重启并复检（恢复后不再告警）"
+            )
+            self.chk_dwm_auto_restart.setToolTip(
+                "低功耗模式下仅当 dwm.exe 自身持续高占(≥20%单核)且非活跃 RDP 会话时，"
+                "自动执行一次无窗 taskkill /F /IM dwm.exe（单次节能周期最多1次），45s 后复检；恢复则直接停测不再告警。"
+            )
+            hd_dwm.addWidget(self.chk_dwm_auto_restart, 1)
+            self.btn_reg_dwm_task = QPushButton("🔑 注册DWM自愈")
+            self.btn_reg_dwm_task.setToolTip(
+                "弹一次 UAC 注册无窗 SYSTEM 自愈任务 WindowManager_RestartDWM（授予当前用户执行权）"
+            )
+            self.btn_reg_dwm_task.clicked.connect(self._do_register_dwm_task)
+            hd_dwm.addWidget(self.btn_reg_dwm_task)
+            self.lbl_dwm_task_status = QLabel("⚪ 未注册")
+            self.lbl_dwm_task_status.setStyleSheet("color:#94a3b8;")
+            hd_dwm.addWidget(self.lbl_dwm_task_status)
+            v4.addLayout(hd_dwm)
+
             hd4 = QHBoxLayout()
             hd4.setSpacing(6)
             self.btn_pin_igpu = QPushButton("📌 一键锁核显")
@@ -2664,9 +2845,13 @@ if _HAS_QT:
             self.chk_restart_explorer.setChecked(bool(self.cfg.get("display_eco_restart_explorer", False)))
             self.chk_turn_off_screen.setChecked(bool(self.cfg.get("display_eco_turn_off_screen", True)))
             self.chk_allow_gpu_reset.setChecked(bool(self.cfg.get("display_eco_allow_gpu_reset", False)))
+            self.chk_return_console.setChecked(bool(self.cfg.get("display_eco_return_console", False)))
+            self.chk_dwm_auto_restart.setChecked(bool(self.cfg.get("dwm_auto_restart_enabled", True)))
             self.chk_process_eco.setChecked(bool(self.cfg.get("process_eco_enabled", True)))
             self.chk_legion_fnq.setChecked(bool(self.cfg.get("legion_fnq_enabled", False)))
             self._refresh_reset_task_ui()
+            self._refresh_return_console_ui()
+            self._refresh_dwm_task_ui()
             self._refresh_legion_fnq_ui()
             self._refresh_eco_status_ui()
             self._refresh_conservation_ui()
@@ -2951,6 +3136,60 @@ if _HAS_QT:
                 self.lbl_reset_task.setText("⚪ 未注册")
                 self.lbl_reset_task.setStyleSheet("color:#94a3b8;")
 
+        def _refresh_return_console_ui(self):
+            try:
+                from .display_eco_controller import is_return_console_task_registered
+                reg = is_return_console_task_registered()
+            except Exception:
+                reg = False
+            if reg:
+                self.lbl_return_console_status.setText("✅ 已注册")
+                self.lbl_return_console_status.setStyleSheet("color:#4ade80;font-weight:bold;")
+            else:
+                self.lbl_return_console_status.setText("⚪ 未注册")
+                self.lbl_return_console_status.setStyleSheet("color:#94a3b8;")
+
+        def _do_register_return_console_task(self):
+            from .display_eco_controller import register_return_console_task
+            try:
+                hwnd = int(self.winId())
+            except Exception:
+                hwnd = 0
+            ok, msg = register_return_console_task(hwnd=hwnd)
+            self._log(("✅ " if ok else "❌ ") + str(msg))
+            if ok:
+                QTimer.singleShot(2500, self._refresh_return_console_ui)
+                QTimer.singleShot(5500, self._refresh_return_console_ui)
+            else:
+                self._refresh_return_console_ui()
+
+        def _refresh_dwm_task_ui(self):
+            try:
+                from .display_eco_controller import is_restart_dwm_task_registered
+                reg = is_restart_dwm_task_registered()
+            except Exception:
+                reg = False
+            if reg:
+                self.lbl_dwm_task_status.setText("✅ 已注册")
+                self.lbl_dwm_task_status.setStyleSheet("color:#4ade80;font-weight:bold;")
+            else:
+                self.lbl_dwm_task_status.setText("⚪ 未注册")
+                self.lbl_dwm_task_status.setStyleSheet("color:#94a3b8;")
+
+        def _do_register_dwm_task(self):
+            from .display_eco_controller import register_restart_dwm_task
+            try:
+                hwnd = int(self.winId())
+            except Exception:
+                hwnd = 0
+            ok, msg = register_restart_dwm_task(hwnd=hwnd)
+            self._log(("✅ " if ok else "❌ ") + str(msg))
+            if ok:
+                QTimer.singleShot(2500, self._refresh_dwm_task_ui)
+                QTimer.singleShot(5500, self._refresh_dwm_task_ui)
+            else:
+                self._refresh_dwm_task_ui()
+
         def _refresh_legion_fnq_ui(self):
             try:
                 from .legion_thermal_controller import (
@@ -3119,6 +3358,8 @@ if _HAS_QT:
                 "display_eco_restart_explorer": self.chk_restart_explorer.isChecked(),
                 "display_eco_turn_off_screen": self.chk_turn_off_screen.isChecked(),
                 "display_eco_allow_gpu_reset": self.chk_allow_gpu_reset.isChecked(),
+                "display_eco_return_console": self.chk_return_console.isChecked(),
+                "dwm_auto_restart_enabled": self.chk_dwm_auto_restart.isChecked(),
                 "process_eco_enabled": self.chk_process_eco.isChecked(),
                 "legion_fnq_enabled": self.chk_legion_fnq.isChecked(),
                 "schedules": [_pmb.normalize_rule(r, idx=i) for i, r in enumerate(self._schedules)],
