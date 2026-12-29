@@ -24,11 +24,12 @@ def test_process_eco_enter_sweep_and_restore_lifecycle():
             {"pid": 1003, "name": "mainfree.exe", "exe": r"D:\EM\mainfree.exe", "create_time": 102.0},
             {"pid": 1004, "name": "Antigravity.exe", "exe": r"D:\AG\Antigravity.exe", "create_time": 103.0},
             {"pid": 1005, "name": "custom_keep.exe", "exe": r"D:\Keep\custom_keep.exe", "create_time": 104.0},
+            {"pid": 1007, "name": "ProcessLasso.exe", "exe": r"D:\PL\ProcessLasso.exe", "create_time": 105.0},
             # 以下均必须被严格保护
             {"pid": 2001, "name": "explorer.exe", "exe": r"C:\Windows\explorer.exe", "create_time": 50.0},
             {"pid": 2002, "name": "svchost.exe", "exe": r"C:\Windows\System32\svchost.exe", "create_time": 51.0},
             {"pid": 2003, "name": "manage_window_layout.exe", "exe": r"D:\App\manage_window_layout.exe", "create_time": 52.0},
-            {"pid": 2004, "name": "ProcessLasso.exe", "exe": r"D:\PL\ProcessLasso.exe", "create_time": 53.0},
+            {"pid": 2004, "name": "ProcessGovernor.exe", "exe": r"D:\PL\ProcessGovernor.exe", "create_time": 53.0},
             {"pid": 9999, "name": "self.exe", "exe": r"D:\Self\self.exe", "create_time": 54.0},
         ]
         ct_map = {p["pid"]: p["create_time"] for p in procs}
@@ -45,10 +46,10 @@ def test_process_eco_enter_sweep_and_restore_lifecycle():
 
         r1 = ctrl.enter_eco_mode(exclude_names="custom_keep.exe")
         assert r1["active"] is True
-        assert r1["total"] == 4
-        assert applied == [1001, 1002, 1003, 1004]
+        assert r1["total"] == 5
+        assert applied == [1001, 1002, 1003, 1004, 1007]
         assert ctrl.is_active() is True
-        assert ctrl.tracked_count() == 4
+        assert ctrl.tracked_count() == 5
         assert pec.ProcessEcoStateStore.load(path=sp)["active"] is True
         assert any("TdxW.exe" in l and "EcoQoS" in l for l in logs)
 
@@ -57,13 +58,13 @@ def test_process_eco_enter_sweep_and_restore_lifecycle():
         ct_map[1006] = 200.0
         r2 = ctrl.sweep_new_processes(exclude_names="custom_keep.exe")
         assert r2["added"] == 1
-        assert r2["total"] == 5
-        assert applied == [1001, 1002, 1003, 1004, 1006]
+        assert r2["total"] == 6
+        assert applied == [1001, 1002, 1003, 1004, 1007, 1006]
 
         # 恢复全部并清空状态文件
         r3 = ctrl.restore_all(reason="wake")
-        assert r3["restored"] == 5
-        assert sorted(p for p, _ in restored) == [1001, 1002, 1003, 1004, 1006]
+        assert r3["restored"] == 6
+        assert sorted(p for p, _ in restored) == [1001, 1002, 1003, 1004, 1006, 1007]
         assert all(prio == pec.NORMAL_PRIORITY_CLASS for _, prio in restored)
         assert ctrl.is_active() is False
         assert ctrl.tracked_count() == 0

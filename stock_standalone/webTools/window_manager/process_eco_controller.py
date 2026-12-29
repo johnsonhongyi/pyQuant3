@@ -53,7 +53,6 @@ PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
     "taskmgr.exe",
     "conhost.exe",
     "openconsole.exe",
-    "processlasso.exe",
     "processgovernor.exe",
     "nvdisplay.container.exe",
     "atieclxx.exe",

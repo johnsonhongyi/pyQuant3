@@ -20,6 +20,39 @@ from datetime import datetime, timedelta
 from sys_utils import get_app_root
 from JohnsonUtil import commonTips as cct
 
+try:
+    import power_mode_bridge as _pmb
+except Exception:
+    _pmb = None
+
+
+def _pmb_is_low_power() -> bool:
+    if _pmb is None:
+        return False
+    try:
+        return bool(_pmb.is_deep_low_power())
+    except Exception:
+        return False
+
+
+def _pmb_adaptive_ms(trading_ms: int, standby_ms: int, low_ms: int) -> int:
+    if _pmb is None:
+        return int(trading_ms)
+    try:
+        return int(_pmb.adaptive_interval_ms(trading_ms, standby_ms, low_ms))
+    except Exception:
+        return int(trading_ms)
+
+
+def _pmb_adaptive_sec(trading_sec: float, standby_sec: float, low_sec: float) -> float:
+    if _pmb is None:
+        return float(trading_sec)
+    try:
+        return float(_pmb.adaptive_interval_sec(trading_sec, standby_sec, low_sec))
+    except Exception:
+        return float(trading_sec)
+
+
 def _safe_int(val, default: int = 0) -> int:
     """安全地将值转换为整数，针对 NaN、None、非数字字符串优雅容错回退 default"""
     try:
@@ -1007,17 +1040,21 @@ class PRServiceGUI:
             self.lbl_status.config(text=f"TDX刷新频率已更新: {selected_text} ({intv_str})", fg="blue")
 
     def _start_ipc_polling_loop(self):
-        """仅在交易时段执行秒级 TDX API 刷新；IPC 由常驻订阅推送增量。"""
+        """仅在交易时段执行秒级 TDX API 刷新；IPC 由常驻订阅推送增量，低功耗态自动降频。"""
         def polling_worker():
             while getattr(self, "root", None) and not self._shutdown_event.is_set():
                 try:
                     # 动态读取当前 TDX 刷新间隔 (默认跟随 cct.ats_tdx_interval，如 5.0s；支持图2独立微调)
                     sleep_sec, _, _ = self._tdx_poll_state
-                    if self._shutdown_event.wait(timeout=sleep_sec):
+                    wait_sec = _pmb_adaptive_sec(sleep_sec, max(sleep_sec, 15.0), max(sleep_sec, 60.0))
+                    if self._shutdown_event.wait(timeout=wait_sec):
                         break
 
                     if not getattr(self, "root", None):
                         break
+
+                    if _pmb_is_low_power():
+                        continue
 
                     from JohnsonUtil import commonTips as cct
                     is_work_time = cct.get_work_time()
@@ -1050,7 +1087,7 @@ class PRServiceGUI:
         finally:
             if not self._shutdown_event.is_set():
                 try:
-                    self.root.after(500, self._poll_favorites_loop)
+                    self.root.after(_pmb_adaptive_ms(500, 2000, 10000), self._poll_favorites_loop)
                 except Exception:
                     pass
 
@@ -1475,7 +1512,7 @@ class PRServiceGUI:
             service_logger.warning(f"实时行情主线程刷新异常: {exc}")
         finally:
             if not self._shutdown_event.is_set():
-                self._realtime_ui_timer = self.root.after(100, self._drain_realtime_updates)
+                self._realtime_ui_timer = self.root.after(_pmb_adaptive_ms(100, 500, 2000), self._drain_realtime_updates)
 
     def request_dynamic_ipc_sync(self, timeout=8.0):
         """确保常驻 IPC 订阅已启动，并等待冷启动全量基线；后续数据由 TK 增量推送。"""
@@ -4108,17 +4145,18 @@ class PRServiceGUI:
                     except Exception:
                         is_work_time = False
 
-                    if is_work_time:
+                    if is_work_time and not _pmb_is_low_power():
                         self._run_once_job()
                         wait_seconds = max(1, int(interval_min * 60))
                     else:
-                        # 自动抓取只在交易日交易时段运行；午休、收盘及非交易日低频检查。
-                        wait_seconds = 30
+                        # 自动抓取只在交易日交易时段且非低功耗节能态运行；午休、收盘及低功耗低频检查。
+                        wait_seconds = max(1, int(_pmb_adaptive_sec(30.0, 60.0, 120.0)))
 
-                    for _ in range(wait_seconds):
-                        if not self.is_running:
-                            break
-                        time.sleep(1)
+                    remaining = wait_seconds
+                    while remaining > 0 and self.is_running:
+                        step = 5 if (_pmb_is_low_power() and remaining >= 5) else 1
+                        time.sleep(step)
+                        remaining -= step
 
             self.refresh_thread = threading.Thread(target=loop, daemon=True)
             self.refresh_thread.start()
