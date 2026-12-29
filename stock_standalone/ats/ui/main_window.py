@@ -2008,8 +2008,10 @@ class ATSMainWindow(QMainWindow):
         # Candidate confirmation uses ATS TDX quotes (not TK's slower market snapshot cadence).
         self._next_day_watch_poll_busy = False
         self._next_day_watch_timer = QTimer(self)
-        market_active = self._is_market_session_active()
-        self._next_day_watch_timer.setInterval(4000 if market_active else 60000)
+        self._next_day_watch_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        _init_pmode = self._power_mode()
+        market_active = (_init_pmode == "trading")
+        self._next_day_watch_timer.setInterval(4000 if market_active else (60000 if _init_pmode == "standby" else 180000))
         self._next_day_watch_timer.timeout.connect(self._poll_next_day_watch_tdx)
         self._next_day_watch_timer.start()
 
@@ -2023,7 +2025,8 @@ class ATSMainWindow(QMainWindow):
             self._tide_alert_poller = TideAlertPoller(self._notify_tide_confirmation)
             self._hot_pool_alert_poller = HotPoolAlertPoller(self._notify_hot_pool_confirmation)
             self._launch_alert_timer = QTimer(self)
-            self._launch_alert_timer.setInterval(3000 if market_active else 60000)
+            self._launch_alert_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+            self._launch_alert_timer.setInterval(3000 if market_active else (60000 if _init_pmode == "standby" else 180000))
             self._launch_alert_timer.timeout.connect(self._poll_fusion_launch_alerts)
             self._launch_alert_timer.start()
             if not os.environ.get("PYTEST_CURRENT_TEST"):
@@ -2041,7 +2044,8 @@ class ATSMainWindow(QMainWindow):
         self._ledger_maint_running = False
         self._ledger_startup_maint_done = False
         self._ledger_maintenance_timer = QTimer(self)
-        self._ledger_maintenance_timer.setInterval(30000 if market_active else 300000)
+        self._ledger_maintenance_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        self._ledger_maintenance_timer.setInterval(30000 if market_active else (300000 if _init_pmode == "standby" else 600000))
         self._ledger_maintenance_timer.timeout.connect(self._run_ledger_maintenance_async)
         self._ledger_maintenance_timer.start()
         QTimer.singleShot(3000, self._run_ledger_maintenance_async)
@@ -2054,7 +2058,8 @@ class ATSMainWindow(QMainWindow):
             self._last_favorites_version = 0
 
         self._favorites_poll_timer = QTimer(self)
-        self._favorites_poll_timer.setInterval(15000 if market_active else 60000)
+        self._favorites_poll_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        self._favorites_poll_timer.setInterval(15000 if market_active else (60000 if _init_pmode == "standby" else 180000))
         self._favorites_poll_timer.timeout.connect(self._poll_favorites_loop)
         self._favorites_poll_timer.start()
         try:
@@ -2075,7 +2080,8 @@ class ATSMainWindow(QMainWindow):
             threading.Thread(target=self._linkage_receipt_worker, name="ATSLinkageReceipt", daemon=True).start()
             QTimer.singleShot(1000, self._reconcile_linkage_favorites)
             self._linkage_heartbeat_timer = QTimer(self)
-            self._linkage_heartbeat_timer.setInterval(30000 if market_active else 120000)
+            self._linkage_heartbeat_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+            self._linkage_heartbeat_timer.setInterval(30000 if market_active else (120000 if _init_pmode == "standby" else 300000))
             self._linkage_heartbeat_timer.timeout.connect(self._send_linkage_heartbeat)
             self._linkage_heartbeat_timer.start()
         except Exception:
@@ -5139,7 +5145,9 @@ class ATSMainWindow(QMainWindow):
                 self._pending_linkage_quotes = None
                 self._ipc_frame_timer = QTimer(self)
                 self._ipc_frame_timer.timeout.connect(self._consume_latest_ipc_frame)
-                self._ipc_frame_timer.start(250 if self._is_market_session_active() else 2000)
+                self._ipc_frame_timer.setTimerType(Qt.TimerType.CoarseTimer)
+                _ipc_pmode = self._power_mode()
+                self._ipc_frame_timer.start(250 if _ipc_pmode == "trading" else (2000 if _ipc_pmode == "standby" else 10000))
                 self.bridge.start_realtime_listener(
                     port=26670,
                     data_callback=self._queue_latest_ipc_frame,
@@ -5148,6 +5156,7 @@ class ATSMainWindow(QMainWindow):
                 )
                 self._listener_started = True
                 self._ipc_subscription_timer = QTimer(self)
+                self._ipc_subscription_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
                 self._ipc_subscription_timer.timeout.connect(self._maintain_ipc_subscription)
                 self._ipc_subscription_timer.start(120000 if self._power_mode() == "deep_low_power" else 30000)
             except Exception as e:

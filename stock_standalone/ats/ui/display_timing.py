@@ -92,7 +92,7 @@ class GuiHeartbeat(QObject):
         self._stop = threading.Event()
         self._gui_thread = threading.get_ident()
         self._timer = QTimer(self)
-        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._timer.setInterval(20)
         self._timer.timeout.connect(self._tick)
         self._timer.start()

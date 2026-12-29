@@ -786,3 +786,35 @@ def adaptive_interval_sec(trading_sec: float, standby_sec: float, low_power_sec:
     if mode == MODE_STANDBY:
         return float(standby_sec)
     return float(low_power_sec)
+
+
+def get_idle_seconds() -> float:
+    """距离最近一次键盘/鼠标输入的秒数（零依赖 Win32 API，非 Windows 或异常返回 0.0）。"""
+    if sys.platform != "win32":
+        return 0.0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+        user32.GetLastInputInfo.restype = wintypes.BOOL
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetTickCount.argtypes = []
+        kernel32.GetTickCount.restype = wintypes.DWORD
+
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0.0
+        tick = int(kernel32.GetTickCount()) & 0xFFFFFFFF
+        diff_ms = (tick - int(info.dwTime)) & 0xFFFFFFFF
+        if diff_ms > 0xF0000000:
+            return 0.0
+        return max(0.0, diff_ms / 1000.0)
+    except Exception:
+        return 0.0
+

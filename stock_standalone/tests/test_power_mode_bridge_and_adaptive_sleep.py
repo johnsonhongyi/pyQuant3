@@ -162,3 +162,122 @@ def test_no_bare_file_path_derivation_in_bridge():
     src = Path(pmb.__file__).read_text(encoding="utf-8")
     assert "os.path.dirname(os.path.dirname" not in src
     assert "os.getcwd()" not in src
+
+
+def test_get_idle_seconds_returns_non_negative_float():
+    val = pmb.get_idle_seconds()
+    assert isinstance(val, float)
+    assert val >= 0.0
+
+
+def test_tk_winmm_timer_resolution_paired_release():
+    import types
+    import instock_MonitorTK as mtk
+
+    calls = []
+    fake_winmm = types.SimpleNamespace(
+        timeBeginPeriod=lambda ms: (calls.append(("begin", ms)), 0)[1],
+        timeEndPeriod=lambda ms: (calls.append(("end", ms)), 0)[1],
+    )
+    app_stub = types.SimpleNamespace(_winmm_high_res_active=False)
+    app_stub._sync_winmm_timer_resolution = lambda want_high_res=None: mtk.StockMonitorApp._sync_winmm_timer_resolution(app_stub, want_high_res=want_high_res)
+    with mock.patch("ctypes.WinDLL", return_value=fake_winmm):
+        assert mtk.StockMonitorApp._sync_winmm_timer_resolution(app_stub, want_high_res=False) is False
+        assert calls == []
+        assert mtk.StockMonitorApp._sync_winmm_timer_resolution(app_stub, want_high_res=True) is True
+        assert mtk.StockMonitorApp._sync_winmm_timer_resolution(app_stub, want_high_res=True) is True  # 幂等
+        mtk.StockMonitorApp._release_winmm_timer_resolution(app_stub)
+        mtk.StockMonitorApp._release_winmm_timer_resolution(app_stub)  # 幂等
+    assert calls == [("begin", 1), ("end", 1)]
+
+
+def test_crypto_tide_v3_follow_power_plan_sleeps_in_deep_low_power():
+    from crypto_tide_v3.config import CryptoEngineConfig
+    from crypto_tide_v3.service import CryptoAutoEngineService
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg = CryptoEngineConfig(follow_power_plan=True).normalized()
+        svc = CryptoAutoEngineService(data_dir=Path(td), config=cfg)
+        with mock.patch.object(pmb, "is_deep_low_power", return_value=True):
+            assert svc._should_sleep_low_power() is True
+        with mock.patch.object(pmb, "is_deep_low_power", return_value=False):
+            assert svc._should_sleep_low_power() is False
+
+        svc.set_follow_power_plan(False)
+        with mock.patch.object(pmb, "is_deep_low_power", return_value=True):
+            assert svc._should_sleep_low_power() is False
+
+
+def test_clipboard_monitor_skips_paste_when_sequence_unchanged():
+    import asyncio
+    import tdx_utils
+
+    paste_calls = []
+
+    class _FakeClip:
+        @staticmethod
+        def paste():
+            paste_calls.append(1)
+            return "600519"
+
+    seq = {"val": 42}
+
+    class _FakeUser32:
+        @staticmethod
+        def GetClipboardSequenceNumber():
+            return seq["val"]
+
+    async def _run():
+        gen = tdx_utils.get_clipboard_contents(timesleep=0.01)
+        code = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        assert code == "600519"
+        assert len(paste_calls) == 1
+        # 序号不变时，接下来几次循环不得再调用 pyperclip.paste()
+        with mock.patch.object(pmb, "adaptive_interval_sec", return_value=0.01):
+            await asyncio.sleep(0.05)
+        await gen.aclose()
+
+    fake_ctypes = mock.MagicMock()
+    fake_ctypes.windll.user32.GetClipboardSequenceNumber = _FakeUser32.GetClipboardSequenceNumber
+    fake_ctypes.c_uint32 = int
+    with mock.patch.object(tdx_utils, "pyperclip", _FakeClip), \
+         mock.patch.dict(sys.modules, {"ctypes": fake_ctypes}):
+        asyncio.run(_run())
+    assert len(paste_calls) == 1
+
+
+def test_manager_power_plan_worker_uses_stop_event_for_instant_stop():
+    import webTools.window_manager.power_plan_manager as ppm
+
+    w = ppm.PowerPlanWorker(None, get_idle=lambda: 0, get_active=lambda: "n", set_active=lambda g: True)
+    assert hasattr(w, "_stop_event")
+    w.stop()
+    assert w._stop_event.is_set() is True
+
+
+def test_manager_hotkey_thread_stop_safe():
+    from webTools.window_manager.ui import ManagerHotkeyThread
+
+    th = ManagerHotkeyThread(lambda: None)
+    th.stop()
+    assert th._running is False
+
+
+def test_qt_interrupt_guard_uses_coarse_timer():
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication
+    from ats.qt_interrupt import QtKeyboardInterruptGuard
+
+    app = QApplication.instance() or QApplication([])
+
+    class _DummyWin:
+        def close(self):
+            pass
+
+    guard = QtKeyboardInterruptGuard(app, _DummyWin())
+    try:
+        assert guard._timer.timerType() == Qt.TimerType.CoarseTimer
+        assert guard._timer.interval() >= 250
+    finally:
+        guard.restore()
+

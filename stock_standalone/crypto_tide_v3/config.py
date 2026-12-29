@@ -241,6 +241,7 @@ class CryptoEngineConfig:
     enable_race_shield: bool = True
     auto_trade_enabled: bool = True
     keep_running_in_background: bool = True
+    follow_power_plan: bool = True
     daily_trade_cap: int = 4
     strategy_version: str = "V3.2-ATS-STRICT"
     enable_near_miss_audit: bool = True
@@ -298,6 +299,7 @@ class CryptoEngineConfig:
             enable_race_shield=bool(self.enable_race_shield),
             auto_trade_enabled=bool(self.auto_trade_enabled),
             keep_running_in_background=bool(self.keep_running_in_background),
+            follow_power_plan=bool(self.follow_power_plan),
             daily_trade_cap=max(1, min(30, int(self.daily_trade_cap))),
             strategy_version=str(self.strategy_version or "V3.2-ATS-STRICT").strip() or "V3.2-ATS-STRICT",
             enable_near_miss_audit=bool(self.enable_near_miss_audit),

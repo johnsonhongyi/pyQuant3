@@ -802,14 +802,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         global _global_app_instance
         _global_app_instance = self
 
-        # 🛡️ [RECOVERY] 提升 Windows 定时器精度，减少线程切换时的调度抖动 (解决 0x18 访问冲突的先决条件)
-        if sys.platform.startswith('win'):
-            try:
-                import ctypes
-                ctypes.windll.winmm.timeBeginPeriod(1)
-                logger.info("✅ Windows 定时器频率已优化 (1ms)")
-            except Exception as e:
-                logger.warning(f"⚠️ 优化定时器频率失败: {e}")
+        # 🛡️ 动态管控 Windows 1ms 定时器精度：仅在交易活跃期按需开启，低功耗/退出时立刻 timeEndPeriod(1) 释放以允许 CPU 进入 C2/C3 深睡
+        self._winmm_high_res_active = False
+        self._sync_winmm_timer_resolution()
+        try:
+            import atexit
+            atexit.register(self._release_winmm_timer_resolution)
+        except Exception:
+            pass
 
         # 🚀 [NEW] Centralized Data Hub Initialization (Multi-Point Protection)
         # Ensure DataHub is ready before any data processing starts
@@ -3009,7 +3009,14 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     qt_app_chk = QApplication.instance()
                     if qt_app_chk is not None:
                         try:
-                            has_visible_qt = any(w.isVisible() for w in qt_app_chk.topLevelWidgets())
+                            has_visible_qt = any(
+                                w.isVisible()
+                                and not getattr(w, '_is_magnetic_dock_handle', False)
+                                and 'MagneticDockHandle' not in type(w).__name__
+                                and w.width() > 28
+                                and w.height() > 28
+                                for w in qt_app_chk.topLevelWidgets()
+                            )
                         except Exception:
                             has_visible_qt = True
                         if has_visible_qt:
@@ -5459,6 +5466,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
             except tk.TclError:
                 pass
             self._qt_event_after_id = None
+        self._release_winmm_timer_resolution()
         try:
             import sys_utils
             sys_utils.register_link_callback(None)
@@ -10194,6 +10202,40 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 self.status_var2.set(f"🚀 可视化指令已发出: {code}")
         except: pass
 
+    def _sync_winmm_timer_resolution(self, want_high_res=None):
+        """按电源模式动态配对调用 timeBeginPeriod(1) / timeEndPeriod(1)，避免低功耗期锁死 1ms 内核时钟。"""
+        if not sys.platform.startswith('win'):
+            return False
+        if want_high_res is None:
+            try:
+                from power_mode_bridge import get_power_mode as _pmb_mode
+                want_high_res = (_pmb_mode() == "trading")
+            except Exception:
+                want_high_res = False
+        want_high_res = bool(want_high_res)
+        active = bool(getattr(self, '_winmm_high_res_active', False))
+        if want_high_res == active:
+            return active
+        try:
+            import ctypes
+            winmm = ctypes.WinDLL('winmm')
+            if want_high_res:
+                if winmm.timeBeginPeriod(1) == 0:
+                    self._winmm_high_res_active = True
+                    logger.info("✅ Windows 定时器频率已按交易时段提升 (1ms)")
+            else:
+                winmm.timeEndPeriod(1)
+                self._winmm_high_res_active = False
+                logger.info("🌙 Windows 1ms 定时器频率已释放，允许 CPU 进入深睡")
+        except Exception as e:
+            logger.debug(f"[TimerRes] 切换定时器频率失败: {e}")
+        return bool(getattr(self, '_winmm_high_res_active', False))
+
+    def _release_winmm_timer_resolution(self):
+        """退出或异常终止前无条件释放已持有的 1ms 定时器锁。"""
+        if getattr(self, '_winmm_high_res_active', False):
+            self._sync_winmm_timer_resolution(want_high_res=False)
+
     def _ui_heartbeat(self):
         """[CORRECTION 2] UI线程主心跳，每100ms跳动一次 (高可用防重入防多重挂载加固版)"""
         self._last_ui_heartbeat = time.time()
@@ -10225,6 +10267,7 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     _cur_pmode = _pmb_mode()
                 except Exception:
                     _cur_pmode = "standby"
+                self._sync_winmm_timer_resolution(want_high_res=(_cur_pmode == "trading"))
                 sync_cnt = getattr(self, '_rotator_sync_counter', 0) + 1
                 sync_threshold = 4 if _cur_pmode == "trading" else (5 if _cur_pmode == "standby" else 6)
                 if sync_cnt >= sync_threshold:
@@ -19156,7 +19199,15 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         if getattr(self, '_is_closing', False):
             return cache
         now = time.monotonic()
-        if not force and now - getattr(self, '_win_scan_requested_t', -1) < getattr(self, '_win_scan_interval', 15.0):
+        _min_scan_interval = getattr(self, '_win_scan_interval', 15.0)
+        if not force:
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                if _pmb_is_low():
+                    _min_scan_interval = max(300.0, _min_scan_interval)
+            except Exception:
+                pass
+        if not force and now - getattr(self, '_win_scan_requested_t', -1) < _min_scan_interval:
             return cache
         gate = self.__dict__.setdefault('_win_scan_gate', threading.Lock())
         if not gate.acquire(blocking=False):

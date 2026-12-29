@@ -1065,8 +1065,9 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self._type_filter_timer.timeout.connect(self._refresh_type_filter_items)
         self._last_type_filter_counts = None
         
-        # [NEW] 集中化事件消费定时器：代替高频 QTimer 注册，10FPS (100ms) 批量拉取消费，彻底去噪
+        # [NEW] 集中化事件消费定时器：交易期 100ms 批量拉取消费；非交易/低功耗/隐藏态自动降频
         self._event_consume_timer = QTimer(self)
+        self._event_consume_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._event_consume_timer.setInterval(100)
         self._event_consume_timer.timeout.connect(self._consume_incoming_events)
         self._event_consume_timer.start()
@@ -1131,7 +1132,8 @@ class SignalDashboardPanel(QWidget, WindowMixin):
             self._last_favorites_version = 0
 
         self._favorites_poll_timer = QTimer(self)
-        self._favorites_poll_timer.setInterval(500)
+        self._favorites_poll_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        self._favorites_poll_timer.setInterval(15000)
         self._favorites_poll_timer.timeout.connect(self._poll_favorites_loop)
         self._favorites_poll_timer.start()
         
@@ -1174,9 +1176,15 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self.sig_manual_run_done.connect(self._on_manual_run_done, Qt.ConnectionType.QueuedConnection)
         self.sig_engine_data_fetched.connect(self._on_engine_data_fetched, Qt.ConnectionType.QueuedConnection)
         
-        # [NEW] 核心渲染调度器：彻底解决心跳堆积引发的“无限刷新”与卡死（交易时段 500ms，非交易时段自动降频至 5000ms）
+        # [NEW] 核心渲染调度器：彻底解决心跳堆积引发的“无限刷新”与卡死（交易时段 500ms，standby 5s，低功耗 60s）
         self._render_scheduler = QTimer(self)
-        self._render_scheduler.setInterval(500 if (cct.get_trade_date_status() and cct.get_work_time()) else 5000)
+        self._render_scheduler.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            _init_rs_ms = int(_pmb_ms(500, 5000, 60000))
+        except Exception:
+            _init_rs_ms = 500 if (cct.get_trade_date_status() and cct.get_work_time()) else 5000
+        self._render_scheduler.setInterval(_init_rs_ms)
         self._render_scheduler.timeout.connect(self._on_render_timer_timeout)
         self._render_scheduler.start()
         self._engine_dirty = False
@@ -1267,11 +1275,10 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         self._last_show_time = 0.0
         self._has_hovered_since_show = False
         
-        # 悬停与离开监控定时器
+        # 悬停与离开监控定时器（仅在贴边、非隐藏且非置顶时由 showEvent / magnetic_dock 启动，避免 __init__ 空转 10Hz）
         self.hover_timer = QTimer(self)
         self.hover_timer.setInterval(100)
         self.hover_timer.timeout.connect(self._check_hover)
-        self.hover_timer.start()
         
         # 拖拽结束防抖定时器
         self.snap_timer = QTimer(self)
@@ -1725,6 +1732,15 @@ class SignalDashboardPanel(QWidget, WindowMixin):
         QTimer.singleShot(0, self._refresh_ui_for_favorites)
 
     def _poll_favorites_loop(self):
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms, is_deep_low_power as _pmb_is_low
+            desired_fav = int(_pmb_ms(2000, 15000, 120000))
+            if self._favorites_poll_timer.interval() != desired_fav:
+                self._favorites_poll_timer.setInterval(desired_fav)
+            if _pmb_is_low() and not self.isVisible():
+                return
+        except Exception:
+            pass
         try:
             from global_favorites import GlobalFavoriteManager
             current_version = GlobalFavoriteManager().version
@@ -2821,7 +2837,11 @@ class SignalDashboardPanel(QWidget, WindowMixin):
 
     def _on_render_timer_timeout(self):
         """[GUI THREAD] 渲染调度器：以固定频率消费脏位，确保在大规模数据或心跳洪水时 UI 依然流畅"""
-        target_interval = 500 if (cct.get_trade_date_status() and cct.get_work_time()) else 5000
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            target_interval = int(_pmb_ms(500, 5000, 60000))
+        except Exception:
+            target_interval = 500 if (cct.get_trade_date_status() and cct.get_work_time()) else 5000
         if self._render_scheduler.interval() != target_interval:
             self._render_scheduler.setInterval(target_interval)
         today = datetime.now().date().isoformat()
@@ -3984,6 +4004,19 @@ class SignalDashboardPanel(QWidget, WindowMixin):
                 self._safe_process_event(event)
             except Exception:
                 logger.exception('[GUI] render error')
+        # 低功耗或无事件空闲时动态降频，有事件到达时维持 100ms 瞬时消费
+        try:
+            if events or self._dirty_keys:
+                desired_ev_ms = 100
+            else:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                desired_ev_ms = int(_pmb_ms(100, 1000, 5000))
+                if not self.isVisible():
+                    desired_ev_ms = max(desired_ev_ms, 2000)
+            if self._event_consume_timer.interval() != desired_ev_ms:
+                self._event_consume_timer.setInterval(desired_ev_ms)
+        except Exception:
+            pass
 
     @property
     def _incoming_event_queue(self):
@@ -4072,6 +4105,8 @@ class SignalDashboardPanel(QWidget, WindowMixin):
     def _safe_process_event(self, event: BusEvent):
         """[GUI THREAD] 线程安全地接管总线事件，先更新内存统计，再将 UI 更新推入缓冲"""
         try:
+            if hasattr(self, '_event_consume_timer') and self._event_consume_timer.interval() > 100:
+                self._event_consume_timer.setInterval(100)
             # [GUI THREAD] 处理市场预警事件的所有 UI 逻辑、数据去重及定时器，彻底消除跨线程 QTimer 冲突与数据竞争
             if event.event_type == SignalBus.EVENT_MARKET_ALERT:
                 payload = event.payload

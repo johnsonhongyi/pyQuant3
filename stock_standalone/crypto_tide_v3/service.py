@@ -424,43 +424,72 @@ class CryptoAutoEngineService:
 
         return {"ok": True, "source": t_res.get("source"), "route": t_res.get("route"), "kline_ok": new_kline_ok, "events": len(events)}
 
-    def _run_loop(self) -> None:
-        # 1. 启动优先拉取一轮最新实时价格（立即刷新 UI），再执行轻量化缺口对齐回补
+    def _should_sleep_low_power(self) -> bool:
+        if not bool(getattr(self.cfg, "follow_power_plan", True)):
+            return False
         try:
-            with self._lock:
-                self._status_text = "拉取最新行情中..."
-            p0 = self._poll_live_once()
-            if p0.get("ok"):
-                self._log(f"首帧实时行情就绪: {p0.get('source')}/{p0.get('route')} · K线{p0.get('kline_ok')}币")
-            else:
-                self._log(f"首帧行情异常: {str(p0.get('error', ''))[:100]}")
-        except Exception as exc:
-            self._log(f"首帧拉取异常: {exc}")
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            return bool(_pmb_is_low())
+        except Exception:
+            return False
 
-        try:
+    def set_follow_power_plan(self, enabled: bool) -> None:
+        from dataclasses import replace
+        self.update_config(replace(self.cfg, follow_power_plan=bool(enabled)), save=True)
+
+    def _run_loop(self) -> None:
+        # 0. 若启动时已处于低功耗休眠期且启用了遵循电源计划：仅热载本地缓存，不发起网络拉流与回补
+        if self._should_sleep_low_power():
+            try:
+                self._warmup_engine_from_store()
+            except Exception:
+                pass
             with self._lock:
-                self._status_text = "启动回补对齐中..."
-            res = self.store.backfill_gaps(
-                self.feed,
-                self.cfg.symbols,
-                lookback_days=self.cfg.backfill_1m_days,
-                lookback_1d_days=self.cfg.backfill_1d_days,
-                max_workers=6,
-                stop_event=self._stop_event,
-            )
-            self._last_backfill_day = ts_to_utc_day(int(time.time()))
-            self._log(res["summary"])
-            if not self._stop_event.is_set():
-                if res.get("filled_1m_bars", 0) > 0 or self.engine.last_frame is None:
-                    self._warmup_engine_from_store()
-                self._persist_all(force=False)
-        except Exception as exc:
-            self._log(f"启动回补异常: {exc}")
+                self._status_text = "🌙 低功耗休眠（遵循管理器电源计划）"
+            self._log("当前处于低功耗时段，加密潮汐V3已进入休眠（0 网络/0 写盘）")
+        else:
+            # 1. 启动优先拉取一轮最新实时价格（立即刷新 UI），再执行轻量化缺口对齐回补
+            try:
+                with self._lock:
+                    self._status_text = "拉取最新行情中..."
+                p0 = self._poll_live_once()
+                if p0.get("ok"):
+                    self._log(f"首帧实时行情就绪: {p0.get('source')}/{p0.get('route')} · K线{p0.get('kline_ok')}币")
+                else:
+                    self._log(f"首帧行情异常: {str(p0.get('error', ''))[:100]}")
+            except Exception as exc:
+                self._log(f"首帧拉取异常: {exc}")
+
+            try:
+                with self._lock:
+                    self._status_text = "启动回补对齐中..."
+                res = self.store.backfill_gaps(
+                    self.feed,
+                    self.cfg.symbols,
+                    lookback_days=self.cfg.backfill_1m_days,
+                    lookback_1d_days=self.cfg.backfill_1d_days,
+                    max_workers=6,
+                    stop_event=self._stop_event,
+                )
+                self._last_backfill_day = ts_to_utc_day(int(time.time()))
+                self._log(res["summary"])
+                if not self._stop_event.is_set():
+                    if res.get("filled_1m_bars", 0) > 0 or self.engine.last_frame is None:
+                        self._warmup_engine_from_store()
+                    self._persist_all(force=False)
+            except Exception as exc:
+                self._log(f"启动回补异常: {exc}")
 
         self._last_compress_ts = time.time()
 
-        # 2. 24×7 主循环
+        # 2. 24×7 主循环（开启 follow_power_plan 时在低功耗期自动进入 60s 零网络零写盘休眠）
         while not self._stop_event.is_set():
+            if self._should_sleep_low_power():
+                with self._lock:
+                    self._status_text = "🌙 低功耗休眠（遵循管理器电源计划）"
+                self._wake_event.wait(timeout=60.0)
+                self._wake_event.clear()
+                continue
             cycle_t0 = time.time()
             try:
                 today_utc = ts_to_utc_day(int(cycle_t0))

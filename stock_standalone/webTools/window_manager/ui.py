@@ -2816,20 +2816,34 @@ class ManagerHotkeyThread(threading.Thread):
 
     def run(self):
         import ctypes
-        import ctypes.wintypes
+        import ctypes.wintypes as wt
         self._running = True
+        self._thread_id = None
+        user32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+        try:
+            self._thread_id = int(k32.GetCurrentThreadId())
+        except Exception:
+            self._thread_id = None
         # RegisterHotKey(None, id, mod, vk) -> 注册到本线程消息队列
-        res = ctypes.windll.user32.RegisterHotKey(
+        res = user32.RegisterHotKey(
             None, self.HOTKEY_ID, self._modifiers, self._vk
         )
         self._registered = bool(res)
         if not self._registered:
             return  # 注册失败直接退出
 
-        msg = ctypes.wintypes.MSG()
+        _msg_wait = getattr(user32, "MsgWaitForMultipleObjects", None)
+        if _msg_wait is not None:
+            try:
+                _msg_wait.argtypes = [wt.DWORD, ctypes.c_void_p, wt.BOOL, wt.DWORD, wt.DWORD]
+                _msg_wait.restype = wt.DWORD
+            except Exception:
+                _msg_wait = None
+
+        msg = wt.MSG()
         while self._running:
-            # PeekMessageW 非阻塞，无需 GetMessage 阻塞等待
-            if ctypes.windll.user32.PeekMessageW(
+            if user32.PeekMessageW(
                 ctypes.byref(msg), None, 0, 0, 1  # PM_REMOVE=1
             ):
                 if msg.message == self.WM_HOTKEY and msg.wParam == self.HOTKEY_ID:
@@ -2837,16 +2851,35 @@ class ManagerHotkeyThread(threading.Thread):
                         self._toggle_callback()
                     except Exception:
                         pass
+                elif msg.message == 0x0012:  # WM_QUIT
+                    break
+            elif _msg_wait is not None:
+                try:
+                    _msg_wait(0, None, False, 5000, 0x04FF)  # 内核 0ms 瞬时唤醒，空闲 0.2Hz
+                except Exception:
+                    import time
+                    time.sleep(0.2)
             else:
                 import time
-                time.sleep(0.05)  # 空闲时降低 CPU 占用
+                time.sleep(0.2)
 
         if self._registered:
-            ctypes.windll.user32.UnregisterHotKey(None, self.HOTKEY_ID)
+            user32.UnregisterHotKey(None, self.HOTKEY_ID)
             self._registered = False
 
     def stop(self):
         self._running = False
+        tid = getattr(self, "_thread_id", None)
+        if tid:
+            try:
+                import ctypes
+                import ctypes.wintypes as wt
+                user32 = ctypes.windll.user32
+                user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, wt.WPARAM, wt.LPARAM]
+                user32.PostThreadMessageW.restype = wt.BOOL
+                user32.PostThreadMessageW(int(tid), 0x0012, 0, 0)
+            except Exception:
+                pass
 
 
 # ============================================================================

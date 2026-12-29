@@ -24,6 +24,7 @@ import ctypes
 import platform
 import subprocess
 import datetime
+import threading
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1031,6 +1032,7 @@ class PowerPlanWorker(QThread):
         super().__init__(parent)
         self.cfg = PowerPlanStore.load()
         self._running = True
+        self._stop_event = threading.Event()
         self._get_idle, self._get_active, self._set_active = get_idle, get_active, set_active
         self._write_state = write_state if write_state is not None else _pmb.write_runtime_state
         self._last_runtime_sig: Optional[Tuple[str, str, str]] = None
@@ -1053,6 +1055,7 @@ class PowerPlanWorker(QThread):
 
     def stop(self):
         self._running = False
+        self._stop_event.set()
         try:
             self.requestInterruption()
             self.wait(1500)
@@ -1110,10 +1113,8 @@ class PowerPlanWorker(QThread):
                     last_err_ts = now_mono
                     self.status_msg.emit(err_msg)
             interval = max(2, int(self.cfg.get("check_interval_sec", 5)))
-            for _ in range(interval * 5):
-                if not self._running or self.isInterruptionRequested():
-                    break
-                self.msleep(200)
+            if self._stop_event.wait(interval):
+                break
 
 
 # ==============================================================================

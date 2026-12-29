@@ -748,7 +748,7 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         self.edit_timer = QTimer(self)
         self.edit_timer.setSingleShot(True)
         self.edit_timer.setInterval(6000)
-        self.edit_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.edit_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self.edit_timer.timeout.connect(self._apply_strategy_draft)
         self.day_timer = QTimer(self)
         self.day_timer.setInterval(1000)

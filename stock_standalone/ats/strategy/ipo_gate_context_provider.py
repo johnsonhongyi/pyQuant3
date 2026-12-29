@@ -191,7 +191,11 @@ class IPOGateContextProvider:
                         wait_seconds = float(interval_seconds)
                     else:
                         self._publish_status()
-                        wait_seconds = 60.0
+                        try:
+                            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                            wait_seconds = 300.0 if _pmb_is_low() else 60.0
+                        except Exception:
+                            wait_seconds = 60.0
                     if self._refresh_stop.wait(wait_seconds):
                         break
 

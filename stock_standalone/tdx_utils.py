@@ -244,6 +244,19 @@ async def mouse_hook_loop(click_timeout=0.25, double_min=0.05, right_timeout=1.5
 
     while True:
         try:
+            _in_low = False
+            _idle_sec = 0.0
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low, get_idle_seconds as _pmb_idle
+                _in_low = _pmb_is_low()
+                _idle_sec = _pmb_idle()
+            except Exception:
+                pass
+            if _in_low and _idle_sec >= 3.0:
+                await asyncio.sleep(2.0)
+                continue
+            _mouse_sleep_sec = 0.25 if _idle_sec >= 5.0 else 0.02
+
             a = win32api.GetKeyState(0x01)
             b = win32api.GetKeyState(0x02)
             
@@ -275,7 +288,7 @@ async def mouse_hook_loop(click_timeout=0.25, double_min=0.05, right_timeout=1.5
                     state.double_flag = False
                     state.clicks = 0
             
-            await asyncio.sleep(0.005) # 5ms 高频轮询
+            await asyncio.sleep(_mouse_sleep_sec)
         except Exception as e:
             logger.error(f"[MouseHook] loop error: {e}")
             await asyncio.sleep(1)
@@ -354,11 +367,33 @@ async def get_clipboard_contents(timesleep=0.5, code_startswith=None, keep_clipb
     last_emit_code = None
     last_emit_text = None
     last_emit_time = 0.0
+    last_clip_seq = None
+    _get_clip_seq = None
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            _get_clip_seq = ctypes.windll.user32.GetClipboardSequenceNumber
+            _get_clip_seq.argtypes = []
+            _get_clip_seq.restype = ctypes.c_uint32
+        except Exception:
+            _get_clip_seq = None
     # 增加微小启动延迟，确保外部信号接收端（UI）已完成初始化绑定
     await asyncio.sleep(0.3)
     
     while True:
+        _clip_wait = timesleep
         try:
+            try:
+                from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                _clip_wait = _pmb_sec(timesleep, max(timesleep, 1.5), max(timesleep, 5.0))
+            except Exception:
+                _clip_wait = timesleep
+            if _get_clip_seq is not None:
+                cur_seq = int(_get_clip_seq())
+                if last_clip_seq is not None and cur_seq == last_clip_seq:
+                    await asyncio.sleep(_clip_wait)
+                    continue
+                last_clip_seq = cur_seq
             # 剪贴板操作在 Windows 下是阻塞的且容易冲突，使用 to_thread 提高并发性
             content = await asyncio.to_thread(pyperclip.paste)
             if content:
@@ -377,10 +412,10 @@ async def get_clipboard_contents(timesleep=0.5, code_startswith=None, keep_clipb
                             # 注意：这里不再清空剪贴板，确保用户可以黏贴到其他地方
         except Exception:
             # 捕获剪贴板锁定异常，稍后重试
-            await asyncio.sleep(timesleep)
+            await asyncio.sleep(_clip_wait)
             continue
             
-        await asyncio.sleep(timesleep)
+        await asyncio.sleep(_clip_wait)
 
 def start_clipboard_listener(sender: Any, timesleep: float = 0.5, code_startswith: Any = None, 
                              ignore_func: Optional[Callable[[str], bool]] = None, 

@@ -5,7 +5,7 @@ import signal
 import threading
 import time
 
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QTimer, Qt
 
 
 class QtKeyboardInterruptGuard:
@@ -22,7 +22,8 @@ class QtKeyboardInterruptGuard:
         signal.signal(signal.SIGINT, self._handler)
 
         self._timer = QTimer(app)
-        self._timer.setInterval(50)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
+        self._timer.setInterval(250)
         self._timer.timeout.connect(self._dispatch)
         self._timer.start()
         app.aboutToQuit.connect(self.restore)
@@ -37,6 +38,13 @@ class QtKeyboardInterruptGuard:
         self._pending.set()
 
     def _dispatch(self):
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            desired_ms = int(_pmb_ms(250, 500, 1500))
+            if self._timer.interval() != desired_ms:
+                self._timer.setInterval(desired_ms)
+        except Exception:
+            pass
         if not self._pending.is_set():
             return
         self._pending.clear()

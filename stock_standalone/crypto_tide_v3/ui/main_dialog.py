@@ -179,10 +179,12 @@ class CryptoTideV3Dialog(QDialog):
         self._connect_proxy_bridge()
 
         self._ui_timer = QTimer(self)
+        self._ui_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._ui_timer.setInterval(2000)
         self._ui_timer.timeout.connect(self._refresh_ui)
 
         self._title_timer = QTimer(self)
+        self._title_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self._title_timer.setInterval(5000)
         self._title_timer.timeout.connect(self._refresh_dock_title_only)
         self._title_timer.start()
@@ -305,10 +307,17 @@ class CryptoTideV3Dialog(QDialog):
 
         self.chk_bg_24x7 = QCheckBox("后台24×7")
         self.chk_bg_24x7.setStyleSheet(chk_qss)
-        self.chk_bg_24x7.setToolTip("勾选后关闭窗口会自动缩入边缘磁吸把手，保持 24×7 后台自动运行")
+        self.chk_bg_24x7.setToolTip("勾选后关闭窗口会自动缩入边缘磁吸把手，保持后台运行")
         self.chk_bg_24x7.setChecked(self.service.cfg.keep_running_in_background)
         self.chk_bg_24x7.toggled.connect(self._on_config_control_changed)
         top.addWidget(self.chk_bg_24x7)
+
+        self.chk_follow_power = QCheckBox("🌙 随低功耗休眠")
+        self.chk_follow_power.setStyleSheet(chk_qss)
+        self.chk_follow_power.setToolTip("勾选后在管理器低功耗时段暂停拉流与写盘（0 网络/0 写盘）；取消勾选则 24×7 通宵拉流")
+        self.chk_follow_power.setChecked(bool(getattr(self.service.cfg, "follow_power_plan", True)))
+        self.chk_follow_power.toggled.connect(self._on_config_control_changed)
+        top.addWidget(self.chk_follow_power)
 
         self.btn_dock_now = QPushButton("🧲 磁吸(Q)")
         self.btn_dock_now.setToolTip("立即贴边磁吸成后台把手（也可按 Q 键或将窗口拖至屏幕边缘松手自动吸附）")
@@ -510,6 +519,7 @@ class CryptoTideV3Dialog(QDialog):
             **cfg.to_dict(),
             "auto_trade_enabled": self.chk_auto_trade.isChecked(),
             "keep_running_in_background": self.chk_bg_24x7.isChecked(),
+            "follow_power_plan": self.chk_follow_power.isChecked(),
             "strategy_variant": str(self.cmb_variant.currentData() or cfg.strategy_variant),
             "network_mode": str(self.cmb_net.currentData() or cfg.network_mode),
         })
@@ -732,11 +742,26 @@ class CryptoTideV3Dialog(QDialog):
         btc = str(snap.get("btc_price_text") or "--")
         return f"🪙 加密V3 | {wave} · 持{pos_c} 净{ret_p:+.2f}% · BTC {btc}"
 
+    def _is_low_power_sleep(self) -> bool:
+        if not bool(getattr(self.service.cfg, "follow_power_plan", True)):
+            return False
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            return bool(_pmb_is_low())
+        except Exception:
+            return False
+
     def _refresh_dock_title_only(self) -> None:
+        desired = 180000 if self._is_low_power_sleep() else 5000
+        if self._title_timer.interval() != desired:
+            self._title_timer.setInterval(desired)
         snap = self.service.get_ui_snapshot()
         self.setWindowTitle(self._format_title(snap))
 
     def _refresh_ui(self) -> None:
+        desired = 60000 if self._is_low_power_sleep() else 2000
+        if self._ui_timer.interval() != desired:
+            self._ui_timer.setInterval(desired)
         snap = self.service.get_ui_snapshot()
         self.setWindowTitle(self._format_title(snap))
 

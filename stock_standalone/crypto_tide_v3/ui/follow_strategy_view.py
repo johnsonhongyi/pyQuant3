@@ -782,6 +782,7 @@ class CryptoV3FollowStrategyDialog(QDialog):
         self._install_shortcut_filter()
 
         self._refresh_timer = QTimer(self)
+        self._refresh_timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._refresh_timer.setInterval(3000)
         self._refresh_timer.timeout.connect(self.refresh_view)
         self._set_period_mode(self._period_mode, save=False)
@@ -1174,6 +1175,14 @@ class CryptoV3FollowStrategyDialog(QDialog):
             self.refresh_view()
 
     def refresh_view(self) -> None:
+        try:
+            if bool(getattr(self.service.cfg, "follow_power_plan", True)):
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                desired = 120000 if _pmb_is_low() else 3000
+                if self._refresh_timer.interval() != desired:
+                    self._refresh_timer.setInterval(desired)
+        except Exception:
+            pass
         payload = self.service.get_chart_payload(self._symbol, self._period_mode)
         self.chart.set_payload(payload)
         badge = self._format_period_badge(payload)

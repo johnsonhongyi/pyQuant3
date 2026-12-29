@@ -14,7 +14,7 @@ class LatestUiTasks(QObject):
         self._tasks = {}
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
-        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setTimerType(Qt.TimerType.CoarseTimer)
         self._timer.timeout.connect(self._drain)
 
     def submit(self, key, delay_ms, callback, frame=None):
