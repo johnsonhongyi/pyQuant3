@@ -5253,13 +5253,19 @@ class MarketTideDialog(QDialog):
                     self.top_view.scrollTo(index)
                     break
 
-    def _emit_link_stock(self, code: str, name: str):
+    def _emit_link_stock(self, code: str, name: str, *, force: bool = False):
         cb = self._link_stock_cb
         if cb is None and self._host_ref is not None and hasattr(self._host_ref, 'link_stock'):
             cb = self._host_ref.link_stock
         if cb is not None:
             try:
-                cb(code, name)
+                if force:
+                    try:
+                        cb(code, name, force=True)
+                    except TypeError:
+                        cb(code, name)
+                else:
+                    cb(code, name)
             except Exception as exc:
                 log.debug('联动切股失败: %s', exc)
 
@@ -5311,7 +5317,7 @@ class MarketTideDialog(QDialog):
                 return True
         return False
 
-    def _on_catch_lead_clicked(self, sid: int, code: str, name: str):
+    def _on_catch_lead_clicked(self, sid: int, code: str, name: str, *, force_link: bool = False):
         code_str = str(code or '')
         if not code_str:
             return
@@ -5326,7 +5332,7 @@ class MarketTideDialog(QDialog):
             if self._select_stock_in_view(code_str, scroll=True):
                 self._pending_scroll_to_selected = False
             self._sync_plot_overlays(self.frame)
-        self._emit_link_stock(code_str, name)
+        self._emit_link_stock(code_str, name, force=force_link)
 
     def locate_stock_in_table(self, code: str, auto_popup: bool = False, reason: str = ""):
         """AlertNotifier 点击跳转协议：在潮汐 3D 中定位板块与个股，并联动 TDX。"""
@@ -5345,13 +5351,13 @@ class MarketTideDialog(QDialog):
         if not code_str:
             return
         if not d or not d.get('codes'):
-            self._emit_link_stock(code_str, code_str)
+            self._emit_link_stock(code_str, code_str, force=True)
             return
         codes = d['codes']
         try:
             stock_idx = next(i for i, c in enumerate(codes) if str(c).strip().zfill(6) == code_str)
         except StopIteration:
-            self._emit_link_stock(code_str, code_str)
+            self._emit_link_stock(code_str, code_str, force=True)
             return
         name = str((d.get('names') or ())[stock_idx] if stock_idx < len(d.get('names') or ()) else code_str)
         current = self.sector.currentData()
@@ -5360,7 +5366,7 @@ class MarketTideDialog(QDialog):
             (s for s in self.plot.highlighted_sector_ids if s in candidates),
             candidates[0] if candidates else -1,
         )
-        self._on_catch_lead_clicked(sid, code_str, name)
+        self._on_catch_lead_clicked(sid, code_str, name, force_link=True)
 
     def _on_plot_stock_picked(self, stock_idx: int):
         d = self.frame

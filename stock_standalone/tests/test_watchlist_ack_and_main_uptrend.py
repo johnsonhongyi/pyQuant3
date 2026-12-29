@@ -583,3 +583,215 @@ def test_cross_day_rollover_clears_all_mute_fired_and_cooldown_state(qapp, monke
         parent.deleteLater()
     AlertAckManager.reset_for_test()
 
+
+def test_watchlist_locate_stock_filtered_out_links_and_opens_detail(qapp, monkeypatch):
+    from ats.ui import tdx_watchlist_dialog as dlg_mod
+
+    monkeypatch.setattr(dlg_mod, "load_config_snapshot", lambda *a, **kw: {"tdx_watchlist_filter_enabled": True})
+    monkeypatch.setattr(dlg_mod, "save_config_nodes_async", lambda *a, **kw: True)
+
+    linked = []
+    opened = []
+
+    class FakeMain(QWidget):
+        def get_stock_name(self, code):
+            return {"002368": "太极股份"}.get(str(code).zfill(6), code)
+
+        def link_stock(self, code, name, date=None, force=False):
+            linked.append((code, name, force))
+
+        def on_stock_clicked(self, code, name, context_info=None, batch_codes=None):
+            opened.append((code, name, context_info))
+
+    main = FakeMain()
+    dlg = dlg_mod.TdxWatchlistDialog(main)
+    try:
+        assert dlg.filter_enabled.isChecked() is True
+        visible_row = {"code": "000001", "name": "平安银行", "pct": 1.2, "price": 11.0}
+        hidden_row = {
+            "code": "002368",
+            "name": "太极股份",
+            "pct": -7.2,
+            "price": 16.11,
+            "watchlist": "099.blk",
+            "tdx_sprint_stage": "🚨破昨低·止损",
+        }
+        dlg._model.replace_rows([visible_row], dlg._get_columns(), {})
+        dlg._last_result = SimpleNamespace(rows=[visible_row, hidden_row])
+        dlg._pending_linkage = ("000001", "平安银行")
+        dlg.linkage_timer.start()
+
+        ok = dlg.locate_stock_in_table(
+            "002368",
+            auto_popup=True,
+            reason="【打分】: 96.0分 | 【胜率】: 次日破位止损\n【逻辑】: 次日不及预期破位止损，太极股份(002368)",
+        )
+        assert ok is True
+        assert dlg.filter_enabled.isChecked() is True
+        assert dlg._pending_linkage is None
+        assert not dlg.linkage_timer.isActive()
+        assert linked == [("002368", "太极股份", True)]
+        assert len(opened) == 1
+        assert opened[0][0] == "002368"
+        assert opened[0][1] == "太极股份"
+        ctx = opened[0][2]
+        assert "TDX自选监控" in ctx["position"]
+        assert "隐藏" in ctx["position"]
+        assert "次日不及预期破位止损" in ctx["reason"]
+        assert "099.blk" in ctx["status"]
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        main.deleteLater()
+
+
+def test_watchlist_locate_stock_visible_row_selects_and_links(qapp, monkeypatch):
+    from ats.ui import tdx_watchlist_dialog as dlg_mod
+
+    monkeypatch.setattr(dlg_mod, "load_config_snapshot", lambda *a, **kw: {"tdx_watchlist_filter_enabled": True})
+    monkeypatch.setattr(dlg_mod, "save_config_nodes_async", lambda *a, **kw: True)
+
+    linked = []
+    opened = []
+
+    class FakeMain(QWidget):
+        _detail_dialog = None
+
+        def link_stock(self, code, name, date=None, force=False):
+            linked.append((code, name, force))
+
+        def on_stock_clicked(self, code, name, context_info=None, batch_codes=None):
+            opened.append((code, name, context_info))
+
+    main = FakeMain()
+    dlg = dlg_mod.TdxWatchlistDialog(main)
+    try:
+        rows = [
+            {"code": "000001", "name": "平安银行", "pct": 1.2, "price": 11.0},
+            {"code": "002368", "name": "太极股份", "pct": -7.2, "price": 16.11},
+        ]
+        dlg._model.replace_rows(rows, dlg._get_columns(), {})
+
+        ok = dlg.locate_stock_in_table("002368", auto_popup=True, reason="次日不及预期破位止损")
+        assert ok is True
+        cur_idx = dlg.table.currentIndex()
+        assert cur_idx.isValid()
+        assert dlg._model.rows[cur_idx.row()]["code"] == "002368"
+        assert linked == [("002368", "太极股份", True)]
+        assert opened == []
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        main.deleteLater()
+
+
+def test_activate_and_locate_tdx_watchlist_uses_correct_opener_and_fallback(qapp, monkeypatch):
+    import ats.alert_notifier as an_mod
+
+    calls = []
+
+    class TdxWatchlistDialog(QWidget):
+        def __init__(self, mw):
+            super().__init__()
+            self.main_window = mw
+
+        def locate_stock_in_table(self, code, auto_popup=False, reason=""):
+            calls.append(("wl_locate", code, auto_popup))
+            return False
+
+    class ATSMainWindow(QWidget):
+        def __init__(self):
+            super().__init__()
+            self._tdx_watchlist_dialog = None
+
+        def open_tdx_watchlist_monitor(self):
+            calls.append(("open_tdx_watchlist_monitor",))
+            self._tdx_watchlist_dialog = TdxWatchlistDialog(self)
+            return self._tdx_watchlist_dialog
+
+        def get_stock_name(self, code):
+            return "太极股份" if code == "002368" else code
+
+        def link_stock(self, code, name, force=False):
+            calls.append(("mw_link", code, name, force))
+
+        def on_stock_clicked(self, code, name, context_info=None):
+            calls.append(("mw_detail", code, name, context_info))
+
+        def show(self):
+            raise AssertionError("不得拉起 ATSMainWindow 本身")
+
+        def raise_(self):
+            raise AssertionError("不得置前 ATSMainWindow 本身")
+
+    mw = ATSMainWindow()
+    try:
+        monkeypatch.setattr(qapp, "topLevelWidgets", lambda: [mw])
+        monkeypatch.setattr(an_mod, "_bring_window_only_to_front", lambda w: calls.append(("front", w.__class__.__name__)))
+
+        an_mod.activate_and_locate_target_window(
+            None,
+            "002368",
+            reason="【打分】: 96.0分\n【逻辑】: 次日不及预期破位止损",
+            source="TDX自选监控",
+        )
+        assert ("open_tdx_watchlist_monitor",) in calls
+        assert ("front", "TdxWatchlistDialog") in calls
+        assert ("wl_locate", "002368", True) in calls
+        assert ("mw_link", "002368", "太极股份", True) in calls
+        detail_calls = [c for c in calls if c[0] == "mw_detail"]
+        assert len(detail_calls) == 1
+        assert detail_calls[0][1:3] == ("002368", "太极股份")
+        assert "次日不及预期破位止损" in detail_calls[0][3]["reason"]
+    finally:
+        if mw._tdx_watchlist_dialog is not None:
+            mw._tdx_watchlist_dialog.deleteLater()
+        mw.deleteLater()
+
+
+def test_stock_detail_preserves_explicit_context_info_on_reuse(qapp, monkeypatch):
+    from ats.ui.main_window import ATSMainWindow, StockDetailDialog
+
+    class FakeMw(QWidget):
+        current_df = None
+        df_realtime = None
+
+        def get_stock_name(self, code):
+            return "太极股份" if code == "002368" else "峨眉山A"
+
+        def link_stock(self, code, name, force=False):
+            pass
+
+    FakeMw._ensure_context_info = ATSMainWindow._ensure_context_info
+    mw = FakeMw()
+    # 验证 _ensure_context_info 不覆盖显式传入的 position 与 reason
+    explicit_ctx = {
+        "position": "TDX自选监控 (当前筛选隐藏)",
+        "reason": "次日不及预期破位止损",
+        "status": "",
+    }
+    merged = mw._ensure_context_info("002368", "太极股份", explicit_ctx)
+    assert merged["position"] == "TDX自选监控 (当前筛选隐藏)"
+    assert merged["reason"] == "次日不及预期破位止损"
+    assert "002368" in merged["status"]
+
+    # 验证 StockDetailDialog.switch_to_code 复用时刷新显式上下文
+    monkeypatch.setattr(StockDetailDialog, "_scan_kernel_trace", lambda self: setattr(self, "kernel_info", {}))
+    dlg = StockDetailDialog(
+        "000888",
+        "峨眉山A",
+        None,
+        {"position": "默认来源", "reason": "默认理由", "status": "默认状态"},
+        parent=mw,
+    )
+    try:
+        dlg.switch_to_code("002368", "太极股份", context_info=explicit_ctx)
+        assert dlg.lbl_pos_val.text() == "TDX自选监控 (当前筛选隐藏)"
+        assert dlg.lbl_reason_val.text() == "次日不及预期破位止损"
+    finally:
+        dlg._trace_closed = True
+        dlg.close()
+        dlg.deleteLater()
+        mw.deleteLater()
+
+

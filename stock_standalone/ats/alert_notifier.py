@@ -612,7 +612,7 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
 
     if is_tdx_watchlist and _cls_name(target_p) != "TdxWatchlistDialog":
         target_p = _find_or_open_dialog(
-            app, "TdxWatchlistDialog", "open_tdx_watchlist", attr_name="tdx_watchlist_dialog"
+            app, "TdxWatchlistDialog", "open_tdx_watchlist_monitor", attr_name="_tdx_watchlist_dialog"
         )
     elif is_follow_strategy and _cls_name(target_p) != "FollowStrategyManagerDialog":
         target_p = _find_or_open_dialog(
@@ -671,17 +671,66 @@ def activate_and_locate_target_window(parent: Optional[Any], code: str = "", rea
             if p_name == "FusionLadderDialog" and not hasattr(target_p, 'locate_stock_in_table'):
                 if hasattr(target_p, "tabs") and hasattr(target_p.tabs, "setCurrentIndex"):
                     target_p.tabs.setCurrentIndex(1)
-            # 优先 locate_stock_in_table (DailyLimitUpDialog, HotSectorLeaderboardDialog, MultiPeriodDialog, FusionLadderDialog)
+            # 优先 locate_stock_in_table (DailyLimitUpDialog, HotSectorLeaderboardDialog, MultiPeriodDialog, FusionLadderDialog, TdxWatchlistDialog)
             if hasattr(target_p, 'locate_stock_in_table'):
+                loc_ret = None
                 try:
-                    target_p.locate_stock_in_table(code_str, auto_popup=True, reason=reason)
+                    loc_ret = target_p.locate_stock_in_table(code_str, auto_popup=True, reason=reason)
                 except TypeError:
                     try:
-                        target_p.locate_stock_in_table(code_str, auto_popup=True)
+                        loc_ret = target_p.locate_stock_in_table(code_str, auto_popup=True)
                     except Exception as e_loc:
                         logger.warning(f"locate_stock_in_table error: {e_loc}")
                 except Exception as e_loc:
                     logger.warning(f"locate_stock_in_table error: {e_loc}")
+
+                # 仅当明确返回 False 时兜底到 ATS 联动与默认个股详情页（绝不拉起 ATSMainWindow 本身）
+                if loc_ret is False:
+                    mw = getattr(target_p, 'main_window', None)
+                    if mw is None or _cls_name(mw) != "ATSMainWindow":
+                        mw = _find_or_open_dialog(app, "ATSMainWindow")
+                    if mw is not None:
+                        name_str = code_str
+                        get_nm = getattr(mw, 'get_stock_name', None)
+                        if callable(get_nm):
+                            try:
+                                nm_cand = get_nm(code_str)
+                                if nm_cand:
+                                    name_str = str(nm_cand)
+                            except Exception:
+                                pass
+                        link_fn = getattr(mw, 'link_stock', None)
+                        if callable(link_fn):
+                            try:
+                                link_fn(code_str, name_str, force=True)
+                            except TypeError:
+                                try:
+                                    link_fn(code_str, name_str)
+                                except Exception as e_lnk:
+                                    logger.warning(f"fallback link_stock error: {e_lnk}")
+                            except Exception as e_lnk:
+                                logger.warning(f"fallback link_stock error: {e_lnk}")
+                        click_fn = getattr(mw, 'on_stock_clicked', None)
+                        if callable(click_fn):
+                            rsn_clean = str(reason or "").strip()
+                            if "【逻辑】:" in rsn_clean:
+                                rsn_clean = rsn_clean.split("【逻辑】:", 1)[1].strip()
+                            elif "【逻辑】：" in rsn_clean:
+                                rsn_clean = rsn_clean.split("【逻辑】：", 1)[1].strip()
+                            ctx = {
+                                "position": f"{src_s or '预警弹窗'} (未在当前列表命中)",
+                                "reason": rsn_clean or "预警弹窗跳转联动",
+                                "status": f"代码: {code_str} | 已按ATS联动设置同步",
+                            }
+                            try:
+                                click_fn(code_str, name_str, context_info=ctx)
+                            except TypeError:
+                                try:
+                                    click_fn(code_str, name_str)
+                                except Exception as e_clk:
+                                    logger.warning(f"fallback on_stock_clicked error: {e_clk}")
+                            except Exception as e_clk:
+                                logger.warning(f"fallback on_stock_clicked error: {e_clk}")
 
             # ATS 主窗口：仅静默定位并弹出独立 StockDetailDialog 详情小窗，绝不拉起 ATSMainWindow 本身
             elif hasattr(target_p, 'locate_stock_in_tree'):

@@ -1080,20 +1080,147 @@ class TdxWatchlistDialog(QWidget, WindowMixin):
         except Exception:
             logger.debug('恢复自选股今日播报失败', exc_info=True)
 
+    def _find_known_stock_row(self, c6):
+        """按代码查找已知行（先查当前可见表，再查未过滤缓存与最近一次全量结果）。"""
+        for pool in (
+            getattr(self._model, 'rows', ()),
+            getattr(self, '_unfiltered_rows', ()),
+            getattr(getattr(self, '_last_result', None), 'rows', ()),
+        ):
+            if not pool:
+                continue
+            for item in pool:
+                if not isinstance(item, dict):
+                    continue
+                item_code = ''.join(ch for ch in str(item.get('code') or '') if ch.isdigit())
+                if item_code and item_code.zfill(6) == c6:
+                    return item
+        return None
+
+    def _trigger_ats_linkage(self, code, name, *, force=True):
+        """按 ATS 联动设置（cb_tdx/cb_ths/cb_vis）触发联动；无 link_stock 时回退外部联动。"""
+        link = getattr(self.main_window, 'link_stock', None)
+        if callable(link):
+            try:
+                link(code, name, force=force)
+            except TypeError:
+                link(code, name)
+            return True
+        targets = dispatch_ats_external_linkage(code, widget=self.main_window, tdx_block_code=False)
+        return bool(targets)
+
+    @staticmethod
+    def _build_alert_detail_context(code, row, reason, *, hidden_by_filter=False):
+        rsn_clean = str(reason or '').strip()
+        if '【逻辑】:' in rsn_clean:
+            rsn_clean = rsn_clean.split('【逻辑】:', 1)[1].strip()
+        elif '【逻辑】：' in rsn_clean:
+            rsn_clean = rsn_clean.split('【逻辑】：', 1)[1].strip()
+        if not rsn_clean:
+            rsn_clean = str((row or {}).get('tdx_sprint_stage') or '').strip() or '自选股实时监控预警'
+        parts = []
+        if isinstance(row, dict):
+            wl_txt = str(row.get('watchlist') or '').strip()
+            stage_txt = str(row.get('tdx_sprint_stage') or '').strip()
+            if wl_txt:
+                parts.append(f'板块: {wl_txt}')
+            if stage_txt:
+                parts.append(f'阶段: {stage_txt}')
+            try:
+                px = float(row.get('price') or 0.0)
+            except (TypeError, ValueError):
+                px = 0.0
+            try:
+                pct = float(row.get('pct') or 0.0)
+            except (TypeError, ValueError):
+                pct = 0.0
+            if px > 0:
+                parts.append(f'现价: {px:.2f} ({pct:+.2f}%)')
+        status_txt = ' | '.join(parts) if parts else f'代码: {code} | 已按ATS联动设置同步'
+        return {
+            'position': 'TDX自选监控 (当前筛选隐藏)' if hidden_by_filter else 'TDX自选监控',
+            'reason': rsn_clean,
+            'status': status_txt,
+        }
+
     def locate_stock_in_table(self, code, auto_popup=False, reason=''):
-        c6 = str(code or '').strip().zfill(6)
-        if not c6:
+        raw = str(code or '').strip()
+        digits = ''.join(ch for ch in raw if ch.isdigit())
+        if not digits:
             return False
+        c6 = digits.zfill(6)
+
+        # 取消待发的防抖联动，避免 160ms 后被旧点击覆盖
+        if hasattr(self, 'linkage_timer') and self.linkage_timer is not None:
+            self.linkage_timer.stop()
+        self._pending_linkage = None
+
+        # 1. 先在当前可见表格中查找（严禁破坏用户 filter_enabled / _sector_filter）
+        found_in_table = False
+        matched_row = None
         for r_i, row in enumerate(self._model.rows):
-            if str(row.get('code') or '').zfill(6) == c6:
+            r_digits = ''.join(ch for ch in str(row.get('code') or '') if ch.isdigit())
+            if r_digits and r_digits.zfill(6) == c6:
                 idx = self._model.index(r_i, 0)
                 self.table.selectionModel().setCurrentIndex(
                     idx, QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
                 )
                 self.table.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
-                self._set_status(f'🎯 已定位自选股 {row.get("name") or c6} ({c6})')
-                return True
-        return False
+                found_in_table = True
+                matched_row = row
+                break
+
+        if matched_row is None:
+            matched_row = self._find_known_stock_row(c6)
+
+        name = str((matched_row or {}).get('name') or '').strip()
+        if not name:
+            get_nm = getattr(self.main_window, 'get_stock_name', None)
+            if callable(get_nm):
+                try:
+                    nm_cand = get_nm(c6)
+                    if nm_cand:
+                        name = str(nm_cand).strip()
+                except Exception:
+                    pass
+        if not name:
+            name = c6
+
+        # 2. 无论表格是否命中，始终按 ATS 联动设置强制触发联动
+        self._trigger_ats_linkage(c6, name, force=True)
+
+        # 3. 筛选未命中（或默认详情页已打开可见）时，使用默认 StockDetailDialog 展示并联动
+        opened_detail = False
+        if auto_popup:
+            should_open_detail = not found_in_table
+            if not should_open_detail:
+                detail_dlg = getattr(self.main_window, '_detail_dialog', None)
+                if detail_dlg is not None:
+                    try:
+                        from PyQt6.sip import isdeleted
+                        if not isdeleted(detail_dlg) and detail_dlg.isVisible():
+                            should_open_detail = True
+                    except Exception:
+                        pass
+            if should_open_detail:
+                click_fn = getattr(self.main_window, 'on_stock_clicked', None)
+                if callable(click_fn):
+                    ctx = self._build_alert_detail_context(
+                        c6, matched_row, reason, hidden_by_filter=not found_in_table
+                    )
+                    try:
+                        click_fn(c6, name, context_info=ctx)
+                    except TypeError:
+                        click_fn(c6, name)
+                    opened_detail = True
+
+        if found_in_table:
+            self._set_status(f'🎯 已定位自选股 {name} ({c6}) · 已按ATS设置联动')
+        elif opened_detail:
+            self._set_status(f'🎯 自选股 {name} ({c6}) 被当前筛选隐藏，已按ATS设置联动并打开详情页')
+        else:
+            self._set_status(f'🎯 自选股 {name} ({c6}) 被当前筛选隐藏，已按ATS设置联动')
+        return True
 
     def _emit_watchlist_voice_alerts(self, result):
         if (not self.exit_voice_enabled.isChecked()

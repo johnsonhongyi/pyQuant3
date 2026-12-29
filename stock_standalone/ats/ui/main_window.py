@@ -1007,7 +1007,7 @@ class StockDetailDialog(QDialog):
         finally:
             self.combo_signals.blockSignals(False)
 
-    def switch_to_code(self, target_c: str, target_n: str = "", batch_codes=None):
+    def switch_to_code(self, target_c: str, target_n: str = "", batch_codes=None, context_info=None):
         """【核心机制】窗口原地无缝复用刷新，包含磁吸恢复唤醒与下拉框实时更新"""
         if not target_c:
             return
@@ -1065,7 +1065,9 @@ class StockDetailDialog(QDialog):
                 t1 = time.perf_counter()
                 # 3. 补齐策略上下文
                 if hasattr(parent_mw, "_ensure_context_info"):
-                    self.context_info = parent_mw._ensure_context_info(self.code, self.name, {})
+                    self.context_info = parent_mw._ensure_context_info(self.code, self.name, context_info or {})
+                if batch_codes is not None:
+                    self.update_batch_codes(batch_codes, current_code=self.code)
 
                 t2 = time.perf_counter()
                 # 4. 【极速 UI 优先渲染】瞬间重绘窗口标题、策略上下文与特征表格 (0 毫秒肉眼无感反馈)
@@ -4698,6 +4700,10 @@ class ATSMainWindow(QMainWindow):
         """保证弹窗必定包含完整的 [📍 策略特征上下文 (Context Info)] 面板 (100% 对齐图 2 样式)"""
         code_clean = str(code).strip()
         res = context_info.copy() if context_info else {}
+        if str(res.get('position') or '').strip() and str(res.get('reason') or '').strip():
+            if not str(res.get('status') or '').strip():
+                res['status'] = f"代码: {code_clean} | 已成功对接实盘行情快照核心特征"
+            return res
 
         # 1. 尝试从 swing_table 匹配 (优先获取 MA20d 回调跟踪器上下文, 使用 findItems 原生优化查找)
         if hasattr(self, 'swing_table') and hasattr(self.swing_table, 'table'):
@@ -4770,7 +4776,7 @@ class ATSMainWindow(QMainWindow):
             else:
                 try:
                     effective_batch = batch_codes or getattr(self, "_last_batch_signal_codes", None)
-                    self._detail_dialog.switch_to_code(code_clean, name, batch_codes=effective_batch)
+                    self._detail_dialog.switch_to_code(code_clean, name, batch_codes=effective_batch, context_info=context_info)
                     try:
                         from ats.alert_notifier import _bring_window_only_to_front
                         _bring_window_only_to_front(self._detail_dialog)
@@ -9974,7 +9980,7 @@ class ATSMainWindow(QMainWindow):
             dialog = self.market_tide_dialog = MarketTideDialog(
                 parent=self,
                 df_provider=lambda: getattr(self, "current_df", None),
-                link_stock_cb=lambda c, n="": self.link_stock(c, n),
+                link_stock_cb=lambda c, n="", force=False: self.link_stock(c, n, force=force),
                 detail_stock_cb=lambda c, n="": self.on_stock_clicked(c, n),
                 revision_provider=lambda: int(getattr(self, "_market_ui_revision", 0)),
                 recover_quotes_cb=lambda: self._maintain_ipc_subscription(quote_stalled=True),
