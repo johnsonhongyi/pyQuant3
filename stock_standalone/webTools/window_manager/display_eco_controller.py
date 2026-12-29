@@ -1456,7 +1456,7 @@ class DisplayEcoController:
         except Exception:
             ok = False
         if ok:
-            self._log("🌑 [双屏节能] 已自动关闭显示器背光（动键鼠立即点亮并恢复双屏）")
+            self._log("🌑 [双屏节能] 已自动关闭显示器背光（动键鼠立即点亮并恢复多屏）")
         return ok
 
     def _wait_interruptible(self, seconds: float) -> bool:
@@ -1766,9 +1766,9 @@ class DisplayEcoController:
                 if not self._rdp_restore_deferred_logged:
                     self._rdp_restore_deferred_logged = True
                     self._log(
-                        f"ℹ️ [双屏节能] 当前处于非本地控制台态({sess})，暂缓恢复物理双屏（本地登录后自动恢复）"
+                        f"ℹ️ [双屏节能] 当前处于非本地控制台态({sess})，暂缓恢复物理多屏（本地登录后自动恢复）"
                     )
-                return False, f"当前处于非本地控制台态({sess})，暂缓恢复双屏"
+                return False, f"当前处于非本地控制台态({sess})，暂缓恢复多屏"
             self._rdp_restore_deferred_logged = False
 
             topo = self._query_topology()
@@ -1780,7 +1780,7 @@ class DisplayEcoController:
 
             ok_sw, sw_msg = self._switch_topology("extend")
             if not ok_sw:
-                self._log(f"❌ [双屏节能] 恢复扩展双屏失败: {sw_msg}")
+                self._log(f"❌ [双屏节能] 恢复扩展多屏失败: {sw_msg}")
                 return False, sw_msg
 
             # 强制复检后置会话与拓扑，杜绝 D3 唤醒延迟或 RDP 接入竞态误清 auto_switched_to_internal
@@ -1820,7 +1820,7 @@ class DisplayEcoController:
             state["saved_layout_scheme"] = ""
             state["last_action"] = "restored_extend"
             DisplayEcoStateStore.save(state, path=self._state_path)
-            self._log("☀️ [双屏节能] 已自动恢复扩展双屏显示")
+            self._log("☀️ [双屏节能] 已自动恢复扩展多屏显示")
 
             if saved_hz > 60:
                 if self._set_refresh(saved_dev, saved_hz):
@@ -1833,6 +1833,6 @@ class DisplayEcoController:
                     logger.debug(f"[DisplayEco] 拓扑校准提示: {exc}")
 
             self._notify_display_restored(saved_layout_scheme)
-            return True, "已恢复扩展双屏并通知布局归位"
+            return True, "已恢复扩展多屏并通知布局归位"
         finally:
             self._op_lock.release()

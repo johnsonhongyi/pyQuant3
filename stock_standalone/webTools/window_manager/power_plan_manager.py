@@ -1900,10 +1900,10 @@ if _HAS_QT:
             hd1 = QHBoxLayout()
             self.chk_display_eco = QCheckBox("低功耗持续后自动切仅内屏并释放独显")
             hd1.addWidget(self.chk_display_eco)
-            self.chk_auto_restore_dual = QCheckBox("唤醒自动恢复双屏")
+            self.chk_auto_restore_dual = QCheckBox("唤醒自动恢复多屏")
             self.chk_auto_restore_dual.setToolTip(
-                "勾选后：动键鼠切回常规模式时自动恢复双屏与操盘布局；\n"
-                "取消勾选：临时使用电脑时保持单内屏不频繁切换，需要时可通过托盘右键「🖥️ 恢复双屏扩展显示」或下方按钮手动还原。"
+                "勾选后：动键鼠切回常规模式时自动恢复多屏与操盘布局；\n"
+                "取消勾选：临时使用电脑时保持单内屏不频繁切换，需要时可通过托盘右键「🖥️ 恢复多屏扩展显示」或下方按钮手动还原。"
             )
             hd1.addWidget(self.chk_auto_restore_dual)
             hd1.addStretch(1)
@@ -1959,8 +1959,8 @@ if _HAS_QT:
             self.btn_enter_internal = QPushButton("🖥️ 立即切内屏")
             self.btn_enter_internal.setToolTip("立即无拔线切换至仅内屏并执行独显释放流程")
             self.btn_enter_internal.clicked.connect(self._do_enter_internal_eco)
-            self.btn_restore_dual = QPushButton("🖥️ 恢复双屏")
-            self.btn_restore_dual.setToolTip("立即恢复扩展双屏显示与操盘窗口布局")
+            self.btn_restore_dual = QPushButton("🖥️ 恢复多屏")
+            self.btn_restore_dual.setToolTip("立即恢复扩展多屏显示与操盘窗口布局")
             self.btn_restore_dual.clicked.connect(self._do_restore_dual_screen)
             for b in (self.btn_pin_igpu, self.btn_manage_gpu_prefs, self.btn_reg_reset_task,
                       self.btn_enter_internal, self.btn_restore_dual):
@@ -2359,7 +2359,7 @@ if _HAS_QT:
                 gpu_txt = ps.get("state", "unknown") if ps.get("available") else "不可用"
                 st = DisplayEcoStateStore.load()
                 act = st.get("last_action") or "无"
-                act_map = {"switched_internal": "已自动切内屏", "restored_extend": "已恢复双屏"}
+                act_map = {"switched_internal": "已自动切内屏", "restored_extend": "已恢复多屏"}
                 act_cn = act_map.get(act, act)
                 peco_txt = "常规"
                 peco = getattr(self.worker, "_process_eco", None) if self.worker is not None else None
@@ -2445,7 +2445,7 @@ if _HAS_QT:
         def _do_restore_dual_screen(self):
             if self.worker is not None and hasattr(self.worker, "trigger_restore_dual_screen"):
                 if self.worker.trigger_restore_dual_screen(force=True):
-                    self._log("⏳ 已提交恢复扩展双屏任务...")
+                    self._log("⏳ 已提交恢复扩展多屏任务...")
                 else:
                     self._log("ℹ️ 已有双屏节能任务正在执行，请稍候")
             else:

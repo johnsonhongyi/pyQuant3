@@ -4522,7 +4522,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         router_monitor_action.triggered.connect(self.open_router_monitor)
         power_plan_action = self.tray_menu.addAction("⚡ 电源计划备份与自动切换...")
         power_plan_action.triggered.connect(self.open_power_plan_manager)
-        restore_dual_action = self.tray_menu.addAction("🖥️ 恢复双屏扩展显示")
+        restore_dual_action = self.tray_menu.addAction("🖥️ 恢复多屏扩展显示")
         restore_dual_action.triggered.connect(self._trigger_restore_dual_screen)
 
         self.tray_menu.addSeparator()
@@ -6057,17 +6057,17 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         QtCore.QTimer.singleShot(600, _apply)
 
     def _trigger_restore_dual_screen(self):
-        """托盘应急入口：强制恢复扩展双屏"""
+        """托盘应急入口：强制恢复扩展多屏"""
         try:
             if getattr(self, "_power_plan_worker", None) and hasattr(self._power_plan_worker, "trigger_restore_dual_screen"):
                 self._power_plan_worker.trigger_restore_dual_screen(force=True)
-                self.log("⏳ [双屏节能] 已触发托盘恢复双屏扩展显示...")
+                self.log("⏳ [双屏节能] 已触发托盘恢复多屏扩展显示...")
             else:
                 from .display_eco_controller import DisplayEcoController
                 ok, msg = DisplayEcoController(on_log=self.log).restore_dual_screen(force=True)
                 self.log(("✅ " if ok else "ℹ️ ") + msg)
         except Exception as e:
-            self.log(f"❌ 恢复双屏失败: {e}")
+            self.log(f"❌ 恢复多屏失败: {e}")
 
     def open_power_plan_manager(self):
         try:
