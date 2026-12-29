@@ -7020,18 +7020,29 @@ class TDXRealtimePollingWorker(threading.Thread):
         self.callback = on_data_callback
         self.fetcher = TDXRealtimeFetcher.get_instance()
         self._running = False
+        self._stop_event = threading.Event()
 
     def update_target_codes(self, new_codes: List[str]):
         self.codes = [str(c).zfill(6) for c in new_codes]
 
     def stop(self):
         self._running = False
+        self._stop_event.set()
 
     def run(self):
         self._running = True
+        self._stop_event.clear()
         logger.info(f"🚀 TDX 轮询 Worker 线程启动: 监控标的 {self.codes}, 基准刷新间隔 {self.interval}s")
 
         while self._running:
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                if _pmb_is_low():
+                    if self._stop_event.wait(180.0):
+                        break
+                    continue
+            except Exception:
+                pass
             try:
                 if self.codes:
                     quotes = self.fetcher.get_security_quotes_safe(self.codes)
@@ -7052,7 +7063,8 @@ class TDXRealtimePollingWorker(threading.Thread):
             # 动态使用自适应间隔进行休眠 (支持实时跟随 cct.ats_tdx_interval 动态调整)
             _dyn_base = float(getattr(cct, 'ats_tdx_interval', self.interval) or self.interval)
             current_sleep = max(_dyn_base, self.fetcher.get_current_interval_sec())
-            time.sleep(current_sleep)
+            if self._stop_event.wait(current_sleep):
+                break
 
 
         logger.info("🛑 TDX 高频轮询 Worker 线程已安全停止")

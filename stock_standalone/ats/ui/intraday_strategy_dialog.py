@@ -594,6 +594,10 @@ class SBCGlobalFlashController(QObject):
         super().__init__()
         self._active_flash_entries: Dict[Any, float] = {}  # {canvas: start_time}
         self._master_timer = QTimer(self)
+        try:
+            self._master_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self._master_timer.setInterval(120)  # 120ms (约 8fps)，对 2.0s 呼吸慢闪极其丝滑，且 CPU 开销微乎其微
         self._master_timer.timeout.connect(self._on_master_tick)
 
@@ -635,6 +639,12 @@ class SBCGlobalFlashController(QObject):
                 oldest_canvas = min(self._active_flash_entries.keys(), key=lambda c: self._active_flash_entries[c])
                 self.unregister_canvas(oldest_canvas)
 
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                if _pmb_is_low():
+                    return
+            except Exception:
+                pass
             self._active_flash_entries[canvas] = now_t
             if not self._master_timer.isActive():
                 self._master_timer.start()
@@ -723,6 +733,10 @@ class SBCRearrangeRisingFlashController(QObject):
         self._active_window: Optional[Any] = None
 
         self._timer = QTimer(self)
+        try:
+            self._timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self._timer.setInterval(100)  # 100ms 一跳 (10fps)，极其平滑且 CPU 开销几乎为 0
         self._timer.timeout.connect(self._on_tick)
 
@@ -735,6 +749,12 @@ class SBCRearrangeRisingFlashController(QObject):
     def trigger_rearrange_flash(self, active_dialogs: List[Any]):
         """在重排完成后触发上涨窗口轮转慢闪"""
         self.stop_flash()
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            if _pmb_is_low():
+                return
+        except Exception:
+            pass
         if not active_dialogs:
             return
 
@@ -6308,7 +6328,12 @@ class SBCGlobalDispatcher(QObject):
                     ]
                     revision = self._subscription_revision
                 if not subscriptions:
-                    self._wait_or_wake(1.0, wake_event)
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _empty_wait = float(_pmb_sec(1.0, 5.0, 180.0))
+                    except Exception:
+                        _empty_wait = 1.0
+                    self._wait_or_wake(_empty_wait, wake_event)
                     continue
 
                 is_trading = False
@@ -6324,13 +6349,23 @@ class SBCGlobalDispatcher(QObject):
 
                 # 盘后也必须完成首次加载；只有配置未变化时才休眠。
                 if not is_trading and revision == last_served_revision:
-                    self._wait_or_wake(30.0, wake_event)
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _idle_wait = float(_pmb_sec(30.0, 30.0, 180.0))
+                    except Exception:
+                        _idle_wait = 30.0
+                    self._wait_or_wake(_idle_wait, wake_event)
                     continue
 
                 # 字典保留订阅顺序，让先打开的窗口先拿到首帧。
                 codes = list(dict.fromkeys(code for code, _, _ in subscriptions if code))
                 if not codes:
-                    self._wait_or_wake(1.0, wake_event)
+                    try:
+                        from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                        _nc_wait = float(_pmb_sec(1.0, 5.0, 180.0))
+                    except Exception:
+                        _nc_wait = 1.0
+                    self._wait_or_wake(_nc_wait, wake_event)
                     continue
 
 
@@ -7002,6 +7037,10 @@ class SBCIntradayChartDialog(QWidget):
             pass
         _tdx_intv_ms = int(float(getattr(cct, 'ats_tdx_interval', 5.0) or 5.0) * 1000) if cct else 5000
         self.poll_timer = QTimer(self)
+        try:
+            self.poll_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self.poll_timer.setInterval(max(15000, _tdx_intv_ms * 3))
         self.poll_timer.timeout.connect(self._on_poll_timer_tick)
         if not self._dispatcher_enabled:
@@ -10447,9 +10486,14 @@ class SBCIntradayChartDialog(QWidget):
                 is_trading = (now.weekday() < 5) and ((9, 15) <= (now.hour, now.minute) <= (11, 30) or (13, 0) <= (now.hour, now.minute) <= (15, 5))
 
             if not is_trading:
-                # 非交易期将定时器降频至 60 秒
-                if hasattr(self, 'poll_timer') and self.poll_timer and self.poll_timer.interval() < 30000:
-                    self.poll_timer.setInterval(60000)
+                # 非交易期按电源模式退避（standby=60s / deep_low_power=180s）
+                try:
+                    from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                    _off_ms = int(_pmb_ms(60000, 60000, 180000))
+                except Exception:
+                    _off_ms = 60000
+                if hasattr(self, 'poll_timer') and self.poll_timer and self.poll_timer.interval() != _off_ms:
+                    self.poll_timer.setInterval(_off_ms)
                 # 非交易期跳过空心跳，周期切换返回的新批次仍须应用。
                 if getattr(self, '_has_initial_loaded', False) and preloaded is None:
                     return
@@ -14423,6 +14467,10 @@ class PinzhunLadderStandaloneWindow(QMainWindow):
 
         # 4. 定时刷新 Timer (秒级自动推进，基准 3.0s，支持自适应退避调节)
         self.timer = QTimer(self)
+        try:
+            self.timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self.timer.setInterval(3000)
         self.timer.timeout.connect(self._on_tick_update)
         self.timer.start()
@@ -15211,8 +15259,13 @@ class PinzhunLadderStandaloneWindow(QMainWindow):
             except Exception:
                 is_trading = False
             if not is_trading:
-                if hasattr(self, "timer") and self.timer.interval() < 60000:
-                    self.timer.setInterval(60000)
+                try:
+                    from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                    _off_ms = int(_pmb_ms(3000, 60000, 180000))
+                except Exception:
+                    _off_ms = 60000
+                if hasattr(self, "timer") and self.timer.interval() != _off_ms:
+                    self.timer.setInterval(_off_ms)
                 return
             if hasattr(self, "timer") and self.timer.interval() != 3000:
                 self.timer.setInterval(3000)
@@ -17045,7 +17098,19 @@ if __name__ == "__main__":
 
     # 启用定时器周期唤醒 Python 解释器处理 Ctrl+C 信号
     sig_timer = QTimer()
-    sig_timer.timeout.connect(lambda: None)
+    try:
+        sig_timer.setTimerType(Qt.TimerType.CoarseTimer)
+    except Exception:
+        pass
+    def _sig_tick():
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            _want_ms = int(_pmb_ms(300, 1000, 3000))
+            if sig_timer.interval() != _want_ms:
+                sig_timer.setInterval(_want_ms)
+        except Exception:
+            pass
+    sig_timer.timeout.connect(_sig_tick)
     sig_timer.start(300)
 
     engine = IntradayStrategyEngine.get_instance()

@@ -281,3 +281,118 @@ def test_qt_interrupt_guard_uses_coarse_timer():
     finally:
         guard.restore()
 
+
+def test_magnetic_dock_sync_interval_adaptive():
+    from tk_gui_modules.magnetic_dock import MagneticDockManager
+
+    with mock.patch.object(pmb, "get_power_mode", return_value=pmb.MODE_TRADING):
+        assert MagneticDockManager._dock_sync_interval_ms() == 450
+    with mock.patch.object(pmb, "get_power_mode", return_value=pmb.MODE_STANDBY):
+        assert MagneticDockManager._dock_sync_interval_ms() == 2000
+    with mock.patch.object(pmb, "get_power_mode", return_value=pmb.MODE_DEEP_LOW_POWER):
+        assert MagneticDockManager._dock_sync_interval_ms() == 10000
+
+
+def test_tdx_polling_worker_skips_in_deep_low_power_and_stops_immediately():
+    import threading
+    from ats.tdx_realtime_fetcher import TDXRealtimePollingWorker
+
+    fake_fetcher = mock.MagicMock()
+    worker = TDXRealtimePollingWorker(["600519"], interval_seconds=0.5)
+    worker.fetcher = fake_fetcher
+
+    with mock.patch.object(pmb, "is_deep_low_power", return_value=True):
+        t = threading.Thread(target=worker.run, daemon=True)
+        t.start()
+        import time
+        time.sleep(0.05)
+        worker.stop()
+        t.join(timeout=1.5)
+
+    assert not t.is_alive()
+    assert fake_fetcher.get_security_quotes_safe.call_count == 0
+
+
+def test_tk_gil_monitor_breathe_backs_off_in_deep_low_power():
+    from tk_gil_monitor import TkBreathingMonitor
+
+    scheduled = []
+    class _FakeRoot:
+        def update_idletasks(self):
+            raise AssertionError("deep_low_power should skip update_idletasks")
+        def after(self, ms, fn):
+            scheduled.append(ms)
+
+    mon = TkBreathingMonitor(_FakeRoot(), heartbeat_ms=50, enabled=True, cpu_sampling=False)
+    with mock.patch.object(pmb, "is_deep_low_power", return_value=True):
+        mon.breathe()
+    assert scheduled == [5000]
+
+
+def test_magnetic_dock_start_hover_timer_resets_interval_and_coarse():
+    from PyQt6.QtCore import Qt
+    from tk_gui_modules.magnetic_dock import QtMagneticDockAdapter
+
+    class _FakeTimer:
+        def __init__(self):
+            self._active = False
+            self._interval = 2000
+            self._type = None
+            self.started = 0
+        def isActive(self):
+            return self._active
+        def setTimerType(self, t):
+            self._type = t
+        def interval(self):
+            return self._interval
+        def setInterval(self, ms):
+            self._interval = ms
+        def start(self):
+            self._active = True
+            self.started += 1
+
+    adapter = object.__new__(QtMagneticDockAdapter)
+    t = _FakeTimer()
+    adapter._start_hover_timer(t, only_if_inactive=True)
+    assert t._type == Qt.TimerType.CoarseTimer
+    assert t._interval == 100
+    assert t.started == 1
+
+
+def test_next_day_watch_hidden_window_still_backs_off():
+    from types import SimpleNamespace
+    import ats.ui.next_day_watch_dialog as ndw
+
+    class _FakeTimer:
+        def __init__(self, ms):
+            self._ms = ms
+        def interval(self):
+            return self._ms
+        def setInterval(self, ms):
+            self._ms = ms
+
+    stub = SimpleNamespace(
+        auto_refresh_timer=_FakeTimer(3000),
+        isVisible=lambda: False,
+    )
+    with mock.patch.object(ndw, "_is_market_session_active", return_value=False), \
+         mock.patch.object(pmb, "is_deep_low_power", return_value=True):
+        ndw.NextDayAnomalyWatchWidget._on_auto_refresh_tick(stub)
+    assert stub.auto_refresh_timer.interval() == 180000
+
+
+def test_sector_bidding_worker_trigger_recalc_sets_wake_event():
+    import queue
+    import threading
+    from types import SimpleNamespace
+    import sector_bidding_panel as sbp
+
+    stub = SimpleNamespace(
+        force_queue=queue.Queue(),
+        _wake_event=threading.Event(),
+    )
+    assert not stub._wake_event.is_set()
+    sbp.DataProcessWorker.trigger_recalc(stub)
+    assert stub._wake_event.is_set()
+    assert stub.force_queue.get_nowait() is True
+

@@ -76,8 +76,13 @@ class StockSelectionWindow(tk.Toplevel, WindowMixin, TreeviewMixin):
         except Exception as e:
             logger.warning(f"Favorites init failed: {e}")
         
-        # 启动主线程专属的 500ms 轮询心跳以安全刷新重点关注，杜绝任何跨线程 Tkinter GIL 崩溃
-        self.after(500, self._poll_favorites_loop)
+        # 启动主线程专属自适应轮询心跳以安全刷新重点关注，杜绝任何跨线程 Tkinter GIL 崩溃
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            _fav_init_ms = int(_pmb_ms(500, 5000, 60000))
+        except Exception:
+            _fav_init_ms = 500
+        self.after(_fav_init_ms, self._poll_favorites_loop)
         
         # --- History Config ---
         self.history_file: str = "stock_sector_history.json"
@@ -296,7 +301,12 @@ class StockSelectionWindow(tk.Toplevel, WindowMixin, TreeviewMixin):
         finally:
             try:
                 if self.winfo_exists():
-                    self.after(500, self._poll_favorites_loop)
+                    try:
+                        from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                        _fav_ms = int(_pmb_ms(500, 5000, 60000))
+                    except Exception:
+                        _fav_ms = 500
+                    self.after(_fav_ms, self._poll_favorites_loop)
             except Exception:
                 pass
 

@@ -1466,13 +1466,44 @@ def main():
                 quit_and_save_all_sbc_windows()
                 _request_app_quit_once(QApplication.instance())
 
+    def _sbc_adaptive_ms(t_ms: int, s_ms: int, l_ms: int) -> int:
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            return int(_pmb_ms(t_ms, s_ms, l_ms))
+        except Exception:
+            return t_ms
+
     _keep_alive_timer = QTimer()
-    _keep_alive_timer.timeout.connect(_on_keep_alive_and_orphan_check)
-    _keep_alive_timer.start(500)
+    try:
+        from PyQt6.QtCore import Qt as _Qt
+        _keep_alive_timer.setTimerType(_Qt.TimerType.CoarseTimer)
+    except Exception:
+        pass
+
+    def _keep_alive_tick():
+        _on_keep_alive_and_orphan_check()
+        _target_ms = _sbc_adaptive_ms(500, 2000, 10000)
+        if _keep_alive_timer.interval() != _target_ms:
+            _keep_alive_timer.setInterval(_target_ms)
+
+    _keep_alive_timer.timeout.connect(_keep_alive_tick)
+    _keep_alive_timer.start(_sbc_adaptive_ms(500, 2000, 10000))
 
     _sbc_maint_timer = QTimer()
-    _sbc_maint_timer.timeout.connect(lambda: sbc_24x7_maintenance_tick())
-    _sbc_maint_timer.start(60000)
+    try:
+        from PyQt6.QtCore import Qt as _Qt
+        _sbc_maint_timer.setTimerType(_Qt.TimerType.VeryCoarseTimer)
+    except Exception:
+        pass
+
+    def _sbc_maint_tick():
+        sbc_24x7_maintenance_tick()
+        _target_ms = _sbc_adaptive_ms(60000, 120000, 300000)
+        if _sbc_maint_timer.interval() != _target_ms:
+            _sbc_maint_timer.setInterval(_target_ms)
+
+    _sbc_maint_timer.timeout.connect(_sbc_maint_tick)
+    _sbc_maint_timer.start(_sbc_adaptive_ms(60000, 120000, 300000))
 
     if cli_code:
         print(f"[SBC Launcher] 启动指定 SBC 实盘分时窗口: 标的代码={cli_code}, 初始周期={period}")

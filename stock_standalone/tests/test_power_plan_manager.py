@@ -59,9 +59,86 @@ class TestWorker(unittest.TestCase):
         self.assertEqual(st["active"], "n")
 
     def test_manual_plan_untouched(self):
-        w, st = self.make("other", 700)
+        w, st = self.make("other", 700, ignore_external_plan_switch=False)
         self.assertIsNone(w.tick(dt(2026, 12, 11, 20, 0)))
         self.assertEqual(st["active"], "other")
+
+    def test_ignore_external_plan_switch_default_and_persistence(self):
+        self.assertTrue(ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG["ignore_external_plan_switch"])
+        w, st = self.make("other", 700)
+        # 默认开启：外部方案（如 ProcessLasso/Fn+Q 切换）在低功耗时段应被自动拉回低功耗计划
+        self.assertEqual(w.tick(dt(2026, 12, 11, 20, 0)), "low")
+        self.assertEqual(st["active"], "l")
+        # 外部再次切换后，高性能时段应被自动拉回常规计划
+        st["active"] = "beast_mode"
+        self.assertEqual(w.tick(dt(2026, 12, 11, 10, 0)), "normal")
+        self.assertEqual(st["active"], "n")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.json"
+            ppm.PowerPlanStore.save(dict(CFG, ignore_external_plan_switch=False), p, "PC-X")
+            self.assertFalse(ppm.PowerPlanStore.load(p, "PC-X")["ignore_external_plan_switch"])
+            ppm.PowerPlanStore.save(dict(CFG, ignore_external_plan_switch=True), p, "PC-X")
+            self.assertTrue(ppm.PowerPlanStore.load(p, "PC-X")["ignore_external_plan_switch"])
+            # 历史配置缺该字段时应默认 True
+            p.write_text(json.dumps({"machines": {"PC-OLD": {"enabled": True}}}), encoding="utf-8")
+            self.assertTrue(ppm.PowerPlanStore.load(p, "PC-OLD")["ignore_external_plan_switch"])
+
+    def test_inspect_dgpu_usage_parser(self):
+        summary = b"NVIDIA GeForce RTX 4060 Laptop GPU, P8, 5.91 W, 1334 MiB, Enabled\n"
+        full = (
+            b"| Processes:                                                                              |\n"
+            b"|    0   N/A  N/A           10704    C+G   C:\\Windows\\explorer.exe               N/A      |\n"
+            b"|    0   N/A  N/A           48764      G   ...les\\Tencent\\Weixin\\Weixin.exe      N/A      |\n"
+            b"|    0   N/A  N/A           55112      C   C:\\Tools\\compute_worker.exe           N/A      |\n"
+            b"+-----------------------------------------------------------------------------------------+\n"
+        )
+        class _FakeProc:
+            def __init__(self, rc, out):
+                self.returncode = rc
+                self.stdout = out
+        calls = []
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if "--query-gpu=" in " ".join(cmd):
+                return _FakeProc(0, summary)
+            return _FakeProc(0, full)
+        res = ppm.inspect_dgpu_usage(runner=fake_run)
+        self.assertTrue(res["available"])
+        self.assertIn("P8", res["gpu_summary"])
+        self.assertIn("5.91 W", res["gpu_summary"])
+        self.assertEqual(
+            res["processes"],
+            ["explorer.exe(10704)", "Weixin.exe(48764)", "compute_worker.exe(55112)"],
+        )
+        self.assertIn("D3Cold", res["advice"])
+
+    def test_runtime_state_heartbeat_refreshes_after_240s_and_on_switch(self):
+        from unittest import mock
+
+        writes = []
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: "l",
+            set_active=lambda g: True,
+            write_state=lambda **kw: writes.append(kw) or True,
+        )
+        now = {"t": 1000.0}
+        with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+            w._emit_runtime_state("low", "l", "steady", "午休节能")
+            self.assertEqual(len(writes), 1)
+            # <240s 同 sig 去重不落盘
+            now["t"] = 1100.0
+            w._emit_runtime_state("low", "l", "steady", "午休节能")
+            self.assertEqual(len(writes), 1)
+            # >=240s 自动续签落盘，避免跨过 power_mode_bridge 600s 过期阈值
+            now["t"] = 1245.0
+            w._emit_runtime_state("low", "l", "steady", "午休节能")
+            self.assertEqual(len(writes), 2)
+            # switch 事件即使 sig 相同也立即刷新时间戳
+            now["t"] = 1250.0
+            w._emit_runtime_state("low", "l", "switch", "午休节能")
+            self.assertEqual(len(writes), 3)
 
     def test_disabled(self):
         w, st = self.make("n", 700)
@@ -444,9 +521,12 @@ class TestMultiScheduleAndRuntimeState(unittest.TestCase):
                 self.assertEqual(len(dlg._schedules), base_cnt + 2)
                 self.assertEqual(dlg._schedules[0]["name"], "周末节能")
                 self.assertEqual(dlg._schedules[1]["name"], "午休节能")
+                self.assertTrue(dlg.chk_ignore_external.isChecked())
+                dlg.chk_ignore_external.setChecked(False)
                 dlg._save()
                 saved = ppm.PowerPlanStore.load(cfg_path)
                 self.assertEqual(len(saved["schedules"]), base_cnt + 2)
+                self.assertFalse(saved["ignore_external_plan_switch"])
                 dlg.close()
                 dlg.deleteLater()
                 app.processEvents()

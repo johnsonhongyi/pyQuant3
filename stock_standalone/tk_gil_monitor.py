@@ -314,7 +314,12 @@ class DeltaStackSampler:
 
     def _loop(self):
         while self._running:
-            time.sleep(self.interval)
+            try:
+                from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                _sleep_s = float(_pmb_sec(self.interval, max(self.interval, 5.0), 30.0))
+            except Exception:
+                _sleep_s = self.interval
+            time.sleep(_sleep_s)
             try: self._sample()
             except Exception as e:
                 try: print(f"[DeltaStackSampler] {e}", flush=True)
@@ -408,7 +413,12 @@ class GilContProxy:
         samples = [self._probe() for _ in range(5)]
         self.baseline_ms = max(0.01, sum(samples) / len(samples))
         while self._running:
-            time.sleep(self.interval)
+            try:
+                from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                _sleep_s = float(_pmb_sec(self.interval, max(self.interval, 5.0), 30.0))
+            except Exception:
+                _sleep_s = self.interval
+            time.sleep(_sleep_s)
             try:
                 ms = self._probe()
                 self._latency_ms = ms
@@ -550,12 +560,20 @@ class TkBreathingMonitor:
         self.last_call=last_call; self.call_chain=call_chain
 
     def breathe(self):
-        """50ms 心跳 + update_idletasks()。"""
+        """自适应心跳 + update_idletasks()，深度低功耗退避至 5000ms。"""
         if not self.enabled: return
         self._ui_alive_ts=time.time()
-        try: self.root.update_idletasks()
-        except Exception: pass
-        try: self.root.after(self.heartbeat_ms, self.breathe)
+        _low_pwr = False
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            _low_pwr = bool(_pmb_is_low())
+        except Exception:
+            _low_pwr = False
+        if not _low_pwr:
+            try: self.root.update_idletasks()
+            except Exception: pass
+        _next_ms = 5000 if _low_pwr else self.heartbeat_ms
+        try: self.root.after(_next_ms, self.breathe)
         except Exception: pass
 
     def start_watchdog(self):
@@ -576,11 +594,18 @@ class TkBreathingMonitor:
 
     def _loop(self):
         while self._watchdog_running:
-            time.sleep(self.watchdog_interval)
+            _low_pwr = False
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                _low_pwr = bool(_pmb_is_low())
+            except Exception:
+                _low_pwr = False
+            time.sleep(10.0 if _low_pwr else self.watchdog_interval)
             if not self.enabled: continue
             try:
                 lag=time.time()-self._ui_alive_ts
-                if lag>self.freeze_threshold:
+                _eff_freeze = max(self.freeze_threshold, 15.0) if _low_pwr else self.freeze_threshold
+                if lag>_eff_freeze:
                     self._freeze_count+=1
                     now=time.time()
                     if now-self._last_dump_ts>=self._dump_cooldown:

@@ -611,20 +611,37 @@ class IPOSubnewDetectorDialog(QMainWindow):
 
         # 1. 盘中快速消费 IPC；休市时只保留 5 秒进程心跳。
         self.ipc_timer = QTimer(self)
+        try:
+            self.ipc_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self.ipc_timer.timeout.connect(self._on_ipc_poll_and_heartbeat)
         is_trading, _ = self._check_is_trading_time()
         self._last_ipc_heartbeat_at = 0.0
-        self.ipc_timer.start(500 if is_trading else 5000)
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            _ipc_init_ms = 500 if is_trading else (10000 if _pmb_is_low() else 2000)
+        except Exception:
+            _ipc_init_ms = 500 if is_trading else 5000
+        self.ipc_timer.start(_ipc_init_ms)
 
         # 2. 定期自动刷新机制：改为单次按需调度 (智能交易时段守护，收盘自动休眠，支持可配置秒数自适应轮询)
         self.poll_interval_sec = 15  # 默认 15 秒轮询，支持下拉调节并自动持久化
         self.auto_refresh_enabled = False  # 状态由持久化配置恢复
         self.refresh_timer = QTimer(self)
+        try:
+            self.refresh_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        except Exception:
+            pass
         self.refresh_timer.setSingleShot(True)
         self.refresh_timer.timeout.connect(self._on_poll_timer_tick)
 
         # 3. 底层新股次新股全自动增量同步管道 (启动 2 秒后异步触发，之后每 15 分钟静默增量检查)
         self._auto_sync_timer = QTimer(self)
+        try:
+            self._auto_sync_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self._auto_sync_timer.timeout.connect(lambda: self._auto_sync_bottom_ipo_stocks(force=False))
         self._auto_sync_timer.start(15 * 60 * 1000)
         if is_trading:
@@ -642,9 +659,17 @@ class IPOSubnewDetectorDialog(QMainWindow):
             self, title="新股检测", min_width=self.minimumWidth(), min_height=self.minimumHeight(),
         )
         self.hover_timer = QTimer(self)
+        try:
+            self.hover_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self.hover_timer.setInterval(100)
         self.hover_timer.timeout.connect(self._magnetic_dock.check_hover)
         self.snap_timer = QTimer(self)
+        try:
+            self.snap_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self.snap_timer.setSingleShot(True)
         self.snap_timer.setInterval(260)
         self.snap_timer.timeout.connect(self._magnetic_dock.detect_and_snap)
@@ -1606,8 +1631,13 @@ class IPOSubnewDetectorDialog(QMainWindow):
                 f"🌙 非交易时段 ({status_text}) | 自动轮询已智能休眠 (数据已持久化封存) | "
                 f"✅ 监控中: {len(self.monitored_codes)} 只 | 🎯 预下单: {pre_cnt} 只"
             )
-            logger.debug(f"🌙 [收盘智能休眠] 非交易时段 ({status_text})，保持静默休眠，60 秒后再次心跳。")
-            self.refresh_timer.start(60000)
+            try:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _rest_ms = int(_pmb_ms(15000, 60000, 180000))
+            except Exception:
+                _rest_ms = 60000
+            logger.debug(f"🌙 [收盘智能休眠] 非交易时段 ({status_text})，保持静默休眠，{_rest_ms // 1000} 秒后再次心跳。")
+            self.refresh_timer.start(_rest_ms)
             return
         self.trigger_scan()
 
@@ -3003,15 +3033,21 @@ class IPOSubnewDetectorDialog(QMainWindow):
     def _on_ipc_poll_and_heartbeat(self):
         """消费来自 ATS 跨进程一键发送过来的新代码，同步 IPC 数据并更新心跳"""
         is_trading, _ = self._check_is_trading_time()
-        # 休市期改为 2000ms 轻量轮询（单次文件 stat 零 CPU 消耗），确保响应 ATS 跨进程一键清理不会超时
-        desired_interval = 500 if is_trading else 2000
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            _low_pwr = bool(_pmb_is_low())
+        except Exception:
+            _low_pwr = False
+        # 休市期 standby 改为 2000ms，deep_low_power 退避至 10000ms（心跳阈值 15s）
+        desired_interval = 500 if is_trading else (10000 if _low_pwr else 2000)
         if self.ipc_timer.interval() != desired_interval:
             self.ipc_timer.setInterval(desired_interval)
 
         # Heartbeat readers allow 15 seconds of staleness; avoid rewriting the
         # IPC JSON file on every 500ms market-data poll.
         now = time.monotonic()
-        if now - getattr(self, "_last_ipc_heartbeat_at", 0.0) >= 5.0:
+        hb_gap = 10.0 if _low_pwr and not is_trading else 5.0
+        if now - getattr(self, "_last_ipc_heartbeat_at", 0.0) >= hb_gap:
             update_detector_heartbeat(os.getpid())
             self._last_ipc_heartbeat_at = now
 

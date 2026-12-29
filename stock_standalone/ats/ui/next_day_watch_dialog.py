@@ -321,7 +321,16 @@ class NextDayAnomalyWatchWidget(QWidget):
         self._layout_save_timer.timeout.connect(self.save_splitter_layouts)
 
         self.auto_refresh_timer = QTimer(self)
-        self.auto_refresh_timer.setInterval(3000 if _is_market_session_active() else 60000)
+        try:
+            self.auto_refresh_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        except Exception:
+            pass
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            _nd_init_ms = 3000 if _is_market_session_active() else (180000 if _pmb_is_low() else 60000)
+        except Exception:
+            _nd_init_ms = 3000 if _is_market_session_active() else 60000
+        self.auto_refresh_timer.setInterval(_nd_init_ms)
         self.auto_refresh_timer.timeout.connect(self._on_auto_refresh_tick)
 
         self._init_ui()
@@ -1687,19 +1696,30 @@ class NextDayAnomalyWatchWidget(QWidget):
 
     def _on_toggle_auto_refresh(self, checked: bool):
         if checked:
-            self.auto_refresh_timer.start(
-                3000 if _is_market_session_active() else 60000
-            )
+            try:
+                from power_mode_bridge import is_deep_low_power as _pmb_is_low
+                _ms = 3000 if _is_market_session_active() else (180000 if _pmb_is_low() else 60000)
+            except Exception:
+                _ms = 3000 if _is_market_session_active() else 60000
+            self.auto_refresh_timer.start(_ms)
         else:
             self.auto_refresh_timer.stop()
 
     def _on_auto_refresh_tick(self):
-        if not self.isVisible():
-            return
         market_active = _is_market_session_active()
-        desired_interval = 3000 if market_active else 60000
+        low_pwr = False
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            low_pwr = bool(_pmb_is_low())
+        except Exception:
+            low_pwr = False
+        desired_interval = 3000 if market_active else (180000 if low_pwr else 60000)
         if self.auto_refresh_timer.interval() != desired_interval:
             self.auto_refresh_timer.setInterval(desired_interval)
+        if not self.isVisible():
+            return
+        if low_pwr and not market_active:
+            return
         if self.tab_widget.currentIndex() == 1:
             cur_date = self.combo_manifest_date.currentText().strip() or time.strftime("%Y-%m-%d")
             self._request_data_load(cur_date, eval_only=True)

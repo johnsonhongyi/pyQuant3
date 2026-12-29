@@ -2302,8 +2302,17 @@ class MultiPeriodDialog(QDialog, WindowMixin):
             from global_favorites import GlobalFavoriteManager
             self._last_favorites_version = GlobalFavoriteManager().version
             self.favorites_timer = QTimer(self)
+            try:
+                self.favorites_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+            except Exception:
+                pass
             self.favorites_timer.timeout.connect(self._poll_favorites_loop)
-            self.favorites_timer.start(3000)
+            try:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _mp_fav_ms = int(_pmb_ms(3000, 15000, 120000))
+            except Exception:
+                _mp_fav_ms = 3000
+            self.favorites_timer.start(_mp_fav_ms)
         except Exception:
             pass
 
@@ -2316,6 +2325,10 @@ class MultiPeriodDialog(QDialog, WindowMixin):
         # 每 15 分钟检查一次：若缓存过期（盘中 >15min / 盘后 >30min）则自动刷新 top_now 并重算指标
         # 非交易时段定时器静默不触发实际拉取（_is_cache_valid 返回 True 时 run_filter 复用缓存不重拉）
         self._auto_refresh_timer = QTimer(self)
+        try:
+            self._auto_refresh_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        except Exception:
+            pass
         self._auto_refresh_timer.timeout.connect(self._on_auto_refresh_tick)
         self._auto_refresh_timer.start(900_000)  # 每 900 秒 (15 分钟) tick 一次
 
@@ -5537,6 +5550,14 @@ class MultiPeriodDialog(QDialog, WindowMixin):
         self._rebuild_strategy_combo()
 
     def _poll_favorites_loop(self):
+        try:
+            if hasattr(self, "favorites_timer") and self.favorites_timer is not None:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _want_ms = int(_pmb_ms(3000, 15000, 120000))
+                if self.favorites_timer.interval() != _want_ms:
+                    self.favorites_timer.setInterval(_want_ms)
+        except Exception:
+            pass
         try:
             from global_favorites import GlobalFavoriteManager
             fav_mgr = GlobalFavoriteManager()

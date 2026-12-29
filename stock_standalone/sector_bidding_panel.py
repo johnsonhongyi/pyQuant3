@@ -1249,6 +1249,7 @@ class DataProcessWorker(QThread):
         # 高负载 Sleep
         # =========================================================================
         self.busy_sleep = 0.02
+        self._wake_event = threading.Event()
 
     # =========================================================================
     # Public APIs
@@ -1256,6 +1257,9 @@ class DataProcessWorker(QThread):
 
     def stop(self):
         self._is_running = False
+        ev = getattr(self, "_wake_event", None)
+        if ev is not None:
+            ev.set()
 
     def add_data(self, df, score_requested=False, force_score=False):
 
@@ -1272,6 +1276,9 @@ class DataProcessWorker(QThread):
 
         try:
             self.df_queue.put_nowait((df, score_requested, force_score))
+            ev = getattr(self, "_wake_event", None)
+            if ev is not None:
+                ev.set()
             return True
         except Exception:
             return False
@@ -1287,6 +1294,9 @@ class DataProcessWorker(QThread):
 
         try:
             self.force_queue.put_nowait(True)
+            ev = getattr(self, "_wake_event", None)
+            if ev is not None:
+                ev.set()
         except Exception:
             pass
 
@@ -1360,6 +1370,9 @@ class DataProcessWorker(QThread):
 
         while self._is_running:
 
+            ev = getattr(self, "_wake_event", None)
+            if ev is not None:
+                ev.clear()
             has_work = False
 
 
@@ -1457,16 +1470,18 @@ class DataProcessWorker(QThread):
             if has_work:
                 time.sleep(self.busy_sleep)
             else:
-
-                if hasattr(self.detector, "is_active_session"):
-
-                    if not self.detector.is_active_session():
-                        time.sleep(0.5)
-                    else:
-                        time.sleep(self.idle_sleep)
-
+                try:
+                    from power_mode_bridge import adaptive_interval_sec as _pmb_sec
+                    _idle_s = float(_pmb_sec(self.idle_sleep, 1.0, 15.0))
+                except Exception:
+                    _idle_s = 0.5 if (hasattr(self.detector, "is_active_session") and not self.detector.is_active_session()) else self.idle_sleep
+                if hasattr(self.detector, "is_active_session") and not self.detector.is_active_session():
+                    _idle_s = max(_idle_s, 0.5)
+                ev = getattr(self, "_wake_event", None)
+                if ev is not None:
+                    ev.wait(_idle_s)
                 else:
-                    time.sleep(self.idle_sleep)
+                    time.sleep(_idle_s)
 
     # =========================================================================
     # Chunked Processing
@@ -1813,6 +1828,10 @@ class SectorBiddingPanel(QWidget, WindowMixin):
             self._last_favorites_version = 0
 
         self._favorites_poll_timer = QTimer(self)
+        try:
+            self._favorites_poll_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        except Exception:
+            pass
         self._favorites_poll_timer.setInterval(500)
         self._favorites_poll_timer.timeout.connect(self._poll_favorites_loop)
         # 立即对齐 DPI 感知的配置路径，确保 GlobalFavoriteManager 与 _save_ui_state 读写同一个文件
@@ -1942,11 +1961,19 @@ class SectorBiddingPanel(QWidget, WindowMixin):
 
         # UI 刷新计时器 (保持定义但默认不启动，作为 fallback 或数据中断时的兜底)
         self._refresh_timer = QTimer(self)
+        try:
+            self._refresh_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self._refresh_timer.timeout.connect(self._refresh_sector_list)
         # self._refresh_timer.start(2000) # [CHANGE] 改为数据驱动
 
         # 评分聚合计时器
         self._score_timer = QTimer(self)
+        try:
+            self._score_timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self._score_timer.timeout.connect(self.detector.update_scores)
         # self._score_timer.start(5000) # [CHANGE] 改为数据驱动
 
@@ -5975,6 +6002,14 @@ class SectorBiddingPanel(QWidget, WindowMixin):
         QTimer.singleShot(0, self._refresh_ui_for_favorites)
 
     def _poll_favorites_loop(self):
+        try:
+            if hasattr(self, '_favorites_poll_timer') and self._favorites_poll_timer is not None:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _want_ms = int(_pmb_ms(500, 5000, 60000))
+                if self._favorites_poll_timer.interval() != _want_ms:
+                    self._favorites_poll_timer.setInterval(_want_ms)
+        except Exception:
+            pass
         try:
             from global_favorites import GlobalFavoriteManager
             current_version = GlobalFavoriteManager().version

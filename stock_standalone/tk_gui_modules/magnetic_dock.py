@@ -2044,8 +2044,7 @@ class QtMagneticDockAdapter:
             else:
                 self._apply_geometry(target_rect, animate=not force_nearest, duration=180, snap_feedback=True)
             hover_timer = getattr(w, "hover_timer", None)
-            if hover_timer is not None and not hover_timer.isActive():
-                hover_timer.start()
+            self._start_hover_timer(hover_timer, only_if_inactive=True)
             edge_cn = EDGE_LABELS.get(edge, edge)
             self._emit_status(f"🧲 已磁吸至{edge_cn}分组（F 整理同侧，Q 展开整组 / 收回把手）")
             self.manager.refresh_group(area.screen_id, edge)
@@ -2264,7 +2263,7 @@ class QtMagneticDockAdapter:
             if from_group_toggle:
                 hover_timer.stop()
             elif edge in VALID_EDGES and not self.is_stays_on_top() and not hover_timer.isActive():
-                hover_timer.start()
+                self._start_hover_timer(hover_timer, only_if_inactive=True)
 
         if edge in VALID_EDGES and not from_group_toggle:
             self.manager.refresh_group(area.screen_id, edge)
@@ -2276,6 +2275,27 @@ class QtMagneticDockAdapter:
                 pass
         self._trigger_save_state()
         return True
+
+    def _start_hover_timer(self, hover_timer: Any, *, only_if_inactive: bool = True) -> None:
+        if hover_timer is None:
+            return
+        if only_if_inactive:
+            try:
+                if hover_timer.isActive():
+                    return
+            except Exception:
+                pass
+        try:
+            from PyQt6.QtCore import Qt as _Qt
+            hover_timer.setTimerType(_Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
+        try:
+            if hover_timer.interval() != 100:
+                hover_timer.setInterval(100)
+        except Exception:
+            pass
+        hover_timer.start()
 
     def check_hover(self) -> None:
         """
@@ -2314,6 +2334,24 @@ class QtMagneticDockAdapter:
             if hover_timer is not None and hover_timer.isActive():
                 hover_timer.stop()
             return
+
+        # 低功耗/待机且键鼠空闲时降低 hover_timer 轮询频率，移动鼠标或交易时段瞬时恢复 100ms
+        try:
+            hover_timer = getattr(w, "hover_timer", None)
+            if hover_timer is not None and hover_timer.isActive():
+                from power_mode_bridge import get_power_mode as _pmb_mode, get_idle_seconds as _pmb_idle
+                _pmode = _pmb_mode()
+                _idle_s = _pmb_idle()
+                if _pmode == "deep_low_power" and _idle_s >= 3.0:
+                    _desired_hover_ms = 2000
+                elif _pmode == "standby" and _idle_s >= 3.0:
+                    _desired_hover_ms = 500
+                else:
+                    _desired_hover_ms = 100
+                if hover_timer.interval() != _desired_hover_ms:
+                    hover_timer.setInterval(_desired_hover_ms)
+        except Exception:
+            pass
 
         if getattr(w, "_in_snap_action", False):
             return
@@ -2487,7 +2525,7 @@ class QtMagneticDockAdapter:
             self._apply_geometry(rect, animate=False)
             hover_timer = getattr(w, "hover_timer", None)
             if hover_timer is not None and not self.group_pinned_open and not hover_timer.isActive():
-                hover_timer.start()
+                self._start_hover_timer(hover_timer, only_if_inactive=True)
         self._trigger_save_state()
 
     def update_handle_geometry(self, edge: str, rect: RectTuple, group_count: int, should_show: bool) -> None:
@@ -2643,7 +2681,7 @@ class QtMagneticDockAdapter:
             w.setGeometry(*rect)
             hover_timer = getattr(w, "hover_timer", None)
             if w.anchor_edge and hover_timer is not None:
-                hover_timer.start()
+                self._start_hover_timer(hover_timer, only_if_inactive=False)
         self._flush_programmatic_move_events(w)
         if old_group[1]:
             self.manager._shown_remote_hidden.pop(old_group, None)
@@ -3210,6 +3248,14 @@ class MagneticDockManager:
 
     _SYNC_INTERVAL_MS = 450
 
+    @classmethod
+    def _dock_sync_interval_ms(cls) -> int:
+        try:
+            from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+            return int(_pmb_ms(cls._SYNC_INTERVAL_MS, 2000, 10000))
+        except Exception:
+            return cls._SYNC_INTERVAL_MS
+
     def __init__(self, registry: Optional[CrossProcessDockRegistry] = None) -> None:
         self._adapters: Dict[str, Any] = {}
         self._shown_remote_hidden: Dict[Tuple[str, str], set[Tuple[str, int]]] = {}
@@ -3311,14 +3357,18 @@ class MagneticDockManager:
             return
         self._qt_sync_timer = None
         try:
-            from PyQt6.QtCore import QTimer
+            from PyQt6.QtCore import QTimer, Qt
             from PyQt6.QtWidgets import QApplication
 
             app = QApplication.instance()
             if app is None:
                 return
             timer = QTimer(app)
-            timer.setInterval(self._SYNC_INTERVAL_MS)
+            try:
+                timer.setTimerType(Qt.TimerType.CoarseTimer)
+            except Exception:
+                pass
+            timer.setInterval(self._dock_sync_interval_ms())
             timer.timeout.connect(self._on_cross_process_poll)
             timer.start()
             self._qt_sync_timer = timer
@@ -3330,7 +3380,7 @@ class MagneticDockManager:
         if self._registry.enabled and widget is not None and self._tk_sync_after_id is None:
             root = widget._root()
             self._tk_sync_root = weakref.ref(root)
-            self._tk_sync_after_id = root.after(self._SYNC_INTERVAL_MS, self._poll_from_tk)
+            self._tk_sync_after_id = root.after(self._dock_sync_interval_ms(), self._poll_from_tk)
 
     def _poll_from_tk(self) -> None:
         self._tk_sync_after_id = None
@@ -3357,6 +3407,13 @@ class MagneticDockManager:
 
     def _on_cross_process_poll(self) -> None:
         """极轻量跨进程同步：检测远端 F/Q 组命令，以及同侧隐藏把手的槽位变化。"""
+        if self._qt_sync_timer is not None and not _is_qt_deleted(self._qt_sync_timer):
+            try:
+                _target_ms = self._dock_sync_interval_ms()
+                if self._qt_sync_timer.interval() != _target_ms:
+                    self._qt_sync_timer.setInterval(_target_ms)
+            except Exception:
+                pass
         self._prune_dead_adapters()
         with self._sync_lock:
             dirty = self._registry_dirty

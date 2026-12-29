@@ -1080,6 +1080,10 @@ class SectorDetailDialog(QDialog, WindowMixin):
         
         # 启动定时刷新
         self.timer = QTimer(self)
+        try:
+            self.timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self.timer.timeout.connect(self.refresh_data)
         self.timer.start(500) 
         self.refresh_data()
@@ -1094,6 +1098,10 @@ class SectorDetailDialog(QDialog, WindowMixin):
             self._last_favorites_version = 0
 
         self._favorites_poll_timer = QTimer(self)
+        try:
+            self._favorites_poll_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        except Exception:
+            pass
         self._favorites_poll_timer.setInterval(500)
         self._favorites_poll_timer.timeout.connect(self._poll_favorites_loop)
         self._favorites_poll_timer.start()
@@ -1332,6 +1340,14 @@ class SectorDetailDialog(QDialog, WindowMixin):
             return 0.0
 
     def refresh_data(self):
+        try:
+            if hasattr(self, 'timer') and self.timer is not None:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _want_ms = int(_pmb_ms(500, 5000, 180000))
+                if self.timer.interval() != _want_ms:
+                    self.timer.setInterval(_want_ms)
+        except Exception:
+            pass
         # [🚀 极速视口过滤] 如果窗口不可见，拒绝执行昂贵的重绘逻辑
         if not self.isVisible(): 
             return
@@ -2188,6 +2204,14 @@ class SectorDetailDialog(QDialog, WindowMixin):
 
     def _poll_favorites_loop(self):
         try:
+            if hasattr(self, '_favorites_poll_timer') and self._favorites_poll_timer is not None:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _want_ms = int(_pmb_ms(500, 5000, 60000))
+                if self._favorites_poll_timer.interval() != _want_ms:
+                    self._favorites_poll_timer.setInterval(_want_ms)
+        except Exception:
+            pass
+        try:
             from global_favorites import GlobalFavoriteManager
             current_version = GlobalFavoriteManager().version
             if current_version != getattr(self, '_last_favorites_version', 0):
@@ -2280,6 +2304,10 @@ class CategoryDetailDialog(QDialog, WindowMixin):
         QTimer.singleShot(1000, self._release_boot_lock)
         
         self.timer = QTimer(self)
+        try:
+            self.timer.setTimerType(Qt.TimerType.CoarseTimer)
+        except Exception:
+            pass
         self.timer.timeout.connect(self.refresh_data)
         self.timer.start(500) 
         self.refresh_data()
@@ -2294,6 +2322,10 @@ class CategoryDetailDialog(QDialog, WindowMixin):
             self._last_favorites_version = 0
 
         self._favorites_poll_timer = QTimer(self)
+        try:
+            self._favorites_poll_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        except Exception:
+            pass
         self._favorites_poll_timer.setInterval(500)
         self._favorites_poll_timer.timeout.connect(self._poll_favorites_loop)
         self._favorites_poll_timer.start()
@@ -2411,6 +2443,14 @@ class CategoryDetailDialog(QDialog, WindowMixin):
             return 0.0
 
     def refresh_data(self):
+        try:
+            if hasattr(self, 'timer') and self.timer is not None:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _want_ms = int(_pmb_ms(500, 5000, 180000))
+                if self.timer.interval() != _want_ms:
+                    self.timer.setInterval(_want_ms)
+        except Exception:
+            pass
         # [🚀 极速视口过滤] 只有在可见状态下才参与绘制，防止多窗口堆叠导致的 CPU 溢出
         if not self.isVisible(): 
             return
@@ -3213,6 +3253,14 @@ class CategoryDetailDialog(QDialog, WindowMixin):
         QTimer.singleShot(0, self.refresh_data)
 
     def _poll_favorites_loop(self):
+        try:
+            if hasattr(self, '_favorites_poll_timer') and self._favorites_poll_timer is not None:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _want_ms = int(_pmb_ms(500, 5000, 60000))
+                if self._favorites_poll_timer.interval() != _want_ms:
+                    self._favorites_poll_timer.setInterval(_want_ms)
+        except Exception:
+            pass
         try:
             from global_favorites import GlobalFavoriteManager
             current_version = GlobalFavoriteManager().version
@@ -4701,6 +4749,14 @@ class BiddingRacingRhythmPanel(QWidget, WindowMixin):
         QTimer.singleShot(0, self.update_visuals)
 
     def _poll_favorites_loop(self):
+        try:
+            if hasattr(self, '_favorites_poll_timer') and self._favorites_poll_timer is not None:
+                from power_mode_bridge import adaptive_interval_ms as _pmb_ms
+                _want_ms = int(_pmb_ms(500, 5000, 60000))
+                if self._favorites_poll_timer.interval() != _want_ms:
+                    self._favorites_poll_timer.setInterval(_want_ms)
+        except Exception:
+            pass
         try:
             from global_favorites import GlobalFavoriteManager
             current_version = GlobalFavoriteManager().version

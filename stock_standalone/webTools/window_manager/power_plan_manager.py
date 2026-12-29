@@ -85,6 +85,72 @@ def run_powercfg(args: List[str], timeout: int = 20) -> Tuple[int, str]:
         return 1, str(e)
 
 
+def _parse_nvidia_smi_output(summary_out: str, full_out: str) -> Dict[str, Any]:
+    """解析 nvidia-smi 摘要与标准进程表（覆盖 C+G 图形进程）。"""
+    gpu_summary = (summary_out or "").strip().splitlines()
+    summary_text = gpu_summary[0].strip() if gpu_summary else "未获取到显卡状态"
+    processes: List[str] = []
+    seen = set()
+    in_procs = False
+    for line in (full_out or "").splitlines():
+        s = line.strip()
+        if "Processes:" in s:
+            in_procs = True
+            continue
+        if in_procs and s.startswith("|"):
+            parts = s.strip("|").split()
+            if len(parts) >= 5 and any(tok in ("C+G", "G", "C") for tok in parts):
+                try:
+                    t_idx = next(i for i, x in enumerate(parts) if x in ("C+G", "G", "C"))
+                    pid_s = parts[t_idx - 1] if t_idx >= 1 and parts[t_idx - 1].isdigit() else ""
+                    proc_token = parts[t_idx + 1] if t_idx + 1 < len(parts) else parts[-1]
+                except StopIteration:
+                    pid_s = next((x for x in parts[1:] if x.isdigit()), "")
+                    proc_token = next((x for x in parts if ".exe" in x.lower() or "\\" in x), parts[-1])
+                proc_name = proc_token.replace("/", "\\").split("\\")[-1]
+                label = f"{proc_name}({pid_s})" if pid_s else proc_name
+                if label not in seen:
+                    seen.add(label)
+                    processes.append(label)
+        elif in_procs and s.startswith("|") and not s.startswith("|==") and "No running processes" in s:
+            break
+    if processes:
+        advice = ("切回仅内屏后需关闭上述占用独显的进程并重启 explorer.exe "
+                  "（或按 Win+Ctrl+Shift+B 重置显示驱动 / 拔除外接显示器线缆），RTX 独显才能进入 D3Cold 0W。")
+    else:
+        advice = "未发现进程持有独显上下文；若仍高于待机功耗，请检查外接显示器线缆及内屏刷新率（如 240Hz → 60Hz）。"
+    return {
+        "available": True,
+        "gpu_summary": summary_text,
+        "processes": processes,
+        "advice": advice,
+    }
+
+
+def inspect_dgpu_usage(timeout: int = 5, runner: Optional[Callable[..., Any]] = None) -> Dict[str, Any]:
+    """按需检测 NVIDIA 独显供电与 C+G 占用进程（零常驻开销，仅在用户主动触发时执行）。"""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    run_fn = runner or subprocess.run
+    try:
+        p_sum = run_fn(
+            ["nvidia-smi", "--query-gpu=name,pstate,power.draw,memory.used,display_active", "--format=csv,noheader"],
+            capture_output=True, timeout=timeout, creationflags=flags,
+        )
+        if p_sum.returncode != 0:
+            return {"available": False, "gpu_summary": "", "processes": [],
+                    "advice": "nvidia-smi 执行失败，可能未安装 NVIDIA 驱动或当前为纯核显环境。"}
+        p_full = run_fn(["nvidia-smi"], capture_output=True, timeout=timeout, creationflags=flags)
+        sum_txt = _decode(p_sum.stdout or b"")
+        full_txt = _decode(p_full.stdout or b"") if p_full.returncode == 0 else ""
+        return _parse_nvidia_smi_output(sum_txt, full_txt)
+    except FileNotFoundError:
+        return {"available": False, "gpu_summary": "", "processes": [],
+                "advice": "未找到 nvidia-smi，当前可能为纯核显或未安装 NVIDIA 驱动。"}
+    except Exception as e:
+        return {"available": False, "gpu_summary": "", "processes": [],
+                "advice": f"独显诊断异常: {e}"}
+
+
 class _GUID(ctypes.Structure):
     _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
                 ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
@@ -267,6 +333,7 @@ class PowerPlanStore:
         "low_max_cpu_pct": 50,
         "check_interval_sec": 5,
         "restore_normal_on_exit": True,
+        "ignore_external_plan_switch": True,
         "use_uac_for_pow": False,
         "schedules": None,
     }
@@ -1036,21 +1103,27 @@ class PowerPlanWorker(QThread):
         self._get_idle, self._get_active, self._set_active = get_idle, get_active, set_active
         self._write_state = write_state if write_state is not None else _pmb.write_runtime_state
         self._last_runtime_sig: Optional[Tuple[str, str, str]] = None
+        self._last_runtime_write_mono: float = 0.0
         self._last_rule_name: str = ""
 
     def _emit_runtime_state(self, mode: str, active_guid: str, reason: str, rule_name: str = ""):
         sig = (str(mode or ""), str(active_guid or "").lower(), str(rule_name or ""))
-        if sig == self._last_runtime_sig:
+        now_mono = time.monotonic()
+        if (sig == self._last_runtime_sig
+                and reason != "switch"
+                and (now_mono - self._last_runtime_write_mono) < 240.0):
             return
-        self._last_runtime_sig = sig
         try:
             self._write_state(mode=sig[0], active_guid=sig[1], reason=reason, rule_name=sig[2])
+            self._last_runtime_sig = sig
+            self._last_runtime_write_mono = now_mono
         except Exception:
             pass
 
     def update_config(self, cfg: Dict[str, Any]):
         self.cfg = dict(cfg)
         self._last_runtime_sig = None
+        self._last_runtime_write_mono = 0.0
         _pmb.invalidate_power_mode_cache()
 
     def stop(self):
@@ -1084,7 +1157,8 @@ class PowerPlanWorker(QThread):
             return None
         cur = (self._get_active() or "").lower()
         managed = _managed_plan_guids(cfg)
-        if cur not in managed:  # 用户手动选了其他计划，不干预
+        ignore_ext = bool(cfg.get("ignore_external_plan_switch", True))
+        if not ignore_ext and cur not in managed:  # 用户显式关闭强制接管且手动选了其他计划，不干预
             return None
         cur_dt = now or datetime.datetime.now()
         target, want, rule_name = _pmb.decide_power_plan_target(cur_dt, cfg, self._get_idle())
@@ -1444,11 +1518,14 @@ if _HAS_QT:
             gl.addWidget(self.spn_idle, 4, 2)
             self.chk_restore = QCheckBox("退出管理器时还原到常规计划")
             gl.addWidget(self.chk_restore, 5, 0, 1, 4)
+            self.chk_ignore_external = QCheckBox("忽略外部切换的电源方案（强制按本策略保持一致，防 ProcessLasso / Fn+Q 导致停摆）")
+            gl.addWidget(self.chk_ignore_external, 6, 0, 1, 4)
             tip = QLabel("规则：策略自上而下匹配首条启用项（如把「午休节能 11:30-12:55」放在「交易日高性能 08:00-15:30」上方即可覆盖午休）；"
-                         "未命中任何策略的时段外，闲置达到设定分钟数切低功耗，按任意键鼠立即切回常规。手动选择其他计划时自动切换暂停。")
+                         "未命中任何策略的时段外，闲置达到设定分钟数切低功耗，按任意键鼠立即切回常规。"
+                         "默认忽略外部切换的电源方案并自动拉回目标策略；取消勾选后手动切其他方案将暂停自动切换。")
             tip.setWordWrap(True)
             tip.setStyleSheet("color:#94a3b8;")
-            gl.addWidget(tip, 6, 0, 1, 4)
+            gl.addWidget(tip, 7, 0, 1, 4)
             lay.addWidget(g3)
 
             self.log_box = QPlainTextEdit()
@@ -1457,10 +1534,13 @@ if _HAS_QT:
             lay.addWidget(self.log_box)
 
             h3 = QHBoxLayout()
+            self.btn_dgpu_diag = QPushButton("🔍 检测独显占用(dGPU)")
+            self.btn_dgpu_diag.clicked.connect(self._do_dgpu_diag)
+            h3.addWidget(self.btn_dgpu_diag)
+            h3.addStretch(1)
             b_save = QPushButton("💾 保存并应用")
             b_save.setStyleSheet("background:#16a34a;")
             b_save.clicked.connect(self._save)
-            h3.addStretch(1)
             h3.addWidget(b_save)
             lay.addLayout(h3)
 
@@ -1503,6 +1583,7 @@ if _HAS_QT:
             self.spn_idle.setValue(int(self.cfg.get("idle_minutes", 10)))
             self.spn_maxcpu.setValue(int(self.cfg.get("low_max_cpu_pct", 50)))
             self.chk_restore.setChecked(bool(self.cfg.get("restore_normal_on_exit", True)))
+            self.chk_ignore_external.setChecked(bool(self.cfg.get("ignore_external_plan_switch", True)))
             self.chk_uac.setChecked(bool(self.cfg.get("use_uac_for_pow", False)))
             self._refresh_conservation_ui()
 
@@ -1741,6 +1822,34 @@ if _HAS_QT:
                 if str(self.cbo_low.itemData(i)).lower() == guid:
                     self.cbo_low.setCurrentIndex(i)
 
+        def _do_dgpu_diag(self):
+            if self._bg_task is not None and self._bg_task.isRunning():
+                self._log("⏳ 已有后台任务正在执行，请稍候...")
+                return
+            self.btn_dgpu_diag.setEnabled(False)
+            self._log("⏳ 正在按需检测 NVIDIA 独显(dGPU)供电与占用进程...")
+            worker = _PowerTaskWorker(lambda: inspect_dgpu_usage(), self)
+
+            def _handle(res):
+                self.btn_dgpu_diag.setEnabled(True)
+                self._bg_task = None
+                if not isinstance(res, dict) or not res.get("available"):
+                    msg = res.get("advice", "未检测到可用的 nvidia-smi 或独立显卡") if isinstance(res, dict) else "检测失败"
+                    self._log(f"ℹ️ {msg}")
+                    return
+                self._log(f"🖥️ 独显状态: {res.get('gpu_summary', '未知')}")
+                procs = res.get("processes") or []
+                if procs:
+                    self._log(f"⚠️ 占用进程 ({len(procs)} 个): {', '.join(procs[:12])}" + (" ..." if len(procs) > 12 else ""))
+                else:
+                    self._log("✅ 当前无进程占用 NVIDIA 独显")
+                if res.get("advice"):
+                    self._log(f"💡 建议: {res['advice']}")
+
+            worker.finished_result.connect(_handle)
+            self._bg_task = worker
+            worker.start()
+
         def _save(self):
             first_normal = next(
                 (r for r in self._schedules if r.get("enabled", True) and r.get("mode") == _pmb.SCHEDULE_MODE_NORMAL),
@@ -1754,6 +1863,7 @@ if _HAS_QT:
                 "idle_minutes": self.spn_idle.value(),
                 "low_max_cpu_pct": self.spn_maxcpu.value(),
                 "restore_normal_on_exit": self.chk_restore.isChecked(),
+                "ignore_external_plan_switch": self.chk_ignore_external.isChecked(),
                 "use_uac_for_pow": self.chk_uac.isChecked(),
                 "schedules": [_pmb.normalize_rule(r, idx=i) for i, r in enumerate(self._schedules)],
             })

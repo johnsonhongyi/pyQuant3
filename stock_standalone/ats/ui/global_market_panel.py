@@ -406,20 +406,38 @@ class GlobalMarketPanel(QWidget):
             interval_sec = 60.0
 
         self._timer = QTimer(self)
-        self._timer.setInterval(int(interval_sec * 1000))
+        try:
+            self._timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        except Exception:
+            pass
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            _init_ms = max(int(interval_sec * 1000), 300_000) if _pmb_is_low() else int(interval_sec * 1000)
+        except Exception:
+            _init_ms = int(interval_sec * 1000)
+        self._timer.setInterval(_init_ms)
         self._timer.timeout.connect(self._on_auto_timer_timeout)
         self._timer.start()
 
     def _on_auto_timer_timeout(self):
         """定时器到期回调: 重新检测并动态调整轮询间隔，并触发无感增量刷新"""
+        low_pwr = False
+        try:
+            from power_mode_bridge import is_deep_low_power as _pmb_is_low
+            low_pwr = bool(_pmb_is_low())
+        except Exception:
+            low_pwr = False
         try:
             from JSONData.global_market_data import get_global_market_cache_ttl
             interval_sec = get_global_market_cache_ttl()
-            self._timer.setInterval(int(interval_sec * 1000))
+            target_ms = max(int(interval_sec * 1000), 300_000) if low_pwr else int(interval_sec * 1000)
+            if self._timer.interval() != target_ms:
+                self._timer.setInterval(target_ms)
         except Exception:
-            pass
-        # ⚡ 性能优化：若面板不可见（最小化、隐藏于非激活 Tab 或已关闭），暂缓刷新，节省 CPU 与 I/O
-        if hasattr(self, 'isVisible') and not self.isVisible():
+            if low_pwr and self._timer.interval() < 300_000:
+                self._timer.setInterval(300_000)
+        # ⚡ 性能优化：若面板不可见（最小化、隐藏于非激活 Tab 或已关闭）或处于深度低功耗，暂缓自动拉网
+        if (hasattr(self, 'isVisible') and not self.isVisible()) or low_pwr:
             return
         self.refresh_data(force=False)
 
