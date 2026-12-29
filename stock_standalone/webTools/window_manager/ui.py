@@ -4687,7 +4687,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
 
     def _close_managed_dialogs(self):
         """统一关闭并释放管理器打开的所有独立子窗口与在途切换线程"""
-        for attr in ('_clash_traffic_dialog', '_router_monitor_dialog', '_router_alarm_dialog', '_power_plan_dialog'):
+        for attr in ('_clash_traffic_dialog', '_router_monitor_dialog', '_router_alarm_dialog', '_power_plan_dialog', '_interrupt_alert_dialog'):
             dlg = getattr(self, attr, None)
             if dlg is not None:
                 try:
@@ -6035,6 +6035,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             self._power_plan_worker.status_msg.connect(self.log)
             if hasattr(self._power_plan_worker, "display_restored"):
                 self._power_plan_worker.display_restored.connect(self._on_power_plan_display_restored)
+            if hasattr(self._power_plan_worker, "interrupt_alert"):
+                self._power_plan_worker.interrupt_alert.connect(self._show_low_power_anomaly_popup)
             self._power_plan_worker.start()
         except Exception as e:
             logger.error(f"启动电源计划自动切换失败: {e}", exc_info=True)
@@ -6202,6 +6204,89 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             self.chk_autostart.blockSignals(False)
             QMessageBox.warning(self, "开机自启注册表设置失败", msg)
 
+    def _show_low_power_anomaly_popup(self, title: str, message: str, auto_close_sec: int = 15):
+        """低功耗高中断/高占用非阻塞自动关闭提示窗（右下角置顶，不抢焦点不阻塞主循环）。"""
+        app = QApplication.instance()
+        if app and QtCore.QThread.currentThread() != app.thread():
+            QtCore.QTimer.singleShot(0, lambda: self._show_low_power_anomaly_popup(title, message, auto_close_sec))
+            return
+        try:
+            old = getattr(self, "_interrupt_alert_dialog", None)
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+                self._interrupt_alert_dialog = None
+
+            dlg = QtWidgets.QDialog(None)
+            dlg.setWindowTitle(str(title or "低功耗异常告警"))
+            dlg.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dlg.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            dlg.setWindowFlags(
+                QtCore.Qt.WindowType.Tool
+                | QtCore.Qt.WindowType.WindowStaysOnTopHint
+                | QtCore.Qt.WindowType.WindowCloseButtonHint
+            )
+            dlg.setModal(False)
+            dlg.setStyleSheet(
+                "QDialog{background:#0f172a;color:#f8fafc;border:2px solid #ef4444;border-radius:6px;}"
+                "QLabel{color:#f8fafc;font-size:12px;}"
+                "QPushButton{background:#b91c1c;color:white;padding:5px 14px;border-radius:4px;font-weight:bold;}"
+                "QPushButton:hover{background:#dc2626;}"
+            )
+            lay = QtWidgets.QVBoxLayout(dlg)
+            lay.setContentsMargins(14, 12, 14, 12)
+            lay.setSpacing(8)
+            hdr = QtWidgets.QLabel(f"🚨 {title}")
+            hdr.setStyleSheet("color:#fca5a5;font-size:13px;font-weight:bold;")
+            lay.addWidget(hdr)
+            body = QtWidgets.QLabel(str(message or ""))
+            body.setWordWrap(True)
+            body.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+            lay.addWidget(body)
+
+            remain = {"sec": max(5, int(auto_close_sec or 15))}
+            btn_row = QtWidgets.QHBoxLayout()
+            btn_row.addStretch(1)
+            btn_close = QtWidgets.QPushButton(f"知道了 ({remain['sec']}s)")
+            btn_close.clicked.connect(dlg.close)
+            btn_row.addWidget(btn_close)
+            lay.addLayout(btn_row)
+
+            timer = QtCore.QTimer(dlg)
+            timer.setInterval(1000)
+
+            def _countdown():
+                remain["sec"] -= 1
+                if remain["sec"] <= 0:
+                    timer.stop()
+                    dlg.close()
+                else:
+                    btn_close.setText(f"知道了 ({remain['sec']}s)")
+
+            timer.timeout.connect(_countdown)
+            dlg.destroyed.connect(
+                lambda _=None, d=dlg: setattr(self, "_interrupt_alert_dialog", None)
+                if getattr(self, "_interrupt_alert_dialog", None) is d else None
+            )
+            dlg.setMinimumWidth(420)
+            dlg.setMaximumWidth(560)
+            dlg.adjustSize()
+
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                x = avail.right() - dlg.width() - 18
+                y = avail.bottom() - dlg.height() - 18
+                dlg.move(max(avail.left(), x), max(avail.top(), y))
+
+            self._interrupt_alert_dialog = dlg
+            dlg.show()
+            timer.start()
+        except Exception as e:
+            logger.debug(f"低功耗异常弹窗创建失败: {e}")
+
     def log(self, text: str):
         """输出一条日志 (包含跨线程安全自动路由)"""
         # 🛡️ 跨线程安全保护：如果当前调用不在 Qt GUI 主线程，自动转为 log_signal 信号由主线程排队执行，彻底根治非主线程操作 QWidget 导致的 Access Violation 闪退
@@ -6211,7 +6296,14 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                 self.log_signal.emit(text)
             return
 
-        self.log_output.append(f"[{QtCore.QTime.currentTime().toString('hh:mm:ss')}] {text}")
+        ts = QtCore.QTime.currentTime().toString('hh:mm:ss')
+        is_red_alert = ("🚨 [低功耗异常告警]" in text) or ("[中断告警]" in text)
+        if is_red_alert:
+            import html as _html
+            escaped = _html.escape(f"[{ts}] {text}").replace("\n", "<br/>")
+            self.log_output.append(f'<span style="color:#ef4444;font-weight:bold;">{escaped}</span>')
+        else:
+            self.log_output.append(f"[{ts}] {text}")
         try:
             scrollbar = self.log_output.verticalScrollBar()
             if scrollbar:
@@ -6221,7 +6313,10 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         try:
             enc = getattr(sys.stdout, 'encoding', None) or 'utf-8'
             safe_text = text.encode(enc, errors='replace').decode(enc, errors='replace')
-            logger.info(safe_text)
+            if is_red_alert:
+                logger.warning(safe_text)
+            else:
+                logger.info(safe_text)
         except Exception:
             pass
 

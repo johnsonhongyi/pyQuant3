@@ -150,6 +150,217 @@ class TestWorker(unittest.TestCase):
         w, st = self.make("l", 700)
         self.assertIsNone(w.tick(dt(2026, 12, 11, 20, 0)))
 
+    def test_low_power_high_interrupt_alert_with_top_procs_and_cooldown(self):
+        from unittest import mock
+
+        now = {"t": 100.0}
+        intr_val = {"v": None}
+        cpu_snap = {"v": None}
+        logs = []
+        popups = []
+
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: "l",
+            set_active=lambda g: True,
+            interrupt_reader=lambda: intr_val["v"],
+            proc_cpu_sampler=lambda: cpu_snap["v"],
+        )
+        w.cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n",
+            low_guid="l",
+            interrupt_alert_enabled=True,
+            interrupt_alert_threshold=5000,
+            cpu_alert_pct=80.0,
+            interrupt_alert_consecutive=3,
+            interrupt_alert_cooldown_sec=3600.0,
+            interrupt_alert_autoclose_sec=12,
+        )
+        w.status_msg.connect(logs.append)
+        w.interrupt_alert.connect(lambda t, m, s: popups.append((t, m, s)))
+        night = dt(2026, 12, 11, 20, 0)
+
+        with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+            # 首次进入低功耗，未满 60s 静默期不采样
+            w.tick(night)
+            self.assertEqual(popups, [])
+            # 满 60s 后首次基线采样（返回 None）
+            now["t"] = 161.0
+            w.tick(night)
+            self.assertEqual(popups, [])
+            # 连续 2 次高中断仍不告警
+            intr_val["v"] = 6800.0
+            cpu_snap["v"] = (95.5, [("MsMpEng.exe", 6920, 52.3, 570.0), ("ProcessLasso.exe", 10500, 18.2, 20.0)])
+            for t in (222.0, 283.0):
+                now["t"] = t
+                w.tick(night)
+            self.assertEqual(popups, [])
+            # 第 3 次触发红色日志 + 自动关闭弹窗，含高占用进程
+            now["t"] = 344.0
+            w.tick(night)
+            self.assertEqual(len(popups), 1)
+            self.assertEqual(popups[0][2], 12)
+            self.assertIn("MsMpEng.exe", popups[0][1])
+            self.assertIn("6,800/s", popups[0][1])
+            self.assertTrue(any(ppm.INTERRUPT_ALERT_TAG in msg and "MsMpEng.exe(6920)" in msg for msg in logs))
+            # 触发后自动进入 backoff（15 分钟延迟复检），期间不调用采样器
+            self.assertEqual(w._anomaly_state, "backoff")
+            for t in (405.0, 466.0, 527.0):
+                now["t"] = t
+                w.tick(night)
+            self.assertEqual(len(popups), 1)
+            # 15 分钟后延迟复检：若仍异常，记录红字日志但冷却期内不重复弹窗，且退避到 30 分钟
+            now["t"] = 344.0 + 901.0
+            w.tick(night)
+            self.assertEqual(len(popups), 1)
+            self.assertEqual(len(logs), 2)
+            self.assertEqual(w._anomaly_backoff_rounds, 2)
+            # 30 分钟后再复检恢复正常 → 立即进入 stopped 停止持续监测
+            intr_val["v"] = 1400.0
+            cpu_snap["v"] = (4.0, [])
+            now["t"] = 344.0 + 901.0 + 1801.0
+            w.tick(night)
+            self.assertEqual(w._anomaly_state, "stopped")
+            # 唤醒回常规模式重置完整状态机
+            w._get_idle = lambda: 1
+            now["t"] = 344.0 + 901.0 + 1806.0
+            w.tick(night)
+            self.assertEqual(w._anomaly_state, "active")
+            self.assertEqual(w._anomaly_streak, 0)
+            self.assertEqual(w._anomaly_backoff_rounds, 0)
+
+    def test_low_power_monitor_stops_after_stable_and_caps_backoff(self):
+        from unittest import mock
+
+        calls = {"n": 0}
+        def reader():
+            calls["n"] += 1
+            return 1400.0
+
+        now = {"t": 100.0}
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: "l",
+            set_active=lambda g: True,
+            interrupt_reader=reader,
+            proc_cpu_sampler=lambda: (3.0, []),
+        )
+        w.cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n",
+            low_guid="l",
+            interrupt_alert_stable_checks=3,
+            interrupt_alert_max_checks=5,
+            interrupt_alert_backoff_sec=900.0,
+            interrupt_alert_max_backoff_rounds=2,
+        )
+        night = dt(2026, 12, 11, 20, 0)
+        with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+            # 连续 3 次健康采样后立即进入 stopped
+            for t in (100.0, 161.0, 222.0, 283.0):
+                now["t"] = t
+                w.tick(night)
+            self.assertEqual(w._anomaly_state, "stopped")
+            self.assertEqual(calls["n"], 3)
+            # 此后数小时不再调用采样器
+            for t in (344.0, 1200.0, 7200.0):
+                now["t"] = t
+                w.tick(night)
+            self.assertEqual(calls["n"], 3)
+
+        # 测试持续异常在达到 max_backoff_rounds 后彻底 stopped
+        now2 = {"t": 100.0}
+        w2 = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: "l",
+            set_active=lambda g: True,
+            interrupt_reader=lambda: 7000.0,
+            proc_cpu_sampler=lambda: (100.0, [("bad.exe", 99, 95.0, 200.0)]),
+        )
+        w2.cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n",
+            low_guid="l",
+            interrupt_alert_consecutive=2,
+            interrupt_alert_backoff_sec=900.0,
+            interrupt_alert_backoff_max_sec=1800.0,
+            interrupt_alert_max_backoff_rounds=2,
+        )
+        with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now2["t"]):
+            for t in (100.0, 161.0, 222.0):
+                now2["t"] = t
+                w2.tick(night)
+            self.assertEqual(w2._anomaly_state, "backoff")
+            self.assertEqual(w2._anomaly_backoff_rounds, 1)
+            now2["t"] = 222.0 + 901.0
+            w2.tick(night)
+            self.assertEqual(w2._anomaly_backoff_rounds, 2)
+            now2["t"] = 222.0 + 901.0 + 1801.0
+            w2.tick(night)
+            self.assertEqual(w2._anomaly_state, "stopped")
+
+    def test_low_power_high_cpu_alone_triggers_alert(self):
+        from unittest import mock
+
+        now = {"t": 100.0}
+        popups = []
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: 700,
+            get_active=lambda: "l",
+            set_active=lambda g: True,
+            interrupt_reader=lambda: 1500.0,
+            proc_cpu_sampler=lambda: (125.0, [("TdxW.exe", 4200, 110.0, 450.0)]),
+        )
+        w.cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n",
+            low_guid="l",
+            interrupt_alert_consecutive=2,
+            cpu_alert_pct=80.0,
+        )
+        w.interrupt_alert.connect(lambda t, m, s: popups.append((t, m, s)))
+        night = dt(2026, 12, 11, 20, 0)
+        with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+            w.tick(night)
+            now["t"] = 161.0
+            w.tick(night)
+            now["t"] = 222.0
+            w.tick(night)
+        self.assertEqual(len(popups), 1)
+        self.assertIn("TdxW.exe", popups[0][1])
+        self.assertIn("125.0%单核", popups[0][1])
+
+    def test_process_cpu_snapshot_monitor_delta(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        mon = ppm._ProcessCpuSnapshotMonitor(top_n=2)
+        p1 = SimpleNamespace(info={"pid": 0, "name": "Idle", "create_time": 0.0, "cpu_times": SimpleNamespace(user=999.0, system=0.0), "memory_info": SimpleNamespace(rss=0)})
+        p2_a = SimpleNamespace(info={"pid": 101, "name": "a.exe", "create_time": 10.0, "cpu_times": SimpleNamespace(user=1.0, system=0.5), "memory_info": SimpleNamespace(rss=100 * 1024 * 1024)})
+        p2_b = SimpleNamespace(info={"pid": 101, "name": "a.exe", "create_time": 10.0, "cpu_times": SimpleNamespace(user=13.0, system=0.5), "memory_info": SimpleNamespace(rss=100 * 1024 * 1024)})
+        with mock.patch.object(mon, "_collect_nt", return_value=None), \
+             mock.patch("psutil.process_iter", return_value=[p1, p2_a]):
+            self.assertIsNone(mon.sample(now_mono=100.0))
+        with mock.patch.object(mon, "_collect_nt", return_value=None), \
+             mock.patch("psutil.process_iter", return_value=[p1, p2_b]):
+            res = mon.sample(now_mono=160.0)
+        self.assertIsNotNone(res)
+        total_pct, top = res
+        self.assertAlmostEqual(total_pct, 20.0, places=1)
+        self.assertEqual(top[0][0], "a.exe")
+        self.assertEqual(top[0][1], 101)
+        self.assertAlmostEqual(top[0][2], 20.0, places=1)
+        self.assertAlmostEqual(top[0][3], 100.0, places=1)
+
 
 class TestStoreAndParse(unittest.TestCase):
     def test_per_host_persistence(self):
@@ -168,11 +379,31 @@ class TestStoreAndParse(unittest.TestCase):
         self.assertTrue(m.group(3))
 
     def test_vendor_settings(self):
-        amd = {s[1] for s in ppm.build_lowpower_settings("amd")}
+        amd_list = ppm.build_lowpower_settings("amd")
+        amd = {s[1] for s in amd_list}
         intel = {s[1] for s in ppm.build_lowpower_settings("intel")}
         self.assertIn("PERFBOOSTMODE", amd)
         self.assertIn("PERFEPP1", intel)
         self.assertNotIn("PERFEPP1", amd)
+        # 仅独立低功耗方案启用 Wi-Fi「中等节能」(2，不断网；切回常规方案自动恢复 AC=0)
+        wifi_row = next(s for s in amd_list if s[1] == "12bbebe6-58d6-4636-95bb-3217ef867c1a")
+        self.assertEqual((wifi_row[2], wifi_row[3]), (2, 2))
+        no_wifi = {s[1] for s in ppm.build_lowpower_settings("amd", wifi_power_save=False)}
+        self.assertNotIn("12bbebe6-58d6-4636-95bb-3217ef867c1a", no_wifi)
+
+    def test_create_or_update_lowpower_syncs_videoidle_from_base(self):
+        from unittest import mock
+
+        captured = {}
+        with mock.patch.object(ppm, "list_plans", return_value=[{"guid": "low-guid", "name": ppm.LOW_PLAN_NAME}]), \
+             mock.patch.object(ppm, "get_setting_values", return_value=[180, 300]), \
+             mock.patch.object(ppm, "detect_cpu_vendor", return_value="amd"), \
+             mock.patch.object(ppm, "apply_settings_to_plan", side_effect=lambda g, s: captured.update({"guid": g, "settings": s}) or {"applied": ["ok"], "skipped": []}):
+            guid, res = ppm.create_or_update_lowpower_plan("normal-guid", 50)
+        self.assertEqual(guid, "low-guid")
+        self.assertEqual(res["applied"], ["ok"])
+        vid = next(s for s in captured["settings"] if s[1] == "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e")
+        self.assertEqual((vid[2], vid[3]), (180, 300))
 
     def test_active_guid_real(self):
         g = ppm.get_active_scheme_guid()

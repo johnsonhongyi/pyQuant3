@@ -244,7 +244,12 @@ def detect_cpu_vendor() -> str:
 # ==============================================================================
 # 自适应低功耗设置
 # ==============================================================================
-def build_lowpower_settings(vendor: str, max_cpu_pct: int = 50) -> List[Tuple[str, str, int, int]]:
+def build_lowpower_settings(
+    vendor: str,
+    max_cpu_pct: int = 50,
+    *,
+    wifi_power_save: bool = True,
+) -> List[Tuple[str, str, int, int]]:
     """返回 [(子组别名, 设置别名, AC值, DC值)]，每项应用前会探测是否存在"""
     max_cpu_pct = max(5, min(100, int(max_cpu_pct)))
     common = [
@@ -255,6 +260,12 @@ def build_lowpower_settings(vendor: str, max_cpu_pct: int = 50) -> List[Tuple[st
         ("501a4d13-42af-4429-9fd1-a8218c268e20", "ee12f906-d277-404b-b6da-e5fa1a576df5", 2, 2),   # PCIe ASPM 最大节能
         ("2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", 1, 1),   # USB 选择性挂起
     ]
+    if wifi_power_save:
+        # 仅对独立低功耗方案设置 Wi-Fi「中等节能」(2，与 Intel AX210 电池默认一致，防断网)；
+        # 切回常规方案（平衡/高性能，默认 AC=0 最高性能）时自动恢复。
+        common.append(
+            ("19cbb8fa-5279-450e-9fac-8a3d5fedd0c1", "12bbebe6-58d6-4636-95bb-3217ef867c1a", 2, 2)
+        )
     if vendor == "intel":
         # Intel 混合架构：能效核策略与核心停放
         common += [
@@ -301,18 +312,24 @@ def apply_settings_to_plan(guid: str, settings: List[Tuple[str, str, int, int]])
 def create_or_update_lowpower_plan(base_guid: Optional[str] = None, max_cpu_pct: int = 50) -> Tuple[Optional[str], Dict[str, List[str]]]:
     """基于 base_guid(默认当前计划)复制出低功耗计划；已存在同名计划则复用并重新应用设置"""
     plans = list_plans()
+    base = base_guid or get_active_scheme_guid() or BALANCED_GUID
     low = next((p for p in plans if p["name"] == LOW_PLAN_NAME), None)
     if low:
         low_guid = low["guid"]
     else:
-        base = base_guid or get_active_scheme_guid() or BALANCED_GUID
         rc, out = run_powercfg(["/duplicatescheme", base])
         m = GUID_RE.search(out)
         if rc != 0 or not m:
             return None, {"applied": [], "skipped": [f"复制失败: {out.strip()}"]}
         low_guid = m.group(1).lower()
         run_powercfg(["/changename", low_guid, LOW_PLAN_NAME, "由桌面管理器创建的低功耗闲置计划"])
-    result = apply_settings_to_plan(low_guid, build_lowpower_settings(detect_cpu_vendor(), max_cpu_pct))
+    settings = build_lowpower_settings(detect_cpu_vendor(), max_cpu_pct)
+    # 同步基础方案（如「平衡」）的空闲熄屏时间(VIDEOIDLE)，避免控制面板改了 3 分钟后低功耗计划仍停在 10 分钟
+    if base and base.lower() != low_guid.lower():
+        base_video = get_setting_values(base, G_VIDEO, "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e")
+        if base_video and len(base_video) >= 2:
+            settings.append((G_VIDEO, "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", int(base_video[0]), int(base_video[1])))
+    result = apply_settings_to_plan(low_guid, settings)
     return low_guid, result
 
 
@@ -346,6 +363,17 @@ class PowerPlanStore:
         "display_eco_turn_off_screen": True,
         "process_eco_enabled": True,
         "process_eco_exclude_names": "",
+        "interrupt_alert_enabled": True,
+        "interrupt_alert_threshold": 5000,
+        "cpu_alert_pct": 80.0,
+        "interrupt_alert_consecutive": 3,
+        "interrupt_alert_stable_checks": 3,
+        "interrupt_alert_max_checks": 5,
+        "interrupt_alert_backoff_sec": 900.0,
+        "interrupt_alert_backoff_max_sec": 1800.0,
+        "interrupt_alert_max_backoff_rounds": 3,
+        "interrupt_alert_cooldown_sec": 3600.0,
+        "interrupt_alert_autoclose_sec": 15,
     }
 
     @staticmethod
@@ -1098,10 +1126,281 @@ def _format_rule_cond_cn(rule: Dict[str, Any]) -> str:
     return " / ".join(parts) if parts else "默认"
 
 
+INTERRUPT_ALERT_TAG = "🚨 [低功耗异常告警]"
+
+
+class _PDHFmtCounterValue(ctypes.Structure):
+    class _VAL(ctypes.Union):
+        _fields_ = [
+            ("longValue", ctypes.c_long),
+            ("doubleValue", ctypes.c_double),
+            ("largeValue", ctypes.c_longlong),
+        ]
+
+    _anonymous_ = ("u",)
+    _fields_ = [("CStatus", wintypes.DWORD), ("u", _VAL)]
+
+
+class _InterruptRateMonitor:
+    """零子进程/零额外开销 Win32 PDH 硬件中断率采样器（仅在低功耗模式启用）。"""
+
+    _COUNTER_PATH = r"\Processor Information(_Total)\Interrupts/sec"
+    _PDH_FMT_DOUBLE = 0x00000200
+
+    def __init__(self):
+        self._pdh = None
+        self._query = None
+        self._counter = None
+        self._primed = False
+        self._failed = False
+
+    def _ensure_open(self) -> bool:
+        if os.name != "nt" or self._failed:
+            return False
+        if self._query is not None and self._counter is not None:
+            return True
+        try:
+            pdh = ctypes.WinDLL("pdh")
+            query = wintypes.HANDLE()
+            counter = wintypes.HANDLE()
+            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+                self._failed = True
+                return False
+            if pdh.PdhAddEnglishCounterW(query, self._COUNTER_PATH, 0, ctypes.byref(counter)) != 0:
+                pdh.PdhCloseQuery(query)
+                self._failed = True
+                return False
+            self._pdh = pdh
+            self._query = query
+            self._counter = counter
+            self._primed = False
+            return True
+        except Exception:
+            self._failed = True
+            return False
+
+    def sample(self) -> Optional[float]:
+        """首次调用仅建立基线返回 None；后续调用返回自上次采样以来的平均 Interrupts/sec。"""
+        if not self._ensure_open():
+            return None
+        try:
+            if self._pdh.PdhCollectQueryData(self._query) != 0:
+                return None
+            if not self._primed:
+                self._primed = True
+                return None
+            val = _PDHFmtCounterValue()
+            rc = self._pdh.PdhGetFormattedCounterValue(
+                self._counter, self._PDH_FMT_DOUBLE, None, ctypes.byref(val)
+            )
+            if rc != 0 or val.CStatus not in (0, 1):
+                return None
+            rate = float(val.doubleValue)
+            return rate if rate >= 0.0 else None
+        except Exception:
+            return None
+
+    def reset(self) -> None:
+        self._primed = False
+
+    def close(self) -> None:
+        if self._pdh is not None and self._query is not None:
+            try:
+                self._pdh.PdhCloseQuery(self._query)
+            except Exception:
+                pass
+        self._query = None
+        self._counter = None
+        self._primed = False
+
+
+class _NTUnicodeString(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", ctypes.c_void_p),
+    ]
+
+
+class _NTSystemProcessInfo(ctypes.Structure):
+    _fields_ = [
+        ("NextEntryOffset", wintypes.ULONG),
+        ("NumberOfThreads", wintypes.ULONG),
+        ("WorkingSetPrivateSize", ctypes.c_longlong),
+        ("HardFaultCount", wintypes.ULONG),
+        ("NumberOfThreadsHighWatermark", wintypes.ULONG),
+        ("CycleTime", ctypes.c_ulonglong),
+        ("CreateTime", ctypes.c_longlong),
+        ("UserTime", ctypes.c_longlong),
+        ("KernelTime", ctypes.c_longlong),
+        ("ImageName", _NTUnicodeString),
+        ("BasePriority", ctypes.c_long),
+        ("UniqueProcessId", ctypes.c_void_p),
+        ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+        ("HandleCount", wintypes.ULONG),
+        ("SessionId", wintypes.ULONG),
+        ("UniqueProcessKey", ctypes.c_void_p),
+        ("PeakVirtualSize", ctypes.c_size_t),
+        ("VirtualSize", ctypes.c_size_t),
+        ("PageFaultCount", wintypes.ULONG),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivatePageCount", ctypes.c_size_t),
+    ]
+
+
+class _ProcessCpuSnapshotMonitor:
+    """极低开销后台进程 CPU 差分采样器：Windows 优先单次 NtQuerySystemInformation(5)（~2.3ms CPU，零 OpenProcess）。"""
+
+    _STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+    _SYS_PROCESS_INFO = 5
+
+    def __init__(self, *, top_n: int = 5):
+        self._top_n = max(1, int(top_n))
+        self._prev_ts: Optional[float] = None
+        self._prev_times: Dict[Tuple[int, float], float] = {}
+        self._ntdll = None
+        self._nt_buf = None
+        self._nt_buf_size = 512 * 1024
+        self._nt_failed = False
+
+    def _collect_nt(self) -> Optional[List[Tuple[int, float, str, float, float]]]:
+        if os.name != "nt" or self._nt_failed:
+            return None
+        try:
+            if self._ntdll is None:
+                ntdll = ctypes.WinDLL("ntdll")
+                ntdll.NtQuerySystemInformation.argtypes = [
+                    wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)
+                ]
+                ntdll.NtQuerySystemInformation.restype = ctypes.c_ulong
+                self._ntdll = ntdll
+            ret_len = wintypes.ULONG(0)
+            for _ in range(5):
+                if self._nt_buf is None or len(self._nt_buf) < self._nt_buf_size:
+                    self._nt_buf = ctypes.create_string_buffer(self._nt_buf_size)
+                st = self._ntdll.NtQuerySystemInformation(
+                    self._SYS_PROCESS_INFO, self._nt_buf, self._nt_buf_size, ctypes.byref(ret_len)
+                )
+                if st == 0:
+                    break
+                if st == self._STATUS_INFO_LENGTH_MISMATCH:
+                    self._nt_buf_size = max(self._nt_buf_size * 2, int(ret_len.value) + 65536)
+                    continue
+                self._nt_failed = True
+                return None
+            else:
+                return None
+
+            base = ctypes.addressof(self._nt_buf)
+            offset = 0
+            out: List[Tuple[int, float, str, float, float]] = []
+            while True:
+                spi = _NTSystemProcessInfo.from_address(base + offset)
+                pid = int(spi.UniqueProcessId or 0)
+                if pid != 0:
+                    if spi.ImageName.Buffer and spi.ImageName.Length > 0:
+                        nm = ctypes.wstring_at(spi.ImageName.Buffer, spi.ImageName.Length // 2)
+                    else:
+                        nm = f"pid_{pid}"
+                    total_s = (int(spi.UserTime) + int(spi.KernelTime)) * 1e-7
+                    rss_mb = float(spi.WorkingSetSize) / (1024.0 * 1024.0)
+                    out.append((pid, float(spi.CreateTime), nm, total_s, rss_mb))
+                if spi.NextEntryOffset == 0:
+                    break
+                offset += spi.NextEntryOffset
+            return out
+        except Exception:
+            self._nt_failed = True
+            return None
+
+    def _collect_psutil(self) -> Optional[List[Tuple[int, float, str, float, float]]]:
+        try:
+            import psutil
+        except Exception:
+            return None
+        out: List[Tuple[int, float, str, float, float]] = []
+        try:
+            for p in psutil.process_iter(["pid", "name", "create_time", "cpu_times", "memory_info"]):
+                try:
+                    info = p.info
+                    pid = int(info.get("pid") or 0)
+                    if pid == 0:
+                        continue
+                    ct = float(info.get("create_time") or 0.0)
+                    cpu_t = info.get("cpu_times")
+                    if cpu_t is None:
+                        continue
+                    total_s = float(getattr(cpu_t, "user", 0.0) or 0.0) + float(getattr(cpu_t, "system", 0.0) or 0.0)
+                    mem = info.get("memory_info")
+                    rss_mb = (float(getattr(mem, "rss", 0.0) or 0.0) / (1024.0 * 1024.0)) if mem is not None else 0.0
+                    nm = str(info.get("name") or f"pid_{pid}")
+                    out.append((pid, ct, nm, total_s, rss_mb))
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return None
+
+    def sample(self, now_mono: Optional[float] = None) -> Optional[Tuple[float, List[Tuple[str, int, float, float]]]]:
+        """首次调用建立基线返回 None；后续返回 (总非空载CPU%_单核, [(name, pid, cpu_pct_1core, rss_mb), ...])。"""
+        entries = self._collect_nt()
+        if entries is None:
+            entries = self._collect_psutil()
+        if not entries:
+            return None
+
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        cur_times: Dict[Tuple[int, float], float] = {}
+        cur_meta: Dict[Tuple[int, float], Tuple[str, int, float]] = {}
+        for pid, ct, nm, total_s, rss_mb in entries:
+            key = (pid, ct)
+            cur_times[key] = total_s
+            cur_meta[key] = (nm, pid, rss_mb)
+
+        prev_ts = self._prev_ts
+        prev_times = self._prev_times
+        self._prev_ts = ts
+        self._prev_times = cur_times
+        if prev_ts is None or not prev_times:
+            return None
+        elapsed = ts - prev_ts
+        if elapsed < 1.0:
+            return None
+
+        rows: List[Tuple[str, int, float, float]] = []
+        total_pct = 0.0
+        for key, cur_s in cur_times.items():
+            prev_s = prev_times.get(key)
+            if prev_s is None:
+                continue
+            delta_s = cur_s - prev_s
+            if delta_s <= 0.0:
+                continue
+            pct = (delta_s / elapsed) * 100.0
+            total_pct += pct
+            nm, pid, rss_mb = cur_meta[key]
+            rows.append((nm, pid, pct, rss_mb))
+        rows.sort(key=lambda r: r[2], reverse=True)
+        return total_pct, rows[: self._top_n]
+
+    def reset(self) -> None:
+        self._prev_ts = None
+        self._prev_times = {}
+        self._nt_buf = None
+
+
 class PowerPlanWorker(QThread):
     """后台自动切换线程"""
     status_msg = pyqtSignal(str)
     display_restored = pyqtSignal(str)
+    interrupt_alert = pyqtSignal(str, str, int)
 
     def __init__(self, parent=None, get_idle: Callable[[], float] = get_idle_seconds,
                  get_active: Callable[[], Optional[str]] = get_active_scheme_guid,
@@ -1110,7 +1409,9 @@ class PowerPlanWorker(QThread):
                  display_eco: Optional[Any] = None,
                  process_eco: Optional[Any] = None,
                  detect_build_proc: Optional[Callable[[], Optional[str]]] = None,
-                 get_active_layout_name: Optional[Callable[[], str]] = None):
+                 get_active_layout_name: Optional[Callable[[], str]] = None,
+                 interrupt_reader: Optional[Callable[[], Optional[float]]] = None,
+                 proc_cpu_sampler: Optional[Callable[[], Optional[Tuple[float, List[Tuple[str, int, float, float]]]]]] = None):
         super().__init__(parent)
         self.cfg = PowerPlanStore.load()
         self._running = True
@@ -1124,6 +1425,30 @@ class PowerPlanWorker(QThread):
         self._eco_attempted_in_low: bool = False
         self._build_guard_active: bool = False
         self._last_proc_eco_sweep_mono: float = 0.0
+        self._intr_monitor: Optional[_InterruptRateMonitor] = None
+        self._proc_cpu_monitor: Optional[_ProcessCpuSnapshotMonitor] = None
+        if interrupt_reader is not None:
+            self._interrupt_reader = interrupt_reader
+        elif "PYTEST_CURRENT_TEST" not in os.environ:
+            self._intr_monitor = _InterruptRateMonitor()
+            self._interrupt_reader = self._intr_monitor.sample
+        else:
+            self._interrupt_reader = lambda: None
+        if proc_cpu_sampler is not None:
+            self._proc_cpu_sampler = proc_cpu_sampler
+        elif "PYTEST_CURRENT_TEST" not in os.environ:
+            self._proc_cpu_monitor = _ProcessCpuSnapshotMonitor(top_n=5)
+            self._proc_cpu_sampler = self._proc_cpu_monitor.sample
+        else:
+            self._proc_cpu_sampler = lambda: None
+        self._last_anomaly_sample_mono: float = 0.0
+        self._next_anomaly_sample_mono: float = 0.0
+        self._anomaly_state: str = "active"  # active | backoff | stopped
+        self._anomaly_active_checks: int = 0
+        self._anomaly_healthy_streak: int = 0
+        self._anomaly_streak: int = 0
+        self._anomaly_backoff_rounds: int = 0
+        self._last_anomaly_alert_mono: float = -1e9
         if detect_build_proc is not None:
             self._detect_build_proc = detect_build_proc
         elif "PYTEST_CURRENT_TEST" not in os.environ:
@@ -1221,6 +1546,189 @@ class PowerPlanWorker(QThread):
         self._last_runtime_write_mono = 0.0
         _pmb.invalidate_power_mode_cache()
 
+    def _reset_low_power_anomaly_monitor(self) -> None:
+        self._anomaly_state = "active"
+        self._anomaly_active_checks = 0
+        self._anomaly_healthy_streak = 0
+        self._anomaly_streak = 0
+        self._anomaly_backoff_rounds = 0
+        self._last_anomaly_sample_mono = 0.0
+        self._next_anomaly_sample_mono = 0.0
+        if self._intr_monitor is not None:
+            self._intr_monitor.reset()
+        if self._proc_cpu_monitor is not None:
+            self._proc_cpu_monitor.reset()
+
+    def _emit_low_power_anomaly_alert(
+        self,
+        now_mono: float,
+        *,
+        reason_label: str,
+        intr_rate: Optional[float],
+        intr_threshold: float,
+        high_intr: bool,
+        total_cpu_pct: Optional[float],
+        cpu_threshold: float,
+        high_cpu: bool,
+        top_procs: List[Tuple[str, int, float, float]],
+        cooldown_sec: float,
+        auto_close_sec: int,
+    ) -> None:
+        reasons: List[str] = []
+        if intr_rate is not None:
+            tag = "偏高" if high_intr else "正常"
+            reasons.append(f"硬件中断 {intr_rate:,.0f}/s（阈值 {intr_threshold:,.0f}/s，{tag}）")
+        if total_cpu_pct is not None:
+            tag = "偏高" if high_cpu else "正常"
+            reasons.append(f"后台CPU合计 {total_cpu_pct:.1f}%单核（阈值 {cpu_threshold:.0f}%，{tag}）")
+
+        holders_text = ""
+        if top_procs:
+            holders_text = "、".join(
+                f"{nm}({pid}) {pct:.1f}%/{rss:.0f}MB"
+                for nm, pid, pct, rss in top_procs
+            )
+
+        log_msg = (
+            f"{INTERRUPT_ALERT_TAG} {reason_label}："
+            + "；".join(reasons)
+            + (f" | 高占用进程: {holders_text}" if holders_text else "")
+            + "。若非正常后台扫描，建议择机重启系统清理驱动/内核残留。"
+        )
+        self._emit_status_safe(log_msg)
+
+        if (now_mono - self._last_anomaly_alert_mono) < cooldown_sec:
+            return
+        self._last_anomaly_alert_mono = now_mono
+
+        popup_lines = [
+            f"{reason_label}：",
+            "• " + "\n• ".join(reasons),
+        ]
+        if top_procs:
+            popup_lines.append("高占用进程（Top 5）：")
+            for nm, pid, pct, rss in top_procs:
+                popup_lines.append(f"  - {nm} (PID {pid})：{pct:.1f}% 单核 / {rss:.0f} MB")
+        popup_lines.append("\n建议：先排查以上高占用进程；若持续偏高，可择机重启系统清理内核/驱动残留。")
+        sig = getattr(self, "interrupt_alert", None)
+        if sig is not None and hasattr(sig, "emit"):
+            try:
+                sig.emit("低功耗异常告警（高后台占用/高中断）", "\n".join(popup_lines), auto_close_sec)
+            except Exception:
+                pass
+
+    def _enter_anomaly_backoff(self, now_mono: float, cfg: Dict[str, Any]) -> None:
+        max_rounds = max(0, int(cfg.get("interrupt_alert_max_backoff_rounds", 3)))
+        if self._anomaly_backoff_rounds >= max_rounds:
+            self._anomaly_state = "stopped"
+            self._next_anomaly_sample_mono = 0.0
+            return
+        base_sec = max(60.0, float(cfg.get("interrupt_alert_backoff_sec", 900.0)))
+        max_sec = max(base_sec, float(cfg.get("interrupt_alert_backoff_max_sec", 1800.0)))
+        delay = min(max_sec, base_sec * (2 ** self._anomaly_backoff_rounds))
+        self._anomaly_backoff_rounds += 1
+        self._anomaly_state = "backoff"
+        self._next_anomaly_sample_mono = now_mono + delay
+
+    def _check_low_power_anomaly(self, now_mono: float, cfg: Dict[str, Any]) -> None:
+        """低功耗有限额监测状态机（active → 稳定即 stopped / 异常或超限 → 指数退避 backoff 复检 → stopped）。"""
+        if not bool(cfg.get("interrupt_alert_enabled", True)):
+            self._reset_low_power_anomaly_monitor()
+            return
+        if self._anomaly_state == "stopped":
+            return
+        if self._low_since_mono is None or (now_mono - self._low_since_mono) < 60.0:
+            return
+        if self._anomaly_state == "backoff":
+            if now_mono < self._next_anomaly_sample_mono:
+                return
+        elif self._last_anomaly_sample_mono > 0.0 and (now_mono - self._last_anomaly_sample_mono) < 60.0:
+            return
+        self._last_anomaly_sample_mono = now_mono
+
+        try:
+            intr_rate = self._interrupt_reader()
+        except Exception:
+            intr_rate = None
+        try:
+            proc_snap = self._proc_cpu_sampler()
+        except Exception:
+            proc_snap = None
+
+        if intr_rate is None and proc_snap is None:
+            return
+
+        intr_threshold = max(1000.0, float(cfg.get("interrupt_alert_threshold", 5000)))
+        cpu_threshold = max(10.0, float(cfg.get("cpu_alert_pct", 80.0)))
+        consecutive_need = max(1, int(cfg.get("interrupt_alert_consecutive", 3)))
+        stable_need = max(1, int(cfg.get("interrupt_alert_stable_checks", 3)))
+        max_active_checks = max(consecutive_need, int(cfg.get("interrupt_alert_max_checks", 5)))
+        cooldown_sec = max(60.0, float(cfg.get("interrupt_alert_cooldown_sec", 3600.0)))
+        auto_close_sec = max(5, int(cfg.get("interrupt_alert_autoclose_sec", 15)))
+
+        total_cpu_pct = proc_snap[0] if proc_snap is not None else None
+        top_procs = proc_snap[1] if proc_snap is not None else []
+        high_intr = (intr_rate is not None and intr_rate > intr_threshold)
+        high_cpu = (total_cpu_pct is not None and total_cpu_pct > cpu_threshold)
+        is_anomaly = high_intr or high_cpu
+
+        if self._anomaly_state == "backoff":
+            if not is_anomaly:
+                # 延迟复检已恢复稳定，直接停止本轮低功耗监测（零后续开销）
+                self._anomaly_state = "stopped"
+                self._anomaly_streak = 0
+                self._anomaly_healthy_streak += 1
+                self._next_anomaly_sample_mono = 0.0
+                return
+            self._emit_low_power_anomaly_alert(
+                now_mono,
+                reason_label=f"低功耗延迟复检（第 {self._anomaly_backoff_rounds} 次）仍检测到异常",
+                intr_rate=intr_rate,
+                intr_threshold=intr_threshold,
+                high_intr=high_intr,
+                total_cpu_pct=total_cpu_pct,
+                cpu_threshold=cpu_threshold,
+                high_cpu=high_cpu,
+                top_procs=top_procs,
+                cooldown_sec=cooldown_sec,
+                auto_close_sec=auto_close_sec,
+            )
+            self._enter_anomaly_backoff(now_mono, cfg)
+            return
+
+        # active 阶段：有限额采样，稳定立即停测，异常或达到限额转入长延迟复检
+        self._anomaly_active_checks += 1
+        if is_anomaly:
+            self._anomaly_streak += 1
+            self._anomaly_healthy_streak = 0
+            if self._anomaly_streak >= consecutive_need:
+                self._anomaly_streak = 0
+                self._emit_low_power_anomaly_alert(
+                    now_mono,
+                    reason_label=f"低功耗模式下已连续 {consecutive_need} 次检测异常",
+                    intr_rate=intr_rate,
+                    intr_threshold=intr_threshold,
+                    high_intr=high_intr,
+                    total_cpu_pct=total_cpu_pct,
+                    cpu_threshold=cpu_threshold,
+                    high_cpu=high_cpu,
+                    top_procs=top_procs,
+                    cooldown_sec=cooldown_sec,
+                    auto_close_sec=auto_close_sec,
+                )
+                self._enter_anomaly_backoff(now_mono, cfg)
+                return
+        else:
+            self._anomaly_streak = 0
+            self._anomaly_healthy_streak += 1
+            if self._anomaly_healthy_streak >= stable_need:
+                self._anomaly_state = "stopped"
+                self._next_anomaly_sample_mono = 0.0
+                return
+
+        if self._anomaly_active_checks >= max_active_checks:
+            self._enter_anomaly_backoff(now_mono, cfg)
+
     def stop(self):
         self._running = False
         self._stop_event.set()
@@ -1229,6 +1737,8 @@ class PowerPlanWorker(QThread):
             self.wait(1500)
         except Exception:
             pass
+        if self._intr_monitor is not None:
+            self._intr_monitor.close()
         # 必须等待后台线程彻底退出后再还原常规计划，杜绝与 tick() 竞态导致退出后停留在低功耗计划
         if self.cfg.get("enabled") and self.cfg.get("restore_normal_on_exit", True):
             self._restore_normal()
@@ -1368,6 +1878,12 @@ class PowerPlanWorker(QThread):
                     self._last_proc_eco_sweep_mono = now_mono
             elif self._process_eco.is_active():
                 self._process_eco.restore_all(reason="wake")
+
+        # 低功耗下轻量中断率与高占用后台进程监测（仅告警不强清驱动）
+        if target == "low":
+            self._check_low_power_anomaly(now_mono, cfg)
+        else:
+            self._reset_low_power_anomaly_monitor()
 
         return switched
 
