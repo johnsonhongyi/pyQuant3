@@ -1,0 +1,294 @@
+# -*- coding: utf-8 -*-
+import datetime
+import tempfile
+from pathlib import Path
+
+import webTools.window_manager.power_plan_manager as ppm
+import webTools.window_manager.process_eco_controller as pec
+
+
+def _dt(y, mo, d, h, mi):
+    return datetime.datetime(y, mo, d, h, mi)
+
+
+def test_process_eco_enter_sweep_and_restore_lifecycle():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "process_eco_state.json"
+        applied = []
+        restored = []
+        logs = []
+
+        procs = [
+            {"pid": 1001, "name": "TdxW.exe", "exe": r"D:\Tdx\TdxW.exe", "create_time": 100.0},
+            {"pid": 1002, "name": "hexin.exe", "exe": r"D:\THS\hexin.exe", "create_time": 101.0},
+            {"pid": 1003, "name": "mainfree.exe", "exe": r"D:\EM\mainfree.exe", "create_time": 102.0},
+            {"pid": 1004, "name": "Antigravity.exe", "exe": r"D:\AG\Antigravity.exe", "create_time": 103.0},
+            {"pid": 1005, "name": "custom_keep.exe", "exe": r"D:\Keep\custom_keep.exe", "create_time": 104.0},
+            # 以下均必须被严格保护
+            {"pid": 2001, "name": "explorer.exe", "exe": r"C:\Windows\explorer.exe", "create_time": 50.0},
+            {"pid": 2002, "name": "svchost.exe", "exe": r"C:\Windows\System32\svchost.exe", "create_time": 51.0},
+            {"pid": 2003, "name": "manage_window_layout.exe", "exe": r"D:\App\manage_window_layout.exe", "create_time": 52.0},
+            {"pid": 2004, "name": "ProcessLasso.exe", "exe": r"D:\PL\ProcessLasso.exe", "create_time": 53.0},
+            {"pid": 9999, "name": "self.exe", "exe": r"D:\Self\self.exe", "create_time": 54.0},
+        ]
+        ct_map = {p["pid"]: p["create_time"] for p in procs}
+
+        ctrl = pec.ProcessEcoController(
+            state_path=sp,
+            iter_procs_fn=lambda: list(procs),
+            apply_eco_fn=lambda pid: applied.append(pid) or pec.NORMAL_PRIORITY_CLASS,
+            restore_eco_fn=lambda pid, prio: restored.append((pid, prio)) or True,
+            get_proc_create_time_fn=lambda pid: ct_map.get(pid),
+            self_pids={9999},
+            on_log=logs.append,
+        )
+
+        r1 = ctrl.enter_eco_mode(exclude_names="custom_keep.exe")
+        assert r1["active"] is True
+        assert r1["total"] == 4
+        assert applied == [1001, 1002, 1003, 1004]
+        assert ctrl.is_active() is True
+        assert ctrl.tracked_count() == 4
+        assert pec.ProcessEcoStateStore.load(path=sp)["active"] is True
+        assert any("TdxW.exe" in l and "EcoQoS" in l for l in logs)
+
+        # 新启动一个进程，sweep 仅增量操作新 PID
+        procs.append({"pid": 1006, "name": "Weixin.exe", "exe": r"D:\WX\Weixin.exe", "create_time": 200.0})
+        ct_map[1006] = 200.0
+        r2 = ctrl.sweep_new_processes(exclude_names="custom_keep.exe")
+        assert r2["added"] == 1
+        assert r2["total"] == 5
+        assert applied == [1001, 1002, 1003, 1004, 1006]
+
+        # 恢复全部并清空状态文件
+        r3 = ctrl.restore_all(reason="wake")
+        assert r3["restored"] == 5
+        assert sorted(p for p, _ in restored) == [1001, 1002, 1003, 1004, 1006]
+        assert all(prio == pec.NORMAL_PRIORITY_CLASS for _, prio in restored)
+        assert ctrl.is_active() is False
+        assert ctrl.tracked_count() == 0
+        assert pec.ProcessEcoStateStore.load(path=sp)["tracked"] == []
+
+
+def test_process_eco_skips_recycled_pid_on_restore():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "process_eco_state.json"
+        restored = []
+        ct_map = {3001: 1000.0, 3002: 1000.0}
+        procs = [
+            {"pid": 3001, "name": "TdxW.exe", "exe": r"D:\Tdx\TdxW.exe", "create_time": 1000.0},
+            {"pid": 3002, "name": "hexin.exe", "exe": r"D:\THS\hexin.exe", "create_time": 1000.0},
+        ]
+
+        ctrl = pec.ProcessEcoController(
+            state_path=sp,
+            iter_procs_fn=lambda: list(procs),
+            apply_eco_fn=lambda pid: 0x20,
+            restore_eco_fn=lambda pid, prio: restored.append(pid) or True,
+            get_proc_create_time_fn=lambda pid: ct_map.get(pid),
+            self_pids=set(),
+        )
+        ctrl.enter_eco_mode()
+        # 模拟 3002 退出后 PID 被新进程复用（create_time 偏移 > 2s）
+        ct_map[3002] = 1050.0
+        stats = ctrl.restore_all()
+        assert stats["restored"] == 1
+        assert stats["skipped_recycled"] == 1
+        assert restored == [3001]
+
+
+def test_process_eco_crash_recovery_from_persisted_state():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "process_eco_state.json"
+        pec.ProcessEcoStateStore.save(
+            {
+                "active": True,
+                "tracked": [
+                    {"pid": 4001, "create_time": 500.0, "name": "TdxW.exe", "orig_priority": 0x20},
+                    {"pid": 4002, "create_time": 501.0, "name": "gone.exe", "orig_priority": 0x20},
+                ],
+            },
+            path=sp,
+        )
+        restored = []
+        ctrl = pec.ProcessEcoController(
+            state_path=sp,
+            restore_eco_fn=lambda pid, prio: restored.append((pid, prio)) or True,
+            get_proc_create_time_fn=lambda pid: 500.5 if pid == 4001 else None,
+            self_pids=set(),
+        )
+        cnt = ctrl.recover_stale_throttled()
+        assert cnt == 1
+        assert restored == [(4001, 0x20)]
+        assert pec.ProcessEcoStateStore.load(path=sp)["active"] is False
+        assert pec.ProcessEcoStateStore.load(path=sp)["tracked"] == []
+
+
+def test_power_plan_worker_process_eco_auto_enter_and_restore():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "process_eco_state.json"
+        events = []
+
+        class _FakeDisplayEco:
+            def is_in_switch_grace(self, _now=None):
+                return False
+
+            def is_auto_switched_to_internal(self):
+                return False
+
+            def can_auto_switch(self, _now=None):
+                return False
+
+        class _FakeProcEco:
+            def __init__(self):
+                self.active = False
+
+            def is_active(self):
+                return self.active
+
+            def tracked_count(self):
+                return 3 if self.active else 0
+
+            def enter_eco_mode(self, exclude_names=None):
+                self.active = True
+                events.append(("enter", exclude_names))
+                return {"active": True, "added": 3, "total": 3}
+
+            def sweep_new_processes(self, exclude_names=None):
+                events.append(("sweep", exclude_names))
+                return {"active": True, "added": 0, "total": 3}
+
+            def restore_all(self, reason="wake"):
+                self.active = False
+                events.append(("restore", reason))
+                return {"restored": 3}
+
+        idle = [120.0]
+        active = ["normal-guid"]
+        w = ppm.PowerPlanWorker(
+            get_idle=lambda: idle[0],
+            get_active=lambda: active[0],
+            set_active=lambda g: active.__setitem__(0, g) or True,
+            write_state=lambda **kw: True,
+            display_eco=_FakeDisplayEco(),
+            process_eco=_FakeProcEco(),
+        )
+        w.cfg = dict(
+            ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG,
+            enabled=True,
+            normal_guid="normal-guid",
+            low_guid="low-guid",
+            idle_minutes=1,
+            display_eco_enabled=False,
+            process_eco_enabled=True,
+            high_perf_start="08:00",
+            high_perf_end="15:30",
+            high_perf_days=[0, 1, 2, 3, 4],
+            use_trade_calendar=False,
+            schedules=None,
+            restore_normal_on_exit=True,
+        )
+
+        # 时段外且停手 120s -> 进入低功耗 + 进程 EcoQoS
+        assert w.tick(now=_dt(2026, 12, 29, 16, 0)) == "low"
+        assert events[-1] == ("enter", "")
+
+        # 动键鼠 -> 切回常规 + 自动还原进程性能
+        idle[0] = 0.0
+        assert w.tick(now=_dt(2026, 12, 29, 16, 1)) == "normal"
+        assert events[-1] == ("restore", "wake")
+
+        # 再次进低功耗后调用 stop() -> 退出必还原进程性能
+        idle[0] = 120.0
+        assert w.tick(now=_dt(2026, 12, 29, 16, 3)) == "low"
+        w.stop()
+        assert events[-1] == ("restore", "exit")
+
+
+def test_detect_active_build_process_and_power_worker_guard():
+    # 1. detect_active_build_process 精准识别编译器与 nuitka/PyInstaller，忽略 pytest 与普通 python
+    assert pec.detect_active_build_process(lambda: [
+        {"pid": 10, "name": "python.exe", "cmdline": ["python.exe", "-m", "pytest", "tests/"]},
+        {"pid": 11, "name": "python.exe", "cmdline": ["python.exe", "app.py"]},
+    ]) is None
+    assert pec.detect_active_build_process(lambda: [
+        {"pid": 12, "name": "clang-cl.exe"},
+    ]) == "clang-cl.exe"
+    assert pec.detect_active_build_process(lambda: [
+        {"pid": 13, "name": "python.exe", "cmdline": ["python.exe", "-m", "nuitka", "run_ats.py"]},
+    ]) == "nuitka(python.exe)"
+    assert pec.detect_active_build_process(lambda: [
+        {"pid": 14, "name": "python.exe", "cmdline": ["python.exe", "-m", "PyInstaller", "app.spec"]},
+    ]) == "pyinstaller(python.exe)"
+
+    # 2. ProcessEcoController 不节流 clang-cl 与 nuitka 进程
+    with tempfile.TemporaryDirectory() as td:
+        applied = []
+        procs = [
+            {"pid": 101, "name": "clang-cl.exe", "exe": r"D:\llvm\clang-cl.exe", "create_time": 1.0},
+            {"pid": 102, "name": "python.exe", "exe": r"D:\py\python.exe", "create_time": 2.0, "cmdline": ["python.exe", "-m", "nuitka", "run_ats.py"]},
+            {"pid": 103, "name": "TdxW.exe", "exe": r"D:\Tdx\TdxW.exe", "create_time": 3.0},
+        ]
+        ctrl = pec.ProcessEcoController(
+            state_path=Path(td) / "pe.json",
+            iter_procs_fn=lambda: list(procs),
+            apply_eco_fn=lambda pid: applied.append(pid) or 0x20,
+            restore_eco_fn=lambda pid, prio: True,
+            self_pids=set(),
+        )
+        ctrl.enter_eco_mode()
+        assert applied == [103]
+
+    # 3. PowerPlanWorker 在时段外停手期间遇到编译进程保持 normal，结束后立即切 low
+    building = ["nuitka(python.exe)"]
+    active = ["low-guid"]
+    eco_events = []
+
+    class _FakeDisplayEco:
+        def is_in_switch_grace(self, _now=None): return False
+        def is_auto_switched_to_internal(self): return False
+        def can_auto_switch(self, _now=None): return False
+
+    class _FakeProcEco:
+        def __init__(self): self.active = False
+        def is_active(self): return self.active
+        def enter_eco_mode(self, exclude_names=None):
+            self.active = True
+            eco_events.append("enter")
+        def sweep_new_processes(self, exclude_names=None):
+            eco_events.append("sweep")
+        def restore_all(self, reason="wake"):
+            self.active = False
+            eco_events.append("restore")
+
+    w = ppm.PowerPlanWorker(
+        get_idle=lambda: 300.0,
+        get_active=lambda: active[0],
+        set_active=lambda g: active.__setitem__(0, g) or True,
+        write_state=lambda **kw: True,
+        display_eco=_FakeDisplayEco(),
+        process_eco=_FakeProcEco(),
+        detect_build_proc=lambda: building[0],
+    )
+    w.cfg = dict(
+        ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG,
+        enabled=True,
+        normal_guid="normal-guid",
+        low_guid="low-guid",
+        idle_minutes=1,
+        display_eco_enabled=False,
+        process_eco_enabled=True,
+        high_perf_start="08:00",
+        high_perf_end="15:30",
+        high_perf_days=[0, 1, 2, 3, 4],
+        use_trade_calendar=False,
+        schedules=None,
+    )
+    assert w.tick(now=_dt(2026, 12, 29, 22, 0)) == "normal"
+    assert active[0] == "normal-guid"
+    assert eco_events == []
+
+    building[0] = None
+    assert w.tick(now=_dt(2026, 12, 29, 22, 1)) == "low"
+    assert active[0] == "low-guid"
+    assert eco_events == ["enter"]

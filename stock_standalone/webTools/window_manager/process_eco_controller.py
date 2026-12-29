@@ -1,0 +1,568 @@
+# -*- coding: utf-8 -*-
+"""
+全局进程 EcoQoS 效率模式控制器
+
+功能架构：
+- 进入节能待机时，自动将打开的非系统用户程序（含 TdxW.exe、同花顺 hexin.exe、东方财富、浏览器、
+  聊天工具及各类常驻应用）降为 IDLE_PRIORITY_CLASS 并启用 Win11 原生 EcoQoS：
+  PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+  （同步打破 1.000ms 系统时钟锁，让多核 CPU 真正进入深度 C-State 休眠）。
+- 切回性能模式、关闭开关、管理器退出或崩溃重启后，按 PID + create_time 精确校验（防 PID 复用）
+  并自动恢复原进程优先级与默认 QoS 策略。
+- 全程免管理员权限（打开失败/无权限静默跳过），状态原子持久化于 <app_root>/data/process_eco_state.json。
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import os
+import socket
+import sys
+import threading
+import time
+from ctypes import wintypes
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+
+logger = logging.getLogger(__name__)
+
+# ==============================================================================
+# Win32 常量与结构体
+# ==============================================================================
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+IDLE_PRIORITY_CLASS = 0x00000040
+NORMAL_PRIORITY_CLASS = 0x00000020
+
+ProcessPowerThrottling = 4
+PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4
+_ECO_MASK = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+
+# 安全保护白名单：绝不节流系统、音频、输入法、远程桌面、安全与管理器自身
+PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
+    "manage_window_layout.exe",
+    "explorer.exe",
+    "dwm.exe",
+    "audiodg.exe",
+    "rdpclip.exe",
+    "mstsc.exe",
+    "taskmgr.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "processlasso.exe",
+    "processgovernor.exe",
+    "nvdisplay.container.exe",
+    "atieclxx.exe",
+    "amdrsserv.exe",
+    "ctfmon.exe",
+    "textinputhost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "msmpeng.exe",
+    "securityhealthservice.exe",
+    "rustdesk.exe",
+    "todesk.exe",
+    "sunloginclient.exe",
+    "anydesk.exe",
+    "teamviewer.exe",
+    # 编译器/打包工具：绝不降优先级或切入 EcoQoS
+    "clang.exe",
+    "clang-cl.exe",
+    "cl.exe",
+    "link.exe",
+    "lld-link.exe",
+    "llvm-lib.exe",
+    "lib.exe",
+    "nmake.exe",
+    "ninja.exe",
+    "sccache.exe",
+    "clcache.exe",
+    "upx.exe",
+    "pyinstaller.exe",
+})
+
+BUILD_GUARD_EXE_NAMES: frozenset[str] = frozenset({
+    "clang.exe",
+    "clang-cl.exe",
+    "cl.exe",
+    "link.exe",
+    "lld-link.exe",
+    "pyinstaller.exe",
+    "upx.exe",
+})
+
+
+class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [
+        ("Version", wintypes.DWORD),
+        ("ControlMask", wintypes.DWORD),
+        ("StateMask", wintypes.DWORD),
+    ]
+
+
+def _resolve_app_root() -> str:
+    """遵循打包路径自适应规范：优先 sys_utils.get_app_root() / core.get_app_root()，禁用裸 __file__ 推导。"""
+    try:
+        from sys_utils import get_app_root as _sys_get_app_root
+        root = _sys_get_app_root()
+        if root:
+            return root
+    except Exception:
+        pass
+    try:
+        from .core import get_app_root as _core_get_app_root
+        root = _core_get_app_root()
+        if root:
+            return root
+    except Exception:
+        pass
+    env_root = os.environ.get("INSTOCK_APP_ROOT")
+    if env_root and os.path.exists(env_root):
+        return env_root
+    return os.path.dirname(os.path.abspath(sys.executable))
+
+
+def parse_exclude_names(raw: Any) -> Set[str]:
+    """将逗号/分号/换行分隔的排除进程名解析为小写集合。"""
+    if raw is None:
+        return set()
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return {str(x).strip().lower() for x in raw if str(x).strip()}
+    text = str(raw).replace(";", ",").replace("\n", ",")
+    return {seg.strip().lower() for seg in text.split(",") if seg.strip()}
+
+
+# ==============================================================================
+# 状态持久化（按主机名隔离，原子写盘）
+# ==============================================================================
+class ProcessEcoStateStore:
+    """记录被切入 EcoQoS 的进程快照（PID + create_time + 原优先级），用于退出或崩溃后恢复。"""
+
+    @classmethod
+    def state_path(cls) -> Path:
+        root = _resolve_app_root()
+        d = Path(root) / "data"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            d = Path.home() / ".power_plan_manager"
+            d.mkdir(parents=True, exist_ok=True)
+        return d / "process_eco_state.json"
+
+    @classmethod
+    def load(cls, path: Optional[Path] = None, host: Optional[str] = None) -> Dict[str, Any]:
+        p = Path(path) if path is not None else cls.state_path()
+        h = host or socket.gethostname()
+        try:
+            if p.exists():
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                hosts = raw.get("machines", {}) if isinstance(raw, dict) else {}
+                data = hosts.get(h, {}) if isinstance(hosts, dict) else {}
+                if isinstance(data, dict):
+                    tracked = data.get("tracked")
+                    return {
+                        "active": bool(data.get("active", False)),
+                        "updated_at": float(data.get("updated_at", 0.0) or 0.0),
+                        "tracked": list(tracked) if isinstance(tracked, list) else [],
+                    }
+        except Exception as exc:
+            logger.debug(f"[ProcessEco] 读取状态失败: {exc}")
+        return {"active": False, "updated_at": 0.0, "tracked": []}
+
+    @classmethod
+    def save(cls, state: Dict[str, Any], path: Optional[Path] = None, host: Optional[str] = None) -> bool:
+        p = Path(path) if path is not None else cls.state_path()
+        h = host or socket.gethostname()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            full: Dict[str, Any] = {"machines": {}}
+            if p.exists():
+                try:
+                    loaded = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("machines"), dict):
+                        full = loaded
+                except Exception:
+                    pass
+            full["machines"][h] = {
+                "active": bool(state.get("active", False)),
+                "updated_at": float(state.get("updated_at", time.time())),
+                "tracked": list(state.get("tracked") or []),
+            }
+            tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(full, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+            return True
+        except Exception as exc:
+            logger.warning(f"[ProcessEco] 保存状态失败: {exc}")
+            return False
+
+    @classmethod
+    def clear(cls, path: Optional[Path] = None, host: Optional[str] = None) -> bool:
+        return cls.save({"active": False, "updated_at": time.time(), "tracked": []}, path=path, host=host)
+
+
+# ==============================================================================
+# 默认 Win32 执行与进程枚举函数
+# ==============================================================================
+def _get_kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetPriorityClass.argtypes = [wintypes.HANDLE]
+    k32.GetPriorityClass.restype = wintypes.DWORD
+    k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.SetPriorityClass.restype = wintypes.BOOL
+    k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    k32.SetProcessInformation.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+def _default_apply_eco(pid: int) -> Optional[int]:
+    """应用 EcoQoS + 忽略时钟分辨率请求 + IDLE 优先级；返回原优先级（失败返回 None）。"""
+    if os.name != "nt":
+        return None
+    h = None
+    try:
+        k32 = _get_kernel32()
+        h = k32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return None
+        orig_prio = int(k32.GetPriorityClass(h) or 0)
+        if orig_prio == 0:
+            return None
+
+        st_eco = _PROCESS_POWER_THROTTLING_STATE(
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, _ECO_MASK, _ECO_MASK
+        )
+        ok_qos = bool(k32.SetProcessInformation(h, ProcessPowerThrottling, ctypes.byref(st_eco), ctypes.sizeof(st_eco)))
+        ok_prio = bool(k32.SetPriorityClass(h, IDLE_PRIORITY_CLASS))
+        if ok_qos or ok_prio:
+            return orig_prio
+        return None
+    except Exception:
+        return None
+    finally:
+        if h:
+            try:
+                _get_kernel32().CloseHandle(h)
+            except Exception:
+                pass
+
+
+def _default_restore_eco(pid: int, orig_priority: int) -> bool:
+    """恢复系统默认 QoS/时钟策略与原进程优先级。"""
+    if os.name != "nt":
+        return False
+    h = None
+    try:
+        k32 = _get_kernel32()
+        h = k32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        st_reset = _PROCESS_POWER_THROTTLING_STATE(PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0, 0)
+        ok_qos = bool(
+            k32.SetProcessInformation(h, ProcessPowerThrottling, ctypes.byref(st_reset), ctypes.sizeof(st_reset))
+        )
+        target_prio = int(orig_priority or NORMAL_PRIORITY_CLASS)
+        ok_prio = bool(k32.SetPriorityClass(h, target_prio))
+        return bool(ok_qos or ok_prio)
+    except Exception:
+        return False
+    finally:
+        if h:
+            try:
+                _get_kernel32().CloseHandle(h)
+            except Exception:
+                pass
+
+
+def _is_build_python_cmdline(cmdline: Any) -> Optional[str]:
+    """若 python 进程命令行正在执行 Nuitka / PyInstaller 打包（且非 pytest），返回标签。"""
+    if not cmdline:
+        return None
+    if isinstance(cmdline, (list, tuple)):
+        text = " ".join(str(x) for x in cmdline).lower()
+    else:
+        text = str(cmdline).lower()
+    if not text or "pytest" in text:
+        return None
+    if "nuitka" in text:
+        return "nuitka(python.exe)"
+    if "pyinstaller" in text:
+        return "pyinstaller(python.exe)"
+    return None
+
+
+def detect_active_build_process(
+    iter_procs_fn: Optional[Callable[[], Iterable[Dict[str, Any]]]] = None,
+) -> Optional[str]:
+    """检测系统当前是否存在活跃的编译/打包进程，供电源计划防降频守卫使用。"""
+    rows = iter_procs_fn() if iter_procs_fn is not None else _default_iter_procs()
+    for info in rows:
+        try:
+            name = str(info.get("name") or "").strip().lower()
+            if not name:
+                continue
+            if name in BUILD_GUARD_EXE_NAMES:
+                return str(info.get("name") or name)
+            if name in ("python.exe", "pythonw.exe"):
+                tag = _is_build_python_cmdline(info.get("cmdline"))
+                if tag:
+                    return tag
+        except Exception:
+            continue
+    return None
+
+
+def _default_iter_procs() -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    try:
+        import psutil
+        for proc in psutil.process_iter(["pid", "name", "exe", "create_time"]):
+            try:
+                info = proc.info
+                nm = str(info.get("name") or "")
+                cmdline: Any = None
+                if nm.lower() in ("python.exe", "pythonw.exe"):
+                    try:
+                        cmdline = proc.cmdline()
+                    except Exception:
+                        cmdline = None
+                rows.append({
+                    "pid": int(info.get("pid") or 0),
+                    "name": nm,
+                    "exe": str(info.get("exe") or ""),
+                    "create_time": float(info.get("create_time") or 0.0),
+                    "cmdline": cmdline,
+                })
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return rows
+
+
+def _default_get_proc_create_time(pid: int) -> Optional[float]:
+    try:
+        import psutil
+        return float(psutil.Process(int(pid)).create_time())
+    except Exception:
+        return None
+
+
+# ==============================================================================
+# 总控控制器
+# ==============================================================================
+class ProcessEcoController:
+    """全局进程 EcoQoS 效率模式编排器（支持全量依赖注入以便离线单测）。"""
+
+    _PRIORITY_PREVIEW_ORDER = (
+        "tdxw.exe",
+        "hexin.exe",
+        "mainfree.exe",
+        "eastmoney.exe",
+        "instock_monitortk_nuita.exe",
+        "ats_terminal_nuitka.exe",
+        "antigravity.exe",
+        "weixin.exe",
+    )
+
+    def __init__(
+        self,
+        *,
+        state_path: Optional[Path] = None,
+        iter_procs_fn: Optional[Callable[[], Iterable[Dict[str, Any]]]] = None,
+        apply_eco_fn: Optional[Callable[[int], Optional[int]]] = None,
+        restore_eco_fn: Optional[Callable[[int, int], bool]] = None,
+        get_proc_create_time_fn: Optional[Callable[[int], Optional[float]]] = None,
+        self_pids: Optional[Set[int]] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+    ):
+        self._state_path = state_path
+        self._iter_procs = iter_procs_fn or _default_iter_procs
+        self._apply_eco = apply_eco_fn or _default_apply_eco
+        self._restore_eco = restore_eco_fn or _default_restore_eco
+        self._get_create_time = get_proc_create_time_fn or _default_get_proc_create_time
+        if self_pids is not None:
+            self._self_pids = {int(p) for p in self_pids}
+        else:
+            self._self_pids = {os.getpid(), os.getppid()}
+        self._on_log = on_log
+        self._lock = threading.Lock()
+        self._active = False
+        self._tracked: Dict[int, Dict[str, Any]] = {}
+
+    def _log(self, msg: str) -> None:
+        logger.info(msg)
+        if self._on_log is not None:
+            try:
+                self._on_log(msg)
+            except Exception:
+                pass
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return bool(self._active)
+
+    def tracked_count(self) -> int:
+        with self._lock:
+            return len(self._tracked)
+
+    def _is_eligible(self, info: Dict[str, Any], extra_excludes: Set[str]) -> bool:
+        pid = int(info.get("pid") or 0)
+        if pid <= 4 or pid in self._self_pids:
+            return False
+        name = str(info.get("name") or "").strip().lower()
+        if not name:
+            return False
+        if name in PROTECTED_PROCESS_NAMES or name in extra_excludes:
+            return False
+        if name in ("python.exe", "pythonw.exe") and _is_build_python_cmdline(info.get("cmdline")):
+            return False
+        exe = str(info.get("exe") or "").strip().lower().replace("/", "\\")
+        if exe.startswith("c:\\windows\\"):
+            return False
+        return True
+
+    def _format_sample_names(self, entries: List[Dict[str, Any]]) -> str:
+        seen = set()
+        ordered: List[str] = []
+        by_lower: Dict[str, str] = {}
+        for e in entries:
+            nm = str(e.get("name") or "").strip()
+            if nm:
+                by_lower.setdefault(nm.lower(), nm)
+        for target in self._PRIORITY_PREVIEW_ORDER:
+            if target in by_lower and target not in seen:
+                seen.add(target)
+                ordered.append(by_lower[target])
+        for nl, orig in sorted(by_lower.items()):
+            if nl not in seen:
+                seen.add(nl)
+                ordered.append(orig)
+        if not ordered:
+            return ""
+        shown = ", ".join(ordered[:5])
+        if len(ordered) > 5:
+            shown += f" 等"
+        return f"（含 {shown}）"
+
+    def _persist_locked(self) -> None:
+        ProcessEcoStateStore.save(
+            {
+                "active": self._active,
+                "updated_at": time.time(),
+                "tracked": list(self._tracked.values()),
+            },
+            path=self._state_path,
+        )
+
+    def _apply_to_untracked(self, extra_excludes: Set[str]) -> List[Dict[str, Any]]:
+        newly_added: List[Dict[str, Any]] = []
+        for info in self._iter_procs():
+            try:
+                pid = int(info.get("pid") or 0)
+                if pid in self._tracked:
+                    continue
+                if not self._is_eligible(info, extra_excludes):
+                    continue
+                orig_prio = self._apply_eco(pid)
+                if orig_prio is None:
+                    continue
+                entry = {
+                    "pid": pid,
+                    "create_time": float(info.get("create_time") or 0.0),
+                    "name": str(info.get("name") or ""),
+                    "orig_priority": int(orig_prio),
+                }
+                self._tracked[pid] = entry
+                newly_added.append(entry)
+            except Exception:
+                continue
+        return newly_added
+
+    def enter_eco_mode(self, exclude_names: Any = None) -> Dict[str, Any]:
+        excludes = parse_exclude_names(exclude_names)
+        with self._lock:
+            newly_added = self._apply_to_untracked(excludes)
+            self._active = True
+            self._persist_locked()
+            total = len(self._tracked)
+            sample = self._format_sample_names(list(self._tracked.values()))
+        self._log(f"🌿 [进程Eco] 已将 {total} 个打开的程序切入 EcoQoS 效率模式{sample}，唤醒将自动还原")
+        return {"active": True, "added": len(newly_added), "total": total}
+
+    def sweep_new_processes(self, exclude_names: Any = None) -> Dict[str, Any]:
+        excludes = parse_exclude_names(exclude_names)
+        with self._lock:
+            if not self._active:
+                return {"active": False, "added": 0, "total": len(self._tracked)}
+            newly_added = self._apply_to_untracked(excludes)
+            if newly_added:
+                self._persist_locked()
+                sample = self._format_sample_names(newly_added)
+                total = len(self._tracked)
+            else:
+                sample = ""
+                total = len(self._tracked)
+        if newly_added:
+            self._log(f"🌿 [进程Eco] 已增量将 {len(newly_added)} 个新启动程序切入 EcoQoS 效率模式{sample}")
+        return {"active": True, "added": len(newly_added), "total": total}
+
+    def _restore_entries(self, entries: List[Dict[str, Any]]) -> Dict[str, int]:
+        restored = 0
+        skipped_recycled = 0
+        gone = 0
+        for entry in entries:
+            try:
+                pid = int(entry.get("pid") or 0)
+                if pid <= 4:
+                    continue
+                saved_ct = float(entry.get("create_time") or 0.0)
+                cur_ct = self._get_create_time(pid)
+                if cur_ct is None:
+                    gone += 1
+                    continue
+                if saved_ct > 0.0 and abs(float(cur_ct) - saved_ct) >= 2.0:
+                    skipped_recycled += 1
+                    continue
+                orig_prio = int(entry.get("orig_priority") or NORMAL_PRIORITY_CLASS)
+                if self._restore_eco(pid, orig_prio):
+                    restored += 1
+            except Exception:
+                continue
+        return {"restored": restored, "skipped_recycled": skipped_recycled, "gone": gone}
+
+    def restore_all(self, *, reason: str = "wake") -> Dict[str, Any]:
+        with self._lock:
+            entries = list(self._tracked.values())
+            was_active = self._active or bool(entries)
+            self._active = False
+            self._tracked.clear()
+            ProcessEcoStateStore.clear(path=self._state_path)
+        stats = self._restore_entries(entries)
+        if was_active and entries:
+            self._log(
+                f"⚡ [进程Eco] 已恢复 {stats['restored']} 个程序的默认性能与优先级"
+                + (f"（跳过已退出 {stats['gone']} 个）" if stats["gone"] else "")
+            )
+        return stats
+
+    def recover_stale_throttled(self) -> int:
+        """启动时检查并恢复上次未正常退出残留的 EcoQoS 进程。"""
+        saved = ProcessEcoStateStore.load(path=self._state_path)
+        entries = saved.get("tracked") or []
+        if not entries:
+            return 0
+        stats = self._restore_entries(entries)
+        ProcessEcoStateStore.clear(path=self._state_path)
+        if stats["restored"] > 0:
+            self._log(f"♻️ [进程Eco] 启动自愈：已恢复上次残留的 {stats['restored']} 个进程默认性能")
+        return stats["restored"]
