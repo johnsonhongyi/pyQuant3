@@ -36,6 +36,7 @@ a = Analysis(
         'webTools.window_manager.clash_traffic_analyzer',
         'webTools.window_manager.power_plan_manager',
         'webTools.window_manager.display_eco_controller',
+        'webTools.window_manager.process_eco_controller',
         'webTools.window_manager.manager_crash_diagnostics',
         'power_mode_bridge',
         'run_desktop_strategy_bridge',

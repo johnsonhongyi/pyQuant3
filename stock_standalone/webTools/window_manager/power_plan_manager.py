@@ -337,11 +337,15 @@ class PowerPlanStore:
         "use_uac_for_pow": False,
         "schedules": None,
         "display_eco_enabled": False,
+        "display_eco_auto_restore": True,
         "display_eco_delay_minutes": 2,
         "display_eco_drop_refresh_60hz": True,
         "display_eco_release_shell": True,
         "display_eco_restart_explorer": False,
         "display_eco_allow_gpu_reset": False,
+        "display_eco_turn_off_screen": True,
+        "process_eco_enabled": True,
+        "process_eco_exclude_names": "",
     }
 
     @staticmethod
@@ -1104,6 +1108,8 @@ class PowerPlanWorker(QThread):
                  set_active: Callable[[str], bool] = set_active_scheme_guid,
                  write_state: Optional[Callable[..., bool]] = None,
                  display_eco: Optional[Any] = None,
+                 process_eco: Optional[Any] = None,
+                 detect_build_proc: Optional[Callable[[], Optional[str]]] = None,
                  get_active_layout_name: Optional[Callable[[], str]] = None):
         super().__init__(parent)
         self.cfg = PowerPlanStore.load()
@@ -1115,6 +1121,19 @@ class PowerPlanWorker(QThread):
         self._last_runtime_write_mono: float = 0.0
         self._last_rule_name: str = ""
         self._low_since_mono: Optional[float] = None
+        self._eco_attempted_in_low: bool = False
+        self._build_guard_active: bool = False
+        self._last_proc_eco_sweep_mono: float = 0.0
+        if detect_build_proc is not None:
+            self._detect_build_proc = detect_build_proc
+        elif "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                from .process_eco_controller import detect_active_build_process
+                self._detect_build_proc = detect_active_build_process
+            except Exception:
+                self._detect_build_proc = lambda: None
+        else:
+            self._detect_build_proc = lambda: None
         self._display_eco_thread: Optional[threading.Thread] = None
         if display_eco is not None:
             self._display_eco = display_eco
@@ -1125,6 +1144,17 @@ class PowerPlanWorker(QThread):
                 on_log=self._emit_status_safe,
                 on_display_restored=self._emit_display_restored_safe,
             )
+        if process_eco is not None:
+            self._process_eco = process_eco
+        elif "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                from .process_eco_controller import ProcessEcoController
+                self._process_eco = ProcessEcoController(on_log=self._emit_status_safe)
+                self._process_eco.recover_stale_throttled()
+            except Exception:
+                self._process_eco = None
+        else:
+            self._process_eco = None
 
     def _emit_status_safe(self, msg: str):
         sig = getattr(self, "status_msg", None)
@@ -1203,10 +1233,16 @@ class PowerPlanWorker(QThread):
         if self.cfg.get("enabled") and self.cfg.get("restore_normal_on_exit", True):
             self._restore_normal()
         if (self.cfg.get("restore_normal_on_exit", True)
+                and self.cfg.get("display_eco_auto_restore", True)
                 and self._display_eco is not None
                 and self._display_eco.is_auto_switched_to_internal()):
             try:
                 self._display_eco.restore_dual_screen()
+            except Exception:
+                pass
+        if self._process_eco is not None and self._process_eco.is_active():
+            try:
+                self._process_eco.restore_all(reason="exit")
             except Exception:
                 pass
 
@@ -1240,6 +1276,27 @@ class PowerPlanWorker(QThread):
             idle_sec = max(idle_sec, 9999.0)
         target, want, rule_name = _pmb.decide_power_plan_target(cur_dt, cfg, idle_sec)
         want = (want or (normal if target == "normal" else low)).lower()
+        if target == "low":
+            build_proc = None
+            try:
+                build_proc = self._detect_build_proc()
+            except Exception:
+                build_proc = None
+            if build_proc:
+                target = "normal"
+                want = normal
+                rule_name = f"编译打包防降频:{build_proc}"
+                if not self._build_guard_active:
+                    self._build_guard_active = True
+                    self._emit_status_safe(
+                        f"🛠️ [编译守卫] 检测到活跃的打包/编译进程 ({build_proc})，保持高性能模式直至构建完成"
+                    )
+            elif self._build_guard_active:
+                self._build_guard_active = False
+                self._emit_status_safe("✅ [编译守卫] 打包/编译进程已结束，恢复自动节能策略")
+        elif self._build_guard_active:
+            self._build_guard_active = False
+            self._emit_status_safe("✅ [编译守卫] 打包/编译进程已结束，恢复自动节能策略")
         self._last_rule_name = rule_name or ""
 
         switched = None
@@ -1256,9 +1313,25 @@ class PowerPlanWorker(QThread):
                     self._low_since_mono = now_mono
                 if bool(cfg.get("display_eco_enabled", False)):
                     delay_sec = max(0, int(cfg.get("display_eco_delay_minutes", 2))) * 60.0
+                    in_rdp_active = (
+                        hasattr(self._display_eco, "is_in_remote_session")
+                        and self._display_eco.is_in_remote_session()
+                    )
+                    is_local = (
+                        self._display_eco.is_local_active_session()
+                        if hasattr(self._display_eco, "is_local_active_session")
+                        else not in_rdp_active
+                    )
+                    already_switched = self._display_eco.is_auto_switched_to_internal()
+                    should_enter = (
+                        (not in_rdp_active)
+                        and (not self._eco_attempted_in_low)
+                        and (not (is_local and already_switched))
+                    )
                     if ((now_mono - self._low_since_mono) >= delay_sec
-                            and not self._display_eco.is_auto_switched_to_internal()
+                            and should_enter
                             and self._display_eco.can_auto_switch(now_mono)):
+                        self._eco_attempted_in_low = True
                         cfg_snap = dict(cfg)
                         self._start_display_eco_async(
                             lambda: self._display_eco.enter_internal_eco(cfg_snap, manual=False),
@@ -1266,11 +1339,35 @@ class PowerPlanWorker(QThread):
                         )
             else:
                 self._low_since_mono = None
-                if self._display_eco.is_auto_switched_to_internal():
-                    self._start_display_eco_async(
-                        lambda: self._display_eco.restore_dual_screen(force=False),
-                        "DisplayEcoAutoRestore",
+                self._eco_attempted_in_low = False
+                if bool(cfg.get("display_eco_auto_restore", True)) and self._display_eco.is_auto_switched_to_internal():
+                    is_local = (
+                        self._display_eco.is_local_active_session()
+                        if hasattr(self._display_eco, "is_local_active_session")
+                        else not (
+                            hasattr(self._display_eco, "is_in_remote_session")
+                            and self._display_eco.is_in_remote_session()
+                        )
                     )
+                    if is_local or not getattr(self._display_eco, "_rdp_restore_deferred_logged", False):
+                        self._start_display_eco_async(
+                            lambda: self._display_eco.restore_dual_screen(force=False),
+                            "DisplayEcoAutoRestore",
+                        )
+
+        # 全局进程 EcoQoS 联动（进入节能降优先级+打破1ms时钟锁，唤醒/关闭自动还原）
+        if self._process_eco is not None:
+            proc_eco_on = bool(cfg.get("process_eco_enabled", True))
+            excludes = cfg.get("process_eco_exclude_names", "")
+            if target == "low" and proc_eco_on:
+                if not self._process_eco.is_active():
+                    self._process_eco.enter_eco_mode(exclude_names=excludes)
+                    self._last_proc_eco_sweep_mono = now_mono
+                elif (now_mono - self._last_proc_eco_sweep_mono) >= 60.0:
+                    self._process_eco.sweep_new_processes(exclude_names=excludes)
+                    self._last_proc_eco_sweep_mono = now_mono
+            elif self._process_eco.is_active():
+                self._process_eco.restore_all(reason="wake")
 
         return switched
 
@@ -1796,13 +1893,20 @@ if _HAS_QT:
             gl.addWidget(tip, 5, 0, 1, 4)
             lay_main.addWidget(g3, 1)
 
-            g4 = QGroupBox("④ 双屏节能与独显(dGPU)自动释放（方案 B）")
+            g4 = QGroupBox("④ 双屏节能、独显释放与进程 EcoQoS（方案 B）")
             v4 = QVBoxLayout(g4)
             v4.setContentsMargins(10, 10, 10, 10)
             v4.setSpacing(8)
             hd1 = QHBoxLayout()
-            self.chk_display_eco = QCheckBox("低功耗持续后自动切仅内屏并释放独显，唤醒自动恢复双屏与操盘布局")
-            hd1.addWidget(self.chk_display_eco, 1)
+            self.chk_display_eco = QCheckBox("低功耗持续后自动切仅内屏并释放独显")
+            hd1.addWidget(self.chk_display_eco)
+            self.chk_auto_restore_dual = QCheckBox("唤醒自动恢复双屏")
+            self.chk_auto_restore_dual.setToolTip(
+                "勾选后：动键鼠切回常规模式时自动恢复双屏与操盘布局；\n"
+                "取消勾选：临时使用电脑时保持单内屏不频繁切换，需要时可通过托盘右键「🖥️ 恢复双屏扩展显示」或下方按钮手动还原。"
+            )
+            hd1.addWidget(self.chk_auto_restore_dual)
+            hd1.addStretch(1)
             hd1.addWidget(QLabel("延迟(分)"))
             self.spn_display_eco_delay = QSpinBox()
             self.spn_display_eco_delay.setRange(0, 60)
@@ -1815,9 +1919,12 @@ if _HAS_QT:
             self.chk_release_shell = QCheckBox("释放无状态系统宿主")
             self.chk_release_shell.setToolTip("仅结束 SearchHost / StartMenuExperienceHost / TextInputHost / ShellExperienceHost，绝不强杀用户业务软件")
             self.chk_restart_explorer = QCheckBox("允许温和重启 explorer.exe")
+            self.chk_turn_off_screen = QCheckBox("完成后自动熄屏")
+            self.chk_turn_off_screen.setToolTip("自动切仅内屏并完成独显释放后立即关闭屏幕背光（仅自动闲置触发，手动测试不黑屏；动键鼠瞬间点亮恢复）")
             hd2.addWidget(self.chk_drop_60hz)
             hd2.addWidget(self.chk_release_shell)
             hd2.addWidget(self.chk_restart_explorer)
+            hd2.addWidget(self.chk_turn_off_screen)
             hd2.addStretch(1)
             v4.addLayout(hd2)
 
@@ -1828,6 +1935,15 @@ if _HAS_QT:
             self.lbl_reset_task.setStyleSheet("color:#94a3b8;")
             hd3.addWidget(self.lbl_reset_task)
             v4.addLayout(hd3)
+
+            self.chk_process_eco = QCheckBox(
+                "节能时自动将打开的程序切入 EcoQoS 效率模式（含通达信/同花顺/东方财富等，唤醒还原）"
+            )
+            self.chk_process_eco.setToolTip(
+                "进入低功耗待机后，对所有打开的非系统用户程序下发 Win11 原生 EcoQoS + 忽略 1ms 时钟请求 + IDLE 优先级；"
+                "动键鼠切回常规模式、关闭此项或退出管理器时自动恢复原优先级与默认性能。"
+            )
+            v4.addWidget(self.chk_process_eco)
 
             hd4 = QHBoxLayout()
             hd4.setSpacing(6)
@@ -1899,6 +2015,7 @@ if _HAS_QT:
             h2.addWidget(QLabel("低功耗时最大处理器状态(%)"))
             self.spn_maxcpu = QSpinBox()
             self.spn_maxcpu.setRange(5, 100)
+            self.spn_maxcpu.setToolTip("建议：多核 AMD 笔记本可设为 25%~35% 以压低非交易时段待机功耗")
             h2.addWidget(self.spn_maxcpu)
             b_create = QPushButton("🛠 创建/更新低功耗计划")
             b_create.clicked.connect(self._do_create_low)
@@ -1981,11 +2098,14 @@ if _HAS_QT:
             self.chk_ignore_external.setChecked(bool(self.cfg.get("ignore_external_plan_switch", True)))
             self.chk_uac.setChecked(bool(self.cfg.get("use_uac_for_pow", False)))
             self.chk_display_eco.setChecked(bool(self.cfg.get("display_eco_enabled", False)))
+            self.chk_auto_restore_dual.setChecked(bool(self.cfg.get("display_eco_auto_restore", True)))
             self.spn_display_eco_delay.setValue(int(self.cfg.get("display_eco_delay_minutes", 2)))
             self.chk_drop_60hz.setChecked(bool(self.cfg.get("display_eco_drop_refresh_60hz", True)))
             self.chk_release_shell.setChecked(bool(self.cfg.get("display_eco_release_shell", True)))
             self.chk_restart_explorer.setChecked(bool(self.cfg.get("display_eco_restart_explorer", False)))
+            self.chk_turn_off_screen.setChecked(bool(self.cfg.get("display_eco_turn_off_screen", True)))
             self.chk_allow_gpu_reset.setChecked(bool(self.cfg.get("display_eco_allow_gpu_reset", False)))
+            self.chk_process_eco.setChecked(bool(self.cfg.get("process_eco_enabled", True)))
             self._refresh_reset_task_ui()
             self._refresh_eco_status_ui()
             self._refresh_conservation_ui()
@@ -2241,8 +2361,12 @@ if _HAS_QT:
                 act = st.get("last_action") or "无"
                 act_map = {"switched_internal": "已自动切内屏", "restored_extend": "已恢复双屏"}
                 act_cn = act_map.get(act, act)
+                peco_txt = "常规"
+                peco = getattr(self.worker, "_process_eco", None) if self.worker is not None else None
+                if peco is not None and peco.is_active():
+                    peco_txt = f"节能中({peco.tracked_count()}个)"
                 self.lbl_eco_status.setText(
-                    f"当前显示: {disp_txt}  |  独显状态: {gpu_txt}  |  上次动作: {act_cn}"
+                    f"当前显示: {disp_txt}  |  独显状态: {gpu_txt}  |  上次动作: {act_cn}  |  进程Eco: {peco_txt}"
                 )
                 if gpu_txt == "D3":
                     self.lbl_eco_status.setStyleSheet("color:#4ade80;padding-top:2px;")
@@ -2388,11 +2512,14 @@ if _HAS_QT:
                 "ignore_external_plan_switch": self.chk_ignore_external.isChecked(),
                 "use_uac_for_pow": self.chk_uac.isChecked(),
                 "display_eco_enabled": self.chk_display_eco.isChecked(),
+                "display_eco_auto_restore": self.chk_auto_restore_dual.isChecked(),
                 "display_eco_delay_minutes": self.spn_display_eco_delay.value(),
                 "display_eco_drop_refresh_60hz": self.chk_drop_60hz.isChecked(),
                 "display_eco_release_shell": self.chk_release_shell.isChecked(),
                 "display_eco_restart_explorer": self.chk_restart_explorer.isChecked(),
+                "display_eco_turn_off_screen": self.chk_turn_off_screen.isChecked(),
                 "display_eco_allow_gpu_reset": self.chk_allow_gpu_reset.isChecked(),
+                "process_eco_enabled": self.chk_process_eco.isChecked(),
                 "schedules": [_pmb.normalize_rule(r, idx=i) for i, r in enumerate(self._schedules)],
             })
             if first_normal is not None:
@@ -2412,6 +2539,11 @@ if _HAS_QT:
                 _pmb.invalidate_power_mode_cache()
                 if self.worker:
                     self.worker.update_config(self.cfg)
+                    if not self.cfg.get("process_eco_enabled", True):
+                        peco = getattr(self.worker, "_process_eco", None)
+                        if peco is not None and peco.is_active():
+                            peco.restore_all(reason="disabled")
+                self._refresh_eco_status_ui()
                 self._update_schedule_preview()
                 self._log("✅ 已保存并应用（TK / ATS 将自动同步最新策略）")
             else:

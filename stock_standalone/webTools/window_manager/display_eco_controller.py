@@ -852,6 +852,59 @@ def _query_display_paths(flags: int) -> List[_DISPLAYCONFIG_PATH_INFO]:
     return list(paths[: num_paths.value])
 
 
+def turn_off_monitor() -> bool:
+    """非阻塞关闭显示器背光（SC_MONITORPOWER = 2），动键鼠即可瞬间点亮。"""
+    if os.name != "nt":
+        return False
+    try:
+        # HWND_BROADCAST=0xFFFF, WM_SYSCOMMAND=0x0112, SC_MONITORPOWER=0xF170, POWER_OFF=2
+        return bool(ctypes.windll.user32.PostMessageW(0xFFFF, 0x0112, 0xF170, 2))
+    except Exception:
+        return False
+
+
+def get_session_state() -> str:
+    """精准检测当前 Windows 会话三态：'local_active' | 'rdp_active' | 'disconnected'。"""
+    if os.name != "nt":
+        return "local_active"
+    try:
+        wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+        wts.WTSQuerySessionInformationW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        wts.WTSQuerySessionInformationW.restype = wintypes.BOOL
+        wts.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        wts.WTSFreeMemory.restype = None
+
+        buf = ctypes.c_void_p()
+        sz = wintypes.DWORD(0)
+        # WTS_CURRENT_SERVER_HANDLE=0, WTS_CURRENT_SESSION=0xFFFFFFFF, WTSConnectState=8
+        ok = bool(wts.WTSQuerySessionInformationW(None, 0xFFFFFFFF, 8, ctypes.byref(buf), ctypes.byref(sz)))
+        conn_state = -1
+        if ok and buf.value:
+            try:
+                conn_state = int(ctypes.cast(buf, ctypes.POINTER(ctypes.c_int)).contents.value)
+            finally:
+                wts.WTSFreeMemory(buf)
+        # WTSDisconnected = 4（RDP 已断开或会话切换过渡态）
+        if conn_state == 4:
+            return "disconnected"
+        if bool(ctypes.windll.user32.GetSystemMetrics(0x1000)):
+            return "rdp_active"
+        return "local_active"
+    except Exception:
+        return "local_active"
+
+
+def is_remote_session() -> bool:
+    """检测当前是否处于活跃的 Windows 远程桌面（RDP）会话。"""
+    return get_session_state() == "rdp_active"
+
+
 def query_display_topology() -> Dict[str, Any]:
     """检测当前活跃屏幕数与外接显示器物理在位状态。"""
     if os.name != "nt":
@@ -1234,7 +1287,8 @@ def register_reset_dgpu_task(
     inst_id = instance_id or find_nvidia_dgpu_instance_id()
     if not inst_id or not validate_nvidia_instance_id(inst_id):
         return False, f"未检测到合法的 NVIDIA 独显实例 ID: {inst_id or '空'}"
-    tr_cmd = f'pnputil.exe /restart-device "{inst_id}"'
+    # 使用 Windows 11 原生 conhost.exe --headless 无窗宿主运行 pnputil，保留当前用户权限免管理员 /Run 同时 0 黑框
+    tr_cmd = f'conhost.exe --headless pnputil.exe /restart-device "{inst_id}"'
     params = (
         f'/Create /TN "{RESET_DGPU_TASK_NAME}" '
         f'/TR "{tr_cmd.replace(chr(34), chr(92) + chr(34))}" '
@@ -1246,7 +1300,10 @@ def register_reset_dgpu_task(
         else:
             rc = int(ctypes.windll.shell32.ShellExecuteW(None, "runas", "schtasks.exe", params, None, 0))
         if rc > 32:
-            return True, f"已请求 UAC 注册免弹窗任务「{RESET_DGPU_TASK_NAME}」（目标: {inst_id}），请确认弹窗并稍后查看状态。"
+            return True, (
+                f"已请求 UAC 注册无窗免弹窗任务「{RESET_DGPU_TASK_NAME}」（conhost --headless，目标: {inst_id}），"
+                "请确认弹窗并稍后查看状态。"
+            )
         return False, f"UAC 注册取消或失败 (返回码 {rc})"
     except Exception as exc:
         return False, f"注册计划任务异常: {exc}"
@@ -1327,6 +1384,9 @@ class DisplayEcoController:
         get_refresh_fn: Optional[Callable[[str], Optional[int]]] = None,
         set_refresh_fn: Optional[Callable[[str, int], bool]] = None,
         get_active_layout_name_fn: Optional[Callable[[], str]] = None,
+        get_session_state_fn: Optional[Callable[[], str]] = None,
+        is_remote_session_fn: Optional[Callable[[], bool]] = None,
+        turn_off_monitor_fn: Optional[Callable[[], bool]] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
         monotonic_fn: Optional[Callable[[], float]] = None,
         on_log: Optional[Callable[[str], None]] = None,
@@ -1346,6 +1406,13 @@ class DisplayEcoController:
         self._get_refresh = get_refresh_fn or get_display_refresh_rate
         self._set_refresh = set_refresh_fn or set_display_refresh_rate
         self._get_active_layout_name = get_active_layout_name_fn
+        if get_session_state_fn is not None:
+            self._get_session_state = get_session_state_fn
+        elif is_remote_session_fn is not None:
+            self._get_session_state = lambda: "rdp_active" if is_remote_session_fn() else "local_active"
+        else:
+            self._get_session_state = get_session_state
+        self._turn_off_monitor = turn_off_monitor_fn or turn_off_monitor
         self._custom_sleep_fn = sleep_fn
         self._sleep = sleep_fn or time.sleep
         self._monotonic = monotonic_fn or time.monotonic
@@ -1355,6 +1422,42 @@ class DisplayEcoController:
         self._cancel_eco_event = threading.Event()
         self._synthetic_input_until_mono: float = 0.0
         self._last_switch_mono: float = -1e9
+        self._rdp_restore_deferred_logged: bool = False
+
+    def get_session_state(self) -> str:
+        try:
+            st = str(self._get_session_state() or "local_active").strip().lower()
+            return st if st in ("local_active", "rdp_active", "disconnected") else "local_active"
+        except Exception:
+            return "local_active"
+
+    def is_in_remote_session(self) -> bool:
+        return self.get_session_state() == "rdp_active"
+
+    def is_local_active_session(self) -> bool:
+        return self.get_session_state() == "local_active"
+
+    def _maybe_turn_off_monitor(self, cfg: Dict[str, Any], *, manual: bool) -> bool:
+        """仅在自动闲置节能（非手动测试、非 RDP、未被唤醒中断）完成后关闭屏幕背光。"""
+        if manual:
+            return False
+        if not bool(cfg.get("display_eco_turn_off_screen", True)):
+            return False
+        if self.is_in_remote_session():
+            return False
+        if self._cancel_eco_event.is_set():
+            return False
+        self._synthetic_input_until_mono = max(
+            self._synthetic_input_until_mono, self._monotonic() + 3.0
+        )
+        ok = False
+        try:
+            ok = bool(self._turn_off_monitor())
+        except Exception:
+            ok = False
+        if ok:
+            self._log("🌑 [双屏节能] 已自动关闭显示器背光（动键鼠立即点亮并恢复双屏）")
+        return ok
 
     def _wait_interruptible(self, seconds: float) -> bool:
         """可被 restore_dual_screen() 立即中断的等待；返回 True 表示被唤醒中断。"""
@@ -1434,14 +1537,145 @@ class DisplayEcoController:
     def is_auto_switched_to_internal(self) -> bool:
         return bool(DisplayEcoStateStore.load(path=self._state_path).get("auto_switched_to_internal", False))
 
+    def _escalate_dgpu_release(
+        self,
+        cfg: Dict[str, Any],
+        state: Dict[str, Any],
+        *,
+        manual: bool,
+        prefix_label: str = "双屏节能",
+        action_verb: str = "已切仅内屏",
+    ) -> Tuple[bool, str]:
+        """第 2 层（释放系统宿主）→ 第 3 层（可选 WDDM 软复位）→ 6s~16s 分段零唤醒轮询。"""
+        dgpu_state = str(state.get("last_dgpu_state") or "unknown")
+
+        # 仍停在 D0 → 第 2 层温和释放无状态系统宿主
+        if bool(cfg.get("display_eco_release_shell", True)):
+            diag = self._get_inspect_dgpu()
+            procs = diag.get("processes") or [] if isinstance(diag, dict) else []
+            if procs:
+                rel = self._release_shell(
+                    procs,
+                    allow_restart_explorer=bool(cfg.get("display_eco_restart_explorer", False)),
+                )
+                if rel.get("explorer_restarted"):
+                    self._synthetic_input_until_mono = max(
+                        self._synthetic_input_until_mono, self._monotonic() + 6.0
+                    )
+                if rel.get("killed") or rel.get("explorer_restarted"):
+                    self._log(
+                        f"🧹 [{prefix_label}] 已温和释放外壳进程: killed={rel.get('killed')}, "
+                        f"explorer_restarted={rel.get('explorer_restarted')}"
+                    )
+                if self._wait_interruptible(4.0):
+                    self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，中止后续独显释放步骤")
+                    return False, "已被唤醒中断"
+                dgpu = self._get_dgpu_state()
+                dgpu_state = str(dgpu.get("state", "unknown"))
+                state["last_dgpu_state"] = dgpu_state
+                if dgpu_state == "D3":
+                    state["last_dgpu_checked_at"] = time.time()
+                    state["last_dgpu_holders"] = []
+                    DisplayEcoStateStore.save(state, path=self._state_path)
+                    self._log(f"✅ [{prefix_label}] 释放系统外壳后，RTX 独显已进入 D3 休眠")
+                    self._maybe_turn_off_monitor(cfg, manual=manual)
+                    return True, "释放外壳后独显进入 D3 休眠"
+
+        # 仍停在 D0 → 第 3 层可选 WDDM 软复位
+        layer3_note = "未启用第3层软复位"
+        if bool(cfg.get("display_eco_allow_gpu_reset", False)):
+            if self._is_admin() or self._is_task_registered():
+                self._synthetic_input_until_mono = max(
+                    self._synthetic_input_until_mono, self._monotonic() + 6.0
+                )
+                ok_rst, rst_msg = self._run_reset_task()
+                self._log(("🔄 " if ok_rst else "⚠️ ") + f"[{prefix_label}] 第3层独显软复位: {rst_msg}")
+                if ok_rst:
+                    polled_state, waited = self._poll_dgpu_for_d3(
+                        first_wait_sec=6.0, total_wait_sec=16.0, interval_sec=2.0
+                    )
+                    if polled_state is None:
+                        self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，跳过后续状态轮询")
+                        return False, "已被唤醒中断"
+                    dgpu_state = polled_state
+                    state["last_dgpu_state"] = dgpu_state
+                    state["last_dgpu_checked_at"] = time.time()
+                    if dgpu_state == "D3":
+                        state["last_dgpu_holders"] = []
+                        DisplayEcoStateStore.save(state, path=self._state_path)
+                        self._log(
+                            f"✅ [{prefix_label}] WDDM 软复位完成（等待 {waited:.0f}s），RTX 独显已进入 D3（0W 休眠）"
+                        )
+                        self._maybe_turn_off_monitor(cfg, manual=manual)
+                        return True, "软复位后独显进入 D3 休眠"
+
+                    diag_after = self._get_inspect_dgpu()
+                    procs_after = diag_after.get("processes") or [] if isinstance(diag_after, dict) else []
+                    summary_after = str(diag_after.get("gpu_summary") or "").strip() if isinstance(diag_after, dict) else ""
+                    state["last_dgpu_holders"] = list(procs_after[:12])
+                    DisplayEcoStateStore.save(state, path=self._state_path)
+                    summary_part = f"（{summary_after}）" if summary_after else ""
+                    if procs_after:
+                        shown = ", ".join(str(p) for p in procs_after[:8])
+                        if len(procs_after) > 8:
+                            shown += " ..."
+                        holder_part = f"残留占用({len(procs_after)}): {shown}"
+                    else:
+                        holder_part = "无活跃进程，可能由驱动/外接链路保持"
+                    self._log(
+                        f"⚠️ [{prefix_label}] WDDM 软复位后等待 {waited:.0f}s 独显仍停留在 {dgpu_state}{summary_part}；{holder_part}"
+                    )
+                    self._maybe_turn_off_monitor(cfg, manual=manual)
+                    return True, f"{action_verb}并执行软复位，当前独显状态: {dgpu_state}"
+                layer3_note = f"第3层软复位失败: {rst_msg}"
+            else:
+                layer3_note = f"未注册第3层软复位任务「{RESET_DGPU_TASK_NAME}」"
+                self._log(f"ℹ️ [{prefix_label}] 尚未注册免弹窗复位任务「{RESET_DGPU_TASK_NAME}」，请在电源计划面板一键注册")
+
+        state["last_dgpu_checked_at"] = time.time()
+        DisplayEcoStateStore.save(state, path=self._state_path)
+        if dgpu_state != "D3":
+            self._log(f"⚠️ [{prefix_label}] {action_verb}，但独显仍停留在 {dgpu_state}（{layer3_note}）")
+        self._maybe_turn_off_monitor(cfg, manual=manual)
+        return True, f"{action_verb}，当前独显状态: {dgpu_state}"
+
     def enter_internal_eco(self, cfg: Dict[str, Any], *, manual: bool = False) -> Tuple[bool, str]:
         if not self._op_lock.acquire(blocking=False):
             return False, "已有切屏/独显释放任务正在执行"
         try:
             self._cancel_eco_event.clear()
+            self._rdp_restore_deferred_logged = False
             now_mono = self._monotonic()
+            sess = self.get_session_state()
+            if not manual and sess == "rdp_active":
+                return False, "当前处于远程桌面(RDP)活跃会话，跳过物理屏切换"
             if not manual and not self.can_auto_switch(now_mono):
                 return False, "切屏冷却中，暂缓执行"
+
+            # RDP 已断开无人操作：不改动物理屏拓扑/恢复标记，直接释放独显压回 D3
+            if not manual and sess == "disconnected":
+                self._last_switch_mono = now_mono
+                dgpu = self._get_dgpu_state()
+                dgpu_state = str(dgpu.get("state", "unknown"))
+                state = DisplayEcoStateStore.load(path=self._state_path)
+                state["last_dgpu_state"] = dgpu_state
+                state["last_dgpu_checked_at"] = time.time()
+                if dgpu_state == "D3":
+                    state["last_dgpu_holders"] = []
+                    DisplayEcoStateStore.save(state, path=self._state_path)
+                    self._log("✅ [双屏节能/RDP断开态] RTX 独显已处于 D3（0W 休眠）")
+                    self._maybe_turn_off_monitor(cfg, manual=False)
+                    return True, "RDP 断开态下独显已处于 D3 休眠"
+                state["last_action"] = "released_dgpu_disconnected"
+                DisplayEcoStateStore.save(state, path=self._state_path)
+                self._log(f"🌙 [双屏节能/RDP断开态] 检测到独显停留在 {dgpu_state}，开始释放占用并尝试进入 D3...")
+                return self._escalate_dgpu_release(
+                    cfg,
+                    state,
+                    manual=False,
+                    prefix_label="双屏节能/RDP断开态",
+                    action_verb="RDP断开态已执行释放",
+                )
 
             topo = self._query_topology()
             active_cnt = int(topo.get("active_count", 1) or 1)
@@ -1504,93 +1738,16 @@ class DisplayEcoController:
                 state["last_dgpu_holders"] = []
                 DisplayEcoStateStore.save(state, path=self._state_path)
                 self._log("✅ [双屏节能] RTX 独显已自动进入 D3（0W 休眠）")
+                self._maybe_turn_off_monitor(cfg, manual=manual)
                 return True, "已切仅内屏且独显进入 D3 休眠"
 
-            # 仍停在 D0 → 第 2 层温和释放无状态系统宿主
-            if bool(cfg.get("display_eco_release_shell", True)):
-                diag = self._get_inspect_dgpu()
-                procs = diag.get("processes") or [] if isinstance(diag, dict) else []
-                if procs:
-                    rel = self._release_shell(
-                        procs,
-                        allow_restart_explorer=bool(cfg.get("display_eco_restart_explorer", False)),
-                    )
-                    if rel.get("explorer_restarted"):
-                        self._synthetic_input_until_mono = max(
-                            self._synthetic_input_until_mono, self._monotonic() + 6.0
-                        )
-                    if rel.get("killed") or rel.get("explorer_restarted"):
-                        self._log(
-                            f"🧹 [双屏节能] 已温和释放外壳进程: killed={rel.get('killed')}, "
-                            f"explorer_restarted={rel.get('explorer_restarted')}"
-                        )
-                    if self._wait_interruptible(4.0):
-                        self._log("⚡ [双屏节能] 检测到唤醒恢复，中止后续独显释放步骤")
-                        return False, "已被唤醒中断"
-                    dgpu = self._get_dgpu_state()
-                    dgpu_state = str(dgpu.get("state", "unknown"))
-                    state["last_dgpu_state"] = dgpu_state
-                    if dgpu_state == "D3":
-                        state["last_dgpu_checked_at"] = time.time()
-                        state["last_dgpu_holders"] = []
-                        DisplayEcoStateStore.save(state, path=self._state_path)
-                        self._log("✅ [双屏节能] 释放系统外壳后，RTX 独显已进入 D3 休眠")
-                        return True, "释放外壳后独显进入 D3 休眠"
-
-            # 仍停在 D0 → 第 3 层可选 WDDM 软复位
-            layer3_note = "未启用第3层软复位"
-            if bool(cfg.get("display_eco_allow_gpu_reset", False)):
-                if self._is_admin() or self._is_task_registered():
-                    self._synthetic_input_until_mono = max(
-                        self._synthetic_input_until_mono, self._monotonic() + 6.0
-                    )
-                    ok_rst, rst_msg = self._run_reset_task()
-                    self._log(("🔄 " if ok_rst else "⚠️ ") + f"[双屏节能] 第3层独显软复位: {rst_msg}")
-                    if ok_rst:
-                        polled_state, waited = self._poll_dgpu_for_d3(
-                            first_wait_sec=6.0, total_wait_sec=16.0, interval_sec=2.0
-                        )
-                        if polled_state is None:
-                            self._log("⚡ [双屏节能] 检测到唤醒恢复，跳过后续状态轮询")
-                            return False, "已被唤醒中断"
-                        dgpu_state = polled_state
-                        state["last_dgpu_state"] = dgpu_state
-                        state["last_dgpu_checked_at"] = time.time()
-                        if dgpu_state == "D3":
-                            state["last_dgpu_holders"] = []
-                            DisplayEcoStateStore.save(state, path=self._state_path)
-                            self._log(
-                                f"✅ [双屏节能] WDDM 软复位完成（等待 {waited:.0f}s），RTX 独显已进入 D3（0W 休眠）"
-                            )
-                            return True, "软复位后独显进入 D3 休眠"
-
-                        diag_after = self._get_inspect_dgpu()
-                        procs_after = diag_after.get("processes") or [] if isinstance(diag_after, dict) else []
-                        summary_after = str(diag_after.get("gpu_summary") or "").strip() if isinstance(diag_after, dict) else ""
-                        state["last_dgpu_holders"] = list(procs_after[:12])
-                        DisplayEcoStateStore.save(state, path=self._state_path)
-                        summary_part = f"（{summary_after}）" if summary_after else ""
-                        if procs_after:
-                            shown = ", ".join(str(p) for p in procs_after[:8])
-                            if len(procs_after) > 8:
-                                shown += " ..."
-                            holder_part = f"残留占用({len(procs_after)}): {shown}"
-                        else:
-                            holder_part = "无活跃进程，可能由驱动/外接链路保持"
-                        self._log(
-                            f"⚠️ [双屏节能] WDDM 软复位后等待 {waited:.0f}s 独显仍停留在 {dgpu_state}{summary_part}；{holder_part}"
-                        )
-                        return True, f"已切仅内屏并执行软复位，当前独显状态: {dgpu_state}"
-                    layer3_note = f"第3层软复位失败: {rst_msg}"
-                else:
-                    layer3_note = f"未注册第3层软复位任务「{RESET_DGPU_TASK_NAME}」"
-                    self._log(f"ℹ️ [双屏节能] 尚未注册免弹窗复位任务「{RESET_DGPU_TASK_NAME}」，请在电源计划面板一键注册")
-
-            state["last_dgpu_checked_at"] = time.time()
-            DisplayEcoStateStore.save(state, path=self._state_path)
-            if dgpu_state != "D3":
-                self._log(f"⚠️ [双屏节能] 已切仅内屏，但独显仍停留在 {dgpu_state}（{layer3_note}）")
-            return True, f"已切仅内屏，当前独显状态: {dgpu_state}"
+            return self._escalate_dgpu_release(
+                cfg,
+                state,
+                manual=manual,
+                prefix_label="双屏节能",
+                action_verb="已切仅内屏",
+            )
         finally:
             self._op_lock.release()
 
@@ -1604,8 +1761,19 @@ class DisplayEcoController:
             if not force and not state.get("auto_switched_to_internal", False):
                 return False, "非管理器自动切换的仅内屏状态，无需自动恢复"
 
+            sess = self.get_session_state()
+            if not force and sess != "local_active":
+                if not self._rdp_restore_deferred_logged:
+                    self._rdp_restore_deferred_logged = True
+                    self._log(
+                        f"ℹ️ [双屏节能] 当前处于非本地控制台态({sess})，暂缓恢复物理双屏（本地登录后自动恢复）"
+                    )
+                return False, f"当前处于非本地控制台态({sess})，暂缓恢复双屏"
+            self._rdp_restore_deferred_logged = False
+
             topo = self._query_topology()
-            if not force and not topo.get("has_external_connected", False):
+            last_dgpu = str(state.get("last_dgpu_state") or "").upper()
+            if not force and not topo.get("has_external_connected", False) and last_dgpu != "D3":
                 DisplayEcoStateStore.clear_switched_flag(path=self._state_path)
                 self._log("ℹ️ [双屏节能] 外接显示器已断开，保持仅内屏")
                 return False, "外接显示器已断开，保持仅内屏"
@@ -1614,6 +1782,33 @@ class DisplayEcoController:
             if not ok_sw:
                 self._log(f"❌ [双屏节能] 恢复扩展双屏失败: {sw_msg}")
                 return False, sw_msg
+
+            # 强制复检后置会话与拓扑，杜绝 D3 唤醒延迟或 RDP 接入竞态误清 auto_switched_to_internal
+            self._sleep(1.8)
+            if not force and not self.is_local_active_session():
+                self._rdp_restore_deferred_logged = True
+                self._log("ℹ️ [双屏节能] 恢复期间会话切离本地控制台，已保留待恢复标记")
+                return False, "恢复期间会话切离本地控制台，已保留待恢复标记"
+
+            post_topo = self._query_topology()
+            if not force and int(post_topo.get("active_count", 1) or 1) < 2:
+                # 独显刚从 D3Cold 唤醒时首帧可能尚未点亮第二屏，重试一次
+                self._sleep(1.2)
+                if not self.is_local_active_session():
+                    self._rdp_restore_deferred_logged = True
+                    self._log("ℹ️ [双屏节能] 恢复重试前会话切离本地控制台，已保留待恢复标记")
+                    return False, "恢复期间会话切离本地控制台，已保留待恢复标记"
+                self._switch_topology("extend")
+                self._sleep(1.0)
+                post_topo = self._query_topology()
+
+            if not force and int(post_topo.get("active_count", 1) or 1) < 2:
+                if not post_topo.get("has_external_connected", False):
+                    DisplayEcoStateStore.clear_switched_flag(path=self._state_path)
+                    self._log("ℹ️ [双屏节能] 确认外接显示器已断开，保持仅内屏")
+                    return False, "外接显示器已断开，保持仅内屏"
+                self._log("⚠️ [双屏节能] 外接屏在位但暂未点亮双屏，保留恢复标记待下次重试")
+                return False, "外接屏在位但暂未点亮双屏，已保留待恢复标记"
 
             saved_hz = int(state.get("saved_internal_hz", 0) or 0)
             saved_dev = str(state.get("saved_internal_device") or DEFAULT_INTERNAL_DEVICE)
@@ -1627,7 +1822,6 @@ class DisplayEcoController:
             DisplayEcoStateStore.save(state, path=self._state_path)
             self._log("☀️ [双屏节能] 已自动恢复扩展双屏显示")
 
-            self._sleep(1.8)
             if saved_hz > 60:
                 if self._set_refresh(saved_dev, saved_hz):
                     self._log(f"🖥️ [双屏节能] 内屏刷新率已还原至 {saved_hz}Hz")

@@ -155,6 +155,8 @@ def _make_controller(td, **over):
         restore_topology_fn=lambda fp: events.append(("restore_topo", fp)) or (True, "ok"),
         get_refresh_fn=lambda dev: 240,
         set_refresh_fn=lambda dev, hz: events.append(("set_hz", dev, hz)) or True,
+        is_remote_session_fn=lambda: False,
+        turn_off_monitor_fn=lambda: events.append(("screen_off",)) or True,
         sleep_fn=lambda s: None,
         monotonic_fn=lambda: 1000.0,
         on_log=log_msgs.append,
@@ -589,3 +591,242 @@ def test_pin_apps_skips_ephemeral_unpack_and_dedups_short_path():
     assert res["pinned"] == [cached_nuitka_exe]
     assert len(reg.store) == 1
     assert (dec._USER_GPU_PREFS_SUBKEY, cached_nuitka_exe) in reg.store
+
+
+def test_rdp_session_skips_auto_switch_and_preserves_restore_flag():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        dec.DisplayEcoStateStore.save({
+            "auto_switched_to_internal": True,
+            "last_dgpu_state": "D3",
+        }, path=sp)
+        in_rdp = [True]
+        ctrl, events, logs, _ = _make_controller(
+            td,
+            is_remote_session_fn=lambda: in_rdp[0],
+        )
+        ok_enter, msg_enter = ctrl.enter_internal_eco({}, manual=False)
+        assert ok_enter is False
+        assert "RDP" in msg_enter
+        assert ("switch", "internal") not in events
+
+        ok_rest, msg_rest = ctrl.restore_dual_screen(force=False)
+        assert ok_rest is False
+        assert "rdp" in msg_rest.lower()
+        assert ("switch", "extend") not in events
+        # 连续重复调用只记录一次日志，防止每 5s 刷屏
+        ok_rest2, _ = ctrl.restore_dual_screen(force=False)
+        assert ok_rest2 is False
+        assert sum(1 for line in logs if "rdp" in line.lower()) == 1
+        # RDP 暂缓恢复绝不能清除 auto_switched_to_internal 标记
+        assert dec.DisplayEcoStateStore.load(path=sp)["auto_switched_to_internal"] is True
+
+        # 切回本地桌面后立即顺利恢复双屏并清除标记
+        in_rdp[0] = False
+        ok_local, _ = ctrl.restore_dual_screen(force=False)
+        assert ok_local is True
+        assert ("switch", "extend") in events
+        assert dec.DisplayEcoStateStore.load(path=sp)["auto_switched_to_internal"] is False
+
+
+def test_register_reset_dgpu_task_uses_headless_conhost():
+    captured = {}
+
+    def _fake_elevate(exe, params):
+        captured["exe"] = exe
+        captured["params"] = params
+        return 42
+
+    inst_id = r"PCI\VEN_10DE&DEV_28E0&SUBSYS_3C5117AA&REV_A1\4&D0BDF66&0&0009"
+    ok, msg = dec.register_reset_dgpu_task(instance_id=inst_id, elevate_fn=_fake_elevate)
+    assert ok is True
+    assert captured["exe"] == "schtasks.exe"
+    assert "conhost.exe --headless pnputil.exe /restart-device" in captured["params"]
+    assert "conhost --headless" in msg
+
+
+def test_auto_turn_off_monitor_only_on_auto_non_rdp_eco():
+    # 1. 自动闲置切内屏 + 默认开启 -> 自动熄屏
+    with tempfile.TemporaryDirectory() as td:
+        ctrl, events, logs, _ = _make_controller(td)
+        ok, _ = ctrl.enter_internal_eco({"display_eco_turn_off_screen": True}, manual=False)
+        assert ok is True
+        assert ("screen_off",) in events
+        assert any("已自动关闭显示器背光" in line for line in logs)
+
+    # 2. 手动测试 (manual=True) -> 不黑屏
+    with tempfile.TemporaryDirectory() as td:
+        ctrl, events, _, _ = _make_controller(td)
+        ok, _ = ctrl.enter_internal_eco({"display_eco_turn_off_screen": True}, manual=True)
+        assert ok is True
+        assert ("screen_off",) not in events
+
+    # 3. 显式关闭开关 -> 不熄屏
+    with tempfile.TemporaryDirectory() as td:
+        ctrl, events, _, _ = _make_controller(td)
+        ok, _ = ctrl.enter_internal_eco({"display_eco_turn_off_screen": False}, manual=False)
+        assert ok is True
+        assert ("screen_off",) not in events
+
+
+def test_restore_dual_screen_wakes_d3_dgpu_on_local_console():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        dec.DisplayEcoStateStore.save({
+            "auto_switched_to_internal": True,
+            "last_dgpu_state": "D3",
+            "saved_internal_device": dec.DEFAULT_INTERNAL_DEVICE,
+            "saved_internal_hz": 240,
+        }, path=sp)
+        topo_seq = iter([
+            {"active_count": 1, "has_external_connected": False},  # D3 休眠时读不到外接屏
+            {"active_count": 2, "has_external_connected": True},   # 唤醒并 extend 后复检成功
+        ])
+        ctrl, events, _, _ = _make_controller(
+            td,
+            is_remote_session_fn=lambda: False,
+            query_topology_fn=lambda: next(topo_seq, {"active_count": 2, "has_external_connected": True}),
+        )
+        ok, _ = ctrl.restore_dual_screen(force=False)
+        assert ok is True
+        assert ("switch", "extend") in events
+        assert ("set_hz", dec.DEFAULT_INTERNAL_DEVICE, 240) in events
+        assert dec.DisplayEcoStateStore.load(path=sp)["auto_switched_to_internal"] is False
+
+
+def test_disconnected_rdp_session_releases_dgpu_without_losing_restore_flag():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        dec.DisplayEcoStateStore.save({
+            "auto_switched_to_internal": True,
+            "last_dgpu_state": "D0",
+        }, path=sp)
+        states = iter([
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D3", "sleeping": True},
+        ])
+        ctrl, events, logs, _ = _make_controller(
+            td,
+            get_session_state_fn=lambda: "disconnected",
+            get_dgpu_state_fn=lambda: next(states, {"available": True, "state": "D3", "sleeping": True}),
+            inspect_dgpu_fn=lambda: events.append(("inspect",)) or {"available": True, "processes": ["explorer.exe(100)"]},
+        )
+        ok, msg = ctrl.enter_internal_eco({"display_eco_release_shell": True, "display_eco_restart_explorer": True}, manual=False)
+        assert ok is True
+        assert "D3" in msg
+        assert ("switch", "internal") not in events  # 不改动物理显示拓扑
+        assert ("inspect",) in events
+        assert any(e[0] == "release" for e in events)
+        assert ("screen_off",) in events
+        st = dec.DisplayEcoStateStore.load(path=sp)
+        assert st["auto_switched_to_internal"] is True  # 保留原恢复标记
+        assert st["last_dgpu_state"] == "D3"
+        assert any("RDP断开态" in line for line in logs)
+
+
+def test_restore_deferred_during_disconnected_transition_then_recovers_on_local_login():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        dec.DisplayEcoStateStore.save({
+            "auto_switched_to_internal": True,
+            "last_dgpu_state": "D3",
+        }, path=sp)
+        sess = ["disconnected"]
+        ctrl, events, logs, _ = _make_controller(
+            td,
+            get_session_state_fn=lambda: sess[0],
+        )
+        ok1, msg1 = ctrl.restore_dual_screen(force=False)
+        assert ok1 is False
+        assert "disconnected" in msg1
+        assert ("switch", "extend") not in events
+        assert dec.DisplayEcoStateStore.load(path=sp)["auto_switched_to_internal"] is True
+
+        sess[0] = "local_active"
+        ok2, _ = ctrl.restore_dual_screen(force=False)
+        assert ok2 is True
+        assert ("switch", "extend") in events
+        assert dec.DisplayEcoStateStore.load(path=sp)["auto_switched_to_internal"] is False
+
+
+def test_restore_verifies_post_topology_and_retries_once_after_d3_wake():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        dec.DisplayEcoStateStore.save({
+            "auto_switched_to_internal": True,
+            "last_dgpu_state": "D3",
+        }, path=sp)
+        topo_seq = iter([
+            {"active_count": 1, "has_external_connected": False},  # 初始 D3 遮蔽
+            {"active_count": 1, "has_external_connected": True},   # 首次 extend 后尚未点亮第二屏
+            {"active_count": 2, "has_external_connected": True},   # 重试后点亮成功
+        ])
+        ctrl, events, _, _ = _make_controller(
+            td,
+            get_session_state_fn=lambda: "local_active",
+            query_topology_fn=lambda: next(topo_seq, {"active_count": 2, "has_external_connected": True}),
+        )
+        ok, _ = ctrl.restore_dual_screen(force=False)
+        assert ok is True
+        assert sum(1 for e in events if e == ("switch", "extend")) == 2
+        assert dec.DisplayEcoStateStore.load(path=sp)["auto_switched_to_internal"] is False
+
+
+def test_power_plan_worker_respects_display_eco_auto_restore_disabled():
+    calls = []
+
+    class _FakeEco:
+        def __init__(self):
+            self.switched = True
+
+        def is_in_switch_grace(self, now_mono=None):
+            return False
+
+        def is_in_remote_session(self):
+            return False
+
+        def is_local_active_session(self):
+            return True
+
+        def is_auto_switched_to_internal(self):
+            return self.switched
+
+        def can_auto_switch(self, now_mono=None):
+            return False
+
+        def restore_dual_screen(self, force=False):
+            calls.append(("restore", force))
+            self.switched = False
+            return True, "ok"
+
+    fake_eco = _FakeEco()
+    state = {"active": "l", "idle": 0.0}
+    w = ppm.PowerPlanWorker(
+        None,
+        get_idle=lambda: state["idle"],
+        get_active=lambda: state["active"],
+        set_active=lambda g: state.__setitem__("active", g) or True,
+        write_state=lambda **kw: True,
+        display_eco=fake_eco,
+    )
+    w.cfg = dict(
+        ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG,
+        enabled=True,
+        normal_guid="n",
+        low_guid="l",
+        display_eco_enabled=True,
+        display_eco_auto_restore=False,
+    )
+    # 唤醒时切回常规电源计划，但不自动恢复双屏
+    assert w.tick(_dt(2026, 12, 29, 17, 45)) == "normal"
+    if w._display_eco_thread:
+        w._display_eco_thread.join(timeout=2.0)
+    assert calls == []
+    assert fake_eco.switched is True
+
+    # 手动右键/按钮恢复依然可用
+    assert w.trigger_restore_dual_screen(force=True) is True
+    if w._display_eco_thread:
+        w._display_eco_thread.join(timeout=2.0)
+    assert calls == [("restore", True)]
+    assert fake_eco.switched is False
