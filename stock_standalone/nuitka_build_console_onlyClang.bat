@@ -51,35 +51,45 @@ if /I "%~1"=="--dry-run" (
 if /I "%~2"=="--dry-run" set "DRY_RUN=1"
 if /I "%~2"=="dryrun" set "DRY_RUN=1"
 
-if /I "%BUILD_MODE_ARG%"=="onefile_spec" (
-    set "BUILD_MODE=onefile_spec"
-    echo [INFO] Detected command-line argument: FORCE ONEFILE WITH SPEC BUILD.
-    echo.
-) else if /I "%BUILD_MODE_ARG%"=="onefile" (
+if /I "%BUILD_MODE_ARG%"=="onefile_spec" goto :MODE_ARG_ONEFILE_SPEC
+if /I "%BUILD_MODE_ARG%"=="onefile" goto :MODE_ARG_ONEFILE
+if /I "%BUILD_MODE_ARG%"=="standalone" goto :MODE_ARG_STANDALONE
+
+echo Choose Build Target:
+echo [1] Standalone Folder (highly recommended for debugging/development)
+echo [2] Onefile Executable with fixed Temp Dir (Default, Single file distribution, custom unpack path)
+echo [3] Onefile Executable (Standard, Single file distribution, standard unpack path)
+echo.
+
+choice /C 123 /T 5 /D 2 /M "Enter your choice (auto-select [2] in 5 seconds): "
+if errorlevel 3 (
     set "BUILD_MODE=onefile"
-    echo [INFO] Detected command-line argument: FORCE ONEFILE BUILD.
-    echo.
-) else if /I "%BUILD_MODE_ARG%"=="standalone" (
-    set "BUILD_MODE=standalone"
-    echo [INFO] Detected command-line argument: FORCE STANDALONE BUILD.
-    echo.
+) else if errorlevel 2 (
+    set "BUILD_MODE=onefile_spec"
 ) else (
-    echo Choose Build Target:
-    echo [1] Standalone Folder (highly recommended for debugging/development)
-    echo [2] Onefile Executable with fixed Temp Dir (Default, Single file distribution, custom unpack path)
-    echo [3] Onefile Executable (Standard, Single file distribution, standard unpack path)
-    echo.
-    
-    choice /C 123 /T 5 /D 2 /M "Enter your choice (auto-select [2] in 5 seconds): "
-    if errorlevel 3 (
-        set "BUILD_MODE=onefile"
-    ) else if errorlevel 2 (
-        set "BUILD_MODE=onefile_spec"
-    ) else (
-        set "BUILD_MODE=standalone"
-    )
-    echo.
+    set "BUILD_MODE=standalone"
 )
+echo.
+goto :MODE_ARG_DONE
+
+:MODE_ARG_ONEFILE_SPEC
+set "BUILD_MODE=onefile_spec"
+echo [INFO] Detected command-line argument: FORCE ONEFILE WITH SPEC BUILD.
+echo.
+goto :MODE_ARG_DONE
+
+:MODE_ARG_ONEFILE
+set "BUILD_MODE=onefile"
+echo [INFO] Detected command-line argument: FORCE ONEFILE BUILD.
+echo.
+goto :MODE_ARG_DONE
+
+:MODE_ARG_STANDALONE
+set "BUILD_MODE=standalone"
+echo [INFO] Detected command-line argument: FORCE STANDALONE BUILD.
+echo.
+
+:MODE_ARG_DONE
 
 if "%BUILD_MODE%"=="onefile_spec" (
     echo [MODE] Building ONEFILE executable with fixed unpack tempdir, cleaned on exit...
