@@ -252,9 +252,14 @@ class CryptoTideV3Dialog(QDialog):
                 min_width=640,
                 min_height=420,
                 on_state_saved=self._save_geometry,
+                on_status_message=self._on_dock_status_message,
             )
         except Exception:
             self._magnetic_dock = None
+
+    def _on_dock_status_message(self, message: str) -> None:
+        if hasattr(self, "lbl_dock_status") and self.lbl_dock_status is not None:
+            self.lbl_dock_status.setText(str(message or ""))
 
     def _connect_proxy_bridge(self) -> None:
         try:
@@ -290,34 +295,34 @@ class CryptoTideV3Dialog(QDialog):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
 
-        # 顶栏控制区
+        # 顶栏控制区（紧凑双行布局，避免单行过宽撑出屏幕右边界导致无法磁吸）
         chk_qss = (
             "QCheckBox { color:#e2e8f0; spacing:5px; font-weight:bold; }"
             "QCheckBox::indicator { width:15px; height:15px; border:1px solid #64748b; border-radius:3px; background:#0f172a; }"
             "QCheckBox::indicator:checked { background:#10b981; border:2px solid #6ee7b7; }"
         )
-        top = QHBoxLayout()
-        top.setSpacing(6)
+        top_row1 = QHBoxLayout()
+        top_row1.setSpacing(6)
 
         self.chk_auto_trade = QCheckBox("🤖 自动模拟")
         self.chk_auto_trade.setStyleSheet(chk_qss)
         self.chk_auto_trade.setChecked(self.service.cfg.auto_trade_enabled)
         self.chk_auto_trade.toggled.connect(self._on_config_control_changed)
-        top.addWidget(self.chk_auto_trade)
+        top_row1.addWidget(self.chk_auto_trade)
 
         self.chk_bg_24x7 = QCheckBox("后台24×7")
         self.chk_bg_24x7.setStyleSheet(chk_qss)
         self.chk_bg_24x7.setToolTip("勾选后关闭窗口会自动缩入边缘磁吸把手，保持后台运行")
         self.chk_bg_24x7.setChecked(self.service.cfg.keep_running_in_background)
         self.chk_bg_24x7.toggled.connect(self._on_config_control_changed)
-        top.addWidget(self.chk_bg_24x7)
+        top_row1.addWidget(self.chk_bg_24x7)
 
         self.chk_follow_power = QCheckBox("🌙 随低功耗休眠")
         self.chk_follow_power.setStyleSheet(chk_qss)
         self.chk_follow_power.setToolTip("勾选后在管理器低功耗时段暂停拉流与写盘（0 网络/0 写盘）；取消勾选则 24×7 通宵拉流")
         self.chk_follow_power.setChecked(bool(getattr(self.service.cfg, "follow_power_plan", True)))
         self.chk_follow_power.toggled.connect(self._on_config_control_changed)
-        top.addWidget(self.chk_follow_power)
+        top_row1.addWidget(self.chk_follow_power)
 
         self.btn_dock_now = QPushButton("🧲 磁吸(Q)")
         self.btn_dock_now.setToolTip("立即贴边磁吸成后台把手（也可按 Q 键或将窗口拖至屏幕边缘松手自动吸附）")
@@ -326,49 +331,59 @@ class CryptoTideV3Dialog(QDialog):
             "QPushButton:hover { background:#f59e0b; color:#0b0f14; }"
         )
         self.btn_dock_now.clicked.connect(self.dock_now)
-        top.addWidget(self.btn_dock_now)
+        top_row1.addWidget(self.btn_dock_now)
+
+        self.lbl_dock_status = QLabel("")
+        self.lbl_dock_status.setStyleSheet("color:#94a3b8; font-size:8pt;")
+        top_row1.addWidget(self.lbl_dock_status, 1)
+
+        self.btn_exit = QPushButton("🛑 彻底退出")
+        self.btn_exit.setStyleSheet("QPushButton { background:#7f1d1d; color:#fecaca; border:1px solid #ef4444; font-weight:bold; }")
+        self.btn_exit.clicked.connect(self._on_force_exit_clicked)
+        top_row1.addWidget(self.btn_exit)
+        root.addLayout(top_row1)
+
+        top_row2 = QHBoxLayout()
+        top_row2.setSpacing(6)
 
         self.cmb_variant = QComboBox()
+        self.cmb_variant.setMaximumWidth(230)
         for v in STRATEGY_VARIANTS:
             self.cmb_variant.addItem(STRATEGY_VARIANT_LABELS.get(v, v), v)
         idx_v = self.cmb_variant.findData(self.service.cfg.strategy_variant)
         if idx_v >= 0:
             self.cmb_variant.setCurrentIndex(idx_v)
         self.cmb_variant.currentIndexChanged.connect(self._on_config_control_changed)
-        top.addWidget(self.cmb_variant)
+        top_row2.addWidget(self.cmb_variant)
 
         self.cmb_net = QComboBox()
+        self.cmb_net.setMaximumWidth(170)
         for m in NETWORK_MODES:
             self.cmb_net.addItem(NETWORK_MODE_LABELS.get(m, m), m)
         idx_m = self.cmb_net.findData(self.service.cfg.network_mode)
         if idx_m >= 0:
             self.cmb_net.setCurrentIndex(idx_m)
         self.cmb_net.currentIndexChanged.connect(self._on_config_control_changed)
-        top.addWidget(self.cmb_net)
+        top_row2.addWidget(self.cmb_net)
 
         self.btn_proxy = QPushButton("🌐 代理")
         self.btn_proxy.clicked.connect(self._open_proxy_settings)
-        top.addWidget(self.btn_proxy)
+        top_row2.addWidget(self.btn_proxy)
 
         self.btn_backfill = QPushButton("🔄 回补对齐")
         self.btn_backfill.clicked.connect(self.service.request_backfill)
-        top.addWidget(self.btn_backfill)
+        top_row2.addWidget(self.btn_backfill)
 
         self.btn_compress = QPushButton("🗜️ 立即压缩")
         self.btn_compress.clicked.connect(self.service.request_compress)
-        top.addWidget(self.btn_compress)
+        top_row2.addWidget(self.btn_compress)
 
         self.btn_replay = QPushButton("🧪 快速回放")
         self.btn_replay.clicked.connect(self._run_replay_async)
-        top.addWidget(self.btn_replay)
+        top_row2.addWidget(self.btn_replay)
 
-        top.addStretch(1)
-
-        self.btn_exit = QPushButton("🛑 彻底退出")
-        self.btn_exit.setStyleSheet("QPushButton { background:#7f1d1d; color:#fecaca; border:1px solid #ef4444; font-weight:bold; }")
-        self.btn_exit.clicked.connect(self._on_force_exit_clicked)
-        top.addWidget(self.btn_exit)
-        root.addLayout(top)
+        top_row2.addStretch(1)
+        root.addLayout(top_row2)
 
         # 4 张摘要卡片
         cards = QHBoxLayout()
@@ -985,10 +1000,10 @@ class CryptoTideV3Dialog(QDialog):
                     if not self.stays_on_top and not saved_max and saved_edge in ("left", "right", "top", "bottom"):
                         self.anchor_edge = saved_edge
                         self.normal_geometry = QRect(self.geometry())
-                        if saved_hidden and getattr(self, "_magnetic_dock", None) is not None:
+                        if getattr(self, "_magnetic_dock", None) is not None:
                             prep = getattr(self._magnetic_dock, "prepare_restored_dock", None)
                             if callable(prep):
-                                prep(True)
+                                prep(saved_hidden)
                     return
             from ats.ui.styles import load_config_node
             hex_g = load_config_node("crypto_tide_v3_dialog_geometry", None)
@@ -1136,6 +1151,15 @@ class CryptoTideV3Dialog(QDialog):
             self._ui_timer.start()
         if not self.is_hidden_state and self.anchor_edge and not self.stays_on_top and not self.hover_timer.isActive():
             self.hover_timer.start()
+        elif (
+            not self.anchor_edge
+            and not self.is_hidden_state
+            and not self.stays_on_top
+            and not self.isMaximized()
+            and not self.isFullScreen()
+            and hasattr(self, "snap_timer")
+        ):
+            self.snap_timer.start(350)
         self._save_geometry()
         self._refresh_ui()
 

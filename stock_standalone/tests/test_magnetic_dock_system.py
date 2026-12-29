@@ -2144,5 +2144,75 @@ def test_signal_dashboard_dock_show_guard_and_edge_resize_alignment(qapp, monkey
         qapp.processEvents()
 
 
+def test_unanchored_window_q_targets_itself_and_auto_snap_sets_hover_flag(qapp, monkeypatch, tmp_path):
+    """回归：未贴边磁吸窗口按 Q 必须仅操作自身（绝不劫持其他已贴边分组），且 detect_and_snap 后置 _has_hovered_since_show。"""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QMainWindow
+    from tk_gui_modules.magnetic_dock import detect_edge_for_rect, get_magnetic_dock_manager
+
+    # 1. detect_edge_for_rect outer_edges 溢出边界仍吸附
+    edge, snapped = detect_edge_for_rect(
+        (1600, 100, 420, 300),
+        (1600, 100, 420, 300),
+        (0, 0, 1920, 1040),
+        margin=35,
+        outer_edges=("left", "right", "top", "bottom"),
+    )
+    assert edge == "right"
+    assert snapped[0] + snapped[2] == 1920
+
+    # 2. w_other 已贴左边并隐藏；w_self 未贴边但更靠近右边 -> 对 w_self 按 Q 仅贴边收起 w_self，不得唤醒 w_other
+    w_other = _make_dummy_dock_widget("其他左窗")
+    w_self = _make_dummy_dock_widget("加密V3测试")
+    host = QMainWindow()
+    mgr = get_magnetic_dock_manager()
+    try:
+        area = w_other._magnetic_dock.get_screen_area()
+        sx, sy, sw, sh = area.safe_rect
+        w_other.show()
+        w_other.setGeometry(sx + 4, sy + 80, 360, 240)
+        w_other._detect_and_snap()
+        assert w_other.anchor_edge == "left"
+        w_other.hide_to_edge()
+        assert w_other.is_hidden_state is True
+
+        # w_self 位于屏幕右侧附近但尚未贴边（距右 60px < 距顶 120px）
+        w_self.show()
+        w_self.setGeometry(sx + sw - 420, sy + 120, 360, 240)
+        assert w_self.anchor_edge is None
+        ev_q = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier)
+        w_self.keyPressEvent(ev_q)
+        qapp.processEvents()
+
+        # w_self 被吸附到右侧并收起为把手；w_other 保持左侧隐藏不动
+        assert w_self.anchor_edge == "right"
+        assert w_self.is_hidden_state is True
+        assert w_self._magnetic_dock.handle.isVisible() is True
+        assert w_other.anchor_edge == "left"
+        assert w_other.is_hidden_state is True
+
+        # detect_and_snap 成功后置 _has_hovered_since_show=True 且更新 _last_active_group
+        w_self.show_normal_position()
+        w_self._has_hovered_since_show = False
+        w_self.setGeometry(sx + sw - 370, sy + 120, 360, 240)
+        w_self._detect_and_snap()
+        assert w_self.anchor_edge == "right"
+        assert w_self._has_hovered_since_show is True
+        assert mgr._last_active_group == (area.screen_id, "right")
+
+        # 宿主按 Q 作用于最近激活的右侧分组（w_self），不误控左侧 w_other
+        ev_host_q = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier)
+        assert mgr.handle_host_key_press(host, ev_host_q) is True
+        qapp.processEvents()
+        assert w_self.is_hidden_state is False
+        assert w_other.is_hidden_state is True
+    finally:
+        for w in (w_other, w_self, host):
+            w.close()
+            w.deleteLater()
+        qapp.processEvents()
+
+
 
 

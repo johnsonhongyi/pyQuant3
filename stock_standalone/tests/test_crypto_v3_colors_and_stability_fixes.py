@@ -263,3 +263,104 @@ def test_magnetic_dock_handle_guards_left_button_drag_and_defers_click(monkeypat
         dock.on_window_closed()
         w.deleteLater()
         app.processEvents()
+
+
+def test_crypto_and_tide_v3_crosshair_alignment():
+    """验证加密V3与潮汐V3走势图对齐 SBC：CrossCursor、自由Y轴悬停、单击锁定、左右键步进与渲染无异常。"""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent, QPixmap
+    from PyQt6.QtWidgets import QApplication
+    from crypto_tide_v3.ui.follow_strategy_view import CryptoVWAPFollowChartWidget
+    from ats.ui.follow_strategy_manager_dialog import MiniMultiDayVWAPWidget
+
+    app = QApplication.instance() or QApplication([])
+
+    intraday_pl = {
+        "symbol": "BTCUSDT", "code": "300250", "name": "测试标的",
+        "period_mode": "3d", "chart_mode": "intraday", "days_count": 3,
+        "prices": [10.0 + i * 0.1 for i in range(40)],
+        "vwaps": [10.0 + i * 0.05 for i in range(40)],
+        "v3_curve": [9.9 + i * 0.05 for i in range(40)],
+        "v5_curve": [9.8 + i * 0.05 for i in range(40)],
+        "v20_curve": [9.7 + i * 0.05 for i in range(40)],
+        "volumes": [100.0 + i * 2.0 for i in range(40)],
+        "obvs": [float(i * 10) for i in range(40)],
+        "maobvs": [float(i * 8) for i in range(40)],
+        "dates": ["2026-12-29"] * 40,
+        "hhmms": [f"10:{i:02d}" for i in range(40)],
+        "local_dates": ["2026-12-29"] * 40,
+        "local_hhmms": [f"10:{i:02d}" for i in range(40)],
+        "tz_label": "UTC+8",
+        "day_boxes": [(0, 39, "2026-12-29", 14.0, 9.9)],
+        "chart_signals": [],
+    }
+    kline_pl = {
+        "symbol": "BTCUSDT", "code": "300250", "name": "测试标的",
+        "period_mode": "day", "chart_mode": "day",
+        "prices": [10.0 + i * 0.2 for i in range(20)],
+        "opens": [9.9 + i * 0.2 for i in range(20)],
+        "highs": [10.3 + i * 0.2 for i in range(20)],
+        "lows": [9.7 + i * 0.2 for i in range(20)],
+        "bars": [
+            {"date": f"2026-12-{i + 1:02d}", "open": 9.9 + i * 0.2, "high": 10.3 + i * 0.2,
+             "low": 9.7 + i * 0.2, "close": 10.0 + i * 0.2, "volume": 100.0 + i * 5.0}
+            for i in range(20)
+        ],
+        "dates": [f"2026-12-{i + 1:02d}" for i in range(20)],
+        "ma5": [10.0 + i * 0.18 for i in range(20)],
+        "ma10": [10.0 + i * 0.15 for i in range(20)],
+        "ma20": [10.0 + i * 0.12 for i in range(20)],
+        "ma60": [10.0 + i * 0.10 for i in range(20)],
+        "v5_curve": [10.0 + i * 0.14 for i in range(20)],
+        "v20_curve": [10.0 + i * 0.11 for i in range(20)],
+        "volumes": [100.0 + i * 5.0 for i in range(20)],
+        "obvs": [float(i * 15) for i in range(20)],
+        "maobvs": [float(i * 10) for i in range(20)],
+        "turnovers": [2.5] * 20,
+        "td_buys": [0] * 20,
+        "td_sells": [0] * 20,
+        "chart_signals": [],
+    }
+
+    for chart_cls in (CryptoVWAPFollowChartWidget, MiniMultiDayVWAPWidget):
+        w = chart_cls()
+        try:
+            w.resize(820, 480)
+            for pl in (intraday_pl, kline_pl):
+                w.set_payload(pl)
+                pix = QPixmap(820, 480)
+                w.render(pix)
+
+                # 悬停到主图区触发 CrossCursor 与自由 Y 轴坐标
+                pt = QPointF(300.0, 120.0)
+                w.mouseMoveEvent(QMouseEvent(
+                    QEvent.Type.MouseMove, pt, pt, Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier
+                ))
+                assert w.cursor().shape() == Qt.CursorShape.CrossCursor
+                assert w._hover_pos is not None and abs(w._hover_pos.y() - 120.0) < 1.0
+                w.render(pix)
+
+                # 单击锁定并左右步进
+                w.mousePressEvent(QMouseEvent(
+                    QEvent.Type.MouseButtonPress, pt, pt, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+                ))
+                w.mouseReleaseEvent(QMouseEvent(
+                    QEvent.Type.MouseButtonRelease, pt, pt, Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier
+                ))
+                assert w._crosshair_locked is True
+                locked_i = w._crosshair_idx
+                w.move_crosshair(-1)
+                assert w._crosshair_idx == max(0, locked_i - 1)
+                w.move_crosshair(1)
+                assert w._crosshair_idx == locked_i
+                w.render(pix)
+
+                # 离开画布恢复 ArrowCursor 并清锁验证
+                w.leaveEvent(QEvent(QEvent.Type.Leave))
+                assert w.cursor().shape() == Qt.CursorShape.ArrowCursor
+                w.clear_crosshair_lock()
+                assert w._crosshair_locked is False
+        finally:
+            w.deleteLater()
+            app.processEvents()

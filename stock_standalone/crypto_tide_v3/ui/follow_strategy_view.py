@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -126,13 +127,21 @@ class CryptoVWAPFollowChartWidget(QWidget):
         self._view_start: int = 0
         self._view_end: int = 0
         self._hover_idx: int = -1
+        self._hover_pos: Optional[QPointF] = None
+        self._crosshair_locked: bool = False
+        self._crosshair_idx: int = -1
+        self._press_pos: Optional[QPointF] = None
+        self._press_dragged: bool = False
+        self._last_hover_ts: float = 0.0
+        self._last_hover_pt: Optional[QPointF] = None
         self._is_panning: bool = False
         self._pan_start_x: float = 0.0
         self._pan_orig_start: int = 0
         self._pan_orig_end: int = 0
         self._last_symbol: str = ""
         self._last_mode: str = ""
-        self._geom_cache: Tuple[float, float, int, int, int] = (10.0, 100.0, 0, 0, 0)
+        self._geom_cache: Tuple[Any, ...] = (10.0, 100.0, 0, 0, 0)
+        self._plot_metrics: Dict[str, float] = {}
         self._period_toast_text: str = ""
         self._period_toast_timer = QTimer(self)
         self._period_toast_timer.setSingleShot(True)
@@ -167,6 +176,8 @@ class CryptoVWAPFollowChartWidget(QWidget):
             self._view_start = 0
             self._view_end = n
             self._hover_idx = -1
+            self._crosshair_locked = False
+            self._crosshair_idx = -1
         else:
             vis = max(1, min(n, self._view_end - self._view_start))
             if self._view_end >= old_n - 2 or self._view_end > n:
@@ -177,12 +188,53 @@ class CryptoVWAPFollowChartWidget(QWidget):
                 self._view_end = min(n, self._view_start + vis)
         if self._hover_idx >= n:
             self._hover_idx = -1
+        if self._crosshair_idx >= n:
+            self._crosshair_idx = -1
+            self._crosshair_locked = False
+        self.update()
+
+    def is_zoomed(self) -> bool:
+        n = len(self._payload.get("prices") or [])
+        return n > 0 and (self._view_start > 0 or (self._view_end > 0 and self._view_end < n))
+
+    def move_crosshair(self, step: int = 1) -> None:
+        """对齐 SBC：左右方向键逐根移动十字查价线，缩放态越界自动平移视口。"""
+        n = len(self._payload.get("prices") or [])
+        if n <= 0:
+            return
+        vs = max(0, min(self._view_start, n - 1))
+        ve = max(vs + 1, min(self._view_end or n, n))
+        vis = ve - vs
+        if not self._crosshair_locked or self._crosshair_idx < 0:
+            self._crosshair_locked = True
+            if vs <= self._hover_idx < ve:
+                self._crosshair_idx = self._hover_idx
+            else:
+                self._crosshair_idx = ve - 1
+        else:
+            new_idx = max(0, min(n - 1, self._crosshair_idx + int(step)))
+            self._crosshair_idx = new_idx
+            if vis < n:
+                if new_idx < vs:
+                    self._view_start = new_idx
+                    self._view_end = new_idx + vis
+                elif new_idx >= ve:
+                    self._view_end = new_idx + 1
+                    self._view_start = max(0, self._view_end - vis)
+        self._hover_idx = self._crosshair_idx
+        self.update()
+
+    def clear_crosshair_lock(self) -> None:
+        self._crosshair_locked = False
+        self._crosshair_idx = -1
         self.update()
 
     def reset_zoom(self) -> None:
         n = len(self._payload.get("prices") or [])
         self._view_start = 0
         self._view_end = n
+        self._crosshair_locked = False
+        self._crosshair_idx = -1
         self.update()
 
     def zoom_by(self, delta_y: int, anchor_ratio: float = 0.5) -> None:
@@ -243,34 +295,87 @@ class CryptoVWAPFollowChartWidget(QWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.RightButton:
+            if self._crosshair_locked:
+                self._crosshair_locked = False
+                self._crosshair_idx = -1
             self.reset_zoom()
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
-            left_pad, plot_w, vs, ve, n = self._geom_cache
-            if n > 0 and (ve - vs) < n and left_pad <= event.position().x() <= left_pad + plot_w:
+            pos = event.position()
+            self._press_pos = QPointF(pos.x(), pos.y())
+            self._press_dragged = False
+            left_pad, plot_w, vs, ve, n = self._geom_cache[:5]
+            if n > 0 and (ve - vs) < n and left_pad <= pos.x() <= left_pad + plot_w:
                 self._is_panning = True
-                self._pan_start_x = event.position().x()
+                self._pan_start_x = pos.x()
                 self._pan_orig_start = vs
                 self._pan_orig_end = ve
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 event.accept()
                 return
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if self._is_panning and event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton:
+            was_panning = self._is_panning
             self._is_panning = False
-            self.setCursor(Qt.CursorShape.ArrowCursor)
+            pos = event.position()
+            dragged = self._press_dragged
+            if self._press_pos is not None:
+                dx = pos.x() - self._press_pos.x()
+                dy = pos.y() - self._press_pos.y()
+                if (dx * dx + dy * dy) > 16.0:
+                    dragged = True
+            self._press_pos = None
+            self._press_dragged = False
+            if not dragged and len(self._geom_cache) >= 5:
+                left_pad, plot_w, vs, ve, n = self._geom_cache[:5]
+                if n > 0 and plot_w > 10 and left_pad <= pos.x() <= left_pad + plot_w:
+                    vis = max(1, ve - vs)
+                    rel_idx = int(round((pos.x() - left_pad) / plot_w * max(0, vis - 1)))
+                    hit_idx = max(vs, min(ve - 1, vs + rel_idx))
+                    if self._crosshair_locked and self._crosshair_idx == hit_idx:
+                        self._crosshair_locked = False
+                        self._crosshair_idx = -1
+                    else:
+                        self._crosshair_locked = True
+                        self._crosshair_idx = hit_idx
+                        self._hover_idx = hit_idx
+                        self._hover_pos = QPointF(pos.x(), pos.y())
+                    self.setFocus()
+                    self.update()
+            if was_panning:
+                self._update_cursor_for_pos(pos)
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
+    def _update_cursor_for_pos(self, pos: QPointF) -> None:
+        m = self._plot_metrics
+        if not m:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
+        in_x = m["left_pad"] <= pos.x() <= m["left_pad"] + m["plot_w"]
+        in_y = m["top_pad"] <= pos.y() <= m["bot_top"] + m["bot_h"]
+        if in_x and in_y:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        left_pad, plot_w, vs, ve, n = self._geom_cache
+        left_pad, plot_w, vs, ve, n = self._geom_cache[:5]
         if n <= 0 or plot_w <= 10:
             return
-        x = event.position().x()
+        pos = event.position()
+        x = pos.x()
+        if self._press_pos is not None:
+            dxp = pos.x() - self._press_pos.x()
+            dyp = pos.y() - self._press_pos.y()
+            if (dxp * dxp + dyp * dyp) > 16.0:
+                self._press_dragged = True
         if self._is_panning:
             vis = self._pan_orig_end - self._pan_orig_start
             dx_bars = int(round((self._pan_start_x - x) / plot_w * vis))
@@ -279,19 +384,33 @@ class CryptoVWAPFollowChartWidget(QWidget):
             self._view_end = ns + vis
             self.update()
             return
+        self._update_cursor_for_pos(pos)
+        now_t = time.monotonic()
+        moved_enough = (
+            self._last_hover_pt is None
+            or abs(pos.x() - self._last_hover_pt.x()) >= 2.0
+            or abs(pos.y() - self._last_hover_pt.y()) >= 2.0
+        )
+        if not moved_enough or (self._last_hover_pt is not None and (now_t - self._last_hover_ts) < 0.030):
+            return
+        self._last_hover_ts = now_t
+        self._last_hover_pt = QPointF(pos.x(), pos.y())
+        self._hover_pos = QPointF(pos.x(), pos.y())
         if left_pad <= x <= left_pad + plot_w:
             vis = max(1, ve - vs)
             rel_idx = int(round((x - left_pad) / plot_w * max(0, vis - 1)))
-            new_idx = max(vs, min(ve - 1, vs + rel_idx))
-            if new_idx != self._hover_idx:
-                self._hover_idx = new_idx
-                self.update()
-        elif self._hover_idx != -1:
+            self._hover_idx = max(vs, min(ve - 1, vs + rel_idx))
+            self.update()
+        elif not self._crosshair_locked and self._hover_idx != -1:
             self._hover_idx = -1
             self.update()
 
     def leaveEvent(self, event) -> None:  # noqa: N802
-        self._hover_idx = -1
+        self._hover_pos = None
+        self._last_hover_pt = None
+        if not self._crosshair_locked:
+            self._hover_idx = -1
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self.update()
         super().leaveEvent(event)
 
@@ -321,6 +440,20 @@ class CryptoVWAPFollowChartWidget(QWidget):
         bot_top = split_y + 18
         bot_h = max(28, h - bot_top - bot_pad)
         self._geom_cache = (float(left_pad), float(plot_w), vs, ve, total_n)
+        self._plot_metrics = {
+            "left_pad": float(left_pad),
+            "right_pad": float(right_pad),
+            "plot_w": float(plot_w),
+            "top_pad": float(top_pad),
+            "top_h": float(top_h),
+            "split_y": float(split_y),
+            "bot_top": float(bot_top),
+            "bot_h": float(bot_h),
+            "y_min": 0.0,
+            "y_max": 0.0,
+            "o_min": 0.0,
+            "o_max": 0.0,
+        }
 
         if pl.get("chart_mode") in ("kline", "day"):
             self._paint_kline(p, w, h, left_pad, right_pad, plot_w, top_pad, top_h, split_y, bot_top, bot_h, vs, ve, total_n)
@@ -460,9 +593,15 @@ class CryptoVWAPFollowChartWidget(QWidget):
         self._draw_right_axis(p, left_pad, right_pad, plot_w, y_min, y_max, _yt)
 
         # 7. 副图：成交量 + OBV(30)/MAOBV(30)
-        self._paint_vol_obv(p, left_pad, plot_w, bot_top, bot_h, prices, vols, obvs, maobvs, _x)
+        o_min, o_max = self._paint_vol_obv(p, left_pad, plot_w, bot_top, bot_h, prices, vols, obvs, maobvs, _x)
+        self._plot_metrics.update({
+            "y_min": float(y_min),
+            "y_max": float(y_max),
+            "o_min": float(o_min),
+            "o_max": float(o_max),
+        })
 
-        # 8. 顶部图例（悬停时全宽覆盖，彻底杜绝重叠）
+        # 8. 顶部图例（悬停/锁定时全宽覆盖）+ SBC 同款十字查价线/双轴胶囊/浮动 HUD
         res_tag = f"·{pl.get('bar_resolution', '1m')}" if pl.get("bar_resolution") else ""
         p_lbl = _PERIOD_LABELS.get(str(pl.get("period_mode") or pl.get("chart_mode") or ""), "")
         act_days = int(pl.get("actual_days") or len(day_boxes))
@@ -475,31 +614,71 @@ class CryptoVWAPFollowChartWidget(QWidget):
             else ""
         )
         legend = f"{pl.get('symbol', '')} ({pl.get('name', '')}) [{p_lbl}·实{act_days}天{res_tag}]{zoom_tag}  白:现价 黄:VW 橙:3V 青:5V 紫:20V{esc_tag}"
-        if vs <= self._hover_idx < ve:
-            hi = self._hover_idx - vs
+        active_idx = self._crosshair_idx if (self._crosshair_locked and vs <= self._crosshair_idx < ve) else self._hover_idx
+        if vs <= active_idx < ve:
+            hi = active_idx - vs
             hx = _x(hi)
             hp = prices[hi]
-            hy = _yt(hp)
-            p.setPen(QPen(QColor(148, 163, 184, 150), 1, Qt.PenStyle.DashLine))
-            p.drawLine(QPointF(hx, top_pad), QPointF(hx, bot_top + bot_h))
-            p.drawLine(QPointF(left_pad, hy), QPointF(left_pad + plot_w, hy))
+            if self._crosshair_locked and (self._hover_pos is None or active_idx == self._crosshair_idx):
+                hy = _yt(hp)
+            elif self._hover_pos is not None and top_pad <= self._hover_pos.y() <= bot_top + bot_h:
+                hy = float(self._hover_pos.y())
+            else:
+                hy = _yt(hp)
+            if top_pad <= hy <= split_y - 2:
+                cursor_px = y_max - ((hy - top_pad) / max(1.0, float(top_h))) * (y_max - y_min)
+            else:
+                cursor_px = hp
             local_dates = (pl.get("local_dates") or [])[vs:ve]
             local_hhmms = (pl.get("local_hhmms") or [])[vs:ve]
             tz_lbl = str(pl.get("tz_label") or "本地")
             if hi < len(local_dates) and hi < len(local_hhmms):
                 dt_s = f"{local_dates[hi]} {local_hhmms[hi]}"
+                axis_dt = f"{local_dates[hi][5:] if len(local_dates[hi]) >= 10 else local_dates[hi]} {local_hhmms[hi]}"
             elif hi < len(dates) and hi < len(hhmms):
                 dt_s = f"{dates[hi]} {hhmms[hi]}"
+                axis_dt = f"{dates[hi][5:] if len(dates[hi]) >= 10 else dates[hi]} {hhmms[hi]}"
             else:
                 dt_s = ""
-            vw_s = format_crypto_price(vwaps[hi]) if hi < len(vwaps) else "--"
-            v3_s = format_crypto_price(v3_c[hi]) if hi < len(v3_c) else "--"
-            v5_s = format_crypto_price(v5_c[hi]) if hi < len(v5_c) else "--"
-            hover_txt = f"{pl.get('symbol', '')} [{p_lbl}·实{act_days}天{res_tag}]  {dt_s} ({tz_lbl})  |  价 {format_crypto_price(hp)}  VW {vw_s}  3V {v3_s}  5V {v5_s}"
+                axis_dt = ""
+            vw_v = vwaps[hi] if hi < len(vwaps) else 0.0
+            v3_v = v3_c[hi] if hi < len(v3_c) else 0.0
+            v5_v = v5_c[hi] if hi < len(v5_c) else 0.0
+            v20_v = v20_c[hi] if hi < len(v20_c) else 0.0
+            vol_v = vols[hi] if hi < len(vols) else 0.0
+            obv_ok = (hi < len(obvs) and hi < len(maobvs) and obvs[hi] >= maobvs[hi])
+            base_px = prices[0] if prices else hp
+            d_chg = hp - base_px
+            p_chg = (d_chg / max(1e-9, base_px)) * 100.0 if base_px > 0 else 0.0
+            disp_vw = ((hp - vw_v) / max(1e-9, vw_v)) * 100.0 if vw_v > 0 else 0.0
+            cur_diff = ((cursor_px - hp) / max(1e-9, hp)) * 100.0 if hp > 0 else 0.0
+            hover_txt = (
+                f"{pl.get('symbol', '')} [{p_lbl}·实{act_days}天{res_tag}]  {dt_s} ({tz_lbl})  |  "
+                f"价 {format_crypto_price(hp)}  光标 {format_crypto_price(cursor_px)}({cur_diff:+.2f}%)  "
+                f"VW {format_crypto_price(vw_v) if vw_v > 0 else '--'}  3V {format_crypto_price(v3_v) if v3_v > 0 else '--'}"
+            )
             p.fillRect(QRectF(0, 0, w, 22), QColor(13, 18, 26, 240))
             p.setFont(QFont("Microsoft YaHei", 8, QFont.Weight.Bold))
             p.setPen(QColor("#38bdf8"))
             p.drawText(QRectF(left_pad, 2, w - left_pad - 8, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, hover_txt)
+            self._draw_crosshair_overlay(
+                p, left_pad, right_pad, plot_w, top_pad, top_h, split_y, bot_top, bot_h,
+                hx, hy, axis_dt, cursor_px, o_min, o_max,
+                title=f"[{p_lbl}] {pl.get('symbol', '')} {'🔒' if self._crosshair_locked else ''}",
+                time_val=f"{dt_s} ({tz_lbl})",
+                rows=[
+                    (f"现价:{format_crypto_price(hp)}", _COLOR_UP if d_chg > 0 else (_COLOR_DOWN if d_chg < 0 else _COLOR_FLAT),
+                     f"均价:{format_crypto_price(vw_v) if vw_v > 0 else '--'}", "#facc15"),
+                    (f"涨跌:{p_chg:+.2f}%", _COLOR_UP if d_chg > 0 else (_COLOR_DOWN if d_chg < 0 else _COLOR_FLAT),
+                     f"偏VW:{disp_vw:+.2f}%", _COLOR_UP if disp_vw > 0 else _COLOR_DOWN),
+                    (f"光标:{format_crypto_price(cursor_px)}", "#e2e8f0",
+                     f"量:{vol_v:,.1f}", "#cbd5e1"),
+                    (f"3V:{format_crypto_price(v3_v) if v3_v > 0 else '--'}", "#fb923c",
+                     f"5V:{format_crypto_price(v5_v) if v5_v > 0 else '--'}", "#38bdf8"),
+                    (f"20V:{format_crypto_price(v20_v) if v20_v > 0 else '--'}", "#a855f7",
+                     f"OBV:{'强' if obv_ok else '弱'}", _COLOR_UP if obv_ok else _COLOR_DOWN),
+                ],
+            )
         else:
             p.setFont(QFont("Microsoft YaHei", 8))
             p.setPen(QColor("#cbd5e1"))
@@ -601,10 +780,97 @@ class CryptoVWAPFollowChartWidget(QWidget):
             p.setPen(QColor("#94a3b8"))
             p.drawText(QRectF(left_pad + plot_w + 4, yy - 8, right_pad - 6, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, format_crypto_price(val))
 
+    def _draw_crosshair_overlay(
+        self,
+        p: QPainter,
+        left_pad: float,
+        right_pad: float,
+        plot_w: float,
+        top_pad: float,
+        top_h: float,
+        split_y: float,
+        bot_top: float,
+        bot_h: float,
+        hx: float,
+        hy: float,
+        axis_dt: str,
+        cursor_px: float,
+        o_min: float,
+        o_max: float,
+        *,
+        title: str,
+        time_val: str,
+        rows: List[Tuple[str, str, str, str]],
+    ) -> None:
+        # 1. SBC 同款十字虚线
+        p.setPen(QPen(QColor("#5c6b94"), 1.0, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(hx, top_pad), QPointF(hx, bot_top + bot_h))
+        if top_pad <= hy <= bot_top + bot_h:
+            p.drawLine(QPointF(left_pad, hy), QPointF(left_pad + plot_w, hy))
+
+        # 2. 右侧 Y 轴价格/OBV 高亮胶囊（对齐 SBC / TDX 灰白底黑色粗体）
+        if top_pad <= hy <= split_y - 2:
+            tag_h = 17.0
+            tag_y = max(top_pad, min(split_y - tag_h, hy - tag_h * 0.5))
+            tag_rect = QRectF(left_pad + plot_w + 2.0, tag_y, max(64.0, right_pad - 6.0), tag_h)
+            p.setPen(QPen(QColor("#00E5FF"), 1.2))
+            p.setBrush(QBrush(QColor("#E2E8F0")))
+            p.drawRoundedRect(tag_rect, 2.0, 2.0)
+            p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+            p.setPen(QColor("#0F172A"))
+            p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, format_crypto_price(cursor_px))
+        elif bot_top <= hy <= bot_top + bot_h and o_max > o_min:
+            obv_val = o_max - ((hy - bot_top) / max(1.0, bot_h)) * (o_max - o_min)
+            tag_h = 16.0
+            tag_y = max(bot_top, min(bot_top + bot_h - tag_h, hy - tag_h * 0.5))
+            tag_rect = QRectF(left_pad + plot_w + 2.0, tag_y, max(64.0, right_pad - 6.0), tag_h)
+            p.setPen(QPen(QColor("#38bdf8"), 1.0))
+            p.setBrush(QBrush(QColor("#0f2942")))
+            p.drawRoundedRect(tag_rect, 2.0, 2.0)
+            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+            p.setPen(QColor("#bae6fd"))
+            p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, f"OBV {obv_val:,.0f}")
+
+        # 3. X 轴时间/日期对齐胶囊
+        if axis_dt:
+            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+            tw = max(62.0, p.fontMetrics().horizontalAdvance(axis_dt) + 12.0)
+            tx = max(left_pad, min(left_pad + plot_w - tw, hx - tw * 0.5))
+            dt_rect = QRectF(tx, split_y + 1.0, tw, 15.0)
+            p.setPen(QPen(QColor("#8899bb"), 1.0))
+            p.setBrush(QBrush(QColor("#181d2a")))
+            p.drawRoundedRect(dt_rect, 2.0, 2.0)
+            p.setPen(QColor("#ccddee"))
+            p.drawText(dt_rect, Qt.AlignmentFlag.AlignCenter, axis_dt)
+
+        # 4. 自动避让光标的 SBC 同款浮动详情 HUD 卡片
+        if plot_w >= 320 and top_h >= 120 and rows:
+            hud_w = 276.0
+            hud_h = 24.0 + len(rows) * 16.0
+            hud_x = (left_pad + 8.0) if hx > (left_pad + plot_w * 0.52) else (left_pad + plot_w - hud_w - 8.0)
+            hud_y = top_pad + 18.0
+            hud_rect = QRectF(hud_x, hud_y, hud_w, hud_h)
+            p.setPen(QPen(QColor("#38bdf8"), 1.2))
+            p.setBrush(QBrush(QColor(11, 14, 23, 228)))
+            p.drawRoundedRect(hud_rect, 4.0, 4.0)
+            p.setFont(QFont("Microsoft YaHei", 8, QFont.Weight.Bold))
+            p.setPen(QColor("#FBBF24"))
+            p.drawText(QRectF(hud_x + 8.0, hud_y + 3.0, hud_w - 16.0, 16.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+            p.setFont(QFont("Consolas", 7))
+            p.setPen(QColor("#94A3B8"))
+            p.drawText(QRectF(hud_x + 8.0, hud_y + 3.0, hud_w - 16.0, 16.0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, time_val)
+            p.setFont(QFont("Consolas", 8))
+            for idx_r, (l_txt, l_col, r_txt, r_col) in enumerate(rows):
+                ry = hud_y + 22.0 + idx_r * 16.0
+                p.setPen(QColor(l_col))
+                p.drawText(QRectF(hud_x + 8.0, ry, 132.0, 15.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, l_txt)
+                p.setPen(QColor(r_col))
+                p.drawText(QRectF(hud_x + 140.0, ry, 128.0, 15.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, r_txt)
+
     def _paint_vol_obv(
         self, p: QPainter, left_pad: float, plot_w: float, bot_top: float, bot_h: float,
         prices: List[float], vols: List[float], obvs: List[float], maobvs: List[float], _x,
-    ) -> None:
+    ) -> Tuple[float, float]:
         n = len(prices)
         max_v = max(vols) if vols else 1.0
         if max_v <= 0:
@@ -616,6 +882,8 @@ class CryptoVWAPFollowChartWidget(QWidget):
             up = (i == 0) or (prices[i] >= prices[i - 1])
             p.fillRect(QRectF(_x(i) - bw / 2, bot_top + bot_h - bh, bw, bh), QColor(239, 68, 68, 130) if up else QColor(16, 185, 129, 130))
 
+        o_min = 0.0
+        o_max = 0.0
         if len(obvs) == n and len(maobvs) == n and n > 1:
             o_min = min(min(obvs), min(maobvs))
             o_max = max(max(obvs), max(maobvs))
@@ -628,6 +896,7 @@ class CryptoVWAPFollowChartWidget(QWidget):
                 p.setPen(QPen(QColor("#38bdf8"), 1.2))
                 for i in range(1, n):
                     p.drawLine(QPointF(_x(i - 1), _yo(obvs[i - 1])), QPointF(_x(i), _yo(obvs[i])))
+        return float(o_min), float(o_max)
 
     def _paint_kline(
         self, p: QPainter, w: int, h: int, left_pad: float, right_pad: float, plot_w: float,
@@ -708,29 +977,65 @@ class CryptoVWAPFollowChartWidget(QWidget):
                 last_lbl_right = lbl_left + 96.0
 
         vols = [b["volume"] for b in bars]
-        self._paint_vol_obv(p, left_pad, plot_w, bot_top, bot_h, prices_k, vols, obvs, maobvs, _x)
+        o_min, o_max = self._paint_vol_obv(p, left_pad, plot_w, bot_top, bot_h, prices_k, vols, obvs, maobvs, _x)
+        self._plot_metrics.update({
+            "y_min": float(y_min),
+            "y_max": float(y_max),
+            "o_min": float(o_min),
+            "o_max": float(o_max),
+        })
 
         p_mode = str(pl.get("period_mode") or pl.get("interval") or "")
         p_lbl = _PERIOD_LABELS.get(p_mode, p_mode)
         zoom_tag = f"  [{n}/{total_n}]" if n < total_n else ""
-        if vs <= self._hover_idx < ve:
-            hi = self._hover_idx - vs
+        active_idx = self._crosshair_idx if (self._crosshair_locked and vs <= self._crosshair_idx < ve) else self._hover_idx
+        if vs <= active_idx < ve:
+            hi = active_idx - vs
             hb = bars[hi]
             hx = _x(hi)
-            hy = _yt(hb["close"])
-            p.setPen(QPen(QColor(148, 163, 184, 150), 1, Qt.PenStyle.DashLine))
-            p.drawLine(QPointF(hx, top_pad), QPointF(hx, bot_top + bot_h))
-            p.drawLine(QPointF(left_pad, hy), QPointF(left_pad + plot_w, hy))
-            pct = ((hb["close"] / hb["open"] - 1.0) * 100.0) if hb["open"] > 0 else 0.0
+            if self._crosshair_locked and (self._hover_pos is None or active_idx == self._crosshair_idx):
+                hy = _yt(hb["close"])
+            elif self._hover_pos is not None and top_pad <= self._hover_pos.y() <= bot_top + bot_h:
+                hy = float(self._hover_pos.y())
+            else:
+                hy = _yt(hb["close"])
+            if top_pad <= hy <= split_y - 2:
+                cursor_px = y_max - ((hy - top_pad) / max(1.0, float(top_h))) * (y_max - y_min)
+            else:
+                cursor_px = hb["close"]
+            prev_c = bars[hi - 1]["close"] if hi > 0 else hb["open"]
+            d_chg = hb["close"] - prev_c
+            p_chg = (d_chg / max(1e-9, prev_c)) * 100.0 if prev_c > 0 else 0.0
+            amp = ((hb["high"] - hb["low"]) / max(1e-9, prev_c)) * 100.0 if prev_c > 0 else 0.0
+            cur_diff = ((cursor_px - hb["close"]) / max(1e-9, hb["close"])) * 100.0 if hb["close"] > 0 else 0.0
+            obv_ok = (hi < len(obvs) and hi < len(maobvs) and obvs[hi] >= maobvs[hi])
+            pct_col = _COLOR_UP if d_chg > 0 else (_COLOR_DOWN if d_chg < 0 else _COLOR_FLAT)
             hover_txt = (
                 f"{pl.get('symbol', '')} [{p_lbl}]  {hb['date']}  |  "
                 f"开 {format_crypto_price(hb['open'])} 高 {format_crypto_price(hb['high'])} "
-                f"低 {format_crypto_price(hb['low'])} 收 {format_crypto_price(hb['close'])} ({pct:+.2f}%)"
+                f"低 {format_crypto_price(hb['low'])} 收 {format_crypto_price(hb['close'])} ({p_chg:+.2f}%)  "
+                f"光标 {format_crypto_price(cursor_px)}({cur_diff:+.2f}%)"
             )
             p.fillRect(QRectF(0, 0, w, 22), QColor(13, 18, 26, 240))
             p.setFont(QFont("Microsoft YaHei", 8, QFont.Weight.Bold))
             p.setPen(QColor("#38bdf8"))
             p.drawText(QRectF(left_pad, 2, w - left_pad - 8, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, hover_txt)
+            self._draw_crosshair_overlay(
+                p, left_pad, right_pad, plot_w, top_pad, top_h, split_y, bot_top, bot_h,
+                hx, hy, str(hb.get("date", "")), cursor_px, o_min, o_max,
+                title=f"[{p_lbl}] {pl.get('symbol', '')} {'🔒' if self._crosshair_locked else ''}",
+                time_val=str(hb.get("date", "")),
+                rows=[
+                    (f"开:{format_crypto_price(hb['open'])}", "#cbd5e1", f"高:{format_crypto_price(hb['high'])}", "#cbd5e1"),
+                    (f"低:{format_crypto_price(hb['low'])}", "#cbd5e1", f"收:{format_crypto_price(hb['close'])}", pct_col),
+                    (f"涨跌:{p_chg:+.2f}%", pct_col, f"振幅:{amp:.2f}%", "#cbd5e1"),
+                    (f"光标:{format_crypto_price(cursor_px)}", "#e2e8f0", f"量:{hb['volume']:,.1f}", "#cbd5e1"),
+                    (f"M5:{format_crypto_price(ma5[hi]) if hi < len(ma5) else '--'}", "#facc15",
+                     f"M10:{format_crypto_price(ma10[hi]) if hi < len(ma10) else '--'}", "#38bdf8"),
+                    (f"M20:{format_crypto_price(ma20[hi]) if hi < len(ma20) else '--'}", "#a855f7",
+                     f"OBV:{'强' if obv_ok else '弱'}", _COLOR_UP if obv_ok else _COLOR_DOWN),
+                ],
+            )
         else:
             p.setFont(QFont("Microsoft YaHei", 8))
             p.setPen(QColor("#cbd5e1"))
@@ -988,11 +1293,17 @@ class CryptoV3FollowStrategyDialog(QDialog):
             event.accept()
             return True
         if key == Qt.Key.Key_Left:
-            self.chart.pan_by_ratio(-0.18)
+            if self.chart._crosshair_locked or not self.chart.is_zoomed():
+                self.chart.move_crosshair(-1)
+            else:
+                self.chart.pan_by_ratio(-0.18)
             event.accept()
             return True
         if key == Qt.Key.Key_Right:
-            self.chart.pan_by_ratio(0.18)
+            if self.chart._crosshair_locked or not self.chart.is_zoomed():
+                self.chart.move_crosshair(1)
+            else:
+                self.chart.pan_by_ratio(0.18)
             event.accept()
             return True
         if key == Qt.Key.Key_Up and no_ctrl_alt:
@@ -1012,7 +1323,9 @@ class CryptoV3FollowStrategyDialog(QDialog):
             event.accept()
             return True
         if key == Qt.Key.Key_Escape:
-            if self._chart_maximized:
+            if self.chart._crosshair_locked:
+                self.chart.clear_crosshair_lock()
+            elif self._chart_maximized:
                 self.toggle_chart_maximize()
             else:
                 self.close()

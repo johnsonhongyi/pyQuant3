@@ -92,3 +92,20 @@ def set_sbc_show_boll(enabled: bool) -> None:
     data["sbc_show_boll"] = bool(enabled)
     _atomic_write_preferences(data)
 
+
+def get_sbc_tdx_align_config() -> dict:
+    """获取 SBC 对齐 TDX 配置（H/3V/5V/10V/20V 与趋势线开关）。"""
+    from ats.ui.sbc_tdx_align import normalize_tdx_align_config
+    return normalize_tdx_align_config(_read_preferences().get("sbc_tdx_align"))
+
+
+def set_sbc_tdx_align_config(config: dict) -> dict:
+    """持久化保存 SBC 对齐 TDX 配置并返回规范化副本。"""
+    from ats.ui.sbc_tdx_align import normalize_tdx_align_config
+    normalized = normalize_tdx_align_config(config)
+    data = _read_preferences()
+    data["sbc_tdx_align"] = normalized
+    _atomic_write_preferences(data)
+    return normalized
+
+

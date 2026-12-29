@@ -663,12 +663,14 @@ def detect_edge_for_rect(
     margin: int = 35,
     allow_bottom: bool = True,
     force_nearest: bool = False,
+    outer_edges: Sequence[str] = (),
 ) -> Tuple[Optional[str], RectTuple]:
     """
     检测窗口贴靠的最近安全边框 (top/bottom/left/right)，返回 (edge, target_client_rect)。
     - 同时考量 frame_rect 与 client_rect，解决带标题栏窗口贴顶/贴底偏移导致的吸附不准问题。
     - 贴齐后的坐标严格保证在 safe_rect 内（自动避让 Windows 任务栏）。
-    - 当 force_nearest=True（如用户按 F 键手动触发分组归边）时，无视 margin 强制吸附到最近边。
+    - 当某边属于 outer_edges（无相邻物理显示器）且窗口触及或越过该外边界时，将该边距离记为 0。
+    - 当 force_nearest=True（如用户按 F/Q 键手动触发分组归边）时，无视 margin 强制吸附到最近边。
     """
     fx, fy, fw, fh = frame_rect
     cx, cy, cw, ch = client_rect
@@ -682,17 +684,26 @@ def detect_edge_for_rect(
 
     s_right = sx + sw
     s_bottom = sy + sh
+    outer = set(outer_edges or ())
 
-    d_top = min(abs(fy - sy), abs(cy - sy))
-    d_left = min(abs(fx - sx), abs(cx - sx))
-    d_right = min(abs((fx + fw) - s_right), abs((cx + cw) - s_right))
+    d_top = 0 if ("top" in outer and (fy <= sy or cy <= sy)) else min(abs(fy - sy), abs(cy - sy))
+    d_left = 0 if ("left" in outer and (fx <= sx or cx <= sx)) else min(abs(fx - sx), abs(cx - sx))
+    d_right = (
+        0
+        if ("right" in outer and ((fx + fw) >= s_right or (cx + cw) >= s_right))
+        else min(abs((fx + fw) - s_right), abs((cx + cw) - s_right))
+    )
     candidates: List[Tuple[int, str]] = [
         (d_top, "top"),
         (d_left, "left"),
         (d_right, "right"),
     ]
     if allow_bottom:
-        d_bottom = min(abs((fy + fh) - s_bottom), abs((cy + ch) - s_bottom))
+        d_bottom = (
+            0
+            if ("bottom" in outer and ((fy + fh) >= s_bottom or (cy + ch) >= s_bottom))
+            else min(abs((fy + fh) - s_bottom), abs((cy + ch) - s_bottom))
+        )
         candidates.append((d_bottom, "bottom"))
 
     min_dist, best_edge = min(candidates, key=lambda item: item[0])
@@ -1203,6 +1214,51 @@ def _get_qt_screen_areas(widget: Any = None, *, reference_rect: Any = None) -> T
     return areas, (current_area or areas[0])
 
 
+def _is_editable_text_widget(widget: Any) -> bool:
+    """判定控件是否为文本编辑控件（仅可编辑态才应拦截 Q/F 快捷键）。"""
+    from PyQt6.QtWidgets import QAbstractSpinBox, QLineEdit, QPlainTextEdit, QTextEdit
+
+    if isinstance(widget, QAbstractSpinBox):
+        return not widget.isReadOnly()
+    if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit)):
+        return not widget.isReadOnly()
+    return False
+
+
+def _compute_outer_edges(area: ScreenWorkArea, all_areas: Sequence[ScreenWorkArea], tol: int = 8) -> Tuple[str, ...]:
+    """返回当前显示器在多屏拓扑中没有相邻显示器的外边界列表。"""
+    mx, my, mw, mh = area.monitor_rect
+    m_right = mx + mw
+    m_bottom = my + mh
+    has_left = has_right = has_top = has_bottom = False
+    for other in all_areas:
+        if other.screen_id == area.screen_id:
+            continue
+        ox, oy, ow, oh = other.monitor_rect
+        o_right = ox + ow
+        o_bottom = oy + oh
+        vert_overlap = oy < m_bottom and o_bottom > my
+        horiz_overlap = ox < m_right and o_right > mx
+        if vert_overlap and abs(o_right - mx) <= tol:
+            has_left = True
+        if vert_overlap and abs(ox - m_right) <= tol:
+            has_right = True
+        if horiz_overlap and abs(o_bottom - my) <= tol:
+            has_top = True
+        if horiz_overlap and abs(oy - m_bottom) <= tol:
+            has_bottom = True
+    outer: List[str] = []
+    if not has_left:
+        outer.append("left")
+    if not has_right:
+        outer.append("right")
+    if not has_top:
+        outer.append("top")
+    if not has_bottom:
+        outer.append("bottom")
+    return tuple(outer)
+
+
 def _is_qt_deleted(obj: Any) -> bool:
     if obj is None:
         return True
@@ -1634,6 +1690,13 @@ class QtMagneticDockAdapter:
                         # Legacy changeEvent handlers reopen docked windows on activation.
                         # Only the handle, the explicit launcher or the group command can reopen.
                         return ad is not None and ad.is_hidden()
+                    if et == QEvent.Type.MouseButtonPress:
+                        ad = adapter_ref()
+                        if ad is not None and not ad.is_hidden() and obj.isVisible():
+                            edge = ad.get_anchor_edge()
+                            if edge in VALID_EDGES:
+                                ad.manager._last_active_group = (ad.get_screen_area().screen_id, edge)
+                        return False
                     if et == QEvent.Type.Show:
                         ad = adapter_ref()
                         if ad is not None:
@@ -2018,7 +2081,11 @@ class QtMagneticDockAdapter:
             self.manager.refresh_all_groups()
             return None
 
-        area = self.get_screen_area(force=True)
+        all_areas, area = _get_qt_screen_areas(w)
+        self.screen_id = area.screen_id
+        self._last_screen_area = area
+        self._screen_area_ts = time.monotonic()
+        outer_edges = _compute_outer_edges(area, all_areas)
         cg = w.geometry()
         fg = w.frameGeometry()
         client_rect = (cg.x(), cg.y(), cg.width(), cg.height())
@@ -2032,12 +2099,15 @@ class QtMagneticDockAdapter:
             margin=self.margin,
             allow_bottom=self.allow_bottom,
             force_nearest=force_nearest,
+            outer_edges=outer_edges,
         )
 
         if edge is not None:
             w.anchor_edge = edge
             w.normal_geometry = QRect(*target_rect)
             self.group_pinned_open = False
+            w._has_hovered_since_show = True
+            w._last_show_time = time.time()
             if target_rect == client_rect:
                 if w.windowOpacity() != 1.0:
                     w.setWindowOpacity(1.0)
@@ -2485,11 +2555,15 @@ class QtMagneticDockAdapter:
             return False
 
         if not force_allow:
-            # 文本输入状态下绝不拦截 F / Q
+            # 文本输入状态下绝不拦截 F / Q（只读文本框不拦截）
             try:
+                from PyQt6.QtWidgets import QApplication
                 from ats.ui.styles import is_editing_text
 
-                if is_editing_text(w):
+                focus_w = QApplication.focusWidget()
+                if focus_w is not None and _is_editable_text_widget(focus_w):
+                    return False
+                if focus_w is None and is_editing_text(w):
                     return False
             except Exception:
                 pass
@@ -2522,6 +2596,8 @@ class QtMagneticDockAdapter:
         w.anchor_edge = edge
         w.normal_geometry = QRect(*rect)
         if not getattr(w, "is_hidden_state", False) and w.isVisible() and not w.isMinimized():
+            w._has_hovered_since_show = True
+            w._last_show_time = time.time()
             self._apply_geometry(rect, animate=False)
             hover_timer = getattr(w, "hover_timer", None)
             if hover_timer is not None and not self.group_pinned_open and not hover_timer.isActive():
@@ -3328,7 +3404,7 @@ class MagneticDockManager:
                     return False
                 if event.key() not in (Qt.Key.Key_F, Qt.Key.Key_Q):
                     return False
-                if isinstance(obj, (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox)):
+                if _is_editable_text_widget(obj):
                     return False
                 manager = manager_ref()
                 if manager is None or QApplication.activePopupWidget() is not None:
@@ -3881,22 +3957,24 @@ class MagneticDockManager:
         area = self._adapter_screen_area(adapter, force=True)
         edge = adapter.get_anchor_edge()
         target_screen_id = area.screen_id
+        was_unanchored = edge not in VALID_EDGES
 
-        # 若触发窗口本身尚未贴边，则查找当前屏幕上已存在的最近磁吸分组
-        if edge not in VALID_EDGES:
-            screen_groups = [
-                (ad.screen_id, ad.get_anchor_edge())
-                for ad in self._adapters.values()
-                if ad.is_eligible_for_group() and self._adapter_screen_area(ad, force=True).screen_id == target_screen_id
-            ]
-            if screen_groups:
-                counts: Dict[Tuple[str, str], int] = {}
-                for group in screen_groups:
-                    counts[group] = counts.get(group, 0) + 1
-                target_screen_id, edge = max(counts, key=lambda group: (counts[group], group[1]))
-            elif self.arrange_group_for_adapter(adapter):
-                edge = adapter.get_anchor_edge()
+        # 若触发窗口本身尚未贴边：严禁劫持其他无关分组，改为先将当前窗口自身吸附至最近边并加入该边分组
+        if was_unanchored:
+            if adapter.is_stays_on_top():
+                if hasattr(adapter, "_emit_status"):
+                    adapter._emit_status("📌 当前窗口处于置顶模式（与磁吸互斥），请先按 T 取消置顶再按 Q 磁吸")
+                return "noop"
+            if not adapter.can_dock():
+                return "noop"
+            if hasattr(adapter, "detect_and_snap"):
+                adapter.detect_and_snap(force_nearest=True)
             else:
+                self.arrange_group_for_adapter(adapter)
+            area = self._adapter_screen_area(adapter, force=True)
+            target_screen_id = area.screen_id
+            edge = adapter.get_anchor_edge()
+            if edge not in VALID_EDGES:
                 return "noop"
 
         members = self.get_group_members(target_screen_id, edge)
@@ -3910,6 +3988,13 @@ class MagneticDockManager:
         remote_hidden = self._remote_hidden_members(*group_key)
         any_hidden = any(m.is_hidden() for m in members) or bool(remote_hidden - (last_show or set()))
         edge_cn = EDGE_LABELS.get(edge, edge)
+
+        # 未贴边的单窗首次按 Q：立即贴边并收起为把手（再按 Q 弹出）
+        if was_unanchored and not any_hidden and len(members) == 1:
+            self._hide_group_members(target_screen_id, edge, members, broadcast=True)
+            if hasattr(adapter, "_emit_status"):
+                adapter._emit_status(f"🧲 [{edge_cn}分组] 已磁吸并收起当前窗口（再按 Q 展开）")
+            return "hide"
 
         # 状态机：
         # 1) 只要组内有隐藏窗口，按 Q 一键全部展开至最前；

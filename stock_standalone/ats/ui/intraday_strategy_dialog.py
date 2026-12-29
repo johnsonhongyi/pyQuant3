@@ -48,7 +48,18 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QGroupBox,
     QTextEdit, QPlainTextEdit, QLineEdit, QComboBox, QMessageBox, QFrame, QGridLayout, QProgressBar,
     QScrollArea, QTabWidget, QDoubleSpinBox, QRadioButton, QButtonGroup,
-    QCheckBox, QSlider, QToolBar, QStackedWidget, QSizePolicy
+    QCheckBox, QSlider, QToolBar, QToolButton, QMenu, QStackedWidget, QSizePolicy
+)
+from ats.ui.sbc_tdx_align import (
+    TDX_ALIGN_LINE_KEYS,
+    TDX_ALIGN_VWAP_WINDOWS,
+    TDX_ALIGN_COLORS,
+    TDX_ALIGN_LABELS,
+    TDX_ALIGN_WIDTHS,
+    normalize_tdx_align_config,
+    extract_daily_pv_history,
+    compute_tdx_align_intraday,
+    compute_tdx_align_kline,
 )
 from PyQt6.QtCore import Qt, QObject, QTimer, pyqtSignal, QSettings, QParallelAnimationGroup, QPropertyAnimation, QEasingCurve, QRect, QRectF, QEvent, QPoint, QPointF
 from PyQt6.QtGui import QColor, QFont, QBrush, QIcon, QPainter, QPen, QPainterPath, QCursor, QPolygon, QPolygonF, QPixmap
@@ -882,6 +893,7 @@ class SBCChartCanvas(QWidget):
     MARGIN_BOTTOM = 22
     OPEN_FLASH_DURATION: float = 10.0  # 🌟 开盘/撮合高开红线与低开绿线慢闪持续时长 (秒)，10 秒后自动停机稳态常亮
     _amplitude_data_ready = pyqtSignal(str, object)
+    _tdx_pv_data_ready = pyqtSignal(str, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -905,13 +917,23 @@ class SBCChartCanvas(QWidget):
         self.channel_overlay_enabled = True
         self.show_gap_channels: bool = True  # 🌟 通达信同款跳空缺口通道带 (灰白半透明通道，动态阶梯回补，补回多少减少多少)
         self.show_info_hud: bool = True      # 🏷️ 通道指标与活跃度标牌 HUD 开关 (支持快捷键 I 切换)
-        from ats.ui.sbc_preferences import get_sbc_theme_mode, get_sbc_show_boll
+        from ats.ui.sbc_preferences import get_sbc_theme_mode, get_sbc_show_boll, get_sbc_tdx_align_config
         self.theme_mode: str = get_sbc_theme_mode()  # 🎨 3 组主题配色: pitch_dark / deep_navy / pro_charcoal
         self.show_boll: bool = get_sbc_show_boll()    # 📈 通达信标准 BOLL 布林带开关 (默认打开)
+        _tdx_cfg = get_sbc_tdx_align_config()
+        self.tdx_align_enabled: bool = _tdx_cfg["enabled"]
+        self.tdx_align_lines: Dict[str, bool] = dict(_tdx_cfg["lines"])
+        self.tdx_align_show_trend: bool = _tdx_cfg["show_trend"]
+        self.tdx_daily_pv_history: Tuple[Tuple[str, float, float], ...] = ()
+        self._tdx_pv_code: str = ""
+        self._tdx_pv_fetching_codes = set()
+        self._tdx_pv_retry_after = {}
+        self._tdx_align_cache = None
         self.amplitude_info = {}  # 📊 存储标的近 5 日振幅高低与活跃度指标 (均振、极值、每日明细)
         self._amplitude_fetching_codes = set()
         self._amplitude_retry_after = {}
         self._amplitude_data_ready.connect(self._on_amplitude_data_received, Qt.ConnectionType.QueuedConnection)
+        self._tdx_pv_data_ready.connect(self._on_tdx_pv_data_received, Qt.ConnectionType.QueuedConnection)
 
         # 🔍 缩放与平移视口状态
         self._zoom_start_idx = 0
@@ -1036,6 +1058,394 @@ class SBCChartCanvas(QWidget):
         if parent_win and hasattr(parent_win, "_update_boll_btn_style"):
             parent_win._update_boll_btn_style()
         self.update()
+
+    def get_tdx_align_config(self) -> Dict[str, Any]:
+        """获取当前画布的对齐 TDX 配置副本。"""
+        return normalize_tdx_align_config({
+            "enabled": getattr(self, "tdx_align_enabled", True),
+            "lines": dict(getattr(self, "tdx_align_lines", {})),
+            "show_trend": getattr(self, "tdx_align_show_trend", True),
+        })
+
+    def apply_tdx_align_config(self, cfg: Dict[str, Any], persist: bool = True) -> Dict[str, Any]:
+        """应用对齐 TDX 配置并立即刷新静态图层缓存。"""
+        norm = normalize_tdx_align_config(cfg)
+        self.tdx_align_enabled = norm["enabled"]
+        self.tdx_align_lines = dict(norm["lines"])
+        self.tdx_align_show_trend = norm["show_trend"]
+        if persist:
+            from ats.ui.sbc_preferences import set_sbc_tdx_align_config
+            set_sbc_tdx_align_config(norm)
+        self._static_layer_token = None
+        if self.tdx_align_enabled and getattr(self, "code", ""):
+            self.ensure_tdx_daily_pv_history(self.code)
+        parent_win = self.window()
+        if parent_win and hasattr(parent_win, "_update_tdx_align_btn_style"):
+            parent_win._update_tdx_align_btn_style()
+        self.update()
+        return norm
+
+    def toggle_tdx_align(self):
+        """切换对齐 TDX 总开关并持久化。"""
+        cfg = self.get_tdx_align_config()
+        cfg["enabled"] = not cfg["enabled"]
+        self.apply_tdx_align_config(cfg, persist=True)
+
+    def toggle_tdx_align_line(self, key: str):
+        """逐条切换 H/3V/5V/10V/20V 显示开关并持久化。"""
+        if key not in TDX_ALIGN_LINE_KEYS:
+            return
+        cfg = self.get_tdx_align_config()
+        cfg["lines"][key] = not cfg["lines"].get(key, True)
+        self.apply_tdx_align_config(cfg, persist=True)
+
+    def toggle_tdx_align_trend(self):
+        """切换趋势线（连续曲线 + 末端斜率延展）显示开关并持久化。"""
+        cfg = self.get_tdx_align_config()
+        cfg["show_trend"] = not cfg["show_trend"]
+        self.apply_tdx_align_config(cfg, persist=True)
+
+    def _on_tdx_pv_data_received(self, code: str, pv_hist: object):
+        """后台线程拉取日线历史量额完成后，在 UI 线程安全挂载并刷新。"""
+        c_clean = str(code or "").zfill(6)
+        self._tdx_pv_fetching_codes.discard(c_clean)
+        if pv_hist:
+            self._tdx_pv_retry_after.pop(c_clean, None)
+            if c_clean == str(getattr(self, "code", "")).zfill(6):
+                self.tdx_daily_pv_history = tuple(pv_hist)
+                self._tdx_pv_code = c_clean
+                self._tdx_align_cache = None
+                self._static_layer_token = None
+                self.update()
+        else:
+            self._tdx_pv_retry_after[c_clean] = time.monotonic() + 30.0
+
+    def ensure_tdx_daily_pv_history(self, code: str):
+        """零主线程阻塞地准备历史日线 PV 基准（优先内存缓存，缺失时后台线程拉取）。"""
+        c_clean = str(code or "").zfill(6)
+        if not c_clean or c_clean == "000000":
+            return
+        if self._tdx_pv_code == c_clean and self.tdx_daily_pv_history:
+            return
+        try:
+            from ats.tdx_realtime_fetcher import TDXRealtimeFetcher
+            fetcher = TDXRealtimeFetcher._instance
+            is_idx = normalize_tdx_target(c_clean)[0]
+            if fetcher is not None:
+                df_day = fetcher.get_cached_kline_bars(c_clean, category="day", min_count=20)
+                if df_day is not None and not df_day.empty:
+                    pv_hist = extract_daily_pv_history(df_day, is_index=is_idx)
+                    if pv_hist:
+                        self.tdx_daily_pv_history = pv_hist
+                        self._tdx_pv_code = c_clean
+                        self._tdx_align_cache = None
+                        self._static_layer_token = None
+                        return
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                return
+            if c_clean in self._tdx_pv_fetching_codes or time.monotonic() < self._tdx_pv_retry_after.get(c_clean, 0.0):
+                return
+            self._tdx_pv_fetching_codes.add(c_clean)
+
+            def _async_fetch_pv():
+                pv_res = ()
+                try:
+                    bg_fetcher = fetcher or TDXRealtimeFetcher.get_instance()
+                    d_df = bg_fetcher.fetch_kline_bars(c_clean, category="day", count=45)
+                    pv_res = extract_daily_pv_history(d_df, is_index=is_idx)
+                except Exception as exc:
+                    logger.debug(f"[对齐TDX] 后台拉取 {c_clean} 日线基准异常: {exc}")
+                finally:
+                    try:
+                        self._tdx_pv_data_ready.emit(c_clean, pv_res)
+                    except RuntimeError:
+                        pass
+
+            threading.Thread(target=_async_fetch_pv, daemon=True).start()
+        except Exception as exc:
+            logger.debug(f"[对齐TDX] ensure_tdx_daily_pv_history 异常: {exc}")
+
+    def _get_tdx_align_overlay(self):
+        """按 (_data_revision, period_mode, code, tdx_daily_pv_history) 缓存计算对齐 TDX 叠加数据。"""
+        if not getattr(self, "tdx_align_enabled", True):
+            return None
+        df = getattr(self, "df_intraday", None)
+        if df is None or df.empty:
+            return None
+        p_mode = str(getattr(self, "period_mode", "1m")).lower().strip()
+        c_clean = str(getattr(self, "code", "") or "").zfill(6)
+        pv_hist = self.tdx_daily_pv_history if getattr(self, "_tdx_pv_code", "") == c_clean else ()
+        cache_key = (getattr(self, "_data_revision", 0), p_mode, c_clean, pv_hist)
+        cached = getattr(self, "_tdx_align_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
+        is_idx = normalize_tdx_target(c_clean)[0] if c_clean and c_clean != "000000" else False
+        if p_mode in ("5m", "15m", "30m", "60m", "day", "2d", "2k", "3k", "week", "month"):
+            overlay = compute_tdx_align_kline(df, period_mode=p_mode, daily_pv_history=pv_hist, is_index=is_idx)
+        else:
+            overlay = compute_tdx_align_intraday(df, daily_pv_history=pv_hist, is_index=is_idx)
+        self._tdx_align_cache = (cache_key, overlay)
+        return overlay
+
+    def _draw_tdx_align_readout(
+        self,
+        painter: QPainter,
+        margin_left: int,
+        margin_top: int,
+        chart_h: int,
+        overlay,
+        p_dec: int = 2,
+    ):
+        """在主图左上角绘制通达信同款竖排数值面板（H / 3V / 5V / 10V / 20V），自动避让活跃度卡片。"""
+        if overlay is None or not getattr(self, "tdx_align_enabled", True):
+            return
+        lines_cfg = getattr(self, "tdx_align_lines", {}) or {}
+        show_trend = bool(getattr(self, "tdx_align_show_trend", True))
+        rows = []
+        for key in TDX_ALIGN_LINE_KEYS:
+            if not lines_cfg.get(key, True):
+                continue
+            val = float(overlay.latest_values.get(key, 0.0) or 0.0)
+            if val <= 0.0 or not np.isfinite(val):
+                continue
+            arrow = f" {overlay.slopes.get(key, '')}" if (show_trend and key != "H" and overlay.slopes.get(key)) else ""
+            rows.append((key, f"{key}:{val:.{p_dec}f}{arrow}", QColor(TDX_ALIGN_COLORS[key])))
+        if not rows:
+            return
+
+        p_mode = str(getattr(self, "period_mode", "1m")).lower().strip()
+        is_kline = p_mode in ("5m", "15m", "30m", "60m", "day", "2d", "2k", "3k", "week", "month")
+        has_amp_hud = bool(getattr(self, "show_info_hud", True) and (getattr(self, "amplitude_info", None) or {}).get("days"))
+        if is_kline:
+            ch_h = getattr(self, "_channel_box_h", 0) if getattr(self, "show_info_hud", True) else 0
+            if has_amp_hud:
+                box_y = int(margin_top + 3 + ch_h + 4 + 48)
+            elif ch_h > 0:
+                box_y = int(margin_top + 3 + ch_h + 6)
+            else:
+                box_y = int(margin_top + 6)
+        else:
+            box_y = int(margin_top + (54 if has_amp_hud else 18))
+
+        box_x = int(margin_left + 4)
+        line_h = 14
+        box_h = len(rows) * line_h + 6
+        if box_y + box_h > margin_top + chart_h - 4:
+            return
+
+        font = QFont("Consolas", 8, QFont.Weight.Bold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        max_w = max(fm.horizontalAdvance(txt) for _, txt, _ in rows)
+        box_w = max_w + 12
+
+        painter.save()
+        painter.setPen(QPen(QColor("#253248"), 1))
+        painter.setBrush(QBrush(QColor(10, 15, 26, 185)))
+        painter.drawRoundedRect(box_x, box_y, box_w, box_h, 3, 3)
+        for idx_r, (_k, txt, col) in enumerate(rows):
+            painter.setPen(QPen(col))
+            painter.drawText(box_x + 6, box_y + 13 + idx_r * line_h, txt)
+        painter.restore()
+
+    def _draw_tdx_align_intraday(
+        self,
+        painter: QPainter,
+        margin_left: int,
+        margin_top: int,
+        chart_w: int,
+        active_chart_w: int,
+        main_h: int,
+        min_p: float,
+        max_p: float,
+        time_to_x,
+        price_to_y,
+        pixel_columns,
+        start_i: int,
+        end_i: int,
+        overlay,
+    ):
+        """在分时/多日分时裁切区内绘制对齐 TDX 曲线、趋势延展线及 H 最高价线。"""
+        if overlay is None:
+            return
+        lines_cfg = getattr(self, "tdx_align_lines", {}) or {}
+        show_trend = bool(getattr(self, "tdx_align_show_trend", True))
+        right_pad_px = max(0, chart_w - active_chart_w)
+
+        painter.save()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        try:
+            if show_trend:
+                # 1. 按 20V -> 10V -> 5V -> 3V 层次绘制连续滚动均价趋势曲线
+                for key in ("20V", "10V", "5V", "3V"):
+                    if not lines_cfg.get(key, True):
+                        continue
+                    full_arr = overlay.curves.get(key)
+                    if full_arr is None or len(full_arr) == 0:
+                        continue
+                    vis_arr = np.asarray(full_arr[start_i:end_i + 1], dtype=float)
+                    n_vis = len(vis_arr)
+                    if n_vis < 2:
+                        continue
+                    col = QColor(TDX_ALIGN_COLORS[key])
+                    width = float(TDX_ALIGN_WIDTHS.get(key, 1.5))
+                    if len(pixel_columns) == n_vis and np.isfinite(vis_arr).all():
+                        idxs = _pixel_extreme_indices(vis_arr, pixel_columns)
+                    else:
+                        idxs = np.arange(n_vis)
+                    path = QPainterPath()
+                    started = False
+                    last_x = None
+                    last_y = None
+                    last_i = -1
+                    for i in idxs:
+                        v = float(vis_arr[i])
+                        if not np.isfinite(v) or v <= 0.001:
+                            started = False
+                            continue
+                        px_x = time_to_x(int(i))
+                        px_y = price_to_y(v)
+                        if not started:
+                            path.moveTo(px_x, px_y)
+                            started = True
+                        else:
+                            path.lineTo(px_x, px_y)
+                        last_x, last_y, last_i = px_x, px_y, int(i)
+                    if started:
+                        painter.setPen(QPen(col, width, Qt.PenStyle.SolidLine))
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
+                        painter.drawPath(path)
+
+                        # 末端短虚线趋势斜率延展
+                        slp = float(overlay.slope_per_bar.get(key, 0.0) or 0.0)
+                        ext_px = min(max(0, right_pad_px - 4), 22)
+                        if last_x is not None and last_y is not None and ext_px >= 6 and last_i >= 0 and np.isfinite(slp):
+                            last_val = float(vis_arr[last_i])
+                            bar_px = active_chart_w / max(1.0, float(n_vis - 1))
+                            proj_bars = ext_px / max(0.5, bar_px)
+                            raw_target = last_val + slp * proj_bars
+                            max_delta = (max_p - min_p) * 0.12
+                            clamped_target = max(last_val - max_delta, min(last_val + max_delta, raw_target))
+                            end_y = max(margin_top + 2, min(margin_top + main_h - 2, price_to_y(clamped_target)))
+                            ext_col = QColor(col.red(), col.green(), col.blue(), 190)
+                            painter.setPen(QPen(ext_col, 1.2, Qt.PenStyle.DashLine))
+                            painter.drawLine(int(last_x), int(last_y), int(min(margin_left + chart_w - 1, last_x + ext_px)), int(end_y))
+            else:
+                # 仅水平参考线模式
+                for key in ("20V", "10V", "5V", "3V"):
+                    if not lines_cfg.get(key, True):
+                        continue
+                    val = float(overlay.latest_values.get(key, 0.0) or 0.0)
+                    if val <= 0.001 or not (min_p <= val <= max_p):
+                        continue
+                    col = QColor(TDX_ALIGN_COLORS[key])
+                    yy = price_to_y(val)
+                    painter.setPen(QPen(col, 1.2, Qt.PenStyle.DotLine))
+                    painter.drawLine(int(margin_left), int(yy), int(margin_left + chart_w), int(yy))
+
+            # H（当日最高价）参考线
+            if lines_cfg.get("H", True):
+                h_val = float(overlay.today_high or 0.0)
+                if h_val > 0.001 and min_p <= h_val <= max_p:
+                    hy = price_to_y(h_val)
+                    h_col = QColor(TDX_ALIGN_COLORS["H"])
+                    local_start = max(0, int(overlay.latest_day_start_idx) - int(start_i))
+                    hx_start = int(time_to_x(local_start)) if local_start < max(1, end_i - start_i + 1) else int(margin_left)
+                    if hx_start > margin_left:
+                        guide_col = QColor(h_col.red(), h_col.green(), h_col.blue(), 75)
+                        painter.setPen(QPen(guide_col, 1.0, Qt.PenStyle.DotLine))
+                        painter.drawLine(int(margin_left), int(hy), hx_start, int(hy))
+                    painter.setPen(QPen(h_col, float(TDX_ALIGN_WIDTHS["H"]), Qt.PenStyle.DashLine))
+                    painter.drawLine(hx_start, int(hy), int(margin_left + chart_w), int(hy))
+        finally:
+            painter.restore()
+
+    def _draw_tdx_align_kline(
+        self,
+        painter: QPainter,
+        margin_left: int,
+        margin_top: int,
+        chart_w: int,
+        main_h: int,
+        min_p: float,
+        max_p: float,
+        k_to_x,
+        k_to_y,
+        start_i: int,
+        end_i: int,
+        overlay,
+        right_axis_labels: list,
+        k_dec: int = 2,
+    ):
+        """在 K 线裁切区外完成对齐 TDX 曲线/水平线及右侧标签挂载。"""
+        if overlay is None:
+            return
+        lines_cfg = getattr(self, "tdx_align_lines", {}) or {}
+        show_trend = bool(getattr(self, "tdx_align_show_trend", True))
+        n_vis = max(0, end_i - start_i + 1)
+        if n_vis <= 0:
+            return
+
+        painter.save()
+        painter.setClipRect(int(margin_left), int(margin_top), int(chart_w), int(main_h))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if show_trend:
+            for key in ("20V", "10V", "5V", "3V"):
+                if not lines_cfg.get(key, True):
+                    continue
+                full_arr = overlay.curves.get(key)
+                if full_arr is None or len(full_arr) == 0:
+                    continue
+                vis_arr = np.asarray(full_arr[start_i:end_i + 1], dtype=float)
+                if len(vis_arr) < 2:
+                    continue
+                col = QColor(TDX_ALIGN_COLORS[key])
+                path = QPainterPath()
+                started = False
+                for i, v in enumerate(vis_arr):
+                    if not np.isfinite(v) or v <= 0.001:
+                        started = False
+                        continue
+                    px_x = k_to_x(i)
+                    px_y = k_to_y(float(v))
+                    if not started:
+                        path.moveTo(px_x, px_y)
+                        started = True
+                    else:
+                        path.lineTo(px_x, px_y)
+                if started:
+                    painter.setPen(QPen(col, float(TDX_ALIGN_WIDTHS.get(key, 1.4)), Qt.PenStyle.SolidLine))
+                    painter.drawPath(path)
+        else:
+            for key in ("20V", "10V", "5V", "3V"):
+                if not lines_cfg.get(key, True):
+                    continue
+                val = float(overlay.latest_values.get(key, 0.0) or 0.0)
+                if val <= 0.001 or not (min_p <= val <= max_p):
+                    continue
+                yy = k_to_y(val)
+                painter.setPen(QPen(QColor(TDX_ALIGN_COLORS[key]), 1.2, Qt.PenStyle.DotLine))
+                painter.drawLine(int(margin_left), int(yy), int(margin_left + chart_w), int(yy))
+
+        if lines_cfg.get("H", True):
+            h_val = float(overlay.today_high or 0.0)
+            if h_val > 0.001 and min_p <= h_val <= max_p:
+                hy = k_to_y(h_val)
+                painter.setPen(QPen(QColor(TDX_ALIGN_COLORS["H"]), 1.1, Qt.PenStyle.DashLine))
+                painter.drawLine(int(margin_left + chart_w * 0.35), int(hy), int(margin_left + chart_w), int(hy))
+        painter.restore()
+
+        for key in TDX_ALIGN_LINE_KEYS:
+            if not lines_cfg.get(key, True):
+                continue
+            val = float(overlay.latest_values.get(key, 0.0) or 0.0)
+            if val > 0.001 and min_p <= val <= max_p:
+                right_axis_labels.append((
+                    k_to_y(val),
+                    f"{key}:{val:.{k_dec}f}",
+                    QColor(TDX_ALIGN_COLORS[key]),
+                    QFont("Consolas", 7, QFont.Weight.Bold),
+                ))
 
     def _extract_intraday_bar_volumes(self, df_view: pd.DataFrame) -> np.ndarray:
         """
@@ -1351,6 +1761,17 @@ class SBCChartCanvas(QWidget):
                     self.show_info_hud = not getattr(self, 'show_info_hud', True)
                     self._static_layer_token = None
                     self.update()
+                event.accept()
+                return
+        elif key == Qt.Key.Key_W and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            from ats.ui.styles import is_editing_text
+            if not is_editing_text(self):
+                if is_alt_modifier_active(event):
+                    cfg = self.get_tdx_align_config()
+                    cfg["enabled"] = not cfg["enabled"]
+                    sync_all_open_sbc_tdx_align(cfg, trigger_dlg=parent_win if isinstance(parent_win, SBCIntradayChartDialog) else None)
+                else:
+                    self.toggle_tdx_align()
                 event.accept()
                 return
         elif key == Qt.Key.Key_Up:
@@ -2571,6 +2992,80 @@ class SBCChartCanvas(QWidget):
         act_hud.triggered.connect(_toggle_hud)
         menu.addAction(act_hud)
 
+        tdx_menu = menu.addMenu("📐 对齐TDX (H/3V/5V/10V/20V)")
+        tdx_menu.setStyleSheet(menu.styleSheet())
+        tdx_enabled = bool(getattr(self, "tdx_align_enabled", True))
+        tdx_lines = dict(getattr(self, "tdx_align_lines", {}))
+        tdx_trend = bool(getattr(self, "tdx_align_show_trend", True))
+
+        act_tdx_master = QAction("启用对齐TDX (W 键)", tdx_menu)
+        act_tdx_master.setCheckable(True)
+        act_tdx_master.setChecked(tdx_enabled)
+        def _toggle_tdx_master():
+            cfg = self.get_tdx_align_config()
+            cfg["enabled"] = not cfg["enabled"]
+            if is_alt_modifier_active():
+                sync_all_open_sbc_tdx_align(cfg, trigger_dlg=parent_win if isinstance(parent_win, SBCIntradayChartDialog) else None)
+            else:
+                self.apply_tdx_align_config(cfg, persist=True)
+        act_tdx_master.triggered.connect(_toggle_tdx_master)
+        tdx_menu.addAction(act_tdx_master)
+        tdx_menu.addSeparator()
+
+        _line_color_names = {"H": "红", "3V": "紫", "5V": "白", "10V": "黄", "20V": "绿"}
+        for lk in TDX_ALIGN_LINE_KEYS:
+            act_lk = QAction(f"{TDX_ALIGN_LABELS[lk]} · {_line_color_names.get(lk, '')}", tdx_menu)
+            act_lk.setCheckable(True)
+            act_lk.setChecked(bool(tdx_lines.get(lk, True)))
+            def _toggle_lk(_checked=False, line_key=lk):
+                cfg = self.get_tdx_align_config()
+                cfg["lines"][line_key] = not cfg["lines"].get(line_key, True)
+                if is_alt_modifier_active():
+                    sync_all_open_sbc_tdx_align(cfg, trigger_dlg=parent_win if isinstance(parent_win, SBCIntradayChartDialog) else None)
+                else:
+                    self.apply_tdx_align_config(cfg, persist=True)
+            act_lk.triggered.connect(_toggle_lk)
+            tdx_menu.addAction(act_lk)
+
+        tdx_menu.addSeparator()
+        act_tdx_trend = QAction("趋势线 (曲线与斜率延展)", tdx_menu)
+        act_tdx_trend.setCheckable(True)
+        act_tdx_trend.setChecked(tdx_trend)
+        def _toggle_tdx_trend():
+            cfg = self.get_tdx_align_config()
+            cfg["show_trend"] = not cfg["show_trend"]
+            if is_alt_modifier_active():
+                sync_all_open_sbc_tdx_align(cfg, trigger_dlg=parent_win if isinstance(parent_win, SBCIntradayChartDialog) else None)
+            else:
+                self.apply_tdx_align_config(cfg, persist=True)
+        act_tdx_trend.triggered.connect(_toggle_tdx_trend)
+        tdx_menu.addAction(act_tdx_trend)
+
+        tdx_menu.addSeparator()
+        act_tdx_all = QAction("全选所有线", tdx_menu)
+        def _preset_all():
+            cfg = self.get_tdx_align_config()
+            cfg["enabled"] = True
+            cfg["lines"] = {k: True for k in TDX_ALIGN_LINE_KEYS}
+            if is_alt_modifier_active():
+                sync_all_open_sbc_tdx_align(cfg, trigger_dlg=parent_win if isinstance(parent_win, SBCIntradayChartDialog) else None)
+            else:
+                self.apply_tdx_align_config(cfg, persist=True)
+        act_tdx_all.triggered.connect(_preset_all)
+        tdx_menu.addAction(act_tdx_all)
+
+        act_tdx_short = QAction("仅留 H+3V+5V", tdx_menu)
+        def _preset_short():
+            cfg = self.get_tdx_align_config()
+            cfg["enabled"] = True
+            cfg["lines"] = {k: (k in ("H", "3V", "5V")) for k in TDX_ALIGN_LINE_KEYS}
+            if is_alt_modifier_active():
+                sync_all_open_sbc_tdx_align(cfg, trigger_dlg=parent_win if isinstance(parent_win, SBCIntradayChartDialog) else None)
+            else:
+                self.apply_tdx_align_config(cfg, persist=True)
+        act_tdx_short.triggered.connect(_preset_short)
+        tdx_menu.addAction(act_tdx_short)
+
         theme_display = {
             "pitch_dark": "暗夜极黑 (OLED)",
             "deep_navy": "深海邃蓝 (Navy)",
@@ -3035,6 +3530,24 @@ class SBCChartCanvas(QWidget):
                             painter.setPen(QPen(QColor("#CBD5E1")))
                             painter.drawText(hud_x + 8, hud_y + 73, f"成交量: {v_str}")
 
+                            # 行 5 (可选): 对齐 TDX 光标读数
+                            tdx_curves_hud = c_info.get("tdx_curves") or {}
+                            if tdx_curves_hud and getattr(self, "tdx_align_enabled", True):
+                                lines_cfg_hud = getattr(self, "tdx_align_lines", {}) or {}
+                                tdx_parts = []
+                                for lk in ("3V", "5V", "10V", "20V"):
+                                    if not lines_cfg_hud.get(lk, True):
+                                        continue
+                                    arr_lk = tdx_curves_hud.get(lk)
+                                    if arr_lk is not None and 0 <= idx_hover < len(arr_lk):
+                                        val_lk = float(arr_lk[idx_hover])
+                                        if np.isfinite(val_lk) and val_lk > 0.001:
+                                            tdx_parts.append(f"{lk}:{val_lk:.2f}")
+                                if tdx_parts:
+                                    painter.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+                                    painter.setPen(QPen(QColor("#FACC15")))
+                                    painter.drawText(hud_x + 8, hud_y + 82, " ".join(tdx_parts))
+
             # 5. 🔍 局部缩放状态提示 (默认彻底隐藏不遮挡任何内容，仅当鼠标移至右上角时展开悬浮气泡)
             if self._is_zoomed() and self._coord_info.get("ready"):
                 ml = self._coord_info["margin_left"]
@@ -3142,6 +3655,7 @@ class SBCChartCanvas(QWidget):
                 else:
                     path.lineTo(px, py)
                 painter.drawEllipse(QPointF(px, py), 2, 2)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawPath(path)
             painter.drawText(x + 6, y + 68, "09:15 → 09:25 撮合轨迹，不作为分钟成交线")
         finally:
@@ -3152,8 +3666,10 @@ class SBCChartCanvas(QWidget):
         scalar_keys = ("code", "period_mode", "_data_revision", "_zoom_start_idx", "_zoom_end_idx",
                        "_is_right_anchored", "_visible_bar_count", "selected_trade_id", "_vol_mode",
                        "open_price", "vwap", "high_price", "low_price", "target_sell_min", "target_sell_max",
-                       "channel_overlay_enabled", "auto_eval_enabled", "market_phase", "auction_price", "show_gap_channels", "theme_mode", "show_boll", "show_info_hud")
-        object_keys = ("channel_info", "multi_vwap_snapshot", "strategy_eval_result", "amplitude_info", "auction_samples")
+                       "channel_overlay_enabled", "auto_eval_enabled", "market_phase", "auction_price", "show_gap_channels", "theme_mode", "show_boll", "show_info_hud",
+                       "tdx_align_enabled", "tdx_align_show_trend")
+        object_keys = ("channel_info", "multi_vwap_snapshot", "strategy_eval_result", "amplitude_info", "auction_samples",
+                       "tdx_align_lines", "tdx_daily_pv_history")
         ratio = self.devicePixelRatioF()
         token = (self.width(), self.height(), ratio, self.font().toString(),
                  tuple(getattr(self, key, None) for key in scalar_keys),
@@ -3288,7 +3804,26 @@ class SBCChartCanvas(QWidget):
                 all_cands.append(float(raw_auc_p))
 
         # 仅在非竞价且实盘交易时，才纳入日线/通道/目标等外部参考位，并严格增加合理性门禁
+        tdx_overlay = self._get_tdx_align_overlay()
+        tdx_lines_cfg = getattr(self, "tdx_align_lines", {}) or {}
         if not auction_active:
+            if tdx_overlay is not None:
+                for key in ("3V", "5V", "10V", "20V"):
+                    if not tdx_lines_cfg.get(key, True):
+                        continue
+                    if getattr(self, "tdx_align_show_trend", True):
+                        arr_c = tdx_overlay.curves.get(key)
+                        if arr_c is not None and len(arr_c) > start_i:
+                            seg = np.asarray(arr_c[start_i:end_i + 1], dtype=float)
+                            valid_seg = seg[np.isfinite(seg) & (seg > 0.001)]
+                            if valid_seg.size > 0:
+                                for cand_v in (float(np.min(valid_seg)), float(np.max(valid_seg))):
+                                    if op_ref <= 0.01 or (op_ref * 0.5 <= cand_v <= op_ref * 2.0):
+                                        all_cands.append(cand_v)
+                    else:
+                        cand_v = float(tdx_overlay.latest_values.get(key, 0.0) or 0.0)
+                        if cand_v > 0.001 and (op_ref <= 0.01 or (op_ref * 0.5 <= cand_v <= op_ref * 2.0)):
+                            all_cands.append(cand_v)
             if multi_vwap is not None:
                 for name in ("vwap_1d", "vwap_5d", "vwap_10d"):
                     value = getattr(multi_vwap, name, None)
@@ -3375,6 +3910,11 @@ class SBCChartCanvas(QWidget):
             "vols": vols_intraday,
             "open_price": op_ref,
             "n_items": len(prices),
+            "tdx_curves": (
+                {k: np.asarray(tdx_overlay.curves[k][start_i:end_i + 1], dtype=float) for k in tdx_overlay.curves}
+                if tdx_overlay is not None else {}
+            ),
+            "tdx_today_high": float(tdx_overlay.today_high) if tdx_overlay is not None else 0.0,
         }
 
         def price_to_y(p_val: float) -> float:
@@ -3618,6 +4158,7 @@ class SBCChartCanvas(QWidget):
             for i in _pixel_extreme_indices(vwaps, pixel_columns)[1:]:
                 if vwaps[i] > 0.01:
                     path_vwap.lineTo(time_to_x(i), price_to_y(vwaps[i]))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#ffd700"), 1.5, Qt.PenStyle.DashLine))
             painter.drawPath(path_vwap)
 
@@ -3628,8 +4169,16 @@ class SBCChartCanvas(QWidget):
             for i in _pixel_extreme_indices(prices, pixel_columns)[1:]:
                 if prices[i] > 0.01:
                     path_p.lineTo(time_to_x(i), price_to_y(prices[i]))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#00b4d8"), 1.8))
             painter.drawPath(path_p)
+
+        # 📐 对齐 TDX 多日滚动均价曲线 (3V/5V/10V/20V) + 末端趋势延展 + H 最高价线
+        if tdx_overlay is not None:
+            self._draw_tdx_align_intraday(
+                painter, margin_left, margin_top, chart_w, active_chart_w, main_h,
+                min_p, max_p, time_to_x, price_to_y, pixel_columns, start_i, end_i, tdx_overlay
+            )
 
         # 今日首根一分钟 OHLC 标记：开盘横杠、首分钟高低影线和开收方向。
         if opening_bar:
@@ -3791,12 +4340,24 @@ class SBCChartCanvas(QWidget):
             for label, value, color in refs:
                 if label == current_ref or value is None or value <= 0:
                     continue
+                if tdx_overlay is not None and label == "5D" and tdx_lines_cfg.get("5V", True):
+                    continue
+                if tdx_overlay is not None and label == "10D" and tdx_lines_cfg.get("10V", True):
+                    continue
                 if auction_active and not (min_p <= value <= max_p):
                     continue
                 y_ref = price_to_y(float(value))
                 painter.setPen(QPen(QColor(color), 1, Qt.PenStyle.DotLine))
                 painter.drawLine(int(margin_left), int(y_ref), int(margin_left + chart_w), int(y_ref))
                 right_axis_labels.append((y_ref, f"{label}:{value:.{p_dec}f}", QColor(color)))
+
+        if tdx_overlay is not None:
+            for key in TDX_ALIGN_LINE_KEYS:
+                if not tdx_lines_cfg.get(key, True):
+                    continue
+                val = float(tdx_overlay.latest_values.get(key, 0.0) or 0.0)
+                if val > 0.001 and min_p <= val <= max_p:
+                    right_axis_labels.append((price_to_y(val), f"{key}:{val:.{p_dec}f}", QColor(TDX_ALIGN_COLORS[key])))
 
         # 右侧价格标签按目标价位就近排布，避让现价胶囊与彼此，水平线仍留在真实价格位置。
         placed_right_y = list(reserved_right_y)
@@ -3815,6 +4376,10 @@ class SBCChartCanvas(QWidget):
             painter.setPen(QPen(label_color, 1))
             painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
             painter.drawText(int(margin_left + chart_w + 3), int(label_y + 3), label_text)
+
+        # 📐 左上角 TDX 对齐竖排数值面板（H / 3V / 5V / 10V / 20V）
+        if tdx_overlay is not None:
+            self._draw_tdx_align_readout(painter, margin_left, margin_top, chart_h, tdx_overlay, p_dec=p_dec)
 
         # 通道关键位只覆盖当前交易日，并贴近最新数据点显示在图内；颜色、底板和线型均与 VWAP/现价区分。
         if chan and len(prices) > 0:
@@ -4475,6 +5040,13 @@ class SBCChartCanvas(QWidget):
             "bar_step": bar_step,
             "right_pad_bars": RIGHT_PAD_BARS,
         }
+        tdx_kline_overlay = self._get_tdx_align_overlay()
+        if tdx_kline_overlay is not None:
+            self._coord_info["tdx_curves"] = {
+                k: np.asarray(tdx_kline_overlay.curves[k][start_i:end_i + 1], dtype=float)
+                for k in tdx_kline_overlay.curves
+            }
+            self._coord_info["tdx_today_high"] = float(tdx_kline_overlay.today_high)
 
         max_v = max(vols) if len(vols) > 0 and max(vols) > 0 else 1.0
 
@@ -4561,6 +5133,7 @@ class SBCChartCanvas(QWidget):
                         path_ch_dn.lineTo(k_to_x(i), k_to_y(v))
 
             # 上下轨用通达信亮白色粗实线，中轨用白点划线
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#FFFFFF"), 1.5, Qt.PenStyle.SolidLine))
             painter.drawPath(path_ch_up)
             painter.drawPath(path_ch_dn)
@@ -4588,6 +5161,7 @@ class SBCChartCanvas(QWidget):
                             path_b_mid.lineTo(k_to_x(i), k_to_y(b_mid[i]))
 
             # 通达信经典三轨配色与线型：
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             # 上轨 (UB): 亮黄细虚线 (1.2px)
             painter.setPen(QPen(QColor("#F59E0B"), 1.2, Qt.PenStyle.DashLine))
             painter.drawPath(path_b_up)
@@ -4605,6 +5179,7 @@ class SBCChartCanvas(QWidget):
             for i in range(1, n):
                 if rev_line[i] > 0:
                     path_rev.lineTo(k_to_x(i), k_to_y(rev_line[i]))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#FFCC00"), 1.2, Qt.PenStyle.SolidLine))
             painter.drawPath(path_rev)
 
@@ -4614,6 +5189,7 @@ class SBCChartCanvas(QWidget):
             path_m5.moveTo(k_to_x(0), k_to_y(ma5[0]))
             for i in range(1, n):
                 if ma5[i] > 0: path_m5.lineTo(k_to_x(i), k_to_y(ma5[i]))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#ffd700"), 1))
             painter.drawPath(path_m5)
 
@@ -4622,6 +5198,7 @@ class SBCChartCanvas(QWidget):
             path_m20.moveTo(k_to_x(0), k_to_y(ma20[0]))
             for i in range(1, n):
                 if ma20[i] > 0: path_m20.lineTo(k_to_x(i), k_to_y(ma20[i]))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(QColor("#ff00ff"), 1))
             painter.drawPath(path_m20)
 
@@ -4955,6 +5532,12 @@ class SBCChartCanvas(QWidget):
             painter.drawLine(int(margin_left + chart_w * 0.35), int(y_tmin_line), int(margin_left + chart_w), int(y_tmin_line))
             right_axis_labels.append((y_tmin_line, f"目:{self.target_sell_min:.{k_dec}f}", QColor("#00FF88"), QFont("Microsoft YaHei", 7, QFont.Weight.Bold)))
 
+        if tdx_kline_overlay is not None:
+            self._draw_tdx_align_kline(
+                painter, margin_left, margin_top, chart_w, main_h, min_p, max_p,
+                k_to_x, k_to_y, start_i, end_i, tdx_kline_overlay, right_axis_labels, k_dec=k_dec
+            )
+
         # 🌟 统一渲染右侧 Y 轴标签（带垂直防重叠智能微调）
         if right_axis_labels:
             right_axis_labels.sort(key=lambda item: item[0])
@@ -4971,6 +5554,9 @@ class SBCChartCanvas(QWidget):
                 painter.setFont(font)
                 painter.setPen(QPen(col))
                 painter.drawText(int(margin_left + chart_w + 3), int(adj_y + 3), text)
+
+        if tdx_kline_overlay is not None:
+            self._draw_tdx_align_readout(painter, margin_left, margin_top, chart_h, tdx_kline_overlay, p_dec=k_dec)
 
         # 9. 🌟 绘制 SBC 买卖信号 (自适应智能避让 K 线实体 + 布局缓存 + 半透明毛玻璃 + 高对比度清晰设计)
         if self.signals:
@@ -5578,6 +6164,7 @@ class SBCChartCanvas(QWidget):
 
         painter.save()
         painter.setClipRect(int(margin_left), int(margin_top), int(chart_w), int(main_h))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
 
         theme = SBC_THEMES.get(getattr(self, "theme_mode", "pitch_dark"), SBC_THEMES["pitch_dark"])
         brush_up = QBrush(theme["gap_up_brush"])
@@ -6708,6 +7295,39 @@ class SBCIntradayChartDialog(QWidget):
         self.btn_toggle_hud.clicked.connect(self._on_toggle_hud_clicked)
         self._update_toggle_hud_btn_style()
 
+        # 📐 对齐 TDX 下拉开关按钮 (总开关 + 逐线 H/3V/5V/10V/20V + 趋势线开关)
+        self.btn_tdx_align = QToolButton()
+        self.btn_tdx_align.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.btn_tdx_align.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._tdx_align_menu = QMenu(self.btn_tdx_align)
+        self._tdx_align_menu.setStyleSheet("""
+            QMenu {
+                background-color: #12131c;
+                border: 1px solid #38bdf8;
+                color: #e2e8f0;
+                padding: 4px;
+                font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+                font-size: 8.5pt;
+            }
+            QMenu::item {
+                padding: 5px 22px 5px 12px;
+                border-radius: 3px;
+            }
+            QMenu::item:selected {
+                background-color: #1e293b;
+                color: #00ff88;
+            }
+            QMenu::separator {
+                height: 1px;
+                background-color: #242938;
+                margin: 4px 6px;
+            }
+        """)
+        self._tdx_align_menu.aboutToShow.connect(self._populate_tdx_align_menu)
+        self.btn_tdx_align.setMenu(self._tdx_align_menu)
+        self.btn_tdx_align.clicked.connect(self._on_tdx_align_clicked)
+        self._update_tdx_align_btn_style()
+
         # 🤖 自动策略开关按钮 (VWAP进攻 + 8层防守主动守护)
         self.btn_auto_strategy = QPushButton("🤖 自动策略 (开)" if self.vwap_auto_strategy_enabled else "🤖 自动策略 (关)")
         self.btn_auto_strategy.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -6746,6 +7366,7 @@ class SBCIntradayChartDialog(QWidget):
         tb_layout.addSpacing(4)
         tb_layout.addWidget(self.btn_kline_source)
         tb_layout.addWidget(self.btn_toggle_hud)
+        tb_layout.addWidget(self.btn_tdx_align)
         tb_layout.addWidget(self.btn_auto_strategy)
         tb_layout.addWidget(self.btn_rule_editor)
         tb_layout.addWidget(self.btn_eval_r)
@@ -7696,6 +8317,12 @@ class SBCIntradayChartDialog(QWidget):
                 self._on_toggle_hud_clicked()
                 event.accept()
                 return
+        elif key == Qt.Key.Key_W and not (modifiers & Qt.KeyboardModifier.ControlModifier):
+            from ats.ui.styles import is_editing_text
+            if not is_editing_text(self):
+                self._on_tdx_align_clicked(force_alt=is_alt_modifier_active(event))
+                event.accept()
+                return
         elif key == Qt.Key.Key_G and not (modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)):
             from ats.ui.styles import is_editing_text
             if not is_editing_text(self):
@@ -7989,6 +8616,122 @@ class SBCIntradayChartDialog(QWidget):
                 "QPushButton:hover { color: #ffffff; border: 1px solid #38bdf8; }"
             )
             button.setToolTip("快捷键: B 键 (当前: 【已关闭】)\n• 点击可重新打开 K 线标准 BOLL 布林带\n• 状态已持久化保存")
+
+    def _get_current_tdx_align_config(self) -> Dict[str, Any]:
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None and hasattr(canvas, "get_tdx_align_config"):
+            return canvas.get_tdx_align_config()
+        from ats.ui.sbc_preferences import get_sbc_tdx_align_config
+        return get_sbc_tdx_align_config()
+
+    def _update_tdx_align_btn_style(self):
+        button = getattr(self, "btn_tdx_align", None)
+        if button is None:
+            return
+        cfg = self._get_current_tdx_align_config()
+        enabled = bool(cfg["enabled"])
+        active_lines = [k for k in TDX_ALIGN_LINE_KEYS if cfg["lines"].get(k, True)]
+        trend_str = "开" if cfg["show_trend"] else "关"
+        button.setText("📐TDX:开" if enabled else "📐TDX:关")
+        if enabled:
+            button.setStyleSheet(
+                "QToolButton { background-color: #1a2e22; color: #00ff88; font-weight: bold; "
+                "border: 1px solid #00ff88; border-radius: 3px; padding: 2px 14px 2px 5px; font-size: 8.5pt; }"
+                "QToolButton:hover { color: #ffffff; border: 1px solid #38bdf8; }"
+                "QToolButton::menu-button { border-left: 1px solid #00ff88; width: 12px; }"
+            )
+            lines_desc = " / ".join(active_lines) if active_lines else "无"
+            button.setToolTip(
+                f"快捷键: W 键 (对齐 TDX: 【已开启】)\n"
+                f"• 已显示 ({len(active_lines)}条): {lines_desc}\n"
+                f"• 趋势线: {trend_str}\n"
+                f"• 单击: 开关总显示 | 点右侧箭头: 勾选单条线与趋势线\n"
+                f"• 按住 Alt 点击/操作: 同步所有已打开窗口"
+            )
+        else:
+            button.setStyleSheet(
+                "QToolButton { background-color: #1e1e28; color: #888899; font-weight: normal; "
+                "border: 1px solid #333344; border-radius: 3px; padding: 2px 14px 2px 5px; font-size: 8.5pt; }"
+                "QToolButton:hover { color: #ffffff; border: 1px solid #38bdf8; }"
+                "QToolButton::menu-button { border-left: 1px solid #333344; width: 12px; }"
+            )
+            button.setToolTip(
+                "快捷键: W 键 (对齐 TDX: 【已关闭】)\n"
+                "• 单击或按 W 开启 H/3V/5V/10V/20V 对齐\n"
+                "• 点右侧箭头: 勾选需要显示的线条与趋势线\n"
+                "• 按住 Alt 点击/操作: 同步所有已打开窗口"
+            )
+
+    def _populate_tdx_align_menu(self):
+        menu = getattr(self, "_tdx_align_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        cfg = self._get_current_tdx_align_config()
+
+        act_master = menu.addAction("启用对齐TDX (W 键)")
+        act_master.setCheckable(True)
+        act_master.setChecked(bool(cfg["enabled"]))
+        act_master.triggered.connect(lambda _checked=False: self._on_tdx_align_clicked())
+
+        menu.addSeparator()
+        _line_color_names = {"H": "红", "3V": "紫", "5V": "白", "10V": "黄", "20V": "绿"}
+        for key in TDX_ALIGN_LINE_KEYS:
+            act = menu.addAction(f"{TDX_ALIGN_LABELS[key]} · {_line_color_names.get(key, '')}")
+            act.setCheckable(True)
+            act.setChecked(bool(cfg["lines"].get(key, True)))
+            act.triggered.connect(lambda checked=False, lk=key: self._on_tdx_align_line_toggled(lk, checked))
+
+        menu.addSeparator()
+        act_trend = menu.addAction("趋势线 (曲线与斜率延展)")
+        act_trend.setCheckable(True)
+        act_trend.setChecked(bool(cfg["show_trend"]))
+        act_trend.triggered.connect(lambda checked=False: self._on_tdx_align_trend_toggled(checked))
+
+        menu.addSeparator()
+        act_all = menu.addAction("全选所有线")
+        act_all.triggered.connect(lambda _checked=False: self._apply_tdx_align_preset({k: True for k in TDX_ALIGN_LINE_KEYS}))
+        act_short = menu.addAction("仅留 H+3V+5V")
+        act_short.triggered.connect(lambda _checked=False: self._apply_tdx_align_preset({k: (k in ("H", "3V", "5V")) for k in TDX_ALIGN_LINE_KEYS}))
+
+    def _on_tdx_align_clicked(self, force_alt: bool = False):
+        cfg = self._get_current_tdx_align_config()
+        cfg["enabled"] = not cfg["enabled"]
+        if force_alt or is_alt_modifier_active():
+            sync_all_open_sbc_tdx_align(cfg, trigger_dlg=self)
+        elif hasattr(self, "canvas") and self.canvas:
+            self.canvas.apply_tdx_align_config(cfg, persist=True)
+        self._update_tdx_align_btn_style()
+
+    def _on_tdx_align_line_toggled(self, key: str, checked: Optional[bool] = None):
+        if key not in TDX_ALIGN_LINE_KEYS:
+            return
+        cfg = self._get_current_tdx_align_config()
+        cfg["lines"][key] = (not cfg["lines"].get(key, True)) if checked is None else bool(checked)
+        if is_alt_modifier_active():
+            sync_all_open_sbc_tdx_align(cfg, trigger_dlg=self)
+        elif hasattr(self, "canvas") and self.canvas:
+            self.canvas.apply_tdx_align_config(cfg, persist=True)
+        self._update_tdx_align_btn_style()
+
+    def _on_tdx_align_trend_toggled(self, checked: Optional[bool] = None):
+        cfg = self._get_current_tdx_align_config()
+        cfg["show_trend"] = (not cfg["show_trend"]) if checked is None else bool(checked)
+        if is_alt_modifier_active():
+            sync_all_open_sbc_tdx_align(cfg, trigger_dlg=self)
+        elif hasattr(self, "canvas") and self.canvas:
+            self.canvas.apply_tdx_align_config(cfg, persist=True)
+        self._update_tdx_align_btn_style()
+
+    def _apply_tdx_align_preset(self, lines: Dict[str, bool]):
+        cfg = self._get_current_tdx_align_config()
+        cfg["enabled"] = True
+        cfg["lines"] = {k: bool(lines.get(k, False)) for k in TDX_ALIGN_LINE_KEYS}
+        if is_alt_modifier_active():
+            sync_all_open_sbc_tdx_align(cfg, trigger_dlg=self)
+        elif hasattr(self, "canvas") and self.canvas:
+            self.canvas.apply_tdx_align_config(cfg, persist=True)
+        self._update_tdx_align_btn_style()
 
     def _update_theme_btn_style(self):
         button = getattr(self, "btn_theme_toggle", None)
@@ -9816,6 +10559,17 @@ class SBCIntradayChartDialog(QWidget):
         from ats.new_stock_fetcher import NewStockFetcher
         NewStockFetcher.refresh_ipo_calendar_background()
         resolve_stock_name(code)
+        tdx_daily_pv_history = ()
+        if mode in ("1m", "3d", "5d", "10d", "20d"):
+            try:
+                df_day_cached = fetcher.get_cached_kline_bars(code, category="day", min_count=20)
+                if (df_day_cached is None or df_day_cached.empty) and getattr(getattr(self, "canvas", None), "tdx_align_enabled", True):
+                    k_src_pv = kline_source if kline_source in ("tdd", "tdx") else getattr(self, "kline_source", "tdd")
+                    df_day_cached = fetcher.fetch_kline_bars(code, category="day", count=45, source=k_src_pv, snapshot=snap)
+                if df_day_cached is not None and not df_day_cached.empty:
+                    tdx_daily_pv_history = extract_daily_pv_history(df_day_cached, is_index=normalize_tdx_target(code)[0])
+            except Exception as exc:
+                logger.debug(f"[对齐TDX] 提取 {code} 日线 PV 基准异常: {exc}")
         if mode in ("1m", "3d", "5d", "10d", "20d") and getattr(self, "_channel_overlay_enabled", True) and not channel_info:
             channel_info = self._fetch_channel_info_static(fetcher, code)
             if self.engine is not None:
@@ -9835,7 +10589,7 @@ class SBCIntradayChartDialog(QWidget):
                 auto_sigs = self._eval_vwap_proactive_strategy(df_target, period_mode=mode)
                 if auto_sigs:
                     sigs = auto_sigs
-        payload.update(sigs=sigs, channel_info=channel_info)
+        payload.update(sigs=sigs, channel_info=channel_info, tdx_daily_pv_history=tdx_daily_pv_history)
         payload["data_fp"] = data_fp[:12] + (repr(sigs), repr(channel_info)) + data_fp[14:] + ("complete",)
         return payload
 
@@ -10037,6 +10791,11 @@ class SBCIntradayChartDialog(QWidget):
         if hasattr(self, 'canvas') and self.canvas:
             self.canvas.auction_samples = payload.get("auction_samples", [])
             self.canvas._amplitude_history_df = payload.get("amplitude_history_df")
+            tdx_pv_hist = payload.get("tdx_daily_pv_history")
+            if tdx_pv_hist:
+                self.canvas.tdx_daily_pv_history = tuple(tdx_pv_hist)
+                self.canvas._tdx_pv_code = str(self.code).zfill(6)
+                self.canvas._tdx_align_cache = None
             if is_timeline:
                 self.canvas.strategy_eval_result = None
             elif df_target is not None and not df_target.empty:
@@ -10999,6 +11758,23 @@ def sync_all_open_sbc_boll(enabled: bool, trigger_dlg: Optional[SBCIntradayChart
                 w.canvas.update()
             if hasattr(w, "_update_boll_btn_style"):
                 w._update_boll_btn_style()
+        except Exception:
+            pass
+    _persist_all_sbc_settings()
+    return len(active_dialogs)
+
+
+def sync_all_open_sbc_tdx_align(config: Dict[str, Any], trigger_dlg: Optional[SBCIntradayChartDialog] = None) -> int:
+    """【📐 全局同步所有已打开 SBC 窗口的对齐 TDX 配置 (H/3V/5V/10V/20V 与趋势线)】"""
+    from ats.ui.sbc_preferences import set_sbc_tdx_align_config
+    norm_cfg = set_sbc_tdx_align_config(config)
+    active_dialogs = get_all_active_sbc_dialogs()
+    for w in active_dialogs:
+        try:
+            if hasattr(w, "canvas") and w.canvas and hasattr(w.canvas, "apply_tdx_align_config"):
+                w.canvas.apply_tdx_align_config(norm_cfg, persist=False)
+            if hasattr(w, "_update_tdx_align_btn_style"):
+                w._update_tdx_align_btn_style()
         except Exception:
             pass
     _persist_all_sbc_settings()
