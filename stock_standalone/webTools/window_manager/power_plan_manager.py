@@ -363,6 +363,7 @@ class PowerPlanStore:
         "display_eco_turn_off_screen": True,
         "process_eco_enabled": True,
         "process_eco_exclude_names": "",
+        "legion_fnq_enabled": False,
         "interrupt_alert_enabled": True,
         "interrupt_alert_threshold": 5000,
         "cpu_alert_pct": 80.0,
@@ -1411,7 +1412,8 @@ class PowerPlanWorker(QThread):
                  detect_build_proc: Optional[Callable[[], Optional[str]]] = None,
                  get_active_layout_name: Optional[Callable[[], str]] = None,
                  interrupt_reader: Optional[Callable[[], Optional[float]]] = None,
-                 proc_cpu_sampler: Optional[Callable[[], Optional[Tuple[float, List[Tuple[str, int, float, float]]]]]] = None):
+                 proc_cpu_sampler: Optional[Callable[[], Optional[Tuple[float, List[Tuple[str, int, float, float]]]]]] = None,
+                 legion_thermal: Optional[Any] = None):
         super().__init__(parent)
         self.cfg = PowerPlanStore.load()
         self._running = True
@@ -1480,6 +1482,16 @@ class PowerPlanWorker(QThread):
                 self._process_eco = None
         else:
             self._process_eco = None
+        if legion_thermal is not None:
+            self._legion_thermal = legion_thermal
+        elif "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                from .legion_thermal_controller import LegionThermalController
+                self._legion_thermal = LegionThermalController(on_log=self._emit_status_safe)
+            except Exception:
+                self._legion_thermal = None
+        else:
+            self._legion_thermal = None
 
     def _emit_status_safe(self, msg: str):
         sig = getattr(self, "status_msg", None)
@@ -1755,6 +1767,14 @@ class PowerPlanWorker(QThread):
                 self._process_eco.restore_all(reason="exit")
             except Exception:
                 pass
+        if (self._legion_thermal is not None
+                and self.cfg.get("legion_fnq_enabled", False)
+                and self.cfg.get("restore_normal_on_exit", True)
+                and self._legion_thermal.last_mode == 1):
+            try:
+                self._legion_thermal.request_mode(2, reason="退出管理器还原", force=True, sync=True)
+            except Exception:
+                pass
 
     def _restore_normal(self):
         n = (self.cfg.get("normal_guid") or "").lower()
@@ -1878,6 +1898,12 @@ class PowerPlanWorker(QThread):
                     self._last_proc_eco_sweep_mono = now_mono
             elif self._process_eco.is_active():
                 self._process_eco.restore_all(reason="wake")
+
+        # 拯救者 Fn+Q 硬件热模式联动（低功耗->安静蓝灯1，常规->均衡白灯2，单飞异步绝不阻塞 tick）
+        if self._legion_thermal is not None and bool(cfg.get("legion_fnq_enabled", False)):
+            want_fnq = 1 if target == "low" else 2
+            fnq_reason = self._last_rule_name or ("低功耗闲置" if target == "low" else "常规操盘")
+            self._legion_thermal.request_mode(want_fnq, reason=fnq_reason)
 
         # 低功耗下轻量中断率与高占用后台进程监测（仅告警不强清驱动）
         if target == "low":
@@ -2461,6 +2487,23 @@ if _HAS_QT:
             )
             v4.addWidget(self.chk_process_eco)
 
+            hd_fnq = QHBoxLayout()
+            hd_fnq.setSpacing(6)
+            self.chk_legion_fnq = QCheckBox("联动拯救者 Fn+Q（低功耗→安静蓝灯 / 常规→均衡白灯，需先注册任务）")
+            self.chk_legion_fnq.setToolTip(
+                "通过一次性 UAC 注册的无窗计划任务调用 LENOVO_GAMEZONE_DATA.SetSmartFanMode，"
+                "自动切换安静(蓝灯 65/55/75W) 与 均衡(白灯 85/70/102W) EC 热策略表，零常驻进程。"
+            )
+            hd_fnq.addWidget(self.chk_legion_fnq, 1)
+            self.btn_reg_legion_fnq = QPushButton("🔑 注册Fn+Q任务")
+            self.btn_reg_legion_fnq.setToolTip("弹一次 UAC 注册安静/均衡两条无窗免弹窗 Fn+Q 切换任务")
+            self.btn_reg_legion_fnq.clicked.connect(self._do_register_legion_fnq_tasks)
+            hd_fnq.addWidget(self.btn_reg_legion_fnq)
+            self.lbl_legion_fnq_status = QLabel("⚪ 未注册")
+            self.lbl_legion_fnq_status.setStyleSheet("color:#94a3b8;")
+            hd_fnq.addWidget(self.lbl_legion_fnq_status)
+            v4.addLayout(hd_fnq)
+
             hd4 = QHBoxLayout()
             hd4.setSpacing(6)
             self.btn_pin_igpu = QPushButton("📌 一键锁核显")
@@ -2622,7 +2665,9 @@ if _HAS_QT:
             self.chk_turn_off_screen.setChecked(bool(self.cfg.get("display_eco_turn_off_screen", True)))
             self.chk_allow_gpu_reset.setChecked(bool(self.cfg.get("display_eco_allow_gpu_reset", False)))
             self.chk_process_eco.setChecked(bool(self.cfg.get("process_eco_enabled", True)))
+            self.chk_legion_fnq.setChecked(bool(self.cfg.get("legion_fnq_enabled", False)))
             self._refresh_reset_task_ui()
+            self._refresh_legion_fnq_ui()
             self._refresh_eco_status_ui()
             self._refresh_conservation_ui()
 
@@ -2906,6 +2951,39 @@ if _HAS_QT:
                 self.lbl_reset_task.setText("⚪ 未注册")
                 self.lbl_reset_task.setStyleSheet("color:#94a3b8;")
 
+        def _refresh_legion_fnq_ui(self):
+            try:
+                from .legion_thermal_controller import (
+                    are_legion_mode_tasks_registered,
+                    is_legion_smart_fan_supported,
+                )
+                supported = is_legion_smart_fan_supported()
+                reg = are_legion_mode_tasks_registered() if supported else False
+            except Exception:
+                supported, reg = False, False
+            if not supported:
+                self.chk_legion_fnq.setEnabled(False)
+                self.btn_reg_legion_fnq.setEnabled(False)
+                self.lbl_legion_fnq_status.setText("— 本机不支持")
+                self.lbl_legion_fnq_status.setStyleSheet("color:#64748b;")
+                return
+            self.chk_legion_fnq.setEnabled(True)
+            self.btn_reg_legion_fnq.setEnabled(True)
+            if reg:
+                self.lbl_legion_fnq_status.setText("✅ 已注册")
+                self.lbl_legion_fnq_status.setStyleSheet("color:#4ade80;font-weight:bold;")
+            else:
+                self.lbl_legion_fnq_status.setText("⚪ 未注册")
+                self.lbl_legion_fnq_status.setStyleSheet("color:#94a3b8;")
+
+        def _do_register_legion_fnq_tasks(self):
+            from .legion_thermal_controller import register_legion_mode_tasks
+            def _done(res):
+                ok, msg = res if isinstance(res, tuple) and len(res) == 2 else (False, "注册失败")
+                self._log(("✅ " if ok else "❌ ") + str(msg))
+                QTimer.singleShot(1500, self._refresh_legion_fnq_ui)
+            self._run_bg_action("⏳ 正在请求 UAC 注册拯救者 Fn+Q 无窗任务...", register_legion_mode_tasks, _done)
+
         def _do_pin_igpu(self):
             if self._bg_task is not None and self._bg_task.isRunning():
                 self._log("⏳ 已有后台任务正在执行，请稍候...")
@@ -3036,6 +3114,7 @@ if _HAS_QT:
                 "display_eco_turn_off_screen": self.chk_turn_off_screen.isChecked(),
                 "display_eco_allow_gpu_reset": self.chk_allow_gpu_reset.isChecked(),
                 "process_eco_enabled": self.chk_process_eco.isChecked(),
+                "legion_fnq_enabled": self.chk_legion_fnq.isChecked(),
                 "schedules": [_pmb.normalize_rule(r, idx=i) for i, r in enumerate(self._schedules)],
             })
             if first_normal is not None:
