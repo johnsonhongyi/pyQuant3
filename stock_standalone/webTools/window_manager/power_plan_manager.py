@@ -2978,11 +2978,17 @@ if _HAS_QT:
 
         def _do_register_legion_fnq_tasks(self):
             from .legion_thermal_controller import register_legion_mode_tasks
-            def _done(res):
-                ok, msg = res if isinstance(res, tuple) and len(res) == 2 else (False, "注册失败")
-                self._log(("✅ " if ok else "❌ ") + str(msg))
-                QTimer.singleShot(1500, self._refresh_legion_fnq_ui)
-            self._run_bg_action("⏳ 正在请求 UAC 注册拯救者 Fn+Q 无窗任务...", register_legion_mode_tasks, _done)
+            try:
+                hwnd = int(self.winId())
+            except Exception:
+                hwnd = 0
+            ok, msg = register_legion_mode_tasks(hwnd=hwnd)
+            self._log(("✅ " if ok else "❌ ") + str(msg))
+            if ok:
+                QTimer.singleShot(2500, self._refresh_legion_fnq_ui)
+                QTimer.singleShot(5500, self._refresh_legion_fnq_ui)
+            else:
+                self._refresh_legion_fnq_ui()
 
         def _do_pin_igpu(self):
             if self._bg_task is not None and self._bg_task.isRunning():

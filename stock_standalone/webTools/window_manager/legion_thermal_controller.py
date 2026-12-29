@@ -12,6 +12,7 @@ Lenovo Legion Fn+Q 硬件热模式全自动控制器（方案 A：原生 WMI + �
 """
 import base64
 import ctypes
+from ctypes import wintypes
 import logging
 import os
 import subprocess
@@ -86,11 +87,30 @@ def encode_ps_command(script: str) -> str:
     return base64.b64encode(str(script).encode("utf-16le")).decode("ascii")
 
 
-def build_headless_task_command(mode: int) -> str:
+def build_headless_task_arguments(mode: int) -> str:
     b64 = encode_ps_command(build_set_mode_ps_script(mode))
     return (
-        f"conhost.exe --headless powershell.exe -NoProfile -NonInteractive "
+        f"--headless powershell.exe -NoProfile -NonInteractive "
         f"-WindowStyle Hidden -EncodedCommand {b64}"
+    )
+
+
+def build_headless_task_command(mode: int) -> str:
+    return f"conhost.exe {build_headless_task_arguments(mode)}"
+
+
+def build_register_tasks_ps_script() -> str:
+    arg_quiet = build_headless_task_arguments(LEGION_MODE_QUIET)
+    arg_balanced = build_headless_task_arguments(LEGION_MODE_BALANCED)
+    return (
+        "$ErrorActionPreference='Stop';"
+        "$u=if($env:USERDOMAIN){\"$env:USERDOMAIN\\$env:USERNAME\"}else{$env:USERNAME};"
+        "$p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest;"
+        "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew;"
+        f"$a1=New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '{arg_quiet}';"
+        f"Register-ScheduledTask -TaskName '{LEGION_TASK_QUIET}' -Action $a1 -Principal $p -Settings $s -Force | Out-Null;"
+        f"$a2=New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '{arg_balanced}';"
+        f"Register-ScheduledTask -TaskName '{LEGION_TASK_BALANCED}' -Action $a2 -Principal $p -Settings $s -Force | Out-Null;"
     )
 
 
@@ -157,24 +177,39 @@ def are_legion_mode_tasks_registered(*, runner: Optional[Callable[..., Any]] = N
 
 def register_legion_mode_tasks(
     *,
+    hwnd: Optional[int] = None,
     elevate_fn: Optional[Callable[[str, str], int]] = None,
 ) -> Tuple[bool, str]:
-    """仅弹一次 UAC，批量注册无窗免弹窗 Fn+Q 切换任务（Quiet=1 / Balanced=2）。"""
-    tr_quiet = build_headless_task_command(LEGION_MODE_QUIET)
-    tr_balanced = build_headless_task_command(LEGION_MODE_BALANCED)
-    cmd_line = (
-        f'/c schtasks /Create /TN "{LEGION_TASK_QUIET}" /TR "{tr_quiet}" /SC ONCE /ST 00:00 /RL HIGHEST /F'
-        f' && schtasks /Create /TN "{LEGION_TASK_BALANCED}" /TR "{tr_balanced}" /SC ONCE /ST 00:00 /RL HIGHEST /F'
-    )
+    """仅弹一次 UAC，通过 Register-ScheduledTask 批量注册无窗免弹窗 Fn+Q 切换任务（规避 schtasks /TR 261 字符上限）。"""
+    reg_b64 = encode_ps_command(build_register_tasks_ps_script())
+    params = f"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {reg_b64}"
     try:
         if elevate_fn is not None:
-            rc = int(elevate_fn("cmd.exe", cmd_line))
+            rc = int(elevate_fn("powershell.exe", params))
         else:
-            rc = int(ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", cmd_line, None, 0))
+            shell32 = ctypes.windll.shell32
+            shell32.ShellExecuteW.argtypes = [
+                wintypes.HWND,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                ctypes.c_int,
+            ]
+            shell32.ShellExecuteW.restype = wintypes.HINSTANCE
+            ret = shell32.ShellExecuteW(
+                wintypes.HWND(int(hwnd or 0)),
+                "runas",
+                "powershell.exe",
+                params,
+                None,
+                0,
+            )
+            rc = int(ret or 0)
         if rc > 32:
             return True, (
                 f"已请求 UAC 注册拯救者 Fn+Q 无窗任务「{LEGION_TASK_QUIET}」与「{LEGION_TASK_BALANCED}」"
-                "（conhost --headless），请确认弹窗并稍后查看状态。"
+                "（Register-ScheduledTask + conhost --headless），请确认弹窗并稍后查看状态。"
             )
         return False, f"UAC 注册取消或失败 (返回码 {rc})"
     except Exception as exc:
