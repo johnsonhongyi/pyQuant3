@@ -121,6 +121,32 @@ def get_current_window_scale(tk_obj):
     except Exception:
         return 96, 1.0
 
+def get_primary_monitor_dpi_scale(fallback=1.0):
+    """获取当前系统主显示器的 DPI 缩放比例（稳定拓扑基准，不随窗口跨屏拖动跳变）。"""
+    if sys.platform != "win32":
+        return float(fallback)
+    try:
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        shcore = ctypes.windll.shcore
+        hmon = user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)  # MONITOR_DEFAULTTOPRIMARY = 1
+        if hmon:
+            dx, dy = ctypes.c_uint(0), ctypes.c_uint(0)
+            if shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy)) == 0 and dx.value:
+                scale = round(dx.value / 96.0, 2)
+                if 0.5 <= scale <= 4.0:
+                    return float(scale)
+    except Exception:
+        pass
+    try:
+        scale = float(get_windows_dpi_scale_factor())
+        if 0.5 <= scale <= 4.0:
+            return scale
+    except Exception:
+        pass
+    return float(fallback)
+
+
 def get_windows_dpi_scale_factor():
     """获取 Windows 系统的 DPI 缩放因子。
     在 RDP 远程桌面连接时，若底层驱动报告默认 1.0，平滑识别 RDP 环境并返回 2.0，

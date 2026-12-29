@@ -13,7 +13,12 @@ def load_mixin():
     source = Path(__file__).parents[1] / 'tk_gui_modules' / 'window_mixin.py'
     tree = ast.parse(source.read_text(encoding='utf-8-sig'))
     original = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'WindowMixin')
-    methods = {'collect_all_open_windows', 'save_all_windows_snapshot', 'restore_all_windows_snapshot'}
+    methods = {
+        'collect_all_open_windows', 'save_all_windows_snapshot', 'restore_all_windows_snapshot',
+        '_get_companion_config_path', '_read_snapshot_fallback',
+        '_extract_slot_snapshot', '_extract_restore_snapshot',
+        '_get_config_routing_scale', '_resolve_profile_config_path',
+    }
     original.body = [node for node in original.body if isinstance(node, ast.FunctionDef) and node.name in methods]
     namespace = dict(Any=Any, Optional=Optional, os=os, json=json, logger=logging.getLogger(__name__),
                      clamp_window_to_screens=lambda x, y, width, height: (x, y))

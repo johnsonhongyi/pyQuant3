@@ -57,14 +57,24 @@ class WindowMixin:
             return 1.0
 
     def _get_config_file_path(self, base_file_path: str, scale: float) -> str:
-        """根据缩放因子获取配置文件路径"""
+        """根据 RDP 会话与主屏 DPI 获取配置文件路径：RDP 或主屏 > 150% 走 scale2_，否则走常规 window_config.json。"""
         from . import core
         app_root = core.get_app_root()
-        filename = base_file_path
-        if scale > 1.5:
-            filename = f"scale{int(scale)}_window_config.json"
-        else:
-            filename = "window_config.json"
+        filename = os.path.basename(base_file_path) if base_file_path else "window_config.json"
+        is_rdp = False
+        primary_scale = scale
+        try:
+            from dpi_utils import is_rdp_session, get_primary_monitor_dpi_scale
+            is_rdp = bool(is_rdp_session())
+            primary_scale = get_primary_monitor_dpi_scale(fallback=scale)
+        except Exception:
+            pass
+        if is_rdp or (primary_scale is not None and primary_scale > 1.5):
+            if filename == "scale2_window_config.json" or filename.startswith("scale2_"):
+                return os.path.join(app_root, filename)
+            if "window_config.json" in filename:
+                return os.path.join(app_root, "scale2_window_config.json")
+            return os.path.join(app_root, f"scale2_{filename}")
         return os.path.join(app_root, filename)
 
     def load_window_position_qt(self, win, window_name: str, file_path: str = "window_config.json", 

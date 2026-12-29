@@ -17,7 +17,7 @@ from JohnsonUtil import LoggerFactory
 import json
 from typing import Any, Optional, Union, List, Tuple
 from sys_utils import get_app_root
-from dpi_utils import get_windows_dpi_scale_factor
+from dpi_utils import get_windows_dpi_scale_factor, get_primary_monitor_dpi_scale, is_rdp_session
 import tempfile
 
 # 获取或创建日志记录器
@@ -410,11 +410,13 @@ def load_window_position_simple(window_name: str, default_width: int, default_he
         
         base_dir = get_app_root()
         from sys_utils import get_conf_path
-        filename = "window_config.json"
-        if scale > 1.5:
-            filename = f"scale{int(scale)}_window_config.json"
+        use_scale2 = is_rdp_session() or get_primary_monitor_dpi_scale(fallback=scale) > 1.5
+        filename = "scale2_window_config.json" if use_scale2 else "window_config.json"
         config_file = get_conf_path(filename, base_dir)
-        
+        fallback_filename = "window_config.json" if filename == "scale2_window_config.json" else "scale2_window_config.json"
+        fallback_file = get_conf_path(fallback_filename, base_dir)
+
+        data = None
         if os.path.exists(config_file):
             if os.path.getsize(config_file) == 0:
                 logger.warning(f"检测到 {os.path.basename(config_file)} 为 0 字节，可能正在被写入或已损坏。")
@@ -425,17 +427,29 @@ def load_window_position_simple(window_name: str, default_width: int, default_he
             
             try:
                 with open(config_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
             except Exception as jse:
                 logger.error(f"JSON 解析失败 {config_file}: {jse}")
                 return default_width, default_height, None, None
-            if window_name in data:
-                pos = data[window_name]
-                width = int(pos.get("width", default_width) * scale)
-                height = int(pos.get("height", default_height) * scale)
-                x = int(pos.get("x", 0) * scale)
-                y = int(pos.get("y", 0) * scale)
-                return width, height, x, y
+
+        if (not isinstance(data, dict) or window_name not in data) and fallback_file and os.path.exists(fallback_file):
+            try:
+                with open(fallback_file, "r", encoding="utf-8") as f:
+                    fb_data = json.load(f)
+                if isinstance(fb_data, dict) and window_name in fb_data:
+                    data = fb_data
+            except Exception as fb_err:
+                logger.debug(f"[load_window_position_simple] 备用配置读取失败: {fb_err}")
+
+        if isinstance(data, dict) and window_name in data:
+            pos = data[window_name]
+            width = int(pos.get("width", default_width) * scale)
+            height = int(pos.get("height", default_height) * scale)
+            x = int(pos.get("x", 0) * scale)
+            y = int(pos.get("y", 0) * scale)
+            return width, height, x, y
     except Exception as e:
         logger.error(f"[load_window_position_simple] 失败: {e}")
             
@@ -448,9 +462,8 @@ def save_window_position_simple(win: Any, window_name: str):
 
         base_dir = get_app_root()
         from sys_utils import get_conf_path
-        filename = "window_config.json"
-        if scale > 1.5:
-            filename = f"scale{int(scale)}_window_config.json"
+        use_scale2 = is_rdp_session() or get_primary_monitor_dpi_scale(fallback=scale) > 1.5
+        filename = "scale2_window_config.json" if use_scale2 else "window_config.json"
         config_file = get_conf_path(filename, base_dir)
         
         # 💡 [防脏数据机制] 优先读取窗口绑定的有效几何缓存，避免在销毁时刻 win.geometry() 返回 1x1 脏数据

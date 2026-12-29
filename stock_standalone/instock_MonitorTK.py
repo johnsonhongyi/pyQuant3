@@ -6605,34 +6605,70 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         self.resample_combo.pack(side="left", padx=5)
         self.resample_combo.bind("<<ComboboxSelected>>", lambda e: self.refresh_data())
         
-        # --- 窗口位置手动快照（提供3个保存位置，全面持久化所有打开关联窗口）---
+        # --- 窗口位置手动快照（双档 DPI/环境隔离：常规内屏档 + 高DPI/4K/RDP档，支持跨档恢复与手动切换）---
+        save_tip = None
+        load_tip = None
+
+        def get_profile_info_safe():
+            if hasattr(self, 'get_config_profile_info'):
+                try:
+                    return self.get_config_profile_info()
+                except Exception:
+                    pass
+            return {
+                "profile": "standard",
+                "other_profile": "high_dpi",
+                "override": None,
+                "display_name": "常规/内屏档",
+                "other_display_name": "高DPI/4K/RDP档",
+                "config_filename": "window_config.json",
+                "other_config_filename": "scale2_window_config.json",
+                "env_summary": "常规档 [local]",
+            }
+
         def get_snapshot_tooltip_text(action_prefix="📍 手动保存快照"):
             try:
-                slots = self.get_snapshot_slots_info() if hasattr(self, 'get_snapshot_slots_info') else {}
-                lines = [f"{action_prefix}（提供3个保存位置）："]
+                prof_info = get_profile_info_safe()
+                active_profile = prof_info.get("profile", "standard")
+                slots = (
+                    self.get_snapshot_slots_info(profile=active_profile, include_fallback=False)
+                    if hasattr(self, 'get_snapshot_slots_info') else {}
+                )
+                lines = [f"{action_prefix} [{prof_info.get('env_summary', '')}]："]
                 for s in (1, 2, 3):
                     info = slots.get(s, {})
                     if info.get("exists"):
                         lines.append(f"  • 槽位 {s}: {info.get('date_ymd', '')} ({info.get('window_count', 0)}个窗口)")
                     else:
                         lines.append(f"  • 槽位 {s}: [空 / 未保存]")
-                lines.append("（点击弹出选择菜单）")
+                lines.append("（点击弹出菜单：支持跨档查看/恢复与手动切换配置档）")
                 return "\n".join(lines)
             except Exception:
                 return f"{action_prefix}（提供3个保存位置，点击选择）"
 
-        def do_save_snapshot_slot(slot: int):
-            """执行保存快照到指定槽位 (1, 2, 3)"""
+        def refresh_snapshot_tooltips():
+            try:
+                if save_tip is not None:
+                    save_tip.msg = get_snapshot_tooltip_text("📍 手动保存全量快照")
+                if load_tip is not None:
+                    load_tip.msg = get_snapshot_tooltip_text("🔧 恢复手动快照位置")
+            except Exception:
+                pass
+
+        def do_save_snapshot_slot(slot: int, profile: Optional[str] = None):
+            """执行保存快照到指定配置档与槽位 (1, 2, 3)"""
             if hasattr(self, 'save_all_windows_snapshot'):
                 try:
-                    res = self.save_all_windows_snapshot(slot=slot)
+                    res = self.save_all_windows_snapshot(slot=slot, profile=profile)
                     if not res.get("success"):
                         toast_message(self, f"槽位 {slot} 保存失败，请检查配置文件")
                         return
                     total = res.get("total_windows", 1)
                     m_cnt = res.get("monitor_count", 0)
                     ymd = res.get("date_ymd", "")
-                    toast_message(self, f"📍 槽位 {slot} 快照已保存: {ymd} (共{total}个窗口, 监控:{m_cnt}项)")
+                    prof_name = "高DPI/4K/RDP档" if res.get("profile") == "high_dpi" else "常规/内屏档"
+                    toast_message(self, f"📍 [{prof_name}] 槽位 {slot} 快照已保存: {ymd} (共{total}个窗口, 监控:{m_cnt}项)")
+                    refresh_snapshot_tooltips()
                     return
                 except Exception as e:
                     logger.warning(f"[save_main_pos_manual] 槽位 {slot} 快照保存异常: {e}")
@@ -6640,29 +6676,73 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 self.save_window_position(self, f"main_window_manual_{slot}")
                 toast_message(self, f"📍 槽位 {slot} 快照已保存")
 
-        def do_restore_snapshot_slot(slot: int):
-            """从指定槽位 (1, 2, 3) 恢复快照"""
+        def do_restore_snapshot_slot(slot: int, profile: Optional[str] = None):
+            """从指定配置档与槽位 (1, 2, 3) 恢复快照"""
             if hasattr(self, 'restore_all_windows_snapshot'):
                 try:
-                    count, restored_list = self.restore_all_windows_snapshot(slot=slot)
+                    count, restored_list = self.restore_all_windows_snapshot(slot=slot, profile=profile)
+                    prof_info = get_profile_info_safe()
+                    eff_prof = profile or prof_info.get("profile", "standard")
+                    prof_name = "高DPI/4K/RDP档" if eff_prof == "high_dpi" else "常规/内屏档"
                     if count > 0:
-                        slots = self.get_snapshot_slots_info() if hasattr(self, 'get_snapshot_slots_info') else {}
+                        slots = (
+                            self.get_snapshot_slots_info(profile=eff_prof, include_fallback=False)
+                            if hasattr(self, 'get_snapshot_slots_info') else {}
+                        )
                         ymd = slots.get(slot, {}).get("date_ymd", "")
                         date_info = f" [{ymd}]" if ymd else ""
-                        toast_message(self, f"🔧 槽位 {slot} 快照已恢复{date_info}: 共{count}个窗口已精准归位")
+                        toast_message(self, f"🔧 [{prof_name}] 槽位 {slot} 快照已恢复{date_info}: 共{count}个窗口已精准归位")
                         return
                     else:
-                        toast_message(self, f"⚠️ 槽位 {slot} 尚无有效快照，请先保存")
+                        toast_message(self, f"⚠️ [{prof_name}] 槽位 {slot} 尚无有效快照，请先保存")
                         return
                 except Exception as e:
-                    logger.warning(f"[restore_main_pos_manual] 槽位 {slot} 恢复异常: {e}")
+                    logger.warning(f"[restore_main_pos_manual] 槽位 {slot} 快照恢复异常: {e}")
+
+        def do_switch_config_profile(target_profile: Optional[str]):
+            """手动切换或恢复自动识别配置档位（standard / high_dpi / None）。"""
+            if not hasattr(self, 'set_config_profile_override'):
+                return
+            try:
+                self.set_config_profile_override(target_profile)
+                info = get_profile_info_safe()
+                toast_message(self, f"⚙️ 配置档已切换: {info.get('env_summary', '')}")
+                refresh_snapshot_tooltips()
+            except Exception as e:
+                logger.warning(f"[switch_config_profile] 切换配置档失败: {e}")
+
+        def add_profile_switch_submenu(parent_menu):
+            prof_info = get_profile_info_safe()
+            cur_override = prof_info.get("override")
+            switch_menu = tk.Menu(parent_menu, tearoff=0)
+            choices = [
+                (None, "自动识别（主屏>150%或RDP→高DPI档，否则常规档）"),
+                ("standard", "锁定 常规/内屏档 (window_config.json)"),
+                ("high_dpi", "锁定 高DPI/4K/RDP档 (scale2_window_config.json)"),
+            ]
+            for val, desc in choices:
+                mark = "✓" if cur_override == val else "○"
+                switch_menu.add_command(
+                    label=f"{mark} {desc}",
+                    command=lambda target=val: do_switch_config_profile(target),
+                )
+            parent_menu.add_cascade(label="⚙️ 切换配置档 (自动/手动)", menu=switch_menu)
 
         def popup_save_slots_menu(event=None):
-            """弹出保存快照槽位选择菜单 (提供 3 个位置)"""
+            """弹出保存快照槽位选择菜单 (明示当前档位，支持保存到另一档与手动切换档位)"""
             try:
-                slots = self.get_snapshot_slots_info() if hasattr(self, 'get_snapshot_slots_info') else {}
+                prof_info = get_profile_info_safe()
+                active_profile = prof_info.get("profile", "standard")
+                other_profile = prof_info.get("other_profile", "high_dpi")
+                display_name = prof_info.get("display_name", "常规/内屏档")
+                other_display_name = prof_info.get("other_display_name", "高DPI/4K/RDP档")
+                slots = (
+                    self.get_snapshot_slots_info(profile=active_profile, include_fallback=False)
+                    if hasattr(self, 'get_snapshot_slots_info') else {}
+                )
                 menu = tk.Menu(self, tearoff=0)
-                menu.add_command(label="📍 选择要保存快照的位置 (覆盖保存):", state="disabled")
+                menu.add_command(label=f"🖥️ 当前环境: {prof_info.get('env_summary', '')}", state="disabled")
+                menu.add_command(label=f"📍 保存到当前档 ({display_name} · 覆盖保存):", state="disabled")
                 menu.add_separator()
                 for s in (1, 2, 3):
                     info = slots.get(s, {})
@@ -6670,7 +6750,24 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         label = f"📌 槽位 {s}: {info.get('date_ymd', '')} ({info.get('window_count', 0)}个窗口)"
                     else:
                         label = f"⚪ 槽位 {s}: [空 / 点击保存]"
-                    menu.add_command(label=label, command=lambda slot=s: do_save_snapshot_slot(slot))
+                    menu.add_command(label=label, command=lambda slot=s, prof=active_profile: do_save_snapshot_slot(slot, profile=prof))
+
+                menu.add_separator()
+                other_menu = tk.Menu(menu, tearoff=0)
+                other_slots = (
+                    self.get_snapshot_slots_info(profile=other_profile, include_fallback=False)
+                    if hasattr(self, 'get_snapshot_slots_info') else {}
+                )
+                for s in (1, 2, 3):
+                    info = other_slots.get(s, {})
+                    if info.get("exists"):
+                        s_lbl = f"📌 槽位 {s}: {info.get('date_ymd', '')} ({info.get('window_count', 0)}个窗口)"
+                    else:
+                        s_lbl = f"⚪ 槽位 {s}: [空 / 点击保存]"
+                    other_menu.add_command(label=s_lbl, command=lambda slot=s, prof=other_profile: do_save_snapshot_slot(slot, profile=prof))
+                menu.add_cascade(label=f"🗂️ 保存到另一档 ({other_display_name})", menu=other_menu)
+                menu.add_separator()
+                add_profile_switch_submenu(menu)
 
                 x = self.top_save_pos_btn.winfo_rootx()
                 y = self.top_save_pos_btn.winfo_rooty() + self.top_save_pos_btn.winfo_height()
@@ -6680,26 +6777,47 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 do_save_snapshot_slot(1)
 
         def popup_restore_slots_menu(event=None):
-            """弹出恢复快照槽位选择菜单 (可选择 1/2/3 槽位恢复)"""
+            """弹出恢复快照槽位选择菜单 (明示当前档位，支持跨档查看/恢复与手动切换档位)"""
             try:
-                slots = self.get_snapshot_slots_info() if hasattr(self, 'get_snapshot_slots_info') else {}
+                prof_info = get_profile_info_safe()
+                active_profile = prof_info.get("profile", "standard")
+                other_profile = prof_info.get("other_profile", "high_dpi")
+                display_name = prof_info.get("display_name", "常规/内屏档")
+                other_display_name = prof_info.get("other_display_name", "高DPI/4K/RDP档")
+                slots = (
+                    self.get_snapshot_slots_info(profile=active_profile, include_fallback=False)
+                    if hasattr(self, 'get_snapshot_slots_info') else {}
+                )
                 menu = tk.Menu(self, tearoff=0)
-                menu.add_command(label="🔧 选择要恢复的快照位置:", state="disabled")
+                menu.add_command(label=f"🖥️ 当前环境: {prof_info.get('env_summary', '')}", state="disabled")
+                menu.add_command(label=f"🔧 恢复当前档快照 ({display_name}):", state="disabled")
                 menu.add_separator()
-                has_any = False
                 for s in (1, 2, 3):
                     info = slots.get(s, {})
                     if info.get("exists"):
-                        has_any = True
                         label = f"🟢 槽位 {s}: {info.get('date_ymd', '')} ({info.get('window_count', 0)}个窗口)"
-                        menu.add_command(label=label, command=lambda slot=s: do_restore_snapshot_slot(slot))
+                        menu.add_command(label=label, command=lambda slot=s, prof=active_profile: do_restore_snapshot_slot(slot, profile=prof))
                     else:
                         label = f"⚪ 槽位 {s}: [空 / 未保存]"
                         menu.add_command(label=label, state="disabled")
 
-                if not has_any:
-                    toast_message(self, "⚠️ 尚无任何保存的快照，请先点击 📍 保存")
-                    return
+                menu.add_separator()
+                other_menu = tk.Menu(menu, tearoff=0)
+                other_slots = (
+                    self.get_snapshot_slots_info(profile=other_profile, include_fallback=False)
+                    if hasattr(self, 'get_snapshot_slots_info') else {}
+                )
+                for s in (1, 2, 3):
+                    info = other_slots.get(s, {})
+                    if info.get("exists"):
+                        s_lbl = f"🟢 槽位 {s}: {info.get('date_ymd', '')} ({info.get('window_count', 0)}个窗口)"
+                        other_menu.add_command(label=s_lbl, command=lambda slot=s, prof=other_profile: do_restore_snapshot_slot(slot, profile=prof))
+                    else:
+                        s_lbl = f"⚪ 槽位 {s}: [空 / 未保存]"
+                        other_menu.add_command(label=s_lbl, state="disabled")
+                menu.add_cascade(label=f"🗂️ 恢复另一档快照 ({other_display_name})", menu=other_menu)
+                menu.add_separator()
+                add_profile_switch_submenu(menu)
 
                 x = self.top_load_pos_btn.winfo_rootx()
                 y = self.top_load_pos_btn.winfo_rooty() + self.top_load_pos_btn.winfo_height()
@@ -26439,15 +26557,10 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 """
                 try:
                     from sys_utils import get_app_root
-                    import json as _json
-                    scale = self._get_dpi_scale_factor()
+                    routing_scale = self._get_config_routing_scale() if hasattr(self, '_get_config_routing_scale') else self._get_dpi_scale_factor()
                     app_root = get_app_root()
-                    # 根据 DPI scale 选择正确的配置文件名（与 WindowMixin._get_config_file_path 对齐）
-                    if scale > 1.5:
-                        fname = f"scale{int(scale)}_window_config.json"
-                    else:
-                        fname = "window_config.json"
-                    return os.path.join(app_root, fname)
+                    base_cfg = os.path.join(app_root, "window_config.json")
+                    return self._get_config_file_path(base_cfg, routing_scale)
                 except Exception:
                     # 终极降级：通过模块级常量回退
                     try:

@@ -2012,13 +2012,12 @@ class SystemPerformanceAnalyzerGUI(tk.Tk):
             import json
             import tempfile
             from sys_utils import get_app_root, get_conf_path
-            from dpi_utils import get_windows_dpi_scale_factor
+            from dpi_utils import get_windows_dpi_scale_factor, get_primary_monitor_dpi_scale, is_rdp_session
             
             scale = get_windows_dpi_scale_factor()
             base_dir = get_app_root()
-            filename = "window_config.json"
-            if scale > 1.5:
-                filename = f"scale{int(scale)}_window_config.json"
+            use_scale2 = is_rdp_session() or get_primary_monitor_dpi_scale(fallback=scale) > 1.5
+            filename = "scale2_window_config.json" if use_scale2 else "window_config.json"
             config_file = get_conf_path(filename, base_dir)
             
             data = {}
@@ -2079,19 +2078,37 @@ class SystemPerformanceAnalyzerGUI(tk.Tk):
         try:
             import json
             from sys_utils import get_app_root, get_conf_path
-            from dpi_utils import get_windows_dpi_scale_factor
+            from dpi_utils import get_windows_dpi_scale_factor, get_primary_monitor_dpi_scale, is_rdp_session
             
             scale = get_windows_dpi_scale_factor()
             base_dir = get_app_root()
-            filename = "window_config.json"
-            if scale > 1.5:
-                filename = f"scale{int(scale)}_window_config.json"
+            use_scale2 = is_rdp_session() or get_primary_monitor_dpi_scale(fallback=scale) > 1.5
+            filename = "scale2_window_config.json" if use_scale2 else "window_config.json"
             config_file = get_conf_path(filename, base_dir)
-            
+            fallback_filename = "window_config.json" if filename == "scale2_window_config.json" else "scale2_window_config.json"
+            fallback_file = get_conf_path(fallback_filename, base_dir)
+
+            data = None
             if os.path.exists(config_file):
                 with open(config_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
+            if (not isinstance(data, dict) or "sys_performance_analyzer_columns" not in data) and fallback_file and os.path.exists(fallback_file):
+                try:
+                    with open(fallback_file, "r", encoding="utf-8") as f:
+                        fb_data = json.load(f)
+                    if isinstance(fb_data, dict):
+                        if isinstance(data, dict):
+                            for k in ("check_orphaned_processes", "sys_performance_analyzer_columns"):
+                                if k not in data and k in fb_data:
+                                    data[k] = fb_data[k]
+                        else:
+                            data = fb_data
+                except Exception:
+                    pass
+
+            if isinstance(data, dict):
                 if "check_orphaned_processes" in data:
                     self.check_orphaned_var.set(data["check_orphaned_processes"])
                 

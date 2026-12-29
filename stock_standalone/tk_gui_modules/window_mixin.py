@@ -77,37 +77,200 @@ class WindowMixin:
             logger.warning(f"[_get_dpi_scale_factor] 获取缩放失败，使用默认值: {e}")
             return 1.0
 
+    def get_config_profile_override(self) -> Optional[str]:
+        """获取当前手动锁定的配置档位：None(自动) / 'standard' / 'high_dpi'。"""
+        val = getattr(self, "_window_config_profile_override", None)
+        return val if val in ("standard", "high_dpi") else None
+
+    def set_config_profile_override(self, profile: Optional[str]) -> str:
+        """设置配置档位覆盖（None/'auto' 恢复自动识别；'standard'/'high_dpi' 手动锁定），返回当前生效档位。"""
+        norm = str(profile).strip().lower() if profile is not None else ""
+        if norm in ("", "auto", "none"):
+            self._window_config_profile_override = None
+        elif norm in ("standard", "local", "normal", "window_config"):
+            self._window_config_profile_override = "standard"
+        elif norm in ("high_dpi", "scale2", "rdp", "4k"):
+            self._window_config_profile_override = "high_dpi"
+        else:
+            raise ValueError(f"Unsupported config profile: {profile!r}")
+        return self.get_config_profile_info()["profile"]
+
+    def _get_config_routing_scale(self) -> float:
+        """获取用于配置文件分档的稳定主屏 DPI（不随双屏拖窗后的实时 scale_factor 跳变）。"""
+        fallback = self._get_dpi_scale_factor()
+        try:
+            from dpi_utils import get_primary_monitor_dpi_scale
+            scale = get_primary_monitor_dpi_scale(fallback=fallback)
+            if isinstance(scale, (int, float)) and 0.5 <= float(scale) <= 4.0:
+                return float(scale)
+        except Exception as e:
+            logger.debug(f"[_get_config_routing_scale] 获取主屏 DPI 失败，回退窗口缩放: {e}")
+        return fallback
+
     def _get_config_file_path(self, base_file_path: str, scale: Optional[float] = None) -> str:
-        """根据会话环境获取主配置文件路径：RDP 会话专属 scale2_，本地会话 window_config"""
+        """根据手动锁定档位、RDP 会话与主屏 DPI 选择配置文件：
+        - high_dpi: scale2_window_config.json (RDP 或 主屏 DPI > 150%)
+        - standard: window_config.json (本地主屏 DPI <= 150%)
+        """
         base, filename = os.path.split(base_file_path)
+        override = getattr(self, "_window_config_profile_override", None) if self is not None else None
+        if override == "high_dpi":
+            if filename == "scale2_window_config.json" or filename.startswith("scale2_"):
+                return base_file_path
+            if "window_config.json" in filename:
+                return os.path.join(base, "scale2_window_config.json")
+            return os.path.join(base, f"scale2_{filename}")
+        if override == "standard":
+            if filename == "scale2_window_config.json":
+                return os.path.join(base, "window_config.json")
+            return base_file_path
+
         is_rdp = False
         try:
             from dpi_utils import is_rdp_session
-            is_rdp = is_rdp_session()
+            is_rdp = bool(is_rdp_session())
         except Exception:
             pass
-        
-        # 兼容传统 scale 参数（若显式传入 > 1.5 或检测到 RDP 会话，走远程专用配置）
-        if is_rdp or (scale is not None and scale > 1.5):
+
+        if scale is not None:
+            eff_scale = float(scale)
+        elif self is not None and hasattr(self, "_get_config_routing_scale"):
+            eff_scale = self._get_config_routing_scale()
+        else:
+            eff_scale = 1.0
+
+        if is_rdp or eff_scale > 1.5:
+            if filename == "scale2_window_config.json" or filename.startswith("scale2_"):
+                return base_file_path
             if "window_config.json" in filename:
                 return os.path.join(base, "scale2_window_config.json")
             return os.path.join(base, f"scale2_{filename}")
         return base_file_path
 
+    def _resolve_profile_config_path(self, file_path: str, profile: Optional[str] = None) -> str:
+        """按显式档位 ('standard' / 'high_dpi') 或自动路由 (None) 解析目标配置文件路径。"""
+        if profile is None:
+            return self._get_config_file_path(file_path, self._get_config_routing_scale())
+        base, filename = os.path.split(file_path)
+        norm = str(profile).strip().lower()
+        if norm in ("standard", "local", "normal", "window_config"):
+            if filename in ("window_config.json", "scale2_window_config.json"):
+                return os.path.join(base, "window_config.json")
+            return file_path
+        if norm in ("high_dpi", "scale2", "rdp", "4k"):
+            if filename in ("window_config.json", "scale2_window_config.json"):
+                return os.path.join(base, "scale2_window_config.json")
+            if filename.startswith("scale2_"):
+                return file_path
+            return os.path.join(base, f"scale2_{filename}")
+        return self._get_config_file_path(file_path, self._get_config_routing_scale())
+
+    def get_config_profile_info(self, file_path: Optional[str] = None) -> dict[str, Any]:
+        """返回当前配置档位、伴随档位与环境拓扑摘要，供菜单/Tooltip 显性展示。"""
+        if file_path is None:
+            file_path = WINDOW_CONFIG_FILE
+        is_rdp = False
+        try:
+            from dpi_utils import is_rdp_session
+            is_rdp = bool(is_rdp_session())
+        except Exception:
+            pass
+        primary_scale = self._get_config_routing_scale()
+        window_scale = self._get_dpi_scale_factor()
+        screen_count = 1
+        try:
+            import gui_utils
+            mons = gui_utils.get_all_monitors()
+            if mons:
+                screen_count = max(1, len(mons))
+        except Exception:
+            pass
+        override = self.get_config_profile_override()
+        config_path = self._get_config_file_path(file_path, primary_scale)
+        config_filename = os.path.basename(config_path)
+        profile = "high_dpi" if (config_filename == "scale2_window_config.json" or config_filename.startswith("scale2_")) else "standard"
+        other_profile = "standard" if profile == "high_dpi" else "high_dpi"
+        other_config_path = self._get_companion_config_path(file_path, config_path) or self._resolve_profile_config_path(file_path, profile=other_profile)
+        other_config_filename = os.path.basename(other_config_path)
+        display_name = "高DPI/4K/RDP档" if profile == "high_dpi" else "常规/内屏档"
+        other_display_name = "常规/内屏档" if profile == "high_dpi" else "高DPI/4K/RDP档"
+        pct = int(round(primary_scale * 100))
+        env_prefix = f"RDP · {screen_count}屏" if is_rdp else f"{screen_count}屏"
+        tag = "scale2" if profile == "high_dpi" else "local"
+        short_name = "高DPI档" if profile == "high_dpi" else "常规档"
+        env_summary = f"{env_prefix} · 主屏{pct}% · {short_name} [{tag}]"
+        if override is not None:
+            env_summary += " · 手动锁定"
+        return {
+            "profile": profile,
+            "other_profile": other_profile,
+            "override": override,
+            "is_manual_override": override is not None,
+            "is_rdp": is_rdp,
+            "primary_scale": primary_scale,
+            "window_scale": window_scale,
+            "screen_count": screen_count,
+            "config_path": config_path,
+            "other_config_path": other_config_path,
+            "config_filename": config_filename,
+            "other_config_filename": other_config_filename,
+            "display_name": display_name,
+            "other_display_name": other_display_name,
+            "env_summary": env_summary,
+        }
+
+    @staticmethod
+    def _get_companion_config_path(file_path: str, primary_path: str) -> Optional[str]:
+        """返回 window_config.json 与 scale2_window_config.json 互为伴随的同目录路径。"""
+        primary_name = os.path.basename(primary_path)
+        file_name = os.path.basename(file_path)
+        if primary_name not in ("window_config.json", "scale2_window_config.json") and file_name not in (
+            "window_config.json", "scale2_window_config.json"
+        ):
+            return None
+        base = os.path.dirname(primary_path) or os.path.dirname(file_path)
+        other = "scale2_window_config.json" if primary_name == "window_config.json" else "window_config.json"
+        if primary_name not in ("window_config.json", "scale2_window_config.json"):
+            other = "scale2_window_config.json" if file_name == "window_config.json" else "window_config.json"
+        return os.path.join(base, other)
+
+    @staticmethod
+    def _extract_slot_snapshot(data: dict[str, Any], slot: int) -> Optional[dict[str, Any]]:
+        """从单个配置字典提取指定槽位快照（slot==1 兼容 manual_snapshot）。"""
+        if not isinstance(data, dict):
+            return None
+        snapshot = data.get(f"manual_snapshot_{slot}")
+        if not (isinstance(snapshot, dict) and "windows" in snapshot) and slot == 1:
+            compat_snap = data.get("manual_snapshot")
+            if isinstance(compat_snap, dict) and "windows" in compat_snap:
+                snapshot = compat_snap
+        return snapshot if isinstance(snapshot, dict) and "windows" in snapshot else None
+
+    @staticmethod
+    def _extract_restore_snapshot(data: dict[str, Any], snapshot_key: str) -> Optional[dict[str, Any]]:
+        """从单个配置字典提取恢复目标快照（兼容 manual_snapshot -> last_snapshot_slot）。"""
+        if not isinstance(data, dict):
+            return None
+        snapshot = data.get(snapshot_key)
+        if not (isinstance(snapshot, dict) and "windows" in snapshot) and snapshot_key == "manual_snapshot":
+            last_slot = data.get("last_snapshot_slot", 1)
+            snapshot = data.get(f"manual_snapshot_{last_slot}") or data.get("manual_snapshot_1")
+        return snapshot if isinstance(snapshot, dict) and "windows" in snapshot else None
+
     def load_window_position(self, win: Any, window_name: str, file_path: Optional[str] = None, 
                              default_width: int = 500, default_height: int = 500, offset_step: int = 100) -> tuple[int, int, Optional[int], Optional[int]]:
-        """从统一配置文件加载窗口位置（支持 RDP 环境隔离与双向平滑回退，1:1 物理像素保真）"""
+        """从统一配置文件加载窗口位置（支持 RDP/高DPI 环境隔离与双向平滑回退，1:1 物理像素保真）"""
         if file_path is None:
             file_path = WINDOW_CONFIG_FILE
             
         try:
             window_name = str(window_name)
             scale = self._get_dpi_scale_factor()
+            routing_scale = self._get_config_routing_scale()
             
-            # 主配置文件与备用回退文件路径
-            primary_path = self._get_config_file_path(file_path, scale)
-            base_dir, f_name = os.path.split(file_path)
-            fallback_path = os.path.join(base_dir, "window_config.json") if primary_path != os.path.join(base_dir, "window_config.json") else os.path.join(base_dir, "scale2_window_config.json")
+            # 主配置文件与备用回退文件路径（按主屏 DPI/RDP 稳定路由）
+            primary_path = self._get_config_file_path(file_path, routing_scale)
+            fallback_path = self._get_companion_config_path(file_path, primary_path)
             
             data = {}
             # 1. 尝试从主配置文件读取
@@ -119,11 +282,11 @@ class WindowMixin:
                     logger.debug(f"[load_window_position] 主配置读取失败: {e_p}")
             
             # 2. 若主配置未命中该窗口，尝试从备用配置兜底回退读取（平滑迁移无感衔接）
-            if window_name not in data and os.path.exists(fallback_path):
+            if window_name not in data and fallback_path and os.path.exists(fallback_path):
                 try:
                     with open(fallback_path, "r", encoding="utf-8") as f:
                         fb_data = json.load(f)
-                        if window_name in fb_data:
+                        if isinstance(fb_data, dict) and window_name in fb_data:
                             data[window_name] = fb_data[window_name]
                             logger.info(f"[load_window_position] 窗口 {window_name} 从备用配置成功平滑兜底继承")
                 except Exception as e_fb:
@@ -195,7 +358,7 @@ class WindowMixin:
             y = int(geom[2])
 
             pos = {"x": x, "y": y, "width": width, "height": height, "screen_scale": scale}
-            config_file_path = self._get_config_file_path(file_path, scale)
+            config_file_path = self._get_config_file_path(file_path, self._get_config_routing_scale())
 
             from ats.ui.styles import save_config_nodes
             if not save_config_nodes({window_name: pos}, config_path=config_file_path):
@@ -320,16 +483,25 @@ class WindowMixin:
 
         return windows
 
-    def get_snapshot_slots_info(self, file_path: Optional[str] = None) -> dict[int, dict[str, Any]]:
+    def get_snapshot_slots_info(
+        self,
+        file_path: Optional[str] = None,
+        profile: Optional[str] = None,
+        include_fallback: Optional[bool] = None,
+    ) -> dict[int, dict[str, Any]]:
         """
         获取 3 个手动快照槽位的标记信息（年月日、保存时间、持久化窗口数量等）。
+        - profile=None 时按当前稳定主屏 DPI/RDP/手动锁定档位读取，缺槽位时默认回退伴随配置；
+        - profile='standard'/'high_dpi' 时显式读取对应配置档（默认关闭跨档回退，便于区分两套独立记录）。
         返回: {1: {...}, 2: {...}, 3: {...}}
         """
         if file_path is None:
             file_path = WINDOW_CONFIG_FILE
 
-        scale = self._get_dpi_scale_factor()
-        config_file_path = self._get_config_file_path(file_path, scale)
+        config_file_path = self._resolve_profile_config_path(file_path, profile=profile)
+        config_filename = os.path.basename(config_file_path)
+        active_profile = "high_dpi" if (config_filename == "scale2_window_config.json" or config_filename.startswith("scale2_")) else "standard"
+        use_fallback = (profile is None) if include_fallback is None else bool(include_fallback)
 
         data = {}
         if os.path.exists(config_file_path):
@@ -339,24 +511,17 @@ class WindowMixin:
             except Exception as e:
                 logger.error(f"[get_snapshot_slots_info] 读取失败: {e}")
 
-        fallback_data = self._read_snapshot_fallback(file_path, config_file_path)
+        fallback_data = self._read_snapshot_fallback(file_path, config_file_path) if use_fallback else {}
 
         slots_info: dict[int, dict[str, Any]] = {}
         for slot in (1, 2, 3):
-            key = f"manual_snapshot_{slot}"
-            snapshot = data.get(key)
+            snapshot = self._extract_slot_snapshot(data, slot)
             from_fallback = False
-            # 如果 slot 1 没有单独键，但有兼容的 manual_snapshot 且未标注 slot 或 slot==1
-            if not snapshot and slot == 1 and "manual_snapshot" in data:
-                compat_snap = data["manual_snapshot"]
-                if isinstance(compat_snap, dict) and "windows" in compat_snap:
-                    snapshot = compat_snap
-
-            if not snapshot:
-                snapshot = fallback_data.get(key)
-                if not snapshot and slot == 1:
-                    snapshot = fallback_data.get("manual_snapshot")
-                from_fallback = bool(snapshot)
+            if snapshot is None and use_fallback:
+                fb_snap = self._extract_slot_snapshot(fallback_data, slot)
+                if fb_snap is not None:
+                    snapshot = fb_snap
+                    from_fallback = True
 
             if isinstance(snapshot, dict) and "windows" in snapshot:
                 date_ymd = snapshot.get("date_ymd", "")
@@ -368,6 +533,9 @@ class WindowMixin:
                 slots_info[slot] = {
                     "slot": slot,
                     "exists": True,
+                    "from_fallback": from_fallback,
+                    "profile": active_profile,
+                    "config_filename": config_filename,
                     "date_ymd": date_ymd,
                     "window_count": win_count,
                     "monitor_count": mon_count,
@@ -380,6 +548,9 @@ class WindowMixin:
                 slots_info[slot] = {
                     "slot": slot,
                     "exists": False,
+                    "from_fallback": False,
+                    "profile": active_profile,
+                    "config_filename": config_filename,
                     "date_ymd": "",
                     "window_count": 0,
                     "monitor_count": 0,
@@ -390,13 +561,12 @@ class WindowMixin:
         return slots_info
 
     def _read_snapshot_fallback(self, file_path: str, primary_path: str) -> dict:
-        """Read the other session's snapshots when the current slot is absent."""
-        base, filename = os.path.split(file_path)
-        if filename not in ("window_config.json", "scale2_window_config.json"):
+        """Read the companion profile's config when a slot is absent."""
+        companion_path = self._get_companion_config_path(file_path, primary_path)
+        if not companion_path or os.path.normcase(os.path.abspath(companion_path)) == os.path.normcase(os.path.abspath(primary_path)):
             return {}
-        other = "scale2_window_config.json" if os.path.basename(primary_path) == "window_config.json" else "window_config.json"
         try:
-            with open(os.path.join(base, other), "r", encoding="utf-8") as stream:
+            with open(companion_path, "r", encoding="utf-8") as stream:
                 data = json.load(stream)
             return data if isinstance(data, dict) else {}
         except FileNotFoundError:
@@ -405,10 +575,16 @@ class WindowMixin:
             logger.warning(f"[snapshot] 备用配置读取失败: {exc}")
             return {}
 
-    def save_all_windows_snapshot(self, slot: int = 1, snapshot_key: Optional[str] = None, file_path: Optional[str] = None) -> dict[str, Any]:
+    def save_all_windows_snapshot(
+        self,
+        slot: int = 1,
+        snapshot_key: Optional[str] = None,
+        file_path: Optional[str] = None,
+        profile: Optional[str] = None,
+    ) -> dict[str, Any]:
         """
         手动保存快照：全面持久化当前所有打开并关联的 Tk 窗口（及关联 PyQt 窗口）位置、几何与监控业务数据。
-        支持 3 个槽位 (slot=1, 2, 3)，标记信息仅选用年月日（如 2026-08-31）及持久化窗口数量。
+        支持 3 个槽位 (slot=1, 2, 3) 与双档隔离 (standard / high_dpi)，两套配置各自独立保存、互不覆盖。
         """
         import time
         if file_path is None:
@@ -421,7 +597,10 @@ class WindowMixin:
             slot = 1
 
         scale = self._get_dpi_scale_factor()
-        config_file_path = self._get_config_file_path(file_path, scale)
+        primary_scale = self._get_config_routing_scale()
+        config_file_path = self._resolve_profile_config_path(file_path, profile=profile)
+        config_filename = os.path.basename(config_file_path)
+        active_profile = "high_dpi" if (config_filename == "scale2_window_config.json" or config_filename.startswith("scale2_")) else "standard"
 
         all_windows = self.collect_all_open_windows()
         snapshot_windows_pos: dict[str, Any] = {}
@@ -487,16 +666,18 @@ class WindowMixin:
 
         snapshot_payload = {
             "slot": slot,
+            "profile": active_profile,
             "timestamp": now_time,
             "date_ymd": date_ymd,
             "tag_label": tag_label,
             "total_windows": total_wins,
             "scale": scale,
+            "primary_scale": primary_scale,
             "windows": snapshot_windows_pos,
             "monitor_list": monitor_list_data
         }
 
-        # 5. 原子安全写盘
+        # 5. 原子安全写盘（仅写入目标档位，保持 standard / high_dpi 双档独立不互覆）
         try:
             data = {}
 
@@ -520,7 +701,7 @@ class WindowMixin:
             if not save_config_nodes(data, config_path=config_file_path):
                 return {"success": False, "error": "configuration write failed"}
 
-            logger.info(f"✅ [save_all_windows_snapshot] 成功保存全量快照(槽位{slot}): {tag_label}, {len(monitor_list_data)} 条监控列表项")
+            logger.info(f"✅ [save_all_windows_snapshot] 成功保存全量快照({config_filename} 槽位{slot}): {tag_label}, {len(monitor_list_data)} 条监控列表项")
         except Exception as e:
             logger.error(f"❌ [save_all_windows_snapshot] 写盘失败: {e}")
             if 'tmp_file' in locals() and os.path.exists(tmp_file):
@@ -533,6 +714,8 @@ class WindowMixin:
         return {
             "success": True,
             "slot": slot,
+            "profile": active_profile,
+            "config_filename": config_filename,
             "date_ymd": date_ymd,
             "tag_label": tag_label,
             "total_windows": total_wins,
@@ -541,17 +724,24 @@ class WindowMixin:
             "snapshot_data": snapshot_payload
         }
 
-    def restore_all_windows_snapshot(self, slot: Optional[int] = None, snapshot_key: Optional[str] = None, file_path: Optional[str] = None) -> tuple[int, list[str]]:
+    def restore_all_windows_snapshot(
+        self,
+        slot: Optional[int] = None,
+        snapshot_key: Optional[str] = None,
+        file_path: Optional[str] = None,
+        profile: Optional[str] = None,
+    ) -> tuple[int, list[str]]:
         """
-        恢复手动快照：恢复全部手动保存快照持久化的所有打开窗口位置，自适应当前屏幕与 DPI。
-        支持从指定槽位 (slot=1, 2, 3) 恢复。
+        恢复手动快照：恢复指定配置档与槽位的全部打开窗口位置，自适应当前屏幕与 DPI。
+        - profile=None 时优先读当前配置档，仅槽位缺失时从伴随配置回退；
+        - profile='standard'/'high_dpi' 时显式跨档恢复，不覆写当前档配置。
         返回: (成功恢复窗口数, 成功恢复窗口名称列表)
         """
         if file_path is None:
             file_path = WINDOW_CONFIG_FILE
 
         scale = self._get_dpi_scale_factor()
-        config_file_path = self._get_config_file_path(file_path, scale)
+        config_file_path = self._resolve_profile_config_path(file_path, profile=profile)
 
         try:
             if os.path.exists(config_file_path):
@@ -571,18 +761,11 @@ class WindowMixin:
             else:
                 snapshot_key = "manual_snapshot"
 
-        # 检查快照
-        snapshot = data.get(snapshot_key)
-        # 如果特定槽位没找到但查找的是默认槽位，尝试获取最近槽位
-        if not snapshot and snapshot_key == "manual_snapshot":
-            last_slot = data.get("last_snapshot_slot", 1)
-            snapshot = data.get(f"manual_snapshot_{last_slot}") or data.get("manual_snapshot_1")
-        if not snapshot:
+        # 优先读取目标档位快照；仅在自动模式 (profile is None) 且本档无快照时才回退伴随配置
+        snapshot = self._extract_restore_snapshot(data, snapshot_key)
+        if snapshot is None and profile is None:
             fallback = self._read_snapshot_fallback(file_path, config_file_path)
-            snapshot = fallback.get(snapshot_key)
-            if not snapshot and snapshot_key == "manual_snapshot":
-                last_slot = fallback.get("last_snapshot_slot", 1)
-                snapshot = fallback.get(f"manual_snapshot_{last_slot}") or fallback.get("manual_snapshot_1")
+            snapshot = self._extract_restore_snapshot(fallback, snapshot_key)
 
         saved_windows_pos: dict[str, Any] = {}
 
@@ -747,20 +930,38 @@ class WindowMixin:
             width = default_width
             height = default_height
 
-            config_file_path = self._get_config_file_path(file_path, scale)
-   
-            if os.path.exists(config_file_path):
-                with open(config_file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if window_name in data:
-                    pos = data[window_name]
-                    width = int(pos.get("width", default_width))
-                    height = int(pos.get("height", default_height))
-                    x = int(pos.get("x", 0))
-                    y = int(pos.get("y", 0))
+            config_file_path = self._get_config_file_path(file_path, self._get_config_routing_scale())
+            fallback_path = self._get_companion_config_path(file_path, config_file_path)
+            data = {}
 
-                    x, y = clamp_window_to_screens(x, y, width, height)
-                    logger.debug(f"[load_window_position_qt] 加载 {config_file_path} {window_name}: {width}x{height} {x}+{y}")
+            if os.path.exists(config_file_path):
+                try:
+                    with open(config_file_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, dict):
+                            data = loaded
+                except Exception as e_p:
+                    logger.debug(f"[load_window_position_qt] 主配置读取失败: {e_p}")
+
+            if window_name not in data and fallback_path and os.path.exists(fallback_path):
+                try:
+                    with open(fallback_path, "r", encoding="utf-8") as f:
+                        fb_data = json.load(f)
+                        if isinstance(fb_data, dict) and window_name in fb_data:
+                            data[window_name] = fb_data[window_name]
+                            logger.info(f"[load_window_position_qt] 窗口 {window_name} 从备用配置成功平滑兜底继承")
+                except Exception as e_fb:
+                    logger.debug(f"[load_window_position_qt] 备用配置读取失败: {e_fb}")
+
+            if window_name in data:
+                pos = data[window_name]
+                width = int(pos.get("width", default_width))
+                height = int(pos.get("height", default_height))
+                x = int(pos.get("x", 0))
+                y = int(pos.get("y", 0))
+
+                x, y = clamp_window_to_screens(x, y, width, height)
+                logger.debug(f"[load_window_position_qt] 加载 {config_file_path} {window_name}: {width}x{height} {x}+{y}")
 
             if x is None or y is None:
                 geo = self._get_available_geometry_qt(win)
@@ -838,7 +1039,7 @@ class WindowMixin:
                 "height": height
             }
 
-            config_file_path = self._get_config_file_path(file_path, scale)
+            config_file_path = self._get_config_file_path(file_path, self._get_config_routing_scale())
 
             from ats.ui.styles import save_config_nodes
             if not save_config_nodes({window_name: pos}, config_path=config_file_path):
@@ -888,7 +1089,7 @@ class WindowMixin:
                 "height": height
             }
 
-            config_file_path = self._get_config_file_path(file_path, scale)
+            config_file_path = self._get_config_file_path(file_path, self._get_config_routing_scale())
 
             # [OPTIMIZE] 读取现有数据,检查是否有变化
             data = {}
