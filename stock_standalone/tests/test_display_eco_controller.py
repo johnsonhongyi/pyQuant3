@@ -830,3 +830,34 @@ def test_power_plan_worker_respects_display_eco_auto_restore_disabled():
         w._display_eco_thread.join(timeout=2.0)
     assert calls == [("restore", True)]
     assert fake_eco.switched is False
+
+
+def test_layer3_polls_up_to_60s_and_catches_late_d3():
+    with tempfile.TemporaryDirectory() as td:
+        slept = []
+        calls = {"n": 0}
+
+        def _fake_dgpu():
+            calls["n"] += 1
+            # 前期（含 16s 之后）仍为 D0，直到 ~45s 后驱动收尾才进入 D3
+            elapsed_after_reset = sum(slept[2:]) if len(slept) > 2 else 0.0
+            st = "D3" if elapsed_after_reset >= 45.0 else "D0"
+            return {"available": True, "state": st, "sleeping": st == "D3"}
+
+        ctrl, events, logs, sp = _make_controller(
+            td,
+            get_dgpu_state_fn=_fake_dgpu,
+            inspect_dgpu_fn=lambda: {"available": True, "processes": ["SearchHost.exe(1)"]},
+            sleep_fn=slept.append,
+        )
+        ok, msg = ctrl.enter_internal_eco({
+            "display_eco_release_shell": True,
+            "display_eco_allow_gpu_reset": True,
+        })
+        assert ok is True
+        assert "D3" in msg
+        assert ("reset",) in events
+        assert any("进入 D3" in line and "46s" in line for line in logs)
+        st = dec.DisplayEcoStateStore.load(path=sp)
+        assert st["last_dgpu_state"] == "D3"
+        assert st["last_dgpu_holders"] == []

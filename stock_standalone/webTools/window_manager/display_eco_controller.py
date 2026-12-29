@@ -1592,7 +1592,7 @@ class DisplayEcoController:
                 self._log(("🔄 " if ok_rst else "⚠️ ") + f"[{prefix_label}] 第3层独显软复位: {rst_msg}")
                 if ok_rst:
                     polled_state, waited = self._poll_dgpu_for_d3(
-                        first_wait_sec=6.0, total_wait_sec=16.0, interval_sec=2.0
+                        first_wait_sec=6.0, total_wait_sec=60.0, interval_sec=2.0
                     )
                     if polled_state is None:
                         self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，跳过后续状态轮询")
