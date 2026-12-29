@@ -31,6 +31,7 @@ SCHEDULE_MODE_LOW = "low"
 _CONFIG_STAT_THROTTLE_SEC = 15.0
 _STATE_CACHE_TTL_SEC = 5.0
 _RUNTIME_STATE_MAX_AGE_SEC = 600.0
+ACTIVE_INPUT_WAKE_SEC = 15.0
 
 _LOCK = threading.RLock()
 _CFG_CACHE: Dict[str, Any] = {
@@ -236,7 +237,7 @@ def make_preset_rule(kind: str) -> Dict[str, Any]:
             "end": "12:55",
             "days": [0, 1, 2, 3, 4],
             "skip_holidays": True,
-            "idle_minutes": 0,
+            "idle_minutes": -1,
             "respect_input": True,
             "plan_guid": "",
         })
@@ -250,7 +251,7 @@ def make_preset_rule(kind: str) -> Dict[str, Any]:
             "end": "00:00",
             "days": [5, 6],
             "skip_holidays": False,
-            "idle_minutes": 0,
+            "idle_minutes": -1,
             "respect_input": True,
             "plan_guid": "",
         })
@@ -424,10 +425,11 @@ def decide_power_plan_target(
     if dec.mode == SCHEDULE_MODE_NORMAL:
         return "normal", (dec.plan_guid or normal_guid), (dec.rule_name or None)
 
-    need_sec = float(dec.effective_idle_minutes) * 60.0
     if not dec.respect_input:
         return "low", (dec.plan_guid or low_guid), (dec.rule_name or None)
-    if need_sec <= 0 or idle_sec >= need_sec:
+    need_sec = float(dec.effective_idle_minutes) * 60.0
+    eff_need_sec = need_sec if need_sec > 0 else ACTIVE_INPUT_WAKE_SEC
+    if idle_sec >= eff_need_sec:
         return "low", (dec.plan_guid or low_guid), (dec.rule_name or None)
     return "normal", normal_guid, (dec.rule_name or None)
 
@@ -644,27 +646,43 @@ def get_power_state(
             )
     else:
         key_window = _is_key_session_window(cur_dt, is_trade_day_fn=is_trade_day_fn)
-        rt = runtime_state if runtime_state is not None else (load_runtime_state(force=force) if (use_cache or mgr_enabled) else None)
+        rt = runtime_state if runtime_state is not None else (load_runtime_state(force=force) if (now is None and (use_cache or mgr_enabled)) else None)
         rt_low = False
-        if isinstance(rt, dict) and str(rt.get("mode", "")).lower() == "low":
+        rt_normal = False
+        if isinstance(rt, dict):
+            rt_mode = str(rt.get("mode", "")).lower()
             try:
                 age = time.time() - float(rt.get("updated_at", 0.0) or 0.0)
-                if 0.0 <= age <= _RUNTIME_STATE_MAX_AGE_SEC or (now is not None and runtime_state is not None):
-                    rt_low = True
+                rt_fresh = (0.0 <= age <= _RUNTIME_STATE_MAX_AGE_SEC) or (now is not None and runtime_state is not None)
+                if rt_fresh:
+                    rt_low = (rt_mode == "low")
+                    rt_normal = (rt_mode == "normal")
             except Exception:
                 rt_low = False
+                rt_normal = False
 
         if mgr_enabled and dec is not None:
             if dec.mode == SCHEDULE_MODE_LOW:
-                state = PowerModeState(
-                    mode=MODE_DEEP_LOW_POWER,
-                    is_trading=False,
-                    is_low_power=True,
-                    in_high_perf_window=False,
-                    manager_enabled=True,
-                    matched_rule=dec.rule_name,
-                    reason=f"low_rule:{dec.rule_name}",
-                )
+                if dec.respect_input and rt_normal:
+                    state = PowerModeState(
+                        mode=MODE_STANDBY,
+                        is_trading=False,
+                        is_low_power=False,
+                        in_high_perf_window=False,
+                        manager_enabled=True,
+                        matched_rule=dec.rule_name,
+                        reason=f"input_active:{dec.rule_name}",
+                    )
+                else:
+                    state = PowerModeState(
+                        mode=MODE_DEEP_LOW_POWER,
+                        is_trading=False,
+                        is_low_power=True,
+                        in_high_perf_window=False,
+                        manager_enabled=True,
+                        matched_rule=dec.rule_name,
+                        reason=f"low_rule:{dec.rule_name}",
+                    )
             elif dec.mode == SCHEDULE_MODE_NORMAL:
                 state = PowerModeState(
                     mode=MODE_STANDBY,
@@ -694,6 +712,16 @@ def get_power_state(
                     manager_enabled=True,
                     matched_rule="",
                     reason="key_session_window",
+                )
+            elif rt_normal:
+                state = PowerModeState(
+                    mode=MODE_STANDBY,
+                    is_trading=False,
+                    is_low_power=False,
+                    in_high_perf_window=False,
+                    manager_enabled=True,
+                    matched_rule=str(rt.get("rule_name") or dec.rule_name),
+                    reason="input_active_outside_window",
                 )
             else:
                 state = PowerModeState(

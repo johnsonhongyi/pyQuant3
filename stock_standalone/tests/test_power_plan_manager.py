@@ -38,7 +38,8 @@ class TestSchedule(unittest.TestCase):
         self.assertEqual(ppm.decide_target(night, CFG, 700), "low")
         self.assertEqual(ppm.decide_target(night, CFG, 5), "normal")      # 有输入立即回常规
         self.assertEqual(ppm.decide_target(dt(2026, 12, 11, 10, 0), CFG, 9999), "normal")
-        self.assertEqual(ppm.decide_target(night, dict(CFG, idle_minutes=0), 0), "low")
+        self.assertEqual(ppm.decide_target(night, dict(CFG, idle_minutes=0), 0), "normal")
+        self.assertEqual(ppm.decide_target(night, dict(CFG, idle_minutes=0), 20), "low")
 
 
 class TestWorker(unittest.TestCase):
@@ -419,9 +420,10 @@ class TestMultiScheduleAndRuntimeState(unittest.TestCase):
         # 周五 12:00 午休节能覆盖高性能（respect_input=False，即使刚有输入也切低功耗）
         self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 11, 12, 0), cfg, is_trade_day_fn=lambda d: True))
         self.assertEqual(ppm.decide_target(dt(2026, 12, 11, 12, 0), cfg, 0, is_trade_day_fn=lambda d: True), "low")
-        # 周六 14:00 命中周末全天节能（respect_input=True，有输入保持常规，无输入立即低功耗）
+        # 周六 14:00 命中周末全天节能（respect_input=True：有输入保持常规，停手 >=15s 才切低功耗）
         self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 12, 14, 0), cfg, is_trade_day_fn=lambda d: False))
-        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 14, 0), cfg, 0, is_trade_day_fn=lambda d: False), "low")
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 14, 0), cfg, 0, is_trade_day_fn=lambda d: False), "normal")
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 14, 0), cfg, 20, is_trade_day_fn=lambda d: False), "low")
         # 法定节假日（工作日休市）跳过高性能与午休规则，走时段外默认闲置规则
         self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 11, 10, 0), cfg, is_trade_day_fn=lambda d: False))
         self.assertEqual(ppm.decide_target(dt(2026, 12, 11, 12, 0), cfg, 5, is_trade_day_fn=lambda d: False), "normal")
@@ -437,7 +439,48 @@ class TestMultiScheduleAndRuntimeState(unittest.TestCase):
         self.assertTrue(ppm.in_high_perf_window(dt(2026, 12, 12, 10, 30), cfg))
         self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 10, 30), cfg, 9999), "normal")
         self.assertFalse(ppm.in_high_perf_window(dt(2026, 12, 12, 15, 0), cfg))
-        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 15, 0), cfg, 0), "low")
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 15, 0), cfg, 0), "normal")
+        self.assertEqual(ppm.decide_target(dt(2026, 12, 12, 15, 0), cfg, 20), "low")
+
+    def test_lunch_eco_mouse_movement_wakes_back_to_normal(self):
+        """复现 11:34 实机场景：午休节能 idle_minutes=0 + respect_input=True 时移动鼠标必须切回常规计划。"""
+        state = {"active": "l", "idle": 0.3}
+        w = ppm.PowerPlanWorker(
+            None,
+            get_idle=lambda: state["idle"],
+            get_active=lambda: state["active"],
+            set_active=lambda g: state.__setitem__("active", g) or True,
+            write_state=lambda **kw: True,
+        )
+        w.cfg = dict(
+            CFG,
+            enabled=True,
+            normal_guid="n",
+            low_guid="l",
+            idle_minutes=1,
+            schedules=[
+                {
+                    "id": "lunch_eco",
+                    "name": "午休节能",
+                    "enabled": True,
+                    "mode": "low",
+                    "start": "11:30",
+                    "end": "12:55",
+                    "days": [0, 1, 2, 3, 4],
+                    "skip_holidays": True,
+                    "idle_minutes": 0,
+                    "respect_input": True,
+                    "plan_guid": "",
+                }
+            ],
+        )
+        # 正在移动鼠标（idle=0.3s）→ 必须切回常规计划
+        self.assertEqual(w.tick(dt(2026, 12, 11, 11, 35)), "normal")
+        self.assertEqual(state["active"], "n")
+        # 停手 >=15s → 自动切回低功耗计划
+        state["idle"] = 20.0
+        self.assertEqual(w.tick(dt(2026, 12, 11, 11, 36)), "low")
+        self.assertEqual(state["active"], "l")
 
     def test_worker_writes_runtime_state_only_on_change(self):
         writes = []
@@ -522,16 +565,97 @@ class TestMultiScheduleAndRuntimeState(unittest.TestCase):
                 self.assertEqual(dlg._schedules[0]["name"], "周末节能")
                 self.assertEqual(dlg._schedules[1]["name"], "午休节能")
                 self.assertTrue(dlg.chk_ignore_external.isChecked())
+                self.assertFalse(dlg.chk_display_eco.isChecked())
+                self.assertEqual(dlg.spn_display_eco_delay.value(), 2)
+                self.assertTrue(dlg.chk_drop_60hz.isChecked())
+                self.assertTrue(dlg.chk_release_shell.isChecked())
+                self.assertFalse(dlg.chk_restart_explorer.isChecked())
+                self.assertFalse(dlg.chk_allow_gpu_reset.isChecked())
                 dlg.chk_ignore_external.setChecked(False)
+                dlg.chk_display_eco.setChecked(True)
+                dlg.spn_display_eco_delay.setValue(5)
+                dlg.chk_restart_explorer.setChecked(True)
+                dlg.chk_allow_gpu_reset.setChecked(True)
                 dlg._save()
                 saved = ppm.PowerPlanStore.load(cfg_path)
                 self.assertEqual(len(saved["schedules"]), base_cnt + 2)
                 self.assertFalse(saved["ignore_external_plan_switch"])
+                self.assertTrue(saved["display_eco_enabled"])
+                self.assertEqual(saved["display_eco_delay_minutes"], 5)
+                self.assertTrue(saved["display_eco_restart_explorer"])
+                self.assertTrue(saved["display_eco_allow_gpu_reset"])
                 dlg.close()
                 dlg.deleteLater()
                 app.processEvents()
             finally:
                 ppm.PowerPlanStore.config_path = orig_cfg_path
+                ppm.list_plans = orig_list_plans
+                ppm.list_backups = orig_list_backups
+                ppm.get_active_scheme_guid = orig_active
+                ppm.get_conservation_mode = orig_cons
+
+    @unittest.skipUnless(ppm._HAS_QT, "PyQt6 not available")
+    def test_power_plan_dialog_geometry_persistence(self):
+        from PyQt6.QtWidgets import QApplication, QWidget
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            dpath = Path(td)
+            orig_data_dir = ppm.PowerPlanStore.data_dir
+            orig_list_plans = ppm.list_plans
+            orig_list_backups = ppm.list_backups
+            orig_active = ppm.get_active_scheme_guid
+            orig_cons = ppm.get_conservation_mode
+            ppm.PowerPlanStore.data_dir = classmethod(lambda cls: dpath)
+            ppm.list_plans = lambda: [{"guid": "g-norm", "name": "平衡", "active": True}, {"guid": "g-low", "name": "管理器-低功耗闲置", "active": False}]
+            ppm.list_backups = lambda: []
+            ppm.get_active_scheme_guid = lambda: "g-norm"
+            ppm.get_conservation_mode = lambda: {"supported": False, "enabled": False, "reason": "test"}
+            try:
+                # 1. 独立 JSON 兜底路径：调整大小与分割条后关闭，重开应准确恢复
+                dlg1 = ppm.PowerPlanDialog(None)
+                dlg1.resize(910, 620)
+                dlg1.show()
+                app.processEvents()
+                dlg1.splitter.setSizes([360, 180])
+                app.processEvents()
+                dlg1.close()
+                app.processEvents()
+                dlg1.deleteLater()
+
+                dlg2 = ppm.PowerPlanDialog(None)
+                self.assertEqual(dlg2.width(), 910)
+                self.assertEqual(dlg2.height(), 620)
+                saved_geo = json.loads((dpath / "power_plan_dialog_geometry.json").read_text(encoding="utf-8"))
+                host_entry = next(iter(saved_geo["machines"].values()))
+                self.assertIn("PowerPlanDialog_splitter", host_entry)
+                self.assertEqual(len(host_entry["PowerPlanDialog_splitter"]), 2)
+                self.assertGreaterEqual(host_entry["PowerPlanDialog_splitter"][1], 60)
+                dlg2.close()
+                dlg2.deleteLater()
+                app.processEvents()
+
+                # 2. 宿主 bridge_dialog_geometry 路径
+                saved_calls = []
+                class _FakeHost(QWidget):
+                    def load_window_position_qt(self, widget, name, default_width=800, default_height=600, preserve_default_position=True):
+                        widget.resize(888, 666)
+                        return (888, 666, 120, 120)
+                    def save_window_position_qt_visual(self, widget, name, force=False):
+                        saved_calls.append((name, widget.width(), widget.height(), force))
+
+                host = _FakeHost()
+                dlg3 = ppm.PowerPlanDialog(None, host)
+                self.assertEqual(dlg3.width(), 888)
+                self.assertEqual(dlg3.height(), 666)
+                dlg3.resize(930, 700)
+                dlg3.close()
+                app.processEvents()
+                self.assertTrue(any(c[0] == "PowerPlanDialog" and c[1] == 930 and c[2] == 700 for c in saved_calls))
+                dlg3.deleteLater()
+                host.deleteLater()
+                app.processEvents()
+            finally:
+                ppm.PowerPlanStore.data_dir = orig_data_dir
                 ppm.list_plans = orig_list_plans
                 ppm.list_backups = orig_list_backups
                 ppm.get_active_scheme_guid = orig_active

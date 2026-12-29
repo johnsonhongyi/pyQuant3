@@ -4522,6 +4522,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         router_monitor_action.triggered.connect(self.open_router_monitor)
         power_plan_action = self.tray_menu.addAction("⚡ 电源计划备份与自动切换...")
         power_plan_action.triggered.connect(self.open_power_plan_manager)
+        restore_dual_action = self.tray_menu.addAction("🖥️ 恢复双屏扩展显示")
+        restore_dual_action.triggered.connect(self._trigger_restore_dual_screen)
 
         self.tray_menu.addSeparator()
         self.tray_quit_action = self.tray_menu.addAction("❌ 完全退出")
@@ -6026,11 +6028,46 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             if getattr(self, '_power_plan_worker', None) and self._power_plan_worker.isRunning():
                 return
             from .power_plan_manager import PowerPlanWorker
-            self._power_plan_worker = PowerPlanWorker(self)
+            self._power_plan_worker = PowerPlanWorker(
+                self,
+                get_active_layout_name=self.get_current_selected_resolution,
+            )
             self._power_plan_worker.status_msg.connect(self.log)
+            if hasattr(self._power_plan_worker, "display_restored"):
+                self._power_plan_worker.display_restored.connect(self._on_power_plan_display_restored)
             self._power_plan_worker.start()
         except Exception as e:
             logger.error(f"启动电源计划自动切换失败: {e}", exc_info=True)
+
+    def _on_power_plan_display_restored(self, saved_layout_scheme: str = ""):
+        """双屏恢复完成后延迟刷新拓扑并精准恢复切屏前操盘布局方案"""
+        scheme = str(saved_layout_scheme or "").strip()
+        self.log(
+            "🖥️ [双屏节能] 双屏已恢复，正在刷新拓扑"
+            + (f"并还原操盘布局「{scheme}」..." if scheme else "并自动探测推荐布局...")
+        )
+
+        def _apply():
+            self.detect_and_refresh_state(auto_switch_scheme=True)
+            if scheme:
+                self.apply_layout_by_name(scheme, show_tray_message=False)
+            else:
+                self.detect_and_apply_recommended_layout(source="低功耗唤醒恢复", show_tray_message=False)
+
+        QtCore.QTimer.singleShot(600, _apply)
+
+    def _trigger_restore_dual_screen(self):
+        """托盘应急入口：强制恢复扩展双屏"""
+        try:
+            if getattr(self, "_power_plan_worker", None) and hasattr(self._power_plan_worker, "trigger_restore_dual_screen"):
+                self._power_plan_worker.trigger_restore_dual_screen(force=True)
+                self.log("⏳ [双屏节能] 已触发托盘恢复双屏扩展显示...")
+            else:
+                from .display_eco_controller import DisplayEcoController
+                ok, msg = DisplayEcoController(on_log=self.log).restore_dual_screen(force=True)
+                self.log(("✅ " if ok else "ℹ️ ") + msg)
+        except Exception as e:
+            self.log(f"❌ 恢复双屏失败: {e}")
 
     def open_power_plan_manager(self):
         try:

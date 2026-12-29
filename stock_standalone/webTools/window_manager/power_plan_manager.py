@@ -35,7 +35,7 @@ try:
         QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox, QLabel, QPushButton,
         QCheckBox, QComboBox, QSpinBox, QTimeEdit, QListWidget, QMessageBox, QInputDialog,
         QPlainTextEdit, QMenu, QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
-        QAbstractItemView,
+        QAbstractItemView, QWidget, QFileDialog, QApplication, QTabWidget, QSplitter, QSizePolicy,
     )
     _HAS_QT = True
 except Exception:  # 允许在无 Qt 环境下导入以便单元测试
@@ -336,6 +336,12 @@ class PowerPlanStore:
         "ignore_external_plan_switch": True,
         "use_uac_for_pow": False,
         "schedules": None,
+        "display_eco_enabled": False,
+        "display_eco_delay_minutes": 2,
+        "display_eco_drop_refresh_60hz": True,
+        "display_eco_release_shell": True,
+        "display_eco_restart_explorer": False,
+        "display_eco_allow_gpu_reset": False,
     }
 
     @staticmethod
@@ -1077,7 +1083,7 @@ def _format_rule_cond_cn(rule: Dict[str, Any]) -> str:
     if rule.get("mode") == _pmb.SCHEDULE_MODE_LOW:
         idle = int(rule.get("idle_minutes", -1))
         if idle == 0:
-            parts.append("立即切换")
+            parts.append("停手15秒切" if rule.get("respect_input", True) else "立即切换")
         elif idle > 0:
             parts.append(f"闲置{idle}分")
         else:
@@ -1091,11 +1097,14 @@ def _format_rule_cond_cn(rule: Dict[str, Any]) -> str:
 class PowerPlanWorker(QThread):
     """后台自动切换线程"""
     status_msg = pyqtSignal(str)
+    display_restored = pyqtSignal(str)
 
     def __init__(self, parent=None, get_idle: Callable[[], float] = get_idle_seconds,
                  get_active: Callable[[], Optional[str]] = get_active_scheme_guid,
                  set_active: Callable[[str], bool] = set_active_scheme_guid,
-                 write_state: Optional[Callable[..., bool]] = None):
+                 write_state: Optional[Callable[..., bool]] = None,
+                 display_eco: Optional[Any] = None,
+                 get_active_layout_name: Optional[Callable[[], str]] = None):
         super().__init__(parent)
         self.cfg = PowerPlanStore.load()
         self._running = True
@@ -1105,6 +1114,62 @@ class PowerPlanWorker(QThread):
         self._last_runtime_sig: Optional[Tuple[str, str, str]] = None
         self._last_runtime_write_mono: float = 0.0
         self._last_rule_name: str = ""
+        self._low_since_mono: Optional[float] = None
+        self._display_eco_thread: Optional[threading.Thread] = None
+        if display_eco is not None:
+            self._display_eco = display_eco
+        else:
+            from .display_eco_controller import DisplayEcoController
+            self._display_eco = DisplayEcoController(
+                get_active_layout_name_fn=get_active_layout_name,
+                on_log=self._emit_status_safe,
+                on_display_restored=self._emit_display_restored_safe,
+            )
+
+    def _emit_status_safe(self, msg: str):
+        sig = getattr(self, "status_msg", None)
+        if sig is not None and hasattr(sig, "emit"):
+            try:
+                sig.emit(str(msg))
+            except Exception:
+                pass
+
+    def _emit_display_restored_safe(self, layout_name: str = ""):
+        sig = getattr(self, "display_restored", None)
+        if sig is not None and hasattr(sig, "emit"):
+            try:
+                sig.emit(str(layout_name or ""))
+            except Exception:
+                pass
+
+    def _start_display_eco_async(self, fn: Callable[[], Any], name: str) -> bool:
+        t = self._display_eco_thread
+        if t is not None and t.is_alive():
+            return False
+
+        def _runner():
+            try:
+                fn()
+            except Exception as exc:
+                self._emit_status_safe(f"⚠️ [双屏节能] 后台任务异常: {exc}")
+
+        th = threading.Thread(target=_runner, name=name, daemon=True)
+        self._display_eco_thread = th
+        th.start()
+        return True
+
+    def trigger_enter_internal_eco(self) -> bool:
+        cfg_snap = dict(self.cfg)
+        return self._start_display_eco_async(
+            lambda: self._display_eco.enter_internal_eco(cfg_snap, manual=True),
+            "DisplayEcoEnter",
+        )
+
+    def trigger_restore_dual_screen(self, *, force: bool = False) -> bool:
+        return self._start_display_eco_async(
+            lambda: self._display_eco.restore_dual_screen(force=force),
+            "DisplayEcoRestore",
+        )
 
     def _emit_runtime_state(self, mode: str, active_guid: str, reason: str, rule_name: str = ""):
         sig = (str(mode or ""), str(active_guid or "").lower(), str(rule_name or ""))
@@ -1137,6 +1202,13 @@ class PowerPlanWorker(QThread):
         # 必须等待后台线程彻底退出后再还原常规计划，杜绝与 tick() 竞态导致退出后停留在低功耗计划
         if self.cfg.get("enabled") and self.cfg.get("restore_normal_on_exit", True):
             self._restore_normal()
+        if (self.cfg.get("restore_normal_on_exit", True)
+                and self._display_eco is not None
+                and self._display_eco.is_auto_switched_to_internal()):
+            try:
+                self._display_eco.restore_dual_screen()
+            except Exception:
+                pass
 
     def _restore_normal(self):
         n = (self.cfg.get("normal_guid") or "").lower()
@@ -1161,14 +1233,46 @@ class PowerPlanWorker(QThread):
         if not ignore_ext and cur not in managed:  # 用户显式关闭强制接管且手动选了其他计划，不干预
             return None
         cur_dt = now or datetime.datetime.now()
-        target, want, rule_name = _pmb.decide_power_plan_target(cur_dt, cfg, self._get_idle())
+        now_mono = time.monotonic()
+        idle_sec = float(self._get_idle())
+        # 切屏后 10s 伪输入屏蔽窗口：防止 SetDisplayConfig 重排光标导致 idle_sec 归零而回弹双屏
+        if self._display_eco is not None and self._display_eco.is_in_switch_grace(now_mono):
+            idle_sec = max(idle_sec, 9999.0)
+        target, want, rule_name = _pmb.decide_power_plan_target(cur_dt, cfg, idle_sec)
         want = (want or (normal if target == "normal" else low)).lower()
         self._last_rule_name = rule_name or ""
+
+        switched = None
         if cur != want and self._set_active(want):
             self._emit_runtime_state(target, want, "switch", self._last_rule_name)
-            return target
-        self._emit_runtime_state(target, cur, "steady", self._last_rule_name)
-        return None
+            switched = target
+        else:
+            self._emit_runtime_state(target, cur, "steady", self._last_rule_name)
+
+        # 双屏节能与独显释放联动（全异步，绝不阻塞 tick 主循环）
+        if self._display_eco is not None:
+            if target == "low":
+                if self._low_since_mono is None:
+                    self._low_since_mono = now_mono
+                if bool(cfg.get("display_eco_enabled", False)):
+                    delay_sec = max(0, int(cfg.get("display_eco_delay_minutes", 2))) * 60.0
+                    if ((now_mono - self._low_since_mono) >= delay_sec
+                            and not self._display_eco.is_auto_switched_to_internal()
+                            and self._display_eco.can_auto_switch(now_mono)):
+                        cfg_snap = dict(cfg)
+                        self._start_display_eco_async(
+                            lambda: self._display_eco.enter_internal_eco(cfg_snap, manual=False),
+                            "DisplayEcoAutoEnter",
+                        )
+            else:
+                self._low_since_mono = None
+                if self._display_eco.is_auto_switched_to_internal():
+                    self._start_display_eco_async(
+                        lambda: self._display_eco.restore_dual_screen(force=False),
+                        "DisplayEcoAutoRestore",
+                    )
+
+        return switched
 
     def run(self):
         last_err_msg = ""
@@ -1195,6 +1299,125 @@ class PowerPlanWorker(QThread):
 # UI
 # ==============================================================================
 if _HAS_QT:
+    from PyQt6.QtCore import QEvent, QObject, QRect, QTimer
+
+    def _dialog_geometry_path() -> Path:
+        return PowerPlanStore.data_dir() / "power_plan_dialog_geometry.json"
+
+    def _clamp_rect_to_screens(x: int, y: int, w: int, h: int) -> Tuple[int, int, int, int]:
+        app = QApplication.instance()
+        if app is None:
+            return x, y, w, h
+        screens = app.screens()
+        if not screens:
+            return x, y, w, h
+        target = QRect(int(x), int(y), max(200, int(w)), max(150, int(h)))
+        for s in screens:
+            avail = s.availableGeometry()
+            if avail.intersects(target):
+                nw = min(target.width(), max(200, avail.width()))
+                nh = min(target.height(), max(150, avail.height()))
+                nx = max(avail.left(), min(target.left(), avail.right() - nw + 1))
+                ny = max(avail.top(), min(target.top(), avail.bottom() - nh + 1))
+                return nx, ny, nw, nh
+        avail = app.primaryScreen().availableGeometry() if app.primaryScreen() else screens[0].availableGeometry()
+        nw = min(target.width(), max(200, avail.width() - 40))
+        nh = min(target.height(), max(150, avail.height() - 60))
+        nx = avail.left() + max(0, (avail.width() - nw) // 2)
+        ny = avail.top() + max(0, (avail.height() - nh) // 2)
+        return nx, ny, nw, nh
+
+    class _StandaloneDialogGeometryPersistence(QObject):
+        """独立 JSON 兜底的对话框几何持久化（按主机名隔离，防抖 400ms + 退出即时落盘）。"""
+
+        def __init__(self, dialog, window_name: str, path: Optional[Path] = None):
+            super().__init__(dialog)
+            self._dialog = dialog
+            self._window_name = window_name
+            self._path = Path(path) if path is not None else _dialog_geometry_path()
+            self._timer = QTimer(self)
+            self._timer.setSingleShot(True)
+            self._timer.setInterval(400)
+            self._timer.timeout.connect(self.save)
+            dialog.installEventFilter(self)
+            dialog.finished.connect(lambda _r: self.save())
+
+        def eventFilter(self, watched, event):
+            if watched is self._dialog and event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
+                self._timer.start()
+            return False
+
+        def save(self):
+            self._timer.stop()
+            try:
+                if self._dialog.isMinimized() or self._dialog.isMaximized():
+                    return
+                geo = self._dialog.geometry()
+                if geo.width() < 200 or geo.height() < 150:
+                    return
+                host = socket.gethostname()
+                full: Dict[str, Any] = {"machines": {}}
+                if self._path.exists():
+                    try:
+                        loaded = json.loads(self._path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict) and isinstance(loaded.get("machines"), dict):
+                            full = loaded
+                    except Exception:
+                        pass
+                full["machines"].setdefault(host, {})[self._window_name] = {
+                    "x": int(geo.x()),
+                    "y": int(geo.y()),
+                    "w": int(geo.width()),
+                    "h": int(geo.height()),
+                }
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._path.with_suffix(self._path.suffix + f".tmp.{os.getpid()}")
+                tmp.write_text(json.dumps(full, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, self._path)
+            except Exception:
+                pass
+
+    def _attach_dialog_geometry(dialog, window_name: str, default_w: int, default_h: int):
+        """统一接入对话框大小/位置持久化：优先复用宿主 bridge_dialog_geometry，否则走独立 JSON 兜底。"""
+        app = QApplication.instance()
+        w, h = int(default_w), int(default_h)
+        if app is not None and app.primaryScreen() is not None:
+            avail = app.primaryScreen().availableGeometry()
+            w = min(w, max(400, avail.width() - 40))
+            h = min(h, max(300, avail.height() - 60))
+
+        parent = dialog.parentWidget()
+        if (parent is not None
+                and callable(getattr(parent, "load_window_position_qt", None))
+                and callable(getattr(parent, "save_window_position_qt_visual", None))):
+            try:
+                from .bridge_dialog_geometry import configure_bridge_dialog_geometry
+                configure_bridge_dialog_geometry(dialog, window_name, w, h)
+                geo = dialog.geometry()
+                nx, ny, nw, nh = _clamp_rect_to_screens(geo.x(), geo.y(), geo.width(), geo.height())
+                if (nx, ny, nw, nh) != (geo.x(), geo.y(), geo.width(), geo.height()):
+                    dialog.setGeometry(nx, ny, nw, nh)
+                dialog._ppm_geom_saver = dialog._bridge_geometry_persistence
+                return
+            except Exception:
+                pass
+
+        dialog.resize(w, h)
+        gp = _dialog_geometry_path()
+        try:
+            if gp.exists():
+                raw = json.loads(gp.read_text(encoding="utf-8"))
+                saved = raw.get("machines", {}).get(socket.gethostname(), {}).get(window_name)
+                if isinstance(saved, dict) and int(saved.get("w", 0)) >= 200 and int(saved.get("h", 0)) >= 150:
+                    nx, ny, nw, nh = _clamp_rect_to_screens(
+                        int(saved.get("x", 0)), int(saved.get("y", 0)),
+                        int(saved["w"]), int(saved["h"]),
+                    )
+                    dialog.setGeometry(nx, ny, nw, nh)
+        except Exception:
+            pass
+        dialog._ppm_geom_saver = _StandaloneDialogGeometryPersistence(dialog, window_name, gp)
+
     class _PowerTaskWorker(QThread):
         """将耗时 powercfg/UAC 备份与还原卸载到后台线程，避免阻塞 Qt 主线程"""
         finished_result = pyqtSignal(object)
@@ -1267,7 +1490,7 @@ if _HAS_QT:
             self.chk_skip_holidays = QCheckBox("跳过法定节假日(按 A 股交易日历，仅工作日生效)")
             gl.addWidget(self.chk_skip_holidays, 5, 0, 1, 4)
 
-            self.lbl_idle = QLabel("闲置分钟(-1=沿用默认,0=立即)")
+            self.lbl_idle = QLabel("闲置分钟(-1=沿用默认,0=停手15秒)")
             self.spn_idle = QSpinBox()
             self.spn_idle.setRange(-1, 600)
             gl.addWidget(self.lbl_idle, 6, 0, 1, 2)
@@ -1385,7 +1608,8 @@ if _HAS_QT:
             self.cfg = PowerPlanStore.load()
             self._bg_task: Optional[_PowerTaskWorker] = None
             self.setWindowTitle("⚡ 电源计划备份与自动切换")
-            self.setMinimumWidth(760)
+            self.setMinimumSize(780, 560)
+            self.resize(840, 680)
             self._schedules: List[Dict[str, Any]] = []
             self._plans_cache: List[Dict[str, Any]] = []
             self._updating_schedule_tbl = False
@@ -1396,17 +1620,257 @@ if _HAS_QT:
                                "QHeaderView::section{background:#334155;color:#e2e8f0;padding:3px;border:none;}")
             self._build()
             self._refresh_all()
+            _attach_dialog_geometry(self, "PowerPlanDialog", 840, 680)
+            self._load_splitter_sizes()
+
+        def _load_splitter_sizes(self):
+            try:
+                gp = _dialog_geometry_path()
+                if not gp.exists():
+                    return
+                raw = json.loads(gp.read_text(encoding="utf-8"))
+                sizes = raw.get("machines", {}).get(socket.gethostname(), {}).get("PowerPlanDialog_splitter")
+                if (isinstance(sizes, list) and len(sizes) == 2
+                        and all(isinstance(v, (int, float)) and v >= 60 for v in sizes)):
+                    self.splitter.setSizes([int(sizes[0]), int(sizes[1])])
+            except Exception:
+                pass
+
+        def _save_splitter_sizes(self):
+            t = getattr(self, "_splitter_save_timer", None)
+            if t is not None:
+                t.stop()
+            try:
+                sizes = [int(v) for v in self.splitter.sizes()]
+                if len(sizes) != 2 or any(v < 60 for v in sizes):
+                    return
+                gp = _dialog_geometry_path()
+                host = socket.gethostname()
+                full: Dict[str, Any] = {"machines": {}}
+                if gp.exists():
+                    try:
+                        loaded = json.loads(gp.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict) and isinstance(loaded.get("machines"), dict):
+                            full = loaded
+                    except Exception:
+                        pass
+                full["machines"].setdefault(host, {})["PowerPlanDialog_splitter"] = sizes
+                gp.parent.mkdir(parents=True, exist_ok=True)
+                tmp = gp.with_suffix(gp.suffix + f".tmp.{os.getpid()}")
+                tmp.write_text(json.dumps(full, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, gp)
+            except Exception:
+                pass
+
+        def closeEvent(self, event):
+            self._save_splitter_sizes()
+            saver = getattr(self, "_ppm_geom_saver", None)
+            if saver is not None:
+                try:
+                    saver.save()
+                except Exception:
+                    pass
+            super().closeEvent(event)
 
         def _build(self):
-            lay = QVBoxLayout(self)
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(12, 10, 12, 10)
+            outer.setSpacing(8)
+
             info = QLabel()
             self.lbl_info = info
-            lay.addWidget(info)
+            outer.addWidget(info)
+
+            self.tabs = QTabWidget(self)
+            self.tabs.setStyleSheet(
+                "QTabWidget::pane{border:1px solid #334155;background:#0f172a;}"
+                "QTabBar::tab{background:#1e293b;color:#cbd5e1;padding:5px 14px;border-top-left-radius:4px;border-top-right-radius:4px;}"
+                "QTabBar::tab:selected{background:#1e40af;color:white;font-weight:bold;}"
+            )
+            self.splitter = QSplitter(Qt.Orientation.Vertical, self)
+            self.splitter.setChildrenCollapsible(False)
+            self.splitter.setHandleWidth(6)
+            self.splitter.setStyleSheet(
+                "QSplitter::handle{background:#334155;border-radius:2px;margin:1px 0;}"
+                "QSplitter::handle:hover{background:#60a5fa;}"
+            )
+            self._splitter_save_timer = QTimer(self)
+            self._splitter_save_timer.setSingleShot(True)
+            self._splitter_save_timer.setInterval(400)
+            self._splitter_save_timer.timeout.connect(self._save_splitter_sizes)
+            self.splitter.splitterMoved.connect(lambda _pos, _idx: self._splitter_save_timer.start())
+            self.splitter.addWidget(self.tabs)
+            outer.addWidget(self.splitter, 1)
+
+            # Tab 1: 高频日常设置（一屏全览，无需整窗滚动）
+            tab_main = QWidget()
+            lay_main = QVBoxLayout(tab_main)
+            lay_main.setContentsMargins(10, 10, 10, 10)
+            lay_main.setSpacing(10)
+
+            g3 = QGroupBox("③ 自动切换（多策略时段，自上而下优先匹配）")
+            gl = QGridLayout(g3)
+            gl.setContentsMargins(10, 10, 10, 10)
+            gl.setVerticalSpacing(8)
+            gl.setHorizontalSpacing(10)
+            self.chk_enabled = QCheckBox("启用后台自动切换")
+            gl.addWidget(self.chk_enabled, 0, 0, 1, 2)
+            self.lbl_sched_preview = QLabel("")
+            self.lbl_sched_preview.setStyleSheet("color:#4ade80;font-weight:bold;")
+            gl.addWidget(self.lbl_sched_preview, 0, 2, 1, 2, Qt.AlignmentFlag.AlignRight)
+
+            gl.addWidget(QLabel("常规计划"), 1, 0)
+            self.cbo_normal = QComboBox()
+            gl.addWidget(self.cbo_normal, 1, 1)
+            gl.addWidget(QLabel("低功耗计划"), 1, 2)
+            self.cbo_low = QComboBox()
+            gl.addWidget(self.cbo_low, 1, 3)
+
+            # 多策略表格（固定紧凑高度，默认展示 3~4 行，超出滚动）
+            self.tbl_schedules = QTableWidget(0, 6)
+            self.tbl_schedules.setHorizontalHeaderLabels(["启用", "策略名称", "模式", "时段", "星期", "条件"])
+            self.tbl_schedules.verticalHeader().setVisible(False)
+            self.tbl_schedules.verticalHeader().setDefaultSectionSize(28)
+            self.tbl_schedules.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            self.tbl_schedules.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            self.tbl_schedules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            self.tbl_schedules.setMinimumHeight(130)
+            self.tbl_schedules.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            shdr = self.tbl_schedules.horizontalHeader()
+            shdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            shdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            shdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            shdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            shdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            shdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+            self.tbl_schedules.setColumnWidth(0, 42)
+            self.tbl_schedules.itemChanged.connect(self._on_schedule_item_changed)
+            self.tbl_schedules.cellDoubleClicked.connect(lambda r, c: self._edit_schedule(r))
+            gl.addWidget(self.tbl_schedules, 2, 0, 1, 4)
+            gl.setRowStretch(2, 1)
+
+            sb = QHBoxLayout()
+            sb.setSpacing(6)
+            self.btn_sched_add = QPushButton("➕ 新增")
+            self.btn_sched_add.clicked.connect(self._add_schedule)
+            self.btn_sched_lunch = QPushButton("🍱 午休节能")
+            self.btn_sched_lunch.setStyleSheet("background:#0f766e;")
+            self.btn_sched_lunch.clicked.connect(lambda: self._add_preset_schedule("lunch_eco"))
+            self.btn_sched_weekend = QPushButton("🌙 周末节能")
+            self.btn_sched_weekend.setStyleSheet("background:#0f766e;")
+            self.btn_sched_weekend.clicked.connect(lambda: self._add_preset_schedule("weekend_eco"))
+            self.btn_sched_edit = QPushButton("✏️ 编辑")
+            self.btn_sched_edit.clicked.connect(self._edit_selected_schedule)
+            self.btn_sched_del = QPushButton("🗑 删除")
+            self.btn_sched_del.clicked.connect(self._delete_selected_schedule)
+            self.btn_sched_up = QPushButton("▲")
+            self.btn_sched_up.setFixedWidth(32)
+            self.btn_sched_up.clicked.connect(lambda: self._move_selected_schedule(-1))
+            self.btn_sched_down = QPushButton("▼")
+            self.btn_sched_down.setFixedWidth(32)
+            self.btn_sched_down.clicked.connect(lambda: self._move_selected_schedule(1))
+            for b in (self.btn_sched_add, self.btn_sched_lunch, self.btn_sched_weekend,
+                      self.btn_sched_edit, self.btn_sched_del, self.btn_sched_up, self.btn_sched_down):
+                sb.addWidget(b)
+            sb.addStretch(1)
+            gl.addLayout(sb, 3, 0, 1, 4)
+
+            opt_row = QHBoxLayout()
+            opt_row.setSpacing(10)
+            opt_row.addWidget(QLabel("时段外闲置(分,0=停手15s):"))
+            self.spn_idle = QSpinBox()
+            self.spn_idle.setRange(0, 600)
+            self.spn_idle.setFixedWidth(64)
+            opt_row.addWidget(self.spn_idle)
+            self.chk_restore = QCheckBox("退出还原常规")
+            opt_row.addWidget(self.chk_restore)
+            self.chk_ignore_external = QCheckBox("忽略外部切方案（防 ProcessLasso/Fn+Q 停摆）")
+            self.chk_ignore_external.setToolTip("默认勾选：外部切换电源方案后自动拉回当前策略目标；取消勾选后手动切其他方案将暂停自动切换。")
+            opt_row.addWidget(self.chk_ignore_external)
+            opt_row.addStretch(1)
+            gl.addLayout(opt_row, 4, 0, 1, 4)
+
+            tip = QLabel("规则：自上而下匹配首条启用项（午休节能置顶可覆盖交易日高性能）；动键鼠立即切回常规操盘模式，停手达闲置时间再进低功耗。")
+            tip.setWordWrap(True)
+            tip.setStyleSheet("color:#94a3b8;")
+            gl.addWidget(tip, 5, 0, 1, 4)
+            lay_main.addWidget(g3, 1)
+
+            g4 = QGroupBox("④ 双屏节能与独显(dGPU)自动释放（方案 B）")
+            v4 = QVBoxLayout(g4)
+            v4.setContentsMargins(10, 10, 10, 10)
+            v4.setSpacing(8)
+            hd1 = QHBoxLayout()
+            self.chk_display_eco = QCheckBox("低功耗持续后自动切仅内屏并释放独显，唤醒自动恢复双屏与操盘布局")
+            hd1.addWidget(self.chk_display_eco, 1)
+            hd1.addWidget(QLabel("延迟(分)"))
+            self.spn_display_eco_delay = QSpinBox()
+            self.spn_display_eco_delay.setRange(0, 60)
+            self.spn_display_eco_delay.setFixedWidth(56)
+            hd1.addWidget(self.spn_display_eco_delay)
+            v4.addLayout(hd1)
+
+            hd2 = QHBoxLayout()
+            self.chk_drop_60hz = QCheckBox("内屏降至 60Hz（恢复还原）")
+            self.chk_release_shell = QCheckBox("释放无状态系统宿主")
+            self.chk_release_shell.setToolTip("仅结束 SearchHost / StartMenuExperienceHost / TextInputHost / ShellExperienceHost，绝不强杀用户业务软件")
+            self.chk_restart_explorer = QCheckBox("允许温和重启 explorer.exe")
+            hd2.addWidget(self.chk_drop_60hz)
+            hd2.addWidget(self.chk_release_shell)
+            hd2.addWidget(self.chk_restart_explorer)
+            hd2.addStretch(1)
+            v4.addLayout(hd2)
+
+            hd3 = QHBoxLayout()
+            self.chk_allow_gpu_reset = QCheckBox("【进阶】仍停 D0 时执行 pnputil 软复位独显（默认关闭，需先注册任务）")
+            hd3.addWidget(self.chk_allow_gpu_reset, 1)
+            self.lbl_reset_task = QLabel("⚪ 未注册")
+            self.lbl_reset_task.setStyleSheet("color:#94a3b8;")
+            hd3.addWidget(self.lbl_reset_task)
+            v4.addLayout(hd3)
+
+            hd4 = QHBoxLayout()
+            hd4.setSpacing(6)
+            self.btn_pin_igpu = QPushButton("📌 一键锁核显")
+            self.btn_pin_igpu.setToolTip("一键将常用常驻软件与当前占独显进程锁定到节能核显(iGPU)")
+            self.btn_pin_igpu.clicked.connect(self._do_pin_igpu)
+            self.btn_manage_gpu_prefs = QPushButton("⚙️ 核显偏好管理...")
+            self.btn_manage_gpu_prefs.setToolTip("打开软件核显/独显偏好管理窗口，支持查看、修改、添加、删除与清理无效路径")
+            self.btn_manage_gpu_prefs.clicked.connect(self._open_gpu_pref_manager)
+            self.btn_reg_reset_task = QPushButton("🔑 注册复位任务")
+            self.btn_reg_reset_task.setToolTip("弹一次 UAC 注册免弹窗 RTX 独显软复位计划任务 (pnputil /restart-device)")
+            self.btn_reg_reset_task.clicked.connect(self._do_register_reset_task)
+            self.btn_enter_internal = QPushButton("🖥️ 立即切内屏")
+            self.btn_enter_internal.setToolTip("立即无拔线切换至仅内屏并执行独显释放流程")
+            self.btn_enter_internal.clicked.connect(self._do_enter_internal_eco)
+            self.btn_restore_dual = QPushButton("🖥️ 恢复双屏")
+            self.btn_restore_dual.setToolTip("立即恢复扩展双屏显示与操盘窗口布局")
+            self.btn_restore_dual.clicked.connect(self._do_restore_dual_screen)
+            for b in (self.btn_pin_igpu, self.btn_manage_gpu_prefs, self.btn_reg_reset_task,
+                      self.btn_enter_internal, self.btn_restore_dual):
+                hd4.addWidget(b)
+            hd4.addStretch(1)
+            v4.addLayout(hd4)
+            self.lbl_eco_status = QLabel("当前显示: 检测中... | 独显状态: 检测中...")
+            self.lbl_eco_status.setStyleSheet("color:#94a3b8;padding-top:2px;")
+            v4.addWidget(self.lbl_eco_status)
+            lay_main.addWidget(g4, 0)
+
+            self.tabs.addTab(tab_main, "⚡ 自动切换与双屏节能")
+
+            # Tab 2: 低频维护（备份/还原 + 自适应低功耗计划）
+            tab_maint = QWidget()
+            lay_maint = QVBoxLayout(tab_maint)
+            lay_maint.setContentsMargins(10, 10, 10, 10)
+            lay_maint.setSpacing(10)
 
             g1 = QGroupBox("① 备份 / 还原")
             v1 = QVBoxLayout(g1)
+            v1.setContentsMargins(10, 10, 10, 10)
+            v1.setSpacing(8)
             self.lst_backups = QListWidget()
-            self.lst_backups.setMinimumHeight(90)
+            self.lst_backups.setMinimumHeight(130)
+            self.lst_backups.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self.lst_backups.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
             self.lst_backups.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self.lst_backups.customContextMenuRequested.connect(self._on_backup_context_menu)
@@ -1423,10 +1887,12 @@ if _HAS_QT:
             v1.addLayout(h)
             self.chk_uac = QCheckBox("备份/还原时请求管理员权限以使用完整 .pow (会弹 UAC；不勾选则用无需管理员的设置快照)")
             v1.addWidget(self.chk_uac)
-            lay.addWidget(g1)
+            lay_maint.addWidget(g1, 1)
 
             g2 = QGroupBox("② 自适应低功耗计划")
             v2 = QVBoxLayout(g2)
+            v2.setContentsMargins(10, 10, 10, 10)
+            v2.setSpacing(8)
             self.lbl_vendor = QLabel()
             v2.addWidget(self.lbl_vendor)
             h2 = QHBoxLayout()
@@ -1450,88 +1916,17 @@ if _HAS_QT:
             hb_bat.addWidget(self.chk_conservation)
             hb_bat.addWidget(self.lbl_conservation, 1)
             v2.addLayout(hb_bat)
-            lay.addWidget(g2)
+            lay_maint.addWidget(g2, 0)
 
-            g3 = QGroupBox("③ 自动切换（多策略时段，自上而下优先匹配）")
-            gl = QGridLayout(g3)
-            self.chk_enabled = QCheckBox("启用后台自动切换")
-            gl.addWidget(self.chk_enabled, 0, 0, 1, 2)
-            self.lbl_sched_preview = QLabel("")
-            self.lbl_sched_preview.setStyleSheet("color:#4ade80;font-weight:bold;")
-            gl.addWidget(self.lbl_sched_preview, 0, 2, 1, 2, Qt.AlignmentFlag.AlignRight)
-
-            gl.addWidget(QLabel("常规计划"), 1, 0)
-            self.cbo_normal = QComboBox()
-            gl.addWidget(self.cbo_normal, 1, 1)
-            gl.addWidget(QLabel("低功耗计划"), 1, 2)
-            self.cbo_low = QComboBox()
-            gl.addWidget(self.cbo_low, 1, 3)
-
-            # 多策略表格
-            self.tbl_schedules = QTableWidget(0, 6)
-            self.tbl_schedules.setHorizontalHeaderLabels(["启用", "策略名称", "模式", "时段", "星期", "条件"])
-            self.tbl_schedules.verticalHeader().setVisible(False)
-            self.tbl_schedules.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-            self.tbl_schedules.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-            self.tbl_schedules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-            self.tbl_schedules.setMinimumHeight(140)
-            shdr = self.tbl_schedules.horizontalHeader()
-            shdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-            shdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-            shdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-            shdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-            shdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-            shdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
-            self.tbl_schedules.setColumnWidth(0, 44)
-            self.tbl_schedules.itemChanged.connect(self._on_schedule_item_changed)
-            self.tbl_schedules.cellDoubleClicked.connect(lambda r, c: self._edit_schedule(r))
-            gl.addWidget(self.tbl_schedules, 2, 0, 1, 4)
-
-            sb = QHBoxLayout()
-            self.btn_sched_add = QPushButton("➕ 新增")
-            self.btn_sched_add.clicked.connect(self._add_schedule)
-            self.btn_sched_lunch = QPushButton("🍱 午休节能")
-            self.btn_sched_lunch.setStyleSheet("background:#0f766e;")
-            self.btn_sched_lunch.clicked.connect(lambda: self._add_preset_schedule("lunch_eco"))
-            self.btn_sched_weekend = QPushButton("🌙 周末节能")
-            self.btn_sched_weekend.setStyleSheet("background:#0f766e;")
-            self.btn_sched_weekend.clicked.connect(lambda: self._add_preset_schedule("weekend_eco"))
-            self.btn_sched_edit = QPushButton("✏️ 编辑")
-            self.btn_sched_edit.clicked.connect(self._edit_selected_schedule)
-            self.btn_sched_del = QPushButton("🗑 删除")
-            self.btn_sched_del.clicked.connect(self._delete_selected_schedule)
-            self.btn_sched_up = QPushButton("▲")
-            self.btn_sched_up.setFixedWidth(34)
-            self.btn_sched_up.clicked.connect(lambda: self._move_selected_schedule(-1))
-            self.btn_sched_down = QPushButton("▼")
-            self.btn_sched_down.setFixedWidth(34)
-            self.btn_sched_down.clicked.connect(lambda: self._move_selected_schedule(1))
-            for b in (self.btn_sched_add, self.btn_sched_lunch, self.btn_sched_weekend,
-                      self.btn_sched_edit, self.btn_sched_del, self.btn_sched_up, self.btn_sched_down):
-                sb.addWidget(b)
-            sb.addStretch(1)
-            gl.addLayout(sb, 3, 0, 1, 4)
-
-            gl.addWidget(QLabel("时段外闲置多久切低功耗(分钟,0=立即)"), 4, 0, 1, 2)
-            self.spn_idle = QSpinBox()
-            self.spn_idle.setRange(0, 600)
-            gl.addWidget(self.spn_idle, 4, 2)
-            self.chk_restore = QCheckBox("退出管理器时还原到常规计划")
-            gl.addWidget(self.chk_restore, 5, 0, 1, 4)
-            self.chk_ignore_external = QCheckBox("忽略外部切换的电源方案（强制按本策略保持一致，防 ProcessLasso / Fn+Q 导致停摆）")
-            gl.addWidget(self.chk_ignore_external, 6, 0, 1, 4)
-            tip = QLabel("规则：策略自上而下匹配首条启用项（如把「午休节能 11:30-12:55」放在「交易日高性能 08:00-15:30」上方即可覆盖午休）；"
-                         "未命中任何策略的时段外，闲置达到设定分钟数切低功耗，按任意键鼠立即切回常规。"
-                         "默认忽略外部切换的电源方案并自动拉回目标策略；取消勾选后手动切其他方案将暂停自动切换。")
-            tip.setWordWrap(True)
-            tip.setStyleSheet("color:#94a3b8;")
-            gl.addWidget(tip, 7, 0, 1, 4)
-            lay.addWidget(g3)
+            self.tabs.addTab(tab_maint, "💾 备份还原与低功耗计划")
 
             self.log_box = QPlainTextEdit()
             self.log_box.setReadOnly(True)
-            self.log_box.setMaximumHeight(80)
-            lay.addWidget(self.log_box)
+            self.log_box.setMinimumHeight(90)
+            self.splitter.addWidget(self.log_box)
+            self.splitter.setStretchFactor(0, 4)
+            self.splitter.setStretchFactor(1, 1)
+            self.splitter.setSizes([500, 120])
 
             h3 = QHBoxLayout()
             self.btn_dgpu_diag = QPushButton("🔍 检测独显占用(dGPU)")
@@ -1542,7 +1937,7 @@ if _HAS_QT:
             b_save.setStyleSheet("background:#16a34a;")
             b_save.clicked.connect(self._save)
             h3.addWidget(b_save)
-            lay.addLayout(h3)
+            outer.addLayout(h3)
 
         def _log(self, msg: str):
             self.log_box.appendPlainText(f"[{datetime.datetime.now():%H:%M:%S}] {msg}")
@@ -1585,6 +1980,14 @@ if _HAS_QT:
             self.chk_restore.setChecked(bool(self.cfg.get("restore_normal_on_exit", True)))
             self.chk_ignore_external.setChecked(bool(self.cfg.get("ignore_external_plan_switch", True)))
             self.chk_uac.setChecked(bool(self.cfg.get("use_uac_for_pow", False)))
+            self.chk_display_eco.setChecked(bool(self.cfg.get("display_eco_enabled", False)))
+            self.spn_display_eco_delay.setValue(int(self.cfg.get("display_eco_delay_minutes", 2)))
+            self.chk_drop_60hz.setChecked(bool(self.cfg.get("display_eco_drop_refresh_60hz", True)))
+            self.chk_release_shell.setChecked(bool(self.cfg.get("display_eco_release_shell", True)))
+            self.chk_restart_explorer.setChecked(bool(self.cfg.get("display_eco_restart_explorer", False)))
+            self.chk_allow_gpu_reset.setChecked(bool(self.cfg.get("display_eco_allow_gpu_reset", False)))
+            self._refresh_reset_task_ui()
+            self._refresh_eco_status_ui()
             self._refresh_conservation_ui()
 
         def _render_schedules_table(self, select_row: int = -1):
@@ -1642,7 +2045,7 @@ if _HAS_QT:
             rule = _pmb.make_preset_rule("weekend_review")
             rule["name"] = "新时段策略"
             rule["mode"] = _pmb.SCHEDULE_MODE_LOW
-            rule["idle_minutes"] = 0
+            rule["idle_minutes"] = -1
             dlg = _ScheduleRuleDialog(rule, self._plans_cache, self)
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 self._schedules.append(dlg.get_rule())
@@ -1822,35 +2225,154 @@ if _HAS_QT:
                 if str(self.cbo_low.itemData(i)).lower() == guid:
                     self.cbo_low.setCurrentIndex(i)
 
-        def _do_dgpu_diag(self):
+        def _refresh_eco_status_ui(self):
+            """零唤醒(<1ms)读取当前显示拓扑与独显 D0/D3 状态，绝不调用 nvidia-smi。"""
+            try:
+                from .display_eco_controller import (
+                    DisplayEcoStateStore, get_dgpu_power_state, query_display_topology,
+                )
+                topo = query_display_topology()
+                cnt = int(topo.get("active_count", 1) or 1)
+                ext = bool(topo.get("has_external_connected", False))
+                disp_txt = f"双屏({cnt}屏)" if cnt >= 2 else ("仅内屏(外屏已接)" if ext else "单内屏")
+                ps = get_dgpu_power_state()
+                gpu_txt = ps.get("state", "unknown") if ps.get("available") else "不可用"
+                st = DisplayEcoStateStore.load()
+                act = st.get("last_action") or "无"
+                act_map = {"switched_internal": "已自动切内屏", "restored_extend": "已恢复双屏"}
+                act_cn = act_map.get(act, act)
+                self.lbl_eco_status.setText(
+                    f"当前显示: {disp_txt}  |  独显状态: {gpu_txt}  |  上次动作: {act_cn}"
+                )
+                if gpu_txt == "D3":
+                    self.lbl_eco_status.setStyleSheet("color:#4ade80;padding-top:2px;")
+                elif gpu_txt == "D0":
+                    self.lbl_eco_status.setStyleSheet("color:#fbbf24;padding-top:2px;")
+                else:
+                    self.lbl_eco_status.setStyleSheet("color:#94a3b8;padding-top:2px;")
+            except Exception:
+                self.lbl_eco_status.setText("当前显示: -  |  独显状态: -")
+
+        def _refresh_reset_task_ui(self):
+            try:
+                from .display_eco_controller import is_reset_dgpu_task_registered
+                reg = is_reset_dgpu_task_registered()
+            except Exception:
+                reg = False
+            if reg:
+                self.lbl_reset_task.setText("✅ 已注册")
+                self.lbl_reset_task.setStyleSheet("color:#4ade80;font-weight:bold;")
+            else:
+                self.lbl_reset_task.setText("⚪ 未注册")
+                self.lbl_reset_task.setStyleSheet("color:#94a3b8;")
+
+        def _do_pin_igpu(self):
             if self._bg_task is not None and self._bg_task.isRunning():
                 self._log("⏳ 已有后台任务正在执行，请稍候...")
                 return
-            self.btn_dgpu_diag.setEnabled(False)
-            self._log("⏳ 正在按需检测 NVIDIA 独显(dGPU)供电与占用进程...")
-            worker = _PowerTaskWorker(lambda: inspect_dgpu_usage(), self)
+            self.btn_pin_igpu.setEnabled(False)
+            self._log("⏳ 正在将常用常驻软件与当前独显占用软件锁定到节能核显(AMD/Intel)...")
+            from .display_eco_controller import pin_apps_to_igpu
+            worker = _PowerTaskWorker(lambda: pin_apps_to_igpu(inspect_dgpu_fn=inspect_dgpu_usage), self)
 
             def _handle(res):
-                self.btn_dgpu_diag.setEnabled(True)
+                self.btn_pin_igpu.setEnabled(True)
                 self._bg_task = None
-                if not isinstance(res, dict) or not res.get("available"):
-                    msg = res.get("advice", "未检测到可用的 nvidia-smi 或独立显卡") if isinstance(res, dict) else "检测失败"
-                    self._log(f"ℹ️ {msg}")
+                if not isinstance(res, dict):
+                    self._log("❌ 锁定核显失败")
                     return
-                self._log(f"🖥️ 独显状态: {res.get('gpu_summary', '未知')}")
-                procs = res.get("processes") or []
-                if procs:
-                    self._log(f"⚠️ 占用进程 ({len(procs)} 个): {', '.join(procs[:12])}" + (" ..." if len(procs) > 12 else ""))
-                else:
-                    self._log("✅ 当前无进程占用 NVIDIA 独显")
-                if res.get("advice"):
-                    self._log(f"💡 建议: {res['advice']}")
+                p_list = [os.path.basename(x) for x in res.get("pinned", [])]
+                a_list = [os.path.basename(x) for x in res.get("already_pinned", [])]
+                s_list = [os.path.basename(x) for x in res.get("skipped_high_perf", [])]
+                self._log(
+                    f"📌 核显锁定完成：新锁定 {len(p_list)} 项 {p_list}；已锁定 {len(a_list)} 项"
+                    + (f"；保留用户高性能设定 {len(s_list)} 项 {s_list}" if s_list else "")
+                    + "（相关软件下次重启后生效）"
+                )
+                if res.get("errors"):
+                    self._log(f"⚠️ 部分写入失败: {', '.join(res['errors'][:5])}")
 
             worker.finished_result.connect(_handle)
             self._bg_task = worker
             worker.start()
 
-        def _save(self):
+        def _open_gpu_pref_manager(self):
+            dlg = GpuPreferenceManagerDialog(self, on_log=self._log)
+            dlg.exec()
+
+        def _do_register_reset_task(self):
+            from .display_eco_controller import register_reset_dgpu_task
+            ok, msg = register_reset_dgpu_task()
+            self._log(("✅ " if ok else "❌ ") + msg)
+            self._refresh_reset_task_ui()
+
+        def _do_enter_internal_eco(self):
+            if self.worker is not None and hasattr(self.worker, "trigger_enter_internal_eco"):
+                self.worker.update_config(self._collect_cfg_from_ui())
+                if self.worker.trigger_enter_internal_eco():
+                    self._log("⏳ 已提交切仅内屏并执行独显释放任务...")
+                else:
+                    self._log("ℹ️ 已有双屏节能任务正在执行，请稍候")
+            else:
+                from .display_eco_controller import DisplayEcoController
+                ctrl = DisplayEcoController(on_log=self._log)
+                ctrl.enter_internal_eco(self._collect_cfg_from_ui(), manual=True)
+
+        def _do_restore_dual_screen(self):
+            if self.worker is not None and hasattr(self.worker, "trigger_restore_dual_screen"):
+                if self.worker.trigger_restore_dual_screen(force=True):
+                    self._log("⏳ 已提交恢复扩展双屏任务...")
+                else:
+                    self._log("ℹ️ 已有双屏节能任务正在执行，请稍候")
+            else:
+                from .display_eco_controller import DisplayEcoController
+                ctrl = DisplayEcoController(on_log=self._log)
+                ctrl.restore_dual_screen(force=True)
+
+        def _do_dgpu_diag(self):
+            if self._bg_task is not None and self._bg_task.isRunning():
+                self._log("⏳ 已有后台任务正在执行，请稍候...")
+                return
+            self.btn_dgpu_diag.setEnabled(False)
+            self._log("⏳ 正在零唤醒读取独显电源状态(D0/D3)...")
+
+            def _probe():
+                from .display_eco_controller import get_dgpu_power_state
+                ps = get_dgpu_power_state()
+                if ps.get("state") == "D3":
+                    return {"power_state": ps, "detail": None}
+                return {"power_state": ps, "detail": inspect_dgpu_usage()}
+
+            worker = _PowerTaskWorker(_probe, self)
+
+            def _handle(res):
+                self.btn_dgpu_diag.setEnabled(True)
+                self._bg_task = None
+                ps = res.get("power_state") if isinstance(res, dict) else {}
+                if ps and ps.get("available"):
+                    self._log(f"🔋 零唤醒电源状态: {ps.get('state')} ({ps.get('instance_id')})")
+                    if ps.get("state") == "D3":
+                        self._log("✅ 独显已处于 D3 深度断电休眠（未调用 nvidia-smi 避免唤醒）")
+                        return
+                det = res.get("detail") if isinstance(res, dict) else res
+                if not isinstance(det, dict) or not det.get("available"):
+                    msg = det.get("advice", "未检测到可用的 nvidia-smi 或独立显卡") if isinstance(det, dict) else "检测失败"
+                    self._log(f"ℹ️ {msg}")
+                    return
+                self._log(f"🖥️ 独显状态: {det.get('gpu_summary', '未知')}")
+                procs = det.get("processes") or []
+                if procs:
+                    self._log(f"⚠️ 占用进程 ({len(procs)} 个): {', '.join(procs[:12])}" + (" ..." if len(procs) > 12 else ""))
+                else:
+                    self._log("✅ 当前无进程占用 NVIDIA 独显")
+                if det.get("advice"):
+                    self._log(f"💡 建议: {det['advice']}")
+
+            worker.finished_result.connect(_handle)
+            self._bg_task = worker
+            worker.start()
+
+        def _collect_cfg_from_ui(self) -> Dict[str, Any]:
             first_normal = next(
                 (r for r in self._schedules if r.get("enabled", True) and r.get("mode") == _pmb.SCHEDULE_MODE_NORMAL),
                 None,
@@ -1865,6 +2387,12 @@ if _HAS_QT:
                 "restore_normal_on_exit": self.chk_restore.isChecked(),
                 "ignore_external_plan_switch": self.chk_ignore_external.isChecked(),
                 "use_uac_for_pow": self.chk_uac.isChecked(),
+                "display_eco_enabled": self.chk_display_eco.isChecked(),
+                "display_eco_delay_minutes": self.spn_display_eco_delay.value(),
+                "display_eco_drop_refresh_60hz": self.chk_drop_60hz.isChecked(),
+                "display_eco_release_shell": self.chk_release_shell.isChecked(),
+                "display_eco_restart_explorer": self.chk_restart_explorer.isChecked(),
+                "display_eco_allow_gpu_reset": self.chk_allow_gpu_reset.isChecked(),
                 "schedules": [_pmb.normalize_rule(r, idx=i) for i, r in enumerate(self._schedules)],
             })
             if first_normal is not None:
@@ -1872,6 +2400,10 @@ if _HAS_QT:
                 new_cfg["high_perf_end"] = first_normal["end"]
                 new_cfg["high_perf_days"] = list(first_normal["days"])
                 new_cfg["use_trade_calendar"] = bool(first_normal.get("skip_holidays", False))
+            return new_cfg
+
+        def _save(self):
+            new_cfg = self._collect_cfg_from_ui()
             if new_cfg["enabled"] and (new_cfg["normal_guid"] == new_cfg["low_guid"] or not new_cfg["low_guid"]):
                 QMessageBox.warning(self, "设置", "请先创建低功耗计划，并让常规计划与低功耗计划不同")
                 return
@@ -1885,6 +2417,270 @@ if _HAS_QT:
             else:
                 self._log("❌ 保存失败")
 
+
+    class GpuPreferenceManagerDialog(QDialog):
+        """第 0 层：软件核显/独显偏好可视化管理弹窗（直读/直写 HKCU UserGpuPreferences，免 UAC）。"""
+
+        def __init__(
+            self,
+            parent=None,
+            *,
+            reg_ops: Optional[Any] = None,
+            exists_fn: Optional[Callable[[str], bool]] = None,
+            inspect_dgpu_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+            on_log: Optional[Callable[[str], None]] = None,
+        ):
+            super().__init__(parent)
+            self._reg_ops = reg_ops
+            self._exists_fn = exists_fn
+            self._inspect_dgpu_fn = inspect_dgpu_fn or inspect_dgpu_usage
+            self._on_log = on_log
+            self._items: List[Dict[str, Any]] = []
+            self._loading = False
+            self.setWindowTitle("⚙️ 软件核显/独显偏好管理（UserGpuPreferences）")
+            self.setMinimumSize(860, 460)
+            self.setStyleSheet(
+                "QDialog{background:#0f172a;color:#e2e8f0;}QLabel{color:#e2e8f0;}"
+                "QPushButton{background:#1e40af;color:white;padding:5px 10px;border-radius:4px;}"
+                "QTableWidget,QComboBox{background:#1e293b;color:#e2e8f0;gridline-color:#334155;}"
+                "QComboBox{padding:2px 8px;min-height:24px;}"
+                "QHeaderView::section{background:#334155;color:#e2e8f0;padding:4px;border:none;}"
+            )
+            self._combo_col_width = 205
+            self._row_height = 36
+            self._build()
+            self.reload_items()
+            _attach_dialog_geometry(self, "GpuPreferenceManagerDialog", 960, 520)
+
+        def closeEvent(self, event):
+            saver = getattr(self, "_ppm_geom_saver", None)
+            if saver is not None:
+                try:
+                    saver.save()
+                except Exception:
+                    pass
+            super().closeEvent(event)
+
+        def _emit_tip(self, msg: str):
+            self.lbl_status.setText(msg)
+            if self._on_log is not None:
+                try:
+                    self._on_log(msg)
+                except Exception:
+                    pass
+
+        def _build(self):
+            lay = QVBoxLayout(self)
+            top = QHBoxLayout()
+            self.btn_pin_rec = QPushButton("⚡ 一键锁推荐常用软件走核显")
+            self.btn_pin_rec.setStyleSheet("background:#0f766e;")
+            self.btn_pin_rec.clicked.connect(self._on_pin_recommended)
+            self.btn_add_exe = QPushButton("➕ 浏览添加 EXE...")
+            self.btn_add_exe.clicked.connect(self._on_browse_add)
+            self.btn_add_running = QPushButton("📋 从运行/占独显进程添加...")
+            self.btn_add_running.clicked.connect(self._on_add_from_running)
+            self.btn_refresh = QPushButton("🔄 刷新")
+            self.btn_refresh.clicked.connect(self.reload_items)
+            for b in (self.btn_pin_rec, self.btn_add_exe, self.btn_add_running, self.btn_refresh):
+                top.addWidget(b)
+            top.addStretch(1)
+            lay.addLayout(top)
+
+            self.tbl_prefs = QTableWidget(0, 4)
+            self.tbl_prefs.setHorizontalHeaderLabels(["程序名", "GPU 偏好", "路径状态", "完整路径"])
+            self.tbl_prefs.verticalHeader().setVisible(False)
+            self.tbl_prefs.setWordWrap(False)
+            self.tbl_prefs.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+            self.tbl_prefs.setAlternatingRowColors(False)
+            self.tbl_prefs.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            self.tbl_prefs.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            self.tbl_prefs.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+
+            probe = QComboBox()
+            probe.setFont(self.font())
+            probe.setStyleSheet("QComboBox{padding:2px 8px;min-height:24px;}")
+            probe.addItem("🌿 节能核显 (iGPU)", 1)
+            probe.addItem("🚀 高性能独显 (dGPU)", 2)
+            probe.addItem("⚙️ 系统默认 (移除)", 0)
+            probe_sz = probe.sizeHint()
+            probe.deleteLater()
+            self._combo_col_width = max(205, int(probe_sz.width()) + 26)
+            self._row_height = max(36, int(probe_sz.height()) + 10)
+
+            vhdr = self.tbl_prefs.verticalHeader()
+            vhdr.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+            vhdr.setDefaultSectionSize(self._row_height)
+
+            hdr = self.tbl_prefs.horizontalHeader()
+            hdr.setMinimumSectionSize(76)
+            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+            self.tbl_prefs.setColumnWidth(0, 180)
+            self.tbl_prefs.setColumnWidth(1, self._combo_col_width)
+            lay.addWidget(self.tbl_prefs, 1)
+
+            self.lbl_status = QLabel("提示：修改 HKCU UserGpuPreferences 免管理员权限，相关软件下次重启后生效。")
+            self.lbl_status.setStyleSheet("color:#94a3b8;")
+            self.lbl_status.setWordWrap(True)
+            lay.addWidget(self.lbl_status)
+
+            bot = QHBoxLayout()
+            self.btn_remove = QPushButton("🗑 移除选中项")
+            self.btn_remove.clicked.connect(self._on_remove_selected)
+            self.btn_cleanup = QPushButton("🧹 清理无效路径")
+            self.btn_cleanup.clicked.connect(self._on_cleanup_missing)
+            self.btn_close = QPushButton("关闭")
+            self.btn_close.clicked.connect(self.accept)
+            bot.addWidget(self.btn_remove)
+            bot.addWidget(self.btn_cleanup)
+            bot.addStretch(1)
+            bot.addWidget(self.btn_close)
+            lay.addLayout(bot)
+
+        def reload_items(self):
+            from .display_eco_controller import list_user_gpu_preferences
+            self._loading = True
+            try:
+                self._items = list_user_gpu_preferences(reg_ops=self._reg_ops, exists_fn=self._exists_fn)
+                self.tbl_prefs.setRowCount(0)
+                for row, it in enumerate(self._items):
+                    self.tbl_prefs.insertRow(row)
+                    nm_item = QTableWidgetItem(it["name"])
+                    nm_item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+                    self.tbl_prefs.setItem(row, 0, nm_item)
+
+                    cbo = QComboBox()
+                    cbo.setMinimumWidth(0)
+                    cbo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                    cbo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                    cbo.addItem("🌿 节能核显 (iGPU)", 1)
+                    cbo.addItem("🚀 高性能独显 (dGPU)", 2)
+                    cbo.addItem("⚙️ 系统默认 (移除)", 0)
+                    idx = cbo.findData(it["preference"])
+                    cbo.setCurrentIndex(idx if idx >= 0 else 2)
+                    exe_path = it["exe_path"]
+                    cbo.currentIndexChanged.connect(
+                        lambda _i, p=exe_path, box=cbo: self._on_pref_changed(p, int(box.currentData()))
+                    )
+                    self.tbl_prefs.setCellWidget(row, 1, cbo)
+                    self.tbl_prefs.setRowHeight(row, self._row_height)
+
+                    st_txt = "✅ 有效" if it["exists"] else "⚠️ 不存在"
+                    st_item = QTableWidgetItem(st_txt)
+                    st_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    st_item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+                    self.tbl_prefs.setItem(row, 2, st_item)
+
+                    p_item = QTableWidgetItem(it["exe_path"])
+                    p_item.setToolTip(it["exe_path"])
+                    p_item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+                    self.tbl_prefs.setItem(row, 3, p_item)
+
+                self.tbl_prefs.resizeColumnToContents(0)
+                w0 = max(150, min(260, self.tbl_prefs.columnWidth(0) + 12))
+                self.tbl_prefs.setColumnWidth(0, w0)
+                if self.tbl_prefs.columnWidth(1) < self._combo_col_width:
+                    self.tbl_prefs.setColumnWidth(1, self._combo_col_width)
+                self.tbl_prefs.resizeColumnToContents(2)
+                if self.tbl_prefs.columnWidth(2) < 84:
+                    self.tbl_prefs.setColumnWidth(2, 84)
+            finally:
+                self._loading = False
+
+        def _on_pref_changed(self, exe_path: str, pref: int):
+            if self._loading:
+                return
+            from .display_eco_controller import set_user_gpu_preference
+            ok, msg = set_user_gpu_preference(
+                exe_path, pref, reg_ops=self._reg_ops, exists_fn=self._exists_fn
+            )
+            self._emit_tip(("✅ " if ok else "❌ ") + msg)
+            if pref == 0 and ok:
+                self.reload_items()
+
+        def _on_pin_recommended(self):
+            from .display_eco_controller import pin_apps_to_igpu
+            res = pin_apps_to_igpu(
+                reg_ops=self._reg_ops,
+                inspect_dgpu_fn=self._inspect_dgpu_fn,
+                exists_fn=self._exists_fn,
+            )
+            self._emit_tip(
+                f"📌 已新锁定 {len(res.get('pinned', []))} 项、已存在 {len(res.get('already_pinned', []))} 项"
+                "（相关软件下次重启后生效）"
+            )
+            self.reload_items()
+
+        def _on_browse_add(self):
+            exe_path, _ = QFileDialog.getOpenFileName(
+                self, "选择要锁定核显的程序", "", "可执行文件 (*.exe)"
+            )
+            if not exe_path:
+                return
+            from .display_eco_controller import set_user_gpu_preference
+            ok, msg = set_user_gpu_preference(
+                exe_path, 1, reg_ops=self._reg_ops, exists_fn=self._exists_fn
+            )
+            self._emit_tip(("✅ " if ok else "❌ ") + msg)
+            self.reload_items()
+
+        def _on_add_from_running(self):
+            from .display_eco_controller import list_candidate_gpu_apps, set_user_gpu_preference
+            cands = list_candidate_gpu_apps(inspect_dgpu_fn=self._inspect_dgpu_fn)
+            if not cands:
+                self._emit_tip("ℹ️ 未发现可添加的非系统运行进程")
+                return
+            pick = QDialog(self)
+            pick.setWindowTitle("选择运行中/占独显进程锁定到核显")
+            pick.setMinimumSize(640, 380)
+            pl = QVBoxLayout(pick)
+            lst = QListWidget()
+            for c in cands:
+                tag = " [占独显]" if c["on_dgpu"] else (" [推荐]" if c["recommended"] else "")
+                lst.addItem(f"{c['name']}{tag} — {c['exe_path']}")
+                item = lst.item(lst.count() - 1)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if (c["on_dgpu"] or c["recommended"]) else Qt.CheckState.Unchecked)
+                item.setData(Qt.ItemDataRole.UserRole, c["exe_path"])
+            pl.addWidget(lst, 1)
+            hb = QHBoxLayout()
+            hb.addStretch(1)
+            b_ok = QPushButton("📌 锁定所选为核显")
+            b_ok.clicked.connect(pick.accept)
+            b_cancel = QPushButton("取消")
+            b_cancel.clicked.connect(pick.reject)
+            hb.addWidget(b_ok)
+            hb.addWidget(b_cancel)
+            pl.addLayout(hb)
+            if pick.exec() == QDialog.DialogCode.Accepted:
+                cnt = 0
+                for i in range(lst.count()):
+                    it = lst.item(i)
+                    if it.checkState() == Qt.CheckState.Checked:
+                        exe = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                        ok, _ = set_user_gpu_preference(exe, 1, reg_ops=self._reg_ops, exists_fn=self._exists_fn)
+                        if ok:
+                            cnt += 1
+                self._emit_tip(f"✅ 已将 {cnt} 个所选进程设为节能核显(iGPU)（下次重启后生效）")
+                self.reload_items()
+
+        def _on_remove_selected(self):
+            row = self.tbl_prefs.currentRow()
+            if not (0 <= row < len(self._items)):
+                return
+            exe = self._items[row]["exe_path"]
+            from .display_eco_controller import delete_user_gpu_preference
+            ok, msg = delete_user_gpu_preference(exe, reg_ops=self._reg_ops)
+            self._emit_tip(("🗑 " if ok else "ℹ️ ") + msg)
+            self.reload_items()
+
+        def _on_cleanup_missing(self):
+            from .display_eco_controller import cleanup_missing_gpu_preferences
+            cnt = cleanup_missing_gpu_preferences(reg_ops=self._reg_ops, exists_fn=self._exists_fn)
+            self._emit_tip(f"🧹 已清理 {cnt} 条无效路径记录" if cnt else "ℹ️ 没有发现无效路径记录")
+            self.reload_items()
 
     class PowerOptimizeDialog(QDialog):
         """平台自适应优化：节能 / 高性能 两套推荐，可勾选后一键生成新计划(不改动原计划)"""
@@ -1953,6 +2749,16 @@ if _HAS_QT:
 
             self.current = read_current_values(self.base_guid, self.catalog) if self.base_guid else {}
             self._fill()
+            _attach_dialog_geometry(self, "PowerOptimizeDialog", 760, 560)
+
+        def closeEvent(self, event):
+            saver = getattr(self, "_ppm_geom_saver", None)
+            if saver is not None:
+                try:
+                    saver.save()
+                except Exception:
+                    pass
+            super().closeEvent(event)
 
         def _fill(self):
             Item = self._QTableWidgetItem

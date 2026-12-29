@@ -396,3 +396,69 @@ def test_sector_bidding_worker_trigger_recalc_sets_wake_event():
     assert stub._wake_event.is_set()
     assert stub.force_queue.get_nowait() is True
 
+
+def test_lunch_eco_input_active_runtime_state_elevates_to_standby():
+    import datetime
+    cfg = {
+        "enabled": True,
+        "normal_guid": "n",
+        "low_guid": "l",
+        "idle_minutes": 1,
+        "schedules": [pmb.make_preset_rule("lunch_eco")],
+    }
+    lunch_dt = datetime.datetime(2026, 12, 11, 12, 0)
+    # 管理器因用户操作键鼠切回 normal 时，TK/ATS 同步抬升为 standby（is_low_power=False）
+    st_active = pmb.get_power_state(
+        lunch_dt,
+        cfg=cfg,
+        is_trading_fn=lambda: False,
+        is_trade_day_fn=lambda d: True,
+        runtime_state={"mode": "normal", "updated_at": 9999999999.0},
+    )
+    assert st_active.mode == pmb.MODE_STANDBY
+    assert st_active.is_low_power is False
+    assert "input_active" in st_active.reason
+
+    # 停手后管理器切回 low，TK/ATS 立刻回到 deep_low_power
+    st_idle = pmb.get_power_state(
+        lunch_dt,
+        cfg=cfg,
+        is_trading_fn=lambda: False,
+        is_trade_day_fn=lambda d: True,
+        runtime_state={"mode": "low", "updated_at": 9999999999.0},
+    )
+    assert st_idle.mode == pmb.MODE_DEEP_LOW_POWER
+    assert st_idle.is_low_power is True
+
+
+def test_outside_window_input_active_runtime_state_elevates_to_standby():
+    import datetime
+    cfg = {
+        "enabled": True,
+        "normal_guid": "n",
+        "low_guid": "l",
+        "idle_minutes": 1,
+        "schedules": [pmb.make_preset_rule("trading_day")],
+    }
+    night_dt = datetime.datetime(2026, 12, 11, 20, 0)
+    st_active = pmb.get_power_state(
+        night_dt,
+        cfg=cfg,
+        is_trading_fn=lambda: False,
+        is_trade_day_fn=lambda d: True,
+        runtime_state={"mode": "normal", "updated_at": 9999999999.0},
+    )
+    assert st_active.mode == pmb.MODE_STANDBY
+    assert st_active.is_low_power is False
+    assert st_active.reason == "input_active_outside_window"
+
+    st_idle = pmb.get_power_state(
+        night_dt,
+        cfg=cfg,
+        is_trading_fn=lambda: False,
+        is_trade_day_fn=lambda d: True,
+        runtime_state={"mode": "low", "updated_at": 9999999999.0},
+    )
+    assert st_idle.mode == pmb.MODE_DEEP_LOW_POWER
+    assert st_idle.is_low_power is True
+
