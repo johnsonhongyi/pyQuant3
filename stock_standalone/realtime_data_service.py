@@ -4664,6 +4664,8 @@ class DataPublisher:
         self._cache_path = str(cache_path) if cache_path else "" 
         self._last_save_ts = 0.0  # 初始化为 0
         self._post_close_saved_date = ""
+        self._opening_auction_saved_day = ""
+        self._opening_continuous_saved_day = ""
         self._save_interval = int(getattr(cct.CFG, 'realtime_save_interval', 300)) # 默认每 5 分钟备份一次到磁盘
         self._enable_backup = enable_backup # 是否启用 .bak 文件备份 (Ramdisk 空间紧张默认关闭)
         self.cache_slot: DataFrameCacheSlot = DataFrameCacheSlot(
@@ -5931,8 +5933,22 @@ class DataPublisher:
                             self._last_save_ts = now
                             return
                     else:
-                        effective_interval = getattr(self, '_save_interval', 300)
-                        if (now - self._last_save_ts < effective_interval):
+                        cfg_interval = int(getattr(self, '_save_interval', 300) or 300)
+                        if 925 <= hhmm <= 945:
+                            # 早盘开盘黄金窗：封顶 60s 落盘，且 09:25 竞价首盘 / 09:30 连续首盘各快存一次（>=10s 防抖）
+                            effective_interval = min(cfg_interval, 60)
+                            need_opening_anchor = (
+                                self.kline_cache._is_dirty
+                                and (now - self._last_save_ts >= 10)
+                                and (
+                                    (hhmm >= 925 and getattr(self, '_opening_auction_saved_day', '') != today_iso)
+                                    or (hhmm >= 930 and getattr(self, '_opening_continuous_saved_day', '') != today_iso)
+                                )
+                            )
+                        else:
+                            effective_interval = min(cfg_interval, 180)
+                            need_opening_anchor = False
+                        if (now - self._last_save_ts < effective_interval) and not need_opening_anchor:
                             # 收盘清算窗口 (15:00-15:05)：若 dirty 且今日尚未收盘落盘，允许做一次收盘防抖保存
                             if (1500 <= hhmm <= 1505) and self.kline_cache._is_dirty and getattr(self, '_post_close_saved_date', '') != today_iso and (now - self._last_save_ts >= 10):
                                 pass
@@ -5963,6 +5979,11 @@ class DataPublisher:
                         if status:
                             self._is_recovered_empty = False # 成功保存一次后，解除空加载警报
                             self._last_save_ts = now
+                            if in_trading_session and today_iso:
+                                if hhmm >= 925:
+                                    self._opening_auction_saved_day = today_iso
+                                if hhmm >= 930:
+                                    self._opening_continuous_saved_day = today_iso
                             if (not in_trading_session or hhmm >= 1500) and today_iso:
                                 self._post_close_saved_date = today_iso
                             self._last_save_status = "SUCCESS"

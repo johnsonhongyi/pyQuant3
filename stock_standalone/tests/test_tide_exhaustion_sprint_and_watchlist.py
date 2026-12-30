@@ -17,7 +17,7 @@ def test_sector_map_fills_orphan_stock_even_when_h5_ok(monkeypatch):
         {"hangye": ["通信-通信设备-通信设备Ⅲ", "未分类"]},
         index=["002491", "688635"],
     )
-    monkeypatch.setattr(pd, "read_hdf", lambda *a, **kw: fake_df)
+    monkeypatch.setattr(sec_mod, "read_last_df_table", lambda *a, **kw: fake_df)
     monkeypatch.setattr(
         roster_mod,
         "load_local_tdx_industry_map",
@@ -670,6 +670,8 @@ def test_hdf5_multithread_concurrency_and_lock_safety(tmp_path):
     cube = dpm_mod.DailyHistoryCube.from_hdf5(h5_path, max_days=30)
     eng = CatcherAlignmentEngine()
     target_day = "2026-12-28"
+    # 与测试 HDF5（2026-12-10 起 10 个工作日，末日 2026-12-23）对齐，验证非 stale 时正常落盘
+    eng._expected_prev_trade_day = lambda _d: "2026-12-23"
     npz_out = tmp_path / f"exhaustion_matrix_{target_day}.npz"
     ok = eng._try_build_exhaustion_from_cube(target_day, cube, npz_path_override=npz_out)
     assert ok is True

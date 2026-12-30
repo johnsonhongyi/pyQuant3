@@ -39,7 +39,18 @@ _CACHE_LOCK = threading.RLock()
 _CACHED_RS5_MAP: Dict[str, float] = {}
 _CACHED_MKT_RET5: float = 0.0
 _CACHED_TS: float = 0.0
+_CACHED_DAY: str = ""
 _CACHE_TTL: float = 1800.0  # 30 分钟缓存
+
+
+def clear_rs5_cache() -> None:
+    """线程安全清空 5 日相对强度内存缓存，供盘前跨交易日重置调用。"""
+    global _CACHED_RS5_MAP, _CACHED_MKT_RET5, _CACHED_TS, _CACHED_DAY
+    with _CACHE_LOCK:
+        _CACHED_RS5_MAP = {}
+        _CACHED_MKT_RET5 = 0.0
+        _CACHED_TS = 0.0
+        _CACHED_DAY = ""
 
 # 数据源候选（文件名 → HDF5 key）。按顺序取第一个存在的。
 SOURCE_CANDIDATES = (
@@ -97,11 +108,17 @@ def load_rs5_map(
     2. 穿透刷新时进入 _H5_LOCK 互斥锁，严格杜绝底层 PyTables/HDF5 C 库多线程 access violation；
     3. 任何 I/O 或解析异常优雅降级，返回已有缓存或空字典，绝不崩溃。
     """
-    global _CACHED_RS5_MAP, _CACHED_MKT_RET5, _CACHED_TS
+    global _CACHED_RS5_MAP, _CACHED_MKT_RET5, _CACHED_TS, _CACHED_DAY
     now = time.time()
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
 
     with _CACHE_LOCK:
-        if not force_reload and _CACHED_RS5_MAP and (now - _CACHED_TS) < _CACHE_TTL:
+        if (
+            not force_reload
+            and _CACHED_RS5_MAP
+            and _CACHED_DAY == today
+            and (now - _CACHED_TS) < _CACHE_TTL
+        ):
             return _CACHED_RS5_MAP, _CACHED_MKT_RET5
 
     src, h5key = _pick_source(path, key)
@@ -112,7 +129,13 @@ def load_rs5_map(
     with _H5_LOCK:
         with _CACHE_LOCK:
             now = time.time()
-            if not force_reload and _CACHED_RS5_MAP and (now - _CACHED_TS) < _CACHE_TTL:
+            today = time.strftime("%Y-%m-%d", time.localtime(now))
+            if (
+                not force_reload
+                and _CACHED_RS5_MAP
+                and _CACHED_DAY == today
+                and (now - _CACHED_TS) < _CACHE_TTL
+            ):
                 return _CACHED_RS5_MAP, _CACHED_MKT_RET5
 
         try:
@@ -162,6 +185,7 @@ def load_rs5_map(
                 _CACHED_RS5_MAP = rs_map
                 _CACHED_MKT_RET5 = round(mkt, 3)
                 _CACHED_TS = time.time()
+                _CACHED_DAY = today
             return rs_map, round(mkt, 3)
         except Exception as exc:
             logger.debug("[fusion] rs5 批量缓存加载失败: %s", exc)

@@ -585,3 +585,37 @@ def test_unified_zstd_pickle_and_downstream_readers(tmp_path):
     from ats.ui.fusion_ladder_dialog import _merge_records
     merged = _merge_records(str(sh_dir / sh_name), [{"code": "600519", "ts": 1798162260.0, "price": 1500.0}])
     assert {r["code"] for r in merged} == {"002645", "600519"}
+
+
+def test_ramdisk_governor_cleans_all_three_v3_npz_types(tmp_path):
+    """验证 cleanup_stale_v3_npz 统一清理三类前日 V3 底座 .npz 与过期 .npz.tmp，保留当日文件。"""
+    import os
+    from ramdisk_governor import RamDiskStorageGovernor
+
+    now_ts = 1798595000.0
+    stale_files = [
+        tmp_path / "daily_pos_matrix_2026-12-29.npz",
+        tmp_path / "exhaustion_matrix_2026-12-29.npz",
+        tmp_path / "main_uptrend_matrix_2026-12-29.npz",
+        tmp_path / "exhaustion_matrix_2026-12-30.npz.tmp",
+    ]
+    keep_files = [
+        tmp_path / "daily_pos_matrix_2026-12-30.npz",
+        tmp_path / "exhaustion_matrix_2026-12-30.npz",
+        tmp_path / "main_uptrend_matrix_2026-12-30.npz",
+    ]
+    for p in stale_files:
+        p.write_bytes(b"stale")
+        os.utime(p, (now_ts - 3600, now_ts - 3600))
+    for p in keep_files:
+        p.write_bytes(b"keep")
+        os.utime(p, (now_ts, now_ts))
+
+    gov = RamDiskStorageGovernor(ramdisk_root=str(tmp_path))
+    res = gov.cleanup_stale_v3_npz("2026-12-30", now=now_ts)
+    assert res["removed_files"] == len(stale_files)
+    for p in stale_files:
+        assert not p.exists()
+    for p in keep_files:
+        assert p.exists()
+

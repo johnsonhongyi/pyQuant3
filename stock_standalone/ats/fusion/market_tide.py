@@ -239,14 +239,13 @@ def _rebuild_roster_and_anchors(
     code_tags: Dict[str, List[str]] = {}
     sources: List[str] = []
 
-    # 1. 盘前宽表 tdx_last_df.h5（通过自适应路径解析）
+    # 1. 盘前宽表 tdx_last_df.h5（按 Resample_LABELS_Days 优先日线表，静态元数据允许跨周期回退）
     try:
-        from ats.fusion.sector import _find_last_df_path, _H5_LOCK
+        from ats.fusion.sector import _find_last_df_path, read_last_df_table
         h5_path = _find_last_df_path()
         if h5_path and os.path.isfile(h5_path):
-            with _H5_LOCK:
-                cols = ['category']
-                df_h5 = pd.read_hdf(h5_path, key='/low_d_120_y_all')
+            df_h5 = read_last_df_table(h5_path, columns=['name', 'category'], resample='d', strict_resample=False)
+            if df_h5 is not None and not df_h5.empty:
                 has_name = 'name' in df_h5.columns
                 has_cat = 'category' in df_h5.columns
                 if has_cat or has_name:
@@ -1065,11 +1064,10 @@ class TideDay:
         else:
             if 'ticktime' not in frame:
                 return 0
-            col = next((c for c in ('trade', 'close', 'price') if c in frame), None)
-            if not col:
+            px = _extract_live_prices(frame)
+            if px is None:
                 return 0
             ticks = frame['ticktime']
-            px = pd.to_numeric(frame[col], errors='coerce').to_numpy(dtype=np.float64)
             trade_dates = _frame_trade_dates(frame)
             raw_codes = frame.index.astype(str)
             lc_col = next((c for c in ('last_close', 'lastp1d', 'llastp', 'pre_close') if c in frame), None)
@@ -2419,10 +2417,40 @@ class TideDay:
         )
 
 
+def _extract_live_prices(frame: Any) -> Optional[np.ndarray]:
+    """逐行提取有效当日实时价：优先 ('trade', 'now', 'close', 'price')，缺失/为0时回退 ('buy', 'b1', 'b1_p', 'open')。
+
+    严禁回退到昨收列（llastp / last_close / lastp1d / pre_close），防止把昨收伪装为今日实时价。
+    """
+    candidates = ('trade', 'now', 'close', 'price', 'buy', 'b1', 'b1_p', 'open')
+    present = [c for c in candidates if c in frame]
+    if not present:
+        return None
+    n = len(frame)
+    out = np.full(n, np.nan, dtype=np.float64)
+    for col in present:
+        arr = pd.to_numeric(frame[col], errors='coerce').to_numpy(dtype=np.float64)
+        missing = ~(np.isfinite(out) & (out > 0.0))
+        fill = missing & np.isfinite(arr) & (arr > 0.0)
+        if fill.any():
+            out[fill] = arr[fill]
+        if np.all(np.isfinite(out) & (out > 0.0)):
+            break
+    return out
+
+
 def _frame_trade_dates(frame):
-    """纯时分秒只采用逐股日期或来源声明的日期。"""
+    """纯时分秒只采用逐股日期或来源声明的日期。
+
+    契约：若 attrs 显式包含 '_ipc_quote_trade_date' 且为 None，说明 IPC 包未声明真实行情日期
+    （attrs['trade_date'] 仅是接收日期），此时严禁回退到 attrs['trade_date'] 以防昨日纯时钟被误标今日。
+    """
     attrs = frame.attrs
-    packet_date = str(attrs.get('_ipc_quote_trade_date', attrs.get('trade_date')) or '')[:10]
+    if '_ipc_quote_trade_date' in attrs:
+        raw_pkt = str(attrs.get('_ipc_quote_trade_date') or '').strip()[:10]
+    else:
+        raw_pkt = str(attrs.get('trade_date') or '').strip()[:10]
+    packet_date = raw_pkt if re.fullmatch(r'\d{4}-\d{2}-\d{2}', raw_pkt) else ''
     dates = None
     for col in ('trade_date', 'dt'):
         if col in frame:
@@ -2442,7 +2470,8 @@ def _extract_frame_subset(frame: Any) -> Any:
     cols = [
         c
         for c in (
-            'ticktime', 'trade', 'close', 'price', 'open', 'low', 'high',
+            'ticktime', 'trade', 'now', 'close', 'price', 'buy', 'b1', 'b1_p',
+            'open', 'low', 'high',
             'volume', 'vol', 'vol_ratio', 'amount', 'amount_yuan', 'trade_date', 'dt',
             'last_close', 'lastp1d', 'llastp', 'pre_close',
         )
@@ -2456,21 +2485,35 @@ def _extract_frame_subset(frame: Any) -> Any:
 
 
 def _extract_cache_days(cache: Dict[str, np.ndarray]) -> Tuple[str, ...]:
-    """优先抽样前 32 只非空活跃股提取交易日集合，避免冷启动遍历 5560 股做 np.unique。"""
+    """均匀跨步抽样最多 128 只非空股提取交易日集合，避免前 32 股停牌漏判最新交易日。"""
     if not cache:
         return ()
+    values = [arr for arr in cache.values() if arr is not None and len(arr) > 0]
+    if not values:
+        return ()
+    n = len(values)
+    max_sample = 128
+    if n <= max_sample:
+        sampled = values
+    else:
+        step = max(1, n // max_sample)
+        picked_idx = list(range(0, n, step))[:max_sample]
+        if (n - 1) not in picked_idx:
+            picked_idx.append(n - 1)
+        sampled = [values[i] for i in picked_idx]
     dates: set = set()
-    sampled = 0
-    for arr in cache.values():
-        if arr is not None and len(arr) > 1:
+    seen_tails: set = set()
+    for arr in sampled:
+        if len(arr) <= 1:
+            continue
+        tail_day = (int(arr['time'][-1]) + 28800) // 86400
+        dates.add(tail_day)
+        if tail_day not in seen_tails or len(dates) < 2:
+            seen_tails.add(tail_day)
             dates.update(np.unique((arr['time'].astype(np.int64) + 28800) // 86400).tolist())
-            sampled += 1
-            if sampled >= 32:
-                break
     if not dates:
-        for arr in cache.values():
-            if arr is not None and len(arr) > 1:
-                dates.update(np.unique((arr['time'].astype(np.int64) + 28800) // 86400).tolist())
+        for arr in values:
+            dates.update(np.unique((arr['time'].astype(np.int64) + 28800) // 86400).tolist())
     return tuple((date(1970, 1, 1) + timedelta(days=d)).isoformat() for d in sorted(dates, reverse=True))
 
 
@@ -2485,10 +2528,9 @@ def _frame_has_today(frame: Any, today: str, now: float) -> bool:
             return False
         ticks = frame['ticktime']
         dates = _frame_trade_dates(frame)
-        col = next((name for name in ('trade', 'close', 'price') if name in frame), None)
-        if col is None:
+        price = _extract_live_prices(frame)
+        if price is None:
             return False
-        price = pd.to_numeric(frame[col], errors='coerce').to_numpy(dtype=np.float64)
     start = day_bounds(today)[0]
     secs = TideDay._parse_tick_seconds(ticks, today, start, trade_dates=dates)
     _, trading_slot = _slots_from_minutes(secs // 60)

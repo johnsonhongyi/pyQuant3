@@ -50,21 +50,25 @@ def _find_premarket_path() -> Optional[str]:
 class PremarketFeatures:
     """按 code 提供盘前指标；缺失时返回空字典，绝不抛异常。"""
 
-    def __init__(self, path: Optional[str] = None):
+    def __init__(self, path: Optional[str] = None, resample: str = "d"):
         self.path = path or _find_premarket_path()
+        self.resample = str(resample or "d")
         self._data: Dict[str, Dict[str, float]] = {}
         self.ok = False
         if self.path:
             self._load()
 
     def _load(self) -> None:
-        with _H5_LOCK:
-            try:
-                import pandas as pd
+        try:
+            from ats.fusion.sector import read_last_df_table
 
-                df = pd.read_hdf(self.path, key="/low_d_120_y_all")
-                keep = [c for c in _COLS if c in df.columns]
-                df = df[keep]
+            df = read_last_df_table(
+                self.path,
+                columns=list(_COLS),
+                resample=self.resample,
+                strict_resample=True,
+            )
+            if df is not None and not df.empty:
                 for code, row in df.iterrows():
                     self._data[str(code).zfill(6)] = {
                         k: float(v) if isinstance(v, (int, float)) and v == v else 0.0
@@ -76,8 +80,8 @@ class PremarketFeatures:
                     except Exception:
                         pass
                 self.ok = bool(self._data)
-            except Exception:
-                self.ok = False
+        except Exception:
+            self.ok = False
 
     def get(self, code: str) -> Dict[str, float]:
         return self._data.get(str(code).zfill(6), {})

@@ -39,7 +39,9 @@ LEVEL_NAMES: Dict[int, str] = {
 _HASH_DIR_RE = re.compile(r"^[0-9a-f]{16}$", re.IGNORECASE)
 _DAY_PREFIX_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_|\.)")
 _HOT_POOL_DAY_RE = re.compile(r"^hot_pool_(\d{4}-\d{2}-\d{2})\.")
-_DPM_NPZ_DAY_RE = re.compile(r"^daily_pos_matrix_(\d{4}-\d{2}-\d{2})\.npz(?:\.tmp)?$")
+_DPM_NPZ_DAY_RE = re.compile(
+    r"^(?:daily_pos_matrix|exhaustion_matrix|main_uptrend_matrix)_(\d{4}-\d{2}-\d{2})\.npz(?:\.tmp)?$"
+)
 _MB = 1024.0 * 1024.0
 
 
@@ -509,7 +511,7 @@ class RamDiskStorageGovernor:
         *,
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """清理 RAMDisk 根目录中过期的前日 daily_pos_matrix_*.npz 及残留 .npz.tmp 文件。"""
+        """清理 RAMDisk 根目录中过期的前日 V3 底座（daily_pos_matrix / exhaustion_matrix / main_uptrend_matrix）及残留 .npz.tmp 文件。"""
         now_ts = float(time.time() if now is None else now)
         stats: Dict[str, Any] = {"removed_files": 0, "freed_bytes": 0}
         if not self._ramdisk_root or not os.path.isdir(self._ramdisk_root):

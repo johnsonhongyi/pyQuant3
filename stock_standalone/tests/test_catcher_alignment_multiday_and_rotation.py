@@ -3304,3 +3304,88 @@ def test_v3_replay_isolation_async_dpm_rewarm_and_water_cache(tmp_path):
     assert len(buf.today_bars) == 0
     assert buf.cum_bar_vol == 0.0
     assert len(buf.hist_bars) == 5
+
+
+def test_catcher_alignment_dpm_npz_persistence_and_minute_fallback_path_import(tmp_path, monkeypatch):
+    """验证 Path 顶层导入修复、H5 滞后自动分钟缓存补齐、stale 禁落盘与跨日全状态清零保留 ledger。"""
+    from pathlib import Path
+    import ats.fusion.catcher_alignment as ca_mod
+    from ats.fusion.catcher_alignment import CatcherAlignmentEngine, CatcherMultiDayLedger
+    from ats.fusion.daily_position_matrix import DailyHistoryCube
+    from ats.fusion.tide_exhaustion_sprint import ExhaustionMatrix
+    from ats.fusion.tide_main_uptrend import MainUptrendMatrix
+
+    # 1. Path 必须已在模块顶层导入，防止 NameError 被静默吞掉
+    assert hasattr(ca_mod, "Path") and ca_mod.Path is Path
+
+    # 2. prepare_trading_day 单调推进时清零昨日潮汐瞬态与退避，同时保留 ledger 跨日账本
+    eng = CatcherAlignmentEngine(ledger=CatcherMultiDayLedger())
+    eng.tide_day = "2026-12-29"
+    eng.tide_ts = 100.0
+    eng.tide_stocks = {"000001": {"price": 10.0}}
+    eng.tide_sectors = {"科技": {"follow_strength": 80.0}}
+    eng.tide_top_sectors = [{"sector": "科技"}]
+    eng.rotation_tracker._prev_top_sectors = ["科技"]
+    eng._v3_day = "2026-12-29"
+    eng._v3_dpm_retry_after = 999999.0
+    eng._exhaustion_retry_after = 999999.0
+    eng._main_uptrend_retry_after = 999999.0
+    eng.ledger.upsert_observation(
+        code="000001", name="平安银行", day="2026-12-29", ts=100.0,
+        price=10.0, sector="银行", sector_follow_strength=70.0, gradient=3,
+        gradient_label="G3 共振确认", strong_keep=True,
+        sources=("tide",), day_pct=3.5,
+    )
+    assert eng.prepare_trading_day("2026-12-30") is True
+    assert eng.tide_day == ""
+    assert eng.tide_stocks == {}
+    assert eng.tide_sectors == {}
+    assert eng.tide_top_sectors == []
+    assert eng.rotation_tracker._prev_top_sectors == []
+    assert eng._v3_dpm_retry_after == 0.0
+    assert eng._exhaustion_retry_after == 0.0
+    assert eng._main_uptrend_retry_after == 0.0
+    assert eng.ledger.get("000001") is not None
+
+    # 3. Stale cube（最后日期早于 exp_prev）绝不落盘 exhaustion/main_uptrend npz 且标记 stale + 退避
+    codes = ("000001", "000002")
+    dates_stale = ["2026-12-25", "2026-12-28"]
+    n_t, n_c = len(dates_stale), len(codes)
+    arr_px = np.full((n_t, n_c), 10.0, dtype=np.float32)
+    arr_vol = np.full((n_t, n_c), 1000.0, dtype=np.float64)
+    stale_cube = DailyHistoryCube(
+        dates=list(dates_stale), codes=codes,
+        open_m=arr_px.copy(), high_m=arr_px.copy() * 1.02,
+        low_m=arr_px.copy() * 0.98, close_m=arr_px.copy(),
+        vol_m=arr_vol.copy(), amount_m=arr_vol * 10.0, source="test_stale",
+    )
+    monkeypatch.setattr(eng, "_expected_prev_trade_day", lambda _d: "2026-12-29")
+    exh_npz = tmp_path / "exhaustion_matrix_2026-12-30.npz"
+    mu_npz = tmp_path / "main_uptrend_matrix_2026-12-30.npz"
+    eng._try_build_exhaustion_from_cube("2026-12-30", stale_cube, npz_path_override=exh_npz)
+    eng._try_build_main_uptrend_from_cube("2026-12-30", stale_cube, npz_path_override=mu_npz)
+    assert not exh_npz.exists()
+    assert not mu_npz.exists()
+    assert eng._exhaustion_is_stale is True
+    assert eng._main_uptrend_is_stale is True
+
+    # 4. 非 stale cube 正常落盘并清除 stale 标记
+    dates_ok = ["2026-12-25", "2026-12-28", "2026-12-29"]
+    n_t2 = len(dates_ok)
+    arr_px2 = np.full((n_t2, n_c), 10.0, dtype=np.float32)
+    arr_vol2 = np.full((n_t2, n_c), 1000.0, dtype=np.float64)
+    ok_cube = DailyHistoryCube(
+        dates=list(dates_ok), codes=codes,
+        open_m=arr_px2.copy(), high_m=arr_px2.copy() * 1.02,
+        low_m=arr_px2.copy() * 0.98, close_m=arr_px2.copy(),
+        vol_m=arr_vol2.copy(), amount_m=arr_vol2 * 10.0, source="test_ok",
+    )
+    eng._try_build_exhaustion_from_cube("2026-12-30", ok_cube, npz_path_override=exh_npz)
+    eng._try_build_main_uptrend_from_cube("2026-12-30", ok_cube, npz_path_override=mu_npz)
+    assert exh_npz.is_file()
+    assert mu_npz.is_file()
+    assert eng._exhaustion_is_stale is False
+    assert eng._main_uptrend_is_stale is False
+    assert ExhaustionMatrix.load_npz(exh_npz).source_last_date == "2026-12-29"
+    assert MainUptrendMatrix.load_npz(mu_npz).source_last_date == "2026-12-29"
+

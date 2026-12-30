@@ -454,17 +454,28 @@ class IPCBridge:
 
                             if df_to_deliver is not None:
                                 if isinstance(body, dict):
+                                    if msg_type == 'UPDATE_DF_DIFF':
+                                        _cached_attrs = getattr(self._cached_df, "attrs", None) or {}
+                                        _q_td = (
+                                            body.get("trade_date")
+                                            or df_payload.attrs.get("trade_date")
+                                            or _cached_attrs.get("_ipc_quote_trade_date")
+                                        )
+                                    else:
+                                        _q_td = body.get("trade_date") or df_payload.attrs.get("trade_date")
                                     df_to_deliver.attrs.update({
                                         "type": msg_type,
                                         "ver": body.get("ver"),
                                         "source_version": body.get("source_version"),
                                         "sync_session": body.get("sync_session"),
-                                        "trade_date": body.get("trade_date") or today_str,
-                                        "_ipc_quote_trade_date": body.get("trade_date") or df_payload.attrs.get("trade_date"),
+                                        "trade_date": _q_td or today_str,
+                                        "_ipc_quote_trade_date": _q_td,
                                         "sector_version": body.get("sector_version"),
                                         "sector_data": body.get("sector_data"),
                                         "next_day_watch": body.get("next_day_watch"),
                                     })
+                                    if getattr(self, "_cached_df", None) is not None:
+                                        self._cached_df.attrs["_ipc_quote_trade_date"] = _q_td
                                 if ENABLED:
                                     df_to_deliver.attrs.update(trace)
                                     record('ipc.publish', (time.perf_counter_ns() - receive_perf_ns) / 1e6,

@@ -12529,6 +12529,18 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         except Exception:
                             pass
 
+                    pkg_trade_date = today if source_current_day else ''
+                    if not pkg_trade_date:
+                        _src_df_td = df_daily if (df_daily is not None and not df_daily.empty) else df_ui
+                        if _src_df_td is not None and not _src_df_td.empty:
+                            for _td_col in ('dt', 'trade_date'):
+                                if _td_col in _src_df_td.columns:
+                                    _td_vals = _src_df_td[_td_col].astype(str).str.strip().str[:10]
+                                    _td_valid = _td_vals[_td_vals.str.fullmatch(r'\d{4}-\d{2}-\d{2}')]
+                                    if not _td_valid.empty:
+                                        pkg_trade_date = str(_td_valid.mode().iloc[0])
+                                        break
+
                     sync_package = {
                         'type': msg_type,
                         'data': payload_to_send,
@@ -12539,6 +12551,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         'sector_data': sector_data_snap,
                         'next_day_watch': getattr(self, '_next_day_watch_manifest', None)
                     }
+                    if pkg_trade_date:
+                        sync_package['trade_date'] = pkg_trade_date
 
                     # --- 🎁 封装 26670/26671 专用的日线协议包 ---
                     sync_package_daily = {
@@ -12551,6 +12565,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         'sector_data': sector_data_snap,
                         'next_day_watch': getattr(self, '_next_day_watch_manifest', None)
                     }
+                    if pkg_trade_date:
+                        sync_package_daily['trade_date'] = pkg_trade_date
 
                     trace = {}
                     if _ats_perf_enabled:
@@ -12669,6 +12685,8 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                                                 'sector_data': sector_data_snap,
                         'next_day_watch': getattr(self, '_next_day_watch_manifest', None)
                                             }
+                                            if pkg_trade_date:
+                                                full_pkg['trade_date'] = pkg_trade_date
                                             full_pkg.update(trace)
                                             payload_daily_full = pickle.dumps(('UPDATE_DF_DATA', full_pkg), protocol=pickle.HIGHEST_PROTOCOL)
                                             header_daily_full = struct.pack("!I", len(payload_daily_full))

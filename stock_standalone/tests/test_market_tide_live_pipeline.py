@@ -1029,3 +1029,395 @@ def test_tide_opening_0925_to_0935_immediate_data_without_10m_delay(tmp_path):
         assert np.all(np.isfinite(f5['accel'][5]))
     finally:
         dlg.close()
+
+
+def test_extract_cache_days_skips_suspended_head_stocks():
+    """前 40 只股票仅有昨日数据时，均匀跨步抽样仍必须识别出后续股票的今日交易日。"""
+    from ats.fusion.market_tide import _extract_cache_days, day_bounds
+
+    dt = np.dtype([('time', '<i8'), ('close', '<f4')])
+    s_yday = day_bounds('2026-12-29')[0] + 570 * 60
+    s_today = day_bounds('2026-12-30')[0] + 570 * 60
+    cache = {}
+    for i in range(40):
+        cache[f'{i + 1:06d}'] = np.array([(s_yday, 10.0), (s_yday + 60, 10.1)], dtype=dt)
+    for i in range(40, 120):
+        cache[f'{i + 1:06d}'] = np.array([(s_yday, 10.0), (s_today, 10.2), (s_today + 60, 10.3)], dtype=dt)
+    days = _extract_cache_days(cache)
+    assert '2026-12-30' in days
+    assert days[0] == '2026-12-30'
+
+
+def test_market_tide_cross_day_rollover_while_docked_and_midnight_startup(tmp_path, monkeypatch):
+    """验证潮汐磁吸隐藏态跨日穿透唤醒、rollover 接口清旧 rev，以及 ATS 08:30 前不早产锁定会话日。"""
+    from types import SimpleNamespace
+    import time as _time
+    import ats.ui.market_tide_dialog as mtd_mod
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.market_tide_dialog import MarketTideDialog
+    from JohnsonUtil import commonTips as cct
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(cct, 'get_day_istrade_date', lambda d=None: True)
+
+    fake_source = SimpleNamespace(
+        model=SimpleNamespace(day='2026-12-29'),
+        pruned_keep=None,
+        prune_day_models=lambda keep_day=None: setattr(fake_source, 'pruned_keep', keep_day) or 1,
+        release_memory=lambda: None,
+    )
+    dlg = MarketTideDialog(
+        source=fake_source,
+        config_storage_path=str(tmp_path / 'tide_ui.json'),
+        revision_provider=lambda: 7,
+    )
+    try:
+        # 模拟凌晨启动后整夜磁吸隐藏持有昨日帧，当前已到 09:35 交易时段
+        orig_strftime = _time.strftime
+        fake_lt = _time.strptime('2026-12-30 09:35:00', '%Y-%m-%d %H:%M:%S')
+        monkeypatch.setattr(mtd_mod.time, 'localtime', lambda *_a: fake_lt)
+        monkeypatch.setattr(mtd_mod.time, 'strftime', lambda fmt, t=None: orig_strftime(fmt, fake_lt if t is None else t))
+        monkeypatch.setattr(dlg, '_is_market_active', lambda: True)
+        dlg.frame = {'day': '2026-12-29', 'latest': 241, 'start': 0}
+        dlg.is_hidden_state = True
+        dlg._last_ingested_rev = 7
+        dlg._last_heartbeat_ts = _time.monotonic()
+
+        assert dlg._is_live_day_stale('') is True
+
+        # 隐藏态收到同 rev 或新 IPC 通知时，因跨日滞后不得丢弃，必须启动防抖唤醒
+        dlg.on_ipc_frame_updated(7)
+        assert dlg._ipc_refresh_pending is True
+        assert dlg._ipc_debounce_timer.isActive() is True
+
+        # 调用 rollover_for_new_trading_day 必须清空旧 rev/心跳并裁剪旧日模型
+        assert dlg.rollover_for_new_trading_day('2026-12-30') is True
+        assert dlg._last_ingested_rev is None
+        assert dlg._last_heartbeat_ts == 0.0
+        assert fake_source.pruned_keep == '2026-12-30'
+        assert dlg.rollover_for_new_trading_day('2026-12-30') is False
+
+        # 若已切到今日帧且仍隐藏，on_ipc_frame_updated 恢复原有低功耗静默门禁
+        dlg.frame = {'day': '2026-12-30', 'latest': 5, 'start': 0}
+        dlg._ipc_refresh_pending = False
+        dlg._ipc_debounce_timer.stop()
+        assert dlg._is_live_day_stale('') is False
+        dlg.on_ipc_frame_updated(8)
+        assert dlg._ipc_refresh_pending is False
+    finally:
+        dlg.close()
+
+
+def test_extract_live_prices_falls_back_when_trade_col_is_all_zero(tmp_path):
+    """实盘 sina_data.h5 中 trade 列全为 0.0 时，必须逐行回退 now/close/price/buy 且不回退昨收。"""
+    from PyQt6.QtWidgets import QApplication
+    from ats.fusion.market_tide import _extract_live_prices, _frame_has_today, TideSource, day_bounds
+    from ats.ui.market_tide_dialog import MarketTideDialog
+
+    codes = [f'600{i:03d}' for i in range(6)]
+    day = '2026-12-30'
+    start, _ = day_bounds(day)
+    df = pd.DataFrame({
+        'ticktime': [f'{day} 09:25:10'] * 6,
+        'dt': [day] * 6,
+        'trade': [0.0] * 6,
+        'now': [0.0, 12.24, 0.0, 0.0, 0.0, 0.0],
+        'close': [1542.59, 0.0, 6.77, 0.0, 0.0, 0.0],
+        'buy': [0.0, 0.0, 0.0, 10.50, 0.0, 0.0],
+        'open': [0.0, 0.0, 0.0, 0.0, 8.80, 0.0],
+        'llastp': [1500.0, 12.0, 6.5, 10.0, 8.5, 9.9],
+        'volume': [1000.0] * 6,
+    }, index=codes)
+
+    px = _extract_live_prices(df)
+    assert px is not None
+    assert np.isclose(px[0], 1542.59)
+    assert np.isclose(px[1], 12.24)
+    assert np.isclose(px[2], 6.77)
+    assert np.isclose(px[3], 10.50)
+    assert np.isclose(px[4], 8.80)
+    assert np.isnan(px[5])  # 严禁回退到 llastp 昨收
+
+    now_auc = start + 565 * 60 + 20
+    assert _frame_has_today(df, day, now_auc) is True
+
+    app = QApplication.instance() or QApplication([])
+    _write_bidding_snapshot(tmp_path, '20261229', codes)
+    src = TideSource(root=tmp_path, include_industry=False, include_signals=False,
+                     cache_path=tmp_path / 'absent.pkl')
+    dlg = MarketTideDialog(source=src, df_provider=lambda: df, config_storage_path=str(tmp_path / 'ui.json'))
+    try:
+        batch = dlg._read_host_df()
+        assert batch is not None
+        assert np.count_nonzero(np.isfinite(batch.price) & (batch.price > 0)) == 5
+
+        dates, snap = src.refresh('', batch, now_ts=now_auc)
+        assert dates[0] == day
+        assert snap is not None and snap['day'] == day
+        assert snap['auction_quote'][0] >= 0
+
+        # 09:30:05 立即出 slot 0，不依赖 minute_kline_cache.pkl
+        df_0930 = df.copy()
+        df_0930['ticktime'] = [f'{day} 09:30:05'] * 6
+        df_0930['now'] = [1545.0, 12.30, 6.80, 10.60, 8.90, 0.0]
+        batch2 = MarketTideDialog(source=src, df_provider=lambda: df_0930,
+                                  config_storage_path=str(tmp_path / 'ui2.json'))._read_host_df()
+        now_0930 = start + 570 * 60 + 10
+        _, snap2 = src.refresh('', batch2, now_ts=now_0930)
+        assert snap2 is not None and snap2['day'] == day
+        assert snap2['latest'] == 0
+        assert snap2['last_live_quote'] >= 570 * 60
+    finally:
+        dlg.close()
+
+
+def test_frame_trade_dates_handles_none_ipc_quote_trade_date():
+    """attrs 显式带 _ipc_quote_trade_date=None 时不得回退接收日期 trade_date；带真实日期时正常采信。"""
+    from ats.fusion.market_tide import _frame_trade_dates, _frame_has_today, day_bounds
+
+    day = '2026-12-30'
+    start, _ = day_bounds(day)
+    df = pd.DataFrame({
+        'ticktime': ['09:30:05', '09:30:05'],
+        'trade': [0.0, 0.0],
+        'close': [10.2, 20.5],
+    }, index=['600001', '600002'])
+    # 1. IPC 未声明真实行情日期（显式 None）：严禁采信接收日期 trade_date
+    df.attrs = {'_ipc_quote_trade_date': None, 'trade_date': day}
+    assert _frame_trade_dates(df) == ''
+    assert _frame_has_today(df, day, start + 570 * 60 + 10) is False
+    # 2. IPC 携带真实行情日期：正常采信
+    df.attrs = {'_ipc_quote_trade_date': day, 'trade_date': day}
+    assert _frame_trade_dates(df) == day
+    assert _frame_has_today(df, day, start + 570 * 60 + 10) is True
+
+
+def test_market_tide_draw_syncs_status_bar_on_day_change(tmp_path):
+    """单独调用 _draw() 切换新帧时，底栏状态栏必须同步更新，防止主图今日 + 底栏昨日分裂。"""
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.market_tide_dialog import MarketTideDialog
+
+    app = QApplication.instance() or QApplication([])
+    codes = [f'300{i:03d}' for i in range(6)]
+    members = {c: (f'股{i}', '科技') for i, c in enumerate(codes)}
+    td_old = TideDay('2026-12-29', members, '2026-12-28')
+    td_old.prev_close[:] = 10.0
+    td_old.insert(np.arange(6), np.full(6, int(MINUTES[10]) * 60 + 59), np.full(6, 10.1))
+    td_old.calculate()
+    td_new = TideDay('2026-12-30', members, '2026-12-29')
+    td_new.prev_close[:] = 10.1
+    td_new.insert(np.arange(6), np.full(6, int(MINUTES[5]) * 60 + 59), np.full(6, 10.3))
+    td_new.calculate()
+
+    dlg = MarketTideDialog(source=TideSource(root=tmp_path, include_industry=False),
+                           config_storage_path=str(tmp_path / 'ui.json'))
+    try:
+        dlg.frame = td_old.snapshot()
+        dlg.slider.setMaximum(max(0, dlg.frame['latest']))
+        dlg.slider.setValue(dlg.frame['latest'])
+        dlg._draw(force_tables=True)
+        assert '2026-12-29' in dlg.status.text()
+
+        dlg.frame = td_new.snapshot()
+        dlg.slider.setMaximum(max(0, dlg.frame['latest']))
+        dlg.slider.setValue(dlg.frame['latest'])
+        dlg._draw(force_tables=True)
+        assert '2026-12-30' in dlg.status.text()
+    finally:
+        dlg.close()
+
+
+def test_realtime_service_early_morning_save_cache_acceleration(monkeypatch):
+    """realtime_save_interval=900 时，早盘 09:25/09:30 首盘(>=10s)及早盘 60s 窗快存，盘中封顶 180s，盘后零写盘。"""
+    import datetime as _dt
+    import threading
+    import realtime_data_service as rds
+    from JohnsonUtil import commonTips as cct
+
+    monkeypatch.setattr(cct, 'get_day_istrade_date', lambda d=None: True)
+    saved = []
+
+    class _DummyCache:
+        _is_dirty = True
+        def __len__(self):
+            return 5500
+        def save_cache(self, path, lock_timeout=None):
+            saved.append(path)
+            self._is_dirty = False
+            return True
+
+    svc = object.__new__(rds.DataPublisher)
+    svc._save_lock = threading.Lock()
+    svc._stop_event = threading.Event()
+    svc.kline_cache = _DummyCache()
+    svc._cache_path = 'dummy.pkl'
+    svc._save_interval = 900
+    svc._is_recovered_empty = False
+    svc._post_close_saved_date = ''
+    svc._opening_auction_saved_day = ''
+    svc._opening_continuous_saved_day = ''
+    svc._last_save_status = ''
+    svc.cache_slot = None
+
+    class _FakeDT:
+        cur = _dt.datetime(2026, 12, 30, 9, 25, 15)
+        @classmethod
+        def now(cls):
+            return cls.cur
+
+    monkeypatch.setattr(rds, 'datetime', _FakeDT)
+    now_box = [1000.0]
+    monkeypatch.setattr(rds.time, 'time', lambda: now_box[0])
+
+    # 1. 09:25:15 竞价首盘，距上次保存 15s >= 10s，必须立即落盘
+    svc._last_save_ts = 985.0
+    svc.save_cache(force=False)
+    assert len(saved) == 1
+    assert svc._opening_auction_saved_day == '2026-12-30'
+
+    # 2. 09:30:10 连续竞价首盘，距上次保存 15s >= 10s，必须立即落盘
+    _FakeDT.cur = _dt.datetime(2026, 12, 30, 9, 30, 10)
+    now_box[0] = 1015.0
+    svc.kline_cache._is_dirty = True
+    svc.save_cache(force=False)
+    assert len(saved) == 2
+    assert svc._opening_continuous_saved_day == '2026-12-30'
+
+    # 3. 09:32:00 早盘黄金窗，封顶 60s（无需等 900s）
+    _FakeDT.cur = _dt.datetime(2026, 12, 30, 9, 32, 0)
+    now_box[0] = 1080.0
+    svc.kline_cache._is_dirty = True
+    svc.save_cache(force=False)
+    assert len(saved) == 3
+
+    # 4. 10:10:00 常规盘中，封顶 180s
+    _FakeDT.cur = _dt.datetime(2026, 12, 30, 10, 10, 0)
+    now_box[0] = 1265.0
+    svc.kline_cache._is_dirty = True
+    svc.save_cache(force=False)
+    assert len(saved) == 4
+
+    # 5. 15:10:00 盘后非交易时段，已保存收盘快照后严格静默
+    svc._post_close_saved_date = '2026-12-30'
+    _FakeDT.cur = _dt.datetime(2026, 12, 30, 15, 10, 0)
+    now_box[0] = 2000.0
+    svc.kline_cache._is_dirty = True
+    svc.save_cache(force=False)
+    assert len(saved) == 4
+
+
+def test_read_last_df_table_supports_dynamic_h5_key_and_sector_theme_map(tmp_path, monkeypatch):
+    """验证 tdx_last_df.h5 严格联动 johnson_cons.Resample_LABELS / Resample_LABELS_Days 精确选表。"""
+    from JohnsonUtil import johnson_cons as ct
+    from JSONData.tdx_hdf5_api import _HDF_GLOBAL_LOCK
+    from ats.fusion.premarket import PremarketFeatures
+    from ats.fusion.sector import SectorMap, ThemeMap, build_last_df_key, read_last_df_table
+
+    # 1. 验证全部 Resample_LABELS 键严格对应 johnson_cons.Resample_LABELS_Days
+    expected_days = {
+        'd': 120, '2d': 200, '3d': 200, '5d': 300,
+        '45d': 3000, 'w': 300, 'm': 550, '3M': 4000,
+    }
+    for lbl in ct.Resample_LABELS:
+        assert ct.Resample_LABELS_Days[lbl] == expected_days[lbl]
+        assert build_last_df_key(lbl) == f"/low_{lbl}_{ct.Resample_LABELS_Days[lbl]}_y_all"
+
+    def _mk(val):
+        return pd.DataFrame(
+            {
+                'hangye': ['电子-半导体-数字芯片', '银行-国有大行-国有大行'],
+                'category': ['人工智能;算力;深股通', '中特估;高股息'],
+                'name': ['芯片股', '大行股'],
+                'ma5dcum': [val, val + 5.0],
+            },
+            index=['300001', '601398'],
+        )
+
+    # 2. 多周期共存（含 'm' 与 '3M' 大小写区分）
+    multi_h5 = tmp_path / 'tdx_last_df_multi.h5'
+    with _HDF_GLOBAL_LOCK:
+        with pd.HDFStore(str(multi_h5), mode='w') as st:
+            st.put(build_last_df_key('2d'), _mk(20.0), format='fixed')
+            st.put(build_last_df_key('d'), _mk(10.0), format='fixed')
+            st.put(build_last_df_key('m'), _mk(40.0), format='fixed')
+            st.put(build_last_df_key('3M'), _mk(80.0), format='fixed')
+
+    assert float(read_last_df_table(str(multi_h5), columns=['ma5dcum'], resample='d').loc['300001', 'ma5dcum']) == 10.0
+    assert float(read_last_df_table(str(multi_h5), columns=['ma5dcum'], resample='2d').loc['300001', 'ma5dcum']) == 20.0
+    assert float(read_last_df_table(str(multi_h5), columns=['ma5dcum'], resample='m').loc['300001', 'ma5dcum']) == 40.0
+    assert float(read_last_df_table(str(multi_h5), columns=['ma5dcum'], resample='3M').loc['300001', 'ma5dcum']) == 80.0
+    # 请求不存在周期 '5d' 且 strict_resample=True 时严格返回 None
+    assert read_last_df_table(str(multi_h5), columns=['ma5dcum'], resample='5d', strict_resample=True) is None
+
+    pm_d = PremarketFeatures(path=str(multi_h5), resample='d')
+    assert pm_d.ok is True and pm_d.vwap5('300001') == 10.0
+    pm_2d = PremarketFeatures(path=str(multi_h5), resample='2d')
+    assert pm_2d.ok is True and pm_2d.vwap5('300001') == 20.0
+
+    # 3. 仅存过时天数表（/low_d_60_y_all）时，strict_resample=True 拒绝误读；随 Resample_LABELS_Days 变更可动态适配
+    stale_d_h5 = tmp_path / 'tdx_last_df_stale_d.h5'
+    with _HDF_GLOBAL_LOCK:
+        with pd.HDFStore(str(stale_d_h5), mode='w') as st:
+            st.put('/low_d_60_y_all', _mk(12.0), format='fixed')
+    assert read_last_df_table(str(stale_d_h5), columns=['ma5dcum'], resample='d', strict_resample=True) is None
+    monkeypatch.setitem(ct.Resample_LABELS_Days, 'd', 60)
+    assert float(read_last_df_table(str(stale_d_h5), columns=['ma5dcum'], resample='d').loc['300001', 'ma5dcum']) == 12.0
+    monkeypatch.setitem(ct.Resample_LABELS_Days, 'd', 120)
+
+    # 4. 仅存非日线 /low_2d_200_y_all 时，strict_resample=True 与 PremarketFeatures(resample='d') 拒绝混用
+    only_2d_h5 = tmp_path / 'tdx_last_df_2d_only.h5'
+    with _HDF_GLOBAL_LOCK:
+        with pd.HDFStore(str(only_2d_h5), mode='w') as st:
+            st.put(build_last_df_key('2d'), _mk(20.0), format='fixed')
+
+    assert read_last_df_table(str(only_2d_h5), columns=['ma5dcum'], resample='d', strict_resample=True) is None
+    assert PremarketFeatures(path=str(only_2d_h5), resample='d').ok is False
+
+    # 与周期无关的静态元数据仍可通过 strict_resample=False 按 Resample_LABELS 顺序安全回退
+    sub_meta = read_last_df_table(str(only_2d_h5), columns=['name', 'category'], resample='d', strict_resample=False)
+    assert sub_meta is not None and len(sub_meta) == 2
+    assert list(sub_meta.columns) == ['name', 'category']
+
+    smap = SectorMap(path=str(only_2d_h5))
+    assert smap.ok is True and smap.get('300001') == '电子-半导体'
+
+    tmap = ThemeMap(path=str(only_2d_h5))
+    assert tmap.ok is True and '人工智能' in tmap.get('300001') and '深股通' not in tmap.get('300001')
+
+
+def test_is_live_day_stale_respects_0925_boundary(tmp_path, monkeypatch):
+    """验证 _is_live_day_stale 在 09:20 不空刷、09:25 竞价定盘起点立刻判定跨日滞后。"""
+    import time as _time
+    import ats.ui.market_tide_dialog as mtd_mod
+    from PyQt6.QtWidgets import QApplication
+    from ats.ui.market_tide_dialog import MarketTideDialog
+    from JohnsonUtil import commonTips as cct
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(cct, 'get_day_istrade_date', lambda d=None: True)
+    orig_strftime = _time.strftime
+
+    dlg = MarketTideDialog(source=TideSource(root=tmp_path, include_industry=False),
+                           config_storage_path=str(tmp_path / 'ui.json'))
+    try:
+        dlg.frame = {'day': '2026-12-29', 'latest': 241, 'start': 0}
+        dlg.is_hidden_state = True
+        dlg._last_ingested_rev = 1
+        monkeypatch.setattr(dlg, '_is_market_active', lambda: True)
+
+        # 09:20:00 尚在试撮合阶段，不得穿透空刷
+        lt_0920 = _time.strptime('2026-12-30 09:20:00', '%Y-%m-%d %H:%M:%S')
+        monkeypatch.setattr(mtd_mod.time, 'localtime', lambda *_a: lt_0920)
+        monkeypatch.setattr(mtd_mod.time, 'strftime', lambda fmt, t=None: orig_strftime(fmt, lt_0920 if t is None else t))
+        assert dlg._is_live_day_stale('') is False
+
+        # 09:25:00 进入集合竞价定盘，立刻判定跨日滞后
+        lt_0925 = _time.strptime('2026-12-30 09:25:00', '%Y-%m-%d %H:%M:%S')
+        monkeypatch.setattr(mtd_mod.time, 'localtime', lambda *_a: lt_0925)
+        monkeypatch.setattr(mtd_mod.time, 'strftime', lambda fmt, t=None: orig_strftime(fmt, lt_0925 if t is None else t))
+        assert dlg._is_live_day_stale('') is True
+    finally:
+        dlg.close()
+
+
+

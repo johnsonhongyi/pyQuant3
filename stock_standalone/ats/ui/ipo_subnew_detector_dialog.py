@@ -3094,7 +3094,8 @@ class IPOSubnewDetectorDialog(QMainWindow):
             if not hasattr(self, "_process_started_monotonic"):
                 self._process_started_monotonic = time.monotonic()
             if not hasattr(self, "_active_session_date"):
-                self._active_session_date = today_str
+                # 00:00~08:29 启动仍属上一交易日会话，确保跨越 08:30 后必定触发一次跨日重置
+                self._active_session_date = "" if now_hm < 830 else today_str
             if is_trading:
                 self._saw_trading_session = True
             if now_hm >= 830 and getattr(self, "_active_session_date", None) != today_str:

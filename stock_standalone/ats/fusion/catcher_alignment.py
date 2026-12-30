@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -1598,12 +1599,14 @@ class CatcherAlignmentEngine:
         self._exhaustion_ctx: Optional[Any] = None
         self._exhaustion_loading_day: str = ""
         self._exhaustion_retry_after: float = 0.0
+        self._exhaustion_is_stale: bool = False
         self._exhaustion_fired_stage: Dict[Tuple[str, str], int] = {}
         self._exhaustion_emitted_kinds: Set[Tuple[str, str, str]] = set()
         self._main_uptrend_ctx_day: str = ""
         self._main_uptrend_ctx: Optional[Any] = None
         self._main_uptrend_loading_day: str = ""
         self._main_uptrend_retry_after: float = 0.0
+        self._main_uptrend_is_stale: bool = False
         self._main_uptrend_emitted_kinds: Set[Tuple[str, str, str]] = set()
         self._pillar_sync_count: int = 0
         self._total_ebb_events: int = 0
@@ -2671,6 +2674,26 @@ class CatcherAlignmentEngine:
             KineticSequenceTracker,
             TideEcologyHandoffTracker,
         )
+        prev_v3_day = self._v3_day
+        if (self.tide_day and self.tide_day < day) or (prev_v3_day and prev_v3_day < day):
+            if self.tide_day and self.tide_day < day:
+                self.tide_stocks.clear()
+                self.tide_sectors.clear()
+                self.tide_top_sectors.clear()
+                self.tide_day = ""
+                self.tide_ts = 0.0
+                self.tide_slot = -1
+            self.rotation_tracker = SectorRotationTracker()
+            _ST_CACHE.clear()
+            self._v3_dpm_retry_after = 0.0
+            self._exhaustion_retry_after = 0.0
+            self._main_uptrend_retry_after = 0.0
+            if self._v3_dpm_day and self._v3_dpm_day < day:
+                self._v3_dpm_is_stale = False
+            if self._exhaustion_ctx_day and self._exhaustion_ctx_day < day:
+                self._exhaustion_is_stale = False
+            if self._main_uptrend_ctx_day and self._main_uptrend_ctx_day < day:
+                self._main_uptrend_is_stale = False
         self._v3_day = day
         self._v3_live_slot = -1
         self._v3_pool = PendulumAnomalyPool()
@@ -2774,6 +2797,42 @@ class CatcherAlignmentEngine:
             return False
         return True
 
+    def _load_daily_cube_with_minute_fallback(
+        self,
+        d_str: str,
+        exp_prev: str,
+        *,
+        max_days: int = 90,
+        codes_snap: Sequence[str] = (),
+    ) -> Optional[Any]:
+        """统一加载日线立方体：优先 HDF5 -> 回退本地 TDX .day -> 若滞后于 exp_prev 自动合成分钟缓存补齐昨日收盘。"""
+        from ats.fusion.daily_position_matrix import DailyHistoryCube
+        cube = None
+        try:
+            cube = DailyHistoryCube.from_hdf5(None, max_days=max_days)
+        except Exception as exc_h5:
+            log.debug("[CatcherAlignment] HDF5 加载失败，尝试回退本地 TDX .day: %s", exc_h5)
+            try:
+                cube = DailyHistoryCube.from_tdx_lday(codes=codes_snap or None, max_days=max_days)
+            except Exception as exc_lday:
+                log.debug("[CatcherAlignment] 本地 TDX .day 回退失败: %s", exc_lday)
+                raise exc_h5
+        if cube is not None and getattr(cube, "codes", None):
+            need_synth = bool(exp_prev and (not cube.dates or cube.dates[-1] < exp_prev))
+            if need_synth:
+                try:
+                    from JohnsonUtil import commonTips as cct
+                    from ats.fusion.replay import load_minute_cache
+                    raw_pkl = str(cct.get_ramdisk_path("minute_kline_cache.pkl") or "")
+                    pkl_p = Path(_safe_path(raw_pkl)) if raw_pkl else None
+                    if pkl_p is not None and pkl_p.is_file():
+                        m_cache = load_minute_cache(str(pkl_p))
+                        if m_cache:
+                            cube.append_or_synthesize_from_minute_cache(m_cache, target_days=None)
+                except Exception as exc_mc:
+                    log.debug("[CatcherAlignment] 分钟缓存补齐昨日日线跳过: %s", exc_mc)
+        return cube
+
     def _ensure_daily_position_matrix_async(
         self,
         day: str,
@@ -2796,7 +2855,7 @@ class CatcherAlignmentEngine:
 
         def _worker() -> None:
             try:
-                from ats.fusion.daily_position_matrix import DailyHistoryCube, DailyPositionMatrix
+                from ats.fusion.daily_position_matrix import DailyPositionMatrix
                 exp_prev = self._expected_prev_trade_day(d_str)
                 npz_path = None
                 try:
@@ -2820,39 +2879,18 @@ class CatcherAlignmentEngine:
                         )
                     except Exception as exc_npz:
                         log.debug("[CatcherAlignment] 读取旧底座 %s 失败，将重建: %s", npz_path.name, exc_npz)
-                cube = None
-                try:
-                    cube = DailyHistoryCube.from_hdf5(None, max_days=80)
-                except Exception as exc_h5:
-                    log.debug("[CatcherAlignment] HDF5 加载失败，尝试回退本地 TDX .day: %s", exc_h5)
-                    try:
-                        cube = DailyHistoryCube.from_tdx_lday(codes=codes_snap or None, max_days=80)
-                    except Exception as exc_lday:
-                        log.debug("[CatcherAlignment] 本地 TDX .day 回退失败: %s", exc_lday)
-                        raise exc_h5
+                cube = self._load_daily_cube_with_minute_fallback(
+                    d_str, exp_prev, max_days=80, codes_snap=codes_snap
+                )
                 if cube is not None and getattr(cube, "codes", None):
-                    # 早盘若 H5 尚未纳入昨日收盘，自动从 minute_kline_cache.pkl 合成补齐
-                    need_synth = bool(exp_prev and (not cube.dates or cube.dates[-1] < exp_prev))
-                    if need_synth:
-                        try:
-                            from JohnsonUtil import commonTips as cct
-                            from ats.fusion.replay import load_minute_cache
-                            raw_pkl = str(cct.get_ramdisk_path("minute_kline_cache.pkl") or "")
-                            pkl_p = Path(_safe_path(raw_pkl)) if raw_pkl else None
-                            if pkl_p is not None and pkl_p.is_file():
-                                m_cache = load_minute_cache(str(pkl_p))
-                                if m_cache:
-                                    cube.append_or_synthesize_from_minute_cache(m_cache, target_days=None)
-                        except Exception as exc_mc:
-                            log.debug("[CatcherAlignment] 分钟缓存补齐昨日日线跳过: %s", exc_mc)
                     target_codes = codes_snap if codes_snap else tuple(cube.codes)
                     dpm = cube.slice_for_day(target_codes, d_str)
                     stale = bool(exp_prev and (not dpm.source_last_date or dpm.source_last_date < exp_prev))
                     if not stale and dpm.source_last_date and npz_path is not None:
                         try:
                             dpm.save_npz(npz_path)
-                        except Exception:
-                            pass
+                        except Exception as exc_sv:
+                            log.warning("[CatcherAlignment] 保存 DPM 底座 %s 失败: %s", npz_path.name, exc_sv)
                     if stale:
                         with self._lock:
                             self._v3_dpm_retry_after = time.monotonic() + 120.0
@@ -2866,6 +2904,7 @@ class CatcherAlignmentEngine:
                             self._exhaustion_ctx is not None
                             and self._exhaustion_ctx_day == d_str
                             and getattr(self._exhaustion_ctx, "is_full", False)
+                            and not self._exhaustion_is_stale
                         )
                     if need_exh:
                         self._try_build_exhaustion_from_cube(d_str, cube)
@@ -2874,6 +2913,7 @@ class CatcherAlignmentEngine:
                             self._main_uptrend_ctx is not None
                             and self._main_uptrend_ctx_day == d_str
                             and getattr(self._main_uptrend_ctx, "is_full", False)
+                            and not self._main_uptrend_is_stale
                         )
                     if need_mu:
                         self._try_build_main_uptrend_from_cube(d_str, cube)
@@ -3642,9 +3682,8 @@ class CatcherAlignmentEngine:
                 build_exhaustion_matrix_from_cube,
                 exhaustion_npz_path,
             )
-            from pathlib import Path as _Path
             exp_prev = self._expected_prev_trade_day(d_str)
-            npz_path = _Path(npz_path_override) if npz_path_override is not None else exhaustion_npz_path(d_str)
+            npz_path = Path(npz_path_override) if npz_path_override is not None else exhaustion_npz_path(d_str)
             if npz_path.is_file():
                 try:
                     loaded = ExhaustionMatrix.load_npz(npz_path)
@@ -3653,6 +3692,8 @@ class CatcherAlignmentEngine:
                         with self._lock:
                             self._exhaustion_ctx_day = d_str
                             self._exhaustion_ctx = loaded
+                            self._exhaustion_is_stale = False
+                            self._exhaustion_retry_after = 0.0
                             self._data_rev += 1
                         return True
                 except Exception as exc_np:
@@ -3663,20 +3704,25 @@ class CatcherAlignmentEngine:
                 cube, d_str, codes=f_codes, frame=frame, names=f_names
             )
             if built.is_full:
-                try:
-                    built.save_npz(npz_path)
-                    # 清理过旧缓存文件，仅保留最近 3 天
-                    old_files = sorted(npz_path.parent.glob("exhaustion_matrix_*.npz"))
-                    for old_f in old_files[:-3]:
-                        try:
-                            old_f.unlink()
-                        except OSError:
-                            pass
-                except Exception as exc_sv:
-                    log.debug("[CatcherAlignment] 保存超跌档案 %s 跳过: %s", npz_path.name, exc_sv)
+                src_last = str(getattr(built, "source_last_date", "") or "")[:10]
+                stale = bool(exp_prev and (not src_last or src_last < exp_prev))
+                if not stale and src_last:
+                    try:
+                        built.save_npz(npz_path)
+                        # 清理过旧缓存文件，仅保留最近 3 天
+                        old_files = sorted(npz_path.parent.glob("exhaustion_matrix_*.npz"))
+                        for old_f in old_files[:-3]:
+                            try:
+                                old_f.unlink()
+                            except OSError:
+                                pass
+                    except Exception as exc_sv:
+                        log.warning("[CatcherAlignment] 保存超跌档案 %s 失败: %s", npz_path.name, exc_sv)
                 with self._lock:
                     self._exhaustion_ctx_day = d_str
                     self._exhaustion_ctx = built
+                    self._exhaustion_is_stale = stale
+                    self._exhaustion_retry_after = (time.monotonic() + 120.0) if stale else 0.0
                     self._data_rev += 1
                 return True
         except Exception as exc:
@@ -3692,7 +3738,12 @@ class CatcherAlignmentEngine:
             return
         with self._lock:
             ctx = self._exhaustion_ctx
-            if ctx is not None and self._exhaustion_ctx_day == d_str and getattr(ctx, "is_full", False):
+            if (
+                ctx is not None
+                and self._exhaustion_ctx_day == d_str
+                and getattr(ctx, "is_full", False)
+                and not self._exhaustion_is_stale
+            ):
                 return
             if self._exhaustion_loading_day == d_str:
                 return
@@ -3702,7 +3753,6 @@ class CatcherAlignmentEngine:
 
         def _worker():
             try:
-                from ats.fusion.daily_position_matrix import DailyHistoryCube
                 from ats.fusion.tide_exhaustion_sprint import (
                     ExhaustionMatrix,
                     exhaustion_npz_path,
@@ -3717,11 +3767,13 @@ class CatcherAlignmentEngine:
                             with self._lock:
                                 self._exhaustion_ctx_day = d_str
                                 self._exhaustion_ctx = loaded
+                                self._exhaustion_is_stale = False
+                                self._exhaustion_retry_after = 0.0
                                 self._data_rev += 1
                             return
                     except Exception as exc_np:
                         log.debug("[CatcherAlignment] 读取旧超跌档案 %s 失败，将重建: %s", npz_path.name, exc_np)
-                cube = DailyHistoryCube.from_hdf5(None, max_days=30)
+                cube = self._load_daily_cube_with_minute_fallback(d_str, exp_prev, max_days=30)
                 if cube is not None:
                     self._try_build_exhaustion_from_cube(d_str, cube, frame=frame)
             except Exception as exc:
@@ -3743,10 +3795,12 @@ class CatcherAlignmentEngine:
             ctx = self._exhaustion_ctx
             if ctx is not None and self._exhaustion_ctx_day == target_day:
                 if ctx.codes == f_codes:
-                    if not getattr(ctx, "is_full", False):
+                    if not getattr(ctx, "is_full", False) or self._exhaustion_is_stale:
                         self._ensure_exhaustion_ctx_async(target_day, frame=frame)
                     return ctx
                 if getattr(ctx, "is_full", False):
+                    if self._exhaustion_is_stale:
+                        self._ensure_exhaustion_ctx_async(target_day, frame=frame)
                     return ctx.aligned_to(f_codes, frame=frame)
         # 永不阻塞主线程/实时帧：先返回轻量内存档案，后台异步触发 full 构建
         lite_ctx = build_exhaustion_matrix(
@@ -3901,9 +3955,8 @@ class CatcherAlignmentEngine:
                 build_main_uptrend_matrix_from_cube,
                 main_uptrend_npz_path,
             )
-            from pathlib import Path as _Path
             exp_prev = self._expected_prev_trade_day(d_str)
-            npz_path = _Path(npz_path_override) if npz_path_override is not None else main_uptrend_npz_path(d_str)
+            npz_path = Path(npz_path_override) if npz_path_override is not None else main_uptrend_npz_path(d_str)
             if npz_path.is_file():
                 try:
                     loaded = MainUptrendMatrix.load_npz(npz_path)
@@ -3912,6 +3965,8 @@ class CatcherAlignmentEngine:
                         with self._lock:
                             self._main_uptrend_ctx_day = d_str
                             self._main_uptrend_ctx = loaded
+                            self._main_uptrend_is_stale = False
+                            self._main_uptrend_retry_after = 0.0
                             self._data_rev += 1
                         return True
                 except Exception as exc_np:
@@ -3920,19 +3975,24 @@ class CatcherAlignmentEngine:
             f_names = tuple(str(nm) for nm in (frame.get("names") or ())) if frame else ()
             built = build_main_uptrend_matrix_from_cube(cube, d_str, codes=f_codes, names=f_names)
             if built.is_full:
-                try:
-                    built.save_npz(npz_path)
-                    old_files = sorted(npz_path.parent.glob("main_uptrend_matrix_*.npz"))
-                    for old_f in old_files[:-3]:
-                        try:
-                            old_f.unlink()
-                        except OSError:
-                            pass
-                except Exception as exc_sv:
-                    log.debug("[CatcherAlignment] 保存主升档案 %s 跳过: %s", npz_path.name, exc_sv)
+                src_last = str(getattr(built, "source_last_date", "") or "")[:10]
+                stale = bool(exp_prev and (not src_last or src_last < exp_prev))
+                if not stale and src_last:
+                    try:
+                        built.save_npz(npz_path)
+                        old_files = sorted(npz_path.parent.glob("main_uptrend_matrix_*.npz"))
+                        for old_f in old_files[:-3]:
+                            try:
+                                old_f.unlink()
+                            except OSError:
+                                pass
+                    except Exception as exc_sv:
+                        log.warning("[CatcherAlignment] 保存主升档案 %s 失败: %s", npz_path.name, exc_sv)
                 with self._lock:
                     self._main_uptrend_ctx_day = d_str
                     self._main_uptrend_ctx = built
+                    self._main_uptrend_is_stale = stale
+                    self._main_uptrend_retry_after = (time.monotonic() + 120.0) if stale else 0.0
                     self._data_rev += 1
                 return True
         except Exception as exc:
@@ -3948,7 +4008,12 @@ class CatcherAlignmentEngine:
             return
         with self._lock:
             ctx = self._main_uptrend_ctx
-            if ctx is not None and self._main_uptrend_ctx_day == d_str and getattr(ctx, "is_full", False):
+            if (
+                ctx is not None
+                and self._main_uptrend_ctx_day == d_str
+                and getattr(ctx, "is_full", False)
+                and not self._main_uptrend_is_stale
+            ):
                 return
             if self._main_uptrend_loading_day == d_str:
                 return
@@ -3958,7 +4023,6 @@ class CatcherAlignmentEngine:
 
         def _worker():
             try:
-                from ats.fusion.daily_position_matrix import DailyHistoryCube
                 from ats.fusion.tide_main_uptrend import MainUptrendMatrix, main_uptrend_npz_path
                 exp_prev = self._expected_prev_trade_day(d_str)
                 npz_path = main_uptrend_npz_path(d_str)
@@ -3970,11 +4034,13 @@ class CatcherAlignmentEngine:
                             with self._lock:
                                 self._main_uptrend_ctx_day = d_str
                                 self._main_uptrend_ctx = loaded
+                                self._main_uptrend_is_stale = False
+                                self._main_uptrend_retry_after = 0.0
                                 self._data_rev += 1
                             return
                     except Exception as exc_np:
                         log.debug("[CatcherAlignment] 读取旧主升档案 %s 失败，将重建: %s", npz_path.name, exc_np)
-                cube = DailyHistoryCube.from_hdf5(None, max_days=90)
+                cube = self._load_daily_cube_with_minute_fallback(d_str, exp_prev, max_days=90)
                 if cube is not None:
                     self._try_build_main_uptrend_from_cube(d_str, cube, frame=frame)
             except Exception as exc:
@@ -4013,6 +4079,7 @@ class CatcherAlignmentEngine:
         target_day = str(frame.get("day") or "")[:10]
         with self._lock:
             ctx = self._main_uptrend_ctx if self._main_uptrend_ctx_day == target_day else None
+            is_stale = bool(self._main_uptrend_is_stale)
         if ctx is None or not getattr(ctx, "is_full", False):
             self._ensure_main_uptrend_ctx_async(target_day, frame=frame)
             return {
@@ -4021,6 +4088,8 @@ class CatcherAlignmentEngine:
                 "summary": {"loading": True},
                 "rows": [],
             }
+        if is_stale:
+            self._ensure_main_uptrend_ctx_async(target_day, frame=frame)
         from ats.fusion.tide_main_uptrend import compute_main_uptrend_slot
         res = compute_main_uptrend_slot(
             frame, eff_slot, ctx, limit=limit, only_actionable=only_actionable

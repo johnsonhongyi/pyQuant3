@@ -1977,7 +1977,10 @@ class ATSMainWindow(QMainWindow):
         self._price_load_ready.connect(self._trigger_realtime_ui_update, Qt.ConnectionType.QueuedConnection)
         self._manual_mem_trim_ready.connect(self._on_manual_memory_cleanup_finished, Qt.ConnectionType.QueuedConnection)
         self._is_closing = False
-        self._active_session_date = time.strftime("%Y-%m-%d")
+        _init_lt = time.localtime()
+        _init_hm = _init_lt.tm_hour * 100 + _init_lt.tm_min
+        # 00:00~08:29 启动仍属上一交易日会话，确保跨越 08:30 后必定触发一次 _perform_premarket_rollover
+        self._active_session_date = "" if _init_hm < 830 else time.strftime("%Y-%m-%d", _init_lt)
         self._eod_memory_trimmed_date = None
         self._process_started_monotonic = time.monotonic()
         self._saw_trading_session = False
@@ -2183,6 +2186,18 @@ class ATSMainWindow(QMainWindow):
         desired_interval = 3000 if market_active else (60000 if pmode == "standby" else 180000)
         if timer is not None and timer.interval() != desired_interval:
             timer.setInterval(desired_interval)
+        try:
+            import datetime as _dt
+            _now_dt_v3 = _dt.datetime.now()
+            _hhmm_v3 = _now_dt_v3.hour * 100 + _now_dt_v3.minute
+            if _hhmm_v3 >= 850 and cct.get_trade_date_status():
+                _today_v3 = _now_dt_v3.strftime("%Y-%m-%d")
+                if getattr(self, "_v3_preopen_prepared_day", "") != _today_v3:
+                    self._v3_preopen_prepared_day = _today_v3
+                    from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                    CatcherAlignmentEngine.get_instance().prepare_trading_day(_today_v3)
+        except Exception:
+            pass
         if not market_active:
             try:
                 import datetime as _dt
@@ -2190,12 +2205,7 @@ class ATSMainWindow(QMainWindow):
                 if cct.get_trade_date_status():
                     today_key = now_dt.strftime("%Y-%m-%d")
                     hhmm = now_dt.hour * 100 + now_dt.minute
-                    # 早盘 08:50~09:30（覆盖 08:45~09:15 清算后至开盘）自动触发跨日清零与 V3 底座预热
-                    if 850 <= hhmm < 930 and getattr(self, "_v3_preopen_prepared_day", "") != today_key:
-                        self._v3_preopen_prepared_day = today_key
-                        from ats.fusion.catcher_alignment import CatcherAlignmentEngine
-                        CatcherAlignmentEngine.get_instance().prepare_trading_day(today_key)
-                    elif hhmm >= 1505 and getattr(self, "_post_close_reports_exported_day", "") != today_key:
+                    if hhmm >= 1505 and getattr(self, "_post_close_reports_exported_day", "") != today_key:
                         self._post_close_reports_exported_day = today_key
                         self._trigger_post_close_exports_async(today_key)
             except Exception:
@@ -4037,9 +4047,13 @@ class ATSMainWindow(QMainWindow):
                     except Exception:
                         tide_alive = True
                     if tide_alive and getattr(tide_dlg, "source", None) is not None:
-                        if getattr(tide_dlg, "_worker", None) is None:
+                        if not bool(getattr(tide_dlg, "busy", False)):
                             if full_eod and ((not tide_dlg.isVisible()) or bool(getattr(tide_dlg, "is_hidden_state", False))):
                                 tide_dlg.source.release_memory()
+                                if hasattr(tide_dlg, "_last_ingested_rev"):
+                                    tide_dlg._last_ingested_rev = None
+                                if hasattr(tide_dlg, "_last_heartbeat_ts"):
+                                    tide_dlg._last_heartbeat_ts = 0.0
                                 details["tide"] = "released"
                             elif hasattr(tide_dlg.source, "prune_day_models"):
                                 pruned = int(tide_dlg.source.prune_day_models() or 0)
@@ -4345,6 +4359,51 @@ class ATSMainWindow(QMainWindow):
                 self.current_df = None
             if hasattr(self, "_pending_ledger_frame"):
                 self._pending_ledger_frame = None
+            # 重置 IPC 会话版本号与最近接收时间戳，确保跨夜后首帧不被旧 sync_session/ver 误判跳过
+            if hasattr(self, "market_frame_revision"):
+                self.market_frame_revision = {}
+            self._last_recv_t = 0.0
+            try:
+                from ats.fusion.catcher_alignment import CatcherAlignmentEngine
+                CatcherAlignmentEngine.get_instance().prepare_trading_day(target_day)
+                self._v3_preopen_prepared_day = target_day
+            except Exception as e_v3_roll:
+                logger.debug(f"[ATS-Rollover] CatcherAlignmentEngine prepare_trading_day error: {e_v3_roll}")
+            try:
+                from ats.fusion.relative_cache import clear_rs5_cache
+                clear_rs5_cache()
+            except Exception:
+                pass
+            try:
+                from ats.fusion.sector import reset_theme_map_cache
+                reset_theme_map_cache()
+            except Exception:
+                pass
+            try:
+                from ats.fusion.names import reset_names_cache
+                reset_names_cache()
+            except Exception:
+                pass
+            try:
+                ob_mod = sys.modules.get("ats.opening_bubble_engine")
+                ob_cls = getattr(ob_mod, "OpeningBubbleEngine", None) if ob_mod is not None else None
+                ob_inst = getattr(ob_cls, "_instance", None) if ob_cls is not None else None
+                if ob_inst is not None and hasattr(ob_inst, "reset_daily"):
+                    ob_inst.reset_daily()
+            except Exception:
+                pass
+            try:
+                tide_dlg = getattr(self, "market_tide_dialog", None)
+                if tide_dlg is not None:
+                    try:
+                        from PyQt6 import sip
+                        tide_alive = not sip.isdeleted(tide_dlg)
+                    except Exception:
+                        tide_alive = True
+                    if tide_alive and hasattr(tide_dlg, "rollover_for_new_trading_day"):
+                        tide_dlg.rollover_for_new_trading_day(target_day)
+            except Exception as e_tide_roll:
+                logger.debug(f"[ATS-Rollover] MarketTideDialog rollover error: {e_tide_roll}")
             try:
                 from ats.capital_dragon_engine import CapitalDragonEngine
                 cde = CapitalDragonEngine.get_instance()

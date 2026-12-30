@@ -54,6 +54,12 @@ _CANDIDATES = tuple(_get_candidate_paths())
 _CACHE: Optional[Dict[str, str]] = None
 
 
+def reset_names_cache() -> None:
+    """清空本地股票名称缓存，供盘前跨交易日重置调用。"""
+    global _CACHE
+    _CACHE = None
+
+
 def load_names() -> Dict[str, str]:
     global _CACHE
     if _CACHE is not None:
