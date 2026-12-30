@@ -1198,3 +1198,97 @@ def test_worker_does_not_restore_dual_screen_on_build_guard_or_lock_or_grace():
     w.tick(night)
     if w._display_eco_thread: w._display_eco_thread.join(timeout=2.0)
     assert calls == [False]
+
+
+def test_reset_dgpu_precheck_blocks_active_holders_and_d3():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+
+        def _run_case(dgpu_state, procs, *, release_shell):
+            resets = []
+            logs = []
+            ctrl = dec.DisplayEcoController(
+                state_path=sp,
+                query_topology_fn=lambda: {"active_count": 2, "has_external_connected": True},
+                switch_topology_fn=lambda mode: (True, "ok"),
+                save_topology_fn=lambda: (True, "topo.json"),
+                get_dgpu_state_fn=lambda: {"available": True, "state": dgpu_state, "sleeping": dgpu_state == "D3"},
+                inspect_dgpu_fn=lambda: {"available": True, "processes": list(procs)},
+                release_shell_fn=lambda p, allow_restart_explorer=False: {"killed": [], "explorer_restarted": False},
+                is_task_registered_fn=lambda: True,
+                run_reset_task_fn=lambda: resets.append(1) or (True, "ok"),
+                is_admin_fn=lambda: False,
+                get_session_state_fn=lambda: "local_active",
+                is_workstation_locked_fn=lambda: False,
+                turn_off_monitor_fn=lambda: True,
+                sleep_fn=lambda s: None,
+                monotonic_fn=lambda: 100.0,
+                on_log=logs.append,
+            )
+            ok, msg = ctrl.enter_internal_eco({
+                "display_eco_release_shell": release_shell,
+                "display_eco_allow_gpu_reset": True,
+                "display_eco_restart_explorer": False,
+                "display_eco_turn_off_screen": False,
+            }, manual=False)
+            return ok, msg, resets, logs
+
+        # 1. 仍停 D0（即使关闭外壳释放或有常驻软件占用）-> 记录占用并正常执行 ResetDGPU
+        ok1, _msg1, r1, logs1 = _run_case("D0", ["SearchHost.exe(123)"], release_shell=False)
+        assert r1 == [1]
+        assert any("SearchHost.exe(123)" in l and "继续执行 ResetDGPU" in l for l in logs1)
+
+        # 2. 仍停 D0 且有 Antigravity.exe 等占用 -> 记录占用并正常执行 ResetDGPU
+        ok2, _msg2, r2, logs2 = _run_case("D0", ["Antigravity.exe(17808)"], release_shell=True)
+        assert r2 == [1]
+        assert any("Antigravity.exe(17808)" in l and "继续执行 ResetDGPU" in l for l in logs2)
+
+        # 3. 零唤醒复查已是 D3（即便仍有占位列表）-> 保守跳过 ResetDGPU 并返回成功
+        ok3, _msg3, r3, _ = _run_case("D3", ["Antigravity.exe(17808)"], release_shell=False)
+        assert ok3 is True and r3 == []
+
+        # 4. 确为 D0 且零活跃进程占用 -> 正常触发 ResetDGPU
+        ok4, _msg4, r4, _ = _run_case("D0", [], release_shell=False)
+        assert r4 == [1]
+
+
+def test_post_reset_dgpu_triggers_delayed_silent_dwm_refresh():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "eco_state.json"
+        events = []
+        states = iter([
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D3", "sleeping": True},
+        ])
+        ctrl = dec.DisplayEcoController(
+            state_path=sp,
+            query_topology_fn=lambda: {"active_count": 2, "has_external_connected": True},
+            switch_topology_fn=lambda mode: (True, "ok"),
+            save_topology_fn=lambda: (True, "topo.json"),
+            get_dgpu_state_fn=lambda: next(states),
+            inspect_dgpu_fn=lambda: {"available": True, "processes": []},
+            release_shell_fn=lambda p, allow_restart_explorer=False: {"killed": [], "explorer_restarted": False},
+            is_task_registered_fn=lambda: True,
+            run_reset_task_fn=lambda: events.append("reset") or (True, "ok"),
+            post_reset_dwm_refresh_fn=lambda: events.append("dwm_refresh") or (True, "ok"),
+            on_dwm_restarted=lambda ts: events.append(("hook", ts)),
+            is_admin_fn=lambda: False,
+            get_session_state_fn=lambda: "local_active",
+            is_workstation_locked_fn=lambda: False,
+            turn_off_monitor_fn=lambda: events.append("screen_off") or True,
+            sleep_fn=lambda s: events.append(("sleep", s)),
+            monotonic_fn=lambda: 100.0,
+        )
+        ok, msg = ctrl.enter_internal_eco({
+            "display_eco_release_shell": False,
+            "display_eco_allow_gpu_reset": True,
+            "dwm_auto_restart_enabled": True,
+            "display_eco_turn_off_screen": True,
+        }, manual=False)
+        assert ok is True and "D3" in msg
+        assert "reset" in events
+        assert ("hook", 100.0) in events
+        assert "dwm_refresh" in events
+        assert events.index(("hook", 100.0)) < events.index("dwm_refresh")
+        assert events.index("dwm_refresh") < events.index("screen_off")

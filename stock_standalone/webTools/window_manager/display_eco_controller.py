@@ -1642,6 +1642,8 @@ class DisplayEcoController:
         monotonic_fn: Optional[Callable[[], float]] = None,
         on_log: Optional[Callable[[str], None]] = None,
         on_display_restored: Optional[Callable[..., None]] = None,
+        post_reset_dwm_refresh_fn: Optional[Callable[[], Tuple[bool, str]]] = None,
+        on_dwm_restarted: Optional[Callable[[float], None]] = None,
     ):
         self._state_path = state_path
         self._query_topology = query_topology_fn or query_display_topology
@@ -1673,6 +1675,8 @@ class DisplayEcoController:
         self._monotonic = monotonic_fn or time.monotonic
         self._on_log = on_log
         self._on_display_restored = on_display_restored
+        self._post_reset_dwm_refresh = post_reset_dwm_refresh_fn
+        self._on_dwm_restarted = on_dwm_restarted
         self._op_lock = threading.Lock()
         self._cancel_eco_event = threading.Event()
         self._synthetic_input_until_mono: float = 0.0
@@ -1726,6 +1730,46 @@ class DisplayEcoController:
             self._custom_sleep_fn(seconds)
             return self._cancel_eco_event.is_set()
         return self._cancel_eco_event.wait(max(0.0, float(seconds)))
+
+    def _maybe_refresh_dwm_after_reset(
+        self,
+        cfg: Dict[str, Any],
+        *,
+        manual: bool,
+        prefix_label: str,
+    ) -> bool:
+        """ResetDGPU 进入 D3 后延迟 5s 静默刷新一次 dwm.exe，消除 WDDM 软复位诱发的合成空转。"""
+        if manual or not bool(cfg.get("dwm_auto_restart_enabled", True)):
+            return False
+        if self.get_session_state() == "disconnected":
+            return False
+        refresh_fn = self._post_reset_dwm_refresh
+        if refresh_fn is None:
+            if "PYTEST_CURRENT_TEST" in os.environ:
+                return False
+            if not is_restart_dwm_task_registered():
+                return False
+            refresh_fn = run_restart_dwm_task
+        if self._wait_interruptible(5.0):
+            self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，取消复位后 dwm.exe 静默刷新")
+            return False
+        self._synthetic_input_until_mono = max(
+            self._synthetic_input_until_mono, self._monotonic() + 20.0
+        )
+        if self._on_dwm_restarted is not None:
+            try:
+                self._on_dwm_restarted(self._monotonic())
+            except Exception:
+                pass
+        try:
+            ok, msg = refresh_fn()
+        except Exception as exc:
+            ok, msg = False, str(exc)
+        if ok:
+            self._log(f"🧹 [{prefix_label}] ResetDGPU 进入 D3 后已延迟 5s 静默刷新 dwm.exe，消除合成空转")
+            return True
+        self._log(f"⚠️ [{prefix_label}] 复位后静默刷新 dwm.exe 失败: {msg}")
+        return False
 
     def _poll_dgpu_for_d3(
         self,
@@ -1826,11 +1870,14 @@ class DisplayEcoController:
     ) -> Tuple[bool, str]:
         """第 2 层（释放系统宿主）→ 第 3 层（可选 WDDM 软复位）→ 6s~16s 分段零唤醒轮询。"""
         dgpu_state = str(state.get("last_dgpu_state") or "unknown")
+        layer2_diag: Optional[Dict[str, Any]] = None
+        layer2_checked_dgpu = False
 
         # 仍停在 D0 → 第 2 层温和释放无状态系统宿主
         if bool(cfg.get("display_eco_release_shell", True)):
             diag = self._get_inspect_dgpu()
-            procs = diag.get("processes") or [] if isinstance(diag, dict) else []
+            layer2_diag = diag if isinstance(diag, dict) else {}
+            procs = layer2_diag.get("processes") or []
             if procs:
                 rel = self._release_shell(
                     procs,
@@ -1849,6 +1896,7 @@ class DisplayEcoController:
                     self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，中止后续独显释放步骤")
                     return False, "已被唤醒中断"
                 dgpu = self._get_dgpu_state()
+                layer2_checked_dgpu = True
                 dgpu_state = str(dgpu.get("state", "unknown"))
                 state["last_dgpu_state"] = dgpu_state
                 if dgpu_state == "D3":
@@ -1859,10 +1907,38 @@ class DisplayEcoController:
                     self._maybe_turn_off_monitor(cfg, manual=manual)
                     return True, "释放外壳后独显进入 D3 休眠"
 
-        # 仍停在 D0 → 第 3 层可选 WDDM 软复位
+        # 仍停在 D0 → 第 3 层可选 WDDM 软复位（复位前强制复查 D0/D3 与活跃独显占用）
         layer3_note = "未启用第3层软复位"
         if bool(cfg.get("display_eco_allow_gpu_reset", False)):
             if self._is_admin() or self._is_task_registered():
+                # 若第 2 层未执行零唤醒查状态，则此处补查一次；已进 D3 绝不复位
+                if not layer2_checked_dgpu:
+                    pre_dgpu = self._get_dgpu_state()
+                    pre_state = str(pre_dgpu.get("state") or dgpu_state or "unknown")
+                else:
+                    pre_state = dgpu_state
+                if pre_state == "D3":
+                    state["last_dgpu_state"] = "D3"
+                    state["last_dgpu_checked_at"] = time.time()
+                    state["last_dgpu_holders"] = []
+                    DisplayEcoStateStore.save(state, path=self._state_path)
+                    self._log(f"✅ [{prefix_label}] 第3层复位前复查：RTX 独显已进入 D3（0W 休眠），跳过 ResetDGPU")
+                    self._maybe_turn_off_monitor(cfg, manual=manual)
+                    return True, "复位前复查独显已进入 D3 休眠"
+
+                # 无论是否开启「温和释放外壳进程」，复位前记录独显占用供日志排查（复用第 2 层结果避免多调 nvidia-smi）：
+                # 若仍停 D0 则继续执行 ResetDGPU（配合进 D3 后延迟 5s 静默刷新 dwm.exe），不再因轻常驻软件沾卡而被长期拦在 D0
+                diag_pre = layer2_diag if layer2_diag is not None else self._get_inspect_dgpu()
+                procs_pre = diag_pre.get("processes") or [] if isinstance(diag_pre, dict) else []
+                if procs_pre:
+                    sample = ", ".join(str(p) for p in procs_pre[:6])
+                    state["last_dgpu_holders"] = list(procs_pre[:12])
+                    self._log(
+                        f"🔎 [{prefix_label}] 第3层复查仍停 {pre_state}（占用: {sample}"
+                        + (" ..." if len(procs_pre) > 6 else "")
+                        + "），继续执行 ResetDGPU"
+                    )
+
                 self._synthetic_input_until_mono = max(
                     self._synthetic_input_until_mono, self._monotonic() + 6.0
                 )
@@ -1884,6 +1960,7 @@ class DisplayEcoController:
                         self._log(
                             f"✅ [{prefix_label}] WDDM 软复位完成（等待 {waited:.0f}s），RTX 独显已进入 D3（0W 休眠）"
                         )
+                        self._maybe_refresh_dwm_after_reset(cfg, manual=manual, prefix_label=prefix_label)
                         self._maybe_turn_off_monitor(cfg, manual=manual)
                         return True, "软复位后独显进入 D3 休眠"
 

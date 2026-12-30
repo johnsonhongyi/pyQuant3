@@ -3314,6 +3314,42 @@ class AntigravityAccountManagerDialog(QDialog):
 
         tab_app_layout.addLayout(app_header)
 
+        # 自适应开机自启并隐入右下角托盘开关条
+        ag_auto_bar = QHBoxLayout()
+        ag_auto_bar.setSpacing(10)
+        from . import antigravity_autostart as _ag_auto
+        _ag_auto_cfg = _ag_auto.AntigravityAutoStartStore.load()
+        self.chk_ag_autostart = QCheckBox("随管理器自启 Antigravity")
+        self.chk_ag_autostart.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.chk_ag_autostart.setChecked(bool(_ag_auto_cfg.get("enabled", False)))
+        self.chk_ag_autostart.setToolTip("自适应探测本机 Antigravity.exe；开启后随管理器启动后台拉起（不弹大窗）")
+        self.chk_ag_autostart.toggled.connect(self._on_toggle_ag_autostart)
+        ag_auto_bar.addWidget(self.chk_ag_autostart)
+
+        self.chk_ag_hide_tray = QCheckBox("启动后自动隐入右下角托盘（无任务栏）")
+        self.chk_ag_hide_tray.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.chk_ag_hide_tray.setChecked(bool(_ag_auto_cfg.get("hide_to_tray", True)))
+        self.chk_ag_hide_tray.setToolTip("后台拉起后隐藏其主窗口到本管理器托盘菜单，可在托盘随时恢复显示")
+        self.chk_ag_hide_tray.toggled.connect(self._on_toggle_ag_hide_tray)
+        ag_auto_bar.addWidget(self.chk_ag_hide_tray)
+
+        self.chk_ag_defer_low = QCheckBox("低功耗完成再启动")
+        self.chk_ag_defer_low.setStyleSheet("color: #cbd5e1; font-size: 11px;")
+        self.chk_ag_defer_low.setChecked(bool(_ag_auto_cfg.get("defer_until_low_power", True)))
+        self.chk_ag_defer_low.setToolTip(
+            "默认开启：命中性能模式时段延迟 5 秒启动；非性能模式时段等进入低功耗并完成独显释放后再自动启动。\n"
+            "关闭此选项后：无论当前时段，均按性能模式延迟 5 秒启动。"
+        )
+        self.chk_ag_defer_low.toggled.connect(self._on_toggle_ag_defer_low)
+        ag_auto_bar.addWidget(self.chk_ag_defer_low)
+
+        ag_auto_bar.addStretch(1)
+        self.btn_ag_launch_hide = QPushButton("📥 立即隐藏/启动至托盘")
+        self.btn_ag_launch_hide.setStyleSheet("background-color: #1e40af; color: white; padding: 3px 10px; font-size: 11px;")
+        self.btn_ag_launch_hide.clicked.connect(self._on_ag_launch_or_hide_click)
+        ag_auto_bar.addWidget(self.btn_ag_launch_hide)
+        tab_app_layout.addLayout(ag_auto_bar)
+
         self.scroll_area_app = QScrollArea()
         self.scroll_area_app.setWidgetResizable(True)
         self.scroll_area_app.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -4223,6 +4259,51 @@ class AntigravityAccountManagerDialog(QDialog):
                 self.lbl_probe_info.setText(f"❌ 备份失败: {msg}")
             QMessageBox.warning(self, "备份失败", f"❌ {msg}")
 
+    def _on_toggle_ag_autostart(self, checked: bool):
+        from . import antigravity_autostart
+        p = self.parent()
+        ctrl = antigravity_autostart.get_global_controller(
+            on_log=p.log if (p is not None and hasattr(p, "log")) else None
+        )
+        ctrl.set_enabled(bool(checked))
+        if p is not None and hasattr(p, "log"):
+            p.log(f"🚀 [Antigravity] 随管理器自启已{'开启' if checked else '关闭'}")
+
+    def _on_toggle_ag_hide_tray(self, checked: bool):
+        from . import antigravity_autostart
+        p = self.parent()
+        ctrl = antigravity_autostart.get_global_controller(
+            on_log=p.log if (p is not None and hasattr(p, "log")) else None
+        )
+        ctrl.set_hide_to_tray(bool(checked))
+        if p is not None and hasattr(p, "log"):
+            p.log(f"📥 [Antigravity] 启动后自动隐入托盘已{'开启' if checked else '关闭'}")
+
+    def _on_toggle_ag_defer_low(self, checked: bool):
+        from . import antigravity_autostart
+        p = self.parent()
+        ctrl = antigravity_autostart.get_global_controller(
+            on_log=p.log if (p is not None and hasattr(p, "log")) else None
+        )
+        ctrl.set_defer_until_low_power(bool(checked))
+        if p is not None and hasattr(p, "log"):
+            p.log(
+                f"⏳ [Antigravity] 低功耗模式完成再启动已{'开启（性能时段延迟5s / 非性能时段等低功耗完成）' if checked else '关闭（统一延迟5s启动）'}"
+            )
+
+    def _on_ag_launch_or_hide_click(self):
+        import threading
+        from . import antigravity_autostart
+        p = self.parent()
+        ctrl = antigravity_autostart.get_global_controller(
+            on_log=p.log if (p is not None and hasattr(p, "log")) else None
+        )
+        threading.Thread(
+            target=lambda: ctrl.ensure_started_and_hidden(hide_to_tray=True),
+            name="AG-ManualLaunchHide",
+            daemon=True,
+        ).start()
+
     def _backup_current_app_account(self):
         """仅备份 Antigravity 客户端；后台线程执行，不阻塞 UI 主线程。"""
         self._start_backup_worker("app")
@@ -4492,7 +4573,7 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
         try:
             from . import antigravity_manager
             self.tray_menu.addSeparator()
-            self.ag_sub_menu = self.tray_menu.addMenu("🚀 Antigravity 账户切换")
+            self.ag_sub_menu = self.tray_menu.addMenu("🚀 Antigravity 账户与自启")
             self.ag_sub_menu.aboutToShow.connect(self._update_ag_tray_submenu)
         except Exception as e:
             logger.error(f"托盘图标 Antigravity 快捷菜单初始化异常: {e}")
@@ -6672,6 +6753,40 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             curr_act.setEnabled(False)
             self.ag_sub_menu.addSeparator()
 
+            # 自适应开机自启与右下角托盘托管开关
+            try:
+                from . import antigravity_autostart
+                ag_ctrl = antigravity_autostart.get_global_controller(on_log=self.log)
+                ag_cfg = ag_ctrl.load_config()
+
+                act_ag_auto = self.ag_sub_menu.addAction("随管理器自启 Antigravity")
+                act_ag_auto.setCheckable(True)
+                act_ag_auto.setChecked(bool(ag_cfg.get("enabled", False)))
+                act_ag_auto.triggered.connect(lambda checked=False: self._toggle_ag_autostart_from_tray(bool(checked)))
+
+                act_ag_hide_opt = self.ag_sub_menu.addAction("启动后隐入右下角托盘（无任务栏）")
+                act_ag_hide_opt.setCheckable(True)
+                act_ag_hide_opt.setChecked(bool(ag_cfg.get("hide_to_tray", True)))
+                act_ag_hide_opt.triggered.connect(lambda checked=False: self._toggle_ag_hide_tray_from_tray(bool(checked)))
+
+                act_ag_defer_opt = self.ag_sub_menu.addAction("低功耗完成再启动（性能时段延迟5s）")
+                act_ag_defer_opt.setCheckable(True)
+                act_ag_defer_opt.setChecked(bool(ag_cfg.get("defer_until_low_power", True)))
+                act_ag_defer_opt.triggered.connect(lambda checked=False: self._toggle_ag_defer_low_from_tray(bool(checked)))
+
+                if ag_ctrl.has_hidden_windows():
+                    act_ag_win = self.ag_sub_menu.addAction("🪟 显示/恢复 Antigravity 窗口")
+                    act_ag_win.triggered.connect(lambda _=False: ag_ctrl.show_windows())
+                elif ag_ctrl.is_running():
+                    act_ag_win = self.ag_sub_menu.addAction("📥 隐藏 Antigravity 到右下角托盘")
+                    act_ag_win.triggered.connect(lambda _=False: ag_ctrl.hide_windows())
+                else:
+                    act_ag_win = self.ag_sub_menu.addAction("🚀 立即启动并隐入右下角托盘")
+                    act_ag_win.triggered.connect(self._launch_and_hide_ag_from_tray)
+                self.ag_sub_menu.addSeparator()
+            except Exception as _ag_e:
+                logger.debug(f"构建 Antigravity 自启托盘菜单项失败: {_ag_e}")
+
             accounts = antigravity_manager.list_accounts()
             if not accounts:
                 empty_act = self.ag_sub_menu.addAction("(暂无已保存账户配置)")
@@ -6706,6 +6821,36 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             open_dir_act.triggered.connect(self._open_ag_accounts_dir)
         except Exception as e:
             logger.error(f"构建 Antigravity 托盘子菜单异常: {e}")
+
+    def _toggle_ag_autostart_from_tray(self, enabled: bool):
+        from . import antigravity_autostart
+        ctrl = antigravity_autostart.get_global_controller(on_log=self.log)
+        ctrl.set_enabled(bool(enabled))
+        self.log(f"🚀 [Antigravity] 随管理器自启已{'开启' if enabled else '关闭'}")
+
+    def _toggle_ag_hide_tray_from_tray(self, hide: bool):
+        from . import antigravity_autostart
+        ctrl = antigravity_autostart.get_global_controller(on_log=self.log)
+        ctrl.set_hide_to_tray(bool(hide))
+        self.log(f"📥 [Antigravity] 启动后自动隐入右下角托盘已{'开启' if hide else '关闭'}")
+
+    def _toggle_ag_defer_low_from_tray(self, defer: bool):
+        from . import antigravity_autostart
+        ctrl = antigravity_autostart.get_global_controller(on_log=self.log)
+        ctrl.set_defer_until_low_power(bool(defer))
+        self.log(
+            f"⏳ [Antigravity] 低功耗模式完成再启动已{'开启（性能时段延迟5s / 非性能时段等低功耗完成）' if defer else '关闭（统一延迟5s启动）'}"
+        )
+
+    def _launch_and_hide_ag_from_tray(self):
+        import threading
+        from . import antigravity_autostart
+        ctrl = antigravity_autostart.get_global_controller(on_log=self.log)
+        threading.Thread(
+            target=lambda: ctrl.ensure_started_and_hidden(hide_to_tray=True),
+            name="AG-TrayLaunchHide",
+            daemon=True,
+        ).start()
 
     def _on_switch_ag_account_from_tray(self, target_email: str):
         """从托盘右键一键异步切换 Antigravity 账户（避免阻塞主线程）"""
@@ -9245,6 +9390,35 @@ def main(hide_window: bool = False):
             window.log(f"[Antigravity 桌面桥] 初始化失败（{type(exc).__name__}），请查看桥接面板状态。")
 
     QtCore.QTimer.singleShot(1500, start_antigravity_bridge_with_manager)
+
+    def start_antigravity_client_autostart():
+        try:
+            from . import antigravity_autostart
+            ctrl = antigravity_autostart.get_global_controller(on_log=window.log)
+            if not ctrl.load_config().get("enabled", False):
+                return
+            is_perf = False
+            try:
+                import datetime
+                import power_mode_bridge as _pmb
+                from .power_plan_manager import PowerPlanStore
+                pcfg = PowerPlanStore.load()
+                if pcfg.get("enabled", False):
+                    # 传入足够大的 idle_sec，确保仅「真正命中性能模式时段规则」（如交易日 08:00-15:15）返回 normal；
+                    # 时段外默认 / 午休 / 周末均视为非性能时段，等待低功耗与独显释放完成后再启动 Antigravity
+                    tgt, _g, _r = _pmb.decide_power_plan_target(
+                        datetime.datetime.now(), pcfg, idle_sec=999999.0
+                    )
+                    is_perf = (tgt == "normal")
+                else:
+                    is_perf = True
+            except Exception:
+                is_perf = True
+            ctrl.schedule_on_manager_boot(is_perf_schedule=is_perf, async_run=True)
+        except Exception as exc:
+            logger.warning("Antigravity 客户端自启动初始化失败: %s", exc)
+
+    QtCore.QTimer.singleShot(2500, start_antigravity_client_autostart)
     
     # 判读是否隐藏启动（开机自启、-hide、-min、-hidetray）
     is_hide = hide_window or any(arg.lower() in ("-hide", "--hide", "-min", "--min", "-hidetray") for arg in sys.argv[1:])

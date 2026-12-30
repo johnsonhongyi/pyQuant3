@@ -1462,6 +1462,10 @@ class PowerPlanWorker(QThread):
         self._next_anomaly_sample_mono: float = 0.0
         self._anomaly_state: str = "active"  # active | verifying_dwm | backoff | stopped
         self._dwm_restart_grace_until_mono: float = 0.0
+        self._dwm_virtual_started_mono: Optional[float] = None
+        self._dwm_virtual_baseline_idle: float = 0.0
+        self._dwm_virtual_last_os_idle: Optional[float] = None
+        self._last_raw_idle_sec: float = 0.0
         self._anomaly_active_checks: int = 0
         self._anomaly_healthy_streak: int = 0
         self._anomaly_streak: int = 0
@@ -1505,6 +1509,7 @@ class PowerPlanWorker(QThread):
                 get_active_layout_name_fn=get_active_layout_name,
                 on_log=self._emit_status_safe,
                 on_display_restored=self._emit_display_restored_safe,
+                on_dwm_restarted=self._on_display_eco_dwm_restarted,
             )
         if process_eco is not None:
             self._process_eco = process_eco
@@ -1729,15 +1734,13 @@ class PowerPlanWorker(QThread):
 
         self._dwm_auto_restart_done_in_low = True
         verify_delay = max(15.0, float(cfg.get("dwm_auto_restart_verify_delay_sec", 45.0)))
-        grace_sec = max(15.0, float(cfg.get("dwm_auto_restart_grace_sec", 15.0)))
-        # 开启伪输入屏蔽窗口：防止重启 dwm.exe 重建桌面/光标导致 idle_sec 归零，误判为动键鼠弹回双屏白灯
-        self._dwm_restart_grace_until_mono = now_mono + grace_sec
+        self._begin_dwm_virtual_idle(now_mono, float(getattr(self, "_last_raw_idle_sec", 0.0)))
         try:
             ok, msg = self._dwm_restart_fn()
         except Exception as exc:
             ok, msg = False, str(exc)
         if not ok:
-            self._dwm_restart_grace_until_mono = 0.0
+            self._clear_dwm_virtual_idle()
             self._emit_status_safe(f"⚠️ [低功耗自愈] 尝试自动重启 dwm.exe 失败: {msg}")
             return False
 
@@ -1749,6 +1752,67 @@ class PowerPlanWorker(QThread):
             f"已自动重启 dwm.exe，将在 {int(verify_delay)}s 后复检是否恢复..."
         )
         return True
+
+    def _notify_antigravity_low_power_ready(self) -> None:
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return
+        try:
+            from . import antigravity_autostart
+            ctrl = antigravity_autostart.get_global_controller(on_log=self._emit_status_safe)
+            ctrl.notify_low_power_ready()
+        except Exception:
+            pass
+
+    def _begin_dwm_virtual_idle(self, now_mono: float, current_idle_sec: float) -> None:
+        """启动 DWM 重启后的自适应单调闲置跟踪：吸收 OS idle 归零，真实键鼠移动仍瞬间唤醒。"""
+        self._dwm_virtual_started_mono = float(now_mono)
+        self._dwm_virtual_baseline_idle = max(float(current_idle_sec or 0.0), 60.0)
+        self._dwm_virtual_last_os_idle = None
+        self._dwm_restart_grace_until_mono = float(now_mono) + 20.0
+
+    def _clear_dwm_virtual_idle(self) -> None:
+        self._dwm_virtual_started_mono = None
+        self._dwm_virtual_baseline_idle = 0.0
+        self._dwm_virtual_last_os_idle = None
+        self._dwm_restart_grace_until_mono = 0.0
+
+    def _on_display_eco_dwm_restarted(self, now_mono: float) -> None:
+        """ResetDGPU 完成后自动静默刷新 dwm.exe 的联动回调：开启单调闲置跟踪并避免 4 分钟后重复重启。"""
+        self._dwm_auto_restart_done_in_low = True
+        self._begin_dwm_virtual_idle(now_mono, float(getattr(self, "_last_raw_idle_sec", 0.0)))
+
+    def _resolve_effective_idle(self, now_mono: float, raw_idle_sec: float, cfg: Dict[str, Any]) -> float:
+        """结合切屏保护与 DWM 单调闲置跟踪计算有效闲置秒数（适配任意 idle_minutes 设置）。"""
+        idle_sec = float(raw_idle_sec)
+        self._last_raw_idle_sec = idle_sec
+        if self._display_eco is not None and self._display_eco.is_in_switch_grace(now_mono):
+            return max(idle_sec, 9999.0)
+        started = self._dwm_virtual_started_mono
+        if started is None:
+            return idle_sec
+        elapsed = now_mono - started
+        if elapsed < 0.0:
+            self._clear_dwm_virtual_idle()
+            return idle_sec
+        # 前 20s 吸收 DWM 自身重建桌面/光标导致的 OS idle 归零（实测曾出现在 +16s）
+        if elapsed <= 20.0:
+            return max(idle_sec, self._dwm_virtual_baseline_idle + elapsed)
+        # 超过 20s 后：若 OS idle 已经自然跨过配置阈值，自动退役虚拟跟踪
+        idle_min = max(0, int(cfg.get("idle_minutes", 10)))
+        req_idle = 15.0 if idle_min == 0 else float(idle_min * 60)
+        if idle_sec >= req_idle:
+            self._clear_dwm_virtual_idle()
+            return idle_sec
+        last_os = self._dwm_virtual_last_os_idle
+        if last_os is None:
+            self._dwm_virtual_last_os_idle = idle_sec
+            return max(idle_sec, self._dwm_virtual_baseline_idle + elapsed)
+        # 若 OS idle 相比上一拍明显回落（用户真实动了键鼠），立即解除锁定返回真实 idle_sec 实现秒唤醒
+        if idle_sec + 2.0 < last_os or idle_sec < 2.0:
+            self._clear_dwm_virtual_idle()
+            return idle_sec
+        self._dwm_virtual_last_os_idle = idle_sec
+        return max(idle_sec, self._dwm_virtual_baseline_idle + elapsed)
 
     def _check_low_power_anomaly(self, now_mono: float, cfg: Dict[str, Any]) -> None:
         """低功耗有限额监测状态机（active → verifying_dwm / 稳定即 stopped / 异常或超限 → 指数退避 backoff 复检 → stopped）。"""
@@ -1954,14 +2018,7 @@ class PowerPlanWorker(QThread):
             return None
         cur_dt = now or datetime.datetime.now()
         now_mono = time.monotonic()
-        idle_sec = float(self._get_idle())
-        # 切屏后 10s / DWM 自愈重启后 15s 伪输入屏蔽窗口：防止重建桌面或光标重置导致 idle_sec 归零而回弹双屏
-        in_switch_grace = (
-            self._display_eco is not None and self._display_eco.is_in_switch_grace(now_mono)
-        )
-        in_dwm_grace = now_mono < float(getattr(self, "_dwm_restart_grace_until_mono", 0.0))
-        if in_switch_grace or in_dwm_grace:
-            idle_sec = max(idle_sec, 9999.0)
+        idle_sec = self._resolve_effective_idle(now_mono, float(self._get_idle()), cfg)
         target, want, rule_name = _pmb.decide_power_plan_target(cur_dt, cfg, idle_sec)
         want = (want or (normal if target == "normal" else low)).lower()
         if target == "low":
@@ -2036,10 +2093,24 @@ class PowerPlanWorker(QThread):
                             and self._display_eco.can_auto_switch(now_mono)):
                         self._eco_attempted_in_low = True
                         cfg_snap = dict(cfg)
+
+                        def _enter_and_notify(_cfg=cfg_snap):
+                            try:
+                                self._display_eco.enter_internal_eco(_cfg, manual=False)
+                            finally:
+                                self._notify_antigravity_low_power_ready()
+
                         self._start_display_eco_async(
-                            lambda: self._display_eco.enter_internal_eco(cfg_snap, manual=False),
+                            _enter_and_notify,
                             "DisplayEcoAutoEnter",
                         )
+                    elif (
+                        (self._display_eco_thread is None or not self._display_eco_thread.is_alive())
+                        and ((is_local and already_switched) or (in_rdp_active and self._eco_attempted_in_low))
+                    ):
+                        self._notify_antigravity_low_power_ready()
+                else:
+                    self._notify_antigravity_low_power_ready()
             else:
                 self._low_since_mono = None
                 self._eco_attempted_in_low = False

@@ -670,13 +670,24 @@ def test_dwm_auto_restart_pseudo_input_grace_prevents_false_wake():
         assert restarts == [283.0]
         assert w._anomaly_state == "verifying_dwm"
 
-        # 模拟重启 dwm.exe 后 5s 内光标/桌面重置导致 idle_sec 归零 -> 必须屏蔽，绝不切回 normal!
+        # 1) 重启 dwm.exe 后 +16s OS idle 被重置为 0 -> 前 20s 保护吸收，绝不切回 normal
         idle["v"] = 0.0
-        now["t"] = 288.0
+        now["t"] = 299.0
         assert w.tick(night) is None
         assert active[0] == "low-guid"
 
-        # 屏蔽窗口 (15s) 过后若用户真的动了键鼠 -> 正常唤醒切回 normal
-        now["t"] = 300.0
+        # 2) +25s ~ +62s OS idle 仅单调爬升 (4s -> 41s < idle_minutes=1min=60s) -> 仍为无人操作，绝不擦边弹回双屏!
+        idle["v"] = 4.0
+        now["t"] = 308.0
+        assert w.tick(night) is None
+        assert active[0] == "low-guid"
+        idle["v"] = 41.0
+        now["t"] = 345.0
+        assert w.tick(night) is None
+        assert active[0] == "low-guid"
+
+        # 3) 此时用户真正动了键鼠（OS idle 从 41s 回落到 0.5s）-> 立刻解除锁定并在 1s 内唤醒!
+        idle["v"] = 0.5
+        now["t"] = 346.0
         assert w.tick(night) == "normal"
         assert active[0] == "normal-guid"
