@@ -2495,6 +2495,13 @@ class UnifiedSignalLedger:
                 )
             except Exception as exc:
                 logger.debug("[UnifiedLedger] periodic settlement skipped: %s", exc)
+            finally:
+                try:
+                    mod = sys.modules.get("ats.market_regime_and_trap_evaluator")
+                    if mod is not None and hasattr(mod, "clear_minute_ohlc_cache"):
+                        mod.clear_minute_ohlc_cache()
+                except Exception:
+                    pass
             try:
                 res["archived_spools"] = self.compress_historical_spools(
                     keep_raw_days=1,

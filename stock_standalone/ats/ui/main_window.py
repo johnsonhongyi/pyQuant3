@@ -3975,7 +3975,7 @@ class ATSMainWindow(QMainWindow):
                     self._perform_premarket_rollover(today_str)
             except Exception as _e_roll:
                 logger.debug(f"[ATSMainWindow] premarket rollover check error: {_e_roll}")
-        if not market_active and now_hm >= 1535 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
+        if not market_active and now_hm >= 1515 and getattr(self, "_eod_memory_trimmed_date", None) != today_str:
             try:
                 from sys_utils import should_trigger_auto_eod_memory_cleanup
                 should_trim, _trim_reason = should_trigger_auto_eod_memory_cleanup(
@@ -4185,7 +4185,9 @@ class ATSMainWindow(QMainWindow):
                     # 6. GC + WorkingSet 归还
                     trim_res = {}
                     try:
-                        trim_res = trim_process_working_set(collect_gc=True, tag=tag) or {}
+                        trim_res = trim_process_working_set(
+                            collect_gc=True, tag=tag, trim_working_set=bool(full_eod)
+                        ) or {}
                     except Exception as e_trim:
                         logger.debug(f"[{tag}] WorkingSet trim error: {e_trim}")
 

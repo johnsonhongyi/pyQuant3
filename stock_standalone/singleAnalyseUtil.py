@@ -1,7 +1,9 @@
 # -*- coding: UTF-8 -*-
+import os
+for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 import datetime
 import random
-import os
 import sys
 import time
 import types
@@ -41,13 +43,8 @@ _LOOP_TRIM_COUNTER = 0
 
 
 def trim_memory():
-    """极限物理内存压缩与垃圾回收 (Windows EmptyWorkingSet / GC)"""
+    """执行 Python 垃圾回收，避免盘中调用 EmptyWorkingSet 把活跃页挤入 pagefile 引发换页顿卡。"""
     gc.collect()
-    if sys.platform == 'win32':
-        try:
-            ctypes.windll.psapi.EmptyWorkingSet(ctypes.windll.kernel32.GetCurrentProcess())
-        except Exception:
-            pass
 
 
 def get_cached_lastp_df():
@@ -400,6 +397,7 @@ def get_hot_countNew(changepercent, rzrq, fibl=None, fibc=10):
     ffall['zzb'] = 0
 
     # 统一获取全市场最新行情快照，杜绝分市场多次请求与单例累积
+    sina = None
     try:
         sina = sina_data.Sina(readonly=True)
         sina._snapshot_only = True
@@ -649,9 +647,14 @@ def get_hot_countNew(changepercent, rzrq, fibl=None, fibc=10):
     log.debug("set_console:bigcount[0]%s  bigcount[2]:%s" % (
         bigcount[0], bigcount[2]))
 
-    # 每 10 轮主动触发一次物理工作集收缩，保持常驻物理内存超低
+    # 每 10 轮主动触发一次 GC 并释放只读 Sina HDF5 统一缓存，防止常驻 480MB+ 轨迹大表
     _LOOP_TRIM_COUNTER += 1
     if _LOOP_TRIM_COUNTER % 10 == 0:
+        try:
+            if sina is not None and getattr(sina, 'readonly', False):
+                sina.clear_unified_cache(force_gc=False)
+        except Exception:
+            pass
         trim_memory()
 
     return allTop

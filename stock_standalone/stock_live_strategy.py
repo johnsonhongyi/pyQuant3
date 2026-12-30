@@ -684,8 +684,9 @@ class StockLiveStrategy:
             from daily_pattern_detector import DailyPatternDetector
             self.daily_pattern_detector = DailyPatternDetector()
             self.daily_pattern_detector.on_pattern = self._on_daily_pattern_detected
-            # 历史数据缓存 {code: df_history}
-            self.daily_history_cache = {}
+            # 历史数据缓存 {code_resample: df_history}（LRU 有界 256，防止盘中无限增长）
+            from collections import OrderedDict as _OrderedDict
+            self.daily_history_cache = _OrderedDict()
             self.last_daily_history_refresh = 0
             logger.info("DailyPatternDetector initialized with history cache.")
         except Exception as e:
@@ -6159,6 +6160,13 @@ class StockLiveStrategy:
                     logger.debug(f"TD Sequence calculation error for {code}: {e}")
                 
                 self.daily_history_cache[cache_key] = df_hist
+                if hasattr(self.daily_history_cache, "move_to_end"):
+                    self.daily_history_cache.move_to_end(cache_key)
+                while len(self.daily_history_cache) > 256:
+                    if hasattr(self.daily_history_cache, "popitem"):
+                        self.daily_history_cache.popitem(last=False)
+                    else:
+                        self.daily_history_cache.pop(next(iter(self.daily_history_cache)), None)
                 # logger.debug(f"✅ History cache updated: {cache_key}")
         except Exception as e:
             logger.debug(f"Failed to fetch history for {code}: {e}")

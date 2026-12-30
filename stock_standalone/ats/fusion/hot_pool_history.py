@@ -4,11 +4,52 @@ from __future__ import annotations
 import copy
 import json
 import math
+import sys
 import time
 from typing import Tuple
 
 
 _STRIP_STRENGTH_KEYS = ("points", "definition", "estimate_method")
+_CLOSED_DAY_STRENGTH_KEEP_KEYS = (
+    "stage", "score", "qualified", "reason", "cost_aligned", "hold_days",
+    "cost_lift_pct", "historical_strength_pct", "vwap_bias_pct",
+    "vwap_extension_penalty", "breakout_level", "ref_10v", "vwap_supported",
+    "open_approx_low", "real_vwap_supported", "open_low_vwap_confirmed",
+    "open_low_verified", "open_low_proxy",
+)
+
+
+def compact_closed_day_row(row: dict) -> dict:
+    """Compact an already-closed historical day row in-place-safe copy.
+
+    Drops supported_buckets (preserving supported_bars count), strips heavy
+    nested dicts from strength (daily_turnover/local_turnover), trims changes
+    to last 8 entries, and interns repeated short strings.
+    """
+    if not isinstance(row, dict):
+        return row
+    out = dict(row)
+    buckets = out.pop("supported_buckets", None)
+    if isinstance(buckets, list):
+        out["supported_bars"] = max(int(out.get("supported_bars") or 0), len(buckets))
+    strength = out.get("strength")
+    if isinstance(strength, dict):
+        slim_s = {}
+        for k in _CLOSED_DAY_STRENGTH_KEEP_KEYS:
+            if k in strength:
+                v = strength[k]
+                if isinstance(v, str) and len(v) <= 64:
+                    v = sys.intern(v)
+                slim_s[k] = v
+        out["strength"] = slim_s
+    changes = out.get("changes")
+    if isinstance(changes, list) and len(changes) > 8:
+        out["changes"] = changes[-8:]
+    for sk in ("trade_date", "stage", "source"):
+        sv = out.get(sk)
+        if isinstance(sv, str) and len(sv) <= 64:
+            out[sk] = sys.intern(sv)
+    return out
 
 
 def open_low_history_trusted(row):

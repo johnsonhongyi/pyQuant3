@@ -4899,6 +4899,27 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     else:
                         details["twap_stats"] = len(kc._twap_stats_cache)
                         kc._twap_stats_cache.clear()
+                # 盘后释放日线形态缓存、情绪历史环缓冲、DailyContext 查询缓存，并压缩 HotPool 已收盘历史
+                strat = getattr(self, "live_strategy", None)
+                if strat is not None:
+                    dhc = getattr(strat, "daily_history_cache", None)
+                    if isinstance(dhc, dict) and dhc:
+                        details["daily_hist"] = len(dhc)
+                        dhc.clear()
+                    fs = getattr(strat, "fusion_shadow", None)
+                    hp = getattr(fs, "hot_pool", None) if fs is not None else None
+                    if hp is not None and hasattr(hp, "compact_cold_history"):
+                        details["hp_compacted"] = int(hp.compact_cold_history() or 0)
+                ctx_mod = sys.modules.get("ats.fusion.context")
+                if ctx_mod is not None:
+                    ctx_inst = getattr(ctx_mod, "_CTX", None)
+                    if ctx_inst is not None and hasattr(ctx_inst, "clear_query_caches"):
+                        details["daily_ctx_q"] = int(ctx_inst.clear_query_caches() or 0)
+                rt_svc = getattr(self, "realtime_service", None)
+                emo = getattr(rt_svc, "emotion_tracker", None) if rt_svc is not None else None
+                if emo is not None and hasattr(emo, "clear"):
+                    emo.clear()
+                    details["emotion_hist"] = "cleared"
         except Exception as e_df:
             logger.debug(f"[{tag}] Auxiliary df cleanup error: {e_df}")
 
@@ -4938,10 +4959,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
         except Exception as e_fetch_trim:
             logger.debug(f"[{tag}] DataFetchProcess IPC trim error: {e_fetch_trim}")
 
-        # 3. GC + Windows WorkingSet 归还
+        # 3. GC + 按需 Windows WorkingSet 归还（盘中安全模式不调 EmptyWorkingSet 防换页顿卡）
         trim_res = {}
         try:
-            trim_res = trim_process_working_set(collect_gc=True, tag=tag) or {}
+            trim_res = trim_process_working_set(
+                collect_gc=True, tag=tag, trim_working_set=bool(full_eod)
+            ) or {}
         except Exception as e_trim:
             logger.warning(f"[{tag}] WorkingSet trim error: {e_trim}")
 

@@ -119,11 +119,24 @@ class DailyContext:
                     pass
         return sorted(seen)
 
+    def clear_query_caches(self) -> int:
+        """Clear derived query caches while keeping underlying _by_code numpy arrays."""
+        n = len(self._cache) + len(self._box10_pool_cache) + len(self._structure_pool_cache)
+        self._cache.clear()
+        with self._pool_lock:
+            self._box10_pool_cache.clear()
+            self._structure_pool_cache.clear()
+        return n
+
     def asof(self, code: str, day: str) -> Dict[str, float]:
         """返回截至 day 前一日（不含 day）的结构指标；缺数据返回全 0。"""
         key = (code, day)
         if key in self._cache:
             return self._cache[key]
+        if len(self._cache) >= 4096:
+            # 防止多日/全市场遍历无界增长
+            for _k in list(self._cache.keys())[:2048]:
+                self._cache.pop(_k, None)
 
         out = {
             "ma5": 0.0, "ma10": 0.0, "ma20": 0.0,

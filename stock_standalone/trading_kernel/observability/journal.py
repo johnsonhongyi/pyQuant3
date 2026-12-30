@@ -156,6 +156,8 @@ class JsonlJournal:
             with self._lock:
                 if key in self._written_records:
                     return
+                if len(self._written_records) >= 20000:
+                    self._written_records.clear()
                 self._written_records.add(key)
         else:
             # 交易活跃期去重：同一个 code，同一个信号类型，同一种动作，同一种价格，只允许记录一次
@@ -165,6 +167,8 @@ class JsonlJournal:
             with self._lock:
                 if key in self._written_records:
                     return
+                if len(self._written_records) >= 20000:
+                    self._written_records.clear()
                 self._written_records.add(key)
 
         try:

@@ -132,7 +132,7 @@ def load_days(days, cache, root, include_industry=True, enable_tdx=False, cancel
             market = {key: _market_mean_series(mat) for key, mat in arrays.items()}
             valid_metric_slots = max((int(np.isfinite(series).sum()) for series in market.values()), default=0)
             low_coverage = bool(model.latest >= 0 and valid_metric_slots == 0 and stocks < min_coverage)
-            stock_arrays = {key: getattr(model, key)[:model.latest + 1] for key in STOCK_TRACK_KEYS} if model.latest >= 0 else {}
+            stock_arrays = {key: getattr(model, key)[:model.latest + 1].copy() for key in STOCK_TRACK_KEYS} if model.latest >= 0 else {}
             for mat in stock_arrays.values():
                 mat.setflags(write=False)
             result.append(dict(day=day, sectors=tuple(model.sectors), sector_kinds=model.sector_kinds,
@@ -374,10 +374,17 @@ def _build_terrain(rows, timeline, frame, metric, *, live_overlay=False):
 
 
 def _stock_frame_history(frame):
-    """保留只读切片及租约，避免历史引用被后续实时帧覆盖。"""
+    """复制只读切片并释放租约，避免钉死历史 TideDay 与 _pp_bufs 双缓冲。"""
     end = int(frame.get('latest', -1)) + 1
-    arrays = {key: frame[key][:end] for key in STOCK_TRACK_KEYS if frame.get(key) is not None}
-    return tuple(frame.get('codes') or ()), arrays, frame.get('_lease')
+    arrays = {}
+    if end > 0:
+        for key in STOCK_TRACK_KEYS:
+            src = frame.get(key)
+            if src is not None:
+                arr = src[:end].copy()
+                arr.setflags(write=False)
+                arrays[key] = arr
+    return tuple(frame.get('codes') or ()), arrays, None
 
 
 class LiveWaterHistory(QObject):

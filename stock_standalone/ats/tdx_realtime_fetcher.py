@@ -39,6 +39,70 @@ import zlib
 from contextlib import contextmanager, suppress
 from ats.compact_cache import CompactBarRecords, read_cache_payload, write_cache_payload
 
+_CACHE_STALE_MAX_DAYS = 21
+_CACHE_MAX_RESIDENT_CODES = 160
+
+
+def _is_stale_cache_date(date_str: Any, ref_date_str: Any, max_days: int = _CACHE_STALE_MAX_DAYS) -> bool:
+    """Return True only when both dates are valid YYYY-MM-DD and age exceeds max_days."""
+    try:
+        ds = str(date_str or "")[:10]
+        rs = str(ref_date_str or "")[:10]
+        if len(ds) != 10 or len(rs) != 10:
+            return False
+        entry_dt = datetime.strptime(ds, "%Y-%m-%d").date()
+        ref_dt = datetime.strptime(rs, "%Y-%m-%d").date()
+        return (ref_dt - entry_dt).days > int(max_days)
+    except (ValueError, TypeError):
+        return False
+
+
+def _decode_bar_records(raw: Any) -> Optional[CompactBarRecords]:
+    """Decode CompactBarRecords, columnar wire dict, or legacy list[dict]."""
+    if isinstance(raw, CompactBarRecords):
+        return raw
+    if CompactBarRecords.is_wire_dict(raw):
+        return CompactBarRecords.from_wire_dict(raw)
+    if isinstance(raw, list):
+        return CompactBarRecords(raw)
+    return None
+
+
+def _prune_cache_mapping(
+    mapping: Dict[Any, Any],
+    *,
+    date_field: str,
+    ref_date_str: str,
+    max_days: int = _CACHE_STALE_MAX_DAYS,
+    max_entries: int = _CACHE_MAX_RESIDENT_CODES,
+) -> Dict[Any, Any]:
+    """Evict zombie entries older than max_days and cap count by updated_at desc."""
+    if not isinstance(mapping, dict) or not mapping:
+        return {}
+    kept = {}
+    for k, v in mapping.items():
+        if isinstance(v, dict) and _is_stale_cache_date(v.get(date_field), ref_date_str, max_days=max_days):
+            continue
+        kept[k] = v
+    if len(kept) > max_entries:
+        def _ts(item):
+            val = item[1]
+            if isinstance(val, dict):
+                try:
+                    return float(val.get("updated_at") or 0.0)
+                except (TypeError, ValueError):
+                    return 0.0
+            return 0.0
+        sorted_items = sorted(kept.items(), key=_ts, reverse=True)[:max_entries]
+        kept = dict(sorted_items)
+    return kept
+
+
+def _trim_simple_dict_cap(mapping: Dict[Any, Any], max_size: int = 512) -> None:
+    """FIFO/insertion-order cap for intraday fetcher dicts."""
+    while len(mapping) > max_size:
+        mapping.pop(next(iter(mapping)), None)
+
 SBC_TIMELINE_SOURCE = "tdx_minute_timeline"
 
 logger = LoggerFactory.getLogger("TDXRealtimeFetcher")
@@ -1283,15 +1347,27 @@ class TDXGlobalCachePool:
                 return g
 
             # Validate decoded private buffers before locking the resident cache.
+            ref_prune_day = self._current_date_str or today_str
             prepared_history = {}
             prepared_incremental = {}
             remote_hist = payload.get("history_static_bars", {})
             if isinstance(remote_hist, dict):
+                remote_hist = _prune_cache_mapping(
+                    remote_hist, date_field="date", ref_date_str=ref_prune_day
+                )
                 for k, v in remote_hist.items():
                     c_clean = str(k).zfill(6)
                     if codes is not None and c_clean not in codes:
                         continue
-                    if not isinstance(v, dict) or not isinstance(v.get("records"), (list, CompactBarRecords)):
+                    if not isinstance(v, dict):
+                        skipped_count += 1
+                        continue
+                    raw_recs = v.get("records")
+                    if not isinstance(raw_recs, (list, CompactBarRecords)) and not CompactBarRecords.is_wire_dict(raw_recs):
+                        skipped_count += 1
+                        continue
+                    decoded_recs = _decode_bar_records(raw_recs)
+                    if decoded_recs is None:
                         skipped_count += 1
                         continue
                     target_gen = _effective_gen(c_clean)
@@ -1304,7 +1380,7 @@ class TDXGlobalCachePool:
                     # 记录级自愈修复
                     try:
                         repaired_recs, was_repaired = self._validate_and_repair_records(
-                            v["records"], today_str, int(v.get("days", 10)), k
+                            decoded_recs, today_str, int(v.get("days", 10)), k
                         )
                     except (TypeError, ValueError, AttributeError):
                         skipped_count += 1
@@ -1323,10 +1399,12 @@ class TDXGlobalCachePool:
                             if normalize_tdx_target(k)[0]:
                                 v["last_cum_pv"] = sum(safe_float(r.get("close")) * safe_float(r.get("bar_vol")) for r in repaired_recs)
                         repaired_count += 1
+                        v["records"] = CompactBarRecords(v["records"])
+                    else:
+                        v["records"] = decoded_recs
                     if not self._validate_history_entry(k, v, today_str):
                         skipped_count += 1
                         continue
-                    v["records"] = CompactBarRecords(v["records"])
                     v["_quality_len"] = len(v["records"])
                     v["_from_ramdisk"] = True
                     prepared_history[k] = v
@@ -1624,16 +1702,40 @@ class TDXGlobalCachePool:
                         if isinstance(entry, dict):
                             entry["_from_ramdisk"] = True
 
+                    # Prune stale zombie entries (>21d) and cap resident sets before persisting
+                    pruned_history = _prune_cache_mapping(
+                        merged_history, date_field="date", ref_date_str=today_str
+                    )
+                    pruned_vwap = _prune_cache_mapping(
+                        merged_vwap, date_field="live_date", ref_date_str=today_str
+                    )
+                    wire_history = {}
+                    for hk, hv in pruned_history.items():
+                        if isinstance(hv, dict) and "records" in hv:
+                            raw_recs = hv.get("records")
+                            if isinstance(raw_recs, CompactBarRecords):
+                                hv_copy = dict(hv)
+                                hv_copy["records"] = raw_recs.to_wire_dict()
+                                wire_history[hk] = hv_copy
+                            elif isinstance(raw_recs, list):
+                                hv_copy = dict(hv)
+                                hv_copy["records"] = CompactBarRecords(raw_recs).to_wire_dict()
+                                wire_history[hk] = hv_copy
+                            else:
+                                wire_history[hk] = hv
+                        else:
+                            wire_history[hk] = hv
+
                     payload = {
                         "date": today_str,
                         "version": 4,
                         "frozen": is_after_close,
-                        "history_static_bars": merged_history,
+                        "history_static_bars": wire_history,
                         "incremental_intraday_pool": merged_incremental,
                         "cache_generations": dict(self._cache_generations),
                         "daily_metrics_cache": merged_metrics,
                         "shares_cache": merged_shares,
-                        "vwap_states": merged_vwap,
+                        "vwap_states": pruned_vwap,
                         "updated_at": now
                     }
 
@@ -5720,6 +5822,7 @@ class TDXRealtimeFetcher:
 
             df.set_index("time", inplace=True)
             with self._kline_cache_lock:
+                _trim_simple_dict_cap(self._kline_bars_cache, 512)
                 self._kline_bars_cache[cache_key] = (now_ts, df.copy())
             return df
         except Exception as e:
@@ -5779,6 +5882,7 @@ class TDXRealtimeFetcher:
         except Exception as e:
             logger.debug(f"get_yesterday_ohlc 异常: {e}")
 
+        _trim_simple_dict_cap(self._yesterday_ohlc_cache, 512)
         self._yesterday_ohlc_cache[c_clean] = (res, now_ts)
         return res
 
@@ -5906,6 +6010,7 @@ class TDXRealtimeFetcher:
                     return []
                 bars = self.api.get_security_bars(0, market, target, 0, 60) or []
             today_bars = [b for b in bars if str(b.get("datetime", "")).startswith(day)]
+            _trim_simple_dict_cap(self._intraday_5m_cache, 512)
             self._intraday_5m_cache[code] = (day, now_ts, today_bars)
             return today_bars
         except Exception as exc:

@@ -4047,7 +4047,138 @@ class IntradayEmotionTracker:
     _cumulative_amt: dict[str, float] # 记录累积成交额，用于合成 VWAP
     _intraday_high: dict[str, float] # 记录日内最高价，用于识别突破
     _signal_start_price: dict[str, float] # [NEW] 记录信号触发时的价格，用于计算绩效反馈
-    history: deque[tuple[float, dict[str, float]]]
+class _CompactScoreHistory:
+    """
+    Pre-allocated float32 ring buffer backing IntradayEmotionTracker.history.
+    Replaces 300 copies of 5,500-entry Python dicts (~90 MB + pymalloc arena churn)
+    with a single ~6.6 MB contiguous numpy matrix while preserving deque-like API.
+    """
+    def __init__(self, maxlen: int = 300):
+        self.maxlen = int(maxlen)
+        self._lock = threading.RLock()
+        self._timestamps = np.zeros(self.maxlen, dtype=np.float64)
+        self._matrix: Optional[np.ndarray] = None
+        self._code_to_col: dict[str, int] = {}
+        self._col_to_code: list[str] = []
+        self._head = 0
+        self._count = 0
+
+    def _ensure_capacity(self, needed_cols: int) -> None:
+        if self._matrix is None:
+            cap = max(1024, ((needed_cols + 1023) // 1024) * 1024)
+            mat = np.full((self.maxlen, cap), np.nan, dtype=np.float32)
+            self._matrix = mat
+            return
+        cur_cap = self._matrix.shape[1]
+        if needed_cols <= cur_cap:
+            return
+        new_cap = max(cur_cap + 1024, ((needed_cols + 1023) // 1024) * 1024)
+        new_mat = np.full((self.maxlen, new_cap), np.nan, dtype=np.float32)
+        new_mat[:, :cur_cap] = self._matrix
+        self._matrix = new_mat
+
+    def append(self, item: tuple[float, dict[str, float]]) -> None:
+        ts, scores = item
+        if not isinstance(scores, dict):
+            return
+        with self._lock:
+            new_codes = [c for c in scores if c not in self._code_to_col]
+            if new_codes:
+                base = len(self._col_to_code)
+                self._ensure_capacity(base + len(new_codes))
+                for offset, code in enumerate(new_codes):
+                    self._code_to_col[code] = base + offset
+                    self._col_to_code.append(code)
+            elif self._matrix is None:
+                self._ensure_capacity(1)
+
+            slot = self._head
+            self._timestamps[slot] = float(ts)
+            row = self._matrix[slot]
+            row.fill(np.nan)
+            for code, val in scores.items():
+                col = self._code_to_col[code]
+                try:
+                    row[col] = float(val)
+                except (TypeError, ValueError):
+                    row[col] = np.nan
+
+            self._head = (slot + 1) % self.maxlen
+            if self._count < self.maxlen:
+                self._count += 1
+
+    def clear(self) -> None:
+        with self._lock:
+            self._timestamps.fill(0.0)
+            self._matrix = None
+            self._code_to_col.clear()
+            self._col_to_code.clear()
+            self._head = 0
+            self._count = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return self._count
+
+    def __bool__(self) -> bool:
+        with self._lock:
+            return self._count > 0
+
+    def _slot_at(self, index: int) -> int:
+        if index < 0:
+            index += self._count
+        if index < 0 or index >= self._count:
+            raise IndexError(index)
+        start = 0 if self._count < self.maxlen else self._head
+        return (start + index) % self.maxlen
+
+    def _materialize_slot(self, slot: int) -> tuple[float, dict[str, float]]:
+        ts = float(self._timestamps[slot])
+        scores: dict[str, float] = {}
+        if self._matrix is not None and self._col_to_code:
+            row = self._matrix[slot]
+            n_codes = len(self._col_to_code)
+            valid_cols = np.flatnonzero(~np.isnan(row[:n_codes]))
+            for col in valid_cols.tolist():
+                scores[self._col_to_code[col]] = float(row[col])
+        return ts, scores
+
+    def __getitem__(self, index: int) -> tuple[float, dict[str, float]]:
+        with self._lock:
+            return self._materialize_slot(self._slot_at(index))
+
+    def __iter__(self):
+        with self._lock:
+            items = [self._materialize_slot(self._slot_at(i)) for i in range(self._count)]
+        return iter(items)
+
+    def closest_diffs(self, target_ts: float, current_scores: dict[str, float]) -> dict[str, float]:
+        with self._lock:
+            if self._count == 0 or self._matrix is None:
+                return {}
+            if self._count < self.maxlen:
+                ts_slice = self._timestamps[:self._count]
+                slot = int(np.argmin(np.abs(ts_slice - target_ts)))
+            else:
+                slot = int(np.argmin(np.abs(self._timestamps - target_ts)))
+            row = self._matrix[slot]
+            diffs: dict[str, float] = {}
+            for code, current_score in current_scores.items():
+                col = self._code_to_col.get(code)
+                if col is None:
+                    old_score = 50.0
+                else:
+                    val = float(row[col])
+                    old_score = 50.0 if np.isnan(val) else val
+                diffs[code] = current_score - old_score
+            return diffs
+
+
+class IntradayEmotionTracker:
+    """
+    跟踪盘中情绪分数的演化，支持计算斜率、加速度及趋势分类。
+    """
+    history: _CompactScoreHistory
     
     def __init__(self):
         self.scores = {} # {code: score}
@@ -4062,8 +4193,8 @@ class IntradayEmotionTracker:
         self._opt_states = {}       # {code: opt_dict}
         self._last_date = {}        # {code: day_num} 用于处理跨天重置累积量
         self._code_to_name = {}     # [Phase 4] 系统内部名称映射兜底
-        # 保存最近 4小时的历史 (每分钟一次大概 240个点，这里存的是 update_batch 的快照)
-        self.history = deque(maxlen=300)
+        # 保存最近 4小时的历史 (每分钟一次大概 240个点，紧凑 float32 环缓冲避免 300 份大 dict 碎片)
+        self.history = _CompactScoreHistory(maxlen=300)
 
     def register_names(self, name_map: dict[str, str]):
         """[Phase 4] 注册代码名称对应关系"""
@@ -4082,6 +4213,7 @@ class IntradayEmotionTracker:
         self._signal_start_price.clear()
         self._opt_states.clear()
         self._last_date.clear()
+        self.history.clear()
 
     def update_batch(self, df: pd.DataFrame, baseline_tracker: Optional[DailyEmotionBaseline] = None):
         """
@@ -4535,7 +4667,7 @@ class IntradayEmotionTracker:
             df['rt_emotion'] = df['code'].map(self.scores).fillna(50.0).clip(0, 100)
             details = baseline_tracker.get_all_baseline_details() if baseline_tracker else {}
             df['emotion_status'] = df['code'].astype(str).map(details).fillna('')
-            self.history.append((time.time(), self.scores.copy()))
+            self.history.append((time.time(), self.scores))
             
             if self.breakdown_details:
                 count = len(self.breakdown_details)
@@ -4575,8 +4707,9 @@ class IntradayEmotionTracker:
             
         target_ts = time.time() - (minutes * 60)
         
-        # [FIX] 改用绝对值最近匹配算法，确保时间点的精准性
         try:
+            if isinstance(self.history, _CompactScoreHistory):
+                return self.history.closest_diffs(target_ts, self.scores)
             closest_snapshot = min(self.history, key=lambda x: abs(x[0] - target_ts))
             closest_scores = closest_snapshot[1]
         except (ValueError, IndexError):
@@ -5205,6 +5338,13 @@ class DataPublisher:
             
             # 1. 结构转换：MultiIndex -> Flat DataFrame
             df = df_mi.reset_index()
+            del df_mi
+            # 释放只读主进程的 Sina HDF5 统一缓存（避免常驻 480MB+ 解压轨迹大表）
+            if getattr(sina, 'readonly', False):
+                try:
+                    sina.clear_unified_cache(force_gc=False)
+                except Exception:
+                    pass
             
             # 2. 核心时间逻辑修复：解析 ticktime（清理 NaT 与无效盘外时间戳）
             if 'ticktime' in df.columns:
@@ -5460,39 +5600,46 @@ class DataPublisher:
         from JSONData import sina_data
         sina = sina_data.Sina(readonly=True)
         # 获取全量 MultiIndex 缓存数据 (已内部管理 SingleFlight 与 L6 缓存)
-        h5_mi = sina._load_hdf_hist_unified()
-        
-        if h5_mi is None or h5_mi.empty:
-            unavailable = pd.DataFrame()
-            unavailable.attrs["gap_recovery_unavailable"] = True
-            return unavailable
-            
-        # 针对 code_list 执行高性能过滤
         try:
-            if isinstance(h5_mi.index, pd.MultiIndex):
-                # 如果是 MultiIndex，针对 level 0 (code) 执行过滤
-                level0_codes = h5_mi.index.levels[0]
-                valid_codes = list(level0_codes.intersection(set(code_list)))
-                if valid_codes:
-                    df = h5_mi.loc[valid_codes]
+            h5_mi = sina._load_hdf_hist_unified()
+            
+            if h5_mi is None or h5_mi.empty:
+                unavailable = pd.DataFrame()
+                unavailable.attrs["gap_recovery_unavailable"] = True
+                return unavailable
+                
+            # 针对 code_list 执行高性能过滤
+            try:
+                if isinstance(h5_mi.index, pd.MultiIndex):
+                    # 如果是 MultiIndex，针对 level 0 (code) 执行过滤
+                    level0_codes = h5_mi.index.levels[0]
+                    valid_codes = list(level0_codes.intersection(set(code_list)))
+                    if valid_codes:
+                        df = h5_mi.loc[valid_codes].reset_index()
+                    else:
+                        return pd.DataFrame()
                 else:
-                    return pd.DataFrame()
-            else:
-                # 兼容单索引
-                valid_codes = h5_mi.index.intersection(set(code_list))
-                if not valid_codes.empty:
-                    df = h5_mi.loc[valid_codes]
-                else:
-                    return pd.DataFrame()
-        except Exception as e:
-            # Fallback for safety
-            logger.warning(f"recover_from_hdf5_by_codes loc failed: {e}")
-            df = h5_mi[h5_mi.index.get_level_values(0).isin(code_list)]
+                    # 兼容单索引
+                    valid_codes = h5_mi.index.intersection(set(code_list))
+                    if not valid_codes.empty:
+                        df = h5_mi.loc[valid_codes].reset_index()
+                    else:
+                        return pd.DataFrame()
+            except Exception as e:
+                # Fallback for safety
+                logger.warning(f"recover_from_hdf5_by_codes loc failed: {e}")
+                df = h5_mi[h5_mi.index.get_level_values(0).isin(code_list)].reset_index()
+        finally:
+            if getattr(sina, 'readonly', False):
+                try:
+                    sina.clear_unified_cache(force_gc=False)
+                except Exception:
+                    pass
 
         if df.empty: return pd.DataFrame()
         
         # 复用聚合逻辑 (注意：agg 内部会处理 reset_index 后的 ticktime 列)
-        return self._aggregate_hdf5_df(df.reset_index())
+        return self._aggregate_hdf5_df(df)
 
     def _aggregate_hdf5_df(self, df: pd.DataFrame) -> pd.DataFrame:
         """内部工具：将 Tick 级 DataFrame 聚合为 K 线级"""

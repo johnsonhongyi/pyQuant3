@@ -1,5 +1,8 @@
 # -*- coding:utf-8 -*-
 # 缠论K线图展示完整版
+import os
+for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 import logging
 import sys
 # stdout = sys.stdout
@@ -253,7 +256,7 @@ def show_chan_mpl_tdx(code, start_date=None, end_date=None, stock_days=60, resam
                 h5_fname = 'sina_MultiIndex_data'
                 h5_table = 'all_10'
                 time_s = time.time()
-                h5 = h5a.load_hdf_db(h5_fname, table=h5_table, code_l=None, timelimit=False, dratio_limit=0.12)
+                h5 = h5a.load_hdf_db(h5_fname, table=h5_table, code_l=[code] if code else None, timelimit=False, dratio_limit=0.12)
                 quotes = cct.get_limit_multiIndex_freq(h5, freq=resample.upper(), col='all', start=start, end=end, code=code)
                 quotes = quotes.reset_index().set_index('ticktime')
                 # period_stock_data['close'] = stock_data['close'].resample(period_type, how='last')
@@ -551,7 +554,7 @@ def get_quotes_tdx(code, start=None, end=None, dl=120, resample='d', show_name=T
             h5_fname = 'sina_MultiIndex_data'
             h5_table = 'all_10'
             time_s = time.time()
-            h5 = h5a.load_hdf_db(h5_fname, table=h5_table, code_l=None, timelimit=False, dratio_limit=0.12)
+            h5 = h5a.load_hdf_db(h5_fname, table=h5_table, code_l=[code] if code else None, timelimit=False, dratio_limit=0.12)
             quotes = cct.get_limit_multiIndex_freq(h5, freq=resample.upper(), col='all', start=start, end=end, code=code)
             quotes = quotes.reset_index().set_index('ticktime')
             # period_stock_data['close'] = stock_data['close'].resample(period_type, how='last')
@@ -1062,6 +1065,7 @@ def show_chan_mpl_power(code, start_date=None, end_date=None, stock_days=60, res
         ax2.set_yticks(yticks[::3])
         plt.xticks(rotation=15, horizontalalignment='center')
         plt.show()
+        plt.close(fig)
 
 
 def show_chan_mpl_fb(code, start_date, end_date, stock_days, resample, show_mpl=True, least_init=2, chanK_flag=False, windows=20, fb_show=0,roll_mean_days=20):
@@ -1318,6 +1322,7 @@ def show_chan_mpl_fb(code, start_date, end_date, stock_days, resample, show_mpl=
             figPan = zp.pan_factory(ax1)
         
         plt.show()
+        plt.close(fig)
 
     log.info("show_chan_mpl_fb total plotting time: %0.2fs" % (time.time() - time_s))
 

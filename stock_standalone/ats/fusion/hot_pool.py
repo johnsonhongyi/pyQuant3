@@ -847,6 +847,50 @@ class HotPoolState:
                 primary_sector=sector, evidence=dict(freshness="awaiting_quote",
                 source="historical_strength", trade_date=trade_date, historical_observation=True))
         self.history_diagnostics = copy.deepcopy(diagnostics or self.history_diagnostics)
+        if trade_date:
+            self.compact_cold_history(current_trade_date=trade_date)
+
+    @_state_locked
+    def compact_cold_history(
+        self,
+        current_trade_date: Optional[str] = None,
+        keep_none_days: int = 5,
+    ) -> int:
+        """Compact already-closed observation_history days to cut Python dict/Arena heap."""
+        from ats.fusion.hot_pool_history import compact_closed_day_row
+
+        cur_day = str(current_trade_date or self.current_trade_date or "")[:10]
+        if not cur_day or not self.observation_history:
+            return 0
+        active_codes = set(self.seats.keys()) | set(self.candidates.keys())
+        compacted = 0
+        for code in list(self.observation_history.keys()):
+            rows = self.observation_history.get(code)
+            if not rows:
+                continue
+            new_rows = []
+            for r in rows:
+                if isinstance(r, dict) and str(r.get("trade_date") or "")[:10] < cur_day:
+                    nr = compact_closed_day_row(r)
+                    if len(nr) != len(r) or nr.get("strength") != r.get("strength"):
+                        compacted += 1
+                    new_rows.append(nr)
+                else:
+                    new_rows.append(r)
+            if code not in active_codes and len(new_rows) > keep_none_days:
+                all_inert = all(
+                    isinstance(r, dict)
+                    and str(r.get("stage") or "NONE") == "NONE"
+                    and not r.get("qualified")
+                    and not r.get("listed")
+                    and not r.get("seat")
+                    and not r.get("open_low_intraday_confirmed")
+                    for r in new_rows
+                )
+                if all_inert:
+                    new_rows = new_rows[-keep_none_days:]
+            self.observation_history[code] = new_rows
+        return compacted
 
     @_state_locked
     def seed_from_daily_context(

@@ -1872,10 +1872,10 @@ def get_process_memory_mb() -> tuple:
     return 0.0, 0.0
 
 
-def trim_process_working_set(collect_gc: bool = True, tag: str = "") -> dict:
+def trim_process_working_set(collect_gc: bool = True, tag: str = "", trim_working_set: bool = True) -> dict:
     """
-    执行 Python 全代 GC 并通过 Windows API 归还已释放的工作集物理内存页。
-    适用于收盘后长驻进程瘦身与子进程空闲回收。
+    执行 Python 全代 GC，并按需通过 Windows API 归还已释放的工作集物理内存页。
+    盘中手动清理应传 trim_working_set=False，避免把活跃对象挤入 pagefile 引发换页顿卡。
     """
     ws_before, priv_before = get_process_memory_mb()
     collected = 0
@@ -1887,7 +1887,7 @@ def trim_process_working_set(collect_gc: bool = True, tag: str = "") -> dict:
             collected = 0
 
     trimmed = False
-    if sys.platform == 'win32':
+    if trim_working_set and sys.platform == 'win32':
         try:
             import ctypes
             from ctypes import wintypes
@@ -2170,6 +2170,17 @@ def clear_loaded_heavy_caches(
                     details["hot_pool"] = int(clear_fn() or 0)
             except Exception:
                 pass
+
+    mr_mod = sys.modules.get("ats.market_regime_and_trap_evaluator")
+    if mr_mod is not None:
+        try:
+            clear_ohlc = getattr(mr_mod, "clear_minute_ohlc_cache", None)
+            if callable(clear_ohlc):
+                n_ohlc = int(clear_ohlc() or 0)
+                if n_ohlc > 0:
+                    details["minute_ohlc"] = n_ohlc
+        except Exception:
+            pass
 
     return details
 

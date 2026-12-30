@@ -15,6 +15,14 @@ class CompactBarRecords(Sequence):
     """
 
     def __init__(self, records):
+        if isinstance(records, CompactBarRecords):
+            self._size = records._size
+            self._columns = dict(records._columns)
+            return
+        if self.is_wire_dict(records):
+            self._size = int(records["size"])
+            self._columns = records["columns"]
+            return
         self._size = len(records)
         self._columns = {}
         keys = dict.fromkeys(key for row in records for key in row)
@@ -97,6 +105,34 @@ class CompactBarRecords(Sequence):
         if not isinstance(other, Sequence) or len(self) != len(other):
             return False
         return all(left == right for left, right in zip(self, other))
+
+    @staticmethod
+    def is_wire_dict(obj) -> bool:
+        """Detect the pure-builtin columnar wire representation."""
+        return (
+            isinstance(obj, dict)
+            and obj.get("__compact_bar_v1__") is True
+            and "size" in obj
+            and isinstance(obj.get("columns"), dict)
+        )
+
+    def to_wire_dict(self) -> dict:
+        """Export a pure-builtin columnar dict for cache files without row expansion."""
+        return {
+            "__compact_bar_v1__": True,
+            "size": int(self._size),
+            "columns": self._columns,
+        }
+
+    @classmethod
+    def from_wire_dict(cls, payload: dict) -> "CompactBarRecords":
+        """O(1) zero-copy restore from a columnar wire dict."""
+        if not cls.is_wire_dict(payload):
+            raise ValueError("Invalid CompactBarRecords wire payload")
+        obj = cls.__new__(cls)
+        obj._size = int(payload["size"])
+        obj._columns = payload["columns"]
+        return obj
 
     def __reduce__(self):
         return list, (), None, iter(self)

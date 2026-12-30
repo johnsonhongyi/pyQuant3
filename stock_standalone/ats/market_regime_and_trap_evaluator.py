@@ -144,6 +144,14 @@ _CACHE_LOCK = threading.Lock()
 _MINUTE_OHLC_MEM_CACHE: Dict[str, Tuple[Tuple[float, int], Tuple[List[str], Dict[str, Tuple[List[str], Dict[str, Tuple[float, float, float, float]]]]]]] = {}
 
 
+def clear_minute_ohlc_cache() -> int:
+    """Clear the cached daily OHLC dict parsed from minute_kline_cache.pkl."""
+    with _CACHE_LOCK:
+        n = len(_MINUTE_OHLC_MEM_CACHE)
+        _MINUTE_OHLC_MEM_CACHE.clear()
+        return n
+
+
 def load_minute_cache_daily_ohlc(
     cache_path: Optional[str | Path] = None,
 ) -> Tuple[List[str], Dict[str, Tuple[List[str], Dict[str, Tuple[float, float, float, float]]]]]:

@@ -778,7 +778,7 @@ def sbc_24x7_maintenance_tick(state: Optional[dict] = None, now_dt=None, async_t
 
     if (
         not is_trading
-        and now_hm >= 1535
+        and now_hm >= 1515
         and st.get("eod_trimmed_date") != today_str
         and not st.get("eod_trim_in_progress", False)
     ):
